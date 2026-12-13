@@ -614,7 +614,7 @@ func (r *Runner) tryCompactEventLogs(ctx context.Context, busy bool) (EventLogCo
 		return EventLogCompactionResult{}, false, nil
 	}
 	r.syncEventLogCompactionMode(busy)
-	if r.compactionBudget.eventLogCompactIdleGen != 0 {
+	if r.compactionBudget.eventLogCompactIdleGen != 0 && len(r.compactionBudget.pendingEventLogRetiredTrimRefs) == 0 {
 		manifest, err := loadProductionManifestReadOnly(r.cfg.Dir)
 		if err == nil && manifest.Generation == r.compactionBudget.eventLogCompactIdleGen {
 			r.compactionBudget.nonEventCompactionTurns = 0
@@ -630,8 +630,28 @@ func (r *Runner) tryCompactEventLogs(ctx context.Context, busy bool) (EventLogCo
 		return EventLogCompactionResult{}, false, evErr
 	}
 	if evRes.Compacted {
-		r.compactionBudget.pendingEventLogRetiredTrim = evRes.UnlinkedPaths
-		r.compactionBudget.pendingEventLogRetiredTrimRefs = evRes.unlinkedRefs
+		// Merge any retryable retired trims from prior generations with newly
+		// unlinked refs from this compaction so retryable sync failures are
+		// never silently overwritten or lost.
+		mergedRefs := make(map[string]SegmentRef, len(evRes.retryableRetiredTrimRefs)+len(evRes.unlinkedRefs))
+		for p, ref := range evRes.retryableRetiredTrimRefs {
+			mergedRefs[p] = ref
+		}
+		for p, ref := range evRes.unlinkedRefs {
+			mergedRefs[p] = ref
+		}
+		if len(mergedRefs) > 0 {
+			paths := make([]string, 0, len(mergedRefs))
+			for p := range mergedRefs {
+				paths = append(paths, p)
+			}
+			sort.Strings(paths)
+			r.compactionBudget.pendingEventLogRetiredTrim = paths
+			r.compactionBudget.pendingEventLogRetiredTrimRefs = mergedRefs
+		} else {
+			r.compactionBudget.pendingEventLogRetiredTrim = nil
+			r.compactionBudget.pendingEventLogRetiredTrimRefs = nil
+		}
 		r.compactionBudget.eventLogCompactIdleGen = 0
 		r.compactionBudget.nonEventCompactionTurns = 0
 		resolved := evCfg.withDefaults()
@@ -675,15 +695,36 @@ func (r *Runner) tryCompactEventLogs(ctx context.Context, busy bool) (EventLogCo
 		coldSnapshotLog.Info("Compacted event-log segments", fields...)
 		return evRes, true, nil
 	}
-	if len(r.compactionBudget.pendingEventLogRetiredTrim) > 0 {
-		pending := make(map[string]struct{}, len(r.compactionBudget.pendingEventLogRetiredTrim))
+	if len(r.compactionBudget.pendingEventLogRetiredTrim) > 0 || len(r.compactionBudget.pendingEventLogRetiredTrimRefs) > 0 {
+		pending := make(map[string]struct{}, len(r.compactionBudget.pendingEventLogRetiredTrim)+len(r.compactionBudget.pendingEventLogRetiredTrimRefs))
 		for _, p := range r.compactionBudget.pendingEventLogRetiredTrim {
 			if p != "" {
 				pending[p] = struct{}{}
 			}
 		}
-		if _, err := trimUnlinkedEventLogRetiredManifestWithRefs(r.cfg.Dir, pending, r.compactionBudget.pendingEventLogRetiredTrimRefs); err != nil {
+		for p := range r.compactionBudget.pendingEventLogRetiredTrimRefs {
+			if p != "" {
+				pending[p] = struct{}{}
+			}
+		}
+		trimmed, retryable, err := trimUnlinkedEventLogRetiredManifestWithRefsAndRetry(r.cfg.Dir, pending, r.compactionBudget.pendingEventLogRetiredTrimRefs)
+		if err != nil {
 			return EventLogCompactionResult{}, false, err
+		}
+		evRes.RetiredTrimmed += trimmed
+		if len(retryable) > 0 {
+			// Preserve retryable failures (e.g. dir-sync errors) and keep the
+			// generation non-idle so subsequent passes retry trimming.
+			paths := make([]string, 0, len(retryable))
+			for p := range retryable {
+				paths = append(paths, p)
+			}
+			sort.Strings(paths)
+			r.compactionBudget.pendingEventLogRetiredTrim = paths
+			r.compactionBudget.pendingEventLogRetiredTrimRefs = retryable
+			r.compactionBudget.eventLogCompactIdleGen = 0
+			r.compactionBudget.nonEventCompactionTurns = 0
+			return evRes, false, nil
 		}
 		r.compactionBudget.pendingEventLogRetiredTrim = nil
 		r.compactionBudget.pendingEventLogRetiredTrimRefs = nil
@@ -691,7 +732,7 @@ func (r *Runner) tryCompactEventLogs(ctx context.Context, busy bool) (EventLogCo
 			evRes.Generation = m.Generation
 		}
 	}
-	if evRes.Generation > 0 {
+	if evRes.Generation > 0 && len(r.compactionBudget.pendingEventLogRetiredTrimRefs) == 0 {
 		r.compactionBudget.eventLogCompactIdleGen = evRes.Generation
 		r.compactionBudget.eventLogCompactMaxToHint = 0
 	}

@@ -549,7 +549,25 @@ func buildEventLogCompactPairFromReaderWorkers(reader rawdb.EventLogReader, dir 
 }
 
 func buildEventLogCompactPairFromReaderWorkersWithScope(reader rawdb.EventLogReader, dir string, fromBlock, toBlock uint64, version uint32, workers int, ownerScope *pendingOutputScope) (SegmentRef, SegmentRef, error) {
-	eventRef, addressKeys, topicKeys, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, version, workers, ownerScope)
+	var localScope *pendingOutputScope
+	installScope := ownerScope
+	if installScope == nil {
+		localScope = newPendingOutputScope(dir)
+		installScope = localScope
+	}
+	succeeded := false
+	defer func() {
+		if localScope == nil {
+			return
+		}
+		if succeeded {
+			localScope.Release()
+			return
+		}
+		created := localScope.ReleaseForCleanup()
+		reclaimUnreferencedBuiltOutputs(dir, nil, created...)
+	}()
+	eventRef, addressKeys, topicKeys, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, version, workers, installScope)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, err
 	}
@@ -559,10 +577,11 @@ func buildEventLogCompactPairFromReaderWorkersWithScope(reader rawdb.EventLogRea
 		FromTxNum: fromBlock,
 		ToTxNum:   toBlock,
 		Path:      EventLogIndexSegmentPath(fromBlock, toBlock),
-	}, addressKeys, topicKeys, ownerScope)
+	}, addressKeys, topicKeys, installScope)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, err
 	}
+	succeeded = true
 	return eventRef, indexRef, nil
 }
 
@@ -797,25 +816,49 @@ func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, di
 	}
 	finalTmp = nil
 	finalRel := filepath.ToSlash(contentAddressedSnapshotPath(ref.Path, checksum))
-	outcome, err := installImmutableSnapshotFile(dir, finalRel, finalName, size, checksum, ownerScope)
+	// Keep standalone construction under a temporary pendingOutputScope through
+	// CheckEventLogSegment so its abandoned-output slot reservation and
+	// ownership pin transfer atomically into cleanup on any post-install
+	// validation failure without opening a capacity or eviction gap.
+	var localScope *pendingOutputScope
+	installScope := ownerScope
+	if installScope == nil {
+		localScope = newPendingOutputScope(dir)
+		installScope = localScope
+	}
+	validated := false
+	defer func() {
+		if localScope == nil {
+			return
+		}
+		if validated {
+			localScope.Release()
+			return
+		}
+		created := localScope.ReleaseForCleanup()
+		reclaimUnreferencedBuiltOutputs(dir, nil, created...)
+	}()
+	outcome, err := installImmutableSnapshotFile(dir, finalRel, finalName, size, checksum, installScope)
 	if outcome.SrcConsumed {
 		removeFinalTmp = false
 	}
 	ref.Path, ref.Size, ref.Checksum = finalRel, size, checksum
 	if err != nil {
-		if ownerScope == nil && outcome.Created {
-			reclaimUnreferencedBuiltOutcome(dir, nil, ref, outcome)
-		}
 		return SegmentRef{}, nil, nil, err
 	}
-	if err := CheckEventLogSegment(dir, ref); err != nil {
-		if ownerScope == nil && outcome.Created {
-			reclaimUnreferencedBuiltOutcome(dir, nil, ref, outcome)
+	if hook := testBeforeStandaloneEventLogCheckHook; hook != nil {
+		if hookErr := hook(dir, ref.Path); hookErr != nil {
+			return SegmentRef{}, nil, nil, hookErr
 		}
+	}
+	if err := CheckEventLogSegment(dir, ref); err != nil {
 		return SegmentRef{}, nil, nil, fmt.Errorf("snapshots: verify newly written V%d event log: %w", version, err)
 	}
+	validated = true
 	return ref, addressKeys, topicKeys, nil
 }
+
+var testBeforeStandaloneEventLogCheckHook func(dir, relPath string) error
 
 func scanEventLogV3Dictionaries(reader rawdb.EventLogReader, fromBlock, toBlock uint64) ([]eventLogV3Block, []common.Hash, map[string]uint64, map[string]uint64, uint64, error) {
 	var blocks []eventLogV3Block

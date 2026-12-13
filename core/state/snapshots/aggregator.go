@@ -995,12 +995,45 @@ func verifyLiveEventSourceHashesFromDB(reader ethdb.KeyValueReader, live *Manife
 	return true, nil
 }
 
+func hasUnanchoredEventLogRefUpTo(m *Manifest, maxBlock uint64) bool {
+	if m == nil || maxBlock == 0 {
+		return false
+	}
+	for i := range m.Segments {
+		ref := m.Segments[i]
+		if ref.Kind == SegmentEventLog && ref.normalizedDataset() == SegmentDatasetEventLog && ref.FromTxNum <= maxBlock && ref.SourceBlockHash == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func maxUnanchoredEventLogEndUpTo(m *Manifest, maxBlock uint64) uint64 {
+	if m == nil || maxBlock == 0 {
+		return 0
+	}
+	var maxEnd uint64
+	for i := range m.Segments {
+		ref := m.Segments[i]
+		if ref.Kind == SegmentEventLog && ref.normalizedDataset() == SegmentDatasetEventLog && ref.FromTxNum <= maxBlock && ref.SourceBlockHash == "" {
+			if ref.ToTxNum > maxEnd {
+				maxEnd = ref.ToTxNum
+			}
+		}
+	}
+	return maxEnd
+}
+
 func writeEventLogBuildStageUpToMonotonicForDirValidated(db any, dir string, manifest *Manifest, maxBlock uint64, verifyLive func(live *Manifest, targetBlock uint64) (bool, error)) error {
 	_, _, err := writeEventLogBuildStageUpToMonotonicForDirValidatedObserved(db, dir, manifest, maxBlock, verifyLive)
 	return err
 }
 
 func writeEventLogBuildStageUpToMonotonicForDirValidatedObserved(db any, dir string, manifest *Manifest, maxBlock uint64, verifyLive func(live *Manifest, targetBlock uint64) (bool, error)) (uint64, *Manifest, error) {
+	return writeEventLogBuildStageUpToMonotonicForDirValidatedObservedMode(db, dir, manifest, maxBlock, false, verifyLive)
+}
+
+func writeEventLogBuildStageUpToMonotonicForDirValidatedObservedMode(db any, dir string, manifest *Manifest, maxBlock uint64, callerAuthenticated bool, verifyLive func(live *Manifest, targetBlock uint64) (bool, error)) (uint64, *Manifest, error) {
 	writer, ok := db.(ethdb.KeyValueWriter)
 	if !ok {
 		return 0, nil, nil
@@ -1013,7 +1046,6 @@ func writeEventLogBuildStageUpToMonotonicForDirValidatedObserved(db any, dir str
 	if !hasProposed {
 		return 0, nil, nil
 	}
-	effectiveMax := min(maxBlock, proposedBlock)
 	manifestProgressStageWriteMu.Lock()
 	defer manifestProgressStageWriteMu.Unlock()
 	manifestPublicationMu.Lock()
@@ -1036,11 +1068,19 @@ func writeEventLogBuildStageUpToMonotonicForDirValidatedObserved(db any, dir str
 	if err := checkDBHistoryStagingResetEpoch(reader, liveManifest); err != nil {
 		return 0, nil, err
 	}
-	row, ok, err := eventLogBuildStageProgressUpTo(db, liveManifest, effectiveMax)
+	// Compute live supporting coverage under the original authenticated source
+	// cap (maxBlock) and separately clamp the committed frontier to proposedBlock
+	// so wider payloads (e.g. [1,20] clipped by index [1,5] under cap=20) still
+	// advance validly to block 5.
+	row, ok, err := eventLogBuildStageProgressClamped(db, liveManifest, maxBlock, proposedBlock)
 	if err != nil || !ok {
 		return 0, nil, err
 	}
-	if dir != "" && !sameEventLogRefsUpTo(manifest, liveManifest, row.BlockNum) {
+	// Require source authentication on every event-stage advancement: skip only
+	// when the caller ALREADY authenticated manifest up to row.BlockNum AND the
+	// live manifest holds identical anchored refs with no revocable legacy refs.
+	needAuth := !callerAuthenticated || !sameEventLogRefsUpTo(manifest, liveManifest, row.BlockNum) || hasUnanchoredEventLogRefUpTo(liveManifest, row.BlockNum)
+	if needAuth {
 		var verified bool
 		var verifyErr error
 		if verifyLive != nil {
@@ -1102,11 +1142,21 @@ func eventLogBuildStageProgress(db any, manifest *Manifest) (rawdb.StageProgress
 }
 
 func eventLogBuildStageProgressUpTo(db any, manifest *Manifest, maxBlock uint64) (rawdb.StageProgress, bool, error) {
+	return eventLogBuildStageProgressClamped(db, manifest, maxBlock, maxBlock)
+}
+
+func eventLogBuildStageProgressClamped(db any, manifest *Manifest, sourceCap, commitCap uint64) (rawdb.StageProgress, bool, error) {
 	if _, ok := db.(ethdb.KeyValueWriter); !ok {
 		return rawdb.StageProgress{}, false, nil
 	}
-	block, ok := eventLogBuildBlockFromManifestUpTo(manifest, maxBlock)
+	block, ok := eventLogBuildBlockFromManifestUpTo(manifest, sourceCap)
 	if !ok {
+		return rawdb.StageProgress{}, false, nil
+	}
+	if block > commitCap {
+		block = commitCap
+	}
+	if block == 0 {
 		return rawdb.StageProgress{}, false, nil
 	}
 	reader, ok := db.(ethdb.KeyValueReader)
@@ -1226,7 +1276,7 @@ func (a *Aggregator) integrateWithOptionsAndSync(visibleStart, visibleEnd uint64
 // fail-closed before publication so concurrent writers cannot be silently
 // overwritten or violate epoch/identity/rollback invariants.
 func (a *Aggregator) integrateWithManifest(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest) (*Manifest, error) {
-	return a.integrateWithManifestInternalMode(visibleStart, visibleEnd, refs, old, false, false, nil)
+	return a.integrateWithManifestInternalMode(visibleStart, visibleEnd, refs, old, false, false, nil, nil)
 }
 
 // integrateWithManifestValidated publishes refs under manifestPublicationMu
@@ -1240,10 +1290,14 @@ func (a *Aggregator) integrateWithManifestValidated(visibleStart, visibleEnd uin
 }
 
 func (a *Aggregator) integrateWithManifestInternal(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, requireExisting bool, validate func(*Manifest) error) (*Manifest, error) {
-	return a.integrateWithManifestInternalMode(visibleStart, visibleEnd, refs, old, requireExisting, true, validate)
+	return a.integrateWithManifestInternalMode(visibleStart, visibleEnd, refs, old, requireExisting, true, validate, nil)
 }
 
-func (a *Aggregator) integrateWithManifestInternalMode(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, requireExisting, verifyBuilt bool, validate func(*Manifest) error) (*Manifest, error) {
+func (a *Aggregator) integrateWithManifestInternalWithBaseAdjust(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, requireExisting bool, validate func(*Manifest) error, adjustBaseLocked func(canonRoot string, disk, reconciled *Manifest) (*Manifest, error)) (*Manifest, error) {
+	return a.integrateWithManifestInternalMode(visibleStart, visibleEnd, refs, old, requireExisting, true, validate, adjustBaseLocked)
+}
+
+func (a *Aggregator) integrateWithManifestInternalMode(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, requireExisting, verifyBuilt bool, validate func(*Manifest) error, adjustBaseLocked func(canonRoot string, disk, reconciled *Manifest) (*Manifest, error)) (*Manifest, error) {
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
@@ -1266,8 +1320,10 @@ func (a *Aggregator) integrateWithManifestInternalMode(visibleStart, visibleEnd 
 	if guard != nil && guard.canonRoot != "" {
 		loadDir = guard.canonRoot
 	}
+	var disk *Manifest
 	base := old
-	if disk, err := loadProductionManifestReadOnly(loadDir); err == nil {
+	if loadedDisk, err := loadProductionManifestReadOnly(loadDir); err == nil {
+		disk = loadedDisk
 		reconciled, err := reconcileIntegrateBaseManifest(old, disk)
 		if err != nil {
 			return nil, err
@@ -1279,6 +1335,13 @@ func (a *Aggregator) integrateWithManifestInternalMode(visibleStart, visibleEnd 
 		}
 	} else {
 		return nil, err
+	}
+	if adjustBaseLocked != nil {
+		adjusted, adjErr := adjustBaseLocked(loadDir, disk, base)
+		if adjErr != nil {
+			return nil, adjErr
+		}
+		base = adjusted
 	}
 	if validate != nil {
 		if err := validate(base); err != nil {
@@ -1352,14 +1415,15 @@ func segmentRefSliceIsSubset(sub, super []SegmentRef) bool {
 	if len(sub) == 0 {
 		return true
 	}
-	superSet := make(map[SegmentRef]struct{}, len(super))
+	superCounts := make(map[SegmentRef]int, len(super))
 	for _, ref := range super {
-		superSet[ref] = struct{}{}
+		superCounts[ref]++
 	}
 	for _, ref := range sub {
-		if _, ok := superSet[ref]; !ok {
+		if superCounts[ref] <= 0 {
 			return false
 		}
+		superCounts[ref]--
 	}
 	return true
 }
@@ -1611,6 +1675,7 @@ func (a *Aggregator) integrateWithManifestModeLockedWithSyncModeAndGuard(visible
 	}
 	var progress *Progress
 	var chain *ChainIdentity
+	var newlyRetired []SegmentRef
 	if old != nil {
 		if old.VisibleTxEnd > 0 {
 			if visibleEnd == 0 {
@@ -1626,13 +1691,29 @@ func (a *Aggregator) integrateWithManifestModeLockedWithSyncModeAndGuard(visible
 		generation = old.Generation + 1
 		progress = cloneProgress(old.Progress)
 		chain = cloneChainIdentity(old.Chain)
+		// Preserve carried-over retired multiplicity intact so bounded
+		// retired-metadata GC sweeps accurately govern row removal budgets.
 		retired = append(retired, old.Retired...)
 		for _, ref := range old.Segments {
 			if segmentOverlapsAnyFamily(ref, refs) {
-				retired = append(retired, ref)
+				newlyRetired = append(newlyRetired, ref)
 			} else {
 				segments = append(segments, ref)
 			}
+		}
+	}
+	if len(newlyRetired) > 0 {
+		seenRetired := make(map[segmentRefKey]struct{}, len(retired)+len(newlyRetired))
+		for _, ref := range retired {
+			seenRetired[makeSegmentRefKey(ref)] = struct{}{}
+		}
+		for _, ref := range newlyRetired {
+			key := makeSegmentRefKey(ref)
+			if _, ok := seenRetired[key]; ok {
+				continue
+			}
+			seenRetired[key] = struct{}{}
+			retired = append(retired, ref)
 		}
 	}
 	// Append new refs after the already-sorted existing prefix so PublishManifest
@@ -1667,7 +1748,7 @@ func (a *Aggregator) integrateWithManifestModeLockedWithSyncModeAndGuard(visible
 	}
 	manifest.Chain = chain
 	manifest.Progress = mergeProgress(progress, progressFromRefs(refs, visibleEnd))
-	manifest.Retired = dedupeSegmentRefsInPlace(retired)
+	manifest.Retired = retired
 
 	if err := publishManifestLockedWithSyncModeAndGuard(a.dir, manifest, syncDir, coordinatedStaging, guard); err != nil {
 		return nil, err
@@ -2472,6 +2553,19 @@ func dedupeSegmentRefs(refs []SegmentRef) []SegmentRef {
 	return out
 }
 
+func makeSegmentRefKey(ref SegmentRef) segmentRefKey {
+	return segmentRefKey{
+		dataset:  ref.normalizedDataset(),
+		domain:   ref.Domain,
+		kind:     ref.Kind,
+		from:     ref.FromTxNum,
+		to:       ref.ToTxNum,
+		path:     ref.Path,
+		size:     ref.Size,
+		checksum: ref.Checksum,
+	}
+}
+
 // The caller must own refs. Publication sorts this result together with the
 // active catalog, avoiding another full retired-catalog copy and sort.
 func dedupeSegmentRefsInPlace(refs []SegmentRef) []SegmentRef {
@@ -2481,16 +2575,7 @@ func dedupeSegmentRefsInPlace(refs []SegmentRef) []SegmentRef {
 	seen := make(map[segmentRefKey]struct{}, len(refs))
 	out := refs[:0]
 	for _, ref := range refs {
-		key := segmentRefKey{
-			dataset:  ref.normalizedDataset(),
-			domain:   ref.Domain,
-			kind:     ref.Kind,
-			from:     ref.FromTxNum,
-			to:       ref.ToTxNum,
-			path:     ref.Path,
-			size:     ref.Size,
-			checksum: ref.Checksum,
-		}
+		key := makeSegmentRefKey(ref)
 		if _, ok := seen[key]; ok {
 			continue
 		}

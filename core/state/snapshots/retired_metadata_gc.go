@@ -43,12 +43,14 @@ type retiredMetadataSortKey struct {
 }
 
 type retiredMetadataSweepResult struct {
-	Manifest *Manifest
-	Next     retiredMetadataSweepCursor
-	Scanned  int
-	Removed  int
-	Deferred string
-	root     os.FileInfo
+	Manifest        *Manifest
+	Next            retiredMetadataSweepCursor
+	Scanned         int
+	Removed         int
+	Deferred        string
+	root            os.FileInfo
+	removedPaths    []string
+	requiredParents map[string]os.FileInfo
 }
 
 type retiredMetadataSweepFS struct {
@@ -110,10 +112,86 @@ func (r *Runner) integrateWithRetiredMetadataSweepOptions(ctx context.Context, a
 		}
 		sweep.Deferred = deferred
 	}
+	// Revalidate sweep root/parent guards, candidate leaf absence, and pending
+	// ownership UNDER manifestPublicationMu inside integration so a concurrent
+	// immutable file recreation or pending pin cannot lose its retired metadata.
+	sweepBase := sweep.Manifest
+	adjustBaseLocked := func(canonRoot string, disk, reconciled *Manifest) (*Manifest, error) {
+		if sweep.Removed == 0 {
+			return reconciled, nil
+		}
+		// If reconciliation adopted a newer/divergent disk generation instead of
+		// sweep's detached manifest, do not advance the cursor or report removals.
+		if reconciled != sweepBase && (reconciled == nil || sweepBase == nil || len(reconciled.Retired) != len(sweepBase.Retired)) {
+			sweep.Manifest = old
+			sweep.Next = r.retiredMetadataCursor
+			sweep.Removed = 0
+			sweep.Deferred = retiredMetadataDeferredSnapshotRoot
+			return reconciled, nil
+		}
+		valid := true
+		deferReason := ""
+		root, deferred := retiredMetadataSweepGuard(r.cfg.Dir, fs)
+		if deferred != "" || sweep.root == nil || root == nil || !os.SameFile(sweep.root, root) {
+			valid = false
+			deferReason = deferred
+		}
+		if valid {
+			for parent, before := range sweep.requiredParents {
+				after, lErr := fs.lstat(parent)
+				if lErr != nil || after == nil || !after.IsDir() || after.Mode()&os.ModeSymlink != 0 || !os.SameFile(before, after) {
+					valid = false
+					break
+				}
+			}
+		}
+		if valid {
+			var activeDisk map[string]struct{}
+			if disk != nil && len(disk.Segments) > 0 {
+				activeDisk = make(map[string]struct{}, len(disk.Segments))
+				for _, seg := range disk.Segments {
+					if seg.Path != "" {
+						activeDisk[seg.Path] = struct{}{}
+					}
+				}
+			}
+			for _, relPath := range sweep.removedPaths {
+				if activeDisk != nil {
+					if _, active := activeDisk[relPath]; active {
+						valid = false
+						break
+					}
+				}
+				if hasCompetingPendingPin(canonRoot, relPath, nil, 0) {
+					valid = false
+					break
+				}
+				abs := filepath.Join(r.cfg.Dir, filepath.FromSlash(relPath))
+				if _, statErr := fs.lstat(abs); !os.IsNotExist(statErr) {
+					valid = false
+					break
+				}
+			}
+		}
+		if valid {
+			return reconciled, nil
+		}
+		sweep.Manifest = old
+		sweep.Next = r.retiredMetadataCursor
+		sweep.Removed = 0
+		if deferReason == "" {
+			deferReason = retiredMetadataDeferredSnapshotRoot
+		}
+		sweep.Deferred = deferReason
+		if disk != nil {
+			return reconcileIntegrateBaseManifest(old, disk)
+		}
+		return old, nil
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, sweep, err
 	}
-	manifest, err := aggregator.integrateWithManifestInternal(visibleStart, visibleEnd, refs, sweep.Manifest, requireExisting, validate)
+	manifest, err := aggregator.integrateWithManifestInternalWithBaseAdjust(visibleStart, visibleEnd, refs, sweep.Manifest, requireExisting, validate, adjustBaseLocked)
 	if err != nil {
 		return nil, sweep, err
 	}
@@ -151,6 +229,10 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 		return result, nil
 	}
 
+	canonRoot, canonErr := resolveSnapshotRootStrict(dir)
+	if canonErr != nil {
+		canonRoot = filepath.Clean(dir)
+	}
 	missingByPath := make(map[string]bool, len(chunks))
 	parentsByPath := make(map[string][]string, len(chunks))
 	parentCache := make(map[string]os.FileInfo, len(chunks))
@@ -161,6 +243,9 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 		}
 		if missingByPath[relPath] {
 			return true, parentsByPath[relPath], nil
+		}
+		if hasCompetingPendingPin(canonRoot, relPath, nil, 0) {
+			return false, nil, nil
 		}
 		probeCount++
 		abs := filepath.Join(dir, filepath.FromSlash(relPath))
@@ -378,10 +463,6 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 	// Persist unlinks in every containing directory BEFORE forgetting missing
 	// retired metadata so a crash cannot resurrect an un-synced nested entry
 	// after its retired tracking row has been dropped.
-	canonRoot, canonErr := resolveSnapshotRootStrict(dir)
-	if canonErr != nil {
-		canonRoot = filepath.Clean(dir)
-	}
 	syncDirFn := fs.syncDir
 	if syncDirFn == nil {
 		syncDirFn = syncSnapshotOutputDirHook
@@ -403,16 +484,16 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 		}
 		canonContainDir := syncDirSet[syncDir]
 		if err := syncDirFn(syncDir); err != nil {
-			recordPendingDeletedDirSync(canonRoot, canonContainDir)
+			recordPendingDeletedDirSyncWithInfo(canonRoot, map[string]os.FileInfo{canonContainDir: parentCache[syncDir]}, canonContainDir)
 			result.Next = cursor
 			result.Deferred = retiredMetadataDeferredSnapshotRoot
 			return result, nil
 		}
 		clearPendingDeletedDirSync(canonRoot, canonContainDir)
 	}
-	// Detect a root replacement/unmount between the leaf checks and forgetting
-	// metadata. ENOENT caused by a disappearing snapshot tree is not proof that
-	// each immutable object is gone.
+	// Detect a root replacement/unmount, parent replacement, candidate
+	// recreation during syncDir, or newly acquired pending pin before
+	// forgetting retired metadata.
 	finalRoot, err := fs.lstat(dir)
 	if err != nil || finalRoot == nil || !finalRoot.IsDir() || finalRoot.Mode()&os.ModeSymlink != 0 || !os.SameFile(rootInfo, finalRoot) {
 		result.Next = cursor
@@ -430,6 +511,29 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 			return result, nil
 		}
 	}
+	removedPaths := make([]string, 0, len(missingByPath))
+	for relPath := range missingByPath {
+		removedPaths = append(removedPaths, relPath)
+	}
+	sort.Strings(removedPaths)
+	for _, relPath := range removedPaths {
+		if err := ctx.Err(); err != nil {
+			return retiredMetadataSweepResult{Manifest: old, Next: cursor, Scanned: result.Scanned}, err
+		}
+		if hasCompetingPendingPin(canonRoot, relPath, nil, 0) {
+			result.Next = cursor
+			result.Deferred = retiredMetadataDeferredSnapshotRoot
+			return result, nil
+		}
+		abs := filepath.Join(dir, filepath.FromSlash(relPath))
+		if _, statErr := fs.lstat(abs); !os.IsNotExist(statErr) {
+			result.Next = cursor
+			result.Deferred = retiredMetadataDeferredSnapshotRoot
+			return result, nil
+		}
+	}
+	result.removedPaths = removedPaths
+	result.requiredParents = requiredParents
 
 	remove := make(map[int]struct{}, plannedRemovals)
 	for _, chunk := range chunks {

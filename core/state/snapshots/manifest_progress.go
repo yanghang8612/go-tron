@@ -1,7 +1,9 @@
 package snapshots
 
 import (
+	"fmt"
 	"os"
+	"path/filepath"
 )
 
 // Captured with the exact validated file observation. Decoded strings own
@@ -26,14 +28,49 @@ func updateManifestPruneProgressWithSync(dir string, blockNum, txNum, indexBlock
 	}
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
+	guard, err := captureManifestRootBindingGuard(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	canonRoot := guard.canonRoot
+	manifestPath := filepath.Join(canonRoot, ManifestFile)
+	manifestBeforeInfo, statErr := os.Lstat(manifestPath)
+	if os.IsNotExist(statErr) {
+		return nil
+	}
+	if statErr != nil {
+		return statErr
+	}
+	if !manifestBeforeInfo.Mode().IsRegular() {
+		return fmt.Errorf("snapshots: production manifest %q is not a regular file", manifestPath)
+	}
+	manifestBeforeFP := snapshotFileFingerprint(manifestBeforeInfo)
+
 	var evidence manifestProgressEvidence
-	prior, err := loadManifestFileMode(dir, true, true, &evidence)
+	prior, err := loadManifestFileMode(canonRoot, true, true, &evidence)
 	if os.IsNotExist(err) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	manifestAfterInfo, afterErr := os.Lstat(manifestPath)
+	if afterErr != nil || !manifestAfterInfo.Mode().IsRegular() || !snapshotFileIdentityMatches(manifestBeforeFP, snapshotFileFingerprint(manifestAfterInfo)) {
+		return fmt.Errorf("%w: production manifest %q changed during progress read", errPendingOutputPhysicalCheck, manifestPath)
+	}
+	guard.bindings = append(guard.bindings, verifiedPhysicalRefBinding{
+		relPath:  ManifestFile,
+		normRel:  ManifestFile,
+		physPath: manifestPath,
+		fp:       snapshotFileFingerprint(manifestAfterInfo),
+	})
+	if err := guard.revalidate(); err != nil {
+		return err
+	}
+
 	progress := Progress{}
 	if prior.Progress != nil {
 		progress = *prior.Progress
@@ -45,7 +82,10 @@ func updateManifestPruneProgressWithSync(dir string, blockNum, txNum, indexBlock
 	if next == progress {
 		// A previous rename may have succeeded before directory fsync failed.
 		// Reconfirm durability even when current bytes already contain this cursor.
-		return syncDir(dir)
+		if err := syncDir(canonRoot); err != nil {
+			return err
+		}
+		return guard.revalidate()
 	}
 	// Cache admission is not part of validation or ownership. An over-budget
 	// decode is still a private immutable catalog. Use the normal publisher
@@ -53,7 +93,7 @@ func updateManifestPruneProgressWithSync(dir string, blockNum, txNum, indexBlock
 	if !evidence.validUTF8 || prior.Generation == 0 || prior.PublishedUnix == 0 {
 		owned := cloneDecodedManifest(prior)
 		owned.Progress = &next
-		return publishManifestLockedWithSync(dir, owned, syncDir)
+		return publishManifestLockedWithSyncModeAndGuard(dir, owned, syncDir, false, guard)
 	}
 	m := *prior
 	m.Progress = &next
@@ -62,7 +102,7 @@ func updateManifestPruneProgressWithSync(dir string, blockNum, txNum, indexBlock
 	if err != nil {
 		return err
 	}
-	if err := writeManifestBytesWithSync(dir, data, syncDir); err != nil {
+	if err := writeManifestBytesWithSyncAndGuard(dir, data, syncDir, guard); err != nil {
 		return err
 	}
 	rememberManifestProgress(data, &m, evidence.stringSlack)

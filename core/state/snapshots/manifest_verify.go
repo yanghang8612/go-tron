@@ -136,14 +136,35 @@ func RestoreLatestFromVerifiedManifest(db ethdb.KeyValueWriter, dir string, expe
 }
 
 func RestoreLatestFromVerifiedManifestWithOptions(db ethdb.KeyValueWriter, dir string, expected ChainIdentity, opts RestoreVerifiedSnapshotOptions) (*RestoreVerifiedLatestResult, error) {
+	rootBinding, err := captureAuthenticatedSnapshotRootBinding(dir)
+	if err != nil {
+		return nil, err
+	}
 	manifest, report, err := VerifyRemoteProductionManifest(dir, expected)
 	if err != nil {
 		return nil, err
 	}
-	return restoreLatestFromVerifiedManifestWithOptions(db, dir, manifest, *report, opts)
+	if err := rootBinding.verify("verified latest restore"); err != nil {
+		return nil, err
+	}
+	return restoreLatestFromVerifiedManifestBoundWithOptions(db, dir, &rootBinding, manifest, *report, opts)
 }
 
 func restoreLatestFromVerifiedManifestWithOptions(db ethdb.KeyValueWriter, dir string, manifest *Manifest, report ManifestVerificationReport, opts RestoreVerifiedSnapshotOptions) (*RestoreVerifiedLatestResult, error) {
+	return restoreLatestFromVerifiedManifestBoundWithOptions(db, dir, nil, manifest, report, opts)
+}
+
+func restoreLatestFromVerifiedManifestBoundWithOptions(db ethdb.KeyValueWriter, dir string, rootBinding *authenticatedSnapshotRootBinding, manifest *Manifest, report ManifestVerificationReport, opts RestoreVerifiedSnapshotOptions) (*RestoreVerifiedLatestResult, error) {
+	var binding authenticatedSnapshotRootBinding
+	if rootBinding != nil {
+		binding = *rootBinding
+	} else {
+		var err error
+		binding, err = captureAuthenticatedSnapshotRootBinding(dir)
+		if err != nil {
+			return nil, err
+		}
+	}
 	mgr, err := OpenPinnedManager(dir, manifest)
 	if err != nil {
 		return nil, err
@@ -165,7 +186,7 @@ func restoreLatestFromVerifiedManifestWithOptions(db ethdb.KeyValueWriter, dir s
 	if err := rawdb.InvalidatePagedDelegationLayout(db); err != nil {
 		return nil, err
 	}
-	if err := mgr.RestoreLatestWithOptions(db, manifest.LatestStateTxNum, opts.ETL); err != nil {
+	if err := mgr.restoreLatestBoundWithOptions(db, manifest.LatestStateTxNum, opts.ETL, &binding); err != nil {
 		return nil, err
 	}
 	reader, ok := db.(ethdb.KeyValueReader)
@@ -173,6 +194,9 @@ func restoreLatestFromVerifiedManifestWithOptions(db ethdb.KeyValueWriter, dir s
 		return nil, fmt.Errorf("snapshots: restored snapshot boundary cannot be verified with write-only database")
 	}
 	if err := VerifyRestoredSnapshotBoundaryWithOptions(reader, mgr, manifest, opts.Boundary); err != nil {
+		return nil, err
+	}
+	if err := binding.verify("verified latest restore commit"); err != nil {
 		return nil, err
 	}
 	if opts.BeforePublish != nil {
@@ -197,14 +221,35 @@ func RestoreHistoryFromVerifiedManifest(db ethdb.KeyValueWriter, dir string, exp
 }
 
 func RestoreHistoryFromVerifiedManifestWithOptions(db ethdb.KeyValueWriter, dir string, expected ChainIdentity, opts RestoreVerifiedSnapshotOptions) (*RestoreVerifiedHistoryResult, error) {
+	rootBinding, err := captureAuthenticatedSnapshotRootBinding(dir)
+	if err != nil {
+		return nil, err
+	}
 	manifest, report, err := VerifyRemoteProductionManifest(dir, expected)
 	if err != nil {
 		return nil, err
 	}
-	return restoreHistoryFromVerifiedManifestWithOptions(db, dir, manifest, *report, opts)
+	if err := rootBinding.verify("verified history restore"); err != nil {
+		return nil, err
+	}
+	return restoreHistoryFromVerifiedManifestBoundWithOptions(db, dir, &rootBinding, manifest, *report, opts)
 }
 
 func restoreHistoryFromVerifiedManifestWithOptions(db ethdb.KeyValueWriter, dir string, manifest *Manifest, report ManifestVerificationReport, opts RestoreVerifiedSnapshotOptions) (*RestoreVerifiedHistoryResult, error) {
+	return restoreHistoryFromVerifiedManifestBoundWithOptions(db, dir, nil, manifest, report, opts)
+}
+
+func restoreHistoryFromVerifiedManifestBoundWithOptions(db ethdb.KeyValueWriter, dir string, rootBinding *authenticatedSnapshotRootBinding, manifest *Manifest, report ManifestVerificationReport, opts RestoreVerifiedSnapshotOptions) (*RestoreVerifiedHistoryResult, error) {
+	var binding authenticatedSnapshotRootBinding
+	if rootBinding != nil {
+		binding = *rootBinding
+	} else {
+		var err error
+		binding, err = captureAuthenticatedSnapshotRootBinding(dir)
+		if err != nil {
+			return nil, err
+		}
+	}
 	mgr, err := OpenPinnedManager(dir, manifest)
 	if err != nil {
 		return nil, err
@@ -216,7 +261,7 @@ func restoreHistoryFromVerifiedManifestWithOptions(db ethdb.KeyValueWriter, dir 
 	if err := rawdb.InvalidatePagedDelegationLayout(db); err != nil {
 		return nil, err
 	}
-	restored, err := mgr.RestoreStateDomainHistoryWithOptions(db, manifest.VisibleTxStart, manifest.VisibleTxEnd, opts.ETL)
+	restored, err := mgr.restoreStateDomainHistoryBoundWithOptions(context.Background(), db, manifest.VisibleTxStart, manifest.VisibleTxEnd, opts.ETL, true, &binding)
 	if err != nil {
 		return nil, err
 	}
@@ -237,14 +282,35 @@ func RestoreSnapshotFromVerifiedManifest(db ethdb.KeyValueWriter, dir string, ex
 }
 
 func RestoreSnapshotFromVerifiedManifestWithOptions(db ethdb.KeyValueWriter, dir string, expected ChainIdentity, opts RestoreVerifiedSnapshotOptions) (*RestoreVerifiedSnapshotResult, error) {
+	rootBinding, err := captureAuthenticatedSnapshotRootBinding(dir)
+	if err != nil {
+		return nil, err
+	}
 	manifest, report, err := VerifyRemoteProductionManifest(dir, expected)
 	if err != nil {
 		return nil, err
 	}
-	return restoreSnapshotFromVerifiedManifestWithOptions(db, dir, manifest, *report, opts)
+	if err := rootBinding.verify("verified snapshot restore"); err != nil {
+		return nil, err
+	}
+	return restoreSnapshotFromVerifiedManifestBoundWithOptions(db, dir, &rootBinding, manifest, *report, opts)
 }
 
 func restoreSnapshotFromVerifiedManifestWithOptions(db ethdb.KeyValueWriter, dir string, manifest *Manifest, report ManifestVerificationReport, opts RestoreVerifiedSnapshotOptions) (*RestoreVerifiedSnapshotResult, error) {
+	return restoreSnapshotFromVerifiedManifestBoundWithOptions(db, dir, nil, manifest, report, opts)
+}
+
+func restoreSnapshotFromVerifiedManifestBoundWithOptions(db ethdb.KeyValueWriter, dir string, rootBinding *authenticatedSnapshotRootBinding, manifest *Manifest, report ManifestVerificationReport, opts RestoreVerifiedSnapshotOptions) (*RestoreVerifiedSnapshotResult, error) {
+	var binding authenticatedSnapshotRootBinding
+	if rootBinding != nil {
+		binding = *rootBinding
+	} else {
+		var err error
+		binding, err = captureAuthenticatedSnapshotRootBinding(dir)
+		if err != nil {
+			return nil, err
+		}
+	}
 	mgr, err := OpenPinnedManager(dir, manifest)
 	if err != nil {
 		return nil, err
@@ -264,7 +330,7 @@ func restoreSnapshotFromVerifiedManifestWithOptions(db ethdb.KeyValueWriter, dir
 	if err := rawdb.InvalidatePagedDelegationLayout(db); err != nil {
 		return nil, err
 	}
-	if err := mgr.RestoreLatestWithOptions(db, manifest.LatestStateTxNum, opts.ETL); err != nil {
+	if err := mgr.restoreLatestBoundWithOptions(db, manifest.LatestStateTxNum, opts.ETL, &binding); err != nil {
 		return nil, err
 	}
 	reader, ok := db.(ethdb.KeyValueReader)
@@ -277,7 +343,7 @@ func restoreSnapshotFromVerifiedManifestWithOptions(db ethdb.KeyValueWriter, dir
 	restoredHistory := &RestoreStateDomainHistoryResult{}
 	skipHistory := opts.Profile == FetchProfileFull || opts.Profile == FetchProfileMinimal || opts.Profile == FetchProfileBlocks
 	if !skipHistory {
-		restoredHistory, err = mgr.RestoreStateDomainHistoryWithOptions(db, manifest.VisibleTxStart, manifest.VisibleTxEnd, opts.ETL)
+		restoredHistory, err = mgr.restoreStateDomainHistoryBoundWithOptions(context.Background(), db, manifest.VisibleTxStart, manifest.VisibleTxEnd, opts.ETL, true, &binding)
 		if err != nil {
 			return nil, err
 		}
@@ -297,6 +363,9 @@ func restoreSnapshotFromVerifiedManifestWithOptions(db ethdb.KeyValueWriter, dir
 			}
 			restoredHistory.TxRangesRestored = 1
 		}
+	}
+	if err := binding.verify("verified snapshot restore commit"); err != nil {
+		return nil, err
 	}
 	if opts.BeforePublish != nil {
 		if err := opts.BeforePublish(staged, manifest); err != nil {
@@ -426,6 +495,16 @@ func VerifyLoadedManifestFiles(dir string, manifest *Manifest, opts VerifyManife
 	}
 	report := &ManifestVerificationReport{}
 	manifest = manifestLookupView(manifest)
+	var rootBinding authenticatedSnapshotRootBinding
+	var hasRootBinding bool
+	if dir != "" && (len(manifest.Segments) > 0 || (opts.CheckRetired && len(manifest.Retired) > 0)) {
+		var bindErr error
+		rootBinding, bindErr = captureAuthenticatedSnapshotRootBinding(dir)
+		if bindErr != nil {
+			return nil, bindErr
+		}
+		hasRootBinding = true
+	}
 	// Binary state history is checked as one authenticated triple below. Running
 	// its three registered checkers first would decode the history twice and the
 	// second pass is the only one that can prove companion coverage.
@@ -492,6 +571,11 @@ func VerifyLoadedManifestFiles(dir string, manifest *Manifest, opts VerifyManife
 				return nil, err
 			}
 			report.RetiredSegments++
+		}
+	}
+	if hasRootBinding {
+		if err := rootBinding.verify("manifest verification"); err != nil {
+			return nil, err
 		}
 	}
 	return report, nil
@@ -636,7 +720,11 @@ func verifyManifestLatestBinarySidecarSet(ctx context.Context, dir string, manif
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	segFile, segHeader, segStat, segCanon, segNormRel, path, segFP, err := checkAndOpenAuthenticatedLatestBinarySegmentContext(ctx, dir, ref)
+	rootBinding, err := captureAuthenticatedSnapshotRootBinding(dir)
+	if err != nil {
+		return err
+	}
+	segFile, segHeader, segStat, segNormRel, path, segFP, err := checkAndOpenAuthenticatedLatestBinarySegmentBoundContext(ctx, rootBinding, ref)
 	if err != nil {
 		return err
 	}
@@ -645,7 +733,7 @@ func verifyManifestLatestBinarySidecarSet(ctx context.Context, dir string, manif
 	if cfg.HasLatestAccessor {
 		accessorRef, ok := latestBinaryAccessorRef(manifest, ref)
 		if ok {
-			accessorFile, accessorHeader, accStat, accCanon, accNormRel, accPhys, accFP, err := checkAndOpenAuthenticatedLatestBinaryAccessorContext(ctx, dir, accessorRef)
+			accessorFile, accessorHeader, accStat, accNormRel, accPhys, accFP, err := checkAndOpenAuthenticatedLatestBinaryAccessorBoundContext(ctx, rootBinding, accessorRef)
 			if err != nil {
 				return err
 			}
@@ -659,7 +747,7 @@ func verifyManifestLatestBinarySidecarSet(ctx context.Context, dir string, manif
 			if err := verifyAuthenticatedOpenFileUnchanged(accessorFile, accStat, accFP, accessorRef.Path); err != nil {
 				return err
 			}
-			if err := verifyAuthenticatedSnapshotPathStillBound(accCanon, accNormRel, accPhys, accStat, accessorRef.Path); err != nil {
+			if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, accNormRel, accPhys, accStat, accessorRef.Path); err != nil {
 				return err
 			}
 		}
@@ -669,7 +757,7 @@ func verifyManifestLatestBinarySidecarSet(ctx context.Context, dir string, manif
 		if !ok {
 			return fmt.Errorf("snapshots: binary latest %q missing required btree %q", ref.Path, latestBinaryBTreePath(ref.Path))
 		}
-		btreeFile, btreeHeader, btStat, btCanon, btNormRel, btPhys, btFP, err := checkAndOpenAuthenticatedLatestBinaryBTreeContext(ctx, dir, btreeRef)
+		btreeFile, btreeHeader, btStat, btNormRel, btPhys, btFP, err := checkAndOpenAuthenticatedLatestBinaryBTreeBoundContext(ctx, rootBinding, btreeRef)
 		if err != nil {
 			return err
 		}
@@ -683,14 +771,17 @@ func verifyManifestLatestBinarySidecarSet(ctx context.Context, dir string, manif
 		if err := verifyAuthenticatedOpenFileUnchanged(btreeFile, btStat, btFP, btreeRef.Path); err != nil {
 			return err
 		}
-		if err := verifyAuthenticatedSnapshotPathStillBound(btCanon, btNormRel, btPhys, btStat, btreeRef.Path); err != nil {
+		if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, btNormRel, btPhys, btStat, btreeRef.Path); err != nil {
 			return err
 		}
 	}
 	if err := verifyAuthenticatedOpenFileUnchanged(segFile, segStat, segFP, ref.Path); err != nil {
 		return err
 	}
-	return verifyAuthenticatedSnapshotPathStillBound(segCanon, segNormRel, path, segStat, ref.Path)
+	if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, segNormRel, path, segStat, ref.Path); err != nil {
+		return err
+	}
+	return rootBinding.verify(ref.Path)
 }
 
 func verifyManifestEventLogSidecarsContext(ctx context.Context, dir string, manifest *Manifest) error {

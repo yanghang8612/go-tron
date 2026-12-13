@@ -950,22 +950,86 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 	if !staging && historyStagingColdRetentionActive(canonRoot) {
 		return nil
 	}
-
+	rootInfo, rootErr := os.Lstat(canonRoot)
+	if rootErr != nil {
+		return rootErr
+	}
+	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("snapshots: snapshot root %q is not a physical directory", canonRoot)
+	}
+	manifestInfoBefore, me := os.Lstat(filepath.Join(canonRoot, ManifestFile))
+	if me != nil {
+		return me
+	}
+	manifestBeforeFP := snapshotFileFingerprint(manifestInfoBefore)
 	manifest, err := loadProductionManifestReadOnly(canonRoot)
 	if err != nil {
 		return err
 	}
+	// Capture candidate physical paths and original fingerprints BEFORE syncDir
+	// so a same-size replacement or external tier symlink redirect occurring
+	// during syncDir cannot be adopted as the deletion target.
+	type preSyncTarget struct {
+		normRel  string
+		physPath string
+		fp       verifiedSnapshotFileFingerprint
+		exists   bool
+	}
+	preSyncTargets := make(map[string]preSyncTarget, len(candidates)*3)
+	for _, candidate := range candidates {
+		for _, ref := range append([]SegmentRef{candidate.history}, candidate.companions...) {
+			if ref.Path == "" {
+				continue
+			}
+			if _, seen := preSyncTargets[ref.Path]; seen {
+				continue
+			}
+			normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
+			if pathErr != nil {
+				return fmt.Errorf("snapshots: validate obsolete segment %q before sync: %w", ref.Path, pathErr)
+			}
+			info, statErr := os.Lstat(physPath)
+			if os.IsNotExist(statErr) {
+				preSyncTargets[ref.Path] = preSyncTarget{normRel: normRel, physPath: physPath, exists: false}
+				continue
+			}
+			if statErr != nil {
+				return fmt.Errorf("snapshots: stat obsolete segment %q before sync: %w", ref.Path, statErr)
+			}
+			if !info.Mode().IsRegular() || (ref.Size > 0 && uint64(info.Size()) != ref.Size) {
+				preSyncTargets[ref.Path] = preSyncTarget{normRel: normRel, physPath: physPath, exists: false}
+				continue
+			}
+			preSyncTargets[ref.Path] = preSyncTarget{
+				normRel:  normRel,
+				physPath: physPath,
+				fp:       snapshotFileFingerprint(info),
+				exists:   true,
+			}
+		}
+	}
+
 	if err := syncDir(canonRoot); err != nil {
 		return err
 	}
 	if err := syncPublishedSnapshotManifestsDir(canonRoot); err != nil {
 		return fmt.Errorf("snapshots: sync published manifests before compaction cleanup: %w", err)
 	}
+	if curCanon, rErr := resolveSnapshotRootStrict(dir); rErr != nil || curCanon != canonRoot {
+		return nil
+	}
+	if curRoot, rErr := os.Lstat(canonRoot); rErr != nil || !curRoot.IsDir() || curRoot.Mode()&os.ModeSymlink != 0 || !os.SameFile(rootInfo, curRoot) {
+		return nil
+	}
+	if manifestInfoAfter, mErr := os.Lstat(filepath.Join(canonRoot, ManifestFile)); mErr != nil || !snapshotFileIdentityMatches(manifestBeforeFP, snapshotFileFingerprint(manifestInfoAfter)) {
+		return nil
+	}
 	if hasPendingSnapshotBuild(canonRoot) {
 		return nil
 	}
 	keep := make(map[string]struct{}, len(manifest.Segments)+len(newRefs))
 	keepPhys := make(map[string]struct{}, len(manifest.Segments)+len(newRefs))
+	keepByBase := make(map[string][]os.FileInfo, len(manifest.Segments)+len(newRefs))
 	keepDirCache := make(map[string]string, 8)
 	var allBindings []protectedManifestDirBinding
 	addKeep := func(ref SegmentRef) error {
@@ -973,11 +1037,15 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 			return nil
 		}
 		keep[ref.Path] = struct{}{}
-		phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, keepDirCache, &allBindings)
+		phys, leafInfo, physErr := resolveRefPhysicalPathStrictCachedWithInfo(canonRoot, ref.Path, keepDirCache, &allBindings)
 		if physErr != nil {
 			return fmt.Errorf("snapshots: resolve active segment %q before compaction cleanup: %w", ref.Path, physErr)
 		}
 		keepPhys[phys] = struct{}{}
+		if leafInfo != nil {
+			base := protectedManifestBaseKey(ref.Path)
+			keepByBase[base] = append(keepByBase[base], leafInfo)
+		}
 		return nil
 	}
 	for _, ref := range manifest.Segments {
@@ -1038,17 +1106,19 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 			}
 		}
 	}
-	rootInfo, rootErr := os.Lstat(canonRoot)
-	if rootErr != nil {
-		return rootErr
-	}
-	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("snapshots: snapshot root %q is not a physical directory", canonRoot)
-	}
 	deletedDirs := make(map[string]struct{})
+	deletedDirInfos := make(map[string]os.FileInfo)
 	recordDeletedDirs := func(normRel, physPath string) {
-		deletedDirs[filepath.Clean(filepath.Dir(physPath))] = struct{}{}
-		deletedDirs[filepath.Clean(filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(normRel))))] = struct{}{}
+		physDir := filepath.Clean(filepath.Dir(physPath))
+		logDir := filepath.Clean(filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(normRel))))
+		for _, d := range []string{physDir, logDir} {
+			deletedDirs[d] = struct{}{}
+			if _, ok := deletedDirInfos[d]; !ok {
+				if st, stErr := os.Lstat(d); stErr == nil && st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
+					deletedDirInfos[d] = st
+				}
+			}
+		}
 	}
 	verifyBeforeRemove := func(relPath, normRel, wantPhys string, wantFP verifiedSnapshotFileFingerprint) bool {
 		if hook := testAfterEvictBeforeRemoveHook; hook != nil {
@@ -1058,6 +1128,9 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 			return false
 		}
 		if curRoot, rErr := os.Lstat(canonRoot); rErr != nil || !curRoot.IsDir() || curRoot.Mode()&os.ModeSymlink != 0 || !os.SameFile(rootInfo, curRoot) {
+			return false
+		}
+		if curManifest, mErr := os.Lstat(filepath.Join(canonRoot, ManifestFile)); mErr != nil || !snapshotFileIdentityMatches(manifestBeforeFP, snapshotFileFingerprint(curManifest)) {
 			return false
 		}
 		dirsOK, dirErr := verifySnapshotDirBindings(canonRoot, allBindings)
@@ -1070,6 +1143,9 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 		}
 		curInfo, statErr := os.Lstat(wantPhys)
 		if statErr != nil || !curInfo.Mode().IsRegular() {
+			return false
+		}
+		if fileInfoMatchesAny(curInfo, keepByBase[protectedManifestBaseKey(normRel)]) {
 			return false
 		}
 		return snapshotFileIdentityMatches(wantFP, snapshotFileFingerprint(curInfo))
@@ -1086,15 +1162,22 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 			if _, ok := keep[ref.Path]; ok {
 				continue
 			}
+			pre, hasPre := preSyncTargets[ref.Path]
+			if !hasPre || !pre.exists {
+				continue
+			}
 			normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
 			if pathErr != nil {
 				loopErr = fmt.Errorf("snapshots: validate obsolete segment %q before remove: %w", ref.Path, pathErr)
 				break
 			}
+			if physPath != pre.physPath {
+				continue
+			}
 			if _, ok := keepPhys[physPath]; ok {
 				continue
 			}
-			beforeInfo, statErr := os.Lstat(physPath)
+			afterSyncInfo, statErr := os.Lstat(physPath)
 			if os.IsNotExist(statErr) {
 				continue
 			}
@@ -1102,10 +1185,16 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 				loopErr = fmt.Errorf("snapshots: stat obsolete segment %q before remove: %w", ref.Path, statErr)
 				break
 			}
-			if !beforeInfo.Mode().IsRegular() || (ref.Size > 0 && uint64(beforeInfo.Size()) != ref.Size) {
+			if !afterSyncInfo.Mode().IsRegular() || (ref.Size > 0 && uint64(afterSyncInfo.Size()) != ref.Size) {
 				continue
 			}
-			beforeFP := snapshotFileFingerprint(beforeInfo)
+			if !snapshotFileIdentityMatches(pre.fp, snapshotFileFingerprint(afterSyncInfo)) {
+				continue
+			}
+			if fileInfoMatchesAny(afterSyncInfo, keepByBase[protectedManifestBaseKey(normRel)]) {
+				continue
+			}
+			beforeFP := pre.fp
 			if err := func() error {
 				endDelete, canDelete := beginPendingOutputDelete(canonRoot, normRel)
 				if !canDelete {
@@ -1143,6 +1232,7 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 						if !verifyBeforeRemove(ref.Path, normRel, physPath, beforeFP) {
 							return nil
 						}
+						recordDeletedDirs(normRel, physPath)
 						if err := os.Remove(physPath); err != nil {
 							if os.IsNotExist(err) {
 								return nil
@@ -1165,13 +1255,13 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 				if !verifyBeforeRemove(ref.Path, normRel, physPath, beforeFP) {
 					return nil
 				}
+				recordDeletedDirs(normRel, physPath)
 				if err := os.Remove(physPath); err != nil {
 					if os.IsNotExist(err) {
 						return nil
 					}
 					return fmt.Errorf("snapshots: remove obsolete segment %q: %w", ref.Path, err)
 				}
-				recordDeletedDirs(normRel, physPath)
 				return nil
 			}(); err != nil {
 				loopErr = err
@@ -1179,7 +1269,7 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 			}
 		}
 	}
-	if syncErr := flushDeletedDirsWithSync(canonRoot, deletedDirs, syncDir); syncErr != nil {
+	if _, syncErr := flushDeletedDirsWithSyncTracking(canonRoot, deletedDirs, deletedDirInfos, syncDir); syncErr != nil {
 		wrappedSync := fmt.Errorf("snapshots: sync compaction cleanup directory: %w", syncErr)
 		if loopErr != nil {
 			return errors.Join(loopErr, wrappedSync)

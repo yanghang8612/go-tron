@@ -251,13 +251,14 @@ func TestEventLogCompactionDeferredRetiredTrimPiggybacksSinglePublish(t *testing
 		t.Fatalf("pass 1 unexpected single-publish state: %+v initGen=%d", res1, initM.Generation)
 	}
 
-	// Pass 2: piggybacking PendingRetiredTrim trims pass 1's 4 retired entries in ONE publish (gen + 2).
+	// Pass 2: piggybacking PendingRetiredTrimRefs trims pass 1's 4 retired entries in ONE publish (gen + 2).
 	res2, err := CompactEventLogs(dir, EventLogCompactionConfig{
-		TargetBlocks:       20,
-		MaxSourceSegments:  2,
-		VerificationCache:  cache,
-		DeferRetiredTrim:   true,
-		PendingRetiredTrim: res1.UnlinkedPaths,
+		TargetBlocks:           20,
+		MaxSourceSegments:      2,
+		VerificationCache:      cache,
+		DeferRetiredTrim:       true,
+		PendingRetiredTrim:     res1.UnlinkedPaths,
+		PendingRetiredTrimRefs: res1.UnlinkedRefs,
 	})
 	if err != nil || !res2.Compacted {
 		t.Fatalf("pass 2: %+v err=%v", res2, err)

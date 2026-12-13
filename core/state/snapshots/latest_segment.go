@@ -1162,9 +1162,21 @@ func checkLatestBTreeSegmentContext(ctx context.Context, dir string, ref Segment
 }
 
 func checkAndOpenAuthenticatedLatestBinaryBTreeContext(ctx context.Context, dir string, ref SegmentRef) (*os.File, latestBinaryBTreeHeader, os.FileInfo, string, string, string, verifiedSnapshotFileFingerprint, error) {
-	file, stat, canonRoot, normRel, path, fp, err := openAuthenticatedLatestBinaryFileContext(ctx, dir, ref)
+	binding, err := captureAuthenticatedSnapshotRootBinding(dir)
 	if err != nil {
 		return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	file, header, stat, normRel, path, fp, err := checkAndOpenAuthenticatedLatestBinaryBTreeBoundContext(ctx, binding, ref)
+	if err != nil {
+		return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	return file, header, stat, binding.canonRoot, normRel, path, fp, nil
+}
+
+func checkAndOpenAuthenticatedLatestBinaryBTreeBoundContext(ctx context.Context, binding authenticatedSnapshotRootBinding, ref SegmentRef) (*os.File, latestBinaryBTreeHeader, os.FileInfo, string, string, verifiedSnapshotFileFingerprint, error) {
+	file, stat, normRel, path, fp, err := openAuthenticatedLatestBinaryFileBoundContext(ctx, binding, ref)
+	if err != nil {
+		return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
 	closeOnErr := true
 	defer func() {
@@ -1174,12 +1186,12 @@ func checkAndOpenAuthenticatedLatestBinaryBTreeContext(ctx context.Context, dir 
 	}()
 	header, err := openLatestBinaryBTreeReaderFromFile(file, stat, ref)
 	if err != nil {
-		return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+		return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
 	size := uint64(stat.Size())
 	payloadStart := latestBinaryBTreeHeaderSize + header.count*8
 	if payloadStart > size {
-		return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q payload starts at %d beyond size %d", ref.Path, payloadStart, size)
+		return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q payload starts at %d beyond size %d", ref.Path, payloadStart, size)
 	}
 	var prev []byte
 	var prevOrdinal uint64
@@ -1187,48 +1199,48 @@ func checkAndOpenAuthenticatedLatestBinaryBTreeContext(ctx context.Context, dir 
 	var payloadEnd = payloadStart
 	for i := uint64(0); i < header.count; i++ {
 		if err := contextError(ctx); err != nil {
-			return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+			return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 		}
 		entryOffset, err := readLatestBinaryBTreeEntryOffsetAt(file, i)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q missing entry %d", ref.Path, i)
+				return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q missing entry %d", ref.Path, i)
 			}
-			return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+			return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 		}
 		if entryOffset < payloadStart || entryOffset >= size {
-			return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q entry %d offset %d outside payload [%d,%d)", ref.Path, i, entryOffset, payloadStart, size)
+			return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q entry %d offset %d outside payload [%d,%d)", ref.Path, i, entryOffset, payloadStart, size)
 		}
 		if entryOffset != payloadEnd {
-			return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q entry %d offset=%d, want contiguous payload offset %d", ref.Path, i, entryOffset, payloadEnd)
+			return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q entry %d offset=%d, want contiguous payload offset %d", ref.Path, i, entryOffset, payloadEnd)
 		}
 		if i > 0 && entryOffset <= prevEntryOffset {
-			return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q entry offsets are not increasing", ref.Path)
+			return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q entry offsets are not increasing", ref.Path)
 		}
 		entry, err := readLatestBinaryBTreeEntryAtOffset(file, entryOffset, size)
 		if err != nil {
-			return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+			return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 		}
 		if len(entry.key) == 0 {
-			return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q entry %d has empty key", ref.Path, i)
+			return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q entry %d has empty key", ref.Path, i)
 		}
 		entryEnd := entryOffset + uint64(20+len(entry.key))
 		if entryEnd < entryOffset || entryEnd > size {
-			return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q entry %d payload ends at %d beyond size %d", ref.Path, i, entryEnd, size)
+			return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q entry %d payload ends at %d beyond size %d", ref.Path, i, entryEnd, size)
 		}
 		if entry.segmentOffset < latestBinaryHeaderSize {
-			return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q entry %d has invalid segment offset %d", ref.Path, i, entry.segmentOffset)
+			return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q entry %d has invalid segment offset %d", ref.Path, i, entry.segmentOffset)
 		}
 		wantOrdinal := i * header.blockSize
 		if entry.ordinal != wantOrdinal {
-			return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q entry %d ordinal=%d, want %d", ref.Path, i, entry.ordinal, wantOrdinal)
+			return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q entry %d ordinal=%d, want %d", ref.Path, i, entry.ordinal, wantOrdinal)
 		}
 		if i > 0 {
 			if bytes.Compare(prev, entry.key) >= 0 {
-				return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q entries are not sorted", ref.Path)
+				return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q entries are not sorted", ref.Path)
 			}
 			if entry.ordinal <= prevOrdinal {
-				return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q ordinals are not increasing", ref.Path)
+				return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q ordinals are not increasing", ref.Path)
 			}
 		}
 		prev = entry.key
@@ -1237,16 +1249,19 @@ func checkAndOpenAuthenticatedLatestBinaryBTreeContext(ctx context.Context, dir 
 		payloadEnd = entryEnd
 	}
 	if payloadEnd != size {
-		return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q has %d trailing payload bytes", ref.Path, size-payloadEnd)
+		return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest btree %q has %d trailing payload bytes", ref.Path, size-payloadEnd)
 	}
 	if err := verifyAuthenticatedOpenFileUnchanged(file, stat, fp, ref.Path); err != nil {
-		return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+		return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
-	if err := verifyAuthenticatedSnapshotPathStillBound(canonRoot, normRel, path, stat, ref.Path); err != nil {
-		return nil, latestBinaryBTreeHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	if err := verifyAuthenticatedSnapshotPathStillBound(binding.canonRoot, normRel, path, stat, ref.Path); err != nil {
+		return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	if err := binding.verify(ref.Path); err != nil {
+		return nil, latestBinaryBTreeHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
 	closeOnErr = false
-	return file, header, stat, canonRoot, normRel, path, fp, nil
+	return file, header, stat, normRel, path, fp, nil
 }
 
 func OpenManager(dir string) (*Manager, error) {
@@ -1522,12 +1537,25 @@ func (m *Manager) RestoreLatest(db ethdb.KeyValueWriter, txNum uint64) error {
 }
 
 func (m *Manager) RestoreLatestWithOptions(db ethdb.KeyValueWriter, txNum uint64, opts RestoreETLOptions) error {
+	return m.restoreLatestBoundWithOptions(db, txNum, opts, nil)
+}
+
+func (m *Manager) restoreLatestBoundWithOptions(db ethdb.KeyValueWriter, txNum uint64, opts RestoreETLOptions, rootBinding *authenticatedSnapshotRootBinding) error {
 	manifest, err := m.currentManifest()
 	if err != nil {
 		return err
 	}
 	if manifest == nil {
 		return nil
+	}
+	var binding authenticatedSnapshotRootBinding
+	if rootBinding != nil {
+		binding = *rootBinding
+	} else {
+		binding, err = captureAuthenticatedSnapshotRootBinding(m.dir)
+		if err != nil {
+			return err
+		}
 	}
 	collector, err := etl.NewCollector(opts.collectorOptions())
 	if err != nil {
@@ -1548,10 +1576,13 @@ func (m *Manager) RestoreLatestWithOptions(db ethdb.KeyValueWriter, txNum uint64
 	restoreWriter := ethdb.KeyValueWriter(collector)
 	for _, ref := range refs {
 		if isLatestBinarySegmentPath(ref.Path) {
-			if err := restoreLatestBinarySegmentToStore(m.dir, ref, newRawDBLatestHotRestoreStore(restoreWriter)); err != nil {
+			if err := restoreLatestBinarySegmentToStoreBound(binding, ref, newRawDBLatestHotRestoreStore(restoreWriter)); err != nil {
 				return fmt.Errorf("restore %s segment %q: %w", ref.normalizedDataset(), ref.Path, err)
 			}
 			continue
+		}
+		if err := binding.verify(ref.Path); err != nil {
+			return err
 		}
 		seg, err := m.load(ref)
 		if err != nil {
@@ -1560,6 +1591,9 @@ func (m *Manager) RestoreLatestWithOptions(db ethdb.KeyValueWriter, txNum uint64
 		if err := seg.Restore(restoreWriter); err != nil {
 			return fmt.Errorf("restore %s segment %q: %w", ref.normalizedDataset(), ref.Path, err)
 		}
+	}
+	if err := binding.verify("latest restore"); err != nil {
+		return err
 	}
 	if _, err := collector.Load(db); err != nil {
 		return fmt.Errorf("snapshots: load latest restore ETL collector: %w", err)

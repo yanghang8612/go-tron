@@ -1710,55 +1710,77 @@ func verifyStateDomainChangeBinaryCompanionChecksumsContext(ctx context.Context,
 // from the already-open authenticated descriptor.
 var testAfterBinaryAuthBeforeReadHook func(physPath string)
 
-func openAuthenticatedHistoryBinaryFileContext(ctx context.Context, dir string, ref SegmentRef, requireChecksum bool) (*os.File, os.FileInfo, string, string, string, verifiedSnapshotFileFingerprint, error) {
+type nonClosingHistorySegmentReader struct {
+	historySegmentReader
+}
+
+func (nonClosingHistorySegmentReader) Close() error { return nil }
+
+func openAuthenticatedHistoryBinaryFileBoundContext(ctx context.Context, binding authenticatedSnapshotRootBinding, ref SegmentRef, requireChecksum bool) (*os.File, os.FileInfo, string, string, verifiedSnapshotFileFingerprint, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+		return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
 	if requireChecksum && strings.TrimSpace(ref.Checksum) == "" {
-		return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: segment %q has no checksum", ref.Path)
+		return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: segment %q has no checksum", ref.Path)
 	}
-	f, canonRoot, normRel, physPath, preStat, err := openSnapshotRegularFileStrict(dir, ref.Path)
+	f, normRel, physPath, preStat, err := openSnapshotRegularFileStrictBound(binding, ref.Path)
 	if err != nil {
-		return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+		return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
 	if ref.Size != 0 && uint64(preStat.Size()) != ref.Size {
 		_ = f.Close()
-		return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: segment %q size %d, want %d", ref.Path, preStat.Size(), ref.Size)
+		return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: segment %q size %d, want %d", ref.Path, preStat.Size(), ref.Size)
 	}
 	preFP := snapshotFileFingerprint(preStat)
 	if ref.Checksum != "" {
 		h := sha256.New()
 		if _, err := copyStateDomainChangeHistoryData(h, contextReader{ctx: ctx, r: f}); err != nil {
 			_ = f.Close()
-			return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+			return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 		}
 		if hook := testDuringImmutableFileHashHook; hook != nil {
 			hook(physPath)
 		}
 		if got := "sha256:" + hex.EncodeToString(h.Sum(nil)); got != ref.Checksum {
 			_ = f.Close()
-			return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: segment %q checksum %s, want %s", ref.Path, got, ref.Checksum)
+			return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: segment %q checksum %s, want %s", ref.Path, got, ref.Checksum)
 		}
 		if err := verifyAuthenticatedOpenFileUnchanged(f, preStat, preFP, ref.Path); err != nil {
 			_ = f.Close()
-			return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+			return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 		}
-		if err := verifyAuthenticatedSnapshotPathStillBound(canonRoot, normRel, physPath, preStat, ref.Path); err != nil {
+		if err := binding.verify(ref.Path); err != nil {
 			_ = f.Close()
-			return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+			return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+		}
+		if err := verifyAuthenticatedSnapshotPathStillBound(binding.canonRoot, normRel, physPath, preStat, ref.Path); err != nil {
+			_ = f.Close()
+			return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 		}
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			_ = f.Close()
-			return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+			return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 		}
 	}
 	if hook := testAfterBinaryAuthBeforeReadHook; hook != nil {
 		hook(physPath)
 	}
-	return f, preStat, canonRoot, normRel, physPath, preFP, nil
+	return f, preStat, normRel, physPath, preFP, nil
+}
+
+func openAuthenticatedHistoryBinaryFileContext(ctx context.Context, dir string, ref SegmentRef, requireChecksum bool) (*os.File, os.FileInfo, string, string, string, verifiedSnapshotFileFingerprint, error) {
+	binding, err := captureAuthenticatedSnapshotRootBinding(dir)
+	if err != nil {
+		return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	f, preStat, normRel, physPath, preFP, err := openAuthenticatedHistoryBinaryFileBoundContext(ctx, binding, ref, requireChecksum)
+	if err != nil {
+		return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	return f, preStat, binding.canonRoot, normRel, physPath, preFP, nil
 }
 
 func verifyStateDomainChangeBinaryCompanionsAgainstSegmentContext(ctx context.Context, dir string, historyRef, indexRef, accessorRef SegmentRef) error {
@@ -1787,20 +1809,25 @@ func verifyStateDomainChangeBinaryCompanionsAgainstSegmentContext(ctx context.Co
 		return err
 	}
 
-	// Open and strictly authenticate each file ONCE (rejecting leaf symlinks and
-	// intra-root aliases even when checksums are omitted), then consume those
-	// exact authenticated descriptors directly with zero close-and-reopen window.
-	segRaw, segStat, segCanon, segNormRel, segPhys, segFP, err := openAuthenticatedHistoryBinaryFileContext(ctx, dir, historyRef, false)
+	// Pin ONE operation-wide supplied-dir -> canonical-root binding and open
+	// each file ONCE, rejecting leaf symlinks and intra-root aliases, then
+	// attach the already-authenticated V6/V7 accessor directly to the segment
+	// reader so no companion path is ever reopened from disk.
+	rootBinding, err := captureAuthenticatedSnapshotRootBinding(dir)
 	if err != nil {
 		return err
 	}
-	segment, segmentSize, segmentHeader, err := openHistorySegmentFromFileContext(ctx, dir, historyRef, segRaw, segStat, cbCacheBlocks, true)
+	segRaw, segStat, segNormRel, segPhys, segFP, err := openAuthenticatedHistoryBinaryFileBoundContext(ctx, rootBinding, historyRef, false)
+	if err != nil {
+		return err
+	}
+	segment, segmentSize, segmentHeader, err := openHistorySegmentFromFileContext(ctx, rootBinding.canonRoot, historyRef, segRaw, segStat, cbCacheBlocks, false)
 	if err != nil {
 		return err
 	}
 	defer segment.Close()
 
-	idxRaw, idxStat, idxCanon, idxNormRel, idxPhys, idxFP, err := openAuthenticatedHistoryBinaryFileContext(ctx, dir, indexRef, false)
+	idxRaw, idxStat, idxNormRel, idxPhys, idxFP, err := openAuthenticatedHistoryBinaryFileBoundContext(ctx, rootBinding, indexRef, false)
 	if err != nil {
 		return err
 	}
@@ -1810,7 +1837,7 @@ func verifyStateDomainChangeBinaryCompanionsAgainstSegmentContext(ctx context.Co
 	}
 	defer indexFile.Close()
 
-	accRaw, accStat, accCanon, accNormRel, accPhys, accFP, err := openAuthenticatedHistoryBinaryFileContext(ctx, dir, accessorRef, true)
+	accRaw, accStat, accNormRel, accPhys, accFP, err := openAuthenticatedHistoryBinaryFileBoundContext(ctx, rootBinding, accessorRef, true)
 	if err != nil {
 		return err
 	}
@@ -1819,6 +1846,17 @@ func verifyStateDomainChangeBinaryCompanionsAgainstSegmentContext(ctx context.Co
 		return err
 	}
 	defer accessorFile.Close()
+
+	if segmentHeader.version == stateDomainChangeBinaryVersionV6 {
+		if !isStateDomainChangeKeyAccessor(accessorHeader.version) {
+			return fmt.Errorf("snapshots: key-oriented history accessor has version %d", accessorHeader.version)
+		}
+		if histReader, ok := segment.(*stateDomainChangeHistoryReader); ok {
+			if err := histReader.attachV6Accessor(nonClosingHistorySegmentReader{accessorFile}, accessorSize); err != nil {
+				return err
+			}
+		}
+	}
 
 	segmentReader := contextReaderAt{ctx: ctx, r: segment}
 	recordOffset, err := validateStateDomainChangeBinaryTxRangeTableAt(segmentReader, segmentSize, historyRef, segmentHeader)
@@ -1919,24 +1957,27 @@ func verifyStateDomainChangeBinaryCompanionsAgainstSegmentContext(ctx context.Co
 	if err := verifyCompanions(); err != nil {
 		return err
 	}
-	// Confirm none of the three open descriptors or their path bindings changed
-	// during semantic verification.
+	// Confirm the operation-wide root binding and all three open descriptors
+	// remained unchanged throughout semantic verification.
+	if err := rootBinding.verify(historyRef.Path); err != nil {
+		return err
+	}
 	if err := verifyAuthenticatedOpenFileUnchanged(segRaw, segStat, segFP, historyRef.Path); err != nil {
 		return err
 	}
-	if err := verifyAuthenticatedSnapshotPathStillBound(segCanon, segNormRel, segPhys, segStat, historyRef.Path); err != nil {
+	if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, segNormRel, segPhys, segStat, historyRef.Path); err != nil {
 		return err
 	}
 	if err := verifyAuthenticatedOpenFileUnchanged(idxRaw, idxStat, idxFP, indexRef.Path); err != nil {
 		return err
 	}
-	if err := verifyAuthenticatedSnapshotPathStillBound(idxCanon, idxNormRel, idxPhys, idxStat, indexRef.Path); err != nil {
+	if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, idxNormRel, idxPhys, idxStat, indexRef.Path); err != nil {
 		return err
 	}
 	if err := verifyAuthenticatedOpenFileUnchanged(accRaw, accStat, accFP, accessorRef.Path); err != nil {
 		return err
 	}
-	return verifyAuthenticatedSnapshotPathStillBound(accCanon, accNormRel, accPhys, accStat, accessorRef.Path)
+	return verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, accNormRel, accPhys, accStat, accessorRef.Path)
 }
 
 const stateDomainChangeV7VerificationBufferLimit = 32 << 20
@@ -2410,54 +2451,102 @@ func writeZeroes(w io.Writer, n uint64) error {
 }
 
 func readStateDomainChangeBinarySegment(dir string, ref SegmentRef) ([]*rawdb.StateDomainChange, error) {
+	changes, _, err := readStateDomainChangeBinarySegmentAndTxRanges(dir, ref)
+	return changes, err
+}
+
+func readStateDomainChangeBinarySegmentAndTxRanges(dir string, ref SegmentRef) ([]*rawdb.StateDomainChange, []*rawdb.StateTxRange, error) {
 	if ref.Dataset != SegmentDatasetStateDomainChange || ref.Kind != SegmentHistory {
-		return nil, fmt.Errorf("snapshots: state-domain-change binary segment %q is %s/%s, want state-domain-change/history", ref.Path, ref.Dataset, ref.Kind)
+		return nil, nil, fmt.Errorf("snapshots: state-domain-change binary segment %q is %s/%s, want state-domain-change/history", ref.Path, ref.Dataset, ref.Kind)
 	}
 	if err := validateSegment(ref, ref.FromTxNum, ref.ToTxNum); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if ref.Checksum != "" {
-		f, err := os.Open(filepath.Join(dir, ref.Path))
-		if err != nil {
-			return nil, err
-		}
-		h := sha256.New()
-		_, copyErr := io.Copy(h, f)
-		_ = f.Close()
-		if copyErr != nil {
-			return nil, copyErr
-		}
-		if got := "sha256:" + hex.EncodeToString(h.Sum(nil)); got != ref.Checksum {
-			return nil, fmt.Errorf("snapshots: segment %q checksum %s, want %s", ref.Path, got, ref.Checksum)
-		}
-	}
-	// Walk records block-by-block via ReadAt rather than materializing the whole
-	// (decompressed) segment; peak memory is the result slice plus one block.
-	reader, logicalSize, header, err := openHistorySegmentForRead(dir, ref)
+	rootBinding, err := captureAuthenticatedSnapshotRootBinding(dir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	ctx := context.Background()
+	segRaw, segStat, segNormRel, segPhys, segFP, err := openAuthenticatedHistoryBinaryFileBoundContext(ctx, rootBinding, ref, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	reader, logicalSize, header, err := openHistorySegmentFromFileContext(ctx, rootBinding.canonRoot, ref, segRaw, segStat, cbCacheBlocks, false)
+	if err != nil {
+		return nil, nil, err
 	}
 	defer reader.Close()
-	_, offset, err := readStateDomainChangeBinaryTxRangeTableAt(reader, logicalSize, ref, header)
+
+	var accRaw *os.File
+	var accStat os.FileInfo
+	var accNormRel, accPhys string
+	var accFP verifiedSnapshotFileFingerprint
+	var accReader historySegmentReader
+	if header.version == stateDomainChangeBinaryVersionV6 {
+		accRef := SegmentRef{
+			Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor,
+			FromTxNum: ref.FromTxNum, ToTxNum: ref.ToTxNum,
+			AggregationSteps: ref.AggregationSteps, Path: stateDomainChangeBinaryAccessorPath(ref.Path),
+		}
+		var accErr error
+		accRaw, accStat, accNormRel, accPhys, accFP, accErr = openAuthenticatedHistoryBinaryFileBoundContext(ctx, rootBinding, accRef, false)
+		if accErr != nil {
+			return nil, nil, accErr
+		}
+		var accHeader stateDomainChangeBinaryHeader
+		var accSize uint64
+		accReader, accHeader, accSize, accErr = openStateDomainChangeBinaryAccessorFromFileContext(ctx, accRef, accRaw, accStat, cbCacheBlocks)
+		if accErr != nil {
+			return nil, nil, accErr
+		}
+		defer accReader.Close()
+		if !isStateDomainChangeKeyAccessor(accHeader.version) {
+			return nil, nil, fmt.Errorf("snapshots: key-oriented history accessor has version %d", accHeader.version)
+		}
+		if histReader, ok := reader.(*stateDomainChangeHistoryReader); ok {
+			if err := histReader.attachV6Accessor(nonClosingHistorySegmentReader{accReader}, accSize); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+
+	txRanges, offset, err := readStateDomainChangeBinaryTxRangeTableAt(reader, logicalSize, ref, header)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	changes := make([]*rawdb.StateDomainChange, 0, header.count)
 	for i := uint64(0); i < header.count; i++ {
 		change, next, err := readStateDomainChangeBinaryRecordAtBoundedIndex(reader, offset, logicalSize, i)
 		if err != nil {
-			return nil, fmt.Errorf("snapshots: decode state-domain-change binary record %d: %w", i, err)
+			return nil, nil, fmt.Errorf("snapshots: decode state-domain-change binary record %d: %w", i, err)
 		}
 		changes = append(changes, change)
 		offset = next
 	}
 	if offset != logicalSize {
-		return nil, fmt.Errorf("snapshots: state-domain-change binary segment %q has %d trailing bytes", ref.Path, logicalSize-offset)
+		return nil, nil, fmt.Errorf("snapshots: state-domain-change binary segment %q has %d trailing bytes", ref.Path, logicalSize-offset)
 	}
 	if err := validateStateDomainChangeBinaryRecords(ref.FromTxNum, ref.ToTxNum, changes); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return changes, nil
+	if err := rootBinding.verify(ref.Path); err != nil {
+		return nil, nil, err
+	}
+	if err := verifyAuthenticatedOpenFileUnchanged(segRaw, segStat, segFP, ref.Path); err != nil {
+		return nil, nil, err
+	}
+	if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, segNormRel, segPhys, segStat, ref.Path); err != nil {
+		return nil, nil, err
+	}
+	if accRaw != nil {
+		if err := verifyAuthenticatedOpenFileUnchanged(accRaw, accStat, accFP, accNormRel); err != nil {
+			return nil, nil, err
+		}
+		if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, accNormRel, accPhys, accStat, accNormRel); err != nil {
+			return nil, nil, err
+		}
+	}
+	return changes, txRanges, nil
 }
 
 func readStateDomainChangeBinaryTxRanges(dir string, ref SegmentRef) ([]*rawdb.StateTxRange, error) {
@@ -2467,13 +2556,198 @@ func readStateDomainChangeBinaryTxRanges(dir string, ref SegmentRef) ([]*rawdb.S
 	if err := validateSegment(ref, ref.FromTxNum, ref.ToTxNum); err != nil {
 		return nil, err
 	}
-	reader, logicalSize, header, err := openHistorySegmentForRead(dir, ref)
+	rootBinding, err := captureAuthenticatedSnapshotRootBinding(dir)
+	if err != nil {
+		return nil, err
+	}
+	ctx := context.Background()
+	segRaw, segStat, segNormRel, segPhys, segFP, err := openAuthenticatedHistoryBinaryFileBoundContext(ctx, rootBinding, ref, false)
+	if err != nil {
+		return nil, err
+	}
+	reader, logicalSize, header, err := openHistorySegmentFromFileContext(ctx, rootBinding.canonRoot, ref, segRaw, segStat, 1, false)
 	if err != nil {
 		return nil, err
 	}
 	defer reader.Close()
 	txRanges, _, err := readStateDomainChangeBinaryTxRangeTableAt(reader, logicalSize, ref, header)
-	return txRanges, err
+	if err != nil {
+		return nil, err
+	}
+	if err := rootBinding.verify(ref.Path); err != nil {
+		return nil, err
+	}
+	if err := verifyAuthenticatedOpenFileUnchanged(segRaw, segStat, segFP, ref.Path); err != nil {
+		return nil, err
+	}
+	if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, segNormRel, segPhys, segStat, ref.Path); err != nil {
+		return nil, err
+	}
+	return txRanges, nil
+}
+
+// restoreStateDomainChangeBinarySegmentAuthenticated authenticates each binary
+// history segment, index, and (for V6/V7) accessor ONCE on its open descriptor
+// under rootBinding, streams both state-domain changes and explicit tx-range
+// rows directly from those exact authenticated descriptors, and re-verifies
+// open-file continuity and operation-wide root binding before returning.
+func restoreStateDomainChangeBinarySegmentAuthenticated(
+	ctx context.Context,
+	rootBinding authenticatedSnapshotRootBinding,
+	ref SegmentRef,
+	indexRef SegmentRef,
+	hasAccessorRef bool,
+	accessorRef SegmentRef,
+	fromTxNum uint64,
+	toTxNum uint64,
+	requireChecksums bool,
+	onChange func(*rawdb.StateDomainChange) (bool, error),
+	onTxRange func(*rawdb.StateTxRange) (bool, error),
+) error {
+	if toTxNum < fromTxNum {
+		return fmt.Errorf("snapshots: state-domain-change range [%d,%d] is inverted", fromTxNum, toTxNum)
+	}
+	if ref.Dataset != SegmentDatasetStateDomainChange || ref.Kind != SegmentHistory {
+		return fmt.Errorf("snapshots: state-domain-change binary segment %q is %s/%s, want state-domain-change/history", ref.Path, ref.Dataset, ref.Kind)
+	}
+	if err := validateSegment(ref, ref.FromTxNum, ref.ToTxNum); err != nil {
+		return err
+	}
+	if indexRef.Dataset != SegmentDatasetStateDomainChange || indexRef.Kind != SegmentInverted {
+		return fmt.Errorf("snapshots: state-domain-change binary index %q is %s/%s, want state-domain-change/inverted", indexRef.Path, indexRef.Dataset, indexRef.Kind)
+	}
+	if err := validateSegment(indexRef, indexRef.FromTxNum, indexRef.ToTxNum); err != nil {
+		return err
+	}
+
+	segRaw, segStat, segNormRel, segPhys, segFP, err := openAuthenticatedHistoryBinaryFileBoundContext(ctx, rootBinding, ref, requireChecksums)
+	if err != nil {
+		return err
+	}
+	segment, segmentSize, segmentHeader, err := openHistorySegmentFromFileContext(ctx, rootBinding.canonRoot, ref, segRaw, segStat, cbCacheBlocks, false)
+	if err != nil {
+		return err
+	}
+	defer segment.Close()
+
+	idxRaw, idxStat, idxNormRel, idxPhys, idxFP, err := openAuthenticatedHistoryBinaryFileBoundContext(ctx, rootBinding, indexRef, requireChecksums)
+	if err != nil {
+		return err
+	}
+	indexFile, indexHeader, err := openStateDomainChangeBinaryIndexFromFileContext(ctx, indexRef, idxRaw, idxStat)
+	if err != nil {
+		return err
+	}
+	defer indexFile.Close()
+	if indexHeader.fromTxNum != ref.FromTxNum || indexHeader.toTxNum != ref.ToTxNum {
+		return fmt.Errorf("snapshots: state-domain-change binary index %q range [%d,%d], want [%d,%d]", indexRef.Path, indexHeader.fromTxNum, indexHeader.toTxNum, ref.FromTxNum, ref.ToTxNum)
+	}
+
+	var accRaw *os.File
+	var accStat os.FileInfo
+	var accNormRel, accPhys string
+	var accFP verifiedSnapshotFileFingerprint
+	var accReader historySegmentReader
+	if segmentHeader.version == stateDomainChangeBinaryVersionV6 {
+		if !hasAccessorRef {
+			accessorRef = SegmentRef{
+				Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor,
+				FromTxNum: ref.FromTxNum, ToTxNum: ref.ToTxNum,
+				AggregationSteps: ref.AggregationSteps, Path: stateDomainChangeBinaryAccessorPath(ref.Path),
+			}
+		}
+		var accErr error
+		accRaw, accStat, accNormRel, accPhys, accFP, accErr = openAuthenticatedHistoryBinaryFileBoundContext(ctx, rootBinding, accessorRef, requireChecksums)
+		if accErr != nil {
+			return accErr
+		}
+		var accHeader stateDomainChangeBinaryHeader
+		var accSize uint64
+		accReader, accHeader, accSize, accErr = openStateDomainChangeBinaryAccessorFromFileContext(ctx, accessorRef, accRaw, accStat, cbCacheBlocks)
+		if accErr != nil {
+			return accErr
+		}
+		defer accReader.Close()
+		if !isStateDomainChangeKeyAccessor(accHeader.version) {
+			return fmt.Errorf("snapshots: key-oriented history accessor has version %d", accHeader.version)
+		}
+		if histReader, ok := segment.(*stateDomainChangeHistoryReader); ok {
+			if err := histReader.attachV6Accessor(nonClosingHistorySegmentReader{accReader}, accSize); err != nil {
+				return err
+			}
+		}
+	}
+
+	if onChange != nil {
+		start, ok, err := stateDomainChangeBinaryIndexLowerBound(indexFile, indexHeader.count, fromTxNum)
+		if err != nil {
+			return err
+		}
+		if ok {
+			stop := false
+			for i := start; i < indexHeader.count && !stop; i++ {
+				entry, err := readStateDomainChangeBinaryIndexEntryAt(indexFile, i)
+				if err != nil {
+					return err
+				}
+				if entry.txNum > toTxNum {
+					break
+				}
+				offset := entry.offset
+				for j := uint64(0); j < entry.count; j++ {
+					change, nextOffset, err := readStateDomainChangeBinaryRecordAtBoundedIndex(segment, offset, segmentSize, entry.recordIndex+j)
+					if err != nil {
+						return err
+					}
+					if change.TxNum != entry.txNum {
+						return fmt.Errorf("snapshots: state-domain-change binary index entry for tx %d read record tx %d", entry.txNum, change.TxNum)
+					}
+					if change.TxNum >= fromTxNum && change.TxNum <= toTxNum {
+						cont, err := onChange(cloneStateDomainChangeForSegment(change))
+						if err != nil {
+							return err
+						}
+						if !cont {
+							stop = true
+							break
+						}
+					}
+					offset = nextOffset
+				}
+			}
+		}
+	}
+
+	if onTxRange != nil {
+		if _, err := iterateStateDomainChangeBinaryTxRangeTableAt(segment, segmentSize, ref, segmentHeader, onTxRange); err != nil {
+			return err
+		}
+	}
+
+	if err := rootBinding.verify(ref.Path); err != nil {
+		return err
+	}
+	if err := verifyAuthenticatedOpenFileUnchanged(segRaw, segStat, segFP, ref.Path); err != nil {
+		return err
+	}
+	if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, segNormRel, segPhys, segStat, ref.Path); err != nil {
+		return err
+	}
+	if err := verifyAuthenticatedOpenFileUnchanged(idxRaw, idxStat, idxFP, indexRef.Path); err != nil {
+		return err
+	}
+	if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, idxNormRel, idxPhys, idxStat, indexRef.Path); err != nil {
+		return err
+	}
+	if accRaw != nil {
+		if err := verifyAuthenticatedOpenFileUnchanged(accRaw, accStat, accFP, accessorRef.Path); err != nil {
+			return err
+		}
+		if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, accNormRel, accPhys, accStat, accessorRef.Path); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func readStateDomainChangeBinaryIndex(dir string, ref SegmentRef) ([]stateDomainChangeBinaryTxOffset, error) {

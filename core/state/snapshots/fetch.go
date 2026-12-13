@@ -363,7 +363,7 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 			if err := guard.revalidate(); err != nil {
 				return err
 			}
-			if err := publishImmutableSnapshotManifest(canonRoot, catalog.ManifestPath, manifestBytes); err != nil {
+			if err := publishImmutableSnapshotManifestWithGuard(canonRoot, catalog.ManifestPath, manifestBytes, guard); err != nil {
 				return err
 			}
 		}
@@ -396,7 +396,7 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 		if err := guard.revalidate(); err != nil {
 			return err
 		}
-		return writeSnapshotBytesAtomic(canonRoot, SnapshotCatalogFile, catalogBytes)
+		return writeSnapshotBytesAtomicWithGuard(canonRoot, SnapshotCatalogFile, catalogBytes, guard)
 	}()
 	if err != nil {
 		return nil, err
@@ -1119,11 +1119,21 @@ func parseSnapshotRangeUint(value, contentRange string) (uint64, error) {
 	return parsed, nil
 }
 
+var testBeforeAtomicBytesRenameHook func(dir, relPath string)
+
 func writeSnapshotBytesAtomic(dir, relPath string, data []byte) error {
+	return writeSnapshotBytesAtomicWithGuard(dir, relPath, data, nil)
+}
+
+func writeSnapshotBytesAtomicWithGuard(dir, relPath string, data []byte, guard *verifiedManifestPublicationGuard) error {
 	if relPath == "" || filepath.IsAbs(relPath) || filepath.Clean(relPath) != relPath || relPath == "." || hasParentDir(relPath) {
 		return fmt.Errorf("snapshots: invalid relative snapshot path %q", relPath)
 	}
-	abs := filepath.Join(dir, relPath)
+	targetDir := dir
+	if guard != nil && guard.canonRoot != "" {
+		targetDir = guard.canonRoot
+	}
+	abs := filepath.Join(targetDir, relPath)
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return err
 	}
@@ -1144,10 +1154,16 @@ func writeSnapshotBytesAtomic(dir, relPath string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
+	if hook := testBeforeAtomicBytesRenameHook; hook != nil {
+		hook(targetDir, relPath)
+	}
+	if err := guard.revalidate(); err != nil {
+		return err
+	}
 	if err := os.Rename(tmpName, abs); err != nil {
 		return err
 	}
-	return syncSnapshotOutputDirWithSync(dir, abs, nil)
+	return syncSnapshotOutputDirWithSync(targetDir, abs, nil)
 }
 
 func snapshotRemoteURL(baseURL, relPath string) (string, error) {

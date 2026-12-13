@@ -442,49 +442,65 @@ func writeLatestBinarySegmentWithCompanionsContext(ctx context.Context, dir stri
 // and before semantic checking or restoration consumes that open descriptor.
 var testAfterLatestBinaryAuthHook func(physPath string)
 
-func openAuthenticatedLatestBinaryFileContext(ctx context.Context, dir string, ref SegmentRef) (*os.File, os.FileInfo, string, string, string, verifiedSnapshotFileFingerprint, error) {
+func openAuthenticatedLatestBinaryFileBoundContext(ctx context.Context, binding authenticatedSnapshotRootBinding, ref SegmentRef) (*os.File, os.FileInfo, string, string, verifiedSnapshotFileFingerprint, error) {
 	if err := contextError(ctx); err != nil {
-		return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+		return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
-	f, canonRoot, normRel, physPath, preStat, err := openSnapshotRegularFileStrict(dir, ref.Path)
+	f, normRel, physPath, preStat, err := openSnapshotRegularFileStrictBound(binding, ref.Path)
 	if err != nil {
-		return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+		return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
 	if ref.Size != 0 && uint64(preStat.Size()) != ref.Size {
 		_ = f.Close()
-		return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: segment %q size %d, want %d", ref.Path, preStat.Size(), ref.Size)
+		return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: segment %q size %d, want %d", ref.Path, preStat.Size(), ref.Size)
 	}
 	preFP := snapshotFileFingerprint(preStat)
 	if ref.Checksum != "" {
 		h := sha256.New()
 		if _, err := io.Copy(h, contextReader{ctx: ctx, r: f}); err != nil {
 			_ = f.Close()
-			return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+			return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 		}
 		if hook := testDuringImmutableFileHashHook; hook != nil {
 			hook(physPath)
 		}
 		if got := "sha256:" + hex.EncodeToString(h.Sum(nil)); !strings.EqualFold(got, ref.Checksum) {
 			_ = f.Close()
-			return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: segment %q checksum %s, want %s", ref.Path, got, ref.Checksum)
+			return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: segment %q checksum %s, want %s", ref.Path, got, ref.Checksum)
 		}
 		if err := verifyAuthenticatedOpenFileUnchanged(f, preStat, preFP, ref.Path); err != nil {
 			_ = f.Close()
-			return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+			return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 		}
-		if err := verifyAuthenticatedSnapshotPathStillBound(canonRoot, normRel, physPath, preStat, ref.Path); err != nil {
+		if err := binding.verify(ref.Path); err != nil {
 			_ = f.Close()
-			return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+			return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+		}
+		if err := verifyAuthenticatedSnapshotPathStillBound(binding.canonRoot, normRel, physPath, preStat, ref.Path); err != nil {
+			_ = f.Close()
+			return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 		}
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			_ = f.Close()
-			return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+			return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 		}
 	}
 	if hook := testAfterLatestBinaryAuthHook; hook != nil {
 		hook(physPath)
 	}
-	return f, preStat, canonRoot, normRel, physPath, preFP, nil
+	return f, preStat, normRel, physPath, preFP, nil
+}
+
+func openAuthenticatedLatestBinaryFileContext(ctx context.Context, dir string, ref SegmentRef) (*os.File, os.FileInfo, string, string, string, verifiedSnapshotFileFingerprint, error) {
+	binding, err := captureAuthenticatedSnapshotRootBinding(dir)
+	if err != nil {
+		return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	f, preStat, normRel, physPath, preFP, err := openAuthenticatedLatestBinaryFileBoundContext(ctx, binding, ref)
+	if err != nil {
+		return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	return f, preStat, binding.canonRoot, normRel, physPath, preFP, nil
 }
 
 func readLatestBinarySegment(path string, ref SegmentRef) (*LatestSegment, error) {
@@ -532,12 +548,20 @@ func readLatestBinarySegment(path string, ref SegmentRef) (*LatestSegment, error
 }
 
 func restoreLatestBinarySegmentToStore(dir string, ref SegmentRef, store latestHotStore) error {
+	binding, err := captureAuthenticatedSnapshotRootBinding(dir)
+	if err != nil {
+		return err
+	}
+	return restoreLatestBinarySegmentToStoreBound(binding, ref, store)
+}
+
+func restoreLatestBinarySegmentToStoreBound(binding authenticatedSnapshotRootBinding, ref SegmentRef, store latestHotStore) error {
 	if store == nil {
 		return errors.New("snapshots: nil latest hot store")
 	}
 	// Open strictly and authenticate checksum ONCE, then stream restoration
 	// directly from that exact open descriptor without reopening ref.Path.
-	file, stat, canonRoot, normRel, physPath, fp, err := openAuthenticatedLatestBinaryFileContext(context.Background(), dir, ref)
+	file, stat, normRel, physPath, fp, err := openAuthenticatedLatestBinaryFileBoundContext(context.Background(), binding, ref)
 	if err != nil {
 		return err
 	}
@@ -570,7 +594,10 @@ func restoreLatestBinarySegmentToStore(dir string, ref SegmentRef, store latestH
 	if err := verifyAuthenticatedOpenFileUnchanged(file, stat, fp, ref.Path); err != nil {
 		return err
 	}
-	return verifyAuthenticatedSnapshotPathStillBound(canonRoot, normRel, physPath, stat, ref.Path)
+	if err := verifyAuthenticatedSnapshotPathStillBound(binding.canonRoot, normRel, physPath, stat, ref.Path); err != nil {
+		return err
+	}
+	return binding.verify(ref.Path)
 }
 
 func checkLatestBinarySegment(dir string, ref SegmentRef) error {
@@ -587,9 +614,21 @@ func checkLatestBinarySegmentContext(ctx context.Context, dir string, ref Segmen
 }
 
 func checkAndOpenAuthenticatedLatestBinarySegmentContext(ctx context.Context, dir string, ref SegmentRef) (*os.File, latestBinaryHeader, os.FileInfo, string, string, string, verifiedSnapshotFileFingerprint, error) {
-	file, stat, canonRoot, normRel, path, fp, err := openAuthenticatedLatestBinaryFileContext(ctx, dir, ref)
+	binding, err := captureAuthenticatedSnapshotRootBinding(dir)
 	if err != nil {
 		return nil, latestBinaryHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	file, header, stat, normRel, path, fp, err := checkAndOpenAuthenticatedLatestBinarySegmentBoundContext(ctx, binding, ref)
+	if err != nil {
+		return nil, latestBinaryHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	return file, header, stat, binding.canonRoot, normRel, path, fp, nil
+}
+
+func checkAndOpenAuthenticatedLatestBinarySegmentBoundContext(ctx context.Context, binding authenticatedSnapshotRootBinding, ref SegmentRef) (*os.File, latestBinaryHeader, os.FileInfo, string, string, verifiedSnapshotFileFingerprint, error) {
+	file, stat, normRel, path, fp, err := openAuthenticatedLatestBinaryFileBoundContext(ctx, binding, ref)
+	if err != nil {
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
 	closeOnErr := true
 	defer func() {
@@ -599,57 +638,60 @@ func checkAndOpenAuthenticatedLatestBinarySegmentContext(ctx context.Context, di
 	}()
 	header, err := openLatestBinaryReaderFromFile(file, stat, path, ref)
 	if err != nil {
-		return nil, latestBinaryHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
 	if header.kind != SegmentLatest {
-		return nil, latestBinaryHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary segment %q kind %q, want %q", path, header.kind, SegmentLatest)
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary segment %q kind %q, want %q", path, header.kind, SegmentLatest)
 	}
 	if (header.dataset == SegmentDatasetCommitmentRoot || header.dataset == SegmentDatasetCommitmentHead || header.dataset == SegmentDatasetExecutionCheckpoint) && header.count != 1 {
-		return nil, latestBinaryHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: commitment root segment entries = %d, want 1", header.count)
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: commitment root segment entries = %d, want 1", header.count)
 	}
 	var prev []byte
 	for i := uint64(0); i < header.count; i++ {
 		if err := contextError(ctx); err != nil {
-			return nil, latestBinaryHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+			return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 		}
 		key, valueLen, err := readLatestBinaryEntryKey(file, header.fileSize, header.compressedValues)
 		if err != nil {
-			return nil, latestBinaryHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: decode latest binary key %d: %w", i, err)
+			return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: decode latest binary key %d: %w", i, err)
 		}
 		if len(prev) > 0 && bytes.Compare(prev, key) >= 0 {
-			return nil, latestBinaryHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, errors.New("snapshots: latest binary entries are not strictly sorted")
+			return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, errors.New("snapshots: latest binary entries are not strictly sorted")
 		}
 		value, err := readLatestBinaryValueBytes(file, valueLen, header.fileSize)
 		if err != nil {
-			return nil, latestBinaryHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: decode latest binary value %d: %w", i, err)
+			return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: decode latest binary value %d: %w", i, err)
 		}
 		if err := validateLatestEntry(header.dataset, LatestEntry{Key: key, Value: value}); err != nil {
-			return nil, latestBinaryHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+			return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 		}
 		prev = key
 	}
 	pos, err := file.Seek(0, io.SeekCurrent)
 	if err != nil {
-		return nil, latestBinaryHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
 	if pos < 0 {
-		return nil, latestBinaryHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary segment %q negative offset %d", path, pos)
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary segment %q negative offset %d", path, pos)
 	}
 	size := uint64(stat.Size())
 	if uint64(pos) > size {
-		return nil, latestBinaryHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary segment %q read offset %d beyond size %d", path, pos, size)
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary segment %q read offset %d beyond size %d", path, pos, size)
 	}
 	if uint64(pos) != size {
-		return nil, latestBinaryHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary segment %q has %d trailing bytes", path, size-uint64(pos))
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary segment %q has %d trailing bytes", path, size-uint64(pos))
 	}
 	if err := verifyAuthenticatedOpenFileUnchanged(file, stat, fp, ref.Path); err != nil {
-		return nil, latestBinaryHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
-	if err := verifyAuthenticatedSnapshotPathStillBound(canonRoot, normRel, path, stat, ref.Path); err != nil {
-		return nil, latestBinaryHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	if err := verifyAuthenticatedSnapshotPathStillBound(binding.canonRoot, normRel, path, stat, ref.Path); err != nil {
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	if err := binding.verify(ref.Path); err != nil {
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
 	closeOnErr = false
-	return file, header, stat, canonRoot, normRel, path, fp, nil
+	return file, header, stat, normRel, path, fp, nil
 }
 
 func checkLatestBinaryAccessor(dir string, ref SegmentRef) error {
@@ -666,9 +708,21 @@ func checkLatestBinaryAccessorContext(ctx context.Context, dir string, ref Segme
 }
 
 func checkAndOpenAuthenticatedLatestBinaryAccessorContext(ctx context.Context, dir string, ref SegmentRef) (*os.File, latestBinaryAccessorHeader, os.FileInfo, string, string, string, verifiedSnapshotFileFingerprint, error) {
-	file, stat, canonRoot, normRel, path, fp, err := openAuthenticatedLatestBinaryFileContext(ctx, dir, ref)
+	binding, err := captureAuthenticatedSnapshotRootBinding(dir)
 	if err != nil {
 		return nil, latestBinaryAccessorHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	file, header, stat, normRel, path, fp, err := checkAndOpenAuthenticatedLatestBinaryAccessorBoundContext(ctx, binding, ref)
+	if err != nil {
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	return file, header, stat, binding.canonRoot, normRel, path, fp, nil
+}
+
+func checkAndOpenAuthenticatedLatestBinaryAccessorBoundContext(ctx context.Context, binding authenticatedSnapshotRootBinding, ref SegmentRef) (*os.File, latestBinaryAccessorHeader, os.FileInfo, string, string, verifiedSnapshotFileFingerprint, error) {
+	file, stat, normRel, path, fp, err := openAuthenticatedLatestBinaryFileBoundContext(ctx, binding, ref)
+	if err != nil {
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
 	closeOnErr := true
 	defer func() {
@@ -678,46 +732,49 @@ func checkAndOpenAuthenticatedLatestBinaryAccessorContext(ctx context.Context, d
 	}()
 	header, err := openLatestBinaryAccessorReaderFromFile(file, stat, ref)
 	if err != nil {
-		return nil, latestBinaryAccessorHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
 	if header.kind != SegmentAccessor {
-		return nil, latestBinaryAccessorHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary accessor %q kind %q, want %q", path, header.kind, SegmentAccessor)
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary accessor %q kind %q, want %q", path, header.kind, SegmentAccessor)
 	}
 	if header.segmentSize < latestBinaryHeaderSize {
-		return nil, latestBinaryAccessorHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary accessor %q segment size %d below header size", path, header.segmentSize)
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary accessor %q segment size %d below header size", path, header.segmentSize)
 	}
 	if header.count > (^uint64(0)-uint64(latestBinaryAccessorHeaderSize))/8 {
-		return nil, latestBinaryAccessorHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary accessor %q count %d overflows payload size", path, header.count)
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary accessor %q count %d overflows payload size", path, header.count)
 	}
 	expectedSize := uint64(latestBinaryAccessorHeaderSize) + header.count*8
 	if uint64(stat.Size()) != expectedSize {
-		return nil, latestBinaryAccessorHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary accessor %q size %d, want %d from count", path, stat.Size(), expectedSize)
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary accessor %q size %d, want %d from count", path, stat.Size(), expectedSize)
 	}
 	var prev uint64
 	for i := uint64(0); i < header.count; i++ {
 		if err := contextError(ctx); err != nil {
-			return nil, latestBinaryAccessorHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+			return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 		}
 		offset, err := readLatestBinaryAccessorOffsetAt(file, i)
 		if err != nil {
-			return nil, latestBinaryAccessorHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: decode latest binary accessor offset %d: %w", i, err)
+			return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: decode latest binary accessor offset %d: %w", i, err)
 		}
 		if offset < latestBinaryHeaderSize || offset >= header.segmentSize {
-			return nil, latestBinaryAccessorHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary accessor offset %d out of bounds: %d", i, offset)
+			return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary accessor offset %d out of bounds: %d", i, offset)
 		}
 		if i > 0 && offset <= prev {
-			return nil, latestBinaryAccessorHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, errors.New("snapshots: latest binary accessor offsets are not strictly increasing")
+			return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, errors.New("snapshots: latest binary accessor offsets are not strictly increasing")
 		}
 		prev = offset
 	}
 	if err := verifyAuthenticatedOpenFileUnchanged(file, stat, fp, ref.Path); err != nil {
-		return nil, latestBinaryAccessorHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
-	if err := verifyAuthenticatedSnapshotPathStillBound(canonRoot, normRel, path, stat, ref.Path); err != nil {
-		return nil, latestBinaryAccessorHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	if err := verifyAuthenticatedSnapshotPathStillBound(binding.canonRoot, normRel, path, stat, ref.Path); err != nil {
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	if err := binding.verify(ref.Path); err != nil {
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
 	closeOnErr = false
-	return file, header, stat, canonRoot, normRel, path, fp, nil
+	return file, header, stat, normRel, path, fp, nil
 }
 
 func readLatestBinaryValue(path string, ref SegmentRef, key []byte) ([]byte, bool, error) {

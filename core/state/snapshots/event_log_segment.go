@@ -201,10 +201,25 @@ func BuildEventLogSegmentFromChain(chain *rawdb.ChainDB, dir, relPath string, fr
 }
 
 func BuildEventLogSegmentFromChainWithOptions(chain *rawdb.ChainDB, dir, relPath string, fromBlock, toBlock uint64, opts RestoreETLOptions) (SegmentRef, error) {
-	return buildAnchoredEventLogFromChain(chain, toBlock, func() (SegmentRef, error) {
-		build, err := buildEventLogSegmentFromChainWithOptions(chain, dir, relPath, fromBlock, toBlock, opts)
+	localScope := newPendingOutputScope(dir)
+	succeeded := false
+	defer func() {
+		if succeeded {
+			localScope.Release()
+			return
+		}
+		created := localScope.ReleaseForCleanup()
+		reclaimUnreferencedBuiltOutputs(dir, nil, created...)
+	}()
+	ref, err := buildAnchoredEventLogFromChain(chain, toBlock, func() (SegmentRef, error) {
+		build, err := buildEventLogSegmentFromChainWithScope(chain, dir, relPath, fromBlock, toBlock, opts, localScope)
 		return build.Ref, err
 	})
+	if err != nil {
+		return SegmentRef{}, err
+	}
+	succeeded = true
+	return ref, nil
 }
 
 func buildEventLogSegmentFromChainWithOptions(chain *rawdb.ChainDB, dir, relPath string, fromBlock, toBlock uint64, opts RestoreETLOptions) (eventLogSegmentBuild, error) {

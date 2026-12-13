@@ -218,19 +218,28 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	allDirCache := make(map[string]string, 8)
 	liveActive := make(map[string]struct{}, len(liveManifest.Segments))
 	liveActivePhys := make(map[string]struct{}, len(liveManifest.Segments))
+	liveActiveByBase := make(map[string][]os.FileInfo, len(liveManifest.Segments))
+	liveActivePathsByBase := make(map[string][]protectedManifestBasePath, len(liveManifest.Segments))
 	for _, ref := range liveManifest.Segments {
 		if ref.Path == "" {
 			continue
 		}
 		liveActive[ref.Path] = struct{}{}
-		phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, allDirCache, &allBindings)
+		phys, leafInfo, physErr := resolveRefPhysicalPathStrictCachedWithInfo(canonRoot, ref.Path, allDirCache, &allBindings)
 		if physErr != nil {
 			return result, fmt.Errorf("snapshots: resolve active segment %q before retired prune: %w", ref.Path, physErr)
 		}
 		liveActivePhys[phys] = struct{}{}
+		base := protectedManifestBaseKey(ref.Path)
+		liveActivePathsByBase[base] = append(liveActivePathsByBase[base], protectedManifestBasePath{relPath: ref.Path, physPath: phys})
+		if leafInfo != nil {
+			liveActiveByBase[base] = append(liveActiveByBase[base], leafInfo)
+		}
 	}
 	publishedActive := make(map[string]struct{})
 	publishedActivePhys := make(map[string]struct{})
+	publishedActiveByBase := make(map[string][]os.FileInfo)
+	publishedActivePathsByBase := make(map[string][]protectedManifestBasePath)
 	published, err := LoadPublishedSnapshotManifests(canonRoot)
 	if err != nil {
 		return result, fmt.Errorf("snapshots: recheck published manifest leases before retired prune: %w", err)
@@ -241,11 +250,16 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 				continue
 			}
 			publishedActive[ref.Path] = struct{}{}
-			phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, allDirCache, &allBindings)
+			phys, leafInfo, physErr := resolveRefPhysicalPathStrictCachedWithInfo(canonRoot, ref.Path, allDirCache, &allBindings)
 			if physErr != nil {
 				return result, fmt.Errorf("snapshots: resolve published segment %q before retired prune: %w", ref.Path, physErr)
 			}
 			publishedActivePhys[phys] = struct{}{}
+			base := protectedManifestBaseKey(ref.Path)
+			publishedActivePathsByBase[base] = append(publishedActivePathsByBase[base], protectedManifestBasePath{relPath: ref.Path, physPath: phys})
+			if leafInfo != nil {
+				publishedActiveByBase[base] = append(publishedActiveByBase[base], leafInfo)
+			}
 		}
 	}
 	var retiredIDs map[string][32]byte
@@ -286,10 +300,18 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	}
 
 	deletedDirs := make(map[string]struct{})
+	deletedDirInfos := make(map[string]os.FileInfo)
 	recordDeletedDirs := func(normRel, physPath string) {
-		deletedDirs[filepath.Clean(filepath.Dir(physPath))] = struct{}{}
+		physDir := filepath.Clean(filepath.Dir(physPath))
 		logParent := filepath.Clean(filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(normRel))))
-		deletedDirs[logParent] = struct{}{}
+		for _, d := range []string{physDir, logParent} {
+			deletedDirs[d] = struct{}{}
+			if _, ok := deletedDirInfos[d]; !ok {
+				if st, stErr := os.Lstat(d); stErr == nil && st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
+					deletedDirInfos[d] = st
+				}
+			}
+		}
 	}
 	// verifyBeforeRemove runs AFTER beginEvictImmutableReadCachesForPath and
 	// immediately before os.Remove. Returns (ok, missing).
@@ -323,6 +345,19 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 		}
 		if wantFP.info != nil && !snapshotFileIdentityMatches(wantFP, snapshotFileFingerprint(curInfo)) {
 			return false, false
+		}
+		base := protectedManifestBaseKey(normRel)
+		if bps := liveActivePathsByBase[base]; len(bps) > 0 {
+			infos, ok, err := verifyProtectedBasePathsWithCache(canonRoot, bps, nil)
+			if err != nil || !ok || fileInfoMatchesAny(curInfo, infos) {
+				return false, false
+			}
+		}
+		if bps := publishedActivePathsByBase[base]; len(bps) > 0 {
+			infos, ok, err := verifyProtectedBasePathsWithCache(canonRoot, bps, nil)
+			if err != nil || !ok || fileInfoMatchesAny(curInfo, infos) {
+				return false, false
+			}
 		}
 		return true, false
 	}
@@ -359,6 +394,17 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 		if _, protected := publishedActivePhys[physPath]; protected {
 			result.FilesSkippedPublished++
 			continue
+		}
+		baseKey := protectedManifestBaseKey(normRel)
+		if file.fp.info != nil {
+			if fileInfoMatchesAny(file.fp.info, liveActiveByBase[baseKey]) {
+				result.FilesSkippedActive++
+				continue
+			}
+			if fileInfoMatchesAny(file.fp.info, publishedActiveByBase[baseKey]) {
+				result.FilesSkippedPublished++
+				continue
+			}
 		}
 		if err := func() error {
 			endDelete, canDelete := beginPendingOutputDelete(canonRoot, normRel)
@@ -470,7 +516,7 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 			break
 		}
 	}
-	if syncErr := flushDeletedDirsWithSync(canonRoot, deletedDirs, syncDir); syncErr != nil {
+	if _, syncErr := flushDeletedDirsWithSyncTracking(canonRoot, deletedDirs, deletedDirInfos, syncDir); syncErr != nil {
 		wrappedSync := fmt.Errorf("snapshots: sync retired prune directory: %w", syncErr)
 		if loopErr != nil {
 			return result, errors.Join(loopErr, wrappedSync)
@@ -525,20 +571,26 @@ func inspectRetiredSegmentFilesFromManifest(ctx context.Context, dir string, man
 
 	active := make(map[string]struct{}, len(manifest.Segments))
 	activePhys := make(map[string]struct{}, len(manifest.Segments))
+	activeByBase := make(map[string][]os.FileInfo, len(manifest.Segments))
 	activeDirCache := make(map[string]string, 8)
 	for _, ref := range manifest.Segments {
 		if ref.Path == "" {
 			continue
 		}
 		active[ref.Path] = struct{}{}
-		phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, activeDirCache, nil)
+		phys, leafInfo, physErr := resolveRefPhysicalPathStrictCachedWithInfo(canonRoot, ref.Path, activeDirCache, nil)
 		if physErr != nil {
 			return nil, fmt.Errorf("snapshots: resolve active segment %q before %s: %w", ref.Path, operation, physErr)
 		}
 		activePhys[phys] = struct{}{}
+		if leafInfo != nil {
+			base := protectedManifestBaseKey(ref.Path)
+			activeByBase[base] = append(activeByBase[base], leafInfo)
+		}
 	}
 	publishedActive := make(map[string]struct{})
 	publishedActivePhys := make(map[string]struct{})
+	publishedByBase := make(map[string][]os.FileInfo)
 	published, err := LoadPublishedSnapshotManifests(canonRoot)
 	if err != nil {
 		return nil, fmt.Errorf("snapshots: load published manifest leases before %s: %w", operation, err)
@@ -550,11 +602,15 @@ func inspectRetiredSegmentFilesFromManifest(ctx context.Context, dir string, man
 				continue
 			}
 			publishedActive[ref.Path] = struct{}{}
-			phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, pubDirCache, nil)
+			phys, leafInfo, physErr := resolveRefPhysicalPathStrictCachedWithInfo(canonRoot, ref.Path, pubDirCache, nil)
 			if physErr != nil {
 				return nil, fmt.Errorf("snapshots: resolve published segment %q before %s: %w", ref.Path, operation, physErr)
 			}
 			publishedActivePhys[phys] = struct{}{}
+			if leafInfo != nil {
+				base := protectedManifestBaseKey(ref.Path)
+				publishedByBase[base] = append(publishedByBase[base], leafInfo)
+			}
 		}
 	}
 
@@ -603,6 +659,15 @@ func inspectRetiredSegmentFilesFromManifest(ctx context.Context, dir string, man
 		}
 		if stat.IsDir() {
 			return result, fmt.Errorf("snapshots: retired segment %q is a directory", ref.Path)
+		}
+		base := protectedManifestBaseKey(ref.Path)
+		if fileInfoMatchesAny(stat, activeByBase[base]) {
+			result.FilesSkippedActive++
+			continue
+		}
+		if fileInfoMatchesAny(stat, publishedByBase[base]) {
+			result.FilesSkippedPublished++
+			continue
 		}
 		result.FilesPresent++
 		size := uint64(stat.Size())

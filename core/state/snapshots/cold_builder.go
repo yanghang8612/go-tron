@@ -2087,35 +2087,40 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 				}
 			}
 			if eventLogBuilt && chainDB != nil {
-				if proposedEvBlock, ok := eventLogBuildBlockFromManifest(manifest); ok {
-					eventRow, hasEventRow, evErr := eventLogBuildStageProgressUpTo(chainDB, current, proposedEvBlock)
+				evSourceCap := ^uint64(0)
+				if r.cfg.EventLogIndependentFrontier {
+					if capNow, capErr := r.independentEventSourceCap(chainDB); capErr != nil {
+						return capErr
+					} else {
+						evSourceCap = capNow
+					}
+				}
+				if proposedEvBlock, ok := eventLogBuildBlockFromManifestUpTo(manifest, evSourceCap); ok {
+					eventRow, hasEventRow, evErr := eventLogBuildStageProgressClamped(chainDB, current, evSourceCap, proposedEvBlock)
 					if evErr != nil {
 						return evErr
 					}
 					if hasEventRow {
-						eventVerified := true
-						sameEvRefs := sameEventLogRefsUpTo(manifest, current, eventRow.BlockNum)
-						if !sameEvRefs {
-							if r.cfg.EventLogIndependentFrontier {
-								evCap := eventRow.BlockNum
-								if capNow, capErr := r.independentEventSourceCap(chainDB); capErr != nil {
-									return capErr
-								} else if capNow > evCap {
-									evCap = capNow
-								}
-								evPolicy := eventCanonicalScopePolicy{
-									verify:              canonicalEventLogTerminalVerifier(r.chain, evCap),
-									legacyStateBoundary: newLazyLegacyEventStateBoundary(r.chain, evCap),
-								}
-								eventVerified, evErr = verifyManifestEventSourceRefsWithPolicy(current, 1, eventRow.BlockNum, evPolicy)
-							} else {
-								eventVerified, evErr = verifyLiveEventSourceHashesFromDB(chainDB, current, eventRow.BlockNum)
+						// Always authenticate ALL supporting event refs covering
+						// [1..eventRow.BlockNum] on current (never assuming
+						// sameEventLogRefsUpTo(manifest, current) implies prior
+						// authentication when reconcileIntegrateBaseManifest may
+						// have adopted an unverified replacement prefix!).
+						var eventVerified bool
+						if r.cfg.EventLogIndependentFrontier {
+							evPolicy := eventCanonicalScopePolicy{
+								verify:              canonicalEventLogTerminalVerifier(r.chain, evSourceCap),
+								legacyStateBoundary: newLazyLegacyEventStateBoundary(r.chain, evSourceCap),
 							}
-							if evErr != nil {
-								return evErr
-							}
+							eventVerified, evErr = verifyManifestEventSourceRefsWithPolicy(current, 1, eventRow.BlockNum, evPolicy)
+						} else {
+							eventVerified, evErr = verifyLiveEventSourceHashesFromDB(chainDB, current, eventRow.BlockNum)
+						}
+						if evErr != nil {
+							return evErr
 						}
 						if eventVerified {
+							sameEvRefs := sameEventLogRefsUpTo(manifest, current, eventRow.BlockNum)
 							// Sync root directory on ANY manifest replacement (even
 							// same-generation replacements with altered refs) before
 							// advancing the monotonic event-log build stage row.
@@ -2132,7 +2137,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 					}
 				}
 			}
-			progressToWrite := clampProgressToManifest(manifest.Progress, current)
+			progressToWrite := clampProgressToManifestFrom(manifest.Progress, current, manifestHistoryCoverageOrigin(manifest))
 			return writeManifestProgressStagesLocked(writer, progressToWrite)
 		}(); err != nil {
 			return result, err
@@ -3370,25 +3375,38 @@ func (r *Runner) reconcileEventLogBuildStageWithHint(manifest *Manifest, skipIfS
 		if !hasTarget {
 			return nil
 		}
-		verifyFrom := uint64(1)
-		if verifiedPrefix > 0 && verifiedPrefix <= targetBlock && r.matchesVerifiedEventLogPrefix(manifest, verifiedPrefix) {
-			existing, exists, readErr := rawdb.ReadStageProgressRow(chainDB, rawdb.StageSnapshotEventLogBuild)
-			if readErr == nil && exists && existing.HasBlockHash && existing.BlockNum == verifiedPrefix {
-				curHash, present, hashErr := canonicalEventSourceHash(r.chain, verifiedPrefix)
-				if hashErr == nil && present && curHash == existing.BlockHash {
-					verifyFrom = verifiedPrefix + 1
-				}
-			}
-		}
 		policy := eventCanonicalScopePolicy{
 			verify:              canonicalEventLogTerminalVerifier(r.chain, cap),
 			legacyStateBoundary: newLazyLegacyEventStateBoundary(r.chain, cap),
+		}
+		verifyFrom := uint64(1)
+		if verifiedPrefix > 0 && verifiedPrefix <= targetBlock && r.matchesVerifiedEventLogPrefix(manifest, verifiedPrefix) {
+			// Legacy unanchored payloads rely on revocable StageSnapshotBuild
+			// authority: always re-query policy.legacyStateBoundary() before
+			// reusing any cached prefix that includes unanchored payloads.
+			legacyOK := true
+			if legacyMax := maxUnanchoredEventLogEndUpTo(manifest, verifiedPrefix); legacyMax > 0 {
+				boundary, bErr := policy.legacyStateBoundary()
+				if bErr != nil {
+					return bErr
+				}
+				legacyOK = boundary >= legacyMax
+			}
+			if legacyOK {
+				existing, exists, readErr := rawdb.ReadStageProgressRow(chainDB, rawdb.StageSnapshotEventLogBuild)
+				if readErr == nil && exists && existing.HasBlockHash && existing.BlockNum == verifiedPrefix {
+					curHash, present, hashErr := canonicalEventSourceHash(r.chain, verifiedPrefix)
+					if hashErr == nil && present && curHash == existing.BlockHash {
+						verifyFrom = verifiedPrefix + 1
+					}
+				}
+			}
 		}
 		verified, err := verifyManifestEventSourceRefsWithPolicy(manifest, verifyFrom, targetBlock, policy)
 		if err != nil || !verified {
 			return err
 		}
-		writtenBlock, liveAuth, err := writeEventLogBuildStageUpToMonotonicForDirValidatedObserved(chainDB, r.cfg.Dir, manifest, cap, func(live *Manifest, liveTarget uint64) (bool, error) {
+		writtenBlock, liveAuth, err := writeEventLogBuildStageUpToMonotonicForDirValidatedObservedMode(chainDB, r.cfg.Dir, manifest, cap, true, func(live *Manifest, liveTarget uint64) (bool, error) {
 			return verifyManifestEventSourceRefsWithPolicy(live, 1, liveTarget, policy)
 		})
 		if err != nil {
@@ -4705,7 +4723,7 @@ func (r *Runner) publishPreparedLatest(ctx context.Context) (bool, bool, error) 
 			}
 			wrote := progressStagesWritten
 			if !wrote {
-				progressToWrite := clampProgressToManifest(manifest.Progress, current)
+				progressToWrite := clampProgressToManifestFrom(manifest.Progress, current, manifestHistoryCoverageOrigin(manifest))
 				if err := writeManifestProgressStagesLocked(writer, progressToWrite); err != nil {
 					return false, false, err
 				}

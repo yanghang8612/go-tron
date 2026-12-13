@@ -294,7 +294,10 @@ func manifestDisplacesActiveStagedHistory(prior, next *Manifest) bool {
 // checkStagedPublicationRetiredRetention verifies that an uncoordinated
 // publication on a staging-bound directory does not drop any recovery-critical
 // retired state-domain-change history trio that is still needed for rebind or
-// whose physical file has not yet been pruned after GC clearance.
+// whose physical file has not yet been pruned after GC clearance. GC
+// eligibility checks are coalesced per unique contentID and containing
+// directory syncs are coalesced per unique directory, followed by final
+// post-sync absence revalidation across all dropped paths.
 func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, binding *historyStagingRetentionBinding) error {
 	if prior == nil || next == nil || len(prior.Retired) == 0 {
 		return nil
@@ -304,6 +307,16 @@ func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, b
 	var retiredTriosByPath map[string]*historyStagingConcreteTrio
 	var retiredLoaded bool
 	var droppedTrios map[historyStagingTrioKey]*historyStagingConcreteTrio
+	var canonRoot string
+	var canGCCache map[[32]byte]bool
+	type droppedPhysRef struct {
+		relPath  string
+		physPath string
+	}
+	var droppedPhysical []droppedPhysRef
+	seenDroppedPaths := make(map[string]struct{})
+	var dirsToSync map[string]os.FileInfo
+
 	for _, ref := range prior.Retired {
 		if ref.NormalizedDataset() != SegmentDatasetStateDomainChange || !isHistoryCoverageFamilyRef(ref) {
 			continue
@@ -336,43 +349,51 @@ func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, b
 				return fmt.Errorf("snapshots: verify retired staged history trios before publication: %w", err)
 			}
 			retiredLoaded = true
+			canonRoot, err = resolveSnapshotRootStrict(dir)
+			if err != nil {
+				return fmt.Errorf("snapshots: resolve snapshot root before dropping retired state-history segment %q: %w", ref.Path, err)
+			}
+			canGCCache = make(map[[32]byte]bool, 16)
+			dirsToSync = make(map[string]os.FileInfo, 4)
 		}
 		trio, known := retiredTriosByPath[ref.Path]
 		if !known {
 			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops incomplete retired state-history segment %q", ref.Path)
 		}
-		canGC, err := binding.manager.CanGCCold(trio.contentID)
-		if err != nil {
-			return fmt.Errorf("snapshots: verify staging GC eligibility for retired segment %q: %w", ref.Path, err)
+		canGC, cached := canGCCache[trio.contentID]
+		if !cached {
+			var err error
+			canGC, err = binding.manager.CanGCCold(trio.contentID)
+			if err != nil {
+				return fmt.Errorf("snapshots: verify staging GC eligibility for retired segment %q: %w", ref.Path, err)
+			}
+			canGCCache[trio.contentID] = canGC
 		}
 		if !canGC {
 			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops recovery-critical retired state-history segment %q still referenced by staging", ref.Path)
 		}
-		canonRoot, rootErr := resolveSnapshotRootStrict(dir)
-		if rootErr != nil {
-			return fmt.Errorf("snapshots: resolve snapshot root before dropping retired state-history segment %q: %w", ref.Path, rootErr)
-		}
-		normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
-		if pathErr != nil {
-			return fmt.Errorf("snapshots: validate retired state-history segment %q before drop: %w", ref.Path, pathErr)
-		}
-		if _, statErr := os.Lstat(physPath); !os.IsNotExist(statErr) {
-			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops retired state-history segment %q while file is still present on disk", ref.Path)
-		}
-		// Ensure containing nested directories are durably synced before
-		// forgetting retired metadata for an unlinked state-history file.
-		syncDirs := map[string]struct{}{
-			filepath.Clean(filepath.Dir(physPath)):                                              {},
-			filepath.Clean(filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(normRel)))): {},
-		}
-		for d := range syncDirs {
-			if err := syncSnapshotOutputDirHook(d); err != nil {
-				return fmt.Errorf("snapshots: sync containing directory %q before dropping retired state-history segment %q: %w", d, ref.Path, err)
+		if _, checked := seenDroppedPaths[ref.Path]; !checked {
+			seenDroppedPaths[ref.Path] = struct{}{}
+			normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
+			if pathErr != nil {
+				return fmt.Errorf("snapshots: validate retired state-history segment %q before drop: %w", ref.Path, pathErr)
 			}
-			clearPendingDeletedDirSync(canonRoot, d)
-		}
-		if _, statErr := os.Lstat(physPath); !os.IsNotExist(statErr) {
-			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops retired state-history segment %q while file reappeared on disk", ref.Path)
+			if _, statErr := os.Lstat(physPath); !os.IsNotExist(statErr) {
+				return fmt.Errorf("snapshots: refusing uncoordinated publication that drops retired state-history segment %q while file is still present on disk", ref.Path)
+			}
+			for _, d := range []string{
+				filepath.Clean(filepath.Dir(physPath)),
+				filepath.Clean(filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(normRel)))),
+			} {
+				if _, seen := dirsToSync[d]; !seen {
+					st, stErr := os.Lstat(d)
+					if stErr != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+						return fmt.Errorf("snapshots: inspect containing directory %q before dropping retired state-history segment %q: %w", d, ref.Path, stErr)
+					}
+					dirsToSync[d] = st
+				}
+			}
+			droppedPhysical = append(droppedPhysical, droppedPhysRef{relPath: ref.Path, physPath: physPath})
 		}
 		if droppedTrios == nil {
 			droppedTrios = make(map[historyStagingTrioKey]*historyStagingConcreteTrio)
@@ -384,6 +405,31 @@ func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, b
 			if _, orphaned := nextRetiredOnly[leg.Path]; orphaned {
 				return fmt.Errorf("snapshots: refusing uncoordinated publication that partially drops retired state-history trio leaving orphaned segment %q", leg.Path)
 			}
+		}
+	}
+	if len(dirsToSync) > 0 {
+		sortedDirs := make([]string, 0, len(dirsToSync))
+		for d := range dirsToSync {
+			sortedDirs = append(sortedDirs, d)
+		}
+		sort.Strings(sortedDirs)
+		for _, d := range sortedDirs {
+			if err := syncSnapshotOutputDirHook(d); err != nil {
+				recordPendingDeletedDirSyncWithInfo(canonRoot, dirsToSync, d)
+				return fmt.Errorf("snapshots: sync containing directory %q before dropping retired state-history segments: %w", d, err)
+			}
+			clearPendingDeletedDirSync(canonRoot, d)
+		}
+	}
+	// Post-sync final validation: re-verify every dropped path binding and
+	// confirm none of the unlinked files reappeared during directory sync.
+	for _, item := range droppedPhysical {
+		_, _, postPhys, pathErr := resolveValidatedSnapshotPath(canonRoot, item.relPath)
+		if pathErr != nil || postPhys != item.physPath {
+			return fmt.Errorf("snapshots: retired state-history segment %q changed physical binding during retention check", item.relPath)
+		}
+		if _, statErr := os.Lstat(item.physPath); !os.IsNotExist(statErr) {
+			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops retired state-history segment %q while file reappeared on disk", item.relPath)
 		}
 	}
 	return nil
