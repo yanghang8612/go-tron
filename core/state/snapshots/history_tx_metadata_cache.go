@@ -10,6 +10,7 @@ const historyTxRunCacheBytes = 32 << 20
 const historyTxMetadataBytes = historyTxDirectoryCacheBytes
 const historyTxScratchBytes = 16 << 20
 const historyTxScratchCount = 32
+const historyTxScratchMaxBuffer = 1 << 20
 
 // Keys select a candidate parse; exact equality with the CURRENT complete
 // bytes authenticates reuse. CRC collisions only cause misses. Include every
@@ -219,7 +220,7 @@ func (p *historyTxScratchPool) take(n int) []byte {
 	return make([]byte, n)
 }
 func (p *historyTxScratchPool) release(b []byte) {
-	if cap(b) == 0 || cap(b) > historyTxDirectoryLimit {
+	if cap(b) == 0 || cap(b) > historyTxScratchMaxBuffer {
 		return
 	}
 	p.mu.Lock()

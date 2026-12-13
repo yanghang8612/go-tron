@@ -38,6 +38,7 @@ ExecStart=/data/gtron/go-tron/build/bin/gtron \
     --datadir /data/gtron/main/datadir \
     --prune.mode snap \
     --sync.async-commit \
+    --snapshot.compact-event-logs \
     --p2p.port 18890 \
     --external.ip <YOUR_EXTERNAL_IP> \
     --http.port 8090 \

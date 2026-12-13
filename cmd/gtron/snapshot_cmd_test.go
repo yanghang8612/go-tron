@@ -4005,3 +4005,102 @@ func TestSnapshotBuildLatestAndCertifiedZeroReplayBootstrapFullWindowed(t *testi
 		t.Fatal("snapshot bootstrap subcommand missing --history.store flag")
 	}
 }
+
+func TestSnapshotUpgradeHistoryAccessorsV12CommandAndFlag(t *testing.T) {
+	// 1. Verify root flags (--snapshot.upgrade-history-accessors-v12 and --snapshot.compact-event-logs).
+	var foundV12Flag, foundCompactEvFlag bool
+	for _, fl := range app.Flags {
+		bf, ok := fl.(*cli.BoolFlag)
+		if !ok {
+			continue
+		}
+		switch bf.Name {
+		case "snapshot.upgrade-history-accessors-v12":
+			foundV12Flag = true
+			if bf.Value {
+				t.Fatal("--snapshot.upgrade-history-accessors-v12 must default to false")
+			}
+		case "snapshot.compact-event-logs":
+			foundCompactEvFlag = true
+			if !bf.Value {
+				t.Fatal("--snapshot.compact-event-logs must default to true")
+			}
+			if !strings.Contains(bf.Usage, "V6+V3") {
+				t.Fatalf("--snapshot.compact-event-logs usage %q does not mention V6+V3", bf.Usage)
+			}
+		}
+	}
+	if !foundV12Flag {
+		t.Fatal("root app missing --snapshot.upgrade-history-accessors-v12 flag")
+	}
+	if !foundCompactEvFlag {
+		t.Fatal("root app missing --snapshot.compact-event-logs flag")
+	}
+
+	// 2. Verify CLI subcommand registration, dry-run JSON output, live Pebble lock
+	// rejection on --yes, and clean execution once the DB lock is released.
+	dataDir := t.TempDir()
+	snapDir := stateSnapshotsDir(dataDir)
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chainDB, err := rawdb.NewPebbleDB(chainDataDir(dataDir), 64, 128)
+	if err != nil {
+		t.Fatalf("NewPebbleDB: %v", err)
+	}
+	// Seed a minimal valid manifest with 0 segments so UpgradeHistoryAccessorsV12Context
+	// validates dry-run and apply cleanly via CLI.
+	if _, err := statesnapshots.NewAggregator(snapDir).Integrate(0, 0, nil); err != nil {
+		_ = chainDB.Close()
+		t.Fatalf("Integrate empty manifest: %v", err)
+	}
+
+	runCLI := func(args ...string) (string, error) {
+		var out, errBuf bytes.Buffer
+		testApp := &cli.App{
+			Writer:    &out,
+			ErrWriter: &errBuf,
+			Commands:  []*cli.Command{snapshotCommand()},
+		}
+		err := testApp.Run(append([]string{"gtron", "snapshot", "upgrade-history-accessors-v12"}, args...))
+		return out.String(), err
+	}
+
+	// Dry-run works even while chainDB is open (read-only).
+	dryOut, err := runCLI("--datadir", dataDir, "--json")
+	if err != nil {
+		t.Fatalf("dry-run CLI failed: %v", err)
+	}
+	var dryRes statesnapshots.HistoryAccessorV12UpgradeResult
+	if err := json.Unmarshal([]byte(dryOut), &dryRes); err != nil {
+		t.Fatalf("unmarshal dry-run JSON %q: %v", dryOut, err)
+	}
+	if !dryRes.DryRun || dryRes.TotalTrios != 0 {
+		t.Fatalf("unexpected dry-run result: %+v", dryRes)
+	}
+
+	// Apply (--yes) MUST refuse while chainDB holds the exclusive Pebble LOCK
+	// (tested both via --datadir and via --snapshot.dir sibling chaindata detection).
+	if _, err := runCLI("--datadir", dataDir, "--yes"); err == nil {
+		t.Fatal("upgrade --yes with --datadir succeeded while Pebble LOCK was held")
+	}
+	if _, err := runCLI("--snapshot.dir", snapDir, "--yes"); err == nil {
+		t.Fatal("upgrade --yes with --snapshot.dir succeeded while sibling Pebble LOCK was held")
+	}
+
+	// Close chainDB (simulating stopped gtron) -> --yes now succeeds cleanly.
+	if err := chainDB.Close(); err != nil {
+		t.Fatalf("close chainDB: %v", err)
+	}
+	applyOut, err := runCLI("--datadir", dataDir, "--yes", "--json")
+	if err != nil {
+		t.Fatalf("apply CLI after DB close failed: %v", err)
+	}
+	var applyRes statesnapshots.HistoryAccessorV12UpgradeResult
+	if err := json.Unmarshal([]byte(applyOut), &applyRes); err != nil {
+		t.Fatalf("unmarshal apply JSON %q: %v", applyOut, err)
+	}
+	if applyRes.DryRun || applyRes.TotalTrios != 0 {
+		t.Fatalf("unexpected apply result: %+v", applyRes)
+	}
+}

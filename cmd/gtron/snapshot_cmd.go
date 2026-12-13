@@ -191,9 +191,28 @@ var (
 	}
 	snapshotCompactEventLogsFlag = &cli.BoolFlag{
 		Name:    "snapshot.compact-event-logs",
-		Usage:   "Enable gated background compaction of legacy/small event-log segments into 65k-block V5+V3 pairs",
+		Usage:   "Enable gated background compaction of legacy/small event-log segments into 65k-block V6+V3 pairs",
 		Value:   true,
 		EnvVars: []string{"GTRON_SNAPSHOT_COMPACT_EVENT_LOGS"},
+	}
+	snapshotUpgradeHistoryAccessorsV12Flag = &cli.BoolFlag{
+		Name:    "snapshot.upgrade-history-accessors-v12",
+		Usage:   "Enable lowest-priority idle background upgrades of existing V9/V10 state-domain-change accessors to V12",
+		Value:   false,
+		EnvVars: []string{"GTRON_SNAPSHOT_UPGRADE_HISTORY_ACCESSORS_V12"},
+	}
+	snapshotHistoryV12WorkersFlag = &cli.IntFlag{
+		Name:  "workers",
+		Usage: "Parallel worker goroutines for V9/V10 -> V12 accessor transcoding (0 = min(4, GOMAXPROCS))",
+	}
+	snapshotHistoryV12MaxSegmentsFlag = &cli.Uint64Flag{
+		Name:  "max-segments",
+		Usage: "Maximum eligible V9/V10 accessors to process in this run (0 = all)",
+	}
+	snapshotHistoryV12MinSavingsFlag = &cli.Uint64Flag{
+		Name:  "min-savings-percent",
+		Usage: "Minimum required accessor byte reduction percentage before publishing V12",
+		Value: 1,
 	}
 	snapshotEventLogCompactTargetBlocksFlag = &cli.Uint64Flag{
 		Name:  "target-blocks",
@@ -582,8 +601,8 @@ func snapshotCommand() *cli.Command {
 			},
 			{
 				Name:        "compact-event-logs",
-				Usage:       "Compact legacy or small event-log segments into 65k-block V5+V3 pairs",
-				Description: "Merges consecutive event-log segments into compressed V5 main segments + V3 bloom filter indexes, verifies outputs, atomically updates manifest.json, and reclaims obsolete retired files.",
+				Usage:       "Compact legacy or small event-log segments into 65k-block V6+V3 pairs",
+				Description: "Merges consecutive event-log segments into compressed V6 main segments + V3 bloom filter indexes, verifies outputs, atomically updates manifest.json, and reclaims obsolete retired files.",
 				Flags: []cli.Flag{
 					dataDirFlag,
 					snapshotDirFlag,
@@ -596,6 +615,22 @@ func snapshotCommand() *cli.Command {
 					snapshotHistoryMigrateJSONFlag,
 				},
 				Action: snapshotCompactEventLogsCmd,
+			},
+			{
+				Name:        "upgrade-history-accessors-v12",
+				Usage:       "Upgrade active V9/V10 state-domain-change accessors directly to V12 without decompressing .seg files",
+				Description: "Default is a read-only dry-run inventory. --yes streams each V9/V10 .kv + .idx into a verified V12 .kv (dropping per-posting delta_txNum and singleton txNum/offset), hard-links unchanged .seg/.idx under a content-addressed stem, atomically publishes manifest.json, and reclaims replaced files. Stop gtron before running with --yes.",
+				Flags: []cli.Flag{
+					dataDirFlag,
+					snapshotDirFlag,
+					snapshotHistoryMigrateYesFlag,
+					snapshotHistoryV12WorkersFlag,
+					snapshotHistoryV12MaxSegmentsFlag,
+					snapshotHistoryV12MinSavingsFlag,
+					snapshotEventLogCompactRetainFlag,
+					snapshotHistoryMigrateJSONFlag,
+				},
+				Action: snapshotUpgradeHistoryAccessorsV12Cmd,
 			},
 			{
 				Name:  "prune-chain-lookups",
@@ -2128,6 +2163,80 @@ func snapshotCompactEventLogsCmd(ctx *cli.Context) error {
 	return nil
 }
 
+func snapshotUpgradeHistoryAccessorsV12Cmd(ctx *cli.Context) (retErr error) {
+	cfg := makeConfig(ctx)
+	dir := snapshotDir(ctx, cfg.DataDir)
+	dryRun := !ctx.Bool("yes")
+	if !dryRun {
+		var chainPath string
+		switch {
+		case strings.TrimSpace(ctx.String("snapshot.dir")) != "":
+			if filepath.Base(filepath.Clean(dir)) == "state-snapshots" {
+				chainPath = filepath.Join(filepath.Dir(filepath.Clean(dir)), "chaindata")
+			}
+		case ctx.IsSet("datadir"):
+			chainPath = chainDataDir(cfg.DataDir)
+		}
+		if chainPath != "" {
+			if info, err := os.Stat(chainPath); err == nil && info.IsDir() {
+				db, err := rawdb.NewPebbleDBReadOnly(chainPath, 64, 128)
+				if err != nil {
+					return fmt.Errorf("offline V12 accessor upgrade requires an exclusive database lock (stop gtron first): %w", err)
+				}
+				defer func() { retErr = errors.Join(retErr, db.Close()) }()
+			}
+		}
+	}
+	out := ctx.App.Writer
+	if out == nil {
+		out = os.Stdout
+	}
+	errOut := ctx.App.ErrWriter
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	result, err := statesnapshots.UpgradeHistoryAccessorsV12Context(contextOrBackground(ctx), dir, statesnapshots.HistoryAccessorV12UpgradeOptions{
+		DryRun:            dryRun,
+		Workers:           ctx.Int("workers"),
+		MaxSegments:       ctx.Uint64("max-segments"),
+		MinSavingsPercent: ctx.Uint64("min-savings-percent"),
+		RetainObsolete:    ctx.Bool("retain-obsolete"),
+		OnProgress: func(p statesnapshots.HistoryAccessorV12UpgradeProgress) {
+			if p.SkipReason != "" {
+				fmt.Fprintf(errOut, "history V12 upgrade %d/%d skipped (%s) range=[%d,%d] v%d size=%s elapsed=%s\n",
+					p.Completed, p.TotalEligible, p.SkipReason, p.FromTxNum, p.ToTxNum, p.SourceVersion,
+					formatIEC(p.BytesBefore), p.Elapsed.Round(time.Millisecond))
+				return
+			}
+			fmt.Fprintf(errOut, "history V12 upgrade %d/%d upgraded=%d range=[%d,%d] v%d->v12 size=%s->%s elapsed=%s\n",
+				p.Completed, p.TotalEligible, p.Upgraded, p.FromTxNum, p.ToTxNum, p.SourceVersion,
+				formatIEC(p.BytesBefore), formatIEC(p.BytesAfter), p.Elapsed.Round(time.Millisecond))
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if ctx.Bool("json") {
+		encoder := json.NewEncoder(out)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(result)
+	}
+	if result.DryRun {
+		fmt.Fprintf(out, "History V12 accessor upgrade plan (dry-run; pass --yes with gtron stopped to apply): trios=%d alreadyV12=%d eligibleV9=%d eligibleV10=%d other=%d eligibleBytes=%s\n",
+			result.TotalTrios, result.AlreadyV12, result.EligibleV9, result.EligibleV10, result.OtherTrios, formatIEC(result.BytesBefore))
+		return nil
+	}
+	savedStr := formatIEC(0)
+	if result.BytesSaved > 0 {
+		savedStr = formatIEC(uint64(result.BytesSaved))
+	}
+	fmt.Fprintf(out, "History V12 accessor upgrade finished: trios=%d upgraded=%d skipped=%d remaining=%d before=%s after=%s saved=%s elapsed=%s\n",
+		result.TotalTrios, result.Upgraded, result.Skipped, result.RemainingEligible,
+		formatIEC(result.BytesBefore), formatIEC(result.BytesAfter), savedStr,
+		time.Duration(result.ElapsedSeconds*float64(time.Second)).Round(time.Millisecond))
+	return nil
+}
+
 func snapshotEventLogBuildVersion(ctx *cli.Context) (uint32, error) {
 	version := uint32(ctx.Uint("snapshot.event-log.version"))
 	if version != statesnapshots.EventLogSegmentVersion && version != statesnapshots.EventLogSegmentV4Version && version != statesnapshots.EventLogSegmentV5Version && version != statesnapshots.EventLogSegmentV6Version {
@@ -2532,15 +2641,15 @@ func rebuildSnapshotTAPOSFromMin(target ethdb.KeyValueStore, chain *rawdb.ChainD
 }
 
 type snapshotFamilySummary struct {
-	Family        string `json:"family"`
-	Kind          string `json:"kind"`
-	Dataset       string `json:"dataset,omitempty"`
-	Files         int    `json:"files"`
-	Bytes         uint64 `json:"bytes"`
-	MissingFiles  int    `json:"missingFiles,omitempty"`
-	MinRange      uint64 `json:"minRange"`
-	MaxRange      uint64 `json:"maxRange"`
-	TotalRows     uint64 `json:"totalRows,omitempty"`
+	Family       string `json:"family"`
+	Kind         string `json:"kind"`
+	Dataset      string `json:"dataset,omitempty"`
+	Files        int    `json:"files"`
+	Bytes        uint64 `json:"bytes"`
+	MissingFiles int    `json:"missingFiles,omitempty"`
+	MinRange     uint64 `json:"minRange"`
+	MaxRange     uint64 `json:"maxRange"`
+	TotalRows    uint64 `json:"totalRows,omitempty"`
 }
 
 type snapshotLsOutput struct {

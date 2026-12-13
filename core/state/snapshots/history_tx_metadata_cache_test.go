@@ -96,7 +96,7 @@ func TestHistoryTxScratchBoundAndOwnership(t *testing.T) {
 	if p.bytes > historyTxScratchBytes || len(p.idle) > historyTxScratchCount {
 		t.Fatal("unbounded scratch")
 	}
-	p.release(make([]byte, historyTxDirectoryLimit+1))
+	p.release(make([]byte, historyTxScratchMaxBuffer+1))
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)

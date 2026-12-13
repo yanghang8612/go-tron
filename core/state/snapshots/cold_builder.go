@@ -255,9 +255,12 @@ type Config struct {
 	// block range as each newly published state-history segment.
 	BuildEventLogs bool
 	// CompactEventLogs enables gated background merging of legacy/small
-	// event-log pairs into 65k-block V5 segments + V3 compact filter indexes.
+	// event-log pairs into 65k-block V6 segments + V3 compact filter indexes.
 	CompactEventLogs   bool
 	EventLogCompaction EventLogCompactionConfig
+	// UpgradeHistoryAccessorsV12 enables lowest-priority idle background
+	// upgrades of existing V9/V10 state-domain-change accessors to V12.
+	UpgradeHistoryAccessorsV12 bool
 	// EventLogVersion selects the main event-log writer. Zero/2 retains the
 	// legacy V2 writer; 4 writes topic-deduplicated dictionary/framed segments;
 	// 5 writes compressed row/lookup segments with V3 filter indexes.
@@ -3262,7 +3265,7 @@ func (r *Runner) recordPass(result PassResult, start time.Time, passErr error) {
 		r.segmentsCompacted.Add(uint64(result.Compaction.SegmentsMerged))
 		r.compactionMerges.Add(uint64(result.Compaction.MergePasses))
 	}
-	if result.HistoryNeedsCatchup() && !result.Compaction.Merged && !result.Compaction.RoutingBuilt && !result.Compaction.EventLogsCompacted {
+	if result.HistoryNeedsCatchup() && !result.Compaction.Merged && !result.Compaction.RoutingBuilt && !result.Compaction.EventLogsCompacted && !result.Compaction.AccessorsUpgradedV12 {
 		r.compactionCatchupDefers.Add(1)
 	}
 	if result.DerivedSidecarsDeferred {

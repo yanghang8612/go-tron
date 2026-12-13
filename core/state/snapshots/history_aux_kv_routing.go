@@ -197,7 +197,7 @@ func iterateAuxKVRoutingDictionaryKeys(
 		}
 	}
 	if h.txRuns != nil {
-		fileEnd = h.txRuns.prefix + h.txRuns.dataLen + uint64(len(h.txRuns.pages))*historyTxEntrySize + historyTxFooterSize
+		fileEnd = h.txRuns.endOffset()
 	}
 	if fileEnd != size {
 		return errors.New("snapshots: V6 accessor key block outside key data")
