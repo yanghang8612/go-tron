@@ -1322,10 +1322,11 @@ func TestNET28_PostQuorumLateVotesAndForkSwitchStaleReplay(t *testing.T) {
 			<-resumePrep
 		})
 	}
+	prep2Payload := makePbftPayloadWithData(t, rig2.srKeys[2], 12, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, id12.Hash[:])
 	donePrep := make(chan struct{})
 	go func() {
 		defer close(donePrep)
-		rig2.h.HandlePbftMsg(nil, makePbftPayloadWithData(t, rig2.srKeys[2], 12, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, id12.Hash[:]))
+		rig2.h.HandlePbftMsg(nil, prep2Payload)
 	}()
 	select {
 	case <-pausedPrep:

@@ -1546,6 +1546,7 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 		}
 		ssInlineStop.mu.Unlock()
 
+		var inlineCompleted atomic.Bool
 		atInlineRetire := make(chan struct{})
 		releaseInlineRetire := make(chan struct{})
 		var inlineRetireOnce sync.Once
@@ -1554,6 +1555,10 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 				inlineRetireOnce.Do(func() {
 					close(atInlineRetire)
 					<-releaseInlineRetire
+					// Record completion BEFORE StartSyncWithReason's deferred
+					// startOpWG.Done() executes so the Stop() join assertion is
+					// 100% schedule-independent.
+					inlineCompleted.Store(true)
 				})
 			}
 		}
@@ -1572,10 +1577,10 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 		ssInlineStop.testBeforeStartOpWait.Store(&startOpWaitHook)
 		defer ssInlineStop.testBeforeStartOpWait.Store(nil)
 
-		var inlineCompleted atomic.Bool
+		inlineStartDone := make(chan struct{})
 		go func() {
+			defer close(inlineStartDone)
 			ssInlineStop.StartSyncWithReason(pInlineStop, "r306a-inline-retire-stop")
-			inlineCompleted.Store(true)
 		}()
 		select {
 		case <-atInlineRetire:
@@ -1606,6 +1611,11 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 		if !inlineCompleted.Load() || pInlineStop.IsClosed() || psInlineStop.closing.Load() {
 			t.Fatalf("R3-06a inline stop: completed=%v closed=%v closing=%v",
 				inlineCompleted.Load(), pInlineStop.IsClosed(), psInlineStop.closing.Load())
+		}
+		select {
+		case <-inlineStartDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("R3-06a inline stop: wrapper goroutine did not exit")
 		}
 	}
 
@@ -2085,7 +2095,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 		}
 		ss.testStageBodyHook.Store(&inHook)
 		ss.testAfterStageBodyHook.Store(&afterHook)
-		t.Cleanup(func() {
+		defer func() {
 			ss.testStageBodyHook.Store(nil)
 			ss.testAfterStageBodyHook.Store(nil)
 			for _, ch := range []chan struct{}{releaseStage, releaseAfter} {
@@ -2095,7 +2105,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 					close(ch)
 				}
 			}
-		})
+		}()
 
 		done := make(chan struct{})
 		go func() {
@@ -2196,14 +2206,14 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				}
 			}
 			ss.testAfterStageBodyHook.Store(&hook)
-			t.Cleanup(func() {
+			defer func() {
 				ss.testAfterStageBodyHook.Store(nil)
 				select {
 				case <-releaseAfter:
 				default:
 					close(releaseAfter)
 				}
-			})
+			}()
 
 			rawOld := rawOf(t, bOld)
 			oldDone := make(chan struct{})
@@ -2289,14 +2299,14 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			}
 		}
 		ss.testAfterStageBodyHook.Store(&hook)
-		t.Cleanup(func() {
+		defer func() {
 			ss.testAfterStageBodyHook.Store(nil)
 			select {
 			case <-releaseAfter:
 			default:
 				close(releaseAfter)
 			}
-		})
+		}()
 
 		rawB1 := rawOf(t, b1)
 		done := make(chan struct{})
@@ -2899,6 +2909,218 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			ss.stageDiskMu.Unlock()
 		}
 
+		// R3-04b(2e): Delayed old drain parked AFTER successful sess.Finish() and
+		// BEFORE its first flushPendingAsyncStagedDeletesForEpoch acquisition while
+		// failover + replacement startup advances pendingAsyncDeleteEpoch, deletes
+		// imported #5, restores #6, and parks at testBeforeInitActivate (before
+		// deferred preservation is armed). Old drain MUST NOT adopt the replacement
+		// epoch, resurrect obsolete #5 retries, or corrupt Ready #6!
+		{
+			baseDB2e := ethrawdb.NewMemoryDatabase()
+			fdb2e := newFailingBatchDeleteDB(baseDB2e)
+			sdb2e := state.NewDatabase(fdb2e)
+			if _, _, err := core.SetupGenesisBlock(fdb2e, genesis); err != nil {
+				t.Fatalf("R3-04b(2e): setup genesis: %v", err)
+			}
+			bc2e, err := core.NewBlockChain(fdb2e, sdb2e, params.MainnetChainConfig)
+			if err != nil {
+				t.Fatalf("R3-04b(2e): new blockchain: %v", err)
+			}
+			defer func() { _ = bc2e.Close() }()
+			parent2e := bc2e.CurrentBlock().Hash()
+			for n := int64(1); n <= 4; n++ {
+				blk := stubBlock(n, parent2e)
+				if err := bc2e.InsertBlock(blk); err != nil {
+					t.Fatalf("R3-04b(2e): insert canonical #%d: %v", n, err)
+				}
+				parent2e = blk.Hash()
+			}
+			bc2e.SetAsyncCommit(true)
+			if bc2e.PipelinedCommitDepth() <= 0 {
+				t.Fatal("R3-04b(2e): expected positive PipelinedCommitDepth")
+			}
+			h2e := NewTronHandler(bc2e, txpool.New(), nil)
+			defer h2e.Stop()
+			ss2e := NewSyncService(bc2e, h2e)
+			h2e.SetSyncService(ss2e)
+			defer ss2e.Stop()
+
+			p2eOld, close2eOld := testPeer(t, "r304b-delayed-old:18888")
+			defer close2eOld()
+			blk2e5 := stubBlock(5, parent2e)
+			blk2e6 := stubBlock(6, blk2e5.Hash())
+			if res := rawdb.WriteSyncStagedBlockRawAndProgress(baseDB2e, blk2e5, rawOf(t, blk2e5)); res.StageError != nil {
+				t.Fatalf("R3-04b(2e): stage #5: %v", res.StageError)
+			}
+
+			ss2e.mu.Lock()
+			if !ss2e.initSessionLocked(time.Now()) {
+				ss2e.mu.Unlock()
+				t.Fatal("R3-04b(2e): initial session G init failed")
+			}
+			ss2e.addPeerStateLocked(p2eOld)
+			ss2e.mu.Unlock()
+
+			atBeforeFlush := make(chan struct{})
+			releaseBeforeFlush := make(chan struct{})
+			var beforeFlushOnce sync.Once
+			beforeFlushHook := func() {
+				beforeFlushOnce.Do(func() {
+					close(atBeforeFlush)
+					<-releaseBeforeFlush
+				})
+			}
+			ss2e.testBeforeFlushAsyncDeletes.Store(&beforeFlushHook)
+			defer func() {
+				ss2e.testBeforeFlushAsyncDeletes.Store(nil)
+				select {
+				case <-releaseBeforeFlush:
+				default:
+					close(releaseBeforeFlush)
+				}
+			}()
+
+			drain2eDone := make(chan struct{})
+			go func() {
+				defer close(drain2eDone)
+				ss2e.drainBufferedBlocks()
+			}()
+			select {
+			case <-atBeforeFlush:
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-04b(2e): timed out waiting for old drain at testBeforeFlushAsyncDeletes")
+			}
+			ss2e.testBeforeFlushAsyncDeletes.Store(nil)
+			if gotHead := bc2e.CurrentBlock().Number(); gotHead != 5 {
+				t.Fatalf("R3-04b(2e): expected sess.Finish() to commit #5 before flush, got head=%d", gotHead)
+			}
+			if !ss2e.isDraining() {
+				t.Fatal("R3-04b(2e): expected old drain to still hold draining=true at pre-flush barrier")
+			}
+
+			// Stage #6 on disk, then fail over p2eOld (skips durable cleanup while drain is active!).
+			if res := rawdb.WriteSyncStagedBlockRawAndProgress(baseDB2e, blk2e6, rawOf(t, blk2e6)); res.StageError != nil {
+				t.Fatalf("R3-04b(2e): stage #6: %v", res.StageError)
+			}
+			if err := rawdb.WriteStageProgressWithHash(baseDB2e, rawdb.StageSyncBodiesReady, 6, blk2e6.Hash()); err != nil {
+				t.Fatalf("R3-04b(2e): write Ready #6: %v", err)
+			}
+			ss2e.PeerDisconnected(p2eOld)
+
+			// Start replacement session H and park at testBeforeInitActivate (AFTER
+			// advancing epoch, deleting #5, restoring #6, and refreshing Ready #6,
+			// and BEFORE deferred preservation is armed!).
+			atInit2e := make(chan struct{})
+			releaseInit2e := make(chan struct{})
+			var init2eOnce sync.Once
+			init2eHook := func() {
+				init2eOnce.Do(func() {
+					close(atInit2e)
+					<-releaseInit2e
+				})
+			}
+			ss2e.testBeforeInitActivate.Store(&init2eHook)
+			defer func() {
+				ss2e.testBeforeInitActivate.Store(nil)
+				select {
+				case <-releaseInit2e:
+				default:
+					close(releaseInit2e)
+				}
+			}()
+			p2eNew, close2eNew := testPeer(t, "r304b-delayed-new:18888")
+			defer close2eNew()
+			var init2eOK atomic.Bool
+			init2eDone := make(chan struct{})
+			go func() {
+				defer close(init2eDone)
+				ss2e.mu.Lock()
+				ok := ss2e.initSessionLockedWithOptions(time.Now(), true)
+				if ok {
+					psNew, _ := ss2e.addPeerStateLocked(p2eNew)
+					if psNew != nil {
+						psNew.chainRequested = true
+					}
+				}
+				ss2e.mu.Unlock()
+				init2eOK.Store(ok)
+			}()
+			select {
+			case <-atInit2e:
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-04b(2e): timed out waiting for replacement startup at testBeforeInitActivate")
+			}
+			ss2e.testBeforeInitActivate.Store(nil)
+			if _, ok5, err5 := rawdb.ReadSyncStagedBlockMetadata(baseDB2e, 5); err5 != nil || ok5 {
+				t.Fatalf("R3-04b(2e): expected replacement startup to delete imported #5, ok=%v err=%v", ok5, err5)
+			}
+			readyBeforeResume, okBeforeResume, errBeforeResume := rawdb.ReadStageProgressRow(baseDB2e, rawdb.StageSyncBodiesReady)
+			if errBeforeResume != nil || !okBeforeResume || readyBeforeResume.BlockNum != 6 || readyBeforeResume.BlockHash != blk2e6.Hash() {
+				t.Fatalf("R3-04b(2e): replacement Ready #6 missing before old drain resumes: row=%+v ok=%v err=%v",
+					readyBeforeResume, okBeforeResume, errBeforeResume)
+			}
+
+			// Inject BOTH Has() error (for deleted #5) and Get() error (for Ready #6)
+			// while replacement startup is parked BEFORE deferred preservation!
+			// Observe flush completion via testAfterFlushAsyncDeletes BEFORE releasing
+			// releaseInit2e (initSessionLockedWithOptions holds ss2e.mu until released,
+			// which drainBufferedBlocksOnce's defer releaseImportingBlocks acquires at exit).
+			atAfterFlush := make(chan struct{})
+			var afterFlushOnce sync.Once
+			afterFlushHook := func() { afterFlushOnce.Do(func() { close(atAfterFlush) }) }
+			ss2e.testAfterFlushAsyncDeletes.Store(&afterFlushHook)
+			defer ss2e.testAfterFlushAsyncDeletes.Store(nil)
+
+			fdb2e.failStagedMetaHas.Store(true)
+			fdb2e.failStagedMetaGet.Store(true)
+			close(releaseBeforeFlush)
+			select {
+			case <-atAfterFlush:
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-04b(2e): timed out waiting for delayed old drain flush exit")
+			}
+			ss2e.testAfterFlushAsyncDeletes.Store(nil)
+			// Also verify the empty-backlog Ready-refresh path under a stale epoch.
+			var emptyLocal []rawdb.SyncStagedBlockDelete
+			ss2e.stageDiskMu.Lock()
+			staleEmptyEpoch := ss2e.pendingAsyncDeleteEpoch - 1
+			ss2e.stageDiskMu.Unlock()
+			pausedEmpty, staleEmpty := ss2e.flushPendingAsyncStagedDeletesForEpoch(&emptyLocal, true, staleEmptyEpoch, true)
+			fdb2e.failStagedMetaHas.Store(false)
+			fdb2e.failStagedMetaGet.Store(false)
+
+			if pausedEmpty || !staleEmpty {
+				t.Fatalf("R3-04b(2e): empty-backlog stale flush = (paused=%v stale=%v), want (false, true)", pausedEmpty, staleEmpty)
+			}
+			if gotPending := ss2e.pendingAsyncDeletesCount(); gotPending != 0 {
+				t.Fatalf("R3-04b(2e): delayed old drain resurrected %d obsolete retries into replacement session!", gotPending)
+			}
+			readyAfterResume, okAfterResume, errAfterResume := rawdb.ReadStageProgressRow(baseDB2e, rawdb.StageSyncBodiesReady)
+			if errAfterResume != nil || !okAfterResume || readyAfterResume.BlockNum != 6 || readyAfterResume.BlockHash != blk2e6.Hash() {
+				t.Fatalf("R3-04b(2e): delayed old drain corrupted replacement Ready #6: row=%+v ok=%v err=%v",
+					readyAfterResume, okAfterResume, errAfterResume)
+			}
+			if _, ok6, err6 := rawdb.ReadSyncStagedBlockMetadata(baseDB2e, 6); err6 != nil || !ok6 {
+				t.Fatalf("R3-04b(2e): replacement staged #6 lost: ok=%v err=%v", ok6, err6)
+			}
+
+			close(releaseInit2e)
+			select {
+			case <-init2eDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-04b(2e): timed out waiting for replacement startup activation")
+			}
+			select {
+			case <-drain2eDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-04b(2e): timed out waiting for delayed old drain exit")
+			}
+			if !init2eOK.Load() || !ss2e.IsSyncing() || ss2e.pendingAsyncDeletesCount() != 0 {
+				t.Fatalf("R3-04b(2e): replacement activation failed: ok=%v syncing=%v pending=%d",
+					init2eOK.Load(), ss2e.IsSyncing(), ss2e.pendingAsyncDeletesCount())
+			}
+		}
+
 		// R3-04b(3): Real drainBufferedBlocksOnce() admission clamping across failed
 		// staged-block deletes! Stage 5 consecutive real blocks (#1..#5) through
 		// production WriteSyncStagedBlockRawAndProgress + initSessionLocked on a
@@ -3154,37 +3376,69 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				}
 
 				// Inject metadata-only read fault on staged blocks, launch Stop() and
-				// handshake stopping==true BEFORE releasing the parked flush + async write!
+				// park Stop() deterministically at testBeforeStartOpWait (AFTER stopping=true
+				// and BEFORE final Stop cleanup!). While BOTH flush AND Stop() are parked,
+				// execute and join writeAsyncImportedSyncProgress(clearReady=true), then
+				// release flush, and finally release Stop(), asserting Ready #10 after
+				// every single transition!
 				fdb.failStagedMetaGet.Store(true)
+				atStopWait := make(chan struct{})
+				releaseStopWait := make(chan struct{})
+				var stopWaitOnce sync.Once
+				stopWaitHook := func() {
+					stopWaitOnce.Do(func() {
+						close(atStopWait)
+						<-releaseStopWait
+					})
+				}
+				ssOverlap.testBeforeStartOpWait.Store(&stopWaitHook)
+				defer func() {
+					ssOverlap.testBeforeStartOpWait.Store(nil)
+					select {
+					case <-releaseStopWait:
+					default:
+						close(releaseStopWait)
+					}
+				}()
 				stopOverlapDone := make(chan struct{})
 				go func() {
 					defer close(stopOverlapDone)
 					ssOverlap.Stop()
 				}()
-				waitOverlapStop := time.After(3 * time.Second)
-				for !ssOverlap.stopping.Load() {
-					select {
-					case <-waitOverlapStop:
-						t.Fatal("R3-01b overlap: timed out waiting for Stop() to publish stopping=true")
-					case <-time.After(1 * time.Millisecond):
-					}
+				select {
+				case <-atStopWait:
+				case <-time.After(3 * time.Second):
+					t.Fatal("R3-01b overlap: timed out waiting for Stop() at testBeforeStartOpWait")
 				}
-				asyncClearDone := make(chan struct{})
-				go func() {
-					defer close(asyncClearDone)
-					_, _ = ssOverlap.writeAsyncImportedSyncProgress(nil, nil, nil, true)
-				}()
+				ssOverlap.testBeforeStartOpWait.Store(nil)
+				if !ssOverlap.stopping.Load() {
+					t.Fatal("R3-01b overlap: expected stopping=true when Stop() parked at testBeforeStartOpWait")
+				}
+
+				// Transition 1: run and acknowledge writeAsyncImportedSyncProgress(clearReady=true)
+				// while BOTH flush AND Stop() remain parked!
+				_, _ = ssOverlap.writeAsyncImportedSyncProgress(nil, nil, nil, true)
+				readyAfterAsync, okAfterAsync, errAfterAsync := rawdb.ReadStageProgressRow(baseDB, rawdb.StageSyncBodiesReady)
+				if errAfterAsync != nil || !okAfterAsync || readyAfterAsync.BlockNum != 10 || !readyAfterAsync.HasBlockHash || readyAfterAsync.BlockHash != blk10Hash {
+					t.Fatalf("R3-01b overlap (after async write): Ready corrupted = (%+v, ok=%v, err=%v), want #10",
+						readyAfterAsync, okAfterAsync, errAfterAsync)
+				}
+
+				// Transition 2: release the parked flush while Stop() is still parked!
 				close(releaseSplit)
 				select {
 				case <-flushDone:
 				case <-time.After(3 * time.Second):
 					t.Fatal("R3-01b overlap: timed out waiting for overlapping nonempty flush")
 				}
-				select {
-				case <-asyncClearDone:
-				case <-time.After(3 * time.Second):
-					t.Fatal("R3-01b overlap: timed out waiting for overlapping writeAsyncImportedSyncProgress")
+				readyAfterFlush, okAfterFlush, errAfterFlush := rawdb.ReadStageProgressRow(baseDB, rawdb.StageSyncBodiesReady)
+				if errAfterFlush != nil || !okAfterFlush || readyAfterFlush.BlockNum != 10 || !readyAfterFlush.HasBlockHash || readyAfterFlush.BlockHash != blk10Hash {
+					t.Fatalf("R3-01b overlap (after flush): Ready corrupted = (%+v, ok=%v, err=%v), want #10",
+						readyAfterFlush, okAfterFlush, errAfterFlush)
 				}
+
+				// Transition 3: release Stop() and verify final post-Stop state!
+				close(releaseStopWait)
 				select {
 				case <-stopOverlapDone:
 				case <-time.After(3 * time.Second):
@@ -3266,6 +3520,13 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				}
 				if err := rawdb.WriteStageProgressWithHash(bcCorrupt.DB(), rawdb.StageSyncBodies, badKeyBlk.Number(), badKeyBlk.Hash()); err != nil {
 					t.Fatalf("R3-01b %s write StageSyncBodies: %v", tc.name, err)
+				}
+				// Also seed an existing hash-bound StageSyncBodiesReady beyond the valid
+				// prefix (#10 for stop-at-5, #105 for batch-100) to prove startup rewinds
+				// Ready cleanly to the verified prefix (#5 / #100) after pruning!
+				staleReadyBlk := stubBlock(tc.validCount+5, wrongPayloadBlk.Hash())
+				if err := rawdb.WriteStageProgressWithHash(bcCorrupt.DB(), rawdb.StageSyncBodiesReady, staleReadyBlk.Number(), staleReadyBlk.Hash()); err != nil {
+					t.Fatalf("R3-01b %s write stale StageSyncBodiesReady #%d: %v", tc.name, staleReadyBlk.Number(), err)
 				}
 
 				ssCorrupt := NewSyncService(bcCorrupt, nil)
@@ -3790,16 +4051,16 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			}
 
 			// Case 3d (P1 R3-01a — fresh-service malformed restored body #2 deletion):
-			// Persist valid #1, valid-header/malformed-nested-tx #2 (matching
-			// sync_rawbuffer_test.go:184), valid #3, and Ready #3. Fresh startup with
-			// failed initial enqueue arms deferred recovery preservation (preserved=true).
-			// Drain MUST delete malformed #2 from disk, retain #3, and update Ready cleanly
-			// without spinning in an infinite re-decode loop!
+			// Persist structurally valid #1 (passing production syncBlockProtoValidator),
+			// valid-header/malformed-nested-tx #2, structurally valid #3, and Ready #3.
+			// Fresh startup with failed initial enqueue arms deferred recovery preservation
+			// (preserved=true). Drain MUST delete malformed #2 from disk, retain valid #3
+			// (verified under production validator), and rewind Ready cleanly to #1!
 			{
 				bcMal := makeTestChain(t)
-				blkM1 := blockWithTxs(1, bcMal.CurrentBlock().Hash(), 1)
-				blkM2 := blockWithTxs(2, blkM1.Hash(), 0)
-				blkM3 := blockWithTxs(3, blkM2.Hash(), 1)
+				blkM1 := stubBlock(1, bcMal.CurrentBlock().Hash())
+				blkM2 := stubBlock(2, blkM1.Hash())
+				blkM3 := stubBlock(3, blkM2.Hash())
 				rawM1 := rawOf(t, blkM1)
 				rawM2 := append(rawOf(t, blkM2), 0x0a, 0x01, 0x80) // valid header, malformed nested tx
 				rawM3 := rawOf(t, blkM3)
@@ -3830,6 +4091,13 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				ssMal := NewSyncService(bcMal, hMal)
 				hMal.SetSyncService(ssMal)
 				defer ssMal.Stop()
+				prodVal := ssMal.syncBlockProtoValidator()
+				if err := prodVal(rawM1, blkM1); err != nil {
+					t.Fatalf("Case 3d fixture #1 failed production validator: %v", err)
+				}
+				if err := prodVal(rawM3, blkM3); err != nil {
+					t.Fatalf("Case 3d fixture #3 failed production validator: %v", err)
+				}
 				pMal, closeMal := testPeer(t, "r301a-malformed-fresh:18888")
 				defer closeMal()
 				hMal.mu.Lock()
@@ -3845,15 +4113,15 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 					t.Fatalf("Case 3d setup: expected active syncing with deferred preservation: syncing=%v preserve=%v",
 						ssMal.IsSyncing(), ssMal.preserveStagedOnStop.Load())
 				}
-				// Run real commitDecodedBufferedBatchGen on restored batch (before #1 imports,
-				// verifying #2 is deleted from disk and Ready rewinds from #3 to #1!).
+				// Run real production validator decode + commitDecodedBufferedBatchGen on
+				// restored batch (verifying #2 is deleted from disk and Ready rewinds to #1!).
 				ssMal.mu.Lock()
 				peekMal := ssMal.runStagedBodyDrainLocked(time.Now()).Batch
 				genMal := ssMal.sessionGen
 				ssMal.mu.Unlock()
-				decMal := syncdl.DecodeBufferedBatch(&peekMal)
-				if decMal.Err == nil || decMal.Dropped.Num != 2 || len(peekMal.Blocks) != 1 {
-					t.Fatalf("Case 3d decode = %+v blocks=%d, want prefix #1 + malformed #2", decMal, len(peekMal.Blocks))
+				decMal := syncdl.DecodeBufferedBatchWithValidator(&peekMal, prodVal)
+				if decMal.Err == nil || decMal.Dropped.Num != 2 || len(peekMal.Blocks) != 1 || peekMal.Blocks[0].Hash() != blkM1.Hash() {
+					t.Fatalf("Case 3d decode = %+v blocks=%d, want valid prefix #1 + malformed #2", decMal, len(peekMal.Blocks))
 				}
 				if _, _, err := ssMal.commitDecodedBufferedBatchGen(&peekMal, decMal, genMal, time.Now()); err != nil {
 					t.Fatalf("Case 3d commitDecodedBufferedBatchGen failed under deferred recovery preservation: %v", err)
@@ -3861,8 +4129,15 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				if _, okM2, errM2 := rawdb.ReadSyncStagedBlockRaw(bcMal.DB(), 2); errM2 != nil || okM2 {
 					t.Fatalf("P1 R3-01a Case 3d: malformed restored row #2 remained on disk! ok=%v err=%v", okM2, errM2)
 				}
-				if rowM3, okM3, errM3 := rawdb.ReadSyncStagedBlockRaw(bcMal.DB(), 3); errM3 != nil || !okM3 || rowM3.Hash != blkM3.Hash() {
+				rowM3, okM3, errM3 := rawdb.ReadSyncStagedBlockRaw(bcMal.DB(), 3)
+				if errM3 != nil || !okM3 || rowM3.Hash != blkM3.Hash() {
 					t.Fatalf("Case 3d: valid suffix #3 lost: row=%+v ok=%v err=%v", rowM3, okM3, errM3)
+				}
+				// Independently verify preserved suffix #3 decodes validly under the production validator!
+				suffixBatch := syncdl.BufferedBatch{Buffered: []syncdl.BufferedBlock{{Raw: rowM3.Raw, Hash: rowM3.Hash, Num: 3}}}
+				decM3 := syncdl.DecodeBufferedBatchWithValidator(&suffixBatch, prodVal)
+				if decM3.Err != nil || len(suffixBatch.Blocks) != 1 || suffixBatch.Blocks[0].Hash() != blkM3.Hash() {
+					t.Fatalf("Case 3d: preserved suffix #3 failed production validator decode: dec=%+v blocks=%d", decM3, len(suffixBatch.Blocks))
 				}
 				if readyM, okReadyM, errReadyM := rawdb.ReadStageProgressRow(bcMal.DB(), rawdb.StageSyncBodiesReady); errReadyM != nil || !okReadyM || readyM.BlockNum != 1 || readyM.BlockHash != blkM1.Hash() {
 					t.Fatalf("Case 3d: Ready after malformed #2 delete = (%+v, ok=%v, err=%v), want #1", readyM, okReadyM, errReadyM)
@@ -3967,7 +4242,11 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 					close(releaseErr4)
 				}
 			}()
-			armFail4 := func() { fgdb4.failNextGet.Store(true) }
+			// Inject a Delete-specific failure on staged key #1 so the test proves
+			// commitDecodedBufferedBatchGen hit the deletion-error branch (:5013-5018)
+			// inside deleteOneStagedBlockCheckedLocked (writeSyncBodiesReadyProgress
+			// never calls Delete on staged key #1!).
+			armFail4 := func() { fgdb4.failNextDelete.Store(true) }
 			ss4.testBeforeDecodeCommit.Store(&armFail4)
 			defer ss4.testBeforeDecodeCommit.Store(nil)
 
@@ -3983,10 +4262,10 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			}
 			ss4.testBeforeDecodeCommit.Store(nil)
 			ss4.testAfterDecodeCommitErr.Store(nil)
-			fgdb4.failNextGet.Store(false)
-			if fgdb4.matchedGetHits.Load() != 1 {
-				t.Fatalf("Case 4: expected deleteOneStagedBlockCheckedLocked to hit staged #1 Get fault exactly once, got %d",
-					fgdb4.matchedGetHits.Load())
+			fgdb4.failNextDelete.Store(false)
+			if fgdb4.matchedDeleteHits.Load() != 1 || fgdb4.matchedGetHits.Load() != 0 {
+				t.Fatalf("Case 4: expected deleteOneStagedBlockCheckedLocked to hit staged #1 Delete fault once (and 0 Get faults), got deleteHits=%d getHits=%d",
+					fgdb4.matchedDeleteHits.Load(), fgdb4.matchedGetHits.Load())
 			}
 
 			// Now join peer B in the EXACT SAME generation G and succeed SYNC_BLOCK_CHAIN dispatch!
@@ -4138,13 +4417,15 @@ func (d *failingBatchDeleteDB) DeleteRange(start, end []byte) error {
 	return d.Database.DeleteRange(start, end)
 }
 
-// failingGetDB injects a transient Get error on targeted keys (e.g. staged block
-// metadata lookups) to verify NET-21/NET-22 preserve staged rows on storage I/O errors.
+// failingGetDB injects targeted Get or Delete errors on a specific key
+// to verify NET-21/NET-22 preserve staged rows on storage I/O errors.
 type failingGetDB struct {
 	ethdb.Database
-	failNextGet    atomic.Bool
-	failOnlyKey    []byte
-	matchedGetHits atomic.Int32
+	failNextGet       atomic.Bool
+	failNextDelete    atomic.Bool
+	failOnlyKey       []byte
+	matchedGetHits    atomic.Int32
+	matchedDeleteHits atomic.Int32
 }
 
 func (d *failingGetDB) Get(key []byte) ([]byte, error) {
@@ -4155,6 +4436,16 @@ func (d *failingGetDB) Get(key []byte) ([]byte, error) {
 		}
 	}
 	return d.Database.Get(key)
+}
+
+func (d *failingGetDB) Delete(key []byte) error {
+	if d.failNextDelete.Load() {
+		if len(d.failOnlyKey) == 0 || bytes.Equal(key, d.failOnlyKey) {
+			d.matchedDeleteHits.Add(1)
+			return errors.New("injected staged delete error")
+		}
+	}
+	return d.Database.Delete(key)
 }
 
 // TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock verifies:
@@ -4549,11 +4840,12 @@ func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
 		}
 	}()
 
+	rawSB1 := rawOf(t, sb1)
 	stageFDB.failWrite.Store(true)
 	stageDone := make(chan struct{})
 	go func() {
 		defer close(stageDone)
-		ss3.HandleRawBlock(pStage, rawOf(t, sb1))
+		ss3.HandleRawBlock(pStage, rawSB1)
 	}()
 	select {
 	case <-afterStageFail:

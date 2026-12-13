@@ -208,9 +208,11 @@ type peerState struct {
 	advRequestedBlk map[tcommon.Hash]advReqEntry
 	advReqBlkOrder  []advReqOrderEntry
 	advReqBlkHead   int
+	advReqBlkMeta   advReqMeta
 	advRequested    map[tcommon.Hash]advReqEntry
 	advReqOrder     []advReqOrderEntry
 	advReqHead      int
+	advReqMeta      advReqMeta
 
 	blockLatencyMu  sync.Mutex
 	blockFetchAvgMs int64
@@ -234,6 +236,33 @@ type advReqEntry struct {
 type advReqOrderEntry struct {
 	hash tcommon.Hash
 	seq  uint64
+}
+
+// advReqMeta tracks earliest-expiry bounds for one adv-request map under
+// ps.advReqMu so full-live capacity refusals stay strictly O(1) without
+// scanning the map, even under out-of-order / non-monotonic timestamps.
+type advReqMeta struct {
+	minSentAt  time.Time
+	lastSentAt time.Time
+	outOfOrder bool
+	sweeps     uint64
+}
+
+func (m *advReqMeta) recordInsert(now time.Time) {
+	if m.minSentAt.IsZero() || now.Before(m.minSentAt) {
+		m.minSentAt = now
+	}
+	if !m.lastSentAt.IsZero() && now.Before(m.lastSentAt) {
+		m.outOfOrder = true
+	} else {
+		m.lastSentAt = now
+	}
+}
+
+func (m *advReqMeta) reset() {
+	m.minSentAt = time.Time{}
+	m.lastSentAt = time.Time{}
+	m.outOfOrder = false
 }
 
 type recentHedgedEntry struct {
@@ -389,6 +418,7 @@ type TronHandler struct {
 	testBeforeSendSyncAck          func()
 	testBeforeBlockOfferClaim      atomic.Pointer[func(tcommon.Hash)]
 	testAfterBlockReserveBeforeReq atomic.Pointer[func(tcommon.Hash)]
+	testBeforeHedgeTrackRevalidate atomic.Pointer[func(tcommon.Hash)]
 	testAfterPeriodicSnapshot      func()
 	testPbftNow                    func() time.Time
 	testDisableGenesisCache        bool
@@ -2387,7 +2417,7 @@ func (ps *peerState) hasAdvRequestForType(invType corepb.Inventory_InventoryType
 	return ok
 }
 
-func trimAdvReqOrderLocked(m map[tcommon.Hash]advReqEntry, order *[]advReqOrderEntry, head *int, maxSize int) {
+func trimAdvReqOrderLocked(m map[tcommon.Hash]advReqEntry, order *[]advReqOrderEntry, head *int, meta *advReqMeta, maxSize int) {
 	if len(m) == 0 {
 		if cap(*order) > 2*maxSize {
 			*order = nil
@@ -2396,6 +2426,9 @@ func trimAdvReqOrderLocked(m map[tcommon.Hash]advReqEntry, order *[]advReqOrderE
 			*order = (*order)[:0]
 		}
 		*head = 0
+		if meta != nil {
+			meta.reset()
+		}
 		return
 	}
 	ord := *order
@@ -2443,14 +2476,14 @@ func (ps *peerState) consumeAdvRequest(hash tcommon.Hash) (time.Time, bool) {
 	entry, ok := ps.advRequestedBlk[hash]
 	if ok {
 		delete(ps.advRequestedBlk, hash)
-		trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, advRequestedBlockMaxSize)
+		trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
 		ps.advReqMu.Unlock()
 		return entry.sentAt, true
 	}
 	entry, ok = ps.advRequested[hash]
 	if ok {
 		delete(ps.advRequested, hash)
-		trimAdvReqOrderLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, advRequestedMaxSize)
+		trimAdvReqOrderLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, &ps.advReqMeta, advRequestedMaxSize)
 	}
 	ps.advReqMu.Unlock()
 	return entry.sentAt, ok
@@ -2464,7 +2497,7 @@ func (ps *peerState) consumeAdvBlockRequest(hash tcommon.Hash) (time.Time, bool)
 	entry, ok := ps.advRequestedBlk[hash]
 	if ok {
 		delete(ps.advRequestedBlk, hash)
-		trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, advRequestedBlockMaxSize)
+		trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
 	}
 	ps.advReqMu.Unlock()
 	return entry.sentAt, ok
@@ -2999,15 +3032,27 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 		return true
 	}
 
+	if hook := h.testBeforeHedgeTrackRevalidate.Load(); hook != nil && *hook != nil {
+		(*hook)(hash)
+	}
+
 	keepWatching := false
 	var savedInFlight *inFlightNextBlock
 	var prevLastAttempt time.Time
 	h.fetchBlockMu.Lock()
 	if _, inserting := h.insertingAdvBlocks[hash]; inserting || h.inFlightBlock != fb || h.inFlightBlock == nil || h.inFlightBlock.hash != hash || h.inFlightBlock.completed || h.inFlightBlock.cancelled || h.inFlightBlock.exhausted {
-		restore := !inserting && !fb.completed && (fb.cancelled || (h.inFlightBlock != fb && h.inFlightBlock != nil && h.inFlightBlock.hash == hash && !h.inFlightBlock.completed && !h.inFlightBlock.cancelled && !h.inFlightBlock.exhausted))
+		bestAlreadyClaimed := false
+		if h.inFlightBlock != nil && h.inFlightBlock.hash == hash {
+			if h.inFlightBlock.completed || h.inFlightBlock.peer == bestPeer {
+				bestAlreadyClaimed = true
+			} else if _, tried := h.inFlightBlock.triedPeers[bestPeer.ID()]; tried {
+				bestAlreadyClaimed = true
+			}
+		}
+		restore := !inserting && !fb.completed && !bestAlreadyClaimed
 		h.fetchBlockMu.Unlock()
 		bestPS.clearAdvRequestIfSeq(corepb.Inventory_BLOCK, hash, reqSeq)
-		if restore {
+		if restore && !(h.chain != nil && (h.chain.GetBlockByHash(hash) != nil || h.chain.HasBlockInKhaosDB(hash))) {
 			bestPS.restoreAdvBlockOffer(hash, offeredAt, now)
 		}
 		return false
@@ -3127,7 +3172,15 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 		} else if survivingPeer != nil {
 			h.transferAdvFetchingOwner(hash, bestPeer, survivingPeer)
 		}
-		restoreOffer := stillOwned || (savedInFlight.cancelled && !savedInFlight.completed && !inserting && !alreadyHave)
+		bestAlreadyClaimed := false
+		if h.inFlightBlock != nil && h.inFlightBlock != savedInFlight && h.inFlightBlock.hash == hash {
+			if h.inFlightBlock.completed || h.inFlightBlock.peer == bestPeer {
+				bestAlreadyClaimed = true
+			} else if _, tried := h.inFlightBlock.triedPeers[bestPeer.ID()]; tried {
+				bestAlreadyClaimed = true
+			}
+		}
+		restoreOffer := !savedInFlight.completed && !inserting && !alreadyHave && !bestAlreadyClaimed
 		h.fetchBlockMu.Unlock()
 		if restoreOffer {
 			bestPS.restoreAdvBlockOffer(hash, offeredAt, time.Now())
@@ -3167,9 +3220,12 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 
 // pruneExpiredAdvReqLocked evicts only genuinely expired adv requests
 // (age >= advReceiveTimeout) without displacing live accepted requests.
+// Maintains meta.minSentAt as a lower bound on all live entries so full-live
+// capacity refusals return in O(1) without scanning the map, while still
+// handling out-of-order / non-monotonic timestamps cleanly.
 // Caller must hold ps.advReqMu.
-func pruneExpiredAdvReqLocked(m map[tcommon.Hash]advReqEntry, order *[]advReqOrderEntry, head *int, maxSize int, now time.Time) {
-	trimAdvReqOrderLocked(m, order, head, maxSize)
+func pruneExpiredAdvReqLocked(m map[tcommon.Hash]advReqEntry, order *[]advReqOrderEntry, head *int, meta *advReqMeta, maxSize int, now time.Time) {
+	trimAdvReqOrderLocked(m, order, head, meta, maxSize)
 	for *head < len(*order) {
 		old := (*order)[*head]
 		live, ok := m[old.hash]
@@ -3179,6 +3235,9 @@ func pruneExpiredAdvReqLocked(m map[tcommon.Hash]advReqEntry, order *[]advReqOrd
 			continue
 		}
 		if now.Sub(live.sentAt) < advReceiveTimeout {
+			if meta != nil && !meta.outOfOrder {
+				meta.minSentAt = live.sentAt
+			}
 			break
 		}
 		delete(m, old.hash)
@@ -3186,13 +3245,30 @@ func pruneExpiredAdvReqLocked(m map[tcommon.Hash]advReqEntry, order *[]advReqOrd
 		*head++
 	}
 	if len(m) >= maxSize {
+		if meta != nil && !meta.minSentAt.IsZero() && now.Sub(meta.minSentAt) < advReceiveTimeout {
+			// Lower-bound invariant guarantees every live entry in m satisfies
+			// sentAt >= meta.minSentAt, so zero entries can be expired: O(1) return.
+			trimAdvReqOrderLocked(m, order, head, meta, maxSize)
+			return
+		}
+		if meta != nil {
+			meta.sweeps++
+		}
+		var nextMin time.Time
 		for h, entry := range m {
 			if now.Sub(entry.sentAt) >= advReceiveTimeout {
 				delete(m, h)
+				continue
+			}
+			if nextMin.IsZero() || entry.sentAt.Before(nextMin) {
+				nextMin = entry.sentAt
 			}
 		}
+		if meta != nil {
+			meta.minSentAt = nextMin
+		}
 	}
-	trimAdvReqOrderLocked(m, order, head, maxSize)
+	trimAdvReqOrderLocked(m, order, head, meta, maxSize)
 }
 
 func (ps *peerState) recordAdvRequest(hash tcommon.Hash, now time.Time) {
@@ -3213,18 +3289,19 @@ func (ps *peerState) recordAdvRequestForType(invType corepb.Inventory_InventoryT
 			return 0, false
 		}
 		if len(ps.advRequestedBlk) >= advRequestedBlockMaxSize {
-			pruneExpiredAdvReqLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, advRequestedBlockMaxSize, now)
+			pruneExpiredAdvReqLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize, now)
 			if len(ps.advRequestedBlk) >= advRequestedBlockMaxSize {
 				// Never evict a live accepted request for a provisional attempt.
 				return 0, false
 			}
 		} else {
-			trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, advRequestedBlockMaxSize)
+			trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
 		}
 		ps.advReqNextSeq++
 		seq := ps.advReqNextSeq
 		ps.advRequestedBlk[hash] = advReqEntry{sentAt: now, seq: seq}
 		ps.advReqBlkOrder = append(ps.advReqBlkOrder, advReqOrderEntry{hash: hash, seq: seq})
+		ps.advReqBlkMeta.recordInsert(now)
 		return seq, true
 	}
 	if ps.advRequested == nil {
@@ -3234,18 +3311,19 @@ func (ps *peerState) recordAdvRequestForType(invType corepb.Inventory_InventoryT
 		return 0, false
 	}
 	if len(ps.advRequested) >= advRequestedMaxSize {
-		pruneExpiredAdvReqLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, advRequestedMaxSize, now)
+		pruneExpiredAdvReqLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, &ps.advReqMeta, advRequestedMaxSize, now)
 		if len(ps.advRequested) >= advRequestedMaxSize {
 			// Never evict a live accepted request for a provisional attempt.
 			return 0, false
 		}
 	} else {
-		trimAdvReqOrderLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, advRequestedMaxSize)
+		trimAdvReqOrderLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, &ps.advReqMeta, advRequestedMaxSize)
 	}
 	ps.advReqNextSeq++
 	seq := ps.advReqNextSeq
 	ps.advRequested[hash] = advReqEntry{sentAt: now, seq: seq}
 	ps.advReqOrder = append(ps.advReqOrder, advReqOrderEntry{hash: hash, seq: seq})
+	ps.advReqMeta.recordInsert(now)
 	return seq, true
 }
 
@@ -3257,12 +3335,12 @@ func (ps *peerState) clearAdvRequestIfSeq(invType corepb.Inventory_InventoryType
 	if invType == corepb.Inventory_BLOCK {
 		if entry, ok := ps.advRequestedBlk[hash]; ok && entry.seq == seq {
 			delete(ps.advRequestedBlk, hash)
-			trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, advRequestedBlockMaxSize)
+			trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
 		}
 	} else {
 		if entry, ok := ps.advRequested[hash]; ok && entry.seq == seq {
 			delete(ps.advRequested, hash)
-			trimAdvReqOrderLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, advRequestedMaxSize)
+			trimAdvReqOrderLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, &ps.advReqMeta, advRequestedMaxSize)
 		}
 	}
 	ps.advReqMu.Unlock()
@@ -3275,11 +3353,11 @@ func (ps *peerState) clearAdvRequest(hash tcommon.Hash) {
 	ps.advReqMu.Lock()
 	if _, ok := ps.advRequestedBlk[hash]; ok {
 		delete(ps.advRequestedBlk, hash)
-		trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, advRequestedBlockMaxSize)
+		trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
 	}
 	if _, ok := ps.advRequested[hash]; ok {
 		delete(ps.advRequested, hash)
-		trimAdvReqOrderLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, advRequestedMaxSize)
+		trimAdvReqOrderLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, &ps.advReqMeta, advRequestedMaxSize)
 	}
 	ps.advReqMu.Unlock()
 }
@@ -3303,13 +3381,13 @@ func (ps *peerState) hasExpiredAdvRequestWithPrune(now time.Time, timeout time.D
 				continue
 			}
 			if prunedBlk {
-				trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, advRequestedBlockMaxSize)
+				trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
 			}
 			return true
 		}
 	}
 	if prunedBlk {
-		trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, advRequestedBlockMaxSize)
+		trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
 	}
 	prunedTrx := false
 	for hash, entry := range ps.advRequested {
@@ -3320,13 +3398,13 @@ func (ps *peerState) hasExpiredAdvRequestWithPrune(now time.Time, timeout time.D
 				continue
 			}
 			if prunedTrx {
-				trimAdvReqOrderLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, advRequestedMaxSize)
+				trimAdvReqOrderLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, &ps.advReqMeta, advRequestedMaxSize)
 			}
 			return true
 		}
 	}
 	if prunedTrx {
-		trimAdvReqOrderLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, advRequestedMaxSize)
+		trimAdvReqOrderLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, &ps.advReqMeta, advRequestedMaxSize)
 	}
 	return false
 }

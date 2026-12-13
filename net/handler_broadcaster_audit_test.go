@@ -1975,11 +1975,28 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 		psCancelB.recordAdvBlockOffer(hCancel2, 1, time.Now())
 		h.fetchBlockMu.Lock()
 		fbCancel2 := h.inFlightBlock
-		hedgeAt := fbCancel2.lastAttempt.Add(h.fetchBlockTimeout + time.Millisecond)
+		var hedgeAt time.Time
+		var aProvBefore, aAccBefore bool
+		if fbCancel2 != nil {
+			hedgeAt = fbCancel2.lastAttempt.Add(h.fetchBlockTimeout + time.Millisecond)
+			_, aProvBefore = fbCancel2.provisionalPeers[peerCancelA]
+			_, aAccBefore = fbCancel2.acceptedPeers[peerCancelA]
+		}
 		h.fetchBlockMu.Unlock()
+		if fbCancel2 == nil || !aProvBefore || aAccBefore {
+			t.Fatalf("Order J2: unexpected pre-hedge tracker state: fb=%v aProv=%v aAcc=%v", fbCancel2 != nil, aProvBefore, aAccBefore)
+		}
 		_ = h.checkHedgedBlockFetch(hedgeAt)
 		if hedgeBSends.Load() != 1 {
 			t.Fatalf("Order J2: expected hedge B to send 1 fetch, got %d", hedgeBSends.Load())
+		}
+		h.fetchBlockMu.Lock()
+		_, aProvAfterB := fbCancel2.provisionalPeers[peerCancelA]
+		_, bAccAfterB := fbCancel2.acceptedPeers[peerCancelB]
+		_, bProvAfterB := fbCancel2.provisionalPeers[peerCancelB]
+		h.fetchBlockMu.Unlock()
+		if !aProvAfterB || !bAccAfterB || bProvAfterB {
+			t.Fatalf("Order J2: expected A provisional & B accepted after hedge: aProv=%v bAcc=%v bProv=%v", aProvAfterB, bAccAfterB, bProvAfterB)
 		}
 		// Sync starts -> checkHedgedBlockFetch cancels & detaches fbCancel2 (tracking it in detachedInFlight).
 		ssCancel.mu.Lock()
@@ -1988,14 +2005,25 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 		_ = h.checkHedgedBlockFetch(hedgeAt.Add(time.Millisecond))
 		h.fetchBlockMu.Lock()
 		_, trackedDetached := h.detachedInFlight[fbCancel2]
-		j2DetachedOK := fbCancel2.cancelled && h.inFlightBlock == nil && trackedDetached
+		_, bAccDetached := fbCancel2.acceptedPeers[peerCancelB]
+		j2Cancelled := fbCancel2.cancelled
+		j2Active := h.inFlightBlock != nil
 		h.fetchBlockMu.Unlock()
-		if !j2DetachedOK {
-			t.Fatalf("Order J2: cancelled tracker not tracked in detachedInFlight: cancelled=%v active=%v tracked=%v",
-				fbCancel2.cancelled, h.inFlightBlock != nil, trackedDetached)
+		if !j2Cancelled || j2Active || !trackedDetached || !bAccDetached {
+			t.Fatalf("Order J2: cancelled tracker state invalid: cancelled=%v active=%v tracked=%v bAcc=%v",
+				j2Cancelled, j2Active, trackedDetached, bAccDetached)
 		}
 		// Hedge B disconnects while primary A is still provisional!
 		h.OnPeerDisconnected(peerCancelB)
+		h.fetchBlockMu.Lock()
+		_, bAccAfterDisc := fbCancel2.acceptedPeers[peerCancelB]
+		_, aProvAfterDisc := fbCancel2.provisionalPeers[peerCancelA]
+		_, trackedAfterDisc := h.detachedInFlight[fbCancel2]
+		h.fetchBlockMu.Unlock()
+		if bAccAfterDisc || !aProvAfterDisc || !trackedAfterDisc {
+			t.Fatalf("Order J2: OnPeerDisconnected(B) did not remove B from detached acceptedPeers: bAcc=%v aProv=%v tracked=%v",
+				bAccAfterDisc, aProvAfterDisc, trackedAfterDisc)
+		}
 		// Release primary A's failed peerTrySend!
 		close(releaseCancel2Send)
 		select {
@@ -2016,6 +2044,268 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 			t.Fatal("R3-07 Order J2: rollback transferred advFetching to disconnected hedge peer B, blocking healthy peer C!")
 		}
 		h.clearAdvFetching(hCancel2)
+
+		// P2 R3-07 (Primary rollback between hedge typed registration and fetchBlockMu
+		// tracker revalidation MUST restore alternate peer B's unused offer AND clear B's
+		// typed request seq; conversely, if block X completed/inserted, B's offer is NOT restored!).
+		{
+			var hHedgeRoll tcommon.Hash
+			binary.BigEndian.PutUint64(hHedgeRoll[:8], 1)
+			hHedgeRoll[31] = 0xb4
+			pRollA, closeRollA := testPeer(t, "hedge-roll-a:18888")
+			defer closeRollA()
+			pRollB, closeRollB := testPeer(t, "hedge-roll-b:18888")
+			defer closeRollB()
+			psRollA := &peerState{peer: pRollA, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+			psRollB := &peerState{peer: pRollB, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+			h.mu.Lock()
+			h.peers[pRollA.ID()] = psRollA
+			h.peers[pRollB.ID()] = psRollB
+			h.mu.Unlock()
+			defer func() {
+				h.mu.Lock()
+				delete(h.peers, pRollA.ID())
+				delete(h.peers, pRollB.ID())
+				h.mu.Unlock()
+			}()
+
+			atPrimaryRollSend := make(chan struct{})
+			releasePrimaryRollSend := make(chan struct{})
+			var primaryRollOnce sync.Once
+			var rollBSends atomic.Int32
+			rollSendHook := func(p *p2p.Peer, code byte, _ []byte) bool {
+				if p == pRollA && code == p2p.MsgFetchInvData {
+					primaryRollOnce.Do(func() {
+						close(atPrimaryRollSend)
+						<-releasePrimaryRollSend
+					})
+					return false // Primary A fails enqueue -> rollback clears h.inFlightBlock=nil!
+				}
+				if p == pRollB && code == p2p.MsgFetchInvData {
+					rollBSends.Add(1)
+					return true
+				}
+				return false
+			}
+			testPeerTrySendHook.Store(&rollSendHook)
+			defer func() {
+				select {
+				case <-releasePrimaryRollSend:
+				default:
+					close(releasePrimaryRollSend)
+				}
+			}()
+
+			invRoll, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{hHedgeRoll[:]}})
+			primaryRollDone := make(chan struct{})
+			go func() {
+				defer close(primaryRollDone)
+				h.handleInventory(pRollA, psRollA, invRoll)
+			}()
+			select {
+			case <-atPrimaryRollSend:
+			case <-time.After(2 * time.Second):
+				t.Fatal("R3-07 hedge rollback: timed out waiting for primary A send")
+			}
+
+			// Peer B offers hHedgeRoll; park checkHedgedBlockFetch AFTER B consumed its
+			// offer + registered typed block request + marshalled, right BEFORE fetchBlockMu!
+			h.fetchBlockMu.Lock()
+			fbRoll := h.inFlightBlock
+			var rollHedgeAt time.Time
+			if fbRoll != nil {
+				rollHedgeAt = fbRoll.lastAttempt.Add(h.fetchBlockTimeout + time.Millisecond)
+			}
+			h.fetchBlockMu.Unlock()
+			if fbRoll == nil {
+				t.Fatal("R3-07 hedge rollback: expected active inFlightBlock for primary A")
+			}
+			psRollB.recordAdvBlockOffer(hHedgeRoll, 1, rollHedgeAt.Add(-time.Second))
+
+			atHedgeReval := make(chan struct{})
+			releaseHedgeReval := make(chan struct{})
+			var hedgeRevalOnce sync.Once
+			revalHook := func(got tcommon.Hash) {
+				if got == hHedgeRoll {
+					hedgeRevalOnce.Do(func() {
+						close(atHedgeReval)
+						<-releaseHedgeReval
+					})
+				}
+			}
+			h.testBeforeHedgeTrackRevalidate.Store(&revalHook)
+			defer func() {
+				h.testBeforeHedgeTrackRevalidate.Store(nil)
+				select {
+				case <-releaseHedgeReval:
+				default:
+					close(releaseHedgeReval)
+				}
+			}()
+
+			hedgeRollDone := make(chan struct{})
+			go func() {
+				defer close(hedgeRollDone)
+				_ = h.checkHedgedBlockFetch(rollHedgeAt)
+			}()
+			select {
+			case <-atHedgeReval:
+			case <-time.After(2 * time.Second):
+				t.Fatal("R3-07 hedge rollback: timed out waiting for testBeforeHedgeTrackRevalidate")
+			}
+			h.testBeforeHedgeTrackRevalidate.Store(nil)
+			if psRollB.hasFreshAdvBlockOffer(hHedgeRoll, rollHedgeAt, advReceiveTimeout) || !psRollB.hasAdvRequestForType(corepb.Inventory_BLOCK, hHedgeRoll) {
+				t.Fatalf("R3-07 hedge rollback: expected offer consumed and typed request registered before fetchBlockMu: offer=%v req=%v",
+					psRollB.hasFreshAdvBlockOffer(hHedgeRoll, rollHedgeAt, advReceiveTimeout),
+					psRollB.hasAdvRequestForType(corepb.Inventory_BLOCK, hHedgeRoll))
+			}
+
+			// Roll back Primary A while B is parked BEFORE fetchBlockMu -> h.inFlightBlock becomes nil!
+			close(releasePrimaryRollSend)
+			select {
+			case <-primaryRollDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("R3-07 hedge rollback: timed out waiting for primary A rollback")
+			}
+			h.fetchBlockMu.Lock()
+			inFlightAfterRollA := h.inFlightBlock
+			fbRollDone := fbRoll.completed || fbRoll.cancelled
+			h.fetchBlockMu.Unlock()
+			if inFlightAfterRollA != nil || fbRollDone {
+				t.Fatalf("R3-07 hedge rollback: expected nil inFlightBlock and uncancelled/uncompleted fb after A rollback: inFlight=%v done=%v",
+					inFlightAfterRollA != nil, fbRollDone)
+			}
+
+			// Release B -> B must clear its typed request seq AND restore its unused offer!
+			close(releaseHedgeReval)
+			select {
+			case <-hedgeRollDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("R3-07 hedge rollback: timed out waiting for hedge B exit")
+			}
+			if rollBSends.Load() != 0 {
+				t.Fatalf("R3-07 hedge rollback: hedge B sent %d frames after primary rollback, want 0", rollBSends.Load())
+			}
+			if psRollB.hasAdvRequestForType(corepb.Inventory_BLOCK, hHedgeRoll) {
+				t.Fatal("R3-07 hedge rollback: hedge B typed block request was NOT cleared")
+			}
+			if !psRollB.hasFreshAdvBlockOffer(hHedgeRoll, rollHedgeAt, advReceiveTimeout) {
+				t.Fatal("R3-07 hedge rollback: alternate peer B's unused offer was permanently lost after primary A rollback!")
+			}
+		}
+
+		// P3 R3-07: Repeated full-capacity live refusals stay strictly O(1) (0 map sweeps!)
+		// and out-of-order / non-monotonic timestamps + stale sequences still evict expired
+		// entries cleanly in at most 1 amortized sweep without re-scanning on subsequent refusals.
+		{
+			pO1, closeO1 := testPeer(t, "advreq-o1-cap:18888")
+			defer closeO1()
+			psO1 := &peerState{peer: pO1, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+			t0 := time.Unix(1_700_000_000, 0)
+
+			// (a) Monotonic full-live TRX table (12,000 live entries) + 1,000 refusals -> 0 sweeps!
+			var firstTrx tcommon.Hash
+			firstTrx[31] = 0xc1
+			if _, ok := psO1.recordAdvRequestForType(corepb.Inventory_TRX, firstTrx, t0); !ok {
+				t.Fatal("O(1) prune: failed to insert first TRX")
+			}
+			for i := 1; i < advRequestedMaxSize; i++ {
+				var fh tcommon.Hash
+				binary.BigEndian.PutUint64(fh[:8], uint64(i))
+				fh[31] = 0xc2
+				if _, ok := psO1.recordAdvRequestForType(corepb.Inventory_TRX, fh, t0.Add(time.Millisecond)); !ok {
+					t.Fatalf("O(1) prune: TRX fill %d failed", i)
+				}
+			}
+			for i := 0; i < 1000; i++ {
+				var extra tcommon.Hash
+				binary.BigEndian.PutUint64(extra[:8], uint64(100_000+i))
+				extra[31] = 0xc3
+				if seq, ok := psO1.recordAdvRequestForType(corepb.Inventory_TRX, extra, t0.Add(time.Second)); ok || seq != 0 {
+					t.Fatalf("O(1) prune: unexpected acceptance at full live TRX capacity on #%d", i)
+				}
+			}
+			psO1.advReqMu.Lock()
+			trxSweeps := psO1.advReqMeta.sweeps
+			trxCount := len(psO1.advRequested)
+			_, hasFirstTrx := psO1.advRequested[firstTrx]
+			psO1.advReqMu.Unlock()
+			if trxSweeps != 0 || trxCount != advRequestedMaxSize || !hasFirstTrx {
+				t.Fatalf("R3-07 P3: monotonic full-live TRX refusals scanned map: sweeps=%d count=%d hasFirst=%v",
+					trxSweeps, trxCount, hasFirstTrx)
+			}
+
+			// (b) Non-monotonic / out-of-order timestamps + stale order seq on BLOCK table (2,000 cap):
+			// Insert 1,999 newer live entries at t0+10s, then 1 older out-of-order entry hOld at t0
+			// (so FIFO head is live at t0+10s while hOld is older!). Also create a stale order seq
+			// for hStale (clear + re-insert newer) to prove stale seq never evicts a live entry.
+			var hStale tcommon.Hash
+			hStale[31] = 0xd1
+			staleSeq1, ok := psO1.recordAdvRequestForType(corepb.Inventory_BLOCK, hStale, t0.Add(10*time.Second))
+			if !ok {
+				t.Fatal("O(1) non-monotonic: failed to insert hStale v1")
+			}
+			psO1.clearAdvRequestIfSeq(corepb.Inventory_BLOCK, hStale, staleSeq1)
+			staleSeq2, ok := psO1.recordAdvRequestForType(corepb.Inventory_BLOCK, hStale, t0.Add(12*time.Second))
+			if !ok || staleSeq2 == staleSeq1 {
+				t.Fatalf("O(1) non-monotonic: failed to re-insert hStale v2: ok=%v seq=%d", ok, staleSeq2)
+			}
+			for i := 1; i < advRequestedBlockMaxSize-1; i++ {
+				var fh tcommon.Hash
+				binary.BigEndian.PutUint64(fh[:8], uint64(i))
+				fh[31] = 0xd2
+				if _, ok := psO1.recordAdvRequestForType(corepb.Inventory_BLOCK, fh, t0.Add(10*time.Second)); !ok {
+					t.Fatalf("O(1) non-monotonic: BLOCK fill %d failed", i)
+				}
+			}
+			var hOldOutOfOrder tcommon.Hash
+			hOldOutOfOrder[31] = 0xd3
+			if _, ok := psO1.recordAdvRequestForType(corepb.Inventory_BLOCK, hOldOutOfOrder, t0); !ok {
+				t.Fatal("O(1) non-monotonic: failed to insert out-of-order hOld")
+			}
+			// At t0+14s (hOld still live): 500 refusals MUST do 0 sweeps!
+			for i := 0; i < 500; i++ {
+				var extra tcommon.Hash
+				binary.BigEndian.PutUint64(extra[:8], uint64(200_000+i))
+				extra[31] = 0xd4
+				if _, ok := psO1.recordAdvRequestForType(corepb.Inventory_BLOCK, extra, t0.Add(14*time.Second)); ok {
+					t.Fatalf("O(1) non-monotonic: unexpected acceptance before expiry at #%d", i)
+				}
+			}
+			psO1.advReqMu.Lock()
+			blkSweepsBefore := psO1.advReqBlkMeta.sweeps
+			blkOutOfOrder := psO1.advReqBlkMeta.outOfOrder
+			psO1.advReqMu.Unlock()
+			if blkSweepsBefore != 0 || !blkOutOfOrder {
+				t.Fatalf("R3-07 P3: expected 0 sweeps before expiry under outOfOrder=true: sweeps=%d outOfOrder=%v",
+					blkSweepsBefore, blkOutOfOrder)
+			}
+			// At t0+15s (hOld expired, FIFO head at t0+10s still live!): 1 sweep evicts hOld
+			// and accepts hNew, refreshing minSentAt=t0+10s so the next 500 refusals do 0 sweeps!
+			var hNewAccepted tcommon.Hash
+			hNewAccepted[31] = 0xd5
+			if _, ok := psO1.recordAdvRequestForType(corepb.Inventory_BLOCK, hNewAccepted, t0.Add(15*time.Second)); !ok {
+				t.Fatal("R3-07 P3: out-of-order expired entry hOld was NOT evicted at t0+15s")
+			}
+			for i := 0; i < 500; i++ {
+				var extra tcommon.Hash
+				binary.BigEndian.PutUint64(extra[:8], uint64(300_000+i))
+				extra[31] = 0xd6
+				if _, ok := psO1.recordAdvRequestForType(corepb.Inventory_BLOCK, extra, t0.Add(15*time.Second)); ok {
+					t.Fatalf("O(1) non-monotonic: unexpected acceptance after refresh at #%d", i)
+				}
+			}
+			psO1.advReqMu.Lock()
+			blkSweepsAfter := psO1.advReqBlkMeta.sweeps
+			_, oldStillThere := psO1.advRequestedBlk[hOldOutOfOrder]
+			staleEntry, hasStaleLive := psO1.advRequestedBlk[hStale]
+			_, hasNewAcc := psO1.advRequestedBlk[hNewAccepted]
+			psO1.advReqMu.Unlock()
+			if blkSweepsAfter != 1 || oldStillThere || !hasStaleLive || staleEntry.seq != staleSeq2 || !hasNewAcc {
+				t.Fatalf("R3-07 P3: post-expiry out-of-order state invalid: sweeps=%d oldStill=%v hasStale=%v staleSeq=%d/%d hasNew=%v",
+					blkSweepsAfter, oldStillThere, hasStaleLive, staleEntry.seq, staleSeq2, hasNewAcc)
+			}
+		}
 
 		// P3 hedge capacity refusal: when bestPS is at full live advRequestedBlockMaxSize,
 		// checkHedgedBlockFetch MUST refuse before marshalling/sending without evicting any

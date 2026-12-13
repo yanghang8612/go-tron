@@ -196,6 +196,8 @@ type SyncService struct {
 	testBeforeTimerWait         atomic.Pointer[func()]
 	testBeforeStagePauseLocked  atomic.Pointer[func()]
 	testBeforeOverflowPauseLock atomic.Pointer[func()]
+	testBeforeFlushAsyncDeletes atomic.Pointer[func()]
+	testAfterFlushAsyncDeletes  atomic.Pointer[func()]
 	testAfterSplitAsyncDeletes  atomic.Pointer[func()]
 	testBeforeProbeRetire       atomic.Pointer[func(*p2p.Peer)]
 	testNow                     atomic.Pointer[func() time.Time]
@@ -4277,6 +4279,8 @@ func (ss *SyncService) drainBufferedBlocksOnce() {
 	var lastPeer *p2p.Peer
 	var resumePhases []syncdl.ImportStagePhasePlan
 	var pendingAsyncDeletes []rawdb.SyncStagedBlockDelete
+	var drainDeleteEpoch uint64
+	var hasDrainDeleteEpoch bool
 	var deferredRejection deferredBadSyncRejection
 	paused := false
 	pauseBlock := uint64(0)
@@ -4291,22 +4295,57 @@ drainLoop:
 		ss.mu.Lock()
 		ss.stageDiskMu.Lock()
 		pendingTotal := ss.pendingAsyncDeleteCountWithLocked(pendingAsyncDeletes)
+		currentDeleteEpoch := ss.pendingAsyncDeleteEpoch
 		ss.stageDiskMu.Unlock()
+		if hasDrainDeleteEpoch && currentDeleteEpoch != drainDeleteEpoch {
+			// A replacement session startup or full staged-body reset advanced
+			// pendingAsyncDeleteEpoch while this drain still held an earlier
+			// session's in-flight async state. Finish any open InsertSession
+			// and abandon obsolete local deletes before continuing in the new epoch.
+			ss.mu.Unlock()
+			pendingAsyncDeletes = nil
+			if sess != nil {
+				ferr := sess.Finish()
+				commitBarrier := ss.applyImportDrainCommitBarrier(ferr, paused, lastPeer)
+				paused = commitBarrier.Paused
+				sess = nil
+			}
+			drainDeleteEpoch = 0
+			hasDrainDeleteEpoch = false
+			if paused {
+				break drainLoop
+			}
+			continue drainLoop
+		}
+		if !hasDrainDeleteEpoch || (sess == nil && len(pendingAsyncDeletes) == 0) {
+			drainDeleteEpoch = currentDeleteEpoch
+			hasDrainDeleteEpoch = true
+		}
 		if pendingTotal >= maxPendingAsyncStagedDeletes {
 			ss.mu.Unlock()
 			if sess != nil {
 				ferr := sess.Finish()
 				if ferr == nil {
-					if ss.flushPendingAsyncStagedDeletes(&pendingAsyncDeletes, !paused) {
+					flushedPaused, staleEpoch := ss.flushPendingAsyncStagedDeletesForEpoch(&pendingAsyncDeletes, !paused, drainDeleteEpoch, hasDrainDeleteEpoch)
+					if flushedPaused {
 						paused = true
+					}
+					if staleEpoch {
+						drainDeleteEpoch = 0
+						hasDrainDeleteEpoch = false
 					}
 				}
 				commitBarrier := ss.applyImportDrainCommitBarrier(ferr, paused, lastPeer)
 				paused = commitBarrier.Paused
 				sess = nil
 			} else {
-				if ss.flushPendingAsyncStagedDeletes(&pendingAsyncDeletes, !paused) {
+				flushedPaused, staleEpoch := ss.flushPendingAsyncStagedDeletesForEpoch(&pendingAsyncDeletes, !paused, drainDeleteEpoch, hasDrainDeleteEpoch)
+				if flushedPaused {
 					paused = true
+				}
+				if staleEpoch {
+					drainDeleteEpoch = 0
+					hasDrainDeleteEpoch = false
 				}
 			}
 			if paused || ss.pendingAsyncDeletesCount() >= maxPendingAsyncStagedDeletes {
@@ -4347,18 +4386,34 @@ drainLoop:
 			if sess != nil {
 				ss.mu.Unlock()
 				ferr := sess.Finish()
+				var staleEpoch bool
 				if ferr == nil {
-					if ss.flushPendingAsyncStagedDeletes(&pendingAsyncDeletes, !paused) {
+					var flushedPaused bool
+					flushedPaused, staleEpoch = ss.flushPendingAsyncStagedDeletesForEpoch(&pendingAsyncDeletes, !paused, drainDeleteEpoch, hasDrainDeleteEpoch)
+					if flushedPaused {
 						paused = true
 					}
 				}
 				commitBarrier := ss.applyImportDrainCommitBarrier(ferr, paused, lastPeer)
 				paused = commitBarrier.Paused
 				sess = nil
-				if ferr != nil {
+				if staleEpoch && ss.IsSyncing() && !ss.stopping.Load() && !ss.pause.Paused() {
+					ss.requestDrainAgain()
+				}
+				if ferr != nil || paused || staleEpoch {
 					break drainLoop
 				}
 				ss.mu.Lock()
+				if ss.sessionGen != batchGen {
+					// A replacement session started while Finish() ran; let a
+					// fresh drain pass reconcile the replacement session cleanly.
+					requeue := ss.syncing.Load() && !ss.stopping.Load() && !ss.pause.Paused()
+					ss.mu.Unlock()
+					if requeue {
+						ss.requestDrainAgain()
+					}
+					break drainLoop
+				}
 			}
 			var emptyDrainHead uint64
 			if ss.chain != nil && ss.chain.CurrentBlock() != nil {
@@ -4485,6 +4540,8 @@ drainLoop:
 			batchGen:               batchGen,
 			batchBuffered:          batch.Buffered,
 			pendingAsyncDeletes:    asyncDeletesPtr,
+			deleteEpoch:            drainDeleteEpoch,
+			checkDeleteEpoch:       hasDrainDeleteEpoch,
 			peerRejected:           &peerRejected,
 			forkRetryPending:       &forkRetryPending,
 			deferredRejection:      &deferredRejection,
@@ -4553,8 +4610,12 @@ drainLoop:
 	if sess != nil {
 		ferr := sess.Finish()
 		if ferr == nil {
-			if ss.flushPendingAsyncStagedDeletes(&pendingAsyncDeletes, !paused && !deferredRejection.active) {
+			flushedPaused, staleEpoch := ss.flushPendingAsyncStagedDeletesForEpoch(&pendingAsyncDeletes, !paused && !deferredRejection.active, drainDeleteEpoch, hasDrainDeleteEpoch)
+			if flushedPaused {
 				paused = true
+			}
+			if staleEpoch && ss.IsSyncing() && !ss.stopping.Load() && !ss.pause.Paused() {
+				ss.requestDrainAgain()
 			}
 		}
 		commitBarrier = ss.applyImportDrainCommitBarrier(ferr, paused, lastPeer)
@@ -4573,8 +4634,12 @@ drainLoop:
 		}
 	} else {
 		if (len(pendingAsyncDeletes) > 0 || ss.hasPendingAsyncDeletes()) && !paused {
-			if ss.flushPendingAsyncStagedDeletes(&pendingAsyncDeletes, !deferredRejection.active) {
+			flushedPaused, staleEpoch := ss.flushPendingAsyncStagedDeletesForEpoch(&pendingAsyncDeletes, !deferredRejection.active, drainDeleteEpoch, hasDrainDeleteEpoch)
+			if flushedPaused {
 				paused = true
+			}
+			if staleEpoch && ss.IsSyncing() && !ss.stopping.Load() && !ss.pause.Paused() {
+				ss.requestDrainAgain()
 			}
 		}
 		if paused {
@@ -5584,6 +5649,8 @@ type syncImportBatchRunApplier struct {
 	batchGen               uint64
 	batchBuffered          []syncdl.BufferedBlock
 	pendingAsyncDeletes    *[]rawdb.SyncStagedBlockDelete
+	deleteEpoch            uint64
+	checkDeleteEpoch       bool
 	peerRejected           *bool
 	forkRetryPending       *bool
 	deferredRejection      *deferredBadSyncRejection
@@ -5829,7 +5896,7 @@ func (ss *SyncService) advanceStateHistoryIndexStageWithMinimum(minBlocks uint64
 }
 
 func (a syncImportBatchRunApplier) ApplyImportedBatchRecord(plan syncdl.ImportedBatchRecordPlan) syncdl.ImportedBatchRecordApplyResult {
-	return a.service.applyImportedBatchRecordWithPending(plan, a.pendingAsyncDeletes)
+	return a.service.applyImportedBatchRecordWithPendingForEpoch(plan, a.pendingAsyncDeletes, a.deleteEpoch, a.checkDeleteEpoch)
 }
 
 func (a syncImportBatchRunApplier) PauseImport(peer *p2p.Peer, blockNum uint64, err error) {
@@ -6194,9 +6261,15 @@ func (ss *SyncService) applyImportedBatchRecord(plan syncdl.ImportedBatchRecordP
 }
 
 func (ss *SyncService) applyImportedBatchRecordWithPending(plan syncdl.ImportedBatchRecordPlan, pendingAsyncDeletes *[]rawdb.SyncStagedBlockDelete) syncdl.ImportedBatchRecordApplyResult {
+	return ss.applyImportedBatchRecordWithPendingForEpoch(plan, pendingAsyncDeletes, 0, false)
+}
+
+func (ss *SyncService) applyImportedBatchRecordWithPendingForEpoch(plan syncdl.ImportedBatchRecordPlan, pendingAsyncDeletes *[]rawdb.SyncStagedBlockDelete, deleteEpoch uint64, checkDeleteEpoch bool) syncdl.ImportedBatchRecordApplyResult {
 	recordResult := syncdl.ApplyImportedBatchRecordPlan(plan, syncImportedBatchRecordApplier{
 		service:             ss,
 		pendingAsyncDeletes: pendingAsyncDeletes,
+		deleteEpoch:         deleteEpoch,
+		checkDeleteEpoch:    checkDeleteEpoch,
 	})
 	ss.logImportedBatchRecordApplyResult(recordResult)
 	return recordResult
@@ -6205,12 +6278,16 @@ func (ss *SyncService) applyImportedBatchRecordWithPending(plan syncdl.ImportedB
 type syncImportedBatchRecordApplier struct {
 	service             *SyncService
 	pendingAsyncDeletes *[]rawdb.SyncStagedBlockDelete
+	deleteEpoch         uint64
+	checkDeleteEpoch    bool
 }
 
 func (a syncImportedBatchRecordApplier) ApplyImportedBatchProgress(plan syncdl.ImportedBatchProgressPlan) syncdl.ImportedBatchProgressApplyResult {
 	return syncdl.ApplyImportedBatchProgressPlan(plan, syncImportedBatchProgressApplier{
 		service:             a.service,
 		pendingAsyncDeletes: a.pendingAsyncDeletes,
+		deleteEpoch:         a.deleteEpoch,
+		checkDeleteEpoch:    a.checkDeleteEpoch,
 	})
 }
 
@@ -6250,6 +6327,8 @@ func (a syncImportedBatchRecordApplier) ReportImportedBatchSegment(report syncdl
 type syncImportedBatchProgressApplier struct {
 	service             *SyncService
 	pendingAsyncDeletes *[]rawdb.SyncStagedBlockDelete
+	deleteEpoch         uint64
+	checkDeleteEpoch    bool
 }
 
 type syncImportResumePhasePublishApplier struct {
@@ -6258,7 +6337,7 @@ type syncImportResumePhasePublishApplier struct {
 
 func (a syncImportedBatchProgressApplier) WriteImportedSyncProgress(deletes []rawdb.SyncStagedBlockDelete, rows []rawdb.StageProgress) rawdb.SyncImportProgressWriteResult {
 	if a.service != nil && a.service.chain != nil && a.service.chain.PipelinedCommitDepth() > 0 {
-		res, _ := a.service.writeAsyncImportedSyncProgress(deletes, rows, a.pendingAsyncDeletes, false)
+		res, _ := a.service.writeAsyncImportedSyncProgressForEpoch(deletes, rows, a.pendingAsyncDeletes, false, a.deleteEpoch, a.checkDeleteEpoch)
 		return res
 	}
 	return a.service.writeImportedSyncProgress(deletes, rows)
@@ -6285,7 +6364,7 @@ func (a syncImportedBatchProgressApplier) WriteImportedSyncProgressAndReady(dele
 		return rawdb.SyncImportProgressWriteResult{}, syncdl.StagedBodyReadyProgressRefresh{}, false
 	}
 	if a.service.chain.PipelinedCommitDepth() > 0 {
-		res, ready := a.service.writeAsyncImportedSyncProgress(deletes, rows, a.pendingAsyncDeletes, true)
+		res, ready := a.service.writeAsyncImportedSyncProgressForEpoch(deletes, rows, a.pendingAsyncDeletes, true, a.deleteEpoch, a.checkDeleteEpoch)
 		return res, ready, true
 	}
 	head := a.service.chain.CurrentBlock()
@@ -6298,8 +6377,11 @@ func (a syncImportedBatchProgressApplier) WriteImportedSyncProgressAndReady(dele
 	}
 	a.service.stageDiskMu.Lock()
 	defer a.service.stageDiskMu.Unlock()
+	if a.checkDeleteEpoch && a.service.pendingAsyncDeleteEpoch != a.deleteEpoch {
+		return rawdb.SyncImportProgressWriteResult{}, syncdl.StagedBodyReadyProgressRefresh{}, false
+	}
 	target := a.service.targetHeadNum.Load()
-	if a.service.preserveStagedOnStop.Load() || a.service.pause.Paused() {
+	if a.service.preserveStagedOnStop.Load() || a.service.pause.Paused() || a.service.stopping.Load() {
 		target = 0
 	}
 	ready := syncdl.PlanStagedBodyReadyProgress(db, head.Number()+1, target)
@@ -6338,6 +6420,10 @@ func (ss *SyncService) splitCommittedSyncDeletes(candidates []rawdb.SyncStagedBl
 }
 
 func (ss *SyncService) writeAsyncImportedSyncProgress(deletes []rawdb.SyncStagedBlockDelete, rows []rawdb.StageProgress, pending *[]rawdb.SyncStagedBlockDelete, clearReady bool) (rawdb.SyncImportProgressWriteResult, syncdl.StagedBodyReadyProgressRefresh) {
+	return ss.writeAsyncImportedSyncProgressForEpoch(deletes, rows, pending, clearReady, 0, false)
+}
+
+func (ss *SyncService) writeAsyncImportedSyncProgressForEpoch(deletes []rawdb.SyncStagedBlockDelete, rows []rawdb.StageProgress, pending *[]rawdb.SyncStagedBlockDelete, clearReady bool, expectedEpoch uint64, checkEpoch bool) (rawdb.SyncImportProgressWriteResult, syncdl.StagedBodyReadyProgressRefresh) {
 	var result rawdb.SyncImportProgressWriteResult
 	var ready syncdl.StagedBodyReadyProgressRefresh
 	if ss == nil || ss.chain == nil {
@@ -6362,7 +6448,10 @@ func (ss *SyncService) writeAsyncImportedSyncProgress(deletes []rawdb.SyncStaged
 	}
 	if clearReady {
 		ss.stageDiskMu.Lock()
-		if ss.preserveStagedOnStop.Load() || ss.pause.Paused() {
+		if checkEpoch && ss.pendingAsyncDeleteEpoch != expectedEpoch {
+			// A replacement session startup or full staged-body reset reconciled
+			// disk and now owns StageSyncBodiesReady; skip clearing it.
+		} else if ss.preserveStagedOnStop.Load() || ss.pause.Paused() || ss.stopping.Load() {
 			ready = ss.refreshPreservedSyncBodiesReadyProgressLocked()
 		} else if err := rawdb.DeleteStageProgress(db, rawdb.StageSyncBodiesReady); err != nil {
 			ready.DeleteError = err
@@ -6525,14 +6614,35 @@ func (ss *SyncService) snapshotPendingAsyncDeletesLocked() []rawdb.SyncStagedBlo
 }
 
 func (ss *SyncService) flushPendingAsyncStagedDeletes(pending *[]rawdb.SyncStagedBlockDelete, refreshReady bool) bool {
+	paused, _ := ss.flushPendingAsyncStagedDeletesForEpoch(pending, refreshReady, 0, false)
+	return paused
+}
+
+func (ss *SyncService) flushPendingAsyncStagedDeletesForEpoch(pending *[]rawdb.SyncStagedBlockDelete, refreshReady bool, expectedEpoch uint64, checkEpoch bool) (bool, bool) {
 	if ss == nil || ss.chain == nil {
-		return false
+		return false, false
 	}
 	db := ss.chain.ChainDB()
 	if db == nil {
-		return false
+		return false, false
+	}
+	if hook := ss.testBeforeFlushAsyncDeletes.Load(); hook != nil && *hook != nil {
+		(*hook)()
+	}
+	if afterHook := ss.testAfterFlushAsyncDeletes.Load(); afterHook != nil && *afterHook != nil {
+		defer (*afterHook)()
 	}
 	ss.stageDiskMu.Lock()
+	if checkEpoch && ss.pendingAsyncDeleteEpoch != expectedEpoch {
+		// A replacement session startup or full staged-body reset reconciled disk
+		// before this delayed drain even entered its first flush; drop obsolete
+		// local candidates and skip Ready refresh immediately.
+		if pending != nil {
+			*pending = nil
+		}
+		ss.stageDiskMu.Unlock()
+		return false, true
+	}
 	if pending != nil && len(*pending) > 0 {
 		ss.mergePendingAsyncDeletesLocked(*pending)
 		*pending = nil
@@ -6542,7 +6652,7 @@ func (ss *SyncService) flushPendingAsyncStagedDeletes(pending *[]rawdb.SyncStage
 			ss.writeSyncBodiesReadyProgress()
 		}
 		ss.stageDiskMu.Unlock()
-		return false
+		return false, false
 	}
 	startEpoch := ss.pendingAsyncDeleteEpoch
 	combined := ss.snapshotPendingAsyncDeletesLocked()
@@ -6566,7 +6676,7 @@ func (ss *SyncService) flushPendingAsyncStagedDeletes(pending *[]rawdb.SyncStage
 		// while we were off stageDiskMu; abandon this obsolete flush before
 		// touching committed rows, retry maps, Ready progress, or overflow state.
 		ss.stageDiskMu.Unlock()
-		return false
+		return false, true
 	}
 	var verifiedDeletes []rawdb.SyncStagedBlockDelete
 	var retryLater []rawdb.SyncStagedBlockDelete
@@ -6653,7 +6763,7 @@ func (ss *SyncService) flushPendingAsyncStagedDeletes(pending *[]rawdb.SyncStage
 		// drain cannot pause a healthy replacement session that already cleaned up.
 		ss.mu.Lock()
 		ss.stageDiskMu.Lock()
-		stillOver := ss.pendingAsyncDeleteCount >= maxPendingAsyncStagedDeletes
+		stillOver := ss.pendingAsyncDeleteEpoch == startEpoch && ss.pendingAsyncDeleteCount >= maxPendingAsyncStagedDeletes
 		if stillOver {
 			overflowCount = ss.pendingAsyncDeleteCount
 			sampleNum = 0
@@ -6667,16 +6777,19 @@ func (ss *SyncService) flushPendingAsyncStagedDeletes(pending *[]rawdb.SyncStage
 		if stillOver && !ss.stopping.Load() && !ss.pause.Paused() {
 			ss.pauseSyncPreservingStagedLocked(nil, sampleNum, fmt.Errorf("sync: pending async staged-block delete backlog reached cap (%d >= %d)", overflowCount, maxPendingAsyncStagedDeletes))
 			ss.mu.Unlock()
-			return true
+			return true, false
 		}
 		ss.mu.Unlock()
 	}
-	return false
+	return false, false
 }
 
 func (a syncImportedBatchProgressApplier) RefreshSyncBodiesReady() syncdl.StagedBodyReadyProgressRefresh {
 	a.service.stageDiskMu.Lock()
 	defer a.service.stageDiskMu.Unlock()
+	if a.checkDeleteEpoch && a.service.pendingAsyncDeleteEpoch != a.deleteEpoch {
+		return syncdl.StagedBodyReadyProgressRefresh{}
+	}
 	return a.service.writeSyncBodiesReadyProgress()
 }
 
