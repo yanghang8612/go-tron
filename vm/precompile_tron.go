@@ -67,13 +67,19 @@ type logicalBytes struct {
 	logicalLen int
 }
 
+// maxJavaByteArrayLen mirrors OpenJDK 8/17 HotSpot's deterministic byte-array
+// length ceiling (Integer.MAX_VALUE - 2). Arrays.copyOfRange throws
+// OutOfMemoryError ("Requested array size exceeds VM limit") for any length
+// >= Integer.MAX_VALUE - 1 regardless of heap size.
+const maxJavaByteArrayLen = math.MaxInt32 - 2
+
 // copyOfRangeLogical mirrors Arrays.copyOfRange(data, start, start+size) in
-// O(1) memory: returns ok=false when size < 0 or start < 0 or start > len(data)
-// (java AIOOBE / IllegalArgumentException), and otherwise returns a logicalBytes
-// referencing only the overlapping subslice of data with virtual zero padding up
-// to size.
+// O(1) memory: returns ok=false when size < 0, size > maxJavaByteArrayLen,
+// start < 0, or start > len(data) (java AIOOBE / IllegalArgumentException /
+// VM-limit OutOfMemoryError), and otherwise returns a logicalBytes referencing
+// only the overlapping subslice of data with virtual zero padding up to size.
 func copyOfRangeLogical(data []byte, start, size int) (logicalBytes, bool) {
-	if size < 0 || start < 0 || start > len(data) {
+	if size < 0 || size > maxJavaByteArrayLen || start < 0 || start > len(data) {
 		return logicalBytes{}, false
 	}
 	avail := len(data) - start
@@ -564,6 +570,13 @@ func (c *validateMultiSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 	for _, sig := range sigs {
 		recovered, ok := recoverTronAddrLogical(sig, hash[:])
 		if !ok {
+			return falseResult, true, nil
+		}
+		if sig.logicalLen > math.MaxInt32-tcommon.AddressLength {
+			// Mirrors java ByteUtil.merge(recoveredAddr, sign): signed 32-bit
+			// int addition (21 + sign.length) overflows negative, throwing
+			// NegativeArraySizeException inside ValidateMultiSign's inner
+			// try/catch(Throwable) → DATA_FALSE.
 			return falseResult, true, nil
 		}
 		dedupKey := makeSigDedupKey(recovered, sig)

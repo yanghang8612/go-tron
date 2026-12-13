@@ -243,6 +243,8 @@ func TestPre94SignaturePrecompiles_MalformedOffsetsAndLengthsSafe(t *testing.T) 
 					putUint64Word(in, 192, uint64(1)<<63)
 					return in
 				},
+				// intValueSafe saturates to MaxInt32 -> HotSpot VM array limit OOM outside inner try.
+				wantOOB: true,
 			},
 			{
 				name: "huge_elemLen_1TiB",
@@ -251,6 +253,8 @@ func TestPre94SignaturePrecompiles_MalformedOffsetsAndLengthsSafe(t *testing.T) 
 					putUint64Word(in, 192, uint64(1)<<40)
 					return in
 				},
+				// intValueSafe saturates to MaxInt32 -> HotSpot VM array limit OOM outside inner try.
+				wantOOB: true,
 			},
 			{
 				name: "count_exceeds_maxMultiSignSize_truncated_oob",
@@ -398,30 +402,65 @@ func TestPre94SignaturePrecompiles_JavaWordIndexParity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Run("elemLen_512_and_MaxInt32_valid_recovery", func(t *testing.T) {
-		for _, elemLen := range []uint64{512, math.MaxInt32} {
-			// 0x09: 352-byte input (11 words) with valid 65B sig prefix and elemLen > len(data)+65.
-			in09 := buildPre94BatchValidateSignInput(batchHash[:], [][]byte{batchSig}, []tcommon.Address{addr})
-			if len(in09) != 352 {
-				t.Fatalf("expected 352-byte fixture, got %d", len(in09))
+	t.Run("elemLen_512_valid_and_HotSpot_VM_limit_and_merge_overflow", func(t *testing.T) {
+		// elemLen = 512 (> len(data)+65): recovers validly on both 0x09 and 0x0a.
+		in09 := buildPre94BatchValidateSignInput(batchHash[:], [][]byte{batchSig}, []tcommon.Address{addr})
+		if len(in09) != 352 {
+			t.Fatalf("expected 352-byte fixture, got %d", len(in09))
+		}
+		putUint64Word(in09, 160, 512)
+		out, _, ok, err := (&batchValidateSign{}).RunWithStatus(tvm, zeroCaller, in09, 100_000)
+		if err != nil || !ok || len(out) != 32 || out[0] != 1 {
+			t.Fatalf("0x09 elemLen=512: got (out=%x, ok=%v, err=%v), want out[0]=1", out, ok, err)
+		}
+
+		in0a := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig})
+		if len(in0a) != 320 {
+			t.Fatalf("expected 320-byte fixture, got %d", len(in0a))
+		}
+		putUint64Word(in0a, 192, 512)
+		out, _, ok, err = (&validateMultiSign{}).RunWithStatus(tvm, zeroCaller, in0a, 100_000)
+		if err != nil || !ok || len(out) != 32 || out[31] != 1 {
+			t.Fatalf("0x0a elemLen=512: got (out=%x, ok=%v, err=%v), want out[31]=1", out, ok, err)
+		}
+
+		// HotSpot VM array limit (MaxInt32 and MaxInt32-1):
+		// Arrays.copyOfRange throws OutOfMemoryError deterministically ->
+		// 0x09 catches Throwable (32 zero bytes, ok=true, err=nil);
+		// 0x0a propagates uncaught outside inner try (ErrPrecompileUnknown, ok=false).
+		for _, elemLen := range []uint64{math.MaxInt32, math.MaxInt32 - 1} {
+			in09Lim := buildPre94BatchValidateSignInput(batchHash[:], [][]byte{batchSig}, []tcommon.Address{addr})
+			putUint64Word(in09Lim, 160, elemLen)
+			out, _, ok, err := (&batchValidateSign{}).RunWithStatus(tvm, zeroCaller, in09Lim, 100_000)
+			if err != nil || !ok || !isZeroWord32(out) {
+				t.Fatalf("0x09 elemLen=%d: got (out=%x, ok=%v, err=%v), want (32 zero bytes, true, nil)", elemLen, out, ok, err)
 			}
-			// elem0 length word sits at sigsOffset(96) + 32 + relOff(32) = 160.
-			putUint64Word(in09, 160, elemLen)
-			out, _, ok, err := (&batchValidateSign{}).RunWithStatus(tvm, zeroCaller, in09, 100_000)
+
+			in0aLim := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig})
+			putUint64Word(in0aLim, 192, elemLen)
+			out, _, ok, err = (&validateMultiSign{}).RunWithStatus(tvm, zeroCaller, in0aLim, 100_000)
+			if !errors.Is(err, ErrPrecompileUnknown) || ok {
+				t.Fatalf("0x0a elemLen=%d: got (out=%x, ok=%v, err=%v), want (ErrPrecompileUnknown, false)", elemLen, out, ok, err)
+			}
+		}
+
+		// 0x0a ByteUtil.merge(recoveredAddr, sign) 32-bit int overflow:
+		// for elemLen in [MaxInt32-20, MaxInt32-2], 21 + elemLen overflows signed int32
+		// -> NegativeArraySizeException caught by inner try -> (DATA_FALSE, true, nil).
+		// (Meanwhile 0x09 does not call ByteUtil.merge and still recovers validly.)
+		for _, elemLen := range []uint64{math.MaxInt32 - 20, math.MaxInt32 - 2} {
+			in09Merge := buildPre94BatchValidateSignInput(batchHash[:], [][]byte{batchSig}, []tcommon.Address{addr})
+			putUint64Word(in09Merge, 160, elemLen)
+			out, _, ok, err := (&batchValidateSign{}).RunWithStatus(tvm, zeroCaller, in09Merge, 100_000)
 			if err != nil || !ok || len(out) != 32 || out[0] != 1 {
 				t.Fatalf("0x09 elemLen=%d: got (out=%x, ok=%v, err=%v), want out[0]=1", elemLen, out, ok, err)
 			}
 
-			// 0x0a: 320-byte input (10 words) with valid 65B sig prefix and elemLen > len(data)+65.
-			in0a := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig})
-			if len(in0a) != 320 {
-				t.Fatalf("expected 320-byte fixture, got %d", len(in0a))
-			}
-			// elem0 length word sits at sigsOffset(128) + 32 + relOff(32) = 192.
-			putUint64Word(in0a, 192, elemLen)
-			out, _, ok, err = (&validateMultiSign{}).RunWithStatus(tvm, zeroCaller, in0a, 100_000)
-			if err != nil || !ok || len(out) != 32 || out[31] != 1 {
-				t.Fatalf("0x0a elemLen=%d: got (out=%x, ok=%v, err=%v), want out[31]=1", elemLen, out, ok, err)
+			in0aMerge := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig})
+			putUint64Word(in0aMerge, 192, elemLen)
+			out, _, ok, err = (&validateMultiSign{}).RunWithStatus(tvm, zeroCaller, in0aMerge, 100_000)
+			if err != nil || !ok || !isZeroWord32(out) {
+				t.Fatalf("0x0a elemLen=%d (merge int32 overflow): got (out=%x, ok=%v, err=%v), want (DATA_FALSE, true, nil)", elemLen, out, ok, err)
 			}
 		}
 	})
@@ -587,21 +626,22 @@ func TestPre94SignaturePrecompiles_JavaWordIndexParity(t *testing.T) {
 			t.Fatalf("MultiSigCheckV2=false equal logical padded length (512 vs 512): got (out=%x, ok=%v, err=%v), want exact dup skipped (weight=1 < 2) -> DATA_FALSE", out, ok, err)
 		}
 
-		// Case C: same logical length = math.MaxInt32:
+		// Case C: largest merge-safe logical length = math.MaxInt32 - AddressLength:
 		//   - two distinct payloads (byte 70 differs: 0x01 vs 0x00) -> ErrAlreadyTimeOut with O(input) memory;
-		//   - two entries pointing to the same MaxInt32 payload -> exact dup skipped without OOM!
-		hugeDiffByteIn := buildTwoSig(math.MaxInt32, math.MaxInt32, false, 0x01)
+		//   - two entries pointing to the same huge payload -> exact dup skipped without OOM!
+		const maxMergeSafeLen = uint64(math.MaxInt32 - tcommon.AddressLength)
+		hugeDiffByteIn := buildTwoSig(maxMergeSafeLen, maxMergeSafeLen, false, 0x01)
 		tvm.cfg.MultiSigCheckV2 = true
 		_, _, ok, err = (&validateMultiSign{}).RunWithStatus(tvm, zeroCaller, hugeDiffByteIn, 100_000)
 		if !errors.Is(err, ErrAlreadyTimeOut) || ok {
-			t.Fatalf("MultiSigCheckV2=true MaxInt32 differing tail byte: got (ok=%v, err=%v), want ErrAlreadyTimeOut", ok, err)
+			t.Fatalf("MultiSigCheckV2=true maxMergeSafeLen differing tail byte: got (ok=%v, err=%v), want ErrAlreadyTimeOut", ok, err)
 		}
-		hugeSameIn := buildTwoSig(math.MaxInt32, math.MaxInt32, false, 0)
-		// Point both relOff0 and relOff1 at elem0 (relOff = 64 -> lenWord at 224 = MaxInt32).
+		hugeSameIn := buildTwoSig(maxMergeSafeLen, maxMergeSafeLen, false, 0)
+		// Point both relOff0 and relOff1 at elem0 (relOff = 64 -> lenWord at 224 = maxMergeSafeLen).
 		putUint64Word(hugeSameIn, 192, 64)
 		out, _, ok, err = (&validateMultiSign{}).RunWithStatus(tvm, zeroCaller, hugeSameIn, 100_000)
 		if err != nil || !ok || !isZeroWord32(out) {
-			t.Fatalf("MultiSigCheckV2=true equal MaxInt32 padded slices: got (out=%x, ok=%v, err=%v), want exact dup skipped -> DATA_FALSE", out, ok, err)
+			t.Fatalf("MultiSigCheckV2=true equal maxMergeSafeLen padded slices: got (out=%x, ok=%v, err=%v), want exact dup skipped -> DATA_FALSE", out, ok, err)
 		}
 	})
 }

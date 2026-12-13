@@ -475,6 +475,32 @@ func TestTransferActuatorZeroSizedAndValidatedPlanFallback(t *testing.T) {
 			t.Fatalf("failed Execute must not create account or mutate sender: exists=%v bal=%d", statedb2.AccountExists(fresh2), statedb2.GetBalance(from))
 		}
 	})
+
+	t.Run("forbid_transfer_to_contract_flip_between_validate_and_execute", func(t *testing.T) {
+		statedb := setupStateDB(t)
+		from := makeTestAddr(1)
+		contractTo := makeTestAddr(0x55)
+		seedAccount(statedb, from, 10_000_000)
+		statedb.CreateAccount(contractTo, corepb.AccountType_Contract)
+
+		tx := makeTransferTx(1, 0x55, 1_000_000)
+		ctx := setupContext(t, statedb, tx)
+		ctx.DynProps.Set("forbid_transfer_to_contract", int64(0))
+		act := &TransferActuator{}
+		if err := act.Validate(ctx); err != nil {
+			t.Fatalf("Validate with forbid_transfer_to_contract=0 failed: %v", err)
+		}
+
+		// Flip ForbidTransferToContract to enabled before Execute.
+		ctx.DynProps.Set("forbid_transfer_to_contract", int64(1))
+		if _, err := act.Execute(ctx); err == nil || !strings.Contains(err.Error(), "cannot transfer TRX to a smart contract") {
+			t.Fatalf("Execute must enforce live ForbidTransferToContract flag, got err=%v", err)
+		}
+		if statedb.GetBalance(from) != 10_000_000 || statedb.GetBalance(contractTo) != 0 {
+			t.Fatalf("balances mutated on forbidden contract transfer: from=%d to=%d",
+				statedb.GetBalance(from), statedb.GetBalance(contractTo))
+		}
+	})
 }
 
 func BenchmarkTransferValidateExecuteEXEC17(b *testing.B) {

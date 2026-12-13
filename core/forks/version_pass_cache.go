@@ -105,9 +105,15 @@ func (c *VersionPassCache) BlockScope() *VersionPassCache {
 	if c == nil {
 		return nil
 	}
+	root := c.root()
 	scope := &VersionPassCache{
-		parent: c.root(),
+		parent: root,
 	}
+	// Bind the block scope to the root epoch active at creation time so a
+	// pre-rewind scope holding an old store snapshot can never load a
+	// post-Reset root epoch on its first Pass call and pollute it with stale
+	// TRUE results.
+	scope.epoch.Store(root.loadEpoch())
 	scope.pending.Store(&scope.inlineEpoch)
 	return scope
 }
@@ -145,10 +151,11 @@ func (c *VersionPassCache) Pass(store ForkStatsReader, version int32, latestBloc
 		return PassVersionFromStore(store, version, latestBlockTime, maintenanceIntervalMs, nile...)
 	}
 	root := c.root()
-	// Capture epoch pointer(s) BEFORE reading the store so a concurrent Reset
-	// atomically advances to a new epoch and this call cannot publish stale
-	// pre-reset observations into the post-reset cache.
-	ep := root.loadEpoch()
+	// Capture epoch pointer(s) BEFORE reading the store. A BlockScope uses the
+	// root epoch bound at BlockScope() creation time (updated only if Reset is
+	// called directly on that scope), so a pre-rewind scope can never publish
+	// stale observations into a replacement root epoch after root.Reset().
+	ep := c.loadEpoch()
 	if ep.has(version) {
 		return true
 	}
@@ -185,8 +192,10 @@ func (c *VersionPassCache) Reset() {
 		return
 	}
 	root := c.root()
-	root.epoch.Store(&versionPassEpoch{})
+	ep := &versionPassEpoch{}
+	root.epoch.Store(ep)
 	if c != root {
+		c.epoch.Store(ep)
 		c.pending.Store(&versionPassEpoch{})
 	}
 }

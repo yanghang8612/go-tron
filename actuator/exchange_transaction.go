@@ -218,8 +218,17 @@ func (a *ExchangeTransactionActuator) Execute(ctx *Context) (*Result, error) {
 		}
 		receive = plan.receive
 	} else {
-		var sellBalance, buyBalance int64
+		if err := validateExchangeTokenID(ctx, c.TokenId, "token id"); err != nil {
+			return nil, err
+		}
 		firstIsSell = bytes.Equal(ex.FirstTokenId, c.TokenId)
+		if !firstIsSell && !bytes.Equal(ex.SecondTokenId, c.TokenId) {
+			return nil, errors.New("token is not in exchange")
+		}
+		if ex.FirstTokenBalance == 0 || ex.SecondTokenBalance == 0 {
+			return nil, errors.New("Token balance in exchange is equal with 0,the exchange has been closed")
+		}
+		var sellBalance, buyBalance int64
 		if firstIsSell {
 			sellBalance = ex.FirstTokenBalance
 			buyBalance = ex.SecondTokenBalance
@@ -228,6 +237,14 @@ func (a *ExchangeTransactionActuator) Execute(ctx *Context) (*Result, error) {
 			sellBalance = ex.SecondTokenBalance
 			buyBalance = ex.FirstTokenBalance
 			buyTokenID = ex.FirstTokenId
+		}
+		newSellBalance, err := exchangeAdd(sellBalance, c.Quant, harden)
+		if err != nil {
+			return nil, err
+		}
+		balanceLimit := ctx.DynProps.ExchangeBalanceLimit()
+		if newSellBalance > balanceLimit {
+			return nil, fmt.Errorf("token balance must less than %d", balanceLimit)
 		}
 
 		// Fresh processor per execution — supply state is never shared.

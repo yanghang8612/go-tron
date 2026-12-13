@@ -3,6 +3,7 @@ package vm
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -607,4 +608,68 @@ func TestNonCapabilityTracerRetainsPreFaultStackAfterRun(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCPUTimeoutDispatchesCaptureFaultAcrossTracerTypes verifies EXEC-05/13:
+// when checkDeadline aborts after opcode fetch and static energy charge,
+// tracePreExecuteFault dispatches CaptureFault (and CaptureState when wanted)
+// across ordinary, filtered StepTraceCapability, and TwoPhaseStepTracer tracers.
+func TestCPUTimeoutDispatchesCaptureFaultAcrossTracerTypes(t *testing.T) {
+	pastDeadline := time.Now().Add(-time.Second)
+	code := []byte{byte(PUSH1), 0x42, byte(STOP)}
+
+	t.Run("ordinary_tracer", func(t *testing.T) {
+		rec := &recorderTracer{}
+		evm := newTestEVMWithConfig(t, TVMConfig{Tracer: rec, Deadline: pastDeadline})
+		evm.Depth = 1
+		contract := NewContract(tcommon.Address{0x41, 0x01}, tcommon.Address{0x41, 0x02}, 0, 100_000)
+		contract.SetCode(tcommon.Address{0x41, 0x02}, code)
+		_, err := evm.interpreter.Run(contract)
+		if !errors.Is(err, ErrAlreadyTimeOut) {
+			t.Fatalf("Run err = %v, want ErrAlreadyTimeOut", err)
+		}
+		if len(rec.steps) != 1 || len(rec.faults) != 1 {
+			t.Fatalf("expected 1 step + 1 fault, got steps=%d faults=%d", len(rec.steps), len(rec.faults))
+		}
+		f := rec.faults[0]
+		if f.op != PUSH1 || f.pc != 0 || f.cost != EnergyVeryLow || !errors.Is(f.err, ErrAlreadyTimeOut) {
+			t.Fatalf("fault mismatch: got %+v, want op=PUSH1 pc=0 cost=%d err=ErrAlreadyTimeOut", f, EnergyVeryLow)
+		}
+	})
+
+	t.Run("filtered_StepTraceCapability_NeedsStepTrace_false", func(t *testing.T) {
+		tr := &filteredCapabilityTracer{needsStep: false}
+		evm := newTestEVMWithConfig(t, TVMConfig{Tracer: tr, Deadline: pastDeadline})
+		evm.Depth = 1
+		contract := NewContract(tcommon.Address{0x41, 0x01}, tcommon.Address{0x41, 0x02}, 0, 100_000)
+		contract.SetCode(tcommon.Address{0x41, 0x02}, code)
+		_, err := evm.interpreter.Run(contract)
+		if !errors.Is(err, ErrAlreadyTimeOut) {
+			t.Fatalf("Run err = %v, want ErrAlreadyTimeOut", err)
+		}
+		if len(tr.steps) != 0 {
+			t.Fatalf("filtered tracer must record 0 steps, got %d", len(tr.steps))
+		}
+		if len(tr.faults) != 1 || tr.faults[0].op != PUSH1 || !errors.Is(tr.faults[0].err, ErrAlreadyTimeOut) {
+			t.Fatalf("filtered tracer fault mismatch: got %+v", tr.faults)
+		}
+	})
+
+	t.Run("two_phase_tracer", func(t *testing.T) {
+		tr := &twoPhaseRecorderTracer{}
+		evm := newTestEVMWithConfig(t, TVMConfig{Tracer: tr, Deadline: pastDeadline})
+		evm.Depth = 1
+		contract := NewContract(tcommon.Address{0x41, 0x01}, tcommon.Address{0x41, 0x02}, 0, 100_000)
+		contract.SetCode(tcommon.Address{0x41, 0x02}, code)
+		_, err := evm.interpreter.Run(contract)
+		if !errors.Is(err, ErrAlreadyTimeOut) {
+			t.Fatalf("Run err = %v, want ErrAlreadyTimeOut", err)
+		}
+		if len(tr.steps) != 1 || len(tr.faults) != 1 {
+			t.Fatalf("two-phase tracer expected 1 step + 1 fault, got steps=%d faults=%d", len(tr.steps), len(tr.faults))
+		}
+		if tr.faults[0].op != PUSH1 || tr.faults[0].cost != EnergyVeryLow || !errors.Is(tr.faults[0].err, ErrAlreadyTimeOut) {
+			t.Fatalf("two-phase fault mismatch: got %+v", tr.faults[0])
+		}
+	})
 }

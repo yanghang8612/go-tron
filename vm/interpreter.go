@@ -294,7 +294,9 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 		}
 
 		if checkDeadline && time.Now().After(deadline) {
-			return nil, cpuTimeoutError("CPU timeout for '" + opNameForError(op) + "' operation executing")
+			opErr := cpuTimeoutError("CPU timeout for '" + opNameForError(op) + "' operation executing")
+			in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, opErr)
+			return nil, opErr
 		}
 
 		// Snapshot the PRE-execute operand stack (or emit phase-1 of a two-phase

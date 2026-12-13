@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -434,8 +435,9 @@ func TestStructLoggerCopyOnWriteStorageRetention(t *testing.T) {
 }
 
 // TestStructLoggerConcurrentGetResultRaceFree verifies EXEC-19: calling
-// GetResult() concurrently from multiple goroutines on a completed
-// *StructLogger is race-free under -race and yields identical JSON output.
+// GetResult() concurrently from multiple goroutines on a freshly completed
+// *StructLogger (before any prior GetResult() call) is race-free under -race
+// and yields identical JSON output.
 func TestStructLoggerConcurrentGetResultRaceFree(t *testing.T) {
 	code := []byte{
 		byte(vm.PUSH1), 0x11, byte(vm.PUSH1), 0x00, byte(vm.SSTORE),
@@ -445,19 +447,46 @@ func TestStructLoggerConcurrentGetResultRaceFree(t *testing.T) {
 		byte(vm.PUSH1), 0x02, byte(vm.POP),
 		byte(vm.STOP),
 	}
-	logger := tracers.NewStructLogger(tracers.LogConfig{})
-	res := runWithTracer(t, code, logger)
-	wantJSON, err := json.Marshal(res)
+
+	// Compute reference JSON from an independent logger so the tested logger's
+	// very first GetResult() call occurs concurrently across all goroutines.
+	refLogger := tracers.NewStructLogger(tracers.LogConfig{})
+	refRes := runWithTracer(t, code, refLogger)
+	wantJSON, err := json.Marshal(refRes)
 	if err != nil {
 		t.Fatalf("baseline json.Marshal: %v", err)
 	}
 
+	// Execute the tested logger without calling GetResult() beforehand.
+	diskdb := ethrawdb.NewMemoryDatabase()
+	sdb, err := state.New(tcommon.Hash{}, state.NewDatabase(diskdb))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := tcommon.Address{0x41, 0x01}
+	addr := tcommon.Address{0x41, 0x02}
+	sdb.CreateAccount(owner, corepb.AccountType_Normal)
+	sdb.CreateAccount(addr, corepb.AccountType_Contract)
+	sdb.SetContract(addr, &contractpb.SmartContract{ContractAddress: addr.Bytes()})
+	sdb.SetCode(addr, code)
+	logger := tracers.NewStructLogger(tracers.LogConfig{})
+	evm := vm.NewTVM(sdb, nil, owner, 1, 1000, tcommon.Address{}, 1, vm.TVMConfig{Tracer: logger})
+	if _, _, err := evm.Call(owner, addr, nil, 1_000_000, 0); err != nil {
+		t.Fatalf("tested Call failed: %v", err)
+	}
+
+	const workers = 8
+	var ready sync.WaitGroup
+	ready.Add(workers)
+	start := make(chan struct{})
 	var wg sync.WaitGroup
-	errs := make(chan error, 8)
-	for g := 0; g < 8; g++ {
+	errs := make(chan error, workers)
+	for g := 0; g < workers; g++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			ready.Done()
+			<-start
 			for i := 0; i < 50; i++ {
 				got, err := logger.GetResult()
 				if err != nil {
@@ -476,10 +505,50 @@ func TestStructLoggerConcurrentGetResultRaceFree(t *testing.T) {
 			}
 		}()
 	}
+	ready.Wait()
+	close(start)
 	wg.Wait()
 	close(errs)
 	for err := range errs {
 		t.Fatalf("concurrent GetResult error: %v", err)
+	}
+}
+
+// TestStructLoggerCapturesCPUTimeoutFaultStep verifies that StructLogger
+// (TwoPhaseStepTracer + StepTraceCapability) records the aborting opcode step
+// and error when checkDeadline triggers a CPU timeout after static energy charge.
+func TestStructLoggerCapturesCPUTimeoutFaultStep(t *testing.T) {
+	diskdb := ethrawdb.NewMemoryDatabase()
+	sdb, err := state.New(tcommon.Hash{}, state.NewDatabase(diskdb))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := tcommon.Address{0x41, 0x01}
+	addr := tcommon.Address{0x41, 0x02}
+	sdb.CreateAccount(owner, corepb.AccountType_Normal)
+	sdb.CreateAccount(addr, corepb.AccountType_Contract)
+	sdb.SetContract(addr, &contractpb.SmartContract{ContractAddress: addr.Bytes()})
+	sdb.SetCode(addr, []byte{byte(vm.PUSH1), 0x42, byte(vm.STOP)})
+
+	logger := tracers.NewStructLogger(tracers.LogConfig{})
+	evm := vm.NewTVM(sdb, nil, owner, 1, 1000, tcommon.Address{}, 1, vm.TVMConfig{
+		Tracer:   logger,
+		Deadline: time.Now().Add(-time.Second),
+	})
+	_, _, callErr := evm.Call(owner, addr, nil, 100_000, 0)
+	if !errors.Is(callErr, vm.ErrAlreadyTimeOut) {
+		t.Fatalf("Call err = %v, want ErrOutOfTime", callErr)
+	}
+	res, err := logger.GetResult()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := res.(*tracers.ExecutionResult)
+	if !exec.Failed || len(exec.StructLogs) != 1 {
+		t.Fatalf("expected Failed=true and 1 struct log, got failed=%v len=%d", exec.Failed, len(exec.StructLogs))
+	}
+	if exec.StructLogs[0].Op != "PUSH1" || !strings.Contains(exec.StructLogs[0].Error, "CPU timeout") {
+		t.Fatalf("unexpected CPU timeout struct log: %+v", exec.StructLogs[0])
 	}
 }
 

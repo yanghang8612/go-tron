@@ -15,6 +15,25 @@ func (a *TransferActuator) getContract(ctx *Context) (*contractpb.TransferContra
 	return decodedContract[*contractpb.TransferContract](ctx, "TransferContract")
 }
 
+func validateTransferRecipient(ctx *Context, toAddr common.Address, toType corepb.AccountType, toExists bool) error {
+	if !toExists || toType != corepb.AccountType_Contract {
+		return nil
+	}
+	if ctx.DynProps.ForbidTransferToContract() {
+		return errors.New("cannot transfer TRX to a smart contract")
+	}
+	if ctx.DynProps.AllowTvmCompatibleEvm() {
+		meta, ok := ctx.State.ContractRuntime(toAddr)
+		if !ok {
+			return errors.New("contract account missing contract metadata")
+		}
+		if meta.Version == 1 {
+			return errors.New("cannot transfer TRX to a version 1 smart contract")
+		}
+	}
+	return nil
+}
+
 func (a *TransferActuator) Validate(ctx *Context) error {
 	ctx.transferPlan = transferPlan{}
 	tc, err := a.getContract(ctx)
@@ -40,19 +59,8 @@ func (a *TransferActuator) Validate(ctx *Context) error {
 	}
 	// Validation only needs the typed account-envelope discriminator.
 	toType, toExists := ctx.State.GetAccountType(toAddr)
-	if ctx.DynProps.ForbidTransferToContract() && toExists {
-		if toType == corepb.AccountType_Contract {
-			return errors.New("cannot transfer TRX to a smart contract")
-		}
-	}
-	if ctx.DynProps.AllowTvmCompatibleEvm() && toExists && toType == corepb.AccountType_Contract {
-		meta, ok := ctx.State.ContractRuntime(toAddr)
-		if !ok {
-			return errors.New("contract account missing contract metadata")
-		}
-		if meta.Version == 1 {
-			return errors.New("cannot transfer TRX to a version 1 smart contract")
-		}
+	if err := validateTransferRecipient(ctx, toAddr, toType, toExists); err != nil {
+		return err
 	}
 	fee := int64(0)
 	if !toExists {
@@ -106,9 +114,13 @@ func (a *TransferActuator) Execute(ctx *Context) (*Result, error) {
 	}
 	// Always validate live mutable preconditions before mutating state:
 	// JournalMark does not advance on coalesced balance updates or DynProps
-	// mutations, so recipient existence, create-account fee, and overflow
-	// bounds must never be trusted from a Validate-time snapshot.
-	recipientExists := ctx.State.AccountExists(toAddr)
+	// mutations, so recipient type/existence, contract-transfer policy,
+	// create-account fee, and overflow bounds must never be trusted from a
+	// Validate-time snapshot.
+	toType, recipientExists := ctx.State.GetAccountType(toAddr)
+	if err := validateTransferRecipient(ctx, toAddr, toType, recipientExists); err != nil {
+		return nil, err
+	}
 	fee := int64(0)
 	if !recipientExists {
 		fee = ctx.DynProps.CreateNewAccountFeeInSystemContract()

@@ -458,6 +458,31 @@ func TestVersionPassCache_PassResetNoABAPollution(t *testing.T) {
 			t.Fatal("zero-value VersionPassCache Reset should clear passed state")
 		}
 	})
+
+	t.Run("pre_reset_block_scope_first_pass_after_root_reset_no_pollution", func(t *testing.T) {
+		root := NewVersionPassCache()
+		oldStore := concurrentForkStore{35: statsWithUpvotes(27, 19)}
+		newStore := concurrentForkStore{35: statsWithUpvotes(27, 3)}
+
+		// Create a block scope BEFORE root.Reset() (bound to the pre-rewind epoch),
+		// then perform root.Reset(), and only THEN call scope.Pass for the first time
+		// with the old pre-rewind snapshot.
+		staleScope := root.BlockScope()
+		root.Reset()
+
+		if !staleScope.Pass(oldStore, 35, ts, maintenanceInterval) {
+			t.Fatal("pre-rewind scope reading oldStore should return true for its own call")
+		}
+		if root.IsPassed(35) {
+			t.Fatal("epoch pollution: pre-reset BlockScope polluted post-reset root IsPassed(35)")
+		}
+		if root.Pass(newStore, 35, ts, maintenanceInterval) {
+			t.Fatal("epoch pollution: post-reset root.Pass must read live newStore and return false")
+		}
+		if root.BlockScope().Pass(newStore, 35, ts, maintenanceInterval) {
+			t.Fatal("epoch pollution: fresh post-reset BlockScope must return false on newStore")
+		}
+	})
 }
 
 func BenchmarkVersionPassCacheBlockScopeAndPassEXEC20(b *testing.B) {
