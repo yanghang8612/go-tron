@@ -291,9 +291,6 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 			return result, fmt.Errorf("ancient V2: direct append at %d requires a fully reclaimed V1 suffix", start)
 		}
 	} else if !options.KeepV1 && f.tail.Load() < start {
-		if err := f.verifyPersistedV2Reclaimable(start); err != nil {
-			return result, fmt.Errorf("ancient V2 verify before V1 tail reclaim: %w", err)
-		}
 		if err := f.syncLivePublishedV2Dirs(options.Tables); err != nil {
 			return result, fmt.Errorf("ancient V2 sync before V1 tail reclaim: %w", err)
 		}
@@ -812,6 +809,8 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 		result.End = result.Start
 	}
 	if !options.Online {
+		installedTail := f.V2Tail()
+		installedCov := f.V2Coverage()
 		newStore, err := openV2Store(f.datadir)
 		if err != nil {
 			return result, fmt.Errorf("reload ancient V2: %w", err)
@@ -819,6 +818,33 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 		if err := validateV2StoreTableSet(newStore, tableSet); err != nil {
 			_ = newStore.Close()
 			return result, err
+		}
+		v1Tail := f.tail.Load()
+		v1Head := f.head.Load()
+		if newStore.tail != installedTail {
+			gotTail := newStore.tail
+			_ = newStore.Close()
+			return result, fmt.Errorf("reload ancient V2: reloaded tail %d != installed tail %d", gotTail, installedTail)
+		}
+		if newStore.coverage < installedCov {
+			gotCov := newStore.coverage
+			_ = newStore.Close()
+			return result, fmt.Errorf("reload ancient V2: reloaded coverage %d regressed below installed coverage %d", gotCov, installedCov)
+		}
+		if newStore.coverage < result.End {
+			gotCov := newStore.coverage
+			_ = newStore.Close()
+			return result, fmt.Errorf("reload ancient V2: reloaded coverage %d is below migrated end %d", gotCov, result.End)
+		}
+		if newStore.coverage < v1Tail {
+			gotCov := newStore.coverage
+			_ = newStore.Close()
+			return result, fmt.Errorf("reload ancient V2: reloaded coverage %d leaves gap before V1 tail %d", gotCov, v1Tail)
+		}
+		if !direct && newStore.coverage > v1Head {
+			gotCov := newStore.coverage
+			_ = newStore.Close()
+			return result, fmt.Errorf("reload ancient V2: reloaded coverage %d exceeds V1 head %d", gotCov, v1Head)
 		}
 		var newIndex *TransactionIndexStore
 		if result.TransactionIndexRuns > 0 {
@@ -834,6 +860,10 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 				return result, fmt.Errorf("reload fused transaction index coverage %d exceeds V2 coverage %d", idxCov, v2Cov)
 			}
 			newIndex = openedIndex
+		} else if txCov := f.TransactionIndexCoverage(); txCov > newStore.coverage {
+			gotCov := newStore.coverage
+			_ = newStore.Close()
+			return result, fmt.Errorf("reload ancient V2: reloaded coverage %d is below existing transaction index coverage %d", gotCov, txCov)
 		}
 		var oldStore *v2Store
 		var oldIndex *TransactionIndexStore

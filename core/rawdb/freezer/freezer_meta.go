@@ -43,6 +43,7 @@ const (
 var (
 	freezerMetaWriteHook func(file *os.File, tail uint64, offset int64, sync bool) error
 	freezerMetaSyncHook  func(file *os.File) error
+	freezerMetaSyncTmp   = func(f *os.File) error { return f.Sync() }
 	freezerMetaSyncDir   = syncDir
 	// freezerMetaFaultHook, when non-nil in tests, injects faults at distinct
 	// stages of crash-atomic metadata replacement ("after_partial_write",
@@ -337,7 +338,7 @@ func (m *freezerTableMeta) writeValues(tail uint64, offset int64, sync bool) (bo
 		}
 	}
 	if sync {
-		if err := tmp.Sync(); err != nil {
+		if err := freezerMetaSyncTmp(tmp); err != nil {
 			cleanupTmp()
 			return false, err
 		}

@@ -140,6 +140,25 @@ type freezerTable struct {
 	lock   sync.RWMutex    // Mutex protecting the data file descriptors
 }
 
+func lstatRegularFile(path string) (os.FileInfo, bool, error) {
+	st, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("freezer file %s must be a regular file (mode %v)", filepath.Base(path), st.Mode())
+	}
+	return st, true, nil
+}
+
+func rejectNonRegularPath(path string) error {
+	_, _, err := lstatRegularFile(path)
+	return err
+}
+
 // newTable opens a freezer table, creating the data and index files if they are
 // non-existent. Both files are truncated to the shortest common length to ensure
 // they don't go out of sync.
@@ -154,6 +173,14 @@ func newTable(path string, name string, readMeter, writeMeter *metrics.Meter, si
 	} else {
 		idxName = fmt.Sprintf("%s.cidx", name) // compressed index file
 	}
+	idxPath := filepath.Join(path, idxName)
+	metaPath := filepath.Join(path, fmt.Sprintf("%s.meta", name))
+	if err := rejectNonRegularPath(idxPath); err != nil {
+		return nil, err
+	}
+	if err := rejectNonRegularPath(metaPath); err != nil {
+		return nil, err
+	}
 	var (
 		err   error
 		index *os.File
@@ -161,21 +188,21 @@ func newTable(path string, name string, readMeter, writeMeter *metrics.Meter, si
 	)
 	if readonly {
 		// Will fail if table index file or meta file is not existent
-		index, err = openFreezerFileForReadOnly(filepath.Join(path, idxName))
+		index, err = openFreezerFileForReadOnly(idxPath)
 		if err != nil {
 			return nil, err
 		}
-		meta, err = openFreezerFileForReadOnly(filepath.Join(path, fmt.Sprintf("%s.meta", name)))
+		meta, err = openFreezerFileForReadOnly(metaPath)
 		if err != nil {
 			index.Close()
 			return nil, err
 		}
 	} else {
-		index, err = openFreezerFileForAppend(filepath.Join(path, idxName))
+		index, err = openFreezerFileForAppend(idxPath)
 		if err != nil {
 			return nil, err
 		}
-		meta, err = openFreezerFileForAppend(filepath.Join(path, fmt.Sprintf("%s.meta", name)))
+		meta, err = openFreezerFileForAppend(metaPath)
 		if err != nil {
 			index.Close()
 			return nil, err
@@ -603,16 +630,16 @@ func (t *freezerTable) planRepair() (tableRecoveryPlan, error) {
 		if cached, ok := shardCache[filenum]; ok {
 			return cached.size, cached.exists, nil
 		}
-		st, stErr := os.Stat(t.dataFilePath(filenum))
-		if errors.Is(stErr, os.ErrNotExist) {
+		st, exists, stErr := lstatRegularFile(t.dataFilePath(filenum))
+		if stErr != nil {
+			return 0, false, stErr
+		}
+		if !exists {
 			shardCache[filenum] = struct {
 				size   int64
 				exists bool
 			}{0, false}
 			return 0, false, nil
-		}
-		if stErr != nil {
-			return 0, false, stErr
 		}
 		shardCache[filenum] = struct {
 			size   int64
@@ -729,7 +756,11 @@ func (t *freezerTable) repair() error {
 	if t.readonly {
 		t.head, err = t.openFile(lastIndex.filenum, openFreezerFileForReadOnly)
 	} else {
-		if _, statErr := os.Stat(t.dataFilePath(lastIndex.filenum)); errors.Is(statErr, os.ErrNotExist) {
+		_, exists, statErr := lstatRegularFile(t.dataFilePath(lastIndex.filenum))
+		if statErr != nil {
+			return statErr
+		}
+		if !exists {
 			createdHeadFile = true
 		}
 		t.head, err = t.openFile(lastIndex.filenum, openFreezerFileForAppend)
@@ -778,9 +809,12 @@ func (t *freezerTable) repair() error {
 			if nextLast.filenum != simLastIndex.filenum {
 				sz, ok := shardSizeCache[nextLast.filenum]
 				if !ok {
-					st, stErr := os.Stat(t.dataFilePath(nextLast.filenum))
+					st, exists, stErr := lstatRegularFile(t.dataFilePath(nextLast.filenum))
 					if stErr != nil {
 						return stErr
+					}
+					if !exists {
+						return fmt.Errorf("freezer table %s data file %04d missing: %w", t.name, nextLast.filenum, os.ErrNotExist)
 					}
 					sz = st.Size()
 					shardSizeCache[nextLast.filenum] = sz
@@ -1195,9 +1229,12 @@ func (t *freezerTable) truncateHead(items uint64) error {
 		expected.unmarshalBinary(buffer)
 	}
 	if expected.filenum != t.headId {
-		st, statErr := os.Stat(t.dataFilePath(expected.filenum))
+		st, exists, statErr := lstatRegularFile(t.dataFilePath(expected.filenum))
 		if statErr != nil {
 			return statErr
+		}
+		if !exists {
+			return fmt.Errorf("freezer table %s data file %04d missing: %w", t.name, expected.filenum, os.ErrNotExist)
 		}
 		if st.Size() < int64(expected.offset) {
 			return fmt.Errorf("freezer table %s data file %04d is truncated (%d bytes < target offset %d)", t.name, expected.filenum, st.Size(), expected.offset)
@@ -1319,6 +1356,73 @@ func (t *freezerTable) truncateTail(items uint64) error {
 		t.sizeGauge.Inc(int64(newSize - oldSize))
 	}
 	return nil
+}
+
+// plannedPhysicalPruneRange inspects strictly read-only whether pruneTailFiles
+// would physically delete any shard or truncate payload data and returns the
+// half-open logical row range [from, to) whose V1 payload would be reclaimed.
+func (t *freezerTable) plannedPhysicalPruneRange() (from, to uint64, needsPrune bool, err error) {
+	t.lock.RLock()
+	defer t.lock.RUnlock()
+
+	if t.readonly {
+		return 0, 0, false, errReadOnly
+	}
+	if !t.config.prunable {
+		return 0, 0, false, errors.New("tail truncation disabled")
+	}
+	if t.index == nil || t.head == nil || t.metadata == nil || t.metadata.file == nil {
+		return 0, 0, false, errClosed
+	}
+	items := t.items.Load()
+	hidden := t.itemHidden.Load()
+	physicalTail := t.itemOffset.Load()
+	if hidden <= physicalTail && !t.tailCleanupPending && !t.tailDirSyncPending {
+		return 0, 0, false, nil
+	}
+	if hidden > items {
+		return 0, 0, false, errors.New("hidden tail above head")
+	}
+	hasRange := false
+	if t.tailCleanupPending || t.tailDirSyncPending {
+		from = 0
+		to = physicalTail
+		hasRange = true
+	}
+	if hidden > physicalTail {
+		if hidden == items {
+			if !hasRange {
+				from = physicalTail
+			}
+			if items > to {
+				to = items
+			}
+			hasRange = true
+		} else {
+			indices, gErr := t.getIndices(hidden, 1)
+			if gErr != nil {
+				return 0, 0, false, gErr
+			}
+			_, _, retainedFile := indices[0].bounds(indices[1])
+			if retainedFile > t.tailId {
+				firstEndIndex, fErr := t.firstIndexEntryInFile(retainedFile, hidden)
+				if fErr != nil {
+					return 0, 0, false, fErr
+				}
+				newPhysicalTail := physicalTail + firstEndIndex - 1
+				if newPhysicalTail > physicalTail {
+					if !hasRange {
+						from = physicalTail
+					}
+					if newPhysicalTail > to {
+						to = newPhysicalTail
+					}
+					hasRange = true
+				}
+			}
+		}
+	}
+	return from, to, hasRange, nil
 }
 
 // pruneTailFiles physically removes data shards that are completely below the
@@ -1648,7 +1752,11 @@ func (t *freezerTable) closeWithSync(sync bool) error {
 func (t *freezerTable) openFile(num uint32, opener func(string) (*os.File, error)) (f *os.File, err error) {
 	var exist bool
 	if f, exist = t.files[num]; !exist {
-		f, err = opener(t.dataFilePath(num))
+		path := t.dataFilePath(num)
+		if err := rejectNonRegularPath(path); err != nil {
+			return nil, err
+		}
+		f, err = opener(path)
 		if err != nil {
 			return nil, err
 		}

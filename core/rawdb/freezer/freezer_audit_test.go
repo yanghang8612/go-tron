@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -13244,8 +13245,7 @@ func TestRound20_CrashAtomicMetadataPreservesPreviousValidGenerationAndCleansOrp
 
 			// Append 2 rows (committed in-memory, unsynced) and call Sync() so
 			// writeValues runs directly without ModifyAncients's rollback masking
-			// flushOffsetRenamedDirty. Also plant a separate eager-batch pending
-			// marker in crashDir for the after_partial_write stage check.
+			// flushOffsetRenamedDirty.
 			if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
 				for n := uint64(2); n < 4; n++ {
 					if err := op.AppendRaw("bodies", n, []byte(fmt.Sprintf("new-row-%d", n))); err != nil {
@@ -13357,6 +13357,141 @@ func TestRound20_CrashAtomicMetadataPreservesPreviousValidGenerationAndCleansOrp
 		}
 		if _, statErr := leakedCandidate.Stat(); !errors.Is(statErr, os.ErrClosed) {
 			t.Fatalf("replacement metadata FD was leaked open after newMetadata failure: Stat err=%v, want os.ErrClosed", statErr)
+		}
+	})
+
+	// §5.2 tightening: directly verify tmp.Sync() barrier, final dir-sync
+	// barrier, and actual OS-level reopen failure (not only fault hooks).
+	t.Run("syncTmpAndSyncDirBarriersAndActualReopenFailure", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 8*1024*1024, rawCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
+			return op.AppendRaw("bodies", 0, []byte("seed-0"))
+		}); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		metaBefore, err := os.ReadFile(filepath.Join(dir, "bodies.meta"))
+		if err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+
+		// 1. Failing freezerMetaSyncTmp MUST abort before rename and leave canonical meta untouched.
+		origSyncTmp := freezerMetaSyncTmp
+		tmpSyncFail := errors.New("injected tmp.Sync failure")
+		var tmpSyncCalls int
+		freezerMetaSyncTmp = func(file *os.File) error {
+			tmpSyncCalls++
+			return tmpSyncFail
+		}
+		if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
+			return op.AppendRaw("bodies", 1, []byte("row-1"))
+		}); err != nil {
+			freezerMetaSyncTmp = origSyncTmp
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		syncErr := f.Sync()
+		freezerMetaSyncTmp = origSyncTmp
+		if !errors.Is(syncErr, tmpSyncFail) || tmpSyncCalls == 0 {
+			f.recordRecoveryErr(tmpSyncFail)
+			_ = f.Close()
+			t.Fatalf("tmp.Sync barrier: calls=%d err=%v, want >0/%v", tmpSyncCalls, syncErr, tmpSyncFail)
+		}
+		if f.tables["bodies"].metadata.flushOffsetRenamedDirty {
+			f.recordRecoveryErr(tmpSyncFail)
+			_ = f.Close()
+			t.Fatal("pre-rename tmp.Sync failure set flushOffsetRenamedDirty=true")
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, "bodies.meta")); err != nil || !bytes.Equal(got, metaBefore) {
+			f.recordRecoveryErr(tmpSyncFail)
+			_ = f.Close()
+			t.Fatalf("pre-rename tmp.Sync failure mutated canonical bodies.meta: err=%v", err)
+		}
+
+		// 2. Failing freezerMetaSyncDir MUST fail Sync() and set flushOffsetRenamedDirty=true.
+		origSyncDir := freezerMetaSyncDir
+		dirSyncFail := errors.New("injected freezerMetaSyncDir failure")
+		var dirSyncCalls int
+		freezerMetaSyncDir = func(path string) error {
+			dirSyncCalls++
+			return dirSyncFail
+		}
+		syncErr = f.Sync()
+		freezerMetaSyncDir = origSyncDir
+		if !errors.Is(syncErr, dirSyncFail) || dirSyncCalls == 0 {
+			f.recordRecoveryErr(dirSyncFail)
+			_ = f.Close()
+			t.Fatalf("dir-sync barrier: calls=%d err=%v, want >0/%v", dirSyncCalls, syncErr, dirSyncFail)
+		}
+		if !f.tables["bodies"].metadata.flushOffsetRenamedDirty {
+			f.recordRecoveryErr(dirSyncFail)
+			_ = f.Close()
+			t.Fatal("post-rename freezerMetaSyncDir failure did not keep flushOffsetRenamedDirty=true")
+		}
+		// Successful retry clears flushOffsetRenamedDirty.
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			t.Fatalf("retry Sync after restoring freezerMetaSyncDir: %v", err)
+		}
+		if f.tables["bodies"].metadata.flushOffsetRenamedDirty {
+			_ = f.Close()
+			t.Fatal("flushOffsetRenamedDirty remained true after successful Sync retry")
+		}
+
+		// 3. Actual OS-level reopen failure (chmod 0000 on replaced metaPath right before os.OpenFile).
+		if os.Geteuid() != 0 {
+			origFault := freezerMetaFaultHook
+			metaPath := filepath.Join(dir, "bodies.meta")
+			defer func() {
+				freezerMetaFaultHook = origFault
+				_ = os.Chmod(metaPath, 0644)
+			}()
+			var chmodDone bool
+			freezerMetaFaultHook = func(stage, p, _ string, _ *os.File) error {
+				if stage == "before_reopen" && filepath.Base(p) == "bodies.meta" && !chmodDone {
+					chmodDone = true
+					return os.Chmod(p, 0000)
+				}
+				return nil
+			}
+			if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
+				return op.AppendRaw("bodies", 2, []byte("row-2"))
+			}); err != nil {
+				_ = f.Close()
+				t.Fatal(err)
+			}
+			oldFD := f.tables["bodies"].metadata.file
+			reopenErr := f.Sync()
+			freezerMetaFaultHook = origFault
+			_ = os.Chmod(metaPath, 0644)
+			if reopenErr == nil || !chmodDone {
+				_ = f.Close()
+				t.Fatalf("actual OS reopen failure: chmodDone=%v err=%v, want true/non-nil", chmodDone, reopenErr)
+			}
+			if !f.tables["bodies"].metadata.flushOffsetRenamedDirty {
+				_ = f.Close()
+				t.Fatal("actual OS reopen failure did not set flushOffsetRenamedDirty=true")
+			}
+			if f.tables["bodies"].metadata.file != oldFD {
+				_ = f.Close()
+				t.Fatal("actual OS reopen failure overwrote m.file")
+			}
+			if err := f.Sync(); err != nil {
+				_ = f.Close()
+				t.Fatalf("recovery Sync after restoring bodies.meta permissions: %v", err)
+			}
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
 		}
 	})
 }
@@ -13846,11 +13981,25 @@ func TestRound21_RecoveryRejectsShortEarlierShardAndNeverZeroExtends(t *testing.
 	if err := os.Truncate(liveShard0, 4); err != nil {
 		t.Fatal(err)
 	}
+	liveIdxBefore, err := os.ReadFile(filepath.Join(liveDir, "bodies.ridx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveMetaBefore, err := os.ReadFile(filepath.Join(liveDir, "bodies.meta"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := lf.TruncateHead(2); err == nil {
 		t.Fatal("live TruncateHead(2) unexpectedly succeeded and zero-extended truncated earlier shard")
 	}
 	if st, err := os.Stat(liveShard0); err != nil || st.Size() != 4 {
 		t.Fatalf("live bodies.0000.rdat size=%d err=%v, want 4 (must never zero-extend)", st.Size(), err)
+	}
+	if got, err := os.ReadFile(filepath.Join(liveDir, "bodies.ridx")); err != nil || !bytes.Equal(got, liveIdxBefore) {
+		t.Fatalf("live bodies.ridx mutated by rejected TruncateHead(2) (early guard bypassed): err=%v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(liveDir, "bodies.meta")); err != nil || !bytes.Equal(got, liveMetaBefore) {
+		t.Fatalf("live bodies.meta mutated by rejected TruncateHead(2) (early guard bypassed): err=%v", err)
 	}
 }
 
@@ -14489,13 +14638,40 @@ func TestRound21_RewriteV2MetadataOnlySyncRetryAndInPlaceTransform(t *testing.T)
 		if _, err := f.RewriteV2TransactionInfos(V2TxInfoRewriteOptions{Transform: identity}); !errors.Is(err, syncFail) {
 			t.Fatalf("retry metadata-only rewrite while dir-sync still failing err=%v, want %v", err, syncFail)
 		}
-		// Restore dir sync and retry: MUST succeed and discharge obligation!
+		// Restore first barrier (atomicRenameSyncDir) but fail second barrier
+		// (v2ReconcileSyncDir) on retry: MUST STILL FAIL!
 		atomicRenameSyncDir = origAtomic
+		origReconcile := v2ReconcileSyncDir
+		defer func() { v2ReconcileSyncDir = origReconcile }()
+		reconcileFail := errors.New("injected second reconcile dir sync failure on metadata-only rewrite")
+		v2ReconcileSyncDir = func(path string) error {
+			if filepath.Clean(path) == manifestsDir {
+				return reconcileFail
+			}
+			return origReconcile(path)
+		}
+		if _, err := f.RewriteV2TransactionInfos(V2TxInfoRewriteOptions{Transform: identity}); !errors.Is(err, reconcileFail) {
+			t.Fatalf("retry metadata-only rewrite while second barrier failing err=%v, want %v", err, reconcileFail)
+		}
+		// Restore second barrier and retry: MUST succeed and discharge obligation!
+		v2ReconcileSyncDir = origReconcile
 		if _, err := f.RewriteV2TransactionInfos(V2TxInfoRewriteOptions{Transform: identity}); err != nil {
 			t.Fatalf("final metadata-only rewrite retry err=%v, want nil", err)
 		}
 		if f.v2RewriteManifestsSyncPending {
 			t.Fatal("v2RewriteManifestsSyncPending remained true after successful retry")
+		}
+		// Independently decode persisted manifest from disk and verify TxInfoIDsCompacted=true.
+		rawManifest, err := os.ReadFile(filepath.Join(manifestsDir, v2ManifestName(0, 8)))
+		if err != nil {
+			t.Fatalf("read persisted manifest: %v", err)
+		}
+		var decoded v2Manifest
+		if err := json.Unmarshal(rawManifest, &decoded); err != nil {
+			t.Fatalf("decode persisted manifest: %v", err)
+		}
+		if !decoded.TxInfoIDsCompacted {
+			t.Fatalf("persisted manifest TxInfoIDsCompacted=false after metadata-only rewrite")
 		}
 	})
 
@@ -14595,6 +14771,44 @@ func TestRound21_OversizedRowOffsetLimitAndSizeAccounting(t *testing.T) {
 		if len(batch.indexBuffer) != 0 || batch.curItem != 1 {
 			t.Fatalf("rejected appendItem mutated batch: indexLen=%d curItem=%d", len(batch.indexBuffer), batch.curItem)
 		}
+
+		// §5.1 tightening: directly exercise the initial pre-rollover oversized-item
+		// guard using maxFreezerIndexEndOffset so removing line 168 cannot survive
+		// by letting shard rollover commit buffered items first.
+		origLimit := maxFreezerIndexEndOffset
+		maxFreezerIndexEndOffset = 64
+		defer func() { maxFreezerIndexEndOffset = origLimit }()
+		tab2, err := newTable(t.TempDir(), "bodies", metrics.NewMeter(), metrics.NewMeter(), metrics.NewGauge(), 64, freezerTableConfig{noSnappy: true, prunable: true}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tab2.Close()
+		b0 := tab2.newBatch()
+		if err := b0.AppendRaw(0, bytes.Repeat([]byte{0x11}, 10)); err != nil {
+			t.Fatal(err)
+		}
+		if err := b0.commit(); err != nil {
+			t.Fatal(err)
+		}
+		b1 := tab2.newBatch()
+		eagerCalled := false
+		b1.beforeEagerCommit = func() error {
+			eagerCalled = true
+			return nil
+		}
+		if err := b1.AppendRaw(1, bytes.Repeat([]byte{0x22}, 10)); err != nil {
+			t.Fatal(err)
+		}
+		if err := b1.appendItem(bytes.Repeat([]byte{0x33}, 65)); err == nil {
+			t.Fatal("oversized item (> maxFreezerIndexEndOffset) unexpectedly succeeded")
+		}
+		if eagerCalled {
+			t.Fatal("oversized item triggered beforeEagerCommit rollover before failing!")
+		}
+		if tab2.headId != 0 || tab2.items.Load() != 1 || len(b1.dataBuffer) != 10 {
+			t.Fatalf("oversized item triggered rollover/commit: headId=%d items=%d bufLen=%d, want 0/1/10",
+				tab2.headId, tab2.items.Load(), len(b1.dataBuffer))
+		}
 	})
 
 	// R20-P2-7B: Exact Codex counterexample — maxTableSize=16, 128B row 0 + 1B row 1,
@@ -14667,4 +14881,638 @@ func TestRound21_OversizedRowOffsetLimitAndSizeAccounting(t *testing.T) {
 			t.Fatalf("multi-shard TableStats=%+v, want VisibleSize=40 HiddenSize=193", stats.Tables[0])
 		}
 	})
+}
+
+func TestRound22_ZeroHeadSiblingRejectedWithoutMutatingHealthyV1(t *testing.T) {
+	// Exact R21-P1-1 counterexample:
+	//   - bodies=16, state_roots=16, tx_infos=0 (or tx_infos=4, hidden=4), V2 cov=8,
+	//     KeepV1=true, v1-tables.json present.
+	//   - Writable NewFreezer MUST reject without promoting direct V2 or truncating
+	//     healthy sibling tables bodies/state_roots!
+	for _, tc := range []struct {
+		name         string
+		txTruncateTo uint64
+		hiddenTail   uint64
+	}{
+		{name: "zeroHeadSibling", txTruncateTo: 0, hiddenTail: 0},
+		{name: "shortenedHiddenMatchingSibling", txTruncateTo: 4, hiddenTail: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := auditTableConfigs()
+			dir := t.TempDir()
+			f, err := NewFreezer(dir, "", false, 1024*1024, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			auditSeedFreezerV1(t, f, 16)
+			if _, err := f.MigrateV2(V2MigrationOptions{
+				Tables:        []string{"bodies", "tx_infos", "state_roots"},
+				SegmentBlocks: 8,
+				FrameBlocks:   4,
+				MaxSegments:   1,
+				Online:        true,
+				KeepV1:        true,
+			}); err != nil {
+				_ = f.Close()
+				t.Fatal(err)
+			}
+			if tc.hiddenTail > 0 {
+				if _, err := f.TruncateTail(tc.hiddenTail); err != nil {
+					_ = f.Close()
+					t.Fatal(err)
+				}
+			}
+			if err := f.tables["tx_infos"].truncateHead(tc.txTruncateTo); err != nil {
+				_ = f.Close()
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			before := make(map[string][]byte)
+			for _, fn := range []string{
+				"bodies.cidx", "bodies.meta", "bodies.0000.cdat",
+				"state_roots.ridx", "state_roots.meta", "state_roots.0000.rdat",
+			} {
+				b, rErr := os.ReadFile(filepath.Join(dir, fn))
+				if rErr != nil {
+					t.Fatal(rErr)
+				}
+				before[fn] = b
+			}
+
+			if bad, err := NewFreezer(dir, "", false, 1024*1024, cfg); err == nil {
+				_ = bad.Close()
+				t.Fatalf("%s: NewFreezer unexpectedly succeeded and promoted direct V2 over healthy V1 siblings!", tc.name)
+			}
+			for fn, want := range before {
+				got, rErr := os.ReadFile(filepath.Join(dir, fn))
+				if rErr != nil || !bytes.Equal(got, want) {
+					t.Fatalf("%s: healthy V1 file %s mutated on rejected open: len=%d want=%d err=%v", tc.name, fn, len(got), len(want), rErr)
+				}
+			}
+		})
+	}
+}
+
+func TestRound22_V1ReclamationRejectsGeometryMismatchAndFrameCorruption(t *testing.T) {
+	// Exact R21-P1-2 counterexamples:
+	//   (a) Manifest frame_blocks edited 4 -> 2 while filenames/sizes/inodes match.
+	//   (b) Same-size in-place compressed frame corruption (1-bit flip) in [8,16) bodies.
+	// Both MUST fail MigrateV2(KeepV1=false), CanTruncateTail(16), and TruncateTail(16),
+	// leaving V1 tail at 0 with all 16 V1 rows intact.
+	setup := func(t *testing.T) (string, *Freezer) {
+		t.Helper()
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 1024*1024, auditTableConfigs())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		auditSeedFreezerV1(t, f, 16)
+		if _, err := f.MigrateV2(V2MigrationOptions{
+			Tables:        []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks: 8,
+			FrameBlocks:   4,
+			Online:        true,
+			KeepV1:        true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return dir, f
+	}
+
+	t.Run("manifestFrameBlocksMismatchBlocksV1Reclamation", func(t *testing.T) {
+		dir, f := setup(t)
+		manifestPath := filepath.Join(dir, "v2", "manifests", v2ManifestName(8, 8))
+		raw, err := os.ReadFile(manifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m v2Manifest
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		m.FrameBlocks = 2
+		mutated, err := json.MarshalIndent(m, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(manifestPath, mutated, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.MigrateV2(V2MigrationOptions{
+			Tables:        []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks: 8,
+			FrameBlocks:   4,
+			Online:        true,
+			KeepV1:        false,
+		}); err == nil {
+			t.Fatal("MigrateV2(KeepV1=false) reclaimed V1 despite manifest frame_blocks mismatch!")
+		}
+		if err := f.CanTruncateTail(16); err == nil {
+			t.Fatal("CanTruncateTail(16) passed despite manifest frame_blocks mismatch!")
+		}
+		if _, err := f.TruncateTail(16); err == nil {
+			t.Fatal("TruncateTail(16) reclaimed V1 despite manifest frame_blocks mismatch!")
+		}
+		if f.V1Tail() != 0 {
+			t.Fatalf("V1Tail=%d, want 0", f.V1Tail())
+		}
+	})
+
+	t.Run("sameSizeInPlaceFrameCorruptionBlocksV1Reclamation", func(t *testing.T) {
+		dir, f := setup(t)
+		segPath := filepath.Join(dir, "v2", "bodies", v2SegmentName(8, 8))
+		stBefore, err := os.Stat(segPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fh, err := os.OpenFile(segPath, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		off := stBefore.Size() - 1
+		if _, err := fh.ReadAt(b[:], off); err != nil {
+			_ = fh.Close()
+			t.Fatal(err)
+		}
+		b[0] ^= 0xff
+		if _, err := fh.WriteAt(b[:], off); err != nil {
+			_ = fh.Close()
+			t.Fatal(err)
+		}
+		if err := fh.Close(); err != nil {
+			t.Fatal(err)
+		}
+		stAfter, err := os.Stat(segPath)
+		if err != nil || stAfter.Size() != stBefore.Size() || !os.SameFile(stBefore, stAfter) {
+			t.Fatalf("precondition: expected same size & inode after in-place flip, before=%d after=%d same=%v err=%v",
+				stBefore.Size(), stAfter.Size(), os.SameFile(stBefore, stAfter), err)
+		}
+
+		if _, err := f.MigrateV2(V2MigrationOptions{
+			Tables:        []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks: 8,
+			FrameBlocks:   4,
+			Online:        true,
+			KeepV1:        false,
+		}); err == nil {
+			t.Fatal("MigrateV2(KeepV1=false) reclaimed V1 despite same-size in-place compressed frame corruption!")
+		}
+		if err := f.CanTruncateTail(16); err == nil {
+			t.Fatal("CanTruncateTail(16) passed despite same-size in-place compressed frame corruption!")
+		}
+		if _, err := f.TruncateTail(16); err == nil {
+			t.Fatal("TruncateTail(16) reclaimed V1 despite same-size in-place compressed frame corruption!")
+		}
+		if f.V1Tail() != 0 {
+			t.Fatalf("V1Tail=%d, want 0", f.V1Tail())
+		}
+	})
+}
+
+func TestRound22_IndependentPruneTailFilesVerifiesPersistedV2(t *testing.T) {
+	// Exact R21-P1-3 counterexample:
+	//   1. Publish two V2 segments [0,16) while retaining V1.
+	//   2. Call TruncateTail(16) while all V2 files are intact.
+	//   3. Remove [8,16) bodies V2 segment while freezer stays open.
+	//   4. Independent PruneTailFiles() MUST fail and preserve all V1 index/payload files!
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 1024*1024, auditTableConfigs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	auditSeedFreezerV1(t, f, 16)
+	if _, err := f.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 8,
+		FrameBlocks:   4,
+		Online:        true,
+		KeepV1:        true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.TruncateTail(16); err != nil {
+		t.Fatalf("TruncateTail(16) with intact V2: %v", err)
+	}
+	before := make(map[string][]byte)
+	for _, fn := range []string{
+		"bodies.cidx", "bodies.0000.cdat",
+		"tx_infos.cidx", "tx_infos.0000.cdat",
+		"state_roots.ridx", "state_roots.0000.rdat",
+	} {
+		b, rErr := os.ReadFile(filepath.Join(dir, fn))
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		before[fn] = b
+	}
+	segPath := filepath.Join(dir, "v2", "bodies", v2SegmentName(8, 8))
+	if err := os.Remove(segPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.PruneTailFiles(); err == nil {
+		t.Fatal("independent PruneTailFiles() succeeded and destroyed V1 despite deleted [8,16) V2 bodies segment!")
+	}
+	for fn, want := range before {
+		got, rErr := os.ReadFile(filepath.Join(dir, fn))
+		if rErr != nil || !bytes.Equal(got, want) {
+			t.Fatalf("V1 file %s mutated by rejected PruneTailFiles(): len=%d want=%d err=%v", fn, len(got), len(want), rErr)
+		}
+	}
+	if f.tables["bodies"].itemOffset.Load() != 0 {
+		t.Fatalf("bodies physical itemOffset=%d, want 0", f.tables["bodies"].itemOffset.Load())
+	}
+}
+
+func TestRound22_OverflowingManifestCountRejectedBeforeUnlink(t *testing.T) {
+	// Exact R21-P1-4 counterexample:
+	//   - Direct expire [0,8), publish retained direct V2 segment [8,16).
+	//   - Corrupt [8,16) manifest count to math.MaxUint64 (8 + MaxUint64 wraps to 7 < 8).
+	//   - ExpireV2Tail(8), cleanupExpiredV2Files, AND writable NewFreezer MUST all
+	//     reject the overflow BEFORE unlinking the active [8,16) manifest or segments!
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 1024*1024, auditTableConfigs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.AdvanceExpiredV2Range(0, 8); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	directSrc := func(kind string, n uint64) ([]byte, error) {
+		switch kind {
+		case "bodies":
+			return auditBodyPayload(n), nil
+		case "tx_infos":
+			return []byte(fmt.Sprintf("tx-%d", n)), nil
+		default:
+			var r [32]byte
+			binary.BigEndian.PutUint64(r[:8], n)
+			return r[:], nil
+		}
+	}
+	if _, err := f.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 8,
+		FrameBlocks:   4,
+		Online:        true,
+		SourceHead:    16,
+		Source:        directSrc,
+	}); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+
+	manifestPath := filepath.Join(dir, "v2", "manifests", v2ManifestName(8, 8))
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	var m v2Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	m.Count = math.MaxUint64
+	corruptBytes, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, corruptBytes, 0644); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+
+	mustExist := []string{
+		manifestPath,
+		filepath.Join(dir, "v2", "bodies", v2SegmentName(8, 8)),
+		filepath.Join(dir, "v2", "tx_infos", v2SegmentName(8, 8)),
+		filepath.Join(dir, "v2", "state_roots", v2SegmentName(8, 8)),
+	}
+	assertAllExist := func(step string) {
+		t.Helper()
+		for _, p := range mustExist {
+			if _, stErr := os.Stat(p); stErr != nil {
+				t.Fatalf("%s: active retained file %s was unlinked: %v", step, p, stErr)
+			}
+		}
+	}
+
+	if _, _, _, err := f.ExpireV2Tail(8); err == nil {
+		_ = f.Close()
+		t.Fatal("ExpireV2Tail(8) unexpectedly succeeded over overflowing manifest count!")
+	}
+	assertAllExist("after ExpireV2Tail(8)")
+
+	if _, err := cleanupExpiredV2Files(filepath.Join(dir, "v2"), 8); err == nil {
+		_ = f.Close()
+		t.Fatal("cleanupExpiredV2Files unexpectedly succeeded over overflowing manifest count!")
+	}
+	assertAllExist("after cleanupExpiredV2Files")
+
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if bad, err := NewFreezer(dir, "", false, 1024*1024, auditTableConfigs()); err == nil {
+		_ = bad.Close()
+		t.Fatal("writable NewFreezer unexpectedly succeeded over overflowing manifest count!")
+	}
+	assertAllExist("after rejected NewFreezer")
+}
+
+func TestRound22_RewriteRetryFailsWhenInstalledManifestMissing(t *testing.T) {
+	// Exact R21-P2-4 counterexample:
+	//   - Publish single uncompacted segment [0,8).
+	//   - Fail changed-payload RewriteV2TransactionInfos post-rename (dir sync).
+	//   - Delete the sole manifest [0,8) while preserving v2/manifests/.
+	//   - Restore dir sync and retry RewriteV2TransactionInfos -> MUST FAIL (never nil!).
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 1024*1024, auditTableConfigs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	directSrc := func(kind string, n uint64) ([]byte, error) {
+		switch kind {
+		case "bodies":
+			return auditBodyPayload(n), nil
+		case "tx_infos":
+			return []byte(fmt.Sprintf("orig-tx-%d", n)), nil
+		default:
+			var r [32]byte
+			binary.BigEndian.PutUint64(r[:8], n)
+			return r[:], nil
+		}
+	}
+	if _, err := f.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 8,
+		FrameBlocks:   4,
+		Online:        true,
+		SourceHead:    8,
+		Source:        directSrc,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	origAtomic := atomicRenameSyncDir
+	defer func() { atomicRenameSyncDir = origAtomic }()
+	manifestsDir := filepath.Clean(filepath.Join(dir, "v2", "manifests"))
+	syncFail := errors.New("injected rewrite manifests sync failure")
+	atomicRenameSyncDir = func(path string) error {
+		if filepath.Clean(path) == manifestsDir {
+			return syncFail
+		}
+		return origAtomic(path)
+	}
+	transform := func(_ uint64, txInfo, _ []byte) ([]byte, uint64, error) {
+		return append([]byte("rw-"), txInfo...), 0, nil
+	}
+	if _, err := f.RewriteV2TransactionInfos(V2TxInfoRewriteOptions{Transform: transform}); !errors.Is(err, syncFail) {
+		t.Fatalf("first rewrite err=%v, want %v", err, syncFail)
+	}
+	// Delete the sole manifest file while keeping v2/manifests directory.
+	if err := os.Remove(filepath.Join(manifestsDir, v2ManifestName(0, 8))); err != nil {
+		t.Fatal(err)
+	}
+	atomicRenameSyncDir = origAtomic
+	if res, err := f.RewriteV2TransactionInfos(V2TxInfoRewriteOptions{Transform: transform}); err == nil {
+		t.Fatalf("rewrite retry unexpectedly returned nil (res=%+v) despite missing installed manifest [0,8)!", res)
+	}
+	if !f.HasUnresolvedV2Publication() {
+		t.Fatal("HasUnresolvedV2Publication cleared despite missing installed manifest")
+	}
+}
+
+func TestRound22_OfflineMigrateReloadRejectsCoverageRegression(t *testing.T) {
+	// Exact R21-P2-5 counterexample:
+	//   - Seed V1 [0,16), online migrate two 8-row segments with KeepV1=false.
+	//   - Remove final [8,16) manifest while keeping freezer open.
+	//   - Invoke offline MigrateV2 -> MUST fail and preserve live coverage=16 & readable rows [8,16)!
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 1024*1024, auditTableConfigs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	auditSeedFreezerV1(t, f, 16)
+	if _, err := f.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 8,
+		FrameBlocks:   4,
+		Online:        true,
+		KeepV1:        false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if f.V2Coverage() != 16 || f.V1Tail() != 16 {
+		t.Fatalf("precondition cov=%d v1Tail=%d, want 16/16", f.V2Coverage(), f.V1Tail())
+	}
+	if err := os.Remove(filepath.Join(dir, "v2", "manifests", v2ManifestName(8, 8))); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := f.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 8,
+		FrameBlocks:   4,
+		Online:        false,
+		KeepV1:        false,
+	}); err == nil {
+		t.Fatalf("offline MigrateV2 unexpectedly succeeded and regressed live store (res=%+v)!", res)
+	}
+	if f.V2Coverage() != 16 {
+		t.Fatalf("live V2Coverage regressed to %d, want 16", f.V2Coverage())
+	}
+	for n := uint64(8); n < 16; n++ {
+		if got, err := f.Ancient("bodies", n); err != nil || !bytes.Equal(got, auditBodyPayload(n)) {
+			t.Fatalf("live row %d became unreadable after rejected offline reload: err=%v", n, err)
+		}
+	}
+}
+
+func TestRound22_SymlinkedShardRejectedNonDestructively(t *testing.T) {
+	// Exact R21-P2-6 counterexample:
+	//   - 3 raw tables (bodies, tx_infos, state_roots), 8 four-byte rows each,
+	//     state_roots virtualTail=4, bodies virtualTail=0.
+	//   - Replace bodies.0000.rdat with a relative symlink whose 32-byte target name
+	//     points to a 10-byte file (Lstat=32 vs Stat=10).
+	//   - Writable NewFreezer AND direct newTable MUST reject non-destructively!
+	cfg := map[string]TableConfig{
+		"bodies":      {NoSnappy: true, Prunable: true},
+		"tx_infos":    {NoSnappy: true, Prunable: true},
+		"state_roots": {NoSnappy: true, Prunable: true},
+	}
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 1024, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
+		for n := uint64(0); n < 8; n++ {
+			row := []byte{byte(n + 1), 0x11, 0x22, 0x33}
+			for _, k := range []string{"bodies", "tx_infos", "state_roots"} {
+				if err := op.AppendRaw(k, n, row); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.tables["state_roots"].truncateTail(4); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create 10-byte payload file with an exact 32-byte filename so symlink Lstat size == 32!
+	targetName := "symlink-target-payload-32bytes01"
+	if len(targetName) != 32 {
+		t.Fatalf("expected 32-byte target name, got %d", len(targetName))
+	}
+	targetPath := filepath.Join(dir, targetName)
+	targetBytes := []byte("0123456789")
+	if err := os.WriteFile(targetPath, targetBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	shardPath := filepath.Join(dir, "bodies.0000.rdat")
+	if err := os.Remove(shardPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetName, shardPath); err != nil {
+		t.Fatal(err)
+	}
+
+	before := make(map[string][]byte)
+	for _, fn := range []string{
+		"bodies.ridx", "bodies.meta",
+		"tx_infos.ridx", "tx_infos.meta", "tx_infos.0000.rdat",
+		"state_roots.ridx", "state_roots.meta", "state_roots.0000.rdat",
+		targetName,
+	} {
+		b, rErr := os.ReadFile(filepath.Join(dir, fn))
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		before[fn] = b
+	}
+
+	if bad, err := NewFreezer(dir, "", false, 1024, cfg); err == nil {
+		_ = bad.Close()
+		t.Fatal("NewFreezer unexpectedly succeeded with symlinked bodies.0000.rdat!")
+	}
+	if badTab, err := newTable(dir, "bodies", metrics.NewMeter(), metrics.NewMeter(), metrics.NewGauge(), 1024, freezerTableConfig{noSnappy: true, prunable: true}, false); err == nil {
+		_ = badTab.Close()
+		t.Fatal("direct newTable unexpectedly succeeded with symlinked bodies.0000.rdat!")
+	}
+	for fn, want := range before {
+		got, rErr := os.ReadFile(filepath.Join(dir, fn))
+		if rErr != nil || !bytes.Equal(got, want) {
+			t.Fatalf("file %s mutated by rejected symlink open: len=%d want=%d err=%v", fn, len(got), len(want), rErr)
+		}
+	}
+}
+
+func TestRound22_HealthyMultiSegmentOnlineReclaimIsLinearAndZeroDirScans(t *testing.T) {
+	// Exact R21-P2-7 regression:
+	//   - Healthy online MigrateV2(KeepV1=false) across 4 segments (64 rows) and
+	//     8 segments (128 rows) MUST perform ZERO manifest directory scans
+	//     (durableV2CoverageScanCount == 0, with readV2Manifests instrumented)
+	//     and strictly linear O(N) manifest verification reads (2*N, exact 2x scaling
+	//     from 4 -> 8 segments, NEVER quadratic N(N+1)/2).
+	runCase := func(t *testing.T, segs uint64) (dirScans, manifestReads uint64) {
+		t.Helper()
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 1024*1024, auditTableConfigs())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		auditSeedFreezerV1(t, f, segs*16)
+		beforeDirScans := durableV2CoverageScanCount.Load()
+		beforeManifestReads := v2ReclaimVerifyManifestCount.Load()
+		if _, err := f.MigrateV2(V2MigrationOptions{
+			Tables:        []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks: 16,
+			FrameBlocks:   8,
+			Online:        true,
+			KeepV1:        false,
+		}); err != nil {
+			t.Fatalf("MigrateV2(%d segs): %v", segs, err)
+		}
+		return durableV2CoverageScanCount.Load() - beforeDirScans, v2ReclaimVerifyManifestCount.Load() - beforeManifestReads
+	}
+
+	scans4, reads4 := runCase(t, 4)
+	scans8, reads8 := runCase(t, 8)
+	if scans4 != 0 || scans8 != 0 {
+		t.Fatalf("healthy online V1 reclaim ran full manifest dir scans: 4-seg=%d 8-seg=%d, want 0/0", scans4, scans8)
+	}
+	// With 1 shard per table (maxTableSize=1MiB), truncateTailLocked verifies 1
+	// newly reclaimed segment per step (N) and final PruneTailFiles verifies all N
+	// once right before physically truncating the shard (N) -> exact linear 2*N!
+	if reads4 != 8 || reads8 != 16 {
+		t.Fatalf("reclaim manifest verification reads not strictly linear 2*N: 4-seg=%d (want 8) 8-seg=%d (want 16)", reads4, reads8)
+	}
+
+	// Verify readV2Manifests IS instrumented by durableV2CoverageScanCount.
+	beforeDirectScan := durableV2CoverageScanCount.Load()
+	dirProbe := t.TempDir()
+	fProbe, err := NewFreezer(dirProbe, "", false, 1024*1024, auditTableConfigs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fProbe.Close()
+	auditSeedFreezerV1(t, fProbe, 16)
+	if _, err := fProbe.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 8,
+		FrameBlocks:   4,
+		Online:        true,
+		KeepV1:        true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readV2Manifests(filepath.Join(dirProbe, "v2")); err != nil {
+		t.Fatal(err)
+	}
+	if got := durableV2CoverageScanCount.Load() - beforeDirectScan; got != 1 {
+		t.Fatalf("readV2Manifests scan count delta=%d, want 1", got)
+	}
+
+	// Reclaiming an already-installed retained V2 prefix [0,16) via MigrateV2(KeepV1=false)
+	// must NOT perform a duplicate pre-verification pass before truncateTailLocked!
+	beforePrefixScans := durableV2CoverageScanCount.Load()
+	beforePrefixReads := v2ReclaimVerifyManifestCount.Load()
+	if _, err := fProbe.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 8,
+		FrameBlocks:   4,
+		Online:        true,
+		KeepV1:        false,
+	}); err != nil {
+		t.Fatalf("reclaim retained prefix [0,16): %v", err)
+	}
+	if got := durableV2CoverageScanCount.Load() - beforePrefixScans; got != 0 {
+		t.Fatalf("retained-prefix reclaim ran %d dir scans, want 0", got)
+	}
+	// 2 manifests in truncateTailLocked(16) + 2 manifests in PruneTailFiles() = 4 (NOT 6!).
+	if got := v2ReclaimVerifyManifestCount.Load() - beforePrefixReads; got != 4 {
+		t.Fatalf("retained-prefix reclaim decoded %d manifests, want 4 (duplicate pre-call!)", got)
+	}
 }

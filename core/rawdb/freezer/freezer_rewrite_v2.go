@@ -138,14 +138,25 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 	if err != nil {
 		return result, err
 	}
+	expectedStart := installedTail
 	for _, manifest := range manifests {
-		end := manifest.Start + manifest.Count
+		end, err := v2ManifestEnd(manifest)
+		if err != nil {
+			return result, fmt.Errorf("ancient V2 tx_infos rewrite: %w", err)
+		}
 		if end <= installedTail {
 			continue
+		}
+		if manifest.Start != expectedStart {
+			return result, fmt.Errorf("ancient V2 tx_infos rewrite: persisted manifest gap at %d (want %d)", manifest.Start, expectedStart)
 		}
 		if end > installedCov {
 			return result, fmt.Errorf("ancient V2 tx_infos rewrite: persisted manifest [%d,%d) exceeds installed V2 coverage %d", manifest.Start, end, installedCov)
 		}
+		expectedStart = end
+	}
+	if expectedStart != installedCov {
+		return result, fmt.Errorf("ancient V2 tx_infos rewrite: persisted manifests cover %d, want installed V2 coverage %d", expectedStart, installedCov)
 	}
 	for _, manifest := range manifests {
 		if manifest.Start+manifest.Count <= installedTail {
@@ -271,8 +282,12 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 					return err
 				}
 				f.v2RewriteManifestsSyncPending = true
-				if err := publishV2Manifest(base, manifest); err != nil {
+				renamed, err := publishV2ManifestWithRenamed(base, manifest)
+				if err != nil {
 					f.v2OrphanTempsDirty.Store(true)
+					if !renamed {
+						f.v2RewriteManifestsSyncPending = false
+					}
 					return err
 				}
 				f.v2RewriteManifestsSyncPending = false
@@ -350,8 +365,16 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 			}
 			f.setPendingManifestRewrite()
 			f.v2RewriteManifestsSyncPending = true
-			if err := publishV2Manifest(base, manifest); err != nil {
+			renamed, err := publishV2ManifestWithRenamed(base, manifest)
+			if err != nil {
 				f.v2OrphanTempsDirty.Store(true)
+				if !renamed {
+					f.v2RewriteManifestsSyncPending = false
+					_ = os.Remove(newPath)
+					if active, _, _ := f.getPendingTailAdvance(); !active && f.v2DurableCoverage.Load() <= installedCov {
+						f.clearPendingV2Publication()
+					}
+				}
 				return fmt.Errorf("publish rewritten ancient V2 manifest %d: %w", manifest.Start, err)
 			}
 			f.v2RewriteManifestsSyncPending = false
@@ -401,6 +424,7 @@ func (f *Freezer) v2TableSize(kind string) uint64 {
 }
 
 func readV2Manifests(base string) ([]v2Manifest, error) {
+	durableV2CoverageScanCount.Add(1)
 	dir := filepath.Join(base, "manifests")
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
@@ -421,6 +445,9 @@ func readV2Manifests(base string) ([]v2Manifest, error) {
 		var manifest v2Manifest
 		if err := json.Unmarshal(data, &manifest); err != nil {
 			return nil, fmt.Errorf("decode ancient V2 manifest %s: %w", entry.Name(), err)
+		}
+		if _, err := v2ManifestEnd(manifest); err != nil {
+			return nil, fmt.Errorf("invalid ancient V2 manifest %s: %w", entry.Name(), err)
 		}
 		manifests = append(manifests, manifest)
 	}

@@ -721,6 +721,9 @@ type Runner struct {
 	v2ExpiryReconciledV2Tail      uint64
 	v2ExpiryReconciledTxTail      uint64
 	v2ExpiryReconciledTxCov       uint64
+	syncedExpiryStageValid        bool
+	syncedExpiryStageBlock        uint64
+	syncedExpiryStageHash         tcommon.Hash
 	lastV2CatchupMaintenance      atomic.Int64
 	lastTxIndexCatchupMaintenance atomic.Int64
 	lastV2MaintenanceError        atomic.Int64
@@ -2190,6 +2193,19 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 					leftoverLo = 1
 				}
 			}
+			if leftoverLo == 0 {
+				hasGenesisBody, hasErr := r.freezer.HasAncient(rawdbAncientBlocks, 0)
+				if hasErr != nil {
+					return 0, fmt.Errorf("freezer: check ancient genesis block before crash-leftover sweep: %w", hasErr)
+				}
+				hasGenesisTxInfo, hasErr := r.freezer.HasAncient(rawdbAncientTxInfos, 0)
+				if hasErr != nil {
+					return 0, fmt.Errorf("freezer: check ancient genesis tx_infos before crash-leftover sweep: %w", hasErr)
+				}
+				if !hasGenesisBody || !hasGenesisTxInfo {
+					leftoverLo = 1
+				}
+			}
 		}
 		leftoverHi := freezeFromN - 1
 		if leftoverHi >= leftoverLo {
@@ -2297,6 +2313,7 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 						if err := syncKVStore(r.chain.DB()); err != nil {
 							return 0, err
 						}
+						r.recordSyncedExpiryStage(freezerTail, boundaryHash)
 					}
 				}
 				if curTxPrune, ok, err := rawdb.ReadStageProgress(r.chain.DB(), rawdb.StageFreezerTxIndexPrune); err != nil {

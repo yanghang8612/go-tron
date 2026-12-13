@@ -289,14 +289,43 @@ func (r *Runner) blockExpiryFloor() uint64 {
 		}
 	}
 	if r.freezer != nil {
+		gotExactTail := false
 		if tailer, ok := r.freezer.(rawdb.AncientTailReader); ok {
-			if tail, err := tailer.Tail(); err == nil && tail > floor {
-				floor = tail
+			if tail, err := tailer.Tail(); err == nil {
+				gotExactTail = true
+				if tail > floor {
+					floor = tail
+				}
 			}
 		}
 		if v2Tailer, ok := r.freezer.(interface{ V2Tail() uint64 }); ok {
 			if tail := v2Tailer.V2Tail(); tail > floor {
 				floor = tail
+			}
+		}
+		if !gotExactTail {
+			if count, err := r.freezer.AncientCount(rawdbAncientBlocks); err == nil && count > floor {
+				hasAtFloor, err := r.freezer.HasAncient(rawdbAncientBlocks, floor)
+				if err != nil {
+					if floor == 0 {
+						floor = 1
+					}
+				} else if !hasAtFloor {
+					lo, hi := floor+1, count
+					for lo < hi {
+						mid := lo + (hi-lo)/2
+						hasMid, mErr := r.freezer.HasAncient(rawdbAncientBlocks, mid)
+						if mErr != nil {
+							break
+						}
+						if hasMid {
+							hi = mid
+						} else {
+							lo = mid + 1
+						}
+					}
+					floor = lo
+				}
 			}
 		}
 	}
@@ -967,6 +996,22 @@ func (r *Runner) expireDirectHotSegmentChecked(freezeFromN, capExclusive uint64,
 	return expired, r.sampleHotBlockNamespaceSize()
 }
 
+func (r *Runner) isExpiryStageSynced(blockNum uint64, blockHash tcommon.Hash) bool {
+	r.v2ExpiryReconcileMu.Lock()
+	defer r.v2ExpiryReconcileMu.Unlock()
+	return r.syncedExpiryStageValid &&
+		r.syncedExpiryStageBlock == blockNum &&
+		r.syncedExpiryStageHash == blockHash
+}
+
+func (r *Runner) recordSyncedExpiryStage(blockNum uint64, blockHash tcommon.Hash) {
+	r.v2ExpiryReconcileMu.Lock()
+	r.syncedExpiryStageValid = true
+	r.syncedExpiryStageBlock = blockNum
+	r.syncedExpiryStageHash = blockHash
+	r.v2ExpiryReconcileMu.Unlock()
+}
+
 func (r *Runner) advanceExpiryStageOnly(db ethdb.KeyValueStore, newTail uint64, newTailHash tcommon.Hash) error {
 	cur, ok, err := rawdb.ReadStageProgressRow(db, rawdb.StageChainBlockExpiry)
 	if err != nil {
@@ -976,15 +1021,31 @@ func (r *Runner) advanceExpiryStageOnly(db ethdb.KeyValueStore, newTail uint64, 
 		if _, _, verifyErr := r.verifiedStageBlock(rawdb.StageChainBlockExpiry); verifyErr != nil {
 			return verifyErr
 		}
+		if !r.isExpiryStageSynced(cur.BlockNum, cur.BlockHash) {
+			if err := syncKVStore(db); err != nil {
+				return err
+			}
+			r.recordSyncedExpiryStage(cur.BlockNum, cur.BlockHash)
+		}
 		return nil
 	}
 	if ok && cur.BlockNum == newTail && cur.HasBlockHash && cur.BlockHash == newTailHash {
+		if !r.isExpiryStageSynced(newTail, newTailHash) {
+			if err := syncKVStore(db); err != nil {
+				return err
+			}
+			r.recordSyncedExpiryStage(newTail, newTailHash)
+		}
 		return nil
 	}
 	if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageChainBlockExpiry, newTail, newTailHash); err != nil {
 		return err
 	}
-	return syncKVStore(db)
+	if err := syncKVStore(db); err != nil {
+		return err
+	}
+	r.recordSyncedExpiryStage(newTail, newTailHash)
+	return nil
 }
 
 func (r *Runner) writeExpiredStageBounds(db ethdb.KeyValueStore, lastExpiredBlock uint64, lastExpiredHash tcommon.Hash, newTail uint64, newTailHash tcommon.Hash) error {
@@ -1020,7 +1081,11 @@ func (r *Runner) writeExpiredStageBounds(db ethdb.KeyValueStore, lastExpiredBloc
 	if err := advanceHashBound(rawdb.StageChainBlockExpiry, newTail, newTailHash); err != nil {
 		return err
 	}
-	return syncKVStore(db)
+	if err := syncKVStore(db); err != nil {
+		return err
+	}
+	r.recordSyncedExpiryStage(newTail, newTailHash)
+	return nil
 }
 
 func (r *Runner) clearReconciledV2ExpiryState() {
@@ -1064,44 +1129,79 @@ type v2CoverageReader interface {
 	V2Coverage() uint64
 }
 
-func (r *Runner) v2Coverage() (uint64, bool) {
+func (r *Runner) resolveV2Coverage() (uint64, bool, error) {
 	if r == nil || r.freezer == nil {
-		return 0, false
+		return 0, false, nil
 	}
 	if covReader, ok := r.freezer.(v2CoverageReader); ok {
-		return covReader.V2Coverage(), true
+		return covReader.V2Coverage(), true, nil
 	}
-	return 0, false
+	if statsReader, ok := r.freezer.(rawdb.AncientStatsReader); ok {
+		stats, err := statsReader.Stats()
+		if err != nil {
+			return 0, false, fmt.Errorf("freezer: inspect store stats for V2 coverage: %w", err)
+		}
+		return stats.V2Coverage, true, nil
+	}
+	return 0, false, nil
 }
 
 func (r *Runner) checkCanAdvanceExpiredV2Range(from, to uint64) error {
 	if checker, ok := r.freezer.(interface{ CanAdvanceExpiredV2Range(from, to uint64) error }); ok {
 		return checker.CanAdvanceExpiredV2Range(from, to)
 	}
+	var (
+		hasStats             bool
+		stats                rawdbfreezer.Stats
+		matchingPendingStats bool
+		dir                  string
+		hasDir               bool
+	)
 	if dirProvider, ok := r.freezer.(interface{ AncientDatadir() (string, error) }); ok {
-		dir, err := dirProvider.AncientDatadir()
+		d, err := dirProvider.AncientDatadir()
 		if err != nil {
 			return fmt.Errorf("freezer: resolve ancient datadir before direct expiry [%d,%d): %w", from, to, err)
 		}
-		if dir == "" {
+		if d == "" {
 			return fmt.Errorf("freezer: empty ancient datadir blocks direct expiry [%d,%d)", from, to)
 		}
-		var statsV2Cov uint64
-		if statsReader, ok := r.freezer.(rawdb.AncientStatsReader); ok {
-			stats, statsErr := statsReader.Stats()
-			if statsErr != nil {
-				return fmt.Errorf("freezer: inspect store stats before direct expiry [%d,%d): %w", from, to, statsErr)
-			}
-			if stats.PendingManifestRewrite {
-				return fmt.Errorf("freezer: %w manifest replacement blocks direct expiry [%d,%d)", rawdbfreezer.ErrUnresolvedV2Publication, from, to)
-			}
-			statsV2Cov = stats.V2Coverage
+		dir = d
+		hasDir = true
+	}
+	if statsReader, ok := r.freezer.(rawdb.AncientStatsReader); ok {
+		s, statsErr := statsReader.Stats()
+		if statsErr != nil {
+			return fmt.Errorf("freezer: inspect store stats before direct expiry [%d,%d): %w", from, to, statsErr)
 		}
-		var installedCov, installedTail uint64
-		if cov, ok := r.v2Coverage(); ok {
-			installedCov = cov
-		} else {
-			installedCov = statsV2Cov
+		if s.ReadOnly {
+			return fmt.Errorf("freezer: cannot advance expired V2 range [%d,%d) on read-only store", from, to)
+		}
+		if s.PendingManifestRewrite {
+			return fmt.Errorf("freezer: %w manifest replacement blocks direct expiry [%d,%d)", rawdbfreezer.ErrUnresolvedV2Publication, from, to)
+		}
+		stats = s
+		hasStats = true
+		matchingPendingStats = s.PendingDirectExpiry && s.PendingDirectExpiryFrom == from && s.PendingDirectExpiryTo == to
+		if !hasDir && s.Datadir != "" {
+			dir = s.Datadir
+			hasDir = true
+		}
+	}
+	if hasDir {
+		var (
+			installedCov  uint64
+			hasCov        bool
+			installedTail uint64
+		)
+		if covReader, ok := r.freezer.(v2CoverageReader); ok {
+			installedCov = covReader.V2Coverage()
+			hasCov = true
+		} else if hasStats {
+			installedCov = stats.V2Coverage
+			hasCov = true
+		}
+		if !hasCov {
+			return fmt.Errorf("freezer: store lacks V2 coverage inspection capability for direct expiry [%d,%d)", from, to)
 		}
 		if store, ok := r.freezer.(BlockExpiryStore); ok {
 			installedTail = store.V2Tail()
@@ -1110,13 +1210,13 @@ func (r *Runner) checkCanAdvanceExpiredV2Range(from, to uint64) error {
 		if err != nil {
 			return err
 		}
-		if !matchingRetryAhead && r.hasUnresolvedV2Publication() {
+		if !matchingRetryAhead && !matchingPendingStats && r.hasUnresolvedV2Publication() {
 			return fmt.Errorf("freezer: %w blocks direct expiry [%d,%d)", rawdbfreezer.ErrUnresolvedV2Publication, from, to)
 		}
 		return nil
 	}
 	if checker, ok := r.freezer.(interface{ HasUnresolvedV2Publication() bool }); ok {
-		if checker.HasUnresolvedV2Publication() {
+		if !matchingPendingStats && checker.HasUnresolvedV2Publication() {
 			return fmt.Errorf("freezer: %w blocks direct expiry [%d,%d)", rawdbfreezer.ErrUnresolvedV2Publication, from, to)
 		}
 		return nil
@@ -1128,34 +1228,57 @@ func (r *Runner) checkCanExpireV2Tail(targetTail uint64) error {
 	if checker, ok := r.freezer.(interface{ CanExpireV2Tail(targetTail uint64) error }); ok {
 		return checker.CanExpireV2Tail(targetTail)
 	}
+	var (
+		hasStats bool
+		stats    rawdbfreezer.Stats
+		dir      string
+		hasDir   bool
+	)
 	if dirProvider, ok := r.freezer.(interface{ AncientDatadir() (string, error) }); ok {
-		dir, err := dirProvider.AncientDatadir()
+		d, err := dirProvider.AncientDatadir()
 		if err != nil {
 			return fmt.Errorf("freezer: resolve ancient datadir before tail expiry to %d: %w", targetTail, err)
 		}
-		if dir == "" {
+		if d == "" {
 			return fmt.Errorf("freezer: empty ancient datadir blocks tail expiry to %d", targetTail)
 		}
-		var statsV2Cov uint64
-		if statsReader, ok := r.freezer.(rawdb.AncientStatsReader); ok {
-			stats, statsErr := statsReader.Stats()
-			if statsErr != nil {
-				return fmt.Errorf("freezer: inspect store stats before tail expiry to %d: %w", targetTail, statsErr)
-			}
-			if stats.PendingManifestRewrite {
-				return fmt.Errorf("freezer: %w manifest replacement blocks V2 tail expiry to %d", rawdbfreezer.ErrUnresolvedV2Publication, targetTail)
-			}
-			statsV2Cov = stats.V2Coverage
+		dir = d
+		hasDir = true
+	}
+	if statsReader, ok := r.freezer.(rawdb.AncientStatsReader); ok {
+		s, statsErr := statsReader.Stats()
+		if statsErr != nil {
+			return fmt.Errorf("freezer: inspect store stats before tail expiry to %d: %w", targetTail, statsErr)
 		}
+		if s.ReadOnly {
+			return fmt.Errorf("freezer: cannot expire V2 tail to %d on read-only store", targetTail)
+		}
+		if s.PendingManifestRewrite {
+			return fmt.Errorf("freezer: %w manifest replacement blocks V2 tail expiry to %d", rawdbfreezer.ErrUnresolvedV2Publication, targetTail)
+		}
+		stats = s
+		hasStats = true
+		if !hasDir && s.Datadir != "" {
+			dir = s.Datadir
+			hasDir = true
+		}
+	}
+	if hasDir {
 		var (
 			installedCov  uint64
+			hasCov        bool
 			installedTail uint64
 			candidateTail uint64
 		)
-		if cov, ok := r.v2Coverage(); ok {
-			installedCov = cov
-		} else {
-			installedCov = statsV2Cov
+		if covReader, ok := r.freezer.(v2CoverageReader); ok {
+			installedCov = covReader.V2Coverage()
+			hasCov = true
+		} else if hasStats {
+			installedCov = stats.V2Coverage
+			hasCov = true
+		}
+		if !hasCov {
+			return fmt.Errorf("freezer: store lacks V2 coverage inspection capability for tail expiry to %d", targetTail)
 		}
 		if store, ok := r.freezer.(BlockExpiryStore); ok {
 			installedTail = store.V2Tail()
@@ -1166,20 +1289,11 @@ func (r *Runner) checkCanExpireV2Tail(targetTail uint64) error {
 				}
 			}
 		}
-		diskTail, diskCov, err := rawdbfreezer.DurableV2StateOnDisk(dir)
+		diskTailAhead, err := rawdbfreezer.CheckRetainedV2ExpiryOnDisk(dir, installedCov, installedTail, candidateTail)
 		if err != nil {
 			return fmt.Errorf("freezer: inspect unresolved V2 publication before tail expiry: %w", err)
 		}
-		if diskCov > installedCov {
-			return fmt.Errorf("freezer: cannot expire V2 tail while %w exists through %d (installed %d)", rawdbfreezer.ErrUnresolvedV2Publication, diskCov, installedCov)
-		}
-		if diskTail > installedTail {
-			if installedCov == 0 || candidateTail < diskTail {
-				return fmt.Errorf("freezer: cannot expire V2 tail to %d below %w tail %d", candidateTail, rawdbfreezer.ErrUnresolvedV2Publication, diskTail)
-			}
-			return nil
-		}
-		if r.hasUnresolvedV2Publication() {
+		if !diskTailAhead && r.hasUnresolvedV2Publication() {
 			return fmt.Errorf("freezer: %w blocks V2 tail expiry to %d", rawdbfreezer.ErrUnresolvedV2Publication, targetTail)
 		}
 		return nil
@@ -1264,15 +1378,8 @@ func (r *Runner) canResolvePendingExpiryInThisPass(store BlockExpiryStore, freez
 			}
 		}
 	}
-	v2Coverage, hasV2Cov := r.v2Coverage()
-	if !hasV2Cov {
-		if statsReader, ok := r.freezer.(rawdb.AncientStatsReader); ok {
-			if stats, err := statsReader.Stats(); err == nil {
-				v2Coverage = stats.V2Coverage
-			}
-		}
-	}
-	if v2Coverage > store.V2Tail() {
+	v2Coverage, hasV2Cov, covErr := r.resolveV2Coverage()
+	if covErr == nil && hasV2Cov && v2Coverage > store.V2Tail() {
 		if expireTarget, err := r.retainedV2ExpiryTarget(store, v2Coverage, solid, freezeTo); err == nil {
 			alignedTarget := store.ExpirableV2Tail(expireTarget)
 			if alignedTarget > v2Coverage {
@@ -1601,13 +1708,12 @@ func (r *Runner) expireRetainedAncientWithDefer(solid, freezeTo uint64, canDefer
 	if !ok {
 		return 0, nil
 	}
-	v2Coverage, hasV2Cov := r.v2Coverage()
+	v2Coverage, hasV2Cov, covErr := r.resolveV2Coverage()
+	if covErr != nil {
+		return 0, covErr
+	}
 	if !hasV2Cov {
-		if statsReader, ok := r.freezer.(rawdb.AncientStatsReader); ok {
-			if stats, statsErr := statsReader.Stats(); statsErr == nil && stats.V2Coverage > 0 {
-				v2Coverage = stats.V2Coverage
-			}
-		}
+		return 0, errors.New("freezer: store lacks V2 coverage inspection capability for retained block expiry")
 	}
 	expireTarget, err := r.retainedV2ExpiryTarget(store, v2Coverage, solid, freezeTo)
 	if err != nil {
@@ -1740,22 +1846,28 @@ func (r *Runner) expireRetainedAncientWithDefer(solid, freezeTo uint64, canDefer
 	if err != nil {
 		return 0, fmt.Errorf("freezer: truncate V1 tail to %d: %w", targetTail, err)
 	}
+	var expiredBlocks uint64
+	if targetTail > oldTail {
+		expiredBlocks = targetTail - oldTail
+	}
 	removedFiles, err := store.PruneTailFiles()
 	if err != nil {
-		return targetTail - oldTail, fmt.Errorf("freezer: prune V1 tail files at %d: %w", targetTail, err)
+		return expiredBlocks, fmt.Errorf("freezer: prune V1 tail files at %d: %w", targetTail, err)
 	}
 	if err := r.writeExpiredStageBounds(db, targetTail-1, lastExpiredHash, targetTail, boundaryHash); err != nil {
-		return targetTail - oldTail, err
+		return expiredBlocks, err
 	}
-	r.blockExpiryBlocksExpired.Add(targetTail - oldTail)
+	if expiredBlocks > 0 {
+		r.blockExpiryBlocksExpired.Add(expiredBlocks)
+	}
 	if removedFiles > 0 {
 		r.blockExpirySegmentsRemoved.Add(removedFiles)
 	}
 	r.blockExpiryTail.Store(targetTail)
 	log.Info("Expired ancient V1 tail",
 		"oldTail", oldTail, "newTail", targetTail,
-		"removedFiles", removedFiles, "blocks", targetTail-oldTail)
-	return targetTail - oldTail, nil
+		"removedFiles", removedFiles, "blocks", expiredBlocks)
+	return expiredBlocks, nil
 }
 
 // cleanupHotRowsBeforeAncientExpiry removes any remaining hot tx-*, ti-*, bh-*,

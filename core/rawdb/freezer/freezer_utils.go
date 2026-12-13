@@ -88,10 +88,19 @@ func copyFrom(srcPath, destPath string, offset uint64, before func(f *os.File) e
 
 // reset atomically replaces the file at the given path with the provided content.
 func reset(path string, content []byte) error {
+	_, err := resetWithRenamed(path, content)
+	return err
+}
+
+// resetWithRenamed atomically replaces path with content and additionally
+// reports whether os.Rename succeeded before any subsequent directory-sync
+// error, so callers can distinguish pre-rename failures (disk untouched) from
+// post-rename durability uncertainty.
+func resetWithRenamed(path string, content []byte) (bool, error) {
 	// Create a temp file in the same dir where we want it to wind up
 	f, err := os.CreateTemp(filepath.Dir(path), "*")
 	if err != nil {
-		return err
+		return false, err
 	}
 	fname := f.Name()
 
@@ -106,18 +115,21 @@ func reset(path string, content []byte) error {
 	// Write the content into the temp file
 	_, err = f.Write(content)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Permanently persist the content into disk
 	if err := f.Sync(); err != nil {
-		return err
+		return false, err
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return false, err
 	}
 	f = nil
 
-	return atomicRename(fname, path)
+	if err := os.Rename(fname, path); err != nil {
+		return false, err
+	}
+	return true, atomicRenameSyncDir(filepath.Dir(fname))
 }
 
 // openFreezerFileForAppend opens a freezer table file and seeks to the end.

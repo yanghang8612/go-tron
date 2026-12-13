@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/gofrs/flock"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -297,28 +299,46 @@ func readV2TailState(base string) (v2TailState, bool, error) {
 	return state, true, nil
 }
 
+// v2ManifestEnd validates manifest version, non-empty count/tables, and
+// checked uint64 Start+Count range-end arithmetic so an overflowing manifest
+// count can never wrap around and be misclassified as expired.
+func v2ManifestEnd(m v2Manifest) (uint64, error) {
+	if m.Version != v2Version || m.Count == 0 || len(m.Tables) == 0 {
+		return 0, fmt.Errorf("invalid ancient V2 manifest at %d", m.Start)
+	}
+	if m.Count > math.MaxUint64-m.Start {
+		return 0, fmt.Errorf("ancient V2 manifest range overflow: start %d count %d", m.Start, m.Count)
+	}
+	return m.Start + m.Count, nil
+}
+
 func writeV2TailState(base string, state v2TailState) error {
+	_, err := writeV2TailStateWithRenamed(base, state)
+	return err
+}
+
+func writeV2TailStateWithRenamed(base string, state v2TailState) (bool, error) {
 	if state.Version == 0 {
 		state.Version = v2TailVersion
 	}
 	if state.Version != v2TailVersion {
-		return fmt.Errorf("unsupported ancient V2 tail state version %d", state.Version)
+		return false, fmt.Errorf("unsupported ancient V2 tail state version %d", state.Version)
 	}
 	if state.Head < state.Tail {
-		return fmt.Errorf("invalid ancient V2 tail state: head %d < tail %d", state.Head, state.Tail)
+		return false, fmt.Errorf("invalid ancient V2 tail state: head %d < tail %d", state.Head, state.Tail)
 	}
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
-		return err
+		return false, err
 	}
 	data = append(bytes.TrimSpace(data), '\n')
 	if err := os.MkdirAll(base, 0755); err != nil {
-		return err
+		return false, err
 	}
 	if err := v2ReconcileSyncDir(filepath.Dir(base)); err != nil {
-		return fmt.Errorf("sync ancient root directory for V2 tail state: %w", err)
+		return false, fmt.Errorf("sync ancient root directory for V2 tail state: %w", err)
 	}
-	return reset(filepath.Join(base, v2TailFilename), data)
+	return resetWithRenamed(filepath.Join(base, v2TailFilename), data)
 }
 
 func openV2Store(ancientDir string) (*v2Store, error) {
@@ -366,11 +386,12 @@ func openV2Store(ancientDir string) (*v2Store, error) {
 			store.Close()
 			return nil, fmt.Errorf("decode ancient V2 manifest %s: %w", entry.Name(), err)
 		}
-		if manifest.Version != v2Version || manifest.Count == 0 || len(manifest.Tables) == 0 {
+		end, err := v2ManifestEnd(manifest)
+		if err != nil {
 			store.Close()
-			return nil, fmt.Errorf("invalid ancient V2 manifest %s", entry.Name())
+			return nil, fmt.Errorf("invalid ancient V2 manifest %s: %w", entry.Name(), err)
 		}
-		if hasTail && manifest.Start+manifest.Count <= tailState.Tail {
+		if hasTail && end <= tailState.Tail {
 			// Superseded by durable tail.json before an interrupted unlink pass.
 			continue
 		}
@@ -412,8 +433,8 @@ func openV2Store(ancientDir string) (*v2Store, error) {
 // online migration install the newly committed segment without rescanning and
 // reopening every historical manifest and segment file.
 func openV2ManifestReaders(base string, manifest v2Manifest) (map[string]*v2SegmentReader, error) {
-	if manifest.Version != v2Version || manifest.Count == 0 || len(manifest.Tables) == 0 {
-		return nil, fmt.Errorf("invalid ancient V2 manifest at %d", manifest.Start)
+	if _, err := v2ManifestEnd(manifest); err != nil {
+		return nil, err
 	}
 	readers := make(map[string]*v2SegmentReader, len(manifest.Tables))
 	for kind, name := range manifest.Tables {
@@ -1221,7 +1242,7 @@ func openV2Segment(path, kind string) (*v2SegmentReader, error) {
 	dataOffset := binary.BigEndian.Uint64(header[40:48])
 	codec := binary.BigEndian.Uint32(header[52:56])
 	dictionaryChecksum := binary.BigEndian.Uint32(header[60:64])
-	if frameBlocks == 0 || count == 0 || frameCount == 0 || frameCount > 1<<24 {
+	if frameBlocks == 0 || count == 0 || frameCount == 0 || frameCount > 1<<24 || count > math.MaxUint64-start {
 		return fail(fmt.Errorf("invalid ancient V2 dimensions %s", path))
 	}
 	if frameCount != (count+uint64(frameBlocks)-1)/uint64(frameBlocks) {
@@ -1737,7 +1758,12 @@ func v2ManifestName(start, count uint64) string {
 	return fmt.Sprintf("%020d-%020d.json", start, start+count)
 }
 
-func publishV2Manifest(base string, manifest v2Manifest) (resultErr error) {
+func publishV2Manifest(base string, manifest v2Manifest) error {
+	_, err := publishV2ManifestWithRenamed(base, manifest)
+	return err
+}
+
+func publishV2ManifestWithRenamed(base string, manifest v2Manifest) (renamed bool, resultErr error) {
 	span := v2Work.begin(v2StageManifest)
 	defer span.end()
 	defer func() {
@@ -1745,24 +1771,63 @@ func publishV2Manifest(base string, manifest v2Manifest) (resultErr error) {
 			v2Work.add(v2ManifestFailures, 1)
 		}
 	}()
+	if _, err := v2ManifestEnd(manifest); err != nil {
+		return false, err
+	}
 	data, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
-		return err
+		return false, err
 	}
 	data = append(bytes.TrimSpace(data), '\n')
 	dir := filepath.Join(base, "manifests")
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
+		return false, err
 	}
 	// Ensure newly created V2 subdirectories (v2/<table>, v2/manifests) and
 	// the v2/ entry in ancientDir are durable before committing the manifest.
 	if err := v2ReconcileSyncDir(base); err != nil {
-		return fmt.Errorf("sync ancient V2 directory before manifest publish: %w", err)
+		return false, fmt.Errorf("sync ancient V2 directory before manifest publish: %w", err)
 	}
 	if err := v2ReconcileSyncDir(filepath.Dir(base)); err != nil {
-		return fmt.Errorf("sync ancient root directory before V2 manifest publish: %w", err)
+		return false, fmt.Errorf("sync ancient root directory before V2 manifest publish: %w", err)
 	}
-	return reset(filepath.Join(dir, v2ManifestName(manifest.Start, manifest.Count)), data)
+	return resetWithRenamed(filepath.Join(dir, v2ManifestName(manifest.Start, manifest.Count)), data)
+}
+
+// verifyV2SegmentFileIntegrity opens path using the exact reopening invariants
+// of openV2Segment (magic, version, header/table/dictionary CRCs, dimensions),
+// verifies exact manifest geometry (start, count, frameBlocks), and validates
+// every compressed frame's CRC32C checksum against on-disk bytes so same-size
+// in-place corruption cannot pass V1 reclamation.
+func verifyV2SegmentFileIntegrity(path, kind string, wantStart, wantCount uint64, wantFrameBlocks uint32) error {
+	reader, err := openV2Segment(path, kind)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	if reader.start != wantStart || reader.count != wantCount || reader.frameBlocks != wantFrameBlocks {
+		return fmt.Errorf("ancient V2 segment %s geometry (%d,%d,%d) does not match manifest (%d,%d,%d)",
+			path, reader.start, reader.count, reader.frameBlocks, wantStart, wantCount, wantFrameBlocks)
+	}
+	var buf []byte
+	for i, frame := range reader.frames {
+		if frame.compressedLen > v2MaxCompressedBytes {
+			return fmt.Errorf("ancient V2 segment %s frame %d compressed length %d exceeds limit", path, i, frame.compressedLen)
+		}
+		need := int(frame.compressedLen)
+		if cap(buf) < need {
+			buf = make([]byte, need)
+		} else {
+			buf = buf[:need]
+		}
+		if _, err := reader.file.ReadAt(buf, int64(frame.compressedStart)); err != nil {
+			return fmt.Errorf("read ancient V2 segment %s frame %d: %w", path, i, err)
+		}
+		if crc32.Checksum(buf, v2CRC) != frame.checksum {
+			return fmt.Errorf("ancient V2 checksum mismatch in %s frame %d", path, i)
+		}
+	}
+	return nil
 }
 
 func (s *v2Store) evictSegmentCache(removed map[*v2SegmentReader]struct{}) {
@@ -1806,6 +1871,9 @@ func (s *v2Store) expiredV2BoundaryLocked(targetTail uint64) (newTail uint64, co
 	}
 	newTail = s.tail
 	for _, seg := range sample {
+		if seg.count > math.MaxUint64-seg.start {
+			break
+		}
 		end := seg.start + seg.count
 		if end > targetTail {
 			break
@@ -1923,10 +1991,11 @@ func durableV2StateOnDisk(ancientDir string) (tail uint64, maxCoverage uint64, e
 		if err := json.Unmarshal(data, &manifest); err != nil {
 			return 0, 0, fmt.Errorf("decode ancient V2 manifest %s: %w", entry.Name(), err)
 		}
-		if manifest.Version != v2Version || manifest.Count == 0 || len(manifest.Tables) == 0 {
-			return 0, 0, fmt.Errorf("invalid ancient V2 manifest %s", entry.Name())
+		end, err := v2ManifestEnd(manifest)
+		if err != nil {
+			return 0, 0, fmt.Errorf("invalid ancient V2 manifest %s: %w", entry.Name(), err)
 		}
-		if end := manifest.Start + manifest.Count; end > maxCoverage {
+		if end > maxCoverage {
 			maxCoverage = end
 		}
 	}
@@ -1962,14 +2031,69 @@ func maxV2ManifestCoverageOnDisk(ancientDir string) (uint64, error) {
 		if err := json.Unmarshal(data, &manifest); err != nil {
 			return 0, fmt.Errorf("decode ancient V2 manifest %s: %w", entry.Name(), err)
 		}
-		if manifest.Version != v2Version || manifest.Count == 0 || len(manifest.Tables) == 0 {
-			return 0, fmt.Errorf("invalid ancient V2 manifest %s", entry.Name())
+		end, err := v2ManifestEnd(manifest)
+		if err != nil {
+			return 0, fmt.Errorf("invalid ancient V2 manifest %s: %w", entry.Name(), err)
 		}
-		if end := manifest.Start + manifest.Count; end > maxCoverage {
+		if end > maxCoverage {
 			maxCoverage = end
 		}
 	}
 	return maxCoverage, nil
+}
+
+// checkPendingSupersededRewriteOnDisk detects an unresolved same-bounds
+// tx_infos manifest replacement on disk where the committed manifest already
+// points to a rewritten segment file while the superseded legacy segment file
+// has not yet been removed (RewriteV2TransactionInfos only unlinks the legacy
+// file after reloading live f.v2).
+func checkPendingSupersededRewriteOnDisk(base string, manifest v2Manifest, end, installedTail uint64) error {
+	if end <= installedTail {
+		return nil
+	}
+	curName := manifest.Tables["tx_infos"]
+	if curName == "" {
+		return nil
+	}
+	legacyName := v2SegmentName(manifest.Start, manifest.Count)
+	if curName == legacyName {
+		return nil
+	}
+	legacyPath := filepath.Join(base, "tx_infos", legacyName)
+	_, err := os.Stat(legacyPath)
+	if err == nil {
+		return fmt.Errorf("ancient V2: %w superseded tx_infos segment %s still present alongside manifest %s", ErrUnresolvedV2Publication, legacyName, curName)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat superseded ancient V2 tx_infos segment %s: %w", legacyPath, err)
+	}
+	return nil
+}
+
+// CheckAncientDatadirWritableLock verifies that ancientDir holds a live
+// exclusive writer FLOCK (acquired by writable NewFreezer), rejecting unopened,
+// closed, or read-only (shared-locked) directories non-destructively.
+func CheckAncientDatadirWritableLock(ancientDir string) error {
+	cleanDir := filepath.Clean(ancientDir)
+	flockPath := filepath.Join(cleanDir, "FLOCK")
+	st, err := os.Stat(flockPath)
+	if err != nil {
+		return fmt.Errorf("ancient datadir %q lacks active writer lock: %w", cleanDir, err)
+	}
+	if st.IsDir() {
+		return fmt.Errorf("ancient datadir %q FLOCK is a directory", cleanDir)
+	}
+	probe := flock.New(flockPath)
+	defer probe.Close()
+	locked, err := probe.TryRLock()
+	if err != nil {
+		return fmt.Errorf("probe ancient datadir %q writer lock: %w", cleanDir, err)
+	}
+	if locked {
+		_ = probe.Unlock()
+		return fmt.Errorf("ancient datadir %q is not exclusively locked for writing: %w", cleanDir, errReadOnly)
+	}
+	return nil
 }
 
 // DurableV2CoverageOnDisk inspects durable V2 metadata on disk without mutating
@@ -1985,6 +2109,94 @@ func DurableV2StateOnDisk(ancientDir string) (tail, coverage uint64, err error) 
 	return durableV2StateOnDisk(ancientDir)
 }
 
+// CheckRetainedV2ExpiryOnDisk performs a single-scan, non-mutating on-disk
+// eligibility check for retained V2 tail expiry (or V1 tail truncation) behind
+// directory-capable adapters: verifies exclusive writer FLOCK, required
+// v2/tail.json, manifest range bounds, absence of unresolved superseded
+// tx_infos rewrites, complete installed coverage on disk, and tail bounds.
+// Reports diskTailAhead=true when disk tail exceeds installedTail and is
+// satisfied by candidateTail (an exact retained-tail retry).
+func CheckRetainedV2ExpiryOnDisk(ancientDir string, installedCov, installedTail, candidateTail uint64) (diskTailAhead bool, err error) {
+	if err := CheckAncientDatadirWritableLock(ancientDir); err != nil {
+		return false, err
+	}
+	durableV2CoverageScanCount.Add(1)
+	base := filepath.Join(ancientDir, "v2")
+	tailState, hasTail, err := readV2TailState(base)
+	if err != nil {
+		return false, err
+	}
+	if installedTail > 0 && !hasTail {
+		return false, fmt.Errorf("ancient V2: missing persisted tail state for installed tail %d: %w", installedTail, ErrUnresolvedV2Publication)
+	}
+	var diskTail, diskCov uint64
+	if hasTail {
+		diskTail = tailState.Tail
+		diskCov = tailState.Head
+	}
+	manifestDir := filepath.Join(base, "manifests")
+	entries, err := os.ReadDir(manifestDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("read ancient V2 manifests: %w", err)
+	}
+	var activeRanges []v2ExpiredRange
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(manifestDir, entry.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("read ancient V2 manifest %s: %w", entry.Name(), err)
+		}
+		var manifest v2Manifest
+		if err := json.Unmarshal(data, &manifest); err != nil {
+			return false, fmt.Errorf("decode ancient V2 manifest %s: %w", entry.Name(), err)
+		}
+		end, err := v2ManifestEnd(manifest)
+		if err != nil {
+			return false, fmt.Errorf("invalid ancient V2 manifest %s: %w", entry.Name(), err)
+		}
+		if err := checkPendingSupersededRewriteOnDisk(base, manifest, end, installedTail); err != nil {
+			return false, err
+		}
+		if end > installedTail {
+			activeRanges = append(activeRanges, v2ExpiredRange{start: manifest.Start, count: manifest.Count})
+		}
+		if end > diskCov {
+			diskCov = end
+		}
+	}
+	if diskCov > installedCov {
+		return false, fmt.Errorf("cannot expire V2 tail while %w exists through %d (installed %d)", ErrUnresolvedV2Publication, diskCov, installedCov)
+	}
+	if diskCov < installedCov {
+		return false, fmt.Errorf("cannot expire V2 tail while persisted V2 coverage %d is below installed %d: %w", diskCov, installedCov, ErrUnresolvedV2Publication)
+	}
+	if installedCov > installedTail {
+		sort.Slice(activeRanges, func(i, j int) bool { return activeRanges[i].start < activeRanges[j].start })
+		expectedStart := installedTail
+		for _, r := range activeRanges {
+			if r.start != expectedStart {
+				return false, fmt.Errorf("cannot expire V2 tail while persisted V2 manifests have gap at %d (want %d): %w", r.start, expectedStart, ErrUnresolvedV2Publication)
+			}
+			expectedStart = r.start + r.count
+		}
+		if expectedStart != installedCov {
+			return false, fmt.Errorf("cannot expire V2 tail while persisted V2 manifests cover %d (want installed %d): %w", expectedStart, installedCov, ErrUnresolvedV2Publication)
+		}
+	}
+	if diskTail > installedTail {
+		if installedCov == 0 || candidateTail < diskTail {
+			return false, fmt.Errorf("cannot expire V2 tail to %d below %w tail %d", candidateTail, ErrUnresolvedV2Publication, diskTail)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 // CheckDirectV2ExpiryOnDisk verifies on-disk V2 manifests and tail state do not
 // hold a conflicting unresolved publication ahead of installedCov/installedTail
 // for direct expiry [from, to). An exact pending tail-only advance
@@ -1995,23 +2207,82 @@ func CheckDirectV2ExpiryOnDisk(ancientDir string, installedCov, installedTail, f
 	return err
 }
 
-// CheckDirectV2ExpiryOnDiskState performs the same non-mutating on-disk direct
-// expiry validation as CheckDirectV2ExpiryOnDisk and also reports whether disk
-// holds a matching ahead-of-live tail retry (exact direct retry or matching
-// retained-prefix tail advance). Callers that additionally observe a live
-// HasUnresolvedV2Publication() == true when matchingRetryAhead == false can
-// therefore fail closed on same-bounds manifest replacement conflicts.
+// CheckDirectV2ExpiryOnDiskState performs a single-scan, non-mutating on-disk
+// direct expiry validation: verifies exclusive writer FLOCK, manifest range
+// bounds, absence of unresolved superseded tx_infos rewrites, complete
+// installed coverage on disk, and tail state compatibility. Reports whether
+// disk holds a matching ahead-of-live tail retry.
 func CheckDirectV2ExpiryOnDiskState(ancientDir string, installedCov, installedTail, from, to uint64) (matchingRetryAhead bool, err error) {
-	maxManifestCov, err := maxV2ManifestCoverageOnDisk(ancientDir)
-	if err != nil {
+	if err := CheckAncientDatadirWritableLock(ancientDir); err != nil {
 		return false, err
+	}
+	durableV2CoverageScanCount.Add(1)
+	base := filepath.Join(ancientDir, "v2")
+	manifestDir := filepath.Join(base, "manifests")
+	entries, err := os.ReadDir(manifestDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("read ancient V2 manifests: %w", err)
+	}
+	var maxManifestCov uint64
+	var activeRanges []v2ExpiredRange
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(manifestDir, entry.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("read ancient V2 manifest %s: %w", entry.Name(), err)
+		}
+		var manifest v2Manifest
+		if err := json.Unmarshal(data, &manifest); err != nil {
+			return false, fmt.Errorf("decode ancient V2 manifest %s: %w", entry.Name(), err)
+		}
+		end, err := v2ManifestEnd(manifest)
+		if err != nil {
+			return false, fmt.Errorf("invalid ancient V2 manifest %s: %w", entry.Name(), err)
+		}
+		if err := checkPendingSupersededRewriteOnDisk(base, manifest, end, installedTail); err != nil {
+			return false, err
+		}
+		if end > installedTail {
+			activeRanges = append(activeRanges, v2ExpiredRange{start: manifest.Start, count: manifest.Count})
+		}
+		if end > maxManifestCov {
+			maxManifestCov = end
+		}
 	}
 	if maxManifestCov > installedCov {
 		return false, fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w exists through %d (installed %d)", from, to, ErrUnresolvedV2Publication, maxManifestCov, installedCov)
 	}
-	tailState, hasTail, err := readV2TailState(filepath.Join(ancientDir, "v2"))
+	if installedCov > installedTail {
+		sort.Slice(activeRanges, func(i, j int) bool { return activeRanges[i].start < activeRanges[j].start })
+		expectedStart := installedTail
+		for _, r := range activeRanges {
+			if r.start != expectedStart {
+				return false, fmt.Errorf("ancient V2: persisted V2 manifests have gap at %d (want %d): %w", r.start, expectedStart, ErrUnresolvedV2Publication)
+			}
+			expectedStart = r.start + r.count
+		}
+		if expectedStart != installedCov {
+			return false, fmt.Errorf("ancient V2: persisted V2 manifests cover %d (want installed %d): %w", expectedStart, installedCov, ErrUnresolvedV2Publication)
+		}
+	}
+	tailState, hasTail, err := readV2TailState(base)
 	if err != nil {
 		return false, err
+	}
+	if installedTail > 0 && !hasTail {
+		return false, fmt.Errorf("ancient V2: missing persisted tail state for installed tail %d: %w", installedTail, ErrUnresolvedV2Publication)
+	}
+	diskCov := maxManifestCov
+	if hasTail && tailState.Head > diskCov {
+		diskCov = tailState.Head
+	}
+	if diskCov < installedCov {
+		return false, fmt.Errorf("ancient V2: persisted V2 coverage %d is below installed %d: %w", diskCov, installedCov, ErrUnresolvedV2Publication)
 	}
 	if hasTail {
 		exactRetry := from == installedCov && tailState.Tail == to && tailState.Head == to
@@ -2058,8 +2329,8 @@ func durableV2ManifestSegmentPaths(base string) (map[string]struct{}, error) {
 		if err := json.Unmarshal(data, &manifest); err != nil {
 			return nil, fmt.Errorf("decode ancient V2 manifest %s: %w", entry.Name(), err)
 		}
-		if manifest.Version != v2Version || manifest.Count == 0 || len(manifest.Tables) == 0 {
-			return nil, fmt.Errorf("invalid ancient V2 manifest %s", entry.Name())
+		if _, err := v2ManifestEnd(manifest); err != nil {
+			return nil, fmt.Errorf("invalid ancient V2 manifest %s: %w", entry.Name(), err)
 		}
 		for kind, name := range manifest.Tables {
 			referenced[filepath.Clean(filepath.Join(base, kind, name))] = struct{}{}
@@ -2109,16 +2380,20 @@ func cleanupExpiredV2FilesWithPending(base string, tail uint64, pendingDirs map[
 		}
 	}
 
-	// Phase 1: discover expired manifests, sync v2 base (tail.json durability),
-	// unlink expired segment files, and sync EVERY touched segment directory
-	// BEFORE unlinking any expired manifest. That way a crash before segment
-	// deletions are durable leaves the manifest on disk for restart discovery.
+	// Phase 0: read and validate EVERY manifest with checked range-end
+	// arithmetic BEFORE unlinking any expired segment or manifest so a corrupt
+	// or overflowing manifest count can never cause an active retained segment
+	// to be misclassified as expired and deleted.
+	type expiredManifestRecord struct {
+		path     string
+		manifest v2Manifest
+	}
+	var toExpire []expiredManifestRecord
 	if tail > 0 {
 		entries, err := os.ReadDir(manifestDir)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return 0, fmt.Errorf("read ancient V2 manifests for cleanup: %w", err)
 		}
-		tailDirSynced := false
 		for _, entry := range entries {
 			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 				continue
@@ -2133,19 +2408,31 @@ func cleanupExpiredV2FilesWithPending(base string, tail uint64, pendingDirs map[
 			}
 			var manifest v2Manifest
 			if err := json.Unmarshal(data, &manifest); err != nil {
+				return 0, fmt.Errorf("decode ancient V2 manifest %s during expired cleanup: %w", entry.Name(), err)
+			}
+			end, err := v2ManifestEnd(manifest)
+			if err != nil {
+				return 0, fmt.Errorf("validate ancient V2 manifest %s during expired cleanup: %w", entry.Name(), err)
+			}
+			if end > tail {
 				continue
 			}
-			if manifest.Version != v2Version || manifest.Count == 0 || manifest.Start+manifest.Count > tail {
-				continue
-			}
-			if !tailDirSynced {
-				// Ensure v2/tail.json's parent directory is durably synced before
-				// unlinking any expired segment or manifest it superseded.
-				if err := v2ReconcileSyncDir(base); err != nil {
-					return 0, fmt.Errorf("sync ancient V2 directory before expired cleanup: %w", err)
-				}
-				tailDirSynced = true
-			}
+			toExpire = append(toExpire, expiredManifestRecord{path: manifestPath, manifest: manifest})
+		}
+	}
+
+	// Phase 1: sync v2 base (tail.json durability), unlink expired segment
+	// files, and sync EVERY touched segment directory BEFORE unlinking any
+	// expired manifest. That way a crash before segment deletions are durable
+	// leaves the manifest on disk for restart discovery.
+	if len(toExpire) > 0 {
+		// Ensure v2/tail.json's parent directory is durably synced before
+		// unlinking any expired segment or manifest it superseded.
+		if err := v2ReconcileSyncDir(base); err != nil {
+			return 0, fmt.Errorf("sync ancient V2 directory before expired cleanup: %w", err)
+		}
+		for _, item := range toExpire {
+			manifest := item.manifest
 			for kind, name := range manifest.Tables {
 				if filepath.Base(name) != name {
 					continue
@@ -2175,7 +2462,7 @@ func cleanupExpiredV2FilesWithPending(base string, tail uint64, pendingDirs map[
 				}
 				recordSegDir(segDir)
 			}
-			expiredManifestPaths = append(expiredManifestPaths, manifestPath)
+			expiredManifestPaths = append(expiredManifestPaths, item.path)
 		}
 	}
 	segDirs := make([]string, 0, len(touchedSegDirs))
