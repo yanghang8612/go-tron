@@ -1418,6 +1418,94 @@ func (t *freezerTable) ensureTailDirSynced() error {
 	return nil
 }
 
+// prepareForAppend enforces any pending post-compaction directory sync and
+// settles a stale flushOffset pointing beyond the compacted index size before
+// ModifyAncients mutates any table.
+func (t *freezerTable) prepareForAppend() error {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+
+	if t.readonly {
+		return errReadOnly
+	}
+	if t.index == nil || t.head == nil || t.metadata == nil || t.metadata.file == nil {
+		return errClosed
+	}
+	items := t.items.Load()
+	offset := t.itemOffset.Load()
+	expectedIndexSize := int64(indexEntrySize)
+	if items > offset {
+		expectedIndexSize = int64((items - offset + 1) * indexEntrySize)
+	}
+	if !t.tailDirSyncPending && t.metadata.flushOffset <= expectedIndexSize {
+		return nil
+	}
+	if err := t.ensureTailDirSynced(); err != nil {
+		return err
+	}
+	return t.doSync()
+}
+
+// restoreWritePositions rolls back any uncommitted physical writes to t.head
+// or t.index (and rewinds t.headId if a shard rollover occurred without
+// committing new items) so subsequent appends resume at the exact committed
+// boundary for t.items.
+func (t *freezerTable) restoreWritePositions() error {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+
+	if t.readonly {
+		return errReadOnly
+	}
+	if t.index == nil || t.head == nil || t.metadata == nil || t.metadata.file == nil {
+		return errClosed
+	}
+	if err := t.ensureTailDirSynced(); err != nil {
+		return err
+	}
+	items := t.items.Load()
+	offset := t.itemOffset.Load()
+	if items < offset {
+		return fmt.Errorf("freezer table %s items %d below physical offset %d", t.name, items, offset)
+	}
+	length := items - offset
+	expectedIndexSize := int64((length + 1) * indexEntrySize)
+	if err := truncateFreezerFile(t.index, expectedIndexSize); err != nil {
+		return err
+	}
+	var expected indexEntry
+	if length == 0 {
+		expected = indexEntry{filenum: t.tailId, offset: 0}
+	} else {
+		var buf [indexEntrySize]byte
+		if _, err := t.index.ReadAt(buf[:], int64(length*indexEntrySize)); err != nil {
+			return err
+		}
+		expected.unmarshalBinary(buf[:])
+	}
+	targetHeadBytes := int64(expected.offset)
+	if expected.filenum != t.headId {
+		t.releaseFile(expected.filenum)
+		newHead, err := t.openFile(expected.filenum, openFreezerFileForAppend)
+		if err != nil {
+			return err
+		}
+		t.releaseFilesAfter(expected.filenum, true)
+		t.head = newHead
+		t.headId = expected.filenum
+	} else if length == 0 {
+		// Preserve any un-reset pre-prune bytes on an untouched empty shard;
+		// for a reset empty shard t.headBytes is already 0 so partial writes
+		// are truncated back to 0.
+		targetHeadBytes = t.headBytes
+	}
+	if err := truncateFreezerFile(t.head, targetHeadBytes); err != nil {
+		return err
+	}
+	t.headBytes = targetHeadBytes
+	return nil
+}
+
 // resetEmptyHeadForAppend enforces any pending post-compaction directory sync
 // and resets an empty compacted table's head shard to offset 0 before the next
 // append so no dead pre-prune shard is stranded on rollover.

@@ -3,6 +3,7 @@ package freezer
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1129,6 +1130,153 @@ func TestIdleTxIndexHeavyMaintenanceUsesShortCooldownWhenHealthyAndDefaultWhenPr
 		lease.Close()
 		if rem := gate.CooldownRemaining(); rem <= transactionIndexRecovery {
 			t.Fatalf("error-path idle tx-index gate cooldown = %s, want default ~15s", rem)
+		}
+	})
+}
+
+type auditDivergedOrSyncFailStore struct {
+	FreezerStore
+	countOverride map[string]uint64
+	failSync      error
+	syncCalls     atomic.Int32
+}
+
+func (s *auditDivergedOrSyncFailStore) AncientCount(kind string) (uint64, error) {
+	if s.countOverride != nil {
+		if v, ok := s.countOverride[kind]; ok {
+			return v, nil
+		}
+	}
+	return s.FreezerStore.AncientCount(kind)
+}
+
+func (s *auditDivergedOrSyncFailStore) Sync() error {
+	s.syncCalls.Add(1)
+	if s.failSync != nil {
+		return s.failSync
+	}
+	return s.FreezerStore.Sync()
+}
+
+func TestRunnerOnePassRefusesDivergedTableCountsAndSyncsBeforeCrashLeftoverDelete(t *testing.T) {
+	seedHotChain := func(t *testing.T, count uint64) *fakeChain {
+		t.Helper()
+		chain := newFakeChain()
+		t.Cleanup(func() { _ = chain.db.Close() })
+		for n := uint64(0); n < count; n++ {
+			blk := coretypes.NewBlockFromPB(&corepb.Block{
+				BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{
+					Number:    int64(n),
+					Timestamp: int64(n) * 3000,
+				}},
+			})
+			body, err := blk.Marshal()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ret, err := proto.Marshal(&corepb.TransactionRet{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			chain.blockRaw[n] = body
+			chain.txInfosRaw[n] = ret
+			chain.stateRootRaw[n] = stateRootBytes(n)
+			chain.blockHashByNo[n] = blk.Hash()
+			if err := rawdb.WriteBlock(chain.db, blk); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeTxInfosKV(chain.db, n, ret); err != nil {
+				t.Fatal(err)
+			}
+		}
+		chain.setSolidified(int64(count - 1))
+		return chain
+	}
+
+	t.Run("divergedTableCountsRefused", func(t *testing.T) {
+		chain := seedHotChain(t, 5)
+		fz := newFreezer(t)
+		store := &auditDivergedOrSyncFailStore{
+			FreezerStore: wrapFreezer(fz),
+			countOverride: map[string]uint64{
+				rawdbAncientBlocks:     4,
+				rawdbAncientTxInfos:    3,
+				rawdbAncientStateRoots: 4,
+			},
+		}
+		r := New(chain, store, Config{Enabled: true})
+		if _, err := r.OnePass(); err == nil || !strings.Contains(err.Error(), "diverged ancient table counts") {
+			t.Fatalf("OnePass() with diverged table counts err=%v, want diverged ancient table counts", err)
+		}
+		// Hot blocks must remain completely untouched.
+		for n := uint64(0); n < 5; n++ {
+			hasBlock, hasTxInfo, err := rawdb.HasHotFrozenBlockRows(chain.DB(), n)
+			if err != nil || !hasBlock || !hasTxInfo {
+				t.Fatalf("hot rows for block %d deleted despite diverged counts: block=%v txInfo=%v err=%v", n, hasBlock, hasTxInfo, err)
+			}
+		}
+	})
+
+	t.Run("crashLeftoverSyncsBeforeDeletingHotRows", func(t *testing.T) {
+		chain := seedHotChain(t, 4)
+		fz := newFreezer(t)
+		// Write blocks [0,4) into ancient WITHOUT calling Sync() or deleting hot
+		// rows, simulating a prior pass whose Phase-2 Sync() failed.
+		if _, err := fz.ModifyAncients(func(op rawdb.AncientWriteOp) error {
+			for n := uint64(0); n < 4; n++ {
+				if err := op.AppendRaw(rawdbAncientBlocks, n, chain.blockRaw[n]); err != nil {
+					return err
+				}
+				if err := op.AppendRaw(rawdbAncientTxInfos, n, chain.txInfosRaw[n]); err != nil {
+					return err
+				}
+				if err := op.AppendRaw(rawdbAncientStateRoots, n, chain.stateRootRaw[n]); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("seed unsynced ancient rows: %v", err)
+		}
+
+		syncFail := errors.New("injected leftover reconciliation sync failure")
+		store := &auditDivergedOrSyncFailStore{
+			FreezerStore: wrapFreezer(fz),
+			failSync:     syncFail,
+		}
+		r := New(chain, store, Config{Enabled: true})
+
+		// While Sync() fails, OnePass() MUST NOT delete hot rows [0,3].
+		if _, err := r.OnePass(); !errors.Is(err, syncFail) {
+			t.Fatalf("OnePass() with failing leftover Sync err=%v, want %v", err, syncFail)
+		}
+		if store.syncCalls.Load() != 1 {
+			t.Fatalf("syncCalls=%d, want 1", store.syncCalls.Load())
+		}
+		for n := uint64(0); n < 4; n++ {
+			hasBlock, hasTxInfo, err := rawdb.HasHotFrozenBlockRows(chain.DB(), n)
+			if err != nil || !hasBlock || !hasTxInfo {
+				t.Fatalf("hot rows for block %d deleted despite failing leftover Sync(): block=%v txInfo=%v err=%v", n, hasBlock, hasTxInfo, err)
+			}
+		}
+
+		// Clear Sync() failure: OnePass() syncs ancient first, then sweeps hot
+		// rows [0,3] and advances StageChainFreezer to 3.
+		store.failSync = nil
+		if _, err := r.OnePass(); err != nil {
+			t.Fatalf("OnePass() after Sync cleared: %v", err)
+		}
+		if store.syncCalls.Load() < 2 {
+			t.Fatalf("syncCalls=%d after clean sweep, want >= 2", store.syncCalls.Load())
+		}
+		for n := uint64(0); n < 4; n++ {
+			hasBlock, hasTxInfo, err := rawdb.HasHotFrozenBlockRows(chain.DB(), n)
+			if err != nil || hasBlock || hasTxInfo {
+				t.Fatalf("hot rows for block %d remained after clean leftover sweep: block=%v txInfo=%v err=%v", n, hasBlock, hasTxInfo, err)
+			}
+		}
+		if stage, ok, err := rawdb.ReadStageProgress(chain.DB(), rawdb.StageChainFreezer); err != nil || !ok || stage != 3 {
+			t.Fatalf("StageChainFreezer=%d/%t/%v, want 3/true/nil", stage, ok, err)
 		}
 	})
 }

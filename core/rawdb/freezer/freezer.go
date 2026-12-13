@@ -128,12 +128,29 @@ type Freezer struct {
 	instanceLock          *flock.Flock // File-system lock to prevent double opens
 	closeOnce             sync.Once
 	closed                atomic.Bool
+	recoveryErr           atomic.Pointer[error]
 
-	// Test-only hooks invoked immediately before Close acquires v2BuildMu and
-	// TruncateTail acquires tailMutation so tests can deterministically verify
-	// lock-entry overlap.
+	// Test-only hooks invoked immediately before Close acquires v2BuildMu,
+	// TruncateTail acquires tailMutation, and Sync iterates tables under
+	// writeLock so tests can deterministically verify lock-entry overlap.
 	testBeforeCloseLock        func()
 	testBeforeTruncateTailLock func()
+	testBeforeSyncTables       func()
+}
+
+func (f *Freezer) recordRecoveryErr(err error) {
+	if err == nil {
+		return
+	}
+	wrapped := fmt.Errorf("freezer requires reopen after rollback/truncation failure: %w", err)
+	f.recoveryErr.CompareAndSwap(nil, &wrapped)
+}
+
+func (f *Freezer) checkRecoveryErr() error {
+	if errPtr := f.recoveryErr.Load(); errPtr != nil {
+		return *errPtr
+	}
+	return nil
 }
 
 func (f *Freezer) recordDurableV2Coverage(end uint64) {
@@ -395,6 +412,33 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 		return nil, fmt.Errorf("transaction index coverage %d exceeds ancient V2 coverage %d", coverage, freezer.V2Coverage())
 	}
 	if !readonly {
+		if freezer.v2 != nil && (freezer.v2.coverage > 0 || freezer.v2.tail > 0) {
+			tableNames := make([]string, 0, len(freezer.tables))
+			for name := range freezer.tables {
+				tableNames = append(tableNames, name)
+			}
+			sort.Strings(tableNames)
+			if err := syncPublishedV2Dirs(datadir, tableNames, freezer.v2, nil); err != nil {
+				freezer.txIndex.Close()
+				freezer.v2.Close()
+				for _, table := range freezer.tables {
+					table.Close()
+				}
+				lock.Unlock()
+				return nil, err
+			}
+		}
+		if freezer.txIndex != nil && (freezer.txIndex.Coverage() > 0 || freezer.txIndex.Tail() > 0) {
+			if err := syncPublishedTransactionIndexDirs(datadir, freezer.txIndex); err != nil {
+				freezer.txIndex.Close()
+				freezer.v2.Close()
+				for _, table := range freezer.tables {
+					table.Close()
+				}
+				lock.Unlock()
+				return nil, err
+			}
+		}
 		if freezer.v2 != nil && freezer.v2.tail > 0 {
 			if removed, cleanupErr := cleanupExpiredV2Files(freezer.v2.base, freezer.v2.tail); cleanupErr != nil {
 				freezerLog.Warn("Expired ancient V2 cleanup failed", "db", datadir, "err", cleanupErr)
@@ -534,6 +578,9 @@ func (f *Freezer) PublishTransactionIndexRun(result TransactionIndexBuildResult)
 	if f.closed.Load() {
 		return errClosed
 	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return err
+	}
 	if f.readonly {
 		return errReadOnly
 	}
@@ -672,6 +719,9 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 	defer f.v2Migrate.Unlock()
 	if f.closed.Load() {
 		return stats, errClosed
+	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return stats, err
 	}
 	if f.readonly {
 		return stats, errReadOnly
@@ -813,6 +863,9 @@ func (f *Freezer) AncientNoCopy(kind string, number uint64) ([]byte, error) {
 }
 
 func (f *Freezer) ancientRead(kind string, number uint64, noCopy bool) ([]byte, error) {
+	if err := f.checkRecoveryErr(); err != nil {
+		return nil, err
+	}
 	table := f.tables[kind]
 	if table == nil {
 		return nil, errUnknownTable
@@ -868,6 +921,9 @@ func (f *Freezer) ancientRead(kind string, number uint64, noCopy bool) ([]byte, 
 //     but will otherwise return as many items as fit into maxByteSize.
 //   - if maxBytes is not specified, 'count' items will be returned if they are present.
 func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]byte, error) {
+	if err := f.checkRecoveryErr(); err != nil {
+		return nil, err
+	}
 	table := f.tables[kind]
 	if table == nil {
 		return nil, errUnknownTable
@@ -987,6 +1043,9 @@ func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]
 
 // Ancients returns the length of the frozen items.
 func (f *Freezer) Ancients() (uint64, error) {
+	if err := f.checkRecoveryErr(); err != nil {
+		return 0, err
+	}
 	return f.head.Load(), nil
 }
 
@@ -1000,6 +1059,9 @@ func (f *Freezer) Ancients() (uint64, error) {
 // the global value would then disagree with what `Retrieve(kind, ...)`
 // actually serves. Reading the per-table atomic closes that window.
 func (f *Freezer) AncientCount(kind string) (uint64, error) {
+	if err := f.checkRecoveryErr(); err != nil {
+		return 0, err
+	}
 	table, ok := f.tables[kind]
 	if !ok {
 		return 0, errUnknownTable
@@ -1017,6 +1079,9 @@ func (f *Freezer) AncientCount(kind string) (uint64, error) {
 // behind the public surface so callers don't have to compose
 // `Ancients()` + `Tail()` themselves.
 func (f *Freezer) HasAncient(kind string, number uint64) (bool, error) {
+	if err := f.checkRecoveryErr(); err != nil {
+		return false, err
+	}
 	table := f.tables[kind]
 	if table == nil {
 		return false, errUnknownTable
@@ -1277,9 +1342,23 @@ func (f *Freezer) ModifyAncients(fn func(AncientWriteOp) error) (writeSize int64
 	}
 	f.writeLock.Lock()
 	defer f.writeLock.Unlock()
+	if f.closed.Load() {
+		return 0, errClosed
+	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return 0, err
+	}
 	for _, table := range f.tables {
 		if f.head.Load() > table.items.Load() {
 			return 0, errors.New("ancient freezer is in direct V2 mode; V1 append is disabled")
+		}
+	}
+	// Preflight all tables before mutating any table so a pending post-compaction
+	// directory sync or stale flushOffset is settled first and cannot fail
+	// mid-batch or diverge sibling tables.
+	for _, table := range f.tables {
+		if err := table.prepareForAppend(); err != nil {
+			return 0, err
 		}
 	}
 
@@ -1289,9 +1368,15 @@ func (f *Freezer) ModifyAncients(fn func(AncientWriteOp) error) (writeSize int64
 		if err != nil {
 			// The write operation has failed. Go back to the previous item position.
 			for name, table := range f.tables {
-				err := table.truncateHead(prevItem)
-				if err != nil {
-					freezerLog.Error("Freezer table rollback failed", "table", name, "index", prevItem, "err", err)
+				var rbErr error
+				if table.items.Load() > prevItem {
+					rbErr = table.truncateHead(prevItem)
+				} else {
+					rbErr = table.restoreWritePositions()
+				}
+				if rbErr != nil {
+					f.recordRecoveryErr(rbErr)
+					freezerLog.Error("Freezer table rollback failed", "table", name, "index", prevItem, "err", rbErr)
 				}
 			}
 		}
@@ -1323,6 +1408,9 @@ func (f *Freezer) TruncateHead(items uint64) (uint64, error) {
 	defer f.v2Migrate.Unlock()
 	if f.closed.Load() {
 		return 0, errClosed
+	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return 0, err
 	}
 	f.writeLock.Lock()
 	defer f.writeLock.Unlock()
@@ -1360,6 +1448,7 @@ func (f *Freezer) TruncateHead(items uint64) (uint64, error) {
 	f.mutationGeneration.Add(1)
 	for _, table := range f.tables {
 		if err := table.truncateHead(items); err != nil {
+			f.recordRecoveryErr(err)
 			return 0, err
 		}
 	}
@@ -1392,6 +1481,9 @@ func (f *Freezer) truncateTailLocked(items uint64) (uint64, error) {
 	defer f.writeLock.Unlock()
 	if f.closed.Load() {
 		return 0, errClosed
+	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return 0, err
 	}
 
 	head := f.head.Load()
@@ -1427,6 +1519,12 @@ func (f *Freezer) PruneTailFiles() (uint64, error) {
 	}
 	f.writeLock.Lock()
 	defer f.writeLock.Unlock()
+	if f.closed.Load() {
+		return 0, errClosed
+	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return 0, err
+	}
 
 	for kind, table := range f.tables {
 		if !table.config.prunable {
@@ -1471,6 +1569,9 @@ func (f *Freezer) ExpireV2Tail(targetTail uint64) (uint64, uint64, int, error) {
 	if f.closed.Load() {
 		return 0, 0, 0, errClosed
 	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return 0, 0, 0, err
+	}
 	f.writeLock.Lock()
 	defer f.writeLock.Unlock()
 	return f.expireV2TailLocked(targetTail)
@@ -1493,7 +1594,9 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 
 	if count == 0 || candidateTail <= oldTail {
 		if oldTail > 0 {
-			_, _ = cleanupExpiredV2Files(store.base, oldTail)
+			if _, err := cleanupExpiredV2Files(store.base, oldTail); err != nil {
+				return oldTail, oldTail, 0, err
+			}
 			if f.TransactionIndexTail() < oldTail || f.txIndexCleanupPending.Load() {
 				if _, err := f.expireTransactionIndexTailLocked(oldTail); err != nil {
 					return oldTail, oldTail, 0, err
@@ -1539,6 +1642,9 @@ func (f *Freezer) AdvanceExpiredV2Range(from, to uint64) error {
 	defer f.v2Migrate.Unlock()
 	if f.closed.Load() {
 		return errClosed
+	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return err
 	}
 	f.writeLock.Lock()
 	defer f.writeLock.Unlock()
@@ -1595,6 +1701,9 @@ func (f *Freezer) ExpireTransactionIndexTail(targetTail uint64) (uint64, error) 
 	defer f.v2Migrate.Unlock()
 	if f.closed.Load() {
 		return 0, errClosed
+	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return 0, err
 	}
 	if f.readonly {
 		return 0, errReadOnly
@@ -1653,6 +1762,12 @@ func (f *Freezer) Sync() error {
 	defer f.writeLock.Unlock()
 	if f.closed.Load() {
 		return errClosed
+	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return err
+	}
+	if hook := f.testBeforeSyncTables; hook != nil {
+		hook()
 	}
 
 	var errs []error

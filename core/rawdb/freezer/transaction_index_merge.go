@@ -418,25 +418,59 @@ func buildOrRecoverMergedTransactionIndexContext(ctx context.Context, path strin
 		ctx = context.Background()
 	}
 	prefixBits := mergedTransactionIndexPrefixBits(left, right)
+	expectedRows := left.Rows() + right.Rows()
+	needReplace := false
 	if run, err := OpenTransactionIndexRun(path); err == nil {
-		defer run.Close()
-		if run.StartBlock() != left.StartBlock() || run.EndBlock() != right.EndBlock() ||
-			run.PrefixBits() != prefixBits || run.Rows() != left.Rows()+right.Rows() {
-			return TransactionIndexBuildResult{}, fmt.Errorf("transaction index merge: existing run %q has incompatible metadata", path)
+		canRecover := run.StartBlock() == left.StartBlock() &&
+			run.EndBlock() == right.EndBlock() &&
+			run.PrefixBits() == prefixBits &&
+			run.Rows() == expectedRows
+		if canRecover {
+			if err := run.VerifyContext(ctx); err != nil {
+				_ = run.Close()
+				if ctx.Err() != nil {
+					return TransactionIndexBuildResult{}, ctx.Err()
+				}
+				canRecover = false
+			}
 		}
-		if err := run.VerifyContext(ctx); err != nil {
-			return TransactionIndexBuildResult{}, fmt.Errorf("transaction index merge: verify existing run: %w", err)
+		if canRecover {
+			matchErr := verifyRecoveredTransactionIndexRunMatchesIterator(ctx, run, expectedRows, mergeTransactionIndexIterator(left, right), nil)
+			if matchErr == nil {
+				syncErr := v2ReconcileSyncDir(filepath.Dir(path))
+				res := TransactionIndexBuildResult{
+					Path:       path,
+					Rows:       run.Rows(),
+					StartBlock: run.StartBlock(),
+					EndBlock:   run.EndBlock(),
+					PrefixBits: run.PrefixBits(),
+					FileBytes:  run.Size(),
+				}
+				_ = run.Close()
+				if syncErr != nil {
+					return TransactionIndexBuildResult{}, fmt.Errorf("transaction index merge: sync recovered runs directory: %w", syncErr)
+				}
+				return res, nil
+			}
+			_ = run.Close()
+			if !errors.Is(matchErr, errRecoveredTransactionIndexMismatch) {
+				return TransactionIndexBuildResult{}, matchErr
+			}
+			needReplace = true
+		} else {
+			_ = run.Close()
+			needReplace = true
 		}
-		return TransactionIndexBuildResult{
-			Path:       path,
-			Rows:       run.Rows(),
-			StartBlock: run.StartBlock(),
-			EndBlock:   run.EndBlock(),
-			PrefixBits: run.PrefixBits(),
-			FileBytes:  run.Size(),
-		}, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return TransactionIndexBuildResult{}, err
+		if ctx.Err() != nil {
+			return TransactionIndexBuildResult{}, ctx.Err()
+		}
+		needReplace = true
+	}
+	if needReplace {
+		if err := removeUnpublishedTransactionIndexRun(path); err != nil {
+			return TransactionIndexBuildResult{}, err
+		}
 	}
 	return BuildTransactionIndexRun(path, TransactionIndexBuildOptions{
 		Context:    ctx,

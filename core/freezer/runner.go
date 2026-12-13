@@ -2139,6 +2139,17 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 	if err != nil {
 		return 0, err
 	}
+	txInfosCount, err := r.freezer.AncientCount(rawdbAncientTxInfos)
+	if err != nil {
+		return 0, err
+	}
+	stateRootsCount, err := r.freezer.AncientCount(rawdbAncientStateRoots)
+	if err != nil {
+		return 0, err
+	}
+	if txInfosCount != freezeFromN || stateRootsCount != freezeFromN {
+		return 0, fmt.Errorf("freezer: diverged ancient table counts bodies=%d tx_infos=%d state_roots=%d", freezeFromN, txInfosCount, stateRootsCount)
+	}
 	if hasFinishStage && freezeFromN > 0 && freezeFromN-1 > finishStage {
 		return 0, fmt.Errorf("freezer: ancient head %d exceeds verified finish stage %d", freezeFromN-1, finishStage)
 	}
@@ -2166,6 +2177,9 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 				return 0, err
 			}
 			if leftoverBlock || leftoverTxInfos {
+				if err := r.freezer.Sync(); err != nil {
+					return 0, err
+				}
 				if err := rawdb.DeleteFrozenBlockRange(r.chain.DB(), leftoverLo, leftoverHi); err != nil {
 					return 0, err
 				}

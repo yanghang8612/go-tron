@@ -14,10 +14,15 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"time"
 
 	"github.com/golang/snappy"
 )
+
+var freezerBatchIndexWrite = func(f *os.File, b []byte) (int, error) {
+	return f.Write(b)
+}
 
 // ErrUnknownTable is returned if the user attempts to read from or write to
 // a table that is not tracked by the freezer. Exported so the parent rawdb
@@ -186,18 +191,30 @@ func (batch *freezerTableBatch) maybeCommit() error {
 // file isn't fsync'd after the file write, the recent write can be lost
 // after the power failure.
 func (batch *freezerTableBatch) commit() error {
-	_, err := batch.t.head.Write(batch.dataBuffer)
-	if err != nil {
-		return err
+	if len(batch.dataBuffer) == 0 && len(batch.indexBuffer) == 0 {
+		return nil
 	}
 	dataSize := int64(len(batch.dataBuffer))
-	batch.dataBuffer = batch.dataBuffer[:0]
-
-	_, err = batch.t.index.Write(batch.indexBuffer)
+	_, err := batch.t.head.Write(batch.dataBuffer)
 	if err != nil {
+		batch.dataBuffer = batch.dataBuffer[:0]
+		batch.indexBuffer = batch.indexBuffer[:0]
+		if restoreErr := batch.t.restoreWritePositions(); restoreErr != nil {
+			return errors.Join(err, restoreErr)
+		}
 		return err
 	}
+	batch.dataBuffer = batch.dataBuffer[:0]
+
 	indexSize := int64(len(batch.indexBuffer))
+	_, err = freezerBatchIndexWrite(batch.t.index, batch.indexBuffer)
+	if err != nil {
+		batch.indexBuffer = batch.indexBuffer[:0]
+		if restoreErr := batch.t.restoreWritePositions(); restoreErr != nil {
+			return errors.Join(err, restoreErr)
+		}
+		return err
+	}
 	batch.indexBuffer = batch.indexBuffer[:0]
 
 	// Update headBytes of table.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -69,6 +70,9 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 	if f.closed.Load() {
 		return result, errClosed
 	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return result, err
+	}
 	if f.readonly {
 		return result, errReadOnly
 	}
@@ -94,7 +98,20 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 			return result, fmt.Errorf("ancient V2 manifest at %d has no tx_infos table", manifest.Start)
 		}
 		if manifest.TxInfoIDsCompacted {
-			removeSupersededTxInfoSegment(base, manifest, oldName)
+			needsReload := !f.v2SegmentMatchesFile("tx_infos", manifest.Start, oldName)
+			if needsReload {
+				if err := syncRewrittenTxInfoDirs(base); err != nil {
+					return result, err
+				}
+				newStore, err := openV2Store(f.datadir)
+				if err != nil {
+					return result, fmt.Errorf("reload rewritten ancient V2 segment %d: %w", manifest.Start, err)
+				}
+				f.replaceV2Store(newStore)
+			}
+			if err := removeSupersededTxInfoSegment(base, manifest, oldName); err != nil {
+				return result, err
+			}
 			continue
 		}
 		if options.MaxSegments > 0 && result.Segments >= options.MaxSegments {
@@ -250,7 +267,9 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 		}
 		f.replaceV2Store(newStore)
 		if oldName != newName {
-			_ = os.Remove(filepath.Join(base, "tx_infos", oldName))
+			if err := removeSupersededTxInfoFile(base, oldName, newName); err != nil {
+				return result, err
+			}
 		}
 		result.Segments++
 		result.RewrittenSegments++
@@ -305,9 +324,54 @@ func readV2Manifests(base string) ([]v2Manifest, error) {
 	return manifests, nil
 }
 
-func removeSupersededTxInfoSegment(base string, manifest v2Manifest, current string) {
-	legacy := v2SegmentName(manifest.Start, manifest.Count)
-	if legacy != current {
-		_ = os.Remove(filepath.Join(base, "tx_infos", legacy))
+func (f *Freezer) v2SegmentMatchesFile(kind string, start uint64, wantFile string) bool {
+	f.v2Mu.RLock()
+	defer f.v2Mu.RUnlock()
+	if f.v2 == nil {
+		return false
 	}
+	seg, ok := f.v2.find(kind, start)
+	return ok && filepath.Base(seg.path) == wantFile
+}
+
+func syncRewrittenTxInfoDirs(base string) error {
+	txInfosDir := filepath.Join(base, "tx_infos")
+	if err := v2ReconcileSyncDir(txInfosDir); err != nil {
+		return fmt.Errorf("sync ancient V2 tx_infos directory: %w", err)
+	}
+	manifestsDir := filepath.Join(base, "manifests")
+	if err := v2ReconcileSyncDir(manifestsDir); err != nil {
+		return fmt.Errorf("sync ancient V2 manifests directory: %w", err)
+	}
+	return nil
+}
+
+func removeSupersededTxInfoSegment(base string, manifest v2Manifest, current string) error {
+	legacy := v2SegmentName(manifest.Start, manifest.Count)
+	return removeSupersededTxInfoFile(base, legacy, current)
+}
+
+func removeSupersededTxInfoFile(base, legacy, current string) error {
+	if legacy == "" || legacy == current {
+		return nil
+	}
+	txInfosDir := filepath.Join(base, "tx_infos")
+	legacyPath := filepath.Join(txInfosDir, legacy)
+	if _, err := os.Stat(legacyPath); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("stat superseded ancient V2 tx_infos segment %s: %w", legacyPath, err)
+	}
+	// Ensure both the replacement segment's directory and the updated manifest
+	// directory are durably synced before unlinking the superseded legacy file.
+	if err := syncRewrittenTxInfoDirs(base); err != nil {
+		return err
+	}
+	if err := os.Remove(legacyPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove superseded ancient V2 tx_infos segment %s: %w", legacyPath, err)
+	}
+	if err := v2ReconcileSyncDir(txInfosDir); err != nil {
+		return fmt.Errorf("sync ancient V2 tx_infos directory after removing %s: %w", legacy, err)
+	}
+	return nil
 }

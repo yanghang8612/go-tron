@@ -163,6 +163,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 	if f.closed.Load() {
 		return result, errClosed
 	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return result, err
+	}
 	if direct {
 		f.writeLock.Lock()
 		writeLocked = true
@@ -757,11 +760,11 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 
 var errRecoveredTransactionIndexMismatch = errors.New("recovered transaction index run does not match current source")
 
-func verifyRecoveredTransactionIndexRunMatchesCollector(
+func verifyRecoveredTransactionIndexRunMatchesIterator(
 	ctx context.Context,
 	run *TransactionIndexRun,
-	start, end, expectedRows uint64,
-	collector *etl.Collector,
+	expectedRows uint64,
+	iterate TransactionIndexIterator,
 	onEntry func(TransactionIndexEntry) error,
 ) error {
 	if ctx == nil {
@@ -777,14 +780,11 @@ func verifyRecoveredTransactionIndexRunMatchesCollector(
 		width     int
 		blockBits uint32
 		ordBits   uint32
-
-		seen     bool
-		previous [32]byte
-		matched  uint64
+		matched   uint64
 	)
 	loadBucket := func(prefix uint32) error {
 		if hasBucket {
-			if curIdx != curRows {
+			if prefix < curPrefix || curIdx != curRows {
 				return errRecoveredTransactionIndexMismatch
 			}
 		}
@@ -806,24 +806,12 @@ func verifyRecoveredTransactionIndexRunMatchesCollector(
 		return nil
 	}
 
-	_, err := collector.Iterate(func(key, _ []byte) error {
+	err := iterate(func(entry TransactionIndexEntry) error {
 		if matched&4095 == 0 {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
-		if len(key) != 40 {
-			return fmt.Errorf("fused transaction-index ETL key length %d, want 40", len(key))
-		}
-		var entry TransactionIndexEntry
-		copy(entry.Hash[:], key[:32])
-		entry.Location = binary.BigEndian.Uint64(key[32:])
-		if seen && bytes.Equal(previous[:], entry.Hash[:]) {
-			return fmt.Errorf("duplicate transaction hash %x in ancient V2 range [%d,%d)", entry.Hash, start, end)
-		}
-		previous = entry.Hash
-		seen = true
-
 		var (
 			prefix uint32
 			wantFP uint64
@@ -872,12 +860,43 @@ func verifyRecoveredTransactionIndexRunMatchesCollector(
 		return err
 	}
 	if hasBucket && curIdx != curRows {
-		return fmt.Errorf("recovered transaction index run bucket %d consumed %d of %d rows", curPrefix, curIdx, curRows)
+		return fmt.Errorf("%w: bucket %d consumed %d of %d rows", errRecoveredTransactionIndexMismatch, curPrefix, curIdx, curRows)
 	}
 	if matched != expectedRows {
-		return fmt.Errorf("recovered transaction index run matched %d rows from %d collected entries", matched, expectedRows)
+		return fmt.Errorf("%w: matched %d rows from %d expected entries", errRecoveredTransactionIndexMismatch, matched, expectedRows)
 	}
 	return nil
+}
+
+func verifyRecoveredTransactionIndexRunMatchesCollector(
+	ctx context.Context,
+	run *TransactionIndexRun,
+	start, end, expectedRows uint64,
+	collector *etl.Collector,
+	onEntry func(TransactionIndexEntry) error,
+) error {
+	iterate := func(yield func(TransactionIndexEntry) error) error {
+		var (
+			seen     bool
+			previous [32]byte
+		)
+		_, err := collector.Iterate(func(key, _ []byte) error {
+			if len(key) != 40 {
+				return fmt.Errorf("fused transaction-index ETL key length %d, want 40", len(key))
+			}
+			var entry TransactionIndexEntry
+			copy(entry.Hash[:], key[:32])
+			entry.Location = binary.BigEndian.Uint64(key[32:])
+			if seen && bytes.Equal(previous[:], entry.Hash[:]) {
+				return fmt.Errorf("duplicate transaction hash %x in ancient V2 range [%d,%d)", entry.Hash, start, end)
+			}
+			previous = entry.Hash
+			seen = true
+			return yield(entry)
+		})
+		return err
+	}
+	return verifyRecoveredTransactionIndexRunMatchesIterator(ctx, run, expectedRows, iterate, onEntry)
 }
 
 func removeUnpublishedTransactionIndexRun(path string) error {
@@ -1028,7 +1047,7 @@ type publishedSyncDirEntry struct {
 }
 
 func collectPublishedTransactionIndexSyncDirs(ancientDir string, index *TransactionIndexStore) []publishedSyncDirEntry {
-	if index == nil || index.Coverage() == 0 {
+	if index == nil || (index.Coverage() == 0 && index.Tail() == 0) {
 		return nil
 	}
 	txBase := filepath.Join(ancientDir, transactionIndexDirectoryName)
