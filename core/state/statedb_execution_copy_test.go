@@ -42,7 +42,7 @@ func TestStateObjectCopyFieldPolicy(t *testing.T) {
 		"accountFrozenV2PointAmounts": "copy", "deleted": "copy", "created": "copy",
 		"code": "deep-copy", "codeHash": "copy", "codeDirty": "copy",
 		"codeReadOnly": "copy-immutable", "codeReadOnlyHash": "copy-immutable",
-		"contractMeta": "deep-copy", "contractMetaDirty": "copy",
+		"contractMeta": "deep-copy", "contractMetaEncoded": "deep-copy", "contractMetaDirty": "copy",
 		"contractRuntime": "copy", "contractRuntimeLoaded": "copy",
 		"contractRuntimeExists": "copy", "storageAddrHash": "copy", "storageKeyPrefix": "copy",
 		"storageKeyLayoutCached": "copy", "storageKeyHashSlot": "copy",
@@ -53,7 +53,7 @@ func TestStateObjectCopyFieldPolicy(t *testing.T) {
 		"dirtyStorage": "deep-copy", "dirtyStorageHighWater": "recompute",
 		"dirtyStoragePhysIdx": "reset-private-derived-cache",
 		"selfDestructed":      "copy", "accountKVRoot": "copy",
-		"accountKVGeneration": "copy", "accountKVGenerationDirty": "copy",
+		"accountKVGeneration": "copy", "accountKVGenerationDirty": "copy", "speculativeGenOrigin": "copy-provenance",
 		"kvDirty": "deep-copy", "kvDirtyHighWater": "recompute", "kvDirtyLiveCount": "recompute", "dirtySet": "rebind",
 		"legacyDelegation": "reset-private-derived-cache",
 	}
@@ -86,6 +86,7 @@ func TestStateDBCopyTopLevelFieldPolicy(t *testing.T) {
 		"versionedStorageCheckedFullScans":   "reset-metrics",
 		"versionedStorageCheckedVisits":      "reset-metrics",
 		"optConflictSlotVisits":              "reset-metrics",
+		"versionedUnbindJournalScans":        "reset-metrics",
 		"trc10TokenKeyScratch":               "reset-scratch", "assetIDKeyScratch": "reset-scratch",
 		"assetBytesKeyScratch": "reset-scratch", "assetBandwidthKeyScratch": "reset-scratch",
 		"accountUint32KeyScratch": "reset-scratch", "witnessCapsuleKeys": "reset-cache",
@@ -649,6 +650,74 @@ func TestStateDBCopiesIsolateHiddenOverlaysAndBlockStartLatest(t *testing.T) {
 			}
 			if source.transactionVersionedHidden[addr] == nil {
 				t.Fatalf("copy unbind cleared source transactionVersionedHidden")
+			}
+		})
+	}
+}
+
+func TestStateDBCopiesPreservePendingSpeculativeResetProvenance(t *testing.T) {
+	sdb := newTestStateDB(t)
+	addr := testAddr(0x8a)
+	slotP := tcommon.Hash{31: 0x05}
+	vA := tcommon.Hash{31: 0xaa}
+	vB := tcommon.Hash{31: 0xbb}
+
+	// Durable generation 1 contains Q0 and P=A.
+	sdb.CreateAccount(addr, corepb.AccountType_Contract)
+	if err := sdb.ResetAccountKV(addr); err != nil {
+		t.Fatal(err)
+	}
+	if err := sdb.SetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q0"), []byte("durable-gen1")); err != nil {
+		t.Fatal(err)
+	}
+	sdb.SetState(addr, slotP, vA)
+	root, err := sdb.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Speculative reader reports lower generation 0.
+	acc := types.NewAccount(addr, corepb.AccountType_Contract)
+	coreBytes, _ := acc.MarshalStorageCoreV4(addr)
+	envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+	reader := testTransactionVersionedReader{
+		{Kind: TransactionAccessAccount, Address: addr}: {
+			{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}},
+		},
+	}
+
+	source := reopenStateDB(t, root, sdb.db)
+	source.SetTransactionVersionedValueReader(reader, 2)
+	if err := source.ResetAccountKV(addr); err != nil {
+		t.Fatal(err)
+	}
+	source.SetState(addr, slotP, vB)
+
+	for name, copyFn := range map[string]func() (*StateDB, error){
+		"Copy":                   source.Copy,
+		"CopyBlockExecutionBase": source.CopyBlockExecutionBase,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cp, err := copyFn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cp.stateObjects[addr].speculativeGenOrigin != speculativeGenOriginCopied {
+				t.Fatalf("copied speculativeGenOrigin=%d, want %d", cp.stateObjects[addr].speculativeGenOrigin, speculativeGenOriginCopied)
+			}
+			cp.SetTransactionVersionedValueReader(nil, 0)
+			if got := cp.stateObjects[addr].accountKVGeneration; got != 2 {
+				t.Fatalf("after detach copied generation=%d, want 2", got)
+			}
+			if got, ok, err := cp.GetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q0")); err != nil || ok {
+				t.Fatalf("detached copy leaked durable gen-1 Q0=(%q,%v,%v)", got, ok, err)
+			}
+			if got := cp.GetState(addr, slotP); got != vB {
+				t.Fatalf("detached copy slotP=%x, want %x", got, vB)
+			}
+			// Source must remain unaffected (still bound at speculative gen 1).
+			if source.stateObjects[addr].accountKVGeneration != 1 {
+				t.Fatalf("detaching copy mutated source generation to %d", source.stateObjects[addr].accountKVGeneration)
 			}
 		})
 	}

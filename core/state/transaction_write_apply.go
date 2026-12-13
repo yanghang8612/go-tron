@@ -600,6 +600,24 @@ func (s *StateDB) validateTransactionWriteSetApply(writes TransactionWriteSet, d
 		if obj := s.getStateObjectWithoutAccess(key.Address); obj != nil {
 			return nil, fmt.Errorf("apply transaction writes: full account replacement %s is not supported", key.Address.Hex())
 		}
+		if s.transactionVersionedHidden[key.Address] != nil {
+			return nil, fmt.Errorf("apply transaction writes: hidden local account %s requires serial fallback", key.Address.Hex())
+		}
+		if err := s.Error(); err != nil {
+			return nil, fmt.Errorf("apply transaction writes: inspect account %s: %w", key.Address.Hex(), err)
+		}
+		// R10-P2-08: Reject fresh gen-0 write-set creation whenever a durable
+		// or flushed generation counter exists (including counter 0) so
+		// reincarnated accounts fall back to serial execution instead of
+		// overwriting an allocated generation with 0.
+		if fg, ok := s.changeSet.flushedKVGenerations[key.Address]; ok && fg.curExists {
+			return nil, fmt.Errorf("apply transaction writes: account %s has existing kv generation %d; fresh creation requires serial fallback", key.Address.Hex(), fg.curGen)
+		}
+		if existingGen, exists, err := s.readStateKVGeneration(key.Address); err != nil {
+			return nil, fmt.Errorf("apply transaction writes: read kv generation %s: %w", key.Address.Hex(), err)
+		} else if exists {
+			return nil, fmt.Errorf("apply transaction writes: account %s has existing kv generation %d; fresh creation requires serial fallback", key.Address.Hex(), existingGen)
+		}
 		if creates == nil {
 			creates = make(map[tcommon.Address]struct{}, 1)
 		}
@@ -804,6 +822,9 @@ func (s *StateDB) applyTransactionAccountCreate(key TransactionAccessKey, value 
 			return err
 		}
 		return fmt.Errorf("apply transaction account create %s: create account failed", key.Address.Hex())
+	}
+	if obj.accountKVGeneration != envelope.AccountKVGeneration {
+		return fmt.Errorf("apply transaction account create %s: allocated generation %d mismatches envelope generation %d", key.Address.Hex(), obj.accountKVGeneration, envelope.AccountKVGeneration)
 	}
 	obj.releaseLegacyStorageRows()
 	obj.account = account

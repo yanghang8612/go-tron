@@ -251,13 +251,14 @@ type stateObject struct {
 	created                     bool
 
 	// Contract fields
-	code              []byte                    // contract bytecode
-	codeHash          tcommon.Hash              // Keccak-256 hash of the code
-	codeDirty         bool                      // true if code was modified
-	codeReadOnly      []byte                    // private immutable cache-backed bytecode for read-only VM execution
-	codeReadOnlyHash  tcommon.Hash              // codeHash matching codeReadOnly
-	contractMeta      *contractpb.SmartContract // contract metadata
-	contractMetaDirty bool                      // true if contractMeta was modified
+	code                []byte                    // contract bytecode
+	codeHash            tcommon.Hash              // Keccak-256 hash of the code
+	codeDirty           bool                      // true if code was modified
+	codeReadOnly        []byte                    // private immutable cache-backed bytecode for read-only VM execution
+	codeReadOnlyHash    tcommon.Hash              // codeHash matching codeReadOnly
+	contractMeta        *contractpb.SmartContract // contract metadata
+	contractMetaEncoded []byte                    // immutable serialized bytes of last typed SetContract(non-nil) while contractMetaDirty is true
+	contractMetaDirty   bool                      // true if contractMeta was modified
 	// contractRuntime caches the scalar metadata and storage-key layout decoded
 	// directly from the committed wire value. Ordinary VM execution does not
 	// need to materialize the embedded ABI graph in SmartContract.
@@ -288,10 +289,14 @@ type stateObject struct {
 
 	// Generic-KV generation is the Erigon-style incarnation number. AccountKVRoot
 	// is retained in the envelope as EmptyKVRoot while the flat latest rows carry
-	// actual generic-KV content.
+	// actual generic-KV content. speculativeGenOrigin tracks whether an unflushed
+	// creation/reset originated under a versioned reader (1=created, 2=reset,
+	// 3=inherited via Copy) so detaching a copy with an empty journal still
+	// validates and rebases against durable generations.
 	accountKVRoot            tcommon.Hash
 	accountKVGeneration      uint64
 	accountKVGenerationDirty bool
+	speculativeGenOrigin     uint8
 
 	// kvDirty holds pending generic-KV writes keyed by string(domainBE2||key).
 	kvDirty          map[string]kvEntry
@@ -653,12 +658,20 @@ func (s *stateObject) ensureDirtyStorage() {
 	}
 }
 
+const (
+	speculativeGenOriginNone    uint8 = 0
+	speculativeGenOriginCreated uint8 = 1
+	speculativeGenOriginReset   uint8 = 2
+	speculativeGenOriginCopied  uint8 = 3
+)
+
 type dirtyStoragePhysicalIndex struct {
-	addrHash    tcommon.Hash
-	prefix      [storageKeyPrefixBytes]byte
-	hashSlot    bool
-	optByHash   map[tcommon.Hash]tcommon.Hash   // Keccak256(addrHash || slot) -> logical slot
-	legacyByRow map[tcommon.Hash][]tcommon.Hash // storageRowKeyWithLayout(slot, prefix, hashSlot) -> logical slots
+	addrHash        tcommon.Hash
+	prefix          [storageKeyPrefixBytes]byte
+	hashSlot        bool
+	optByHash       map[tcommon.Hash]tcommon.Hash              // Keccak256(addrHash || slot) -> logical slot
+	legacyByRow     map[tcommon.Hash]map[tcommon.Hash]struct{} // storageRowKeyWithLayout(slot, prefix, hashSlot) -> logical slots
+	legacyInsertOps uint64
 }
 
 func optimizedStorageSlotHash(addrHash, key tcommon.Hash) tcommon.Hash {
@@ -681,16 +694,12 @@ func (s *stateObject) recordDirtyStorageOrigin(key tcommon.Hash, origin storageO
 		if idx.legacyByRow != nil {
 			rowKey := storageRowKeyWithLayout(key, idx.prefix, idx.hashSlot)
 			slots := idx.legacyByRow[rowKey]
-			found := false
-			for _, existing := range slots {
-				if existing == key {
-					found = true
-					break
-				}
+			if slots == nil {
+				slots = make(map[tcommon.Hash]struct{}, 1)
+				idx.legacyByRow[rowKey] = slots
 			}
-			if !found {
-				idx.legacyByRow[rowKey] = append(slots, key)
-			}
+			slots[key] = struct{}{}
+			idx.legacyInsertOps++
 		}
 	}
 }

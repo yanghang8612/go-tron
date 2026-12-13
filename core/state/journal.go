@@ -1,6 +1,8 @@
 package state
 
 import (
+	"bytes"
+
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/state/statecodec"
@@ -403,22 +405,50 @@ func (e codeChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[
 
 // contractMetaChange records a contract metadata change for revert.
 type contractMetaChange struct {
-	address   tcommon.Address
-	prevMeta  *contractpb.SmartContract
-	prevDirty bool
+	address       tcommon.Address
+	prevMeta      *contractpb.SmartContract
+	prevMetaBytes []byte
+	prevDirty     bool
 }
 
 func (e contractMetaChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
 	obj := stateObjects[e.address]
 	if obj == nil {
-		if e.prevMeta == nil {
+		if e.prevMeta == nil && len(e.prevMetaBytes) == 0 {
 			return
 		}
 		obj = newRestoredLocalStateObject(e.address)
 		stateObjects[e.address] = obj
 	}
-	obj.contractMeta = e.prevMeta
 	obj.contractMetaDirty = e.prevDirty
+	if e.prevDirty {
+		if len(e.prevMetaBytes) > 0 {
+			var sc contractpb.SmartContract
+			if err := statecodec.Unmarshal(e.prevMetaBytes, &sc); err == nil {
+				obj.contractMeta = &sc
+				obj.contractMetaEncoded = bytes.Clone(e.prevMetaBytes)
+			} else if e.prevMeta != nil {
+				obj.contractMeta = proto.Clone(e.prevMeta).(*contractpb.SmartContract)
+				obj.contractMetaEncoded = nil
+			} else {
+				obj.contractMeta = nil
+				obj.contractMetaEncoded = nil
+				obj.contractMetaDirty = false
+			}
+		} else if e.prevMeta != nil {
+			obj.contractMeta = proto.Clone(e.prevMeta).(*contractpb.SmartContract)
+			obj.contractMetaEncoded = nil
+		} else {
+			obj.contractMeta = nil
+			obj.contractMetaEncoded = nil
+		}
+	} else {
+		// Drop cached clean metadata so a caller-mutated GetContract pointer
+		// cannot survive rollback into later reads; next loadContract re-reads
+		// from authoritative kvDirty or durable state.
+		obj.contractMeta = nil
+		obj.contractMetaEncoded = nil
+	}
 	obj.contractRuntime = ContractRuntimeMetadata{}
 	obj.contractRuntimeLoaded = false
 	obj.contractRuntimeExists = false
@@ -491,8 +521,12 @@ func (e contractMetadataKVChange) revert(stateObjects map[tcommon.Address]*state
 			var sc contractpb.SmartContract
 			if err := statecodec.Unmarshal(e.prevEntry.val, &sc); err == nil {
 				obj.contractMeta = &sc
+				obj.contractMetaEncoded = bytes.Clone(e.prevEntry.val)
 			} else if e.prevMetaFallback != nil {
 				obj.contractMeta = proto.Clone(e.prevMetaFallback).(*contractpb.SmartContract)
+				if enc, mErr := statecodec.Marshal(obj.contractMeta); mErr == nil {
+					obj.contractMetaEncoded = enc
+				}
 			} else {
 				// Leave dirty=false so subsequent loadContract surfaces the
 				// decode error instead of treating (nil, dirty=true) as SetContract(nil).
@@ -502,13 +536,20 @@ func (e contractMetadataKVChange) revert(stateObjects map[tcommon.Address]*state
 			var sc contractpb.SmartContract
 			if err := statecodec.Unmarshal(e.prevMetaBytes, &sc); err == nil {
 				obj.contractMeta = &sc
+				obj.contractMetaEncoded = bytes.Clone(e.prevMetaBytes)
 			} else if e.prevMetaFallback != nil {
 				obj.contractMeta = proto.Clone(e.prevMetaFallback).(*contractpb.SmartContract)
+				if enc, mErr := statecodec.Marshal(obj.contractMeta); mErr == nil {
+					obj.contractMetaEncoded = enc
+				}
 			} else {
 				obj.contractMetaDirty = false
 			}
 		} else if !e.hadEntry && e.prevMetaFallback != nil {
 			obj.contractMeta = proto.Clone(e.prevMetaFallback).(*contractpb.SmartContract)
+			if enc, mErr := statecodec.Marshal(obj.contractMeta); mErr == nil {
+				obj.contractMetaEncoded = enc
+			}
 		}
 	}
 }
@@ -546,6 +587,7 @@ type kvResetChange struct {
 	prevGeneration            uint64
 	prevGenerationExists      bool
 	prevGenerationDirty       bool
+	prevSpeculativeGenOrigin  uint8
 	historyPrevGen            uint64
 	historyPrevGenExists      bool
 	hasHistoryPrevGen         bool
@@ -553,6 +595,7 @@ type kvResetChange struct {
 	prevDirty                 map[string]kvEntry
 	prevKVDirtyLiveCount      int
 	prevContractMeta          *contractpb.SmartContract
+	prevContractMetaEncoded   []byte
 	prevContractMetaDirty     bool
 	prevStorage               map[tcommon.Hash]storageSlot
 	prevStorageHighWater      int
@@ -563,7 +606,7 @@ type kvResetChange struct {
 func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
 	obj := stateObjects[e.address]
 	if obj == nil {
-		if e.prevKVDirtyLiveCount <= 0 && !hasLiveKVDirtyEntry(e.prevDirty) && !(e.prevContractMetaDirty && e.prevContractMeta != nil) && !e.prevGenerationDirty && len(e.prevDirtyStorage) == 0 {
+		if e.prevKVDirtyLiveCount <= 0 && !hasLiveKVDirtyEntry(e.prevDirty) && !(e.prevContractMetaDirty && (e.prevContractMeta != nil || len(e.prevContractMetaEncoded) > 0)) && !e.prevGenerationDirty && len(e.prevDirtyStorage) == 0 {
 			return
 		}
 		obj = newRestoredLocalStateObject(e.address)
@@ -573,12 +616,25 @@ func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, _ m
 	obj.legacyDelegation = nil
 	obj.accountKVGeneration = e.prevGeneration
 	obj.accountKVGenerationDirty = e.prevGenerationDirty
+	obj.speculativeGenOrigin = e.prevSpeculativeGenOrigin
 	obj.releaseKVDirty()
 	obj.kvDirty = e.prevDirty
 	obj.kvDirtyHighWater = len(e.prevDirty)
 	obj.kvDirtyLiveCount = e.prevKVDirtyLiveCount
-	obj.contractMeta = e.prevContractMeta
 	obj.contractMetaDirty = e.prevContractMetaDirty
+	if e.prevContractMetaDirty && len(e.prevContractMetaEncoded) > 0 {
+		var sc contractpb.SmartContract
+		if err := statecodec.Unmarshal(e.prevContractMetaEncoded, &sc); err == nil {
+			obj.contractMeta = &sc
+			obj.contractMetaEncoded = bytes.Clone(e.prevContractMetaEncoded)
+		} else {
+			obj.contractMeta = e.prevContractMeta
+			obj.contractMetaEncoded = nil
+		}
+	} else {
+		obj.contractMeta = e.prevContractMeta
+		obj.contractMetaEncoded = nil
+	}
 	obj.contractRuntime = ContractRuntimeMetadata{}
 	obj.contractRuntimeLoaded = false
 	obj.contractRuntimeExists = false
@@ -610,10 +666,17 @@ func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, _ m
 // versioned account tombstone and displaced by a temporary account creation.
 // Reverting restores the hidden overlay into stateObjects (where versioned
 // rehydration re-hides it if the active reader still reports absence, or leaves
-// it active after unbind).
+// it active after unbind). prevGen/hasPrevGen capture the discarded effective
+// generation so successful displacement emits inverse restorations for any
+// earlier flushed KV rows in that namespace (R10-P1-04), and displacedAtTxEpoch
+// lets revertForState finalize present-zero storage slots if FinalizeTransaction
+// ran while the object was displaced (R10-P2-05).
 type hiddenObjectDisplaceChange struct {
-	address    tcommon.Address
-	prevHidden *stateObject
+	address            tcommon.Address
+	prevHidden         *stateObject
+	prevGen            uint64
+	hasPrevGen         bool
+	displacedAtTxEpoch uint64
 }
 
 func (e hiddenObjectDisplaceChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
@@ -906,6 +969,14 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 			}
 		case hiddenObjectDisplaceChange:
 			if e.prevHidden != nil {
+				if e.displacedAtTxEpoch != s.storageTxEpoch {
+					for slotKey := range e.prevHidden.dirtyStorage {
+						if slot, ok := e.prevHidden.storage[slotKey]; ok && slot.value == (tcommon.Hash{}) && slot.exists {
+							slot.exists = false
+							e.prevHidden.cacheStorageSlot(slotKey, slot)
+						}
+					}
+				}
 				for _, origin := range e.prevHidden.dirtyStorage {
 					if !origin.reconciledOpt {
 						s.needStorageOptReconcile = true
@@ -1022,15 +1093,8 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 			continue
 		}
 		if !hasVersioned && !obj.deleted && !obj.selfDestructed && !obj.accountKVGenerationDirty && stateObjectHasMaterialLocalState(obj) {
-			gen, exists, err := s.readDurableStateKVGeneration(addr)
-			if err != nil {
-				s.setError(err)
-				continue
-			}
-			if exists {
-				obj.accountKVGeneration = gen + 1
-			} else {
-				obj.accountKVGeneration = 0
+			if wantGen, ok := s.recomputeDurableAbsentGeneration(addr); ok {
+				obj.accountKVGeneration = wantGen
 			}
 		}
 	}

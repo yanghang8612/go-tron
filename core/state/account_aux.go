@@ -54,6 +54,7 @@ func invalidateAccountKVMaterialization(obj *stateObject, domain kvdomains.KVDom
 		// metadata row. Drop both full and lightweight materializations so the
 		// next reader observes the dirty overlay and recomputes storage layout.
 		obj.contractMeta = nil
+		obj.contractMetaEncoded = nil
 		obj.contractMetaDirty = false
 		obj.contractRuntime = ContractRuntimeMetadata{}
 		obj.contractRuntimeLoaded = false

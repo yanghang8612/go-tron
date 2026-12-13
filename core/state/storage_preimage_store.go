@@ -776,6 +776,7 @@ func validStoragePreimageRecord(rec *StoragePreimageRecord) bool {
 type storagePreimageChange struct {
 	state   *StateDB
 	prevLen int
+	count   int
 }
 
 func (c storagePreimageChange) revert(_ map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
@@ -823,7 +824,7 @@ func (s *StateDB) recordStoragePreimage(addr tcommon.Address, generation uint64,
 	}
 	prevLen := len(s.storagePreimages)
 	s.storagePreimages = append(s.storagePreimages, rec)
-	s.journal.append(storagePreimageChange{state: s, prevLen: prevLen})
+	s.journal.append(storagePreimageChange{state: s, prevLen: prevLen, count: 1})
 }
 
 func (s *StateDB) recordStoragePreimageForCommit(addr tcommon.Address, generation uint64, physicalKey []byte, rawSlot tcommon.Hash) {
@@ -911,7 +912,7 @@ func (s *StateDB) RecordStoragePreimages(records []StoragePreimageRecord) {
 	}
 	prevLen := len(s.storagePreimages)
 	s.storagePreimages = append(s.storagePreimages, records...)
-	s.journal.append(storagePreimageChange{state: s, prevLen: prevLen})
+	s.journal.append(storagePreimageChange{state: s, prevLen: prevLen, count: len(records)})
 }
 
 func (s *StateDB) resetStoragePreimages() {

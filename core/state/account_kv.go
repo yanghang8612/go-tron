@@ -2778,13 +2778,16 @@ func (s *StateDB) setAccountKVForObjectWithPrev(obj *stateObject, domain kvdomai
 // repeated writes of an identical dirty value allocate nothing.
 func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDomain, key, value, ownedWrapped []byte, journal bool, prevValue []byte, prevExists, prevLoaded bool, prevDirty kvEntry, dirty bool) error {
 	if domain == kvdomains.ContractStorage && len(obj.dirtyStorage) > 0 {
-		s.reconcileConflictingDirtyStorageForPhysicalKey(obj, domain, key)
+		if err := s.reconcileConflictingDirtyStorageForPhysicalKey(obj, domain, key); err != nil {
+			return err
+		}
 	}
+	typedMetaPending := !dirty && obj.contractMetaDirty && domain == kvdomains.ContractMetadata && bytes.Equal(key, contractMetaKVKey)
 	if dirty {
 		if !prevDirty.deleted && bytes.Equal(prevDirty.val, value) {
 			return nil
 		}
-	} else if prevLoaded && prevExists && bytes.Equal(prevValue, value) {
+	} else if !typedMetaPending && prevLoaded && prevExists && bytes.Equal(prevValue, value) {
 		return nil
 	}
 	mk := s.kvCompositeKeyString(domain, key)
@@ -2831,10 +2834,13 @@ func (s *StateDB) appendAccountKVJournalChange(obj *stateObject, domain kvdomain
 	if domain == kvdomains.ContractMetadata && bytes.Equal(key, contractMetaKVKey) {
 		change := kvChange{address: obj.address, mapKey: mk, hadEntry: dirty, prevEntry: prevDirty}
 		metaChange := contractMetadataKVChange{kvChange: change, prevMetaDirty: obj.contractMetaDirty}
-		if obj.contractMetaDirty && !dirty && obj.contractMeta != nil {
-			if prevLoaded && prevExists && len(prevValue) > 0 {
-				metaChange.prevMetaBytes = bytes.Clone(prevValue)
-			} else {
+		if obj.contractMetaDirty && !dirty {
+			// R10-P1-01 / R10-P2-02: Preserve the immutable per-object typed
+			// checkpoint (including explicit nil intent) rather than selecting
+			// durable prevValue, which can diverge from restored local metadata.
+			if len(obj.contractMetaEncoded) > 0 {
+				metaChange.prevMetaBytes = bytes.Clone(obj.contractMetaEncoded)
+			} else if obj.contractMeta != nil {
 				metaChange.prevMetaFallback = proto.Clone(obj.contractMeta).(*contractpb.SmartContract)
 			}
 		}
@@ -3020,9 +3026,11 @@ func (s *StateDB) deleteAccountKVForObjectWithPrevOpts(obj *stateObject, domain 
 		}
 	}
 	if reconcileLogical && domain == kvdomains.ContractStorage && len(obj.dirtyStorage) > 0 {
-		s.reconcileConflictingDirtyStorageForPhysicalKey(obj, domain, key)
+		if err := s.reconcileConflictingDirtyStorageForPhysicalKey(obj, domain, key); err != nil {
+			return err
+		}
 	}
-	if noopDelete {
+	if noopDelete && !(!dirty && obj.contractMetaDirty && domain == kvdomains.ContractMetadata && bytes.Equal(key, contractMetaKVKey) && (len(obj.contractMetaEncoded) > 0 || obj.contractMeta != nil)) {
 		return nil
 	}
 	mk := s.kvCompositeKeyString(domain, key)
@@ -3157,18 +3165,22 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 	if obj.contractMeta != nil {
 		prevContractMeta = proto.Clone(obj.contractMeta).(*contractpb.SmartContract)
 	}
+	prevContractMetaEncoded := bytes.Clone(obj.contractMetaEncoded)
+	prevSpeculativeGenOrigin := obj.speculativeGenOrigin
 	s.journal.append(kvResetChange{
 		address:                   owner,
 		prevRoot:                  obj.accountKVRoot,
 		prevGeneration:            obj.accountKVGeneration,
 		prevGenerationExists:      prevGenerationExists,
 		prevGenerationDirty:       obj.accountKVGenerationDirty,
+		prevSpeculativeGenOrigin:  prevSpeculativeGenOrigin,
 		historyPrevGen:            historyPrevGen,
 		historyPrevGenExists:      historyPrevGenExists,
 		hasHistoryPrevGen:         hasHistoryPrevGen,
 		prevDirty:                 prevDirty,
 		prevKVDirtyLiveCount:      obj.kvDirtyLiveCount,
 		prevContractMeta:          prevContractMeta,
+		prevContractMetaEncoded:   prevContractMetaEncoded,
 		prevContractMetaDirty:     obj.contractMetaDirty,
 		prevStorage:               obj.storage,
 		prevStorageHighWater:      obj.storageHighWater,
@@ -3183,9 +3195,14 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 	obj.releaseLegacyStorageRows()
 	obj.dirtyStorage = nil
 	obj.dirtyStorageHighWater = 0
+	obj.dirtyStoragePhysIdx = nil
 	obj.releaseKVDirty()
 	obj.contractMeta = nil
+	obj.contractMetaEncoded = nil
 	obj.contractMetaDirty = false
+	if s.transactionVersionedReader != nil && obj.speculativeGenOrigin == speculativeGenOriginNone {
+		obj.speculativeGenOrigin = speculativeGenOriginReset
+	}
 	obj.contractRuntime = ContractRuntimeMetadata{}
 	obj.contractRuntimeLoaded = false
 	obj.contractRuntimeExists = false
