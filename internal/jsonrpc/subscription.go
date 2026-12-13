@@ -60,22 +60,23 @@ func (s *wsSub) markClosed() {
 
 // SubscriptionManager tracks active WebSocket subscriptions and connections.
 type SubscriptionManager struct {
-	mu             sync.RWMutex
-	subs           map[string]*wsSub
-	conns          map[*websocket.Conn]struct{}
-	closed         bool
-	ctx            context.Context
-	cancel         context.CancelFunc
-	activeConns    int
-	connWG         sync.WaitGroup
-	logLimits      LogQueryLimits
-	rateLimiter    *ratelimit.Manager
-	maxReadBytes   int64
-	maxSubsPerConn int
-	maxTotalSubs   int
-	maxConns       int
-	pingInterval   time.Duration
-	pongWait       time.Duration
+	mu                     sync.RWMutex
+	subs                   map[string]*wsSub
+	conns                  map[*websocket.Conn]struct{}
+	closed                 bool
+	ctx                    context.Context
+	cancel                 context.CancelFunc
+	activeConns            int
+	connWG                 sync.WaitGroup
+	logLimits              LogQueryLimits
+	rateLimiter            *ratelimit.Manager
+	maxReadBytes           int64
+	maxSubsPerConn         int
+	maxTotalSubs           int
+	maxConns               int
+	pingInterval           time.Duration
+	pongWait               time.Duration
+	beforeHandshakeAcquire func() // test hook fired right before handshake AcquireJSONRPC
 }
 
 func newSubscriptionManager() *SubscriptionManager {
@@ -269,6 +270,9 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 		clientIP = sm.rateLimiter.ClientIP(r)
 		acqCtx, acqCancel := context.WithCancel(r.Context())
 		stopCancel := context.AfterFunc(wsCtx, acqCancel)
+		if sm.beforeHandshakeAcquire != nil {
+			sm.beforeHandshakeAcquire()
+		}
 		release, _, ok := sm.rateLimiter.AcquireJSONRPC(acqCtx, clientIP)
 		stopCancel()
 		acqCancel()

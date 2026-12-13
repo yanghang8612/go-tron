@@ -564,60 +564,9 @@ func TestAPI20_ServerStopIdempotentWithoutStartAndClosesActiveWS(t *testing.T) {
 		t.Fatalf("rlSrv.Stop blocked for %v while WS reader waited on rate limiter", elapsed)
 	}
 
-	// 3b. WS handshake blocked inside AcquireJSONRPC (permit held BEFORE dial) unblocks promptly (<1s) on Stop().
-	rlMgr2, err := ratelimit.NewManager(rlCfg)
-	if err != nil {
-		t.Fatalf("ratelimit.NewManager 2: %v", err)
-	}
-	hsSrv := jsonrpc.NewServerWithOptions(&wsTestBackend{}, 0, jsonrpc.ServerOptions{
-		RateLimiter: rlMgr2,
-	})
-	if err := hsSrv.Start(); err != nil {
-		t.Fatalf("hsSrv.Start: %v", err)
-	}
-	holdRelease2, _, ok := rlMgr2.AcquireJSONRPC(context.Background(), "127.0.0.1")
-	if !ok {
-		t.Fatal("failed to acquire handshake test permit")
-	}
-	defer func() {
-		if holdRelease2 != nil {
-			holdRelease2()
-		}
-	}()
-
-	type dialOutcome struct {
-		resp *http.Response
-		err  error
-	}
-	dialCh := make(chan dialOutcome, 1)
-	go func() {
-		c, httpResp, dialErr := websocket.DefaultDialer.Dial("ws://"+hsSrv.ListenAddr(), nil)
-		if c != nil {
-			_ = c.Close()
-		}
-		dialCh <- dialOutcome{resp: httpResp, err: dialErr}
-	}()
-	// Give the dial handshake time to enter AcquireJSONRPC before stopping.
-	time.Sleep(50 * time.Millisecond)
-
-	hsStopStart := time.Now()
-	if err := hsSrv.Stop(); err != nil {
-		t.Fatalf("hsSrv.Stop: %v", err)
-	}
-	if elapsed := time.Since(hsStopStart); elapsed > time.Second {
-		t.Fatalf("hsSrv.Stop blocked for %v while WS handshake waited on rate limiter", elapsed)
-	}
-	select {
-	case out := <-dialCh:
-		if out.err == nil {
-			t.Fatal("expected WS handshake dial to fail on server stop")
-		}
-		if out.resp != nil && out.resp.StatusCode != http.StatusServiceUnavailable {
-			t.Fatalf("WS handshake status on stop = %d, want 503", out.resp.StatusCode)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("WS handshake dial did not unblock within 1s after hsSrv.Stop()")
-	}
+	// Note: pre-dial WS handshake rate-limiter cancellation is tested deterministically
+	// (without sleep, asserting HTTP 503 and rate-limiter rejection metrics) in
+	// TestAPI20_WSHandshakeRateLimitCancelledOnStopDeterministic.
 
 	// 4. Defect 8: End-to-end WS post-unsubscribe silence under continuous notify blasts.
 	wsBe := &wsTestBackend{}
@@ -1366,6 +1315,164 @@ func TestAPI32_API33_BlockAndTransactionJavaParity(t *testing.T) {
 		defer reorgTxTS.Close()
 		if _, errObj := postRPC(t, reorgTxTS.URL, `{"jsonrpc":"2.0","id":8,"method":"eth_getTransactionByHash","params":["`+tx1Hash+`"]}`); errObj == nil {
 			t.Fatal("expected error when same-height reorg replaces tx block with identical tx ID")
+		}
+
+		// (a) (nil, nil) receipt lookup followed by same-height replacement must still be rejected.
+		var nilReorgSwitched atomic.Bool
+		nilReorgBlkBe := &sameHeightReceiptReorgBackend{
+			stubBackend: stubBackend{
+				blockNumber: 77,
+				tx:          txTrigger,
+				txBlock:     blk,
+				txIndex:     1,
+				gasPrice:    420,
+				getBlockByNumber: func(num uint64) (*types.Block, error) {
+					if num == 77 {
+						if nilReorgSwitched.Load() {
+							return blkReplacement, nil
+						}
+						return blk, nil
+					}
+					return nil, nil
+				},
+			},
+			onFetchInfos: func() []*corepb.TransactionInfo {
+				nilReorgSwitched.Store(true)
+				return nil
+			},
+			onFetchInfo: func() *corepb.TransactionInfo {
+				nilReorgSwitched.Store(true)
+				return nil
+			},
+		}
+		nilReorgSrv := jsonrpc.NewServer(nilReorgBlkBe, 0)
+		defer nilReorgSrv.Stop()
+		nilReorgTS := httptest.NewServer(nilReorgSrv.Handler())
+		defer nilReorgTS.Close()
+		if _, errObj := postRPC(t, nilReorgTS.URL, `{"jsonrpc":"2.0","id":81,"method":"eth_getBlockByNumber","params":["0x4d",false]}`); errObj == nil {
+			t.Fatal("expected error when nil receipt lookup is followed by same-height replacement (hashesOnly)")
+		}
+		nilReorgSwitched.Store(false)
+		if _, errObj := postRPC(t, nilReorgTS.URL, `{"jsonrpc":"2.0","id":82,"method":"eth_getBlockByNumber","params":["0x4d",true]}`); errObj == nil {
+			t.Fatal("expected error when nil receipt lookup is followed by same-height replacement (fullTx)")
+		}
+		nilReorgSwitched.Store(false)
+		if _, errObj := postRPC(t, nilReorgTS.URL, `{"jsonrpc":"2.0","id":83,"method":"eth_getTransactionByHash","params":["`+tx1Hash+`"]}`); errObj == nil {
+			t.Fatal("expected error when nil tx receipt lookup is followed by same-height replacement")
+		}
+
+		// (b) Fork-switch head rewind: receipt lookup returns (nil, nil) and
+		// GetBlockByNumber subsequently returns "block 77 not found" -> must reject.
+		var rewound atomic.Bool
+		rewindBe := &sameHeightReceiptReorgBackend{
+			stubBackend: stubBackend{
+				blockNumber: 77,
+				tx:          txTrigger,
+				txBlock:     blk,
+				txIndex:     1,
+				gasPrice:    420,
+				getBlockByNumber: func(num uint64) (*types.Block, error) {
+					if num == 77 {
+						if rewound.Load() {
+							return nil, fmt.Errorf("block %d not found", num)
+						}
+						return blk, nil
+					}
+					return nil, nil
+				},
+			},
+			onFetchInfos: func() []*corepb.TransactionInfo {
+				rewound.Store(true)
+				return nil
+			},
+			onFetchInfo: func() *corepb.TransactionInfo {
+				rewound.Store(true)
+				return nil
+			},
+		}
+		rewindSrv := jsonrpc.NewServer(rewindBe, 0)
+		defer rewindSrv.Stop()
+		rewindTS := httptest.NewServer(rewindSrv.Handler())
+		defer rewindTS.Close()
+		if _, errObj := postRPC(t, rewindTS.URL, `{"jsonrpc":"2.0","id":84,"method":"eth_getBlockByNumber","params":["0x4d",false]}`); errObj == nil {
+			t.Fatal("expected error when fork-switch rewind makes block 77 not found")
+		}
+		rewound.Store(false)
+		if _, errObj := postRPC(t, rewindTS.URL, `{"jsonrpc":"2.0","id":85,"method":"eth_getTransactionByHash","params":["`+tx1Hash+`"]}`); errObj == nil {
+			t.Fatal("expected error when fork-switch rewind makes tx block 77 not found")
+		}
+
+		// (c) A->B->A restoration across distinct slot timestamps caught via BlockTimeStamp check.
+		abaInfos := []*corepb.TransactionInfo{
+			{Id: blk.Transactions()[0].Hash().Bytes(), BlockNumber: 77, BlockTimeStamp: blkReplacement.Timestamp(), Receipt: &corepb.ResourceReceipt{EnergyUsageTotal: 999}},
+			{Id: blk.Transactions()[1].Hash().Bytes(), BlockNumber: 77, BlockTimeStamp: blkReplacement.Timestamp(), Receipt: &corepb.ResourceReceipt{EnergyUsageTotal: 88888}},
+			{Id: blk.Transactions()[2].Hash().Bytes(), BlockNumber: 77, BlockTimeStamp: blkReplacement.Timestamp(), Receipt: &corepb.ResourceReceipt{EnergyUsageTotal: 77777}},
+		}
+		abaSrv := jsonrpc.NewServer(&stubBackend{
+			blockNumber: 77,
+			block:       blk,
+			tx:          txTrigger,
+			txBlock:     blk,
+			txIndex:     1,
+			txInfo:      abaInfos[1],
+			txInfos:     abaInfos,
+			gasPrice:    420,
+		}, 0)
+		defer abaSrv.Stop()
+		abaTS := httptest.NewServer(abaSrv.Handler())
+		defer abaTS.Close()
+		if _, errObj := postRPC(t, abaTS.URL, `{"jsonrpc":"2.0","id":86,"method":"eth_getBlockByNumber","params":["0x4d",false]}`); errObj == nil {
+			t.Fatal("expected error when txInfo BlockTimeStamp mismatches block timestamp (A->B->A)")
+		}
+		if _, errObj := postRPC(t, abaTS.URL, `{"jsonrpc":"2.0","id":87,"method":"eth_getTransactionByHash","params":["`+tx1Hash+`"]}`); errObj == nil {
+			t.Fatal("expected error when txInfo BlockTimeStamp mismatches tx block timestamp (A->B->A)")
+		}
+
+		// (d) Signed fee_limit aggregation matching java-tron BlockResult.java: [-1, 100] -> "0x63".
+		txNegFee := &corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Timestamp:  1_700_000_000_001,
+				Expiration: 1_700_000_060_001,
+				FeeLimit:   -1,
+				Contract:   []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_TransferContract, Parameter: transferParam}},
+			},
+			Signature: txTransfer.Signature,
+		}
+		txPosFee := &corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Timestamp:  1_700_000_000_002,
+				Expiration: 1_700_000_060_002,
+				FeeLimit:   100,
+				Contract:   []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_TransferContract, Parameter: transferParam}},
+			},
+			Signature: txTransfer.Signature,
+		}
+		signedFeeBlk := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         78,
+					Timestamp:      1_700_000_003_000,
+					WitnessAddress: owner[:],
+				},
+			},
+			Transactions: []*corepb.Transaction{txNegFee, txPosFee},
+		})
+		signedFeeSrv := jsonrpc.NewServer(&stubBackend{blockNumber: 78, block: signedFeeBlk, gasPrice: 420}, 0)
+		defer signedFeeSrv.Stop()
+		signedFeeTS := httptest.NewServer(signedFeeSrv.Handler())
+		defer signedFeeTS.Close()
+		for _, fullTx := range []bool{false, true} {
+			raw, errObj := postRPC(t, signedFeeTS.URL, fmt.Sprintf(`{"jsonrpc":"2.0","id":88,"method":"eth_getBlockByNumber","params":["0x4e",%v]}`, fullTx))
+			if errObj != nil {
+				t.Fatalf("signed fee_limit block (fullTx=%v) error: %+v", fullTx, errObj)
+			}
+			var obj map[string]any
+			if err := json.Unmarshal(raw, &obj); err != nil {
+				t.Fatal(err)
+			}
+			if obj["gasLimit"] != "0x63" {
+				t.Fatalf("signed fee_limit [-1, 100] fullTx=%v gasLimit = %v, want 0x63", fullTx, obj["gasLimit"])
+			}
 		}
 
 		// GasPriceAt error falls back to backend.GasPrice() (matching Java Wallet.getEnergyFee).

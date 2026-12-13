@@ -1299,19 +1299,32 @@ func blockEnergyFee(backend Backend, block *types.Block) int64 {
 	return price
 }
 
+// validateTransactionInfoTimestamp checks that when both the receipt and block
+// carry positive timestamps, they match. In TRON DPoS, distinct blocks at the
+// same height in different slots have distinct timestamps, so this also catches
+// A->B->A fork-switch restoration where a receipt was read from B before A was restored.
+func validateTransactionInfoTimestamp(block *types.Block, info *corepb.TransactionInfo, ctx string) error {
+	if block == nil || info == nil {
+		return nil
+	}
+	if info.BlockTimeStamp > 0 && block.Timestamp() > 0 && info.BlockTimeStamp != block.Timestamp() {
+		return fmt.Errorf("%s info timestamp %d does not match block timestamp %d", ctx, info.BlockTimeStamp, block.Timestamp())
+	}
+	return nil
+}
+
 // verifyBlockStillCanonical re-checks after fetching receipt metadata that the
 // block is still the canonical block at its height, catching same-height reorgs
-// (including replacement blocks carrying identical transaction IDs). Minimal
-// stubs returning nil or not-found for GetBlockByNumber remain unaffected.
+// (including replacement blocks carrying identical transaction IDs) and
+// fork-switch head rewinds. Only a (nil, nil) response from minimal test stubs
+// passes through; explicit errors (including block-not-found after a rewind)
+// and hash mismatches are rejected.
 func verifyBlockStillCanonical(backend Backend, block *types.Block) error {
 	if backend == nil || block == nil {
 		return nil
 	}
 	canon, err := backend.GetBlockByNumber(block.Number())
 	if err != nil {
-		if blockLookupNotFound(err) {
-			return nil
-		}
 		return err
 	}
 	if canon != nil && canon.Hash() != block.Hash() {
@@ -1414,12 +1427,15 @@ func txToRPCWithBackend(backend Backend, tx *corepb.Transaction, hash common.Has
 			if err := validateTransactionInfoID(hash, info, ctx); err != nil {
 				return nil, err
 			}
-			if err := verifyBlockStillCanonical(backend, block); err != nil {
+			if err := validateTransactionInfoTimestamp(block, info, ctx); err != nil {
 				return nil, err
 			}
 			if info.Receipt != nil && info.Receipt.EnergyUsageTotal > 0 {
 				energyUsed = info.Receipt.EnergyUsageTotal
 			}
+		}
+		if err := verifyBlockStillCanonical(backend, block); err != nil {
+			return nil, err
 		}
 	}
 	price := blockEnergyFee(backend, block)
@@ -1704,11 +1720,14 @@ func blockToRPCWithBackend(backend Backend, b *types.Block, fullTx bool) (*rpcBl
 					if err := validateTransactionInfoID(tx.Hash(), fetched[i], ctx); err != nil {
 						return nil, err
 					}
-				}
-				if err := verifyBlockStillCanonical(backend, b); err != nil {
-					return nil, err
+					if err := validateTransactionInfoTimestamp(b, fetched[i], ctx); err != nil {
+						return nil, err
+					}
 				}
 				infos = fetched
+			}
+			if err := verifyBlockStillCanonical(backend, b); err != nil {
+				return nil, err
 			}
 		}
 		if fullTx {
@@ -1733,7 +1752,7 @@ func blockToRPCWithInfo(b *types.Block, fullTx bool, infos []*corepb.Transaction
 	}
 
 	var (
-		gasLimitInBlock uint64
+		gasLimitInBlock int64
 		gasUsedInBlock  uint64
 		transactions    interface{}
 	)
@@ -1742,9 +1761,7 @@ func blockToRPCWithInfo(b *types.Block, fullTx bool, infos []*corepb.Transaction
 		list := make([]rpcTransaction, len(txs))
 		for i, tx := range txs {
 			txPB := tx.Proto()
-			if fl := txPB.GetRawData().GetFeeLimit(); fl > 0 {
-				gasLimitInBlock += uint64(fl)
-			}
+			gasLimitInBlock += txPB.GetRawData().GetFeeLimit()
 			var energyUsed int64
 			if i < len(infos) && infos[i] != nil && infos[i].Receipt != nil && infos[i].Receipt.EnergyUsageTotal > 0 {
 				energyUsed = infos[i].Receipt.EnergyUsageTotal
@@ -1756,9 +1773,7 @@ func blockToRPCWithInfo(b *types.Block, fullTx bool, infos []*corepb.Transaction
 	} else {
 		hashes := make([]string, len(txs))
 		for i, tx := range txs {
-			if fl := tx.Proto().GetRawData().GetFeeLimit(); fl > 0 {
-				gasLimitInBlock += uint64(fl)
-			}
+			gasLimitInBlock += tx.Proto().GetRawData().GetFeeLimit()
 			if i < len(infos) && infos[i] != nil && infos[i].Receipt != nil && infos[i].Receipt.EnergyUsageTotal > 0 {
 				gasUsedInBlock += uint64(infos[i].Receipt.EnergyUsageTotal)
 			}
@@ -1788,7 +1803,7 @@ func blockToRPCWithInfo(b *types.Block, fullTx bool, infos []*corepb.Transaction
 		TotalDifficulty:  "0x0",
 		ExtraData:        "0x",
 		Size:             hexUint64(sizeBytes),
-		GasLimit:         hexUint64(gasLimitInBlock),
+		GasLimit:         hexUint64(uint64(gasLimitInBlock)),
 		GasUsed:          hexUint64(gasUsedInBlock),
 		Nonce:            "0x0000000000000000",
 		Sha3Uncles:       "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
