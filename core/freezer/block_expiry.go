@@ -288,9 +288,16 @@ func (r *Runner) blockExpiryFloor() uint64 {
 			floor = tail
 		}
 	}
-	if store, ok := r.freezer.(BlockExpiryStore); ok {
-		if tail, err := store.Tail(); err == nil && tail > floor {
-			floor = tail
+	if r.freezer != nil {
+		if tailer, ok := r.freezer.(rawdb.AncientTailReader); ok {
+			if tail, err := tailer.Tail(); err == nil && tail > floor {
+				floor = tail
+			}
+		}
+		if v2Tailer, ok := r.freezer.(interface{ V2Tail() uint64 }); ok {
+			if tail := v2Tailer.V2Tail(); tail > floor {
+				floor = tail
+			}
 		}
 	}
 	return floor
@@ -1053,6 +1060,20 @@ func (r *Runner) hasUnresolvedV2Publication() bool {
 	return ok && checker.HasUnresolvedV2Publication()
 }
 
+type v2CoverageReader interface {
+	V2Coverage() uint64
+}
+
+func (r *Runner) v2Coverage() (uint64, bool) {
+	if r == nil || r.freezer == nil {
+		return 0, false
+	}
+	if covReader, ok := r.freezer.(v2CoverageReader); ok {
+		return covReader.V2Coverage(), true
+	}
+	return 0, false
+}
+
 func (r *Runner) checkCanAdvanceExpiredV2Range(from, to uint64) error {
 	if checker, ok := r.freezer.(interface{ CanAdvanceExpiredV2Range(from, to uint64) error }); ok {
 		return checker.CanAdvanceExpiredV2Range(from, to)
@@ -1065,14 +1086,34 @@ func (r *Runner) checkCanAdvanceExpiredV2Range(from, to uint64) error {
 		if dir == "" {
 			return fmt.Errorf("freezer: empty ancient datadir blocks direct expiry [%d,%d)", from, to)
 		}
+		var statsV2Cov uint64
+		if statsReader, ok := r.freezer.(rawdb.AncientStatsReader); ok {
+			stats, statsErr := statsReader.Stats()
+			if statsErr != nil {
+				return fmt.Errorf("freezer: inspect store stats before direct expiry [%d,%d): %w", from, to, statsErr)
+			}
+			if stats.PendingManifestRewrite {
+				return fmt.Errorf("freezer: %w manifest replacement blocks direct expiry [%d,%d)", rawdbfreezer.ErrUnresolvedV2Publication, from, to)
+			}
+			statsV2Cov = stats.V2Coverage
+		}
 		var installedCov, installedTail uint64
-		if compactor, ok := r.freezer.(V2Compactor); ok {
-			installedCov = compactor.V2Coverage()
+		if cov, ok := r.v2Coverage(); ok {
+			installedCov = cov
+		} else {
+			installedCov = statsV2Cov
 		}
 		if store, ok := r.freezer.(BlockExpiryStore); ok {
 			installedTail = store.V2Tail()
 		}
-		return rawdbfreezer.CheckDirectV2ExpiryOnDisk(dir, installedCov, installedTail, from, to)
+		matchingRetryAhead, err := rawdbfreezer.CheckDirectV2ExpiryOnDiskState(dir, installedCov, installedTail, from, to)
+		if err != nil {
+			return err
+		}
+		if !matchingRetryAhead && r.hasUnresolvedV2Publication() {
+			return fmt.Errorf("freezer: %w blocks direct expiry [%d,%d)", rawdbfreezer.ErrUnresolvedV2Publication, from, to)
+		}
+		return nil
 	}
 	if checker, ok := r.freezer.(interface{ HasUnresolvedV2Publication() bool }); ok {
 		if checker.HasUnresolvedV2Publication() {
@@ -1095,13 +1136,26 @@ func (r *Runner) checkCanExpireV2Tail(targetTail uint64) error {
 		if dir == "" {
 			return fmt.Errorf("freezer: empty ancient datadir blocks tail expiry to %d", targetTail)
 		}
+		var statsV2Cov uint64
+		if statsReader, ok := r.freezer.(rawdb.AncientStatsReader); ok {
+			stats, statsErr := statsReader.Stats()
+			if statsErr != nil {
+				return fmt.Errorf("freezer: inspect store stats before tail expiry to %d: %w", targetTail, statsErr)
+			}
+			if stats.PendingManifestRewrite {
+				return fmt.Errorf("freezer: %w manifest replacement blocks V2 tail expiry to %d", rawdbfreezer.ErrUnresolvedV2Publication, targetTail)
+			}
+			statsV2Cov = stats.V2Coverage
+		}
 		var (
 			installedCov  uint64
 			installedTail uint64
 			candidateTail uint64
 		)
-		if compactor, ok := r.freezer.(V2Compactor); ok {
-			installedCov = compactor.V2Coverage()
+		if cov, ok := r.v2Coverage(); ok {
+			installedCov = cov
+		} else {
+			installedCov = statsV2Cov
 		}
 		if store, ok := r.freezer.(BlockExpiryStore); ok {
 			installedTail = store.V2Tail()
@@ -1119,8 +1173,14 @@ func (r *Runner) checkCanExpireV2Tail(targetTail uint64) error {
 		if diskCov > installedCov {
 			return fmt.Errorf("freezer: cannot expire V2 tail while %w exists through %d (installed %d)", rawdbfreezer.ErrUnresolvedV2Publication, diskCov, installedCov)
 		}
-		if diskTail > installedTail && (installedCov == 0 || candidateTail < diskTail) {
-			return fmt.Errorf("freezer: cannot expire V2 tail to %d below %w tail %d", candidateTail, rawdbfreezer.ErrUnresolvedV2Publication, diskTail)
+		if diskTail > installedTail {
+			if installedCov == 0 || candidateTail < diskTail {
+				return fmt.Errorf("freezer: cannot expire V2 tail to %d below %w tail %d", candidateTail, rawdbfreezer.ErrUnresolvedV2Publication, diskTail)
+			}
+			return nil
+		}
+		if r.hasUnresolvedV2Publication() {
+			return fmt.Errorf("freezer: %w blocks V2 tail expiry to %d", rawdbfreezer.ErrUnresolvedV2Publication, targetTail)
 		}
 		return nil
 	}
@@ -1137,27 +1197,59 @@ func (r *Runner) checkCanTruncateV1Tail(targetTail uint64) error {
 	if checker, ok := r.freezer.(interface{ CanTruncateTail(uint64) error }); ok {
 		return checker.CanTruncateTail(targetTail)
 	}
-	return r.checkCanExpireV2Tail(targetTail)
+	if err := r.checkCanExpireV2Tail(targetTail); err != nil {
+		return err
+	}
+	statsReader, ok := r.freezer.(rawdb.AncientStatsReader)
+	if !ok {
+		return fmt.Errorf("freezer: store lacks V1 tail truncation eligibility inspection capability for tail %d", targetTail)
+	}
+	stats, err := statsReader.Stats()
+	if err != nil {
+		return fmt.Errorf("freezer: inspect V1 table stats before tail truncation to %d: %w", targetTail, err)
+	}
+	if stats.ReadOnly {
+		return errors.New("freezer: cannot truncate V1 tail on read-only store")
+	}
+	if len(stats.Tables) == 0 {
+		return fmt.Errorf("freezer: store lacks V1 table prunability inspection capability for tail truncation to %d", targetTail)
+	}
+	if targetTail > stats.Head {
+		return errors.New("tail truncation above head")
+	}
+	if stats.V2Coverage > 0 && targetTail > stats.V2Coverage {
+		return fmt.Errorf("tail truncation %d exceeds immutable V2 coverage %d", targetTail, stats.V2Coverage)
+	}
+	for _, table := range stats.Tables {
+		if !table.Prunable {
+			return fmt.Errorf("freezer table %s is not prunable", table.Name)
+		}
+		if targetTail > table.Head {
+			return errors.New("tail truncation above head")
+		}
+	}
+	return nil
 }
 
 // canResolvePendingExpiryInThisPass reports whether a subsequent step in the
 // current OnePass() can complete an unresolved V2 publication (direct V2
 // manifest recovery, direct hot expiry retry, or retained V2 tail expiry retry)
 // before old-tail cleanup reconciliation should run.
-func (r *Runner) canResolvePendingExpiryInThisPass(store BlockExpiryStore, freezeFromN, solid, freezeTo uint64, hasStage bool, stageTail uint64) bool {
+func (r *Runner) canResolvePendingExpiryInThisPass(store BlockExpiryStore, freezeFromN, solid, freezeTo uint64, hasStageAheadPrechecked bool) bool {
 	if store == nil || !r.blockExpiryEnabled() {
 		return false
+	}
+	if hasStageAheadPrechecked {
+		// preflightDirectExpiryState already verified bounds, dependent stages,
+		// direct layout, and checkCanAdvanceExpiredV2Range for this stage-ahead
+		// recovery; it runs independently of ordinary promotion admission.
+		return true
 	}
 	if r.canDeferExpiryForDirectRecovery(freezeFromN, freezeTo) {
 		return true
 	}
 	if r.cfg.V2Enabled && r.cfg.DirectV2 {
 		if directAppender, ok := r.freezer.(V2DirectAppender); ok && directAppender.CanAppendV2Direct(freezeFromN) {
-			if hasStage && stageTail > freezeFromN {
-				// preflightDirectExpiryState already validated bounds and
-				// checkCanAdvanceExpiredV2Range for this stage-ahead retry.
-				return true
-			}
 			if r.cfg.V2SegmentBlocks > 0 &&
 				(r.cfg.V2PromotionAllowed == nil || r.cfg.V2PromotionAllowed()) &&
 				freezeTo >= freezeFromN &&
@@ -1172,9 +1264,13 @@ func (r *Runner) canResolvePendingExpiryInThisPass(store BlockExpiryStore, freez
 			}
 		}
 	}
-	var v2Coverage uint64
-	if compactor, ok := r.freezer.(V2Compactor); ok {
-		v2Coverage = compactor.V2Coverage()
+	v2Coverage, hasV2Cov := r.v2Coverage()
+	if !hasV2Cov {
+		if statsReader, ok := r.freezer.(rawdb.AncientStatsReader); ok {
+			if stats, err := statsReader.Stats(); err == nil {
+				v2Coverage = stats.V2Coverage
+			}
+		}
 	}
 	if v2Coverage > store.V2Tail() {
 		if expireTarget, err := r.retainedV2ExpiryTarget(store, v2Coverage, solid, freezeTo); err == nil {
@@ -1387,18 +1483,19 @@ func (r *Runner) reconcileStageAheadDirectExpiryWithPrecheck(freezeFromN, solid,
 // are reconciled once per (v2Tail, txTail, txCov) state so subsequent clean
 // passes avoid repeated ExpireV2Tail locks and manifest directory scans.
 func (r *Runner) reconcilePendingV2Expiry(store BlockExpiryStore) error {
-	return r.reconcilePendingV2ExpiryWithDefer(store, nil)
+	_, err := r.reconcilePendingV2ExpiryWithDefer(store, nil)
+	return err
 }
 
-func (r *Runner) reconcilePendingV2ExpiryWithDefer(store BlockExpiryStore, canDefer func() bool) error {
+func (r *Runner) reconcilePendingV2ExpiryWithDefer(store BlockExpiryStore, canDefer func() bool) (deferred bool, err error) {
 	if store == nil {
-		return nil
+		return false, nil
 	}
 	v2Tail := store.V2Tail()
 	if v2Tail == 0 {
 		r.v2ExpiryReconcilePending.Store(false)
 		r.clearReconciledV2ExpiryState()
-		return nil
+		return false, nil
 	}
 	var (
 		hasTxCov  bool
@@ -1423,24 +1520,24 @@ func (r *Runner) reconcilePendingV2ExpiryWithDefer(store BlockExpiryStore, canDe
 		}
 	}
 	if !needReconcile {
-		return nil
+		return false, nil
 	}
 	if canErr := r.checkCanExpireV2Tail(v2Tail); canErr != nil {
 		if errors.Is(canErr, rawdbfreezer.ErrUnresolvedV2Publication) && canDefer != nil && canDefer() {
-			return nil
+			return true, nil
 		}
 		r.v2ExpiryReconcilePending.Store(true)
 		r.clearReconciledV2ExpiryState()
-		return fmt.Errorf("freezer: reconcile expired ancient V2 tail %d: %w", v2Tail, canErr)
+		return false, fmt.Errorf("freezer: reconcile expired ancient V2 tail %d: %w", v2Tail, canErr)
 	}
 	if _, _, _, err := store.ExpireV2Tail(v2Tail); err != nil {
 		r.v2ExpiryReconcilePending.Store(true)
 		r.clearReconciledV2ExpiryState()
-		return fmt.Errorf("freezer: reconcile expired ancient V2 tail %d: %w", v2Tail, err)
+		return false, fmt.Errorf("freezer: reconcile expired ancient V2 tail %d: %w", v2Tail, err)
 	}
 	r.v2ExpiryReconcilePending.Store(false)
 	r.noteCleanV2ExpiryReconciliation(v2Tail)
-	return nil
+	return false, nil
 }
 
 func (r *Runner) retainedV2ExpiryTarget(store BlockExpiryStore, v2Coverage, solid, freezeTo uint64) (uint64, error) {
@@ -1493,10 +1590,10 @@ func (r *Runner) retainedV2ExpiryTarget(store BlockExpiryStore, v2Coverage, soli
 // pinned in hot KV before block 0 leaves ancient, and any remaining hot tx-*,
 // bh-*, bsr-*, bt-*, or sb-* rows for the expired prefix are cleaned up first.
 func (r *Runner) expireRetainedAncient(solid, freezeTo uint64) (uint64, error) {
-	return r.expireRetainedAncientWithDefer(solid, freezeTo, nil)
+	return r.expireRetainedAncientWithDefer(solid, freezeTo, nil, 0, false)
 }
 
-func (r *Runner) expireRetainedAncientWithDefer(solid, freezeTo uint64, canDefer func() bool) (uint64, error) {
+func (r *Runner) expireRetainedAncientWithDefer(solid, freezeTo uint64, canDefer func() bool, deferredReconcileTail uint64, hasDeferredReconcile bool) (uint64, error) {
 	if !r.blockExpiryEnabled() {
 		return 0, nil
 	}
@@ -1504,9 +1601,13 @@ func (r *Runner) expireRetainedAncientWithDefer(solid, freezeTo uint64, canDefer
 	if !ok {
 		return 0, nil
 	}
-	var v2Coverage uint64
-	if compactor, ok := r.freezer.(V2Compactor); ok {
-		v2Coverage = compactor.V2Coverage()
+	v2Coverage, hasV2Cov := r.v2Coverage()
+	if !hasV2Cov {
+		if statsReader, ok := r.freezer.(rawdb.AncientStatsReader); ok {
+			if stats, statsErr := statsReader.Stats(); statsErr == nil && stats.V2Coverage > 0 {
+				v2Coverage = stats.V2Coverage
+			}
+		}
 	}
 	expireTarget, err := r.retainedV2ExpiryTarget(store, v2Coverage, solid, freezeTo)
 	if err != nil {
@@ -1524,7 +1625,11 @@ func (r *Runner) expireRetainedAncientWithDefer(solid, freezeTo uint64, canDefer
 			alignedTarget = store.ExpirableV2Tail(v2Coverage)
 		}
 		if alignedTarget <= currentTail {
-			return 0, r.reconcilePendingV2ExpiryWithDefer(store, canDefer)
+			if hasDeferredReconcile && currentTail == deferredReconcileTail {
+				return 0, nil
+			}
+			_, recErr := r.reconcilePendingV2ExpiryWithDefer(store, canDefer)
+			return 0, recErr
 		}
 		if err := r.checkCanExpireV2Tail(alignedTarget); err != nil {
 			return 0, err

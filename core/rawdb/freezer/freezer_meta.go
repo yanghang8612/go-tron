@@ -31,12 +31,23 @@ const (
 	freezerTableV1 = 1              // Initial version of metadata struct
 	freezerTableV2 = 2              // Add field: 'flushOffset'
 	freezerVersion = freezerTableV2 // The current used version
+
+	// Crash-atomic metadata temporary files use an unambiguous gtron-owned
+	// infix + digits-only random token + ".tmp" suffix so orphan cleanup can
+	// never collide with legitimate table files (.ridx/.cidx/.meta/.rdat/.cdat)
+	// or unrelated dotfiles in the ancient directory.
+	freezerMetaTempInfix  = ".meta.gtron-tmp-"
+	freezerMetaTempSuffix = ".tmp"
 )
 
 var (
 	freezerMetaWriteHook func(file *os.File, tail uint64, offset int64, sync bool) error
 	freezerMetaSyncHook  func(file *os.File) error
 	freezerMetaSyncDir   = syncDir
+	// freezerMetaFaultHook, when non-nil in tests, injects faults at distinct
+	// stages of crash-atomic metadata replacement ("after_partial_write",
+	// "after_tmp_sync", "before_reopen", "before_dir_sync").
+	freezerMetaFaultHook func(stage, metaPath, tmpPath string, tmpFile *os.File) error
 )
 
 // freezerTableMeta is a collection of additional properties that describe the
@@ -44,8 +55,9 @@ var (
 // them to be automatically corrected after an error occurs without significantly
 // impacting overall correctness.
 type freezerTableMeta struct {
-	file    *os.File // file handler of metadata
-	version uint16   // version descriptor of the freezer table
+	file     *os.File // file handler of metadata
+	readonly bool     // when true, refuse all metadata mutations and temp-file writes
+	version  uint16   // version descriptor of the freezer table
 
 	// virtualTail represents the number of items marked as deleted. It is
 	// calculated as the sum of items removed from the table and the items
@@ -133,28 +145,42 @@ func decodeV2(file *os.File) *freezerTableMeta {
 }
 
 // newMetadata initializes the metadata object, either by loading it from the file
-// or by constructing a new one from scratch.
-func newMetadata(file *os.File) (*freezerTableMeta, error) {
+// or by constructing a new one from scratch. In read-only mode, uninitialized
+// zero-byte metadata is rejected without writing to disk.
+func newMetadata(file *os.File, readonly bool) (*freezerTableMeta, error) {
 	stat, err := file.Stat()
 	if err != nil {
 		return nil, err
 	}
 	if stat.Size() == 0 {
+		if readonly {
+			return nil, errReadOnly
+		}
 		m := &freezerTableMeta{
 			file:        file,
+			readonly:    false,
 			version:     freezerTableV2,
 			virtualTail: 0,
 			flushOffset: 0,
 		}
 		if _, err := m.writeValues(0, 0, true); err != nil {
+			// If writeValues already swapped m.file to a newly reopened
+			// descriptor before failing post-rename sync, close it here so the
+			// caller (which only holds the original stale file pointer) does
+			// not leak the replacement descriptor.
+			if m.file != nil && m.file != file {
+				_ = m.file.Close()
+			}
 			return nil, err
 		}
 		return m, nil
 	}
 	if m := decodeV2(file); m != nil {
+		m.readonly = readonly
 		return m, nil
 	}
 	if m := decodeV1(file); m != nil {
+		m.readonly = readonly
 		return m, nil // legacy metadata
 	}
 	return nil, errors.New("failed to decode metadata")
@@ -191,10 +217,46 @@ func (m *freezerTableMeta) setFlushOffset(offset int64, sync bool) error {
 	return nil
 }
 
+// isRecognizedPermanentV1TableFile reports whether fileName is a permanent V1
+// index, metadata, or data-shard file for any freezer table.
+func isRecognizedPermanentV1TableFile(fileName string) bool {
+	if strings.HasSuffix(fileName, ".cidx") || strings.HasSuffix(fileName, ".ridx") || strings.HasSuffix(fileName, ".meta") {
+		return true
+	}
+	_, _, isShard := parseV1TableShardName(fileName)
+	return isShard
+}
+
+// isOwnedOrphanMetaTemp reports whether fileName matches the exact temp file
+// naming convention created by writeValues for tableName:
+//
+//	"." + tableName + ".meta.gtron-tmp-<digits>.tmp"
+//
+// Recognized permanent table files and non-digit suffixes are never matched.
+func isOwnedOrphanMetaTemp(fileName, tableName string) bool {
+	if isRecognizedPermanentV1TableFile(fileName) {
+		return false
+	}
+	prefix := "." + tableName + freezerMetaTempInfix
+	if !strings.HasPrefix(fileName, prefix) || !strings.HasSuffix(fileName, freezerMetaTempSuffix) {
+		return false
+	}
+	if len(fileName) <= len(prefix)+len(freezerMetaTempSuffix) {
+		return false
+	}
+	token := fileName[len(prefix) : len(fileName)-len(freezerMetaTempSuffix)]
+	for i := 0; i < len(token); i++ {
+		if token[i] < '0' || token[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // cleanupOrphanMetaTemps removes leftover crash-atomic metadata temporary
-// files (".<name>.meta.tmp.*") for a table during writable startup.
+// files (".<name>.meta.gtron-tmp-<digits>.tmp") for a table during writable
+// startup while excluding all recognized permanent table files.
 func cleanupOrphanMetaTemps(dir, tableName string) {
-	prefix := "." + tableName + ".meta.tmp."
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -203,7 +265,7 @@ func cleanupOrphanMetaTemps(dir, tableName string) {
 		if entry.IsDir() {
 			continue
 		}
-		if strings.HasPrefix(entry.Name(), prefix) {
+		if isOwnedOrphanMetaTemp(entry.Name(), tableName) {
 			_ = os.Remove(filepath.Join(dir, entry.Name()))
 		}
 	}
@@ -214,6 +276,9 @@ func cleanupOrphanMetaTemps(dir, tableName string) {
 // handle re-open, and parent-directory fsync without mutating cached metadata
 // fields before persistence succeeds.
 func (m *freezerTableMeta) writeValues(tail uint64, offset int64, sync bool) (bool, error) {
+	if m.readonly {
+		return false, errReadOnly
+	}
 	if freezerMetaWriteHook != nil {
 		if err := freezerMetaWriteHook(m.file, tail, offset, sync); err != nil {
 			return false, err
@@ -235,7 +300,8 @@ func (m *freezerTableMeta) writeValues(tail uint64, offset int64, sync bool) (bo
 	}
 	metaPath := m.file.Name()
 	dir := filepath.Dir(metaPath)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(metaPath)+".tmp.*")
+	tableName := strings.TrimSuffix(filepath.Base(metaPath), ".meta")
+	tmp, err := os.CreateTemp(dir, "."+tableName+freezerMetaTempInfix+"*"+freezerMetaTempSuffix)
 	if err != nil {
 		return false, err
 	}
@@ -244,12 +310,40 @@ func (m *freezerTableMeta) writeValues(tail uint64, offset int64, sync bool) (bo
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
 	}
-	if _, err := tmp.Write(buf.Bytes()); err != nil {
-		cleanupTmp()
-		return false, err
+	payload := buf.Bytes()
+	if freezerMetaFaultHook != nil {
+		split := len(payload) / 2
+		if split == 0 && len(payload) > 0 {
+			split = 1
+		}
+		if split > 0 {
+			if _, err := tmp.Write(payload[:split]); err != nil {
+				cleanupTmp()
+				return false, err
+			}
+			if err := freezerMetaFaultHook("after_partial_write", metaPath, tmpPath, tmp); err != nil {
+				cleanupTmp()
+				return false, err
+			}
+		}
+		if _, err := tmp.Write(payload[split:]); err != nil {
+			cleanupTmp()
+			return false, err
+		}
+	} else {
+		if _, err := tmp.Write(payload); err != nil {
+			cleanupTmp()
+			return false, err
+		}
 	}
 	if sync {
 		if err := tmp.Sync(); err != nil {
+			cleanupTmp()
+			return false, err
+		}
+	}
+	if freezerMetaFaultHook != nil {
+		if err := freezerMetaFaultHook("after_tmp_sync", metaPath, tmpPath, tmp); err != nil {
 			cleanupTmp()
 			return false, err
 		}
@@ -262,6 +356,11 @@ func (m *freezerTableMeta) writeValues(tail uint64, offset int64, sync bool) (bo
 		_ = os.Remove(tmpPath)
 		return false, err
 	}
+	if freezerMetaFaultHook != nil {
+		if err := freezerMetaFaultHook("before_reopen", metaPath, tmpPath, nil); err != nil {
+			return true, err
+		}
+	}
 	newFile, err := os.OpenFile(metaPath, os.O_RDWR, 0644)
 	if err != nil {
 		return true, err
@@ -271,6 +370,11 @@ func (m *freezerTableMeta) writeValues(tail uint64, offset int64, sync bool) (bo
 	_ = oldFile.Close()
 	if !sync {
 		return true, nil
+	}
+	if freezerMetaFaultHook != nil {
+		if err := freezerMetaFaultHook("before_dir_sync", metaPath, tmpPath, newFile); err != nil {
+			return true, err
+		}
 	}
 	if freezerMetaSyncHook != nil {
 		if err := freezerMetaSyncHook(m.file); err != nil {

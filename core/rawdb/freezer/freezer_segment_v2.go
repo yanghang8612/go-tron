@@ -1871,6 +1871,14 @@ func (s *v2Store) dropExpiredSegmentsLocked(newTail uint64) ([]*v2SegmentReader,
 
 var durableV2CoverageScanCount atomic.Uint64
 
+// DurableV2CoverageScanCount returns the cumulative number of on-disk V2
+// manifest directory enumerations across both durableV2StateOnDisk and
+// maxV2ManifestCoverageOnDisk (used by tests to assert O(1) fast paths and
+// absence of redundant manifest scans).
+func DurableV2CoverageScanCount() uint64 {
+	return durableV2CoverageScanCount.Load()
+}
+
 // durableV2CoverageOnDisk inspects durable V2 metadata (v2/tail.json and
 // v2/manifests/*.json) to determine the highest published V2 block coverage on
 // disk. TruncateHead checks this alongside live V2Coverage so a migration that
@@ -1929,6 +1937,7 @@ func durableV2StateOnDisk(ancientDir string) (tail uint64, maxCoverage uint64, e
 // v2/tail.json) so pending tail-advance retries can verify that no unpublished
 // or un-installed segment manifest exists above installed coverage.
 func maxV2ManifestCoverageOnDisk(ancientDir string) (uint64, error) {
+	durableV2CoverageScanCount.Add(1)
 	manifestDir := filepath.Join(ancientDir, "v2", "manifests")
 	entries, err := os.ReadDir(manifestDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -1982,30 +1991,44 @@ func DurableV2StateOnDisk(ancientDir string) (tail, coverage uint64, err error) 
 // {Tail: to, Head: to} with no manifests exceeding installedCov is permitted
 // for retry.
 func CheckDirectV2ExpiryOnDisk(ancientDir string, installedCov, installedTail, from, to uint64) error {
+	_, err := CheckDirectV2ExpiryOnDiskState(ancientDir, installedCov, installedTail, from, to)
+	return err
+}
+
+// CheckDirectV2ExpiryOnDiskState performs the same non-mutating on-disk direct
+// expiry validation as CheckDirectV2ExpiryOnDisk and also reports whether disk
+// holds a matching ahead-of-live tail retry (exact direct retry or matching
+// retained-prefix tail advance). Callers that additionally observe a live
+// HasUnresolvedV2Publication() == true when matchingRetryAhead == false can
+// therefore fail closed on same-bounds manifest replacement conflicts.
+func CheckDirectV2ExpiryOnDiskState(ancientDir string, installedCov, installedTail, from, to uint64) (matchingRetryAhead bool, err error) {
 	maxManifestCov, err := maxV2ManifestCoverageOnDisk(ancientDir)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if maxManifestCov > installedCov {
-		return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w exists through %d (installed %d)", from, to, ErrUnresolvedV2Publication, maxManifestCov, installedCov)
+		return false, fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w exists through %d (installed %d)", from, to, ErrUnresolvedV2Publication, maxManifestCov, installedCov)
 	}
 	tailState, hasTail, err := readV2TailState(filepath.Join(ancientDir, "v2"))
 	if err != nil {
-		return err
+		return false, err
 	}
 	if hasTail {
 		exactRetry := from == installedCov && tailState.Tail == to && tailState.Head == to
 		matchingRetainedPrefix := from == installedCov && tailState.Head <= installedCov && tailState.Tail <= from
 		if !exactRetry {
 			if tailState.Head > installedCov || tailState.Tail > installedCov {
-				return fmt.Errorf("ancient V2: %w tail state [%d,%d) conflicts with direct expiry [%d,%d)", ErrUnresolvedV2Publication, tailState.Tail, tailState.Head, from, to)
+				return false, fmt.Errorf("ancient V2: %w tail state [%d,%d) conflicts with direct expiry [%d,%d)", ErrUnresolvedV2Publication, tailState.Tail, tailState.Head, from, to)
 			}
 			if tailState.Tail > installedTail && !matchingRetainedPrefix {
-				return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w tail %d exceeds installed tail %d", from, to, ErrUnresolvedV2Publication, tailState.Tail, installedTail)
+				return false, fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w tail %d exceeds installed tail %d", from, to, ErrUnresolvedV2Publication, tailState.Tail, installedTail)
 			}
 		}
+		if tailState.Tail > installedTail || tailState.Head > installedCov {
+			matchingRetryAhead = true
+		}
 	}
-	return nil
+	return matchingRetryAhead, nil
 }
 
 // durableV2ManifestSegmentPaths returns the cleaned paths of all segment files

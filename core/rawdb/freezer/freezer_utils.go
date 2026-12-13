@@ -11,6 +11,7 @@
 package freezer
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -145,10 +146,23 @@ func openFreezerFileTruncated(filename string) (*os.File, error) {
 	return os.OpenFile(filename, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
 }
 
-// truncateFreezerFile resizes a freezer table file and seeks to the end.
+// truncateFreezerFile shortens a freezer table file to size and seeks to the
+// end. It never extends a shorter file with zero bytes.
 func truncateFreezerFile(file *os.File, size int64) error {
-	if err := file.Truncate(size); err != nil {
+	if size < 0 {
+		return fmt.Errorf("freezer file %s cannot truncate to negative size %d", file.Name(), size)
+	}
+	stat, err := file.Stat()
+	if err != nil {
 		return err
+	}
+	if size > stat.Size() {
+		return fmt.Errorf("freezer file %s cannot extend short file (%d bytes < target %d)", file.Name(), stat.Size(), size)
+	}
+	if size < stat.Size() {
+		if err := file.Truncate(size); err != nil {
+			return err
+		}
 	}
 	// Seek to end for append
 	if _, err := file.Seek(0, io.SeekEnd); err != nil {

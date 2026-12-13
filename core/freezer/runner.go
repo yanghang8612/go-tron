@@ -2175,6 +2175,21 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 		leftoverLo := uint64(0)
 		if r.blockExpiryEnabled() {
 			leftoverLo = 1
+		} else {
+			if tailer, ok := r.freezer.(rawdb.AncientTailReader); ok {
+				ancientTail, tailErr := tailer.Tail()
+				if tailErr != nil {
+					return 0, fmt.Errorf("freezer: read ancient tail before crash-leftover sweep: %w", tailErr)
+				}
+				if ancientTail > 0 {
+					leftoverLo = 1
+				}
+			}
+			if leftoverLo == 0 {
+				if v2Tailer, ok := r.freezer.(interface{ V2Tail() uint64 }); ok && v2Tailer.V2Tail() > 0 {
+					leftoverLo = 1
+				}
+			}
 		}
 		leftoverHi := freezeFromN - 1
 		if leftoverHi >= leftoverLo {
@@ -2241,17 +2256,26 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 			r.blockExpiryErrors.Add(1)
 			return 0, preflightErr
 		}
-		var deferPendingExpiry func() bool
+		var (
+			deferPendingExpiry    func() bool
+			deferredReconcileTail uint64
+			hasDeferredReconcile  bool
+		)
 		if store, ok := r.freezer.(BlockExpiryStore); ok {
 			tailBeforeReconcile := store.V2Tail()
 			deferPendingExpiry = func() bool {
-				return r.canResolvePendingExpiryInThisPass(store, freezeFromN, uint64(solid), freezeTo, hasStage, stageTail)
+				return r.canResolvePendingExpiryInThisPass(store, freezeFromN, uint64(solid), freezeTo, hasStageAheadPrechecked)
 			}
-			if err := r.reconcilePendingV2ExpiryWithDefer(store, deferPendingExpiry); err != nil {
+			deferred, err := r.reconcilePendingV2ExpiryWithDefer(store, deferPendingExpiry)
+			if err != nil {
 				if !errors.Is(err, errRunnerStopping) {
 					r.blockExpiryErrors.Add(1)
 				}
 				return 0, err
+			}
+			if deferred {
+				deferredReconcileTail = store.V2Tail()
+				hasDeferredReconcile = true
 			}
 			if store.V2Tail() != tailBeforeReconcile {
 				hasStageAheadPrechecked = false
@@ -2284,11 +2308,18 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 				}
 			}
 		}
-		if expiredRetained, expErr := r.expireRetainedAncientWithDefer(uint64(solid), freezeTo, deferPendingExpiry); expErr != nil {
-			hasStageAheadPrechecked = false
-			if errors.Is(expErr, rawdbfreezer.ErrUnresolvedV2Publication) && r.canDeferExpiryForDirectRecovery(freezeFromN, freezeTo) {
+		var tailBeforeRetained uint64
+		if store, ok := r.freezer.(BlockExpiryStore); ok {
+			tailBeforeRetained = store.V2Tail()
+		}
+		if expiredRetained, expErr := r.expireRetainedAncientWithDefer(uint64(solid), freezeTo, deferPendingExpiry, deferredReconcileTail, hasDeferredReconcile); expErr != nil {
+			if store, ok := r.freezer.(BlockExpiryStore); ok && store.V2Tail() != tailBeforeRetained {
+				hasStageAheadPrechecked = false
+			}
+			if errors.Is(expErr, rawdbfreezer.ErrUnresolvedV2Publication) && (hasStageAheadPrechecked || r.canDeferExpiryForDirectRecovery(freezeFromN, freezeTo)) {
 				log.Warn("Deferring retained block expiry until unresolved direct V2 publication is recovered", "from", freezeFromN, "err", expErr)
 			} else {
+				hasStageAheadPrechecked = false
 				if !errors.Is(expErr, errRunnerStopping) {
 					r.blockExpiryErrors.Add(1)
 				}

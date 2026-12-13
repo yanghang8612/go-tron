@@ -291,6 +291,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 			return result, fmt.Errorf("ancient V2: direct append at %d requires a fully reclaimed V1 suffix", start)
 		}
 	} else if !options.KeepV1 && f.tail.Load() < start {
+		if err := f.verifyPersistedV2Reclaimable(start); err != nil {
+			return result, fmt.Errorf("ancient V2 verify before V1 tail reclaim: %w", err)
+		}
 		if err := f.syncLivePublishedV2Dirs(options.Tables); err != nil {
 			return result, fmt.Errorf("ancient V2 sync before V1 tail reclaim: %w", err)
 		}

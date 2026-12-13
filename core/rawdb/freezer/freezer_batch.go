@@ -152,9 +152,22 @@ func (batch *freezerTableBatch) AppendRaw(item uint64, blob []byte) error {
 	return batch.appendItem(encItem)
 }
 
+func checkFreezerIndexEndOffset(tableName string, itemOffset, itemSize int64) error {
+	if itemSize < 0 || itemOffset < 0 {
+		return fmt.Errorf("freezer table %s negative item bounds offset=%d size=%d", tableName, itemOffset, itemSize)
+	}
+	if itemSize > math.MaxUint32 || itemOffset > math.MaxUint32-itemSize {
+		return fmt.Errorf("freezer table %s encoded end offset exceeds 32-bit index limit %d (offset=%d size=%d)", tableName, uint64(math.MaxUint32), itemOffset, itemSize)
+	}
+	return nil
+}
+
 func (batch *freezerTableBatch) appendItem(data []byte) error {
 	// Check if item fits into current data file.
 	itemSize := int64(len(data))
+	if err := checkFreezerIndexEndOffset(batch.t.name, 0, itemSize); err != nil {
+		return err
+	}
 	itemOffset := batch.t.headBytes + int64(len(batch.dataBuffer))
 	if batch.curItem == batch.t.itemOffset.Load() && itemOffset > 0 {
 		// The compacted index is empty while the current head shard still
@@ -166,7 +179,7 @@ func (batch *freezerTableBatch) appendItem(data []byte) error {
 		}
 		itemOffset = batch.t.headBytes + int64(len(batch.dataBuffer))
 	}
-	if itemSize > 0 && itemOffset > 0 && itemOffset+itemSize > int64(batch.t.maxFileSize) {
+	if itemSize > 0 && itemOffset > 0 && (itemOffset+itemSize > int64(batch.t.maxFileSize) || itemOffset > math.MaxUint32-itemSize) {
 		// It doesn't fit in the non-empty head shard, go to next file first.
 		if (len(batch.dataBuffer) > 0 || len(batch.indexBuffer) > 0) && batch.beforeEagerCommit != nil {
 			if err := batch.beforeEagerCommit(); err != nil {
@@ -180,6 +193,9 @@ func (batch *freezerTableBatch) appendItem(data []byte) error {
 			return err
 		}
 		itemOffset = 0
+	}
+	if err := checkFreezerIndexEndOffset(batch.t.name, itemOffset, itemSize); err != nil {
+		return err
 	}
 
 	// Put data to buffer.

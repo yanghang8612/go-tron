@@ -144,31 +144,32 @@ type Freezer struct {
 	// uses truncateTailLocked for its own post-publication reclamation.
 	tailMutation sync.Mutex
 
-	readonly                   bool
-	tables                     map[string]*freezerTable // Data tables for storing everything
-	v2                         *v2Store                 // Immutable Zstd segment prefix, if present
-	txIndex                    *TransactionIndexStore   // Immutable transaction hash -> location runs
-	v2Tail                     atomic.Uint64            // Monotonic logical V2 tail preserved across Close()
-	v2DurableCoverage          atomic.Uint64            // Monotonic high-water durable V2 coverage published on disk
-	v2PublishPending           atomic.Bool              // Set before V2 manifest/tail publish; cleared only after durable install
-	v2OrphanTempsDirty         atomic.Bool              // True on open and after V2 build/publish errors; cleared after clean temp sweep
-	v2PendingTailAdvance       bool                     // True while AdvanceExpiredV2Range tail.json publish is unresolved (guarded by v2Mu)
-	v2PendingTailAdvanceFrom   uint64                   // Expected installed coverage for retrying pending AdvanceExpiredV2Range (guarded by v2Mu)
-	v2PendingTailAdvanceTo     uint64                   // Target tail/head for retrying pending AdvanceExpiredV2Range (guarded by v2Mu)
-	v2PendingManifestRewrite   bool                     // True while a same-bounds tx_infos manifest replacement is unresolved (guarded by v2Mu)
-	v1TruncateGen              atomic.Uint64            // Seqlock counter (odd during TruncateHead/rollback) isolating V1 readers from reuse
-	txIndexCleanupPending      atomic.Bool              // Retry pending orphan .gtxi cleanup on next tail expire
-	v2ExpiredSyncPending       atomic.Bool              // Lock-free mirror of unresolved V2 expiry cleanup or dir syncs
-	v2ExpiredSyncDirs          map[string]struct{}      // Post-unlink V2 dirs still awaiting syncDir (guarded by v2Migrate)
-	v2RewriteTxInfoSyncPending bool                     // Post-unlink v2/tx_infos dir still awaiting syncDir (guarded by v2Migrate)
-	pendingBatchDirSync        bool                     // Post-unlink batch-pending.json dir sync still pending (guarded by writeLock)
-	v1FamilyPersisted          bool                     // Durable v1-tables.json family marker written (guarded by writeLock)
-	repairStats                RepairStats
-	repairMetrics              freezerRepairMetrics
-	instanceLock               *flock.Flock // File-system lock to prevent double opens
-	closeOnce                  sync.Once
-	closed                     atomic.Bool
-	recoveryErr                atomic.Pointer[error]
+	readonly                      bool
+	tables                        map[string]*freezerTable // Data tables for storing everything
+	v2                            *v2Store                 // Immutable Zstd segment prefix, if present
+	txIndex                       *TransactionIndexStore   // Immutable transaction hash -> location runs
+	v2Tail                        atomic.Uint64            // Monotonic logical V2 tail preserved across Close()
+	v2DurableCoverage             atomic.Uint64            // Monotonic high-water durable V2 coverage published on disk
+	v2PublishPending              atomic.Bool              // Set before V2 manifest/tail publish; cleared only after durable install
+	v2OrphanTempsDirty            atomic.Bool              // True on open and after V2 build/publish errors; cleared after clean temp sweep
+	v2PendingTailAdvance          bool                     // True while AdvanceExpiredV2Range tail.json publish is unresolved (guarded by v2Mu)
+	v2PendingTailAdvanceFrom      uint64                   // Expected installed coverage for retrying pending AdvanceExpiredV2Range (guarded by v2Mu)
+	v2PendingTailAdvanceTo        uint64                   // Target tail/head for retrying pending AdvanceExpiredV2Range (guarded by v2Mu)
+	v2PendingManifestRewrite      bool                     // True while a same-bounds tx_infos manifest replacement is unresolved (guarded by v2Mu)
+	v1TruncateGen                 atomic.Uint64            // Seqlock counter (odd during TruncateHead/rollback) isolating V1 readers from reuse
+	txIndexCleanupPending         atomic.Bool              // Retry pending orphan .gtxi cleanup on next tail expire
+	v2ExpiredSyncPending          atomic.Bool              // Lock-free mirror of unresolved V2 expiry cleanup or dir syncs
+	v2ExpiredSyncDirs             map[string]struct{}      // Post-unlink V2 dirs still awaiting syncDir (guarded by v2Migrate)
+	v2RewriteTxInfoSyncPending    bool                     // Post-unlink v2/tx_infos dir still awaiting syncDir (guarded by v2Migrate)
+	v2RewriteManifestsSyncPending bool                     // Post-publish v2/manifests dir still awaiting syncDir (guarded by v2Migrate)
+	pendingBatchDirSync           bool                     // Post-unlink batch-pending.json dir sync still pending (guarded by writeLock)
+	v1FamilyPersisted             bool                     // Durable v1-tables.json family marker written (guarded by writeLock)
+	repairStats                   RepairStats
+	repairMetrics                 freezerRepairMetrics
+	instanceLock                  *flock.Flock // File-system lock to prevent double opens
+	closeOnce                     sync.Once
+	closed                        atomic.Bool
+	recoveryErr                   atomic.Pointer[error]
 
 	// Test-only hooks invoked immediately before Close acquires v2BuildMu,
 	// immediately after Close detaches f.v2 (before closing V1 tables),
@@ -305,17 +306,44 @@ func (f *Freezer) hasPendingManifestRewrite() bool {
 
 // hasPendingManifestRewriteConflict reports whether an unresolved same-bounds
 // tx_infos manifest replacement on disk diverges from the live installed V2
-// store. Acquires only leaf v2Mu.RLock (callback-safe).
+// store (including missing manifests for any live installed segment).
+// Acquires only leaf v2Mu.RLock (callback-safe).
 func (f *Freezer) hasPendingManifestRewriteConflict() (bool, error) {
 	if !f.hasPendingManifestRewrite() {
 		return false, nil
 	}
+	f.v2Mu.RLock()
+	var (
+		installedTail uint64
+		installedCov  uint64
+		expectedFiles = make(map[uint64]map[string]string)
+		expectedEnd   = make(map[uint64]uint64)
+	)
+	if f.v2 != nil {
+		installedTail = f.v2.tail
+		installedCov = f.v2.coverage
+		for kind, segs := range f.v2.segments {
+			for _, seg := range segs {
+				if seg.start+seg.count <= installedTail {
+					continue
+				}
+				tbls := expectedFiles[seg.start]
+				if tbls == nil {
+					tbls = make(map[string]string)
+					expectedFiles[seg.start] = tbls
+				}
+				tbls[kind] = filepath.Base(seg.path)
+				expectedEnd[seg.start] = seg.start + seg.count
+			}
+		}
+	}
+	f.v2Mu.RUnlock()
+
 	manifests, err := readV2Manifests(filepath.Join(f.datadir, "v2"))
 	if err != nil {
 		return false, fmt.Errorf("inspect ancient V2 manifests for pending rewrite: %w", err)
 	}
-	installedTail := f.V2Tail()
-	installedCov := f.V2Coverage()
+	seenStarts := make(map[uint64]struct{}, len(expectedFiles))
 	for _, m := range manifests {
 		end := m.Start + m.Count
 		if end <= installedTail {
@@ -324,13 +352,140 @@ func (f *Freezer) hasPendingManifestRewriteConflict() (bool, error) {
 		if end > installedCov {
 			return true, nil
 		}
+		expTables, ok := expectedFiles[m.Start]
+		if !ok || expectedEnd[m.Start] != end || len(m.Tables) != len(expTables) {
+			return true, nil
+		}
 		for kind, fileName := range m.Tables {
-			if !f.v2SegmentMatchesFile(kind, m.Start, fileName) {
+			if expTables[kind] != fileName {
 				return true, nil
 			}
 		}
+		seenStarts[m.Start] = struct{}{}
+	}
+	if len(seenStarts) != len(expectedFiles) {
+		return true, nil
 	}
 	return false, nil
+}
+
+// verifyPersistedV2Reclaimable confirms that the on-disk V2 store covering
+// [installedTail, installedCov) (>= targetCoverage) is complete and reopenable
+// before reclaiming retained V1 history: required v2/tail.json when tail > 0,
+// contiguous active manifests, exact configured table identities, and existing
+// matching segment files on disk. Acquires only leaf v2Mu.RLock.
+func (f *Freezer) verifyPersistedV2Reclaimable(targetCoverage uint64) error {
+	type liveSegExpectation struct {
+		fileName string
+		size     uint64
+		fileInfo os.FileInfo
+	}
+	expectedTables := f.configuredTableSet()
+	f.v2Mu.RLock()
+	var (
+		installedTail uint64
+		installedCov  uint64
+		liveSegs      = make(map[uint64]map[string]liveSegExpectation)
+	)
+	if f.v2 != nil {
+		installedTail = f.v2.tail
+		installedCov = f.v2.coverage
+		for kind, segs := range f.v2.segments {
+			for _, seg := range segs {
+				if seg.start+seg.count <= installedTail {
+					continue
+				}
+				var openInfo os.FileInfo
+				if seg.file != nil {
+					if st, err := seg.file.Stat(); err == nil {
+						openInfo = st
+					}
+				}
+				byKind := liveSegs[seg.start]
+				if byKind == nil {
+					byKind = make(map[string]liveSegExpectation)
+					liveSegs[seg.start] = byKind
+				}
+				byKind[kind] = liveSegExpectation{
+					fileName: filepath.Base(seg.path),
+					size:     seg.size,
+					fileInfo: openInfo,
+				}
+			}
+		}
+	}
+	f.v2Mu.RUnlock()
+
+	if targetCoverage > installedCov {
+		return fmt.Errorf("ancient V2 coverage %d does not cover V1 reclamation target %d", installedCov, targetCoverage)
+	}
+	if installedCov == 0 {
+		return nil
+	}
+	base := filepath.Join(f.datadir, "v2")
+	tailState, hasTail, err := readV2TailState(base)
+	if err != nil {
+		return fmt.Errorf("verify persisted ancient V2 tail before V1 reclamation: %w", err)
+	}
+	if installedTail > 0 && !hasTail {
+		return fmt.Errorf("verify persisted ancient V2 before V1 reclamation: missing persisted tail record for installed tail %d", installedTail)
+	}
+	if hasTail && (tailState.Tail != installedTail || tailState.Head > installedCov) {
+		return fmt.Errorf("verify persisted ancient V2 before V1 reclamation: %w tail state [%d,%d) conflicts with live [%d,%d)", ErrUnresolvedV2Publication, tailState.Tail, tailState.Head, installedTail, installedCov)
+	}
+	manifests, err := readV2Manifests(base)
+	if err != nil {
+		return fmt.Errorf("verify persisted ancient V2 manifests before V1 reclamation: %w", err)
+	}
+	expectedStart := installedTail
+	for _, m := range manifests {
+		end := m.Start + m.Count
+		if end <= installedTail {
+			continue
+		}
+		if m.Version != v2Version || m.Count == 0 || len(m.Tables) == 0 {
+			return fmt.Errorf("verify persisted ancient V2 before V1 reclamation: invalid manifest at %d", m.Start)
+		}
+		if m.Start != expectedStart {
+			return fmt.Errorf("verify persisted ancient V2 before V1 reclamation: manifest gap at %d (want %d)", m.Start, expectedStart)
+		}
+		if len(m.Tables) != len(expectedTables) {
+			return fmt.Errorf("verify persisted ancient V2 before V1 reclamation: manifest [%d,%d) table count %d != configured %d", m.Start, end, len(m.Tables), len(expectedTables))
+		}
+		liveForStart := liveSegs[m.Start]
+		for kind := range expectedTables {
+			fileName, ok := m.Tables[kind]
+			if !ok || fileName == "" {
+				return fmt.Errorf("verify persisted ancient V2 before V1 reclamation: manifest [%d,%d) missing table %s", m.Start, end, kind)
+			}
+			expSeg, hasLive := liveForStart[kind]
+			if !hasLive || expSeg.fileName != fileName {
+				return fmt.Errorf("verify persisted ancient V2 before V1 reclamation: %w manifest [%d,%d) table %s file %q conflicts with live store", ErrUnresolvedV2Publication, m.Start, end, kind, fileName)
+			}
+			segPath := filepath.Join(base, kind, fileName)
+			st, statErr := os.Stat(segPath)
+			if statErr != nil {
+				return fmt.Errorf("verify persisted ancient V2 segment %s before V1 reclamation: %w", segPath, statErr)
+			}
+			if !st.Mode().IsRegular() || st.Size() < v2HeaderSize || uint64(st.Size()) != expSeg.size {
+				return fmt.Errorf("verify persisted ancient V2 segment %s before V1 reclamation: invalid file size %d (want %d)", segPath, st.Size(), expSeg.size)
+			}
+			if expSeg.fileInfo != nil && !os.SameFile(st, expSeg.fileInfo) {
+				return fmt.Errorf("verify persisted ancient V2 segment %s before V1 reclamation: on-disk file identity changed", segPath)
+			}
+		}
+		expectedStart = end
+	}
+	if expectedStart != installedCov {
+		return fmt.Errorf("verify persisted ancient V2 before V1 reclamation: contiguous manifests cover %d, want installed %d", expectedStart, installedCov)
+	}
+	if expectedStart < targetCoverage {
+		return fmt.Errorf("verify persisted ancient V2 before V1 reclamation: contiguous manifests cover %d < target %d", expectedStart, targetCoverage)
+	}
+	if hasTail && expectedStart < tailState.Head {
+		return fmt.Errorf("verify persisted ancient V2 before V1 reclamation: contiguous manifests cover %d < persisted head %d", expectedStart, tailState.Head)
+	}
+	return nil
 }
 
 func (f *Freezer) clearPendingV2Publication() {
@@ -561,6 +716,11 @@ func (f *Freezer) CanTruncateTail(items uint64) error {
 	}
 	if installedV2Cov > 0 && items > installedV2Cov {
 		return fmt.Errorf("tail truncation %d exceeds immutable V2 coverage %d", items, installedV2Cov)
+	}
+	if installedV2Cov > 0 {
+		if err := f.verifyPersistedV2Reclaimable(items); err != nil {
+			return err
+		}
 	}
 	names := f.sortedTableNames()
 	for _, kind := range names {
@@ -817,7 +977,7 @@ func (f *Freezer) persistV1TableFamily() error {
 	return nil
 }
 
-func parseV1TableShardName(fileName string) (tableName string, compressed bool, ok bool) {
+func parseV1TableShardNameWithNum(fileName string) (tableName string, filenum uint32, compressed bool, ok bool) {
 	var stem string
 	switch {
 	case strings.HasSuffix(fileName, ".cdat"):
@@ -827,47 +987,44 @@ func parseV1TableShardName(fileName string) (tableName string, compressed bool, 
 		stem = strings.TrimSuffix(fileName, ".rdat")
 		compressed = false
 	default:
-		return "", false, false
+		return "", 0, false, false
 	}
 	dot := strings.LastIndexByte(stem, '.')
 	if dot <= 0 {
-		return "", false, false
+		return "", 0, false, false
 	}
 	numStr := stem[dot+1:]
 	if len(numStr) < 4 {
-		return "", false, false
+		return "", 0, false, false
 	}
 	for i := 0; i < len(numStr); i++ {
 		if numStr[i] < '0' || numStr[i] > '9' {
-			return "", false, false
+			return "", 0, false, false
 		}
 	}
 	num, err := strconv.ParseUint(numStr, 10, 32)
 	if err != nil {
-		return "", false, false
+		return "", 0, false, false
 	}
 	// Verify canonical `%04d` formatting emitted by dataFilePath(): numbers
 	// < 10000 use 4 zero-padded digits; numbers >= 10000 carry no extra zeros.
 	if fmt.Sprintf("%04d", num) != numStr {
-		return "", false, false
+		return "", 0, false, false
 	}
-	return stem[:dot], compressed, true
+	return stem[:dot], uint32(num), compressed, true
 }
 
-// validatePersistedV1Tables performs a strictly read-only inspection of
-// persisted V1 family metadata, index files, metadata files, and data shards
-// under FLOCK BEFORE newTable() creates any files or repair() truncates any table:
-//   - Enforces exact family identity recorded in v1-tables.json (closing
-//     stale-empty-table family mismatches without breaking same-family crash
-//     repair or fresh zero-row direct-V2 stores).
-//   - Rejects NoSnappy compression mismatches where the opposite index/shard
-//     extension (.cidx/.cdat vs .ridx/.rdat) exists on disk.
-//   - Rejects truncated short indexes (1..5 bytes), 0-byte indexes with
-//     surviving metadata/data shards, and 0-byte/invalid metadata over non-empty
-//     indexes or shards before destructive recovery can run.
-//   - Rejects missing configured tables or unconfigured non-empty V1 tables
-//     whenever any persisted V1 table holds non-empty history.
-func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig) (hasFamilyMarker bool, err error) {
+func parseV1TableShardName(fileName string) (tableName string, compressed bool, ok bool) {
+	name, _, comp, ok := parseV1TableShardNameWithNum(fileName)
+	return name, comp, ok
+}
+
+// validatePersistedV1Tables performs a strictly read-only recovery planning
+// and validation pass over persisted V1 family metadata, index files, metadata
+// files, every referenced data shard, pending batch rollback markers, cross-
+// table head/tail bounds, pruning compatibility, and V2 coverage boundaries
+// under FLOCK BEFORE newTable() creates any files or repair() mutates any table.
+func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig, readonly bool, v2Store *v2Store) (hasFamilyMarker bool, err error) {
 	fam, hasFam, err := readV1TableFamily(cleanDir)
 	if err != nil {
 		return false, err
@@ -885,6 +1042,9 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig) (
 
 	entries, err := os.ReadDir(cleanDir)
 	if errors.Is(err, os.ErrNotExist) {
+		if readonly && len(tables) > 0 {
+			return false, err
+		}
 		return hasFam, nil
 	}
 	if err != nil {
@@ -903,7 +1063,11 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig) (
 		metaCorrupt        bool
 		hasCompressedShard bool
 		hasRawShard        bool
+		rawShardSizes      map[uint32]int64
+		compShardSizes     map[uint32]int64
 		maxShardSize       int64
+		simItems           uint64
+		simHidden          uint64
 		live               bool // Any physical history evidence (used to reject unconfigured tables)
 		recoverable        bool // Positive recoverable logical head or tail (used for markerless family check)
 	}
@@ -975,12 +1139,20 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig) (
 				}
 			}
 		default:
-			if name, compressed, ok := parseV1TableShardName(fileName); ok {
+			if name, filenum, compressed, ok := parseV1TableShardNameWithNum(fileName); ok {
 				t := getInfo(name)
 				if compressed {
 					t.hasCompressedShard = true
+					if t.compShardSizes == nil {
+						t.compShardSizes = make(map[uint32]int64)
+					}
+					t.compShardSizes[filenum] = fi.Size()
 				} else {
 					t.hasRawShard = true
+					if t.rawShardSizes == nil {
+						t.rawShardSizes = make(map[uint32]int64)
+					}
+					t.rawShardSizes[filenum] = fi.Size()
 				}
 				if fi.Size() > t.maxShardSize {
 					t.maxShardSize = fi.Size()
@@ -989,9 +1161,24 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig) (
 		}
 	}
 
+	// Reject compression mismatches before inspecting individual indexes so
+	// extension mismatches always surface deterministically.
+	for name, cfg := range tables {
+		info := persisted[name]
+		if info != nil && (info.hasCompressedIdx || info.hasRawIdx || info.hasCompressedShard || info.hasRawShard) {
+			if cfg.NoSnappy && (info.hasCompressedIdx || info.hasCompressedShard) {
+				return false, fmt.Errorf("freezer table %s compression mismatch: persisted snappy (.cidx/.cdat), requested NoSnappy=true", name)
+			}
+			if !cfg.NoSnappy && (info.hasRawIdx || info.hasRawShard) {
+				return false, fmt.Errorf("freezer table %s compression mismatch: persisted raw (.ridx/.rdat), requested NoSnappy=false", name)
+			}
+		}
+	}
+
 	anyLive := false
 	anyRecoverable := false
 	for name, info := range persisted {
+		_, isConfigured := tables[name]
 		hasIdx := info.hasCompressedIdx || info.hasRawIdx
 		if info.hasCompressedIdx && info.hasRawIdx {
 			return false, fmt.Errorf("freezer table %s has conflicting .cidx and .ridx index files on disk", name)
@@ -1005,6 +1192,9 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig) (
 		}
 		if info.hasMeta && info.metaSize == 0 && ((hasIdx && info.idxSize > indexEntrySize) || info.maxShardSize > 0) {
 			return false, fmt.Errorf("freezer table %s has empty metadata file for non-empty index/data", name)
+		}
+		if !info.hasMeta && ((hasIdx && info.idxSize > indexEntrySize) || info.maxShardSize > 0) {
+			return false, fmt.Errorf("freezer table %s has empty metadata for non-empty index (%d bytes)", name, info.idxSize)
 		}
 		if info.hasMeta && info.metaCorrupt {
 			return false, fmt.Errorf("freezer table %s has corrupt metadata file", name)
@@ -1020,96 +1210,72 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig) (
 		if !hasIdx || info.idxSize < indexEntrySize {
 			continue
 		}
-		f, err := os.Open(filepath.Join(cleanDir, info.idxFile))
-		if err != nil {
-			return false, err
+		idxFile, openErr := os.Open(filepath.Join(cleanDir, info.idxFile))
+		if openErr != nil {
+			return false, openErr
 		}
-		var hdrBuf [indexEntrySize]byte
-		_, readErr := f.ReadAt(hdrBuf[:], 0)
-		if readErr != nil {
-			_ = f.Close()
-			return false, readErr
+		noSnappy := info.hasRawIdx
+		shards := info.compShardSizes
+		if noSnappy {
+			shards = info.rawShardSizes
 		}
-		var first indexEntry
-		first.unmarshalBinary(hdrBuf[:])
-		itemOffset := uint64(first.offset)
+		shardLookup := func(filenum uint32) (int64, bool, error) {
+			sz, ok := shards[filenum]
+			return sz, ok, nil
+		}
+		metaSnap := tableMetaSnapshot{
+			present:     info.hasMeta,
+			size:        info.metaSize,
+			version:     info.metaVersion,
+			virtualTail: info.metaVirtualTail,
+			flushOffset: info.metaFlushOffset,
+		}
+		// Only enforce readonly strictness on tables actually being opened;
+		// unconfigured tables only need liveness classification.
+		planReadOnly := readonly && isConfigured
+		plan, planErr := inspectTableRecoveryPlan(cleanDir, name, idxFile, info.idxSize, noSnappy, metaSnap, planReadOnly, shardLookup)
+		_ = idxFile.Close()
+		if planErr != nil {
+			if isConfigured {
+				return false, planErr
+			}
+			// An unconfigured table with non-trivial on-disk state will be
+			// rejected below as an unconfigured live table.
+			if info.idxSize > indexEntrySize || metaHasHistory || info.maxShardSize > 0 {
+				info.live = true
+				anyLive = true
+			}
+			continue
+		}
+		info.simItems = plan.simItems
+		info.simHidden = plan.simHidden
 		alignedIdxSize := info.idxSize - (info.idxSize % indexEntrySize)
-		if info.hasMeta && info.metaVersion == freezerTableV2 && alignedIdxSize == indexEntrySize && info.metaFlushOffset > indexEntrySize && itemOffset == 0 {
-			_ = f.Close()
-			return false, fmt.Errorf("freezer table %s has sentinel-only index while metadata flushOffset is %d", name, info.metaFlushOffset)
-		}
-		effectiveSize := alignedIdxSize
-		if info.hasMeta && info.metaVersion == freezerTableV2 && info.metaFlushOffset >= indexEntrySize && info.metaFlushOffset < effectiveSize {
-			effectiveSize = info.metaFlushOffset - (info.metaFlushOffset % indexEntrySize)
-		}
-		// Verify actual payload-backed recoverable head (walking back any dangling
-		// index entries whose target shard lacks the indexed end offset) BEFORE
-		// opening or mutating any table.
-		backedSize := effectiveSize
-		shardExt := "rdat"
-		if info.hasCompressedIdx {
-			shardExt = "cdat"
-		}
-		shardSizes := make(map[uint32]int64)
-		for backedSize > indexEntrySize {
-			var entryBuf [indexEntrySize]byte
-			if _, rErr := f.ReadAt(entryBuf[:], backedSize-indexEntrySize); rErr != nil {
-				_ = f.Close()
-				return false, rErr
-			}
-			var entry indexEntry
-			entry.unmarshalBinary(entryBuf[:])
-			shardSize, cached := shardSizes[entry.filenum]
-			if !cached {
-				shardName := fmt.Sprintf("%s.%04d.%s", name, entry.filenum, shardExt)
-				st, stErr := os.Stat(filepath.Join(cleanDir, shardName))
-				if errors.Is(stErr, os.ErrNotExist) {
-					shardSize = 0
-				} else if stErr != nil {
-					_ = f.Close()
-					return false, stErr
-				} else {
-					shardSize = st.Size()
-				}
-				shardSizes[entry.filenum] = shardSize
-			}
-			if int64(entry.offset) <= shardSize {
-				break
-			}
-			backedSize -= indexEntrySize
-		}
-		_ = f.Close()
-		durableItems := itemOffset + uint64(effectiveSize/indexEntrySize) - 1
-		backedItems := itemOffset + uint64(backedSize/indexEntrySize) - 1
-		if info.hasMeta && durableItems < info.metaVirtualTail {
-			return false, fmt.Errorf("freezer table %s recoverable head %d is below persisted virtualTail %d", name, durableItems, info.metaVirtualTail)
-		}
-		if info.hasMeta && backedItems < info.metaVirtualTail {
-			return false, fmt.Errorf("freezer table %s payload-backed recoverable head %d is below persisted virtualTail %d", name, backedItems, info.metaVirtualTail)
-		}
-		hidden := itemOffset
-		if info.hasMeta && info.metaVirtualTail > hidden {
-			hidden = info.metaVirtualTail
-		}
-		rawItems := itemOffset + uint64(alignedIdxSize/indexEntrySize) - 1
-		if backedItems > 0 || hidden > 0 {
+		rawItems := plan.itemOffset + uint64(alignedIdxSize/indexEntrySize) - 1
+		durableItems := plan.itemOffset + uint64(plan.effectiveSize/indexEntrySize) - 1
+		if plan.simItems > 0 || plan.simHidden > 0 {
 			info.recoverable = true
 			anyRecoverable = true
 		}
-		if durableItems > 0 || rawItems > 0 || hidden > 0 || info.maxShardSize > 0 {
+		if durableItems > 0 || rawItems > 0 || plan.simHidden > 0 || info.maxShardSize > 0 {
 			info.live = true
 			anyLive = true
 		}
 	}
 
-	for name, cfg := range tables {
+	for name := range tables {
 		info := persisted[name]
-		if info != nil && (info.hasCompressedIdx || info.hasRawIdx || info.hasCompressedShard || info.hasRawShard) {
-			if cfg.NoSnappy && (info.hasCompressedIdx || info.hasCompressedShard) {
-				return false, fmt.Errorf("freezer table %s compression mismatch: persisted snappy (.cidx/.cdat), requested NoSnappy=true", name)
+		if readonly {
+			if info == nil || (!info.hasCompressedIdx && !info.hasRawIdx) {
+				return false, fmt.Errorf("freezer table %s index file missing: %w", name, os.ErrNotExist)
 			}
-			if !cfg.NoSnappy && (info.hasRawIdx || info.hasRawShard) {
-				return false, fmt.Errorf("freezer table %s compression mismatch: persisted raw (.ridx/.rdat), requested NoSnappy=false", name)
+			if !info.hasMeta {
+				return false, fmt.Errorf("freezer table %s metadata file missing: %w", name, os.ErrNotExist)
+			}
+			if info.metaSize == 0 {
+				return false, fmt.Errorf("freezer table %s has uninitialized metadata: %w", name, errReadOnly)
+			}
+			if info.idxSize == 0 {
+				return false, fmt.Errorf("index file(path: %s, name: %s) is empty: %w", cleanDir, name, errReadOnly)
 			}
 		}
 		if (info == nil || (!info.hasCompressedIdx && !info.hasRawIdx)) && anyLive {
@@ -1127,6 +1293,140 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig) (
 			if _, ok := tables[name]; !ok {
 				return false, fmt.Errorf("persisted non-empty V1 freezer table %s is missing from configured tables", name)
 			}
+		}
+	}
+
+	// Simulate cross-table validate()/repair(), pending-batch rollback,
+	// pruning compatibility, and V2 boundary constraints strictly read-only
+	// BEFORE any V1 table is opened or mutated.
+	pendingBatch, hasPendingBatch, err := readPendingBatchMarkerFromDir(cleanDir)
+	if err != nil {
+		return false, err
+	}
+	names := make([]string, 0, len(tables))
+	for name := range tables {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	tableItems := make(map[string]uint64, len(tables))
+	tableHidden := make(map[string]uint64, len(tables))
+	for _, name := range names {
+		if info := persisted[name]; info != nil {
+			tableItems[name] = info.simItems
+			tableHidden[name] = info.simHidden
+		}
+	}
+
+	var (
+		finalHead       uint64
+		finalTail       uint64
+		finalTableHides = make(map[string]uint64, len(tables))
+	)
+	if readonly {
+		if len(names) == 0 {
+			if hasPendingBatch {
+				if err := validatePendingBatchMarkerAgainstConfig(pendingBatch, tables, v2Store, 0); err != nil {
+					return false, err
+				}
+			}
+		} else {
+			head := tableItems[names[0]]
+			var prunedTail *uint64
+			for _, kind := range names {
+				cfg := tables[kind]
+				if head != tableItems[kind] {
+					return false, fmt.Errorf("freezer table %s has a differing head: %d != %d", kind, tableItems[kind], head)
+				}
+				if !cfg.Prunable {
+					if tableHidden[kind] != 0 {
+						return false, fmt.Errorf("non-prunable freezer table '%s' has a non-zero tail: %d", kind, tableHidden[kind])
+					}
+					finalTableHides[kind] = 0
+				} else {
+					if prunedTail == nil {
+						tmp := tableHidden[kind]
+						prunedTail = &tmp
+					}
+					if *prunedTail != tableHidden[kind] {
+						return false, fmt.Errorf("freezer table %s has differing tail: %d != %d", kind, tableHidden[kind], *prunedTail)
+					}
+					finalTableHides[kind] = *prunedTail
+				}
+			}
+			if prunedTail == nil {
+				tmp := uint64(0)
+				prunedTail = &tmp
+			}
+			if hasPendingBatch {
+				if err := validatePendingBatchMarkerAgainstConfig(pendingBatch, tables, v2Store, *prunedTail); err != nil {
+					return false, err
+				}
+				if head > *pendingBatch.PrevItem {
+					return false, fmt.Errorf("freezer has uncommitted eager batch pending rollback to %d (head %d)", *pendingBatch.PrevItem, head)
+				}
+			}
+			finalHead = head
+			finalTail = *prunedTail
+		}
+	} else {
+		head := uint64(math.MaxUint64)
+		prunedTail := uint64(0)
+		for _, kind := range names {
+			if tableItems[kind] < head {
+				head = tableItems[kind]
+			}
+			if tableHidden[kind] > prunedTail {
+				prunedTail = tableHidden[kind]
+			}
+		}
+		if len(names) == 0 {
+			head = 0
+		}
+		if hasPendingBatch {
+			if err := validatePendingBatchMarkerAgainstConfig(pendingBatch, tables, v2Store, prunedTail); err != nil {
+				return false, err
+			}
+			if *pendingBatch.PrevItem < head {
+				head = *pendingBatch.PrevItem
+			}
+		}
+		if head < prunedTail {
+			return false, fmt.Errorf("freezer repair impossible: minimum table head %d is below maximum hidden tail %d", head, prunedTail)
+		}
+		if !hasFam && !hasPendingBatch && head == 0 {
+			for _, kind := range names {
+				if n := tableItems[kind]; n > 0 {
+					return false, fmt.Errorf("markerless legacy freezer repair refuses to truncate non-empty table %s (%d items) to 0", kind, n)
+				}
+			}
+		}
+		for _, kind := range names {
+			cfg := tables[kind]
+			if !cfg.Prunable && tableHidden[kind] != 0 {
+				return false, fmt.Errorf("non-prunable freezer table %s has non-zero tail %d", kind, tableHidden[kind])
+			}
+			if !cfg.Prunable && prunedTail != 0 {
+				return false, fmt.Errorf("non-prunable freezer table %s cannot match pruned tail %d", kind, prunedTail)
+			}
+			if cfg.Prunable {
+				finalTableHides[kind] = prunedTail
+			} else {
+				finalTableHides[kind] = 0
+			}
+		}
+		finalHead = head
+		finalTail = prunedTail
+	}
+
+	if v2Store != nil {
+		if coverage := v2Store.coverage; coverage > finalHead {
+			for _, kind := range names {
+				if finalTableHides[kind] != finalHead {
+					return false, fmt.Errorf("ancient V2 coverage %d exceeds live V1 table %s head %d tail %d", coverage, kind, finalHead, finalTableHides[kind])
+				}
+			}
+		} else if coverage > 0 && finalTail > coverage {
+			return false, fmt.Errorf("ancient V2 coverage %d leaves a gap before V1 tail %d", coverage, finalTail)
 		}
 	}
 	return hasFam, nil
@@ -1269,8 +1569,8 @@ func (f *Freezer) sortedTableNames() []string {
 	return names
 }
 
-func (f *Freezer) readPendingBatchMarker() (freezerPendingBatch, bool, error) {
-	data, err := os.ReadFile(f.batchPendingPath())
+func readPendingBatchMarkerFromDir(cleanDir string) (freezerPendingBatch, bool, error) {
+	data, err := os.ReadFile(filepath.Join(cleanDir, batchPendingFilename))
 	if errors.Is(err, os.ErrNotExist) {
 		return freezerPendingBatch{}, false, nil
 	}
@@ -1282,6 +1582,29 @@ func (f *Freezer) readPendingBatchMarker() (freezerPendingBatch, bool, error) {
 		return freezerPendingBatch{}, false, err
 	}
 	return marker, true, nil
+}
+
+func validatePendingBatchMarkerAgainstConfig(marker freezerPendingBatch, tables map[string]TableConfig, v2Store *v2Store, prunedTail uint64) error {
+	if len(marker.Tables) != len(tables) {
+		return fmt.Errorf("pending batch marker table set %v does not match configured tables (%d)", marker.Tables, len(tables))
+	}
+	for _, name := range marker.Tables {
+		if _, ok := tables[name]; !ok {
+			return fmt.Errorf("pending batch marker references unconfigured table %s", name)
+		}
+	}
+	prevItem := *marker.PrevItem
+	if prevItem < prunedTail {
+		return fmt.Errorf("pending batch rollback target %d is below tail %d", prevItem, prunedTail)
+	}
+	if v2Store != nil && prevItem < v2Store.coverage {
+		return fmt.Errorf("pending batch rollback target %d is below immutable V2 coverage %d", prevItem, v2Store.coverage)
+	}
+	return nil
+}
+
+func (f *Freezer) readPendingBatchMarker() (freezerPendingBatch, bool, error) {
+	return readPendingBatchMarkerFromDir(f.datadir)
 }
 
 func (f *Freezer) validatePendingBatchMarker(marker freezerPendingBatch, prunedTail uint64) error {
@@ -1350,14 +1673,15 @@ func (f *Freezer) clearPendingBatchMarker() (removed bool, err error) {
 // enforced by TruncateTail, and Tables records each table's physical and
 // virtual tail state.
 type Stats struct {
-	Datadir    string
-	ReadOnly   bool
-	Head       uint64
-	Tail       uint64
-	V2Tail     uint64
-	V2Coverage uint64
-	Tables     []TableStats
-	Repair     RepairStats
+	Datadir                string
+	ReadOnly               bool
+	Head                   uint64
+	Tail                   uint64
+	V2Tail                 uint64
+	V2Coverage             uint64
+	PendingManifestRewrite bool
+	Tables                 []TableStats
+	Repair                 RepairStats
 }
 
 // RepairStats describes the most recent writable-open repair pass. Applied is
@@ -1501,9 +1825,10 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 		return nil, errors.New("locking failed")
 	}
 
-	// Open and validate any retained immutable V2 store and persisted V1 layout
-	// BEFORE creating or repairing V1 tables so incompatible table families or
-	// compression settings are rejected non-destructively.
+	// Open and validate any retained immutable V2 store, transaction index,
+	// and complete read-only V1 recovery plan BEFORE creating or repairing V1
+	// tables so incompatible table families, compression settings, corrupt
+	// shards/indexes, or V2 boundary violations are rejected non-destructively.
 	configuredTables := make(map[string]struct{}, len(tables))
 	for name := range tables {
 		configuredTables[name] = struct{}{}
@@ -1518,8 +1843,21 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 		lock.Unlock()
 		return nil, err
 	}
-	hasV1FamilyMarker, err := validatePersistedV1Tables(cleanDir, tables)
+	txIndex, err := OpenTransactionIndexStore(cleanDir)
 	if err != nil {
+		_ = v2Store.Close()
+		lock.Unlock()
+		return nil, fmt.Errorf("open ancient transaction index: %w", err)
+	}
+	if coverage := txIndex.Coverage(); coverage > v2Store.coverage {
+		_ = txIndex.Close()
+		_ = v2Store.Close()
+		lock.Unlock()
+		return nil, fmt.Errorf("transaction index coverage %d exceeds ancient V2 coverage %d", coverage, v2Store.coverage)
+	}
+	hasV1FamilyMarker, err := validatePersistedV1Tables(cleanDir, tables, readonly, v2Store)
+	if err != nil {
+		_ = txIndex.Close()
 		_ = v2Store.Close()
 		lock.Unlock()
 		return nil, err
@@ -1531,6 +1869,7 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 		readonly:          readonly,
 		tables:            make(map[string]*freezerTable),
 		v2:                v2Store,
+		txIndex:           txIndex,
 		v2ExpiredSyncDirs: make(map[string]struct{}),
 		v1FamilyPersisted: hasV1FamilyMarker,
 		repairMetrics:     newFreezerRepairMetrics(namespace),
@@ -1601,15 +1940,6 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 	} else if coverage > 0 && freezer.tail.Load() > coverage {
 		closeOnErr()
 		return nil, fmt.Errorf("ancient V2 coverage %d leaves a gap before V1 tail %d", coverage, freezer.tail.Load())
-	}
-	freezer.txIndex, err = OpenTransactionIndexStore(cleanDir)
-	if err != nil {
-		closeOnErr()
-		return nil, fmt.Errorf("open ancient transaction index: %w", err)
-	}
-	if coverage := freezer.txIndex.Coverage(); coverage > freezer.V2Coverage() {
-		closeOnErr()
-		return nil, fmt.Errorf("transaction index coverage %d exceeds ancient V2 coverage %d", coverage, freezer.V2Coverage())
 	}
 	if !readonly {
 		if freezer.v2 != nil && (freezer.v2.coverage > 0 || freezer.v2.tail > 0) {
@@ -2725,14 +3055,15 @@ func (f *Freezer) Stats() (Stats, error) {
 	}
 
 	stats := Stats{
-		Datadir:    f.datadir,
-		ReadOnly:   f.readonly,
-		Head:       f.head.Load(),
-		Tail:       f.tail.Load(),
-		V2Tail:     f.V2Tail(),
-		V2Coverage: f.V2Coverage(),
-		Tables:     make([]TableStats, 0, len(f.tables)),
-		Repair:     f.repairStats.clone(),
+		Datadir:                f.datadir,
+		ReadOnly:               f.readonly,
+		Head:                   f.head.Load(),
+		Tail:                   f.tail.Load(),
+		V2Tail:                 f.V2Tail(),
+		V2Coverage:             f.V2Coverage(),
+		PendingManifestRewrite: f.hasPendingManifestRewrite(),
+		Tables:                 make([]TableStats, 0, len(f.tables)),
+		Repair:                 f.repairStats.clone(),
 	}
 	names := make([]string, 0, len(f.tables))
 	for name := range f.tables {
@@ -3127,6 +3458,11 @@ func (f *Freezer) truncateTailLocked(items uint64) (uint64, error) {
 	}
 	if installedV2Cov > 0 && items > installedV2Cov {
 		return 0, fmt.Errorf("tail truncation %d exceeds immutable V2 coverage %d", items, installedV2Cov)
+	}
+	if installedV2Cov > 0 {
+		if err := f.verifyPersistedV2Reclaimable(items); err != nil {
+			return 0, err
+		}
 	}
 	for kind, table := range f.tables {
 		if !table.config.prunable {

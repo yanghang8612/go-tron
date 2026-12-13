@@ -120,6 +120,13 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 			return result, fmt.Errorf("ancient V2 tx_infos rewrite: %w tail %d conflicts with live tail %d", ErrUnresolvedV2Publication, diskTail, installedTail)
 		}
 	}
+	if f.v2RewriteManifestsSyncPending {
+		if err := f.withRecoveryCheckReadLock(false, func() error {
+			return f.flushPendingRewriteManifestsDirSync(base)
+		}); err != nil {
+			return result, err
+		}
+	}
 	if f.v2RewriteTxInfoSyncPending {
 		if err := f.withRecoveryCheckReadLock(false, func() error {
 			return f.flushPendingRewriteTxInfoDirSync(base)
@@ -220,8 +227,9 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 				if err != nil {
 					return fmt.Errorf("audit ancient V2 tx_infos segment %d row %d: %w", manifest.Start, number, err)
 				}
+				origTxInfo := append([]byte(nil), txInfo...)
 				if options.Observe != nil {
-					if err := options.Observe(number, txInfo, body); err != nil {
+					if err := options.Observe(number, append([]byte(nil), origTxInfo...), append([]byte(nil), body...)); err != nil {
 						return err
 					}
 				}
@@ -230,7 +238,7 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 					return fmt.Errorf("audit ancient V2 tx_infos segment %d row %d: %w", manifest.Start, number, err)
 				}
 				segmentRemoved += removed
-				if !bytes.Equal(data, txInfo) {
+				if !bytes.Equal(data, origTxInfo) {
 					segmentChanged = true
 				}
 				if options.Progress != nil && options.ProgressInterval > 0 && time.Since(lastProgress) >= options.ProgressInterval {
@@ -262,10 +270,12 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 				if err := checkPersistedTailConsistent(); err != nil {
 					return err
 				}
+				f.v2RewriteManifestsSyncPending = true
 				if err := publishV2Manifest(base, manifest); err != nil {
 					f.v2OrphanTempsDirty.Store(true)
 					return err
 				}
+				f.v2RewriteManifestsSyncPending = false
 				return nil
 			}); err != nil {
 				return result, fmt.Errorf("publish audited V2 manifest %d: %w", manifest.Start, err)
@@ -339,10 +349,12 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 				return err
 			}
 			f.setPendingManifestRewrite()
+			f.v2RewriteManifestsSyncPending = true
 			if err := publishV2Manifest(base, manifest); err != nil {
 				f.v2OrphanTempsDirty.Store(true)
 				return fmt.Errorf("publish rewritten ancient V2 manifest %d: %w", manifest.Start, err)
 			}
+			f.v2RewriteManifestsSyncPending = false
 			newStore, err := openV2Store(f.datadir)
 			if err != nil {
 				return fmt.Errorf("reload rewritten ancient V2 segment %d: %w", manifest.Start, err)
@@ -435,6 +447,21 @@ func syncRewrittenTxInfoDirs(base string) error {
 	if err := v2ReconcileSyncDir(manifestsDir); err != nil {
 		return fmt.Errorf("sync ancient V2 manifests directory: %w", err)
 	}
+	return nil
+}
+
+func (f *Freezer) flushPendingRewriteManifestsDirSync(base string) error {
+	if !f.v2RewriteManifestsSyncPending {
+		return nil
+	}
+	manifestsDir := filepath.Join(base, "manifests")
+	if err := atomicRenameSyncDir(manifestsDir); err != nil {
+		return fmt.Errorf("sync ancient V2 manifests directory: %w", err)
+	}
+	if err := v2ReconcileSyncDir(manifestsDir); err != nil {
+		return fmt.Errorf("sync ancient V2 manifests directory: %w", err)
+	}
+	f.v2RewriteManifestsSyncPending = false
 	return nil
 }
 
