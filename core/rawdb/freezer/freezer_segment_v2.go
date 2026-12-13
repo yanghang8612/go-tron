@@ -2104,6 +2104,35 @@ func verifyV2ReaderRangeIntegrity(
 	return nil
 }
 
+// verifyV2SegmentStructure reauthenticates a V2 segment's on-disk header,
+// frame table, dictionary checksums, and manifest geometry without decoding
+// payload frames. Used when an active non-intersecting segment or non-requested
+// sibling table changes mtime so corrupted descriptors cannot escape
+// verification and break writable restart (R26-P2-4).
+func verifyV2SegmentStructure(
+	ctx context.Context,
+	path, kind string,
+	wantStart, wantCount uint64,
+	wantFrameBlocks uint32,
+) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	reader, err := openV2Segment(path, kind)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	v2PersistentVerifyHeaderTableBytes.Add(uint64(v2HeaderSize) + uint64(len(reader.frames))*uint64(v2FrameEntrySize) + uint64(len(reader.dictionary)))
+	if reader.start != wantStart || reader.count != wantCount || reader.frameBlocks != wantFrameBlocks {
+		return fmt.Errorf("ancient V2 segment %s geometry (%d,%d,%d) does not match manifest (%d,%d,%d)",
+			path, reader.start, reader.count, reader.frameBlocks, wantStart, wantCount, wantFrameBlocks)
+	}
+	return nil
+}
+
 // verifyV2SegmentFileRangeIntegrity verifies structural metadata and performs
 // uncached frame decompression + CRC32C verification ONLY for frames
 // intersecting [checkFrom, checkTo) clamped to [wantStart, wantStart+wantCount),

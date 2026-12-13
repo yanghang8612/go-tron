@@ -1,6 +1,7 @@
 package freezer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,15 +14,21 @@ import (
 )
 
 const (
-	transactionIndexManifestVersion = uint32(1)
-	transactionIndexDirectoryName   = "tx-index"
-	transactionIndexRunsDirectory   = "runs"
-	transactionIndexManifestName    = "manifest.json"
+	transactionIndexManifestVersion   = uint32(1)
+	transactionIndexDirectoryName     = "tx-index"
+	transactionIndexRunsDirectory     = "runs"
+	transactionIndexManifestName      = "manifest.json"
+	transactionIndexExpiryPendingName = "expiry-pending.json"
 	// TransactionIndexCompactionLeafBlocks is the bounded online build unit.
 	// Larger fused runs start at the equivalent geometric compaction level so
 	// they do not merge prematurely with a single maintenance leaf.
 	TransactionIndexCompactionLeafBlocks = uint64(8_192)
 )
+
+type transactionIndexPendingExpiry struct {
+	Version        uint32 `json:"version"`
+	AuthorizedTail uint64 `json:"authorized_tail"`
+}
 
 type transactionIndexManifest struct {
 	Version   uint32                        `json:"version"`
@@ -434,6 +441,107 @@ func writeTransactionIndexManifest(base string, manifest transactionIndexManifes
 		return fmt.Errorf("transaction index manifest: sync ancient root directory: %w", err)
 	}
 	return reset(filepath.Join(base, transactionIndexManifestName), data)
+}
+
+func transactionIndexPendingExpiryPath(ancientDir string) string {
+	return filepath.Join(ancientDir, transactionIndexDirectoryName, transactionIndexExpiryPendingName)
+}
+
+// readTransactionIndexPendingExpiry loads the durable authorization marker
+// written ahead of an independent ExpireTransactionIndexTail call when its
+// authorized tail exceeds V2 tail (R26-P2-1). Non-regular files, corrupt JSON,
+// unsupported versions, or zero tails fail closed.
+func readTransactionIndexPendingExpiry(ancientDir string) (transactionIndexPendingExpiry, bool, error) {
+	path := transactionIndexPendingExpiryPath(ancientDir)
+	var marker transactionIndexPendingExpiry
+	_, exists, err := lstatRegularFile(path)
+	if err != nil {
+		return marker, false, fmt.Errorf("stat transaction index pending expiry marker: %w", err)
+	}
+	if !exists {
+		return marker, false, nil
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return marker, false, nil
+	}
+	if err != nil {
+		return marker, false, fmt.Errorf("read transaction index pending expiry marker: %w", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&marker); err != nil {
+		return marker, false, fmt.Errorf("decode transaction index pending expiry marker: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return marker, false, errors.New("decode transaction index pending expiry marker: unexpected trailing data")
+	}
+	if marker.Version != transactionIndexManifestVersion {
+		return marker, false, fmt.Errorf("transaction index pending expiry marker: unsupported version %d", marker.Version)
+	}
+	if marker.AuthorizedTail == 0 {
+		return marker, false, errors.New("transaction index pending expiry marker: authorized_tail must be non-zero")
+	}
+	return marker, true, nil
+}
+
+// writeTransactionIndexPendingExpiry durably persists an independent
+// transaction-index tail authorization before manifest mutation so a crash or
+// cleanup failure before obsolete run unlinking can reopen and complete
+// cleanup on writable restart without weakening unauthorized-tail detection
+// (R26-P2-1).
+func writeTransactionIndexPendingExpiry(ancientDir string, authorizedTail uint64) error {
+	if authorizedTail == 0 {
+		return nil
+	}
+	existing, hasExisting, err := readTransactionIndexPendingExpiry(ancientDir)
+	if err != nil {
+		return err
+	}
+	if hasExisting && existing.AuthorizedTail >= authorizedTail {
+		authorizedTail = existing.AuthorizedTail
+	}
+	base := filepath.Join(ancientDir, transactionIndexDirectoryName)
+	if err := os.MkdirAll(base, 0755); err != nil {
+		return err
+	}
+	if err := v2ReconcileSyncDir(filepath.Dir(base)); err != nil {
+		return fmt.Errorf("transaction index pending expiry: sync ancient root directory: %w", err)
+	}
+	data, err := json.Marshal(transactionIndexPendingExpiry{
+		Version:        transactionIndexManifestVersion,
+		AuthorizedTail: authorizedTail,
+	})
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	return reset(filepath.Join(base, transactionIndexExpiryPendingName), data)
+}
+
+func clearTransactionIndexPendingExpiry(ancientDir string, forceSyncDir bool) error {
+	path := transactionIndexPendingExpiryPath(ancientDir)
+	removed := false
+	if err := os.Remove(path); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove transaction index pending expiry marker: %w", err)
+		}
+	} else {
+		removed = true
+	}
+	if !removed && !forceSyncDir {
+		return nil
+	}
+	base := filepath.Join(ancientDir, transactionIndexDirectoryName)
+	if _, err := os.Stat(base); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("stat transaction index dir for pending expiry clear: %w", err)
+	}
+	if err := v2ReconcileSyncDir(base); err != nil {
+		return fmt.Errorf("sync transaction index dir after pending expiry clear: %w", err)
+	}
+	return nil
 }
 
 func readTransactionIndexManifest(base string) (transactionIndexManifest, error) {

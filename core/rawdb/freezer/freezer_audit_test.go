@@ -20252,3 +20252,380 @@ func TestRound26_GeminiCatches_TruncateHeadSameFileAndReadLockedShardSizeNoRace(
 		}
 	})
 }
+
+func TestRound27_R26_P1_1_V1IndexPrefixAbove4096Detected(t *testing.T) {
+	// Exact R26-P1-1 index arithmetic:
+	//   - 4,104 synced V1 rows (state_roots.ridx size = 24,630 bytes, all 32B roots in shard 0)
+	//   - Healthy narrowed VerifyPersistentRange(4096, 4104, "bodies", "tx_infos") passes and
+	//     decodes ONLY the 16 requested rows (8 per table), zero payload decoding outside [4096,4104).
+	//   - Corrupting entry 4,095 (byte offset 24,570) in state_roots.ridx to (file=0, offset=32)
+	//     MUST fail BOTH VerifyPersistentRange(4096, 4104, "bodies", "tx_infos") AND
+	//     VerifyPersistentRange(4096, 4104, "state_roots") with "decreasing index offset"!
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 1024*1024, auditTableConfigs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	const total = uint64(4104)
+	if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
+		var sr [32]byte
+		body := []byte("b")
+		ti := []byte("t")
+		for n := uint64(0); n < total; n++ {
+			binary.BigEndian.PutUint64(sr[:8], n+1)
+			if err := op.AppendRaw("bodies", n, body); err != nil {
+				return err
+			}
+			if err := op.AppendRaw("tx_infos", n, ti); err != nil {
+				return err
+			}
+			if err := op.AppendRaw("state_roots", n, sr[:]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	idxPath := filepath.Join(dir, "state_roots.ridx")
+	st, err := os.Stat(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Size() != int64((total+1)*indexEntrySize) {
+		t.Fatalf("state_roots.ridx size = %d, want %d", st.Size(), (total+1)*indexEntrySize)
+	}
+
+	beforeRows := v1PersistentVerifyRowCount.Load()
+	if err := f.VerifyPersistentRange(4096, total, "bodies", "tx_infos"); err != nil {
+		t.Fatalf("healthy narrowed VerifyPersistentRange(4096, 4104): %v", err)
+	}
+	if gotRows := v1PersistentVerifyRowCount.Load() - beforeRows; gotRows != 16 {
+		t.Fatalf("v1PersistentVerifyRowCount delta = %d, want 16 (zero payload decode outside [4096,4104))", gotRows)
+	}
+
+	// Corrupt entry 4,095 (byte offset 4095*6 = 24,570) in place to (filenum=0, offset=32),
+	// preserving index length 24,630 bytes while making offset decrease from 131,008 -> 32.
+	idxFile, err := os.OpenFile(idxPath, os.O_RDWR, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var badEntry [indexEntrySize]byte
+	binary.BigEndian.PutUint16(badEntry[0:2], 0)
+	binary.BigEndian.PutUint32(badEntry[2:6], 32)
+	if _, err := idxFile.WriteAt(badEntry[:], 4095*indexEntrySize); err != nil {
+		_ = idxFile.Close()
+		t.Fatal(err)
+	}
+	if err := idxFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := f.VerifyPersistentRange(4096, total, "bodies", "tx_infos"); err == nil || !strings.Contains(err.Error(), "decreasing index offset") {
+		t.Fatalf("VerifyPersistentRange(bodies,tx_infos) with corrupt sibling prefix err=%v, want decreasing index offset", err)
+	}
+	if err := f.VerifyPersistentRange(4096, total, "state_roots"); err == nil || !strings.Contains(err.Error(), "decreasing index offset") {
+		t.Fatalf("VerifyPersistentRange(state_roots) with corrupt own prefix err=%v, want decreasing index offset", err)
+	}
+}
+
+func TestRound27_R26_P2_1_InterruptedAuthorizedTxIndexExpiryReopensAndCleansUp(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0500 does not block unlink when running as root")
+	}
+
+	seedFourRuns := func(t *testing.T) (string, *Freezer, string) {
+		t.Helper()
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("open freezer: %v", err)
+		}
+		auditSeedFreezerV1(t, f, 64)
+		if _, err := f.MigrateV2(V2MigrationOptions{
+			Tables:                  []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks:           16,
+			FrameBlocks:             8,
+			Online:                  true,
+			TransactionIndexEntries: auditTxEntries,
+		}); err != nil {
+			_ = f.Close()
+			t.Fatalf("MigrateV2: %v", err)
+		}
+		runsDir := filepath.Join(dir, transactionIndexDirectoryName, transactionIndexRunsDirectory)
+		return dir, f, runsDir
+	}
+
+	countGTXI := func(t *testing.T, runsDir string) int {
+		t.Helper()
+		entries, err := os.ReadDir(runsDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", runsDir, err)
+		}
+		n := 0
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".gtxi") {
+				n++
+			}
+		}
+		return n
+	}
+
+	t.Run("restartCompletesAuthorizedCleanup", func(t *testing.T) {
+		dir, f, runsDir := seedFourRuns(t)
+		defer os.Chmod(runsDir, 0755)
+
+		if err := os.Chmod(runsDir, 0500); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if _, err := f.ExpireTransactionIndexTail(16); err == nil {
+			_ = f.Close()
+			t.Fatal("expected ExpireTransactionIndexTail(16) cleanup error on read-only runs dir")
+		}
+		if f.V2Tail() != 0 || f.TransactionIndexTail() != 16 {
+			_ = f.Close()
+			t.Fatalf("pre-restart tails: v2=%d tx=%d, want 0/16", f.V2Tail(), f.TransactionIndexTail())
+		}
+		pendingPath := transactionIndexPendingExpiryPath(dir)
+		if _, err := os.Stat(pendingPath); err != nil {
+			_ = f.Close()
+			t.Fatalf("expected pending expiry marker %s after interrupted cleanup: %v", pendingPath, err)
+		}
+		if got := countGTXI(t, runsDir); got != 4 {
+			_ = f.Close()
+			t.Fatalf("pre-restart .gtxi count = %d, want 4", got)
+		}
+		// Close (simulating process restart) and restore filesystem permissions.
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if err := os.Chmod(runsDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reopen writable: MUST succeed, unlink obsolete [0,16), remove pending marker,
+		// and preserve [16,64) lookup coverage cleanly.
+		reopened, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("writable reopen after interrupted authorized ExpireTransactionIndexTail(16): %v", err)
+		}
+		if reopened.V2Tail() != 0 || reopened.TransactionIndexTail() != 16 || reopened.TransactionIndexCoverage() != 64 {
+			_ = reopened.Close()
+			t.Fatalf("reopened bounds: v2Tail=%d txTail=%d txCov=%d, want 0/16/64",
+				reopened.V2Tail(), reopened.TransactionIndexTail(), reopened.TransactionIndexCoverage())
+		}
+		if got := countGTXI(t, runsDir); got != 3 {
+			_ = reopened.Close()
+			t.Fatalf("post-restart .gtxi count = %d, want 3 ([0,16) unlinked)", got)
+		}
+		if _, err := os.Stat(pendingPath); !errors.Is(err, os.ErrNotExist) {
+			_ = reopened.Close()
+			t.Fatalf("expected pending expiry marker removed after startup cleanup, stat err=%v", err)
+		}
+		entries, err := auditTxEntries(20, nil)
+		if err != nil || len(entries) == 0 {
+			_ = reopened.Close()
+			t.Fatalf("auditTxEntries(20): %v", err)
+		}
+		cands, err := reopened.TransactionIndexCandidates(entries[0].Hash)
+		if err != nil || len(cands) == 0 {
+			_ = reopened.Close()
+			t.Fatalf("TransactionIndexCandidates(block 20) = (%v, %v), want match", cands, err)
+		}
+		if err := reopened.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Second clean reopen (marker gone, obsolete run gone) must also succeed.
+		reopened2, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("second writable reopen: %v", err)
+		}
+		defer reopened2.Close()
+		if reopened2.TransactionIndexTail() != 16 || reopened2.TransactionIndexCoverage() != 64 {
+			t.Fatalf("second reopen bounds = [%d,%d), want [16,64)", reopened2.TransactionIndexTail(), reopened2.TransactionIndexCoverage())
+		}
+	})
+
+	t.Run("unauthorizedAdvancedTailWithoutMarkerStillRejected", func(t *testing.T) {
+		dir, f, runsDir := seedFourRuns(t)
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Directly advance manifest to TailBlock=16 WITHOUT authorization marker.
+		if _, _, err := ExpireTransactionIndexTail(dir, 16); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err == nil || !strings.Contains(err.Error(), "exceeds ancient V2 tail") {
+			if reopened != nil {
+				_ = reopened.Close()
+			}
+			t.Fatalf("writable reopen with unauthorized advanced tail err=%v, want exceeds ancient V2 tail", err)
+		}
+		if got := countGTXI(t, runsDir); got != 4 {
+			t.Fatalf("unauthorized startup rejection must preserve [0,16) run, got %d files", got)
+		}
+	})
+
+	t.Run("tamperedTailAbovePendingMarkerStillRejected", func(t *testing.T) {
+		dir, f, runsDir := seedFourRuns(t)
+		defer os.Chmod(runsDir, 0755)
+		if err := os.Chmod(runsDir, 0500); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if _, err := f.ExpireTransactionIndexTail(16); err == nil {
+			_ = f.Close()
+			t.Fatal("expected cleanup failure")
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(runsDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		// Tamper manifest further to 32 while pending marker only authorized 16.
+		if _, _, err := ExpireTransactionIndexTail(dir, 32); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err == nil || !strings.Contains(err.Error(), "exceeds ancient V2 tail") {
+			if reopened != nil {
+				_ = reopened.Close()
+			}
+			t.Fatalf("writable reopen with tampered tail 32 > pending 16 err=%v, want exceeds ancient V2 tail", err)
+		}
+	})
+}
+
+func TestRound27_R26_P2_3_LegacyV1MetadataUpgradePassesLiveVerifyWithoutReopen(t *testing.T) {
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 1024*1024, auditTableConfigs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditSeedFreezerV1(t, f, 8)
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace every table's .meta with genuine legacy V1 RLP encoding (version=1, tail=0).
+	legacyMeta, err := rlp.EncodeToBytes(struct {
+		Version uint16
+		Tail    uint64
+	}{
+		Version: freezerTableV1,
+		Tail:    0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name := range auditTableConfigs() {
+		if err := os.WriteFile(filepath.Join(dir, name+".meta"), legacyMeta, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Open writable (upgrades on-disk .meta from V1 -> V2 via setFlushOffset) and
+	// IMMEDIATELY call VerifyPersistentRange on the same live handle without reopening!
+	upgraded, err := NewFreezer(dir, "", false, 1024*1024, auditTableConfigs())
+	if err != nil {
+		t.Fatalf("open legacy V1 metadata freezer: %v", err)
+	}
+	defer upgraded.Close()
+	for name, tbl := range upgraded.tables {
+		if tbl.metadata.version != freezerVersion {
+			t.Fatalf("table %s cached metadata version = %d after V1 upgrade, want %d", name, tbl.metadata.version, freezerVersion)
+		}
+	}
+	if err := upgraded.VerifyPersistentRange(0, 8, "bodies", "tx_infos", "state_roots"); err != nil {
+		t.Fatalf("VerifyPersistentRange immediately after V1->V2 metadata upgrade without reopen: %v", err)
+	}
+}
+
+func TestRound27_R26_P2_4_PrecedingActiveSegmentHeaderCorruptionWithMtimeChangeRejected(t *testing.T) {
+	seedTwoSegs := func(t *testing.T) (string, *Freezer) {
+		t.Helper()
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 1024*1024, auditTableConfigs())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		auditSeedFreezerV1(t, f, 16)
+		if _, err := f.MigrateV2(V2MigrationOptions{
+			Tables:        []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks: 8,
+			FrameBlocks:   4,
+			Online:        true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return dir, f
+	}
+
+	corruptHeaderChecksumWithMtimeBump := func(t *testing.T, segPath string) {
+		t.Helper()
+		stBefore, err := os.Stat(segPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fh, err := os.OpenFile(segPath, os.O_RDWR, 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if _, err := fh.ReadAt(b[:], 56); err != nil {
+			_ = fh.Close()
+			t.Fatal(err)
+		}
+		b[0] ^= 0xff
+		if _, err := fh.WriteAt(b[:], 56); err != nil {
+			_ = fh.Close()
+			t.Fatal(err)
+		}
+		if err := fh.Close(); err != nil {
+			t.Fatal(err)
+		}
+		bumped := stBefore.ModTime().Add(2 * time.Second)
+		if err := os.Chtimes(segPath, bumped, bumped); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("precedingBodiesSegmentHeaderCorrupt", func(t *testing.T) {
+		dir, f := seedTwoSegs(t)
+		segPath := filepath.Join(dir, "v2", "bodies", v2SegmentName(0, 8))
+		corruptHeaderChecksumWithMtimeBump(t, segPath)
+
+		beforeFrames := v2PersistentVerifyFrameCount.Load()
+		if err := f.VerifyPersistentRange(8, 16, "bodies", "tx_infos"); err == nil || !strings.Contains(err.Error(), "header checksum mismatch") {
+			t.Fatalf("VerifyPersistentRange(8,16) with corrupted preceding bodies[0,8) header err=%v, want header checksum mismatch", err)
+		}
+		if delta := v2PersistentVerifyFrameCount.Load() - beforeFrames; delta != 0 {
+			t.Fatalf("expected structural reauthentication failure with 0 payload frames decoded, got %d", delta)
+		}
+	})
+
+	t.Run("nonRequestedSiblingStateRootsHeaderCorrupt", func(t *testing.T) {
+		dir, f := seedTwoSegs(t)
+		segPath := filepath.Join(dir, "v2", "state_roots", v2SegmentName(8, 8))
+		corruptHeaderChecksumWithMtimeBump(t, segPath)
+
+		if err := f.VerifyPersistentRange(8, 16, "bodies", "tx_infos"); err == nil || !strings.Contains(err.Error(), "header checksum mismatch") {
+			t.Fatalf("VerifyPersistentRange(8,16,bodies,tx_infos) with corrupted sibling state_roots[8,16) header err=%v, want header checksum mismatch", err)
+		}
+	})
+}

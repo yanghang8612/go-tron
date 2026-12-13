@@ -2276,7 +2276,14 @@ func (r *Runner) cleanupHotRowsBeforeAncientExpiry(from, to uint64) error {
 	if err != nil {
 		return err
 	}
-	needSR := !srCovered
+	hasHotSRInRange := false
+	if srCovered {
+		hasHotSRInRange, err = rawdb.HasAnyHotBlockStateRootInRange(db, lo, hi)
+		if err != nil {
+			return err
+		}
+	}
+	needSR := !srCovered || hasHotSRInRange || r.preservedNonCanonicalSR.Load()
 
 	bhCovered, err := stageCoversHi(rawdb.StageChainFreezerBlockHashPrune)
 	if err != nil {

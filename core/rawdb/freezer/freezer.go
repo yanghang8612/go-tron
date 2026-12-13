@@ -664,6 +664,54 @@ func (f *Freezer) VerifyPersistentStateRootsContext(ctx context.Context, from, t
 	return f.verifyPersistentRangeContext(ctx, from, to, []string{"state_roots"}, inspect)
 }
 
+// settlePendingV1MetaForVerify reconciles known internally generated dirty V1
+// metadata or pending directory syncs under writeLock.Lock() before read-locked
+// verification runs so transient post-rename metadata sync failures recover
+// cleanly once the I/O fault clears while unexplained external metadata
+// tampering remains strictly rejected (R26-P2-2).
+func (f *Freezer) settlePendingV1MetaForVerify() error {
+	f.writeLock.RLock()
+	if f.closed.Load() || f.readonly || f.checkRecoveryErr() != nil {
+		f.writeLock.RUnlock()
+		return nil
+	}
+	needsSettle := f.pendingBatchDirSync
+	if !needsSettle {
+		for _, tbl := range f.tables {
+			if tbl.hasPendingMetaSettle() {
+				needsSettle = true
+				break
+			}
+		}
+	}
+	f.writeLock.RUnlock()
+	if !needsSettle {
+		return nil
+	}
+	f.writeLock.Lock()
+	defer f.writeLock.Unlock()
+	if f.closed.Load() {
+		return errClosed
+	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return err
+	}
+	if f.readonly {
+		return nil
+	}
+	if f.pendingBatchDirSync {
+		if _, err := f.clearPendingBatchMarker(); err != nil {
+			return err
+		}
+	}
+	for _, name := range f.sortedTableNames() {
+		if err := f.tables[name].settlePendingMetaForVerify(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (f *Freezer) verifyPersistentRangeContext(ctx context.Context, from, to uint64, tables []string, inspectStateRoot func(blockNum uint64, ancientRoot []byte) error) error {
 	if f == nil {
 		return errClosed
@@ -675,6 +723,9 @@ func (f *Freezer) verifyPersistentRangeContext(ctx context.Context, from, to uin
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+	}
+	if err := f.settlePendingV1MetaForVerify(); err != nil {
+		return err
 	}
 
 	type liveSegTableExpectation struct {
@@ -896,6 +947,7 @@ func (f *Freezer) verifyPersistentRangeContext(ctx context.Context, from, to uin
 				if len(m.Tables) != len(expectedTables) {
 					return fmt.Errorf("verify persistent ancient V2 manifest [%d,%d): table count %d != configured %d", m.Start, end, len(m.Tables), len(expectedTables))
 				}
+				intersectsRange := snap.start < effTo && end > effFrom
 				lstatByKind := make(map[string]os.FileInfo, len(sortedExpectedTables))
 				for _, cfgKind := range sortedExpectedTables {
 					fileName, ok := m.Tables[cfgKind]
@@ -923,9 +975,16 @@ func (f *Freezer) verifyPersistentRangeContext(ctx context.Context, from, to uin
 					if expSeg.fileInfo != nil && !os.SameFile(st, expSeg.fileInfo) {
 						return fmt.Errorf("verify persistent ancient V2 segment %s: on-disk file identity changed", segPath)
 					}
+					mtimeChanged := expSeg.fileInfo == nil || !st.ModTime().Equal(expSeg.fileInfo.ModTime())
+					_, isReq := requestedSet[cfgKind]
+					if mtimeChanged && !(intersectsRange && isReq) {
+						if err := verifyV2SegmentStructure(ctx, segPath, cfgKind, m.Start, m.Count, m.FrameBlocks); err != nil {
+							return fmt.Errorf("verify persistent ancient V2 %s[%d,%d): %w", cfgKind, m.Start, end, err)
+						}
+					}
 					lstatByKind[cfgKind] = st
 				}
-				if snap.start < effTo && end > effFrom {
+				if intersectsRange {
 					for _, kind := range tables {
 						expSeg, hasLive := snap.tables[kind]
 						if !hasLive {
@@ -994,7 +1053,7 @@ func (f *Freezer) verifyPersistentRangeContext(ctx context.Context, from, to uin
 					return err
 				}
 			}
-			if err := allV1Tables[cfgKind].verifyRecoverableHead(ctx, v1From, to); err != nil {
+			if err := allV1Tables[cfgKind].verifyRecoverableHead(ctx, to); err != nil {
 				return err
 			}
 		}
@@ -2739,8 +2798,34 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 		lock.Unlock()
 		return nil, fmt.Errorf("transaction index coverage %d exceeds ancient V2 coverage %d", coverage, v2Store.coverage)
 	}
+	var (
+		hasPendingTxExpiry     bool
+		authorizedStartupFloor uint64
+	)
+	if v2Store != nil {
+		authorizedStartupFloor = v2Store.tail
+	}
 	if !readonly {
-		if err := checkUnexplainedAdvancedTransactionIndexTail(cleanDir, txIndex, v2Store.tail); err != nil {
+		pendingExp, hasPending, pErr := readTransactionIndexPendingExpiry(cleanDir)
+		if pErr != nil {
+			_ = txIndex.Close()
+			_ = v2Store.Close()
+			lock.Unlock()
+			return nil, pErr
+		}
+		if hasPending {
+			if pendingExp.AuthorizedTail > v2Store.coverage {
+				_ = txIndex.Close()
+				_ = v2Store.Close()
+				lock.Unlock()
+				return nil, fmt.Errorf("transaction index pending expiry tail %d exceeds ancient V2 coverage %d", pendingExp.AuthorizedTail, v2Store.coverage)
+			}
+			hasPendingTxExpiry = true
+			if pendingExp.AuthorizedTail > authorizedStartupFloor {
+				authorizedStartupFloor = pendingExp.AuthorizedTail
+			}
+		}
+		if err := checkUnexplainedAdvancedTransactionIndexTail(cleanDir, txIndex, authorizedStartupFloor); err != nil {
 			_ = txIndex.Close()
 			_ = v2Store.Close()
 			lock.Unlock()
@@ -2919,19 +3004,27 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 				}
 			}
 		}
-		var startupExpiredFloor uint64
-		if freezer.v2 != nil {
+		startupExpiredFloor := authorizedStartupFloor
+		if freezer.v2 != nil && freezer.v2.tail > startupExpiredFloor {
 			startupExpiredFloor = freezer.v2.tail
 		}
-		cleanup, cleanupErr := cleanupUnreferencedTransactionIndexRunsWithFloor(context.Background(), cleanDir, freezer.txIndex, startupExpiredFloor, false)
+		cleanup, cleanupErr := cleanupUnreferencedTransactionIndexRunsWithFloor(context.Background(), cleanDir, freezer.txIndex, startupExpiredFloor, hasPendingTxExpiry)
 		if cleanupErr != nil {
 			// Orphan cleanup is a space-reclamation repair. A transient unlink or
 			// directory-sync error must not make an otherwise valid index unusable;
 			// regular index maintenance retries the same cleanup.
 			freezer.txIndexCleanupPending.Store(true)
 			freezerLog.Warn("Orphan tx-index cleanup failed", "db", datadir, "err", cleanupErr)
-		} else if cleanup.Files > 0 {
-			freezerLog.Info("Cleaned orphan tx-index runs", "db", datadir, "files", cleanup.Files, "size", gtronlog.Bytes(cleanup.Bytes))
+		} else {
+			if hasPendingTxExpiry {
+				if clearErr := clearTransactionIndexPendingExpiry(cleanDir, true); clearErr != nil {
+					freezer.txIndexCleanupPending.Store(true)
+					freezerLog.Warn("Clear pending tx-index expiry marker failed", "db", datadir, "err", clearErr)
+				}
+			}
+			if cleanup.Files > 0 {
+				freezerLog.Info("Cleaned orphan tx-index runs", "db", datadir, "files", cleanup.Files, "size", gtronlog.Bytes(cleanup.Bytes))
+			}
 		}
 	}
 
@@ -3247,7 +3340,7 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 			f.replaceTransactionIndexStore(current)
 		}
 		prePending := f.txIndexCleanupPending.Load()
-		cleanup, cleanupErr := cleanupUnreferencedTransactionIndexRunsWithFloor(ctx, f.datadir, current, f.V2Tail(), prePending)
+		cleanup, cleanupErr := f.cleanupTxIndexOrphansWithPending(ctx, current, 0, prePending)
 		stats.CleanedFiles = cleanup.Files
 		if cleanupErr != nil {
 			f.txIndexCleanupPending.Store(true)
@@ -3342,7 +3435,7 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 		stats.EndBlock = outcome.result.EndBlock
 		stats.Rows = outcome.result.Rows
 		stats.FileBytes = outcome.result.FileBytes
-		postCleanup, cleanupErr := cleanupUnreferencedTransactionIndexRunsWithFloor(ctx, f.datadir, current, f.V2Tail(), f.txIndexCleanupPending.Load())
+		postCleanup, cleanupErr := f.cleanupTxIndexOrphansWithPending(ctx, current, 0, f.txIndexCleanupPending.Load())
 		stats.CleanedFiles += postCleanup.Files
 		if cleanupErr != nil {
 			f.txIndexCleanupPending.Store(true)
@@ -4960,6 +5053,39 @@ func (f *Freezer) recordDurableTxIndexCoverage(cov uint64) {
 	}
 }
 
+func (f *Freezer) cleanupTxIndexOrphansWithPending(ctx context.Context, selected *TransactionIndexStore, minFloor uint64, forceSync bool) (transactionIndexOrphanCleanupResult, error) {
+	floor := f.V2Tail()
+	if minFloor > floor {
+		floor = minFloor
+	}
+	hasPendingMarker := false
+	if forceSync || f.txIndexCleanupPending.Load() {
+		pendingExp, hasPending, err := readTransactionIndexPendingExpiry(f.datadir)
+		if err != nil {
+			return transactionIndexOrphanCleanupResult{}, err
+		}
+		if hasPending {
+			if pendingExp.AuthorizedTail > f.V2Coverage() {
+				return transactionIndexOrphanCleanupResult{}, fmt.Errorf("transaction index pending expiry tail %d exceeds ancient V2 coverage %d", pendingExp.AuthorizedTail, f.V2Coverage())
+			}
+			hasPendingMarker = true
+			if pendingExp.AuthorizedTail > floor {
+				floor = pendingExp.AuthorizedTail
+			}
+		}
+	}
+	cleanup, err := cleanupUnreferencedTransactionIndexRunsWithFloor(ctx, f.datadir, selected, floor, forceSync || hasPendingMarker)
+	if err != nil {
+		return cleanup, err
+	}
+	if hasPendingMarker {
+		if err := clearTransactionIndexPendingExpiry(f.datadir, true); err != nil {
+			return cleanup, err
+		}
+	}
+	return cleanup, nil
+}
+
 func (f *Freezer) expireTransactionIndexTailLocked(targetTail uint64) (uint64, error) {
 	if targetTail == 0 {
 		return f.TransactionIndexTail(), nil
@@ -4990,6 +5116,12 @@ func (f *Freezer) expireTransactionIndexTailLocked(targetTail uint64) (uint64, e
 		err     error
 	)
 	if needsWrite {
+		if authorizedTail > f.V2Tail() {
+			if err := writeTransactionIndexPendingExpiry(f.datadir, authorizedTail); err != nil {
+				return liveTxTail, err
+			}
+			f.txIndexCleanupPending.Store(true)
+		}
 		newTail, _, changed, err = expireTransactionIndexTail(f.datadir, effectiveTarget)
 		if err != nil {
 			return 0, err
@@ -5002,9 +5134,10 @@ func (f *Freezer) expireTransactionIndexTailLocked(targetTail uint64) (uint64, e
 		// Manifest did not change (e.g. a compacted .gtxi run straddles
 		// targetTail) and the live store already reflects authorizedTail; avoid
 		// reopening and CRC-validating every run on disk, while still retrying
-		// any pending orphan-run unlink or directory sync from an earlier failure.
+		// any pending orphan-run unlink, directory sync, or pending expiry
+		// authorization clear from an earlier failure.
 		if f.txIndexCleanupPending.Load() {
-			if _, err := cleanupUnreferencedTransactionIndexRunsWithFloor(context.Background(), f.datadir, liveStore, authorizedTail, true); err != nil {
+			if _, err := f.cleanupTxIndexOrphansWithPending(context.Background(), liveStore, authorizedTail, true); err != nil {
 				return authorizedTail, err
 			}
 			f.txIndexCleanupPending.Store(false)
@@ -5030,7 +5163,7 @@ func (f *Freezer) expireTransactionIndexTailLocked(targetTail uint64) (uint64, e
 	f.replaceTransactionIndexStore(store)
 	f.recordDurableTxIndexCoverage(store.Coverage())
 	hadPending := f.txIndexCleanupPending.Swap(true)
-	if _, err := cleanupUnreferencedTransactionIndexRunsWithFloor(context.Background(), f.datadir, store, authorizedTail, hadPending); err != nil {
+	if _, err := f.cleanupTxIndexOrphansWithPending(context.Background(), store, authorizedTail, hadPending); err != nil {
 		return authorizedTail, err
 	}
 	f.txIndexCleanupPending.Store(false)

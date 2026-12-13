@@ -220,6 +220,7 @@ func (m *freezerTableMeta) setVirtualTail(tail uint64, sync bool) error {
 	if _, err := m.writeValues(tail, m.flushOffset, sync); err != nil {
 		return err
 	}
+	m.version = freezerVersion
 	m.virtualTail = tail
 	return nil
 }
@@ -238,6 +239,7 @@ func (m *freezerTableMeta) setFlushOffset(offset int64, sync bool) error {
 		}
 		return err
 	}
+	m.version = freezerVersion
 	m.flushOffset = offset
 	m.flushOffsetDirty = false
 	m.flushOffsetRenamedDirty = false

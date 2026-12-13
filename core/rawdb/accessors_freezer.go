@@ -788,6 +788,36 @@ func DeleteFrozenBlockHashesInRange(db ethdb.KeyValueStore, lo, hi uint64) (dele
 	return deleted, false, nil
 }
 
+// HasAnyHotBlockStateRootInRange reports whether any hot `bsr-<hash>` row
+// exists in db whose TRON BlockID big-endian height prefix lies in [lo, hi]
+// using a single O(1) prefix seek. Used by rolling block expiry so preserved
+// placeholder-backed state roots are still cleaned before ancient expiry even
+// when StageChainFreezerStateRootPrune already passed hi, while healthy
+// already-pruned segments emit zero tombstones (R26-P2-5).
+func HasAnyHotBlockStateRootInRange(db ethdb.Iteratee, lo, hi uint64) (bool, error) {
+	if db == nil || lo > hi {
+		return false, nil
+	}
+	var loBuf [8]byte
+	binary.BigEndian.PutUint64(loBuf[:], lo)
+	it := db.NewIterator(blockStateRootPrefix, loBuf[:])
+	defer it.Release()
+	if !it.Next() {
+		return false, it.Error()
+	}
+	k := it.Key()
+	if err := it.Error(); err != nil {
+		return false, err
+	}
+	if hi == math.MaxUint64 {
+		return true, nil
+	}
+	var limitBuf [4 + 8]byte
+	copy(limitBuf[:], blockStateRootPrefix)
+	binary.BigEndian.PutUint64(limitBuf[len(blockStateRootPrefix):], hi+1)
+	return bytes.Compare(k, limitBuf[:len(blockStateRootPrefix)+8]) < 0, nil
+}
+
 // DeleteFrozenBlockStateRoots removes only hash-keyed state-root rows whose
 // ancient copies are already known durable. It is used to incrementally clean
 // bsr- rows left by freezer versions that predate the combined freezer delete

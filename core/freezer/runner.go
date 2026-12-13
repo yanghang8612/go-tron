@@ -717,6 +717,7 @@ type Runner struct {
 	blockExpiryDirectHotExpired   atomic.Uint64
 	blockExpiryErrors             atomic.Uint64
 	v2ExpiryReconcilePending      atomic.Bool
+	preservedNonCanonicalSR       atomic.Bool
 	v2ExpiryReconcileMu           sync.Mutex
 	v2ExpiryReconciledValid       bool
 	v2ExpiryReconciledV2Tail      uint64
@@ -3100,6 +3101,8 @@ func (r *Runner) verifyRecoveredDirectStateRoots(start, end uint64, hashes []tco
 				return fmt.Errorf("freezer: recovered ancient state root %d mismatch vs hot copy", blockNum)
 			}
 			deleteMask[idx] = true
+		} else if binary.BigEndian.Uint64(hashes[idx][:8]) != blockNum {
+			r.preservedNonCanonicalSR.Store(true)
 		}
 		return nil
 	})
@@ -3615,6 +3618,8 @@ func (r *Runner) pruneFrozenStateRoots(upTo uint64) error {
 				return fmt.Errorf("freezer: ancient state root %d value mismatch vs hot copy", blockNum)
 			}
 			deleteMask[idx] = true
+		} else if binary.BigEndian.Uint64(blockHashes[idx][:8]) != blockNum {
+			r.preservedNonCanonicalSR.Store(true)
 		}
 		return nil
 	})

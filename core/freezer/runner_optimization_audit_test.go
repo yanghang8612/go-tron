@@ -8420,6 +8420,7 @@ func TestRound26_R25_P2_6_ChunkedRetainedExpiryHashCleanupBoundedSliceCap(t *tes
 		for n := uint64(0); n < total; n++ {
 			rawBlock, h := makeTestBlockWithHash(t, n)
 			hashes[n] = h
+			fc.blockHashByNo[n] = h
 			binary.BigEndian.PutUint64(sr[:8], n+1)
 			rawdb.WriteBlockNumber(batch, h, n)
 			rawdb.WriteBlockStateRoot(batch, h, common.BytesToHash(sr[:]))
@@ -8500,4 +8501,363 @@ func makeTestBlockWithHash(t *testing.T, num uint64) ([]byte, common.Hash) {
 		t.Fatal(err)
 	}
 	return raw, blk.Hash()
+}
+
+func TestRound27_R26_P1_1_4104RowShortPrefixCorruptionPreservesHotAcrossRestart(t *testing.T) {
+	// Exact R26-P1-1 end-to-end reproduction:
+	//   1. Create and sync 4,104 V1 rows in all three tables (maxTableSize=1MiB).
+	//   2. Retain hot b-*/tib-* duplicates ONLY in [4096, 4104).
+	//   3. Corrupt entry 4,095 (byte offset 24,570) in state_roots.ridx to (file=0, offset=32).
+	//   4. OnePass() MUST fail closed and preserve ALL hot [4096, 4104).
+	//   5. Reopen writable (common head repairs to 4,094): preserved hot [4096, 4104)
+	//      remain readable via combined ChainDB with zero data loss!
+	dir := t.TempDir()
+	fz, err := rawdbfreezer.NewFreezer(dir, "", false, 1024*1024, FreezerTableSet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := newFakeChain()
+	t.Cleanup(func() { _ = fc.db.Close() })
+
+	const total = uint64(4104)
+	hashes := make([]common.Hash, total+16)
+	batch := fc.db.NewBatch()
+	defer batch.Close()
+	if _, err := fz.ModifyAncients(func(op rawdb.AncientWriteOp) error {
+		var sr common.Hash
+		for n := uint64(0); n < total; n++ {
+			rawBlock, h := makeTestBlockWithHash(t, n)
+			hashes[n] = h
+			fc.blockHashByNo[n] = h
+			binary.BigEndian.PutUint64(sr[:8], n+1)
+			if n >= 4096 {
+				blk, err := coretypes.UnmarshalBlock(rawBlock)
+				if err != nil {
+					return err
+				}
+				if err := rawdb.WriteBlock(batch, blk); err != nil {
+					return err
+				}
+				if err := rawdb.WriteTransactionInfosByBlock(batch, n, nil); err != nil {
+					return err
+				}
+				if err := rawdb.WriteBlockStateRoot(batch, h, sr); err != nil {
+					return err
+				}
+			}
+			if err := op.AppendRaw("bodies", n, rawBlock); err != nil {
+				return err
+			}
+			if err := op.AppendRaw("tx_infos", n, nil); err != nil {
+				return err
+			}
+			if err := op.AppendRaw("state_roots", n, sr[:]); err != nil {
+				return err
+			}
+		}
+		return batch.Write()
+	}); err != nil {
+		_ = fz.Close()
+		t.Fatal(err)
+	}
+	if err := fz.Sync(); err != nil {
+		_ = fz.Close()
+		t.Fatal(err)
+	}
+	// Plant hot tip blocks [4104, 4116] so solidified=4116 with MarginBlocks=12 caps freezeTo=4104.
+	for n := total; n <= total+12; n++ {
+		rawBlock, h := makeTestBlockWithHash(t, n)
+		hashes[n] = h
+		fc.blockHashByNo[n] = h
+		blk, err := coretypes.UnmarshalBlock(rawBlock)
+		if err != nil {
+			_ = fz.Close()
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteBlock(fc.db, blk); err != nil {
+			_ = fz.Close()
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteTransactionInfosByBlock(fc.db, n, nil); err != nil {
+			_ = fz.Close()
+			t.Fatal(err)
+		}
+	}
+	fc.setSolidified(int64(total + 12))
+	for _, stage := range []rawdb.StageID{rawdb.StageFinish, rawdb.StageTxLookup, rawdb.StageStateHistoryIndex} {
+		if err := rawdb.WriteStageProgressWithHash(fc.db, stage, total+12, hashes[total+12]); err != nil {
+			_ = fz.Close()
+			t.Fatal(err)
+		}
+	}
+
+	// Corrupt entry 4,095 (byte offset 24,570) in state_roots.ridx to (file=0, offset=32).
+	idxPath := filepath.Join(dir, "state_roots.ridx")
+	idxFile, err := os.OpenFile(idxPath, os.O_RDWR, 0644)
+	if err != nil {
+		_ = fz.Close()
+		t.Fatal(err)
+	}
+	var badEntry [6]byte
+	binary.BigEndian.PutUint16(badEntry[0:2], 0)
+	binary.BigEndian.PutUint32(badEntry[2:6], 32)
+	if _, err := idxFile.WriteAt(badEntry[:], 4095*6); err != nil {
+		_ = idxFile.Close()
+		_ = fz.Close()
+		t.Fatal(err)
+	}
+	if err := idxFile.Close(); err != nil {
+		_ = fz.Close()
+		t.Fatal(err)
+	}
+
+	r := New(fc, fz, Config{
+		Enabled:      true,
+		MarginBlocks: 12,
+		BatchBlocks:  64,
+		Interval:     time.Hour,
+		SyncActive:   func() bool { return false },
+	})
+	if _, err := r.OnePass(); err == nil || !strings.Contains(err.Error(), "decreasing index offset") {
+		_ = fz.Close()
+		t.Fatalf("OnePass with corrupt state_roots.ridx entry 4095 err=%v, want decreasing index offset", err)
+	}
+	for n := uint64(4096); n < total; n++ {
+		if hasB, hasTI, err := rawdb.HasHotFrozenBlockRows(fc.db, n); err != nil || !hasB || !hasTI {
+			_ = fz.Close()
+			t.Fatalf("hot row %d deleted despite corrupt state_roots prefix: hasB=%v hasTI=%v err=%v", n, hasB, hasTI, err)
+		}
+	}
+
+	_ = fz.Close()
+	reopened, err := rawdbfreezer.NewFreezer(dir, "", false, 1024*1024, FreezerTableSet())
+	if err != nil {
+		t.Fatalf("writable reopen after entry 4095 corruption: %v", err)
+	}
+	defer reopened.Close()
+	if gotHead, err := reopened.Ancients(); err != nil || gotHead != 4094 {
+		t.Fatalf("reopened common head = %d (err=%v), want 4094", gotHead, err)
+	}
+	chainDB := rawdb.NewChainDB(fc.db, rawdb.NewFreezerReader(reopened))
+	for n := uint64(4096); n < total; n++ {
+		if rawB, ok, err := rawdb.ReadBlockRawStrict(chainDB, n); err != nil || !ok || len(rawB) == 0 {
+			t.Fatalf("block %d lost after writable restart repair! ok=%v len=%d err=%v", n, ok, len(rawB), err)
+		}
+	}
+}
+
+func TestRound27_R26_P2_4_PrecedingSegmentHeaderCorruptionBlocksLaterSweep(t *testing.T) {
+	// Exact R26-P2-4 end-to-end extension of FT:7828-7854:
+	//   1. Publish [0,8) and [8,16); delete hot [0,8) so hot duplicates exist only in [8,16).
+	//   2. Corrupt preceding bodies [0,8) header checksum in place (preserving inode & size)
+	//      while bumping mtime.
+	//   3. OnePass() MUST fail closed and preserve ALL hot rows in [8,16)!
+	dir := t.TempDir()
+	fz, err := rawdbfreezer.NewFreezer(dir, "", false, 1024*1024, FreezerTableSet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fz.Close()
+	fc := newFakeChain()
+	t.Cleanup(func() { _ = fc.db.Close() })
+	hashes := make(map[uint64]common.Hash)
+	for n := uint64(0); n <= 24; n++ {
+		h, _ := plantMultiTxBlock(t, fc, n, 1)
+		hashes[n] = h
+	}
+	fc.setSolidified(24)
+	for _, stage := range []rawdb.StageID{rawdb.StageFinish, rawdb.StageTxLookup, rawdb.StageStateHistoryIndex} {
+		if err := rawdb.WriteStageProgressWithHash(fc.db, stage, 24, hashes[24]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := fz.MigrateV2(rawdbfreezer.V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 8,
+		FrameBlocks:   4,
+		MaxSegments:   2,
+		Online:        true,
+		SourceHead:    16,
+		Source: func(kind string, num uint64) ([]byte, error) {
+			switch kind {
+			case "bodies":
+				b, _, err := fc.ReadBlockRawStrict(num)
+				return b, err
+			case "tx_infos":
+				ti, _, err := fc.ReadTransactionInfosRawStrict(num)
+				return ti, err
+			default:
+				return fc.ReadBlockStateRootRaw(hashes[num])
+			}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.DeleteFrozenBlockRange(fc.db, 0, 7); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt header checksum in preceding bodies [0,8) in place while bumping mtime.
+	bodies0 := filepath.Join(dir, "v2", "bodies", "00000000000000000000-00000000000000000008.gtv2")
+	stBefore, err := os.Stat(bodies0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fh, err := os.OpenFile(bodies0, os.O_RDWR, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b [1]byte
+	if _, err := fh.ReadAt(b[:], 56); err != nil {
+		_ = fh.Close()
+		t.Fatal(err)
+	}
+	b[0] ^= 0xff
+	if _, err := fh.WriteAt(b[:], 56); err != nil {
+		_ = fh.Close()
+		t.Fatal(err)
+	}
+	if err := fh.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bumped := stBefore.ModTime().Add(2 * time.Second)
+	if err := os.Chtimes(bodies0, bumped, bumped); err != nil {
+		t.Fatal(err)
+	}
+
+	r := New(fc, fz, Config{
+		Enabled:      true,
+		MarginBlocks: 9,
+		BatchBlocks:  8,
+		Interval:     time.Hour,
+		SyncActive:   func() bool { return false },
+	})
+	if _, err := r.OnePass(); err == nil || !strings.Contains(err.Error(), "header checksum mismatch") {
+		t.Fatalf("OnePass with corrupted preceding bodies[0,8) header err=%v, want header checksum mismatch", err)
+	}
+	for n := uint64(8); n < 16; n++ {
+		if hasB, hasTI, err := rawdb.HasHotFrozenBlockRows(fc.db, n); err != nil || !hasB || !hasTI {
+			t.Fatalf("hot row %d deleted despite corrupted preceding bodies[0,8) header!", n)
+		}
+	}
+}
+
+func TestRound27_R26_P2_5_PreservedPlaceholderStateRootCleanedDuringRollingExpiry(t *testing.T) {
+	// Exact R26-P2-5 end-to-end extension of FT:8163-8252:
+	//   1. Recover [0,8) with 0-byte ancient state-root placeholder at block 3 and
+	//      a valid hot bsr-*[3] (preserved while matched roots in [1..7] are pruned).
+	//   2. Freeze [8,16) and [16,24) normally, advancing StageChainFreezerStateRootPrune
+	//      past block 7 with canonical hash binding intact.
+	//   3. Construct a fresh Runner (simulating restart — zero in-memory hint) and
+	//      run rolling expiry expiring [0,8).
+	//   4. Confirm preserved hot bsr-*[3] IS deleted (ReadHotBlockStateRootRaw &
+	//      ReadBlockStateRoot both return absent) while genesis bsr-*[0] stays pinned!
+	dir := t.TempDir()
+	fz, err := rawdbfreezer.NewFreezer(dir, "", false, 1024*1024, FreezerTableSet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fz.Close()
+	fc := newFakeChain()
+	t.Cleanup(func() { _ = fc.db.Close() })
+	hashes := make(map[uint64]common.Hash)
+	wantRoots := make(map[uint64][]byte)
+	for n := uint64(0); n <= 32; n++ {
+		h, _ := plantMultiTxBlock(t, fc, n, 1)
+		hashes[n] = h
+		sr, _ := fc.ReadBlockStateRootRaw(h)
+		wantRoots[n] = append([]byte(nil), sr...)
+	}
+	fc.setSolidified(32)
+	for _, stage := range []rawdb.StageID{rawdb.StageFinish, rawdb.StageTxLookup, rawdb.StageStateHistoryIndex} {
+		if err := rawdb.WriteStageProgressWithHash(fc.db, stage, 32, hashes[32]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Pre-publish [0,8) with empty placeholder at block 3, failing pre-install so
+	// OnePass exercises direct recovery.
+	injected := errors.New("pre-install hook failure")
+	if _, err := fz.MigrateV2(rawdbfreezer.V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 8,
+		FrameBlocks:   4,
+		Online:        true,
+		SourceHead:    8,
+		Source: func(kind string, num uint64) ([]byte, error) {
+			switch kind {
+			case "bodies":
+				b, _, err := fc.ReadBlockRawStrict(num)
+				return b, err
+			case "tx_infos":
+				ti, _, err := fc.ReadTransactionInfosRawStrict(num)
+				return ti, err
+			default:
+				if num == 3 {
+					return nil, nil
+				}
+				return wantRoots[num], nil
+			}
+		},
+		TransactionIndexEntries: rawdb.AncientTransactionIndexEntries,
+		BeforeTransactionIndexPublish: func() error {
+			return injected
+		},
+	}); !errors.Is(err, injected) {
+		t.Fatalf("pre-publish err=%v, want %v", err, injected)
+	}
+
+	cfg := Config{
+		Enabled:           true,
+		MarginBlocks:      8,
+		BatchBlocks:       8,
+		V2Enabled:         true,
+		DirectV2:          true,
+		V2SegmentBlocks:   8,
+		V2FrameBlocks:     4,
+		BlockExpiryWindow: 100, // enabled (genesis pinned), no expiry yet during freeze passes
+		Interval:          time.Hour,
+		SyncActive:        func() bool { return false },
+	}
+	r := New(fc, fz, cfg)
+	// Pass 1: recovers [0,8) preserving hot bsr-*[3] and genesis bsr-*[0].
+	if _, err := r.OnePass(); err != nil {
+		t.Fatalf("OnePass recover [0,8): %v", err)
+	}
+	if gotHot3, ok3, err3 := rawdb.ReadHotBlockStateRootRaw(fc.db, hashes[3]); err3 != nil || !ok3 || !bytes.Equal(gotHot3, wantRoots[3]) {
+		t.Fatalf("precondition: expected hot bsr-*[3] preserved after recovery, ok=%v err=%v", ok3, err3)
+	}
+	// Pass 2 & 3: freeze [8,16) and [16,24), advancing StageChainFreezerStateRootPrune to 23.
+	if _, err := r.OnePass(); err != nil {
+		t.Fatalf("OnePass freeze [8,16): %v", err)
+	}
+	if _, err := r.OnePass(); err != nil {
+		t.Fatalf("OnePass freeze [16,24): %v", err)
+	}
+	if srStage, _, err := rawdb.ReadStageProgress(fc.db, rawdb.StageChainFreezerStateRootPrune); err != nil || srStage < 15 {
+		t.Fatalf("precondition: StageChainFreezerStateRootPrune = %d (err=%v), want >= 15", srStage, err)
+	}
+
+	// Simulate fresh restarted Runner (no in-memory preserved hint) with retention
+	// forcing rolling expiry of [0,8): solidified=32, window=16 -> cutoff=16 -> expires [0,8) & [8,16).
+	cfgExpiry := cfg
+	cfgExpiry.BlockExpiryWindow = 16
+	r2 := New(fc, fz, cfgExpiry)
+	if _, err := r2.OnePass(); err != nil {
+		t.Fatalf("OnePass rolling expiry: %v", err)
+	}
+	if fz.V2Tail() < 8 {
+		t.Fatalf("expected V2Tail >= 8 after rolling expiry, got %d", fz.V2Tail())
+	}
+	if _, ok3, err3 := rawdb.ReadHotBlockStateRootRaw(fc.db, hashes[3]); err3 != nil || ok3 {
+		t.Fatalf("preserved placeholder hot bsr-*[3] survived rolling expiry! ok=%v err=%v", ok3, err3)
+	}
+	chainDB := rawdb.NewChainDB(fc.db, rawdb.NewFreezerReader(fz))
+	if gotRoot := rawdb.ReadBlockStateRoot(chainDB, hashes[3]); gotRoot != (common.Hash{}) {
+		t.Fatalf("ReadBlockStateRoot(expired block 3) returned orphaned root %x, want empty", gotRoot)
+	}
+	// Genesis #0 hot state root must remain pinned.
+	if got0, ok0, err0 := rawdb.ReadHotBlockStateRootRaw(fc.db, hashes[0]); err0 != nil || !ok0 || !bytes.Equal(got0, wantRoots[0]) {
+		t.Fatalf("genesis bsr-*[0] lost during rolling expiry: ok=%v err=%v", ok0, err0)
+	}
 }

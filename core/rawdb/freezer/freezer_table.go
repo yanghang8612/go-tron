@@ -2396,11 +2396,39 @@ func (t *freezerTable) verifyIndexGeometryWindowLocked(itemOffset uint64, sentin
 	return nil
 }
 
+func (t *freezerTable) hasPendingMetaSettle() bool {
+	t.lock.RLock()
+	defer t.lock.RUnlock()
+	if t.readonly || t.index == nil || t.head == nil || t.metadata == nil || t.metadata.file == nil {
+		return false
+	}
+	return t.metadata.flushOffsetDirty || t.metadata.flushOffsetRenamedDirty || t.tailDirSyncPending || t.shardDirSyncPending
+}
+
+// settlePendingMetaForVerify reconciles known internally generated dirty
+// metadata or pending directory syncs on a writable table under t.lock.Lock()
+// (invoked by Freezer under writeLock.Lock() before verification) so transient
+// post-rename metadata sync failures recover automatically once the I/O fault
+// clears while unexplained external metadata tampering remains strictly
+// rejected (R26-P2-2).
+func (t *freezerTable) settlePendingMetaForVerify() error {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+	if t.readonly || t.index == nil || t.head == nil || t.metadata == nil || t.metadata.file == nil {
+		return nil
+	}
+	if t.metadata.flushOffsetDirty || t.metadata.flushOffsetRenamedDirty || t.tailDirSyncPending || t.shardDirSyncPending {
+		return t.doSync()
+	}
+	return nil
+}
+
 // verifyRecoverableHead verifies that this V1 table has intact index/metadata
-// descriptors, consistent sentinel and index geometry, and sufficiently sized
-// shards so writable startup recovery will retain at least minHead items
-// without truncating sibling tables below minHead (R25-P1-1).
-func (t *freezerTable) verifyRecoverableHead(ctx context.Context, rangeFrom, minHead uint64) error {
+// descriptors, consistent sentinel and startup-equivalent index geometry from
+// itemOffset through minHead in bounded streaming windows, and sufficiently
+// sized shards so writable startup recovery will retain at least minHead items
+// without truncating sibling tables below minHead (R25-P1-1, R26-P1-1).
+func (t *freezerTable) verifyRecoverableHead(ctx context.Context, minHead uint64) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -2414,52 +2442,11 @@ func (t *freezerTable) verifyRecoverableHead(ctx context.Context, rangeFrom, min
 		t.lock.RLock()
 		defer t.lock.RUnlock()
 
-		itemOffset, _, _, sentinel, err := t.verifyIndexMetaAndSentinelLocked(minHead)
+		itemOffset, _, _, _, err := t.verifyIndexMetaAndSentinelLocked(minHead)
 		if err != nil {
 			return err
 		}
-		if minHead == itemOffset {
-			scanStart = minHead
-			return nil
-		}
-		if minHead-itemOffset <= v1VerifyIndexWindow {
-			scanStart = itemOffset
-		} else {
-			scanStart = rangeFrom
-			if scanStart < itemOffset {
-				scanStart = itemOffset
-			}
-			if scanStart > minHead {
-				scanStart = minHead
-			}
-		}
-		// Always check the boundary entry at minHead directly even if scanStart == minHead.
-		checked := make(map[uint32]int64, 2)
-		lastRel := minHead - itemOffset
-		var pairBuf [2 * indexEntrySize]byte
-		if _, rErr := t.index.ReadAt(pairBuf[:], int64((lastRel-1)*indexEntrySize)); rErr != nil {
-			return fmt.Errorf("freezer table %s read boundary index at %d: %w", t.name, minHead-1, rErr)
-		}
-		var prev, last indexEntry
-		prev.unmarshalBinary(pairBuf[0:indexEntrySize])
-		last.unmarshalBinary(pairBuf[indexEntrySize : 2*indexEntrySize])
-		if lastRel == 1 {
-			if err := checkFirstIndexEntry(t.name, minHead-1, sentinel, last, t.tailId, t.headId); err != nil {
-				return err
-			}
-		} else {
-			if err := checkConsecutiveIndexEntries(t.name, minHead-1, prev, last, t.tailId, t.headId); err != nil {
-				return err
-			}
-		}
-		shardSize, sErr := t.verifyShardIdentityAndSizeLocked(last.filenum, checked)
-		if sErr != nil {
-			return sErr
-		}
-		if int64(last.offset) > shardSize {
-			return fmt.Errorf("freezer table %s corrupt index offset at %d: end=%d exceeds file %04d size %d",
-				t.name, minHead-1, last.offset, last.filenum, shardSize)
-		}
+		scanStart = itemOffset
 		return nil
 	}(); err != nil {
 		return err
@@ -2501,23 +2488,76 @@ func (t *freezerTable) verifyRecoverableHead(ctx context.Context, rangeFrom, min
 }
 
 // verifyPersistentRows verifies that t.index, t.metadata, and every V1 shard
-// covering [from, to) still exist as regular files matching the open
+// covering [itemOffset, to) still exist as regular files matching the open
 // descriptors (catching unlinked or replaced index/meta/data files), validates
-// startup-equivalent index geometry, shard bounds, and snappy decoded-length
-// budgets before allocating, and decodes every item in [from, to) in bounded
-// streaming windows with cancellation checkpoints (R24-P1-3, R24-P2-6,
-// R25-P1-1, R25-P1-8, R25-P2-2).
+// startup-equivalent index geometry across the complete recoverable prefix
+// [itemOffset, to) in bounded streaming windows, enforces shard bounds and
+// snappy decoded-length budgets before allocating, and decodes ONLY items in
+// [from, to) with cancellation checkpoints (R24-P1-3, R24-P2-6, R25-P1-1,
+// R25-P1-8, R25-P2-2, R26-P1-1, R26-P2-2).
 func (t *freezerTable) verifyPersistentRows(ctx context.Context, from, to uint64, requireNonEmptyZero bool, requireStateRootLen bool, inspectRow func(blockNum uint64, payload []byte) error) error {
 	if to <= from {
 		return nil
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	var (
-		idxBuf         = make([]byte, (v1VerifyIndexWindow+1)*indexEntrySize)
-		readBuf        []byte
-		decBuf         []byte
-		prefixVerified bool
-		winIdx         int
+		idxBuf  = make([]byte, (v1VerifyIndexWindow+1)*indexEntrySize)
+		readBuf []byte
+		decBuf  []byte
+		winIdx  int
 	)
+	// Stream startup-equivalent index geometry over the complete prefix
+	// [itemOffset, from) in bounded 4,096-entry windows (zero payload decoding
+	// outside [from, to)) so earlier index corruption cannot escape narrowed
+	// sweeps and trigger truncation on writable restart (R26-P1-1).
+	var prefixStart uint64
+	if err := func() error {
+		t.lock.RLock()
+		defer t.lock.RUnlock()
+
+		itemOffset, _, _, _, err := t.verifyIndexMetaAndSentinelLocked(to)
+		if err != nil {
+			return err
+		}
+		prefixStart = itemOffset
+		return nil
+	}(); err != nil {
+		return err
+	}
+	for pStart := prefixStart; pStart < from; {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		pCount := from - pStart
+		if pCount > v1VerifyIndexWindow {
+			pCount = v1VerifyIndexWindow
+		}
+		err := func() error {
+			t.lock.RLock()
+			defer t.lock.RUnlock()
+
+			itemOffset, _, _, sentinel, err := t.verifyIndexMetaAndSentinelLocked(to)
+			if err != nil {
+				return err
+			}
+			if pStart < itemOffset {
+				return fmt.Errorf("freezer table %s prefix index window start %d < offset %d", t.name, pStart, itemOffset)
+			}
+			checkedShardSize := make(map[uint32]int64)
+			return t.verifyIndexGeometryWindowLocked(itemOffset, sentinel, pStart, pCount, idxBuf, checkedShardSize)
+		}()
+		if err != nil {
+			return err
+		}
+		pStart += pCount
+	}
+
 	for winStart := from; winStart < to; {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -2545,13 +2585,6 @@ func (t *freezerTable) verifyPersistentRows(ctx context.Context, from, to uint64
 			}
 
 			checkedShardSize := make(map[uint32]int64)
-			if !prefixVerified && winStart > itemOffset && to-itemOffset <= v1VerifyIndexWindow {
-				if err := t.verifyIndexGeometryWindowLocked(itemOffset, sentinel, itemOffset, winStart-itemOffset, idxBuf, checkedShardSize); err != nil {
-					return err
-				}
-				prefixVerified = true
-			}
-
 			relStart := winStart - itemOffset
 			bufLen := int((winCount + 1) * indexEntrySize)
 			if _, readErr := t.index.ReadAt(idxBuf[:bufLen], int64(relStart*indexEntrySize)); readErr != nil {
