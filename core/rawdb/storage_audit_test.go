@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/pointread"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -578,6 +582,44 @@ func TestReadTransactionInfosAndStateRootRawStrictPresence(t *testing.T) {
 	if got, ok, err := ReadTransactionInfosRawStrict(cdbClassified, 9); !errors.Is(err, classifiedErr) || ok || got != nil {
 		t.Fatalf("classified IsKeyNotFound=false masked error: got=%q ok=%v err=%v", got, ok, err)
 	}
+
+	// Joined multi-cause errors (e.g. errors.Join(pebble.ErrNotFound, ioErr) or
+	// a wrapped join) MUST NOT be treated as pure key absence even if the hot
+	// key also vanished concurrently and ancient now holds the row, both for
+	// generic stores and stores implementing Pebble-style IsKeyNotFound.
+	for _, tc := range []struct {
+		name      string
+		err       error
+		pebbleCls bool
+	}{
+		{name: "genericJoinedNotFoundAndIO", err: errors.Join(pebble.ErrNotFound, ioErr), pebbleCls: false},
+		{name: "wrappedJoinedNotFoundAndIO", err: fmt.Errorf("read hot txinfo: %w", errors.Join(pebble.ErrNotFound, ioErr)), pebbleCls: false},
+		{name: "pebbleClassifierJoinedNotFoundAndIO", err: errors.Join(pebble.ErrNotFound, ioErr), pebbleCls: true},
+		{name: "pebbleClassifierWrappedJoinedNotFoundAndIO", err: fmt.Errorf("read hot txinfo: %w", errors.Join(pebble.ErrNotFound, ioErr)), pebbleCls: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			joinAncient := newFakeAncient()
+			baseHot := genericStrictFallbackKV{
+				KeyValueStore:   NewMemoryDatabase(),
+				getErr:          tc.err,
+				deleteBeforeGet: true,
+				onGet: func() {
+					joinAncient.put(ancientTxInfos, 9, ancientTx9)
+				},
+			}
+			var hotStore ethdb.KeyValueStore = &baseHot
+			if tc.pebbleCls {
+				hotStore = &pebbleStyleClassifierKV{genericStrictFallbackKV: baseHot}
+			}
+			if err := hotStore.Put(txInfoBlockKey(9), txBlob); err != nil {
+				t.Fatal(err)
+			}
+			cdbJoin := NewChainDB(hotStore, joinAncient)
+			if got, ok, err := ReadTransactionInfosRawStrict(cdbJoin, 9); !errors.Is(err, ioErr) || ok || got != nil {
+				t.Fatalf("%s masked joined I/O error: got=%q ok=%v err=%v, want err containing %v", tc.name, got, ok, err, ioErr)
+			}
+		})
+	}
 }
 
 type classifiedStrictFallbackKV struct {
@@ -586,6 +628,14 @@ type classifiedStrictFallbackKV struct {
 }
 
 func (kv *classifiedStrictFallbackKV) IsKeyNotFound(error) bool { return kv.notFound }
+
+type pebbleStyleClassifierKV struct {
+	genericStrictFallbackKV
+}
+
+func (*pebbleStyleClassifierKV) IsKeyNotFound(err error) bool {
+	return errors.Is(err, pebble.ErrNotFound)
+}
 
 type genericStrictFallbackKV struct {
 	ethdb.KeyValueStore
@@ -1100,6 +1150,297 @@ func TestDirectHistoryStoreCloseWaitsForActiveIteratorAndSnapshotWithoutDeadlock
 	case <-time.After(2 * time.Second):
 		t.Fatal("DirectHistoryStore.Close() did not complete after handle release")
 	}
+}
+
+type panickingHistoryStore struct {
+	ethdb.KeyValueStore
+	panicOnIter         bool
+	panicOnKVSnap       bool
+	panicOnPointView    bool
+	panicOnPointSnap    bool
+	panicOnCloseHandles bool
+}
+
+func (s *panickingHistoryStore) NewIterator(prefix, start []byte) ethdb.Iterator {
+	if s.panicOnIter {
+		panic("injected history NewIterator panic")
+	}
+	it := s.KeyValueStore.NewIterator(prefix, start)
+	if s.panicOnCloseHandles {
+		return &panickingCloseIter{Iterator: it}
+	}
+	return it
+}
+
+func (s *panickingHistoryStore) SupportsKeyValueSnapshots() bool { return true }
+
+func (s *panickingHistoryStore) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, error) {
+	if s.panicOnKVSnap {
+		panic("injected history NewKeyValueSnapshot panic")
+	}
+	snap, err := s.KeyValueStore.(pointread.KeyValueSnapshotter).NewKeyValueSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	if s.panicOnCloseHandles {
+		return &panickingCloseKVSnap{KeyValueSnapshot: snap}, nil
+	}
+	return snap, nil
+}
+
+func (s *panickingHistoryStore) NewPointReadView() (pointread.View, error) {
+	if s.panicOnPointView {
+		panic("injected history NewPointReadView panic")
+	}
+	view, err := s.KeyValueStore.(pointread.Viewer).NewPointReadView()
+	if err != nil {
+		return nil, err
+	}
+	if s.panicOnCloseHandles {
+		return &panickingClosePointView{View: view}, nil
+	}
+	return view, nil
+}
+
+func (s *panickingHistoryStore) NewPointReadSnapshot() (pointread.Snapshot, error) {
+	if s.panicOnPointSnap {
+		panic("injected history NewPointReadSnapshot panic")
+	}
+	snap, err := s.KeyValueStore.(pointread.Snapshotter).NewPointReadSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	if s.panicOnCloseHandles {
+		return &panickingClosePointSnap{Snapshot: snap}, nil
+	}
+	return snap, nil
+}
+
+type panickingCloseIter struct{ ethdb.Iterator }
+
+func (it *panickingCloseIter) Release() {
+	it.Iterator.Release()
+	panic("injected history iter Release panic")
+}
+
+type panickingCloseKVSnap struct{ pointread.KeyValueSnapshot }
+
+func (s *panickingCloseKVSnap) Close() error {
+	_ = s.KeyValueSnapshot.Close()
+	panic("injected history kvSnap Close panic")
+}
+
+type panickingClosePointView struct{ pointread.View }
+
+func (v *panickingClosePointView) Close() error {
+	_ = v.View.Close()
+	panic("injected history pointView Close panic")
+}
+
+type panickingClosePointSnap struct{ pointread.Snapshot }
+
+func (s *panickingClosePointSnap) Close() error {
+	_ = s.Snapshot.Close()
+	panic("injected history pointSnap Close panic")
+}
+
+// TestDirectHistoryStorePanicRollbackAndConcurrentDoubleClose covers STORAGE-03:
+//   - a panic in history handle construction rolls back both d.mu.RLock(),
+//     store.activeHandles, and the already-opened hot Pebble handle;
+//   - a panic in history handle Close()/Release() still closes the sibling hot
+//     Pebble handle and releases store.activeHandles;
+//   - concurrent double-Close()/Release() on all DirectHistoryStore handle types
+//     is race-free and leaves activeHandles == 0.
+func TestDirectHistoryStorePanicRollbackAndConcurrentDoubleClose(t *testing.T) {
+	t.Run("partialConstructionPanicRollback", func(t *testing.T) {
+		hotDB, err := NewPebbleDB(t.TempDir(), 16, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		histDB, err := NewPebbleDB(t.TempDir(), 16, 16)
+		if err != nil {
+			_ = hotDB.Close()
+			t.Fatal(err)
+		}
+		panicHist := &panickingHistoryStore{
+			KeyValueStore:    histDB,
+			panicOnIter:      true,
+			panicOnKVSnap:    true,
+			panicOnPointView: true,
+			panicOnPointSnap: true,
+		}
+		store := NewDirectHistoryStore(hotDB, panicHist)
+
+		recoverPanic := func(name string, fn func()) {
+			t.Helper()
+			var got any
+			func() {
+				defer func() { got = recover() }()
+				fn()
+			}()
+			if got == nil {
+				t.Fatalf("%s: expected panic", name)
+			}
+		}
+
+		// Broad nil prefix forces dual-engine iterator (opens hot first, panics on history).
+		recoverPanic("NewIterator", func() { _ = store.NewIterator(nil, nil) })
+		recoverPanic("NewKeyValueSnapshot", func() { _, _ = store.NewKeyValueSnapshot() })
+		recoverPanic("NewPointReadView", func() { _, _ = store.NewPointReadView() })
+		recoverPanic("NewPointReadSnapshot", func() { _, _ = store.NewPointReadSnapshot() })
+
+		// SyncKeyValue acquires d.mu.Lock(); if NewIterator leaked d.mu.RLock()
+		// this would deadlock permanently.
+		syncDone := make(chan error, 1)
+		go func() { syncDone <- store.SyncKeyValue() }()
+		select {
+		case err := <-syncDone:
+			if err != nil {
+				t.Fatalf("SyncKeyValue after construction panics: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("SyncKeyValue deadlocked: d.mu.RLock() leaked on construction panic")
+		}
+
+		// Close drains both store.activeHandles and hotDB.activeHandles; any
+		// leaked child hot handle would block Close indefinitely.
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- store.Close() }()
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close after construction panics: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close deadlocked: hot handle leaked on construction panic")
+		}
+	})
+
+	t.Run("teardownPanicStillClosesHotSibling", func(t *testing.T) {
+		hotDB, err := NewPebbleDB(t.TempDir(), 16, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		histDB, err := NewPebbleDB(t.TempDir(), 16, 16)
+		if err != nil {
+			_ = hotDB.Close()
+			t.Fatal(err)
+		}
+		panicHist := &panickingHistoryStore{
+			KeyValueStore:       histDB,
+			panicOnCloseHandles: true,
+		}
+		store := NewDirectHistoryStore(hotDB, panicHist)
+
+		it := store.NewIterator(nil, nil)
+		kvSnap, err := store.NewKeyValueSnapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prView, err := store.NewPointReadView()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prSnap, err := store.NewPointReadSnapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		recoverPanic := func(name string, fn func()) {
+			t.Helper()
+			var got any
+			func() {
+				defer func() { got = recover() }()
+				fn()
+			}()
+			if got == nil {
+				t.Fatalf("%s: expected teardown panic", name)
+			}
+		}
+		recoverPanic("it.Release", func() { it.Release() })
+		recoverPanic("kvSnap.Close", func() { _ = kvSnap.Close() })
+		recoverPanic("prView.Close", func() { _ = prView.Close() })
+		recoverPanic("prSnap.Close", func() { _ = prSnap.Close() })
+
+		// Both hot sibling handles AND store.activeHandles must be fully closed!
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- store.Close() }()
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close after teardown panics: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close deadlocked: hot sibling handle leaked on teardown panic")
+		}
+	})
+
+	t.Run("concurrentHandleDoubleCloseRace", func(t *testing.T) {
+		hotDB, err := NewPebbleDB(t.TempDir(), 16, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		histDB, err := NewPebbleDB(t.TempDir(), 16, 16)
+		if err != nil {
+			_ = hotDB.Close()
+			t.Fatal(err)
+		}
+		store := NewDirectHistoryStore(hotDB, histDB)
+
+		it := store.NewIterator(nil, nil)
+		kvSnap, err := store.NewKeyValueSnapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		histSnap, err := store.NewStateHistoryReadSnapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prView, err := store.NewPointReadView()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prSnap, err := store.NewPointReadSnapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		const workers = 8
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func() {
+				defer wg.Done()
+				<-start
+				it.Release()
+				if err := kvSnap.Close(); err != nil {
+					t.Errorf("kvSnap.Close: %v", err)
+				}
+				if err := histSnap.Close(); err != nil {
+					t.Errorf("histSnap.Close: %v", err)
+				}
+				if err := prView.Close(); err != nil {
+					t.Errorf("prView.Close: %v", err)
+				}
+				if err := prSnap.Close(); err != nil {
+					t.Errorf("prSnap.Close: %v", err)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		store.handleMu.Lock()
+		active := store.activeHandles
+		store.handleMu.Unlock()
+		if active != 0 {
+			t.Fatalf("store.activeHandles after concurrent double-Close = %d, want 0", active)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("store.Close after concurrent double-Close: %v", err)
+		}
+	})
 }
 
 func BenchmarkWriteSyncStagedBlockRawIDAndProgress(b *testing.B) {

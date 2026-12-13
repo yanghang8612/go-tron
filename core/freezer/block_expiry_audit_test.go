@@ -484,31 +484,45 @@ func TestExpireDirectHotSegmentDurabilitySyncOrderAndOrphanSpoolCleanup(t *testi
 		return runner, fc, ordDB, ordStore, log, orphanPath, txHashes
 	}
 
-	assertSyncBetweenDerivedDeleteAndAdvance := func(t *testing.T, events []string) {
-		t.Helper()
-		pendingDerivedDelete := false
+	validateSyncBetweenDerivedDeleteAndAdvance := func(events []string) error {
+		pendingSync := false
+		hasUnadvancedDerivedDelete := false
 		sawDerivedDelete := false
 		advances := 0
 		for i, ev := range events {
 			switch ev {
 			case "derived-delete":
 				sawDerivedDelete = true
-				pendingDerivedDelete = true
+				pendingSync = true
+				hasUnadvancedDerivedDelete = true
 			case "sync":
-				pendingDerivedDelete = false
+				pendingSync = false
 			case "advance-v2-range":
 				advances++
-				if pendingDerivedDelete {
-					t.Fatalf("advance-v2-range at index %d ran without a SyncKeyValue durability barrier after derived-delete: %v", i, events)
+				if pendingSync {
+					return errors.New("advance-v2-range ran without SyncKeyValue durability barrier after derived-delete at index " + strings.Join([]string{events[i]}, ""))
 				}
+				hasUnadvancedDerivedDelete = false
 			}
 		}
 		if !sawDerivedDelete || advances == 0 {
-			t.Fatalf("missing expected events in %v (sawDerivedDelete=%v advances=%d)", events, sawDerivedDelete, advances)
+			return errors.New("missing expected derived-delete or advance-v2-range events")
 		}
-		if pendingDerivedDelete {
-			t.Fatalf("derived-delete occurred after final sync/advance in %v", events)
+		if hasUnadvancedDerivedDelete {
+			return errors.New("derived-delete occurred after final advance-v2-range")
 		}
+		return nil
+	}
+	assertSyncBetweenDerivedDeleteAndAdvance := func(t *testing.T, events []string) {
+		t.Helper()
+		if err := validateSyncBetweenDerivedDeleteAndAdvance(events); err != nil {
+			t.Fatalf("%v: %v", err, events)
+		}
+	}
+	// Self-verify the ordering predicate rejects an out-of-order sequence
+	// where derived-delete runs after advance-v2-range followed by a final sync.
+	if err := validateSyncBetweenDerivedDeleteAndAdvance([]string{"sync", "advance-v2-range", "derived-delete", "sync"}); err == nil {
+		t.Fatal("ordering predicate erroneously accepted advance-v2-range -> derived-delete -> sync")
 	}
 
 	for _, tc := range []struct {

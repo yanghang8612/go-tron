@@ -207,6 +207,28 @@ func isHotKeyNotFoundError(kv ethdb.KeyValueReader, getErr error) bool {
 	if getErr == nil {
 		return false
 	}
+	// Reject multi-cause joined errors (e.g. errors.Join(pebble.ErrNotFound, ioErr))
+	// unless at least one non-nil cause is present and EVERY non-nil cause
+	// independently establishes key absence.
+	if multi, ok := getErr.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isHotKeyNotFoundError(kv, sub) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	if wrapped, ok := getErr.(interface{ Unwrap() error }); ok {
+		if inner := wrapped.Unwrap(); inner != nil {
+			return isHotKeyNotFoundError(kv, inner)
+		}
+	}
 	if checker, ok := kv.(interface{ IsKeyNotFound(error) bool }); ok {
 		return checker.IsKeyNotFound(getErr)
 	}

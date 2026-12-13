@@ -570,6 +570,137 @@ func TestDatabaseCloseWaitsForActiveSnapshotsAndViewsWithoutDeadlockingNestedOps
 	}
 }
 
+// TestDatabaseViewCallbackReentrancyAndConcurrentHandleDoubleClose covers
+// STORAGE-03's Database.View() callback re-entrancy and concurrent handle
+// double-Close() safety under -race.
+func TestDatabaseViewCallbackReentrancyAndConcurrentHandleDoubleClose(t *testing.T) {
+	t.Run("viewCallbackDoesNotDeadlockClose", func(t *testing.T) {
+		db, err := New(t.TempDir(), 16, 16, "", false, Options{})
+		if err != nil {
+			t.Fatalf("open pebble db: %v", err)
+		}
+		if err := db.Put([]byte("view-k"), []byte("view-v")); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+
+		inView := make(chan struct{})
+		closeQueued := make(chan struct{})
+		closeDone := make(chan error, 1)
+		viewErrCh := make(chan error, 1)
+
+		go func() {
+			viewErrCh <- db.View([]byte("view-k"), func(val []byte) error {
+				if string(val) != "view-v" {
+					return fmt.Errorf("unexpected view value %q", val)
+				}
+				close(inView)
+				<-closeQueued
+				if _, err := db.Stat(); err != nil {
+					return fmt.Errorf("Stat inside View failed: %w", err)
+				}
+				if err := db.SyncKeyValue(); err != nil {
+					return fmt.Errorf("SyncKeyValue inside View failed: %w", err)
+				}
+				return nil
+			})
+		}()
+
+		<-inView
+		go func() {
+			closeDone <- db.Close()
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			db.handleMu.Lock()
+			waiting := db.handleClosed && db.handleDone != nil
+			db.handleMu.Unlock()
+			if waiting {
+				break
+			}
+			if time.Now().After(deadline) {
+				close(closeQueued)
+				t.Fatal("timed out waiting for Close() to enter Phase 1 while View is active")
+			}
+			runtime.Gosched()
+		}
+		close(closeQueued)
+
+		if err := <-viewErrCh; err != nil {
+			t.Fatalf("View callback failed: %v", err)
+		}
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close() failed after View returned: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close() did not complete after View returned")
+		}
+	})
+
+	t.Run("concurrentHandleDoubleCloseRace", func(t *testing.T) {
+		db, err := New(t.TempDir(), 16, 16, "", false, Options{})
+		if err != nil {
+			t.Fatalf("open pebble db: %v", err)
+		}
+		if err := db.Put([]byte("cc-k"), []byte("cc-v")); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		kvSnap, err := db.NewKeyValueSnapshot()
+		if err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		prSnap, err := db.NewPointReadSnapshot()
+		if err != nil {
+			_ = kvSnap.Close()
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		prView, err := db.NewPointReadView()
+		if err != nil {
+			_ = prSnap.Close()
+			_ = kvSnap.Close()
+			_ = db.Close()
+			t.Fatal(err)
+		}
+
+		const workers = 8
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func() {
+				defer wg.Done()
+				<-start
+				if err := kvSnap.Close(); err != nil {
+					t.Errorf("concurrent kvSnap.Close: %v", err)
+				}
+				if err := prSnap.Close(); err != nil {
+					t.Errorf("concurrent prSnap.Close: %v", err)
+				}
+				if err := prView.Close(); err != nil {
+					t.Errorf("concurrent prView.Close: %v", err)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		db.handleMu.Lock()
+		active := db.activeHandles
+		db.handleMu.Unlock()
+		if active != 0 {
+			t.Fatalf("activeHandles after concurrent double-Close = %d, want 0", active)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("db.Close after concurrent double-Close: %v", err)
+		}
+	})
+}
+
 // TestBatchPoolReuseCloseVsReset covers STORAGE-23:
 // closing a sized batch returns its multi-MiB slab to the pool, whereas
 // Reset() alone discards it to GC when the batch leaves scope.

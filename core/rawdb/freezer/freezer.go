@@ -660,10 +660,15 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 		}
 		f.replaceTransactionIndexStore(current)
 	}
-	cleanup, err := cleanupUnreferencedTransactionIndexRunsContext(ctx, f.datadir, current)
+	prePending := f.txIndexCleanupPending.Load()
+	cleanup, err := cleanupUnreferencedTransactionIndexRunsWithSyncContext(ctx, f.datadir, current, prePending)
 	stats.CleanedFiles = cleanup.Files
 	if err != nil {
+		f.txIndexCleanupPending.Store(true)
 		return stats, err
+	}
+	if prePending {
+		f.txIndexCleanupPending.Store(false)
 	}
 	if err := ctx.Err(); err != nil {
 		return stats, err

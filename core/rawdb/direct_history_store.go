@@ -7,6 +7,7 @@ import (
 	"math/bits"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/core/maintenance"
@@ -439,8 +440,8 @@ func (d *DirectHistoryStore) NewIterator(prefix, start []byte) ethdb.Iterator {
 		}
 	}()
 	d.mu.RLock()
+	defer d.mu.RUnlock()
 	inner := newDirectHistoryIterator(d.hot, d.history, prefix, start)
-	d.mu.RUnlock()
 	handedOff = true
 	return &directHistoryTrackedIterator{Iterator: inner, db: d}
 }
@@ -448,20 +449,20 @@ func (d *DirectHistoryStore) NewIterator(prefix, start []byte) ethdb.Iterator {
 type directHistoryTrackedIterator struct {
 	ethdb.Iterator
 	db       *DirectHistoryStore
-	released bool
+	released atomic.Bool
 }
 
 func (it *directHistoryTrackedIterator) Release() {
-	if it != nil && !it.released {
-		it.released = true
-		if it.db != nil {
-			db := it.db
-			it.db = nil
-			defer db.releaseHandleRef()
-		}
-		if it.Iterator != nil {
-			it.Iterator.Release()
-		}
+	if it == nil || !it.released.CompareAndSwap(false, true) {
+		return
+	}
+	if it.db != nil {
+		db := it.db
+		it.db = nil
+		defer db.releaseHandleRef()
+	}
+	if it.Iterator != nil {
+		it.Iterator.Release()
 	}
 }
 func (d *DirectHistoryStore) SeekPrefix(prefix, start []byte) ([]byte, []byte, bool, error) {
@@ -494,9 +495,10 @@ func directHistorySeek(source ethdb.Iteratee, prefix, start []byte) ([]byte, []b
 }
 
 type directHistoryIterator struct {
-	hot, history                              ethdb.Iterator
-	hotValid, historyValid, started, released bool
-	current                                   ethdb.Iterator
+	hot, history                    ethdb.Iterator
+	hotValid, historyValid, started bool
+	released                        atomic.Bool
+	current                         ethdb.Iterator
 }
 
 func newDirectHistoryIterator(hot, history ethdb.Iteratee, prefix, start []byte) ethdb.Iterator {
@@ -517,7 +519,16 @@ func newDirectHistoryIterator(hot, history ethdb.Iteratee, prefix, start []byte)
 	if !intersects {
 		return hot.NewIterator(prefix, start)
 	}
-	return &directHistoryIterator{hot: hot.NewIterator(prefix, start), history: history.NewIterator(prefix, start)}
+	hotIt := hot.NewIterator(prefix, start)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			hotIt.Release()
+		}
+	}()
+	historyIt := history.NewIterator(prefix, start)
+	handedOff = true
+	return &directHistoryIterator{hot: hotIt, history: historyIt}
 }
 func directHistoryIteratorNext(it ethdb.Iterator, history bool) bool {
 	for it.Next() {
@@ -528,7 +539,7 @@ func directHistoryIteratorNext(it ethdb.Iterator, history bool) bool {
 	return false
 }
 func (it *directHistoryIterator) Next() bool {
-	if it.released {
+	if it.released.Load() {
 		return false
 	}
 	if !it.started {
@@ -564,24 +575,28 @@ func (it *directHistoryIterator) Error() error {
 	return errors.Join(it.hot.Error(), it.history.Error())
 }
 func (it *directHistoryIterator) Release() {
-	if !it.released {
-		it.hot.Release()
+	if it == nil || !it.released.CompareAndSwap(false, true) {
+		return
+	}
+	it.current = nil
+	if it.hot != nil {
+		defer it.hot.Release()
+	}
+	if it.history != nil {
 		it.history.Release()
-		it.released = true
-		it.current = nil
 	}
 }
 
 type directHistorySnapshot struct {
 	db           *DirectHistoryStore
 	hot, history pointread.KeyValueSnapshot
-	closed       bool
+	closed       atomic.Bool
 }
 
 func (d *DirectHistoryStore) SupportsKeyValueSnapshots() bool {
 	return pointread.SupportsKeyValueSnapshots(d.hot) && pointread.SupportsKeyValueSnapshots(d.history)
 }
-func (d *DirectHistoryStore) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, error) {
+func (d *DirectHistoryStore) NewKeyValueSnapshot() (_ pointread.KeyValueSnapshot, err error) {
 	if !d.acquireHandleRef() {
 		return nil, errDirectHistoryStoreClosed
 	}
@@ -602,9 +617,14 @@ func (d *DirectHistoryStore) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, 
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if !handedOff {
+			err = errors.Join(err, hot.Close())
+		}
+	}()
 	history, err := historyFactory.NewKeyValueSnapshot()
 	if err != nil {
-		return nil, errors.Join(err, hot.Close())
+		return nil, err
 	}
 	handedOff = true
 	return &directHistorySnapshot{db: d, hot: hot, history: history}, nil
@@ -614,7 +634,7 @@ func (d *DirectHistoryStore) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, 
 // as mixed writes. Cold history builders never read hot canonical/latest rows.
 // Keep the general snapshot factory above dual-engine and scope this view so
 // accidental hot reads fail rather than silently observing missing data.
-func (d *DirectHistoryStore) NewStateHistoryReadSnapshot() (pointread.KeyValueSnapshot, error) {
+func (d *DirectHistoryStore) NewStateHistoryReadSnapshot() (_ pointread.KeyValueSnapshot, err error) {
 	if !d.acquireHandleRef() {
 		return nil, errDirectHistoryStoreClosed
 	}
@@ -637,8 +657,13 @@ func (d *DirectHistoryStore) NewStateHistoryReadSnapshot() (pointread.KeyValueSn
 	if snapshot == nil {
 		return nil, errors.New("rawdb: history partition snapshot factory returned nil")
 	}
+	defer func() {
+		if !handedOff {
+			err = errors.Join(err, snapshot.Close())
+		}
+	}()
 	if marker, ok := snapshot.(pointread.PinnedKeyValueView); !ok || !marker.IsPinnedKeyValueView() {
-		return nil, errors.Join(errors.New("rawdb: history partition snapshot is not pinned"), snapshot.Close())
+		return nil, errors.New("rawdb: history partition snapshot is not pinned")
 	}
 	handedOff = true
 	return &directHistoryReadSnapshot{db: d, source: snapshot}, nil
@@ -651,7 +676,7 @@ var ErrStateHistorySnapshotScope = errors.New("rawdb: read outside history snaps
 type directHistoryReadSnapshot struct {
 	db     *DirectHistoryStore
 	source pointread.KeyValueSnapshot
-	closed bool
+	closed atomic.Bool
 }
 
 func (s *directHistoryReadSnapshot) Get(key []byte) ([]byte, error) {
@@ -682,14 +707,16 @@ func (s *directHistoryReadSnapshot) SeekPrefix(prefix, start []byte) ([]byte, []
 	return directHistorySeek(s, prefix, start)
 }
 func (s *directHistoryReadSnapshot) Close() error {
-	if s == nil || s.closed {
+	if s == nil || !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	s.closed = true
 	if s.db != nil {
 		db := s.db
 		s.db = nil
 		defer db.releaseHandleRef()
+	}
+	if s.source == nil {
+		return nil
 	}
 	return s.source.Close()
 }
@@ -730,17 +757,23 @@ func (s *directHistoryReadSnapshot) SeekPrefixBefore(prefix, upper []byte) ([]by
 	}
 	return pointread.SeekBefore(s.source, prefix, upper)
 }
-func (s *directHistorySnapshot) Close() error {
-	if s == nil || s.closed {
+func (s *directHistorySnapshot) Close() (err error) {
+	if s == nil || !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	s.closed = true
 	if s.db != nil {
 		db := s.db
 		s.db = nil
 		defer db.releaseHandleRef()
 	}
-	return errors.Join(s.history.Close(), s.hot.Close())
+	if s.hot != nil {
+		hot := s.hot
+		defer func() { err = errors.Join(err, hot.Close()) }()
+	}
+	if s.history != nil {
+		return s.history.Close()
+	}
+	return nil
 }
 func (*directHistorySnapshot) IsPinnedKeyValueView() bool { return true }
 func (s *directHistorySnapshot) GetReturnsOwnedBytes() bool {
@@ -755,10 +788,10 @@ func (s *directHistorySnapshot) ConcurrentOwnedHistoryReads() bool {
 type directHistoryPointView struct {
 	db           *DirectHistoryStore
 	hot, history pointread.View
-	closed       bool
+	closed       atomic.Bool
 }
 
-func (d *DirectHistoryStore) NewPointReadView() (pointread.View, error) {
+func (d *DirectHistoryStore) NewPointReadView() (_ pointread.View, err error) {
 	if !d.acquireHandleRef() {
 		return nil, errDirectHistoryStoreClosed
 	}
@@ -779,9 +812,14 @@ func (d *DirectHistoryStore) NewPointReadView() (pointread.View, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if !handedOff {
+			err = errors.Join(err, hot.Close())
+		}
+	}()
 	history, err := inf.NewPointReadView()
 	if err != nil {
-		return nil, errors.Join(err, hot.Close())
+		return nil, err
 	}
 	handedOff = true
 	return &directHistoryPointView{db: d, hot: hot, history: history}, nil
@@ -792,29 +830,35 @@ func (v *directHistoryPointView) Get(key []byte, fn func([]byte) error) error {
 	}
 	return v.hot.Get(key, fn)
 }
-func (v *directHistoryPointView) Close() error {
-	if v == nil || v.closed {
+func (v *directHistoryPointView) Close() (err error) {
+	if v == nil || !v.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	v.closed = true
 	if v.db != nil {
 		db := v.db
 		v.db = nil
 		defer db.releaseHandleRef()
 	}
-	return errors.Join(v.history.Close(), v.hot.Close())
+	if v.hot != nil {
+		hot := v.hot
+		defer func() { err = errors.Join(err, hot.Close()) }()
+	}
+	if v.history != nil {
+		return v.history.Close()
+	}
+	return nil
 }
 
 type directHistoryPointSnapshot struct {
 	db           *DirectHistoryStore
 	hot, history pointread.Snapshot
-	closed       bool
+	closed       atomic.Bool
 }
 
 func (d *DirectHistoryStore) NewPointReadSnapshot() (pointread.Snapshot, error) {
 	return d.NewPointReadSnapshotWithCapacity(0)
 }
-func (d *DirectHistoryStore) NewPointReadSnapshotWithCapacity(capacity int) (pointread.Snapshot, error) {
+func (d *DirectHistoryStore) NewPointReadSnapshotWithCapacity(capacity int) (_ pointread.Snapshot, err error) {
 	if !d.acquireHandleRef() {
 		return nil, errDirectHistoryStoreClosed
 	}
@@ -839,14 +883,19 @@ func (d *DirectHistoryStore) NewPointReadSnapshotWithCapacity(capacity int) (poi
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if !handedOff {
+			err = errors.Join(err, hot.Close())
+		}
+	}()
 	history, err := open(d.history)
 	if err != nil {
-		return nil, errors.Join(err, hot.Close())
+		return nil, err
 	}
 	handedOff = true
 	return &directHistoryPointSnapshot{db: d, hot: hot, history: history}, nil
 }
-func (s *directHistoryPointSnapshot) NewCursor(prefix []byte) (pointread.Cursor, error) {
+func (s *directHistoryPointSnapshot) NewCursor(prefix []byte) (_ pointread.Cursor, err error) {
 	// Both engine snapshots were already pinned under the mutation lock. Omit
 	// only the cursor whose prefix range cannot contain a routed key.
 	if history, exclusive := directHistoryPrefixPartition(prefix); exclusive {
@@ -860,26 +909,42 @@ func (s *directHistoryPointSnapshot) NewCursor(prefix []byte) (pointread.Cursor,
 	if err != nil {
 		return nil, err
 	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			err = errors.Join(err, hot.Close())
+		}
+	}()
 	history, err := s.history.NewCursor(prefix)
 	if err != nil {
-		return nil, errors.Join(err, hot.Close())
+		return nil, err
 	}
+	handedOff = true
 	return &directHistoryCursor{hot: hot, history: history}, nil
 }
-func (s *directHistoryPointSnapshot) Close() error {
-	if s == nil || s.closed {
+func (s *directHistoryPointSnapshot) Close() (err error) {
+	if s == nil || !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	s.closed = true
 	if s.db != nil {
 		db := s.db
 		s.db = nil
 		defer db.releaseHandleRef()
 	}
-	return errors.Join(s.history.Close(), s.hot.Close())
+	if s.hot != nil {
+		hot := s.hot
+		defer func() { err = errors.Join(err, hot.Close()) }()
+	}
+	if s.history != nil {
+		return s.history.Close()
+	}
+	return nil
 }
 
-type directHistoryCursor struct{ hot, history pointread.Cursor }
+type directHistoryCursor struct {
+	hot, history pointread.Cursor
+	closed       atomic.Bool
+}
 
 func (c *directHistoryCursor) View(key []byte, fn func([]byte) error) (bool, error) {
 	if IsDirectHistoryKey(key) {
@@ -887,4 +952,16 @@ func (c *directHistoryCursor) View(key []byte, fn func([]byte) error) (bool, err
 	}
 	return c.hot.View(key, fn)
 }
-func (c *directHistoryCursor) Close() error { return errors.Join(c.history.Close(), c.hot.Close()) }
+func (c *directHistoryCursor) Close() (err error) {
+	if c == nil || !c.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	if c.hot != nil {
+		hot := c.hot
+		defer func() { err = errors.Join(err, hot.Close()) }()
+	}
+	if c.history != nil {
+		return c.history.Close()
+	}
+	return nil
+}

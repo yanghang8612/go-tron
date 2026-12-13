@@ -390,15 +390,17 @@ type Database struct {
 // filter and point-lookup behaviour while avoiding one RWMutex reader-count
 // increment/decrement per key.
 type pointReadView struct {
-	db *Database
+	db     *Database
+	closed atomic.Bool
 }
 
 // pointReadSnapshot pins one Pebble sequence number for a short sorted-read
-// session. Holding quitLock's read side for its lifetime prevents Database.Close
-// from invalidating the snapshot while a commitment fold is in progress.
+// session. Holding a Phase-1 handle reference for its lifetime prevents
+// Database.Close from invalidating the snapshot while a commitment fold runs.
 type pointReadSnapshot struct {
 	db       *Database
 	snapshot *pebble.Snapshot
+	closed   atomic.Bool
 
 	// Commitment folds know their parallel reader count before opening the
 	// durable snapshot. Reserve their cursor wrappers in one allocation and,
@@ -421,10 +423,11 @@ type pointReadSnapshot struct {
 type keyValueSnapshot struct {
 	db       *Database
 	snapshot *pebble.Snapshot
+	closed   atomic.Bool
 }
 
 func (s *keyValueSnapshot) IsPinnedKeyValueView() bool {
-	return s != nil && s.snapshot != nil
+	return s != nil && !s.closed.Load() && s.snapshot != nil
 }
 
 type pointReadCursor struct {
@@ -458,7 +461,7 @@ func (d *Database) NewPointReadView() (pointread.View, error) {
 }
 
 func (v *pointReadView) Get(key []byte, fn func(value []byte) error) (err error) {
-	if v == nil || v.db == nil {
+	if v == nil || v.closed.Load() || v.db == nil {
 		return pebble.ErrClosed
 	}
 	dat, closer, err := v.db.db.Get(key)
@@ -474,12 +477,14 @@ func (v *pointReadView) Get(key []byte, fn func(value []byte) error) (err error)
 }
 
 func (v *pointReadView) Close() error {
-	if v == nil || v.db == nil {
+	if v == nil || !v.closed.CompareAndSwap(false, true) {
 		return nil
 	}
 	db := v.db
 	v.db = nil
-	db.releaseHandleRef()
+	if db != nil {
+		db.releaseHandleRef()
+	}
 	return nil
 }
 
@@ -602,7 +607,7 @@ func (s *keyValueSnapshot) SeekPrefix(prefix, start []byte) (key, value []byte, 
 }
 
 func (s *keyValueSnapshot) Close() error {
-	if s == nil || s.snapshot == nil {
+	if s == nil || !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
 	snap := s.snapshot
@@ -611,6 +616,9 @@ func (s *keyValueSnapshot) Close() error {
 	s.db = nil
 	if db != nil {
 		defer db.releaseHandleRef()
+	}
+	if snap == nil {
+		return nil
 	}
 	return snap.Close()
 }
@@ -679,7 +687,7 @@ func (s *pointReadSnapshot) reserveCursor(prefix []byte) (cursor *pointReadCurso
 }
 
 func (s *pointReadSnapshot) Close() error {
-	if s == nil || s.snapshot == nil {
+	if s == nil || !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
 	snap := s.snapshot
@@ -690,6 +698,9 @@ func (s *pointReadSnapshot) Close() error {
 	s.db = nil
 	if db != nil {
 		defer db.releaseHandleRef()
+	}
+	if snap == nil {
+		return nil
 	}
 	return snap.Close()
 }
@@ -1308,12 +1319,15 @@ func (d *Database) GetWithPresence(key []byte) ([]byte, bool, error) {
 // mutate it. Blockbuffer uses this optional capability to copy a durable-base
 // miss directly into its immutable read cache instead of paying for the
 // intermediate defensive copy required by Get.
+//
+// Holding a Phase-1 handle reference instead of quitLock.RLock prevents
+// writer-preferring RWMutex deadlocks if fn invokes Stat/SyncKeyValue/Get while
+// Database.Close is waiting.
 func (d *Database) View(key []byte, fn func([]byte) error) (err error) {
-	d.quitLock.RLock()
-	defer d.quitLock.RUnlock()
-	if d.closed {
+	if !d.acquireHandleRef() {
 		return pebble.ErrClosed
 	}
+	defer d.releaseHandleRef()
 	dat, closer, err := d.db.Get(key)
 	if err != nil {
 		return err

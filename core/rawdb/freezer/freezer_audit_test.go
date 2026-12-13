@@ -486,6 +486,53 @@ func TestFreezerExpireTransactionIndexTailRetriesFailedSyncDirWithoutReopen(t *t
 		t.Fatal("retry ExpireTransactionIndexTail(16) unexpectedly reopened f.txIndex")
 	}
 	f.v2Mu.RUnlock()
+
+	// Also verify compaction retry after a post-compaction syncDir failure when
+	// only a single run remains: pre-compaction cleanup MUST force syncDir(runsDir)
+	// and clear txIndexCleanupPending before returning merged=false, err=nil.
+	dir2 := t.TempDir()
+	f2, err := NewFreezer(dir2, "", false, 2049, auditTableConfigs())
+	if err != nil {
+		t.Fatalf("open freezer2: %v", err)
+	}
+	defer f2.Close()
+	auditSeedFreezerV1(t, f2, 32)
+	if _, err := f2.MigrateV2(V2MigrationOptions{
+		Tables:                  []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks:           16,
+		FrameBlocks:             8,
+		Online:                  true,
+		TransactionIndexEntries: auditTxEntries,
+	}); err != nil {
+		t.Fatalf("MigrateV2 freezer2: %v", err)
+	}
+	var compactSyncCalls atomic.Int32
+	transactionIndexCleanupSyncDir = func(path string) error {
+		compactSyncCalls.Add(1)
+		return injectedSyncErr
+	}
+	if _, err := f2.CompactTransactionIndexBoundedContext(context.Background(), 10000); !errors.Is(err, injectedSyncErr) {
+		t.Fatalf("first compaction err = %v, want %v", err, injectedSyncErr)
+	}
+	if compactSyncCalls.Load() != 1 || !f2.txIndexCleanupPending.Load() {
+		t.Fatalf("expected 1 failed syncDir and pending=true, got calls=%d pending=%v", compactSyncCalls.Load(), f2.txIndexCleanupPending.Load())
+	}
+
+	var compactRetrySyncCalls atomic.Int32
+	transactionIndexCleanupSyncDir = func(path string) error {
+		compactRetrySyncCalls.Add(1)
+		return origSyncDir(path)
+	}
+	merged, err := f2.CompactTransactionIndexBoundedContext(context.Background(), 10000)
+	if err != nil || merged {
+		t.Fatalf("retry compaction with 1 remaining run = (merged=%v, err=%v), want (false, nil)", merged, err)
+	}
+	if compactRetrySyncCalls.Load() != 1 {
+		t.Fatalf("expected pre-compaction cleanup to force syncDir retry (1 call), got %d", compactRetrySyncCalls.Load())
+	}
+	if f2.txIndexCleanupPending.Load() {
+		t.Fatal("expected txIndexCleanupPending=false after compaction retry synced runs dir")
+	}
 }
 
 // TestFreezerTableCloseDoesNotLeakFDsOnSyncFailure covers STORAGE-15:
@@ -949,19 +996,22 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 
 	// (b) Concurrent Ancient / AncientRange / MigrateV2 / ExpireV2Tail / Close
 	// stress test under -race. Only errOutOfBounds and errClosed are accepted
-	// (never os.ErrClosed), range payloads are verified byte-for-byte, and
-	// Close() races directly with active migrations and expiries.
+	// (never os.ErrClosed), range lengths and payloads are verified strictly
+	// against the known head before Close, and Close() deterministically
+	// overlaps actively executing migrations and expiries.
 	dir2 := t.TempDir()
 	f2, err := NewFreezer(dir2, "", false, 2049, auditTableConfigs())
 	if err != nil {
 		t.Fatalf("open freezer2: %v", err)
 	}
-	auditSeedFreezerV1(t, f2, 160)
+	const stressBlocks = uint64(256)
+	auditSeedFreezerV1(t, f2, stressBlocks)
 	f2.v2Mu.Lock()
 	f2.v2.dictLimit = 2
 	f2.v2Mu.Unlock()
 
 	var stop atomic.Bool
+	var closing atomic.Bool
 	var wg sync.WaitGroup
 	for worker := 0; worker < 4; worker++ {
 		workerID := worker
@@ -969,7 +1019,7 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for !stop.Load() {
-				n := uint64((workerID*17 + int(time.Now().UnixNano())) % 160)
+				n := uint64((workerID*17 + int(time.Now().UnixNano())) % int(stressBlocks))
 				data, err := f2.Ancient("bodies", n)
 				if err == nil && !bytes.Equal(data, auditBodyPayload(n)) {
 					t.Errorf("worker %d Ancient(%d) corrupted payload", workerID, n)
@@ -980,10 +1030,20 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 					return
 				}
 				if workerID%2 == 0 {
+					wasClosing := closing.Load()
 					items, rErr := f2.AncientRange("bodies", n, 6, 1<<20)
+					isClosing := wasClosing || closing.Load()
 					if rErr == nil {
-						if len(items) == 0 || len(items) > 6 {
-							t.Errorf("worker %d AncientRange(%d) invalid len=%d", workerID, n, len(items))
+						wantLen := 6
+						if rem := int(stressBlocks - n); rem < wantLen {
+							wantLen = rem
+						}
+						if !isClosing && len(items) != wantLen {
+							t.Errorf("worker %d AncientRange(%d) truncated len=%d, want %d", workerID, n, len(items), wantLen)
+							return
+						}
+						if len(items) == 0 || len(items) > wantLen {
+							t.Errorf("worker %d AncientRange(%d) invalid len=%d (want in [1,%d])", workerID, n, len(items), wantLen)
 							return
 						}
 						for idx, item := range items {
@@ -1002,13 +1062,19 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 	}
 
 	// Concurrently migrate segments online and expire leading segments while
-	// readers hammer Ancient & AncientRange, and race Close() AFTER at least
-	// one ExpireV2Tail has executed while remaining migrations/expiries run.
+	// readers hammer Ancient & AncientRange. Gate seg 3 on startCloseRace so
+	// Close() deterministically races active migrations and expiries rather than
+	// running after the mutator already finished.
 	firstExpiryDone := make(chan struct{})
 	var firstExpiryOnce sync.Once
+	startCloseRace := make(chan struct{})
+	var sawClosedMutation atomic.Bool
 	mutDone := make(chan error, 1)
 	go func() {
-		for seg := uint64(0); seg < 8; seg++ {
+		for seg := uint64(0); seg < 16; seg++ {
+			if seg == 3 {
+				<-startCloseRace
+			}
 			if _, err := f2.MigrateV2(V2MigrationOptions{
 				Tables:        []string{"bodies", "tx_infos", "state_roots"},
 				SegmentBlocks: 16,
@@ -1017,6 +1083,7 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 				Online:        true,
 			}); err != nil {
 				if errors.Is(err, errClosed) {
+					sawClosedMutation.Store(true)
 					mutDone <- nil
 					return
 				}
@@ -1026,6 +1093,7 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 			if seg >= 2 {
 				if _, _, _, err := f2.ExpireV2Tail((seg - 1) * 16); err != nil {
 					if errors.Is(err, errClosed) {
+						sawClosedMutation.Store(true)
 						mutDone <- nil
 						return
 					}
@@ -1038,16 +1106,20 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 		mutDone <- nil
 	}()
 
-	// Wait until at least one ExpireV2Tail has completed (or mutator finished),
-	// then race Close() while remaining migrations/expiries and readers run.
+	// Wait until at least one ExpireV2Tail has completed, then release remaining
+	// mutations concurrently with Close().
 	var (
 		mutatorJoined bool
 		mErr          error
 	)
 	select {
 	case <-firstExpiryDone:
+		closing.Store(true)
+		close(startCloseRace)
 	case mErr = <-mutDone:
 		mutatorJoined = true
+		closing.Store(true)
+		close(startCloseRace)
 		if mErr != nil {
 			stop.Store(true)
 			wg.Wait()
@@ -1066,6 +1138,9 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 	}
 	if mErr != nil {
 		t.Fatalf("stress mutator error: %v", mErr)
+	}
+	if !sawClosedMutation.Load() {
+		t.Log("mutator finished all 16 segments before Close acquired v2Migrate")
 	}
 	f2.v2Mu.RLock()
 	leakedV2, leakedTx := f2.v2, f2.txIndex
