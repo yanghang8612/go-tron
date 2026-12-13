@@ -1106,6 +1106,7 @@ func TestPeerEnqueueReservationBarrierAgainstWriterCleanup(t *testing.T) {
 			reserved := make(chan struct{})
 			releaseEnqueue := make(chan struct{})
 			cleanupReached := make(chan struct{})
+			var sendMuUnlockedInCleanup atomic.Bool
 			var reserveOnce, releaseOnce, cleanupOnce sync.Once
 			unblockEnqueue := func() {
 				releaseOnce.Do(func() { close(releaseEnqueue) })
@@ -1120,7 +1121,16 @@ func TestPeerEnqueueReservationBarrierAgainstWriterCleanup(t *testing.T) {
 				})
 			}
 			p.beforeWriterCleanupHook = func() {
-				cleanupOnce.Do(func() { close(cleanupReached) })
+				cleanupOnce.Do(func() {
+					// Deterministic mutex-contention proof: enqueue must hold
+					// p.sendMu at the exact moment finishWriterCleanup arrives
+					// to perform its blocking p.sendMu.Lock().
+					if p.sendMu.TryLock() {
+						p.sendMu.Unlock()
+						sendMuUnlockedInCleanup.Store(true)
+					}
+					close(cleanupReached)
+				})
 			}
 			p.Start()
 			// LIFO defer order: unblockEnqueue runs before p.Stop() so a fatal
@@ -1162,9 +1172,9 @@ func TestPeerEnqueueReservationBarrierAgainstWriterCleanup(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("finishWriterCleanup never reached sendMu contention boundary")
 			}
-
-			// Give finishWriterCleanup a chance to race past if sendMu were absent.
-			time.Sleep(10 * time.Millisecond)
+			if sendMuUnlockedInCleanup.Load() {
+				t.Fatal("p.sendMu was unlocked when finishWriterCleanup arrived while enqueue was paused")
+			}
 			if p.writerExited.Load() {
 				t.Fatal("finishWriterCleanup completed while enqueue still held post-reservation barrier")
 			}
@@ -1270,6 +1280,29 @@ func (timeoutNetErr) Error() string   { return "simulated read timeout" }
 func (timeoutNetErr) Timeout() bool   { return true }
 func (timeoutNetErr) Temporary() bool { return true }
 
+type goodbyeOrderHandler struct {
+	testHandler
+	disconnectedCount        atomic.Int32
+	goodbyeNotDoneOnCallback atomic.Bool
+}
+
+func (h *goodbyeOrderHandler) OnPeerDisconnected(p *Peer) {
+	p.deadlineMu.Lock()
+	done := p.goodbyeDone
+	p.deadlineMu.Unlock()
+	if done == nil {
+		h.goodbyeNotDoneOnCallback.Store(true)
+	} else {
+		select {
+		case <-done:
+		default:
+			h.goodbyeNotDoneOnCallback.Store(true)
+		}
+	}
+	h.disconnectedCount.Add(1)
+	h.testHandler.OnPeerDisconnected(p)
+}
+
 // NET-33/37 (P1/P2): Deterministic barrier tests proving readLoop cleanup
 // (both on inbound traffic observing goodbye AND on independent read error
 // while goodbye holds ownership) waits for GoodbyeAndClose to finish writing
@@ -1341,7 +1374,7 @@ func TestPeerGoodbyeAndCloseDeliversDisconnectUnderInboundTraffic(t *testing.T) 
 			closedBeforeRelease: &closedBeforeRelease,
 		}
 
-		h := &testHandler{}
+		h := &goodbyeOrderHandler{}
 		p := NewPeer(bc, "duplex-goodbye-barrier", true, h)
 		p.onGoodbyeWaitHook = func() {
 			waitOnce.Do(func() { close(disconnectWaiting) })
@@ -1441,11 +1474,11 @@ func TestPeerGoodbyeAndCloseDeliversDisconnectUnderInboundTraffic(t *testing.T) 
 
 		<-remoteReaderDone
 		p.Stop()
-		h.mu.Lock()
-		gotDiscCount := len(h.disconnected)
-		h.mu.Unlock()
-		if gotDiscCount != 1 {
-			t.Fatalf("OnPeerDisconnected count = %d, want 1", gotDiscCount)
+		if got := h.disconnectedCount.Load(); got != 1 {
+			t.Fatalf("OnPeerDisconnected count = %d, want 1", got)
+		}
+		if h.goodbyeNotDoneOnCallback.Load() {
+			t.Fatal("OnPeerDisconnected ran before p.goodbyeDone closed")
 		}
 	})
 
@@ -1485,7 +1518,8 @@ func TestPeerGoodbyeAndCloseDeliversDisconnectUnderInboundTraffic(t *testing.T) 
 			injectReadErr:       injectReadErr,
 		}
 
-		p := NewPeer(bc, "read-err-goodbye-barrier", true, &testHandler{})
+		h := &goodbyeOrderHandler{}
+		p := NewPeer(bc, "read-err-goodbye-barrier", true, h)
 		p.onGoodbyeWaitHook = func() {
 			waitOnce.Do(func() { close(disconnectWaiting) })
 		}
@@ -1571,6 +1605,12 @@ func TestPeerGoodbyeAndCloseDeliversDisconnectUnderInboundTraffic(t *testing.T) 
 		}
 		<-remoteReaderDone
 		p.Stop()
+		if got := h.disconnectedCount.Load(); got != 1 {
+			t.Fatalf("OnPeerDisconnected count = %d, want 1", got)
+		}
+		if h.goodbyeNotDoneOnCallback.Load() {
+			t.Fatal("OnPeerDisconnected ran before p.goodbyeDone closed")
+		}
 	})
 }
 

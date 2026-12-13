@@ -328,45 +328,93 @@ func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = srv.Stop() }()
 
 	svcUDP := discSvc.LocalAddr().(*net.UDPAddr)
 	// Start UDP responders for all 72 tarpit nodes so each replies MsgPong upon MsgPing.
-	var udpWG sync.WaitGroup
+	// Deliver bootstrap targets in two controlled waves of 36 (< maxPacketWorkers=64)
+	// with missing-target retry so bursty scheduling or loopback UDP drops cannot fail
+	// the test while still saturating all 32 dial workers + 40 queued targets.
+	stopResponders := make(chan struct{})
+	var responderWG sync.WaitGroup
 	for _, tn := range nodes {
-		udpWG.Add(1)
+		responderWG.Add(1)
 		go func(n *tarpitNode) {
-			defer udpWG.Done()
+			defer responderWG.Done()
 			buf := make([]byte, 4096)
-			_ = n.udpConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-			rn, from, err := n.udpConn.ReadFromUDP(buf)
-			if err != nil {
-				return
-			}
-			msgType, _, err := discover.DecodeMessage(buf[:rn])
-			if err != nil || msgType != discover.MsgPing {
-				return
-			}
-			pongPkt, err := discover.EncodeMessage(discover.MsgPong, &corepb.PongMessage{
-				From: &corepb.Endpoint{
-					NodeId:  n.nodeID,
-					Address: []byte("127.0.0.1"),
-					Port:    int32(n.udpConn.LocalAddr().(*net.UDPAddr).Port),
-				},
-				Echo:      11111,
-				Timestamp: time.Now().UnixMilli(),
-			})
-			if err == nil {
-				_, _ = n.udpConn.WriteToUDP(pongPkt, from)
+			for {
+				select {
+				case <-stopResponders:
+					return
+				default:
+				}
+				_ = n.udpConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+				rn, from, err := n.udpConn.ReadFromUDP(buf)
+				if err != nil {
+					var ne net.Error
+					if errors.As(err, &ne) && ne.Timeout() {
+						continue
+					}
+					return
+				}
+				msgType, _, err := discover.DecodeMessage(buf[:rn])
+				if err != nil || msgType != discover.MsgPing {
+					continue
+				}
+				pongPkt, err := discover.EncodeMessage(discover.MsgPong, &corepb.PongMessage{
+					From: &corepb.Endpoint{
+						NodeId:  n.nodeID,
+						Address: []byte("127.0.0.1"),
+						Port:    int32(n.udpConn.LocalAddr().(*net.UDPAddr).Port),
+					},
+					Echo:      11111,
+					Timestamp: time.Now().UnixMilli(),
+				})
+				if err == nil {
+					_, _ = n.udpConn.WriteToUDP(pongPkt, from)
+				}
 			}
 		}(tn)
 	}
+	defer func() {
+		close(stopResponders)
+		for _, tn := range nodes {
+			_ = tn.udpConn.Close()
+		}
+		responderWG.Wait()
+	}()
 
-	addrs := make([]string, len(nodes))
-	for i, n := range nodes {
-		addrs[i] = n.addr
+	deliverWave := func(subset []*tarpitNode) {
+		waveAddrs := make([]string, len(subset))
+		for i, n := range subset {
+			waveAddrs[i] = n.addr
+		}
+		discSvc.AddBootstrap(waveAddrs)
+		waveDeadline := time.Now().Add(2 * time.Second)
+		lastRetry := time.Now()
+		for time.Now().Before(waveDeadline) {
+			var missing []string
+			srv.dialMu.Lock()
+			for _, n := range subset {
+				if _, ok := srv.dialPending[canonicalPeerAddr(n.addr)]; !ok {
+					missing = append(missing, n.addr)
+				}
+			}
+			srv.dialMu.Unlock()
+			if len(missing) == 0 {
+				return
+			}
+			if time.Since(lastRetry) >= 150*time.Millisecond {
+				discSvc.AddBootstrap(missing)
+				lastRetry = time.Now()
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 	}
-	discSvc.AddBootstrap(addrs)
-	udpWG.Wait()
+
+	const waveSize = tarpitCount / 2 // 36 < maxPacketWorkers (64)
+	deliverWave(nodes[:waveSize])
+	deliverWave(nodes[waveSize:])
 
 	// Wait until all 72 MsgPong callbacks have submitted AddDiscoveredPeer,
 	// all 32 dial workers are saturated in live handshakes, and the remaining
@@ -551,6 +599,7 @@ func TestServerStopCancelsSeedCachedAndMaintainDials(t *testing.T) {
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = srv.Stop() }()
 
 	hasHandshakeRemotes := func(wantAddrs ...string) bool {
 		srv.mu.RLock()
@@ -605,6 +654,16 @@ func TestServerStopCancelsSeedCachedAndMaintainDials(t *testing.T) {
 		_ = c.Close()
 		t.Fatal("maintain-bootstrap source was dialed before maintainPeers was invoked")
 	default:
+	}
+	bootstrapCanon := canonicalPeerAddr(sources[3].ln.Addr().String())
+	srv.dialMu.Lock()
+	_, bootstrapPending := srv.dialPending[bootstrapCanon]
+	srv.dialMu.Unlock()
+	if bootstrapPending {
+		t.Fatal("maintain-bootstrap endpoint was already in srv.dialPending before maintainPeers")
+	}
+	if hasHandshakeRemotes(sources[3].ln.Addr().String()) {
+		t.Fatal("maintain-bootstrap endpoint was already in srv.handshakeConns before maintainPeers")
 	}
 
 	// Phase 2: Trigger maintainPeers() and independently confirm the 4th
@@ -684,8 +743,7 @@ func TestServerStopCancelsSeedCachedAndMaintainDials(t *testing.T) {
 		}
 		if !errors.Is(terminalErr, io.EOF) &&
 			!errors.Is(terminalErr, syscall.ECONNRESET) &&
-			!errors.Is(terminalErr, syscall.EPIPE) &&
-			!errors.Is(terminalErr, net.ErrClosed) {
+			!errors.Is(terminalErr, syscall.EPIPE) {
 			t.Fatalf("dial source %q unexpected non-closure read error: %v", sources[i].name, terminalErr)
 		}
 	}
