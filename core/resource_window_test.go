@@ -202,3 +202,135 @@ func TestChargeStakedNet_NonV2_GlobalWindowUnchanged(t *testing.T) {
 		t.Fatalf("non-V2 path wrote net_window_size = %d, want 0 (must stay untouched)", got)
 	}
 }
+
+// TestChargeStakedNet_SharedDecayDifferentialAndZeroAllocs verifies CHAIN-12:
+// 1. prepareResourceWindowDecay + finishResourceIncrease matches the two-pass
+//    computeResourceIncrease reference across V1/V2, harden on/off, cancelAllV2
+//    on/off, and exact limit-rejection boundaries.
+// 2. Hardened computeResourceIncrease and chargeStakedNet fast paths perform 0 allocs/op.
+func TestChargeStakedNet_SharedDecayDifferentialAndZeroAllocs(t *testing.T) {
+	cases := []struct {
+		rawWindow int64
+		opt       bool
+		lastUsage int64
+		cost      int64
+		lastTime  int64
+		now       int64
+		frozen    int64
+	}{
+		{0, false, 0, 268, 1000, 1000, 10_000_000},
+		{28_800, false, 500_000, 268, 1_000_000, 1_000_001, 50_000_000},
+		{28_800_000, true, 999_999, 1_234, 1_000_000, 1_003_333, 50_000_000},
+		{15_000_123, true, 43_199_800, 300, 1_000_000, 1_000_000, 10_000_000}, // near limit boundary
+		{28_800, false, 1_234_567, 50_000, 1_000_000, 1_028_800, 50_000_000},  // full decay
+		{28_800_000, true, 123_456, 789, 1_000_000, 1_028_799, 50_000_000},    // 1 slot left
+	}
+
+	for _, harden := range []bool{false, true} {
+		for _, cancelAllV2 := range []bool{false, true} {
+			for idx, tc := range cases {
+				dp := newNetWindowDynProps(true, cancelAllV2)
+				if harden {
+					dp.Set("allow_harden_resource_calculation", 1)
+				}
+				// Reference two-pass evaluation.
+				refRec, _, _ := computeResourceIncrease(tc.rawWindow, tc.opt, tc.lastUsage, 0, tc.lastTime, tc.now, harden, cancelAllV2)
+				netLimit := availableAccountNetForFrozen(tc.frozen, dp)
+				refOK := refRec+tc.cost <= netLimit
+				var refUsage, refRaw int64
+				var refOpt bool
+				if refOK {
+					refUsage, refRaw, refOpt = computeResourceIncrease(tc.rawWindow, tc.opt, tc.lastUsage, tc.cost, tc.lastTime, tc.now, harden, cancelAllV2)
+				}
+
+				// Production chargeStakedNet path.
+				sdb := newTestState(t)
+				addr := testProcessorAddr(byte(10 + idx))
+				sdb.CreateAccount(addr, corepb.AccountType_Normal)
+				sdb.AddFreezeV2(addr, corepb.ResourceCode_BANDWIDTH, tc.frozen)
+				sdb.SetNetUsage(addr, tc.lastUsage)
+				sdb.SetNetWindow(addr, tc.rawWindow, tc.opt)
+				sdb.SetLatestConsumeTime(addr, tc.lastTime)
+
+				gotOK := chargeStakedNet(sdb, dp, addr, tc.cost, tc.now)
+				if gotOK != refOK {
+					t.Fatalf("case=%d harden=%v cancelAllV2=%v: ok=%v want=%v (refRec=%d cost=%d limit=%d)",
+						idx, harden, cancelAllV2, gotOK, refOK, refRec, tc.cost, netLimit)
+				}
+				if gotOK {
+					gotUsage := sdb.GetNetUsage(addr)
+					gotRaw, gotOpt := sdb.GetNetWindow(addr)
+					if gotUsage != refUsage || gotRaw != refRaw || gotOpt != refOpt {
+						t.Fatalf("case=%d harden=%v cancelAllV2=%v: got=(%d,%d,%v) want=(%d,%d,%v)",
+							idx, harden, cancelAllV2, gotUsage, gotRaw, gotOpt, refUsage, refRaw, refOpt)
+					}
+				}
+			}
+		}
+	}
+
+	// Assert 0 allocs/op on hardened computeResourceIncrease fast path.
+	if allocs := testing.AllocsPerRun(100, func() {
+		_, _, _ = computeResourceIncrease(28_800_000, true, 500_000, 268, 1_000_000, 1_000_500, true, true)
+	}); allocs != 0 {
+		t.Fatalf("hardened computeResourceIncrease allocs/op = %v, want 0", allocs)
+	}
+
+	// Assert 0 allocs/op on hardened chargeStakedNet fast path (warmed account).
+	dp := newNetWindowDynProps(true, true)
+	dp.Set("allow_harden_resource_calculation", 1)
+	sdb := newTestState(t)
+	addr := testProcessorAddr(99)
+	sdb.CreateAccount(addr, corepb.AccountType_Normal)
+	sdb.AddFreezeV2(addr, corepb.ResourceCode_BANDWIDTH, 100_000_000)
+	sdb.SetNetUsage(addr, 10_000)
+	sdb.SetNetWindow(addr, 28_800_000, true)
+	sdb.SetLatestConsumeTime(addr, 1_000_000)
+	// Warm journal/cache entries once.
+	_ = chargeStakedNet(sdb, dp, addr, 268, 1_000_010)
+	if allocs := testing.AllocsPerRun(100, func() {
+		sdb.SetNetUsage(addr, 10_000)
+		sdb.SetNetWindow(addr, 28_800_000, true)
+		sdb.SetLatestConsumeTime(addr, 1_000_000)
+		if !chargeStakedNet(sdb, dp, addr, 268, 1_000_010) {
+			t.Fatal("chargeStakedNet unexpectedly rejected")
+		}
+	}); allocs != 0 {
+		t.Fatalf("hardened chargeStakedNet allocs/op = %v, want 0", allocs)
+	}
+}
+
+func BenchmarkComputeResourceIncreaseHardened(b *testing.B) {
+	b.ReportAllocs()
+	var sink int64
+	for i := 0; i < b.N; i++ {
+		u, w, _ := computeResourceIncrease(28_800_000, true, 500_000, 268, 1_000_000, 1_000_500, true, true)
+		sink += u + w
+	}
+	if sink == 0 {
+		b.Fatal("unexpected zero sink")
+	}
+}
+
+func BenchmarkChargeStakedNetHardened(b *testing.B) {
+	dp := newNetWindowDynProps(true, true)
+	dp.Set("allow_harden_resource_calculation", 1)
+	sdb := newTestState(b)
+	addr := testProcessorAddr(99)
+	sdb.CreateAccount(addr, corepb.AccountType_Normal)
+	sdb.AddFreezeV2(addr, corepb.ResourceCode_BANDWIDTH, 100_000_000)
+	sdb.SetNetUsage(addr, 10_000)
+	sdb.SetNetWindow(addr, 28_800_000, true)
+	sdb.SetLatestConsumeTime(addr, 1_000_000)
+	_ = chargeStakedNet(sdb, dp, addr, 268, 1_000_010)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		snap := sdb.Snapshot()
+		if !chargeStakedNet(sdb, dp, addr, 268, 1_000_010) {
+			b.Fatal("chargeStakedNet rejected")
+		}
+		sdb.RevertToSnapshot(snap)
+	}
+}

@@ -30,6 +30,11 @@ type cycleRewardAccumulatorRollback struct {
 	boundary int
 }
 
+type cycleRewardDelta struct {
+	addr   tcommon.Address
+	amount int64
+}
+
 type cycleRewardRollbackChange struct {
 	addr    tcommon.Address
 	amount  int64
@@ -75,17 +80,70 @@ func (a *cycleRewardAccumulator) AddCycleRewards(cycle int64, deltas map[tcommon
 	if !a.canTrackCycle(cycle) {
 		return false, nil
 	}
+	// Map keys are guaranteed unique: only pre-batch journal entries can
+	// overlap an address in this batch, avoiding O(K^2) backward scans.
+	preBatchEnd := len(a.rollbackJournal)
 	for addr, delta := range deltas {
 		if delta == 0 {
 			continue
 		}
-		a.journalReward(addr)
+		a.journalRewardBefore(addr, preBatchEnd)
 		next := a.rewards[addr] + delta
 		if next == 0 {
 			delete(a.rewards, addr)
 			continue
 		}
 		a.rewards[addr] = next
+	}
+	return true, nil
+}
+
+// AddCycleRewardSliceUnique applies a batch of unique-address reward deltas
+// without allocating a map. Callers guarantee all non-zero entries in deltas
+// carry distinct addresses (e.g. standby top-127 witness set).
+func (a *cycleRewardAccumulator) AddCycleRewardSliceUnique(cycle int64, deltas []cycleRewardDelta) (bool, error) {
+	if a == nil || len(deltas) == 0 {
+		return true, nil
+	}
+	if !a.canTrackCycle(cycle) {
+		return false, nil
+	}
+	preBatchEnd := len(a.rollbackJournal)
+	for _, d := range deltas {
+		if d.amount == 0 {
+			continue
+		}
+		a.journalRewardBefore(d.addr, preBatchEnd)
+		next := a.rewards[d.addr] + d.amount
+		if next == 0 {
+			delete(a.rewards, d.addr)
+			continue
+		}
+		a.rewards[d.addr] = next
+	}
+	return true, nil
+}
+
+// AddCycleRewardSlice applies a general slice of reward deltas that may
+// contain repeated addresses.
+func (a *cycleRewardAccumulator) AddCycleRewardSlice(cycle int64, deltas []cycleRewardDelta) (bool, error) {
+	if a == nil || len(deltas) == 0 {
+		return true, nil
+	}
+	if !a.canTrackCycle(cycle) {
+		return false, nil
+	}
+	for _, d := range deltas {
+		if d.amount == 0 {
+			continue
+		}
+		a.journalReward(d.addr)
+		next := a.rewards[d.addr] + d.amount
+		if next == 0 {
+			delete(a.rewards, d.addr)
+			continue
+		}
+		a.rewards[d.addr] = next
 	}
 	return true, nil
 }
@@ -157,7 +215,14 @@ func (a *cycleRewardAccumulator) journalReward(addr tcommon.Address) {
 	if a == nil || !a.rollbackActive {
 		return
 	}
-	for i := len(a.rollbackJournal) - 1; i >= a.rollbackBoundary; i-- {
+	a.journalRewardBefore(addr, len(a.rollbackJournal))
+}
+
+func (a *cycleRewardAccumulator) journalRewardBefore(addr tcommon.Address, limit int) {
+	if a == nil || !a.rollbackActive {
+		return
+	}
+	for i := limit - 1; i >= a.rollbackBoundary; i-- {
 		if a.rollbackJournal[i].addr == addr {
 			return
 		}
@@ -174,8 +239,9 @@ func (a *cycleRewardAccumulator) journalAllRewards() {
 	if a == nil || !a.rollbackActive {
 		return
 	}
+	preBatchEnd := len(a.rollbackJournal)
 	for addr := range a.rewards {
-		a.journalReward(addr)
+		a.journalRewardBefore(addr, preBatchEnd)
 	}
 }
 

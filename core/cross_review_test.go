@@ -2,12 +2,16 @@ package core
 
 import (
 	"crypto/ecdsa"
+	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -151,4 +155,152 @@ func TestCrossReview_UnauthenticatedHeaderDoesNotTriggerObserveBlock(t *testing.
 	if got := hookCalls.Load(); got != 0 {
 		t.Fatalf("blockReceivedHook fired %d times on unauthenticated block, want 0", got)
 	}
+}
+
+type failingKeyGetDB struct {
+	ethdb.Database
+	failKey []byte
+	failErr error
+}
+
+func (db *failingKeyGetDB) Get(key []byte) ([]byte, error) {
+	if db.failErr != nil && string(key) == string(db.failKey) {
+		return nil, db.failErr
+	}
+	return db.Database.Get(key)
+}
+
+func (db *failingKeyGetDB) Has(key []byte) (bool, error) {
+	if db.failErr != nil && string(key) == string(db.failKey) {
+		return false, db.failErr
+	}
+	return db.Database.Has(key)
+}
+
+// TestCrossReview_SolidifiedCloseErrorNeverFlushesUnsolidified verifies CHAIN-04:
+// when flushSolidifiedOnClose=true on a multi-SR node, both a ReadStateCommitmentHead
+// error and a missing solidified cutoff block MUST return an error from Close()
+// and MUST NOT fall through to flushing unsolidified blocks above cut to disk.
+func TestCrossReview_SolidifiedCloseErrorNeverFlushesUnsolidified(t *testing.T) {
+	buildMultiSRChain := func(t *testing.T, base ethdb.Database) (*BlockChain, uint64, uint64) {
+		t.Helper()
+		keys := make([]*ecdsa.PrivateKey, 3)
+		addrs := make([]tcommon.Address, 3)
+		witnesses := make([]params.GenesisWitness, 3)
+		accounts := make([]params.GenesisAccount, 3)
+		for i := 0; i < 3; i++ {
+			k, err := crypto.GenerateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys[i] = k
+			addrs[i] = crypto.PubkeyToAddress(&k.PublicKey)
+			witnesses[i] = params.GenesisWitness{Address: addrs[i], VoteCount: int64(100 - i), URL: "http://sr"}
+			accounts[i] = params.GenesisAccount{Address: addrs[i], Balance: 100_000_000}
+		}
+		genesis := &params.Genesis{
+			Config:    params.MainnetChainConfig,
+			Timestamp: 0,
+			Accounts:  accounts,
+			Witnesses: witnesses,
+			DynamicProperties: map[string]int64{
+				"maintenance_time_interval": 21_600_000,
+				"next_maintenance_time":     21_600_000,
+			},
+		}
+		if _, _, err := SetupGenesisBlock(base, genesis); err != nil {
+			t.Fatal(err)
+		}
+		bc, err := NewBlockChain(base, state.NewDatabase(base), genesis.Config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine := dpos.New(bc)
+		bc.SetEngine(engine)
+		pool := txpool.New()
+		keyByAddr := map[tcommon.Address]*ecdsa.PrivateKey{
+			addrs[0]: keys[0], addrs[1]: keys[1], addrs[2]: keys[2],
+		}
+		for i := 1; i <= 6; i++ {
+			ts := int64(i) * int64(params.BlockProducedInterval)
+			head := bc.CurrentBlock()
+			slot := dpos.SlotForTime(ts, head.Timestamp(), 0, false, 2)
+			w, err := engine.GetScheduledWitness(slot)
+			if err != nil {
+				t.Fatalf("slot %d: %v", i, err)
+			}
+			res, err := BuildBlock(bc, pool, w, ts)
+			if err != nil {
+				t.Fatalf("build %d: %v", i, err)
+			}
+			if err := SignBlock(res.Block, keyByAddr[w]); err != nil {
+				t.Fatal(err)
+			}
+			if err := bc.InsertBlock(res.Block); err != nil {
+				t.Fatalf("insert %d: %v", i, err)
+			}
+		}
+		bc.WaitForFlushSettled()
+		solid := uint64(bc.cachedDynProps().LatestSolidifiedBlockNum())
+		headNum := bc.CurrentBlock().Number()
+		if solid == 0 || solid >= headNum {
+			t.Fatalf("precondition failed: solid=%d head=%d", solid, headNum)
+		}
+		return bc, solid, headNum
+	}
+
+	t.Run("read_commitment_head_error", func(t *testing.T) {
+		rawMem := ethrawdb.NewMemoryDatabase()
+		db := &failingKeyGetDB{Database: rawMem}
+		bc, solid, headNum := buildMultiSRChain(t, db)
+		bc.SetFlushSolidifiedOnClose(true)
+
+		db.failKey = rawdb.StateCommitmentHeadKey()
+		db.failErr = errors.New("injected commitment head read error")
+
+		err := bc.Close()
+		if err == nil || !strings.Contains(err.Error(), "injected commitment head read error") {
+			t.Fatalf("Close() err = %v, want injected commitment head read error", err)
+		}
+
+		db.failErr = nil
+		durable, ok, rerr := rawdb.ReadStateCommitmentHead(rawMem)
+		if rerr != nil || !ok {
+			t.Fatalf("ReadStateCommitmentHead after failed Close: ok=%v err=%v", ok, rerr)
+		}
+		if durable.BlockNum > solid || durable.BlockNum >= headNum {
+			t.Fatalf("Close() leaked unsolidified block to disk: durable=%d solid=%d head=%d", durable.BlockNum, solid, headNum)
+		}
+	})
+
+	t.Run("missing_cutoff_block", func(t *testing.T) {
+		rawMem := ethrawdb.NewMemoryDatabase()
+		bc, solid, headNum := buildMultiSRChain(t, rawMem)
+		bc.SetFlushSolidifiedOnClose(true)
+
+		durableBefore, ok, err := rawdb.ReadStateCommitmentHead(rawMem)
+		if err != nil || !ok {
+			t.Fatalf("precondition durable head: ok=%v err=%v", ok, err)
+		}
+		cut := solid
+		if durableBefore.BlockNum > cut {
+			cut = durableBefore.BlockNum
+		}
+		if err := rawdb.DeleteFrozenBlockRange(rawMem, cut, cut); err != nil {
+			t.Fatalf("DeleteFrozenBlockRange(%d): %v", cut, err)
+		}
+
+		err = bc.Close()
+		if err == nil || !strings.Contains(err.Error(), "solidified cutoff block") {
+			t.Fatalf("Close() err = %v, want missing solidified cutoff block error", err)
+		}
+
+		durableAfter, ok, rerr := rawdb.ReadStateCommitmentHead(rawMem)
+		if rerr != nil || !ok {
+			t.Fatalf("ReadStateCommitmentHead after failed Close: ok=%v err=%v", ok, rerr)
+		}
+		if durableAfter.BlockNum >= headNum {
+			t.Fatalf("Close() leaked unsolidified block to disk despite missing cutoff block: durable=%d head=%d", durableAfter.BlockNum, headNum)
+		}
+	})
 }

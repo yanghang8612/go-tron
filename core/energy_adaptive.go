@@ -2,7 +2,6 @@ package core
 
 import (
 	"fmt"
-	"math/big"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state"
@@ -33,9 +32,11 @@ func UpdateTotalEnergyAverageUsage(dp *state.DynamicProperties, genesisTimestamp
 	avgUsage := dp.TotalEnergyAverageUsage()
 	avgTime := dp.TotalEnergyAverageTime()
 
-	newAvg := increase(avgUsage, blockUsage, avgTime, now, adaptiveWindowSize)
+	var newAvg int64
 	if dp.AllowHardenResourceCalculation() {
 		newAvg = increaseHardened(avgUsage, blockUsage, avgTime, now, adaptiveWindowSize)
+	} else {
+		newAvg = increase(avgUsage, blockUsage, avgTime, now, adaptiveWindowSize)
 	}
 
 	dp.SetTotalEnergyAverageUsage(newAvg)
@@ -107,15 +108,11 @@ func UpdateAdaptiveTotalEnergyLimit(dp *state.DynamicProperties) error {
 	return nil
 }
 
-// mulExactInt64 multiplies a×b in big.Int and reports whether the product fits in
-// a signed int64. It is the go analogue of java BigInteger.longValueExact(): false
+// mulExactInt64 multiplies a×b and reports whether the product fits in a
+// signed int64. It is the go analogue of java BigInteger.longValueExact(): false
 // marks the exact ArithmeticException point java uses to reject a block.
 func mulExactInt64(a, b int64) (int64, bool) {
-	n := new(big.Int).Mul(big.NewInt(a), big.NewInt(b))
-	if !n.IsInt64() {
-		return 0, false
-	}
-	return n.Int64(), true
+	return tcommon.MulInt64Exact(a, b)
 }
 
 // increase implements java-tron's ResourceProcessor.increase(lastUsage, usage,
@@ -139,14 +136,8 @@ func increase(lastUsage, usage, lastTime, now, windowSize int64) int64 {
 }
 
 func increaseHardened(lastUsage, usage, lastTime, now, windowSize int64) int64 {
-	averageLastUsage := divideCeilBig(
-		new(big.Int).Mul(big.NewInt(lastUsage), big.NewInt(resourcePrecision)),
-		big.NewInt(windowSize),
-	)
-	averageUsage := divideCeilBig(
-		new(big.Int).Mul(big.NewInt(usage), big.NewInt(resourcePrecision)),
-		big.NewInt(windowSize),
-	)
+	averageLastUsage := tcommon.MulDivCeilInt64Exact(lastUsage, resourcePrecision, windowSize, "resource divideCeil")
+	averageUsage := tcommon.MulDivCeilInt64Exact(usage, resourcePrecision, windowSize, "resource divideCeil")
 
 	if lastTime != now {
 		if lastTime+windowSize > now {
@@ -158,7 +149,7 @@ func increaseHardened(lastUsage, usage, lastTime, now, windowSize int64) int64 {
 		}
 	}
 
-	return bigMulDivInt64(averageLastUsage+averageUsage, windowSize, resourcePrecision)
+	return tcommon.MulDivInt64Exact(averageLastUsage+averageUsage, windowSize, resourcePrecision, "resource multiply/divide")
 }
 
 func divideCeil(numerator, denominator int64) int64 {
@@ -190,10 +181,5 @@ func scaleByRate(value, numerator, denominator int64, harden bool) (int64, bool)
 // BigInteger.divide) and reports whether the quotient fits in a signed int64 —
 // the go analogue of BigInteger.longValueExact() applied to a*b/c.
 func mulDivExactInt64(a, b, c int64) (int64, bool) {
-	n := new(big.Int).Mul(big.NewInt(a), big.NewInt(b))
-	n.Quo(n, big.NewInt(c))
-	if !n.IsInt64() {
-		return 0, false
-	}
-	return n.Int64(), true
+	return tcommon.MulDivInt64Check(a, b, c)
 }

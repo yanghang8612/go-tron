@@ -34,6 +34,7 @@ type khaosStore struct {
 	mu          sync.Mutex
 	byHash      map[tcommon.Hash]*KhaosBlock
 	byNum       map[uint64][]*KhaosBlock
+	numHeap     []uint64 // min-heap of active height keys for O(evicted * log H) eviction
 	maxCapacity int
 }
 
@@ -42,6 +43,53 @@ func newKhaosStore(maxCapacity int) *khaosStore {
 		byHash:      make(map[tcommon.Hash]*KhaosBlock),
 		byNum:       make(map[uint64][]*KhaosBlock),
 		maxCapacity: maxCapacity,
+	}
+}
+
+func (s *khaosStore) pushNumLocked(num uint64) {
+	s.numHeap = append(s.numHeap, num)
+	i := len(s.numHeap) - 1
+	for i > 0 {
+		parent := (i - 1) / 2
+		if s.numHeap[parent] <= s.numHeap[i] {
+			break
+		}
+		s.numHeap[parent], s.numHeap[i] = s.numHeap[i], s.numHeap[parent]
+		i = parent
+	}
+}
+
+func (s *khaosStore) popMinNumLocked() uint64 {
+	h := s.numHeap
+	minVal := h[0]
+	last := len(h) - 1
+	h[0] = h[last]
+	h = h[:last]
+	s.numHeap = h
+	n := len(h)
+	i := 0
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		smallest := left
+		if right := left + 1; right < n && h[right] < h[left] {
+			smallest = right
+		}
+		if h[i] <= h[smallest] {
+			break
+		}
+		h[i], h[smallest] = h[smallest], h[i]
+		i = smallest
+	}
+	return minVal
+}
+
+func (s *khaosStore) compactNumHeapLocked() {
+	s.numHeap = s.numHeap[:0]
+	for num := range s.byNum {
+		s.pushNumLocked(num)
 	}
 }
 
@@ -55,8 +103,15 @@ func (s *khaosStore) insert(kb *KhaosBlock, evictAnchor uint64, pinnedHash tcomm
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.byHash[kb.id]; !exists {
+		firstAtNum := len(s.byNum[kb.num]) == 0
 		s.byHash[kb.id] = kb
 		s.byNum[kb.num] = append(s.byNum[kb.num], kb)
+		if firstAtNum {
+			s.pushNumLocked(kb.num)
+			if len(s.numHeap) > 2*len(s.byNum)+64 {
+				s.compactNumHeapLocked()
+			}
+		}
 	}
 	// Evict entries older than the window relative to evictAnchor. When a
 	// canonical head is pinned (Zellic 3.1), evictAnchor stays anchored to
@@ -64,22 +119,37 @@ func (s *khaosStore) insert(kb *KhaosBlock, evictAnchor uint64, pinnedHash tcomm
 	// evict the canonical head or its unfinalized spine.
 	if evictAnchor >= uint64(s.maxCapacity) {
 		threshold := evictAnchor - uint64(s.maxCapacity)
-		for num := range s.byNum {
-			if num <= threshold {
-				var kept []*KhaosBlock
-				for _, candidate := range s.byNum[num] {
-					if pinnedHash != (tcommon.Hash{}) && candidate.id == pinnedHash {
-						kept = append(kept, candidate)
-						continue
-					}
-					delete(s.byHash, candidate.id)
-				}
-				if len(kept) > 0 {
-					s.byNum[num] = kept
-				} else {
-					delete(s.byNum, num)
-				}
+		var (
+			hasPinned bool
+			pinnedNum uint64
+		)
+		for len(s.numHeap) > 0 && s.numHeap[0] <= threshold {
+			num := s.popMinNumLocked()
+			for len(s.numHeap) > 0 && s.numHeap[0] == num {
+				s.popMinNumLocked()
 			}
+			list, exists := s.byNum[num]
+			if !exists {
+				continue
+			}
+			var kept []*KhaosBlock
+			for _, candidate := range list {
+				if pinnedHash != (tcommon.Hash{}) && candidate.id == pinnedHash {
+					kept = append(kept, candidate)
+					continue
+				}
+				delete(s.byHash, candidate.id)
+			}
+			if len(kept) > 0 {
+				s.byNum[num] = kept
+				hasPinned = true
+				pinnedNum = num
+			} else {
+				delete(s.byNum, num)
+			}
+		}
+		if hasPinned {
+			s.pushNumLocked(pinnedNum)
 		}
 	}
 }

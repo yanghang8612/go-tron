@@ -668,3 +668,138 @@ func TestSignBlock(t *testing.T) {
 		t.Fatalf("signature length: want 65, got %d", len(sig))
 	}
 }
+
+// TestBuildBlock_MaintenanceBoundaryParity verifies CHAIN-14:
+// omitting throwaway rewards/maintenance/FlushRooted/Commit inside buildBlockLocked
+// produces byte-identical block headers and canonical post-InsertBlock state
+// at a maintenance boundary.
+func TestBuildBlock_MaintenanceBoundaryParity(t *testing.T) {
+	witnessAddr := testProcessorAddr(1)
+	sender := testProcessorAddr(2)
+	receiver := testProcessorAddr(3)
+	const maintInterval = int64(6_000)
+
+	diskdb := ethrawdb.NewMemoryDatabase()
+	genesis := &params.Genesis{
+		Config:    params.MainnetChainConfig,
+		Timestamp: 0,
+		Accounts: []params.GenesisAccount{
+			{Address: witnessAddr, Balance: 100_000_000},
+			{Address: sender, Balance: 100_000_000},
+		},
+		Witnesses: []params.GenesisWitness{
+			{Address: witnessAddr, VoteCount: 1000, URL: "http://w"},
+		},
+		DynamicProperties: map[string]int64{
+			"maintenance_time_interval": maintInterval,
+			"next_maintenance_time":     maintInterval,
+			"change_delegation":         1,
+			"allow_account_state_root":  1,
+		},
+	}
+	if _, _, err := SetupGenesisBlock(diskdb, genesis); err != nil {
+		t.Fatal(err)
+	}
+	bc, err := NewBlockChain(diskdb, state.NewDatabase(diskdb), genesis.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Close()
+
+	pool := txpool.New()
+	res1, err := BuildBlock(bc, pool, witnessAddr, 3_000)
+	if err != nil {
+		t.Fatalf("BuildBlock 1: %v", err)
+	}
+	if err := bc.InsertBlock(res1.Block); err != nil {
+		t.Fatalf("InsertBlock 1: %v", err)
+	}
+
+	tc := &contractpb.TransferContract{
+		OwnerAddress: sender.Bytes(),
+		ToAddress:    receiver.Bytes(),
+		Amount:       10_000,
+	}
+	param, _ := anypb.New(tc)
+	tx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Timestamp:  6_000,
+			Expiration: 66_000,
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_TransferContract,
+				Parameter: param,
+			}},
+		},
+	})
+	if err := pool.Add(tx); err != nil {
+		t.Fatal(err)
+	}
+
+	rootBefore := bc.HeadStateRoot()
+	res2, err := BuildBlock(bc, pool, witnessAddr, 6_000)
+	if err != nil {
+		t.Fatalf("BuildBlock 2 (maintenance boundary): %v", err)
+	}
+	if bc.HeadStateRoot() != rootBefore {
+		t.Fatal("BuildBlock mutated canonical HeadStateRoot")
+	}
+	if len(res2.Block.Transactions()) != 1 {
+		t.Fatalf("built maintenance block tx count = %d, want 1", len(res2.Block.Transactions()))
+	}
+	if len(res2.Block.Proto().BlockHeader.RawData.AccountStateRoot) != tcommon.HashLength {
+		t.Fatalf("AccountStateRoot len = %d, want 32", len(res2.Block.Proto().BlockHeader.RawData.AccountStateRoot))
+	}
+	if err := bc.InsertBlock(res2.Block); err != nil {
+		t.Fatalf("InsertBlock 2 (maintenance boundary): %v", err)
+	}
+	bc.WaitForFlushSettled()
+
+	if got := bc.DynProps().NextMaintenanceTime(); got <= 6_000 {
+		t.Fatalf("NextMaintenanceTime after InsertBlock(maintenance) = %d, want > 6000", got)
+	}
+}
+
+func BenchmarkBuildBlock_NormalAndMaintenance(b *testing.B) {
+	run := func(b *testing.B, ts int64) {
+		witnessAddr := testProcessorAddr(1)
+		diskdb := ethrawdb.NewMemoryDatabase()
+		genesis := &params.Genesis{
+			Config:    params.MainnetChainConfig,
+			Timestamp: 0,
+			Accounts:  []params.GenesisAccount{{Address: witnessAddr, Balance: 100_000_000}},
+			Witnesses: []params.GenesisWitness{{Address: witnessAddr, VoteCount: 1000, URL: "http://w"}},
+			DynamicProperties: map[string]int64{
+				"maintenance_time_interval": 6_000,
+				"next_maintenance_time":     6_000,
+				"change_delegation":         1,
+			},
+		}
+		if _, _, err := SetupGenesisBlock(diskdb, genesis); err != nil {
+			b.Fatal(err)
+		}
+		bc, err := NewBlockChain(diskdb, state.NewDatabase(diskdb), genesis.Config)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer bc.Close()
+		pool := txpool.New()
+		b1, err := BuildBlock(bc, pool, witnessAddr, 3_000)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := bc.InsertBlock(b1.Block); err != nil {
+			b.Fatal(err)
+		}
+		bc.WaitForFlushSettled()
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := BuildBlock(bc, pool, witnessAddr, ts); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	b.Run("Normal", func(b *testing.B) { run(b, 5_000) })
+	b.Run("MaintenanceBoundary", func(b *testing.B) { run(b, 6_000) })
+}

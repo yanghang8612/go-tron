@@ -1,6 +1,8 @@
 package core
 
 import (
+	"context"
+	"encoding/binary"
 	"errors"
 	"strings"
 	"testing"
@@ -863,5 +865,415 @@ func TestBlockChainLowestBlockNumFallsBackToAncientTail(t *testing.T) {
 	coldCovered := rawdb.NewChainDB(db, rawdb.NewFallbackAncientReader(tailOnlyAncientReader{tail: 128}, staticCoveringAncientReader{maxBlock: 127}))
 	if tail, err := coldCovered.AncientTail(); err != nil || tail != 0 {
 		t.Fatalf("cold-covered AncientTail() = %d err=%v, want 0/nil", tail, err)
+	}
+}
+
+// TestRewindResetsProposalAndVersionPassCaches verifies CHAIN-01:
+// both incremental unwind and reset+replay on a warmed BlockChain where a
+// proposal was processed and a fork version passed above the unwind target must
+// reset proposalCache and versionPassCache so re-syncing produces the exact
+// same proposal state, dynamic properties, fork decisions, and MuHash root as
+// a fresh BlockChain.
+func TestRewindResetsProposalAndVersionPassCaches(t *testing.T) {
+	witness := testInsertAddr(1)
+	const (
+		baseTS        = int64(1_600_000_000_000) // after HardForkTime for Version 38
+		maintInterval = int64(9_000)             // maintenance at baseTS+9000 (block 3) and baseTS+18000 (block 6)
+	)
+
+	makeGenesis := func() *params.Genesis {
+		return &params.Genesis{
+			Config:    params.MainnetChainConfig,
+			Timestamp: baseTS,
+			Accounts: []params.GenesisAccount{
+				{Address: witness, Balance: 100_000_000},
+			},
+			Witnesses: []params.GenesisWitness{
+				{Address: witness, VoteCount: 1000, URL: "http://w"},
+			},
+			DynamicProperties: map[string]int64{
+				"maintenance_time_interval": maintInterval,
+				"next_maintenance_time":     baseTS + maintInterval,
+				"proposal_expire_time":      1,
+			},
+		}
+	}
+
+	// Build a deterministic chain:
+	// - Block 1 (ts=3000): advances next_maintenance_time (block #1 rule)
+	// - Block 2 (ts=6000): normal block (unwind target!)
+	// - Block 3 (ts=9000): ProposalCreateContract + ProposalApproveContract (proposal #1 sets energy_fee=500), version=38 (triggers fork version 38 pass)
+	// - Block 4 (ts=12000, version=38): normal block
+	// - Block 5 (ts=15000, version=38): normal block
+	// - Block 6 (ts=18000, version=38): maintenance boundary -> processes proposal #1 (energy_fee=500) and activates fork version 38!
+	makeProposalCreateTx := func(ts int64, energyFee int64) *types.Transaction {
+		pc := &contractpb.ProposalCreateContract{
+			OwnerAddress: witness.Bytes(),
+			Parameters:   map[int64]int64{11: energyFee}, // param 11 = ENERGY_FEE
+		}
+		param, err := anypb.New(pc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Timestamp:  ts,
+				Expiration: ts + 60_000,
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_ProposalCreateContract,
+					Parameter: param,
+				}},
+			},
+		})
+	}
+	makeProposalApproveTx := func(ts int64, id int64) *types.Transaction {
+		pa := &contractpb.ProposalApproveContract{
+			OwnerAddress: witness.Bytes(),
+			ProposalId:   id,
+			IsAddApproval: true,
+		}
+		param, err := anypb.New(pa)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Timestamp:  ts,
+				Expiration: ts + 60_000,
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_ProposalApproveContract,
+					Parameter: param,
+				}},
+			},
+		})
+	}
+	makeBlk := func(parent *types.Block, num uint64, ts int64, ver int32, txs ...*types.Transaction) *types.Block {
+		pbTxs := make([]*corepb.Transaction, len(txs))
+		for i, tx := range txs {
+			pbTxs[i] = tx.Proto()
+		}
+		return types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         int64(num),
+					Timestamp:      ts,
+					ParentHash:     parent.Hash().Bytes(),
+					WitnessAddress: witness.Bytes(),
+					Version:        ver,
+				},
+			},
+			Transactions: pbTxs,
+		})
+	}
+
+	buildChain := func(t *testing.T, historyEnabled bool) (*BlockChain, *params.Genesis, []*types.Block) {
+		t.Helper()
+		diskdb := ethrawdb.NewMemoryDatabase()
+		gen := makeGenesis()
+		cfg := *params.MainnetChainConfig
+		cfg.HistoryEnabled = historyEnabled
+		gen.Config = &cfg
+		if _, _, err := SetupGenesisBlock(diskdb, gen); err != nil {
+			t.Fatalf("SetupGenesisBlock: %v", err)
+		}
+		bc, err := NewBlockChain(diskdb, state.NewDatabase(diskdb), gen.Config)
+		if err != nil {
+			t.Fatalf("NewBlockChain: %v", err)
+		}
+		blocks := make([]*types.Block, 7)
+		blocks[0] = bc.CurrentBlock()
+		blocks[1] = makeBlk(blocks[0], 1, baseTS+3_000, 27)
+		blocks[2] = makeBlk(blocks[1], 2, baseTS+6_000, 27)
+		blocks[3] = makeBlk(blocks[2], 3, baseTS+9_000, 38, makeProposalCreateTx(baseTS+9_000, 500), makeProposalApproveTx(baseTS+9_001, 1))
+		blocks[4] = makeBlk(blocks[3], 4, baseTS+12_000, 38)
+		blocks[5] = makeBlk(blocks[4], 5, baseTS+15_000, 38)
+		blocks[6] = makeBlk(blocks[5], 6, baseTS+18_000, 38)
+		for i := 1; i <= 6; i++ {
+			if err := bc.InsertBlock(blocks[i]); err != nil {
+				t.Fatalf("InsertBlock %d: %v", i, err)
+			}
+		}
+		bc.WaitForFlushSettled()
+		return bc, gen, blocks
+	}
+
+	// Alternate branch from block 2 where proposal #1 sets energy_fee=777 and version stays 27 (version 38 NOT passed).
+	buildAltTail := func(b2 *types.Block) []*types.Block {
+		b3 := makeBlk(b2, 3, baseTS+9_000, 27, makeProposalCreateTx(baseTS+9_000, 777), makeProposalApproveTx(baseTS+9_001, 1))
+		b4 := makeBlk(b3, 4, baseTS+12_000, 27)
+		b5 := makeBlk(b4, 5, baseTS+15_000, 27)
+		b6 := makeBlk(b5, 6, baseTS+18_000, 27)
+		return []*types.Block{b3, b4, b5, b6}
+	}
+
+	for _, mode := range []struct {
+		name           string
+		historyEnabled bool
+	}{
+		{"incremental_unwind", true},
+		{"reset_replay", false},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			bc, gen, blocks := buildChain(t, mode.historyEnabled)
+			defer bc.Close()
+
+			// Sanity: caches are warmed above height 2!
+			st6, err := bc.openState(bc.HeadStateRoot())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dp6 := state.LoadDynamicProperties(bc.BufferedDB(), st6)
+			if got := dp6.EnergyFee(); got != 500 {
+				t.Fatalf("pre-rewind energy_fee = %d, want 500 (proposal #1 processed)", got)
+			}
+			// Explicitly warm versionPassCache with version 38 at height 6.
+			if !bc.versionPassCache.Pass(st6, 38, blocks[6].Timestamp(), maintInterval, false) {
+				t.Fatal("expected Version38 passed at height 6")
+			}
+
+			// Rewind warmed BlockChain to height 2.
+			if err := bc.RestartSyncFromHeightWithOptions(2, gen, nil, nil, RestartSyncOptions{
+				RequireIncremental: mode.historyEnabled,
+			}); err != nil {
+				t.Fatalf("RestartSyncFromHeightWithOptions(2, requireIncremental=%v): %v", mode.historyEnabled, err)
+			}
+
+			// Immediately verify cached fork pass and proposal cache were cleared!
+			st2, err := bc.openState(bc.HeadStateRoot())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bc.versionPassCache.Pass(st2, 38, blocks[2].Timestamp(), maintInterval, false) {
+				t.Fatal("stale versionPassCache reported Version38 passed after rewind to height 2")
+			}
+
+			// Sync alternate branch from height 2 -> 6 on the rewound warmed BlockChain.
+			altTail := buildAltTail(blocks[2])
+			for _, b := range altTail {
+				if err := bc.InsertBlock(b); err != nil {
+					t.Fatalf("InsertBlock alt %d: %v", b.Number(), err)
+				}
+			}
+			bc.WaitForFlushSettled()
+
+			// Fresh reference BlockChain synced directly to blocks[1..2] + altTail.
+			refDB := ethrawdb.NewMemoryDatabase()
+			if _, _, err := SetupGenesisBlock(refDB, gen); err != nil {
+				t.Fatal(err)
+			}
+			refBC, err := NewBlockChain(refDB, state.NewDatabase(refDB), gen.Config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer refBC.Close()
+			for _, b := range append([]*types.Block{blocks[1], blocks[2]}, altTail...) {
+				if err := refBC.InsertBlock(b); err != nil {
+					t.Fatalf("ref InsertBlock %d: %v", b.Number(), err)
+				}
+			}
+			refBC.WaitForFlushSettled()
+
+			gotState, err := bc.openState(bc.HeadStateRoot())
+			if err != nil {
+				t.Fatal(err)
+			}
+			refState, err := refBC.openState(refBC.HeadStateRoot())
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotDP := state.LoadDynamicProperties(bc.BufferedDB(), gotState)
+			refDP := state.LoadDynamicProperties(refBC.BufferedDB(), refState)
+			if gotDP.EnergyFee() != 777 || refDP.EnergyFee() != 777 {
+				t.Fatalf("post-alt energy_fee: got=%d ref=%d, want 777 (proposal #1 must re-execute)", gotDP.EnergyFee(), refDP.EnergyFee())
+			}
+			if bc.versionPassCache.Pass(gotState, 38, altTail[len(altTail)-1].Timestamp(), maintInterval, false) {
+				t.Fatal("rewound chain falsely reports Version38 passed on v27 alt branch")
+			}
+			if bc.HeadStateRoot() != refBC.HeadStateRoot() {
+				t.Fatalf("MuHash/state root diverged after %s: got %x want %x", mode.name, bc.HeadStateRoot(), refBC.HeadStateRoot())
+			}
+		})
+	}
+}
+
+// TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash verifies CHAIN-03:
+// 1. incrementalUnwindTo removes bh-, bnh-, atrace-, and hsc- for unwound orphan blocks.
+// 2. BlockChain.GetBlockByHash verifies block.Hash() == hash and returns nil on mismatch.
+func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *testing.T) {
+	diskdb, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatalf("open hot pebble: %v", err)
+	}
+	defer diskdb.Close()
+	stageDB, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatalf("open stage pebble: %v", err)
+	}
+	defer stageDB.Close()
+	witness := testInsertAddr(1)
+	owner := testInsertAddr(2)
+	receiver := testInsertAddr(3)
+	cfg := *params.MainnetChainConfig
+	cfg.HistoryEnabled = true
+	cfg.BalanceTraceEnabled = true
+	genesis := &params.Genesis{
+		Config:    &cfg,
+		Timestamp: 0,
+		Accounts: []params.GenesisAccount{
+			{Address: witness, Balance: 10_000_000},
+			{Address: owner, Balance: 100_000_000},
+		},
+		Witnesses: []params.GenesisWitness{
+			{Address: witness, VoteCount: 1000, URL: "http://w"},
+		},
+		DynamicProperties: map[string]int64{
+			"next_maintenance_time": 1<<62 - 1,
+		},
+	}
+	if _, _, err := SetupGenesisBlock(diskdb, genesis); err != nil {
+		t.Fatal(err)
+	}
+	bc, err := NewBlockChain(diskdb, state.NewDatabase(ethrawdb.NewDatabase(diskdb)), genesis.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Close()
+
+	// Attach a history staging manager so hsc- completion markers are written and cleaned.
+	stageMgr, err := rawdb.NewHistoryStagingManager(diskdb, stageDB, rawdb.HistoryStagingIdentity{
+		Version:     rawdb.HistoryStagingFormatVersion,
+		GenesisHash: bc.genesisBlock.Hash(),
+		NetworkID:   1,
+		SourceID:    [32]byte{1},
+		TargetID:    [32]byte{2},
+	})
+	if err != nil {
+		t.Fatalf("NewHistoryStagingManager: %v", err)
+	}
+	if err := stageMgr.Initialize(context.Background()); err != nil {
+		t.Fatalf("stageMgr.Initialize: %v", err)
+	}
+	if err := bc.SetHistoryStagingManager(stageMgr); err != nil {
+		t.Fatalf("SetHistoryStagingManager: %v", err)
+	}
+	epoch, err := stageMgr.CurrentEpoch()
+	if err != nil {
+		t.Fatalf("CurrentEpoch: %v", err)
+	}
+
+	makeTransfer := func(amount, ts int64) *types.Transaction {
+		tc := &contractpb.TransferContract{
+			OwnerAddress: owner.Bytes(),
+			ToAddress:    receiver.Bytes(),
+			Amount:       amount,
+		}
+		param, _ := anypb.New(tc)
+		return types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Timestamp:  ts,
+				Expiration: ts + 60_000,
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_TransferContract,
+					Parameter: param,
+				}},
+			},
+		})
+	}
+
+	b0 := bc.CurrentBlock()
+	b1 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         1,
+				Timestamp:      3_000,
+				ParentHash:     b0.Hash().Bytes(),
+				WitnessAddress: witness.Bytes(),
+			},
+		},
+		Transactions: []*corepb.Transaction{makeTransfer(1_000, 3_000).Proto()},
+	})
+	b2Orphan := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         2,
+				Timestamp:      6_000,
+				ParentHash:     b1.Hash().Bytes(),
+				WitnessAddress: witness.Bytes(),
+			},
+		},
+		Transactions: []*corepb.Transaction{makeTransfer(2_000, 6_000).Proto()},
+	})
+	if err := bc.InsertBlock(b1); err != nil {
+		t.Fatal(err)
+	}
+	if err := bc.InsertBlock(b2Orphan); err != nil {
+		t.Fatal(err)
+	}
+	bc.WaitForFlushSettled()
+
+	// Ensure orphan metadata families exist before unwind.
+	bnhKey2 := binary.BigEndian.AppendUint64([]byte("bnh-"), 2)
+	if rawdb.ReadBlockNumber(bc.chaindb, b2Orphan.Hash()) == nil {
+		t.Fatal("precondition: bh- missing for b2Orphan")
+	}
+	if ok, err := bc.db.Has(bnhKey2); err != nil || !ok {
+		t.Fatalf("precondition: bnh- missing for block 2: ok=%v err=%v", ok, err)
+	}
+	if _, ok := rawdb.ReadAccountTrace(bc.db, owner.Bytes(), 2); !ok {
+		t.Fatal("precondition: atrace- missing for owner at block 2")
+	}
+	if _, ok, err := rawdb.ReadHistoryStagingBlockComplete(bc.db, epoch, 2); err != nil || !ok {
+		t.Fatalf("precondition: hsc- missing for block 2: ok=%v err=%v", ok, err)
+	}
+
+	// Incremental unwind to block 1 (RequireIncremental proves incrementalUnwindTo ran).
+	if err := bc.RestartSyncFromHeightWithOptions(1, genesis, nil, nil, RestartSyncOptions{RequireIncremental: true}); err != nil {
+		t.Fatalf("RestartSyncFromHeightWithOptions(1): %v", err)
+	}
+
+	// Assert ALL four orphan metadata families were cleaned!
+	if got := rawdb.ReadBlockNumber(bc.chaindb, b2Orphan.Hash()); got != nil {
+		t.Fatalf("leaked bh- for unwound orphan: got num=%d", *got)
+	}
+	if ok, err := bc.db.Has(bnhKey2); err != nil || ok {
+		t.Fatalf("leaked bnh- for unwound block 2: ok=%v err=%v", ok, err)
+	}
+	if bal, ok := rawdb.ReadAccountTrace(bc.db, owner.Bytes(), 2); ok {
+		t.Fatalf("leaked atrace- for owner at unwound block 2: balance=%d", bal)
+	}
+	if _, ok, err := rawdb.ReadHistoryStagingBlockComplete(bc.db, epoch, 2); err != nil || ok {
+		t.Fatalf("leaked hsc- for unwound block 2: ok=%v err=%v", ok, err)
+	}
+
+	// Sync an alternate block at height 2 and verify GetBlockByHash(oldOrphanHash) returns nil.
+	b2Alt := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         2,
+				Timestamp:      9_000,
+				ParentHash:     b1.Hash().Bytes(),
+				WitnessAddress: witness.Bytes(),
+			},
+		},
+		Transactions: []*corepb.Transaction{makeTransfer(5_000, 9_000).Proto()},
+	})
+	if b2Alt.Hash() == b2Orphan.Hash() {
+		t.Fatal("alt block hash collided with orphan")
+	}
+	if err := bc.InsertBlock(b2Alt); err != nil {
+		t.Fatalf("InsertBlock b2Alt: %v", err)
+	}
+	if got := bc.GetBlockByHash(b2Orphan.Hash()); got != nil {
+		t.Fatalf("GetBlockByHash(oldOrphanHash) returned %x, want nil", got.Hash())
+	}
+	if got := bc.GetBlockByHash(b2Alt.Hash()); got == nil || got.Hash() != b2Alt.Hash() {
+		t.Fatalf("GetBlockByHash(b2Alt) = %v, want b2Alt", got)
+	}
+
+	// Simulate a stale bh- mapping pointing orphanHash -> height 2 (now holding b2Alt):
+	// BlockChain.GetBlockByHash MUST still verify block.Hash() == hash and return nil!
+	rawdb.WriteBlockNumber(bc.db, b2Orphan.Hash(), 2)
+	if got := bc.GetBlockByHash(b2Orphan.Hash()); got != nil {
+		t.Fatalf("GetBlockByHash returned replacement block %x for stale bh- pointing to height 2", got.Hash())
 	}
 }

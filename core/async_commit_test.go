@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -833,4 +834,227 @@ func TestAsyncCommit_BlockHashSeesInFlightParent(t *testing.T) {
 	// before the next block executes, so it resolves today.
 	t.Run("sync", func(t *testing.T) { run(t, false) })
 	t.Run("async", func(t *testing.T) { run(t, true) })
+}
+
+// TestAsyncCommit_DiscardCommitJobWaitsForReleaseAndDiscardInflight verifies CHAIN-05:
+// when a commit job is discarded after an earlier failure, WaitForCommitSettled()
+// MUST stay blocked until deferredHistory.release() and buffer.DiscardInflight()
+// have both finished.
+func TestAsyncCommit_DiscardCommitJobWaitsForReleaseAndDiscardInflight(t *testing.T) {
+	witnessAddr := testInsertAddr(1)
+	bc := newAsyncFlushChainOn(t, ethrawdb.NewMemoryDatabase(), witnessAddr)
+	bc.SetAsyncCommit(true)
+	defer bc.Close()
+
+	// Seed an earlier commitErr so the worker routes the next job directly into discardCommitJob.
+	priorErr := errors.New("earlier commit failed")
+	bc.commitErr.Store(&priorErr)
+
+	// Open an in-flight buffer layer for the discarded job.
+	bHash := tcommon.BytesToHash([]byte{0xde, 0xad})
+	bc.buffer.BeginBlock(bHash, 99)
+	layerHandle, ok := bc.buffer.NewestInflight()
+	if !ok {
+		t.Fatal("expected active inflight handle")
+	}
+
+	releaseEntered := make(chan struct{})
+	releaseProceed := make(chan struct{})
+	var releaseCompleted atomic.Bool
+
+	job := &commitJob{
+		block: types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 99}},
+		}),
+		layer: layerHandle,
+		deferredHistory: &deferredHistoryFlush{
+			release: func() {
+				close(releaseEntered)
+				<-releaseProceed
+				releaseCompleted.Store(true)
+			},
+		},
+	}
+
+	bc.commitPending.post()
+	bc.commitQueue <- job
+
+	select {
+	case <-releaseEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("discardCommitJob never invoked deferredHistory.release")
+	}
+
+	settled := make(chan struct{})
+	go func() {
+		bc.WaitForCommitSettled()
+		close(settled)
+	}()
+
+	// WaitForCommitSettled MUST remain blocked while release() is still running.
+	select {
+	case <-settled:
+		t.Fatal("WaitForCommitSettled returned BEFORE deferredHistory.release and DiscardInflight finished")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(releaseProceed)
+	select {
+	case <-settled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitForCommitSettled did not unblock after release finished")
+	}
+
+	if !releaseCompleted.Load() {
+		t.Fatal("WaitForCommitSettled returned before releaseCompleted was true")
+	}
+	if _, stillInflight := bc.buffer.NewestInflight(); stillInflight {
+		t.Fatal("inflight layer still present after WaitForCommitSettled returned")
+	}
+	// Clear injected error so defer bc.Close() succeeds cleanly.
+	bc.commitErr.Store(nil)
+}
+
+// TestAsyncCommit_SwitchForkRollbackAndReplayNoDataRace verifies CHAIN-06:
+// switchFork rollback (restoreOldBranch) and replayForkLCALocked must never
+// mutate bc.asyncCommit while concurrent off-lock readers poll
+// PipelinedCommitDepth() and archiveReadableHead().
+func TestAsyncCommit_SwitchForkRollbackAndReplayNoDataRace(t *testing.T) {
+	witnessAddr := testInsertAddr(1)
+	bc := newAsyncFlushChainOn(t, ethrawdb.NewMemoryDatabase(), witnessAddr)
+	bc.SetAsyncCommit(true)
+	defer bc.Close()
+
+	// Insert stem block 1 and old branch block 2.
+	stem := chainFrom(bc.CurrentBlock(), witnessAddr, 1, 0)
+	if err := bc.InsertBlock(stem[0]); err != nil {
+		t.Fatalf("insert stem: %v", err)
+	}
+	oldBranch := chainFrom(stem[0], witnessAddr, 1, 100)
+	if err := bc.InsertBlock(oldBranch[0]); err != nil {
+		t.Fatalf("insert oldBranch: %v", err)
+	}
+	bc.WaitForCommitSettled()
+
+	// Start concurrent off-lock readers polling PipelinedCommitDepth() and archiveReadableHead().
+	stopReaders := make(chan struct{})
+	var readerWG sync.WaitGroup
+	var zeroDepthSeen atomic.Bool
+	for range 4 {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+					if bc.PipelinedCommitDepth() == 0 {
+						zeroDepthSeen.Store(true)
+					}
+					_ = bc.archiveReadableHead()
+				}
+			}
+		}()
+	}
+
+	// 1. Trigger switchFork rollback (restoreOldBranch) by injecting an invalid tx on fork block 3.
+	badForkB2 := chainFrom(stem[0], witnessAddr, 1, 500)[0]
+	badTx := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Contract: []*corepb.Transaction_Contract{{
+				Type: corepb.Transaction_Contract_TransferContract,
+				Parameter: &anypb.Any{
+					TypeUrl: "type.googleapis.com/protocol.TransferContract",
+					Value:   []byte{0xff, 0xff, 0xff}, // corrupt protobuf forces apply failure on block 3!
+				},
+			}},
+		},
+	}
+	badForkB3 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         3,
+				Timestamp:      badForkB2.Timestamp() + 3000,
+				ParentHash:     badForkB2.Hash().Bytes(),
+				WitnessAddress: witnessAddr.Bytes(),
+			},
+		},
+		Transactions: []*corepb.Transaction{badTx},
+	})
+	if err := bc.InsertBlock(badForkB2); err != nil {
+		t.Fatalf("insert badForkB2: %v", err)
+	}
+	if err := bc.InsertBlock(badForkB3); err == nil {
+		t.Fatal("expected badForkB3 fork switch to fail and invoke restoreOldBranch")
+	}
+	if bc.CurrentBlock().Hash() != oldBranch[0].Hash() {
+		t.Fatalf("restoreOldBranch did not restore old head: got %x want %x", bc.CurrentBlock().Hash(), oldBranch[0].Hash())
+	}
+
+	// 2. Directly exercise replayForkLCALocked while off-lock readers keep polling.
+	bc.chainmu.Lock()
+	bc.WaitForCommitSettled()
+	bc.WaitForFlushSettled()
+	targetRoot := rawdb.ReadBlockStateRoot(bc.chaindb, stem[0].Hash())
+	replayErr := bc.replayForkLCALocked(stem[0], targetRoot)
+	bc.chainmu.Unlock()
+	if replayErr != nil {
+		t.Fatalf("replayForkLCALocked: %v", replayErr)
+	}
+
+	close(stopReaders)
+	readerWG.Wait()
+
+	if zeroDepthSeen.Load() {
+		t.Fatal("PipelinedCommitDepth() transiently dropped to 0 during restoreOldBranch / replayForkLCALocked")
+	}
+}
+
+// TestAsyncCommit_HooksLatencyNotDoubleCountedInPersist verifies CHAIN-20:
+// block hook duration is recorded in ApplyStats.Hooks and NOT double-counted
+// into ApplyStats.Persist.
+func TestAsyncCommit_HooksLatencyNotDoubleCountedInPersist(t *testing.T) {
+	witnessAddr := testInsertAddr(1)
+	blocks, _ := buildSyncBlockSequence(t, witnessAddr, 2)
+	bc := newAsyncFlushChainOn(t, ethrawdb.NewMemoryDatabase(), witnessAddr)
+	bc.SetAsyncCommit(true)
+	defer bc.Close()
+
+	const hookSleep = 25 * time.Millisecond
+	bc.AddBlockHook(func(*types.Block) {
+		time.Sleep(hookSleep)
+	})
+
+	var mu sync.Mutex
+	var gotStats []ApplyStats
+	bc.AddApplyStatsHook(func(_ *types.Block, stats ApplyStats) {
+		mu.Lock()
+		gotStats = append(gotStats, stats)
+		mu.Unlock()
+	})
+
+	// Insert blocks individually with WaitForCommitSettled between them so we
+	// measure each block's own deferred Persist vs Hooks without cross-block
+	// unbuffered-channel backpressure from an earlier block's hook sleep.
+	for _, blk := range blocks {
+		if err := bc.InsertBlocks([]*types.Block{blk}); err != nil {
+			t.Fatalf("InsertBlocks(%d): %v", blk.Number(), err)
+		}
+		bc.WaitForCommitSettled()
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotStats) != len(blocks) {
+		t.Fatalf("got %d ApplyStats, want %d", len(gotStats), len(blocks))
+	}
+	for i, s := range gotStats {
+		if s.Hooks < 20*time.Millisecond {
+			t.Fatalf("block %d ApplyStats.Hooks = %s, want >= 20ms", i+1, s.Hooks)
+		}
+		if s.Persist >= 20*time.Millisecond {
+			t.Fatalf("block %d ApplyStats.Persist = %s double-counted hook sleep (%s)", i+1, s.Persist, s.Hooks)
+		}
+	}
 }

@@ -1948,14 +1948,14 @@ func (shadow *discardShadowBlock) preexecuteSenderChainsWithRetryState(cfg disca
 		workers.Add(1)
 		go func(workerState *state.StateDB) {
 			defer workers.Done()
-			// A block commonly contains dozens of independent one-transaction
-			// sender chains. Keep one version workspace per worker and clear it
-			// between jobs instead of allocating transaction-sized maps and slices
-			// for every chain. The workspace never escapes this goroutine, and
-			// Prepare removes every prior chain's versions before the next task.
-			versions := acquireVersionedAccessShadow(len(preCfg.transactions))
-			defer releaseVersionedAccessShadow(versions)
-			firstChain := true
+			// A block commonly contains hundreds of independent singleton sender
+			// chains. Keep a lightweight map-only version workspace lazily
+			// initialized only for multi-tx chains (len(chain) > 1); singleton
+			// chains have no predecessor in the chain so all reads are pre-block
+			// and require zero version-map work.
+			var versions versionedAccessShadow
+			versionsReady := false
+			versionsDirty := false
 			worker := discardShadowWorker{
 				state:     workerState,
 				dynProps:  workerState.DynamicProperties(),
@@ -1967,16 +1967,19 @@ func (shadow *discardShadowBlock) preexecuteSenderChainsWithRetryState(cfg disca
 				worker.db.resetForwarded()
 				stateSnapshot := worker.state.Snapshot()
 				dpSnapshot := worker.dynProps.Snapshot()
-				if firstChain {
-					firstChain = false
-				} else {
-					versions.Prepare(len(preCfg.transactions))
+				multiTxChain := len(chain) > 1
+				if multiTxChain && (!versionsReady || versionsDirty) {
+					versions.resetSenderChainVersionMaps(len(chain))
+					versionsReady = true
+					versionsDirty = false
 				}
-				for _, task := range chain {
+				for taskIdx, task := range chain {
 					result := worker.execute(task.txIndex, preCfg)
 					result.senderPredecessor = task.senderPredecessor
 					result.senderVersioned = task.senderVersioned
-					annotateSenderChainReadVersions(&result.reads, versions, task.txIndex)
+					if multiTxChain && taskIdx > 0 {
+						annotateSenderChainReadVersions(&result.reads, &versions, task.txIndex)
+					}
 					if ready(&result) {
 						if err := worker.advanceSenderChainWrites(result.writes, forwardRaw); err != nil {
 							result.err = err
@@ -1987,7 +1990,10 @@ func (shadow *discardShadowBlock) preexecuteSenderChainsWithRetryState(cfg disca
 					if !ready(&result) {
 						break
 					}
-					installSenderChainWrites(versions, result.writes, task.txIndex)
+					if multiTxChain && taskIdx+1 < len(chain) {
+						installSenderChainWrites(&versions, result.writes, task.txIndex)
+						versionsDirty = true
+					}
 				}
 				worker.state.RevertToSnapshot(stateSnapshot)
 				worker.dynProps.RevertToSnapshot(dpSnapshot)

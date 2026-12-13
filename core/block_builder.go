@@ -7,7 +7,6 @@ import (
 	"time"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
-	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	"github.com/tronprotocol/go-tron/core/forks"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -413,65 +412,10 @@ func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.A
 		}
 	}
 
-	// Pay block reward to witness (brokerage-aware once change_delegation is on)
-	// and drain the transaction-fee pool share. Writes go through buildBuf
-	// (throwaway) so they don't reach disk here.
-	payBlockReward(buildBuf, statedb, dynProps, witnessAddr, dynProps.WitnessPayPerBlock())
-	payStandbyWitness(buildBuf, statedb, dynProps)
-	payTransactionFeeReward(buildBuf, statedb, dynProps, witnessAddr)
-
-	// Run maintenance if at boundary (before commit so allowances are included).
-	// Match MaintenanceManager.applyBlock: block #1 advances next_maintenance_time
-	// without running ProcessProposals or doMaintenance.
-	if dynProps.NextMaintenanceTime() > 0 && timestamp >= dynProps.NextMaintenanceTime() {
-		if blockNum != 1 {
-			// nil cache: the producer builds a single block, not a replay of many
-			// boundaries, so the terminal-skip cache has nothing to amortise. Result
-			// is identical to the cached path (the cache only elides redundant reads).
-			if err := ProcessProposals(buildBuf, statedb, dynProps, bc.ActiveWitnesses(), dynProps.NextMaintenanceTime(), forks.NewForkControllerFromState(statedb, bc.effectiveGenesisHash() == params.NileGenesisHash), nil, bc.effectiveGenesisHash()); err != nil {
-				return nil, fmt.Errorf("process proposals: %w", err)
-			}
-			adapter := &chainHeaderAdapter{
-				statedb:          statedb,
-				dynProps:         dynProps,
-				genesisWitnesses: bc.genesisWitnesses,
-			}
-			allWitnesses := bc.gatherWitnessVotes(statedb)
-			dpos.TryRemoveThePowerOfTheGr(adapter, allWitnesses)
-			applyRewardVI(buildBuf, statedb, dynProps)
-			hasPendingVotes, err := applyPendingVotes(statedb)
-			if err != nil {
-				return nil, fmt.Errorf("apply pending votes: %w", err)
-			}
-			if hasPendingVotes {
-				allWitnesses = bc.gatherWitnessVotes(statedb)
-				sorted := dpos.SortWitnessesByVotesWithOptimization(allWitnesses, dynProps.ConsensusLogicOptimization())
-				if !dynProps.ChangeDelegation() {
-					dpos.DistributeLegacyStandby(adapter, sorted)
-				}
-			}
-			// Writes go through buildBuf (throwaway); applyBlock's maintenance
-			// path is the canonical writer.
-			applyRewardCycleSnapshot(buildBuf, statedb, dynProps)
-		}
-		nextMaint := dpos.CalcNextMaintenanceTime(timestamp, dynProps.NextMaintenanceTime(), dynProps.MaintenanceTimeInterval())
-		dynProps.SetNextMaintenanceTime(nextMaint)
-	}
-
-	// Stage rooted dynprops into the system account's KV before Commit, exactly
-	// as applyBlock does, so the built block's internal state root matches what
-	// the applier recomputes on the same block (producer/replay consistency).
-	if err := dynProps.FlushRooted(statedb); err != nil {
-		return nil, fmt.Errorf("flush rooted dynamic properties: %w", err)
-	}
-
-	// Commit state so the throwaway StateDB observes the same post-processing
-	// path as applyBlock. The full root is persisted only by InsertBlock;
-	// java-tron's block header carries the lightweight account-state root.
-	_, err = statedb.Commit()
-	if err != nil {
-		return nil, fmt.Errorf("commit state: %w", err)
-	}
+	// Post-transaction rewards, maintenance, FlushRooted, and statedb.Commit do
+	// not affect the block header (TxTrieRoot / AccountStateRoot / Version) and
+	// would be immediately discarded by defer buildBuf.Discard(); canonical
+	// InsertBlock runs them when applying the produced block.
 
 	// Construct the block
 	txTrieRoot, err := types.TransactionMerkleRoot(appliedTxProtos)

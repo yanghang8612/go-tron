@@ -1,8 +1,6 @@
 package core
 
 import (
-	"math/big"
-
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -137,7 +135,7 @@ func calculateGlobalResourceLimitV1(frozen, totalLimit, totalWeight int64, harde
 	if !harden {
 		return tcommon.JavaDoubleToInt64(float64(weight) * (float64(totalLimit) / float64(totalWeight)))
 	}
-	return bigMulDivInt64(weight, totalLimit, totalWeight)
+	return tcommon.MulDivInt64Exact(weight, totalLimit, totalWeight, "resource multiply/divide")
 }
 
 func calculateGlobalResourceLimitV2(frozen, totalLimit, totalWeight int64, harden bool) int64 {
@@ -145,24 +143,5 @@ func calculateGlobalResourceLimitV2(frozen, totalLimit, totalWeight int64, harde
 		weight := float64(frozen) / float64(trxPrecision)
 		return tcommon.JavaDoubleToInt64(weight * (float64(totalLimit) / float64(totalWeight)))
 	}
-	denominator := new(big.Int).Mul(big.NewInt(trxPrecision), big.NewInt(totalWeight))
-	return bigMulDivBigInt64(big.NewInt(frozen), big.NewInt(totalLimit), denominator)
-}
-
-func divideCeilBig(numerator, denominator *big.Int) int64 {
-	q, r := new(big.Int).QuoRem(numerator, denominator, new(big.Int))
-	if r.Sign() > 0 {
-		q.Add(q, big.NewInt(1))
-	}
-	return tcommon.BigInt64Exact(q, "resource divideCeil")
-}
-
-func bigMulDivInt64(a, b, c int64) int64 {
-	return bigMulDivBigInt64(big.NewInt(a), big.NewInt(b), big.NewInt(c))
-}
-
-func bigMulDivBigInt64(a, b, c *big.Int) int64 {
-	n := new(big.Int).Mul(a, b)
-	n.Quo(n, c)
-	return tcommon.BigInt64Exact(n, "resource multiply/divide")
+	return tcommon.MulDivMulInt64Exact(frozen, totalLimit, trxPrecision, totalWeight, "resource multiply/divide")
 }

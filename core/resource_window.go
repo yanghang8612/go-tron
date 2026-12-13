@@ -1,8 +1,6 @@
 package core
 
 import (
-	"math/big"
-
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/params"
 )
@@ -21,20 +19,23 @@ import (
 // Used by the bandwidth consume path (core/bandwidth.go) once supportUnfreezeDelay
 // is active. Golden values are pinned in resource_window_test.go against the same
 // java-CI oracles as the energy port.
-func computeResourceIncrease(rawWindow int64, optimized bool, lastUsage, usage, lastTime, now int64, harden, cancelAllV2 bool) (newUsage, newRawWindow int64, newOptimized bool) {
+// resourceWindowDecay holds the pre-decay recovery prefix shared between
+// recovery limit checks and subsequent usage increases in chargeStakedNet.
+type resourceWindowDecay struct {
+	oldWindowSize    int64
+	averageLastUsage int64
+	remainUsage      int64
+}
+
+func prepareResourceWindowDecay(rawWindow int64, optimized bool, lastUsage, lastTime, now int64, harden bool) resourceWindowDecay {
 	const precision = resourcePrecision
-	windowSize := int64(params.WindowSizeSlots) // global default window (slots)
 	oldWindowSize := resWindowSizeV1View(rawWindow, optimized)
 
-	var averageLastUsage, averageUsage int64
+	var averageLastUsage int64
 	if harden {
-		averageLastUsage = divideCeilBig(
-			new(big.Int).Mul(big.NewInt(lastUsage), big.NewInt(precision)), big.NewInt(oldWindowSize))
-		averageUsage = divideCeilBig(
-			new(big.Int).Mul(big.NewInt(usage), big.NewInt(precision)), big.NewInt(windowSize))
+		averageLastUsage = tcommon.MulDivCeilInt64Exact(lastUsage, precision, oldWindowSize, "resource divideCeil")
 	} else {
 		averageLastUsage = divideCeil(lastUsage*precision, oldWindowSize)
-		averageUsage = divideCeil(usage*precision, windowSize)
 	}
 
 	if lastTime != now {
@@ -47,8 +48,29 @@ func computeResourceIncrease(rawWindow int64, optimized bool, lastUsage, usage, 
 		}
 	}
 
-	newUsage = resGetUsage2(averageLastUsage, oldWindowSize, averageUsage, windowSize, harden)
 	remainUsage := resGetUsage1(averageLastUsage, oldWindowSize, harden)
+	return resourceWindowDecay{
+		oldWindowSize:    oldWindowSize,
+		averageLastUsage: averageLastUsage,
+		remainUsage:      remainUsage,
+	}
+}
+
+func finishResourceIncrease(rawWindow int64, optimized bool, decay resourceWindowDecay, usage, lastTime, now int64, harden, cancelAllV2 bool) (newUsage, newRawWindow int64, newOptimized bool) {
+	const precision = resourcePrecision
+	windowSize := int64(params.WindowSizeSlots) // global default window (slots)
+	oldWindowSize := decay.oldWindowSize
+	averageLastUsage := decay.averageLastUsage
+	remainUsage := decay.remainUsage
+
+	var averageUsage int64
+	if harden {
+		averageUsage = tcommon.MulDivCeilInt64Exact(usage, precision, windowSize, "resource divideCeil")
+	} else {
+		averageUsage = divideCeil(usage*precision, windowSize)
+	}
+
+	newUsage = resGetUsage2(averageLastUsage, oldWindowSize, averageUsage, windowSize, harden)
 
 	if cancelAllV2 {
 		if remainUsage == 0 {
@@ -58,12 +80,11 @@ func computeResourceIncrease(rawWindow int64, optimized bool, lastUsage, usage, 
 		remainWindowSize := oldWindowSizeV2 - (now-lastTime)*params.WindowSizePrecision
 		var nw int64
 		if harden {
-			bi := new(big.Int).Add(
-				new(big.Int).Mul(big.NewInt(remainUsage), big.NewInt(remainWindowSize)),
-				new(big.Int).Mul(new(big.Int).Mul(big.NewInt(usage), big.NewInt(windowSize)),
-					big.NewInt(params.WindowSizePrecision)),
+			nw = tcommon.MulAddMulDivCeilInt64Exact(
+				remainUsage, remainWindowSize,
+				usage, windowSize*params.WindowSizePrecision,
+				newUsage, "resource divideCeil",
 			)
-			nw = divideCeilBig(bi, big.NewInt(newUsage))
 		} else {
 			nw = divideCeil(
 				remainUsage*remainWindowSize+usage*windowSize*params.WindowSizePrecision, newUsage)
@@ -81,15 +102,20 @@ func computeResourceIncrease(rawWindow int64, optimized bool, lastUsage, usage, 
 	remainWindowSize := oldWindowSize - (now - lastTime)
 	var nw int64
 	if harden {
-		bi := new(big.Int).Add(
-			new(big.Int).Mul(big.NewInt(remainUsage), big.NewInt(remainWindowSize)),
-			new(big.Int).Mul(big.NewInt(usage), big.NewInt(windowSize)),
+		nw = tcommon.MulAddMulDivInt64Exact(
+			remainUsage, remainWindowSize,
+			usage, windowSize,
+			newUsage, "resource window size",
 		)
-		nw = tcommon.BigInt64Exact(new(big.Int).Quo(bi, big.NewInt(newUsage)), "resource window size")
 	} else {
 		nw = (remainUsage*remainWindowSize + usage*windowSize) / newUsage
 	}
 	return newUsage, nw, optimized
+}
+
+func computeResourceIncrease(rawWindow int64, optimized bool, lastUsage, usage, lastTime, now int64, harden, cancelAllV2 bool) (newUsage, newRawWindow int64, newOptimized bool) {
+	decay := prepareResourceWindowDecay(rawWindow, optimized, lastUsage, lastTime, now, harden)
+	return finishResourceIncrease(rawWindow, optimized, decay, usage, lastTime, now, harden, cancelAllV2)
 }
 
 // resWindowSizeV1View mirrors AccountCapsule.getWindowSize(rc) on a raw field.
@@ -120,9 +146,7 @@ func resWindowSizeV2View(raw int64, optimized bool) int64 {
 // resGetUsage1 mirrors java ResourceProcessor.getUsage(usage, windowSize).
 func resGetUsage1(usage, windowSize int64, harden bool) int64 {
 	if harden {
-		return tcommon.BigInt64Exact(new(big.Int).Quo(
-			new(big.Int).Mul(big.NewInt(usage), big.NewInt(windowSize)),
-			big.NewInt(resourcePrecision)), "resource usage")
+		return tcommon.MulDivInt64Exact(usage, windowSize, resourcePrecision, "resource usage")
 	}
 	return usage * windowSize / resourcePrecision
 }
@@ -130,11 +154,7 @@ func resGetUsage1(usage, windowSize int64, harden bool) int64 {
 // resGetUsage2 mirrors java getUsage(oldUsage, oldWindowSize, newUsage, newWindowSize).
 func resGetUsage2(oldUsage, oldWindowSize, newUsage, newWindowSize int64, harden bool) int64 {
 	if harden {
-		bi := new(big.Int).Add(
-			new(big.Int).Mul(big.NewInt(oldUsage), big.NewInt(oldWindowSize)),
-			new(big.Int).Mul(big.NewInt(newUsage), big.NewInt(newWindowSize)),
-		)
-		return tcommon.BigInt64Exact(new(big.Int).Quo(bi, big.NewInt(resourcePrecision)), "combined resource usage")
+		return tcommon.MulAddMulDivInt64Exact(oldUsage, oldWindowSize, newUsage, newWindowSize, resourcePrecision, "combined resource usage")
 	}
 	return (oldUsage*oldWindowSize + newUsage*newWindowSize) / resourcePrecision
 }

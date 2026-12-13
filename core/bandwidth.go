@@ -183,15 +183,13 @@ func chargeStakedNet(statedb *state.StateDB, dynProps *state.DynamicProperties, 
 	harden := dynProps.AllowHardenResourceCalculation()
 	cancelAllV2 := dynProps.SupportCancelAllUnfreezeV2()
 	rawWindow, optimized := statedb.GetNetWindow(addr)
-	// recovery(ac, BANDWIDTH, usage, lastTime, now) for the limit check — usage==0
-	// degenerates computeResourceIncrease to java's recovery (newUsage == remainUsage).
-	recovered, _, _ := computeResourceIncrease(rawWindow, optimized, netUsage, 0, lastTime, now, harden, cancelAllV2)
-	if recovered+cost > netLimit {
+	// Compute the pre-decay recovery prefix once for the limit check, then
+	// reuse it to apply cost while preserving independent rounding of both stages.
+	decay := prepareResourceWindowDecay(rawWindow, optimized, netUsage, lastTime, now, harden)
+	if decay.remainUsage+cost > netLimit {
 		return false
 	}
-	// single increase(ac, BANDWIDTH, usage, cost, lastTime, now): recompute from the
-	// original usage/time, add cost, renormalize + persist the window.
-	newUsage, newRaw, newOpt := computeResourceIncrease(rawWindow, optimized, netUsage, cost, lastTime, now, harden, cancelAllV2)
+	newUsage, newRaw, newOpt := finishResourceIncrease(rawWindow, optimized, decay, cost, lastTime, now, harden, cancelAllV2)
 	statedb.SetNetUsage(addr, newUsage)
 	statedb.SetNetWindow(addr, newRaw, newOpt)
 	statedb.SetLatestConsumeTime(addr, now)

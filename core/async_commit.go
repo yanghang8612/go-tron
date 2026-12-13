@@ -430,7 +430,7 @@ func (bc *BlockChain) runCommitJob(job *commitJob) {
 }
 
 func (bc *BlockChain) discardCommitJob(job *commitJob) {
-	bc.commitPending.done()
+	defer bc.commitPending.done()
 	job.txInfoBatchPool.release(job.txInfoBatch)
 	job.captured.Release()
 	if job.deferredHistory != nil && job.deferredHistory.release != nil {
@@ -609,6 +609,7 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 	}
 	job.deferredHooks += time.Since(phaseStarted)
 
+	phaseStarted = time.Now()
 	bc.archiveHead.Store(job.block)
 	job.deferredPersist += time.Since(phaseStarted)
 	bc.completeAsyncApplyTelemetry(job, true, true)
