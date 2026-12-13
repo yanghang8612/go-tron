@@ -2194,9 +2194,187 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 			}
 		}
 
-		// P3 R3-07: Repeated full-capacity live refusals stay strictly O(1) (0 map sweeps!)
-		// and out-of-order / non-monotonic timestamps + stale sequences still evict expired
-		// entries cleanly in at most 1 amortized sweep without re-scanning on subsequent refusals.
+		// P2-3 R3-07: Offer restoration MUST NOT race a newer accepted claim N+1 on peer B!
+		// Park old hedge B AFTER clearAdvRequestIfSeq(N) and BEFORE restoreAdvBlockOfferIfGen
+		// via testAfterHedgeClearBeforeOfferRestore; in that window B receives a new INV for X,
+		// consumes offer gen 2, registers seq N+1, and sends FETCH. When old hedge B resumes,
+		// N+1 MUST survive with zero restored obsolete offer — even after N+1 is later cleared!
+		{
+			var hP23 tcommon.Hash
+			binary.BigEndian.PutUint64(hP23[:8], 1)
+			hP23[31] = 0xe1
+			p23A, close23A := testPeer(t, "p23-primary-a:18888")
+			defer close23A()
+			p23B, close23B := testPeer(t, "p23-hedge-b:18888")
+			defer close23B()
+			ps23A := &peerState{peer: p23A, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+			ps23B := &peerState{peer: p23B, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+			h.mu.Lock()
+			h.peers[p23A.ID()] = ps23A
+			h.peers[p23B.ID()] = ps23B
+			h.mu.Unlock()
+			defer func() {
+				h.mu.Lock()
+				delete(h.peers, p23A.ID())
+				delete(h.peers, p23B.ID())
+				h.mu.Unlock()
+			}()
+
+			atP23ASend := make(chan struct{})
+			releaseP23ASend := make(chan struct{})
+			var p23AOnce sync.Once
+			var p23BSends atomic.Int32
+			p23SendHook := func(p *p2p.Peer, code byte, _ []byte) bool {
+				if p == p23A && code == p2p.MsgFetchInvData {
+					p23AOnce.Do(func() {
+						close(atP23ASend)
+						<-releaseP23ASend
+					})
+					return false
+				}
+				if p == p23B && code == p2p.MsgFetchInvData {
+					p23BSends.Add(1)
+					return true
+				}
+				return false
+			}
+			testPeerTrySendHook.Store(&p23SendHook)
+			defer func() {
+				select {
+				case <-releaseP23ASend:
+				default:
+					close(releaseP23ASend)
+				}
+			}()
+
+			invP23, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{hP23[:]}})
+			p23ADone := make(chan struct{})
+			go func() {
+				defer close(p23ADone)
+				h.handleInventory(p23A, ps23A, invP23)
+			}()
+			select {
+			case <-atP23ASend:
+			case <-time.After(2 * time.Second):
+				t.Fatal("P2-3: timed out waiting for primary A send")
+			}
+
+			h.fetchBlockMu.Lock()
+			fb23 := h.inFlightBlock
+			var p23HedgeAt time.Time
+			if fb23 != nil {
+				p23HedgeAt = fb23.lastAttempt.Add(h.fetchBlockTimeout + time.Millisecond)
+			}
+			h.fetchBlockMu.Unlock()
+			if fb23 == nil {
+				t.Fatal("P2-3: expected active inFlightBlock for primary A")
+			}
+			ps23B.recordAdvBlockOffer(hP23, 1, p23HedgeAt.Add(-time.Second))
+
+			atP23Reval := make(chan struct{})
+			releaseP23Reval := make(chan struct{})
+			var p23RevalOnce sync.Once
+			reval23Hook := func(got tcommon.Hash) {
+				if got == hP23 {
+					p23RevalOnce.Do(func() {
+						close(atP23Reval)
+						<-releaseP23Reval
+					})
+				}
+			}
+			atP23BeforeRestore := make(chan struct{})
+			releaseP23BeforeRestore := make(chan struct{})
+			var p23RestoreOnce sync.Once
+			restore23Hook := func(got tcommon.Hash) {
+				if got == hP23 {
+					p23RestoreOnce.Do(func() {
+						close(atP23BeforeRestore)
+						<-releaseP23BeforeRestore
+					})
+				}
+			}
+			h.testBeforeHedgeTrackRevalidate.Store(&reval23Hook)
+			h.testAfterHedgeClearBeforeOfferRestore.Store(&restore23Hook)
+			defer func() {
+				h.testBeforeHedgeTrackRevalidate.Store(nil)
+				h.testAfterHedgeClearBeforeOfferRestore.Store(nil)
+				for _, ch := range []chan struct{}{releaseP23Reval, releaseP23BeforeRestore} {
+					select {
+					case <-ch:
+					default:
+						close(ch)
+					}
+				}
+			}()
+
+			p23HedgeDone := make(chan struct{})
+			go func() {
+				defer close(p23HedgeDone)
+				_ = h.checkHedgedBlockFetch(p23HedgeAt)
+			}()
+			select {
+			case <-atP23Reval:
+			case <-time.After(2 * time.Second):
+				t.Fatal("P2-3: timed out waiting for testBeforeHedgeTrackRevalidate")
+			}
+			h.testBeforeHedgeTrackRevalidate.Store(nil)
+
+			// Roll back Primary A so old hedge B takes the mismatch branch, clears seq N,
+			// and parks right BEFORE restoreAdvBlockOfferIfGen!
+			close(releaseP23ASend)
+			<-p23ADone
+			close(releaseP23Reval)
+			select {
+			case <-atP23BeforeRestore:
+			case <-time.After(2 * time.Second):
+				t.Fatal("P2-3: timed out waiting for testAfterHedgeClearBeforeOfferRestore")
+			}
+			h.testAfterHedgeClearBeforeOfferRestore.Store(nil)
+
+			// In the window between clearAdvRequestIfSeq(N) and restoreAdvBlockOfferIfGen:
+			// B receives a fresh INV for hP23 -> consumes offer gen 2, registers seq N+1, sends FETCH!
+			h.handleInventory(p23B, ps23B, invP23)
+			if p23BSends.Load() != 1 {
+				t.Fatalf("P2-3: expected newer primary B request N+1 to send 1 fetch, got %d", p23BSends.Load())
+			}
+			ps23B.advReqMu.Lock()
+			entryNPlus1, hasNPlus1 := ps23B.advRequestedBlk[hP23]
+			ps23B.advReqMu.Unlock()
+			if !hasNPlus1 || entryNPlus1.seq == 0 {
+				t.Fatalf("P2-3: missing newer accepted request N+1 on peer B: has=%v entry=%+v", hasNPlus1, entryNPlus1)
+			}
+
+			// Resume old hedge B -> MUST NOT resurrect obsolete offer gen 1 alongside N+1!
+			close(releaseP23BeforeRestore)
+			select {
+			case <-p23HedgeDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("P2-3: timed out waiting for old hedge B exit")
+			}
+			ps23B.advReqMu.Lock()
+			afterEntry, stillHasNPlus1 := ps23B.advRequestedBlk[hP23]
+			ps23B.advReqMu.Unlock()
+			if !stillHasNPlus1 || afterEntry.seq != entryNPlus1.seq {
+				t.Fatalf("P2-3: newer accepted request N+1 mutated/lost: has=%v seq=%d want=%d",
+					stillHasNPlus1, afterEntry.seq, entryNPlus1.seq)
+			}
+			if ps23B.hasFreshAdvBlockOffer(hP23, p23HedgeAt, advReceiveTimeout) {
+				t.Fatal("P2-3: obsolete offer gen 1 was resurrected alongside live request N+1!")
+			}
+			// Even after N+1 is later cleared (e.g. response discarded during sync/future ts),
+			// obsolete offer gen 1 MUST still remain absent!
+			ps23B.clearAdvRequestIfSeq(corepb.Inventory_BLOCK, hP23, entryNPlus1.seq)
+			if ps23B.hasFreshAdvBlockOffer(hP23, p23HedgeAt, advReceiveTimeout) {
+				t.Fatal("P2-3: obsolete offer gen 1 became eligible after N+1 was cleared!")
+			}
+			h.completeNextBlockFetch(hP23)
+			h.clearAdvFetching(hP23)
+		}
+
+		// P3-1 & P3-2 R3-07: Repeated full-capacity live refusals stay strictly O(1),
+		// stale interior order entries survive and are safely skipped under disorder,
+		// and a single out-of-order timestamp recovers the O(1) FIFO fast path on sweep
+		// with amortized O(1) order compaction (no O(N^2) sweeps or copies).
 		{
 			pO1, closeO1 := testPeer(t, "advreq-o1-cap:18888")
 			defer closeO1()
@@ -2235,33 +2413,50 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 					trxSweeps, trxCount, hasFirstTrx)
 			}
 
-			// (b) Non-monotonic / out-of-order timestamps + stale order seq on BLOCK table (2,000 cap):
-			// Insert 1,999 newer live entries at t0+10s, then 1 older out-of-order entry hOld at t0
-			// (so FIFO head is live at t0+10s while hOld is older!). Also create a stale order seq
-			// for hStale (clear + re-insert newer) to prove stale seq never evicts a live entry.
+			// (b) P3-2: Combined out-of-order + REAL interior stale-sequence test on BLOCK table:
+			// Place live anchor BEFORE hStale v1 so clearing v1 retains the stale interior order
+			// entry, re-insert hStale v2 (newer), fill to capacity, insert out-of-order hOld at t0.
+			var hAnchor tcommon.Hash
+			hAnchor[31] = 0xd0
+			if _, ok := psO1.recordAdvRequestForType(corepb.Inventory_BLOCK, hAnchor, t0.Add(9*time.Second)); !ok {
+				t.Fatal("P3-2: failed to insert live BLOCK anchor")
+			}
 			var hStale tcommon.Hash
 			hStale[31] = 0xd1
 			staleSeq1, ok := psO1.recordAdvRequestForType(corepb.Inventory_BLOCK, hStale, t0.Add(10*time.Second))
 			if !ok {
-				t.Fatal("O(1) non-monotonic: failed to insert hStale v1")
+				t.Fatal("P3-2: failed to insert hStale v1")
 			}
 			psO1.clearAdvRequestIfSeq(corepb.Inventory_BLOCK, hStale, staleSeq1)
 			staleSeq2, ok := psO1.recordAdvRequestForType(corepb.Inventory_BLOCK, hStale, t0.Add(12*time.Second))
 			if !ok || staleSeq2 == staleSeq1 {
-				t.Fatalf("O(1) non-monotonic: failed to re-insert hStale v2: ok=%v seq=%d", ok, staleSeq2)
+				t.Fatalf("P3-2: failed to re-insert hStale v2: ok=%v seq=%d", ok, staleSeq2)
 			}
-			for i := 1; i < advRequestedBlockMaxSize-1; i++ {
+			// Explicitly assert the stale interior v1 order entry ACTUALLY remains behind hAnchor!
+			psO1.advReqMu.Lock()
+			foundStaleV1 := false
+			for _, oe := range psO1.advReqBlkOrder[psO1.advReqBlkHead:] {
+				if oe.hash == hStale && oe.seq == staleSeq1 {
+					foundStaleV1 = true
+					break
+				}
+			}
+			psO1.advReqMu.Unlock()
+			if !foundStaleV1 {
+				t.Fatal("P3-2: expected stale interior hStale v1 order entry to remain behind live anchor")
+			}
+			for i := 2; i < advRequestedBlockMaxSize-1; i++ {
 				var fh tcommon.Hash
 				binary.BigEndian.PutUint64(fh[:8], uint64(i))
 				fh[31] = 0xd2
-				if _, ok := psO1.recordAdvRequestForType(corepb.Inventory_BLOCK, fh, t0.Add(10*time.Second)); !ok {
-					t.Fatalf("O(1) non-monotonic: BLOCK fill %d failed", i)
+				if _, ok := psO1.recordAdvRequestForType(corepb.Inventory_BLOCK, fh, t0.Add(12*time.Second)); !ok {
+					t.Fatalf("P3-2: BLOCK fill %d failed", i)
 				}
 			}
 			var hOldOutOfOrder tcommon.Hash
 			hOldOutOfOrder[31] = 0xd3
 			if _, ok := psO1.recordAdvRequestForType(corepb.Inventory_BLOCK, hOldOutOfOrder, t0); !ok {
-				t.Fatal("O(1) non-monotonic: failed to insert out-of-order hOld")
+				t.Fatal("P3-2: failed to insert out-of-order hOld")
 			}
 			// At t0+14s (hOld still live): 500 refusals MUST do 0 sweeps!
 			for i := 0; i < 500; i++ {
@@ -2269,7 +2464,7 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 				binary.BigEndian.PutUint64(extra[:8], uint64(200_000+i))
 				extra[31] = 0xd4
 				if _, ok := psO1.recordAdvRequestForType(corepb.Inventory_BLOCK, extra, t0.Add(14*time.Second)); ok {
-					t.Fatalf("O(1) non-monotonic: unexpected acceptance before expiry at #%d", i)
+					t.Fatalf("P3-2: unexpected acceptance before expiry at #%d", i)
 				}
 			}
 			psO1.advReqMu.Lock()
@@ -2277,33 +2472,119 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 			blkOutOfOrder := psO1.advReqBlkMeta.outOfOrder
 			psO1.advReqMu.Unlock()
 			if blkSweepsBefore != 0 || !blkOutOfOrder {
-				t.Fatalf("R3-07 P3: expected 0 sweeps before expiry under outOfOrder=true: sweeps=%d outOfOrder=%v",
+				t.Fatalf("P3-2: expected 0 sweeps before expiry under outOfOrder=true: sweeps=%d outOfOrder=%v",
 					blkSweepsBefore, blkOutOfOrder)
 			}
-			// At t0+15s (hOld expired, FIFO head at t0+10s still live!): 1 sweep evicts hOld
-			// and accepts hNew, refreshing minSentAt=t0+10s so the next 500 refusals do 0 sweeps!
+			// At t0+15s (hOld expired, anchor at t0+9s still live!): 1 sweep evicts hOld,
+			// compacts stale interior v1, restores outOfOrder=false (exact min=t0+9s), and
+			// accepts hNew; next 500 refusals do 0 sweeps!
 			var hNewAccepted tcommon.Hash
 			hNewAccepted[31] = 0xd5
 			if _, ok := psO1.recordAdvRequestForType(corepb.Inventory_BLOCK, hNewAccepted, t0.Add(15*time.Second)); !ok {
-				t.Fatal("R3-07 P3: out-of-order expired entry hOld was NOT evicted at t0+15s")
+				t.Fatal("P3-2: out-of-order expired entry hOld was NOT evicted at t0+15s")
 			}
 			for i := 0; i < 500; i++ {
 				var extra tcommon.Hash
 				binary.BigEndian.PutUint64(extra[:8], uint64(300_000+i))
 				extra[31] = 0xd6
 				if _, ok := psO1.recordAdvRequestForType(corepb.Inventory_BLOCK, extra, t0.Add(15*time.Second)); ok {
-					t.Fatalf("O(1) non-monotonic: unexpected acceptance after refresh at #%d", i)
+					t.Fatalf("P3-2: unexpected acceptance after refresh at #%d", i)
 				}
+			}
+			// Advance to t0+25s (past hAnchor at t0+9s and stale v1 at t0+10s, while hStale v2 at
+			// t0+12s is STILL live: 13s < 15s!): FIFO prunes hAnchor in O(1) without extra sweep,
+			// accepts hAfterAnchor, preserves hStale v2 with exact seq & minSentAt==t0+12s!
+			var hAfterAnchor tcommon.Hash
+			hAfterAnchor[31] = 0xd7
+			if _, ok := psO1.recordAdvRequestForType(corepb.Inventory_BLOCK, hAfterAnchor, t0.Add(25*time.Second)); !ok {
+				t.Fatal("P3-2: expired hAnchor was not evicted at t0+25s")
+			}
+			// One more refusal at t0+25s refreshes minSentAt from FIFO head (t0+12s) in O(1).
+			var hRefuse25 tcommon.Hash
+			hRefuse25[31] = 0xd8
+			if _, ok := psO1.recordAdvRequestForType(corepb.Inventory_BLOCK, hRefuse25, t0.Add(25*time.Second)); ok {
+				t.Fatal("P3-2: unexpected acceptance at full capacity at t0+25s")
 			}
 			psO1.advReqMu.Lock()
 			blkSweepsAfter := psO1.advReqBlkMeta.sweeps
+			blkOutOfOrderAfter := psO1.advReqBlkMeta.outOfOrder
+			blkMinAfter := psO1.advReqBlkMeta.minSentAt
 			_, oldStillThere := psO1.advRequestedBlk[hOldOutOfOrder]
+			_, anchorStillThere := psO1.advRequestedBlk[hAnchor]
 			staleEntry, hasStaleLive := psO1.advRequestedBlk[hStale]
 			_, hasNewAcc := psO1.advRequestedBlk[hNewAccepted]
+			_, hasAfterAnchor := psO1.advRequestedBlk[hAfterAnchor]
 			psO1.advReqMu.Unlock()
-			if blkSweepsAfter != 1 || oldStillThere || !hasStaleLive || staleEntry.seq != staleSeq2 || !hasNewAcc {
-				t.Fatalf("R3-07 P3: post-expiry out-of-order state invalid: sweeps=%d oldStill=%v hasStale=%v staleSeq=%d/%d hasNew=%v",
-					blkSweepsAfter, oldStillThere, hasStaleLive, staleEntry.seq, staleSeq2, hasNewAcc)
+			if blkSweepsAfter != 1 || blkOutOfOrderAfter || !blkMinAfter.Equal(t0.Add(12*time.Second)) ||
+				oldStillThere || anchorStillThere || !hasStaleLive || staleEntry.seq != staleSeq2 || !hasNewAcc || !hasAfterAnchor {
+				t.Fatalf("P3-2: post-expiry state invalid: sweeps=%d outOfOrder=%v min=%v old=%v anchor=%v hasStale=%v seq=%d/%d new=%v afterAnchor=%v",
+					blkSweepsAfter, blkOutOfOrderAfter, blkMinAfter, oldStillThere, anchorStillThere, hasStaleLive, staleEntry.seq, staleSeq2, hasNewAcc, hasAfterAnchor)
+			}
+
+			// (c) P3-1: Post-disorder mixed head-clear / refill regression at full capacity N=2,000.
+			// After one transient out-of-order entry expires, clearing and refilling each successive
+			// head and attempting a refusal at the removed head's expiry MUST stay O(1) amortized:
+			// 1 total sweep (not 1,999!), 0 full order traversals, and O(1) order copies (not 1,999!).
+			pMixO1, closeMixO1 := testPeer(t, "advreq-post-disorder:18888")
+			defer closeMixO1()
+			psMixO1 := &peerState{peer: pMixO1, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+			tBase := time.Unix(1_700_100_000, 0)
+			origHeads := make([]tcommon.Hash, advRequestedBlockMaxSize-1)
+			for i := 0; i < advRequestedBlockMaxSize-1; i++ {
+				var fh tcommon.Hash
+				binary.BigEndian.PutUint64(fh[:8], uint64(i+1))
+				fh[31] = 0xe5
+				origHeads[i] = fh
+				if _, ok := psMixO1.recordAdvRequestForType(corepb.Inventory_BLOCK, fh, tBase.Add(time.Duration(i)*time.Millisecond)); !ok {
+					t.Fatalf("P3-1: fill %d failed", i)
+				}
+			}
+			var hInvert tcommon.Hash
+			hInvert[31] = 0xe6
+			if _, ok := psMixO1.recordAdvRequestForType(corepb.Inventory_BLOCK, hInvert, tBase.Add(-time.Second)); !ok {
+				t.Fatal("P3-1: insert hInvert failed")
+			}
+			// Expire hInvert at tBase+14s -> single due sweep evicts hInvert & clears outOfOrder!
+			var hReplaceInvert tcommon.Hash
+			hReplaceInvert[31] = 0xe7
+			if _, ok := psMixO1.recordAdvRequestForType(corepb.Inventory_BLOCK, hReplaceInvert, tBase.Add(14*time.Second)); !ok {
+				t.Fatal("P3-1: hInvert was not evicted at tBase+14s")
+			}
+			psMixO1.advReqMu.Lock()
+			outOfOrderAfterRecover := psMixO1.advReqBlkMeta.outOfOrder
+			sweepsAfterRecover := psMixO1.advReqBlkMeta.sweeps
+			psMixO1.advReqMu.Unlock()
+			if outOfOrderAfterRecover || sweepsAfterRecover != 1 {
+				t.Fatalf("P3-1: due sweep did not restore ordered fast path: outOfOrder=%v sweeps=%d",
+					outOfOrderAfterRecover, sweepsAfterRecover)
+			}
+			// Repeat N-1=1,999 mixed head-clear + refill + refusal cycles at each removed head's expiry!
+			for i, headHash := range origHeads {
+				psMixO1.clearAdvRequest(headHash)
+				var refill tcommon.Hash
+				binary.BigEndian.PutUint64(refill[:8], uint64(50_000+i))
+				refill[31] = 0xe8
+				headExpiry := tBase.Add(advReceiveTimeout + time.Duration(i)*time.Millisecond)
+				if _, ok := psMixO1.recordAdvRequestForType(corepb.Inventory_BLOCK, refill, headExpiry); !ok {
+					t.Fatalf("P3-1: refill %d failed", i)
+				}
+				var refuse tcommon.Hash
+				binary.BigEndian.PutUint64(refuse[:8], uint64(90_000+i))
+				refuse[31] = 0xe9
+				if _, ok := psMixO1.recordAdvRequestForType(corepb.Inventory_BLOCK, refuse, headExpiry); ok {
+					t.Fatalf("P3-1: unexpected acceptance at full live capacity on cycle %d", i)
+				}
+			}
+			psMixO1.advReqMu.Lock()
+			finalSweeps := psMixO1.advReqBlkMeta.sweeps
+			finalTraversals := psMixO1.advReqBlkMeta.orderTraversals
+			finalCopies := psMixO1.advReqBlkMeta.orderCopies
+			finalOutOfOrder := psMixO1.advReqBlkMeta.outOfOrder
+			finalLen := len(psMixO1.advRequestedBlk)
+			psMixO1.advReqMu.Unlock()
+			if finalSweeps != 1 || finalTraversals != 0 || finalCopies > 4 || finalOutOfOrder || finalLen != advRequestedBlockMaxSize {
+				t.Fatalf("P3-1: post-disorder head-clear/refill degraded to linear scans/copies: sweeps=%d traversals=%d copies=%d outOfOrder=%v len=%d",
+					finalSweeps, finalTraversals, finalCopies, finalOutOfOrder, finalLen)
 			}
 		}
 

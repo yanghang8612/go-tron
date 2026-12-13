@@ -4300,8 +4300,10 @@ drainLoop:
 		if hasDrainDeleteEpoch && currentDeleteEpoch != drainDeleteEpoch {
 			// A replacement session startup or full staged-body reset advanced
 			// pendingAsyncDeleteEpoch while this drain still held an earlier
-			// session's in-flight async state. Finish any open InsertSession
-			// and abandon obsolete local deletes before continuing in the new epoch.
+			// session's in-flight async state. Finish any open InsertSession,
+			// abandon obsolete local deletes, and exit this pass so defer
+			// releaseImportingBlocks() hands any committed overlap cleanly to
+			// the replacement session before a fresh drain pass runs.
 			ss.mu.Unlock()
 			pendingAsyncDeletes = nil
 			if sess != nil {
@@ -4312,10 +4314,10 @@ drainLoop:
 			}
 			drainDeleteEpoch = 0
 			hasDrainDeleteEpoch = false
-			if paused {
-				break drainLoop
+			if !paused && ss.IsSyncing() && !ss.stopping.Load() && !ss.pause.Paused() {
+				ss.requestDrainAgain()
 			}
-			continue drainLoop
+			break drainLoop
 		}
 		if !hasDrainDeleteEpoch || (sess == nil && len(pendingAsyncDeletes) == 0) {
 			drainDeleteEpoch = currentDeleteEpoch
@@ -5144,10 +5146,14 @@ func (ss *SyncService) commitDecodedBufferedBatchGen(batch *syncdl.BufferedBatch
 // reset/restart can restore staged rows while the previous off-lock batch is
 // executing. Remove only restored entries that exactly match an imported
 // canonical block; preserve failed imports and competing hashes for recovery.
+// When an active replacement session owns the matching durable row, enqueue it
+// into ss.pendingAsyncDeletes (memory-only, never deleting durable rows here)
+// and request another drain pass so the replacement session reconciles disk
+// ownership and StageSyncBodiesReady under its own epoch.
 // This visits at most the current drain's hashes, never the runahead buffer.
 func (ss *SyncService) releaseImportingBlocks() {
 	ss.mu.Lock()
-	defer ss.mu.Unlock()
+	var committedOverlaps []rawdb.SyncStagedBlockDelete
 	for hash, number := range ss.importingHash {
 		buffered, ok := ss.blockBuffer[number]
 		if !ok || buffered.Hash != hash || ss.chain == nil {
@@ -5169,9 +5175,29 @@ func (ss *SyncService) releaseImportingBlocks() {
 		ss.bufferedBytes -= int64(len(buffered.Raw))
 		ss.bufferWait.End(number, time.Now())
 		importRestoredDuplicatesCounter.Inc(1)
+		committedOverlaps = append(committedOverlaps, rawdb.SyncStagedBlockDelete{Number: number, Hash: hash})
 	}
 	ss.importingHash = nil
 	importOwnedBlocksGauge.Update(0)
+	reconcileNeeded := false
+	if len(committedOverlaps) > 0 && ss.syncing.Load() && !ss.stopping.Load() && !ss.pause.Paused() {
+		ownerGen := ss.sessionGen
+		ss.stageDiskMu.Lock()
+		for _, del := range committedOverlaps {
+			owner, hasOwner := ss.stagedDiskOwner[del.Number]
+			if hasOwner && owner.hash == del.Hash && owner.sessionGen == ownerGen {
+				if !owner.preserved || ss.isDeferredRecoveryPreserveLocked(ownerGen) {
+					ss.mergePendingAsyncDeletesLocked([]rawdb.SyncStagedBlockDelete{del})
+					reconcileNeeded = true
+				}
+			}
+		}
+		ss.stageDiskMu.Unlock()
+	}
+	ss.mu.Unlock()
+	if reconcileNeeded {
+		ss.requestDrainAgain()
+	}
 }
 
 type syncIdleDrainApplier struct {
@@ -6340,7 +6366,7 @@ func (a syncImportedBatchProgressApplier) WriteImportedSyncProgress(deletes []ra
 		res, _ := a.service.writeAsyncImportedSyncProgressForEpoch(deletes, rows, a.pendingAsyncDeletes, false, a.deleteEpoch, a.checkDeleteEpoch)
 		return res
 	}
-	return a.service.writeImportedSyncProgress(deletes, rows)
+	return a.service.writeImportedSyncProgressForEpoch(deletes, rows, a.deleteEpoch, a.checkDeleteEpoch)
 }
 
 // WriteImportedSyncProgressAndReady coalesces imported-body deletion and stage
@@ -6378,7 +6404,10 @@ func (a syncImportedBatchProgressApplier) WriteImportedSyncProgressAndReady(dele
 	a.service.stageDiskMu.Lock()
 	defer a.service.stageDiskMu.Unlock()
 	if a.checkDeleteEpoch && a.service.pendingAsyncDeleteEpoch != a.deleteEpoch {
-		return rawdb.SyncImportProgressWriteResult{}, syncdl.StagedBodyReadyProgressRefresh{}, false
+		// Return used=true on obsolete epoch so ApplyImportedBatchProgressPlan
+		// skips both the synchronous fallback writer and Ready refresh; the
+		// replacement session will reconcile any committed overlap under its epoch.
+		return rawdb.SyncImportProgressWriteResult{}, syncdl.StagedBodyReadyProgressRefresh{}, true
 	}
 	target := a.service.targetHeadNum.Load()
 	if a.service.preserveStagedOnStop.Load() || a.service.pause.Paused() || a.service.stopping.Load() {
@@ -6899,6 +6928,10 @@ func (ss *SyncService) clearPartialDeletedStagedDiskOwnersLocked(deletes []rawdb
 }
 
 func (ss *SyncService) writeImportedSyncProgress(deletes []rawdb.SyncStagedBlockDelete, rows []rawdb.StageProgress) rawdb.SyncImportProgressWriteResult {
+	return ss.writeImportedSyncProgressForEpoch(deletes, rows, 0, false)
+}
+
+func (ss *SyncService) writeImportedSyncProgressForEpoch(deletes []rawdb.SyncStagedBlockDelete, rows []rawdb.StageProgress, expectedEpoch uint64, checkEpoch bool) rawdb.SyncImportProgressWriteResult {
 	if (len(deletes) == 0 && len(rows) == 0) || ss == nil || ss.chain == nil {
 		return rawdb.SyncImportProgressWriteResult{}
 	}
@@ -6908,6 +6941,12 @@ func (ss *SyncService) writeImportedSyncProgress(deletes []rawdb.SyncStagedBlock
 	}
 	ss.stageDiskMu.Lock()
 	defer ss.stageDiskMu.Unlock()
+	if checkEpoch && ss.pendingAsyncDeleteEpoch != expectedEpoch {
+		// A replacement session startup or full staged-body reset reconciled
+		// disk; abandon this obsolete synchronous progress/delete write so the
+		// replacement session's staged rows and Ready marker remain intact.
+		return rawdb.SyncImportProgressWriteResult{}
+	}
 	if len(rows) == 0 && len(deletes) > 0 && ss.canonicalSyncDeletesCovered(deletes) {
 		delRes := rawdb.DeleteSyncStagedBlockBatch(db, deletes)
 		ss.clearPartialDeletedStagedDiskOwnersLocked(deletes, delRes.Deleted, delRes.Errors)
