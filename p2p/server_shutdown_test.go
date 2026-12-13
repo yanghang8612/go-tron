@@ -1,11 +1,19 @@
 package p2p
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/tronprotocol/go-tron/p2p/discover"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
 
 type shutdownBlockingHandler struct {
@@ -108,5 +116,381 @@ func TestServerStopRejectsFinishingHandshake(t *testing.T) {
 	defer h.mu.Unlock()
 	if len(h.connected) != 0 || srv.PeerCount() != 0 {
 		t.Fatal("handshake published a peer after stop")
+	}
+}
+
+type disconnectBlockingHandler struct {
+	testHandler
+	entered   chan struct{}
+	release   chan struct{}
+	enterOnce sync.Once
+	exited    atomic.Bool
+}
+
+func (h *disconnectBlockingHandler) OnPeerDisconnected(p *Peer) {
+	h.enterOnce.Do(func() { close(h.entered) })
+	<-h.release
+	h.exited.Store(true)
+	h.testHandler.OnPeerDisconnected(p)
+}
+
+// NET-04: Server.Stop() (both single and concurrent callers) must wait until
+// every admitted peer's OnPeerDisconnected callback has returned, even when
+// removePeer(p) already deleted p from s.peers before Stop() started.
+func TestServerStopWaitsForOnPeerDisconnectedAndConcurrentStop(t *testing.T) {
+	remote := NewServer(ServerConfig{ListenAddr: "127.0.0.1:0"}, &testHandler{})
+	if err := remote.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = remote.Stop() }()
+
+	h := &disconnectBlockingHandler{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(h.release) }) }
+	defer release()
+
+	client := NewServer(ServerConfig{ListenAddr: "127.0.0.1:0"}, h)
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.AddPeer(remote.ListenAddr()); err != nil {
+		t.Fatal(err)
+	}
+	if client.PeerCount() != 1 {
+		t.Fatalf("expected 1 peer, got %d", client.PeerCount())
+	}
+
+	// Trigger disconnect from the remote side so client's readLoop executes
+	// removePeer(p) BEFORE entering h.OnPeerDisconnected(p) and blocking there.
+	_ = remote.Stop()
+	awaitShutdownSignal(t, h.entered)
+
+	// Confirm p is already gone from client.peers while OnPeerDisconnected is still running.
+	if got := client.PeerCount(); got != 0 {
+		t.Fatalf("expected PeerCount=0 after removePeer, got %d", got)
+	}
+
+	// Launch two concurrent Server.Stop() callers — NEITHER may return early.
+	stop1 := make(chan struct{})
+	stop2 := make(chan struct{})
+	go func() { _ = client.Stop(); close(stop1) }()
+	go func() { _ = client.Stop(); close(stop2) }()
+
+	select {
+	case <-stop1:
+		t.Fatal("first Server.Stop() returned while OnPeerDisconnected was still running")
+	case <-stop2:
+		t.Fatal("concurrent Server.Stop() returned while OnPeerDisconnected was still running")
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	release()
+	awaitShutdownSignal(t, stop1)
+	awaitShutdownSignal(t, stop2)
+	if !h.exited.Load() {
+		t.Fatal("Server.Stop() returned before OnPeerDisconnected finished")
+	}
+}
+
+// NET-35: Repeated Server.Start() rejects without leaking listeners or racing
+// ListenAddr(), and Start() after Stop() returns ErrServerStopped.
+func TestServerStartLifecycleGuards(t *testing.T) {
+	srv := NewServer(ServerConfig{ListenAddr: "127.0.0.1:0"}, &testHandler{})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("first Start failed: %v", err)
+	}
+	firstAddr := srv.ListenAddr()
+	if firstAddr == "" {
+		t.Fatal("expected non-empty ListenAddr after Start")
+	}
+
+	// Second Start must fail and must not overwrite listener.
+	if err := srv.Start(); !errors.Is(err, ErrServerRunning) {
+		t.Fatalf("second Start = %v, want ErrServerRunning", err)
+	}
+	if got := srv.ListenAddr(); got != firstAddr {
+		t.Fatalf("ListenAddr changed after rejected Start: got %q want %q", got, firstAddr)
+	}
+
+	// Concurrent Start + ListenAddr stress under -race.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = srv.Start()
+			_ = srv.ListenAddr()
+		}()
+	}
+	wg.Wait()
+
+	if err := srv.Stop(); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	// Idempotent second Stop.
+	if err := srv.Stop(); err != nil {
+		t.Fatalf("second Stop failed: %v", err)
+	}
+	// Post-stop Start must be rejected cleanly.
+	if err := srv.Start(); !errors.Is(err, ErrServerStopped) {
+		t.Fatalf("Start after Stop = %v, want ErrServerStopped", err)
+	}
+}
+
+// NET-05: Firing >64 real UDP MsgPong replies whose TCP targets tarpit handshakes
+// must NOT saturate UDP discovery packetSem workers or stall UDP Ping/Pong
+// processing, and Server.Stop() must return promptly (< 1s).
+func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
+	const tarpitCount = 72 // strictly > discover maxPacketWorkers (64)
+
+	type tarpitNode struct {
+		tcpLn   net.Listener
+		udpConn *net.UDPConn
+		addr    string
+		nodeID  []byte
+	}
+	var acceptedMu sync.Mutex
+	var acceptedConns []net.Conn
+	nodes := make([]*tarpitNode, 0, tarpitCount)
+	defer func() {
+		for _, n := range nodes {
+			_ = n.tcpLn.Close()
+			_ = n.udpConn.Close()
+		}
+		acceptedMu.Lock()
+		for _, c := range acceptedConns {
+			_ = c.Close()
+		}
+		acceptedMu.Unlock()
+	}()
+
+	for len(nodes) < tarpitCount {
+		tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := tcpLn.Addr().(*net.TCPAddr).Port
+		udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+		if err != nil {
+			_ = tcpLn.Close()
+			continue
+		}
+		idx := len(nodes) + 1
+		id := bytes.Repeat([]byte{byte(idx)}, discover.NodeIDLen)
+		id[0] = byte(idx >> 8)
+		id[1] = byte(idx)
+		tn := &tarpitNode{
+			tcpLn:   tcpLn,
+			udpConn: udpConn,
+			addr:    fmt.Sprintf("127.0.0.1:%d", port),
+			nodeID:  id,
+		}
+		nodes = append(nodes, tn)
+		// Accept TCP connections and intentionally hold them open (tarpitting the 10s handshake).
+		go func(ln net.Listener) {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				acceptedMu.Lock()
+				acceptedConns = append(acceptedConns, c)
+				acceptedMu.Unlock()
+			}
+		}(tcpLn)
+	}
+
+	discID := bytes.Repeat([]byte{0xEE}, discover.NodeIDLen)
+	discSvc, err := discover.NewServiceWithIPv6("127.0.0.1:0", discID, 11111, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var discoveredCount atomic.Int32
+	srv := NewServer(ServerConfig{
+		ListenAddr:           "127.0.0.1:0",
+		MaxPeers:             100,
+		NetworkID:            11111,
+		Discovery:            discSvc,
+		DialTimeout:          5 * time.Second,
+		DialThrottleInterval: -1,
+	}, &testHandler{})
+	discSvc.SetOnNewPeer(func(addr string) {
+		discoveredCount.Add(1)
+		srv.AddDiscoveredPeer(addr)
+	})
+
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	svcUDP := discSvc.LocalAddr().(*net.UDPAddr)
+	// Start UDP responders for all 72 tarpit nodes so each replies MsgPong upon MsgPing.
+	var udpWG sync.WaitGroup
+	for _, tn := range nodes {
+		udpWG.Add(1)
+		go func(n *tarpitNode) {
+			defer udpWG.Done()
+			buf := make([]byte, 4096)
+			_ = n.udpConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			rn, from, err := n.udpConn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			msgType, _, err := discover.DecodeMessage(buf[:rn])
+			if err != nil || msgType != discover.MsgPing {
+				return
+			}
+			pongPkt, err := discover.EncodeMessage(discover.MsgPong, &corepb.PongMessage{
+				From: &corepb.Endpoint{
+					NodeId:  n.nodeID,
+					Address: []byte("127.0.0.1"),
+					Port:    int32(n.udpConn.LocalAddr().(*net.UDPAddr).Port),
+				},
+				Echo:      11111,
+				Timestamp: time.Now().UnixMilli(),
+			})
+			if err == nil {
+				_, _ = n.udpConn.WriteToUDP(pongPkt, from)
+			}
+		}(tn)
+	}
+
+	addrs := make([]string, len(nodes))
+	for i, n := range nodes {
+		addrs[i] = n.addr
+	}
+	discSvc.AddBootstrap(addrs)
+	udpWG.Wait()
+
+	// Wait until all 72 MsgPong handlers have invoked onNewPeer -> AddDiscoveredPeer.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && discoveredCount.Load() < tarpitCount {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := discoveredCount.Load(); got < tarpitCount {
+		t.Fatalf("discoveredCount = %d, want %d (packetSem workers blocked!)", got, tarpitCount)
+	}
+
+	// While tarpitted TCP handshakes are in flight, UDP Ping/Pong on discSvc must
+	// remain immediately responsive.
+	probeUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probeUDP.Close()
+	probePort := probeUDP.LocalAddr().(*net.UDPAddr).Port
+	pingPkt, err := discover.EncodeMessage(discover.MsgPing, &corepb.PingMessage{
+		From: &corepb.Endpoint{
+			NodeId:  bytes.Repeat([]byte{0xDD}, discover.NodeIDLen),
+			Address: []byte("127.0.0.1"),
+			Port:    int32(probePort),
+		},
+		To: &corepb.Endpoint{
+			Address: []byte("127.0.0.1"),
+			Port:    int32(svcUDP.Port),
+		},
+		Version:   11111,
+		Timestamp: time.Now().UnixMilli(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := probeUDP.WriteToUDP(pingPkt, svcUDP); err != nil {
+		t.Fatalf("probe WriteToUDP: %v", err)
+	}
+	buf := make([]byte, 4096)
+	_ = probeUDP.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	n, _, err := probeUDP.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("UDP discovery unresponsive while >64 tarpitted TCP dials in flight: %v", err)
+	}
+	msgType, _, err := discover.DecodeMessage(buf[:n])
+	if err != nil || (msgType != discover.MsgPong && msgType != discover.MsgPing) {
+		t.Fatalf("unexpected UDP reply: type=%#x err=%v", msgType, err)
+	}
+
+	// Server.Stop() must cancel all in-flight dials and stalled handshakes promptly (< 1s).
+	stopStart := time.Now()
+	if err := srv.Stop(); err != nil {
+		t.Fatalf("Server.Stop failed: %v", err)
+	}
+	if elapsed := time.Since(stopStart); elapsed > time.Second {
+		t.Fatalf("Server.Stop took %v with >64 tarpitted discovery dials, want < 1s", elapsed)
+	}
+}
+
+// NET-38: Outbound seed, active, cached-peer, and maintainPeers dials are tracked
+// and cancelled promptly by Server.Stop() with zero lingering dial workers.
+func TestServerStopCancelsSeedCachedAndMaintainDials(t *testing.T) {
+	// Write unreachable/tarpitted cached peers to a temp file.
+	cachePath := filepath.Join(t.TempDir(), "peers.cache")
+	cachedContent := "192.0.2.10:18888\n192.0.2.11:18888\n192.0.2.12:18888\n"
+	if err := os.WriteFile(cachePath, []byte(cachedContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also create a local TCP listener that accepts and hangs handshake.
+	hangLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hangMu sync.Mutex
+	var hangConns []net.Conn
+	defer func() {
+		_ = hangLn.Close()
+		hangMu.Lock()
+		for _, c := range hangConns {
+			_ = c.Close()
+		}
+		hangMu.Unlock()
+	}()
+	go func() {
+		for {
+			c, err := hangLn.Accept()
+			if err != nil {
+				return
+			}
+			hangMu.Lock()
+			hangConns = append(hangConns, c)
+			hangMu.Unlock()
+		}
+	}()
+
+	srv := NewServer(ServerConfig{
+		ListenAddr:           "127.0.0.1:0",
+		MaxPeers:             30,
+		NetworkID:            11111,
+		SeedNodes:            []string{hangLn.Addr().String(), "192.0.2.20:18888"},
+		ActiveNodes:          []string{"192.0.2.21:18888"},
+		BootstrapNodes:       []string{"192.0.2.22:18888", "192.0.2.23:18888"},
+		PeerCachePath:        cachePath,
+		DialTimeout:          5 * time.Second,
+		DialThrottleInterval: -1,
+	}, &testHandler{})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Trigger maintainPeers as well so all 4 outbound dial sources are in flight.
+	srv.maintainPeers()
+	time.Sleep(50 * time.Millisecond)
+
+	stopStart := time.Now()
+	if err := srv.Stop(); err != nil {
+		t.Fatalf("Server.Stop failed: %v", err)
+	}
+	if elapsed := time.Since(stopStart); elapsed > time.Second {
+		t.Fatalf("Server.Stop took %v with stalled seed/cache/maintain dials, want < 1s", elapsed)
+	}
+
+	srv.dialMu.Lock()
+	remainingWorkers := srv.dialWorkers
+	remainingQueue := len(srv.dialQueue)
+	srv.dialMu.Unlock()
+	if remainingWorkers != 0 || remainingQueue != 0 {
+		t.Fatalf("lingering dial state after Stop: workers=%d queue=%d", remainingWorkers, remainingQueue)
 	}
 }

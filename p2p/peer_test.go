@@ -551,3 +551,346 @@ func TestPeerUpdateLatencySlidingWindowAndClearReadTimeout(t *testing.T) {
 		t.Fatalf("expected peer to stay open after SetReadTimeout(0), cause=%q", p.DisconnectCause())
 	}
 }
+
+// NET-14: TrySend reports acceptance/drop accurately on healthy, saturated,
+// budget-exceeded, and closed peers.
+func TestPeerTrySendReturnValues(t *testing.T) {
+	var nilPeer *Peer
+	if nilPeer.TrySend(MsgPing, nil) {
+		t.Fatal("nil Peer.TrySend must return false")
+	}
+
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	p := NewPeer(c1, "pipe:trysend", false, &testHandler{})
+	p.writeCh = make(chan msgFrame, 2) // small channel to test saturation deterministically
+	// Do not start writeLoop so frames stay queued in p.writeCh.
+	if !p.TrySend(MsgInventory, []byte{1, 2, 3}) {
+		t.Fatal("first TrySend should succeed")
+	}
+	if !p.TrySend(MsgInventory, []byte{4, 5, 6}) {
+		t.Fatal("second TrySend should succeed")
+	}
+	if p.TrySend(MsgInventory, []byte{7, 8, 9}) {
+		t.Fatal("third TrySend on saturated queue must return false")
+	}
+	// Priority control lane uses ctrlWriteCh independently and should still accept.
+	if !p.TrySend(MsgPing, nil) {
+		t.Fatal("priority control TrySend should succeed even when data queue is full")
+	}
+	// Budget-exceeded rejection must return false.
+	p.budget = newWriteBudget(10, 0)
+	if p.TrySend(MsgPbftMsg, make([]byte, 32)) {
+		t.Fatal("TrySend exceeding writeBudget must return false")
+	}
+	// Closed peer must return false.
+	p.Close()
+	if p.TrySend(MsgPing, nil) {
+		t.Fatal("closed Peer.TrySend must return false")
+	}
+}
+
+// stallingWriteConn blocks Write until the configured write deadline expires
+// (or Close is called), allowing deterministic testing of GoodbyeAndClose's
+// 250ms deadline vs writeLoop's 10s defaultWriteTimeout.
+type stallingWriteConn struct {
+	net.Conn
+	mu            sync.Mutex
+	writeEntered  chan struct{}
+	enterOnce     sync.Once
+	deadline      time.Time
+	deadlineCh    chan struct{}
+	closed        chan struct{}
+	closeOnce     sync.Once
+}
+
+func newStallingWriteConn(inner net.Conn) *stallingWriteConn {
+	return &stallingWriteConn{
+		Conn:         inner,
+		writeEntered: make(chan struct{}),
+		deadlineCh:   make(chan struct{}, 8),
+		closed:       make(chan struct{}),
+	}
+}
+
+func (s *stallingWriteConn) SetWriteDeadline(t time.Time) error {
+	s.mu.Lock()
+	s.deadline = t
+	s.mu.Unlock()
+	select {
+	case s.deadlineCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (s *stallingWriteConn) Write(b []byte) (int, error) {
+	s.enterOnce.Do(func() { close(s.writeEntered) })
+	for {
+		s.mu.Lock()
+		dl := s.deadline
+		s.mu.Unlock()
+		if !dl.IsZero() {
+			wait := time.Until(dl)
+			if wait <= 0 {
+				return 0, errors.New("i/o timeout")
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+				return 0, errors.New("i/o timeout")
+			case <-s.deadlineCh:
+				timer.Stop()
+			case <-s.closed:
+				timer.Stop()
+				return 0, net.ErrClosed
+			}
+		} else {
+			select {
+			case <-s.deadlineCh:
+			case <-s.closed:
+				return 0, net.ErrClosed
+			}
+		}
+	}
+}
+
+func (s *stallingWriteConn) Close() error {
+	s.closeOnce.Do(func() { close(s.closed) })
+	return s.Conn.Close()
+}
+
+// NET-37: GoodbyeAndClose against a stalled writeLoop socket must return within
+// ~250ms (never stretched to defaultWriteTimeout 10s), and nil-conn peers must
+// not panic in readLoop/writeLoop/GoodbyeAndClose.
+func TestPeerGoodbyeAndCloseStalledSocketAndNilConnGuards(t *testing.T) {
+	// 1. Stalled writeLoop socket: GoodbyeAndClose must complete well under 1s (~250ms).
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	stall := newStallingWriteConn(c1)
+	p := NewPeer(stall, "stall:1", false, &testHandler{})
+	p.Start()
+
+	p.Send(MsgBlock, []byte("stalled-payload"))
+	select {
+	case <-stall.writeEntered:
+	case <-time.After(time.Second):
+		t.Fatal("writeLoop never entered Write")
+	}
+
+	start := time.Now()
+	p.GoodbyeAndClose(p2ppb.DisconnectReason_PEER_QUITING)
+	elapsed := time.Since(start)
+	p.Stop()
+
+	if elapsed > 800*time.Millisecond {
+		t.Fatalf("GoodbyeAndClose took %v on stalled socket; deadline was overwritten past 250ms", elapsed)
+	}
+
+	// 2. Nil-conn Peer must not panic in Start/Stop or GoodbyeAndClose.
+	h := &testHandler{}
+	nilConnPeer := NewPeer(nil, "nilconn:1", false, h)
+	nilConnPeer.Start()
+	nilConnPeer.Stop()
+	nilConnPeer.GoodbyeAndClose(p2ppb.DisconnectReason_PEER_QUITING)
+}
+
+// NET-33: PreparedMsg fanout across compressed and uncompressed peers,
+// preserving independent per-peer queues/budgets, wire byte parity, and
+// single-execution wrapping under -race.
+func TestPeerPreparedMsgFanoutAndIndependence(t *testing.T) {
+	payload := bytes.Repeat([]byte("tron-block-payload-"), 4096) // ~76 KiB compressible
+	pm := NewPreparedMsg(MsgBlock, payload)
+	if pm.Code() != MsgBlock || !bytes.Equal(pm.Payload(), payload) {
+		t.Fatal("PreparedMsg accessors mismatch")
+	}
+
+	// Nil safety.
+	var nilPeer *Peer
+	if nilPeer.TrySendPrepared(pm) {
+		t.Fatal("nil Peer.TrySendPrepared must return false")
+	}
+
+	// Fan out concurrently to 4 compressed peers and 2 uncompressed peers.
+	const numComp = 4
+	const numPlain = 2
+	total := numComp + numPlain
+	senders := make([]*Peer, total)
+	receivers := make([]*Peer, total)
+	handlers := make([]*testHandler, total)
+
+	for i := 0; i < total; i++ {
+		c1, c2 := net.Pipe()
+		h := &testHandler{}
+		s := NewPeer(c1, "tx", false, &testHandler{})
+		r := NewPeer(c2, "rx", true, h)
+		comp := i < numComp
+		s.SetCompress(comp)
+		r.SetCompress(comp)
+		s.Start()
+		r.Start()
+		senders[i] = s
+		receivers[i] = r
+		handlers[i] = h
+	}
+	defer func() {
+		for i := 0; i < total; i++ {
+			senders[i].Stop()
+			receivers[i].Stop()
+		}
+	}()
+
+	// Verify Saturated peer fails independently without blocking healthy peers.
+	satC1, satC2 := net.Pipe()
+	defer satC2.Close()
+	satPeer := NewPeer(satC1, "sat", false, &testHandler{})
+	satPeer.writeCh = make(chan msgFrame, 1)
+	if !satPeer.TrySendPrepared(pm) {
+		t.Fatal("first TrySendPrepared on satPeer should succeed")
+	}
+	if satPeer.TrySendPrepared(pm) {
+		t.Fatal("second TrySendPrepared on saturated satPeer must return false")
+	}
+	satPeer.Close()
+
+	// Send PreparedMsg concurrently to all healthy peers.
+	var wg sync.WaitGroup
+	for i := 0; i < total; i++ {
+		wg.Add(1)
+		go func(p *Peer) {
+			defer wg.Done()
+			if !p.TrySendPrepared(pm) {
+				t.Errorf("TrySendPrepared failed on healthy peer %s", p.ID())
+			}
+		}(senders[i])
+	}
+	wg.Wait()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for i := 0; i < total; i++ {
+		for time.Now().Before(deadline) {
+			handlers[i].mu.Lock()
+			n := len(handlers[i].messages)
+			handlers[i].mu.Unlock()
+			if n >= 1 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		handlers[i].mu.Lock()
+		if len(handlers[i].messages) != 1 ||
+			handlers[i].messages[0].code != MsgBlock ||
+			!bytes.Equal(handlers[i].messages[0].payload, payload) {
+			t.Fatalf("peer %d received unexpected message: count=%d", i, len(handlers[i].messages))
+		}
+		handlers[i].mu.Unlock()
+	}
+
+	// Verify PreparedMsg cached wire bytes match WrapPostHandshake + varint32 byte-for-byte.
+	wire, err := pm.compressedWire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBody, err := WrapPostHandshake(MsgBlock, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantFramed bytes.Buffer
+	if err := WriteFrameBody(&wantFramed, wantBody); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(wire, wantFramed.Bytes()) {
+		t.Fatal("PreparedMsg.compressedWire bytes differ from WriteFrameBody(WrapPostHandshake)")
+	}
+}
+
+type countingReadConn struct {
+	net.Conn
+	reads sync.Mutex
+	count int
+}
+
+func (c *countingReadConn) Read(p []byte) (int, error) {
+	c.reads.Lock()
+	c.count++
+	c.reads.Unlock()
+	return c.Conn.Read(p)
+}
+
+// NET-33: Verify Peer.readLoop buffers reads via bufio.Reader (avoiding 1-byte
+// varint Read syscalls) and handles alternating small/large frames cleanly.
+func TestPeerBufferedReadLoopFewerReadsAndAlternatingFrames(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+
+	cr := &countingReadConn{Conn: c1}
+	h := &testHandler{}
+	p := NewPeer(cr, "buf:1", true, h)
+	p.Start()
+	defer p.Stop()
+
+	// Write 10 small frames coalesced into a single wire chunk so bufio.Reader
+	// reads all 10 frames (including their varint headers) in minimal Read calls.
+	var batch bytes.Buffer
+	for i := 0; i < 10; i++ {
+		body, err := WrapPostHandshake(MsgInventory, []byte{byte(i), 1, 2, 3, 4})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteFrameBody(&batch, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := c2.Write(batch.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also send one large >256 KiB incompressible frame followed by another small frame
+	// to verify alternating small/large frames decode cleanly with owned payloads.
+	largePayload := makePseudoRandomPayload(300 << 10)
+	largeBody, err := WrapPostHandshake(MsgBlock, largePayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFrameBody(c2, largeBody); err != nil {
+		t.Fatal(err)
+	}
+	tailPayload := []byte("after-large-frame")
+	tailBody, err := WrapPostHandshake(MsgInventory, tailPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFrameBody(c2, tailBody); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		n := len(h.messages)
+		h.mu.Unlock()
+		if n >= 12 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.messages) != 12 {
+		t.Fatalf("received %d messages, want 12", len(h.messages))
+	}
+	if !bytes.Equal(h.messages[10].payload, largePayload) {
+		t.Fatal("large frame payload mismatch")
+	}
+	if !bytes.Equal(h.messages[11].payload, tailPayload) {
+		t.Fatal("tail small frame payload mismatch")
+	}
+	// Without bufio.Reader, 12 frames would require at least 26+ Read calls
+	// (varint bytes + bodies). With bufio.Reader, the 10-frame batch reads in 1 call.
+	cr.reads.Lock()
+	readCalls := cr.count
+	cr.reads.Unlock()
+	if readCalls >= 12 {
+		t.Fatalf("expected buffered readLoop to use far fewer Read calls than 12 frames, got %d", readCalls)
+	}
+}
