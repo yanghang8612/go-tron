@@ -263,6 +263,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			return result, fmt.Errorf("ancient V2: direct append at %d requires a fully reclaimed V1 suffix", start)
 		}
 	} else if !options.KeepV1 && f.tail.Load() < start {
+		if err := f.syncLivePublishedV2Dirs(options.Tables); err != nil {
+			return result, fmt.Errorf("ancient V2 sync before V1 tail reclaim: %w", err)
+		}
 		if _, err := f.truncateTailLocked(start); err != nil {
 			return result, fmt.Errorf("ancient V2 reconcile V1 tail: %w", err)
 		}
@@ -625,7 +628,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 		} else if direct {
 			f.head.Store(end)
 		}
-		if !direct && !options.KeepV1 {
+		if options.Online && !direct && !options.KeepV1 {
 			if _, err := f.truncateTailLocked(end); err != nil {
 				return result, fmt.Errorf("reclaim V1 through %d: %w", end, err)
 			}
@@ -738,6 +741,14 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 		if oldStore != nil {
 			_ = oldStore.Close()
 		}
+		if !direct && !options.KeepV1 && f.tail.Load() < result.End {
+			if _, err := f.truncateTailLocked(result.End); err != nil {
+				return result, fmt.Errorf("reclaim V1 through %d: %w", result.End, err)
+			}
+			if _, err := f.PruneTailFiles(); err != nil {
+				return result, fmt.Errorf("reclaim V1 files through %d: %w", result.End, err)
+			}
+		}
 	}
 	result.PhysicalBytesAfter = f.selectedPhysicalBytes(options.Tables, writeLocked)
 	result.Elapsed = time.Since(started)
@@ -758,6 +769,9 @@ func buildOrRecoverTransactionIndexRun(ctx context.Context, path string, start, 
 		}
 		if err := run.VerifyContext(ctx); err != nil {
 			return TransactionIndexBuildResult{}, false, err
+		}
+		if err := v2ReconcileSyncDir(filepath.Dir(path)); err != nil {
+			return TransactionIndexBuildResult{}, false, fmt.Errorf("sync recovered transaction index runs directory: %w", err)
 		}
 		return TransactionIndexBuildResult{Path: path, Rows: run.Rows(), StartBlock: start, EndBlock: end, PrefixBits: run.PrefixBits(), FileBytes: run.Size()}, true, nil
 	} else if !os.IsNotExist(err) {
@@ -804,42 +818,83 @@ func readSourceForKind(options V2MigrationOptions, f *Freezer, direct bool) func
 	}
 }
 
-func syncPublishedTransactionIndexDirs(ancientDir string, index *TransactionIndexStore) error {
+type publishedSyncDirEntry struct {
+	path          string
+	label         string
+	allowNotExist bool
+}
+
+func collectPublishedTransactionIndexSyncDirs(ancientDir string, index *TransactionIndexStore) []publishedSyncDirEntry {
 	if index == nil || index.Coverage() == 0 {
 		return nil
 	}
 	txBase := filepath.Join(ancientDir, transactionIndexDirectoryName)
+	var entries []publishedSyncDirEntry
 	if len(index.runs) > 0 {
-		if err := v2ReconcileSyncDir(filepath.Join(txBase, transactionIndexRunsDirectory)); err != nil {
-			return fmt.Errorf("sync transaction index runs directory: %w", err)
-		}
+		entries = append(entries, publishedSyncDirEntry{
+			path:  filepath.Join(txBase, transactionIndexRunsDirectory),
+			label: "transaction index runs directory",
+		})
 	}
-	if err := v2ReconcileSyncDir(txBase); err != nil {
-		return fmt.Errorf("sync transaction index directory: %w", err)
-	}
-	return nil
+	entries = append(entries, publishedSyncDirEntry{
+		path:  txBase,
+		label: "transaction index directory",
+	})
+	return entries
 }
 
-func syncPublishedV2Dirs(ancientDir string, tables []string, store *v2Store, index *TransactionIndexStore) error {
+func collectPublishedV2SyncDirs(ancientDir string, tables []string, store *v2Store, index *TransactionIndexStore) []publishedSyncDirEntry {
 	base := filepath.Join(ancientDir, "v2")
+	entries := make([]publishedSyncDirEntry, 0, len(tables)+4)
 	for _, kind := range tables {
 		if store == nil || len(store.segments[kind]) == 0 {
 			continue
 		}
-		if err := v2ReconcileSyncDir(filepath.Join(base, kind)); err != nil {
-			return fmt.Errorf("sync ancient V2 %s directory: %w", kind, err)
+		entries = append(entries, publishedSyncDirEntry{
+			path:  filepath.Join(base, kind),
+			label: fmt.Sprintf("ancient V2 %s directory", kind),
+		})
+	}
+	entries = append(entries,
+		publishedSyncDirEntry{
+			path:          filepath.Join(base, "manifests"),
+			label:         "ancient V2 manifests directory",
+			allowNotExist: store != nil && store.tail == store.coverage,
+		},
+		publishedSyncDirEntry{
+			path:  base,
+			label: "ancient V2 directory",
+		},
+	)
+	entries = append(entries, collectPublishedTransactionIndexSyncDirs(ancientDir, index)...)
+	return entries
+}
+
+func syncPublishedDirEntries(entries []publishedSyncDirEntry) error {
+	for _, entry := range entries {
+		if err := v2ReconcileSyncDir(entry.path); err != nil {
+			if entry.allowNotExist && errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("sync %s: %w", entry.label, err)
 		}
 	}
-	manifestDir := filepath.Join(base, "manifests")
-	if err := v2ReconcileSyncDir(manifestDir); err != nil {
-		if !(errors.Is(err, os.ErrNotExist) && store != nil && store.tail == store.coverage) {
-			return fmt.Errorf("sync ancient V2 manifests directory: %w", err)
-		}
-	}
-	if err := v2ReconcileSyncDir(base); err != nil {
-		return fmt.Errorf("sync ancient V2 directory: %w", err)
-	}
-	return syncPublishedTransactionIndexDirs(ancientDir, index)
+	return nil
+}
+
+func syncPublishedTransactionIndexDirs(ancientDir string, index *TransactionIndexStore) error {
+	return syncPublishedDirEntries(collectPublishedTransactionIndexSyncDirs(ancientDir, index))
+}
+
+func syncPublishedV2Dirs(ancientDir string, tables []string, store *v2Store, index *TransactionIndexStore) error {
+	return syncPublishedDirEntries(collectPublishedV2SyncDirs(ancientDir, tables, store, index))
+}
+
+func (f *Freezer) syncLivePublishedV2Dirs(tables []string) error {
+	f.v2Mu.RLock()
+	entries := collectPublishedV2SyncDirs(f.datadir, tables, f.v2, f.txIndex)
+	f.v2Mu.RUnlock()
+	return syncPublishedDirEntries(entries)
 }
 
 // reconcilePublishedV2Locked aligns live V2 and transaction-index state with
