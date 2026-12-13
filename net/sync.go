@@ -65,12 +65,15 @@ type syncPeerState struct {
 	minFetchNum      uint64
 
 	fetchSeq             uint64
+	fetchReqSeq          uint64
+	pendingReqSeq        map[tcommon.Hash]uint64
 	fetchTimer           *time.Timer
 	fetchDeadline        time.Time
 	delaySeq             uint64
 	fetchDelayTimer      *time.Timer
 	nextFetchAt          time.Time
 	chainRequested       bool
+	chainSeq             uint64
 	chainRequestHead     uint64
 	chainRequestAt       time.Time
 	chainRequestSummary  map[tcommon.Hash]struct{}
@@ -86,9 +89,25 @@ type bufferedForkBlock struct {
 }
 
 type outboundSyncRequest struct {
-	peer   *p2p.Peer
-	blocks []types.BlockID
-	chain  bool
+	peer       *p2p.Peer
+	peerState  *syncPeerState
+	sessionGen uint64
+	reqSeq     uint64
+	blocks     []types.BlockID
+	chain      bool
+}
+
+type stagingReservation struct {
+	hash       tcommon.Hash
+	sessionGen uint64
+	opToken    uint64
+}
+
+type stagedDiskEntry struct {
+	hash       tcommon.Hash
+	sessionGen uint64
+	opToken    uint64
+	preserved  bool
 }
 
 // SyncService handles the block sync protocol.
@@ -140,10 +159,21 @@ type SyncService struct {
 	// stagingNum / stagingHash reserve fetched block slots while Pebble staging
 	// I/O executes off ss.mu (serialized by stageDiskMu) so IsSyncing() and
 	// peer handlers never block on disk stalls.
-	stagingNum        map[uint64]tcommon.Hash
-	stagingHash       map[tcommon.Hash]uint64
-	stageDiskMu       sync.Mutex
-	testStageBodyHook atomic.Pointer[func(uint64)]
+	stagingNum  map[uint64]stagingReservation
+	stagingHash map[tcommon.Hash]stagingReservation
+	nextStageOp uint64
+	// stageDiskMu is a strict leaf mutex (never acquires ss.mu) serializing all
+	// staged-body Pebble mutations and disk ownership tracking across sessions.
+	stageDiskMu                sync.Mutex
+	preserveStagedOnStop       atomic.Bool
+	stagedDiskOwner            map[uint64]stagedDiskEntry
+	testStageBodyHook          atomic.Pointer[func(uint64)]
+	testAfterStageBodyHook     atomic.Pointer[func(uint64)]
+	testInStartupRestore       atomic.Pointer[func()]
+	testAfterForkDrainScan     atomic.Pointer[func()]
+	testBeforeFinishWait       atomic.Pointer[func()]
+	testBeforeDecodeCommit     atomic.Pointer[func()]
+	testAfterDrainCommitFinish atomic.Pointer[func()]
 	// importingHash belongs to the sole local drain, not to a peer session.
 	// A decoded batch releases its raw buffer before execution; retain exact
 	// hash ownership until the insertion session's final commit barrier. Peer
@@ -241,6 +271,12 @@ type SyncService struct {
 	// for every fired fetch/delay callback before teardown continues.
 	timerMu sync.Mutex
 	timerWG sync.WaitGroup
+
+	// startOpMu / startOpWG track admitted StartSyncWithReason calls through
+	// their final dispatch so Stop() joins all in-flight sync starts before
+	// teardown finishes.
+	startOpMu sync.Mutex
+	startOpWG sync.WaitGroup
 
 	// finishMu / finishWG serialize asynchronous finishSync execution off
 	// peer.readLoop and let Stop() join any in-flight finish worker.
@@ -494,9 +530,12 @@ func (ss *SyncService) Stop() {
 		admission.stop()
 	}
 	ss.waitForDrain()
-	// Barrier + join all tracked async workers (timer callbacks, fork-block
-	// drain, async finishSync, derived stages, and off-lock staging disk I/O)
-	// before cleaning up staged bodies so no goroutine outlives Stop().
+	// Barrier + join all tracked async workers (in-flight StartSync calls,
+	// timer callbacks, fork-block drain, async finishSync, derived stages, and
+	// off-lock staging disk I/O) before final cleanup so no goroutine outlives Stop().
+	ss.startOpMu.Lock()
+	ss.startOpMu.Unlock()
+	ss.startOpWG.Wait()
 	ss.timerMu.Lock()
 	ss.timerMu.Unlock()
 	ss.timerWG.Wait()
@@ -509,10 +548,12 @@ func (ss *SyncService) Stop() {
 	ss.derivedWG.Wait()
 	ss.stageDiskMu.Lock()
 	ss.stageDiskMu.Unlock()
-	// No new bodies can enter after stopping is set, and the sole drain owner is
-	// now gone, so durable staged-body cleanup can no longer invalidate an
-	// in-flight imported-progress proof.
-	ss.deleteAllSyncBodies()
+	// Preserve uncommitted staged recovery rows and consistent progress markers
+	// when stopping from an async-commit-failure or --sync.stop-at pause so the
+	// next restart imports them without refetching.
+	if !ss.preserveStagedOnStop.Load() {
+		ss.deleteAllSyncBodies()
+	}
 }
 
 type syncProgressWindow struct {
@@ -837,12 +878,28 @@ func (ss *SyncService) StartSync(peer *p2p.Peer) {
 	ss.StartSyncWithReason(peer, "")
 }
 
+func (ss *SyncService) enterStartOp() bool {
+	if ss == nil {
+		return false
+	}
+	ss.startOpMu.Lock()
+	if ss.stopping.Load() {
+		ss.startOpMu.Unlock()
+		return false
+	}
+	ss.startOpWG.Add(1)
+	ss.startOpMu.Unlock()
+	return true
+}
+
 // StartSyncWithReason initiates sync with peer and records the trigger reason
 // when a new sync session starts.
 func (ss *SyncService) StartSyncWithReason(peer *p2p.Peer, reason string) {
-	if ss.pauseIfStopHeightReached() {
+	if !ss.enterStartOp() {
 		return
 	}
+	defer ss.startOpWG.Done()
+
 	preGate := syncdl.PlanSyncStartGate(syncdl.SyncStartGateInput{
 		PeerPresent: peer != nil,
 		Stopping:    ss.stopping.Load(),
@@ -851,7 +908,17 @@ func (ss *SyncService) StartSyncWithReason(peer *p2p.Peer, reason string) {
 	if !preGate.Allowed {
 		return
 	}
-	localHead := ss.chain.CurrentBlock().Number()
+	if ss.pauseIfStopHeightReached() {
+		return
+	}
+	if ss.stopping.Load() || ss.pause.Paused() || ss.chain == nil {
+		return
+	}
+	curBlock := ss.chain.CurrentBlock()
+	if curBlock == nil {
+		return
+	}
+	localHead := curBlock.Number()
 	if ss.handler != nil && !ss.handler.canSendFreshSyncChain(peer, localHead) {
 		return
 	}
@@ -911,19 +978,29 @@ func (ss *SyncService) StartSyncWithReason(peer *p2p.Peer, reason string) {
 		ss.mu.Unlock()
 		return
 	}
+	var chainReq outboundSyncRequest
 	if attach.MarkChainRequested {
 		ps.chainRequested = true
+		ps.chainSeq++
 		ps.chainRequestHead = localHead
 		ps.chainRequestAt = now
-		ps.initialSyncRequested = true
+		// Do not set initialSyncRequested until peerTrySend accepts the frame so
+		// an unsent initial request cannot falsely quarantine a peer as unresponsive.
 		ss.armPeerChainTimerLocked(ps)
+		chainReq = outboundSyncRequest{
+			peer:       peer,
+			peerState:  ps,
+			sessionGen: sessionGen,
+			reqSeq:     ps.chainSeq,
+			chain:      true,
+		}
 	}
 	if attach.MirrorLegacy {
 		ss.mirrorLegacyLocked()
 	}
 	ss.mu.Unlock()
 
-	if ss.stopping.Load() {
+	if ss.stopping.Load() || ss.pause.Paused() {
 		return
 	}
 
@@ -951,9 +1028,13 @@ func (ss *SyncService) StartSyncWithReason(peer *p2p.Peer, reason string) {
 		syncLog.Debug("Sync peer joined", "peer", peer.ID(), "session", sessionGen, "reason", reason)
 	}
 	if attach.SendChainSummary {
-		ss.sendSyncBlockChain(peer)
+		if chainReq.peer != nil {
+			ss.sendSyncBlockChainForReq(chainReq)
+		} else {
+			ss.sendSyncBlockChain(peer)
+		}
 	}
-	if attach.JoinAvailablePeers {
+	if attach.JoinAvailablePeers && !ss.stopping.Load() && !ss.pause.Paused() {
 		ss.joinAvailablePeers()
 	}
 }
@@ -990,7 +1071,17 @@ func (ss *SyncService) initSessionLocked(now time.Time) bool {
 	}
 	ss.sessionGen++
 	ss.sessionGenAtomic.Store(ss.sessionGen)
-	ss.syncing.Store(true)
+	// Do not publish syncing=true until startup reconciliation completes cleanly.
+	ss.syncing.Store(false)
+	ss.preserveStagedOnStop.Store(false)
+	ss.stageDiskMu.Lock()
+	for num, entry := range ss.stagedDiskOwner {
+		if entry.preserved {
+			entry.preserved = false
+			ss.stagedDiskOwner[num] = entry
+		}
+	}
+	ss.stageDiskMu.Unlock()
 	ss.syncPeer = nil
 	ss.fetchList = nil
 	ss.remainNum = 0
@@ -1003,8 +1094,8 @@ func (ss *SyncService) initSessionLocked(now time.Time) bool {
 	ss.retryList = nil
 	ss.blockBuffer = make(map[uint64]syncdl.BufferedBlock)
 	ss.bufferedHash = make(map[tcommon.Hash]struct{})
-	ss.stagingNum = make(map[uint64]tcommon.Hash)
-	ss.stagingHash = make(map[tcommon.Hash]uint64)
+	ss.stagingNum = make(map[uint64]stagingReservation)
+	ss.stagingHash = make(map[tcommon.Hash]stagingReservation)
 	ss.blockPath = syncdl.NewBlockPath()
 	ss.bufferedBytes = 0
 	ss.fetchBackpressured = false
@@ -1026,7 +1117,7 @@ func (ss *SyncService) initSessionLocked(now time.Time) bool {
 		RestoreLimit: restoreLimit,
 	})
 	startupResult := ss.applySessionStartupPlan(headBlock, startup)
-	if startupResult.Interrupted || (startupResult.StagedBodyRestore.ReadError != nil && !startupResult.StagedBodyRestore.NeedPruneTail) {
+	if startupResult.Interrupted || startupResult.StagedBodyRestore.UnresolvedFailure(startup.PruneStaleTail) {
 		// Abort session activation on unreconciled startup state while preserving
 		// persisted staged rows so transient read errors remain recoverable.
 		syncdl.ApplySessionResetPlan(syncdl.PlanSessionQuiesce(), syncSessionResetApplier{service: ss})
@@ -1039,6 +1130,7 @@ func (ss *SyncService) initSessionLocked(now time.Time) bool {
 	if startup.ResetPeerJoinThrottle {
 		ss.lastPeerJoinAttempt = time.Time{}
 	}
+	ss.syncing.Store(true)
 	return true
 }
 
@@ -1146,10 +1238,10 @@ func (ss *SyncService) ensureSessionMapsLocked() {
 		ss.bufferedHash = make(map[tcommon.Hash]struct{})
 	}
 	if ss.stagingNum == nil {
-		ss.stagingNum = make(map[uint64]tcommon.Hash)
+		ss.stagingNum = make(map[uint64]stagingReservation)
 	}
 	if ss.stagingHash == nil {
-		ss.stagingHash = make(map[tcommon.Hash]uint64)
+		ss.stagingHash = make(map[tcommon.Hash]stagingReservation)
 	}
 	if ss.blockPath == nil {
 		ss.blockPath = syncdl.NewBlockPath()
@@ -1556,14 +1648,45 @@ func (ss *SyncService) restoreSyncStagedBodiesLocked(start uint64, limit int, pr
 	if db == nil {
 		return syncdl.StagedBodyRestoreResult{NextExpected: start}
 	}
+	if hook := ss.testInStartupRestore.Load(); hook != nil && *hook != nil {
+		(*hook)()
+	}
+	ss.stageDiskMu.Lock()
+	defer ss.stageDiskMu.Unlock()
 	result := syncdl.RestoreStagedBodies(start, limit, ss.targetHeadNum.Load(), ss.blockBuffer, ss.bufferedHash, &ss.blockPath, func(start uint64, fn func(rawdb.SyncStagedBlockRow) (bool, error)) error {
 		return rawdb.IterateSyncStagedBlocksFrom(db, start, fn)
 	})
 	ss.bufferedBytes += result.RestoredBytes
+	if ss.stagedDiskOwner == nil {
+		ss.stagedDiskOwner = make(map[uint64]stagedDiskEntry)
+	}
+	// Adopt every restored staged block row into the current session so stale
+	// cleanup from superseded sessions can never delete our active rows.
+	for num, entry := range ss.blockBuffer {
+		ss.stagedDiskOwner[num] = stagedDiskEntry{
+			hash:       entry.Hash,
+			sessionGen: ss.sessionGen,
+		}
+	}
+	settlementApplier := &syncStagedBodyRestoreSettlementApplier{service: ss}
 	syncdl.ApplyStagedBodyRestoreSettlementPlan(
 		syncdl.PlanStagedBodyRestoreSettlement(result, pruneStaleTail),
-		syncStagedBodyRestoreSettlementApplier{service: ss},
+		settlementApplier,
 	)
+	if settlementApplier.pruneResult.PruneError != nil {
+		result.PruneError = settlementApplier.pruneResult.PruneError
+	}
+	if settlementApplier.pruneResult.Ready.Failed() {
+		r := settlementApplier.pruneResult.Ready
+		switch {
+		case r.Frontier.Error != nil:
+			result.ReadyRefreshError = r.Frontier.Error
+		case r.WriteError != nil:
+			result.ReadyRefreshError = r.WriteError
+		case r.DeleteError != nil:
+			result.ReadyRefreshError = r.DeleteError
+		}
+	}
 	if result.ReadError != nil {
 		syncLog.Warn("Read sync staged block range failed", "from", result.NextExpected, "err", result.ReadError)
 	}
@@ -1571,15 +1694,16 @@ func (ss *SyncService) restoreSyncStagedBodiesLocked(start uint64, limit int, pr
 }
 
 type syncStagedBodyRestoreSettlementApplier struct {
-	service *SyncService
+	service     *SyncService
+	pruneResult syncdl.StagedBodyTailPrune
 }
 
-func (a syncStagedBodyRestoreSettlementApplier) SetStagedBodyRestoreTargetHead(targetHead uint64) {
+func (a *syncStagedBodyRestoreSettlementApplier) SetStagedBodyRestoreTargetHead(targetHead uint64) {
 	a.service.targetHeadNum.Store(targetHead)
 }
 
-func (a syncStagedBodyRestoreSettlementApplier) PruneStaleStagedBodyTail(from uint64, lastRestoredNum uint64, lastRestoredHash tcommon.Hash, haveLastRestored bool) {
-	a.service.deleteStaleSyncBodiesFrom(from, lastRestoredNum, lastRestoredHash, haveLastRestored)
+func (a *syncStagedBodyRestoreSettlementApplier) PruneStaleStagedBodyTail(from uint64, lastRestoredNum uint64, lastRestoredHash tcommon.Hash, haveLastRestored bool) {
+	a.pruneResult = a.service.deleteStaleSyncBodiesFromDiskLocked(from, lastRestoredNum, lastRestoredHash, haveLastRestored)
 }
 
 func (ss *SyncService) addPeerStateLocked(peer *p2p.Peer) (*syncPeerState, bool) {
@@ -1594,6 +1718,7 @@ func (ss *SyncService) addPeerStateLocked(peer *p2p.Peer) (*syncPeerState, bool)
 		peer:            peer,
 		pending:         make(map[tcommon.Hash]uint64),
 		pendingIDs:      make(map[tcommon.Hash]types.BlockID),
+		pendingReqSeq:   make(map[tcommon.Hash]uint64),
 		requestedHashes: make(map[tcommon.Hash]uint64),
 	}
 	ss.peers[peer.ID()] = ps
@@ -1736,11 +1861,26 @@ func (ss *SyncService) shouldJoinAvailablePeersLocked(now time.Time, progress sy
 }
 
 func (ss *SyncService) sendSyncBlockChain(peer *p2p.Peer) {
+	if ss == nil || peer == nil || ss.stopping.Load() || ss.pause.Paused() {
+		return
+	}
 	ss.sendSyncBlockChainWithSummary(peer, ss.BuildChainSummaryForPeer(peer))
 }
 
+func (ss *SyncService) sendSyncBlockChainForReq(req outboundSyncRequest) {
+	if ss == nil || req.peer == nil || ss.stopping.Load() || ss.pause.Paused() {
+		return
+	}
+	ss.sendSyncBlockChainWithSummaryForReq(req, ss.BuildChainSummaryForPeer(req.peer))
+}
+
 func (ss *SyncService) sendSyncBlockChainWithSummary(peer *p2p.Peer, summary []types.BlockID) {
-	if ss == nil || peer == nil || ss.stopping.Load() {
+	ss.sendSyncBlockChainWithSummaryForReq(outboundSyncRequest{peer: peer, chain: true}, summary)
+}
+
+func (ss *SyncService) sendSyncBlockChainWithSummaryForReq(req outboundSyncRequest, summary []types.BlockID) {
+	peer := req.peer
+	if ss == nil || peer == nil || ss.stopping.Load() || ss.pause.Paused() {
 		return
 	}
 	var ids []*corepb.BlockInventory_BlockId
@@ -1755,7 +1895,21 @@ func (ss *SyncService) sendSyncBlockChainWithSummary(peer *p2p.Peer, summary []t
 		})
 		summarySet[bid.Hash] = struct{}{}
 	}
-	if len(summarySet) > 0 {
+	if req.sessionGen != 0 {
+		ss.mu.Lock()
+		valid := ss.syncing.Load() && ss.sessionGen == req.sessionGen
+		if valid {
+			ps := ss.peers[peer.ID()]
+			valid = ps != nil && ps == req.peerState && ps.peer == peer && ps.chainRequested && (req.reqSeq == 0 || ps.chainSeq == req.reqSeq)
+			if valid && len(summarySet) > 0 {
+				ps.chainRequestSummary = summarySet
+			}
+		}
+		ss.mu.Unlock()
+		if !valid {
+			return
+		}
+	} else if len(summarySet) > 0 {
 		ss.mu.Lock()
 		if ps := ss.peers[peer.ID()]; ps != nil && ps.peer == peer {
 			ps.chainRequestSummary = summarySet
@@ -1768,8 +1922,25 @@ func (ss *SyncService) sendSyncBlockChainWithSummary(peer *p2p.Peer, summary []t
 	}
 	data, _ := proto.Marshal(msg)
 	if !peerTrySend(peer, p2p.MsgSyncBlockChain, data) {
-		ss.rollbackUnsentSyncChain(peer)
+		ss.rollbackUnsentSyncChainReq(req)
 		return
+	}
+	if req.sessionGen != 0 {
+		ss.mu.Lock()
+		if ss.syncing.Load() && ss.sessionGen == req.sessionGen {
+			if ps := ss.peers[peer.ID()]; ps != nil && ps == req.peerState && ps.peer == peer && (req.reqSeq == 0 || ps.chainSeq >= req.reqSeq) {
+				ps.initialSyncRequested = true
+			}
+		}
+		ss.mu.Unlock()
+	} else {
+		ss.mu.Lock()
+		if ss.syncing.Load() {
+			if ps := ss.peers[peer.ID()]; ps != nil && ps.peer == peer {
+				ps.initialSyncRequested = true
+			}
+		}
+		ss.mu.Unlock()
 	}
 	if ss.handler != nil {
 		ss.handler.recordSyncChainSent(peer, time.Now())
@@ -1777,6 +1948,11 @@ func (ss *SyncService) sendSyncBlockChainWithSummary(peer *p2p.Peer, summary []t
 }
 
 func (ss *SyncService) rollbackUnsentSyncChain(peer *p2p.Peer) {
+	ss.rollbackUnsentSyncChainReq(outboundSyncRequest{peer: peer, chain: true})
+}
+
+func (ss *SyncService) rollbackUnsentSyncChainReq(req outboundSyncRequest) {
+	peer := req.peer
 	if ss == nil || peer == nil {
 		return
 	}
@@ -1785,11 +1961,21 @@ func (ss *SyncService) rollbackUnsentSyncChain(peer *p2p.Peer) {
 	if !ss.syncing.Load() {
 		return
 	}
+	if req.sessionGen != 0 && ss.sessionGen != req.sessionGen {
+		return
+	}
 	ps := ss.peers[peer.ID()]
 	if ps == nil || ps.peer != peer || !ps.chainRequested {
 		return
 	}
+	if req.peerState != nil && ps != req.peerState {
+		return
+	}
+	if req.reqSeq != 0 && ps.chainSeq != req.reqSeq {
+		return
+	}
 	ps.chainRequested = false
+	ps.chainSeq++
 	ps.chainRequestHead = 0
 	ps.chainRequestSummary = nil
 	if ps.inflight == 0 && ps.fetchTimer != nil {
@@ -1877,7 +2063,7 @@ func (ss *SyncService) HandleSyncBlockChain(peer *p2p.Peer, payload []byte) erro
 	}
 	if ss.handler != nil && peer != nil {
 		lastNum := peerSummary[len(peerSummary)-1].Num
-		if prevLast, ok := ss.handler.PeerLastSyncBlockNum(peer.ID()); ok && prevLast > lastNum {
+		if prevLast, ok := ss.handler.PeerLastSyncBlockNumForPeer(peer); ok && prevLast > lastNum {
 			return fmt.Errorf("sync chain last block #%d < previous lastSyncBlock #%d", lastNum, prevLast)
 		}
 	}
@@ -1931,7 +2117,7 @@ func (ss *SyncService) HandleSyncBlockChain(peer *p2p.Peer, payload []byte) erro
 	}
 	if sent && ss.handler != nil && peer != nil {
 		lastID := responsePlan.IDs[len(responsePlan.IDs)-1]
-		ss.handler.UpdatePeerSyncServeState(peer.ID(), len(responsePlan.IDs) > 1, responsePlan.RemainNum, lastID.Num)
+		ss.handler.UpdatePeerSyncServeStateForPeer(peer, len(responsePlan.IDs) > 1, responsePlan.RemainNum, lastID.Num)
 	}
 	return nil
 }
@@ -2399,10 +2585,22 @@ func (ss *SyncService) fillFetchSlotsLocked(now time.Time) []outboundSyncRequest
 			continue
 		}
 		if applyResult.RequestInventory {
-			out = append(out, outboundSyncRequest{peer: ps.peer, chain: true})
+			out = append(out, outboundSyncRequest{
+				peer:       ps.peer,
+				peerState:  ps,
+				sessionGen: ss.sessionGen,
+				reqSeq:     ps.chainSeq,
+				chain:      true,
+			})
 		}
 		if applyResult.SendFetch {
-			out = append(out, outboundSyncRequest{peer: ps.peer, blocks: applyResult.SlotPlan.Batch})
+			out = append(out, outboundSyncRequest{
+				peer:       ps.peer,
+				peerState:  ps,
+				sessionGen: ss.sessionGen,
+				reqSeq:     ps.fetchReqSeq,
+				blocks:     applyResult.SlotPlan.Batch,
+			})
 		}
 		// At high water keep exactly one peer feeding the small contiguous
 		// anti-starvation strip. Already-requested bodies remain accepted and
@@ -2562,15 +2760,21 @@ func (ss *SyncService) sendOutboundRequests(out []outboundSyncRequest) {
 			continue
 		}
 		if req.chain {
-			ss.sendSyncBlockChain(req.peer)
+			ss.sendSyncBlockChainForReq(req)
 			continue
 		}
-		ss.sendFetchBlocks(req.peer, req.blocks)
+		ss.sendFetchBlocksReq(req)
 	}
 }
 
 func (ss *SyncService) sendFetchBlocks(peer *p2p.Peer, batch []types.BlockID) {
-	if len(batch) == 0 || peer == nil {
+	ss.sendFetchBlocksReq(outboundSyncRequest{peer: peer, blocks: batch})
+}
+
+func (ss *SyncService) sendFetchBlocksReq(req outboundSyncRequest) {
+	peer := req.peer
+	batch := req.blocks
+	if len(batch) == 0 || peer == nil || ss.stopping.Load() {
 		return
 	}
 	hashes := make([]tcommon.Hash, len(batch))
@@ -2585,7 +2789,7 @@ func (ss *SyncService) sendFetchBlocks(peer *p2p.Peer, batch []types.BlockID) {
 	}
 	data, _ := proto.Marshal(fetch)
 	if !peerTrySend(peer, p2p.MsgFetchInvData, data) {
-		ss.rollbackUnsentFetchBatch(peer, batch)
+		ss.rollbackUnsentFetchBatchReq(req)
 		return
 	}
 	if ss.handler != nil {
@@ -2595,6 +2799,12 @@ func (ss *SyncService) sendFetchBlocks(peer *p2p.Peer, batch []types.BlockID) {
 }
 
 func (ss *SyncService) rollbackUnsentFetchBatch(peer *p2p.Peer, batch []types.BlockID) {
+	ss.rollbackUnsentFetchBatchReq(outboundSyncRequest{peer: peer, blocks: batch})
+}
+
+func (ss *SyncService) rollbackUnsentFetchBatchReq(req outboundSyncRequest) {
+	peer := req.peer
+	batch := req.blocks
 	if ss == nil || peer == nil || len(batch) == 0 {
 		return
 	}
@@ -2603,8 +2813,16 @@ func (ss *SyncService) rollbackUnsentFetchBatch(peer *p2p.Peer, batch []types.Bl
 		ss.mu.Unlock()
 		return
 	}
+	if req.sessionGen != 0 && ss.sessionGen != req.sessionGen {
+		ss.mu.Unlock()
+		return
+	}
 	ps := ss.peers[peer.ID()]
 	if ps == nil || ps.peer != peer {
+		ss.mu.Unlock()
+		return
+	}
+	if req.peerState != nil && ps != req.peerState {
 		ss.mu.Unlock()
 		return
 	}
@@ -2614,8 +2832,14 @@ func (ss *SyncService) rollbackUnsentFetchBatch(peer *p2p.Peer, batch []types.Bl
 		if _, ok := ps.pending[bid.Hash]; !ok {
 			continue
 		}
+		if req.reqSeq != 0 && ps.pendingReqSeq != nil {
+			if seq, hasSeq := ps.pendingReqSeq[bid.Hash]; hasSeq && seq != req.reqSeq {
+				continue
+			}
+		}
 		delete(ps.pending, bid.Hash)
 		delete(ps.pendingIDs, bid.Hash)
+		delete(ps.pendingReqSeq, bid.Hash)
 		delete(ps.requestedHashes, bid.Hash)
 		if ss.requested[bid.Hash] == peerID {
 			delete(ss.requested, bid.Hash)
@@ -2779,6 +3003,7 @@ func (ss *SyncService) handleFetchedBlock(peer *p2p.Peer, id types.BlockID, bloc
 		ss.mu.Unlock()
 		return true
 	}
+	delete(ps.pendingReqSeq, id.Hash)
 	ps.blocksReceived++
 	if ss.handler != nil {
 		if hps := ss.handler.lookupPeerState(peer); hps != nil {
@@ -2803,13 +3028,17 @@ func (ss *SyncService) handleFetchedBlock(peer *p2p.Peer, id types.BlockID, bloc
 		return true
 	}
 
-	// Reserve staging slot under ss.mu, then execute Pebble staging I/O off
-	// ss.mu (serialized by stageDiskMu) so IsSyncing() and peer handlers never
-	// stall behind disk writes.
+	// Reserve staging slot under ss.mu tagged with (sessionGen, opToken), then
+	// execute Pebble staging I/O off ss.mu (serialized by leaf stageDiskMu) so
+	// IsSyncing() and peer handlers never stall behind disk writes and stale
+	// completions can never touch replacement session reservations or rows.
 	ss.ensureSessionMapsLocked()
 	sessionGen := ss.sessionGen
-	ss.stagingNum[id.Num] = id.Hash
-	ss.stagingHash[id.Hash] = id.Num
+	ss.nextStageOp++
+	opToken := ss.nextStageOp
+	res := stagingReservation{hash: id.Hash, sessionGen: sessionGen, opToken: opToken}
+	ss.stagingNum[id.Num] = res
+	ss.stagingHash[id.Hash] = res
 	ss.mu.Unlock()
 
 	rawBytes := syncdl.RawBlockBytes(block, raw)
@@ -2819,30 +3048,55 @@ func (ss *SyncService) handleFetchedBlock(peer *p2p.Peer, id types.BlockID, bloc
 	ss.stageDiskMu.Lock()
 	if !ss.stopping.Load() && ss.sessionGenAtomic.Load() == sessionGen {
 		stageResult = ss.stageSyncBodyID(id, block, rawBytes)
-		stagedOnDisk = !stageResult.Failed()
+		if !stageResult.Failed() {
+			stagedOnDisk = true
+			if ss.stagedDiskOwner == nil {
+				ss.stagedDiskOwner = make(map[uint64]stagedDiskEntry)
+			}
+			ss.stagedDiskOwner[id.Num] = stagedDiskEntry{
+				hash:       id.Hash,
+				sessionGen: sessionGen,
+				opToken:    opToken,
+			}
+		}
 	}
 	ss.stageDiskMu.Unlock()
+	if hook := ss.testAfterStageBodyHook.Load(); hook != nil && *hook != nil {
+		(*hook)(id.Num)
+	}
+
+	cleanupOwnedOrphan := func() {
+		if !stagedOnDisk || ss.stopping.Load() || ss.chain == nil || ss.chain.DB() == nil {
+			return
+		}
+		ss.stageDiskMu.Lock()
+		defer ss.stageDiskMu.Unlock()
+		if ss.stopping.Load() || ss.preserveStagedOnStop.Load() {
+			return
+		}
+		owner, owned := ss.stagedDiskOwner[id.Num]
+		if !owned || owner.sessionGen != sessionGen || owner.opToken != opToken || owner.hash != id.Hash || owner.preserved {
+			return
+		}
+		if row, ok, err := rawdb.ReadSyncStagedBlockMetadata(ss.chain.DB(), id.Num); err == nil && ok && row.Hash == id.Hash {
+			if delErr := rawdb.DeleteSyncStagedBlock(ss.chain.DB(), id.Num); delErr == nil {
+				delete(ss.stagedDiskOwner, id.Num)
+				ss.writeSyncBodiesReadyProgress()
+			}
+		}
+	}
 
 	ss.mu.Lock()
-	if curHash, ok := ss.stagingNum[id.Num]; ok && curHash == id.Hash {
+	if cur, ok := ss.stagingNum[id.Num]; ok && cur.sessionGen == sessionGen && cur.opToken == opToken {
 		delete(ss.stagingNum, id.Num)
 	}
-	if curNum, ok := ss.stagingHash[id.Hash]; ok && curNum == id.Num {
+	if cur, ok := ss.stagingHash[id.Hash]; ok && cur.sessionGen == sessionGen && cur.opToken == opToken {
 		delete(ss.stagingHash, id.Hash)
 	}
 	stale := ss.stopping.Load() || !ss.syncing.Load() || ss.sessionGen != sessionGen || ss.pause.Paused()
 	if stale {
 		ss.mu.Unlock()
-		if stagedOnDisk && !ss.stopping.Load() && ss.chain != nil && ss.chain.DB() != nil {
-			ss.stageDiskMu.Lock()
-			if !ss.stopping.Load() {
-				if row, ok, err := rawdb.ReadSyncStagedBlockMetadata(ss.chain.DB(), id.Num); err == nil && ok && row.Hash == id.Hash {
-					_ = rawdb.DeleteSyncStagedBlock(ss.chain.DB(), id.Num)
-					ss.writeSyncBodiesReadyProgress()
-				}
-			}
-			ss.stageDiskMu.Unlock()
-		}
+		cleanupOwnedOrphan()
 		return true
 	}
 	if stageResult.Failed() {
@@ -2853,7 +3107,19 @@ func (ss *SyncService) handleFetchedBlock(peer *p2p.Peer, id types.BlockID, bloc
 		ss.pauseSync(peer, id.Num, stageResult.FailureError())
 		return true
 	}
-	if existing, exists := ss.blockBuffer[id.Num]; exists {
+	alreadyCommitted := false
+	if ss.chain != nil {
+		if curHead := ss.chain.CurrentBlock(); curHead != nil && id.Num <= curHead.Number() {
+			alreadyCommitted = true
+		} else if ss.chain.GetBlockByHash(id.Hash) != nil {
+			alreadyCommitted = true
+		}
+	}
+	if alreadyCommitted {
+		if ss.blockPath[id.Num] == id.Hash {
+			ss.blockPath.Release(id.Num)
+		}
+	} else if existing, exists := ss.blockBuffer[id.Num]; exists {
 		if existing.Hash == id.Hash && existing.Peer == nil && peer != nil {
 			existing.Peer = peer
 			ss.blockBuffer[id.Num] = existing
@@ -2873,6 +3139,9 @@ func (ss *SyncService) handleFetchedBlock(peer *p2p.Peer, id types.BlockID, bloc
 	post := syncdl.ApplyFetchReceiptRunLockedPostBufferPlan(plan, receiptApplier)
 	ss.mu.Unlock()
 
+	if alreadyCommitted {
+		cleanupOwnedOrphan()
+	}
 	syncdl.ApplyFetchReceiptSessionAfterUnlockPlan(plan, post.LockedPostBuffer.OutboundRequests, receiptApplier, syncFetchReceiptDispatchApplier{service: ss, out: receiptApplier.out})
 	return true
 }
@@ -2966,6 +3235,9 @@ func (ss *SyncService) triggerForkBlockDrain() {
 			}
 			if admitted := ss.drainSyncForkBlocks(); admitted > 0 && !ss.stopping.Load() {
 				ss.triggerDrain()
+			}
+			if hook := ss.testAfterForkDrainScan.Load(); hook != nil && *hook != nil {
+				(*hook)()
 			}
 			ss.forkMu.Lock()
 			if ss.forkDrainPending && !ss.stopping.Load() {
@@ -3525,6 +3797,9 @@ drainLoop:
 			}
 		}
 		ss.logDecodeBatchResult(decode)
+		if hook := ss.testBeforeDecodeCommit.Load(); hook != nil && *hook != nil {
+			(*hook)()
+		}
 		badPeer, stale, commitErr := ss.commitDecodedBufferedBatchGen(&batch, decode, batchGen, time.Now())
 		if commitErr != nil {
 			prewarm.Wait()
@@ -3657,8 +3932,28 @@ drainLoop:
 		}
 		commitBarrier = ss.applyImportDrainCommitBarrier(ferr, paused, lastPeer)
 		paused = commitBarrier.Paused
-	} else if len(pendingAsyncDeletes) > 0 && !paused {
-		ss.flushPendingAsyncStagedDeletes(&pendingAsyncDeletes, !deferredRejection.active)
+		if paused {
+			// Preserve uncommitted staged rows across pause and Stop() (whether
+			// paused on InsertBlock or sess.Finish()) so restart recovers
+			// without refetching, and keep SyncBodiesReady consistent.
+			ss.markStagedDiskPreserved()
+			ss.stageDiskMu.Lock()
+			ss.writeSyncBodiesReadyProgress()
+			ss.stageDiskMu.Unlock()
+		}
+		if hook := ss.testAfterDrainCommitFinish.Load(); hook != nil && *hook != nil {
+			(*hook)()
+		}
+	} else {
+		if len(pendingAsyncDeletes) > 0 && !paused {
+			ss.flushPendingAsyncStagedDeletes(&pendingAsyncDeletes, !deferredRejection.active)
+		}
+		if paused {
+			ss.markStagedDiskPreserved()
+			ss.stageDiskMu.Lock()
+			ss.writeSyncBodiesReadyProgress()
+			ss.stageDiskMu.Unlock()
+		}
 	}
 	if deferredRejection.active {
 		ss.finalizeDeferredBadSyncRejection(deferredRejection, paused)
@@ -4070,16 +4365,16 @@ func (ss *SyncService) commitDecodedBufferedBatchGen(batch *syncdl.BufferedBatch
 		if ss.chain == nil || ss.chain.DB() == nil {
 			return decode.Dropped.Peer, false, fmt.Errorf("sync: cannot delete malformed staged body #%d without database", decode.Dropped.Num)
 		}
-		deleteRow := true
-		if row, ok, readErr := rawdb.ReadSyncStagedBlockMetadata(ss.chain.DB(), decode.Dropped.Num); readErr == nil && ok && row.Hash != decode.Dropped.Hash {
-			deleteRow = false
+		ss.stageDiskMu.Lock()
+		delErr := ss.deleteOneStagedBlockCheckedLocked(ss.chain.DB(), decode.Dropped.Num, decode.Dropped.Hash, batchGen)
+		var refresh syncdl.StagedBodyReadyProgressRefresh
+		if delErr == nil {
+			refresh = ss.writeSyncBodiesReadyProgress()
 		}
-		if deleteRow {
-			if err := rawdb.DeleteSyncStagedBlock(ss.chain.DB(), decode.Dropped.Num); err != nil {
-				return decode.Dropped.Peer, false, fmt.Errorf("sync: delete malformed staged body #%d: %w", decode.Dropped.Num, err)
-			}
+		ss.stageDiskMu.Unlock()
+		if delErr != nil {
+			return decode.Dropped.Peer, false, fmt.Errorf("sync: delete malformed staged body #%d: %w", decode.Dropped.Num, delErr)
 		}
-		refresh := ss.writeSyncBodiesReadyProgress()
 		if refresh.Failed() {
 			refreshErr := refresh.Frontier.Error
 			if refreshErr == nil {
@@ -4275,6 +4570,7 @@ func (a *syncFetchSlotApplier) RequestInventory(_ syncdl.FetchSlotPlan) {
 		}
 	}
 	a.peerState.chainRequested = true
+	a.peerState.chainSeq++
 	a.peerState.chainRequestHead = head
 	a.peerState.chainRequestAt = time.Now()
 	a.service.armPeerChainTimerLocked(a.peerState)
@@ -4290,7 +4586,13 @@ func (a *syncFetchSlotApplier) SendFetch(plan syncdl.FetchSlotPlan) {
 	a.peerState.inflight = request.Inflight
 	a.peerState.pending = request.Pending
 	a.peerState.pendingIDs = request.PendingIDs
+	a.peerState.fetchReqSeq++
+	reqSeq := a.peerState.fetchReqSeq
+	if a.peerState.pendingReqSeq == nil {
+		a.peerState.pendingReqSeq = make(map[tcommon.Hash]uint64, len(plan.Batch))
+	}
 	for _, bid := range plan.Batch {
+		a.peerState.pendingReqSeq[bid.Hash] = reqSeq
 		a.peerState.requestedHashes[bid.Hash] = bid.Num
 		a.service.requested[bid.Hash] = a.peerState.peer.ID()
 	}
@@ -4544,8 +4846,8 @@ func (r syncFetchedBlockBufferFactReader) ExistingFetchedBlock(number uint64) (s
 	if block, ok := r.service.blockBuffer[number]; ok {
 		return block, true
 	}
-	if hash, ok := r.service.stagingNum[number]; ok {
-		return syncdl.BufferedBlock{Num: number, Hash: hash}, true
+	if res, ok := r.service.stagingNum[number]; ok {
+		return syncdl.BufferedBlock{Num: number, Hash: res.hash}, true
 	}
 	return syncdl.BufferedBlock{}, false
 }
@@ -5003,21 +5305,6 @@ func (ss *SyncService) prepareBadSyncBlockRejection(peer *p2p.Peer, blockNum uin
 		rej.active = false
 		return rej
 	}
-	if peer != nil {
-		syncLog.Warn("Disconnecting peer after invalid sync block",
-			"peer", peer.ID(), "block", blockNum, "err", err)
-		peer.RecordDisconnectCause(fmt.Sprintf("invalid sync block #%d: %v", blockNum, err))
-		if ss.handler != nil {
-			ss.handler.disconnectPeer(peer, corepb.ReasonCode_BAD_BLOCK)
-			from := ss.handler.peerAdvertisedEndpoint(peer)
-			ss.handler.quarantineDishonestSyncPeer(peer, from)
-		} else {
-			go peer.Close()
-		}
-	} else {
-		syncLog.Warn("Purging invalid unattributed staged sync block",
-			"block", blockNum, "err", err)
-	}
 
 	seenDel := make(map[uint64]struct{}, len(unappliedSuffix)+1)
 	addDelete := func(num uint64, hash tcommon.Hash) {
@@ -5096,25 +5383,78 @@ func (ss *SyncService) prepareBadSyncBlockRejection(peer *p2p.Peer, blockNum uin
 	ss.retryList = filtered
 	rej.resetAndFailover = !(len(ss.peers) > 0 && !frontierInvalidated)
 	ss.mu.Unlock()
+
+	if peer != nil {
+		syncLog.Warn("Disconnecting peer after invalid sync block",
+			"peer", peer.ID(), "block", blockNum, "err", err)
+		peer.RecordDisconnectCause(fmt.Sprintf("invalid sync block #%d: %v", blockNum, err))
+		if ss.handler != nil {
+			ss.handler.disconnectPeer(peer, corepb.ReasonCode_BAD_BLOCK)
+			from := ss.handler.peerAdvertisedEndpoint(peer)
+			ss.handler.quarantineDishonestSyncPeer(peer, from)
+		} else {
+			go peer.Close()
+		}
+	} else {
+		syncLog.Warn("Purging invalid unattributed staged sync block",
+			"block", blockNum, "err", err)
+	}
 	return rej
 }
 
-func (ss *SyncService) deleteStagedBlocksChecked(deletes []rawdb.SyncStagedBlockDelete) {
-	if ss == nil || ss.chain == nil || ss.chain.DB() == nil || len(deletes) == 0 {
-		return
+// deleteOneStagedBlockCheckedLocked removes one staged block row while holding
+// leaf ss.stageDiskMu. Unresolved storage I/O errors during metadata lookup
+// preserve the row and return an error so cleanup failures propagate.
+func (ss *SyncService) deleteOneStagedBlockCheckedLocked(db ethdb.KeyValueStore, num uint64, expectedHash tcommon.Hash, ownerGen uint64) error {
+	if db == nil || num == 0 {
+		return nil
 	}
-	db := ss.chain.DB()
-	for _, del := range deletes {
-		if del.Number == 0 {
-			continue
-		}
-		if del.Hash != (tcommon.Hash{}) {
-			if row, ok, err := rawdb.ReadSyncStagedBlockMetadata(db, del.Number); err == nil && ok && row.Hash != del.Hash {
-				continue
+	if ownerGen != 0 && ss.sessionGenAtomic.Load() != ownerGen {
+		return nil
+	}
+	if expectedHash != (tcommon.Hash{}) {
+		if owner, ok := ss.stagedDiskOwner[num]; ok {
+			if (ownerGen != 0 && owner.sessionGen != ownerGen) || owner.hash != expectedHash || owner.preserved {
+				return nil
 			}
 		}
-		_ = rawdb.DeleteSyncStagedBlock(db, del.Number)
+		row, ok, readErr := rawdb.ReadSyncStagedBlockMetadata(db, num)
+		if readErr != nil {
+			if !syncdl.IsCorruptStagedBlockRowError(readErr) {
+				return fmt.Errorf("read staged block #%d metadata: %w", num, readErr)
+			}
+			// Confirmed malformed/corrupt staged row: safe to delete.
+		} else if !ok {
+			delete(ss.stagedDiskOwner, num)
+			return nil
+		} else if row.Hash != expectedHash {
+			return nil
+		}
 	}
+	if err := rawdb.DeleteSyncStagedBlock(db, num); err != nil {
+		return fmt.Errorf("delete staged block #%d: %w", num, err)
+	}
+	delete(ss.stagedDiskOwner, num)
+	return nil
+}
+
+func (ss *SyncService) deleteStagedBlocksCheckedForGen(ownerGen uint64, deletes []rawdb.SyncStagedBlockDelete) error {
+	if ss == nil || ss.chain == nil || ss.chain.DB() == nil || len(deletes) == 0 {
+		return nil
+	}
+	db := ss.chain.DB()
+	ss.stageDiskMu.Lock()
+	defer ss.stageDiskMu.Unlock()
+	if ownerGen != 0 && ss.sessionGenAtomic.Load() != ownerGen {
+		return nil
+	}
+	var firstErr error
+	for _, del := range deletes {
+		if err := ss.deleteOneStagedBlockCheckedLocked(db, del.Number, del.Hash, ownerGen); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func (ss *SyncService) finalizeDeferredBadSyncRejection(rej deferredBadSyncRejection, paused bool) {
@@ -5127,16 +5467,24 @@ func (ss *SyncService) finalizeDeferredBadSyncRejection(rej deferredBadSyncRejec
 	if rej.stale {
 		return
 	}
-	// Delete bad block plus any popped-batch suffix rows attributed to the bad
-	// peer (or invalidated frontier suffix) BEFORE resetting or starting a new
-	// sync session so orphaned rows cannot be restored without peer attribution.
-	ss.deleteStagedBlocksChecked(rej.stagedToDelete)
-	if paused || ss.stopping.Load() {
-		ss.writeSyncBodiesReadyProgress()
+	// Coordinate generation revalidation, owned suffix deletion, full reset, and
+	// disk purge atomically under ss.mu (with leaf stageDiskMu) so no replacement
+	// session can be admitted before cleanup finishes and have its rows wiped.
+	ss.mu.Lock()
+	if (rej.batchGen != 0 && ss.sessionGen != rej.batchGen) || !ss.syncing.Load() || ss.stopping.Load() {
+		ss.mu.Unlock()
 		return
 	}
-	ss.mu.Lock()
-	if (rej.batchGen != 0 && ss.sessionGen != rej.batchGen) || !ss.syncing.Load() || ss.stopping.Load() || ss.pause.Paused() {
+	if delErr := ss.deleteStagedBlocksCheckedForGen(rej.batchGen, rej.stagedToDelete); delErr != nil {
+		ss.mu.Unlock()
+		ss.markStagedDiskPreserved()
+		ss.pauseSync(rej.peer, rej.blockNum, delErr)
+		return
+	}
+	if paused || ss.pause.Paused() {
+		ss.stageDiskMu.Lock()
+		ss.writeSyncBodiesReadyProgress()
+		ss.stageDiskMu.Unlock()
 		ss.mu.Unlock()
 		return
 	}
@@ -5145,18 +5493,26 @@ func (ss *SyncService) finalizeDeferredBadSyncRejection(rej deferredBadSyncRejec
 	}
 	if !rej.resetAndFailover && len(ss.peers) > 0 {
 		out := ss.fillFetchSlotsLocked(time.Now())
-		ss.mu.Unlock()
+		ss.stageDiskMu.Lock()
 		ss.writeSyncBodiesReadyProgress()
+		ss.stageDiskMu.Unlock()
+		ss.mu.Unlock()
 		ss.sendOutboundRequests(out)
 		return
 	}
+	// sess.Finish() has already settled and committed any valid prefix, while
+	// isDraining() causes doReset().DeleteStagedBodies() to skip disk cleanup;
+	// purge remaining staged rows owned by rej.batchGen BEFORE releasing ss.mu
+	// so a replacement session can never race the purge.
+	resetErr := ss.deleteAllSyncBodiesForGen(rej.batchGen)
 	ss.doReset()
 	ss.mu.Unlock()
-	// sess.Finish() has already settled and committed any valid prefix, while
-	// isDraining() caused doReset().DeleteStagedBodies() to skip disk cleanup;
-	// purge remaining staged rows now before launching a replacement session.
-	ss.deleteAllSyncBodies()
 	ss.releaseImportingBlocks()
+	if resetErr != nil {
+		ss.markStagedDiskPreserved()
+		ss.pauseSync(rej.peer, rej.blockNum, resetErr)
+		return
+	}
 	ss.tryFindSyncPeer(rej.peer)
 }
 
@@ -5272,7 +5628,13 @@ func (a syncImportedBatchProgressApplier) WriteImportedSyncProgressAndReady(dele
 	if !readyOK {
 		return rawdb.SyncImportProgressWriteResult{}, syncdl.StagedBodyReadyProgressRefresh{}, false
 	}
-	return rawdb.WriteSyncImportProgressAndReadyBatch(db, deletes, rows, readyRow), ready, true
+	a.service.stageDiskMu.Lock()
+	res := rawdb.WriteSyncImportProgressAndReadyBatch(db, deletes, rows, readyRow)
+	for _, del := range deletes {
+		delete(a.service.stagedDiskOwner, del.Number)
+	}
+	a.service.stageDiskMu.Unlock()
+	return res, ready, true
 }
 
 func (ss *SyncService) splitCommittedSyncDeletes(candidates []rawdb.SyncStagedBlockDelete) (committed, uncommitted []rawdb.SyncStagedBlockDelete) {
@@ -5340,13 +5702,24 @@ func (ss *SyncService) flushPendingAsyncStagedDeletes(pending *[]rawdb.SyncStage
 	committed, uncommitted := ss.splitCommittedSyncDeletes(*pending)
 	*pending = uncommitted
 	if len(committed) > 0 {
+		ss.stageDiskMu.Lock()
 		delRes := rawdb.DeleteSyncStagedBlockBatch(db, committed)
+		for _, del := range committed {
+			delete(ss.stagedDiskOwner, del.Number)
+		}
 		for _, deleteErr := range delRes.Errors {
 			syncLog.Warn("Delete committed async sync staged block failed", "number", deleteErr.Number, "hash", deleteErr.Hash, "err", deleteErr.Err)
 		}
+		if refreshReady {
+			ss.writeSyncBodiesReadyProgress()
+		}
+		ss.stageDiskMu.Unlock()
+		return
 	}
 	if refreshReady {
+		ss.stageDiskMu.Lock()
 		ss.writeSyncBodiesReadyProgress()
+		ss.stageDiskMu.Unlock()
 	}
 }
 
@@ -5427,14 +5800,23 @@ func (ss *SyncService) writeImportedSyncProgress(deletes []rawdb.SyncStagedBlock
 	if db == nil {
 		return rawdb.SyncImportProgressWriteResult{}
 	}
+	ss.stageDiskMu.Lock()
+	defer ss.stageDiskMu.Unlock()
 	if len(rows) == 0 && len(deletes) > 0 && ss.canonicalSyncDeletesCovered(deletes) {
 		delRes := rawdb.DeleteSyncStagedBlockBatch(db, deletes)
+		for _, del := range deletes {
+			delete(ss.stagedDiskOwner, del.Number)
+		}
 		return rawdb.SyncImportProgressWriteResult{
 			Deleted:      delRes.Deleted,
 			DeleteErrors: delRes.Errors,
 		}
 	}
-	return rawdb.WriteSyncImportProgressBatch(db, deletes, rows)
+	res := rawdb.WriteSyncImportProgressBatch(db, deletes, rows)
+	for _, del := range deletes {
+		delete(ss.stagedDiskOwner, del.Number)
+	}
+	return res
 }
 
 func (ss *SyncService) logImportedBatchProgressApplyResult(result syncdl.ImportedBatchProgressApplyResult) {
@@ -5559,7 +5941,16 @@ func (ss *SyncService) deleteImportedSyncBodiesThrough(head uint64) syncdl.Impor
 	if current == nil {
 		return syncdl.ImportedStagedBodyCleanup{}
 	}
+	ss.stageDiskMu.Lock()
 	result := syncdl.DeleteImportedStagedBodiesThrough(db, head, current.Number()+1, ss.targetHeadNum.Load())
+	if result.DeleteError == nil {
+		for num := range ss.stagedDiskOwner {
+			if num <= head {
+				delete(ss.stagedDiskOwner, num)
+			}
+		}
+	}
+	ss.stageDiskMu.Unlock()
 	if result.DeleteError != nil {
 		syncLog.Warn("Delete imported sync staged blocks failed", "head", head, "err", result.DeleteError)
 		return result
@@ -5568,52 +5959,89 @@ func (ss *SyncService) deleteImportedSyncBodiesThrough(head uint64) syncdl.Impor
 	return result
 }
 
-func (ss *SyncService) deleteStaleSyncBodiesFrom(blockNum uint64, lastRestoredNum uint64, lastRestoredHash tcommon.Hash, haveLastRestored bool) {
+func (ss *SyncService) deleteStaleSyncBodiesFromDiskLocked(blockNum uint64, lastRestoredNum uint64, lastRestoredHash tcommon.Hash, haveLastRestored bool) syncdl.StagedBodyTailPrune {
 	if ss == nil || ss.chain == nil {
-		return
+		return syncdl.StagedBodyTailPrune{}
 	}
 	db := ss.chain.DB()
 	if db == nil {
-		return
+		return syncdl.StagedBodyTailPrune{}
 	}
 	head := ss.chain.CurrentBlock()
 	if head == nil {
-		return
+		return syncdl.StagedBodyTailPrune{}
 	}
 	result := syncdl.PruneStaleStagedBodyTail(db, blockNum, lastRestoredNum, lastRestoredHash, haveLastRestored, head.Number()+1, ss.targetHeadNum.Load())
 	if result.PruneError != nil {
 		syncLog.Warn("Prune stale sync staged blocks failed", "from", blockNum, "err", result.PruneError)
-		return
+		return result
+	}
+	for num := range ss.stagedDiskOwner {
+		if num >= blockNum {
+			delete(ss.stagedDiskOwner, num)
+		}
 	}
 	ss.logSyncBodiesReadyRefresh(result.Ready)
 	if result.Prune.Deleted > 0 {
 		ss.startupPruned += result.Prune.Deleted
 		if result.Prune.RewoundProgress {
 			syncLog.Debug("Deleted stale sync staged block tail", "from", blockNum, "count", result.Prune.Deleted, "rewoundTo", result.Prune.RewindBlock)
-			return
+			return result
 		}
 		syncLog.Debug("Deleted stale sync staged block tail", "from", blockNum, "count", result.Prune.Deleted)
 	}
+	return result
 }
 
 func (ss *SyncService) deleteAllSyncBodies() {
+	_ = ss.deleteAllSyncBodiesForGen(0)
+}
+
+func (ss *SyncService) deleteAllSyncBodiesForGen(expectedGen uint64) error {
 	if ss == nil || ss.chain == nil {
-		return
+		return nil
 	}
 	db := ss.chain.DB()
 	if db == nil {
-		return
+		return nil
+	}
+	ss.stageDiskMu.Lock()
+	defer ss.stageDiskMu.Unlock()
+	if expectedGen != 0 && ss.sessionGenAtomic.Load() != expectedGen {
+		return nil
 	}
 	result := rawdb.ResetSyncStagedBodies(db)
+	var firstErr error
 	if result.StagedDeleteError != nil {
 		syncLog.Warn("Delete sync staged blocks failed", "err", result.StagedDeleteError)
+		firstErr = result.StagedDeleteError
 	}
 	if result.BodiesProgressError != nil {
 		syncLog.Warn("Delete sync bodies stage progress failed", "err", result.BodiesProgressError)
+		if firstErr == nil {
+			firstErr = result.BodiesProgressError
+		}
 	}
 	if result.BodiesReadyProgressError != nil {
 		syncLog.Warn("Delete sync bodies ready stage progress failed", "err", result.BodiesReadyProgressError)
+		if firstErr == nil {
+			firstErr = result.BodiesReadyProgressError
+		}
 	}
+	if firstErr == nil {
+		clear(ss.stagedDiskOwner)
+	}
+	return firstErr
+}
+
+func (ss *SyncService) markStagedDiskPreserved() {
+	ss.preserveStagedOnStop.Store(true)
+	ss.stageDiskMu.Lock()
+	for num, entry := range ss.stagedDiskOwner {
+		entry.preserved = true
+		ss.stagedDiskOwner[num] = entry
+	}
+	ss.stageDiskMu.Unlock()
 }
 
 func (ss *SyncService) pauseSync(peer *p2p.Peer, num uint64, err error) {
@@ -5640,6 +6068,7 @@ func (ss *SyncService) pauseSync(peer *p2p.Peer, num uint64, err error) {
 func (ss *SyncService) pauseAtStopHeight(height uint64) {
 	err := fmt.Errorf("%w: %d", ErrSyncStopHeightReached, height)
 	ss.pause.Enter(height, err)
+	ss.markStagedDiskPreserved()
 	ss.mu.Lock()
 	// Quiesce without deleting staged bodies above stopHeight so they remain
 	// preserved on disk for inspection as documented by SetStopAtHeight.
@@ -6079,7 +6508,7 @@ func (a syncSessionResetApplier) ResetBufferWait() {
 }
 
 func (a syncSessionResetApplier) DeleteStagedBodies() {
-	if a.service.isDraining() {
+	if a.service.isDraining() || a.service.preserveStagedOnStop.Load() {
 		return
 	}
 	a.service.deleteAllSyncBodies()
@@ -6163,7 +6592,7 @@ func (ss *SyncService) onFetchTimeout(seq uint64, peerID string) {
 
 func (ss *SyncService) onFetchTimeoutBound(gen uint64, targetPS *syncPeerState, seq uint64, peerID string) {
 	ss.mu.Lock()
-	if ss.stopping.Load() || !ss.syncing.Load() || ss.sessionGen != gen {
+	if ss.stopping.Load() || ss.pause.Paused() || !ss.syncing.Load() || ss.sessionGen != gen {
 		ss.mu.Unlock()
 		return
 	}
@@ -6738,6 +7167,9 @@ func (ss *SyncService) finishSyncInternalForGen(expectedGen uint64, waitDrain bo
 	}
 	ss.mu.Unlock()
 	if waitDrain {
+		if hook := ss.testBeforeFinishWait.Load(); hook != nil && *hook != nil {
+			(*hook)()
+		}
 		ss.waitForDrain()
 	}
 	ss.mu.Lock()

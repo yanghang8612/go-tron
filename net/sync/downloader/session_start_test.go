@@ -1,6 +1,7 @@
 package downloader
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 
@@ -997,6 +998,7 @@ type recordingSessionStartupApplier struct {
 	restore         StagedBodyRestoreResult
 	orderRepair     SyncPipelineProgressOrderRepairResult
 	orderIssues     []SyncPipelineProgressOrderIssue
+	orderReadErrors []SyncPipelineProgressOrderReadError
 	readyRefresh    StagedBodyReadyProgressRefresh
 }
 
@@ -1045,7 +1047,54 @@ func (a *recordingSessionStartupApplier) RepairSyncPipelineProgressOrder() SyncP
 func (a *recordingSessionStartupApplier) CheckSyncPipelineProgressOrder() SyncPipelineProgressOrderCheckResult {
 	a.calls = append(a.calls, recordedSessionStartupCall{action: SessionStartupCheckSyncPipelineOrder})
 	return SyncPipelineProgressOrderCheckResult{
-		Issues: append([]SyncPipelineProgressOrderIssue(nil), a.orderIssues...),
+		Issues:     append([]SyncPipelineProgressOrderIssue(nil), a.orderIssues...),
+		ReadErrors: append([]SyncPipelineProgressOrderReadError(nil), a.orderReadErrors...),
+	}
+}
+
+func TestNET24_ApplySessionStartupPlanInterruptsOnAllUnresolvedFailures(t *testing.T) {
+	plan := PlanSessionStartup(SessionStartupInput{Head: 10, RestoreLimit: 10})
+	cases := []struct {
+		name    string
+		applier *recordingSessionStartupApplier
+		wantErr SessionStartupStepAction
+	}{
+		{
+			name: "prune error during restore settlement",
+			applier: &recordingSessionStartupApplier{
+				restore: StagedBodyRestoreResult{NeedPruneTail: true, PruneError: errors.New("prune I/O error")},
+			},
+			wantErr: SessionStartupRestoreStagedBodies,
+		},
+		{
+			name: "ready refresh error during restore settlement",
+			applier: &recordingSessionStartupApplier{
+				restore: StagedBodyRestoreResult{NeedPruneTail: true, ReadyRefreshError: errors.New("ready refresh I/O error")},
+			},
+			wantErr: SessionStartupRestoreStagedBodies,
+		},
+		{
+			name: "storage I/O ReadError even when NeedPruneTail is set",
+			applier: &recordingSessionStartupApplier{
+				restore: StagedBodyRestoreResult{NeedPruneTail: true, ReadError: errors.New("transient disk I/O error")},
+			},
+			wantErr: SessionStartupRestoreStagedBodies,
+		},
+		{
+			name: "final pipeline-order read error",
+			applier: &recordingSessionStartupApplier{
+				orderReadErrors: []SyncPipelineProgressOrderReadError{{Stage: rawdb.StageSyncBodies, Err: errors.New("stage read failed")}},
+			},
+			wantErr: SessionStartupCheckSyncPipelineOrder,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := ApplySessionStartupPlan(plan, tc.applier)
+			if !res.Interrupted || res.ErrorStep != tc.wantErr {
+				t.Fatalf("ApplySessionStartupPlan = (interrupted=%v step=%v), want (true, %v)", res.Interrupted, res.ErrorStep, tc.wantErr)
+			}
+		})
 	}
 }
 

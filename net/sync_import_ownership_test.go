@@ -355,8 +355,12 @@ func TestNET25_AsyncCommitFailurePreservesUncommittedStagedBlocks(t *testing.T) 
 			ss.mu.Lock()
 			ss.initSessionLocked(time.Now())
 			seedBufferedSyncRange(t, ss, bc.CurrentBlock().Hash(), 1, 3)
+			blk3Hash := ss.blockBuffer[3].Hash
 			ss.targetHeadNum.Store(3)
 			ss.mu.Unlock()
+			if err := rawdb.WriteStageProgressWithHash(diskdb, rawdb.StageSyncBodies, 3, blk3Hash); err != nil {
+				t.Fatalf("write StageSyncBodies: %v", err)
+			}
 
 			wantErr := errors.New("injected async commitment failure at block 2")
 			core.SetCommitFoldHookForTest(func(number uint64) error {
@@ -374,16 +378,34 @@ func TestNET25_AsyncCommitFailurePreservesUncommittedStagedBlocks(t *testing.T) 
 			if got := bc.CurrentBlock().Number(); got != 1 {
 				t.Fatalf("canonical head = %d, want 1", got)
 			}
-			// Uncommitted blocks #2 and #3 (and any unflushed #1) MUST remain staged in Pebble!
+			// Uncommitted blocks #2 and #3 MUST remain staged in Pebble immediately
+			// after the failed commit barrier AND after orderly ss.Stop() shutdown!
 			for _, num := range []uint64{2, 3} {
 				if _, ok, err := rawdb.ReadSyncStagedBlock(diskdb, num); err != nil || !ok {
 					t.Fatalf("uncommitted block #%d staged ok=%v err=%v, want preserved in Pebble after async commit failure", num, ok, err)
 				}
 			}
 
+			// Exercise production shutdown path (cmd/gtron/main.go calls syncService.Stop()
+			// before closing BlockChain): Stop() MUST preserve uncommitted staged rows
+			// and consistent SyncBodies / SyncBodiesReady progress markers!
+			ss.Stop()
+			for _, num := range []uint64{2, 3} {
+				if _, ok, err := rawdb.ReadSyncStagedBlock(diskdb, num); err != nil || !ok {
+					t.Fatalf("uncommitted block #%d wiped by ss.Stop(): ok=%v err=%v", num, ok, err)
+				}
+			}
+			if row, ok, err := rawdb.ReadStageProgressRow(diskdb, rawdb.StageSyncBodies); err != nil || !ok || row.BlockNum < 3 {
+				t.Fatalf("StageSyncBodies after ss.Stop() = (%+v, ok=%v, err=%v), want >= 3", row, ok, err)
+			}
+			if row, ok, err := rawdb.ReadStageProgressRow(diskdb, rawdb.StageSyncBodiesReady); err != nil || !ok || row.BlockNum != 3 {
+				t.Fatalf("StageSyncBodiesReady after ss.Stop() = (%+v, ok=%v, err=%v), want 3", row, ok, err)
+			}
+
 			// Close the failed BlockChain (whose async worker latched wantErr),
 			// clear the fault, and reopen on the same DB to verify clean recovery
-			// directly from preserved staged rows without losing any uncommitted block.
+			// directly from preserved staged rows without losing any uncommitted block
+			// or refetching from peers.
 			_ = bc.Close()
 			core.SetCommitFoldHookForTest(nil)
 			bc2, err := core.NewBlockChain(diskdb, state.NewDatabase(diskdb), params.MainnetChainConfig)
@@ -395,10 +417,11 @@ func TestNET25_AsyncCommitFailurePreservesUncommittedStagedBlocks(t *testing.T) 
 			reopenHead := bc2.CurrentBlock().Number()
 			wantRestored := int(3 - reopenHead)
 			recovered := NewSyncService(bc2, nil)
+			defer recovered.Stop()
 			recovered.mu.Lock()
 			if !recovered.initSessionLocked(time.Now()) {
 				recovered.mu.Unlock()
-				t.Fatal("recovery initSessionLocked failed")
+				t.Fatal("recovery initSessionLocked failed after preserved async-failure Stop()")
 			}
 			restoredCount := len(recovered.blockBuffer)
 			recovered.mu.Unlock()

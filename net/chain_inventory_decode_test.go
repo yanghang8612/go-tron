@@ -270,20 +270,28 @@ func BenchmarkNET51_HandleChainInventory2000(b *testing.B) {
 	payload := chainInventoryFixture(b, maxChainInventorySize)
 	b.ReportAllocs()
 	b.ResetTimer()
-	for b.Loop() {
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
 		ss.mu.Lock()
+		ss.doReset()
 		ss.initSessionLocked(time.Now())
 		ps, _ := ss.addPeerStateLocked(peer)
 		ps.chainRequested = true
 		ps.chainRequestHead = 0
 		ss.mu.Unlock()
+		b.StartTimer()
+
 		ss.HandleChainInventory(peer, payload)
+
+		b.StopTimer()
 		ss.mu.Lock()
 		gotTip := ps.lastInventoryNum
 		gotQueued := len(ps.fetchList) + ps.inflight
+		ss.doReset()
 		ss.mu.Unlock()
 		if gotTip != maxChainInventorySize || gotQueued != maxChainInventorySize {
 			b.Fatalf("HandleChainInventory did not ingest full window: tip=%d queued=%d want %d", gotTip, gotQueued, maxChainInventorySize)
 		}
+		b.StartTimer()
 	}
 }

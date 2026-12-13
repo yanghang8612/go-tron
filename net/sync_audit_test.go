@@ -3,6 +3,7 @@ package net
 import (
 	"errors"
 	stdnet "net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -68,6 +69,54 @@ func TestNET03_SinglePeerFetchTimeoutDisconnectsForRecycle(t *testing.T) {
 	}
 	if ss.IsSyncing() {
 		t.Fatal("expected sync session to reset after sole peer timeout")
+	}
+
+	// Reconnect sole peer on a fresh TCP connection (same ID): lastRemoteSyncTip
+	// is cleared on the new connection, StartSync succeeds, and block #1 imports!
+	h.OnPeerDisconnected(peer)
+	r1, r2 := stdnet.Pipe()
+	defer r2.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			if _, err := r2.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	reconn := p2p.NewPeer(r1, peer.ID(), false, h)
+	reconn.Start()
+	defer reconn.Stop()
+	h.mu.Lock()
+	h.peers[reconn.ID()] = &peerState{
+		peer:      reconn,
+		connState: peerStateHandshaked,
+		rl:        p2p.NewRateLimiter(),
+		headNum:   500,
+	}
+	h.mu.Unlock()
+
+	if !h.canSendFreshSyncChain(reconn, 0) {
+		t.Fatal("reconnected sole peer still blocked by prior connection's lastRemoteSyncTip")
+	}
+	ss.StartSyncWithReason(reconn, "sole-peer-reconnect")
+	if !ss.IsSyncPeer(reconn.ID()) {
+		t.Fatal("reconnected sole peer failed to start fresh sync session")
+	}
+	b1 := stubBlock(1, bc.CurrentBlock().Hash())
+	invPayload, _ := proto.Marshal(&corepb.ChainInventory{
+		Ids: []*corepb.ChainInventory_BlockId{
+			{Hash: bc.CurrentBlock().Hash().Bytes(), Number: 0},
+			{Hash: b1.Hash().Bytes(), Number: 1},
+		},
+		RemainNum: 0,
+	})
+	ss.HandleChainInventory(reconn, invPayload)
+	if !ss.HandleRawBlock(reconn, rawOf(t, b1)) {
+		t.Fatal("reconnected sole peer block #1 was not consumed")
+	}
+	if got := bc.CurrentBlock().Number(); got != 1 {
+		t.Fatalf("canonical head after reconnected sole peer sync = %d, want 1", got)
 	}
 }
 
@@ -204,31 +253,49 @@ func TestNET08_ForkBlockDrainLifecycleLostWakeupAndStop(t *testing.T) {
 		t.Fatalf("head = %d after post-Stop triggerDrain, want 0", bc.CurrentBlock().Number())
 	}
 
-	// (b) Lost-wakeup test: hold forkDrainRunning=true, queue a linkable fork block,
-	// call triggerForkBlockDrain() (sets forkDrainPending=true), then let a real
-	// run drain both blocks.
+	// (b) Deterministic lost-wakeup test: pause the fork-drain worker via
+	// testAfterForkDrainScan AFTER its empty scan and BEFORE it re-locks forkMu
+	// to exit, enqueue f1+f2 in that exact window, release the barrier, and
+	// verify the worker re-scans and drains both blocks without losing wakeup.
 	bc2 := makeTestChain(t)
 	ss2 := NewSyncService(bc2, nil)
+	defer ss2.Stop()
 	f1 := stubBlock(1, bc2.CurrentBlock().Hash())
 	f2 := stubBlock(2, f1.Hash())
 
+	afterScan := make(chan struct{})
+	releaseScan := make(chan struct{})
+	var scanOnce sync.Once
+	scanHook := func() {
+		scanOnce.Do(func() {
+			close(afterScan)
+			<-releaseScan
+		})
+	}
+	ss2.testAfterForkDrainScan.Store(&scanHook)
+
+	// Start worker with an empty forkBlocks map so its first scan returns 0.
+	ss2.triggerForkBlockDrain()
+	select {
+	case <-afterScan:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for fork-drain post-scan barrier")
+	}
+
+	// Enqueue f1 and f2 right inside the exit window and call triggerForkBlockDrain.
 	ss2.forkMu.Lock()
 	ss2.forkBlocks = map[tcommon.Hash]bufferedForkBlock{
 		f1.Hash(): {block: f1},
+		f2.Hash(): {block: f2},
 	}
 	ss2.forkMu.Unlock()
-
 	ss2.triggerForkBlockDrain()
-	// Immediately enqueue f2 while worker may be running or finishing.
-	ss2.forkMu.Lock()
-	ss2.forkBlocks[f2.Hash()] = bufferedForkBlock{block: f2}
-	ss2.forkMu.Unlock()
-	ss2.triggerForkBlockDrain()
+	close(releaseScan)
 
 	if !waitUntil(3*time.Second, func() bool {
 		return bc2.CurrentBlock().Number() == 2
 	}) {
-		t.Fatalf("fork block drain lost wakeup: head = %d, want 2", bc2.CurrentBlock().Number())
+		t.Fatalf("fork block drain lost wakeup in post-scan exit window: head = %d, want 2", bc2.CurrentBlock().Number())
 	}
 
 	// (c) Stress concurrent triggerForkBlockDrain + Stop under -race.
@@ -302,6 +369,114 @@ func TestNET09_StartSyncAndTimersDoNotOutliveStop(t *testing.T) {
 		c2.Close()
 		h.Stop()
 	}
+
+	// Deterministic Stop() join barrier for: (a) already-fired fetch + delay
+	// timer callbacks, (b) already-admitted StartSyncWithReason in post-lock
+	// dispatch, and (c) paused-state guard in onFetchTimeoutBound.
+	bc := makeTestChain(t)
+	h := NewTronHandler(bc, txpool.New(), nil)
+	defer h.Stop()
+	ss := NewSyncService(bc, h)
+	h.SetSyncService(ss)
+
+	peer, closePeer := testPeer(t, "stop-join-peer:18888")
+	defer closePeer()
+	h.mu.Lock()
+	h.peers[peer.ID()] = &peerState{peer: peer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 100}
+	h.mu.Unlock()
+
+	cbEntered := make(chan struct{}, 2)
+	cbRelease := make(chan struct{})
+	go ss.runTimerCallback(func() {
+		cbEntered <- struct{}{}
+		<-cbRelease
+	})
+	go ss.runTimerCallback(func() {
+		cbEntered <- struct{}{}
+		<-cbRelease
+	})
+
+	startEntered := make(chan struct{})
+	startRelease := make(chan struct{})
+	var startOnce sync.Once
+	blockSend := func(p *p2p.Peer, code byte, _ []byte) bool {
+		if code == p2p.MsgSyncBlockChain {
+			startOnce.Do(func() {
+				close(startEntered)
+				<-startRelease
+			})
+		}
+		return true
+	}
+	prevHook := testPeerTrySendHook.Swap(&blockSend)
+	defer testPeerTrySendHook.Store(prevHook)
+
+	startDone := make(chan struct{})
+	go func() {
+		defer close(startDone)
+		ss.StartSyncWithReason(peer, "join-barrier")
+	}()
+
+	for range 2 {
+		select {
+		case <-cbEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for timer callbacks to enter barrier")
+		}
+	}
+	select {
+	case <-startEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StartSyncWithReason to enter post-lock dispatch barrier")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		ss.Stop()
+	}()
+	select {
+	case <-stopDone:
+		t.Fatal("Stop() returned before in-flight timer callbacks and StartSyncWithReason exited")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(cbRelease)
+	select {
+	case <-stopDone:
+		t.Fatal("Stop() returned before admitted StartSyncWithReason finished dispatch")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(startRelease)
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop() did not finish after callbacks and StartSyncWithReason exited")
+	}
+	<-startDone
+
+	// Verify onFetchTimeoutBound is a no-op when sync is paused.
+	bcP := makeTestChain(t)
+	ssP := NewSyncService(bcP, nil)
+	defer ssP.Stop()
+	pP, closeP := testPeer(t, "paused-timeout-peer:18888")
+	defer closeP()
+	ssP.mu.Lock()
+	ssP.initSessionLocked(time.Now())
+	psP, _ := ssP.addPeerStateLocked(pP)
+	psP.inflight = 1
+	ssP.armPeerFetchTimerLocked(psP)
+	genP, seqP := ssP.sessionGen, psP.fetchSeq
+	ssP.mu.Unlock()
+	ssP.pause.Enter(1, errors.New("paused"))
+	ssP.onFetchTimeoutBound(genP, psP, seqP, pP.ID())
+	ssP.mu.Lock()
+	stillPresent := ssP.peers[pP.ID()] == psP
+	ssP.mu.Unlock()
+	if !stillPresent {
+		t.Fatal("onFetchTimeoutBound mutated peer state while paused")
+	}
 }
 
 // TestNET11_StaleFetchChainReconnectAndDelayTimersIgnored verifies:
@@ -354,14 +529,20 @@ func TestNET11_StaleFetchChainReconnectAndDelayTimersIgnored(t *testing.T) {
 	ps2.fetchSeq = staleSeq // deliberately collide sequence number!
 	ss.armPeerFetchTimerLocked(ps2)
 	newSeq := ps2.fetchSeq
+	wantTimer := ps2.fetchTimer
+	wantDeadline := ps2.fetchDeadline
 	ss.mu.Unlock()
 
 	ss.onFetchTimeoutBound(oldGen, ps1, newSeq, p2.ID())
 	ss.mu.Lock()
 	alive := ss.peers[p2.ID()] == ps2
+	gotSeq := ps2.fetchSeq
+	gotTimer := ps2.fetchTimer
+	gotDeadline := ps2.fetchDeadline
 	ss.mu.Unlock()
-	if !alive {
-		t.Fatal("stale timer from prior peer instance killed replacement peer with same ID")
+	if !alive || gotSeq != newSeq || gotTimer != wantTimer || !gotDeadline.Equal(wantDeadline) {
+		t.Fatalf("stale timer from prior peer instance mutated replacement peer: alive=%v seq=%d/%d timerSame=%v deadlineSame=%v",
+			alive, gotSeq, newSeq, gotTimer == wantTimer, gotDeadline.Equal(wantDeadline))
 	}
 
 	// (c) Stale delay timer firing after re-arm must not clear newer fetchDelayTimer.
@@ -469,6 +650,84 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 	h.mu.RUnlock()
 	if !sentAt.IsZero() {
 		t.Fatalf("dropped sendSyncBlockChain recorded lastSyncChainSentAt=%v", sentAt)
+	}
+
+	// 3. Real StartSyncWithReason with failed initial SYNC_BLOCK_CHAIN must NOT
+	// set initialSyncRequested or quarantine peer on disconnect; once retry
+	// succeeds, a subsequent silent disconnect DOES quarantine peer.
+	srv := p2p.NewServer(p2p.ServerConfig{ListenAddr: "127.0.0.1:0"}, h)
+	h.SetServer(srv)
+	pInit, closeInit := testPeer(t, "127.0.0.1:1")
+	defer closeInit()
+	h.mu.Lock()
+	h.peers[pInit.ID()] = &peerState{peer: pInit, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 100}
+	h.mu.Unlock()
+	ss.mu.Lock()
+	ss.doReset()
+	ss.mu.Unlock()
+
+	ss.StartSyncWithReason(pInit, "initial-drop-test")
+	ss.mu.Lock()
+	psInit := ss.peers[pInit.ID()]
+	initReqAfterDrop := psInit != nil && psInit.initialSyncRequested
+	chainReqAfterDrop := psInit != nil && psInit.chainRequested
+	ss.mu.Unlock()
+	if initReqAfterDrop || chainReqAfterDrop {
+		t.Fatalf("failed initial StartSyncWithReason set initialSyncRequested=%v chainRequested=%v, want false/false", initReqAfterDrop, chainReqAfterDrop)
+	}
+	ss.PeerDisconnected(pInit)
+	if err := srv.AddPeer(pInit.ID()); err != nil && strings.Contains(err.Error(), "quarantined") {
+		t.Fatalf("peer was falsely quarantined after unsent initial SYNC_BLOCK_CHAIN: %v", err)
+	}
+
+	// Now allow retry send to succeed -> initialSyncRequested becomes true -> silent disconnect quarantines peer.
+	allowAll := func(_ *p2p.Peer, _ byte, _ []byte) bool { return true }
+	testPeerTrySendHook.Store(&allowAll)
+	ss.StartSyncWithReason(pInit, "initial-retry-success")
+	ss.mu.Lock()
+	psRetry := ss.peers[pInit.ID()]
+	initReqAfterRetry := psRetry != nil && psRetry.initialSyncRequested
+	ss.mu.Unlock()
+	if !initReqAfterRetry {
+		t.Fatal("successful initial SYNC_BLOCK_CHAIN retry did not set initialSyncRequested=true")
+	}
+	ss.PeerDisconnected(pInit)
+	if err := srv.AddPeer(pInit.ID()); err == nil || !strings.Contains(err.Error(), "quarantined") {
+		t.Fatalf("expected silent disconnect after delivered initial SYNC_BLOCK_CHAIN to quarantine peer, got err=%v", err)
+	}
+
+	// 4. Stale outboundSyncRequest from session 1 failing AFTER session 2 started
+	// with the same peer and same block hash must NOT cancel session 2's request!
+	testPeerTrySendHook.Store(&hook)
+	ss.mu.Lock()
+	ss.initSessionLocked(time.Now())
+	gen1 := ss.sessionGen
+	ps1, _ := ss.addPeerStateLocked(peer)
+	ps1.chainSeq = 1
+	staleChainReq := outboundSyncRequest{peer: peer, peerState: ps1, sessionGen: gen1, reqSeq: 1, chain: true}
+	staleFetchReq := outboundSyncRequest{peer: peer, peerState: ps1, sessionGen: gen1, reqSeq: 1, blocks: []types.BlockID{bid}}
+
+	// Advance to session 2 with the exact same peer and identical pending hash + chain request.
+	ss.initSessionLocked(time.Now())
+	ps2, _ := ss.addPeerStateLocked(peer)
+	ps2.chainRequested = true
+	ps2.chainSeq = 1
+	ps2.inflight = 1
+	ps2.pending[bid.Hash] = bid.Num
+	ps2.pendingIDs[bid.Hash] = bid
+	ps2.pendingReqSeq[bid.Hash] = 1
+	ps2.requestedHashes[bid.Hash] = bid.Num
+	ss.requested[bid.Hash] = peer.ID()
+	ss.mu.Unlock()
+
+	ss.sendSyncBlockChainForReq(staleChainReq)
+	ss.sendFetchBlocksReq(staleFetchReq)
+
+	ss.mu.Lock()
+	stillPending := ps2.inflight == 1 && ps2.pending[bid.Hash] == bid.Num && ps2.chainRequested
+	ss.mu.Unlock()
+	if !stillPending {
+		t.Fatal("stale session-1 outboundSyncRequest rollback cancelled session-2 request state")
 	}
 }
 
@@ -622,10 +881,20 @@ func TestNET19_FinishSyncAsyncAndAbortsOnNewlyAdmittedWork(t *testing.T) {
 	gen := ss.sessionGen
 	ss.mu.Unlock()
 
-	// Simulate an active drain holding ss.draining=true so waitForDrain blocks.
+	// Simulate an active drain holding ss.draining=true so waitForDrain blocks,
+	// and use testBeforeFinishWait to prove the finish worker entered its
+	// off-lock wait BEFORE admitting new session work.
 	ss.drainMu.Lock()
 	ss.draining = true
 	ss.drainMu.Unlock()
+
+	inFinishWait := make(chan struct{})
+	var finishOnce sync.Once
+	finishHook := func() {
+		finishOnce.Do(func() { close(inFinishWait) })
+	}
+	ss.testBeforeFinishWait.Store(&finishHook)
+	t.Cleanup(func() { ss.testBeforeFinishWait.Store(nil) })
 
 	// Send terminal empty-work CHAIN_INVENTORY from p1; HandleChainInventory must
 	// dispatch finishSync asynchronously and return immediately!
@@ -646,6 +915,11 @@ func TestNET19_FinishSyncAsyncAndAbortsOnNewlyAdmittedWork(t *testing.T) {
 		ss.drainCond.Broadcast()
 		ss.drainMu.Unlock()
 		t.Fatal("HandleChainInventory blocked peer.readLoop waiting on waitForDrain")
+	}
+	select {
+	case <-inFinishWait:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async finish worker to enter off-lock waitForDrain")
 	}
 
 	// While finish worker is blocked in waitForDrain, admit p2 with pending work on the SAME sessionGen!
@@ -678,96 +952,315 @@ func TestNET19_FinishSyncAsyncAndAbortsOnNewlyAdmittedWork(t *testing.T) {
 
 // TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace verifies:
 // (a) IsSyncing() and ss.mu never block while handleFetchedBlock is paused in Pebble staging I/O,
-// (b) a session reset during off-lock staging cleans up the stale orphan row without affecting the new session.
+// (b) a session reset without replacement cleans up the stale orphan row,
+// (c) identical-hash replacement preserves the new session's reservation and disk row,
+// (d) different-hash replacement at the same height preserves the new session's reservation and disk row,
+// (e) non-stale completion when block #1 was already committed while unlocked does not re-buffer it.
 func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
-	bc := makeTestChain(t)
-	ss := NewSyncService(bc, nil)
-	defer ss.Stop()
+	// (a) & (b): IsSyncing() and ss.mu.Lock() do not block during Pebble I/O;
+	// stale completion after reset without replacement cleans up its own orphan row.
+	{
+		bc := makeTestChain(t)
+		ss := NewSyncService(bc, nil)
+		defer ss.Stop()
 
-	p1, close1 := testPeer(t, "stage-p1:18888")
-	defer close1()
+		p1, close1 := testPeer(t, "stage-p1:18888")
+		defer close1()
 
-	block1 := stubBlock(1, bc.CurrentBlock().Hash())
-	raw1 := rawOf(t, block1)
+		block1 := stubBlock(1, bc.CurrentBlock().Hash())
+		raw1 := rawOf(t, block1)
 
-	ss.mu.Lock()
-	ss.initSessionLocked(time.Now())
-	ps1, _ := ss.addPeerStateLocked(p1)
-	ps1.inflight = 1
-	ps1.pending[block1.Hash()] = 1
-	ps1.pendingIDs[block1.Hash()] = block1.ID()
-	ss.requested[block1.Hash()] = p1.ID()
-	ss.mu.Unlock()
+		ss.mu.Lock()
+		ss.initSessionLocked(time.Now())
+		ps1, _ := ss.addPeerStateLocked(p1)
+		markPendingLocked(ss, ps1, block1.ID())
+		ss.mu.Unlock()
 
-	inStage := make(chan struct{})
-	releaseStage := make(chan struct{})
-	var once sync.Once
-	hook := func(num uint64) {
-		if num == 1 {
-			once.Do(func() {
-				close(inStage)
-				<-releaseStage
-			})
+		inStage := make(chan struct{})
+		releaseStage := make(chan struct{})
+		afterStage := make(chan struct{})
+		releaseAfter := make(chan struct{})
+		var onceIn, onceAfter sync.Once
+		inHook := func(num uint64) {
+			if num == 1 {
+				onceIn.Do(func() {
+					close(inStage)
+					<-releaseStage
+				})
+			}
+		}
+		afterHook := func(num uint64) {
+			if num == 1 {
+				onceAfter.Do(func() {
+					close(afterStage)
+					<-releaseAfter
+				})
+			}
+		}
+		ss.testStageBodyHook.Store(&inHook)
+		ss.testAfterStageBodyHook.Store(&afterHook)
+		t.Cleanup(func() {
+			ss.testStageBodyHook.Store(nil)
+			ss.testAfterStageBodyHook.Store(nil)
+			for _, ch := range []chan struct{}{releaseStage, releaseAfter} {
+				select {
+				case <-ch:
+				default:
+					close(ch)
+				}
+			}
+		})
+
+		done := make(chan struct{})
+		go func() {
+			ss.HandleRawBlock(p1, raw1)
+			close(done)
+		}()
+
+		select {
+		case <-inStage:
+		case <-time.After(3 * time.Second):
+			t.Fatal("staging hook was not reached")
+		}
+
+		// Window 1: IsSyncing() and ss.mu.Lock() MUST NOT block while Pebble I/O runs.
+		if !ss.IsSyncing() {
+			t.Fatal("IsSyncing() = false while active session is staging")
+		}
+		muAcquired := make(chan struct{})
+		go func() {
+			ss.mu.Lock()
+			ss.mu.Unlock()
+			close(muAcquired)
+		}()
+		select {
+		case <-muAcquired:
+		case <-time.After(500 * time.Millisecond):
+			close(releaseStage)
+			t.Fatal("ss.mu was held across Pebble staging I/O")
+		}
+
+		// Let Pebble write complete and pause BEFORE handleFetchedBlock re-acquires ss.mu.
+		close(releaseStage)
+		select {
+		case <-afterStage:
+		case <-time.After(3 * time.Second):
+			t.Fatal("post-staging hook was not reached")
+		}
+
+		// Quiesce/reset session 1 (leaving row #1 on disk) before stale completion resumes.
+		ss.mu.Lock()
+		syncdl.ApplySessionResetPlan(syncdl.PlanSessionQuiesce(), syncSessionResetApplier{service: ss})
+		ss.mu.Unlock()
+
+		close(releaseAfter)
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("handleFetchedBlock did not complete after releasing post-stage hook")
+		}
+		if _, ok, err := rawdb.ReadSyncStagedBlock(bc.DB(), 1); err != nil || ok {
+			t.Fatalf("stale orphan staged block #1 after reset ok=%v err=%v, want cleaned up", ok, err)
 		}
 	}
-	ss.testStageBodyHook.Store(&hook)
-	t.Cleanup(func() {
-		ss.testStageBodyHook.Store(nil)
+
+	// (c) & (d): Same-hash AND different-hash replacement session ownership must
+	// survive a stale completion from session 1 (both staging reservation and disk row!).
+	for _, sameHash := range []bool{true, false} {
+		name := "different-hash-replacement"
+		if sameHash {
+			name = "same-hash-replacement"
+		}
+		t.Run(name, func(t *testing.T) {
+			bc := makeTestChain(t)
+			ss := NewSyncService(bc, nil)
+			defer ss.Stop()
+
+			p1, close1 := testPeer(t, "stage-old:18888")
+			defer close1()
+			p2, close2 := testPeer(t, "stage-new:18888")
+			defer close2()
+
+			// Use block #2 (above frontier #1) so HandleRawBlock stages it on disk
+			// without triggering immediate synchronous drain/import of #2!
+			b1 := stubBlock(1, bc.CurrentBlock().Hash())
+			bOld := stubBlock(2, b1.Hash())
+			bNew := bOld
+			if !sameHash {
+				pb := stubBlock(2, b1.Hash()).Proto()
+				pb.BlockHeader.RawData.Timestamp = 99999
+				bNew = types.NewBlockFromPB(pb)
+			}
+
+			ss.mu.Lock()
+			ss.initSessionLocked(time.Now())
+			ps1, _ := ss.addPeerStateLocked(p1)
+			markPendingLocked(ss, ps1, bOld.ID())
+			ss.mu.Unlock()
+
+			afterStage := make(chan struct{})
+			releaseAfter := make(chan struct{})
+			var once sync.Once
+			hook := func(num uint64) {
+				if num == 2 {
+					once.Do(func() {
+						close(afterStage)
+						<-releaseAfter
+					})
+				}
+			}
+			ss.testAfterStageBodyHook.Store(&hook)
+			t.Cleanup(func() {
+				ss.testAfterStageBodyHook.Store(nil)
+				select {
+				case <-releaseAfter:
+				default:
+					close(releaseAfter)
+				}
+			})
+
+			oldDone := make(chan struct{})
+			go func() {
+				ss.HandleRawBlock(p1, rawOf(t, bOld))
+				close(oldDone)
+			}()
+			select {
+			case <-afterStage:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for old staging completion pause")
+			}
+			ss.testAfterStageBodyHook.Store(nil)
+
+			// Session 2 starts and takes ownership of #2 (same or different hash),
+			// AND holds an active staging reservation at #2.
+			ss.mu.Lock()
+			ss.initSessionLocked(time.Now())
+			gen2 := ss.sessionGen
+			ps2, _ := ss.addPeerStateLocked(p2)
+			markPendingLocked(ss, ps2, bNew.ID())
+			ss.mu.Unlock()
+
+			// Stage bNew through session 2 so disk row is owned by session 2.
+			if !ss.HandleRawBlock(p2, rawOf(t, bNew)) {
+				t.Fatal("session 2 failed to accept replacement block #2")
+			}
+			// Also install a synthetic active reservation for session 2 at #2 to
+			// verify old completion does NOT clear session 2's stagingNum/stagingHash!
+			ss.mu.Lock()
+			ss.nextStageOp++
+			res2 := stagingReservation{hash: bNew.Hash(), sessionGen: gen2, opToken: ss.nextStageOp}
+			ss.stagingNum[2] = res2
+			ss.stagingHash[bNew.Hash()] = res2
+			ss.mu.Unlock()
+
+			// Release stale session 1 completion.
+			close(releaseAfter)
+			<-oldDone
+
+			// Verify session 2's reservation AND persisted disk row are intact!
+			ss.mu.Lock()
+			gotResNum, okNum := ss.stagingNum[2]
+			gotResHash, okHash := ss.stagingHash[bNew.Hash()]
+			ss.mu.Unlock()
+			if !okNum || gotResNum != res2 || !okHash || gotResHash != res2 {
+				t.Fatalf("stale session 1 cleared session 2 reservation: num=(%+v,%v) hash=(%+v,%v) want %+v",
+					gotResNum, okNum, gotResHash, okHash, res2)
+			}
+			row, ok, err := rawdb.ReadSyncStagedBlockMetadata(bc.DB(), 2)
+			if err != nil || !ok || row.Hash != bNew.Hash() {
+				t.Fatalf("stale session 1 wiped/corrupted session 2 staged block #2: row=%+v ok=%v err=%v", row, ok, err)
+			}
+		})
+	}
+
+	// (e) Non-stale completion when block #1 was already committed while unlocked
+	// must NOT re-insert #1 into blockBuffer/bufferedHash/bufferedBytes.
+	t.Run("already-committed-while-unlocked", func(t *testing.T) {
+		bc := makeTestChain(t)
+		ss := NewSyncService(bc, nil)
+		defer ss.Stop()
+
+		p1, close1 := testPeer(t, "stage-committed:18888")
+		defer close1()
+		b1 := stubBlock(1, bc.CurrentBlock().Hash())
+
+		ss.mu.Lock()
+		ss.initSessionLocked(time.Now())
+		ps1, _ := ss.addPeerStateLocked(p1)
+		markPendingLocked(ss, ps1, b1.ID())
+		ss.mu.Unlock()
+
+		afterStage := make(chan struct{})
+		releaseAfter := make(chan struct{})
+		var once sync.Once
+		hook := func(num uint64) {
+			if num == 1 {
+				once.Do(func() {
+					close(afterStage)
+					<-releaseAfter
+				})
+			}
+		}
+		ss.testAfterStageBodyHook.Store(&hook)
+		t.Cleanup(func() {
+			ss.testAfterStageBodyHook.Store(nil)
+			select {
+			case <-releaseAfter:
+			default:
+				close(releaseAfter)
+			}
+		})
+
+		done := make(chan struct{})
+		go func() {
+			ss.HandleRawBlock(p1, rawOf(t, b1))
+			close(done)
+		}()
 		select {
-		case <-releaseStage:
-		default:
-			close(releaseStage)
+		case <-afterStage:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for post-stage barrier")
+		}
+
+		// Commit b1 to canonical chain while handleFetchedBlock is unlocked (same session!).
+		if err := bc.InsertBlockWithoutVerify(b1); err != nil {
+			t.Fatalf("insert b1: %v", err)
+		}
+
+		close(releaseAfter)
+		<-done
+
+		ss.mu.Lock()
+		_, inBuf := ss.blockBuffer[1]
+		_, inHash := ss.bufferedHash[b1.Hash()]
+		bufBytes := ss.bufferedBytes
+		ss.mu.Unlock()
+		if inBuf || inHash || bufBytes != 0 {
+			t.Fatalf("already-committed block #1 was re-buffered: inBuf=%v inHash=%v bufferedBytes=%d", inBuf, inHash, bufBytes)
 		}
 	})
-
-	done := make(chan struct{})
-	go func() {
-		ss.HandleRawBlock(p1, raw1)
-		close(done)
-	}()
-
-	select {
-	case <-inStage:
-	case <-time.After(3 * time.Second):
-		t.Fatal("staging hook was not reached")
-	}
-
-	// (a) IsSyncing() and ss.mu.Lock() MUST NOT block while Pebble staging is paused!
-	if !ss.IsSyncing() {
-		t.Fatal("IsSyncing() = false while active session is staging")
-	}
-	muAcquired := make(chan struct{})
-	go func() {
-		ss.mu.Lock()
-		// (b) Reset session while old staging write is still in flight.
-		ss.doReset()
-		ss.mu.Unlock()
-		close(muAcquired)
-	}()
-	select {
-	case <-muAcquired:
-	case <-time.After(500 * time.Millisecond):
-		close(releaseStage)
-		t.Fatal("ss.mu was held across Pebble staging I/O")
-	}
-
-	close(releaseStage)
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("handleFetchedBlock did not complete after releasing staging hook")
-	}
-
-	// Stale session's orphan staged block must not leak into DB or memory.
-	if _, ok, err := rawdb.ReadSyncStagedBlock(bc.DB(), 1); err != nil || ok {
-		t.Fatalf("stale orphan staged block #1 after reset ok=%v err=%v, want cleaned up", ok, err)
-	}
 }
 
-// TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock verifies that a
-// stale decode failure from session 1 never deletes a replacement staged block
-// at the same height written by session 2.
+// failingGetDB injects a transient Get error on targeted keys (e.g. staged block
+// metadata lookups) to verify NET-21/NET-22 preserve staged rows on storage I/O errors.
+type failingGetDB struct {
+	ethdb.Database
+	failNextGet atomic.Bool
+}
+
+func (d *failingGetDB) Get(key []byte) ([]byte, error) {
+	if d.failNextGet.Load() {
+		return nil, errors.New("injected transient metadata read error")
+	}
+	return d.Database.Get(key)
+}
+
+// TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock verifies:
+// (a) a stale decode failure from session 1 driven through production
+// drainBufferedBlocksOnce never deletes a replacement staged block #1 written by session 2,
+// (b) a transient metadata read error preserves the staged row and propagates error.
 func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
+	// (a) Production drainBufferedBlocksOnce caller with stale decode vs replacement row.
 	bc := makeTestChain(t)
 	ss := NewSyncService(bc, nil)
 	defer ss.Stop()
@@ -775,7 +1268,6 @@ func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
 	pBad, closeBad := testPeer(t, "bad-decode-peer:18888")
 	defer closeBad()
 
-	// Session 1 stages a malformed block at #1.
 	badHash := tcommon.Hash{0xde, 0xad}
 	ss.mu.Lock()
 	ss.initSessionLocked(time.Now())
@@ -792,8 +1284,6 @@ func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
 		t.Fatal("expected decode error for malformed bytes")
 	}
 
-	// Before session 1 commits the decode failure, session resets and session 2
-	// stages a valid replacement block #1 in Pebble.
 	goodBlock1 := stubBlock(1, bc.CurrentBlock().Hash())
 	ss.mu.Lock()
 	ss.doReset()
@@ -803,17 +1293,113 @@ func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
 		t.Fatalf("write replacement staged block #1: %v", err)
 	}
 
-	// Now session 1's stale decode result attempts to commit.
 	_, stale, err := ss.commitDecodedBufferedBatchGen(&batch, decode, gen1, time.Now())
-	if err != nil {
-		t.Fatalf("stale commitDecodedBufferedBatchGen err = %v, want nil", err)
-	}
-	if !stale {
-		t.Fatal("expected stale=true for superseded sessionGen")
+	if err != nil || !stale {
+		t.Fatalf("stale commitDecodedBufferedBatchGen = (stale=%v, err=%v), want (true, nil)", stale, err)
 	}
 	row, ok, readErr := rawdb.ReadSyncStagedBlockMetadata(bc.DB(), 1)
 	if readErr != nil || !ok || row.Hash != goodBlock1.Hash() {
 		t.Fatalf("replacement staged block #1 was wiped or corrupted: row=%+v ok=%v err=%v", row, ok, readErr)
+	}
+
+	// Drive production drainBufferedBlocksOnce: pause session 1 AFTER off-lock
+	// decode fails on malformed #1 and BEFORE commitDecodedBufferedBatchGen,
+	// reset & start session 2 staging replacement goodBlock1 on disk, resume
+	// session 1's drain -> stale decode must NOT delete session 2's row #1!
+	ss.mu.Lock()
+	ss.doReset()
+	ss.initSessionLocked(time.Now())
+	ss.blockBuffer[1] = badEntry
+	ss.bufferedHash[badHash] = struct{}{}
+	ss.blockPath[1] = badHash
+	ss.mu.Unlock()
+
+	beforeCommit := make(chan struct{})
+	releaseCommit := make(chan struct{})
+	var commitOnce sync.Once
+	commitHook := func() {
+		commitOnce.Do(func() {
+			close(beforeCommit)
+			<-releaseCommit
+		})
+	}
+	ss.testBeforeDecodeCommit.Store(&commitHook)
+	t.Cleanup(func() {
+		ss.testBeforeDecodeCommit.Store(nil)
+		select {
+		case <-releaseCommit:
+		default:
+			close(releaseCommit)
+		}
+	})
+
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		ss.drainBufferedBlocksOnce()
+	}()
+	select {
+	case <-beforeCommit:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for production drain beforeDecodeCommit barrier")
+	}
+	ss.testBeforeDecodeCommit.Store(nil)
+
+	// Session 2 replaces session 1 and stages valid goodBlock1 at #1.
+	ss.mu.Lock()
+	ss.doReset()
+	ss.initSessionLocked(time.Now())
+	ss.mu.Unlock()
+	if err := rawdb.WriteSyncStagedBlock(bc.DB(), goodBlock1); err != nil {
+		t.Fatalf("write session 2 staged block #1: %v", err)
+	}
+	close(releaseCommit)
+	<-drainDone
+
+	row2, ok2, readErr2 := rawdb.ReadSyncStagedBlockMetadata(bc.DB(), 1)
+	if readErr2 != nil || !ok2 || row2.Hash != goodBlock1.Hash() {
+		t.Fatalf("production drainBufferedBlocksOnce stale decode deleted session 2 row #1: row=%+v ok=%v err=%v", row2, ok2, readErr2)
+	}
+
+	// (b) Transient metadata I/O error during commitDecodedBufferedBatchGen must
+	// preserve the staged row on disk and return an error instead of deleting.
+	baseDB := ethrawdb.NewMemoryDatabase()
+	fgdb := &failingGetDB{Database: baseDB}
+	genesis := &params.Genesis{Config: params.MainnetChainConfig, Timestamp: 0}
+	if _, _, err := core.SetupGenesisBlock(fgdb, genesis); err != nil {
+		t.Fatalf("setup genesis: %v", err)
+	}
+	bc2, err := core.NewBlockChain(fgdb, state.NewDatabase(fgdb), params.MainnetChainConfig)
+	if err != nil {
+		t.Fatalf("new blockchain: %v", err)
+	}
+	t.Cleanup(func() { _ = bc2.Close() })
+	ss2 := NewSyncService(bc2, nil)
+	defer ss2.Stop()
+
+	goodB1 := stubBlock(1, bc2.CurrentBlock().Hash())
+	if err := rawdb.WriteSyncStagedBlock(baseDB, goodB1); err != nil {
+		t.Fatalf("write staged block: %v", err)
+	}
+	ss2.mu.Lock()
+	ss2.initSessionLocked(time.Now())
+	gen2 := ss2.sessionGen
+	badEntry2 := syncdl.BufferedBlock{Raw: []byte{0x03}, Hash: goodB1.Hash(), Num: 1, Peer: pBad}
+	ss2.blockBuffer[1] = badEntry2
+	ss2.bufferedHash[goodB1.Hash()] = struct{}{}
+	ss2.blockPath[1] = goodB1.Hash()
+	ss2.mu.Unlock()
+
+	batch2 := syncdl.BufferedBatch{Buffered: []syncdl.BufferedBlock{badEntry2}}
+	dec2 := syncdl.DecodeBufferedBatch(&batch2)
+	fgdb.failNextGet.Store(true)
+	_, _, ioErr := ss2.commitDecodedBufferedBatchGen(&batch2, dec2, gen2, time.Now())
+	fgdb.failNextGet.Store(false)
+	if ioErr == nil {
+		t.Fatal("expected metadata storage I/O error to propagate instead of deleting row")
+	}
+	if rowStill, okStill, errStill := rawdb.ReadSyncStagedBlockMetadata(baseDB, 1); errStill != nil || !okStill || rowStill.Hash != goodB1.Hash() {
+		t.Fatalf("staged row #1 deleted despite transient metadata read error: row=%+v ok=%v err=%v", rowStill, okStill, errStill)
 	}
 }
 
@@ -903,21 +1489,66 @@ func TestNET22_RejectBadSyncBlockDefersResetAfterAsyncFinishAndDeletesPoppedSuff
 	}
 	ss.mu.Unlock()
 
-	// Delay block A's async commit fold slightly so block B definitely fails
-	// validation BEFORE block A finishes committing!
+	// Drive production drain loop (ss.Start() + ss.triggerDrain()) with a
+	// deterministic barrier RIGHT AFTER sess.Finish() returns (proving Finish()
+	// settled before failover AND testing concurrent replacement admission).
+	var finishSettled atomic.Bool
+	afterFinish := make(chan struct{})
+	releaseFinish := make(chan struct{})
+	var finishOnce sync.Once
+	finishHook := func() {
+		finishOnce.Do(func() {
+			finishSettled.Store(true)
+			close(afterFinish)
+			<-releaseFinish
+		})
+	}
+	ss.testAfterDrainCommitFinish.Store(&finishHook)
+	t.Cleanup(func() {
+		ss.testAfterDrainCommitFinish.Store(nil)
+		select {
+		case <-releaseFinish:
+		default:
+			close(releaseFinish)
+		}
+	})
+
 	core.SetCommitFoldHookForTest(func(number uint64) error {
 		if number == 1 {
-			time.Sleep(40 * time.Millisecond)
+			time.Sleep(30 * time.Millisecond)
 			aCommitted.Store(true)
 		}
 		return nil
 	})
 	t.Cleanup(func() { core.SetCommitFoldHookForTest(nil) })
 
-	ss.drainBufferedBlocksOnce()
+	ss.Start()
+	ss.triggerDrain()
 
-	if !aCommitted.Load() {
-		t.Fatal("block A async commit did not complete")
+	select {
+	case <-afterFinish:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for production drain sess.Finish() barrier")
+	}
+	// Before releaseFinish, finalizeDeferredBadSyncRejection has not run yet:
+	// honestPeer must NOT have received failover SYNC_BLOCK_CHAIN yet!
+	select {
+	case <-honestSentChain:
+		t.Fatal("failover started BEFORE sess.Finish() returned")
+	default:
+	}
+	close(releaseFinish)
+
+	// Wait for failover SYNC_BLOCK_CHAIN to arrive on honestPeer FIRST, then check ordering flags.
+	select {
+	case <-honestSentChain:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected failover to honestPeer after sess.Finish() completed")
+	}
+	ss.waitForDrain()
+
+	if !aCommitted.Load() || !finishSettled.Load() {
+		t.Fatalf("block A async commit / sess.Finish() did not complete: committed=%v finishSettled=%v", aCommitted.Load(), finishSettled.Load())
 	}
 	if failoverBeforeCommit.Load() {
 		t.Fatal("failover started a new sync session BEFORE sess.Finish() committed block A")
@@ -931,11 +1562,23 @@ func TestNET22_RejectBadSyncBlockDefersResetAfterAsyncFinishAndDeletesPoppedSuff
 			t.Fatalf("orphaned bad suffix block #%d still in Pebble: ok=%v err=%v", num, ok, err)
 		}
 	}
-	// Honest failover peer should have been picked up cleanly AFTER A committed.
-	select {
-	case <-honestSentChain:
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected failover to honestPeer after sess.Finish() completed")
+
+	// Verify stale prepareBadSyncBlockRejection (mismatched batchGen) does NOT
+	// disconnect or quarantine a peer!
+	pStale, closeStale := testPeer(t, "stale-reject-peer:18888")
+	defer closeStale()
+	h.mu.Lock()
+	h.peers[pStale.ID()] = &peerState{peer: pStale, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 10}
+	h.mu.Unlock()
+	ss.mu.Lock()
+	wrongGen := ss.sessionGen + 999
+	ss.mu.Unlock()
+	rej := ss.prepareBadSyncBlockRejection(pStale, 2, errors.New("stale bad block"), wrongGen, nil)
+	if !rej.stale {
+		t.Fatal("expected stale=true for mismatched batchGen")
+	}
+	if pStale.IsClosed() || h.lookupPeerState(pStale).closing.Load() {
+		t.Fatal("stale prepareBadSyncBlockRejection disconnected peer before checking batchGen")
 	}
 }
 
@@ -1025,9 +1668,47 @@ func TestNET23_NET24_InterruptedStartupDoesNotActivateSyncOrPruneTail(t *testing
 	}
 	h.mu.Unlock()
 
-	// Inject transient iterator failure during StartSyncWithReason.
-	fdb.failIter.Store(true)
-	ss.StartSyncWithReason(peer, "startup-fault-test")
+	// Pause INSIDE startup RestoreStagedBodies (step 5) AND inject the transient
+	// iterator failure right there so we prove BOTH: (a) lock-free IsSyncing()
+	// stays FALSE mid-reconciliation (never prematurely published), and
+	// (b) RestoreStagedBodies interrupts without pruning valid staged blocks.
+	inRestore := make(chan struct{})
+	releaseRestore := make(chan struct{})
+	var restoreOnce sync.Once
+	restoreHook := func() {
+		restoreOnce.Do(func() {
+			fdb.failIter.Store(true)
+			close(inRestore)
+			<-releaseRestore
+		})
+	}
+	ss.testInStartupRestore.Store(&restoreHook)
+	t.Cleanup(func() {
+		ss.testInStartupRestore.Store(nil)
+		select {
+		case <-releaseRestore:
+		default:
+			close(releaseRestore)
+		}
+	})
+
+	startDone := make(chan struct{})
+	go func() {
+		defer close(startDone)
+		ss.StartSyncWithReason(peer, "startup-fault-test")
+	}()
+	select {
+	case <-inRestore:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for startup restore barrier")
+	}
+	if ss.IsSyncing() {
+		close(releaseRestore)
+		t.Fatal("IsSyncing() prematurely published true BEFORE startup reconciliation completed (NET-24)")
+	}
+	close(releaseRestore)
+	<-startDone
+	ss.testInStartupRestore.Store(nil)
 
 	if ss.IsSyncing() {
 		t.Fatal("sync activated despite interrupted startup reconciliation (NET-24)")
@@ -1046,6 +1727,22 @@ func TestNET23_NET24_InterruptedStartupDoesNotActivateSyncOrPruneTail(t *testing
 		if _, ok, err := rawdb.ReadSyncStagedBlock(baseDB, n); err != nil || !ok {
 			t.Fatalf("valid staged block #%d pruned during transient read error: ok=%v err=%v", n, ok, err)
 		}
+	}
+
+	// Verify ApplySessionStartupPlan interrupts on:
+	// (a) PruneError != nil, (b) ReadyRefreshError != nil, (c) non-corrupt ReadError even with NeedPruneTail=true,
+	// (d) final SyncPipelineOrderCheck ReadErrors > 0.
+	if !(syncdl.StagedBodyRestoreResult{PruneError: errors.New("prune failed")}).UnresolvedFailure(true) {
+		t.Fatal("PruneError did not report UnresolvedFailure")
+	}
+	if !(syncdl.StagedBodyRestoreResult{ReadyRefreshError: errors.New("ready refresh failed")}).UnresolvedFailure(true) {
+		t.Fatal("ReadyRefreshError did not report UnresolvedFailure")
+	}
+	if !(syncdl.StagedBodyRestoreResult{ReadError: errors.New("disk I/O failed"), NeedPruneTail: true}).UnresolvedFailure(true) {
+		t.Fatal("non-corrupt ReadError with NeedPruneTail=true did not report UnresolvedFailure")
+	}
+	if (syncdl.StagedBodyRestoreResult{ReadError: errors.New("block raw header invalid"), NeedPruneTail: true}).UnresolvedFailure(true) {
+		t.Fatal("repaired corrupt staged row falsely reported UnresolvedFailure")
 	}
 
 	// Once transient error clears, StartSyncWithReason succeeds and restores all 5 blocks!
@@ -1162,7 +1859,9 @@ func TestNET52_PartialBatchReceiptsReuseSingleTimerAndStillTimeoutOnStall(t *tes
 		ss.armPeerFetchTimerLocked(ps)
 		ss.mu.Unlock()
 
-		// Deliver b1 at 30ms and b2 at 60ms -> peer stays alive past initial 60ms deadline via lazy re-arm.
+		// Deliver b1 at 30ms and b2 at 65ms -> peer stays alive past initial 60ms
+		// deadline via lazy re-arm, AND b2 extends deadline to ~125ms from start.
+		startAt := time.Now()
 		time.Sleep(30 * time.Millisecond)
 		if !ss.HandleRawBlock(peer, rawOf(t, b1)) {
 			t.Fatal("b1 not consumed")
@@ -1171,12 +1870,19 @@ func TestNET52_PartialBatchReceiptsReuseSingleTimerAndStillTimeoutOnStall(t *tes
 		if !ss.IsSyncing() {
 			t.Fatal("active peer timed out prematurely before extended fetchDeadline")
 		}
+		b2At := time.Now()
 		if !ss.HandleRawBlock(peer, rawOf(t, b2)) {
 			t.Fatal("b2 not consumed")
 		}
-		// Now stall before b3: must time out cleanly within fetchTimeout after b2.
-		if !waitUntil(400*time.Millisecond, func() bool { return !ss.IsSyncing() }) {
+		// Now stall before b3: must stay alive for at least 35ms after b2 (proving
+		// b2 extended the deadline beyond b1's 90ms window!) and time out within 250ms.
+		if !waitUntil(300*time.Millisecond, func() bool { return !ss.IsSyncing() }) {
 			t.Fatal("partial batch stall did not time out after final partial receipt")
+		}
+		afterB2 := time.Since(b2At)
+		totalElapsed := time.Since(startAt)
+		if afterB2 < 35*time.Millisecond || totalElapsed < 100*time.Millisecond {
+			t.Fatalf("peer timed out too early (b2 did not extend fetchDeadline): afterB2=%v total=%v", afterB2, totalElapsed)
 		}
 	}
 }

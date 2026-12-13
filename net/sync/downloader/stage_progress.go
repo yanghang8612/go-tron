@@ -1360,22 +1360,20 @@ func PlanImportedBatchProgressForExecution(batch BufferedBatch, applied int, exe
 		plan.ExecutionDiagnostics = execution.Diagnostics
 		if hasAppliedStagePlan {
 			plan.AppliedStagePlan = appliedStagePlan
-			if appliedStagePhases, ok := execution.AppliedPhaseSchedule(applied); ok {
-				plan.AppliedStagePhases = appliedStagePhases
-				plan.AppliedPhases = plan.AppliedStagePhases.PhasePlans()
-			}
+			appliedStagePhases := NewImportBatchStagePhaseSchedule(appliedStagePlan)
+			plan.AppliedStagePhases = appliedStagePhases
+			plan.AppliedPhases = appliedStagePhases.PhasePlans()
 			plan.AppliedDiagnostics = NewImportBatchExecutionPlanDiagnostics(appliedStagePlan.Schedules, appliedStagePlan)
 			plan.Stages = append([]ImportStageTask(nil), appliedStagePlan.Tasks...)
 			plan.StagePlan = collector.PlanBatch(appliedStagePlan)
 			plan.Progress = plan.StagePlan.Progress
 			plan.Decisions = plan.StagePlan.Decisions
 			plan.StageDiagnostics = plan.StagePlan.Diagnostics()
-			if cursor, ok := execution.AppliedPhaseCursor(applied, plan.StagePlan); ok {
-				plan.StagePhaseCursor = cursor
-				if resume, ok := cursor.RemainingCurrentPhasePlan(); ok {
-					plan.ResumePhasePlan = resume
-					plan.HasResumePhasePlan = true
-				}
+			cursor := PlanImportStagePhaseCursor(appliedStagePhases, plan.StagePlan)
+			plan.StagePhaseCursor = cursor
+			if resume, ok := cursor.RemainingCurrentPhasePlan(); ok {
+				plan.ResumePhasePlan = resume
+				plan.HasResumePhasePlan = true
 			}
 			plan = plan.withSteps()
 		}
@@ -1967,7 +1965,8 @@ func NewImportStagePlanner(collector *StageProgressCollector) ImportStagePlanner
 	if collector == nil {
 		return ImportStagePlanner{}
 	}
-	return newImportStagePlannerFromObserved(collector.snapshotRows())
+	// collector.snapshotRows already returns an owned deep clone of rows.
+	return ImportStagePlanner{observed: collector.snapshotRows()}
 }
 
 func newImportStagePlannerFromObserved(observed map[rawdb.StageID][]StageProgressRow) ImportStagePlanner {
@@ -2108,6 +2107,7 @@ func planImportBatchStageRows(observed map[rawdb.StageID][]StageProgressRow, sta
 			}
 		}
 		cursor := 0
+		monotonicTasks := true
 		var prevTaskNum uint64
 		for taskIdx, task := range phase.Tasks {
 			if blocked {
@@ -2125,7 +2125,10 @@ func planImportBatchStageRows(observed map[rawdb.StageID][]StageProgressRow, sta
 				status ImportStageProgressStatus
 			)
 			if task.SyncStage == phase.SyncStage && ascending {
-				if taskIdx == 0 || task.BlockNum >= prevTaskNum {
+				if monotonicTasks && taskIdx > 0 && task.BlockNum < prevTaskNum {
+					monotonicTasks = false
+				}
+				if monotonicTasks {
 					row, status, cursor = matchSortedImportStageTaskCursor(stageRows, cursor, task, latestRow, haveLatest)
 				} else {
 					row, status = matchSortedImportStageTaskBinary(stageRows, task, latestRow, haveLatest)

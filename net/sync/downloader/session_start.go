@@ -256,7 +256,7 @@ func ApplySessionStartupPlan(plan SessionStartupPlan, applier SessionStartupPlan
 			result.StagedBodyRestore = applier.RestoreStagedBodies(step.RestoreStagedBodiesFrom, step.RestoreLimit, step.PruneStaleTail)
 			result.HasStagedBodyRestore = true
 			result.AppliedSteps = append(result.AppliedSteps, step.Action)
-			if result.StagedBodyRestore.ReadError != nil && !result.StagedBodyRestore.NeedPruneTail {
+			if result.StagedBodyRestore.UnresolvedFailure(step.PruneStaleTail) {
 				return interrupt(step.Action)
 			}
 		case SessionStartupRefreshBodiesReady:
@@ -281,6 +281,9 @@ func ApplySessionStartupPlan(plan SessionStartupPlan, applier SessionStartupPlan
 			result.SyncPipelineOrderErrors = result.SyncPipelineOrderCheck.ReadErrors
 			result.HasSyncPipelineOrder = true
 			result.AppliedSteps = append(result.AppliedSteps, step.Action)
+			if len(result.SyncPipelineOrderCheck.ReadErrors) > 0 {
+				return interrupt(step.Action)
+			}
 		case SessionStartupDeriveSyncPipelineCursor:
 			result.SyncPipelineCursor = PlanSyncPipelineProgressCursor(result.SyncPipelineOrderCheck)
 			result.HasSyncPipelineCursor = true

@@ -71,8 +71,14 @@ type RelayService struct {
 	stopOnce            sync.Once
 	dnsWG               sync.WaitGroup
 	replayCache         map[tcommon.Address]int64
-	trustedByHost       map[string]map[*p2p.Peer]tcommon.Address
+	nextAuthSeq         uint64
+	trustedByHost       map[string]map[*p2p.Peer]trustedRelayEntry
 	dynamicTrustedHosts map[string]struct{}
+}
+
+type trustedRelayEntry struct {
+	witness tcommon.Address
+	seq     uint64
 }
 
 func defaultRelayLookupIP(ctx context.Context, host string) ([]net.IP, error) {
@@ -127,7 +133,7 @@ func newRelayServiceWithResolver(chain *core.BlockChain, handler *TronHandler, c
 		isMasterFn:           cfg.IsMaster,
 		resolvedByDomain:     make(map[string][]string, len(domains)),
 		replayCache:          make(map[tcommon.Address]int64),
-		trustedByHost:        make(map[string]map[*p2p.Peer]tcommon.Address),
+		trustedByHost:        make(map[string]map[*p2p.Peer]trustedRelayEntry),
 		dynamicTrustedHosts:  make(map[string]struct{}),
 	}
 	empty := make(map[string]struct{})
@@ -563,19 +569,21 @@ func (r *RelayService) OnRelayPeerAuthenticated(peer *p2p.Peer) {
 	}
 	r.mu.Lock()
 	if r.trustedByHost == nil {
-		r.trustedByHost = make(map[string]map[*p2p.Peer]tcommon.Address)
+		r.trustedByHost = make(map[string]map[*p2p.Peer]trustedRelayEntry)
 	}
 	if r.dynamicTrustedHosts == nil {
 		r.dynamicTrustedHosts = make(map[string]struct{})
 	}
 	if r.trustedByHost[host] == nil {
-		r.trustedByHost[host] = make(map[*p2p.Peer]tcommon.Address)
+		r.trustedByHost[host] = make(map[*p2p.Peer]trustedRelayEntry)
 	}
-	r.trustedByHost[host][peer] = witnessAddr
+	r.nextAuthSeq++
+	r.trustedByHost[host][peer] = trustedRelayEntry{witness: witnessAddr, seq: r.nextAuthSeq}
 	r.dynamicTrustedHosts[host] = struct{}{}
-	r.mu.Unlock()
-
+	// Serialize dynamic host trust updates under r.mu so a concurrent disconnect
+	// on the same host cannot revoke trust added for this peer.
 	r.handler.server.AddTrustedHost(host)
+	r.mu.Unlock()
 }
 
 // OnPeerDisconnected revokes dynamic relay host trust when the last
@@ -588,18 +596,16 @@ func (r *RelayService) OnPeerDisconnected(peer *p2p.Peer) {
 	if host == "" {
 		return
 	}
-	shouldRevoke := false
+	shouldCheck := false
 	r.mu.Lock()
 	if peers := r.trustedByHost[host]; peers != nil {
 		delete(peers, peer)
 		if len(peers) == 0 {
-			delete(r.trustedByHost, host)
-			delete(r.dynamicTrustedHosts, host)
-			shouldRevoke = true
+			shouldCheck = true
 		}
 	}
 	r.mu.Unlock()
-	if !shouldRevoke {
+	if !shouldCheck {
 		return
 	}
 	// Defensive check against any other active relay peer sharing the host.
@@ -614,9 +620,18 @@ func (r *RelayService) OnPeerDisconnected(peer *p2p.Peer) {
 		}
 	}
 	r.handler.mu.RUnlock()
-	if !stillHasRelay {
+	if stillHasRelay {
+		return
+	}
+	// Re-verify under r.mu before revoking so a newly authenticated peer on the
+	// same host that called AddTrustedHost concurrently is never stripped.
+	r.mu.Lock()
+	if _, tracked := r.dynamicTrustedHosts[host]; tracked && len(r.trustedByHost[host]) == 0 {
+		delete(r.trustedByHost, host)
+		delete(r.dynamicTrustedHosts, host)
 		r.handler.server.RemoveTrustedHost(host)
 	}
+	r.mu.Unlock()
 }
 
 // BroadcastBlock pushes block directly as MsgBlock (bypassing INV/FETCH):
@@ -707,6 +722,10 @@ func (r *RelayService) OnMaintenance(_ *types.Block, activeWitnesses []tcommon.A
 		revokedHosts := make(map[string]struct{})
 		stillTrustedHosts := make(map[string]bool)
 
+		r.mu.Lock()
+		snapAuthSeq := r.nextAuthSeq
+		r.mu.Unlock()
+
 		r.handler.mu.RLock()
 		for _, ps := range r.handler.peers {
 			if ps == nil || ps.peer == nil || !ps.isRelayPeer.Load() {
@@ -734,11 +753,12 @@ func (r *RelayService) OnMaintenance(_ *types.Block, activeWitnesses []tcommon.A
 		r.mu.Lock()
 		for host := range r.dynamicTrustedHosts {
 			peers := r.trustedByHost[host]
-			for p, wAddr := range peers {
+			for p, entry := range peers {
 				_, isConnected := connectedRelayPeers[p]
 				_, disconnecting := toDisconnectSet[p]
-				_, isActive := activeSet[wAddr]
-				if !isConnected || disconnecting || p.IsClosed() || (wAddr != (tcommon.Address{}) && !isActive) {
+				_, isActive := activeSet[entry.witness]
+				staleDisconnected := !isConnected && entry.seq <= snapAuthSeq
+				if staleDisconnected || disconnecting || p.IsClosed() || (entry.witness != (tcommon.Address{}) && !isActive) {
 					delete(peers, p)
 				}
 			}
@@ -753,17 +773,17 @@ func (r *RelayService) OnMaintenance(_ *types.Block, activeWitnesses []tcommon.A
 				stillTrustedHosts[host] = true
 			}
 		}
+		if r.handler.server != nil {
+			for host := range revokedHosts {
+				if !stillTrustedHosts[host] && len(r.trustedByHost[host]) == 0 {
+					r.handler.server.RemoveTrustedHost(host)
+				}
+			}
+		}
 		r.mu.Unlock()
 
 		for _, peer := range toDisconnect {
 			r.handler.disconnectPeer(peer, corepb.ReasonCode_NOT_WITNESS)
-		}
-		if r.handler.server != nil {
-			for host := range revokedHosts {
-				if !stillTrustedHosts[host] {
-					r.handler.server.RemoveTrustedHost(host)
-				}
-			}
 		}
 		return
 	}

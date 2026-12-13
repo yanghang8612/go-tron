@@ -20,6 +20,7 @@ import (
 	"github.com/tronprotocol/go-tron/p2p"
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -64,28 +65,36 @@ func TestNET01_AdvReqOrderBoundedAndStaleEvictionSafe(t *testing.T) {
 		t.Fatalf("advReqBlkOrder capacity leaked: cap=%d > %d", blkCap, 2*advRequestedBlockMaxSize)
 	}
 
-	// 2) Re-request eviction safety: request H, clear H, insert dummy entries, re-request H,
-	// then fill to capacity; old stale order entry for H must NOT evict live re-requested H.
-	var target tcommon.Hash
-	target[0] = 0xAA
-	ps.recordAdvRequestForType(corepb.Inventory_BLOCK, target, now)
-	// Keep one anchor so order slice isn't wiped completely to 0 when target is cleared.
+	// 2) Re-request eviction safety: place a live anchor BEFORE target so
+	// clearing target retains target's stale interior order slot instead of
+	// trimming it immediately, then re-request target and fill to capacity.
 	var anchor tcommon.Hash
 	anchor[0] = 0x01
 	ps.recordAdvRequestForType(corepb.Inventory_BLOCK, anchor, now)
+	var target tcommon.Hash
+	target[0] = 0xAA
+	ps.recordAdvRequestForType(corepb.Inventory_BLOCK, target, now)
 	ps.clearAdvRequest(target)
+
+	ps.advReqMu.Lock()
+	orderLenAfterClear := len(ps.advReqBlkOrder) - ps.advReqBlkHead
+	ps.advReqMu.Unlock()
+	if orderLenAfterClear < 2 {
+		t.Fatalf("expected stale interior order entry for target to remain behind anchor, got len=%d", orderLenAfterClear)
+	}
 
 	// Re-request target (gets a newer sequence number).
 	ps.recordAdvRequestForType(corepb.Inventory_BLOCK, target, now.Add(time.Second))
 
-	// Fill up to advRequestedBlockMaxSize so eviction runs past the stale front slots.
+	// Fill past advRequestedBlockMaxSize so eviction pops anchor AND walks right
+	// through target's stale interior entry without evicting live target.
 	for i := 0; i < advRequestedBlockMaxSize-1; i++ {
 		var h tcommon.Hash
 		binary.BigEndian.PutUint64(h[8:16], uint64(i+100))
 		ps.recordAdvRequestForType(corepb.Inventory_BLOCK, h, now.Add(2*time.Second))
 	}
 	if !ps.hasAdvRequestForType(corepb.Inventory_BLOCK, target) {
-		t.Fatal("stale order entry prematurely evicted newer live re-requested hash")
+		t.Fatal("stale interior order entry prematurely evicted newer live re-requested hash")
 	}
 }
 
@@ -209,6 +218,88 @@ func TestNET12_SameIDReconnectPeerInstanceIsolation(t *testing.T) {
 	}
 	if h.reserveAdvFetchForPeerInstance(newHash, newPeer, time.Now()) {
 		t.Fatal("stale OnPeerDisconnected(oldPeer) wiped live newPeer's advFetching reservation")
+	}
+
+	// Stale-instance lookups for oldPeer must never observe or mutate newPeer's state.
+	h.mu.Lock()
+	newPS.headNum = 500
+	newPS.lowestBlockNum = 10
+	newPS.lastSyncBlockNum = 400
+	newPS.hasLastSync = true
+	h.mu.Unlock()
+	if got := h.PeerHead(oldPeer); got != 0 {
+		t.Fatalf("PeerHead(oldPeer) = %d, want 0", got)
+	}
+	if got := h.PeerLowestBlockNum(oldPeer); got != 0 {
+		t.Fatalf("PeerLowestBlockNum(oldPeer) = %d, want 0", got)
+	}
+	if canServe, _, _ := h.syncPeerCanServe(oldPeer, 100); canServe {
+		t.Fatal("syncPeerCanServe(oldPeer) returned true for superseded peer")
+	}
+	if h.canSendFreshSyncChain(oldPeer, 0) {
+		t.Fatal("canSendFreshSyncChain(oldPeer) returned true for superseded peer")
+	}
+	if _, ok := h.PeerLastSyncBlockNumForPeer(oldPeer); ok {
+		t.Fatal("PeerLastSyncBlockNumForPeer(oldPeer) matched replacement peer")
+	}
+	h.UpdatePeerSyncServeStateForPeer(oldPeer, true, 99, 999)
+	if last, ok := h.PeerLastSyncBlockNumForPeer(newPeer); !ok || last != 400 {
+		t.Fatalf("UpdatePeerSyncServeStateForPeer(oldPeer) overwrote newPeer state: last=%d ok=%v", last, ok)
+	}
+
+	// Periodic timeout snapshot race: snapshot oldInitPeer in peerStateInit with
+	// expired connectedAt, pause after snapshot, replace sameID with handshaked
+	// freshPeer, resume checkPeriodicTimeouts -> freshPeer must remain handshaked & open.
+	const snapID = "198.51.100.13:18888"
+	cs1, cs2 := stdnet.Pipe()
+	defer cs1.Close()
+	defer cs2.Close()
+	oldInit := p2p.NewPeer(cs1, snapID, false, h)
+
+	cf1, cf2 := stdnet.Pipe()
+	defer cf1.Close()
+	defer cf2.Close()
+	freshPeer := p2p.NewPeer(cf1, snapID, false, h)
+	freshPS := &peerState{peer: freshPeer, connState: peerStateHandshaked, connectedAt: time.Now()}
+
+	h.mu.Lock()
+	h.peers[snapID] = &peerState{
+		peer:        oldInit,
+		connState:   peerStateInit,
+		connectedAt: time.Now().Add(-time.Hour),
+	}
+	h.mu.Unlock()
+
+	snapPaused := make(chan struct{})
+	snapResume := make(chan struct{})
+	h.testAfterPeriodicSnapshot = func() {
+		close(snapPaused)
+		<-snapResume
+	}
+	checkDone := make(chan struct{})
+	go func() {
+		defer close(checkDone)
+		h.checkPeerStatus(time.Now())
+	}()
+	select {
+	case <-snapPaused:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for periodic timeout snapshot barrier")
+	}
+	h.mu.Lock()
+	h.peers[snapID] = freshPS
+	h.mu.Unlock()
+	close(snapResume)
+	<-checkDone
+	h.testAfterPeriodicSnapshot = nil
+
+	h.mu.RLock()
+	curFresh := h.peers[snapID]
+	freshState := curFresh.connState
+	h.mu.RUnlock()
+	if curFresh != freshPS || freshState != peerStateHandshaked || freshPS.closing.Load() || freshPeer.IsClosed() {
+		t.Fatalf("stale periodic timeout corrupted replacement peer: ps=%v state=%v closing=%v closed=%v",
+			curFresh == freshPS, freshState, freshPS.closing.Load(), freshPeer.IsClosed())
 	}
 }
 
@@ -346,7 +437,8 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 	h.peers[peer.ID()] = ps
 	h.mu.Unlock()
 
-	// 1) Dropped FETCH_INV_DATA in handleInventory rolls back advRequested, advFetching, and inFlightBlock.
+	// 1) Dropped FETCH_INV_DATA in handleInventory rolls back advRequested, advFetching,
+	// inFlightBlock, AND restores unexpired advBlockOffer.
 	var blkHash tcommon.Hash
 	binary.BigEndian.PutUint64(blkHash[:8], 1)
 	blkHash[31] = 0x77
@@ -359,6 +451,9 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 	if ps.hasAdvRequest(blkHash) {
 		t.Fatal("dropped FETCH_INV_DATA left phantom advRequested entry")
 	}
+	if !ps.hasFreshAdvBlockOffer(blkHash, time.Now(), advReceiveTimeout) {
+		t.Fatal("dropped FETCH_INV_DATA in handleInventory failed to restore unexpired advBlockOffer")
+	}
 	if !h.reserveAdvFetchForPeerInstance(blkHash, peer, time.Now()) {
 		t.Fatal("dropped FETCH_INV_DATA left phantom advFetching reservation")
 	}
@@ -366,6 +461,75 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 	if h.hasActiveInFlightNextBlock(1, time.Now()) {
 		t.Fatal("dropped FETCH_INV_DATA left phantom inFlightBlock")
 	}
+
+	// 1b) Hedged fetch rollback: (i) active fetch restores attempts + unexpired offer;
+	// (ii) primary completion DURING failed final-attempt TrySend must NOT resurrect
+	// inFlightBlock or restore the offer.
+	cAlt1, cAlt2 := stdnet.Pipe()
+	defer cAlt1.Close()
+	defer cAlt2.Close()
+	altPeer := p2p.NewPeer(cAlt1, "198.51.100.17:18888", false, h)
+	altPS := &peerState{peer: altPeer, connState: peerStateHandshaked}
+	h.mu.Lock()
+	h.peers[altPeer.ID()] = altPS
+	h.mu.Unlock()
+
+	now := time.Now()
+	altPS.recordAdvBlockOffer(blkHash, 1, now)
+	h.fetchBlockTimeout = 50 * time.Millisecond
+	h.fetchBlockMu.Lock()
+	h.inFlightBlock = &inFlightNextBlock{
+		hash:        blkHash,
+		num:         1,
+		peer:        peer,
+		startedAt:   now.Add(-200 * time.Millisecond),
+		lastAttempt: now.Add(-200 * time.Millisecond),
+		attempts:    maxHedgedBlockAttempts - 1, // this hedge hits maxHedgedBlockAttempts
+		triedPeers:  map[string]struct{}{peer.ID(): {}},
+	}
+	h.fetchBlockMu.Unlock()
+
+	// (i) Failed alternate send while primary is still pending rolls back attempts & restores offer.
+	if !h.checkHedgedBlockFetch(now) {
+		t.Fatal("expected checkHedgedBlockFetch to keep watching after failed send while primary still pending")
+	}
+	h.fetchBlockMu.Lock()
+	fbAfterFail := h.inFlightBlock
+	attemptsAfterFail := 0
+	if fbAfterFail != nil {
+		attemptsAfterFail = fbAfterFail.attempts
+	}
+	h.fetchBlockMu.Unlock()
+	if fbAfterFail == nil || attemptsAfterFail != maxHedgedBlockAttempts-1 {
+		t.Fatalf("failed hedge did not roll back attempts cleanly: fb=%v attempts=%d", fbAfterFail != nil, attemptsAfterFail)
+	}
+	if !altPS.hasFreshAdvBlockOffer(blkHash, time.Now(), advReceiveTimeout) {
+		t.Fatal("failed hedge while fetch active did not restore unexpired advBlockOffer")
+	}
+
+	// (ii) Primary completes block DURING the failed final-attempt alternate TrySend:
+	// must NOT resurrect h.inFlightBlock and must NOT restore altPS's offer.
+	completeDuringDrop := func(p *p2p.Peer, code byte, _ []byte) bool {
+		if p == altPeer && code == p2p.MsgFetchInvData {
+			h.stopInFlightNextBlock(blkHash)
+			h.completeNextBlockFetch(blkHash)
+		}
+		return false
+	}
+	testPeerTrySendHook.Store(&completeDuringDrop)
+	if h.checkHedgedBlockFetch(now) {
+		t.Fatal("checkHedgedBlockFetch kept watching even though primary completed during failed send")
+	}
+	h.fetchBlockMu.Lock()
+	resurrected := h.inFlightBlock != nil
+	h.fetchBlockMu.Unlock()
+	if resurrected {
+		t.Fatal("failed hedge rollback resurrected completed inFlightBlock")
+	}
+	if altPS.hasFreshAdvBlockOffer(blkHash, time.Now(), advReceiveTimeout) {
+		t.Fatal("failed hedge restored advBlockOffer after primary already completed the block")
+	}
+	testPeerTrySendHook.Store(&dropAll)
 
 	// 2a) Default TronHandler wiring records advSpread before queueing (preventing
 	// instant FETCH_INV_DATA races) and rolls it back when TrySend rejects the frame.
@@ -522,12 +686,41 @@ func TestNET16_NilGenesisOrHeadDoesNotPanic(t *testing.T) {
 	if !ps2.closing.Load() {
 		t.Fatal("expected handleHello with unavailable genesis to disconnect peer cleanly")
 	}
+
+	// 3) Valid cached genesis with unavailable (nil) head block fails gracefully without panic.
+	hNilHead := &TronHandler{
+		chain:      &core.BlockChain{}, // CurrentBlock() returns nil
+		peers:      make(map[string]*peerState),
+		quit:       make(chan struct{}),
+		genesisID:  types.BlockID{Hash: tcommon.Hash{0x01}, Num: 0},
+		hasGenesis: true,
+	}
+	if got := hNilHead.buildHello(); got != nil {
+		t.Fatalf("buildHello with valid genesis and nil head = %v, want nil", got)
+	}
+	c5, c6 := stdnet.Pipe()
+	defer c5.Close()
+	defer c6.Close()
+	p3 := p2p.NewPeer(c5, "198.51.100.26:18888", false, hNilHead)
+	ps3 := &peerState{peer: p3, connState: peerStateInit}
+	hNilHead.mu.Lock()
+	hNilHead.peers[p3.ID()] = ps3
+	hNilHead.mu.Unlock()
+	matchingGenesisHello, _ := proto.Marshal(&corepb.HelloMessage{
+		Version:        p2p.ProtocolVersion,
+		GenesisBlockId: &corepb.HelloMessage_BlockId{Hash: hNilHead.genesisID.Hash[:], Number: 0},
+	})
+	hNilHead.handleHello(p3, matchingGenesisHello) // must not panic when head is nil
+	if !ps3.closing.Load() {
+		t.Fatal("expected handleHello with valid genesis and nil head to disconnect peer cleanly")
+	}
 }
 
-// NET-45: cleanTxForRelay preserves tx.Hash() and wire bytes (minus Ret) and
-// is race-free under concurrent proto.Marshal on the original tx.Proto().
+// NET-45: cleanTxForRelay preserves tx.Hash() and exact wire bytes (minus Ret,
+// preserving PqAuthSig and protobuf unknown fields) and is race-free under
+// concurrent proto.Marshal on the original tx.Proto().
 func TestNET45_CleanTxForRelayRaceFreeAndHashPreserving(t *testing.T) {
-	tx := types.NewTransactionFromPB(&corepb.Transaction{
+	origPB := &corepb.Transaction{
 		RawData: &corepb.TransactionRaw{
 			Timestamp: 1234567,
 			Contract: []*corepb.Transaction_Contract{
@@ -535,10 +728,31 @@ func TestNET45_CleanTxForRelayRaceFreeAndHashPreserving(t *testing.T) {
 			},
 		},
 		Signature: [][]byte{bytes.Repeat([]byte{0x11}, 65)},
+		PqAuthSig: []*corepb.PQAuthSig{
+			{
+				Scheme:    corepb.PQScheme(1),
+				PublicKey: bytes.Repeat([]byte{0x22}, 32),
+				Signature: bytes.Repeat([]byte{0x33}, 64),
+			},
+		},
 		Ret: []*corepb.Transaction_Result{
 			{Ret: corepb.Transaction_Result_SUCESS},
 		},
-	})
+	}
+	// Attach protobuf unknown field bytes (field 99, wire type Bytes) to verify
+	// cleanTxForRelay preserves unknown fields identically to proto.Clone minus Ret.
+	unk := protowire.AppendTag(nil, 99, protowire.BytesType)
+	unk = protowire.AppendBytes(unk, []byte("future-ext-field"))
+	origPB.ProtoReflect().SetUnknown(unk)
+
+	wantClone := proto.Clone(origPB).(*corepb.Transaction)
+	wantClone.Ret = nil
+	wantWire, err := proto.Marshal(wantClone)
+	if err != nil {
+		t.Fatalf("marshal reference clone: %v", err)
+	}
+
+	tx := types.NewTransactionFromPB(origPB)
 
 	origHash := tx.Hash()
 	var wg sync.WaitGroup
@@ -561,8 +775,13 @@ func TestNET45_CleanTxForRelayRaceFreeAndHashPreserving(t *testing.T) {
 				t.Errorf("cleaned tx retained Ret")
 				return
 			}
-			if _, err := proto.Marshal(cleaned.Proto()); err != nil {
+			gotWire, err := proto.Marshal(cleaned.Proto())
+			if err != nil {
 				t.Errorf("marshal cleaned tx: %v", err)
+				return
+			}
+			if !bytes.Equal(gotWire, wantWire) {
+				t.Errorf("cleaned wire bytes diverged from proto.Clone minus Ret: got %x want %x", gotWire, wantWire)
 				return
 			}
 		}
@@ -651,11 +870,29 @@ func TestNET47_EnqueueIncomingTxAtomicByteBudget(t *testing.T) {
 	}
 	wg.Wait()
 
+	const expectedAccepted = maxTxQueueBytes / chunkSize // 128 items of 512 KiB = 64 MiB
 	if got := maxObserved.Load(); got > maxTxQueueBytes {
 		t.Fatalf("txQueueBytes overshot maxTxQueueBytes: max=%d limit=%d", got, maxTxQueueBytes)
 	}
-	if final := h.txQueueBytes.Load(); final > maxTxQueueBytes {
-		t.Fatalf("final txQueueBytes=%d > limit=%d", final, maxTxQueueBytes)
+	if final := h.txQueueBytes.Load(); final != expectedAccepted*chunkSize {
+		t.Fatalf("final txQueueBytes=%d, want exact %d (%d accepted items)", final, expectedAccepted*chunkSize, expectedAccepted)
+	}
+	if qLen := len(h.txWorkCh); qLen != expectedAccepted {
+		t.Fatalf("accepted txWorkCh items=%d, want exact %d", qLen, expectedAccepted)
+	}
+
+	// Full-channel rejection must refund the CAS-reserved byte budget completely.
+	hSmall := NewTronHandler(bc, txpool.New(), nil)
+	hSmall.txWorkCh = make(chan txWorkItem, 2)
+	hSmall.txWorkersActive.Store(true)
+	for range 5 {
+		hSmall.enqueueIncomingTx(nil, tx, chunkSize)
+	}
+	if qLen := len(hSmall.txWorkCh); qLen != 2 {
+		t.Fatalf("full-channel queue len=%d, want 2", qLen)
+	}
+	if got := hSmall.txQueueBytes.Load(); got != 2*chunkSize {
+		t.Fatalf("full-channel txQueueBytes=%d, want %d (missing drop refund)", got, 2*chunkSize)
 	}
 }
 

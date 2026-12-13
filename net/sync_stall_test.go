@@ -889,6 +889,7 @@ func TestDishonestChainInventoryBelowAdvBlockDisconnectsAndFinishesWhenRemaining
 	if err := srv.AddPeer(badPeer.ID()); err == nil || !strings.Contains(err.Error(), "quarantined") {
 		t.Fatalf("expected dishonest adv peer to be quarantined, got err=%v", err)
 	}
+	ss.waitForFinish()
 	if ss.IsSyncing() {
 		t.Fatal("expected sync session to finish cleanly when only remaining peer is already done")
 	}

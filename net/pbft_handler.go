@@ -1078,15 +1078,23 @@ func (h *PbftHandler) onCommitForSlot(raw *corepb.PBFTMessage_Raw, rawBytes, sig
 		beforePersist(viewN)
 	}
 
-	err := h.writeQuorumResult(raw, rawBytes, sigs)
+	outcome, _ := h.writeQuorumResult(raw, rawBytes, sigs)
 
 	h.smMu.Lock()
 	if h.persistingSlots[no] == curGen {
 		delete(h.persistingSlots, no)
 	}
-	if err == nil && h.slotGen[no] == curGen {
-		h.markCompletedNoLock(no, raw.GetData(), time.Now())
-		h.removeNoLock(no)
+	if h.slotGen[no] == curGen {
+		switch outcome {
+		case pbftPersistSuccess:
+			h.markCompletedNoLock(no, raw.GetData(), time.Now())
+			h.removeNoLock(no)
+		case pbftPersistObsolete:
+			h.removeNoLock(no)
+		case pbftPersistRetryable:
+			// Retain quorum state so a subsequent commit vote or retry can
+			// persist once canonical block data or storage becomes available.
+		}
 	}
 	h.smMu.Unlock()
 }
@@ -1246,7 +1254,15 @@ func writeBlockSignDataAndLatestNum(db ethdb.KeyValueStore, blockNum int64, resu
 	return batch.Write()
 }
 
-func (h *PbftHandler) writeQuorumResult(raw *corepb.PBFTMessage_Raw, rawBytes []byte, sigs [][]byte) error {
+type pbftPersistOutcome uint8
+
+const (
+	pbftPersistSuccess pbftPersistOutcome = iota
+	pbftPersistObsolete
+	pbftPersistRetryable
+)
+
+func (h *PbftHandler) writeQuorumResult(raw *corepb.PBFTMessage_Raw, rawBytes []byte, sigs [][]byte) (pbftPersistOutcome, error) {
 	result := &corepb.PBFTCommitResult{
 		Data:      rawBytes,
 		Signature: sigs,
@@ -1254,30 +1270,39 @@ func (h *PbftHandler) writeQuorumResult(raw *corepb.PBFTMessage_Raw, rawBytes []
 	viewN := raw.GetViewN()
 	switch raw.GetDataType() {
 	case corepb.PBFTMessage_BLOCK:
-		if viewN < 0 || h.chain == nil {
-			return nil
+		if viewN < 0 {
+			return pbftPersistObsolete, nil
+		}
+		if h.chain == nil || h.db == nil {
+			return pbftPersistRetryable, fmt.Errorf("pbft quorum persist: chain or db unavailable")
 		}
 		head := h.chain.CurrentBlock()
 		if head == nil || uint64(viewN) > head.Number() {
-			return nil
+			return pbftPersistRetryable, nil
 		}
 		bid, ok := h.chain.BlockIDByNumber(uint64(viewN))
-		if !ok || !bytes.Equal(bid.Hash[:], raw.GetData()) {
-			return nil
+		if !ok {
+			return pbftPersistRetryable, nil
+		}
+		if !bytes.Equal(bid.Hash[:], raw.GetData()) {
+			return pbftPersistObsolete, nil
 		}
 		if err := writeBlockSignDataAndLatestNum(h.db, viewN, result); err != nil {
 			pbftLog.Warn("PBFT quorum persist failed", "type", "BLOCK", "viewN", viewN, "sigs", len(sigs), "err", err)
-			return err
+			return pbftPersistRetryable, err
 		}
 		pbftLog.Debug("PBFT quorum persisted", "type", "BLOCK", "viewN", viewN, "sigs", len(sigs))
-		return nil
+		return pbftPersistSuccess, nil
 	case corepb.PBFTMessage_SRL:
+		if h.db == nil {
+			return pbftPersistRetryable, fmt.Errorf("pbft quorum persist: nil db")
+		}
 		if err := rawdb.WriteSrSignData(h.db, raw.GetEpoch(), result); err != nil {
 			pbftLog.Warn("PBFT quorum persist failed", "type", "SRL", "epoch", raw.GetEpoch(), "sigs", len(sigs), "err", err)
-			return err
+			return pbftPersistRetryable, err
 		}
 		pbftLog.Debug("PBFT quorum persisted", "type", "SRL", "epoch", raw.GetEpoch(), "sigs", len(sigs))
-		return nil
+		return pbftPersistSuccess, nil
 	}
-	return nil
+	return pbftPersistObsolete, nil
 }

@@ -2,6 +2,7 @@ package downloader
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -3113,10 +3114,40 @@ func TestNET54_FastObservationAndCursorMatchUnsortedAndTieBreak(t *testing.T) {
 	if !foundMismatch {
 		t.Fatal("expected execution task #20 mismatch decision")
 	}
+
+	// 3. Full batch planner nonmonotonic task sequence [30, 10, 20] against
+	// ordered observations [10, 20, 30]: every task must match with Complete=true.
+	nonMonoPlan := NewImportBatchStagePlan([]ImportStageSchedule{
+		NewImportStageSchedule(30, h3),
+		NewImportStageSchedule(10, h1),
+		NewImportStageSchedule(20, h2),
+	})
+	collector := NewStageProgressCollector()
+	for _, stage := range []rawdb.StageID{rawdb.StageBodies, rawdb.StageExecution, rawdb.StageCommitment, rawdb.StageFinish} {
+		collector.Observe(stage, 10, h1)
+		collector.Observe(stage, 20, h2)
+		collector.Observe(stage, 30, h3)
+	}
+	gotNonMono := collector.PlanBatch(nonMonoPlan)
+	if !gotNonMono.Complete || len(gotNonMono.Progress) != 4 || len(gotNonMono.Completed) != 12 {
+		t.Fatalf("nonmonotonic [30,10,20] PlanBatch = complete:%v progress:%d completed:%d decisions:%+v, want complete with 4 progress rows and 12 completed tasks",
+			gotNonMono.Complete, len(gotNonMono.Progress), len(gotNonMono.Completed), gotNonMono.Decisions)
+	}
 }
 
 func BenchmarkNET54_StageProgressBatch100(b *testing.B) {
-	const batchSize = 100
+	benchmarkNET54StageProgressBatch(b, 100)
+}
+
+func BenchmarkNET54_StageProgressBatchScaling(b *testing.B) {
+	for _, batchSize := range []int{10, 100, 500} {
+		b.Run(fmt.Sprintf("batch=%d", batchSize), func(b *testing.B) {
+			benchmarkNET54StageProgressBatch(b, batchSize)
+		})
+	}
+}
+
+func benchmarkNET54StageProgressBatch(b *testing.B, batchSize int) {
 	batch := BufferedBatch{
 		Buffered: make([]BufferedBlock, batchSize),
 		Blocks:   make([]*types.Block, batchSize),

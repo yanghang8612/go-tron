@@ -15,18 +15,39 @@ type StagedBodyIterator func(start uint64, fn func(rawdb.SyncStagedBlockRow) (bo
 // StagedBodyRestoreResult reports the contiguous range recovered from the
 // persisted downloader body stage into the in-memory drain buffer.
 type StagedBodyRestoreResult struct {
-	Restored         int
-	RestoredBytes    int64
-	TargetHead       uint64
-	NextExpected     uint64
-	LastRestoredNum  uint64
-	LastRestoredHash tcommon.Hash
-	HaveLastRestored bool
-	NeedPruneTail    bool
-	PruneFrom        uint64
-	ReadError        error
-	InvalidRow       rawdb.SyncStagedBlockRow
-	InvalidError     error
+	Restored          int
+	RestoredBytes     int64
+	TargetHead        uint64
+	NextExpected      uint64
+	LastRestoredNum   uint64
+	LastRestoredHash  tcommon.Hash
+	HaveLastRestored  bool
+	NeedPruneTail     bool
+	PruneFrom         uint64
+	ReadError         error
+	PruneError        error
+	ReadyRefreshError error
+	InvalidRow        rawdb.SyncStagedBlockRow
+	InvalidError      error
+}
+
+// UnresolvedFailure reports whether restoring or settling staged bodies left an
+// unreconciled storage error that must prevent session activation. Repaired
+// corrupt-row decode errors that were scheduled for and pruned without error do
+// not count as unresolved.
+func (r StagedBodyRestoreResult) UnresolvedFailure(pruneAttempted bool) bool {
+	if r.PruneError != nil || r.ReadyRefreshError != nil {
+		return true
+	}
+	if r.ReadError != nil {
+		if !IsCorruptStagedBlockRowError(r.ReadError) {
+			return true
+		}
+		if !pruneAttempted || !r.NeedPruneTail {
+			return true
+		}
+	}
+	return false
 }
 
 // StagedBodyRestoreSettlementStepAction names one side effect after restoring
@@ -168,7 +189,7 @@ func RestoreStagedBodies(start uint64, limit int, targetHead uint64, buffer map[
 	})
 	if err != nil {
 		result.ReadError = err
-		if isCorruptStagedBlockRowError(err) {
+		if IsCorruptStagedBlockRowError(err) {
 			requestPrune(expected)
 		}
 		return result
@@ -179,11 +200,12 @@ func RestoreStagedBodies(start uint64, limit int, targetHead uint64, buffer map[
 	return result
 }
 
-// isCorruptStagedBlockRowError distinguishes positively observed corrupt staged
-// row decode errors returned by rawdb.IterateSyncStagedBlocksFrom from
-// transient storage/iterator I/O errors so only corrupt persisted tails are
-// pruned while transient read errors preserve valid staged rows.
-func isCorruptStagedBlockRowError(err error) bool {
+// IsCorruptStagedBlockRowError distinguishes positively observed corrupt staged
+// row decode errors returned by rawdb.IterateSyncStagedBlocksFrom /
+// rawdb.ReadSyncStagedBlockMetadata from transient storage/iterator I/O errors
+// so only corrupt persisted rows are pruned while transient I/O errors preserve
+// valid staged rows.
+func IsCorruptStagedBlockRowError(err error) bool {
 	if err == nil {
 		return false
 	}

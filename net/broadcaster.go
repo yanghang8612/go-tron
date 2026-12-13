@@ -310,6 +310,9 @@ func cleanTxForRelay(tx *types.Transaction) *types.Transaction {
 		Signature: orig.Signature,
 		PqAuthSig: orig.PqAuthSig,
 	}
+	if unk := orig.ProtoReflect().GetUnknown(); len(unk) > 0 {
+		cp.ProtoReflect().SetUnknown(append([]byte(nil), unk...))
+	}
 	return types.NewTransactionFromPB(cp)
 }
 
