@@ -525,7 +525,7 @@ func (r *TransactionAccessRecorder) recordJournalWrite(entry journalChange) {
 			r.markWriteUnsupported()
 		}
 		return
-	case storagePreimageChange, tvmStorageOwnerChange, tvmStorageSlotChange, storageOverlayClearChange:
+	case storagePreimageChange, tvmStorageOwnerChange, tvmStorageSlotChange:
 		// Auxiliary rollback bookkeeping: authoritative state mutations are
 		// already tracked by the surrounding SetAccountKV/DeleteAccountKV/SetState
 		// journal entries, and preimages are captured separately.
@@ -799,9 +799,16 @@ func (s *StateDB) recordTransientStorageRead(address tcommon.Address, key tcommo
 	}
 }
 
+// recordAccountKVReadHook is an optional test-only callback (nil in production)
+// used to assert exact single-recording behavior without duplicate KV reads.
+var recordAccountKVReadHook func(owner tcommon.Address, domain kvdomains.KVDomain, logicalKey []byte)
+
 func (s *StateDB) recordAccountKVRead(owner tcommon.Address, domain kvdomains.KVDomain, logicalKey []byte) {
 	if s == nil || s.transactionAccess == nil {
 		return
+	}
+	if recordAccountKVReadHook != nil {
+		recordAccountKVReadHook(owner, domain, logicalKey)
 	}
 	// Every logical KV read also consumes the owner's namespace generation.
 	// ResetAccountKV/recreation writes that cell, preventing an old-generation
@@ -986,7 +993,7 @@ func (s *StateDB) VisitTransactionWritesSince(mark int, visit func(TransactionWr
 
 func isAuxiliaryJournalChange(entry journalChange) bool {
 	switch entry.(type) {
-	case storagePreimageChange, tvmStorageOwnerChange, tvmStorageSlotChange, storageOverlayClearChange:
+	case storagePreimageChange, tvmStorageOwnerChange, tvmStorageSlotChange:
 		return true
 	default:
 		return false

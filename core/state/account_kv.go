@@ -2575,6 +2575,9 @@ func (s *StateDB) IterateAccountKV(owner tcommon.Address, domain kvdomains.KVDom
 			return err
 		}
 	}
+	if s.transactionVersionedReader != nil {
+		s.overlayTransactionVersionedAccountKVEntries(owner, domain, prefix, entries)
+	}
 	if len(obj.kvDirty) > 0 {
 		prefixStr := borrowedBytesString(prefix)
 		for mapKey, entry := range obj.kvDirty {
@@ -2669,7 +2672,9 @@ func (s *StateDB) setAccountKVPrepared(owner tcommon.Address, domain kvdomains.K
 	)
 	prevDirty, dirty := lookupKVEntry(obj.kvDirty, domain, key)
 	if !dirty {
-		if hasFreshAccountKVGeneration(obj) {
+		if domain == kvdomains.ContractStorage && obj.overrideClearedStorage {
+			prevLoaded = true
+		} else if hasFreshAccountKVGeneration(obj) {
 			// A fresh generation cannot have durable rows. Record that exact
 			// absent pre-image so no-op/history planning does not retry the read.
 			recordFreshAccountKVPreimageReadAvoided()
@@ -2724,6 +2729,8 @@ func (s *StateDB) setAccountKVForObjectWithPrev(obj *stateObject, domain kvdomai
 	if !dirty {
 		if prevLoaded {
 			s.recordAccountKVRead(obj.address, domain, key)
+		} else if domain == kvdomains.ContractStorage && obj.overrideClearedStorage {
+			prevLoaded = true
 		} else if hasFreshAccountKVGeneration(obj) {
 			recordFreshAccountKVPreimageReadAvoided()
 			prevLoaded = true
@@ -2745,6 +2752,9 @@ func (s *StateDB) setAccountKVForObjectWithPrev(obj *stateObject, domain kvdomai
 // its caller. Delay owning the composite map key until after no-op detection so
 // repeated writes of an identical dirty value allocate nothing.
 func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDomain, key, value, ownedWrapped []byte, journal bool, prevValue []byte, prevExists, prevLoaded bool, prevDirty kvEntry, dirty bool) error {
+	if domain == kvdomains.ContractStorage && len(obj.dirtyStorage) > 0 {
+		s.reconcileConflictingDirtyStorageForPhysicalKey(obj, domain, key)
+	}
 	if dirty {
 		if !prevDirty.deleted && bytes.Equal(prevDirty.val, value) {
 			return nil
@@ -2775,6 +2785,12 @@ func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDoma
 	}
 	if domain == kvdomains.SystemShielded {
 		s.shieldedBest = shieldedBestCache{}
+	}
+	if domain == kvdomains.ContractStorage {
+		s.storageOverlayEpoch++
+		if len(key) == OptimizedStorageRowKeyLength {
+			s.noteOptimizedStorageObserved()
+		}
 	}
 	s.invalidateDerivedKVKeyCache(obj.address, domain, key)
 	obj.setKVDirty(mk, entry)
@@ -2880,6 +2896,12 @@ func (s *StateDB) stageAccountKVCommitWithPrev(obj *stateObject, domain kvdomain
 	if domain == kvdomains.SystemShielded {
 		s.shieldedBest = shieldedBestCache{}
 	}
+	if domain == kvdomains.ContractStorage {
+		s.storageOverlayEpoch++
+		if len(key) == OptimizedStorageRowKeyLength && !deleted {
+			s.noteOptimizedStorageObserved()
+		}
+	}
 	s.invalidateDerivedKVKeyCache(obj.address, domain, key)
 	obj.setKVDirty(mk, entry)
 	return true, nil
@@ -2914,22 +2936,25 @@ func (s *StateDB) deleteAccountKVForObjectWithPrev(obj *stateObject, domain kvdo
 		return s.recordStateError("delete rooted account kv", fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain)))
 	}
 	prevDirty, dirty := lookupKVEntry(obj.kvDirty, domain, key)
+	noopDelete := false
 	if dirty {
 		if prevDirty.deleted && s.transactionAccess == nil {
-			return nil
+			noopDelete = true
 		}
 	} else {
 		if prevLoaded {
 			s.recordAccountKVRead(owner, domain, key)
 			if !prevExists {
-				return nil
+				noopDelete = true
 			}
+		} else if domain == kvdomains.ContractStorage && obj.overrideClearedStorage {
+			noopDelete = true
 		} else if hasFreshAccountKVGeneration(obj) {
 			// No durable row can exist in a fresh account generation. A
 			// delete of an untouched key is therefore already a no-op; same-block
 			// writes still take the dirty branch above and retain normal journaling.
 			recordFreshAccountKVPreimageReadAvoided()
-			return nil
+			noopDelete = true
 		} else {
 			s.recordAccountKVRead(owner, domain, key)
 			current, exists, err := s.readAccountKVLatestBorrowed(owner, obj.accountKVGeneration, domain, key, false)
@@ -2937,12 +2962,19 @@ func (s *StateDB) deleteAccountKVForObjectWithPrev(obj *stateObject, domain kvdo
 				return err
 			}
 			if !exists {
-				return nil
+				noopDelete = true
+			} else {
+				prevValue = current
+				prevExists = true
+				prevLoaded = true
 			}
-			prevValue = current
-			prevExists = true
-			prevLoaded = true
 		}
+	}
+	if domain == kvdomains.ContractStorage && len(obj.dirtyStorage) > 0 {
+		s.reconcileConflictingDirtyStorageForPhysicalKey(obj, domain, key)
+	}
+	if noopDelete {
+		return nil
 	}
 	mk := s.kvCompositeKeyString(domain, key)
 	s.recordAccountKVWrite(owner, domain, key)
@@ -2955,6 +2987,12 @@ func (s *StateDB) deleteAccountKVForObjectWithPrev(obj *stateObject, domain kvdo
 	}
 	if domain == kvdomains.SystemShielded {
 		s.shieldedBest = shieldedBestCache{}
+	}
+	if domain == kvdomains.ContractStorage {
+		s.storageOverlayEpoch++
+		if len(key) == OptimizedStorageRowKeyLength {
+			s.noteOptimizedStorageObserved()
+		}
 	}
 	s.invalidateDerivedKVKeyCache(owner, domain, key)
 	if owner == tcommon.SystemAccountAddress && domain == kvdomains.SystemReward && s.oldRewardVICache != nil &&

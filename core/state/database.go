@@ -2,6 +2,7 @@ package state
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/VictoriaMetrics/fastcache"
 	ethcommon "github.com/ethereum/go-ethereum/common"
@@ -9,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/ethereum/go-ethereum/triedb/hashdb"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
 // DatabaseConfig tunes the in-process trie database wrapper.
@@ -39,6 +41,13 @@ type Database struct {
 	trieNodeCache    *fastcache.Cache
 	codeCache        *stateCodeCache
 	storagePreimages *storagePreimageCache
+
+	// hasOptimizedStorage records whether this Database has observed or been
+	// opened on top of durable state that may contain 48-byte Proposal 99/102
+	// ContractStorage rows. Pure pre-Proposal-99 databases skip durable 48B
+	// reconciliation probes on direct SetState/Commit, preserving zero extra
+	// storage reads.
+	hasOptimizedStorage atomic.Bool
 
 	// stateObjectPool spans the short-lived StateDB instances created when a
 	// sync drain ends at a temporary buffer gap. It is guarded because Database
@@ -95,6 +104,14 @@ func NewDatabaseWithConfig(diskdb ethdb.Database, cfg DatabaseConfig) *Database 
 		trieNodeCache:    trieNodeCache,
 		codeCache:        newStateCodeCache(cfg.CodeCacheSizeBytes),
 		storagePreimages: storagePreimages,
+	}
+	if diskdb != nil {
+		if it := rawdb.NewStateKVLatestOwnerPrefixIterator(diskdb, nil); it != nil {
+			if it.Next() {
+				db.hasOptimizedStorage.Store(true)
+			}
+			it.Release()
+		}
 	}
 	return db
 }

@@ -226,12 +226,19 @@ type stateObject struct {
 	contractRuntime       ContractRuntimeMetadata
 	contractRuntimeLoaded bool
 	contractRuntimeExists bool
-	// storageKeyPrefix is the java StorageRow address-derived prefix. Every
-	// slot of one contract shares it, so cache the Keccak result instead of
-	// hashing address||creationTxHash for every first SLOAD/SSTORE.
+	// storageKeyPrefix and storageAddrHash cache the java StorageRow
+	// address-derived prefix and full address hash. Every slot of one contract
+	// shares them, avoiding repeated Keccak hashing on SLOAD/SSTORE and
+	// TVMStorage hits. When derived from a materialized contractMeta protobuf,
+	// storageLayoutVersion/TrxHash detect in-place caller mutations.
+	storageAddrHash            tcommon.Hash
 	storageKeyPrefix           [storageKeyPrefixBytes]byte
 	storageKeyLayoutCached     bool
 	storageKeyHashSlot         bool
+	storageLayoutFromMeta      bool
+	storageLayoutVersion       int32
+	storageLayoutTrxHash       [tcommon.HashLength]byte
+	storageLayoutTrxHashLen    uint8
 	storage                    map[tcommon.Hash]storageSlot // cached current contract storage and StorageRow existence
 	storageHighWater           int
 	legacyStorageRows          map[tcommon.Hash]legacyPhysicalRow // cached committed 32-byte physical ContractStorage rows

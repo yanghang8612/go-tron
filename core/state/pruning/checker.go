@@ -410,8 +410,20 @@ func (c Checker) checkReferencedCodeHashes(hashes codeHashRefs) error {
 	if codeCfg.ReadHotCode == nil {
 		return errors.New("pruning: missing CodeDomain hot reader")
 	}
+	var (
+		visibleTxStart    uint64
+		hasVisibleTxStart bool
+	)
+	if codeSnapshots != nil && codeSnapshots.Manifest() != nil {
+		visibleTxStart = codeSnapshots.Manifest().VisibleTxStart
+		hasVisibleTxStart = true
+	}
 	for hash, earliestTxNum := range hashes {
-		covered, err := codeHashAvailableInSnapshot(codeSnapshots, hash, earliestTxNum)
+		checkTxNum := earliestTxNum
+		if hasVisibleTxStart && visibleTxStart < checkTxNum {
+			checkTxNum = visibleTxStart
+		}
+		covered, err := codeHashAvailableInSnapshot(codeSnapshots, hash, checkTxNum)
 		if err != nil {
 			return err
 		}

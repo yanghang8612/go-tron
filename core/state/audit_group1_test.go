@@ -2,6 +2,7 @@ package state
 
 import (
 	"bytes"
+	"math/big"
 	"sync"
 	"testing"
 
@@ -133,6 +134,10 @@ func TestTransactionVersionedReaderSplitDomainsBypassPrewarmedCaches(t *testing.
 			if err != nil {
 				t.Fatal(err)
 			}
+			newFrozenSupplyBytes, err := encodeAccountFrozen(&corepb.Account_Frozen{FrozenBalance: 8888, ExpireTime: 9500})
+			if err != nil {
+				t.Fatal(err)
+			}
 
 			reader := testTransactionVersionedReader{
 				{Kind: TransactionAccessAccountKV, Address: addr, KVDomain: kvdomains.AccountAsset, LogicalKey: "TOK"}: {
@@ -167,6 +172,9 @@ func TestTransactionVersionedReaderSplitDomainsBypassPrewarmedCaches(t *testing.
 				},
 				{Kind: TransactionAccessAccountKV, Address: addr, KVDomain: kvdomains.AccountTronPowerAux, LogicalKey: string(accountTronPowerKey)}: {
 					{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: newTronPowerBytes}},
+				},
+				{Kind: TransactionAccessAccountKV, Address: addr, KVDomain: kvdomains.AccountFrozenSupplyAux, LogicalKey: string(accountFrozenSupplyKey(0))}: {
+					{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: newFrozenSupplyBytes}},
 				},
 			}
 			worker.SetTransactionVersionedValueReader(reader, 2)
@@ -216,6 +224,12 @@ func TestTransactionVersionedReaderSplitDomainsBypassPrewarmedCaches(t *testing.
 			worker.SetTransactionAccessRecorder(nil)
 			if acc == nil || acc.Proto().TronPower == nil || acc.Proto().TronPower.FrozenBalance != 5555 {
 				t.Fatalf("GetAccount under versioned reader returned stale TronPower: %+v", acc)
+			}
+			if got := acc.Proto().GetAssetV2()["1000001"]; got != 2222 {
+				t.Fatalf("GetAccount().Proto().AssetV2[\"1000001\"]=%d, want 2222", got)
+			}
+			if len(acc.Proto().GetFrozenSupply()) != 1 || acc.Proto().GetFrozenSupply()[0].GetFrozenBalance() != 8888 {
+				t.Fatalf("GetAccount().Proto().FrozenSupply=%+v, want single balance 8888", acc.Proto().GetFrozenSupply())
 			}
 			if !rec.Unsupported() {
 				t.Fatal("GetAccount prefix materialization under versioned reader did not record prefix read dependency")
@@ -671,6 +685,94 @@ func TestOldRewardVICacheInvalidateCycleConcurrentRace(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+
+	// Deterministic barrier test: pause an in-flight cache-miss load AFTER it
+	// reads generation/inFlight, mutate backing reward in DB + call
+	// InvalidateCycle(cycle > maxLoadedCycle), release the paused reader, and
+	// assert the stale read is NOT committed to the cache (next lookup observes
+	// the new mutated value!).
+	cache2 := NewOldRewardVICache()
+	seedReader, err := New(root, s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedReader.SetOldRewardVICache(cache2)
+	// Warm cycle 0 so maxLoadedCycle == 0 (cycle 5 will satisfy cycle > maxLoadedCycle).
+	if sum0, ok := seedReader.OldRewardVISum(witness, 0, 1, 20); !ok || sum0.Sign() <= 0 {
+		t.Fatalf("warm cycle 0 failed: sum=%v ok=%v", sum0, ok)
+	}
+
+	enteredLoad := make(chan struct{})
+	releaseLoad := make(chan struct{})
+	var barrierOnce sync.Once
+	blockingReader := &barrierKVLatestReader{
+		base: newRawdbAccountKVPhysicalLatestStore(s.db.DiskDB(), nil),
+		onRead: func(domain kvdomains.KVDomain) {
+			if domain == kvdomains.SystemReward {
+				barrierOnce.Do(func() {
+					close(enteredLoad)
+					<-releaseLoad
+				})
+			}
+		},
+	}
+	stalledS, err := New(root, s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stalledS.SetOldRewardVICache(cache2)
+	stalledS.setAccountKVLatestView(blockingReader, nil)
+
+	staleDone := make(chan struct{})
+	go func() {
+		defer close(staleDone)
+		_, _ = stalledS.OldRewardVISum(witness, 5, 6, 20)
+	}()
+
+	<-enteredLoad
+	// While stalledS is in flight reading old cycle-5 reward (6000/10), mutate
+	// cycle 5 reward to 99000/10 in canonical DB and invalidate cycle 5!
+	mutS, err := New(root, s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutS.WriteCycleReward(5, witness[:], 99000)
+	newRoot, err := mutS.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache2.InvalidateCycle(5)
+	close(releaseLoad)
+	<-staleDone
+
+	// A fresh reader using cache2 MUST observe the new 99000/10 delta, NOT the
+	// stale 6000/10 delta that completed after InvalidateCycle(5).
+	verifyS, err := New(newRoot, s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyS.SetOldRewardVICache(cache2)
+	gotSum, ok := verifyS.OldRewardVISum(witness, 5, 6, 20)
+	if !ok {
+		t.Fatal("verifyS.OldRewardVISum returned ok=false")
+	}
+	wantSum := new(big.Int).Mul(big.NewInt(99000), oldRewardDecimalOfVI)
+	wantSum.Quo(wantSum, big.NewInt(10))
+	if gotSum.Cmp(wantSum) != 0 {
+		t.Fatalf("stale in-flight read poisoned OldRewardVICache: got %v, want %v", gotSum, wantSum)
+	}
+}
+
+type barrierKVLatestReader struct {
+	base   accountKVPhysicalLatestStore
+	onRead func(domain kvdomains.KVDomain)
+}
+
+func (r *barrierKVLatestReader) GetLatest(owner tcommon.Address, domain kvdomains.KVDomain, key []byte) ([]byte, bool, error) {
+	if r.onRead != nil {
+		r.onRead(domain)
+	}
+	return r.base.ReadKVLatest(owner, 0, domain, key)
 }
 
 // STATE-18: recordKVLatestEncodedValue followed by recordKVLatestValue must not

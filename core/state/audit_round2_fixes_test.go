@@ -1,0 +1,1098 @@
+package state
+
+import (
+	"bytes"
+	"testing"
+
+	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/ethdb"
+	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/blockbuffer"
+	"github.com/tronprotocol/go-tron/core/rawdb"
+	statedomains "github.com/tronprotocol/go-tron/core/state/domains"
+	"github.com/tronprotocol/go-tron/core/state/kvdomains"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/proto"
+)
+
+// Round-2 Defect #1 (STATE-05): Direct SetState over durable 48B (including
+// explicit-zero and same-block preserveLegacy 48B) must survive GetStateStrict,
+// Commit, fresh Database reopen, and MuHash rebuild.
+func TestSetStateReconciles48ByteOptimizedRowsAcrossCommitAndReopen(t *testing.T) {
+	addr := testAddr(0xb1)
+	slot := tcommon.Hash{31: 0x01}
+	vA := tcommon.Hash{31: 0xaa}
+	vB := tcommon.Hash{31: 0xbb}
+	meta := &contractpb.SmartContract{
+		ContractAddress: addr.Bytes(),
+		TrxHash:         bytes.Repeat([]byte{0x21}, 32),
+		Version:         1,
+	}
+
+	t.Run("durable_48B_then_SetState_commit_and_fresh_DB_reopen", func(t *testing.T) {
+		disk := ethrawdb.NewMemoryDatabase()
+		db1 := NewDatabase(disk)
+		t.Cleanup(func() { _ = db1.Close() })
+		s1, err := New(tcommon.Hash{}, db1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1.CreateAccount(addr, corepb.AccountType_Contract)
+		s1.SetContract(addr, meta)
+		store := &TVMStorage{Optimize: true, ProtectLegacyReads: true}
+		if _, _, _, err := store.Read(s1, addr, slot); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Write(s1, addr, slot, vA); err != nil {
+			t.Fatal(err)
+		}
+		root1, err := s1.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Reopen with a brand-new Database simulating process restart.
+		db2 := NewDatabase(disk)
+		t.Cleanup(func() { _ = db2.Close() })
+		s2, err := New(root1, db2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s2.GetStateStrict(addr, slot); err != nil || got != vA {
+			t.Fatalf("pre-SetState GetStateStrict=%x err=%v, want %x", got, err, vA)
+		}
+		s2.SetState(addr, slot, vB)
+		if got, err := s2.GetStateStrict(addr, slot); err != nil || got != vB {
+			t.Fatalf("in-block GetStateStrict=%x err=%v, want %x", got, err, vB)
+		}
+		root2, err := s2.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		s3, err := New(root2, db2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s3.GetStateStrict(addr, slot); err != nil || got != vB {
+			t.Fatalf("post-commit reopen GetStateStrict=%x err=%v, want %x", got, err, vB)
+		}
+		rebuilt, err := statedomains.RebuildMuHashCommitment(disk)
+		if err != nil || rebuilt != root2 {
+			t.Fatalf("MuHash rebuild=%s err=%v, want %s", rebuilt.Hex(), err, root2.Hex())
+		}
+	})
+
+	t.Run("same_block_48B_preserveLegacy_then_SetState_and_revert", func(t *testing.T) {
+		disk := ethrawdb.NewMemoryDatabase()
+		db := NewDatabase(disk)
+		t.Cleanup(func() { _ = db.Close() })
+		s, err := New(tcommon.Hash{}, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.CreateAccount(addr, corepb.AccountType_Contract)
+		s.SetContract(addr, meta)
+		s.SetState(addr, slot, vB) // seed durable legacy=vB
+		root1, err := s.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		s2, err := New(root1, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Write 48B=vA with preserveLegacy=true (leaving legacy=vB intact).
+		store := &TVMStorage{Optimize: true, ProtectLegacyReads: true}
+		if err := store.Write(s2, addr, slot, vA); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s2.GetStateStrict(addr, slot); err != nil || got != vA {
+			t.Fatalf("after 48B write GetStateStrict=%x err=%v, want %x", got, err, vA)
+		}
+		snap := s2.Snapshot()
+		// Now SetState back to vB (same as durable legacy vB!) must delete dirty 48B=vA.
+		s2.SetState(addr, slot, vB)
+		if got, err := s2.GetStateStrict(addr, slot); err != nil || got != vB {
+			t.Fatalf("after SetState(vB) GetStateStrict=%x err=%v, want %x", got, err, vB)
+		}
+		// Revert must restore 48B=vA.
+		s2.RevertToSnapshot(snap)
+		if got, err := s2.GetStateStrict(addr, slot); err != nil || got != vA {
+			t.Fatalf("after revert GetStateStrict=%x err=%v, want %x", got, err, vA)
+		}
+		// Re-apply SetState(vB) and commit -> reopen must return vB!
+		s2.SetState(addr, slot, vB)
+		root2, err := s2.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s3, err := New(root2, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s3.GetStateStrict(addr, slot); err != nil || got != vB {
+			t.Fatalf("reopen after same-block SetState=%x err=%v, want %x", got, err, vB)
+		}
+	})
+
+	t.Run("durable_48B_explicit_zero_shadowing_legacy_then_SetState", func(t *testing.T) {
+		disk := ethrawdb.NewMemoryDatabase()
+		db := NewDatabase(disk)
+		t.Cleanup(func() { _ = db.Close() })
+		s, err := New(tcommon.Hash{}, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.CreateAccount(addr, corepb.AccountType_Contract)
+		s.SetContract(addr, meta)
+		s.SetState(addr, slot, vA)
+		root1, err := s.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Write explicit 48B zero over durable legacy vA.
+		s2, err := New(root1, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		optKey := OptimizedStorageRowKey(addr, slot, meta)
+		if err := s2.SetAccountKV(addr, kvdomains.ContractStorage, optKey, make([]byte, 32)); err != nil {
+			t.Fatal(err)
+		}
+		root2, err := s2.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Reopen, SetState(slot, vA) (same as durable legacy vA!), commit, reopen -> must be vA!
+		s3, err := New(root2, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s3.GetStateStrict(addr, slot); err != nil || got != (tcommon.Hash{}) {
+			t.Fatalf("explicit 48B zero GetStateStrict=%x err=%v, want 0", got, err)
+		}
+		s3.SetState(addr, slot, vA)
+		root3, err := s3.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s4, err := New(root3, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s4.GetStateStrict(addr, slot); err != nil || got != vA {
+			t.Fatalf("reopen after SetState over explicit 48B zero=%x err=%v, want %x", got, err, vA)
+		}
+	})
+}
+
+// Round-2 Defect #2 (STATE-05 / STATE-07): TVMStorage.Read must resolve
+// obj.dirtyStorage BEFORE Proposal 99 migration, invalidate cached slot reads on
+// external overlay mutations, and ReplaceContractStorageForOverride must work
+// even when overriding with the same value as a durable 48B row.
+func TestTVMStorageReadDirtyStorageProtectionAndOverrideSameValue(t *testing.T) {
+	addr := testAddr(0xb2)
+	slot := tcommon.Hash{31: 0x02}
+	slotOther := tcommon.Hash{31: 0x03}
+	vA := tcommon.Hash{31: 0x11}
+	vB := tcommon.Hash{31: 0x22}
+	vC := tcommon.Hash{31: 0x33}
+	meta := &contractpb.SmartContract{
+		ContractAddress: addr.Bytes(),
+		TrxHash:         bytes.Repeat([]byte{0x22}, 32),
+		Version:         1,
+	}
+
+	t.Run("Prop99_read_after_SetState_does_not_destroy_newer_write", func(t *testing.T) {
+		disk := ethrawdb.NewMemoryDatabase()
+		db := NewDatabase(disk)
+		t.Cleanup(func() { _ = db.Close() })
+		s1, err := New(tcommon.Hash{}, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1.CreateAccount(addr, corepb.AccountType_Contract)
+		s1.SetContract(addr, meta)
+		s1.SetState(addr, slot, vA)
+		root1, err := s1.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		s2, err := New(root1, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2.SetState(addr, slot, vB)
+		store := &TVMStorage{Optimize: true, ProtectLegacyReads: false}
+		got, exists, alias, err := store.Read(s2, addr, slot)
+		if err != nil || alias || !exists || got != vB {
+			t.Fatalf("Prop99 Read after SetState = (%x, exists=%v, alias=%v, err=%v), want (%x, true)", got, exists, alias, err, vB)
+		}
+		root2, err := s2.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s3, err := New(root2, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got3, err := s3.GetStateStrict(addr, slot); err != nil || got3 != vB {
+			t.Fatalf("post-commit GetStateStrict=%x err=%v, want %x (Prop99 read destroyed B!)", got3, err, vB)
+		}
+		rebuilt, err := statedomains.RebuildMuHashCommitment(disk)
+		if err != nil || rebuilt != root2 {
+			t.Fatalf("MuHash rebuild=%s err=%v, want %s", rebuilt.Hex(), err, root2.Hex())
+		}
+	})
+
+	t.Run("TVMStorage_cache_invalidates_on_external_SetState_and_revert", func(t *testing.T) {
+		s := newTestStateDB(t)
+		s.CreateAccount(addr, corepb.AccountType_Contract)
+		s.SetContract(addr, meta)
+		s.SetState(addr, slot, vA)
+		root, err := s.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2, err := New(root, s.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := &TVMStorage{Optimize: true, ProtectLegacyReads: true}
+		if got, exists, _, err := store.Read(s2, addr, slot); err != nil || !exists || got != vA {
+			t.Fatalf("initial Read=%x/%v err=%v, want %x", got, exists, err, vA)
+		}
+		snap := s2.Snapshot()
+		s2.SetState(addr, slot, vB)
+		if got, exists, _, err := store.Read(s2, addr, slot); err != nil || !exists || got != vB {
+			t.Fatalf("post-SetState Read=%x/%v err=%v, want %x", got, exists, err, vB)
+		}
+		s2.RevertToSnapshot(snap)
+		if got, exists, _, err := store.Read(s2, addr, slot); err != nil || !exists || got != vA {
+			t.Fatalf("post-revert Read=%x/%v err=%v, want %x", got, exists, err, vA)
+		}
+		if err := store.Write(s2, addr, slot, vC); err != nil {
+			t.Fatal(err)
+		}
+		if got, exists, _, err := store.Read(s2, addr, slot); err != nil || !exists || got != vC {
+			t.Fatalf("post-Write Read=%x/%v err=%v, want %x", got, exists, err, vC)
+		}
+	})
+
+	t.Run("ReplaceContractStorageForOverride_same_value_as_durable_48B", func(t *testing.T) {
+		disk := ethrawdb.NewMemoryDatabase()
+		db := NewDatabase(disk)
+		t.Cleanup(func() { _ = db.Close() })
+		s1, err := New(tcommon.Hash{}, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1.CreateAccount(addr, corepb.AccountType_Contract)
+		s1.SetContract(addr, meta)
+		seedStore := &TVMStorage{Optimize: true, ProtectLegacyReads: true}
+		if err := seedStore.Write(s1, addr, slot, vA); err != nil {
+			t.Fatal(err)
+		}
+		if err := seedStore.Write(s1, addr, slotOther, vB); err != nil {
+			t.Fatal(err)
+		}
+		root1, err := s1.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		s2, err := New(root1, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Override with ONLY slot=vA (same bytes as durable 48B row!).
+		s2.ReplaceContractStorageForOverride(addr, map[tcommon.Hash]tcommon.Hash{slot: vA}, true)
+		readStore := &TVMStorage{Optimize: true, ProtectLegacyReads: true}
+		if got, exists, _, err := readStore.Read(s2, addr, slot); err != nil || !exists || got != vA {
+			t.Fatalf("override TVMStorage.Read(slot)=%x/%v err=%v, want (%x, true)", got, exists, err, vA)
+		}
+		if got, err := s2.GetStateStrict(addr, slot); err != nil || got != vA {
+			t.Fatalf("override GetStateStrict(slot)=%x err=%v, want %x", got, err, vA)
+		}
+		if got := s2.GetState(addr, slot); got != vA {
+			t.Fatalf("override GetState(slot)=%x, want %x", got, vA)
+		}
+		if got, exists, _, err := readStore.Read(s2, addr, slotOther); err != nil || exists || got != (tcommon.Hash{}) {
+			t.Fatalf("cleared slotOther=%x/%v err=%v, want (0, false)", got, exists, err)
+		}
+	})
+}
+
+// Round-2 Defect #3 (STATE-05): Generic SetAccountKV / DeleteAccountKV on
+// ContractStorage (32B & 48B) must reconcile obj.dirtyStorage so Commit does
+// not replay stale logical writes over newer physical KV mutations.
+func TestGenericContractStorageKVReconcilesDirtyStorage(t *testing.T) {
+	addr := testAddr(0xb3)
+	slot1 := tcommon.Hash{31: 0x01}
+	slot2 := tcommon.Hash{31: 0x02}
+	slot3 := tcommon.Hash{31: 0x03}
+	vB := tcommon.Hash{31: 0xbb}
+	vC := tcommon.Hash{31: 0xcc}
+	meta := &contractpb.SmartContract{
+		ContractAddress: addr.Bytes(),
+		TrxHash:         bytes.Repeat([]byte{0x23}, 32),
+		Version:         1,
+	}
+
+	disk := ethrawdb.NewMemoryDatabase()
+	db := NewDatabase(disk)
+	t.Cleanup(func() { _ = db.Close() })
+	s, err := New(tcommon.Hash{}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.CreateAccount(addr, corepb.AccountType_Contract)
+	s.SetContract(addr, meta)
+	s.SetState(addr, slot1, vB)
+	s.SetState(addr, slot2, vB)
+	s.SetState(addr, slot3, vB)
+
+	row1 := s.LegacyTVMStorageRowKey(addr, slot1)
+	row2 := s.LegacyTVMStorageRowKey(addr, slot2)
+	opt3 := OptimizedStorageRowKey(addr, slot3, meta)
+
+	// Generic 32B put, 32B delete, and 48B put over dirty logical slots.
+	if err := s.SetAccountKV(addr, kvdomains.ContractStorage, row1[:], vC[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteAccountKV(addr, kvdomains.ContractStorage, row2[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetAccountKV(addr, kvdomains.ContractStorage, opt3, vC[:]); err != nil {
+		t.Fatal(err)
+	}
+	root, err := s.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := New(root, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s2.GetStateStrict(addr, slot1); err != nil || got != vC {
+		t.Fatalf("slot1 after generic 32B SetAccountKV=%x err=%v, want %x", got, err, vC)
+	}
+	if got, err := s2.GetStateStrict(addr, slot2); err != nil || got != (tcommon.Hash{}) {
+		t.Fatalf("slot2 after generic 32B DeleteAccountKV=%x err=%v, want 0", got, err)
+	}
+	if got, err := s2.GetStateStrict(addr, slot3); err != nil || got != vC {
+		t.Fatalf("slot3 after generic 48B SetAccountKV=%x err=%v, want %x", got, err, vC)
+	}
+	rebuilt, err := statedomains.RebuildMuHashCommitment(disk)
+	if err != nil || rebuilt != root {
+		t.Fatalf("MuHash rebuild=%s err=%v, want %s", rebuilt.Hex(), err, root.Hex())
+	}
+}
+
+// Round-2 Defect #4 (STATE-04 / STATE-05): storageOverlayClearChange must
+// preserve tx-boundary historical Prev across durable no-op deletes/writes and
+// cross-tx replacements, and fail closed on OCC speculative publication.
+func TestStorageOverlayClearPreservesTxHistoryAndMarksOCCUnsupported(t *testing.T) {
+	addr := testAddr(0xb4)
+	slotDel := tcommon.Hash{31: 0x01}
+	slotRep := tcommon.Hash{31: 0x02}
+	slotNoop := tcommon.Hash{31: 0x03}
+	vA := tcommon.Hash{31: 0xaa}
+	vB := tcommon.Hash{31: 0xbb}
+	vC := tcommon.Hash{31: 0xcc}
+	b1Hash := tcommon.Hash{31: 0x01}
+	b2Hash := tcommon.Hash{31: 0x02}
+
+	disk := ethrawdb.NewMemoryDatabase()
+	db := NewDatabase(disk)
+	t.Cleanup(func() { _ = db.Close() })
+
+	// Block 1: seed slotNoop=vA (slotDel and slotRep absent).
+	s1, err := New(tcommon.Hash{}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1.BeginDomainChangeJournalCapture(disk, 1, b1Hash, 1, 1)
+	m0 := s1.DomainChangeJournalMark()
+	s1.CreateAccount(addr, corepb.AccountType_Contract)
+	s1.SetState(addr, slotNoop, vA)
+	if err := s1.FlushDomainChangesSince(m0, 1); err != nil {
+		t.Fatal(err)
+	}
+	root1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Block 2 (txNums 2..3):
+	// Tx 2: SetState writes vB to all three slots.
+	// Tx 3:
+	//   - slotDel: WriteLegacyTVMStorageRow(zero) -> durable no-op delete clearing dirty vB
+	//   - slotRep: WriteLegacyTVMStorageRow(vC) -> physical replacement over dirty vB (durable absent)
+	//   - slotNoop: SetAccountKV(vA) -> durable no-op write back to vA clearing dirty vB
+	s2, err := New(root1, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2.BeginDomainChangeJournalCapture(disk, 2, b2Hash, 2, 3)
+
+	mTx2 := s2.DomainChangeJournalMark()
+	s2.SetState(addr, slotDel, vB)
+	s2.SetState(addr, slotRep, vB)
+	s2.SetState(addr, slotNoop, vB)
+	s2.FinalizeTransaction()
+	if err := s2.FlushDomainChangesSince(mTx2, 2); err != nil {
+		t.Fatal(err)
+	}
+
+	rowDel := s2.LegacyTVMStorageRowKey(addr, slotDel)
+	rowRep := s2.LegacyTVMStorageRowKey(addr, slotRep)
+	rowNoop := s2.LegacyTVMStorageRowKey(addr, slotNoop)
+
+	mTx3 := s2.DomainChangeJournalMark()
+	var rec TransactionAccessRecorder
+	rec.Reset(16)
+	s2.SetTransactionAccessRecorder(&rec)
+	if err := s2.WriteLegacyTVMStorageRow(addr, rowDel, tcommon.Hash{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.WriteLegacyTVMStorageRow(addr, rowRep, vC, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.SetAccountKV(addr, kvdomains.ContractStorage, rowNoop[:], vA[:]); err != nil {
+		t.Fatal(err)
+	}
+	s2.SetTransactionAccessRecorder(nil)
+	// OCC must fail closed on cross-representation overlay clears!
+	if s2.VisitTransactionAccessWritesSince(mTx3, nil) {
+		t.Fatal("VisitTransactionAccessWritesSince unexpectedly returned true across storageOverlayClearChange")
+	}
+	if !rec.WritesUnsupported() {
+		t.Fatal("TransactionAccessRecorder did not mark cross-representation storageOverlayClearChange unsupported")
+	}
+	s2.FinalizeTransaction()
+	if err := s2.FlushDomainChangesSince(mTx3, 3); err != nil {
+		t.Fatal(err)
+	}
+	root2, _, err := s2.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rebuilt, err := statedomains.RebuildMuHashCommitment(disk)
+	if err != nil || rebuilt != root2 {
+		t.Fatalf("MuHash rebuild=%s err=%v, want %s", rebuilt.Hex(), err, root2.Hex())
+	}
+
+	// Verify historical state at end of Tx 2 (txNum=2) AND end of Tx 3 (txNum=3)!
+	reader := NewPersistentHistoryReader(disk, nil, 2)
+	for name, row := range map[string]tcommon.Hash{"slotDel": rowDel, "slotRep": rowRep, "slotNoop": rowNoop} {
+		gotTx2, ok, err := reader.readStateKVAsOfTxNum(addr, 0, kvdomains.ContractStorage, row[:], 2, 3)
+		if err != nil || !ok || !bytes.Equal(gotTx2, vB[:]) {
+			t.Fatalf("%s at txNum=2: got (%x, %v) err=%v, want (%x, true)", name, gotTx2, ok, err, vB)
+		}
+	}
+	if got, ok, err := reader.readStateKVAsOfTxNum(addr, 0, kvdomains.ContractStorage, rowDel[:], 3, 3); err != nil || ok {
+		t.Fatalf("slotDel at txNum=3: got (%x, %v) err=%v, want absent", got, ok, err)
+	}
+	if got, ok, err := reader.readStateKVAsOfTxNum(addr, 0, kvdomains.ContractStorage, rowRep[:], 3, 3); err != nil || !ok || !bytes.Equal(got, vC[:]) {
+		t.Fatalf("slotRep at txNum=3: got (%x, %v) err=%v, want (%x, true)", got, ok, err, vC)
+	}
+	if got, ok, err := reader.readStateKVAsOfTxNum(addr, 0, kvdomains.ContractStorage, rowNoop[:], 3, 3); err != nil || !ok || !bytes.Equal(got, vA[:]) {
+		t.Fatalf("slotNoop at txNum=3: got (%x, %v) err=%v, want (%x, true)", got, ok, err, vA)
+	}
+}
+
+// Round-2 Defect #5 (STATE-05 / STATE-08): SetState(K, Hash{}) after
+// WriteLegacyTVMStorageRow(row, V1) must keep present-zero existence until
+// FinalizeTransaction() and record TransactionAccessStorage.
+func TestSetStateZeroOverDirtyPhysicalRowPreservesZeroExistenceAndAccessKind(t *testing.T) {
+	s := newTestStateDB(t)
+	addr := testAddr(0xb5)
+	slot := tcommon.Hash{31: 0x05}
+	v1 := tcommon.Hash{31: 0x55}
+
+	s.CreateAccount(addr, corepb.AccountType_Contract)
+	row := s.LegacyTVMStorageRowKey(addr, slot)
+	if err := s.WriteLegacyTVMStorageRow(addr, row, v1, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	var rec TransactionAccessRecorder
+	rec.Reset(16)
+	s.SetTransactionAccessRecorder(&rec)
+	mark := s.journal.length()
+	s.SetState(addr, slot, tcommon.Hash{})
+	s.SetTransactionAccessRecorder(nil)
+
+	// Immediately inside the same tx: value==0, exists==true!
+	if got, exists := s.GetStateWithExist(addr, slot); got != (tcommon.Hash{}) || !exists {
+		t.Fatalf("same-tx GetStateWithExist after SetState(0) = (%x, %v), want (0, true)", got, exists)
+	}
+	// Verify TransactionAccessStorage (NOT TransactionAccessAccountKV) was written.
+	foundStorageWrite := false
+	s.VisitTransactionAccessWritesSince(mark, func(k TransactionAccessKey) bool {
+		if k.Kind == TransactionAccessStorage && k.Address == addr && k.StorageKey == slot {
+			foundStorageWrite = true
+		}
+		if k.Kind == TransactionAccessAccountKV {
+			t.Fatalf("SetState(0) unexpectedly wrote TransactionAccessAccountKV: %+v", k)
+		}
+		return true
+	})
+	if !foundStorageWrite {
+		t.Fatal("SetState(0) did not record TransactionAccessStorage write")
+	}
+
+	// After FinalizeTransaction(): exists flips to false!
+	s.FinalizeTransaction()
+	if got, exists := s.GetStateWithExist(addr, slot); got != (tcommon.Hash{}) || exists {
+		t.Fatalf("post-FinalizeTransaction GetStateWithExist = (%x, %v), want (0, false)", got, exists)
+	}
+
+	root, err := s.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := New(root, s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, exists := s2.GetStateWithExist(addr, slot); got != (tcommon.Hash{}) || exists {
+		t.Fatalf("post-commit GetStateWithExist = (%x, %v), want (0, false)", got, exists)
+	}
+}
+
+// Round-2 Defect #6 (STATE-01 / STATE-05): Under an active
+// transactionVersionedReader, SetState(K, A) must not short-circuit against a
+// stale clean cached obj.storage[K]=A when the versioned reader holds B.
+func TestVersionedSetStateDoesNotDropWriteOnStaleCleanStorageCache(t *testing.T) {
+	source := newTestStateDB(t)
+	contract := testAddr(0xb6)
+	slot := tcommon.Hash{31: 0x06}
+	valA := tcommon.Hash{31: 0xaa}
+	valB := tcommon.Hash{31: 0xbb}
+
+	source.CreateAccount(contract, corepb.AccountType_Contract)
+	source.SetState(contract, slot, valA)
+	root, err := source.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm clean cache with durable valA on template (simulating reverted retry template).
+	template, err := New(root, source.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := template.GetState(contract, slot); got != valA {
+		t.Fatalf("template warm GetState=%x, want %x", got, valA)
+	}
+	worker, err := template.CopyBlockExecutionBase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := testTransactionVersionedReader{
+		{Kind: TransactionAccessStorage, Address: contract, StorageKey: slot}: {
+			{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: valB[:]}},
+		},
+	}
+	worker.SetTransactionVersionedValueReader(reader, 2)
+
+	// Call SetState(contract, slot, valA) BEFORE any intervening read!
+	worker.SetState(contract, slot, valA)
+	if got, exists := worker.GetStateWithExist(contract, slot); !exists || got != valA {
+		t.Fatalf("post-SetState versioned read=(%x, %v), want (%x, true) (write dropped!)", got, exists, valA)
+	}
+}
+
+// Round-2 Defect #7 (STATE-14): contractMetadataKVChange.revert must preserve
+// exact prevMetaDirty without wrongly deleting ABI after generic DeleteAccountKV
+// or clearing contractMetaDirty=true after SetContract(nil) on absent metadata.
+func TestContractMetadataKVChangeRevertPreservesPrevMetaDirtyAndABI(t *testing.T) {
+	addr := testAddr(0xb7)
+	abi := &contractpb.SmartContract_ABI{Entrys: []*contractpb.SmartContract_ABI_Entry{{Name: "transfer"}}}
+	origMeta := &contractpb.SmartContract{ContractAddress: addr.Bytes(), Name: "orig"}
+	newMeta := &contractpb.SmartContract{ContractAddress: addr.Bytes(), Name: "new"}
+
+	t.Run("generic_DeleteAccountKV_then_reverted_SetContract_keeps_ABI", func(t *testing.T) {
+		s := newTestStateDB(t)
+		s.CreateAccount(addr, corepb.AccountType_Contract)
+		s.SetContract(addr, origMeta)
+		if err := s.WriteContractABI(addr, abi); err != nil {
+			t.Fatal(err)
+		}
+		root1, err := s.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		s2, err := New(root1, s.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s2.DeleteAccountKV(addr, kvdomains.ContractMetadata, contractMetaKVKey); err != nil {
+			t.Fatal(err)
+		}
+		snap := s2.Snapshot()
+		s2.SetContract(addr, newMeta)
+		s2.RevertToSnapshot(snap)
+
+		if s2.getStateObject(addr).contractMetaDirty {
+			t.Fatal("reverted SetContract after generic DeleteAccountKV set contractMetaDirty=true")
+		}
+		root2, err := s2.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s3, err := New(root2, s.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotABI := s3.ReadContractABI(addr); gotABI == nil || len(gotABI.Entrys) != 1 || gotABI.Entrys[0].Name != "transfer" {
+			t.Fatalf("ABI was wrongly deleted after reverted SetContract: got %+v", gotABI)
+		}
+	})
+
+	t.Run("SetContract_nil_on_absent_metadata_then_reverted_SetContract_still_deletes_ABI", func(t *testing.T) {
+		s := newTestStateDB(t)
+		s.CreateAccount(addr, corepb.AccountType_Contract)
+		if err := s.WriteContractABI(addr, abi); err != nil {
+			t.Fatal(err)
+		}
+		root1, err := s.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		s2, err := New(root1, s.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Metadata is absent durably; SetContract(nil) sets contractMetaDirty=true with no kvDirty row.
+		s2.SetContract(addr, nil)
+		snap := s2.Snapshot()
+		s2.SetContract(addr, newMeta)
+		s2.RevertToSnapshot(snap)
+
+		if !s2.getStateObject(addr).contractMetaDirty {
+			t.Fatal("reverted SetContract after SetContract(nil) on absent metadata cleared contractMetaDirty")
+		}
+		root2, err := s2.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s3, err := New(root2, s.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotABI := s3.ReadContractABI(addr); gotABI != nil {
+			t.Fatalf("ABI survived despite committed SetContract(nil): got %+v", gotABI)
+		}
+	})
+}
+
+type nonComparableDatabaseWrapper struct {
+	ethdb.Database
+	tag []byte // makes struct non-comparable for Go interface ==
+}
+
+// Round-2 Defects #8 & #15 (STATE-06 / STATE-22):
+//   - Buffered/deferred preimage writes with colliding V0 slots must invalidate
+//     stale canonical cache entries so a subsequent sync commit writes the original slot.
+//   - Non-comparable ethdb.Database wrappers must never panic during cache eligibility checks.
+func TestStoragePreimageBufferedCollisionEvictionAndNonComparableStore(t *testing.T) {
+	addr := testAddr(0xb8)
+	// Two distinct V0 slots sharing their low 16 bytes -> same physical legacy key P!
+	slotA := tcommon.Hash{0: 0x01, 31: 0x77}
+	slotB := tcommon.Hash{0: 0x02, 31: 0x77}
+	v1 := tcommon.Hash{31: 0x11}
+	v2 := tcommon.Hash{31: 0x22}
+	v3 := tcommon.Hash{31: 0x33}
+
+	disk := ethrawdb.NewMemoryDatabase()
+	db := NewDatabaseWithConfig(disk, DatabaseConfig{RecordStoragePreimages: true})
+	t.Cleanup(func() { _ = db.Close() })
+
+	// 1. Standalone sync commit writes P -> slotA (cached in db.storagePreimages).
+	s1, err := New(tcommon.Hash{}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1.CreateAccount(addr, corepb.AccountType_Contract)
+	s1.SetState(addr, slotA, v1)
+	physKey := s1.LegacyTVMStorageRowKey(addr, slotA)
+	if physKey != s1.LegacyTVMStorageRowKey(addr, slotB) {
+		t.Fatalf("expected V0 collision between slotA and slotB")
+	}
+	root1, err := s1.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, physKey[:]); err != nil || !ok || got != slotA {
+		t.Fatalf("step 1 preimage=(%x, %v, %v), want %x", got, ok, err, slotA)
+	}
+
+	// 2. Buffered commit writes P -> slotB (useCache=false -> must evict P from cache!)
+	// and flushes to canonical disk.
+	b1Hash := tcommon.Hash{31: 1}
+	b2Hash := tcommon.Hash{31: 2}
+	buf := blockbuffer.New(disk)
+	s2, err := New(root1, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2.SetAccountKVIndexStore(buf)
+	buf.BeginBlock(b1Hash, 1)
+	s2.SetState(addr, slotB, v2)
+	root2, _, err := s2.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf.CommitBlock()
+	if err := buf.Flush(disk); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, physKey[:]); err != nil || !ok || got != slotB {
+		t.Fatalf("step 2 preimage=(%x, %v, %v), want %x", got, ok, err, slotB)
+	}
+
+	// 3. Standalone sync commit requests P -> slotA again: must NOT be suppressed by stale cache!
+	s3, err := New(root2, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s3.SetState(addr, slotA, v3)
+	if _, _, err := s3.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, physKey[:]); err != nil || !ok || got != slotA {
+		t.Fatalf("step 3 preimage=(%x, %v, %v), want %x (stale cache suppressed rewrite!)", got, ok, err, slotA)
+	}
+
+	// Defect #15: Non-comparable ethdb.Database wrapper must not panic on commit with preimages.
+	ncDisk := nonComparableDatabaseWrapper{Database: ethrawdb.NewMemoryDatabase(), tag: []byte("nc")}
+	ncDB := NewDatabaseWithConfig(ncDisk, DatabaseConfig{RecordStoragePreimages: true})
+	t.Cleanup(func() { _ = ncDB.Close() })
+	ncS, err := New(tcommon.Hash{}, ncDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ncS.CreateAccount(addr, corepb.AccountType_Contract)
+	ncS.SetState(addr, slotA, v1)
+	if _, err := ncS.Commit(); err != nil {
+		t.Fatalf("commit on non-comparable Database wrapper failed: %v", err)
+	}
+	if got, ok, err := rawdb.ReadStateStoragePreimage(ncDisk, addr, 0, physKey[:]); err != nil || !ok || got != slotA {
+		t.Fatalf("non-comparable wrapper preimage=(%x, %v, %v), want %x", got, ok, err, slotA)
+	}
+}
+
+// Round-2 Defect #9 (STATE-05): LegacyTVMStorageCommitter.writeRow with
+// allowNoOpSkip=true must NOT skip V0 colliding reconciliation when dirtyStorage is non-empty.
+func TestLegacyTVMStorageCommitterNoOpSkipReconcilesV0CollidingDirtyStorage(t *testing.T) {
+	addr := testAddr(0xb9)
+	slot1 := tcommon.Hash{0: 0x01, 31: 0x88}
+	slot2 := tcommon.Hash{0: 0x02, 31: 0x88}
+	vA := tcommon.Hash{31: 0xaa}
+	vB := tcommon.Hash{31: 0xbb}
+
+	s := newTestStateDB(t)
+	s.CreateAccount(addr, corepb.AccountType_Contract)
+	s.SetState(addr, slot1, vA)
+	root1, err := s.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s2, err := New(root1, s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	physP := s2.LegacyTVMStorageRowKey(addr, slot1)
+	if physP != s2.LegacyTVMStorageRowKey(addr, slot2) {
+		t.Fatal("expected V0 collision")
+	}
+	// Tx 1 writes logical slot1 = vB into dirtyStorage.
+	s2.SetState(addr, slot1, vB)
+	// Tx 2 uses LegacyTVMStorageCommitter with allowNoOpSkip=true to write
+	// colliding slot2 back to durable vA (hasBefore=true, before32=true, value==initialValue==vA).
+	committer := s2.BeginLegacyTVMStorageCommit(addr, true)
+	if err := committer.WriteRowWithSlot(slot2, physP, vA, vA, true, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	root2, err := s2.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s3, err := New(root2, s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s3.GetState(addr, slot1); got != vA {
+		t.Fatalf("post-commit value=%x, want %x (dirtyStorage[slot1]=vB was not cleared on fastNoOp!)", got, vA)
+	}
+}
+
+// Round-2 Defect #10 (STATE-07 / EXEC-08):
+//   - tvmStorageSlotKey must discriminate V0 vs V1 even when TrxHash (addrHash) is unchanged.
+//   - resolveStorageLayout caches addrHash on stateObject (0-Keccak on materialized contractMeta)
+//     while detecting in-place metadata TrxHash/Version mutation.
+func TestTVMStorageV0ToV1SameSaltAndMaterializedMetaLayoutCache(t *testing.T) {
+	addr := testAddr(0xba)
+	slot := tcommon.Hash{31: 0x09}
+	v1 := tcommon.Hash{31: 0x11}
+	v2 := tcommon.Hash{31: 0x22}
+	sameSalt := bytes.Repeat([]byte{0x44}, 32)
+	metaV0 := &contractpb.SmartContract{ContractAddress: addr.Bytes(), TrxHash: bytes.Clone(sameSalt), Version: 0}
+	metaV1 := &contractpb.SmartContract{ContractAddress: addr.Bytes(), TrxHash: bytes.Clone(sameSalt), Version: 1}
+
+	s := newTestStateDB(t)
+	s.CreateAccount(addr, corepb.AccountType_Contract)
+	s.SetContract(addr, metaV0)
+	v0LegacyKey := LegacyStorageRowKey(addr, slot, metaV0)
+	v1LegacyKey := LegacyStorageRowKey(addr, slot, metaV1)
+	if v0LegacyKey == v1LegacyKey {
+		t.Fatal("expected distinct V0 vs V1 legacy row keys for same TrxHash")
+	}
+	// Seed BOTH V0 and V1 legacy rows durably so we can verify which one is deleted.
+	if err := s.SetAccountKV(addr, kvdomains.ContractStorage, v0LegacyKey[:], v1[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetAccountKV(addr, kvdomains.ContractStorage, v1LegacyKey[:], v1[:]); err != nil {
+		t.Fatal(err)
+	}
+	root1, err := s.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s2, err := New(root1, s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &TVMStorage{Optimize: true, ProtectLegacyReads: true}
+	// Read under V0 (caches V0 slotKey with hashSlot=false).
+	if got, exists, _, err := store.Read(s2, addr, slot); err != nil || !exists || got != v1 {
+		t.Fatalf("V0 Read=%x/%v err=%v", got, exists, err)
+	}
+	// Upgrade metadata to V1 with the SAME TrxHash!
+	snap := s2.Snapshot()
+	s2.SetContract(addr, metaV1)
+	if got, exists, _, err := store.Read(s2, addr, slot); err != nil || !exists || got != v1 {
+		t.Fatalf("V1 Read=%x/%v err=%v", got, exists, err)
+	}
+	if err := store.Write(s2, addr, slot, v2); err != nil {
+		t.Fatal(err)
+	}
+	// V1 write must delete V1 legacy row (NOT V0 legacy row!).
+	if _, okV0, _ := s2.GetAccountKV(addr, kvdomains.ContractStorage, v0LegacyKey[:]); !okV0 {
+		t.Fatal("V1 TVMStorage.Write mistakenly deleted V0 legacy key via stale cached slotKey!")
+	}
+	if _, okV1, _ := s2.GetAccountKV(addr, kvdomains.ContractStorage, v1LegacyKey[:]); okV1 {
+		t.Fatal("V1 TVMStorage.Write did not delete V1 legacy key")
+	}
+	// Snapshot revert must restore V0 layout cleanly.
+	s2.RevertToSnapshot(snap)
+	if got := s2.LegacyTVMStorageRowKey(addr, slot); got != v0LegacyKey {
+		t.Fatalf("reverted legacy row key=%x, want V0 %x", got, v0LegacyKey)
+	}
+
+	// Verify materialized contractMeta caches addrHash AND detects in-place TrxHash mutation.
+	gotMeta := s2.GetContract(addr)
+	addrHash1, _, hashSlot1 := s2.resolveStorageLayout(addr)
+	obj := s2.getStateObject(addr)
+	if !obj.storageKeyLayoutCached || !obj.storageLayoutFromMeta || hashSlot1 {
+		t.Fatalf("expected cached layout from materialized meta: cached=%v fromMeta=%v hashSlot=%v",
+			obj.storageKeyLayoutCached, obj.storageLayoutFromMeta, hashSlot1)
+	}
+	gotMeta.TrxHash[0] ^= 0xff
+	addrHash2, _, _ := s2.resolveStorageLayout(addr)
+	if addrHash2 == addrHash1 {
+		t.Fatal("resolveStorageLayout failed to detect in-place contractMeta.TrxHash mutation")
+	}
+}
+
+// Round-2 Defect #12 (STATE-01): Unbinding SetTransactionVersionedValueReader(nil, 0)
+// must invalidate clean speculative ContractMetadata/ContractRuntime and clear lastStateObject,
+// while preserving locally dirty SetContract mutations.
+func TestUnbindVersionedReaderInvalidatesCleanContractMetadataAndPreservesDirty(t *testing.T) {
+	s := newTestStateDB(t)
+	addrClean := testAddr(0xbc)
+	addrDirty := testAddr(0xbd)
+
+	s.CreateAccount(addrClean, corepb.AccountType_Contract)
+	s.SetContract(addrClean, &contractpb.SmartContract{ContractAddress: addrClean.Bytes(), ConsumeUserResourcePercent: 50})
+	s.CreateAccount(addrDirty, corepb.AccountType_Contract)
+	s.SetContract(addrDirty, &contractpb.SmartContract{ContractAddress: addrDirty.Bytes(), ConsumeUserResourcePercent: 40})
+	root, err := s.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	worker, err := New(root, s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	specMetaBytes, err := proto.Marshal(&contractpb.SmartContract{ContractAddress: addrClean.Bytes(), ConsumeUserResourcePercent: 75})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := testTransactionVersionedReader{
+		{Kind: TransactionAccessContractMetadata, Address: addrClean}: {
+			{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: specMetaBytes}},
+		},
+	}
+	worker.SetTransactionVersionedValueReader(reader, 2)
+	if rt, ok := worker.ContractRuntime(addrClean); !ok || rt.ConsumeUserResourcePercent != 75 {
+		t.Fatalf("bound ContractRuntime = (%+v, %v), want ConsumeUserResourcePercent=75", rt, ok)
+	}
+	// Make addrDirty locally dirty before unbinding.
+	worker.SetContract(addrDirty, &contractpb.SmartContract{ContractAddress: addrDirty.Bytes(), ConsumeUserResourcePercent: 90})
+
+	// Unbind versioned reader.
+	worker.SetTransactionVersionedValueReader(nil, 0)
+	if worker.lastStateObject != nil {
+		t.Fatal("unbind did not clear lastStateObject")
+	}
+	if rt, ok := worker.ContractRuntime(addrClean); !ok || rt.ConsumeUserResourcePercent != 50 {
+		t.Fatalf("post-unbind ContractRuntime(addrClean) = (%+v, %v), want durable 50", rt, ok)
+	}
+	if rt, ok := worker.ContractRuntime(addrDirty); !ok || rt.ConsumeUserResourcePercent != 90 {
+		t.Fatalf("post-unbind ContractRuntime(addrDirty) = (%+v, %v), want local dirty 90", rt, ok)
+	}
+}
+
+type boundaryOnlyColdHistory struct {
+	changes  []*rawdb.StateDomainChange
+	boundary map[uint64]map[kvdomains.KVDomain]map[string][]byte
+}
+
+func (b *boundaryOnlyColdHistory) IterateStateDomainChanges(fromTxNum, toTxNum uint64, fn func(*rawdb.StateDomainChange) (bool, error)) error {
+	for _, ch := range b.changes {
+		if ch.TxNum >= fromTxNum && ch.TxNum <= toTxNum {
+			cont, err := fn(ch)
+			if err != nil || !cont {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (b *boundaryOnlyColdHistory) IterateKVLatestPrefix(domain kvdomains.KVDomain, _ tcommon.Address, _ uint64, _ []byte, txNum uint64, fn func(logicalKey, value []byte) (bool, error)) error {
+	for k, v := range b.boundary[txNum][domain] {
+		cont, err := fn([]byte(k), bytes.Clone(v))
+		if err != nil || !cont {
+			return err
+		}
+	}
+	return nil
+}
+
+// Round-2 Defect #13 (STATE-02): A cold backend implementing ONLY
+// StateDomainChangeColdHistory + StateKVColdBoundary (without coldStateLatestReader)
+// with pruned hot KV rows must reconstruct unchanged boundary values while still
+// honoring subsequent changes, deletions, and future creations.
+func TestHistoricalAccountAtColdBoundaryOnlyBackend(t *testing.T) {
+	disk := ethrawdb.NewMemoryDatabase()
+	db := NewDatabase(disk)
+	t.Cleanup(func() { _ = db.Close() })
+	addr := testAddr(0xbe)
+	b1Hash := tcommon.Hash{31: 1}
+	b2Hash := tcommon.Hash{31: 2}
+
+	s1, err := New(tcommon.Hash{}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1.BeginDomainChangeJournalCapture(disk, 1, b1Hash, 1, 1)
+	m1 := s1.DomainChangeJournalMark()
+	s1.CreateAccount(addr, corepb.AccountType_Normal)
+	s1.SetTRC10Balance(addr, 1000001, 100) // unchanged across block 2
+	s1.SetTRC10Balance(addr, 1000002, 200) // modified in block 2 -> 250
+	s1.SetTRC10Balance(addr, 1000003, 300) // deleted in block 2
+	if err := s1.FlushDomainChangesSince(m1, 1); err != nil {
+		t.Fatal(err)
+	}
+	root1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s2, err := New(root1, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2.BeginDomainChangeJournalCapture(disk, 2, b2Hash, 2, 2)
+	m2 := s2.DomainChangeJournalMark()
+	s2.SetTRC10Balance(addr, 1000002, 250)
+	if err := s2.DeleteAccountKV(addr, kvdomains.AccountAssetV2, []byte("1000003")); err != nil {
+		t.Fatal(err)
+	}
+	s2.SetTRC10Balance(addr, 1000004, 400) // future-created in block 2
+	if err := s2.FlushDomainChangesSince(m2, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s2.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Collect all block-2 changes into the cold backend, then prune hot KV rows for addr!
+	var coldChanges []*rawdb.StateDomainChange
+	if err := rawdb.IterateStateDomainChangesByTxRange(disk, 2, 2, func(ch *rawdb.StateDomainChange) (bool, error) {
+		coldChanges = append(coldChanges, ch)
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tok := range []string{"1000001", "1000002", "1000003", "1000004"} {
+		if err := rawdb.DeleteStateKVLatest(disk, addr, 0, kvdomains.AccountAssetV2, []byte(tok)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cold := &boundaryOnlyColdHistory{
+		changes: coldChanges,
+		boundary: map[uint64]map[kvdomains.KVDomain]map[string][]byte{
+			1: {
+				kvdomains.AccountAssetV2: {
+					"1000001": encodeAccountAuxInt64(100),
+					"1000002": encodeAccountAuxInt64(200),
+					"1000003": encodeAccountAuxInt64(300),
+				},
+			},
+			2: {
+				kvdomains.AccountAssetV2: {
+					"1000001": encodeAccountAuxInt64(100),
+					"1000002": encodeAccountAuxInt64(250),
+					"1000004": encodeAccountAuxInt64(400),
+				},
+			},
+		},
+	}
+
+	reader := NewPersistentHistoryReaderWithColdHistory(disk, nil, 2, cold)
+	acc1, err := reader.AccountAt(addr, 1)
+	if err != nil || acc1 == nil {
+		t.Fatalf("AccountAt(block 1): acc=%v err=%v", acc1, err)
+	}
+	assets := acc1.Proto().GetAssetV2()
+	if assets["1000001"] != 100 {
+		t.Fatalf("unchanged boundary asset 1000001=%d, want 100", assets["1000001"])
+	}
+	if assets["1000002"] != 200 {
+		t.Fatalf("modified asset 1000002=%d, want 200", assets["1000002"])
+	}
+	if assets["1000003"] != 300 {
+		t.Fatalf("deleted-in-block-2 asset 1000003=%d, want 300", assets["1000003"])
+	}
+	if _, present := assets["1000004"]; present {
+		t.Fatalf("future-created asset 1000004 leaked into block 1: %v", assets)
+	}
+}

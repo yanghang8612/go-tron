@@ -107,6 +107,11 @@ func invalidateAccountKVMaterialization(obj *stateObject, domain kvdomains.KVDom
 	for _, candidate := range accountAuxDomains {
 		if domain == candidate {
 			obj.accountMapsLoaded = false
+			// trc10Point caches durable pre-images checked strictly AFTER
+			// obj.kvDirty and only when transactionVersionedReader == nil; it is
+			// cleared on Commit, ResetAccountKV, and clearCleanSplitDomainCaches
+			// (preserved across local dirty writes/reverts per
+			// TestTRC10BalancePointReadCachesAcrossTransferPhases).
 			return
 		}
 	}

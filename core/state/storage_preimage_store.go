@@ -97,7 +97,15 @@ func (c *storagePreimageCache) close() {
 	c.mu.Unlock()
 }
 
+// storagePreimageDigestHook is an optional test-only instrumentation callback
+// (nil in production) used to independently count physical-key vs raw-slot
+// SHA-256 digest evaluations.
+var storagePreimageDigestHook func(isVal bool)
+
 func computeStoragePreimageKeyDigest(rec *StoragePreimageRecord) (uint64, uint64) {
+	if storagePreimageDigestHook != nil {
+		storagePreimageDigestHook(false)
+	}
 	var keyBuf [tcommon.AccountIDLength + 8 + 1 + rawdb.StateStoragePreimageOptimizedKeyLen]byte
 	id := rec.Owner.AccountID()
 	copy(keyBuf[:tcommon.AccountIDLength], id[:])
@@ -120,6 +128,9 @@ func computeStoragePreimageKeyDigest(rec *StoragePreimageRecord) (uint64, uint64
 }
 
 func computeStoragePreimageValDigest(rec *StoragePreimageRecord) (uint64, uint64) {
+	if storagePreimageDigestHook != nil {
+		storagePreimageDigestHook(true)
+	}
 	valDigest := sha256.Sum256(rec.RawSlot[:])
 	return binary.LittleEndian.Uint64(valDigest[0:8]), binary.LittleEndian.Uint64(valDigest[8:16])
 }
@@ -170,6 +181,21 @@ func (c *storagePreimageCache) insertLocked(e storagePreimageCacheEntry) {
 	c.table[base+1] = w0
 }
 
+func (c *storagePreimageCache) evictKeyLocked(kLo, kHi uint64) {
+	if len(c.table) == 0 || (kLo == 0 && kHi == 0) {
+		return
+	}
+	base := (kLo & c.setMask) * storagePreimageCacheWays
+	if c.table[base].kLo == kLo && c.table[base].kHi == kHi {
+		c.table[base] = c.table[base+1]
+		c.table[base+1] = storagePreimageCacheEntry{}
+		return
+	}
+	if c.table[base+1].kLo == kLo && c.table[base+1].kHi == kHi {
+		c.table[base+1] = storagePreimageCacheEntry{}
+	}
+}
+
 type pendingStoragePreimageWrite struct {
 	idx   int
 	entry storagePreimageCacheEntry
@@ -189,6 +215,8 @@ func (c *storagePreimageCache) prepareFlush(records []StoragePreimageRecord, che
 		var entry storagePreimageCacheEntry
 		if checkCache {
 			entry = computeStoragePreimageEntry(rec)
+		} else {
+			entry.kLo, entry.kHi = computeStoragePreimageKeyDigest(rec)
 		}
 		candidates = []pendingStoragePreimageWrite{{
 			idx:   0,
@@ -211,10 +239,9 @@ func (c *storagePreimageCache) prepareFlush(records []StoragePreimageRecord, che
 				continue
 			}
 			seen[k] = struct{}{}
-			var entry storagePreimageCacheEntry
+			entry := storagePreimageCacheEntry{kLo: kLo, kHi: kHi}
 			if checkCache {
-				vLo, vHi := computeStoragePreimageValDigest(rec)
-				entry = storagePreimageCacheEntry{kLo: kLo, kHi: kHi, vLo: vLo, vHi: vHi}
+				entry.vLo, entry.vHi = computeStoragePreimageValDigest(rec)
 			}
 			candidates = append(candidates, pendingStoragePreimageWrite{
 				idx:   i,
@@ -274,11 +301,21 @@ func writeStoragePreimageRecords(target ethdb.KeyValueWriter, records []StorageP
 }
 
 func (c *storagePreimageCache) recordFlushed(toWrite []pendingStoragePreimageWrite, dedupHits int, admitCache bool) {
-	if admitCache && c != nil && len(toWrite) > 0 {
+	if c != nil && len(toWrite) > 0 {
 		c.mu.Lock()
 		if !c.closed && len(c.table) > 0 {
-			for _, item := range toWrite {
-				c.insertLocked(item.entry)
+			if admitCache {
+				for _, item := range toWrite {
+					c.insertLocked(item.entry)
+				}
+			} else {
+				// A buffered/deferred flush may later update canonical DiskDB()
+				// with a colliding V0 raw slot for the same physical key; evict
+				// any stale canonical entry so a subsequent sync commit cannot
+				// suppress rewriting the original slot.
+				for _, item := range toWrite {
+					c.evictKeyLocked(item.entry.kLo, item.entry.kHi)
+				}
 			}
 		}
 		c.mu.Unlock()

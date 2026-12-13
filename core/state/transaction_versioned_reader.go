@@ -31,10 +31,16 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 	if reader != nil || s.transactionVersionedReader != nil {
 		for _, obj := range s.stateObjects {
 			clearCleanSplitDomainCaches(obj)
+			if obj != nil && !obj.contractMetaDirty {
+				if _, dirty := obj.kvDirty[contractMetaCompositeKey]; !dirty {
+					invalidateAccountKVMaterialization(obj, kvdomains.ContractMetadata)
+				}
+			}
 		}
 	}
 	s.transactionVersionedReader = reader
 	s.transactionVersionedTxIndex = txIndex
+	s.lastStateObject = nil
 	if reader == nil {
 		s.transactionVersionedHydrated = nil
 		s.transactionVersionedMissing = nil
@@ -44,7 +50,6 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 	s.transactionVersionedHydrated = make(map[tcommon.Address]struct{}, 16)
 	s.transactionVersionedMissing = make(map[tcommon.Address]struct{}, 4)
 	s.transactionVersionedStorageChecked = make(map[transactionVersionedStorageKey]struct{}, 16)
-	s.lastStateObject = nil
 }
 
 func (s *StateDB) readTransactionVersionedValue(key TransactionAccessKey) (TransactionWriteValue, int, bool) {
@@ -243,4 +248,96 @@ func (s *StateDB) readTransactionVersionedStorage(owner tcommon.Address, key tco
 		return tcommon.Hash{}, false, true
 	}
 	return tcommon.BytesToHash(value.Value), true, true
+}
+
+// overlayTransactionVersionedAccountKVEntries applies point values and
+// tombstones from an active transactionVersionedReader onto durable/pending
+// prefix-iteration entries before local obj.kvDirty is overlaid. For small
+// dense-index / fixed-key split domains it also probes index keys so newly
+// created versioned entries become visible without changing the
+// TransactionVersionedValueReader interface.
+func (s *StateDB) overlayTransactionVersionedAccountKVEntries(owner tcommon.Address, domain kvdomains.KVDomain, prefix []byte, entries map[string]kvIterEntry) {
+	if s == nil || s.transactionVersionedReader == nil {
+		return
+	}
+	if len(entries) > 0 {
+		existing := make([]string, 0, len(entries))
+		for k := range entries {
+			existing = append(existing, k)
+		}
+		for _, k := range existing {
+			val, exists, ok := s.readTransactionVersionedAccountKV(owner, domain, []byte(k))
+			if !ok {
+				continue
+			}
+			if !exists {
+				delete(entries, k)
+				continue
+			}
+			entries[k] = kvIterEntry{value: val, owned: false}
+		}
+	}
+	if len(prefix) != 0 {
+		return
+	}
+	switch domain {
+	case kvdomains.AccountFrozenSupplyAux,
+		kvdomains.AccountVotesAux,
+		kvdomains.AccountFrozenBandwidthAux,
+		kvdomains.AccountUnfrozenV2Aux:
+		maxExisting := uint32(0)
+		hasExisting := false
+		for k := range entries {
+			if len(k) == 4 {
+				idx := binary.BigEndian.Uint32([]byte(k))
+				if !hasExisting || idx > maxExisting {
+					maxExisting = idx
+					hasExisting = true
+				}
+			}
+		}
+		var keyBuf [4]byte
+		for idx := uint32(0); idx < 256; idx++ {
+			binary.BigEndian.PutUint32(keyBuf[:], idx)
+			kStr := string(keyBuf[:])
+			if _, already := entries[kStr]; already {
+				continue
+			}
+			val, exists, ok := s.readTransactionVersionedAccountKV(owner, domain, keyBuf[:])
+			if ok {
+				if exists {
+					entries[kStr] = kvIterEntry{value: val, owned: false}
+				}
+				continue
+			}
+			if !hasExisting || idx > maxExisting {
+				break
+			}
+		}
+	case kvdomains.AccountFrozenV2Aux:
+		for _, code := range []corepb.ResourceCode{
+			corepb.ResourceCode_BANDWIDTH,
+			corepb.ResourceCode_ENERGY,
+			corepb.ResourceCode_TRON_POWER,
+		} {
+			key := accountFrozenV2Key(code)
+			if val, exists, ok := s.readTransactionVersionedAccountKV(owner, domain, key); ok {
+				if exists {
+					entries[string(key)] = kvIterEntry{value: val, owned: false}
+				} else {
+					delete(entries, string(key))
+				}
+			}
+		}
+	case kvdomains.AccountPermissionAux:
+		for _, key := range [][]byte{accountOwnerPermissionKey, accountWitnessPermissionKey} {
+			if val, exists, ok := s.readTransactionVersionedAccountKV(owner, domain, key); ok {
+				if exists {
+					entries[string(key)] = kvIterEntry{value: val, owned: false}
+				} else {
+					delete(entries, string(key))
+				}
+			}
+		}
+	}
 }

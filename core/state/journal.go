@@ -3,6 +3,7 @@ package state
 import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
+	"github.com/tronprotocol/go-tron/core/state/statecodec"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -262,13 +263,18 @@ func (e *storageChange) revert(stateObjects map[tcommon.Address]*stateObject, _ 
 
 // storageOverlayClearChange restores a logical dirtyStorage/storage slot that
 // was cleared when a physical ContractStorage row write superseded it in the
-// same block.
+// same block. It also carries the tx-boundary logical value (prevLogical /
+// hadLogical) and its 32-byte legacy rowKey so domain-change history emits the
+// exact transition even if the superseding physical write is a durable no-op.
 type storageOverlayClearChange struct {
-	address    tcommon.Address
-	key        tcommon.Hash
-	prevOrigin storageOrigin
-	prevSlot   storageSlot
-	hadSlot    bool
+	address     tcommon.Address
+	key         tcommon.Hash
+	rowKey      tcommon.Hash
+	prevOrigin  storageOrigin
+	prevSlot    storageSlot
+	hadSlot     bool
+	prevLogical tcommon.Hash
+	hadLogical  bool
 }
 
 func (e storageOverlayClearChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
@@ -355,8 +361,13 @@ type kvChange struct {
 }
 
 // contractMetadataKVChange keeps SetContract's physical undo/history bytes
-// under the same typed speculative write cell as its materialized protobuf.
-type contractMetadataKVChange struct{ kvChange }
+// under the same typed speculative write cell as its materialized protobuf,
+// and carries the pre-mutation typed contractMetaDirty flag so reverting
+// SetContract never clobbers or synthesizes deferred ABI deletion semantics.
+type contractMetadataKVChange struct {
+	kvChange
+	prevMetaDirty bool
+}
 
 func (e contractMetadataKVChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
 	obj := stateObjects[e.address]
@@ -371,11 +382,19 @@ func (e contractMetadataKVChange) revert(stateObjects map[tcommon.Address]*state
 	// Physical KV undo owns the authoritative before-image (a caller may have
 	// mutated GetContract's returned protobuf pointer in place before calling
 	// SetContract). Drop the cached protobuf so the next reader reloads from
-	// the restored kvDirty/durable state, while preserving contractMetaDirty
-	// when the reverted state is an uncommitted nil/delete tombstone.
+	// the restored kvDirty/durable state, while preserving the exact prior
+	// typed contractMetaDirty flag independently of generic KV tombstones.
+	// When reverting back to a live dirty SetContract (prevMetaDirty && non-deleted
+	// kvDirty row), rehydrate obj.contractMeta from the immutable restored bytes so
+	// loadContract does not misinterpret (contractMeta==nil && contractMetaDirty) as
+	// an explicit SetContract(nil) deletion.
 	invalidateAccountKVMaterialization(obj, kvdomains.ContractMetadata)
-	if e.hadEntry && e.prevEntry.deleted {
-		obj.contractMetaDirty = true
+	obj.contractMetaDirty = e.prevMetaDirty
+	if e.prevMetaDirty && e.hadEntry && !e.prevEntry.deleted && len(e.prevEntry.val) > 0 {
+		var sc contractpb.SmartContract
+		if err := statecodec.Unmarshal(e.prevEntry.val, &sc); err == nil {
+			obj.contractMeta = &sc
+		}
 	}
 }
 

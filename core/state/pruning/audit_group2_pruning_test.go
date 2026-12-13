@@ -119,6 +119,18 @@ func TestWorkerPreservesHotCodeWhenCodeDomainStartsAfterVisibleTxStart(t *testin
 	if got := rawdb.ReadStateCode(db, hash); !bytes.Equal(got, code) {
 		t.Fatalf("hot code row missing or corrupted: got %x, want %x", got, code)
 	}
+	// With hot code preserved, Checker.Check must pass.
+	if _, err := (Checker{DB: db, Policy: SnapPolicy(10, 5), SnapshotDir: dir}).Check(550); err != nil {
+		t.Fatalf("Checker.Check with preserved hot code failed: %v", err)
+	}
+	// STATE-16 negative test: removing the required hot code row when CodeDomain
+	// snapshot starts at FromTxNum=100 (> VisibleTxStart=0) MUST fail Checker.Check!
+	if err := rawdb.DeleteStateCode(db, hash); err != nil {
+		t.Fatalf("delete hot code: %v", err)
+	}
+	if _, err := (Checker{DB: db, Policy: SnapPolicy(10, 5), SnapshotDir: dir}).Check(550); err == nil {
+		t.Fatal("Checker.Check unexpectedly passed after deleting required hot code row uncovered at VisibleTxStart=0")
+	}
 }
 
 type txRangeCountingDB struct {
@@ -155,7 +167,24 @@ func TestCheckerHoistsTxRangeLookupAcrossHotAccounts(t *testing.T) {
 	if report.AccountLatestRows != 100 {
 		t.Fatalf("AccountLatestRows=%d, want 100", report.AccountLatestRows)
 	}
-	if counting.txRangeGets > 1 {
-		t.Fatalf("StateTxRange lookups = %d across 100 accounts, want <= 1", counting.txRangeGets)
+	if counting.txRangeGets != 1 {
+		t.Fatalf("StateTxRange lookups = %d across 100 accounts, want exactly 1", counting.txRangeGets)
+	}
+
+	// Empty database: lazy resolution must perform 0 StateTxRange lookups.
+	emptyBase := rawdb.NewMemoryDatabase()
+	if _, err := statedomains.RebuildMuHashCommitment(emptyBase); err != nil {
+		t.Fatal(err)
+	}
+	emptyCounting := &txRangeCountingDB{KeyValueStore: emptyBase}
+	emptyReport, err := Checker{DB: emptyCounting, Policy: ArchivePolicy()}.Check(10)
+	if err != nil {
+		t.Fatalf("Check(empty): %v", err)
+	}
+	if emptyReport.AccountLatestRows != 0 {
+		t.Fatalf("empty AccountLatestRows=%d, want 0", emptyReport.AccountLatestRows)
+	}
+	if emptyCounting.txRangeGets != 0 {
+		t.Fatalf("empty DB StateTxRange lookups = %d, want 0", emptyCounting.txRangeGets)
 	}
 }

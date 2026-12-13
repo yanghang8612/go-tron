@@ -539,8 +539,9 @@ func TestMuHashPreMaterializedSyncAsyncAndFreshDBParity(t *testing.T) {
 		t.Fatalf("UnwindMuHashCommitment=%s err=%v, want %s", unwoundRoot.Hex(), err, syncRoot1.Hex())
 	}
 
-	// Verify ApplyMuHashCommitmentPreMaterialized rejects updates without BeforeKnown
-	// and writes 0 duplicate latest keys when BeforeKnown is populated.
+	// Verify ApplyMuHashCommitmentPreMaterialized rejects updates without BeforeKnown,
+	// writes 0 duplicate latest keys when the physical row is pre-seeded, and produces
+	// a commitment root identical to RebuildMuHashCommitment.
 	probeDisk := ethrawdb.NewMemoryDatabase()
 	if err := rawdb.InitializeStateCommitment(probeDisk); err != nil {
 		t.Fatal(err)
@@ -554,39 +555,92 @@ func TestMuHashPreMaterializedSyncAsyncAndFreshDBParity(t *testing.T) {
 	}, statedomains.CommitmentIdentity{BlockNum: 1, BlockHash: b1Hash, TxNum: 1}); err == nil {
 		t.Fatal("expected ApplyMuHashCommitmentPreMaterialized to reject update lacking BeforeKnown")
 	}
+	// Seed the physical row first (matching accountKVLatestWriter.flush()), reset
+	// write counter, fold pre-materialized, and assert RebuildMuHashCommitment matches!
+	if err := rawdb.WriteStateKVLatest(probeDisk, addr1, 0, kvdomains.ContractStorage, slot1[:], val1[:]); err != nil {
+		t.Fatal(err)
+	}
+	clear(probe.latestPuts)
 	withBefore := rawdb.NewStateCommitmentPut(updKey, updVal)
 	withBefore.BeforeKnown = true
 	withBefore.BeforeExists = false
-	if _, err := statedomains.ApplyMuHashCommitmentPreMaterialized(probe, []rawdb.StateCommitmentUpdate{
+	preRoot, err := statedomains.ApplyMuHashCommitmentPreMaterialized(probe, []rawdb.StateCommitmentUpdate{
 		withBefore,
-	}, statedomains.CommitmentIdentity{BlockNum: 1, BlockHash: b1Hash, TxNum: 1}); err != nil {
+	}, statedomains.CommitmentIdentity{BlockNum: 1, BlockHash: b1Hash, TxNum: 1})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if len(probe.latestPuts) != 0 {
 		t.Fatalf("ApplyMuHashCommitmentPreMaterialized wrote %d duplicate latest keys, want 0", len(probe.latestPuts))
 	}
+	rebuiltProbe, err := statedomains.RebuildMuHashCommitment(probeDisk)
+	if err != nil || rebuiltProbe != preRoot {
+		t.Fatalf("RebuildMuHashCommitment=%s err=%v, want %s", rebuiltProbe.Hex(), err, preRoot.Hex())
+	}
 
-	// Verify full StateDB.CommitWithStatsOptions writes each dirty latest key ONCE (not 2x).
-	onceDisk := ethrawdb.NewMemoryDatabase()
-	onceProbe := &putCountCommitmentDB{Database: onceDisk, latestPuts: make(map[string]int)}
-	onceDB := NewDatabase(onceProbe)
-	t.Cleanup(func() { _ = onceDB.Close() })
-	onceS, err := New(tcommon.Hash{}, onceDB)
-	if err != nil {
-		t.Fatal(err)
+	// Instrument the active commit target directly (WITHOUT a coalescing private
+	// blockbuffer in front) and compare normal pre-materialized commit (1x write per
+	// key) against a forced full-materialization control (2x writes per key).
+	runDirectActiveLayer := func(forceFullMaterialize bool) (tcommon.Hash, map[string]int) {
+		directDisk := ethrawdb.NewMemoryDatabase()
+		directProbe := &putCountCommitmentDB{Database: directDisk, latestPuts: make(map[string]int)}
+		directDB := NewDatabase(directProbe)
+		t.Cleanup(func() { _ = directDB.Close() })
+		ds, err := New(tcommon.Hash{}, directDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ds.SetAccountKVIndexStore(directProbe)
+		// Construct a direct CommitScope (atomicBuffer == nil) bound straight to directProbe
+		// so duplicate Put() calls are counted directly without blockbuffer coalescing.
+		directScope := &CommitScope{
+			state:           ds,
+			history:         NewDomainHistoryState(ds, 0),
+			commitment:      &commitScopeCommitment{},
+			commitmentState: NewDomainCommitmentState(ds),
+		}
+		directScope.latestWriter = newAccountKVLatestDomainBatch(directProbe, func(owner tcommon.Address) (uint64, error) {
+			return directScope.generationResolver(owner)
+		}, &ds.changeSet, nil)
+		directScope.latestReader = &commitScopeLatestReader{writer: directScope.latestWriter, state: ds}
+		directScope.tx = statedomains.NewSharedDomainTx(statedomains.SharedDomainTxConfig{
+			Latest:          directScope.latestReader,
+			Writer:          directScope.latestWriter,
+			History:         directScope.history,
+			Commitment:      directScope.commitment,
+			UnindexedWrites: true,
+		})
+		ds.setAccountKVLatestView(directScope.latestReader, directScope.latestReader)
+		ds.flatLatestReader = directScope.latestReader
+		defer directScope.Discard()
+
+		ds.CreateAccount(addr1, corepb.AccountType_Contract)
+		ds.SetState(addr1, slot1, val1)
+		opts := CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1}
+		if forceFullMaterialize {
+			opts.FlushLatestDomain = func() error { return directScope.FlushLatest() }
+		}
+		r, _, err := ds.CommitWithStatsOptionsInScope(directScope, opts)
+		if err != nil {
+			t.Fatalf("direct commit (forceFull=%v): %v", forceFullMaterialize, err)
+		}
+		return r, directProbe.latestPuts
 	}
-	onceS.SetAccountKVIndexStore(onceProbe)
-	onceS.CreateAccount(addr1, corepb.AccountType_Contract)
-	onceS.SetState(addr1, slot1, val1)
-	if _, _, err := onceS.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1}); err != nil {
-		t.Fatal(err)
+
+	preActiveRoot, preCounts := runDirectActiveLayer(false)
+	fullActiveRoot, fullCounts := runDirectActiveLayer(true)
+	if preActiveRoot != fullActiveRoot {
+		t.Fatalf("direct active layer root mismatch: pre=%s full=%s", preActiveRoot.Hex(), fullActiveRoot.Hex())
 	}
-	if len(onceProbe.latestPuts) == 0 {
-		t.Fatal("expected latest writes during StateDB.CommitWithStatsOptions")
+	if len(preCounts) == 0 || len(preCounts) != len(fullCounts) {
+		t.Fatalf("direct active layer key counts: pre=%v full=%v", preCounts, fullCounts)
 	}
-	for k, n := range onceProbe.latestPuts {
+	for k, n := range preCounts {
 		if n != 1 {
-			t.Fatalf("latest key %x written %d times during single CommitWithStatsOptions, want 1", k, n)
+			t.Fatalf("pre-materialized active layer wrote key %x %d times, want 1", k, n)
+		}
+		if fullCounts[k] != 2 {
+			t.Fatalf("forced full-materialization control wrote key %x %d times, want 2", k, fullCounts[k])
 		}
 	}
 }

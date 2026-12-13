@@ -10,11 +10,14 @@ import (
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
+	"github.com/tronprotocol/go-tron/core/state/statecodec"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 // STATE-20: Single-entry last-owner cache in accountCommitPlanGenerationResolver
@@ -123,23 +126,24 @@ func TestIterateAccountKVSingleMergeOverlayAndMutationIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Block 2 in deferred-flush CommitScope so pending overlay holds puts/tombstones.
+	// Stage pending puts/tombstones ONLY in scope.latestWriter.pending (NOT on
+	// physical disk/atomicBuffer!) so IterateAccountKV MUST merge the pending
+	// overlay rather than observing pre-materialized physical rows.
 	scope := s.NewCommitScope()
 	defer scope.Discard()
-	if err := s.SetAccountKV(owner, domain, []byte("p/b"), []byte("pend-b")); err != nil {
-		t.Fatal(err)
+	scope.latestWriter.rememberPut(owner, 0, domain, []byte("p/b"), []byte("pend-b"))
+	scope.latestWriter.rememberDelete(owner, 0, domain, []byte("p/c"))
+	scope.latestWriter.rememberPut(owner, 0, domain, []byte("p/e"), []byte("pend-e"))
+
+	// Assert physical layer STILL holds old rows ("phys-b", "phys-c", absent "p/e").
+	if physB, ok, err := rawdb.ReadStateKVLatest(s.accountKVIndex(), owner, 0, domain, []byte("p/b")); err != nil || !ok || string(physB) != "phys-b" {
+		t.Fatalf("physical layer leaked pending p/b: got (%q, %v, %v), want phys-b", physB, ok, err)
 	}
-	if err := s.DeleteAccountKV(owner, domain, []byte("p/c")); err != nil {
-		t.Fatal(err)
+	if physC, ok, err := rawdb.ReadStateKVLatest(s.accountKVIndex(), owner, 0, domain, []byte("p/c")); err != nil || !ok || string(physC) != "phys-c" {
+		t.Fatalf("physical layer leaked pending delete p/c: got (%q, %v, %v), want phys-c", physC, ok, err)
 	}
-	if err := s.SetAccountKV(owner, domain, []byte("p/e"), []byte("pend-e")); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := s.CommitWithStatsOptionsInScope(scope, CommitOptions{
-		BlockNumber:       2,
-		FlushLatestDomain: func() error { return nil },
-	}); err != nil {
-		t.Fatal(err)
+	if _, ok, err := rawdb.ReadStateKVLatest(s.accountKVIndex(), owner, 0, domain, []byte("p/e")); err != nil || ok {
+		t.Fatalf("physical layer unexpectedly contains pending p/e: ok=%v err=%v", ok, err)
 	}
 
 	// Uncommitted dirty layer on top of pending + physical (plus unrelated domain dirty row).
@@ -285,9 +289,22 @@ func TestStoragePreimagePrepareFlushDeduplicatesKeyBeforeValDigest(t *testing.T)
 		{Owner: owner, Generation: 0, PhysicalKey: physKey, PhysicalKeyLen: 32, RawSlot: slotB},
 	}
 
+	var keyDigests, valDigests int
+	storagePreimageDigestHook = func(isVal bool) {
+		if isVal {
+			valDigests++
+		} else {
+			keyDigests++
+		}
+	}
+	defer func() { storagePreimageDigestHook = nil }()
+
 	toWrite, dedupHits := cache.prepareFlush(records, true)
 	if len(toWrite) != 1 || dedupHits != 2 {
 		t.Fatalf("prepareFlush got len=%d dedupHits=%d, want 1 and 2", len(toWrite), dedupHits)
+	}
+	if keyDigests != 3 || valDigests != 1 {
+		t.Fatalf("prepareFlush digests: keyDigests=%d valDigests=%d, want 3 and 1 (deduplicated records must skip raw-slot SHA-256)", keyDigests, valDigests)
 	}
 	if records[toWrite[0].idx].RawSlot != slotB {
 		t.Fatalf("winner slot=%x, want last-writer-wins slotB=%x", records[toWrite[0].idx].RawSlot, slotB)
@@ -415,6 +432,101 @@ func TestCountPredictedStorageSlotsParity(t *testing.T) {
 				useOptimized, optPlanned, optCapped, refPlanned, refCapped)
 		}
 	}
+
+	// Production StateReadAhead planner test: saturate maxStoragePrefetchRows
+	// through NewStateReadAhead + EnqueueBlocks and verify actual scheduled and
+	// capped telemetry counters match exact expected counts.
+	for _, useOpt := range []bool{false, true} {
+		disk := ethrawdb.NewMemoryDatabase()
+		contract := readAheadAddress(0x88)
+		owner0 := readAheadAddress(0x89)
+		meta := &contractpb.SmartContract{OriginAddress: owner0.Bytes(), TrxHash: []byte{7, 8, 9}}
+		metaEnc, err := statecodec.Marshal(meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := (&StateAccountV3{Version: StateAccountVersion, AccountKVGeneration: 1}).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStateAccountLatest(disk, contract, env); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStateKVLatest(disk, contract, 1, kvdomains.ContractMetadata, contractMetaKVKey, metaEnc); err != nil {
+			t.Fatal(err)
+		}
+		bufRA := blockbuffer.New(disk)
+		bufRA.SetBaseReadCacheSize(1 << 20)
+		prefetcher := NewStateReadAhead(bufRA, StateReadAheadConfig{
+			Workers:             1,
+			QueueBlocks:         4,
+			QueueBytes:          4 << 20,
+			UseOptimizedStorage: func() bool { return useOpt },
+		})
+		prefetcher.Start()
+
+		// Warm contract metadata via block 1, then train a 2-slot ERC20 transfer template.
+		toInit := [20]byte{19: 0x01}
+		prefetcher.EnqueueBlocks([]*types.Block{testTriggerBlock(t, 1, owner0, contract, testTRC20Calldata(selectorERC20Transfer, toInit))})
+		prefetcher.Wait()
+
+		c1 := [20]byte{18: 0x01, 19: 0x01}
+		t1 := [20]byte{18: 0x01, 19: 0x02}
+		c2 := [20]byte{18: 0x02, 19: 0x01}
+		t2 := [20]byte{18: 0x02, 19: 0x02}
+		prefetcher.ObserveContractSlots(contract, 1, selectorERC20Transfer, c1, t1, [20]byte{}, []tcommon.Hash{testMapSlot(c1, 2), testMapSlot(t1, 2)})
+		prefetcher.ObserveContractSlots(contract, 1, selectorERC20Transfer, c2, t2, [20]byte{}, []tcommon.Hash{testMapSlot(c2, 2), testMapSlot(t2, 2)})
+
+		// Build a single block with 1,200 distinct triggers (each predicts 2 unique
+		// slots -> 2,400 legacy rows or 4,800 legacy+opt rows, strictly exceeding
+		// maxStoragePrefetchRows = 2,048).
+		const numTriggers = 1200
+		txs := make([]*corepb.Transaction, 0, numTriggers)
+		for i := 0; i < numTriggers; i++ {
+			var callerAddr tcommon.Address
+			callerAddr[0] = tcommon.AddressPrefixMainnet
+			binary.BigEndian.PutUint32(callerAddr[17:21], uint32(10000+i))
+			var recipient20 [20]byte
+			binary.BigEndian.PutUint32(recipient20[16:20], uint32(50000+i))
+			param, err := anypb.New(&contractpb.TriggerSmartContract{
+				OwnerAddress:    callerAddr.Bytes(),
+				ContractAddress: contract.Bytes(),
+				Data:            testTRC20Calldata(selectorERC20Transfer, recipient20),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			txs = append(txs, &corepb.Transaction{
+				RawData: &corepb.TransactionRaw{
+					Contract: []*corepb.Transaction_Contract{{
+						Type:      corepb.Transaction_Contract_TriggerSmartContract,
+						Parameter: param,
+					}},
+				},
+			})
+		}
+		bigBlock := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 2}},
+			Transactions: txs,
+		})
+		prefetcher.EnqueueBlocks([]*types.Block{bigBlock})
+		prefetcher.Wait()
+		stats := prefetcher.Stats()
+		prefetcher.Close()
+
+		// Expected exact budget-capped counts:
+		// Each trigger produces 2 unique slots (caller + recipient, distinct across all 1200 txs).
+		// - useOpt=false: 1024 triggers fill 2048 rows; remaining 176 triggers * 2 slots = 352 capped.
+		// - useOpt=true:  512 triggers fill 2048 rows (4 rows/trigger); remaining 688 triggers * 2 slots = 1376 capped.
+		wantCapped := uint64(352)
+		if useOpt {
+			wantCapped = 1376
+		}
+		if stats.StorageRows != maxStoragePrefetchRows || stats.StorageCappedAttempts != wantCapped {
+			t.Fatalf("production StateReadAhead(useOpt=%v) StorageRows=%d (want %d), StorageCappedAttempts=%d (want %d)",
+				useOpt, stats.StorageRows, maxStoragePrefetchRows, stats.StorageCappedAttempts, wantCapped)
+		}
+	}
 }
 
 // STATE-25: Recording wrappers + Recorded internal helpers preserve identical
@@ -444,13 +556,18 @@ func TestAccessSetSymmetryNoTripleRecordPermissionsAndAssets(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	collect := func(fn func(*StateDB)) map[TransactionAccessKey]TransactionAccessMode {
+	collect := func(fn func(*StateDB)) (map[TransactionAccessKey]TransactionAccessMode, map[string]int) {
 		sdb, err := New(root, db)
 		if err != nil {
 			t.Fatal(err)
 		}
 		var rec TransactionAccessRecorder
 		rec.Reset(16)
+		callCounts := make(map[string]int)
+		recordAccountKVReadHook = func(o tcommon.Address, d kvdomains.KVDomain, lk []byte) {
+			callCounts[fmt.Sprintf("%x:%d:%x", o[:], d, lk)]++
+		}
+		defer func() { recordAccountKVReadHook = nil }()
 		sdb.SetTransactionAccessRecorder(&rec)
 		fn(sdb)
 		sdb.SetTransactionAccessRecorder(nil)
@@ -459,15 +576,21 @@ func TestAccessSetSymmetryNoTripleRecordPermissionsAndAssets(t *testing.T) {
 			out[k] = m
 			return true
 		})
-		return out
+		return out, callCounts
 	}
 
-	// Permissions: cold miss vs warm cache hit must record identical access set.
-	permCold := collect(func(s *StateDB) {
+	// Permissions: cold miss vs warm cache hit must record identical access set
+	// AND invoke recordAccountKVRead exactly once per logical key (never 2x or 3x).
+	permCold, permColdCounts := collect(func(s *StateDB) {
 		if _, err := s.AccountPermissionByID(owner, 2); err != nil {
 			t.Fatalf("cold AccountPermissionByID err=%v", err)
 		}
 	})
+	for k, n := range permColdCounts {
+		if n != 1 {
+			t.Fatalf("cold AccountPermissionByID called recordAccountKVRead %d times for %s, want 1", n, k)
+		}
+	}
 	sdbWarm, err := New(root, db)
 	if err != nil {
 		t.Fatal(err)
@@ -475,11 +598,21 @@ func TestAccessSetSymmetryNoTripleRecordPermissionsAndAssets(t *testing.T) {
 	_, _ = sdbWarm.AccountPermissionByID(owner, 2) // populate cache
 	var warmRec TransactionAccessRecorder
 	warmRec.Reset(16)
+	permWarmCounts := make(map[string]int)
+	recordAccountKVReadHook = func(o tcommon.Address, d kvdomains.KVDomain, lk []byte) {
+		permWarmCounts[fmt.Sprintf("%x:%d:%x", o[:], d, lk)]++
+	}
 	sdbWarm.SetTransactionAccessRecorder(&warmRec)
 	if _, err := sdbWarm.AccountPermissionByID(owner, 2); err != nil {
 		t.Fatalf("warm AccountPermissionByID err=%v", err)
 	}
 	sdbWarm.SetTransactionAccessRecorder(nil)
+	recordAccountKVReadHook = nil
+	for k, n := range permWarmCounts {
+		if n != 1 {
+			t.Fatalf("warm AccountPermissionByID called recordAccountKVRead %d times for %s, want 1", n, k)
+		}
+	}
 	permWarm := make(map[TransactionAccessKey]TransactionAccessMode)
 	warmRec.Visit(func(k TransactionAccessKey, m TransactionAccessMode) bool {
 		permWarm[k] = m
@@ -494,12 +627,18 @@ func TestAccessSetSymmetryNoTripleRecordPermissionsAndAssets(t *testing.T) {
 		}
 	}
 
-	// Assets: cold miss vs warm cache hit must record identical access set.
-	assetCold := collect(func(s *StateDB) {
+	// Assets: cold miss vs warm cache hit must record identical access set
+	// AND invoke recordAccountKVRead exactly once per logical key (never 2x or 3x).
+	assetCold, assetColdCounts := collect(func(s *StateDB) {
 		if _, ok, err := s.ReadAssetBandwidthView(1000001); err != nil || !ok {
 			t.Fatalf("cold ReadAssetBandwidthView ok=%v err=%v", ok, err)
 		}
 	})
+	for k, n := range assetColdCounts {
+		if n != 1 {
+			t.Fatalf("cold ReadAssetBandwidthView called recordAccountKVRead %d times for %s, want 1", n, k)
+		}
+	}
 	sdbAsset, err := New(root, db)
 	if err != nil {
 		t.Fatal(err)
@@ -507,11 +646,21 @@ func TestAccessSetSymmetryNoTripleRecordPermissionsAndAssets(t *testing.T) {
 	_, _, _ = sdbAsset.ReadAssetBandwidthView(1000001)
 	var assetRec TransactionAccessRecorder
 	assetRec.Reset(16)
+	assetWarmCounts := make(map[string]int)
+	recordAccountKVReadHook = func(o tcommon.Address, d kvdomains.KVDomain, lk []byte) {
+		assetWarmCounts[fmt.Sprintf("%x:%d:%x", o[:], d, lk)]++
+	}
 	sdbAsset.SetTransactionAccessRecorder(&assetRec)
 	if _, ok, err := sdbAsset.ReadAssetBandwidthView(1000001); err != nil || !ok {
 		t.Fatalf("warm ReadAssetBandwidthView ok=%v err=%v", ok, err)
 	}
 	sdbAsset.SetTransactionAccessRecorder(nil)
+	recordAccountKVReadHook = nil
+	for k, n := range assetWarmCounts {
+		if n != 1 {
+			t.Fatalf("warm ReadAssetBandwidthView called recordAccountKVRead %d times for %s, want 1", n, k)
+		}
+	}
 	assetWarm := make(map[TransactionAccessKey]TransactionAccessMode)
 	assetRec.Visit(func(k TransactionAccessKey, m TransactionAccessMode) bool {
 		assetWarm[k] = m
@@ -592,18 +741,16 @@ func TestAccountKVBeforeFastPathAndOverlaySemantics(t *testing.T) {
 		t.Fatalf("readLatestBefore with unrelated pending allocated %v allocs/op, want 0", allocs)
 	}
 
-	// Matching pending put (r/04) and pending tombstone hiding r/03.
-	if err := s.SetAccountKV(owner, domain, []byte("r/04"), []byte("pend-r/04")); err != nil {
-		t.Fatal(err)
+	// Matching pending put (r/04) and pending tombstone hiding r/03 staged
+	// ONLY in scope.latestWriter.pending (NOT materialized to physical layer!).
+	scope.latestWriter.rememberPut(owner, 0, domain, []byte("r/04"), []byte("pend-r/04"))
+	scope.latestWriter.rememberDelete(owner, 0, domain, []byte("r/03"))
+	// Verify physical store STILL retains old physical r/03 and lacks r/04.
+	if phys03, ok, err := rawdb.ReadStateKVLatest(s.accountKVIndex(), owner, 0, domain, []byte("r/03")); err != nil || !ok || string(phys03) != "phys-r/03" {
+		t.Fatalf("physical layer leaked pending delete r/03: (%q, %v, %v)", phys03, ok, err)
 	}
-	if err := s.DeleteAccountKV(owner, domain, []byte("r/03")); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := s.CommitWithStatsOptionsInScope(scope, CommitOptions{
-		BlockNumber:       2,
-		FlushLatestDomain: func() error { return nil },
-	}); err != nil {
-		t.Fatal(err)
+	if _, ok, err := rawdb.ReadStateKVLatest(s.accountKVIndex(), owner, 0, domain, []byte("r/04")); err != nil || ok {
+		t.Fatalf("physical layer leaked pending put r/04: ok=%v err=%v", ok, err)
 	}
 	k, v, ok, err = s.AccountKVBefore(owner, domain, []byte("r/"), []byte("r/05"))
 	if err != nil || !ok || string(k) != "r/04" || string(v) != "pend-r/04" {

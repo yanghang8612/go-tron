@@ -54,23 +54,23 @@ func TestUnmarshalDelegationPageCanonicalValidationAndZeroAllocMalformed(t *test
 		t.Fatal("accepted trailing bytes")
 	}
 
-	// Large malformed input must not clone the buffer before rejecting.
+	// Large malformed input must not clone the 64 KiB buffer before rejecting.
 	hugeMalformed := make([]byte, 64<<10)
 	copy(hugeMalformed, "DPP1")
 	hugeMalformed[4] = 0x01 // count=1
 	hugeMalformed[5] = 0x02 // size=2
 	// Remaining ~64 KiB are trailing bytes -> must fail without cloning 64 KiB.
-	var allocBytes uint64
-	allocs := testing.AllocsPerRun(50, func() {
-		_, err := UnmarshalDelegationPage(hugeMalformed)
-		if err == nil {
-			t.Fatal("expected error")
+	benchRes := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_, err := UnmarshalDelegationPage(hugeMalformed)
+			if err == nil {
+				b.Fatal("expected error")
+			}
 		}
 	})
-	_ = allocBytes
-	// Only the small fmt.Errorf error value may allocate (<= 2 tiny allocs), never a 64 KiB clone.
-	if allocs > 3 {
-		t.Fatalf("malformed UnmarshalDelegationPage allocated %.1f times", allocs)
+	if gotBytes := benchRes.AllocedBytesPerOp(); gotBytes >= 1024 {
+		t.Fatalf("malformed UnmarshalDelegationPage allocated %d B/op (64 KiB clone regression!), want < 1024 B/op", gotBytes)
 	}
 }
 

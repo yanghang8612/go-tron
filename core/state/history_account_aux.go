@@ -36,11 +36,18 @@ func (r *PersistentHistoryReader) materializeHistoricalAccountAux(pb *corepb.Acc
 		return err
 	}
 	_, hasColdAsOf := r.coldHistory.(StateKVColdAsOf)
-	var candidates map[kvdomains.KVDomain]map[string]struct{}
+	var (
+		candidates         map[kvdomains.KVDomain]map[string]struct{}
+		changedKeys        map[kvdomains.KVDomain]map[string]struct{}
+		targetBoundaryVals map[kvdomains.KVDomain]map[string][]byte
+		headBoundaryVals   map[kvdomains.KVDomain]map[string][]byte
+	)
 	if r.coldHistory != nil && !hasColdAsOf {
 		candidates = make(map[kvdomains.KVDomain]map[string]struct{}, len(accountSplitDomains))
+		changedKeys = make(map[kvdomains.KVDomain]map[string]struct{}, len(accountSplitDomains))
 		for _, domain := range accountSplitDomains {
 			candidates[domain] = make(map[string]struct{})
+			changedKeys[domain] = make(map[string]struct{})
 		}
 		if targetTxNum < headTxNum {
 			if keyed, ok := r.coldHistory.(StateDomainChangeColdPrefixHistory); ok {
@@ -50,7 +57,9 @@ func (r *PersistentHistoryReader) materializeHistoricalAccountAux(pb *corepb.Acc
 				for _, domain := range accountSplitDomains {
 					if err := keyed.IterateStateDomainChangesByPrefix(targetTxNum+1, headTxNum, owner, generation, domain, nil, func(change *rawdb.StateDomainChange) (bool, error) {
 						if change != nil && change.FlatDomain == rawdb.StateFlatDomainKVLatest && change.Owner == owner && change.Generation == generation && change.Domain == domain {
-							candidates[domain][string(change.Key)] = struct{}{}
+							k := string(change.Key)
+							candidates[domain][k] = struct{}{}
+							changedKeys[domain][k] = struct{}{}
 						}
 						return true, nil
 					}); err != nil {
@@ -62,7 +71,9 @@ func (r *PersistentHistoryReader) materializeHistoricalAccountAux(pb *corepb.Acc
 				// readers that have not implemented owner-prefix history seeks.
 				if err := r.coldHistory.IterateStateDomainChanges(targetTxNum+1, headTxNum, func(change *rawdb.StateDomainChange) (bool, error) {
 					if change != nil && change.FlatDomain == rawdb.StateFlatDomainKVLatest && change.Owner == owner && change.Generation == generation && isAccountSplitDomain(change.Domain) {
-						candidates[change.Domain][string(change.Key)] = struct{}{}
+						k := string(change.Key)
+						candidates[change.Domain][k] = struct{}{}
+						changedKeys[change.Domain][k] = struct{}{}
 					}
 					return true, nil
 				}); err != nil {
@@ -76,7 +87,9 @@ func (r *PersistentHistoryReader) materializeHistoricalAccountAux(pb *corepb.Acc
 				for _, domain := range accountSplitDomains {
 					if err := r.iterateHotStateDomainChangesByPrefix(targetTxNum, headTxNum, owner, generation, domain, nil, func(change *rawdb.StateDomainChange) (bool, error) {
 						if change != nil && change.FlatDomain == rawdb.StateFlatDomainKVLatest && change.Owner == owner && change.Generation == generation && change.Domain == domain {
-							candidates[domain][string(change.Key)] = struct{}{}
+							k := string(change.Key)
+							candidates[domain][k] = struct{}{}
+							changedKeys[domain][k] = struct{}{}
 						}
 						return true, nil
 					}); err != nil {
@@ -98,16 +111,30 @@ func (r *PersistentHistoryReader) materializeHistoricalAccountAux(pb *corepb.Acc
 			}
 		}
 		if boundary, ok := r.coldHistory.(StateKVColdBoundary); ok {
+			targetBoundaryVals = make(map[kvdomains.KVDomain]map[string][]byte, len(accountSplitDomains))
+			if headTxNum != targetTxNum {
+				headBoundaryVals = make(map[kvdomains.KVDomain]map[string][]byte, len(accountSplitDomains))
+			}
 			for _, domain := range accountSplitDomains {
-				if err := boundary.IterateKVLatestPrefix(domain, owner, generation, nil, targetTxNum, func(key, _ []byte) (bool, error) {
-					candidates[domain][string(key)] = struct{}{}
+				if err := boundary.IterateKVLatestPrefix(domain, owner, generation, nil, targetTxNum, func(key, val []byte) (bool, error) {
+					k := string(key)
+					candidates[domain][k] = struct{}{}
+					if targetBoundaryVals[domain] == nil {
+						targetBoundaryVals[domain] = make(map[string][]byte)
+					}
+					targetBoundaryVals[domain][k] = append([]byte(nil), val...)
 					return true, nil
 				}); err != nil {
 					return err
 				}
 				if headTxNum != targetTxNum {
-					if err := boundary.IterateKVLatestPrefix(domain, owner, generation, nil, headTxNum, func(key, _ []byte) (bool, error) {
-						candidates[domain][string(key)] = struct{}{}
+					if err := boundary.IterateKVLatestPrefix(domain, owner, generation, nil, headTxNum, func(key, val []byte) (bool, error) {
+						k := string(key)
+						candidates[domain][k] = struct{}{}
+						if headBoundaryVals[domain] == nil {
+							headBoundaryVals[domain] = make(map[string][]byte)
+						}
+						headBoundaryVals[domain][k] = append([]byte(nil), val...)
 						return true, nil
 					}); err != nil {
 						return err
@@ -125,6 +152,19 @@ func (r *PersistentHistoryReader) materializeHistoricalAccountAux(pb *corepb.Acc
 				value, exists, err := r.readStateKVAsOf(owner, generation, domain, []byte(key), blockNum, r.headNum)
 				if err != nil {
 					return err
+				}
+				if !exists {
+					// If no change occurred in (targetTxNum, headTxNum] and the
+					// hot DB/point-reader had no row (e.g. cold backend only
+					// exposes StateKVColdBoundary without coldStateLatestReader),
+					// fall back to the owned boundary seed captured above.
+					if _, changed := changedKeys[domain][key]; !changed {
+						if seed, ok := targetBoundaryVals[domain][key]; ok {
+							value, exists = seed, true
+						} else if seed, ok := headBoundaryVals[domain][key]; ok {
+							value, exists = seed, true
+						}
+					}
 				}
 				if exists {
 					if _, err := load([]byte(key), value); err != nil {
