@@ -58,6 +58,7 @@ type BroadcastService struct {
 	toSpreadTxs       []spreadItem
 	trxCount          trxBroadcastWindow
 	onSpread          func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash)
+	onSpreadRollback  func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash)
 	shouldSkip        func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hash tcommon.Hash) bool
 	filterPeerBatch   func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, items []spreadItem, keepIdx []int) []int
 	nowFunc           func() time.Time
@@ -100,6 +101,20 @@ func (bs *BroadcastService) SetOnSpreadFunc(fn func(peer *p2p.Peer, invType core
 	}
 	bs.mu.Lock()
 	bs.onSpread = fn
+	bs.onSpreadRollback = nil
+	bs.mu.Unlock()
+}
+
+// SetOnSpreadRollbackFunc registers a rollback hook paired with SetOnSpreadFunc.
+// When both are set, onSpread runs before queueing the INV frame (preventing a
+// race against an immediate FETCH_INV_DATA reply) and onSpreadRollback undoes
+// the entry if the outbound queue rejects the frame.
+func (bs *BroadcastService) SetOnSpreadRollbackFunc(fn func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash)) {
+	if bs == nil {
+		return
+	}
+	bs.mu.Lock()
+	bs.onSpreadRollback = fn
 	bs.mu.Unlock()
 }
 
@@ -440,6 +455,7 @@ func (bs *BroadcastService) flush() {
 	bs.toSpreadTxs = nil
 	getPeers := bs.getPeers
 	onSpread := bs.onSpread
+	onSpreadRollback := bs.onSpreadRollback
 	shouldSkip := bs.shouldSkip
 	filterPeerBatch := bs.filterPeerBatch
 	bs.mu.Unlock()
@@ -466,10 +482,32 @@ func (bs *BroadcastService) flush() {
 	// Prioritize BLOCK inventory batches before TRX batches (java-tron #7106)
 	// so transaction bursts cannot delay block announcements in peer write queues.
 	if len(blocks) > 0 {
-		bs.flushType(corepb.Inventory_BLOCK, blocks, peers, filterPeerBatch, shouldSkip, onSpread)
+		bs.flushType(corepb.Inventory_BLOCK, blocks, peers, filterPeerBatch, shouldSkip, onSpread, onSpreadRollback)
 	}
 	if len(txs) > 0 {
-		bs.flushType(corepb.Inventory_TRX, txs, peers, filterPeerBatch, shouldSkip, onSpread)
+		bs.flushType(corepb.Inventory_TRX, txs, peers, filterPeerBatch, shouldSkip, onSpread, onSpreadRollback)
+	}
+}
+
+func sendInvWithSpread(
+	peer *p2p.Peer,
+	invType corepb.Inventory_InventoryType,
+	payload []byte,
+	hashes []tcommon.Hash,
+	onSpread func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash),
+	onSpreadRollback func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash),
+) {
+	if onSpread != nil && onSpreadRollback != nil {
+		onSpread(peer, invType, hashes)
+		if !peerTrySend(peer, p2p.MsgInventory, payload) {
+			onSpreadRollback(peer, invType, hashes)
+		}
+		return
+	}
+	if peerTrySend(peer, p2p.MsgInventory, payload) {
+		if onSpread != nil {
+			onSpread(peer, invType, hashes)
+		}
 	}
 }
 
@@ -480,6 +518,7 @@ func (bs *BroadcastService) flushType(
 	filterPeerBatch func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, items []spreadItem, keepIdx []int) []int,
 	shouldSkip func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hash tcommon.Hash) bool,
 	onSpread func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash),
+	onSpreadRollback func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash),
 ) {
 	n := len(items)
 	if n == 0 || len(peers) == 0 {
@@ -539,11 +578,7 @@ func (bs *BroadcastService) flushType(
 			if !fullMarshalOK {
 				continue
 			}
-			if peerTrySend(peer, p2p.MsgInventory, fullPayload) {
-				if onSpread != nil {
-					onSpread(peer, invType, allHashes)
-				}
-			}
+			sendInvWithSpread(peer, invType, fullPayload, allHashes, onSpread, onSpreadRollback)
 			continue
 		}
 
@@ -586,11 +621,7 @@ func (bs *BroadcastService) flushType(
 				minusOnePayloads[missingIdx] = data
 			}
 		}
-		if peerTrySend(peer, p2p.MsgInventory, data) {
-			if onSpread != nil {
-				onSpread(peer, invType, peerHashes)
-			}
-		}
+		sendInvWithSpread(peer, invType, data, peerHashes, onSpread, onSpreadRollback)
 	}
 }
 

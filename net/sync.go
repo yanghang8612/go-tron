@@ -66,6 +66,7 @@ type syncPeerState struct {
 
 	fetchSeq             uint64
 	fetchTimer           *time.Timer
+	fetchDeadline        time.Time
 	delaySeq             uint64
 	fetchDelayTimer      *time.Timer
 	nextFetchAt          time.Time
@@ -1795,6 +1796,7 @@ func (ss *SyncService) rollbackUnsentSyncChain(peer *p2p.Peer) {
 		ps.fetchSeq++
 		ps.fetchTimer.Stop()
 		ps.fetchTimer = nil
+		ps.fetchDeadline = time.Time{}
 	}
 	if !ss.stopping.Load() && !ps.done && ps.fetchDelayTimer == nil {
 		ss.armPeerDelayTimerLocked(ps, minFetchRequestInterval)
@@ -1937,17 +1939,8 @@ func (ss *SyncService) HandleSyncBlockChain(peer *p2p.Peer, payload []byte) erro
 // HandleChainInventory processes CHAIN_INVENTORY from the sync peer.
 // Stores the block IDs to fetch, then starts fetching.
 func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
-	var inv corepb.ChainInventory
-	if err := proto.Unmarshal(payload, &inv); err != nil {
-		if ss.handler != nil && peer != nil {
-			ss.handler.disconnectPeer(peer, corepb.ReasonCode_BAD_PROTOCOL)
-		} else if peer != nil {
-			peer.Close()
-		}
-		return
-	}
-
-	if len(inv.Ids) > maxChainInventorySize+1 || inv.RemainNum < 0 {
+	rawIDs, remainNum, ok := decodeChainInventory(payload)
+	if !ok || len(rawIDs) > maxChainInventorySize+1 || remainNum < 0 {
 		if ss.handler != nil && peer != nil {
 			ss.handler.disconnectPeer(peer, corepb.ReasonCode_BAD_PROTOCOL)
 		} else if peer != nil {
@@ -1957,8 +1950,8 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 	}
 	var prevNum int64 = -1
 	var maxInvNum uint64
-	for _, bid := range inv.Ids {
-		if bid == nil || len(bid.Hash) != tcommon.HashLength || bid.Number < 0 {
+	for _, bid := range rawIDs {
+		if bid.hashLen != tcommon.HashLength || bid.number < 0 {
 			if ss.handler != nil && peer != nil {
 				ss.handler.disconnectPeer(peer, corepb.ReasonCode_BAD_PROTOCOL)
 			} else if peer != nil {
@@ -1966,7 +1959,7 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 			}
 			return
 		}
-		if prevNum >= 0 && bid.Number <= prevNum {
+		if prevNum >= 0 && bid.number <= prevNum {
 			if ss.handler != nil && peer != nil {
 				ss.handler.disconnectPeer(peer, corepb.ReasonCode_BAD_PROTOCOL)
 			} else if peer != nil {
@@ -1974,12 +1967,12 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 			}
 			return
 		}
-		prevNum = bid.Number
-		if uint64(bid.Number) > maxInvNum {
-			maxInvNum = uint64(bid.Number)
+		prevNum = bid.number
+		if uint64(bid.number) > maxInvNum {
+			maxInvNum = uint64(bid.number)
 		}
 	}
-	if prevNum >= 0 && inv.RemainNum > math.MaxInt64-prevNum {
+	if prevNum >= 0 && remainNum > math.MaxInt64-prevNum {
 		if ss.handler != nil && peer != nil {
 			ss.handler.disconnectPeer(peer, corepb.ReasonCode_BAD_PROTOCOL)
 		} else if peer != nil {
@@ -2001,7 +1994,7 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 	}
 	// When java-tron replies with a 1-ID CHAIN_INVENTORY and RemainNum == 0,
 	// it just cleared peer.needSyncFromUs = false on its side.
-	if ss.handler != nil && peer != nil && len(inv.Ids) == 1 && inv.RemainNum == 0 {
+	if ss.handler != nil && peer != nil && len(rawIDs) == 1 && remainNum == 0 {
 		ss.handler.clearPeerSawUsBehind(peer)
 	}
 
@@ -2035,19 +2028,19 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 	// Phase 2: inspect unfiltered terminal ID for circularity & dishonest-peer
 	// checks BEFORE applying --sync.stop-at truncation so honest peers whose
 	// tip exceeds stopHeight are never falsely flagged as dishonest.
-	ids := make([]types.BlockID, 0, len(inv.Ids))
+	ids := make([]types.BlockID, 0, len(rawIDs))
 	stopHeight, stopConfigured := ss.configuredStopHeight()
 	var (
 		rawCount  int
 		rawLastID types.BlockID
 	)
-	for _, bid := range inv.Ids {
-		if bid.Number <= 0 {
+	for _, bid := range rawIDs {
+		if bid.number <= 0 {
 			continue
 		}
 		blockID := types.BlockID{
-			Hash: tcommon.BytesToHash(bid.Hash),
-			Num:  uint64(bid.Number),
+			Hash: bid.hash,
+			Num:  uint64(bid.number),
 		}
 		rawCount++
 		rawLastID = blockID
@@ -2058,7 +2051,7 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 	}
 	// Reject circular/regressive zero-remain inventories whose tail ID was
 	// already in our SYNC_BLOCK_CHAIN locator summary (java-tron #7079).
-	if inv.RemainNum == 0 && rawCount > 1 && len(reqSummary) > 0 {
+	if remainNum == 0 && rawCount > 1 && len(reqSummary) > 0 {
 		if _, inSummary := reqSummary[rawLastID.Hash]; inSummary {
 			ss.rejectSyncChainPeer(peer, sessionGen, corepb.ReasonCode_SYNC_FAIL,
 				fmt.Sprintf("terminal block #%d already in locator summary", rawLastID.Num))
@@ -2093,7 +2086,7 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 	// head or >1 block below a recent advertised block while returning a block we
 	// already hold. Dishonest/stub peers on mainnet otherwise return a 1-ID
 	// [requestHead] response and trap tip sync in zero-block sessions.
-	if inv.RemainNum == 0 && rawCount > 0 && ss.handler != nil && peer != nil {
+	if remainNum == 0 && rawCount > 0 && ss.handler != nil && peer != nil {
 		lastID := rawLastID
 		helloHead := ss.handler.peerHelloHead(peer)
 		maxAdvNum := ss.handler.peerMaxRecentAdvBlockNum(peer, reqAt)
@@ -2148,15 +2141,16 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 		ps.fetchSeq++
 		ps.fetchTimer.Stop()
 		ps.fetchTimer = nil
+		ps.fetchDeadline = time.Time{}
 	}
-	if len(inv.Ids) > 0 {
+	if len(rawIDs) > 0 {
 		ps.inventoryResponses++
 	}
 	if ss.handler != nil {
 		if hps := ss.handler.lookupPeerState(peer); hps != nil {
 			hps.recordBlockActivity(time.Now())
 		}
-		if len(inv.Ids) > 0 {
+		if len(rawIDs) > 0 {
 			ss.handler.resetSyncTimeout(peer)
 		}
 	}
@@ -2194,7 +2188,7 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 
 	now := time.Now()
 	var prunedStaleNums []uint64
-	if inv.RemainNum == 0 && currentHead.Num > 0 && len(ss.blockBuffer) > 0 {
+	if remainNum == 0 && currentHead.Num > 0 && len(ss.blockBuffer) > 0 {
 		_, prunedStaleNums = ss.pruneStaleBlockBufferLocked(currentHead.Num, now, false)
 	}
 	sessionApplier := &syncChainInventorySessionRunApplier{
@@ -2202,8 +2196,8 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 		peerState:       ps,
 		sessionGen:      sessionGen,
 		now:             now,
-		inventoryBlocks: len(inv.Ids),
-		remainNum:       inv.RemainNum,
+		inventoryBlocks: len(rawIDs),
+		remainNum:       remainNum,
 		peerID:          peer.ID(),
 	}
 	inventorySession := syncdl.ApplyChainInventorySessionRun(syncdl.ChainInventorySessionRunInput{
@@ -2212,7 +2206,7 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 			MaxTarget:      maxTarget,
 			RequestHead:    reqHead,
 			ExistingQueued: len(ps.fetchList),
-			RemainNum:      inv.RemainNum,
+			RemainNum:      remainNum,
 			InventoryLimit: maxChainInventorySize,
 			Candidates:     candidates,
 		},
@@ -2222,12 +2216,12 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 		ss.deletePrunedStagedBodies(prunedStaleNums, currentHead.Num)
 	}
 
-	if inv.RemainNum > 0 && inventorySession.Inventory.Inventory.Done && len(ids) > 0 {
+	if remainNum > 0 && inventorySession.Inventory.Inventory.Done && len(ids) > 0 {
 		syncLog.Info("Ignoring non-advancing sync inventory from lagging peer",
 			"peer", peer.ID(),
 			"requestHead", reqHead,
 			"inventoryTip", ids[len(ids)-1].Num,
-			"reportedRemain", inv.RemainNum)
+			"reportedRemain", remainNum)
 	}
 	syncdl.ApplyChainInventoryPostLockPlan(inventorySession.Inventory.PostLock, syncChainInventoryPostLockApplier{service: ss})
 	syncdl.ApplyPostInventoryRunPostLockPlan(inventorySession.PostInventory.Plan, syncFetchRefillDispatchApplier{service: ss, out: sessionApplier.out}, sessionApplier)
@@ -2400,7 +2394,7 @@ func (ss *SyncService) fillFetchSlotsLocked(now time.Time) []outboundSyncRequest
 			eligibility.Inflight = ps.inflight
 		}
 		applier := &syncFetchSlotRefillApplier{service: ss, peerState: ps, now: now, effectiveTipNum: effectiveTipNum}
-		applyResult := syncdl.ApplyFetchSlotRefill(syncdl.FetchSlotRefillInput{Eligibility: eligibility}, applier)
+		applyResult := syncdl.ApplyFetchSlotRefillOwned(syncdl.FetchSlotRefillInput{Eligibility: eligibility}, applier)
 		if !applyResult.Plan.Eligible {
 			continue
 		}
@@ -2507,7 +2501,7 @@ func (ss *SyncService) nextFetchBatchLocked(ps *syncPeerState, effectiveTipNum u
 	if len(ps.fetchList) == 0 {
 		return nil
 	}
-	batch, remaining := syncdl.DrainNextFetchBatch(ps.fetchList, maxFetchBatch, func(bid types.BlockID) syncdl.FetchCandidateFacts {
+	batch, remaining := syncdl.DrainNextFetchBatchPrefix(ps.fetchList, maxFetchBatch, func(bid types.BlockID) syncdl.FetchCandidateFacts {
 		if stopHeight, configured := ss.configuredStopHeight(); configured && bid.Num > stopHeight {
 			return syncdl.FetchCandidateFacts{KnownOrRequested: true}
 		}
@@ -2579,10 +2573,11 @@ func (ss *SyncService) sendFetchBlocks(peer *p2p.Peer, batch []types.BlockID) {
 	if len(batch) == 0 || peer == nil {
 		return
 	}
-	var ids [][]byte
-	for _, bid := range batch {
-		h := bid.Hash
-		ids = append(ids, h[:])
+	hashes := make([]tcommon.Hash, len(batch))
+	ids := make([][]byte, len(batch))
+	for i, bid := range batch {
+		hashes[i] = bid.Hash
+		ids[i] = hashes[i][:]
 	}
 	fetch := &corepb.Inventory{
 		Type: corepb.Inventory_BLOCK,
@@ -2594,7 +2589,7 @@ func (ss *SyncService) sendFetchBlocks(peer *p2p.Peer, batch []types.BlockID) {
 		return
 	}
 	if ss.handler != nil {
-		ss.handler.recordRemoteSyncFetched(peer, batch)
+		ss.handler.recordRemoteSyncFetchedHashes(peer, hashes)
 	}
 	syncLog.Trace("Fetch sent", "blocks", len(batch), "peer", peer.ID())
 }
@@ -2647,6 +2642,7 @@ func (ss *SyncService) rollbackUnsentFetchBatch(peer *p2p.Peer, batch []types.Bl
 		ps.fetchSeq++
 		ps.fetchTimer.Stop()
 		ps.fetchTimer = nil
+		ps.fetchDeadline = time.Time{}
 	}
 	if rolled > 0 && !ss.stopping.Load() && !ps.done && ps.fetchDelayTimer == nil {
 		ss.armPeerDelayTimerLocked(ps, minFetchRequestInterval)
@@ -2776,6 +2772,7 @@ func (ss *SyncService) handleFetchedBlock(peer *p2p.Peer, id types.BlockID, bloc
 		Pending:    ps.pending,
 		PendingIDs: ps.pendingIDs,
 	}, id.Hash, id.Num)
+	receiptApplier.batchDone = receipt.BatchDone
 	plan := syncdl.PlanFetchReceiptRun(syncdl.FetchReceiptRunInput{Receipt: receipt})
 	syncdl.ApplyFetchReceiptRunLockedPreBufferPlan(plan, receiptApplier)
 	if !plan.Settlement.Accepted {
@@ -4417,6 +4414,7 @@ type syncFetchReceiptSettlementApplier struct {
 	service   *SyncService
 	peerState *syncPeerState
 	blockHash tcommon.Hash
+	batchDone bool
 	out       []outboundSyncRequest
 }
 
@@ -4425,11 +4423,12 @@ func (a *syncFetchReceiptSettlementApplier) DeleteRequestedHash() {
 }
 
 func (a *syncFetchReceiptSettlementApplier) AdvanceFetchSeq() {
-	// Bump seq so any in-flight timer callback short-circuits. We stop the
-	// armed timer below but the callback may already be running on another
-	// goroutine and waiting on ss.mu; the seq check inside onFetchTimeout
-	// rejects it.
-	a.peerState.fetchSeq++
+	// Bump seq only when stopping/replacing the timer (batch completion or no
+	// live timer yet). On partial receipts with a live timer, we extend
+	// fetchDeadline lazily without allocating a new time.AfterFunc timer.
+	if a.batchDone || a.peerState.fetchTimer == nil {
+		a.peerState.fetchSeq++
+	}
 }
 
 func (a *syncFetchReceiptSettlementApplier) UpdateInflight(inflight int) {
@@ -4437,16 +4436,25 @@ func (a *syncFetchReceiptSettlementApplier) UpdateInflight(inflight int) {
 }
 
 func (a *syncFetchReceiptSettlementApplier) StopFetchTimer() {
+	if !a.batchDone && a.peerState.fetchTimer != nil {
+		return
+	}
 	if a.peerState.fetchTimer != nil {
 		a.peerState.fetchTimer.Stop()
 		a.peerState.fetchTimer = nil
 	}
+	a.peerState.fetchDeadline = time.Time{}
 }
 
 func (a *syncFetchReceiptSettlementApplier) RearmFetchTimer() {
-	// Re-arm the fetch timeout if blocks are still in flight. Without this a
-	// peer that delivers part of a batch and then stalls leaves the sync state
-	// machine wedged until external intervention.
+	// Extend the peer-local deadline lazily on partial receipts instead of
+	// stopping and allocating a new time.AfterFunc timer on every block; when
+	// the existing timer fires early, onFetchTimeoutBound re-arms for the
+	// remaining duration.
+	if a.peerState.fetchTimer != nil {
+		a.peerState.fetchDeadline = time.Now().Add(a.service.fetchTimeout)
+		return
+	}
 	a.service.armPeerFetchTimerLocked(a.peerState)
 }
 
@@ -6001,6 +6009,7 @@ func (a syncSessionResetApplier) StopPeerTimers() {
 			ps.fetchSeq++
 			ps.fetchTimer.Stop()
 			ps.fetchTimer = nil
+			ps.fetchDeadline = time.Time{}
 		}
 		if ps.fetchDelayTimer != nil {
 			ps.delaySeq++
@@ -6098,6 +6107,7 @@ func (ss *SyncService) armPeerFetchTimerLocked(ps *syncPeerState) {
 	gen := ss.sessionGen
 	targetPS := ps
 	peerID := ps.peer.ID()
+	ps.fetchDeadline = time.Now().Add(ss.fetchTimeout)
 	ps.fetchTimer = time.AfterFunc(ss.fetchTimeout, func() {
 		ss.runTimerCallback(func() {
 			ss.onFetchTimeoutBound(gen, targetPS, seq, peerID)
@@ -6127,6 +6137,7 @@ func (ss *SyncService) armPeerChainTimerLocked(ps *syncPeerState) {
 	gen := ss.sessionGen
 	targetPS := ps
 	peerID := ps.peer.ID()
+	ps.fetchDeadline = time.Now().Add(timeout)
 	ps.fetchTimer = time.AfterFunc(timeout, func() {
 		ss.runTimerCallback(func() {
 			ss.onFetchTimeoutBound(gen, targetPS, seq, peerID)
@@ -6160,6 +6171,22 @@ func (ss *SyncService) onFetchTimeoutBound(gen uint64, targetPS *syncPeerState, 
 	if ps == nil || ps != targetPS || ps.fetchSeq != seq || (ps.fetchTimer == nil && ps.inflight == 0 && !ps.chainRequested) {
 		ss.mu.Unlock()
 		return
+	}
+	// If partial receipts advanced fetchDeadline past now, re-arm once for the
+	// remaining duration instead of timing out an actively streaming peer.
+	if ps.inflight > 0 && !ps.fetchDeadline.IsZero() {
+		if remaining := time.Until(ps.fetchDeadline); remaining > 0 {
+			ps.fetchSeq++
+			nextSeq := ps.fetchSeq
+			ps.fetchTimer = time.AfterFunc(remaining, func() {
+				ss.runTimerCallback(func() {
+					ss.onFetchTimeoutBound(gen, targetPS, nextSeq, peerID)
+				})
+			})
+			ss.mirrorLegacyLocked()
+			ss.mu.Unlock()
+			return
+		}
 	}
 	stalePeer := ps.peer
 	inflight := ps.inflight
@@ -6328,6 +6355,7 @@ func (ss *SyncService) removePeerStateLocked(peerID string, retry bool) {
 		ps.fetchSeq++
 		ps.fetchTimer.Stop()
 		ps.fetchTimer = nil
+		ps.fetchDeadline = time.Time{}
 	}
 	if ps.fetchDelayTimer != nil {
 		ps.delaySeq++

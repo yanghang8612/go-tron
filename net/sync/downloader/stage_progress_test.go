@@ -3067,3 +3067,90 @@ func corruptOnlyStageProgressRow(db ethdb.KeyValueStore) error {
 	}
 	return db.Put(key, []byte{0x01})
 }
+
+func TestNET54_FastObservationAndCursorMatchUnsortedAndTieBreak(t *testing.T) {
+	// 1. Unsorted phase tasks fallback in MatchCanonicalObservation.
+	h1, h2, h3 := tcommon.Hash{0x01}, tcommon.Hash{0x02}, tcommon.Hash{0x03}
+	phase := ImportStagePhasePlan{
+		Phase:          ImportStagePhaseExecution,
+		CanonicalStage: rawdb.StageExecution,
+		SyncStage:      rawdb.StageSyncExecution,
+		Tasks: []ImportStageTask{
+			ImportExecutionStageTask(30, h3),
+			ImportExecutionStageTask(10, h1),
+			ImportExecutionStageTask(20, h2),
+		},
+	}
+	if task, ok := phase.MatchCanonicalObservation(rawdb.StageExecution, 10, h1); !ok || task.BlockNum != 10 {
+		t.Fatalf("unsorted MatchCanonicalObservation(10) = (%+v, %v), want matched", task, ok)
+	}
+	if _, ok := phase.MatchCanonicalObservation(rawdb.StageExecution, 10, h2); ok {
+		t.Fatal("mismatched hash unexpectedly matched")
+	}
+
+	// 2. Sorted gapped tasks + duplicate-height mismatch tie-break parity.
+	stagePlan := NewImportBatchStagePlan([]ImportStageSchedule{
+		NewImportStageSchedule(10, h1),
+		NewImportStageSchedule(20, h2),
+	})
+	dup1 := tcommon.Hash{0xaa}
+	dup2 := tcommon.Hash{0xbb}
+	observed := map[rawdb.StageID][]StageProgressRow{
+		rawdb.StageSyncImport:    {{BlockNum: 10, Hash: h1}, {BlockNum: 20, Hash: h2}},
+		rawdb.StageSyncExecution: {{BlockNum: 10, Hash: h1}, {BlockNum: 20, Hash: dup1}, {BlockNum: 20, Hash: dup2}},
+	}
+	_, decisions, _ := planImportBatchStageRows(observed, stagePlan)
+	// Execution task #20 expects h2; mismatch row must report first max-height row (dup1), matching matchImportStageTask.
+	var foundMismatch bool
+	for _, d := range decisions {
+		if d.Stage == rawdb.StageSyncExecution && d.Task.BlockNum == 20 {
+			foundMismatch = true
+			if d.Status != ImportStageProgressMismatch || d.Row.BlockHash != dup1 {
+				t.Fatalf("mismatch decision = %+v, want Mismatch with first max-height hash %x", d, dup1)
+			}
+		}
+	}
+	if !foundMismatch {
+		t.Fatal("expected execution task #20 mismatch decision")
+	}
+}
+
+func BenchmarkNET54_StageProgressBatch100(b *testing.B) {
+	const batchSize = 100
+	batch := BufferedBatch{
+		Buffered: make([]BufferedBlock, batchSize),
+		Blocks:   make([]*types.Block, batchSize),
+	}
+	for i := 0; i < batchSize; i++ {
+		blk := testBufferedBlock(int64(i + 1))
+		batch.Blocks[i] = blk
+		batch.Buffered[i] = BufferedBlock{Num: blk.Number(), Hash: blk.Hash()}
+	}
+	execution := PlanImportBatchExecution(batch)
+	phases := execution.PhaseSchedule()
+	stages := []rawdb.StageID{
+		rawdb.StageBodies,
+		rawdb.StageExecution,
+		rawdb.StageCommitment,
+		rawdb.StageFinish,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		collector := NewStageProgressCollector()
+		for _, stage := range stages {
+			for i := 0; i < batchSize; i++ {
+				obs, ok := phases.MatchPhaseObservation(stage, batch.Buffered[i].Num, batch.Buffered[i].Hash)
+				if !ok || !obs.Valid() {
+					b.Fatalf("observation failed for stage=%s block=%d", stage, i+1)
+				}
+				collector.ObservePlanned(obs)
+			}
+		}
+		plan := PlanImportedBatchProgressForExecution(batch, batchSize, execution, collector)
+		if !plan.OK || !plan.StagePlan.Complete || len(plan.Progress) != 4 {
+			b.Fatalf("unexpected plan: ok=%v complete=%v progress=%d", plan.OK, plan.StagePlan.Complete, len(plan.Progress))
+		}
+	}
+}

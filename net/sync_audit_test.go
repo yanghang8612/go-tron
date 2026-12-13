@@ -1065,3 +1065,188 @@ func TestNET23_NET24_InterruptedStartupDoesNotActivateSyncOrPruneTail(t *testing
 		t.Fatal("SYNC_BLOCK_CHAIN was not sent after startup recovered")
 	}
 }
+
+// TestNET52_PartialBatchReceiptsReuseSingleTimerAndStillTimeoutOnStall verifies
+// that (a) receiving 99 blocks of a 100-block batch within fetchTimeout never
+// stops or allocates a replacement fetchTimer, and (b) when a peer streams past
+// the initial fetchTimeout and then stalls, the lazy deadline re-arms cleanly
+// and times out after the last received block.
+func TestNET52_PartialBatchReceiptsReuseSingleTimerAndStillTimeoutOnStall(t *testing.T) {
+	// (a) Zero timer reallocations across 99 partial block receipts within fetchTimeout.
+	{
+		bc := makeTestChain(t)
+		ss := NewSyncService(bc, nil)
+		defer ss.Stop()
+		ss.fetchTimeout = 2 * time.Second
+
+		peer, closePeer := testPeer(t, "lazy-timer-fast:18888")
+		defer closePeer()
+
+		const batchLen = 100
+		blocks := make([]*types.Block, batchLen)
+		raws := make([][]byte, batchLen)
+		parent := bc.CurrentBlock().Hash()
+		for i := 0; i < batchLen; i++ {
+			blocks[i] = stubBlock(int64(i+1), parent)
+			raws[i] = rawOf(t, blocks[i])
+			parent = blocks[i].Hash()
+		}
+		// Start background drain so HandleRawBlock does not synchronously execute blocks on the test goroutine.
+		ss.Start()
+
+		ss.mu.Lock()
+		ss.initSessionLocked(time.Now())
+		ps, _ := ss.addPeerStateLocked(peer)
+		ps.done = true
+		ps.inflight = batchLen
+		for _, blk := range blocks {
+			ps.pending[blk.Hash()] = blk.Number()
+			ps.pendingIDs[blk.Hash()] = blk.ID()
+			ss.requested[blk.Hash()] = peer.ID()
+		}
+		ss.armPeerFetchTimerLocked(ps)
+		initialTimer := ps.fetchTimer
+		ss.mu.Unlock()
+		if initialTimer == nil {
+			t.Fatal("expected initial fetchTimer to be armed")
+		}
+
+		for i := 0; i < batchLen-1; i++ {
+			if !ss.HandleRawBlock(peer, raws[i]) {
+				t.Fatalf("block %d not consumed", i+1)
+			}
+			ss.mu.Lock()
+			curTimer := ps.fetchTimer
+			ss.mu.Unlock()
+			if curTimer != initialTimer {
+				t.Fatalf("block %d reallocated fetchTimer (got %p, want %p)", i+1, curTimer, initialTimer)
+			}
+		}
+		// Final block completes batch and clears fetchTimer.
+		if !ss.HandleRawBlock(peer, raws[batchLen-1]) {
+			t.Fatal("final block not consumed")
+		}
+		ss.mu.Lock()
+		finalTimer := ps.fetchTimer
+		ss.mu.Unlock()
+		if finalTimer != nil {
+			t.Fatal("expected fetchTimer to be cleared when batch completed")
+		}
+	}
+
+	// (b) Lazy re-arm keeps actively streaming peer alive across initial fetchTimeout,
+	// then times out cleanly once the peer stalls.
+	{
+		bc := makeTestChain(t)
+		ss := NewSyncService(bc, nil)
+		defer ss.Stop()
+		ss.fetchTimeout = 60 * time.Millisecond
+
+		peer, closePeer := testPeer(t, "lazy-timer-stall:18888")
+		defer closePeer()
+
+		parent := bc.CurrentBlock().Hash()
+		b1 := stubBlock(1, parent)
+		b2 := stubBlock(2, b1.Hash())
+		b3 := stubBlock(3, b2.Hash())
+
+		ss.mu.Lock()
+		ss.initSessionLocked(time.Now())
+		ps, _ := ss.addPeerStateLocked(peer)
+		ps.inflight = 3
+		for _, blk := range []*types.Block{b1, b2, b3} {
+			ps.pending[blk.Hash()] = blk.Number()
+			ps.pendingIDs[blk.Hash()] = blk.ID()
+			ss.requested[blk.Hash()] = peer.ID()
+		}
+		ss.armPeerFetchTimerLocked(ps)
+		ss.mu.Unlock()
+
+		// Deliver b1 at 30ms and b2 at 60ms -> peer stays alive past initial 60ms deadline via lazy re-arm.
+		time.Sleep(30 * time.Millisecond)
+		if !ss.HandleRawBlock(peer, rawOf(t, b1)) {
+			t.Fatal("b1 not consumed")
+		}
+		time.Sleep(35 * time.Millisecond)
+		if !ss.IsSyncing() {
+			t.Fatal("active peer timed out prematurely before extended fetchDeadline")
+		}
+		if !ss.HandleRawBlock(peer, rawOf(t, b2)) {
+			t.Fatal("b2 not consumed")
+		}
+		// Now stall before b3: must time out cleanly within fetchTimeout after b2.
+		if !waitUntil(400*time.Millisecond, func() bool { return !ss.IsSyncing() }) {
+			t.Fatal("partial batch stall did not time out after final partial receipt")
+		}
+	}
+}
+
+func BenchmarkNET50_RefillAndSendFetch100Blocks(b *testing.B) {
+	bc := makeTestChainBench(b)
+	h := NewTronHandler(bc, txpool.New(), nil)
+	defer h.Stop()
+	ss := NewSyncService(bc, h)
+	h.SetSyncService(ss)
+	defer ss.Stop()
+
+	c1, c2 := stdnet.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	go func() {
+		buf := make([]byte, 65536)
+		for {
+			if _, err := c2.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	peer := p2p.NewPeer(c1, "bench-refill-peer:18888", false, h)
+	peer.Start()
+	defer peer.Stop()
+	hps := &peerState{peer: peer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 5000}
+	h.mu.Lock()
+	h.peers[peer.ID()] = hps
+	h.mu.Unlock()
+
+	seed := make([]types.BlockID, 2000)
+	for i := range seed {
+		var hash tcommon.Hash
+		hash[31] = byte(i)
+		hash[30] = byte(i >> 8)
+		seed[i] = types.BlockID{Hash: hash, Num: uint64(i + 1)}
+	}
+	ss.mu.Lock()
+	ss.initSessionLocked(time.Now())
+	ss.syncedTipNum = uint64(len(seed))
+	ps, _ := ss.addPeerStateLocked(peer)
+	ps.minFetchNum = 1
+	ps.lastInventoryNum = uint64(len(seed))
+	ss.mu.Unlock()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		ss.mu.Lock()
+		if len(ps.fetchList) < maxFetchBatch {
+			ps.fetchList = append(ps.fetchList[:0], seed...)
+			clear(ps.requestedHashes)
+			clear(ss.requested)
+			ss.blockPath = syncdl.NewBlockPath()
+			hps.remoteSyncFetchMu.Lock()
+			clear(hps.remoteSyncFetchedA)
+			clear(hps.remoteSyncFetchedB)
+			hps.remoteSyncFetchMu.Unlock()
+		}
+		ps.inflight = 0
+		ps.chainRequested = false
+		ps.nextFetchAt = time.Time{}
+		clear(ps.pending)
+		clear(ps.pendingIDs)
+		out := ss.fillFetchSlotsLocked(time.Now())
+		ss.mu.Unlock()
+		if len(out) != 1 || out[0].chain || len(out[0].blocks) != maxFetchBatch {
+			b.Fatalf("expected 1 fetch batch of %d blocks, got %+v", maxFetchBatch, out)
+		}
+		ss.sendOutboundRequests(out)
+	}
+}

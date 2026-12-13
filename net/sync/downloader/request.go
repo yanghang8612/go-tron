@@ -32,6 +32,22 @@ func NewFetchRequestState(batch []types.BlockID) FetchRequestState {
 	return state
 }
 
+// NewFetchRequestStateOwned builds the peer-local pending maps for an outbound
+// block batch without materializing the unused RequestedHashes slice.
+func NewFetchRequestStateOwned(batch []types.BlockID) FetchRequestState {
+	state := FetchRequestState{Inflight: len(batch)}
+	if len(batch) == 0 {
+		return state
+	}
+	state.Pending = make(map[tcommon.Hash]uint64, len(batch))
+	state.PendingIDs = make(map[tcommon.Hash]types.BlockID, len(batch))
+	for _, bid := range batch {
+		state.Pending[bid.Hash] = bid.Num
+		state.PendingIDs[bid.Hash] = bid
+	}
+	return state
+}
+
 // FetchReceiptState is the peer-local in-flight state updated when a requested
 // block body arrives.
 type FetchReceiptState struct {

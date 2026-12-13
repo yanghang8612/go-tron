@@ -171,6 +171,52 @@ func DrainNextFetchBatch(fetchList []types.BlockID, max int, classify FetchCandi
 	return plan.Batch, plan.Remaining
 }
 
+// DrainNextFetchBatchPrefix is the production prefix-only drain form of
+// DrainNextFetchBatch. It stops invoking classify as soon as len(batch) == max,
+// preserving any deferred entries before the stop point followed by the
+// untouched suffix without re-classifying or copying the suffix when no
+// entries were deferred.
+func DrainNextFetchBatchPrefix(fetchList []types.BlockID, max int, classify FetchCandidateClassifier) (batch, remaining []types.BlockID) {
+	if len(fetchList) == 0 || max <= 0 {
+		return nil, fetchList
+	}
+	capHint := max
+	if len(fetchList) < capHint {
+		capHint = len(fetchList)
+	}
+	batch = make([]types.BlockID, 0, capHint)
+	deferred := 0
+	i := 0
+	for ; i < len(fetchList) && len(batch) < max; i++ {
+		bid := fetchList[i]
+		var facts FetchCandidateFacts
+		if classify != nil {
+			facts = classify(bid)
+		}
+		switch ClassifyFetchCandidate(facts) {
+		case FetchCandidateDeferred:
+			fetchList[deferred] = bid
+			deferred++
+		case FetchCandidateAccepted:
+			batch = append(batch, bid)
+		default:
+			// Drop rejected/known/requested/conflict entries.
+		}
+	}
+	if i == len(fetchList) {
+		if deferred == 0 {
+			return batch, nil
+		}
+		return batch, fetchList[:deferred]
+	}
+	if deferred == 0 {
+		return batch, fetchList[i:]
+	}
+	suffixLen := len(fetchList) - i
+	copy(fetchList[deferred:], fetchList[i:])
+	return batch, fetchList[:deferred+suffixLen]
+}
+
 func planNextFetchBatch(fetchList []types.BlockID, max int, classify FetchCandidateClassifier, recordDecisions bool) NextFetchBatchPlan {
 	plan := NextFetchBatchPlan{}
 	if len(fetchList) == 0 || max <= 0 {

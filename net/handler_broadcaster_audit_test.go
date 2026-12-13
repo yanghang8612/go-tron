@@ -333,10 +333,8 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 	t.Cleanup(func() { h.Stop() })
 
 	// Force all peerTrySend calls to simulate saturated queue drops.
-	prevHook := testPeerTrySendHook.Swap(func() *func(*p2p.Peer, byte, []byte) bool {
-		fn := func(_ *p2p.Peer, _ byte, _ []byte) bool { return false }
-		return &fn
-	}())
+	dropAll := func(_ *p2p.Peer, _ byte, _ []byte) bool { return false }
+	prevHook := testPeerTrySendHook.Swap(&dropAll)
 	t.Cleanup(func() { testPeerTrySendHook.Store(prevHook) })
 
 	c1, c2 := stdnet.Pipe()
@@ -369,20 +367,41 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 		t.Fatal("dropped FETCH_INV_DATA left phantom inFlightBlock")
 	}
 
-	// 2) Dropped INV in BroadcastService.flush must NOT call onSpread or pollute advSpread.
+	// 2a) Default TronHandler wiring records advSpread before queueing (preventing
+	// instant FETCH_INV_DATA races) and rolls it back when TrySend rejects the frame.
 	bs.SetPeersFunc(func() []*p2p.Peer { return []*p2p.Peer{peer} })
+	blk1 := stubBlock(1, bc.CurrentBlock().Hash())
+	var sawSpreadDuringSend atomic.Bool
+	hookCheck := func(p *p2p.Peer, code byte, payload []byte) bool {
+		if code == p2p.MsgInventory && ps.hasAdvSpread(corepb.Inventory_BLOCK, blk1.Hash()) {
+			sawSpreadDuringSend.Store(true)
+		}
+		return false
+	}
+	testPeerTrySendHook.Store(&hookCheck)
+	bs.BroadcastBlock(blk1)
+	bs.flush()
+	if !sawSpreadDuringSend.Load() {
+		t.Fatal("default handler wiring did not record advSpread before TrySend")
+	}
+	if ps.hasAdvSpread(corepb.Inventory_BLOCK, blk1.Hash()) {
+		t.Fatal("dropped INV left peer advSpread polluted after rollback")
+	}
+
+	// 2b) Standalone custom onSpread without rollback is skipped when TrySend drops.
+	testPeerTrySendHook.Store(&dropAll)
 	var spreadCalls atomic.Int32
 	bs.SetOnSpreadFunc(func(p *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash) {
 		spreadCalls.Add(1)
 		h.RecordAdvSpread(p, invType, hashes)
 	})
-	blk := stubBlock(1, bc.CurrentBlock().Hash())
-	bs.BroadcastBlock(blk)
+	blk2 := stubBlock(2, blk1.Hash())
+	bs.BroadcastBlock(blk2)
 	bs.flush()
 	if spreadCalls.Load() != 0 {
 		t.Fatalf("dropped INV invoked onSpread %d times, want 0", spreadCalls.Load())
 	}
-	if ps.hasAdvSpread(corepb.Inventory_BLOCK, blk.Hash()) {
+	if ps.hasAdvSpread(corepb.Inventory_BLOCK, blk2.Hash()) {
 		t.Fatal("dropped INV polluted peer advSpread")
 	}
 }
@@ -750,8 +769,14 @@ func BenchmarkBroadcastFlush(b *testing.B) {
 	h := NewTronHandler(bc, txpool.New(), bs)
 	b.Cleanup(func() { h.Stop() })
 
+	var sentFrames atomic.Int64
 	prevHook := testPeerTrySendHook.Swap(func() *func(*p2p.Peer, byte, []byte) bool {
-		fn := func(_ *p2p.Peer, _ byte, _ []byte) bool { return true }
+		fn := func(_ *p2p.Peer, code byte, _ []byte) bool {
+			if code == p2p.MsgInventory {
+				sentFrames.Add(1)
+			}
+			return true
+		}
 		return &fn
 	}())
 	b.Cleanup(func() { testPeerTrySendHook.Store(prevHook) })
@@ -777,9 +802,14 @@ func BenchmarkBroadcastFlush(b *testing.B) {
 	for i := range numTxs {
 		var hash tcommon.Hash
 		binary.BigEndian.PutUint64(hash[:8], uint64(i+1))
+		var origin *p2p.Peer
+		if i < numTxs/2 {
+			origin = peers[0]
+		}
 		baseItems[i] = spreadItem{
 			invType: corepb.Inventory_TRX,
 			hash:    hash,
+			origin:  origin,
 			addedAt: now,
 		}
 	}
@@ -796,7 +826,11 @@ func BenchmarkBroadcastFlush(b *testing.B) {
 		bs.mu.Lock()
 		bs.toSpreadTxs = batch
 		bs.mu.Unlock()
+		before := sentFrames.Load()
 		bs.flush()
+		if got := sentFrames.Load() - before; got != numPeers {
+			b.Fatalf("flush sent %d INV frames, want %d", got, numPeers)
+		}
 	}
 }
 
@@ -833,8 +867,14 @@ func BenchmarkHandleFetchInvDataSync100Blocks(b *testing.B) {
 	h := NewTronHandler(bc, txpool.New(), nil)
 	b.Cleanup(func() { h.Stop() })
 
+	var sentBlocks atomic.Int64
 	prevHook := testPeerTrySendHook.Swap(func() *func(*p2p.Peer, byte, []byte) bool {
-		fn := func(_ *p2p.Peer, _ byte, _ []byte) bool { return true }
+		fn := func(_ *p2p.Peer, code byte, _ []byte) bool {
+			if code == p2p.MsgBlock {
+				sentBlocks.Add(1)
+			}
+			return true
+		}
 		return &fn
 	}())
 	b.Cleanup(func() { testPeerTrySendHook.Store(prevHook) })
@@ -856,8 +896,12 @@ func BenchmarkHandleFetchInvDataSync100Blocks(b *testing.B) {
 		ps.syncBlockCacheA = nil
 		ps.syncBlockCacheB = nil
 		ps.syncCacheMu.Unlock()
+		before := sentBlocks.Load()
 		if !h.handleFetchInvData(peer, ps, invBytes) {
 			b.Fatal("handleFetchInvData failed")
+		}
+		if got := sentBlocks.Load() - before; got != numBlocks {
+			b.Fatalf("handleFetchInvData sent %d blocks, want %d", got, numBlocks)
 		}
 	}
 }

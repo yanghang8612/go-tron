@@ -345,6 +345,7 @@ func NewTronHandler(chain *core.BlockChain, pool *txpool.TxPool, broadcaster *Br
 	h.pbftHandler.SetPeersFunc(h.HandshakedPeers)
 	if broadcaster != nil {
 		broadcaster.SetOnSpreadFunc(h.RecordAdvSpread)
+		broadcaster.SetOnSpreadRollbackFunc(h.UnrecordAdvSpread)
 		broadcaster.SetShouldSkipFunc(h.shouldSkipBroadcast)
 		broadcaster.SetFilterPeerBatchFunc(h.filterBroadcastBatchForPeer)
 	}
@@ -552,6 +553,25 @@ func (ps *peerState) recordAdvSpreadAt(invType corepb.Inventory_InventoryType, h
 		return
 	}
 	recordBoundedSpreadHash(&ps.spreadMu, &ps.advSpreadTrxA, &ps.advSpreadTrxB, hashes)
+}
+
+func (ps *peerState) unrecordAdvSpread(invType corepb.Inventory_InventoryType, hashes []tcommon.Hash) {
+	if ps == nil || len(hashes) == 0 {
+		return
+	}
+	ps.spreadMu.Lock()
+	if invType == corepb.Inventory_BLOCK {
+		for _, h := range hashes {
+			delete(ps.advSpreadBlockA, h)
+			delete(ps.advSpreadBlockB, h)
+		}
+	} else {
+		for _, h := range hashes {
+			delete(ps.advSpreadTrxA, h)
+			delete(ps.advSpreadTrxB, h)
+		}
+	}
+	ps.spreadMu.Unlock()
 }
 
 func (ps *peerState) hasAdvSpread(invType corepb.Inventory_InventoryType, hash tcommon.Hash) bool {
@@ -876,6 +896,17 @@ func (h *TronHandler) RecordAdvSpread(peer *p2p.Peer, invType corepb.Inventory_I
 	}
 	if ps := h.lookupPeerState(peer); ps != nil {
 		ps.recordAdvSpread(invType, hashes)
+	}
+}
+
+// UnrecordAdvSpread rolls back spread tracking when an outbound INV frame is
+// rejected by the peer's write queue or budget.
+func (h *TronHandler) UnrecordAdvSpread(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash) {
+	if h == nil || peer == nil || len(hashes) == 0 {
+		return
+	}
+	if ps := h.lookupPeerState(peer); ps != nil {
+		ps.unrecordAdvSpread(invType, hashes)
 	}
 }
 
@@ -1547,13 +1578,20 @@ func (h *TronHandler) recordRemoteSyncFetched(peer *p2p.Peer, ids []types.BlockI
 	if h == nil || peer == nil || len(ids) == 0 {
 		return
 	}
+	hashes := make([]tcommon.Hash, len(ids))
+	for i, bid := range ids {
+		hashes[i] = bid.Hash
+	}
+	h.recordRemoteSyncFetchedHashes(peer, hashes)
+}
+
+func (h *TronHandler) recordRemoteSyncFetchedHashes(peer *p2p.Peer, hashes []tcommon.Hash) {
+	if h == nil || peer == nil || len(hashes) == 0 {
+		return
+	}
 	ps := h.lookupPeerState(peer)
 	if ps == nil {
 		return
-	}
-	hashes := make([]tcommon.Hash, 0, len(ids))
-	for _, bid := range ids {
-		hashes = append(hashes, bid.Hash)
 	}
 	ps.recordRemoteSyncFetched(hashes)
 }
