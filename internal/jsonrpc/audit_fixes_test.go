@@ -1,0 +1,1045 @@
+package jsonrpc_test
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/types"
+	"github.com/tronprotocol/go-tron/internal/jsonrpc"
+	"github.com/tronprotocol/go-tron/internal/rpc"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"github.com/tronprotocol/go-tron/vm/tracers"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
+)
+
+// ── API-19: Block tag sentinel collision, finalized, parseCallValue, CallContextBackend ──
+
+type callContextStubBackend struct {
+	stubBackend
+	callCtxCalls     atomic.Int32
+	estimateCtxCalls atomic.Int32
+	callCtxFn        func(ctx context.Context, from, to *common.Address, data []byte, value int64) ([]byte, error)
+	estimateCtxFn    func(ctx context.Context, from, to *common.Address, data []byte, value int64) (uint64, error)
+	getBlockByHashFn func(hash common.Hash) (*types.Block, error)
+	gotBalanceAtBlk  atomic.Uint64
+	gotCodeAtBlk     atomic.Uint64
+	gotStorageAtBlk  atomic.Uint64
+}
+
+var _ jsonrpc.CallContextBackend = (*callContextStubBackend)(nil)
+
+func (b *callContextStubBackend) CallContext(ctx context.Context, from, to *common.Address, data []byte, value int64) ([]byte, error) {
+	b.callCtxCalls.Add(1)
+	if b.callCtxFn != nil {
+		return b.callCtxFn(ctx, from, to, data, value)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return b.Call(from, to, data, value)
+}
+
+func (b *callContextStubBackend) EstimateGasContext(ctx context.Context, from, to *common.Address, data []byte, value int64) (uint64, error) {
+	b.estimateCtxCalls.Add(1)
+	if b.estimateCtxFn != nil {
+		return b.estimateCtxFn(ctx, from, to, data, value)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return b.EstimateGas(from, to, data, value)
+}
+
+func (b *callContextStubBackend) GetBlockByHash(hash common.Hash) (*types.Block, error) {
+	if b.getBlockByHashFn != nil {
+		return b.getBlockByHashFn(hash)
+	}
+	return b.stubBackend.GetBlockByHash(hash)
+}
+
+func (b *callContextStubBackend) GetBalanceAtContext(ctx context.Context, addr common.Address, blockNum uint64) (int64, error) {
+	b.gotBalanceAtBlk.Store(blockNum)
+	return b.stubBackend.GetBalanceAtContext(ctx, addr, blockNum)
+}
+
+func (b *callContextStubBackend) GetCodeAtContext(ctx context.Context, addr common.Address, blockNum uint64) ([]byte, error) {
+	b.gotCodeAtBlk.Store(blockNum)
+	return b.stubBackend.GetCodeAtContext(ctx, addr, blockNum)
+}
+
+func (b *callContextStubBackend) GetStorageAtBlockContext(ctx context.Context, addr common.Address, slot common.Hash, blockNum uint64) (common.Hash, error) {
+	b.gotStorageAtBlk.Store(blockNum)
+	return b.stubBackend.GetStorageAtBlockContext(ctx, addr, slot, blockNum)
+}
+
+func TestAPI19_MaxUint64DoesNotCollideWithLatestAndFinalizedWorks(t *testing.T) {
+	headBlock := buildFreezeBlock() // block 100
+	be := &callContextStubBackend{
+		stubBackend: stubBackend{
+			blockNumber:        100,
+			solidifiedBlockNum: 80,
+			balance:            999,
+			balanceAt:          555,
+			code:               []byte{0xaa},
+			codeAt:             []byte{0xbb},
+			storage:            common.Hash{31: 1},
+			storageAt:          common.Hash{31: 2},
+			callResult:         []byte{0x01},
+			callAtResult:       []byte{0x02},
+			estimateGas:        11,
+			estimateGasAt:      22,
+			getBlockByNumber: func(num uint64) (*types.Block, error) {
+				if num == 100 {
+					return headBlock, nil
+				}
+				return nil, nil
+			},
+		},
+	}
+	srv := jsonrpc.NewServer(be, 0)
+	defer srv.Stop()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. "0xffffffffffffffff" must NOT return head block 100; must return null / route archive at ^uint64(0).
+	for _, method := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0xffffffffffffffff",false]}`,
+		`{"jsonrpc":"2.0","id":2,"method":"eth_getBlockTransactionCountByNumber","params":["0xffffffffffffffff"]}`,
+		`{"jsonrpc":"2.0","id":3,"method":"eth_getUncleCountByBlockNumber","params":["0xffffffffffffffff"]}`,
+		`{"jsonrpc":"2.0","id":4,"method":"eth_getTransactionByBlockNumberAndIndex","params":["0xffffffffffffffff","0x0"]}`,
+		`{"jsonrpc":"2.0","id":5,"method":"eth_getBlockReceipts","params":["0xffffffffffffffff"]}`,
+	} {
+		res, errObj := postRPC(t, ts.URL, method)
+		if errObj != nil {
+			t.Fatalf("%s returned error: %+v", method, errObj)
+		}
+		if string(res) != "null" {
+			t.Fatalf("%s returned %s, want null (must not resolve 0xffffffffffffffff as latest)", method, res)
+		}
+	}
+
+	// State queries with "0xffffffffffffffff" must route to archive path at ^uint64(0), not live head.
+	res, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":6,"method":"eth_getBalance","params":["`+freezeContractAddr20+`","0xffffffffffffffff"]}`)
+	if errObj != nil || string(res) != `"0x22b"` || be.gotBalanceAtBlk.Load() != ^uint64(0) {
+		t.Fatalf("eth_getBalance(0xffffffffffffffff) = (%s, %+v) blk=%x", res, errObj, be.gotBalanceAtBlk.Load())
+	}
+
+	// 2. "finalized" works on eth_getBalance, eth_getCode, eth_getStorageAt, eth_call, eth_estimateGas.
+	res, errObj = postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":7,"method":"eth_getBalance","params":["`+freezeContractAddr20+`","finalized"]}`)
+	if errObj != nil || string(res) != `"0x22b"` || be.gotBalanceAtBlk.Load() != 80 {
+		t.Fatalf("eth_getBalance(finalized) = (%s, %+v) blk=%d, want 80", res, errObj, be.gotBalanceAtBlk.Load())
+	}
+	res, errObj = postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":8,"method":"eth_getCode","params":["`+freezeContractAddr20+`","FINALIZED"]}`)
+	if errObj != nil || string(res) != `"0xbb"` || be.gotCodeAtBlk.Load() != 80 {
+		t.Fatalf("eth_getCode(FINALIZED) = (%s, %+v) blk=%d, want 80", res, errObj, be.gotCodeAtBlk.Load())
+	}
+	res, errObj = postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":9,"method":"eth_getStorageAt","params":["`+freezeContractAddr20+`","0x0","finalized"]}`)
+	if errObj != nil || be.gotStorageAtBlk.Load() != 80 {
+		t.Fatalf("eth_getStorageAt(finalized) = (%s, %+v) blk=%d, want 80", res, errObj, be.gotStorageAtBlk.Load())
+	}
+	res, errObj = postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":10,"method":"eth_call","params":[{"to":"`+freezeContractAddr20+`","data":"0x70a08231"},"finalized"]}`)
+	if errObj != nil || string(res) != `"0x02"` || be.callAtBlock != 80 {
+		t.Fatalf("eth_call(finalized) = (%s, %+v) blk=%d, want 80", res, errObj, be.callAtBlock)
+	}
+	res, errObj = postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":11,"method":"eth_estimateGas","params":[{"to":"`+freezeContractAddr20+`","data":"0x70a08231"},"finalized"]}`)
+	if errObj != nil || string(res) != `"0x16"` || be.estimateAtBlock != 80 {
+		t.Fatalf("eth_estimateGas(finalized) = (%s, %+v) blk=%d, want 80", res, errObj, be.estimateAtBlock)
+	}
+}
+
+func TestAPI19_InvalidCallValueAndContextCancellation(t *testing.T) {
+	be := &callContextStubBackend{
+		stubBackend: stubBackend{
+			blockNumber: 100,
+			callResult:  []byte{0x01},
+			estimateGas: 21000,
+			traceResult: []tracers.FlatCallFrame{},
+		},
+	}
+	srv := jsonrpc.NewServer(be, 0)
+	defer srv.Stop()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Negative, malformed, and > MaxInt64 call values must return -32602 across all 4 call methods.
+	badValues := []string{"-0x1", "-1", "0x-1", "0xzzzz", "0x8000000000000000", "0xffffffffffffffff"}
+	for _, val := range badValues {
+		for _, body := range []string{
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"%s","value":"%s"},"latest"]}`, freezeContractAddr20, val),
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"eth_estimateGas","params":[{"to":"%s","value":"%s"},"latest"]}`, freezeContractAddr20, val),
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"debug_traceCall","params":[{"to":"%s","value":"%s"},"latest",null]}`, freezeContractAddr20, val),
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":4,"method":"trace_call","params":[{"to":"%s","value":"%s"},["trace"],"latest"]}`, freezeContractAddr20, val),
+		} {
+			_, errObj := postRPC(t, ts.URL, body)
+			if errObj == nil || errObj.Code != -32602 {
+				t.Fatalf("value=%q body=%s: expected -32602 error, got %+v", val, body, errObj)
+			}
+		}
+	}
+
+	// Cancelled ctx aborts latest eth_call and eth_estimateGas via CallContextBackend.
+	ethAPI := jsonrpc.NewEthAPI(be, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ethAPI.Call(ctx, jsonrpc.CallArgsForTest(freezeContractAddr20, "0x70a08231"), jsonrpc.BlockNumberArgForTest("latest")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Call(latest, canceled ctx) err = %v, want context.Canceled", err)
+	}
+	if _, err := ethAPI.EstimateGas(ctx, jsonrpc.CallArgsForTest(freezeContractAddr20, "0x70a08231"), jsonrpc.BlockNumberArgForTest("latest")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("EstimateGas(latest, canceled ctx) err = %v, want context.Canceled", err)
+	}
+	if be.callCtxCalls.Load() != 1 || be.estimateCtxCalls.Load() != 1 {
+		t.Fatalf("expected CallContext/EstimateGasContext invoked once each, got %d/%d", be.callCtxCalls.Load(), be.estimateCtxCalls.Load())
+	}
+
+	// Fallback backend (without CallContextBackend) also honors pre-canceled ctx.
+	plainEth := jsonrpc.NewEthAPI(&stubBackend{blockNumber: 100}, nil)
+	if _, err := plainEth.Call(ctx, jsonrpc.CallArgsForTest(freezeContractAddr20, "0x70a08231"), nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("fallback Call(canceled ctx) err = %v, want context.Canceled", err)
+	}
+	if _, err := plainEth.EstimateGas(ctx, jsonrpc.CallArgsForTest(freezeContractAddr20, "0x70a08231"), nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("fallback EstimateGas(canceled ctx) err = %v, want context.Canceled", err)
+	}
+}
+
+// ── API-30: EIP-1898 block selector objects ──────────────────────────────────
+
+func TestAPI30_EIP1898BlockSelectorObjects(t *testing.T) {
+	canonBlock := buildFreezeBlock() // block 100
+	canonHash := canonBlock.Hash()
+	canonHashHex := "0x" + canonHash.Hex()
+
+	forkBlock := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:    100,
+				Timestamp: 1_700_000_099_000,
+			},
+		},
+	})
+	forkHash := forkBlock.Hash()
+	forkHashHex := "0x" + forkHash.Hex()
+
+	be := &callContextStubBackend{
+		stubBackend: stubBackend{
+			blockNumber:        200,
+			solidifiedBlockNum: 150,
+			callResult:         []byte{0xaa},
+			callAtResult:       []byte{0xbb},
+			getBlockByNumber: func(num uint64) (*types.Block, error) {
+				if num == 100 {
+					return canonBlock, nil
+				}
+				return nil, nil
+			},
+		},
+		getBlockByHashFn: func(h common.Hash) (*types.Block, error) {
+			if h == canonHash {
+				return canonBlock, nil
+			}
+			if h == forkHash {
+				return forkBlock, nil
+			}
+			return nil, nil
+		},
+	}
+	srv := jsonrpc.NewServer(be, 0)
+	defer srv.Stop()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. {"blockNumber": "0x64"} -> archive call at block 100.
+	res, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"`+freezeContractAddr20+`","data":"0x70a08231"},{"blockNumber":"0x64"}]}`)
+	if errObj != nil || string(res) != `"0xbb"` || be.callAtBlock != 100 {
+		t.Fatalf("eth_call({blockNumber:0x64}) = (%s, %+v) blk=%d, want 0xbb at 100", res, errObj, be.callAtBlock)
+	}
+
+	// 2. {"blockHash": canonHash, "requireCanonical": true} -> validated canonical block 100.
+	be.callAtBlock = 0
+	res, errObj = postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":2,"method":"eth_call","params":[{"to":"`+freezeContractAddr20+`","data":"0x70a08231"},{"blockHash":"`+canonHashHex+`","requireCanonical":true}]}`)
+	if errObj != nil || string(res) != `"0xbb"` || be.callAtBlock != 100 {
+		t.Fatalf("eth_call({blockHash:canon}) = (%s, %+v) blk=%d, want 0xbb at 100", res, errObj, be.callAtBlock)
+	}
+
+	// 3. Unknown blockHash -> error.
+	unknownHash := "0x" + strings.Repeat("ff", 32)
+	if _, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":3,"method":"eth_call","params":[{"to":"`+freezeContractAddr20+`"},{"blockHash":"`+unknownHash+`"}]}`); errObj == nil {
+		t.Fatal("expected error for unknown blockHash")
+	}
+
+	// 4. Non-canonical fork blockHash -> error.
+	if _, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":4,"method":"eth_call","params":[{"to":"`+freezeContractAddr20+`"},{"blockHash":"`+forkHashHex+`","requireCanonical":true}]}`); errObj == nil {
+		t.Fatal("expected error for non-canonical fork blockHash")
+	}
+
+	// 5. Conflicting {blockNumber, blockHash} -> -32602.
+	if _, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":5,"method":"eth_call","params":[{"to":"`+freezeContractAddr20+`"},{"blockNumber":"0x64","blockHash":"`+canonHashHex+`"}]}`); errObj == nil || errObj.Code != -32602 {
+		t.Fatalf("expected -32602 for conflicting selector, got %+v", errObj)
+	}
+
+	// 6. Empty selector object {} -> -32602.
+	if _, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":6,"method":"eth_call","params":[{"to":"`+freezeContractAddr20+`"},{}]}`); errObj == nil || errObj.Code != -32602 {
+		t.Fatalf("expected -32602 for empty selector, got %+v", errObj)
+	}
+}
+
+// ── API-08: eth_getFilterLogs honors ctx and MaxResponseBytes (-32003) ──────
+
+type logsCtxFilterBackend struct {
+	stubBackend
+	seenMaxBytes atomic.Int64
+	seenCanceled atomic.Bool
+}
+
+var _ jsonrpc.LogsContextBackend = (*logsCtxFilterBackend)(nil)
+
+func (b *logsCtxFilterBackend) GetLogsContext(ctx context.Context, filter jsonrpc.LogFilter) ([]*jsonrpc.RPCLog, error) {
+	b.seenMaxBytes.Store(int64(filter.MaxResponseBytes))
+	if err := ctx.Err(); err != nil {
+		b.seenCanceled.Store(true)
+		return nil, err
+	}
+	if filter.MaxResponseBytes > 0 && filter.MaxResponseBytes <= 2048 {
+		return nil, jsonrpc.ErrResponseTooLarge
+	}
+	return []*jsonrpc.RPCLog{}, nil
+}
+
+func TestAPI08_GetFilterLogsHonorsContextAndMaxResponseBytes(t *testing.T) {
+	be := &logsCtxFilterBackend{stubBackend: stubBackend{blockNumber: 100}}
+	srv := jsonrpc.NewServerWithOptions(be, 0, jsonrpc.ServerOptions{MaxResponseSize: 1024})
+	defer srv.Stop()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Create log filter over HTTP.
+	rawID, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":1,"method":"eth_newFilter","params":[{"fromBlock":"0x64","toBlock":"0x64"}]}`)
+	if errObj != nil {
+		t.Fatalf("eth_newFilter error: %+v", errObj)
+	}
+	var filterID string
+	if err := json.Unmarshal(rawID, &filterID); err != nil {
+		t.Fatal(err)
+	}
+
+	// eth_getFilterLogs must pass MaxResponseBytes=1024 and surface -32003.
+	_, errObj = postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":2,"method":"eth_getFilterLogs","params":["`+filterID+`"]}`)
+	if errObj == nil || errObj.Code != -32003 {
+		t.Fatalf("eth_getFilterLogs expected -32003, got %+v", errObj)
+	}
+	if got := be.seenMaxBytes.Load(); got != 1024 {
+		t.Fatalf("GetLogsContext MaxResponseBytes = %d, want 1024", got)
+	}
+
+	// Direct EthAPI call with canceled ctx must abort with context.Canceled.
+	fm := jsonrpc.NewFilterManager(be)
+	id, err := fm.NewLogFilter(jsonrpc.LogFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eth := jsonrpc.NewEthAPIWithOptions(be, fm, jsonrpc.DefaultLogQueryLimits(), 4096)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := eth.GetFilterLogs(ctx, id); !errors.Is(err, context.Canceled) {
+		t.Fatalf("GetFilterLogs(canceled) err = %v, want context.Canceled", err)
+	}
+	if !be.seenCanceled.Load() {
+		t.Fatal("expected GetLogsContext to observe canceled ctx")
+	}
+}
+
+// ── API-20: Server.Stop() idempotency & prompt WS connection teardown ───────
+
+func TestAPI20_ServerStopIdempotentWithoutStartAndClosesActiveWS(t *testing.T) {
+	// 1. Stop() safe & idempotent even when Start() was never called.
+	srvUnstarted := jsonrpc.NewServer(&stubBackend{}, 0)
+	if err := srvUnstarted.Stop(); err != nil {
+		t.Fatalf("first Stop() without Start(): %v", err)
+	}
+	if err := srvUnstarted.Stop(); err != nil {
+		t.Fatalf("second Stop() without Start(): %v", err)
+	}
+
+	// 2. Active WebSocket connection closes promptly (<1s) when srv.Stop() runs.
+	be := &wsTestBackend{}
+	srv := jsonrpc.NewServer(be, 0)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	addr := srv.ListenAddr()
+	if addr == "" {
+		t.Fatal("empty ListenAddr after Start")
+	}
+	conn, _, err := websocket.DefaultDialer.Dial("ws://"+addr, nil)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer conn.Close()
+
+	// Establish an active subscription so reader + writerLoop are both running.
+	if err := conn.WriteMessage(websocket.TextMessage, rpcMsg("eth_subscribe", []any{"newHeads"})); err != nil {
+		t.Fatalf("ws subscribe write: %v", err)
+	}
+	resp := readWSMsg(t, conn)
+	if _, ok := resp["result"].(string); !ok {
+		t.Fatalf("expected subscription ID, got %v", resp)
+	}
+
+	readErrCh := make(chan error, 1)
+	go func() {
+		_, _, err := conn.ReadMessage()
+		readErrCh <- err
+	}()
+
+	start := time.Now()
+	if err := srv.Stop(); err != nil {
+		t.Fatalf("srv.Stop: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("srv.Stop took %v, expected prompt shutdown < 1s", elapsed)
+	}
+	select {
+	case err := <-readErrCh:
+		if err == nil {
+			t.Fatal("expected WS ReadMessage error after srv.Stop()")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WS connection did not close within 1s after srv.Stop()")
+	}
+
+	// Second Stop() remains idempotent.
+	if err := srv.Stop(); err != nil {
+		t.Fatalf("second srv.Stop: %v", err)
+	}
+}
+
+// ── API-23 & API-42: TraceCallMultiBackend, Parity stateDiff, TraceResolvedTxBackend ──
+
+type multiTraceMockBackend struct {
+	stubBackend
+	multiCalls    atomic.Int32
+	resolvedCalls atomic.Int32
+	legacyTxCalls atomic.Int32
+	legacyCallCnt atomic.Int32
+
+	gotPinnedBlocks []uint64
+	gotWantTrace    bool
+	gotWantDiff     bool
+
+	multiOutput []byte
+	multiTrace  interface{}
+	multiDiff   interface{}
+
+	gotResolvedHash  common.Hash
+	gotResolvedBlock *types.Block
+	gotResolvedIdx   int
+}
+
+var (
+	_ jsonrpc.TraceCallMultiBackend  = (*multiTraceMockBackend)(nil)
+	_ jsonrpc.TraceResolvedTxBackend = (*multiTraceMockBackend)(nil)
+)
+
+func (b *multiTraceMockBackend) TraceCallContext(ctx context.Context, from, to *common.Address, data []byte, value int64, blockNumber *uint64, cfg *tracers.TraceConfig) (interface{}, error) {
+	b.legacyCallCnt.Add(1)
+	return b.stubBackend.TraceCallContext(ctx, from, to, data, value, blockNumber, cfg)
+}
+
+func (b *multiTraceMockBackend) TraceCallMultiContext(ctx context.Context, from, to *common.Address, data []byte, value int64, blockNumber *uint64, wantTrace, wantStateDiff bool, cfg *tracers.TraceConfig) ([]byte, interface{}, interface{}, error) {
+	b.multiCalls.Add(1)
+	b.gotWantTrace = wantTrace
+	b.gotWantDiff = wantStateDiff
+	if blockNumber != nil {
+		b.gotPinnedBlocks = append(b.gotPinnedBlocks, *blockNumber)
+	}
+	return b.multiOutput, b.multiTrace, b.multiDiff, nil
+}
+
+func (b *multiTraceMockBackend) TraceTransactionContext(ctx context.Context, hash common.Hash, cfg *tracers.TraceConfig) (interface{}, error) {
+	b.legacyTxCalls.Add(1)
+	return b.stubBackend.TraceTransactionContext(ctx, hash, cfg)
+}
+
+func (b *multiTraceMockBackend) TraceResolvedTransactionContext(ctx context.Context, hash common.Hash, block *types.Block, txIndex int, cfg *tracers.TraceConfig) (interface{}, error) {
+	b.resolvedCalls.Add(1)
+	b.gotResolvedHash = hash
+	b.gotResolvedBlock = block
+	b.gotResolvedIdx = txIndex
+	return b.traceResult, nil
+}
+
+func TestAPI23_TraceCallSinglePassOutputAndParityStateDiff(t *testing.T) {
+	slotCreated := "0x0000000000000000000000000000000000000000000000000000000000000001"
+	slotModified := "0x0000000000000000000000000000000000000000000000000000000000000002"
+	slotCleared := "0x0000000000000000000000000000000000000000000000000000000000000003"
+	valA := "0x00000000000000000000000000000000000000000000000000000000000000aa"
+	valB := "0x00000000000000000000000000000000000000000000000000000000000000bb"
+
+	prestateDiff := tracers.PrestateDiffResult{
+		Pre: map[string]*tracers.PrestateAccount{
+			"0x0000000000000000000000000000000000000001": { // modified balance + code + storage (set/mod/clear)
+				Balance: "0x100",
+				Code:    "0x6001",
+				Storage: map[string]string{
+					slotModified: valA,
+					slotCleared:  valA,
+				},
+			},
+			"0x0000000000000000000000000000000000000003": { // self-destructed
+				Balance: "0x50",
+				Code:    "0x6003",
+				Storage: map[string]string{slotCreated: valA},
+			},
+		},
+		Post: map[string]*tracers.PrestateAccount{
+			"0x0000000000000000000000000000000000000001": {
+				Balance: "0x200",
+				Code:    "0x6002",
+				Storage: map[string]string{
+					slotCreated:  valB,
+					slotModified: valB,
+				},
+			},
+			"0x0000000000000000000000000000000000000002": { // created
+				Balance: "0x77",
+				Code:    "0x60ff",
+				Storage: map[string]string{slotCreated: valA},
+			},
+		},
+	}
+
+	be := &multiTraceMockBackend{
+		stubBackend: stubBackend{blockNumber: 555, traceResult: prestateDiff},
+		multiOutput: []byte{0x00, 0x00, 0x00, 0x2a},
+		multiTrace: []tracers.FlatCallFrame{{
+			Action:       tracers.FlatCallAction{CallType: "call", Input: "0xabcd"},
+			Result:       &tracers.FlatCallResult{GasUsed: "0x52", Output: "0x0000002a"},
+			TraceAddress: []int{},
+			Type:         "call",
+		}},
+		multiDiff: prestateDiff,
+	}
+	srv := jsonrpc.NewServer(be, 0)
+	defer srv.Stop()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Combined ["trace", "stateDiff"] at "latest" executes TVM ONCE at pinned block 555.
+	raw, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":1,"method":"trace_call","params":[{"to":"`+freezeContractAddr20+`","data":"0xabcd"},["trace","stateDiff"],"latest"]}`)
+	if errObj != nil {
+		t.Fatalf("trace_call combined error: %+v", errObj)
+	}
+	if be.multiCalls.Load() != 1 || be.legacyCallCnt.Load() != 0 {
+		t.Fatalf("expected 1 single-pass TraceCallMultiContext call (0 legacy), got multi=%d legacy=%d", be.multiCalls.Load(), be.legacyCallCnt.Load())
+	}
+	if len(be.gotPinnedBlocks) != 1 || be.gotPinnedBlocks[0] != 555 {
+		t.Fatalf("expected pinned block 555, got %v", be.gotPinnedBlocks)
+	}
+
+	var combined map[string]any
+	if err := json.Unmarshal(raw, &combined); err != nil {
+		t.Fatalf("unmarshal combined: %v", err)
+	}
+	if combined["output"] != "0x0000002a" {
+		t.Fatalf("combined output = %v, want 0x0000002a", combined["output"])
+	}
+	sd, ok := combined["stateDiff"].(map[string]any)
+	if !ok {
+		t.Fatalf("stateDiff = %T %v, want Parity object", combined["stateDiff"], combined["stateDiff"])
+	}
+	// Verify modified account 0x...01
+	acc1 := sd["0x0000000000000000000000000000000000000001"].(map[string]any)
+	if acc1["nonce"] != "=" {
+		t.Fatalf("acc1 nonce = %v, want =", acc1["nonce"])
+	}
+	balStar := acc1["balance"].(map[string]any)["*"].(map[string]any)
+	if balStar["from"] != "0x100" || balStar["to"] != "0x200" {
+		t.Fatalf("acc1 balance diff = %v", acc1["balance"])
+	}
+	codeStar := acc1["code"].(map[string]any)["*"].(map[string]any)
+	if codeStar["from"] != "0x6001" || codeStar["to"] != "0x6002" {
+		t.Fatalf("acc1 code diff = %v", acc1["code"])
+	}
+	st1 := acc1["storage"].(map[string]any)
+	if st1[slotCreated].(map[string]any)["+"] != valB {
+		t.Fatalf("slotCreated = %v, want + %s", st1[slotCreated], valB)
+	}
+	if st1[slotModified].(map[string]any)["*"].(map[string]any)["from"] != valA || st1[slotModified].(map[string]any)["*"].(map[string]any)["to"] != valB {
+		t.Fatalf("slotModified = %v", st1[slotModified])
+	}
+	if st1[slotCleared].(map[string]any)["-"] != valA {
+		t.Fatalf("slotCleared = %v, want - %s", st1[slotCleared], valA)
+	}
+	// Verify created account 0x...02
+	acc2 := sd["0x0000000000000000000000000000000000000002"].(map[string]any)
+	if acc2["balance"].(map[string]any)["+"] != "0x77" || acc2["code"].(map[string]any)["+"] != "0x60ff" || acc2["nonce"].(map[string]any)["+"] != "0x0" {
+		t.Fatalf("acc2 created diff = %v", acc2)
+	}
+	// Verify deleted account 0x...03
+	acc3 := sd["0x0000000000000000000000000000000000000003"].(map[string]any)
+	if acc3["balance"].(map[string]any)["-"] != "0x50" || acc3["code"].(map[string]any)["-"] != "0x6003" || acc3["nonce"].(map[string]any)["-"] != "0x0" {
+		t.Fatalf("acc3 deleted diff = %v", acc3)
+	}
+
+	// 2. ["stateDiff"]-only call STILL captures actual non-empty output bytes.
+	rawSD, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":2,"method":"trace_call","params":[{"to":"`+freezeContractAddr20+`","data":"0xabcd"},["stateDiff"],"latest"]}`)
+	if errObj != nil {
+		t.Fatalf("trace_call stateDiff-only error: %+v", errObj)
+	}
+	var sdOnly map[string]any
+	if err := json.Unmarshal(rawSD, &sdOnly); err != nil {
+		t.Fatal(err)
+	}
+	if sdOnly["output"] != "0x0000002a" {
+		t.Fatalf("stateDiff-only output = %v, want 0x0000002a", sdOnly["output"])
+	}
+	if be.gotWantTrace || !be.gotWantDiff {
+		t.Fatalf("expected wantTrace=false wantStateDiff=true, got %v/%v", be.gotWantTrace, be.gotWantDiff)
+	}
+
+	// 3. debug_traceCall with prestateTracer remains untouched ({pre, post} schema).
+	rawDebug, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":3,"method":"debug_traceCall","params":[{"to":"`+freezeContractAddr20+`","data":"0xabcd"},"latest",{"tracer":"prestateTracer","tracerConfig":{"diffMode":true}}]}`)
+	if errObj != nil {
+		t.Fatalf("debug_traceCall error: %+v", errObj)
+	}
+	var debugObj map[string]any
+	if err := json.Unmarshal(rawDebug, &debugObj); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasPre := debugObj["pre"]; !hasPre {
+		t.Fatalf("debug_traceCall prestateTracer must keep {pre, post} schema, got %s", rawDebug)
+	}
+
+	// 4. Fallback backend (without TraceCallMultiBackend) pins "latest" once so both
+	// calls see the identical head height even if BlockNumber() advances mid-request,
+	// and still converts prestateDiff into Parity stateDiff schema.
+	var movingHead atomic.Uint64
+	movingHead.Store(900)
+	var seenFallbackBlocks []uint64
+	fb := &movingHeadFallbackBackend{
+		stubBackend: stubBackend{
+			traceResult: prestateDiff,
+		},
+		head:   &movingHead,
+		frames: be.multiTrace.([]tracers.FlatCallFrame),
+		diff:   prestateDiff,
+		onCall: func(bn *uint64) {
+			if bn != nil {
+				seenFallbackBlocks = append(seenFallbackBlocks, *bn)
+			}
+			movingHead.Add(1) // advance head between trace and stateDiff!
+		},
+	}
+	fbSrv := traceServer(t, fb)
+	rawFB, errObj := postRPC(t, fbSrv.URL, `{"jsonrpc":"2.0","id":4,"method":"trace_call","params":[{"to":"`+freezeContractAddr20+`","data":"0xabcd"},["trace","stateDiff"],"latest"]}`)
+	if errObj != nil {
+		t.Fatalf("fallback trace_call error: %+v", errObj)
+	}
+	if len(seenFallbackBlocks) != 2 || seenFallbackBlocks[0] != 900 || seenFallbackBlocks[1] != 900 {
+		t.Fatalf("fallback trace_call blocks = %v, want [900, 900] pinned", seenFallbackBlocks)
+	}
+	var fbRes map[string]any
+	if err := json.Unmarshal(rawFB, &fbRes); err != nil {
+		t.Fatal(err)
+	}
+	if fbSD, ok := fbRes["stateDiff"].(map[string]any); !ok || fbSD["0x0000000000000000000000000000000000000002"] == nil {
+		t.Fatalf("fallback trace_call stateDiff must use Parity schema, got %s", rawFB)
+	}
+}
+
+type movingHeadFallbackBackend struct {
+	stubBackend
+	head   *atomic.Uint64
+	frames []tracers.FlatCallFrame
+	diff   tracers.PrestateDiffResult
+	onCall func(bn *uint64)
+}
+
+func (b *movingHeadFallbackBackend) BlockNumber() uint64 { return b.head.Load() }
+
+func (b *movingHeadFallbackBackend) TraceCallContext(_ context.Context, _, _ *common.Address, _ []byte, _ int64, blockNumber *uint64, cfg *tracers.TraceConfig) (interface{}, error) {
+	if b.onCall != nil {
+		b.onCall(blockNumber)
+	}
+	if cfg != nil && cfg.Tracer != nil && *cfg.Tracer == "prestateTracer" {
+		return b.diff, nil
+	}
+	return b.frames, nil
+}
+
+func TestAPI42_TraceTransactionUsesResolvedBackendWithoutDuplicateLookup(t *testing.T) {
+	from := common.Address{0x41, 0x01}
+	contractAddr := common.Address{0x41, 0x03}
+	vmTx := makeTestTriggerTx(t, from, contractAddr)
+	blk := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 42, Timestamp: 1_700_000_000_000},
+		},
+		Transactions: []*corepb.Transaction{vmTx.Proto()},
+	})
+
+	frames := []tracers.FlatCallFrame{{
+		Action:       tracers.FlatCallAction{CallType: "call", Input: "0xdeadbeef"},
+		Result:       &tracers.FlatCallResult{GasUsed: "0x100", Output: "0x01"},
+		TraceAddress: []int{},
+		Type:         "call",
+	}}
+	be := &multiTraceMockBackend{
+		stubBackend: stubBackend{
+			blockNumber: 42,
+			block:       blk,
+			txBlock:     blk,
+			tx:          vmTx.Proto(),
+			txIndex:     0,
+			traceResult: frames,
+		},
+	}
+	ts := traceServer(t, be)
+	txHash := "0x" + vmTx.Hash().Hex()
+	rawRes, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":1,"method":"trace_transaction","params":["`+txHash+`"]}`)
+	if errObj != nil {
+		t.Fatalf("trace_transaction error: %+v", errObj)
+	}
+	if be.resolvedCalls.Load() != 1 || be.legacyTxCalls.Load() != 0 {
+		t.Fatalf("expected 1 TraceResolvedTransactionContext call and 0 legacy calls, got %d/%d",
+			be.resolvedCalls.Load(), be.legacyTxCalls.Load())
+	}
+	if be.gotResolvedHash != vmTx.Hash() || be.gotResolvedBlock != blk || be.gotResolvedIdx != 0 {
+		t.Fatalf("resolved metadata mismatch: hash=%x blk=%v idx=%d", be.gotResolvedHash, be.gotResolvedBlock, be.gotResolvedIdx)
+	}
+	var out []tracers.FlatCallFrame
+	if err := json.Unmarshal(rawRes, &out); err != nil || len(out) != 1 || *out[0].BlockNumber != 42 {
+		t.Fatalf("unexpected trace_transaction output: %s (err=%v)", rawRes, err)
+	}
+}
+
+// ── API-32 & API-33: Block & Tx fields (size, gasUsed, gasLimit, roots, 20B miner, r/s/v) ──
+
+func TestAPI32_API33_BlockAndTransactionJavaParity(t *testing.T) {
+	owner := common.Address{0x41, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0x01}
+	recipient := common.Address{0x41, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06}
+	contract := common.Address{0x41, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd}
+
+	makeSig := func(rSeed, sSeed, v byte) []byte {
+		sig := make([]byte, 65)
+		for i := 0; i < 32; i++ {
+			sig[i] = rSeed
+			sig[32+i] = sSeed
+		}
+		sig[64] = v
+		return sig
+	}
+
+	transferParam, _ := anypb.New(&contractpb.TransferContract{
+		OwnerAddress: owner[:],
+		ToAddress:    recipient[:],
+		Amount:       500_000,
+	})
+	triggerParam, _ := anypb.New(&contractpb.TriggerSmartContract{
+		OwnerAddress:    owner[:],
+		ContractAddress: contract[:],
+		CallValue:       123,
+		Data:            []byte{0x12, 0x34, 0x56, 0x78},
+	})
+	createParam, _ := anypb.New(&contractpb.CreateSmartContract{
+		OwnerAddress: owner[:],
+		NewContract: &contractpb.SmartContract{
+			Bytecode:  []byte{0x60, 0x80, 0x60, 0x40},
+			CallValue: 45,
+		},
+	})
+
+	txTransfer := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			FeeLimit: 0,
+			Contract: []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_TransferContract, Parameter: transferParam}},
+		},
+		Signature: [][]byte{makeSig(0x11, 0x22, 1)}, // v=1 -> 28 = 0x1c
+	}
+	txTrigger := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			FeeLimit: 100_000_000,
+			Contract: []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_TriggerSmartContract, Parameter: triggerParam}},
+		},
+		Signature: [][]byte{makeSig(0x33, 0x44, 27)}, // v=27 -> 0x1b
+	}
+	txCreate := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			FeeLimit: 200_000_000,
+			Contract: []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_CreateSmartContract, Parameter: createParam}},
+		},
+		// Unsigned / empty signature -> v=0x00, r=0x00..00, s=0x00..00
+	}
+
+	txTrieRoot := common.BytesToHash(common.FromHex("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+	blockPB := &corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:           77,
+				Timestamp:        1_700_000_000_000,
+				ParentHash:       common.FromHex("0x000000000000004c000000000000000000000000000000000000000000001234"),
+				TxTrieRoot:       txTrieRoot[:],
+				AccountStateRoot: common.FromHex("0x2222222222222222222222222222222222222222222222222222222222222222"),
+				WitnessAddress:   owner[:],
+			},
+		},
+		Transactions: []*corepb.Transaction{txTransfer, txTrigger, txCreate},
+	}
+	blk := types.NewBlockFromPB(blockPB)
+	infos := []*corepb.TransactionInfo{
+		{BlockNumber: 77, Receipt: &corepb.ResourceReceipt{EnergyUsageTotal: 0}},
+		{BlockNumber: 77, Receipt: &corepb.ResourceReceipt{EnergyUsageTotal: 40_000}},
+		{BlockNumber: 77, Receipt: &corepb.ResourceReceipt{EnergyUsageTotal: 90_000}},
+	}
+	wantSize := fmt.Sprintf("0x%x", proto.Size(blockPB))
+
+	be := &stubBackend{
+		blockNumber: 77,
+		block:       blk,
+		txBlock:     blk,
+		tx:          txTrigger,
+		txIndex:     1,
+		txInfo:      infos[1],
+		txInfos:     infos,
+		gasPrice:    420,
+	}
+	srv := jsonrpc.NewServer(be, 0)
+	defer srv.Stop()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Check both fullTx=false and fullTx=true block fields.
+	for _, fullTx := range []bool{false, true} {
+		raw, errObj := postRPC(t, ts.URL, fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x4d",%v]}`, fullTx))
+		if errObj != nil {
+			t.Fatalf("eth_getBlockByNumber(fullTx=%v): %+v", fullTx, errObj)
+		}
+		var bObj map[string]any
+		if err := json.Unmarshal(raw, &bObj); err != nil {
+			t.Fatal(err)
+		}
+		if bObj["size"] != wantSize {
+			t.Fatalf("size = %v, want %s", bObj["size"], wantSize)
+		}
+		if bObj["gasUsed"] != fmt.Sprintf("0x%x", 40_000+90_000) {
+			t.Fatalf("gasUsed = %v, want 0x%x", bObj["gasUsed"], 40_000+90_000)
+		}
+		if bObj["gasLimit"] != fmt.Sprintf("0x%x", 300_000_000) {
+			t.Fatalf("gasLimit = %v, want 0x%x", bObj["gasLimit"], 300_000_000)
+		}
+		if bObj["transactionsRoot"] != "0x"+txTrieRoot.Hex() {
+			t.Fatalf("transactionsRoot = %v", bObj["transactionsRoot"])
+		}
+		if bObj["receiptsRoot"] != "0x"+strings.Repeat("00", 32) {
+			t.Fatalf("receiptsRoot = %v", bObj["receiptsRoot"])
+		}
+		wantMiner := "0x" + hex.EncodeToString(owner[1:])
+		if bObj["miner"] != wantMiner {
+			t.Fatalf("miner = %v, want 20-byte %s", bObj["miner"], wantMiner)
+		}
+
+		if fullTx {
+			txList := bObj["transactions"].([]any)
+			if len(txList) != 3 {
+				t.Fatalf("len(transactions) = %d, want 3", len(txList))
+			}
+			// Tx 0: TransferContract
+			t0 := txList[0].(map[string]any)
+			if t0["gas"] != "0x0" || t0["gasPrice"] != "0x1a4" || t0["v"] != "0x1c" ||
+				t0["r"] != "0x"+strings.Repeat("11", 32) || t0["s"] != "0x"+strings.Repeat("22", 32) {
+				t.Fatalf("transfer tx mismatch: %+v", t0)
+			}
+			// Tx 1: TriggerSmartContract
+			t1 := txList[1].(map[string]any)
+			if t1["gas"] != "0x9c40" || t1["gasPrice"] != "0x1a4" || t1["v"] != "0x1b" ||
+				t1["r"] != "0x"+strings.Repeat("33", 32) || t1["s"] != "0x"+strings.Repeat("44", 32) {
+				t.Fatalf("trigger tx mismatch: %+v", t1)
+			}
+			// Tx 2: CreateSmartContract (to == nil, unsigned v=0x00)
+			t2 := txList[2].(map[string]any)
+			if t2["to"] != nil || t2["gas"] != "0x15f90" || t2["gasPrice"] != "0x1a4" || t2["v"] != "0x00" ||
+				t2["r"] != "0x"+strings.Repeat("00", 32) || t2["s"] != "0x"+strings.Repeat("00", 32) || t2["input"] != "0x60806040" {
+				t.Fatalf("create tx mismatch: %+v", t2)
+			}
+		}
+	}
+
+	// Verify eth_getTransactionByHash matches TriggerSmartContract fields.
+	tx1Hash := "0x" + blk.Transactions()[1].Hash().Hex()
+	rawTx, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":2,"method":"eth_getTransactionByHash","params":["`+tx1Hash+`"]}`)
+	if errObj != nil {
+		t.Fatalf("eth_getTransactionByHash: %+v", errObj)
+	}
+	var txObj map[string]any
+	if err := json.Unmarshal(rawTx, &txObj); err != nil {
+		t.Fatal(err)
+	}
+	if txObj["gas"] != "0x9c40" || txObj["gasPrice"] != "0x1a4" || txObj["v"] != "0x1b" ||
+		txObj["r"] != "0x"+strings.Repeat("33", 32) || txObj["s"] != "0x"+strings.Repeat("44", 32) {
+		t.Fatalf("eth_getTransactionByHash mismatch: %+v", txObj)
+	}
+
+	// Verify empty genesis block (number 0) reports zero miner, zero gasUsed/gasLimit, non-zero proto size.
+	genesisPB := &corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         0,
+				Timestamp:      1_529_891_469_000,
+				WitnessAddress: owner[:],
+			},
+		},
+	}
+	genesisBlk := types.NewBlockFromPB(genesisPB)
+	genSrv := jsonrpc.NewServer(&stubBackend{blockNumber: 0, block: genesisBlk}, 0)
+	defer genSrv.Stop()
+	genTS := httptest.NewServer(genSrv.Handler())
+	defer genTS.Close()
+	rawGen, errObj := postRPC(t, genTS.URL, `{"jsonrpc":"2.0","id":3,"method":"eth_getBlockByNumber","params":["0x0",false]}`)
+	if errObj != nil {
+		t.Fatalf("eth_getBlockByNumber(0x0): %+v", errObj)
+	}
+	var genObj map[string]any
+	if err := json.Unmarshal(rawGen, &genObj); err != nil {
+		t.Fatal(err)
+	}
+	if genObj["miner"] != "0x"+strings.Repeat("00", 20) || genObj["gasUsed"] != "0x0" || genObj["gasLimit"] != "0x0" ||
+		genObj["size"] != fmt.Sprintf("0x%x", proto.Size(genesisPB)) {
+		t.Fatalf("genesis block mismatch: %+v", genObj)
+	}
+}
+
+// ── Benchmarks for API-23 (single-pass vs two-pass trace_call) & API-42 ─────
+
+type benchWorkMultiBackend struct {
+	stubBackend
+	workBytes []byte
+	frames    []tracers.FlatCallFrame
+	diff      tracers.PrestateDiffResult
+}
+
+func (b *benchWorkMultiBackend) simulateTVMWork() {
+	// Deterministic CPU work proportional to one TVM execution pass so single-pass
+	// vs two-pass speedup is directly measurable without external state DB.
+	var acc byte
+	for i := 0; i < 4096; i++ {
+		acc ^= b.workBytes[i%len(b.workBytes)] + byte(i)
+	}
+	b.workBytes[0] = acc
+}
+
+func (b *benchWorkMultiBackend) TraceCallContext(_ context.Context, _, _ *common.Address, _ []byte, _ int64, _ *uint64, cfg *tracers.TraceConfig) (interface{}, error) {
+	b.simulateTVMWork()
+	if cfg != nil && cfg.Tracer != nil && *cfg.Tracer == "prestateTracer" {
+		return b.diff, nil
+	}
+	return b.frames, nil
+}
+
+func (b *benchWorkMultiBackend) TraceCallMultiContext(_ context.Context, _, _ *common.Address, _ []byte, _ int64, _ *uint64, _, _ bool, _ *tracers.TraceConfig) ([]byte, interface{}, interface{}, error) {
+	b.simulateTVMWork()
+	return []byte{0x00, 0x01}, b.frames, b.diff, nil
+}
+
+func BenchmarkTraceCallCombined(b *testing.B) {
+	base := &benchWorkMultiBackend{
+		stubBackend: stubBackend{blockNumber: 100},
+		workBytes:   []byte("tvm-simulation-workload-bytes-0123456789"),
+		frames: []tracers.FlatCallFrame{{
+			Action:       tracers.FlatCallAction{CallType: "call", Input: "0xabcd"},
+			Result:       &tracers.FlatCallResult{GasUsed: "0x52", Output: "0x0001"},
+			TraceAddress: []int{},
+			Type:         "call",
+		}},
+		diff: tracers.PrestateDiffResult{
+			Pre:  map[string]*tracers.PrestateAccount{"0x0000000000000000000000000000000000000001": {Balance: "0x10"}},
+			Post: map[string]*tracers.PrestateAccount{"0x0000000000000000000000000000000000000001": {Balance: "0x20"}},
+		},
+	}
+	args := jsonrpc.CallArgsForTest(freezeContractAddr20, "0xabcd")
+	latest := "latest"
+	typesBoth := []string{"trace", "stateDiff"}
+
+	b.Run("two_pass_fallback", func(b *testing.B) {
+		// Wrap without TraceCallMultiBackend using a minimal struct embedding jsonrpc.Backend.
+		type fallbackOnly struct{ jsonrpc.Backend }
+		api := jsonrpc.NewTraceAPI(fallbackOnly{Backend: base})
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := api.Call(context.Background(), args, typesBoth, &latest); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("single_pass_multi", func(b *testing.B) {
+		api := jsonrpc.NewTraceAPI(base)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := api.Call(context.Background(), args, typesBoth, &latest); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func TestAPI17_HTTPEndToEndInvalidFiltersReturn32602(t *testing.T) {
+	srv := jsonrpc.NewServer(&stubBackend{blockNumber: 100}, 0)
+	defer srv.Stop()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Test both eth_getLogs and eth_newFilter return -32602 on invalid topic shapes.
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"topics":[null,null,null,null,null]}]}`,
+		`{"jsonrpc":"2.0","id":2,"method":"eth_getLogs","params":[{"topics":"not-an-array"}]}`,
+		`{"jsonrpc":"2.0","id":3,"method":"eth_getLogs","params":[{"topics":[42]}]}`,
+		`{"jsonrpc":"2.0","id":4,"method":"eth_getLogs","params":[{"topics":["0x1234"]}]}`,
+		`{"jsonrpc":"2.0","id":5,"method":"eth_getLogs","params":[{"blockHash":"0x1234"}]}`,
+		`{"jsonrpc":"2.0","id":6,"method":"eth_newFilter","params":[{"topics":[{}]}]}`,
+	} {
+		_, errObj := postRPC(t, ts.URL, body)
+		if errObj == nil || errObj.Code != -32602 {
+			t.Fatalf("body=%s: expected -32602, got %+v", body, errObj)
+		}
+	}
+
+	// Verify WS eth_subscribe("logs", ...) also rejects malformed topics with -32602.
+	conn := dialWS(t, ts)
+	if err := conn.WriteMessage(websocket.TextMessage, rpcMsg("eth_subscribe", []any{"logs", map[string]any{"topics": []any{"0x1234"}}})); err != nil {
+		t.Fatal(err)
+	}
+	resp := readWSMsg(t, conn)
+	errMap, ok := resp["error"].(map[string]any)
+	if !ok || errMap["code"] != float64(-32602) {
+		t.Fatalf("WS invalid topic expected -32602, got %v", resp)
+	}
+}
+
+// Verify HTTP handler compatibility with standard net/http requests on Server.
+func TestServerJSONRPCBasicSmoke(t *testing.T) {
+	srv := jsonrpc.NewServer(&stubBackend{blockNumber: 12}, 0)
+	defer srv.Stop()
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"0xc"`) {
+		t.Fatalf("unexpected status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+var _ = rpc.NewServer

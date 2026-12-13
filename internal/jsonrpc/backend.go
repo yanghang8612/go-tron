@@ -54,6 +54,42 @@ type LogsContextBackend interface {
 	GetLogsContext(ctx context.Context, filter LogFilter) ([]*RPCLog, error)
 }
 
+// CallContextBackend is optionally implemented by Backend so latest-state
+// eth_call and eth_estimateGas honor request cancellation.
+type CallContextBackend interface {
+	CallContext(ctx context.Context, from, to *common.Address, data []byte, value int64) ([]byte, error)
+	EstimateGasContext(ctx context.Context, from, to *common.Address, data []byte, value int64) (uint64, error)
+}
+
+// TraceCallMultiBackend is optionally implemented by Backend to execute
+// flatCallTracer and/or prestateTracer in a single TVM call while capturing
+// raw return bytes for trace_call.
+type TraceCallMultiBackend interface {
+	TraceCallMultiContext(ctx context.Context, from, to *common.Address, data []byte, value int64, blockNumber *uint64, wantTrace, wantStateDiff bool, cfg *tracers.TraceConfig) (output []byte, traceRes interface{}, prestateDiff interface{}, err error)
+}
+
+// TraceResolvedTxBackend is optionally implemented by Backend to trace a
+// transaction whose containing block and index have already been resolved and
+// validated, avoiding duplicate lookup and block decoding in trace_transaction.
+type TraceResolvedTxBackend interface {
+	TraceResolvedTransactionContext(ctx context.Context, hash common.Hash, block *types.Block, txIndex int, cfg *tracers.TraceConfig) (interface{}, error)
+}
+
+func asCallContextBackend(backend Backend) CallContextBackend {
+	cb, _ := backend.(CallContextBackend)
+	return cb
+}
+
+func asTraceCallMultiBackend(backend Backend) TraceCallMultiBackend {
+	tb, _ := backend.(TraceCallMultiBackend)
+	return tb
+}
+
+func asTraceResolvedTxBackend(backend Backend) TraceResolvedTxBackend {
+	tb, _ := backend.(TraceResolvedTxBackend)
+	return tb
+}
+
 // BatchContextBackend is optionally implemented by Backend to attach shared
 // request-scoped read resources (such as a single MVCC archive snapshot) across
 // all calls in a JSON-RPC batch and release them when the batch finishes.
@@ -61,18 +97,19 @@ type BatchContextBackend interface {
 	BeginBatchContext(ctx context.Context) (context.Context, func())
 }
 
-// RPCLog is an Ethereum-format event log entry.
+// RPCLog is an Ethereum-format event log entry (fields ordered alphabetically
+// to match java-tron's @JsonPropertyOrder(alphabetic = true)).
 type RPCLog struct {
 	Address          string   `json:"address"`
-	Topics           []string `json:"topics"`
-	Data             string   `json:"data"`
+	BlockHash        string   `json:"blockHash"`
 	BlockNumber      string   `json:"blockNumber"`
 	BlockTimestamp   string   `json:"blockTimestamp"`
-	TransactionHash  string   `json:"transactionHash"`
-	TransactionIndex string   `json:"transactionIndex"`
-	BlockHash        string   `json:"blockHash"`
+	Data             string   `json:"data"`
 	LogIndex         string   `json:"logIndex"`
 	Removed          bool     `json:"removed"`
+	Topics           []string `json:"topics"`
+	TransactionHash  string   `json:"transactionHash"`
+	TransactionIndex string   `json:"transactionIndex"`
 }
 
 // BlockTraceResult is one entry in debug_traceBlockByNumber/Hash output.

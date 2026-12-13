@@ -1,20 +1,31 @@
 package jsonrpc
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"sync"
 	"time"
 
+	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
 
 const (
-	filterIdleTimeout = 5 * time.Minute
-	filterGCInterval  = 30 * time.Second
+	filterIdleTimeout               = 5 * time.Minute
+	filterGCInterval                = 30 * time.Second
+	defaultMaxFilters               = 1000
+	defaultMaxPendingItemsPerFilter = 10000
 )
+
+type limitExceededRPCError struct {
+	message string
+}
+
+func (e *limitExceededRPCError) Error() string  { return e.message }
+func (e *limitExceededRPCError) ErrorCode() int { return codeRateLimited }
 
 type filterKind int
 
@@ -26,6 +37,7 @@ const (
 type filter struct {
 	kind          filterKind
 	logFilter     *LogFilter // non-nil for filterKindLog
+	compiled      *compiledLogFilter
 	lastPoll      time.Time
 	pendingLogs   []*RPCLog
 	pendingHashes []string
@@ -34,15 +46,19 @@ type filter struct {
 // FilterManager tracks active eth_newFilter / eth_newBlockFilter subscriptions.
 // It subscribes to new blocks from the backend and fans out to registered filters.
 type FilterManager struct {
-	mu        sync.Mutex
-	filters   map[string]*filter
-	backend   Backend
-	subMgr    *SubscriptionManager // optional; notified after poll filters on each block
-	logLimits LogQueryLimits
-	blockCh   chan *types.Block
-	eventCh   chan []FilterBlockEvent
-	quit      chan struct{}
-	wg        sync.WaitGroup
+	mu              sync.Mutex
+	filters         map[string]*filter
+	backend         Backend
+	subMgr          *SubscriptionManager // optional; notified after poll filters on each block
+	logLimits       LogQueryLimits
+	maxFilters      int
+	maxPendingItems int
+	blockCh         chan *types.Block
+	eventCh         chan []FilterBlockEvent
+	quit            chan struct{}
+	wg              sync.WaitGroup
+	started         bool
+	stopOnce        sync.Once
 }
 
 // NewFilterManager creates a FilterManager backed by the given backend.
@@ -53,16 +69,39 @@ func NewFilterManager(backend Backend) *FilterManager {
 // NewFilterManagerWithLimits creates a FilterManager with explicit log query limits.
 func NewFilterManagerWithLimits(backend Backend, limits LogQueryLimits) *FilterManager {
 	return &FilterManager{
-		filters:   make(map[string]*filter),
-		backend:   backend,
-		logLimits: limits.normalized(),
-		blockCh:   make(chan *types.Block, 64),
-		quit:      make(chan struct{}),
+		filters:         make(map[string]*filter),
+		backend:         backend,
+		logLimits:       limits.normalized(),
+		maxFilters:      defaultMaxFilters,
+		maxPendingItems: defaultMaxPendingItemsPerFilter,
+		blockCh:         make(chan *types.Block, 64),
+		quit:            make(chan struct{}),
 	}
+}
+
+// SetLimits configures maximum active filters and maximum buffered pending items
+// per filter. Non-positive values keep the existing setting.
+func (fm *FilterManager) SetLimits(maxFilters, maxPendingItems int) {
+	fm.mu.Lock()
+	if maxFilters > 0 {
+		fm.maxFilters = maxFilters
+	}
+	if maxPendingItems > 0 {
+		fm.maxPendingItems = maxPendingItems
+	}
+	fm.mu.Unlock()
 }
 
 // Start subscribes to new blocks and begins the GC loop.
 func (fm *FilterManager) Start() {
+	fm.mu.Lock()
+	if fm.started {
+		fm.mu.Unlock()
+		return
+	}
+	fm.started = true
+	fm.mu.Unlock()
+
 	if backend, ok := fm.backend.(FilterEventBackend); ok {
 		fm.eventCh = make(chan []FilterBlockEvent, 64)
 		backend.SubscribeFilterEvents(fm.eventCh, func() bool {
@@ -77,14 +116,26 @@ func (fm *FilterManager) Start() {
 }
 
 // Stop unsubscribes and waits for the background goroutine to finish.
+// It is idempotent and safe to call even if Start was never invoked.
 func (fm *FilterManager) Stop() {
-	close(fm.quit)
-	fm.wg.Wait()
-	if backend, ok := fm.backend.(FilterEventBackend); ok {
-		backend.UnsubscribeFilterEvents(fm.eventCh)
-	} else {
-		fm.backend.UnsubscribeBlocks(fm.blockCh)
+	if fm == nil {
+		return
 	}
+	fm.stopOnce.Do(func() {
+		fm.mu.Lock()
+		started := fm.started
+		fm.mu.Unlock()
+		if !started {
+			return
+		}
+		close(fm.quit)
+		fm.wg.Wait()
+		if backend, ok := fm.backend.(FilterEventBackend); ok {
+			backend.UnsubscribeFilterEvents(fm.eventCh)
+		} else {
+			fm.backend.UnsubscribeBlocks(fm.blockCh)
+		}
+	})
 }
 
 func (fm *FilterManager) run() {
@@ -156,20 +207,31 @@ func AppendFilterBlockLogs(logs []*RPCLog, block *types.Block, index int, info *
 
 func (fm *FilterManager) publish(event FilterBlockEvent) {
 	var hashHex string
-	if !event.Removed {
-		blockHash := event.Block.Hash()
-		hashHex = "0x" + hex.EncodeToString(blockHash[:])
+	if !event.Removed && event.Block != nil {
+		hashHex = hexHash(event.Block.Hash())
 	}
 	fm.mu.Lock()
+	maxPending := fm.maxPendingItems
 	for _, f := range fm.filters {
 		switch f.kind {
 		case filterKindBlock:
-			if !event.Removed {
-				f.pendingHashes = append(f.pendingHashes, hashHex)
+			if !event.Removed && event.Block != nil {
+				if maxPending <= 0 || len(f.pendingHashes) < maxPending {
+					f.pendingHashes = append(f.pendingHashes, hashHex)
+				}
 			}
 		case filterKindLog:
+			if len(event.Logs) == 0 {
+				continue
+			}
+			if !f.compiled.matchesBlock(event.Block) {
+				continue
+			}
 			for _, log := range event.Logs {
-				if matchesLogFilter(log, f.logFilter) {
+				if maxPending > 0 && len(f.pendingLogs) >= maxPending {
+					break
+				}
+				if f.compiled.matchesLog(log) {
 					f.pendingLogs = append(f.pendingLogs, log)
 				}
 			}
@@ -209,15 +271,19 @@ func (fm *FilterManager) eventDemand() (block, logs bool) {
 	return block, logs
 }
 
-func (fm *FilterManager) gc() {
-	now := time.Now()
-	fm.mu.Lock()
-	defer fm.mu.Unlock()
+func (fm *FilterManager) evictExpiredLocked(now time.Time) {
 	for id, f := range fm.filters {
 		if now.Sub(f.lastPoll) > filterIdleTimeout {
 			delete(fm.filters, id)
 		}
 	}
+}
+
+func (fm *FilterManager) gc() {
+	now := time.Now()
+	fm.mu.Lock()
+	fm.evictExpiredLocked(now)
+	fm.mu.Unlock()
 }
 
 func generateFilterID() (string, error) {
@@ -234,11 +300,21 @@ func (fm *FilterManager) NewLogFilter(lf LogFilter) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	compiled := compileLogFilter(&lf)
+	now := time.Now()
 	fm.mu.Lock()
+	if fm.maxFilters > 0 && len(fm.filters) >= fm.maxFilters {
+		fm.evictExpiredLocked(now)
+		if len(fm.filters) >= fm.maxFilters {
+			fm.mu.Unlock()
+			return "", &limitExceededRPCError{message: fmt.Sprintf("filter limit reached: max %d active filters", fm.maxFilters)}
+		}
+	}
 	fm.filters[id] = &filter{
 		kind:      filterKindLog,
 		logFilter: &lf,
-		lastPoll:  time.Now(),
+		compiled:  compiled,
+		lastPoll:  now,
 	}
 	fm.mu.Unlock()
 	return id, nil
@@ -250,10 +326,18 @@ func (fm *FilterManager) NewBlockFilter() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	now := time.Now()
 	fm.mu.Lock()
+	if fm.maxFilters > 0 && len(fm.filters) >= fm.maxFilters {
+		fm.evictExpiredLocked(now)
+		if len(fm.filters) >= fm.maxFilters {
+			fm.mu.Unlock()
+			return "", &limitExceededRPCError{message: fmt.Sprintf("filter limit reached: max %d active filters", fm.maxFilters)}
+		}
+	}
 	fm.filters[id] = &filter{
 		kind:     filterKindBlock,
-		lastPoll: time.Now(),
+		lastPoll: now,
 	}
 	fm.mu.Unlock()
 	return id, nil
@@ -300,6 +384,12 @@ func (fm *FilterManager) GetFilterChanges(id string) (interface{}, bool) {
 
 // GetFilterLogs returns all current logs matching a log filter (ignores accumulated).
 func (fm *FilterManager) GetFilterLogs(id string) ([]*RPCLog, error) {
+	return fm.GetFilterLogsContext(context.Background(), id, 0)
+}
+
+// GetFilterLogsContext returns all current logs matching a log filter while
+// honoring request cancellation and early response-size cutoff.
+func (fm *FilterManager) GetFilterLogsContext(ctx context.Context, id string, maxResponseBytes int) ([]*RPCLog, error) {
 	fm.mu.Lock()
 	f, ok := fm.filters[id]
 	if !ok || f.kind != filterKindLog {
@@ -313,7 +403,21 @@ func (fm *FilterManager) GetFilterLogs(id string) ([]*RPCLog, error) {
 	if err := validateLogBlockRangeWithLimit(lf, fm.backend.BlockNumber(), fm.logLimits.normalized().MaxBlockRange); err != nil {
 		return nil, err
 	}
-	logs, err := fm.backend.GetLogs(lf)
+	if maxResponseBytes > 0 {
+		lf.MaxResponseBytes = maxResponseBytes
+	}
+	var (
+		logs []*RPCLog
+		err  error
+	)
+	if lcb, ok := fm.backend.(LogsContextBackend); ok {
+		logs, err = lcb.GetLogsContext(ctx, lf)
+	} else {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		logs, err = fm.backend.GetLogs(lf)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -321,6 +425,166 @@ func (fm *FilterManager) GetFilterLogs(id string) ([]*RPCLog, error) {
 		return []*RPCLog{}, nil
 	}
 	return logs, nil
+}
+
+// compiledLogFilter holds pre-formatted address and topic matchers plus block
+// bounds so live log delivery performs zero heap allocations per check.
+type compiledLogFilter struct {
+	hasFromBlock bool
+	fromBlock    uint64
+	hasToBlock   bool
+	toBlock      uint64
+	hasBlockHash bool
+	blockHash    common.Hash
+
+	addrSlice []string
+	addrSet   map[string]struct{}
+
+	topics    [][]string
+	topicSets []map[string]struct{}
+}
+
+func compileLogFilter(lf *LogFilter) *compiledLogFilter {
+	if lf == nil {
+		return nil
+	}
+	cf := &compiledLogFilter{}
+	if lf.BlockHash != nil {
+		cf.hasBlockHash = true
+		cf.blockHash = *lf.BlockHash
+	} else {
+		if lf.FromBlock != nil {
+			cf.hasFromBlock = true
+			cf.fromBlock = *lf.FromBlock
+		}
+		if lf.ToBlock != nil {
+			cf.hasToBlock = true
+			cf.toBlock = *lf.ToBlock
+		}
+	}
+	if len(lf.Addresses) > 4 {
+		cf.addrSet = make(map[string]struct{}, len(lf.Addresses))
+		for _, addr := range lf.Addresses {
+			cf.addrSet[hex20(addr[:])] = struct{}{}
+		}
+	} else if len(lf.Addresses) > 0 {
+		cf.addrSlice = make([]string, len(lf.Addresses))
+		for i, addr := range lf.Addresses {
+			cf.addrSlice[i] = hex20(addr[:])
+		}
+	}
+	if len(lf.Topics) > 0 {
+		cf.topics = make([][]string, len(lf.Topics))
+		for i, req := range lf.Topics {
+			if len(req) == 0 {
+				continue
+			}
+			if len(req) > 8 {
+				if cf.topicSets == nil {
+					cf.topicSets = make([]map[string]struct{}, len(lf.Topics))
+				}
+				set := make(map[string]struct{}, len(req))
+				for _, h := range req {
+					set[hexHash(h)] = struct{}{}
+				}
+				cf.topicSets[i] = set
+				// Non-empty sentinel slice not needed because topicSets[i] != nil.
+				continue
+			}
+			slot := make([]string, len(req))
+			for j, h := range req {
+				slot[j] = hexHash(h)
+			}
+			cf.topics[i] = slot
+		}
+	}
+	return cf
+}
+
+func (cf *compiledLogFilter) matchesBlock(block *types.Block) bool {
+	if cf == nil || block == nil {
+		return true
+	}
+	if cf.hasBlockHash {
+		return block.Hash() == cf.blockHash
+	}
+	num := block.Number()
+	if cf.hasFromBlock && num < cf.fromBlock {
+		return false
+	}
+	if cf.hasToBlock && num > cf.toBlock {
+		return false
+	}
+	return true
+}
+
+func (cf *compiledLogFilter) matchesLog(log *RPCLog) bool {
+	if cf == nil {
+		return true
+	}
+	if cf.addrSet != nil {
+		if _, ok := cf.addrSet[log.Address]; !ok {
+			return false
+		}
+	} else if len(cf.addrSlice) > 0 {
+		found := false
+		for _, a := range cf.addrSlice {
+			if a == log.Address {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	for i := range cf.topics {
+		var set map[string]struct{}
+		if cf.topicSets != nil {
+			set = cf.topicSets[i]
+		}
+		req := cf.topics[i]
+		if len(req) == 0 && len(set) == 0 {
+			continue
+		}
+		if i >= len(log.Topics) {
+			return false
+		}
+		if set != nil {
+			if _, ok := set[log.Topics[i]]; !ok {
+				return false
+			}
+			continue
+		}
+		matched := false
+		for _, h := range req {
+			if h == log.Topics[i] {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesLogFilterBlock(block *types.Block, lf *LogFilter) bool {
+	if lf == nil || block == nil {
+		return true
+	}
+	if lf.BlockHash != nil {
+		return block.Hash() == *lf.BlockHash
+	}
+	num := block.Number()
+	if lf.FromBlock != nil && num < *lf.FromBlock {
+		return false
+	}
+	if lf.ToBlock != nil && num > *lf.ToBlock {
+		return false
+	}
+	return true
 }
 
 // matchesLogFilter checks whether a single RPCLog matches a LogFilter.
@@ -349,7 +613,7 @@ func matchesLogFilter(log *RPCLog, lf *LogFilter) bool {
 		}
 		matched := false
 		for _, h := range required {
-			if hexBytes(h[:]) == log.Topics[i] {
+			if hexHash(h) == log.Topics[i] {
 				matched = true
 				break
 			}

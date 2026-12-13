@@ -29,16 +29,20 @@ var wsUpgrader = websocket.Upgrader{
 // wsSub is a single active eth_subscribe subscription for one WebSocket connection.
 type wsSub struct {
 	id        string
-	kind      string     // "newHeads" or "logs"
-	logFilter *LogFilter // non-nil for "logs"
+	kind      string             // "newHeads" or "logs"
+	logFilter *LogFilter         // non-nil for "logs"
+	compiled  *compiledLogFilter // precompiled matcher for "logs"
 	outCh     chan<- []byte
 }
 
-// SubscriptionManager tracks active WebSocket subscriptions.
+// SubscriptionManager tracks active WebSocket subscriptions and connections.
 type SubscriptionManager struct {
-	mu             sync.Mutex
+	mu             sync.RWMutex
 	subs           map[string]*wsSub
+	conns          map[*websocket.Conn]struct{}
+	closed         bool
 	activeConns    int
+	connWG         sync.WaitGroup
 	logLimits      LogQueryLimits
 	rateLimiter    *ratelimit.Manager
 	maxReadBytes   int64
@@ -75,6 +79,7 @@ func newSubscriptionManagerWithOptions(limits LogQueryLimits, rl *ratelimit.Mana
 	}
 	return &SubscriptionManager{
 		subs:           make(map[string]*wsSub),
+		conns:          make(map[*websocket.Conn]struct{}),
 		logLimits:      limits.normalized(),
 		rateLimiter:    rl,
 		maxReadBytes:   maxReadBytes,
@@ -86,9 +91,44 @@ func newSubscriptionManagerWithOptions(limits LogQueryLimits, rl *ratelimit.Mana
 	}
 }
 
-func (sm *SubscriptionManager) eventDemand() (block, logs bool) {
+// Close closes all active WebSocket connections and waits (bounded by ctx) for
+// their reader and writer goroutines to exit. It is safe to call multiple times.
+func (sm *SubscriptionManager) Close(ctx context.Context) error {
+	if sm == nil {
+		return nil
+	}
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	sm.closed = true
+	active := make([]*websocket.Conn, 0, len(sm.conns))
+	for conn := range sm.conns {
+		active = append(active, conn)
+	}
+	sm.mu.Unlock()
+
+	for _, conn := range active {
+		_ = conn.Close()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		sm.connWG.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (sm *SubscriptionManager) eventDemand() (block, logs bool) {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
 	for _, sub := range sm.subs {
 		switch sub.kind {
 		case "newHeads":
@@ -103,44 +143,81 @@ func (sm *SubscriptionManager) eventDemand() (block, logs bool) {
 	return block, logs
 }
 
-// notify is called by FilterManager.fanOut (after releasing fm.mu) for each new block.
-// It copies the relevant sub set under sm.mu, then sends to per-connection channels
-// without holding any lock.
+// notify is called by FilterManager.publish (after releasing fm.mu) for each new block.
+// It snapshots matching subscribers under a brief read lock, releases sm.mu,
+// then computes blockToRPC and marshals each shared block/log payload at most once.
 func (sm *SubscriptionManager) notify(block *types.Block, logs []*RPCLog, removed bool) {
-	type work struct {
-		sub    *wsSub
-		frames [][]byte
-	}
+	var (
+		headSubs []*wsSub
+		logSubs  []*wsSub
+	)
 
-	sm.mu.Lock()
-	pending := make([]work, 0, len(sm.subs))
-	for _, sub := range sm.subs {
-		switch sub.kind {
-		case "newHeads":
-			if removed {
-				continue
-			}
-			frame := marshalPush(sub.id, blockToRPC(block, false))
-			pending = append(pending, work{sub: sub, frames: [][]byte{frame}})
-		case "logs":
-			var frames [][]byte
-			for _, l := range logs {
-				if matchesLogFilter(l, sub.logFilter) {
-					frames = append(frames, marshalPush(sub.id, l))
+	sm.mu.RLock()
+	if len(sm.subs) > 0 {
+		for _, sub := range sm.subs {
+			switch sub.kind {
+			case "newHeads":
+				if !removed && block != nil {
+					headSubs = append(headSubs, sub)
 				}
-			}
-			if len(frames) > 0 {
-				pending = append(pending, work{sub: sub, frames: frames})
+			case "logs":
+				if len(logs) > 0 {
+					logSubs = append(logSubs, sub)
+				}
 			}
 		}
 	}
-	sm.mu.Unlock()
+	sm.mu.RUnlock()
 
-	for _, p := range pending {
-		for _, frame := range p.frames {
-			select {
-			case p.sub.outCh <- frame:
-			default: // slow subscriber — drop
+	if len(headSubs) > 0 {
+		if blockJSON, err := json.Marshal(blockToRPC(block, false)); err == nil {
+			for _, sub := range headSubs {
+				frame := buildSubscriptionPushFrame(sub.id, blockJSON)
+				select {
+				case sub.outCh <- frame:
+				default: // slow subscriber — drop
+				}
+			}
+		}
+	}
+
+	if len(logSubs) > 0 {
+		var encodedLogs [][]byte
+		for _, sub := range logSubs {
+			if sub.compiled != nil {
+				if !sub.compiled.matchesBlock(block) {
+					continue
+				}
+			} else if sub.logFilter != nil {
+				if !matchesLogFilterBlock(block, sub.logFilter) {
+					continue
+				}
+			}
+			for i, l := range logs {
+				var matched bool
+				if sub.compiled != nil {
+					matched = sub.compiled.matchesLog(l)
+				} else {
+					matched = matchesLogFilter(l, sub.logFilter)
+				}
+				if !matched {
+					continue
+				}
+				if encodedLogs == nil {
+					encodedLogs = make([][]byte, len(logs))
+				}
+				if encodedLogs[i] == nil {
+					b, err := json.Marshal(l)
+					if err != nil {
+						continue
+					}
+					encodedLogs[i] = b
+				}
+				frame := buildSubscriptionPushFrame(sub.id, encodedLogs[i])
+				select {
+				case sub.outCh <- frame:
+				default: // slow subscriber — drop
+				}
 			}
 		}
 	}
@@ -164,12 +241,18 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sm.mu.Lock()
+	if sm.closed {
+		sm.mu.Unlock()
+		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		return
+	}
 	if sm.maxConns > 0 && sm.activeConns >= sm.maxConns {
 		sm.mu.Unlock()
 		http.Error(w, ratelimit.RateLimitErrorMessage, http.StatusTooManyRequests)
 		return
 	}
 	sm.activeConns++
+	sm.connWG.Add(1)
 	sm.mu.Unlock()
 
 	conn, err := wsUpgrader.Upgrade(w, r, nil)
@@ -177,13 +260,31 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 		sm.mu.Lock()
 		sm.activeConns--
 		sm.mu.Unlock()
+		sm.connWG.Done()
 		return
 	}
+
+	sm.mu.Lock()
+	if sm.closed {
+		sm.activeConns--
+		sm.mu.Unlock()
+		_ = conn.Close()
+		sm.connWG.Done()
+		return
+	}
+	if sm.conns == nil {
+		sm.conns = make(map[*websocket.Conn]struct{})
+	}
+	sm.conns[conn] = struct{}{}
+	sm.mu.Unlock()
+
 	defer func() {
 		_ = conn.Close()
 		sm.mu.Lock()
+		delete(sm.conns, conn)
 		sm.activeConns--
 		sm.mu.Unlock()
+		sm.connWG.Done()
 	}()
 	if sm.maxReadBytes > 0 {
 		conn.SetReadLimit(sm.maxReadBytes)
@@ -315,11 +416,16 @@ func (sm *SubscriptionManager) handleSubscribe(req rpcRequest, outCh chan<- []by
 			}
 		}
 		sub.logFilter = &lf
+		sub.compiled = compileLogFilter(&lf)
 	default:
 		return "", fmt.Errorf("unsupported subscription type %q", kind)
 	}
 
 	sm.mu.Lock()
+	if sm.closed {
+		sm.mu.Unlock()
+		return "", fmt.Errorf("server shutting down")
+	}
 	if sm.maxTotalSubs > 0 && len(sm.subs) >= sm.maxTotalSubs {
 		sm.mu.Unlock()
 		return "", fmt.Errorf("subscription limit reached")
@@ -377,15 +483,48 @@ func sendWS(outCh chan<- []byte, resp rpcResponse) {
 	}
 }
 
+const (
+	subPushPrefix = `{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":`
+	subPushMid    = `,"result":`
+	subPushSuffix = `}}`
+)
+
+func isPlainJSONString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == '"' || c == '\\' || c >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// buildSubscriptionPushFrame wraps a pre-marshaled JSON payload in an
+// eth_subscription notification envelope using a single buffer allocation.
+func buildSubscriptionPushFrame(subID string, resultJSON []byte) []byte {
+	if isPlainJSONString(subID) {
+		buf := make([]byte, 0, len(subPushPrefix)+len(subID)+2+len(subPushMid)+len(resultJSON)+len(subPushSuffix))
+		buf = append(buf, subPushPrefix...)
+		buf = append(buf, '"')
+		buf = append(buf, subID...)
+		buf = append(buf, '"')
+		buf = append(buf, subPushMid...)
+		buf = append(buf, resultJSON...)
+		buf = append(buf, subPushSuffix...)
+		return buf
+	}
+	quotedID, _ := json.Marshal(subID)
+	buf := make([]byte, 0, len(subPushPrefix)+len(quotedID)+len(subPushMid)+len(resultJSON)+len(subPushSuffix))
+	buf = append(buf, subPushPrefix...)
+	buf = append(buf, quotedID...)
+	buf = append(buf, subPushMid...)
+	buf = append(buf, resultJSON...)
+	buf = append(buf, subPushSuffix...)
+	return buf
+}
+
 // marshalPush builds an eth_subscription push frame.
 func marshalPush(subID string, result interface{}) []byte {
-	data, _ := json.Marshal(map[string]interface{}{
-		"jsonrpc": "2.0",
-		"method":  "eth_subscription",
-		"params": map[string]interface{}{
-			"subscription": subID,
-			"result":       result,
-		},
-	})
-	return data
+	payload, _ := json.Marshal(result)
+	return buildSubscriptionPushFrame(subID, payload)
 }

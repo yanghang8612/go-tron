@@ -22,16 +22,48 @@ type ParityTraceCallResult struct {
 	VMTrace   interface{}             `json:"vmTrace"`
 }
 
+// ParityStateDiffAccount mirrors Parity/OpenEthereum/Erigon's per-address
+// stateDiff entry: {balance, code, nonce, storage}.
+type ParityStateDiffAccount struct {
+	Balance interface{}            `json:"balance"`
+	Code    interface{}            `json:"code"`
+	Nonce   interface{}            `json:"nonce"`
+	Storage map[string]interface{} `json:"storage"`
+}
+
+type parityDiffBorn struct {
+	Plus string `json:"+"`
+}
+
+type parityDiffDied struct {
+	Minus string `json:"-,"`
+}
+
+type parityDiffFromTo struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+type parityDiffChanged struct {
+	Star parityDiffFromTo `json:"*"`
+}
+
 // TraceAPI implements the Parity/OpenEthereum/Erigon-compatible "trace"
 // JSON-RPC namespace (trace_transaction, trace_block, trace_call) on top of
 // flatCallTracer and prestateTracer.
 type TraceAPI struct {
-	backend Backend
+	backend       Backend
+	traceMulti    TraceCallMultiBackend
+	traceResolved TraceResolvedTxBackend
 }
 
 // NewTraceAPI builds a TraceAPI over the given backend.
 func NewTraceAPI(backend Backend) *TraceAPI {
-	return &TraceAPI{backend: backend}
+	return &TraceAPI{
+		backend:       backend,
+		traceMulti:    asTraceCallMultiBackend(backend),
+		traceResolved: asTraceResolvedTxBackend(backend),
+	}
 }
 
 func parityFlatTraceConfig() *tracers.TraceConfig {
@@ -174,7 +206,12 @@ func (t *TraceAPI) Transaction(ctx context.Context, hashHex string) ([]tracers.F
 		return []tracers.FlatCallFrame{}, nil
 	}
 
-	raw, err := t.backend.TraceTransactionContext(ctx, hash, parityFlatTraceConfig())
+	var raw interface{}
+	if t.traceResolved != nil {
+		raw, err = t.traceResolved.TraceResolvedTransactionContext(ctx, hash, block, index, parityFlatTraceConfig())
+	} else {
+		raw, err = t.backend.TraceTransactionContext(ctx, hash, parityFlatTraceConfig())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -287,7 +324,11 @@ func (t *TraceAPI) Call(ctx context.Context, tx callArgs, traceTypes []string, b
 	if err != nil {
 		return nil, err
 	}
-	blockNumber, err := resolveOptionalTraceBlock(t.backend, block)
+	val, err := parseCallValue(tx.Value)
+	if err != nil {
+		return nil, err
+	}
+	blockNumber, err := resolvePinnedTraceBlock(t.backend, block)
 	if err != nil {
 		return nil, err
 	}
@@ -295,8 +336,36 @@ func (t *TraceAPI) Call(ctx context.Context, tx callArgs, traceTypes []string, b
 	res := &ParityTraceCallResult{
 		Output: "0x",
 	}
+	if t.traceMulti != nil {
+		output, traceRaw, prestateRaw, err := t.traceMulti.TraceCallMultiContext(
+			ctx, from, &to, callData, val, blockNumber, wantTrace, wantStateDiff, nil,
+		)
+		if err != nil {
+			return nil, err
+		}
+		res.Output = hexBytes(output)
+		if wantTrace {
+			frames, err := extractFlatCallFrames(traceRaw)
+			if err != nil {
+				return nil, err
+			}
+			res.Trace = frames
+			if len(output) == 0 && len(frames) > 0 && frames[0].Result != nil && frames[0].Result.Output != "" {
+				res.Output = frames[0].Result.Output
+			}
+		}
+		if wantStateDiff {
+			sd, err := convertPrestateDiffToParityStateDiff(prestateRaw)
+			if err != nil {
+				return nil, err
+			}
+			res.StateDiff = sd
+		}
+		return res, nil
+	}
+
 	if wantTrace {
-		raw, err := t.backend.TraceCallContext(ctx, from, &to, callData, parseCallValue(tx.Value), blockNumber, parityFlatTraceConfig())
+		raw, err := t.backend.TraceCallContext(ctx, from, &to, callData, val, blockNumber, parityFlatTraceConfig())
 		if err != nil {
 			return nil, err
 		}
@@ -310,25 +379,198 @@ func (t *TraceAPI) Call(ctx context.Context, tx callArgs, traceTypes []string, b
 		}
 	}
 	if wantStateDiff {
-		raw, err := t.backend.TraceCallContext(ctx, from, &to, callData, parseCallValue(tx.Value), blockNumber, parityStateDiffTraceConfig())
+		raw, err := t.backend.TraceCallContext(ctx, from, &to, callData, val, blockNumber, parityStateDiffTraceConfig())
 		if err != nil {
 			return nil, err
 		}
-		res.StateDiff = raw
+		sd, err := convertPrestateDiffToParityStateDiff(raw)
+		if err != nil {
+			return nil, err
+		}
+		res.StateDiff = sd
 	}
 	return res, nil
 }
 
-func resolveOptionalTraceBlock(backend Backend, block *string) (*uint64, error) {
+// resolvePinnedTraceBlock resolves the optional block tag to a concrete pinned
+// *uint64 block number so multi-tracer / fallback executions never observe a
+// moving head block.
+func resolvePinnedTraceBlock(backend Backend, block *string) (*uint64, error) {
 	if block == nil || *block == "" {
-		return nil, nil
+		head := backend.BlockNumber()
+		return &head, nil
 	}
-	num, err := parseBlockLookupParam(*block, backend.SolidifiedBlockNum)
+	num, kind, err := parseBlockTag(*block)
 	if err != nil {
 		return nil, err
 	}
-	if num == ^uint64(0) {
-		return nil, nil
+	switch kind {
+	case blockTagLatest:
+		head := backend.BlockNumber()
+		return &head, nil
+	case blockTagFinalized:
+		solid := backend.SolidifiedBlockNum()
+		return &solid, nil
+	default:
+		return &num, nil
 	}
-	return &num, nil
+}
+
+func nonEmptyOr(s, fallback string) string {
+	if s == "" {
+		return fallback
+	}
+	return s
+}
+
+func isZeroStorageValue(s string) bool {
+	if s == "" || s == "0x" || s == "0x0" {
+		return true
+	}
+	trimmed := s
+	if len(trimmed) >= 2 && (trimmed[:2] == "0x" || trimmed[:2] == "0X") {
+		trimmed = trimmed[2:]
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] != '0' {
+			return false
+		}
+	}
+	return true
+}
+
+func extractPrestateDiff(raw interface{}) (tracers.PrestateDiffResult, error) {
+	if raw == nil {
+		return tracers.PrestateDiffResult{}, nil
+	}
+	switch v := raw.(type) {
+	case tracers.PrestateDiffResult:
+		return v, nil
+	case *tracers.PrestateDiffResult:
+		if v == nil {
+			return tracers.PrestateDiffResult{}, nil
+		}
+		return *v, nil
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return tracers.PrestateDiffResult{}, fmt.Errorf("encode prestateTracer diff result: %w", err)
+		}
+		var diff tracers.PrestateDiffResult
+		if err := json.Unmarshal(b, &diff); err != nil {
+			return tracers.PrestateDiffResult{}, fmt.Errorf("decode prestateTracer diff result: %w", err)
+		}
+		return diff, nil
+	}
+}
+
+// convertPrestateDiffToParityStateDiff transforms prestateTracer diffMode
+// output ({pre, post}) into Parity/OpenEthereum/Erigon stateDiff format
+// ({addr: {balance, code, nonce, storage}}).
+func convertPrestateDiffToParityStateDiff(raw interface{}) (map[string]*ParityStateDiffAccount, error) {
+	diff, err := extractPrestateDiff(raw)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]*ParityStateDiffAccount, max(len(diff.Pre), len(diff.Post)))
+
+	processAddr := func(addr string, preAcct, postAcct *tracers.PrestateAccount) {
+		if preAcct == nil && postAcct == nil {
+			return
+		}
+		if preAcct == nil {
+			storage := make(map[string]interface{}, len(postAcct.Storage))
+			for slot, postVal := range postAcct.Storage {
+				if !isZeroStorageValue(postVal) {
+					storage[slot] = parityDiffBorn{Plus: postVal}
+				}
+			}
+			out[addr] = &ParityStateDiffAccount{
+				Balance: parityDiffBorn{Plus: nonEmptyOr(postAcct.Balance, "0x0")},
+				Code:    parityDiffBorn{Plus: nonEmptyOr(postAcct.Code, "0x")},
+				Nonce:   parityDiffBorn{Plus: "0x0"},
+				Storage: storage,
+			}
+			return
+		}
+		if postAcct == nil {
+			storage := make(map[string]interface{}, len(preAcct.Storage))
+			for slot, preVal := range preAcct.Storage {
+				if !isZeroStorageValue(preVal) {
+					storage[slot] = parityDiffDied{Minus: preVal}
+				}
+			}
+			out[addr] = &ParityStateDiffAccount{
+				Balance: parityDiffDied{Minus: nonEmptyOr(preAcct.Balance, "0x0")},
+				Code:    parityDiffDied{Minus: nonEmptyOr(preAcct.Code, "0x")},
+				Nonce:   parityDiffDied{Minus: "0x0"},
+				Storage: storage,
+			}
+			return
+		}
+
+		changed := false
+		var balDiff interface{} = "="
+		preBal := nonEmptyOr(preAcct.Balance, "0x0")
+		postBal := nonEmptyOr(postAcct.Balance, "0x0")
+		if preBal != postBal {
+			balDiff = parityDiffChanged{Star: parityDiffFromTo{From: preBal, To: postBal}}
+			changed = true
+		}
+
+		var codeDiff interface{} = "="
+		preCode := nonEmptyOr(preAcct.Code, "0x")
+		postCode := nonEmptyOr(postAcct.Code, "0x")
+		if preCode != postCode {
+			codeDiff = parityDiffChanged{Star: parityDiffFromTo{From: preCode, To: postCode}}
+			changed = true
+		}
+
+		storage := make(map[string]interface{})
+		for slot, preVal := range preAcct.Storage {
+			postVal := postAcct.Storage[slot]
+			preZero := isZeroStorageValue(preVal)
+			postZero := isZeroStorageValue(postVal)
+			if (preZero && postZero) || preVal == postVal {
+				continue
+			}
+			changed = true
+			if !preZero && postZero {
+				storage[slot] = parityDiffDied{Minus: preVal}
+			} else if preZero && !postZero {
+				storage[slot] = parityDiffBorn{Plus: postVal}
+			} else {
+				storage[slot] = parityDiffChanged{Star: parityDiffFromTo{From: preVal, To: postVal}}
+			}
+		}
+		for slot, postVal := range postAcct.Storage {
+			if _, seen := preAcct.Storage[slot]; seen {
+				continue
+			}
+			if !isZeroStorageValue(postVal) {
+				changed = true
+				storage[slot] = parityDiffBorn{Plus: postVal}
+			}
+		}
+
+		if changed {
+			out[addr] = &ParityStateDiffAccount{
+				Balance: balDiff,
+				Code:    codeDiff,
+				Nonce:   "=",
+				Storage: storage,
+			}
+		}
+	}
+
+	for addr, preAcct := range diff.Pre {
+		processAddr(addr, preAcct, diff.Post[addr])
+	}
+	for addr, postAcct := range diff.Post {
+		if _, seen := diff.Pre[addr]; seen {
+			continue
+		}
+		processAddr(addr, nil, postAcct)
+	}
+	return out, nil
 }

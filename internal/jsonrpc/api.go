@@ -2,6 +2,7 @@ package jsonrpc
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,8 +15,9 @@ import (
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
-	"github.com/tronprotocol/go-tron/version"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"github.com/tronprotocol/go-tron/version"
+	"google.golang.org/protobuf/proto"
 )
 
 // API implements http.Handler and dispatches JSON-RPC 2.0 requests.
@@ -366,9 +368,9 @@ func (api *API) ethEstimateGas(params json.RawMessage) (interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	var value int64
-	if txObj.Value != "" && txObj.Value != "0x0" && txObj.Value != "0x" {
-		value, _ = strconv.ParseInt(txObj.Value, 0, 64)
+	value, err := parseCallValue(txObj.Value)
+	if err != nil {
+		return nil, err
 	}
 	blockNum, isLatest, err := api.resolveRawBlockArg(p, 1)
 	if err != nil {
@@ -417,54 +419,153 @@ func (api *API) gtronStageStatus(_ json.RawMessage) (interface{}, error) {
 
 // ── Hex helpers ──────────────────────────────────────────────────────────────
 
-// hexUint64 formats n as "0x<hex>".
-func hexUint64(n uint64) string { return fmt.Sprintf("0x%x", n) }
+const (
+	zeroAddressHex = "0x0000000000000000000000000000000000000000"
+	zeroHashHex    = "0x0000000000000000000000000000000000000000000000000000000000000000"
+	zeroBloomHex   = "0x" +
+		"0000000000000000000000000000000000000000000000000000000000000000" +
+		"0000000000000000000000000000000000000000000000000000000000000000" +
+		"0000000000000000000000000000000000000000000000000000000000000000" +
+		"0000000000000000000000000000000000000000000000000000000000000000" +
+		"0000000000000000000000000000000000000000000000000000000000000000" +
+		"0000000000000000000000000000000000000000000000000000000000000000" +
+		"0000000000000000000000000000000000000000000000000000000000000000" +
+		"0000000000000000000000000000000000000000000000000000000000000000"
+)
+
+var (
+	emptyStringSlice = []string{}
+	emptyRPCLogs     = []RPCLog{}
+)
+
+// hexUint64 formats n as "0x<hex>" using stack-allocated strconv.AppendUint.
+func hexUint64(n uint64) string {
+	if n == 0 {
+		return "0x0"
+	}
+	var buf [18]byte
+	buf[0] = '0'
+	buf[1] = 'x'
+	return string(strconv.AppendUint(buf[:2], n, 16))
+}
 
 // hexBytes formats b as "0x<hex>". Returns "0x" for nil/empty.
 func hexBytes(b []byte) string {
 	if len(b) == 0 {
 		return "0x"
 	}
-	return fmt.Sprintf("0x%x", b)
+	buf := make([]byte, 2+hex.EncodedLen(len(b)))
+	buf[0] = '0'
+	buf[1] = 'x'
+	hex.Encode(buf[2:], b)
+	return string(buf)
 }
 
-// hexHash formats a 32-byte hash as "0x"+64-hex.
-//
-// Do NOT use fmt.Sprintf("0x%x", h) for a common.Hash: %x on an operand that
-// implements fmt.Stringer calls String() first (which for common.Hash already
-// returns the 64-char hex), then hex-encodes THAT string — yielding a wrong
-// 128-char "0x3030…" value. Formatting via Hex() (a plain string) avoids it.
-func hexHash(h common.Hash) string { return "0x" + h.Hex() }
+// hexBytes32 formats a 32-byte slice as "0x"+64-hex using a stack buffer.
+func hexBytes32(b []byte) string {
+	if len(b) != 32 {
+		return hexBytes(b)
+	}
+	var buf [66]byte
+	buf[0] = '0'
+	buf[1] = 'x'
+	hex.Encode(buf[2:], b)
+	return string(buf[:])
+}
+
+// hexTopic32 formats a log topic as "0x" + 64 zero-left-padded lowercase hex
+// chars (matching fmt.Sprintf("0x%064x", b) without reflection).
+func hexTopic32(b []byte) string {
+	if len(b) <= 32 {
+		var buf [66]byte
+		buf[0] = '0'
+		buf[1] = 'x'
+		pad := 64 - len(b)*2
+		for i := 0; i < pad; i++ {
+			buf[2+i] = '0'
+		}
+		hex.Encode(buf[2+pad:], b)
+		return string(buf[:])
+	}
+	return hexBytes(b)
+}
+
+// hexHash formats a 32-byte hash as "0x"+64-hex using a stack buffer.
+func hexHash(h common.Hash) string {
+	var buf [66]byte
+	buf[0] = '0'
+	buf[1] = 'x'
+	hex.Encode(buf[2:], h[:])
+	return string(buf[:])
+}
 
 // hex20 formats a byte slice's last 20 bytes as "0x<40 hex chars>".
 func hex20(b []byte) string {
 	if len(b) < 20 {
-		return "0x0000000000000000000000000000000000000000"
+		return zeroAddressHex
 	}
-	return fmt.Sprintf("0x%x", b[len(b)-20:])
+	var buf [42]byte
+	buf[0] = '0'
+	buf[1] = 'x'
+	hex.Encode(buf[2:], b[len(b)-20:])
+	return string(buf[:])
 }
 
-// parseBlockParam converts a block tag ("latest", "earliest", "pending", "0x1") to uint64.
-// Returns ^uint64(0) as sentinel for "latest"/"pending". Returns an error for invalid input.
-func parseBlockParam(s string) (uint64, error) {
-	switch s {
-	case "", "latest", "pending":
-		return ^uint64(0), nil
-	case "earliest":
-		return 0, nil
-	default:
-		if len(s) > 2 && s[:2] == "0x" {
-			n, err := strconv.ParseUint(s[2:], 16, 64)
-			if err != nil {
-				return 0, fmt.Errorf("invalid block number %q", s)
-			}
-			return n, nil
-		}
-		n, err := strconv.ParseUint(s, 10, 64)
+type blockTagKind uint8
+
+const (
+	blockTagNumber blockTagKind = iota
+	blockTagLatest
+	blockTagFinalized
+)
+
+// parseBlockTag converts a block tag ("latest", "pending", "earliest",
+// "finalized", hex "0x...", or decimal) into a typed kind + numeric value
+// without overloading ^uint64(0) as a sentinel.
+func parseBlockTag(s string) (uint64, blockTagKind, error) {
+	if s == "" || strings.EqualFold(s, "latest") || strings.EqualFold(s, "pending") {
+		return 0, blockTagLatest, nil
+	}
+	if strings.EqualFold(s, "earliest") {
+		return 0, blockTagNumber, nil
+	}
+	if strings.EqualFold(s, "finalized") {
+		return 0, blockTagFinalized, nil
+	}
+	if len(s) > 2 && (s[:2] == "0x" || s[:2] == "0X") {
+		n, err := strconv.ParseUint(s[2:], 16, 64)
 		if err != nil {
-			return 0, fmt.Errorf("invalid block number %q", s)
+			return 0, blockTagNumber, &invalidParamsError{message: fmt.Sprintf("invalid block number %q", s)}
 		}
-		return n, nil
+		return n, blockTagNumber, nil
+	}
+	n, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return 0, blockTagNumber, &invalidParamsError{message: fmt.Sprintf("invalid block number %q", s)}
+	}
+	return n, blockTagNumber, nil
+}
+
+// resolveBlockTag resolves a block tag string to (blockNum, isLatest, err).
+// When solidifiedBlockNum is nil, "finalized" is rejected.
+func resolveBlockTag(tag string, latestBlockNum, solidifiedBlockNum func() uint64) (uint64, bool, error) {
+	num, kind, err := parseBlockTag(tag)
+	if err != nil {
+		return 0, false, err
+	}
+	switch kind {
+	case blockTagLatest:
+		if latestBlockNum != nil {
+			return latestBlockNum(), true, nil
+		}
+		return 0, true, nil
+	case blockTagFinalized:
+		if solidifiedBlockNum == nil {
+			return 0, false, &invalidParamsError{message: fmt.Sprintf("invalid block number %q", tag)}
+		}
+		return solidifiedBlockNum(), false, nil
+	default:
+		return num, false, nil
 	}
 }
 
@@ -487,17 +588,12 @@ func isBlockHashParam(s string) bool {
 	return len(s) == 66 && s[0:2] == "0x"
 }
 
-func parseBlockLookupParam(tag string, solidifiedBlockNum func() uint64) (uint64, error) {
-	if strings.EqualFold(tag, "finalized") {
-		return solidifiedBlockNum(), nil
-	}
-	return parseBlockParam(strings.ToLower(tag))
-}
-
 func blockByNumberOrHash(backend Backend, blockParam string) (*types.Block, error) {
 	if isBlockHashParam(blockParam) {
-		var hash common.Hash
-		copy(hash[:], common.FromHex(blockParam))
+		hash, err := parseHash32Param(blockParam, "blockHash")
+		if err != nil {
+			return nil, err
+		}
 		block, err := backend.GetBlockByHash(hash)
 		if err != nil {
 			if blockLookupNotFound(err) {
@@ -507,12 +603,9 @@ func blockByNumberOrHash(backend Backend, blockParam string) (*types.Block, erro
 		}
 		return block, nil
 	}
-	num, err := parseBlockLookupParam(blockParam, backend.SolidifiedBlockNum)
+	num, _, err := resolveBlockTag(blockParam, backend.BlockNumber, backend.SolidifiedBlockNum)
 	if err != nil {
-		return nil, fmt.Errorf("invalid params: %w", err)
-	}
-	if num == ^uint64(0) {
-		num = backend.BlockNumber()
+		return nil, &invalidParamsError{message: fmt.Sprintf("invalid params: %v", err)}
 	}
 	block, err := backend.GetBlockByNumber(num)
 	if err != nil {
@@ -552,33 +645,42 @@ func (api *API) resolveBlockArg(p []string, idx int) (uint64, bool, error) {
 	if len(p) > idx && p[idx] != "" {
 		tag = p[idx]
 	}
-	num, err := parseBlockParam(tag)
-	if err != nil {
-		return 0, false, err
-	}
-	if num == ^uint64(0) { // "latest"/"pending" sentinel
-		return api.backend.BlockNumber(), true, nil
-	}
-	return num, false, nil
+	return resolveBlockTag(tag, api.backend.BlockNumber, api.backend.SolidifiedBlockNum)
 }
 
 func (api *API) resolveRawBlockArg(p []json.RawMessage, idx int) (uint64, bool, error) {
-	blockNum := api.backend.BlockNumber()
-	if len(p) <= idx || len(p[idx]) == 0 || string(p[idx]) == "null" {
-		return blockNum, true, nil
+	if len(p) <= idx || len(bytes.TrimSpace(p[idx])) == 0 || bytes.Equal(bytes.TrimSpace(p[idx]), []byte("null")) {
+		return api.backend.BlockNumber(), true, nil
 	}
-	var tag string
-	if err := json.Unmarshal(p[idx], &tag); err != nil {
-		return 0, false, fmt.Errorf("invalid block param: %w", err)
-	}
-	num, err := parseBlockParam(tag)
-	if err != nil {
+	var selector blockNumberOrHashArg
+	if err := json.Unmarshal(p[idx], &selector); err != nil {
 		return 0, false, err
 	}
-	if num == ^uint64(0) {
-		return blockNum, true, nil
+	if selector.blockHash != nil {
+		targetHash := *selector.blockHash
+		blk, err := api.backend.GetBlockByHash(targetHash)
+		if err != nil {
+			if blockLookupNotFound(err) {
+				return 0, false, fmt.Errorf("block not found")
+			}
+			return 0, false, err
+		}
+		if blk == nil || blk.Hash() != targetHash {
+			return 0, false, fmt.Errorf("block not found")
+		}
+		canon, err := api.backend.GetBlockByNumber(blk.Number())
+		if err != nil {
+			if blockLookupNotFound(err) {
+				return 0, false, fmt.Errorf("block not found")
+			}
+			return 0, false, err
+		}
+		if canon == nil || canon.Hash() != targetHash {
+			return 0, false, fmt.Errorf("block %s is not canonical", hexHash(targetHash))
+		}
+		return blk.Number(), false, nil
 	}
-	return num, false, nil
+	return resolveBlockTag(selector.tag, api.backend.BlockNumber, api.backend.SolidifiedBlockNum)
 }
 
 func (api *API) ethGetBalance(params json.RawMessage) (interface{}, error) {
@@ -600,7 +702,7 @@ func (api *API) ethGetBalance(params json.RawMessage) (interface{}, error) {
 	} else if balSUN, err = api.backend.GetBalanceAt(addr, blockNum); err != nil {
 		return nil, err
 	}
-	return fmt.Sprintf("0x%x", uint64(balSUN)), nil
+	return hexUint64(uint64(balSUN)), nil
 }
 func (api *API) ethGetTransactionCount(_ json.RawMessage) (interface{}, error) {
 	// TRON has no nonces. Always return 0.
@@ -691,10 +793,9 @@ func (api *API) ethCall(params json.RawMessage) (interface{}, error) {
 		return nil, err
 	}
 
-	var value int64
-	if txObj.Value != "" && txObj.Value != "0x0" && txObj.Value != "0x" {
-		v, _ := strconv.ParseInt(txObj.Value, 0, 64)
-		value = v
+	value, err := parseCallValue(txObj.Value)
+	if err != nil {
+		return nil, err
 	}
 
 	blockNum, isLatest, err := api.resolveRawBlockArg(p, 1)
@@ -726,12 +827,9 @@ func (api *API) ethGetBlockByNumber(params json.RawMessage) (interface{}, error)
 		json.Unmarshal(p[1], &fullTx)
 	}
 
-	num, err := parseBlockLookupParam(blockTag, api.backend.SolidifiedBlockNum)
+	num, _, err := resolveBlockTag(blockTag, api.backend.BlockNumber, api.backend.SolidifiedBlockNum)
 	if err != nil {
-		return nil, fmt.Errorf("invalid params: %w", err)
-	}
-	if num == ^uint64(0) { // "latest"
-		num = api.backend.BlockNumber()
+		return nil, &invalidParamsError{message: fmt.Sprintf("invalid params: %v", err)}
 	}
 	block, err := api.backend.GetBlockByNumber(num)
 	if err != nil {
@@ -743,7 +841,7 @@ func (api *API) ethGetBlockByNumber(params json.RawMessage) (interface{}, error)
 	if block == nil {
 		return nil, nil // unknown block → null (Ethereum spec)
 	}
-	return blockToRPC(block, fullTx), nil
+	return blockToRPCWithBackend(api.backend, block, fullTx), nil
 }
 func (api *API) ethGetBlockByHash(params json.RawMessage) (interface{}, error) {
 	var p []json.RawMessage
@@ -770,7 +868,7 @@ func (api *API) ethGetBlockByHash(params json.RawMessage) (interface{}, error) {
 	if block == nil {
 		return nil, nil // unknown block → null (Ethereum spec)
 	}
-	return blockToRPC(block, fullTx), nil
+	return blockToRPCWithBackend(api.backend, block, fullTx), nil
 }
 func (api *API) ethGetBlockTransactionCountByNumber(params json.RawMessage) (interface{}, error) {
 	var p []json.RawMessage
@@ -779,12 +877,9 @@ func (api *API) ethGetBlockTransactionCountByNumber(params json.RawMessage) (int
 	}
 	var blockTag string
 	json.Unmarshal(p[0], &blockTag)
-	num, err := parseBlockLookupParam(blockTag, api.backend.SolidifiedBlockNum)
+	num, _, err := resolveBlockTag(blockTag, api.backend.BlockNumber, api.backend.SolidifiedBlockNum)
 	if err != nil {
-		return nil, fmt.Errorf("invalid params: %w", err)
-	}
-	if num == ^uint64(0) {
-		num = api.backend.BlockNumber()
+		return nil, &invalidParamsError{message: fmt.Sprintf("invalid params: %v", err)}
 	}
 	block, err := api.backend.GetBlockByNumber(num)
 	if err != nil {
@@ -822,12 +917,9 @@ func (api *API) ethGetUncleCountByBlockNumber(params json.RawMessage) (interface
 	if err := json.Unmarshal(params, &p); err != nil || len(p) < 1 {
 		return nil, fmt.Errorf("invalid params")
 	}
-	num, err := parseBlockParam(p[0])
+	num, _, err := resolveBlockTag(p[0], api.backend.BlockNumber, api.backend.SolidifiedBlockNum)
 	if err != nil {
-		return nil, fmt.Errorf("invalid params: %w", err)
-	}
-	if num == ^uint64(0) {
-		num = api.backend.BlockNumber()
+		return nil, &invalidParamsError{message: fmt.Sprintf("invalid params: %v", err)}
 	}
 	block, err := api.backend.GetBlockByNumber(num)
 	if err != nil {
@@ -865,12 +957,9 @@ func (api *API) ethGetUncleByBlockNumberAndIndex(params json.RawMessage) (interf
 	if err := json.Unmarshal(params, &p); err != nil || len(p) < 2 {
 		return nil, fmt.Errorf("invalid params")
 	}
-	num, err := parseBlockParam(p[0])
+	num, _, err := resolveBlockTag(p[0], api.backend.BlockNumber, api.backend.SolidifiedBlockNum)
 	if err != nil {
-		return nil, fmt.Errorf("invalid params: %w", err)
-	}
-	if num == ^uint64(0) {
-		num = api.backend.BlockNumber()
+		return nil, &invalidParamsError{message: fmt.Sprintf("invalid params: %v", err)}
 	}
 	if _, err := parseQuantityParam(p[1], "uncle index"); err != nil {
 		return nil, fmt.Errorf("invalid params: %w", err)
@@ -927,19 +1016,16 @@ func (api *API) ethGetTransactionByHash(params json.RawMessage) (interface{}, er
 	if err := validateTransactionLookupMetadata(hash, tx, block, index); err != nil {
 		return nil, err
 	}
-	return txToRPC(tx, hash, block, index), nil
+	return txToRPCWithBackend(api.backend, tx, hash, block, index), nil
 }
 func (api *API) ethGetTransactionByBlockNumberAndIndex(params json.RawMessage) (interface{}, error) {
 	var p []string
 	if err := json.Unmarshal(params, &p); err != nil || len(p) < 2 {
 		return nil, fmt.Errorf("invalid params")
 	}
-	num, err := parseBlockLookupParam(p[0], api.backend.SolidifiedBlockNum)
+	num, _, err := resolveBlockTag(p[0], api.backend.BlockNumber, api.backend.SolidifiedBlockNum)
 	if err != nil {
-		return nil, fmt.Errorf("invalid params: %w", err)
-	}
-	if num == ^uint64(0) {
-		num = api.backend.BlockNumber()
+		return nil, &invalidParamsError{message: fmt.Sprintf("invalid params: %v", err)}
 	}
 	index, err := parseQuantityParam(p[1], "transaction index")
 	if err != nil {
@@ -952,7 +1038,7 @@ func (api *API) ethGetTransactionByBlockNumberAndIndex(params json.RawMessage) (
 		}
 		return nil, err
 	}
-	return transactionByBlockIndex(block, index), nil
+	return transactionByBlockIndexWithBackend(api.backend, block, index), nil
 }
 func (api *API) ethGetTransactionByBlockHashAndIndex(params json.RawMessage) (interface{}, error) {
 	var p []string
@@ -972,7 +1058,7 @@ func (api *API) ethGetTransactionByBlockHashAndIndex(params json.RawMessage) (in
 		}
 		return nil, err
 	}
-	return transactionByBlockIndex(block, index), nil
+	return transactionByBlockIndexWithBackend(api.backend, block, index), nil
 }
 
 type transactionReceiptLookupBackend interface {
@@ -1101,25 +1187,102 @@ func (api *API) ethGetLogs(params json.RawMessage) (interface{}, error) {
 	return logs, nil
 }
 
-// ── Block/TX conversion helpers ───────────────────────────────────────────────
+// ── Block/TX/Receipt typed JSON-RPC representations ──────────────────────────
+// Fields are ordered alphabetically to match java-tron's
+// @JsonPropertyOrder(alphabetic = true) and map[string]interface{} JSON output.
 
-// zeroBloom returns 512 hex zeros (256 bytes = logs bloom placeholder).
-func zeroBloom() string {
-	const zeros = "0000000000000000000000000000000000000000000000000000000000000000" +
-		"0000000000000000000000000000000000000000000000000000000000000000" +
-		"0000000000000000000000000000000000000000000000000000000000000000" +
-		"0000000000000000000000000000000000000000000000000000000000000000" +
-		"0000000000000000000000000000000000000000000000000000000000000000" +
-		"0000000000000000000000000000000000000000000000000000000000000000" +
-		"0000000000000000000000000000000000000000000000000000000000000000" +
-		"0000000000000000000000000000000000000000000000000000000000000000"
-	return zeros
+type rpcTransaction struct {
+	BlockHash        string  `json:"blockHash"`
+	BlockNumber      string  `json:"blockNumber"`
+	From             string  `json:"from"`
+	Gas              string  `json:"gas"`
+	GasPrice         string  `json:"gasPrice"`
+	Hash             string  `json:"hash"`
+	Input            string  `json:"input"`
+	Nonce            string  `json:"nonce"`
+	R                string  `json:"r"`
+	S                string  `json:"s"`
+	To               *string `json:"to"`
+	TransactionIndex string  `json:"transactionIndex"`
+	Type             string  `json:"type"`
+	V                string  `json:"v"`
+	Value            string  `json:"value"`
 }
 
-// txToRPC converts a raw TRON transaction proto to Ethereum-format JSON.
-func txToRPC(tx *corepb.Transaction, hash common.Hash, block *types.Block, index int) map[string]interface{} {
-	from := "0x0000000000000000000000000000000000000000"
-	to := "0x0000000000000000000000000000000000000000"
+type rpcReceipt struct {
+	BlockHash         string   `json:"blockHash"`
+	BlockNumber       string   `json:"blockNumber"`
+	ContractAddress   *string  `json:"contractAddress"`
+	CumulativeGasUsed string   `json:"cumulativeGasUsed"`
+	EffectiveGasPrice string   `json:"effectiveGasPrice"`
+	From              *string  `json:"from"`
+	GasUsed           string   `json:"gasUsed"`
+	Logs              []RPCLog `json:"logs"`
+	LogsBloom         string   `json:"logsBloom"`
+	Status            string   `json:"status"`
+	To                *string  `json:"to"`
+	TransactionHash   string   `json:"transactionHash"`
+	TransactionIndex  string   `json:"transactionIndex"`
+	Type              string   `json:"type"`
+}
+
+type rpcBlock struct {
+	Difficulty       string      `json:"difficulty"`
+	ExtraData        string      `json:"extraData"`
+	GasLimit         string      `json:"gasLimit"`
+	GasUsed          string      `json:"gasUsed"`
+	Hash             string      `json:"hash"`
+	LogsBloom        string      `json:"logsBloom"`
+	Miner            string      `json:"miner"`
+	Nonce            string      `json:"nonce"`
+	Number           string      `json:"number"`
+	ParentHash       string      `json:"parentHash"`
+	ReceiptsRoot     string      `json:"receiptsRoot"`
+	Sha3Uncles       string      `json:"sha3Uncles"`
+	Size             string      `json:"size"`
+	StateRoot        string      `json:"stateRoot"`
+	Timestamp        string      `json:"timestamp"`
+	TotalDifficulty  string      `json:"totalDifficulty"`
+	Transactions     interface{} `json:"transactions"`
+	TransactionsRoot string      `json:"transactionsRoot"`
+	Uncles           []string    `json:"uncles"`
+}
+
+func parseSignatureRSV(tx *corepb.Transaction) (v, r, s string) {
+	if tx == nil || len(tx.Signature) == 0 || len(tx.Signature[0]) < 65 {
+		return "0x00", zeroHashHex, zeroHashHex
+	}
+	sig := tx.Signature[0]
+	r = hexBytes32(sig[0:32])
+	s = hexBytes32(sig[32:64])
+	vByte := sig[64]
+	if vByte < 27 {
+		vByte += 27
+	}
+	v = hexUint64(uint64(vByte))
+	return v, r, s
+}
+
+func blockEnergyFee(backend Backend, block *types.Block) int64 {
+	if backend == nil || block == nil {
+		return 0
+	}
+	price, err := backend.GasPriceAt(block.Timestamp())
+	if err != nil {
+		price = backend.GasPrice()
+	}
+	if price < 0 {
+		return 0
+	}
+	return price
+}
+
+// txToRPCWithPrecomputed converts a TRON transaction proto to Ethereum JSON
+// using pre-formatted block metadata and Java-compatible gas/gasPrice/v/r/s.
+func txToRPCWithPrecomputed(tx *corepb.Transaction, hash common.Hash, blockHashHex, blockNumHex string, index int, energyUsed int64, gasPriceHex string) rpcTransaction {
+	from := zeroAddressHex
+	toStr := zeroAddressHex
+	hasTo := true
 	input := "0x"
 	value := "0x0"
 
@@ -1130,54 +1293,83 @@ func txToRPC(tx *corepb.Transaction, hash common.Hash, block *types.Block, index
 			var msg contractpb.TriggerSmartContract
 			if c.Parameter.UnmarshalTo(&msg) == nil {
 				from = hex20(msg.OwnerAddress)
-				to = hex20(msg.ContractAddress)
+				toStr = hex20(msg.ContractAddress)
 				input = hexBytes(msg.Data)
-				value = hexUint64(uint64(msg.CallValue))
+				if msg.CallValue > 0 {
+					value = hexUint64(uint64(msg.CallValue))
+				}
 			}
 		case corepb.Transaction_Contract_CreateSmartContract:
 			var msg contractpb.CreateSmartContract
 			if c.Parameter.UnmarshalTo(&msg) == nil {
 				from = hex20(msg.OwnerAddress)
-				to = ""
+				hasTo = false
 				if msg.NewContract != nil {
 					input = hexBytes(msg.NewContract.Bytecode)
+					if msg.NewContract.CallValue > 0 {
+						value = hexUint64(uint64(msg.NewContract.CallValue))
+					}
 				}
 			}
 		case corepb.Transaction_Contract_TransferContract:
 			var msg contractpb.TransferContract
 			if c.Parameter.UnmarshalTo(&msg) == nil {
 				from = hex20(msg.OwnerAddress)
-				to = hex20(msg.ToAddress)
-				value = hexUint64(uint64(msg.Amount))
+				toStr = hex20(msg.ToAddress)
+				if msg.Amount > 0 {
+					value = hexUint64(uint64(msg.Amount))
+				}
 			}
 		}
 	}
 
-	result := map[string]interface{}{
-		"hash":             hexHash(hash),
-		"blockHash":        hexHash(block.Hash()),
-		"blockNumber":      hexUint64(block.Number()),
-		"transactionIndex": hexUint64(uint64(index)),
-		"from":             from,
-		"value":            value,
-		"gas":              hexUint64(uint64(tx.GetRawData().GetFeeLimit())),
-		"gasPrice":         "0x1",
-		"input":            input,
-		"nonce":            "0x0",
-		"type":             "0x0",
-		"v":                "0x0",
-		"r":                "0x0",
-		"s":                "0x0",
+	if energyUsed < 0 {
+		energyUsed = 0
 	}
-	if to != "" {
-		result["to"] = to
-	} else {
-		result["to"] = nil
+	v, r, s := parseSignatureRSV(tx)
+
+	out := rpcTransaction{
+		Hash:             hexHash(hash),
+		BlockHash:        blockHashHex,
+		BlockNumber:      blockNumHex,
+		TransactionIndex: hexUint64(uint64(index)),
+		From:             from,
+		Value:            value,
+		Gas:              hexUint64(uint64(energyUsed)),
+		GasPrice:         gasPriceHex,
+		Input:            input,
+		Nonce:            "0x0",
+		Type:             "0x0",
+		V:                v,
+		R:                r,
+		S:                s,
 	}
-	return result
+	if hasTo {
+		out.To = &toStr
+	}
+	return out
 }
 
-func transactionByBlockIndex(block *types.Block, index uint64) interface{} {
+// txToRPC converts a raw TRON transaction proto to Ethereum-format JSON.
+func txToRPC(tx *corepb.Transaction, hash common.Hash, block *types.Block, index int, energyUsed int64, gasPrice int64) *rpcTransaction {
+	if gasPrice < 0 {
+		gasPrice = 0
+	}
+	out := txToRPCWithPrecomputed(tx, hash, hexHash(block.Hash()), hexUint64(block.Number()), index, energyUsed, hexUint64(uint64(gasPrice)))
+	return &out
+}
+
+func txToRPCWithBackend(backend Backend, tx *corepb.Transaction, hash common.Hash, block *types.Block, index int) *rpcTransaction {
+	var energyUsed int64
+	if backend != nil {
+		if info, err := backend.GetTransactionInfo(hash); err == nil && info != nil && info.Receipt != nil && info.Receipt.EnergyUsageTotal > 0 {
+			energyUsed = info.Receipt.EnergyUsageTotal
+		}
+	}
+	return txToRPC(tx, hash, block, index, energyUsed, blockEnergyFee(backend, block))
+}
+
+func transactionByBlockIndexWithBackend(backend Backend, block *types.Block, index uint64) interface{} {
 	if block == nil {
 		return nil
 	}
@@ -1186,7 +1378,7 @@ func transactionByBlockIndex(block *types.Block, index uint64) interface{} {
 		return nil
 	}
 	tx := txs[index]
-	return txToRPC(tx.Proto(), tx.Hash(), block, int(index))
+	return txToRPCWithBackend(backend, tx.Proto(), tx.Hash(), block, int(index))
 }
 
 func blockReceiptsToRPC(backend Backend, block *types.Block) (interface{}, error) {
@@ -1195,7 +1387,7 @@ func blockReceiptsToRPC(backend Backend, block *types.Block) (interface{}, error
 	}
 	txs := block.Transactions()
 	if len(txs) == 0 {
-		return []interface{}{}, nil
+		return []rpcReceipt{}, nil
 	}
 	infos, err := backend.GetTransactionInfoByBlockNum(block.Number())
 	if err != nil {
@@ -1208,7 +1400,12 @@ func blockReceiptsToRPC(backend Backend, block *types.Block) (interface{}, error
 	if err != nil {
 		return nil, err
 	}
-	out := make([]interface{}, 0, len(txs))
+	blockHashHex := hexHash(block.Hash())
+	blockNumHex := hexUint64(block.Number())
+	blockTsHex := hexUint64(blockTimestampSeconds(block))
+	priceHex := hexUint64(uint64(price))
+
+	out := make([]rpcReceipt, 0, len(txs))
 	var progress receiptProgress
 	for i, tx := range txs {
 		if tx == nil {
@@ -1224,7 +1421,7 @@ func blockReceiptsToRPC(backend Backend, block *types.Block) (interface{}, error
 		if err := validateTransactionInfoID(hash, infos[i], fmt.Sprintf("block %d transaction %d", block.Number(), i)); err != nil {
 			return nil, err
 		}
-		out = append(out, receiptToRPC(hash, tx, infos[i], block, i, progress, price))
+		out = append(out, receiptToRPCWithPrecomputed(hash, tx, infos[i], blockHashHex, blockNumHex, blockTsHex, i, progress, priceHex))
 		progress.add(infos[i])
 	}
 	return out, nil
@@ -1303,7 +1500,7 @@ func transactionLookupMetadataError(hash common.Hash, field string) error {
 }
 
 func rpcHashHex(hash common.Hash) string {
-	return "0x" + hash.Hex()
+	return hexHash(hash)
 }
 
 func validateTransactionInfoID(hash common.Hash, info *corepb.TransactionInfo, context string) error {
@@ -1329,13 +1526,23 @@ func validateTransactionInfoBlockNumber(blockNum uint64, info *corepb.Transactio
 	return nil
 }
 
-// receiptToRPC converts TRON tx + info to an Ethereum receipt JSON object.
-func receiptToRPC(hash common.Hash, tx *types.Transaction, info *corepb.TransactionInfo, block *types.Block, index int, progress receiptProgress, price int64) map[string]interface{} {
+func blockTimestampSeconds(b *types.Block) uint64 {
+	if b == nil {
+		return 0
+	}
+	ts := b.Timestamp()
+	if ts <= 0 {
+		return 0
+	}
+	return uint64(ts / 1000)
+}
+
+func receiptToRPCWithPrecomputed(hash common.Hash, tx *types.Transaction, info *corepb.TransactionInfo, blockHashHex, blockNumHex, blockTsHex string, index int, progress receiptProgress, priceHex string) rpcReceipt {
 	owner, _, _ := tx.ContractOwnerAddress()
 	to := receiptRecipient(tx)
-	var contractAddress any
+	var contractAddress *string
 	if tx.ContractType() == corepb.Transaction_Contract_CreateSmartContract {
-		contractAddress = receiptAddress(info.GetContractAddress())
+		contractAddress = receiptAddressPtr(info.GetContractAddress())
 	}
 	status := "0x1"
 	if info.Result == corepb.TransactionInfo_FAILED {
@@ -1347,85 +1554,164 @@ func receiptToRPC(hash common.Hash, tx *types.Transaction, info *corepb.Transact
 		energyUsed = info.Receipt.EnergyUsageTotal
 	}
 
-	// Build logs
-	logs := make([]map[string]interface{}, 0)
-	for li, l := range info.Log {
-		topics := make([]string, len(l.Topics))
-		for ti, t := range l.Topics {
-			topics[ti] = fmt.Sprintf("0x%064x", t)
+	txHashHex := hexHash(hash)
+	txIdxHex := hexUint64(uint64(index))
+
+	logs := emptyRPCLogs
+	if len(info.Log) > 0 {
+		logs = make([]RPCLog, len(info.Log))
+		for li, l := range info.Log {
+			topics := emptyStringSlice
+			if len(l.Topics) > 0 {
+				topics = make([]string, len(l.Topics))
+				for ti, t := range l.Topics {
+					topics[ti] = hexTopic32(t)
+				}
+			}
+			logs[li] = RPCLog{
+				Address:          hex20(l.Address),
+				Topics:           topics,
+				Data:             hexBytes(l.Data),
+				BlockNumber:      blockNumHex,
+				BlockTimestamp:   blockTsHex,
+				TransactionHash:  txHashHex,
+				TransactionIndex: txIdxHex,
+				BlockHash:        blockHashHex,
+				LogIndex:         hexUint64(progress.logIndex + uint64(li)),
+				Removed:          false,
+			}
 		}
-		logs = append(logs, map[string]interface{}{
-			"address":          hex20(l.Address),
-			"topics":           topics,
-			"data":             hexBytes(l.Data),
-			"blockNumber":      hexUint64(block.Number()),
-			"blockTimestamp":   hexUint64(uint64(block.Timestamp() / 1000)),
-			"transactionHash":  hexHash(hash),
-			"transactionIndex": hexUint64(uint64(index)),
-			"blockHash":        hexHash(block.Hash()),
-			"logIndex":         hexUint64(progress.logIndex + uint64(li)),
-			"removed":          false,
-		})
 	}
 
-	return map[string]interface{}{
-		"transactionHash":   hexHash(hash),
-		"transactionIndex":  hexUint64(uint64(index)),
-		"blockHash":         hexHash(block.Hash()),
-		"blockNumber":       hexUint64(block.Number()),
-		"from":              receiptAddress(owner),
-		"to":                receiptAddress(to),
-		"cumulativeGasUsed": hexUint64(progress.energy + uint64(energyUsed)),
-		"effectiveGasPrice": hexUint64(uint64(price)),
-		"gasUsed":           hexUint64(uint64(energyUsed)),
-		"contractAddress":   contractAddress,
-		"logs":              logs,
-		"logsBloom":         "0x" + zeroBloom(),
-		"status":            status,
-		"type":              "0x0",
+	return rpcReceipt{
+		TransactionHash:   txHashHex,
+		TransactionIndex:  txIdxHex,
+		BlockHash:         blockHashHex,
+		BlockNumber:       blockNumHex,
+		From:              receiptAddressPtr(owner),
+		To:                receiptAddressPtr(to),
+		CumulativeGasUsed: hexUint64(progress.energy + uint64(energyUsed)),
+		EffectiveGasPrice: priceHex,
+		GasUsed:           hexUint64(uint64(energyUsed)),
+		ContractAddress:   contractAddress,
+		Logs:              logs,
+		LogsBloom:         zeroBloomHex,
+		Status:            status,
+		Type:              "0x0",
 	}
 }
 
-// blockToRPC converts a types.Block to the Ethereum JSON block object.
-func blockToRPC(b *types.Block, fullTx bool) map[string]interface{} {
-	txs := b.Transactions()
+// receiptToRPC converts TRON tx + info to an Ethereum receipt JSON object.
+func receiptToRPC(hash common.Hash, tx *types.Transaction, info *corepb.TransactionInfo, block *types.Block, index int, progress receiptProgress, price int64) *rpcReceipt {
+	out := receiptToRPCWithPrecomputed(
+		hash,
+		tx,
+		info,
+		hexHash(block.Hash()),
+		hexUint64(block.Number()),
+		hexUint64(blockTimestampSeconds(block)),
+		index,
+		progress,
+		hexUint64(uint64(price)),
+	)
+	return &out
+}
 
-	var transactions interface{}
+func blockToRPCWithBackend(backend Backend, b *types.Block, fullTx bool) *rpcBlock {
+	var (
+		infos    []*corepb.TransactionInfo
+		gasPrice int64
+	)
+	if backend != nil && b != nil && b.Number() > 0 && len(b.Transactions()) > 0 {
+		if fetched, err := backend.GetTransactionInfoByBlockNum(b.Number()); err == nil {
+			infos = fetched
+		}
+		if fullTx {
+			gasPrice = blockEnergyFee(backend, b)
+		}
+	}
+	return blockToRPCWithInfo(b, fullTx, infos, gasPrice)
+}
+
+// blockToRPC converts a types.Block to the Ethereum JSON block object without
+// querying backend receipts (used by WebSocket newHeads notifications).
+func blockToRPC(b *types.Block, fullTx bool) *rpcBlock {
+	return blockToRPCWithInfo(b, fullTx, nil, 0)
+}
+
+func blockToRPCWithInfo(b *types.Block, fullTx bool, infos []*corepb.TransactionInfo, gasPrice int64) *rpcBlock {
+	txs := b.Transactions()
+	blockHashHex := hexHash(b.Hash())
+	blockNumHex := hexUint64(b.Number())
+	if gasPrice < 0 {
+		gasPrice = 0
+	}
+
+	var (
+		gasLimitInBlock uint64
+		gasUsedInBlock  uint64
+		transactions    interface{}
+	)
 	if fullTx {
-		list := make([]map[string]interface{}, len(txs))
+		gasPriceHex := hexUint64(uint64(gasPrice))
+		list := make([]rpcTransaction, len(txs))
 		for i, tx := range txs {
-			list[i] = txToRPC(tx.Proto(), tx.Hash(), b, i)
+			txPB := tx.Proto()
+			if fl := txPB.GetRawData().GetFeeLimit(); fl > 0 {
+				gasLimitInBlock += uint64(fl)
+			}
+			var energyUsed int64
+			if i < len(infos) && infos[i] != nil && infos[i].Receipt != nil && infos[i].Receipt.EnergyUsageTotal > 0 {
+				energyUsed = infos[i].Receipt.EnergyUsageTotal
+				gasUsedInBlock += uint64(energyUsed)
+			}
+			list[i] = txToRPCWithPrecomputed(txPB, tx.Hash(), blockHashHex, blockNumHex, i, energyUsed, gasPriceHex)
 		}
 		transactions = list
 	} else {
 		hashes := make([]string, len(txs))
 		for i, tx := range txs {
+			if fl := tx.Proto().GetRawData().GetFeeLimit(); fl > 0 {
+				gasLimitInBlock += uint64(fl)
+			}
+			if i < len(infos) && infos[i] != nil && infos[i].Receipt != nil && infos[i].Receipt.EnergyUsageTotal > 0 {
+				gasUsedInBlock += uint64(infos[i].Receipt.EnergyUsageTotal)
+			}
 			hashes[i] = hexHash(tx.Hash())
 		}
 		transactions = hashes
 	}
 
-	witnessAddr := b.WitnessAddress()
+	miner := zeroAddressHex
+	if b.Number() != 0 {
+		witnessAddr := b.WitnessAddress()
+		miner = hex20(witnessAddr[:])
+	}
 
-	return map[string]interface{}{
-		"hash":             hexHash(b.Hash()),
-		"parentHash":       hexHash(b.ParentHash()),
-		"number":           hexUint64(b.Number()),
-		"timestamp":        hexUint64(uint64(b.Timestamp() / 1000)), // ms → s
-		"miner":            fmt.Sprintf("0x%x", witnessAddr[:]),
-		"difficulty":       "0x0",
-		"totalDifficulty":  "0x0",
-		"extraData":        "0x",
-		"size":             "0x0",
-		"gasLimit":         "0x0",
-		"gasUsed":          "0x0",
-		"nonce":            "0x0000000000000000",
-		"sha3Uncles":       "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
-		"logsBloom":        "0x" + zeroBloom(),
-		"transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
-		"stateRoot":        hexHash(b.AccountStateRoot()),
-		"receiptsRoot":     "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
-		"uncles":           []string{},
-		"transactions":     transactions,
+	var sizeBytes uint64
+	if pb := b.Proto(); pb != nil {
+		sizeBytes = uint64(proto.Size(pb))
+	}
+
+	return &rpcBlock{
+		Hash:             blockHashHex,
+		ParentHash:       hexHash(b.ParentHash()),
+		Number:           blockNumHex,
+		Timestamp:        hexUint64(blockTimestampSeconds(b)),
+		Miner:            miner,
+		Difficulty:       "0x0",
+		TotalDifficulty:  "0x0",
+		ExtraData:        "0x",
+		Size:             hexUint64(sizeBytes),
+		GasLimit:         hexUint64(gasLimitInBlock),
+		GasUsed:          hexUint64(gasUsedInBlock),
+		Nonce:            "0x0000000000000000",
+		Sha3Uncles:       "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+		LogsBloom:        zeroBloomHex,
+		TransactionsRoot: hexHash(b.TransactionMerkleRoot()),
+		StateRoot:        hexHash(b.AccountStateRoot()),
+		ReceiptsRoot:     zeroHashHex,
+		Uncles:           emptyStringSlice,
+		Transactions:     transactions,
 	}
 }

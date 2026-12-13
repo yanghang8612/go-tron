@@ -1,10 +1,15 @@
 package jsonrpc
 
 import (
+	"compress/gzip"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/tronprotocol/go-tron/internal/rpc"
 )
 
 func TestAcceptsGzipRFC9110(t *testing.T) {
@@ -97,5 +102,83 @@ func TestGzipHTTPMiddlewareWeightsAndMultiHeader(t *testing.T) {
 		if gotGzip != tc.wantGzip {
 			t.Errorf("headers=%q: Content-Encoding=%q, wantGzip=%v", tc.headers, rec.Header().Get("Content-Encoding"), tc.wantGzip)
 		}
+	}
+}
+
+func TestGzipErrorResponseStripsTransferEncodingIdentity(t *testing.T) {
+	// Simulate an RPC error response >= 1 KiB (e.g. batch errors written via
+	// internal/rpc's error encoder, which sets Transfer-Encoding: identity and
+	// Content-Length before writing).
+	rpcSrv := rpc.NewServer()
+	defer rpcSrv.Stop()
+	h := gzipHTTPMiddleware(rpcSrv)
+
+	// Build a 30-item batch of unknown methods so the error JSON exceeds 1 KiB.
+	var sb strings.Builder
+	sb.WriteByte('[')
+	for i := 0; i < 30; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(`{"jsonrpc":"2.0","id":1,"method":"eth_nonexistentMethodForGzipTest"}`)
+	}
+	sb.WriteByte(']')
+
+	// Trigger internal/rpc's isErrorResponse=true path (batch too large exceeds 1 KiB,
+	// or direct handler setting Transfer-Encoding: identity + Content-Length).
+	direct := gzipHTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		payload := []byte(strings.Repeat(`{"jsonrpc":"2.0","id":1,"error":{"code":-32003,"message":"response too large"}},`, 20))
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", "9999")
+		w.Header().Set("Transfer-Encoding", "identity")
+		_, _ = w.Write(payload)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}))
+
+	for _, tc := range []struct {
+		name    string
+		handler http.Handler
+		body    string
+	}{
+		{name: "direct_rpc_error_headers", handler: direct, body: `{}`},
+		{name: "rpc_batch_error_response", handler: h, body: sb.String()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept-Encoding", "gzip")
+			rec := httptest.NewRecorder()
+			tc.handler.ServeHTTP(rec, req)
+
+			if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
+				t.Fatalf("Content-Encoding = %q, want gzip", got)
+			}
+			if got := rec.Header().Get("Content-Length"); got != "" {
+				t.Fatalf("Content-Length = %q, want empty", got)
+			}
+			if got := rec.Header().Get("Transfer-Encoding"); strings.EqualFold(got, "identity") || got != "" {
+				t.Fatalf("Transfer-Encoding = %q, want removed (never identity with gzip)", got)
+			}
+			zr, err := gzip.NewReader(rec.Body)
+			if err != nil {
+				t.Fatalf("gzip.NewReader: %v", err)
+			}
+			decoded, err := io.ReadAll(zr)
+			_ = zr.Close()
+			if err != nil {
+				t.Fatalf("gzip ReadAll: %v", err)
+			}
+			if len(decoded) < gzipMinResponseBytes {
+				t.Fatalf("decoded len = %d, want >= %d", len(decoded), gzipMinResponseBytes)
+			}
+			if tc.name == "rpc_batch_error_response" {
+				var out []map[string]any
+				if err := json.Unmarshal(decoded, &out); err != nil || len(out) != 30 {
+					t.Fatalf("expected 30 JSON-RPC responses, err=%v len=%d", err, len(out))
+				}
+			}
+		})
 	}
 }

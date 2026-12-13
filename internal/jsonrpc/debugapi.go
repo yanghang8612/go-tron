@@ -50,11 +50,15 @@ func (d *DebugAPI) TraceCall(ctx context.Context, tx callArgs, block *string, co
 	if err != nil {
 		return nil, err
 	}
+	val, err := parseCallValue(tx.Value)
+	if err != nil {
+		return nil, err
+	}
 	blockNumber, err := d.resolveTraceBlock(block)
 	if err != nil {
 		return nil, err
 	}
-	return d.backend.TraceCallContext(ctx, from, &to, callData, parseCallValue(tx.Value), blockNumber, config)
+	return d.backend.TraceCallContext(ctx, from, &to, callData, val, blockNumber, config)
 }
 
 // TraceTransaction serves debug_traceTransaction: re-execute a historical
@@ -103,12 +107,17 @@ func (d *DebugAPI) resolveTraceBlock(block *string) (*uint64, error) {
 	if block == nil || *block == "" {
 		return nil, nil
 	}
-	num, err := parseBlockLookupParam(*block, d.backend.SolidifiedBlockNum)
+	num, kind, err := parseBlockTag(*block)
 	if err != nil {
 		return nil, err
 	}
-	if num == ^uint64(0) { // "latest"/"pending" sentinel
+	switch kind {
+	case blockTagLatest:
 		return nil, nil
+	case blockTagFinalized:
+		solid := d.backend.SolidifiedBlockNum()
+		return &solid, nil
+	default:
+		return &num, nil
 	}
-	return &num, nil
 }

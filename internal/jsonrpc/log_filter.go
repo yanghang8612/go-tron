@@ -1,12 +1,16 @@
 package jsonrpc
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/tronprotocol/go-tron/common"
 )
+
+// maxFilterTopics is the maximum number of indexed topic positions in EVM/TVM logs.
+const maxFilterTopics = 4
 
 // logFilterArgs is the eth log filter object. Address and Topics are kept raw
 // because each is polymorphic: address is string|[]string and topics is an
@@ -52,9 +56,8 @@ func (l LogQueryLimits) normalized() LogQueryLimits {
 
 // parseLogFilterJSON parses an eth filter object into the shared LogFilter
 // shape used by eth_getLogs, eth_newFilter, and log subscriptions. When
-// resolveLatest is nil, "latest"/"pending" tags remain as the parseBlockParam
-// sentinel; this preserves subscription filter behavior, which does not bind
-// a backend head at subscription creation time.
+// resolveLatest is nil, "latest"/"pending" tags leave the corresponding bound
+// open (nil) so subscription filters do not bind a backend head at creation time.
 func parseLogFilterJSON(raw json.RawMessage, resolveLatest func() uint64) (LogFilter, error) {
 	return parseLogFilterJSONWithLimits(raw, resolveLatest, DefaultLogQueryLimits())
 }
@@ -77,71 +80,110 @@ func logFilterFromArgsWithLimits(obj logFilterArgs, resolveLatest, resolveFinali
 		(strings.EqualFold(obj.FromBlock, "finalized") || strings.EqualFold(obj.ToBlock, "finalized")) {
 		return LogFilter{}, &invalidParamsError{message: "invalid block range"}
 	}
-	parseRangeBound := func(tag string) (uint64, error) {
-		if strings.EqualFold(tag, "finalized") {
-			return resolveFinalized(), nil
+	parseRangeBound := func(tag string) (*uint64, error) {
+		height, kind, err := parseBlockTag(tag)
+		if err != nil {
+			return nil, err
 		}
-		height, err := parseBlockParam(tag)
-		if height == ^uint64(0) && resolveLatest != nil {
-			height = resolveLatest()
+		switch kind {
+		case blockTagFinalized:
+			if resolveFinalized == nil {
+				return nil, &invalidParamsError{message: "invalid block range"}
+			}
+			n := resolveFinalized()
+			return &n, nil
+		case blockTagLatest:
+			if resolveLatest == nil {
+				return nil, nil
+			}
+			n := resolveLatest()
+			return &n, nil
+		default:
+			return &height, nil
 		}
-		return height, err
 	}
 
 	filter := LogFilter{}
 	if obj.BlockHash != "" {
-		var h common.Hash
-		copy(h[:], common.FromHex(obj.BlockHash))
+		h, err := parseHash32Param(obj.BlockHash, "blockHash")
+		if err != nil {
+			return filter, err
+		}
 		filter.BlockHash = &h
 	} else {
 		if obj.FromBlock != "" {
 			n, err := parseRangeBound(obj.FromBlock)
 			if err != nil {
-				return filter, fmt.Errorf("invalid fromBlock: %w", err)
+				return filter, &invalidParamsError{message: fmt.Sprintf("invalid fromBlock: %v", err)}
 			}
-			filter.FromBlock = &n
+			filter.FromBlock = n
 		}
 		if obj.ToBlock != "" {
 			n, err := parseRangeBound(obj.ToBlock)
 			if err != nil {
-				return filter, fmt.Errorf("invalid toBlock: %w", err)
+				return filter, &invalidParamsError{message: fmt.Sprintf("invalid toBlock: %v", err)}
 			}
-			filter.ToBlock = &n
+			filter.ToBlock = n
 		}
 	}
 
-	if len(obj.Address) > 0 && string(obj.Address) != "null" {
-		addresses, err := parseFilterAddresses(obj.Address)
+	if trimmedAddr := bytes.TrimSpace(obj.Address); len(trimmedAddr) > 0 && !bytes.Equal(trimmedAddr, []byte("null")) {
+		addresses, err := parseFilterAddresses(trimmedAddr)
 		if err != nil {
 			return filter, err
 		}
 		filter.Addresses = addresses
 	}
 
-	if len(obj.Topics) > 0 && string(obj.Topics) != "null" {
+	if trimmedTopics := bytes.TrimSpace(obj.Topics); len(trimmedTopics) > 0 && !bytes.Equal(trimmedTopics, []byte("null")) {
 		var rawTopics []json.RawMessage
-		if err := json.Unmarshal(obj.Topics, &rawTopics); err == nil {
-			filter.Topics = make([][]common.Hash, len(rawTopics))
-			for i, rt := range rawTopics {
-				if string(rt) == "null" {
-					continue
-				}
+		if err := json.Unmarshal(trimmedTopics, &rawTopics); err != nil {
+			return filter, &invalidParamsError{message: "invalid topics"}
+		}
+		if len(rawTopics) > maxFilterTopics {
+			return filter, &invalidParamsError{message: fmt.Sprintf("exceed max topic slots: %d", maxFilterTopics)}
+		}
+		filter.Topics = make([][]common.Hash, len(rawTopics))
+		for i, rt := range rawTopics {
+			trimmed := bytes.TrimSpace(rt)
+			if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+				continue
+			}
+			switch trimmed[0] {
+			case '"':
 				var single string
-				var multi []string
-				if json.Unmarshal(rt, &single) == nil {
-					var h common.Hash
-					copy(h[:], common.FromHex(single))
-					filter.Topics[i] = []common.Hash{h}
-				} else if json.Unmarshal(rt, &multi) == nil {
-					if len(multi) > limits.MaxSubTopics {
-						return filter, &invalidParamsError{message: fmt.Sprintf("exceed max topics: %d", limits.MaxSubTopics)}
-					}
-					for _, s := range multi {
-						var h common.Hash
-						copy(h[:], common.FromHex(s))
-						filter.Topics[i] = append(filter.Topics[i], h)
-					}
+				if err := json.Unmarshal(trimmed, &single); err != nil {
+					return filter, &invalidParamsError{message: fmt.Sprintf("invalid topic at index %d", i)}
 				}
+				h, err := parseHash32Param(single, fmt.Sprintf("topic at index %d", i))
+				if err != nil {
+					return filter, err
+				}
+				filter.Topics[i] = []common.Hash{h}
+			case '[':
+				var rawMulti []json.RawMessage
+				if err := json.Unmarshal(trimmed, &rawMulti); err != nil {
+					return filter, &invalidParamsError{message: fmt.Sprintf("invalid topic at index %d", i)}
+				}
+				if len(rawMulti) > limits.MaxSubTopics {
+					return filter, &invalidParamsError{message: fmt.Sprintf("exceed max topics: %d", limits.MaxSubTopics)}
+				}
+				hashes := make([]common.Hash, 0, len(rawMulti))
+				for _, elem := range rawMulti {
+					elemTrim := bytes.TrimSpace(elem)
+					var s string
+					if len(elemTrim) == 0 || elemTrim[0] != '"' || json.Unmarshal(elemTrim, &s) != nil {
+						return filter, &invalidParamsError{message: fmt.Sprintf("invalid topic at index %d", i)}
+					}
+					h, err := parseHash32Param(s, fmt.Sprintf("topic at index %d", i))
+					if err != nil {
+						return filter, err
+					}
+					hashes = append(hashes, h)
+				}
+				filter.Topics[i] = hashes
+			default:
+				return filter, &invalidParamsError{message: fmt.Sprintf("invalid topic at index %d", i)}
 			}
 		}
 	}

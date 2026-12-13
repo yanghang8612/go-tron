@@ -197,7 +197,8 @@ func hasStarStringParam(fields *ast.FieldList) bool {
 		return false
 	}
 	for _, field := range fields.List {
-		if jsonRPCExprTypeName(field.Type) == "*string" {
+		switch jsonRPCExprTypeName(field.Type) {
+		case "*string", "*blockNumberOrHashArg":
 			return true
 		}
 	}
@@ -351,7 +352,8 @@ func isJSONRPCAllowedBackendHelperArgument(parent ast.Node, expr ast.Expr) bool 
 		return false
 	}
 	switch ident.Name {
-	case "blockByNumberOrHash", "blockReceiptsToRPC", "getTransactionReceiptRPC":
+	case "blockByNumberOrHash", "blockReceiptsToRPC", "getTransactionReceiptRPC",
+		"blockToRPCWithBackend", "txToRPCWithBackend", "transactionByBlockIndexWithBackend":
 		return true
 	default:
 		return false

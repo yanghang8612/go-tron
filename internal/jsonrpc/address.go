@@ -1,6 +1,7 @@
 package jsonrpc
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,10 @@ import (
 
 	"github.com/tronprotocol/go-tron/common"
 )
+
+// MaxFilterAddresses caps the number of addresses accepted in a single log
+// filter query or subscription to prevent O(logs * addresses) DoS amplification.
+const MaxFilterAddresses = 1000
 
 // invalidParamsError makes validation failures retain the JSON-RPC -32602
 // code when they pass through the reflection-based RPC server.
@@ -79,15 +84,31 @@ func parseLogAddress(input string) (common.Address, error) {
 	return id.Address(common.AddressPrefixMainnet), nil
 }
 
+// parseHash32Param strictly validates a 32-byte (64 hex char) hash with an
+// optional lowercase "0x" prefix, returning -32602 on malformed or wrong-length
+// input rather than silently zeroing or left-aligning.
+func parseHash32Param(input, name string) (common.Hash, error) {
+	hexInput := strings.TrimPrefix(input, "0x")
+	if len(hexInput) != common.HashLength*2 {
+		return common.Hash{}, &invalidParamsError{message: fmt.Sprintf("invalid %s: %s", name, input)}
+	}
+	var h common.Hash
+	if _, err := hex.Decode(h[:], []byte(hexInput)); err != nil {
+		return common.Hash{}, &invalidParamsError{message: fmt.Sprintf("invalid %s: %s", name, input)}
+	}
+	return h, nil
+}
+
 // parseFilterAddresses handles the string-or-array address field shared by
 // eth_getLogs, eth_newFilter, and WebSocket log subscriptions.
 func parseFilterAddresses(raw []byte) ([]common.Address, error) {
-	if len(raw) == 0 || string(raw) == "null" {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
 	}
 
 	var single string
-	if err := json.Unmarshal(raw, &single); err == nil {
+	if err := json.Unmarshal(trimmed, &single); err == nil {
 		addr, err := parseLogAddress(single)
 		if err != nil {
 			return nil, err
@@ -96,8 +117,11 @@ func parseFilterAddresses(raw []byte) ([]common.Address, error) {
 	}
 
 	var inputs []string
-	if err := json.Unmarshal(raw, &inputs); err != nil {
+	if err := json.Unmarshal(trimmed, &inputs); err != nil {
 		return nil, &invalidParamsError{message: "invalid addresses in query"}
+	}
+	if len(inputs) > MaxFilterAddresses {
+		return nil, &invalidParamsError{message: fmt.Sprintf("exceed max addresses: %d", MaxFilterAddresses)}
 	}
 	addresses := make([]common.Address, 0, len(inputs))
 	for i, input := range inputs {
