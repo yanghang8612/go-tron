@@ -60,15 +60,21 @@ func (s *StateDB) BeginDomainChangeStageWithConfig(writer ethdb.KeyValueWriter, 
 	if s.domainCaptureHasUnpublishedStage && hasSurvivingWork {
 		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage while unpublished buffered changes starting at mark %d remain un-flushed; publish existing stage or use BeginDomainChangeStageFromMark", s.domainCaptureUnpublishedStageStartMark)
 	}
-	// R22-P1-03: Reject implicit stage creation when preserved unconsumed
-	// no-journal inputs coexist with surviving journal entries not covered by a
-	// matching checkpoint, preventing the journaled prefix from being skipped.
+	// R22-P1-03 / R24-P1-01: Reject implicit stage creation when preserved
+	// unconsumed no-journal inputs coexist with surviving journal entries not
+	// covered by a matching checkpoint, or when unreplayable disabled-capture
+	// mutations precede surviving no-journal inputs (even on an empty journal).
 	if hasSurvivingNoJournal && s.journal.length() > 0 &&
 		!(s.domainPublishCheckpoint.hasAcceptedState() &&
 			s.domainPublishCheckpoint.blockNum == txRange.BlockNum &&
 			s.domainPublishCheckpoint.blockHash == tcommon.Hash(txRange.BlockHash) &&
 			s.domainPublishCheckpoint.publishedMark == s.journal.length()) {
 		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage while unconsumed no-journal inputs coexist with surviving journal prefix (len=%d); use BeginDomainChangeStageFromMark", s.journal.length())
+	}
+	if hasSurvivingNoJournal || s.disabledCaptureUnreplayableNoJournal {
+		if err := s.checkReconstructionReplayableFromMark(0); err != nil {
+			return nil, err
+		}
 	}
 	// R19-P1-04 / R20-P1-02 / R20-P2-01: Reject reusing ANY writer recorded
 	// stale for this block height (keyed by blockNum only).
@@ -92,6 +98,29 @@ func (s *StateDB) BeginDomainChangeStageWithConfig(writer ethdb.KeyValueWriter, 
 		if s.domainPublishCheckpoint.hasWrittenRows && s.domainPublishCheckpoint.writer != nil && compareKVWriters(writer, s.domainPublishCheckpoint.writer) != kvWriterDifferent {
 			return nil, fmt.Errorf("state domain change stage: cannot reuse writer containing published history for block %d under a different block hash; supply a fresh writer", txRange.BlockNum)
 		}
+	}
+	// R24-P2-04: Validate same-block copied published prefix continuation when
+	// reusing parent's written writer on a Copy() (never overwriting seq 1).
+	inheritCopiedPrefix, err := s.validateCopiedPublishedPrefixForInit(writer, txRange.BlockNum, tcommon.Hash(txRange.BlockHash), txRange.BeginTxNum, txRange.EndTxNum, true, cfg.WriteBlock != nil, true)
+	if err != nil {
+		return nil, err
+	}
+	if inheritCopiedPrefix {
+		if s.journal.length() > 0 {
+			return nil, fmt.Errorf("state domain change stage: copied block %d has surviving journal entries (len=%d) over published prefix; use BeginDomainChangeStageFromMark", txRange.BlockNum, s.journal.length())
+		}
+		if err := s.beginDomainChangeJournalCaptureFromMarkInternal(writer, txRange.BlockNum, tcommon.Hash(txRange.BlockHash), txRange.BeginTxNum, txRange.EndTxNum, 0, true, cfg.WriteBlock != nil); err != nil {
+			return nil, err
+		}
+		st := &DomainChangeStage{
+			state:        s,
+			publisher:    NewStateDomainChangeRunner(writer, cfg),
+			tx:           *txRange,
+			captureEpoch: s.captureEpoch,
+		}
+		s.domainCaptureActiveStage = st
+		s.domainCaptureActiveStageRev = 0
+		return st, nil
 	}
 	s.BeginDomainChangeJournalCapture(writer, txRange.BlockNum, tcommon.Hash(txRange.BlockHash), txRange.BeginTxNum, txRange.EndTxNum)
 	st := &DomainChangeStage{

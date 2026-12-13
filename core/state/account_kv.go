@@ -2906,6 +2906,10 @@ func (s *StateDB) stageStorageCommitWithPrev(obj *stateObject, rowKey, value tco
 // when supplied. Commit planning sizes one shared arena for all dirty storage
 // slots, replacing one tiny allocation per slot with one allocation per block.
 func (s *StateDB) stageStorageCommitWithPrevArena(obj *stateObject, rowKey, value tcommon.Hash, deleted bool, origin storageOrigin, arena *[]byte) bool {
+	return s.stageStorageCommitWithPrevArenaUndo(obj, rowKey, value, deleted, origin, arena, nil)
+}
+
+func (s *StateDB) stageStorageCommitWithPrevArenaUndo(obj *stateObject, rowKey, value tcommon.Hash, deleted bool, origin storageOrigin, arena *[]byte, undo *[]commitPlanKVUndo) bool {
 	var lookup [2 + tcommon.HashLength]byte
 	binary.BigEndian.PutUint16(lookup[:2], uint16(kvdomains.ContractStorage))
 	copy(lookup[2:], rowKey[:])
@@ -2938,6 +2942,13 @@ func (s *StateDB) stageStorageCommitWithPrevArena(obj *stateObject, rowKey, valu
 		} else {
 			s.setKVEntryPrev(&entry, origin.value[:], origin.exists)
 		}
+	}
+	if undo != nil {
+		*undo = append(*undo, commitPlanKVUndo{
+			mapKey:  mk,
+			hadPrev: dirty,
+			prev:    prevDirty,
+		})
 	}
 	obj.setKVDirty(mk, entry)
 	return true
@@ -3412,6 +3423,5 @@ func (s *StateDB) writeAccountKVGeneration(obj *stateObject, commitment *DomainC
 		return err
 	}
 	commitment.recordKVGenerationTouch(obj.address)
-	obj.accountKVGenerationDirty = false
 	return nil
 }
