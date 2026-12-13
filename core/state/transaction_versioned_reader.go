@@ -52,7 +52,11 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 						continue
 					}
 					if !obj.created && !obj.deleted && (!hasFullLocalAccount(obj) || !obj.codeDirty || !obj.accountKVGenerationDirty) {
-						s.reloadDurableAccountFieldsForUnbind(addr, obj)
+						if s.reloadDurableAccountFieldsForUnbind(addr, obj) {
+							delete(s.stateObjects, addr)
+							delete(s.dirtyObjects, addr)
+							continue
+						}
 					}
 				}
 			}
@@ -97,6 +101,64 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 				}
 			}
 		}
+		// Scrub journal-owned speculative before-images captured while bound to
+		// a versioned reader so subsequent Snapshot/Revert or temporal history
+		// collection never resurrects speculative pre-images after unbind.
+		if leavingVersioned && s.journal != nil {
+			for i, entry := range s.journal.entries {
+				switch e := entry.(type) {
+				case *storageChange:
+					if e != nil {
+						e.needDurablePrev = true
+						e.prevRaw = nil
+						e.prevRawExists = false
+						e.hasPrevRaw = false
+					}
+				case storageOverlayClearChange:
+					e.prevOrigin.loaded = false
+					e.prevOrigin.physical = nil
+					e.prevOrigin.reconciledOpt = false
+					e.prevOrigin.reconciledAddrHash = tcommon.Hash{}
+					s.journal.entries[i] = e
+				case kvChange:
+					if e.hadEntry && e.prevEntry.prevLoaded {
+						e.prevEntry.prevLoaded = false
+						e.prevEntry.prev = nil
+						e.prevEntry.prevExists = false
+						s.journal.entries[i] = e
+					}
+				case *kvChange:
+					if e != nil && e.hadEntry && e.prevEntry.prevLoaded {
+						e.prevEntry.prevLoaded = false
+						e.prevEntry.prev = nil
+						e.prevEntry.prevExists = false
+					}
+				case contractMetadataKVChange:
+					if e.hadEntry && e.prevEntry.prevLoaded {
+						e.prevEntry.prevLoaded = false
+						e.prevEntry.prev = nil
+						e.prevEntry.prevExists = false
+						s.journal.entries[i] = e
+					}
+				case kvResetChange:
+					for slot, origin := range e.prevDirtyStorage {
+						origin.loaded = false
+						origin.physical = nil
+						origin.reconciledOpt = false
+						origin.reconciledAddrHash = tcommon.Hash{}
+						e.prevDirtyStorage[slot] = origin
+					}
+					for mk, kv := range e.prevDirty {
+						if kv.prevLoaded {
+							kv.prevLoaded = false
+							kv.prev = nil
+							kv.prevExists = false
+							e.prevDirty[mk] = kv
+						}
+					}
+				}
+			}
+		}
 	}
 	s.transactionVersionedReader = reader
 	s.transactionVersionedTxIndex = txIndex
@@ -119,7 +181,7 @@ func hasFullLocalAccount(obj *stateObject) bool {
 	return obj.accountDirty && (obj.localAccountFields == 0 || obj.localAccountFields&localAccFieldFull != 0)
 }
 
-func localAccountFieldBit(field TransactionAccountField) uint16 {
+func localAccountFieldBit(field TransactionAccountField) uint32 {
 	switch field {
 	case TransactionAccountFieldAccountType:
 		return localAccFieldAccountType
@@ -146,7 +208,7 @@ func localAccountFieldBit(field TransactionAccountField) uint16 {
 	}
 }
 
-func mergeLocalAccountScalarFields(dst, local *types.Account, mask uint16) {
+func mergeLocalAccountFields(dst, local *types.Account, mask uint32) {
 	if dst == nil || local == nil || mask == 0 {
 		return
 	}
@@ -180,6 +242,60 @@ func mergeLocalAccountScalarFields(dst, local *types.Account, mask uint16) {
 	if mask&localAccFieldNetWindow != 0 {
 		dst.SetNetWindow(local.RawNetWindowSize(), local.NetWindowOptimized())
 	}
+	if mask&localAccFieldIsWitness != 0 {
+		dst.SetIsWitness(local.IsWitness())
+	}
+	if mask&localAccFieldOldTronPower != 0 {
+		dst.SetOldTronPower(local.Proto().GetOldTronPower())
+	}
+	if mask&localAccFieldAccountName != 0 {
+		dst.SetAccountName(local.AccountName())
+	}
+	if mask&localAccFieldAccountId != 0 {
+		dst.SetAccountId(local.AccountId())
+	}
+	if mask&localAccFieldCreateTime != 0 {
+		dst.SetCreateTime(local.Proto().GetCreateTime())
+	}
+	if mask&localAccFieldAssetIssued != 0 {
+		dstPB := dst.Proto()
+		srcPB := local.Proto()
+		dstPB.AssetIssuedName = bytes.Clone(srcPB.GetAssetIssuedName())
+		dstPB.AssetIssued_ID = bytes.Clone(srcPB.GetAssetIssued_ID())
+	}
+	if mask&localAccFieldDelegatedV1Bandwidth != 0 {
+		dst.SetDelegatedFrozenBandwidth(local.DelegatedFrozenBandwidth())
+	}
+	if mask&localAccFieldAcquiredDelegatedV1Bandwidth != 0 {
+		dst.SetAcquiredDelegatedFrozenBandwidth(local.AcquiredDelegatedFrozenBandwidth())
+	}
+	if mask&localAccFieldDelegatedV2Bandwidth != 0 {
+		dst.SetDelegatedFrozenV2BalanceForBandwidth(local.DelegatedFrozenV2BalanceForBandwidth())
+	}
+	if mask&localAccFieldAcquiredDelegatedV2Bandwidth != 0 {
+		dst.SetAcquiredDelegatedFrozenV2BalanceForBandwidth(local.AcquiredDelegatedFrozenV2BalanceForBandwidth())
+	}
+}
+
+func hasLiveKVDirtyEntry(kv map[string]kvEntry) bool {
+	for _, entry := range kv {
+		if !entry.deleted {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLiveDirtyStorage(obj *stateObject) bool {
+	if obj == nil {
+		return false
+	}
+	for slot := range obj.dirtyStorage {
+		if obj.storage[slot].value != (tcommon.Hash{}) {
+			return true
+		}
+	}
+	return false
 }
 
 func clearCleanCodeCacheIfHashChanged(obj *stateObject, newCodeHash tcommon.Hash) {
@@ -194,21 +310,35 @@ func clearCleanCodeCacheIfHashChanged(obj *stateObject, newCodeHash tcommon.Hash
 	obj.codeHash = newCodeHash
 }
 
-func (s *StateDB) reloadDurableAccountFieldsForUnbind(addr tcommon.Address, obj *stateObject) {
+// reloadDurableAccountFieldsForUnbind reloads durable base account fields onto
+// a hydrated stateObject when unbinding or rebinding a versioned reader. It
+// returns true when the durable account is absent and no material local writes
+// remain, signaling the caller to evict the object instead of fabricating an
+// empty live account.
+func (s *StateDB) reloadDurableAccountFieldsForUnbind(addr tcommon.Address, obj *stateObject) bool {
 	if s == nil || obj == nil {
-		return
+		return false
 	}
 	raw, exists, err := s.readStateAccountLatestForHydration(addr)
 	if err != nil {
 		s.setError(fmt.Errorf("reload durable account %s on versioned reader unbind: %w", addr.Hex(), err))
-		return
+		return false
 	}
 	fullLocal := hasFullLocalAccount(obj)
 	if !exists || len(raw) == 0 {
+		// Tombstone-only kvDirty or zero-only dirtyStorage on an absent durable
+		// account are physical no-ops: evict the speculatively hydrated object
+		// rather than fabricating an empty live Account.
+		hasMaterialLocal := obj.accountDirty || obj.codeDirty || obj.contractMetaDirty ||
+			obj.accountKVGenerationDirty || obj.selfDestructed ||
+			hasLiveKVDirtyEntry(obj.kvDirty) || hasLiveDirtyStorage(obj)
+		if !hasMaterialLocal {
+			return true
+		}
 		if !fullLocal {
 			baseAcc := types.NewAccount(addr, corepb.AccountType_Normal)
 			if obj.accountDirty && obj.localAccountFields != 0 {
-				mergeLocalAccountScalarFields(baseAcc, obj.account, obj.localAccountFields)
+				mergeLocalAccountFields(baseAcc, obj.account, obj.localAccountFields)
 			}
 			obj.account = baseAcc
 			obj.accountProto = nil
@@ -223,13 +353,13 @@ func (s *StateDB) reloadDurableAccountFieldsForUnbind(addr tcommon.Address, obj 
 		}
 		clearCleanCodeCacheIfHashChanged(obj, tcommon.Hash{})
 		obj.accountKVRoot = EmptyKVRoot
-		return
+		return false
 	}
 	ownedData := bytes.Clone(raw)
 	fields, decodeErr := splitStateAccountV3(ownedData)
 	if decodeErr != nil {
 		s.setError(fmt.Errorf("decode durable account %s on versioned reader unbind: %w", addr.Hex(), decodeErr))
-		return
+		return false
 	}
 	var kvRoot, codeHash tcommon.Hash
 	copy(kvRoot[:], fields.accountKVRoot)
@@ -238,10 +368,10 @@ func (s *StateDB) reloadDurableAccountFieldsForUnbind(addr tcommon.Address, obj 
 		acc, decodeErr := types.UnmarshalAccountStorageCoreV4(fields.accountProto, addr)
 		if decodeErr != nil {
 			s.setError(fmt.Errorf("decode durable account core %s on versioned reader unbind: %w", addr.Hex(), decodeErr))
-			return
+			return false
 		}
 		if obj.accountDirty && obj.localAccountFields != 0 {
-			mergeLocalAccountScalarFields(acc, obj.account, obj.localAccountFields)
+			mergeLocalAccountFields(acc, obj.account, obj.localAccountFields)
 			obj.account = acc
 			obj.accountProto = nil
 			obj.accountProtoLoaded = false
@@ -260,6 +390,7 @@ func (s *StateDB) reloadDurableAccountFieldsForUnbind(addr tcommon.Address, obj 
 		obj.accountKVGeneration = fields.accountKVGeneration
 	}
 	clearCleanCodeCacheIfHashChanged(obj, codeHash)
+	return false
 }
 
 func (s *StateDB) readTransactionVersionedValue(key TransactionAccessKey) (TransactionWriteValue, int, bool) {
@@ -301,7 +432,7 @@ func (s *StateDB) hydrateTransactionVersionedAccount(addr tcommon.Address, obj *
 		if obj != nil && (obj.dirty || obj.accountDirty || obj.created || obj.deleted || len(obj.kvDirty) > 0 || len(obj.dirtyStorage) > 0 || obj.contractMetaDirty || obj.codeDirty || obj.accountKVGenerationDirty) {
 			if !hasFullLocalAccount(obj) {
 				if obj.accountDirty && obj.localAccountFields != 0 {
-					mergeLocalAccountScalarFields(account, obj.account, obj.localAccountFields)
+					mergeLocalAccountFields(account, obj.account, obj.localAccountFields)
 					obj.account = account
 					obj.invalidateAccountProto()
 				} else {
@@ -579,6 +710,7 @@ func (s *StateDB) overlayTransactionVersionedAccountKVEntries(owner tcommon.Addr
 			coveredUntil uint64
 			coveredBroke bool
 		)
+		const maxUnfrozenV2VersionedProbeSteps = 1 << 16
 		for _, start := range starts {
 			if coveredValid && start <= coveredUntil {
 				if coveredBroke {
@@ -591,7 +723,7 @@ func (s *StateDB) overlayTransactionVersionedAccountKVEntries(owner tcommon.Addr
 			}
 			broke := false
 			lastSeq := start
-			for step := uint64(0); step < 64; step++ {
+			for step := uint64(0); step < maxUnfrozenV2VersionedProbeSteps; step++ {
 				if step > math.MaxUint64-start {
 					break
 				}

@@ -1062,18 +1062,23 @@ func (s CommitStats) Total() time.Duration {
 }
 
 type domainChangeSetCapture struct {
-	writer          ethdb.KeyValueWriter
-	blockNum        uint64
-	blockHash       tcommon.Hash
-	beginTxNum      uint64
-	endTxNum        uint64
-	txNum           uint64
-	seq             uint64
-	journalMark     int
-	captureAtCommit bool
-	enabled         bool
-	scratch         *domainChangeCollectScratch
-	arena           *domainChangeBlockArena
+	writer                   ethdb.KeyValueWriter
+	blockNum                 uint64
+	blockHash                tcommon.Hash
+	beginTxNum               uint64
+	endTxNum                 uint64
+	txNum                    uint64
+	seq                      uint64
+	journalMark              int
+	captureAtCommit          bool
+	enabled                  bool
+	scratch                  *domainChangeCollectScratch
+	arena                    *domainChangeBlockArena
+	flushedPhysicalKV        map[flushedPhysicalKVKey]flushedPhysicalKVState
+	flushedStorageSlots      map[flushedStorageSlotKey]tcommon.Hash
+	pendingFlushedPhysicalKV []pendingFlushedPhysicalKV
+	pendingFlushedSlots      []pendingFlushedStorageSlot
+	pendingResetClears       []flushedAddrGenKey
 }
 
 func (c *domainChangeSetCapture) ensureArena() *domainChangeBlockArena {
@@ -2089,7 +2094,7 @@ func (s *StateDB) SubTRC10BalanceFinal(addr tcommon.Address, name []byte, tokenI
 // read time — or the conformance digest diverges at the issuance block.
 func (s *StateDB) SetAssetIssued(addr tcommon.Address, name []byte, id string) {
 	obj := s.getOrCreateAccount(addr)
-	s.journalAccount(addr, obj)
+	s.journalAccountWithMask(addr, obj, localAccFieldAssetIssued)
 	pb := obj.account.Proto()
 	pb.AssetIssuedName = name
 	pb.AssetIssued_ID = []byte(id)
@@ -2206,7 +2211,7 @@ func (s *StateDB) ClearV2Freeze(addr tcommon.Address) {
 	if err := s.materializeAccountResource(obj); err != nil {
 		return
 	}
-	s.journalAccount(addr, obj)
+	s.journalAccountWithMask(addr, obj, localAccFieldNetUsage|localAccFieldNetWindow)
 	_ = s.clearAccountFrozenV2(obj)
 	obj.account.SetNetUsage(0)
 	obj.account.SetNewNetWindowSize(0)
@@ -2364,7 +2369,7 @@ func (s *StateDB) FreezeV1DelegatedBandwidth(owner, receiver tcommon.Address, am
 	if ownerObj == nil {
 		return
 	}
-	s.journalAccount(owner, ownerObj)
+	s.journalAccountWithMask(owner, ownerObj, localAccFieldDelegatedV1Bandwidth)
 	ownerObj.account.SetDelegatedFrozenBandwidth(ownerObj.account.DelegatedFrozenBandwidth() + amount)
 	ownerObj.markDirty()
 
@@ -2372,7 +2377,7 @@ func (s *StateDB) FreezeV1DelegatedBandwidth(owner, receiver tcommon.Address, am
 	if recvObj == nil {
 		return
 	}
-	s.journalAccount(receiver, recvObj)
+	s.journalAccountWithMask(receiver, recvObj, localAccFieldAcquiredDelegatedV1Bandwidth)
 	recvObj.account.SetAcquiredDelegatedFrozenBandwidth(recvObj.account.AcquiredDelegatedFrozenBandwidth() + amount)
 	recvObj.markDirty()
 }
@@ -2382,7 +2387,7 @@ func (s *StateDB) UnfreezeV1DelegatedBandwidth(owner, receiver tcommon.Address, 
 	if ownerObj == nil {
 		return
 	}
-	s.journalAccount(owner, ownerObj)
+	s.journalAccountWithMask(owner, ownerObj, localAccFieldDelegatedV1Bandwidth)
 	ownerObj.account.SetDelegatedFrozenBandwidth(ownerObj.account.DelegatedFrozenBandwidth() - amount)
 	ownerObj.markDirty()
 
@@ -2390,7 +2395,7 @@ func (s *StateDB) UnfreezeV1DelegatedBandwidth(owner, receiver tcommon.Address, 
 	if recvObj == nil {
 		return
 	}
-	s.journalAccount(receiver, recvObj)
+	s.journalAccountWithMask(receiver, recvObj, localAccFieldAcquiredDelegatedV1Bandwidth)
 	v := recvObj.account.AcquiredDelegatedFrozenBandwidth() - amount
 	if v < 0 {
 		v = 0
@@ -2458,7 +2463,7 @@ func (s *StateDB) UnfreezeV1DelegatedOwner(owner tcommon.Address, amount int64, 
 	}
 	switch resource {
 	case corepb.ResourceCode_BANDWIDTH:
-		s.journalAccount(owner, obj)
+		s.journalAccountWithMask(owner, obj, localAccFieldDelegatedV1Bandwidth)
 		obj.account.SetDelegatedFrozenBandwidth(obj.account.DelegatedFrozenBandwidth() - amount)
 		obj.markDirty()
 	case corepb.ResourceCode_ENERGY:
@@ -2483,7 +2488,7 @@ func (s *StateDB) DecrementReceiverAcquired(receiver tcommon.Address, amount int
 	var acquired int64
 	switch resource {
 	case corepb.ResourceCode_BANDWIDTH:
-		s.journalAccount(receiver, obj)
+		s.journalAccountWithMask(receiver, obj, localAccFieldAcquiredDelegatedV1Bandwidth)
 		acquired = obj.account.AcquiredDelegatedFrozenBandwidth()
 	case corepb.ResourceCode_ENERGY:
 		if err := s.materializeAccountResource(obj); err != nil {
@@ -2833,7 +2838,7 @@ func (s *StateDB) SetAccountType(addr tcommon.Address, accountType corepb.Accoun
 // where create_time is irrelevant.
 func (s *StateDB) CreateAccount(addr tcommon.Address, accountType corepb.AccountType) *types.Account {
 	obj := s.getOrCreateAccount(addr)
-	s.journalAccount(addr, obj)
+	s.journalAccountWithMask(addr, obj, localAccFieldAccountType)
 	obj.account.SetAccountType(accountType)
 	obj.markDirty()
 	return obj.account
@@ -2855,7 +2860,7 @@ func (s *StateDB) CreateAccount(addr tcommon.Address, accountType corepb.Account
 // values — every actuator call site already does this.
 func (s *StateDB) CreateAccountWithTime(addr tcommon.Address, accountType corepb.AccountType, createTime int64) *types.Account {
 	obj := s.getOrCreateAccount(addr)
-	s.journalAccount(addr, obj)
+	s.journalAccountWithMask(addr, obj, localAccFieldAccountType|localAccFieldCreateTime)
 	obj.account.SetAccountType(accountType)
 	obj.account.SetCreateTime(createTime)
 	obj.markDirty()
@@ -2873,7 +2878,7 @@ func (s *StateDB) ClearAcquiredDelegatedResource(addr tcommon.Address) {
 	if err := s.materializeAccountResource(obj); err != nil {
 		return
 	}
-	s.journalAccount(addr, obj)
+	s.journalAccountWithMask(addr, obj, localAccFieldAcquiredDelegatedV1Bandwidth|localAccFieldAcquiredDelegatedV2Bandwidth)
 	pb := obj.account.Proto()
 	pb.AcquiredDelegatedFrozenBalanceForBandwidth = 0
 	pb.AcquiredDelegatedFrozenV2BalanceForBandwidth = 0
@@ -2900,7 +2905,7 @@ func (s *StateDB) SetIsWitness(addr tcommon.Address, isWitness bool) {
 	if obj == nil {
 		return
 	}
-	s.journalAccount(addr, obj)
+	s.journalAccountWithMask(addr, obj, localAccFieldIsWitness)
 	obj.account.SetIsWitness(isWitness)
 	obj.markDirty()
 }
@@ -3252,7 +3257,7 @@ func (s *StateDB) InitializeOldTronPowerIfNeeded(addr tcommon.Address) {
 	if value == 0 {
 		value = -1
 	}
-	s.journalAccount(addr, obj)
+	s.journalAccountWithMask(addr, obj, localAccFieldOldTronPower)
 	obj.account.SetOldTronPower(value)
 	obj.markDirty()
 }
@@ -3264,7 +3269,7 @@ func (s *StateDB) InvalidateOldTronPower(addr tcommon.Address) {
 	if obj == nil || obj.account.OldTronPowerIsInvalid() {
 		return
 	}
-	s.journalAccount(addr, obj)
+	s.journalAccountWithMask(addr, obj, localAccFieldOldTronPower)
 	obj.account.InvalidateOldTronPower()
 	obj.markDirty()
 }
@@ -3436,7 +3441,7 @@ func (s *StateDB) SetOldTronPower(addr tcommon.Address, v int64) {
 	if obj == nil {
 		return
 	}
-	s.journalAccount(addr, obj)
+	s.journalAccountWithMask(addr, obj, localAccFieldOldTronPower)
 	obj.account.SetOldTronPower(v)
 	obj.markDirty()
 }
@@ -3844,16 +3849,21 @@ func (s *StateDB) GetCode(addr tcommon.Address) []byte {
 // SetCode sets the contract bytecode at addr. Creates the account if needed.
 func (s *StateDB) SetCode(addr tcommon.Address, code []byte) {
 	obj := s.getOrCreateAccountForField(addr, TransactionAccountFieldExistence)
+	prevDirty := obj.dirty
+	prevCodeDirty := obj.codeDirty
 	prevCode := append([]byte(nil), s.GetCode(addr)...)
 	var prevLatest []byte
 	if latest, exists, err := encodeAccountLatestObject(obj, true); err == nil && exists {
 		prevLatest = latest
 	}
 	s.journal.append(codeChange{
-		address:    addr,
-		prevCode:   prevCode,
-		prevHash:   obj.codeHash,
-		prevLatest: prevLatest,
+		address:       addr,
+		prevCode:      prevCode,
+		prevHash:      obj.codeHash,
+		prevLatest:    prevLatest,
+		hasPrevDirty:  true,
+		prevDirty:     prevDirty,
+		prevCodeDirty: prevCodeDirty,
 	})
 	obj.setCode(code)
 }
@@ -4881,12 +4891,17 @@ func (s *StateDB) SelfDestruct(addr tcommon.Address) {
 	if meta := s.GetContract(addr); meta != nil {
 		prevMeta = proto.Clone(meta).(*contractpb.SmartContract)
 	}
+	prevObjDirty := obj.dirty
+	prevCodeDirty := obj.codeDirty
 	prevDirty := obj.contractMetaDirty
 	s.journalAccount(addr, obj)
 	s.journal.append(codeChange{
-		address:  addr,
-		prevCode: prevCode,
-		prevHash: obj.codeHash,
+		address:       addr,
+		prevCode:      prevCode,
+		prevHash:      obj.codeHash,
+		hasPrevDirty:  true,
+		prevDirty:     prevObjDirty,
+		prevCodeDirty: prevCodeDirty,
 	})
 	s.journal.append(contractMetaChange{
 		address:   addr,
@@ -4930,12 +4945,17 @@ func (s *StateDB) DeleteAccount(addr tcommon.Address) {
 	if meta := s.GetContract(addr); meta != nil {
 		prevMeta = proto.Clone(meta).(*contractpb.SmartContract)
 	}
+	prevObjDirty := obj.dirty
+	prevCodeDirty := obj.codeDirty
 	prevDirty := obj.contractMetaDirty
 	s.journalAccount(addr, obj)
 	s.journal.append(codeChange{
-		address:  addr,
-		prevCode: prevCode,
-		prevHash: obj.codeHash,
+		address:       addr,
+		prevCode:      prevCode,
+		prevHash:      obj.codeHash,
+		hasPrevDirty:  true,
+		prevDirty:     prevObjDirty,
+		prevCodeDirty: prevCodeDirty,
 	})
 	s.journal.append(contractMetaChange{
 		address:   addr,
@@ -6363,8 +6383,14 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	}
 	var preimageToWrite []pendingStoragePreimageWrite
 	var preimageDedupHits int
+	var preimageCoord *storagePreimageDiskCoordinator
 	var preimageSeq uint64
 	var preimageWriteBegun bool
+	defer func() {
+		if preimageWriteBegun && s.db != nil && s.db.storagePreimages != nil {
+			s.db.storagePreimages.abortWrite(preimageCoord, preimageToWrite)
+		}
+	}()
 	usePreimageCache := false
 	hasPreimages := s.db != nil && s.db.storagePreimages != nil && len(s.storagePreimages) > 0
 	if hasPreimages {
@@ -6376,10 +6402,9 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 		usePreimageCache = immediateFlushToCanonicalDisk || directCanonicalDisk
 		preimageToWrite, preimageDedupHits = s.db.storagePreimages.prepareFlush(s.storagePreimages, usePreimageCache)
 		if len(preimageToWrite) > 0 {
-			preimageSeq = s.db.storagePreimages.beginWrite()
+			preimageCoord, preimageSeq = s.db.storagePreimages.beginWrite()
 			preimageWriteBegun = true
 			if err = writeStoragePreimageRecords(commitTarget, s.storagePreimages, preimageToWrite); err != nil {
-				s.db.storagePreimages.abortWrite(preimageToWrite)
 				if scope != nil {
 					scope.discard()
 				} else {
@@ -6393,16 +6418,14 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 		scope.atomicReady = true
 		if opts.FlushLatestDomain == nil || scope.flushRequested {
 			if err = scope.FlushLatest(); err != nil {
-				if preimageWriteBegun {
-					s.db.storagePreimages.abortWrite(preimageToWrite)
-				}
 				scope.discard()
 				return tcommon.Hash{}, stats, err
 			}
 		}
 	}
 	if hasPreimages {
-		s.db.storagePreimages.recordFlushed(preimageToWrite, preimageDedupHits, usePreimageCache, preimageSeq)
+		preimageWriteBegun = false
+		s.db.storagePreimages.recordFlushed(preimageToWrite, preimageDedupHits, usePreimageCache, preimageCoord, preimageSeq)
 	}
 	s.originRoot = ethcommon.Hash(root)
 	s.resetJournal()
@@ -6548,7 +6571,7 @@ func (s *StateDB) SetAccountName(addr tcommon.Address, name string) {
 	if obj == nil {
 		return
 	}
-	s.journalAccount(addr, obj)
+	s.journalAccountWithMask(addr, obj, localAccFieldAccountName)
 	obj.account.SetAccountName(name)
 	obj.markDirty()
 }
@@ -6568,7 +6591,7 @@ func (s *StateDB) SetAccountId(addr tcommon.Address, id string) {
 	if obj == nil {
 		return
 	}
-	s.journalAccount(addr, obj)
+	s.journalAccountWithMask(addr, obj, localAccFieldAccountId)
 	obj.account.SetAccountId(id)
 	obj.markDirty()
 }
@@ -6668,7 +6691,7 @@ func (s *StateDB) AddDelegatedFrozenV2(addr tcommon.Address, resourceType corepb
 		return
 	}
 	if resourceType == corepb.ResourceCode_BANDWIDTH {
-		s.journalAccount(addr, obj)
+		s.journalAccountWithMask(addr, obj, localAccFieldDelegatedV2Bandwidth)
 		obj.account.SetDelegatedFrozenV2BalanceForBandwidth(obj.account.DelegatedFrozenV2BalanceForBandwidth() + amount)
 		obj.markDirty()
 	} else {
@@ -6689,7 +6712,7 @@ func (s *StateDB) SubDelegatedFrozenV2(addr tcommon.Address, resourceType corepb
 		return
 	}
 	if resourceType == corepb.ResourceCode_BANDWIDTH {
-		s.journalAccount(addr, obj)
+		s.journalAccountWithMask(addr, obj, localAccFieldDelegatedV2Bandwidth)
 		obj.account.SetDelegatedFrozenV2BalanceForBandwidth(obj.account.DelegatedFrozenV2BalanceForBandwidth() - amount)
 		obj.markDirty()
 	} else {
@@ -6706,7 +6729,7 @@ func (s *StateDB) AddAcquiredDelegatedFrozenV2(addr tcommon.Address, resourceTyp
 		return
 	}
 	if resourceType == corepb.ResourceCode_BANDWIDTH {
-		s.journalAccount(addr, obj)
+		s.journalAccountWithMask(addr, obj, localAccFieldAcquiredDelegatedV2Bandwidth)
 		obj.account.SetAcquiredDelegatedFrozenV2BalanceForBandwidth(obj.account.AcquiredDelegatedFrozenV2BalanceForBandwidth() + amount)
 		obj.markDirty()
 	} else {
@@ -6723,7 +6746,7 @@ func (s *StateDB) SubAcquiredDelegatedFrozenV2(addr tcommon.Address, resourceTyp
 		return
 	}
 	if resourceType == corepb.ResourceCode_BANDWIDTH {
-		s.journalAccount(addr, obj)
+		s.journalAccountWithMask(addr, obj, localAccFieldAcquiredDelegatedV2Bandwidth)
 		v := obj.account.AcquiredDelegatedFrozenV2BalanceForBandwidth() - amount
 		if v < 0 {
 			v = 0
@@ -6968,6 +6991,11 @@ func (s *StateDB) journalAccount(addr tcommon.Address, obj *stateObject) {
 	s.journalAccountPreimageWithMask(addr, obj, localAccFieldFull)
 }
 
+func (s *StateDB) journalAccountWithMask(addr tcommon.Address, obj *stateObject, fieldMask uint32) {
+	s.recordAccountWrite(addr)
+	s.journalAccountPreimageWithMask(addr, obj, fieldMask)
+}
+
 // journalAccountPreimage performs the canonical undo/history work without
 // classifying the mutation as a full-account access. Scalar setters use this
 // path when temporal history requires accountChange bytes but their exact
@@ -6976,10 +7004,10 @@ func (s *StateDB) journalAccountPreimage(addr tcommon.Address, obj *stateObject)
 	s.journalAccountPreimageWithMask(addr, obj, localAccFieldFull)
 }
 
-func (s *StateDB) journalAccountPreimageWithMask(addr tcommon.Address, obj *stateObject, fieldMask uint16) {
+func (s *StateDB) journalAccountPreimageWithMask(addr tcommon.Address, obj *stateObject, fieldMask uint32) {
 	prevDirty := false
 	prevAccountDirty := false
-	var prevLocalAccountFields uint16
+	var prevLocalAccountFields uint32
 	if obj != nil {
 		prevDirty = obj.dirty
 		prevAccountDirty = obj.accountDirty
@@ -7065,7 +7093,7 @@ func (s *StateDB) journalAccountScalars(addr tcommon.Address, obj *stateObject) 
 	s.journalAccountScalarField(addr, obj, localAccFieldFull)
 }
 
-func (s *StateDB) journalAccountScalarField(addr tcommon.Address, obj *stateObject, fieldMask uint16) {
+func (s *StateDB) journalAccountScalarField(addr tcommon.Address, obj *stateObject, fieldMask uint32) {
 	if s.changeSet.enabled {
 		s.journalAccountPreimageWithMask(addr, obj, fieldMask)
 		return

@@ -119,10 +119,10 @@ type storageSlot struct {
 
 // Bitmask tracking which Account protobuf fields were modified locally on a
 // stateObject since load/commit. Allows versioned-reader unbind/rebind to
-// reload unrelated durable/versioned scalar fields without discarding surviving
-// local scalar writes.
+// reload unrelated durable/versioned account fields without discarding
+// surviving local field writes.
 const (
-	localAccFieldAccountType uint16 = 1 << iota
+	localAccFieldAccountType uint32 = 1 << iota
 	localAccFieldBalance
 	localAccFieldAllowance
 	localAccFieldLatestWithdrawTime
@@ -132,6 +132,16 @@ const (
 	localAccFieldFreeNetUsage
 	localAccFieldLatestConsumeFreeTime
 	localAccFieldNetWindow
+	localAccFieldIsWitness
+	localAccFieldOldTronPower
+	localAccFieldAccountName
+	localAccFieldAccountId
+	localAccFieldCreateTime
+	localAccFieldAssetIssued
+	localAccFieldDelegatedV1Bandwidth
+	localAccFieldAcquiredDelegatedV1Bandwidth
+	localAccFieldDelegatedV2Bandwidth
+	localAccFieldAcquiredDelegatedV2Bandwidth
 	localAccFieldFull
 )
 
@@ -171,7 +181,7 @@ type stateObject struct {
 	// rooted KV/storage/code changes so net-zero KV overlays can skip account
 	// trie updates at commit.
 	accountDirty       bool
-	localAccountFields uint16
+	localAccountFields uint32
 	// blockStartLatest caches the pre-block flat AccountLatest envelope bytes
 	// when hydrated or committed on a reused StateDB so DomainCommitmentState can
 	// record account before-images without re-reading blockbuffer or Pebble.

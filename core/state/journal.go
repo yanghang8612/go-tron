@@ -102,7 +102,7 @@ type accountChange struct {
 	hasPrevDirty           bool
 	prevDirty              bool
 	prevAccountDirty       bool
-	prevLocalAccountFields uint16
+	prevLocalAccountFields uint32
 }
 
 func (e *accountChange) release() {
@@ -138,7 +138,7 @@ type accountScalarChange struct {
 	hasPrevDirty           bool
 	prevDirty              bool
 	prevAccountDirty       bool
-	prevLocalAccountFields uint16
+	prevLocalAccountFields uint32
 }
 
 func (e *accountScalarChange) release() {
@@ -260,6 +260,7 @@ type storageChange struct {
 	hasPrevRaw             bool
 	rowKey                 tcommon.Hash
 	hasRowKey              bool
+	needDurablePrev        bool
 }
 
 func (e *storageChange) release() {
@@ -277,7 +278,7 @@ func (e *storageChange) revert(stateObjects map[tcommon.Address]*stateObject, _ 
 		// physical kvDirty row (which may itself be undone next in this revert)
 		// must be evicted from clean obj.storage so stale physical overlay bytes
 		// never poison future reads or MuHash before-images.
-		if !e.prevDirty && (e.prevFromKV || (e.prev == (tcommon.Hash{}) && !e.prevExists && e.prevPhysicalZero == 0)) {
+		if !e.prevDirty && (e.prevFromKV || e.needDurablePrev || (e.prev == (tcommon.Hash{}) && !e.prevExists && e.prevPhysicalZero == 0)) {
 			delete(obj.storage, e.key)
 		} else {
 			obj.cacheStorageSlot(e.key, storageSlot{
@@ -356,10 +357,13 @@ func (e storageOverlayClearChange) revert(stateObjects map[tcommon.Address]*stat
 
 // codeChange records a code change for revert.
 type codeChange struct {
-	address    tcommon.Address
-	prevCode   []byte
-	prevHash   tcommon.Hash
-	prevLatest []byte
+	address       tcommon.Address
+	prevCode      []byte
+	prevHash      tcommon.Hash
+	prevLatest    []byte
+	hasPrevDirty  bool
+	prevDirty     bool
+	prevCodeDirty bool
 }
 
 func (e codeChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
@@ -373,7 +377,12 @@ func (e codeChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[
 	}
 	obj.code = e.prevCode
 	obj.codeHash = e.prevHash
-	obj.codeDirty = true
+	if e.hasPrevDirty {
+		obj.dirty = e.prevDirty
+		obj.codeDirty = e.prevCodeDirty
+	} else {
+		obj.codeDirty = true
+	}
 	obj.codeReadOnly = nil
 	obj.codeReadOnlyHash = tcommon.Hash{}
 }

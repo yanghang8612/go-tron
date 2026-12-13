@@ -331,6 +331,7 @@ func (v *TVMStorage) Read(s *StateDB, addr tcommon.Address, slot tcommon.Hash) (
 			return tcommon.Hash{}, false, false, err
 		}
 		v.lastEpoch = s.storageOverlayEpoch
+		v.markTxWritten(s, txWrittenKey)
 	}
 	v.cache(s, slotKey, tvmStorageSlot{
 		value:       value,
