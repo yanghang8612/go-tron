@@ -267,6 +267,30 @@ func TestPlanStagedBodyRestoreSettlement(t *testing.T) {
 	if len(cleanPlan.Steps) != 1 || cleanPlan.Steps[0].Action != StagedBodyRestoreSetTargetHead {
 		t.Fatalf("clean settlement plan = %+v, want only target update", cleanPlan)
 	}
+
+	// P3-3a.1b: Suppressing gap-only tail pruning (pruneStaleTail=false) with
+	// pruneCorruptTail=true preserves non-corrupt missing-height gaps while still
+	// pruning confirmed corrupt staged rows (IsCorruptStagedBlockRowError / InvalidError).
+	gapSuppressed := PlanStagedBodyRestoreSettlementWithCorruptRepair(restore, false, true)
+	if gapSuppressed.PruneStaleTail || len(gapSuppressed.Steps) != 1 || gapSuppressed.Steps[0].Action != StagedBodyRestoreSetTargetHead {
+		t.Fatalf("gap-suppressed plan = %+v, want no prune step on non-corrupt gap", gapSuppressed)
+	}
+	corruptRestore := restore
+	corruptRestore.ReadError = errors.New("rawdb: sync staged block key 7 contains block 8")
+	corruptPlan := PlanStagedBodyRestoreSettlementWithCorruptRepair(corruptRestore, false, true)
+	if !corruptPlan.PruneStaleTail || len(corruptPlan.Steps) != 2 || corruptPlan.Steps[1].Action != StagedBodyRestorePruneStaleTail {
+		t.Fatalf("corrupt-repair plan = %+v, want prune step for confirmed corrupt row", corruptPlan)
+	}
+	corruptRestore.CorruptTailPruned = true
+	if corruptRestore.UnresolvedFailure(false) {
+		t.Fatal("expected UnresolvedFailure(false)=false once CorruptTailPruned=true")
+	}
+	transientRestore := restore
+	transientRestore.ReadError = errors.New("pebble: transient read I/O error")
+	transientPlan := PlanStagedBodyRestoreSettlementWithCorruptRepair(transientRestore, false, true)
+	if transientPlan.PruneStaleTail || len(transientPlan.Steps) != 1 || !transientRestore.UnresolvedFailure(false) {
+		t.Fatalf("transient error plan = %+v, want non-destructive fail-closed", transientPlan)
+	}
 }
 
 func TestApplyStagedBodyRestoreSettlementPlan(t *testing.T) {

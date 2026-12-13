@@ -25,6 +25,7 @@ type StagedBodyRestoreResult struct {
 	HaveLastRestored  bool
 	NeedPruneTail     bool
 	PruneFrom         uint64
+	CorruptTailPruned bool
 	ReadError         error
 	PruneError        error
 	ReadyRefreshError error
@@ -44,7 +45,7 @@ func (r StagedBodyRestoreResult) UnresolvedFailure(pruneAttempted bool) bool {
 		if !IsCorruptStagedBlockRowError(r.ReadError) {
 			return true
 		}
-		if !pruneAttempted || !r.NeedPruneTail {
+		if (!pruneAttempted && !r.CorruptTailPruned) || !r.NeedPruneTail {
 			return true
 		}
 	}
@@ -252,14 +253,24 @@ func isCorruptStagedBlockRowErrorBudget(err error, budget *int) bool {
 // PlanStagedBodyRestoreSettlement returns the restore-settlement side effects
 // for one staged-body restore result.
 func PlanStagedBodyRestoreSettlement(restore StagedBodyRestoreResult, pruneStaleTail bool) StagedBodyRestoreSettlementPlan {
+	return PlanStagedBodyRestoreSettlementWithCorruptRepair(restore, pruneStaleTail, false)
+}
+
+// PlanStagedBodyRestoreSettlementWithCorruptRepair separates confirmed corrupt
+// staged-row repair (IsCorruptStagedBlockRowError / InvalidError) from
+// non-corrupt missing-height gap tail pruning so callers suppressing gap-only
+// tail pruning still repair confirmed corrupt rows inside the restore window.
+func PlanStagedBodyRestoreSettlementWithCorruptRepair(restore StagedBodyRestoreResult, pruneStaleTail bool, pruneCorruptTail bool) StagedBodyRestoreSettlementPlan {
+	corruptPrune := pruneCorruptTail && restore.NeedPruneTail &&
+		(IsCorruptStagedBlockRowError(restore.ReadError) || restore.InvalidError != nil)
 	plan := StagedBodyRestoreSettlementPlan{
 		Restore:        restore,
-		PruneStaleTail: pruneStaleTail,
+		PruneStaleTail: pruneStaleTail || corruptPrune,
 		Steps: []StagedBodyRestoreSettlementStep{
 			{Action: StagedBodyRestoreSetTargetHead, TargetHead: restore.TargetHead},
 		},
 	}
-	if pruneStaleTail && restore.NeedPruneTail {
+	if (pruneStaleTail && restore.NeedPruneTail) || corruptPrune {
 		plan.Steps = append(plan.Steps, StagedBodyRestoreSettlementStep{
 			Action:           StagedBodyRestorePruneStaleTail,
 			PruneFrom:        restore.PruneFrom,

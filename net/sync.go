@@ -131,16 +131,20 @@ type SyncService struct {
 	stopAtHeight     atomic.Uint64
 	stopAtConfigured atomic.Bool
 
-	drainMu     sync.Mutex
-	drainCond   *sync.Cond
-	draining    bool
-	drainAgain  bool
-	started     atomic.Bool
-	drainWakeCh chan struct{}
-	drainStopCh chan struct{}
-	drainStopMu sync.Mutex
-	drainLoopWG sync.WaitGroup
-	stopping    atomic.Bool
+	initStartMu sync.Mutex // outermost startup mutex: initStartMu -> insertSessionGate.RLock() -> ss.mu -> {drainMu, stageDiskMu}
+
+	drainMu               sync.Mutex
+	drainCond             *sync.Cond
+	draining              bool
+	drainAgain            bool
+	deferredStartupPeer   *p2p.Peer
+	deferredStartupReason string
+	started               atomic.Bool
+	drainWakeCh           chan struct{}
+	drainStopCh           chan struct{}
+	drainStopMu           sync.Mutex
+	drainLoopWG           sync.WaitGroup
+	stopping              atomic.Bool
 
 	mu               sync.Mutex
 	syncing          atomic.Bool
@@ -206,6 +210,7 @@ type SyncService struct {
 	handoffProvenTargets               map[uint64]tcommon.Hash
 	handoffInconclusiveRetries         int
 	handoffBlockRetries                int
+	handoffUnresolvedDiagBlockRetries  int
 	handoffRepairSyncRowsNeeded        bool
 	handoffPreOverlapRows              [4]observedSyncStageRow
 	handoffPreOverlapValid             bool
@@ -235,6 +240,7 @@ type SyncService struct {
 	testAfterStartSyncUnlock           atomic.Pointer[func()]
 	testBeforeStartOpWait              atomic.Pointer[func()]
 	testBeforeTimerWait                atomic.Pointer[func()]
+	testAfterTimerWait                 atomic.Pointer[func()]
 	testBeforeStagePauseLocked         atomic.Pointer[func()]
 	testBeforeOverflowPauseLock        atomic.Pointer[func()]
 	testBeforeFlushAsyncDeletes        atomic.Pointer[func()]
@@ -651,8 +657,13 @@ func (ss *SyncService) Stop() {
 		(*hook)()
 	}
 	ss.timerWG.Wait()
+	if hook := ss.testAfterTimerWait.Load(); hook != nil && *hook != nil {
+		(*hook)()
+	}
 	ss.drainMu.Lock()
 	ss.drainAgain = false
+	ss.deferredStartupPeer = nil
+	ss.deferredStartupReason = ""
 	ss.drainMu.Unlock()
 	ss.forkMu.Lock()
 	ss.forkMu.Unlock()
@@ -1087,6 +1098,13 @@ func (ss *SyncService) StartSyncWithReason(peer *p2p.Peer, reason string) {
 		return
 	}
 	now := ss.nowTime()
+	var initStartHeld bool
+	releaseInitStart := func() {
+		if initStartHeld {
+			initStartHeld = false
+			ss.initStartMu.Unlock()
+		}
+	}
 	var startupSess *core.InsertSession
 	releaseStartupSess := func() {
 		if startupSess != nil {
@@ -1094,7 +1112,10 @@ func (ss *SyncService) StartSyncWithReason(peer *p2p.Peer, reason string) {
 			startupSess = nil
 		}
 	}
-	defer releaseStartupSess()
+	defer func() {
+		releaseStartupSess()
+		releaseInitStart()
+	}()
 	if hook := ss.testBeforeStartSyncLock.Load(); hook != nil && *hook != nil {
 		(*hook)()
 	}
@@ -1109,6 +1130,7 @@ func (ss *SyncService) StartSyncWithReason(peer *p2p.Peer, reason string) {
 			shouldRetire := ss.beginRetireTimedOutChainProbeLocked(peer, now)
 			ss.mu.Unlock()
 			releaseStartupSess()
+			releaseInitStart()
 			if shouldRetire {
 				ss.retireTimedOutChainProbePeer(peer)
 			}
@@ -1145,15 +1167,42 @@ func (ss *SyncService) StartSyncWithReason(peer *p2p.Peer, reason string) {
 			ss.mu.Unlock()
 			return
 		}
-		if attach.InitSession && startupSess == nil && ss.chain != nil && len(ss.importingHash) == 0 {
-			// Acquire insertSessionGate.RLock() BEFORE ss.mu (obeying the
-			// existing insertSessionGate.RLock() -> ss.mu -> stageDiskMu order)
-			// so external InsertBlock/InsertBlocks/BuildBlock/Rewind cannot
-			// advance canonical head during destructive startup settlement.
-			ss.mu.Unlock()
-			startupSess = ss.chain.BeginInsertSession()
-			ss.mu.Lock()
-			continue
+		if attach.InitSession {
+			if !initStartHeld {
+				// Serialize competing session initializers outside ss.mu
+				// (initStartMu -> insertSessionGate.RLock() -> ss.mu -> stageDiskMu)
+				// so a racing initializer can never call BeginInsertSession() while
+				// another initializer starts a sync drain / fork restoration.
+				ss.mu.Unlock()
+				ss.initStartMu.Lock()
+				initStartHeld = true
+				ss.mu.Lock()
+				continue
+			}
+			ss.drainMu.Lock()
+			if ss.draining {
+				// A superseded drain is still settling: defer replacement startup
+				// until drainBufferedBlocks() clears draining=false and relaunches
+				// StartSyncWithReason under startOpWG, ensuring startup always runs
+				// under full BeginInsertSession() writer exclusion without racing
+				// any active drain executor or restoreOldBranch.
+				ss.deferredStartupPeer = peer
+				ss.deferredStartupReason = reason
+				ss.drainMu.Unlock()
+				ss.mu.Unlock()
+				return
+			}
+			ss.drainMu.Unlock()
+			if startupSess == nil && ss.chain != nil && len(ss.importingHash) == 0 {
+				// Acquire insertSessionGate.RLock() BEFORE ss.mu (with initStartMu
+				// held and !syncing && !draining so ZERO sync InsertSession or
+				// restoreOldBranch can exist concurrently, while excluding all
+				// external InsertBlock/InsertBlocks/BuildBlock/ProduceBlock).
+				ss.mu.Unlock()
+				startupSess = ss.chain.BeginInsertSession()
+				ss.mu.Lock()
+				continue
+			}
 		}
 		break
 	}
@@ -1209,6 +1258,7 @@ func (ss *SyncService) StartSyncWithReason(peer *p2p.Peer, reason string) {
 	}
 	ss.mu.Unlock()
 	releaseStartupSess()
+	releaseInitStart()
 
 	if hook := ss.testAfterStartSyncUnlock.Load(); hook != nil && *hook != nil {
 		(*hook)()
@@ -1560,8 +1610,11 @@ func (ss *SyncService) initSessionLockedWithStartupOptions(now time.Time, deferC
 		len(ss.handoffUnresolvedDiag) > 0 || ss.handoffRepairSyncRowsNeeded {
 		ss.handoffReconcileNeeded = true
 		ss.handoffBlockRetries = 0
+		ss.handoffUnresolvedDiagBlockRetries = 0
 	} else {
 		ss.handoffReconcileNeeded = false
+		ss.handoffBlockRetries = 0
+		ss.handoffUnresolvedDiagBlockRetries = 0
 	}
 	if deferClearPreserve && (ss.preserveStagedOnStop.Load() || startupResult.StagedBodyRestore.Restored > 0) {
 		// Retain generation- and epoch-scoped recovery preservation until the
@@ -1784,7 +1837,7 @@ func (a syncSessionStartupApplier) RestoreStagedBodies(from uint64, limit int, p
 	if a.drifted() {
 		return syncdl.StagedBodyRestoreResult{ReadError: errStartupHeadSeqDrifted}
 	}
-	return a.service.restoreSyncStagedBodiesForHeadSeqLocked(from, limit, pruneStaleTail, a.expectedHeadSeq, a.checkHeadSeq)
+	return a.service.restoreSyncStagedBodiesForHeadSeqLocked(from, limit, pruneStaleTail, true, a.expectedHeadSeq, a.checkHeadSeq)
 }
 
 func (a syncSessionStartupApplier) RefreshBodiesReady() syncdl.StagedBodyReadyProgressRefresh {
@@ -2261,10 +2314,10 @@ func syncStartupRepairSummaryContext(result syncdl.SessionStartupApplyResult) []
 }
 
 func (ss *SyncService) restoreSyncStagedBodiesLocked(start uint64, limit int, pruneStaleTail bool) syncdl.StagedBodyRestoreResult {
-	return ss.restoreSyncStagedBodiesForHeadSeqLocked(start, limit, pruneStaleTail, 0, false)
+	return ss.restoreSyncStagedBodiesForHeadSeqLocked(start, limit, pruneStaleTail, false, 0, false)
 }
 
-func (ss *SyncService) restoreSyncStagedBodiesForHeadSeqLocked(start uint64, limit int, pruneStaleTail bool, expectedHeadSeq uint64, checkHeadSeq bool) syncdl.StagedBodyRestoreResult {
+func (ss *SyncService) restoreSyncStagedBodiesForHeadSeqLocked(start uint64, limit int, pruneStaleTail bool, pruneCorruptTail bool, expectedHeadSeq uint64, checkHeadSeq bool) syncdl.StagedBodyRestoreResult {
 	if ss == nil || ss.chain == nil || limit <= 0 {
 		return syncdl.StagedBodyRestoreResult{NextExpected: start}
 	}
@@ -2305,8 +2358,9 @@ func (ss *SyncService) restoreSyncStagedBodiesForHeadSeqLocked(start uint64, lim
 		expectedHeadSeq: expectedHeadSeq,
 		checkHeadSeq:    checkHeadSeq,
 	}
+	settlementPlan := syncdl.PlanStagedBodyRestoreSettlementWithCorruptRepair(result, pruneStaleTail, pruneCorruptTail)
 	syncdl.ApplyStagedBodyRestoreSettlementPlan(
-		syncdl.PlanStagedBodyRestoreSettlement(result, pruneStaleTail),
+		settlementPlan,
 		settlementApplier,
 	)
 	if settlementApplier.pruneResult.PruneError != nil {
@@ -2322,6 +2376,10 @@ func (ss *SyncService) restoreSyncStagedBodiesForHeadSeqLocked(start uint64, lim
 		case r.DeleteError != nil:
 			result.ReadyRefreshError = r.DeleteError
 		}
+	}
+	if settlementPlan.PruneStaleTail && result.PruneError == nil && result.ReadyRefreshError == nil &&
+		(syncdl.IsCorruptStagedBlockRowError(result.ReadError) || result.InvalidError != nil) {
+		result.CorruptTailPruned = true
 	}
 	if result.ReadError != nil {
 		syncLog.Warn("Read sync staged block range failed", "from", result.NextExpected, "err", result.ReadError)
@@ -4406,10 +4464,10 @@ func (ss *SyncService) pruneStaleBlockBufferLocked(currentHead uint64, now time.
 		// never pass unresolved handoff rows to deletePrunedStagedBodies: their
 		// durable deletion must remain gated on canonical revalidation.
 		ss.stageDiskMu.Lock()
-		if ss.unresolvedHandoffDeleteCount > 0 {
+		if ss.unresolvedHandoffDeleteCount > 0 || len(ss.supersededPendingDeletes) > 0 || len(ss.handoffUnresolvedDiag) > 0 {
 			filtered := stale[:0]
 			for _, del := range stale {
-				if !ss.hasUnresolvedHandoffDeleteLocked(del.Number, del.Hash) {
+				if !ss.isProtectedFromOrdinaryStaleDeleteLocked(del.Number, del.Hash) {
 					filtered = append(filtered, del)
 				}
 			}
@@ -4534,7 +4592,7 @@ func (ss *SyncService) deletePrunedStagedBodies(deletes []rawdb.SyncStagedBlockD
 		deferredPreserve := ss.isDeferredRecoveryPreserveLocked(currentGen)
 		deletedAny := false
 		for idx, del := range validated {
-			if ss.hasUnresolvedHandoffDeleteLocked(del.Number, del.Hash) {
+			if ss.isProtectedFromOrdinaryStaleDeleteLocked(del.Number, del.Hash) {
 				continue
 			}
 			// Recheck pinned pruneHeadSeq under stageDiskMu before deleting
@@ -4668,7 +4726,7 @@ func (ss *SyncService) deletePrunedStagedBodies(deletes []rawdb.SyncStagedBlockD
 			// were re-admitted: finish processing the skipped validated rows.
 			deletedAny := false
 			for idx, del := range remainingValidated {
-				if ss.hasUnresolvedHandoffDeleteLocked(del.Number, del.Hash) {
+				if ss.isProtectedFromOrdinaryStaleDeleteLocked(del.Number, del.Hash) {
 					continue
 				}
 				if ss.chain.HeadStateSeq() != pruneHeadSeq {
@@ -4756,7 +4814,7 @@ func (ss *SyncService) deletePrunedStagedBodies(deletes []rawdb.SyncStagedBlockD
 // already reset zero-peer sessions via PlanPeerFailover. Must be called with
 // ss.mu held.
 func (ss *SyncService) isWedgedIdleSessionLocked(finishing bool, outboundRequests int) bool {
-	if !ss.syncing.Load() || ss.pause.Paused() || finishing || outboundRequests > 0 || len(ss.peers) == 0 || len(ss.stagingNum) > 0 {
+	if !ss.syncing.Load() || ss.pause.Paused() || finishing || outboundRequests > 0 || len(ss.peers) == 0 || len(ss.stagingNum) > 0 || ss.hasBudgetedHandoffRetryLocked() {
 		return false
 	}
 	var currentHead uint64
@@ -4902,10 +4960,22 @@ func (ss *SyncService) drainBufferedBlocks() {
 		ss.drainMu.Lock()
 		if !ss.drainAgain {
 			ss.draining = false
+			deferredPeer := ss.deferredStartupPeer
+			deferredReason := ss.deferredStartupReason
+			ss.deferredStartupPeer = nil
+			ss.deferredStartupReason = ""
 			if ss.drainCond != nil {
 				ss.drainCond.Broadcast()
 			}
 			ss.drainMu.Unlock()
+			if deferredPeer != nil && !ss.stopping.Load() && !ss.pause.Paused() {
+				if ss.enterStartOp() {
+					go func() {
+						defer ss.startOpWG.Done()
+						ss.StartSyncWithReason(deferredPeer, deferredReason)
+					}()
+				}
+			}
 			return
 		}
 		ss.drainAgain = false
@@ -5162,7 +5232,7 @@ drainLoop:
 			}
 			continue drainLoop
 		}
-		if depth > 2 && sess == nil && !deepSessOpened {
+		if depth > 2 && sess == nil && !deepSessOpened && ss.syncing.Load() && !ss.stopping.Load() && !ss.pause.Paused() {
 			deepSessOpened = true
 			ss.mu.Unlock()
 			sess = ss.chain.BeginSyncInsertSession()
@@ -6794,24 +6864,38 @@ func (ss *SyncService) reconcileHandoffForEpoch(expectedEpoch uint64, checkEpoch
 			if targetNum == 0 && ss.handoffCommittedNum == 0 && len(ss.handoffProvenTargets) == 0 && len(ss.handoffUnresolvedDiag) == 0 && !ss.handoffRepairSyncRowsNeeded {
 				ss.handoffReconcileNeeded = false
 			}
-			if unresolvedDiagStillPending && len(ss.handoffUnresolvedDiag) > 0 && !diagRetryPending {
-				diagRetryPending = true
-			}
-			if !promotedNextTarget && !diagRetryPending && ss.handoffCommittedNum > 0 && ss.handoffCommittedHash != (tcommon.Hash{}) &&
+			// Detect target replacement (from fallback promotion OR flush promotion)
+			// BEFORE retry accounting and independent of diagRetryPending so an
+			// unrelated failing unresolved diagnostic never consumes the newly
+			// promoted target's retry budget or hides a newly promoted identity.
+			if !promotedNextTarget && ss.handoffCommittedNum > 0 && ss.handoffCommittedHash != (tcommon.Hash{}) &&
 				(ss.handoffCommittedNum != targetNum || ss.handoffCommittedHash != targetHash) {
 				promotedNextTarget = true
 			}
-			if diagRetryPending {
-				// Bound how many passes persistent diagnostic uncertainty (e.g.
-				// persistent historical lookup errors) may block import batch
-				// selection while independently preserving unresolved durable
-				// delete protection and diagnostic identities for later retry.
+			if promotedNextTarget {
+				ss.handoffBlockRetries = 0
+			} else if diagRetryPending {
+				// Bound how many passes persistent target/repair diagnostic
+				// uncertainty may block import batch selection while independently
+				// preserving unresolved durable delete protection and identities.
 				ss.handoffBlockRetries++
 				if ss.handoffBlockRetries < maxHandoffInconclusiveRetries {
 					blockDrain = true
 				}
-			} else if !ss.handoffReconcileNeeded {
-				ss.handoffBlockRetries = 0
+			} else if unresolvedDiagStillPending && len(ss.handoffUnresolvedDiag) > 0 {
+				// Bound unrelated unresolved-diagnostic blocking independently of
+				// primary target retry accounting.
+				ss.handoffUnresolvedDiagBlockRetries++
+				if ss.handoffUnresolvedDiagBlockRetries < maxHandoffInconclusiveRetries {
+					blockDrain = true
+				}
+			} else {
+				if !ss.handoffReconcileNeeded {
+					ss.handoffBlockRetries = 0
+				}
+				if len(ss.handoffUnresolvedDiag) == 0 {
+					ss.handoffUnresolvedDiagBlockRetries = 0
+				}
 			}
 		}
 		ss.stageDiskMu.Unlock()
@@ -8864,6 +8948,12 @@ func (ss *SyncService) hasSupersededPendingDeleteLocked(num uint64, hash tcommon
 		return exists
 	}
 	return false
+}
+
+func (ss *SyncService) isProtectedFromOrdinaryStaleDeleteLocked(num uint64, hash tcommon.Hash) bool {
+	return ss.hasUnresolvedHandoffDeleteLocked(num, hash) ||
+		ss.hasSupersededPendingDeleteLocked(num, hash) ||
+		ss.hasHandoffUnresolvedDiagLocked(num, hash)
 }
 
 func (ss *SyncService) removeSupersededPendingDeleteLocked(num uint64, hash tcommon.Hash) {
@@ -11434,10 +11524,37 @@ func (ss *SyncService) finishSyncInternal(waitDrain bool) {
 	ss.finishSyncInternalForGen(expectedGen, waitDrain)
 }
 
+func (ss *SyncService) hasBudgetedHandoffRetryLocked() bool {
+	if ss == nil || ss.stopping.Load() || ss.pause.Paused() {
+		return false
+	}
+	ss.stageDiskMu.Lock()
+	defer ss.stageDiskMu.Unlock()
+	if !ss.handoffReconcileNeeded {
+		return false
+	}
+	hasPrimaryOrRepair := (ss.handoffCommittedNum > 0 && ss.handoffCommittedHash != (tcommon.Hash{})) ||
+		len(ss.handoffProvenTargets) > 0 || ss.handoffRepairSyncRowsNeeded
+	if hasPrimaryOrRepair && ss.handoffBlockRetries < maxHandoffInconclusiveRetries {
+		return true
+	}
+	if len(ss.handoffUnresolvedDiag) > 0 && ss.handoffUnresolvedDiagBlockRetries < maxHandoffInconclusiveRetries {
+		return true
+	}
+	return false
+}
+
 func (ss *SyncService) finishSyncInternalForGen(expectedGen uint64, waitDrain bool) {
 	ss.mu.Lock()
 	if ss.stopping.Load() || !ss.syncing.Load() || ss.sessionGen != expectedGen || !ss.sessionProgressLocked().ShouldFinish() {
 		ss.mu.Unlock()
+		return
+	}
+	if ss.hasBudgetedHandoffRetryLocked() {
+		ss.mu.Unlock()
+		if !ss.oddGenDrainRetryArmed.Load() {
+			ss.wakeDrainLoop()
+		}
 		return
 	}
 	ss.mu.Unlock()
@@ -11450,6 +11567,13 @@ func (ss *SyncService) finishSyncInternalForGen(expectedGen uint64, waitDrain bo
 	ss.mu.Lock()
 	if ss.stopping.Load() || !ss.syncing.Load() || ss.sessionGen != expectedGen || !ss.sessionProgressLocked().ShouldFinish() {
 		ss.mu.Unlock()
+		return
+	}
+	if ss.hasBudgetedHandoffRetryLocked() {
+		ss.mu.Unlock()
+		if !ss.oddGenDrainRetryArmed.Load() {
+			ss.wakeDrainLoop()
+		}
 		return
 	}
 	ss.mu.Unlock()
@@ -11482,6 +11606,13 @@ func (ss *SyncService) finishSyncInternalForGen(expectedGen uint64, waitDrain bo
 	ss.mu.Lock()
 	if ss.stopping.Load() || !ss.syncing.Load() || ss.sessionGen != expectedGen || !ss.sessionProgressLocked().ShouldFinish() {
 		ss.mu.Unlock()
+		return
+	}
+	if ss.hasBudgetedHandoffRetryLocked() {
+		ss.mu.Unlock()
+		if !ss.oddGenDrainRetryArmed.Load() {
+			ss.wakeDrainLoop()
+		}
 		return
 	}
 	sessionGen := ss.sessionGen
