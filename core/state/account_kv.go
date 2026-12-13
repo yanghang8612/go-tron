@@ -2327,25 +2327,47 @@ func (s *StateDB) readDurableStateKVGeneration(owner tcommon.Address) (uint64, b
 }
 
 func (s *StateDB) nextAccountKVGeneration(owner tcommon.Address, prev *stateObject) (uint64, error) {
+	nextGen, _, _, err := s.nextAccountKVGenerationWithDurable(owner, prev)
+	return nextGen, err
+}
+
+func (s *StateDB) nextAccountKVGenerationWithDurable(owner tcommon.Address, prev *stateObject) (nextGen uint64, durableGen uint64, durableExists bool, err error) {
 	if prev != nil {
-		return prev.accountKVGeneration + 1, nil
+		return prev.accountKVGeneration + 1, prev.accountKVGeneration, true, nil
 	}
-	gen, ok, err := s.readStateKVGeneration(owner)
-	if err != nil {
-		return 0, s.recordStateError(fmt.Sprintf("read account kv generation %s", owner.Hex()), err)
+	gen, ok, readErr := s.readStateKVGeneration(owner)
+	if readErr != nil {
+		return 0, 0, false, s.recordStateError(fmt.Sprintf("read account kv generation %s", owner.Hex()), readErr)
 	}
+	durableGen, durableExists = gen, ok
 	if s.transactionVersionedReader == nil {
+		// R13-P1-01 / R14-P1-03: Consult the active StateDB's effective published
+		// KV generation and synthetic-owner occupancy (including inherited copy
+		// metadata) so unbound recreation after non-material wrapper eviction
+		// never reuses a published generation.
+		if fg, okFG := s.effectiveCurrentKVGeneration(owner); okFG && fg.curExists {
+			if !ok || fg.curGen > gen {
+				gen = fg.curGen
+				ok = true
+			}
+		}
+		if st, okSynth := s.effectiveCurrentSyntheticOwner(owner); okSynth {
+			if !ok || st.gen > gen {
+				gen = st.gen
+				ok = true
+			}
+		}
 		if cg, okCG := s.copiedPublishedGens[owner]; okCG {
-			if !ok || cg.gen > gen {
-				gen = cg.gen
+			if cgen, okC := cg.occupiedGen(); okC && (!ok || cgen > gen) {
+				gen = cgen
 				ok = true
 			}
 		}
 	}
 	if ok {
-		return gen + 1, nil
+		return gen + 1, durableGen, durableExists, nil
 	}
-	return 0, nil
+	return 0, durableGen, durableExists, nil
 }
 
 // hasFreshAccountKVGeneration reports that the current physical KV namespace

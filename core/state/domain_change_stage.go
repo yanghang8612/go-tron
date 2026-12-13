@@ -14,10 +14,11 @@ import (
 // pass the already planned StateTxRange, then transaction execution asks the
 // stage to flush journal deltas at ordinal txNums.
 type DomainChangeStage struct {
-	state     *StateDB
-	publisher StateDomainChangePublisher
-	tx        rawdb.StateTxRange
-	pending   []*rawdb.StateDomainChange
+	state        *StateDB
+	publisher    StateDomainChangePublisher
+	tx           rawdb.StateTxRange
+	pending      []*rawdb.StateDomainChange
+	captureEpoch uint64
 }
 
 func (s *StateDB) BeginDomainChangeStage(writer ethdb.KeyValueWriter, txRange *rawdb.StateTxRange) (*DomainChangeStage, error) {
@@ -37,10 +38,24 @@ func (s *StateDB) BeginDomainChangeStageWithConfig(writer ethdb.KeyValueWriter, 
 	}
 	s.BeginDomainChangeJournalCapture(writer, txRange.BlockNum, tcommon.Hash(txRange.BlockHash), txRange.BeginTxNum, txRange.EndTxNum)
 	return &DomainChangeStage{
-		state:     s,
-		publisher: NewStateDomainChangeRunner(writer, cfg),
-		tx:        *txRange,
+		state:        s,
+		publisher:    NewStateDomainChangeRunner(writer, cfg),
+		tx:           *txRange,
+		captureEpoch: s.changeSet.captureEpoch,
 	}, nil
+}
+
+func (s *DomainChangeStage) checkActive() error {
+	if s == nil || s.state == nil {
+		return nil
+	}
+	if s.state.changeSet.captureEpoch != s.captureEpoch {
+		return fmt.Errorf("state domain change stage: invalidated by capture reset (stage epoch %d != state epoch %d)", s.captureEpoch, s.state.changeSet.captureEpoch)
+	}
+	if s.state.changeSet.revertedPastAccepted {
+		return fmt.Errorf("state domain change stage: invalidated by snapshot revert to journal mark %d below accepted mark %d; reconstruct stage before publishing", s.state.changeSet.revertedToMark, s.state.changeSet.revertedAcceptedMark)
+	}
+	return nil
 }
 
 func (s *DomainChangeStage) JournalMark() int {
@@ -72,6 +87,9 @@ func (s *DomainChangeStage) FlushFinal() error {
 	if s == nil || s.state == nil {
 		return nil
 	}
+	if err := s.checkActive(); err != nil {
+		return err
+	}
 	if err := s.collectPending(s.state.changeSet.journalMark, s.tx.EndTxNum); err != nil {
 		return err
 	}
@@ -100,6 +118,9 @@ func (s *DomainChangeStage) CollectFinal() ([]*rawdb.StateDomainChange, StateDom
 	if s == nil || s.state == nil {
 		return nil, StateDomainChangePublicationConfig{}, nil, true, nil
 	}
+	if err := s.checkActive(); err != nil {
+		return nil, StateDomainChangePublicationConfig{}, nil, false, err
+	}
 	if err := s.collectPending(s.state.changeSet.journalMark, s.tx.EndTxNum); err != nil {
 		return nil, StateDomainChangePublicationConfig{}, nil, false, err
 	}
@@ -118,6 +139,9 @@ func (s *DomainChangeStage) CollectFinal() ([]*rawdb.StateDomainChange, StateDom
 }
 
 func (s *DomainChangeStage) collectPending(mark int, txNum uint64) error {
+	if err := s.checkActive(); err != nil {
+		return err
+	}
 	if s.state.changeSet.enabled && !s.state.changeSet.captureAtCommit && s.state.hasUnacceptedPreviewBefore(mark) {
 		return fmt.Errorf("state domain change stage: mark %d skips unaccepted preview past journalMark %d", mark, s.state.changeSet.journalMark)
 	}

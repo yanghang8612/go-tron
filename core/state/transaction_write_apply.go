@@ -618,7 +618,9 @@ func (s *StateDB) validateTransactionWriteSetApply(writes TransactionWriteSet, d
 			return nil, fmt.Errorf("apply transaction writes: account %s has existing synthetic owner at generation %d; fresh creation requires serial fallback", key.Address.Hex(), st.gen)
 		}
 		if cg, ok := s.copiedPublishedGens[key.Address]; ok {
-			return nil, fmt.Errorf("apply transaction writes: account %s has inherited published generation %d; fresh creation requires serial fallback", key.Address.Hex(), cg.gen)
+			if cgen, okC := cg.occupiedGen(); okC {
+				return nil, fmt.Errorf("apply transaction writes: account %s has inherited published generation %d; fresh creation requires serial fallback", key.Address.Hex(), cgen)
+			}
 		}
 		if durableGen, durableExists, err := s.readDurableStateKVGeneration(key.Address); err != nil {
 			return nil, fmt.Errorf("apply transaction writes: read durable kv generation %s: %w", key.Address.Hex(), err)

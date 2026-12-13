@@ -109,6 +109,7 @@ type accountChange struct {
 	rebasedGenHistory      bool
 	rebasedGenPrevExists   bool
 	rebasedGenPrev         uint64
+	prevSyntheticCandidate bool
 }
 
 func (e *accountChange) release() {
@@ -375,13 +376,14 @@ func (e storageOverlayClearChange) revert(stateObjects map[tcommon.Address]*stat
 
 // codeChange records a code change for revert.
 type codeChange struct {
-	address       tcommon.Address
-	prevCode      []byte
-	prevHash      tcommon.Hash
-	prevLatest    []byte
-	hasPrevDirty  bool
-	prevDirty     bool
-	prevCodeDirty bool
+	address                tcommon.Address
+	prevCode               []byte
+	prevHash               tcommon.Hash
+	prevLatest             []byte
+	hasPrevDirty           bool
+	prevDirty              bool
+	prevCodeDirty          bool
+	prevSyntheticCandidate bool
 }
 
 func (e codeChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {

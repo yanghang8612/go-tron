@@ -175,15 +175,29 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 							explicitBumped = true
 						}
 					}
-					if !explicitBumped && obj.accountKVGeneration != prevGen {
-						if rebasedGens == nil {
-							rebasedGens = make(map[tcommon.Address]rebasedGenIncarnation, 2)
+					if !explicitBumped {
+						// R14-P2-03: For a durable-absent account, terminal
+						// deletion reloads the durable counter onto
+						// obj.accountKVGeneration, while any surviving
+						// pre-delete buffered storage preimages belong to the
+						// live material incarnation that RevertToSnapshot would
+						// restore.
+						targetPreimageGen := obj.accountKVGeneration
+						if !obj.blockStartLatestExists && !obj.created && !obj.accountKVGenerationDirty {
+							if matGen, ok := s.recomputeDurableAbsentGeneration(addr); ok {
+								targetPreimageGen = matGen
+							}
 						}
-						rebasedGens[addr] = rebasedGenIncarnation{
-							startJournalIdx: -1,
-							implicitOnly:    true,
-							fromGen:         prevGen,
-							toGen:           obj.accountKVGeneration,
+						if targetPreimageGen != prevGen {
+							if rebasedGens == nil {
+								rebasedGens = make(map[tcommon.Address]rebasedGenIncarnation, 2)
+							}
+							rebasedGens[addr] = rebasedGenIncarnation{
+								startJournalIdx: -1,
+								implicitOnly:    true,
+								fromGen:         prevGen,
+								toGen:           targetPreimageGen,
+							}
 						}
 					}
 				} else if leavingVersioned && obj.created {
@@ -435,8 +449,10 @@ func (s *StateDB) reloadDurableDeletedObjectForUnbind(addr tcommon.Address, obj 
 				return
 			}
 			if cg, hasCG := s.copiedPublishedGens[addr]; hasCG {
-				obj.accountKVGeneration = cg.gen
-				return
+				if cgen, okC := cg.occupiedGen(); okC {
+					obj.accountKVGeneration = cgen
+					return
+				}
 			}
 		}
 		durableGen, genExists, genErr := s.readDurableStateKVGeneration(addr)
@@ -510,12 +526,15 @@ func (s *StateDB) readMaxExistingIncarnationForUnbind(addr tcommon.Address, obj 
 		hasExisting = true
 	}
 	if cg, okCG := s.copiedPublishedGens[addr]; okCG {
-		// R13-P1-01: Preserve published generation / gen-0 synthetic-owner
-		// occupancy across Copy / CopyBlockExecutionBase and nested copies.
-		if !hasExisting || cg.gen > maxGen {
-			maxGen = cg.gen
+		// R13-P1-01 / R14-P1-02: Preserve published generation, live-owner, and
+		// gen-0 synthetic-owner occupancy across Copy / CopyBlockExecutionBase
+		// and nested copies.
+		if cgen, okC := cg.occupiedGen(); okC {
+			if !hasExisting || cgen > maxGen {
+				maxGen = cgen
+			}
+			hasExisting = true
 		}
-		hasExisting = true
 	}
 	return hasExisting, maxGen, envExists, envGen, durableGenRow, genRowExists, true
 }
@@ -524,15 +543,26 @@ func (s *StateDB) recomputeDurableAbsentGeneration(addr tcommon.Address) (uint64
 	if st, ok := s.effectiveCurrentSyntheticOwner(addr); ok {
 		return st.gen, true
 	}
-	if cg, ok := s.copiedPublishedGens[addr]; ok && cg.syntheticActive {
-		return cg.gen, true
+	// R14-P1-02: Preserve an inherited live owner incarnation without advancing
+	// it; only absent/deleted inherited generation counters advance by +1. If
+	// an inherited synthetic owner disappeared in overlay/pending (so
+	// effectiveCurrentSyntheticOwner returned false and the wrapper is not an
+	// explicit owner), fall through to durable counter + 1 instead of reusing
+	// the disappeared synthetic generation.
+	if cg, ok := s.copiedPublishedGens[addr]; ok && cg.liveOwner {
+		if !cg.hasSynthetic {
+			return cg.liveOwnerGen, true
+		}
+		if obj := s.stateObjects[addr]; obj != nil && !obj.deleted && !obj.selfDestructed && (obj.accountDirty || obj.created || obj.codeDirty) {
+			return cg.liveOwnerGen, true
+		}
 	}
 	durableGen, genExists, genErr := s.readDurableStateKVGeneration(addr)
 	if genErr != nil {
 		s.setError(fmt.Errorf("reload durable kv generation %s on versioned reader unbind: %w", addr.Hex(), genErr))
 		return 0, false
 	}
-	if cg, ok := s.copiedPublishedGens[addr]; ok {
+	if cg, ok := s.copiedPublishedGens[addr]; ok && cg.hasGen && !cg.liveOwner {
 		if !genExists || cg.gen > durableGen {
 			durableGen = cg.gen
 			genExists = true
@@ -548,11 +578,11 @@ func (s *StateDB) buildPostMarkGenBoundaries() map[tcommon.Address]unbindGenBoun
 	if s == nil || s.journal == nil {
 		return nil
 	}
-	// R13-P2-07: Scan speculative generation boundaries starting from the
-	// authoritative accepted journalMark / active binding mark rather than an
-	// unaccepted provisional preview watermark so previews can never suppress
-	// required detach generation rebasing.
-	scanStart := s.changeSet.journalMark
+	// R13-P2-07 / R14-P1-05: Scan speculative generation boundaries starting
+	// from the authoritative flushedJournalMark / active binding mark (never an
+	// unaccepted preview watermark or capture-init journalMark) so neither
+	// previews nor mid-block capture setup can suppress detach rebasing.
+	scanStart := s.changeSet.flushedJournalMark
 	if s.versionedBindJournalMark > scanStart {
 		scanStart = s.versionedBindJournalMark
 	}
@@ -937,12 +967,16 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 		hasExplicitRB := hasRB && !rb.implicitOnly && rb.delta > 0
 		if e.prev == nil {
 			if !e.prevDeleted {
-				if flushedSynth, hasFlushedSynth := flushedSynthForEntry(addr, journalIdx); hasFlushedSynth && len(flushedSynth.envelope) > 0 {
-					// R11-P1-04: Keep e.prev == nil for rollback while rebasing
-					// e.prevLatest to the previously published synthetic owner
-					// envelope so intermediate AccountLatest as-of history is preserved.
-					e.prevLatest = bytes.Clone(flushedSynth.envelope)
-				} else if info.exists {
+				if !info.exists {
+					if flushedSynth, hasFlushedSynth := flushedSynthForEntry(addr, journalIdx); hasFlushedSynth && len(flushedSynth.envelope) > 0 {
+						// R11-P1-04 / R14-P2-06: Keep e.prev == nil for rollback
+						// while rebasing e.prevLatest to the published synthetic
+						// owner envelope and marking prevSyntheticCandidate so
+						// discarded previews still resolve to absent.
+						e.prevLatest = bytes.Clone(flushedSynth.envelope)
+						e.prevSyntheticCandidate = true
+					}
+				} else {
 					// R7-P2-03: Keep e.prev == nil so RevertToSnapshot evicts the
 					// created replacement object and allows clean canonical
 					// rehydration of the full durable contract (type, balance, code,
@@ -1005,9 +1039,13 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 					e.prevProtoLoaded = false
 					e.prevArena = false
 				}
-				hadPriorLocalEnvelope := e.prevAccountDirty || e.prevCreated || curCodeDirty[addr] || curGenDirty[addr] || hasFlushedSynth
+				hadPriorExplicitEnvelope := e.prevAccountDirty || e.prevCreated || curCodeDirty[addr] || curGenDirty[addr]
+				if !e.prevDeleted && !e.prevSelfDestruct && !hadPriorExplicitEnvelope {
+					e.prevSyntheticCandidate = true
+				}
+				hadPriorLocalEnvelope := hadPriorExplicitEnvelope || hasFlushedSynth
 				if hadPriorLocalEnvelope && !e.prevDeleted && !e.prevSelfDestruct {
-					if hasFlushedSynth && !e.prevAccountDirty && !e.prevCreated && !curCodeDirty[addr] && !curGenDirty[addr] && len(flushedSynth.envelope) > 0 {
+					if hasFlushedSynth && !hadPriorExplicitEnvelope && len(flushedSynth.envelope) > 0 {
 						e.prevLatest = bytes.Clone(flushedSynth.envelope)
 					} else {
 						e.prevLatest = encodeAccountLatestEnvelope(e.prev, gen, codeHash)
@@ -1161,9 +1199,13 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 							if !fullLocal {
 								if !info.exists {
 									flushedSynth, hasFlushedSynth := flushedSynthForEntry(addr, i)
-									hadPriorLocalEnvelope := mask != 0 || (e.hasPrevDirty && e.prevCodeDirty) || curCodeDirty[addr] || curGenDirty[addr] || hasFlushedSynth
+									hadPriorExplicitEnvelope := mask != 0 || (e.hasPrevDirty && e.prevCodeDirty) || curCodeDirty[addr] || curGenDirty[addr]
+									if !hadPriorExplicitEnvelope {
+										e.prevSyntheticCandidate = true
+									}
+									hadPriorLocalEnvelope := hadPriorExplicitEnvelope || hasFlushedSynth
 									if hadPriorLocalEnvelope {
-										if hasFlushedSynth && mask == 0 && !(e.hasPrevDirty && e.prevCodeDirty) && !curCodeDirty[addr] && !curGenDirty[addr] && len(flushedSynth.envelope) > 0 {
+										if hasFlushedSynth && !hadPriorExplicitEnvelope && len(flushedSynth.envelope) > 0 {
 											e.prevLatest = bytes.Clone(flushedSynth.envelope)
 										} else {
 											baseAcc := types.NewAccount(addr, corepb.AccountType_Normal)
@@ -1290,8 +1332,10 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 						e.prevGen = fg.curGen
 						e.hasPrevGen = true
 					} else if cg, ok := s.copiedPublishedGens[e.address]; ok {
-						e.prevGen = cg.gen
-						e.hasPrevGen = true
+						if cgen, okC := cg.occupiedGen(); okC {
+							e.prevGen = cgen
+							e.hasPrevGen = true
+						}
 					}
 					e.prevHidden = nil
 					s.journal.entries[i] = e
