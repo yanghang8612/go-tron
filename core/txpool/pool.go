@@ -554,7 +554,7 @@ func (pool *TxPool) recordCanonicalHeadLocked(blockNum uint64, blockHash, parent
 		if blockNum > pool.maxHeadNum {
 			pool.maxHeadNum = blockNum
 			pool.forkReplayActive = false
-		} else {
+		} else if blockNum != pool.lastHeadNum || blockHash != pool.lastHeadHash {
 			pool.forkReplayActive = true
 		}
 		pool.lastHeadNum = blockNum

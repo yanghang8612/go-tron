@@ -1270,15 +1270,20 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 	// before C_{N+2}—while keeping candidate re-admission independent.
 	for _, prefixLen := range []int{seenHeadHashCap - 1, seenHeadHashCap} {
 		t.Run(fmt.Sprintf("deep_fork_ring_boundary_%d_blocks", prefixLen), func(t *testing.T) {
+			const tsB = int64(9_234_000)
+			const tsValidExp = int64(9_225_000)
+			const tsC = int64(9_219_000)
+
 			droppedCandidate := makeTxWithExpiration(29, 100, baseMs+9_500_000)
-			// Build A1..A{prefixLen} (ending at T + prefixLen*3s) and
-			// B1..B{prefixLen+1} (ending at tsB = T + 9_234_000).
+			// Build A1..A{prefixLen} ending at T + (tsC - 6s) so aTip is within
+			// recentMinedMaxBlockAge of liveNow and OnBlock(aTip) records
+			// droppedCandidate in recentMinedA.
 			aChain := make([]*types.Block, prefixLen)
 			aChainWithTx := make([]*types.Block, prefixLen)
 			var prevHash []byte
 			for i := 0; i < prefixLen; i++ {
 				num := int64(i + 1)
-				ts := baseMs + num*3_000
+				ts := baseMs + (tsC - 6_000) - int64(prefixLen-1-i)*3_000
 				b := types.NewBlockFromPB(&corepb.Block{
 					BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{
 						Number:     num,
@@ -1287,7 +1292,7 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 					}},
 				})
 				aChain[i] = b
-				if i == 0 {
+				if i == prefixLen-1 {
 					aChainWithTx[i] = types.NewBlockFromPB(&corepb.Block{
 						BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{
 							Number:     num,
@@ -1302,9 +1307,6 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 				prevHash = b.Hash().Bytes()
 			}
 
-			const tsB = int64(9_234_000)
-			const tsValidExp = int64(9_225_000)
-			const tsC = int64(9_219_000)
 			bLen := prefixLen + 1
 			bChain := make([]*types.Block, bLen)
 			prevHash = nil
@@ -1451,16 +1453,27 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 				}
 			}
 
-			// Verify candidate re-admission remains independent after ring eviction fences head reset.
+			// Verify candidate re-admission remains independent after ring eviction
+			// fences head reset, and verify droppedCandidate was genuinely mined in
+			// recentMinedA (rejected as ErrAlreadyKnown before ReorgRePush).
 			poolCand := New(WithNowFunc(func() time.Time { return liveNow }))
 			for _, b := range aChainWithTx {
 				poolCand.OnBlock(b)
+			}
+			if !poolCand.IsKnown(droppedCandidate.Hash()) || poolCand.Get(droppedCandidate.Hash()) != nil {
+				t.Fatal("precondition: droppedCandidate must be recorded in recentMinedA before ReorgRePush")
 			}
 			for _, b := range bChain {
 				poolCand.OnBlock(b)
 			}
 			for _, b := range aChain {
 				poolCand.OnBlock(b)
+			}
+			// Duplicate OnBlock(aTip) during genuine fork replay MUST preserve
+			// forkReplayActive=true and keep delayed Switch-1 callback fenced.
+			poolCand.OnBlock(aTip)
+			if !poolCand.forkReplayActive {
+				t.Fatal("duplicate OnBlock during fork replay unexpectedly cleared forkReplayActive")
 			}
 			genCand := poolCand.headGen
 			if reAdded := poolCand.ReorgRePush(aChainWithTx, bChain, nil); reAdded != 1 {
@@ -1474,6 +1487,105 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 			}
 		})
 	}
+
+	// Duplicate current-head redelivery (CHAIN-09 R7 P2-1):
+	// 1. Duplicate OnBlock(A50) must NOT flip forkReplayActive=true, so a
+	//    subsequent fresh direct equal-height ReorgRePush([A50], [B50]) still
+	//    resets head and advances headGen (enabling PruneExpired, maxSize, and
+	//    maxBytes eviction of entries expired at B50).
+	// 2. Direct ReorgRePush([A50], [B50]) followed by matching OnBlock(B50) must
+	//    also keep forkReplayActive=false so a fresh direct ReorgRePush([B50], [C50])
+	//    resets head cleanly.
+	t.Run("duplicate_head_redelivery_preserves_direct_equal_height_reorg_repush", func(t *testing.T) {
+		a50 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 50, Timestamp: baseMs + 18_000}},
+		})
+		b50 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 50, Timestamp: baseMs + 6_000}},
+		})
+		c50 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 50, Timestamp: baseMs + 4_000}},
+		})
+
+		txKeep := makeTxWithExpiration(32, 100, baseMs+15_000)
+		txOld := makeTxWithExpiration(33, 200, baseMs+5_000)
+		txExtra := makeTxWithExpiration(34, 300, baseMs+30_000)
+		txOldSize := int64(proto.Size(txOld.Proto()))
+
+		// 1a. Duplicate OnBlock(A50) -> fresh direct ReorgRePush([A50], [B50]):
+		//     verify PruneExpired(0), maxSize, and maxBytes all see the reset.
+		for _, tc := range []struct {
+			name string
+			opt  Option
+		}{
+			{"prune", nil},
+			{"maxSize", WithMaxSize(1)},
+			{"maxBytes", WithMaxBytes(txOldSize)},
+		} {
+			curNow := now
+			var opts []Option
+			if tc.opt != nil {
+				opts = append(opts, tc.opt)
+			}
+			opts = append(opts, WithNowFunc(func() time.Time { return curNow }))
+			pool := New(opts...)
+
+			pool.OnBlock(a50)
+			pool.OnBlock(a50) // duplicate delivery of identical current head
+			if pool.forkReplayActive {
+				t.Fatalf("%s: duplicate OnBlock(A50) unexpectedly set forkReplayActive=true", tc.name)
+			}
+			if err := pool.Add(txOld); err != nil {
+				t.Fatalf("%s: Add txOld: %v", tc.name, err)
+			}
+			if tc.opt == nil {
+				if err := pool.Add(txKeep); err != nil {
+					t.Fatalf("%s: Add txKeep: %v", tc.name, err)
+				}
+			}
+
+			genBefore := pool.headGen
+			_ = pool.ReorgRePush([]*types.Block{a50}, []*types.Block{b50}, nil)
+			if pool.lastHeadHash != b50.Hash() || pool.lastHeadTimeMs != baseMs+6_000 || pool.headGen != genBefore+1 || pool.forkReplayActive {
+				t.Fatalf("%s: direct ReorgRePush after duplicate OnBlock(A50) failed: hash=%x ts=%d gen=%d replay=%v",
+					tc.name, pool.lastHeadHash, pool.lastHeadTimeMs, pool.headGen, pool.forkReplayActive)
+			}
+			if tc.opt == nil {
+				if evicted := pool.PruneExpired(0); evicted != 1 {
+					t.Fatalf("prune: PruneExpired(0) evicted %d, want 1 (txOld)", evicted)
+				}
+				if pool.Get(txOld.Hash()) != nil || pool.Get(txKeep.Hash()) == nil {
+					t.Fatal("prune: expected txOld evicted and txKeep retained at B50 (T+6s)")
+				}
+			} else {
+				curNow = curNow.Add(poolFullOnDemandSweepInterval + time.Second)
+				if err := pool.Add(txExtra); err != nil {
+					t.Fatalf("%s: Add txExtra should evict expired txOld and succeed, got %v", tc.name, err)
+				}
+				if pool.Get(txOld.Hash()) != nil || pool.Get(txExtra.Hash()) == nil {
+					t.Fatalf("%s: expected expired txOld evicted and txExtra admitted", tc.name)
+				}
+			}
+		}
+
+		// 2. Direct ReorgRePush([A50], [B50]) -> matching OnBlock(B50) -> fresh direct ReorgRePush([B50], [C50]).
+		pool := New(WithNowFunc(func() time.Time { return now }))
+		pool.OnBlock(a50)
+		_ = pool.ReorgRePush([]*types.Block{a50}, []*types.Block{b50}, nil)
+		if pool.lastHeadHash != b50.Hash() || pool.forkReplayActive {
+			t.Fatalf("after A50->B50: hash=%x replay=%v", pool.lastHeadHash, pool.forkReplayActive)
+		}
+		pool.OnBlock(b50) // matching OnBlock for the already-recorded current head B50
+		if pool.forkReplayActive {
+			t.Fatal("matching OnBlock(B50) after direct ReorgRePush unexpectedly set forkReplayActive=true")
+		}
+		genBeforeC := pool.headGen
+		_ = pool.ReorgRePush([]*types.Block{b50}, []*types.Block{c50}, nil)
+		if pool.lastHeadHash != c50.Hash() || pool.lastHeadTimeMs != baseMs+4_000 || pool.headGen != genBeforeC+1 || pool.forkReplayActive {
+			t.Fatalf("direct ReorgRePush([B50], [C50]) after matching OnBlock(B50) failed: hash=%x ts=%d gen=%d replay=%v",
+				pool.lastHeadHash, pool.lastHeadTimeMs, pool.headGen, pool.forkReplayActive)
+		}
+	})
 }
 
 // TestTxPool_MaxBytesEnforcementAndAccounting verifies CHAIN-19:
