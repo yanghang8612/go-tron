@@ -93,7 +93,7 @@ func (api *API) transferAsset(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) participateAssetIssue(w http.ResponseWriter, r *http.Request) {
@@ -132,7 +132,7 @@ func (api *API) participateAssetIssue(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) createWitness(w http.ResponseWriter, r *http.Request) {
@@ -164,7 +164,7 @@ func (api *API) createWitness(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) voteWitnessAccount(w http.ResponseWriter, r *http.Request) {
@@ -203,7 +203,7 @@ func (api *API) voteWitnessAccount(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) updateWitness(w http.ResponseWriter, r *http.Request) {
@@ -235,7 +235,7 @@ func (api *API) updateWitness(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) withdrawBalance(w http.ResponseWriter, r *http.Request) {
@@ -261,7 +261,7 @@ func (api *API) withdrawBalance(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) updateBrokerage(w http.ResponseWriter, r *http.Request) {
@@ -288,7 +288,7 @@ func (api *API) updateBrokerage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) freezeBalance(w http.ResponseWriter, r *http.Request) {
@@ -324,7 +324,7 @@ func (api *API) freezeBalance(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) unfreezeBalance(w http.ResponseWriter, r *http.Request) {
@@ -358,7 +358,7 @@ func (api *API) unfreezeBalance(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) freezeBalanceV2(w http.ResponseWriter, r *http.Request) {
@@ -387,7 +387,7 @@ func (api *API) freezeBalanceV2(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) unfreezeBalanceV2(w http.ResponseWriter, r *http.Request) {
@@ -416,7 +416,7 @@ func (api *API) unfreezeBalanceV2(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) cancelAllUnfreezeV2(w http.ResponseWriter, r *http.Request) {
@@ -442,7 +442,7 @@ func (api *API) cancelAllUnfreezeV2(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) delegateResource(w http.ResponseWriter, r *http.Request) {
@@ -478,7 +478,7 @@ func (api *API) delegateResource(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) undelegateResource(w http.ResponseWriter, r *http.Request) {
@@ -513,7 +513,7 @@ func (api *API) undelegateResource(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) withdrawExpireUnfreeze(w http.ResponseWriter, r *http.Request) {
@@ -539,5 +539,5 @@ func (api *API) withdrawExpireUnfreeze(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }

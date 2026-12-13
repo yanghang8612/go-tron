@@ -73,6 +73,17 @@ type stubBackend struct {
 	lastContractType            corepb.Transaction_Contract_ContractType
 	lastContract                proto.Message
 	lastDeployOriginEnergyLimit int64
+	lastDeployOpts              tronapi.DeployContractOptions
+	lastCallOpts                tronapi.ContractCallOptions
+	lastAccountIDLookup         []byte
+	lastPermUpdate              *contractpb.AccountPermissionUpdateContract
+	lastBroadcastTx             *types.Transaction
+	broadcastErr                error
+	triggerErr                  error
+	estimateErr                 error
+	buildTriggerTx              *corepb.Transaction
+	buildTriggerErr             error
+	buildTransferTx             *corepb.Transaction
 	// M9.7: controlled by test to simulate validate failure
 	validateErr error
 	// Proposal output divergence test (D-4): canned proposals returned
@@ -115,7 +126,10 @@ func (s *stubBackend) GetAccountAt(addr common.Address, blockNum uint64) (*types
 	}
 	return nil, nil
 }
-func (s *stubBackend) BroadcastTransaction(tx *types.Transaction) error { return nil }
+func (s *stubBackend) BroadcastTransaction(tx *types.Transaction) error {
+	s.lastBroadcastTx = tx
+	return s.broadcastErr
+}
 func (s *stubBackend) GetNodeInfo() *tronapi.NodeInfo                   { return &tronapi.NodeInfo{} }
 func (s *stubBackend) PendingTransactionCount() int                     { return s.pendingSize }
 func (s *stubBackend) GetContract(addr common.Address) (*contractpb.SmartContract, error) {
@@ -134,10 +148,24 @@ func (s *stubBackend) GetContractAt(addr common.Address, blockNum uint64) (*cont
 	return nil, nil
 }
 func (s *stubBackend) TriggerConstantContract(owner, contract common.Address, data []byte, energyLimit int64) (*tronapi.TriggerResult, error) {
+	if s.triggerErr != nil {
+		return nil, s.triggerErr
+	}
 	return s.triggerResult, nil
 }
+func (s *stubBackend) TriggerConstantContractWithOptions(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (*tronapi.TriggerResult, error) {
+	s.lastCallOpts = opts
+	return s.TriggerConstantContract(owner, contract, data, opts.EnergyLimit)
+}
 func (s *stubBackend) TriggerConstantContractAt(owner, contract common.Address, data []byte, energyLimit int64, blockNum uint64) (*tronapi.TriggerResult, error) {
+	if s.triggerErr != nil {
+		return nil, s.triggerErr
+	}
 	return nil, nil
+}
+func (s *stubBackend) TriggerConstantContractWithOptionsAt(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (*tronapi.TriggerResult, error) {
+	s.lastCallOpts = opts
+	return s.TriggerConstantContractAt(owner, contract, data, opts.EnergyLimit, blockNum)
 }
 func (s *stubBackend) GetTransactionByID(h common.Hash) (*corepb.Transaction, error) {
 	if s.txErr != nil {
@@ -176,20 +204,45 @@ func (s *stubBackend) GetBlocksByRange(start, end uint64) ([]*types.Block, error
 	return nil, nil
 }
 func (s *stubBackend) BuildTransferTransaction(owner, to common.Address, amount int64) (*corepb.Transaction, error) {
-	return nil, nil
+	return s.buildTransferTx, nil
 }
 func (s *stubBackend) BuildDeployContractTransaction(owner common.Address, abi string, bytecode []byte, feeLimit int64, callValue int64, name string, consumePercent int64, originEnergyLimit int64) (*corepb.Transaction, error) {
 	s.lastDeployOriginEnergyLimit = originEnergyLimit
 	return &corepb.Transaction{RawData: &corepb.TransactionRaw{}}, nil
 }
+func (s *stubBackend) BuildDeployContractTransactionWithOptions(owner common.Address, opts tronapi.DeployContractOptions) (*corepb.Transaction, error) {
+	s.lastDeployOpts = opts
+	return s.BuildDeployContractTransaction(owner, opts.ABIJSON, opts.Bytecode, opts.FeeLimit, opts.CallValue, opts.Name, opts.ConsumeUserResourcePercent, opts.OriginEnergyLimit)
+}
 func (s *stubBackend) BuildTriggerContractTransaction(owner, contract common.Address, data []byte, feeLimit int64, callValue int64) (*corepb.Transaction, *tronapi.TriggerResult, error) {
-	return nil, nil, nil
+	if s.buildTriggerErr != nil {
+		return nil, nil, s.buildTriggerErr
+	}
+	return s.buildTriggerTx, s.triggerResult, nil
+}
+func (s *stubBackend) BuildTriggerContractTransactionWithOptions(owner, contract common.Address, data []byte, feeLimit int64, opts tronapi.ContractCallOptions) (*corepb.Transaction, *tronapi.TriggerResult, error) {
+	s.lastCallOpts = opts
+	return s.BuildTriggerContractTransaction(owner, contract, data, feeLimit, opts.CallValue)
 }
 func (s *stubBackend) EstimateEnergy(owner, contract common.Address, data []byte) (int64, error) {
+	if s.estimateErr != nil {
+		return 0, s.estimateErr
+	}
 	return 0, nil
 }
+func (s *stubBackend) EstimateEnergyWithOptions(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (int64, error) {
+	s.lastCallOpts = opts
+	return s.EstimateEnergy(owner, contract, data)
+}
 func (s *stubBackend) EstimateEnergyAt(owner, contract common.Address, data []byte, blockNum uint64) (int64, error) {
+	if s.estimateErr != nil {
+		return 0, s.estimateErr
+	}
 	return 0, nil
+}
+func (s *stubBackend) EstimateEnergyWithOptionsAt(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (int64, error) {
+	s.lastCallOpts = opts
+	return s.EstimateEnergyAt(owner, contract, data, blockNum)
 }
 func (s *stubBackend) GetAccountResource(addr common.Address) (*tronapi.AccountResource, error) {
 	return s.accountResource, nil
@@ -509,9 +562,11 @@ func (s *stubBackend) BuildSetAccountIdTransaction(owner common.Address, account
 	return &corepb.Transaction{RawData: &corepb.TransactionRaw{}}, nil
 }
 func (s *stubBackend) BuildAccountPermissionUpdateTransaction(c *contractpb.AccountPermissionUpdateContract) (*corepb.Transaction, error) {
+	s.lastPermUpdate = c
 	return &corepb.Transaction{RawData: &corepb.TransactionRaw{}}, nil
 }
 func (s *stubBackend) GetAccountById(accountID []byte) (*types.Account, error) {
+	s.lastAccountIDLookup = append([]byte(nil), accountID...)
 	if s.accountIDErr != nil {
 		return nil, s.accountIDErr
 	}
@@ -521,6 +576,7 @@ func (s *stubBackend) GetAccountById(accountID []byte) (*types.Account, error) {
 	return nil, fmt.Errorf("account not found")
 }
 func (s *stubBackend) GetAccountByIdAt(accountID []byte, blockNum uint64) (*types.Account, error) {
+	s.lastAccountIDLookup = append([]byte(nil), accountID...)
 	if s.accountIDAtErr != nil {
 		return nil, s.accountIDAtErr
 	}
@@ -769,7 +825,7 @@ func TestGetAccountByIdBackendErrorReturnsInternal(t *testing.T) {
 	srv := newTestServer(t, &stubBackend{accountIDErr: backendErr})
 	defer srv.Close()
 
-	resp, err := http.Post(srv.URL+"/wallet/getaccountbyid", "application/json", strings.NewReader(`{"account_id":"user1234"}`))
+	resp, err := http.Post(srv.URL+"/wallet/getaccountbyid", "application/json", strings.NewReader(`{"account_id":"user1234","visible":true}`))
 	if err != nil {
 		t.Fatalf("POST getaccountbyid: %v", err)
 	}
@@ -1373,7 +1429,7 @@ func TestGetAccountByIdFound(t *testing.T) {
 	defer srv.Close()
 
 	result := postJSON(t, srv.URL+"/wallet/getaccountbyid",
-		`{"account_id":"myid"}`)
+		`{"account_id":"myid","visible":true}`)
 	if result["address"] == nil {
 		t.Fatalf("expected address in response, got %v", result)
 	}
@@ -1385,7 +1441,7 @@ func TestGetAccountByIdNotFound(t *testing.T) {
 	defer srv.Close()
 
 	result := postJSON(t, srv.URL+"/wallet/getaccountbyid",
-		`{"account_id":"unknown"}`)
+		`{"account_id":"756e6b6e6f776e"}`)
 	if len(result) != 0 {
 		t.Fatalf("expected empty object for not-found, got %v", result)
 	}
@@ -1404,8 +1460,8 @@ func TestGetAccountNet(t *testing.T) {
 
 	result := postJSON(t, srv.URL+"/wallet/getaccountnet",
 		`{"address":"4101"}`)
-	// protojson encodes int64 as string
-	if result["freeNetUsed"] != "100" {
+	// TRON JSON encodes int64 as JSON numbers by default (API-12).
+	if result["freeNetUsed"] != float64(100) {
 		t.Fatalf("unexpected freeNetUsed: %v", result)
 	}
 }
@@ -1823,8 +1879,8 @@ func TestGetPaginatedProposalList(t *testing.T) {
 	srv := newTestServer(t, stub)
 	defer srv.Close()
 	result := postJSON(t, srv.URL+"/wallet/getpaginatedproposallist", `{"offset":0,"limit":10}`)
-	if _, ok := result["proposal"]; !ok {
-		t.Fatalf("expected proposal key, got %v", result)
+	if _, ok := result["proposals"]; !ok {
+		t.Fatalf("expected proposals key, got %v", result)
 	}
 }
 
@@ -2118,9 +2174,9 @@ func TestProposalParametersArrayShape_PaginatedList(t *testing.T) {
 	defer srv.Close()
 
 	result := postJSON(t, srv.URL+"/wallet/getpaginatedproposallist", `{"offset":0,"limit":10}`)
-	proposals, ok := result["proposal"].([]interface{})
+	proposals, ok := result["proposals"].([]interface{})
 	if !ok || len(proposals) != 1 {
-		t.Fatalf("expected proposal array of length 1, got %v", result["proposal"])
+		t.Fatalf("expected proposals array of length 1, got %v", result["proposals"])
 	}
 	first := proposals[0].(map[string]interface{})
 	params, ok := first["parameters"].([]interface{})

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"testing"
 
@@ -567,5 +568,79 @@ func BenchmarkMarshalBlock216Tx_LegacyMap(b *testing.B) {
 		if err != nil || len(out) == 0 {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestTronJSONStream_ListHelpersGoldenEquivalence(t *testing.T) {
+	owner := make([]byte, 21)
+	owner[0] = 0x41
+	owner[20] = 0x11
+	txInfo := &corepb.TransactionInfo{
+		Id:              bytes.Repeat([]byte{0xaa}, 32),
+		Fee:             12345,
+		BlockNumber:     99,
+		BlockTimeStamp:  1700000000000,
+		ContractAddress: owner,
+		Receipt: &corepb.ResourceReceipt{
+			EnergyUsage:      500,
+			EnergyUsageTotal: 500,
+			Result:           corepb.Transaction_Result_SUCCESS,
+		},
+	}
+	asset := &contractpb.AssetIssueContract{
+		Id:           "1000001",
+		OwnerAddress: owner,
+		Name:         []byte("Gold"),
+		Abbr:         []byte("GLD"),
+		TotalSupply:  5000000,
+	}
+	exchange := &corepb.Exchange{
+		ExchangeId:         7,
+		CreatorAddress:     owner,
+		CreateTime:         1700000000000,
+		FirstTokenId:       []byte("_"),
+		FirstTokenBalance:  1000,
+		SecondTokenId:      []byte("1000001"),
+		SecondTokenBalance: 2000,
+	}
+
+	for _, visible := range []bool{false, true} {
+		for _, int64Str := range []bool{false, true} {
+			opts := tronJSON{visible: visible, int64AsString: int64Str}
+
+			// 1. writeMessageArray vs []map[string]any
+			rec := httptest.NewRecorder()
+			opts.writeMessageArray(rec, 1, func(i int) proto.Message { return txInfo })
+			wantArr, _ := json.Marshal([]map[string]any{opts.marshalMessage(txInfo.ProtoReflect())})
+			assertJSONSemanticEqual(t, fmt.Sprintf("txInfo visible=%v int64Str=%v", visible, int64Str), rec.Body.Bytes(), wantArr)
+
+			// 2. writeWrappedMessageArray for AssetIssueContract
+			rec = httptest.NewRecorder()
+			opts.writeWrappedMessageArray(rec, "assetIssue", 1, func(i int) proto.Message { return asset })
+			wantAssets, _ := json.Marshal(map[string]any{"assetIssue": []map[string]any{opts.marshalMessage(asset.ProtoReflect())}})
+			assertJSONSemanticEqual(t, fmt.Sprintf("assetIssue visible=%v int64Str=%v", visible, int64Str), rec.Body.Bytes(), wantAssets)
+
+			// 3. writeWrappedMessageArray for Exchange
+			rec = httptest.NewRecorder()
+			opts.writeWrappedMessageArray(rec, "exchanges", 1, func(i int) proto.Message { return exchange })
+			wantEx, _ := json.Marshal(map[string]any{"exchanges": []map[string]any{opts.marshalMessage(exchange.ProtoReflect())}})
+			assertJSONSemanticEqual(t, fmt.Sprintf("exchanges visible=%v int64Str=%v", visible, int64Str), rec.Body.Bytes(), wantEx)
+		}
+	}
+}
+
+func assertJSONSemanticEqual(t *testing.T, label string, got, want []byte) {
+	t.Helper()
+	var g, w any
+	if err := json.Unmarshal(got, &g); err != nil {
+		t.Fatalf("%s: unmarshal got %q: %v", label, got, err)
+	}
+	if err := json.Unmarshal(want, &w); err != nil {
+		t.Fatalf("%s: unmarshal want %q: %v", label, want, err)
+	}
+	gb, _ := json.Marshal(g)
+	wb, _ := json.Marshal(w)
+	if !bytes.Equal(gb, wb) {
+		t.Fatalf("%s mismatch:\ngot:  %s\nwant: %s", label, gb, wb)
 	}
 }

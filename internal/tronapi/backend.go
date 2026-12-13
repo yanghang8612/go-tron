@@ -1,6 +1,9 @@
 package tronapi
 
 import (
+	"encoding/json"
+	"sort"
+
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
 	apipb "github.com/tronprotocol/go-tron/proto/api"
@@ -87,22 +90,73 @@ type TriggerResult struct {
 	EnergyPenalty int64  `json:"energy_penalty"`
 }
 
+// ContractCallOptions carries optional TRX value, TRC10 token transfer, and
+// fee/energy-limit overrides for smart-contract simulation and transaction
+// building.
+type ContractCallOptions struct {
+	CallValue      int64
+	TokenID        int64
+	CallTokenValue int64
+	FeeLimit       int64
+	EnergyLimit    int64
+}
+
+// DeployContractOptions carries CreateSmartContract parameters including ABI
+// (protobuf or JSON string) and optional TRC10 token transfer fields.
+type DeployContractOptions struct {
+	ABI                        *contractpb.SmartContract_ABI
+	ABIJSON                    string
+	Bytecode                   []byte
+	FeeLimit                   int64
+	CallValue                  int64
+	Name                       string
+	ConsumeUserResourcePercent int64
+	OriginEnergyLimit          int64
+	TokenID                    int64
+	CallTokenValue             int64
+}
+
+// AssetNetEntry is one (key, value) pair in TRON's JSON wire format for
+// AccountResourceMessage / AccountNetMessage assetNetUsed and assetNetLimit maps.
+type AssetNetEntry struct {
+	Key   string `json:"key"`
+	Value int64  `json:"value"`
+}
+
+// AssetNetMap serializes map[string]int64 as TRON's deterministic
+// [{"key":"...","value":N}] array format while preserving map ergonomics in Go.
+type AssetNetMap map[string]int64
+
+func (m AssetNetMap) MarshalJSON() ([]byte, error) {
+	if len(m) == 0 {
+		return []byte("[]"), nil
+	}
+	entries := make([]AssetNetEntry, 0, len(m))
+	for k, v := range m {
+		entries = append(entries, AssetNetEntry{Key: k, Value: v})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Key < entries[j].Key })
+	return json.Marshal(entries)
+}
+
 type AccountResource struct {
-	FreeNetUsed          int64 `json:"freeNetUsed"`
-	FreeNetLimit         int64 `json:"freeNetLimit"`
-	NetUsed              int64 `json:"NetUsed"`
-	NetLimit             int64 `json:"NetLimit"`
-	TotalNetLimit        int64 `json:"TotalNetLimit"`
-	TotalNetWeight       int64 `json:"TotalNetWeight"`
-	TotalTronPowerWeight int64 `json:"TotalTronPowerWeight,omitempty"`
-	TronPowerUsed        int64 `json:"tronPowerUsed,omitempty"`
-	TronPowerLimit       int64 `json:"tronPowerLimit,omitempty"`
-	EnergyUsed           int64 `json:"EnergyUsed"`
-	EnergyLimit          int64 `json:"EnergyLimit"`
-	TotalEnergyLimit     int64 `json:"TotalEnergyLimit"`
-	TotalEnergyWeight    int64 `json:"TotalEnergyWeight"`
-	StorageUsed          int64 `json:"storageUsed,omitempty"`
-	StorageLimit         int64 `json:"storageLimit,omitempty"`
+	FreeNetUsed          int64       `json:"freeNetUsed"`
+	FreeNetLimit         int64       `json:"freeNetLimit"`
+	NetUsed              int64       `json:"NetUsed"`
+	NetLimit             int64       `json:"NetLimit"`
+	AssetNetUsed         AssetNetMap `json:"assetNetUsed,omitempty"`
+	AssetNetLimit        AssetNetMap `json:"assetNetLimit,omitempty"`
+	TotalNetLimit        int64       `json:"TotalNetLimit"`
+	TotalNetWeight       int64       `json:"TotalNetWeight"`
+	TotalTronPowerWeight int64       `json:"TotalTronPowerWeight,omitempty"`
+	TronPowerUsed        int64       `json:"tronPowerUsed,omitempty"`
+	TronPowerLimit       int64       `json:"tronPowerLimit,omitempty"`
+	EnergyUsed           int64       `json:"EnergyUsed"`
+	EnergyLimit          int64       `json:"EnergyLimit"`
+	TotalEnergyLimit     int64       `json:"TotalEnergyLimit"`
+	TotalEnergyWeight    int64       `json:"TotalEnergyWeight"`
+	StorageUsed          int64       `json:"storageUsed,omitempty"`
+	StorageLimit         int64       `json:"storageLimit,omitempty"`
 }
 
 // ChainParameter mirrors one entry of java-tron's ChainParameters proto.
@@ -214,6 +268,8 @@ type Backend interface {
 	GetContractAt(addr common.Address, blockNum uint64) (*contractpb.SmartContract, error)
 	TriggerConstantContract(owner, contract common.Address, data []byte, energyLimit int64) (*TriggerResult, error)
 	TriggerConstantContractAt(owner, contract common.Address, data []byte, energyLimit int64, blockNum uint64) (*TriggerResult, error)
+	TriggerConstantContractWithOptions(owner, contract common.Address, data []byte, opts ContractCallOptions) (*TriggerResult, error)
+	TriggerConstantContractWithOptionsAt(owner, contract common.Address, data []byte, opts ContractCallOptions, blockNum uint64) (*TriggerResult, error)
 
 	// Transaction queries
 	GetTransactionByID(txHash common.Hash) (*corepb.Transaction, error)
@@ -229,10 +285,15 @@ type Backend interface {
 	BuildTransferTransaction(owner, to common.Address, amount int64) (*corepb.Transaction, error)
 	BuildDeployContractTransaction(owner common.Address, abi string, bytecode []byte,
 		feeLimit int64, callValue int64, name string, consumePercent int64, originEnergyLimit int64) (*corepb.Transaction, error)
+	BuildDeployContractTransactionWithOptions(owner common.Address, opts DeployContractOptions) (*corepb.Transaction, error)
 	BuildTriggerContractTransaction(owner, contract common.Address, data []byte,
 		feeLimit int64, callValue int64) (*corepb.Transaction, *TriggerResult, error)
+	BuildTriggerContractTransactionWithOptions(owner, contract common.Address, data []byte,
+		feeLimit int64, opts ContractCallOptions) (*corepb.Transaction, *TriggerResult, error)
 	EstimateEnergy(owner, contract common.Address, data []byte) (int64, error)
 	EstimateEnergyAt(owner, contract common.Address, data []byte, blockNum uint64) (int64, error)
+	EstimateEnergyWithOptions(owner, contract common.Address, data []byte, opts ContractCallOptions) (int64, error)
+	EstimateEnergyWithOptionsAt(owner, contract common.Address, data []byte, opts ContractCallOptions, blockNum uint64) (int64, error)
 
 	// Resource & chain queries
 	GetAccountResource(addr common.Address) (*AccountResource, error)

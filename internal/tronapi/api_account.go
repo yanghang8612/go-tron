@@ -8,7 +8,6 @@ import (
 	apipb "github.com/tronprotocol/go-tron/proto/api"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
-	"google.golang.org/protobuf/encoding/protojson"
 )
 
 func (api *API) createAccount(w http.ResponseWriter, r *http.Request) {
@@ -40,7 +39,7 @@ func (api *API) createAccount(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) updateAccount(w http.ResponseWriter, r *http.Request) {
@@ -72,7 +71,7 @@ func (api *API) updateAccount(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) setAccountId(w http.ResponseWriter, r *http.Request) {
@@ -104,7 +103,7 @@ func (api *API) setAccountId(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 // permBodyKey is a helper struct for JSON decoding a Permission.
@@ -143,7 +142,8 @@ func buildPermission(p *permBody, visible bool) (*corepb.Permission, error) {
 			Weight:  k.Weight,
 		})
 	}
-	ops, err := parseBytes(p.Operations, visible)
+	// Permission operations bitmask is always hex-encoded regardless of visible.
+	ops, err := parseBytes(p.Operations, false)
 	if err != nil {
 		return nil, addressFieldErr("operations", err)
 	}
@@ -208,7 +208,7 @@ func (api *API) accountPermissionUpdate(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) getAccountById(w http.ResponseWriter, r *http.Request) {
@@ -230,18 +230,20 @@ func (api *API) handleGetAccountById(w http.ResponseWriter, r *http.Request, bou
 			}
 		}
 	}
-	var (
-		acc *types.Account
-		err error
-	)
+	idBytes, err := parseBytes(accountID, visible)
+	if err != nil {
+		httpFieldErr(w, "account_id", err)
+		return
+	}
+	var acc *types.Account
 	if boundFn != nil {
 		blockNum, ok := resolveBound(w, boundFn)
 		if !ok {
 			return
 		}
-		acc, err = api.backend.GetAccountByIdAt([]byte(accountID), blockNum)
+		acc, err = api.backend.GetAccountByIdAt(idBytes, blockNum)
 	} else {
-		acc, err = api.backend.GetAccountById([]byte(accountID))
+		acc, err = api.backend.GetAccountById(idBytes)
 	}
 	if err != nil {
 		if accountLookupNotFound(err) {
@@ -306,15 +308,8 @@ func (api *API) handleGetAccountNet(w http.ResponseWriter, r *http.Request, boun
 		return
 	}
 	if msg == nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte("{}"))
+		writeEmptyJSON(w)
 		return
 	}
-	data, merr := protojson.MarshalOptions{EmitUnpopulated: false}.Marshal(msg)
-	if merr != nil {
-		http.Error(w, merr.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	writeTronJSONVisible(w, msg, visible)
 }

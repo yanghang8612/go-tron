@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/crypto"
@@ -118,7 +119,7 @@ func (opts tronJSON) marshalSingular(fd protoreflect.FieldDescriptor, val protor
 			return string(b)
 		}
 		if opts.visible {
-			if fd.FullName() == "protocol.Account.account_name" {
+			if isVisibleNameStringField(fd.FullName()) && utf8.Valid(b) {
 				return string(b)
 			}
 			name := string(fd.Name())

@@ -24,9 +24,51 @@ import (
 const (
 	tronEncoderMaxPooledBufCap     = 512 << 10 // 512 KiB
 	tronEncoderMaxPooledScratchCap = 64 << 10  // 64 KiB
+	tronEncoderFlushThreshold      = 64 << 10  // 64 KiB chunked flush for list/block streams
 	maxAnyUnpackDepth              = 8
 	maxAnyUnpacksPerMessage        = 16384
 )
+
+// isVisibleNameStringField mirrors java-tron HttpSelfFormatFieldName.isNameStringFormat
+// for bytes fields rendered as UTF-8 text when visible=true.
+func isVisibleNameStringField(fullName protoreflect.FullName) bool {
+	switch fullName {
+	case "protocol.Account.account_name",
+		"protocol.Account.asset_issued_name",
+		"protocol.Account.asset_issued_ID",
+		"protocol.Account.account_id",
+		"protocol.AccountUpdateContract.account_name",
+		"protocol.SetAccountIdContract.account_id",
+		"protocol.TransferAssetContract.asset_name",
+		"protocol.ParticipateAssetIssueContract.asset_name",
+		"protocol.WitnessCreateContract.url",
+		"protocol.WitnessUpdateContract.update_url",
+		"protocol.AssetIssueContract.name",
+		"protocol.AssetIssueContract.abbr",
+		"protocol.AssetIssueContract.description",
+		"protocol.AssetIssueContract.url",
+		"protocol.UpdateAssetContract.description",
+		"protocol.UpdateAssetContract.url",
+		"protocol.ExchangeCreateContract.first_token_id",
+		"protocol.ExchangeCreateContract.second_token_id",
+		"protocol.ExchangeInjectContract.token_id",
+		"protocol.ExchangeWithdrawContract.token_id",
+		"protocol.ExchangeTransactionContract.token_id",
+		"protocol.Exchange.first_token_id",
+		"protocol.Exchange.second_token_id",
+		"protocol.MarketSellAssetContract.sell_token_id",
+		"protocol.MarketSellAssetContract.buy_token_id",
+		"protocol.MarketOrder.sell_token_id",
+		"protocol.MarketOrder.buy_token_id",
+		"protocol.MarketOrderPair.sell_token_id",
+		"protocol.MarketOrderPair.buy_token_id",
+		"protocol.MarketPriceList.sell_token_id",
+		"protocol.MarketPriceList.buy_token_id":
+		return true
+	default:
+		return false
+	}
+}
 
 type tronFieldPlan struct {
 	fd            protoreflect.FieldDescriptor
@@ -75,7 +117,7 @@ func buildFieldPlan(fd protoreflect.FieldDescriptor, isBlock bool) tronFieldPlan
 	}
 	if kind == protoreflect.BytesKind {
 		p.isAssetID = fullName == "protocol.Account.asset_issued_ID"
-		p.isAccountName = fullName == "protocol.Account.account_name"
+		p.isAccountName = isVisibleNameStringField(fullName)
 		p.isVisibleAddr = name == "address" || strings.HasSuffix(name, "_address") || name == "vote_address" || name == "approved_list"
 	} else if kind == protoreflect.MessageKind || kind == protoreflect.GroupKind {
 		p.isAny = fd.Message().FullName() == "google.protobuf.Any"
@@ -249,6 +291,65 @@ func (opts tronJSON) writeBlock(w http.ResponseWriter, msg proto.Message) {
 	_, _ = w.Write(enc.buf)
 }
 
+func (enc *tronEncoder) flushIfNeeded(w http.ResponseWriter) {
+	if len(enc.buf) >= tronEncoderFlushThreshold {
+		_, _ = w.Write(enc.buf)
+		enc.buf = enc.buf[:0]
+	}
+}
+
+func (opts tronJSON) writeMessageArray(w http.ResponseWriter, count int, at func(int) proto.Message) {
+	w.Header().Set("Content-Type", "application/json")
+	enc := acquireTronEncoder(opts)
+	defer releaseTronEncoder(enc)
+	enc.buf = append(enc.buf, '[')
+	for i := 0; i < count; i++ {
+		if i > 0 {
+			enc.buf = append(enc.buf, ',')
+		}
+		msg := at(i)
+		if msg == nil {
+			enc.buf = append(enc.buf, "{}"...)
+		} else {
+			enc.anyUnpacks = 0
+			enc.anyDepth = 0
+			enc.appendMessage(msg.ProtoReflect(), nil, false)
+		}
+		enc.flushIfNeeded(w)
+	}
+	enc.buf = append(enc.buf, ']')
+	if len(enc.buf) > 0 {
+		_, _ = w.Write(enc.buf)
+	}
+}
+
+func (opts tronJSON) writeWrappedMessageArray(w http.ResponseWriter, key string, count int, at func(int) proto.Message) {
+	w.Header().Set("Content-Type", "application/json")
+	enc := acquireTronEncoder(opts)
+	defer releaseTronEncoder(enc)
+	enc.buf = append(enc.buf, '{')
+	enc.buf = appendJSONString(enc.buf, key)
+	enc.buf = append(enc.buf, ':', '[')
+	for i := 0; i < count; i++ {
+		if i > 0 {
+			enc.buf = append(enc.buf, ',')
+		}
+		msg := at(i)
+		if msg == nil {
+			enc.buf = append(enc.buf, "{}"...)
+		} else {
+			enc.anyUnpacks = 0
+			enc.anyDepth = 0
+			enc.appendMessage(msg.ProtoReflect(), nil, false)
+		}
+		enc.flushIfNeeded(w)
+	}
+	enc.buf = append(enc.buf, ']', '}')
+	if len(enc.buf) > 0 {
+		_, _ = w.Write(enc.buf)
+	}
+}
+
 func (opts tronJSON) writeBlockList(w http.ResponseWriter, blocks []*types.Block) {
 	w.Header().Set("Content-Type", "application/json")
 	enc := acquireTronEncoder(opts)
@@ -265,9 +366,12 @@ func (opts tronJSON) writeBlockList(w http.ResponseWriter, blocks []*types.Block
 			enc.anyDepth = 0
 			enc.appendBlock(b.Proto())
 		}
+		enc.flushIfNeeded(w)
 	}
 	enc.buf = append(enc.buf, "]}"...)
-	_, _ = w.Write(enc.buf)
+	if len(enc.buf) > 0 {
+		_, _ = w.Write(enc.buf)
+	}
 }
 
 func (enc *tronEncoder) appendBlock(msg proto.Message) {
@@ -463,7 +567,7 @@ func (enc *tronEncoder) appendSingular(fp *tronFieldPlan, val protoreflect.Value
 			return
 		}
 		if enc.opts.visible {
-			if fp.isAccountName {
+			if fp.isAccountName && utf8.Valid(b) {
 				enc.buf = appendJSONStringBytes(enc.buf, b)
 				return
 			}

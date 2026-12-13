@@ -669,8 +669,8 @@ func decodeHTTPTransactionBody(r *http.Request) (*corepb.Transaction, []byte, bo
 		}
 		rawData = &parsed
 		rawBytes = dec
-	} else if len(bytes.TrimSpace(envelope.RawData)) > 0 {
-		parsedRaw, err := decodeStructuredTransactionRaw(envelope.RawData, envelope.Visible)
+	} else if trimmedRaw := bytes.TrimSpace(envelope.RawData); len(trimmedRaw) > 0 && !bytes.Equal(trimmedRaw, []byte("null")) {
+		parsedRaw, err := decodeStructuredTransactionRaw(trimmedRaw, envelope.Visible)
 		if err != nil {
 			return nil, nil, envelope.Visible, err
 		}

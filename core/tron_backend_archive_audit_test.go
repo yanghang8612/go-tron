@@ -59,12 +59,13 @@ func TestArchiveStateAtCallersCloseSession(t *testing.T) {
 		"ListProposalsAt":                      1,
 		"listWitnessesAt":                      1,
 		"NextMaintenanceTimeAt":                1,
-		"TraceBlockContext":                    1,
-		"TraceTransactionContext":              1,
-		"TriggerConstantContractAtContext":     1,
-		"accountAtOrNil":                       1,
-		"listAssetsAt":                         1,
-		"traceStateContextContext":             1,
+		"TraceBlockContext":                         1,
+		"TriggerConstantContractWithOptionsAtContext": 1,
+		"accountAtOrNil":                            1,
+		"estimateEnergyAtContext":                   1,
+		"listAssetsAt":                              1,
+		"traceResolvedTransactionContext":           1,
+		"traceStateContextContext":                  1,
 	}
 	directCloseAllowed := map[string]bool{}
 	releaseHandoffAllowed := map[string]bool{
@@ -122,12 +123,14 @@ func TestPublicBlockBoundArchiveAPIsUseArchiveBoundary(t *testing.T) {
 	}
 
 	expected := map[string][]string{
-		"CallAt":                               {"CallAtContext"},
-		"CallAtContext":                        {"TriggerConstantContractAtContext"},
-		"CanDelegateResourceAt":                {"archiveStateAt"},
-		"EstimateEnergyAt":                     {"TriggerConstantContractAt"},
-		"EstimateGasAt":                        {"EstimateGasAtContext"},
-		"EstimateGasAtContext":                 {"TriggerConstantContractAtContext", "archiveStateAt"},
+		"CallAt":                                      {"CallAtContext"},
+		"CallAtContext":                               {"TriggerConstantContractWithOptionsAtContext"},
+		"CanDelegateResourceAt":                       {"archiveStateAt"},
+		"EstimateEnergyAt":                            {"EstimateEnergyWithOptionsAt"},
+		"EstimateEnergyWithOptionsAt":                 {"EstimateEnergyWithOptionsAtContext"},
+		"EstimateEnergyWithOptionsAtContext":          {"estimateEnergyAtContext"},
+		"EstimateGasAt":                               {"EstimateGasAtContext"},
+		"EstimateGasAtContext":                        {"archiveStateAt"},
 		"GetAccountAt":                         {"archiveStateAt"},
 		"GetAccountByIdAt":                     {"archiveStateAt"},
 		"GetAccountNetAt":                      {"archiveStateAt"},
@@ -170,8 +173,10 @@ func TestPublicBlockBoundArchiveAPIsUseArchiveBoundary(t *testing.T) {
 		"ListWitnessesAt":                      {"listWitnessesAt"},
 		"GetPaginatedNowWitnessListAt":         {"listWitnessesAt"},
 		"NextMaintenanceTimeAt":                {"archiveStateAt"},
-		"TriggerConstantContractAt":            {"TriggerConstantContractAtContext"},
-		"TriggerConstantContractAtContext":     {"archiveStateAt"},
+		"TriggerConstantContractAt":                   {"TriggerConstantContractAtContext"},
+		"TriggerConstantContractAtContext":            {"TriggerConstantContractWithOptionsAtContext"},
+		"TriggerConstantContractWithOptionsAt":        {"TriggerConstantContractWithOptionsAtContext"},
+		"TriggerConstantContractWithOptionsAtContext": {"archiveStateAt"},
 	}
 
 	actual := make(map[string][]string)
@@ -476,19 +481,23 @@ func exprTypeName(expr ast.Expr) string {
 
 func archiveBoundaryCallNames(body *ast.BlockStmt) []string {
 	boundaries := map[string]struct{}{
-		"CallAtContext":                    {},
-		"EstimateGasAtContext":             {},
-		"GetBalanceAtContext":              {},
-		"GetCodeAtContext":                 {},
-		"GetStorageAtBlockContext":         {},
-		"ListExchangesAt":                  {},
-		"ListProposalsAt":                  {},
-		"TriggerConstantContractAt":        {},
-		"TriggerConstantContractAtContext": {},
-		"accountAtOrNil":                   {},
-		"archiveStateAt":                   {},
-		"listAssetsAt":                     {},
-		"listWitnessesAt":                  {},
+		"CallAtContext":                               {},
+		"EstimateEnergyWithOptionsAt":                 {},
+		"EstimateEnergyWithOptionsAtContext":          {},
+		"EstimateGasAtContext":                        {},
+		"GetBalanceAtContext":                         {},
+		"GetCodeAtContext":                            {},
+		"GetStorageAtBlockContext":                    {},
+		"ListExchangesAt":                             {},
+		"ListProposalsAt":                             {},
+		"TriggerConstantContractAt":                   {},
+		"TriggerConstantContractAtContext":            {},
+		"TriggerConstantContractWithOptionsAtContext": {},
+		"accountAtOrNil":                              {},
+		"archiveStateAt":                              {},
+		"estimateEnergyAtContext":                     {},
+		"listAssetsAt":                                {},
+		"listWitnessesAt":                             {},
 	}
 	seen := make(map[string]struct{})
 	ast.Inspect(body, func(n ast.Node) bool {

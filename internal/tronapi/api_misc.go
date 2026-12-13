@@ -79,7 +79,15 @@ func (api *API) handleGetPaginatedProposalList(w http.ResponseWriter, r *http.Re
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	if body.Limit <= 0 {
+	if body.Offset < 0 {
+		http.Error(w, "invalid offset", http.StatusBadRequest)
+		return
+	}
+	if body.Limit < 0 {
+		http.Error(w, "invalid limit", http.StatusBadRequest)
+		return
+	}
+	if body.Limit == 0 {
 		body.Limit = 20
 	}
 	var (
@@ -102,7 +110,7 @@ func (api *API) handleGetPaginatedProposalList(w http.ResponseWriter, r *http.Re
 	if proposals == nil {
 		proposals = []*ProposalInfo{}
 	}
-	data, _ := responseTronJSON(w).marshalInt64Fields(map[string]interface{}{"proposal": proposals})
+	data, _ := responseTronJSON(w).marshalInt64Fields(map[string]interface{}{"proposals": proposals})
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(data)
 }

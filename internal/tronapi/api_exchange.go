@@ -7,6 +7,7 @@ import (
 
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/proto"
 )
 
 func (api *API) listExchanges(w http.ResponseWriter, r *http.Request) {
@@ -39,16 +40,9 @@ func (api *API) handleListExchanges(w http.ResponseWriter, r *http.Request, boun
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	var list []map[string]any
-	for _, e := range exchanges {
-		list = append(list, responseTronJSON(w).marshalMessage(e.ProtoReflect()))
-	}
-	if list == nil {
-		list = []map[string]any{}
-	}
-	data, _ := json.Marshal(map[string]any{"exchanges": list})
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	responseTronJSON(w).writeWrappedMessageArray(w, "exchanges", len(exchanges), func(i int) proto.Message {
+		return exchanges[i]
+	})
 }
 
 func (api *API) handleGetExchangeByID(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
@@ -124,12 +118,16 @@ func (api *API) handleGetPaginatedExchangeList(w http.ResponseWriter, r *http.Re
 			return
 		}
 	}
-	if body.Limit <= 0 {
-		body.Limit = 20
-	}
 	if body.Offset < 0 {
 		http.Error(w, "invalid offset", http.StatusBadRequest)
 		return
+	}
+	if body.Limit < 0 {
+		http.Error(w, "invalid limit", http.StatusBadRequest)
+		return
+	}
+	if body.Limit == 0 {
+		body.Limit = 20
 	}
 	var (
 		exchanges []*corepb.Exchange
@@ -148,16 +146,9 @@ func (api *API) handleGetPaginatedExchangeList(w http.ResponseWriter, r *http.Re
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	var list []map[string]any
-	for _, e := range exchanges {
-		list = append(list, responseTronJSON(w).marshalMessage(e.ProtoReflect()))
-	}
-	if list == nil {
-		list = []map[string]any{}
-	}
-	data, _ := json.Marshal(map[string]any{"exchanges": list})
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	responseTronJSON(w).writeWrappedMessageArray(w, "exchanges", len(exchanges), func(i int) proto.Message {
+		return exchanges[i]
+	})
 }
 
 func (api *API) exchangeCreate(w http.ResponseWriter, r *http.Request) {
@@ -204,7 +195,7 @@ func (api *API) exchangeCreate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) exchangeInject(w http.ResponseWriter, r *http.Request) {
@@ -244,7 +235,7 @@ func (api *API) exchangeInject(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) exchangeTransaction(w http.ResponseWriter, r *http.Request) {
@@ -286,7 +277,7 @@ func (api *API) exchangeTransaction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) exchangeWithdraw(w http.ResponseWriter, r *http.Request) {
@@ -326,7 +317,7 @@ func (api *API) exchangeWithdraw(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) marketSellAsset(w http.ResponseWriter, r *http.Request) {
@@ -373,7 +364,7 @@ func (api *API) marketSellAsset(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) marketCancelOrder(w http.ResponseWriter, r *http.Request) {
@@ -409,5 +400,5 @@ func (api *API) marketCancelOrder(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }

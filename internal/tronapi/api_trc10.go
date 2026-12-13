@@ -6,6 +6,7 @@ import (
 
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/proto"
 )
 
 // createAssetIssue accepts AssetIssueContract fields under the request's
@@ -97,7 +98,7 @@ func (api *API) createAssetIssue(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) updateAsset(w http.ResponseWriter, r *http.Request) {
@@ -145,7 +146,7 @@ func (api *API) updateAsset(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) getAssetIssueListByName(w http.ResponseWriter, r *http.Request) {
@@ -190,7 +191,7 @@ func (api *API) handleGetAssetIssueListByName(w http.ResponseWriter, r *http.Req
 	if asset != nil {
 		items = []*contractpb.AssetIssueContract{asset}
 	}
-	writeAssetIssueList(w, items)
+	writeAssetIssueList(w, items, visible)
 }
 
 func (api *API) clearABI(w http.ResponseWriter, r *http.Request) {
@@ -227,19 +228,13 @@ func (api *API) clearABI(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
-func writeAssetIssueList(w http.ResponseWriter, items []*contractpb.AssetIssueContract) {
-	type response struct {
-		AssetIssue []*contractpb.AssetIssueContract `json:"assetIssue"`
-	}
-	if items == nil {
-		items = []*contractpb.AssetIssueContract{}
-	}
-	data, _ := json.Marshal(response{AssetIssue: items})
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+func writeAssetIssueList(w http.ResponseWriter, items []*contractpb.AssetIssueContract, visible bool) {
+	responseTronJSON(w).withVisible(visible).writeWrappedMessageArray(w, "assetIssue", len(items), func(i int) proto.Message {
+		return items[i]
+	})
 }
 
 func (api *API) updateSetting(w http.ResponseWriter, r *http.Request) {
@@ -278,7 +273,7 @@ func (api *API) updateSetting(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
 func (api *API) updateEnergyLimit(w http.ResponseWriter, r *http.Request) {
@@ -317,5 +312,5 @@ func (api *API) updateEnergyLimit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
