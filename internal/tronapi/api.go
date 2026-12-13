@@ -23,6 +23,7 @@ import (
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
+	apipb "github.com/tronprotocol/go-tron/proto/api"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"github.com/tronprotocol/go-tron/vm"
@@ -33,6 +34,7 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/encoding/traditionalchinese"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 type API struct {
@@ -335,23 +337,25 @@ func extractJavaJSONInt64Field(obj *javaJSONNode, key string) (int64, bool, erro
 func (api *API) parseBlockNumRequest(w http.ResponseWriter, r *http.Request) (uint64, bool, bool) {
 	if r != nil && r.Method == http.MethodPost {
 		// Mirror java-tron GetBlockByNumServlet.doPost (GetBlockByNumServlet.java:40-49):
-		// POST parses body via PostParams (supporting form-urlencoded, never reading query params,
-		// and rejecting non-object JSON like "[]" with HTTP 200 INVALID JSON body).
-		var (
-			numVal  int64
-			visible bool
-		)
+		// POST reads decoded body -> PostParams -> JsonFormat.merge onto NumberMessage
+		// (never reading query params, rejecting empty POST with 1:1: Expected "{".,
+		// rejecting "[]" with INVALID JSON body, and rejecting form-quoted "num":"2").
+		var raw []byte
 		if r.Body != nil && r.Body != http.NoBody {
-			raw, readErr := api.readDecodedJavaServletBody(r)
+			var readErr error
+			raw, readErr = api.readDecodedJavaServletBody(r)
 			if readErr != nil {
 				writeReadBodyError(w, readErr)
 				return 0, false, false
 			}
-			bodyJSON, paramErr := decodeHTTPPostParams(r, raw)
-			if paramErr != nil {
-				writeHTTPProcessError(w, paramErr)
-				return 0, false, false
-			}
+		}
+		bodyJSON, paramErr := decodeHTTPPostParams(r, raw)
+		if paramErr != nil {
+			writeHTTPProcessError(w, paramErr)
+			return 0, false, false
+		}
+		visible := false
+		if len(bodyJSON) > 0 {
 			jsonObj, parseErr := parseJavaJSONObjectForVisiblePost(bodyJSON)
 			if parseErr != nil {
 				writeHTTPProcessError(w, parseErr)
@@ -359,19 +363,18 @@ func (api *API) parseBlockNumRequest(w http.ResponseWriter, r *http.Request) (ui
 			}
 			if jsonObj != nil {
 				visible = jsonObj.getJavaVisible()
-				parsed, _, numErr := extractJavaJSONInt64Field(jsonObj, "num")
-				if numErr != nil {
-					writeHTTPProcessError(w, numErr)
-					return 0, false, false
-				}
-				numVal = parsed
 			}
 		}
-		if numVal < 0 {
-			http.Error(w, "invalid block number", http.StatusBadRequest)
+		var numMsg apipb.NumberMessage
+		if err := mergeJavaJsonFormatMessage(bodyJSON, &numMsg, visible); err != nil {
+			writeHTTPProcessError(w, err)
 			return 0, false, false
 		}
-		return uint64(numVal), visible, true
+		if numMsg.Num < 0 {
+			writeEmptyJSON(w)
+			return 0, false, false
+		}
+		return uint64(numMsg.Num), visible, true
 	}
 
 	numStr := ""
@@ -454,22 +457,29 @@ func parsePaginatedRequest(w http.ResponseWriter, r *http.Request) (offset int, 
 	return offset, limit, visible, true
 }
 
+const javaBlockLimitNum = 100
+
 func (api *API) parseBlockRangeRequest(w http.ResponseWriter, r *http.Request) (startNum int64, endNum int64, visible bool, ok bool) {
 	if r != nil && r.Method == http.MethodPost {
-		// Mirror java-tron GetBlockByLimitNextServlet.doPost (GetBlockByLimitNextServlet.java:35-44):
-		// read/decode POST body BEFORE validating fields (never inspecting query params on POST)
-		// and reject non-object JSON (e.g. "[]") with HTTP 200 INVALID JSON body.
+		// Mirror java-tron GetBlockByLimitNextServlet.doPost (GetBlockByLimitNextServlet.java:35-56):
+		// read/decode POST body BEFORE validating fields (never inspecting query params on POST),
+		// merge via JsonFormat onto BlockLimit, and validate original range against BLOCK_LIMIT_NUM
+		// (returning HTTP 200 "{}\n" on invalid/oversized range BEFORE any clipping or backend call).
+		var raw []byte
 		if r.Body != nil && r.Body != http.NoBody {
-			raw, readErr := api.readDecodedJavaServletBody(r)
+			var readErr error
+			raw, readErr = api.readDecodedJavaServletBody(r)
 			if readErr != nil {
 				writeReadBodyError(w, readErr)
 				return 0, 0, false, false
 			}
-			bodyJSON, paramErr := decodeHTTPPostParams(r, raw)
-			if paramErr != nil {
-				writeHTTPProcessError(w, paramErr)
-				return 0, 0, false, false
-			}
+		}
+		bodyJSON, paramErr := decodeHTTPPostParams(r, raw)
+		if paramErr != nil {
+			writeHTTPProcessError(w, paramErr)
+			return 0, 0, false, false
+		}
+		if len(bodyJSON) > 0 {
 			jsonObj, parseErr := parseJavaJSONObjectForVisiblePost(bodyJSON)
 			if parseErr != nil {
 				writeHTTPProcessError(w, parseErr)
@@ -477,22 +487,17 @@ func (api *API) parseBlockRangeRequest(w http.ResponseWriter, r *http.Request) (
 			}
 			if jsonObj != nil {
 				visible = jsonObj.getJavaVisible()
-				if parsed, _, numErr := extractJavaJSONInt64Field(jsonObj, "startNum"); numErr != nil {
-					writeHTTPProcessError(w, numErr)
-					return 0, 0, false, false
-				} else {
-					startNum = parsed
-				}
-				if parsed, _, numErr := extractJavaJSONInt64Field(jsonObj, "endNum"); numErr != nil {
-					writeHTTPProcessError(w, numErr)
-					return 0, 0, false, false
-				} else {
-					endNum = parsed
-				}
 			}
 		}
-		if startNum < 0 || endNum < 0 || endNum <= startNum {
-			http.Error(w, "invalid block range", http.StatusBadRequest)
+		var limitMsg apipb.BlockLimit
+		if err := mergeJavaJsonFormatMessage(bodyJSON, &limitMsg, visible); err != nil {
+			writeHTTPProcessError(w, err)
+			return 0, 0, false, false
+		}
+		startNum = limitMsg.StartNum
+		endNum = limitMsg.EndNum
+		if startNum < 0 || endNum <= 0 || endNum <= startNum || uint64(endNum)-uint64(startNum) > javaBlockLimitNum {
+			writeEmptyJSON(w)
 			return 0, 0, false, false
 		}
 		return startNum, endNum, visible, true
@@ -518,8 +523,8 @@ func (api *API) parseBlockRangeRequest(w http.ResponseWriter, r *http.Request) (
 		}
 		visible = strings.EqualFold(q.Get("visible"), "true")
 	}
-	if startNum < 0 || endNum < 0 || endNum <= startNum {
-		http.Error(w, "invalid block range", http.StatusBadRequest)
+	if startNum < 0 || endNum <= 0 || endNum <= startNum || uint64(endNum)-uint64(startNum) > javaBlockLimitNum {
+		writeEmptyJSON(w)
 		return 0, 0, false, false
 	}
 	return startNum, endNum, visible, true
@@ -571,24 +576,31 @@ func (api *API) getAccount(w http.ResponseWriter, r *http.Request) {
 // it calls Backend.GetAccountAt at the returned block number — the audit's
 // "Solidity API isolation" fix routes all read endpoints this way.
 func (api *API) handleGetAccount(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	addrStr := ""
-	visible := false
+	var (
+		addr    common.Address
+		visible bool
+	)
 	if r.Method == http.MethodPost {
-		// Mirror java-tron GetAccountServlet.doPost (GetAccountServlet.java:38-46)
-		// + PostParams.getPostParams (PostParams.java:24-31): POST parses strictly from
-		// the decoded body (supporting form-urlencoded with string "visible", exact-case
-		// "address" matching, zero query fallback, and HTTP 200 INVALID JSON body on "[]").
+		// Mirror java-tron GetAccountServlet.doPost (GetAccountServlet.java:38-47):
+		// PostParams -> JsonFormat.merge onto protocol.Account (exact-case fields,
+		// ordered array merge keeping last repeated form parameter, zero query fallback,
+		// full decoded key width preserved without truncating >21-byte keys, and Java
+		// servlet ParseException classification on malformed hex/Base58).
+		var raw []byte
 		if r.Body != nil && r.Body != http.NoBody {
-			raw, readErr := api.readDecodedJavaServletBody(r)
+			var readErr error
+			raw, readErr = api.readDecodedJavaServletBody(r)
 			if readErr != nil {
 				writeReadBodyError(w, readErr)
 				return
 			}
-			bodyJSON, paramErr := decodeHTTPPostParams(r, raw)
-			if paramErr != nil {
-				writeHTTPProcessError(w, paramErr)
-				return
-			}
+		}
+		bodyJSON, paramErr := decodeHTTPPostParams(r, raw)
+		if paramErr != nil {
+			writeHTTPProcessError(w, paramErr)
+			return
+		}
+		if len(bodyJSON) > 0 {
 			jsonObj, parseErr := parseJavaJSONObjectForVisiblePost(bodyJSON)
 			if parseErr != nil {
 				writeHTTPProcessError(w, parseErr)
@@ -596,21 +608,23 @@ func (api *API) handleGetAccount(w http.ResponseWriter, r *http.Request, boundFn
 			}
 			if jsonObj != nil {
 				visible = jsonObj.getJavaVisible()
-				if addrNode, exists := jsonObj.fields["address"]; exists && addrNode != nil && addrNode.kind != jNull {
-					if addrNode.kind != jString {
-						writeHTTPProcessError(w, jsonFormatParseErr("Expected string."))
-						return
-					}
-					addrStr = addrNode.str
-				}
 			}
 		}
-		if addrStr == "" {
+		var accReq corepb.Account
+		if err := mergeJavaJsonFormatMessage(bodyJSON, &accReq, visible); err != nil {
+			writeHTTPProcessError(w, err)
+			return
+		}
+		// Preserve decoded key width: on-chain TRON accounts are strictly 21-byte keys;
+		// empty or non-21-byte keys (e.g. 22-byte hex aa4111...) must NOT be truncated by
+		// common.BytesToAddress into an existing 21-byte account lookup.
+		if len(accReq.Address) != common.AddressLength {
 			writeEmptyJSON(w)
 			return
 		}
+		addr = common.BytesToAddress(accReq.Address)
 	} else {
-		addrStr = r.URL.Query().Get("address")
+		addrStr := r.URL.Query().Get("address")
 		visible = r.URL.Query().Get("visible") == "true"
 		if addrStr == "" && r.Body != nil && r.Body != http.NoBody {
 			raw, readErr := api.readDecodedJavaServletBody(r)
@@ -631,17 +645,21 @@ func (api *API) handleGetAccount(w http.ResponseWriter, r *http.Request, boundFn
 				}
 			}
 		}
+		if addrStr == "" {
+			http.Error(w, "address required", http.StatusBadRequest)
+			return
+		}
+		var err error
+		addr, err = parseAddress(addrStr, visible)
+		if err != nil {
+			httpFieldErr(w, "address", err)
+			return
+		}
 	}
-	if addrStr == "" {
-		http.Error(w, "address required", http.StatusBadRequest)
-		return
-	}
-	addr, err := parseAddress(addrStr, visible)
-	if err != nil {
-		httpFieldErr(w, "address", err)
-		return
-	}
-	var acc *types.Account
+	var (
+		acc *types.Account
+		err error
+	)
 	if boundFn != nil {
 		blockNum, ok := resolveBound(w, boundFn)
 		if !ok {
@@ -681,6 +699,11 @@ func (api *API) broadcastTransaction(w http.ResponseWriter, r *http.Request) {
 		}
 		if isJavaServletBodyError(err) || isMaxBytesError(err) {
 			writeReadBodyError(w, err)
+			return
+		}
+		var jErr *javaHTTPException
+		if errors.As(err, &jErr) {
+			writeHTTPProcessError(w, err)
 			return
 		}
 		http.Error(w, "invalid transaction: "+err.Error(), http.StatusBadRequest)
@@ -3735,6 +3758,7 @@ func decodeJavaISO2022JP(raw []byte) []byte {
 	)
 	dec := japanese.EUCJP.NewDecoder()
 	mode := isoModeASCII
+	shiftOut := false
 	var sb strings.Builder
 	sb.Grow(len(raw))
 	var dstBuf [4]byte
@@ -3789,8 +3813,27 @@ func decodeJavaISO2022JP(raw []byte) []byte {
 			i += 2
 			continue
 		}
+		if b == 0x0E {
+			shiftOut = true
+			i++
+			continue
+		}
+		if b == 0x0F {
+			shiftOut = false
+			i++
+			continue
+		}
 		if b >= utf8.RuneSelf {
 			sb.WriteRune(utf8.RuneError)
+			i++
+			continue
+		}
+		if shiftOut {
+			if b <= 0x5F {
+				sb.WriteRune(rune(0xFF40 + int(b)))
+			} else {
+				sb.WriteRune(utf8.RuneError)
+			}
 			i++
 			continue
 		}
@@ -3809,8 +3852,10 @@ func decodeJavaISO2022JP(raw []byte) []byte {
 			}
 			i++
 		case isoModeJIS0201Kana:
-			if b >= 0x21 && b <= 0x5F {
-				sb.WriteRune(rune(0xFF61 + int(b-0x21)))
+			// Java 17 ISO_2022_JP.Decoder maps 0x00..0x5F in JIS X 0201 katakana mode
+			// via (b + 0x80) -> U+FF40..U+FF9F (including 0x20 -> U+FF60).
+			if b <= 0x5F {
+				sb.WriteRune(rune(0xFF40 + int(b)))
 			} else {
 				sb.WriteRune(utf8.RuneError)
 			}
@@ -4431,9 +4476,224 @@ func decodeJavaWindows950(raw []byte) []byte {
 	return []byte(sb.String())
 }
 
+// decodeJavaCP858 mirrors Java 17 IBM00858 (CP858): identical to IBM850
+// except byte 0xD5 maps to U+20AC (Euro sign) instead of U+0131.
+func decodeJavaCP858(raw []byte) []byte {
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	for _, b := range raw {
+		if b < utf8.RuneSelf {
+			sb.WriteByte(b)
+			continue
+		}
+		if b == 0xD5 {
+			sb.WriteRune(0x20AC)
+			continue
+		}
+		sb.WriteRune(charmap.CodePage850.DecodeByte(b))
+	}
+	return []byte(sb.String())
+}
+
+// javaCP950Overrides holds the exact non-formula pair differences between
+// Corretto 17 x-IBM950 (CP950) and x-windows-950 (0x0000 marks explicitly unmapped).
+var javaCP950Overrides = [][2]uint16{
+	{0xA155, 0xFE31}, {0xA156, 0x2014}, {0xA157, 0xFE32}, {0xA158, 0xFE58}, {0xA1C2, 0x203E}, {0xA1E3, 0x223C}, {0xA1FD, 0xFF5C}, {0xA3E1, 0x0000},
+	{0xC255, 0x5F5E}, {0xC6A1, 0x2460}, {0xC6A2, 0x2461}, {0xC6A3, 0x2462}, {0xC6A4, 0x2463}, {0xC6A5, 0x2464}, {0xC6A6, 0x2465}, {0xC6A7, 0x2466},
+	{0xC6A8, 0x2467}, {0xC6A9, 0x2468}, {0xC6AA, 0x2469}, {0xC6AB, 0x2474}, {0xC6AC, 0x2475}, {0xC6AD, 0x2476}, {0xC6AE, 0x2477}, {0xC6AF, 0x2478},
+	{0xC6B0, 0x2479}, {0xC6B1, 0x247A}, {0xC6B2, 0x247B}, {0xC6B3, 0x247C}, {0xC6B4, 0x247D}, {0xC6B5, 0x2170}, {0xC6B6, 0x2171}, {0xC6B7, 0x2172},
+	{0xC6B8, 0x2173}, {0xC6B9, 0x2174}, {0xC6BA, 0x2175}, {0xC6BB, 0x2176}, {0xC6BC, 0x2177}, {0xC6BD, 0x2178}, {0xC6BE, 0x2179}, {0xC6BF, 0x4E36},
+	{0xC6C0, 0x4E3F}, {0xC6C1, 0x4E85}, {0xC6C2, 0x4EA0}, {0xC6C3, 0x5182}, {0xC6C4, 0x5196}, {0xC6C5, 0x51AB}, {0xC6C6, 0x52F9}, {0xC6C7, 0x5338},
+	{0xC6C8, 0x5369}, {0xC6C9, 0x53B6}, {0xC6CA, 0x590A}, {0xC6CB, 0x5B80}, {0xC6CC, 0x5DDB}, {0xC6CD, 0x5E7A}, {0xC6CE, 0x5E7F}, {0xC6CF, 0x5EF4},
+	{0xC6D0, 0x5F50}, {0xC6D1, 0x5F61}, {0xC6D2, 0x6534}, {0xC6D3, 0x65E0}, {0xC6D4, 0x7592}, {0xC6D5, 0x7676}, {0xC6D6, 0x8FB5}, {0xC6D7, 0x96B6},
+	{0xC6D8, 0x00A8}, {0xC6D9, 0xFF3E}, {0xC6DA, 0x30FD}, {0xC6DB, 0x30FE}, {0xC6DC, 0x309D}, {0xC6DD, 0x309E}, {0xC6DE, 0x02BA}, {0xC6DF, 0xF83E},
+	{0xC6E0, 0x3005}, {0xC6E1, 0x3006}, {0xC6E2, 0x3007}, {0xC6E3, 0x30FC}, {0xC6E4, 0xFF3B}, {0xC6E5, 0xFF3D}, {0xC6E6, 0x273D}, {0xC6E7, 0x3041},
+	{0xC6E8, 0x3042}, {0xC6E9, 0x3043}, {0xC6EA, 0x3044}, {0xC6EB, 0x3045}, {0xC6EC, 0x3046}, {0xC6ED, 0x3047}, {0xC6EE, 0x3048}, {0xC6EF, 0x3049},
+	{0xC6F0, 0x304A}, {0xC6F1, 0x304B}, {0xC6F2, 0x304C}, {0xC6F3, 0x304D}, {0xC6F4, 0x304E}, {0xC6F5, 0x304F}, {0xC6F6, 0x3050}, {0xC6F7, 0x3051},
+	{0xC6F8, 0x3052}, {0xC6F9, 0x3053}, {0xC6FA, 0x3054}, {0xC6FB, 0x3055}, {0xC6FC, 0x3056}, {0xC6FD, 0x3057}, {0xC6FE, 0x3058}, {0xC740, 0x3059},
+	{0xC741, 0x305A}, {0xC742, 0x305B}, {0xC743, 0x305C}, {0xC744, 0x305D}, {0xC745, 0x305E}, {0xC746, 0x305F}, {0xC747, 0x3060}, {0xC748, 0x3061},
+	{0xC749, 0x3062}, {0xC74A, 0x3063}, {0xC74B, 0x3064}, {0xC74C, 0x3065}, {0xC74D, 0x3066}, {0xC74E, 0x3067}, {0xC74F, 0x3068}, {0xC750, 0x3069},
+	{0xC751, 0x306A}, {0xC752, 0x306B}, {0xC753, 0x306C}, {0xC754, 0x306D}, {0xC755, 0x306E}, {0xC756, 0x306F}, {0xC757, 0x3070}, {0xC758, 0x3071},
+	{0xC759, 0x3072}, {0xC75A, 0x3073}, {0xC75B, 0x3074}, {0xC75C, 0x3075}, {0xC75D, 0x3076}, {0xC75E, 0x3077}, {0xC75F, 0x3078}, {0xC760, 0x3079},
+	{0xC761, 0x307A}, {0xC762, 0x307B}, {0xC763, 0x307C}, {0xC764, 0x307D}, {0xC765, 0x307E}, {0xC766, 0x307F}, {0xC767, 0x3080}, {0xC768, 0x3081},
+	{0xC769, 0x3082}, {0xC76A, 0x3083}, {0xC76B, 0x3084}, {0xC76C, 0x3085}, {0xC76D, 0x3086}, {0xC76E, 0x3087}, {0xC76F, 0x3088}, {0xC770, 0x3089},
+	{0xC771, 0x308A}, {0xC772, 0x308B}, {0xC773, 0x308C}, {0xC774, 0x308D}, {0xC775, 0x308E}, {0xC776, 0x308F}, {0xC777, 0x3090}, {0xC778, 0x3091},
+	{0xC779, 0x3092}, {0xC77A, 0x3093}, {0xC77B, 0x30A1}, {0xC77C, 0x30A2}, {0xC77D, 0x30A3}, {0xC77E, 0x30A4}, {0xC7A1, 0x30A5}, {0xC7A2, 0x30A6},
+	{0xC7A3, 0x30A7}, {0xC7A4, 0x30A8}, {0xC7A5, 0x30A9}, {0xC7A6, 0x30AA}, {0xC7A7, 0x30AB}, {0xC7A8, 0x30AC}, {0xC7A9, 0x30AD}, {0xC7AA, 0x30AE},
+	{0xC7AB, 0x30AF}, {0xC7AC, 0x30B0}, {0xC7AD, 0x30B1}, {0xC7AE, 0x30B2}, {0xC7AF, 0x30B3}, {0xC7B0, 0x30B4}, {0xC7B1, 0x30B5}, {0xC7B2, 0x30B6},
+	{0xC7B3, 0x30B7}, {0xC7B4, 0x30B8}, {0xC7B5, 0x30B9}, {0xC7B6, 0x30BA}, {0xC7B7, 0x30BB}, {0xC7B8, 0x30BC}, {0xC7B9, 0x30BD}, {0xC7BA, 0x30BE},
+	{0xC7BB, 0x30BF}, {0xC7BC, 0x30C0}, {0xC7BD, 0x30C1}, {0xC7BE, 0x30C2}, {0xC7BF, 0x30C3}, {0xC7C0, 0x30C4}, {0xC7C1, 0x30C5}, {0xC7C2, 0x30C6},
+	{0xC7C3, 0x30C7}, {0xC7C4, 0x30C8}, {0xC7C5, 0x30C9}, {0xC7C6, 0x30CA}, {0xC7C7, 0x30CB}, {0xC7C8, 0x30CC}, {0xC7C9, 0x30CD}, {0xC7CA, 0x30CE},
+	{0xC7CB, 0x30CF}, {0xC7CC, 0x30D0}, {0xC7CD, 0x30D1}, {0xC7CE, 0x30D2}, {0xC7CF, 0x30D3}, {0xC7D0, 0x30D4}, {0xC7D1, 0x30D5}, {0xC7D2, 0x30D6},
+	{0xC7D3, 0x30D7}, {0xC7D4, 0x30D8}, {0xC7D5, 0x30D9}, {0xC7D6, 0x30DA}, {0xC7D7, 0x30DB}, {0xC7D8, 0x30DC}, {0xC7D9, 0x30DD}, {0xC7DA, 0x30DE},
+	{0xC7DB, 0x30DF}, {0xC7DC, 0x30E0}, {0xC7DD, 0x30E1}, {0xC7DE, 0x30E2}, {0xC7DF, 0x30E3}, {0xC7E0, 0x30E4}, {0xC7E1, 0x30E5}, {0xC7E2, 0x30E6},
+	{0xC7E3, 0x30E7}, {0xC7E4, 0x30E8}, {0xC7E5, 0x30E9}, {0xC7E6, 0x30EA}, {0xC7E7, 0x30EB}, {0xC7E8, 0x30EC}, {0xC7E9, 0x30ED}, {0xC7EA, 0x30EE},
+	{0xC7EB, 0x30EF}, {0xC7EC, 0x30F0}, {0xC7ED, 0x30F1}, {0xC7EE, 0x30F2}, {0xC7EF, 0x30F3}, {0xC7F0, 0x30F4}, {0xC7F1, 0x30F5}, {0xC7F2, 0x30F6},
+	{0xC7F3, 0x0410}, {0xC7F4, 0x0411}, {0xC7F5, 0x0412}, {0xC7F6, 0x0413}, {0xC7F7, 0x0414}, {0xC7F8, 0x0415}, {0xC7F9, 0x0401}, {0xC7FA, 0x0416},
+	{0xC7FB, 0x0417}, {0xC7FC, 0x0418}, {0xC7FD, 0x0419}, {0xC7FE, 0x041A}, {0xC840, 0x041B}, {0xC841, 0x041C}, {0xC842, 0x041D}, {0xC843, 0x041E},
+	{0xC844, 0x041F}, {0xC845, 0x0420}, {0xC846, 0x0421}, {0xC847, 0x0422}, {0xC848, 0x0423}, {0xC849, 0x0424}, {0xC84A, 0x0425}, {0xC84B, 0x0426},
+	{0xC84C, 0x0427}, {0xC84D, 0x0428}, {0xC84E, 0x0429}, {0xC84F, 0x042A}, {0xC850, 0x042B}, {0xC851, 0x042C}, {0xC852, 0x042D}, {0xC853, 0x042E},
+	{0xC854, 0x042F}, {0xC855, 0x0430}, {0xC856, 0x0431}, {0xC857, 0x0432}, {0xC858, 0x0433}, {0xC859, 0x0434}, {0xC85A, 0x0435}, {0xC85B, 0x0451},
+	{0xC85C, 0x0436}, {0xC85D, 0x0437}, {0xC85E, 0x0438}, {0xC85F, 0x0439}, {0xC860, 0x043A}, {0xC861, 0x043B}, {0xC862, 0x043C}, {0xC863, 0x043D},
+	{0xC864, 0x043E}, {0xC865, 0x043F}, {0xC866, 0x0440}, {0xC867, 0x0441}, {0xC868, 0x0442}, {0xC869, 0x0443}, {0xC86A, 0x0444}, {0xC86B, 0x0445},
+	{0xC86C, 0x0446}, {0xC86D, 0x0447}, {0xC86E, 0x0448}, {0xC86F, 0x0449}, {0xC870, 0x044A}, {0xC871, 0x044B}, {0xC872, 0x044C}, {0xC873, 0x044D},
+	{0xC874, 0x044E}, {0xC875, 0x044F}, {0xC876, 0x21E7}, {0xC877, 0x21B8}, {0xC878, 0x21B9}, {0xC879, 0x0000}, {0xC87A, 0x0000}, {0xC87B, 0x0000},
+	{0xC87C, 0x0000}, {0xC87D, 0x0000}, {0xC87E, 0x0000}, {0xC8A1, 0x0000}, {0xC8A2, 0x0000}, {0xC8A3, 0x0000}, {0xC8A4, 0x0000}, {0xC8A5, 0x0000},
+	{0xC8A6, 0x0000}, {0xC8A7, 0x0000}, {0xC8A8, 0x0000}, {0xC8A9, 0x0000}, {0xC8AA, 0x0000}, {0xC8AB, 0x0000}, {0xC8AC, 0x0000}, {0xC8AD, 0x0000},
+	{0xC8AE, 0x0000}, {0xC8AF, 0x0000}, {0xC8B0, 0x0000}, {0xC8B1, 0x0000}, {0xC8B2, 0x0000}, {0xC8B3, 0x0000}, {0xC8B4, 0x0000}, {0xC8B5, 0x0000},
+	{0xC8B6, 0x0000}, {0xC8B7, 0x0000}, {0xC8B8, 0x0000}, {0xC8B9, 0x0000}, {0xC8BA, 0x0000}, {0xC8BB, 0x0000}, {0xC8BC, 0x0000}, {0xC8BD, 0x0000},
+	{0xC8BE, 0x0000}, {0xC8BF, 0x0000}, {0xC8C0, 0x0000}, {0xC8C1, 0x0000}, {0xC8C2, 0x0000}, {0xC8C3, 0x0000}, {0xC8C4, 0x0000}, {0xC8C5, 0x0000},
+	{0xC8C6, 0x0000}, {0xC8C7, 0x0000}, {0xC8C8, 0x0000}, {0xC8C9, 0x0000}, {0xC8CA, 0x0000}, {0xC8CB, 0x0000}, {0xC8CC, 0x0000}, {0xC8CD, 0xFFE2},
+	{0xC8CE, 0xFFE4}, {0xC8CF, 0xFF07}, {0xC8D0, 0xFF02}, {0xC8D1, 0x3231}, {0xC8D2, 0x2116}, {0xC8D3, 0x2121}, {0xC8D4, 0x0000}, {0xC8D5, 0x0000},
+	{0xC8D6, 0x0000}, {0xC8D7, 0x0000}, {0xC8D8, 0x0000}, {0xC8D9, 0x0000}, {0xC8DA, 0x0000}, {0xC8DB, 0x0000}, {0xC8DC, 0x0000}, {0xC8DD, 0x0000},
+	{0xC8DE, 0x0000}, {0xC8DF, 0x0000}, {0xC8E0, 0x0000}, {0xC8E1, 0x0000}, {0xC8E2, 0x0000}, {0xC8E3, 0x0000}, {0xC8E4, 0x0000}, {0xC8E5, 0x0000},
+	{0xC8E6, 0x0000}, {0xC8E7, 0x0000}, {0xC8E8, 0x0000}, {0xC8E9, 0x0000}, {0xC8EA, 0x0000}, {0xC8EB, 0x0000}, {0xC8EC, 0x0000}, {0xC8ED, 0x0000},
+	{0xC8EE, 0x0000}, {0xC8EF, 0x0000}, {0xC8F0, 0x0000}, {0xC8F1, 0x0000}, {0xC8F2, 0x0000}, {0xC8F3, 0x0000}, {0xC8F4, 0x0000}, {0xC8F5, 0x0000},
+	{0xC8F6, 0x0000}, {0xC8F7, 0x0000}, {0xC8F8, 0x0000}, {0xC8F9, 0x0000}, {0xC8FA, 0x0000}, {0xC8FB, 0x0000}, {0xC8FC, 0x0000}, {0xC8FD, 0x0000},
+	{0xC8FE, 0x0000}, {0xF286, 0x6491}, {0xF287, 0x691E}, {0xF288, 0x6EB8}, {0xF289, 0x309B}, {0xF28A, 0x309C}, {0xF28B, 0x2010}, {0xF28C, 0x00B4},
+	{0xF28D, 0x2033}, {0xF28E, 0x3013}, {0xF28F, 0x2208}, {0xF290, 0x220B}, {0xF291, 0x2286}, {0xF292, 0x2287}, {0xF293, 0x2282}, {0xF294, 0x2283},
+	{0xF295, 0x2227}, {0xF296, 0x2228}, {0xF297, 0x21D2}, {0xF298, 0x21D4}, {0xF299, 0x2200}, {0xF29A, 0x2203}, {0xF29B, 0x2312}, {0xF29C, 0x2202},
+	{0xF29D, 0x2207}, {0xF29E, 0x226A}, {0xF29F, 0x226B}, {0xF2A0, 0x223D}, {0xF381, 0x221D}, {0xF382, 0x222C}, {0xF383, 0x212B}, {0xF384, 0x2030},
+	{0xF385, 0x266F}, {0xF386, 0x266D}, {0xF387, 0x266A}, {0xF388, 0x2020}, {0xF389, 0x2021}, {0xF38A, 0x00B6}, {0xF38B, 0x25EF}, {0xF38C, 0x2501},
+	{0xF38D, 0x2503}, {0xF38E, 0x250F}, {0xF38F, 0x2513}, {0xF390, 0x251B}, {0xF391, 0x2517}, {0xF392, 0x2523}, {0xF393, 0x2533}, {0xF394, 0x252B},
+	{0xF395, 0x253B}, {0xF396, 0x254B}, {0xF397, 0x2520}, {0xF398, 0x252F}, {0xF399, 0x2528}, {0xF39A, 0x2537}, {0xF39B, 0x253F}, {0xF39C, 0x251D},
+	{0xF39D, 0x2530}, {0xF39E, 0x2525}, {0xF39F, 0x2538}, {0xF3A0, 0x2542}, {0xF481, 0x4E00}, {0xF482, 0x4E28}, {0xF483, 0x4E59}, {0xF484, 0x4E8C},
+	{0xF485, 0x4EBA}, {0xF486, 0x513F}, {0xF487, 0x5165}, {0xF488, 0x516B}, {0xF489, 0x51E0}, {0xF48A, 0x51F5}, {0xF48B, 0x5200}, {0xF48C, 0x529B},
+	{0xF48D, 0x5315}, {0xF48E, 0x531A}, {0xF48F, 0x5341}, {0xF490, 0x535C}, {0xF491, 0x5382}, {0xF492, 0x53C8}, {0xF493, 0x53E3}, {0xF494, 0x56D7},
+	{0xF495, 0x571F}, {0xF496, 0x58EB}, {0xF497, 0x5915}, {0xF498, 0x5927}, {0xF499, 0x5973}, {0xF49A, 0x5B50}, {0xF49B, 0x5BF8}, {0xF49C, 0x5C0F},
+	{0xF49D, 0x5C22}, {0xF49E, 0x5C38}, {0xF49F, 0x5C6E}, {0xF4A0, 0x5C71}, {0xF581, 0x5DE5}, {0xF582, 0x5DF1}, {0xF583, 0x5DFE}, {0xF584, 0x5E72},
+	{0xF585, 0x5EFE}, {0xF586, 0x5F0B}, {0xF587, 0x5F13}, {0xF588, 0x5F73}, {0xF589, 0x5FC3}, {0xF58A, 0x6208}, {0xF58B, 0x6236}, {0xF58C, 0x624B},
+	{0xF58D, 0x652F}, {0xF58E, 0x6587}, {0xF58F, 0x6597}, {0xF590, 0x65A4}, {0xF591, 0x65B9}, {0xF592, 0x65E5}, {0xF593, 0x66F0}, {0xF594, 0x6708},
+	{0xF595, 0x6728}, {0xF596, 0x6B20}, {0xF597, 0x6B62}, {0xF598, 0x6B79}, {0xF599, 0x6BB3}, {0xF59A, 0x6BCB}, {0xF59B, 0x6BD4}, {0xF59C, 0x6BDB},
+	{0xF59D, 0x6C0F}, {0xF59E, 0x6C14}, {0xF59F, 0x6C34}, {0xF5A0, 0x706B}, {0xF681, 0x722A}, {0xF682, 0x7236}, {0xF683, 0x723B}, {0xF684, 0x723F},
+	{0xF685, 0x7247}, {0xF686, 0x7259}, {0xF687, 0x725B}, {0xF688, 0x72AC}, {0xF689, 0x7384}, {0xF68A, 0x7389}, {0xF68B, 0x74DC}, {0xF68C, 0x74E6},
+	{0xF68D, 0x7518}, {0xF68E, 0x751F}, {0xF68F, 0x7528}, {0xF690, 0x7530}, {0xF691, 0x758B}, {0xF692, 0x767D}, {0xF693, 0x76AE}, {0xF694, 0x76BF},
+	{0xF695, 0x76EE}, {0xF696, 0x77DB}, {0xF697, 0x77E2}, {0xF698, 0x77F3}, {0xF699, 0x793A}, {0xF69A, 0x79B8}, {0xF69B, 0x79BE}, {0xF69C, 0x7A74},
+	{0xF69D, 0x7ACB}, {0xF69E, 0x7AF9}, {0xF69F, 0x7C73}, {0xF6A0, 0x7CF8}, {0xF781, 0x7F36}, {0xF782, 0x7F51}, {0xF783, 0x7F8A}, {0xF784, 0x7FBD},
+	{0xF785, 0x8001}, {0xF786, 0x800C}, {0xF787, 0x8012}, {0xF788, 0x8033}, {0xF789, 0x807F}, {0xF78A, 0x8089}, {0xF78B, 0x81E3}, {0xF78C, 0x81EA},
+	{0xF78D, 0x81F3}, {0xF78E, 0x81FC}, {0xF78F, 0x820C}, {0xF790, 0x821B}, {0xF791, 0x821F}, {0xF792, 0x826E}, {0xF793, 0x8272}, {0xF794, 0x8278},
+	{0xF795, 0x864D}, {0xF796, 0x866B}, {0xF797, 0x8840}, {0xF798, 0x884C}, {0xF799, 0x8863}, {0xF79A, 0x897E}, {0xF79B, 0x898B}, {0xF79C, 0x89D2},
+	{0xF79D, 0x8A00}, {0xF79E, 0x8C37}, {0xF79F, 0x8C46}, {0xF7A0, 0x8C55}, {0xF881, 0x8C78}, {0xF882, 0x8C9D}, {0xF883, 0x8D64}, {0xF884, 0x8D70},
+	{0xF885, 0x8DB3}, {0xF886, 0x8EAB}, {0xF887, 0x8ECA}, {0xF888, 0x8F9B}, {0xF889, 0x8FB0}, {0xF88A, 0x9091}, {0xF88B, 0x9149}, {0xF88C, 0x91C6},
+	{0xF88D, 0x91CC}, {0xF88E, 0x91D1}, {0xF88F, 0x9577}, {0xF890, 0x9580}, {0xF891, 0x961C}, {0xF892, 0x96B9}, {0xF893, 0x96E8}, {0xF894, 0x9752},
+	{0xF895, 0x975E}, {0xF896, 0x9762}, {0xF897, 0x9769}, {0xF898, 0x97CB}, {0xF899, 0x97ED}, {0xF89A, 0x97F3}, {0xF89B, 0x9801}, {0xF89C, 0x98A8},
+	{0xF89D, 0x98DB}, {0xF89E, 0x98DF}, {0xF89F, 0x9996}, {0xF8A0, 0x9999}, {0xF981, 0x99AC}, {0xF982, 0x9AA8}, {0xF983, 0x9AD8}, {0xF984, 0x9ADF},
+	{0xF985, 0x9B25}, {0xF986, 0x9B2F}, {0xF987, 0x9B32}, {0xF988, 0x9B3C}, {0xF989, 0x9B5A}, {0xF98A, 0x9CE5}, {0xF98B, 0x9E75}, {0xF98C, 0x9E7F},
+	{0xF98D, 0x9EA5}, {0xF98E, 0x9EBB}, {0xF98F, 0x9EC3}, {0xF990, 0x9ECD}, {0xF991, 0x9ED1}, {0xF992, 0x9EF9}, {0xF993, 0x9EFD}, {0xF994, 0x9F0E},
+	{0xF995, 0x9F13}, {0xF996, 0x9F20}, {0xF997, 0x9F3B}, {0xF998, 0x9F4A}, {0xF999, 0x9F52}, {0xF99A, 0x9F8D}, {0xF99B, 0x9F9C}, {0xF99C, 0x9FA0},
+	{0xF99D, 0xF83F}, {0xF99E, 0xF840}, {0xF99F, 0xF841}, {0xF9A0, 0xF842}, {0xF9D6, 0xF813}, {0xF9D7, 0xF814}, {0xF9D8, 0xF815}, {0xF9D9, 0xF816},
+	{0xF9DA, 0xF817}, {0xF9DB, 0xF818}, {0xF9DC, 0xF819}, {0xF9DD, 0xF81A}, {0xF9DE, 0xF81B}, {0xF9DF, 0xF81C}, {0xF9E0, 0xF81D}, {0xF9E1, 0xF81E},
+	{0xF9E2, 0xF81F}, {0xF9E3, 0xF820}, {0xF9E4, 0xF821}, {0xF9E5, 0xF822}, {0xF9E6, 0xF823}, {0xF9E7, 0xF824}, {0xF9E8, 0xF825}, {0xF9E9, 0xF826},
+	{0xF9EA, 0xF827}, {0xF9EB, 0xF828}, {0xF9EC, 0xF829}, {0xF9ED, 0xF82A}, {0xF9EE, 0xF82B}, {0xF9EF, 0xF82C}, {0xF9F0, 0xF82D}, {0xF9F1, 0xF82E},
+	{0xF9F2, 0xF82F}, {0xF9F3, 0xF830}, {0xF9F4, 0xF831}, {0xF9F5, 0xF832}, {0xF9F6, 0xF833}, {0xF9F7, 0xF834}, {0xF9F8, 0xF835}, {0xF9F9, 0xF836},
+	{0xF9FA, 0xF837}, {0xF9FB, 0xF838}, {0xF9FC, 0xF839}, {0xF9FD, 0xF83A}, {0xF9FE, 0xF83B},
+}
+
+func lookupJavaCP950Override(code uint16) (rune, bool) {
+	lo, hi := 0, len(javaCP950Overrides)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if javaCP950Overrides[mid][0] < code {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(javaCP950Overrides) && javaCP950Overrides[lo][0] == code {
+		return rune(javaCP950Overrides[lo][1]), true
+	}
+	return 0, false
+}
+
+// decodeJavaCP950 mirrors Java 17 x-IBM950 (CP950), distinct from x-windows-950 (MS950).
+func decodeJavaCP950(raw []byte) []byte {
+	dec := traditionalchinese.Big5.NewDecoder()
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	var pair [2]byte
+	var dstBuf [4]byte
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b < utf8.RuneSelf {
+			start := i
+			for i < len(raw) && raw[i] < utf8.RuneSelf {
+				i++
+			}
+			sb.Write(raw[start:i])
+			continue
+		}
+		if b >= 0x81 && b <= 0xFE && i+1 < len(raw) {
+			b2 := raw[i+1]
+			if ((b >= 0x81 && b <= 0x8B) && (b2 >= 0x81 && b2 <= 0xA0)) || (b == 0x8C && (b2 == 0x81 || b2 == 0x82)) {
+				sb.WriteRune(rune(0xF6B1 + int(b-0x81)*32 + int(b2-0x81)))
+				i += 2
+				continue
+			}
+			if b == 0xA3 && b2 >= 0xC0 && b2 <= 0xE0 {
+				if b2 == 0xE0 {
+					sb.WriteRune(0x2421)
+				} else {
+					sb.WriteRune(rune(0x2400 + int(b2-0xC0)))
+				}
+				i += 2
+				continue
+			}
+			code := (uint16(b) << 8) | uint16(b2)
+			if r, hit := lookupJavaCP950Override(code); hit {
+				if r != 0 {
+					sb.WriteRune(r)
+					i += 2
+					continue
+				}
+			} else if (b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0xA1 && b2 <= 0xFE) {
+				col := int(b2 - 0x40)
+				if b2 >= 0xA1 {
+					col = 63 + int(b2-0xA1)
+				}
+				switch {
+				case b >= 0x81 && b <= 0x8D:
+					sb.WriteRune(rune(0xEEB8 + int(b-0x81)*157 + col))
+					i += 2
+					continue
+				case b >= 0x8E && b <= 0xA0:
+					sb.WriteRune(rune(0xE311 + int(b-0x8E)*157 + col))
+					i += 2
+					continue
+				case b >= 0xFA && b <= 0xFE:
+					sb.WriteRune(rune(0xE000 + int(b-0xFA)*157 + col))
+					i += 2
+					continue
+				}
+				if code == 0xF9FE {
+					sb.WriteRune(0x2593)
+					i += 2
+					continue
+				}
+				if !(code >= 0xA3C0 && code <= 0xA3E0) {
+					pair[0], pair[1] = b, b2
+					if r, ok := decodeXTextSingleRune(dec, dstBuf[:], pair[:]); ok {
+						sb.WriteRune(r)
+						i += 2
+						continue
+					}
+				}
+			}
+			if b2 == 0x80 || b2 == 0xFF {
+				sb.WriteRune(utf8.RuneError)
+				i += 2
+				continue
+			}
+		}
+		sb.WriteRune(utf8.RuneError)
+		i++
+	}
+	return []byte(sb.String())
+}
+
 // decodeJavaCESU8 mirrors Java 17 CESU-8 (UTF-8 without 4-byte sequences,
 // combining adjacent 3-byte UTF-16 surrogate pairs ED A0..AF 80..BF + ED B0..BF 80..BF,
-// and accepting validly encoded 3-byte U+FFFD = EF BF BD).
+// accepting validly encoded 3-byte U+FFFD = EF BF BD, and consuming 2 bytes on a valid
+// 2-byte prefix of a malformed 3-byte sequence per sun.nio.cs.CESU_8.Decoder).
 func decodeJavaCESU8(raw []byte) []byte {
 	var sb strings.Builder
 	sb.Grow(len(raw))
@@ -4479,12 +4739,24 @@ func decodeJavaCESU8(raw []byte) []byte {
 				continue
 			}
 		}
-		if b >= 0xE0 && b <= 0xEF && i+2 < len(raw) {
-			r, sz := utf8.DecodeRune(raw[i : i+3])
-			if sz == 3 {
-				sb.WriteRune(r)
-				i += 3
-				continue
+		if b >= 0xE0 && b <= 0xEF {
+			if i+2 < len(raw) {
+				r, sz := utf8.DecodeRune(raw[i : i+3])
+				if sz == 3 {
+					sb.WriteRune(r)
+					i += 3
+					continue
+				}
+			}
+			// Valid 2-byte prefix of a malformed/truncated 3-byte CESU-8 sequence
+			// consumes 2 bytes as a single U+FFFD (e.g. e2 82 41 -> efbfbd 41).
+			if i+1 < len(raw) {
+				b1 := raw[i+1]
+				if (b == 0xE0 && b1 >= 0xA0 && b1 <= 0xBF) || (b >= 0xE1 && b <= 0xEF && (b1&0xC0) == 0x80) {
+					sb.WriteRune(utf8.RuneError)
+					i += 2
+					continue
+				}
 			}
 		}
 		sb.WriteRune(utf8.RuneError)
@@ -4715,6 +4987,8 @@ func canonicalJava17Charset(lower string) string {
 		return "ibm437"
 	case "ibm850", "cp850", "cspc850multilingual", "850", "ibm-850":
 		return "ibm850"
+	case "ibm00858", "cp858", "cp00858", "ibm858", "ibm-858", "ccsid00858", "858", "pc-multilingual-850+euro":
+		return "cp858"
 	case "ibm852", "cp852", "cspcp852", "852", "ibm-852":
 		return "ibm852"
 	case "ibm866", "cp866", "csibm866", "866", "ibm-866":
@@ -4763,6 +5037,8 @@ func canonicalJava17Charset(lower string) string {
 		return "big5-hkscs"
 	case "x-windows-950", "ms950", "windows-950":
 		return "windows-950"
+	case "cp950", "x-ibm950", "ibm950", "ibm-950", "950":
+		return "cp950"
 	default:
 		return ""
 	}
@@ -4914,6 +5190,10 @@ func decodeJavaServletBodyWithCharset(cs javaServletCharset, raw []byte) []byte 
 		decoded = decodeJavaBig5HKSCS(raw)
 	case "windows-950":
 		decoded = decodeJavaWindows950(raw)
+	case "cp950":
+		decoded = decodeJavaCP950(raw)
+	case "cp858":
+		decoded = decodeJavaCP858(raw)
 	default:
 		decoded = decodeJavaUTF8(raw)
 	}
@@ -5438,6 +5718,18 @@ func javaBigIntegerDigitsPerInt(radix int) int {
 // JDK BigInteger(String, int) semantics (producing "Illegal embedded sign character",
 // raw unescaped For input string diagnostics, and 64-bit signed range errors).
 func parseJavaJsonFormatInt64(tok string) (int64, string, bool) {
+	return parseJavaJsonFormatSignedInt(tok, true)
+}
+
+func parseJavaJsonFormatInt32(tok string) (int32, string, bool) {
+	v, errDetail, ok := parseJavaJsonFormatSignedInt(tok, false)
+	if !ok {
+		return 0, errDetail, false
+	}
+	return int32(v), "", true
+}
+
+func parseJavaJsonFormatSignedInt(tok string, isLong bool) (int64, string, bool) {
 	tokUnits := utf16CodeUnitLen(tok)
 	if tokUnits > maxJavaJSONIntTokLen {
 		return 0, fmt.Sprintf("Integer token is too long: length %d, max %d", tokUnits, maxJavaJSONIntTokLen), false
@@ -5460,6 +5752,11 @@ func parseJavaJsonFormatInt64(tok string) (int64, string, bool) {
 	}
 	numText := tok[pos:]
 	numUnits := utf16CodeUnitLen(numText)
+
+	rangeErrMsg := "Number out of range for 64-bit signed integer."
+	if !isLong {
+		rangeErrMsg = "Number out of range for 32-bit signed integer."
+	}
 
 	if numUnits < 16 {
 		// Short path: mirrors Java Long.parseLong(numText, radix).
@@ -5493,6 +5790,9 @@ func parseJavaJsonFormatInt64(tok string) (int64, string, bool) {
 		res := bi.Int64()
 		if negative {
 			res = -res
+		}
+		if !isLong && (res < math.MinInt32 || res > math.MaxInt32) {
+			return 0, rangeErrMsg, false
 		}
 		return res, "", true
 	}
@@ -5569,9 +5869,354 @@ func parseJavaJsonFormatInt64(tok string) (int64, string, bool) {
 		bi.Neg(bi)
 	}
 	if !bi.IsInt64() {
-		return 0, "Number out of range for 64-bit signed integer.", false
+		return 0, rangeErrMsg, false
 	}
-	return bi.Int64(), "", true
+	res := bi.Int64()
+	if !isLong && (res < math.MinInt32 || res > math.MaxInt32) {
+		return 0, rangeErrMsg, false
+	}
+	return res, "", true
+}
+
+func (t *javaJsonFormatTokenizer) consumeInt32() (int32, error) {
+	v, errDetail, ok := parseJavaJsonFormatInt32(t.cur)
+	if !ok {
+		return 0, t.parseException("Couldn't parse integer: " + abbreviateJavaIntegerError(errDetail))
+	}
+	if err := t.nextToken(); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+func (t *javaJsonFormatTokenizer) consumeUint64(isLong bool) (uint64, error) {
+	tok := t.cur
+	tokUnits := utf16CodeUnitLen(tok)
+	if tokUnits > maxJavaJSONIntTokLen {
+		return 0, t.parseException("Couldn't parse integer: " + abbreviateJavaIntegerError(fmt.Sprintf("Integer token is too long: length %d, max %d", tokUnits, maxJavaJSONIntTokLen)))
+	}
+	if len(tok) == 0 {
+		return 0, t.parseException(`Couldn't parse integer: For input string: ""`)
+	}
+	if tok[0] == '-' {
+		return 0, t.parseException("Couldn't parse integer: Number must be positive.")
+	}
+	pos := 0
+	radix := 10
+	if strings.HasPrefix(tok, "0x") {
+		radix = 16
+		pos = 2
+	} else if tok[0] == '0' {
+		radix = 8
+	}
+	numText := tok[pos:]
+	if len(numText) == 0 {
+		return 0, t.parseException("Couldn't parse integer: " + formatJavaForInputString(numText, radix))
+	}
+	for _, r := range numText {
+		if !isValidRadixRune(r, radix) {
+			return 0, t.parseException("Couldn't parse integer: " + abbreviateJavaIntegerError(formatJavaForInputString(numText, radix)))
+		}
+	}
+	bi, ok := new(big.Int).SetString(numText, radix)
+	if !ok {
+		return 0, t.parseException("Couldn't parse integer: " + abbreviateJavaIntegerError(formatJavaForInputString(numText, radix)))
+	}
+	if !bi.IsUint64() {
+		if !isLong {
+			return 0, t.parseException("Couldn't parse integer: Number out of range for 32-bit unsigned integer.")
+		}
+		return 0, t.parseException("Couldn't parse integer: Number out of range for 64-bit unsigned integer.")
+	}
+	u := bi.Uint64()
+	if !isLong && u > math.MaxUint32 {
+		return 0, t.parseException("Couldn't parse integer: Number out of range for 32-bit unsigned integer.")
+	}
+	if err := t.nextToken(); err != nil {
+		return 0, err
+	}
+	return u, nil
+}
+
+func (t *javaJsonFormatTokenizer) consumeFloat64(bitSize int) (float64, error) {
+	v, err := strconv.ParseFloat(t.cur, bitSize)
+	if err != nil {
+		return 0, t.parseException("Couldn't parse number.")
+	}
+	if err := t.nextToken(); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+func (t *javaJsonFormatTokenizer) consumeEnum(ed protoreflect.EnumDescriptor) (protoreflect.EnumNumber, error) {
+	if t.lookingAtInteger() {
+		num, err := t.consumeInt32()
+		if err != nil {
+			return 0, err
+		}
+		if ed.Values().ByNumber(protoreflect.EnumNumber(num)) == nil {
+			return 0, t.parseExceptionPreviousToken(fmt.Sprintf(`Enum type "%s" has no value with number %d.`, ed.FullName(), num))
+		}
+		return protoreflect.EnumNumber(num), nil
+	}
+	if utf16CodeUnitLen(t.cur) > 128 {
+		return 0, t.parseException(fmt.Sprintf("Enum token is too long: length %d, max 128", utf16CodeUnitLen(t.cur)))
+	}
+	id, err := t.consumeIdentifier()
+	if err != nil {
+		return 0, err
+	}
+	allLower := len(id) > 0
+	for i := 0; i < len(id); i++ {
+		if id[i] < 'a' || id[i] > 'z' {
+			allLower = false
+			break
+		}
+	}
+	if allLower {
+		id = string(id[0]-'a'+'A') + id[1:]
+	}
+	ev := ed.Values().ByName(protoreflect.Name(id))
+	if ev == nil {
+		return 0, t.parseExceptionPreviousToken(fmt.Sprintf(`Enum type "%s" has no value named "%s".`, ed.FullName(), id))
+	}
+	return ev.Number(), nil
+}
+
+func isVisibleAddressField(fd protoreflect.FieldDescriptor) bool {
+	if fd.FullName() == "protocol.TransactionInfo.Log.address" {
+		return false
+	}
+	name := string(fd.Name())
+	return name == "address" || strings.HasSuffix(name, "_address") ||
+		name == "vote_address" || name == "approved_list" || name == "approvals" ||
+		name == "fromAddress" || name == "toAddress" || name == "ownerAddress" ||
+		name == "senderAddress" || name == "receiverAddress" ||
+		name == "account" || name == "fromAccounts" || name == "toAccounts"
+}
+
+func (t *javaJsonFormatTokenizer) consumeByteStringForField(fd protoreflect.FieldDescriptor, visible bool) ([]byte, error) {
+	if visible && isVisibleNameStringField(fd.FullName()) {
+		if len(t.cur) == 0 {
+			return nil, t.parseException("Expected string.")
+		}
+		q := t.cur[0]
+		if q != '"' && q != '\'' {
+			return nil, t.parseException("Expected string.")
+		}
+		if len(t.cur) < 2 || t.cur[len(t.cur)-1] != q {
+			return nil, t.parseException("String missing ending quote.")
+		}
+		rawInside := t.cur[1 : len(t.cur)-1]
+		val, err := unescapeJavaJsonFormatString(rawInside)
+		if err != nil && !errors.Is(err, errUnpairedSurrogate) {
+			return nil, t.parseException(err.Error())
+		}
+		if err := t.nextToken(); err != nil {
+			return nil, err
+		}
+		return []byte(val), nil
+	}
+	return t.consumeByteString(string(fd.FullName()), isVisibleAddressField(fd), visible)
+}
+
+// mergeJavaJsonFormatMessage mirrors java-tron JsonFormat.merge(CharSequence, Message.Builder, boolean)
+// (JsonFormat.java:589-869) for any protobuf message: exact-case field lookup, strict integer
+// range & unquoted integer checking, ordered array merging (including repeated form values on
+// singular fields), null-as-absent, HttpSelfFormatFieldName visible byte conversion, maps, and
+// unknown-field skipping.
+func mergeJavaJsonFormatMessage(rawBody []byte, msg proto.Message, visible bool) error {
+	t, err := newJavaJsonFormatTokenizer(rawBody)
+	if err != nil {
+		return err
+	}
+	if err := t.mergeMessageObject(msg.ProtoReflect(), visible); err != nil {
+		return err
+	}
+	if !t.atEnd() {
+		return t.parseException("Expecting the end of the stream, but there seems to be more data!  Check the input for a valid JSON format.")
+	}
+	return nil
+}
+
+func (t *javaJsonFormatTokenizer) mergeMessageObject(m protoreflect.Message, visible bool) error {
+	if err := t.consume("{"); err != nil {
+		return err
+	}
+	if err := t.enterRecursion(); err != nil {
+		return err
+	}
+	defer t.exitRecursion()
+	fields := m.Descriptor().Fields()
+	for {
+		closed, err := t.tryConsume("}")
+		if err != nil {
+			return err
+		}
+		if closed {
+			break
+		}
+		fieldName, err := t.consumeIdentifier()
+		if err != nil {
+			return err
+		}
+		fd := fields.ByName(protoreflect.Name(fieldName))
+		if fd == nil {
+			if err := t.handleMissingField(); err != nil {
+				return err
+			}
+		} else {
+			isPrimitive := fd.Kind() != protoreflect.MessageKind && fd.Kind() != protoreflect.GroupKind && !fd.IsMap()
+			err = t.mergeKnownField(isPrimitive, func() error {
+				switch {
+				case fd.IsMap():
+					return t.mergeMapEntry(m.Mutable(fd).Map(), fd, visible)
+				case fd.IsList():
+					v, err := t.consumeProtoValue(fd, m.Mutable(fd).List().NewElement, visible)
+					if err != nil {
+						return err
+					}
+					m.Mutable(fd).List().Append(v)
+					return nil
+				default:
+					v, err := t.consumeProtoValue(fd, func() protoreflect.Value { return m.NewField(fd) }, visible)
+					if err != nil {
+						return err
+					}
+					m.Set(fd, v)
+					return nil
+				}
+			})
+			if err != nil {
+				return err
+			}
+		}
+		if _, err := t.tryConsume(","); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *javaJsonFormatTokenizer) mergeMapEntry(mp protoreflect.Map, fd protoreflect.FieldDescriptor, visible bool) error {
+	if err := t.consume("{"); err != nil {
+		return err
+	}
+	if err := t.enterRecursion(); err != nil {
+		return err
+	}
+	defer t.exitRecursion()
+	keyFD := fd.MapKey()
+	valFD := fd.MapValue()
+	var (
+		hasKey bool
+		keyVal protoreflect.Value
+		valVal protoreflect.Value
+	)
+	valVal = mp.NewValue()
+	for {
+		closed, err := t.tryConsume("}")
+		if err != nil {
+			return err
+		}
+		if closed {
+			break
+		}
+		name, err := t.consumeIdentifier()
+		if err != nil {
+			return err
+		}
+		switch name {
+		case "key":
+			err = t.mergeKnownField(true, func() error {
+				v, err := t.consumeProtoValue(keyFD, func() protoreflect.Value { return protoreflect.Value{} }, visible)
+				if err != nil {
+					return err
+				}
+				keyVal = v
+				hasKey = true
+				return nil
+			})
+		case "value":
+			isPrim := valFD.Kind() != protoreflect.MessageKind && valFD.Kind() != protoreflect.GroupKind
+			err = t.mergeKnownField(isPrim, func() error {
+				v, err := t.consumeProtoValue(valFD, mp.NewValue, visible)
+				if err != nil {
+					return err
+				}
+				valVal = v
+				return nil
+			})
+		default:
+			err = t.handleMissingField()
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := t.tryConsume(","); err != nil {
+			return err
+		}
+	}
+	if !hasKey {
+		keyVal = keyFD.Default()
+	}
+	mp.Set(keyVal.MapKey(), valVal)
+	return nil
+}
+
+func (t *javaJsonFormatTokenizer) consumeProtoValue(fd protoreflect.FieldDescriptor, newElem func() protoreflect.Value, visible bool) (protoreflect.Value, error) {
+	switch fd.Kind() {
+	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
+		v, err := t.consumeInt32()
+		return protoreflect.ValueOfInt32(v), err
+	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
+		v, err := t.consumeInt64()
+		return protoreflect.ValueOfInt64(v), err
+	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
+		v, err := t.consumeUint64(false)
+		return protoreflect.ValueOfUint32(uint32(v)), err
+	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		v, err := t.consumeUint64(true)
+		return protoreflect.ValueOfUint64(v), err
+	case protoreflect.FloatKind:
+		v, err := t.consumeFloat64(32)
+		return protoreflect.ValueOfFloat32(float32(v)), err
+	case protoreflect.DoubleKind:
+		v, err := t.consumeFloat64(64)
+		return protoreflect.ValueOfFloat64(v), err
+	case protoreflect.BoolKind:
+		v, err := t.consumeBoolean()
+		return protoreflect.ValueOfBool(v), err
+	case protoreflect.StringKind:
+		v, err := t.consumeUtf8StringValue(string(fd.FullName()))
+		return protoreflect.ValueOfString(v), err
+	case protoreflect.BytesKind:
+		v, err := t.consumeByteStringForField(fd, visible)
+		return protoreflect.ValueOfBytes(v), err
+	case protoreflect.EnumKind:
+		v, err := t.consumeEnum(fd.Enum())
+		return protoreflect.ValueOfEnum(v), err
+	case protoreflect.MessageKind, protoreflect.GroupKind:
+		elem := newElem()
+		subMsg := elem.Message()
+		if len(t.cur) > 0 && (t.cur[0] == '"' || t.cur[0] == '\'') {
+			raw, err := t.consumeByteString("", false, visible)
+			if err != nil {
+				return protoreflect.Value{}, err
+			}
+			if err := proto.Unmarshal(raw, subMsg.Interface()); err != nil {
+				return protoreflect.Value{}, t.parseException("Failed to build " + string(fd.FullName()))
+			}
+			return elem, nil
+		}
+		if err := t.mergeMessageObject(subMsg, visible); err != nil {
+			return protoreflect.Value{}, err
+		}
+		return elem, nil
+	default:
+		return protoreflect.Value{}, t.parseException("Unsupported field kind")
+	}
 }
 
 func (t *javaJsonFormatTokenizer) consumeInt64() (int64, error) {
@@ -6921,6 +7566,19 @@ func transactionLookupNotFound(err error) bool {
 	}
 	msg := strings.TrimSpace(err.Error())
 	return msg == "transaction not found" || msg == "transaction info not found"
+}
+
+func blockLookupNotFound(err error) bool {
+	if err == nil || isPrunedHistoryError(err) {
+		return false
+	}
+	var nf interface{ NotFound() bool }
+	if errors.As(err, &nf) && nf.NotFound() {
+		return true
+	}
+	msg := strings.TrimSpace(err.Error())
+	return msg == "block not found" ||
+		(strings.HasPrefix(msg, "block ") && strings.HasSuffix(msg, " not found"))
 }
 
 func accountLookupNotFound(err error) bool {

@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -53,6 +54,14 @@ func (opts tronJSON) marshalMessage(msg protoreflect.Message) map[string]any {
 	fields := msg.Descriptor().Fields()
 	for i := 0; i < fields.Len(); i++ {
 		fd := fields.Get(i)
+		if fd.FullName() == "protocol.Transaction.raw.contract" {
+			if !msg.Has(fd) {
+				result["contract"] = []any{}
+				continue
+			}
+			result["contract"] = opts.marshalTxContracts(msg.Get(fd).List())
+			continue
+		}
 		if !msg.Has(fd) {
 			continue
 		}
@@ -149,7 +158,7 @@ func (opts tronJSON) marshalSingular(fd protoreflect.FieldDescriptor, val protor
 		if ed != nil {
 			return string(ed.Name())
 		}
-		return int(val.Enum())
+		return fmt.Sprintf("UNKNOWN_ENUM_VALUE_%s_%d", fd.Enum().Name(), val.Enum())
 
 	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
 		return int32(val.Int())
@@ -236,6 +245,113 @@ func (opts tronJSON) marshalAny(msg protoreflect.Message) map[string]any {
 		result["value"] = hex.EncodeToString(valueBytes)
 	}
 	return result
+}
+
+// anyTypeURLMatches mirrors protobuf-java Any.is(Class): the suffix after the
+// last '/' in typeURL must be non-empty and match the target protobuf FullName.
+func anyTypeURLMatches(typeURL string, wantFullName protoreflect.FullName) bool {
+	if typeURL == "" {
+		return false
+	}
+	suffix := typeURL
+	if slash := strings.LastIndexByte(typeURL, '/'); slash >= 0 {
+		suffix = typeURL[slash+1:]
+	}
+	return protoreflect.FullName(suffix) == wantFullName
+}
+
+// prepareTxContractPresentation mirrors java-tron Util.printTransactionToJSON
+// (Util.java:302-340): unpacks the contract parameter into the contract type's
+// concrete protobuf message, omitting the contract when Any.unpack fails
+// (e.g. empty/mismatched type_url or corrupt payload) while falling back to hex
+// only when the shared DoS Any-unpack budget is exhausted.
+func prepareTxContractPresentation(c *corepb.Transaction_Contract, anyDepth int, anyUnpacks *int) (typeURL string, valueBytes []byte, unpacked proto.Message, hasClass bool, keep bool) {
+	if c == nil {
+		return "", nil, nil, false, false
+	}
+	param := c.GetParameter()
+	typeURL = param.GetTypeUrl()
+	valueBytes = param.GetValue()
+	inner, err := NewContractMessage(c.GetType())
+	if err != nil {
+		return typeURL, valueBytes, nil, false, true
+	}
+	if !anyTypeURLMatches(typeURL, inner.ProtoReflect().Descriptor().FullName()) {
+		return "", nil, nil, true, false
+	}
+	if anyDepth < maxAnyUnpackDepth && *anyUnpacks < maxAnyUnpacksPerMessage {
+		if err := proto.Unmarshal(valueBytes, inner); err != nil {
+			return "", nil, nil, true, false
+		}
+		*anyUnpacks++
+		return typeURL, valueBytes, inner, true, true
+	}
+	return typeURL, valueBytes, nil, true, true
+}
+
+func formatTxContractType(ct corepb.Transaction_Contract_ContractType) string {
+	ed := ct.Descriptor().Values().ByNumber(protoreflect.EnumNumber(ct))
+	if ed != nil {
+		return string(ed.Name())
+	}
+	return fmt.Sprintf("UNKNOWN_ENUM_VALUE_%s_%d", ct.Descriptor().Name(), ct)
+}
+
+func (opts tronJSON) marshalTxContracts(list protoreflect.List) []any {
+	if opts.anyUnpacks == nil {
+		n := 0
+		opts.anyUnpacks = &n
+	}
+	out := make([]any, 0, list.Len())
+	for i := 0; i < list.Len(); i++ {
+		c, ok := list.Get(i).Message().Interface().(*corepb.Transaction_Contract)
+		if !ok || c == nil {
+			continue
+		}
+		typeURL, valueBytes, inner, hasClass, keep := prepareTxContractPresentation(c, opts.anyDepth, opts.anyUnpacks)
+		if !keep {
+			continue
+		}
+		param := map[string]any{
+			"type_url": typeURL,
+		}
+		if inner != nil {
+			nested := opts
+			nested.anyDepth++
+			innerMap := nested.marshalMessage(inner.ProtoReflect())
+			if inner.ProtoReflect().Descriptor().FullName() == "protocol.ProposalCreateContract" {
+				if entries, ok := extractOrderedInt64MapEntries(valueBytes, 2); ok && len(entries) > 0 {
+					ordered := make([]any, len(entries))
+					for j, e := range entries {
+						if opts.int64AsString {
+							ordered[j] = map[string]any{
+								"key":   strconv.FormatInt(e.key, 10),
+								"value": strconv.FormatInt(e.value, 10),
+							}
+						} else {
+							ordered[j] = map[string]any{
+								"key":   e.key,
+								"value": e.value,
+							}
+						}
+					}
+					innerMap["parameters"] = ordered
+				}
+			}
+			param["value"] = innerMap
+		} else if hasClass && len(valueBytes) > 0 {
+			param["value"] = hex.EncodeToString(valueBytes)
+		}
+		entry := map[string]any{
+			"parameter": param,
+			"type":      formatTxContractType(c.GetType()),
+		}
+		if c.GetPermissionId() > 0 {
+			entry["Permission_id"] = c.GetPermissionId()
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 // unpackAny resolves a type URL to a message and unmarshals the value bytes.
@@ -529,6 +645,63 @@ func marshalJavaJsonFormatString(msg protoreflect.Message, selfType bool) string
 	return string(buf)
 }
 
+// appendJavaJsonFormatString mirrors java-tron JsonFormat.escapeText (JsonFormat.java:944-985):
+// no HTML escaping of '<', '>', '&'; control chars <0x20 as \u00xx; supplementary runes
+// encoded as lowercase UTF-16 surrogate escapes \uXXXX\uXXXX; invalid UTF-8 bytes as '?'.
+func appendJavaJsonFormatString(buf []byte, s string) []byte {
+	const hexChars = "0123456789abcdef"
+	appendU16 := func(b []byte, u uint16) []byte {
+		return append(b, '\\', 'u',
+			hexChars[(u>>12)&0xF], hexChars[(u>>8)&0xF], hexChars[(u>>4)&0xF], hexChars[u&0xF])
+	}
+	buf = append(buf, '"')
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			switch b {
+			case '\b':
+				buf = append(buf, '\\', 'b')
+			case '\f':
+				buf = append(buf, '\\', 'f')
+			case '\n':
+				buf = append(buf, '\\', 'n')
+			case '\r':
+				buf = append(buf, '\\', 'r')
+			case '\t':
+				buf = append(buf, '\\', 't')
+			case '\\':
+				buf = append(buf, '\\', '\\')
+			case '"':
+				buf = append(buf, '\\', '"')
+			default:
+				if b < 0x20 {
+					buf = appendU16(buf, uint16(b))
+				} else {
+					buf = append(buf, b)
+				}
+			}
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && sz == 1 {
+			buf = append(buf, '?')
+			i++
+			continue
+		}
+		if r > 0xFFFF {
+			r1, r2 := utf16.EncodeRune(r)
+			buf = appendU16(buf, uint16(r1))
+			buf = appendU16(buf, uint16(r2))
+		} else {
+			buf = append(buf, s[i:i+sz]...)
+		}
+		i += sz
+	}
+	buf = append(buf, '"')
+	return buf
+}
+
 func appendJavaJsonFormatMessage(buf []byte, msg protoreflect.Message, selfType bool) []byte {
 	type fieldEntry struct {
 		fd  protoreflect.FieldDescriptor
@@ -550,9 +723,12 @@ func appendJavaJsonFormatMessage(buf []byte, msg protoreflect.Message, selfType 
 		if i > 0 {
 			buf = append(buf, ',')
 		}
-		buf = appendJSONString(buf, string(e.fd.Name()))
+		buf = appendJavaJsonFormatString(buf, string(e.fd.Name()))
 		buf = append(buf, ':', ' ')
-		if e.fd.IsList() {
+		switch {
+		case e.fd.IsMap():
+			buf = appendJavaJsonFormatMap(buf, e.fd, e.val.Map(), selfType)
+		case e.fd.IsList():
 			list := e.val.List()
 			buf = append(buf, '[')
 			for k := 0; k < list.Len(); k++ {
@@ -562,11 +738,47 @@ func appendJavaJsonFormatMessage(buf []byte, msg protoreflect.Message, selfType 
 				buf = appendJavaJsonFormatFieldValue(buf, e.fd, list.Get(k), selfType)
 			}
 			buf = append(buf, ']')
-		} else {
+		default:
 			buf = appendJavaJsonFormatFieldValue(buf, e.fd, e.val, selfType)
 		}
 	}
 	buf = append(buf, '}')
+	return buf
+}
+
+func appendJavaJsonFormatMap(buf []byte, fd protoreflect.FieldDescriptor, m protoreflect.Map, selfType bool) []byte {
+	type mapEntry struct {
+		sortKey string
+		k       protoreflect.Value
+		v       protoreflect.Value
+	}
+	keyFD := fd.MapKey()
+	valFD := fd.MapValue()
+	entries := make([]mapEntry, 0, m.Len())
+	m.Range(func(k protoreflect.MapKey, v protoreflect.Value) bool {
+		kv := k.Value()
+		var sk string
+		if keyFD.Kind() == protoreflect.StringKind {
+			sk = kv.String()
+		} else {
+			sk = fmt.Sprint(kv.Interface())
+		}
+		entries = append(entries, mapEntry{sortKey: sk, k: kv, v: v})
+		return true
+	})
+	sort.Slice(entries, func(i, j int) bool { return entries[i].sortKey < entries[j].sortKey })
+	buf = append(buf, '[')
+	for i, e := range entries {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"key": `...)
+		buf = appendJavaJsonFormatFieldValue(buf, keyFD, e.k, selfType)
+		buf = append(buf, `,"value": `...)
+		buf = appendJavaJsonFormatFieldValue(buf, valFD, e.v, selfType)
+		buf = append(buf, '}')
+	}
+	buf = append(buf, ']')
 	return buf
 }
 
@@ -585,29 +797,29 @@ func appendJavaJsonFormatFieldValue(buf []byte, fd protoreflect.FieldDescriptor,
 	case protoreflect.DoubleKind:
 		return strconv.AppendFloat(buf, val.Float(), 'g', -1, 64)
 	case protoreflect.StringKind:
-		return appendJSONString(buf, val.String())
+		return appendJavaJsonFormatString(buf, val.String())
 	case protoreflect.BytesKind:
 		b := val.Bytes()
 		if selfType {
 			fullName := fd.FullName()
-			if isVisibleNameStringField(fullName) {
-				return appendJSONString(buf, string(b))
+			if isVisibleNameStringField(fullName) && utf8.Valid(b) {
+				return appendJavaJsonFormatString(buf, string(b))
 			}
 			name := string(fd.Name())
 			if len(b) == 21 && b[0] == common.AddressPrefixMainnet &&
 				(name == "address" || strings.HasSuffix(name, "_address") || name == "vote_address" || name == "approved_list" || name == "approvals") {
-				return appendJSONString(buf, crypto.AddressToBase58(common.BytesToAddress(b)))
+				return appendJavaJsonFormatString(buf, crypto.AddressToBase58(common.BytesToAddress(b)))
 			}
 		}
 		return appendHexJSONString(buf, b)
 	case protoreflect.EnumKind:
 		if ed := fd.Enum().Values().ByNumber(val.Enum()); ed != nil {
-			return appendJSONString(buf, string(ed.Name()))
+			return appendJavaJsonFormatString(buf, string(ed.Name()))
 		}
-		return strconv.AppendInt(buf, int64(val.Enum()), 10)
+		return appendJavaJsonFormatString(buf, fmt.Sprintf("UNKNOWN_ENUM_VALUE_%s_%d", fd.Enum().Name(), val.Enum()))
 	case protoreflect.MessageKind, protoreflect.GroupKind:
 		return appendJavaJsonFormatMessage(buf, val.Message(), selfType)
 	default:
-		return appendJSONString(buf, fmt.Sprint(val.Interface()))
+		return appendJavaJsonFormatString(buf, fmt.Sprint(val.Interface()))
 	}
 }

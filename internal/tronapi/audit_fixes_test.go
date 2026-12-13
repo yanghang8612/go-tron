@@ -36,37 +36,47 @@ import (
 
 type auditHTTPStub struct {
 	solidStubBackend
-	curBlock            *types.Block
-	assets              []*contractpb.AssetIssueContract
-	assetByName         *contractpb.AssetIssueContract
-	txInfos             []*corepb.TransactionInfo
-	txByID              *corepb.Transaction
-	txInfoByID          *corepb.TransactionInfo
-	rangeBlocks         []*types.Block
-	blocksByNum         map[uint64]*types.Block
-	txByBuilder         *corepb.Transaction
-	proposalTxByBuilder *corepb.Transaction
-	contractTxByBuilder *corepb.Transaction
-	lastGetAccountAddr  common.Address
-	getAccountCalls     int
-	getBlockByHashCalls int
-	accountByAddr       map[common.Address]*types.Account
-	lastTriggerData     []byte
-	lastEstimateData    []byte
-	lastFeeLimit        int64
-	estimateVal         int64
-	useEstimateVal      bool
-	proposalBuildCalls  int
-	lastProposalOwner   common.Address
-	lastProposalParams  map[int64]int64
-	contractBuildCalls  int
-	proposalBuildErr    error
-	contractBuildErr    error
+	curBlock              *types.Block
+	assets                []*contractpb.AssetIssueContract
+	assetByName           *contractpb.AssetIssueContract
+	txInfos               []*corepb.TransactionInfo
+	txByID                *corepb.Transaction
+	txInfoByID            *corepb.TransactionInfo
+	rangeBlocks           []*types.Block
+	blocksByNum           map[uint64]*types.Block
+	txByBuilder           *corepb.Transaction
+	proposalTxByBuilder   *corepb.Transaction
+	contractTxByBuilder   *corepb.Transaction
+	lastGetAccountAddr    common.Address
+	getAccountCalls       int
+	getBlockByHashCalls   int
+	accountByAddr         map[common.Address]*types.Account
+	lastTriggerData       []byte
+	lastEstimateData      []byte
+	lastFeeLimit          int64
+	estimateVal           int64
+	useEstimateVal        bool
+	proposalBuildCalls    int
+	lastProposalOwner     common.Address
+	lastProposalParams    map[int64]int64
+	contractBuildCalls    int
+	proposalBuildErr      error
+	contractBuildErr      error
+	lastBuiltContractType corepb.Transaction_Contract_ContractType
+	lastBuiltContractMsg  proto.Message
 }
+
+type stubHTTPPrunedErr struct{ msg string }
+
+func (e *stubHTTPPrunedErr) Error() string       { return e.msg }
+func (e *stubHTTPPrunedErr) PrunedHistory() bool { return true }
 
 func (s *auditHTTPStub) CurrentBlock() *types.Block { return s.curBlock }
 
 func (s *auditHTTPStub) GetBlockByNumber(num uint64) (*types.Block, error) {
+	if s.blockErr != nil {
+		return nil, s.blockErr
+	}
 	if s.blocksByNum != nil {
 		if b, ok := s.blocksByNum[num]; ok {
 			return b, nil
@@ -90,6 +100,9 @@ func (s *auditHTTPStub) GetAccount(addr common.Address) (*types.Account, error) 
 
 func (s *auditHTTPStub) GetBlockByHash(h common.Hash) (*types.Block, error) {
 	s.getBlockByHashCalls++
+	if s.hashErr != nil {
+		return nil, s.hashErr
+	}
 	if s.curBlock != nil && s.curBlock.Hash() == h {
 		return s.curBlock, nil
 	}
@@ -226,6 +239,8 @@ func (s *auditHTTPStub) BuildExchangeCreateTransaction(owner common.Address, fir
 
 func (s *auditHTTPStub) BuildContractTransaction(contractType corepb.Transaction_Contract_ContractType, contract proto.Message, feeLimit int64) (*corepb.Transaction, error) {
 	s.contractBuildCalls++
+	s.lastBuiltContractType = contractType
+	s.lastBuiltContractMsg = contract
 	if s.contractBuildErr != nil {
 		return nil, s.contractBuildErr
 	}
@@ -4882,15 +4897,16 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	assertExtraDataBytes("P2-R18-03 emoji totalUTF16=32769 (runes=32669) accepts", "application/json; charset=UTF-8",
 		strings.Repeat(" ", emojiPad32768+1)+emojiPrefix+jacksonLongNum+jacksonSuffix, []byte("1"))
 	// O(N) multi-number stress test: 300 qualifying 1002-char decimals crossing successive 4000-char boundaries.
+	// Uses unquoted `#k<i>` field names so Jackson parses all 300 decimals while JsonFormat.merge skips
+	// `#...\n` comment lines, allowing us to assert an actual non-error success response (§7.2).
 	var multiNumBuf strings.Builder
 	multiNumBuf.Grow(400_000)
 	multiNumBuf.WriteString(strings.Repeat(" ", 33000))
-	multiNumBuf.WriteString("{")
+	fmt.Fprintf(&multiNumBuf, `{"owner_address":"%s","data":"00","visible":true,#k0:`, ownerB58)
 	for i := 0; i < 300; i++ {
 		if i > 0 {
-			multiNumBuf.WriteByte(',')
+			fmt.Fprintf(&multiNumBuf, `,"k%d":`, i)
 		}
-		fmt.Fprintf(&multiNumBuf, `"n%d":`, i)
 		// Pad so each number crosses a 4000-char boundary.
 		curU16 := multiNumBuf.Len()
 		rem := curU16 % 4000
@@ -4899,11 +4915,13 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 		}
 		multiNumBuf.WriteString(jacksonLongNum)
 	}
-	fmt.Fprintf(&multiNumBuf, `,"owner_address":"%s","data":"00","visible":true}`, ownerB58)
+	multiNumBuf.WriteString("\n}")
 	tStressStart := time.Now()
-	recStress, _ := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=UTF-8", multiNumBuf.String())
-	if recStress.Code != 200 {
-		t.Fatalf("P2-R18-03 O(N) stress code = %d, want 200", recStress.Code)
+	recStress, outStress := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=UTF-8", multiNumBuf.String())
+	stressRes, _ := outStress["result"].(map[string]any)
+	if recStress.Code != 200 || outStress["Error"] != nil || stressRes == nil || stressRes["result"] != true {
+		t.Fatalf("P2-R18-03 O(N) stress = (code=%d, body=%q), want 200 non-error success result.result=true",
+			recStress.Code, recStress.Body.String())
 	}
 	if elapsed := time.Since(tStressStart); elapsed > 5*time.Second {
 		t.Fatalf("P2-R18-03 O(N) 300-decimal parse took %v, want <5s (quadratic regression)", elapsed)
@@ -5192,10 +5210,12 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	stub.lastBroadcastTx = nil
 	recCNVis, outCNVis := postWithCT("/wallet/broadcasttransaction", "application/json",
 		`{"visible":true,"raw_data":{"timestamp":2,"contract":[{"type":"TransferContract","parameter":{"type_url":"type.googleapis.com/protocol.TransferContract","value":{"amount":1}},"ContractName":"MyToken"}]}}`)
-	if recCNVis.Code != 200 || outCNVis["result"] != true || stub.lastBroadcastTx == nil ||
-		string(stub.lastBroadcastTx.Proto().GetRawData().GetContract()[0].GetContractName()) != "MyToken" {
-		t.Fatalf("P2-R18-05 visible=true ContractName = (%d, %+v, got=%q)", recCNVis.Code, outCNVis,
-			stub.lastBroadcastTx.Proto().GetRawData().GetContract()[0].GetContractName())
+	if recCNVis.Code != 200 || outCNVis["result"] != true || stub.lastBroadcastTx == nil {
+		t.Fatalf("P2-R18-05 visible=true ContractName = (%d, %+v)", recCNVis.Code, outCNVis)
+	}
+	cnContracts := stub.lastBroadcastTx.Proto().GetRawData().GetContract()
+	if len(cnContracts) != 1 || string(cnContracts[0].GetContractName()) != "MyToken" {
+		t.Fatalf("P2-R18-05 visible=true ContractName contracts = %+v, want 1 contract with ContractName='MyToken'", cnContracts)
 	}
 
 	// P2-R18-06: /wallet/getaccount POST form with visible=false/true overrides query (no fallback!),
@@ -5427,14 +5447,404 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	if recCTBad.Code != 200 || outCTBad["Error"] != "invalid contractType: expect a ContractType name" {
 		t.Fatalf("P3-R18-04 createCommonTransaction Bogus = (%d, %+v)", recCTBad.Code, outCTBad)
 	}
+	// P3-R19-03: Form-urlencoded createCommonTransaction with amount=1 produces `"amount":"1"`,
+	// which Java JsonFormat.merge rejects BEFORE building with 0 builder calls!
 	stub.contractBuildCalls = 0
 	recCTForm := httptest.NewRecorder()
 	reqCTForm := httptest.NewRequest(http.MethodPost, "/wallet/createCommonTransaction",
 		strings.NewReader("contractType=TransferContract&owner_address="+addr11Hex+"&to_address="+addr22Hex+"&amount=1&visible=false"))
 	reqCTForm.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	mux.ServeHTTP(recCTForm, reqCTForm)
-	if recCTForm.Code != 200 || stub.contractBuildCalls != 1 {
-		t.Fatalf("P3-R18-04 createCommonTransaction form-urlencoded = (%d, calls=%d, body=%q), want 200 + 1 build",
+	var outCTForm map[string]any
+	_ = json.Unmarshal(recCTForm.Body.Bytes(), &outCTForm)
+	if recCTForm.Code != 200 || stub.contractBuildCalls != 0 ||
+		outCTForm["Error"] != `1:164: Couldn't parse integer: For input string: ""1""` {
+		t.Fatalf("P3-R19-03 createCommonTransaction form amount=1 = (%d, calls=%d, body=%q), want exact Java ParseException + 0 calls",
 			recCTForm.Code, stub.contractBuildCalls, recCTForm.Body.String())
+	}
+	assertSingleTrailingLF("P3-R19-03 createCommonTransaction form amount=1", recCTForm.Body.String())
+
+	// 7q. Round-20 regressions (P1-R19-01, P2-R19-01..07, P3-R19-01..05 + §7.2 tightenings):
+	// P1-R19-01 & P3-R19-05: /wallet/broadcasthex with populated protobuf map (cancel_unfreezeV2_amount),
+	// unknown contractRet enum 100, non-HTML-escaped '<>&' + supplementary emoji, and non-UTF-8 ContractName
+	// MUST NOT panic and MUST emit Java JsonFormat.printToString(tx, true) verbatim.
+	{
+		txMapPB := &corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Contract: []*corepb.Transaction_Contract{{
+					Type:         corepb.Transaction_Contract_TransferContract,
+					Parameter:    tcAmt1Any,
+					Provider:     []byte{0x0a, 0x0b},
+					ContractName: []byte{0xff, 0xfe},
+					PermissionId: 2,
+				}},
+			},
+			Ret: []*corepb.Transaction_Result{{
+				ContractRet: corepb.Transaction_ResultContractResult(100),
+				CancelUnfreezeV2Amount: map[string]int64{
+					"BANDWIDTH": 1,
+					"<A>&😀":     3,
+				},
+			}},
+		}
+		txMapBytes, err := (proto.MarshalOptions{Deterministic: true}).Marshal(txMapPB)
+		if err != nil {
+			t.Fatalf("P1-R19-01 marshal txMapPB: %v", err)
+		}
+		stub.lastBroadcastTx = nil
+		recBHMap, outBHMap := postWithCT("/wallet/broadcasthex", "application/json",
+			`{"transaction":"`+hex.EncodeToString(txMapBytes)+`"}`)
+		const wantBHMapNested = `{"raw_data": {"contract": [{"type": "TransferContract","parameter": {"type_url": "type.googleapis.com/protocol.TransferContract","value": "1801"},"provider": "0a0b","ContractName": "fffe","Permission_id": 2}]},"ret": [{"contractRet": "UNKNOWN_ENUM_VALUE_contractResult_100","cancel_unfreezeV2_amount": [{"key": "<A>&\ud83d\ude00","value": 3},{"key": "BANDWIDTH","value": 1}]}]}`
+		if recBHMap.Code != 200 || outBHMap["result"] != true || outBHMap["transaction"] != wantBHMapNested || stub.lastBroadcastTx == nil {
+			t.Fatalf("P1-R19-01/P3-R19-05 /wallet/broadcasthex map+enum+escape = (%d, got=%q), want %q",
+				recBHMap.Code, outBHMap["transaction"], wantBHMapNested)
+		}
+	}
+
+	// P2-R19-07 (HTTP /wallet/broadcasthex): unknown protobuf field ordering matches protobuf-java
+	// UnknownFieldSet sorting (0a087002f80101f00102 -> raw 7002f00102f80101 -> txid 957d1274e792606d...).
+	{
+		const wantUnkTxID = "957d1274e792606da4d0b4fae3cae18fadff6dc379e24532d9618c722d608103"
+		stub.lastBroadcastTx = nil
+		recBHUnk, outBHUnk := postWithCT("/wallet/broadcasthex", "application/json", `{"transaction":"0a087002f80101f00102"}`)
+		if recBHUnk.Code != 200 || outBHUnk["result"] != true || outBHUnk["txid"] != wantUnkTxID {
+			t.Fatalf("P2-R19-07 /wallet/broadcasthex unknown-field txid = (%d, %+v), want txid=%s", recBHUnk.Code, outBHUnk, wantUnkTxID)
+		}
+	}
+
+	// P2-R19-01 & P2-R19-02: Structured contract packing, Permission_id int32 range, odd raw_data.data hex,
+	// invalid signature parse error, exact-case RAW_DATA rejection, and form-encoded raw_data across all 3 tx endpoints.
+	{
+		// (a) value:"1801" and value:{"amount":"1"} skip contract -> raw_data = 7002 across all 3 endpoints.
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"hex_string_value", `{"raw_data":{"timestamp":2,"contract":[{"type":"TransferContract","parameter":{"value":"1801"}}]}}`},
+			{"quoted_int_amount", `{"raw_data":{"timestamp":2,"contract":[{"type":"TransferContract","parameter":{"value":{"amount":"1"}}}]}}`},
+		} {
+			stub.lastBroadcastTx = nil
+			recB, outB := postWithCT("/wallet/broadcasttransaction", "application/json", tc.body)
+			if recB.Code != 200 || outB["result"] != true || outB["txid"] != wantTS2ID || stub.lastBroadcastTx == nil {
+				t.Fatalf("P2-R19-01 broadcast %s = (%d, %+v), want txid=%s", tc.name, recB.Code, outB, wantTS2ID)
+			}
+			if gotRaw, _ := proto.Marshal(stub.lastBroadcastTx.Proto().GetRawData()); !bytes.Equal(gotRaw, []byte{0x70, 0x02}) {
+				t.Fatalf("P2-R19-01 broadcast %s raw = %x, want 7002", tc.name, gotRaw)
+			}
+			for _, signEP := range []string{"/wallet/getsignweight", "/wallet/getapprovedlist"} {
+				recS, outS := postWithCT(signEP, "application/json", tc.body)
+				txExt, _ := outS["transaction"].(map[string]any)
+				innerTx, _ := txExt["transaction"].(map[string]any)
+				if recS.Code != 200 || innerTx == nil || innerTx["raw_data_hex"] != "7002" || innerTx["txID"] != wantTS2ID {
+					t.Fatalf("P2-R19-01 %s %s = (%d, %+v), want 7002/%s", signEP, tc.name, recS.Code, outS, wantTS2ID)
+				}
+			}
+		}
+		// (b) Permission_id out of signed 32-bit range (4294967297, -2147483649) -> HTTP 200 range error (0 broadcasts).
+		for _, badPID := range []string{"4294967297", "-2147483649"} {
+			pidBody := `{"raw_data":{"timestamp":2,"contract":[{"type":"TransferContract","parameter":{"value":{"amount":1}},"Permission_id":` + badPID + `}]}}`
+			for _, txEP := range []string{"/wallet/broadcasttransaction", "/wallet/getsignweight", "/wallet/getapprovedlist"} {
+				stub.lastBroadcastTx = nil
+				recPID, outPID := postWithCT(txEP, "application/json", pidBody)
+				errStr, _ := outPID["Error"].(string)
+				if recPID.Code != 200 || !strings.Contains(errStr, "Number out of range for 32-bit signed integer.") || stub.lastBroadcastTx != nil {
+					t.Fatalf("P2-R19-01 %s Permission_id=%s = (%d, %+v, broadcasted=%v), want 200 32-bit range error",
+						txEP, badPID, recPID.Code, outPID, stub.lastBroadcastTx != nil)
+				}
+			}
+		}
+		// (c) Odd-length raw_data.data:"a" + timestamp:2 -> raw bytes 52010a7002.
+		wantOddDataRaw, _ := hex.DecodeString("52010a7002")
+		wantOddDataSum := sha256.Sum256(wantOddDataRaw)
+		wantOddDataID := hex.EncodeToString(wantOddDataSum[:])
+		stub.lastBroadcastTx = nil
+		recOD, outOD := postWithCT("/wallet/broadcasttransaction", "application/json", `{"raw_data":{"timestamp":2,"data":"a","contract":[]}}`)
+		if recOD.Code != 200 || outOD["result"] != true || outOD["txid"] != wantOddDataID || stub.lastBroadcastTx == nil {
+			t.Fatalf("P2-R19-01 raw_data.data='a' = (%d, %+v), want txid=%s", recOD.Code, outOD, wantOddDataID)
+		}
+		if gotRaw, _ := proto.Marshal(stub.lastBroadcastTx.Proto().GetRawData()); !bytes.Equal(gotRaw, wantOddDataRaw) {
+			t.Fatalf("P2-R19-01 raw_data.data='a' raw = %x, want 52010a7002", gotRaw)
+		}
+		// (d) Invalid signature:["zz"] -> HTTP 200 Java servlet ParseException ("INVALID hex String"), NOT HTTP 400.
+		for _, txEP := range []string{"/wallet/broadcasttransaction", "/wallet/getsignweight", "/wallet/getapprovedlist"} {
+			stub.lastBroadcastTx = nil
+			recSig, outSig := postWithCT(txEP, "application/json", `{"raw_data":{"timestamp":2,"contract":[]},"signature":["zz"]}`)
+			errStr, _ := outSig["Error"].(string)
+			if recSig.Code != 200 || !strings.Contains(errStr, "INVALID hex String") || stub.lastBroadcastTx != nil {
+				t.Fatalf("P2-R19-01 %s signature=['zz'] = (%d, %+v), want HTTP 200 INVALID hex String", txEP, recSig.Code, outSig)
+			}
+		}
+		// (e) P2-R19-02: Form-encoded raw_data=%7B...%7D&visible=false -> 7002 across all 3 endpoints;
+		//     uppercase RAW_DATA -> Field 'raw_data' is missing.
+		const formTxBody = `raw_data=%7B%22contract%22%3A%5B%5D%2C%22timestamp%22%3A2%7D&visible=false`
+		stub.lastBroadcastTx = nil
+		recFB, outFB := postWithCT("/wallet/broadcasttransaction", "application/x-www-form-urlencoded", formTxBody)
+		if recFB.Code != 200 || outFB["result"] != true || outFB["txid"] != wantTS2ID || stub.lastBroadcastTx == nil {
+			t.Fatalf("P2-R19-02 form broadcast = (%d, %+v), want txid=%s", recFB.Code, outFB, wantTS2ID)
+		}
+		for _, signEP := range []string{"/wallet/getsignweight", "/wallet/getapprovedlist"} {
+			recFS, outFS := postWithCT(signEP, "application/x-www-form-urlencoded", formTxBody)
+			txExt, _ := outFS["transaction"].(map[string]any)
+			innerTx, _ := txExt["transaction"].(map[string]any)
+			if recFS.Code != 200 || innerTx == nil || innerTx["raw_data_hex"] != "7002" || innerTx["txID"] != wantTS2ID {
+				t.Fatalf("P2-R19-02 form %s = (%d, %+v), want 7002/%s", signEP, recFS.Code, outFS, wantTS2ID)
+			}
+		}
+		for _, txEP := range []string{"/wallet/broadcasttransaction", "/wallet/getsignweight", "/wallet/getapprovedlist"} {
+			recUC, outUC := postWithCT(txEP, "application/json", `{"RAW_DATA":{"timestamp":2,"contract":[]}}`)
+			if recUC.Code != 200 || outUC["Error"] != "Field 'raw_data' is missing" {
+				t.Fatalf("P2-R19-02 %s RAW_DATA = (%d, %+v), want Field 'raw_data' is missing", txEP, recUC.Code, outUC)
+			}
+		}
+	}
+
+	// P2-R19-03: CESU-8 malformed 3-byte prefix (e28241 -> efbfbd41), ISO-2022-JP kana 0x20 (efbda0) & SO/SI,
+	// CP858 (0xD5 -> U+20AC vs IBM850 U+0131), and CP950 (distinct from MS950: 8181 -> ef9ab1, a3e0 -> e290a1).
+	for _, cc := range []struct {
+		name     string
+		charset  string
+		rawInput []byte
+		wantUTF8 []byte
+	}{
+		{"CESU-8_e28241", "CESU-8", []byte{0xe2, 0x82, 0x41}, []byte{0xef, 0xbf, 0xbd, 0x41}},
+		{"CESU-8_e08041", "CESU-8", []byte{0xe0, 0x80, 0x41}, []byte{0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd, 0x41}},
+		{"ISO-2022-JP_kana_20", "ISO-2022-JP", []byte{0x1b, 0x28, 0x49, 0x20, 0x1b, 0x28, 0x42}, []byte{0xef, 0xbd, 0xa0}},
+		{"ISO-2022-JP_SO_SI", "ISO-2022-JP", []byte{0x0e, 0x21, 0x0f, 0x21}, []byte{0xef, 0xbd, 0xa1, 0x21}},
+		{"CP858_d5_euro", "CP858", []byte{0xd5}, []byte{0xe2, 0x82, 0xac}},
+		{"IBM850_d5_dotless_i", "IBM850", []byte{0xd5}, []byte{0xc4, 0xb1}},
+		{"CP950_8181", "CP950", []byte{0x81, 0x81}, []byte{0xef, 0x9a, 0xb1}},
+		{"CP950_a3e0", "CP950", []byte{0xa3, 0xe0}, []byte{0xe2, 0x90, 0xa1}},
+		{"MS950_8181_differs", "MS950", []byte{0x81, 0x81}, []byte{0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd}},
+	} {
+		payload := fmt.Sprintf(`{"owner_address":"%s","data":"00","visible":true,"extra_data":"%s"}`, ownerB58, string(cc.rawInput))
+		assertExtraDataBytes("P2-R19-03 "+cc.name, "application/json; charset="+cc.charset, payload, cc.wantUTF8)
+	}
+
+	// P2-R19-04: Persistent TCP connection with chunked OPTIONS * followed by 129+3 chunked fixture
+	// MUST return 200 Content-Length:0 on OPTIONS * and exact 129>128 (NOT 132>128) on the next request.
+	{
+		conn, err := net.DialTimeout("tcp", tcpSrv128.ListenAddr(), 5*time.Second)
+		if err != nil {
+			t.Fatalf("P2-R19-04 OPTIONS* dial: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		br := bufio.NewReader(conn)
+		reqOptChunked := "OPTIONS * HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"
+		if _, err := io.WriteString(conn, reqOptChunked); err != nil {
+			t.Fatalf("P2-R19-04 OPTIONS* write: %v", err)
+		}
+		optResp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("P2-R19-04 OPTIONS* ReadResponse: %v", err)
+		}
+		_, _ = io.ReadAll(optResp.Body)
+		optResp.Body.Close()
+		if optResp.StatusCode != http.StatusOK || optResp.Header.Get("Content-Length") != "0" {
+			t.Fatalf("P2-R19-04 OPTIONS* = (code=%d, CL=%q), want 200 CL=0", optResp.StatusCode, optResp.Header.Get("Content-Length"))
+		}
+		if _, err := io.WriteString(conn, req129Plus3KA); err != nil {
+			t.Fatalf("P2-R19-04 post-OPTIONS write: %v", err)
+		}
+		cAfterOpt, ctAfterOpt, bAfterOpt := readOneHTTPResp(t, br)
+		assertTooLarge129("P2-R19-04 post-OPTIONS* 129+3", cAfterOpt, ctAfterOpt, bAfterOpt)
+	}
+
+	// P2-R19-05 + §7.2: /wallet/getaccount POST: visible=true form, repeated form params (last wins),
+	// overlength 22-byte hex NOT truncated into 21-byte lookup, and malformed hex/Base58 Java parse errors.
+	{
+		addr11B58 := crypto.AddressToBase58(wantAddr11)
+		addr22Bytes, _ := hex.DecodeString(addr22Hex)
+		wantAddr22 := common.BytesToAddress(addr22Bytes)
+		addr22B58 := crypto.AddressToBase58(wantAddr22)
+		// (a) visible=true form with Base58 address.
+		stub.getAccountCalls = 0
+		stub.lastGetAccountAddr = common.Address{}
+		recVisForm := httptest.NewRecorder()
+		reqVisForm := httptest.NewRequest(http.MethodPost, "/wallet/getaccount?address="+addr22B58,
+			strings.NewReader("address="+addr11B58+"&visible=true"))
+		reqVisForm.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		mux.ServeHTTP(recVisForm, reqVisForm)
+		if recVisForm.Code != 200 || stub.getAccountCalls != 1 || stub.lastGetAccountAddr != wantAddr11 {
+			t.Fatalf("P2-R19-05 form visible=true = (%d, calls=%d, addr=%s), want 200/1/%s",
+				recVisForm.Code, stub.getAccountCalls, stub.lastGetAccountAddr.Hex(), wantAddr11.Hex())
+		}
+		// (b) Repeated form parameters keep the 2nd address in both visible=false and visible=true modes.
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"hex_repeated", "address=" + addr11Hex + "&address=" + addr22Hex + "&visible=false"},
+			{"b58_repeated", "address=" + addr11B58 + "&address=" + addr22B58 + "&visible=true"},
+		} {
+			stub.getAccountCalls = 0
+			stub.lastGetAccountAddr = common.Address{}
+			recRep := httptest.NewRecorder()
+			reqRep := httptest.NewRequest(http.MethodPost, "/wallet/getaccount", strings.NewReader(tc.body))
+			reqRep.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			mux.ServeHTTP(recRep, reqRep)
+			if recRep.Code != 200 || stub.getAccountCalls != 1 || stub.lastGetAccountAddr != wantAddr22 {
+				t.Fatalf("P2-R19-05 %s = (%d, calls=%d, addr=%s, body=%q), want 200/1/%s",
+					tc.name, recRep.Code, stub.getAccountCalls, stub.lastGetAccountAddr.Hex(), recRep.Body.String(), wantAddr22.Hex())
+			}
+		}
+		// (c) Overlength 22-byte hex aa4111... must NOT truncate to 4111... -> returns {}\n with 0 backend calls.
+		stub.getAccountCalls = 0
+		rec22 := httptest.NewRecorder()
+		req22 := httptest.NewRequest(http.MethodPost, "/wallet/getaccount",
+			strings.NewReader("address=aa"+addr11Hex+"&visible=false"))
+		req22.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		mux.ServeHTTP(rec22, req22)
+		if rec22.Code != 200 || stub.getAccountCalls != 0 || rec22.Body.String() != "{}\n" {
+			t.Fatalf("P2-R19-05 22-byte hex = (%d, calls=%d, body=%q), want 200/0/'{}\\n'",
+				rec22.Code, stub.getAccountCalls, rec22.Body.String())
+		}
+		// (d) Malformed hex & malformed Base58 produce Java servlet ParseException (HTTP 200 {"Error":"..."}).
+		recBadHex, outBadHex := postWithCT("/wallet/getaccount", "application/json", `{"address":"zz"}`)
+		if recBadHex.Code != 200 || outBadHex["Error"] != "1:12: INVALID hex String" {
+			t.Fatalf("P2-R19-05 malformed hex = (%d, %+v), want 200 '1:12: INVALID hex String'", recBadHex.Code, outBadHex)
+		}
+		recBadB58, outBadB58 := postWithCT("/wallet/getaccount", "application/json", `{"address":"notbase58","visible":true}`)
+		if recBadB58.Code != 200 || outBadB58["Error"] != "1:12: invalid address for field: protocol.Account.address" {
+			t.Fatalf("P2-R19-05 malformed Base58 = (%d, %+v), want 200 invalid address error", recBadB58.Code, outBadB58)
+		}
+	}
+
+	// P2-R19-06 (HTTP /wallet/getblock): distinguish ordinary absence ({}\n), pruned history (410),
+	// and injected unexpected backend errors (500, NOT masked as {}\n!).
+	{
+		stub.blockErr = errors.New("block 2 not found")
+		recGBMiss := httptest.NewRecorder()
+		mux.ServeHTTP(recGBMiss, httptest.NewRequest(http.MethodPost, "/wallet/getblock", strings.NewReader(`{"id_or_num":"2"}`)))
+		if recGBMiss.Code != 200 || recGBMiss.Body.String() != "{}\n" {
+			t.Fatalf("P2-R19-06 /wallet/getblock ordinary missing = (%d, %q), want 200 '{}\\n'", recGBMiss.Code, recGBMiss.Body.String())
+		}
+		stub.blockErr = &stubHTTPPrunedErr{msg: "block 2 pruned"}
+		recGBPruned := httptest.NewRecorder()
+		mux.ServeHTTP(recGBPruned, httptest.NewRequest(http.MethodPost, "/wallet/getblock", strings.NewReader(`{"id_or_num":"2"}`)))
+		if recGBPruned.Code != http.StatusGone {
+			t.Fatalf("P2-R19-06 /wallet/getblock pruned = %d, want 410", recGBPruned.Code)
+		}
+		stub.blockErr = errors.New("block body missing for indexed block 2 hash 00")
+		recGBInt := httptest.NewRecorder()
+		mux.ServeHTTP(recGBInt, httptest.NewRequest(http.MethodPost, "/wallet/getblock", strings.NewReader(`{"id_or_num":"2"}`)))
+		if recGBInt.Code != http.StatusInternalServerError {
+			t.Fatalf("P2-R19-06 /wallet/getblock unexpected backend error = (%d, %q), want 500", recGBInt.Code, recGBInt.Body.String())
+		}
+		stub.blockErr = nil
+	}
+
+	// P3-R19-01: Block POST numeric parsing & range validation parity.
+	{
+		recFormNum, outFormNum := postWithCT("/wallet/getblockbynum", "application/x-www-form-urlencoded", "num=2")
+		if recFormNum.Code != 200 || outFormNum["Error"] != `1:8: Couldn't parse integer: For input string: ""2""` {
+			t.Fatalf("P3-R19-01 form num=2 = (%d, %+v), want quoted-int parse error", recFormNum.Code, outFormNum)
+		}
+		recEmptyBN, outEmptyBN := postWithCT("/wallet/getblockbynum", "application/json", "")
+		if recEmptyBN.Code != 200 || outEmptyBN["Error"] != `1:1: Expected "{".` {
+			t.Fatalf("P3-R19-01 empty POST getblockbynum = (%d, %+v), want '1:1: Expected \"{\".'", recEmptyBN.Code, outEmptyBN)
+		}
+		for _, rngBody := range []string{`{"startNum":2,"endNum":2}`, `{"startNum":4,"endNum":2}`, `{"startNum":0,"endNum":101}`} {
+			for _, ep := range []string{"/wallet/getblockbylimitnext", "/walletsolidity/getblockbylimitnext"} {
+				stub.rangeCalls = 0
+				recRng := httptest.NewRecorder()
+				reqRng := httptest.NewRequest(http.MethodPost, ep, strings.NewReader(rngBody))
+				reqRng.Header.Set("Content-Type", "application/json")
+				mux.ServeHTTP(recRng, reqRng)
+				if recRng.Code != 200 || recRng.Body.String() != "{}\n" || stub.rangeCalls != 0 {
+					t.Fatalf("P3-R19-01 %s %s = (%d, calls=%d, body=%q), want 200/0/'{}\\n'",
+						ep, rngBody, recRng.Code, stub.rangeCalls, recRng.Body.String())
+				}
+			}
+		}
+	}
+
+	// P3-R19-02: Detailed blocks / getsignweight / getapprovedlist omit contracts whose Any.unpack fails
+	// (omitted type_url -> "contract":[]) and omit provider/ContractName on unpacked contracts while preserving raw_data_hex/txID.
+	{
+		txNoTU := &corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_TransferContract,
+					Parameter: &anypb.Any{TypeUrl: "", Value: []byte{0x18, 0x01}},
+				}},
+			},
+		}
+		txWithExtras := &corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Contract: []*corepb.Transaction_Contract{{
+					Type:         corepb.Transaction_Contract_TransferContract,
+					Parameter:    tcAmt1Any,
+					Provider:     []byte{0x0a, 0x0b},
+					ContractName: []byte{0x0c, 0x0d},
+					PermissionId: 2,
+				}},
+			},
+		}
+		blkPres := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 3}},
+			Transactions: []*corepb.Transaction{txNoTU, txWithExtras},
+		})
+		stub.blocksByNum[3] = blkPres
+		recDetPres, outDetPres := postWithCT("/wallet/getblock", "application/json", `{"id_or_num":"3","detail":true}`)
+		txsPres, _ := outDetPres["transactions"].([]any)
+		if recDetPres.Code != 200 || len(txsPres) != 2 {
+			t.Fatalf("P3-R19-02 detailed block 3 = (%d, %+v), want 2 txs", recDetPres.Code, outDetPres)
+		}
+		// tx0 (omitted type_url): displayed contract == [], raw_data_hex == 5a080801120412021801, txID == c438ac52a9dbbf7e...
+		tx0P, _ := txsPres[0].(map[string]any)
+		rd0P, _ := tx0P["raw_data"].(map[string]any)
+		c0P, okC0P := rd0P["contract"].([]any)
+		if !okC0P || len(c0P) != 0 || tx0P["raw_data_hex"] != "5a080801120412021801" || tx0P["txID"] != wantOmitTUID {
+			t.Fatalf("P3-R19-02 block tx0 omitted type_url = %+v, want contract=[] raw=5a080801120412021801 txID=%s", tx0P, wantOmitTUID)
+		}
+		// tx1 (unpacked TransferContract with provider/ContractName/Permission_id): provider & ContractName omitted from display, Permission_id=2 kept!
+		tx1P, _ := txsPres[1].(map[string]any)
+		rd1P, _ := tx1P["raw_data"].(map[string]any)
+		c1List, _ := rd1P["contract"].([]any)
+		if len(c1List) != 1 {
+			t.Fatalf("P3-R19-02 block tx1 contracts = %+v, want 1", rd1P)
+		}
+		c1Obj, _ := c1List[0].(map[string]any)
+		if _, hasProv := c1Obj["provider"]; hasProv {
+			t.Fatalf("P3-R19-02 displayed contract must omit provider: %+v", c1Obj)
+		}
+		if _, hasCN := c1Obj["ContractName"]; hasCN {
+			t.Fatalf("P3-R19-02 displayed contract must omit ContractName: %+v", c1Obj)
+		}
+		if c1Obj["Permission_id"] != float64(2) || c1Obj["type"] != "TransferContract" {
+			t.Fatalf("P3-R19-02 displayed contract = %+v, want Permission_id=2 type=TransferContract", c1Obj)
+		}
+		// Exact Java txID for txWithExtras (including provider 0a0b + ContractName 0c0d + Permission_id 2).
+		const wantWithExtrasID = "15b910cf84688ed8ccc53bf432a84f81490827b7fc347fd8c5e44ec0924c29de"
+		if tx1P["txID"] != wantWithExtrasID {
+			t.Fatalf("P3-R19-02 block tx1 txID = %v, want %s", tx1P["txID"], wantWithExtrasID)
+		}
+	}
+
+	// P3-R19-03: Valid JSON /wallet/createCommonTransaction builds exact TransferContract, and
+	// Permission_id validation runs AFTER BuildContractTransaction (Java error precedence).
+	{
+		addr22Raw, _ := hex.DecodeString(addr22Hex)
+		stub.contractBuildCalls = 0
+		stub.lastBuiltContractMsg = nil
+		stub.contractTxByBuilder = sampleTransferTx(wantAddr11, common.BytesToAddress(addr22Raw), 42)
+		recCTValid, outCTValid := postWithCT("/wallet/createCommonTransaction", "application/json",
+			`{"contractType":"TransferContract","owner_address":"`+addr11Hex+`","to_address":"`+addr22Hex+`","amount":42,"Permission_id":3,"visible":false}`)
+		builtTC, okBuiltTC := stub.lastBuiltContractMsg.(*contractpb.TransferContract)
+		if recCTValid.Code != 200 || stub.contractBuildCalls != 1 || !okBuiltTC || builtTC.Amount != 42 ||
+			hex.EncodeToString(builtTC.OwnerAddress) != addr11Hex || hex.EncodeToString(builtTC.ToAddress) != addr22Hex {
+			t.Fatalf("P3-R19-03 valid JSON createCommonTransaction = (%d, calls=%d, msg=%+v, out=%+v)",
+				recCTValid.Code, stub.contractBuildCalls, stub.lastBuiltContractMsg, outCTValid)
+		}
+		// Permission_id overflow runs AFTER BuildContractTransaction (calls==1) and returns HTTP 200 invalid Permission_id.
+		stub.contractBuildCalls = 0
+		recCTBadPerm, outCTBadPerm := postWithCT("/wallet/createCommonTransaction", "application/json",
+			`{"contractType":"TransferContract","owner_address":"`+addr11Hex+`","to_address":"`+addr22Hex+`","amount":42,"Permission_id":4294967297}`)
+		if recCTBadPerm.Code != 200 || stub.contractBuildCalls != 1 ||
+			outCTBadPerm["Error"] != "invalid Permission_id: expect a 32-bit integer" {
+			t.Fatalf("P3-R19-03 post-build Permission_id error = (%d, calls=%d, %+v), want 200 calls=1 invalid Permission_id",
+				recCTBadPerm.Code, stub.contractBuildCalls, outCTBadPerm)
+		}
 	}
 }

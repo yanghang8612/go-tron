@@ -199,13 +199,17 @@ func TestServer_ConcurrentRepeatedStartSafe(t *testing.T) {
 
 func BenchmarkDecodeJavaGB18030(b *testing.B) {
 	payload := bytes.Repeat([]byte("{\"owner_address\":\"T\",\"extra_data\":\"abc\xa8\xbf\xfe\x50\x81\x35\xf4\x37\"}"), 64)
+	want := bytes.Repeat([]byte("{\"owner_address\":\"T\",\"extra_data\":\"abc\xc7\xb9\xe2\xba\x81\xee\x9f\x87\"}"), 64)
+	if got := decodeJavaGB18030(payload); !bytes.Equal(got, want) {
+		b.Fatalf("decodeJavaGB18030 mismatch: got %x want %x", got[:64], want[:64])
+	}
 	b.SetBytes(int64(len(payload)))
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		out := decodeJavaGB18030(payload)
-		if len(out) == 0 {
-			b.Fatal("empty decode output")
+		if len(out) != len(want) {
+			b.Fatalf("decodeJavaGB18030 len = %d, want %d", len(out), len(want))
 		}
 	}
 }

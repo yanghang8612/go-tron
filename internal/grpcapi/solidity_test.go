@@ -717,7 +717,8 @@ func TestSolidity_GetBlockByNum_AboveSolid(t *testing.T) {
 	}
 }
 
-func TestSolidity_GetBlockByNumBackendErrorReturnsNotFound(t *testing.T) {
+func TestSolidity_GetBlockByNumBackendErrorReturnsInternal(t *testing.T) {
+	// P2-R19-06: unexpected storage errors must propagate as codes.Internal.
 	backendErr := errors.New("rawdb: block 4 decode: corrupt")
 	backend := &solidTestBackend{
 		testBackend: testBackend{blockErr: backendErr},
@@ -726,8 +727,8 @@ func TestSolidity_GetBlockByNumBackendErrorReturnsNotFound(t *testing.T) {
 	client := newSolidityClient(t, backend)
 
 	_, err := client.GetBlockByNum(context.Background(), &apipb.NumberMessage{Num: 4})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound for backend block read error, got %v", err)
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("want Internal for backend block read error, got %v", err)
 	}
 }
 
@@ -927,6 +928,30 @@ func TestSolidity_GetBlockDetailFalseOmitsTransactionBody(t *testing.T) {
 			t.Fatalf("Solidity multi-tx[%d] mismatch: raw=%x txid=%x res=%+v", i, gotB, txExt.GetTxid(), txExt.GetResult())
 		}
 	}
+
+	// P2-R19-06 & §7.3: Solidity GetBlock distinguishes ordinary absence (empty OK),
+	// pruned history (FailedPrecondition), and unexpected backend errors (Internal).
+	backend.blockErr = errors.New("block 2 not found")
+	respMiss, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "2", Detail: true})
+	if err != nil || respMiss.GetBlockHeader() != nil || len(respMiss.GetBlockid()) != 0 {
+		t.Fatalf("P2-R19-06 Solidity ordinary missing num = (%+v, %v), want empty OK", respMiss, err)
+	}
+	backend.blockErr = &stubPrunedErr{msg: "block 2 pruned"}
+	if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "2", Detail: true}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("P2-R19-06 Solidity pruned num = %v, want FailedPrecondition", err)
+	}
+	backend.blockErr = errors.New("rawdb: block 2 decode: corrupt")
+	if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "2", Detail: true}); status.Code(err) != codes.Internal {
+		t.Fatalf("P2-R19-06 Solidity unexpected backend error num = %v, want Internal", err)
+	}
+	backend.blockErr = nil
+
+	legalHash := "0000000000000002" + strings.Repeat("c", 48)
+	backend.hashErr = errors.New("block body missing for indexed block 2 hash " + legalHash)
+	if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: legalHash, Detail: true}); status.Code(err) != codes.Internal {
+		t.Fatalf("P2-R19-06 Solidity unexpected backend error hash = %v, want Internal", err)
+	}
+	backend.hashErr = nil
 }
 
 func TestSolidity_GetTransactionCountByBlockNum_AboveSolid(t *testing.T) {

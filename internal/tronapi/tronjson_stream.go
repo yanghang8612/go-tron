@@ -16,6 +16,7 @@ import (
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -562,6 +563,10 @@ func (enc *tronEncoder) appendMessage(msg protoreflect.Message, extraFields []tr
 func (enc *tronEncoder) appendValue(fp *tronFieldPlan, val protoreflect.Value, isBlockTxs bool) {
 	if fp.isList {
 		list := val.List()
+		if fp.emitEmptyList {
+			enc.appendTxContracts(list)
+			return
+		}
 		n := list.Len()
 		enc.buf = append(enc.buf, '[')
 		for i := 0; i < n; i++ {
@@ -582,6 +587,57 @@ func (enc *tronEncoder) appendValue(fp *tronFieldPlan, val protoreflect.Value, i
 		return
 	}
 	enc.appendSingular(fp, val)
+}
+
+func (enc *tronEncoder) appendTxContracts(list protoreflect.List) {
+	enc.buf = append(enc.buf, '[')
+	emitted := 0
+	for i := 0; i < list.Len(); i++ {
+		c, ok := list.Get(i).Message().Interface().(*corepb.Transaction_Contract)
+		if !ok || c == nil {
+			continue
+		}
+		typeURL, valueBytes, inner, hasClass, keep := prepareTxContractPresentation(c, enc.anyDepth, &enc.anyUnpacks)
+		if !keep {
+			continue
+		}
+		if emitted > 0 {
+			enc.buf = append(enc.buf, ',')
+		}
+		emitted++
+		enc.buf = append(enc.buf, '{')
+		if pid := c.GetPermissionId(); pid > 0 {
+			enc.buf = append(enc.buf, `"Permission_id":`...)
+			enc.buf = strconv.AppendInt(enc.buf, int64(pid), 10)
+			enc.buf = append(enc.buf, ',')
+		}
+		enc.buf = append(enc.buf, `"parameter":{`...)
+		enc.buf = append(enc.buf, keyTypeURL...)
+		enc.buf = appendJSONString(enc.buf, typeURL)
+		if inner != nil {
+			enc.buf = append(enc.buf, ',')
+			enc.buf = append(enc.buf, keyValue...)
+			enc.anyDepth++
+			if inner.ProtoReflect().Descriptor().FullName() == "protocol.ProposalCreateContract" {
+				if entries, ok := extractOrderedInt64MapEntries(valueBytes, 2); ok && len(entries) > 0 {
+					enc.appendOrderedProposalCreateMessage(inner.ProtoReflect(), entries)
+				} else {
+					enc.appendMessage(inner.ProtoReflect(), nil, false)
+				}
+			} else {
+				enc.appendMessage(inner.ProtoReflect(), nil, false)
+			}
+			enc.anyDepth--
+		} else if hasClass && len(valueBytes) > 0 {
+			enc.buf = append(enc.buf, ',')
+			enc.buf = append(enc.buf, keyValue...)
+			enc.buf = appendHexJSONString(enc.buf, valueBytes)
+		}
+		enc.buf = append(enc.buf, `},"type":`...)
+		enc.buf = appendJSONString(enc.buf, formatTxContractType(c.GetType()))
+		enc.buf = append(enc.buf, '}')
+	}
+	enc.buf = append(enc.buf, ']')
 }
 
 func (enc *tronEncoder) appendMap(fp *tronFieldPlan, m protoreflect.Map) {
@@ -667,7 +723,7 @@ func (enc *tronEncoder) appendSingular(fp *tronFieldPlan, val protoreflect.Value
 			enc.buf = appendJSONString(enc.buf, string(ed.Name()))
 			return
 		}
-		enc.buf = strconv.AppendInt(enc.buf, int64(val.Enum()), 10)
+		enc.buf = appendJSONString(enc.buf, fmt.Sprintf("UNKNOWN_ENUM_VALUE_%s_%d", fp.fd.Enum().Name(), val.Enum()))
 
 	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
 		enc.buf = strconv.AppendInt(enc.buf, val.Int(), 10)

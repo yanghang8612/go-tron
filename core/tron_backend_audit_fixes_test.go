@@ -9494,5 +9494,33 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		if errDualCodeCalls.Load() != 0 {
 			t.Fatalf("P2-R18-01 cold-miss cancelled ctx invoked cold code %d times, want 0", errDualCodeCalls.Load())
 		}
+		// 3) §7.1: Cancellation *inside* the contextual range callback MUST exercise lazyStateCodeColdHistory's
+		// own cancellation checks, propagate context.Canceled (NOT wrap as infra error or call cold code).
+		pbc.stateDB = state.NewDatabase(pDB)
+		midCtx, midCancel := context.WithCancel(context.Background())
+		var midRangeCalls, midCodeCalls atomic.Int64
+		pb.SetStateColdHistory(&mockColdTxRangeAndCodeHistory{
+			plainRangeFn: func(blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+				return nil, false, errors.New("plain range must not be called")
+			},
+			ctxRangeFn: func(ctx context.Context, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+				midRangeCalls.Add(1)
+				midCancel()
+				// Even if the provider returns a valid range row after cancelling ctx,
+				// lazyStateCodeColdHistory's post-once ctx.Err() check must stop before GetCode!
+				copyRow := *pRange2
+				return &copyRow, true, nil
+			},
+			codeFn: func(codeHash tcommon.Hash, txNum uint64) ([]byte, bool, error) {
+				midCodeCalls.Add(1)
+				return append([]byte(nil), validCode...), true, nil
+			},
+		})
+		if got, err := pb.GetCodeAtContext(midCtx, codeAddr, 2); !errors.Is(err, context.Canceled) {
+			t.Fatalf("R20 §7.1 mid-callback cancel GetCodeAtContext(2) = (%x, %v), want context.Canceled", got, err)
+		}
+		if midRangeCalls.Load() != 1 || midCodeCalls.Load() != 0 {
+			t.Fatalf("R20 §7.1 mid-callback cancel calls: range=%d code=%d, want 1/0", midRangeCalls.Load(), midCodeCalls.Load())
+		}
 	})
 }

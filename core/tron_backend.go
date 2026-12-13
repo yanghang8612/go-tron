@@ -356,9 +356,27 @@ func (b *TronBackend) LatestPbftBlockNum() (int64, error) {
 	return n, nil
 }
 
+// notFoundError marks genuine lookup-miss errors (as distinct from pruned-history
+// or unexpected storage/index-inconsistency errors) so HTTP and gRPC handlers can
+// map absent blocks cleanly without masking storage failures.
+type notFoundError struct {
+	msg string
+}
+
+func (e *notFoundError) Error() string  { return e.msg }
+func (e *notFoundError) NotFound() bool { return true }
+
+func isNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var nf interface{ NotFound() bool }
+	return errors.As(err, &nf) && nf.NotFound()
+}
+
 func (b *TronBackend) GetBlockByNumber(number uint64) (*types.Block, error) {
 	if current := b.chain.CurrentBlock(); current != nil && number > current.Number() {
-		return nil, fmt.Errorf("block %d not found", number)
+		return nil, &notFoundError{msg: fmt.Sprintf("block %d not found", number)}
 	}
 	if err := b.checkBlockNumberNotExpired(number); err != nil {
 		return nil, err
@@ -368,7 +386,7 @@ func (b *TronBackend) GetBlockByNumber(number uint64) (*types.Block, error) {
 		return nil, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("block %d not found", number)
+		return nil, &notFoundError{msg: fmt.Sprintf("block %d not found", number)}
 	}
 	return block, nil
 }
@@ -379,7 +397,7 @@ func (b *TronBackend) getBlockHeaderByNumber(number uint64) (*types.Block, error
 	current := b.chain.CurrentBlock()
 	if current != nil {
 		if number > current.Number() {
-			return nil, fmt.Errorf("block %d not found", number)
+			return nil, &notFoundError{msg: fmt.Sprintf("block %d not found", number)}
 		}
 		if number == current.Number() {
 			return current, nil
@@ -407,7 +425,7 @@ func (b *TronBackend) getBlockHeaderByNumber(number uint64) (*types.Block, error
 		return nil, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("block %d not found", number)
+		return nil, &notFoundError{msg: fmt.Sprintf("block %d not found", number)}
 	}
 	if canCache {
 		b.solidifiedHeaders.put(number, epoch, block)
@@ -4385,7 +4403,7 @@ func (b *TronBackend) GetBlockByHash(hash tcommon.Hash) (*types.Block, error) {
 			return nil, err
 		}
 		if head := b.chain.CurrentBlock(); head != nil && num > head.Number() {
-			return nil, fmt.Errorf("block not found")
+			return nil, &notFoundError{msg: "block not found"}
 		}
 		block, hasBlock, err := rawdb.ReadBlockStrict(b.chain.chaindb, num)
 		if err != nil {
@@ -4395,7 +4413,7 @@ func (b *TronBackend) GetBlockByHash(hash tcommon.Hash) (*types.Block, error) {
 			return nil, fmt.Errorf("block body missing for indexed block %d hash %x", num, hash)
 		}
 		if block.Hash() != hash {
-			return nil, fmt.Errorf("block not found")
+			return nil, &notFoundError{msg: "block not found"}
 		}
 		return block, nil
 	}
@@ -4405,16 +4423,16 @@ func (b *TronBackend) GetBlockByHash(hash tcommon.Hash) (*types.Block, error) {
 	if blockIDNum > 0 {
 		block, err := b.GetBlockByNumber(blockIDNum)
 		if err != nil {
-			if !strings.Contains(err.Error(), "not found") {
+			if !isNotFoundError(err) {
 				return nil, err
 			}
-			return nil, fmt.Errorf("block not found")
+			return nil, &notFoundError{msg: "block not found"}
 		}
 		if block.ID().Hash == hash {
 			return block, nil
 		}
 	}
-	return nil, fmt.Errorf("block not found")
+	return nil, &notFoundError{msg: "block not found"}
 }
 
 func (b *TronBackend) GetBlocksByRange(start, end uint64) ([]*types.Block, error) {

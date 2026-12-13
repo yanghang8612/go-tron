@@ -730,12 +730,19 @@ func TestGetBlockByNum_NotFound(t *testing.T) {
 	}
 }
 
-func TestGetBlockByNum_BackendErrorReturnsNotFound(t *testing.T) {
+type stubPrunedErr struct{ msg string }
+
+func (e *stubPrunedErr) Error() string       { return e.msg }
+func (e *stubPrunedErr) PrunedHistory() bool { return true }
+
+func TestGetBlockByNum_BackendErrorReturnsInternal(t *testing.T) {
+	// P2-R19-06: unexpected backend/storage errors must surface as codes.Internal,
+	// never masked as NotFound.
 	backendErr := errors.New("rawdb: block 1 decode: corrupt")
 	client := newTestClient(t, &testBackend{blockErr: backendErr})
 	_, err := client.GetBlockByNum(context.Background(), &apipb.NumberMessage{Num: 1})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound, got %v", err)
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("want Internal, got %v", err)
 	}
 }
 
@@ -1170,6 +1177,40 @@ func TestGetBlockDetailFalseOmitsTransactionBody(t *testing.T) {
 	if backend.hashCalls != prevHashCalls {
 		t.Fatalf("illegal block hash prefixes triggered %d backend hash lookups, want 0", backend.hashCalls-prevHashCalls)
 	}
+
+	// P2-R19-06 & §7.3: Distinguish ordinary absence (OK empty BlockExtention{}), pruned history
+	// (FailedPrecondition), and injected unexpected backend/index-inconsistency errors (Internal)
+	// on BOTH numeric and legal-hash GetBlock lookups.
+	backend.blockErr = errors.New("block 2 not found")
+	respMissNum, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "2", Detail: true})
+	if err != nil || respMissNum.GetBlockHeader() != nil || len(respMissNum.GetBlockid()) != 0 {
+		t.Fatalf("P2-R19-06 ordinary missing block num = (%+v, %v), want empty OK", respMissNum, err)
+	}
+	backend.blockErr = &stubPrunedErr{msg: "block 2 pruned"}
+	if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "2", Detail: true}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("P2-R19-06 pruned block num = %v, want FailedPrecondition", err)
+	}
+	backend.blockErr = errors.New("rawdb: block 2 decode: corrupt")
+	if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "2", Detail: true}); status.Code(err) != codes.Internal {
+		t.Fatalf("P2-R19-06 unexpected backend error num = %v, want Internal", err)
+	}
+	backend.blockErr = nil
+
+	legalHash := "0000000000000002" + strings.Repeat("b", 48)
+	backend.hashErr = errors.New("block not found")
+	respMissHash, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: legalHash, Detail: true})
+	if err != nil || respMissHash.GetBlockHeader() != nil || len(respMissHash.GetBlockid()) != 0 {
+		t.Fatalf("P2-R19-06 ordinary missing block hash = (%+v, %v), want empty OK", respMissHash, err)
+	}
+	backend.hashErr = &stubPrunedErr{msg: "block 2 pruned"}
+	if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: legalHash, Detail: true}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("P2-R19-06 pruned block hash = %v, want FailedPrecondition", err)
+	}
+	backend.hashErr = errors.New("block body missing for indexed block 2 hash " + legalHash)
+	if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: legalHash, Detail: true}); status.Code(err) != codes.Internal {
+		t.Fatalf("P2-R19-06 unexpected backend error hash = %v, want Internal", err)
+	}
+	backend.hashErr = nil
 }
 
 func TestGetBlockById_NotFound(t *testing.T) {
@@ -1180,12 +1221,13 @@ func TestGetBlockById_NotFound(t *testing.T) {
 	}
 }
 
-func TestGetBlockById_BackendErrorReturnsNotFound(t *testing.T) {
+func TestGetBlockById_BackendErrorReturnsInternal(t *testing.T) {
+	// P2-R19-06: unexpected backend/storage errors must surface as codes.Internal.
 	backendErr := errors.New("rawdb: cold block index corrupt")
 	client := newTestClient(t, &testBackend{hashErr: backendErr})
 	_, err := client.GetBlockById(context.Background(), &apipb.BytesMessage{Value: make([]byte, 32)})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound, got %v", err)
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("want Internal, got %v", err)
 	}
 }
 

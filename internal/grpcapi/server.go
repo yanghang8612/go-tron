@@ -1204,10 +1204,16 @@ func grpcBlockLookupError(err error, notFoundMsg string) error {
 }
 
 func blockLookupNotFound(err error) bool {
-	if isPrunedHistoryError(err) {
+	if err == nil || isPrunedHistoryError(err) {
 		return false
 	}
-	return readLookupMiss(err)
+	var nf interface{ NotFound() bool }
+	if errors.As(err, &nf) && nf.NotFound() {
+		return true
+	}
+	msg := strings.TrimSpace(err.Error())
+	return msg == "block not found" ||
+		(strings.HasPrefix(msg, "block ") && strings.HasSuffix(msg, " not found"))
 }
 
 func accountLookupNotFound(err error) bool {
@@ -1255,13 +1261,6 @@ func exchangeIDValueLooksText(value []byte) bool {
 		}
 	}
 	return true
-}
-
-func readLookupMiss(err error) bool {
-	// Block lookup APIs keep the legacy java-tron-style empty/not-found
-	// surface. Account and contract archive reads use narrower helpers so cold
-	// reconstruction failures remain visible.
-	return err != nil
 }
 
 // GetTransactionInfoByBlockNum returns all transaction receipts in the given block.

@@ -530,8 +530,30 @@ func TestHTTPParityAuditHardening(t *testing.T) {
 	if !ok {
 		t.Fatalf("structured getapprovedlist missing inner transaction: %+v", txWrap)
 	}
-	if rawHex, _ := innerStructTx["raw_data_hex"].(string); strings.Contains(rawHex, hex.EncodeToString([]byte("type.googleapis.com/protocol.TransferContract"))) {
-		t.Fatalf("structured getapprovedlist MUST NOT synthesize absent type_url in raw_data_hex: %s", rawHex)
+	// §7.2 + P3-R19-02: Assert exact positive raw_data_hex (without synthesized type_url)
+	// AND verify displayed raw_data.contract is [] because omitted type_url fails Any.unpack.
+	tcParamBytes, _ := (proto.MarshalOptions{Deterministic: true}).Marshal(&contractpb.TransferContract{
+		OwnerAddress: ownerAddr[:],
+		ToAddress:    toAddr[:],
+		Amount:       100,
+	})
+	wantStructRaw, _ := (proto.MarshalOptions{Deterministic: true}).Marshal(&corepb.TransactionRaw{
+		Contract: []*corepb.Transaction_Contract{{
+			Type:      corepb.Transaction_Contract_TransferContract,
+			Parameter: &anypb.Any{TypeUrl: "", Value: tcParamBytes},
+		}},
+		Expiration: 1700000060000,
+		Timestamp:  1700000000000,
+	})
+	wantStructRawHex := hex.EncodeToString(wantStructRaw)
+	rawHex, okRawHex := innerStructTx["raw_data_hex"].(string)
+	if !okRawHex || rawHex != wantStructRawHex {
+		t.Fatalf("structured getapprovedlist raw_data_hex = (%v, %q), want exact %q", okRawHex, rawHex, wantStructRawHex)
+	}
+	if rd, _ := innerStructTx["raw_data"].(map[string]any); rd == nil {
+		t.Fatalf("structured getapprovedlist missing raw_data: %+v", innerStructTx)
+	} else if cList, okC := rd["contract"].([]any); !okC || len(cList) != 0 {
+		t.Fatalf("P3-R19-02 omitted-type_url displayed contract = (%v, %+v), want empty []", okC, rd["contract"])
 	}
 
 	// 5. createCommonTransaction preserves int64 > 2^53, rejects invalid address, and sets extra_data (API-H3).
@@ -557,12 +579,15 @@ func TestHTTPParityAuditHardening(t *testing.T) {
 	if gotAmt != bigAmount {
 		t.Fatalf("int64 precision lost: got %d, want %d", gotAmt, bigAmount)
 	}
-	// Invalid address must fail 400, never silently encode ASCII bytes!
+	// Invalid address must fail with Java servlet ParseException (HTTP 200 {"Error":"1:52: INVALID hex String"}\n),
+	// never silently encode ASCII bytes!
 	recBadAddr := httptest.NewRecorder()
 	handler.ServeHTTP(recBadAddr, httptest.NewRequest(http.MethodPost, "/wallet/createCommonTransaction",
 		strings.NewReader(`{"contractType":"TransferContract","owner_address":"NOT_A_VALID_ADDR","to_address":"`+hex.EncodeToString(toAddr[:])+`","amount":1}`)))
-	if recBadAddr.Code != http.StatusBadRequest {
-		t.Fatalf("invalid address must return 400, got %d (%s)", recBadAddr.Code, recBadAddr.Body.String())
+	var badAddrOut map[string]any
+	_ = json.Unmarshal(recBadAddr.Body.Bytes(), &badAddrOut)
+	if recBadAddr.Code != http.StatusOK || badAddrOut["Error"] != "1:52: INVALID hex String" {
+		t.Fatalf("invalid address = (%d, %q), want HTTP 200 '1:52: INVALID hex String'", recBadAddr.Code, recBadAddr.Body.String())
 	}
 
 	// 6. getcontractinfo returns deployed runtimecode + contract_state and surfaces DB error as 500 (API-H4, API-M4).

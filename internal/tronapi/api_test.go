@@ -63,6 +63,7 @@ type stubBackend struct {
 	triggerResult           *tronapi.TriggerResult
 	blockErr                error
 	hashErr                 error
+	lastValidatedTx         *types.Transaction
 	txErr                   error
 	txInfoErr               error
 	txInfoByBlockErr        error
@@ -717,6 +718,7 @@ func (s *stubBackend) LatestPbftBlockNum() (int64, error) {
 
 // --- M9.7: synchronous actuator validate ---
 func (s *stubBackend) ValidateTransaction(tx *types.Transaction) error {
+	s.lastValidatedTx = tx
 	return s.validateErr
 }
 
@@ -747,6 +749,8 @@ func postJSON(t *testing.T, url, body string) map[string]interface{} {
 }
 
 func TestGetBlockByLimitNextRejectsInvalidRangeBeforeBackend(t *testing.T) {
+	// Mirror java-tron GetBlockByLimitNextServlet.java:49-56 (P3-R19-01):
+	// negative, equal, reversed, or >100 ranges return HTTP 200 "{}\n" with 0 backend calls.
 	cases := []struct {
 		name string
 		body string
@@ -755,6 +759,7 @@ func TestGetBlockByLimitNextRejectsInvalidRangeBeforeBackend(t *testing.T) {
 		{name: "negative end", body: `{"startNum":1,"endNum":-3}`},
 		{name: "empty", body: `{"startNum":3,"endNum":3}`},
 		{name: "reversed", body: `{"startNum":4,"endNum":3}`},
+		{name: "exceeds limit 100", body: `{"startNum":0,"endNum":101}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -767,9 +772,7 @@ func TestGetBlockByLimitNextRejectsInvalidRangeBeforeBackend(t *testing.T) {
 				t.Fatalf("POST getblockbylimitnext: %v", err)
 			}
 			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusBadRequest {
-				t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
-			}
+			assertHTTPEmptyObject(t, resp)
 			if stub.rangeCalls != 0 {
 				t.Fatalf("GetBlocksByRange called %d times for invalid range, want 0", stub.rangeCalls)
 			}
@@ -2419,19 +2422,24 @@ func TestBroadcastTransactionValidateError(t *testing.T) {
 		t.Fatalf("decoded message mismatch: got %q", string(decoded))
 	}
 
-	// visible=true emits raw UTF-8 message and also omits default false "result".
-	var visEnv map[string]any
-	if err := json.Unmarshal([]byte(envelope), &visEnv); err != nil {
-		t.Fatalf("unmarshal envelope: %v", err)
-	}
-	visEnv["visible"] = true
-	visBytes, _ := json.Marshal(visEnv)
-	visResult := postJSON(t, srv.URL+"/wallet/broadcasttransaction", string(visBytes))
+	// visible=true emits raw UTF-8 message, omits default false "result", AND decodes a valid
+	// Base58 TransferContract whose contract survives into ValidateTransaction (§7.2).
+	ownerB58 := crypto.AddressToBase58(common.Address{0x41, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01})
+	toB58 := crypto.AddressToBase58(common.Address{0x41, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02})
+	visEnvelope := fmt.Sprintf(
+		`{"visible":true,"raw_data":{"timestamp":1700000000000,"contract":[{"type":"TransferContract","parameter":{"type_url":"type.googleapis.com/protocol.TransferContract","value":{"owner_address":"%s","to_address":"%s","amount":1000000}}}]}}`,
+		ownerB58, toB58)
+	stub.lastValidatedTx = nil
+	visResult := postJSON(t, srv.URL+"/wallet/broadcasttransaction", visEnvelope)
 	if _, hasResult := visResult["result"]; hasResult {
 		t.Fatalf("visible=true expected omitted 'result' on failure, got %+v", visResult)
 	}
 	if visResult["code"] != "CONTRACT_VALIDATE_ERROR" || visResult["message"] != "owner account not found" {
 		t.Fatalf("visible=true failure = %+v, want UTF-8 message 'owner account not found'", visResult)
+	}
+	if stub.lastValidatedTx == nil || len(stub.lastValidatedTx.Proto().GetRawData().GetContract()) != 1 ||
+		stub.lastValidatedTx.Proto().GetRawData().GetContract()[0].GetType() != corepb.Transaction_Contract_TransferContract {
+		t.Fatalf("visible=true TransferContract did not survive decode into ValidateTransaction: %+v", stub.lastValidatedTx)
 	}
 }
 

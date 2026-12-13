@@ -89,17 +89,26 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 			}
 			r.Body = &requestSizeLimitReadCloser{rc: r.Body, limit: maxReqBytes, tracker: tracker, reqState: reqState}
 		}
+		// Handle HTTP/1.1 "OPTIONS *" inside the middleware (with DisableGeneralOptionsHandler
+		// enabled on http.Server) so chunked OPTIONS * requests still claim and retire their
+		// chunkBoundaryState entry instead of being intercepted by net/http's globalOptionsHandler.
+		if r.Method == http.MethodOptions && r.RequestURI == "*" {
+			w.Header().Set("Content-Length", "0")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		inner.ServeHTTP(w, r)
 	})
 
 	return &Server{
 		httpServer: &http.Server{
-			Addr:              fmt.Sprintf(":%d", port),
-			Handler:           handler,
-			ReadHeaderTimeout: defaultHTTPReadHeaderTimeout,
-			ReadTimeout:       defaultHTTPReadTimeout,
-			WriteTimeout:      defaultHTTPWriteTimeout,
-			IdleTimeout:       defaultHTTPIdleTimeout,
+			Addr:                         fmt.Sprintf(":%d", port),
+			Handler:                      handler,
+			DisableGeneralOptionsHandler: true,
+			ReadHeaderTimeout:            defaultHTTPReadHeaderTimeout,
+			ReadTimeout:                  defaultHTTPReadTimeout,
+			WriteTimeout:                 defaultHTTPWriteTimeout,
+			IdleTimeout:                  defaultHTTPIdleTimeout,
 			ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 				if cc, ok := c.(*chunkBoundaryConn); ok {
 					return context.WithValue(ctx, chunkBoundaryCtxKey{}, cc.state)

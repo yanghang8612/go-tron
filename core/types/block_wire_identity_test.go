@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"reflect"
 	"testing"
@@ -198,6 +199,206 @@ func TestExtractBlockWireIdentityAllCanonicalFieldsAndFallbacks(t *testing.T) {
 			}
 		})
 	}
+
+	// P3-R19-04: Deterministic mid-extraction cancellation on the fallback path for
+	// ExtractBlockWireHeaderWithTimestamp, ExtractBlockWireIdentity, and ExtractBlockWireIdentityWithTimestamp.
+	t.Run("mid-extraction-cancel-after-decode", func(t *testing.T) {
+		for _, fnName := range []string{"HeaderWithTimestamp", "Identity", "IdentityWithTimestamp"} {
+			ctxM, cancelM := context.WithCancel(context.Background())
+			testAfterFallbackDecode = func() { cancelM() }
+			var err error
+			switch fnName {
+			case "HeaderWithTimestamp":
+				_, _, _, err = ExtractBlockWireHeaderWithTimestamp(ctxM, twoTxFallback)
+			case "Identity":
+				_, _, _, err = ExtractBlockWireIdentity(ctxM, twoTxFallback, nil)
+			case "IdentityWithTimestamp":
+				_, _, _, _, err = ExtractBlockWireIdentityWithTimestamp(ctxM, twoTxFallback, nil)
+			}
+			testAfterFallbackDecode = nil
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("P3-R19-04 %s cancel-after-decode err = %v, want context.Canceled", fnName, err)
+			}
+		}
+	})
+	t.Run("mid-extraction-cancel-during-tx-hash-loop", func(t *testing.T) {
+		for _, fnName := range []string{"Identity", "IdentityWithTimestamp"} {
+			ctxM, cancelM := context.WithCancel(context.Background())
+			hashed := 0
+			testOnFallbackTxHash = func(i int) {
+				hashed++
+				if i == 0 {
+					cancelM()
+				}
+			}
+			var err error
+			if fnName == "Identity" {
+				_, _, _, err = ExtractBlockWireIdentity(ctxM, twoTxFallback, nil)
+			} else {
+				_, _, _, _, err = ExtractBlockWireIdentityWithTimestamp(ctxM, twoTxFallback, nil)
+			}
+			testOnFallbackTxHash = nil
+			if !errors.Is(err, context.Canceled) || hashed != 1 {
+				t.Fatalf("P3-R19-04 %s mid-loop cancel = (err=%v, hashed=%d), want (context.Canceled, 1)", fnName, err, hashed)
+			}
+		}
+	})
+}
+
+// P2-R19-07 & §7.4: Independent Corretto-17 / protobuf-java TransactionCapsule golden vectors
+// for unknown-field ordering (top-level & nested Contract), repeated unknown fields, nonminimal
+// varints, duplicate singular fields, packed representations, and malformed trailing bytes.
+func TestBlockWireIdentityJavaGoldenVectors(t *testing.T) {
+	headerWithNum := func(num int64) []byte {
+		raw := protowire.AppendTag(nil, 7, protowire.VarintType)
+		raw = protowire.AppendVarint(raw, uint64(num))
+		hdr := protowire.AppendTag(nil, 1, protowire.BytesType)
+		hdr = protowire.AppendBytes(hdr, raw)
+		out := protowire.AppendTag(nil, 2, protowire.BytesType)
+		return protowire.AppendBytes(out, hdr)
+	}
+	wrapBlockWithTxWire := func(txWireHex string, blockNum int64) []byte {
+		txBytes, err := hex.DecodeString(txWireHex)
+		if err != nil {
+			t.Fatalf("decode tx hex %q: %v", txWireHex, err)
+		}
+		var blk []byte
+		blk = protowire.AppendTag(blk, 1, protowire.BytesType)
+		blk = protowire.AppendBytes(blk, txBytes)
+		blk = append(blk, headerWithNum(blockNum)...)
+		return blk
+	}
+
+	vectors := []struct {
+		name           string
+		txWireHex      string
+		wantRawHex     string
+		wantTxIDHex    string
+		wantFastBypass bool
+	}{
+		{
+			name:           "reordered_unknown_fields_in_raw",
+			txWireHex:      "0a087002f80101f00102", // ts=2, unk31=1, unk30=2 -> Java sorts f30 before f31
+			wantRawHex:     "7002f00102f80101",
+			wantTxIDHex:    "957d1274e792606da4d0b4fae3cae18fadff6dc379e24532d9618c722d608103",
+			wantFastBypass: true,
+		},
+		{
+			name:           "repeated_reordered_unknown_fields_in_raw",
+			txWireHex:      "0a0b7002f80101f00102f80103", // unk31=1, unk30=2, unk31=3 -> f30=2, f31=1, f31=3
+			wantRawHex:     "7002f00102f80101f80103",
+			wantTxIDHex:    "f530c2363e90d9138d21b4cc68be3f14ac33910df04c2a6d730da0322defc1cf",
+			wantFastBypass: true,
+		},
+		{
+			name:           "nonminimal_varint_timestamp",
+			txWireHex:      "0a03708200", // timestamp=2 encoded overlong 0x82 0x00 -> minimal 7002
+			wantRawHex:     "7002",
+			wantTxIDHex:    "a10e1d8b32f98c84d002bfa431e1d995fef4856e0d133936982b59d550ce57f8",
+			wantFastBypass: true,
+		},
+		{
+			name:           "duplicate_singular_timestamp",
+			txWireHex:      "0a0470017002", // timestamp=1 then timestamp=2 -> last wins (7002)
+			wantRawHex:     "7002",
+			wantTxIDHex:    "a10e1d8b32f98c84d002bfa431e1d995fef4856e0d133936982b59d550ce57f8",
+			wantFastBypass: true,
+		},
+		{
+			name:           "nested_contract_reordered_unknown_fields",
+			txWireHex:      "0a0c5a0a0801f80109f001081200", // Contract{type=1, unk31=9, unk30=8, param={}}
+			wantRawHex:     "5a0a08011200f00108f80109",
+			wantTxIDHex:    "8057cec84723476b1e92f0637e760f1fef065061fb5a09a4f581c69c7ced3d52",
+			wantFastBypass: true,
+		},
+	}
+
+	for idx, tc := range vectors {
+		t.Run(tc.name, func(t *testing.T) {
+			txBytes, err := hex.DecodeString(tc.txWireHex)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pbTx corepb.Transaction
+			if err := proto.Unmarshal(txBytes, &pbTx); err != nil {
+				t.Fatalf("proto.Unmarshal(%s): %v", tc.txWireHex, err)
+			}
+			gotRaw, err := CanonicalJavaTransactionRawBytes(pbTx.GetRawData())
+			if err != nil {
+				t.Fatalf("CanonicalJavaTransactionRawBytes: %v", err)
+			}
+			if hex.EncodeToString(gotRaw) != tc.wantRawHex {
+				t.Fatalf("CanonicalJavaTransactionRawBytes = %x, want %s", gotRaw, tc.wantRawHex)
+			}
+			sum := sha256.Sum256(gotRaw)
+			if hex.EncodeToString(sum[:]) != tc.wantTxIDHex {
+				t.Fatalf("sha256(raw) = %x, want %s", sum, tc.wantTxIDHex)
+			}
+
+			blkWire := wrapBlockWithTxWire(tc.txWireHex, int64(500+idx))
+			_, isFast, err := canonicalBlockWire(context.Background(), blkWire)
+			if err != nil {
+				t.Fatalf("canonicalBlockWire: %v", err)
+			}
+			if tc.wantFastBypass && isFast {
+				t.Fatalf("expected non-canonical wire to bypass fast path")
+			}
+
+			num, _, _, txHashes, err := ExtractBlockWireIdentityWithTimestamp(context.Background(), blkWire, nil)
+			if err != nil {
+				t.Fatalf("ExtractBlockWireIdentityWithTimestamp: %v", err)
+			}
+			if num != uint64(500+idx) || len(txHashes) != 1 || hex.EncodeToString(txHashes[0][:]) != tc.wantTxIDHex {
+				t.Fatalf("ExtractBlockWireIdentityWithTimestamp = (num=%d, hashes=%x), want (%d, [%s])", num, txHashes, 500+idx, tc.wantTxIDHex)
+			}
+
+			var iterHashes []common.Hash
+			iterNum, _, err := IterateBlockWireIdentity(context.Background(), blkWire, func(_ int, h common.Hash) error {
+				iterHashes = append(iterHashes, h)
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("IterateBlockWireIdentity: %v", err)
+			}
+			if iterNum != uint64(500+idx) || len(iterHashes) != 1 || hex.EncodeToString(iterHashes[0][:]) != tc.wantTxIDHex {
+				t.Fatalf("IterateBlockWireIdentity = (num=%d, hashes=%x), want (%d, [%s])", iterNum, iterHashes, 500+idx, tc.wantTxIDHex)
+			}
+		})
+	}
+
+	// Packed representation in Block/Transaction falls back cleanly and preserves exact hash.
+	t.Run("packed_unknown_field_representation", func(t *testing.T) {
+		// Field 30 (bytes/packed [1,2,3]) before ts=2: raw = f20103010203 7002 -> Java puts known f14 first, then f30.
+		packedTxWireHex := "0a08f201030102037002"
+		wantRawHex := "7002f20103010203"
+		wantRawBytes, _ := hex.DecodeString(wantRawHex)
+		wantSum := sha256.Sum256(wantRawBytes)
+		blkWire := wrapBlockWithTxWire(packedTxWireHex, 601)
+		_, _, txHashes, err := ExtractBlockWireIdentity(context.Background(), blkWire, nil)
+		if err != nil || len(txHashes) != 1 || txHashes[0] != common.BytesToHash(wantSum[:]) {
+			t.Fatalf("packed representation = (%x, %v), want (%x, nil)", txHashes, err, wantSum)
+		}
+	})
+
+	// Malformed trailing bytes after a valid tx MUST fail with 0 IterateBlockWireIdentity callbacks.
+	t.Run("malformed_trailing_fields_zero_callbacks", func(t *testing.T) {
+		validTx := hashWireBlock(hashWireVarint(14, 2))
+		malformed := append(bytes.Clone(validTx), headerWithNum(700)...)
+		malformed = append(malformed, 0x0a, 0x7f, 0x01) // truncated length-delimited field
+		callbacks := 0
+		if _, _, err := IterateBlockWireIdentity(context.Background(), malformed, func(_ int, _ common.Hash) error {
+			callbacks++
+			return nil
+		}); err == nil {
+			t.Fatal("expected error for malformed trailing bytes, got nil")
+		}
+		if callbacks != 0 {
+			t.Fatalf("malformed trailing bytes invoked %d callbacks, want 0", callbacks)
+		}
+		if _, _, _, err := ExtractBlockWireIdentity(context.Background(), malformed, nil); err == nil {
+			t.Fatal("ExtractBlockWireIdentity expected error for malformed trailing bytes, got nil")
+		}
+	})
 }
 
 func BenchmarkExtractBlockWireIdentity(b *testing.B) {

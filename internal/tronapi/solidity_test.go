@@ -650,6 +650,7 @@ func TestBoundGetBlockByLimitNextRejectsInvalidRangeBeforeBackend(t *testing.T) 
 	}{
 		{name: "empty", body: `{"startNum":5,"endNum":5}`},
 		{name: "reversed", body: `{"startNum":6,"endNum":5}`},
+		{name: "exceeds limit 100", body: `{"startNum":0,"endNum":101}`},
 	}
 	for _, endpoint := range endpoints {
 		for _, r := range ranges {
@@ -666,9 +667,7 @@ func TestBoundGetBlockByLimitNextRejectsInvalidRangeBeforeBackend(t *testing.T) 
 					t.Fatalf("request failed: %v", err)
 				}
 				defer resp.Body.Close()
-				if resp.StatusCode != http.StatusBadRequest {
-					t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
-				}
+				assertHTTPEmptyObject(t, resp)
 				if stub.rangeCalls != 0 {
 					t.Fatalf("GetBlocksByRange called %d times for invalid range, want 0", stub.rangeCalls)
 				}
