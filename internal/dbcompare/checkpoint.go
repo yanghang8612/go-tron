@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-const storeCheckpointVersion = 2
+const storeCheckpointVersion = 3
 
 type storeCheckpointMeta struct {
 	Version                       int              `json:"version"`
@@ -23,6 +23,7 @@ type storeCheckpointMeta struct {
 	GtronCanonicalTargetBlockHash string           `json:"gtron_canonical_target_block_hash,omitempty"`
 	GtronTargetBlockBodySHA256    string           `json:"gtron_target_block_body_sha256,omitempty"`
 	GtronHeadBlockHash            string           `json:"gtron_head_block_hash,omitempty"`
+	GtronHeaderPropertyHash       string           `json:"gtron_header_property_hash,omitempty"`
 	JavaBlockIndexTargetHash      string           `json:"java_block_index_target_hash,omitempty"`
 	JavaTargetBlockBodySHA256     string           `json:"java_target_block_body_sha256,omitempty"`
 	JavaHeaderPropertyHash        string           `json:"java_header_property_hash,omitempty"`

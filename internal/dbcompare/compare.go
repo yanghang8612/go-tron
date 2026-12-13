@@ -780,6 +780,11 @@ func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *r
 			headHash = h
 			meta.GtronHeadBlockHash = h.Hex()
 		}
+		if rawProp, ok, err := rawdb.ReadDynamicPropertyStrict(gtron, "latest_block_header_hash"); err != nil {
+			cacheable = false
+		} else if ok {
+			meta.GtronHeaderPropertyHash = "present:" + hex.EncodeToString(rawProp)
+		}
 	}
 	if chainDB != nil {
 		var stateRootTarget tcommon.Hash
@@ -1107,27 +1112,40 @@ func (c *comparer) compareBlock(gtron ethdb.KeyValueStore, java *JavaStores) err
 	if c.opts.Height > 0 {
 		// Also verify genesis block 0 when present in the Java lite snapshot.
 		var zero [8]byte
-		if has, err := java.BlockIndex.Has(zero[:]); err == nil && has {
+		has, err := java.BlockIndex.Has(zero[:])
+		if err != nil {
+			return fmt.Errorf("check java genesis block-index presence: %w", err)
+		}
+		if has {
 			heights = []uint64{0, c.opts.Height}
 		}
 	}
 	for _, height := range heights {
 		var num [8]byte
 		binary.BigEndian.PutUint64(num[:], height)
-		javaID, err := java.BlockIndex.Get(num[:])
+		javaID, ok, err := readKVStrict(java.BlockIndex, num[:])
 		if err != nil {
+			return fmt.Errorf("read java block-index %d: %w", height, err)
+		}
+		if !ok {
 			r.MissingJava++
 			c.addDiff("block", fmt.Sprint(height), "missing_java", "block-index row missing")
 			continue
 		}
-		javaRaw, err := java.Block.Get(javaID)
+		javaRaw, ok, err := readKVStrict(java.Block, javaID)
 		if err != nil {
+			return fmt.Errorf("read java block %d (%x): %w", height, javaID, err)
+		}
+		if !ok {
 			r.MissingJava++
 			c.addDiff("block", fmt.Sprint(height), "missing_java", "block row missing for block-index id "+hex.EncodeToString(javaID))
 			continue
 		}
-		gblock := rawdb.ReadBlock(chainDB, height)
-		if gblock == nil {
+		gblock, ok, err := rawdb.ReadBlockStrict(chainDB, height)
+		if err != nil {
+			return fmt.Errorf("read gtron canonical block %d: %w", height, err)
+		}
+		if !ok || gblock == nil {
 			r.MissingGtron++
 			c.addDiff("block", fmt.Sprint(height), "missing_gtron", "canonical block row missing")
 			continue
