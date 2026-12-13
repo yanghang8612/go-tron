@@ -812,15 +812,20 @@ func (f *Freezer) verifyPersistentRangeContext(ctx context.Context, from, to uin
 		if effTo > v2Cov {
 			effTo = v2Cov
 		}
-		v2TailCheckNeeded = effTo > effFrom || (v2Tail > 0 && from < v2Tail)
-		if effTo > effFrom {
-			store.pin()
-			pinnedStore = store
+		v2HasActive := v2Cov > v2Tail
+		v2TailCheckNeeded = v2HasActive || v2Tail > 0
+		if v2HasActive {
+			if effTo > effFrom {
+				store.pin()
+				pinnedStore = store
+			}
 			// Snapshot EVERY active segment in [v2Tail, v2Cov) across ALL
-			// configured tables so restart-selectability (preceding manifests
-			// and unselected sibling segment files) is verified completely
-			// while keeping frame decompression strictly bounded to
-			// intersecting frames of requested tables (R25-P1-2, R25-P2-6).
+			// configured tables even when [from, to) lies wholly in a mutable
+			// V1 suffix so restart-selectability (preceding manifests, tail
+			// state, and unselected sibling or V1-suffix active V2 descriptors)
+			// is verified completely while keeping reader pinning and frame
+			// decompression strictly bounded to intersecting frames of
+			// requested tables (R25-P1-2, R25-P2-6, R26-P2-4, R27-P2-3).
 			for _, cfgKind := range sortedExpectedTables {
 				segs := store.segments[cfgKind]
 				_, isRequested := requestedSet[cfgKind]
@@ -865,7 +870,7 @@ func (f *Freezer) verifyPersistentRangeContext(ctx context.Context, from, to uin
 						}
 					}
 					var pinned *v2SegmentReader
-					if isRequested && seg.start < effTo && segEnd > effFrom {
+					if effTo > effFrom && isRequested && seg.start < effTo && segEnd > effFrom {
 						seg.pin()
 						pinned = seg
 						pinnedReaders = append(pinnedReaders, seg)
@@ -906,7 +911,7 @@ func (f *Freezer) verifyPersistentRangeContext(ctx context.Context, from, to uin
 		if hasTail && (tailState.Tail != v2Tail || tailState.Head > v2Cov) {
 			return fmt.Errorf("verify persistent ancient V2: %w tail state [%d,%d) conflicts with live [%d,%d)", ErrUnresolvedV2Publication, tailState.Tail, tailState.Head, v2Tail, v2Cov)
 		}
-		if effTo > effFrom {
+		if v2Cov > v2Tail {
 			snaps := make([]*liveSegSnapshot, 0, len(segMap))
 			for _, snap := range segMap {
 				snaps = append(snaps, snap)
@@ -947,7 +952,7 @@ func (f *Freezer) verifyPersistentRangeContext(ctx context.Context, from, to uin
 				if len(m.Tables) != len(expectedTables) {
 					return fmt.Errorf("verify persistent ancient V2 manifest [%d,%d): table count %d != configured %d", m.Start, end, len(m.Tables), len(expectedTables))
 				}
-				intersectsRange := snap.start < effTo && end > effFrom
+				intersectsRange := effTo > effFrom && snap.start < effTo && end > effFrom
 				lstatByKind := make(map[string]os.FileInfo, len(sortedExpectedTables))
 				for _, cfgKind := range sortedExpectedTables {
 					fileName, ok := m.Tables[cfgKind]
@@ -2824,6 +2829,15 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 			if pendingExp.AuthorizedTail > authorizedStartupFloor {
 				authorizedStartupFloor = pendingExp.AuthorizedTail
 			}
+			// Reject any persisted manifest tail exceeding max(v2Tail, pending.AuthorizedTail)
+			// independently of orphan-run overlap so a lagging tx-index cannot accept
+			// an unauthorized empty manifest and authorize hot tx-* pruning (R27-P1-1).
+			if txIndex != nil && txIndex.Tail() > authorizedStartupFloor {
+				_ = txIndex.Close()
+				_ = v2Store.Close()
+				lock.Unlock()
+				return nil, fmt.Errorf("transaction index tail %d exceeds authorized tail %d", txIndex.Tail(), authorizedStartupFloor)
+			}
 		}
 		if err := checkUnexplainedAdvancedTransactionIndexTail(cleanDir, txIndex, authorizedStartupFloor); err != nil {
 			_ = txIndex.Close()
@@ -3319,17 +3333,49 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 	var current *TransactionIndexStore
 	if err := f.withRecoveryCheckReadLock(false, func() error {
 		current = f.txIndex
+		var reloadedFloor uint64
+		reloadedAuthorized := false
 		if err := validateSelectedTransactionIndexStoreContext(ctx, f.datadir, current); err != nil {
 			var prevTail, prevCov uint64
 			if current != nil {
 				prevTail, prevCov = current.Tail(), current.Coverage()
+			}
+			if durCov := f.v2DurableTxIndexCoverage.Load(); durCov > prevCov {
+				prevCov = durCov
+			}
+			v2Cov := f.V2Coverage()
+			maxAuthorizedTail := f.V2Tail()
+			if prevTail > maxAuthorizedTail {
+				maxAuthorizedTail = prevTail
+			}
+			pendingExp, hasPending, pErr := readTransactionIndexPendingExpiry(f.datadir)
+			if pErr != nil {
+				return pErr
+			}
+			if hasPending {
+				if pendingExp.AuthorizedTail > v2Cov {
+					return fmt.Errorf("transaction index pending expiry tail %d exceeds ancient V2 coverage %d", pendingExp.AuthorizedTail, v2Cov)
+				}
+				if pendingExp.AuthorizedTail > maxAuthorizedTail {
+					maxAuthorizedTail = pendingExp.AuthorizedTail
+				}
 			}
 			var openErr error
 			current, openErr = OpenTransactionIndexStore(f.datadir)
 			if openErr != nil {
 				return openErr
 			}
-			if err := validateReplacementTxIndex("transaction index compact reload", current, prevTail, prevCov, f.V2Coverage()); err != nil {
+			expectedTail := prevTail
+			minCov := prevCov
+			if gotTail := current.Tail(); gotTail > prevTail && gotTail <= maxAuthorizedTail {
+				expectedTail = gotTail
+				if expectedTail > minCov {
+					minCov = expectedTail
+				}
+				reloadedFloor = expectedTail
+				reloadedAuthorized = true
+			}
+			if err := validateReplacementTxIndex("transaction index compact reload", current, expectedTail, minCov, v2Cov); err != nil {
 				_ = current.Close()
 				return err
 			}
@@ -3338,9 +3384,10 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 				return syncErr
 			}
 			f.replaceTransactionIndexStore(current)
+			f.recordDurableTxIndexCoverage(current.Coverage())
 		}
-		prePending := f.txIndexCleanupPending.Load()
-		cleanup, cleanupErr := f.cleanupTxIndexOrphansWithPending(ctx, current, 0, prePending)
+		prePending := f.txIndexCleanupPending.Load() || reloadedAuthorized
+		cleanup, cleanupErr := f.cleanupTxIndexOrphansWithPending(ctx, current, reloadedFloor, prePending)
 		stats.CleanedFiles = cleanup.Files
 		if cleanupErr != nil {
 			f.txIndexCleanupPending.Store(true)

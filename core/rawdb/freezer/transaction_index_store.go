@@ -198,7 +198,13 @@ func cleanupUnreferencedTransactionIndexRunsWithFloor(ctx context.Context, ancie
 			}
 			supersededByActive := hasActiveRuns && start >= selectedTail && end <= selectedCov
 			authorizedExpired := end <= maxExpiredEnd
-			if !supersededByActive && !authorizedExpired {
+			// A canceled compaction can leave a merged unreferenced run that
+			// straddles selectedTail (e.g., [0,16) when active is [8,16) and
+			// expiry is authorized through 8). Every block in [start, selectedTail)
+			// is authorized expired (<= maxExpiredEnd) and every block in
+			// [selectedTail, end) is durably covered by active runs (R27-P2-1).
+			straddlingExpiredAndActive := hasActiveRuns && maxExpiredEnd >= selectedTail && end <= selectedCov
+			if !supersededByActive && !authorizedExpired && !straddlingExpiredAndActive {
 				continue
 			}
 			info, err := entry.Info()

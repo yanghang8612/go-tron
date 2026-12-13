@@ -20497,11 +20497,11 @@ func TestRound27_R26_P2_1_InterruptedAuthorizedTxIndexExpiryReopensAndCleansUp(t
 			t.Fatal(err)
 		}
 		reopened, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
-		if err == nil || !strings.Contains(err.Error(), "exceeds ancient V2 tail") {
+		if err == nil || !strings.Contains(err.Error(), "exceeds authorized tail 16") {
 			if reopened != nil {
 				_ = reopened.Close()
 			}
-			t.Fatalf("writable reopen with tampered tail 32 > pending 16 err=%v, want exceeds ancient V2 tail", err)
+			t.Fatalf("writable reopen with tampered tail 32 > pending 16 err=%v, want exceeds authorized tail 16", err)
 		}
 	})
 }
@@ -20628,4 +20628,363 @@ func TestRound27_R26_P2_4_PrecedingActiveSegmentHeaderCorruptionWithMtimeChangeR
 			t.Fatalf("VerifyPersistentRange(8,16,bodies,tx_infos) with corrupted sibling state_roots[8,16) header err=%v, want header checksum mismatch", err)
 		}
 	})
+}
+
+func TestRound28_R27_P1_1_LaggingTxIndexTailAbovePendingMarkerRejected(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0500 does not block unlink when running as root")
+	}
+	// Exact R27-P1-1 counterexample:
+	//   - V2 [0,32) in two 16-block segments, v2Tail=0
+	//   - tx-index built ONLY for [0,16) (legitimately lagging V2)
+	//   - ExpireTransactionIndexTail(16) interrupted during cleanup -> pending marker 16,
+	//     obsolete [0,16) still on disk, manifest empty at TailBlock=16
+	//   - Close and advance empty manifest to TailBlock=32 (still <= V2Coverage=32)
+	//   - Writable NewFreezer MUST fail closed ("exceeds authorized tail 16") instead of
+	//     accepting tail/coverage 32 and clearing the marker!
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditSeedFreezerV1(t, f, 32)
+	if _, err := f.MigrateV2(V2MigrationOptions{
+		Tables:                  []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks:           16,
+		FrameBlocks:             8,
+		MaxSegments:             1,
+		Online:                  true,
+		TransactionIndexEntries: auditTxEntries,
+	}); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if _, err := f.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 16,
+		FrameBlocks:   8,
+		MaxSegments:   1,
+		Online:        true,
+	}); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if f.V2Coverage() != 32 || f.V2Tail() != 0 || f.TransactionIndexCoverage() != 16 {
+		_ = f.Close()
+		t.Fatalf("precondition: v2=[%d,%d) txCov=%d, want [0,32) / 16", f.V2Tail(), f.V2Coverage(), f.TransactionIndexCoverage())
+	}
+
+	runsDir := filepath.Join(dir, transactionIndexDirectoryName, transactionIndexRunsDirectory)
+	defer os.Chmod(runsDir, 0755)
+	if err := os.Chmod(runsDir, 0500); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if _, err := f.ExpireTransactionIndexTail(16); err == nil {
+		_ = f.Close()
+		t.Fatal("expected cleanup error on read-only runs dir")
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(runsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance empty manifest to 32 while pending marker only authorizes 16.
+	if newTail, _, err := ExpireTransactionIndexTail(dir, 32); err != nil || newTail != 32 {
+		t.Fatalf("ExpireTransactionIndexTail(dir, 32) = (%d, %v), want (32, nil)", newTail, err)
+	}
+	reopened, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+	if err == nil || !strings.Contains(err.Error(), "exceeds authorized tail 16") {
+		if reopened != nil {
+			_ = reopened.Close()
+		}
+		t.Fatalf("writable NewFreezer with lagging tx-index tail 32 > pending 16 err=%v, want exceeds authorized tail 16", err)
+	}
+	// Pending marker and [0,16) run must stay preserved on disk.
+	if _, err := os.Stat(transactionIndexPendingExpiryPath(dir)); err != nil {
+		t.Fatalf("pending marker deleted despite rejected startup: %v", err)
+	}
+	if _, err := os.Stat(TransactionIndexRunPath(dir, 0, 16)); err != nil {
+		t.Fatalf("run [0,16) deleted despite rejected startup: %v", err)
+	}
+}
+
+func TestRound28_R27_P2_1_CanceledCompactionStraddlingRunCleanedOnIndependentExpiryAndReopen(t *testing.T) {
+	// Exact R27-P2-1 counterexample:
+	//   1. Two published runs [0,8) and [8,16) with v2Tail=0.
+	//   2. Canceled compaction installs merged [0,16) run file before manifest publish.
+	//   3. ExpireTransactionIndexTail(8) advances manifest to [8,16), MUST remove BOTH
+	//      [0,8) AND unreferenced straddling [0,16) (every block is either authorized
+	//      expired < 8 or durably covered by active [8,16)), and clear expiry-pending.json.
+	//   4. Close and reopen writable NewFreezer -> SUCCEEDS cleanly!
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditSeedFreezerV1(t, f, 16)
+	if _, err := f.MigrateV2(V2MigrationOptions{
+		Tables:                  []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks:           8,
+		FrameBlocks:             4,
+		Online:                  true,
+		TransactionIndexEntries: auditTxEntries,
+	}); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+
+	// Simulate compaction canceled right after installing merged [0,16) and before
+	// manifest publication by passing a canceling publish wrapper.
+	canceledBeforePublish := errors.New("canceled before manifest publish")
+	if _, merged, err := compactTransactionIndexWithVersionsContext(context.Background(), dir, 0, nil, func(_ func() error) error {
+		return canceledBeforePublish
+	}); !errors.Is(err, canceledBeforePublish) || merged {
+		_ = f.Close()
+		t.Fatalf("simulated canceled compaction = (merged=%v, err=%v), want (false, %v)", merged, err, canceledBeforePublish)
+	}
+	straddlingPath := TransactionIndexRunPath(dir, 0, 16)
+	if _, err := os.Stat(straddlingPath); err != nil {
+		_ = f.Close()
+		t.Fatalf("expected unreferenced merged run %s after canceled publish: %v", straddlingPath, err)
+	}
+
+	// Authorized independent expiry to 8 must remove [0,8) AND straddling [0,16),
+	// leaving only active [8,16) and removing expiry-pending.json.
+	if gotTail, err := f.ExpireTransactionIndexTail(8); err != nil || gotTail != 8 {
+		_ = f.Close()
+		t.Fatalf("ExpireTransactionIndexTail(8) = (%d, %v), want (8, nil)", gotTail, err)
+	}
+	if _, err := os.Stat(TransactionIndexRunPath(dir, 0, 8)); !errors.Is(err, os.ErrNotExist) {
+		_ = f.Close()
+		t.Fatalf("expired run [0,8) survived cleanup: err=%v", err)
+	}
+	if _, err := os.Stat(straddlingPath); !errors.Is(err, os.ErrNotExist) {
+		_ = f.Close()
+		t.Fatalf("straddling merged run [0,16) survived authorized cleanup: err=%v", err)
+	}
+	if _, err := os.Stat(TransactionIndexRunPath(dir, 8, 16)); err != nil {
+		_ = f.Close()
+		t.Fatalf("active run [8,16) missing: %v", err)
+	}
+	if _, err := os.Stat(transactionIndexPendingExpiryPath(dir)); !errors.Is(err, os.ErrNotExist) {
+		_ = f.Close()
+		t.Fatalf("pending expiry marker survived cleanup: err=%v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Writable reopen must succeed cleanly with [8,16) intact!
+	reopened, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+	if err != nil {
+		t.Fatalf("writable reopen after canceled compaction + ExpireTransactionIndexTail(8): %v", err)
+	}
+	defer reopened.Close()
+	if reopened.TransactionIndexTail() != 8 || reopened.TransactionIndexCoverage() != 16 {
+		t.Fatalf("reopened tx-index = [%d,%d), want [8,16)", reopened.TransactionIndexTail(), reopened.TransactionIndexCoverage())
+	}
+	entries, err := auditTxEntries(10, nil)
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("auditTxEntries(10): %v", err)
+	}
+	cands, err := reopened.TransactionIndexCandidates(entries[0].Hash)
+	if err != nil || len(cands) == 0 {
+		t.Fatalf("TransactionIndexCandidates(block 10) = (%v, %v), want match", cands, err)
+	}
+
+	// Unauthorized safety check: with maxExpiredEnd=0 (< selectedTail=8), a
+	// straddling run [0,16) MUST be preserved by cleanupUnreferencedTransactionIndexRunsWithFloor.
+	if err := os.WriteFile(straddlingPath, []byte("placeholder-run"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cleanupUnreferencedTransactionIndexRunsWithFloor(context.Background(), dir, reopened.txIndex, 0, false); err != nil {
+		t.Fatalf("unauthorized-floor cleanup: %v", err)
+	}
+	if _, err := os.Stat(straddlingPath); err != nil {
+		t.Fatalf("straddling run deleted despite maxExpiredEnd=0 < selectedTail=8: %v", err)
+	}
+	_ = os.Remove(straddlingPath)
+}
+
+func TestRound28_R27_P2_2_CompactionRecoversAfterPreInstallSyncFailureWithPendingMarker(t *testing.T) {
+	// Exact R27-P2-2 counterexample:
+	//   1. Four published runs [0,64), v2Tail=0.
+	//   2. ExpireTransactionIndexTail(16) writes expiry-pending.json(16) and updates
+	//      manifest.json to [16,64), then fails syncPublishedTransactionIndexDirs
+	//      BEFORE replaceTransactionIndexStore (live tail remains 0).
+	//   3. Restore sync hook and invoke CompactTransactionIndexTailWithStatsContext:
+	//      MUST accept the authorized replacement tail 16, clean [0,16), remove
+	//      expiry-pending.json, and complete compaction cleanly!
+	//   4. Contrast: without expiry-pending.json (unauthorized tampered tail advance),
+	//      CompactTransactionIndexTailWithStatsContext MUST still reject!
+	t.Run("recoversAuthorizedPendingTail", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		auditSeedFreezerV1(t, f, 64)
+		if _, err := f.MigrateV2(V2MigrationOptions{
+			Tables:                  []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks:           16,
+			FrameBlocks:             8,
+			Online:                  true,
+			TransactionIndexEntries: auditTxEntries,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		runsDir := filepath.Clean(filepath.Join(dir, transactionIndexDirectoryName, transactionIndexRunsDirectory))
+		origSync := v2ReconcileSyncDir
+		injected := errors.New("injected pre-install syncPublishedTransactionIndexDirs failure")
+		v2ReconcileSyncDir = func(p string) error {
+			if filepath.Clean(p) == runsDir {
+				return injected
+			}
+			return origSync(p)
+		}
+		_, expErr := f.ExpireTransactionIndexTail(16)
+		v2ReconcileSyncDir = origSync
+		if !errors.Is(expErr, injected) {
+			t.Fatalf("ExpireTransactionIndexTail(16) err=%v, want %v", expErr, injected)
+		}
+		// Live store was NOT replaced yet (tail still 0), while disk manifest is 16
+		// and expiry-pending.json authorizes 16.
+		if f.TransactionIndexTail() != 0 {
+			t.Fatalf("precondition: live TransactionIndexTail = %d, want 0", f.TransactionIndexTail())
+		}
+		if _, err := os.Stat(transactionIndexPendingExpiryPath(dir)); err != nil {
+			t.Fatalf("precondition: missing pending expiry marker: %v", err)
+		}
+
+		stats, err := f.CompactTransactionIndexTailWithStatsContext(context.Background())
+		if err != nil {
+			t.Fatalf("CompactTransactionIndexTailWithStatsContext after pre-install sync fail: %v", err)
+		}
+		if f.TransactionIndexTail() != 16 || f.TransactionIndexCoverage() != 64 {
+			t.Fatalf("post-compaction tx-index = [%d,%d), want [16,64)", f.TransactionIndexTail(), f.TransactionIndexCoverage())
+		}
+		if stats.CleanedFiles == 0 {
+			t.Fatalf("expected obsolete [0,16) run cleaned during compaction reload, stats=%+v", stats)
+		}
+		if _, err := os.Stat(TransactionIndexRunPath(dir, 0, 16)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("obsolete run [0,16) survived compaction recovery: err=%v", err)
+		}
+		if _, err := os.Stat(transactionIndexPendingExpiryPath(dir)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("pending expiry marker survived compaction recovery: err=%v", err)
+		}
+		if f.txIndexCleanupPending.Load() {
+			t.Fatal("expected txIndexCleanupPending=false after recovery compaction")
+		}
+	})
+
+	t.Run("rejectsUnauthorizedAdvancedManifestWithoutPendingMarker", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		auditSeedFreezerV1(t, f, 64)
+		if _, err := f.MigrateV2(V2MigrationOptions{
+			Tables:                  []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks:           16,
+			FrameBlocks:             8,
+			Online:                  true,
+			TransactionIndexEntries: auditTxEntries,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Tamper manifest on disk to TailBlock=16 WITHOUT pending marker while live tail is 0.
+		if _, _, err := ExpireTransactionIndexTail(dir, 16); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.CompactTransactionIndexTailWithStatsContext(context.Background()); err == nil || !strings.Contains(err.Error(), "expected tail 0") {
+			t.Fatalf("compaction over unauthorized advanced tail err=%v, want expected tail 0", err)
+		}
+		if f.TransactionIndexTail() != 0 {
+			t.Fatalf("live tail mutated on rejected reload: got %d, want 0", f.TransactionIndexTail())
+		}
+	})
+}
+
+func TestRound28_R27_P2_3_MixedV2PrefixHeaderCorruptionRejectedDuringV1SuffixVerify(t *testing.T) {
+	// Unit counterpart for R27-P2-3: mixed V2 [0,8) + V1 [8,16).
+	//   - Healthy VerifyPersistentRange(8, 16, "bodies", "tx_infos") passes with
+	//     0 V2 frames decoded and 0 V2 header/table bytes read.
+	//   - Corrupting preceding V2 bodies[0,8) header checksum + mtime bump MUST fail
+	//     VerifyPersistentRange(8, 16, "bodies", "tx_infos") with "header checksum mismatch"!
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 1024*1024, auditTableConfigs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	auditSeedFreezerV1(t, f, 16)
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 8,
+		FrameBlocks:   4,
+		MaxSegments:   1,
+		Online:        true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if f.V2Coverage() != 8 {
+		t.Fatalf("V2Coverage = %d, want 8", f.V2Coverage())
+	}
+
+	beforeFrames := v2PersistentVerifyFrameCount.Load()
+	beforeStruct := v2PersistentVerifyHeaderTableBytes.Load()
+	if err := f.VerifyPersistentRange(8, 16, "bodies", "tx_infos"); err != nil {
+		t.Fatalf("healthy mixed V1-suffix VerifyPersistentRange(8,16): %v", err)
+	}
+	if delta := v2PersistentVerifyFrameCount.Load() - beforeFrames; delta != 0 {
+		t.Fatalf("V2 frames decoded for V1-only range [8,16) = %d, want 0", delta)
+	}
+	if delta := v2PersistentVerifyHeaderTableBytes.Load() - beforeStruct; delta != 0 {
+		t.Fatalf("V2 header/table bytes read for unmodified prefix = %d, want 0", delta)
+	}
+
+	segPath := filepath.Join(dir, "v2", "bodies", v2SegmentName(0, 8))
+	stBefore, err := os.Stat(segPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fh, err := os.OpenFile(segPath, os.O_RDWR, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b [1]byte
+	if _, err := fh.ReadAt(b[:], 56); err != nil {
+		_ = fh.Close()
+		t.Fatal(err)
+	}
+	b[0] ^= 0xff
+	if _, err := fh.WriteAt(b[:], 56); err != nil {
+		_ = fh.Close()
+		t.Fatal(err)
+	}
+	if err := fh.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bumped := stBefore.ModTime().Add(2 * time.Second)
+	if err := os.Chtimes(segPath, bumped, bumped); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeFrames = v2PersistentVerifyFrameCount.Load()
+	if err := f.VerifyPersistentRange(8, 16, "bodies", "tx_infos"); err == nil || !strings.Contains(err.Error(), "header checksum mismatch") {
+		t.Fatalf("VerifyPersistentRange(8,16) with corrupt V2 bodies[0,8) header err=%v, want header checksum mismatch", err)
+	}
+	if delta := v2PersistentVerifyFrameCount.Load() - beforeFrames; delta != 0 {
+		t.Fatalf("expected 0 V2 payload frames decoded on V1-only range, got %d", delta)
+	}
 }
