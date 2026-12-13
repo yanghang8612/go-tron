@@ -606,20 +606,21 @@ func (s *StateDB) validateTransactionWriteSetApply(writes TransactionWriteSet, d
 		if err := s.Error(); err != nil {
 			return nil, fmt.Errorf("apply transaction writes: inspect account %s: %w", key.Address.Hex(), err)
 		}
-		// R10-P2-08 / R11-P2-05 / R15-P1-02 / R15-P1-04: Reject fresh gen-0
-		// write-set creation whenever ANY durable, accepted, current effective,
-		// synthetic, or versioned generation counter or durable account envelope
-		// exists (honoring chronological supersessions over copiedPublished).
+		// R10-P2-08 / R11-P2-05 / R15-P1-02 / R15-P1-04 / R17-P1-01 / R17-P1-02:
+		// Reject fresh gen-0 write-set creation whenever ANY durable, settled
+		// (overlay/flushed/copied), current effective, synthetic, or versioned
+		// generation counter or durable account envelope exists (excluding
+		// rollback-invalidated local layers).
 		if fg, ok := s.effectiveCurrentKVGeneration(key.Address); ok && fg.curExists {
 			return nil, fmt.Errorf("apply transaction writes: account %s has existing flushed kv generation %d; fresh creation requires serial fallback", key.Address.Hex(), fg.curGen)
 		}
-		if fg, ok := s.acceptedKVGeneration(key.Address); ok && fg.curExists {
+		if fg, ok := s.settledKVGeneration(key.Address); ok && fg.curExists {
 			return nil, fmt.Errorf("apply transaction writes: account %s has accepted kv generation %d; fresh creation requires serial fallback", key.Address.Hex(), fg.curGen)
 		}
 		if st, ok := s.effectiveCurrentSyntheticOwner(key.Address); ok {
 			return nil, fmt.Errorf("apply transaction writes: account %s has existing synthetic owner at generation %d; fresh creation requires serial fallback", key.Address.Hex(), st.gen)
 		}
-		if st, ok := s.acceptedSyntheticOwner(key.Address); ok {
+		if st, ok := s.settledSyntheticOwner(key.Address); ok {
 			return nil, fmt.Errorf("apply transaction writes: account %s has accepted synthetic owner at generation %d; fresh creation requires serial fallback", key.Address.Hex(), st.gen)
 		}
 		if durableGen, durableExists, err := s.readDurableStateKVGeneration(key.Address); err != nil {

@@ -23432,11 +23432,27 @@ func TestRound16_R15P103_DiscardedSyntheticPreviewDoesNotContaminateResetOrDelet
 			if ch.Owner != addr {
 				continue
 			}
-			if ch.FlatDomain == rawdb.StateFlatDomainAccountLatest && !ch.PrevExists && ch.NextExists {
+			switch ch.FlatDomain {
+			case rawdb.StateFlatDomainAccountLatest:
+				if sawDelPrevSynth {
+					t.Fatalf("discarded preview emitted duplicate AccountLatest row: %+v", ch)
+				}
+				if ch.PrevExists || !ch.NextExists {
+					t.Fatalf("discarded preview AccountLatest=(%v->%v), want absent->synth", ch.PrevExists, ch.NextExists)
+				}
+				fields, decErr := splitStateAccountV3(ch.Next)
+				if decErr != nil || fields.accountKVGeneration != 1 {
+					t.Fatalf("discarded preview AccountLatest gen=%d err=%v, want 1", fields.accountKVGeneration, decErr)
+				}
 				sawDelPrevSynth = true
-			}
-			if ch.FlatDomain == rawdb.StateFlatDomainKVGeneration && ch.PrevExists && len(ch.Prev) == 8 && binary.BigEndian.Uint64(ch.Prev) == 0 &&
-				ch.NextExists && len(ch.Next) == 8 && binary.BigEndian.Uint64(ch.Next) == 1 {
+			case rawdb.StateFlatDomainKVGeneration:
+				if sawDelPrevGen01 {
+					t.Fatalf("discarded preview emitted duplicate KVGeneration row: %+v", ch)
+				}
+				if !ch.PrevExists || len(ch.Prev) != 8 || binary.BigEndian.Uint64(ch.Prev) != 0 ||
+					!ch.NextExists || len(ch.Next) != 8 || binary.BigEndian.Uint64(ch.Next) != 1 {
+					t.Fatalf("discarded preview KVGeneration=(%x,%v)->(%x,%v), want 0->1", ch.Prev, ch.PrevExists, ch.Next, ch.NextExists)
+				}
 				sawDelPrevGen01 = true
 			}
 		}
@@ -24829,9 +24845,12 @@ func TestRound16_R15P302_CopiedPublishedStateOperationsAreLinearAndConstantTime(
 		if err != nil {
 			t.Fatal(err)
 		}
-		snapWork = s2.copiedPublishedSnapshotWork
+		if s2.copiedPublishedSnapshotWork != 0 {
+			t.Fatalf("Copy() must not mutate source copiedPublishedSnapshotWork, got %d", s2.copiedPublishedSnapshotWork)
+		}
+		snapWork = cp.copiedPublishedSnapshotWork
 		if snapWork == 0 {
-			t.Fatal("expected positive copiedPublishedSnapshotWork")
+			t.Fatal("expected positive cp.copiedPublishedSnapshotWork")
 		}
 		if cp.copiedPublished == nil || cp.copiedPublished.syntheticCount != n || len(cp.copiedPublished.physicalKV) != n || len(cp.copiedPublished.kvByAddrGen) != n {
 			t.Fatalf("unexpected copiedPublished counts: %+v", cp.copiedPublished)
@@ -24990,6 +25009,101 @@ func TestRound16_R15P302_CopiedPublishedStateOperationsAreLinearAndConstantTime(
 			t.Fatalf("hasCopiedSyntheticOwners scaled super-linearly: checks(40)=%d checks(160)=%d", checks40, checks160)
 		}
 	})
+
+	// R17-P3-03 / R17-P3-04(C): Clearing all N (or N-1 leaving 1 live) inherited
+	// copied storage slots followed by N metadata flushes MUST NOT rescan
+	// tombstoned inherited slots quadratically (O(N^2)).
+	runCopiedSlotTombstoneWorkload := func(t *testing.T, n int, leaveOneLive bool) uint64 {
+		t.Helper()
+		addr := testAddr(0xd4)
+		b1Hash := tcommon.Hash{31: 1}
+		b2Hash := tcommon.Hash{31: 2}
+		disk := ethrawdb.NewMemoryDatabase()
+		db := NewDatabase(disk)
+		t.Cleanup(func() { _ = db.Close() })
+
+		metaV1 := &contractpb.SmartContract{ContractAddress: addr.Bytes(), TrxHash: bytes.Repeat([]byte{0x44}, 32), Version: 1}
+		s1, _ := New(tcommon.Hash{}, db)
+		s1.CreateAccount(addr, corepb.AccountType_Contract)
+		s1.SetContract(addr, metaV1)
+		addrHash, _, _ := s1.resolveStorageLayout(addr)
+		r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Flush N logical slots on source and copy.
+		s2, _ := New(r1, db)
+		s2.BeginDomainChangeJournalCapture(disk, 2, b2Hash, 2, uint64(n+10))
+		m0 := s2.DomainChangeJournalMark()
+		slots := make([]tcommon.Hash, n)
+		for i := 0; i < n; i++ {
+			slots[i] = tcommon.Hash{30: byte(i >> 8), 31: byte(i + 1)}
+			s2.SetState(addr, slots[i], tcommon.Hash{31: 0xaa})
+		}
+		if err := s2.FlushDomainChangesSince(m0, 2); err != nil {
+			t.Fatal(err)
+		}
+		cp, err := s2.Copy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cp.copiedPublished == nil || len(cp.copiedPublished.storageSlots) != n {
+			t.Fatalf("expected %d copied storage slots, got %+v", n, cp.copiedPublished)
+		}
+
+		cp.BeginDomainChangeJournalCapture(disk, 2, b2Hash, 2, uint64(n+10))
+		cp.changeSet.seq = s2.changeSet.seq
+		mClear := cp.DomainChangeJournalMark()
+		clearCount := n
+		if leaveOneLive {
+			clearCount = n - 1
+		}
+		for i := 0; i < clearCount; i++ {
+			optK := appendOptimizedStorageRowKeyWithAddrHash(nil, addrHash, slots[i])
+			val := tcommon.Hash{31: 0xbb}
+			if err := cp.SetAccountKV(addr, kvdomains.ContractStorage, optK, val[:]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := cp.FlushDomainChangesSince(mClear, 3); err != nil {
+			t.Fatal(err)
+		}
+		// Immutable copiedPublished must still retain all N original slots for rollback!
+		if len(cp.copiedPublished.storageSlots) != n {
+			t.Fatalf("copiedPublished.storageSlots mutated during clear: len=%d, want %d", len(cp.copiedPublished.storageSlots), n)
+		}
+
+		// Now perform N metadata flushes on the SAME generation and count EVERY
+		// secondary-index visit (pre-filter).
+		cp.changeSet.flushedSlotSecondaryVisits = 0
+		for i := 0; i < n; i++ {
+			mMeta := cp.DomainChangeJournalMark()
+			cp.SetContract(addr, &contractpb.SmartContract{
+				ContractAddress:            addr.Bytes(),
+				TrxHash:                    bytes.Repeat([]byte{0x44}, 32),
+				Version:                    1,
+				ConsumeUserResourcePercent: int64(10 + (i % 80)),
+			})
+			if err := cp.FlushDomainChangesSince(mMeta, uint64(4+i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return cp.changeSet.flushedSlotSecondaryVisits
+	}
+
+	t.Run("R17P303_cleared_copied_storage_slots_do_not_rescan_quadratically", func(t *testing.T) {
+		full40 := runCopiedSlotTombstoneWorkload(t, 40, false)
+		full160 := runCopiedSlotTombstoneWorkload(t, 160, false)
+		if full40 != 0 || full160 != 0 {
+			t.Fatalf("fully cleared copied slots rescanned on metadata flushes: visits(40)=%d visits(160)=%d, want 0", full40, full160)
+		}
+		part40 := runCopiedSlotTombstoneWorkload(t, 40, true)
+		part160 := runCopiedSlotTombstoneWorkload(t, 160, true)
+		if part40 != 40 || part160 != 160 {
+			t.Fatalf("partially cleared (1 live) copied slots scaled super-linearly: visits(40)=%d visits(160)=%d, want exact 40 and 160", part40, part160)
+		}
+	})
 }
 
 // Round-16 R15-P3-03: Manually accepting an earlier preview via
@@ -25060,11 +25174,15 @@ func TestRound16_R15P303_ManualAcceptanceOfEarlierPreviewRetiresRestoredDirtySyn
 		// (promotes Step 3 retiring r1, then temp-rewinds Step 3 exposing r1 via previewDirtySynth).
 		s2.AddBalance(addrB, 7)
 		s2.changeSet.overlayTempRewindEntries = 0
+		s2.changeSet.overlayTempRewindRetiredDirty = 0
 		if _, err := s2.collectDomainChangesSince(mTx2, 4); err != nil {
 			t.Fatal(err)
 		}
-		if s2.changeSet.overlayTempRewindEntries == 0 {
-			t.Fatal("expected overlayTempRewindEntries to count retiredDirtySynth traversal")
+		if s2.changeSet.overlayTempRewindRetiredDirty != 1 {
+			t.Fatalf("expected overlayTempRewindRetiredDirty == 1 for retiredDirtySynth traversal, got %d", s2.changeSet.overlayTempRewindRetiredDirty)
+		}
+		if s2.changeSet.overlayTempRewindEntries < 2 {
+			t.Fatalf("expected overlayTempRewindEntries >= 2 (retiredDirtySynth + liveOwnerUndo), got %d", s2.changeSet.overlayTempRewindEntries)
 		}
 		foundR1 := false
 		for _, e := range s2.changeSet.pendingProcessedDirtySynth {
@@ -25635,8 +25753,38 @@ func TestRound17_R16P104_MixedIndependentPublishAndRealFlushAcceptedOccupancy(t 
 		s2.SetTransactionVersionedValueReader(liveGen0, 3)
 		s2.SetTransactionVersionedValueReader(testTransactionVersionedReader{}, 4)
 		s2.SetTransactionVersionedValueReader(nil, 0)
-		if _, err := s2.collectDomainChangesSince(mTx3, 4); err != nil {
+		chDisPrev, err := s2.collectDomainChangesSince(mTx3, 4)
+		if err != nil {
 			t.Fatal(err)
+		}
+		sawPrevAccDis, sawPrevQDis := false, false
+		for _, ch := range chDisPrev {
+			if ch.Owner != addr {
+				continue
+			}
+			switch ch.FlatDomain {
+			case rawdb.StateFlatDomainAccountLatest:
+				if sawPrevAccDis {
+					t.Fatalf("disappearance preview emitted duplicate AccountLatest: %+v", ch)
+				}
+				if !ch.PrevExists || !bytes.Equal(ch.Prev, tx1SynthEnv) || ch.NextExists {
+					t.Fatalf("disappearance preview AccountLatest=(%v eqE=%v)->%v, want E->absent", ch.PrevExists, bytes.Equal(ch.Prev, tx1SynthEnv), ch.NextExists)
+				}
+				sawPrevAccDis = true
+			case rawdb.StateFlatDomainKVLatest:
+				if ch.Generation == 0 && ch.Domain == kvdomains.AccountResourceAux && bytes.Equal(ch.Key, []byte("Q")) {
+					if sawPrevQDis {
+						t.Fatalf("disappearance preview emitted duplicate Q@0 inverse: %+v", ch)
+					}
+					if !ch.PrevExists || string(ch.Prev) != "W" || ch.NextExists {
+						t.Fatalf("disappearance preview Q@0=(%q,%v)->(%q,%v), want W->absent", ch.Prev, ch.PrevExists, ch.Next, ch.NextExists)
+					}
+					sawPrevQDis = true
+				}
+			}
+		}
+		if !sawPrevAccDis || !sawPrevQDis {
+			t.Fatalf("disappearance preview missing required rows before replacement: acc=%v q=%v changes=%+v", sawPrevAccDis, sawPrevQDis, chDisPrev)
 		}
 
 		// Unbound CreateAccount + AddBalance (no Q rewrite), flush from mTx3.
@@ -25844,6 +25992,35 @@ func TestRound17_R16P201_BoundReplacementAfterDisappearancePreviewPreservesAccou
 		if err != nil {
 			t.Fatal(err)
 		}
+		sawDisAcc, sawDisQ := false, false
+		for _, ch := range chDisappear {
+			if ch.Owner != addr {
+				continue
+			}
+			switch ch.FlatDomain {
+			case rawdb.StateFlatDomainAccountLatest:
+				if sawDisAcc {
+					t.Fatalf("disappearance preview emitted duplicate AccountLatest: %+v", ch)
+				}
+				if !ch.PrevExists || !bytes.Equal(ch.Prev, tx1SynthEnv) || ch.NextExists {
+					t.Fatalf("disappearance preview AccountLatest=(%v eqE=%v)->%v, want E->absent", ch.PrevExists, bytes.Equal(ch.Prev, tx1SynthEnv), ch.NextExists)
+				}
+				sawDisAcc = true
+			case rawdb.StateFlatDomainKVLatest:
+				if ch.Generation == 0 && ch.Domain == kvdomains.AccountResourceAux && bytes.Equal(ch.Key, []byte("Q")) {
+					if sawDisQ {
+						t.Fatalf("disappearance preview emitted duplicate Q@0 inverse: %+v", ch)
+					}
+					if !ch.PrevExists || string(ch.Prev) != "W" || ch.NextExists {
+						t.Fatalf("disappearance preview Q@0=(%q,%v)->(%q,%v), want W->absent", ch.Prev, ch.PrevExists, ch.Next, ch.NextExists)
+					}
+					sawDisQ = true
+				}
+			}
+		}
+		if !sawDisAcc || !sawDisQ {
+			t.Fatalf("disappearance preview missing required rows: acc=%v q=%v changes=%+v", sawDisAcc, sawDisQ, chDisappear)
+		}
 
 		// Bound replacement under empty reader!
 		mTx3 := s2.DomainChangeJournalMark()
@@ -25870,9 +26047,21 @@ func TestRound17_R16P201_BoundReplacementAfterDisappearancePreviewPreservesAccou
 				}
 				switch ch.FlatDomain {
 				case rawdb.StateFlatDomainAccountLatest:
-					sawAcc = !ch.PrevExists && ch.NextExists
+					if sawAcc {
+						t.Fatalf("promoted disappearance bound replacement emitted duplicate AccountLatest: %+v", ch)
+					}
+					if ch.PrevExists || !ch.NextExists {
+						t.Fatalf("promoted disappearance AccountLatest=(%v->%v), want absent->created", ch.PrevExists, ch.NextExists)
+					}
+					sawAcc = true
 				case rawdb.StateFlatDomainKVGeneration:
-					sawGen = !ch.PrevExists && ch.NextExists && len(ch.Next) == 8 && binary.BigEndian.Uint64(ch.Next) == 1
+					if sawGen {
+						t.Fatalf("promoted disappearance bound replacement emitted duplicate KVGeneration: %+v", ch)
+					}
+					if ch.PrevExists || !ch.NextExists || len(ch.Next) != 8 || binary.BigEndian.Uint64(ch.Next) != 1 {
+						t.Fatalf("promoted disappearance KVGeneration=(%x,%v)->(%x,%v), want absent->1", ch.Prev, ch.PrevExists, ch.Next, ch.NextExists)
+					}
+					sawGen = true
 				case rawdb.StateFlatDomainKVLatest:
 					t.Fatalf("promoted disappearance control emitted duplicate KVLatest: %+v", ch)
 				}
@@ -26155,10 +26344,34 @@ func TestRound17_R16P203_ReconstructedStageRejectsOrdinalSkippingSurvivingPrefix
 	if len(spy.changes) != 3 {
 		t.Fatalf("reconstructed FlushFinal emitted %d rows, want 3 (A, C, D): %+v", len(spy.changes), spy.changes)
 	}
+	wantBal := map[tcommon.Address]int64{addrA: 110, addrC: 130, addrD: 140}
+	wantTxNum := map[tcommon.Address]uint64{addrA: 2, addrC: 2, addrD: 3}
 	saw := map[tcommon.Address]bool{}
 	for idx, ch := range spy.changes {
 		if ch.Seq != uint64(idx+1) {
 			t.Fatalf("row %d seq=%d, want contiguous %d", idx, ch.Seq, idx+1)
+		}
+		if ch.FlatDomain != rawdb.StateFlatDomainAccountLatest || !ch.PrevExists || !ch.NextExists {
+			t.Fatalf("row %d unexpected change kind/flags: %+v", idx, ch)
+		}
+		if wantTx, ok := wantTxNum[ch.Owner]; !ok || ch.TxNum != wantTx {
+			t.Fatalf("row %d owner=%x txNum=%d, want %d", idx, ch.Owner, ch.TxNum, wantTx)
+		}
+		prevFields, err := splitStateAccountV3(ch.Prev)
+		if err != nil {
+			t.Fatalf("decode prev account %x: %v", ch.Owner, err)
+		}
+		prevAcc, err := types.UnmarshalAccountStorageCoreV4(prevFields.accountProto, ch.Owner)
+		if err != nil || prevAcc.Balance() != 100 {
+			t.Fatalf("prev balance for %x = %d err=%v, want 100", ch.Owner, prevAcc.Balance(), err)
+		}
+		nextFields, err := splitStateAccountV3(ch.Next)
+		if err != nil {
+			t.Fatalf("decode next account %x: %v", ch.Owner, err)
+		}
+		nextAcc, err := types.UnmarshalAccountStorageCoreV4(nextFields.accountProto, ch.Owner)
+		if err != nil || nextAcc.Balance() != wantBal[ch.Owner] {
+			t.Fatalf("next balance for %x = %d err=%v, want %d", ch.Owner, nextAcc.Balance(), err, wantBal[ch.Owner])
 		}
 		saw[ch.Owner] = true
 	}
@@ -26286,17 +26499,35 @@ func TestRound17_R16P301_EqualGenerationTerminalDeleteSuppressesOrphanPreimage(t
 						t.Fatalf("MuHash=%s err=%v want=%s", rebuilt.Hex(), err, r2.Hex())
 					}
 
+					kvRaw, okKV, err := rawdb.ReadStateKVLatest(disk, addr, tc.wantGen, kvdomains.ContractStorage, optK)
+					if err != nil {
+						t.Fatal(err)
+					}
 					preSlot, okPre, err := rawdb.ReadStateStoragePreimage(disk, addr, tc.wantGen, optK)
 					if err != nil {
 						t.Fatal(err)
 					}
 					if revertDelete {
+						if !okKV || !bytes.Equal(kvRaw, valV[:]) {
+							t.Fatalf("reverted equal-gen delete physical storage@%d=(%x,%v), want %x", tc.wantGen, kvRaw, okKV, valV)
+						}
 						if !okPre || preSlot != slotK {
 							t.Fatalf("reverted equal-gen delete lost preimage@%d: (%s,%v), want %s", tc.wantGen, preSlot.Hex(), okPre, slotK.Hex())
 						}
 					} else {
+						if okKV {
+							t.Fatalf("surviving equal-gen delete left physical storage@%d=%x", tc.wantGen, kvRaw)
+						}
 						if okPre {
 							t.Fatalf("surviving equal-gen delete persisted orphan preimage@%d: %s", tc.wantGen, preSlot.Hex())
+						}
+					}
+					for _, g := range []uint64{0, 1, 2, 3} {
+						if revertDelete && g == tc.wantGen {
+							continue
+						}
+						if extraPre, okExtra, err := rawdb.ReadStateStoragePreimage(disk, addr, g, optK); err != nil || okExtra {
+							t.Fatalf("unexpected extra StoragePreimage@%d: (%s,%v,%v)", g, extraPre.Hex(), okExtra, err)
 						}
 					}
 				})
@@ -26456,4 +26687,1368 @@ func TestRound17_R16P302_RollbackOnlyPreimageBoundToDeletionIdentity(t *testing.
 			t.Fatalf("post-delete snapshot revert cleared rollback-only suppression for K@1: (%s,%v,%v)", pre.Hex(), okPre, err)
 		}
 	})
+}
+
+// Round-18 R17-P1-01 (High-Priority #1): After accepted Create+Delete ->
+// FlushOrdinal -> RevertToSnapshot, invalidated local flushed* generations
+// MUST NOT contaminate unbound CreateAccount, bound CreateAccount, or fresh
+// gen-0 ApplyTransactionWriteSet performed BEFORE explicit reconstruction.
+func TestRound18_R17P101_InvalidatedAcceptedGenerationDoesNotContaminatePreReconstructionReplacement(t *testing.T) {
+	setupRolledBackCreateDelete := func(t *testing.T, addr, other tcommon.Address) (ethdb.Database, *StateDB, tcommon.Hash) {
+		t.Helper()
+		b1Hash := tcommon.Hash{31: 1}
+		b2Hash := tcommon.Hash{31: 2}
+		disk := ethrawdb.NewMemoryDatabase()
+		db := NewDatabase(disk)
+		t.Cleanup(func() { _ = db.Close() })
+
+		s1, _ := New(tcommon.Hash{}, db)
+		s1.BeginDomainChangeJournalCapture(disk, 1, b1Hash, 1, 1)
+		m1 := s1.DomainChangeJournalMark()
+		s1.CreateAccount(other, corepb.AccountType_Normal)
+		if err := s1.FlushDomainChangesSince(m1, 1); err != nil {
+			t.Fatal(err)
+		}
+		r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		s2, _ := New(r1, db)
+		stage1, err := s2.BeginDomainChangeStage(disk, &rawdb.StateTxRange{
+			BlockNum: 2, BlockHash: b2Hash, BeginTxNum: 2, EndTxNum: 4,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap0 := s2.Snapshot()
+		s2.CreateAccount(addr, corepb.AccountType_Contract)
+		s2.DeleteAccount(addr)
+		if err := stage1.FlushOrdinal(0, 0); err != nil {
+			t.Fatal(err)
+		}
+		// Revert across accepted ordinal: addr is absent again and capture is invalidated.
+		s2.RevertToSnapshot(snap0)
+		if !s2.domainCaptureRevertedPastAccepted {
+			t.Fatal("expected rollback invalidation latch after reverting across accepted Create+Delete")
+		}
+		return disk, s2, r1
+	}
+
+	t.Run("A_unbound_CreateAccount_before_reconstruction_uses_gen0", func(t *testing.T) {
+		addr := testAddr(0xd5)
+		other := testAddr(0xd6)
+		b1Hash := tcommon.Hash{31: 1}
+		b2Hash := tcommon.Hash{31: 2}
+		disk, s2, r1 := setupRolledBackCreateDelete(t, addr, other)
+
+		// Replace BEFORE reconstructing capture!
+		s2.CreateAccount(addr, corepb.AccountType_Contract)
+		if err := s2.SetAccountKV(addr, kvdomains.AccountResourceAux, []byte("R"), []byte("V")); err != nil {
+			t.Fatal(err)
+		}
+		if obj := s2.stateObjects[addr]; obj == nil || obj.accountKVGeneration != 0 {
+			t.Fatalf("pre-reconstruction unbound CreateAccount got obj=%+v, want gen 0", obj)
+		}
+
+		stage2, err := s2.BeginDomainChangeStageFromMark(disk, &rawdb.StateTxRange{
+			BlockNum: 2, BlockHash: b2Hash, BeginTxNum: 2, EndTxNum: 4,
+		}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spy := &spyDomainChangePublisher{}
+		stage2.publisher = spy
+		if err := stage2.FlushFinal(); err != nil {
+			t.Fatal(err)
+		}
+		for _, ch := range spy.changes {
+			if ch.Owner == addr && ch.FlatDomain == rawdb.StateFlatDomainKVGeneration {
+				t.Fatalf("unexpected spurious KVGeneration row for fresh gen-0 account: %+v", ch)
+			}
+		}
+		if err := defaultStateDomainChangeRunner(disk).PublishStateDomainChanges(spy.changes); err != nil {
+			t.Fatal(err)
+		}
+		r2, _, err := s2.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 4})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if val, ok, err := rawdb.ReadStateKVLatest(disk, addr, 0, kvdomains.AccountResourceAux, []byte("R")); err != nil || !ok || string(val) != "V" {
+			t.Fatalf("R@0=(%q,%v,%v), want (V,true)", val, ok, err)
+		}
+		if val1, ok1, err := rawdb.ReadStateKVLatest(disk, addr, 1, kvdomains.AccountResourceAux, []byte("R")); err != nil || ok1 {
+			t.Fatalf("spurious R@1 persisted: (%q,%v,%v)", val1, ok1, err)
+		}
+		if genRow, okG, err := rawdb.ReadStateKVGeneration(disk, addr); err != nil || okG {
+			t.Fatalf("spurious KVGeneration row persisted: (%d,%v,%v)", genRow, okG, err)
+		}
+		if rebuilt, err := statedomains.RebuildMuHashCommitment(disk); err != nil || rebuilt != r2 {
+			t.Fatalf("MuHash=%s err=%v want=%s", rebuilt.Hex(), err, r2.Hex())
+		}
+		uParent, err := statedomains.UnwindMuHashCommitment(
+			disk,
+			statedomains.CommitmentIdentity{BlockNum: 2, BlockHash: b2Hash, ParentHash: b1Hash, TxNum: 4},
+			statedomains.CommitmentIdentity{BlockNum: 1, BlockHash: b1Hash, TxNum: 1},
+			r1,
+		)
+		if err != nil || uParent != r1 {
+			t.Fatalf("unwind=%s err=%v want=%s", uParent.Hex(), err, r1.Hex())
+		}
+	})
+
+	t.Run("B_bound_CreateAccount_before_reconstruction_stays_gen0_on_detach", func(t *testing.T) {
+		addr := testAddr(0xd7)
+		other := testAddr(0xd8)
+		disk, s2, _ := setupRolledBackCreateDelete(t, addr, other)
+
+		s2.SetTransactionVersionedValueReader(testTransactionVersionedReader{}, 2)
+		s2.CreateAccount(addr, corepb.AccountType_Contract)
+		if err := s2.SetAccountKV(addr, kvdomains.AccountResourceAux, []byte("R"), []byte("V")); err != nil {
+			t.Fatal(err)
+		}
+		s2.SetTransactionVersionedValueReader(nil, 0)
+		if obj := s2.stateObjects[addr]; obj == nil || obj.accountKVGeneration != 0 {
+			t.Fatalf("pre-reconstruction bound CreateAccount detach got obj=%+v, want gen 0", obj)
+		}
+		_ = disk
+	})
+
+	t.Run("C_ApplyTransactionWriteSet_fresh_gen0_before_reconstruction_succeeds", func(t *testing.T) {
+		addr := testAddr(0xd9)
+		other := testAddr(0xda)
+		_, s2, _ := setupRolledBackCreateDelete(t, addr, other)
+
+		freshAcc := types.NewAccount(addr, corepb.AccountType_Normal)
+		freshAcc.SetBalance(77)
+		freshCore, _ := freshAcc.MarshalStorageCoreV4(addr)
+		freshEnv := appendStateAccountV2Fields(nil, StateAccountVersion, freshCore, EmptyKVRoot, 0, tcommon.Hash{})
+		if err := s2.ApplyTransactionWriteSet(TransactionWriteSet{
+			{Kind: TransactionAccessAccount, Address: addr}: {Exists: true, Value: freshEnv},
+		}, nil, nil); err != nil {
+			t.Fatalf("pre-reconstruction fresh gen-0 ApplyTransactionWriteSet failed spuriously: %v", err)
+		}
+		if obj := s2.stateObjects[addr]; obj == nil || obj.accountKVGeneration != 0 || obj.account.Balance() != 77 {
+			t.Fatalf("unexpected applied account: %+v", obj)
+		}
+	})
+}
+
+// Round-18 R17-P1-02 (High-Priority #2): An independently published synthetic
+// owner E0, Q@0=W residing SOLELY in collectedOverlay (no intervening real
+// flush!) MUST survive an unaccepted disappearance preview so subsequent
+// unbound replacement, bound replacement, and fresh gen-0 write-set validation
+// see E0@0 and the first real flush emits E0->created, KVGeneration absent->1,
+// and Q@0 W->absent with clean MuHash and parent unwind.
+func TestRound18_R17P102_IndependentlyPublishedOverlayOwnerSurvivesDisappearancePreviewBeforeFirstRealFlush(t *testing.T) {
+	for _, boundReplacement := range []bool{false, true} {
+		name := "unbound_replacement"
+		if boundReplacement {
+			name = "bound_replacement"
+		}
+		t.Run(name, func(t *testing.T) {
+			addr := testAddr(0xdb)
+			other := testAddr(0xdc)
+			b1Hash := tcommon.Hash{31: 1}
+			b2Hash := tcommon.Hash{31: 2}
+			disk := ethrawdb.NewMemoryDatabase()
+			db := NewDatabase(disk)
+			t.Cleanup(func() { _ = db.Close() })
+
+			s1, _ := New(tcommon.Hash{}, db)
+			s1.BeginDomainChangeJournalCapture(disk, 1, b1Hash, 1, 1)
+			m1 := s1.DomainChangeJournalMark()
+			s1.CreateAccount(other, corepb.AccountType_Normal)
+			if err := s1.FlushDomainChangesSince(m1, 1); err != nil {
+				t.Fatal(err)
+			}
+			r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			acc := types.NewAccount(addr, corepb.AccountType_Contract)
+			coreBytes, _ := acc.MarshalStorageCoreV4(addr)
+			envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+			liveGen0 := testTransactionVersionedReader{
+				{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
+			}
+
+			s2, _ := New(r1, db)
+			s2.BeginDomainChangeJournalCapture(disk, 2, b2Hash, 2, 6)
+			pub := defaultStateDomainChangeRunner(disk)
+
+			// Step 1: Independently collect and genuinely publish E0, Q@0=W (NO real flush!).
+			mTx1 := s2.DomainChangeJournalMark()
+			s2.SetTransactionVersionedValueReader(liveGen0, 2)
+			if err := s2.SetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q"), []byte("W")); err != nil {
+				t.Fatal(err)
+			}
+			s2.SetTransactionVersionedValueReader(nil, 0)
+			ch1, err := s2.collectDomainChangesSince(mTx1, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var tx1SynthEnv []byte
+			for _, ch := range ch1 {
+				if ch.Owner == addr && ch.FlatDomain == rawdb.StateFlatDomainAccountLatest && ch.NextExists {
+					tx1SynthEnv = bytes.Clone(ch.Next)
+				}
+			}
+			if len(tx1SynthEnv) == 0 {
+				t.Fatal("Tx1 missing synthetic envelope E0")
+			}
+			if err := pub.PublishStateDomainChanges(ch1); err != nil {
+				t.Fatal(err)
+			}
+
+			// Step 2: Omit any intervening real flush! Delete Q, evict wrapper,
+			// and collect unaccepted disappearance preview (promotes E0 solely into collectedOverlay!).
+			mDelete := s2.DomainChangeJournalMark()
+			s2.SetTransactionVersionedValueReader(liveGen0, 2)
+			if err := s2.DeleteAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q")); err != nil {
+				t.Fatal(err)
+			}
+			s2.SetTransactionVersionedValueReader(liveGen0, 3)
+			s2.SetTransactionVersionedValueReader(testTransactionVersionedReader{}, 4)
+			s2.SetTransactionVersionedValueReader(nil, 0)
+			chDis, err := s2.collectDomainChangesSince(mDelete, 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sawDisAcc, sawDisQ := false, false
+			for _, ch := range chDis {
+				if ch.Owner != addr {
+					continue
+				}
+				if ch.FlatDomain == rawdb.StateFlatDomainAccountLatest && ch.PrevExists && bytes.Equal(ch.Prev, tx1SynthEnv) && !ch.NextExists {
+					sawDisAcc = true
+				}
+				if ch.FlatDomain == rawdb.StateFlatDomainKVLatest && ch.Generation == 0 && ch.Domain == kvdomains.AccountResourceAux &&
+					bytes.Equal(ch.Key, []byte("Q")) && ch.PrevExists && string(ch.Prev) == "W" && !ch.NextExists {
+					sawDisQ = true
+				}
+			}
+			if !sawDisAcc || !sawDisQ {
+				t.Fatalf("disappearance preview missing E0/Q rows: acc=%v q=%v changes=%+v", sawDisAcc, sawDisQ, chDis)
+			}
+			// Verify E0 lives SOLELY in collectedOverlay (flushedSyntheticOwners is empty!).
+			if len(s2.changeSet.flushedSyntheticOwners) != 0 {
+				t.Fatalf("expected 0 flushedSyntheticOwners before first real flush, got %d", len(s2.changeSet.flushedSyntheticOwners))
+			}
+			if s2.changeSet.collectedOverlay == nil || len(s2.changeSet.collectedOverlay.syntheticOwners) != 1 {
+				t.Fatalf("expected E0 solely in collectedOverlay, got %+v", s2.changeSet.collectedOverlay)
+			}
+
+			// Fresh gen-0 ApplyTransactionWriteSet MUST reject because E0 occupies gen 0 in collectedOverlay!
+			freshAcc := types.NewAccount(addr, corepb.AccountType_Normal)
+			freshCore, _ := freshAcc.MarshalStorageCoreV4(addr)
+			freshEnv := appendStateAccountV2Fields(nil, StateAccountVersion, freshCore, EmptyKVRoot, 0, tcommon.Hash{})
+			if err := s2.ApplyTransactionWriteSet(TransactionWriteSet{
+				{Kind: TransactionAccessAccount, Address: addr}: {Exists: true, Value: freshEnv},
+			}, nil, nil); err == nil {
+				t.Fatal("fresh gen-0 ApplyTransactionWriteSet allowed while E0 occupies gen 0 in collectedOverlay")
+			}
+
+			// Step 3: Create replacement + AddBalance (without rewriting Q).
+			if boundReplacement {
+				s2.SetTransactionVersionedValueReader(testTransactionVersionedReader{}, 5)
+				s2.CreateAccount(addr, corepb.AccountType_Contract)
+				s2.AddBalance(addr, 500)
+				s2.SetTransactionVersionedValueReader(nil, 0)
+			} else {
+				s2.CreateAccount(addr, corepb.AccountType_Contract)
+				s2.AddBalance(addr, 500)
+			}
+			if obj := s2.stateObjects[addr]; obj == nil || obj.accountKVGeneration != 1 {
+				t.Fatalf("replacement before first real flush got obj=%+v, want gen 1", obj)
+			}
+
+			// Step 4: First real flush from mDelete discards disappearance preview and folds collectedOverlay!
+			spy := &spyDomainChangePublisher{}
+			if err := s2.publishDomainChangesSince(spy, mDelete, 4); err != nil {
+				t.Fatal(err)
+			}
+			sawAcc, sawGen, sawQInv := false, false, false
+			for _, ch := range spy.changes {
+				if ch.Owner != addr {
+					continue
+				}
+				switch ch.FlatDomain {
+				case rawdb.StateFlatDomainAccountLatest:
+					if sawAcc {
+						t.Fatalf("duplicate AccountLatest: %+v", ch)
+					}
+					if !ch.PrevExists || !bytes.Equal(ch.Prev, tx1SynthEnv) || !ch.NextExists {
+						t.Fatalf("AccountLatest=(%v eqE=%v)->%v, want E0->created", ch.PrevExists, bytes.Equal(ch.Prev, tx1SynthEnv), ch.NextExists)
+					}
+					sawAcc = true
+				case rawdb.StateFlatDomainKVGeneration:
+					if sawGen {
+						t.Fatalf("duplicate KVGeneration: %+v", ch)
+					}
+					if ch.PrevExists || !ch.NextExists || len(ch.Next) != 8 || binary.BigEndian.Uint64(ch.Next) != 1 {
+						t.Fatalf("KVGeneration=(%x,%v)->(%x,%v), want absent->1", ch.Prev, ch.PrevExists, ch.Next, ch.NextExists)
+					}
+					sawGen = true
+				case rawdb.StateFlatDomainKVLatest:
+					if ch.Generation == 0 && ch.Domain == kvdomains.AccountResourceAux && bytes.Equal(ch.Key, []byte("Q")) {
+						if sawQInv {
+							t.Fatalf("duplicate Q@0 inverse: %+v", ch)
+						}
+						if !ch.PrevExists || string(ch.Prev) != "W" || ch.NextExists {
+							t.Fatalf("Q@0=(%q,%v)->(%q,%v), want W->absent", ch.Prev, ch.PrevExists, ch.Next, ch.NextExists)
+						}
+						sawQInv = true
+					}
+				}
+			}
+			if !sawAcc || !sawGen || !sawQInv {
+				t.Fatalf("first real flush missing rows: acc=%v gen=%v qInv=%v changes=%+v", sawAcc, sawGen, sawQInv, spy.changes)
+			}
+			if err := pub.PublishStateDomainChanges(spy.changes); err != nil {
+				t.Fatal(err)
+			}
+
+			r2, _, err := s2.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 6})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rebuilt, err := statedomains.RebuildMuHashCommitment(disk); err != nil || rebuilt != r2 {
+				t.Fatalf("MuHash=%s err=%v want=%s", rebuilt.Hex(), err, r2.Hex())
+			}
+			if asOfAcc, okA, err := rawdb.ReadStateAccountLatestAsOfTxNum(disk, addr, 2, 6); err != nil || !okA || !bytes.Equal(asOfAcc, tx1SynthEnv) {
+				t.Fatalf("AsOf(Tx1) AccountLatest=(len=%d ok=%v err=%v eqE=%v), want E0", len(asOfAcc), okA, err, bytes.Equal(asOfAcc, tx1SynthEnv))
+			}
+			uParent, err := statedomains.UnwindMuHashCommitment(
+				disk,
+				statedomains.CommitmentIdentity{BlockNum: 2, BlockHash: b2Hash, ParentHash: b1Hash, TxNum: 6},
+				statedomains.CommitmentIdentity{BlockNum: 1, BlockHash: b1Hash, TxNum: 1},
+				r1,
+			)
+			if err != nil || uParent != r1 {
+				t.Fatalf("unwind=%s err=%v want=%s", uParent.Hex(), err, r1.Hex())
+			}
+		})
+	}
+}
+
+// Round-18 R17-P2-01: Folding an independently collected UNBOUND synthetic
+// disappearance from collectedOverlay into flushed* via an unrelated real flush
+// MUST evict the surviving non-material wrapper (so AccountExists(A)==false and
+// fresh gen-0 ApplyTransactionWriteSet succeeds), while preserving the wrapper
+// if a subsequent material write occurred before the fold.
+func TestRound18_R17P201_FoldedUnboundSyntheticDisappearanceEvictsNonMaterialWrapper(t *testing.T) {
+	setupUnboundDisappearance := func(t *testing.T, addr, addrB tcommon.Address) (ethdb.Database, *StateDB, tcommon.Hash) {
+		t.Helper()
+		b1Hash := tcommon.Hash{31: 1}
+		b2Hash := tcommon.Hash{31: 2}
+		disk := ethrawdb.NewMemoryDatabase()
+		db := NewDatabase(disk)
+		t.Cleanup(func() { _ = db.Close() })
+
+		s1, _ := New(tcommon.Hash{}, db)
+		s1.CreateAccount(addrB, corepb.AccountType_Normal)
+		r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		acc := types.NewAccount(addr, corepb.AccountType_Contract)
+		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
+		envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		liveGen0 := testTransactionVersionedReader{
+			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
+		}
+
+		s2, _ := New(r1, db)
+		s2.BeginDomainChangeJournalCapture(disk, 2, b2Hash, 2, 6)
+		pub := defaultStateDomainChangeRunner(disk)
+
+		// Tx1: Real-flushed synthetic owner E0, Q@0=W.
+		mTx1 := s2.DomainChangeJournalMark()
+		s2.SetTransactionVersionedValueReader(liveGen0, 2)
+		if err := s2.SetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q"), []byte("W")); err != nil {
+			t.Fatal(err)
+		}
+		s2.SetTransactionVersionedValueReader(nil, 0)
+		if err := s2.FlushDomainChangesSince(mTx1, 2); err != nil {
+			t.Fatal(err)
+		}
+
+		// Tx2: Delete Q UNBOUND (no reader transition evicting wrapper!), independently collect & publish disappearance!
+		mTx2 := s2.DomainChangeJournalMark()
+		if err := s2.DeleteAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q")); err != nil {
+			t.Fatal(err)
+		}
+		chDel, err := s2.collectDomainChangesSince(mTx2, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := pub.PublishStateDomainChanges(chDel); err != nil {
+			t.Fatal(err)
+		}
+		return disk, s2, r1
+	}
+
+	t.Run("non_material_wrapper_evicted_on_fold", func(t *testing.T) {
+		addr := testAddr(0xdd)
+		addrB := testAddr(0xde)
+		_, s2, _ := setupUnboundDisappearance(t, addr, addrB)
+
+		// Tx3: Unrelated mutation on B and real flush from mTx3 (folds disappearance!).
+		mTx3 := s2.DomainChangeJournalMark()
+		s2.AddBalance(addrB, 5)
+		if err := s2.FlushDomainChangesSince(mTx3, 4); err != nil {
+			t.Fatal(err)
+		}
+		if _, okAcc := s2.acceptedSyntheticOwner(addr); okAcc {
+			t.Fatal("folded unbound disappearance did not clear acceptedSyntheticOwner")
+		}
+		if s2.AccountExists(addr) {
+			t.Fatal("folded unbound disappearance left non-material wrapper visible (AccountExists==true)")
+		}
+		freshAcc := types.NewAccount(addr, corepb.AccountType_Normal)
+		freshAcc.SetBalance(99)
+		freshCore, _ := freshAcc.MarshalStorageCoreV4(addr)
+		freshEnv := appendStateAccountV2Fields(nil, StateAccountVersion, freshCore, EmptyKVRoot, 0, tcommon.Hash{})
+		if err := s2.ApplyTransactionWriteSet(TransactionWriteSet{
+			{Kind: TransactionAccessAccount, Address: addr}: {Exists: true, Value: freshEnv},
+		}, nil, nil); err != nil {
+			t.Fatalf("fresh gen-0 ApplyTransactionWriteSet failed after folded unbound disappearance: %v", err)
+		}
+	})
+
+	t.Run("subsequent_material_write_protected_from_folded_eviction", func(t *testing.T) {
+		addr := testAddr(0xdf)
+		addrB := testAddr(0xe0)
+		_, s2, _ := setupUnboundDisappearance(t, addr, addrB)
+
+		// Subsequent material write on addr BEFORE real flush on B!
+		mTx3 := s2.DomainChangeJournalMark()
+		if err := s2.SetAccountKV(addr, kvdomains.AccountResourceAux, []byte("R"), []byte("Z")); err != nil {
+			t.Fatal(err)
+		}
+		s2.AddBalance(addrB, 5)
+		if err := s2.FlushDomainChangesSince(mTx3, 4); err != nil {
+			t.Fatal(err)
+		}
+		if !s2.AccountExists(addr) {
+			t.Fatal("folded eviction mistakenly evicted wrapper carrying subsequent material write R=Z")
+		}
+		if got, ok, err := s2.GetAccountKV(addr, kvdomains.AccountResourceAux, []byte("R")); err != nil || !ok || string(got) != "Z" {
+			t.Fatalf("GetAccountKV(R)=(%q,%v,%v), want (Z,true)", got, ok, err)
+		}
+	})
+}
+
+// Round-18 R17-P2-02 (High-Priority #3): Outstanding reconstructed prefix MUST
+// live at StateDB level and fail closed on direct CommitWithStatsOptions,
+// second implicit BeginDomainChangeStage, second implicit
+// BeginDomainChangeJournalCapture, and nil-writer BeginDomainChangeJournalCaptureFromMark.
+func TestRound18_R17P202_PendingReconstructionObligationBlocksCommitImplicitInitAndNilWriter(t *testing.T) {
+	addrA := testAddr(0xe1)
+	addrB := testAddr(0xe2)
+	b1Hash := tcommon.Hash{31: 1}
+	b2Hash := tcommon.Hash{31: 2}
+	disk := ethrawdb.NewMemoryDatabase()
+	db := NewDatabase(disk)
+	t.Cleanup(func() { _ = db.Close() })
+
+	s1, _ := New(tcommon.Hash{}, db)
+	s1.BeginDomainChangeJournalCapture(disk, 1, b1Hash, 1, 1)
+	m1 := s1.DomainChangeJournalMark()
+	s1.CreateAccount(addrA, corepb.AccountType_Normal)
+	s1.AddBalance(addrA, 100)
+	s1.CreateAccount(addrB, corepb.AccountType_Normal)
+	s1.AddBalance(addrB, 100)
+	if err := s1.FlushDomainChangesSince(m1, 1); err != nil {
+		t.Fatal(err)
+	}
+	r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s2, _ := New(r1, db)
+	stage1, err := s2.BeginDomainChangeStage(disk, &rawdb.StateTxRange{
+		BlockNum: 2, BlockHash: b2Hash, BeginTxNum: 2, EndTxNum: 5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Surviving A, accepted B, then revert B -> capture invalidated.
+	s2.AddBalance(addrA, 10)
+	if err := stage1.FlushOrdinal(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	snapAfterA := s2.Snapshot()
+	mBeforeB := stage1.JournalMark()
+	s2.AddBalance(addrB, 20)
+	if err := stage1.FlushOrdinal(mBeforeB, 1); err != nil {
+		t.Fatal(err)
+	}
+	s2.RevertToSnapshot(snapAfterA)
+
+	// Nil-writer BeginDomainChangeJournalCaptureFromMark MUST fail and MUST NOT clear invalidation!
+	if err := s2.BeginDomainChangeJournalCaptureFromMark(nil, 2, b2Hash, 2, 5, 0); err == nil {
+		t.Fatal("BeginDomainChangeJournalCaptureFromMark(nil, ..., 0) succeeded while invalidated")
+	}
+	if !s2.domainCaptureRevertedPastAccepted {
+		t.Fatal("failed nil-writer FromMark cleared domainCaptureRevertedPastAccepted")
+	}
+
+	// Reconstruct legitimately from mark 0 -> domainCaptureReconstructPending becomes true.
+	stage2, err := s2.BeginDomainChangeStageFromMark(disk, &rawdb.StateTxRange{
+		BlockNum: 2, BlockHash: b2Hash, BeginTxNum: 2, EndTxNum: 5,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s2.domainCaptureReconstructPending {
+		t.Fatal("expected top-level domainCaptureReconstructPending=true")
+	}
+
+	// Counterexample A: Direct CommitWithStatsOptions and Copy/CopyBlockExecutionBase MUST fail closed!
+	if _, _, err := s2.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5}); err == nil {
+		t.Fatal("CommitWithStatsOptions bypassed un-flushed reconstructed prefix")
+	}
+	if _, err := s2.Copy(); err == nil {
+		t.Fatal("Copy bypassed un-flushed reconstructed prefix")
+	}
+	if _, err := s2.CopyBlockExecutionBase(); err == nil {
+		t.Fatal("CopyBlockExecutionBase bypassed un-flushed reconstructed prefix")
+	}
+
+	// Counterexample B1: Second implicit BeginDomainChangeStage MUST fail closed!
+	if _, err := s2.BeginDomainChangeStage(disk, &rawdb.StateTxRange{
+		BlockNum: 2, BlockHash: b2Hash, BeginTxNum: 2, EndTxNum: 5,
+	}); err == nil {
+		t.Fatal("second implicit BeginDomainChangeStage bypassed un-flushed reconstructed prefix")
+	}
+
+	// Counterexample B2: Second implicit BeginDomainChangeJournalCapture MUST preserve obligation
+	// so FlushPendingDomainChanges and Commit still fail closed!
+	s2.BeginDomainChangeJournalCapture(disk, 2, b2Hash, 2, 5)
+	if !s2.domainCaptureReconstructPending {
+		t.Fatal("implicit BeginDomainChangeJournalCapture cleared domainCaptureReconstructPending")
+	}
+	if err := s2.FlushPendingDomainChanges(3); err == nil {
+		t.Fatal("FlushPendingDomainChanges bypassed un-flushed reconstructed prefix after implicit reinit")
+	}
+	if _, _, err := s2.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5}); err == nil {
+		t.Fatal("CommitWithStatsOptions bypassed un-flushed reconstructed prefix after implicit reinit")
+	}
+	// Nil-writer FromMark still rejected while reconstructing!
+	if err := s2.BeginDomainChangeJournalCaptureFromMark(nil, 2, b2Hash, 2, 5, 0); err == nil {
+		t.Fatal("nil-writer FromMark cleared pending reconstruction obligation")
+	}
+
+	// Properly reconstruct via FromMark(..., 0), flush A via FlushFinal, commit, and unwind!
+	_ = stage2
+	stage3, err := s2.BeginDomainChangeStageFromMark(disk, &rawdb.StateTxRange{
+		BlockNum: 2, BlockHash: b2Hash, BeginTxNum: 2, EndTxNum: 5,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stage3.FlushFinal(); err != nil {
+		t.Fatal(err)
+	}
+	if s2.domainCaptureReconstructPending {
+		t.Fatal("FlushFinal covering startMark=0 did not clear domainCaptureReconstructPending")
+	}
+	r2, _, err := s2.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rebuilt, err := statedomains.RebuildMuHashCommitment(disk); err != nil || rebuilt != r2 {
+		t.Fatalf("MuHash=%s err=%v want=%s", rebuilt.Hex(), err, r2.Hex())
+	}
+	uParent, err := statedomains.UnwindMuHashCommitment(
+		disk,
+		statedomains.CommitmentIdentity{BlockNum: 2, BlockHash: b2Hash, ParentHash: b1Hash, TxNum: 5},
+		statedomains.CommitmentIdentity{BlockNum: 1, BlockHash: b1Hash, TxNum: 1},
+		r1,
+	)
+	if err != nil || uParent != r1 {
+		t.Fatalf("unwind=%s err=%v want=%s", uParent.Hex(), err, r1.Hex())
+	}
+}
+
+// Round-18 R17-P2-03: Reconstructing at startMark == revertedToMark MUST fail
+// closed when an earlier surviving ordinal was only buffered in stage1.pending
+// (never published via FlushFinal/CollectFinal), while still allowing nonzero
+// startMark == revertedToMark when the earlier prefix WAS legitimately published.
+func TestRound18_R17P203_ReconstructionCannotSkipUnpublishedBufferedStagePrefix(t *testing.T) {
+	setupParent := func(t *testing.T, addrA, addrB, addrC tcommon.Address) (ethdb.Database, *Database, tcommon.Hash) {
+		t.Helper()
+		b1Hash := tcommon.Hash{31: 1}
+		disk := ethrawdb.NewMemoryDatabase()
+		db := NewDatabase(disk)
+		t.Cleanup(func() { _ = db.Close() })
+		s1, _ := New(tcommon.Hash{}, db)
+		s1.BeginDomainChangeJournalCapture(disk, 1, b1Hash, 1, 1)
+		m1 := s1.DomainChangeJournalMark()
+		for _, a := range []tcommon.Address{addrA, addrB, addrC} {
+			s1.CreateAccount(a, corepb.AccountType_Normal)
+			s1.AddBalance(a, 100)
+		}
+		if err := s1.FlushDomainChangesSince(m1, 1); err != nil {
+			t.Fatal(err)
+		}
+		r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return disk, db, r1
+	}
+
+	t.Run("unpublished_stage1_pending_rejects_startMark_mAfterA", func(t *testing.T) {
+		addrA, addrB, addrC := testAddr(0xe3), testAddr(0xe4), testAddr(0xe5)
+		b1Hash := tcommon.Hash{31: 1}
+		b2Hash := tcommon.Hash{31: 2}
+		disk, db, r1 := setupParent(t, addrA, addrB, addrC)
+
+		s2, _ := New(r1, db)
+		stage1, err := s2.BeginDomainChangeStage(disk, &rawdb.StateTxRange{
+			BlockNum: 2, BlockHash: b2Hash, BeginTxNum: 2, EndTxNum: 5,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Buffer A into stage1.pending (NOT published via FlushFinal!).
+		s2.AddBalance(addrA, 10)
+		if err := stage1.FlushOrdinal(0, 0); err != nil {
+			t.Fatal(err)
+		}
+		snapAfterA := s2.Snapshot()
+		mAfterA := stage1.JournalMark()
+		if mAfterA == 0 {
+			t.Fatal("expected nonzero mAfterA")
+		}
+		// Buffer B and revert to snapAfterA.
+		s2.AddBalance(addrB, 20)
+		if err := stage1.FlushOrdinal(mAfterA, 1); err != nil {
+			t.Fatal(err)
+		}
+		s2.RevertToSnapshot(snapAfterA)
+
+		// Reconstructing at startMark == mAfterA MUST FAIL because A is unpublished!
+		if _, err := s2.BeginDomainChangeStageFromMark(disk, &rawdb.StateTxRange{
+			BlockNum: 2, BlockHash: b2Hash, BeginTxNum: 2, EndTxNum: 5,
+		}, mAfterA); err == nil {
+			t.Fatalf("BeginDomainChangeStageFromMark(..., mAfterA=%d) succeeded despite unpublished buffered A at mark 0", mAfterA)
+		}
+
+		// Reconstructing from mark 0 captures BOTH A and C and unwinds cleanly!
+		stage2, err := s2.BeginDomainChangeStageFromMark(disk, &rawdb.StateTxRange{
+			BlockNum: 2, BlockHash: b2Hash, BeginTxNum: 2, EndTxNum: 5,
+		}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2.AddBalance(addrC, 30)
+		if err := stage2.FlushFinal(); err != nil {
+			t.Fatal(err)
+		}
+		r2, _, err := s2.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rebuilt, err := statedomains.RebuildMuHashCommitment(disk); err != nil || rebuilt != r2 {
+			t.Fatalf("MuHash=%s err=%v want=%s", rebuilt.Hex(), err, r2.Hex())
+		}
+		uParent, err := statedomains.UnwindMuHashCommitment(
+			disk,
+			statedomains.CommitmentIdentity{BlockNum: 2, BlockHash: b2Hash, ParentHash: b1Hash, TxNum: 5},
+			statedomains.CommitmentIdentity{BlockNum: 1, BlockHash: b1Hash, TxNum: 1},
+			r1,
+		)
+		if err != nil || uParent != r1 {
+			t.Fatalf("unwind=%s err=%v want=%s", uParent.Hex(), err, r1.Hex())
+		}
+	})
+
+	t.Run("published_prefix_still_allows_nonzero_startMark_mAfterA", func(t *testing.T) {
+		addrA, addrB, addrC := testAddr(0xe6), testAddr(0xe7), testAddr(0xe8)
+		b1Hash := tcommon.Hash{31: 1}
+		b2Hash := tcommon.Hash{31: 2}
+		disk, db, r1 := setupParent(t, addrA, addrB, addrC)
+
+		s2, _ := New(r1, db)
+		stage1, err := s2.BeginDomainChangeStage(disk, &rawdb.StateTxRange{
+			BlockNum: 2, BlockHash: b2Hash, BeginTxNum: 2, EndTxNum: 5,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Genuinely publish A via FlushFinal (row publisher so subsequent stage2 rows compose on Block 2)!
+		spy1 := &spyDomainChangePublisher{}
+		stage1.publisher = spy1
+		s2.AddBalance(addrA, 10)
+		if err := stage1.FlushOrdinal(0, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := stage1.FlushFinal(); err != nil {
+			t.Fatal(err)
+		}
+		if err := defaultStateDomainChangeRunner(disk).PublishStateDomainChanges(spy1.changes); err != nil {
+			t.Fatal(err)
+		}
+		tx1Seq := s2.changeSet.seq
+		snapAfterA := s2.Snapshot()
+		mAfterA := stage1.JournalMark()
+
+		// Buffer B and revert to snapAfterA.
+		s2.AddBalance(addrB, 20)
+		if err := stage1.FlushOrdinal(mAfterA, 1); err != nil {
+			t.Fatal(err)
+		}
+		s2.RevertToSnapshot(snapAfterA)
+
+		// Because A WAS genuinely published, startMark == mAfterA is valid!
+		stage2, err := s2.BeginDomainChangeStageFromMark(disk, &rawdb.StateTxRange{
+			BlockNum: 2, BlockHash: b2Hash, BeginTxNum: 2, EndTxNum: 5,
+		}, mAfterA)
+		if err != nil {
+			t.Fatalf("legitimately published prefix rejected startMark=%d: %v", mAfterA, err)
+		}
+		s2.changeSet.seq = tx1Seq
+		spy2 := &spyDomainChangePublisher{}
+		stage2.publisher = spy2
+		s2.AddBalance(addrC, 30)
+		if err := stage2.FlushFinal(); err != nil {
+			t.Fatal(err)
+		}
+		if err := defaultStateDomainChangeRunner(disk).PublishStateDomainChanges(spy2.changes); err != nil {
+			t.Fatal(err)
+		}
+		r2, _, err := s2.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rebuilt, err := statedomains.RebuildMuHashCommitment(disk); err != nil || rebuilt != r2 {
+			t.Fatalf("MuHash=%s err=%v want=%s", rebuilt.Hex(), err, r2.Hex())
+		}
+		uParent, err := statedomains.UnwindMuHashCommitment(
+			disk,
+			statedomains.CommitmentIdentity{BlockNum: 2, BlockHash: b2Hash, ParentHash: b1Hash, TxNum: 5},
+			statedomains.CommitmentIdentity{BlockNum: 1, BlockHash: b1Hash, TxNum: 1},
+			r1,
+		)
+		if err != nil || uParent != r1 {
+			t.Fatalf("unwind=%s err=%v want=%s", uParent.Hex(), err, r1.Hex())
+		}
+	})
+}
+
+// Round-18 R17-P2-04: Mutations performed while capture is invalidated MUST
+// remain fully replayable on reconstruction: (A) scalar AddBalance and
+// DeleteAccount after SetDomainChangeSetWriterRange(nil, ...) retain full
+// account/generation journal entries; (B) AddAllowanceFinalReward retains its
+// no-journal pre-image across BeginDomainChangeJournalCaptureFromMark /
+// BeginDomainChangeStageFromMark (even when journal.length() == 0).
+func TestRound18_R17P204_InvalidatedCapturePreservesReplayableScalarDeletionAndNoJournalInputs(t *testing.T) {
+	t.Run("A_disabled_writer_scalar_and_delete_during_invalidation_replay_cleanly", func(t *testing.T) {
+		addrA, addrB, addrC := testAddr(0xe9), testAddr(0xea), testAddr(0xeb)
+		b1Hash := tcommon.Hash{31: 1}
+		b2Hash := tcommon.Hash{31: 2}
+		disk := ethrawdb.NewMemoryDatabase()
+		db := NewDatabase(disk)
+		t.Cleanup(func() { _ = db.Close() })
+
+		s1, _ := New(tcommon.Hash{}, db)
+		s1.BeginDomainChangeJournalCapture(disk, 1, b1Hash, 1, 1)
+		m1 := s1.DomainChangeJournalMark()
+		for _, a := range []tcommon.Address{addrA, addrB, addrC} {
+			s1.CreateAccount(a, corepb.AccountType_Normal)
+			s1.AddBalance(a, 100)
+		}
+		if err := s1.FlushDomainChangesSince(m1, 1); err != nil {
+			t.Fatal(err)
+		}
+		r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		s2, _ := New(r1, db)
+		stage1, err := s2.BeginDomainChangeStage(disk, &rawdb.StateTxRange{
+			BlockNum: 2, BlockHash: b2Hash, BeginTxNum: 2, EndTxNum: 5,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2.AddBalance(addrA, 5)
+		snapAfterA := s2.Snapshot()
+		if err := stage1.FlushOrdinal(0, 0); err != nil {
+			t.Fatal(err)
+		}
+		// Revert across accepted ordinal while keeping surviving journal entry on A.
+		s2.AddBalance(addrA, 15)
+		if err := stage1.FlushOrdinal(snapAfterA, 1); err != nil {
+			t.Fatal(err)
+		}
+		s2.RevertToSnapshot(snapAfterA)
+
+		// Disable writer via SetDomainChangeSetWriterRange(nil, ...) while invalidated,
+		// then perform scalar AddBalance(B, 10) AND DeleteAccount(C)!
+		s2.SetDomainChangeSetWriterRange(nil, 0, tcommon.Hash{}, 0, 0)
+		s2.AddBalance(addrB, 10)
+		s2.DeleteAccount(addrC)
+
+		// Reconstruct from mark 0, flush, commit, and unwind back to exact r1!
+		stage2, err := s2.BeginDomainChangeStageFromMark(disk, &rawdb.StateTxRange{
+			BlockNum: 2, BlockHash: b2Hash, BeginTxNum: 2, EndTxNum: 5,
+		}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spy := &spyDomainChangePublisher{}
+		stage2.publisher = spy
+		if err := stage2.FlushFinal(); err != nil {
+			t.Fatal(err)
+		}
+		sawA, sawB, sawCAcc, sawCGen := false, false, false, false
+		for _, ch := range spy.changes {
+			switch ch.Owner {
+			case addrA:
+				if ch.FlatDomain == rawdb.StateFlatDomainAccountLatest && ch.PrevExists && ch.NextExists {
+					sawA = true
+				}
+			case addrB:
+				if ch.FlatDomain == rawdb.StateFlatDomainAccountLatest && ch.PrevExists && ch.NextExists {
+					sawB = true
+				}
+			case addrC:
+				if ch.FlatDomain == rawdb.StateFlatDomainAccountLatest && ch.PrevExists && !ch.NextExists {
+					sawCAcc = true
+				}
+				if ch.FlatDomain == rawdb.StateFlatDomainKVGeneration && !ch.PrevExists && ch.NextExists {
+					sawCGen = true
+				}
+			}
+		}
+		if !sawA || !sawB || !sawCAcc || !sawCGen {
+			t.Fatalf("reconstructed flush dropped disabled-writer mutations: A=%v B=%v CAcc=%v CGen=%v changes=%+v", sawA, sawB, sawCAcc, sawCGen, spy.changes)
+		}
+		if err := defaultStateDomainChangeRunner(disk).PublishStateDomainChanges(spy.changes); err != nil {
+			t.Fatal(err)
+		}
+		r2, _, err := s2.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rebuilt, err := statedomains.RebuildMuHashCommitment(disk); err != nil || rebuilt != r2 {
+			t.Fatalf("MuHash=%s err=%v want=%s", rebuilt.Hex(), err, r2.Hex())
+		}
+		uParent, err := statedomains.UnwindMuHashCommitment(
+			disk,
+			statedomains.CommitmentIdentity{BlockNum: 2, BlockHash: b2Hash, ParentHash: b1Hash, TxNum: 5},
+			statedomains.CommitmentIdentity{BlockNum: 1, BlockHash: b1Hash, TxNum: 1},
+			r1,
+		)
+		if err != nil || uParent != r1 {
+			t.Fatalf("unwind=%s err=%v want=%s", uParent.Hex(), err, r1.Hex())
+		}
+	})
+
+	t.Run("B_AddAllowanceFinalReward_during_invalidation_preserved_across_reconstruction", func(t *testing.T) {
+		for _, emptyJournal := range []bool{false, true} {
+			sub := "with_surviving_journal"
+			if emptyJournal {
+				sub = "empty_journal_only_reward"
+			}
+			t.Run(sub, func(t *testing.T) {
+				addrA := testAddr(0xec)
+				addrB := testAddr(0xed)
+				b1Hash := tcommon.Hash{31: 1}
+				b2Hash := tcommon.Hash{31: 2}
+				disk := ethrawdb.NewMemoryDatabase()
+				db := NewDatabase(disk)
+				t.Cleanup(func() { _ = db.Close() })
+
+				s1, _ := New(tcommon.Hash{}, db)
+				s1.BeginDomainChangeJournalCapture(disk, 1, b1Hash, 1, 1)
+				m1 := s1.DomainChangeJournalMark()
+				s1.CreateAccount(addrA, corepb.AccountType_Normal)
+				s1.AddBalance(addrA, 100)
+				s1.CreateAccount(addrB, corepb.AccountType_Normal)
+				s1.AddBalance(addrB, 100)
+				if err := s1.FlushDomainChangesSince(m1, 1); err != nil {
+					t.Fatal(err)
+				}
+				r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				s2, _ := New(r1, db)
+				stage1, err := s2.BeginDomainChangeStage(disk, &rawdb.StateTxRange{
+					BlockNum: 2, BlockHash: b2Hash, BeginTxNum: 2, EndTxNum: 5,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var snap int
+				if emptyJournal {
+					snap = s2.Snapshot()
+					s2.AddBalance(addrB, 20)
+					if err := stage1.FlushOrdinal(0, 0); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					s2.AddBalance(addrB, 10)
+					if err := stage1.FlushOrdinal(0, 0); err != nil {
+						t.Fatal(err)
+					}
+					snap = s2.Snapshot()
+					mB2 := stage1.JournalMark()
+					s2.AddBalance(addrB, 20)
+					if err := stage1.FlushOrdinal(mB2, 1); err != nil {
+						t.Fatal(err)
+					}
+				}
+				s2.RevertToSnapshot(snap)
+
+				// Apply block-final no-journal reward while invalidated!
+				s2.AddAllowanceFinalReward(addrA, 50)
+				if len(s2.domainChangeNoJournalAccounts) != 1 {
+					t.Fatalf("expected 1 no-journal reward touch, got %d", len(s2.domainChangeNoJournalAccounts))
+				}
+
+				// Explicit reconstruction MUST retain the no-journal reward touch!
+				stage2, err := s2.BeginDomainChangeStageFromMark(disk, &rawdb.StateTxRange{
+					BlockNum: 2, BlockHash: b2Hash, BeginTxNum: 2, EndTxNum: 5,
+				}, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !s2.domainCaptureReconstructPending {
+					t.Fatal("expected domainCaptureReconstructPending=true for surviving no-journal reward")
+				}
+				// Direct Commit before flushing reward MUST fail closed!
+				if _, _, err := s2.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5}); err == nil {
+					t.Fatal("CommitWithStatsOptions allowed before flushing surviving no-journal reward")
+				}
+				if err := stage2.FlushFinal(); err != nil {
+					t.Fatal(err)
+				}
+				r2, _, err := s2.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rebuilt, err := statedomains.RebuildMuHashCommitment(disk); err != nil || rebuilt != r2 {
+					t.Fatalf("MuHash=%s err=%v want=%s", rebuilt.Hex(), err, r2.Hex())
+				}
+				uParent, err := statedomains.UnwindMuHashCommitment(
+					disk,
+					statedomains.CommitmentIdentity{BlockNum: 2, BlockHash: b2Hash, ParentHash: b1Hash, TxNum: 5},
+					statedomains.CommitmentIdentity{BlockNum: 1, BlockHash: b1Hash, TxNum: 1},
+					r1,
+				)
+				if err != nil || uParent != r1 {
+					t.Fatalf("unwind=%s err=%v want=%s", uParent.Hex(), err, r1.Hex())
+				}
+				// Verify A's allowance unwound back to 0!
+				reopened, _ := New(r1, db)
+				if gotAllow := reopened.GetAllowance(addrA); gotAllow != 0 {
+					t.Fatalf("post-unwind allowance(A)=%d, want 0", gotAllow)
+				}
+			})
+		}
+	})
+}
+
+// Round-18 R17-P3-01 (High-Priority #4): For a promoted explicit live gen-1
+// owner (durable account absent, durable counter 0), binding a gen-1 reader,
+// writing optimized storage K + preimage, snapshotting S, calling DeleteAccount,
+// and detaching MUST keep the rollback preimage at generation 1 (NOT 2), so
+// reverting S commits both K and its preimage exclusively at generation 1.
+func TestRound18_R17P301_PromotedExplicitOwnerTerminalDeleteRollbackKeepsPreimageAtGen1(t *testing.T) {
+	for _, deferredFold := range []bool{false, true} {
+		for _, revertDelete := range []bool{true, false} {
+			sub := fmt.Sprintf("defer=%v/revert=%v", deferredFold, revertDelete)
+			t.Run(sub, func(t *testing.T) {
+				addr := testAddr(0xee)
+				slotK := tcommon.Hash{31: 0x81}
+				valV := tcommon.Hash{31: 0x82}
+				b1Hash := tcommon.Hash{31: 1}
+				b2Hash := tcommon.Hash{31: 2}
+				disk := ethrawdb.NewMemoryDatabase()
+				db := NewDatabaseWithConfig(disk, DatabaseConfig{RecordStoragePreimages: true})
+				t.Cleanup(func() { _ = db.Close() })
+
+				meta := &contractpb.SmartContract{ContractAddress: addr.Bytes(), TrxHash: bytes.Repeat([]byte{0xc1}, 32), Version: 1}
+				metaProto, _ := proto.Marshal(meta)
+
+				// Block 1: Create + Delete -> durable account absent, durable counter 0.
+				s1, _ := New(tcommon.Hash{}, db)
+				s1.CreateAccount(addr, corepb.AccountType_Contract)
+				s1.SetContract(addr, meta)
+				addrHash, _, _ := s1.resolveStorageLayout(addr)
+				optK := appendOptimizedStorageRowKeyWithAddrHash(nil, addrHash, slotK)
+				s1.DeleteAccount(addr)
+				r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				// Block 2 Tx1: Create + Flush explicit gen-1 owner (live published owner at gen 1).
+				s2, _ := New(r1, db)
+				s2.BeginDomainChangeJournalCapture(disk, 2, b2Hash, 2, 5)
+				mTx1 := s2.DomainChangeJournalMark()
+				s2.CreateAccount(addr, corepb.AccountType_Contract)
+				s2.SetContract(addr, meta)
+				if err := s2.FlushDomainChangesSince(mTx1, 2); err != nil {
+					t.Fatal(err)
+				}
+				if liveGen, isLive := s2.effectiveLivePublishedOwner(addr); !isLive || liveGen != 1 {
+					t.Fatalf("expected promoted explicit live owner at gen 1, got (%d,%v)", liveGen, isLive)
+				}
+
+				// Block 2 Tx2: Bind gen-1 reader, write optimized K + preimage, snapshot S, DeleteAccount, detach!
+				acc := types.NewAccount(addr, corepb.AccountType_Contract)
+				coreBytes, _ := acc.MarshalStorageCoreV4(addr)
+				envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+				readerGen1 := testTransactionVersionedReader{
+					{Kind: TransactionAccessAccount, Address: addr}:          {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}}},
+					{Kind: TransactionAccessContractMetadata, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: metaProto}}},
+				}
+				s2.SetTransactionVersionedValueReader(readerGen1, 2)
+				if err := s2.SetAccountKV(addr, kvdomains.ContractStorage, optK, valV[:]); err != nil {
+					t.Fatal(err)
+				}
+				s2.RecordContractStoragePreimage(addr, optK, slotK)
+				snapS := s2.Snapshot()
+				s2.DeleteAccount(addr)
+				s2.SetTransactionVersionedValueReader(nil, 0)
+				if revertDelete {
+					s2.RevertToSnapshot(snapS)
+					if obj := s2.stateObjects[addr]; obj == nil || obj.accountKVGeneration != 1 {
+						t.Fatalf("post-revert obj=%+v, want gen 1", obj)
+					}
+				}
+				if err := s2.FlushPendingDomainChanges(3); err != nil {
+					t.Fatal(err)
+				}
+
+				var r2 tcommon.Hash
+				if deferredFold {
+					scope := s2.NewCommitScope()
+					defer scope.Close()
+					s2.SetDeferFold(true)
+					if _, _, err := s2.CommitWithStatsOptionsInScope(scope, CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5, DeepAsync: true}); err != nil {
+						t.Fatal(err)
+					}
+					captured := s2.TakeCapturedFold()
+					r2, err = captured.Fold(s2.accountKVIndex())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := scope.FlushLatest(); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					r2, _, err = s2.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if rebuilt, err := statedomains.RebuildMuHashCommitment(disk); err != nil || rebuilt != r2 {
+					t.Fatalf("MuHash=%s err=%v want=%s", rebuilt.Hex(), err, r2.Hex())
+				}
+
+				kv1, okKV1, err := rawdb.ReadStateKVLatest(disk, addr, 1, kvdomains.ContractStorage, optK)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pre1, okPre1, err := rawdb.ReadStateStoragePreimage(disk, addr, 1, optK)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if revertDelete {
+					if !okKV1 || !bytes.Equal(kv1, valV[:]) {
+						t.Fatalf("reverted promoted-owner delete physical K@1=(%x,%v), want %x", kv1, okKV1, valV)
+					}
+					if !okPre1 || pre1 != slotK {
+						t.Fatalf("reverted promoted-owner delete preimage@1=(%s,%v), want %s", pre1.Hex(), okPre1, slotK.Hex())
+					}
+				} else {
+					if okKV1 {
+						t.Fatalf("surviving delete left physical K@1=%x", kv1)
+					}
+					if okPre1 {
+						t.Fatalf("surviving delete persisted unpublished orphan preimage@1=%s", pre1.Hex())
+					}
+				}
+				for _, g := range []uint64{0, 2, 3} {
+					if preG, okG, err := rawdb.ReadStateStoragePreimage(disk, addr, g, optK); err != nil || okG {
+						t.Fatalf("unexpected preimage at wrong generation %d: (%s,%v,%v)", g, preG.Hex(), okG, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// Round-18 R17-P3-02: Deletion-bound rollback-only preimage classification MUST
+// cover (A) Delete + CreateAccount replacement within the same versioned reader
+// binding AND (B) direct R1 -> R2 reader rebind before DeleteAccount, across
+// both synchronous and deferred-fold commits and both surviving/reverted paths.
+func TestRound18_R17P302_SameBindingRecreateAndCrossRebindDeletePreimageClassification(t *testing.T) {
+	commitFn := func(t *testing.T, disk ethdb.Database, s *StateDB, b1Hash, b2Hash tcommon.Hash, deferredFold bool) {
+		t.Helper()
+		var (
+			r2  tcommon.Hash
+			err error
+		)
+		if deferredFold {
+			scope := s.NewCommitScope()
+			defer scope.Close()
+			s.SetDeferFold(true)
+			if _, _, err = s.CommitWithStatsOptionsInScope(scope, CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 2, DeepAsync: true}); err != nil {
+				t.Fatal(err)
+			}
+			captured := s.TakeCapturedFold()
+			r2, err = captured.Fold(s.accountKVIndex())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = scope.FlushLatest(); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			r2, _, err = s.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if rebuilt, err := statedomains.RebuildMuHashCommitment(disk); err != nil || rebuilt != r2 {
+			t.Fatalf("MuHash=%s err=%v want=%s", rebuilt.Hex(), err, r2.Hex())
+		}
+	}
+
+	for _, deferredFold := range []bool{false, true} {
+		for _, revertDelete := range []bool{false, true} {
+			t.Run(fmt.Sprintf("A_same_binding_delete_and_CreateAccount/defer=%v/revert=%v", deferredFold, revertDelete), func(t *testing.T) {
+				addr := testAddr(0xef)
+				other := testAddr(0xf0)
+				slotK1 := tcommon.Hash{31: 0x91}
+				slotK2 := tcommon.Hash{31: 0x92}
+				valV1 := tcommon.Hash{31: 0x93}
+				valV2 := tcommon.Hash{31: 0x94}
+				b1Hash := tcommon.Hash{31: 1}
+				b2Hash := tcommon.Hash{31: 2}
+				disk := ethrawdb.NewMemoryDatabase()
+				db := NewDatabaseWithConfig(disk, DatabaseConfig{RecordStoragePreimages: true})
+				t.Cleanup(func() { _ = db.Close() })
+
+				meta := &contractpb.SmartContract{ContractAddress: addr.Bytes(), TrxHash: bytes.Repeat([]byte{0xc2}, 32), Version: 1}
+				metaProto, _ := proto.Marshal(meta)
+				addrHash := javaStorageAddressHash(addr, meta.TrxHash)
+				optK1 := appendOptimizedStorageRowKeyWithAddrHash(nil, addrHash, slotK1)
+				optK2 := appendOptimizedStorageRowKeyWithAddrHash(nil, addrHash, slotK2)
+
+				// Parent has NO durable account or counter for addr.
+				s1, _ := New(tcommon.Hash{}, db)
+				s1.CreateAccount(other, corepb.AccountType_Normal)
+				r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				acc := types.NewAccount(addr, corepb.AccountType_Contract)
+				coreBytes, _ := acc.MarshalStorageCoreV4(addr)
+				envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+				reader0 := testTransactionVersionedReader{
+					{Kind: TransactionAccessAccount, Address: addr}:          {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
+					{Kind: TransactionAccessContractMetadata, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: metaProto}}},
+				}
+
+				s2, _ := New(r1, db)
+				s2.SetTransactionVersionedValueReader(reader0, 2)
+				if err := s2.SetAccountKV(addr, kvdomains.ContractStorage, optK1, valV1[:]); err != nil {
+					t.Fatal(err)
+				}
+				s2.RecordContractStoragePreimage(addr, optK1, slotK1)
+				snapS := s2.Snapshot()
+				s2.DeleteAccount(addr)
+				// Recreate within the SAME binding and write distinct K2 (no K1 rewrite)!
+				s2.CreateAccount(addr, corepb.AccountType_Contract)
+				s2.SetContract(addr, meta)
+				if err := s2.SetAccountKV(addr, kvdomains.ContractStorage, optK2, valV2[:]); err != nil {
+					t.Fatal(err)
+				}
+				s2.RecordContractStoragePreimage(addr, optK2, slotK2)
+				s2.SetTransactionVersionedValueReader(nil, 0)
+				if revertDelete {
+					s2.RevertToSnapshot(snapS)
+				}
+				commitFn(t, disk, s2, b1Hash, b2Hash, deferredFold)
+
+				pre1, okPre1, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, optK1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pre2, okPre2, err := rawdb.ReadStateStoragePreimage(disk, addr, 1, optK2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if revertDelete {
+					if !okPre1 || pre1 != slotK1 {
+						t.Fatalf("reverted same-binding delete lost K1@0 preimage: (%s,%v)", pre1.Hex(), okPre1)
+					}
+					if okPre2 {
+						t.Fatalf("reverted CreateAccount left K2@1 preimage: %s", pre2.Hex())
+					}
+				} else {
+					if okPre1 {
+						t.Fatalf("same-binding delete+CreateAccount leaked orphan K1@0 preimage: %s", pre1.Hex())
+					}
+					if !okPre2 || pre2 != slotK2 {
+						t.Fatalf("live replacement K2@1 preimage missing: (%s,%v)", pre2.Hex(), okPre2)
+					}
+				}
+			})
+
+			t.Run(fmt.Sprintf("B_direct_R1_to_R2_rebind_before_delete/defer=%v/revert=%v", deferredFold, revertDelete), func(t *testing.T) {
+				addr := testAddr(0xf1)
+				other := testAddr(0xf2)
+				slotK := tcommon.Hash{31: 0x95}
+				valV := tcommon.Hash{31: 0x96}
+				b1Hash := tcommon.Hash{31: 1}
+				b2Hash := tcommon.Hash{31: 2}
+				disk := ethrawdb.NewMemoryDatabase()
+				db := NewDatabaseWithConfig(disk, DatabaseConfig{RecordStoragePreimages: true})
+				t.Cleanup(func() { _ = db.Close() })
+
+				meta := &contractpb.SmartContract{ContractAddress: addr.Bytes(), TrxHash: bytes.Repeat([]byte{0xc3}, 32), Version: 1}
+				metaProto, _ := proto.Marshal(meta)
+				addrHash := javaStorageAddressHash(addr, meta.TrxHash)
+				optK := appendOptimizedStorageRowKeyWithAddrHash(nil, addrHash, slotK)
+
+				s1, _ := New(tcommon.Hash{}, db)
+				s1.CreateAccount(other, corepb.AccountType_Normal)
+				r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				acc := types.NewAccount(addr, corepb.AccountType_Contract)
+				coreBytes, _ := acc.MarshalStorageCoreV4(addr)
+				envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+				readerR1 := testTransactionVersionedReader{
+					{Kind: TransactionAccessAccount, Address: addr}:          {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
+					{Kind: TransactionAccessContractMetadata, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: metaProto}}},
+				}
+				readerR2 := testTransactionVersionedReader{
+					{Kind: TransactionAccessAccount, Address: addr}:          {{txIndex: 2, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
+					{Kind: TransactionAccessContractMetadata, Address: addr}: {{txIndex: 2, value: TransactionWriteValue{Exists: true, Value: metaProto}}},
+				}
+
+				s2, _ := New(r1, db)
+				// Write K + preimage under R1, directly rebind R2 without publishing, DeleteAccount under R2, detach!
+				s2.SetTransactionVersionedValueReader(readerR1, 2)
+				if err := s2.SetAccountKV(addr, kvdomains.ContractStorage, optK, valV[:]); err != nil {
+					t.Fatal(err)
+				}
+				s2.RecordContractStoragePreimage(addr, optK, slotK)
+				s2.SetTransactionVersionedValueReader(readerR2, 3)
+				snapS := s2.Snapshot()
+				s2.DeleteAccount(addr)
+				s2.SetTransactionVersionedValueReader(nil, 0)
+				if revertDelete {
+					s2.RevertToSnapshot(snapS)
+				}
+				commitFn(t, disk, s2, b1Hash, b2Hash, deferredFold)
+
+				pre0, okPre0, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, optK)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if revertDelete {
+					if !okPre0 || pre0 != slotK {
+						t.Fatalf("reverted cross-rebind delete lost K@0 preimage: (%s,%v)", pre0.Hex(), okPre0)
+					}
+				} else {
+					if okPre0 {
+						t.Fatalf("cross-rebind R1->R2 delete leaked orphan K@0 preimage: %s", pre0.Hex())
+					}
+				}
+			})
+		}
+	}
+}
+
+// Round-18 R17-P3-04(E): Concurrent Copy() / CopyBlockExecutionBase() calls from
+// one populated source with published metadata MUST NOT mutate source fields
+// (verified under -race) and MUST record snapshot work solely on each copy.
+func TestRound18_R17P304E_ConcurrentCopyFromPopulatedSourceIsRaceFree(t *testing.T) {
+	addr := testAddr(0xf3)
+	b1Hash := tcommon.Hash{31: 1}
+	b2Hash := tcommon.Hash{31: 2}
+	disk := ethrawdb.NewMemoryDatabase()
+	db := NewDatabase(disk)
+	t.Cleanup(func() { _ = db.Close() })
+
+	s1, _ := New(tcommon.Hash{}, db)
+	s1.CreateAccount(addr, corepb.AccountType_Contract)
+	r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s2, _ := New(r1, db)
+	s2.BeginDomainChangeJournalCapture(disk, 2, b2Hash, 2, 4)
+	m0 := s2.DomainChangeJournalMark()
+	if err := s2.SetAccountKV(addr, kvdomains.AccountResourceAux, []byte("K"), []byte("V")); err != nil {
+		t.Fatal(err)
+	}
+	s2.SetState(addr, tcommon.Hash{31: 1}, tcommon.Hash{31: 2})
+	if err := s2.FlushDomainChangesSince(m0, 2); err != nil {
+		t.Fatal(err)
+	}
+	s2.copiedPublishedSnapshotWork = 0
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		useExec := i%2 == 1
+		go func(execCopy bool) {
+			defer wg.Done()
+			var (
+				cp  *StateDB
+				err error
+			)
+			if execCopy {
+				cp, err = s2.CopyBlockExecutionBase()
+			} else {
+				cp, err = s2.Copy()
+			}
+			if err != nil {
+				errs <- err
+				return
+			}
+			if cp.copiedPublishedSnapshotWork == 0 {
+				errs <- fmt.Errorf("expected positive cp.copiedPublishedSnapshotWork")
+				return
+			}
+			if cp.copiedPublished == nil || len(cp.copiedPublished.physicalKV) == 0 {
+				errs <- fmt.Errorf("missing copiedPublished physicalKV on concurrent copy")
+				return
+			}
+		}(useExec)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if s2.copiedPublishedSnapshotWork != 0 {
+		t.Fatalf("concurrent Copy mutated source copiedPublishedSnapshotWork=%d, want 0", s2.copiedPublishedSnapshotWork)
+	}
 }

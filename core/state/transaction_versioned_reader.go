@@ -186,12 +186,18 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 						targetPreimageGen := obj.accountKVGeneration
 						terminalDeleteRollbackOnly := false
 						if !obj.blockStartLatestExists && !obj.created && !obj.accountKVGenerationDirty {
-							if matGen, ok := s.recomputeDurableAbsentGeneration(addr); ok {
+							// R17-P3-01: Resolve the pre-delete live material
+							// incarnation (honoring promoted live owners even
+							// while obj.deleted/obj.selfDestructed is true) so
+							// rollback restores the preimage at its exact live
+							// generation instead of advancing by +1.
+							if matGen, ok := s.recomputeDurableAbsentGenerationWithOptions(addr, true); ok {
 								targetPreimageGen = matGen
 								_, hasSynth := s.effectiveCurrentSyntheticOwner(addr)
+								_, hasLive := s.effectiveLivePublishedOwner(addr)
 								fg, hasFG := s.effectiveCurrentKVGeneration(addr)
 								hasPublishedGen := hasFG && fg.curExists
-								terminalDeleteRollbackOnly = targetPreimageGen > obj.accountKVGeneration || (!hasSynth && !hasPublishedGen)
+								terminalDeleteRollbackOnly = targetPreimageGen > obj.accountKVGeneration || (!hasSynth && !hasLive && !hasPublishedGen)
 							}
 						}
 						if targetPreimageGen != prevGen || terminalDeleteRollbackOnly {
@@ -329,6 +335,7 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 			s.scrubJournalForVersionedUnbind(rebasedGens, reader, txIndex)
 		}
 	}
+	wasBound := s.transactionVersionedReader != nil
 	s.transactionVersionedReader = reader
 	s.transactionVersionedTxIndex = txIndex
 	s.lastStateObject = nil
@@ -339,11 +346,17 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 		s.transactionVersionedStorageChecked = nil
 		s.versionedBindJournalMark = 0
 		s.versionedBindPreimageMark = 0
+		s.versionedSessionJournalMark = 0
+		s.versionedSessionPreimageMark = 0
 	} else {
 		s.transactionVersionedHydrated = make(map[tcommon.Address]struct{}, 16)
 		s.transactionVersionedMissing = make(map[tcommon.Address]struct{}, 4)
 		s.transactionVersionedHidden = nil
 		s.transactionVersionedStorageChecked = make(map[transactionVersionedStorageKey]struct{}, 16)
+		if !wasBound {
+			s.versionedSessionJournalMark = s.journal.length()
+			s.versionedSessionPreimageMark = len(s.storagePreimages)
+		}
 		s.versionedBindJournalMark = s.journal.length()
 		s.versionedBindPreimageMark = len(s.storagePreimages)
 	}
@@ -444,15 +457,16 @@ func (s *StateDB) reloadDurableDeletedObjectForUnbind(addr tcommon.Address, obj 
 	obj.accountKVRoot = EmptyKVRoot
 	if !obj.accountKVGenerationDirty && !deferCreatedGen {
 		if !obj.created {
-			// R12-P1-01 / R13-P1-01 / R15-P1-03: Preserve accepted published
-			// synthetic/flushed (or copy-inherited) generation on terminal
-			// deletion without letting an unaccepted provisional preview
-			// contaminate obj.accountKVGeneration when the preview is discarded.
-			if st, hasSynth := s.acceptedSyntheticOwner(addr); hasSynth {
+			// R12-P1-01 / R13-P1-01 / R15-P1-03 / R17-P1-01 / R17-P1-02: Preserve
+			// settled published synthetic/flushed (or copy-inherited) generation
+			// on terminal deletion without letting an unaccepted provisional
+			// preview or rollback-invalidated local layer contaminate
+			// obj.accountKVGeneration.
+			if st, hasSynth := s.settledSyntheticOwner(addr); hasSynth {
 				obj.accountKVGeneration = st.gen
 				return
 			}
-			if fg, hasFG := s.acceptedKVGeneration(addr); hasFG && fg.curExists {
+			if fg, hasFG := s.settledKVGeneration(addr); hasFG && fg.curExists {
 				obj.accountKVGeneration = fg.curGen
 				return
 			}
@@ -518,7 +532,7 @@ func (s *StateDB) readMaxExistingIncarnationForUnbind(addr tcommon.Address, obj 
 		}
 		hasExisting = true
 	}
-	if fg, okFG := s.acceptedKVGeneration(addr); okFG && fg.curExists {
+	if fg, okFG := s.settledKVGeneration(addr); okFG && fg.curExists {
 		if !hasExisting || fg.curGen > maxGen {
 			maxGen = fg.curGen
 		}
@@ -533,7 +547,7 @@ func (s *StateDB) readMaxExistingIncarnationForUnbind(addr tcommon.Address, obj 
 		}
 		hasExisting = true
 	}
-	if st, okSynth := s.acceptedSyntheticOwner(addr); okSynth {
+	if st, okSynth := s.settledSyntheticOwner(addr); okSynth {
 		if !hasExisting || st.gen > maxGen {
 			maxGen = st.gen
 		}
@@ -543,34 +557,28 @@ func (s *StateDB) readMaxExistingIncarnationForUnbind(addr tcommon.Address, obj 
 }
 
 func (s *StateDB) recomputeDurableAbsentGeneration(addr tcommon.Address) (uint64, bool) {
-	revertedPastAccepted := s.domainCaptureRevertedPastAccepted || s.changeSet.revertedPastAccepted
-	if !revertedPastAccepted {
-		if st, ok := s.effectiveCurrentSyntheticOwner(addr); ok {
-			return st.gen, true
+	return s.recomputeDurableAbsentGenerationWithOptions(addr, false)
+}
+
+func (s *StateDB) recomputeDurableAbsentGenerationWithOptions(addr tcommon.Address, allowDeletedLiveOwner bool) (uint64, bool) {
+	// R17-P1-01: effectiveCurrentSyntheticOwner, effectiveLivePublishedOwner,
+	// and effectiveCurrentKVGeneration uniformly skip rollback-invalidated local
+	// layers and fall back to immutable mark-0 copiedPublished.
+	if st, ok := s.effectiveCurrentSyntheticOwner(addr); ok {
+		return st.gen, true
+	}
+	// R14-P1-02 / R15-P1-01 / R16-P1-01 / R16-P1-02 / R17-P3-01: Preserve an
+	// actively live published owner incarnation without advancing it (both on
+	// the publishing StateDB and across nested copies), while deleted/absent
+	// published counters advance by +1. For pre-delete rollback preimages
+	// (allowDeletedLiveOwner=true), honor the pre-delete published live owner
+	// incarnation even while the current wrapper is deleted.
+	if liveGen, isLive := s.effectiveLivePublishedOwner(addr); isLive {
+		if allowDeletedLiveOwner {
+			return liveGen, true
 		}
-		// R14-P1-02 / R15-P1-01 / R16-P1-01 / R16-P1-02: Preserve an actively live
-		// published owner incarnation without advancing it (both on the publishing
-		// StateDB and across nested copies), while deleted/absent published
-		// counters advance by +1.
-		if liveGen, isLive := s.effectiveLivePublishedOwner(addr); isLive {
-			if obj := s.stateObjects[addr]; obj == nil || (!obj.deleted && !obj.selfDestructed) {
-				return liveGen, true
-			}
-		}
-	} else if s.copiedPublished != nil {
-		// R16-P1-03: After rolling back across an accepted flush, local flushed*
-		// state is invalidated; consult only the immutable mark-0 copiedPublished
-		// baseline (plus durable disk below) so rolled-back generations never
-		// contaminate reverted objects.
-		if cg, ok := s.copiedPublished.gens[addr]; ok {
-			if cg.hasSynthetic {
-				return cg.synthetic.gen, true
-			}
-			if cg.liveOwner {
-				if obj := s.stateObjects[addr]; obj == nil || (!obj.deleted && !obj.selfDestructed) {
-					return cg.liveOwnerGen, true
-				}
-			}
+		if obj := s.stateObjects[addr]; obj == nil || (!obj.deleted && !obj.selfDestructed) {
+			return liveGen, true
 		}
 	}
 	durableGen, genExists, genErr := s.readDurableStateKVGeneration(addr)
@@ -578,19 +586,10 @@ func (s *StateDB) recomputeDurableAbsentGeneration(addr tcommon.Address) (uint64
 		s.setError(fmt.Errorf("reload durable kv generation %s on versioned reader unbind: %w", addr.Hex(), genErr))
 		return 0, false
 	}
-	if !revertedPastAccepted {
-		if fg, okFG := s.effectiveCurrentKVGeneration(addr); okFG && fg.curExists {
-			if !genExists || fg.curGen > durableGen {
-				durableGen = fg.curGen
-				genExists = true
-			}
-		}
-	} else if s.copiedPublished != nil {
-		if cg, ok := s.copiedPublished.gens[addr]; ok && cg.hasGen {
-			if !genExists || cg.gen > durableGen {
-				durableGen = cg.gen
-				genExists = true
-			}
+	if fg, okFG := s.effectiveCurrentKVGeneration(addr); okFG && fg.curExists {
+		if !genExists || fg.curGen > durableGen {
+			durableGen = fg.curGen
+			genExists = true
 		}
 	}
 	if genExists {
@@ -934,6 +933,17 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 	collectedWatermark := s.effectiveCollectedWatermark()
 	bindJournalMark := s.versionedBindJournalMark
 	bindPreimageMark := s.versionedBindPreimageMark
+	sessionJournalMark := s.versionedSessionJournalMark
+	if sessionJournalMark < s.changeSet.flushedJournalMark {
+		sessionJournalMark = s.changeSet.flushedJournalMark
+	}
+	if sessionJournalMark > bindJournalMark {
+		sessionJournalMark = bindJournalMark
+	}
+	sessionPreimageMark := s.versionedSessionPreimageMark
+	if sessionPreimageMark > bindPreimageMark {
+		sessionPreimageMark = bindPreimageMark
+	}
 	effectivePriorGen := func(addr tcommon.Address, info *durableAccountRebaseInfo, priorGenDirty, hasOld bool, oldGen uint64, journalIdx int) uint64 {
 		if (curGenDirty[addr] || priorGenDirty) && hasOld {
 			return oldGen
@@ -958,12 +968,17 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 		if st, ok := s.effectiveCurrentSyntheticOwner(addr); ok {
 			return st, true
 		}
-		// R16-P2-01: Preserve accepted synthetic occupancy for bound nil-prev
-		// replacements when an unaccepted disappearance preview temporarily hid
-		// the owner in pending*, while keeping prevSyntheticCandidate dynamic so
-		// promoted disappearances still resolve to absent.
-		if journalIdx >= s.changeSet.flushedJournalMark {
-			return s.acceptedSyntheticOwner(addr)
+		// R16-P2-01 / R17-P1-02: Preserve settled (overlay -> flushed -> copied)
+		// synthetic occupancy for bound nil-prev replacements when an unaccepted
+		// disappearance preview temporarily hid the owner in pending*, while
+		// keeping prevSyntheticCandidate dynamic so promoted disappearances
+		// still resolve to absent.
+		settledMark := s.changeSet.flushedJournalMark
+		if ov := s.changeSet.collectedOverlay; ov != nil && ov.validAtMark > settledMark {
+			settledMark = ov.validAtMark
+		}
+		if journalIdx >= settledMark {
+			return s.settledSyntheticOwner(addr)
 		}
 		return flushedSyntheticOwnerState{}, false
 	}
@@ -1119,7 +1134,36 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 		}
 	}
 
-	var rollbackTaggedPreimages map[tcommon.Address][]int
+	type pendingRollbackPreimage struct {
+		idx                 int
+		shiftedByExplicitRB bool
+	}
+	var rollbackTaggedPreimages map[tcommon.Address][]pendingRollbackPreimage
+	bindRollbackPreimagesToDeletion := func(addr tcommon.Address, dst *[]int) bool {
+		items := rollbackTaggedPreimages[addr]
+		if len(items) == 0 {
+			return false
+		}
+		rb, hasRB := rebasedGens[addr]
+		matGenLoaded := false
+		var matGen uint64
+		hasMatGen := false
+		for _, item := range items {
+			s.storagePreimages[item.idx].terminalDeleteRollbackOnly = true
+			if !item.shiftedByExplicitRB && !(hasRB && rb.implicitOnly) {
+				if !matGenLoaded {
+					matGenLoaded = true
+					matGen, hasMatGen = s.recomputeDurableAbsentGenerationWithOptions(addr, true)
+				}
+				if hasMatGen {
+					s.storagePreimages[item.idx].Generation = matGen
+				}
+			}
+			*dst = append(*dst, item.idx)
+		}
+		delete(rollbackTaggedPreimages, addr)
+		return true
+	}
 	for i, entry := range s.journal.entries {
 		switch e := entry.(type) {
 		case accountChange:
@@ -1290,13 +1334,11 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 					}
 				}
 			}
-			if i >= bindJournalMark && e.fromDelete && len(rollbackTaggedPreimages) > 0 {
-				if indices := rollbackTaggedPreimages[addr]; len(indices) > 0 {
-					// R16-P3-02: Bind rollback-only terminal-delete preimages to
-					// the exact deletion entry that follows them in O(J) single pass.
-					e.promoteRollbackPreimages = append(e.promoteRollbackPreimages, indices...)
+			if i >= sessionJournalMark && e.fromDelete && len(rollbackTaggedPreimages) > 0 {
+				if bindRollbackPreimagesToDeletion(addr, &e.promoteRollbackPreimages) {
+					// R16-P3-02 / R17-P3-02: Bind unpublished session preimages
+					// to the exact following deletion entry in O(J) single pass.
 					s.journal.entries[i] = e
-					delete(rollbackTaggedPreimages, addr)
 				}
 			}
 			if curCodeDirty == nil {
@@ -1304,11 +1346,9 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 			}
 			curCodeDirty[addr] = true
 		case selfDestructChange:
-			if i >= bindJournalMark && !e.prev && len(rollbackTaggedPreimages) > 0 {
-				if indices := rollbackTaggedPreimages[e.address]; len(indices) > 0 {
-					e.promoteRollbackPreimages = append(e.promoteRollbackPreimages, indices...)
+			if i >= sessionJournalMark && !e.prev && len(rollbackTaggedPreimages) > 0 {
+				if bindRollbackPreimagesToDeletion(e.address, &e.promoteRollbackPreimages) {
 					s.journal.entries[i] = e
-					delete(rollbackTaggedPreimages, e.address)
 				}
 			}
 		case contractMetaChange:
@@ -1356,32 +1396,45 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 				e.hasPrevRaw = false
 			}
 		case storagePreimageChange:
-			if len(rebasedGens) > 0 && e.prevLen >= 0 && e.count > 0 {
+			if e.prevLen >= 0 && e.count > 0 {
 				end := e.prevLen + e.count
 				if end > len(s.storagePreimages) {
 					end = len(s.storagePreimages)
 				}
 				for k := e.prevLen; k < end; k++ {
-					s.versionedUnbindPreimageVisits++
 					owner := s.storagePreimages[k].Owner
+					shiftedExplicit := false
 					rb, hasRB := rebasedGens[owner]
-					if !hasRB {
-						continue
-					}
-					if !rb.implicitOnly && rb.startJournalIdx >= 0 && rb.delta > 0 && i > rb.startJournalIdx {
-						s.storagePreimages[k].Generation += rb.delta
-					} else if i >= bindJournalMark && k >= bindPreimageMark {
-						if rb.hasPrefixImplicit && rb.startJournalIdx >= 0 && i < rb.startJournalIdx && s.storagePreimages[k].Generation == rb.fromGen {
-							s.storagePreimages[k].Generation = rb.toGen
-						} else if rb.implicitOnly && s.storagePreimages[k].Generation == rb.fromGen {
-							s.storagePreimages[k].Generation = rb.toGen
-							if rb.terminalDeleteRollbackOnly {
-								s.storagePreimages[k].terminalDeleteRollbackOnly = true
-								if rollbackTaggedPreimages == nil {
-									rollbackTaggedPreimages = make(map[tcommon.Address][]int, 2)
-								}
-								rollbackTaggedPreimages[owner] = append(rollbackTaggedPreimages[owner], k)
+					if hasRB {
+						s.versionedUnbindPreimageVisits++
+						if !rb.implicitOnly && rb.startJournalIdx >= 0 && rb.delta > 0 && i > rb.startJournalIdx {
+							s.storagePreimages[k].Generation += rb.delta
+							shiftedExplicit = true
+						} else if i >= bindJournalMark && k >= bindPreimageMark {
+							if rb.hasPrefixImplicit && rb.startJournalIdx >= 0 && i < rb.startJournalIdx && s.storagePreimages[k].Generation == rb.fromGen {
+								s.storagePreimages[k].Generation = rb.toGen
+							} else if rb.implicitOnly && s.storagePreimages[k].Generation == rb.fromGen {
+								s.storagePreimages[k].Generation = rb.toGen
 							}
+						} else if rb.implicitOnly && rb.terminalDeleteRollbackOnly && i >= sessionJournalMark && k >= sessionPreimageMark && s.storagePreimages[k].Generation == rb.fromGen {
+							s.storagePreimages[k].Generation = rb.toGen
+						}
+					}
+					// R16-P3-02 / R17-P3-02: Track every unpublished durable-absent
+					// preimage recorded within the active non-detached versioned
+					// session (across direct R1->R2 rebinds and Delete+CreateAccount
+					// cycles) so any subsequent deletion entry in the same session
+					// tags it terminalDeleteRollbackOnly and binds its promotion to
+					// that exact deletion's rollback.
+					if i >= sessionJournalMark && k >= sessionPreimageMark && !s.storagePreimages[k].terminalDeleteRollbackOnly {
+						if info, ok := loadDurable(owner); ok && !info.exists {
+							if rollbackTaggedPreimages == nil {
+								rollbackTaggedPreimages = make(map[tcommon.Address][]pendingRollbackPreimage, 2)
+							}
+							rollbackTaggedPreimages[owner] = append(rollbackTaggedPreimages[owner], pendingRollbackPreimage{
+								idx:                 k,
+								shiftedByExplicitRB: shiftedExplicit,
+							})
 						}
 					}
 				}

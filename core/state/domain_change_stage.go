@@ -36,8 +36,12 @@ func (s *StateDB) BeginDomainChangeStageWithConfig(writer ethdb.KeyValueWriter, 
 	if txRange.EndTxNum < txRange.BeginTxNum {
 		return nil, fmt.Errorf("state domain change stage: invalid tx range for block %d: [%d,%d]", txRange.BlockNum, txRange.BeginTxNum, txRange.EndTxNum)
 	}
-	if (s.domainCaptureRevertedPastAccepted || s.changeSet.revertedPastAccepted) && s.journal.length() > 0 {
-		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage after snapshot revert below accepted mark %d with %d surviving journal entries; use BeginDomainChangeStageFromMark", s.domainCaptureRevertedAcceptedMark, s.journal.length())
+	hasSurvivingWork := s.journal.length() > 0 || len(s.domainChangeNoJournalAccounts) > 0 || len(s.domainChangeNoJournalKVs) > 0
+	if (s.domainCaptureRevertedPastAccepted || s.changeSet.revertedPastAccepted) && hasSurvivingWork {
+		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage after snapshot revert below accepted mark %d with surviving work; use BeginDomainChangeStageFromMark", s.domainCaptureRevertedAcceptedMark)
+	}
+	if s.domainCaptureReconstructPending || s.changeSet.reconstructPrefixPending {
+		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage while reconstructed journal prefix starting at mark %d remains un-flushed; flush existing capture or use BeginDomainChangeStageFromMark", s.domainCaptureReconstructStartMark)
 	}
 	s.BeginDomainChangeJournalCapture(writer, txRange.BlockNum, tcommon.Hash(txRange.BlockHash), txRange.BeginTxNum, txRange.EndTxNum)
 	return &DomainChangeStage{
@@ -122,6 +126,8 @@ func (s *DomainChangeStage) FlushFinal() error {
 		return err
 	}
 	if len(s.pending) == 0 {
+		s.state.domainCaptureHasUnpublishedStage = false
+		s.state.domainCaptureUnpublishedStageStartMark = 0
 		return nil
 	}
 	if s.publisher == nil {
@@ -135,6 +141,8 @@ func (s *DomainChangeStage) FlushFinal() error {
 		return err
 	}
 	s.pending = nil
+	s.state.domainCaptureHasUnpublishedStage = false
+	s.state.domainCaptureUnpublishedStageStartMark = 0
 	return nil
 }
 
@@ -158,6 +166,8 @@ func (s *DomainChangeStage) CollectFinal() ([]*rawdb.StateDomainChange, StateDom
 	}
 	changes := s.pending
 	s.pending = nil
+	s.state.domainCaptureHasUnpublishedStage = false
+	s.state.domainCaptureUnpublishedStageStartMark = 0
 	arena := s.state.detachDomainChangeArena()
 	var release func()
 	if arena != nil {
@@ -170,8 +180,8 @@ func (s *DomainChangeStage) collectPending(mark int, txNum uint64) error {
 	if err := s.checkActive(); err != nil {
 		return err
 	}
-	if s.state.changeSet.enabled && !s.state.changeSet.captureAtCommit && s.state.changeSet.reconstructPrefixPending && mark > s.state.changeSet.reconstructStartMark {
-		return fmt.Errorf("state domain change stage: mark %d skips surviving reconstructed journal prefix starting at mark %d", mark, s.state.changeSet.reconstructStartMark)
+	if s.state.changeSet.enabled && !s.state.changeSet.captureAtCommit && (s.state.domainCaptureReconstructPending || s.state.changeSet.reconstructPrefixPending) && mark > s.state.domainCaptureReconstructStartMark {
+		return fmt.Errorf("state domain change stage: mark %d skips surviving reconstructed journal prefix starting at mark %d", mark, s.state.domainCaptureReconstructStartMark)
 	}
 	if s.state.changeSet.enabled && !s.state.changeSet.captureAtCommit && s.state.hasUnacceptedPreviewBefore(mark) {
 		return fmt.Errorf("state domain change stage: mark %d skips unaccepted preview past journalMark %d", mark, s.state.changeSet.journalMark)
@@ -184,6 +194,12 @@ func (s *DomainChangeStage) collectPending(mark int, txNum uint64) error {
 	}
 	s.pending = pending
 	s.state.finishDomainChangeFlush()
+	if len(s.pending) > 0 {
+		if !s.state.domainCaptureHasUnpublishedStage || mark < s.state.domainCaptureUnpublishedStageStartMark {
+			s.state.domainCaptureHasUnpublishedStage = true
+			s.state.domainCaptureUnpublishedStageStartMark = mark
+		}
+	}
 	return nil
 }
 

@@ -2341,19 +2341,19 @@ func (s *StateDB) nextAccountKVGenerationWithDurable(owner tcommon.Address, prev
 	}
 	durableGen, durableExists = gen, ok
 	if s.transactionVersionedReader == nil {
-		// R13-P1-01 / R14-P1-03 / R15-P1-02 / R15-P1-04: Consult BOTH the
-		// current chronological effective generation/synthetic occupancy (which
-		// honors newer flushed/ov/pending supersessions over copiedPublished)
-		// AND the accepted (flushed/copied) occupancy floor so an unaccepted
-		// disappearance preview cannot hide an accepted owner from unbound
-		// replacement.
+		// R13-P1-01 / R14-P1-03 / R15-P1-02 / R15-P1-04 / R17-P1-01 / R17-P1-02:
+		// Consult BOTH the current chronological effective generation/synthetic
+		// occupancy AND the settled (overlay -> flushed -> copied) occupancy
+		// floor so an unaccepted disappearance preview cannot hide a settled or
+		// accepted owner from unbound replacement while rollback-invalidated
+		// local layers are uniformly excluded.
 		if fg, okFG := s.effectiveCurrentKVGeneration(owner); okFG && fg.curExists {
 			if !ok || fg.curGen > gen {
 				gen = fg.curGen
 				ok = true
 			}
 		}
-		if fg, okFG := s.acceptedKVGeneration(owner); okFG && fg.curExists {
+		if fg, okFG := s.settledKVGeneration(owner); okFG && fg.curExists {
 			if !ok || fg.curGen > gen {
 				gen = fg.curGen
 				ok = true
@@ -2365,7 +2365,7 @@ func (s *StateDB) nextAccountKVGenerationWithDurable(owner tcommon.Address, prev
 				ok = true
 			}
 		}
-		if st, okSynth := s.acceptedSyntheticOwner(owner); okSynth {
+		if st, okSynth := s.settledSyntheticOwner(owner); okSynth {
 			if !ok || st.gen > gen {
 				gen = st.gen
 				ok = true
@@ -2832,7 +2832,7 @@ func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDoma
 	s.recordAccountKVWrite(obj.address, domain, key)
 	if journal {
 		s.appendAccountKVJournalChange(obj, domain, key, mk, dirty, prevDirty, prevValue, prevExists, prevLoaded)
-	} else if s.changeSet.enabled && !s.changeSet.captureAtCommit {
+	} else if (s.changeSet.enabled && !s.changeSet.captureAtCommit) || s.domainCaptureRevertedPastAccepted || s.domainCaptureReconstructPending {
 		s.domainChangeNoJournalKVs = append(s.domainChangeNoJournalKVs, kvFinalDomainTouch{
 			journalPos: s.journal.length(),
 			change:     kvChange{address: obj.address, mapKey: mk, hadEntry: dirty, prevEntry: prevDirty},
