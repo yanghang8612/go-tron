@@ -7,7 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/types"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestGtronRestartOnlyRequiresTarget(t *testing.T) {
@@ -47,4 +51,49 @@ func TestGtronRestartOnlyClosesBeforeListeners(t *testing.T) {
 	if got := rawdb.ReadHeadBlockHash(db); got != fixture.blocks[0].Hash() {
 		t.Fatalf("durable head = %s, want %s", got.Hex(), fixture.blocks[0].Hash().Hex())
 	}
+}
+
+func TestGtronRestartFromRejectsBadWitnessSignature(t *testing.T) {
+	fixture := seedStoredReplayTestDatadir(t, false)
+	// First advance the datadir cleanly to block 2 without history so
+	// --sync.restart-from takes the reset+replay path.
+	if err := gtron(storedReplayTestContext(t, append(fixture.args(filepath.Join(t.TempDir(), "replay.jsonl"), "2"), "--history.enabled=false")...)); err != nil {
+		t.Fatalf("seed head at block 2: %v", err)
+	}
+	// Strip WitnessSignature from stored block 1. Block hashes commit only to
+	// BlockHeader.RawData, so hash chaining stays intact while DPoS signature
+	// verification during reset+replay must reject block 1.
+	db, err := openPebbleDB(makeDBFlagSet(t, nil), chainDataDir(fixture.dir))
+	if err != nil {
+		t.Fatalf("open fixture db: %v", err)
+	}
+	corruptedPB := proto.Clone(fixture.blocks[0].Proto()).(*corepb.Block)
+	corruptedPB.BlockHeader.WitnessSignature = nil
+	corruptedBlock1 := types.NewBlockFromPB(corruptedPB)
+	if corruptedBlock1.Hash() != fixture.blocks[0].Hash() {
+		storedReplayTestClose(t, db)
+		t.Fatalf("corrupted block 1 hash changed: got %s want %s", corruptedBlock1.Hash().Hex(), fixture.blocks[0].Hash().Hex())
+	}
+	if err := rawdb.WriteBlock(db, corruptedBlock1); err != nil {
+		storedReplayTestClose(t, db)
+		t.Fatalf("write corrupted block 1: %v", err)
+	}
+	storedReplayTestClose(t, db)
+
+	args := []string{
+		"--datadir", fixture.dir,
+		"--genesis", fixture.genesisPath,
+		"--history.enabled=false",
+		"--sync.restart-from", "2",
+		"--sync.restart-only",
+		"--freezer.disable",
+		"--db.cache", "32",
+		"--db.memtable", "8",
+		"--state.trie.cache", "0",
+	}
+	err = gtron(storedReplayTestContext(t, args...))
+	if err == nil || !strings.Contains(err.Error(), dpos.ErrInvalidSignature.Error()) {
+		t.Fatalf("restart-from bad witness signature error = %v, want %q", err, dpos.ErrInvalidSignature.Error())
+	}
+	assertStoredReplayNoNodeKey(t, fixture.dir)
 }

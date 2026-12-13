@@ -878,13 +878,7 @@ var app = &cli.App{
 		}
 		nodeLog.Info("Starting gtron", "version", version.ClientCodeVersion(), "protocol", version.ProtocolVersion)
 		nodeLog.Debug("Startup arguments",
-			"command", log.RedactArgs(os.Args,
-				"witness.key",
-				"witness.keys-file",
-				"snapshot.signing-key",
-				"snapshot.signing-key-file",
-				"snapshot.catalog-signing-key-file",
-				"snapshot.url"))
+			"command", redactStartupArgs(os.Args))
 		if ctx.Bool(metricsEnabledFlag.Name) {
 			enableMetrics()
 		}
@@ -1403,6 +1397,29 @@ func gtron(ctx *cli.Context) error {
 		"saveCancelAllUnfreezeV2Details", cfg.SaveCancelAllUnfreezeV2Details,
 		"speculativeVMRequested", parallelVMRequested,
 		"eventLogVersion", eventLogVersion)
+	// Create DPoS engine and wire it into the chain for header verification
+	// in applyBlock (signature recovery, scheduled-witness match, post-fork
+	// timestamp alignment). Without SetEngine, applyBlock skips verification —
+	// fine for tests but not for production. Wire it and the read-only cold
+	// snapshot readers before --sync.restart-from so offline rewind/replay
+	// enforces identical DPoS verification and cold-reader coverage as live sync.
+	engine := dpos.New(bc)
+	bc.SetEngine(engine)
+
+	bc.SetStateCodeColdHistory(stateSnapshotManager)
+	bc.ChainDB().SetChainIndexReader(stateSnapshotManager)
+	bc.ChainDB().SetBalanceTraceReader(stateSnapshotManager)
+	bc.ChainDB().SetSectionBloomReader(stateSnapshotManager)
+	stateSnapshotManager.SetEventLogCanonicalSource(newStateSnapshotChainSource(bc))
+	bc.ChainDB().SetEventLogReader(stateSnapshotManager)
+	if manifest := stateSnapshotManager.Manifest(); manifest != nil {
+		nodeLog.Info("State snapshots loaded",
+			"segments", len(manifest.Segments),
+			"fromTx", manifest.VisibleTxStart,
+			"toTx", manifest.VisibleTxEnd,
+			"dir", stateSnapshotDir)
+	}
+
 	if ctx.IsSet("sync.restart-from") {
 		target := ctx.Uint64("sync.restart-from")
 		var restartAncient rawdb.AncientWriter
@@ -1440,30 +1457,10 @@ func gtron(ctx *cli.Context) error {
 		return bc.DynProps().AllowHardenExchangeCalculation()
 	})
 
-	// Create DPoS engine and wire it into the chain for header verification
-	// in applyBlock (signature recovery, scheduled-witness match, post-fork
-	// timestamp alignment). Without SetEngine, applyBlock skips verification —
-	// fine for tests but not for production.
-	engine := dpos.New(bc)
-	bc.SetEngine(engine)
-
 	// Create backend + API server
 	backend := core.NewTronBackend(bc, pool)
 	backend.SetConstantCallTimeout(time.Duration(cfg.ConstantCallTimeoutMs) * time.Millisecond)
-	bc.SetStateCodeColdHistory(stateSnapshotManager)
-	bc.ChainDB().SetChainIndexReader(stateSnapshotManager)
-	bc.ChainDB().SetBalanceTraceReader(stateSnapshotManager)
-	bc.ChainDB().SetSectionBloomReader(stateSnapshotManager)
-	stateSnapshotManager.SetEventLogCanonicalSource(newStateSnapshotChainSource(bc))
-	bc.ChainDB().SetEventLogReader(stateSnapshotManager)
 	backend.SetStateColdHistory(stateSnapshotManager)
-	if manifest := stateSnapshotManager.Manifest(); manifest != nil {
-		nodeLog.Info("State snapshots loaded",
-			"segments", len(manifest.Segments),
-			"fromTx", manifest.VisibleTxStart,
-			"toTx", manifest.VisibleTxEnd,
-			"dir", stateSnapshotDir)
-	}
 	if ctx.IsSet(syncReplayStoredToFlag.Name) {
 		return runStoredReplay(ctx, bc, chainConfig.HistoryEnabled, func() error {
 			closeStores()
@@ -1472,6 +1469,50 @@ func gtron(ctx *cli.Context) error {
 	}
 	bc.SetFlushSolidifiedOnClose(true)
 	backend.SetMaxLogBlockRange(cfg.RPCMaxLogBlockRange)
+
+	var (
+		startupComplete    bool
+		netServicesStarted bool
+		jrpcLifecycle      *onceStopLifecycle
+		broadcaster        *tnet.BroadcastService
+		handler            *tnet.TronHandler
+		syncService        *tnet.SyncService
+		discSvc            *discover.Service
+	)
+	defer func() {
+		if startupComplete {
+			return
+		}
+		var stopJSONRPC func() error
+		if jrpcLifecycle != nil {
+			stopJSONRPC = jrpcLifecycle.Stop
+		}
+		var stopDisc func()
+		if discSvc != nil {
+			stopDisc = discSvc.Stop
+		}
+		var stopBroadcaster, stopHandler, stopSync func()
+		if broadcaster != nil {
+			stopBroadcaster = broadcaster.Stop
+		}
+		if handler != nil {
+			stopHandler = handler.Stop
+		}
+		if syncService != nil {
+			stopSync = syncService.Stop
+		}
+		runStartupFailureTeardown(startupTeardownHooks{
+			netServicesStarted: netServicesStarted,
+			stopBroadcaster:    stopBroadcaster,
+			stopHandler:        stopHandler,
+			stopSyncService:    stopSync,
+			stopDiscovery:      stopDisc,
+			stopJSONRPC:        stopJSONRPC,
+			closeBlockchain:    bc.Close,
+			closeStores:        closeStores,
+		})
+	}()
+
 	apiServer := tronapi.NewServerWithOptions(backend, cfg.HTTPPort, tronapi.ServerOptions{
 		RateLimiter:    rateLimitMgr,
 		MaxRequestSize: cfg.RPCMaxRequestSize,
@@ -1486,20 +1527,20 @@ func gtron(ctx *cli.Context) error {
 		MaxRequestSize:  cfg.RPCMaxRequestSize,
 		RateLimiter:     rateLimitMgr,
 	})
+	jrpcLifecycle = newOnceStopLifecycle(jrpcServer)
 	grpcServer := grpcapi.NewServerWithOptions(backend, fmt.Sprintf(":%d", cfg.GRPCPort), grpcapi.ServerOptions{
 		MaxConcurrentStreams: uint32(cfg.GRPCMaxConcurrentStreams),
 		RateLimiter:          rateLimitMgr,
 	})
 
 	// Create P2P layer
-	broadcaster := tnet.NewBroadcastService(nil)
-	handler := tnet.NewTronHandler(bc, pool, broadcaster)
+	broadcaster = tnet.NewBroadcastService(nil)
+	handler = tnet.NewTronHandler(bc, pool, broadcaster)
 	handler.SetPbftAgreeNodeCount(cfg.PbftAgreeNodeCount)
-	syncService := tnet.NewSyncService(bc, handler)
+	syncService = tnet.NewSyncService(bc, handler)
 	if ctx.IsSet("sync.stop-at") {
 		stopHeight := ctx.Uint64("sync.stop-at")
 		if bc.CurrentBlock().Number() > stopHeight {
-			closeStores()
 			return fmt.Errorf("--sync.stop-at %d is below current head %d", stopHeight, bc.CurrentBlock().Number())
 		}
 		syncService.SetStopAtHeight(stopHeight)
@@ -1509,7 +1550,6 @@ func gtron(ctx *cli.Context) error {
 
 	nodeID, err := node.LoadOrCreateNodeID(cfg.DataDir)
 	if err != nil {
-		closeStores()
 		return fmt.Errorf("load node ID: %w", err)
 	}
 
@@ -1518,7 +1558,6 @@ func gtron(ctx *cli.Context) error {
 	externalIP := strings.TrimSpace(cfg.ExternalIP)
 	externalIPv6 := strings.TrimSpace(cfg.ExternalIPv6)
 	if err := validateExternalIPs(externalIP, externalIPv6); err != nil {
-		closeStores()
 		return err
 	}
 	if !cfg.EnableIPv6 && externalIPv6 != "" {
@@ -1526,7 +1565,6 @@ func gtron(ctx *cli.Context) error {
 		externalIPv6 = ""
 	}
 	if err := validateDNSTreeURLs(cfg.DNSTreeURLs); err != nil {
-		closeStores()
 		return err
 	}
 	isCustomOrDev := ctx.String("genesis") != "" || ctx.Bool("dev")
@@ -1562,11 +1600,10 @@ func gtron(ctx *cli.Context) error {
 	if discoverPort == 0 {
 		discoverPort = cfg.P2PPort
 	}
-	discSvc, err := discover.NewServiceWithIPv6(
+	discSvc, err = discover.NewServiceWithIPv6(
 		fmt.Sprintf(":%d", discoverPort), nodeID, networkID, cfg.EnableIPv6, nil,
 	)
 	if err != nil {
-		closeStores()
 		return fmt.Errorf("create discovery service: %w", err)
 	}
 	discSvc.SetEnableIPv6(cfg.EnableIPv6)
@@ -1577,21 +1614,6 @@ func gtron(ctx *cli.Context) error {
 		discSvc.SetExternalIPv6(externalIPv6)
 	}
 	discSvc.SetTablePath(filepath.Join(cfg.DataDir, "p2p-discover-nodes.json"))
-
-	startupComplete := false
-	netServicesStarted := false
-	defer func() {
-		if startupComplete {
-			return
-		}
-		if netServicesStarted {
-			broadcaster.Stop()
-			handler.Stop()
-			syncService.Stop()
-		}
-		discSvc.Stop()
-		closeStores()
-	}()
 
 	// Built-in bootstrap nodes and DNS discovery trees are fed into discovery /
 	// P2P servers so the node can find peers even when no --seednode is set or
@@ -1741,7 +1763,6 @@ func gtron(ctx *cli.Context) error {
 	// Create node and register services
 	stack, err := node.New(cfg)
 	if err != nil {
-		closeStores()
 		return err
 	}
 	stack.RegisterLifecycle(p2pServer)
@@ -1756,7 +1777,7 @@ func gtron(ctx *cli.Context) error {
 		}))
 	}
 	stack.RegisterLifecycle(apiServer)
-	stack.RegisterLifecycle(jrpcServer)
+	stack.RegisterLifecycle(jrpcLifecycle)
 	if cfg.GRPCPort > 0 {
 		stack.RegisterLifecycle(grpcServer)
 	}
@@ -1855,7 +1876,6 @@ func gtron(ctx *cli.Context) error {
 		historyMode := chainConfig.EffectiveHistoryMode()
 		coldStateSnapshotsEnabled := (historyMode == params.HistoryModeSnap || historyMode == params.HistoryModeArchive) && chainConfig.HistoryEnabled
 		if historyBacklog.enabled && !coldStateSnapshotsEnabled {
-			closeStores()
 			return fmt.Errorf("history backlog admission requires enabled cold state history")
 		}
 		var pressureProbe func(context.Context) (statesnapshots.HistoryPressure, error)
@@ -1863,7 +1883,6 @@ func gtron(ctx *cli.Context) error {
 		if coldStateSnapshotsEnabled {
 			probe, limits, err := makeRuntimeHistoryPressure(ctx, db, dbPath, stateSnapshotDir, snapshotETL.TempDir)
 			if err != nil {
-				closeStores()
 				return err
 			}
 			pressureProbe, pressureLimits = probe.read, limits
@@ -2007,7 +2026,6 @@ func gtron(ctx *cli.Context) error {
 		})
 		stack.RegisterLifecycle(domainLifecycle)
 		if err := configureRuntimeHistoryBacklog(syncService, bc, prunePolicy.HistoryWindow, historyBacklog); err != nil {
-			closeStores()
 			return err
 		}
 		if historyBacklog.enabled {
@@ -2093,7 +2111,6 @@ func gtron(ctx *cli.Context) error {
 			"catalogGrace", log.Duration(snapshotCatalogGrace))
 	} else {
 		if historyBacklog.enabled {
-			closeStores()
 			return fmt.Errorf("history backlog admission requires the cold state snapshot lifecycle")
 		}
 		nodeLog.Warn("State history capture disabled via --history.enabled=false; /walletsolidity/* and historical state queries below head will fail", "mode", chainConfig.EffectiveHistoryMode())
@@ -2201,7 +2218,6 @@ func gtron(ctx *cli.Context) error {
 	if ctx.Bool("witness") {
 		key := witnessKey
 		if key == nil {
-			closeStores()
 			return fmt.Errorf("witness key: not configured")
 		}
 		// Load optional multi-SR keys from --witness.keys-file so both the
@@ -2216,7 +2232,6 @@ func gtron(ctx *cli.Context) error {
 		if path := ctx.String("witness.keys-file"); path != "" {
 			extra, err := parseWitnessKeysFile(path)
 			if err != nil {
-				closeStores()
 				return fmt.Errorf("witness keys file: %w", err)
 			}
 			for _, ek := range extra {
@@ -2246,11 +2261,9 @@ func gtron(ctx *cli.Context) error {
 				(dp != nil && (dp.AllowShieldedTransaction() || dp.AllowShieldedTrc20Transaction()))
 			if needSapling {
 				if !zksnark.Available() {
-					closeStores()
 					return fmt.Errorf("witness mode on shielded-enabled network requires a sapling-enabled build (rebuild with `make gtron`, CGO_ENABLED=1 -tags=sapling): %w", zksnark.ErrPedersenUnimplemented)
 				}
 				if err := zksnark.CheckProofParams(); err != nil {
-					closeStores()
 					return fmt.Errorf("witness mode on shielded-enabled network requires sapling-{spend,output}.params: %w", err)
 				}
 			}
@@ -2294,7 +2307,6 @@ func gtron(ctx *cli.Context) error {
 
 		tuning, err := resolveProducerTuning(ctx)
 		if err != nil {
-			closeStores()
 			return err
 		}
 
@@ -2318,7 +2330,6 @@ func gtron(ctx *cli.Context) error {
 				EnableIPv6:        cfg.EnableIPv6,
 			})
 			if err != nil {
-				closeStores()
 				return fmt.Errorf("backup manager: %w", err)
 			}
 			prod.SetBackupManager(bm)
@@ -2406,11 +2417,6 @@ func gtron(ctx *cli.Context) error {
 	handler.Stop()
 	syncService.Stop()
 	stack.Stop()
-	var shutdownErr error
-	if err := chainFreezerVerificationCache.Flush(); err != nil {
-		shutdownErr = errors.Join(shutdownErr, err)
-		nodeLog.Warn("Freezer verify cache flush failed", "err", err)
-	}
 	var shutdownHead uint64
 	if head := bc.CurrentBlock(); head != nil {
 		shutdownHead = head.Number()
@@ -2418,18 +2424,127 @@ func gtron(ctx *cli.Context) error {
 	// Flush the BlockChain's per-block buffer before closing the underlying
 	// store so LastBlock, state roots, and latest-domain rows restart from the
 	// same head.
-	if err := bc.Close(); err != nil {
-		shutdownErr = errors.Join(shutdownErr, err)
-		nodeLog.Error("Blockchain close failed", "err", err)
+	return finalizeNodeShutdown(
+		shutdownStart,
+		shutdownHead,
+		chainFreezerVerificationCache.Flush,
+		bc.Close,
+		func() error {
+			closeStores()
+			return storesCloseErr
+		},
+	)
+}
+
+var startupSensitiveArgFlags = []string{
+	"witness.key",
+	"witness.keys-file",
+	"backup.auth-key",
+	"snapshot.signing-key",
+	"snapshot.signing-key-file",
+	"snapshot.catalog-signing-key-file",
+	"snapshot.url",
+}
+
+func redactStartupArgs(argv []string) []string {
+	return log.RedactArgs(argv, startupSensitiveArgFlags...)
+}
+
+type onceStopLifecycle struct {
+	node.Lifecycle
+	stopOnce sync.Once
+	stopErr  error
+}
+
+func newOnceStopLifecycle(lc node.Lifecycle) *onceStopLifecycle {
+	if lc == nil {
+		return nil
 	}
-	closeStores()
-	shutdownErr = errors.Join(shutdownErr, storesCloseErr)
+	return &onceStopLifecycle{Lifecycle: lc}
+}
+
+func (l *onceStopLifecycle) Stop() error {
+	if l == nil || l.Lifecycle == nil {
+		return nil
+	}
+	l.stopOnce.Do(func() {
+		l.stopErr = l.Lifecycle.Stop()
+	})
+	return l.stopErr
+}
+
+type startupTeardownHooks struct {
+	netServicesStarted bool
+	stopBroadcaster    func()
+	stopHandler        func()
+	stopSyncService    func()
+	stopDiscovery      func()
+	stopJSONRPC        func() error
+	closeBlockchain    func() error
+	closeStores        func()
+}
+
+func runStartupFailureTeardown(h startupTeardownHooks) {
+	if h.netServicesStarted {
+		if h.stopBroadcaster != nil {
+			h.stopBroadcaster()
+		}
+		if h.stopHandler != nil {
+			h.stopHandler()
+		}
+		if h.stopSyncService != nil {
+			h.stopSyncService()
+		}
+	}
+	if h.stopDiscovery != nil {
+		h.stopDiscovery()
+	}
+	if h.stopJSONRPC != nil {
+		if err := h.stopJSONRPC(); err != nil {
+			nodeLog.Warn("JSON-RPC startup-failure stop failed", "err", err)
+		}
+	}
+	if h.closeBlockchain != nil {
+		if err := h.closeBlockchain(); err != nil {
+			nodeLog.Warn("Blockchain startup-failure close failed", "err", err)
+		}
+	}
+	if h.closeStores != nil {
+		h.closeStores()
+	}
+}
+
+func finalizeNodeShutdown(
+	shutdownStart time.Time,
+	shutdownHead uint64,
+	flushVerifyCache func() error,
+	closeBlockchain func() error,
+	closeStores func() error,
+) error {
+	var shutdownErr error
+	if flushVerifyCache != nil {
+		if err := flushVerifyCache(); err != nil {
+			shutdownErr = errors.Join(shutdownErr, err)
+			nodeLog.Warn("Freezer verify cache flush failed", "err", err)
+		}
+	}
+	if closeBlockchain != nil {
+		if err := closeBlockchain(); err != nil {
+			shutdownErr = errors.Join(shutdownErr, err)
+			nodeLog.Error("Blockchain close failed", "err", err)
+		}
+	}
+	if closeStores != nil {
+		if err := closeStores(); err != nil {
+			shutdownErr = errors.Join(shutdownErr, err)
+		}
+	}
 	if shutdownErr != nil {
 		nodeLog.Warn("Shutdown completed with errors", "head", shutdownHead, "err", shutdownErr, "elapsed", log.Duration(time.Since(shutdownStart)))
 	} else {
 		nodeLog.Info("Shutdown complete", "head", shutdownHead, "elapsed", log.Duration(time.Since(shutdownStart)))
 	}
-	return nil
+	return shutdownErr
 }
 
 // An indexed prefix may legitimately lag the executed head. The constructor
