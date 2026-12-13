@@ -60,6 +60,7 @@ type Options struct {
 	Stores                 []string
 	ExcludeStores          []string
 	CheckpointDir          string
+	CheckpointFingerprint  string
 	Network                string // "", "auto", "mainnet", "nile"
 	ChainDB                *rawdb.ChainDB
 	CodeColdHistory        state.StateCodeColdHistoryAtOrBefore
@@ -370,6 +371,7 @@ type comparer struct {
 	differencesByStoreKind map[string]int
 	includeStores          map[string]struct{}
 	excludeStores          map[string]struct{}
+	checkpointBase         storeCheckpointMeta
 	isNile                 bool
 	energyLimitForkBlock   int64
 	hasEnergyLimitFork     bool
@@ -570,8 +572,12 @@ func Compare(gtron ethdb.KeyValueStore, java *JavaStores, opts Options) (*Report
 	if opts.MaxDifferences <= 0 {
 		opts.MaxDifferences = 100
 	}
+	includeStores, excludeStores, selectedStores, err := resolveStoreSelection(opts.OnlyStore, opts.Stores, opts.ExcludeStores)
+	if err != nil {
+		return nil, err
+	}
 	if opts.OnlyStore != "" {
-		opts.Stores = append(opts.Stores, opts.OnlyStore)
+		opts.Stores = append(append([]string(nil), opts.Stores...), opts.OnlyStore)
 	}
 	chainDB := opts.ChainDB
 	if chainDB == nil {
@@ -579,8 +585,8 @@ func Compare(gtron ethdb.KeyValueStore, java *JavaStores, opts Options) (*Report
 	}
 	c := &comparer{
 		opts:          opts,
-		includeStores: normalizeStoreSet(opts.Stores),
-		excludeStores: normalizeStoreSet(opts.ExcludeStores),
+		includeStores: includeStores,
+		excludeStores: excludeStores,
 		chain:         chainDB,
 		report: &Report{
 			Height:            opts.Height,
@@ -612,18 +618,17 @@ func Compare(gtron ethdb.KeyValueStore, java *JavaStores, opts Options) (*Report
 	if gtronHeadNum != opts.Height || javaHeadNum != opts.Height {
 		return nil, fmt.Errorf("height guard failed: requested=%d gtron_head=%d java_head=%d", opts.Height, gtronHeadNum, javaHeadNum)
 	}
+	c.checkpointBase = c.buildCheckpointMetaBase(gtron, chainDB, java)
 
 	// Fast path when only storage-row is selected (matches existing --only-store behavior).
-	if len(c.includeStores) == 1 {
-		if _, ok := c.includeStores["storage-row"]; ok {
-			if err := c.runStore("storage-row", func() error {
-				return c.compareStorageRows(gtron, java.Store("storage-row"), java.Store("contract"))
-			}); err != nil {
-				return nil, err
-			}
-			c.finalizeDifferenceSamples()
-			return c.report, nil
+	if len(selectedStores) == 1 && equalStoreName(selectedStores[0], "storage-row") {
+		if err := c.runStore("storage-row", func() error {
+			return c.compareStorageRows(gtron, java.Store("storage-row"), java.Store("contract"))
+		}); err != nil {
+			return nil, err
 		}
+		c.finalizeDifferenceSamples()
+		return c.report, nil
 	}
 
 	statedb, err := c.newStateDB(gtron)
@@ -724,21 +729,126 @@ func (c *comparer) detectNetwork(chainDB *rawdb.ChainDB, java *JavaStores) {
 	}
 }
 
+func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *rawdb.ChainDB, java *JavaStores) storeCheckpointMeta {
+	meta := storeCheckpointMeta{
+		Version:                storeCheckpointVersion,
+		Height:                 c.opts.Height,
+		GtronHead:              c.report.GtronHead,
+		JavaHead:               c.report.JavaHead,
+		Network:                c.report.Network,
+		ReverseAccounts:        c.opts.ReverseAccounts,
+		ReverseStores:          c.opts.ReverseStores,
+		StorageMode:            normalizeStorageMode(c.opts.StorageMode),
+		CodeColdHistory:        c.opts.CodeColdHistory != nil,
+		CodeColdTxNum:          c.opts.CodeColdTxNum,
+		MaxDifferences:         c.opts.MaxDifferences,
+		MaxDifferencesPerStore: c.opts.MaxDifferencesPerStore,
+		CheckpointFingerprint:  c.opts.CheckpointFingerprint,
+	}
+	if c.opts.AsOfMeta != nil {
+		asOfCopy := *c.opts.AsOfMeta
+		meta.AsOf = &asOfCopy
+	}
+	if chainDB != nil {
+		var gtronTarget tcommon.Hash
+		if h, ok, err := chainDB.BlockHashByNumberStrict(c.opts.Height); err == nil && ok && h != (tcommon.Hash{}) {
+			gtronTarget = h
+		} else if h := rawdb.ReadHeadBlockHash(gtron); h != (tcommon.Hash{}) {
+			gtronTarget = h
+		}
+		if gtronTarget != (tcommon.Hash{}) {
+			meta.GtronTargetBlockHash = gtronTarget.Hex()
+			if root := rawdb.ReadBlockStateRoot(chainDB, gtronTarget); root != (tcommon.Hash{}) {
+				meta.GtronStateRoot = root.Hex()
+			}
+		}
+		if g0, ok, err := chainDB.BlockHashByNumberStrict(0); err == nil && ok && g0 != (tcommon.Hash{}) {
+			meta.GtronGenesisHash = g0.Hex()
+		}
+	}
+	if gtron != nil {
+		if head, ok, err := rawdb.ReadStateCommitmentHead(gtron); err == nil && ok {
+			meta.GtronMuHashRoot = fmt.Sprintf("%d:%s:%s", head.BlockNum, head.BlockHash.Hex(), head.Root.Hex())
+		}
+	}
+	if java != nil {
+		meta.JavaRoot = java.Root
+		meta.JavaEngine = java.Engine
+		meta.JavaSplitBlockNum = java.SplitBlockNum
+		if len(java.WALRecoveredStores) > 0 {
+			meta.JavaWALRecoveredStores = make(map[string]int, len(java.WALRecoveredStores))
+			for k, v := range java.WALRecoveredStores {
+				meta.JavaWALRecoveredStores[k] = v
+			}
+		}
+		if java.BlockIndex != nil {
+			var num [8]byte
+			binary.BigEndian.PutUint64(num[:], c.opts.Height)
+			if id, err := java.BlockIndex.Get(num[:]); err == nil && len(id) > 0 {
+				meta.JavaTargetBlockHash = hex.EncodeToString(id)
+			}
+			var zero [8]byte
+			if id, err := java.BlockIndex.Get(zero[:]); err == nil && len(id) > 0 {
+				meta.JavaGenesisHash = hex.EncodeToString(id)
+			}
+		}
+		if meta.JavaTargetBlockHash == "" && java.Properties != nil {
+			it := java.Properties.NewIterator(nil, nil)
+			for it.Next() {
+				if normalizePropertyKey(it.Key()) == "latest_block_header_hash" && len(it.Value()) > 0 {
+					meta.JavaTargetBlockHash = hex.EncodeToString(it.Value())
+					break
+				}
+			}
+			it.Release()
+		}
+	}
+	return meta
+}
+
+func (c *comparer) checkpointMetaForStore(name string) storeCheckpointMeta {
+	meta := c.checkpointBase
+	meta.Version = storeCheckpointVersion
+	meta.Store = strings.ToLower(strings.TrimSpace(name))
+	meta.Height = c.opts.Height
+	meta.GtronHead = c.report.GtronHead
+	meta.JavaHead = c.report.JavaHead
+	if meta.Network == "" {
+		meta.Network = c.report.Network
+	}
+	meta.ReverseAccounts = c.opts.ReverseAccounts
+	meta.ReverseStores = c.opts.ReverseStores
+	meta.StorageMode = normalizeStorageMode(c.opts.StorageMode)
+	meta.CodeColdHistory = c.opts.CodeColdHistory != nil
+	meta.CodeColdTxNum = c.opts.CodeColdTxNum
+	meta.MaxDifferences = c.opts.MaxDifferences
+	meta.MaxDifferencesPerStore = c.opts.MaxDifferencesPerStore
+	meta.CheckpointFingerprint = c.opts.CheckpointFingerprint
+	if c.opts.AsOfMeta != nil && meta.AsOf == nil {
+		asOfCopy := *c.opts.AsOfMeta
+		meta.AsOf = &asOfCopy
+	}
+	return meta
+}
+
 func (c *comparer) runStore(name string, fn func() error) error {
 	if !c.storeSelected(name) {
 		return nil
 	}
-	if cp, ok, err := loadStoreCheckpoint(c.opts.CheckpointDir, name, c.opts.Height, c.report.GtronHead, c.report.JavaHead); err != nil {
+	meta := c.checkpointMetaForStore(name)
+	if cp, ok, err := loadStoreCheckpoint(c.opts.CheckpointDir, name, meta); err != nil {
 		return err
 	} else if ok {
-		c.report.Stores = append(c.report.Stores, cp.Result)
-		for _, d := range cp.Differences {
-			c.addCategorizedDiff(d.Store, d.Key, d.Kind, d.Category, d.Detail)
+		if !(cp.DifferencesTruncated && c.opts.MaxDifferencesPerStore <= 0 && len(c.report.Differences)+len(cp.Differences) < c.opts.MaxDifferences) {
+			c.report.Stores = append(c.report.Stores, cp.Result)
+			for _, d := range cp.Differences {
+				c.addCategorizedDiff(d.Store, d.Key, d.Kind, d.Category, d.Detail)
+			}
+			c.emitProgress(ProgressEvent{
+				Phase: "skip", Store: name, Detail: "loaded from checkpoint", Result: cp.Result,
+			})
+			return nil
 		}
-		c.emitProgress(ProgressEvent{
-			Phase: "skip", Store: name, Detail: "loaded from checkpoint", Result: cp.Result,
-		})
-		return nil
 	}
 	beforeStores := len(c.report.Stores)
 	beforeDiffs := len(c.report.Differences)
@@ -753,12 +863,20 @@ func (c *comparer) runStore(name string, fn func() error) error {
 				storeDiffs = append(storeDiffs, d)
 			}
 		}
+		fp, err := meta.fingerprint()
+		if err != nil {
+			return err
+		}
 		if err := saveStoreCheckpoint(c.opts.CheckpointDir, storeCheckpoint{
-			Height:      c.opts.Height,
-			GtronHead:   c.report.GtronHead,
-			JavaHead:    c.report.JavaHead,
-			Result:      res,
-			Differences: storeDiffs,
+			Version:              storeCheckpointVersion,
+			Fingerprint:          fp,
+			Meta:                 meta,
+			Height:               c.opts.Height,
+			GtronHead:            c.report.GtronHead,
+			JavaHead:             c.report.JavaHead,
+			Result:               res,
+			Differences:          storeDiffs,
+			DifferencesTruncated: res.Mismatches() > uint64(len(storeDiffs)),
 		}); err != nil {
 			return err
 		}

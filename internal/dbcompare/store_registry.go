@@ -96,3 +96,22 @@ func equalStoreName(a, b string) bool {
 	// Java has historically changed only the case of a few store paths.
 	return len(a) == len(b) && strings.EqualFold(a, b)
 }
+
+// ComparableStoreNames returns the canonical names of all stores supported by Compare.
+func ComparableStoreNames() []string {
+	names := make([]string, 0, len(javaStoreSpecs))
+	for _, spec := range javaStoreSpecs {
+		if spec.Compare || equalStoreName(spec.Name, "block") {
+			names = append(names, spec.Name)
+		}
+	}
+	return names
+}
+
+func isComparableStore(name string) bool {
+	spec, ok := javaStoreSpecByName(name)
+	if !ok {
+		return false
+	}
+	return spec.Compare || equalStoreName(spec.Name, "block")
+}

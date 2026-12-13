@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -137,6 +140,106 @@ func TestReadBalanceTraceBlockStateRootReportsCorruptColdRoot(t *testing.T) {
 	_, _, err := readBalanceTraceBlockStateRoot(chainDB, tcommon.BytesToHash(bytes.Repeat([]byte{0x88}, tcommon.HashLength)))
 	if err == nil || !strings.Contains(err.Error(), "block state root") {
 		t.Fatalf("readBalanceTraceBlockStateRoot error = %v, want corrupt cold state-root error", err)
+	}
+}
+
+func TestOpenBalanceTraceDBIsReadOnlyAndLeavesFilesUntouched(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "gtron", "chaindata")
+	wdb, err := rawdb.NewPebbleDB(dbPath, 16, 64)
+	if err != nil {
+		t.Fatalf("create pebble db: %v", err)
+	}
+	blk := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:    1,
+				Timestamp: 3000,
+			},
+		},
+	})
+	if err := rawdb.WriteBlock(wdb, blk); err != nil {
+		t.Fatalf("write block: %v", err)
+	}
+	rawdb.WriteHeadBlockHash(wdb, blk.Hash())
+	if err := wdb.Close(); err != nil {
+		t.Fatalf("close writable pebble db: %v", err)
+	}
+
+	// Backdate all files in dbPath so any accidental write, LOCK touch, or WAL
+	// recovery creates a detectable mtime or file-inventory diff.
+	backdated := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	type fileMeta struct {
+		size    int64
+		modTime time.Time
+		isDir   bool
+	}
+	snapshotDir := func(dir string) map[string]fileMeta {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("readdir %s: %v", dir, err)
+		}
+		out := make(map[string]fileMeta, len(entries))
+		for _, e := range entries {
+			info, err := e.Info()
+			if err != nil {
+				t.Fatalf("stat %s: %v", e.Name(), err)
+			}
+			out[e.Name()] = fileMeta{
+				size:    info.Size(),
+				modTime: info.ModTime(),
+				isDir:   info.IsDir(),
+			}
+		}
+		return out
+	}
+	entries, err := os.ReadDir(dbPath)
+	if err != nil {
+		t.Fatalf("readdir for backdate: %v", err)
+	}
+	for _, e := range entries {
+		if err := os.Chtimes(filepath.Join(dbPath, e.Name()), backdated, backdated); err != nil {
+			t.Fatalf("chtimes %s: %v", e.Name(), err)
+		}
+	}
+	before := snapshotDir(dbPath)
+
+	rdb, err := openBalanceTraceDB(dbPath)
+	if err != nil {
+		t.Fatalf("openBalanceTraceDB: %v", err)
+	}
+	gotHash, hasHead, err := rawdb.ReadHeadBlockHashStrict(rdb)
+	if err != nil || !hasHead || gotHash != blk.Hash() {
+		_ = rdb.Close()
+		t.Fatalf("ReadHeadBlockHashStrict = %s, %t, %v; want %s", gotHash.Hex(), hasHead, err, blk.Hash().Hex())
+	}
+	if err := rdb.Put([]byte("ro-probe"), []byte("nope")); err == nil {
+		_ = rdb.Close()
+		t.Fatal("expected Put on read-only balance-trace DB to fail")
+	}
+	if err := rdb.Close(); err != nil {
+		t.Fatalf("close read-only pebble db: %v", err)
+	}
+
+	after := snapshotDir(dbPath)
+	if len(after) != len(before) {
+		t.Fatalf("pebble file count changed after read-only open: before=%v after=%v", before, after)
+	}
+	for name, want := range before {
+		got, ok := after[name]
+		if !ok {
+			t.Fatalf("pebble file %q disappeared after read-only open", name)
+		}
+		if name == "LOCK" {
+			// Pebble acquires an OS flock on the 0-byte LOCK file even in read-only mode.
+			if got.size != want.size || got.isDir != want.isDir {
+				t.Fatalf("pebble LOCK metadata changed: before=%+v after=%+v", want, got)
+			}
+			continue
+		}
+		if got.size != want.size || !got.modTime.Equal(want.modTime) || got.isDir != want.isDir {
+			t.Fatalf("pebble file %q modified by read-only open: before=%+v after=%+v", name, want, got)
+		}
 	}
 }
 

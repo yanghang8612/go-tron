@@ -102,3 +102,31 @@ func TestLiveProgressWriterCoalescesAndFlushesLatestSnapshot(t *testing.T) {
 		t.Fatalf("latest progress was not flushed: %+v", got.Progress)
 	}
 }
+
+func TestSplitStoreFilterFlagsAndValidateSelection(t *testing.T) {
+	stores, exclude := splitStoreFilterFlags(",", "")
+	if _, err := dbcompare.ValidateStoreSelection("", stores, exclude); err == nil {
+		t.Fatal("expected error for empty comma --stores")
+	}
+	stores, exclude = splitStoreFilterFlags("storage-row", "storage-row")
+	if _, err := dbcompare.ValidateStoreSelection("", stores, exclude); err == nil {
+		t.Fatal("expected error for contradictory --stores and --exclude-stores")
+	}
+	stores, exclude = splitStoreFilterFlags("", "")
+	if selected, err := dbcompare.ValidateStoreSelection("contract", stores, exclude); err != nil || len(selected) != 1 || selected[0] != "contract" {
+		t.Fatalf("valid --only-store contract = %v, %v", selected, err)
+	}
+}
+
+func TestBuildCLICheckpointFingerprint(t *testing.T) {
+	base := t.TempDir()
+	fp1 := buildCLICheckpointFingerprint(base+"/a/chaindata", "", "", "", base+"/java", "", nil)
+	fp2 := buildCLICheckpointFingerprint(base+"/a/./chaindata", "", "", "", base+"/java", "", nil)
+	fp3 := buildCLICheckpointFingerprint(base+"/b/chaindata", "", "", "", base+"/java", "", nil)
+	if fp1 != fp2 {
+		t.Fatalf("equivalent paths produced different fingerprints: %q vs %q", fp1, fp2)
+	}
+	if fp1 == fp3 {
+		t.Fatalf("distinct DB paths produced identical fingerprint: %q", fp1)
+	}
+}

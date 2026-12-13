@@ -384,21 +384,45 @@ func TestAsOfOverlayRewindsFlatStateAndReusesMeta(t *testing.T) {
 
 func TestStoreCheckpointSaveLoadAndFilter(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "cp")
+	meta := storeCheckpointMeta{
+		Version:                storeCheckpointVersion,
+		Store:                  "witness",
+		Height:                 100,
+		GtronHead:              100,
+		JavaHead:               100,
+		Network:                "mainnet",
+		GtronTargetBlockHash:   "0x1111",
+		JavaTargetBlockHash:    "0x1111",
+		ReverseAccounts:        true,
+		ReverseStores:          true,
+		StorageMode:            "bucket",
+		MaxDifferences:         100,
+		MaxDifferencesPerStore: 100,
+	}
+	fp, err := meta.fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
 	cp := storeCheckpoint{
-		Height:    100,
-		GtronHead: 100,
-		JavaHead:  100,
-		Result:    StoreResult{Name: "witness", Scope: "state", Present: true, Compared: 27, Equal: 27},
+		Version:     storeCheckpointVersion,
+		Fingerprint: fp,
+		Meta:        meta,
+		Height:      100,
+		GtronHead:   100,
+		JavaHead:    100,
+		Result:      StoreResult{Name: "witness", Scope: "state", Present: true, Compared: 27, Equal: 27},
 	}
 	if err := saveStoreCheckpoint(dir, cp); err != nil {
 		t.Fatal(err)
 	}
-	loaded, ok, err := loadStoreCheckpoint(dir, "witness", 100, 100, 100)
+	loaded, ok, err := loadStoreCheckpoint(dir, "witness", meta)
 	if err != nil || !ok || loaded.Result.Equal != 27 {
 		t.Fatalf("loadStoreCheckpoint = %+v, %t, %v", loaded, ok, err)
 	}
 	// Height mismatch must not reuse stale checkpoint.
-	if _, ok, err := loadStoreCheckpoint(dir, "witness", 101, 101, 101); err != nil || ok {
+	staleMeta := meta
+	staleMeta.Height, staleMeta.GtronHead, staleMeta.JavaHead = 101, 101, 101
+	if _, ok, err := loadStoreCheckpoint(dir, "witness", staleMeta); err != nil || ok {
 		t.Fatalf("stale checkpoint should not match: ok=%t err=%v", ok, err)
 	}
 	c := &comparer{
