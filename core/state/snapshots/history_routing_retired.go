@@ -164,6 +164,7 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 		if err := contextError(ctx); err != nil {
 			return result, err
 		}
+		evictImmutableReadCachesForPath(dir, path)
 		if e := os.Remove(full); e != nil {
 			return result, e
 		}
@@ -528,6 +529,7 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 			!os.SameFile(manifestInfoBefore, manifestInfoAfter) || manifestInfoBefore.Size() != manifestInfoAfter.Size() || !manifestInfoBefore.ModTime().Equal(manifestInfoAfter.ModTime()) {
 			return result, nil
 		}
+		evictImmutableReadCachesForPath(dir, rel)
 		if e := os.Remove(full); e != nil {
 			if os.IsNotExist(e) {
 				continue

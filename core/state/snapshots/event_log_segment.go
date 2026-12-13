@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -67,9 +68,24 @@ type EventLogSegment struct {
 	v3          *eventLogV3Reader
 	lifecycleMu sync.Mutex
 	cacheMu     sync.Mutex
+	cachedBytes atomic.Int64
 	closed      bool
 	activeReads uint64
 	closeErr    error
+}
+
+// CachedBytes returns the estimated Go heap bytes currently retained by this
+// open EventLogSegment (base reader footprint plus decoded V3/V4/V5/V6 row,
+// payload, address, and topic dictionary caches).
+func (s *EventLogSegment) CachedBytes() int {
+	if s == nil {
+		return 0
+	}
+	extra := int(s.cachedBytes.Load())
+	if extra < 0 {
+		extra = 0
+	}
+	return immutableEventLogBaseChargeBytes + extra
 }
 
 type EventLogIndexSegment struct {
@@ -894,29 +910,35 @@ func (s *EventLogIndexSegment) CandidateSegmentStarts(filter EventLogFilter) ([]
 	var candidates []uint64
 	haveCandidates := false
 	if len(filter.Addresses) > 0 {
-		var union []uint64
-		for _, address := range eventLogFilterLookupAddresses(filter.Addresses) {
+		addrs := eventLogFilterLookupAddresses(filter.Addresses)
+		lists := make([][]uint64, 0, len(addrs))
+		for _, address := range addrs {
 			rows, err := readEventLogIndexLookupRows(s, s.header.addressIndexOffset, s.header.addressIndexLength, eventLogAddressLookupKeySize, eventLogAddressLookupKey(address))
 			if err != nil {
 				return nil, true, err
 			}
-			union = unionSortedUint64(union, rows)
+			if len(rows) > 0 {
+				lists = append(lists, rows)
+			}
 		}
-		candidates = union
+		candidates = unionManySortedUint64(lists)
 		haveCandidates = true
 	}
 	for position, required := range filter.Topics {
 		if len(required) == 0 {
 			continue
 		}
-		var union []uint64
+		lists := make([][]uint64, 0, len(required))
 		for _, topic := range required {
 			rows, err := readEventLogIndexLookupRows(s, s.header.topicIndexOffset, s.header.topicIndexLength, eventLogTopicLookupKeySize, eventLogTopicLookupKey(uint64(position), topic))
 			if err != nil {
 				return nil, true, err
 			}
-			union = unionSortedUint64(union, rows)
+			if len(rows) > 0 {
+				lists = append(lists, rows)
+			}
 		}
+		union := unionManySortedUint64(lists)
 		if haveCandidates {
 			candidates = intersectSortedUint64(candidates, union)
 		} else {
@@ -1036,15 +1058,18 @@ func (s *EventLogSegment) lookupEventLogCandidateRows(filter EventLogFilter) ([]
 		if s.header.addressIndexOffset == 0 {
 			return nil, false, nil
 		}
-		var union []uint64
-		for _, address := range eventLogFilterLookupAddresses(filter.Addresses) {
+		addrs := eventLogFilterLookupAddresses(filter.Addresses)
+		lists := make([][]uint64, 0, len(addrs))
+		for _, address := range addrs {
 			rows, err := readEventLogLookupRows(s.file, s.header.addressIndexOffset, s.header.addressIndexLength, s.size, eventLogAddressLookupKey(address))
 			if err != nil {
 				return nil, true, err
 			}
-			union = unionSortedUint64(union, rows)
+			if len(rows) > 0 {
+				lists = append(lists, rows)
+			}
 		}
-		candidates = union
+		candidates = unionManySortedUint64(lists)
 		haveCandidates = true
 	}
 	for position, required := range filter.Topics {
@@ -1054,14 +1079,17 @@ func (s *EventLogSegment) lookupEventLogCandidateRows(filter EventLogFilter) ([]
 		if s.header.topicIndexOffset == 0 {
 			return nil, false, nil
 		}
-		var union []uint64
+		lists := make([][]uint64, 0, len(required))
 		for _, topic := range required {
 			rows, err := readEventLogLookupRows(s.file, s.header.topicIndexOffset, s.header.topicIndexLength, s.size, eventLogTopicLookupKey(uint64(position), topic))
 			if err != nil {
 				return nil, true, err
 			}
-			union = unionSortedUint64(union, rows)
+			if len(rows) > 0 {
+				lists = append(lists, rows)
+			}
 		}
+		union := unionManySortedUint64(lists)
 		if haveCandidates {
 			candidates = intersectSortedUint64(candidates, union)
 		} else {
@@ -3365,6 +3393,111 @@ func unionSortedUint64(a, b []uint64) []uint64 {
 	}
 	out = append(out, a[i:]...)
 	out = append(out, b[j:]...)
+	return out
+}
+
+type uint64SliceCursor struct {
+	val  uint64
+	list []uint64
+	idx  int
+}
+
+func siftDownUint64Cursors(h []uint64SliceCursor, i int) {
+	n := len(h)
+	cur := h[i]
+	curVal := cur.val
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		child := left
+		childVal := h[left].val
+		if right := left + 1; right < n && h[right].val < childVal {
+			child = right
+			childVal = h[right].val
+		}
+		if curVal <= childVal {
+			break
+		}
+		h[i] = h[child]
+		i = child
+	}
+	h[i] = cur
+}
+
+// unionManySortedUint64 merges zero or more sorted ascending uint64 posting
+// lists into a single sorted, deduplicated slice without quadratic O(K^2 * L)
+// copy amplification. For a single non-empty list, the list is returned
+// directly without copying.
+func unionManySortedUint64(lists [][]uint64) []uint64 {
+	var first, second []uint64
+	nonEmpty := 0
+	totalLen := 0
+	for _, list := range lists {
+		if len(list) == 0 {
+			continue
+		}
+		nonEmpty++
+		totalLen += len(list)
+		if nonEmpty == 1 {
+			first = list
+		} else if nonEmpty == 2 {
+			second = list
+		}
+	}
+	switch nonEmpty {
+	case 0:
+		return nil
+	case 1:
+		return first
+	case 2:
+		return unionSortedUint64(first, second)
+	}
+
+	var stackHeap [16]uint64SliceCursor
+	var h []uint64SliceCursor
+	if nonEmpty <= len(stackHeap) {
+		h = stackHeap[:0]
+	} else {
+		h = make([]uint64SliceCursor, 0, nonEmpty)
+	}
+	for _, list := range lists {
+		if len(list) == 0 {
+			continue
+		}
+		h = append(h, uint64SliceCursor{val: list[0], list: list, idx: 0})
+	}
+	for i := len(h)/2 - 1; i >= 0; i-- {
+		siftDownUint64Cursors(h, i)
+	}
+
+	out := make([]uint64, 0, totalLen)
+	for len(h) > 1 {
+		v := h[0].val
+		if len(out) == 0 || out[len(out)-1] != v {
+			out = append(out, v)
+		}
+		h[0].idx++
+		if h[0].idx < len(h[0].list) {
+			h[0].val = h[0].list[h[0].idx]
+			siftDownUint64Cursors(h, 0)
+		} else {
+			last := len(h) - 1
+			h[0] = h[last]
+			h = h[:last]
+			if len(h) > 1 {
+				siftDownUint64Cursors(h, 0)
+			}
+		}
+	}
+	if len(h) == 1 {
+		for _, v := range h[0].list[h[0].idx:] {
+			if len(out) == 0 || out[len(out)-1] != v {
+				out = append(out, v)
+			}
+		}
+	}
 	return out
 }
 

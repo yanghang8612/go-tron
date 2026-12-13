@@ -340,41 +340,46 @@ func CompactHistoryDomainContext(ctx context.Context, dir string, dataset Segmen
 		return HistoryCompactionResult{}, err
 	}
 	outer.setPhase(historyCompactionOuterIntegrate)
-	var stagingBinding *historyStagingRetentionBinding
-	if historyCfg.Dataset == SegmentDatasetStateDomainChange {
-		if bound, present := historyStagingRetentionFor(dir); present {
-			// Only the short publication/rebind phase excludes new snapshot
-			// captures. The expensive merge build above admits readers.
-			releasePublication, err := bound.publication.acquireWrite(ctx)
-			if err != nil {
-				return HistoryCompactionResult{}, err
+	if err := func() error {
+		var stagingBinding *historyStagingRetentionBinding
+		if historyCfg.Dataset == SegmentDatasetStateDomainChange {
+			if bound, present := historyStagingRetentionFor(dir); present {
+				// Only the short publication/rebind phase excludes new snapshot
+				// captures. The expensive merge build above admits readers.
+				releasePublication, err := bound.publication.acquireWrite(ctx)
+				if err != nil {
+					return err
+				}
+				defer releasePublication()
+				bound.mu.Lock()
+				defer bound.mu.Unlock()
+				if !bound.ready {
+					return errors.New("snapshots: history staging cold dependencies not reconciled")
+				}
+				stagingBinding = bound
 			}
-			defer releasePublication()
-			bound.mu.Lock()
-			defer bound.mu.Unlock()
-			if !bound.ready {
-				return HistoryCompactionResult{}, errors.New("snapshots: history staging cold dependencies not reconciled")
-			}
-			stagingBinding = bound
 		}
-	}
-	mergedManifest, err := NewAggregator(dir).Integrate(selection.fromTxNum, selection.toTxNum, refs)
-	if err != nil {
+		mergedManifest, err := NewAggregator(dir).Integrate(selection.fromTxNum, selection.toTxNum, refs)
+		if err != nil {
+			return err
+		}
+		// Drop only performance hints after publication, independently of GC/rebind.
+		if sharedCosts != nil {
+			sharedCosts.forgetRetired(selection.candidates)
+		}
+		if stagingBinding != nil {
+			stagingBinding.ready = false // publication is invisible until durable rebind
+			if err := reconcileHistoryStagingColdDependencies(ctx, dir, mergedManifest, stagingBinding.manager); err != nil {
+				return fmt.Errorf("snapshots: merged manifest published but staging cold rebind pending: %w", err)
+			}
+			stagingBinding.ready, err = stagingBinding.resetColdIsolated(mergedManifest)
+			if err != nil || !stagingBinding.ready {
+				return errors.New("snapshots: merged manifest lost reset cold isolation")
+			}
+		}
+		return nil
+	}(); err != nil {
 		return HistoryCompactionResult{}, err
-	}
-	// Drop only performance hints after publication, independently of GC/rebind.
-	if sharedCosts != nil {
-		sharedCosts.forgetRetired(selection.candidates)
-	}
-	if stagingBinding != nil {
-		stagingBinding.ready = false // publication is invisible until durable rebind
-		if err := reconcileHistoryStagingColdDependencies(ctx, dir, mergedManifest, stagingBinding.manager); err != nil {
-			return HistoryCompactionResult{}, fmt.Errorf("snapshots: merged manifest published but staging cold rebind pending: %w", err)
-		}
-		stagingBinding.ready, err = stagingBinding.resetColdIsolated(mergedManifest)
-		if err != nil || !stagingBinding.ready {
-			return HistoryCompactionResult{}, errors.New("snapshots: merged manifest lost reset cold isolation")
-		}
 	}
 
 	result := HistoryCompactionResult{
@@ -831,8 +836,12 @@ func historySegmentsAreContiguous(prev, next SegmentRef) bool {
 
 func deleteObsoleteHistoryCompactionFiles(dir string, candidates []historyCompactionCandidate, newRefs []SegmentRef) error {
 	binding, staging := historyStagingRetentionFor(dir)
-	if staging && !binding.ready {
-		return nil
+	if staging {
+		binding.mu.Lock()
+		defer binding.mu.Unlock()
+		if !binding.ready {
+			return nil
+		}
 	}
 	release, ok := tryHistoryRetirement()
 	if !ok {
@@ -880,6 +889,7 @@ func deleteObsoleteHistoryCompactionFiles(dir string, candidates []historyCompac
 					continue
 				}
 				removed, err := binding.manager.WithColdGCLease(id, func() error {
+					evictImmutableReadCachesForPath(dir, ref.Path)
 					if err := os.Remove(filepath.Join(dir, ref.Path)); err != nil && !os.IsNotExist(err) {
 						return err
 					}
@@ -893,6 +903,7 @@ func deleteObsoleteHistoryCompactionFiles(dir string, candidates []historyCompac
 				}
 				continue
 			}
+			evictImmutableReadCachesForPath(dir, ref.Path)
 			if err := os.Remove(filepath.Join(dir, ref.Path)); err != nil && !os.IsNotExist(err) {
 				return fmt.Errorf("snapshots: remove obsolete segment %q: %w", ref.Path, err)
 			}

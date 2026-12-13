@@ -578,22 +578,25 @@ func (s *hashedRoutingSet) shardForHistory(h SegmentRef) *hashedRoutingShardRead
 	return shard
 }
 
-func (s *hashedRoutingSet) canSkip(ctx context.Context, h SegmentRef, pairID [32]byte, fromTxNum uint64, key []byte) (skip bool, covered bool, err error) {
+func (s *hashedRoutingSet) coveredShardSource(h SegmentRef, pairID [32]byte) (*hashedRoutingShardReader, uint16, bool, error) {
 	shard := s.shardForHistory(h)
 	if shard == nil {
-		return false, false, nil
+		return nil, 0, false, nil
 	}
 	if shard.openErr != nil {
-		return false, true, shard.openErr
+		return nil, 0, true, shard.openErr
 	}
 	if shard.reader == nil {
-		return false, false, nil
+		return nil, 0, false, nil
 	}
 	srcIdx, ok := shard.reader.coveredSourceIndex(pairID)
 	if !ok {
-		return false, false, nil
+		return nil, 0, false, nil
 	}
-	keyHash := s.family.keyHash(key)
+	return shard, srcIdx, true, nil
+}
+
+func canSkipHashedShardSource(ctx context.Context, shard *hashedRoutingShardReader, h SegmentRef, srcIdx uint16, fromTxNum uint64, keyHash [hashedRoutingKeyHashBytes]byte) (skip bool, covered bool, err error) {
 	bound, mask, found, err := shard.lookupHash(ctx, keyHash)
 	if err != nil {
 		return false, true, err
@@ -603,6 +606,22 @@ func (s *hashedRoutingSet) canSkip(ctx context.Context, h SegmentRef, pairID [32
 		return true, true, nil
 	}
 	return false, true, nil
+}
+
+func (s *hashedRoutingSet) canSkip(ctx context.Context, h SegmentRef, pairID [32]byte, fromTxNum uint64, key []byte) (skip bool, covered bool, err error) {
+	shard, srcIdx, covered, err := s.coveredShardSource(h, pairID)
+	if err != nil || !covered {
+		return false, covered, err
+	}
+	return canSkipHashedShardSource(ctx, shard, h, srcIdx, fromTxNum, s.family.keyHash(key))
+}
+
+func (s *hashedRoutingSet) canSkipHash(ctx context.Context, h SegmentRef, pairID [32]byte, fromTxNum uint64, keyHash [hashedRoutingKeyHashBytes]byte) (skip bool, covered bool, err error) {
+	shard, srcIdx, covered, err := s.coveredShardSource(h, pairID)
+	if err != nil || !covered {
+		return false, covered, err
+	}
+	return canSkipHashedShardSource(ctx, shard, h, srcIdx, fromTxNum, keyHash)
 }
 
 // hashedShardScanCursor avoids repeated hashing, binary searches, and map
@@ -621,9 +640,13 @@ type hashedShardScanCursor struct {
 }
 
 func (s *hashedRoutingSet) newScanCursor(key []byte, sortedByTx bool) hashedShardScanCursor {
+	return s.newScanCursorWithHash(s.family.keyHash(key), sortedByTx)
+}
+
+func (s *hashedRoutingSet) newScanCursorWithHash(keyHash [hashedRoutingKeyHashBytes]byte, sortedByTx bool) hashedShardScanCursor {
 	return hashedShardScanCursor{
 		set:     s,
-		keyHash: s.family.keyHash(key),
+		keyHash: keyHash,
 		sorted:  sortedByTx,
 	}
 }

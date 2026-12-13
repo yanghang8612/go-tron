@@ -889,6 +889,7 @@ func deleteObsoleteEventLogCompactionFiles(dir string, sources, replacedIndexes,
 		if _, protected := keep[ref.Path]; protected {
 			continue
 		}
+		evictImmutableReadCachesForPath(dir, ref.Path)
 		abs := filepath.Join(dir, ref.Path)
 		if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
 			return deleted, fmt.Errorf("snapshots: remove obsolete event-log file %q: %w", ref.Path, err)

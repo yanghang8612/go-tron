@@ -96,10 +96,14 @@ func (t *historySourceTable) txWindow(m *Manifest, from, to uint64) (lo, hi int)
 }
 
 type historyCandidateQuery struct {
-	query        StateHistoryQuery
-	lookup       []byte
-	accountBound uint64
-	accountFound bool
+	query            StateHistoryQuery
+	lookup           []byte
+	accountBound     uint64
+	accountFound     bool
+	storageHash      [storageRoutingKeyHashBytes]byte
+	storageHashValid bool
+	auxKVHash        [hashedRoutingKeyHashBytes]byte
+	auxKVHashValid   bool
 }
 
 const historyCandidatePlanBytes = 16 << 20
@@ -351,13 +355,21 @@ func historyCandidatesInWindow(ctx context.Context, dir string, m *Manifest, fro
 		}
 		var storScan storageShardScanCursor
 		if useStorage {
-			storScan = storage.newScanCursor(q.lookup, t.sortedByTx)
+			if q.storageHashValid {
+				storScan = storage.newScanCursorWithHash(q.storageHash, t.sortedByTx)
+			} else {
+				storScan = storage.newScanCursor(q.lookup, t.sortedByTx)
+			}
 			storScan.deferErrors = opts.deferRoutingErrors
 		}
 		useAuxKV := opts.auxKV != nil && len(opts.auxKV.shards) > 0 && auxKVRoutingQuery(q.query)
 		var auxScan auxKVShardScanCursor
 		if useAuxKV {
-			auxScan = opts.auxKV.newScanCursor(q.lookup, t.sortedByTx)
+			if q.auxKVHashValid {
+				auxScan = opts.auxKV.newScanCursorWithHash(q.auxKVHash, t.sortedByTx)
+			} else {
+				auxScan = opts.auxKV.newScanCursor(q.lookup, t.sortedByTx)
+			}
 			auxScan.deferErrors = opts.deferRoutingErrors
 		}
 		useMetadata := q.query.Domain == kvdomains.ContractMetadata && metadataRoutingKey(q.lookup)

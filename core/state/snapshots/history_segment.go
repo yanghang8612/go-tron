@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"os"
 	"path/filepath"
 	"sort"
@@ -452,6 +453,42 @@ type coldHistoryQueryEntry struct {
 	first             *rawdb.StateDomainChange
 	accountBound      uint64
 	accountBoundFound bool
+	storageHash       [storageRoutingKeyHashBytes]byte
+	storageHashValid  bool
+	auxKVHash         [hashedRoutingKeyHashBytes]byte
+	auxKVHashValid    bool
+}
+
+func (e *coldHistoryQueryEntry) storageKeyHash() [storageRoutingKeyHashBytes]byte {
+	if !e.storageHashValid {
+		e.storageHash = storageHistoryRoutingKeyHash(e.lookup)
+		e.storageHashValid = true
+	}
+	return e.storageHash
+}
+
+func (e *coldHistoryQueryEntry) storageKeyHashWith(h hash.Hash) [storageRoutingKeyHashBytes]byte {
+	if !e.storageHashValid {
+		e.storageHash = storageHistoryRoutingKeyHashWith(h, e.lookup)
+		e.storageHashValid = true
+	}
+	return e.storageHash
+}
+
+func (e *coldHistoryQueryEntry) auxKVKeyHash() [hashedRoutingKeyHashBytes]byte {
+	if !e.auxKVHashValid {
+		e.auxKVHash = auxKVHistoryRoutingKeyHash(e.lookup)
+		e.auxKVHashValid = true
+	}
+	return e.auxKVHash
+}
+
+func (e *coldHistoryQueryEntry) auxKVKeyHashWith(h hash.Hash) [hashedRoutingKeyHashBytes]byte {
+	if !e.auxKVHashValid {
+		e.auxKVHash = auxKVHistoryRoutingKeyHashWith(h, e.lookup)
+		e.auxKVHashValid = true
+	}
+	return e.auxKVHash
 }
 
 func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum, toTxNum uint64, queries []StateHistoryQuery) ([]*rawdb.StateDomainChange, error) {
@@ -939,9 +976,13 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 		var seenStorage map[[storageRoutingKeyHashBytes]byte]struct{}
 		var seenAccount map[string]struct{}
 		var seenAuxKV map[[hashedRoutingKeyHashBytes]byte]struct{}
+		var routingHasher hash.Hash
 		for _, entry := range activeEntries {
 			if waveStorage != nil && storageRoutingQuery(entry.query) {
-				kh := storageHistoryRoutingKeyHash(entry.lookup)
+				if !entry.storageHashValid && routingHasher == nil {
+					routingHasher = sha256.New()
+				}
+				kh := entry.storageKeyHashWith(routingHasher)
 				if seenStorage == nil {
 					seenStorage = make(map[[storageRoutingKeyHashBytes]byte]struct{}, len(activeEntries))
 				}
@@ -961,7 +1002,10 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 				}
 			}
 			if waveAuxKV != nil && auxKVRoutingQuery(entry.query) {
-				kh := auxKVHistoryRoutingKeyHash(entry.lookup)
+				if !entry.auxKVHashValid && routingHasher == nil {
+					routingHasher = sha256.New()
+				}
+				kh := entry.auxKVKeyHashWith(routingHasher)
 				if seenAuxKV == nil {
 					seenAuxKV = make(map[[hashedRoutingKeyHashBytes]byte]struct{}, len(activeEntries))
 				}
@@ -1008,7 +1052,16 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 
 		planning := make([]historyCandidateQuery, len(activeEntries))
 		for i, entry := range activeEntries {
-			planning[i] = historyCandidateQuery{entry.query, entry.lookup, entry.accountBound, entry.accountBoundFound}
+			planning[i] = historyCandidateQuery{
+				query:            entry.query,
+				lookup:           entry.lookup,
+				accountBound:     entry.accountBound,
+				accountFound:     entry.accountBoundFound,
+				storageHash:      entry.storageHash,
+				storageHashValid: entry.storageHashValid,
+				auxKVHash:        entry.auxKVHash,
+				auxKVHashValid:   entry.auxKVHashValid,
+			}
 		}
 		planOpts := historyCandidatePlanOptions{
 			hasWindow:          hasWindow,
@@ -1115,7 +1168,7 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 				if storageRoutingQuery(entry.query) {
 					storageCovered := false
 					if storageRouting != nil && pairFound {
-						skip, sc, skipErr := storageRouting.canSkip(ctx, ref, pairID, fromTxNum, entry.lookup)
+						skip, sc, skipErr := storageRouting.canSkipHash(ctx, ref, pairID, fromTxNum, entry.storageKeyHash())
 						if skipErr != nil {
 							if err := flushIfUnresolved(func() bool { return entry.first == nil }, skipErr); err != nil {
 								return err
@@ -1146,7 +1199,7 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 					}
 				}
 				if auxKVRouting != nil && pairFound && auxKVRoutingQuery(entry.query) {
-					skip, auxCovered, skipErr := auxKVRouting.canSkip(ctx, ref, pairID, fromTxNum, entry.lookup)
+					skip, auxCovered, skipErr := auxKVRouting.canSkipHash(ctx, ref, pairID, fromTxNum, entry.auxKVKeyHash())
 					if skipErr != nil {
 						if err := flushIfUnresolved(func() bool { return entry.first == nil }, skipErr); err != nil {
 							return err

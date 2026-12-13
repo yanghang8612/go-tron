@@ -472,6 +472,8 @@ func EnsureProductionManifestChainIdentity(dir string, identity ChainIdentity) (
 	if err := validateChainIdentity(&identity); err != nil {
 		return nil, fmt.Errorf("snapshots: invalid production manifest chain identity: %w", err)
 	}
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
 	manifest, err := LoadProductionManifest(dir)
 	if err != nil {
 		return nil, err
@@ -483,7 +485,7 @@ func EnsureProductionManifestChainIdentity(dir string, identity ChainIdentity) (
 		return manifest, nil
 	}
 	manifest.Chain = &identity
-	if err := PublishManifest(dir, manifest); err != nil {
+	if err := publishManifestLocked(dir, manifest); err != nil {
 		return nil, err
 	}
 	return manifest, nil

@@ -2,6 +2,7 @@ package snapshots
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -54,6 +55,7 @@ type manifestDecodeCache struct {
 	budget        uint64
 	publication   bool
 	stringSlack   uint64 // owned publication-block capacity beyond string lengths
+	decodeFn      func([]byte) (*Manifest, error)
 }
 
 // One outstanding decoder bounds transient JSON decoding memory. Identical
@@ -294,37 +296,62 @@ func (c *manifestDecodeCache) decodeObserved(data []byte, production bool, budge
 
 		flight := &manifestDecodeFlight{data: data, done: make(chan struct{})}
 		c.flight = flight
+		decodeFn := c.decodeFn
 		c.mu.Unlock()
-
-		manifestCacheMisses.Inc(1)
-		m, err := decodeManifest(data)
-		var productionErr error
-		if err == nil {
-			productionErr = m.ValidateProduction()
+		if decodeFn == nil {
+			decodeFn = decodeManifest
 		}
 
-		c.mu.Lock()
-		var detached *Manifest
-		if c.revision == revision && c.budget == budget {
-			// Do not keep an old entry indefinitely when the observed
-			// replacement is invalid or larger than the cache budget.
-			c.clearLocked()
-			manifestCacheCandidate.Update(0)
-			if err == nil && budget != 0 {
-				if readOnly {
-					c.retainReadOnlyDecodedLocked(data, m, productionErr)
-				} else if c.retainDecodedLocked(data, m, productionErr, false) {
-					detached, m = m, c.manifest
+		var (
+			m             *Manifest
+			err           error
+			productionErr error
+			detached      *Manifest
+			completed     bool
+		)
+		func() {
+			defer func() {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				defer func() {
+					if c.flight == flight {
+						c.flight = nil
+					}
+					close(flight.done)
+				}()
+				if !completed {
+					flight.manifest = nil
+					flight.err = errors.New("snapshots: decode panicked")
+					flight.productionErr = nil
+					return
 				}
+				flight.err = errors.New("snapshots: decode panicked")
+				if c.revision == revision && c.budget == budget {
+					// Do not keep an old entry indefinitely when the observed
+					// replacement is invalid or larger than the cache budget.
+					c.clearLocked()
+					manifestCacheCandidate.Update(0)
+					if err == nil && budget != 0 {
+						if readOnly {
+							c.retainReadOnlyDecodedLocked(data, m, productionErr)
+						} else if c.retainDecodedLocked(data, m, productionErr, false) {
+							detached, m = m, c.manifest
+						}
+					}
+				}
+				if !readOnly && !flight.shared && detached == nil {
+					detached = m
+				}
+				flight.manifest, flight.err, flight.productionErr = m, err, productionErr
+			}()
+
+			manifestCacheMisses.Inc(1)
+			m, err = decodeFn(data)
+			if err == nil {
+				productionErr = m.ValidateProduction()
 			}
-		}
-		if !readOnly && !flight.shared && detached == nil {
-			detached = m
-		}
-		flight.manifest, flight.err, flight.productionErr = m, err, productionErr
-		c.flight = nil
-		close(flight.done)
-		c.mu.Unlock()
+			completed = true
+		}()
 		if detached != nil {
 			return manifestLoadResult(detached, err, productionErr, production, true)
 		}

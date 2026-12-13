@@ -679,25 +679,94 @@ func (a *Aggregator) integrateWithOptions(visibleStart, visibleEnd uint64, refs 
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
 	var old *Manifest
 	if manifest, err := loadProductionManifestReadOnly(a.dir); err == nil {
 		old = manifest
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	return a.integrateWithManifestMode(visibleStart, visibleEnd, refs, old, pagedDelegationCertified)
+	return a.integrateWithManifestModeLocked(visibleStart, visibleEnd, refs, old, pagedDelegationCertified)
 }
 
 // integrateWithManifest publishes refs on top of an already authenticated
 // production manifest. The cold lifecycle loads the manifest once per pass and
 // reuses it for visible-history, section-bloom, and integration decisions;
 // generic callers should continue to use Integrate so they observe the latest
-// on-disk generation themselves.
+// on-disk generation themselves. Under manifestPublicationMu, any concurrent
+// on-disk advancement (generation, segments, Progress, or Chain) is reconciled
+// before publication so concurrent writers cannot be silently overwritten.
 func (a *Aggregator) integrateWithManifest(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest) (*Manifest, error) {
-	return a.integrateWithManifestMode(visibleStart, visibleEnd, refs, old, nil)
+	if a == nil || a.dir == "" {
+		return nil, errors.New("snapshots: nil aggregator or empty directory")
+	}
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+	base := old
+	if disk, err := loadProductionManifestReadOnly(a.dir); err == nil {
+		base = reconcileIntegrateBaseManifest(old, disk)
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	return a.integrateWithManifestModeLocked(visibleStart, visibleEnd, refs, base, nil)
 }
 
-func (a *Aggregator) integrateWithManifestMode(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, pagedDelegationCertified *bool) (*Manifest, error) {
+func reconcileIntegrateBaseManifest(old, disk *Manifest) *Manifest {
+	if disk == nil {
+		return old
+	}
+	if old == nil || disk.Generation > old.Generation {
+		return disk
+	}
+	if old == disk {
+		return old
+	}
+	if disk.Generation == old.Generation &&
+		(disk.HistoryStagingResetEpoch != old.HistoryStagingResetEpoch ||
+			disk.LatestStateTxNum != old.LatestStateTxNum ||
+			disk.VisibleTxStart != old.VisibleTxStart ||
+			disk.VisibleTxEnd != old.VisibleTxEnd ||
+			!segmentRefSlicesEqual(disk.Segments, old.Segments)) {
+		return disk
+	}
+	mergedProgress := mergeProgress(old.Progress, disk.Progress)
+	chain := old.Chain
+	if chain == nil && disk.Chain != nil {
+		chain = disk.Chain
+	}
+	if progressEqual(mergedProgress, old.Progress) && chain == old.Chain {
+		return old
+	}
+	merged := *old
+	merged.Progress = mergedProgress
+	merged.Chain = chain
+	return &merged
+}
+
+func progressEqual(a, b *Progress) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func segmentRefSlicesEqual(a, b []SegmentRef) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *Aggregator) integrateWithManifestModeLocked(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, pagedDelegationCertified *bool) (*Manifest, error) {
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
@@ -804,7 +873,7 @@ func (a *Aggregator) integrateWithManifestMode(visibleStart, visibleEnd uint64, 
 	manifest.Progress = mergeProgress(progress, progressFromRefs(refs, visibleEnd))
 	manifest.Retired = dedupeSegmentRefsInPlace(retired)
 
-	if err := PublishManifest(a.dir, manifest); err != nil {
+	if err := publishManifestLocked(a.dir, manifest); err != nil {
 		return nil, err
 	}
 	return manifest, nil

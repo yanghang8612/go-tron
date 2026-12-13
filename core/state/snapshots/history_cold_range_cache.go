@@ -57,6 +57,7 @@ type HistoryColdRangeCache struct {
 	visibleTxStart uint64
 	slots          []coldRangeSlot
 	index          map[coldRangeCacheKey]int
+	free           []int
 	hand           int
 	usedBytes      int
 }
@@ -85,6 +86,7 @@ func (c *HistoryColdRangeCache) resetLocked() {
 	c.visibleTxStart = 0
 	c.slots = nil
 	clear(c.index)
+	c.free = nil
 	c.hand = 0
 	c.usedBytes = 0
 }
@@ -259,6 +261,14 @@ func (c *HistoryColdRangeCache) record(gen uint64, k coldRangeCacheKey, origFrom
 	}
 	c.evictForSpaceLocked(size)
 	proof := coldRangeProof{fromTx: effectiveFrom, checkedTo: checkedTo, hit: cloneStateDomainChangeForSegment(hit), hydrated: hydrated, bytes: size}
+	if n := len(c.free); n > 0 {
+		idx := c.free[n-1]
+		c.free = c.free[:n-1]
+		c.slots[idx] = coldRangeSlot{key: k, proof: proof, used: true}
+		c.index[k] = idx
+		c.usedBytes += size
+		return
+	}
 	_, maxEntries := activeColdRangeCacheLimits()
 	if len(c.slots) < maxEntries {
 		idx := len(c.slots)
@@ -268,25 +278,26 @@ func (c *HistoryColdRangeCache) record(gen uint64, k coldRangeCacheKey, origFrom
 		return
 	}
 	for {
-		slot := &c.slots[c.hand]
+		idx := c.hand
+		slot := &c.slots[idx]
 		if slot.key.key == "" && slot.proof.bytes == 0 {
 			*slot = coldRangeSlot{key: k, proof: proof, used: true}
-			c.index[k] = c.hand
+			c.index[k] = idx
 			c.usedBytes += size
-			c.hand = (c.hand + 1) % len(c.slots)
+			c.hand = (idx + 1) % len(c.slots)
 			return
 		}
 		if !slot.used {
 			delete(c.index, slot.key)
 			c.usedBytes -= slot.proof.bytes
 			*slot = coldRangeSlot{key: k, proof: proof, used: true}
-			c.index[k] = c.hand
+			c.index[k] = idx
 			c.usedBytes += size
-			c.hand = (c.hand + 1) % len(c.slots)
+			c.hand = (idx + 1) % len(c.slots)
 			return
 		}
 		slot.used = false
-		c.hand = (c.hand + 1) % len(c.slots)
+		c.hand = (idx + 1) % len(c.slots)
 	}
 }
 
@@ -296,19 +307,21 @@ func (c *HistoryColdRangeCache) evictLocked(keepIdx int) {
 	}
 	maxBytes, _ := activeColdRangeCacheLimits()
 	for c.usedBytes > maxBytes && len(c.index) > 1 {
-		if c.hand != keepIdx {
-			slot := &c.slots[c.hand]
+		idx := c.hand
+		if idx != keepIdx {
+			slot := &c.slots[idx]
 			if slot.proof.bytes > 0 {
 				if !slot.used {
 					delete(c.index, slot.key)
 					c.usedBytes -= slot.proof.bytes
 					*slot = coldRangeSlot{}
+					c.free = append(c.free, idx)
 				} else {
 					slot.used = false
 				}
 			}
 		}
-		c.hand = (c.hand + 1) % len(c.slots)
+		c.hand = (idx + 1) % len(c.slots)
 	}
 }
 
@@ -318,16 +331,18 @@ func (c *HistoryColdRangeCache) evictForSpaceLocked(needed int) {
 	}
 	maxBytes, maxEntries := activeColdRangeCacheLimits()
 	for len(c.index) > 0 && (len(c.index) >= maxEntries || c.usedBytes+needed > maxBytes) {
-		slot := &c.slots[c.hand]
+		idx := c.hand
+		slot := &c.slots[idx]
 		if slot.proof.bytes > 0 {
 			if !slot.used {
 				delete(c.index, slot.key)
 				c.usedBytes -= slot.proof.bytes
 				*slot = coldRangeSlot{}
+				c.free = append(c.free, idx)
 			} else {
 				slot.used = false
 			}
 		}
-		c.hand = (c.hand + 1) % len(c.slots)
+		c.hand = (idx + 1) % len(c.slots)
 	}
 }

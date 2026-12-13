@@ -15,6 +15,7 @@ import (
 	"sort"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/tronprotocol/go-tron/common"
@@ -103,6 +104,7 @@ const (
 type eventLogV3RowCacheSlot struct {
 	frameIndex uint64
 	rows       []eventLogV3Row
+	bytes      int
 	used       bool
 }
 
@@ -115,6 +117,7 @@ type eventLogV3RowInflight struct {
 type eventLogV3PayloadCacheSlot struct {
 	frameIndex uint64
 	data       []byte
+	bytes      int
 	used       bool
 }
 
@@ -129,6 +132,7 @@ type eventLogV3AddressCacheSlot struct {
 	slab       []byte
 	count      uint32
 	keySize    uint32
+	bytes      int
 	used       bool
 }
 
@@ -195,6 +199,7 @@ type eventLogV4TopicCacheSlot struct {
 	slab       []byte
 	count      uint32
 	keySize    uint32
+	bytes      int
 	used       bool
 }
 
@@ -1599,6 +1604,15 @@ func readEventLogV3FrameAt(file io.ReaderAt, dirOffset, index, count uint64) (ev
 	return eventLogV3Frame{firstRow: binary.BigEndian.Uint64(raw[0:8]), dataOff: binary.BigEndian.Uint64(raw[8:16]), dataLen: binary.BigEndian.Uint32(raw[16:20]), rowCount: binary.BigEndian.Uint32(raw[20:24]), checksum: binary.BigEndian.Uint32(raw[24:28]), rawLen: binary.BigEndian.Uint32(raw[28:32])}, nil
 }
 
+func eventLogV3RowSlotBytes(rows []eventLogV3Row) int {
+	n := cap(rows) * int(unsafe.Sizeof(eventLogV3Row{}))
+	topicIDs := 0
+	for i := range rows {
+		topicIDs += len(rows[i].topicIDs)
+	}
+	return n + topicIDs*8
+}
+
 func (s *EventLogSegment) insertEventLogV3RowSlotLocked(frameIndex uint64, rows []eventLogV3Row) {
 	if s.v3.cacheRowIndex == nil {
 		s.v3.cacheRowIndex = make(map[uint64]int, eventLogV3RowCacheSlots)
@@ -1607,27 +1621,33 @@ func (s *EventLogSegment) insertEventLogV3RowSlotLocked(frameIndex uint64, rows 
 		s.v3.cacheRowSlots[slotIdx].used = true
 		return
 	}
+	slotBytes := eventLogV3RowSlotBytes(rows)
 	if len(s.v3.cacheRowSlots) < eventLogV3RowCacheSlots {
 		slotIdx := len(s.v3.cacheRowSlots)
 		s.v3.cacheRowSlots = append(s.v3.cacheRowSlots, eventLogV3RowCacheSlot{
 			frameIndex: frameIndex,
 			rows:       rows,
+			bytes:      slotBytes,
 			used:       true,
 		})
 		s.v3.cacheRowIndex[frameIndex] = slotIdx
+		s.cachedBytes.Add(int64(slotBytes))
 		return
 	}
 	for {
 		slot := &s.v3.cacheRowSlots[s.v3.cacheRowHand]
 		if !slot.used {
+			prevBytes := slot.bytes
 			delete(s.v3.cacheRowIndex, slot.frameIndex)
 			*slot = eventLogV3RowCacheSlot{
 				frameIndex: frameIndex,
 				rows:       rows,
+				bytes:      slotBytes,
 				used:       true,
 			}
 			s.v3.cacheRowIndex[frameIndex] = s.v3.cacheRowHand
 			s.v3.cacheRowHand = (s.v3.cacheRowHand + 1) % eventLogV3RowCacheSlots
+			s.cachedBytes.Add(int64(slotBytes - prevBytes))
 			return
 		}
 		slot.used = false
@@ -1919,27 +1939,33 @@ func (s *EventLogSegment) insertEventLogV3PayloadSlotLocked(frameIndex uint64, d
 		s.v3.cachePayloadSlots[slotIdx].used = true
 		return
 	}
+	slotBytes := cap(data)
 	if len(s.v3.cachePayloadSlots) < eventLogV3PayloadCacheSlots {
 		slotIdx := len(s.v3.cachePayloadSlots)
 		s.v3.cachePayloadSlots = append(s.v3.cachePayloadSlots, eventLogV3PayloadCacheSlot{
 			frameIndex: frameIndex,
 			data:       data,
+			bytes:      slotBytes,
 			used:       true,
 		})
 		s.v3.cachePayloadIndex[frameIndex] = slotIdx
+		s.cachedBytes.Add(int64(slotBytes))
 		return
 	}
 	for {
 		slot := &s.v3.cachePayloadSlots[s.v3.cachePayloadHand]
 		if !slot.used {
+			prevBytes := slot.bytes
 			delete(s.v3.cachePayloadIndex, slot.frameIndex)
 			*slot = eventLogV3PayloadCacheSlot{
 				frameIndex: frameIndex,
 				data:       data,
+				bytes:      slotBytes,
 				used:       true,
 			}
 			s.v3.cachePayloadIndex[frameIndex] = s.v3.cachePayloadHand
 			s.v3.cachePayloadHand = (s.v3.cachePayloadHand + 1) % eventLogV3PayloadCacheSlots
+			s.cachedBytes.Add(int64(slotBytes - prevBytes))
 			return
 		}
 		slot.used = false
@@ -2190,6 +2216,7 @@ func (s *EventLogSegment) insertEventLogV4TopicSlotLocked(blockIndex uint64, sla
 		s.v3.cacheTopicSlots[slotIdx].used = true
 		return slotIdx
 	}
+	slotBytes := cap(slab)
 	if len(s.v3.cacheTopicSlots) < eventLogV4TopicCacheBlocks {
 		slotIdx := len(s.v3.cacheTopicSlots)
 		s.v3.cacheTopicSlots = append(s.v3.cacheTopicSlots, eventLogV4TopicCacheSlot{
@@ -2197,25 +2224,30 @@ func (s *EventLogSegment) insertEventLogV4TopicSlotLocked(blockIndex uint64, sla
 			slab:       slab,
 			count:      count,
 			keySize:    keySize,
+			bytes:      slotBytes,
 			used:       true,
 		})
 		s.v3.cacheTopicIndex[blockIndex] = slotIdx
+		s.cachedBytes.Add(int64(slotBytes))
 		return slotIdx
 	}
 	for {
 		slot := &s.v3.cacheTopicSlots[s.v3.cacheTopicHand]
 		if !slot.used {
+			prevBytes := slot.bytes
 			delete(s.v3.cacheTopicIndex, slot.blockIndex)
 			*slot = eventLogV4TopicCacheSlot{
 				blockIndex: blockIndex,
 				slab:       slab,
 				count:      count,
 				keySize:    keySize,
+				bytes:      slotBytes,
 				used:       true,
 			}
 			slotIdx := s.v3.cacheTopicHand
 			s.v3.cacheTopicIndex[blockIndex] = slotIdx
 			s.v3.cacheTopicHand = (s.v3.cacheTopicHand + 1) % eventLogV4TopicCacheBlocks
+			s.cachedBytes.Add(int64(slotBytes - prevBytes))
 			return slotIdx
 		}
 		slot.used = false
@@ -2554,6 +2586,7 @@ func (s *EventLogSegment) insertEventLogV3AddressSlotLocked(blockIndex uint64, s
 		s.v3.cacheAddressSlots[slotIdx].used = true
 		return
 	}
+	slotBytes := cap(slab)
 	if len(s.v3.cacheAddressSlots) < eventLogV3AddressCacheSlots {
 		slotIdx := len(s.v3.cacheAddressSlots)
 		s.v3.cacheAddressSlots = append(s.v3.cacheAddressSlots, eventLogV3AddressCacheSlot{
@@ -2561,24 +2594,29 @@ func (s *EventLogSegment) insertEventLogV3AddressSlotLocked(blockIndex uint64, s
 			slab:       slab,
 			count:      count,
 			keySize:    keySize,
+			bytes:      slotBytes,
 			used:       true,
 		})
 		s.v3.cacheAddressIndex[blockIndex] = slotIdx
+		s.cachedBytes.Add(int64(slotBytes))
 		return
 	}
 	for {
 		slot := &s.v3.cacheAddressSlots[s.v3.cacheAddressHand]
 		if !slot.used {
+			prevBytes := slot.bytes
 			delete(s.v3.cacheAddressIndex, slot.blockIndex)
 			*slot = eventLogV3AddressCacheSlot{
 				blockIndex: blockIndex,
 				slab:       slab,
 				count:      count,
 				keySize:    keySize,
+				bytes:      slotBytes,
 				used:       true,
 			}
 			s.v3.cacheAddressIndex[blockIndex] = s.v3.cacheAddressHand
 			s.v3.cacheAddressHand = (s.v3.cacheAddressHand + 1) % eventLogV3AddressCacheSlots
+			s.cachedBytes.Add(int64(slotBytes - prevBytes))
 			return
 		}
 		slot.used = false
@@ -2920,28 +2958,34 @@ func (s *EventLogSegment) lookupEventLogV3CandidateRowsInRange(filter EventLogFi
 	var candidates []uint64
 	have := false
 	if len(filter.Addresses) > 0 {
-		var union []uint64
-		for _, address := range eventLogFilterLookupAddresses(filter.Addresses) {
+		addrs := eventLogFilterLookupAddresses(filter.Addresses)
+		lists := make([][]uint64, 0, len(addrs))
+		for _, address := range addrs {
 			rows, err := readEventLogV3LookupRowsInRange(s.file, s.v3.header.addressIndexOffset, s.v3.header.addressIndexLength, s.size, eventLogAddressLookupKeySize, eventLogAddressLookupKey(address), s.header.rowCount, fromRow, toRow)
 			if err != nil {
 				return nil, true, err
 			}
-			union = unionSortedUint64(union, rows)
+			if len(rows) > 0 {
+				lists = append(lists, rows)
+			}
 		}
-		candidates, have = union, true
+		candidates, have = unionManySortedUint64(lists), true
 	}
 	for position, required := range filter.Topics {
 		if len(required) == 0 {
 			continue
 		}
-		var union []uint64
+		lists := make([][]uint64, 0, len(required))
 		for _, topic := range required {
 			rows, err := readEventLogV3LookupRowsInRange(s.file, s.v3.header.topicIndexOffset, s.v3.header.topicIndexLength, s.size, eventLogTopicLookupKeySize, eventLogTopicLookupKey(uint64(position), topic), s.header.rowCount, fromRow, toRow)
 			if err != nil {
 				return nil, true, err
 			}
-			union = unionSortedUint64(union, rows)
+			if len(rows) > 0 {
+				lists = append(lists, rows)
+			}
 		}
+		union := unionManySortedUint64(lists)
 		if have {
 			candidates = intersectSortedUint64(candidates, union)
 		} else {
