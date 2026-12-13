@@ -154,6 +154,7 @@ func cleanupUnreferencedTransactionIndexRunsWithSyncContext(ctx context.Context,
 		}
 		active[filepath.Base(run.Path())] = struct{}{}
 	}
+	manifestSynced := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -177,6 +178,12 @@ func cleanupUnreferencedTransactionIndexRunsWithSyncContext(ctx context.Context,
 			}
 			if !info.Mode().IsRegular() {
 				continue
+			}
+			if !manifestSynced {
+				if err := syncPublishedTransactionIndexDirs(ancientDir, selected); err != nil {
+					return result, fmt.Errorf("transaction index orphan cleanup: %w", err)
+				}
+				manifestSynced = true
 			}
 			if err := os.Remove(filepath.Join(runsDir, name)); err != nil {
 				return result, fmt.Errorf("transaction index orphan cleanup: remove %q: %w", name, err)

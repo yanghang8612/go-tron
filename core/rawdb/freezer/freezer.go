@@ -556,10 +556,17 @@ func (f *Freezer) PublishTransactionIndexRun(result TransactionIndexBuildResult)
 			_ = current.Close()
 			return fmt.Errorf("transaction index coverage %d exceeds ancient V2 coverage %d", current.Coverage(), f.V2Coverage())
 		}
+		if syncErr := syncPublishedTransactionIndexDirs(f.datadir, current); syncErr != nil {
+			_ = current.Close()
+			return syncErr
+		}
 		f.replaceTransactionIndexStore(current)
 	}
 	if current.Coverage() == result.EndBlock {
 		if err := verifyTransactionIndexBuildResult(f.datadir, result); err != nil {
+			return err
+		}
+		if err := f.syncLiveTransactionIndexDirs(); err != nil {
 			return err
 		}
 		return nil
@@ -683,6 +690,10 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 		if current.Coverage() > f.V2Coverage() {
 			_ = current.Close()
 			return stats, fmt.Errorf("transaction index coverage %d exceeds ancient V2 coverage %d", current.Coverage(), f.V2Coverage())
+		}
+		if syncErr := syncPublishedTransactionIndexDirs(f.datadir, current); syncErr != nil {
+			_ = current.Close()
+			return stats, syncErr
 		}
 		f.replaceTransactionIndexStore(current)
 	}
@@ -1335,6 +1346,17 @@ func (f *Freezer) TruncateHead(items uint64) (uint64, error) {
 	if oitems <= items {
 		return oitems, nil
 	}
+	for _, table := range f.tables {
+		if items < table.itemHidden.Load() {
+			return 0, errors.New("truncation below tail")
+		}
+		table.lock.Lock()
+		syncErr := table.ensureTailDirSynced()
+		table.lock.Unlock()
+		if syncErr != nil {
+			return 0, syncErr
+		}
+	}
 	f.mutationGeneration.Add(1)
 	for _, table := range f.tables {
 		if err := table.truncateHead(items); err != nil {
@@ -1627,6 +1649,12 @@ func (f *Freezer) expireTransactionIndexTailLocked(targetTail uint64) (uint64, e
 
 // Sync flushes all data tables to disk.
 func (f *Freezer) Sync() error {
+	f.writeLock.Lock()
+	defer f.writeLock.Unlock()
+	if f.closed.Load() {
+		return errClosed
+	}
+
 	var errs []error
 	for _, table := range f.tables {
 		if err := table.Sync(); err != nil {
@@ -1634,7 +1662,7 @@ func (f *Freezer) Sync() error {
 		}
 	}
 	if errs != nil {
-		return fmt.Errorf("%v", errs)
+		return errors.Join(errs...)
 	}
 	return nil
 }

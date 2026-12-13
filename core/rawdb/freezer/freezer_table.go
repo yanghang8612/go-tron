@@ -122,6 +122,7 @@ type freezerTable struct {
 	files              map[uint32]*os.File // open files
 	headId             uint32              // number of the currently active head file
 	tailId             uint32              // number of the earliest file
+	tailDirSyncPending bool                // retry dir sync before persisting flushOffset or mutating shards
 	tailCleanupPending bool                // retry dir sync + shard cleanup after post-rename index sync failure
 
 	metadata    *freezerTableMeta // metadata of the table
@@ -241,6 +242,11 @@ func (t *freezerTable) repair() error {
 		if err := truncateFreezerFile(t.index, stat.Size()-overflow); err != nil {
 			return err
 		} // New file can't trigger this path
+	}
+	if !t.readonly {
+		if err := atomicRenameSyncDir(t.path); err != nil {
+			return err
+		}
 	}
 	if err := t.repairIndex(); err != nil {
 		return err
@@ -382,11 +388,14 @@ func (t *freezerTable) repair() error {
 	t.headBytes = contentSize
 	t.headId = lastIndex.filenum
 
-	// Delete the leftover files because of head deletion
-	t.releaseFilesAfter(t.headId, true)
-
-	// Delete the leftover files because of tail deletion
-	t.releaseFilesBefore(t.tailId, true)
+	// Delete the leftover files because of head/tail deletion in writable mode.
+	if !t.readonly {
+		t.releaseFilesAfter(t.headId, true)
+		if _, err := t.releaseFilesBeforeWithError(t.tailId, true); err != nil {
+			t.tailCleanupPending = true
+			return err
+		}
+	}
 
 	// Close opened files and preopen all files
 	if err := t.preopen(); err != nil {
@@ -635,6 +644,9 @@ func (t *freezerTable) truncateHead(items uint64) error {
 
 	// Truncate the index file first, the tail position is also considered
 	// when calculating the new freezer table length.
+	if err := t.ensureTailDirSynced(); err != nil {
+		return err
+	}
 	length := items - t.itemOffset.Load()
 	newOffset := (length + 1) * indexEntrySize
 	if err := truncateFreezerFile(t.index, int64(newOffset)); err != nil {
@@ -753,7 +765,7 @@ func (t *freezerTable) pruneTailFiles() (uint64, error) {
 	items := t.items.Load()
 	hidden := t.itemHidden.Load()
 	physicalTail := t.itemOffset.Load()
-	if hidden <= physicalTail && !t.tailCleanupPending {
+	if hidden <= physicalTail && !t.tailCleanupPending && !t.tailDirSyncPending {
 		return 0, nil
 	}
 	if hidden > items {
@@ -765,8 +777,8 @@ func (t *freezerTable) pruneTailFiles() (uint64, error) {
 		return 0, err
 	}
 	var pendingRemoved uint64
-	if t.tailCleanupPending {
-		if err := atomicRenameSyncDir(t.path); err != nil {
+	if t.tailCleanupPending || t.tailDirSyncPending {
+		if err := t.ensureTailDirSynced(); err != nil {
 			return 0, err
 		}
 		removed, err := t.releaseFilesBeforeWithError(t.tailId, true)
@@ -860,6 +872,7 @@ func (t *freezerTable) pruneTailFiles() (uint64, error) {
 		t.tailId = reopenedHeader.filenum
 		t.itemOffset.Store(uint64(reopenedHeader.offset))
 		if reopenedHeader.filenum == retainedFile && uint64(reopenedHeader.offset) == newPhysicalTail {
+			t.tailDirSyncPending = true
 			t.tailCleanupPending = true
 		}
 		if newSize, sizeErr := t.sizeNolock(); sizeErr == nil {
@@ -1394,6 +1407,65 @@ func (t *freezerTable) Sync() error {
 }
 
 // doSync is the internal version of Sync which assumes the lock is already held.
+func (t *freezerTable) ensureTailDirSynced() error {
+	if !t.tailDirSyncPending {
+		return nil
+	}
+	if err := atomicRenameSyncDir(t.path); err != nil {
+		return err
+	}
+	t.tailDirSyncPending = false
+	return nil
+}
+
+// resetEmptyHeadForAppend enforces any pending post-compaction directory sync
+// and resets an empty compacted table's head shard to offset 0 before the next
+// append so no dead pre-prune shard is stranded on rollover.
+func (t *freezerTable) resetEmptyHeadForAppend() error {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+
+	if t.readonly {
+		return errReadOnly
+	}
+	if t.index == nil || t.head == nil || t.metadata == nil || t.metadata.file == nil {
+		return errClosed
+	}
+	if err := t.ensureTailDirSynced(); err != nil {
+		return err
+	}
+	if t.itemOffset.Load() != t.items.Load() || t.headBytes == 0 {
+		return nil
+	}
+	oldSize, err := t.sizeNolock()
+	if err != nil {
+		return err
+	}
+	if _, err := t.releaseFilesBeforeWithError(t.tailId, true); err != nil {
+		t.tailCleanupPending = true
+		return err
+	}
+	if err := truncateFreezerFile(t.head, 0); err != nil {
+		t.tailCleanupPending = true
+		return err
+	}
+	t.headBytes = 0
+	if err := t.doSync(); err != nil {
+		t.tailCleanupPending = true
+		return err
+	}
+	t.tailCleanupPending = false
+	if newSize, sizeErr := t.sizeNolock(); sizeErr == nil {
+		switch {
+		case oldSize > newSize:
+			t.sizeGauge.Dec(int64(oldSize - newSize))
+		case newSize > oldSize:
+			t.sizeGauge.Inc(int64(newSize - oldSize))
+		}
+	}
+	return nil
+}
+
 func (t *freezerTable) doSync() error {
 	// Trying to fsync a file opened in rdonly causes "Access denied"
 	// error on Windows.
@@ -1402,6 +1474,9 @@ func (t *freezerTable) doSync() error {
 	}
 	if t.index == nil || t.head == nil || t.metadata.file == nil {
 		return errClosed
+	}
+	if err := t.ensureTailDirSynced(); err != nil {
+		return err
 	}
 	if err := t.index.Sync(); err != nil {
 		return err

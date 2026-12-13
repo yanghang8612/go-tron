@@ -167,6 +167,19 @@ func (s *transactionHashReplay) iterate(ctx context.Context, yield func([]byte) 
 	return ctx.Err()
 }
 
+func (s *transactionHashReplay) reset() {
+	if s.file != nil {
+		name := s.file.Name()
+		_ = s.file.Close()
+		_ = os.Remove(name)
+		s.file = nil
+	}
+	s.buffer = s.buffer[:0]
+	s.rows = 0
+	s.sealed = false
+	s.spilledBytes = 0
+}
+
 func (s *transactionHashReplay) close() {
 	if s.file != nil {
 		name := s.file.Name()

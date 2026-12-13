@@ -141,10 +141,18 @@ func (batch *freezerTableBatch) appendItem(data []byte) error {
 	// Check if item fits into current data file.
 	itemSize := int64(len(data))
 	itemOffset := batch.t.headBytes + int64(len(batch.dataBuffer))
-	if itemOffset+itemSize > int64(batch.t.maxFileSize) || (batch.curItem == batch.t.itemOffset.Load() && itemOffset > 0) {
-		// It doesn't fit, or the compacted index is empty while the old head
-		// shard still retains hidden pre-prune bytes; start a fresh shard so
-		// the first item begins at offset 0.
+	if batch.curItem == batch.t.itemOffset.Load() && itemOffset > 0 {
+		// The compacted index is empty while the current head shard still
+		// holds hidden pre-prune bytes from an interrupted tail prune; sync
+		// the index directory and reset the head shard to offset 0 instead of
+		// stranding a dead shard via rollover.
+		if err := batch.t.resetEmptyHeadForAppend(); err != nil {
+			return err
+		}
+		itemOffset = batch.t.headBytes + int64(len(batch.dataBuffer))
+	}
+	if itemOffset > 0 && itemOffset+itemSize > int64(batch.t.maxFileSize) {
+		// It doesn't fit in the non-empty head shard, go to next file first.
 		if err := batch.commit(); err != nil {
 			return err
 		}

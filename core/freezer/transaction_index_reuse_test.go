@@ -189,3 +189,64 @@ func TestTransactionHashReplayBoundedSpillAndCorruption(t *testing.T) {
 		}
 	}
 }
+
+func TestOnlineBackfillRebuildsStaleUncommittedTxIndexRun(t *testing.T) {
+	r, store, newHashes := newTransactionReplayFixture(t)
+	dir, err := store.AncientDatadir()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-plant a valid, uncommitted .gtxi run for [0,4) containing STALE
+	// transaction hashes (same block range, same row count 4, valid checksums)
+	// simulating an orphan fused run left before V1 truncation/replacement.
+	staleHashes := make([]common.Hash, 4)
+	for i := range staleHashes {
+		staleHashes[i][0] = 0xAA
+		binary.BigEndian.PutUint64(staleHashes[i][24:], uint64(i+100))
+	}
+	runPath := rawdbfreezer.TransactionIndexRunPath(dir, 0, 4)
+	if _, err := rawdbfreezer.BuildTransactionIndexRun(runPath, rawdbfreezer.TransactionIndexBuildOptions{
+		PrefixBits: rawdbfreezer.AdaptiveTransactionIndexPrefixBits(4, 8),
+		StartBlock: 0,
+		EndBlock:   4,
+		Iterate: func(yield func(rawdbfreezer.TransactionIndexEntry) error) error {
+			for i, h := range staleHashes {
+				loc, err := rawdb.EncodeTransactionLocation(uint64(i), 0)
+				if err != nil {
+					return err
+				}
+				if err := yield(rawdbfreezer.TransactionIndexEntry{Hash: h, Location: loc}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}); err != nil {
+		t.Fatalf("pre-build stale uncommitted .gtxi run: %v", err)
+	}
+
+	// Online backfill must detect the mismatch against the archived bodies,
+	// replace the stale unpublished run, publish the replacement hashes, and
+	// prune hot lookups without losing cold resolution.
+	changed, err := r.MaintainTransactionIndexOnce()
+	if err != nil || !changed {
+		t.Fatalf("MaintainTransactionIndexOnce = %v/%v, want true/nil", changed, err)
+	}
+	for number, hash := range newHashes {
+		if got := rawdb.ReadTransactionIndex(rawdb.NewChainDB(r.chain.DB(), nil), hash[:]); got != nil {
+			t.Fatalf("hot lookup %d remains after online backfill", number)
+		}
+		locations, err := store.f.TransactionIndexCandidates(hash)
+		want, _ := rawdb.EncodeTransactionLocation(uint64(number), 0)
+		if err != nil || len(locations) != 1 || locations[0] != want {
+			t.Fatalf("cold lookup for replacement tx %d = %v/%v, want [%d]", number, locations, err, want)
+		}
+	}
+	for i, stale := range staleHashes {
+		locations, err := store.f.TransactionIndexCandidates(stale)
+		if err != nil || len(locations) != 0 {
+			t.Fatalf("stale pre-replacement hash %d leaked into published index: %v/%v", i, locations, err)
+		}
+	}
+}

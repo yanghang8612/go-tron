@@ -40,7 +40,6 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1807,18 +1806,6 @@ func (r *Runner) buildOrRecoverOnlineTransactionIndexReplay(ctx context.Context,
 	if err := ctx.Err(); err != nil {
 		return rawdbfreezer.TransactionIndexBuildResult{}, false, err
 	}
-	if run, err := rawdbfreezer.OpenTransactionIndexRun(path); err == nil {
-		defer run.Close()
-		if run.StartBlock() != start || run.EndBlock() != end || run.PrefixBits() > prefixBits {
-			return rawdbfreezer.TransactionIndexBuildResult{}, false, fmt.Errorf("online transaction index run %q has incompatible metadata", path)
-		}
-		if err := run.VerifyContext(ctx); err != nil {
-			return rawdbfreezer.TransactionIndexBuildResult{}, false, err
-		}
-		return rawdbfreezer.TransactionIndexBuildResult{Path: path, Rows: run.Rows(), StartBlock: start, EndBlock: end, PrefixBits: run.PrefixBits(), FileBytes: run.Size()}, true, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return rawdbfreezer.TransactionIndexBuildResult{}, false, err
-	}
 	tempDir := filepath.Join(ancientPath, "tx-index", "etl")
 	if _, err := etl.CleanupStaleCollectors(tempDir); err != nil {
 		return rawdbfreezer.TransactionIndexBuildResult{}, false, fmt.Errorf("clean transaction-index ETL scratch: %w", err)
@@ -1841,44 +1828,24 @@ func (r *Runner) buildOrRecoverOnlineTransactionIndexReplay(ctx context.Context,
 	if err != nil {
 		return rawdbfreezer.TransactionIndexBuildResult{}, false, err
 	}
-	prefixBits = rawdbfreezer.AdaptiveTransactionIndexPrefixBits(rows, prefixBits)
-	result, err := rawdbfreezer.BuildTransactionIndexRun(path, rawdbfreezer.TransactionIndexBuildOptions{
-		Context:    ctx,
-		PrefixBits: prefixBits,
-		StartBlock: start,
-		EndBlock:   end,
-		Iterate: func(yield func(rawdbfreezer.TransactionIndexEntry) error) error {
-			var previous [32]byte
-			seen := false
-			_, err := collector.Iterate(func(key, _ []byte) error {
-				if len(key) != 40 {
-					return fmt.Errorf("transaction-index ETL key length %d, want 40", len(key))
-				}
-				var entry rawdbfreezer.TransactionIndexEntry
-				copy(entry.Hash[:], key[:32])
-				entry.Location = binary.BigEndian.Uint64(key[32:])
-				if seen && previous == entry.Hash {
-					return fmt.Errorf("duplicate transaction hash %x in archived range [%d,%d)", entry.Hash, start, end)
-				}
-				previous = entry.Hash
-				seen = true
-				if replay != nil {
-					if err := replay.append(entry.Hash[:]); err != nil {
-						return err
-					}
-				}
-				return yield(entry)
-			})
-			return err
-		},
-	})
+	var (
+		onEntry func(rawdbfreezer.TransactionIndexEntry) error
+		onReset func()
+	)
+	if replay != nil {
+		onEntry = func(entry rawdbfreezer.TransactionIndexEntry) error {
+			return replay.append(entry.Hash[:])
+		}
+		onReset = replay.reset
+	}
+	result, recovered, err := rawdbfreezer.BuildOrRecoverTransactionIndexRun(ctx, path, start, end, prefixBits, collector, onEntry, onReset)
 	if err == nil && result.Rows != rows {
 		return rawdbfreezer.TransactionIndexBuildResult{}, false, fmt.Errorf("transaction-index build wrote %d rows from %d collected entries", result.Rows, rows)
 	}
 	if err == nil && replay != nil {
 		err = replay.seal(result.Rows)
 	}
-	return result, false, err
+	return result, recovered, err
 }
 
 func (r *Runner) ensureTransactionIndexCoverageContext(ctx context.Context, target uint64) (bool, error) {

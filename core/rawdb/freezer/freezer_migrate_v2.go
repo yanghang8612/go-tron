@@ -757,7 +757,13 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 
 var errRecoveredTransactionIndexMismatch = errors.New("recovered transaction index run does not match current source")
 
-func verifyRecoveredTransactionIndexRunMatchesCollector(ctx context.Context, run *TransactionIndexRun, start, end, expectedRows uint64, collector *etl.Collector) error {
+func verifyRecoveredTransactionIndexRunMatchesCollector(
+	ctx context.Context,
+	run *TransactionIndexRun,
+	start, end, expectedRows uint64,
+	collector *etl.Collector,
+	onEntry func(TransactionIndexEntry) error,
+) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -853,6 +859,11 @@ func verifyRecoveredTransactionIndexRunMatchesCollector(ctx context.Context, run
 		if gotFP != wantFP || gotLoc != entry.Location {
 			return errRecoveredTransactionIndexMismatch
 		}
+		if onEntry != nil {
+			if err := onEntry(entry); err != nil {
+				return err
+			}
+		}
 		curIdx++
 		matched++
 		return nil
@@ -889,7 +900,21 @@ func removeUnpublishedTransactionIndexRun(path string) error {
 	return nil
 }
 
-func buildOrRecoverTransactionIndexRun(ctx context.Context, path string, start, end uint64, prefixBits uint32, collector *etl.Collector) (TransactionIndexBuildResult, bool, error) {
+// BuildOrRecoverTransactionIndexRun verifies any existing uncommitted run at
+// path against collector's entries (rebuilding and replacing an unpublished
+// run when metadata, checksums, or entries disagree) and ensures the runs
+// directory is synced before returning. When onEntry is non-nil it receives
+// every sorted entry of the recovered or built run; when onReset is non-nil it
+// is invoked before falling back from a mismatched recovery scan to a rebuild.
+func BuildOrRecoverTransactionIndexRun(
+	ctx context.Context,
+	path string,
+	start, end uint64,
+	prefixBits uint32,
+	collector *etl.Collector,
+	onEntry func(TransactionIndexEntry) error,
+	onReset func(),
+) (TransactionIndexBuildResult, bool, error) {
 	expectedRows := collector.Stats().Collected
 	configuredMax := prefixBits
 	if configuredMax == 0 {
@@ -909,7 +934,7 @@ func buildOrRecoverTransactionIndexRun(ctx context.Context, path string, start, 
 			}
 		}
 		if canRecover {
-			matchErr := verifyRecoveredTransactionIndexRunMatchesCollector(ctx, run, start, end, expectedRows, collector)
+			matchErr := verifyRecoveredTransactionIndexRunMatchesCollector(ctx, run, start, end, expectedRows, collector, onEntry)
 			if matchErr == nil {
 				syncErr := v2ReconcileSyncDir(filepath.Dir(path))
 				res := TransactionIndexBuildResult{Path: path, Rows: run.Rows(), StartBlock: start, EndBlock: end, PrefixBits: run.PrefixBits(), FileBytes: run.Size()}
@@ -922,6 +947,9 @@ func buildOrRecoverTransactionIndexRun(ctx context.Context, path string, start, 
 			_ = run.Close()
 			if !errors.Is(matchErr, errRecoveredTransactionIndexMismatch) {
 				return TransactionIndexBuildResult{}, false, matchErr
+			}
+			if onReset != nil {
+				onReset()
 			}
 			// Uncommitted run at path does not match the current source (e.g.
 			// after TruncateHead and re-append); remove and rebuild cleanly.
@@ -963,12 +991,21 @@ func buildOrRecoverTransactionIndexRun(ctx context.Context, path string, start, 
 				}
 				previous = entry.Hash
 				seen = true
+				if onEntry != nil {
+					if err := onEntry(entry); err != nil {
+						return err
+					}
+				}
 				return yield(entry)
 			})
 			return err
 		},
 	})
 	return result, false, err
+}
+
+func buildOrRecoverTransactionIndexRun(ctx context.Context, path string, start, end uint64, prefixBits uint32, collector *etl.Collector) (TransactionIndexBuildResult, bool, error) {
+	return BuildOrRecoverTransactionIndexRun(ctx, path, start, end, prefixBits, collector, nil, nil)
 }
 
 func readSourceForKind(options V2MigrationOptions, f *Freezer, direct bool) func(string, uint64) ([]byte, error) {
@@ -1059,6 +1096,13 @@ func syncPublishedV2Dirs(ancientDir string, tables []string, store *v2Store, ind
 func (f *Freezer) syncLivePublishedV2Dirs(tables []string) error {
 	f.v2Mu.RLock()
 	entries := collectPublishedV2SyncDirs(f.datadir, tables, f.v2, f.txIndex)
+	f.v2Mu.RUnlock()
+	return syncPublishedDirEntries(entries)
+}
+
+func (f *Freezer) syncLiveTransactionIndexDirs() error {
+	f.v2Mu.RLock()
+	entries := collectPublishedTransactionIndexSyncDirs(f.datadir, f.txIndex)
 	f.v2Mu.RUnlock()
 	return syncPublishedDirEntries(entries)
 }
