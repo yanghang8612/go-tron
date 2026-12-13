@@ -113,19 +113,15 @@ func recoverUsageWithHarden(oldUsage, lastTime, now int64, harden bool) int64 {
 		return 0
 	}
 	windowSize := int64(params.WindowSizeSlots)
-	elapsed := now - lastTime
-	if elapsed >= windowSize {
-		return 0
-	}
-	if elapsed <= 0 {
-		return oldUsage
-	}
 	// java ResourceProcessor.increase(oldUsage, 0, lastTime, now, windowSize):
-	// precision-averaging recovery over the global 28800-slot window, NOT a
-	// plain truncate. The truncate drifted ~1 unit per recovered block,
-	// compounding to a free-vs-burn bandwidth fork (NET twin of energy 6cfc163).
+	// computes divideCeil(oldUsage * precision, windowSize) BEFORE checking
+	// lastTime != now (so under harden out-of-range usages panic with
+	// ArithmeticOverflowError even at elapsed == 0 or elapsed >= windowSize).
 	if harden {
 		return increaseHardened(oldUsage, 0, lastTime, now, windowSize)
+	}
+	if now < lastTime {
+		return oldUsage
 	}
 	return increase(oldUsage, 0, lastTime, now, windowSize)
 }

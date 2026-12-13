@@ -624,6 +624,29 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 		})
 		pool.OnBlock(dropped) // historicalBlock && pool.Count()==0 MUST still record head #100!
 
+		// Directly assert that the empty-pool historical OnBlock recorded BOTH
+		// lastHeadTimeMs (T+18s) AND lastHeadNum (100) BEFORE any live OnBlock runs!
+		txAlreadyExpired := makeTxWithExpiration(14, 599, baseMs+17_000)
+		txStillValid := makeTxWithExpiration(14, 598, baseMs+20_000)
+		if err := pool.Add(txAlreadyExpired); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.Add(txStillValid); err != nil {
+			t.Fatal(err)
+		}
+		// PruneExpired(T+25s) must NOT overwrite lastHeadTimeMs (proving lastHeadNum > 0),
+		// and must evict txAlreadyExpired (<= T+18s) while keeping txStillValid (> T+18s).
+		if evicted := pool.PruneExpired(baseMs + 25_000); evicted != 1 {
+			t.Fatalf("after historical empty-pool OnBlock(T+18s), PruneExpired(T+25s) evicted %d, want 1", evicted)
+		}
+		if pool.Get(txAlreadyExpired.Hash()) != nil {
+			t.Fatal("historical empty-pool OnBlock did not record lastHeadTimeMs=T+18s")
+		}
+		if pool.Get(txStillValid.Hash()) == nil {
+			t.Fatal("historical empty-pool OnBlock did not record lastHeadNum=100 (PruneExpired overwrote clock to T+25s)")
+		}
+		pool.Remove(txStillValid.Hash())
+
 		// Switch to live wall clock and apply replacement canonical branch at T+6s.
 		wall = time.UnixMilli(baseMs + 20_000)
 		b100 := types.NewBlockFromPB(&corepb.Block{
@@ -692,6 +715,101 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 		pool.OnBlock(nextOld)
 		if pool.Get(txValid.Hash()) == nil {
 			t.Fatal("txValid evicted on restored branch block #201 (T+9s)")
+		}
+	})
+
+	// Fork-publication window (CHAIN-09): between replacement head publication
+	// (bc.CurrentBlock() at T+6s) and flushDeferredForkHooks() calling OnBlock,
+	// a valid tx expiring at T+15s enters the pool; neither concurrent
+	// PruneExpired(T+6s) nor a full-pool Add() sweep may evict it using the
+	// discarded branch's stale T+18s clock.
+	t.Run("fork_publication_window_before_deferred_hooks", func(t *testing.T) {
+		var liveHeadTimeMs int64 = baseMs + 18_000
+		var liveHeadMu sync.RWMutex
+		readLiveHeadTime := func() int64 {
+			liveHeadMu.RLock()
+			defer liveHeadMu.RUnlock()
+			return liveHeadTimeMs
+		}
+		setLiveHeadTime := func(ts int64) {
+			liveHeadMu.Lock()
+			liveHeadTimeMs = ts
+			liveHeadMu.Unlock()
+		}
+
+		// 1. Standalone pool (no canonicalHeadTimeFn): PruneExpired(T+6s) MUST
+		//    bound eviction by headBlockTimeMs=T+6s during the pre-hook window.
+		poolPrune := New()
+		poolPrune.nowFunc = func() time.Time { return now }
+		dropped := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 100, Timestamp: baseMs + 18_000}},
+		})
+		b100 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 100, Timestamp: baseMs + 3_000}},
+		})
+		b101 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 101, Timestamp: baseMs + 6_000, ParentHash: b100.Hash().Bytes()}},
+		})
+		poolPrune.OnBlock(dropped)
+
+		// Synchronized fork-publication barrier: replacement head T+6s is published
+		// while deferred OnBlock hooks are paused waiting on releaseHooks.
+		headPublished := make(chan struct{})
+		releaseHooks := make(chan struct{})
+		hooksDone := make(chan struct{})
+		go func() {
+			defer close(hooksDone)
+			setLiveHeadTime(baseMs + 6_000)
+			close(headPublished)
+			<-releaseHooks
+			poolPrune.OnBlock(b100)
+			poolPrune.OnBlock(b101)
+		}()
+
+		<-headPublished
+		txAdmitted := makeTxWithExpiration(17, 800, baseMs+15_000)
+		if err := poolPrune.Add(txAdmitted); err != nil {
+			close(releaseHooks)
+			<-hooksDone
+			t.Fatal(err)
+		}
+		if evicted := poolPrune.PruneExpired(readLiveHeadTime()); evicted != 0 {
+			close(releaseHooks)
+			<-hooksDone
+			t.Fatalf("PruneExpired(T+6s) during fork publication window falsely evicted %d txs", evicted)
+		}
+		if poolPrune.Get(txAdmitted.Hash()) == nil {
+			close(releaseHooks)
+			<-hooksDone
+			t.Fatal("txAdmitted (exp T+15s) evicted during fork publication window before deferred OnBlock")
+		}
+		close(releaseHooks)
+		<-hooksDone
+		if poolPrune.Get(txAdmitted.Hash()) == nil {
+			t.Fatal("txAdmitted missing after deferred OnBlock ran")
+		}
+
+		// 2. Full-pool on-demand Add() sweep with WithCanonicalHeadTimeFunc:
+		//    must also bound eviction by live canonical head time (T+6s).
+		setLiveHeadTime(baseMs + 18_000)
+		poolFull := New(WithCanonicalHeadTimeFunc(readLiveHeadTime))
+		poolFull.maxSize = 1
+		poolFull.nowFunc = func() time.Time { return now }
+		poolFull.OnBlock(dropped)
+		// Publish replacement tip T+6s while deferred hooks have not run yet.
+		setLiveHeadTime(baseMs + 6_000)
+		if err := poolFull.Add(txAdmitted); err != nil {
+			t.Fatal(err)
+		}
+		// Advance wall clock past poolFullOnDemandSweepInterval (but < pendingTimeout)
+		// so the next Add triggers the full-pool on-demand expiration sweep.
+		poolFull.nowFunc = func() time.Time { return now.Add(poolFullOnDemandSweepInterval + time.Second) }
+		txExtra := makeTxWithExpiration(18, 900, baseMs+30_000)
+		if err := poolFull.Add(txExtra); err != ErrPoolFull {
+			t.Fatalf("full-pool Add during fork publication window = %v, want ErrPoolFull (txAdmitted must NOT be evicted)", err)
+		}
+		if poolFull.Get(txAdmitted.Hash()) == nil {
+			t.Fatal("full-pool Add sweep falsely evicted txAdmitted (exp T+15s) during fork publication window")
 		}
 	})
 

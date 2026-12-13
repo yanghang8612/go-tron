@@ -1873,11 +1873,18 @@ func (shadow *discardShadowBlock) preexecuteVMSenderChains(cfg discardShadowRunC
 }
 
 func (shadow *discardShadowBlock) preexecuteSenderChainsWithRetryState(cfg discardShadowRunConfig, chains [][]discardShadowSenderChainTask, ready func(*discardShadowTaskResult) bool, forwardRaw, retainRetryState bool) *discardShadowPreexecution {
+	return shadow.preexecuteSenderChainsWithWorkerCount(cfg, chains, ready, forwardRaw, retainRetryState, discardShadowWorkerCount)
+}
+
+func (shadow *discardShadowBlock) preexecuteSenderChainsWithWorkerCount(cfg discardShadowRunConfig, chains [][]discardShadowSenderChainTask, ready func(*discardShadowTaskResult) bool, forwardRaw, retainRetryState bool, maxWorkers int) *discardShadowPreexecution {
 	if shadow == nil || shadow.base == nil || cfg.block == nil {
 		return nil
 	}
 	if len(chains) == 0 || ready == nil {
 		return nil
+	}
+	if maxWorkers <= 0 {
+		maxWorkers = 1
 	}
 	senderTasks := make([]discardShadowSenderChainTask, len(cfg.transactions))
 	senderTaskOK := make([]bool, len(cfg.transactions))
@@ -1895,7 +1902,7 @@ func (shadow *discardShadowBlock) preexecuteSenderChainsWithRetryState(cfg disca
 		}
 	}
 	started := time.Now()
-	workerCount := min(discardShadowWorkerCount, len(chains))
+	workerCount := min(maxWorkers, len(chains))
 	workerStates := make([]*state.StateDB, 0, workerCount)
 	workerStates = append(workerStates, shadow.base)
 	for len(workerStates) < workerCount {

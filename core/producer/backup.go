@@ -42,9 +42,12 @@ const (
 	defaultBackupDNSLookupTimeout  time.Duration = 5 * time.Second
 )
 
-// ErrBackupManagerStopped is returned when Bind or Start is called after
-// terminal shutdown has begun.
+// ErrBackupManagerStopped is returned when Bind, Start, or AddMember is called
+// after terminal shutdown has begun.
 var ErrBackupManagerStopped = errors.New("backup manager stopped")
+
+// ErrBackupManagerStarted is returned when AddMember is called after Start.
+var ErrBackupManagerStarted = errors.New("backup manager already started")
 
 // BackupStatus mirrors java-tron BackupManager.BackupStatusEnum.
 type BackupStatus int32
@@ -227,12 +230,13 @@ type BackupManager struct {
 	workersWG       sync.WaitGroup
 	dispatchWG      sync.WaitGroup
 
-	statusMu         sync.Mutex
-	statusCond       *sync.Cond
-	statusQueue      []statusChangeEvent
-	statusHead       int
-	statusClosed     bool
-	inStatusCallback atomic.Bool
+	statusMu            sync.Mutex
+	statusCond          *sync.Cond
+	statusQueue         []statusChangeEvent
+	statusHead          int
+	statusClosed        bool
+	inStatusCallback    atomic.Bool
+	dispatchGoroutineID atomic.Uint64
 
 	dnsLookupTimeout time.Duration
 	lookupIPAddrFn   func(ctx context.Context, host string) ([]net.IPAddr, error)
@@ -306,13 +310,22 @@ func (bm *BackupManager) nowMs() int64 {
 
 // AddMember resolves and registers a peer backup member. Entries may be bare
 // IPs/domains (using cfg.Port, matching java-tron config.conf) or host:port.
+// Membership is init-only (matching java-tron BackupManager.init); calling
+// AddMember after Start or Stop returns ErrBackupManagerStarted or
+// ErrBackupManagerStopped.
 func (bm *BackupManager) AddMember(raw string) error {
 	raw = strings.TrimSpace(raw)
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+	if bm.stopped {
+		return ErrBackupManagerStopped
+	}
+	if bm.started {
+		return ErrBackupManagerStarted
+	}
 	if raw == "" {
 		return nil
 	}
-	bm.mu.Lock()
-	defer bm.mu.Unlock()
 
 	member, err := parseBackupMember(raw, bm.port)
 	if err != nil {
@@ -565,23 +578,31 @@ func (bm *BackupManager) initiateStop() <-chan struct{} {
 	return done
 }
 
+func currentGoroutineID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	// First line of runtime.Stack output is always "goroutine <id> [...".
+	const prefix = "goroutine "
+	if n <= len(prefix) || string(buf[:len(prefix)]) != prefix {
+		return 0
+	}
+	var id uint64
+	for i := len(prefix); i < n; i++ {
+		c := buf[i]
+		if c < '0' || c > '9' {
+			break
+		}
+		id = id*10 + uint64(c-'0')
+	}
+	return id
+}
+
 func (bm *BackupManager) isStatusDispatchGoroutine() bool {
 	if !bm.inStatusCallback.Load() {
 		return false
 	}
-	var pcs [64]uintptr
-	n := runtime.Callers(2, pcs[:])
-	frames := runtime.CallersFrames(pcs[:n])
-	for {
-		frame, more := frames.Next()
-		if strings.HasSuffix(frame.Function, "(*BackupManager).statusDispatchLoop") {
-			return true
-		}
-		if !more {
-			break
-		}
-	}
-	return false
+	id := bm.dispatchGoroutineID.Load()
+	return id != 0 && id == currentGoroutineID()
 }
 
 // Stop shuts down the UDP socket and background goroutines. Implements node.Lifecycle.
@@ -626,6 +647,8 @@ func (bm *BackupManager) invokeStatusCallback(ev statusChangeEvent) {
 }
 
 func (bm *BackupManager) statusDispatchLoop() {
+	bm.dispatchGoroutineID.Store(currentGoroutineID())
+	defer bm.dispatchGoroutineID.Store(0)
 	defer bm.dispatchWG.Done()
 	for {
 		bm.statusMu.Lock()

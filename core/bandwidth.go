@@ -155,29 +155,6 @@ func availableAccountNetForFrozen(frozen int64, dp *state.DynamicProperties) int
 //     increase(ac, BANDWIDTH, usage, cost, latestConsumeTime, now) that
 //     renormalizes and persists the window (V2/optimized under
 //     supportCancelAllUnfreezeV2).
-//
-// exceedsResourceLimit checks whether usage + cost > limit without signed
-// int64 addition or subtraction overflow (mirroring Java BandwidthProcessor's
-// `cost > netLimit - newNetUsage` check while guarding negative inputs).
-func exceedsResourceLimit(usage, cost, limit int64) bool {
-	if cost >= 0 {
-		if usage > limit {
-			return true
-		}
-		if usage >= 0 {
-			return cost > limit-usage
-		}
-		return usage+cost > limit
-	}
-	if usage >= 0 {
-		return usage+cost > limit
-	}
-	if usage <= limit {
-		return false
-	}
-	return (usage-limit)+cost > 0
-}
-
 func chargeStakedNet(statedb *state.StateDB, dynProps *state.DynamicProperties, addr tcommon.Address, cost, now int64) bool {
 	netUsage := statedb.GetNetUsage(addr)
 	lastTime := statedb.GetLatestConsumeTime(addr)
@@ -195,7 +172,10 @@ func chargeStakedNet(statedb *state.StateDB, dynProps *state.DynamicProperties, 
 
 	if !dynProps.SupportUnfreezeDelay() {
 		recovered := recoverUsageForDP(netUsage, lastTime, now, dynProps)
-		if exceedsResourceLimit(recovered, cost, netLimit) {
+		// Mirror java BandwidthProcessor.java:483 (`bytesSize > netLimit - newNetUsage`):
+		// avoids recovered+cost overflow for valid nonnegative usages while preserving
+		// exact signed 64-bit subtraction semantics for pre-hardening negative wraparound.
+		if cost > netLimit-recovered {
 			return false
 		}
 		statedb.SetNetUsage(addr, recovered+cost)
@@ -209,7 +189,7 @@ func chargeStakedNet(statedb *state.StateDB, dynProps *state.DynamicProperties, 
 	// Compute the pre-decay recovery prefix once for the limit check, then
 	// reuse it to apply cost while preserving independent rounding of both stages.
 	decay := prepareResourceWindowDecay(rawWindow, optimized, netUsage, lastTime, now, harden)
-	if exceedsResourceLimit(decay.remainUsage, cost, netLimit) {
+	if cost > netLimit-decay.remainUsage {
 		return false
 	}
 	newUsage, newRaw, newOpt := finishResourceIncrease(rawWindow, optimized, decay, cost, lastTime, now, harden, cancelAllV2)

@@ -419,21 +419,29 @@ func TestChargeStakedNet_SharedDecayDifferentialAndZeroAllocs(t *testing.T) {
 		t.Fatalf("expected both accepted (%d) and rejected (%d) boundary cases", acceptedCount, rejectedCount)
 	}
 
-	// Overflow-boundary rejection test (CHAIN-12):
-	// remainUsage == math.MaxInt64 and cost > 0 must NOT wrap negative in eligibility
-	// checks or panic in finishResourceIncrease; must reject and leave state untouched.
+	// Overflow-boundary and Java signed-subtraction parity tests (CHAIN-12):
+	//  1. V2 hardened (rawWindow=1_000_000, usage=MaxInt64, elapsed=0):
+	//     remainUsage == MaxInt64, cost > netLimit - remainUsage rejects cleanly
+	//     without wraparound or state mutation.
+	//  2. V1 hardened (global 28800-slot window, usage=MaxInt64, elapsed=0):
+	//     Java ResourceProcessor.increase computes divideCeilExact(MaxInt64*1e6, 28800)
+	//     BEFORE checking lastTime != now, so it MUST panic with ArithmeticOverflowError.
+	//  3. V1 hardened large non-overflowing usage (265_633_114_661_417_547, elapsed=0):
+	//     cost > netLimit - recovered rejects cleanly without state mutation.
+	//  4. Pre-hardening V1 negative recovery (usage=1e13, elapsed=1 -> recovered=-8446744073709)
+	//     with netLimit=9223372036854774784, cost=268: Java signed subtraction
+	//     (netLimit - recovered) wraps negative and rejects cleanly.
 	for _, tc := range []struct {
-		name          string
-		unfreezeDelay bool
-		limit         int64
+		name      string
+		limit     int64
+		usage     int64
+		rawWindow int64
 	}{
-		{"v2_hardened_normal_limit", true, 100_000},
-		{"v2_hardened_max_limit", true, math.MaxInt64},
-		{"v1_global_window_normal_limit", false, 100_000},
-		{"v1_global_window_max_limit", false, math.MaxInt64},
+		{"v2_hardened_normal_limit", 100_000, math.MaxInt64, 1_000_000},
+		{"v2_hardened_max_limit", math.MaxInt64, math.MaxInt64, 1_000_000},
 	} {
 		t.Run("overflow_reject/"+tc.name, func(t *testing.T) {
-			dp := newNetWindowDynProps(tc.unfreezeDelay, true)
+			dp := newNetWindowDynProps(true, true)
 			dp.Set("allow_harden_resource_calculation", 1)
 			dp.Set("total_net_limit", tc.limit)
 			dp.SetTotalNetWeight(1)
@@ -441,31 +449,120 @@ func TestChargeStakedNet_SharedDecayDifferentialAndZeroAllocs(t *testing.T) {
 			sdb := newTestState(t)
 			addr := testProcessorAddr(88)
 			sdb.CreateAccount(addr, corepb.AccountType_Normal)
-			if tc.unfreezeDelay {
-				sdb.AddFreezeV2(addr, corepb.ResourceCode_BANDWIDTH, 1_000_000)
-			} else {
-				sdb.FreezeV1Bandwidth(addr, 1_000_000, 2_000_000)
-			}
-			const initRawWin = int64(1_000_000)
+			sdb.AddFreezeV2(addr, corepb.ResourceCode_BANDWIDTH, 1_000_000)
 			const initTime = int64(1_000_000)
-			sdb.SetNetUsage(addr, math.MaxInt64)
-			sdb.SetNetWindow(addr, initRawWin, false)
+			sdb.SetNetUsage(addr, tc.usage)
+			sdb.SetNetWindow(addr, tc.rawWindow, false)
 			sdb.SetLatestConsumeTime(addr, initTime)
 
 			if ok := chargeStakedNet(sdb, dp, addr, 268, initTime); ok {
-				t.Fatalf("%s: expected rejection at math.MaxInt64 usage + 268 cost, got accepted", tc.name)
+				t.Fatalf("%s: expected rejection at usage=%d + 268 cost, got accepted", tc.name, tc.usage)
 			}
-			if got := sdb.GetNetUsage(addr); got != math.MaxInt64 {
-				t.Fatalf("%s: net_usage mutated on overflow reject: got %d", tc.name, got)
+			if got := sdb.GetNetUsage(addr); got != tc.usage {
+				t.Fatalf("%s: net_usage mutated on reject: got %d", tc.name, got)
 			}
-			if gotRaw, gotOpt := sdb.GetNetWindow(addr); gotRaw != initRawWin || gotOpt {
-				t.Fatalf("%s: net_window mutated on overflow reject: got (%d, %v)", tc.name, gotRaw, gotOpt)
+			if gotRaw, gotOpt := sdb.GetNetWindow(addr); gotRaw != tc.rawWindow || gotOpt {
+				t.Fatalf("%s: net_window mutated on reject: got (%d, %v)", tc.name, gotRaw, gotOpt)
 			}
 			if gotTime := sdb.GetLatestConsumeTime(addr); gotTime != initTime {
-				t.Fatalf("%s: latest_consume_time mutated on overflow reject: got %d", tc.name, gotTime)
+				t.Fatalf("%s: latest_consume_time mutated on reject: got %d", tc.name, gotTime)
 			}
 		})
 	}
+
+	t.Run("overflow_parity/v1_hardened_equal_time_maxint64_overflows", func(t *testing.T) {
+		dp := newNetWindowDynProps(false, false)
+		dp.Set("allow_harden_resource_calculation", 1)
+		dp.Set("total_net_limit", 100_000)
+		dp.SetTotalNetWeight(1)
+
+		sdb := newTestState(t)
+		addr := testProcessorAddr(89)
+		sdb.CreateAccount(addr, corepb.AccountType_Normal)
+		sdb.FreezeV1Bandwidth(addr, 1_000_000, 2_000_000)
+		const initTime = int64(1_000_000)
+		sdb.SetNetUsage(addr, math.MaxInt64)
+		sdb.SetLatestConsumeTime(addr, initTime)
+
+		var panicked bool
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					if _, ok := tcommon.ArithmeticOverflowFromPanic(r); ok {
+						panicked = true
+						return
+					}
+					panic(r)
+				}
+			}()
+			_ = chargeStakedNet(sdb, dp, addr, 268, initTime)
+		}()
+		if !panicked {
+			t.Fatal("v1 hardened equal-time MaxInt64 recovery must panic with ArithmeticOverflowError (matching Java ResourceProcessor.java:50-77)")
+		}
+	})
+
+	for _, limit := range []int64{100_000, 265_633_114_661_417_543} {
+		t.Run("overflow_reject/v1_hardened_large_non_overflowing", func(t *testing.T) {
+			const largeValidUsage = int64(265_633_114_661_417_543) // max usage where ceil(usage*1e6/28800) <= MaxInt64
+			dp := newNetWindowDynProps(false, false)
+			dp.Set("allow_harden_resource_calculation", 1)
+			dp.Set("total_net_limit", limit)
+			dp.SetTotalNetWeight(1)
+
+			sdb := newTestState(t)
+			addr := testProcessorAddr(90)
+			sdb.CreateAccount(addr, corepb.AccountType_Normal)
+			sdb.FreezeV1Bandwidth(addr, 1_000_000, 2_000_000)
+			const initTime = int64(1_000_000)
+			sdb.SetNetUsage(addr, largeValidUsage)
+			sdb.SetLatestConsumeTime(addr, initTime)
+
+			if ok := chargeStakedNet(sdb, dp, addr, 268, initTime); ok {
+				t.Fatalf("limit=%d: expected rejection for usage=%d + 268, got accepted", limit, largeValidUsage)
+			}
+			if got := sdb.GetNetUsage(addr); got != largeValidUsage {
+				t.Fatalf("limit=%d: net_usage mutated on reject: got %d", limit, got)
+			}
+			if gotTime := sdb.GetLatestConsumeTime(addr); gotTime != initTime {
+				t.Fatalf("limit=%d: latest_consume_time mutated on reject: got %d", limit, gotTime)
+			}
+		})
+	}
+
+	t.Run("overflow_parity/v1_pre_harden_negative_recovery_signed_wrap_rejects", func(t *testing.T) {
+		const (
+			usage    = int64(10_000_000_000_000)  // 10^13: pre-harden recovery wraps to -8446744073709
+			netLimit = int64(9223372036854774784) // MaxInt64 - 1023
+			initTime = int64(1_000_000)
+		)
+		dp := newNetWindowDynProps(false, false)
+		dp.Set("total_net_limit", netLimit)
+		dp.SetTotalNetWeight(1)
+		if gotLimit := availableAccountNetForFrozen(1_000_000, dp); gotLimit != netLimit {
+			t.Fatalf("precondition limit=%d want %d", gotLimit, netLimit)
+		}
+		if rec := recoverUsageForDP(usage, initTime, initTime+1, dp); rec >= 0 {
+			t.Fatalf("precondition: expected negative pre-harden recovery, got %d", rec)
+		}
+
+		sdb := newTestState(t)
+		addr := testProcessorAddr(91)
+		sdb.CreateAccount(addr, corepb.AccountType_Normal)
+		sdb.FreezeV1Bandwidth(addr, 1_000_000, 2_000_000)
+		sdb.SetNetUsage(addr, usage)
+		sdb.SetLatestConsumeTime(addr, initTime)
+
+		if ok := chargeStakedNet(sdb, dp, addr, 268, initTime+1); ok {
+			t.Fatal("pre-harden signed subtraction wraparound must reject (matching Java BandwidthProcessor.java:483)")
+		}
+		if got := sdb.GetNetUsage(addr); got != usage {
+			t.Fatalf("net_usage mutated on pre-harden signed-wrap reject: got %d", got)
+		}
+		if gotTime := sdb.GetLatestConsumeTime(addr); gotTime != initTime {
+			t.Fatalf("latest_consume_time mutated on pre-harden signed-wrap reject: got %d", gotTime)
+		}
+	})
 
 	// Assert 0 allocs/op on hardened computeResourceIncrease fast path.
 	if allocs := testing.AllocsPerRun(100, func() {

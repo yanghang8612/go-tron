@@ -54,24 +54,37 @@ func WithMaxBytes(maxBytes int64) Option {
 	}
 }
 
+// WithCanonicalHeadTimeFunc installs a lock-free reader returning the live
+// canonical head block timestamp in milliseconds (e.g. from BlockChain.CurrentBlock).
+// During a fork switch window between replacement-head publication and deferred
+// OnBlock delivery, expiration sweeps bound their cutoff by the minimum of the
+// pool's recorded head timestamp and the live canonical head timestamp so newly
+// admitted transactions valid on the replacement branch are never evicted.
+func WithCanonicalHeadTimeFunc(fn func() int64) Option {
+	return func(pool *TxPool) {
+		pool.canonicalHeadTimeFn = fn
+	}
+}
+
 // TxPool holds pending transactions waiting to be included in a block.
 type TxPool struct {
-	mu             sync.RWMutex
-	pending        map[tcommon.Hash]poolEntry
-	recentMinedA   map[tcommon.Hash]struct{}
-	recentMinedB   map[tcommon.Hash]struct{}
-	maxSize        int
-	maxBytes       int64
-	totalBytes     int64
-	pendingTimeout time.Duration
-	lastHeadTimeMs int64
-	lastHeadNum    uint64
-	lastHeadHash   tcommon.Hash
-	lastSweepAt    time.Time
-	nowFunc        func() time.Time
-	allowExchange  func() bool
-	fullTracker    *gtronlog.DegradationTracker
-	rejectedFull   atomic.Uint64
+	mu                  sync.RWMutex
+	pending             map[tcommon.Hash]poolEntry
+	recentMinedA        map[tcommon.Hash]struct{}
+	recentMinedB        map[tcommon.Hash]struct{}
+	maxSize             int
+	maxBytes            int64
+	totalBytes          int64
+	pendingTimeout      time.Duration
+	lastHeadTimeMs      int64
+	lastHeadNum         uint64
+	lastHeadHash        tcommon.Hash
+	lastSweepAt         time.Time
+	nowFunc             func() time.Time
+	allowExchange       func() bool
+	canonicalHeadTimeFn func() int64
+	fullTracker         *gtronlog.DegradationTracker
+	rejectedFull        atomic.Uint64
 }
 
 // New creates a new transaction pool.
@@ -160,7 +173,7 @@ func (pool *TxPool) Add(tx *types.Transaction) error {
 	}
 	evicted := 0
 	if pool.isFullForLocked(int64(txSize)) && (pool.lastSweepAt.IsZero() || now.Sub(pool.lastSweepAt) >= poolFullOnDemandSweepInterval) {
-		evicted = pool.evictExpiredLocked(pool.lastHeadTimeMs, now)
+		evicted = pool.evictExpiredLocked(pool.effectiveHeadTimeLocked(0), now)
 	}
 	if pool.isFullForLocked(int64(txSize)) {
 		pendingCount := len(pool.pending)
@@ -234,6 +247,17 @@ func (pool *TxPool) deletePendingLocked(hash tcommon.Hash) bool {
 		pool.totalBytes = 0
 	}
 	return true
+}
+
+// SetCanonicalHeadTimeFunc sets or clears the lock-free live canonical head
+// timestamp callback (see WithCanonicalHeadTimeFunc).
+func (pool *TxPool) SetCanonicalHeadTimeFunc(fn func() int64) {
+	if pool == nil {
+		return
+	}
+	pool.mu.Lock()
+	pool.canonicalHeadTimeFn = fn
+	pool.mu.Unlock()
 }
 
 // ResetHeadTime resets the pool's canonical head timestamp without altering
@@ -459,12 +483,27 @@ func (pool *TxPool) recordCanonicalHeadLocked(blockNum uint64, blockHash, parent
 	}
 }
 
+func (pool *TxPool) effectiveHeadTimeLocked(hintHeadTimeMs int64) int64 {
+	effective := pool.lastHeadTimeMs
+	if hintHeadTimeMs > 0 && (effective == 0 || hintHeadTimeMs < effective) {
+		effective = hintHeadTimeMs
+	}
+	if pool.canonicalHeadTimeFn != nil {
+		if live := pool.canonicalHeadTimeFn(); live > 0 && (effective == 0 || live < effective) {
+			effective = live
+		}
+	}
+	return effective
+}
+
 // PruneExpired evicts pending transactions whose on-chain expiration has passed
 // the canonical head timestamp or whose pool residence time exceeds
 // pendingTimeout. Once canonical block hooks have established a numbered head
-// (lastHeadNum > 0), headBlockTimeMs does not overwrite lastHeadTimeMs so a
-// delayed periodic prune or transitional failed-reorg head sample can never
-// advance the pool's expiration clock past the active canonical tip.
+// (lastHeadNum > 0), headBlockTimeMs never overwrites lastHeadTimeMs upward so
+// a delayed periodic prune or transitional failed-reorg head sample cannot
+// advance the pool's clock, while a lower headBlockTimeMs still bounds this
+// sweep's cutoff so transactions admitted on a newly published replacement fork
+// tip are never evicted before deferred block hooks run.
 func (pool *TxPool) PruneExpired(headBlockTimeMs int64) int {
 	if pool == nil {
 		return 0
@@ -474,7 +513,7 @@ func (pool *TxPool) PruneExpired(headBlockTimeMs int64) int {
 	if pool.lastHeadNum == 0 && headBlockTimeMs > pool.lastHeadTimeMs {
 		pool.lastHeadTimeMs = headBlockTimeMs
 	}
-	evicted := pool.evictExpiredLocked(pool.lastHeadTimeMs, now)
+	evicted := pool.evictExpiredLocked(pool.effectiveHeadTimeLocked(headBlockTimeMs), now)
 	pendingCount := len(pool.pending)
 	capacity := pool.maxSize
 	var dec gtronlog.DegradationDecision

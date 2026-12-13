@@ -116,7 +116,7 @@ func TestSenderChainPreexecutionSingletonAndMultiTxParity(t *testing.T) {
 		return a
 	}
 
-	buildIsolationFixture := func(t *testing.T) (*state.StateDB, *state.DynamicProperties, *types.Block, tcommon.Address, tcommon.Address, map[int]bool) {
+	buildIsolationFixture := func(t *testing.T) (*state.StateDB, *state.DynamicProperties, *types.Block, tcommon.Address, tcommon.Address, map[int]bool, []tcommon.Address) {
 		t.Helper()
 		db := ethrawdb.NewMemoryDatabase()
 		sdb, err := state.New(tcommon.Hash{}, state.NewDatabase(db))
@@ -152,10 +152,12 @@ func TestSenderChainPreexecutionSingletonAndMultiTxParity(t *testing.T) {
 			}
 		}
 		var txProtos []*corepb.Transaction
+		var txSenders []tcommon.Address
 		addTx := func(sender, to tcommon.Address, amount int64) int {
 			ensureAcct(sender)
 			ensureAcct(to)
 			idx := len(txProtos)
+			txSenders = append(txSenders, sender)
 			param, err := anypb.New(&contractpb.TransferContract{
 				OwnerAddress: sender.Bytes(),
 				ToAddress:    to.Bytes(),
@@ -211,10 +213,10 @@ func TestSenderChainPreexecutionSingletonAndMultiTxParity(t *testing.T) {
 			},
 			Transactions: txProtos,
 		})
-		return sdb, dp, blk, witness, sharedTargetX, phase2Followers
+		return sdb, dp, blk, witness, sharedTargetX, phase2Followers, txSenders
 	}
 
-	sdb, _, blk, witness, sharedTargetX, phase2Followers := buildIsolationFixture(t)
+	sdb, _, blk, witness, sharedTargetX, phase2Followers, txSenders := buildIsolationFixture(t)
 	txs := blk.Transactions()
 	chains := transferSenderChains(txs)
 	if len(chains) != 32 {
@@ -235,7 +237,45 @@ func TestSenderChainPreexecutionSingletonAndMultiTxParity(t *testing.T) {
 		transactions:     txs,
 		retainInfos:      true,
 	}
+	// Build a 100% independent per-chain expected-writer oracle directly from
+	// predecessor WriteSets (NEVER calling production versionedAccessShadow,
+	// annotateSenderChainReadVersions, or installSenderChainWrites).
+	type chainWriteRecord struct {
+		txIndex int
+		writes  state.TransactionWriteSet
+	}
+	independentExpectedWriter := func(history []chainWriteRecord, read state.TransactionRead, txIndex int) (int, bool) {
+		if read.Mode&state.TransactionAccessRead == 0 {
+			return 0, false
+		}
+		for i := len(history) - 1; i >= 0; i-- {
+			rec := history[i]
+			if rec.txIndex >= txIndex {
+				continue
+			}
+			for wk := range rec.writes {
+				switch read.Key.Kind {
+				case state.TransactionAccessAccount:
+					if (wk.Kind == state.TransactionAccessAccount || wk.Kind == state.TransactionAccessAccountField) && wk.Address == read.Key.Address {
+						return rec.txIndex, true
+					}
+				case state.TransactionAccessAccountField:
+					if wk.Address == read.Key.Address && (wk.Kind == state.TransactionAccessAccount || (wk.Kind == state.TransactionAccessAccountField && wk.AccountField == read.Key.AccountField)) {
+						return rec.txIndex, true
+					}
+				default:
+					if wk == read.Key {
+						return rec.txIndex, true
+					}
+				}
+			}
+		}
+		return 0, false
+	}
+
 	oracleReads := make(map[int][]state.TransactionRead, len(txs))
+	expectedFollowerPred := make(map[int]int)
+	expectedFollowerSender := make(map[int]tcommon.Address)
 	for _, chain := range chains {
 		freshState, err := sdb.Copy()
 		if err != nil {
@@ -249,24 +289,37 @@ func TestSenderChainPreexecutionSingletonAndMultiTxParity(t *testing.T) {
 			forkCache: forks.NewVersionPassCache().BlockScope(),
 		}
 		w.db.recorder = &w.recorder
-		var oracleVersions versionedAccessShadow
-		oracleVersions.Prepare(len(txs))
+		var history []chainWriteRecord
 		for taskIdx, task := range chain {
 			res := w.execute(task.txIndex, cfg)
 			if res.err != nil {
 				t.Fatalf("oracle tx %d err: %v", task.txIndex, res.err)
 			}
+			annotated := append([]state.TransactionRead(nil), res.reads.Reads...)
 			if len(chain) > 1 && taskIdx > 0 {
-				annotateSenderChainReadVersions(&res.reads, &oracleVersions, task.txIndex)
+				expectedFollowerPred[task.txIndex] = chain[taskIdx-1].txIndex
+				expectedFollowerSender[task.txIndex] = txSenders[task.txIndex]
+				for ri := range annotated {
+					if writer, ok := independentExpectedWriter(history, annotated[ri], task.txIndex); ok {
+						annotated[ri].ExpectedWriter = writer
+						annotated[ri].HasExpectedWriter = true
+					}
+				}
 			}
-			oracleReads[task.txIndex] = append([]state.TransactionRead(nil), res.reads.Reads...)
+			oracleReads[task.txIndex] = annotated
 			if err := w.advanceSenderChainWrites(res.writes, false); err != nil {
 				t.Fatalf("oracle advance tx %d: %v", task.txIndex, err)
 			}
 			if len(chain) > 1 && taskIdx+1 < len(chain) {
-				installSenderChainWrites(&oracleVersions, res.writes, task.txIndex)
+				history = append(history, chainWriteRecord{
+					txIndex: task.txIndex,
+					writes:  cloneTransactionWriteSet(res.writes),
+				})
 			}
 		}
+	}
+	if len(expectedFollowerPred) != 24 {
+		t.Fatalf("expected 24 multi-tx followers (12 phase1 + 12 phase2), got %d", len(expectedFollowerPred))
 	}
 
 	assertMatchesOracle := func(t *testing.T, label string, txIndex int, got []state.TransactionRead) {
@@ -282,7 +335,10 @@ func TestSenderChainPreexecutionSingletonAndMultiTxParity(t *testing.T) {
 			wantByKey[r.Key] = r
 		}
 		gotByKey := make(map[state.TransactionAccessKey]state.TransactionRead, len(got))
+		wantPred, isFollower := expectedFollowerPred[txIndex]
+		wantSender := expectedFollowerSender[txIndex]
 		var sawSharedXRead bool
+		var sawOwnSenderPositiveAnnotation bool
 		for _, r := range got {
 			if prev, dup := gotByKey[r.Key]; dup && prev != r {
 				t.Fatalf("%s tx %d conflicting duplicate read for %+v: %+v vs %+v", label, txIndex, r.Key, prev, r)
@@ -294,6 +350,9 @@ func TestSenderChainPreexecutionSingletonAndMultiTxParity(t *testing.T) {
 			}
 			if r != w {
 				t.Fatalf("%s tx %d read mismatch for key %+v:\ngot:  %+v\nwant: %+v", label, txIndex, r.Key, r, w)
+			}
+			if isFollower && (r.Key.Kind == state.TransactionAccessAccount || r.Key.Kind == state.TransactionAccessAccountField) && r.Key.Address == wantSender && r.HasExpectedWriter && r.ExpectedWriter == wantPred {
+				sawOwnSenderPositiveAnnotation = true
 			}
 			if phase2Followers[txIndex] && (r.Key.Kind == state.TransactionAccessAccount || r.Key.Kind == state.TransactionAccessAccountField) && r.Key.Address == sharedTargetX {
 				sawSharedXRead = true
@@ -308,86 +367,50 @@ func TestSenderChainPreexecutionSingletonAndMultiTxParity(t *testing.T) {
 				t.Fatalf("%s tx %d missing expected read %+v", label, txIndex, w)
 			}
 		}
+		if isFollower && !sawOwnSenderPositiveAnnotation {
+			t.Fatalf("%s follower tx %d missing positive ExpectedWriter=%d annotation on own sender %x",
+				label, txIndex, wantPred, wantSender)
+		}
 		if phase2Followers[txIndex] && !sawSharedXRead {
 			t.Fatalf("%s phase-2 follower tx %d never read sharedTargetX (isolation check vacuous)", label, txIndex)
 		}
 	}
 
-	// 1. Deterministic single-worker sequential reuse: phase1 chain -> singleton -> phase2 chain
-	//    on the EXACT SAME versionedAccessShadow workspace.
-	t.Run("single_worker_sequential_reuse", func(t *testing.T) {
-		workerState, err := sdb.Copy()
-		if err != nil {
-			t.Fatal(err)
-		}
-		workerState.SetDynamicProperties(sdb.DynamicProperties().Copy())
-		worker := discardShadowWorker{
-			state:     workerState,
-			dynProps:  workerState.DynamicProperties(),
-			db:        discardKVOverlay{parent: db},
-			forkCache: forks.NewVersionPassCache().BlockScope(),
-		}
-		worker.db.recorder = &worker.recorder
-		var versions versionedAccessShadow
-		versionsReady := false
-		versionsDirty := false
-		// Pick chain[0] (phase-1 2-tx writing X), chain[12] (singleton), chain[20] (phase-2 2-tx reading X).
-		seqChains := [][]discardShadowSenderChainTask{chains[0], chains[12], chains[20]}
-		for _, chain := range seqChains {
-			worker.db.resetForwarded()
-			stateSnap := worker.state.Snapshot()
-			dpSnap := worker.dynProps.Snapshot()
-			multi := len(chain) > 1
-			if multi && (!versionsReady || versionsDirty) {
-				versions.resetSenderChainVersionMaps(len(chain))
-				versionsReady = true
-				versionsDirty = false
-			}
-			for taskIdx, task := range chain {
-				res := worker.execute(task.txIndex, cfg)
-				if res.err != nil {
-					t.Fatalf("single-worker tx %d err: %v", task.txIndex, res.err)
-				}
-				if multi && taskIdx > 0 {
-					annotateSenderChainReadVersions(&res.reads, &versions, task.txIndex)
-				}
-				assertMatchesOracle(t, "single-worker", task.txIndex, res.reads.Reads)
-				if err := worker.advanceSenderChainWrites(res.writes, false); err != nil {
-					t.Fatalf("single-worker advance tx %d: %v", task.txIndex, err)
-				}
-				if multi && taskIdx+1 < len(chain) {
-					installSenderChainWrites(&versions, res.writes, task.txIndex)
-					versionsDirty = true
-				}
-			}
-			worker.state.RevertToSnapshot(stateSnap)
-			worker.dynProps.RevertToSnapshot(dpSnap)
-			worker.db.resetForwarded()
-			worker.db.recorder = &worker.recorder
-		}
-	})
-
-	// 2. Production preexecuteSenderChainsWithRetryState pool with BOTH
-	//    retainRetryState=false and retainRetryState=true.
-	for _, retainRetry := range []bool{false, true} {
-		name := "pool_retainRetry_false"
-		if retainRetry {
-			name = "pool_retainRetry_true"
-		}
-		t.Run(name, func(t *testing.T) {
+	// Run through the REAL production worker implementation in both:
+	//   - maxWorkers=1 (100% deterministic sequential reuse of a single
+	//     versionedAccessShadow across all 12 phase-1 -> 8 singleton -> 12 phase-2 chains)
+	//   - default worker pool (discardShadowWorkerCount=4)
+	// and in BOTH retainRetryState=false and retainRetryState=true modes!
+	for _, tc := range []struct {
+		name        string
+		maxWorkers  int
+		retainRetry bool
+	}{
+		{"single_worker_retainRetry_false", 1, false},
+		{"single_worker_retainRetry_true", 1, true},
+		{"pool_retainRetry_false", discardShadowWorkerCount, false},
+		{"pool_retainRetry_true", discardShadowWorkerCount, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			baseCopy, err := sdb.Copy()
 			if err != nil {
 				t.Fatal(err)
 			}
 			baseCopy.SetDynamicProperties(sdb.DynamicProperties().Copy())
 			shadow := &discardShadowBlock{base: baseCopy, sampled: false}
-			pre := shadow.preexecuteSenderChainsWithRetryState(cfg, chains, preexecutedTransferReady, false, retainRetry)
-			if pre == nil {
-				t.Fatal("preexecuteSenderChainsWithRetryState returned nil")
+			var pre *discardShadowPreexecution
+			if tc.maxWorkers == discardShadowWorkerCount {
+				pre = shadow.preexecuteSenderChainsWithRetryState(cfg, chains, preexecutedTransferReady, false, tc.retainRetry)
+			} else {
+				pre = shadow.preexecuteSenderChainsWithWorkerCount(cfg, chains, preexecutedTransferReady, false, tc.retainRetry, tc.maxWorkers)
 			}
-			if retainRetry && len(pre.retryStates) == 0 {
+			if pre == nil {
+				t.Fatal("sender-chain preexecution returned nil")
+			}
+			if tc.retainRetry && len(pre.retryStates) == 0 {
 				t.Fatal("expected retained retryStates when retainRetryState=true")
 			}
+			var nonzeroPredVerified int
 			for i := range txs {
 				resIdx := pre.resultByTx[i]
 				if resIdx < 0 || resIdx >= len(pre.results) {
@@ -397,7 +420,13 @@ func TestSenderChainPreexecutionSingletonAndMultiTxParity(t *testing.T) {
 				if res.err != nil {
 					t.Fatalf("tx %d preexecution error: %v", i, res.err)
 				}
-				assertMatchesOracle(t, name, i, res.reads.Reads)
+				assertMatchesOracle(t, tc.name, i, res.reads.Reads)
+				if pred, ok := expectedFollowerPred[i]; ok && pred > 0 {
+					nonzeroPredVerified++
+				}
+			}
+			if nonzeroPredVerified == 0 {
+				t.Fatal("expected nonzero predecessor indices to be verified")
 			}
 		})
 	}

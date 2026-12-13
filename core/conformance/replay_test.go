@@ -501,6 +501,49 @@ func TestConformance_DiffCCatchesUnapprovedDPStrings(t *testing.T) {
 			t.Fatalf("encodeDiagnosticDPString collision between raw 0xff and literal \"hex:ff\": both %q", a)
 		}
 	})
+
+	// Legacy smoke-oracle compatibility: unchanged binary DPs serialized as lossy
+	// U+FFFD JSON strings in older oracles must not emit spurious diffs when an
+	// allowlisted integer DP triggers diffC, while genuine byte changes still diff.
+	t.Run("legacy_lossy_oracle_binary_dp_compatibility", func(t *testing.T) {
+		rawOps := []byte{0x7f, 0xff, 0x1f, 0xfe, 0x03, 0x3e}
+		legacyJSON, err := json.Marshal(string(rawOps))
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotC, _ := json.Marshal(map[string]any{
+			"accounts": map[string]any{},
+			"dp":       map[string]int64{"energy_fee": 420},
+			"dpStrings": map[string]string{
+				"active_default_operations": encodeDiagnosticDPString("active_default_operations", string(rawOps)),
+			},
+		})
+		wantLegacyC, _ := json.Marshal(map[string]any{
+			"accounts": map[string]any{},
+			"dp":       map[string]int64{"energy_fee": 100},
+			"dpStrings": map[string]json.RawMessage{
+				"active_default_operations": legacyJSON,
+			},
+		})
+		diffs := diffC(gotC, wantLegacyC)
+		if len(diffs) != 1 || diffs[0].Field != "dp:energy_fee" {
+			t.Fatalf("legacy lossy oracle produced spurious dpStrings diff: %+v", diffs)
+		}
+
+		// If the non-U+FFFD bytes actually changed (0x3e -> 0x7e), legacy diff MUST report it.
+		mutatedOps := []byte{0x7f, 0xff, 0x1f, 0xfe, 0x03, 0x7e}
+		gotMutC, _ := json.Marshal(map[string]any{
+			"accounts": map[string]any{},
+			"dp":       map[string]int64{"energy_fee": 100},
+			"dpStrings": map[string]string{
+				"active_default_operations": encodeDiagnosticDPString("active_default_operations", string(mutatedOps)),
+			},
+		})
+		mutDiffs := diffC(gotMutC, wantLegacyC)
+		if len(mutDiffs) != 1 || mutDiffs[0].Field != "dpStrings:active_default_operations" {
+			t.Fatalf("expected genuine binary change against legacy oracle to diff, got %+v", mutDiffs)
+		}
+	})
 }
 
 func TestConformance_MultiAssetDigestBDeterministic(t *testing.T) {

@@ -3879,6 +3879,38 @@ func (bc *BlockChain) deleteOrphanedBlockMetadataWithExcess(orphaned []orphanedB
 		return errors.New("blockchain unavailable")
 	}
 	batch := bc.db.NewBatch()
+	defer batch.Close()
+
+	// Delete ALL persisted hot per-account balance-trace rows (atrace-) for the
+	// orphaned block heights BEFORE removing btrace-/tib-, regardless of whether
+	// HistoryEnabled is set or whether an account had a non-zero balance op
+	// (e.g., zero-balance contract self-destruction via DeleteAccount).
+	orphanNumSet := make(map[uint64]struct{}, len(orphaned))
+	var minOrphan, maxOrphan uint64
+	for i, orphan := range orphaned {
+		num := orphan.block.Number()
+		orphanNumSet[num] = struct{}{}
+		if i == 0 || num < minOrphan {
+			minOrphan = num
+		}
+		if i == 0 || num > maxOrphan {
+			maxOrphan = num
+		}
+	}
+	if len(orphanNumSet) > 0 && maxOrphan <= math.MaxInt64 {
+		if err := rawdb.IterateAccountTraceRows(bc.db, int64(minOrphan), int64(maxOrphan), func(owner []byte, blockNum int64, _ int64) (bool, error) {
+			if _, ok := orphanNumSet[uint64(blockNum)]; !ok {
+				return true, nil
+			}
+			if err := rawdb.DeleteAccountTrace(batch, owner, blockNum); err != nil {
+				return false, fmt.Errorf("delete account trace for block %d owner %x: %w", blockNum, owner, err)
+			}
+			return true, nil
+		}); err != nil {
+			return fmt.Errorf("iterate orphan account traces [%d,%d]: %w", minOrphan, maxOrphan, err)
+		}
+	}
+
 	for _, orphan := range orphaned {
 		block := orphan.block
 		blockNum := block.Number()
@@ -4359,37 +4391,30 @@ func (bc *BlockChain) cleanupOrphanedMetadataAboveHead(headNum uint64) error {
 	if err != nil {
 		return err
 	}
-	if len(orphanNums) == 0 {
-		return nil
-	}
 	batch := bc.db.NewBatch()
 	defer batch.Close()
+	deletedAccountTraces := 0
+	// Delete ALL persisted hot per-account balance-trace rows (atrace-) above
+	// headNum BEFORE removing bnh-/btrace-/tib-. Walking atrace- directly also
+	// removes accounts touched without a non-zero balance operation (such as
+	// zero-balance contract self-destruction) and any rows left after partial
+	// crash recovery.
+	if headNum < math.MaxInt64 {
+		if err := rawdb.IterateAccountTraceRows(bc.db, int64(headNum+1), math.MaxInt64, func(owner []byte, blockNum int64, _ int64) (bool, error) {
+			if err := rawdb.DeleteAccountTrace(batch, owner, blockNum); err != nil {
+				return false, fmt.Errorf("delete orphaned account trace for block %d owner %x: %w", blockNum, owner, err)
+			}
+			deletedAccountTraces++
+			return true, nil
+		}); err != nil {
+			return fmt.Errorf("iterate orphaned account traces above %d: %w", headNum, err)
+		}
+	}
+	if len(orphanNums) == 0 && deletedAccountTraces == 0 {
+		return nil
+	}
 	deletedTxIndexes := 0
 	for _, num := range orphanNums {
-		// Delete orphaned per-account balance-trace rows BEFORE removing bnh-
-		// and btrace- so GetAccountBalanceTrace never observes stale orphan
-		// balances if the replacement branch does not touch those accounts.
-		if btrace, foundTrace, err := rawdb.ReadBlockBalanceTraceStrict(bc.db, int64(num)); err != nil {
-			return fmt.Errorf("read orphaned balance trace for block %d: %w", num, err)
-		} else if foundTrace && btrace != nil {
-			seenTraceOwners := make(map[tcommon.Address]struct{})
-			for _, txTrace := range btrace.GetTransactionBalanceTrace() {
-				for _, op := range txTrace.GetOperation() {
-					addrBytes := op.GetAddress()
-					if len(addrBytes) != tcommon.AddressLength {
-						continue
-					}
-					addr := tcommon.BytesToAddress(addrBytes)
-					if _, dup := seenTraceOwners[addr]; dup {
-						continue
-					}
-					seenTraceOwners[addr] = struct{}{}
-					if err := rawdb.DeleteAccountTrace(batch, addr.Bytes(), int64(num)); err != nil {
-						return fmt.Errorf("delete orphaned account trace for block %d owner %x: %w", num, addr, err)
-					}
-				}
-			}
-		}
 		block, foundBlock, err := rawdb.ReadBlockStrict(bc.chaindb, num)
 		if err != nil {
 			return fmt.Errorf("read orphaned block %d: %w", num, err)

@@ -492,3 +492,156 @@ func TestBackupManager_PreStartNoUntrackedCallbacksAndBindAfterStopRejected(t *t
 		t.Fatal("expected LocalAddr to be nil after Stop closed bound socket")
 	}
 }
+
+//go:noinline
+func deepRecursiveStop(depth int, bm *BackupManager) error {
+	if depth <= 0 {
+		return bm.Stop()
+	}
+	return deepRecursiveStop(depth-1, bm)
+}
+
+// TestBackupManager_DeepCallbackStopAndCrossManagerIdentity verifies CHAIN-10:
+//  1. A status callback reaching bm.Stop() through >80 non-inlined stack frames
+//     still identifies its own dispatcher goroutine (O(1) goroutine ID) and
+//     completes without self-deadlock.
+//  2. Manager A's status callback calling bmB.Stop() while manager B is blocked
+//     inside its OWN callback does NOT misclassify itself as B's dispatcher:
+//     bmB.Stop() still waits until bmB's callback finishes and drains.
+//  3. AddMember is rejected with ErrBackupManagerStarted after Start (including
+//     on a 0-member manager) and ErrBackupManagerStopped after Stop.
+func TestBackupManager_DeepCallbackStopAndCrossManagerIdentity(t *testing.T) {
+	t.Run("deep_callback_stop_over_80_frames", func(t *testing.T) {
+		bm, err := NewBackupManager(BackupConfig{
+			Port:              10001,
+			ListenAddr:        "127.0.0.1:0",
+			Priority:          10,
+			KeepAliveInterval: 5 * time.Second,
+			InitialDelay:      5 * time.Second,
+			Members:           []string{"127.0.0.2:10001"},
+			LocalIP:           "127.0.0.1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cbDone := make(chan struct{})
+		bm.SetStatusChangeHook(func(BackupStatus) {
+			if err := deepRecursiveStop(90, bm); err != nil {
+				t.Errorf("deepRecursiveStop err = %v", err)
+			}
+			close(cbDone)
+		})
+		if err := bm.Start(); err != nil {
+			t.Fatal(err)
+		}
+		bm.HandleKeepAlive("127.0.0.2", 10001, true, 20)
+		select {
+		case <-cbDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("deep (>80 frame) callback Stop() self-deadlocked")
+		}
+		if err := bm.Stop(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("cross_manager_callback_stop_still_blocks_on_target", func(t *testing.T) {
+		bmA, err := NewBackupManager(BackupConfig{
+			Port:              10001,
+			ListenAddr:        "127.0.0.1:0",
+			Priority:          10,
+			KeepAliveInterval: 5 * time.Second,
+			InitialDelay:      5 * time.Second,
+			Members:           []string{"127.0.0.2:10001"},
+			LocalIP:           "127.0.0.1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bmB, err := NewBackupManager(BackupConfig{
+			Port:              10001,
+			ListenAddr:        "127.0.0.1:0",
+			Priority:          10,
+			KeepAliveInterval: 5 * time.Second,
+			InitialDelay:      5 * time.Second,
+			Members:           []string{"127.0.0.3:10001"},
+			LocalIP:           "127.0.0.1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		bEntered := make(chan struct{})
+		bRelease := make(chan struct{})
+		var bDone atomic.Bool
+		bmB.SetStatusChangeHook(func(BackupStatus) {
+			close(bEntered)
+			<-bRelease
+			bDone.Store(true)
+		})
+
+		aStopBStarted := make(chan struct{})
+		aStopBReturned := make(chan struct{})
+		bmA.SetStatusChangeHook(func(BackupStatus) {
+			close(aStopBStarted)
+			_ = bmB.Stop()
+			close(aStopBReturned)
+		})
+
+		if err := bmA.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer bmA.Stop()
+		if err := bmB.Start(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Block bmB inside its own callback first.
+		bmB.HandleKeepAlive("127.0.0.3", 10001, true, 20)
+		<-bEntered
+
+		// Now trigger bmA's callback which calls bmB.Stop().
+		bmA.HandleKeepAlive("127.0.0.2", 10001, true, 20)
+		<-aStopBStarted
+
+		select {
+		case <-aStopBReturned:
+			t.Fatal("bmA's callback returned from bmB.Stop() prematurely while bmB's callback was still active")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(bRelease)
+		select {
+		case <-aStopBReturned:
+		case <-time.After(2 * time.Second):
+			t.Fatal("bmB.Stop() did not unblock after bmB's callback finished")
+		}
+		if !bDone.Load() {
+			t.Fatal("bmB.Stop() returned before bmB callback completed")
+		}
+	})
+
+	t.Run("add_member_rejected_after_start_and_stop", func(t *testing.T) {
+		// 0-member manager starts cleanly without dispatcher; AddMember after Start must fail.
+		bm, err := NewBackupManager(BackupConfig{
+			Port:     10001,
+			Priority: 8,
+			LocalIP:  "127.0.0.1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := bm.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if err := bm.AddMember("127.0.0.2:10001"); !errors.Is(err, ErrBackupManagerStarted) {
+			t.Fatalf("AddMember after Start err = %v, want ErrBackupManagerStarted", err)
+		}
+		if err := bm.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		if err := bm.AddMember("127.0.0.2:10001"); !errors.Is(err, ErrBackupManagerStopped) {
+			t.Fatalf("AddMember after Stop err = %v, want ErrBackupManagerStopped", err)
+		}
+	})
+}
