@@ -291,6 +291,35 @@ func TestPlanStagedBodyRestoreSettlement(t *testing.T) {
 	if transientPlan.PruneStaleTail || len(transientPlan.Steps) != 1 || !transientRestore.UnresolvedFailure(false) {
 		t.Fatalf("transient error plan = %+v, want non-destructive fail-closed", transientPlan)
 	}
+
+	// InvalidError-only (ReadError == nil) MUST schedule corrupt-row repair even
+	// when gap-only pruning is suppressed, while failed prune or failed Ready
+	// refresh MUST ALWAYS keep UnresolvedFailure==true (never permitting activation).
+	invalidOnlyRestore := restore
+	invalidOnlyRestore.ReadError = nil
+	invalidOnlyRestore.InvalidError = errors.New("buffered block id hash mismatch")
+	invalidOnlyPlan := PlanStagedBodyRestoreSettlementWithCorruptRepair(invalidOnlyRestore, false, true)
+	if !invalidOnlyPlan.PruneStaleTail || len(invalidOnlyPlan.Steps) != 2 || invalidOnlyPlan.Steps[1].Action != StagedBodyRestorePruneStaleTail {
+		t.Fatalf("invalid-only corrupt plan = %+v, want prune step for invalid decoded row", invalidOnlyPlan)
+	}
+	failedPrune := corruptRestore
+	failedPrune.CorruptTailPruned = false
+	failedPrune.PruneError = errors.New("pebble: prune write failed")
+	if !failedPrune.UnresolvedFailure(false) || !failedPrune.UnresolvedFailure(true) {
+		t.Fatalf("failed prune must remain unresolved regardless of pruneAttempted: %+v", failedPrune)
+	}
+	failedReady := corruptRestore
+	failedReady.CorruptTailPruned = false
+	failedReady.ReadyRefreshError = errors.New("pebble: ready progress write failed")
+	if !failedReady.UnresolvedFailure(false) || !failedReady.UnresolvedFailure(true) {
+		t.Fatalf("failed Ready refresh must remain unresolved regardless of pruneAttempted: %+v", failedReady)
+	}
+	unprunedCorrupt := restore
+	unprunedCorrupt.ReadError = errors.New("rawdb: sync staged block key 7 contains block 8")
+	unprunedCorrupt.CorruptTailPruned = false
+	if !unprunedCorrupt.UnresolvedFailure(false) {
+		t.Fatalf("unpruned corrupt row without pruneAttempted must remain unresolved: %+v", unprunedCorrupt)
+	}
 }
 
 func TestApplyStagedBodyRestoreSettlementPlan(t *testing.T) {

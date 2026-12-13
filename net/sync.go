@@ -117,6 +117,13 @@ type stagedDiskEntry struct {
 	preserved  bool
 }
 
+type deferredSyncStartup struct {
+	peer   *p2p.Peer
+	reason string
+}
+
+const maxDeferredSyncStartups = maxParallelSyncPeers * 2
+
 // SyncService handles the block sync protocol.
 type SyncService struct {
 	chain   *core.BlockChain
@@ -133,18 +140,18 @@ type SyncService struct {
 
 	initStartMu sync.Mutex // outermost startup mutex: initStartMu -> insertSessionGate.RLock() -> ss.mu -> {drainMu, stageDiskMu}
 
-	drainMu               sync.Mutex
-	drainCond             *sync.Cond
-	draining              bool
-	drainAgain            bool
-	deferredStartupPeer   *p2p.Peer
-	deferredStartupReason string
-	started               atomic.Bool
-	drainWakeCh           chan struct{}
-	drainStopCh           chan struct{}
-	drainStopMu           sync.Mutex
-	drainLoopWG           sync.WaitGroup
-	stopping              atomic.Bool
+	drainMu                       sync.Mutex
+	drainCond                     *sync.Cond
+	draining                      bool
+	drainAgain                    bool
+	deferredStartups              []deferredSyncStartup
+	deferredStartupFallbackNeeded bool
+	started                       atomic.Bool
+	drainWakeCh                   chan struct{}
+	drainStopCh                   chan struct{}
+	drainStopMu                   sync.Mutex
+	drainLoopWG                   sync.WaitGroup
+	stopping                      atomic.Bool
 
 	mu               sync.Mutex
 	syncing          atomic.Bool
@@ -208,6 +215,7 @@ type SyncService struct {
 	handoffCommittedNum                uint64
 	handoffCommittedHash               tcommon.Hash
 	handoffProvenTargets               map[uint64]tcommon.Hash
+	handoffDeferredTargets             map[uint64]tcommon.Hash
 	handoffInconclusiveRetries         int
 	handoffBlockRetries                int
 	handoffUnresolvedDiagBlockRetries  int
@@ -237,6 +245,7 @@ type SyncService struct {
 	testAfterDecodeCommitErr           atomic.Pointer[func()]
 	testAfterDrainCommitFinish         atomic.Pointer[func()]
 	testBeforeStartSyncLock            atomic.Pointer[func()]
+	testBeforeStartupBeginSession      atomic.Pointer[func()]
 	testAfterStartSyncUnlock           atomic.Pointer[func()]
 	testBeforeStartOpWait              atomic.Pointer[func()]
 	testBeforeTimerWait                atomic.Pointer[func()]
@@ -246,8 +255,11 @@ type SyncService struct {
 	testBeforeFlushAsyncDeletes        atomic.Pointer[func()]
 	testAfterFlushAsyncDeletes         atomic.Pointer[func()]
 	testBeforeEmptyDrainFinish         atomic.Pointer[func()]
+	testBeforeShallowSyncSession       atomic.Pointer[func()]
 	testBeforeImportBatch              atomic.Pointer[func()]
 	testBeforeReleaseImporting         atomic.Pointer[func()]
+	testOnImportBatchErr               atomic.Pointer[func(uint64, error)]
+	testOnFinishDeferredByHandoff      atomic.Pointer[func()]
 	testDuringSupersededReleaseOffLock atomic.Pointer[func()]
 	testAfterPrunedStaleClassify       atomic.Pointer[func()]
 	testBeforeStaleOverflowRevalidate  atomic.Pointer[func()]
@@ -662,8 +674,8 @@ func (ss *SyncService) Stop() {
 	}
 	ss.drainMu.Lock()
 	ss.drainAgain = false
-	ss.deferredStartupPeer = nil
-	ss.deferredStartupReason = ""
+	ss.deferredStartups = nil
+	ss.deferredStartupFallbackNeeded = false
 	ss.drainMu.Unlock()
 	ss.forkMu.Lock()
 	ss.forkMu.Unlock()
@@ -1183,11 +1195,11 @@ func (ss *SyncService) StartSyncWithReason(peer *p2p.Peer, reason string) {
 			if ss.draining {
 				// A superseded drain is still settling: defer replacement startup
 				// until drainBufferedBlocks() clears draining=false and relaunches
-				// StartSyncWithReason under startOpWG, ensuring startup always runs
+				// deferred candidates under startOpWG, ensuring startup always runs
 				// under full BeginInsertSession() writer exclusion without racing
-				// any active drain executor or restoreOldBranch.
-				ss.deferredStartupPeer = peer
-				ss.deferredStartupReason = reason
+				// any active drain executor or restoreOldBranch, and without losing
+				// an earlier viable failover candidate if a newer one disconnects.
+				ss.enqueueDeferredStartupLocked(peer, reason)
 				ss.drainMu.Unlock()
 				ss.mu.Unlock()
 				return
@@ -1199,6 +1211,9 @@ func (ss *SyncService) StartSyncWithReason(peer *p2p.Peer, reason string) {
 				// restoreOldBranch can exist concurrently, while excluding all
 				// external InsertBlock/InsertBlocks/BuildBlock/ProduceBlock).
 				ss.mu.Unlock()
+				if hook := ss.testBeforeStartupBeginSession.Load(); hook != nil && *hook != nil {
+					(*hook)()
+				}
 				startupSess = ss.chain.BeginInsertSession()
 				ss.mu.Lock()
 				continue
@@ -1370,6 +1385,7 @@ func (ss *SyncService) initSessionLockedWithStartupOptions(now time.Time, deferC
 		ss.stageDiskMu.Lock()
 		if (ss.handoffCommittedNum > 0 && ss.handoffCommittedHash != (tcommon.Hash{})) ||
 			len(ss.handoffProvenTargets) > 0 ||
+			len(ss.handoffDeferredTargets) > 0 ||
 			len(ss.handoffUnresolvedDiag) > 0 || ss.handoffRepairSyncRowsNeeded {
 			ss.handoffReconcileNeeded = true
 		}
@@ -1417,6 +1433,7 @@ func (ss *SyncService) initSessionLockedWithStartupOptions(now time.Time, deferC
 	pendingHandoffNum := ss.handoffCommittedNum
 	pendingHandoffHash := ss.handoffCommittedHash
 	provenTargetsSnap := ss.snapshotHandoffProvenTargetsLocked()
+	deferredTargetsSnap := ss.snapshotHandoffDeferredTargetsLocked()
 	unresolvedDiagSnap := ss.snapshotHandoffUnresolvedDiagLocked()
 	ss.stageDiskMu.Unlock()
 	keepHandoff := false
@@ -1448,6 +1465,17 @@ func (ss *SyncService) initSessionLockedWithStartupOptions(now time.Time, deferC
 		for _, item := range provenTargetsSnap {
 			if !checkTargetStable(item.Number, item.Hash) {
 				removeProvenTargets = append(removeProvenTargets, item)
+			}
+			if startupDrifted {
+				break
+			}
+		}
+	}
+	var keepDeferredTargets []rawdb.SyncStagedBlockDelete
+	if !startupDrifted {
+		for _, item := range deferredTargetsSnap {
+			if checkTargetStable(item.Number, item.Hash) {
+				keepDeferredTargets = append(keepDeferredTargets, item)
 			}
 			if startupDrifted {
 				break
@@ -1491,6 +1519,7 @@ func (ss *SyncService) initSessionLockedWithStartupOptions(now time.Time, deferC
 		ss.stageDiskMu.Lock()
 		if (ss.handoffCommittedNum > 0 && ss.handoffCommittedHash != (tcommon.Hash{})) ||
 			len(ss.handoffProvenTargets) > 0 ||
+			len(ss.handoffDeferredTargets) > 0 ||
 			len(ss.handoffUnresolvedDiag) > 0 || ss.handoffRepairSyncRowsNeeded {
 			ss.handoffReconcileNeeded = true
 		}
@@ -1540,6 +1569,7 @@ func (ss *SyncService) initSessionLockedWithStartupOptions(now time.Time, deferC
 		ss.stageDiskMu.Lock()
 		if (ss.handoffCommittedNum > 0 && ss.handoffCommittedHash != (tcommon.Hash{})) ||
 			len(ss.handoffProvenTargets) > 0 ||
+			len(ss.handoffDeferredTargets) > 0 ||
 			len(ss.handoffUnresolvedDiag) > 0 || ss.handoffRepairSyncRowsNeeded {
 			ss.handoffReconcileNeeded = true
 		}
@@ -1571,6 +1601,7 @@ func (ss *SyncService) initSessionLockedWithStartupOptions(now time.Time, deferC
 		ss.markStagedDiskPreservedLocked()
 		if (ss.handoffCommittedNum > 0 && ss.handoffCommittedHash != (tcommon.Hash{})) ||
 			len(ss.handoffProvenTargets) > 0 ||
+			len(ss.handoffDeferredTargets) > 0 ||
 			len(ss.handoffUnresolvedDiag) > 0 || ss.handoffRepairSyncRowsNeeded {
 			ss.handoffReconcileNeeded = true
 		}
@@ -1579,10 +1610,16 @@ func (ss *SyncService) initSessionLockedWithStartupOptions(now time.Time, deferC
 		return false
 	}
 	// Startup succeeded on the pinned startupHeadSeq: now commit deferred
-	// diagnostic target, proven-lower-target, and unresolved-diag revalidation.
+	// diagnostic target, proven-lower-target, epoch-deferred-target, and
+	// unresolved-diag revalidation.
 	for _, item := range removeProvenTargets {
 		if curHash, ok := ss.handoffProvenTargets[item.Number]; ok && curHash == item.Hash {
 			delete(ss.handoffProvenTargets, item.Number)
+		}
+	}
+	for _, item := range deferredTargetsSnap {
+		if curHash, ok := ss.handoffDeferredTargets[item.Number]; ok && curHash == item.Hash {
+			delete(ss.handoffDeferredTargets, item.Number)
 		}
 	}
 	if hasPendingHandoff && ss.handoffCommittedNum == pendingHandoffNum && ss.handoffCommittedHash == pendingHandoffHash {
@@ -1592,6 +1629,9 @@ func (ss *SyncService) initSessionLockedWithStartupOptions(now time.Time, deferC
 		} else {
 			ss.retireHandoffTargetLocked(true, false, pendingHandoffNum, pendingHandoffHash)
 		}
+	}
+	for _, item := range keepDeferredTargets {
+		ss.recordHandoffTargetLocked(item.Number, item.Hash)
 	}
 	for _, item := range removeDiag {
 		ss.takeHandoffUnresolvedDiagLocked(item.Number, item.Hash)
@@ -1603,16 +1643,20 @@ func (ss *SyncService) initSessionLockedWithStartupOptions(now time.Time, deferC
 		if nextNum, nextHash, ok := ss.popHighestHandoffProvenTargetLocked(); ok {
 			ss.handoffCommittedNum = nextNum
 			ss.handoffCommittedHash = nextHash
+			ss.handoffInconclusiveRetries = 0
+			ss.handoffBlockRetries = 0
 		}
 	}
 	if (ss.handoffCommittedNum > 0 && ss.handoffCommittedHash != (tcommon.Hash{})) ||
 		len(ss.handoffProvenTargets) > 0 ||
 		len(ss.handoffUnresolvedDiag) > 0 || ss.handoffRepairSyncRowsNeeded {
 		ss.handoffReconcileNeeded = true
+		ss.handoffInconclusiveRetries = 0
 		ss.handoffBlockRetries = 0
 		ss.handoffUnresolvedDiagBlockRetries = 0
 	} else {
 		ss.handoffReconcileNeeded = false
+		ss.handoffInconclusiveRetries = 0
 		ss.handoffBlockRetries = 0
 		ss.handoffUnresolvedDiagBlockRetries = 0
 	}
@@ -4960,26 +5004,132 @@ func (ss *SyncService) drainBufferedBlocks() {
 		ss.drainMu.Lock()
 		if !ss.drainAgain {
 			ss.draining = false
-			deferredPeer := ss.deferredStartupPeer
-			deferredReason := ss.deferredStartupReason
-			ss.deferredStartupPeer = nil
-			ss.deferredStartupReason = ""
+			pendingStartups := ss.deferredStartups
+			ss.deferredStartups = nil
+			fallbackNeeded := ss.deferredStartupFallbackNeeded
+			ss.deferredStartupFallbackNeeded = false
 			if ss.drainCond != nil {
 				ss.drainCond.Broadcast()
 			}
 			ss.drainMu.Unlock()
-			if deferredPeer != nil && !ss.stopping.Load() && !ss.pause.Paused() {
+			if (len(pendingStartups) > 0 || fallbackNeeded) && !ss.stopping.Load() && !ss.pause.Paused() {
 				if ss.enterStartOp() {
-					go func() {
+					go func(candidates []deferredSyncStartup) {
 						defer ss.startOpWG.Done()
-						ss.StartSyncWithReason(deferredPeer, deferredReason)
-					}()
+						ss.runDeferredStartups(candidates)
+					}(pendingStartups)
 				}
 			}
 			return
 		}
 		ss.drainAgain = false
 		ss.drainMu.Unlock()
+	}
+}
+
+func (ss *SyncService) enqueueDeferredStartupLocked(peer *p2p.Peer, reason string) {
+	if peer == nil {
+		return
+	}
+	peerID := peer.ID()
+	kept := ss.deferredStartups[:0]
+	for _, cand := range ss.deferredStartups {
+		if cand.peer == nil || cand.peer.IsClosed() || cand.peer == peer || cand.peer.ID() == peerID {
+			continue
+		}
+		kept = append(kept, cand)
+	}
+	kept = append(kept, deferredSyncStartup{peer: peer, reason: reason})
+	if len(kept) > maxDeferredSyncStartups {
+		drop := len(kept) - maxDeferredSyncStartups
+		copy(kept, kept[drop:])
+		clear(kept[len(kept)-drop:])
+		kept = kept[:maxDeferredSyncStartups]
+	}
+	ss.deferredStartups = kept
+}
+
+func (ss *SyncService) enqueueDeferredStartupFrontLocked(peer *p2p.Peer, reason string) {
+	if peer == nil || peer.IsClosed() {
+		return
+	}
+	peerID := peer.ID()
+	for _, cand := range ss.deferredStartups {
+		if cand.peer == peer || (cand.peer != nil && cand.peer.ID() == peerID) {
+			return
+		}
+	}
+	if len(ss.deferredStartups) >= maxDeferredSyncStartups {
+		return
+	}
+	ss.deferredStartups = append([]deferredSyncStartup{{peer: peer, reason: reason}}, ss.deferredStartups...)
+}
+
+func (ss *SyncService) removeDeferredStartupLocked(peer *p2p.Peer) {
+	if peer == nil || len(ss.deferredStartups) == 0 {
+		return
+	}
+	removed := false
+	kept := ss.deferredStartups[:0]
+	for _, cand := range ss.deferredStartups {
+		if cand.peer == nil || cand.peer == peer || cand.peer.IsClosed() {
+			removed = true
+			continue
+		}
+		kept = append(kept, cand)
+	}
+	clear(ss.deferredStartups[len(kept):])
+	ss.deferredStartups = kept
+	if removed && ss.draining {
+		ss.deferredStartupFallbackNeeded = true
+	}
+}
+
+func (ss *SyncService) runDeferredStartups(candidates []deferredSyncStartup) {
+	var lastTried *p2p.Peer
+	// Try most-recently deferred candidates first so a higher-head HELLO trigger
+	// still wins when viable, while falling back to earlier deferred failover
+	// candidates with their original reason if the newest candidate disconnected
+	// or became ineligible before drain exit.
+	for i := len(candidates) - 1; i >= 0; i-- {
+		if ss.stopping.Load() || ss.pause.Paused() || ss.IsSyncing() {
+			return
+		}
+		cand := candidates[i]
+		if cand.peer == nil || cand.peer.IsClosed() {
+			lastTried = cand.peer
+			continue
+		}
+		if ss.handler != nil && !ss.handler.isCurrentHandshakedPeer(cand.peer) {
+			lastTried = cand.peer
+			continue
+		}
+		lastTried = cand.peer
+		ss.StartSyncWithReason(cand.peer, cand.reason)
+		if ss.IsSyncing() || ss.stopping.Load() || ss.pause.Paused() {
+			return
+		}
+		// If StartSyncWithReason re-deferred because a new drain started,
+		// preserve earlier untried candidates in their original order so none
+		// are lost if the newest re-deferred peer disconnects before exit.
+		ss.drainMu.Lock()
+		reDeferred := ss.draining && len(ss.deferredStartups) > 0
+		if reDeferred {
+			for j := i - 1; j >= 0; j-- {
+				ss.enqueueDeferredStartupFrontLocked(candidates[j].peer, candidates[j].reason)
+			}
+		}
+		ss.drainMu.Unlock()
+		if reDeferred {
+			return
+		}
+	}
+	// Bounded fresh candidate fallback: if every deferred candidate failed
+	// revalidation/availability while the service remains idle, unpaused, and
+	// running, perform one BestSyncCandidate selection without waiting for a
+	// 30s watchdog cycle.
+	if !ss.stopping.Load() && !ss.pause.Paused() && !ss.IsSyncing() && ss.handler != nil {
+		ss.tryFindSyncPeer(lastTried)
 	}
 }
 
@@ -5466,6 +5616,9 @@ drainLoop:
 		}
 		lookahead = ss.startSignatureLookahead(prewarm, batchGen)
 		if sess == nil {
+			if hook := ss.testBeforeShallowSyncSession.Load(); hook != nil && *hook != nil {
+				(*hook)()
+			}
 			sess = ss.chain.BeginSyncInsertSession()
 		}
 		var peerRejected bool
@@ -6482,6 +6635,8 @@ func (ss *SyncService) reconcileHandoffForEpoch(expectedEpoch uint64, checkEpoch
 		if nextNum, nextHash, ok := ss.popHighestHandoffProvenTargetLocked(); ok {
 			ss.handoffCommittedNum = nextNum
 			ss.handoffCommittedHash = nextHash
+			ss.handoffInconclusiveRetries = 0
+			ss.handoffBlockRetries = 0
 		}
 	}
 	targetNum := ss.handoffCommittedNum
@@ -6861,7 +7016,15 @@ func (ss *SyncService) reconcileHandoffForEpoch(expectedEpoch uint64, checkEpoch
 	if !staleEpoch {
 		ss.stageDiskMu.Lock()
 		if !checkEpoch || ss.pendingAsyncDeleteEpoch == expectedEpoch {
-			if targetNum == 0 && ss.handoffCommittedNum == 0 && len(ss.handoffProvenTargets) == 0 && len(ss.handoffUnresolvedDiag) == 0 && !ss.handoffRepairSyncRowsNeeded {
+			if ss.handoffCommittedNum == 0 && len(ss.handoffProvenTargets) > 0 {
+				if nextNum, nextHash, ok := ss.popHighestHandoffProvenTargetLocked(); ok {
+					ss.handoffCommittedNum = nextNum
+					ss.handoffCommittedHash = nextHash
+					ss.handoffInconclusiveRetries = 0
+					ss.handoffBlockRetries = 0
+				}
+			}
+			if ss.handoffCommittedNum == 0 && len(ss.handoffProvenTargets) == 0 && len(ss.handoffUnresolvedDiag) == 0 && !ss.handoffRepairSyncRowsNeeded {
 				ss.handoffReconcileNeeded = false
 			}
 			// Detect target replacement (from fallback promotion OR flush promotion)
@@ -6872,30 +7035,44 @@ func (ss *SyncService) reconcileHandoffForEpoch(expectedEpoch uint64, checkEpoch
 				(ss.handoffCommittedNum != targetNum || ss.handoffCommittedHash != targetHash) {
 				promotedNextTarget = true
 			}
+			// Primary target / repair retry accounting (saturated at
+			// maxHandoffInconclusiveRetries). When a primary exhausts its
+			// blocking allowance with lower proven targets still available,
+			// retain the unresolved primary separately in handoffDeferredTargets
+			// for the next session and immediately promote the next lower proven
+			// target with fresh counters instead of stranding it.
 			if promotedNextTarget {
 				ss.handoffBlockRetries = 0
 			} else if diagRetryPending {
-				// Bound how many passes persistent target/repair diagnostic
-				// uncertainty may block import batch selection while independently
-				// preserving unresolved durable delete protection and identities.
-				ss.handoffBlockRetries++
+				if ss.handoffBlockRetries < maxHandoffInconclusiveRetries {
+					ss.handoffBlockRetries++
+				}
 				if ss.handoffBlockRetries < maxHandoffInconclusiveRetries {
 					blockDrain = true
+				} else if !ss.handoffRepairSyncRowsNeeded &&
+					ss.handoffCommittedNum > 0 && ss.handoffCommittedHash != (tcommon.Hash{}) &&
+					len(ss.handoffProvenTargets) > 0 {
+					if ss.deferExhaustedHandoffTargetLocked(ss.handoffCommittedNum, ss.handoffCommittedHash) {
+						promotedNextTarget = true
+					}
 				}
-			} else if unresolvedDiagStillPending && len(ss.handoffUnresolvedDiag) > 0 {
-				// Bound unrelated unresolved-diagnostic blocking independently of
-				// primary target retry accounting.
-				ss.handoffUnresolvedDiagBlockRetries++
+			} else if !ss.handoffReconcileNeeded ||
+				(ss.handoffCommittedNum == 0 && len(ss.handoffProvenTargets) == 0 && !ss.handoffRepairSyncRowsNeeded) {
+				ss.handoffBlockRetries = 0
+			}
+			// Independent unresolved-diagnostic retry accounting (saturated at
+			// maxHandoffInconclusiveRetries) so simultaneous persistent primary
+			// and unresolved-diagnostic failures both advance on every attempted
+			// pass and never leave an unused counter spinning the drain loop.
+			if unresolvedDiagStillPending && len(ss.handoffUnresolvedDiag) > 0 {
+				if ss.handoffUnresolvedDiagBlockRetries < maxHandoffInconclusiveRetries {
+					ss.handoffUnresolvedDiagBlockRetries++
+				}
 				if ss.handoffUnresolvedDiagBlockRetries < maxHandoffInconclusiveRetries {
 					blockDrain = true
 				}
-			} else {
-				if !ss.handoffReconcileNeeded {
-					ss.handoffBlockRetries = 0
-				}
-				if len(ss.handoffUnresolvedDiag) == 0 {
-					ss.handoffUnresolvedDiagBlockRetries = 0
-				}
+			} else if len(ss.handoffUnresolvedDiag) == 0 {
+				ss.handoffUnresolvedDiagBlockRetries = 0
 			}
 		}
 		ss.stageDiskMu.Unlock()
@@ -7150,6 +7327,7 @@ func (ss *SyncService) repairOverlappedHandoffSyncRows(db ethdb.KeyValueStore, b
 	ss.handoffRepairSyncRowsNeeded = false
 	ss.handoffPreOverlapRows = [4]observedSyncStageRow{}
 	ss.handoffPreOverlapValid = false
+	ss.handoffBlockRetries = 0
 	if ss.handoffCommittedNum == 0 && len(ss.handoffProvenTargets) == 0 && len(ss.handoffUnresolvedDiag) == 0 {
 		ss.handoffReconcileNeeded = false
 	}
@@ -8053,6 +8231,9 @@ func (a syncImportBatchRunApplier) ApplyImportedBatchRecord(plan syncdl.Imported
 }
 
 func (a syncImportBatchRunApplier) PauseImport(peer *p2p.Peer, blockNum uint64, err error) {
+	if hook := a.service.testOnImportBatchErr.Load(); hook != nil && *hook != nil {
+		(*hook)(blockNum, err)
+	}
 	if isPeerBlockValidationError(err) || (errors.Is(err, core.ErrUnlinkedBlock) && !a.service.hasUnsolidifiedForkWindow()) {
 		// Reject invalid sync blocks—even when Peer == nil (restored from disk
 		// or originating from an already-disconnected peer)—by purging the
@@ -9022,6 +9203,12 @@ func (ss *SyncService) putHandoffProvenTargetLocked(num uint64, hash tcommon.Has
 	if num == 0 || hash == (tcommon.Hash{}) {
 		return
 	}
+	if existingDeferred, ok := ss.handoffDeferredTargets[num]; ok {
+		if existingDeferred == hash {
+			return
+		}
+		delete(ss.handoffDeferredTargets, num)
+	}
 	if ss.handoffProvenTargets == nil {
 		ss.handoffProvenTargets = make(map[uint64]tcommon.Hash)
 	}
@@ -9042,6 +9229,62 @@ func (ss *SyncService) putHandoffProvenTargetLocked(num uint64, hash tcommon.Has
 		delete(ss.handoffProvenTargets, minNum)
 	}
 	ss.handoffProvenTargets[num] = hash
+}
+
+func (ss *SyncService) putHandoffDeferredTargetLocked(num uint64, hash tcommon.Hash) {
+	if num == 0 || hash == (tcommon.Hash{}) {
+		return
+	}
+	if ss.handoffDeferredTargets == nil {
+		ss.handoffDeferredTargets = make(map[uint64]tcommon.Hash)
+	}
+	if _, exists := ss.handoffDeferredTargets[num]; exists {
+		ss.handoffDeferredTargets[num] = hash
+		return
+	}
+	if len(ss.handoffDeferredTargets) >= maxPendingAsyncStagedDeletes {
+		var minNum uint64
+		for existingNum := range ss.handoffDeferredTargets {
+			if minNum == 0 || existingNum < minNum {
+				minNum = existingNum
+			}
+		}
+		if minNum == 0 || num <= minNum {
+			return
+		}
+		delete(ss.handoffDeferredTargets, minNum)
+	}
+	ss.handoffDeferredTargets[num] = hash
+}
+
+func (ss *SyncService) snapshotHandoffDeferredTargetsLocked() []rawdb.SyncStagedBlockDelete {
+	if len(ss.handoffDeferredTargets) == 0 {
+		return nil
+	}
+	snap := make([]rawdb.SyncStagedBlockDelete, 0, len(ss.handoffDeferredTargets))
+	for num, hash := range ss.handoffDeferredTargets {
+		if num > 0 && hash != (tcommon.Hash{}) {
+			snap = append(snap, rawdb.SyncStagedBlockDelete{Number: num, Hash: hash})
+		}
+	}
+	return snap
+}
+
+func (ss *SyncService) deferExhaustedHandoffTargetLocked(num uint64, hash tcommon.Hash) bool {
+	if num == 0 || hash == (tcommon.Hash{}) || len(ss.handoffProvenTargets) == 0 {
+		return false
+	}
+	nextNum, nextHash, ok := ss.popHighestHandoffProvenTargetLocked()
+	if !ok {
+		return false
+	}
+	ss.putHandoffDeferredTargetLocked(num, hash)
+	ss.handoffCommittedNum = nextNum
+	ss.handoffCommittedHash = nextHash
+	ss.handoffInconclusiveRetries = 0
+	ss.handoffBlockRetries = 0
+	ss.handoffReconcileNeeded = true
+	return true
 }
 
 func (ss *SyncService) popHighestHandoffProvenTargetLocked() (uint64, tcommon.Hash, bool) {
@@ -9083,6 +9326,15 @@ func (ss *SyncService) snapshotHandoffProvenTargetsLocked() []rawdb.SyncStagedBl
 func (ss *SyncService) recordHandoffTargetLocked(num uint64, hash tcommon.Hash) {
 	if num == 0 || hash == (tcommon.Hash{}) {
 		return
+	}
+	if existingDeferred, ok := ss.handoffDeferredTargets[num]; ok {
+		if existingDeferred == hash {
+			// Already deferred after exhausting its blocking allowance in this
+			// epoch; keep it parked until replacement startup revalidates it so
+			// lower proven targets are not ping-ponged back behind it.
+			return
+		}
+		delete(ss.handoffDeferredTargets, num)
 	}
 	switch {
 	case num > ss.handoffCommittedNum:
@@ -9137,6 +9389,11 @@ func (ss *SyncService) completeReconciledHandoffTargetLocked(targetNum uint64) {
 	for num := range ss.handoffProvenTargets {
 		if num <= targetNum {
 			delete(ss.handoffProvenTargets, num)
+		}
+	}
+	for num := range ss.handoffDeferredTargets {
+		if num <= targetNum {
+			delete(ss.handoffDeferredTargets, num)
 		}
 	}
 	if nextNum, nextHash, ok := ss.popHighestHandoffProvenTargetLocked(); ok {
@@ -9298,14 +9555,18 @@ func (ss *SyncService) recordHandoffUnresolvedDiagLocked(num uint64, hash tcommo
 	}
 	ss.markSupersededPendingDeleteLocked(rawdb.SyncStagedBlockDelete{Number: num, Hash: hash})
 	if (num == ss.handoffCommittedNum && hash == ss.handoffCommittedHash) ||
-		ss.handoffProvenTargets[num] == hash {
+		ss.handoffProvenTargets[num] == hash ||
+		ss.handoffDeferredTargets[num] == hash {
 		return
 	}
 	if ss.handoffUnresolvedDiag == nil {
 		ss.handoffUnresolvedDiag = make(map[uint64]tcommon.Hash)
 	}
-	if _, exists := ss.handoffUnresolvedDiag[num]; exists {
-		ss.handoffUnresolvedDiag[num] = hash
+	if existing, exists := ss.handoffUnresolvedDiag[num]; exists {
+		if existing != hash {
+			ss.handoffUnresolvedDiag[num] = hash
+			ss.handoffUnresolvedDiagBlockRetries = 0
+		}
 		return
 	}
 	if len(ss.handoffUnresolvedDiag) >= maxPendingAsyncStagedDeletes {
@@ -9321,6 +9582,7 @@ func (ss *SyncService) recordHandoffUnresolvedDiagLocked(num uint64, hash tcommo
 		delete(ss.handoffUnresolvedDiag, minNum)
 	}
 	ss.handoffUnresolvedDiag[num] = hash
+	ss.handoffUnresolvedDiagBlockRetries = 0
 }
 
 func (ss *SyncService) takeHandoffUnresolvedDiagLocked(num uint64, hash tcommon.Hash) bool {
@@ -9329,6 +9591,9 @@ func (ss *SyncService) takeHandoffUnresolvedDiagLocked(num uint64, hash tcommon.
 	}
 	if existing, ok := ss.handoffUnresolvedDiag[num]; ok && (hash == (tcommon.Hash{}) || existing == hash) {
 		delete(ss.handoffUnresolvedDiag, num)
+		if len(ss.handoffUnresolvedDiag) == 0 {
+			ss.handoffUnresolvedDiagBlockRetries = 0
+		}
 		return true
 	}
 	return false
@@ -9342,6 +9607,9 @@ func (ss *SyncService) pruneHandoffUnresolvedDiagThroughLocked(maxNum uint64) {
 		if num <= maxNum {
 			delete(ss.handoffUnresolvedDiag, num)
 		}
+	}
+	if len(ss.handoffUnresolvedDiag) == 0 {
+		ss.handoffUnresolvedDiagBlockRetries = 0
 	}
 }
 
@@ -10315,8 +10583,9 @@ func (ss *SyncService) deleteAllSyncBodiesForGen(expectedGen uint64) error {
 		ss.pendingAsyncDeleteEpoch++
 		// Staged-body resets do not advance the 4 sync diagnostic stages.
 		// Clear handoffReconcileNeeded while inactive, but retain
-		// handoffCommittedNum/Hash and handoffProvenTargets so replacement
-		// startup revalidates any still-canonical diagnostic gap.
+		// handoffCommittedNum/Hash, handoffProvenTargets, and
+		// handoffDeferredTargets so replacement startup revalidates any
+		// still-canonical diagnostic gap.
 		ss.handoffReconcileNeeded = false
 	}
 	return firstErr
@@ -11044,6 +11313,9 @@ func (ss *SyncService) peerDisconnectedWithEndpoint(peer *p2p.Peer, from *corepb
 	if peer == nil {
 		return
 	}
+	ss.drainMu.Lock()
+	ss.removeDeferredStartupLocked(peer)
+	ss.drainMu.Unlock()
 	ss.mu.Lock()
 	ss.stopPendingChainProbeLocked(peer)
 	delete(ss.peerRemoteSyncTip, peer)
@@ -11552,6 +11824,9 @@ func (ss *SyncService) finishSyncInternalForGen(expectedGen uint64, waitDrain bo
 	}
 	if ss.hasBudgetedHandoffRetryLocked() {
 		ss.mu.Unlock()
+		if hook := ss.testOnFinishDeferredByHandoff.Load(); hook != nil && *hook != nil {
+			(*hook)()
+		}
 		if !ss.oddGenDrainRetryArmed.Load() {
 			ss.wakeDrainLoop()
 		}
@@ -11571,6 +11846,9 @@ func (ss *SyncService) finishSyncInternalForGen(expectedGen uint64, waitDrain bo
 	}
 	if ss.hasBudgetedHandoffRetryLocked() {
 		ss.mu.Unlock()
+		if hook := ss.testOnFinishDeferredByHandoff.Load(); hook != nil && *hook != nil {
+			(*hook)()
+		}
 		if !ss.oddGenDrainRetryArmed.Load() {
 			ss.wakeDrainLoop()
 		}
@@ -11610,6 +11888,9 @@ func (ss *SyncService) finishSyncInternalForGen(expectedGen uint64, waitDrain bo
 	}
 	if ss.hasBudgetedHandoffRetryLocked() {
 		ss.mu.Unlock()
+		if hook := ss.testOnFinishDeferredByHandoff.Load(); hook != nil && *hook != nil {
+			(*hook)()
+		}
 		if !ss.oddGenDrainRetryArmed.Load() {
 			ss.wakeDrainLoop()
 		}
