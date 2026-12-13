@@ -82,11 +82,19 @@ type StateDB struct {
 	transactionVersionedTxIndex  int
 	transactionVersionedHydrated map[tcommon.Address]struct{}
 	transactionVersionedMissing  map[tcommon.Address]struct{}
+	// transactionVersionedHidden preserves local stateObjects carrying pending
+	// deletions/zero-storage overlays while a replacement versioned reader
+	// reports account absence so reads observe absence without discarding local
+	// mutations on subsequent unbind or rollback.
+	transactionVersionedHidden map[tcommon.Address]*stateObject
 	// transactionVersionedStorageChecked distinguishes task-local dirty slots
 	// from clean cache entries inherited from a reverted retry template. The
 	// latter must be checked once against the immutable canonical prefix before
 	// their cached block-start value is trusted.
 	transactionVersionedStorageChecked map[transactionVersionedStorageKey]struct{}
+	// Test-observable counters for revertForState full-map invalidation scans.
+	versionedStorageCheckedFullScans uint64
+	versionedStorageCheckedVisits    uint64
 
 	// Small encoded logical keys are borrowed only for the duration of a
 	// synchronous account-KV lookup/write. Keeping their backing arrays on the
@@ -200,11 +208,12 @@ type StateDB struct {
 	// a reverted object. It is therefore deliberately NOT cleared by
 	// RevertToSnapshot, matching dirtyWitnesses. It IS cleared at the end of
 	// every FinalizeTransaction (per-transaction scope).
-	txFinalizeDirty         map[tcommon.Address]struct{}
-	txZeroStorageSlots      []txZeroStorageSlot
-	storageOverlayEpoch     uint64
-	storageTxEpoch          uint64
-	needStorageOptReconcile bool
+	txFinalizeDirty           map[tcommon.Address]struct{}
+	txZeroStorageSlots        []txZeroStorageSlot
+	storageOverlayEpoch       uint64
+	storageTxEpoch            uint64
+	needStorageOptReconcile   bool
+	needContractMetaReconcile bool
 
 	// dirtyObjects tracks the addresses of every stateObject marked dirty since
 	// the last commit. dirtyAccountCommitPlans iterates this set instead of
@@ -1063,25 +1072,27 @@ func (s CommitStats) Total() time.Duration {
 }
 
 type domainChangeSetCapture struct {
-	writer                   ethdb.KeyValueWriter
-	blockNum                 uint64
-	blockHash                tcommon.Hash
-	beginTxNum               uint64
-	endTxNum                 uint64
-	txNum                    uint64
-	seq                      uint64
-	journalMark              int
-	captureAtCommit          bool
-	enabled                  bool
-	scratch                  *domainChangeCollectScratch
-	arena                    *domainChangeBlockArena
-	flushedPhysicalKV        map[flushedPhysicalKVKey]flushedPhysicalKVState
-	flushedStorageSlots      map[flushedStorageSlotKey]tcommon.Hash
-	flushedSyntheticOwners   map[tcommon.Address]struct{}
-	pendingFlushedPhysicalKV []pendingFlushedPhysicalKV
-	pendingFlushedSlots      []pendingFlushedStorageSlot
-	pendingResetClears       []flushedAddrGenKey
-	pendingSyntheticOwners   []tcommon.Address
+	writer                    ethdb.KeyValueWriter
+	blockNum                  uint64
+	blockHash                 tcommon.Hash
+	beginTxNum                uint64
+	endTxNum                  uint64
+	txNum                     uint64
+	seq                       uint64
+	journalMark               int
+	captureAtCommit           bool
+	enabled                   bool
+	scratch                   *domainChangeCollectScratch
+	arena                     *domainChangeBlockArena
+	flushedPhysicalKV         map[flushedPhysicalKVKey]flushedPhysicalKVState
+	flushedStorageSlots       map[flushedStorageSlotKey]tcommon.Hash
+	flushedKVGenerations      map[tcommon.Address]flushedKVGenState
+	flushedSyntheticOwners    map[tcommon.Address]flushedSyntheticOwnerState
+	pendingFlushedPhysicalKV  []pendingFlushedPhysicalKV
+	pendingFlushedSlots       []pendingFlushedStorageSlot
+	pendingFlushedGenerations []pendingFlushedKVGen
+	pendingResetClears        []flushedAddrGenKey
+	pendingSyntheticOwners    []pendingSyntheticOwnerUpdate
 }
 
 func (c *domainChangeSetCapture) ensureArena() *domainChangeBlockArena {
@@ -4555,6 +4566,7 @@ func (s *StateDB) resolveStorageLayoutForObject(obj *stateObject) (tcommon.Hash,
 			if view, isHist := s.accountKVLatestReader.(historicalLatestView); isHist && view.reader != nil {
 				if info, exists, handled, err := s.contractStorageLayoutHistorical(obj, view); handled {
 					if err != nil {
+						s.recordStateError(fmt.Sprintf("resolve historical storage layout %s", obj.address.Hex()), err)
 						return tcommon.Hash{}, [storageKeyPrefixBytes]byte{}, false, false
 					}
 					if exists {
@@ -4586,6 +4598,7 @@ func (s *StateDB) resolveStorageLayoutForObject(obj *stateObject) (tcommon.Hash,
 			} else {
 				meta, ok, err := s.contractRuntimeWithErr(obj)
 				if err != nil {
+					s.recordStateError(fmt.Sprintf("resolve storage layout %s", obj.address.Hex()), err)
 					return tcommon.Hash{}, [storageKeyPrefixBytes]byte{}, false, false
 				}
 				if ok {
@@ -4779,6 +4792,59 @@ func (s *StateDB) stageContractMetadataJournal(obj *stateObject, domain kvdomain
 		s.journal.append(change)
 	}
 	invalidateAccountKVMaterialization(obj, domain)
+	return nil
+}
+
+func (s *StateDB) reconcileDirtyContractMetadataForObject(obj *stateObject) error {
+	if obj == nil || obj.deleted || obj.selfDestructed || !obj.contractMetaDirty {
+		return nil
+	}
+	if _, dirty := obj.kvDirty[contractMetaCompositeKey]; dirty {
+		return nil
+	}
+	if obj.contractMeta == nil {
+		if hasFreshAccountKVGeneration(obj) {
+			return nil
+		}
+		return s.stageContractMetadataJournal(obj, kvdomains.ContractMetadata, contractMetaKVKey, nil, true, obj.contractMetaDirty, nil)
+	}
+	encoded, err := statecodec.Marshal(obj.contractMeta)
+	if err != nil {
+		return err
+	}
+	return s.stageContractMetadataJournal(obj, kvdomains.ContractMetadata, contractMetaKVKey, encoded, false, obj.contractMetaDirty, obj.contractMeta)
+}
+
+func (s *StateDB) reconcileDirtyContractMetadata() error {
+	if s == nil || len(s.dirtyContractMeta) == 0 {
+		return nil
+	}
+	addrs := make([]tcommon.Address, 0, len(s.dirtyContractMeta))
+	for addr := range s.dirtyContractMeta {
+		obj := s.stateObjects[addr]
+		if obj == nil || obj.deleted || obj.selfDestructed || !obj.contractMetaDirty {
+			continue
+		}
+		if _, dirty := obj.kvDirty[contractMetaCompositeKey]; dirty {
+			continue
+		}
+		if obj.contractMeta == nil && hasFreshAccountKVGeneration(obj) {
+			continue
+		}
+		addrs = append(addrs, addr)
+	}
+	if len(addrs) > 1 {
+		slices.SortFunc(addrs, func(a, b tcommon.Address) int {
+			return bytes.Compare(a[:], b[:])
+		})
+	}
+	for _, addr := range addrs {
+		obj := s.stateObjects[addr]
+		if err := s.reconcileDirtyContractMetadataForObject(obj); err != nil {
+			s.recordStateError(fmt.Sprintf("reconcile contract metadata %s", addr.Hex()), err)
+			return err
+		}
+	}
 	return nil
 }
 
@@ -5057,6 +5123,14 @@ func (s *StateDB) Copy() (*StateDB, error) {
 	for addr, obj := range s.stateObjects {
 		s.copyStateObjectInto(cp, addr, obj, true)
 	}
+	if len(s.transactionVersionedHidden) > 0 {
+		cp.transactionVersionedHidden = make(map[tcommon.Address]*stateObject, len(s.transactionVersionedHidden))
+		for addr, obj := range s.transactionVersionedHidden {
+			if cloned := s.cloneStateObjectForCopy(cp, addr, obj, true); cloned != nil {
+				cp.transactionVersionedHidden[addr] = cloned
+			}
+		}
+	}
 	return cp, nil
 }
 
@@ -5084,6 +5158,14 @@ func (s *StateDB) CopyBlockExecutionBase() (*StateDB, error) {
 		// cloning an account's accumulated cross-block read cache.
 		s.copyStateObjectInto(cp, addr, obj, false)
 		copied++
+	}
+	if len(s.transactionVersionedHidden) > 0 {
+		cp.transactionVersionedHidden = make(map[tcommon.Address]*stateObject, len(s.transactionVersionedHidden))
+		for addr, obj := range s.transactionVersionedHidden {
+			if cloned := s.cloneStateObjectForCopy(cp, addr, obj, false); cloned != nil {
+				cp.transactionVersionedHidden[addr] = cloned
+			}
+		}
 	}
 	// Contract code is immutable, but it is not guaranteed to remain available
 	// from the same hot reader for the full lifetime of the cross-block account
@@ -5155,6 +5237,7 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 		txFinalizeDirty:            txFinalizeDirty,
 		txZeroStorageSlots:         slices.Clone(s.txZeroStorageSlots),
 		needStorageOptReconcile:    s.needStorageOptReconcile,
+		needContractMetaReconcile:  s.needContractMetaReconcile,
 		dirtyObjects:               make(map[tcommon.Address]struct{}, accountHint),
 		systemRewardCycleDataDirty: s.systemRewardCycleDataDirty,
 		journal:                    newJournal(),
@@ -5190,8 +5273,22 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 }
 
 func (s *StateDB) copyStateObjectInto(cp *StateDB, addr tcommon.Address, obj *stateObject, copyCleanStorage bool) {
-	if cp == nil || obj == nil {
+	newObj := s.cloneStateObjectForCopy(cp, addr, obj, copyCleanStorage)
+	if newObj == nil {
 		return
+	}
+	if newObj.dirty {
+		cp.dirtyObjects[addr] = struct{}{}
+	}
+	if newObj.contractMetaDirty {
+		cp.markContractMetaDirty(addr)
+	}
+	cp.stateObjects[addr] = newObj
+}
+
+func (s *StateDB) cloneStateObjectForCopy(cp *StateDB, addr tcommon.Address, obj *stateObject, copyCleanStorage bool) *stateObject {
+	if cp == nil || obj == nil {
+		return nil
 	}
 	var metaCopy *contractpb.SmartContract
 	if obj.contractMeta != nil {
@@ -5294,6 +5391,9 @@ func (s *StateDB) copyStateObjectInto(cp *StateDB, addr tcommon.Address, obj *st
 		accountKVRoot:                  obj.accountKVRoot,
 		accountKVGeneration:            obj.accountKVGeneration,
 		accountKVGenerationDirty:       obj.accountKVGenerationDirty,
+		blockStartLatest:               bytes.Clone(obj.blockStartLatest),
+		blockStartLatestExists:         obj.blockStartLatestExists,
+		blockStartLatestLoaded:         obj.blockStartLatestLoaded,
 		kvDirty:                        kvDirtyCopy,
 		kvDirtyHighWater:               len(obj.kvDirty),
 	}
@@ -5330,13 +5430,7 @@ func (s *StateDB) copyStateObjectInto(cp *StateDB, addr tcommon.Address, obj *st
 		newObj.dirtyStorage[k] = origin
 	}
 	newObj.dirtySet = cp.dirtyObjects
-	if newObj.dirty {
-		cp.dirtyObjects[addr] = struct{}{}
-	}
-	if newObj.contractMetaDirty {
-		cp.markContractMetaDirty(addr)
-	}
-	cp.stateObjects[addr] = newObj
+	return newObj
 }
 
 // copyCachedCodeStateObjectInto retains the minimum clean account envelope
@@ -5606,7 +5700,13 @@ func (s *StateDB) prepareAccountCommitPlanWithArena(addr tcommon.Address, obj *s
 			return bytes.Compare(a[:], b[:])
 		})
 		addrHash, prefix, hashSlot, okLayout := s.resolveStorageLayoutForObject(obj)
-		if (!okLayout || !hashSlot) && len(obj.storage) > 1 {
+		if !okLayout {
+			if err := s.Error(); err != nil {
+				return err
+			}
+			return fmt.Errorf("resolve storage layout for %s during commit planning failed", addr.Hex())
+		}
+		if !hashSlot && len(obj.storage) > 1 {
 			// Under V0 storage (hashSlot == false), distinct logical slots sharing
 			// their low 16 bytes map to the same physical 32-byte row. Clear clean
 			// logical storage observations after commit so a retained StateDB never
@@ -6187,7 +6287,7 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 			if plan.accountLatestDirty {
 				commitmentTouchCapacity++
 			}
-			if plan.obj.accountKVGenerationDirty {
+			if plan.generationDirty {
 				commitmentTouchCapacity++
 			}
 		}
@@ -6841,9 +6941,16 @@ func (s *StateDB) getStateObjectWithoutAccess(addr tcommon.Address) *stateObject
 	if obj, ok := s.stateObjects[addr]; ok {
 		if s.transactionVersionedReader != nil {
 			if _, hydrated := s.transactionVersionedHydrated[addr]; !hydrated {
+				origObj := obj
 				obj = s.hydrateTransactionVersionedAccount(addr, obj)
 				s.transactionVersionedHydrated[addr] = struct{}{}
 				if obj == nil {
+					if stateObjectHasLocalState(origObj) {
+						if s.transactionVersionedHidden == nil {
+							s.transactionVersionedHidden = make(map[tcommon.Address]*stateObject, 4)
+						}
+						s.transactionVersionedHidden[addr] = origObj
+					}
 					delete(s.stateObjects, addr)
 					s.transactionVersionedMissing[addr] = struct{}{}
 					return nil

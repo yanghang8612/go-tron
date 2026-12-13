@@ -21,6 +21,11 @@ type transactionVersionedStorageKey struct {
 	key     tcommon.Hash
 }
 
+type rebasedCreatedGenInfo struct {
+	prevGen    uint64
+	prevExists bool
+}
+
 // SetTransactionVersionedValueReader binds a speculative StateDB to one
 // immutable transaction boundary. Local writes made after binding still win:
 // account objects and account-KV dirty rows are consulted before this reader.
@@ -30,9 +35,37 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 	}
 	s.clearLegacyDelegationCache()
 	s.clearLegacyStorageRowCache()
-	var reconcileAddrs []tcommon.Address
+	var (
+		reconcileAddrs     []tcommon.Address
+		reconcileMetaAddrs []tcommon.Address
+		rebasedCreatedGen  map[tcommon.Address]rebasedCreatedGenInfo
+	)
 	if reader != nil || s.transactionVersionedReader != nil {
 		leavingVersioned := s.transactionVersionedReader != nil
+		// R8-P2-03: Restore any objects hidden by the previous versioned
+		// reader's account tombstone before running unbind/rebind reconciliation
+		// so pending local KV deletions / zero-storage writes on durable
+		// accounts are never lost merely because a read observed the tombstone.
+		if len(s.transactionVersionedHidden) > 0 {
+			for addr, hidden := range s.transactionVersionedHidden {
+				if hidden == nil {
+					continue
+				}
+				if s.stateObjects[addr] == nil {
+					if hidden.dirtySet == nil {
+						hidden.dirtySet = s.dirtyObjects
+					}
+					s.stateObjects[addr] = hidden
+					if stateObjectHasLocalState(hidden) || hidden.dirty {
+						s.dirtyObjects[addr] = struct{}{}
+					}
+					if s.transactionVersionedHydrated != nil {
+						s.transactionVersionedHydrated[addr] = struct{}{}
+					}
+				}
+			}
+			s.transactionVersionedHidden = nil
+		}
 		for addr, obj := range s.stateObjects {
 			if obj == nil {
 				continue
@@ -55,7 +88,23 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 					delete(s.dirtyContractMeta, addr)
 					continue
 				}
-				if !obj.created && !obj.deleted && (!hasFullLocalAccount(obj) || !obj.codeDirty || !obj.accountKVGenerationDirty) {
+				if leavingVersioned && (obj.deleted || obj.selfDestructed) {
+					// R8-P2-04: Reload durable generation, KV root, and block-start
+					// envelope even on deleted/self-destructed objects so both
+					// delete rollback and non-reverted delete commit observe the
+					// durable generation rather than a speculative reader's gen.
+					s.reloadDurableDeletedObjectForUnbind(addr, obj)
+				} else if leavingVersioned && hydrated && obj.created {
+					// R8-P1-03: A created replacement over a speculative tombstone
+					// must never reuse a populated durable generation (e.g. gen 0
+					// with existing metadata/ABI/storage and no counter row).
+					if cg, bumped := s.reconcileCreatedReplacementForUnbind(addr, obj); bumped {
+						if rebasedCreatedGen == nil {
+							rebasedCreatedGen = make(map[tcommon.Address]rebasedCreatedGenInfo, 2)
+						}
+						rebasedCreatedGen[addr] = cg
+					}
+				} else if !obj.created && !obj.deleted && (!hasFullLocalAccount(obj) || !obj.codeDirty || !obj.accountKVGenerationDirty) {
 					if s.reloadDurableAccountFieldsForUnbind(addr, obj, reader, txIndex) {
 						delete(s.stateObjects, addr)
 						delete(s.dirtyObjects, addr)
@@ -78,6 +127,9 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 				}
 				if len(obj.dirtyStorage) > 0 && !obj.deleted && !obj.selfDestructed {
 					reconcileAddrs = append(reconcileAddrs, addr)
+				}
+				if obj.contractMetaDirty && !obj.deleted && !obj.selfDestructed {
+					reconcileMetaAddrs = append(reconcileMetaAddrs, addr)
 				}
 				for mk, entry := range obj.kvDirty {
 					if entry.prevLoaded {
@@ -112,7 +164,7 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 		// bound to a versioned reader so subsequent Snapshot/Revert or temporal
 		// history collection never resurrects speculative pre-images after unbind.
 		if leavingVersioned && s.journal != nil {
-			s.scrubJournalForVersionedUnbind()
+			s.scrubJournalForVersionedUnbind(rebasedCreatedGen)
 		}
 	}
 	s.transactionVersionedReader = reader
@@ -121,11 +173,45 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 	if reader == nil {
 		s.transactionVersionedHydrated = nil
 		s.transactionVersionedMissing = nil
+		s.transactionVersionedHidden = nil
 		s.transactionVersionedStorageChecked = nil
 	} else {
 		s.transactionVersionedHydrated = make(map[tcommon.Address]struct{}, 16)
 		s.transactionVersionedMissing = make(map[tcommon.Address]struct{}, 4)
+		s.transactionVersionedHidden = nil
 		s.transactionVersionedStorageChecked = make(map[transactionVersionedStorageKey]struct{}, 16)
+	}
+	// R8-P1-04: Re-stage retained typed SetContract intent against the newly
+	// active durable/rebound state before storage opt-reconciliation or history
+	// flush so speculative no-op SetContract(M) / SetContract(nil) emits exact
+	// ContractMetadata history and never leaves an unjournaled Commit mutation.
+	if len(reconcileMetaAddrs) > 0 {
+		if len(reconcileMetaAddrs) > 1 {
+			slices.SortFunc(reconcileMetaAddrs, func(a, b tcommon.Address) int {
+				return bytes.Compare(a[:], b[:])
+			})
+		}
+		for _, addr := range reconcileMetaAddrs {
+			if reader != nil {
+				s.getStateObjectWithoutAccess(addr)
+			}
+			obj := s.stateObjects[addr]
+			if obj == nil || !obj.contractMetaDirty || obj.deleted || obj.selfDestructed {
+				continue
+			}
+			if err := s.reconcileDirtyContractMetadataForObject(obj); err != nil {
+				s.recordStateError(fmt.Sprintf("reconcile contract metadata %s", addr.Hex()), err)
+				s.needContractMetaReconcile = true
+				continue
+			}
+			if reader != nil {
+				s.needContractMetaReconcile = true
+			} else if obj.contractMeta == nil && obj.blockStartLatestLoaded && !obj.blockStartLatestExists && !stateObjectHasMaterialLocalState(obj) {
+				delete(s.stateObjects, addr)
+				delete(s.dirtyObjects, addr)
+				delete(s.dirtyContractMeta, addr)
+			}
+		}
 	}
 	if len(reconcileAddrs) > 0 {
 		if len(reconcileAddrs) > 1 {
@@ -146,6 +232,115 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 	}
 }
 
+func (s *StateDB) reloadDurableDeletedObjectForUnbind(addr tcommon.Address, obj *stateObject) {
+	if s == nil || obj == nil {
+		return
+	}
+	raw, exists, err := s.readStateAccountLatestForHydration(addr)
+	if err != nil {
+		s.setError(fmt.Errorf("reload durable deleted account %s on versioned reader unbind: %w", addr.Hex(), err))
+		return
+	}
+	if exists && len(raw) > 0 {
+		ownedData := bytes.Clone(raw)
+		fields, decodeErr := splitStateAccountV3(ownedData)
+		if decodeErr != nil {
+			s.setError(fmt.Errorf("decode durable deleted account %s on versioned reader unbind: %w", addr.Hex(), decodeErr))
+			return
+		}
+		obj.blockStartLatest = ownedData
+		obj.blockStartLatestExists = true
+		obj.blockStartLatestLoaded = true
+		obj.blockStartLatestAliased = false
+		copy(obj.accountKVRoot[:], fields.accountKVRoot)
+		if !obj.created && !obj.accountKVGenerationDirty {
+			obj.accountKVGeneration = fields.accountKVGeneration
+		} else if obj.created {
+			maxDurable := fields.accountKVGeneration
+			if durableGen, genExists, genErr := s.readDurableStateKVGeneration(addr); genErr != nil {
+				s.setError(fmt.Errorf("reload durable deleted kv generation %s on versioned reader unbind: %w", addr.Hex(), genErr))
+				return
+			} else if genExists && durableGen > maxDurable {
+				maxDurable = durableGen
+			}
+			if obj.accountKVGeneration < maxDurable {
+				obj.accountKVGeneration = maxDurable
+			}
+		}
+		return
+	}
+	obj.blockStartLatest = nil
+	obj.blockStartLatestExists = false
+	obj.blockStartLatestLoaded = true
+	obj.blockStartLatestAliased = false
+	obj.accountKVRoot = EmptyKVRoot
+	if !obj.accountKVGenerationDirty {
+		durableGen, genExists, genErr := s.readDurableStateKVGeneration(addr)
+		if genErr != nil {
+			s.setError(fmt.Errorf("reload durable deleted kv generation %s on versioned reader unbind: %w", addr.Hex(), genErr))
+			return
+		}
+		if genExists {
+			if !obj.created || obj.accountKVGeneration < durableGen {
+				obj.accountKVGeneration = durableGen
+			}
+		} else if !obj.created {
+			obj.accountKVGeneration = 0
+		}
+	}
+}
+
+func (s *StateDB) reconcileCreatedReplacementForUnbind(addr tcommon.Address, obj *stateObject) (rebasedCreatedGenInfo, bool) {
+	if s == nil || obj == nil {
+		return rebasedCreatedGenInfo{}, false
+	}
+	raw, exists, err := s.readStateAccountLatestForHydration(addr)
+	if err != nil {
+		s.setError(fmt.Errorf("reload durable account %s for created replacement unbind: %w", addr.Hex(), err))
+		return rebasedCreatedGenInfo{}, false
+	}
+	var (
+		envExists bool
+		envGen    uint64
+	)
+	if exists && len(raw) > 0 {
+		ownedData := bytes.Clone(raw)
+		fields, decodeErr := splitStateAccountV3(ownedData)
+		if decodeErr != nil {
+			s.setError(fmt.Errorf("decode durable account %s for created replacement unbind: %w", addr.Hex(), decodeErr))
+			return rebasedCreatedGenInfo{}, false
+		}
+		envExists = true
+		envGen = fields.accountKVGeneration
+		obj.blockStartLatest = ownedData
+		obj.blockStartLatestExists = true
+		obj.blockStartLatestLoaded = true
+		obj.blockStartLatestAliased = false
+	} else {
+		obj.blockStartLatest = nil
+		obj.blockStartLatestExists = false
+		obj.blockStartLatestLoaded = true
+		obj.blockStartLatestAliased = false
+	}
+	durableGenRow, genRowExists, genErr := s.readDurableStateKVGeneration(addr)
+	if genErr != nil {
+		s.setError(fmt.Errorf("reload durable kv generation %s for created replacement unbind: %w", addr.Hex(), genErr))
+		return rebasedCreatedGenInfo{}, false
+	}
+	hasDurableIncarnation := envExists || genRowExists
+	maxDurableGen := envGen
+	if genRowExists && durableGenRow > maxDurableGen {
+		maxDurableGen = durableGenRow
+	}
+	if hasDurableIncarnation && maxDurableGen >= obj.accountKVGeneration {
+		obj.accountKVGeneration = maxDurableGen + 1
+		obj.accountKVGenerationDirty = true
+		obj.invalidateAccountProto()
+		return rebasedCreatedGenInfo{prevGen: durableGenRow, prevExists: genRowExists}, true
+	}
+	return rebasedCreatedGenInfo{}, false
+}
+
 type durableAccountRebaseInfo struct {
 	exists       bool
 	accProto     []byte
@@ -160,7 +355,7 @@ type durableAccountRebaseInfo struct {
 	codeLoaded   bool
 }
 
-func (s *StateDB) scrubJournalForVersionedUnbind() {
+func (s *StateDB) scrubJournalForVersionedUnbind(rebasedCreatedGen map[tcommon.Address]rebasedCreatedGenInfo) {
 	var (
 		durableCache  map[tcommon.Address]*durableAccountRebaseInfo
 		curAccMask    map[tcommon.Address]uint32
@@ -168,6 +363,26 @@ func (s *StateDB) scrubJournalForVersionedUnbind() {
 		curGenDirty   map[tcommon.Address]bool
 		hydratedAddrs = s.transactionVersionedHydrated
 	)
+	var lastCreateIdx map[tcommon.Address]int
+	if len(rebasedCreatedGen) > 0 {
+		lastCreateIdx = make(map[tcommon.Address]int, len(rebasedCreatedGen))
+		for i, entry := range s.journal.entries {
+			switch e := entry.(type) {
+			case accountChange:
+				if e.prev == nil {
+					if _, ok := rebasedCreatedGen[e.address]; ok {
+						lastCreateIdx[e.address] = i
+					}
+				}
+			case *accountChange:
+				if e != nil && e.prev == nil {
+					if _, ok := rebasedCreatedGen[e.address]; ok {
+						lastCreateIdx[e.address] = i
+					}
+				}
+			}
+		}
+	}
 	loadDurable := func(addr tcommon.Address) (*durableAccountRebaseInfo, bool) {
 		if durableCache != nil {
 			if info, ok := durableCache[addr]; ok {
@@ -246,7 +461,29 @@ func (s *StateDB) scrubJournalForVersionedUnbind() {
 		buf = appendStateAccountV2Fields(buf, StateAccountVersion, accProto, EmptyKVRoot, gen, codeHash)
 		return buf[:len(buf):len(buf)]
 	}
-	rebaseAccountChangeEntry := func(e *accountChange) {
+	effectivePriorGen := func(addr tcommon.Address, info *durableAccountRebaseInfo, hasOld bool, oldGen uint64) uint64 {
+		if curGenDirty[addr] && hasOld {
+			return oldGen
+		}
+		if !info.exists {
+			if fg, ok := s.changeSet.flushedKVGenerations[addr]; ok && fg.curExists {
+				return fg.curGen
+			}
+			if prevGen, genExists, okGen := loadDurableGen(addr, info); okGen && genExists {
+				return prevGen + 1
+			}
+			return 0
+		}
+		return info.gen
+	}
+	flushedSynthForEntry := func(addr tcommon.Address, journalIdx int) (flushedSyntheticOwnerState, bool) {
+		if journalIdx < s.changeSet.journalMark || len(s.changeSet.flushedSyntheticOwners) == 0 {
+			return flushedSyntheticOwnerState{}, false
+		}
+		st, ok := s.changeSet.flushedSyntheticOwners[addr]
+		return st, ok
+	}
+	rebaseAccountChangeEntry := func(e *accountChange, journalIdx int) {
 		if e == nil {
 			return
 		}
@@ -277,6 +514,13 @@ func (s *StateDB) scrubJournalForVersionedUnbind() {
 				// so non-reverted history emits the exact durable->created row.
 				e.prevLatest = encodeAccountLatestEnvelope(info.accProto, info.gen, info.codeHash)
 			}
+			if cg, bumped := rebasedCreatedGen[addr]; bumped {
+				if idx, okIdx := lastCreateIdx[addr]; okIdx && idx == journalIdx {
+					e.rebasedGenHistory = true
+					e.rebasedGenPrev = cg.prevGen
+					e.rebasedGenPrevExists = cg.prevExists
+				}
+			}
 			return
 		}
 		prevFullLocal := e.hasPrevDirty && e.prevAccountDirty && (e.prevLocalAccountFields == 0 || e.prevLocalAccountFields&localAccFieldFull != 0)
@@ -293,17 +537,15 @@ func (s *StateDB) scrubJournalForVersionedUnbind() {
 				hasOldEnv = true
 			}
 		}
-		gen := info.gen
-		if curGenDirty[addr] && hasOldEnv {
-			gen = oldGen
-		}
+		gen := effectivePriorGen(addr, info, hasOldEnv, oldGen)
 		codeHash := info.codeHash
 		if curCodeDirty[addr] && hasOldEnv {
 			codeHash = oldCodeHash
 		}
 		if !prevFullLocal {
 			if !info.exists {
-				if !e.prevDirty && !e.prevAccountDirty && !e.prevCreated && !e.prevDeleted && !e.prevSelfDestruct && !curCodeDirty[addr] && !curGenDirty[addr] {
+				flushedSynth, hasFlushedSynth := flushedSynthForEntry(addr, journalIdx)
+				if !e.prevDirty && !e.prevAccountDirty && !e.prevCreated && !e.prevDeleted && !e.prevSelfDestruct && !curCodeDirty[addr] && !curGenDirty[addr] && !hasFlushedSynth {
 					e.prev = nil
 					e.prevLatest = nil
 					e.prevProtoLoaded = false
@@ -322,9 +564,13 @@ func (s *StateDB) scrubJournalForVersionedUnbind() {
 					e.prevProtoLoaded = false
 					e.prevArena = false
 				}
-				hadPriorLocalEnvelope := e.prevAccountDirty || e.prevCreated || curCodeDirty[addr] || curGenDirty[addr]
+				hadPriorLocalEnvelope := e.prevAccountDirty || e.prevCreated || curCodeDirty[addr] || curGenDirty[addr] || hasFlushedSynth
 				if hadPriorLocalEnvelope && !e.prevDeleted && !e.prevSelfDestruct {
-					e.prevLatest = encodeAccountLatestEnvelope(e.prev, gen, codeHash)
+					if hasFlushedSynth && !e.prevAccountDirty && !e.prevCreated && !curCodeDirty[addr] && !curGenDirty[addr] && len(flushedSynth.envelope) > 0 {
+						e.prevLatest = bytes.Clone(flushedSynth.envelope)
+					} else {
+						e.prevLatest = encodeAccountLatestEnvelope(e.prev, gen, codeHash)
+					}
 				} else {
 					e.prevLatest = nil
 				}
@@ -360,10 +606,10 @@ func (s *StateDB) scrubJournalForVersionedUnbind() {
 	for i, entry := range s.journal.entries {
 		switch e := entry.(type) {
 		case accountChange:
-			rebaseAccountChangeEntry(&e)
+			rebaseAccountChangeEntry(&e, i)
 			s.journal.entries[i] = e
 		case *accountChange:
-			rebaseAccountChangeEntry(e)
+			rebaseAccountChangeEntry(e, i)
 		case *accountScalarChange:
 			if e == nil {
 				continue
@@ -462,22 +708,24 @@ func (s *StateDB) scrubJournalForVersionedUnbind() {
 							oldFields = f
 							hasOld = true
 						}
-						gen := info.gen
-						if curGenDirty[addr] && hasOld {
-							gen = oldFields.accountKVGeneration
-						}
+						gen := effectivePriorGen(addr, info, hasOld, oldFields.accountKVGeneration)
 						if !fullLocal {
 							if !info.exists {
-								hadPriorLocalEnvelope := mask != 0 || (e.hasPrevDirty && e.prevCodeDirty) || curCodeDirty[addr] || curGenDirty[addr]
+								flushedSynth, hasFlushedSynth := flushedSynthForEntry(addr, i)
+								hadPriorLocalEnvelope := mask != 0 || (e.hasPrevDirty && e.prevCodeDirty) || curCodeDirty[addr] || curGenDirty[addr] || hasFlushedSynth
 								if hadPriorLocalEnvelope {
-									baseAcc := types.NewAccount(addr, corepb.AccountType_Normal)
-									if mask != 0 && hasOld {
-										if prevAcc, err := types.UnmarshalAccountStorageCoreV4(oldFields.accountProto, addr); err == nil {
-											mergeLocalAccountFields(baseAcc, prevAcc, mask)
+									if hasFlushedSynth && mask == 0 && !(e.hasPrevDirty && e.prevCodeDirty) && !curCodeDirty[addr] && !curGenDirty[addr] && len(flushedSynth.envelope) > 0 {
+										e.prevLatest = bytes.Clone(flushedSynth.envelope)
+									} else {
+										baseAcc := types.NewAccount(addr, corepb.AccountType_Normal)
+										if mask != 0 && hasOld {
+											if prevAcc, err := types.UnmarshalAccountStorageCoreV4(oldFields.accountProto, addr); err == nil {
+												mergeLocalAccountFields(baseAcc, prevAcc, mask)
+											}
 										}
-									}
-									if enc, err := baseAcc.AppendStorageCoreV4(nil, addr); err == nil {
-										e.prevLatest = encodeAccountLatestEnvelope(enc, gen, e.prevHash)
+										if enc, err := baseAcc.AppendStorageCoreV4(nil, addr); err == nil {
+											e.prevLatest = encodeAccountLatestEnvelope(enc, gen, e.prevHash)
+										}
 									}
 								} else {
 									e.prevLatest = nil
@@ -515,7 +763,11 @@ func (s *StateDB) scrubJournalForVersionedUnbind() {
 			}
 		case kvGenerationHistoryChange:
 			if _, hydrated := hydratedAddrs[e.address]; hydrated && !curGenDirty[e.address] {
-				if info, ok := loadDurable(e.address); ok {
+				if fg, okFG := s.changeSet.flushedKVGenerations[e.address]; okFG && i >= s.changeSet.journalMark {
+					e.previous = fg.curGen
+					e.prevExists = fg.curExists
+					s.journal.entries[i] = e
+				} else if info, ok := loadDurable(e.address); ok {
 					if prev, present, okGen := loadDurableGen(e.address, info); okGen {
 						e.previous = prev
 						e.prevExists = present
@@ -587,8 +839,11 @@ func (s *StateDB) scrubJournalForVersionedUnbind() {
 				}
 				if !e.prevGenerationDirty {
 					if info, ok := loadDurable(e.address); ok {
-						if prevGen, exists, okGen := loadDurableGen(e.address, info); okGen {
-							e.prevRoot = info.kvRoot
+						e.prevRoot = info.kvRoot
+						if fg, okFG := s.changeSet.flushedKVGenerations[e.address]; okFG && i >= s.changeSet.journalMark {
+							e.prevGeneration = fg.curGen
+							e.prevGenerationExists = fg.curExists
+						} else if prevGen, exists, okGen := loadDurableGen(e.address, info); okGen {
 							if exists {
 								e.prevGeneration = prevGen
 								e.prevGenerationExists = true
@@ -786,7 +1041,7 @@ func (s *StateDB) reloadDurableAccountFieldsForUnbind(addr tcommon.Address, obj 
 		// where those local deletions/zero writes must keep precedence.
 		hasMaterialLocal := stateObjectHasMaterialLocalState(obj)
 		preserveForRebind := !hasMaterialLocal &&
-			(len(obj.kvDirty) > 0 || len(obj.dirtyStorage) > 0) &&
+			(len(obj.kvDirty) > 0 || len(obj.dirtyStorage) > 0 || obj.contractMetaDirty) &&
 			readerHasLiveAccount(newReader, newTxIndex, addr)
 		if !hasMaterialLocal && !preserveForRebind {
 			return true

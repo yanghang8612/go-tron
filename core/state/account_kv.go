@@ -2331,7 +2331,11 @@ func (s *StateDB) nextAccountKVGeneration(owner tcommon.Address, prev *stateObje
 		return prev.accountKVGeneration + 1
 	}
 	gen, ok, err := s.readStateKVGeneration(owner)
-	if err == nil && ok {
+	if err != nil {
+		s.recordStateError(fmt.Sprintf("read account kv generation %s", owner.Hex()), err)
+		return 0
+	}
+	if ok {
 		return gen + 1
 	}
 	return 0
@@ -3093,9 +3097,23 @@ func (s *StateDB) DeleteAccountKVPrefix(owner tcommon.Address, domain kvdomains.
 // reset to empty and the generation is bumped. Old keys become unreachable from
 // the new generation without an O(N) prefix delete (Erigon-incarnation style).
 func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
+	if err := s.Error(); err != nil {
+		return err
+	}
 	obj := s.getStateObject(owner)
+	if err := s.Error(); err != nil {
+		return err
+	}
 	if obj == nil {
 		return nil
+	}
+	prevGenerationExists := obj.accountKVGenerationDirty
+	if !prevGenerationExists {
+		var err error
+		_, prevGenerationExists, err = s.readStateKVGeneration(owner)
+		if err != nil {
+			return s.recordStateError(fmt.Sprintf("read account kv generation %s", owner.Hex()), err)
+		}
 	}
 	obj.legacyDelegation = nil
 	s.journalAccountWithMask(owner, obj, localAccFieldKVReset)
@@ -3103,10 +3121,6 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 	prevDirty := make(map[string]kvEntry, len(obj.kvDirty))
 	for k, v := range obj.kvDirty {
 		prevDirty[k] = v
-	}
-	prevGenerationExists := obj.accountKVGenerationDirty
-	if !prevGenerationExists {
-		_, prevGenerationExists, _ = s.readStateKVGeneration(owner)
 	}
 	var prevContractMeta *contractpb.SmartContract
 	if obj.contractMeta != nil {

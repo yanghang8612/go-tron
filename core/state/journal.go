@@ -104,6 +104,9 @@ type accountChange struct {
 	prevAccountDirty       bool
 	prevLocalAccountFields uint32
 	newLocalAccountFields  uint32
+	rebasedGenHistory      bool
+	rebasedGenPrevExists   bool
+	rebasedGenPrev         uint64
 }
 
 func (e *accountChange) release() {
@@ -383,7 +386,7 @@ func (e codeChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[
 		if len(e.prevCode) == 0 {
 			return
 		}
-		obj = newEmptyStateObject(e.address)
+		obj = newRestoredLocalStateObject(e.address)
 		stateObjects[e.address] = obj
 	}
 	obj.code = e.prevCode
@@ -408,10 +411,10 @@ type contractMetaChange struct {
 func (e contractMetaChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
 	obj := stateObjects[e.address]
 	if obj == nil {
-		if e.prevMeta == nil && !e.prevDirty {
+		if e.prevMeta == nil {
 			return
 		}
-		obj = newEmptyStateObject(e.address)
+		obj = newRestoredLocalStateObject(e.address)
 		stateObjects[e.address] = obj
 	}
 	obj.contractMeta = e.prevMeta
@@ -555,7 +558,7 @@ type kvResetChange struct {
 func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
 	obj := stateObjects[e.address]
 	if obj == nil {
-		if !hasLiveKVDirtyEntry(e.prevDirty) && !e.prevContractMetaDirty && !e.prevGenerationDirty && len(e.prevDirtyStorage) == 0 {
+		if !hasLiveKVDirtyEntry(e.prevDirty) && !(e.prevContractMetaDirty && e.prevContractMeta != nil) && !e.prevGenerationDirty && len(e.prevDirtyStorage) == 0 {
 			return
 		}
 		obj = newRestoredLocalStateObject(e.address)
@@ -761,7 +764,7 @@ func stateObjectHasMaterialLocalState(obj *stateObject) bool {
 		return false
 	}
 	return obj.accountDirty || obj.created || obj.deleted ||
-		obj.contractMetaDirty || obj.codeDirty ||
+		(obj.contractMetaDirty && obj.contractMeta != nil) || obj.codeDirty ||
 		obj.accountKVGenerationDirty || obj.selfDestructed ||
 		hasLiveKVDirtyEntry(obj.kvDirty) || hasLiveDirtyStorage(obj)
 }
@@ -773,11 +776,14 @@ func needsDurableOwnerEnvelope(obj *stateObject) bool {
 	if !obj.blockStartLatestLoaded || obj.blockStartLatestExists {
 		return false
 	}
-	return obj.contractMetaDirty || obj.accountKVGenerationDirty || hasLiveKVDirtyEntry(obj.kvDirty) || hasLiveDirtyStorage(obj)
+	return (obj.contractMetaDirty && obj.contractMeta != nil) ||
+		obj.accountKVGenerationDirty ||
+		hasLiveKVDirtyEntry(obj.kvDirty) ||
+		hasLiveDirtyStorage(obj)
 }
 
 func needsDurableOwnerGeneration(obj *stateObject) bool {
-	return obj != nil && !obj.deleted && !obj.selfDestructed &&
+	return obj != nil && !obj.deleted && !obj.selfDestructed && !obj.accountKVGenerationDirty &&
 		obj.blockStartLatestLoaded && !obj.blockStartLatestExists &&
 		stateObjectHasMaterialLocalState(obj) && obj.accountKVGeneration > 0
 }
@@ -834,7 +840,7 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 	var (
 		versionedRevertedAddrs     map[tcommon.Address]struct{}
 		clearAllStorageCheckedAddr map[tcommon.Address]struct{}
-		restoredOwnerAddrs         map[tcommon.Address]struct{}
+		revertedDurableAbsentAddrs map[tcommon.Address]struct{}
 	)
 	for i := len(j.entries) - 1; i >= to; i-- {
 		entry := j.entries[i]
@@ -842,9 +848,20 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 			revertedShielded = true
 		}
 		addr, hasAddr := journalEntryAddress(entry)
+		// R8-P2-03: If a versioned tombstone hid an object carrying local
+		// deletions/zero-storage overlays, bring it back into stateObjects
+		// before replaying its journal undo entry.
+		if hasAddr && s.stateObjects[addr] == nil && len(s.transactionVersionedHidden) > 0 {
+			if hidden, ok := s.transactionVersionedHidden[addr]; ok {
+				s.stateObjects[addr] = hidden
+				delete(s.transactionVersionedHidden, addr)
+				delete(s.transactionVersionedMissing, addr)
+			}
+		}
 		// R7-P2-01: Schedule deferred optimized-row reconciliation whenever
 		// rollback can restore any unreconciled dirtyStorage origin (reset,
 		// overlay-clear, reconciliation-marker revert, or recreated storage).
+		_, isContractMetaKV := entry.(contractMetadataKVChange)
 		switch e := entry.(type) {
 		case storageOriginReconcileChange:
 			if !e.prevReconciledOpt {
@@ -901,38 +918,28 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 				}
 			}
 		}
-		wasNil := hasAddr && s.stateObjects[addr] == nil
 		entry.revert(s.stateObjects, s.witnesses)
 		if hasAddr {
 			if obj := s.stateObjects[addr]; obj == nil {
 				delete(s.dirtyObjects, addr)
 				delete(s.dirtyContractMeta, addr)
 			} else {
-				shouldEvict := false
-				if obj.blockStartLatestLoaded && !obj.blockStartLatestExists {
-					if hasVersioned {
-						shouldEvict = !stateObjectHasLocalState(obj)
-					} else {
-						shouldEvict = !stateObjectHasMaterialLocalState(obj)
+				if obj.dirtySet == nil {
+					obj.dirtySet = s.dirtyObjects
+					if stateObjectHasLocalState(obj) || obj.dirty {
+						s.dirtyObjects[addr] = struct{}{}
 					}
 				}
-				if shouldEvict {
-					delete(s.stateObjects, addr)
-					delete(s.dirtyObjects, addr)
-					delete(s.dirtyContractMeta, addr)
-				} else {
-					if obj.dirtySet == nil {
-						obj.dirtySet = s.dirtyObjects
-						if stateObjectHasLocalState(obj) || obj.dirty {
-							s.dirtyObjects[addr] = struct{}{}
-						}
+				if isContractMetaKV && obj.contractMetaDirty && !obj.deleted && !obj.selfDestructed {
+					if _, dirty := obj.kvDirty[contractMetaCompositeKey]; !dirty {
+						s.needContractMetaReconcile = true
 					}
-					if wasNil && !hasVersioned && needsDurableOwnerEnvelope(obj) && !obj.accountKVGenerationDirty {
-						if restoredOwnerAddrs == nil {
-							restoredOwnerAddrs = make(map[tcommon.Address]struct{}, 2)
-						}
-						restoredOwnerAddrs[addr] = struct{}{}
+				}
+				if obj.blockStartLatestLoaded && !obj.blockStartLatestExists {
+					if revertedDurableAbsentAddrs == nil {
+						revertedDurableAbsentAddrs = make(map[tcommon.Address]struct{}, 2)
 					}
+					revertedDurableAbsentAddrs[addr] = struct{}{}
 				}
 			}
 			if hasVersioned {
@@ -949,40 +956,68 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 	}
 	j.entries = j.entries[:to]
 	if len(clearAllStorageCheckedAddr) > 0 && len(s.transactionVersionedStorageChecked) > 0 {
+		s.versionedStorageCheckedFullScans++
 		for k := range s.transactionVersionedStorageChecked {
+			s.versionedStorageCheckedVisits++
 			if _, ok := clearAllStorageCheckedAddr[k.address]; ok {
 				delete(s.transactionVersionedStorageChecked, k)
 			}
 		}
 	}
-	for addr := range restoredOwnerAddrs {
+	// R8-P3-01 / R8-P2-01 / R7-P2-04 / R7-P2-05: Evaluate durable-absent
+	// eviction and implicit generation repair ONCE per unique reverted address
+	// after journal replay so rolling back N entries on one wrapper stays O(N).
+	for addr := range revertedDurableAbsentAddrs {
 		obj := s.stateObjects[addr]
-		if obj == nil || !needsDurableOwnerEnvelope(obj) || obj.accountKVGenerationDirty {
+		if obj == nil || !obj.blockStartLatestLoaded || obj.blockStartLatestExists {
 			continue
 		}
-		gen, exists, err := s.readDurableStateKVGeneration(addr)
-		if err != nil {
-			s.setError(err)
+		shouldEvict := false
+		if hasVersioned {
+			shouldEvict = !stateObjectHasLocalState(obj)
+		} else {
+			shouldEvict = !stateObjectHasMaterialLocalState(obj)
+		}
+		if shouldEvict {
+			delete(s.stateObjects, addr)
+			delete(s.dirtyObjects, addr)
+			delete(s.dirtyContractMeta, addr)
 			continue
 		}
-		if exists {
-			obj.accountKVGeneration = gen + 1
+		if !hasVersioned && !obj.deleted && !obj.selfDestructed && !obj.accountKVGenerationDirty && stateObjectHasMaterialLocalState(obj) {
+			gen, exists, err := s.readDurableStateKVGeneration(addr)
+			if err != nil {
+				s.setError(err)
+				continue
+			}
+			if exists {
+				obj.accountKVGeneration = gen + 1
+			} else {
+				obj.accountKVGeneration = 0
+			}
 		}
 	}
 	for addr := range versionedRevertedAddrs {
-		obj := s.stateObjects[addr]
-		if obj == nil {
+		origObj := s.stateObjects[addr]
+		if origObj == nil {
 			delete(s.transactionVersionedHydrated, addr)
 			delete(s.transactionVersionedMissing, addr)
 			continue
 		}
 		delete(s.transactionVersionedMissing, addr)
-		obj = s.hydrateTransactionVersionedAccount(addr, obj)
+		obj := s.hydrateTransactionVersionedAccount(addr, origObj)
 		s.transactionVersionedHydrated[addr] = struct{}{}
 		if obj == nil {
+			if stateObjectHasLocalState(origObj) {
+				if s.transactionVersionedHidden == nil {
+					s.transactionVersionedHidden = make(map[tcommon.Address]*stateObject, 4)
+				}
+				s.transactionVersionedHidden[addr] = origObj
+			} else {
+				delete(s.dirtyObjects, addr)
+				delete(s.dirtyContractMeta, addr)
+			}
 			delete(s.stateObjects, addr)
-			delete(s.dirtyObjects, addr)
-			delete(s.dirtyContractMeta, addr)
 			s.transactionVersionedMissing[addr] = struct{}{}
 		} else {
 			if obj.dirtySet == nil {

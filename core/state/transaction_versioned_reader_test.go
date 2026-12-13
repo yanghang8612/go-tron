@@ -309,7 +309,7 @@ func TestTransactionVersionedReaderHydratesFullAccountAndDeletion(t *testing.T) 
 	partialLocal.SetAllowance(addr, 7)
 	partialLocal.SetTransactionVersionedValueReader(testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {
-			{txIndex: 1, value: full}, // Balance=25 from superseded writer 1
+			{txIndex: 1, value: full}, // Balance=33 from superseded writer 1
 		},
 		{Kind: TransactionAccessAccountField, Address: addr, AccountField: TransactionAccountFieldExistence}: {
 			{txIndex: 2, value: TransactionWriteValue{Exists: false}},
