@@ -524,23 +524,29 @@ func (api *API) unfreezeAsset(w http.ResponseWriter, r *http.Request) {
 		writeReadBodyError(w, err)
 		return
 	}
-	// Match java-tron UnFreezeAssetServlet.java:30-44:
-	// JSON.parseObject + Util.getVisiblePost -> JsonFormat.merge -> build tx ->
-	// Util.setTransactionPermissionId AFTER tx construction, emitting HTTP 200
-	// Util.processError JSON envelope on parse/conversion failures.
-	jsonObj, err := parseJavaJSONObject(rawBody)
+	// Match java-tron UnFreezeAssetServlet.java:30-44 & PostParams.java:23-30:
+	// form-urlencoded conversion (when Content-Type is application/x-www-form-urlencoded)
+	// -> Util.getVisiblePost (blank skips JSON parse) -> JsonFormat.merge ->
+	// build tx -> Util.setTransactionPermissionId AFTER tx construction, emitting
+	// HTTP 200 Util.processError JSON envelope on errors.
+	bodyJSON, err := decodeHTTPPostParams(r, rawBody)
 	if err != nil {
 		writeHTTPProcessError(w, err)
 		return
 	}
-	visible := jsonObj.getJavaVisible()
-	merged, err := mergeUnfreezeAssetContractJSON(rawBody, visible)
+	jsonObj, err := parseJavaJSONObjectForVisiblePost(bodyJSON)
+	if err != nil {
+		writeHTTPProcessError(w, err)
+		return
+	}
+	visible := jsonObj != nil && jsonObj.getJavaVisible()
+	merged, err := mergeUnfreezeAssetContractJSON(bodyJSON, visible)
 	if err != nil {
 		writeHTTPProcessError(w, err)
 		return
 	}
 	if len(merged.ownerRaw) != common.AddressLength || merged.ownerRaw[0] != common.AddressPrefixMainnet {
-		writeHTTPProcessError(w, errors.New("Invalid ownerAddress"))
+		writeHTTPProcessError(w, newJavaHTTPException("org.tron.core.exception.ContractValidateException", "Invalid address", true))
 		return
 	}
 	owner := common.BytesToAddress(merged.ownerRaw)

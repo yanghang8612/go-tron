@@ -10,7 +10,9 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"mime"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -1002,7 +1004,11 @@ func (api *API) handleEstimateEnergy(w http.ResponseWriter, r *http.Request, bou
 			"result": map[string]interface{}{
 				"result": true,
 			},
-			"energy_required": energy,
+		}
+		// Match java-tron api.proto:814 & JsonFormat.java:104-110,171-203:
+		// proto3 scalar energy_required is omitted when default 0.
+		if energy != 0 {
+			resp["energy_required"] = energy
 		}
 	} else {
 		resp = map[string]interface{}{
@@ -1259,16 +1265,29 @@ func formatHTTPExceptionMessage(err error) string {
 	return msg
 }
 
+// writeHTTPProcessError mirrors java-tron Util.processError / Util.clientMessage
+// (Util.java:86,94-106,165-182,648-651): only audited business exception types
+// expose their message; all other / internal errors collapse to lowercase
+// "internal server error".
 func writeHTTPProcessError(w http.ResponseWriter, err error) {
-	msg := "Internal server error"
+	msg := "internal server error"
 	if err != nil {
 		var jhe *javaHTTPException
-		if errors.As(err, &jhe) {
+		var cve *ContractValidateError
+		var cee *ContractExeError
+		switch {
+		case errors.As(err, &jhe):
 			if jhe.business && strings.TrimSpace(jhe.msg) != "" {
 				msg = jhe.msg
 			}
-		} else if s := strings.TrimSpace(err.Error()); s != "" {
-			msg = s
+		case errors.As(err, &cve):
+			if s := strings.TrimSpace(cve.Error()); s != "" {
+				msg = s
+			}
+		case errors.As(err, &cee):
+			if s := strings.TrimSpace(cee.Error()); s != "" {
+				msg = s
+			}
 		}
 	}
 	data, _ := json.Marshal(map[string]string{"Error": msg})
@@ -1293,8 +1312,14 @@ func hexNibble(c byte) (byte, bool) {
 	}
 }
 
-// javaFromHexString mirrors java-tron ByteArray.fromHexString (ByteArray.java:46-57):
-// strips only lowercase "0x", left-pads odd length with "0", then hex-decodes.
+func isBCHexIgnored(c byte) bool {
+	return c == '\n' || c == '\r' || c == '\t' || c == ' '
+}
+
+// javaFromHexString mirrors java-tron ByteArray.fromHexString (ByteArray.java:46-57)
+// backed by Bouncy Castle Hex.decode / HexEncoder.decode (HexEncoder.java:101-105,183-225):
+// strips only lowercase "0x", left-pads odd raw length with "0", then ignores ASCII
+// whitespace (' ', '\t', '\r', '\n') while decoding hex nibble pairs.
 func javaFromHexString(s string) ([]byte, error) {
 	if strings.HasPrefix(s, "0x") {
 		s = s[2:]
@@ -1302,7 +1327,41 @@ func javaFromHexString(s string) ([]byte, error) {
 	if len(s)%2 != 0 {
 		s = "0" + s
 	}
-	return hex.DecodeString(s)
+	end := len(s)
+	for end > 0 && isBCHexIgnored(s[end-1]) {
+		end--
+	}
+	if end == 0 {
+		return nil, nil
+	}
+	out := make([]byte, 0, end/2)
+	i := 0
+	for i < end {
+		for i < end && isBCHexIgnored(s[i]) {
+			i++
+		}
+		if i >= end {
+			break
+		}
+		b1, ok1 := hexNibble(s[i])
+		i++
+		for i < end && isBCHexIgnored(s[i]) {
+			i++
+		}
+		if i >= end {
+			if !ok1 {
+				return nil, errors.New("exception decoding Hex string: invalid characters encountered in Hex string")
+			}
+			return nil, fmt.Errorf("exception decoding Hex string: String index out of range: %d", i)
+		}
+		b2, ok2 := hexNibble(s[i])
+		i++
+		if !ok1 || !ok2 {
+			return nil, errors.New("exception decoding Hex string: invalid characters encountered in Hex string")
+		}
+		out = append(out, (b1<<4)|b2)
+	}
+	return out, nil
 }
 
 // ── Pass 1: Jackson-compatible JSONObject parser (java-tron JSON.java:28-111) ─
@@ -1373,6 +1432,23 @@ func (n *javaJSONNode) canonicalNumberText() string {
 	if strings.HasPrefix(s, "+") {
 		s = s[1:]
 	}
+	// Match Java BigInteger.toString() for bare integer tokens that exceed int64
+	// (e.g., stripping leading zeros before applying Java's 64-char length bound).
+	if !strings.ContainsAny(s, ".eE") {
+		neg := strings.HasPrefix(s, "-")
+		digits := s
+		if neg {
+			digits = s[1:]
+		}
+		digits = strings.TrimLeft(digits, "0")
+		if digits == "" {
+			return "0"
+		}
+		if neg {
+			return "-" + digits
+		}
+		return digits
+	}
 	return s
 }
 
@@ -1398,7 +1474,8 @@ func writeCompactJSONString(sb *strings.Builder, s string) {
 				sb.WriteString(`\t`)
 			default:
 				if b < 0x20 {
-					fmt.Fprintf(sb, `\u%04x`, b)
+					// Match Jackson default JsonWriteFeature.WRITE_HEX_UPPER_CASE.
+					fmt.Fprintf(sb, `\u%04X`, b)
 				} else {
 					sb.WriteByte(b)
 				}
@@ -1598,6 +1675,10 @@ func (p *javaJacksonParser) parseQuotedString(quote byte) (string, []byte, error
 	return "", nil, invalidJSONBodyErr()
 }
 
+func isJacksonUnquotedNameChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80
+}
+
 func (p *javaJacksonParser) parseFieldName() (string, error) {
 	if err := p.addToken(); err != nil {
 		return "", err
@@ -1610,17 +1691,13 @@ func (p *javaJacksonParser) parseFieldName() (string, error) {
 		s, _, err := p.parseQuotedString(c)
 		return s, err
 	}
-	// Jackson ALLOW_UNQUOTED_FIELD_NAMES (JSON.java:31)
-	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' {
+	// Jackson ALLOW_UNQUOTED_FIELD_NAMES (JSON.java:31, ReaderBasedJsonParser.java:1912-1935,
+	// CharTypes.java:76-95) permits digits, letters, '_', '$', and non-ASCII identifier chars.
+	if isJacksonUnquotedNameChar(c) {
 		start := p.pos
 		p.pos++
-		for p.pos < len(p.src) {
-			ch := p.src[p.pos]
-			if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '$' {
-				p.pos++
-			} else {
-				break
-			}
+		for p.pos < len(p.src) && isJacksonUnquotedNameChar(p.src[p.pos]) {
+			p.pos++
 		}
 		return string(p.src[start:p.pos]), nil
 	}
@@ -1876,9 +1953,14 @@ func (p *javaJacksonParser) parseValue(depth int) (*javaJSONNode, error) {
 	}
 }
 
-func parseJavaJSONObject(rawBody []byte) (*javaJSONNode, error) {
+// parseJavaJSONObjectForVisiblePost mirrors java-tron Util.getVisiblePost +
+// Util.parseJsonBody (Util.java:468-489): blank input is skipped (returns nil,
+// nil so visible stays false and the servlet's next stage runs), whereas
+// non-blank invalid JSON or top-level non-object (including "null") raises
+// InvalidHttpParameterException("INVALID JSON body").
+func parseJavaJSONObjectForVisiblePost(rawBody []byte) (*javaJSONNode, error) {
 	if len(bytes.TrimSpace(rawBody)) == 0 {
-		return nil, invalidJSONBodyErr()
+		return nil, nil
 	}
 	p := javaJacksonParser{src: rawBody}
 	if err := p.skipWSAndComments(); err != nil {
@@ -1900,11 +1982,113 @@ func parseJavaJSONObject(rawBody []byte) (*javaJSONNode, error) {
 	return obj, nil
 }
 
+// isValidJavaJSON mirrors java-tron Util.isValidJson -> JSON.parse (Util.java:880-887).
+func isValidJavaJSON(rawBody []byte) bool {
+	trimmed := bytes.TrimSpace(rawBody)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	p := javaJacksonParser{src: rawBody}
+	if err := p.skipWSAndComments(); err != nil {
+		return false
+	}
+	if _, err := p.parseValue(0); err != nil {
+		return false
+	}
+	if err := p.skipWSAndComments(); err != nil {
+		return false
+	}
+	return p.pos == len(p.src)
+}
+
+const defaultMaxJavaFormKeys = 1000 // Jetty ContextHandler.DEFAULT_MAX_FORM_KEYS
+
+// decodeHTTPPostParams mirrors java-tron PostParams.getPostParams +
+// Util.getJsonString (PostParams.java:23-30, Util.java:842-886) for servlets
+// that accept application/x-www-form-urlencoded POST submissions.
+func decodeHTTPPostParams(r *http.Request, rawBody []byte) ([]byte, error) {
+	if r == nil {
+		return rawBody, nil
+	}
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	isForm := strings.EqualFold(ct, "application/x-www-form-urlencoded")
+	if !isForm && ct != "" {
+		if mediaType, _, err := mime.ParseMediaType(ct); err == nil && strings.EqualFold(mediaType, "application/x-www-form-urlencoded") {
+			isForm = true
+		}
+	}
+	if !isForm {
+		return rawBody, nil
+	}
+	if len(rawBody) == 0 {
+		return nil, nil
+	}
+	if isValidJavaJSON(rawBody) {
+		return rawBody, nil
+	}
+	// Match Util.checkFormPairs (Util.java:871-878).
+	pairs := 1 + bytes.Count(rawBody, []byte{'&'})
+	if pairs > defaultMaxJavaFormKeys {
+		return nil, jsonFormatParseErr(fmt.Sprintf("form has too many parameters, the limit is %d", defaultMaxJavaFormKeys))
+	}
+	// Parse application/x-www-form-urlencoded pairs in insertion order (Jetty UrlEncoded.decodeUtf8To).
+	order := make([]string, 0, pairs)
+	values := make(map[string][]string, pairs)
+	for _, seg := range strings.Split(string(rawBody), "&") {
+		if seg == "" {
+			continue
+		}
+		rawKey := seg
+		rawVal := ""
+		if eq := strings.IndexByte(seg, '='); eq >= 0 {
+			rawKey = seg[:eq]
+			rawVal = seg[eq+1:]
+		}
+		k, err := url.QueryUnescape(rawKey)
+		if err != nil {
+			return nil, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException", "INVALID form body", true)
+		}
+		v, err := url.QueryUnescape(rawVal)
+		if err != nil {
+			return nil, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException", "INVALID form body", true)
+		}
+		if _, seen := values[k]; !seen {
+			order = append(order, k)
+		}
+		values[k] = append(values[k], v)
+	}
+	obj := &javaJSONNode{
+		kind:   jObject,
+		order:  order,
+		fields: make(map[string]*javaJSONNode, len(order)),
+	}
+	for _, k := range order {
+		vs := values[k]
+		if len(vs) == 1 {
+			obj.fields[k] = &javaJSONNode{kind: jString, str: vs[0]}
+		} else {
+			elems := make([]*javaJSONNode, len(vs))
+			for i, sv := range vs {
+				elems[i] = &javaJSONNode{kind: jString, str: sv}
+			}
+			obj.fields[k] = &javaJSONNode{kind: jArray, elems: elems}
+		}
+	}
+	var sb strings.Builder
+	obj.writeCompactJSON(&sb)
+	return []byte(sb.String()), nil
+}
+
 // ── Pass 2: java-tron JsonFormat.Tokenizer + sequential merge ────────────────
 
 type javaJsonFormatTokenizer struct {
 	src        string
 	pos        int
+	linePos    int
+	line       int
+	col        int
+	prevLine   int
+	prevCol    int
 	cur        string
 	depth      int
 	tokenCount int
@@ -1921,6 +2105,10 @@ func newJavaJsonFormatTokenizer(raw []byte) (*javaJsonFormatTokenizer, error) {
 
 func jsonFormatParseErr(msg string) error {
 	return newJavaHTTPException("org.tron.core.services.http.servlets.JsonFormat$ParseException", msg, true)
+}
+
+func (t *javaJsonFormatTokenizer) parseException(description string) error {
+	return jsonFormatParseErr(fmt.Sprintf("%d:%d: %s", t.line+1, t.col+1, description))
 }
 
 func (t *javaJsonFormatTokenizer) skipWS() {
@@ -1962,7 +2150,34 @@ func isJFNumCont(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '.' || c == '+' || c == '-'
 }
 
+func (t *javaJsonFormatTokenizer) advanceLineColTo(target int) {
+	for t.linePos < target && t.linePos < len(t.src) {
+		b := t.src[t.linePos]
+		if b < utf8.RuneSelf {
+			if b == '\n' {
+				t.line++
+				t.col = 0
+			} else {
+				t.col++
+			}
+			t.linePos++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(t.src[t.linePos:])
+		if r > 0xFFFF {
+			t.col += 2
+		} else {
+			t.col++
+		}
+		t.linePos += size
+	}
+}
+
 func (t *javaJsonFormatTokenizer) nextToken() error {
+	t.prevLine = t.line
+	t.prevCol = t.col
+	t.advanceLineColTo(t.pos)
+
 	if t.pos >= len(t.src) {
 		t.cur = ""
 		return nil
@@ -2009,6 +2224,7 @@ func (t *javaJsonFormatTokenizer) nextToken() error {
 	}
 
 	// Match JsonFormat.java:1508-1512: exclude ',' and ':' from the 100,000 token budget.
+	// Note Java throws `new ParseException(...)` (without line:col) on token limit.
 	if t.cur != "," && t.cur != ":" {
 		t.tokenCount++
 		if t.tokenCount > maxJavaJSONTokens {
@@ -2023,7 +2239,7 @@ func (t *javaJsonFormatTokenizer) atEnd() bool { return len(t.cur) == 0 }
 
 func (t *javaJsonFormatTokenizer) enterRecursion() error {
 	if t.depth >= maxJavaJSONDepth {
-		return jsonFormatParseErr("Hit recursion limit.")
+		return t.parseException("Hit recursion limit.")
 	}
 	t.depth++
 	return nil
@@ -2044,7 +2260,7 @@ func (t *javaJsonFormatTokenizer) consume(tok string) error {
 		return err
 	}
 	if !ok {
-		return jsonFormatParseErr(fmt.Sprintf("Expected %q.", tok))
+		return t.parseException(fmt.Sprintf("Expected %q.", tok))
 	}
 	return nil
 }
@@ -2065,14 +2281,14 @@ func (t *javaJsonFormatTokenizer) lookingAtBoolean() bool {
 // Notably accepts "" (empty key) while rejecting backslash escapes and hyphens.
 func (t *javaJsonFormatTokenizer) consumeIdentifier() (string, error) {
 	if len(t.cur) == 0 {
-		return "", jsonFormatParseErr("Expected identifier.")
+		return "", t.parseException("Expected identifier.")
 	}
 	for i := 0; i < len(t.cur); i++ {
 		c := t.cur[i]
 		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '"' {
 			continue
 		}
-		return "", jsonFormatParseErr("Expected identifier. -" + string(c))
+		return "", t.parseException("Expected identifier. -" + string(c))
 	}
 	res := strings.ReplaceAll(strings.ReplaceAll(t.cur, `"`, ""), `'`, "")
 	if err := t.nextToken(); err != nil {
@@ -2081,12 +2297,23 @@ func (t *javaJsonFormatTokenizer) consumeIdentifier() (string, error) {
 	return res, nil
 }
 
+func abbreviateJavaIntegerError(detail string) string {
+	const maxLen = maxJavaJSONIntTokLen
+	if len(detail) <= maxLen {
+		return detail
+	}
+	return detail[:maxLen] + "..."
+}
+
 // parseJavaJsonFormatInt64 mirrors JsonFormat.parseInteger(text, true, true) (JsonFormat.java:1201-1288):
 // accepts optional leading '-', octal 0..., hex 0x..., decimal (including leading '+'),
-// rejects floats/exponents/overflow.
-func parseJavaJsonFormatInt64(tok string) (int64, error) {
-	if len(tok) == 0 || len(tok) > maxJavaJSONIntTokLen {
-		return 0, jsonFormatParseErr("Couldn't parse integer.")
+// rejects floats/exponents/overflow and returns bounded Java NumberFormatException detail.
+func parseJavaJsonFormatInt64(tok string) (int64, string, bool) {
+	if len(tok) > maxJavaJSONIntTokLen {
+		return 0, fmt.Sprintf("Integer token is too long: length %d, max %d", len(tok), maxJavaJSONIntTokLen), false
+	}
+	if len(tok) == 0 {
+		return 0, `For input string: ""`, false
 	}
 	pos := 0
 	negative := false
@@ -2103,49 +2330,50 @@ func parseJavaJsonFormatInt64(tok string) (int64, error) {
 	}
 	numText := tok[pos:]
 	if len(numText) == 0 {
-		return 0, jsonFormatParseErr("Couldn't parse integer.")
+		return 0, fmt.Sprintf("For input string: %q", numText), false
 	}
+	parseText := numText
 	// Java Long.parseLong("+123", 10) accepts a leading '+' when radix == 10.
-	if radix == 10 && numText[0] == '+' {
-		numText = numText[1:]
-		if len(numText) == 0 {
-			return 0, jsonFormatParseErr("Couldn't parse integer.")
+	if radix == 10 && parseText[0] == '+' {
+		parseText = parseText[1:]
+		if len(parseText) == 0 {
+			return 0, fmt.Sprintf("For input string: %q", numText), false
 		}
 	}
-	for i := 0; i < len(numText); i++ {
-		c := numText[i]
+	for i := 0; i < len(parseText); i++ {
+		c := parseText[i]
 		switch radix {
 		case 8:
 			if c < '0' || c > '7' {
-				return 0, jsonFormatParseErr("Couldn't parse integer.")
+				return 0, fmt.Sprintf("For input string: %q under radix 8", numText), false
 			}
 		case 10:
 			if c < '0' || c > '9' {
-				return 0, jsonFormatParseErr("Couldn't parse integer.")
+				return 0, fmt.Sprintf("For input string: %q", numText), false
 			}
 		case 16:
 			if !isHexByte(c) {
-				return 0, jsonFormatParseErr("Couldn't parse integer.")
+				return 0, fmt.Sprintf("For input string: %q under radix 16", numText), false
 			}
 		}
 	}
-	bi, ok := new(big.Int).SetString(numText, radix)
+	bi, ok := new(big.Int).SetString(parseText, radix)
 	if !ok {
-		return 0, jsonFormatParseErr("Couldn't parse integer.")
+		return 0, fmt.Sprintf("For input string: %q", numText), false
 	}
 	if negative {
 		bi.Neg(bi)
 	}
 	if !bi.IsInt64() {
-		return 0, jsonFormatParseErr("Couldn't parse integer: Number out of range for 64-bit signed integer.")
+		return 0, "Number out of range for 64-bit signed integer.", false
 	}
-	return bi.Int64(), nil
+	return bi.Int64(), "", true
 }
 
 func (t *javaJsonFormatTokenizer) consumeInt64() (int64, error) {
-	v, err := parseJavaJsonFormatInt64(t.cur)
-	if err != nil {
-		return 0, err
+	v, errDetail, ok := parseJavaJsonFormatInt64(t.cur)
+	if !ok {
+		return 0, t.parseException("Couldn't parse integer: " + abbreviateJavaIntegerError(errDetail))
 	}
 	if err := t.nextToken(); err != nil {
 		return 0, err
@@ -2160,50 +2388,55 @@ func (t *javaJsonFormatTokenizer) consumeBoolean() (bool, error) {
 	case "false":
 		return false, t.nextToken()
 	default:
-		return false, jsonFormatParseErr(`Expected "true" or "false".`)
+		return false, t.parseException(`Expected "true" or "false".`)
 	}
 }
 
 func (t *javaJsonFormatTokenizer) consumeString() error {
 	if len(t.cur) == 0 {
-		return jsonFormatParseErr("Expected string.")
+		return t.parseException("Expected string.")
 	}
 	q := t.cur[0]
 	if q != '"' && q != '\'' {
-		return jsonFormatParseErr("Expected string.")
+		return t.parseException("Expected string.")
 	}
 	if len(t.cur) < 2 || t.cur[len(t.cur)-1] != q {
-		return jsonFormatParseErr("String missing ending quote.")
+		return t.parseException("String missing ending quote.")
 	}
 	return t.nextToken()
 }
 
 // consumeByteString mirrors JsonFormat.Tokenizer.consumeByteString (JsonFormat.java:1771-1798)
 // and unescapeBytes / unescapeBytesSelfType (JsonFormat.java:1432-1464): operates on the RAW
-// substring inside quotes without JSON-unescaping \uXXXX so escaped raw hex is rejected.
+// substring inside quotes without JSON-unescaping \uXXXX so escaped raw hex is rejected, and
+// validates exact 34-char Base58Check + 0x41 TRON prefix for visible address fields
+// (Commons.java:46-65, DecodeUtil.java:13-25).
 func (t *javaJsonFormatTokenizer) consumeByteString(fieldName string, isAddress, visible bool) ([]byte, error) {
 	if len(t.cur) == 0 {
-		return nil, jsonFormatParseErr("Expected string.")
+		return nil, t.parseException("Expected string.")
 	}
 	q := t.cur[0]
 	if q != '"' && q != '\'' {
-		return nil, jsonFormatParseErr("Expected string.")
+		return nil, t.parseException("Expected string.")
 	}
 	if len(t.cur) < 2 || t.cur[len(t.cur)-1] != q {
-		return nil, jsonFormatParseErr("String missing ending quote.")
+		return nil, t.parseException("String missing ending quote.")
 	}
 	rawInside := t.cur[1 : len(t.cur)-1]
 	var out []byte
 	if isAddress && visible {
+		if len(rawInside) != 34 {
+			return nil, t.parseException("invalid address for field: " + fieldName)
+		}
 		addr, err := crypto.Base58ToAddress(rawInside)
-		if err != nil {
-			return nil, jsonFormatParseErr("invalid address for field: " + fieldName)
+		if err != nil || !addr.ValidPrefix() {
+			return nil, t.parseException("invalid address for field: " + fieldName)
 		}
 		out = append([]byte(nil), addr[:]...)
 	} else {
 		decoded, err := javaFromHexString(rawInside)
 		if err != nil {
-			return nil, jsonFormatParseErr("INVALID hex String")
+			return nil, t.parseException("INVALID hex String")
 		}
 		out = decoded
 	}
@@ -2282,10 +2515,11 @@ func (t *javaJsonFormatTokenizer) handleMissingField() error {
 	}
 }
 
-// mergeKnownField mirrors JsonFormat.java:642-658, 704-725: consumes ':', skips null
-// assignments (preserving earlier merged values), accepts array-form values, and invokes
-// applyOne for each non-null occurrence sequentially.
-func (t *javaJsonFormatTokenizer) mergeKnownField(applyOne func() error) error {
+// mergeKnownField mirrors JsonFormat.java:642-658, 704-734: consumes ':', skips
+// whole-field null assignments, accepts array-form values, and distinguishes
+// primitive fields (skipping null array elements via handlePrimitive) from
+// message fields (entering handleObject directly so null elements fail consume("{")).
+func (t *javaJsonFormatTokenizer) mergeKnownField(skipArrayNulls bool, applyOne func() error) error {
 	if err := t.consume(":"); err != nil {
 		return err
 	}
@@ -2307,12 +2541,18 @@ func (t *javaJsonFormatTokenizer) mergeKnownField(applyOne func() error) error {
 			if closed {
 				return nil
 			}
-			if isNull, err := t.tryConsume("null"); err != nil {
-				return err
-			} else if !isNull {
-				if err := applyOne(); err != nil {
+			if skipArrayNulls {
+				if isNull, err := t.tryConsume("null"); err != nil {
 					return err
+				} else if isNull {
+					if _, err := t.tryConsume(","); err != nil {
+						return err
+					}
+					continue
 				}
+			}
+			if err := applyOne(); err != nil {
+				return err
 			}
 			if _, err := t.tryConsume(","); err != nil {
 				return err
@@ -2356,7 +2596,7 @@ func mergeTriggerSmartContractJSON(rawBody []byte, visible bool) (*mergedTrigger
 		}
 		switch key {
 		case "owner_address":
-			err = t.mergeKnownField(func() error {
+			err = t.mergeKnownField(true, func() error {
 				b, err := t.consumeByteString("protocol.TriggerSmartContract.owner_address", true, visible)
 				if err != nil {
 					return err
@@ -2366,7 +2606,7 @@ func mergeTriggerSmartContractJSON(rawBody []byte, visible bool) (*mergedTrigger
 				return nil
 			})
 		case "contract_address":
-			err = t.mergeKnownField(func() error {
+			err = t.mergeKnownField(true, func() error {
 				b, err := t.consumeByteString("protocol.TriggerSmartContract.contract_address", true, visible)
 				if err != nil {
 					return err
@@ -2376,7 +2616,7 @@ func mergeTriggerSmartContractJSON(rawBody []byte, visible bool) (*mergedTrigger
 				return nil
 			})
 		case "data":
-			err = t.mergeKnownField(func() error {
+			err = t.mergeKnownField(true, func() error {
 				b, err := t.consumeByteString("protocol.TriggerSmartContract.data", false, visible)
 				if err != nil {
 					return err
@@ -2385,7 +2625,7 @@ func mergeTriggerSmartContractJSON(rawBody []byte, visible bool) (*mergedTrigger
 				return nil
 			})
 		case "call_value":
-			err = t.mergeKnownField(func() error {
+			err = t.mergeKnownField(true, func() error {
 				v, err := t.consumeInt64()
 				if err != nil {
 					return err
@@ -2394,7 +2634,7 @@ func mergeTriggerSmartContractJSON(rawBody []byte, visible bool) (*mergedTrigger
 				return nil
 			})
 		case "call_token_value":
-			err = t.mergeKnownField(func() error {
+			err = t.mergeKnownField(true, func() error {
 				v, err := t.consumeInt64()
 				if err != nil {
 					return err
@@ -2403,7 +2643,7 @@ func mergeTriggerSmartContractJSON(rawBody []byte, visible bool) (*mergedTrigger
 				return nil
 			})
 		case "token_id":
-			err = t.mergeKnownField(func() error {
+			err = t.mergeKnownField(true, func() error {
 				v, err := t.consumeInt64()
 				if err != nil {
 					return err
@@ -2422,7 +2662,7 @@ func mergeTriggerSmartContractJSON(rawBody []byte, visible bool) (*mergedTrigger
 		}
 	}
 	if !t.atEnd() {
-		return nil, jsonFormatParseErr("Expecting the end of the stream, but there seems to be more data!  Check the input for a valid JSON format.")
+		return nil, t.parseException("Expecting the end of the stream, but there seems to be more data!  Check the input for a valid JSON format.")
 	}
 	return out, nil
 }
@@ -2474,7 +2714,7 @@ func mergeProposalCreateContractJSON(rawBody []byte, visible bool) (*mergedPropo
 		}
 		switch key {
 		case "owner_address":
-			err = t.mergeKnownField(func() error {
+			err = t.mergeKnownField(true, func() error {
 				b, err := t.consumeByteString("protocol.ProposalCreateContract.owner_address", true, visible)
 				if err != nil {
 					return err
@@ -2484,7 +2724,8 @@ func mergeProposalCreateContractJSON(rawBody []byte, visible bool) (*mergedPropo
 				return nil
 			})
 		case "parameters":
-			err = t.mergeKnownField(func() error {
+			// Message field: do NOT skip null elements inside array (JsonFormat.java:712-715,849).
+			err = t.mergeKnownField(false, func() error {
 				// Match JsonFormat.handleObject (JsonFormat.java:849-869):
 				// known ParametersEntry sub-message allows empty `{}` -> {key:0, value:0}.
 				if err := t.consume("{"); err != nil {
@@ -2504,7 +2745,7 @@ func mergeProposalCreateContractJSON(rawBody []byte, visible bool) (*mergedPropo
 						break
 					}
 					if t.atEnd() {
-						return jsonFormatParseErr(`Expected "}".`)
+						return t.parseException(`Expected "}".`)
 					}
 					subKey, err := t.consumeIdentifier()
 					if err != nil {
@@ -2512,7 +2753,7 @@ func mergeProposalCreateContractJSON(rawBody []byte, visible bool) (*mergedPropo
 					}
 					switch subKey {
 					case "key":
-						err = t.mergeKnownField(func() error {
+						err = t.mergeKnownField(true, func() error {
 							v, err := t.consumeInt64()
 							if err != nil {
 								return err
@@ -2521,7 +2762,7 @@ func mergeProposalCreateContractJSON(rawBody []byte, visible bool) (*mergedPropo
 							return nil
 						})
 					case "value":
-						err = t.mergeKnownField(func() error {
+						err = t.mergeKnownField(true, func() error {
 							v, err := t.consumeInt64()
 							if err != nil {
 								return err
@@ -2553,7 +2794,7 @@ func mergeProposalCreateContractJSON(rawBody []byte, visible bool) (*mergedPropo
 		}
 	}
 	if !t.atEnd() {
-		return nil, jsonFormatParseErr("Expecting the end of the stream, but there seems to be more data!  Check the input for a valid JSON format.")
+		return nil, t.parseException("Expecting the end of the stream, but there seems to be more data!  Check the input for a valid JSON format.")
 	}
 	return out, nil
 }
@@ -2586,7 +2827,7 @@ func mergeUnfreezeAssetContractJSON(rawBody []byte, visible bool) (*mergedUnfree
 		}
 		switch key {
 		case "owner_address":
-			err = t.mergeKnownField(func() error {
+			err = t.mergeKnownField(true, func() error {
 				b, err := t.consumeByteString("protocol.UnfreezeAssetContract.owner_address", true, visible)
 				if err != nil {
 					return err
@@ -2606,7 +2847,7 @@ func mergeUnfreezeAssetContractJSON(rawBody []byte, visible bool) (*mergedUnfree
 		}
 	}
 	if !t.atEnd() {
-		return nil, jsonFormatParseErr("Expecting the end of the stream, but there seems to be more data!  Check the input for a valid JSON format.")
+		return nil, t.parseException("Expecting the end of the stream, but there seems to be more data!  Check the input for a valid JSON format.")
 	}
 	return out, nil
 }
@@ -2655,13 +2896,16 @@ func getJavaJSONLongValue(obj *javaJSONNode, key string) (int64, error) {
 	}
 	switch node.kind {
 	case jNumber:
-		if utf16CodeUnitLen(string(node.raw)) > maxJavaJSONIntValueLen {
+		// Match Java Util.checkJsonNumberValue (Util.java:527-534,624): bound applies
+		// to the parsed Number.toString() representation, not raw unnormalized text.
+		canon := node.canonicalNumberText()
+		if utf16CodeUnitLen(canon) > maxJavaJSONIntValueLen {
 			return 0, invalid
 		}
 		if node.isInt64 {
 			return node.intVal, nil
 		}
-		n, err := parseJavaFeeLimitString(string(node.raw))
+		n, err := parseJavaFeeLimitString(canon)
 		if err != nil {
 			return 0, invalid
 		}
@@ -2700,8 +2944,7 @@ func parseJavaExtraDataNode(obj *javaJSONNode, visible bool) ([]byte, error) {
 	}
 	b, err := javaFromHexString(s)
 	if err != nil {
-		return nil, newJavaHTTPException("org.bouncycastle.util.encoders.DecoderException",
-			"exception decoding Hex string: invalid hex", false)
+		return nil, newJavaHTTPException("org.bouncycastle.util.encoders.DecoderException", err.Error(), false)
 	}
 	return b, nil
 }
@@ -2733,10 +2976,15 @@ type httpTriggerRequest struct {
 //  5. On triggersmartcontract only: Util.getJsonLongValue for call_token_value,
 //     token_id, call_value, fee_limit.
 func decodeHTTPTriggerRequest(rawBody []byte, isSmartContract bool) (*httpTriggerRequest, bool, error) {
-	// Stage 1: Jackson JSON.parseObject + Util.getVisiblePost (visible stays false if this fails).
-	jsonObj, err := parseJavaJSONObject(rawBody)
+	// Stage 1: Jackson JSON.parseObject + Util.getVisiblePost (visible stays false if this fails;
+	// blank input skips getVisiblePost so Stage 2 validateParameter throws NullPointerException).
+	jsonObj, err := parseJavaJSONObjectForVisiblePost(rawBody)
 	if err != nil {
 		return nil, false, err
+	}
+	if jsonObj == nil {
+		return nil, false, newJavaHTTPException("java.lang.NullPointerException",
+			`Cannot invoke "org.tron.common.utils.json.JSONObject.getString(String)" because "jsonObject" is null`, false)
 	}
 	visible := jsonObj.getJavaVisible()
 
@@ -2775,7 +3023,7 @@ func decodeHTTPTriggerRequest(rawBody []byte, isSmartContract bool) (*httpTrigge
 		combinedHex := hex.EncodeToString(selectorHash[:4]) + paramStr
 		parsedData, decErr := javaFromHexString(combinedHex)
 		if decErr != nil {
-			return nil, visible, newJavaHTTPException("org.bouncycastle.util.encoders.DecoderException", "exception decoding Hex string: invalid hex", false)
+			return nil, visible, newJavaHTTPException("org.bouncycastle.util.encoders.DecoderException", decErr.Error(), false)
 		}
 		data = parsedData
 	}
@@ -2814,11 +3062,14 @@ func decodeHTTPTriggerRequest(rawBody []byte, isSmartContract bool) (*httpTrigge
 	_, hasPerm := jsonObj.fields["Permission_id"]
 	_, hasExtra := jsonObj.fields["extra_data"]
 
+	// Stage-2 owner validation succeeded, so raw owner bytes (including empty
+	// protobuf ByteString from "0x", [], or [null]) are ALWAYS explicit — never
+	// substitute 21 zero bytes in ownerAddressBytesForOpts (P2-R11-03).
 	return &httpTriggerRequest{
 		jsonObj:          jsonObj,
 		owner:            common.BytesToAddress(merged.ownerRaw),
 		rawOwner:         merged.ownerRaw,
-		hasOwner:         merged.hasOwner,
+		hasOwner:         true,
 		ownerValid:       ownerValid,
 		contract:         contractAddr,
 		nonEmptyContract: nonEmptyContract,
@@ -2837,7 +3088,11 @@ func populateHTTPTriggerResultFields(w http.ResponseWriter, resp map[string]inte
 	if result == nil {
 		return
 	}
-	resp["energy_used"] = result.EnergyUsed
+	// Match java-tron api.proto:806 & JsonFormat.java:104-110,171-203:
+	// proto3 scalar energy_used is omitted when default 0.
+	if result.EnergyUsed != 0 {
+		resp["energy_used"] = result.EnergyUsed
+	}
 	if result.EnergyPenalty != 0 {
 		resp["energy_penalty"] = result.EnergyPenalty
 	}
@@ -3859,22 +4114,22 @@ func (api *API) proposalCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Match java-tron ProposalCreateServlet.java:31-48:
-	// JSON.parseObject + Util.getVisiblePost -> JsonFormat.merge -> build tx ->
-	// Util.setTransactionPermissionId AFTER tx construction, emitting HTTP 200
-	// Util.processError JSON envelope on parse/conversion failures.
-	jsonObj, err := parseJavaJSONObject(rawBody)
+	// Util.getVisiblePost (blank skips JSON parse) -> JsonFormat.merge ->
+	// build tx -> Util.setTransactionPermissionId AFTER tx construction,
+	// emitting HTTP 200 Util.processError JSON envelope on errors.
+	jsonObj, err := parseJavaJSONObjectForVisiblePost(rawBody)
 	if err != nil {
 		writeHTTPProcessError(w, err)
 		return
 	}
-	visible := jsonObj.getJavaVisible()
+	visible := jsonObj != nil && jsonObj.getJavaVisible()
 	merged, err := mergeProposalCreateContractJSON(rawBody, visible)
 	if err != nil {
 		writeHTTPProcessError(w, err)
 		return
 	}
 	if len(merged.ownerRaw) != common.AddressLength || merged.ownerRaw[0] != common.AddressPrefixMainnet {
-		writeHTTPProcessError(w, errors.New("Invalid ownerAddress"))
+		writeHTTPProcessError(w, newJavaHTTPException("org.tron.core.exception.ContractValidateException", "Invalid address", true))
 		return
 	}
 	owner := common.BytesToAddress(merged.ownerRaw)

@@ -9920,13 +9920,28 @@ func (b *TronBackend) GetCodeAt(addr tcommon.Address, blockNum uint64) ([]byte, 
 	return b.GetCodeAtContext(context.Background(), addr, blockNum)
 }
 
+// readHistoricalCodeAt resolves addr's runtime bytecode at blockNum via the
+// archive reader while treating canonical empty-runtime code hash absence
+// (Keccak256(nil), which StateDB.Commit intentionally skips persisting) as empty
+// bytecode instead of missing state code, preserving all other errors.
+func readHistoricalCodeAt(session *archiveStateSession, addr tcommon.Address, blockNum uint64) ([]byte, error) {
+	code, err := session.reader.CodeAt(addr, blockNum)
+	if err != nil {
+		if err.Error() == fmt.Sprintf("state code %x at block %d is missing", backendEmptyCodeHash, blockNum) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return code, nil
+}
+
 func (b *TronBackend) GetCodeAtContext(ctx context.Context, addr tcommon.Address, blockNum uint64) ([]byte, error) {
 	session, err := b.archiveStateAt(blockNum, ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer session.Close()
-	return session.reader.CodeAt(addr, blockNum)
+	return readHistoricalCodeAt(session, addr, blockNum)
 }
 
 // GetStorageAtBlock returns the value of (addr, slot) as of the end of
@@ -10267,7 +10282,7 @@ func (b *TronBackend) EstimateGasAtContext(ctx context.Context, from, to *tcommo
 			}
 			isContract = sc != nil || len(code) > 0
 		} else {
-			code, codeErr := session.reader.CodeAt(*to, blockNum)
+			code, codeErr := readHistoricalCodeAt(session, *to, blockNum)
 			if codeErr != nil {
 				return 0, fmt.Errorf("read code at block %d: %w", blockNum, codeErr)
 			}
@@ -10288,7 +10303,18 @@ func (b *TronBackend) EstimateGasAtContext(ctx context.Context, from, to *tcommo
 						acc := headState.GetAccount(addr)
 						return acc, headState.Error()
 					}
-					return session.reader.AccountAt(addr, blockNum)
+					acc, accErr := session.reader.AccountAt(addr, blockNum)
+					if accErr != nil && accErr.Error() == fmt.Sprintf("state code %x at block %d is missing", backendEmptyCodeHash, blockNum) {
+						bal, balErr := session.reader.BalanceAt(addr, blockNum)
+						if balErr != nil {
+							return nil, balErr
+						}
+						return types.NewAccountFromPB(&corepb.Account{
+							Address: append([]byte(nil), addr[:]...),
+							Balance: bal,
+						}), nil
+					}
+					return acc, accErr
 				},
 				func() (int64, error) {
 					if blockNum == session.headNum {
