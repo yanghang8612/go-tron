@@ -642,6 +642,9 @@ func Compare(gtron ethdb.KeyValueStore, java *JavaStores, opts Options) (*Report
 	if err != nil {
 		return nil, fmt.Errorf("load gtron dynamic properties: %w", err)
 	}
+	if err := statedb.Error(); err != nil {
+		return nil, fmt.Errorf("load gtron dynamic properties state: %w", err)
+	}
 	statedb.SetDynamicProperties(dp)
 
 	if err := c.runStore("block", func() error { return c.compareBlock(gtron, java) }); err != nil {
@@ -1173,11 +1176,39 @@ func (c *comparer) compareBlock(gtron ethdb.KeyValueStore, java *JavaStores) err
 	return nil
 }
 
+type strictForkStatsStore struct {
+	sdb *state.StateDB
+	err error
+}
+
+func (s *strictForkStatsStore) ReadForkStats(version int32) []byte {
+	data, ok, err := s.sdb.GetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemForkVote, rawdb.ForkStatsStateKey(version))
+	if err != nil {
+		if s.err == nil {
+			s.err = fmt.Errorf("read gtron fork stats %d: %w", version, err)
+		}
+		return nil
+	}
+	if err := s.sdb.Error(); err != nil {
+		if s.err == nil {
+			s.err = fmt.Errorf("compare gtron properties state: %w", err)
+		}
+		return nil
+	}
+	if !ok {
+		return nil
+	}
+	return data
+}
+
+func (s *strictForkStatsStore) WriteForkStats(int32, []byte) {}
+
 func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.StateDB, dp *state.DynamicProperties, java ethdb.KeyValueStore) error {
 	r := StoreResult{Name: "properties", Scope: "state", Present: true}
 	defer c.trackStore(&r)()
 	javaKeys := make(map[string][]byte)
-	forkController := forks.NewForkControllerFromState(sdb, c.isNile)
+	forkStore := &strictForkStatsStore{sdb: sdb}
+	forkController := forks.NewForkControllerFromStore(forkStore, c.isNile)
 	if c.hasEnergyLimitFork {
 		forkController.SetEnergyLimitForkBlockNum(c.energyLimitForkBlock)
 	}
@@ -1200,7 +1231,10 @@ func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.State
 				c.addDiff("properties", printableKey(it.Key()), "invalid_java", "invalid fork version property name")
 				continue
 			}
-			want = sdb.ReadForkStats(int32(version))
+			want = forkStore.ReadForkStats(int32(version))
+			if forkStore.err != nil {
+				return forkStore.err
+			}
 			if want == nil {
 				r.MissingGtron++
 				c.addDiff("properties", printableKey(it.Key()), "missing_gtron", "rooted fork-version bitmap not found")
@@ -1214,6 +1248,9 @@ func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.State
 				continue
 			}
 			passed := forkController.PassAtBlock(int32(version), int64(c.opts.Height), dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
+			if forkStore.err != nil {
+				return forkStore.err
+			}
 			want = []byte(strconv.FormatBool(passed))
 		default:
 			if v, ok := dp.Get(name); ok {
@@ -1277,6 +1314,9 @@ func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.State
 			r.MissingJava++
 			c.addDiff("properties", name, "missing_java", "persisted gtron property has no normalized java key")
 		}
+	}
+	if err := sdb.Error(); err != nil {
+		return fmt.Errorf("compare gtron properties state: %w", err)
 	}
 	return nil
 }

@@ -777,6 +777,97 @@ func TestStoreCheckpointInvalidationAndReuse(t *testing.T) {
 		}
 	})
 
+	// Compare must surface sticky statedb.Error() after LoadDynamicPropertiesStrict
+	// (e.g., failing to read the system-account envelope while Java matches the default
+	// energy_fee=100 vs Gtron's persisted 101) AND inside compareProperties.
+	t.Run("compareProperties-propagates-sticky-statedb-error", func(t *testing.T) {
+		altGtron, altJava, blk := seedCheckpointCompareFixture(t, 10, 1_700_000_000_000)
+		var heightBytes [8]byte
+		binary.BigEndian.PutUint64(heightBytes[:], 10)
+		rawdb.WriteDynamicProperty(altGtron, "latest_block_header_number", heightBytes[:])
+		rawdb.WriteDynamicProperty(altGtron, "latest_block_header_hash", blk.Hash().Bytes())
+
+		// Persist non-default rooted energy_fee=101 and fork_version_6 in Gtron
+		// while Java has default energy_fee=100.
+		sdb, err := state.New(tcommon.Hash{}, state.NewDatabase(rawdb.WrapKeyValueStore(altGtron)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dp := state.LoadDynamicProperties(altGtron, sdb)
+		dp.Set("energy_fee", 101)
+		if err := dp.FlushRooted(sdb); err != nil {
+			t.Fatal(err)
+		}
+		sdb.WriteForkStats(6, []byte{0x01})
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		var defaultEnergyFee [8]byte
+		binary.BigEndian.PutUint64(defaultEnergyFee[:], 100)
+		if err := altJava.Properties.Put([]byte("ENERGY_FEE"), defaultEnergyFee[:]); err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 1: Fail reading the system-account envelope during LoadDynamicPropertiesStrict.
+		errGtron := &failingStateReadKVStore{
+			KeyValueStore: altGtron,
+			failSysAcct:   true,
+			err:           io.ErrUnexpectedEOF,
+		}
+		opts := baseOpts
+		opts.OnlyStore = "properties"
+		opts.CheckpointDir = ""
+		_, err = Compare(errGtron, altJava, opts)
+		if err == nil || !strings.Contains(err.Error(), "load gtron dynamic properties state") || !strings.Contains(err.Error(), io.ErrUnexpectedEOF.Error()) {
+			t.Fatalf("Compare(properties) with system-account envelope read error = %v, want load gtron dynamic properties state + unexpected EOF", err)
+		}
+
+		// Case 2: Let LoadDynamicPropertiesStrict succeed, then fail on SystemForkVote KV
+		// read inside compareProperties for fork_version_6.
+		if err := altJava.Properties.Put([]byte("fork_version_6"), []byte{0x01}); err != nil {
+			t.Fatal(err)
+		}
+		forkErrGtron := &failingStateReadKVStore{
+			KeyValueStore: altGtron,
+			failForkStats: true,
+			err:           io.ErrUnexpectedEOF,
+		}
+		_, err = Compare(forkErrGtron, altJava, opts)
+		if err == nil || !strings.Contains(err.Error(), "read gtron fork stats 6") || !strings.Contains(err.Error(), io.ErrUnexpectedEOF.Error()) {
+			t.Fatalf("Compare(properties) with fork-stats KV read error = %v, want read gtron fork stats 6 + unexpected EOF", err)
+		}
+
+		// Case 2b: Same SystemForkVote read error triggered through fork_controller6.
+		if err := altJava.Properties.Delete([]byte("fork_version_6")); err != nil {
+			t.Fatal(err)
+		}
+		if err := altJava.Properties.Put([]byte("fork_controller6"), []byte("true")); err != nil {
+			t.Fatal(err)
+		}
+		_, err = Compare(forkErrGtron, altJava, opts)
+		if err == nil || !strings.Contains(err.Error(), "read gtron fork stats 6") || !strings.Contains(err.Error(), io.ErrUnexpectedEOF.Error()) {
+			t.Fatalf("Compare(properties) with fork_controller KV read error = %v, want read gtron fork stats 6 + unexpected EOF", err)
+		}
+
+		// Case 3: Direct compareProperties call with a fresh StateDB whose system-account
+		// envelope read fails during IterateAccountKV (setting sticky sdb.Error()).
+		if err := altJava.Properties.Delete([]byte("fork_controller6")); err != nil {
+			t.Fatal(err)
+		}
+		freshSDB, err := state.New(tcommon.Hash{}, state.NewDatabase(rawdb.WrapKeyValueStore(errGtron)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmp := &comparer{
+			opts:   opts,
+			report: &Report{},
+		}
+		err = cmp.compareProperties(altGtron, freshSDB, dp, altJava.Properties)
+		if err == nil || !strings.Contains(err.Error(), "compare gtron properties state") || !strings.Contains(err.Error(), io.ErrUnexpectedEOF.Error()) {
+			t.Fatalf("compareProperties with sticky sdb.Error() = %v, want compare gtron properties state + unexpected EOF", err)
+		}
+	})
+
 	// Version-2 checkpoint file must be rejected/recomputed under schema v3.
 	t.Run("v2-schema-checkpoint-rejected", func(t *testing.T) {
 		localCP := filepath.Join(t.TempDir(), "v2-cp")
@@ -1164,3 +1255,39 @@ func (f failingIterator) Error() error  { return f.err }
 func (f failingIterator) Key() []byte   { return nil }
 func (f failingIterator) Value() []byte { return nil }
 func (f failingIterator) Release()      {}
+
+type failingStateReadKVStore struct {
+	ethdb.KeyValueStore
+	failSysAcct   bool
+	failForkStats bool
+	err           error
+}
+
+func (f *failingStateReadKVStore) shouldFail(key []byte) bool {
+	if f.failSysAcct {
+		if id, ok := rawdb.ParseStateAccountLatestKey(key); ok && id == tcommon.SystemAccountAddress.AccountID() {
+			return true
+		}
+	}
+	if f.failForkStats {
+		if id, _, dom, _, ok := rawdb.ParseStateKVLatestKeyNoCopy(key); ok &&
+			id == tcommon.SystemAccountAddress.AccountID() && dom == kvdomains.SystemForkVote {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *failingStateReadKVStore) Has(key []byte) (bool, error) {
+	if f.shouldFail(key) {
+		return false, f.err
+	}
+	return f.KeyValueStore.Has(key)
+}
+
+func (f *failingStateReadKVStore) Get(key []byte) ([]byte, error) {
+	if f.shouldFail(key) {
+		return nil, f.err
+	}
+	return f.KeyValueStore.Get(key)
+}
