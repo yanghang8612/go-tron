@@ -256,12 +256,14 @@ func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
 	}
 	var acceptedMu sync.Mutex
 	var acceptedConns []net.Conn
+	var acceptWG sync.WaitGroup
 	nodes := make([]*tarpitNode, 0, tarpitCount)
 	defer func() {
 		for _, n := range nodes {
 			_ = n.tcpLn.Close()
 			_ = n.udpConn.Close()
 		}
+		acceptWG.Wait()
 		acceptedMu.Lock()
 		for _, c := range acceptedConns {
 			_ = c.Close()
@@ -292,7 +294,9 @@ func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
 		}
 		nodes = append(nodes, tn)
 		// Accept TCP connections and intentionally hold them open (tarpitting the 10s handshake).
+		acceptWG.Add(1)
 		go func(ln net.Listener) {
+			defer acceptWG.Done()
 			for {
 				c, err := ln.Accept()
 				if err != nil {
@@ -310,6 +314,7 @@ func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer discSvc.Stop()
 
 	var discoveredCount atomic.Int32
 	srv := NewServer(ServerConfig{
@@ -331,15 +336,27 @@ func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
 	defer func() { _ = srv.Stop() }()
 
 	svcUDP := discSvc.LocalAddr().(*net.UDPAddr)
+	encodePong := func(n *tarpitNode) ([]byte, error) {
+		return discover.EncodeMessage(discover.MsgPong, &corepb.PongMessage{
+			From: &corepb.Endpoint{
+				NodeId:  n.nodeID,
+				Address: []byte("127.0.0.1"),
+				Port:    int32(n.udpConn.LocalAddr().(*net.UDPAddr).Port),
+			},
+			Echo:      11111,
+			Timestamp: time.Now().UnixMilli(),
+		})
+	}
+
 	// Start UDP responders for all 72 tarpit nodes so each replies MsgPong upon MsgPing.
-	// Deliver bootstrap targets in two controlled waves of 36 (< maxPacketWorkers=64)
-	// with missing-target retry so bursty scheduling or loopback UDP drops cannot fail
-	// the test while still saturating all 32 dial workers + 40 queued targets.
+	// Deliberately suppress the very first MsgPong for nodes[0] so the direct
+	// MsgPong retransmission path is exercised and verified on every run.
 	stopResponders := make(chan struct{})
 	var responderWG sync.WaitGroup
-	for _, tn := range nodes {
+	var droppedFirstPong atomic.Bool
+	for i, tn := range nodes {
 		responderWG.Add(1)
-		go func(n *tarpitNode) {
+		go func(idx int, n *tarpitNode) {
 			defer responderWG.Done()
 			buf := make([]byte, 4096)
 			for {
@@ -361,20 +378,14 @@ func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
 				if err != nil || msgType != discover.MsgPing {
 					continue
 				}
-				pongPkt, err := discover.EncodeMessage(discover.MsgPong, &corepb.PongMessage{
-					From: &corepb.Endpoint{
-						NodeId:  n.nodeID,
-						Address: []byte("127.0.0.1"),
-						Port:    int32(n.udpConn.LocalAddr().(*net.UDPAddr).Port),
-					},
-					Echo:      11111,
-					Timestamp: time.Now().UnixMilli(),
-				})
-				if err == nil {
+				if idx == 0 && droppedFirstPong.CompareAndSwap(false, true) {
+					continue
+				}
+				if pongPkt, err := encodePong(n); err == nil {
 					_, _ = n.udpConn.WriteToUDP(pongPkt, from)
 				}
 			}
-		}(tn)
+		}(i, tn)
 	}
 	defer func() {
 		close(stopResponders)
@@ -390,30 +401,40 @@ func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
 			waveAddrs[i] = n.addr
 		}
 		discSvc.AddBootstrap(waveAddrs)
-		waveDeadline := time.Now().Add(2 * time.Second)
+		waveDeadline := time.Now().Add(3 * time.Second)
 		lastRetry := time.Now()
 		for time.Now().Before(waveDeadline) {
-			var missing []string
+			var missing []*tarpitNode
 			srv.dialMu.Lock()
 			for _, n := range subset {
 				if _, ok := srv.dialPending[canonicalPeerAddr(n.addr)]; !ok {
-					missing = append(missing, n.addr)
+					missing = append(missing, n)
 				}
 			}
 			srv.dialMu.Unlock()
 			if len(missing) == 0 {
 				return
 			}
-			if time.Since(lastRetry) >= 150*time.Millisecond {
-				discSvc.AddBootstrap(missing)
+			// Retransmit MsgPong directly from each missing responder to svcUDP
+			// (AddBootstrap deduplicates seedSet, while pendingPings[key] stays armed).
+			if time.Since(lastRetry) >= 50*time.Millisecond {
+				for _, n := range missing {
+					if pongPkt, err := encodePong(n); err == nil {
+						_, _ = n.udpConn.WriteToUDP(pongPkt, svcUDP)
+					}
+				}
 				lastRetry = time.Now()
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
+		t.Fatalf("wave delivery timed out before all %d targets entered srv.dialPending", len(subset))
 	}
 
 	const waveSize = tarpitCount / 2 // 36 < maxPacketWorkers (64)
 	deliverWave(nodes[:waveSize])
+	if !droppedFirstPong.Load() {
+		t.Fatal("expected first MsgPong suppression on nodes[0] to exercise retransmit recovery")
+	}
 	deliverWave(nodes[waveSize:])
 
 	// Wait until all 72 MsgPong callbacks have submitted AddDiscoveredPeer,
@@ -539,12 +560,14 @@ func TestServerStopCancelsSeedCachedAndMaintainDials(t *testing.T) {
 	names := []string{"seed", "active", "cached", "maintain-bootstrap"}
 	var allMu sync.Mutex
 	var allConns []net.Conn
+	var acceptWG sync.WaitGroup
 	defer func() {
 		for _, src := range sources {
 			if src != nil && src.ln != nil {
 				_ = src.ln.Close()
 			}
 		}
+		acceptWG.Wait()
 		allMu.Lock()
 		for _, c := range allConns {
 			_ = c.Close()
@@ -563,7 +586,9 @@ func TestServerStopCancelsSeedCachedAndMaintainDials(t *testing.T) {
 			accepted: make(chan net.Conn, 8),
 		}
 		sources[i] = src
+		acceptWG.Add(1)
 		go func(s *tarpitSource) {
+			defer acceptWG.Done()
 			for {
 				c, err := s.ln.Accept()
 				if err != nil {
