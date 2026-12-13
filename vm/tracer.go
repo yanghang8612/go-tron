@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"github.com/holiman/uint256"
 	tcommon "github.com/tronprotocol/go-tron/common"
 )
 
@@ -214,6 +215,43 @@ func (in *Interpreter) traceState(tracer Tracer, pc uint64, op OpCode, gas, cost
 	if err != nil {
 		tracer.CaptureFault(pc, op, gas, cost, scope, depth, err)
 	}
+}
+
+// tracePreExecuteFault dispatches pre-execute fault hooks (invalid opcode,
+// stack underflow/overflow, write protection, static out-of-energy).
+//
+// CaptureFault always fires whenever tracer != nil regardless of
+// NeedsStepTrace/NeedsOpStep, while CaptureState honors the step capability
+// filter. For non-capability tracers (capTracer == nil), stack is cloned so
+// retained *Stack pointers survive defer releaseExecutionStack(stack) after
+// Run returns; capability tracers reuse the frame-local scratchScope.
+func (in *Interpreter) tracePreExecuteFault(
+	tracer Tracer,
+	capTracer StepTraceCapability,
+	needsStep bool,
+	scratchScope *ScopeContext,
+	pc uint64,
+	op OpCode,
+	gas, cost uint64,
+	mem *Memory,
+	stack *Stack,
+	contract *Contract,
+	err error,
+) {
+	if tracer == nil {
+		return
+	}
+	if capTracer != nil {
+		*scratchScope = ScopeContext{Memory: mem, Stack: stack, Contract: contract, tvm: in.tvm}
+		depth := in.traceDepth()
+		if needsStep && capTracer.NeedsOpStep(op) {
+			tracer.CaptureState(pc, op, gas, cost, scratchScope, in.returnData, depth, err)
+		}
+		tracer.CaptureFault(pc, op, gas, cost, scratchScope, depth, err)
+		return
+	}
+	preStack := &Stack{data: append([]uint256.Int(nil), stack.data...)}
+	in.traceState(tracer, pc, op, gas, cost, mem, preStack, contract, err)
 }
 
 // captureFrameStart dispatches the outer-frame CaptureStart vs the nested-frame

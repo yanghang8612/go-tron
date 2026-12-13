@@ -68,38 +68,27 @@ func (a *TransferActuator) Validate(ctx *Context) error {
 		return errors.New("recipient balance overflows int64")
 	}
 	ctx.transferPlan = transferPlan{
-		valid:           true,
-		state:           ctx.State,
-		tx:              ctx.Tx,
-		journalMark:     ctx.State.JournalMark(),
-		ownerAddr:       ownerAddr,
-		toAddr:          toAddr,
-		amount:          tc.Amount,
-		fee:             fee,
-		recipientExists: toExists,
+		valid:     true,
+		tx:        ctx.Tx,
+		ownerAddr: ownerAddr,
+		toAddr:    toAddr,
+		amount:    tc.Amount,
 	}
 	return nil
 }
 
 func (a *TransferActuator) Execute(ctx *Context) (*Result, error) {
 	var (
-		ownerAddr       common.Address
-		toAddr          common.Address
-		amount          int64
-		fee             int64
-		recipientExists bool
+		ownerAddr common.Address
+		toAddr    common.Address
+		amount    int64
 	)
 	plan := ctx.transferPlan
 	ctx.transferPlan = transferPlan{}
-	if plan.valid &&
-		plan.state == ctx.State &&
-		plan.tx == ctx.Tx &&
-		plan.journalMark == ctx.State.JournalMark() {
+	if plan.valid && plan.tx != nil && plan.tx == ctx.Tx {
 		ownerAddr = plan.ownerAddr
 		toAddr = plan.toAddr
 		amount = plan.amount
-		fee = plan.fee
-		recipientExists = plan.recipientExists
 	} else {
 		tc, err := a.getContract(ctx)
 		if err != nil {
@@ -114,19 +103,24 @@ func (a *TransferActuator) Execute(ctx *Context) (*Result, error) {
 			return nil, err
 		}
 		amount = tc.Amount
-		recipientExists = ctx.State.AccountExists(toAddr)
-		if !recipientExists {
-			fee = ctx.DynProps.CreateNewAccountFeeInSystemContract()
-		}
-		if fee > math.MaxInt64-amount {
-			return nil, errors.New("transfer amount plus fee overflows int64")
-		}
-		if ctx.State.GetBalance(ownerAddr) < amount+fee {
-			return nil, errors.New("insufficient balance")
-		}
-		if recipientExists && ctx.State.GetBalance(toAddr) > math.MaxInt64-amount {
-			return nil, errors.New("recipient balance overflows int64")
-		}
+	}
+	// Always validate live mutable preconditions before mutating state:
+	// JournalMark does not advance on coalesced balance updates or DynProps
+	// mutations, so recipient existence, create-account fee, and overflow
+	// bounds must never be trusted from a Validate-time snapshot.
+	recipientExists := ctx.State.AccountExists(toAddr)
+	fee := int64(0)
+	if !recipientExists {
+		fee = ctx.DynProps.CreateNewAccountFeeInSystemContract()
+	}
+	if fee > math.MaxInt64-amount {
+		return nil, errors.New("transfer amount plus fee overflows int64")
+	}
+	if ctx.State.GetBalance(ownerAddr) < amount+fee {
+		return nil, errors.New("insufficient balance")
+	}
+	if recipientExists && ctx.State.GetBalance(toAddr) > math.MaxInt64-amount {
+		return nil, errors.New("recipient balance overflows int64")
 	}
 	if !recipientExists {
 		ctx.State.CreateAccountWithTime(toAddr, corepb.AccountType_Normal, ctx.DynProps.LatestBlockHeaderTimestamp())

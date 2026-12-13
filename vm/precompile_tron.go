@@ -56,90 +56,73 @@ func recoverTronAddr(sig, hash []byte) (tcommon.Address, bool) {
 	return addr, true
 }
 
-// ── ABI decoding helpers ──────────────────────────────────────────────────────
+// ── Logical byte-slice helpers (O(input) copyOfRange parity) ──────────────────
 
-// parseByteOffset reads a uint64 ABI byte offset word and returns -1 if it
-// exceeds len(data), preventing signed-int truncation/overflow on untrusted input.
-func parseByteOffset(data []byte, wordPos int) int {
-	raw := parseUint64FromWord(data, wordPos)
-	if raw > uint64(len(data)) {
-		return -1
-	}
-	return int(raw)
+// logicalBytes models java's Arrays.copyOfRange(data, start, start+logicalLen)
+// without allocating logicalLen bytes. prefix holds the in-bounds subslice
+// data[start : min(len(data), start+logicalLen)], and all bytes in
+// [len(prefix), logicalLen) are logically 0x00.
+type logicalBytes struct {
+	prefix     []byte
+	logicalLen int
 }
 
-// parseBytesArray decodes a `bytes[]` ABI-encoded at byteOffset within data.
-// The encoding follows standard Solidity ABI: length word, then per-element
-// relative offsets, then element (length, data) pairs.
-func parseBytesArray(data []byte, byteOffset, maxCount int) [][]byte {
-	if maxCount <= 0 || byteOffset < 0 || byteOffset > len(data)-32 {
-		return nil
+// copyOfRangeLogical mirrors Arrays.copyOfRange(data, start, start+size) in
+// O(1) memory: returns ok=false when size < 0 or start < 0 or start > len(data)
+// (java AIOOBE / IllegalArgumentException), and otherwise returns a logicalBytes
+// referencing only the overlapping subslice of data with virtual zero padding up
+// to size.
+func copyOfRangeLogical(data []byte, start, size int) (logicalBytes, bool) {
+	if size < 0 || start < 0 || start > len(data) {
+		return logicalBytes{}, false
 	}
-	countRaw := parseUint64FromWord(data, byteOffset)
-	if countRaw == 0 || countRaw > uint64(maxCount) {
-		return nil
+	avail := len(data) - start
+	n := size
+	if n > avail {
+		n = avail
 	}
-	count := int(countRaw)
-	result := make([][]byte, count)
-	basePos := byteOffset + 32
-	rem := len(data) - basePos
-	maxElemLen := uint64(len(data)) + 65
-	for i := 0; i < count; i++ {
-		if i >= rem/32 {
-			result[i] = nil
-			continue
-		}
-		offsetPos := basePos + 32*i
-		// relative offset (in bytes) to element i, from position byteOffset+32
-		relOffRaw := parseUint64FromWord(data, offsetPos)
-		if relOffRaw > uint64(rem) {
-			result[i] = nil
-			continue
-		}
-		// absolute position of element's length word
-		lenPos := basePos + int(relOffRaw)
-		if lenPos < 0 || lenPos > len(data)-32 {
-			result[i] = nil
-			continue
-		}
-		elemLenRaw := parseUint64FromWord(data, lenPos)
-		if elemLenRaw > maxElemLen {
-			result[i] = nil
-			continue
-		}
-		elemLen := int(elemLenRaw)
-		dataPos := lenPos + 32
-		elem := make([]byte, elemLen)
-		if dataPos >= 0 && dataPos < len(data) {
-			copy(elem, data[dataPos:])
-		}
-		result[i] = elem
+	var prefix []byte
+	if n > 0 {
+		prefix = data[start : start+n]
 	}
-	return result
+	return logicalBytes{prefix: prefix, logicalLen: size}, true
 }
 
-// parseAddressArray decodes an `address[]` ABI-encoded at byteOffset within data.
-// Each address is a 32-byte word with the last 20 bytes containing the address body.
-func parseAddressArray(data []byte, byteOffset, maxCount int) []tcommon.Address {
-	if maxCount <= 0 || byteOffset < 0 || byteOffset > len(data)-32 {
-		return nil
+// recoverTronAddrLogical recovers a TRON address from a logical signature slice,
+// preserving java's sign.length >= 65 check and zero-padding of trailing bytes
+// into a stack [65]byte without allocating logicalLen bytes.
+func recoverTronAddrLogical(sig logicalBytes, hash []byte) (tcommon.Address, bool) {
+	if sig.logicalLen < 65 || len(hash) != 32 {
+		return tcommon.Address{}, false
 	}
-	countRaw := parseUint64FromWord(data, byteOffset)
-	if countRaw == 0 || countRaw > uint64(maxCount) {
-		return nil
+	var sig65 [65]byte
+	copy(sig65[:], sig.prefix)
+	return recoverTronAddr(sig65[:], hash)
+}
+
+func trimRightZeros(b []byte) []byte {
+	end := len(b)
+	for end > 0 && b[end-1] == 0 {
+		end--
 	}
-	count := int(countRaw)
-	basePos := byteOffset + 32
-	rem := len(data) - basePos
-	if count > rem/32 {
-		return nil
+	return b[:end]
+}
+
+// sigDedupKey preserves exact byte-for-byte equality of (recoveredAddr || sig)
+// for ValidateMultiSign's executedSignList deduplication in O(len(prefix))
+// memory even when logicalLen is large (up to Integer.MAX_VALUE).
+type sigDedupKey struct {
+	addr       tcommon.Address
+	logicalLen int
+	trimmed    string
+}
+
+func makeSigDedupKey(addr tcommon.Address, sig logicalBytes) sigDedupKey {
+	return sigDedupKey{
+		addr:       addr,
+		logicalLen: sig.logicalLen,
+		trimmed:    string(trimRightZeros(sig.prefix)),
 	}
-	result := make([]tcommon.Address, count)
-	for i := 0; i < count; i++ {
-		word := parseWord32(data, basePos+32*i)
-		result[i] = tronAddrFromWord(word)
-	}
-	return result
 }
 
 func validAbiEncoding(data []byte, headerWords, itemWords int) bool {
@@ -150,13 +133,13 @@ func validAbiEncoding(data []byte, headerWords, itemWords int) bool {
 	return tail > 0 && tail%(itemWords*tronPrecompileWordSize) == 0
 }
 
-// ── Word-index array decoders (allow_tvm_selfdestruct_restriction, #94) ───────
+// ── Word-index array decoders ─────────────────────────────────────────────────
 //
-// Under the restriction fork java reads array sizes and element offsets by WORD
-// INDEX, not by exact byte offset: words[byteOffset/WORD_SIZE]. These mirror
-// PrecompiledContracts.extractSigArray / extractBytesArray / extractBytes32Array
-// (java-tron c3263dc9, PrecompiledContracts.java:390-426) bit-for-bit, including
-// the DataWord.intValueSafe saturation and the AIOOBE homing.
+// java reads array sizes and element offsets by WORD INDEX, not by exact byte
+// offset: words[byteOffset/WORD_SIZE]. These mirror PrecompiledContracts'
+// extractSigArray / extractBytesArray / extractBytes32Array
+// (PrecompiledContracts.java:394-434) bit-for-bit, including
+// DataWord.intValueSafe saturation and AIOOBE propagation.
 //
 // `oob` reports an out-of-bounds word access (java AIOOBE). The caller maps it:
 //   0x0a ValidateMultiSign — reads happen OUTSIDE the inner try, so AIOOBE
@@ -168,6 +151,9 @@ func validAbiEncoding(data []byte, headerWords, itemWords int) bool {
 
 // extractSigArrayWordIndex ports extractSigArray: fixed 65-byte elements.
 func extractSigArrayWordIndex(words []byte, offset int) (sigs [][]byte, oob bool) {
+	if offset < 0 {
+		return nil, true
+	}
 	if offset > wordCount(words)-1 {
 		return nil, false // java guard → empty array (not oob)
 	}
@@ -189,14 +175,47 @@ func extractSigArrayWordIndex(words []byte, offset int) (sigs [][]byte, oob bool
 	return result, false
 }
 
+// extractSigArrayLogicalWordIndex ports extractSigArray returning bounded
+// 65-byte logical slices (zero per-element heap allocation).
+func extractSigArrayLogicalWordIndex(words []byte, offset int) (sigs []logicalBytes, oob bool) {
+	if offset < 0 {
+		return nil, true
+	}
+	if offset > wordCount(words)-1 {
+		return nil, false // java guard → empty array (not oob)
+	}
+	length, _ := wordIntValueSafe(words, offset)
+	result := make([]logicalBytes, 0, clampArrayLen(length))
+	for i := 0; i < length; i++ {
+		elemWord, ok := wordIntValueSafe(words, offset+i+1)
+		if !ok {
+			return nil, true // words[offset+i+1] AIOOBE
+		}
+		bytesOffset := elemWord / tronPrecompileWordSize
+		start := (bytesOffset + offset + 2) * tronPrecompileWordSize
+		sig, ok := copyOfRangeLogical(words, start, 65)
+		if !ok {
+			return nil, true
+		}
+		result = append(result, sig)
+	}
+	return result, false
+}
+
 // extractBytesArrayWordIndex ports extractBytesArray: variable-length elements
-// (length word at words[offset+bytesOffset+1], then bytesLen bytes).
-func extractBytesArrayWordIndex(words []byte, offset int) (out [][]byte, oob bool) {
+// (length word at words[offset+bytesOffset+1], then bytesLen bytes) represented
+// as bounded logicalBytes slices so large bytesLen values (up to
+// Integer.MAX_VALUE) preserve java's zero-padded copyOfRange semantics in
+// O(len(words)) memory.
+func extractBytesArrayWordIndex(words []byte, offset int) (out []logicalBytes, oob bool) {
+	if offset < 0 {
+		return nil, true
+	}
 	if offset > wordCount(words)-1 {
 		return nil, false
 	}
 	length, _ := wordIntValueSafe(words, offset)
-	result := make([][]byte, 0, clampArrayLen(length))
+	result := make([]logicalBytes, 0, clampArrayLen(length))
 	for i := 0; i < length; i++ {
 		elemWord, ok := wordIntValueSafe(words, offset+i+1)
 		if !ok {
@@ -208,7 +227,7 @@ func extractBytesArrayWordIndex(words []byte, offset int) (out [][]byte, oob boo
 			return nil, true
 		}
 		start := (bytesOffset + offset + 2) * tronPrecompileWordSize
-		elem, ok := copyOfRangePadded(words, start, lenWord)
+		elem, ok := copyOfRangeLogical(words, start, lenWord)
 		if !ok {
 			return nil, true
 		}
@@ -324,19 +343,21 @@ func (c *batchValidateSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 	// word[0]: hash
 	hash := parseWord32(input, 0)
 
-	var sigs, addrs [][]byte
+	// java reads offsets via DataWord.intValueSafe() / WORD_SIZE on both
+	// pre-#94 and post-#94 paths. Any out-of-bounds word access throws AIOOBE,
+	// which BatchValidateSign.execute catches in try/catch(Throwable) and maps
+	// to Pair.of(true, new byte[32]).
+	sigsOffsetWord, _ := wordIntValueSafe(input, 1)  // word[1] in bounds (len >= 96)
+	addrsOffsetWord, _ := wordIntValueSafe(input, 2) // word[2] in bounds (len >= 96)
+	sigSizeIdx := sigsOffsetWord / tronPrecompileWordSize
+	addrSizeIdx := addrsOffsetWord / tronPrecompileWordSize
+
+	var (
+		sigs  []logicalBytes
+		addrs [][]byte
+		oob   bool
+	)
 	if tvm != nil && tvm.cfg.SelfdestructRestrict {
-		// java reads the size by WORD INDEX (words[words[1|2].intValueSafe()/32]).
-		// The offset words go through DataWord.intValueSafe (saturating to
-		// Integer.MAX_VALUE on high bytes / >= 2^31) BEFORE the /WORD_SIZE, so a
-		// crafted high-byte offset yields a huge out-of-bounds word index, not a
-		// small low-8 read. Any out-of-bounds word access throws AIOOBE, but
-		// BatchValidateSign.execute wraps doExecute in try/catch(Throwable) →
-		// (true, 32-zero).
-		sigsOffsetWord, _ := wordIntValueSafe(input, 1)  // word[1] in bounds (len >= 96)
-		addrsOffsetWord, _ := wordIntValueSafe(input, 2) // word[2] in bounds (len >= 96)
-		sigSizeIdx := sigsOffsetWord / tronPrecompileWordSize
-		addrSizeIdx := addrsOffsetWord / tronPrecompileWordSize
 		sigArraySize, ok1 := wordIntValueSafe(input, sigSizeIdx)
 		addrArraySize, ok2 := wordIntValueSafe(input, addrSizeIdx)
 		if !ok1 || !ok2 {
@@ -345,21 +366,16 @@ func (c *batchValidateSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 		if sigArraySize > maxBatchSignSize || addrArraySize > maxBatchSignSize {
 			return make([]byte, 32), true, nil // DATA_FALSE
 		}
-		var oob bool
-		sigs, oob = extractSigArrayWordIndex(input, sigSizeIdx)
-		if oob {
-			return make([]byte, 32), true, nil
-		}
-		addrs, oob = extractBytes32ArrayWordIndex(input, addrSizeIdx)
-		if oob {
-			return make([]byte, 32), true, nil
-		}
+		sigs, oob = extractSigArrayLogicalWordIndex(input, sigSizeIdx)
 	} else {
-		// word[1]: byte offset to sigs array; word[2]: byte offset to addrs array
-		sigsOffset := parseByteOffset(input, 32)
-		addrsOffset := parseByteOffset(input, 64)
-		sigs = parseBytesArray(input, sigsOffset, maxBatchSignSize)
-		addrs = addrWordsToBytes(parseAddressArray(input, addrsOffset, maxBatchSignSize))
+		sigs, oob = extractBytesArrayWordIndex(input, sigSizeIdx)
+	}
+	if oob {
+		return make([]byte, 32), true, nil
+	}
+	addrs, oob = extractBytes32ArrayWordIndex(input, addrSizeIdx)
+	if oob {
+		return make([]byte, 32), true, nil
 	}
 
 	if len(sigs) == 0 || len(sigs) > maxBatchSignSize || len(sigs) != len(addrs) {
@@ -375,7 +391,7 @@ func (c *batchValidateSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 		if checkDeadline && time.Now().After(tvm.cfg.Deadline) {
 			return make([]byte, 32), true, nil
 		}
-		recovered, ok := recoverTronAddr(sig, hash)
+		recovered, ok := recoverTronAddrLogical(sig, hash)
 		if !ok {
 			continue
 		}
@@ -390,20 +406,6 @@ func (c *batchValidateSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 		return make([]byte, 32), true, nil
 	}
 	return result, true, nil
-}
-
-// addrWordsToBytes maps decoded TRON addresses back to the raw 32-byte ABI words
-// the restriction path compares against, so the legacy (restriction-OFF) branch
-// can share equalAddressLast20.
-func addrWordsToBytes(addrs []tcommon.Address) [][]byte {
-	out := make([][]byte, len(addrs))
-	for i, a := range addrs {
-		w := make([]byte, 32)
-		// a is 0x41 || 20-byte body; place the 20-byte body in the word's low 20.
-		copy(w[12:], a[1:])
-		out[i] = w
-	}
-	return out
 }
 
 // equalAddressLast20 mirrors DataWord.equalAddressByteArray: compares the last
@@ -498,19 +500,21 @@ func (c *validateMultiSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 	copy(combine[25:57], msgData)
 	hash := sha256.Sum256(combine[:])
 
-	var sigs [][]byte
+	// Both pre-#94 and post-#94 read word[3] via DataWord.intValueSafe() / 32
+	// OUTSIDE ValidateMultiSign.execute's inner try, so any AIOOBE escapes the
+	// precompile → VM spendAllEnergy + contractResult.UNKNOWN(13) (ErrPrecompileUnknown).
+	// Under SelfdestructRestrict, java performs an eager size word read before
+	// extractSigArray; pre-#94 calls extractBytesArray directly (where an initial
+	// sizeIdx > wordCount-1 returns an empty slice -> DATA_FALSE, while missing
+	// in-loop offset/length words still throw AIOOBE -> ErrPrecompileUnknown).
+	sigsOffsetWord, _ := wordIntValueSafe(input, 3) // word[3] in bounds (len >= 128)
+	sizeIdx := sigsOffsetWord / tronPrecompileWordSize
+
+	var (
+		sigs []logicalBytes
+		oob  bool
+	)
 	if tvm != nil && tvm.cfg.SelfdestructRestrict {
-		// java reads the size by WORD INDEX (words[words[3].intValueSafe()/32]).
-		// The offset word itself goes through DataWord.intValueSafe, so a value
-		// with non-zero high bytes (or >= 2^31) saturates to Integer.MAX_VALUE
-		// BEFORE the /WORD_SIZE — making the word index huge (and out of bounds)
-		// rather than a small low-8-byte read. Both the size read (line 1067) and
-		// extractSigArray (line 1073) sit OUTSIDE ValidateMultiSign.execute's
-		// inner try, so an out-of-bounds word access throws AIOOBE that escapes
-		// the precompile → VM spendAllEnergy + contractResult.UNKNOWN(13).
-		// gtron mirror = ErrPrecompileUnknown.
-		sigsOffsetWord, _ := wordIntValueSafe(input, 3) // word[3] in bounds (len >= 128)
-		sizeIdx := sigsOffsetWord / tronPrecompileWordSize
 		sigArraySize, ok := wordIntValueSafe(input, sizeIdx)
 		if !ok {
 			return nil, false, ErrPrecompileUnknown // words[sizeIdx] AIOOBE
@@ -518,15 +522,12 @@ func (c *validateMultiSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 		if sigArraySize > maxMultiSignSize {
 			return falseResult, true, nil // DATA_FALSE
 		}
-		var oob bool
-		sigs, oob = extractSigArrayWordIndex(input, sizeIdx)
-		if oob {
-			return nil, false, ErrPrecompileUnknown
-		}
+		sigs, oob = extractSigArrayLogicalWordIndex(input, sizeIdx)
 	} else {
-		// word[3]: byte offset to sigs array
-		sigsOffset := parseByteOffset(input, 96)
-		sigs = parseBytesArray(input, sigsOffset, maxMultiSignSize)
+		sigs, oob = extractBytesArrayWordIndex(input, sizeIdx)
+	}
+	if oob {
+		return nil, false, ErrPrecompileUnknown
 	}
 	if len(sigs) == 0 || len(sigs) > maxMultiSignSize {
 		return falseResult, true, nil
@@ -559,16 +560,15 @@ func (c *validateMultiSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 
 	var totalWeight int64
 	seenAddr := make(map[tcommon.Address]bool)
-	seenSig := make(map[string]bool)
+	seenSig := make(map[sigDedupKey]bool)
 	for _, sig := range sigs {
-		recovered, ok := recoverTronAddr(sig, hash[:])
+		recovered, ok := recoverTronAddrLogical(sig, hash[:])
 		if !ok {
 			return falseResult, true, nil
 		}
-		merged := append(recovered.Bytes(), sig...)
-		mergedKey := string(merged)
+		dedupKey := makeSigDedupKey(recovered, sig)
 		if seenAddr[recovered] {
-			if seenSig[mergedKey] {
+			if seenSig[dedupKey] {
 				// Exact (addr, sig) duplicate — java's `continue`,
 				// independent of the fork gate.
 				continue
@@ -585,7 +585,7 @@ func (c *validateMultiSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 			return falseResult, true, nil // wrong signer
 		}
 		totalWeight += weight
-		seenSig[mergedKey] = true
+		seenSig[dedupKey] = true
 		seenAddr[recovered] = true
 	}
 

@@ -620,6 +620,72 @@ func TestExchangeTransactionValidatedPlanParityAndFallback(t *testing.T) {
 				cachedQuote, res.ExchangeReceivedAmount)
 		}
 	})
+
+	t.Run("snapshot_revert_replacement_reserves_equal_journal_mark", func(t *testing.T) {
+		c := &contractpb.ExchangeTransactionContract{
+			OwnerAddress: ownerExchAddr.Bytes(),
+			ExchangeId:   1,
+			TokenId:      []byte("_"),
+			Quant:        100_000_000,
+			Expected:     1,
+		}
+		ctx := setupExchangeCtx(t, makeExchangeTransactionTx(c))
+		ctx.DynProps.SetAllowHardenExchangeCalculation(true)
+		ctx.DynProps.SetAllowStrictMath(true)
+		ctx.State.WriteExchange(&corepb.Exchange{
+			ExchangeId:         1,
+			CreatorAddress:     ownerExchAddr.Bytes(),
+			FirstTokenId:       []byte("_"),
+			FirstTokenBalance:  1_000_000_000,
+			SecondTokenId:      []byte("1000001"),
+			SecondTokenBalance: 500_000,
+		})
+
+		// Advance journal by 1 after taking a snapshot, validate, revert to the
+		// snapshot, and perform a replacement exchange write so JournalMark()
+		// matches Validate-time exactly while live reserves differ.
+		snap := ctx.State.Snapshot()
+		ctx.State.CreateAccount(makeTestAddr(0x7e), corepb.AccountType_Normal)
+		act := &ExchangeTransactionActuator{}
+		if err := act.Validate(ctx); err != nil {
+			t.Fatalf("Validate failed: %v", err)
+		}
+		jmAtValidate := ctx.State.JournalMark()
+		cachedQuote := act.validated.receive
+
+		ctx.State.RevertToSnapshot(snap)
+		const replacementBuyReserve = int64(2_000_000)
+		ctx.State.WriteExchange(&corepb.Exchange{
+			ExchangeId:         1,
+			CreatorAddress:     ownerExchAddr.Bytes(),
+			FirstTokenId:       []byte("_"),
+			FirstTokenBalance:  1_000_000_000,
+			SecondTokenId:      []byte("1000001"),
+			SecondTokenBalance: replacementBuyReserve,
+		})
+		if ctx.State.JournalMark() != jmAtValidate {
+			t.Fatalf("fixture requires equal JournalMark after revert+replacement write: got %d want %d",
+				ctx.State.JournalMark(), jmAtValidate)
+		}
+
+		res, err := act.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute after revert+replacement failed: %v", err)
+		}
+		wantQuote, err := exchangeQuote(1_000_000_000, replacementBuyReserve, c.Quant, true, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.ExchangeReceivedAmount != wantQuote || res.ExchangeReceivedAmount <= cachedQuote {
+			t.Fatalf("Execute must recompute against replacement reserves: got=%d want=%d (stale=%d)",
+				res.ExchangeReceivedAmount, wantQuote, cachedQuote)
+		}
+		ex := ctx.State.ReadExchange(1)
+		if ex.FirstTokenBalance != 1_100_000_000 || ex.SecondTokenBalance != replacementBuyReserve-wantQuote {
+			t.Fatalf("persisted reserves corrupted by stale exchange copy: first=%d second=%d want=(1100000000,%d)",
+				ex.FirstTokenBalance, ex.SecondTokenBalance, replacementBuyReserve-wantQuote)
+		}
+	})
 }
 
 func BenchmarkExchangeTransactionHardenedEXEC18(b *testing.B) {

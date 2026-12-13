@@ -1,8 +1,11 @@
 package tracers_test
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
@@ -429,6 +432,58 @@ func TestStructLoggerCopyOnWriteStorageRetention(t *testing.T) {
 		t.Fatalf("JSON round-trip corrupted CoW storage snapshots")
 	}
 }
+
+// TestStructLoggerConcurrentGetResultRaceFree verifies EXEC-19: calling
+// GetResult() concurrently from multiple goroutines on a completed
+// *StructLogger is race-free under -race and yields identical JSON output.
+func TestStructLoggerConcurrentGetResultRaceFree(t *testing.T) {
+	code := []byte{
+		byte(vm.PUSH1), 0x11, byte(vm.PUSH1), 0x00, byte(vm.SSTORE),
+		byte(vm.PUSH1), 0x01, byte(vm.POP),
+		byte(vm.PUSH1), 0x22, byte(vm.PUSH1), 0x01, byte(vm.SSTORE),
+		byte(vm.PUSH1), 0x00, byte(vm.SLOAD), byte(vm.POP),
+		byte(vm.PUSH1), 0x02, byte(vm.POP),
+		byte(vm.STOP),
+	}
+	logger := tracers.NewStructLogger(tracers.LogConfig{})
+	res := runWithTracer(t, code, logger)
+	wantJSON, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("baseline json.Marshal: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				got, err := logger.GetResult()
+				if err != nil {
+					errs <- err
+					return
+				}
+				raw, err := json.Marshal(got)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if !bytes.Equal(raw, wantJSON) {
+					errs <- errMismatchJSON
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent GetResult error: %v", err)
+	}
+}
+
+var errMismatchJSON = errors.New("concurrent GetResult JSON mismatch")
 
 // BenchmarkStructLoggerStorageCoW benchmarks EXEC-19: 20 SSTORE/SLOAD ops
 // followed by 1,000 non-storage ops with storage capture enabled.

@@ -289,13 +289,8 @@ func TestVersionPassCacheOutOfRangeAndConcurrentRace(t *testing.T) {
 		if scope.Pass(store, v, blockTimeAfterFork(35), maintenanceInterval) {
 			t.Fatalf("pending out-of-range version %d should stay false", v)
 		}
-		// Inject directly into root.passed to exercise out-of-range passed hit + IsPassed + Reset.
-		root.mu.Lock()
-		if root.passed == nil {
-			root.passed = make(map[int32]struct{})
-		}
-		root.passed[v] = struct{}{}
-		root.mu.Unlock()
+		// Inject directly into root epoch to exercise out-of-range passed hit + IsPassed + Reset.
+		root.loadEpoch().set(v)
 
 		if !root.IsPassed(v) || !scope.IsPassed(v) {
 			t.Fatalf("out-of-range version %d should report IsPassed=true", v)
@@ -337,6 +332,132 @@ func TestVersionPassCacheOutOfRangeAndConcurrentRace(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+type barrierForkStore struct {
+	mu      sync.Mutex
+	stats   map[int32][]byte
+	entered chan struct{}
+	release chan struct{}
+	blockOn int32
+	armed   bool
+}
+
+func (s *barrierForkStore) ReadForkStats(version int32) []byte {
+	s.mu.Lock()
+	shouldBlock := s.armed && version == s.blockOn
+	if shouldBlock {
+		s.armed = false
+	}
+	raw := append([]byte(nil), s.stats[version]...)
+	s.mu.Unlock()
+	if shouldBlock {
+		close(s.entered)
+		<-s.release
+	}
+	return raw
+}
+
+// TestVersionPassCache_PassResetNoABAPollution deterministically reproduces
+// the check-then-publish ABA race between Pass and Reset under -race:
+//  1. A goroutine evaluates Pass(v35) before Reset and blocks inside the store
+//     after reading a passing (19/27) bitmap.
+//  2. The main goroutine rewinds the store to below-quorum (3/27) and calls Reset().
+//  3. The blocked Pass goroutine resumes and attempts to publish its stale true.
+//  4. Because Reset swapped the epoch atomically, the stale write lands only in
+//     the abandoned epoch: IsPassed(35) stays false and a subsequent Pass reads
+//     the live rewound store and returns false.
+//
+// Also covers the symmetric BlockScope pending-false vs Reset race and zero-value
+// VersionPassCache{} safety.
+func TestVersionPassCache_PassResetNoABAPollution(t *testing.T) {
+	ts := blockTimeAfterFork(35)
+
+	t.Run("root_true_vs_reset", func(t *testing.T) {
+		root := NewVersionPassCache()
+		store := &barrierForkStore{
+			stats:   map[int32][]byte{35: statsWithUpvotes(27, 19)},
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+			blockOn: 35,
+			armed:   true,
+		}
+
+		done := make(chan bool, 1)
+		go func() {
+			done <- root.Pass(store, 35, ts, maintenanceInterval)
+		}()
+
+		<-store.entered
+		// Simulate reorg: flip underlying store below quorum and Reset the cache.
+		store.mu.Lock()
+		store.stats[35] = statsWithUpvotes(27, 3)
+		store.mu.Unlock()
+		root.Reset()
+
+		// Release the pre-reset Pass goroutine so it finishes and writes to its epoch.
+		close(store.release)
+		if preResetResult := <-done; !preResetResult {
+			t.Fatal("pre-reset Pass should return true for the pre-reorg bitmap it read")
+		}
+
+		// The post-reset epoch must NOT be polluted by the pre-reset Pass!
+		if root.IsPassed(35) {
+			t.Fatal("ABA pollution: pre-reset Pass polluted post-reset IsPassed(35)")
+		}
+		if root.Pass(store, 35, ts, maintenanceInterval) {
+			t.Fatal("ABA pollution: post-reset Pass must read live rewound store and return false")
+		}
+	})
+
+	t.Run("block_scope_pending_false_vs_reset", func(t *testing.T) {
+		root := NewVersionPassCache()
+		scope := root.BlockScope()
+		store := &barrierForkStore{
+			stats:   map[int32][]byte{35: statsWithUpvotes(27, 3)},
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+			blockOn: 35,
+			armed:   true,
+		}
+
+		done := make(chan bool, 1)
+		go func() {
+			done <- scope.Pass(store, 35, ts, maintenanceInterval)
+		}()
+
+		<-store.entered
+		store.mu.Lock()
+		store.stats[35] = statsWithUpvotes(27, 19)
+		store.mu.Unlock()
+		scope.Reset()
+
+		close(store.release)
+		if preResetResult := <-done; preResetResult {
+			t.Fatal("pre-reset BlockScope Pass should return false for the pre-reset bitmap it read")
+		}
+		if !scope.Pass(store, 35, ts, maintenanceInterval) {
+			t.Fatal("ABA pollution: pre-reset pending false polluted post-reset BlockScope")
+		}
+		if !root.IsPassed(35) {
+			t.Fatal("post-reset passing result must be promoted to root epoch")
+		}
+	})
+
+	t.Run("zero_value_cache_safe", func(t *testing.T) {
+		var zero VersionPassCache
+		store := concurrentForkStore{35: statsWithUpvotes(27, 19)}
+		if !zero.Pass(store, 35, ts, maintenanceInterval) {
+			t.Fatal("zero-value VersionPassCache Pass should succeed")
+		}
+		if !zero.IsPassed(35) {
+			t.Fatal("zero-value VersionPassCache IsPassed should report true")
+		}
+		zero.Reset()
+		if zero.IsPassed(35) {
+			t.Fatal("zero-value VersionPassCache Reset should clear passed state")
+		}
+	})
 }
 
 func BenchmarkVersionPassCacheBlockScopeAndPassEXEC20(b *testing.B) {

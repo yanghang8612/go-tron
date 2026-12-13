@@ -378,3 +378,233 @@ func TestTwoPhaseStepTracerOrdersParentCallBeforeChildOps(t *testing.T) {
 		t.Fatalf("parent CALL step cost was not patched by CaptureStepEnd: %+v", rec.steps[callIdx])
 	}
 }
+
+type filteredCapabilityTracer struct {
+	recorderTracer
+	needsStep bool
+	allowOp   func(OpCode) bool
+}
+
+var _ StepTraceCapability = (*filteredCapabilityTracer)(nil)
+
+func (f *filteredCapabilityTracer) NeedsStepTrace() bool { return f.needsStep }
+func (f *filteredCapabilityTracer) NeedsOpStep(op OpCode) bool {
+	return f.allowOp != nil && f.allowOp(op)
+}
+func (f *filteredCapabilityTracer) PreStackWords(_ OpCode) int { return 0 }
+
+// TestStepCapabilityTracerReceivesCaptureFaultOnFilteredOps verifies EXEC-05/13:
+// even when NeedsStepTrace()==false or NeedsOpStep(faultOp)==false suppresses
+// CaptureState, CaptureFault still fires once on every aborting opcode (both
+// pre-execute and execute faults) and zero times on normal REVERT/STOP.
+func TestStepCapabilityTracerReceivesCaptureFaultOnFilteredOps(t *testing.T) {
+	cases := []struct {
+		name     string
+		code     []byte
+		energy   uint64
+		readOnly bool
+		wantOp   OpCode
+		wantErr  error
+	}{
+		{
+			name:    "pre_exec_underflow",
+			code:    []byte{byte(PUSH1), 0x01, byte(ADD)},
+			energy:  100_000,
+			wantOp:  ADD,
+			wantErr: ErrStackUnderflow,
+		},
+		{
+			name:     "pre_exec_write_protection",
+			code:     []byte{byte(PUSH1), 0x01, byte(PUSH1), 0x00, byte(SSTORE)},
+			energy:   100_000,
+			readOnly: true,
+			wantOp:   SSTORE,
+			wantErr:  ErrWriteProtection,
+		},
+		{
+			name:    "pre_exec_static_ooe",
+			code:    []byte{byte(PUSH1), 0x01, byte(PUSH1), 0x02, byte(ADD)},
+			energy:  7,
+			wantOp:  ADD,
+			wantErr: ErrOutOfEnergy,
+		},
+		{
+			name:    "pre_exec_invalid_opcode",
+			code:    []byte{byte(OpCode(0xfe))},
+			energy:  100_000,
+			wantOp:  OpCode(0xfe),
+			wantErr: ErrInvalidOpCode,
+		},
+		{
+			name:    "exec_invalid_jump",
+			code:    []byte{byte(PUSH1), 0x7f, byte(JUMP)},
+			energy:  100_000,
+			wantOp:  JUMP,
+			wantErr: ErrInvalidJump,
+		},
+	}
+
+	modes := []struct {
+		name      string
+		needsStep bool
+		allowOp   func(OpCode) bool
+	}{
+		{"NeedsStepTrace_false", false, nil},
+		{"NeedsOpStep_filters_fault_op", true, func(op OpCode) bool { return op == PUSH1 }},
+	}
+
+	for _, mode := range modes {
+		for _, tc := range cases {
+			t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
+				tr := &filteredCapabilityTracer{needsStep: mode.needsStep, allowOp: mode.allowOp}
+				evm := newTestEVMWithConfig(t, TVMConfig{Tracer: tr})
+				evm.Depth = 1
+				evm.interpreter.readOnly = tc.readOnly
+
+				contract := NewContract(tcommon.Address{0x41, 0x01}, tcommon.Address{0x41, 0x02}, 0, tc.energy)
+				contract.SetCode(tcommon.Address{0x41, 0x02}, tc.code)
+				_, err := evm.interpreter.Run(contract)
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("Run err = %v, want %v", err, tc.wantErr)
+				}
+				if len(tr.faults) != 1 {
+					t.Fatalf("CaptureFault count = %d, want 1 (faults=%+v)", len(tr.faults), tr.faults)
+				}
+				if tr.faults[0].op != tc.wantOp || !errors.Is(tr.faults[0].err, tc.wantErr) {
+					t.Fatalf("fault mismatch: got %+v, want op=%v err=%v", tr.faults[0], tc.wantOp, tc.wantErr)
+				}
+				for _, s := range tr.steps {
+					if s.op == tc.wantOp {
+						t.Fatalf("filtered fault op %v must not have invoked CaptureState", tc.wantOp)
+					}
+				}
+			})
+		}
+
+		// Normal REVERT and STOP must still invoke CaptureFault 0 times.
+		for _, normal := range []struct {
+			name string
+			code []byte
+		}{
+			{"REVERT", []byte{byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(REVERT)}},
+			{"STOP", []byte{byte(PUSH1), 0x01, byte(POP), byte(STOP)}},
+		} {
+			t.Run(mode.name+"/NoFault_"+normal.name, func(t *testing.T) {
+				tr := &filteredCapabilityTracer{needsStep: mode.needsStep, allowOp: mode.allowOp}
+				evm := newTestEVMWithConfig(t, TVMConfig{Tracer: tr})
+				evm.Depth = 1
+				contract := NewContract(tcommon.Address{0x41, 0x01}, tcommon.Address{0x41, 0x02}, 0, 100_000)
+				contract.SetCode(tcommon.Address{0x41, 0x02}, normal.code)
+				_, _ = evm.interpreter.Run(contract)
+				if len(tr.faults) != 0 {
+					t.Fatalf("%s must invoke CaptureFault 0 times, got %+v", normal.name, tr.faults)
+				}
+			})
+		}
+	}
+}
+
+type retainingPreFaultTracer struct {
+	retainedStateStack *Stack
+	retainedFaultStack *Stack
+}
+
+func (r *retainingPreFaultTracer) CaptureStart(tcommon.Address, tcommon.Address, bool, []byte, uint64, int64) {
+}
+func (r *retainingPreFaultTracer) CaptureEnd([]byte, uint64, error) {}
+func (r *retainingPreFaultTracer) CaptureEnter(OpCode, tcommon.Address, tcommon.Address, []byte, uint64, int64) {
+}
+func (r *retainingPreFaultTracer) CaptureExit([]byte, uint64, error) {}
+func (r *retainingPreFaultTracer) CaptureState(_ uint64, _ OpCode, _, _ uint64, scope *ScopeContext, _ []byte, _ int, err error) {
+	if err != nil && scope != nil {
+		r.retainedStateStack = scope.Stack
+	}
+}
+func (r *retainingPreFaultTracer) CaptureFault(_ uint64, _ OpCode, _, _ uint64, scope *ScopeContext, _ int, _ error) {
+	if scope != nil {
+		r.retainedFaultStack = scope.Stack
+	}
+}
+
+// TestNonCapabilityTracerRetainsPreFaultStackAfterRun verifies EXEC-05/13:
+// non-capability tracers (which do not implement StepTraceCapability) receive
+// an independent cloned *Stack on pre-execute faults, so retained *Stack
+// pointers survive defer releaseExecutionStack(stack) and subsequent stack
+// pool reuse after Run returns.
+func TestNonCapabilityTracerRetainsPreFaultStackAfterRun(t *testing.T) {
+	cases := []struct {
+		name     string
+		code     []byte
+		energy   uint64
+		readOnly bool
+		wantTop  []uint64 // bottom-to-top stack words expected at fault
+	}{
+		{
+			name:     "ErrWriteProtection",
+			code:     []byte{byte(PUSH1), 0xaa, byte(PUSH1), 0xbb, byte(SSTORE)},
+			energy:   100_000,
+			readOnly: true,
+			wantTop:  []uint64{0xaa, 0xbb},
+		},
+		{
+			name:    "StaticOutOfEnergy",
+			code:    []byte{byte(PUSH1), 0x11, byte(PUSH1), 0x22, byte(ADD)},
+			energy:  7,
+			wantTop: []uint64{0x11, 0x22},
+		},
+		{
+			name:    "ErrStackUnderflow_partial_stack",
+			code:    []byte{byte(PUSH1), 0x55, byte(ADD)},
+			energy:  100_000,
+			wantTop: []uint64{0x55},
+		},
+		{
+			name:    "ErrInvalidOpCode",
+			code:    []byte{byte(PUSH1), 0x77, byte(OpCode(0xfe))},
+			energy:  100_000,
+			wantTop: []uint64{0x77},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := &retainingPreFaultTracer{}
+			evm := newTestEVMWithConfig(t, TVMConfig{Tracer: tr})
+			evm.Depth = 1
+			evm.interpreter.readOnly = tc.readOnly
+
+			c1 := NewContract(tcommon.Address{0x41, 0x01}, tcommon.Address{0x41, 0x02}, 0, tc.energy)
+			c1.SetCode(tcommon.Address{0x41, 0x02}, tc.code)
+			_, err := evm.interpreter.Run(c1)
+			if err == nil {
+				t.Fatal("expected pre-execute fault error")
+			}
+
+			// Run a second frame that reuses the pooled execution stack and overwrites slots.
+			evm.interpreter.readOnly = false
+			c2 := NewContract(tcommon.Address{0x41, 0x01}, tcommon.Address{0x41, 0x03}, 0, 100_000)
+			c2.SetCode(tcommon.Address{0x41, 0x03}, []byte{byte(PUSH1), 0xff, byte(PUSH1), 0xee, byte(ADD), byte(POP), byte(STOP)})
+			if _, err := evm.interpreter.Run(c2); err != nil {
+				t.Fatalf("second Run failed: %v", err)
+			}
+
+			for label, stk := range map[string]*Stack{
+				"CaptureState": tr.retainedStateStack,
+				"CaptureFault": tr.retainedFaultStack,
+			} {
+				if stk == nil {
+					t.Fatalf("%s did not receive a Stack", label)
+				}
+				data := stk.Data()
+				if len(data) != len(tc.wantTop) {
+					t.Fatalf("%s retained stack len=%d, want %d (pooled stack was wiped!)", label, len(data), len(tc.wantTop))
+				}
+				for i, want := range tc.wantTop {
+					if data[i].Uint64() != want {
+						t.Fatalf("%s retained stack[%d]=%#x, want %#x", label, i, data[i].Uint64(), want)
+					}
+				}
+			}
+		})
+	}
+}

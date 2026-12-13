@@ -237,15 +237,11 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 				pcStart := *pc
 				energyBefore := contract.Energy
 				opErr := newInvalidOpCodeError(op)
-				if needsStep && (capTracer == nil || capTracer.NeedsOpStep(op)) {
-					in.traceState(tracer, pcStart, op, energyBefore, 0, mem, stack, contract, opErr)
-				}
+				in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, 0, mem, stack, contract, opErr)
 				return nil, txLastOpTimeout(op, opErr)
 			}
 			opErr := newInvalidOpCodeError(op)
-			if needsStep && (capTracer == nil || capTracer.NeedsOpStep(op)) {
-				in.traceState(tracer, *pc, op, contract.Energy, 0, mem, stack, contract, opErr)
-			}
+			in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, *pc, op, contract.Energy, 0, mem, stack, contract, opErr)
 			return nil, txLastOpTimeout(op, opErr)
 		}
 		in.currentOp = op
@@ -265,24 +261,18 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 		stackLen := stack.len()
 		if stackLen < operation.minStack {
 			opErr := newStackUnderflowError(operation.minStack, stackLen)
-			if needsStep && (capTracer == nil || capTracer.NeedsOpStep(op)) {
-				in.traceState(tracer, pcStart, op, energyBefore, 0, mem, stack, contract, opErr)
-			}
+			in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, 0, mem, stack, contract, opErr)
 			return nil, txLastOpTimeout(op, opErr)
 		}
 		if stackLen > operation.maxInputStack {
 			opErr := newStackOverflowError()
-			if needsStep && (capTracer == nil || capTracer.NeedsOpStep(op)) {
-				in.traceState(tracer, pcStart, op, energyBefore, 0, mem, stack, contract, opErr)
-			}
+			in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, 0, mem, stack, contract, opErr)
 			return nil, txLastOpTimeout(op, opErr)
 		}
 
 		// Static mode check
 		if in.readOnly && operation.writes {
-			if needsStep && (capTracer == nil || capTracer.NeedsOpStep(op)) {
-				in.traceState(tracer, pcStart, op, energyBefore, 0, mem, stack, contract, ErrWriteProtection)
-			}
+			in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, 0, mem, stack, contract, ErrWriteProtection)
 			return nil, txLastOpTimeout(op, ErrWriteProtection)
 		}
 
@@ -293,16 +283,12 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 			if !dynamicEnergy {
 				if !contract.UseEnergy(operation.energyCost) {
 					opErr := newOutOfEnergyError(op, contract, operation.energyCost, 0, false)
-					if needsStep && (capTracer == nil || capTracer.NeedsOpStep(op)) {
-						in.traceState(tracer, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, opErr)
-					}
+					in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, opErr)
 					return nil, txLastOpTimeout(op, opErr)
 				}
 			} else if !in.useEnergy(contract, operation.energyCost) {
 				opErr := in.outOfEnergyError()
-				if needsStep && (capTracer == nil || capTracer.NeedsOpStep(op)) {
-					in.traceState(tracer, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, opErr)
-				}
+				in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, opErr)
 				return nil, txLastOpTimeout(op, opErr)
 			}
 		}
@@ -405,6 +391,12 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 			} else {
 				in.traceState(tracer, pcStart, op, energyBefore, cost, mem, preStack, contract, err)
 			}
+		} else if tracer != nil && err != nil {
+			// StepTraceCapability skipped CaptureState for this opcode, but
+			// CaptureFault must still fire unconditionally on aborting opcodes.
+			cost := energyBefore - contract.Energy
+			scratchScope = ScopeContext{Memory: mem, Stack: stack, Contract: contract, tvm: in.tvm}
+			tracer.CaptureFault(pcStart, op, energyBefore, cost, &scratchScope, in.traceDepth(), err)
 		}
 
 		if err != nil {
@@ -1377,10 +1369,12 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				in.opBaseAccum = 0
 			} else if hasLastOp {
 				in.currentOp = lastOp
+				in.energyErr = nil
 			}
 			return nil, newInvalidOpCodeError(op)
 		}
 		in.currentOp = op
+		in.energyErr = nil
 
 		if sp < operation.minStack {
 			return nil, newStackUnderflowError(operation.minStack, sp)
@@ -1399,11 +1393,6 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			} else if !contract.UseEnergy(operation.energyCost) {
 				return nil, newOutOfEnergyError(op, contract, operation.energyCost, 0, false)
 			}
-		} else {
-			// Dynamic-cost handlers populate energyErr through useEnergy. Clear a
-			// prior opcode's detail only for those handlers; fixed-cost opcodes
-			// never consult it.
-			in.energyErr = nil
 		}
 
 		ret, err := operation.execute(pc, in, contract, mem, stack)
@@ -2588,10 +2577,12 @@ func (in *Interpreter) runDynamicEnergy(contract *Contract, mem *Memory, stack *
 				in.opBaseAccum = 0
 			} else if hasLastOp {
 				in.currentOp = lastOp
+				in.energyErr = nil
 			}
 			return nil, newInvalidOpCodeError(op)
 		}
 		in.currentOp = op
+		in.energyErr = nil
 
 		if sp < operation.minStack {
 			return nil, newStackUnderflowError(operation.minStack, sp)
@@ -2606,8 +2597,6 @@ func (in *Interpreter) runDynamicEnergy(contract *Contract, mem *Memory, stack *
 			if !in.useEnergy(contract, operation.energyCost) {
 				return nil, in.outOfEnergyError()
 			}
-		} else {
-			in.energyErr = nil
 		}
 
 		ret, err := operation.execute(pc, in, contract, mem, stack)

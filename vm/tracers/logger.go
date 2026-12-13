@@ -37,29 +37,15 @@ type StructLog struct {
 }
 
 // storageSnapshot is an immutable per-contract storage state shared across all
-// consecutive StructLog steps that do not mutate storage. formatted caches the
-// hex-rendered map once across all steps sharing this snapshot.
+// consecutive StructLog steps that do not mutate storage.
 type storageSnapshot struct {
-	raw       map[tcommon.Hash]tcommon.Hash
-	formatted *map[string]string
+	raw map[tcommon.Hash]tcommon.Hash
 }
 
 func newEmptyStorageSnapshot() *storageSnapshot {
 	return &storageSnapshot{
 		raw: make(map[tcommon.Hash]tcommon.Hash),
 	}
-}
-
-func (s *storageSnapshot) format() *map[string]string {
-	if s.formatted != nil {
-		return s.formatted
-	}
-	m := make(map[string]string, len(s.raw))
-	for k, v := range s.raw {
-		m[hex.EncodeToString(k[:])] = hex.EncodeToString(v[:])
-	}
-	s.formatted = &m
-	return s.formatted
 }
 
 // StructLogger is the default ("structLogger") tracer: it accumulates an
@@ -267,6 +253,10 @@ func (l *StructLogger) GetResult() (interface{}, error) {
 // matching geth's eth/tracers/logger formatLogs).
 func formatLogs(logs []StructLog) []StructLogRes {
 	out := make([]StructLogRes, len(logs))
+	// Local per-call memoization of immutable storage snapshots: avoids shared
+	// mutable state across concurrent GetResult() calls while formatting each
+	// distinct CoW snapshot at most once.
+	var formattedSnaps map[*storageSnapshot]*map[string]string
 	for i, trace := range logs {
 		out[i] = StructLogRes{
 			Pc:      trace.Pc,
@@ -293,7 +283,19 @@ func formatLogs(logs []StructLog) []StructLogRes {
 			out[i].Memory = &mem
 		}
 		if trace.storageSnap != nil {
-			out[i].Storage = trace.storageSnap.format()
+			formatted := formattedSnaps[trace.storageSnap]
+			if formatted == nil {
+				m := make(map[string]string, len(trace.storageSnap.raw))
+				for k, v := range trace.storageSnap.raw {
+					m[hex.EncodeToString(k[:])] = hex.EncodeToString(v[:])
+				}
+				formatted = &m
+				if formattedSnaps == nil {
+					formattedSnaps = make(map[*storageSnapshot]*map[string]string)
+				}
+				formattedSnaps[trace.storageSnap] = formatted
+			}
+			out[i].Storage = formatted
 		} else if trace.Storage != nil {
 			storage := make(map[string]string, len(trace.Storage))
 			for k, v := range trace.Storage {

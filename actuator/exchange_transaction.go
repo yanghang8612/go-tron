@@ -16,33 +16,41 @@ type exchangeTransactionValidation struct {
 	ctx                *Context
 	state              *state.StateDB
 	tx                 *types.Transaction
-	journalMark        int
 	contract           *contractpb.ExchangeTransactionContract
 	ownerAddr          common.Address
-	exchange           *corepb.Exchange
-	buyTokenID         []byte
+	exchangeID         int64
+	firstTokenID       []byte
+	secondTokenID      []byte
+	firstTokenBalance  int64
+	secondTokenBalance int64
 	firstIsSell        bool
-	sellBalance        int64
-	buyBalance         int64
 	receive            int64
 	allowSameTokenName bool
 	allowStrictMath    bool
 	harden             bool
 }
 
-func (v *exchangeTransactionValidation) matches(ctx *Context) bool {
+func (v *exchangeTransactionValidation) matchesCtx(ctx *Context) bool {
 	return v.ctx == ctx &&
 		ctx != nil &&
 		v.state == ctx.State &&
 		ctx.State != nil &&
+		v.tx != nil &&
 		v.tx == ctx.Tx &&
-		v.journalMark == ctx.State.JournalMark() &&
 		v.contract != nil &&
-		v.exchange != nil &&
 		ctx.DynProps != nil &&
 		v.allowSameTokenName == ctx.DynProps.AllowSameTokenName() &&
 		v.allowStrictMath == ctx.DynProps.AllowStrictMath() &&
 		v.harden == ctx.DynProps.AllowHardenExchangeCalculation()
+}
+
+func (v *exchangeTransactionValidation) matchesExchange(ex *corepb.Exchange) bool {
+	return ex != nil &&
+		v.exchangeID == ex.ExchangeId &&
+		v.firstTokenBalance == ex.FirstTokenBalance &&
+		v.secondTokenBalance == ex.SecondTokenBalance &&
+		bytes.Equal(v.firstTokenID, ex.FirstTokenId) &&
+		bytes.Equal(v.secondTokenID, ex.SecondTokenId)
 }
 
 func (v *exchangeTransactionValidation) reset() {
@@ -103,15 +111,12 @@ func (a *ExchangeTransactionActuator) Validate(ctx *Context) error {
 
 	// Work out which side is the sell side and determine balances.
 	var sellBalance, buyBalance int64
-	var buyTokenID []byte
 	if firstIsSell {
 		sellBalance = ex.FirstTokenBalance
 		buyBalance = ex.SecondTokenBalance
-		buyTokenID = ex.SecondTokenId
 	} else {
 		sellBalance = ex.SecondTokenBalance
 		buyBalance = ex.FirstTokenBalance
-		buyTokenID = ex.FirstTokenId
 	}
 
 	// Pool balance cap (java line 191-197).
@@ -150,14 +155,14 @@ func (a *ExchangeTransactionActuator) Validate(ctx *Context) error {
 		ctx:                ctx,
 		state:              ctx.State,
 		tx:                 ctx.Tx,
-		journalMark:        ctx.State.JournalMark(),
 		contract:           c,
 		ownerAddr:          ownerAddr,
-		exchange:           ex,
-		buyTokenID:         buyTokenID,
+		exchangeID:         ex.ExchangeId,
+		firstTokenID:       ex.FirstTokenId,
+		secondTokenID:      ex.SecondTokenId,
+		firstTokenBalance:  ex.FirstTokenBalance,
+		secondTokenBalance: ex.SecondTokenBalance,
 		firstIsSell:        firstIsSell,
-		sellBalance:        sellBalance,
-		buyBalance:         buyBalance,
 		receive:            anotherTokenQuant,
 		allowSameTokenName: ctx.DynProps.AllowSameTokenName(),
 		allowStrictMath:    allowStrictMath,
@@ -168,28 +173,19 @@ func (a *ExchangeTransactionActuator) Validate(ctx *Context) error {
 
 // Execute performs the Bancor swap: sells Quant of TokenId, receives the other token.
 func (a *ExchangeTransactionActuator) Execute(ctx *Context) (*Result, error) {
+	plan := a.validated
+	a.validated.reset()
+
 	var (
-		c           *contractpb.ExchangeTransactionContract
-		ownerAddr   common.Address
-		ex          *corepb.Exchange
-		buyTokenID  []byte
-		firstIsSell bool
-		receive     int64
-		harden      bool
-		err         error
+		c         *contractpb.ExchangeTransactionContract
+		ownerAddr common.Address
+		err       error
 	)
-	if a.validated.matches(ctx) {
-		plan := a.validated
-		a.validated.reset()
+	ctxMatch := plan.matchesCtx(ctx)
+	if ctxMatch {
 		c = plan.contract
 		ownerAddr = plan.ownerAddr
-		ex = plan.exchange
-		buyTokenID = plan.buyTokenID
-		firstIsSell = plan.firstIsSell
-		receive = plan.receive
-		harden = plan.harden
 	} else {
-		a.validated.reset()
 		c, err = a.getContract(ctx)
 		if err != nil {
 			return nil, err
@@ -198,11 +194,30 @@ func (a *ExchangeTransactionActuator) Execute(ctx *Context) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		ex = readExchangeForCurrentFork(ctx, c.ExchangeId)
-		if ex == nil {
-			return nil, errors.New("exchange not found")
-		}
+	}
 
+	// Always reload live exchange state so snapshot reverts or replacement
+	// writes with equal journal lengths can never consume or overwrite stale reserves.
+	ex := readExchangeForCurrentFork(ctx, c.ExchangeId)
+	if ex == nil {
+		return nil, errors.New("exchange not found")
+	}
+
+	harden := ctx.DynProps.AllowHardenExchangeCalculation()
+	var (
+		buyTokenID  []byte
+		firstIsSell bool
+		receive     int64
+	)
+	if ctxMatch && plan.matchesExchange(ex) {
+		firstIsSell = plan.firstIsSell
+		if firstIsSell {
+			buyTokenID = ex.SecondTokenId
+		} else {
+			buyTokenID = ex.FirstTokenId
+		}
+		receive = plan.receive
+	} else {
 		var sellBalance, buyBalance int64
 		firstIsSell = bytes.Equal(ex.FirstTokenId, c.TokenId)
 		if firstIsSell {
@@ -216,7 +231,6 @@ func (a *ExchangeTransactionActuator) Execute(ctx *Context) (*Result, error) {
 		}
 
 		// Fresh processor per execution — supply state is never shared.
-		harden = ctx.DynProps.AllowHardenExchangeCalculation()
 		receive, err = exchangeQuote(sellBalance, buyBalance, c.Quant, ctx.DynProps.AllowStrictMath(), harden)
 		if err != nil {
 			return nil, err

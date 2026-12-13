@@ -39,13 +39,49 @@ import (
 // hits run lock-free via atomic 64-bit bitmasks with zero map allocation in
 // BlockScope(). Out-of-range synthetic test versions (v < 0 || v >= 64) fall
 // back lazily to mutex-guarded maps.
-type VersionPassCache struct {
-	passedMask  atomic.Uint64
-	pendingMask atomic.Uint64
+// versionPassEpoch holds a single generation of memoized version bits (and
+// lazy overflow map for synthetic out-of-range versions). Swapping to a new
+// epoch on Reset guarantees that an in-flight Pass that read pre-reset state
+// publishes only into the abandoned epoch and can never pollute the new one.
+type versionPassEpoch struct {
+	mask atomic.Uint64
 
-	mu      sync.Mutex
-	passed  map[int32]struct{}
-	pending map[int32]struct{}
+	mu  sync.Mutex
+	ext map[int32]struct{}
+}
+
+func (e *versionPassEpoch) has(version int32) bool {
+	if uint32(version) < 64 {
+		return e.mask.Load()&(uint64(1)<<uint(version)) != 0
+	}
+	e.mu.Lock()
+	_, ok := e.ext[version]
+	e.mu.Unlock()
+	return ok
+}
+
+func (e *versionPassEpoch) set(version int32) {
+	if uint32(version) < 64 {
+		e.mask.Or(uint64(1) << uint(version))
+		return
+	}
+	e.mu.Lock()
+	if e.ext == nil {
+		e.ext = make(map[int32]struct{})
+	}
+	e.ext[version] = struct{}{}
+	e.mu.Unlock()
+}
+
+type VersionPassCache struct {
+	// epoch holds the cross-block monotonic TRUE set on the root cache.
+	epoch atomic.Pointer[versionPassEpoch]
+	// pending holds the per-block FALSE set on a BlockScope view.
+	pending atomic.Pointer[versionPassEpoch]
+	// inlineEpoch provides the initial epoch storage without an extra heap
+	// allocation in NewVersionPassCache / BlockScope; Reset swaps to a fresh
+	// heap epoch so abandoned epochs remain valid for any in-flight Pass.
+	inlineEpoch versionPassEpoch
 
 	// parent is non-nil only for a block-scoped view. Cross-block TRUE results
 	// live in the root cache; pending contains FALSE results observed by this
@@ -55,7 +91,9 @@ type VersionPassCache struct {
 
 // NewVersionPassCache returns an empty cache ready for the block-execution path.
 func NewVersionPassCache() *VersionPassCache {
-	return &VersionPassCache{}
+	c := &VersionPassCache{}
+	c.epoch.Store(&c.inlineEpoch)
+	return c
 }
 
 // BlockScope returns an isolated per-block view of c. The view shares c's
@@ -67,9 +105,33 @@ func (c *VersionPassCache) BlockScope() *VersionPassCache {
 	if c == nil {
 		return nil
 	}
-	return &VersionPassCache{
+	scope := &VersionPassCache{
 		parent: c.root(),
 	}
+	scope.pending.Store(&scope.inlineEpoch)
+	return scope
+}
+
+func (c *VersionPassCache) loadEpoch() *versionPassEpoch {
+	if ep := c.epoch.Load(); ep != nil {
+		return ep
+	}
+	ep := &versionPassEpoch{}
+	if c.epoch.CompareAndSwap(nil, ep) {
+		return ep
+	}
+	return c.epoch.Load()
+}
+
+func (c *VersionPassCache) loadPending() *versionPassEpoch {
+	if ep := c.pending.Load(); ep != nil {
+		return ep
+	}
+	ep := &versionPassEpoch{}
+	if c.pending.CompareAndSwap(nil, ep) {
+		return ep
+	}
+	return c.pending.Load()
 }
 
 // Pass is PassVersionFromStore(store, version, latestBlockTime,
@@ -83,52 +145,25 @@ func (c *VersionPassCache) Pass(store ForkStatsReader, version int32, latestBloc
 		return PassVersionFromStore(store, version, latestBlockTime, maintenanceIntervalMs, nile...)
 	}
 	root := c.root()
-	if uint32(version) < 64 {
-		bit := uint64(1) << uint(version)
-		if root.passedMask.Load()&bit != 0 {
-			return true
-		}
-		if c != root && c.pendingMask.Load()&bit != 0 {
-			return false
-		}
-		passed := PassVersionFromStore(store, version, latestBlockTime, maintenanceIntervalMs, nile...)
-		if passed {
-			root.passedMask.Or(bit)
-		} else if c != root {
-			c.pendingMask.Or(bit)
-		}
-		return passed
-	}
-
-	root.mu.Lock()
-	_, ok := root.passed[version]
-	root.mu.Unlock()
-	if ok {
+	// Capture epoch pointer(s) BEFORE reading the store so a concurrent Reset
+	// atomically advances to a new epoch and this call cannot publish stale
+	// pre-reset observations into the post-reset cache.
+	ep := root.loadEpoch()
+	if ep.has(version) {
 		return true
 	}
+	var pendingEp *versionPassEpoch
 	if c != root {
-		c.mu.Lock()
-		_, ok = c.pending[version]
-		c.mu.Unlock()
-		if ok {
+		pendingEp = c.loadPending()
+		if pendingEp.has(version) {
 			return false
 		}
 	}
 	passed := PassVersionFromStore(store, version, latestBlockTime, maintenanceIntervalMs, nile...)
 	if passed {
-		root.mu.Lock()
-		if root.passed == nil {
-			root.passed = make(map[int32]struct{})
-		}
-		root.passed[version] = struct{}{}
-		root.mu.Unlock()
-	} else if c != root {
-		c.mu.Lock()
-		if c.pending == nil {
-			c.pending = make(map[int32]struct{})
-		}
-		c.pending[version] = struct{}{}
-		c.mu.Unlock()
+		ep.set(version)
+	} else if pendingEp != nil {
+		pendingEp.set(version)
 	}
 	return passed
 }
@@ -139,14 +174,7 @@ func (c *VersionPassCache) IsPassed(version int32) bool {
 	if c == nil {
 		return false
 	}
-	root := c.root()
-	if uint32(version) < 64 {
-		return root.passedMask.Load()&(uint64(1)<<uint(version)) != 0
-	}
-	root.mu.Lock()
-	defer root.mu.Unlock()
-	_, ok := root.passed[version]
-	return ok
+	return c.root().loadEpoch().has(version)
 }
 
 // Reset drops every memoized version. Called on reorg (switchFork) and failed
@@ -157,15 +185,9 @@ func (c *VersionPassCache) Reset() {
 		return
 	}
 	root := c.root()
-	root.passedMask.Store(0)
-	root.mu.Lock()
-	root.passed = nil
-	root.mu.Unlock()
+	root.epoch.Store(&versionPassEpoch{})
 	if c != root {
-		c.pendingMask.Store(0)
-		c.mu.Lock()
-		c.pending = nil
-		c.mu.Unlock()
+		c.pending.Store(&versionPassEpoch{})
 	}
 }
 
