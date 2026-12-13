@@ -166,48 +166,52 @@ type SyncService struct {
 	nextStageOp uint64
 	// stageDiskMu is a strict leaf mutex (never acquires ss.mu) serializing all
 	// staged-body Pebble mutations and disk ownership tracking across sessions.
-	stageDiskMu                 sync.Mutex
-	preserveStagedOnStop        atomic.Bool
-	sessionReconciled           atomic.Bool
-	preserveEpoch               uint64
-	recoveryPreserveGen         uint64
-	recoveryPreserveEpoch       uint64
-	stagedDiskOwner             map[uint64]stagedDiskEntry
-	pendingAsyncDeletes         map[uint64]map[tcommon.Hash]struct{}
-	pendingAsyncDeleteCount     int
-	pendingAsyncDeleteEpoch     uint64
-	handoffReconcileNeeded      bool
-	handoffCommittedNum         uint64
-	handoffCommittedHash        tcommon.Hash
-	pendingChainProbes          map[*p2p.Peer]pendingChainProbe
-	nextChainProbeSeq           uint64
-	peerRemoteSyncTip           map[*p2p.Peer]uint64
-	testStageBodyHook           atomic.Pointer[func(uint64)]
-	testAfterStageBodyHook      atomic.Pointer[func(uint64)]
-	testInStartupRestore        atomic.Pointer[func()]
-	testBeforeInitClearPreserve atomic.Pointer[func()]
-	testBeforeInitActivate      atomic.Pointer[func()]
-	testBeforeSetStopHeightLock atomic.Pointer[func()]
-	testAfterForkDrainScan      atomic.Pointer[func()]
-	testBeforeFinishWait        atomic.Pointer[func()]
-	testBeforeDecodeCommit      atomic.Pointer[func()]
-	testAfterDecodeCommitErr    atomic.Pointer[func()]
-	testAfterDrainCommitFinish  atomic.Pointer[func()]
-	testBeforeStartSyncLock     atomic.Pointer[func()]
-	testAfterStartSyncUnlock    atomic.Pointer[func()]
-	testBeforeStartOpWait       atomic.Pointer[func()]
-	testBeforeTimerWait         atomic.Pointer[func()]
-	testBeforeStagePauseLocked  atomic.Pointer[func()]
-	testBeforeOverflowPauseLock atomic.Pointer[func()]
-	testBeforeFlushAsyncDeletes atomic.Pointer[func()]
-	testAfterFlushAsyncDeletes  atomic.Pointer[func()]
-	testBeforeEmptyDrainFinish  atomic.Pointer[func()]
-	testBeforeImportBatch       atomic.Pointer[func()]
-	testBeforeReleaseImporting  atomic.Pointer[func()]
-	testAfterHandoffReconcile   atomic.Pointer[func()]
-	testAfterSplitAsyncDeletes  atomic.Pointer[func()]
-	testBeforeProbeRetire       atomic.Pointer[func(*p2p.Peer)]
-	testNow                     atomic.Pointer[func() time.Time]
+	stageDiskMu                        sync.Mutex
+	preserveStagedOnStop               atomic.Bool
+	sessionReconciled                  atomic.Bool
+	preserveEpoch                      uint64
+	recoveryPreserveGen                uint64
+	recoveryPreserveEpoch              uint64
+	stagedDiskOwner                    map[uint64]stagedDiskEntry
+	pendingAsyncDeletes                map[uint64]map[tcommon.Hash]struct{}
+	pendingAsyncDeleteCount            int
+	pendingAsyncDeleteEpoch            uint64
+	unresolvedHandoffDeletes           map[uint64]map[tcommon.Hash]struct{}
+	unresolvedHandoffDeleteCount       int
+	handoffReconcileNeeded             bool
+	handoffCommittedNum                uint64
+	handoffCommittedHash               tcommon.Hash
+	handoffInconclusiveRetries         int
+	pendingChainProbes                 map[*p2p.Peer]pendingChainProbe
+	nextChainProbeSeq                  uint64
+	peerRemoteSyncTip                  map[*p2p.Peer]uint64
+	testStageBodyHook                  atomic.Pointer[func(uint64)]
+	testAfterStageBodyHook             atomic.Pointer[func(uint64)]
+	testInStartupRestore               atomic.Pointer[func()]
+	testBeforeInitClearPreserve        atomic.Pointer[func()]
+	testBeforeInitActivate             atomic.Pointer[func()]
+	testBeforeSetStopHeightLock        atomic.Pointer[func()]
+	testAfterForkDrainScan             atomic.Pointer[func()]
+	testBeforeFinishWait               atomic.Pointer[func()]
+	testBeforeDecodeCommit             atomic.Pointer[func()]
+	testAfterDecodeCommitErr           atomic.Pointer[func()]
+	testAfterDrainCommitFinish         atomic.Pointer[func()]
+	testBeforeStartSyncLock            atomic.Pointer[func()]
+	testAfterStartSyncUnlock           atomic.Pointer[func()]
+	testBeforeStartOpWait              atomic.Pointer[func()]
+	testBeforeTimerWait                atomic.Pointer[func()]
+	testBeforeStagePauseLocked         atomic.Pointer[func()]
+	testBeforeOverflowPauseLock        atomic.Pointer[func()]
+	testBeforeFlushAsyncDeletes        atomic.Pointer[func()]
+	testAfterFlushAsyncDeletes         atomic.Pointer[func()]
+	testBeforeEmptyDrainFinish         atomic.Pointer[func()]
+	testBeforeImportBatch              atomic.Pointer[func()]
+	testBeforeReleaseImporting         atomic.Pointer[func()]
+	testDuringSupersededReleaseOffLock atomic.Pointer[func()]
+	testAfterHandoffReconcile          atomic.Pointer[func()]
+	testAfterSplitAsyncDeletes         atomic.Pointer[func()]
+	testBeforeProbeRetire              atomic.Pointer[func(*p2p.Peer)]
+	testNow                            atomic.Pointer[func() time.Time]
 	// importingHash belongs to the sole local drain, not to a peer session.
 	// A decoded batch releases its raw buffer before execution; retain exact
 	// hash ownership until the insertion session's final commit barrier. Peer
@@ -1270,10 +1274,12 @@ func (ss *SyncService) initSessionLockedWithOptions(now time.Time, deferClearPre
 		if ss.handoffCommittedNum == pendingHandoffNum && ss.handoffCommittedHash == pendingHandoffHash {
 			if keepHandoff {
 				ss.handoffReconcileNeeded = true
+				ss.handoffInconclusiveRetries = 0
 			} else {
 				ss.handoffReconcileNeeded = false
 				ss.handoffCommittedNum = 0
 				ss.handoffCommittedHash = tcommon.Hash{}
+				ss.handoffInconclusiveRetries = 0
 			}
 		}
 		ss.stageDiskMu.Unlock()
@@ -3955,6 +3961,7 @@ func (ss *SyncService) pruneStaleBlockBufferLocked(currentHead uint64, now time.
 	if len(ss.blockBuffer) == 0 || currentHead == 0 {
 		return 0, nil
 	}
+	var prunedCount int
 	var stale []rawdb.SyncStagedBlockDelete
 	for num, entry := range ss.blockBuffer {
 		if num > currentHead {
@@ -3972,12 +3979,29 @@ func (ss *SyncService) pruneStaleBlockBufferLocked(currentHead uint64, now time.
 		}
 		ss.bufferedBytes -= int64(len(entry.Raw))
 		ss.bufferWait.End(num, now)
+		prunedCount++
 		stale = append(stale, rawdb.SyncStagedBlockDelete{Number: num, Hash: entry.Hash})
 	}
 	if ss.bufferedBytes < 0 {
 		ss.bufferedBytes = 0
 	}
-	return len(stale), stale
+	if len(stale) > 0 {
+		// Evicting from in-memory blockBuffer avoids wedging ShouldFinish, but
+		// never pass unresolved handoff rows to deletePrunedStagedBodies: their
+		// durable deletion must remain gated on canonical revalidation.
+		ss.stageDiskMu.Lock()
+		if ss.unresolvedHandoffDeleteCount > 0 {
+			filtered := stale[:0]
+			for _, del := range stale {
+				if !ss.hasUnresolvedHandoffDeleteLocked(del.Number, del.Hash) {
+					filtered = append(filtered, del)
+				}
+			}
+			stale = filtered
+		}
+		ss.stageDiskMu.Unlock()
+	}
+	return prunedCount, stale
 }
 
 func (ss *SyncService) deletePrunedStagedBodies(deletes []rawdb.SyncStagedBlockDelete, head uint64, ownerGen uint64) {
@@ -3993,13 +4017,43 @@ func (ss *SyncService) deletePrunedStagedBodies(deletes []rawdb.SyncStagedBlockD
 	if db == nil {
 		return
 	}
+	// Revalidate canonical lookup OFF-LOCK before deleting any pruned staged
+	// row so a transient canonical read error never destroys a durable staged
+	// row without canonical proof; retain unresolved candidates for retry.
+	var validated []rawdb.SyncStagedBlockDelete
+	var unresolved []rawdb.SyncStagedBlockDelete
+	for _, del := range deletes {
+		if _, ok := ss.chain.BlockIDByNumber(del.Number); !ok {
+			unresolved = append(unresolved, del)
+			continue
+		}
+		validated = append(validated, del)
+	}
 	ss.stageDiskMu.Lock()
 	defer ss.stageDiskMu.Unlock()
 	if ownerGen != 0 && ss.sessionGenAtomic.Load() != ownerGen {
 		return
 	}
+	if len(unresolved) > 0 {
+		currentGen := ss.sessionGenAtomic.Load()
+		hardPreserving := (ss.preserveStagedOnStop.Load() || ss.pause.Paused() || ss.stopping.Load()) &&
+			!ss.isDeferredRecoveryPreserveLocked(currentGen)
+		for _, del := range unresolved {
+			if owner, hasOwner := ss.stagedDiskOwner[del.Number]; hasOwner &&
+				(owner.hash != del.Hash || (owner.preserved && !ss.isDeferredRecoveryPreserveLocked(currentGen))) {
+				continue
+			}
+			if !hardPreserving {
+				ss.mergePendingAsyncDeletesLocked([]rawdb.SyncStagedBlockDelete{del})
+				ss.markUnresolvedHandoffDeleteLocked(del)
+			}
+		}
+	}
 	deletedAny := false
-	for _, del := range deletes {
+	for _, del := range validated {
+		if ss.hasUnresolvedHandoffDeleteLocked(del.Number, del.Hash) {
+			continue
+		}
 		if err := ss.deleteOneStagedBlockCheckedLocked(db, del.Number, del.Hash, ownerGen); err != nil {
 			syncLog.Warn("Delete pruned stale sync staged block failed", "number", del.Number, "hash", del.Hash, "err", err)
 			continue
@@ -5387,51 +5441,50 @@ func (ss *SyncService) releaseImportingBlocksForDrain(drainGen uint64, drainEpoc
 		return
 	}
 
-	// Superseded drain: snapshot & clear ss.importingHash under ss.mu, then
-	// perform bulk BlockIDByNumber classification off-lock so ss.mu is never
-	// held across rawdb reads.
-	snapshot := ss.importingHash
-	ss.importingHash = nil
-	importOwnedBlocksGauge.Update(0)
+	// Superseded drain: copy a snapshot slice while KEEPING ss.importingHash
+	// populated across off-lock canonical classification so concurrent terminal
+	// CHAIN_INVENTORY pruning (includeImporting=false) cannot delete buffered
+	// in-flight rows before unresolved handoff protection is installed.
+	snapshot := make([]rawdb.SyncStagedBlockDelete, 0, len(ss.importingHash))
+	for hash, number := range ss.importingHash {
+		snapshot = append(snapshot, rawdb.SyncStagedBlockDelete{Number: number, Hash: hash})
+	}
 	ss.mu.Unlock()
 
-	if ss.chain == nil {
-		return
+	if hook := ss.testDuringSupersededReleaseOffLock.Load(); hook != nil && *hook != nil {
+		(*hook)()
 	}
-	head := ss.chain.CurrentBlock()
-	if head == nil {
-		return
-	}
-	headNum := head.Number()
+
 	var committed []rawdb.SyncStagedBlockDelete
 	var unresolved []rawdb.SyncStagedBlockDelete
 	var maxCommittedNum uint64
 	var maxCommittedHash tcommon.Hash
-	for hash, number := range snapshot {
-		if number > headNum {
-			continue
+	if ss.chain != nil {
+		if head := ss.chain.CurrentBlock(); head != nil {
+			headNum := head.Number()
+			for _, item := range snapshot {
+				if item.Number > headNum {
+					continue
+				}
+				canonical, ok := ss.chain.BlockIDByNumber(item.Number)
+				if !ok {
+					// Transient canonical lookup failure at or below head: retain as an
+					// unresolved handoff candidate so flushPendingAsyncStagedDeletesForEpoch
+					// revalidates canonical hash + disk metadata before any deletion.
+					unresolved = append(unresolved, item)
+					continue
+				}
+				if canonical.Hash != item.Hash {
+					// Proven non-canonical mismatch: safely ignore.
+					continue
+				}
+				committed = append(committed, item)
+				if item.Number > maxCommittedNum {
+					maxCommittedNum = item.Number
+					maxCommittedHash = item.Hash
+				}
+			}
 		}
-		canonical, ok := ss.chain.BlockIDByNumber(number)
-		if !ok {
-			// Transient canonical lookup failure at or below head: retain as an
-			// unresolved candidate so flushPendingAsyncStagedDeletesForEpoch's
-			// splitCommittedSyncDeletes revalidates canonical hash + disk metadata
-			// before any deletion (never stranding beyond-window staged rows).
-			unresolved = append(unresolved, rawdb.SyncStagedBlockDelete{Number: number, Hash: hash})
-			continue
-		}
-		if canonical.Hash != hash {
-			// Proven non-canonical mismatch: safely ignore.
-			continue
-		}
-		committed = append(committed, rawdb.SyncStagedBlockDelete{Number: number, Hash: hash})
-		if number > maxCommittedNum {
-			maxCommittedNum = number
-			maxCommittedHash = hash
-		}
-	}
-	if len(committed) == 0 && len(unresolved) == 0 {
-		return
 	}
 
 	ss.mu.Lock()
@@ -5448,71 +5501,95 @@ func (ss *SyncService) releaseImportingBlocksForDrain(drainGen uint64, drainEpoc
 		}
 	}
 	reconcileNeeded := false
-	if ss.syncing.Load() && !ss.stopping.Load() && !ss.pause.Paused() {
+	if !ss.stopping.Load() && !ss.pause.Paused() {
+		active := ss.syncing.Load()
 		curOwnerGen := ss.sessionGen
 		ss.stageDiskMu.Lock()
-		deferredPreserve := ss.isDeferredRecoveryPreserveLocked(curOwnerGen)
-		allowUnowned := !ss.preserveStagedOnStop.Load() || deferredPreserve
-		enqueueCandidates := func(cands []rawdb.SyncStagedBlockDelete, adoptStaleOwner bool) {
-			for _, del := range cands {
-				owner, hasOwner := ss.stagedDiskOwner[del.Number]
-				if hasOwner {
-					if owner.hash != del.Hash {
-						continue
-					}
-					if owner.preserved && !deferredPreserve {
-						continue
-					}
-					if owner.sessionGen == curOwnerGen {
-						ss.mergePendingAsyncDeletesLocked([]rawdb.SyncStagedBlockDelete{del})
-						reconcileNeeded = true
-					} else if owner.sessionGen < curOwnerGen && allowUnowned {
-						// Beyond-window candidate still carrying a superseded
-						// session's owner entry: adopt committed rows into
-						// curOwnerGen (leaving unresolved owners untouched until
-						// canonical revalidation) while respecting hard preservation.
-						if adoptStaleOwner {
-							owner.sessionGen = curOwnerGen
-							ss.stagedDiskOwner[del.Number] = owner
+		if active && (len(committed) > 0 || len(unresolved) > 0) {
+			deferredPreserve := ss.isDeferredRecoveryPreserveLocked(curOwnerGen)
+			allowUnowned := !ss.preserveStagedOnStop.Load() || deferredPreserve
+			enqueueCandidates := func(cands []rawdb.SyncStagedBlockDelete, adoptStaleOwner bool, trackUnresolved bool) {
+				for _, del := range cands {
+					owner, hasOwner := ss.stagedDiskOwner[del.Number]
+					if hasOwner {
+						if owner.hash != del.Hash {
+							continue
 						}
+						if owner.preserved && !deferredPreserve {
+							continue
+						}
+						if owner.sessionGen == curOwnerGen {
+							ss.mergePendingAsyncDeletesLocked([]rawdb.SyncStagedBlockDelete{del})
+							if trackUnresolved {
+								ss.markUnresolvedHandoffDeleteLocked(del)
+							}
+							reconcileNeeded = true
+						} else if owner.sessionGen < curOwnerGen && allowUnowned {
+							// Beyond-window candidate still carrying a superseded
+							// session's owner entry: adopt committed rows into
+							// curOwnerGen (leaving unresolved owners untouched until
+							// canonical revalidation) while respecting hard preservation.
+							if adoptStaleOwner {
+								owner.sessionGen = curOwnerGen
+								ss.stagedDiskOwner[del.Number] = owner
+							}
+							ss.mergePendingAsyncDeletesLocked([]rawdb.SyncStagedBlockDelete{del})
+							if trackUnresolved {
+								ss.markUnresolvedHandoffDeleteLocked(del)
+							}
+							reconcileNeeded = true
+						}
+					} else if allowUnowned {
+						// Beyond-window candidate with no stagedDiskOwner entry:
+						// hand it off for hash-verified deletion under H's epoch
+						// while respecting hard preservation.
 						ss.mergePendingAsyncDeletesLocked([]rawdb.SyncStagedBlockDelete{del})
+						if trackUnresolved {
+							ss.markUnresolvedHandoffDeleteLocked(del)
+						}
 						reconcileNeeded = true
 					}
-				} else if allowUnowned {
-					// Beyond-window candidate with no stagedDiskOwner entry:
-					// hand it off for hash-verified deletion under H's epoch
-					// while respecting hard preservation.
-					ss.mergePendingAsyncDeletesLocked([]rawdb.SyncStagedBlockDelete{del})
-					reconcileNeeded = true
 				}
 			}
+			enqueueCandidates(committed, true, false)
+			enqueueCandidates(unresolved, false, true)
 		}
-		enqueueCandidates(committed, true)
-		enqueueCandidates(unresolved, false)
+		// Retain proven canonical diagnostic targets even across an inactive
+		// failover interval (when active==false) so replacement startup H2
+		// revalidates and reconciles them instead of losing the target.
 		if maxCommittedNum > 0 {
 			if maxCommittedNum > ss.handoffCommittedNum ||
 				(maxCommittedNum == ss.handoffCommittedNum && ss.handoffCommittedHash == (tcommon.Hash{})) {
 				ss.handoffCommittedNum = maxCommittedNum
 				ss.handoffCommittedHash = maxCommittedHash
+				ss.handoffInconclusiveRetries = 0
 			}
-			ss.handoffReconcileNeeded = true
-			reconcileNeeded = true
-		} else if len(unresolved) > 0 && reconcileNeeded {
+			if active {
+				ss.handoffReconcileNeeded = true
+				reconcileNeeded = true
+			}
+		} else if active && len(unresolved) > 0 && reconcileNeeded {
 			ss.handoffReconcileNeeded = true
 		}
 		ss.stageDiskMu.Unlock()
 	}
+	// Clear ss.importingHash ONLY AFTER unresolvedHandoffDeletes protection is installed.
+	ss.importingHash = nil
+	importOwnedBlocksGauge.Update(0)
 	ss.mu.Unlock()
 	if reconcileNeeded {
 		ss.requestDrainAgain()
 	}
 }
 
+const maxHandoffInconclusiveRetries = 3
+
 // reconcileHandoffForEpoch reconciles sync diagnostic stage progress and flushes
 // committed staged-block deletes handed off from a superseded drain pass under
 // the current session's epoch before selecting the next import batch.
 // Returns (paused, retryPending): retryPending is true when a transient
-// canonical/diagnostic storage failure left the target retained for a later pass.
+// canonical/diagnostic storage failure or inconclusive canonical stage evidence
+// left the target retained for a later pass.
 func (ss *SyncService) reconcileHandoffForEpoch(expectedEpoch uint64, checkEpoch bool) (bool, bool) {
 	if ss == nil || ss.chain == nil {
 		return false, false
@@ -5540,6 +5617,7 @@ func (ss *SyncService) reconcileHandoffForEpoch(expectedEpoch uint64, checkEpoch
 			ss.handoffCommittedNum == targetNum && ss.handoffCommittedHash == targetHash {
 			ss.handoffCommittedNum = 0
 			ss.handoffCommittedHash = tcommon.Hash{}
+			ss.handoffInconclusiveRetries = 0
 			if clearFlag {
 				ss.handoffReconcileNeeded = false
 			}
@@ -5600,14 +5678,34 @@ func (ss *SyncService) reconcileHandoffForEpoch(expectedEpoch uint64, checkEpoch
 			if transientCanonicalErr {
 				diagRetryPending = true
 			} else if !canonicalProven {
-				// Canonical stages do not prove this target (absent/behind/mismatch);
-				// retire without spinning.
-				clearTarget(true)
+				// Target's canonical hash matched, yet canonical stage evidence is
+				// temporarily incomplete (e.g. concurrent fork-switch rewind/restore).
+				// Retain & yield up to maxHandoffInconclusiveRetries before retiring
+				// permanently inconsistent synthetic DBs.
+				ss.stageDiskMu.Lock()
+				if (!checkEpoch || ss.pendingAsyncDeleteEpoch == expectedEpoch) &&
+					ss.handoffCommittedNum == targetNum && ss.handoffCommittedHash == targetHash {
+					ss.handoffInconclusiveRetries++
+					if ss.handoffInconclusiveRetries < maxHandoffInconclusiveRetries {
+						diagRetryPending = true
+					} else {
+						ss.handoffReconcileNeeded = false
+						ss.handoffCommittedNum = 0
+						ss.handoffCommittedHash = tcommon.Hash{}
+						ss.handoffInconclusiveRetries = 0
+					}
+				}
+				ss.stageDiskMu.Unlock()
 			} else {
+				var curHeadNum uint64
+				if head := ss.chain.CurrentBlock(); head != nil {
+					curHeadNum = head.Number()
+				}
 				ss.stageDiskMu.Lock()
 				if !checkEpoch || ss.pendingAsyncDeleteEpoch == expectedEpoch {
 					var rowsToWrite []rawdb.StageProgress
 					readOK := true
+					aheadUnverified := false
 					for _, pair := range stagePairs {
 						existing, rowOK, err := rawdb.ReadStageProgressRow(db, pair.sync)
 						if err != nil {
@@ -5622,15 +5720,43 @@ func (ss *SyncService) reconcileHandoffForEpoch(expectedEpoch uint64, checkEpoch
 								BlockHash:    targetHash,
 								HasBlockHash: true,
 							})
+							continue
+						}
+						if existing.BlockNum > targetNum {
+							// Validate ahead coverage before acknowledging it:
+							// preserve valid higher hash-bound rows, repair
+							// unbound or canonically mismatched rows to proven
+							// targetNum, and retain on transient lookup error.
+							if !existing.HasBlockHash {
+								rowsToWrite = append(rowsToWrite, rawdb.StageProgress{
+									Stage:        pair.sync,
+									BlockNum:     targetNum,
+									BlockHash:    targetHash,
+									HasBlockHash: true,
+								})
+							} else if existing.BlockNum <= curHeadNum {
+								canonRow, okRow := ss.chain.BlockIDByNumber(existing.BlockNum)
+								if !okRow {
+									aheadUnverified = true
+								} else if canonRow.Hash != existing.BlockHash {
+									rowsToWrite = append(rowsToWrite, rawdb.StageProgress{
+										Stage:        pair.sync,
+										BlockNum:     targetNum,
+										BlockHash:    targetHash,
+										HasBlockHash: true,
+									})
+								}
+							}
 						}
 					}
-					if !readOK {
+					if !readOK || aheadUnverified {
 						diagRetryPending = true
 					} else if len(rowsToWrite) == 0 {
 						if ss.handoffCommittedNum == targetNum && ss.handoffCommittedHash == targetHash {
 							ss.handoffReconcileNeeded = false
 							ss.handoffCommittedNum = 0
 							ss.handoffCommittedHash = tcommon.Hash{}
+							ss.handoffInconclusiveRetries = 0
 						}
 					} else if err := rawdb.WriteStageProgressRows(db, rowsToWrite); err != nil {
 						syncLog.Warn("Reconcile handoff sync stage progress failed", "block", targetNum, "hash", targetHash, "err", err)
@@ -5639,6 +5765,7 @@ func (ss *SyncService) reconcileHandoffForEpoch(expectedEpoch uint64, checkEpoch
 						ss.handoffReconcileNeeded = false
 						ss.handoffCommittedNum = 0
 						ss.handoffCommittedHash = tcommon.Hash{}
+						ss.handoffInconclusiveRetries = 0
 					}
 				}
 				ss.stageDiskMu.Unlock()
@@ -6886,12 +7013,17 @@ func (a syncImportedBatchProgressApplier) WriteImportedSyncProgressAndReady(dele
 }
 
 func (ss *SyncService) splitCommittedSyncDeletes(candidates []rawdb.SyncStagedBlockDelete) (committed, uncommitted []rawdb.SyncStagedBlockDelete) {
+	committed, uncommitted, _ = ss.splitSyncDeleteCandidates(candidates)
+	return committed, uncommitted
+}
+
+func (ss *SyncService) splitSyncDeleteCandidates(candidates []rawdb.SyncStagedBlockDelete) (committed, uncommitted, nonCanonical []rawdb.SyncStagedBlockDelete) {
 	if ss == nil || ss.chain == nil || len(candidates) == 0 {
-		return nil, candidates
+		return nil, candidates, nil
 	}
 	head := ss.chain.CurrentBlock()
 	if head == nil {
-		return nil, candidates
+		return nil, candidates, nil
 	}
 	headNum := head.Number()
 	for _, del := range candidates {
@@ -6899,15 +7031,17 @@ func (ss *SyncService) splitCommittedSyncDeletes(candidates []rawdb.SyncStagedBl
 			if canonical, ok := ss.chain.BlockIDByNumber(del.Number); ok {
 				if canonical.Hash == del.Hash {
 					committed = append(committed, del)
+				} else {
+					// Non-canonical (replaced/reorged) entries at or below head are
+					// permanently obsolete and retired instead of retained forever.
+					nonCanonical = append(nonCanonical, del)
 				}
-				// Non-canonical (replaced/reorged) entries at or below head are
-				// permanently obsolete and retired instead of retained forever.
 				continue
 			}
 		}
 		uncommitted = append(uncommitted, del)
 	}
-	return committed, uncommitted
+	return committed, uncommitted, nonCanonical
 }
 
 func (ss *SyncService) writeAsyncImportedSyncProgress(deletes []rawdb.SyncStagedBlockDelete, rows []rawdb.StageProgress, pending *[]rawdb.SyncStagedBlockDelete, clearReady bool) (rawdb.SyncImportProgressWriteResult, syncdl.StagedBodyReadyProgressRefresh) {
@@ -7059,27 +7193,107 @@ func (ss *SyncService) removePendingAsyncDeleteByNumLocked(num uint64) {
 }
 
 func (ss *SyncService) removePendingAsyncDeletesThroughLocked(head uint64) {
-	if len(ss.pendingAsyncDeletes) == 0 {
-		return
+	if len(ss.pendingAsyncDeletes) > 0 {
+		for num, hashes := range ss.pendingAsyncDeletes {
+			if num <= head {
+				ss.pendingAsyncDeleteCount -= len(hashes)
+				delete(ss.pendingAsyncDeletes, num)
+			}
+		}
 	}
-	for num, hashes := range ss.pendingAsyncDeletes {
-		if num <= head {
-			ss.pendingAsyncDeleteCount -= len(hashes)
-			delete(ss.pendingAsyncDeletes, num)
+	if len(ss.unresolvedHandoffDeletes) > 0 {
+		for num, hashes := range ss.unresolvedHandoffDeletes {
+			if num <= head {
+				ss.unresolvedHandoffDeleteCount -= len(hashes)
+				delete(ss.unresolvedHandoffDeletes, num)
+			}
 		}
 	}
 }
 
 func (ss *SyncService) removePendingAsyncDeletesFromLocked(from uint64) {
-	if len(ss.pendingAsyncDeletes) == 0 {
-		return
-	}
-	for num, hashes := range ss.pendingAsyncDeletes {
-		if num >= from {
-			ss.pendingAsyncDeleteCount -= len(hashes)
-			delete(ss.pendingAsyncDeletes, num)
+	if len(ss.pendingAsyncDeletes) > 0 {
+		for num, hashes := range ss.pendingAsyncDeletes {
+			if num >= from {
+				ss.pendingAsyncDeleteCount -= len(hashes)
+				delete(ss.pendingAsyncDeletes, num)
+			}
 		}
 	}
+	if len(ss.unresolvedHandoffDeletes) > 0 {
+		for num, hashes := range ss.unresolvedHandoffDeletes {
+			if num >= from {
+				ss.unresolvedHandoffDeleteCount -= len(hashes)
+				delete(ss.unresolvedHandoffDeletes, num)
+			}
+		}
+	}
+}
+
+func (ss *SyncService) markUnresolvedHandoffDeleteLocked(del rawdb.SyncStagedBlockDelete) {
+	if del.Number == 0 {
+		return
+	}
+	if ss.unresolvedHandoffDeletes == nil {
+		ss.unresolvedHandoffDeletes = make(map[uint64]map[tcommon.Hash]struct{})
+	}
+	hashes := ss.unresolvedHandoffDeletes[del.Number]
+	if hashes == nil {
+		if ss.unresolvedHandoffDeleteCount >= maxPendingAsyncStagedDeletes {
+			return
+		}
+		hashes = make(map[tcommon.Hash]struct{}, 1)
+		ss.unresolvedHandoffDeletes[del.Number] = hashes
+	}
+	if _, exists := hashes[del.Hash]; !exists {
+		if ss.unresolvedHandoffDeleteCount >= maxPendingAsyncStagedDeletes {
+			return
+		}
+		hashes[del.Hash] = struct{}{}
+		ss.unresolvedHandoffDeleteCount++
+	}
+}
+
+func (ss *SyncService) hasUnresolvedHandoffDeleteLocked(num uint64, hash tcommon.Hash) bool {
+	if len(ss.unresolvedHandoffDeletes) == 0 {
+		return false
+	}
+	hashes, ok := ss.unresolvedHandoffDeletes[num]
+	if !ok {
+		return false
+	}
+	if hash == (tcommon.Hash{}) {
+		return len(hashes) > 0
+	}
+	_, exists := hashes[hash]
+	return exists
+}
+
+func (ss *SyncService) removeUnresolvedHandoffDeleteLocked(num uint64, hash tcommon.Hash) {
+	if len(ss.unresolvedHandoffDeletes) == 0 {
+		return
+	}
+	hashes, ok := ss.unresolvedHandoffDeletes[num]
+	if !ok {
+		return
+	}
+	if hash == (tcommon.Hash{}) {
+		ss.unresolvedHandoffDeleteCount -= len(hashes)
+		delete(ss.unresolvedHandoffDeletes, num)
+		return
+	}
+	if _, exists := hashes[hash]; exists {
+		delete(hashes, hash)
+		ss.unresolvedHandoffDeleteCount--
+		if len(hashes) == 0 {
+			delete(ss.unresolvedHandoffDeletes, num)
+		}
+	}
+}
+
+func (ss *SyncService) clearUnresolvedHandoffDeletesLocked() {
+	clear(ss.unresolvedHandoffDeletes)
+	ss.unresolvedHandoffDeleteCount = 0
 }
 
 func (ss *SyncService) snapshotPendingAsyncDeletesLocked() []rawdb.SyncStagedBlockDelete {
@@ -7153,15 +7367,16 @@ func (ss *SyncService) flushPendingAsyncStagedDeletesForEpoch(pending *[]rawdb.S
 	ss.pendingAsyncDeleteCount = 0
 	ss.stageDiskMu.Unlock()
 
-	committed, uncommitted := ss.splitCommittedSyncDeletes(combined)
+	committed, uncommitted, nonCanonical := ss.splitSyncDeleteCandidates(combined)
 	if hook := ss.testAfterSplitAsyncDeletes.Load(); hook != nil && *hook != nil {
 		(*hook)()
 	}
 
 	var (
-		overflow      bool
-		overflowCount int
-		sampleNum     uint64
+		overflow        bool
+		overflowCount   int
+		sampleNum       uint64
+		rearmForHandoff bool
 	)
 	ss.stageDiskMu.Lock()
 	if ss.pendingAsyncDeleteEpoch != startEpoch {
@@ -7171,14 +7386,26 @@ func (ss *SyncService) flushPendingAsyncStagedDeletesForEpoch(pending *[]rawdb.S
 		ss.stageDiskMu.Unlock()
 		return false, true
 	}
+	for _, del := range nonCanonical {
+		ss.removeUnresolvedHandoffDeleteLocked(del.Number, del.Hash)
+	}
 	var verifiedDeletes []rawdb.SyncStagedBlockDelete
 	var retryLater []rawdb.SyncStagedBlockDelete
+	var promotedNum uint64
+	var promotedHash tcommon.Hash
 	if len(committed) > 0 {
 		verifiedDeletes = make([]rawdb.SyncStagedBlockDelete, 0, len(committed))
 		currentGen := ss.sessionGenAtomic.Load()
 		hardPreserving := (ss.preserveStagedOnStop.Load() || ss.pause.Paused() || ss.stopping.Load()) &&
 			!ss.isDeferredRecoveryPreserveLocked(currentGen)
 		for _, del := range committed {
+			if ss.hasUnresolvedHandoffDeleteLocked(del.Number, del.Hash) {
+				ss.removeUnresolvedHandoffDeleteLocked(del.Number, del.Hash)
+				if del.Number > promotedNum {
+					promotedNum = del.Number
+					promotedHash = del.Hash
+				}
+			}
 			if hardPreserving {
 				// Hard preservation is active (pause/stop/preserve without an
 				// active same-generation deferred recovery handoff): protect
@@ -7216,6 +7443,18 @@ func (ss *SyncService) flushPendingAsyncStagedDeletesForEpoch(pending *[]rawdb.S
 				continue
 			}
 			verifiedDeletes = append(verifiedDeletes, del)
+		}
+	}
+	if promotedNum > 0 {
+		if promotedNum > ss.handoffCommittedNum ||
+			(promotedNum == ss.handoffCommittedNum && ss.handoffCommittedHash == (tcommon.Hash{})) {
+			ss.handoffCommittedNum = promotedNum
+			ss.handoffCommittedHash = promotedHash
+			ss.handoffInconclusiveRetries = 0
+		}
+		if !ss.stopping.Load() && !ss.pause.Paused() {
+			ss.handoffReconcileNeeded = true
+			rearmForHandoff = ss.syncing.Load()
 		}
 	}
 	if len(verifiedDeletes) > 0 {
@@ -7262,6 +7501,10 @@ func (ss *SyncService) flushPendingAsyncStagedDeletesForEpoch(pending *[]rawdb.S
 		ss.writeSyncBodiesReadyProgress()
 	}
 	ss.stageDiskMu.Unlock()
+
+	if rearmForHandoff && !overflow {
+		ss.requestDrainAgain()
+	}
 
 	if overflow {
 		if hook := ss.testBeforeOverflowPauseLock.Load(); hook != nil && *hook != nil {
@@ -7766,10 +8009,13 @@ func (ss *SyncService) deleteAllSyncBodiesForGen(expectedGen uint64) error {
 		clear(ss.stagedDiskOwner)
 		clear(ss.pendingAsyncDeletes)
 		ss.pendingAsyncDeleteCount = 0
+		ss.clearUnresolvedHandoffDeletesLocked()
 		ss.pendingAsyncDeleteEpoch++
+		// Staged-body resets do not advance the 4 sync diagnostic stages.
+		// Clear handoffReconcileNeeded while inactive, but retain
+		// handoffCommittedNum/Hash so replacement startup revalidates any
+		// still-canonical diagnostic gap.
 		ss.handoffReconcileNeeded = false
-		ss.handoffCommittedNum = 0
-		ss.handoffCommittedHash = tcommon.Hash{}
 	}
 	return firstErr
 }

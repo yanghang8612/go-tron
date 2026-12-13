@@ -232,8 +232,9 @@ type peerState struct {
 }
 
 type advReqEntry struct {
-	sentAt time.Time
-	seq    uint64
+	sentAt      time.Time
+	seq         uint64
+	provisional bool
 }
 
 type advReqOrderEntry struct {
@@ -772,12 +773,28 @@ func (ps *peerState) hasAdvReceived(invType corepb.Inventory_InventoryType, hash
 	return hasBoundedSpreadKey(&ps.advRecvMu, &ps.advRecvA, &ps.advRecvB, advSpreadKey{invType: invType, hash: hash})
 }
 
+// recordAdvBlockOffer records an advertised block offer from this peer under
+// canonical leaf lock order ps.advReqMu -> ps.advBlockMu. If a provisional
+// (pre-send) BLOCK request seq is already registered for hash, the replacement
+// offer is installed directly as consumed+deferred under that seq so acceptance
+// of the provisional send atomically consumes pre-send replacement offers even
+// if handleInventory pauses before consumeAdvBlockOfferAt, while dispatch
+// failure restores the latest deferred offer via restoreAdvBlockOfferForSeq.
 func (ps *peerState) recordAdvBlockOffer(hash tcommon.Hash, blockNum uint64, now time.Time) {
 	if ps == nil {
 		return
 	}
+	ps.advReqMu.Lock()
+	req, hasLiveReq := ps.advRequestedBlk[hash]
+	deferToSeq := uint64(0)
+	if hasLiveReq && req.provisional && req.seq != 0 {
+		deferToSeq = req.seq
+	}
 	ps.advBlockMu.Lock()
-	defer ps.advBlockMu.Unlock()
+	defer func() {
+		ps.advBlockMu.Unlock()
+		ps.advReqMu.Unlock()
+	}()
 	if ps.advBlockOffers == nil {
 		ps.advBlockOffers = make(map[tcommon.Hash]advBlockOffer)
 	}
@@ -817,9 +834,10 @@ func (ps *peerState) recordAdvBlockOffer(hash tcommon.Hash, blockNum uint64, now
 	}
 	ps.advBlockOfferNextGen++
 	ps.advBlockOffers[hash] = advBlockOffer{
-		offeredAt: now,
-		gen:       ps.advBlockOfferNextGen,
-		consumed:  false,
+		offeredAt:        now,
+		gen:              ps.advBlockOfferNextGen,
+		consumed:         deferToSeq != 0,
+		deferredByReqSeq: deferToSeq,
 	}
 	if blockNum > 0 {
 		ps.appendAdvBlockHeightLocked(blockNum, now)
@@ -913,7 +931,7 @@ func (ps *peerState) restoreAdvBlockOfferIfGen(hash tcommon.Hash, offeredAt time
 			entry.consumed = false
 			entry.deferredByReqSeq = 0
 			ps.advBlockOffers[hash] = entry
-		} else if req.seq != 0 {
+		} else if req.provisional && req.seq != 0 {
 			entry.deferredByReqSeq = req.seq
 			ps.advBlockOffers[hash] = entry
 		}
@@ -956,8 +974,8 @@ func (ps *peerState) restoreAdvBlockOfferForSeq(hash tcommon.Hash, offeredAt tim
 }
 
 // clearDeferredAdvBlockOfferForSeq clears any deferred-offer marker bound to
-// reqSeq without restoring the offer (used when reqSeq settles successfully or
-// aborts with restoreOffer == false).
+// reqSeq without restoring the offer (used when reqSeq aborts with
+// restoreOffer == false).
 func (ps *peerState) clearDeferredAdvBlockOfferForSeq(hash tcommon.Hash, reqSeq uint64) {
 	if ps == nil || reqSeq == 0 {
 		return
@@ -968,6 +986,30 @@ func (ps *peerState) clearDeferredAdvBlockOfferForSeq(hash tcommon.Hash, reqSeq 
 		ps.advBlockOffers[hash] = entry
 	}
 	ps.advBlockMu.Unlock()
+}
+
+// settleAdvRequestAccepted transitions provisional BLOCK request reqSeq to
+// accepted (provisional=false) and clears any deferred-offer marker bound to
+// reqSeq in one atomic ps.advReqMu -> ps.advBlockMu critical section.
+// Intervening pre-send offers were installed as consumed+deferred under reqSeq
+// and stay consumed; genuinely post-send INVs arriving afterward see
+// provisional==false and install fresh offers.
+func (ps *peerState) settleAdvRequestAccepted(hash tcommon.Hash, reqSeq uint64) {
+	if ps == nil || reqSeq == 0 {
+		return
+	}
+	ps.advReqMu.Lock()
+	if req, ok := ps.advRequestedBlk[hash]; ok && req.seq == reqSeq {
+		req.provisional = false
+		ps.advRequestedBlk[hash] = req
+	}
+	ps.advBlockMu.Lock()
+	if entry, ok := ps.advBlockOffers[hash]; ok && entry.deferredByReqSeq == reqSeq {
+		entry.deferredByReqSeq = 0
+		ps.advBlockOffers[hash] = entry
+	}
+	ps.advBlockMu.Unlock()
+	ps.advReqMu.Unlock()
 }
 
 // claimAdvBlockOfferAndRecordRequest atomically verifies per-peer BLOCK request
@@ -1018,7 +1060,7 @@ func (ps *peerState) claimAdvBlockOfferAndRecordRequest(hash tcommon.Hash, now t
 
 	ps.advReqNextSeq++
 	seq := ps.advReqNextSeq
-	ps.advRequestedBlk[hash] = advReqEntry{sentAt: now, seq: seq}
+	ps.advRequestedBlk[hash] = advReqEntry{sentAt: now, seq: seq, provisional: true}
 	ps.advReqBlkOrder = append(ps.advReqBlkOrder, advReqOrderEntry{hash: hash, seq: seq})
 	ps.advReqBlkMeta.recordInsert(now)
 	ps.advBlockMu.Unlock()
@@ -3357,7 +3399,7 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 		}
 		return keepAfterRollback
 	}
-	bestPS.clearDeferredAdvBlockOfferForSeq(hash, reqSeq)
+	bestPS.settleAdvRequestAccepted(hash, reqSeq)
 	// Promote this hedge from provisional to accepted and detach h.inFlightBlock
 	// ONLY when settled accepted attempts reach maxHedgedBlockAttempts so reverse
 	// settlement (hedges succeeding before a provisional primary fails) never
@@ -3496,6 +3538,14 @@ func (ps *peerState) recordAdvRequest(hash tcommon.Hash, now time.Time) {
 }
 
 func (ps *peerState) recordAdvRequestForType(invType corepb.Inventory_InventoryType, hash tcommon.Hash, now time.Time) (uint64, bool) {
+	return ps.recordAdvRequestForTypeWithProvisional(invType, hash, now, false)
+}
+
+func (ps *peerState) recordProvisionalAdvBlockRequest(hash tcommon.Hash, now time.Time) (uint64, bool) {
+	return ps.recordAdvRequestForTypeWithProvisional(corepb.Inventory_BLOCK, hash, now, true)
+}
+
+func (ps *peerState) recordAdvRequestForTypeWithProvisional(invType corepb.Inventory_InventoryType, hash tcommon.Hash, now time.Time, provisional bool) (uint64, bool) {
 	if ps == nil {
 		return 0, false
 	}
@@ -3519,7 +3569,7 @@ func (ps *peerState) recordAdvRequestForType(invType corepb.Inventory_InventoryT
 		}
 		ps.advReqNextSeq++
 		seq := ps.advReqNextSeq
-		ps.advRequestedBlk[hash] = advReqEntry{sentAt: now, seq: seq}
+		ps.advRequestedBlk[hash] = advReqEntry{sentAt: now, seq: seq, provisional: provisional}
 		ps.advReqBlkOrder = append(ps.advReqBlkOrder, advReqOrderEntry{hash: hash, seq: seq})
 		ps.advReqBlkMeta.recordInsert(now)
 		return seq, true
@@ -5224,7 +5274,7 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 			// Atomically check-and-put per-peer request tracking (matching Java
 			// AdvService.java:357-369 / PeerConnection.java:443-449): skip already-
 			// outstanding IDs so a failed retry can never erase an earlier request.
-			reqSeq, inserted := ps.recordAdvRequestForType(corepb.Inventory_BLOCK, hash, now)
+			reqSeq, inserted := ps.recordProvisionalAdvBlockRequest(hash, now)
 			if !inserted {
 				if fb != nil {
 					h.rollbackPrimaryTrackedInFlight(fb, peer)
@@ -5305,7 +5355,7 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 		if peerTrySend(peer, p2p.MsgFetchInvData, data) {
 			if inv.Type == corepb.Inventory_BLOCK {
 				for hash, reqSeq := range recordedReqSeqs {
-					ps.clearDeferredAdvBlockOfferForSeq(hash, reqSeq)
+					ps.settleAdvRequestAccepted(hash, reqSeq)
 				}
 			}
 			if trackedInFlight != nil {
