@@ -399,9 +399,16 @@ func (e *EthAPI) GetBalance(ctx context.Context, addrHex string, block *blockNum
 }
 
 // GetTransactionCount serves eth_getTransactionCount: TRON has no nonces, so it
-// is always 0. The address/block params are accepted for client compatibility
-// and ignored, exactly as the legacy handler did.
-func (e *EthAPI) GetTransactionCount(_ string, _ *blockNumberOrHashArg) string { return "0x0" }
+// is always 0. When an EIP-1898 blockHash selector is supplied, validate that
+// the target block exists and is canonical before returning "0x0".
+func (e *EthAPI) GetTransactionCount(_ string, block *blockNumberOrHashArg) (string, error) {
+	if block != nil && block.blockHash != nil {
+		if _, _, err := e.resolveBlock(block); err != nil {
+			return "", err
+		}
+	}
+	return "0x0", nil
+}
 
 // GetCode serves eth_getCode: the contract bytecode as 0x-hex (live or archive).
 func (e *EthAPI) GetCode(ctx context.Context, addrHex string, block *blockNumberOrHashArg) (string, error) {
@@ -855,13 +862,10 @@ func (e *EthAPI) UninstallFilter(id string) bool {
 }
 
 // GetFilterChanges serves eth_getFilterChanges: new items since the last poll.
-// An unknown filter id is an error (matching the legacy "filter not found").
+// Unknown filters return "filter not found"; filters that exceeded max pending
+// items are removed and return a -32005 overflow error rather than truncated data.
 func (e *EthAPI) GetFilterChanges(id string) (interface{}, error) {
-	result, ok := e.filters.GetFilterChanges(id)
-	if !ok {
-		return nil, fmt.Errorf("filter not found")
-	}
-	return result, nil
+	return e.filters.GetFilterChangesChecked(id)
 }
 
 // GetFilterLogs serves eth_getFilterLogs: all logs matching a log filter id,

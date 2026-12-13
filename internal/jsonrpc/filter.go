@@ -41,6 +41,8 @@ type filter struct {
 	lastPoll      time.Time
 	pendingLogs   []*RPCLog
 	pendingHashes []string
+	overflowed    bool
+	overflowLimit int
 }
 
 // FilterManager tracks active eth_newFilter / eth_newBlockFilter subscriptions.
@@ -214,10 +216,17 @@ func (fm *FilterManager) publish(event FilterBlockEvent) {
 	fm.mu.Lock()
 	maxPending := fm.maxPendingItems
 	for _, f := range fm.filters {
+		if f.overflowed {
+			continue
+		}
 		switch f.kind {
 		case filterKindBlock:
 			if !event.Removed && event.Block != nil {
-				if maxPending <= 0 || len(f.pendingHashes) < maxPending {
+				if maxPending > 0 && len(f.pendingHashes) >= maxPending {
+					f.overflowed = true
+					f.overflowLimit = maxPending
+					f.pendingHashes = nil
+				} else {
 					f.pendingHashes = append(f.pendingHashes, hashHex)
 				}
 			}
@@ -229,12 +238,16 @@ func (fm *FilterManager) publish(event FilterBlockEvent) {
 				continue
 			}
 			for _, log := range event.Logs {
+				if !f.compiled.matchesLog(log) {
+					continue
+				}
 				if maxPending > 0 && len(f.pendingLogs) >= maxPending {
+					f.overflowed = true
+					f.overflowLimit = maxPending
+					f.pendingLogs = nil
 					break
 				}
-				if f.compiled.matchesLog(log) {
-					f.pendingLogs = append(f.pendingLogs, log)
-				}
+				f.pendingLogs = append(f.pendingLogs, log)
 			}
 		}
 	}
@@ -252,6 +265,9 @@ func (fm *FilterManager) publish(event FilterBlockEvent) {
 func (fm *FilterManager) eventDemand() (block, logs bool) {
 	fm.mu.Lock()
 	for _, f := range fm.filters {
+		if f.overflowed {
+			continue
+		}
 		switch f.kind {
 		case filterKindBlock:
 			block = true
@@ -357,13 +373,22 @@ func (fm *FilterManager) UninstallFilter(id string) bool {
 	return true
 }
 
-// GetFilterChanges returns and clears accumulated changes since last poll.
-func (fm *FilterManager) GetFilterChanges(id string) (interface{}, bool) {
+// GetFilterChangesChecked returns and clears accumulated changes since last
+// poll. If the filter exceeded maxPendingItems, it deletes the filter and
+// returns a -32005 overflow error rather than silently truncated data.
+func (fm *FilterManager) GetFilterChangesChecked(id string) (interface{}, error) {
 	fm.mu.Lock()
 	defer fm.mu.Unlock()
 	f, ok := fm.filters[id]
 	if !ok {
-		return nil, false
+		return nil, fmt.Errorf("filter not found")
+	}
+	if f.overflowed {
+		limit := f.overflowLimit
+		delete(fm.filters, id)
+		return nil, &limitExceededRPCError{
+			message: fmt.Sprintf("filter %s exceeded max pending items (%d); recreate filter", id, limit),
+		}
 	}
 	f.lastPoll = time.Now()
 	switch f.kind {
@@ -373,16 +398,27 @@ func (fm *FilterManager) GetFilterChanges(id string) (interface{}, bool) {
 		if hashes == nil {
 			hashes = []string{}
 		}
-		return hashes, true
+		return hashes, nil
 	case filterKindLog:
 		logs := f.pendingLogs
 		f.pendingLogs = nil
 		if logs == nil {
 			logs = []*RPCLog{}
 		}
-		return logs, true
+		return logs, nil
 	}
-	return nil, false
+	return nil, fmt.Errorf("filter not found")
+}
+
+// GetFilterChanges returns and clears accumulated changes since last poll.
+// Returns (nil, false) if the filter is unknown or overflowed (deleting the
+// overflowed filter so callers never observe silently truncated data).
+func (fm *FilterManager) GetFilterChanges(id string) (interface{}, bool) {
+	res, err := fm.GetFilterChangesChecked(id)
+	if err != nil {
+		return nil, false
+	}
+	return res, true
 }
 
 // GetFilterLogs returns all current logs matching a log filter (ignores accumulated).

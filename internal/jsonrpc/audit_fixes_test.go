@@ -309,6 +309,23 @@ func TestAPI30_EIP1898BlockSelectorObjects(t *testing.T) {
 		t.Fatalf("expected -32602 for empty selector, got %+v", errObj)
 	}
 
+	// 6b. eth_getTransactionCount validates EIP-1898 blockHash selectors (unknown/non-canonical rejected).
+	if res, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":61,"method":"eth_getTransactionCount","params":["`+freezeContractAddr20+`",{"blockHash":"`+canonHashHex+`"}]}`); errObj != nil || string(res) != `"0x0"` {
+		t.Fatalf("eth_getTransactionCount(canon blockHash) = (%s, %+v), want \"0x0\"", res, errObj)
+	}
+	if res, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":62,"method":"eth_getTransactionCount","params":["`+freezeContractAddr20+`",{"blockNumber":"0x64"}]}`); errObj != nil || string(res) != `"0x0"` {
+		t.Fatalf("eth_getTransactionCount(blockNumber) = (%s, %+v), want \"0x0\"", res, errObj)
+	}
+	if res, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":63,"method":"eth_getTransactionCount","params":["`+freezeContractAddr20+`"]}`); errObj != nil || string(res) != `"0x0"` {
+		t.Fatalf("eth_getTransactionCount(omitted block) = (%s, %+v), want \"0x0\"", res, errObj)
+	}
+	if _, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":64,"method":"eth_getTransactionCount","params":["`+freezeContractAddr20+`",{"blockHash":"`+unknownHash+`"}]}`); errObj == nil {
+		t.Fatal("eth_getTransactionCount expected error for unknown blockHash")
+	}
+	if _, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":65,"method":"eth_getTransactionCount","params":["`+freezeContractAddr20+`",{"blockHash":"`+forkHashHex+`"}]}`); errObj == nil {
+		t.Fatal("eth_getTransactionCount expected error for non-canonical fork blockHash")
+	}
+
 	// 7. Mid-call reorg after initial canonical check must be rejected (Defect 11).
 	var reorged atomic.Bool
 	reorgBe := &midCallReorgBackend{
@@ -545,6 +562,61 @@ func TestAPI20_ServerStopIdempotentWithoutStartAndClosesActiveWS(t *testing.T) {
 	}
 	if elapsed := time.Since(stopStart); elapsed > time.Second {
 		t.Fatalf("rlSrv.Stop blocked for %v while WS reader waited on rate limiter", elapsed)
+	}
+
+	// 3b. WS handshake blocked inside AcquireJSONRPC (permit held BEFORE dial) unblocks promptly (<1s) on Stop().
+	rlMgr2, err := ratelimit.NewManager(rlCfg)
+	if err != nil {
+		t.Fatalf("ratelimit.NewManager 2: %v", err)
+	}
+	hsSrv := jsonrpc.NewServerWithOptions(&wsTestBackend{}, 0, jsonrpc.ServerOptions{
+		RateLimiter: rlMgr2,
+	})
+	if err := hsSrv.Start(); err != nil {
+		t.Fatalf("hsSrv.Start: %v", err)
+	}
+	holdRelease2, _, ok := rlMgr2.AcquireJSONRPC(context.Background(), "127.0.0.1")
+	if !ok {
+		t.Fatal("failed to acquire handshake test permit")
+	}
+	defer func() {
+		if holdRelease2 != nil {
+			holdRelease2()
+		}
+	}()
+
+	type dialOutcome struct {
+		resp *http.Response
+		err  error
+	}
+	dialCh := make(chan dialOutcome, 1)
+	go func() {
+		c, httpResp, dialErr := websocket.DefaultDialer.Dial("ws://"+hsSrv.ListenAddr(), nil)
+		if c != nil {
+			_ = c.Close()
+		}
+		dialCh <- dialOutcome{resp: httpResp, err: dialErr}
+	}()
+	// Give the dial handshake time to enter AcquireJSONRPC before stopping.
+	time.Sleep(50 * time.Millisecond)
+
+	hsStopStart := time.Now()
+	if err := hsSrv.Stop(); err != nil {
+		t.Fatalf("hsSrv.Stop: %v", err)
+	}
+	if elapsed := time.Since(hsStopStart); elapsed > time.Second {
+		t.Fatalf("hsSrv.Stop blocked for %v while WS handshake waited on rate limiter", elapsed)
+	}
+	select {
+	case out := <-dialCh:
+		if out.err == nil {
+			t.Fatal("expected WS handshake dial to fail on server stop")
+		}
+		if out.resp != nil && out.resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("WS handshake status on stop = %d, want 503", out.resp.StatusCode)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WS handshake dial did not unblock within 1s after hsSrv.Stop()")
 	}
 
 	// 4. Defect 8: End-to-end WS post-unsubscribe silence under continuous notify blasts.
@@ -1208,7 +1280,166 @@ func TestAPI32_API33_BlockAndTransactionJavaParity(t *testing.T) {
 		if _, errObj := postRPC(t, badTxTS.URL, `{"jsonrpc":"2.0","id":5,"method":"eth_getTransactionByHash","params":["`+tx1Hash+`"]}`); errObj == nil {
 			t.Fatal("expected error when txInfo block number mismatches containing block")
 		}
+
+		// Same-height replacement block containing identical tx IDs (reorg between
+		// block lookup and receipt lookup) must be caught by post-receipt canonical check.
+		blkReplacement := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:           77,
+					Timestamp:        1_700_000_099_000, // different hash at same height
+					ParentHash:       make([]byte, 32),
+					TxTrieRoot:       txTrieRoot[:],
+					AccountStateRoot: make([]byte, 32),
+					WitnessAddress:   owner[:],
+				},
+			},
+			Transactions: []*corepb.Transaction{txTransfer, txTrigger, txCreate},
+		})
+		if blkReplacement.Hash() == blk.Hash() {
+			t.Fatal("expected distinct replacement block hash")
+		}
+		replacementInfos := []*corepb.TransactionInfo{
+			{Id: blk.Transactions()[0].Hash().Bytes(), BlockNumber: 77, Receipt: &corepb.ResourceReceipt{EnergyUsageTotal: 999}},
+			{Id: blk.Transactions()[1].Hash().Bytes(), BlockNumber: 77, Receipt: &corepb.ResourceReceipt{EnergyUsageTotal: 88888}},
+			{Id: blk.Transactions()[2].Hash().Bytes(), BlockNumber: 77, Receipt: &corepb.ResourceReceipt{EnergyUsageTotal: 77777}},
+		}
+		var blockSwitched atomic.Bool
+		reorgBlkBe := &sameHeightReceiptReorgBackend{
+			stubBackend: stubBackend{
+				blockNumber: 77,
+				gasPrice:    420,
+				getBlockByNumber: func(num uint64) (*types.Block, error) {
+					if num == 77 {
+						if blockSwitched.Load() {
+							return blkReplacement, nil
+						}
+						return blk, nil
+					}
+					return nil, nil
+				},
+			},
+			onFetchInfos: func() []*corepb.TransactionInfo {
+				blockSwitched.Store(true)
+				return replacementInfos
+			},
+		}
+		reorgBlkSrv := jsonrpc.NewServer(reorgBlkBe, 0)
+		defer reorgBlkSrv.Stop()
+		reorgBlkTS := httptest.NewServer(reorgBlkSrv.Handler())
+		defer reorgBlkTS.Close()
+
+		if _, errObj := postRPC(t, reorgBlkTS.URL, `{"jsonrpc":"2.0","id":6,"method":"eth_getBlockByNumber","params":["0x4d",false]}`); errObj == nil {
+			t.Fatal("expected error when same-height reorg replaces block with identical txs (hashesOnly)")
+		}
+		blockSwitched.Store(false)
+		if _, errObj := postRPC(t, reorgBlkTS.URL, `{"jsonrpc":"2.0","id":7,"method":"eth_getBlockByNumber","params":["0x4d",true]}`); errObj == nil {
+			t.Fatal("expected error when same-height reorg replaces block with identical txs (fullTx)")
+		}
+
+		var txSwitched atomic.Bool
+		reorgTxBe := &sameHeightReceiptReorgBackend{
+			stubBackend: stubBackend{
+				blockNumber: 77,
+				tx:          txTrigger,
+				txBlock:     blk,
+				txIndex:     1,
+				gasPrice:    420,
+				getBlockByNumber: func(num uint64) (*types.Block, error) {
+					if num == 77 {
+						if txSwitched.Load() {
+							return blkReplacement, nil
+						}
+						return blk, nil
+					}
+					return nil, nil
+				},
+			},
+			onFetchInfo: func() *corepb.TransactionInfo {
+				txSwitched.Store(true)
+				return replacementInfos[1]
+			},
+		}
+		reorgTxSrv := jsonrpc.NewServer(reorgTxBe, 0)
+		defer reorgTxSrv.Stop()
+		reorgTxTS := httptest.NewServer(reorgTxSrv.Handler())
+		defer reorgTxTS.Close()
+		if _, errObj := postRPC(t, reorgTxTS.URL, `{"jsonrpc":"2.0","id":8,"method":"eth_getTransactionByHash","params":["`+tx1Hash+`"]}`); errObj == nil {
+			t.Fatal("expected error when same-height reorg replaces tx block with identical tx ID")
+		}
+
+		// GasPriceAt error falls back to backend.GasPrice() (matching Java Wallet.getEnergyFee).
+		gpFallbackBe := &gasPriceAtErrBackend{
+			stubBackend: stubBackend{
+				blockNumber: 77,
+				block:       blk,
+				tx:          txTrigger,
+				txBlock:     blk,
+				txIndex:     1,
+				txInfo:      infos[1],
+				txInfos:     infos,
+				gasPrice:    420,
+			},
+			gasPriceAtErr: errors.New("state root unavailable"),
+		}
+		gpSrv := jsonrpc.NewServer(gpFallbackBe, 0)
+		defer gpSrv.Stop()
+		gpTS := httptest.NewServer(gpSrv.Handler())
+		defer gpTS.Close()
+
+		gpTxRaw, errObj := postRPC(t, gpTS.URL, `{"jsonrpc":"2.0","id":9,"method":"eth_getTransactionByHash","params":["`+tx1Hash+`"]}`)
+		if errObj != nil {
+			t.Fatalf("eth_getTransactionByHash should fallback on GasPriceAt error, got %+v", errObj)
+		}
+		var gpTx map[string]any
+		if err := json.Unmarshal(gpTxRaw, &gpTx); err != nil {
+			t.Fatal(err)
+		}
+		if gpTx["gasPrice"] != "0x1a4" {
+			t.Fatalf("fallback gasPrice = %v, want 0x1a4 (420)", gpTx["gasPrice"])
+		}
+		gpBlkRaw, errObj := postRPC(t, gpTS.URL, `{"jsonrpc":"2.0","id":10,"method":"eth_getBlockByNumber","params":["0x4d",true]}`)
+		if errObj != nil {
+			t.Fatalf("eth_getBlockByNumber(fullTx) should fallback on GasPriceAt error, got %+v", errObj)
+		}
+		var gpBlk map[string]any
+		if err := json.Unmarshal(gpBlkRaw, &gpBlk); err != nil {
+			t.Fatal(err)
+		}
+		gpBlkTxs := gpBlk["transactions"].([]any)
+		if gpBlkTxs[1].(map[string]any)["gasPrice"] != "0x1a4" {
+			t.Fatalf("fallback fullTx block gasPrice = %v, want 0x1a4 (420)", gpBlkTxs[1].(map[string]any)["gasPrice"])
+		}
 	})
+}
+
+type sameHeightReceiptReorgBackend struct {
+	stubBackend
+	onFetchInfos func() []*corepb.TransactionInfo
+	onFetchInfo  func() *corepb.TransactionInfo
+}
+
+func (b *sameHeightReceiptReorgBackend) GetTransactionInfoByBlockNum(blockNum uint64) ([]*corepb.TransactionInfo, error) {
+	if b.onFetchInfos != nil {
+		return b.onFetchInfos(), nil
+	}
+	return b.stubBackend.GetTransactionInfoByBlockNum(blockNum)
+}
+
+func (b *sameHeightReceiptReorgBackend) GetTransactionInfo(hash common.Hash) (*corepb.TransactionInfo, error) {
+	if b.onFetchInfo != nil {
+		return b.onFetchInfo(), nil
+	}
+	return b.stubBackend.GetTransactionInfo(hash)
+}
+
+type gasPriceAtErrBackend struct {
+	stubBackend
+	gasPriceAtErr error
+}
+
+func (b *gasPriceAtErrBackend) GasPriceAt(_ int64) (int64, error) {
+	return 0, b.gasPriceAtErr
 }
 
 // ── Benchmarks for API-23 (single-pass vs two-pass trace_call) & API-42 ─────

@@ -259,11 +259,24 @@ func (sm *SubscriptionManager) notify(block *types.Block, logs []*RPCLog, remove
 
 // ServeWS upgrades the HTTP connection to WebSocket and runs the subscription loop.
 func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
+	wsCtx := sm.lifecycleCtx()
+	if wsCtx.Err() != nil {
+		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		return
+	}
 	var clientIP string
 	if sm.rateLimiter.Enabled() {
 		clientIP = sm.rateLimiter.ClientIP(r)
-		release, _, ok := sm.rateLimiter.AcquireJSONRPC(r.Context(), clientIP)
+		acqCtx, acqCancel := context.WithCancel(r.Context())
+		stopCancel := context.AfterFunc(wsCtx, acqCancel)
+		release, _, ok := sm.rateLimiter.AcquireJSONRPC(acqCtx, clientIP)
+		stopCancel()
+		acqCancel()
 		if !ok {
+			if wsCtx.Err() != nil {
+				http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+				return
+			}
 			ratelimit.WriteHTTPRateLimitError(w)
 			return
 		}

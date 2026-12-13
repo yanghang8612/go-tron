@@ -331,11 +331,7 @@ func (api *API) ethGetFilterChanges(params json.RawMessage) (interface{}, error)
 	if err := json.Unmarshal(params, &p); err != nil || len(p) < 1 {
 		return nil, fmt.Errorf("invalid params")
 	}
-	result, ok := api.filters.GetFilterChanges(p[0])
-	if !ok {
-		return nil, fmt.Errorf("filter not found")
-	}
-	return result, nil
+	return api.filters.GetFilterChangesChecked(p[0])
 }
 func (api *API) ethGetFilterLogs(params json.RawMessage) (interface{}, error) {
 	var p []string
@@ -1287,18 +1283,41 @@ func parseSignatureRSV(tx *corepb.Transaction) (v, r, s string) {
 	return v, r, s
 }
 
-func blockEnergyFee(backend Backend, block *types.Block) (int64, error) {
+func blockEnergyFee(backend Backend, block *types.Block) int64 {
 	if backend == nil || block == nil {
-		return 0, nil
+		return 0
 	}
 	price, err := backend.GasPriceAt(block.Timestamp())
 	if err != nil {
-		return 0, err
+		// Match java-tron Wallet.getEnergyFee fallback when historical state
+		// is unavailable (e.g. blocks indexed without state root/receipts).
+		price = backend.GasPrice()
 	}
 	if price < 0 {
-		return 0, nil
+		return 0
 	}
-	return price, nil
+	return price
+}
+
+// verifyBlockStillCanonical re-checks after fetching receipt metadata that the
+// block is still the canonical block at its height, catching same-height reorgs
+// (including replacement blocks carrying identical transaction IDs). Minimal
+// stubs returning nil or not-found for GetBlockByNumber remain unaffected.
+func verifyBlockStillCanonical(backend Backend, block *types.Block) error {
+	if backend == nil || block == nil {
+		return nil
+	}
+	canon, err := backend.GetBlockByNumber(block.Number())
+	if err != nil {
+		if blockLookupNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if canon != nil && canon.Hash() != block.Hash() {
+		return fmt.Errorf("block %s at height %d is not canonical", hexHash(block.Hash()), block.Number())
+	}
+	return nil
 }
 
 // txToRPCWithPrecomputed converts a TRON transaction proto to Ethereum JSON
@@ -1395,15 +1414,15 @@ func txToRPCWithBackend(backend Backend, tx *corepb.Transaction, hash common.Has
 			if err := validateTransactionInfoID(hash, info, ctx); err != nil {
 				return nil, err
 			}
+			if err := verifyBlockStillCanonical(backend, block); err != nil {
+				return nil, err
+			}
 			if info.Receipt != nil && info.Receipt.EnergyUsageTotal > 0 {
 				energyUsed = info.Receipt.EnergyUsageTotal
 			}
 		}
 	}
-	price, err := blockEnergyFee(backend, block)
-	if err != nil {
-		return nil, err
-	}
+	price := blockEnergyFee(backend, block)
 	return txToRPC(tx, hash, block, index, energyUsed, price), nil
 }
 
@@ -1686,15 +1705,14 @@ func blockToRPCWithBackend(backend Backend, b *types.Block, fullTx bool) (*rpcBl
 						return nil, err
 					}
 				}
+				if err := verifyBlockStillCanonical(backend, b); err != nil {
+					return nil, err
+				}
 				infos = fetched
 			}
 		}
 		if fullTx {
-			var err error
-			gasPrice, err = blockEnergyFee(backend, b)
-			if err != nil {
-				return nil, err
-			}
+			gasPrice = blockEnergyFee(backend, b)
 		}
 	}
 	return blockToRPCWithInfo(b, fullTx, infos, gasPrice), nil

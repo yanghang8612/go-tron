@@ -70,7 +70,8 @@ func TestFilterManagerBoundsAndCaps(t *testing.T) {
 		t.Fatal("expected error when exceeding maxFilters (log filter)")
 	}
 
-	// 2. Block bounds & blockHash filtering + pending cap (max 2 items).
+	// 2. Block bounds & blockHash filtering at exact cap (max 2 items): non-matching
+	// logs/blocks must NOT trigger overflow.
 	block99 := types.NewBlockFromPB(&corepb.Block{
 		BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 99, Timestamp: 1000}},
 	})
@@ -81,51 +82,127 @@ func TestFilterManagerBoundsAndCaps(t *testing.T) {
 		BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 100, Timestamp: 9999}},
 	})
 
+	// Publish exactly 2 blocks for f1 (block99, block100) and 2 matching logs on block100 for f2/f3.
 	fm.publish(FilterBlockEvent{Block: block99, Logs: []*RPCLog{{BlockNumber: "0x63"}}})
 	fm.publish(FilterBlockEvent{Block: block100, Logs: []*RPCLog{
 		{BlockNumber: "0x64", LogIndex: "0x0"},
 		{BlockNumber: "0x64", LogIndex: "0x1"},
-		{BlockNumber: "0x64", LogIndex: "0x2"}, // must be dropped by cap=2
 	}})
-	fm.publish(FilterBlockEvent{Block: block100Alt, Logs: []*RPCLog{{BlockNumber: "0x64", LogIndex: "0x9"}}})
-	fm.publish(FilterBlockEvent{Block: block101, Logs: []*RPCLog{{BlockNumber: "0x65", LogIndex: "0x0"}}})
 
-	// Block filter saw 4 blocks, capped to 2 hashes.
-	ch1, ok := fm.GetFilterChanges(f1)
-	if !ok {
-		t.Fatal("f1 missing")
+	// At exact cap=2, polling returns all 2 items with no overflow.
+	ch1, err := fm.GetFilterChangesChecked(f1)
+	if err != nil {
+		t.Fatalf("f1 at exact cap failed: %v", err)
 	}
 	if hashes := ch1.([]string); len(hashes) != 2 {
-		t.Fatalf("f1 pendingHashes len = %d, want capped at 2", len(hashes))
+		t.Fatalf("f1 pendingHashes len = %d, want 2", len(hashes))
 	}
 
-	// [100, 100] log filter must ignore block 99 & 101 and cap at 2 logs from block 100.
-	ch2, ok := fm.GetFilterChanges(f2)
-	if !ok {
-		t.Fatal("f2 missing")
-	}
-	logs2 := ch2.([]*RPCLog)
-	if len(logs2) != 2 || logs2[0].BlockNumber != "0x64" || logs2[1].BlockNumber != "0x64" {
-		t.Fatalf("f2 logs = %+v, want 2 logs from block 100 only", logs2)
-	}
+	// Out-of-range block 101 and mismatched blockHash block100Alt must NOT overflow f2/f3
+	// even though f2/f3 are already at cap=2.
+	fm.publish(FilterBlockEvent{Block: block101, Logs: []*RPCLog{{BlockNumber: "0x65", LogIndex: "0x0"}}})
+	fm.publish(FilterBlockEvent{Block: block100Alt, Logs: []*RPCLog{{BlockNumber: "0x64", LogIndex: "0x9"}}})
 
-	// blockHash filter must match ONLY block100 (not block100Alt, 99, or 101), capped at 2.
-	ch3, ok := fm.GetFilterChanges(f3)
-	if !ok {
-		t.Fatal("f3 missing")
+	// f3 (exact blockHash=block100) still has exactly 2 logs and did NOT overflow!
+	ch3, err := fm.GetFilterChangesChecked(f3)
+	if err != nil {
+		t.Fatalf("f3 unexpectedly overflowed on non-matching blocks: %v", err)
 	}
 	logs3 := ch3.([]*RPCLog)
 	if len(logs3) != 2 || logs3[0].LogIndex != "0x0" || logs3[1].LogIndex != "0x1" {
 		t.Fatalf("f3 logs = %+v, want 2 logs from exact blockHash only", logs3)
 	}
 
-	// Publish block101 again — f2 ([100, 100]) and f3 (block100 hash) must stay empty.
-	fm.publish(FilterBlockEvent{Block: block101, Logs: []*RPCLog{{BlockNumber: "0x65"}}})
-	if ch2After, _ := fm.GetFilterChanges(f2); len(ch2After.([]*RPCLog)) != 0 {
-		t.Fatalf("f2 received out-of-range block 101 log: %+v", ch2After)
+	// f2 ([100, 100]) received 2 logs from block100 + 1 matching log from block100Alt -> OVERFLOW!
+	// Verify pendingLogs memory was cleared on overflow.
+	fm.mu.Lock()
+	if f2State := fm.filters[f2]; f2State == nil || !f2State.overflowed || f2State.pendingLogs != nil {
+		fm.mu.Unlock()
+		t.Fatalf("f2 overflow state = %+v, want overflowed=true and pendingLogs=nil", f2State)
 	}
-	if ch3After, _ := fm.GetFilterChanges(f3); len(ch3After.([]*RPCLog)) != 0 {
-		t.Fatalf("f3 received mismatched blockHash log: %+v", ch3After)
+	fm.mu.Unlock()
+
+	// Polling overflowed f2 via GetFilterChangesChecked returns -32005 and deletes f2.
+	if res, err := fm.GetFilterChangesChecked(f2); err == nil {
+		t.Fatalf("expected -32005 overflow error for f2, got success: %+v", res)
+	} else if coded, ok := err.(interface{ ErrorCode() int }); !ok || coded.ErrorCode() != codeRateLimited {
+		t.Fatalf("expected error code %d for f2 overflow, got %T: %v", codeRateLimited, err, err)
+	}
+	if _, err := fm.GetFilterChangesChecked(f2); err == nil || !strings.Contains(err.Error(), "filter not found") {
+		t.Fatalf("expected deleted f2 to return filter not found on re-poll, got %v", err)
+	}
+
+	// Exceeding cap on block filter f1 (already drained above, then 3 blocks published):
+	fm.publish(FilterBlockEvent{Block: block99})
+	fm.publish(FilterBlockEvent{Block: block100})
+	fm.publish(FilterBlockEvent{Block: block101})
+	fm.mu.Lock()
+	if f1State := fm.filters[f1]; f1State == nil || !f1State.overflowed || f1State.pendingHashes != nil {
+		fm.mu.Unlock()
+		t.Fatalf("f1 overflow state = %+v, want overflowed=true and pendingHashes=nil", f1State)
+	}
+	fm.mu.Unlock()
+	// Legacy bool GetFilterChanges must return (nil, false) and delete f1 rather than truncated hashes.
+	if res, ok := fm.GetFilterChanges(f1); ok || res != nil {
+		t.Fatalf("overflowed GetFilterChanges(f1) = (%+v, %v), want (nil, false)", res, ok)
+	}
+	if _, ok := fm.GetFilterChanges(f1); ok {
+		t.Fatal("expected overflowed f1 to be deleted after GetFilterChanges")
+	}
+
+	// Publish block101 again — f3 (block100 hash, drained above) must stay empty.
+	fm.publish(FilterBlockEvent{Block: block101, Logs: []*RPCLog{{BlockNumber: "0x65"}}})
+	if ch3After, err := fm.GetFilterChangesChecked(f3); err != nil || len(ch3After.([]*RPCLog)) != 0 {
+		t.Fatalf("f3 received mismatched blockHash log: %+v err=%v", ch3After, err)
+	}
+	fm.UninstallFilter(f3)
+
+	// Non-matching log must NOT overflow a log filter sitting at exact cap=2.
+	wantAddr := common.Address{0x41, 0xaa, 0xbb, 0xcc}
+	otherAddr := common.Address{0x41, 0x11, 0x22, 0x33}
+	fAddr, err := fm.NewLogFilter(LogFilter{Addresses: []common.Address{wantAddr}})
+	if err != nil {
+		t.Fatalf("NewLogFilter(addr): %v", err)
+	}
+	fm.publish(FilterBlockEvent{Block: block100, Logs: []*RPCLog{
+		{Address: hex20(wantAddr[:]), BlockNumber: "0x64", LogIndex: "0x0"},
+		{Address: hex20(wantAddr[:]), BlockNumber: "0x64", LogIndex: "0x1"},
+		{Address: hex20(otherAddr[:]), BlockNumber: "0x64", LogIndex: "0x2"}, // non-matching!
+	}})
+	chAddr, err := fm.GetFilterChangesChecked(fAddr)
+	if err != nil {
+		t.Fatalf("non-matching 3rd log falsely overflowed fAddr: %v", err)
+	}
+	if len(chAddr.([]*RPCLog)) != 2 {
+		t.Fatalf("fAddr logs len = %d, want 2", len(chAddr.([]*RPCLog)))
+	}
+
+	// Verify EthAPI.GetFilterChanges and legacy API.ethGetFilterChanges surface -32005 on overflow.
+	ethAPI := NewEthAPI(backend, fm)
+	fEth, err := fm.NewBlockFilter()
+	if err != nil {
+		t.Fatalf("NewBlockFilter(eth): %v", err)
+	}
+	fm.publish(FilterBlockEvent{Block: block99})
+	fm.publish(FilterBlockEvent{Block: block100})
+	fm.publish(FilterBlockEvent{Block: block101})
+	if _, err := ethAPI.GetFilterChanges(fEth); err == nil {
+		t.Fatal("EthAPI.GetFilterChanges expected overflow error")
+	} else if coded, ok := err.(interface{ ErrorCode() int }); !ok || coded.ErrorCode() != codeRateLimited {
+		t.Fatalf("EthAPI.GetFilterChanges overflow code = %T %v, want %d", err, err, codeRateLimited)
+	}
+
+	legacyAPI := &API{backend: backend, filters: fm}
+	fLegacy, err := fm.NewBlockFilter()
+	if err != nil {
+		t.Fatalf("NewBlockFilter(legacy): %v", err)
+	}
+	fm.publish(FilterBlockEvent{Block: block99})
+	fm.publish(FilterBlockEvent{Block: block100})
+	fm.publish(FilterBlockEvent{Block: block101})
+	rawParams, _ := json.Marshal([]string{fLegacy})
+	if resp := legacyAPI.dispatch(rpcRequest{JSONRPC: "2.0", Method: "eth_getFilterChanges", Params: rawParams, ID: json.RawMessage("1")}); resp.Error == nil || resp.Error.Code != codeRateLimited {
+		t.Fatalf("legacy API eth_getFilterChanges overflow resp = %+v, want error code %d", resp, codeRateLimited)
 	}
 }
 
@@ -461,10 +538,14 @@ func BenchmarkSubscriptionNotify(b *testing.B) {
 
 type benchReceiptBackend struct {
 	Backend
+	block    *types.Block
 	infos    []*corepb.TransactionInfo
 	gasPrice int64
 }
 
+func (b *benchReceiptBackend) GetBlockByNumber(_ uint64) (*types.Block, error) {
+	return b.block, nil
+}
 func (b *benchReceiptBackend) GetTransactionInfoByBlockNum(_ uint64) ([]*corepb.TransactionInfo, error) {
 	return b.infos, nil
 }
@@ -474,7 +555,7 @@ func (b *benchReceiptBackend) GasPrice() int64                   { return b.gasP
 // BenchmarkBlockReceiptsToRPC benchmarks API-45 typed rpcReceipt + fast hex helpers.
 func BenchmarkBlockReceiptsToRPC(b *testing.B) {
 	block, infos, _ := makeBenchBlockAndInfos(100, 2)
-	be := &benchReceiptBackend{infos: infos, gasPrice: 420}
+	be := &benchReceiptBackend{block: block, infos: infos, gasPrice: 420}
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -492,7 +573,7 @@ func BenchmarkBlockReceiptsToRPC(b *testing.B) {
 // BenchmarkBlockToRPC benchmarks API-45 typed rpcBlock + rpcTransaction + fast hex helpers.
 func BenchmarkBlockToRPC(b *testing.B) {
 	block, infos, _ := makeBenchBlockAndInfos(200, 0)
-	be := &benchReceiptBackend{infos: infos, gasPrice: 420}
+	be := &benchReceiptBackend{block: block, infos: infos, gasPrice: 420}
 
 	b.Run("hashesOnly", func(b *testing.B) {
 		b.ReportAllocs()
