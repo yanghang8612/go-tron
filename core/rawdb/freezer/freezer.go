@@ -102,7 +102,15 @@ type Freezer struct {
 	// mutationGeneration detects layout ABA while a direct build yields.
 	mutationGeneration atomic.Uint64
 	v2Mu               sync.RWMutex
-	v2Migrate          sync.Mutex
+	// Lock hierarchy: v2BuildMu -> v2Migrate -> tailMutation -> writeLock -> v2Mu.
+	// v2BuildMu serializes long-running V2 segment builds/rewrites and Close()
+	// (including across cooperative Yield handoffs so orphan temp cleanup stays
+	// exclusive). v2Migrate serializes V2/tx-index metadata mutations and
+	// TruncateHead, and is released alongside tailMutation/writeLock during
+	// cooperative Yield so Yield callbacks can invoke TruncateHead without
+	// deadlocking.
+	v2BuildMu sync.Mutex
+	v2Migrate sync.Mutex
 	// tailMutation prevents an external snapshot tail-prune from advancing the
 	// V1 source while MigrateV2 is writing and verifying a segment. MigrateV2
 	// uses truncateTailLocked for its own post-publication reclamation.
@@ -418,6 +426,8 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 
 // Close terminates the chain freezer, closing all the data files.
 func (f *Freezer) Close() error {
+	f.v2BuildMu.Lock()
+	defer f.v2BuildMu.Unlock()
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
 	f.writeLock.Lock()
@@ -576,7 +586,13 @@ func (f *Freezer) HasBoundedTransactionIndexCompaction(maxRows uint64) bool {
 	}
 	f.v2Mu.RLock()
 	defer f.v2Mu.RUnlock()
-	if f.readonly || f.txIndex == nil || len(f.txIndex.manifestRuns) < 2 {
+	if f.readonly || f.txIndex == nil {
+		return false
+	}
+	if f.txIndexCleanupPending.Load() {
+		return true
+	}
+	if len(f.txIndex.manifestRuns) < 2 {
 		return false
 	}
 	var versionAt func(int) (uint32, error)

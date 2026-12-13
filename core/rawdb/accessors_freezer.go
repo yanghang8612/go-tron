@@ -203,15 +203,32 @@ func ReadTransactionInfosRawStrict(db ethdb.KeyValueReader, number uint64) ([]by
 	return data, true, nil
 }
 
+func findMultiUnwrapError(err error) []error {
+	for cur := err; cur != nil; {
+		if multi, ok := cur.(interface{ Unwrap() []error }); ok {
+			return multi.Unwrap()
+		}
+		wrapped, ok := cur.(interface{ Unwrap() error })
+		if !ok {
+			return nil
+		}
+		next := wrapped.Unwrap()
+		if next == cur {
+			return nil
+		}
+		cur = next
+	}
+	return nil
+}
+
 func isHotKeyNotFoundError(kv ethdb.KeyValueReader, getErr error) bool {
 	if getErr == nil {
 		return false
 	}
-	// Reject multi-cause joined errors (e.g. errors.Join(pebble.ErrNotFound, ioErr))
-	// unless at least one non-nil cause is present and EVERY non-nil cause
-	// independently establishes key absence.
-	if multi, ok := getErr.(interface{ Unwrap() []error }); ok {
-		errs := multi.Unwrap()
+	// Reject multi-cause joined errors (e.g. errors.Join(pebble.ErrNotFound, ioErr),
+	// raw or wrapped) unless at least one non-nil cause is present and EVERY
+	// non-nil cause independently establishes key absence.
+	if errs := findMultiUnwrapError(getErr); errs != nil {
 		hasNonNil := false
 		for _, sub := range errs {
 			if sub == nil {
@@ -224,11 +241,9 @@ func isHotKeyNotFoundError(kv ethdb.KeyValueReader, getErr error) bool {
 		}
 		return hasNonNil
 	}
-	if wrapped, ok := getErr.(interface{ Unwrap() error }); ok {
-		if inner := wrapped.Unwrap(); inner != nil {
-			return isHotKeyNotFoundError(kv, inner)
-		}
-	}
+	// Single-cause chain: pass the original unmodified getErr so wrapped
+	// sentinels like cockroachdb/errors-backed pebble.ErrNotFound keep their
+	// full sentinel identity for both kv.IsKeyNotFound and errors.Is.
 	if checker, ok := kv.(interface{ IsKeyNotFound(error) bool }); ok {
 		return checker.IsKeyNotFound(getErr)
 	}

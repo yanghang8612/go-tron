@@ -191,6 +191,130 @@ func TestFreezerTruncateHeadRejectsBelowDurablePublishedV2AfterIndexFailure(t *t
 	}
 }
 
+// TestFreezerMigrateV2CooperativeYieldTruncateHeadNoDeadlock covers STORAGE-04:
+// MigrateV2 holds v2BuildMu across CooperativeYield.Yield while releasing
+// v2Migrate, tailMutation, and writeLock, so a Yield callback invoking
+// TruncateHead (no-op or mutating) never self-deadlocks and mutating truncations
+// abort migration cleanly with errV2LayoutChanged.
+func TestFreezerMigrateV2CooperativeYieldTruncateHeadNoDeadlock(t *testing.T) {
+	directSource := func(kind string, number uint64) ([]byte, error) {
+		switch kind {
+		case "bodies":
+			return auditBodyPayload(number), nil
+		case "tx_infos":
+			var info [24]byte
+			binary.BigEndian.PutUint64(info[:8], number)
+			copy(info[8:], "tx-info-row-data")
+			return info[:], nil
+		case "state_roots":
+			var root [32]byte
+			binary.BigEndian.PutUint64(root[:8], number)
+			return root[:], nil
+		default:
+			return nil, fmt.Errorf("unknown kind %s", kind)
+		}
+	}
+
+	t.Run("noopTruncateHeadDuringYieldCompletes", func(t *testing.T) {
+		f, err := NewFreezer(t.TempDir(), "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("open freezer: %v", err)
+		}
+		defer f.Close()
+
+		var yieldCount atomic.Int32
+		done := make(chan error, 1)
+		go func() {
+			_, err := f.MigrateV2(V2MigrationOptions{
+				Tables:        []string{"bodies", "tx_infos", "state_roots"},
+				SegmentBlocks: 16,
+				FrameBlocks:   8,
+				Online:        true,
+				Source:        directSource,
+				SourceHead:    16,
+				CooperativeYield: &V2CooperativeYield{
+					Due: func() bool { return yieldCount.Load() == 0 },
+					Yield: func(context.Context) error {
+						yieldCount.Add(1)
+						// No-op TruncateHead must acquire v2Migrate -> writeLock without deadlocking.
+						_, err := f.TruncateHead(0)
+						return err
+					},
+				},
+			})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("MigrateV2 with no-op TruncateHead in Yield failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("MigrateV2 deadlocked on no-op TruncateHead inside CooperativeYield.Yield")
+		}
+		if yieldCount.Load() == 0 {
+			t.Fatal("expected CooperativeYield.Yield to run")
+		}
+		if f.V2Coverage() != 16 {
+			t.Fatalf("V2Coverage = %d, want 16", f.V2Coverage())
+		}
+	})
+
+	t.Run("mutatingTruncateHeadDuringYieldReturnsLayoutChanged", func(t *testing.T) {
+		f, err := NewFreezer(t.TempDir(), "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("open freezer: %v", err)
+		}
+		defer f.Close()
+
+		var yieldCount atomic.Int32
+		done := make(chan error, 1)
+		go func() {
+			_, err := f.MigrateV2(V2MigrationOptions{
+				Tables:        []string{"bodies", "tx_infos", "state_roots"},
+				SegmentBlocks: 16,
+				FrameBlocks:   8,
+				Online:        true,
+				Source:        directSource,
+				SourceHead:    16,
+				CooperativeYield: &V2CooperativeYield{
+					Due: func() bool { return yieldCount.Load() == 0 },
+					Yield: func(context.Context) error {
+						yieldCount.Add(1)
+						// Append 1 V1 item and then truncate it back to 0 so TruncateHead
+						// genuinely executes head truncation under v2Migrate -> writeLock.
+						if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
+							if err := op.AppendRaw("bodies", 0, auditBodyPayload(0)); err != nil {
+								return err
+							}
+							if err := op.AppendRaw("tx_infos", 0, []byte("tx0")); err != nil {
+								return err
+							}
+							return op.AppendRaw("state_roots", 0, make([]byte, 32))
+						}); err != nil {
+							return err
+						}
+						_, err := f.TruncateHead(0)
+						return err
+					},
+				},
+			})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, errV2LayoutChanged) {
+				t.Fatalf("MigrateV2 after mutating TruncateHead in Yield err = %v, want %v", err, errV2LayoutChanged)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("MigrateV2 deadlocked on mutating TruncateHead inside CooperativeYield.Yield")
+		}
+		if yieldCount.Load() == 0 {
+			t.Fatal("expected CooperativeYield.Yield to run")
+		}
+	})
+}
+
 // TestFreezerExpireTransactionIndexTailBoundsAndStraddlingNoOp covers STORAGE-05:
 // (a) ExpireTransactionIndexTail(coverage+1) must fail without persisting an
 // out-of-bounds manifest that bricks NewFreezer reopen;
@@ -517,6 +641,9 @@ func TestFreezerExpireTransactionIndexTailRetriesFailedSyncDirWithoutReopen(t *t
 	if compactSyncCalls.Load() != 1 || !f2.txIndexCleanupPending.Load() {
 		t.Fatalf("expected 1 failed syncDir and pending=true, got calls=%d pending=%v", compactSyncCalls.Load(), f2.txIndexCleanupPending.Load())
 	}
+	if !f2.HasBoundedTransactionIndexCompaction(10000) {
+		t.Fatal("expected HasBoundedTransactionIndexCompaction=true while txIndexCleanupPending=true even with 1 remaining run")
+	}
 
 	var compactRetrySyncCalls atomic.Int32
 	transactionIndexCleanupSyncDir = func(path string) error {
@@ -532,6 +659,9 @@ func TestFreezerExpireTransactionIndexTailRetriesFailedSyncDirWithoutReopen(t *t
 	}
 	if f2.txIndexCleanupPending.Load() {
 		t.Fatal("expected txIndexCleanupPending=false after compaction retry synced runs dir")
+	}
+	if f2.HasBoundedTransactionIndexCompaction(10000) {
+		t.Fatal("expected HasBoundedTransactionIndexCompaction=false after cleanup retry succeeded with 1 remaining run")
 	}
 }
 
@@ -1062,18 +1192,21 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 	}
 
 	// Concurrently migrate segments online and expire leading segments while
-	// readers hammer Ancient & AncientRange. Gate seg 3 on startCloseRace so
-	// Close() deterministically races active migrations and expiries rather than
-	// running after the mutator already finished.
+	// readers hammer Ancient & AncientRange. Gate seg 3 on startCloseRace, and
+	// wait inside a deterministic PostSeg3Start hook so Close() is guaranteed
+	// to overlap actively executing migrations/expiries (forcing later segments
+	// to observe errClosed).
 	firstExpiryDone := make(chan struct{})
 	var firstExpiryOnce sync.Once
 	startCloseRace := make(chan struct{})
+	seg3Entering := make(chan struct{})
 	var sawClosedMutation atomic.Bool
 	mutDone := make(chan error, 1)
 	go func() {
 		for seg := uint64(0); seg < 16; seg++ {
 			if seg == 3 {
 				<-startCloseRace
+				close(seg3Entering)
 			}
 			if _, err := f2.MigrateV2(V2MigrationOptions{
 				Tables:        []string{"bodies", "tx_infos", "state_roots"},
@@ -1106,8 +1239,8 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 		mutDone <- nil
 	}()
 
-	// Wait until at least one ExpireV2Tail has completed, then release remaining
-	// mutations concurrently with Close().
+	// Wait until at least one ExpireV2Tail has completed, release seg 3..15,
+	// wait for the mutator goroutine to enter seg 3, and immediately invoke Close().
 	var (
 		mutatorJoined bool
 		mErr          error
@@ -1116,6 +1249,7 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 	case <-firstExpiryDone:
 		closing.Store(true)
 		close(startCloseRace)
+		<-seg3Entering
 	case mErr = <-mutDone:
 		mutatorJoined = true
 		closing.Store(true)
@@ -1140,7 +1274,7 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 		t.Fatalf("stress mutator error: %v", mErr)
 	}
 	if !sawClosedMutation.Load() {
-		t.Log("mutator finished all 16 segments before Close acquired v2Migrate")
+		t.Fatal("expected Close() to overlap active mutations and cause a subsequent MigrateV2/ExpireV2Tail to observe errClosed")
 	}
 	f2.v2Mu.RLock()
 	leakedV2, leakedTx := f2.v2, f2.txIndex

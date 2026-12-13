@@ -115,13 +115,11 @@ type V2MigrationResult struct {
 func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, error) {
 	var result V2MigrationResult
 	direct := options.Source != nil
+	f.v2BuildMu.Lock()
+	defer f.v2BuildMu.Unlock()
 	f.v2Migrate.Lock()
-	defer f.v2Migrate.Unlock()
-	if f.closed.Load() {
-		return result, errClosed
-	}
-	f.tailMutation.Lock()
-	tailLocked, writeLocked := true, false
+	v2MigrateLocked := true
+	tailLocked, writeLocked := false, false
 	defer func() {
 		if writeLocked {
 			f.writeLock.Unlock()
@@ -129,7 +127,15 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 		if tailLocked {
 			f.tailMutation.Unlock()
 		}
+		if v2MigrateLocked {
+			f.v2Migrate.Unlock()
+		}
 	}()
+	if f.closed.Load() {
+		return result, errClosed
+	}
+	f.tailMutation.Lock()
+	tailLocked = true
 	if direct {
 		f.writeLock.Lock()
 		writeLocked = true
@@ -253,10 +259,11 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 	}
 	base := filepath.Join(f.datadir, "v2")
 	removeOrphanV2Temps(base)
-	// Only the private build/migration mutex stays owned during a handoff.
-	// Cold readers/pruners must be able to take writeLock/tailMutation after
-	// acquiring the shared gate. Revalidate mutations (including ABA) before
-	// any further source I/O or publication. No-op tail pruning is harmless.
+	// Only v2BuildMu stays owned during a cooperative handoff so orphan temp
+	// files remain protected while cold readers/pruners/TruncateHead can acquire
+	// v2Migrate, tailMutation, and writeLock without deadlocking. Revalidate
+	// closed state and mutations (including ABA) before any further source I/O
+	// or publication.
 	generation := f.mutationGeneration.Load()
 	var checkpoint func() error
 	if options.CooperativeYield != nil {
@@ -268,13 +275,20 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			writeLocked = false
 			f.tailMutation.Unlock()
 			tailLocked = false
+			f.v2Migrate.Unlock()
+			v2MigrateLocked = false
 			yieldErr := options.CooperativeYield.Yield(options.Context)
+			f.v2Migrate.Lock()
+			v2MigrateLocked = true
 			f.tailMutation.Lock()
 			tailLocked = true
 			f.writeLock.Lock()
 			writeLocked = true
 			if yieldErr != nil {
 				return yieldErr
+			}
+			if f.closed.Load() {
+				return errClosed
 			}
 			if err := options.Context.Err(); err != nil {
 				return err

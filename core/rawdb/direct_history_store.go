@@ -65,6 +65,10 @@ func (d *DirectHistoryStore) GetWithPresence(key []byte) ([]byte, bool, error) {
 	return readPresentValue(d.store(key), key, "direct history store")
 }
 func (d *DirectHistoryStore) View(key []byte, fn func([]byte) error) error {
+	if !d.acquireHandleRef() {
+		return errDirectHistoryStoreClosed
+	}
+	defer d.releaseHandleRef()
 	source := d.store(key)
 	if view, ok := source.(interface {
 		View([]byte, func([]byte) error) error
@@ -162,7 +166,7 @@ func (d *DirectHistoryStore) releaseHandleRef() {
 	d.handleMu.Unlock()
 }
 
-func (d *DirectHistoryStore) Close() error {
+func (d *DirectHistoryStore) Close() (err error) {
 	d.closeMu.Lock()
 	defer d.closeMu.Unlock()
 
@@ -189,7 +193,13 @@ func (d *DirectHistoryStore) Close() error {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return errors.Join(d.history.Close(), d.hot.Close())
+	if d.hot != nil {
+		defer func() { err = errors.Join(err, d.hot.Close()) }()
+	}
+	if d.history != nil {
+		return d.history.Close()
+	}
+	return nil
 }
 func (d *DirectHistoryStore) Stat() (string, error) {
 	hot, he := d.hot.Stat()

@@ -54,6 +54,8 @@ type V2TxInfoRewriteResult struct {
 // the node so no process holds the manifest or segment files open.
 func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2TxInfoRewriteResult, error) {
 	var result V2TxInfoRewriteResult
+	f.v2BuildMu.Lock()
+	defer f.v2BuildMu.Unlock()
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
 	if f.closed.Load() {

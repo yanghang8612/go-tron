@@ -626,8 +626,13 @@ func TestDatabaseViewCallbackReentrancyAndConcurrentHandleDoubleClose(t *testing
 		}
 		close(closeQueued)
 
-		if err := <-viewErrCh; err != nil {
-			t.Fatalf("View callback failed: %v", err)
+		select {
+		case err := <-viewErrCh:
+			if err != nil {
+				t.Fatalf("View callback failed: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("View callback did not complete after releasing closeQueued")
 		}
 		select {
 		case err := <-closeDone:
