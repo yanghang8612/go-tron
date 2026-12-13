@@ -147,24 +147,73 @@ func MigrateHistoryV7(dir string, opts HistoryV7MigrationOptions) (*HistoryV7Mig
 				return fmt.Errorf("snapshots: rewrite history trio %q: %w", candidate.history.Path, buildErr)
 			}
 			refs = built
-			if _, pubErr := NewAggregator(dir).integrateWithPhysicalCheckValidatedAndSync(
-				selection.fromTxNum,
-				selection.toTxNum,
-				refs,
-				syncSnapshotDir,
-				func(current *Manifest) error {
-					return validateHistoryCompactionTarget(manifest, current, trioCfg.Dataset, selection, refs)
-				},
-			); pubErr != nil {
-				if !isManifestPostRenameSyncError(pubErr) {
-					// Definitive pre-rename rejection (physical check, nested dir
-					// sync, stale target, coverage/manifest validation, or temp
-					// manifest write failure): release this migration's pins and
-					// clean up unreferenced outputs. Retain outputs only when
-					// manifest rename already succeeded and post-rename dir sync
-					// failed.
+			manifestPublished := false
+			pubErr := func() error {
+				var stagingBinding *historyStagingRetentionBinding
+				if bound, present := historyStagingRetentionFor(dir); present {
+					releasePublication, err := bound.publication.acquireWrite(ctx)
+					if err != nil {
+						return err
+					}
+					defer releasePublication()
+					bound.mu.Lock()
+					defer bound.mu.Unlock()
+					if !bound.ready {
+						return errors.New("snapshots: history staging cold dependencies not reconciled")
+					}
+					stagingBinding = bound
+				}
+				prevStagingReady := false
+				_, err := NewAggregator(dir).integrateWithPhysicalCheckCoordinatedAndSync(
+					selection.fromTxNum,
+					selection.toTxNum,
+					refs,
+					syncSnapshotDir,
+					stagingBinding != nil,
+					func(current *Manifest) error {
+						if stagingBinding == nil && historyStagingColdRetentionActive(dir) {
+							return errors.New("snapshots: history staging cold binding registered concurrently during history V7 migration")
+						}
+						if err := validateHistoryCompactionTarget(manifest, current, trioCfg.Dataset, selection, refs); err != nil {
+							return err
+						}
+						if stagingBinding != nil {
+							prevStagingReady = stagingBinding.ready
+							stagingBinding.ready = false
+						}
+						return nil
+					},
+					func(published *Manifest) error {
+						manifestPublished = true
+						if stagingBinding != nil {
+							if err := reconcileHistoryStagingColdDependencies(ctx, dir, published, stagingBinding.manager); err != nil {
+								return fmt.Errorf("snapshots: migrated manifest published but staging cold rebind pending: %w", err)
+							}
+							var isoErr error
+							stagingBinding.ready, isoErr = stagingBinding.resetColdIsolated(published)
+							if isoErr != nil || !stagingBinding.ready {
+								return errors.New("snapshots: migrated manifest lost reset cold isolation")
+							}
+						}
+						return nil
+					},
+				)
+				if err != nil {
+					if stagingBinding != nil && prevStagingReady && !manifestPublished && !isManifestPostRenameSyncError(err) {
+						stagingBinding.ready = prevStagingReady
+					}
+					return err
+				}
+				return nil
+			}()
+			if pubErr != nil {
+				if !manifestPublished && !isManifestPostRenameSyncError(pubErr) {
+					// Definitive pre-rename rejection: release this migration's
+					// pins and reclaim ONLY outputs newly created by this
+					// migration attempt (preserving pre-existing reused files).
+					created := pendingOutputScopeFromContext(mctx).CreatedRefs()
 					releasePending()
-					for _, ref := range refs {
+					for _, ref := range created {
 						removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 					}
 				}

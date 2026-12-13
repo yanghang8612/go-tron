@@ -341,6 +341,14 @@ func removeUnreferencedBuiltRoutingFile(dir string, manifest *Manifest, ref Segm
 	if ref.Path == "" {
 		return
 	}
+	canonRoot, err := resolveSnapshotRootStrict(dir)
+	if err != nil {
+		return
+	}
+	normRel, _, err := validateNoSymlinkRelativePath(canonRoot, ref.Path)
+	if err != nil {
+		return
+	}
 	manifestReferencesPath := func(m *Manifest, relPath string) bool {
 		if m == nil {
 			return false
@@ -357,7 +365,7 @@ func removeUnreferencedBuiltRoutingFile(dir string, manifest *Manifest, ref Segm
 		}
 		return false
 	}
-	if manifestReferencesPath(manifest, ref.Path) {
+	if manifestReferencesPath(manifest, normRel) {
 		return
 	}
 	// Require exclusive history retirement admission before inspecting/unlinking
@@ -371,37 +379,48 @@ func removeUnreferencedBuiltRoutingFile(dir string, manifest *Manifest, ref Segm
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
 	// Confirm root manifest and published-manifest directory durability before
-	// trusting a visible replacement manifest or expiration's absence of ref.Path.
-	if err := syncSnapshotDir(dir); err != nil {
+	// trusting a visible replacement manifest or expiration's absence of normRel.
+	if err := syncSnapshotDir(canonRoot); err != nil {
 		return
 	}
-	if err := syncPublishedSnapshotManifestsDir(dir); err != nil {
+	if err := syncPublishedSnapshotManifestsDir(canonRoot); err != nil {
 		return
 	}
-	if current, err := loadProductionManifestReadOnly(dir); err == nil {
-		if manifestReferencesPath(current, ref.Path) {
-			return
-		}
-	} else if !os.IsNotExist(err) {
+	if refs, err := lookupProtectedPathRefsLocked(canonRoot, normRel, true); err != nil || len(refs) > 0 {
 		return
 	}
-	published, err := LoadPublishedSnapshotManifests(dir)
-	if err != nil {
-		return
-	}
-	for _, generation := range published {
-		if manifestReferencesPath(generation.Manifest, ref.Path) {
-			return
-		}
-	}
-	endDelete, ok := beginPendingOutputDelete(dir, ref.Path)
+	endDelete, ok := beginPendingOutputDelete(canonRoot, normRel)
 	if !ok {
 		return
 	}
 	defer endDelete()
-	finishEvict := beginEvictImmutableReadCachesForPath(dir, ref.Path)
+	_, full, pathErr := validateNoSymlinkRelativePath(canonRoot, normRel)
+	if pathErr != nil {
+		return
+	}
+	// Authenticate on-disk file identity under beginPendingOutputDelete so an
+	// ownership ABA race (another writer installing replacement bytes at normRel
+	// between releasing this builder's pending pin and acquiring delete
+	// ownership) can never unlink the other writer's output.
+	info, statErr := os.Lstat(full)
+	if statErr != nil || !info.Mode().IsRegular() {
+		return
+	}
+	if ref.Size > 0 && uint64(info.Size()) != ref.Size {
+		return
+	}
+	if strings.TrimSpace(ref.Checksum) != "" {
+		actualSize, actualChecksum, metaErr := stateDomainChangeBinaryFileMetadata(full)
+		if metaErr != nil {
+			return
+		}
+		if (ref.Size > 0 && actualSize != ref.Size) || !strings.EqualFold(actualChecksum, ref.Checksum) {
+			return
+		}
+	}
+	finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
 	defer finishEvict()
-	_ = os.Remove(filepath.Join(dir, ref.Path))
+	_ = os.Remove(full)
 }
 
 func historyRoutingMagicMatches(kind SegmentKind, magic []byte) bool {

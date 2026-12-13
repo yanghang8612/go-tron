@@ -233,14 +233,61 @@ func publishManifestWithSync(dir string, manifest *Manifest, syncDir func(string
 	}
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
-	return publishManifestLockedWithSync(dir, manifest, syncDir)
+	return publishManifestLockedWithSyncMode(dir, manifest, syncDir, false)
+}
+
+func publishManifestCoordinatedWithSync(dir string, manifest *Manifest, syncDir func(string) error) error {
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
+	}
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+	return publishManifestLockedWithSyncMode(dir, manifest, syncDir, true)
 }
 
 func publishManifestLocked(dir string, manifest *Manifest) error {
-	return publishManifestLockedWithSync(dir, manifest, syncSnapshotDir)
+	return publishManifestLockedWithSyncMode(dir, manifest, syncSnapshotDir, false)
 }
 
 func publishManifestLockedWithSync(dir string, manifest *Manifest, syncDir func(string) error) error {
+	return publishManifestLockedWithSyncMode(dir, manifest, syncDir, false)
+}
+
+// manifestDisplacesActiveStagedHistory reports whether publishing next over
+// prior removes, alters, or replaces any active state-domain-change history
+// segment (payload, inverted index, or key accessor) or changes
+// HistoryStagingResetEpoch. Any such transition in a staging-bound directory
+// MUST run through a coordinated staging publication that holds
+// bound.publication.acquireWrite -> bound.mu and reconciles cold dependencies.
+func manifestDisplacesActiveStagedHistory(prior, next *Manifest) bool {
+	if prior == nil || next == nil {
+		return false
+	}
+	if next.HistoryStagingResetEpoch != prior.HistoryStagingResetEpoch {
+		return true
+	}
+	var nextActive map[string]SegmentRef
+	for _, ref := range prior.Segments {
+		if ref.NormalizedDataset() != SegmentDatasetStateDomainChange || !isHistoryCoverageFamilyRef(ref) {
+			continue
+		}
+		if nextActive == nil {
+			nextActive = make(map[string]SegmentRef, len(next.Segments))
+			for _, candidate := range next.Segments {
+				if candidate.NormalizedDataset() == SegmentDatasetStateDomainChange && isHistoryCoverageFamilyRef(candidate) {
+					nextActive[candidate.Path] = candidate
+				}
+			}
+		}
+		got, ok := nextActive[ref.Path]
+		if !ok || got != ref {
+			return true
+		}
+	}
+	return false
+}
+
+func publishManifestLockedWithSyncMode(dir string, manifest *Manifest, syncDir func(string) error, coordinatedStaging bool) error {
 	if manifest == nil {
 		return errors.New("snapshots: nil manifest")
 	}
@@ -265,8 +312,13 @@ func publishManifestLockedWithSync(dir string, manifest *Manifest, syncDir func(
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		if err == nil && manifest.HistoryStagingResetEpoch < prior.HistoryStagingResetEpoch {
-			return errors.New("snapshots: cold publication dropped durable history staging reset epoch")
+		if err == nil {
+			if manifest.HistoryStagingResetEpoch < prior.HistoryStagingResetEpoch {
+				return errors.New("snapshots: cold publication dropped durable history staging reset epoch")
+			}
+			if !coordinatedStaging && manifestDisplacesActiveStagedHistory(prior, manifest) {
+				return errors.New("snapshots: refusing uncoordinated publication that displaces active staged state-history segments")
+			}
 		}
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {

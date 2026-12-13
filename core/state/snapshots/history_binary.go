@@ -2219,23 +2219,6 @@ func syncAndCloseStateDomainChangeBinaryTemp(file *os.File) error {
 	return nil
 }
 
-func publishStateDomainChangeBinaryTemp(tmpName, finalAbs string) error {
-	return publishStateDomainChangeBinaryTempWithDirSync(tmpName, finalAbs, syncSnapshotDir)
-}
-
-func publishStateDomainChangeBinaryTempWithDirSync(tmpName, finalAbs string, syncDir func(string) error) error {
-	if err := os.MkdirAll(filepath.Dir(finalAbs), 0o755); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, finalAbs); err != nil {
-		return err
-	}
-	// The final immutable name must be durable before a caller can publish a
-	// manifest or prune a hot preimage. If directory sync fails, the rename
-	// already happened: retain the target for recovery and return the failure.
-	return syncDir(filepath.Dir(finalAbs))
-}
-
 func stateDomainChangeBinaryFileMetadata(path string) (uint64, string, error) {
 	return stateDomainChangeBinaryFileMetadataContext(context.Background(), path)
 }
@@ -5220,33 +5203,6 @@ func setStateDomainChangeBinaryRefMetadata(ref *SegmentRef, data []byte) {
 	sum := sha256.Sum256(data)
 	ref.Size = uint64(len(data))
 	ref.Checksum = "sha256:" + hex.EncodeToString(sum[:])
-}
-
-func writeStateDomainChangeBinaryFile(abs string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(abs), "."+filepath.Base(abs)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, abs); err != nil {
-		return err
-	}
-	return syncSnapshotOutputDirWithSync(filepath.Dir(abs), abs, nil)
 }
 
 func writeStateDomainChangeBinaryFileInDir(dir, relPath string, data []byte, ownerScope *pendingOutputScope) error {

@@ -908,7 +908,10 @@ func WriteLatestSegment(dir string, ref SegmentRef, entries []LatestEntry) (Segm
 	if err := tmp.Close(); err != nil {
 		return SegmentRef{}, err
 	}
-	if _, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, nil); err != nil {
+	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, nil); err != nil {
+		if outcome.Created {
+			removeUnreferencedBuiltRoutingFile(dir, nil, ref)
+		}
 		return SegmentRef{}, err
 	}
 	return ref, nil
@@ -1039,8 +1042,12 @@ func writeLatestJSONSegmentFromIteratorContext(ctx context.Context, dir string, 
 	ref.Size = size
 	ref.Rows = uint64(count)
 	ref.Checksum = checksum
-	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, pendingOutputScopeFromContext(ctx)); err != nil {
+	ownerScope := pendingOutputScopeFromContext(ctx)
+	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, ownerScope); err != nil {
 		if outcome.Created {
+			if ownerScope == nil && !hasPendingSnapshotBuild(dir) {
+				queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, ref)
+			}
 			return ref, err
 		}
 		return SegmentRef{}, err

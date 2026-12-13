@@ -54,6 +54,11 @@ func PublishSignedSnapshotCatalog(dir string, privateKey ed25519.PrivateKey) (*S
 	if len(privateKey) != ed25519.PrivateKeySize {
 		return nil, fmt.Errorf("snapshots: ed25519 private key length %d, want %d", len(privateKey), ed25519.PrivateKeySize)
 	}
+	canonRoot, err := resolveSnapshotRootStrict(dir)
+	if err != nil {
+		return nil, err
+	}
+	dir = canonRoot
 	if !historyReadLeaseGate.TryRLock() {
 		return nil, ErrHistoryReadLeaseBusy
 	}
@@ -312,7 +317,11 @@ func publishImmutableSnapshotManifest(dir, relPath string, data []byte) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	return writeSnapshotBytesAtomic(dir, relPath, data)
+	if err := writeSnapshotBytesAtomic(dir, relPath, data); err != nil {
+		return err
+	}
+	invalidatePublishedManifestPathCache()
+	return nil
 }
 
 func (c *SnapshotCatalog) ValidateChainIdentity(expected ChainIdentity) error {

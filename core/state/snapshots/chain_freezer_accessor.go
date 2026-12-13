@@ -318,6 +318,10 @@ func chainFreezerAccessorRefs(manifest *Manifest) []SegmentRef {
 }
 
 func writeChainFreezerAccessorSegment(dir string, ref SegmentRef, offsets []uint64) (SegmentRef, error) {
+	return writeChainFreezerAccessorSegmentWithScope(dir, ref, offsets, nil)
+}
+
+func writeChainFreezerAccessorSegmentWithScope(dir string, ref SegmentRef, offsets []uint64, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	abs := filepath.Join(dir, ref.Path)
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return SegmentRef{}, err
@@ -360,7 +364,11 @@ func writeChainFreezerAccessorSegment(dir string, ref SegmentRef, offsets []uint
 	ref.Size = counter.n
 	ref.Checksum = "sha256:" + hex.EncodeToString(hash.Sum(nil))
 	ref.Path = contentAddressedSnapshotPath(ref.Path, ref.Checksum)
-	if _, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, nil); err != nil {
+	outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, ownerScope)
+	if err != nil {
+		if ownerScope == nil && outcome.Created {
+			removeUnreferencedBuiltRoutingFile(dir, nil, ref)
+		}
 		return SegmentRef{}, err
 	}
 	return ref, nil

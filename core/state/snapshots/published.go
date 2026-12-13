@@ -165,6 +165,7 @@ func PrunePublishedSnapshotManifests(dir string, retain int, grace time.Duration
 			removeErr = fmt.Errorf("snapshots: remove published manifest %q: %w", entry.Path, err)
 			break
 		}
+		invalidatePublishedManifestPathCache()
 		result.Deleted++
 		result.Paths = append(result.Paths, entry.Path)
 	}

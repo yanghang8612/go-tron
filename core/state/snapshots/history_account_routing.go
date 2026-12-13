@@ -2161,7 +2161,11 @@ func buildAccountHistoryRoutingShard(
 	}
 	ref.Checksum = fmt.Sprintf("sha256:%x", hash.Sum(nil))
 	ref.Path = fmt.Sprintf("history/account-routing-%d-%d-%x.route", from, to, hash.Sum(nil))
-	if _, err = installImmutableSnapshotFile(dir, ref.Path, name, ref.Size, ref.Checksum, pendingOutputScopeFromContext(ctx)); err != nil {
+	ownerScope := pendingOutputScopeFromContext(ctx)
+	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, name, ref.Size, ref.Checksum, ownerScope); err != nil {
+		if ownerScope == nil && outcome.Created {
+			queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, ref)
+		}
 		return ref, false, err
 	}
 	markVerifiedAccountRoutingV2(ref.LookupRoot)

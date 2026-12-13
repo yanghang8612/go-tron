@@ -64,8 +64,29 @@ func ChainIndexSegmentPath(fromBlock, toBlock uint64) string {
 // stream. Standalone builders retain their independent source-verification
 // behavior for offline callers and externally supplied segments.
 func buildChainFreezerCompanionSegmentsFromAncient(reader rawdb.AncientReader, dir, freezerPath, accessorPath, indexPath string, fromBlock, toBlock uint64, opts RestoreETLOptions) ([]SegmentRef, error) {
+	return buildChainFreezerCompanionSegmentsFromAncientWithScope(reader, dir, freezerPath, accessorPath, indexPath, fromBlock, toBlock, opts, nil)
+}
+
+func buildChainFreezerCompanionSegmentsFromAncientWithScope(reader rawdb.AncientReader, dir, freezerPath, accessorPath, indexPath string, fromBlock, toBlock uint64, opts RestoreETLOptions, ownerScope *pendingOutputScope) (refs []SegmentRef, err error) {
 	if reader == nil {
 		return nil, errors.New("snapshots: nil ancient reader")
+	}
+	activeScope := ownerScope
+	var localScope *pendingOutputScope
+	if activeScope == nil && dir != "" {
+		localScope = newPendingOutputScope(dir)
+		activeScope = localScope
+		defer func() {
+			if err != nil {
+				created := localScope.CreatedRefs()
+				localScope.Release()
+				for _, ref := range created {
+					removeUnreferencedBuiltRoutingFile(dir, nil, ref)
+				}
+				return
+			}
+			localScope.Release()
+		}()
 	}
 	expectedBlocks, err := chainFreezerRowCount(fromBlock, toBlock)
 	if err != nil {
@@ -81,7 +102,7 @@ func buildChainFreezerCompanionSegmentsFromAncient(reader rawdb.AncientReader, d
 	}
 	defer collector.Close()
 	offsets := make([]uint64, 0, int(expectedBlocks))
-	freezerRef, err := buildChainFreezerSegmentFromAncient(reader, dir, freezerPath, fromBlock, toBlock, func(row chainFreezerRow, verified validatedChainFreezerRow, rowOffset uint64) error {
+	freezerRef, err := buildChainFreezerSegmentFromAncientWithScope(reader, dir, freezerPath, fromBlock, toBlock, func(row chainFreezerRow, verified validatedChainFreezerRow, rowOffset uint64) error {
 		offsets = append(offsets, rowOffset)
 		block := verified.block
 		if err := collector.PutOwned(chainIndexBlockETLKey(block.Hash(), row.blockNum), nil); err != nil {
@@ -96,7 +117,7 @@ func buildChainFreezerCompanionSegmentsFromAncient(reader rawdb.AncientReader, d
 			}
 		}
 		return nil
-	})
+	}, activeScope)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +137,7 @@ func buildChainFreezerCompanionSegmentsFromAncient(reader rawdb.AncientReader, d
 	if err := validateSegmentRef(accessorRef); err != nil {
 		return nil, err
 	}
-	accessorRef, err = writeChainFreezerAccessorSegment(dir, accessorRef, offsets)
+	accessorRef, err = writeChainFreezerAccessorSegmentWithScope(dir, accessorRef, offsets, activeScope)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +151,7 @@ func buildChainFreezerCompanionSegmentsFromAncient(reader rawdb.AncientReader, d
 		ToTxNum:   toBlock,
 		Path:      indexPath,
 	}
-	indexRef, err = writeChainIndexSegmentFromETL(dir, indexRef, collector, expectedBlocks)
+	indexRef, err = writeChainIndexSegmentFromETLWithScope(dir, indexRef, collector, expectedBlocks, activeScope)
 	if err != nil {
 		return nil, err
 	}
@@ -649,13 +670,21 @@ func writeChainIndexSegment(dir string, ref SegmentRef, blocks []chainIndexBlock
 	ref.Size = counter.n
 	ref.Checksum = "sha256:" + hex.EncodeToString(hash.Sum(nil))
 	ref.Path = contentAddressedSnapshotPath(ref.Path, ref.Checksum)
-	if _, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, nil); err != nil {
+	outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, nil)
+	if err != nil {
+		if outcome.Created {
+			removeUnreferencedBuiltRoutingFile(dir, nil, ref)
+		}
 		return SegmentRef{}, err
 	}
 	return ref, nil
 }
 
 func writeChainIndexSegmentFromETL(dir string, ref SegmentRef, collector *etl.Collector, expectedBlocks uint64) (SegmentRef, error) {
+	return writeChainIndexSegmentFromETLWithScope(dir, ref, collector, expectedBlocks, nil)
+}
+
+func writeChainIndexSegmentFromETLWithScope(dir string, ref SegmentRef, collector *etl.Collector, expectedBlocks uint64, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	if err := validateSegmentRef(ref); err != nil {
 		return SegmentRef{}, err
 	}
@@ -722,7 +751,11 @@ func writeChainIndexSegmentFromETL(dir string, ref SegmentRef, collector *etl.Co
 	ref.Size = size
 	ref.Checksum = checksum
 	ref.Path = contentAddressedSnapshotPath(ref.Path, ref.Checksum)
-	if _, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, nil); err != nil {
+	outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, ownerScope)
+	if err != nil {
+		if ownerScope == nil && outcome.Created {
+			removeUnreferencedBuiltRoutingFile(dir, nil, ref)
+		}
 		return SegmentRef{}, err
 	}
 	return ref, nil

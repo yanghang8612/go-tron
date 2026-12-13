@@ -88,7 +88,7 @@ func (a *Aggregator) Build(db AggregatorDB, opts AggregatorBuildOptions) (*Aggre
 		return nil, err
 	}
 	if writer, ok := db.(ethdb.KeyValueWriter); ok {
-		if err := WriteManifestProgressStages(writer, manifest.Progress); err != nil {
+		if err := writeManifestProgressStagesForManifest(writer, a.dir, manifest); err != nil {
 			return nil, err
 		}
 	}
@@ -222,27 +222,34 @@ func (a *Aggregator) buildLatestSegmentsContext(ctx context.Context, db Aggregat
 			return nil, err
 		}
 		refs = append(refs, built...)
+		if hook := testAfterBuildLatestDomainHook; hook != nil {
+			hook(a.dir, cfg.Dataset, built)
+		}
 	}
 	return refs, nil
 }
 
+// testAfterBuildLatestDomainHook is a test-only seam invoked OUTSIDE
+// manifestPublicationMu immediately after a single latest domain finishes
+// building, allowing tests to observe per-file pending pins before bulk PinRefs
+// or publication runs.
+var testAfterBuildLatestDomainHook func(dir string, dataset SegmentDataset, refs []SegmentRef)
+
 func (a *Aggregator) BuildSegments(db AggregatorDB, opts AggregatorBuildOptions) ([]SegmentRef, error) {
-	refs, err := a.buildLatestSegments(db, opts)
+	if a == nil || a.dir == "" {
+		return nil, errors.New("snapshots: nil aggregator or empty directory")
+	}
+	pending := newPendingOutputScope(a.dir)
+	defer pending.Release()
+	refs, err := a.buildSegmentsWithScope(db, opts, pending)
 	if err != nil {
+		created := pending.CreatedRefs()
+		pending.Release()
+		for _, ref := range created {
+			removeUnreferencedBuiltRoutingFile(a.dir, nil, ref)
+		}
 		return nil, err
 	}
-	registry := DefaultDomainRegistry()
-	for _, cfg := range registry.HistoryConfigs() {
-		if cfg.BuildHistory == nil {
-			return nil, fmt.Errorf("snapshots: history domain %s has no builder", cfg.Dataset)
-		}
-		historyRefs, err := cfg.BuildHistory(db, a.dir, opts.FromTxNum, opts.ToTxNum, cfg.HistoryPath(opts.FromTxNum, opts.ToTxNum))
-		if err != nil {
-			return nil, err
-		}
-		refs = append(refs, historyRefs...)
-	}
-	sortSegments(refs)
 	return refs, nil
 }
 
@@ -311,7 +318,7 @@ func (a *Aggregator) BuildLatestContext(ctx context.Context, db AggregatorDB, op
 		return nil, err
 	}
 	if writer, ok := db.(ethdb.KeyValueWriter); ok {
-		if err := WriteManifestProgressStages(writer, manifest.Progress); err != nil {
+		if err := writeManifestProgressStagesForManifest(writer, a.dir, manifest); err != nil {
 			return nil, err
 		}
 	}
@@ -327,18 +334,22 @@ func (a *Aggregator) BuildChainFreezerWithOptions(reader rawdb.AncientReader, fr
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
 	pending := newPendingOutputScope(a.dir)
-	defer pending.Release()
-	endBuild := beginPendingSnapshotBuild(a.dir)
-	defer endBuild()
-	refs, err := buildChainFreezerCompanionSegmentsFromAncient(reader, a.dir,
+	published := false
+	postRenameUncertain := false
+	defer func() {
+		created := pending.CreatedRefs()
+		pending.Release()
+		if !published && !postRenameUncertain {
+			for _, ref := range created {
+				removeUnreferencedBuiltRoutingFile(a.dir, nil, ref)
+			}
+		}
+	}()
+	refs, err := buildChainFreezerCompanionSegmentsFromAncientWithScope(reader, a.dir,
 		ChainFreezerSegmentPath(fromBlock, toBlock),
 		ChainFreezerAccessorSegmentPath(fromBlock, toBlock),
 		ChainIndexSegmentPath(fromBlock, toBlock),
-		fromBlock, toBlock, opts.ETL)
-	if err == nil {
-		pending.PinRefs(refs...)
-	}
-	endBuild()
+		fromBlock, toBlock, opts.ETL, pending)
 	if err != nil {
 		return nil, err
 	}
@@ -351,8 +362,12 @@ func (a *Aggregator) BuildChainFreezerWithOptions(reader rawdb.AncientReader, fr
 	}
 	manifest, err := a.integrateWithPhysicalCheck(visibleStart, visibleEnd, refs)
 	if err != nil {
+		if isManifestPostRenameSyncError(err) {
+			postRenameUncertain = true
+		}
 		return nil, err
 	}
+	published = true
 	return &AggregatorBuildResult{Manifest: manifest, Segments: refs}, nil
 }
 
@@ -536,7 +551,7 @@ func (a *Aggregator) BuildEventLogsWithBuildOptions(chain *rawdb.ChainDB, fromBl
 		return nil, err
 	}
 	published = true
-	if err := writeEventLogBuildStage(chain, manifest); err != nil {
+	if err := writeEventLogBuildStageMonotonic(chain, manifest); err != nil {
 		return nil, err
 	}
 	return &AggregatorBuildResult{Manifest: manifest, Segments: refs}, nil
@@ -885,7 +900,7 @@ func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uin
 	}
 	published = true
 	if opts.EventLogs {
-		if err := writeEventLogBuildStage(db, manifest); err != nil {
+		if err := writeEventLogBuildStageMonotonic(db, manifest); err != nil {
 			return nil, err
 		}
 	}
@@ -904,6 +919,45 @@ func writeEventLogBuildStageUpTo(db any, manifest *Manifest, maxBlock uint64) er
 	row, ok, err := eventLogBuildStageProgressUpTo(db, manifest, maxBlock)
 	if err != nil || !ok {
 		return err
+	}
+	manifestProgressStageWriteMu.Lock()
+	defer manifestProgressStageWriteMu.Unlock()
+	return rawdb.WriteStageProgressRows(writer, []rawdb.StageProgress{row})
+}
+
+func writeEventLogBuildStageMonotonic(db any, manifest *Manifest) error {
+	return writeEventLogBuildStageUpToMonotonic(db, manifest, ^uint64(0))
+}
+
+func writeEventLogBuildStageUpToMonotonic(db any, manifest *Manifest, maxBlock uint64) error {
+	writer, ok := db.(ethdb.KeyValueWriter)
+	if !ok {
+		return nil
+	}
+	row, ok, err := eventLogBuildStageProgressUpTo(db, manifest, maxBlock)
+	if err != nil || !ok {
+		return err
+	}
+	manifestProgressStageWriteMu.Lock()
+	defer manifestProgressStageWriteMu.Unlock()
+	return writeEventLogBuildStageRowMonotonicLocked(writer, row)
+}
+
+func writeEventLogBuildStageRowMonotonicLocked(writer ethdb.KeyValueWriter, row rawdb.StageProgress) error {
+	if writer == nil {
+		return nil
+	}
+	if reader, ok := writer.(ethdb.KeyValueReader); ok {
+		existing, exists, err := rawdb.ReadStageProgressRow(reader, row.Stage)
+		if err != nil {
+			return err
+		}
+		if exists && existing.BlockNum > row.BlockNum {
+			return nil
+		}
+		if exists && existing.BlockNum == row.BlockNum && existing.HasBlockHash == row.HasBlockHash && existing.BlockHash == row.BlockHash {
+			return nil
+		}
 	}
 	return rawdb.WriteStageProgressRows(writer, []rawdb.StageProgress{row})
 }
@@ -961,6 +1015,14 @@ func (a *Aggregator) integrateWithOptionsPhysicalCheck(visibleStart, visibleEnd 
 }
 
 func (a *Aggregator) integrateWithOptionsPhysicalCheckValidatedAndSync(visibleStart, visibleEnd uint64, refs []SegmentRef, pagedDelegationCertified *bool, syncDir func(string) error, validate func(current *Manifest) error) (*Manifest, error) {
+	return a.integrateWithOptionsPhysicalCheckCoordinatedAndSync(visibleStart, visibleEnd, refs, pagedDelegationCertified, syncDir, false, validate, nil)
+}
+
+func (a *Aggregator) integrateWithPhysicalCheckCoordinatedAndSync(visibleStart, visibleEnd uint64, refs []SegmentRef, syncDir func(string) error, coordinatedStaging bool, validate func(current *Manifest) error, afterPublishLocked func(published *Manifest) error) (*Manifest, error) {
+	return a.integrateWithOptionsPhysicalCheckCoordinatedAndSync(visibleStart, visibleEnd, refs, nil, syncDir, coordinatedStaging, validate, afterPublishLocked)
+}
+
+func (a *Aggregator) integrateWithOptionsPhysicalCheckCoordinatedAndSync(visibleStart, visibleEnd uint64, refs []SegmentRef, pagedDelegationCertified *bool, syncDir func(string) error, coordinatedStaging bool, validate func(current *Manifest) error, afterPublishLocked func(published *Manifest) error) (*Manifest, error) {
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
@@ -980,7 +1042,16 @@ func (a *Aggregator) integrateWithOptionsPhysicalCheckValidatedAndSync(visibleSt
 			return nil, err
 		}
 	}
-	return a.integrateWithManifestModeLockedWithSync(visibleStart, visibleEnd, refs, old, pagedDelegationCertified, syncDir)
+	published, err := a.integrateWithManifestModeLockedWithSyncMode(visibleStart, visibleEnd, refs, old, pagedDelegationCertified, syncDir, coordinatedStaging)
+	if err != nil {
+		return nil, err
+	}
+	if afterPublishLocked != nil {
+		if err := afterPublishLocked(published); err != nil {
+			return published, err
+		}
+	}
+	return published, nil
 }
 
 func (a *Aggregator) integrateWithOptions(visibleStart, visibleEnd uint64, refs []SegmentRef, pagedDelegationCertified *bool) (*Manifest, error) {
@@ -1286,11 +1357,21 @@ func validateHistoryCoveragePreserved(old *Manifest, refs []SegmentRef) error {
 	return nil
 }
 
+// errStaleLatestCut identifies an incoming latest-state publication whose
+// LatestStateTxNum regresses below the live production manifest's committed
+// LatestStateTxNum (or LatestBuildTxNum), preventing a delayed first-time
+// publication from replacing a newer latest cut.
+var errStaleLatestCut = errors.New("snapshots: stale latest state cut")
+
 func (a *Aggregator) integrateWithManifestModeLocked(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, pagedDelegationCertified *bool) (*Manifest, error) {
-	return a.integrateWithManifestModeLockedWithSync(visibleStart, visibleEnd, refs, old, pagedDelegationCertified, syncSnapshotDir)
+	return a.integrateWithManifestModeLockedWithSyncMode(visibleStart, visibleEnd, refs, old, pagedDelegationCertified, syncSnapshotDir, false)
 }
 
 func (a *Aggregator) integrateWithManifestModeLockedWithSync(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, pagedDelegationCertified *bool, syncDir func(string) error) (*Manifest, error) {
+	return a.integrateWithManifestModeLockedWithSyncMode(visibleStart, visibleEnd, refs, old, pagedDelegationCertified, syncDir, false)
+}
+
+func (a *Aggregator) integrateWithManifestModeLockedWithSyncMode(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, pagedDelegationCertified *bool, syncDir func(string) error, coordinatedStaging bool) (*Manifest, error) {
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
@@ -1318,6 +1399,16 @@ func (a *Aggregator) integrateWithManifestModeLockedWithSync(visibleStart, visib
 		}
 		if cfg, ok := DefaultDomainRegistry().ConfigForRef(ref); ok && cfg.HasHistory && ref.Kind == SegmentHistory {
 			hasHistory = true
+		}
+	}
+	if newLatest && old != nil {
+		if old.LatestStateTxNum > 0 && latestCut < old.LatestStateTxNum {
+			return nil, fmt.Errorf("%w: incoming latest cut %d regresses below active manifest latest cut %d",
+				errStaleLatestCut, latestCut, old.LatestStateTxNum)
+		}
+		if old.Progress != nil && old.Progress.LatestBuildTxNum > 0 && latestCut < old.Progress.LatestBuildTxNum {
+			return nil, fmt.Errorf("%w: incoming latest cut %d regresses below active manifest latest build progress %d",
+				errStaleLatestCut, latestCut, old.Progress.LatestBuildTxNum)
 		}
 	}
 	if newLatest && !hasHistory {
@@ -1406,7 +1497,7 @@ func (a *Aggregator) integrateWithManifestModeLockedWithSync(visibleStart, visib
 	manifest.Progress = mergeProgress(progress, progressFromRefs(refs, visibleEnd))
 	manifest.Retired = dedupeSegmentRefsInPlace(retired)
 
-	if err := publishManifestLockedWithSync(a.dir, manifest, syncDir); err != nil {
+	if err := publishManifestLockedWithSyncMode(a.dir, manifest, syncDir, coordinatedStaging); err != nil {
 		return nil, err
 	}
 	return manifest, nil
@@ -1432,10 +1523,46 @@ func WriteManifestProgressStages(db ethdb.KeyValueWriter, progress *Progress) er
 	}
 	manifestProgressStageWriteMu.Lock()
 	defer manifestProgressStageWriteMu.Unlock()
+	return writeManifestProgressStagesLocked(db, progress)
+}
+
+func writeManifestProgressStagesLocked(db ethdb.KeyValueWriter, progress *Progress) error {
+	if db == nil {
+		return nil
+	}
 	if reader, ok := db.(ethdb.KeyValueReader); ok {
 		return writeManifestProgressStagesMonotonic(rawDBStageProgressStore{reader: reader, writer: db}, progress)
 	}
 	return writeManifestProgressStages(newRawDBStageProgressStore(db), progress)
+}
+
+// writeManifestProgressStagesForManifest binds shared progress writes to the
+// live manifest's HistoryStagingResetEpoch under manifestProgressStageWriteMu
+// so stale pre-reset bookkeeping never re-inflates rows cleared by
+// IsolateHistoryStagingResetColdTail.
+func writeManifestProgressStagesForManifest(db ethdb.KeyValueWriter, dir string, manifest *Manifest) error {
+	if db == nil || manifest == nil {
+		return nil
+	}
+	manifestProgressStageWriteMu.Lock()
+	defer manifestProgressStageWriteMu.Unlock()
+	progressToWrite := manifest.Progress
+	if dir != "" {
+		current, err := loadProductionManifestReadOnly(dir)
+		if err == nil && current != nil {
+			if current.HistoryStagingResetEpoch > manifest.HistoryStagingResetEpoch {
+				return nil
+			}
+			if current.HistoryStagingResetEpoch < manifest.HistoryStagingResetEpoch {
+				return fmt.Errorf("snapshots: on-disk history staging reset epoch %d regressed below committed epoch %d",
+					current.HistoryStagingResetEpoch, manifest.HistoryStagingResetEpoch)
+			}
+			progressToWrite = mergeProgress(manifest.Progress, current.Progress)
+		} else if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return writeManifestProgressStagesLocked(db, progressToWrite)
 }
 
 func writeSnapshotBuildStageMonotonic(writer ethdb.KeyValueWriter, stage rawdb.StageID, blockNum uint64, blockHash common.Hash) error {
@@ -1444,6 +1571,13 @@ func writeSnapshotBuildStageMonotonic(writer ethdb.KeyValueWriter, stage rawdb.S
 	}
 	manifestProgressStageWriteMu.Lock()
 	defer manifestProgressStageWriteMu.Unlock()
+	return writeSnapshotBuildStageMonotonicLocked(writer, stage, blockNum, blockHash)
+}
+
+func writeSnapshotBuildStageMonotonicLocked(writer ethdb.KeyValueWriter, stage rawdb.StageID, blockNum uint64, blockHash common.Hash) error {
+	if writer == nil {
+		return nil
+	}
 	if reader, ok := writer.(ethdb.KeyValueReader); ok {
 		existing, exists, err := rawdb.ReadStageProgressRow(reader, stage)
 		if err != nil {
@@ -1470,8 +1604,28 @@ func WriteSnapshotInstallProgress(db ethdb.KeyValueWriter, manifest *Manifest) (
 	}
 	manifestProgressStageWriteMu.Lock()
 	defer manifestProgressStageWriteMu.Unlock()
-	if err := rawdb.WriteStageProgressRows(db, rows); err != nil {
-		return nil, err
+	toWrite := rows
+	if reader, ok := db.(ethdb.KeyValueReader); ok && len(rows) > 0 {
+		filtered := make([]rawdb.StageProgress, 0, len(rows))
+		for _, row := range rows {
+			existing, exists, readErr := rawdb.ReadStageProgressRow(reader, row.Stage)
+			if readErr != nil {
+				return nil, readErr
+			}
+			if exists && existing.BlockNum > row.BlockNum {
+				continue
+			}
+			if exists && existing.BlockNum == row.BlockNum && existing.HasBlockHash == row.HasBlockHash && existing.BlockHash == row.BlockHash {
+				continue
+			}
+			filtered = append(filtered, row)
+		}
+		toWrite = filtered
+	}
+	if len(toWrite) > 0 {
+		if err := rawdb.WriteStageProgressRows(db, toWrite); err != nil {
+			return nil, err
+		}
 	}
 	return progress, nil
 }

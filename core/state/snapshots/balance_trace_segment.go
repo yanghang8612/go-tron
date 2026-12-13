@@ -602,6 +602,9 @@ func writeBalanceTraceSegment(dir string, ref SegmentRef, blockCount, accountCou
 	}
 	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, ownerScope); err != nil {
 		if outcome.Created {
+			if ownerScope == nil && !hasPendingSnapshotBuild(dir) {
+				removeUnreferencedBuiltRoutingFile(dir, nil, ref)
+			}
 			return ref, err
 		}
 		return SegmentRef{}, err

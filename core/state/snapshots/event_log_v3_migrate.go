@@ -4,7 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sync"
 )
+
+// testBeforeMigrateV4PublishHook is a test-only seam invoked after V4 migration
+// finishes building and verifying outputs and immediately before
+// integrateWithManifestValidated acquires manifestPublicationMu.
+var testBeforeMigrateV4PublishHook func(dir string)
 
 const (
 	eventLogV4MigrationMaxSourceSegments = 64
@@ -80,32 +86,31 @@ func MigrateEventLogsV4(dir string, opts EventLogV4MigrationOptions) (*EventLogV
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	releaseOnce := sync.OnceFunc(release)
 	pending := newPendingOutputScope(dir)
-	defer pending.Release()
-	endBuild := beginPendingSnapshotBuild(dir)
-	defer endBuild()
-	v4Ref, err := buildAnchoredEventLogV4FromReader(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock)
-	if err == nil {
-		pending.PinRefs(v4Ref)
-	}
+	keepOutputs := false
+	defer func() {
+		created := pending.CreatedRefs()
+		pending.Release()
+		releaseOnce()
+		if !keepOutputs {
+			for _, ref := range created {
+				removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+			}
+		}
+	}()
+	v4Ref, err := buildAnchoredEventLogV4FromReaderWithScope(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, pending)
 	if err != nil {
-		endBuild()
 		return nil, err
 	}
 	publishRefs := []SegmentRef{v4Ref}
 	var indexRef SegmentRef
 	if preserveIndexes {
-		endBuild()
 		if err := verifyEventLogSegmentCandidateKeysEqual(dir, sources[0], v4Ref); err != nil {
 			return nil, fmt.Errorf("snapshots: cannot preserve crossing event-log-index: %w", err)
 		}
 	} else {
-		indexRef, err = writeFreshEventLogV4Index(dir, v4Ref, EventLogIndexSegmentPath(fromBlock, toBlock))
-		if err == nil {
-			pending.PinRefs(indexRef)
-		}
-		endBuild()
+		indexRef, err = writeFreshEventLogV4IndexWithScope(dir, v4Ref, EventLogIndexSegmentPath(fromBlock, toBlock), pending)
 		if err != nil {
 			return nil, err
 		}
@@ -142,8 +147,15 @@ func MigrateEventLogsV4(dir string, opts EventLogV4MigrationOptions) (*EventLogV
 	if err != nil {
 		return nil, err
 	}
+	// All new V4 outputs built, synced, and verified cleanly; from here on
+	// outputs are intentionally kept (both for dry-run !opts.Publish and for
+	// safe rerun after concurrent manifest change during publication).
+	keepOutputs = true
 	if !opts.Publish {
 		return result, nil
+	}
+	if hook := testBeforeMigrateV4PublishHook; hook != nil {
+		hook(dir)
 	}
 	// Pass (0, 0) for state-history visibility so migration preserves the
 	// reconciled manifest's VisibleTxStart/VisibleTxEnd instead of fabricating

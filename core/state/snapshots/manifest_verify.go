@@ -769,5 +769,12 @@ func checkSegmentFileMetadataContext(ctx context.Context, dir string, ref Segmen
 	if !strings.EqualFold(got, ref.Checksum) {
 		return fmt.Errorf("snapshots: segment %q checksum %s, want %s", ref.Path, got, ref.Checksum)
 	}
+	if canonRoot, rootErr := resolveSnapshotRootStrict(dir); rootErr == nil {
+		if normRel, finalAbs, pathErr := validateNoSymlinkRelativePath(canonRoot, ref.Path); pathErr == nil {
+			if lInfo, lErr := os.Lstat(finalAbs); lErr == nil && lInfo.Mode().IsRegular() && os.SameFile(stat, lInfo) {
+				recordVerifiedSnapshotFileStat(canonRoot, normRel, uint64(stat.Size()), got, lInfo)
+			}
+		}
+	}
 	return nil
 }

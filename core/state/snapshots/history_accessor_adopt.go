@@ -227,7 +227,7 @@ func adoptionNext(m *Manifest, pairs []accessorAdoptionPair, reverse bool) (*Man
 	return next, nil
 }
 
-func adoptionWriteNew(path string, data []byte) error {
+func adoptionWriteNew(rootDir, path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".accessor-adopt-*.tmp")
 	if err != nil {
 		return err
@@ -246,7 +246,7 @@ func adoptionWriteNew(path string, data []byte) error {
 	if err = os.Link(f.Name(), path); err != nil {
 		return err
 	}
-	return syncSnapshotDir(filepath.Dir(path))
+	return syncSnapshotOutputDirWithSync(rootDir, path, nil)
 }
 
 func adoptionWriteJournal(dir string, j *accessorAdoptionJournal) error {
@@ -294,8 +294,14 @@ func adoptionInstall(ctx context.Context, sourceDir, targetDir string, source, t
 	}
 	path := filepath.Join(targetDir, target.Path)
 	if _, err = os.Lstat(path); err == nil {
-		_, err = adoptionRead(ctx, targetDir, target)
-		return err
+		if _, err = adoptionRead(ctx, targetDir, target); err != nil {
+			return err
+		}
+		// Re-sync the nested directory ancestry up to targetDir even when an
+		// identical file already exists so a retry following an earlier
+		// post-install directory-sync failure establishes crash durability
+		// before publishing the new manifest.
+		return syncSnapshotOutputDirWithSync(targetDir, path, nil)
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -303,9 +309,9 @@ func adoptionInstall(ctx context.Context, sourceDir, targetDir string, source, t
 		if err = os.Link(filepath.Join(sourceDir, source.Path), path); err != nil {
 			return err
 		}
-		return syncSnapshotDir(filepath.Dir(path))
+		return syncSnapshotOutputDirWithSync(targetDir, path, nil)
 	}
-	return adoptionWriteNew(path, b)
+	return adoptionWriteNew(targetDir, path, b)
 }
 
 func adoptionPublish(ctx context.Context, dir, before string, next *Manifest) error {
@@ -556,10 +562,10 @@ func AdoptHistoryAccessorsV11Context(ctx context.Context, dir string, opts Histo
 	}
 	j.Version, j.Status, j.CandidateDir = 1, "prepared", opts.CandidateDir
 	j.BeforeManifestSHA, j.AfterManifestSHA, j.TuplesVerified = checksumBytes(data), checksumBytes(nextData), r.TuplesVerified
-	if err = adoptionWriteNew(filepath.Join(receipt, "before-manifest.json"), data); err != nil {
+	if err = adoptionWriteNew(receipt, filepath.Join(receipt, "before-manifest.json"), data); err != nil {
 		return r, err
 	}
-	if err = adoptionWriteNew(filepath.Join(receipt, "after-manifest.json"), nextData); err != nil {
+	if err = adoptionWriteNew(receipt, filepath.Join(receipt, "after-manifest.json"), nextData); err != nil {
 		return r, err
 	}
 	if err = adoptionWriteJournal(receipt, &j); err != nil {

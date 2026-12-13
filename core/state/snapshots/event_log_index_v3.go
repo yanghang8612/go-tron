@@ -344,7 +344,11 @@ func writeEventLogIndexV3SegmentWithScope(dir string, ref SegmentRef, addressKey
 	ref.Size = size
 	ref.Checksum = checksum
 	ref.Path = contentAddressedSnapshotPath(ref.Path, ref.Checksum)
-	if _, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, ownerScope); err != nil {
+	outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, ownerScope)
+	if err != nil {
+		if ownerScope == nil && outcome.Created {
+			removeUnreferencedBuiltRoutingFile(dir, nil, ref)
+		}
 		return SegmentRef{}, err
 	}
 	return ref, nil

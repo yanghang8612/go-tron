@@ -605,6 +605,11 @@ func buildEventLogVersionFromReaderWithScope(reader rawdb.EventLogReader, dir, r
 	}
 }
 
+func buildEventLogV4SegmentFromReaderWithScope(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, ownerScope *pendingOutputScope) (SegmentRef, error) {
+	ref, _, _, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, relPath, fromBlock, toBlock, EventLogSegmentV4Version, eventLogPayloadWorkers(), ownerScope)
+	return ref, err
+}
+
 func buildEventLogV4SegmentFromReaderWorkers(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, workers int) (SegmentRef, error) {
 	ref, _, _, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, relPath, fromBlock, toBlock, EventLogSegmentV4Version, workers, nil)
 	return ref, err
@@ -796,11 +801,17 @@ func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, di
 	if outcome.SrcConsumed {
 		removeFinalTmp = false
 	}
+	ref.Path, ref.Size, ref.Checksum = finalRel, size, checksum
 	if err != nil {
+		if ownerScope == nil && outcome.Created {
+			removeUnreferencedBuiltRoutingFile(dir, nil, ref)
+		}
 		return SegmentRef{}, nil, nil, err
 	}
-	ref.Path, ref.Size, ref.Checksum = finalRel, size, checksum
 	if err := CheckEventLogSegment(dir, ref); err != nil {
+		if ownerScope == nil && outcome.Created {
+			removeUnreferencedBuiltRoutingFile(dir, nil, ref)
+		}
 		return SegmentRef{}, nil, nil, fmt.Errorf("snapshots: verify newly written V%d event log: %w", version, err)
 	}
 	return ref, addressKeys, topicKeys, nil

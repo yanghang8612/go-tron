@@ -207,11 +207,19 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 	if strings.TrimSpace(opts.Dir) == "" {
 		return nil, errors.New("snapshots: snapshot directory is required")
 	}
+	canonRoot, err := resolveSnapshotRootStrict(opts.Dir)
+	if err != nil {
+		return nil, err
+	}
 	client := opts.HTTPClient
 	if client == nil {
 		client = http.DefaultClient
 	}
-	if err := os.MkdirAll(opts.Dir, 0o755); err != nil {
+	if err := os.MkdirAll(canonRoot, 0o755); err != nil {
+		return nil, err
+	}
+	canonRoot, err = resolveSnapshotRootStrict(canonRoot)
+	if err != nil {
 		return nil, err
 	}
 	result := &FetchRemoteSnapshotResult{}
@@ -257,17 +265,17 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 		result.SegmentsSkipped++
 		result.BytesSkipped += ref.Size
 	}
-	if len(skippedRefs) > 0 && historyStagingColdRetentionActive(opts.Dir) {
+	if len(skippedRefs) > 0 && historyStagingColdRetentionActive(canonRoot) {
 		return nil, fmt.Errorf("snapshots: refusing to install partial fetch profile %q (%d skipped segments) into staging-bound snapshot directory", profile, len(skippedRefs))
 	}
 	refs := append([]SegmentRef(nil), selectedRefs...)
 	if opts.CheckRetired && len(skippedRefs) == 0 {
 		refs = append(refs, manifest.Retired...)
 	}
-	pending := newPendingOutputScope(opts.Dir)
+	pending := newPendingOutputScope(canonRoot)
 	defer pending.Release()
 	pending.PinRefs(refs...)
-	files, alreadyPresent, bytes, err := fetchSnapshotSegments(ctx, client, baseURL, opts.Dir, refs, opts.MaxConcurrentDownloads, pending)
+	files, alreadyPresent, bytes, err := fetchSnapshotSegments(ctx, client, baseURL, canonRoot, refs, opts.MaxConcurrentDownloads, pending)
 	if err != nil {
 		return nil, err
 	}
@@ -284,7 +292,7 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 	}
 	var report *ManifestVerificationReport
 	if len(skippedRefs) == 0 {
-		report, err = VerifyLoadedManifestFiles(opts.Dir, manifest, verifyOpts)
+		report, err = VerifyLoadedManifestFiles(canonRoot, manifest, verifyOpts)
 		if err != nil {
 			return nil, err
 		}
@@ -294,7 +302,7 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if err := verifyManifestSegmentRef(opts.Dir, ref, verifyOpts); err != nil {
+			if err := verifyManifestSegmentRef(canonRoot, ref, verifyOpts); err != nil {
 				return nil, err
 			}
 			report.ActiveSegments++
@@ -305,7 +313,7 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 	// mutable production manifest, preserving staging publication -> bound.mu ->
 	// manifestPublicationMu lock ordering.
 	var stagingBinding *historyStagingRetentionBinding
-	if bound, present := historyStagingRetentionFor(opts.Dir); present {
+	if bound, present := historyStagingRetentionFor(canonRoot); present {
 		releasePublication, err := bound.publication.acquireWrite(ctx)
 		if err != nil {
 			return nil, err
@@ -319,35 +327,36 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 		stagingBinding = bound
 	}
 
-	// Publish the immutable manifest object before the mutable root view, and
-	// publish the signed catalog last under manifestPublicationMu after
-	// confirming every selected segment exists and its nested output dir is synced.
+	// Publish the immutable manifest object before the mutable root view,
+	// reconcile staging cold dependencies atomically under manifestPublicationMu
+	// so no uncoordinated local publisher can interleave before rebind, and
+	// publish the signed catalog last.
 	err = func() error {
 		manifestPublicationMu.Lock()
 		defer manifestPublicationMu.Unlock()
-		if stagingBinding == nil && historyStagingColdRetentionActive(opts.Dir) {
+		if stagingBinding == nil && historyStagingColdRetentionActive(canonRoot) {
 			return errors.New("snapshots: history staging cold binding registered concurrently during remote fetch")
 		}
-		if stagingBinding != nil || historyStagingColdRetentionActive(opts.Dir) {
+		if stagingBinding != nil || historyStagingColdRetentionActive(canonRoot) {
 			if len(skippedRefs) > 0 {
 				return fmt.Errorf("snapshots: refusing to install partial fetch profile %q (%d skipped segments) into staging-bound snapshot directory", profile, len(skippedRefs))
 			}
-			prior, err := loadProductionManifestReadOnly(opts.Dir)
+			prior, err := loadProductionManifestReadOnly(canonRoot)
 			if err != nil && !os.IsNotExist(err) {
 				return err
 			}
 			if os.IsNotExist(err) {
 				prior = nil
 			}
-			if err := validateRemoteManifestStagingCompatibility(ctx, opts.Dir, prior, manifest, stagingBinding); err != nil {
+			if err := validateRemoteManifestStagingCompatibility(ctx, canonRoot, prior, manifest, stagingBinding); err != nil {
 				return err
 			}
 		}
-		if err := verifyAndSyncPhysicalSegmentRefs(opts.Dir, refs); err != nil {
+		if err := verifyAndSyncPhysicalSegmentRefs(canonRoot, refs); err != nil {
 			return err
 		}
 		if catalog.ManifestPath != ManifestFile {
-			if err := publishImmutableSnapshotManifest(opts.Dir, catalog.ManifestPath, manifestBytes); err != nil {
+			if err := publishImmutableSnapshotManifest(canonRoot, catalog.ManifestPath, manifestBytes); err != nil {
 				return err
 			}
 		}
@@ -356,26 +365,27 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 			prevStagingReady = stagingBinding.ready
 			stagingBinding.ready = false
 		}
-		if err := writeManifestBytesWithSync(opts.Dir, manifestBytes, syncSnapshotDir); err != nil {
+		if err := writeManifestBytesWithSync(canonRoot, manifestBytes, syncSnapshotDir); err != nil {
 			if stagingBinding != nil && prevStagingReady && !isManifestPostRenameSyncError(err) {
 				stagingBinding.ready = prevStagingReady
 			}
 			return err
 		}
 		rememberPublishedManifest(manifestBytes, manifest)
-		return writeSnapshotBytesAtomic(opts.Dir, SnapshotCatalogFile, catalogBytes)
+		if stagingBinding != nil {
+			if err := reconcileHistoryStagingColdDependencies(ctx, canonRoot, manifest, stagingBinding.manager); err != nil {
+				return fmt.Errorf("snapshots: remote manifest published but staging cold rebind pending: %w", err)
+			}
+			var isoErr error
+			stagingBinding.ready, isoErr = stagingBinding.resetColdIsolated(manifest)
+			if isoErr != nil || !stagingBinding.ready {
+				return errors.New("snapshots: remote manifest lost reset cold isolation")
+			}
+		}
+		return writeSnapshotBytesAtomic(canonRoot, SnapshotCatalogFile, catalogBytes)
 	}()
 	if err != nil {
 		return nil, err
-	}
-	if stagingBinding != nil {
-		if err := reconcileHistoryStagingColdDependencies(ctx, opts.Dir, manifest, stagingBinding.manager); err != nil {
-			return nil, fmt.Errorf("snapshots: remote manifest published but staging cold rebind pending: %w", err)
-		}
-		stagingBinding.ready, err = stagingBinding.resetColdIsolated(manifest)
-		if err != nil || !stagingBinding.ready {
-			return nil, errors.New("snapshots: remote manifest lost reset cold isolation")
-		}
 	}
 
 	result.Catalog = catalog
@@ -703,17 +713,28 @@ func fetchSnapshotSegmentWithScope(ctx context.Context, client *http.Client, bas
 	if err != nil {
 		return false, 0, err
 	}
-	abs := filepath.Join(dir, ref.Path)
+	canonRoot, err := resolveSnapshotRootStrict(dir)
+	if err != nil {
+		return false, 0, err
+	}
+	normRel, abs, err := validateNoSymlinkRelativePath(canonRoot, ref.Path)
+	if err != nil {
+		return false, 0, err
+	}
 	releaseDest, err := acquireSnapshotFetchDestLock(ctx, abs)
 	if err != nil {
 		return false, 0, err
 	}
 	defer releaseDest()
 
+	normRel, abs, err = validateNoSymlinkRelativePath(canonRoot, normRel)
+	if err != nil {
+		return false, 0, err
+	}
 	// Recheck destination after acquiring exclusive per-destination ownership:
 	// reuse identical-byte files (re-syncing ancestry), or reject conflicting
 	// protected immutable files BEFORE issuing HTTP requests or touching .part.
-	alreadyPresent, err := checkImmutableDestinationAvailable(dir, ref.Path, ref.Size, ref.Checksum, ownerScope)
+	alreadyPresent, err := checkImmutableDestinationAvailable(canonRoot, normRel, ref.Size, ref.Checksum, ownerScope)
 	if err != nil {
 		return false, 0, err
 	}
@@ -723,10 +744,15 @@ func fetchSnapshotSegmentWithScope(ctx context.Context, client *http.Client, bas
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return false, 0, err
 	}
-	if ref.Size == 0 {
-		return fetchSnapshotSegmentFresh(ctx, client, fileURL, dir, abs, ref, ownerScope)
+	normRel, abs, err = validateNoSymlinkRelativePath(canonRoot, normRel)
+	if err != nil {
+		return false, 0, err
 	}
-	return fetchSnapshotSegmentResumable(ctx, client, fileURL, dir, abs, ref, ownerScope)
+	ref.Path = normRel
+	if ref.Size == 0 {
+		return fetchSnapshotSegmentFresh(ctx, client, fileURL, canonRoot, abs, ref, ownerScope)
+	}
+	return fetchSnapshotSegmentResumable(ctx, client, fileURL, canonRoot, abs, ref, ownerScope)
 }
 
 // fetchSnapshotSegmentFresh keeps the legacy full-download flow for the rare
@@ -784,10 +810,23 @@ func fetchSnapshotSegmentFresh(ctx context.Context, client *http.Client, fileURL
 		_ = tmp.Close()
 		return false, 0, err
 	}
+	fdInfo, statErr := tmp.Stat()
+	if statErr != nil {
+		_ = tmp.Close()
+		return false, 0, statErr
+	}
+	pathInfo, lstatErr := os.Lstat(tmpName)
+	if lstatErr != nil || !pathInfo.Mode().IsRegular() || !os.SameFile(fdInfo, pathInfo) {
+		_ = tmp.Close()
+		return false, 0, fmt.Errorf("snapshots: staged download temp file %q changed identity before install", tmpName)
+	}
 	if err := tmp.Close(); err != nil {
 		return false, 0, err
 	}
-	if _, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, uint64(n), gotChecksum, ownerScope); err != nil {
+	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, uint64(n), gotChecksum, ownerScope); err != nil {
+		if outcome.SrcConsumed {
+			cleanup = false
+		}
 		return false, 0, err
 	}
 	cleanup = false
@@ -948,6 +987,10 @@ func openSnapshotSegmentPartial(path string, expectedSize uint64) (*os.File, uin
 	if !info.Mode().IsRegular() {
 		return closeWithError(fmt.Errorf("snapshots: partial segment %q is not a regular file", path))
 	}
+	pathInfo, lstatErr := os.Lstat(path)
+	if lstatErr != nil || !pathInfo.Mode().IsRegular() || !os.SameFile(info, pathInfo) {
+		return closeWithError(fmt.Errorf("snapshots: partial segment %q changed identity during open", path))
+	}
 	offset := uint64(info.Size())
 	if offset > expectedSize {
 		if err := resetSnapshotSegmentPartial(file); err != nil {
@@ -979,13 +1022,27 @@ func resetSnapshotSegmentPartial(file *os.File) error {
 }
 
 func promoteSnapshotSegmentPartial(file *os.File, dir, relPath, partialPath string, size uint64, checksum string, ownerScope *pendingOutputScope) error {
+	if _, _, err := validateNoSymlinkRelativePath(dir, relPath); err != nil {
+		return err
+	}
 	if err := file.Sync(); err != nil {
 		return err
+	}
+	fdInfo, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	pathInfo, err := os.Lstat(partialPath)
+	if err != nil {
+		return err
+	}
+	if !pathInfo.Mode().IsRegular() || !os.SameFile(fdInfo, pathInfo) {
+		return fmt.Errorf("snapshots: partial segment %q changed identity before promotion", partialPath)
 	}
 	if err := file.Close(); err != nil {
 		return err
 	}
-	_, err := installImmutableSnapshotFile(dir, relPath, partialPath, size, checksum, ownerScope)
+	_, err = installImmutableSnapshotFile(dir, relPath, partialPath, size, checksum, ownerScope)
 	return err
 }
 

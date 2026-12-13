@@ -218,9 +218,9 @@ func bindHistoryStagingColdRetentionWithSync(dir string, manager *rawdb.HistoryS
 	if dir == "" || manager == nil {
 		return errors.New("snapshots: missing staging cold directory or manager")
 	}
-	key := historyStagingRetentionKey(dir)
-	if key == "" {
-		return errors.New("snapshots: missing staging cold directory")
+	key, err := resolveSnapshotRootStrict(dir)
+	if err != nil {
+		return err
 	}
 	candidate := &historyStagingRetentionBinding{manager: manager}
 	// Coordinate first-time staging registration with manifestPublicationMu so
@@ -238,7 +238,7 @@ func bindHistoryStagingColdRetentionWithSync(dir string, manager *rawdb.HistoryS
 	if binding.ready {
 		return nil
 	}
-	manifest, err := LoadProductionManifest(dir)
+	manifest, err := LoadProductionManifest(key)
 	if os.IsNotExist(err) {
 		binding.ready, err = binding.resetColdIsolated(nil)
 		return err
@@ -246,10 +246,10 @@ func bindHistoryStagingColdRetentionWithSync(dir string, manager *rawdb.HistoryS
 	if err != nil {
 		return err
 	}
-	if err := syncDir(dir); err != nil {
+	if err := syncDir(key); err != nil {
 		return err
 	}
-	if err := reconcileHistoryStagingColdDependencies(context.Background(), dir, manifest, manager); err != nil {
+	if err := reconcileHistoryStagingColdDependencies(context.Background(), key, manifest, manager); err != nil {
 		return err
 	}
 	binding.ready, err = binding.resetColdIsolated(manifest)

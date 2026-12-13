@@ -919,7 +919,11 @@ func buildSystemHistoryRoutingCandidate(ctx context.Context, dir string, manifes
 	if err := contextError(ctx); err != nil {
 		return SegmentRef{}, false, err
 	}
-	if _, err := installImmutableSnapshotFile(dir, ref.Path, name, ref.Size, ref.Checksum, pendingOutputScopeFromContext(ctx)); err != nil {
+	ownerScope := pendingOutputScopeFromContext(ctx)
+	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, name, ref.Size, ref.Checksum, ownerScope); err != nil {
+		if ownerScope == nil && outcome.Created {
+			queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, ref)
+		}
 		return SegmentRef{}, false, err
 	}
 	stats.selected = newSources

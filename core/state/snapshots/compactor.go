@@ -372,10 +372,12 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 	}
 
 	if err := ctx.Err(); err != nil {
-		// Release only THIS build's pending pins before coordinated cleanup so
-		// any peer holding the same deterministic path retains it.
+		// Release only THIS build's pending pins before coordinated cleanup and
+		// reclaim ONLY files newly created by this compaction attempt (preserving
+		// pre-existing reused outputs).
+		created := pendingOutputScopeFromContext(ctx).CreatedRefs()
 		releasePending()
-		for _, ref := range refs {
+		for _, ref := range created {
 			removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 		}
 		return HistoryCompactionResult{}, err
@@ -405,11 +407,12 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 			hook(dir)
 		}
 		prevStagingReady := false
-		mergedManifest, err := NewAggregator(dir).integrateWithPhysicalCheckValidatedAndSync(
+		_, err := NewAggregator(dir).integrateWithPhysicalCheckCoordinatedAndSync(
 			selection.fromTxNum,
 			selection.toTxNum,
 			refs,
 			syncDir,
+			stagingBinding != nil,
 			func(current *Manifest) error {
 				// Reject if a first-time staging binding appeared after our
 				// pre-lock check so compaction never publishes unreconciled state.
@@ -429,32 +432,37 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 				}
 				return nil
 			},
+			func(mergedManifest *Manifest) error {
+				manifestPublished = true
+				// Drop only performance hints after publication, independently of GC/rebind.
+				if sharedCosts != nil {
+					sharedCosts.forgetRetired(selection.candidates)
+				}
+				if stagingBinding != nil {
+					if err := reconcileHistoryStagingColdDependencies(ctx, dir, mergedManifest, stagingBinding.manager); err != nil {
+						return fmt.Errorf("snapshots: merged manifest published but staging cold rebind pending: %w", err)
+					}
+					var isoErr error
+					stagingBinding.ready, isoErr = stagingBinding.resetColdIsolated(mergedManifest)
+					if isoErr != nil || !stagingBinding.ready {
+						return errors.New("snapshots: merged manifest lost reset cold isolation")
+					}
+				}
+				return nil
+			},
 		)
 		if err != nil {
-			if stagingBinding != nil && prevStagingReady && !isManifestPostRenameSyncError(err) {
+			if stagingBinding != nil && prevStagingReady && !manifestPublished && !isManifestPostRenameSyncError(err) {
 				stagingBinding.ready = prevStagingReady
 			}
 			return err
 		}
-		manifestPublished = true
-		// Drop only performance hints after publication, independently of GC/rebind.
-		if sharedCosts != nil {
-			sharedCosts.forgetRetired(selection.candidates)
-		}
-		if stagingBinding != nil {
-			if err := reconcileHistoryStagingColdDependencies(ctx, dir, mergedManifest, stagingBinding.manager); err != nil {
-				return fmt.Errorf("snapshots: merged manifest published but staging cold rebind pending: %w", err)
-			}
-			stagingBinding.ready, err = stagingBinding.resetColdIsolated(mergedManifest)
-			if err != nil || !stagingBinding.ready {
-				return errors.New("snapshots: merged manifest lost reset cold isolation")
-			}
-		}
 		return nil
 	}(); err != nil {
+		created := pendingOutputScopeFromContext(ctx).CreatedRefs()
 		releasePending()
 		if !manifestPublished && !isManifestPostRenameSyncError(err) {
-			for _, ref := range refs {
+			for _, ref := range created {
 				removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 			}
 		}

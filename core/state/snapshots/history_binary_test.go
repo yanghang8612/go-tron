@@ -1519,3 +1519,46 @@ func binaryStateDomainChange(blockNum, txNum, seq uint64, key string) *rawdb.Sta
 func binaryAddress(fill byte) common.Address {
 	return common.BytesToAddress(append([]byte{common.AddressPrefixMainnet}, bytes.Repeat([]byte{fill}, common.AccountIDLength)...))
 }
+
+// Test-only fixture helpers for crafting legacy/corrupted binary snapshot files
+// directly on disk without going through production immutable-file protection.
+func publishStateDomainChangeBinaryTemp(tmpName, finalAbs string) error {
+	return publishStateDomainChangeBinaryTempWithDirSync(tmpName, finalAbs, syncSnapshotDir)
+}
+
+func publishStateDomainChangeBinaryTempWithDirSync(tmpName, finalAbs string, syncDir func(string) error) error {
+	if err := os.MkdirAll(filepath.Dir(finalAbs), 0o755); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, finalAbs); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(finalAbs))
+}
+
+func writeStateDomainChangeBinaryFile(abs string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(abs), "."+filepath.Base(abs)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, abs); err != nil {
+		return err
+	}
+	return syncSnapshotOutputDirWithSync(filepath.Dir(abs), abs, nil)
+}

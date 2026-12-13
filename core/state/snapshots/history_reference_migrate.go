@@ -417,6 +417,15 @@ func (m *historyReferenceMigration) finish(j *historyReferenceMigrationJournal, 
 			return err
 		}
 	}
+	// Establish root manifest and published-manifest directory durability
+	// BEFORE unlinking any retired source files (including on journal resume
+	// following an earlier post-rename sync failure).
+	if err := syncSnapshotOutputDirWithSync(m.dir, filepath.Join(m.dir, ManifestFile), nil); err != nil {
+		return err
+	}
+	if err := syncPublishedSnapshotManifestsDir(m.dir); err != nil {
+		return err
+	}
 	if err := m.checkManifest(); err != nil {
 		return err
 	}
@@ -472,7 +481,7 @@ func (m *historyReferenceMigration) finish(j *historyReferenceMigrationJournal, 
 	if err := os.Remove(filepath.Join(m.dir, m.journalFile())); err != nil {
 		return err
 	}
-	if err := syncSnapshotDir(m.dir); err != nil {
+	if err := syncSnapshotOutputDirWithSync(m.dir, filepath.Join(m.dir, ManifestFile), nil); err != nil {
 		return err
 	}
 	m.result.JournalPending = false
@@ -705,6 +714,9 @@ func historyReferenceMigrationNoLeases(dir string, refs []SegmentRef) error {
 	wanted := make(map[string]bool, len(refs))
 	for _, ref := range refs {
 		wanted[ref.Path] = true
+	}
+	if err := syncPublishedSnapshotManifestsDir(dir); err != nil {
+		return err
 	}
 	leases, err := LoadPublishedSnapshotManifests(dir)
 	if err != nil {

@@ -716,119 +716,131 @@ func (c *ImmutableReadCache) Stats() ImmutableReadCacheStats {
 // Close clears all cached entries and closes every unreferenced open file
 // descriptor. Any FD currently borrowed by an in-flight request is closed when
 // that request releases its borrow.
-func (c *ImmutableReadCache) Close() error {
+func (c *ImmutableReadCache) Close() (firstErr error) {
 	if c == nil {
 		return nil
 	}
 	unregisterImmutableReadCache(c.dir, c)
 	var closers []func() error
+	defer func() {
+		for _, fn := range closers {
+			if err := fn(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}()
 
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
+	alreadyClosed := false
+	func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.closed {
+			alreadyClosed = true
+			return
+		}
+		c.closed = true
+		c.evictEpoch++
+		clear(c.retiringPaths)
+		clear(c.metaEntries)
+		c.metaLRU.Init()
+		c.metaBytes = 0
+		clear(c.metaByPath)
+
+		clear(c.sysEntries)
+		c.sysLRU.Init()
+		c.sysBytes = 0
+		clear(c.sysByPath)
+
+		for k, elem := range c.accEntries {
+			entry := elem.Value.(*cachedAccountRouting)
+			delete(c.accEntries, k)
+			if fn := c.retireAccountLocked(entry); fn != nil {
+				closers = append(closers, fn)
+			}
+		}
+		c.accLRU.Init()
+		clear(c.accByPath)
+		func() {
+			c.accPageMu.Lock()
+			defer c.accPageMu.Unlock()
+			c.accDirPages.reset()
+			c.accLeafPages.reset()
+		}()
+
+		for k, elem := range c.storEntries {
+			entry := elem.Value.(*cachedHashedRouting)
+			delete(c.storEntries, k)
+			if fn := c.retireHashedLocked(entry); fn != nil {
+				closers = append(closers, fn)
+			}
+		}
+		c.storLRU.Init()
+		clear(c.storByPath)
+		func() {
+			c.storPageMu.Lock()
+			defer c.storPageMu.Unlock()
+			c.storDirPages.reset()
+			c.storLeafPages.reset()
+		}()
+
+		for k, elem := range c.auxEntries {
+			entry := elem.Value.(*cachedHashedRouting)
+			delete(c.auxEntries, k)
+			if fn := c.retireHashedLocked(entry); fn != nil {
+				closers = append(closers, fn)
+			}
+		}
+		c.auxLRU.Init()
+		clear(c.auxByPath)
+		func() {
+			c.auxPageMu.Lock()
+			defer c.auxPageMu.Unlock()
+			c.auxDirPages.reset()
+			c.auxLeafPages.reset()
+		}()
+
+		for k, elem := range c.kvEntries {
+			entry := elem.Value.(*cachedAccessorReader)
+			delete(c.kvEntries, k)
+			if fn := c.retireAccessorLocked(entry); fn != nil {
+				closers = append(closers, fn)
+			}
+		}
+		c.kvLRU.Init()
+		c.kvBytes = 0
+		clear(c.kvByPath)
+
+		for k, elem := range c.segEntries {
+			entry := elem.Value.(*cachedAccessorReader)
+			delete(c.segEntries, k)
+			if fn := c.retireAccessorLocked(entry); fn != nil {
+				closers = append(closers, fn)
+			}
+		}
+		c.segLRU.Init()
+		c.segBytes = 0
+		clear(c.segByPath)
+
+		for k, elem := range c.evLogEntries {
+			entry := elem.Value.(*cachedEventLogSegment)
+			c.syncEvLogEntryChargeLocked(entry)
+			delete(c.evLogEntries, k)
+			if fn := c.retireEventLogLocked(entry); fn != nil {
+				closers = append(closers, fn)
+			}
+		}
+		c.evLogLRU.Init()
+		c.evLogBytes = 0
+		clear(c.evLogByPath)
+
+		c.updateGaugesLocked()
+	}()
+	if alreadyClosed {
 		return nil
 	}
-	c.closed = true
-	c.evictEpoch++
-	clear(c.retiringPaths)
-	clear(c.metaEntries)
-	c.metaLRU.Init()
-	c.metaBytes = 0
-	clear(c.metaByPath)
-
-	clear(c.sysEntries)
-	c.sysLRU.Init()
-	c.sysBytes = 0
-	clear(c.sysByPath)
-
-	for k, elem := range c.accEntries {
-		entry := elem.Value.(*cachedAccountRouting)
-		delete(c.accEntries, k)
-		if fn := c.retireAccountLocked(entry); fn != nil {
-			closers = append(closers, fn)
-		}
-	}
-	c.accLRU.Init()
-	clear(c.accByPath)
-	c.accPageMu.Lock()
-	c.accDirPages.reset()
-	c.accLeafPages.reset()
-	c.accPageMu.Unlock()
-
-	for k, elem := range c.storEntries {
-		entry := elem.Value.(*cachedHashedRouting)
-		delete(c.storEntries, k)
-		if fn := c.retireHashedLocked(entry); fn != nil {
-			closers = append(closers, fn)
-		}
-	}
-	c.storLRU.Init()
-	clear(c.storByPath)
-	c.storPageMu.Lock()
-	c.storDirPages.reset()
-	c.storLeafPages.reset()
-	c.storPageMu.Unlock()
-
-	for k, elem := range c.auxEntries {
-		entry := elem.Value.(*cachedHashedRouting)
-		delete(c.auxEntries, k)
-		if fn := c.retireHashedLocked(entry); fn != nil {
-			closers = append(closers, fn)
-		}
-	}
-	c.auxLRU.Init()
-	clear(c.auxByPath)
-	c.auxPageMu.Lock()
-	c.auxDirPages.reset()
-	c.auxLeafPages.reset()
-	c.auxPageMu.Unlock()
-
-	for k, elem := range c.kvEntries {
-		entry := elem.Value.(*cachedAccessorReader)
-		delete(c.kvEntries, k)
-		if fn := c.retireAccessorLocked(entry); fn != nil {
-			closers = append(closers, fn)
-		}
-	}
-	c.kvLRU.Init()
-	c.kvBytes = 0
-	clear(c.kvByPath)
-
-	for k, elem := range c.segEntries {
-		entry := elem.Value.(*cachedAccessorReader)
-		delete(c.segEntries, k)
-		if fn := c.retireAccessorLocked(entry); fn != nil {
-			closers = append(closers, fn)
-		}
-	}
-	c.segLRU.Init()
-	c.segBytes = 0
-	clear(c.segByPath)
-
-	for k, elem := range c.evLogEntries {
-		entry := elem.Value.(*cachedEventLogSegment)
-		c.syncEvLogEntryChargeLocked(entry)
-		delete(c.evLogEntries, k)
-		if fn := c.retireEventLogLocked(entry); fn != nil {
-			closers = append(closers, fn)
-		}
-	}
-	c.evLogLRU.Init()
-	c.evLogBytes = 0
-	clear(c.evLogByPath)
-
-	c.updateGaugesLocked()
-	c.mu.Unlock()
 
 	c.decodedBlocks.close()
-
-	var firstErr error
-	for _, fn := range closers {
-		if err := fn(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
+	return nil
 }
 
 // EvictPath removes every cached object or open reader referencing relPath and
@@ -837,14 +849,19 @@ func (c *ImmutableReadCache) EvictPath(relPath string) {
 	if c == nil || relPath == "" {
 		return
 	}
-	c.mu.Lock()
-	c.evictEpoch++
-	closers := c.evictPathLocked(relPath)
-	c.updateGaugesLocked()
-	c.mu.Unlock()
-	for _, fn := range closers {
-		_ = fn()
-	}
+	var closers []func() error
+	defer func() {
+		for _, fn := range closers {
+			_ = fn()
+		}
+	}()
+	func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.evictEpoch++
+		c.evictPathLocked(relPath, &closers)
+		c.updateGaugesLocked()
+	}()
 }
 
 // BeginEvictPath marks relPath as retiring, evicts every cached object or open
@@ -869,12 +886,15 @@ func (c *ImmutableReadCache) beginEvictPath(relPath string) (entered bool) {
 		return false
 	}
 	completed := false
+	var closers []func() error
 	defer func() {
+		for _, fn := range closers {
+			_ = fn()
+		}
 		if entered && !completed {
 			c.endEvictPath(relPath)
 		}
 	}()
-	var closers []func() error
 	func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -887,14 +907,11 @@ func (c *ImmutableReadCache) beginEvictPath(relPath string) (entered bool) {
 		c.retiringPaths[relPath]++
 		c.evictEpoch++
 		entered = true
-		closers = c.evictPathLocked(relPath)
+		c.evictPathLocked(relPath, &closers)
 		c.updateGaugesLocked()
 	}()
 	if !entered {
 		return false
-	}
-	for _, fn := range closers {
-		_ = fn()
 	}
 	completed = true
 	return true
@@ -905,8 +922,8 @@ func (c *ImmutableReadCache) endEvictPath(relPath string) {
 		return
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.closed {
-		c.mu.Unlock()
 		return
 	}
 	c.evictEpoch++
@@ -915,11 +932,9 @@ func (c *ImmutableReadCache) endEvictPath(relPath string) {
 	} else {
 		c.retiringPaths[relPath] = n - 1
 	}
-	c.mu.Unlock()
 }
 
-func (c *ImmutableReadCache) evictPathLocked(relPath string) []func() error {
-	var closers []func() error
+func (c *ImmutableReadCache) evictPathLocked(relPath string, closers *[]func() error) {
 	if keys := c.metaByPath[relPath]; len(keys) > 0 {
 		for k := range keys {
 			if elem, ok := c.metaEntries[k]; ok {
@@ -940,7 +955,7 @@ func (c *ImmutableReadCache) evictPathLocked(relPath string) []func() error {
 		for k := range keys {
 			if elem, ok := c.accEntries[k]; ok {
 				if fn := c.removeAccElemLocked(elem); fn != nil {
-					closers = append(closers, fn)
+					*closers = append(*closers, fn)
 				}
 			}
 		}
@@ -956,7 +971,7 @@ func (c *ImmutableReadCache) evictPathLocked(relPath string) []func() error {
 		for k := range keys {
 			if elem, ok := c.storEntries[k]; ok {
 				if fn := c.removeStorElemLocked(elem); fn != nil {
-					closers = append(closers, fn)
+					*closers = append(*closers, fn)
 				}
 			}
 		}
@@ -972,7 +987,7 @@ func (c *ImmutableReadCache) evictPathLocked(relPath string) []func() error {
 		for k := range keys {
 			if elem, ok := c.auxEntries[k]; ok {
 				if fn := c.removeAuxElemLocked(elem); fn != nil {
-					closers = append(closers, fn)
+					*closers = append(*closers, fn)
 				}
 			}
 		}
@@ -988,7 +1003,7 @@ func (c *ImmutableReadCache) evictPathLocked(relPath string) []func() error {
 		for k := range keys {
 			if elem, ok := c.kvEntries[k]; ok {
 				if fn := c.removeKVElemLocked(elem); fn != nil {
-					closers = append(closers, fn)
+					*closers = append(*closers, fn)
 				}
 			}
 		}
@@ -998,7 +1013,7 @@ func (c *ImmutableReadCache) evictPathLocked(relPath string) []func() error {
 		for k := range keys {
 			if elem, ok := c.segEntries[k]; ok {
 				if fn := c.removeSegElemLocked(elem); fn != nil {
-					closers = append(closers, fn)
+					*closers = append(*closers, fn)
 				}
 			}
 		}
@@ -1008,13 +1023,12 @@ func (c *ImmutableReadCache) evictPathLocked(relPath string) []func() error {
 		for k := range keys {
 			if elem, ok := c.evLogEntries[k]; ok {
 				if fn := c.removeEvLogElemLocked(elem); fn != nil {
-					closers = append(closers, fn)
+					*closers = append(*closers, fn)
 				}
 			}
 		}
 		delete(c.evLogByPath, relPath)
 	}
-	return closers
 }
 
 // PruneToManifest evicts every cached entry whose exact manifest identity is no
@@ -1034,32 +1048,44 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 		activeEvLog map[immutableAccessorKey]struct{}
 	)
 	if manifest != nil {
-		c.mu.Lock()
-		hasMeta := len(c.metaEntries) > 0
-		hasSys := len(c.sysEntries) > 0
-		c.accPageMu.Lock()
-		hasAccPages := (c.accDirPages != nil && len(c.accDirPages.items) > 0) || (c.accLeafPages != nil && len(c.accLeafPages.items) > 0)
-		c.accPageMu.Unlock()
-		c.storPageMu.Lock()
-		hasStorPages := (c.storDirPages != nil && len(c.storDirPages.items) > 0) || (c.storLeafPages != nil && len(c.storLeafPages.items) > 0)
-		c.storPageMu.Unlock()
-		c.auxPageMu.Lock()
-		hasAuxPages := (c.auxDirPages != nil && len(c.auxDirPages.items) > 0) || (c.auxLeafPages != nil && len(c.auxLeafPages.items) > 0)
-		c.auxPageMu.Unlock()
-		hasAcc := len(c.accEntries) > 0 || hasAccPages
-		hasStor := len(c.storEntries) > 0 || hasStorPages
-		hasAux := len(c.auxEntries) > 0 || hasAuxPages
-		hasKV := len(c.kvEntries) > 0
-		hasSeg := len(c.segEntries) > 0
-		hasEvLog := len(c.evLogEntries) > 0
-		if !hasMeta && !hasSys && !hasAcc && !hasStor && !hasAux && !hasKV && !hasSeg && !hasEvLog {
-			// Advance evictEpoch even when maps are empty so concurrent in-flight
-			// opens for segments dropped from manifest skip LRU admission.
-			c.evictEpoch++
-			c.mu.Unlock()
+		var hasMeta, hasSys, hasAcc, hasStor, hasAux, hasKV, hasSeg, hasEvLog bool
+		empty := false
+		func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			hasMeta = len(c.metaEntries) > 0
+			hasSys = len(c.sysEntries) > 0
+			hasAccPages := func() bool {
+				c.accPageMu.Lock()
+				defer c.accPageMu.Unlock()
+				return (c.accDirPages != nil && len(c.accDirPages.items) > 0) || (c.accLeafPages != nil && len(c.accLeafPages.items) > 0)
+			}()
+			hasStorPages := func() bool {
+				c.storPageMu.Lock()
+				defer c.storPageMu.Unlock()
+				return (c.storDirPages != nil && len(c.storDirPages.items) > 0) || (c.storLeafPages != nil && len(c.storLeafPages.items) > 0)
+			}()
+			hasAuxPages := func() bool {
+				c.auxPageMu.Lock()
+				defer c.auxPageMu.Unlock()
+				return (c.auxDirPages != nil && len(c.auxDirPages.items) > 0) || (c.auxLeafPages != nil && len(c.auxLeafPages.items) > 0)
+			}()
+			hasAcc = len(c.accEntries) > 0 || hasAccPages
+			hasStor = len(c.storEntries) > 0 || hasStorPages
+			hasAux = len(c.auxEntries) > 0 || hasAuxPages
+			hasKV = len(c.kvEntries) > 0
+			hasSeg = len(c.segEntries) > 0
+			hasEvLog = len(c.evLogEntries) > 0
+			if !hasMeta && !hasSys && !hasAcc && !hasStor && !hasAux && !hasKV && !hasSeg && !hasEvLog {
+				// Advance evictEpoch even when maps are empty so concurrent in-flight
+				// opens for segments dropped from manifest skip LRU admission.
+				c.evictEpoch++
+				empty = true
+			}
+		}()
+		if empty {
 			return
 		}
-		c.mu.Unlock()
 		if hasMeta {
 			activeMeta = make(map[immutableMetadataRoutingKey]struct{})
 		}
@@ -1123,78 +1149,87 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 	}
 
 	var closers []func() error
-	c.mu.Lock()
-	c.evictEpoch++
-	for k, elem := range c.metaEntries {
-		if _, ok := activeMeta[k]; !ok {
-			c.removeMetaElemLocked(elem)
+	defer func() {
+		for _, fn := range closers {
+			_ = fn()
 		}
-	}
-	for k, elem := range c.sysEntries {
-		if _, ok := activeSys[k]; !ok {
-			c.removeSysElemLocked(elem)
-		}
-	}
-	for k, elem := range c.accEntries {
-		if _, ok := activeAcc[k]; !ok {
-			if fn := c.removeAccElemLocked(elem); fn != nil {
-				closers = append(closers, fn)
+	}()
+	func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.evictEpoch++
+		for k, elem := range c.metaEntries {
+			if _, ok := activeMeta[k]; !ok {
+				c.removeMetaElemLocked(elem)
 			}
 		}
-	}
-	c.accPageMu.Lock()
-	c.accDirPages.retainShards(activeAcc)
-	c.accLeafPages.retainShards(activeAcc)
-	c.accPageMu.Unlock()
-	for k, elem := range c.storEntries {
-		if _, ok := activeStor[k]; !ok {
-			if fn := c.removeStorElemLocked(elem); fn != nil {
-				closers = append(closers, fn)
+		for k, elem := range c.sysEntries {
+			if _, ok := activeSys[k]; !ok {
+				c.removeSysElemLocked(elem)
 			}
 		}
-	}
-	c.storPageMu.Lock()
-	c.storDirPages.retainShards(activeStor)
-	c.storLeafPages.retainShards(activeStor)
-	c.storPageMu.Unlock()
-	for k, elem := range c.auxEntries {
-		if _, ok := activeAux[k]; !ok {
-			if fn := c.removeAuxElemLocked(elem); fn != nil {
-				closers = append(closers, fn)
+		for k, elem := range c.accEntries {
+			if _, ok := activeAcc[k]; !ok {
+				if fn := c.removeAccElemLocked(elem); fn != nil {
+					closers = append(closers, fn)
+				}
 			}
 		}
-	}
-	c.auxPageMu.Lock()
-	c.auxDirPages.retainShards(activeAux)
-	c.auxLeafPages.retainShards(activeAux)
-	c.auxPageMu.Unlock()
-	for k, elem := range c.kvEntries {
-		if _, ok := activeKV[k]; !ok {
-			if fn := c.removeKVElemLocked(elem); fn != nil {
-				closers = append(closers, fn)
+		func() {
+			c.accPageMu.Lock()
+			defer c.accPageMu.Unlock()
+			c.accDirPages.retainShards(activeAcc)
+			c.accLeafPages.retainShards(activeAcc)
+		}()
+		for k, elem := range c.storEntries {
+			if _, ok := activeStor[k]; !ok {
+				if fn := c.removeStorElemLocked(elem); fn != nil {
+					closers = append(closers, fn)
+				}
 			}
 		}
-	}
-	for k, elem := range c.segEntries {
-		if _, ok := activeSeg[k]; !ok {
-			if fn := c.removeSegElemLocked(elem); fn != nil {
-				closers = append(closers, fn)
+		func() {
+			c.storPageMu.Lock()
+			defer c.storPageMu.Unlock()
+			c.storDirPages.retainShards(activeStor)
+			c.storLeafPages.retainShards(activeStor)
+		}()
+		for k, elem := range c.auxEntries {
+			if _, ok := activeAux[k]; !ok {
+				if fn := c.removeAuxElemLocked(elem); fn != nil {
+					closers = append(closers, fn)
+				}
 			}
 		}
-	}
-	for k, elem := range c.evLogEntries {
-		if _, ok := activeEvLog[k]; !ok {
-			if fn := c.removeEvLogElemLocked(elem); fn != nil {
-				closers = append(closers, fn)
+		func() {
+			c.auxPageMu.Lock()
+			defer c.auxPageMu.Unlock()
+			c.auxDirPages.retainShards(activeAux)
+			c.auxLeafPages.retainShards(activeAux)
+		}()
+		for k, elem := range c.kvEntries {
+			if _, ok := activeKV[k]; !ok {
+				if fn := c.removeKVElemLocked(elem); fn != nil {
+					closers = append(closers, fn)
+				}
 			}
 		}
-	}
-	c.updateGaugesLocked()
-	c.mu.Unlock()
-
-	for _, fn := range closers {
-		_ = fn()
-	}
+		for k, elem := range c.segEntries {
+			if _, ok := activeSeg[k]; !ok {
+				if fn := c.removeSegElemLocked(elem); fn != nil {
+					closers = append(closers, fn)
+				}
+			}
+		}
+		for k, elem := range c.evLogEntries {
+			if _, ok := activeEvLog[k]; !ok {
+				if fn := c.removeEvLogElemLocked(elem); fn != nil {
+					closers = append(closers, fn)
+				}
+			}
+		}
+		c.updateGaugesLocked()
+	}()
 }
 
 func (c *ImmutableReadCache) updateGaugesLocked() {

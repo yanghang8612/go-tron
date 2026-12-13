@@ -2044,15 +2044,44 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		result.DerivedSidecarsPending = plan.pending()
 	}
 	if writer, ok := db.(ethdb.KeyValueWriter); ok {
-		if err := writeSnapshotBuildStage(writer, rawdb.StageSnapshotBuild, cutoffBlock, snapshotBuildHash); err != nil {
-			return result, err
-		}
+		var eventRow rawdb.StageProgress
+		var hasEventRow bool
 		if eventLogBuilt {
-			if err := writeEventLogBuildStage(chainDB, manifest); err != nil {
-				return result, err
+			var evErr error
+			eventRow, hasEventRow, evErr = eventLogBuildStageProgress(chainDB, manifest)
+			if evErr != nil {
+				return result, evErr
 			}
 		}
-		if err := WriteManifestProgressStages(writer, manifest.Progress); err != nil {
+		if err := func() error {
+			manifestProgressStageWriteMu.Lock()
+			defer manifestProgressStageWriteMu.Unlock()
+			progressToWrite := manifest.Progress
+			current, loadErr := loadProductionManifestReadOnly(r.cfg.Dir)
+			if loadErr == nil && current != nil {
+				if current.HistoryStagingResetEpoch > manifest.HistoryStagingResetEpoch {
+					// Superseded by a newer history-staging reset epoch: skip
+					// writing cleared pre-reset history/build progress rows.
+					return nil
+				}
+				if current.HistoryStagingResetEpoch < manifest.HistoryStagingResetEpoch {
+					return fmt.Errorf("snapshots: on-disk history staging reset epoch %d regressed below committed epoch %d",
+						current.HistoryStagingResetEpoch, manifest.HistoryStagingResetEpoch)
+				}
+				progressToWrite = mergeProgress(manifest.Progress, current.Progress)
+			} else if loadErr != nil && !os.IsNotExist(loadErr) {
+				return loadErr
+			}
+			if err := writeSnapshotBuildStageMonotonicLocked(writer, rawdb.StageSnapshotBuild, cutoffBlock, snapshotBuildHash); err != nil {
+				return err
+			}
+			if hasEventRow && chainDB != nil {
+				if err := writeEventLogBuildStageRowMonotonicLocked(chainDB, eventRow); err != nil {
+					return err
+				}
+			}
+			return writeManifestProgressStagesLocked(writer, progressToWrite)
+		}(); err != nil {
 			return result, err
 		}
 	}
@@ -2562,7 +2591,7 @@ func (r *Runner) reconcileSnapshotBuildStageBlock(cfg DomainCfg, historyDB, stag
 		return 0, false, err
 	}
 	if writer, ok := stageDB.(ethdb.KeyValueWriter); ok {
-		if err := writeSnapshotBuildStage(writer, rawdb.StageSnapshotBuild, recovered, hash); err != nil {
+		if err := writeSnapshotBuildStageMonotonic(writer, rawdb.StageSnapshotBuild, recovered, hash); err != nil {
 			return 0, false, err
 		}
 	}
@@ -3212,9 +3241,9 @@ func (r *Runner) reconcileEventLogBuildStageWithHint(manifest *Manifest, skipIfS
 		if err != nil || !verified {
 			return err
 		}
-		return writeEventLogBuildStageUpTo(chainDB, manifest, cap)
+		return writeEventLogBuildStageUpToMonotonic(chainDB, manifest, cap)
 	}
-	return writeEventLogBuildStage(chainDB, manifest)
+	return writeEventLogBuildStageMonotonic(chainDB, manifest)
 }
 
 func nextColdSidecarManifestGap(refs []SegmentRef, fromBlock, toBlock, batchBlocks uint64) (coldSidecarBlockRange, bool) {
@@ -4027,12 +4056,15 @@ func stateDomainChangeHistorySegmentPath(fromTxNum, toTxNum uint64) string {
 }
 
 type preparedLatestCut struct {
+	dir                   string
 	head                  rawdb.StateCommitmentHead
 	refs                  []SegmentRef
+	created               []SegmentRef
 	ctx                   context.Context
 	releasePending        func()
 	stopCtxWatch          func() bool
 	published             *Manifest
+	publishUncertain      bool
 	progressStagesWritten bool
 	inUse                 bool
 	clearWhenIdle         bool
@@ -4055,6 +4087,13 @@ func disposePreparedLatestCut(cut *preparedLatestCut) {
 	if cut.releasePending != nil {
 		cut.releasePending()
 		cut.releasePending = nil
+	}
+	if cut.published == nil && !cut.publishUncertain && cut.dir != "" && len(cut.created) > 0 {
+		created := cut.created
+		cut.created = nil
+		for _, ref := range created {
+			removeUnreferencedBuiltRoutingFile(cut.dir, nil, ref)
+		}
 	}
 }
 
@@ -4255,6 +4294,7 @@ func (r *Runner) markPendingLatestPublished(cut *preparedLatestCut, manifest *Ma
 	r.pendingLatestMu.Lock()
 	if cut != nil {
 		cut.published = manifest
+		cut.created = nil
 		release = cut.releasePending
 		cut.releasePending = nil
 	}
@@ -4262,6 +4302,15 @@ func (r *Runner) markPendingLatestPublished(cut *preparedLatestCut, manifest *Ma
 	if release != nil {
 		release()
 	}
+}
+
+func (r *Runner) markPendingLatestPublishUncertain(cut *preparedLatestCut) {
+	r.pendingLatestMu.Lock()
+	if cut != nil {
+		cut.publishUncertain = true
+		cut.created = nil
+	}
+	r.pendingLatestMu.Unlock()
 }
 
 func (r *Runner) markPendingLatestProgressStagesWritten(cut *preparedLatestCut) {
@@ -4363,8 +4412,10 @@ func (r *Runner) latestPassWithStatusContext(ctx context.Context) (built bool, d
 	}
 	created := pending.CreatedRefs()
 	cut := &preparedLatestCut{
+		dir:            r.cfg.Dir,
 		head:           head,
 		refs:           refs,
+		created:        created,
 		ctx:            ctx,
 		releasePending: pending.Release,
 	}
@@ -4378,9 +4429,6 @@ func (r *Runner) latestPassWithStatusContext(ctx context.Context) (built bool, d
 	}
 	transferred = true
 	if !r.setPendingLatest(cut, buildGen) {
-		for _, out := range created {
-			removeUnreferencedBuiltRoutingFile(r.cfg.Dir, nil, out)
-		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return false, false, ctxErr
 		}
@@ -4424,7 +4472,6 @@ func (r *Runner) publishPreparedLatest(ctx context.Context) (bool, bool, error) 
 		return false, false, errors.New("snapshots: latest source cut built no segments")
 	}
 	manifest, progressStagesWritten := r.pendingLatestPublishState(prepared)
-	retryingCommitted := manifest != nil
 	if manifest == nil {
 		pagedCertified := false
 		if reader, ok := r.chain.DB().(ethdb.KeyValueReader); ok {
@@ -4434,9 +4481,11 @@ func (r *Runner) publishPreparedLatest(ctx context.Context) (bool, bool, error) 
 		}
 		manifest, err = agg.integrateWithOptionsPhysicalCheck(1, head.TxNum, refs, &pagedCertified)
 		if err != nil {
-			if errors.Is(err, errPendingOutputPhysicalCheck) {
-				// Terminal physical failure on the prepared files: clear so the
-				// next pass can rebuild cleanly instead of wedging forever.
+			if isManifestPostRenameSyncError(err) {
+				r.markPendingLatestPublishUncertain(prepared)
+			} else if errors.Is(err, errPendingOutputPhysicalCheck) || errors.Is(err, errStaleLatestCut) {
+				// Terminal physical failure or stale latest cut: clear so the
+				// next pass can rebuild cleanly and reclaim abandoned outputs.
 				r.clearPendingLatestIf(prepared)
 			}
 			return false, false, err
@@ -4446,12 +4495,44 @@ func (r *Runner) publishPreparedLatest(ctx context.Context) (bool, bool, error) 
 		// completes stage bookkeeping without re-integrating the manifest.
 		r.markPendingLatestPublished(prepared, manifest)
 	}
-	var currentManifest *Manifest
-	superseded := false
-	if retryingCommitted {
-		// Authenticate that the previously committed latest cut still represents
-		// the currently installed latest generation before completing either
-		// shared progress bookkeeping or hash-bound StageSnapshotLatestBuild.
+	if writer, ok := r.chain.DB().(ethdb.KeyValueWriter); ok {
+		superseded, wroteProgress, stageErr := func() (bool, bool, error) {
+			manifestProgressStageWriteMu.Lock()
+			defer manifestProgressStageWriteMu.Unlock()
+			current, loadErr := loadProductionManifestReadOnly(r.cfg.Dir)
+			if loadErr != nil {
+				return false, progressStagesWritten, loadErr
+			}
+			if current.Generation < manifest.Generation {
+				return false, progressStagesWritten, fmt.Errorf("snapshots: production manifest generation %d regressed below committed latest generation %d", current.Generation, manifest.Generation)
+			}
+			if current.HistoryStagingResetEpoch != manifest.HistoryStagingResetEpoch || !preparedLatestCutMatchesManifest(current, manifest, refs) {
+				return true, progressStagesWritten, nil
+			}
+			wrote := progressStagesWritten
+			if !wrote {
+				progressToWrite := mergeProgress(manifest.Progress, current.Progress)
+				if err := writeManifestProgressStagesLocked(writer, progressToWrite); err != nil {
+					return false, false, err
+				}
+				wrote = true
+			}
+			if err := writeSnapshotBuildStageMonotonicLocked(writer, rawdb.StageSnapshotLatestBuild, head.BlockNum, head.BlockHash); err != nil {
+				return false, wrote, err
+			}
+			return false, wrote, nil
+		}()
+		if wroteProgress && !progressStagesWritten {
+			r.markPendingLatestProgressStagesWritten(prepared)
+		}
+		if stageErr != nil {
+			return false, false, stageErr
+		}
+		if superseded {
+			r.clearPendingLatestIf(prepared)
+			return false, false, nil
+		}
+	} else {
 		current, loadErr := LoadProductionManifest(r.cfg.Dir)
 		if loadErr != nil {
 			return false, false, loadErr
@@ -4459,30 +4540,10 @@ func (r *Runner) publishPreparedLatest(ctx context.Context) (bool, bool, error) 
 		if current.Generation < manifest.Generation {
 			return false, false, fmt.Errorf("snapshots: production manifest generation %d regressed below committed latest generation %d", current.Generation, manifest.Generation)
 		}
-		currentManifest = current
-		superseded = !preparedLatestCutMatchesManifest(current, manifest, refs)
-	}
-	if writer, ok := r.chain.DB().(ethdb.KeyValueWriter); ok {
-		if !progressStagesWritten {
-			progressToWrite := manifest.Progress
-			if currentManifest != nil {
-				progressToWrite = mergeProgress(manifest.Progress, currentManifest.Progress)
-			}
-			if err = WriteManifestProgressStages(writer, progressToWrite); err != nil {
-				return false, false, err
-			}
-			r.markPendingLatestProgressStagesWritten(prepared)
-		}
-		if superseded {
+		if current.HistoryStagingResetEpoch != manifest.HistoryStagingResetEpoch || !preparedLatestCutMatchesManifest(current, manifest, refs) {
 			r.clearPendingLatestIf(prepared)
 			return false, false, nil
 		}
-		if err = writeSnapshotBuildStageMonotonic(writer, rawdb.StageSnapshotLatestBuild, head.BlockNum, head.BlockHash); err != nil {
-			return false, false, err
-		}
-	} else if superseded {
-		r.clearPendingLatestIf(prepared)
-		return false, false, nil
 	}
 	r.advanceLastLatestBuildBlock(head.BlockNum)
 	r.clearPendingLatestIf(prepared)

@@ -2030,7 +2030,11 @@ func (f *hashedRoutingFamily) buildShard(
 	}
 	ref.Checksum = fmt.Sprintf("sha256:%x", fileHash.Sum(nil))
 	ref.Path = fmt.Sprintf("history/%s-%d-%d-%x.route", f.fileStem, from, to, fileHash.Sum(nil))
-	if _, err = installImmutableSnapshotFile(dir, ref.Path, name, ref.Size, ref.Checksum, pendingOutputScopeFromContext(ctx)); err != nil {
+	ownerScope := pendingOutputScopeFromContext(ctx)
+	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, name, ref.Size, ref.Checksum, ownerScope); err != nil {
+		if ownerScope == nil && outcome.Created {
+			queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, ref)
+		}
 		return ref, false, err
 	}
 	return ref, true, nil

@@ -631,6 +631,9 @@ func (w *sectionBloomSegmentETLWriter) finalize() (SegmentRef, error) {
 		w.tmpName = ""
 	}
 	if err != nil {
+		if w.ownerScope == nil && outcome.Created {
+			removeUnreferencedBuiltRoutingFile(w.dir, nil, ref)
+		}
 		return SegmentRef{}, err
 	}
 	return ref, nil

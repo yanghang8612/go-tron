@@ -79,6 +79,13 @@ func validateRemoteManifestStagingCompatibility(ctx context.Context, dir string,
 		return errors.New("snapshots: nil incoming remote manifest")
 	}
 	if prior != nil {
+		if prior.Chain != nil {
+			priorChain := *prior.Chain
+			normalizeChainIdentity(&priorChain)
+			if err := incoming.ValidateChainIdentity(priorChain); err != nil {
+				return fmt.Errorf("snapshots: remote manifest chain identity conflicts with local staged manifest: %w", err)
+			}
+		}
 		if incoming.HistoryStagingResetEpoch < prior.HistoryStagingResetEpoch {
 			return errors.New("snapshots: cold publication dropped durable history staging reset epoch")
 		}
@@ -322,8 +329,15 @@ func isolateHistoryStagingResetColdTailWithSync(ctx context.Context, dir string,
 		next.Progress.HotPruneBlockNum = 0
 		next.Progress.StateChangeIndexPruneBlockNum = 0
 	}
-	if err := publishManifestWithSync(dir, next, syncDir); err != nil {
-		return err
+	// Serialize reset-epoch manifest publication with shared progress stage
+	// writers so pre-reset runners either complete before the reset epoch
+	// commits or observe the new epoch and skip writing cleared pre-reset rows.
+	// Lock order: binding.publication -> binding.mu -> manifestProgressStageWriteMu -> manifestPublicationMu.
+	manifestProgressStageWriteMu.Lock()
+	pubErr := publishManifestCoordinatedWithSync(dir, next, syncDir)
+	manifestProgressStageWriteMu.Unlock()
+	if pubErr != nil {
+		return pubErr
 	}
 	binding.ready = true
 	return nil

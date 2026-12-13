@@ -141,15 +141,25 @@ func buildStateDomainChangeHistorySegmentsFromDBContext(ctx context.Context, db 
 	}); err != nil {
 		return nil, err
 	}
-	endBuild := beginPendingSnapshotBuild(dir)
-	defer endBuild()
-	segRef, err := writeStateDomainChangeSegmentContext(ctx, dir, ref, changes, txRanges)
-	if err == nil {
-		pinPendingOutputFromContext(ctx, dir, segRef.Path)
+	var localScope *pendingOutputScope
+	writeCtx := ctx
+	if pendingOutputScopeFromContext(ctx) == nil {
+		localScope = newPendingOutputScope(dir)
+		writeCtx = withExistingPendingOutputScope(ctx, localScope)
 	}
-	endBuild()
+	segRef, err := writeStateDomainChangeSegmentContext(writeCtx, dir, ref, changes, txRanges)
 	if err != nil {
+		if localScope != nil {
+			created := localScope.CreatedRefs()
+			localScope.Release()
+			for _, createdRef := range created {
+				queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, createdRef)
+			}
+		}
 		return nil, err
+	}
+	if localScope != nil {
+		localScope.Release()
 	}
 	return []SegmentRef{segRef}, nil
 }
@@ -209,8 +219,12 @@ func writeStateDomainChangeSegmentContext(ctx context.Context, dir string, ref S
 	if err := tmp.Close(); err != nil {
 		return SegmentRef{}, err
 	}
-	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, pendingOutputScopeFromContext(ctx)); err != nil {
+	ownerScope := pendingOutputScopeFromContext(ctx)
+	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, ownerScope); err != nil {
 		if outcome.Created {
+			if ownerScope == nil && !hasPendingSnapshotBuild(dir) {
+				queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, ref)
+			}
 			return ref, err
 		}
 		return SegmentRef{}, err
