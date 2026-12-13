@@ -385,11 +385,16 @@ func TestNET09_StartSyncAndTimersDoNotOutliveStop(t *testing.T) {
 		ssT := NewSyncService(bcT, nil)
 		cbEntered := make(chan struct{}, 2)
 		cbRelease := make(chan struct{})
+		var cbReleaseOnce sync.Once
+		closeCBRelease := func() { cbReleaseOnce.Do(func() { close(cbRelease) }) }
+		var stopDone chan struct{}
 		defer func() {
-			select {
-			case <-cbRelease:
-			default:
-				close(cbRelease)
+			ssT.testBeforeTimerWait.Store(nil)
+			closeCBRelease()
+			if stopDone != nil {
+				<-stopDone
+			} else {
+				ssT.Stop()
 			}
 		}()
 		go ssT.runTimerCallback(func() {
@@ -409,9 +414,8 @@ func TestNET09_StartSyncAndTimersDoNotOutliveStop(t *testing.T) {
 			timerWaitOnce.Do(func() { close(atTimerWait) })
 		}
 		ssT.testBeforeTimerWait.Store(&timerWaitHook)
-		defer ssT.testBeforeTimerWait.Store(nil)
 
-		stopDone := make(chan struct{})
+		stopDone = make(chan struct{})
 		go func() {
 			defer close(stopDone)
 			ssT.Stop()
@@ -424,7 +428,7 @@ func TestNET09_StartSyncAndTimersDoNotOutliveStop(t *testing.T) {
 			t.Fatal("Stop() returned before in-flight timerWG callbacks exited")
 		default:
 		}
-		close(cbRelease)
+		closeCBRelease()
 		synctest.Wait()
 		select {
 		case <-stopDone:
@@ -456,12 +460,20 @@ func TestNET09_StartSyncAndTimersDoNotOutliveStop(t *testing.T) {
 
 		startEntered := make(chan struct{})
 		startRelease := make(chan struct{})
+		var startReleaseOnce sync.Once
+		closeStartRelease := func() { startReleaseOnce.Do(func() { close(startRelease) }) }
+		var startDone, stopDone chan struct{}
 		defer func() {
 			ss.testAfterStartSyncUnlock.Store(nil)
-			select {
-			case <-startRelease:
-			default:
-				close(startRelease)
+			ss.testBeforeStartOpWait.Store(nil)
+			closeStartRelease()
+			if startDone != nil {
+				<-startDone
+			}
+			if stopDone != nil {
+				<-stopDone
+			} else {
+				ss.Stop()
 			}
 		}()
 		var startOnce sync.Once
@@ -473,7 +485,7 @@ func TestNET09_StartSyncAndTimersDoNotOutliveStop(t *testing.T) {
 		}
 		ss.testAfterStartSyncUnlock.Store(&afterUnlockHook)
 
-		startDone := make(chan struct{})
+		startDone = make(chan struct{})
 		go func() {
 			defer close(startDone)
 			ss.StartSyncWithReason(peer, "join-barrier")
@@ -486,9 +498,8 @@ func TestNET09_StartSyncAndTimersDoNotOutliveStop(t *testing.T) {
 			startOpWaitOnce.Do(func() { close(atStartOpWait) })
 		}
 		ss.testBeforeStartOpWait.Store(&startOpWaitHook)
-		defer ss.testBeforeStartOpWait.Store(nil)
 
-		stopDone := make(chan struct{})
+		stopDone = make(chan struct{})
 		go func() {
 			defer close(stopDone)
 			ss.Stop()
@@ -501,7 +512,7 @@ func TestNET09_StartSyncAndTimersDoNotOutliveStop(t *testing.T) {
 			t.Fatal("Stop() returned before admitted StartSyncWithReason finished dispatch")
 		default:
 		}
-		close(startRelease)
+		closeStartRelease()
 		synctest.Wait()
 		select {
 		case <-stopDone:
@@ -974,6 +985,7 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 	testPeerTrySendHook.Store(&countLateSends)
 	ss.mu.Lock()
 	probeDone := make(chan struct{})
+	defer func() { <-probeDone }()
 	go func() {
 		defer close(probeDone)
 		ss.SendSyncChainProbe(pUnattached, types.BlockID{})
@@ -1375,6 +1387,8 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 		atProbeRetire := make(chan struct{})
 		releaseProbeRetire := make(chan struct{})
 		var retireOnce sync.Once
+		var relProbeRetireOnce sync.Once
+		closeRelProbeRetire := func() { relProbeRetireOnce.Do(func() { close(releaseProbeRetire) }) }
 		retireHook := func(p *p2p.Peer) {
 			if p == pRetire {
 				retireOnce.Do(func() {
@@ -1384,16 +1398,13 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 			}
 		}
 		ss.testBeforeProbeRetire.Store(&retireHook)
+		timeoutDone := make(chan struct{})
 		defer func() {
 			ss.testBeforeProbeRetire.Store(nil)
-			select {
-			case <-releaseProbeRetire:
-			default:
-				close(releaseProbeRetire)
-			}
+			closeRelProbeRetire()
+			<-timeoutDone
 		}()
 
-		timeoutDone := make(chan struct{})
 		go func() {
 			defer close(timeoutDone)
 			ss.onChainProbeTimeout(pRetire, retireSeq)
@@ -1432,7 +1443,7 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 		if ss.IsSyncPeer(pRetire.ID()) || retireSends.Load() != 1 {
 			t.Fatalf("R3-06a: peer reused while retiring: isSyncPeer=%v sends=%d want=1", ss.IsSyncPeer(pRetire.ID()), retireSends.Load())
 		}
-		close(releaseProbeRetire)
+		closeRelProbeRetire()
 		select {
 		case <-timeoutDone:
 		case <-time.After(2 * time.Second):
@@ -1468,6 +1479,8 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 		atStopRetire := make(chan struct{})
 		releaseStopRetire := make(chan struct{})
 		var stopRetireOnce sync.Once
+		var relStopRetireOnce sync.Once
+		closeRelStopRetire := func() { relStopRetireOnce.Do(func() { close(releaseStopRetire) }) }
 		stopRetireHook := func(p *p2p.Peer) {
 			if p == pRetireStop {
 				stopRetireOnce.Do(func() {
@@ -1477,22 +1490,27 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 			}
 		}
 		ssStopProbe.testBeforeProbeRetire.Store(&stopRetireHook)
-		defer func() {
-			ssStopProbe.testBeforeProbeRetire.Store(nil)
-			select {
-			case <-releaseStopRetire:
-			default:
-				close(releaseStopRetire)
-			}
-		}()
 		atTimerWait := make(chan struct{})
 		var timerWaitOnce sync.Once
 		timerWaitHook := func() { timerWaitOnce.Do(func() { close(atTimerWait) }) }
 		ssStopProbe.testBeforeTimerWait.Store(&timerWaitHook)
-		defer ssStopProbe.testBeforeTimerWait.Store(nil)
+		timerCbDone := make(chan struct{})
+		var stopProbeDone chan struct{}
+		defer func() {
+			ssStopProbe.testBeforeProbeRetire.Store(nil)
+			ssStopProbe.testBeforeTimerWait.Store(nil)
+			closeRelStopRetire()
+			<-timerCbDone
+			if stopProbeDone != nil {
+				<-stopProbeDone
+			} else {
+				ssStopProbe.Stop()
+			}
+		}()
 
 		var timerCbCompleted atomic.Bool
 		go func() {
+			defer close(timerCbDone)
 			ssStopProbe.runTimerCallback(func() {
 				ssStopProbe.onChainProbeTimeout(pRetireStop, stopProbeSeq)
 				timerCbCompleted.Store(true)
@@ -1503,7 +1521,7 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("R3-06a stop: timed out waiting for testBeforeProbeRetire")
 		}
-		stopProbeDone := make(chan struct{})
+		stopProbeDone = make(chan struct{})
 		go func() {
 			defer close(stopProbeDone)
 			ssStopProbe.Stop()
@@ -1518,7 +1536,7 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 			t.Fatal("R3-06a stop: Stop() returned while probe timeout callback was still parked!")
 		case <-time.After(20 * time.Millisecond):
 		}
-		close(releaseStopRetire)
+		closeRelStopRetire()
 		select {
 		case <-stopProbeDone:
 		case <-time.After(2 * time.Second):
@@ -1553,6 +1571,8 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 		atInlineRetire := make(chan struct{})
 		releaseInlineRetire := make(chan struct{})
 		var inlineRetireOnce sync.Once
+		var relInlineRetireOnce sync.Once
+		closeRelInlineRetire := func() { relInlineRetireOnce.Do(func() { close(releaseInlineRetire) }) }
 		inlineRetireHook := func(p *p2p.Peer) {
 			if p == pInlineStop {
 				inlineRetireOnce.Do(func() {
@@ -1566,21 +1586,26 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 			}
 		}
 		ssInlineStop.testBeforeProbeRetire.Store(&inlineRetireHook)
-		defer func() {
-			ssInlineStop.testBeforeProbeRetire.Store(nil)
-			select {
-			case <-releaseInlineRetire:
-			default:
-				close(releaseInlineRetire)
-			}
-		}()
 		atStartOpWait := make(chan struct{})
 		var startOpWaitOnce sync.Once
 		startOpWaitHook := func() { startOpWaitOnce.Do(func() { close(atStartOpWait) }) }
 		ssInlineStop.testBeforeStartOpWait.Store(&startOpWaitHook)
-		defer ssInlineStop.testBeforeStartOpWait.Store(nil)
+		var inlineStartDone, stopInlineDone chan struct{}
+		defer func() {
+			ssInlineStop.testBeforeProbeRetire.Store(nil)
+			ssInlineStop.testBeforeStartOpWait.Store(nil)
+			closeRelInlineRetire()
+			if inlineStartDone != nil {
+				<-inlineStartDone
+			}
+			if stopInlineDone != nil {
+				<-stopInlineDone
+			} else {
+				ssInlineStop.Stop()
+			}
+		}()
 
-		inlineStartDone := make(chan struct{})
+		inlineStartDone = make(chan struct{})
 		go func() {
 			defer close(inlineStartDone)
 			ssInlineStop.StartSyncWithReason(pInlineStop, "r306a-inline-retire-stop")
@@ -1590,7 +1615,7 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("R3-06a inline stop: timed out waiting for testBeforeProbeRetire")
 		}
-		stopInlineDone := make(chan struct{})
+		stopInlineDone = make(chan struct{})
 		go func() {
 			defer close(stopInlineDone)
 			ssInlineStop.Stop()
@@ -1605,7 +1630,7 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 			t.Fatal("R3-06a inline stop: Stop() returned while inline retirement StartSyncWithReason was still parked!")
 		case <-time.After(20 * time.Millisecond):
 		}
-		close(releaseInlineRetire)
+		closeRelInlineRetire()
 		select {
 		case <-stopInlineDone:
 		case <-time.After(2 * time.Second):
@@ -1646,7 +1671,8 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 
 	atDelayLock := make(chan struct{})
 	releaseDelayLock := make(chan struct{})
-	var delayOnce sync.Once
+	var delayOnce, relDelayOnce sync.Once
+	closeRelDelayLock := func() { relDelayOnce.Do(func() { close(releaseDelayLock) }) }
 	delayHook := func() {
 		delayOnce.Do(func() {
 			close(atDelayLock)
@@ -1654,15 +1680,12 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 		})
 	}
 	ss.testBeforeStartSyncLock.Store(&delayHook)
+	delayStartDone := make(chan struct{})
 	defer func() {
 		ss.testBeforeStartSyncLock.Store(nil)
-		select {
-		case <-releaseDelayLock:
-		default:
-			close(releaseDelayLock)
-		}
+		closeRelDelayLock()
+		<-delayStartDone
 	}()
-	delayStartDone := make(chan struct{})
 	go func() {
 		defer close(delayStartDone)
 		ss.StartSyncWithReason(pDelay, "r306b-delayed-start")
@@ -1676,7 +1699,7 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 	// Probe reply [0, 1] arrives while StartSyncWithReason is parked before ss.mu:
 	// clears pendingChainProbes[pDelay] and advances peerRemoteSyncTip[pDelay] to 1!
 	ss.HandleChainInventory(pDelay, advancingInv)
-	close(releaseDelayLock)
+	closeRelDelayLock()
 	select {
 	case <-delayStartDone:
 	case <-time.After(2 * time.Second):
@@ -2013,6 +2036,7 @@ func TestNET19_FinishSyncAsyncAndAbortsOnNewlyAdmittedWork(t *testing.T) {
 		ss.draining = false
 		ss.drainCond.Broadcast()
 		ss.drainMu.Unlock()
+		<-returned
 		t.Fatal("HandleChainInventory blocked peer.readLoop waiting on waitForDrain")
 	}
 	select {
@@ -2049,6 +2073,53 @@ func TestNET19_FinishSyncAsyncAndAbortsOnNewlyAdmittedWork(t *testing.T) {
 	}
 }
 
+// startBlocksOnGoroutine launches an independent goroutine inserting blocks in
+// order once kicked (avoiding any stageDiskMu -> InsertBlock lock nesting):
+//   - kick() starts the worker without blocking;
+//   - wait() kicks (if not started) and waits up to 3s for diagnostics;
+//   - cleanup() cancels an unstarted worker and unconditionally joins <-doneCh
+//     before service Stop() or chain Close().
+func startBlocksOnGoroutine(bc *core.BlockChain, blocks ...*types.Block) (kick func(), wait func() error, cleanup func()) {
+	startCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	var once sync.Once
+	var cancelled atomic.Bool
+	var resErr error
+	go func() {
+		defer close(doneCh)
+		<-startCh
+		if cancelled.Load() {
+			return
+		}
+		for _, blk := range blocks {
+			if err := bc.InsertBlock(blk); err != nil {
+				resErr = err
+				return
+			}
+		}
+	}()
+	kick = func() {
+		once.Do(func() { close(startCh) })
+	}
+	wait = func() error {
+		kick()
+		select {
+		case <-doneCh:
+			return resErr
+		case <-time.After(3 * time.Second):
+			return errors.New("timed out waiting for goroutine block insertion")
+		}
+	}
+	cleanup = func() {
+		once.Do(func() {
+			cancelled.Store(true)
+			close(startCh)
+		})
+		<-doneCh
+	}
+	return kick, wait, cleanup
+}
+
 // TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace verifies:
 // (a) IsSyncing() and ss.mu never block while handleFetchedBlock is paused in Pebble staging I/O,
 // (b) a session reset without replacement cleans up the stale orphan row,
@@ -2079,7 +2150,9 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 		releaseStage := make(chan struct{})
 		afterStage := make(chan struct{})
 		releaseAfter := make(chan struct{})
-		var onceIn, onceAfter sync.Once
+		var onceIn, onceAfter, relStageOnce, relAfterOnce sync.Once
+		closeRelStage := func() { relStageOnce.Do(func() { close(releaseStage) }) }
+		closeRelAfter := func() { relAfterOnce.Do(func() { close(releaseAfter) }) }
 		inHook := func(num uint64) {
 			if num == 1 {
 				onceIn.Do(func() {
@@ -2098,19 +2171,15 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 		}
 		ss.testStageBodyHook.Store(&inHook)
 		ss.testAfterStageBodyHook.Store(&afterHook)
+		done := make(chan struct{})
 		defer func() {
 			ss.testStageBodyHook.Store(nil)
 			ss.testAfterStageBodyHook.Store(nil)
-			for _, ch := range []chan struct{}{releaseStage, releaseAfter} {
-				select {
-				case <-ch:
-				default:
-					close(ch)
-				}
-			}
+			closeRelStage()
+			closeRelAfter()
+			<-done
 		}()
 
-		done := make(chan struct{})
 		go func() {
 			ss.HandleRawBlock(p1, raw1)
 			close(done)
@@ -2135,12 +2204,13 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 		select {
 		case <-muAcquired:
 		case <-time.After(500 * time.Millisecond):
-			close(releaseStage)
+			closeRelStage()
+			<-muAcquired
 			t.Fatal("ss.mu was held across Pebble staging I/O")
 		}
 
 		// Let Pebble write complete and pause BEFORE handleFetchedBlock re-acquires ss.mu.
-		close(releaseStage)
+		closeRelStage()
 		select {
 		case <-afterStage:
 		case <-time.After(3 * time.Second):
@@ -2152,7 +2222,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 		syncdl.ApplySessionResetPlan(syncdl.PlanSessionQuiesce(), syncSessionResetApplier{service: ss})
 		ss.mu.Unlock()
 
-		close(releaseAfter)
+		closeRelAfter()
 		select {
 		case <-done:
 		case <-time.After(3 * time.Second):
@@ -2199,7 +2269,8 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 
 			afterStage := make(chan struct{})
 			releaseAfter := make(chan struct{})
-			var once sync.Once
+			var once, relAfterOnce sync.Once
+			closeRelAfter := func() { relAfterOnce.Do(func() { close(releaseAfter) }) }
 			hook := func(num uint64) {
 				if num == 2 {
 					once.Do(func() {
@@ -2209,17 +2280,14 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				}
 			}
 			ss.testAfterStageBodyHook.Store(&hook)
-			defer func() {
-				ss.testAfterStageBodyHook.Store(nil)
-				select {
-				case <-releaseAfter:
-				default:
-					close(releaseAfter)
-				}
-			}()
-
 			rawOld := rawOf(t, bOld)
 			oldDone := make(chan struct{})
+			defer func() {
+				ss.testAfterStageBodyHook.Store(nil)
+				closeRelAfter()
+				<-oldDone
+			}()
+
 			go func() {
 				ss.HandleRawBlock(p1, rawOld)
 				close(oldDone)
@@ -2254,7 +2322,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			ss.mu.Unlock()
 
 			// Release stale session 1 completion.
-			close(releaseAfter)
+			closeRelAfter()
 			<-oldDone
 
 			// Verify session 2's reservation AND persisted disk row are intact!
@@ -2292,7 +2360,8 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 
 		afterStage := make(chan struct{})
 		releaseAfter := make(chan struct{})
-		var once sync.Once
+		var once, relAfterOnce sync.Once
+		closeRelAfter := func() { relAfterOnce.Do(func() { close(releaseAfter) }) }
 		hook := func(num uint64) {
 			if num == 1 {
 				once.Do(func() {
@@ -2302,17 +2371,14 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			}
 		}
 		ss.testAfterStageBodyHook.Store(&hook)
-		defer func() {
-			ss.testAfterStageBodyHook.Store(nil)
-			select {
-			case <-releaseAfter:
-			default:
-				close(releaseAfter)
-			}
-		}()
-
 		rawB1 := rawOf(t, b1)
 		done := make(chan struct{})
+		defer func() {
+			ss.testAfterStageBodyHook.Store(nil)
+			closeRelAfter()
+			<-done
+		}()
+
 		go func() {
 			ss.HandleRawBlock(p1, rawB1)
 			close(done)
@@ -2328,7 +2394,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			t.Fatalf("insert b1: %v", err)
 		}
 
-		close(releaseAfter)
+		closeRelAfter()
 		<-done
 
 		ss.mu.Lock()
@@ -2363,7 +2429,8 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 
 		afterStage := make(chan struct{})
 		releaseAfter := make(chan struct{})
-		var once sync.Once
+		var once, relAfterOnce sync.Once
+		closeRelAfter := func() { relAfterOnce.Do(func() { close(releaseAfter) }) }
 		hook := func(num uint64) {
 			if num == 2 {
 				once.Do(func() {
@@ -2373,17 +2440,14 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			}
 		}
 		ss.testAfterStageBodyHook.Store(&hook)
-		defer func() {
-			ss.testAfterStageBodyHook.Store(nil)
-			select {
-			case <-releaseAfter:
-			default:
-				close(releaseAfter)
-			}
-		}()
-
 		rawB2 := rawOf(t, b2)
 		done := make(chan struct{})
+		defer func() {
+			ss.testAfterStageBodyHook.Store(nil)
+			closeRelAfter()
+			<-done
+		}()
+
 		go func() {
 			ss.HandleRawBlock(p1, rawB2)
 			close(done)
@@ -2399,7 +2463,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 		// handleFetchedBlock resumes and observes stale==true -> cleanupOwnedOrphan(),
 		// preservation is already latched and block #2 survives both cleanup and Stop().
 		ss.pauseSyncPreservingStaged(p1, 1, errors.New("local import failure"))
-		close(releaseAfter)
+		closeRelAfter()
 		select {
 		case <-done:
 		case <-time.After(3 * time.Second):
@@ -2630,7 +2694,8 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 
 		atOverflowLock := make(chan struct{})
 		releaseOverflowLock := make(chan struct{})
-		var ovOnce sync.Once
+		var ovOnce, relOvOnce sync.Once
+		closeRelOverflowLock := func() { relOvOnce.Do(func() { close(releaseOverflowLock) }) }
 		ovHook := func() {
 			ovOnce.Do(func() {
 				close(atOverflowLock)
@@ -2638,16 +2703,14 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			})
 		}
 		ss.testBeforeOverflowPauseLock.Store(&ovHook)
-		defer func() {
-			ss.testBeforeOverflowPauseLock.Store(nil)
-			select {
-			case <-releaseOverflowLock:
-			default:
-				close(releaseOverflowLock)
-			}
-		}()
 		fdb.failStagedDeleteOnly.Store(true)
 		drainOverflowDone := make(chan struct{})
+		defer func() {
+			ss.testBeforeOverflowPauseLock.Store(nil)
+			fdb.failStagedDeleteOnly.Store(false)
+			closeRelOverflowLock()
+			<-drainOverflowDone
+		}()
 		go func() {
 			defer close(drainOverflowDone)
 			ss.drainBufferedBlocks()
@@ -2687,7 +2750,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			t.Fatalf("R3-04b(2): real replacement initSessionLocked failed to clear backlog: started=%v pending=%d",
 				startedRepl, ss.pendingAsyncDeletesCount())
 		}
-		close(releaseOverflowLock)
+		closeRelOverflowLock()
 		select {
 		case <-drainOverflowDone:
 			if ss.IsPaused() || !ss.IsSyncing() || ss.pendingAsyncDeletesCount() != 0 {
@@ -2716,7 +2779,8 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 
 			atAllAbove := make(chan struct{})
 			releaseAllAbove := make(chan struct{})
-			var allAboveOnce sync.Once
+			var allAboveOnce, relAllAboveOnce sync.Once
+			closeRelAllAbove := func() { relAllAboveOnce.Do(func() { close(releaseAllAbove) }) }
 			allAboveHook := func() {
 				allAboveOnce.Do(func() {
 					close(atAllAbove)
@@ -2724,16 +2788,13 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				})
 			}
 			ss.testBeforeOverflowPauseLock.Store(&allAboveHook)
+			drainAboveDone := make(chan struct{})
 			defer func() {
 				ss.testBeforeOverflowPauseLock.Store(nil)
-				select {
-				case <-releaseAllAbove:
-				default:
-					close(releaseAllAbove)
-				}
+				closeRelAllAbove()
+				<-drainAboveDone
 			}()
 
-			drainAboveDone := make(chan struct{})
 			go func() {
 				defer close(drainAboveDone)
 				ss.drainBufferedBlocks()
@@ -2762,7 +2823,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				t.Fatalf("R3-04b(2b): replacement initSessionLocked did not clear all-above-head backlog: started=%v pending=%d",
 					startedAbove, ss.pendingAsyncDeletesCount())
 			}
-			close(releaseAllAbove)
+			closeRelAllAbove()
 			select {
 			case <-drainAboveDone:
 				if ss.IsPaused() || !ss.IsSyncing() || ss.pendingAsyncDeletesCount() != 0 {
@@ -2796,6 +2857,8 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			atSplit2c := make(chan struct{})
 			releaseSplit2c := make(chan struct{})
 			var split2cOnce sync.Once
+			var relSplit2cOnce sync.Once
+			closeRelSplit2c := func() { relSplit2cOnce.Do(func() { close(releaseSplit2c) }) }
 			split2cHook := func() {
 				split2cOnce.Do(func() {
 					close(atSplit2c)
@@ -2803,15 +2866,14 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				})
 			}
 			ss.testAfterSplitAsyncDeletes.Store(&split2cHook)
+			flush2cDone := make(chan struct{})
 			defer func() {
 				ss.testAfterSplitAsyncDeletes.Store(nil)
-				select {
-				case <-releaseSplit2c:
-				default:
-					close(releaseSplit2c)
-				}
+				fdb.failStagedMetaHas.Store(false)
+				fdb.failStagedMetaGet.Store(false)
+				closeRelSplit2c()
+				<-flush2cDone
 			}()
-			flush2cDone := make(chan struct{})
 			go func() {
 				defer close(flush2cDone)
 				ss.flushPendingAsyncStagedDeletes(&pendingBoth, true)
@@ -2834,7 +2896,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			// Get() error (for #3 -> destructive Ready refresh would delete Ready #3)!
 			fdb.failStagedMetaHas.Store(true)
 			fdb.failStagedMetaGet.Store(true)
-			close(releaseSplit2c)
+			closeRelSplit2c()
 			select {
 			case <-flush2cDone:
 			case <-time.After(3 * time.Second):
@@ -2868,6 +2930,8 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			atSplit2d := make(chan struct{})
 			releaseSplit2d := make(chan struct{})
 			var split2dOnce sync.Once
+			var relSplit2dOnce sync.Once
+			closeRelSplit2d := func() { relSplit2dOnce.Do(func() { close(releaseSplit2d) }) }
 			split2dHook := func() {
 				split2dOnce.Do(func() {
 					close(atSplit2d)
@@ -2875,15 +2939,12 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				})
 			}
 			ss.testAfterSplitAsyncDeletes.Store(&split2dHook)
+			flush2dDone := make(chan struct{})
 			defer func() {
 				ss.testAfterSplitAsyncDeletes.Store(nil)
-				select {
-				case <-releaseSplit2d:
-				default:
-					close(releaseSplit2d)
-				}
+				closeRelSplit2d()
+				<-flush2dDone
 			}()
-			flush2dDone := make(chan struct{})
 			go func() {
 				defer close(flush2dDone)
 				ss.flushPendingAsyncStagedDeletes(&legitUncommitted, false)
@@ -2900,7 +2961,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			_ = ss.runStagedBodyDrainLocked(time.Now())
 			ss.mu.Unlock()
 
-			close(releaseSplit2d)
+			closeRelSplit2d()
 			select {
 			case <-flush2dDone:
 			case <-time.After(3 * time.Second):
@@ -2967,26 +3028,48 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			ss2e.addPeerStateLocked(p2eOld)
 			ss2e.mu.Unlock()
 
+			p2eNew, close2eNew := testPeer(t, "r304b-delayed-new:18888")
+			defer close2eNew()
+
 			atBeforeFlush := make(chan struct{})
 			releaseBeforeFlush := make(chan struct{})
-			var beforeFlushOnce sync.Once
+			var beforeFlushOnce, relBeforeFlushOnce sync.Once
+			closeRelBeforeFlush := func() { relBeforeFlushOnce.Do(func() { close(releaseBeforeFlush) }) }
 			beforeFlushHook := func() {
 				beforeFlushOnce.Do(func() {
 					close(atBeforeFlush)
 					<-releaseBeforeFlush
 				})
 			}
-			ss2e.testBeforeFlushAsyncDeletes.Store(&beforeFlushHook)
+			atInit2e := make(chan struct{})
+			releaseInit2e := make(chan struct{})
+			var init2eOnce, relInit2eOnce sync.Once
+			closeRelInit2e := func() { relInit2eOnce.Do(func() { close(releaseInit2e) }) }
+			init2eHook := func() {
+				init2eOnce.Do(func() {
+					close(atInit2e)
+					<-releaseInit2e
+				})
+			}
+			var drain2eDone, init2eDone chan struct{}
 			defer func() {
 				ss2e.testBeforeFlushAsyncDeletes.Store(nil)
-				select {
-				case <-releaseBeforeFlush:
-				default:
-					close(releaseBeforeFlush)
+				ss2e.testBeforeInitActivate.Store(nil)
+				ss2e.testAfterFlushAsyncDeletes.Store(nil)
+				fdb2e.failStagedMetaHas.Store(false)
+				fdb2e.failStagedMetaGet.Store(false)
+				closeRelInit2e()
+				closeRelBeforeFlush()
+				if init2eDone != nil {
+					<-init2eDone
+				}
+				if drain2eDone != nil {
+					<-drain2eDone
 				}
 			}()
 
-			drain2eDone := make(chan struct{})
+			ss2e.testBeforeFlushAsyncDeletes.Store(&beforeFlushHook)
+			drain2eDone = make(chan struct{})
 			go func() {
 				defer close(drain2eDone)
 				ss2e.drainBufferedBlocks()
@@ -3016,28 +3099,9 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			// Start replacement session H and park at testBeforeInitActivate (AFTER
 			// advancing epoch, deleting #5, restoring #6, and refreshing Ready #6,
 			// and BEFORE deferred preservation is armed!).
-			atInit2e := make(chan struct{})
-			releaseInit2e := make(chan struct{})
-			var init2eOnce sync.Once
-			init2eHook := func() {
-				init2eOnce.Do(func() {
-					close(atInit2e)
-					<-releaseInit2e
-				})
-			}
 			ss2e.testBeforeInitActivate.Store(&init2eHook)
-			defer func() {
-				ss2e.testBeforeInitActivate.Store(nil)
-				select {
-				case <-releaseInit2e:
-				default:
-					close(releaseInit2e)
-				}
-			}()
-			p2eNew, close2eNew := testPeer(t, "r304b-delayed-new:18888")
-			defer close2eNew()
 			var init2eOK atomic.Bool
-			init2eDone := make(chan struct{})
+			init2eDone = make(chan struct{})
 			go func() {
 				defer close(init2eDone)
 				ss2e.mu.Lock()
@@ -3075,11 +3139,10 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			var afterFlushOnce sync.Once
 			afterFlushHook := func() { afterFlushOnce.Do(func() { close(atAfterFlush) }) }
 			ss2e.testAfterFlushAsyncDeletes.Store(&afterFlushHook)
-			defer ss2e.testAfterFlushAsyncDeletes.Store(nil)
 
 			fdb2e.failStagedMetaHas.Store(true)
 			fdb2e.failStagedMetaGet.Store(true)
-			close(releaseBeforeFlush)
+			closeRelBeforeFlush()
 			select {
 			case <-atAfterFlush:
 			case <-time.After(3 * time.Second):
@@ -3110,7 +3173,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				t.Fatalf("R3-04b(2e): replacement staged #6 lost: ok=%v err=%v", ok6, err6)
 			}
 
-			close(releaseInit2e)
+			closeRelInit2e()
 			select {
 			case <-init2eDone:
 			case <-time.After(3 * time.Second):
@@ -5221,43 +5284,9 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 					return baseDB, fdb, bc, b5, b6A, b6B, b7B
 				}
 
-				// Helper: run bc.InsertBlock(b6B -> b7B) on an independent goroutine
-				// synchronized via bounded channels (ZERO stageDiskMu -> InsertBlock nesting!).
 				runForkOnGoroutine := func(bc *core.BlockChain, b6B, b7B *types.Block) (trigger func() error, cleanup func()) {
-					startCh := make(chan struct{})
-					doneCh := make(chan struct{})
-					var once sync.Once
-					var cancelled atomic.Bool
-					var resErr error
-					go func() {
-						defer close(doneCh)
-						<-startCh
-						if cancelled.Load() {
-							return
-						}
-						if err := bc.InsertBlock(b6B); err != nil {
-							resErr = err
-							return
-						}
-						resErr = bc.InsertBlock(b7B)
-					}()
-					trigger = func() error {
-						once.Do(func() { close(startCh) })
-						select {
-						case <-doneCh:
-							return resErr
-						case <-time.After(3 * time.Second):
-							return errors.New("timed out waiting for goroutine fork switch")
-						}
-					}
-					cleanup = func() {
-						once.Do(func() {
-							cancelled.Store(true)
-							close(startCh)
-						})
-						<-doneCh
-					}
-					return trigger, cleanup
+					_, wait, cleanup := startBlocksOnGoroutine(bc, b6B, b7B)
+					return wait, cleanup
 				}
 
 				// (1) Real overlapped #6A -> #6B -> #7B + REAL failed repair batch in Pass 1
@@ -5826,48 +5855,21 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 							WitnessSignature: make([]byte, 65),
 						},
 					})
-					driftStart4c := make(chan struct{})
-					driftDone4c := make(chan struct{})
-					driftErr4cCh := make(chan error, 1)
-					var driftOnce4c sync.Once
-					var driftTimedOut4c atomic.Bool
-					go func() {
-						defer close(driftDone4c)
-						<-driftStart4c
-						driftErr4cCh <- bc.InsertBlock(blk8B)
-					}()
-					defer func() {
-						driftOnce4c.Do(func() { close(driftStart4c) })
-						select {
-						case <-driftDone4c:
-						case <-time.After(3 * time.Second):
-						}
-					}()
+					_, triggerDrift4c, cleanupDrift4c := startBlocksOnGoroutine(bc, blk8B)
+					defer cleanupDrift4c()
 					var repairDriftRan atomic.Bool
+					var driftErr4c error
 					repairDriftHook := func() {
 						if repairDriftRan.CompareAndSwap(false, true) {
-							driftOnce4c.Do(func() { close(driftStart4c) })
-							select {
-							case <-driftDone4c:
-							case <-time.After(3 * time.Second):
-								driftTimedOut4c.Store(true)
-							}
+							driftErr4c = triggerDrift4c()
 						}
 					}
 					fdb.onWriteHook.Store(&repairDriftHook)
 					pRD, rRD := ss.reconcileHandoffForEpoch(ep, true)
 					fdb.onWriteHook.Store(nil)
-					if !repairDriftRan.Load() || driftTimedOut4c.Load() {
-						t.Fatalf("P3-2(2g-6h/4c): repair-batch drift hook did not finish cleanly: ran=%v timedOut=%v",
-							repairDriftRan.Load(), driftTimedOut4c.Load())
-					}
-					select {
-					case driftErr4c := <-driftErr4cCh:
-						if driftErr4c != nil {
-							t.Fatalf("P3-2(2g-6h/4c): repair-batch drift insert #8B failed: err=%v", driftErr4c)
-						}
-					case <-time.After(3 * time.Second):
-						t.Fatal("P3-2(2g-6h/4c): timed out waiting for repair-batch drift insert result")
+					if !repairDriftRan.Load() || driftErr4c != nil {
+						t.Fatalf("P3-2(2g-6h/4c): repair-batch drift insert #8B did not finish cleanly: ran=%v err=%v",
+							repairDriftRan.Load(), driftErr4c)
 					}
 					ss.stageDiskMu.Lock()
 					keptRepair4c := ss.handoffRepairSyncRowsNeeded
@@ -6450,10 +6452,24 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 						var releaseCBOnce4c sync.Once
 						var cbReleased4c atomic.Bool
 						var cbDone4c atomic.Bool
-						defer releaseCBOnce4c.Do(func() {
-							cbReleased4c.Store(true)
-							close(releaseCB4c)
-						})
+						closeRelCB4c := func() {
+							releaseCBOnce4c.Do(func() {
+								cbReleased4c.Store(true)
+								close(releaseCB4c)
+							})
+						}
+						var stopDone4c chan struct{}
+						defer func() {
+							ss4c.testOnDelayedDrainCallback.Store(nil)
+							ss4c.testBeforeTimerWait.Store(nil)
+							ss4c.testAfterTimerWait.Store(nil)
+							closeRelCB4c()
+							if stopDone4c != nil {
+								<-stopDone4c
+							} else {
+								ss4c.Stop()
+							}
+						}()
 						cbJoinHook4c := func() {
 							cbEnteredOnce4c.Do(func() { close(cbEntered4c) })
 							<-releaseCB4c
@@ -6480,7 +6496,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 						ss4c.scheduleDelayedDrainRetry()
 						<-cbEntered4c
 
-						stopDone4c := make(chan struct{})
+						stopDone4c = make(chan struct{})
 						go func() {
 							defer close(stopDone4c)
 							ss4c.Stop()
@@ -6497,10 +6513,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 							t.Fatal("P3-4(2g-6i/4c): Stop() returned before in-flight delayed timer callback finished!")
 						default:
 						}
-						releaseCBOnce4c.Do(func() {
-							cbReleased4c.Store(true)
-							close(releaseCB4c)
-						})
+						closeRelCB4c()
 						synctest.Wait()
 						select {
 						case <-afterTimerWait4c:
@@ -6621,33 +6634,14 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 					ssStD.stageDiskMu.Unlock()
 					// Trigger a canonical advance (#7) on an independent goroutine right
 					// when initSessionLocked looks up #5 in baseDB!
-					stDStart := make(chan struct{})
-					stDDone := make(chan struct{})
-					stDErrCh := make(chan error, 1)
-					var stDOnce sync.Once
-					var stDTimedOut atomic.Bool
-					go func() {
-						defer close(stDDone)
-						<-stDStart
-						stDErrCh <- bcStD.InsertBlock(blkStD7)
-					}()
-					defer func() {
-						stDOnce.Do(func() { close(stDStart) })
-						select {
-						case <-stDDone:
-						case <-time.After(3 * time.Second):
-						}
-					}()
+					_, triggerStD, cleanupStD := startBlocksOnGoroutine(bcStD, blkStD7)
+					defer cleanupStD()
 					var driftHookRan atomic.Bool
+					var stDInsErr error
 					stDGetHook := func(key []byte) {
 						if !fdbStD.isStagedKey(key) && len(key) >= 8 && binary.BigEndian.Uint64(key[len(key)-8:]) == 5 {
 							if driftHookRan.CompareAndSwap(false, true) {
-								stDOnce.Do(func() { close(stDStart) })
-								select {
-								case <-stDDone:
-								case <-time.After(3 * time.Second):
-									stDTimedOut.Store(true)
-								}
+								stDInsErr = triggerStD()
 							}
 						}
 					}
@@ -6656,17 +6650,9 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 					okStD := ssStD.initSessionLocked(time.Now())
 					ssStD.mu.Unlock()
 					fdbStD.onGetHook.Store(nil)
-					if !driftHookRan.Load() || stDTimedOut.Load() {
-						t.Fatalf("P3-3(2g-6i/2b): drift insert #7 hook did not finish cleanly: ran=%v timedOut=%v",
-							driftHookRan.Load(), stDTimedOut.Load())
-					}
-					select {
-					case stDInsErr := <-stDErrCh:
-						if stDInsErr != nil {
-							t.Fatalf("P3-3(2g-6i/2b): drift insert #7 failed: err=%v", stDInsErr)
-						}
-					case <-time.After(3 * time.Second):
-						t.Fatal("P3-3(2g-6i/2b): timed out waiting for drift insert #7 result")
+					if !driftHookRan.Load() || stDInsErr != nil {
+						t.Fatalf("P3-3(2g-6i/2b): drift insert #7 did not finish cleanly: ran=%v err=%v",
+							driftHookRan.Load(), stDInsErr)
 					}
 					ssStD.stageDiskMu.Lock()
 					keptTgtStD := ssStD.handoffCommittedNum
@@ -6848,22 +6834,8 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 						defer ssSer.Stop()
 						pSerPeer, closePSerPeer := testPeer(t, "r21-p33a1-ser:18888")
 						defer closePSerPeer()
-						serInsStart := make(chan struct{})
-						serInsDoneCh := make(chan struct{})
-						serInsErrCh := make(chan error, 1)
-						var serInsOnce sync.Once
-						go func() {
-							defer close(serInsDoneCh)
-							<-serInsStart
-							serInsErrCh <- bcSer.InsertBlock(bSer6)
-						}()
-						defer func() {
-							serInsOnce.Do(func() { close(serInsStart) })
-							select {
-							case <-serInsDoneCh:
-							case <-time.After(3 * time.Second):
-							}
-						}()
+						kickSer6, waitSer6, cleanupSer6 := startBlocksOnGoroutine(bcSer, bSer6)
+						defer cleanupSer6()
 						var serHookRan atomic.Bool
 						var serGateBusyDuringBatch atomic.Bool
 						var serHeadDuringBatch atomic.Uint64
@@ -6888,7 +6860,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 									}
 								case <-time.After(3 * time.Second):
 								}
-								serInsOnce.Do(func() { close(serInsStart) })
+								kickSer6()
 								serHeadDuringBatch.Store(bcSer.CurrentBlock().Number())
 							}
 						}
@@ -6901,13 +6873,8 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 						}
 						// Immediately after StartSyncWithReason releases startupSess, InsertBlock(#6) completes
 						// and the after-control probe sees insertSessionGate free again!
-						select {
-						case insErr6 := <-serInsErrCh:
-							if insErr6 != nil {
-								t.Fatalf("P3-3a.1(2g-6i/2e-serial): InsertBlock(#6) failed after startup released gate: %v", insErr6)
-							}
-						case <-time.After(3 * time.Second):
-							t.Fatal("P3-3a.1(2g-6i/2e-serial): InsertBlock(#6) remained blocked after StartSyncWithReason returned")
+						if insErr6 := waitSer6(); insErr6 != nil {
+							t.Fatalf("P3-3a.1(2g-6i/2e-serial): InsertBlock(#6) failed after startup released gate: %v", insErr6)
 						}
 						if bcSer.CurrentBlock().Number() != 6 {
 							t.Fatalf("P3-3a.1(2g-6i/2e-serial): head=%d after InsertBlock(#6), want 6", bcSer.CurrentBlock().Number())
@@ -7429,163 +7396,140 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 							{name: "defer-A-overwrite-B-disconnect-B", deferABoth: true},
 							{name: "sole-defer-B-disconnect-B-handler-fallback", deferABoth: false},
 						} {
-							baseDBF := ethrawdb.NewMemoryDatabase()
-							if _, _, err := core.SetupGenesisBlock(baseDBF, genesis); err != nil {
-								t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): setup genesis: %v", fcase.name, err)
-							}
-							bcF, err := core.NewBlockChain(baseDBF, state.NewDatabase(baseDBF), params.MainnetChainConfig)
-							if err != nil {
-								t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): new blockchain: %v", fcase.name, err)
-							}
-							pF := bcF.CurrentBlock().Hash()
-							var bF6 *types.Block
-							for n := int64(1); n <= 6; n++ {
-								blk := stubBlock(n, pF)
-								if err := bcF.InsertBlock(blk); err != nil {
-									_ = bcF.Close()
-									t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): insert #%d: %v", fcase.name, n, err)
+							t.Run("2e-failover-"+fcase.name, func(t *testing.T) {
+								baseDBF := ethrawdb.NewMemoryDatabase()
+								if _, _, err := core.SetupGenesisBlock(baseDBF, genesis); err != nil {
+									t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): setup genesis: %v", fcase.name, err)
 								}
-								if n == 6 {
-									bF6 = blk
+								bcF, err := core.NewBlockChain(baseDBF, state.NewDatabase(baseDBF), params.MainnetChainConfig)
+								if err != nil {
+									t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): new blockchain: %v", fcase.name, err)
 								}
-								pF = blk.Hash()
-							}
-							bF7 := stubBlock(7, bF6.Hash())
-							if err := rawdb.WriteSyncStagedBlock(baseDBF, bF7); err != nil {
-								_ = bcF.Close()
-								t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): stage #7: %v", fcase.name, err)
-							}
-							hF := NewTronHandler(bcF, txpool.New(), nil)
-							ssF := NewSyncService(bcF, hF)
-							hF.SetSyncService(ssF)
-							pFOld, closePFOld := testPeer(t, "r23-p3r22-2-old-"+fcase.name+":18888")
-							pFA, closePFA := testPeer(t, "r23-p3r22-2-a-"+fcase.name+":18888")
-							pFB, closePFB := testPeer(t, "r23-p3r22-2-b-"+fcase.name+":18888")
-							hF.mu.Lock()
-							hF.peers[pFOld.ID()] = &peerState{peer: pFOld, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 100}
-							hF.peers[pFA.ID()] = &peerState{peer: pFA, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 120}
-							hF.peers[pFB.ID()] = &peerState{peer: pFB, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 150}
-							hF.mu.Unlock()
-							ssF.mu.Lock()
-							if !ssF.initSessionLocked(time.Now()) {
+								defer func() { _ = bcF.Close() }()
+								pF := bcF.CurrentBlock().Hash()
+								var bF6 *types.Block
+								for n := int64(1); n <= 6; n++ {
+									blk := stubBlock(n, pF)
+									if err := bcF.InsertBlock(blk); err != nil {
+										t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): insert #%d: %v", fcase.name, n, err)
+									}
+									if n == 6 {
+										bF6 = blk
+									}
+									pF = blk.Hash()
+								}
+								bF7 := stubBlock(7, bF6.Hash())
+								if err := rawdb.WriteSyncStagedBlock(baseDBF, bF7); err != nil {
+									t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): stage #7: %v", fcase.name, err)
+								}
+								hF := NewTronHandler(bcF, txpool.New(), nil)
+								defer hF.Stop()
+								ssF := NewSyncService(bcF, hF)
+								hF.SetSyncService(ssF)
+								pFOld, closePFOld := testPeer(t, "r23-p3r22-2-old-"+fcase.name+":18888")
+								defer closePFOld()
+								pFA, closePFA := testPeer(t, "r23-p3r22-2-a-"+fcase.name+":18888")
+								defer closePFA()
+								pFB, closePFB := testPeer(t, "r23-p3r22-2-b-"+fcase.name+":18888")
+								defer closePFB()
+								hF.mu.Lock()
+								hF.peers[pFOld.ID()] = &peerState{peer: pFOld, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 100}
+								hF.peers[pFA.ID()] = &peerState{peer: pFA, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 120}
+								hF.peers[pFB.ID()] = &peerState{peer: pFB, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 150}
+								hF.mu.Unlock()
+								atFPark := make(chan struct{})
+								relFPark := make(chan struct{})
+								var atFParkOnce sync.Once
+								var relFParkOnce sync.Once
+								closeRelFPark := func() { relFParkOnce.Do(func() { close(relFPark) }) }
+								var fDrainDone, fStartDone chan struct{}
+								defer func() {
+									ssF.testBeforeImportBatch.Store(nil)
+									closeRelFPark()
+									if fDrainDone != nil {
+										<-fDrainDone
+									}
+									ssF.Stop()
+									if fStartDone != nil {
+										<-fStartDone
+									}
+								}()
+								ssF.mu.Lock()
+								if !ssF.initSessionLocked(time.Now()) {
+									ssF.mu.Unlock()
+									t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): initial init failed", fcase.name)
+								}
+								if ps, _ := ssF.addPeerStateLocked(pFOld); ps != nil {
+									ps.chainRequested = true
+								}
 								ssF.mu.Unlock()
-								closePFOld()
-								closePFA()
-								closePFB()
-								ssF.Stop()
-								hF.Stop()
-								_ = bcF.Close()
-								t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): initial init failed", fcase.name)
-							}
-							if ps, _ := ssF.addPeerStateLocked(pFOld); ps != nil {
-								ps.chainRequested = true
-							}
-							ssF.mu.Unlock()
-							atFPark := make(chan struct{})
-							relFPark := make(chan struct{})
-							var atFParkOnce sync.Once
-							var relFParkOnce sync.Once
-							fParkHook := func() {
-								atFParkOnce.Do(func() {
-									close(atFPark)
-									<-relFPark
-								})
-							}
-							ssF.testBeforeImportBatch.Store(&fParkHook)
-							fDrainDone := make(chan struct{})
-							go func() {
-								defer close(fDrainDone)
-								ssF.drainBufferedBlocks()
-							}()
-							select {
-							case <-atFPark:
-							case <-time.After(3 * time.Second):
-								relFParkOnce.Do(func() { close(relFPark) })
-								<-fDrainDone
-								closePFOld()
-								closePFA()
-								closePFB()
-								ssF.Stop()
-								hF.Stop()
-								_ = bcF.Close()
-								t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): timed out parking old drain", fcase.name)
-							}
-							ssF.testBeforeImportBatch.Store(nil)
-							// Disconnect pFOld -> !syncing && draining!
-							hF.mu.Lock()
-							delete(hF.peers, pFOld.ID())
-							hF.mu.Unlock()
-							pFOld.Close()
-							ssF.PeerDisconnected(pFOld)
-							if ssF.IsSyncing() || !ssF.isDraining() {
-								relFParkOnce.Do(func() { close(relFPark) })
-								<-fDrainDone
-								closePFOld()
-								closePFA()
-								closePFB()
-								ssF.Stop()
-								hF.Stop()
-								_ = bcF.Close()
-								t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): expected !syncing && draining, got syncing=%v draining=%v",
-									fcase.name, ssF.IsSyncing(), ssF.isDraining())
-							}
-							wantFReason := "peer-failover"
-							if fcase.deferABoth {
-								wantFReason = "r23-custom-defer-a"
-								ssF.StartSyncWithReason(pFA, wantFReason)
-							}
-							ssF.StartSyncWithReason(pFB, "peer-hello")
-							// Now disconnect B BEFORE the old drain exits!
-							hF.mu.Lock()
-							delete(hF.peers, pFB.ID())
-							hF.mu.Unlock()
-							pFB.Close()
-							ssF.PeerDisconnected(pFB)
-							// Release old drain and join deferred startup goroutine!
-							relFParkOnce.Do(func() { close(relFPark) })
-							select {
-							case <-fDrainDone:
-							case <-time.After(3 * time.Second):
-								closePFOld()
-								closePFA()
-								closePFB()
-								ssF.Stop()
-								hF.Stop()
-								_ = bcF.Close()
-								t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): timed out waiting for old drain exit", fcase.name)
-							}
-							fStartDone := make(chan struct{})
-							go func() {
-								ssF.startOpWG.Wait()
-								close(fStartDone)
-							}()
-							select {
-							case <-fStartDone:
-							case <-time.After(3 * time.Second):
-								ssF.Stop()
-								<-fStartDone
-								closePFOld()
-								closePFA()
-								closePFB()
-								hF.Stop()
-								_ = bcF.Close()
-								t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): timed out joining deferred failover startOpWG", fcase.name)
-							}
-							ssF.mu.Lock()
-							fSyncing := ssF.syncing.Load()
-							fPeer := ssF.syncPeer
-							fReason := ssF.sessionReason
-							ssF.mu.Unlock()
-							closePFOld()
-							closePFA()
-							closePFB()
-							ssF.Stop()
-							hF.Stop()
-							_ = bcF.Close()
-							if !fSyncing || fPeer != pFA || fReason != wantFReason {
-								t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): viable peer A was lost after B disconnected! syncing=%v peerMatch=%v reason=%q wantReason=%q",
-									fcase.name, fSyncing, fPeer == pFA, fReason, wantFReason)
-							}
+								fParkHook := func() {
+									atFParkOnce.Do(func() {
+										close(atFPark)
+										<-relFPark
+									})
+								}
+								ssF.testBeforeImportBatch.Store(&fParkHook)
+								fDrainDone = make(chan struct{})
+								go func() {
+									defer close(fDrainDone)
+									ssF.drainBufferedBlocks()
+								}()
+								select {
+								case <-atFPark:
+								case <-time.After(3 * time.Second):
+									t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): timed out parking old drain", fcase.name)
+								}
+								ssF.testBeforeImportBatch.Store(nil)
+								// Disconnect pFOld -> !syncing && draining!
+								hF.mu.Lock()
+								delete(hF.peers, pFOld.ID())
+								hF.mu.Unlock()
+								pFOld.Close()
+								ssF.PeerDisconnected(pFOld)
+								if ssF.IsSyncing() || !ssF.isDraining() {
+									t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): expected !syncing && draining, got syncing=%v draining=%v",
+										fcase.name, ssF.IsSyncing(), ssF.isDraining())
+								}
+								wantFReason := "peer-failover"
+								if fcase.deferABoth {
+									wantFReason = "r23-custom-defer-a"
+									ssF.StartSyncWithReason(pFA, wantFReason)
+								}
+								ssF.StartSyncWithReason(pFB, "peer-hello")
+								// Now disconnect B BEFORE the old drain exits!
+								hF.mu.Lock()
+								delete(hF.peers, pFB.ID())
+								hF.mu.Unlock()
+								pFB.Close()
+								ssF.PeerDisconnected(pFB)
+								// Release old drain and join deferred startup goroutine!
+								closeRelFPark()
+								select {
+								case <-fDrainDone:
+								case <-time.After(3 * time.Second):
+									t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): timed out waiting for old drain exit", fcase.name)
+								}
+								fStartDone = make(chan struct{})
+								go func() {
+									ssF.startOpWG.Wait()
+									close(fStartDone)
+								}()
+								select {
+								case <-fStartDone:
+								case <-time.After(3 * time.Second):
+									t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): timed out joining deferred failover startOpWG", fcase.name)
+								}
+								ssF.mu.Lock()
+								fSyncing := ssF.syncing.Load()
+								fPeer := ssF.syncPeer
+								fReason := ssF.sessionReason
+								ssF.mu.Unlock()
+								if !fSyncing || fPeer != pFA || fReason != wantFReason {
+									t.Fatalf("P3-R22-2(2g-6i/2e-failover/%s): viable peer A was lost after B disconnected! syncing=%v peerMatch=%v reason=%q wantReason=%q",
+										fcase.name, fSyncing, fPeer == pFA, fReason, wantFReason)
+								}
+							})
 						}
 
 						// Part G (P3-R23-2): Deterministic two-drain re-deferral interleaving:
@@ -7979,48 +7923,21 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 							}
 						}
 						// Also verify post-write drift latches repair + sets !Complete!
-						hcDriftStart := make(chan struct{})
-						hcDriftDone := make(chan struct{})
-						hcDriftErrCh := make(chan error, 1)
-						var hcDriftOnce sync.Once
-						var hcDriftTimedOut atomic.Bool
-						go func() {
-							defer close(hcDriftDone)
-							<-hcDriftStart
-							hcDriftErrCh <- bcHC.InsertBlock(bHC6)
-						}()
-						defer func() {
-							hcDriftOnce.Do(func() { close(hcDriftStart) })
-							select {
-							case <-hcDriftDone:
-							case <-time.After(3 * time.Second):
-							}
-						}()
+						_, triggerHCDrift, cleanupHCDrift := startBlocksOnGoroutine(bcHC, bHC6)
+						defer cleanupHCDrift()
 						var hcDriftRan atomic.Bool
+						var insErrHC error
 						hcDriftHook := func() {
 							if hcDriftRan.CompareAndSwap(false, true) {
-								hcDriftOnce.Do(func() { close(hcDriftStart) })
-								select {
-								case <-hcDriftDone:
-								case <-time.After(3 * time.Second):
-									hcDriftTimedOut.Store(true)
-								}
+								insErrHC = triggerHCDrift()
 							}
 						}
 						fdbHC.onWriteHook.Store(&hcDriftHook)
 						resDriftHC := applierHC.CompleteCurrentHeadSyncPipeline(repairHC)
 						fdbHC.onWriteHook.Store(nil)
-						if !hcDriftRan.Load() || hcDriftTimedOut.Load() {
-							t.Fatalf("P3-3a.2(2g-6i/2f-drift): post-write drift hook did not finish cleanly: ran=%v timedOut=%v",
-								hcDriftRan.Load(), hcDriftTimedOut.Load())
-						}
-						select {
-						case insErrHC := <-hcDriftErrCh:
-							if insErrHC != nil {
-								t.Fatalf("P3-3a.2(2g-6i/2f-drift): insert #6 failed: %v", insErrHC)
-							}
-						case <-time.After(3 * time.Second):
-							t.Fatal("P3-3a.2(2g-6i/2f-drift): timed out waiting for insert #6 result")
+						if !hcDriftRan.Load() || insErrHC != nil {
+							t.Fatalf("P3-3a.2(2g-6i/2f-drift): post-write drift insert #6 did not finish cleanly: ran=%v err=%v",
+								hcDriftRan.Load(), insErrHC)
 						}
 						ssHC.stageDiskMu.Lock()
 						hcLatchRepair := ssHC.handoffRepairSyncRowsNeeded
@@ -8130,48 +8047,21 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 					ssRelDrift.bufferedBytes = int64(len(raw6iA))
 					ssRelDrift.mu.Unlock()
 
-					relDriftStart := make(chan struct{})
-					relDriftDone := make(chan struct{})
-					relDriftErrCh := make(chan error, 1)
-					var relDriftOnce sync.Once
-					var relDriftTimedOut atomic.Bool
-					go func() {
-						defer close(relDriftDone)
-						<-relDriftStart
-						relDriftErrCh <- bc6i.InsertBlock(blk8iA)
-					}()
-					defer func() {
-						relDriftOnce.Do(func() { close(relDriftStart) })
-						select {
-						case <-relDriftDone:
-						case <-time.After(3 * time.Second):
-						}
-					}()
+					_, triggerRelDrift, cleanupRelDrift := startBlocksOnGoroutine(bc6i, blk8iA)
+					defer cleanupRelDrift()
 					var relHookRan atomic.Bool
+					var relDriftErr error
 					relHook := func() {
 						if relHookRan.CompareAndSwap(false, true) {
-							relDriftOnce.Do(func() { close(relDriftStart) })
-							select {
-							case <-relDriftDone:
-							case <-time.After(3 * time.Second):
-								relDriftTimedOut.Store(true)
-							}
+							relDriftErr = triggerRelDrift()
 						}
 					}
 					ssRelDrift.testBeforeReleaseStageDiskLock.Store(&relHook)
 					ssRelDrift.releaseImportingBlocksForDrain(oldGenRel, 0, false)
 					ssRelDrift.testBeforeReleaseStageDiskLock.Store(nil)
-					if !relHookRan.Load() || relDriftTimedOut.Load() {
-						t.Fatalf("P3-3b(2g-6i/3b): drift insert #8A hook did not finish cleanly: ran=%v timedOut=%v",
-							relHookRan.Load(), relDriftTimedOut.Load())
-					}
-					select {
-					case relDriftErr := <-relDriftErrCh:
-						if relDriftErr != nil {
-							t.Fatalf("P3-3b(2g-6i/3b): drift insert #8A failed: err=%v", relDriftErr)
-						}
-					case <-time.After(3 * time.Second):
-						t.Fatal("P3-3b(2g-6i/3b): timed out waiting for drift insert #8A result")
+					if !relHookRan.Load() || relDriftErr != nil {
+						t.Fatalf("P3-3b(2g-6i/3b): drift insert #8A did not finish cleanly: ran=%v err=%v",
+							relHookRan.Load(), relDriftErr)
 					}
 					ssRelDrift.mu.Lock()
 					_, stillBuf6 := ssRelDrift.blockBuffer[6]
@@ -8967,7 +8857,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 							ssInv.testAfterHandoffReconcile.Store(&invPass1Hook)
 							invAllowRetry := make(chan struct{})
 							var invAllowOnce sync.Once
-							defer invAllowOnce.Do(func() { close(invAllowRetry) })
+							closeInvAllow := func() { invAllowOnce.Do(func() { close(invAllowRetry) }) }
 							invGateHook := func() { <-invAllowRetry }
 							ssInv.testOnDelayedDrainCallback.Store(&invGateHook)
 							invFinishDeferred := make(chan struct{})
@@ -8978,13 +8868,22 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 								invFinishDeferredOnce.Do(func() { close(invFinishDeferred) })
 							}
 							ssInv.testOnFinishDeferredByHandoff.Store(&invFinishDeferHook)
+							var invWaitDone chan struct{}
 							ssInv.Start()
-							defer ssInv.Stop()
+							defer func() {
+								ssInv.testAfterHandoffReconcile.Store(nil)
+								ssInv.testOnDelayedDrainCallback.Store(nil)
+								ssInv.testOnFinishDeferredByHandoff.Store(nil)
+								closeInvAllow()
+								ssInv.Stop()
+								if invWaitDone != nil {
+									<-invWaitDone
+								}
+							}()
 							ssInv.triggerDrain()
 							select {
 							case <-invPass1Done:
 							case <-time.After(3 * time.Second):
-								invAllowOnce.Do(func() { close(invAllowRetry) })
 								t.Fatal("P3-4/P3-5b(2g-6j/4c-iii): timed out waiting for pass 1")
 							}
 							ssInv.testAfterHandoffReconcile.Store(nil)
@@ -8995,7 +8894,6 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 								time.Sleep(time.Millisecond)
 							}
 							if ssInv.isDraining() || !ssInv.oddGenDrainRetryArmed.Load() {
-								invAllowOnce.Do(func() { close(invAllowRetry) })
 								t.Fatalf("P3-4/P3-5b(2g-6j/4c-iii): expected idle worker with armed delayed timer! draining=%v armed=%v",
 									ssInv.isDraining(), ssInv.oddGenDrainRetryArmed.Load())
 							}
@@ -9005,7 +8903,6 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 								RemainNum: 0,
 							})
 							if errInv != nil {
-								invAllowOnce.Do(func() { close(invAllowRetry) })
 								t.Fatalf("P3-4/P3-5b(2g-6j/4c-iii): marshal inv: %v", errInv)
 							}
 							ssInv.HandleChainInventory(pInv, termInvPayload)
@@ -9014,10 +8911,9 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 							select {
 							case <-invFinishDeferred:
 							case <-time.After(3 * time.Second):
-								invAllowOnce.Do(func() { close(invAllowRetry) })
 								t.Fatal("P3-4/P3-5b(2g-6j/4c-iii): async finishSyncGen never observed budgeted handoff deferral!")
 							}
-							invWaitDone := make(chan struct{})
+							invWaitDone = make(chan struct{})
 							go func() {
 								ssInv.waitForFinish()
 								close(invWaitDone)
@@ -9025,19 +8921,17 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 							select {
 							case <-invWaitDone:
 							case <-time.After(3 * time.Second):
-								invAllowOnce.Do(func() { close(invAllowRetry) })
 								t.Fatal("P3-4/P3-5b(2g-6j/4c-iii): bounded waitForFinish() timed out")
 							}
 							ssInv.testOnFinishDeferredByHandoff.Store(nil)
 							// Session MUST STILL be syncing=true so the armed delayed retry can finish!
 							if !ssInv.IsSyncing() || invFinishDeferredCount.Load() == 0 {
-								invAllowOnce.Do(func() { close(invAllowRetry) })
 								t.Fatalf("P3-4/P3-5b(2g-6j/4c-iii): async 1-ID CHAIN_INVENTORY overtook armed delayed handoff retry! syncing=%v deferredHits=%d",
 									ssInv.IsSyncing(), invFinishDeferredCount.Load())
 							}
 							// Release delayed retry -> #7 retires -> #5 reconciles -> session finishes cleanly!
 							ssInv.testOnDelayedDrainCallback.Store(nil)
-							invAllowOnce.Do(func() { close(invAllowRetry) })
+							closeInvAllow()
 							invFinDL := time.Now().Add(5 * time.Second)
 							for time.Now().Before(invFinDL) && ssInv.IsSyncing() {
 								time.Sleep(5 * time.Millisecond)
@@ -10868,20 +10762,14 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				concPruneDone := make(chan struct{})
 				var concPruneStarted atomic.Bool
 				defer func() {
-					closeRelConcSplit()
-					closeRelConcReval()
 					ss2hh.testAfterSplitAsyncDeletes.Store(nil)
 					ss2hh.testBeforeStaleOverflowRevalidate.Store(nil)
 					fdb2hh.failGetFilter.Store(nil)
-					select {
-					case <-concFlushDone:
-					case <-time.After(3 * time.Second):
-					}
+					closeRelConcSplit()
+					closeRelConcReval()
+					<-concFlushDone
 					if concPruneStarted.Load() {
-						select {
-						case <-concPruneDone:
-						case <-time.After(3 * time.Second):
-						}
+						<-concPruneDone
 					}
 				}()
 				go func() {
@@ -11978,7 +11866,8 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 
 			atClearPreserve := make(chan struct{})
 			releaseClearPreserve := make(chan struct{})
-			var clearOnce sync.Once
+			var clearOnce, relClearOnce sync.Once
+			closeRelClearPreserve := func() { relClearOnce.Do(func() { close(releaseClearPreserve) }) }
 			clearHook := func() {
 				clearOnce.Do(func() {
 					close(atClearPreserve)
@@ -11986,14 +11875,6 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				})
 			}
 			ss.testBeforeInitClearPreserve.Store(&clearHook)
-			defer func() {
-				ss.testBeforeInitClearPreserve.Store(nil)
-				select {
-				case <-releaseClearPreserve:
-				default:
-					close(releaseClearPreserve)
-				}
-			}()
 
 			atSetStopLock := make(chan struct{})
 			var setStopOnce sync.Once
@@ -12001,9 +11882,20 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				setStopOnce.Do(func() { close(atSetStopLock) })
 			}
 			ss.testBeforeSetStopHeightLock.Store(&setStopHook)
-			defer ss.testBeforeSetStopHeightLock.Store(nil)
+			var startDone, stopHeightDone chan struct{}
+			defer func() {
+				ss.testBeforeInitClearPreserve.Store(nil)
+				ss.testBeforeSetStopHeightLock.Store(nil)
+				closeRelClearPreserve()
+				if startDone != nil {
+					<-startDone
+				}
+				if stopHeightDone != nil {
+					<-stopHeightDone
+				}
+			}()
 
-			startDone := make(chan struct{})
+			startDone = make(chan struct{})
 			go func() {
 				defer close(startDone)
 				ss.StartSyncWithReason(p1, "r301-late-race")
@@ -12014,7 +11906,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				t.Fatal("timed out waiting for initSessionLocked testBeforeInitClearPreserve barrier")
 			}
 
-			stopHeightDone := make(chan struct{})
+			stopHeightDone = make(chan struct{})
 			go func() {
 				defer close(stopHeightDone)
 				ss.SetStopAtHeight(5)
@@ -12025,7 +11917,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				t.Fatal("timed out waiting for SetStopAtHeight(5) to reach ss.mu.Lock")
 			}
 
-			close(releaseClearPreserve)
+			closeRelClearPreserve()
 			select {
 			case <-startDone:
 			case <-time.After(3 * time.Second):
@@ -12061,7 +11953,27 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			// overlap writeAsyncImportedSyncProgress(clearReady=true) concurrently!
 			{
 				ssOverlap := NewSyncService(bc, h)
-				defer ssOverlap.Stop()
+				releaseSplit := make(chan struct{})
+				var relSplitOnce sync.Once
+				closeRelSplit := func() { relSplitOnce.Do(func() { close(releaseSplit) }) }
+				releaseStopWait := make(chan struct{})
+				var relStopWaitOnce sync.Once
+				closeRelStopWait := func() { relStopWaitOnce.Do(func() { close(releaseStopWait) }) }
+				var flushDone, stopOverlapDone chan struct{}
+				defer func() {
+					ssOverlap.testAfterSplitAsyncDeletes.Store(nil)
+					ssOverlap.testBeforeStartOpWait.Store(nil)
+					fdb.failStagedMetaGet.Store(false)
+					closeRelSplit()
+					closeRelStopWait()
+					if flushDone != nil {
+						<-flushDone
+					}
+					if stopOverlapDone != nil {
+						<-stopOverlapDone
+					}
+					ssOverlap.Stop()
+				}()
 				if ssOverlap.preserveStagedOnStop.Load() {
 					t.Fatal("R3-01b overlap: expected preserveStagedOnStop==false before flush starts")
 				}
@@ -12074,7 +11986,6 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				}
 				nonEmptyPending := []rawdb.SyncStagedBlockDelete{{Number: 5, Hash: blk5Canon.Hash()}}
 				atSplit := make(chan struct{})
-				releaseSplit := make(chan struct{})
 				var splitOnce sync.Once
 				splitHook := func() {
 					splitOnce.Do(func() {
@@ -12083,15 +11994,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 					})
 				}
 				ssOverlap.testAfterSplitAsyncDeletes.Store(&splitHook)
-				defer func() {
-					ssOverlap.testAfterSplitAsyncDeletes.Store(nil)
-					select {
-					case <-releaseSplit:
-					default:
-						close(releaseSplit)
-					}
-				}()
-				flushDone := make(chan struct{})
+				flushDone = make(chan struct{})
 				go func() {
 					defer close(flushDone)
 					ssOverlap.flushPendingAsyncStagedDeletes(&nonEmptyPending, true)
@@ -12118,7 +12021,6 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				// every single transition!
 				fdb.failStagedMetaGet.Store(true)
 				atStopWait := make(chan struct{})
-				releaseStopWait := make(chan struct{})
 				var stopWaitOnce sync.Once
 				stopWaitHook := func() {
 					stopWaitOnce.Do(func() {
@@ -12127,15 +12029,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 					})
 				}
 				ssOverlap.testBeforeStartOpWait.Store(&stopWaitHook)
-				defer func() {
-					ssOverlap.testBeforeStartOpWait.Store(nil)
-					select {
-					case <-releaseStopWait:
-					default:
-						close(releaseStopWait)
-					}
-				}()
-				stopOverlapDone := make(chan struct{})
+				stopOverlapDone = make(chan struct{})
 				go func() {
 					defer close(stopOverlapDone)
 					ssOverlap.Stop()
@@ -12160,7 +12054,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				}
 
 				// Transition 2: release the parked flush while Stop() is still parked!
-				close(releaseSplit)
+				closeRelSplit()
 				select {
 				case <-flushDone:
 				case <-time.After(3 * time.Second):
@@ -12173,7 +12067,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				}
 
 				// Transition 3: release Stop() and verify final post-Stop state!
-				close(releaseStopWait)
+				closeRelStopWait()
 				select {
 				case <-stopOverlapDone:
 				case <-time.After(3 * time.Second):
@@ -12326,7 +12220,8 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 
 			atBeforeActivate := make(chan struct{})
 			releaseBeforeActivate := make(chan struct{})
-			var activateOnce sync.Once
+			var activateOnce, relActivateOnce sync.Once
+			closeRelActivate := func() { relActivateOnce.Do(func() { close(releaseBeforeActivate) }) }
 			activateHook := func() {
 				activateOnce.Do(func() {
 					close(atBeforeActivate)
@@ -12334,16 +12229,19 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				})
 			}
 			ss.testBeforeInitActivate.Store(&activateHook)
+			var startDone, stopDone chan struct{}
 			defer func() {
 				ss.testBeforeInitActivate.Store(nil)
-				select {
-				case <-releaseBeforeActivate:
-				default:
-					close(releaseBeforeActivate)
+				closeRelActivate()
+				if startDone != nil {
+					<-startDone
+				}
+				if stopDone != nil {
+					<-stopDone
 				}
 			}()
 
-			startDone := make(chan struct{})
+			startDone = make(chan struct{})
 			go func() {
 				defer close(startDone)
 				ss.StartSyncWithReason(p2, "r301a-pre-activate-stop")
@@ -12354,7 +12252,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				t.Fatal("timed out waiting for initSessionLocked testBeforeInitActivate barrier")
 			}
 
-			stopDone := make(chan struct{})
+			stopDone = make(chan struct{})
 			go func() {
 				defer close(stopDone)
 				ss.Stop()
@@ -12368,7 +12266,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				}
 			}
 
-			close(releaseBeforeActivate)
+			closeRelActivate()
 			select {
 			case <-startDone:
 			case <-time.After(3 * time.Second):
@@ -12422,7 +12320,8 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 
 			atAfterUnlock := make(chan struct{})
 			releaseAfterUnlock := make(chan struct{})
-			var afterOnce sync.Once
+			var afterOnce, relAfterUnlockOnce sync.Once
+			closeRelAfterUnlock := func() { relAfterUnlockOnce.Do(func() { close(releaseAfterUnlock) }) }
 			afterHook := func() {
 				afterOnce.Do(func() {
 					close(atAfterUnlock)
@@ -12430,16 +12329,19 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				})
 			}
 			ss.testAfterStartSyncUnlock.Store(&afterHook)
+			var startDone, stopDone chan struct{}
 			defer func() {
 				ss.testAfterStartSyncUnlock.Store(nil)
-				select {
-				case <-releaseAfterUnlock:
-				default:
-					close(releaseAfterUnlock)
+				closeRelAfterUnlock()
+				if startDone != nil {
+					<-startDone
+				}
+				if stopDone != nil {
+					<-stopDone
 				}
 			}()
 
-			startDone := make(chan struct{})
+			startDone = make(chan struct{})
 			go func() {
 				defer close(startDone)
 				ss.StartSyncWithReason(p3, "r301a-post-unlock-stop")
@@ -12450,7 +12352,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				t.Fatal("R3-01a Case 3: timed out waiting for testAfterStartSyncUnlock barrier")
 			}
 
-			stopDone := make(chan struct{})
+			stopDone = make(chan struct{})
 			go func() {
 				defer close(stopDone)
 				ss.Stop()
@@ -12464,7 +12366,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				}
 			}
 
-			close(releaseAfterUnlock)
+			closeRelAfterUnlock()
 			select {
 			case <-startDone:
 			case <-time.After(3 * time.Second):
@@ -12560,7 +12462,8 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 
 			atF1Unlock := make(chan struct{})
 			releaseF1Unlock := make(chan struct{})
-			var f1Once sync.Once
+			var f1Once, relF1UnlockOnce sync.Once
+			closeRelF1Unlock := func() { relF1UnlockOnce.Do(func() { close(releaseF1Unlock) }) }
 			f1Hook := func() {
 				f1Once.Do(func() {
 					close(atF1Unlock)
@@ -12568,15 +12471,18 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				})
 			}
 			ssFresh1.testAfterStartSyncUnlock.Store(&f1Hook)
+			var startF1Done, stopF1Done chan struct{}
 			defer func() {
 				ssFresh1.testAfterStartSyncUnlock.Store(nil)
-				select {
-				case <-releaseF1Unlock:
-				default:
-					close(releaseF1Unlock)
+				closeRelF1Unlock()
+				if startF1Done != nil {
+					<-startF1Done
+				}
+				if stopF1Done != nil {
+					<-stopF1Done
 				}
 			}()
-			startF1Done := make(chan struct{})
+			startF1Done = make(chan struct{})
 			go func() {
 				defer close(startF1Done)
 				ssFresh1.StartSyncWithReason(pF1, "r301a-fresh-post-unlock-stop")
@@ -12586,7 +12492,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("Case 3b(i): timed out waiting for testAfterStartSyncUnlock")
 			}
-			stopF1Done := make(chan struct{})
+			stopF1Done = make(chan struct{})
 			go func() {
 				defer close(stopF1Done)
 				ssFresh1.Stop()
@@ -12599,7 +12505,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				case <-time.After(1 * time.Millisecond):
 				}
 			}
-			close(releaseF1Unlock)
+			closeRelF1Unlock()
 			<-startF1Done
 			<-stopF1Done
 			if fresh1Dispatches.Load() != 0 || !ssFresh1.preserveStagedOnStop.Load() {
@@ -12733,7 +12639,8 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 
 				atPreLock := make(chan struct{})
 				releasePreLock := make(chan struct{})
-				var preLockOnce sync.Once
+				var preLockOnce, relPreLockOnce sync.Once
+				closeRelPreLock := func() { relPreLockOnce.Do(func() { close(releasePreLock) }) }
 				preLockHook := func() {
 					preLockOnce.Do(func() {
 						close(atPreLock)
@@ -12741,15 +12648,20 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 					})
 				}
 				ssFreshPreLock.testBeforeStartSyncLock.Store(&preLockHook)
+				var startPreDone, stopPreDone chan struct{}
 				defer func() {
 					ssFreshPreLock.testBeforeStartSyncLock.Store(nil)
-					select {
-					case <-releasePreLock:
-					default:
-						close(releasePreLock)
+					closeRelPreLock()
+					if startPreDone != nil {
+						<-startPreDone
+					}
+					if stopPreDone != nil {
+						<-stopPreDone
+					} else {
+						ssFreshPreLock.Stop()
 					}
 				}()
-				startPreDone := make(chan struct{})
+				startPreDone = make(chan struct{})
 				go func() {
 					defer close(startPreDone)
 					ssFreshPreLock.StartSyncWithReason(pPreLock, "r301a-prelock-stop")
@@ -12759,7 +12671,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				case <-time.After(3 * time.Second):
 					t.Fatal("Case 3c(pre-lock): timed out waiting for testBeforeStartSyncLock")
 				}
-				stopPreDone := make(chan struct{})
+				stopPreDone = make(chan struct{})
 				go func() {
 					defer close(stopPreDone)
 					ssFreshPreLock.Stop()
@@ -12772,7 +12684,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 					case <-time.After(1 * time.Millisecond):
 					}
 				}
-				close(releasePreLock)
+				closeRelPreLock()
 				<-startPreDone
 				<-stopPreDone
 				for n := uint64(1); n <= 3; n++ {
@@ -12970,23 +12882,29 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				})
 			}
 			ss4.testAfterDecodeCommitErr.Store(&errHook4)
-			defer func() {
-				ss4.testAfterDecodeCommitErr.Store(nil)
-				select {
-				case <-releaseErr4:
-				default:
-					close(releaseErr4)
-				}
-			}()
+			var relErr4Once sync.Once
+			closeRelErr4 := func() { relErr4Once.Do(func() { close(releaseErr4) }) }
 			// Inject a Delete-specific failure on staged key #1 so the test proves
 			// commitDecodedBufferedBatchGen hit the deletion-error branch (:5013-5018)
 			// inside deleteOneStagedBlockCheckedLocked (writeSyncBodiesReadyProgress
 			// never calls Delete on staged key #1!).
 			armFail4 := func() { fgdb4.failNextDelete.Store(true) }
 			ss4.testBeforeDecodeCommit.Store(&armFail4)
-			defer ss4.testBeforeDecodeCommit.Store(nil)
+			var drain4Done, stop4Done chan struct{}
+			defer func() {
+				ss4.testBeforeDecodeCommit.Store(nil)
+				ss4.testAfterDecodeCommitErr.Store(nil)
+				fgdb4.failNextDelete.Store(false)
+				closeRelErr4()
+				if drain4Done != nil {
+					<-drain4Done
+				}
+				if stop4Done != nil {
+					<-stop4Done
+				}
+			}()
 
-			drain4Done := make(chan struct{})
+			drain4Done = make(chan struct{})
 			go func() {
 				defer close(drain4Done)
 				ss4.drainBufferedBlocks()
@@ -13018,7 +12936,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			}
 
 			// Concurrent Stop() before deferred pause MUST preserve staged row #1!
-			stop4Done := make(chan struct{})
+			stop4Done = make(chan struct{})
 			go func() {
 				defer close(stop4Done)
 				ss4.Stop()
@@ -13031,7 +12949,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				case <-time.After(1 * time.Millisecond):
 				}
 			}
-			close(releaseErr4)
+			closeRelErr4()
 			<-drain4Done
 			<-stop4Done
 			if row4, ok4, err4 := rawdb.ReadSyncStagedBlockMetadata(baseDB4, 1); err4 != nil || !ok4 || row4.Hash != good4Blk1.Hash() {
@@ -13319,18 +13237,17 @@ func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
 		})
 	}
 	ss.testBeforeDecodeCommit.Store(&commitHook)
+	var relCommitOnce sync.Once
+	closeRelCommit := func() { relCommitOnce.Do(func() { close(releaseCommit) }) }
+	drainDone := make(chan struct{})
 	// Register LIFO defer AFTER defer ss.Stop() so any early t.Fatal releases
-	// the parked drain BEFORE ss.Stop() waits for waitForDrain().
+	// the parked drain and joins it BEFORE ss.Stop() / bc.Close().
 	defer func() {
 		ss.testBeforeDecodeCommit.Store(nil)
-		select {
-		case <-releaseCommit:
-		default:
-			close(releaseCommit)
-		}
+		closeRelCommit()
+		<-drainDone
 	}()
 
-	drainDone := make(chan struct{})
 	go func() {
 		defer close(drainDone)
 		ss.drainBufferedBlocks()
@@ -13350,7 +13267,7 @@ func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
 	if err := rawdb.WriteSyncStagedBlock(bc.DB(), goodBlock1); err != nil {
 		t.Fatalf("write session 2 staged block #1: %v", err)
 	}
-	close(releaseCommit)
+	closeRelCommit()
 	select {
 	case <-drainDone:
 	case <-time.After(3 * time.Second):
@@ -13397,7 +13314,8 @@ func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
 
 	afterErr := make(chan struct{})
 	releaseAfterErr := make(chan struct{})
-	var errOnce sync.Once
+	var errOnce, relAfterErrOnce sync.Once
+	closeRelAfterErr := func() { relAfterErrOnce.Do(func() { close(releaseAfterErr) }) }
 	afterErrHook := func() {
 		errOnce.Do(func() {
 			close(afterErr)
@@ -13405,14 +13323,6 @@ func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
 		})
 	}
 	ss2.testAfterDecodeCommitErr.Store(&afterErrHook)
-	defer func() {
-		ss2.testAfterDecodeCommitErr.Store(nil)
-		select {
-		case <-releaseAfterErr:
-		default:
-			close(releaseAfterErr)
-		}
-	}()
 
 	// Arm fgdb.failNextGet right before commitDecodedBufferedBatchGen so earlier
 	// drain setup reads succeed and the metadata read inside commit fails cleanly.
@@ -13420,9 +13330,15 @@ func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
 		fgdb.failNextGet.Store(true)
 	}
 	ss2.testBeforeDecodeCommit.Store(&armFailBeforeCommit)
-	defer ss2.testBeforeDecodeCommit.Store(nil)
 
 	drainErrDone := make(chan struct{})
+	defer func() {
+		ss2.testBeforeDecodeCommit.Store(nil)
+		ss2.testAfterDecodeCommitErr.Store(nil)
+		fgdb.failNextGet.Store(false)
+		closeRelAfterErr()
+		<-drainErrDone
+	}()
 	go func() {
 		defer close(drainErrDone)
 		ss2.drainBufferedBlocks()
@@ -13446,7 +13362,7 @@ func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
 	gen3 := ss2.sessionGen
 	ss2.mu.Unlock()
 
-	close(releaseAfterErr)
+	closeRelAfterErr()
 	select {
 	case <-drainErrDone:
 	case <-time.After(3 * time.Second):
@@ -13515,7 +13431,8 @@ func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
 
 		stopAfterErr := make(chan struct{})
 		stopReleaseErr := make(chan struct{})
-		var stopErrOnce sync.Once
+		var stopErrOnce, relStopErrOnce sync.Once
+		closeRelStopErr := func() { relStopErrOnce.Do(func() { close(stopReleaseErr) }) }
 		stopErrHook := func() {
 			stopErrOnce.Do(func() {
 				close(stopAfterErr)
@@ -13523,19 +13440,23 @@ func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
 			})
 		}
 		ssStop.testAfterDecodeCommitErr.Store(&stopErrHook)
-		defer func() {
-			ssStop.testAfterDecodeCommitErr.Store(nil)
-			select {
-			case <-stopReleaseErr:
-			default:
-				close(stopReleaseErr)
-			}
-		}()
 		armStopFail := func() { stopFGDB.failNextGet.Store(true) }
 		ssStop.testBeforeDecodeCommit.Store(&armStopFail)
-		defer ssStop.testBeforeDecodeCommit.Store(nil)
+		var drainStopDone, stopDone chan struct{}
+		defer func() {
+			ssStop.testBeforeDecodeCommit.Store(nil)
+			ssStop.testAfterDecodeCommitErr.Store(nil)
+			stopFGDB.failNextGet.Store(false)
+			closeRelStopErr()
+			if drainStopDone != nil {
+				<-drainStopDone
+			}
+			if stopDone != nil {
+				<-stopDone
+			}
+		}()
 
-		drainStopDone := make(chan struct{})
+		drainStopDone = make(chan struct{})
 		go func() {
 			defer close(drainStopDone)
 			ssStop.drainBufferedBlocks()
@@ -13550,7 +13471,7 @@ func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
 		stopFGDB.failNextGet.Store(false)
 
 		preStopGen := ssStop.sessionGenAtomic.Load()
-		stopDone := make(chan struct{})
+		stopDone = make(chan struct{})
 		go func() {
 			defer close(stopDone)
 			ssStop.Stop()
@@ -13565,7 +13486,7 @@ func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
 			}
 		}
 
-		close(stopReleaseErr)
+		closeRelStopErr()
 		select {
 		case <-drainStopDone:
 		case <-time.After(3 * time.Second):
@@ -13625,7 +13546,8 @@ func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
 
 	afterStageFail := make(chan struct{})
 	releaseStageFail := make(chan struct{})
-	var sfOnce sync.Once
+	var sfOnce, relStageFailOnce sync.Once
+	closeRelStageFail := func() { relStageFailOnce.Do(func() { close(releaseStageFail) }) }
 	sfHook := func(uint64) {
 		sfOnce.Do(func() {
 			close(afterStageFail)
@@ -13633,18 +13555,16 @@ func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
 		})
 	}
 	ss3.testAfterStageBodyHook.Store(&sfHook)
-	defer func() {
-		ss3.testAfterStageBodyHook.Store(nil)
-		select {
-		case <-releaseStageFail:
-		default:
-			close(releaseStageFail)
-		}
-	}()
-
 	rawSB1 := rawOf(t, sb1)
 	stageFDB.failWrite.Store(true)
 	stageDone := make(chan struct{})
+	defer func() {
+		ss3.testAfterStageBodyHook.Store(nil)
+		stageFDB.failWrite.Store(false)
+		closeRelStageFail()
+		<-stageDone
+	}()
+
 	go func() {
 		defer close(stageDone)
 		ss3.HandleRawBlock(pStage, rawSB1)
@@ -13666,7 +13586,7 @@ func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
 	genRep := ss3.sessionGen
 	ss3.mu.Unlock()
 
-	close(releaseStageFail)
+	closeRelStageFail()
 	select {
 	case <-stageDone:
 	case <-time.After(3 * time.Second):
@@ -13708,6 +13628,11 @@ func TestNET21_StaleDecodeDoesNotDeleteReplacementStagedBlock(t *testing.T) {
 
 	var stagePauseHookFired atomic.Bool
 	var admit3TimedOut atomic.Bool
+	defer func() {
+		if stagePauseHookFired.Load() {
+			<-admit3Done
+		}
+	}()
 	beforeStagePause := func() {
 		stagePauseHookFired.Store(true)
 		go func() {
@@ -14023,6 +13948,11 @@ func TestNET22_RejectBadSyncBlockDefersResetAfterAsyncFinishAndDeletesPoppedSuff
 			var spawnOnce sync.Once
 			var admitSpawned atomic.Bool
 			var admitAtLockTimedOut atomic.Bool
+			defer func() {
+				if admitSpawned.Load() {
+					<-admitDone
+				}
+			}()
 			triggerConcurrentAdmit := func() {
 				spawnOnce.Do(func() {
 					admitSpawned.Store(true)
@@ -14280,18 +14210,17 @@ func TestNET23_NET24_InterruptedStartupDoesNotActivateSyncOrPruneTail(t *testing
 		})
 	}
 	ss.testInStartupRestore.Store(&restoreHook)
+	var relRestoreOnce sync.Once
+	closeRelRestore := func() { relRestoreOnce.Do(func() { close(releaseRestore) }) }
+	startDone := make(chan struct{})
 	// Register LIFO defer AFTER defer ss.Stop() so any early t.Fatal releases
-	// the startup barrier BEFORE ss.Stop() waits on ss.mu.
+	// the startup barrier and joins startDone BEFORE ss.Stop() / bc.Close().
 	defer func() {
 		ss.testInStartupRestore.Store(nil)
-		select {
-		case <-releaseRestore:
-		default:
-			close(releaseRestore)
-		}
+		closeRelRestore()
+		<-startDone
 	}()
 
-	startDone := make(chan struct{})
 	go func() {
 		defer close(startDone)
 		ss.StartSyncWithReason(peer, "startup-fault-test")
@@ -14302,10 +14231,10 @@ func TestNET23_NET24_InterruptedStartupDoesNotActivateSyncOrPruneTail(t *testing
 		t.Fatal("timed out waiting for startup restore barrier")
 	}
 	if ss.IsSyncing() {
-		close(releaseRestore)
+		closeRelRestore()
 		t.Fatal("IsSyncing() prematurely published true BEFORE startup reconciliation completed (NET-24)")
 	}
-	close(releaseRestore)
+	closeRelRestore()
 	<-startDone
 	ss.testInStartupRestore.Store(nil)
 
