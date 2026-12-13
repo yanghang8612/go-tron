@@ -92,7 +92,16 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 		// Handle HTTP/1.1 "OPTIONS *" inside the middleware (with DisableGeneralOptionsHandler
 		// enabled on http.Server) so chunked OPTIONS * requests still claim and retire their
 		// chunkBoundaryState entry instead of being intercepted by net/http's globalOptionsHandler.
+		// Mirror net/http globalOptionsHandler's 4 KiB bounded body drain: small bodies are
+		// drained so keep-alive connections remain reusable, while bodies > 4 KiB force close
+		// rather than letting net/http silently drain up to 256 KiB.
 		if r.Method == http.MethodOptions && r.RequestURI == "*" {
+			const maxOptionsBodyBytes = 4096
+			if r.Body != nil {
+				if _, err := io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, maxOptionsBodyBytes)); err != nil {
+					w.Header().Set("Connection", "close")
+				}
+			}
 			w.Header().Set("Content-Length", "0")
 			w.WriteHeader(http.StatusOK)
 			return

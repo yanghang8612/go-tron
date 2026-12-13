@@ -761,6 +761,10 @@ func (b *TronBackend) recoverAccountAtSession(acc *types.Account, session *archi
 }
 
 func (b *TronBackend) BroadcastTransaction(tx *types.Transaction) error {
+	// Normalize non-canonical unknown protobuf fields so validation, txpool
+	// admission, gossip, and response txID all operate on the exact
+	// protobuf-java canonical transaction representation.
+	tx = types.NormalizeJavaTransaction(tx)
 	// Validate signature/permission against the head state before pool
 	// admission so a malformed user-submitted tx never reaches gossip.
 	// Mirrors java-tron Wallet.broadcastTransaction → pushTransaction's
@@ -1538,12 +1542,16 @@ type lazyStateCodeColdHistory struct {
 
 func (l *lazyStateCodeColdHistory) GetCodeAtOrBefore(codeHash tcommon.Hash, _ uint64) ([]byte, bool, error) {
 	if err := l.session.sessionContext().Err(); err != nil {
-		return nil, false, wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: %w", l.blockNum, err))
+		return nil, false, err
 	}
 	l.once.Do(func() {
 		txNum, found, txErr := l.session.txNumAtBlockEnd(l.b, l.blockNum)
 		if txErr != nil {
-			l.resolveErr = wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: %w", l.blockNum, txErr))
+			if errors.Is(txErr, context.Canceled) || errors.Is(txErr, context.DeadlineExceeded) {
+				l.resolveErr = txErr
+			} else {
+				l.resolveErr = wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: %w", l.blockNum, txErr))
+			}
 			return
 		}
 		if !found && l.blockNum > 0 {
@@ -1556,7 +1564,7 @@ func (l *lazyStateCodeColdHistory) GetCodeAtOrBefore(codeHash tcommon.Hash, _ ui
 		return nil, false, l.resolveErr
 	}
 	if err := l.session.sessionContext().Err(); err != nil {
-		return nil, false, wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: %w", l.blockNum, err))
+		return nil, false, err
 	}
 	return l.base.GetCodeAtOrBefore(codeHash, l.cutoff)
 }
@@ -3968,7 +3976,7 @@ func (b *TronBackend) TraceResolvedTransactionContext(ctx context.Context, hash 
 		return nil, fmt.Errorf("block not found")
 	}
 	txs := block.Transactions()
-	if txIndex < 0 || txIndex >= len(txs) || txs[txIndex] == nil || txs[txIndex].Hash() != hash {
+	if txIndex < 0 || txIndex >= len(txs) || txs[txIndex] == nil || types.CanonicalJavaTransactionHash(txs[txIndex]) != hash {
 		return nil, fmt.Errorf("resolved transaction %x does not match block %d index %d", hash, block.Number(), txIndex)
 	}
 	return b.traceResolvedTransactionContext(ctx, hash, block, txIndex, cfg)
@@ -4186,7 +4194,7 @@ func (b *TronBackend) TraceBlockContext(ctx context.Context, block *types.Block,
 
 	results := make([]jsonrpc.BlockTraceResult, 0, len(txs))
 	for i, tx := range txs {
-		hash := tx.Hash()
+		hash := types.CanonicalJavaTransactionHash(tx)
 		item := jsonrpc.BlockTraceResult{TxHash: "0x" + hash.Hex()}
 		if replayErr != nil && !selected[i] {
 			item.Error = fmt.Sprintf("trace replay aborted before tx %d: %v", i, replayErr)
@@ -4212,7 +4220,7 @@ func findTransactionInCanonicalBlock(block *types.Block, txHash tcommon.Hash) (*
 		return nil, -1, false
 	}
 	for i, tx := range block.Transactions() {
-		if tx != nil && tx.Hash() == txHash {
+		if tx != nil && types.CanonicalJavaTransactionHash(tx) == txHash {
 			return tx, i, true
 		}
 	}
@@ -4412,7 +4420,7 @@ func (b *TronBackend) GetBlockByHash(hash tcommon.Hash) (*types.Block, error) {
 		if !hasBlock {
 			return nil, fmt.Errorf("block body missing for indexed block %d hash %x", num, hash)
 		}
-		if block.Hash() != hash {
+		if types.CanonicalJavaBlockHash(block) != hash {
 			return nil, &notFoundError{msg: "block not found"}
 		}
 		return block, nil
@@ -4428,7 +4436,7 @@ func (b *TronBackend) GetBlockByHash(hash tcommon.Hash) (*types.Block, error) {
 			}
 			return nil, &notFoundError{msg: "block not found"}
 		}
-		if block.ID().Hash == hash {
+		if types.CanonicalJavaBlockHash(block) == hash {
 			return block, nil
 		}
 	}
@@ -10262,6 +10270,9 @@ func (b *TronBackend) readHistoricalCodeAt(session *archiveStateSession, addr tc
 	codeReader, coldCode := attachStrictStateCodeReaders(statedbCopy, baseCodeKV, baseColdCode, coldCutoff)
 	code, codeErr := readContractCodeChecked(statedbCopy, addr, false)
 	if checkErr := codeReader.Check(coldCode); checkErr != nil {
+		if errors.Is(checkErr, context.Canceled) || errors.Is(checkErr, context.DeadlineExceeded) {
+			return nil, checkErr
+		}
 		return nil, fmt.Errorf("read contract code %s at block %d: %w", addr.Hex(), blockNum, wrapContractInfraError(checkErr))
 	}
 	if codeErr != nil {
@@ -10291,6 +10302,9 @@ func (b *TronBackend) GetCodeAtContext(ctx context.Context, addr tcommon.Address
 		codeReader, coldCode := attachStrictStateCodeReaders(statedb, baseCodeKV, baseColdCode, coldCutoff)
 		code, codeErr := readContractCodeChecked(statedb, addr, false)
 		if checkErr := codeReader.Check(coldCode); checkErr != nil {
+			if errors.Is(checkErr, context.Canceled) || errors.Is(checkErr, context.DeadlineExceeded) {
+				return nil, checkErr
+			}
 			return nil, fmt.Errorf("read contract code %s at block %d: %w", addr.Hex(), blockNum, wrapContractInfraError(checkErr))
 		}
 		if codeErr != nil {

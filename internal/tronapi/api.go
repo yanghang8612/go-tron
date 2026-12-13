@@ -496,7 +496,7 @@ func (api *API) parseBlockRangeRequest(w http.ResponseWriter, r *http.Request) (
 		}
 		startNum = limitMsg.StartNum
 		endNum = limitMsg.EndNum
-		if startNum < 0 || endNum <= 0 || endNum <= startNum || uint64(endNum)-uint64(startNum) > javaBlockLimitNum {
+		if endNum <= 0 || endNum <= startNum || startNum < endNum-javaBlockLimitNum {
 			writeEmptyJSON(w)
 			return 0, 0, false, false
 		}
@@ -523,7 +523,7 @@ func (api *API) parseBlockRangeRequest(w http.ResponseWriter, r *http.Request) (
 		}
 		visible = strings.EqualFold(q.Get("visible"), "true")
 	}
-	if startNum < 0 || endNum <= 0 || endNum <= startNum || uint64(endNum)-uint64(startNum) > javaBlockLimitNum {
+	if endNum <= 0 || endNum <= startNum || startNum < endNum-javaBlockLimitNum {
 		writeEmptyJSON(w)
 		return 0, 0, false, false
 	}
@@ -556,7 +556,11 @@ func (api *API) getBlockByNum(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusGone, err)
 			return
 		}
-		writeEmptyJSON(w)
+		if blockLookupNotFound(err) {
+			writeEmptyJSON(w)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
 	if block == nil {
@@ -1935,6 +1939,32 @@ func (n *javaJSONNode) writeCompactJSON(sb *strings.Builder) {
 	}
 }
 
+func (n *javaJSONNode) setField(key string, val *javaJSONNode) {
+	if n.fields == nil {
+		n.fields = make(map[string]*javaJSONNode)
+	}
+	if _, exists := n.fields[key]; !exists {
+		n.order = append(n.order, key)
+	}
+	n.fields[key] = val
+}
+
+func (n *javaJSONNode) deleteField(key string) {
+	if n == nil || n.fields == nil {
+		return
+	}
+	if _, exists := n.fields[key]; !exists {
+		return
+	}
+	delete(n.fields, key)
+	for i, k := range n.order {
+		if k == key {
+			n.order = append(n.order[:i], n.order[i+1:]...)
+			break
+		}
+	}
+}
+
 func (n *javaJSONNode) getJavaVisible() bool {
 	s, ok := n.getJavaString("visible")
 	return ok && strings.EqualFold(s, "true")
@@ -2737,6 +2767,30 @@ func parseJavaJSONObject(rawBody []byte) (*javaJSONNode, error) {
 		return nil, invalidJSONBodyErr()
 	}
 	return obj, nil
+}
+
+// parseJavaJSONValueNode parses a single JSON value using Java/Jackson's non-strict
+// syntax (comments, single quotes, unquoted keys, trailing commas, BigDecimal number
+// normalization) and enforces full consumption of the input buffer.
+func parseJavaJSONValueNode(rawBody []byte) (*javaJSONNode, error) {
+	p := javaJacksonParser{src: rawBody}
+	if err := p.skipWSAndComments(); err != nil {
+		return nil, err
+	}
+	if p.pos == len(p.src) {
+		return nil, nil
+	}
+	val, err := p.parseValue(0)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.skipWSAndComments(); err != nil {
+		return nil, err
+	}
+	if p.pos != len(p.src) {
+		return nil, invalidJSONBodyErr()
+	}
+	return val, nil
 }
 
 func parseJavaJSONObjectForVisiblePost(rawBody []byte) (*javaJSONNode, error) {
@@ -3757,8 +3811,13 @@ func decodeJavaISO2022JP(raw []byte) []byte {
 		isoModeJIS0208
 	)
 	dec := japanese.EUCJP.NewDecoder()
-	mode := isoModeASCII
-	shiftOut := false
+	// Mirror OpenJDK sun.nio.cs.ext.ISO2022_JP.Decoder:
+	//   - SO (0x0E) saves currentState into previousState and enters JIS X 0201 Kana;
+	//   - SI (0x0F) restores currentState from previousState;
+	//   - valid ESC sequences update currentState directly without modifying previousState;
+	//   - malformed ESC sequences emit U+FFFD without modifying currentState or previousState.
+	currentState := isoModeASCII
+	previousState := isoModeASCII
 	var sb strings.Builder
 	sb.Grow(len(raw))
 	var dstBuf [4]byte
@@ -3780,11 +3839,11 @@ func decodeJavaISO2022JP(raw []byte) []byte {
 				}
 				switch raw[i+2] {
 				case 'B':
-					mode = isoModeASCII
+					currentState = isoModeASCII
 				case 'J':
-					mode = isoModeJIS0201Roman
+					currentState = isoModeJIS0201Roman
 				case 'I':
-					mode = isoModeJIS0201Kana
+					currentState = isoModeJIS0201Kana
 				default:
 					sb.WriteRune(utf8.RuneError)
 				}
@@ -3799,7 +3858,7 @@ func decodeJavaISO2022JP(raw []byte) []byte {
 				}
 				b2 := raw[i+2]
 				if b2 == '@' || b2 == 'B' {
-					mode = isoModeJIS0208
+					currentState = isoModeJIS0208
 				} else {
 					// Unsupported ESC $ <x> (including ESC $ ( in 1b 24 28 44):
 					// consume 3 bytes as malformed escape -> U+FFFD (leaving 'D' intact).
@@ -3814,12 +3873,13 @@ func decodeJavaISO2022JP(raw []byte) []byte {
 			continue
 		}
 		if b == 0x0E {
-			shiftOut = true
+			previousState = currentState
+			currentState = isoModeJIS0201Kana
 			i++
 			continue
 		}
 		if b == 0x0F {
-			shiftOut = false
+			currentState = previousState
 			i++
 			continue
 		}
@@ -3828,16 +3888,7 @@ func decodeJavaISO2022JP(raw []byte) []byte {
 			i++
 			continue
 		}
-		if shiftOut {
-			if b <= 0x5F {
-				sb.WriteRune(rune(0xFF40 + int(b)))
-			} else {
-				sb.WriteRune(utf8.RuneError)
-			}
-			i++
-			continue
-		}
-		switch mode {
+		switch currentState {
 		case isoModeASCII:
 			sb.WriteByte(b)
 			i++
@@ -5408,17 +5459,23 @@ func decodeHTTPPostParams(r *http.Request, rawBody []byte) ([]byte, error) {
 
 // ── Pass 2: java-tron JsonFormat.Tokenizer + sequential merge ────────────────
 
+type orderedProtoMapEntry struct {
+	key protoreflect.MapKey
+	val protoreflect.Value
+}
+
 type javaJsonFormatTokenizer struct {
-	src        string
-	pos        int
-	linePos    int
-	line       int
-	col        int
-	prevLine   int
-	prevCol    int
-	cur        string
-	depth      int
-	tokenCount int
+	src         string
+	pos         int
+	linePos     int
+	line        int
+	col         int
+	prevLine    int
+	prevCol     int
+	cur         string
+	depth       int
+	tokenCount  int
+	orderedMaps map[protoreflect.FullName][]orderedProtoMapEntry
 }
 
 func newJavaJsonFormatTokenizer(raw []byte) (*javaJsonFormatTokenizer, error) {
@@ -5949,6 +6006,11 @@ func (t *javaJsonFormatTokenizer) consumeFloat64(bitSize int) (float64, error) {
 	return v, nil
 }
 
+const (
+	maxJavaJSONEnumTokLen   = 256 // matches JsonFormat.MAX_ENUM_TOKEN_LENGTH
+	maxJavaJSONIdentEchoLen = 64  // matches JsonFormat.MAX_IDENTIFIER_ECHO_PREFIX_LENGTH
+)
+
 func (t *javaJsonFormatTokenizer) consumeEnum(ed protoreflect.EnumDescriptor) (protoreflect.EnumNumber, error) {
 	if t.lookingAtInteger() {
 		num, err := t.consumeInt32()
@@ -5960,8 +6022,8 @@ func (t *javaJsonFormatTokenizer) consumeEnum(ed protoreflect.EnumDescriptor) (p
 		}
 		return protoreflect.EnumNumber(num), nil
 	}
-	if utf16CodeUnitLen(t.cur) > 128 {
-		return 0, t.parseException(fmt.Sprintf("Enum token is too long: length %d, max 128", utf16CodeUnitLen(t.cur)))
+	if tokLen := utf16CodeUnitLen(t.cur); tokLen > maxJavaJSONEnumTokLen {
+		return 0, t.parseException(fmt.Sprintf("Enum token is too long: length %d, max %d", tokLen, maxJavaJSONEnumTokLen))
 	}
 	id, err := t.consumeIdentifier()
 	if err != nil {
@@ -5979,25 +6041,14 @@ func (t *javaJsonFormatTokenizer) consumeEnum(ed protoreflect.EnumDescriptor) (p
 	}
 	ev := ed.Values().ByName(protoreflect.Name(id))
 	if ev == nil {
-		return 0, t.parseExceptionPreviousToken(fmt.Sprintf(`Enum type "%s" has no value named "%s".`, ed.FullName(), id))
+		return 0, t.parseExceptionPreviousToken(fmt.Sprintf(`Enum type "%s" has no value named "%s".`, ed.FullName(), truncateJavaString(id, maxJavaJSONIdentEchoLen)))
 	}
 	return ev.Number(), nil
 }
 
-func isVisibleAddressField(fd protoreflect.FieldDescriptor) bool {
-	if fd.FullName() == "protocol.TransactionInfo.Log.address" {
-		return false
-	}
-	name := string(fd.Name())
-	return name == "address" || strings.HasSuffix(name, "_address") ||
-		name == "vote_address" || name == "approved_list" || name == "approvals" ||
-		name == "fromAddress" || name == "toAddress" || name == "ownerAddress" ||
-		name == "senderAddress" || name == "receiverAddress" ||
-		name == "account" || name == "fromAccounts" || name == "toAccounts"
-}
-
 func (t *javaJsonFormatTokenizer) consumeByteStringForField(fd protoreflect.FieldDescriptor, visible bool) ([]byte, error) {
-	if visible && isVisibleNameStringField(fd.FullName()) {
+	fullName := fd.FullName()
+	if visible && isVisibleNameStringField(fullName) {
 		if len(t.cur) == 0 {
 			return nil, t.parseException("Expected string.")
 		}
@@ -6018,7 +6069,7 @@ func (t *javaJsonFormatTokenizer) consumeByteStringForField(fd protoreflect.Fiel
 		}
 		return []byte(val), nil
 	}
-	return t.consumeByteString(string(fd.FullName()), isVisibleAddressField(fd), visible)
+	return t.consumeByteString(string(fullName), isVisibleAddressField(fullName), visible)
 }
 
 // mergeJavaJsonFormatMessage mirrors java-tron JsonFormat.merge(CharSequence, Message.Builder, boolean)
@@ -6038,6 +6089,24 @@ func mergeJavaJsonFormatMessage(rawBody []byte, msg proto.Message, visible bool)
 		return t.parseException("Expecting the end of the stream, but there seems to be more data!  Check the input for a valid JSON format.")
 	}
 	return nil
+}
+
+// mergeJavaJsonFormatMessageWithOrderedMaps behaves identically to mergeJavaJsonFormatMessage
+// while also recording typed map entries in Java LinkedHashMap insertion order (first-position,
+// last-value on duplicate keys, preserving defaulted zero keys/values and repeated scalar merges).
+func mergeJavaJsonFormatMessageWithOrderedMaps(rawBody []byte, msg proto.Message, visible bool) (map[protoreflect.FullName][]orderedProtoMapEntry, error) {
+	t, err := newJavaJsonFormatTokenizer(rawBody)
+	if err != nil {
+		return nil, err
+	}
+	t.orderedMaps = make(map[protoreflect.FullName][]orderedProtoMapEntry)
+	if err := t.mergeMessageObject(msg.ProtoReflect(), visible); err != nil {
+		return nil, err
+	}
+	if !t.atEnd() {
+		return nil, t.parseException("Expecting the end of the stream, but there seems to be more data!  Check the input for a valid JSON format.")
+	}
+	return t.orderedMaps, nil
 }
 
 func (t *javaJsonFormatTokenizer) mergeMessageObject(m protoreflect.Message, visible bool) error {
@@ -6161,7 +6230,24 @@ func (t *javaJsonFormatTokenizer) mergeMapEntry(mp protoreflect.Map, fd protoref
 	if !hasKey {
 		keyVal = keyFD.Default()
 	}
-	mp.Set(keyVal.MapKey(), valVal)
+	mk := keyVal.MapKey()
+	mp.Set(mk, valVal)
+	if t.orderedMaps != nil {
+		fullName := fd.FullName()
+		entries := t.orderedMaps[fullName]
+		mkIface := mk.Interface()
+		updated := false
+		for i := range entries {
+			if entries[i].key.Interface() == mkIface {
+				entries[i].val = valVal
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			t.orderedMaps[fullName] = append(entries, orderedProtoMapEntry{key: mk, val: valVal})
+		}
+	}
 	return nil
 }
 
@@ -6200,16 +6286,6 @@ func (t *javaJsonFormatTokenizer) consumeProtoValue(fd protoreflect.FieldDescrip
 	case protoreflect.MessageKind, protoreflect.GroupKind:
 		elem := newElem()
 		subMsg := elem.Message()
-		if len(t.cur) > 0 && (t.cur[0] == '"' || t.cur[0] == '\'') {
-			raw, err := t.consumeByteString("", false, visible)
-			if err != nil {
-				return protoreflect.Value{}, err
-			}
-			if err := proto.Unmarshal(raw, subMsg.Interface()); err != nil {
-				return protoreflect.Value{}, t.parseException("Failed to build " + string(fd.FullName()))
-			}
-			return elem, nil
-		}
 		if err := t.mergeMessageObject(subMsg, visible); err != nil {
 			return protoreflect.Value{}, err
 		}
@@ -6333,11 +6409,11 @@ func unescapeJavaJsonFormatString(raw string) (string, error) {
 			sb.WriteByte('\'')
 		case 'u':
 			if i+4 >= len(raw) {
-				return "", errors.New("Invalid escape sequence: '\\u' too short.")
+				return "", errors.New("Invalid escape sequence: '\\u' at end of string.")
 			}
 			v, err := strconv.ParseUint(raw[i+1:i+5], 16, 16)
 			if err != nil {
-				return "", errors.New("Invalid escape sequence: '\\u'.")
+				return "", errors.New("Invalid escape sequence: '\\u' must be followed by 4 hex digits.")
 			}
 			i += 4
 			r1 := rune(v)
@@ -6350,20 +6426,29 @@ func unescapeJavaJsonFormatString(raw string) (string, error) {
 						continue
 					}
 				}
+				// Mirror Java ByteString.copyFromUtf8 on lone UTF-16 surrogates:
+				// write '?' inline while still returning errUnpairedSurrogate so
+				// STRING fields reject while BYTES visible name fields preserve "hello?world".
+				sb.WriteByte('?')
 				hasUnpaired = true
 				continue
 			}
 			if r1 >= 0xDC00 && r1 <= 0xDFFF {
+				sb.WriteByte('?')
 				hasUnpaired = true
 				continue
 			}
 			sb.WriteRune(r1)
 		default:
-			sb.WriteByte(raw[i])
+			r, _ := utf8.DecodeRuneInString(raw[i:])
+			if r == utf8.RuneError {
+				return "", fmt.Errorf("Invalid escape sequence: '\\%c'", raw[i])
+			}
+			return "", fmt.Errorf("Invalid escape sequence: '\\%c'", r)
 		}
 	}
 	if hasUnpaired {
-		return "", errUnpairedSurrogate
+		return sb.String(), errUnpairedSurrogate
 	}
 	return sb.String(), nil
 }
@@ -7573,12 +7658,7 @@ func blockLookupNotFound(err error) bool {
 		return false
 	}
 	var nf interface{ NotFound() bool }
-	if errors.As(err, &nf) && nf.NotFound() {
-		return true
-	}
-	msg := strings.TrimSpace(err.Error())
-	return msg == "block not found" ||
-		(strings.HasPrefix(msg, "block ") && strings.HasSuffix(msg, " not found"))
+	return errors.As(err, &nf) && nf.NotFound()
 }
 
 func accountLookupNotFound(err error) bool {
@@ -7679,7 +7759,11 @@ func (api *API) writeBlockByHashVisible(w http.ResponseWriter, hash common.Hash,
 			writeJSONError(w, http.StatusGone, err)
 			return
 		}
-		writeEmptyJSON(w)
+		if blockLookupNotFound(err) {
+			writeEmptyJSON(w)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
 	if block == nil {
@@ -7692,6 +7776,13 @@ func (api *API) writeBlockByHashVisible(w http.ResponseWriter, hash common.Hash,
 func (api *API) getBlockByLimitNext(w http.ResponseWriter, r *http.Request) {
 	startNum, endNum, visible, ok := api.parseBlockRangeRequest(w, r)
 	if !ok {
+		return
+	}
+	// Mirror java-tron BlockStore.getLimitNumber(startNumber, limit): a negative
+	// startNumber encodes as 0xFFFF... in big-endian BlockId key space, which lies
+	// past all non-negative heights and yields an empty block list {"block":[]}.
+	if startNum < 0 {
+		writeBlockListJSONVisible(w, nil, visible)
 		return
 	}
 	api.writeBlockRangeVisible(w, uint64(startNum), uint64(endNum), visible)
@@ -7708,7 +7799,11 @@ func (api *API) writeBlockRangeVisible(w http.ResponseWriter, start, end uint64,
 			writeJSONError(w, http.StatusGone, err)
 			return
 		}
-		writeBlockListJSONVisible(w, nil, visible)
+		if blockLookupNotFound(err) {
+			writeBlockListJSONVisible(w, nil, visible)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeBlockListJSONVisible(w, blocks, visible)

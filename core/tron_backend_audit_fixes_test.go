@@ -9516,8 +9516,8 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 				return append([]byte(nil), validCode...), true, nil
 			},
 		})
-		if got, err := pb.GetCodeAtContext(midCtx, codeAddr, 2); !errors.Is(err, context.Canceled) {
-			t.Fatalf("R20 §7.1 mid-callback cancel GetCodeAtContext(2) = (%x, %v), want context.Canceled", got, err)
+		if got, err := pb.GetCodeAtContext(midCtx, codeAddr, 2); !errors.Is(err, context.Canceled) || errors.As(err, &infraErr) {
+			t.Fatalf("R20 §7.1 mid-callback cancel GetCodeAtContext(2) = (%x, %v), want plain context.Canceled (not *ContractInfraError)", got, err)
 		}
 		if midRangeCalls.Load() != 1 || midCodeCalls.Load() != 0 {
 			t.Fatalf("R20 §7.1 mid-callback cancel calls: range=%d code=%d, want 1/0", midRangeCalls.Load(), midCodeCalls.Load())

@@ -31,10 +31,14 @@ const (
 )
 
 // isVisibleNameStringField mirrors java-tron HttpSelfFormatFieldName.isNameStringFormat
-// for bytes fields rendered as UTF-8 text when visible=true.
+// exhaustively for all bytes fields rendered as UTF-8 text when visible=true.
 func isVisibleNameStringField(fullName protoreflect.FullName) bool {
 	switch fullName {
 	case "protocol.Return.message",
+		"protocol.Address.host",
+		"protocol.Note.memo",
+		"protocol.AccountId.name",
+		"protocol.authority.permission_name",
 		"protocol.TransactionInfo.resMessage",
 		"protocol.Transaction.Contract.ContractName",
 		"protocol.Account.account_name",
@@ -68,6 +72,120 @@ func isVisibleNameStringField(fullName protoreflect.FullName) bool {
 		"protocol.MarketOrderPair.buy_token_id",
 		"protocol.MarketPriceList.sell_token_id",
 		"protocol.MarketPriceList.buy_token_id":
+		return true
+	default:
+		return false
+	}
+}
+
+// isVisibleAddressField mirrors java-tron HttpSelfFormatFieldName.isAddressFormat
+// exhaustively for all bytes fields rendered as Base58Check when visible=true.
+func isVisibleAddressField(fullName protoreflect.FullName) bool {
+	switch fullName {
+	case "protocol.DelegatedResourceMessage.fromAddress",
+		"protocol.DelegatedResourceMessage.toAddress",
+		"protocol.TransactionSignWeight.approved_list",
+		"protocol.TransactionApprovedList.approved_list",
+		"protocol.PrivateParameters.transparent_from_address",
+		"protocol.PrivateParameters.transparent_to_address",
+		"protocol.PrivateParametersWithoutAsk.transparent_from_address",
+		"protocol.PrivateParametersWithoutAsk.transparent_to_address",
+		"protocol.PrivateShieldedTRC20Parameters.transparent_to_address",
+		"protocol.PrivateShieldedTRC20Parameters.shielded_TRC20_contract_address",
+		"protocol.PrivateShieldedTRC20ParametersWithoutAsk.transparent_to_address",
+		"protocol.PrivateShieldedTRC20ParametersWithoutAsk.shielded_TRC20_contract_address",
+		"protocol.IvkDecryptTRC20Parameters.shielded_TRC20_contract_address",
+		"protocol.OvkDecryptTRC20Parameters.shielded_TRC20_contract_address",
+		"protocol.NfTRC20Parameters.shielded_TRC20_contract_address",
+		"protocol.ShieldedTRC20TriggerContractParameters.transparent_to_address",
+		"protocol.DecryptNotesTRC20.NoteTx.transparent_to_address",
+		"protocol.AccountCreateContract.owner_address",
+		"protocol.AccountCreateContract.account_address",
+		"protocol.AccountUpdateContract.owner_address",
+		"protocol.SetAccountIdContract.owner_address",
+		"protocol.TransferContract.owner_address",
+		"protocol.TransferContract.to_address",
+		"protocol.CancelDeferredTransactionContract.ownerAddress",
+		"protocol.TransferAssetContract.owner_address",
+		"protocol.TransferAssetContract.to_address",
+		"protocol.VoteAssetContract.owner_address",
+		"protocol.VoteAssetContract.vote_address",
+		"protocol.VoteWitnessContract.Vote.vote_address",
+		"protocol.VoteWitnessContract.owner_address",
+		"protocol.UpdateSettingContract.owner_address",
+		"protocol.UpdateSettingContract.contract_address",
+		"protocol.UpdateEnergyLimitContract.owner_address",
+		"protocol.UpdateEnergyLimitContract.contract_address",
+		"protocol.ClearABIContract.owner_address",
+		"protocol.ClearABIContract.contract_address",
+		"protocol.WitnessCreateContract.owner_address",
+		"protocol.WitnessUpdateContract.owner_address",
+		"protocol.AssetIssueContract.owner_address",
+		"protocol.ParticipateAssetIssueContract.owner_address",
+		"protocol.ParticipateAssetIssueContract.to_address",
+		"protocol.FreezeBalanceContract.owner_address",
+		"protocol.FreezeBalanceContract.receiver_address",
+		"protocol.UnfreezeBalanceContract.owner_address",
+		"protocol.UnfreezeBalanceContract.receiver_address",
+		"protocol.UnfreezeAssetContract.owner_address",
+		"protocol.WithdrawBalanceContract.owner_address",
+		"protocol.UpdateAssetContract.owner_address",
+		"protocol.ProposalCreateContract.owner_address",
+		"protocol.ProposalApproveContract.owner_address",
+		"protocol.ProposalDeleteContract.owner_address",
+		"protocol.CreateSmartContract.owner_address",
+		"protocol.TriggerSmartContract.owner_address",
+		"protocol.TriggerSmartContract.contract_address",
+		"protocol.BuyStorageContract.owner_address",
+		"protocol.BuyStorageBytesContract.owner_address",
+		"protocol.SellStorageContract.owner_address",
+		"protocol.ExchangeCreateContract.owner_address",
+		"protocol.ExchangeInjectContract.owner_address",
+		"protocol.ExchangeWithdrawContract.owner_address",
+		"protocol.ExchangeTransactionContract.owner_address",
+		"protocol.AccountPermissionUpdateContract.owner_address",
+		"protocol.UpdateBrokerageContract.owner_address",
+		"protocol.ShieldedTransferContract.transparent_from_address",
+		"protocol.ShieldedTransferContract.transparent_to_address",
+		"protocol.FreezeBalanceV2Contract.owner_address",
+		"protocol.UnfreezeBalanceV2Contract.owner_address",
+		"protocol.WithdrawExpireUnfreezeContract.owner_address",
+		"protocol.DelegateResourceContract.owner_address",
+		"protocol.DelegateResourceContract.receiver_address",
+		"protocol.UnDelegateResourceContract.owner_address",
+		"protocol.UnDelegateResourceContract.receiver_address",
+		"protocol.CancelAllUnfreezeV2Contract.owner_address",
+		"protocol.CanDelegatedMaxSizeRequestMessage.owner_address",
+		"protocol.GetAvailableUnfreezeCountRequestMessage.owner_address",
+		"protocol.CanWithdrawUnfreezeAmountRequestMessage.owner_address",
+		"protocol.AccountId.address",
+		"protocol.Vote.vote_address",
+		"protocol.Proposal.proposer_address",
+		"protocol.Proposal.approvals",
+		"protocol.Exchange.creator_address",
+		"protocol.Account.address",
+		"protocol.Key.address",
+		"protocol.DelegatedResource.from",
+		"protocol.DelegatedResource.to",
+		"protocol.Witness.address",
+		"protocol.Votes.address",
+		"protocol.TransactionInfo.Log.address",
+		"protocol.TransactionInfo.contract_address",
+		"protocol.DeferredTransaction.senderAddress",
+		"protocol.DeferredTransaction.receiverAddress",
+		"protocol.BlockHeader.raw.witness_address",
+		"protocol.SmartContract.origin_address",
+		"protocol.SmartContract.contract_address",
+		"protocol.InternalTransaction.caller_address",
+		"protocol.InternalTransaction.transferTo_address",
+		"protocol.DelegatedResourceAccountIndex.account",
+		"protocol.DelegatedResourceAccountIndex.fromAccounts",
+		"protocol.DelegatedResourceAccountIndex.toAccounts",
+		"protocol.AccountIdentifier.address",
+		"protocol.TransactionBalanceTrace.Operation.address",
+		"protocol.MarketSellAssetContract.owner_address",
+		"protocol.MarketCancelOrderContract.owner_address",
+		"protocol.MarketOrder.owner_address":
 		return true
 	default:
 		return false
@@ -125,7 +243,7 @@ func buildFieldPlan(fd protoreflect.FieldDescriptor, isBlock bool) tronFieldPlan
 		p.isAssetID = fullName == "protocol.Account.asset_issued_ID"
 		p.isAccountName = isVisibleNameStringField(fullName)
 		p.isLogAddr = fullName == "protocol.TransactionInfo.Log.address"
-		p.isVisibleAddr = name == "address" || strings.HasSuffix(name, "_address") || name == "vote_address" || name == "approved_list" || name == "approvals"
+		p.isVisibleAddr = isVisibleAddressField(fullName)
 	} else if kind == protoreflect.MessageKind || kind == protoreflect.GroupKind {
 		p.isAny = fd.Message().FullName() == "google.protobuf.Any"
 		p.isBlockTxs = isBlock && p.isList && name == "transactions"
@@ -170,16 +288,11 @@ func getTronMsgPlan(md protoreflect.MessageDescriptor) *tronMsgPlan {
 }
 
 func resolveAnyMessageType(typeURL string) (protoreflect.MessageType, bool) {
-	name := protoreflect.FullName(typeURL)
-	for i := len(name) - 1; i >= 0; i-- {
-		if name[i] == '/' {
-			name = name[i+1:]
-			break
-		}
-	}
-	if name == "" {
+	slash := strings.LastIndexByte(typeURL, '/')
+	if slash < 0 || slash+1 >= len(typeURL) {
 		return nil, false
 	}
+	name := protoreflect.FullName(typeURL[slash+1:])
 	if v, ok := tronAnyTypeCache.Load(name); ok {
 		return v.(protoreflect.MessageType), true
 	}
@@ -444,11 +557,21 @@ func (enc *tronEncoder) computeBlockID(pm protoreflect.Message, out *[32]byte) b
 		return false
 	}
 	rawMsg := headerMsg.Get(rawFD).Message()
-	rawBytes, err := (proto.MarshalOptions{}).MarshalAppend(enc.rawScratch[:0], rawMsg.Interface())
+	var (
+		rawBytes []byte
+		err      error
+	)
+	if hdrRaw, ok := rawMsg.Interface().(*corepb.BlockHeaderRaw); ok && types.ProtoHasUnknownFields(rawMsg) {
+		rawBytes, err = types.CanonicalJavaBlockHeaderRawBytes(hdrRaw)
+	} else {
+		rawBytes, err = (proto.MarshalOptions{}).MarshalAppend(enc.rawScratch[:0], rawMsg.Interface())
+		if err == nil {
+			enc.rawScratch = rawBytes[:0]
+		}
+	}
 	if err != nil {
 		return false
 	}
-	enc.rawScratch = rawBytes[:0]
 	numFD := rawMsg.Descriptor().Fields().ByName("number")
 	blockNum := rawMsg.Get(numFD).Int()
 	hash := sha256.Sum256(rawBytes)
@@ -468,13 +591,24 @@ func (enc *tronEncoder) appendBlockTransaction(txMsg protoreflect.Message) {
 	var hash [32]byte
 	var contractAddr common.Address
 	if rawFD != nil && txMsg.Has(rawFD) {
-		rawMsg := txMsg.Get(rawFD).Message().Interface()
-		rawBytes, err := (proto.MarshalOptions{}).MarshalAppend(enc.rawScratch[:0], rawMsg)
+		rawReflect := txMsg.Get(rawFD).Message()
+		rawMsg := rawReflect.Interface()
+		var (
+			rawBytes []byte
+			err      error
+		)
+		if rawPB, ok := rawMsg.(*corepb.TransactionRaw); ok && types.ProtoHasUnknownFields(rawReflect) {
+			rawBytes, err = types.CanonicalJavaTransactionRawBytes(rawPB)
+		} else {
+			rawBytes, err = (proto.MarshalOptions{}).MarshalAppend(enc.rawScratch[:0], rawMsg)
+		}
 		if err == nil {
 			hash = sha256.Sum256(rawBytes)
 			// Preserve rawBytes slice while emitting extras inside appendMessage;
 			// nested messages inside a transaction never touch enc.rawScratch.
-			enc.rawScratch = rawBytes
+			if cap(rawBytes) <= tronEncoderMaxPooledScratchCap {
+				enc.rawScratch = rawBytes
+			}
 			idx := 0
 			if addr, ok := computeCreateSmartContractAddress(rawMsg, hash[:]); ok {
 				contractAddr = addr
@@ -700,12 +834,13 @@ func (enc *tronEncoder) appendSingular(fp *tronFieldPlan, val protoreflect.Value
 				enc.buf = append(enc.buf, '"')
 				return
 			}
-			if fp.isVisibleAddr && len(b) == 21 && b[0] == 0x41 {
-				b58 := crypto.AddressToBase58(common.BytesToAddress(b))
-				enc.buf = append(enc.buf, '"')
-				enc.buf = append(enc.buf, b58...)
-				enc.buf = append(enc.buf, '"')
-				return
+			if fp.isVisibleAddr {
+				if b58, ok := encodeJavaBase58Check(b); ok {
+					enc.buf = append(enc.buf, '"')
+					enc.buf = append(enc.buf, b58...)
+					enc.buf = append(enc.buf, '"')
+					return
+				}
 			}
 		}
 		enc.buf = appendHexJSONString(enc.buf, b)

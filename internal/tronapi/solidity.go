@@ -541,7 +541,11 @@ func (api *API) getSolidNowBlock(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusGone, err)
 			return
 		}
-		writeEmptyJSON(w)
+		if blockLookupNotFound(err) {
+			writeEmptyJSON(w)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
 	if block == nil {
@@ -570,7 +574,11 @@ func (api *API) getSolidBlockByNum(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusGone, err)
 			return
 		}
-		writeEmptyJSON(w)
+		if blockLookupNotFound(err) {
+			writeEmptyJSON(w)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
 	if block == nil {
@@ -631,7 +639,11 @@ func (api *API) getPbftNowBlock(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusGone, err)
 			return
 		}
-		writeEmptyJSON(w)
+		if blockLookupNotFound(err) {
+			writeEmptyJSON(w)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
 	if block == nil {
@@ -660,7 +672,11 @@ func (api *API) getPbftBlockByNum(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusGone, err)
 			return
 		}
-		writeEmptyJSON(w)
+		if blockLookupNotFound(err) {
+			writeEmptyJSON(w)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
 	if block == nil {
@@ -731,6 +747,10 @@ func (api *API) handleGetBlockByIDAtBound(w http.ResponseWriter, r *http.Request
 func (api *API) handleGetBlockByLimitNextAtBound(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc, _ string) {
 	rawStart, rawEnd, visible, ok := api.parseBlockRangeRequest(w, r)
 	if !ok {
+		return
+	}
+	if rawStart < 0 {
+		writeBlockListJSONVisible(w, nil, visible)
 		return
 	}
 	boundNum, ok := resolveBound(w, boundFn)

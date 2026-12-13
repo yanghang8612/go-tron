@@ -749,19 +749,22 @@ func postJSON(t *testing.T, url, body string) map[string]interface{} {
 }
 
 func TestGetBlockByLimitNextRejectsInvalidRangeBeforeBackend(t *testing.T) {
-	// Mirror java-tron GetBlockByLimitNextServlet.java:49-56 (P3-R19-01):
-	// negative, equal, reversed, or >100 ranges return HTTP 200 "{}\n" with 0 backend calls.
-	cases := []struct {
+	// Mirror java-tron GetBlockByLimitNextServlet.java:49-56 + BlockStore.getLimitNumber (P3-R20-06):
+	// - invalid/oversized/signed-overflow ranges return HTTP 200 "{}\n" with 0 backend calls;
+	// - valid ranges with negative startNum (e.g. startNum=-1, endNum=3 where endNum-startNum<=100)
+	//   return HTTP 200 "{\"block\":[]}\n" with 0 backend calls and no uint64 wraparound.
+	invalidCases := []struct {
 		name string
 		body string
 	}{
-		{name: "negative start", body: `{"startNum":-1,"endNum":3}`},
 		{name: "negative end", body: `{"startNum":1,"endNum":-3}`},
 		{name: "empty", body: `{"startNum":3,"endNum":3}`},
 		{name: "reversed", body: `{"startNum":4,"endNum":3}`},
 		{name: "exceeds limit 100", body: `{"startNum":0,"endNum":101}`},
+		{name: "negative start exceeds limit 100", body: `{"startNum":-100,"endNum":1}`},
+		{name: "min int64 start signed diff overflow", body: `{"startNum":-9223372036854775808,"endNum":1}`},
 	}
-	for _, tc := range cases {
+	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
 			stub := &stubBackend{}
 			srv := newTestServer(t, stub)
@@ -778,9 +781,36 @@ func TestGetBlockByLimitNextRejectsInvalidRangeBeforeBackend(t *testing.T) {
 			}
 		})
 	}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "negative_start_within_limit", body: `{"startNum":-1,"endNum":3}`},
+		{name: "negative_start_exact_limit_100", body: `{"startNum":-99,"endNum":1}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &stubBackend{}
+			srv := newTestServer(t, stub)
+			defer srv.Close()
+
+			resp, err := http.Post(srv.URL+"/wallet/getblockbylimitnext", "application/json", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatalf("POST getblockbylimitnext: %v", err)
+			}
+			defer resp.Body.Close()
+			bodyBytes, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusOK || string(bodyBytes) != "{\"block\":[]}\n" {
+				t.Fatalf("negative valid range = (%d, %q), want (200, \"{\\\"block\\\":[]}\\n\")", resp.StatusCode, string(bodyBytes))
+			}
+			if stub.rangeCalls != 0 {
+				t.Fatalf("GetBlocksByRange called %d times for negative valid range, want 0", stub.rangeCalls)
+			}
+		})
+	}
 }
 
-func TestGetBlockByLimitNextBackendErrorReturnsEmptyList(t *testing.T) {
+func TestGetBlockByLimitNextBackendErrorReturnsInternal(t *testing.T) {
+	// P2-R20-08: Unexpected backend/storage errors MUST return HTTP 500 (never masked as empty list).
 	stub := &stubBackend{rangeErr: errors.New("rawdb: block 2 decode: corrupt")}
 	srv := newTestServer(t, stub)
 	defer srv.Close()
@@ -790,34 +820,32 @@ func TestGetBlockByLimitNextBackendErrorReturnsEmptyList(t *testing.T) {
 		t.Fatalf("POST getblockbylimitnext: %v", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
-	}
-	var body struct {
-		Block []json.RawMessage `json:"block"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatalf("decode getblockbylimitnext: %v", err)
-	}
-	if len(body.Block) != 0 {
-		t.Fatalf("block list len = %d, want 0", len(body.Block))
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", resp.StatusCode)
 	}
 	if stub.rangeCalls != 1 || stub.lastRangeStart != 1 || stub.lastRangeEnd != 3 {
 		t.Fatalf("range call = %d [%d,%d), want 1 [1,3)", stub.rangeCalls, stub.lastRangeStart, stub.lastRangeEnd)
 	}
 }
 
-func TestGetBlockByNumBackendErrorReturnsEmpty(t *testing.T) {
-	backendErr := errors.New("rawdb: block 1 decode: corrupt")
-	srv := newTestServer(t, &stubBackend{blockErr: backendErr})
-	defer srv.Close()
-
-	resp, err := http.Post(srv.URL+"/wallet/getblockbynum", "application/json", strings.NewReader(`{"num":1}`))
-	if err != nil {
-		t.Fatalf("POST getblockbynum: %v", err)
+func TestGetBlockByNumBackendErrorReturnsInternal(t *testing.T) {
+	// P2-R20-08: Unexpected storage errors (even if text contains "not found") MUST return HTTP 500.
+	for _, backendErr := range []error{
+		errors.New("rawdb: block 1 decode: corrupt"),
+		errors.New("block index segment not found"),
+	} {
+		srv := newTestServer(t, &stubBackend{blockErr: backendErr})
+		resp, err := http.Post(srv.URL+"/wallet/getblockbynum", "application/json", strings.NewReader(`{"num":1}`))
+		if err != nil {
+			srv.Close()
+			t.Fatalf("POST getblockbynum: %v", err)
+		}
+		resp.Body.Close()
+		srv.Close()
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("getblockbynum(%v) status = %d, want 500", backendErr, resp.StatusCode)
+		}
 	}
-	defer resp.Body.Close()
-	assertHTTPEmptyObject(t, resp)
 }
 
 func TestGetBlockByNumNotFoundReturnsEmpty(t *testing.T) {
@@ -832,17 +860,23 @@ func TestGetBlockByNumNotFoundReturnsEmpty(t *testing.T) {
 	assertHTTPEmptyObject(t, resp)
 }
 
-func TestGetBlockByIdBackendErrorReturnsEmpty(t *testing.T) {
-	backendErr := errors.New("rawdb: cold block index corrupt")
-	srv := newTestServer(t, &stubBackend{hashErr: backendErr})
-	defer srv.Close()
-
-	resp, err := http.Post(srv.URL+"/wallet/getblockbyid", "application/json", strings.NewReader(`{"value":"aabbcc"}`))
-	if err != nil {
-		t.Fatalf("POST getblockbyid: %v", err)
+func TestGetBlockByIdBackendErrorReturnsInternal(t *testing.T) {
+	for _, backendErr := range []error{
+		errors.New("rawdb: cold block index corrupt"),
+		errors.New("block index segment not found"),
+	} {
+		srv := newTestServer(t, &stubBackend{hashErr: backendErr})
+		resp, err := http.Post(srv.URL+"/wallet/getblockbyid", "application/json", strings.NewReader(`{"value":"aabbcc"}`))
+		if err != nil {
+			srv.Close()
+			t.Fatalf("POST getblockbyid: %v", err)
+		}
+		resp.Body.Close()
+		srv.Close()
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("getblockbyid(%v) status = %d, want 500", backendErr, resp.StatusCode)
+		}
 	}
-	defer resp.Body.Close()
-	assertHTTPEmptyObject(t, resp)
 }
 
 func TestGetAccountBackendErrorReturnsInternal(t *testing.T) {

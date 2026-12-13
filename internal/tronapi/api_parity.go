@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"sort"
@@ -20,7 +19,6 @@ import (
 	apipb "github.com/tronprotocol/go-tron/proto/api"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -331,8 +329,11 @@ func (api *API) handleGetBlockByLatestNumAtBound(w http.ResponseWriter, r *http.
 			writeJSONError(w, http.StatusGone, err)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte("{}"))
+		if blockLookupNotFound(err) {
+			writeJavaServletJSON(w, []byte("{}"))
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
 
@@ -559,6 +560,10 @@ func (api *API) broadcastHex(w http.ResponseWriter, r *http.Request) {
 		writeHTTPProcessError(w, newJavaHTTPException("com.google.protobuf.InvalidProtocolBufferException", err.Error(), false))
 		return
 	}
+	// Normalize unknown protobuf fields in place BEFORE constructing types.Transaction
+	// so response txid, ValidateTransaction, BroadcastTransaction, txpool, and gossip
+	// all operate on the exact protobuf-java canonical transaction representation.
+	types.NormalizeJavaTransactionProto(&pbTx)
 	var rawDataBytes []byte
 	if pbTx.RawData != nil {
 		rawDataBytes, err = types.CanonicalJavaTransactionRawBytes(pbTx.RawData)
@@ -573,10 +578,10 @@ func (api *API) broadcastHex(w http.ResponseWriter, r *http.Request) {
 
 	// Mirror java-tron BroadcastHexServlet.java:50-57:
 	//   - transaction uses JsonFormat.printToString(transaction, true) verbatim (proto
-	//     field-number order, ": " spacing, raw hex Any.value without unpacking, no
-	//     computed txID/raw_data_hex);
+	//     field-number order, ": " spacing, raw hex Any.value without unpacking, wire
+	//     map insertion order, and no computed txID/raw_data_hex);
 	//   - message is raw UTF-8 (result.getMessage().toStringUtf8()), NOT hex-encoded.
-	txJSONStr := marshalJavaJsonFormatString(pbTx.ProtoReflect(), true)
+	txJSONStr := marshalJavaJsonFormatStringWithWire(pbTx.ProtoReflect(), raw, true)
 	resp := map[string]any{
 		"txid":        txID,
 		"transaction": txJSONStr,
@@ -855,75 +860,81 @@ func (e *contractSizeNotEqualToOneError) Error() string {
 	return fmt.Sprintf("contract size should be exactly 1, this is extend feature ,actual :%d", e.count)
 }
 
-func marshalJSONNoEscapeHTML(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	b := buf.Bytes()
-	if len(b) > 0 && b[len(b)-1] == '\n' {
-		b = b[:len(b)-1]
-	}
-	return b, nil
+func isJavaJSONNullLiteral(s string) bool {
+	trimmed := trimJavaASCII([]byte(s))
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
 }
 
-// extractJavaJSONObjectField mirrors org.tron.json.JSONObject.getJSONObject(key):
-// exact-case key lookup, null/absent -> (nil, false, nil), JSON object -> direct map,
-// string -> auto-parsed JSON object (matching Fastjson/org.tron.json form conversion),
-// any other type -> JSONException/INVALID JSON body.
-func extractJavaJSONObjectField(m map[string]any, key string) (map[string]any, bool, error) {
-	raw, exists := m[key]
-	if !exists || raw == nil {
-		return nil, false, nil
+// extractJavaJSONNodeObject mirrors org.tron.json.JSONObject.getJSONObject(key) +
+// JSON.parseObject: exact-case key lookup, missing/null/blank/"null" -> (nil, nil),
+// object -> direct node, string -> full-consumption Java/Jackson parse (accepting
+// unquoted keys, single quotes, comments, trailing commas, and BigDecimal normalization),
+// non-object JSON string -> "can not cast to JSONObject.", malformed string -> "INVALID JSON body",
+// any other type -> "Field '<key>' is not an object".
+func extractJavaJSONNodeObject(obj *javaJSONNode, key string) (*javaJSONNode, error) {
+	if obj == nil || obj.kind != jObject {
+		return nil, nil
 	}
-	switch v := raw.(type) {
-	case map[string]any:
-		return v, true, nil
-	case string:
-		dec := json.NewDecoder(strings.NewReader(v))
-		dec.UseNumber()
-		var sub map[string]any
-		if err := dec.Decode(&sub); err != nil || sub == nil {
-			return nil, true, invalidJSONBodyErr()
+	child, exists := obj.fields[key]
+	if !exists || child == nil || child.kind == jNull {
+		return nil, nil
+	}
+	switch child.kind {
+	case jObject:
+		return child, nil
+	case jString:
+		if isJavaJSONNullLiteral(child.str) {
+			return nil, nil
 		}
-		var trailing any
-		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-			return nil, true, invalidJSONBodyErr()
+		parsed, err := parseJavaJSONValueNode([]byte(child.str))
+		if err != nil {
+			return nil, invalidJSONBodyErr()
 		}
-		return sub, true, nil
+		if parsed == nil || parsed.kind == jNull {
+			return nil, nil
+		}
+		if parsed.kind != jObject {
+			return nil, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
+				"can not cast to JSONObject.", true)
+		}
+		return parsed, nil
 	default:
-		return nil, true, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
+		return nil, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
 			fmt.Sprintf("Field '%s' is not an object", key), true)
 	}
 }
 
-// extractJavaJSONArrayField mirrors org.tron.json.JSONObject.getJSONArray(key):
-// exact-case key lookup, null/absent -> (nil, false, nil), JSON array -> direct slice,
-// string -> auto-parsed JSON array, any other type -> error.
-func extractJavaJSONArrayField(m map[string]any, key string) ([]any, bool, error) {
-	raw, exists := m[key]
-	if !exists || raw == nil {
-		return nil, false, nil
+// extractJavaJSONNodeArray mirrors org.tron.json.JSONObject.getJSONArray(key) +
+// JSON.parseArray.
+func extractJavaJSONNodeArray(obj *javaJSONNode, key string) (*javaJSONNode, error) {
+	if obj == nil || obj.kind != jObject {
+		return nil, nil
 	}
-	switch v := raw.(type) {
-	case []any:
-		return v, true, nil
-	case string:
-		dec := json.NewDecoder(strings.NewReader(v))
-		dec.UseNumber()
-		var sub []any
-		if err := dec.Decode(&sub); err != nil || sub == nil {
-			return nil, true, invalidJSONBodyErr()
+	child, exists := obj.fields[key]
+	if !exists || child == nil || child.kind == jNull {
+		return nil, nil
+	}
+	switch child.kind {
+	case jArray:
+		return child, nil
+	case jString:
+		if isJavaJSONNullLiteral(child.str) {
+			return nil, nil
 		}
-		var trailing any
-		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-			return nil, true, invalidJSONBodyErr()
+		parsed, err := parseJavaJSONValueNode([]byte(child.str))
+		if err != nil {
+			return nil, invalidJSONBodyErr()
 		}
-		return sub, true, nil
+		if parsed == nil || parsed.kind == jNull {
+			return nil, nil
+		}
+		if parsed.kind != jArray {
+			return nil, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
+				"can not cast to JSONArray.", true)
+		}
+		return parsed, nil
 	default:
-		return nil, true, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
+		return nil, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
 			fmt.Sprintf("Field '%s' is not an array", key), true)
 	}
 }
@@ -937,88 +948,82 @@ func (api *API) decodeHTTPTransactionBody(r *http.Request) (*corepb.Transaction,
 	if err != nil {
 		return nil, nil, false, err
 	}
+	// Parse once with Java/Jackson parser preserving field order, non-strict syntax
+	// (unquoted keys, single quotes, comments, trailing commas), and BigDecimal number
+	// normalization (e.g. 1.0 and 1e0 -> 1) matching Util.packTransaction (Util.java:358-425).
 	jsonObj, err := parseJavaJSONObject(bodyJSON)
 	if err != nil {
 		return nil, nil, false, invalidJSONBodyErr()
 	}
 	visible := jsonObj.getJavaVisible()
 
-	// Decode exact-case map preserving arbitrary numbers (json.Number) for Java
-	// Util.packTransaction (Util.java:358-425) + JsonFormat.merge.
-	dec := json.NewDecoder(bytes.NewReader(bodyJSON))
-	dec.UseNumber()
-	var meta map[string]any
-	if err := dec.Decode(&meta); err != nil || meta == nil {
-		return nil, nil, visible, invalidJSONBodyErr()
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return nil, nil, visible, invalidJSONBodyErr()
-	}
-
 	// Preserve optional go-tron PQ signature extension separately before Java JsonFormat.merge.
 	var pqSigs []*corepb.PQAuthSig
-	if rawPQ, hasPQ := meta["pq_auth_sig"]; hasPQ && rawPQ != nil {
-		pqBytes, mErr := marshalJSONNoEscapeHTML(rawPQ)
-		if mErr != nil {
-			return nil, nil, visible, errors.New("invalid pq_auth_sig")
-		}
+	if rawPQ, hasPQ := jsonObj.fields["pq_auth_sig"]; hasPQ && rawPQ != nil && rawPQ.kind != jNull {
+		var pqSB strings.Builder
+		rawPQ.writeCompactJSON(&pqSB)
 		var pqEntries []json.RawMessage
-		if err := json.Unmarshal(pqBytes, &pqEntries); err != nil {
+		if err := json.Unmarshal([]byte(pqSB.String()), &pqEntries); err != nil {
 			return nil, nil, visible, errors.New("invalid pq_auth_sig")
 		}
 		pqSigs, err = parsePQAuthSigsJSON(pqEntries)
 		if err != nil {
 			return nil, nil, visible, err
 		}
-		delete(meta, "pq_auth_sig")
+		jsonObj.deleteField("pq_auth_sig")
 	}
 
-	rawDataMap, hasRawData, err := extractJavaJSONObjectField(meta, "raw_data")
+	rawDataNode, err := extractJavaJSONNodeObject(jsonObj, "raw_data")
 	if err != nil {
 		return nil, nil, visible, err
 	}
-	if !hasRawData || rawDataMap == nil {
+	if rawDataNode == nil {
 		return nil, nil, visible, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
 			"Field 'raw_data' is missing", true)
 	}
-	rawContracts, hasContracts, err := extractJavaJSONArrayField(rawDataMap, "contract")
+	contractsNode, err := extractJavaJSONNodeArray(rawDataNode, "contract")
 	if err != nil {
 		return nil, nil, visible, err
 	}
-	if !hasContracts || rawContracts == nil {
+	if contractsNode == nil {
 		return nil, nil, visible, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
 			"Field 'contract' is missing", true)
 	}
-	if len(rawContracts) > 1 {
-		return nil, nil, visible, &contractSizeNotEqualToOneError{count: len(rawContracts)}
+	if len(contractsNode.elems) > 1 {
+		return nil, nil, visible, &contractSizeNotEqualToOneError{count: len(contractsNode.elems)}
 	}
 
-	rebuiltContracts := make([]any, 0, len(rawContracts))
-	for _, item := range rawContracts {
+	rebuiltContracts := make([]*javaJSONNode, 0, len(contractsNode.elems))
+	for _, item := range contractsNode.elems {
 		// Mirror java-tron Util.packTransaction (Util.java:383-420):
 		// decode each contract's parameter.value as a JSON object via JsonFormat.merge,
 		// replace ONLY parameter.value with hex bytes (never synthesizing type_url),
 		// and skip malformed/unparseable individual contract entries.
-		var cm map[string]any
-		switch v := item.(type) {
-		case map[string]any:
-			cm = v
-		case string:
-			subDec := json.NewDecoder(strings.NewReader(v))
-			subDec.UseNumber()
-			if err := subDec.Decode(&cm); err != nil || cm == nil {
+		if item == nil {
+			continue
+		}
+		var cm *javaJSONNode
+		switch item.kind {
+		case jObject:
+			cm = item
+		case jString:
+			if isJavaJSONNullLiteral(item.str) {
 				continue
 			}
+			parsed, pErr := parseJavaJSONValueNode([]byte(item.str))
+			if pErr != nil || parsed == nil || parsed.kind != jObject {
+				continue
+			}
+			cm = parsed
 		default:
 			continue
 		}
-		paramObj, hasParam, pErr := extractJavaJSONObjectField(cm, "parameter")
-		if pErr != nil || !hasParam || paramObj == nil {
+		paramObj, pErr := extractJavaJSONNodeObject(cm, "parameter")
+		if pErr != nil || paramObj == nil {
 			continue
 		}
-		ctName, _ := cm["type"].(string)
-		if ctName == "" {
+		ctName, hasCT := cm.getJavaString("type")
+		if !hasCT || ctName == "" {
 			continue
 		}
 		ctVal, ok := corepb.Transaction_Contract_ContractType_value[ctName]
@@ -1032,34 +1037,31 @@ func (api *API) decodeHTTPTransactionBody(r *http.Request) (*corepb.Transaction,
 		}
 		// parameter.value MUST be a JSON object (or stringified JSON object) — raw hex
 		// strings like "1801" fail JSONObject.getJSONObject("value") and skip the contract.
-		valObj, hasVal, vErr := extractJavaJSONObjectField(paramObj, "value")
-		if vErr != nil || !hasVal || valObj == nil {
+		valObj, vErr := extractJavaJSONNodeObject(paramObj, "value")
+		if vErr != nil || valObj == nil {
 			continue
 		}
-		valJSON, err := marshalJSONNoEscapeHTML(valObj)
+		var valSB strings.Builder
+		valObj.writeCompactJSON(&valSB)
+		orderedMaps, err := mergeJavaJsonFormatMessageWithOrderedMaps([]byte(valSB.String()), innerMsg, visible)
 		if err != nil {
 			continue
 		}
-		if err := mergeJavaJsonFormatMessage(valJSON, innerMsg, visible); err != nil {
-			continue
-		}
-		paramBytes, err := marshalStructuredContractProto(innerMsg, valObj, visible)
+		paramBytes, err := marshalStructuredContractProtoOrdered(innerMsg, orderedMaps)
 		if err != nil {
 			continue
 		}
-		paramObj["value"] = hex.EncodeToString(paramBytes)
-		cm["parameter"] = paramObj
+		paramObj.setField("value", &javaJSONNode{kind: jString, str: hex.EncodeToString(paramBytes)})
+		cm.setField("parameter", paramObj)
 		rebuiltContracts = append(rebuiltContracts, cm)
 	}
-	rawDataMap["contract"] = rebuiltContracts
-	meta["raw_data"] = rawDataMap
+	rawDataNode.setField("contract", &javaJSONNode{kind: jArray, elems: rebuiltContracts})
+	jsonObj.setField("raw_data", rawDataNode)
 
-	txJSON, err := marshalJSONNoEscapeHTML(meta)
-	if err != nil {
-		return nil, nil, visible, invalidJSONBodyErr()
-	}
+	var txSB strings.Builder
+	jsonObj.writeCompactJSON(&txSB)
 	var pbTx corepb.Transaction
-	if err := mergeJavaJsonFormatMessage(txJSON, &pbTx, visible); err != nil {
+	if err := mergeJavaJsonFormatMessage([]byte(txSB.String()), &pbTx, visible); err != nil {
 		return nil, nil, visible, err
 	}
 	if len(pqSigs) > 0 {
@@ -1180,34 +1182,6 @@ func (api *API) getApprovedList(w http.ResponseWriter, r *http.Request) {
 
 // ── /wallet/createCommonTransaction ──────────────────────────────────────────
 
-func parseJSONInt64Field(m map[string]any, key string) (int64, bool, error) {
-	raw, exists := m[key]
-	if !exists || raw == nil {
-		return 0, false, nil
-	}
-	switch v := raw.(type) {
-	case json.Number:
-		n, err := v.Int64()
-		if err != nil {
-			return 0, true, fmt.Errorf("invalid integer field %q", key)
-		}
-		return n, true, nil
-	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v {
-			return 0, true, fmt.Errorf("invalid integer field %q", key)
-		}
-		return int64(v), true, nil
-	case string:
-		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-		if err != nil {
-			return 0, true, fmt.Errorf("invalid integer field %q", key)
-		}
-		return n, true, nil
-	default:
-		return 0, true, fmt.Errorf("invalid integer field %q", key)
-	}
-}
-
 func (api *API) createCommonTransaction(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
@@ -1228,28 +1202,10 @@ func (api *API) createCommonTransaction(w http.ResponseWriter, r *http.Request) 
 		writeHTTPProcessError(w, invalidJSONBodyErr())
 		return
 	}
-	dec := json.NewDecoder(bytes.NewReader(bodyJSON))
-	dec.UseNumber()
-	var meta map[string]any
-	if err := dec.Decode(&meta); err != nil || meta == nil {
-		writeHTTPProcessError(w, invalidJSONBodyErr())
-		return
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		writeHTTPProcessError(w, invalidJSONBodyErr())
-		return
-	}
-	ctRaw, hasCT := meta["contractType"]
-	if !hasCT || ctRaw == nil {
+	ctName, hasCT := jsonObj.getJavaString("contractType")
+	if !hasCT {
 		writeHTTPProcessError(w, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
 			"Field 'contractType' is missing", true))
-		return
-	}
-	ctName, ok := ctRaw.(string)
-	if !ok {
-		writeHTTPProcessError(w, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
-			"invalid contractType: expect a ContractType name", true))
 		return
 	}
 	ctVal, ok := corepb.Transaction_Contract_ContractType_value[ctName]
@@ -1268,70 +1224,28 @@ func (api *API) createCommonTransaction(w http.ResponseWriter, r *http.Request) 
 	visible := jsonObj.getJavaVisible()
 	// Mirror java-tron CreateCommonTransactionServlet.doPost (lines 43-47):
 	// merge contract fields via Java JsonFormat.merge FIRST (rejecting quoted integers
-	// from form-urlencoded such as "amount":"1" BEFORE building), construct the transaction,
-	// and apply Permission_id AFTER construction via Util.setTransactionPermissionId.
+	// from form-urlencoded such as "amount":"1" BEFORE building), construct the transaction
+	// (without applying request-level fee_limit or extra_data), and apply Permission_id
+	// AFTER construction via Util.setTransactionPermissionId.
 	if err := mergeJavaJsonFormatMessage(bodyJSON, msg, visible); err != nil {
 		writeHTTPProcessError(w, err)
 		return
 	}
 
-	var feeLimit int64
-	if fl, hasFL, err := parseJSONInt64Field(meta, "fee_limit"); err == nil && hasFL && fl >= 0 {
-		feeLimit = fl
-	}
-	tx, err := api.backend.BuildContractTransaction(ct, msg, feeLimit)
+	tx, err := api.backend.BuildContractTransaction(ct, msg, 0)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if rawPerm, hasPerm := meta["Permission_id"]; hasPerm {
-		permID, permErr := parseJavaPermissionIDValue(rawPerm)
-		if permErr != nil {
-			writeHTTPProcessError(w, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
-				"invalid Permission_id: expect a 32-bit integer", true))
-			return
-		}
-		if permID > 0 && tx.RawData != nil && len(tx.RawData.Contract) > 0 {
-			tx.RawData.Contract[0].PermissionId = permID
-		}
+	permID, permErr := parseJavaPermissionIDNode(jsonObj)
+	if permErr != nil {
+		writeHTTPProcessError(w, permErr)
+		return
 	}
-	if extraDataStr, ok := meta["extra_data"].(string); ok && extraDataStr != "" && tx.RawData != nil {
-		if visible {
-			tx.RawData.Data = []byte(extraDataStr)
-		} else {
-			decExtra, err := decodeJavaHexString(extraDataStr)
-			if err != nil {
-				writeHTTPProcessError(w, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
-					"invalid extra_data hex", true))
-				return
-			}
-			tx.RawData.Data = decExtra
-		}
+	if permID > 0 && tx.RawData != nil && len(tx.RawData.Contract) > 0 {
+		tx.RawData.Contract[0].PermissionId = permID
 	}
 	writeVisibleTransactionJSON(w, tx, visible)
-}
-
-// parseJavaPermissionIDValue mirrors java-tron Util.setTransactionPermissionId (Util.java:537-556):
-// accepts a 32-bit signed integer JSON number or decimal string; rejects floats, booleans,
-// null, or out-of-int32-range values.
-func parseJavaPermissionIDValue(raw any) (int32, error) {
-	switch v := raw.(type) {
-	case json.Number:
-		s := v.String()
-		n, err := strconv.ParseInt(s, 10, 32)
-		if err != nil {
-			return 0, err
-		}
-		return int32(n), nil
-	case string:
-		n, err := strconv.ParseInt(v, 10, 32)
-		if err != nil {
-			return 0, err
-		}
-		return int32(n), nil
-	default:
-		return 0, errors.New("invalid Permission_id")
-	}
 }
 
 func writeVisibleTransactionJSON(w http.ResponseWriter, tx *corepb.Transaction, visible bool) {
@@ -1349,195 +1263,76 @@ func writeVisibleTransactionJSON(w http.ResponseWriter, tx *corepb.Transaction, 
 	writeJavaServletJSON(w, data)
 }
 
-// normalizeProtoJSONBytesFields converts hex/Base58 string values of protobuf
-// `bytes` and `repeated bytes` fields into standard JSON base64 strings and
-// converts TRON map-entry arrays (`[{"key": k, "value": v}]`) into JSON objects
-// so protojson can unmarshal TRON HTTP JSON payloads cleanly without precision loss.
-func normalizeProtoJSONBytesFields(src map[string]any, desc protoreflect.MessageDescriptor, visible bool) (map[string]any, error) {
-	out := make(map[string]any, len(src))
-	for k, v := range src {
-		fd := desc.Fields().ByName(protoreflect.Name(k))
-		if fd == nil {
-			fd = desc.Fields().ByJSONName(k)
-		}
-		if fd == nil {
-			out[k] = v
-			continue
-		}
-		switch {
-		case fd.IsMap():
-			valDesc := fd.MapValue()
-			normalizeMapVal := func(val any) (any, error) {
-				if val == nil {
-					return proto3ZeroJSONValue(valDesc), nil
-				}
-				switch valDesc.Kind() {
-				case protoreflect.BytesKind:
-					if s, ok := val.(string); ok {
-						return decodeTronBytesField(valDesc, s, visible)
-					}
-				case protoreflect.MessageKind:
-					if m, ok := val.(map[string]any); ok {
-						return normalizeProtoJSONBytesFields(m, valDesc.Message(), visible)
-					}
-				}
-				return val, nil
-			}
-			switch mv := v.(type) {
-			case []any:
-				obj := make(map[string]any, len(mv))
-				for _, entry := range mv {
-					em, ok := entry.(map[string]any)
-					if !ok {
-						return nil, fmt.Errorf("invalid map entry for %s", k)
-					}
-					rawKey, hasKey := em["key"]
-					if !hasKey {
-						return nil, fmt.Errorf("missing map key for %s", k)
-					}
-					keyStr, err := formatProtoJSONMapKey(rawKey)
-					if err != nil {
-						return nil, fmt.Errorf("invalid map key for %s: %w", k, err)
-					}
-					nv, err := normalizeMapVal(em["value"])
-					if err != nil {
-						return nil, err
-					}
-					obj[keyStr] = nv
-				}
-				out[k] = obj
-			case map[string]any:
-				obj := make(map[string]any, len(mv))
-				for mk, mvVal := range mv {
-					nv, err := normalizeMapVal(mvVal)
-					if err != nil {
-						return nil, err
-					}
-					obj[mk] = nv
-				}
-				out[k] = obj
-			default:
-				out[k] = v
-			}
-		case fd.Kind() == protoreflect.BytesKind && !fd.IsList():
-			if s, ok := v.(string); ok {
-				decoded, err := decodeTronBytesField(fd, s, visible)
-				if err != nil {
-					return nil, err
-				}
-				out[k] = decoded
-			} else {
-				out[k] = v
-			}
-		case fd.Kind() == protoreflect.BytesKind && fd.IsList():
-			if arr, ok := v.([]any); ok {
-				res := make([]any, len(arr))
-				for i, item := range arr {
-					if s, ok := item.(string); ok {
-						decoded, err := decodeTronBytesField(fd, s, visible)
-						if err != nil {
-							return nil, err
-						}
-						res[i] = decoded
-					} else {
-						res[i] = item
-					}
-				}
-				out[k] = res
-			} else {
-				out[k] = v
-			}
-		case fd.Kind() == protoreflect.MessageKind && !fd.IsList():
-			if m, ok := v.(map[string]any); ok {
-				sub, err := normalizeProtoJSONBytesFields(m, fd.Message(), visible)
-				if err != nil {
-					return nil, err
-				}
-				out[k] = sub
-			} else {
-				out[k] = v
-			}
-		case fd.Kind() == protoreflect.MessageKind && fd.IsList():
-			if arr, ok := v.([]any); ok {
-				res := make([]any, len(arr))
-				for i, item := range arr {
-					if m, ok := item.(map[string]any); ok {
-						sub, err := normalizeProtoJSONBytesFields(m, fd.Message(), visible)
-						if err != nil {
-							return nil, err
-						}
-						res[i] = sub
-					} else {
-						res[i] = item
-					}
-				}
-				out[k] = res
-			} else {
-				out[k] = v
-			}
-		default:
-			out[k] = v
-		}
-	}
-	return out, nil
-}
-
-func formatProtoJSONMapKey(rawKey any) (string, error) {
-	switch kv := rawKey.(type) {
-	case string:
-		return kv, nil
-	case json.Number:
-		return kv.String(), nil
-	case bool:
-		return strconv.FormatBool(kv), nil
-	case float64:
-		return strconv.FormatInt(int64(kv), 10), nil
-	default:
-		return "", fmt.Errorf("unsupported map key type %T", rawKey)
-	}
-}
-
-func proto3ZeroJSONValue(fd protoreflect.FieldDescriptor) any {
+func appendJavaProtoWireField(buf []byte, num protowire.Number, fd protoreflect.FieldDescriptor, v protoreflect.Value) ([]byte, error) {
 	switch fd.Kind() {
 	case protoreflect.BoolKind:
-		return false
-	case protoreflect.StringKind, protoreflect.BytesKind:
-		return ""
+		var b uint64
+		if v.Bool() {
+			b = 1
+		}
+		buf = protowire.AppendTag(buf, num, protowire.VarintType)
+		return protowire.AppendVarint(buf, b), nil
+	case protoreflect.Int32Kind, protoreflect.Int64Kind:
+		buf = protowire.AppendTag(buf, num, protowire.VarintType)
+		return protowire.AppendVarint(buf, uint64(v.Int())), nil
+	case protoreflect.Sint32Kind, protoreflect.Sint64Kind:
+		buf = protowire.AppendTag(buf, num, protowire.VarintType)
+		return protowire.AppendVarint(buf, protowire.EncodeZigZag(v.Int())), nil
+	case protoreflect.Uint32Kind, protoreflect.Uint64Kind:
+		buf = protowire.AppendTag(buf, num, protowire.VarintType)
+		return protowire.AppendVarint(buf, v.Uint()), nil
+	case protoreflect.Fixed32Kind:
+		buf = protowire.AppendTag(buf, num, protowire.Fixed32Type)
+		return protowire.AppendFixed32(buf, uint32(v.Uint())), nil
+	case protoreflect.Sfixed32Kind:
+		buf = protowire.AppendTag(buf, num, protowire.Fixed32Type)
+		return protowire.AppendFixed32(buf, uint32(v.Int())), nil
+	case protoreflect.Fixed64Kind:
+		buf = protowire.AppendTag(buf, num, protowire.Fixed64Type)
+		return protowire.AppendFixed64(buf, v.Uint()), nil
+	case protoreflect.Sfixed64Kind:
+		buf = protowire.AppendTag(buf, num, protowire.Fixed64Type)
+		return protowire.AppendFixed64(buf, uint64(v.Int())), nil
+	case protoreflect.FloatKind:
+		buf = protowire.AppendTag(buf, num, protowire.Fixed32Type)
+		return protowire.AppendFixed32(buf, math.Float32bits(float32(v.Float()))), nil
+	case protoreflect.DoubleKind:
+		buf = protowire.AppendTag(buf, num, protowire.Fixed64Type)
+		return protowire.AppendFixed64(buf, math.Float64bits(v.Float())), nil
+	case protoreflect.EnumKind:
+		buf = protowire.AppendTag(buf, num, protowire.VarintType)
+		return protowire.AppendVarint(buf, uint64(v.Enum())), nil
+	case protoreflect.StringKind:
+		buf = protowire.AppendTag(buf, num, protowire.BytesType)
+		return protowire.AppendString(buf, v.String()), nil
+	case protoreflect.BytesKind:
+		buf = protowire.AppendTag(buf, num, protowire.BytesType)
+		return protowire.AppendBytes(buf, v.Bytes()), nil
 	case protoreflect.MessageKind, protoreflect.GroupKind:
-		return map[string]any{}
+		mb, err := (proto.MarshalOptions{Deterministic: true}).Marshal(v.Message().Interface())
+		if err != nil {
+			return nil, err
+		}
+		buf = protowire.AppendTag(buf, num, protowire.BytesType)
+		return protowire.AppendBytes(buf, mb), nil
 	default:
-		return 0
+		return nil, fmt.Errorf("unsupported protobuf map field kind %v", fd.Kind())
 	}
 }
 
-// marshalStructuredContractProto deterministically serializes a contract
-// message reconstructed from structured TRON HTTP JSON. For protobuf map fields
-// supplied as TRON's ordered [{"key": k, "value": v}] array (such as
-// ProposalCreateContract.parameters), it preserves exact Java LinkedHashMap
-// insertion order in the wire bytes so the resulting Any.Value and SHA-256 txID
-// remain stable and identical to java-tron.
-func marshalStructuredContractProto(msg proto.Message, rawVal map[string]any, visible bool) ([]byte, error) {
-	refl := msg.ProtoReflect()
-	desc := refl.Descriptor()
-	fields := desc.Fields()
-
-	orderedMaps := make(map[protoreflect.FieldNumber][]any)
-	for k, v := range rawVal {
-		arr, ok := v.([]any)
-		if !ok || len(arr) <= 1 {
-			continue
-		}
-		fd := fields.ByName(protoreflect.Name(k))
-		if fd == nil {
-			fd = fields.ByJSONName(k)
-		}
-		if fd != nil && fd.IsMap() {
-			orderedMaps[fd.Number()] = arr
-		}
-	}
+// marshalStructuredContractProtoOrdered deterministically serializes a contract
+// message merged via mergeJavaJsonFormatMessageWithOrderedMaps. For protobuf map
+// fields (such as ProposalCreateContract.parameters), it encodes every entry in
+// exact Java LinkedHashMap insertion order with both field 1 (key) and field 2
+// (value) always written (matching protobuf-java MapEntryLite.writeTo even when
+// key or value defaulted to 0).
+func marshalStructuredContractProtoOrdered(msg proto.Message, orderedMaps map[protoreflect.FullName][]orderedProtoMapEntry) ([]byte, error) {
 	if len(orderedMaps) == 0 {
 		return (proto.MarshalOptions{Deterministic: true}).Marshal(msg)
 	}
+	refl := msg.ProtoReflect()
+	desc := refl.Descriptor()
+	fields := desc.Fields()
 
 	sortedFields := make([]protoreflect.FieldDescriptor, fields.Len())
 	for i := 0; i < fields.Len(); i++ {
@@ -1550,58 +1345,28 @@ func marshalStructuredContractProto(msg proto.Message, rawVal map[string]any, vi
 	detMarshal := proto.MarshalOptions{Deterministic: true}
 	var out []byte
 	for _, fd := range sortedFields {
+		if entries, ok := orderedMaps[fd.FullName()]; ok && fd.IsMap() && len(entries) > 0 {
+			keyFD := fd.MapKey()
+			valFD := fd.MapValue()
+			for _, entry := range entries {
+				var eb []byte
+				var err error
+				eb, err = appendJavaProtoWireField(eb, 1, keyFD, entry.key.Value())
+				if err != nil {
+					return nil, err
+				}
+				eb, err = appendJavaProtoWireField(eb, 2, valFD, entry.val)
+				if err != nil {
+					return nil, err
+				}
+				out = protowire.AppendTag(out, fd.Number(), protowire.BytesType)
+				out = protowire.AppendBytes(out, eb)
+			}
+			continue
+		}
 		if !refl.Has(fd) {
 			continue
 		}
-		if rawArr, isOrdered := orderedMaps[fd.Number()]; isOrdered {
-			// Deduplicate keys preserving first-seen insertion order with last
-			// value, matching Java LinkedHashMap.put semantics.
-			type orderedEntry struct {
-				key string
-				raw map[string]any
-			}
-			var dedup []orderedEntry
-			idxByKey := make(map[string]int, len(rawArr))
-			for _, item := range rawArr {
-				em, ok := item.(map[string]any)
-				if !ok {
-					continue
-				}
-				keyStr, err := formatProtoJSONMapKey(em["key"])
-				if err != nil {
-					return nil, err
-				}
-				if pos, exists := idxByKey[keyStr]; exists {
-					dedup[pos].raw = em
-				} else {
-					idxByKey[keyStr] = len(dedup)
-					dedup = append(dedup, orderedEntry{key: keyStr, raw: em})
-				}
-			}
-			fieldName := string(fd.Name())
-			for _, entry := range dedup {
-				singleRaw := map[string]any{fieldName: []any{entry.raw}}
-				normSingle, err := normalizeProtoJSONBytesFields(singleRaw, desc, visible)
-				if err != nil {
-					return nil, err
-				}
-				vb, err := json.Marshal(normSingle)
-				if err != nil {
-					return nil, err
-				}
-				entryMsg := refl.New().Interface()
-				if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(vb, entryMsg); err != nil {
-					return nil, fmt.Errorf("invalid contract parameter map entry: %w", err)
-				}
-				eb, err := detMarshal.Marshal(entryMsg)
-				if err != nil {
-					return nil, err
-				}
-				out = append(out, eb...)
-			}
-			continue
-		}
-		// Marshal non-ordered field deterministically in field-number order.
 		fieldMsg := refl.New()
 		fieldMsg.Set(fd, refl.Get(fd))
 		fb, err := detMarshal.Marshal(fieldMsg.Interface())
@@ -1611,29 +1376,6 @@ func marshalStructuredContractProto(msg proto.Message, rawVal map[string]any, vi
 		out = append(out, fb...)
 	}
 	return out, nil
-}
-
-func decodeTronBytesField(fd protoreflect.FieldDescriptor, val string, visible bool) ([]byte, error) {
-	if val == "" {
-		return []byte{}, nil
-	}
-	fieldName := string(fd.Name())
-	lower := strings.ToLower(fieldName)
-	if strings.Contains(lower, "address") || fieldName == "approved_list" {
-		addr, err := parseAddress(val, visible)
-		if err != nil {
-			return nil, fmt.Errorf("invalid %s: %w", fieldName, err)
-		}
-		return append([]byte(nil), addr[:]...), nil
-	}
-	if visible && isVisibleNameStringField(fd.FullName()) {
-		return []byte(val), nil
-	}
-	dec, err := hex.DecodeString(strings.TrimPrefix(strings.TrimPrefix(val, "0x"), "0X"))
-	if err != nil {
-		return nil, fmt.Errorf("invalid hex for %s: %w", fieldName, err)
-	}
-	return dec, nil
 }
 
 // NewContractMessage instantiates the empty protobuf message corresponding to ct.
@@ -1697,6 +1439,8 @@ func NewContractMessage(ct corepb.Transaction_Contract_ContractType) (proto.Mess
 		return &contractpb.ClearABIContract{}, nil
 	case corepb.Transaction_Contract_UpdateBrokerageContract:
 		return &contractpb.UpdateBrokerageContract{}, nil
+	case corepb.Transaction_Contract_ShieldedTransferContract:
+		return &contractpb.ShieldedTransferContract{}, nil
 	case corepb.Transaction_Contract_MarketSellAssetContract:
 		return &contractpb.MarketSellAssetContract{}, nil
 	case corepb.Transaction_Contract_MarketCancelOrderContract:

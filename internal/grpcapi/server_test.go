@@ -1178,40 +1178,96 @@ func TestGetBlockDetailFalseOmitsTransactionBody(t *testing.T) {
 		t.Fatalf("illegal block hash prefixes triggered %d backend hash lookups, want 0", backend.hashCalls-prevHashCalls)
 	}
 
-	// P2-R19-06 & §7.3: Distinguish ordinary absence (OK empty BlockExtention{}), pruned history
-	// (FailedPrecondition), and injected unexpected backend/index-inconsistency errors (Internal)
-	// on BOTH numeric and legal-hash GetBlock lookups.
-	backend.blockErr = errors.New("block 2 not found")
+	// P2-R20-08: Typed NotFound() bool is authoritative — only NotFound()==true maps to empty OK,
+	// while pruned errors map to FailedPrecondition and untyped text like "block index segment not found"
+	// or explicit NotFound()==false MUST surface as codes.Internal!
+	backend.blockErr = &stubGRPCNotFoundErr{msg: "block 2 not found", notFound: true}
 	respMissNum, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "2", Detail: true})
 	if err != nil || respMissNum.GetBlockHeader() != nil || len(respMissNum.GetBlockid()) != 0 {
-		t.Fatalf("P2-R19-06 ordinary missing block num = (%+v, %v), want empty OK", respMissNum, err)
+		t.Fatalf("P2-R20-08 typed NotFound block num = (%+v, %v), want empty OK", respMissNum, err)
 	}
 	backend.blockErr = &stubPrunedErr{msg: "block 2 pruned"}
 	if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "2", Detail: true}); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("P2-R19-06 pruned block num = %v, want FailedPrecondition", err)
+		t.Fatalf("P2-R20-08 pruned block num = %v, want FailedPrecondition", err)
 	}
-	backend.blockErr = errors.New("rawdb: block 2 decode: corrupt")
-	if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "2", Detail: true}); status.Code(err) != codes.Internal {
-		t.Fatalf("P2-R19-06 unexpected backend error num = %v, want Internal", err)
+	for _, internalErr := range []error{
+		errors.New("rawdb: block 2 decode: corrupt"),
+		errors.New("block index segment not found"),
+		errors.New("block 2 not found"),
+		&stubGRPCNotFoundErr{msg: "block 2 not found", notFound: false},
+	} {
+		backend.blockErr = internalErr
+		if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "2", Detail: true}); status.Code(err) != codes.Internal {
+			t.Fatalf("P2-R20-08 GetBlock num(%v) = %v, want Internal", internalErr, err)
+		}
+		if _, err := client.GetBlockByNum(context.Background(), &apipb.NumberMessage{Num: 2}); status.Code(err) != codes.Internal {
+			t.Fatalf("P2-R20-08 GetBlockByNum(%v) = %v, want Internal", internalErr, err)
+		}
 	}
 	backend.blockErr = nil
 
 	legalHash := "0000000000000002" + strings.Repeat("b", 48)
-	backend.hashErr = errors.New("block not found")
+	backend.hashErr = &stubGRPCNotFoundErr{msg: "block not found", notFound: true}
 	respMissHash, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: legalHash, Detail: true})
 	if err != nil || respMissHash.GetBlockHeader() != nil || len(respMissHash.GetBlockid()) != 0 {
-		t.Fatalf("P2-R19-06 ordinary missing block hash = (%+v, %v), want empty OK", respMissHash, err)
+		t.Fatalf("P2-R20-08 typed NotFound block hash = (%+v, %v), want empty OK", respMissHash, err)
 	}
 	backend.hashErr = &stubPrunedErr{msg: "block 2 pruned"}
 	if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: legalHash, Detail: true}); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("P2-R19-06 pruned block hash = %v, want FailedPrecondition", err)
+		t.Fatalf("P2-R20-08 pruned block hash = %v, want FailedPrecondition", err)
 	}
-	backend.hashErr = errors.New("block body missing for indexed block 2 hash " + legalHash)
-	if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: legalHash, Detail: true}); status.Code(err) != codes.Internal {
-		t.Fatalf("P2-R19-06 unexpected backend error hash = %v, want Internal", err)
+	for _, internalErr := range []error{
+		errors.New("block body missing for indexed block 2 hash " + legalHash),
+		errors.New("block index segment not found"),
+		errors.New("block not found"),
+		&stubGRPCNotFoundErr{msg: "block not found", notFound: false},
+	} {
+		backend.hashErr = internalErr
+		if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: legalHash, Detail: true}); status.Code(err) != codes.Internal {
+			t.Fatalf("P2-R20-08 GetBlock hash(%v) = %v, want Internal", internalErr, err)
+		}
+		hashBytes, _ := hex.DecodeString(legalHash)
+		if _, err := client.GetBlockById(context.Background(), &apipb.BytesMessage{Value: hashBytes}); status.Code(err) != codes.Internal {
+			t.Fatalf("P2-R20-08 GetBlockById(%v) = %v, want Internal", internalErr, err)
+		}
 	}
 	backend.hashErr = nil
+
+	// P2-R20-01: BlockExtention normalizes non-canonical unknown-field transactions & emits Java-canonical Txid.
+	nonCanonTxBytes, _ := hex.DecodeString("0a087002f80101f00102")
+	var nonCanonPB corepb.Transaction
+	if err := proto.Unmarshal(nonCanonTxBytes, &nonCanonPB); err != nil {
+		t.Fatalf("unmarshal non-canon tx: %v", err)
+	}
+	ncBlk := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 11}},
+		Transactions: []*corepb.Transaction{&nonCanonPB},
+	})
+	backend.block = ncBlk
+	if backend.blocksByNum != nil {
+		backend.blocksByNum[11] = ncBlk
+	}
+	respNC, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "11", Detail: true})
+	if err != nil || len(respNC.GetTransactions()) != 1 {
+		t.Fatalf("P2-R20-01 GetBlock non-canon tx = (%+v, %v)", respNC, err)
+	}
+	const wantNCTxID = "957d1274e792606da4d0b4fae3cae18fadff6dc379e24532d9618c722d608103"
+	if gotID := hex.EncodeToString(respNC.GetTransactions()[0].GetTxid()); gotID != wantNCTxID {
+		t.Fatalf("P2-R20-01 gRPC BlockExtention Txid = %s, want %s", gotID, wantNCTxID)
+	}
+	gotNCRaw, _ := proto.Marshal(respNC.GetTransactions()[0].GetTransaction().GetRawData())
+	if hex.EncodeToString(gotNCRaw) != "7002f00102f80101" {
+		t.Fatalf("P2-R20-01 gRPC BlockExtention Transaction.RawData = %x, want 7002f00102f80101", gotNCRaw)
+	}
 }
+
+type stubGRPCNotFoundErr struct {
+	msg      string
+	notFound bool
+}
+
+func (e *stubGRPCNotFoundErr) Error() string  { return e.msg }
+func (e *stubGRPCNotFoundErr) NotFound() bool { return e.notFound }
 
 func TestGetBlockById_NotFound(t *testing.T) {
 	client := newTestClient(t, &testBackend{})

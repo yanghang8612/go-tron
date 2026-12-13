@@ -57,6 +57,10 @@ func (api *API) handleGetTransactionCountByBlockNum(w http.ResponseWriter, r *ht
 				writeJSONError(w, http.StatusGone, err)
 				return
 			}
+			if !blockLookupNotFound(err) {
+				writeJSONError(w, http.StatusInternalServerError, err)
+				return
+			}
 		} else if block != nil {
 			writeInt64JSON(w, "count", int64(len(block.Transactions())))
 			return

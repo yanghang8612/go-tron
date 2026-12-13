@@ -17,8 +17,9 @@ import (
 
 // Test hooks for deterministic mid-extraction cancellation testing (nil in production).
 var (
-	testAfterFallbackDecode func()
-	testOnFallbackTxHash    func(index int)
+	testAfterFallbackDecode  func()
+	testOnFallbackTxHash     func(index int)
+	testAfterFinalHeaderHash func()
 )
 
 func javaUnknownWireOrder(wt protowire.Type) int {
@@ -47,57 +48,147 @@ type unknownFieldEntry struct {
 	raw       []byte
 }
 
+const maxUnknownGroupDepth = 100
+
 func canonicalizeUnknownBytes(raw []byte) ([]byte, bool) {
 	if len(raw) == 0 {
 		return raw, false
+	}
+	out, _, changed, ok := canonicalizeUnknownSegment(raw, 0, 0)
+	if !ok || !changed {
+		return raw, false
+	}
+	return out, true
+}
+
+// canonicalizeUnknownSegment parses a sequence of unknown protobuf fields in a single
+// O(N) pass, minimally re-encoding nonminimal tags/varints/lengths and recursively
+// canonicalizing nested groups, then sorting fields into protobuf-java UnknownFieldSet
+// order: ascending field number, wire-type group (varint, fixed32, fixed64, bytes, group),
+// and original relative order within each (field number, wire type) bucket.
+// When endGroupNum > 0, it stops upon encountering the matching EndGroup tag and returns
+// the consumed byte length (including the EndGroup tag) and whether rewriting occurred.
+func canonicalizeUnknownSegment(raw []byte, endGroupNum protowire.Number, depth int) ([]byte, int, bool, bool) {
+	if depth > maxUnknownGroupDepth {
+		return nil, 0, false, false
 	}
 	var entries []unknownFieldEntry
 	rest := raw
 	needsRewrite := false
 	var prevNum protowire.Number
 	prevWireOrder := -1
+	endGroupFound := endGroupNum == 0
+	endGroupTagLen := 0
+
 	for len(rest) > 0 {
 		num, wt, tagLen := protowire.ConsumeTag(rest)
 		if tagLen < 0 {
-			return raw, false
+			return nil, 0, false, false
 		}
-		fieldLen := protowire.ConsumeFieldValue(num, wt, rest[tagLen:])
-		if fieldLen < 0 {
-			return raw, false
-		}
-		chunk := rest[:tagLen+fieldLen]
-		rest = rest[tagLen+fieldLen:]
-		if wt == protowire.StartGroupType {
-			// Recursively canonicalize fields inside an unknown group.
-			inner := chunk[tagLen:]
-			endPos := len(inner)
-			scan := inner
-			for len(scan) > 0 {
-				gNum, gWT, gTagLen := protowire.ConsumeTag(scan)
-				if gTagLen < 0 {
-					break
-				}
-				if gNum == num && gWT == protowire.EndGroupType {
-					endPos = len(inner) - len(scan)
-					break
-				}
-				gFieldLen := protowire.ConsumeFieldValue(gNum, gWT, scan[gTagLen:])
-				if gFieldLen < 0 {
-					break
-				}
-				scan = scan[gTagLen+gFieldLen:]
+		minTagLen := protowire.SizeTag(num)
+		tagNonMinimal := tagLen != minTagLen
+		valBytes := rest[tagLen:]
+
+		if wt == protowire.EndGroupType {
+			if endGroupNum == 0 || num != endGroupNum {
+				return nil, 0, false, false
 			}
-			if endPos < len(inner) {
-				if canonInner, innerChanged := canonicalizeUnknownBytes(inner[:endPos]); innerChanged {
-					rebuilt := make([]byte, 0, tagLen+len(canonInner)+len(inner)-endPos)
-					rebuilt = append(rebuilt, chunk[:tagLen]...)
-					rebuilt = append(rebuilt, canonInner...)
-					rebuilt = append(rebuilt, inner[endPos:]...)
-					chunk = rebuilt
-					needsRewrite = true
-				}
+			endGroupFound = true
+			endGroupTagLen = tagLen
+			if tagNonMinimal {
+				needsRewrite = true
 			}
+			rest = valBytes
+			break
 		}
+
+		var chunk []byte
+		var consumed int
+		switch wt {
+		case protowire.VarintType:
+			v, n := protowire.ConsumeVarint(valBytes)
+			if n < 0 {
+				return nil, 0, false, false
+			}
+			consumed = tagLen + n
+			if tagNonMinimal || n != protowire.SizeVarint(v) {
+				rebuilt := make([]byte, 0, minTagLen+protowire.SizeVarint(v))
+				rebuilt = protowire.AppendTag(rebuilt, num, wt)
+				rebuilt = protowire.AppendVarint(rebuilt, v)
+				chunk = rebuilt
+				needsRewrite = true
+			} else {
+				chunk = rest[:consumed]
+			}
+		case protowire.Fixed32Type:
+			_, n := protowire.ConsumeFixed32(valBytes)
+			if n < 0 {
+				return nil, 0, false, false
+			}
+			consumed = tagLen + n
+			if tagNonMinimal {
+				rebuilt := make([]byte, 0, minTagLen+n)
+				rebuilt = protowire.AppendTag(rebuilt, num, wt)
+				rebuilt = append(rebuilt, valBytes[:n]...)
+				chunk = rebuilt
+				needsRewrite = true
+			} else {
+				chunk = rest[:consumed]
+			}
+		case protowire.Fixed64Type:
+			_, n := protowire.ConsumeFixed64(valBytes)
+			if n < 0 {
+				return nil, 0, false, false
+			}
+			consumed = tagLen + n
+			if tagNonMinimal {
+				rebuilt := make([]byte, 0, minTagLen+n)
+				rebuilt = protowire.AppendTag(rebuilt, num, wt)
+				rebuilt = append(rebuilt, valBytes[:n]...)
+				chunk = rebuilt
+				needsRewrite = true
+			} else {
+				chunk = rest[:consumed]
+			}
+		case protowire.BytesType:
+			payload, n := protowire.ConsumeBytes(valBytes)
+			if n < 0 {
+				return nil, 0, false, false
+			}
+			consumed = tagLen + n
+			minBytesLen := protowire.SizeBytes(len(payload))
+			if tagNonMinimal || n != minBytesLen {
+				// Minimally re-encode field tag and length prefix while preserving
+				// opaque payload bytes verbatim (matches protobuf-java UnknownFieldSet).
+				rebuilt := make([]byte, 0, minTagLen+minBytesLen)
+				rebuilt = protowire.AppendTag(rebuilt, num, wt)
+				rebuilt = protowire.AppendBytes(rebuilt, payload)
+				chunk = rebuilt
+				needsRewrite = true
+			} else {
+				chunk = rest[:consumed]
+			}
+		case protowire.StartGroupType:
+			canonInner, innerConsumed, innerChanged, ok := canonicalizeUnknownSegment(valBytes, num, depth+1)
+			if !ok {
+				return nil, 0, false, false
+			}
+			consumed = tagLen + innerConsumed
+			if tagNonMinimal || innerChanged {
+				rebuilt := make([]byte, 0, minTagLen+len(canonInner)+minTagLen)
+				rebuilt = protowire.AppendTag(rebuilt, num, protowire.StartGroupType)
+				rebuilt = append(rebuilt, canonInner...)
+				rebuilt = protowire.AppendTag(rebuilt, num, protowire.EndGroupType)
+				chunk = rebuilt
+				needsRewrite = true
+			} else {
+				chunk = rest[:consumed]
+			}
+		default:
+			return nil, 0, false, false
+		}
+
+		rest = rest[consumed:]
 		wo := javaUnknownWireOrder(wt)
 		if len(entries) > 0 && (num < prevNum || (num == prevNum && wo < prevWireOrder)) {
 			needsRewrite = true
@@ -111,8 +202,14 @@ func canonicalizeUnknownBytes(raw []byte) ([]byte, bool) {
 			raw:       chunk,
 		})
 	}
+
+	if !endGroupFound {
+		return nil, 0, false, false
+	}
+	totalConsumed := len(raw) - len(rest)
+	innerRaw := raw[:totalConsumed-endGroupTagLen]
 	if !needsRewrite {
-		return raw, false
+		return innerRaw, totalConsumed, false, true
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].num != entries[j].num {
@@ -123,11 +220,15 @@ func canonicalizeUnknownBytes(raw []byte) ([]byte, bool) {
 		}
 		return entries[i].seq < entries[j].seq
 	})
-	out := make([]byte, 0, len(raw))
+	totalOut := 0
+	for _, e := range entries {
+		totalOut += len(e.raw)
+	}
+	out := make([]byte, 0, totalOut)
 	for _, e := range entries {
 		out = append(out, e.raw...)
 	}
-	return out, true
+	return out, totalConsumed, true, true
 }
 
 func protoHasUnknownFields(m protoreflect.Message) bool {
@@ -174,13 +275,15 @@ func protoHasUnknownFields(m protoreflect.Message) bool {
 	return found
 }
 
-func canonicalizeProtoUnknownFields(m protoreflect.Message) {
+func canonicalizeProtoUnknownFields(m protoreflect.Message) bool {
 	if !m.IsValid() {
-		return
+		return false
 	}
+	changed := false
 	if unk := m.GetUnknown(); len(unk) > 0 {
-		if canon, changed := canonicalizeUnknownBytes(unk); changed {
+		if canon, c := canonicalizeUnknownBytes(unk); c {
 			m.SetUnknown(canon)
+			changed = true
 		}
 	}
 	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
@@ -189,21 +292,73 @@ func canonicalizeProtoUnknownFields(m protoreflect.Message) {
 			if fd.Kind() == protoreflect.MessageKind || fd.Kind() == protoreflect.GroupKind {
 				list := v.List()
 				for i := 0; i < list.Len(); i++ {
-					canonicalizeProtoUnknownFields(list.Get(i).Message())
+					if canonicalizeProtoUnknownFields(list.Get(i).Message()) {
+						changed = true
+					}
 				}
 			}
 		case fd.IsMap():
 			if fd.MapValue().Kind() == protoreflect.MessageKind || fd.MapValue().Kind() == protoreflect.GroupKind {
 				v.Map().Range(func(_ protoreflect.MapKey, mv protoreflect.Value) bool {
-					canonicalizeProtoUnknownFields(mv.Message())
+					if canonicalizeProtoUnknownFields(mv.Message()) {
+						changed = true
+					}
 					return true
 				})
 			}
 		case fd.Kind() == protoreflect.MessageKind || fd.Kind() == protoreflect.GroupKind:
-			canonicalizeProtoUnknownFields(v.Message())
+			if canonicalizeProtoUnknownFields(v.Message()) {
+				changed = true
+			}
 		}
 		return true
 	})
+	return changed
+}
+
+// NormalizeJavaTransactionProto canonicalizes unknown protobuf fields inside pbTx
+// (including RawData and nested submessages) in place so Go proto marshaling and
+// Transaction.Hash() match protobuf-java UnknownFieldSet wire encoding.
+func NormalizeJavaTransactionProto(pbTx *corepb.Transaction) bool {
+	if pbTx == nil || !protoHasUnknownFields(pbTx.ProtoReflect()) {
+		return false
+	}
+	return canonicalizeProtoUnknownFields(pbTx.ProtoReflect())
+}
+
+// NormalizeJavaTransaction returns a transaction whose protobuf representation
+// matches protobuf-java's canonical UnknownFieldSet encoding. For standard
+// transactions without non-canonical unknown fields it returns tx unchanged with
+// zero allocations.
+func NormalizeJavaTransaction(tx *Transaction) *Transaction {
+	if tx == nil || tx.Proto() == nil || !protoHasUnknownFields(tx.Proto().ProtoReflect()) {
+		return tx
+	}
+	cloned := proto.Clone(tx.Proto()).(*corepb.Transaction)
+	if !canonicalizeProtoUnknownFields(cloned.ProtoReflect()) {
+		return tx
+	}
+	return NewTransactionFromPB(cloned)
+}
+
+// ProtoHasUnknownFields reports whether m or any nested submessage carries
+// unknown protobuf wire fields.
+func ProtoHasUnknownFields(m protoreflect.Message) bool {
+	return protoHasUnknownFields(m)
+}
+
+// CanonicalJavaBlockHeaderRawBytes serializes BlockHeaderRaw matching protobuf-java's
+// deterministic serialization (including UnknownFieldSet canonicalization).
+func CanonicalJavaBlockHeaderRawBytes(raw *corepb.BlockHeaderRaw) ([]byte, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	target := raw
+	if protoHasUnknownFields(raw.ProtoReflect()) {
+		target = proto.Clone(raw).(*corepb.BlockHeaderRaw)
+		canonicalizeProtoUnknownFields(target.ProtoReflect())
+	}
+	return (proto.MarshalOptions{Deterministic: true}).Marshal(target)
 }
 
 // CanonicalJavaTransactionRawBytes serializes TransactionRaw matching protobuf-java's
@@ -389,7 +544,14 @@ func ExtractBlockWireHeaderWithTimestamp(ctx context.Context, data []byte) (uint
 	if err := ctx.Err(); err != nil {
 		return 0, 0, common.Hash{}, err
 	}
-	return block.Number(), block.Timestamp(), CanonicalJavaBlockHash(block), nil
+	blockHash := CanonicalJavaBlockHash(block)
+	if testAfterFinalHeaderHash != nil {
+		testAfterFinalHeaderHash()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, common.Hash{}, err
+	}
+	return block.Number(), block.Timestamp(), blockHash, nil
 }
 
 // ExtractBlockWireIdentity returns a block's number, canonical BlockID hash, and
@@ -485,7 +647,14 @@ func ExtractBlockWireIdentityWithTimestamp(ctx context.Context, data []byte, dst
 	if err := ctx.Err(); err != nil {
 		return 0, 0, common.Hash{}, nil, err
 	}
-	return block.Number(), block.Timestamp(), CanonicalJavaBlockHash(block), dst, nil
+	blockHash := CanonicalJavaBlockHash(block)
+	if testAfterFinalHeaderHash != nil {
+		testAfterFinalHeaderHash()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, common.Hash{}, nil, err
+	}
+	return block.Number(), block.Timestamp(), blockHash, dst, nil
 }
 
 // IterateBlockWireIdentity resolves the block's number and hash, then yields
@@ -536,6 +705,9 @@ func IterateBlockWireIdentity(ctx context.Context, data []byte, yield func(int, 
 			}
 			rest = rest[m:]
 		}
+		if err := ctx.Err(); err != nil {
+			return 0, common.Hash{}, err
+		}
 		return number, blockHash, nil
 	}
 
@@ -550,6 +722,12 @@ func IterateBlockWireIdentity(ctx context.Context, data []byte, yield func(int, 
 		return 0, common.Hash{}, err
 	}
 	number, blockHash := block.Number(), CanonicalJavaBlockHash(block)
+	if testAfterFinalHeaderHash != nil {
+		testAfterFinalHeaderHash()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, common.Hash{}, err
+	}
 	for i, tx := range block.Transactions() {
 		if err := ctx.Err(); err != nil {
 			return 0, common.Hash{}, err
@@ -561,6 +739,9 @@ func IterateBlockWireIdentity(ctx context.Context, data []byte, yield func(int, 
 		if err := yield(i, txHash); err != nil {
 			return 0, common.Hash{}, err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, common.Hash{}, err
 	}
 	return number, blockHash, nil
 }

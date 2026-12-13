@@ -710,3 +710,55 @@ func TestDecodeHTTPPostParams_TruncatedUTF8Replacement(t *testing.T) {
 		}
 	}
 }
+
+func TestRound21_ISO2022JPAndJsonFormatUnescape(t *testing.T) {
+	// Direct verification of OpenJDK ISO2022_JP$Decoder currentState/previousState transitions (P2-R20-07).
+	for _, v := range []struct {
+		inHex   string
+		wantHex string
+	}{
+		{"0e211b2842410f", "efbda141"},
+		{"0e211b2842410f42", "efbda14142"},
+		{"0e211b244221410f41", "efbda1e3809c41"},
+		{"1b284a0e211b28425c7e0f5c", "efbda15c7ec2a5"},
+		{"1b2849210f21", "efbda121"},
+		{"0e210e220f41", "efbda1efbda2efbe81"},
+		{"0e211b2858410f42", "efbda1efbfbdefbe8142"},
+		{"0e211b0f41", "efbda1efbfbdefbe81"},
+		{"1b284a0e210f5c0f5c", "efbda1c2a5c2a5"},
+		{"1b24420e211b2842410f2141", "efbda141e3809c"},
+	} {
+		inBytes, _ := hex.DecodeString(v.inHex)
+		if got := hex.EncodeToString(decodeJavaISO2022JP(inBytes)); got != v.wantHex {
+			t.Fatalf("decodeJavaISO2022JP(%s) = %s, want %s", v.inHex, got, v.wantHex)
+		}
+	}
+
+	// Direct verification of JsonFormat.unescapeText (Gemini catch on P3-R20-02):
+	//   - lone surrogates become '?' on BYTES visible name fields ("hello\uD800world" -> "hello?world");
+	//   - reversed surrogates become "??";
+	//   - valid surrogate pair decodes to U+10000;
+	//   - unknown escape '\a' fails with "Invalid escape sequence: '\a'".
+	var tx1 corepb.Transaction
+	if err := mergeJavaJsonFormatMessage([]byte(`{"raw_data":{"auths":[{"account":{"name":"hello\uD800world"},"permission_name":"a\uDC00\uD800b"}]}}`), &tx1, true); err != nil {
+		t.Fatalf("lone surrogate on BYTES visible name fields failed: %v", err)
+	}
+	if got := string(tx1.GetRawData().GetAuths()[0].GetAccount().GetName()); got != "hello?world" {
+		t.Fatalf("AccountId.name = %q, want %q", got, "hello?world")
+	}
+	if got := string(tx1.GetRawData().GetAuths()[0].GetPermissionName()); got != "a??b" {
+		t.Fatalf("authority.permission_name = %q, want %q", got, "a??b")
+	}
+	var tx2 corepb.Transaction
+	if err := mergeJavaJsonFormatMessage([]byte(`{"raw_data":{"auths":[{"account":{"name":"hello\uD800\uDC00world"}}]}}`), &tx2, true); err != nil {
+		t.Fatalf("valid surrogate pair failed: %v", err)
+	}
+	if got := hex.EncodeToString(tx2.GetRawData().GetAuths()[0].GetAccount().GetName()); got != "68656c6c6ff0908080776f726c64" {
+		t.Fatalf("valid surrogate pair UTF-8 = %s, want 68656c6c6ff0908080776f726c64", got)
+	}
+	var txBad corepb.Transaction
+	errBad := mergeJavaJsonFormatMessage([]byte(`{"raw_data":{"auths":[{"account":{"name":"hello\aworld"}}]}}`), &txBad, true)
+	if errBad == nil || errBad.Error() != `1:42: Invalid escape sequence: '\a'` {
+		t.Fatalf("unknown escape \\a = %v, want `1:42: Invalid escape sequence: '\\a'`", errBad)
+	}
+}

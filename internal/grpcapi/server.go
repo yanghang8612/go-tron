@@ -314,7 +314,7 @@ func blockToExtention(block *types.Block) *apipb.BlockExtention {
 }
 
 func blockToExtentionWithDetail(block *types.Block, detail bool) *apipb.BlockExtention {
-	id := block.ID()
+	blockHash := types.CanonicalJavaBlockHash(block)
 	var txExts []*apipb.TransactionExtention
 	if detail {
 		// Mirror java-tron Wallet.java:4836-4840 & RpcApiService.java:254-279:
@@ -323,9 +323,10 @@ func blockToExtentionWithDetail(block *types.Block, detail bool) *apipb.BlockExt
 		txs := block.Transactions()
 		txExts = make([]*apipb.TransactionExtention, len(txs))
 		for i, tx := range txs {
+			norm := types.NormalizeJavaTransaction(tx)
 			txExts[i] = &apipb.TransactionExtention{
-				Transaction: tx.Proto(),
-				Txid:        tx.Hash().Bytes(),
+				Transaction: norm.Proto(),
+				Txid:        types.CanonicalJavaTransactionHash(norm).Bytes(),
 				Result: &apipb.Return{
 					Result: true,
 					Code:   apipb.Return_SUCCESS,
@@ -336,7 +337,7 @@ func blockToExtentionWithDetail(block *types.Block, detail bool) *apipb.BlockExt
 	return &apipb.BlockExtention{
 		Transactions: txExts,
 		BlockHeader:  block.Proto().BlockHeader,
-		Blockid:      id.Hash[:],
+		Blockid:      blockHash[:],
 	}
 }
 
@@ -1208,12 +1209,7 @@ func blockLookupNotFound(err error) bool {
 		return false
 	}
 	var nf interface{ NotFound() bool }
-	if errors.As(err, &nf) && nf.NotFound() {
-		return true
-	}
-	msg := strings.TrimSpace(err.Error())
-	return msg == "block not found" ||
-		(strings.HasPrefix(msg, "block ") && strings.HasSuffix(msg, " not found"))
+	return errors.As(err, &nf) && nf.NotFound()
 }
 
 func accountLookupNotFound(err error) bool {
@@ -1327,7 +1323,7 @@ func txToExtention(tx *corepb.Transaction) *apipb.TransactionExtention {
 	if tx == nil {
 		return nil
 	}
-	rawBytes, _ := proto.Marshal(tx.RawData)
+	rawBytes, _ := types.CanonicalJavaTransactionRawBytes(tx.RawData)
 	txid := common.Sha256(rawBytes)
 	return &apipb.TransactionExtention{
 		Transaction: tx,
@@ -1415,7 +1411,7 @@ func (s *Server) BroadcastTransaction(_ context.Context, in *corepb.Transaction)
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "transaction required")
 	}
-	tx := types.NewTransactionFromPB(in)
+	tx := types.NormalizeJavaTransaction(types.NewTransactionFromPB(in))
 	if err := s.backend.BroadcastTransaction(tx); err != nil {
 		return &apipb.Return{
 			Result:  false,

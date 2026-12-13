@@ -17,7 +17,9 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/mr-tron/base58"
 	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -26,6 +28,27 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 )
+
+const maxJavaBase58AddressSize = 128 // matches java-tron JsonFormat.MAX_BASE58_ADDRESS_SIZE
+
+// encodeJavaBase58Check mirrors java-tron StringUtil.encode58Check + JsonFormat.escapeBytesSelfType:
+// encodes arbitrary address bytes (len <= 128) with double-SHA256 Base58Check, falling back to hex
+// when len > 128.
+func encodeJavaBase58Check(b []byte) (string, bool) {
+	if len(b) > maxJavaBase58AddressSize {
+		return "", false
+	}
+	if len(b) == common.AddressLength {
+		return crypto.AddressToBase58(common.BytesToAddress(b)), true
+	}
+	h1 := sha256.Sum256(b)
+	h2 := sha256.Sum256(h1[:])
+	var stackBuf [maxJavaBase58AddressSize + 4]byte
+	payload := stackBuf[:len(b)+4]
+	copy(payload, b)
+	copy(payload[len(b):], h2[:4])
+	return base58.Encode(payload), true
+}
 
 // marshalTronJSON converts a protobuf message to TRON-compatible JSON.
 func marshalTronJSON(msg proto.Message) ([]byte, error) {
@@ -140,9 +163,10 @@ func (opts tronJSON) marshalSingular(fd protoreflect.FieldDescriptor, val protor
 				copy(addr[common.AddressLength-len(b):], b)
 				return crypto.AddressToBase58(addr)
 			}
-			name := string(fd.Name())
-			if len(b) == 21 && b[0] == 0x41 && (name == "address" || strings.HasSuffix(name, "_address") || name == "vote_address" || name == "approved_list" || name == "approvals") {
-				return crypto.AddressToBase58(common.BytesToAddress(b))
+			if isVisibleAddressField(fd.FullName()) {
+				if encoded, ok := encodeJavaBase58Check(b); ok {
+					return encoded
+				}
 			}
 		}
 		return hex.EncodeToString(b)
@@ -247,17 +271,15 @@ func (opts tronJSON) marshalAny(msg protoreflect.Message) map[string]any {
 	return result
 }
 
-// anyTypeURLMatches mirrors protobuf-java Any.is(Class): the suffix after the
-// last '/' in typeURL must be non-empty and match the target protobuf FullName.
+// anyTypeURLMatches mirrors protobuf-java Any.is(Class) / getTypeNameFromTypeUrl:
+// typeURL MUST contain a '/' delimiter and the suffix after the last '/' must
+// match the target protobuf FullName.
 func anyTypeURLMatches(typeURL string, wantFullName protoreflect.FullName) bool {
-	if typeURL == "" {
+	slash := strings.LastIndexByte(typeURL, '/')
+	if slash < 0 {
 		return false
 	}
-	suffix := typeURL
-	if slash := strings.LastIndexByte(typeURL, '/'); slash >= 0 {
-		suffix = typeURL[slash+1:]
-	}
-	return protoreflect.FullName(suffix) == wantFullName
+	return protoreflect.FullName(typeURL[slash+1:]) == wantFullName
 }
 
 // prepareTxContractPresentation mirrors java-tron Util.printTransactionToJSON
@@ -412,7 +434,15 @@ func addBlockID(result map[string]any, msg proto.Message) {
 		return
 	}
 	rawMsg := headerMsg.Get(rawFD).Message()
-	rawBytes, err := proto.Marshal(rawMsg.Interface())
+	var (
+		rawBytes []byte
+		err      error
+	)
+	if hdrRaw, ok := rawMsg.Interface().(*corepb.BlockHeaderRaw); ok {
+		rawBytes, err = types.CanonicalJavaBlockHeaderRawBytes(hdrRaw)
+	} else {
+		rawBytes, err = proto.Marshal(rawMsg.Interface())
+	}
 	if err != nil {
 		return
 	}
@@ -461,7 +491,15 @@ func addTxComputedFields(txMap map[string]any, txMsg protoreflect.Message) {
 		txMap["raw_data"] = map[string]any{"contract": []any{}}
 	}
 	rawMsg := txMsg.Get(rawFD).Message().Interface()
-	rawBytes, err := proto.Marshal(rawMsg)
+	var (
+		rawBytes []byte
+		err      error
+	)
+	if rawPB, ok := rawMsg.(*corepb.TransactionRaw); ok {
+		rawBytes, err = types.CanonicalJavaTransactionRawBytes(rawPB)
+	} else {
+		rawBytes, err = proto.Marshal(rawMsg)
+	}
 	if err != nil {
 		return
 	}
@@ -478,23 +516,35 @@ func computeCreateSmartContractAddress(rawMsg proto.Message, txHash []byte) (com
 	if !ok || raw == nil || len(raw.Contract) == 0 {
 		return common.Address{}, false
 	}
-	c := raw.Contract[0]
-	if c == nil || c.Type != corepb.Transaction_Contract_CreateSmartContract || c.Parameter == nil {
-		return common.Address{}, false
+	const createSmartContractFullName protoreflect.FullName = "protocol.CreateSmartContract"
+	var (
+		addr  common.Address
+		found bool
+	)
+	// Mirror java-tron Util.printTransactionToJSON (Util.java:303-316): emit
+	// contract_address ONLY when CreateSmartContract's Any unpack succeeds
+	// (valid slash-delimited matching type_url + valid protobuf payload).
+	for _, c := range raw.Contract {
+		if c == nil || c.Type != corepb.Transaction_Contract_CreateSmartContract || c.Parameter == nil {
+			continue
+		}
+		if !anyTypeURLMatches(c.Parameter.GetTypeUrl(), createSmartContractFullName) {
+			continue
+		}
+		var deploy contractpb.CreateSmartContract
+		if err := proto.Unmarshal(c.Parameter.GetValue(), &deploy); err != nil {
+			continue
+		}
+		owner := deploy.GetOwnerAddress()
+		combined := make([]byte, len(txHash)+len(owner))
+		copy(combined, txHash)
+		copy(combined[len(txHash):], owner)
+		h := crypto.Keccak256(combined)
+		addr[0] = common.AddressPrefixMainnet
+		copy(addr[1:], h[12:32])
+		found = true
 	}
-	var deploy contractpb.CreateSmartContract
-	if err := proto.Unmarshal(c.Parameter.Value, &deploy); err != nil {
-		return common.Address{}, false
-	}
-	owner := deploy.GetOwnerAddress()
-	combined := make([]byte, len(txHash)+len(owner))
-	copy(combined, txHash)
-	copy(combined[len(txHash):], owner)
-	h := crypto.Keccak256(combined)
-	var addr common.Address
-	addr[0] = common.AddressPrefixMainnet
-	copy(addr[1:], h[12:32])
-	return addr, true
+	return addr, found
 }
 
 type orderedInt64MapEntry struct {
@@ -702,7 +752,54 @@ func appendJavaJsonFormatString(buf []byte, s string) []byte {
 	return buf
 }
 
+// marshalJavaJsonFormatStringWithWire mirrors java-tron JsonFormat.printToString(msg, selfType)
+// while preserving protobuf-java LinkedHashMap wire insertion order (with first-position,
+// last-value duplicate-key semantics) for any map fields when the original protobuf wire
+// bytes are provided.
+func marshalJavaJsonFormatStringWithWire(msg protoreflect.Message, wire []byte, selfType bool) string {
+	var chunks [][]byte
+	if len(wire) > 0 {
+		chunks = [][]byte{wire}
+	}
+	return string(appendJavaJsonFormatMessageWithWire(make([]byte, 0, 256), msg, chunks, selfType))
+}
+
 func appendJavaJsonFormatMessage(buf []byte, msg protoreflect.Message, selfType bool) []byte {
+	return appendJavaJsonFormatMessageWithWire(buf, msg, nil, selfType)
+}
+
+func collectWireLengthDelimitedFields(chunks [][]byte) map[protowire.Number][][]byte {
+	var out map[protowire.Number][][]byte
+	for _, b := range chunks {
+		for len(b) > 0 {
+			num, wt, n := protowire.ConsumeTag(b)
+			if n < 0 {
+				return nil
+			}
+			b = b[n:]
+			if wt == protowire.BytesType {
+				val, m := protowire.ConsumeBytes(b)
+				if m < 0 {
+					return nil
+				}
+				b = b[m:]
+				if out == nil {
+					out = make(map[protowire.Number][][]byte, 4)
+				}
+				out[num] = append(out[num], val)
+				continue
+			}
+			m := protowire.ConsumeFieldValue(num, wt, b)
+			if m < 0 {
+				return nil
+			}
+			b = b[m:]
+		}
+	}
+	return out
+}
+
+func appendJavaJsonFormatMessageWithWire(buf []byte, msg protoreflect.Message, wireChunks [][]byte, selfType bool) []byte {
 	type fieldEntry struct {
 		fd  protoreflect.FieldDescriptor
 		val protoreflect.Value
@@ -718,6 +815,10 @@ func appendJavaJsonFormatMessage(buf []byte, msg protoreflect.Message, selfType 
 			entries[j], entries[j-1] = entries[j-1], entries[j]
 		}
 	}
+	var wireFields map[protowire.Number][][]byte
+	if len(wireChunks) > 0 {
+		wireFields = collectWireLengthDelimitedFields(wireChunks)
+	}
 	buf = append(buf, '{')
 	for i, e := range entries {
 		if i > 0 {
@@ -725,9 +826,13 @@ func appendJavaJsonFormatMessage(buf []byte, msg protoreflect.Message, selfType 
 		}
 		buf = appendJavaJsonFormatString(buf, string(e.fd.Name()))
 		buf = append(buf, ':', ' ')
+		var fieldWire [][]byte
+		if wireFields != nil {
+			fieldWire = wireFields[e.fd.Number()]
+		}
 		switch {
 		case e.fd.IsMap():
-			buf = appendJavaJsonFormatMap(buf, e.fd, e.val.Map(), selfType)
+			buf = appendJavaJsonFormatMapWithWire(buf, e.fd, e.val.Map(), fieldWire, selfType)
 		case e.fd.IsList():
 			list := e.val.List()
 			buf = append(buf, '[')
@@ -735,25 +840,220 @@ func appendJavaJsonFormatMessage(buf []byte, msg protoreflect.Message, selfType 
 				if k > 0 {
 					buf = append(buf, ',')
 				}
-				buf = appendJavaJsonFormatFieldValue(buf, e.fd, list.Get(k), selfType)
+				var elemWire [][]byte
+				if (e.fd.Kind() == protoreflect.MessageKind || e.fd.Kind() == protoreflect.GroupKind) && k < len(fieldWire) {
+					elemWire = fieldWire[k : k+1]
+				}
+				buf = appendJavaJsonFormatFieldValueWithWire(buf, e.fd, list.Get(k), elemWire, selfType)
 			}
 			buf = append(buf, ']')
 		default:
-			buf = appendJavaJsonFormatFieldValue(buf, e.fd, e.val, selfType)
+			buf = appendJavaJsonFormatFieldValueWithWire(buf, e.fd, e.val, fieldWire, selfType)
 		}
 	}
 	buf = append(buf, '}')
 	return buf
 }
 
-func appendJavaJsonFormatMap(buf []byte, fd protoreflect.FieldDescriptor, m protoreflect.Map, selfType bool) []byte {
+func decodeProtoWireScalar(fd protoreflect.FieldDescriptor, wt protowire.Type, rest []byte) (protoreflect.Value, int, bool) {
+	switch fd.Kind() {
+	case protoreflect.BoolKind:
+		if wt != protowire.VarintType {
+			return protoreflect.Value{}, 0, false
+		}
+		v, n := protowire.ConsumeVarint(rest)
+		if n < 0 {
+			return protoreflect.Value{}, 0, false
+		}
+		return protoreflect.ValueOfBool(v != 0), n, true
+	case protoreflect.Int32Kind:
+		if wt != protowire.VarintType {
+			return protoreflect.Value{}, 0, false
+		}
+		v, n := protowire.ConsumeVarint(rest)
+		if n < 0 {
+			return protoreflect.Value{}, 0, false
+		}
+		return protoreflect.ValueOfInt32(int32(v)), n, true
+	case protoreflect.Sint32Kind:
+		if wt != protowire.VarintType {
+			return protoreflect.Value{}, 0, false
+		}
+		v, n := protowire.ConsumeVarint(rest)
+		if n < 0 {
+			return protoreflect.Value{}, 0, false
+		}
+		return protoreflect.ValueOfInt32(int32(protowire.DecodeZigZag(v))), n, true
+	case protoreflect.Sfixed32Kind:
+		if wt != protowire.Fixed32Type {
+			return protoreflect.Value{}, 0, false
+		}
+		v, n := protowire.ConsumeFixed32(rest)
+		if n < 0 {
+			return protoreflect.Value{}, 0, false
+		}
+		return protoreflect.ValueOfInt32(int32(v)), n, true
+	case protoreflect.Int64Kind:
+		if wt != protowire.VarintType {
+			return protoreflect.Value{}, 0, false
+		}
+		v, n := protowire.ConsumeVarint(rest)
+		if n < 0 {
+			return protoreflect.Value{}, 0, false
+		}
+		return protoreflect.ValueOfInt64(int64(v)), n, true
+	case protoreflect.Sint64Kind:
+		if wt != protowire.VarintType {
+			return protoreflect.Value{}, 0, false
+		}
+		v, n := protowire.ConsumeVarint(rest)
+		if n < 0 {
+			return protoreflect.Value{}, 0, false
+		}
+		return protoreflect.ValueOfInt64(protowire.DecodeZigZag(v)), n, true
+	case protoreflect.Sfixed64Kind:
+		if wt != protowire.Fixed64Type {
+			return protoreflect.Value{}, 0, false
+		}
+		v, n := protowire.ConsumeFixed64(rest)
+		if n < 0 {
+			return protoreflect.Value{}, 0, false
+		}
+		return protoreflect.ValueOfInt64(int64(v)), n, true
+	case protoreflect.Uint32Kind:
+		if wt != protowire.VarintType {
+			return protoreflect.Value{}, 0, false
+		}
+		v, n := protowire.ConsumeVarint(rest)
+		if n < 0 {
+			return protoreflect.Value{}, 0, false
+		}
+		return protoreflect.ValueOfUint32(uint32(v)), n, true
+	case protoreflect.Fixed32Kind:
+		if wt != protowire.Fixed32Type {
+			return protoreflect.Value{}, 0, false
+		}
+		v, n := protowire.ConsumeFixed32(rest)
+		if n < 0 {
+			return protoreflect.Value{}, 0, false
+		}
+		return protoreflect.ValueOfUint32(v), n, true
+	case protoreflect.Uint64Kind:
+		if wt != protowire.VarintType {
+			return protoreflect.Value{}, 0, false
+		}
+		v, n := protowire.ConsumeVarint(rest)
+		if n < 0 {
+			return protoreflect.Value{}, 0, false
+		}
+		return protoreflect.ValueOfUint64(v), n, true
+	case protoreflect.Fixed64Kind:
+		if wt != protowire.Fixed64Type {
+			return protoreflect.Value{}, 0, false
+		}
+		v, n := protowire.ConsumeFixed64(rest)
+		if n < 0 {
+			return protoreflect.Value{}, 0, false
+		}
+		return protoreflect.ValueOfUint64(v), n, true
+	case protoreflect.StringKind:
+		if wt != protowire.BytesType {
+			return protoreflect.Value{}, 0, false
+		}
+		s, n := protowire.ConsumeString(rest)
+		if n < 0 {
+			return protoreflect.Value{}, 0, false
+		}
+		return protoreflect.ValueOfString(s), n, true
+	default:
+		return protoreflect.Value{}, 0, false
+	}
+}
+
+func appendJavaJsonFormatMapWithWire(buf []byte, fd protoreflect.FieldDescriptor, m protoreflect.Map, wireEntries [][]byte, selfType bool) []byte {
 	type mapEntry struct {
 		sortKey string
 		k       protoreflect.Value
 		v       protoreflect.Value
+		vWire   [][]byte
 	}
 	keyFD := fd.MapKey()
 	valFD := fd.MapValue()
+
+	if len(wireEntries) > 0 {
+		orderedKeys := make([]protoreflect.MapKey, 0, len(wireEntries))
+		seen := make(map[any]int, len(wireEntries))
+		valWires := make([][][]byte, 0, len(wireEntries))
+		okAll := true
+		for _, eb := range wireEntries {
+			keyVal := keyFD.Default()
+			var entryValWires [][]byte
+			rest := eb
+			for len(rest) > 0 {
+				en, wt, n := protowire.ConsumeTag(rest)
+				if n < 0 {
+					okAll = false
+					break
+				}
+				rest = rest[n:]
+				if en == 1 {
+					kv, l, ok := decodeProtoWireScalar(keyFD, wt, rest)
+					if !ok {
+						okAll = false
+						break
+					}
+					keyVal = kv
+					rest = rest[l:]
+					continue
+				}
+				if en == 2 && wt == protowire.BytesType && (valFD.Kind() == protoreflect.MessageKind || valFD.Kind() == protoreflect.GroupKind) {
+					vb, l := protowire.ConsumeBytes(rest)
+					if l < 0 {
+						okAll = false
+						break
+					}
+					entryValWires = append(entryValWires, vb)
+					rest = rest[l:]
+					continue
+				}
+				l := protowire.ConsumeFieldValue(en, wt, rest)
+				if l < 0 {
+					okAll = false
+					break
+				}
+				rest = rest[l:]
+			}
+			if !okAll {
+				break
+			}
+			mk := keyVal.MapKey()
+			mkIface := mk.Interface()
+			if idx, exists := seen[mkIface]; exists {
+				// First-position, last-value semantics matching Java LinkedHashMap.
+				valWires[idx] = entryValWires
+			} else {
+				seen[mkIface] = len(orderedKeys)
+				orderedKeys = append(orderedKeys, mk)
+				valWires = append(valWires, entryValWires)
+			}
+		}
+		if okAll && len(orderedKeys) == m.Len() {
+			buf = append(buf, '[')
+			for i, mk := range orderedKeys {
+				if i > 0 {
+					buf = append(buf, ',')
+				}
+				buf = append(buf, `{"key": `...)
+				buf = appendJavaJsonFormatFieldValueWithWire(buf, keyFD, mk.Value(), nil, selfType)
+				buf = append(buf, `,"value": `...)
+				buf = appendJavaJsonFormatFieldValueWithWire(buf, valFD, m.Get(mk), valWires[i], selfType)
+				buf = append(buf, '}')
+			}
+			buf = append(buf, ']')
+			return buf
+		}
+	}
+
 	entries := make([]mapEntry, 0, m.Len())
 	m.Range(func(k protoreflect.MapKey, v protoreflect.Value) bool {
 		kv := k.Value()
@@ -773,16 +1073,16 @@ func appendJavaJsonFormatMap(buf []byte, fd protoreflect.FieldDescriptor, m prot
 			buf = append(buf, ',')
 		}
 		buf = append(buf, `{"key": `...)
-		buf = appendJavaJsonFormatFieldValue(buf, keyFD, e.k, selfType)
+		buf = appendJavaJsonFormatFieldValueWithWire(buf, keyFD, e.k, nil, selfType)
 		buf = append(buf, `,"value": `...)
-		buf = appendJavaJsonFormatFieldValue(buf, valFD, e.v, selfType)
+		buf = appendJavaJsonFormatFieldValueWithWire(buf, valFD, e.v, e.vWire, selfType)
 		buf = append(buf, '}')
 	}
 	buf = append(buf, ']')
 	return buf
 }
 
-func appendJavaJsonFormatFieldValue(buf []byte, fd protoreflect.FieldDescriptor, val protoreflect.Value, selfType bool) []byte {
+func appendJavaJsonFormatFieldValueWithWire(buf []byte, fd protoreflect.FieldDescriptor, val protoreflect.Value, wireChunks [][]byte, selfType bool) []byte {
 	switch fd.Kind() {
 	case protoreflect.BoolKind:
 		return strconv.AppendBool(buf, val.Bool())
@@ -805,10 +1105,10 @@ func appendJavaJsonFormatFieldValue(buf []byte, fd protoreflect.FieldDescriptor,
 			if isVisibleNameStringField(fullName) && utf8.Valid(b) {
 				return appendJavaJsonFormatString(buf, string(b))
 			}
-			name := string(fd.Name())
-			if len(b) == 21 && b[0] == common.AddressPrefixMainnet &&
-				(name == "address" || strings.HasSuffix(name, "_address") || name == "vote_address" || name == "approved_list" || name == "approvals") {
-				return appendJavaJsonFormatString(buf, crypto.AddressToBase58(common.BytesToAddress(b)))
+			if isVisibleAddressField(fullName) {
+				if encoded, ok := encodeJavaBase58Check(b); ok {
+					return appendJavaJsonFormatString(buf, encoded)
+				}
 			}
 		}
 		return appendHexJSONString(buf, b)
@@ -818,7 +1118,7 @@ func appendJavaJsonFormatFieldValue(buf []byte, fd protoreflect.FieldDescriptor,
 		}
 		return appendJavaJsonFormatString(buf, fmt.Sprintf("UNKNOWN_ENUM_VALUE_%s_%d", fd.Enum().Name(), val.Enum()))
 	case protoreflect.MessageKind, protoreflect.GroupKind:
-		return appendJavaJsonFormatMessage(buf, val.Message(), selfType)
+		return appendJavaJsonFormatMessageWithWire(buf, val.Message(), wireChunks, selfType)
 	default:
 		return appendJavaJsonFormatString(buf, fmt.Sprint(val.Interface()))
 	}

@@ -145,21 +145,29 @@ func TestSolidityGetBlockByNum_rejectsAboveSolid(t *testing.T) {
 	assertHTTPEmptyObject(t, resp)
 }
 
-func TestSolidityGetBlockByNumBackendErrorReturnsEmpty(t *testing.T) {
-	stub := &solidStubBackend{
-		stubBackend: stubBackend{blockErr: errors.New("rawdb: block 2 decode: corrupt")},
-		solidNum:    3,
-		pbftNum:     -1,
+func TestSolidityGetBlockByNumBackendErrorReturnsInternal(t *testing.T) {
+	// P2-R20-08: Unexpected storage errors (including untyped "not found" text) MUST return HTTP 500.
+	for _, backendErr := range []error{
+		errors.New("rawdb: block 2 decode: corrupt"),
+		errors.New("block index segment not found"),
+	} {
+		stub := &solidStubBackend{
+			stubBackend: stubBackend{blockErr: backendErr},
+			solidNum:    3,
+			pbftNum:     -1,
+		}
+		srv := newSolidTestServer(t, stub)
+		resp, err := http.Get(srv.URL + "/walletsolidity/getblockbynum?num=2")
+		if err != nil {
+			srv.Close()
+			t.Fatalf("request failed: %v", err)
+		}
+		resp.Body.Close()
+		srv.Close()
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("solidity getblockbynum(%v) status = %d, want 500", backendErr, resp.StatusCode)
+		}
 	}
-	srv := newSolidTestServer(t, stub)
-	defer srv.Close()
-
-	resp, err := http.Get(srv.URL + "/walletsolidity/getblockbynum?num=2")
-	if err != nil {
-		t.Fatalf("request failed: %v", err)
-	}
-	defer resp.Body.Close()
-	assertHTTPEmptyObject(t, resp)
 }
 
 func TestSolidityGetAccountBackendErrorReturnsInternal(t *testing.T) {
@@ -606,7 +614,7 @@ func TestPbftGetBlockByLimitNextRejectsAbovePbftBeforeBackend(t *testing.T) {
 	}
 }
 
-func TestBoundGetBlockByLimitNextBackendErrorReturnsEmptyList(t *testing.T) {
+func TestBoundGetBlockByLimitNextBackendErrorReturnsInternal(t *testing.T) {
 	stub := &boundBlockStubBackend{
 		solidStubBackend: solidStubBackend{solidNum: 5, pbftNum: -1},
 		rangeErr:         errors.New("rawdb: block 4 decode: corrupt"),
@@ -619,17 +627,8 @@ func TestBoundGetBlockByLimitNextBackendErrorReturnsEmptyList(t *testing.T) {
 		t.Fatalf("request failed: %v", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 with empty block list, got %d", resp.StatusCode)
-	}
-	var body struct {
-		Block []json.RawMessage `json:"block"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	if len(body.Block) != 0 {
-		t.Fatalf("block list len = %d, want 0", len(body.Block))
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on storage error, got %d", resp.StatusCode)
 	}
 	if stub.rangeCalls != 1 || stub.lastRangeStart != 4 || stub.lastRangeEnd != 6 {
 		t.Fatalf("range call = %d [%d,%d), want 1 [4,6)", stub.rangeCalls, stub.lastRangeStart, stub.lastRangeEnd)

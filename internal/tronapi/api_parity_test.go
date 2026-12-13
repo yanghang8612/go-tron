@@ -556,11 +556,15 @@ func TestHTTPParityAuditHardening(t *testing.T) {
 		t.Fatalf("P3-R19-02 omitted-type_url displayed contract = (%v, %+v), want empty []", okC, rd["contract"])
 	}
 
-	// 5. createCommonTransaction preserves int64 > 2^53, rejects invalid address, and sets extra_data (API-H3).
+	// 5. createCommonTransaction preserves int64 > 2^53, ignores request-level extra_data/fee_limit
+	// (matching CreateCommonTransactionServlet.java:43-47, P3-R20-04), accepts Unicode Permission_id,
+	// and rejects invalid address.
 	const bigAmount int64 = 9007199254740993 // 2^53 + 1
 	recCommon := httptest.NewRecorder()
-	commonBody := `{"contractType":"TransferContract","owner_address":"` + hex.EncodeToString(ownerAddr[:]) + `","to_address":"` + hex.EncodeToString(toAddr[:]) + `","amount":9007199254740993,"extra_data":"deadbeef"}`
-	handler.ServeHTTP(recCommon, httptest.NewRequest(http.MethodPost, "/wallet/createCommonTransaction", strings.NewReader(commonBody)))
+	commonBody := `{"contractType":"TransferContract","owner_address":"` + hex.EncodeToString(ownerAddr[:]) + `","to_address":"` + hex.EncodeToString(toAddr[:]) + `","amount":9007199254740993,"extra_data":"deadbeef","fee_limit":12345,"Permission_id":"３"}`
+	reqCommon := httptest.NewRequest(http.MethodPost, "/wallet/createCommonTransaction", strings.NewReader(commonBody))
+	reqCommon.Header.Set("Content-Type", "application/json; charset=utf-8")
+	handler.ServeHTTP(recCommon, reqCommon)
 	if recCommon.Code != http.StatusOK {
 		t.Fatalf("createCommonTransaction big int64 expected 200, got %d (%s)", recCommon.Code, recCommon.Body.String())
 	}
@@ -571,10 +575,17 @@ func TestHTTPParityAuditHardening(t *testing.T) {
 		t.Fatal(err)
 	}
 	rawObj := commonOut["raw_data"].(map[string]any)
-	if rawObj["data"] != "deadbeef" {
-		t.Fatalf("expected extra_data=deadbeef, got %#v", rawObj["data"])
+	if _, hasData := rawObj["data"]; hasData {
+		t.Fatalf("P3-R20-04 createCommonTransaction must NOT apply extra_data, got raw_data.data=%#v", rawObj["data"])
 	}
-	paramVal := rawObj["contract"].([]any)[0].(map[string]any)["parameter"].(map[string]any)["value"].(map[string]any)
+	if _, hasFeeLimit := rawObj["fee_limit"]; hasFeeLimit {
+		t.Fatalf("P3-R20-04 createCommonTransaction must NOT apply fee_limit, got raw_data.fee_limit=%#v", rawObj["fee_limit"])
+	}
+	c0Common := rawObj["contract"].([]any)[0].(map[string]any)
+	if permNum, _ := c0Common["Permission_id"].(json.Number).Int64(); permNum != 3 {
+		t.Fatalf("P3-R20-04 Unicode Permission_id=\"３\" got %#v, want 3", c0Common["Permission_id"])
+	}
+	paramVal := c0Common["parameter"].(map[string]any)["value"].(map[string]any)
 	gotAmt, _ := paramVal["amount"].(json.Number).Int64()
 	if gotAmt != bigAmount {
 		t.Fatalf("int64 precision lost: got %d, want %d", gotAmt, bigAmount)

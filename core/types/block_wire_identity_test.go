@@ -399,6 +399,169 @@ func TestBlockWireIdentityJavaGoldenVectors(t *testing.T) {
 			t.Fatal("ExtractBlockWireIdentity expected error for malformed trailing bytes, got nil")
 		}
 	})
+
+	// P2-R20-02: Nonminimal unknown varint/length/tag/group and BlockHeader unknown fields match
+	// protobuf-java UnknownFieldSet canonical bytes & SHA-256 verbatim.
+	t.Run("nonminimal_unknown_fields_and_block_header_java_parity", func(t *testing.T) {
+		txCases := []struct {
+			name        string
+			txWireHex   string
+			wantRawHex  string
+			wantTxIDHex string
+		}{
+			{
+				name:        "out_of_order_unknown_varints",
+				txWireHex:   "0a087002f80101f00102",
+				wantRawHex:  "7002f00102f80101",
+				wantTxIDHex: "957d1274e792606da4d0b4fae3cae18fadff6dc379e24532d9618c722d608103",
+			},
+			{
+				name:        "nonminimal_unknown_varint_value",
+				txWireHex:   "0a067002f0018200",
+				wantRawHex:  "7002f00102",
+				wantTxIDHex: "9de626b0e6682e68323aadfc9c1018a18de57ade6f8001eba3ccb90f97411bf2",
+			},
+			{
+				name:        "nonminimal_unknown_length_prefix",
+				txWireHex:   "0a077002f201810041",
+				wantRawHex:  "7002f2010141",
+				wantTxIDHex: "c3f3a4899df37ba99d136f942313c0d293538ff092e9609055afc58b731cc63e",
+			},
+			{
+				name:        "nonminimal_unknown_field_tag",
+				txWireHex:   "0a067002f0810002",
+				wantRawHex:  "7002f00102",
+				wantTxIDHex: "9de626b0e6682e68323aadfc9c1018a18de57ade6f8001eba3ccb90f97411bf2",
+			},
+			{
+				name:        "nested_unknown_group_nonminimal_varint",
+				txWireHex:   "0a0a7002f30188028200f401",
+				wantRawHex:  "7002f301880202f401",
+				wantTxIDHex: "e95d311236e22a02384f2b74c32d2a0cc3f9b91d9045e44eedae21bcea01e039",
+			},
+			{
+				name:        "same_field_multiple_wire_types_reordered",
+				txWireHex:   "0a0f7002f50101020304f2010141f00101",
+				wantRawHex:  "7002f00101f50101020304f2010141",
+				wantTxIDHex: "41842771246cc61748651051ab0479c76ec805d2c0733770294048e88a31f5bd",
+			},
+			{
+				name:        "opaque_length_delimited_payload_preserved",
+				txWireHex:   "0a0c7002f20104f0018200f00101",
+				wantRawHex:  "7002f00101f20104f0018200",
+				wantTxIDHex: "8b4693ed47301a7bfc0dbfeddcabdf26fdc471b54604ea73b77969cf076adeed",
+			},
+		}
+		for i, tc := range txCases {
+			t.Run(tc.name, func(t *testing.T) {
+				txRaw, _ := hex.DecodeString(tc.txWireHex)
+				var pbTx corepb.Transaction
+				if err := proto.Unmarshal(txRaw, &pbTx); err != nil {
+					t.Fatalf("unmarshal tx: %v", err)
+				}
+				gotRaw, err := CanonicalJavaTransactionRawBytes(pbTx.GetRawData())
+				if err != nil {
+					t.Fatalf("CanonicalJavaTransactionRawBytes: %v", err)
+				}
+				if hex.EncodeToString(gotRaw) != tc.wantRawHex {
+					t.Fatalf("raw = %x, want %s", gotRaw, tc.wantRawHex)
+				}
+				normTx := NormalizeJavaTransaction(NewTransactionFromPB(&pbTx))
+				if hex.EncodeToString(normTx.Hash().Bytes()) != tc.wantTxIDHex {
+					t.Fatalf("NormalizeJavaTransaction.Hash() = %x, want %s", normTx.Hash().Bytes(), tc.wantTxIDHex)
+				}
+				// Verify wire extraction & iteration agree on the wrapped block.
+				blkWire := wrapBlockWithTxWire(tc.txWireHex, int64(800+i))
+				_, _, hashes, err := ExtractBlockWireIdentity(context.Background(), blkWire, nil)
+				if err != nil || len(hashes) != 1 || hex.EncodeToString(hashes[0][:]) != tc.wantTxIDHex {
+					t.Fatalf("ExtractBlockWireIdentity = (%x, %v), want [%s]", hashes, err, tc.wantTxIDHex)
+				}
+			})
+		}
+
+		// BlockHeader with out-of-order + nonminimal unknown fields: 0a093805f80101f0018200
+		// -> Java BlockHeader.raw = 3805f00102f80101, sha256 = facf08e443fcae36767e6585c9f4bc432c5e33fcf4e454cb385bbc3dc4da25b3
+		bhWire, _ := hex.DecodeString("0a093805f80101f0018200")
+		var pbHdr corepb.BlockHeader
+		if err := proto.Unmarshal(bhWire, &pbHdr); err != nil {
+			t.Fatalf("unmarshal BlockHeader: %v", err)
+		}
+		gotHdrRaw, err := CanonicalJavaBlockHeaderRawBytes(pbHdr.GetRawData())
+		if err != nil {
+			t.Fatalf("CanonicalJavaBlockHeaderRawBytes: %v", err)
+		}
+		if hex.EncodeToString(gotHdrRaw) != "3805f00102f80101" {
+			t.Fatalf("BlockHeader raw = %x, want 3805f00102f80101", gotHdrRaw)
+		}
+		wantSum, _ := hex.DecodeString("facf08e443fcae36767e6585c9f4bc432c5e33fcf4e454cb385bbc3dc4da25b3")
+		var wantBlockID [32]byte
+		copy(wantBlockID[:], wantSum)
+		binary.BigEndian.PutUint64(wantBlockID[:8], 5)
+		blkWithNonminHdr := NewBlockFromPB(&corepb.Block{BlockHeader: &pbHdr})
+		if gotHash := CanonicalJavaBlockHash(blkWithNonminHdr); gotHash != common.Hash(wantBlockID) {
+			t.Fatalf("CanonicalJavaBlockHash = %x, want %x", gotHash, wantBlockID)
+		}
+		blkWire := hashWireBytes(2, bhWire)
+		gotNum, gotHash, err := ExtractBlockWireHeader(context.Background(), blkWire)
+		if err != nil || gotNum != 5 || gotHash != common.Hash(wantBlockID) {
+			t.Fatalf("ExtractBlockWireHeader = (%d, %x, %v), want (5, %x, nil)", gotNum, gotHash, err, wantBlockID)
+		}
+	})
+
+	// P3-R20-07: Deterministic cancellation around final CanonicalJavaBlockHash and final yield callback.
+	t.Run("final_header_hash_and_final_yield_cancellation", func(t *testing.T) {
+		nonCanonBlk := wrapBlockWithTxWire("0a087002f80101f00102", 901)
+
+		// 1) Cancel immediately after final header hash in ExtractBlockWireHeaderWithTimestamp.
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		testAfterFinalHeaderHash = func() { cancel1() }
+		t.Cleanup(func() { testAfterFinalHeaderHash = nil })
+		if _, _, _, err := ExtractBlockWireHeaderWithTimestamp(ctx1, nonCanonBlk); !errors.Is(err, context.Canceled) {
+			t.Fatalf("ExtractBlockWireHeaderWithTimestamp post-final-hash cancel = %v, want context.Canceled", err)
+		}
+
+		// 2) Cancel immediately after final header hash in ExtractBlockWireIdentityWithTimestamp.
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		testAfterFinalHeaderHash = func() { cancel2() }
+		if _, _, _, _, err := ExtractBlockWireIdentityWithTimestamp(ctx2, nonCanonBlk, nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("ExtractBlockWireIdentityWithTimestamp post-final-hash cancel = %v, want context.Canceled", err)
+		}
+
+		// 3) Cancel immediately after final header hash in IterateBlockWireIdentity fallback.
+		ctx3, cancel3 := context.WithCancel(context.Background())
+		testAfterFinalHeaderHash = func() { cancel3() }
+		yields := 0
+		if _, _, err := IterateBlockWireIdentity(ctx3, nonCanonBlk, func(_ int, _ common.Hash) error {
+			yields++
+			return nil
+		}); !errors.Is(err, context.Canceled) || yields != 0 {
+			t.Fatalf("IterateBlockWireIdentity post-final-hash cancel = (%v, yields=%d), want context.Canceled/0", err, yields)
+		}
+		testAfterFinalHeaderHash = nil
+
+		// 4) Cancel inside the FINAL yield callback on BOTH fallback AND canonical blocks.
+		ctx4, cancel4 := context.WithCancel(context.Background())
+		if _, _, err := IterateBlockWireIdentity(ctx4, nonCanonBlk, func(_ int, _ common.Hash) error {
+			cancel4()
+			return nil
+		}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("IterateBlockWireIdentity fallback final-yield cancel = %v, want context.Canceled", err)
+		}
+
+		canonBlk := blockDecodeReserveTestBlock(1)
+		canonBlk.Proto().BlockHeader.RawData.ProtoReflect().SetUnknown(nil)
+		canonWire, err := canonBlk.Marshal()
+		if err != nil {
+			t.Fatalf("marshal canon block: %v", err)
+		}
+		ctx5, cancel5 := context.WithCancel(context.Background())
+		if _, _, err := IterateBlockWireIdentity(ctx5, canonWire, func(_ int, _ common.Hash) error {
+			cancel5()
+			return nil
+		}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("IterateBlockWireIdentity canonical final-yield cancel = %v, want context.Canceled", err)
+		}
+	})
 }
 
 func BenchmarkExtractBlockWireIdentity(b *testing.B) {
