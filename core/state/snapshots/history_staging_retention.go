@@ -3,6 +3,7 @@ package snapshots
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,7 @@ type historyStagingRetentionBinding struct {
 	manager     *rawdb.HistoryStagingManager
 	mu          sync.Mutex // serializes publication/rebind/CanGC/unlink for this cold dir
 	ready       bool
+	readyAtomic atomic.Bool
 	publication historyStagingPublicationGate
 }
 
@@ -177,6 +179,11 @@ func HistoryStagingPublicationWait(dir string) HistoryStagingPublicationWaitStat
 	return HistoryStagingPublicationWaitStats{ReadWaitNanos: binding.publication.readWaitNanos.Load(), WriteWaitNanos: binding.publication.writeWaitNanos.Load()}
 }
 
+func (binding *historyStagingRetentionBinding) setReadyLocked(ready bool) {
+	binding.ready = ready
+	binding.readyAtomic.Store(ready)
+}
+
 func (binding *historyStagingRetentionBinding) isReady() bool {
 	binding.mu.Lock()
 	defer binding.mu.Unlock()
@@ -199,6 +206,85 @@ func (binding *historyStagingRetentionBinding) resetColdIsolated(manifest *Manif
 		return false, rawdb.ErrHistoryStagingConflict
 	}
 	return manifest != nil && manifest.HistoryStagingResetEpoch == epoch, nil
+}
+
+// verifyColdBindingsCovered checks that every current-epoch staging cold
+// binding in binding.manager is covered by active state-history trios in
+// manifest and that manifest.Generation >= coldBinding.ManifestEpoch.
+func (binding *historyStagingRetentionBinding) verifyColdBindingsCovered(ctx context.Context, manifest *Manifest) error {
+	if binding == nil || binding.manager == nil {
+		return errors.New("snapshots: missing history staging binding")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	currentEpoch, err := binding.manager.CurrentEpoch()
+	if err != nil {
+		return err
+	}
+	var activeSet map[[32]byte]struct{}
+	if manifest != nil {
+		_, activeIDs, err := activeHistoryStagingTrios(manifest)
+		if err != nil {
+			return err
+		}
+		if len(activeIDs) > 0 {
+			activeSet = make(map[[32]byte]struct{}, len(activeIDs))
+			for _, id := range activeIDs {
+				activeSet[id] = struct{}{}
+			}
+		}
+	}
+	var after []byte
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		routes, next, done, err := binding.manager.ScanRoutes(ctx, after, 256)
+		if err != nil {
+			return fmt.Errorf("snapshots: scan staging routes for cold binding coverage: %w", err)
+		}
+		for _, route := range routes {
+			if route.Epoch != currentEpoch {
+				continue
+			}
+			coldBinding, hasBinding, err := binding.manager.ReadColdBindingAt(route.Epoch, route.Bucket)
+			if err != nil {
+				return fmt.Errorf("snapshots: read cold binding bucket %d for readiness check: %w", route.Bucket, err)
+			}
+			if !hasBinding || len(coldBinding.Spans) == 0 {
+				continue
+			}
+			if manifest == nil {
+				return fmt.Errorf("snapshots: cold binding exists for bucket %d but production manifest is missing", route.Bucket)
+			}
+			if coldBinding.ManifestEpoch > 0 && manifest.Generation < coldBinding.ManifestEpoch {
+				return fmt.Errorf("snapshots: production manifest generation %d regresses below cold binding manifest epoch %d (bucket %d)",
+					manifest.Generation, coldBinding.ManifestEpoch, route.Bucket)
+			}
+			for _, span := range coldBinding.Spans {
+				if _, ok := activeSet[span.ContentID]; !ok {
+					return fmt.Errorf("snapshots: cold binding ContentID %x (bucket %d) is absent from active production manifest", span.ContentID, route.Bucket)
+				}
+			}
+		}
+		if done || len(next) == 0 {
+			break
+		}
+		after = next
+	}
+	return nil
+}
+
+func (binding *historyStagingRetentionBinding) verifyReadyForManifest(ctx context.Context, manifest *Manifest) (bool, error) {
+	isolated, err := binding.resetColdIsolated(manifest)
+	if err != nil || !isolated {
+		return false, err
+	}
+	if err := binding.verifyColdBindingsCovered(ctx, manifest); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 var historyStagingRetention sync.Map // absolute cold dir -> *historyStagingRetentionBinding
@@ -240,8 +326,9 @@ func bindHistoryStagingColdRetentionWithSync(dir string, manager *rawdb.HistoryS
 	}
 	manifest, err := LoadProductionManifest(key)
 	if os.IsNotExist(err) {
-		binding.ready, err = binding.resetColdIsolated(nil)
-		return err
+		ready, readyErr := binding.verifyReadyForManifest(context.Background(), nil)
+		binding.setReadyLocked(ready && readyErr == nil)
+		return readyErr
 	}
 	if err != nil {
 		return err
@@ -252,10 +339,12 @@ func bindHistoryStagingColdRetentionWithSync(dir string, manager *rawdb.HistoryS
 	if err := reconcileHistoryStagingColdDependencies(context.Background(), key, manifest, manager); err != nil {
 		return err
 	}
-	binding.ready, err = binding.resetColdIsolated(manifest)
+	ready, err := binding.verifyReadyForManifest(context.Background(), manifest)
 	if err != nil {
+		binding.setReadyLocked(false)
 		return err
 	}
+	binding.setReadyLocked(ready)
 	return nil
 }
 

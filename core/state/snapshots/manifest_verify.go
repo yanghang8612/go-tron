@@ -752,6 +752,7 @@ func checkSegmentFileMetadataContext(ctx context.Context, dir string, ref Segmen
 	if stat.IsDir() {
 		return fmt.Errorf("snapshots: segment %q is a directory", ref.Path)
 	}
+	preFP := snapshotFileFingerprint(stat)
 	if ref.Size != 0 && uint64(stat.Size()) != ref.Size {
 		return fmt.Errorf("snapshots: segment %q size %d, want %d", ref.Path, stat.Size(), ref.Size)
 	}
@@ -769,10 +770,19 @@ func checkSegmentFileMetadataContext(ctx context.Context, dir string, ref Segmen
 	if !strings.EqualFold(got, ref.Checksum) {
 		return fmt.Errorf("snapshots: segment %q checksum %s, want %s", ref.Path, got, ref.Checksum)
 	}
-	if canonRoot, rootErr := resolveSnapshotRootStrict(dir); rootErr == nil {
-		if normRel, finalAbs, pathErr := validateNoSymlinkRelativePath(canonRoot, ref.Path); pathErr == nil {
-			if lInfo, lErr := os.Lstat(finalAbs); lErr == nil && lInfo.Mode().IsRegular() && os.SameFile(stat, lInfo) {
-				recordVerifiedSnapshotFileStat(canonRoot, normRel, uint64(stat.Size()), got, lInfo)
+	postStat, postErr := file.Stat()
+	if postErr == nil {
+		postFP := snapshotFileFingerprint(postStat)
+		if preFP.same(postFP) {
+			if canonRoot, rootErr := resolveSnapshotRootStrict(dir); rootErr == nil {
+				if normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path); pathErr == nil {
+					if lInfo, lErr := os.Lstat(physPath); lErr == nil {
+						lFP := snapshotFileFingerprint(lInfo)
+						if postFP.same(lFP) {
+							recordVerifiedSnapshotFileFingerprint(canonRoot, normRel, uint64(postStat.Size()), got, lFP, true)
+						}
+					}
+				}
 			}
 		}
 	}

@@ -611,9 +611,9 @@ func refreshSmallSystemHistoryRoutingWithMinTipContext(ctx context.Context, dir 
 	pendingScope := pendingOutputScopeFromContext(ctx)
 	defer releasePending()
 	cleanupCreated := func() {
-		created := pendingScope.CreatedRefs()
+		created := pendingScope.CreatedCandidates()
 		releasePending()
-		failedCleanup.Add(manifest, created...)
+		failedCleanup.AddCandidates(manifest, created...)
 	}
 	ref, built, err := buildSmallSystemHistoryRoutingWithBudget(ctx, dir, manifest, 256, start, &next, smallSystemRoutingWorkLimit{bytes: 128 << 20, duration: 2 * time.Second})
 	if err == nil {

@@ -330,50 +330,90 @@ func readRoutingRetiredMetadata(ctx context.Context, path string, limit int64) (
 	return data, int64(len(data)) <= limit, err
 }
 
+type builtOutputReclaimOutcome int
+
+const (
+	builtOutputReclaimDone builtOutputReclaimOutcome = iota
+	builtOutputReclaimRetry
+)
+
 // removeUnreferencedBuiltRoutingFile unlinks a freshly built segment or routing
 // file after context cancellation or Integrate failure ONLY after proving under
 // manifestPublicationMu that neither the pre-build manifest, the live on-disk
-// production manifest, nor any retained published snapshot manifest references
-// ref.Path. If reloading the live manifest or published catalogs fails with a
-// non-ENOENT error (or if a post-rename syncDir failure already made ref.Path
-// visible on disk), fail closed and retain the file.
+// production manifest, any retained published snapshot manifest, nor any
+// subsequent identical-byte adopter owns ref.Path. Transient deferrals (such as
+// a busy PinHistoryReadView lease or active peer build) retain the candidate in
+// the retryable abandoned-output queue drained by subsequent cleanups and
+// PruneRetiredSegmentFiles passes.
 func removeUnreferencedBuiltRoutingFile(dir string, manifest *Manifest, ref SegmentRef) {
 	if ref.Path == "" {
 		return
 	}
+	reclaimUnreferencedBuiltOutput(dir, manifest, builtOutputCleanupCandidate{ref: ref})
+}
+
+func attemptRemoveUnreferencedBuiltOutput(dir string, manifest *Manifest, cand builtOutputCleanupCandidate) builtOutputReclaimOutcome {
+	ref := cand.ref
+	if dir == "" || ref.Path == "" {
+		return builtOutputReclaimDone
+	}
 	canonRoot, err := resolveSnapshotRootStrict(dir)
 	if err != nil {
-		return
+		if os.IsNotExist(err) {
+			return builtOutputReclaimDone
+		}
+		return builtOutputReclaimRetry
 	}
-	normRel, _, err := validateNoSymlinkRelativePath(canonRoot, ref.Path)
+	normRel, _, physPath, err := resolveValidatedSnapshotPath(canonRoot, ref.Path)
 	if err != nil {
-		return
+		return builtOutputReclaimDone
 	}
-	manifestReferencesPath := func(m *Manifest, relPath string) bool {
+	if cand.physKey != "" && physPath != cand.physKey {
+		// Directory symlink retargeted away from the originally created file.
+		return builtOutputReclaimDone
+	}
+	manifestReferencesPath := func(m *Manifest, relPath, targetPhys string) bool {
 		if m == nil {
 			return false
 		}
-		for _, existing := range m.Segments {
+		dirCache := make(map[string]string, 4)
+		check := func(existing SegmentRef) bool {
+			if existing.Path == "" {
+				return false
+			}
 			if existing.Path == relPath {
+				return true
+			}
+			existingPhys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, existing.Path, dirCache, nil)
+			if physErr != nil {
+				return true // fail closed
+			}
+			return existingPhys == targetPhys
+		}
+		for _, existing := range m.Segments {
+			if check(existing) {
 				return true
 			}
 		}
 		for _, existing := range m.Retired {
-			if existing.Path == relPath {
+			if check(existing) {
 				return true
 			}
 		}
 		return false
 	}
-	if manifestReferencesPath(manifest, normRel) {
-		return
+	if manifestReferencesPath(manifest, normRel, physPath) {
+		return builtOutputReclaimDone
+	}
+	if !isOutputOwnershipReclaimable(canonRoot, physPath, cand.ownerEpoch) {
+		return builtOutputReclaimDone
 	}
 	// Require exclusive history retirement admission before inspecting/unlinking
 	// so pinned historical readers (PinHistoryReadView) cannot lose files after
 	// a complete-manifest replacement. Preserves historyRetirement -> manifestPublicationMu.
 	releaseRetirement, acquired := tryHistoryRetirement()
 	if !acquired {
-		return
+		return builtOutputReclaimRetry
 	}
 	defer releaseRetirement()
 	manifestPublicationMu.Lock()
@@ -381,46 +421,69 @@ func removeUnreferencedBuiltRoutingFile(dir string, manifest *Manifest, ref Segm
 	// Confirm root manifest and published-manifest directory durability before
 	// trusting a visible replacement manifest or expiration's absence of normRel.
 	if err := syncSnapshotDir(canonRoot); err != nil {
-		return
+		return builtOutputReclaimRetry
 	}
 	if err := syncPublishedSnapshotManifestsDir(canonRoot); err != nil {
-		return
+		return builtOutputReclaimRetry
 	}
-	if refs, err := lookupProtectedPathRefsLocked(canonRoot, normRel, true); err != nil || len(refs) > 0 {
-		return
+	if refs, err := lookupProtectedPathRefsLocked(canonRoot, normRel, true); err != nil {
+		return builtOutputReclaimRetry
+	} else if len(refs) > 0 {
+		return builtOutputReclaimDone
+	}
+	if !isOutputOwnershipReclaimable(canonRoot, physPath, cand.ownerEpoch) {
+		return builtOutputReclaimDone
 	}
 	endDelete, ok := beginPendingOutputDelete(canonRoot, normRel)
 	if !ok {
-		return
+		return builtOutputReclaimRetry
 	}
 	defer endDelete()
-	_, full, pathErr := validateNoSymlinkRelativePath(canonRoot, normRel)
+	_, _, curPhys, pathErr := resolveValidatedSnapshotPath(canonRoot, normRel)
 	if pathErr != nil {
-		return
+		return builtOutputReclaimDone
+	}
+	if curPhys != physPath {
+		return builtOutputReclaimDone
 	}
 	// Authenticate on-disk file identity under beginPendingOutputDelete so an
 	// ownership ABA race (another writer installing replacement bytes at normRel
 	// between releasing this builder's pending pin and acquiring delete
 	// ownership) can never unlink the other writer's output.
-	info, statErr := os.Lstat(full)
-	if statErr != nil || !info.Mode().IsRegular() {
-		return
+	info, statErr := os.Lstat(curPhys)
+	if os.IsNotExist(statErr) {
+		clearOutputOwnershipIfMatch(canonRoot, curPhys, cand.ownerEpoch)
+		return builtOutputReclaimDone
+	}
+	if statErr != nil {
+		return builtOutputReclaimRetry
+	}
+	if !info.Mode().IsRegular() {
+		return builtOutputReclaimDone
 	}
 	if ref.Size > 0 && uint64(info.Size()) != ref.Size {
-		return
+		return builtOutputReclaimDone
 	}
 	if strings.TrimSpace(ref.Checksum) != "" {
-		actualSize, actualChecksum, metaErr := stateDomainChangeBinaryFileMetadata(full)
+		actualSize, actualChecksum, _, _, metaErr := hashImmutableSnapshotFileWithFingerprint(curPhys)
 		if metaErr != nil {
-			return
+			if os.IsNotExist(metaErr) {
+				clearOutputOwnershipIfMatch(canonRoot, curPhys, cand.ownerEpoch)
+				return builtOutputReclaimDone
+			}
+			return builtOutputReclaimRetry
 		}
 		if (ref.Size > 0 && actualSize != ref.Size) || !strings.EqualFold(actualChecksum, ref.Checksum) {
-			return
+			return builtOutputReclaimDone
 		}
 	}
 	finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
 	defer finishEvict()
-	_ = os.Remove(full)
+	if rmErr := os.Remove(curPhys); rmErr != nil && !os.IsNotExist(rmErr) {
+		return builtOutputReclaimRetry
+	}
+	clearOutputOwnershipIfMatch(canonRoot, curPhys, cand.ownerEpoch)
+	return builtOutputReclaimDone
 }
 
 func historyRoutingMagicMatches(kind SegmentKind, magic []byte) bool {

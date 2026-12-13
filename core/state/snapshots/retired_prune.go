@@ -68,13 +68,49 @@ func PruneRetiredSegmentFilesContextWithVerifier(ctx context.Context, dir string
 	return pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx, dir, verifyActive, syncSnapshotDir)
 }
 
-func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir string, verifyActive ActiveManifestVerifier, syncDir func(string) error) (*PruneRetiredSegmentFilesResult, error) {
+func withColdGCLeases(manager interface {
+	WithColdGCLease([32]byte, func() error) (bool, error)
+}, ids [][32]byte, fn func() error) (bool, error) {
+	if len(ids) == 0 {
+		return false, nil
+	}
+	var run func(idx int) (bool, error)
+	run = func(idx int) (bool, error) {
+		if idx == len(ids) {
+			if err := fn(); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+		var innerRemoved bool
+		var innerErr error
+		granted, err := manager.WithColdGCLease(ids[idx], func() error {
+			innerRemoved, innerErr = run(idx + 1)
+			return innerErr
+		})
+		if err != nil {
+			return false, err
+		}
+		if !granted || !innerRemoved {
+			return false, nil
+		}
+		return true, nil
+	}
+	return run(0)
+}
+
+func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir string, verifyActive ActiveManifestVerifier, syncDir func(string) error) (res *PruneRetiredSegmentFilesResult, retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if syncDir == nil {
 		syncDir = syncSnapshotDir
 	}
+	defer func() {
+		if retErr == nil && res != nil && !res.DeferredForReaders && !res.DeferredForStaging && dir != "" {
+			drainAbandonedBuiltOutputs(dir)
+		}
+	}()
 	binding, staging := historyStagingRetentionFor(dir)
 	if staging {
 		if !binding.isReady() {
@@ -101,10 +137,14 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	if dir == "" {
 		return nil, errors.New("snapshots: retired segment prune directory is empty")
 	}
+	canonRoot, err := resolveSnapshotRootStrict(dir)
+	if err != nil {
+		return nil, err
+	}
 	// Read manifest.json ONCE into a single immutable byte snapshot and derive
 	// the digest, inspected manifest, and staging retirement identities from
 	// that exact snapshot (eliminating multi-read A -> B -> A mismatch).
-	rawManifest, err := os.ReadFile(filepath.Join(dir, ManifestFile))
+	rawManifest, err := os.ReadFile(filepath.Join(canonRoot, ManifestFile))
 	if err != nil {
 		return nil, err
 	}
@@ -114,7 +154,7 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 		return nil, err
 	}
 
-	inspection, err := inspectRetiredSegmentFilesFromManifest(ctx, dir, snapshotManifest, "retired prune", verifyActive)
+	inspection, err := inspectRetiredSegmentFilesFromManifest(ctx, canonRoot, snapshotManifest, "retired prune", verifyActive)
 	if err != nil {
 		return nil, err
 	}
@@ -129,15 +169,38 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	}
 	var retiredIDs map[string][32]byte
 	var stateHistoryPaths map[string]struct{}
+	var stateHistoryPhysIDs map[string][][32]byte
+	var stateHistoryPhysUnknown map[string]bool
 	if staging {
 		retiredIDs, _, err = retiredHistoryStagingTrios(snapshotManifest)
 		if err != nil {
 			return result, err
 		}
 		stateHistoryPaths = make(map[string]struct{})
+		stateHistoryPhysIDs = make(map[string][][32]byte)
+		stateHistoryPhysUnknown = make(map[string]bool)
+		dirCache := make(map[string]string, 8)
 		for _, ref := range snapshotManifest.Retired {
 			if ref.NormalizedDataset() == SegmentDatasetStateDomainChange && (ref.Kind == SegmentHistory || ref.Kind == SegmentInverted || ref.Kind == SegmentAccessor) {
 				stateHistoryPaths[ref.Path] = struct{}{}
+				phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, dirCache, nil)
+				if physErr != nil {
+					return result, fmt.Errorf("snapshots: resolve retired staged segment %q: %w", ref.Path, physErr)
+				}
+				if id, known := retiredIDs[ref.Path]; known {
+					dup := false
+					for _, existing := range stateHistoryPhysIDs[phys] {
+						if existing == id {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						stateHistoryPhysIDs[phys] = append(stateHistoryPhysIDs[phys], id)
+					}
+				} else {
+					stateHistoryPhysUnknown[phys] = true
+				}
 			}
 		}
 	}
@@ -162,11 +225,11 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	defer release()
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
-	if !staging && historyStagingColdRetentionActive(dir) {
+	if !staging && historyStagingColdRetentionActive(canonRoot) {
 		result.DeferredForStaging = true
 		return result, nil
 	}
-	currentRawManifest, err := os.ReadFile(filepath.Join(dir, ManifestFile))
+	currentRawManifest, err := os.ReadFile(filepath.Join(canonRoot, ManifestFile))
 	if err != nil || sha256.Sum256(currentRawManifest) != manifestDigest {
 		result.DeferredForReaders = true
 		return result, nil
@@ -177,32 +240,50 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 		return result, nil
 	}
 	liveActive := make(map[string]struct{}, len(liveManifest.Segments))
+	liveActivePhys := make(map[string]struct{}, len(liveManifest.Segments))
+	liveDirCache := make(map[string]string, 8)
 	for _, ref := range liveManifest.Segments {
-		if ref.Path != "" {
-			liveActive[ref.Path] = struct{}{}
+		if ref.Path == "" {
+			continue
 		}
+		liveActive[ref.Path] = struct{}{}
+		phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, liveDirCache, nil)
+		if physErr != nil {
+			return result, fmt.Errorf("snapshots: resolve active segment %q before retired prune: %w", ref.Path, physErr)
+		}
+		liveActivePhys[phys] = struct{}{}
 	}
 	// Confirm the authoritative on-disk manifest is durably synced before
 	// unlinking any retired inputs, covering both staged and non-staged dirs
 	// after a prior post-rename syncDir failure.
-	if err := syncDir(dir); err != nil {
+	if err := syncDir(canonRoot); err != nil {
 		return result, err
 	}
-	if err := syncPublishedSnapshotManifestsDir(dir); err != nil {
+	if err := syncPublishedSnapshotManifestsDir(canonRoot); err != nil {
 		return result, fmt.Errorf("snapshots: sync published manifests before retired prune: %w", err)
 	}
-	if hasPendingSnapshotBuild(dir) {
+	if hasPendingSnapshotBuild(canonRoot) {
 		result.DeferredForReaders = true
 		return result, nil
 	}
 	publishedActive := make(map[string]struct{})
-	published, err := LoadPublishedSnapshotManifests(dir)
+	publishedActivePhys := make(map[string]struct{})
+	published, err := LoadPublishedSnapshotManifests(canonRoot)
 	if err != nil {
 		return result, fmt.Errorf("snapshots: recheck published manifest leases before retired prune: %w", err)
 	}
+	pubDirCache := make(map[string]string, 8)
 	for _, generation := range published {
 		for _, ref := range generation.Manifest.Segments {
+			if ref.Path == "" {
+				continue
+			}
 			publishedActive[ref.Path] = struct{}{}
+			phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, pubDirCache, nil)
+			if physErr != nil {
+				return result, fmt.Errorf("snapshots: resolve published segment %q before retired prune: %w", ref.Path, physErr)
+			}
+			publishedActivePhys[phys] = struct{}{}
 		}
 	}
 
@@ -218,25 +299,60 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 			result.FilesSkippedPublished++
 			continue
 		}
+		normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, file.Path)
+		if pathErr != nil {
+			return result, fmt.Errorf("snapshots: validate retired segment %q before remove: %w", file.Path, pathErr)
+		}
+		if _, activeNow := liveActivePhys[physPath]; activeNow {
+			result.FilesSkippedActive++
+			continue
+		}
+		if _, protected := publishedActivePhys[physPath]; protected {
+			result.FilesSkippedPublished++
+			continue
+		}
 		if err := func() error {
-			endDelete, canDelete := beginPendingOutputDelete(dir, file.Path)
+			endDelete, canDelete := beginPendingOutputDelete(canonRoot, normRel)
 			if !canDelete {
 				result.DeferredForReaders = true
 				return nil
 			}
 			defer endDelete()
 			if staging {
-				if _, isHistory := stateHistoryPaths[file.Path]; isHistory {
-					id, known := retiredIDs[file.Path]
-					if !known {
+				_, isLexHistory := stateHistoryPaths[file.Path]
+				physIDs := stateHistoryPhysIDs[physPath]
+				if isLexHistory || len(physIDs) > 0 || stateHistoryPhysUnknown[physPath] {
+					if stateHistoryPhysUnknown[physPath] {
+						result.DeferredForStaging = true
+						return nil
+					}
+					ids := append([][32]byte(nil), physIDs...)
+					if isLexHistory {
+						id, known := retiredIDs[file.Path]
+						if !known {
+							result.DeferredForStaging = true
+							return nil
+						}
+						dup := false
+						for _, existing := range ids {
+							if existing == id {
+								dup = true
+								break
+							}
+						}
+						if !dup {
+							ids = append(ids, id)
+						}
+					}
+					if len(ids) == 0 {
 						result.DeferredForStaging = true
 						return nil
 					}
 					var missing bool
-					removed, err := binding.manager.WithColdGCLease(id, func() error {
-						finishEvict := beginEvictImmutableReadCachesForPath(dir, file.Path)
+					removed, err := withColdGCLeases(binding.manager, ids, func() error {
+						finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
 						defer finishEvict()
-						if err := os.Remove(filepath.Join(dir, file.Path)); err != nil {
+						if err := os.Remove(physPath); err != nil {
 							if os.IsNotExist(err) {
 								missing = true
 								return nil
@@ -262,9 +378,9 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 					return nil
 				}
 			}
-			finishEvict := beginEvictImmutableReadCachesForPath(dir, file.Path)
+			finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
 			defer finishEvict()
-			if err := os.Remove(filepath.Join(dir, file.Path)); err != nil {
+			if err := os.Remove(physPath); err != nil {
 				if os.IsNotExist(err) {
 					result.FilesMissing++
 					return nil
@@ -317,22 +433,48 @@ func inspectRetiredSegmentFilesFromManifest(ctx context.Context, dir string, man
 		return result, nil
 	}
 
+	canonRoot, err := resolveSnapshotRootStrict(dir)
+	if err != nil {
+		return nil, err
+	}
+
 	active := make(map[string]struct{}, len(manifest.Segments))
+	activePhys := make(map[string]struct{}, len(manifest.Segments))
+	activeDirCache := make(map[string]string, 8)
 	for _, ref := range manifest.Segments {
+		if ref.Path == "" {
+			continue
+		}
 		active[ref.Path] = struct{}{}
+		phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, activeDirCache, nil)
+		if physErr != nil {
+			return nil, fmt.Errorf("snapshots: resolve active segment %q before %s: %w", ref.Path, operation, physErr)
+		}
+		activePhys[phys] = struct{}{}
 	}
 	publishedActive := make(map[string]struct{})
-	published, err := LoadPublishedSnapshotManifests(dir)
+	publishedActivePhys := make(map[string]struct{})
+	published, err := LoadPublishedSnapshotManifests(canonRoot)
 	if err != nil {
 		return nil, fmt.Errorf("snapshots: load published manifest leases before %s: %w", operation, err)
 	}
+	pubDirCache := make(map[string]string, 8)
 	for _, generation := range published {
 		for _, ref := range generation.Manifest.Segments {
+			if ref.Path == "" {
+				continue
+			}
 			publishedActive[ref.Path] = struct{}{}
+			phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, pubDirCache, nil)
+			if physErr != nil {
+				return nil, fmt.Errorf("snapshots: resolve published segment %q before %s: %w", ref.Path, operation, physErr)
+			}
+			publishedActivePhys[phys] = struct{}{}
 		}
 	}
 
 	seenRetired := make(map[string]struct{}, len(manifest.Retired))
+	seenRetiredPhys := make(map[string]struct{}, len(manifest.Retired))
 	for _, ref := range manifest.Retired {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -345,13 +487,28 @@ func inspectRetiredSegmentFilesFromManifest(ctx context.Context, dir string, man
 			result.FilesSkippedPublished++
 			continue
 		}
+		_, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
+		if pathErr != nil {
+			return result, fmt.Errorf("snapshots: validate retired segment %q before %s: %w", ref.Path, operation, pathErr)
+		}
+		if _, ok := activePhys[physPath]; ok {
+			result.FilesSkippedActive++
+			continue
+		}
+		if _, ok := publishedActivePhys[physPath]; ok {
+			result.FilesSkippedPublished++
+			continue
+		}
 		if _, ok := seenRetired[ref.Path]; ok {
 			continue
 		}
+		if _, ok := seenRetiredPhys[physPath]; ok {
+			continue
+		}
 		seenRetired[ref.Path] = struct{}{}
+		seenRetiredPhys[physPath] = struct{}{}
 
-		abs := filepath.Join(dir, ref.Path)
-		stat, err := os.Lstat(abs)
+		stat, err := os.Lstat(physPath)
 		if os.IsNotExist(err) {
 			result.FilesMissing++
 			continue

@@ -254,13 +254,9 @@ func buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(ctx 
 		// Release only THIS build's pending pin before coordinated ownership-aware
 		// cleanup, reclaiming ONLY newly created outputs (preserving any
 		// pre-existing identical reused files).
-		created := localPending.CreatedRefs()
+		created := localPending.CreatedCandidates()
 		localPending.Release()
-		for _, output := range created {
-			if output.Path != "" {
-				queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, output)
-			}
-		}
+		queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, nil, created...)
 	}()
 
 	localCtx := withExistingPendingOutputScope(ctx, localPending)

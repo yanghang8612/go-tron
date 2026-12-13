@@ -372,11 +372,9 @@ func writeStateDomainChangeBinaryFilesWithAccessor(dir string, ref SegmentRef, c
 			localPending.Release()
 			return
 		}
-		created := localPending.CreatedRefs()
+		created := localPending.CreatedCandidates()
 		localPending.Release()
-		for _, output := range created {
-			removeUnreferencedBuiltRoutingFile(dir, nil, output)
-		}
+		reclaimUnreferencedBuiltOutputs(dir, nil, created...)
 	}()
 	if err := writeStateDomainChangeBinaryFileInDir(dir, segRef.Path, segmentData, localPending); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
@@ -472,9 +470,13 @@ func writeStateDomainChangeBinaryCompressedSegmentFiles(dir string, ref SegmentR
 	if err := compressHistoryBlobToFile(tmpAbs, segmentData); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
-	size, checksum, err := stateDomainChangeBinaryFileMetadata(tmpAbs)
+	size, checksum, srcFP, srcFPStable, err := hashImmutableSnapshotFileWithFingerprint(tmpAbs)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
+	}
+	var srcAuth *verifiedSnapshotFileFingerprint
+	if srcFPStable {
+		srcAuth = &srcFP
 	}
 	segRef.Size = size
 	segRef.Checksum = checksum
@@ -489,13 +491,11 @@ func writeStateDomainChangeBinaryCompressedSegmentFiles(dir string, ref SegmentR
 			localPending.Release()
 			return
 		}
-		created := localPending.CreatedRefs()
+		created := localPending.CreatedCandidates()
 		localPending.Release()
-		for _, output := range created {
-			removeUnreferencedBuiltRoutingFile(dir, nil, output)
-		}
+		reclaimUnreferencedBuiltOutputs(dir, nil, created...)
 	}()
-	if _, err := installImmutableSnapshotFile(dir, segRef.Path, tmpAbs, segRef.Size, segRef.Checksum, localPending); err != nil {
+	if _, err := installImmutableSnapshotFileWithAuth(dir, segRef.Path, tmpAbs, segRef.Size, segRef.Checksum, localPending, "", srcAuth); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
 
@@ -1108,21 +1108,21 @@ func writeCompactedStateDomainChangeBinaryFiles(ctx context.Context, dir string,
 		// Release only this build's pin before coordinated ownership-aware cleanup
 		// and reclaim ONLY newly created outputs (never pre-existing reused files,
 		// active inputs, published catalogs, or concurrent peer pending outputs).
-		created := localPending.CreatedRefs()
+		created := localPending.CreatedCandidates()
 		localPending.Release()
 		for _, output := range created {
-			if output.Path == "" {
+			if output.ref.Path == "" {
 				continue
 			}
 			activeInput := false
 			for _, candidate := range selection.candidates {
-				activeInput = activeInput || output.Path == candidate.history.Path
+				activeInput = activeInput || output.ref.Path == candidate.history.Path
 				for _, companion := range candidate.companions {
-					activeInput = activeInput || output.Path == companion.Path
+					activeInput = activeInput || output.ref.Path == companion.Path
 				}
 			}
 			if !activeInput {
-				queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, output)
+				queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, nil, output)
 			}
 		}
 	}()

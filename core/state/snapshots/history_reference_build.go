@@ -291,13 +291,9 @@ func BuildStateHistoryReferenceTrioReadContext(ctx context.Context, view rawdb.S
 			localPending.Release()
 			return
 		}
-		created := localPending.CreatedRefs()
+		created := localPending.CreatedCandidates()
 		localPending.Release()
-		for _, output := range created {
-			if output.Path != "" {
-				queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, output)
-			}
-		}
+		queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, nil, created...)
 	}()
 
 	localCtx := withExistingPendingOutputScope(ctx, localPending)

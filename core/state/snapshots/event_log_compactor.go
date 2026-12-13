@@ -199,12 +199,10 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 			pending.Release()
 			return
 		}
-		created := pending.CreatedRefs()
+		created := pending.CreatedCandidates()
 		pending.Release()
 		releaseReader()
-		for _, out := range created {
-			removeUnreferencedBuiltRoutingFile(dir, manifest, out)
-		}
+		reclaimUnreferencedBuiltOutputs(dir, manifest, created...)
 	}()
 	endBuild := beginPendingSnapshotBuild(dir)
 	defer endBuild()
@@ -900,35 +898,57 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
 
-	manifest, err := loadProductionManifestReadOnly(dir)
+	canonRoot, err := resolveSnapshotRootStrict(dir)
 	if err != nil {
 		return nil, err
 	}
-	if err := syncDir(dir); err != nil {
+	manifest, err := loadProductionManifestReadOnly(canonRoot)
+	if err != nil {
 		return nil, err
 	}
-	if err := syncPublishedSnapshotManifestsDir(dir); err != nil {
+	if err := syncDir(canonRoot); err != nil {
+		return nil, err
+	}
+	if err := syncPublishedSnapshotManifestsDir(canonRoot); err != nil {
 		return nil, fmt.Errorf("snapshots: sync published manifests before event-log cleanup: %w", err)
 	}
-	if hasPendingSnapshotBuild(dir) {
+	if hasPendingSnapshotBuild(canonRoot) {
 		return nil, nil
 	}
 	keep := make(map[string]struct{}, len(manifest.Segments)+len(newRefs))
-	for _, ref := range manifest.Segments {
+	keepPhys := make(map[string]struct{}, len(manifest.Segments)+len(newRefs))
+	keepDirCache := make(map[string]string, 8)
+	addKeep := func(ref SegmentRef) error {
+		if ref.Path == "" {
+			return nil
+		}
 		keep[ref.Path] = struct{}{}
+		phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, keepDirCache, nil)
+		if physErr != nil {
+			return fmt.Errorf("snapshots: resolve active segment %q before event-log cleanup: %w", ref.Path, physErr)
+		}
+		keepPhys[phys] = struct{}{}
+		return nil
 	}
-	for _, ref := range newRefs {
-		if ref.Path != "" {
-			keep[ref.Path] = struct{}{}
+	for _, ref := range manifest.Segments {
+		if err := addKeep(ref); err != nil {
+			return nil, err
 		}
 	}
-	published, err := LoadPublishedSnapshotManifests(dir)
+	for _, ref := range newRefs {
+		if err := addKeep(ref); err != nil {
+			return nil, err
+		}
+	}
+	published, err := LoadPublishedSnapshotManifests(canonRoot)
 	if err != nil {
 		return nil, fmt.Errorf("snapshots: load published manifest leases before event-log cleanup: %w", err)
 	}
 	for _, generation := range published {
 		for _, ref := range generation.Manifest.Segments {
-			keep[ref.Path] = struct{}{}
+			if err := addKeep(ref); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -940,16 +960,22 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 		if _, protected := keep[ref.Path]; protected {
 			continue
 		}
+		normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
+		if pathErr != nil {
+			return deleted, fmt.Errorf("snapshots: validate obsolete event-log file %q before remove: %w", ref.Path, pathErr)
+		}
+		if _, protected := keepPhys[physPath]; protected {
+			continue
+		}
 		if err := func() error {
-			endDelete, canDelete := beginPendingOutputDelete(dir, ref.Path)
+			endDelete, canDelete := beginPendingOutputDelete(canonRoot, normRel)
 			if !canDelete {
 				return nil
 			}
 			defer endDelete()
-			finishEvict := beginEvictImmutableReadCachesForPath(dir, ref.Path)
+			finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
 			defer finishEvict()
-			abs := filepath.Join(dir, ref.Path)
-			if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+			if err := os.Remove(physPath); err != nil && !os.IsNotExist(err) {
 				return fmt.Errorf("snapshots: remove obsolete event-log file %q: %w", ref.Path, err)
 			}
 			deleted[ref.Path] = struct{}{}

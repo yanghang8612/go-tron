@@ -269,34 +269,65 @@ func isolateHistoryStagingResetColdTailWithSync(ctx context.Context, dir string,
 	defer releasePublication()
 	binding.mu.Lock()
 	defer binding.mu.Unlock()
+	// Serialize reset-epoch manifest load, construction, and publication with
+	// both shared progress stage writers and ordinary manifest publishers so
+	// concurrent additive publications cannot be overwritten and pre-reset
+	// runners observe the new epoch atomically.
+	// Canonical lock order: binding.publication -> binding.mu -> manifestProgressStageWriteMu -> manifestPublicationMu.
+	manifestProgressStageWriteMu.Lock()
+	defer manifestProgressStageWriteMu.Unlock()
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+
+	intent, present, err = manager.ReadResetIntent()
+	if err != nil {
+		return err
+	}
+	if !present {
+		return nil
+	}
+	if !intent.Complete {
+		return rawdb.ErrHistoryStagingResetting
+	}
+	epoch, err = manager.CurrentEpoch()
+	if err != nil || epoch != intent.NewEpoch {
+		return rawdb.ErrHistoryStagingConflict
+	}
+
 	manifest, err := LoadProductionManifest(dir)
 	if os.IsNotExist(err) {
 		manifest = nil
 	} else if err != nil {
-		binding.ready = false
+		binding.setReadyLocked(false)
 		return err
 	}
 	if manifest != nil {
 		if err := manifest.ValidateChainIdentity(expectedChain); err != nil {
-			binding.ready = false
+			binding.setReadyLocked(false)
 			return err
 		}
 	}
 	if manifest != nil && manifest.HistoryStagingResetEpoch > epoch {
-		binding.ready = false
+		binding.setReadyLocked(false)
 		return rawdb.ErrHistoryStagingConflict
 	}
 	if manifest != nil && manifest.HistoryStagingResetEpoch == epoch {
 		// A previous quarantine rename may have succeeded before directory fsync
-		// failed. Reconfirm manifest directory durability before restoring readiness.
+		// failed. Reconfirm manifest directory durability and cold binding
+		// coverage before restoring readiness.
 		if err := syncDir(dir); err != nil {
-			binding.ready = false
+			binding.setReadyLocked(false)
 			return err
 		}
-		binding.ready = true
+		ready, readyErr := binding.verifyReadyForManifest(ctx, manifest)
+		if readyErr != nil {
+			binding.setReadyLocked(false)
+			return readyErr
+		}
+		binding.setReadyLocked(ready)
 		return nil
 	}
-	binding.ready = false
+	binding.setReadyLocked(false)
 	if err := manager.VerifyReplayRouteCoverage(epoch, intent.TargetHeight); err != nil {
 		return err
 	}
@@ -329,17 +360,15 @@ func isolateHistoryStagingResetColdTailWithSync(ctx context.Context, dir string,
 		next.Progress.HotPruneBlockNum = 0
 		next.Progress.StateChangeIndexPruneBlockNum = 0
 	}
-	// Serialize reset-epoch manifest publication with shared progress stage
-	// writers so pre-reset runners either complete before the reset epoch
-	// commits or observe the new epoch and skip writing cleared pre-reset rows.
-	// Lock order: binding.publication -> binding.mu -> manifestProgressStageWriteMu -> manifestPublicationMu.
-	manifestProgressStageWriteMu.Lock()
-	pubErr := publishManifestCoordinatedWithSync(dir, next, syncDir)
-	manifestProgressStageWriteMu.Unlock()
-	if pubErr != nil {
-		return pubErr
+	if err := publishManifestLockedWithSyncMode(dir, next, syncDir, true); err != nil {
+		return err
 	}
-	binding.ready = true
+	ready, readyErr := binding.verifyReadyForManifest(ctx, next)
+	if readyErr != nil {
+		binding.setReadyLocked(false)
+		return readyErr
+	}
+	binding.setReadyLocked(ready)
 	return nil
 }
 
@@ -462,7 +491,7 @@ func reconcileHistoryStagingColdDependenciesWithSync(ctx context.Context, dir st
 	if err != nil {
 		return err
 	}
-	binding.ready = false
+	binding.setReadyLocked(false)
 	// A previous manifest rename may have succeeded before directory fsync
 	// failed. Confirm directory durability BEFORE rebinding hot dependencies
 	// and restoring readiness so retired-file pruning cannot unlink inputs ahead
@@ -473,11 +502,13 @@ func reconcileHistoryStagingColdDependenciesWithSync(ctx context.Context, dir st
 	if err := reconcileHistoryStagingColdDependencies(ctx, dir, manifest, binding.manager); err != nil {
 		return err
 	}
-	binding.ready, err = binding.resetColdIsolated(manifest)
+	ready, err := binding.verifyReadyForManifest(ctx, manifest)
 	if err != nil {
+		binding.setReadyLocked(false)
 		return err
 	}
-	if !binding.ready {
+	binding.setReadyLocked(ready)
+	if !ready {
 		return errors.New("snapshots: reset cold tail isolation pending")
 	}
 	return nil

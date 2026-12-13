@@ -371,9 +371,13 @@ func writeLatestBinarySegmentWithCompanionsContext(ctx context.Context, dir stri
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
 
-	size, checksum, checksumBytes, err := latestBinaryFileMetadataContext(ctx, tmpName)
+	size, checksum, checksumBytes, srcFP, srcFPStable, err := latestBinaryFileMetadataWithFingerprintContext(ctx, tmpName)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
+	}
+	var srcAuth *verifiedSnapshotFileFingerprint
+	if srcFPStable {
+		srcAuth = &srcFP
 	}
 	// The rename is the first durable publication point. Honor shutdown before
 	// crossing it so canceled builds leave only deferred-cleaned temp files.
@@ -408,13 +412,11 @@ func writeLatestBinarySegmentWithCompanionsContext(ctx context.Context, dir stri
 			localPending.Release()
 			return
 		}
-		created := localPending.CreatedRefs()
+		created := localPending.CreatedCandidates()
 		localPending.Release()
-		for _, createdRef := range created {
-			queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, createdRef)
-		}
+		queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, nil, created...)
 	}()
-	if outcome, err := installImmutableSnapshotFile(dir, segRef.Path, tmpName, size, checksum, pendingOutputScopeFromContext(installCtx)); err != nil {
+	if outcome, err := installImmutableSnapshotFileWithAuth(dir, segRef.Path, tmpName, size, checksum, pendingOutputScopeFromContext(installCtx), "", srcAuth); err != nil {
 		if outcome.Created {
 			return segRef, SegmentRef{}, SegmentRef{}, err
 		}
@@ -1148,16 +1150,20 @@ func writeLatestBinaryAccessorFromOffsetsFileContext(ctx context.Context, dir st
 	if err := tmp.Close(); err != nil {
 		return SegmentRef{}, err
 	}
-	size, checksum, _, err := latestBinaryFileMetadataContext(ctx, tmpName)
+	size, checksum, _, srcFP, srcFPStable, err := latestBinaryFileMetadataWithFingerprintContext(ctx, tmpName)
 	if err != nil {
 		return SegmentRef{}, err
+	}
+	var srcAuth *verifiedSnapshotFileFingerprint
+	if srcFPStable {
+		srcAuth = &srcFP
 	}
 	accessorRef.Size = size
 	accessorRef.Checksum = checksum
 	if err := contextError(ctx); err != nil {
 		return SegmentRef{}, err
 	}
-	if outcome, err := installImmutableSnapshotFile(dir, accessorRef.Path, tmpName, size, checksum, pendingOutputScopeFromContext(ctx)); err != nil {
+	if outcome, err := installImmutableSnapshotFileWithAuth(dir, accessorRef.Path, tmpName, size, checksum, pendingOutputScopeFromContext(ctx), "", srcAuth); err != nil {
 		if outcome.Created {
 			return accessorRef, err
 		}
@@ -1288,16 +1294,20 @@ func writeLatestBinaryBTreeFromTempFilesContext(ctx context.Context, dir string,
 	if err := tmp.Close(); err != nil {
 		return SegmentRef{}, err
 	}
-	size, checksum, _, err := latestBinaryFileMetadataContext(ctx, tmpName)
+	size, checksum, _, srcFP, srcFPStable, err := latestBinaryFileMetadataWithFingerprintContext(ctx, tmpName)
 	if err != nil {
 		return SegmentRef{}, err
+	}
+	var srcAuth *verifiedSnapshotFileFingerprint
+	if srcFPStable {
+		srcAuth = &srcFP
 	}
 	btreeRef.Size = size
 	btreeRef.Checksum = checksum
 	if err := contextError(ctx); err != nil {
 		return SegmentRef{}, err
 	}
-	if outcome, err := installImmutableSnapshotFile(dir, btreeRef.Path, tmpName, size, checksum, pendingOutputScopeFromContext(ctx)); err != nil {
+	if outcome, err := installImmutableSnapshotFileWithAuth(dir, btreeRef.Path, tmpName, size, checksum, pendingOutputScopeFromContext(ctx), "", srcAuth); err != nil {
 		if outcome.Created {
 			return btreeRef, err
 		}
@@ -2618,20 +2628,49 @@ func latestBinaryFileMetadata(path string) (uint64, string, [sha256.Size]byte, e
 }
 
 func latestBinaryFileMetadataContext(ctx context.Context, path string) (uint64, string, [sha256.Size]byte, error) {
+	size, checksum, sum, _, _, err := latestBinaryFileMetadataWithFingerprintContext(ctx, path)
+	return size, checksum, sum, err
+}
+
+func latestBinaryFileMetadataWithFingerprintContext(ctx context.Context, path string) (uint64, string, [sha256.Size]byte, verifiedSnapshotFileFingerprint, bool, error) {
 	var checksum [sha256.Size]byte
+	lstatPre, err := os.Lstat(path)
+	if err != nil {
+		return 0, "", checksum, verifiedSnapshotFileFingerprint{}, false, err
+	}
+	if !lstatPre.Mode().IsRegular() {
+		return 0, "", checksum, verifiedSnapshotFileFingerprint{}, false, fmt.Errorf("snapshots: %q is not a regular file", path)
+	}
 	file, err := os.Open(path)
 	if err != nil {
-		return 0, "", checksum, err
+		return 0, "", checksum, verifiedSnapshotFileFingerprint{}, false, err
 	}
 	defer file.Close()
+	preStat, err := file.Stat()
+	if err != nil {
+		return 0, "", checksum, verifiedSnapshotFileFingerprint{}, false, err
+	}
+	if !preStat.Mode().IsRegular() || !os.SameFile(lstatPre, preStat) {
+		return 0, "", checksum, verifiedSnapshotFileFingerprint{}, false, fmt.Errorf("snapshots: file %q changed identity before hashing", path)
+	}
+	preFP := snapshotFileFingerprint(preStat)
 	hash := sha256.New()
 	size, err := io.Copy(hash, contextReader{ctx: ctx, r: file})
 	if err != nil {
-		return 0, "", checksum, err
+		return 0, "", checksum, verifiedSnapshotFileFingerprint{}, false, err
 	}
 	sum := hash.Sum(nil)
 	copy(checksum[:], sum)
-	return uint64(size), "sha256:" + hex.EncodeToString(sum), checksum, nil
+	postStat, postErr := file.Stat()
+	lstatPost, lErr := os.Lstat(path)
+	var lFP verifiedSnapshotFileFingerprint
+	stable := false
+	if postErr == nil && lErr == nil {
+		postFP := snapshotFileFingerprint(postStat)
+		lFP = snapshotFileFingerprint(lstatPost)
+		stable = preFP.same(postFP) && postFP.same(lFP)
+	}
+	return uint64(size), "sha256:" + hex.EncodeToString(sum), checksum, lFP, stable, nil
 }
 
 func writeLatestBinaryFileInDir(dir, relPath string, data []byte, ownerScope *pendingOutputScope) error {

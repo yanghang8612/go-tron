@@ -287,6 +287,66 @@ func manifestDisplacesActiveStagedHistory(prior, next *Manifest) bool {
 	return false
 }
 
+// checkStagedPublicationRetiredRetention verifies that an uncoordinated
+// publication on a staging-bound directory does not drop any recovery-critical
+// retired state-domain-change history trio that is still needed for rebind or
+// whose physical file has not yet been pruned after GC clearance.
+func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, binding *historyStagingRetentionBinding) error {
+	if prior == nil || next == nil || len(prior.Retired) == 0 {
+		return nil
+	}
+	var nextPresent map[string]SegmentRef
+	var retiredIDs map[string][32]byte
+	var retiredLoaded bool
+	for _, ref := range prior.Retired {
+		if ref.NormalizedDataset() != SegmentDatasetStateDomainChange || !isHistoryCoverageFamilyRef(ref) {
+			continue
+		}
+		if nextPresent == nil {
+			nextPresent = make(map[string]SegmentRef, len(next.Retired)+len(next.Segments))
+			for _, candidate := range next.Segments {
+				if candidate.NormalizedDataset() == SegmentDatasetStateDomainChange && isHistoryCoverageFamilyRef(candidate) {
+					nextPresent[candidate.Path] = candidate
+				}
+			}
+			for _, candidate := range next.Retired {
+				if candidate.NormalizedDataset() == SegmentDatasetStateDomainChange && isHistoryCoverageFamilyRef(candidate) {
+					nextPresent[candidate.Path] = candidate
+				}
+			}
+		}
+		if got, ok := nextPresent[ref.Path]; ok && got == ref {
+			continue
+		}
+		if binding == nil || binding.manager == nil || !binding.readyAtomic.Load() {
+			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops recovery-critical retired state-history segment %q while staging reconciliation is pending", ref.Path)
+		}
+		if !retiredLoaded {
+			var err error
+			retiredIDs, _, err = retiredHistoryStagingTrios(prior)
+			if err != nil {
+				return fmt.Errorf("snapshots: verify retired staged history trios before publication: %w", err)
+			}
+			retiredLoaded = true
+		}
+		id, known := retiredIDs[ref.Path]
+		if !known {
+			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops incomplete retired state-history segment %q", ref.Path)
+		}
+		canGC, err := binding.manager.CanGCCold(id)
+		if err != nil {
+			return fmt.Errorf("snapshots: verify staging GC eligibility for retired segment %q: %w", ref.Path, err)
+		}
+		if !canGC {
+			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops recovery-critical retired state-history segment %q still referenced by staging", ref.Path)
+		}
+		if _, statErr := os.Lstat(filepath.Join(dir, ref.Path)); !os.IsNotExist(statErr) {
+			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops retired state-history segment %q while file is still present on disk", ref.Path)
+		}
+	}
+	return nil
+}
+
 func publishManifestLockedWithSyncMode(dir string, manifest *Manifest, syncDir func(string) error, coordinatedStaging bool) error {
 	if manifest == nil {
 		return errors.New("snapshots: nil manifest")
@@ -307,7 +367,7 @@ func publishManifestLockedWithSyncMode(dir string, manifest *Manifest, syncDir f
 	if err := manifest.validate(true); err != nil {
 		return err
 	}
-	if historyStagingColdRetentionActive(dir) {
+	if binding, staged := historyStagingRetentionFor(dir); staged {
 		prior, err := LoadProductionManifest(dir)
 		if err != nil && !os.IsNotExist(err) {
 			return err
@@ -316,8 +376,24 @@ func publishManifestLockedWithSyncMode(dir string, manifest *Manifest, syncDir f
 			if manifest.HistoryStagingResetEpoch < prior.HistoryStagingResetEpoch {
 				return errors.New("snapshots: cold publication dropped durable history staging reset epoch")
 			}
-			if !coordinatedStaging && manifestDisplacesActiveStagedHistory(prior, manifest) {
-				return errors.New("snapshots: refusing uncoordinated publication that displaces active staged state-history segments")
+			if manifest.Generation < prior.Generation {
+				return fmt.Errorf("snapshots: refusing staged publication that regresses manifest generation %d below %d", manifest.Generation, prior.Generation)
+			}
+			if prior.Chain != nil {
+				if manifest.Chain == nil {
+					return errors.New("snapshots: refusing staged publication that drops manifest chain identity")
+				}
+				if err := manifest.ValidateChainIdentity(*prior.Chain); err != nil {
+					return fmt.Errorf("snapshots: refusing staged publication with conflicting chain identity: %w", err)
+				}
+			}
+			if !coordinatedStaging {
+				if manifestDisplacesActiveStagedHistory(prior, manifest) {
+					return errors.New("snapshots: refusing uncoordinated publication that displaces active staged state-history segments")
+				}
+				if err := checkStagedPublicationRetiredRetention(dir, prior, manifest, binding); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -359,6 +435,8 @@ func isManifestPostRenameSyncError(err error) bool {
 	return errors.As(err, &postRename)
 }
 
+var testWriteManifestPostRenameSyncHook func(string) error
+
 func writeManifestBytesWithSync(dir string, data []byte, syncDir func(string) error) error {
 	if syncDir == nil {
 		syncDir = syncSnapshotDir
@@ -383,10 +461,15 @@ func writeManifestBytesWithSync(dir string, data []byte, syncDir func(string) er
 	if err := os.Rename(tmpName, filepath.Join(dir, ManifestFile)); err != nil {
 		return err
 	}
+	bumpProductionManifestWriteEpoch()
 	// The manifest is the publication boundary for cold coverage. Persist the
 	// directory entry after the atomic rename before a caller may use that
 	// coverage to delete duplicate hot rows.
-	if err := syncDir(dir); err != nil {
+	if hook := testWriteManifestPostRenameSyncHook; hook != nil {
+		if err := hook(dir); err != nil {
+			return &manifestPostRenameSyncError{err: err}
+		}
+	} else if err := syncDir(dir); err != nil {
 		return &manifestPostRenameSyncError{err: err}
 	}
 	return nil

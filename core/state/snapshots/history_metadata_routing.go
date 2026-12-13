@@ -1367,11 +1367,9 @@ func coalesceMetadataHistoryRoutingContext(ctx context.Context, dir string, mani
 		// Release only this coalescing pass's pins before coordinated cleanup
 		// so only newly created unreferenced shards built in this pass are
 		// removed while pre-existing reused files or active peers stay intact.
-		created := localScope.CreatedRefs()
+		created := localScope.CreatedCandidates()
 		releaseLocalOnce()
-		for _, ref := range created {
-			queueOrRemoveUnreferencedBuiltOutput(ctx, dir, manifest, ref)
-		}
+		queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, manifest, created...)
 	}
 
 	for i := 0; i < len(pageIndices) && len(builtRefs) < maxShards && consumedPages < maxInputPages; {
@@ -1512,9 +1510,9 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 		coalesceScope := pendingOutputScopeFromContext(cctx)
 		defer releaseCoalesce()
 		cleanupCreated := func() {
-			created := coalesceScope.CreatedRefs()
+			created := coalesceScope.CreatedCandidates()
 			releaseCoalesce()
-			failedCleanup.Add(m, created...)
+			failedCleanup.AddCandidates(m, created...)
 		}
 		coalesced, ok, err := coalesceMetadataHistoryRoutingContext(
 			cctx,
@@ -1576,9 +1574,9 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 	pendingScope := pendingOutputScopeFromContext(ctx)
 	defer releasePending()
 	cleanupCreated := func() {
-		created := pendingScope.CreatedRefs()
+		created := pendingScope.CreatedCandidates()
 		releasePending()
-		failedCleanup.Add(m, created...)
+		failedCleanup.AddCandidates(m, created...)
 	}
 	ref, built, tailMode, err := buildMetadataHistoryRoutingInternal(ctx, dir, m, maxNew, start, &next, work, minTailRows, !busy)
 	if err == nil {

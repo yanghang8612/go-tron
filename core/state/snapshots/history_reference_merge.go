@@ -589,13 +589,9 @@ func compactStateDomainChangeReferenceHistoryProjectionContext(ctx context.Conte
 			localPending.Release()
 			return
 		}
-		created := localPending.CreatedRefs()
+		created := localPending.CreatedCandidates()
 		localPending.Release()
-		for _, outRef := range created {
-			if outRef.Path != "" {
-				queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, outRef)
-			}
-		}
+		queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, nil, created...)
 	}()
 
 	localCtx := withExistingPendingOutputScope(ctx, localPending)

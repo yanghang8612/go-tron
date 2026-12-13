@@ -150,11 +150,9 @@ func buildStateDomainChangeHistorySegmentsFromDBContext(ctx context.Context, db 
 	segRef, err := writeStateDomainChangeSegmentContext(writeCtx, dir, ref, changes, txRanges)
 	if err != nil {
 		if localScope != nil {
-			created := localScope.CreatedRefs()
+			created := localScope.CreatedCandidates()
 			localScope.Release()
-			for _, createdRef := range created {
-				queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, createdRef)
-			}
+			queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, nil, created...)
 		}
 		return nil, err
 	}

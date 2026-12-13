@@ -90,13 +90,11 @@ func MigrateEventLogsV4(dir string, opts EventLogV4MigrationOptions) (*EventLogV
 	pending := newPendingOutputScope(dir)
 	keepOutputs := false
 	defer func() {
-		created := pending.CreatedRefs()
+		created := pending.CreatedCandidates()
 		pending.Release()
 		releaseOnce()
 		if !keepOutputs {
-			for _, ref := range created {
-				removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
-			}
+			reclaimUnreferencedBuiltOutputs(dir, manifest, created...)
 		}
 	}()
 	v4Ref, err := buildAnchoredEventLogV4FromReaderWithScope(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, pending)

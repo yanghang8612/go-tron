@@ -168,7 +168,9 @@ func MigrateHistoryV7(dir string, opts HistoryV7MigrationOptions) (*HistoryV7Mig
 					selection.fromTxNum,
 					selection.toTxNum,
 					refs,
-					syncSnapshotDir,
+					func(d string) error {
+						return syncSnapshotOutputDirWithSync(d, filepath.Join(d, ManifestFile), nil)
+					},
 					stagingBinding != nil,
 					func(current *Manifest) error {
 						if stagingBinding == nil && historyStagingColdRetentionActive(dir) {
@@ -179,7 +181,7 @@ func MigrateHistoryV7(dir string, opts HistoryV7MigrationOptions) (*HistoryV7Mig
 						}
 						if stagingBinding != nil {
 							prevStagingReady = stagingBinding.ready
-							stagingBinding.ready = false
+							stagingBinding.setReadyLocked(false)
 						}
 						return nil
 					},
@@ -189,18 +191,22 @@ func MigrateHistoryV7(dir string, opts HistoryV7MigrationOptions) (*HistoryV7Mig
 							if err := reconcileHistoryStagingColdDependencies(ctx, dir, published, stagingBinding.manager); err != nil {
 								return fmt.Errorf("snapshots: migrated manifest published but staging cold rebind pending: %w", err)
 							}
-							var isoErr error
-							stagingBinding.ready, isoErr = stagingBinding.resetColdIsolated(published)
-							if isoErr != nil || !stagingBinding.ready {
+							ready, isoErr := stagingBinding.verifyReadyForManifest(ctx, published)
+							if isoErr != nil || !ready {
+								stagingBinding.setReadyLocked(false)
+								if isoErr != nil {
+									return fmt.Errorf("snapshots: migrated manifest failed staging readiness verification: %w", isoErr)
+								}
 								return errors.New("snapshots: migrated manifest lost reset cold isolation")
 							}
+							stagingBinding.setReadyLocked(true)
 						}
 						return nil
 					},
 				)
 				if err != nil {
 					if stagingBinding != nil && prevStagingReady && !manifestPublished && !isManifestPostRenameSyncError(err) {
-						stagingBinding.ready = prevStagingReady
+						stagingBinding.setReadyLocked(prevStagingReady)
 					}
 					return err
 				}
@@ -211,11 +217,9 @@ func MigrateHistoryV7(dir string, opts HistoryV7MigrationOptions) (*HistoryV7Mig
 					// Definitive pre-rename rejection: release this migration's
 					// pins and reclaim ONLY outputs newly created by this
 					// migration attempt (preserving pre-existing reused files).
-					created := pendingOutputScopeFromContext(mctx).CreatedRefs()
+					created := pendingOutputScopeFromContext(mctx).CreatedCandidates()
 					releasePending()
-					for _, ref := range created {
-						removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
-					}
+					reclaimUnreferencedBuiltOutputs(dir, manifest, created...)
 				}
 				return fmt.Errorf("snapshots: publish rewritten history trio %q: %w", candidate.history.Path, pubErr)
 			}
@@ -247,6 +251,11 @@ func MigrateHistoryV7(dir string, opts HistoryV7MigrationOptions) (*HistoryV7Mig
 	}
 	finalManifest, err := LoadProductionManifest(dir)
 	if err != nil {
+		return result, err
+	}
+	// Reconfirm snapshot root directory durability before returning success on
+	// an already-current retry following an earlier post-rename sync failure.
+	if err := syncSnapshotOutputDirWithSync(dir, filepath.Join(dir, ManifestFile), nil); err != nil {
 		return result, err
 	}
 	finalCandidates := historyCompactionCandidates(finalManifest, cfg)

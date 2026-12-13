@@ -2465,9 +2465,9 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 		built bool
 	)
 	cleanupCreated := func() {
-		created := pendingScope.CreatedRefs()
+		created := pendingScope.CreatedCandidates()
 		releasePending()
-		failedCleanup.Add(manifest, created...)
+		failedCleanup.AddCandidates(manifest, created...)
 	}
 	if canRunPriority1 {
 		// Keep busy sync conservative. When idle with production default limits,

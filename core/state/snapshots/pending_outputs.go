@@ -1,15 +1,20 @@
 package snapshots
 
 import (
+	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type immutableFileIdentity struct {
@@ -22,6 +27,250 @@ func normalizeImmutableIdentity(size uint64, checksum string) immutableFileIdent
 		size:     size,
 		checksum: strings.ToLower(strings.TrimSpace(checksum)),
 	}
+}
+
+// verifiedSnapshotFileFingerprint captures OS inode, size, mode, mtime, and
+// OS change time (ctime) so in-place equal-length overwrites with restored
+// mtime cannot bypass verification cache checks.
+type verifiedSnapshotFileFingerprint struct {
+	info          os.FileInfo
+	size          int64
+	modTime       time.Time
+	mode          os.FileMode
+	changeTime    [2]int64
+	hasChangeTime bool
+}
+
+func snapshotFileFingerprint(info os.FileInfo) verifiedSnapshotFileFingerprint {
+	if info == nil {
+		return verifiedSnapshotFileFingerprint{}
+	}
+	ct, hasCT := historyStagingChangeTime(info)
+	return verifiedSnapshotFileFingerprint{
+		info:          info,
+		size:          info.Size(),
+		modTime:       info.ModTime(),
+		mode:          info.Mode(),
+		changeTime:    ct,
+		hasChangeTime: hasCT,
+	}
+}
+
+func (a verifiedSnapshotFileFingerprint) same(b verifiedSnapshotFileFingerprint) bool {
+	return a.hasChangeTime && b.hasChangeTime &&
+		a.info != nil && b.info != nil &&
+		a.info.Mode().IsRegular() && b.info.Mode().IsRegular() &&
+		os.SameFile(a.info, b.info) &&
+		a.size == b.size &&
+		a.modTime.Equal(b.modTime) &&
+		a.mode == b.mode &&
+		a.changeTime == b.changeTime
+}
+
+func (a verifiedSnapshotFileFingerprint) sameDir(b verifiedSnapshotFileFingerprint) bool {
+	return a.hasChangeTime && b.hasChangeTime &&
+		a.info != nil && b.info != nil &&
+		a.info.IsDir() && b.info.IsDir() &&
+		a.info.Mode()&os.ModeSymlink == 0 && b.info.Mode()&os.ModeSymlink == 0 &&
+		os.SameFile(a.info, b.info) &&
+		a.size == b.size &&
+		a.modTime.Equal(b.modTime) &&
+		a.mode == b.mode &&
+		a.changeTime == b.changeTime
+}
+
+// hashImmutableSnapshotFileWithFingerprint hashes a regular non-symlink file
+// and verifies pre-hash FD stat == post-hash FD stat == post-hash Lstat
+// (including OS change time) before marking the returned fingerprint stable.
+func hashImmutableSnapshotFileWithFingerprint(abs string) (uint64, string, verifiedSnapshotFileFingerprint, bool, error) {
+	lstatPre, err := os.Lstat(abs)
+	if err != nil {
+		return 0, "", verifiedSnapshotFileFingerprint{}, false, err
+	}
+	if !lstatPre.Mode().IsRegular() {
+		return 0, "", verifiedSnapshotFileFingerprint{}, false, fmt.Errorf("snapshots: %q is not a regular file", abs)
+	}
+	f, err := os.Open(abs)
+	if err != nil {
+		return 0, "", verifiedSnapshotFileFingerprint{}, false, err
+	}
+	defer f.Close()
+	preStat, err := f.Stat()
+	if err != nil {
+		return 0, "", verifiedSnapshotFileFingerprint{}, false, err
+	}
+	if !preStat.Mode().IsRegular() || !os.SameFile(lstatPre, preStat) {
+		return 0, "", verifiedSnapshotFileFingerprint{}, false, fmt.Errorf("snapshots: file %q changed identity before hashing", abs)
+	}
+	preFP := snapshotFileFingerprint(preStat)
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return 0, "", verifiedSnapshotFileFingerprint{}, false, err
+	}
+	checksum := "sha256:" + hex.EncodeToString(h.Sum(nil))
+	postStat, postErr := f.Stat()
+	lstatPost, lErr := os.Lstat(abs)
+	if postErr != nil || lErr != nil {
+		return uint64(n), checksum, verifiedSnapshotFileFingerprint{}, false, nil
+	}
+	postFP := snapshotFileFingerprint(postStat)
+	lFP := snapshotFileFingerprint(lstatPost)
+	stable := preFP.same(postFP) && postFP.same(lFP)
+	return uint64(n), checksum, lFP, stable, nil
+}
+
+type verifiedStatLRUEntry struct {
+	pathKey string
+	id      immutableFileIdentity
+	fp      verifiedSnapshotFileFingerprint
+}
+
+type verifiedStatDirLRU struct {
+	order *list.List
+	items map[string]*list.Element
+}
+
+func newVerifiedStatDirLRU() *verifiedStatDirLRU {
+	return &verifiedStatDirLRU{
+		order: list.New(),
+		items: make(map[string]*list.Element),
+	}
+}
+
+func (l *verifiedStatDirLRU) get(pathKey string, id immutableFileIdentity) (verifiedSnapshotFileFingerprint, bool) {
+	if l == nil {
+		return verifiedSnapshotFileFingerprint{}, false
+	}
+	elem, ok := l.items[pathKey]
+	if !ok {
+		return verifiedSnapshotFileFingerprint{}, false
+	}
+	entry := elem.Value.(*verifiedStatLRUEntry)
+	if entry.id != id {
+		return verifiedSnapshotFileFingerprint{}, false
+	}
+	l.order.MoveToFront(elem)
+	return entry.fp, true
+}
+
+func (l *verifiedStatDirLRU) put(pathKey string, id immutableFileIdentity, fp verifiedSnapshotFileFingerprint, capLimit int, evictIfFull bool) {
+	if capLimit < 1 {
+		capLimit = 1
+	}
+	if elem, ok := l.items[pathKey]; ok {
+		entry := elem.Value.(*verifiedStatLRUEntry)
+		entry.id = id
+		entry.fp = fp
+		l.order.MoveToFront(elem)
+		return
+	}
+	for l.order.Len() >= capLimit {
+		if !evictIfFull {
+			return
+		}
+		back := l.order.Back()
+		if back == nil {
+			break
+		}
+		l.order.Remove(back)
+		delete(l.items, back.Value.(*verifiedStatLRUEntry).pathKey)
+	}
+	elem := l.order.PushFront(&verifiedStatLRUEntry{pathKey: pathKey, id: id, fp: fp})
+	l.items[pathKey] = elem
+}
+
+func (l *verifiedStatDirLRU) remove(pathKey string) {
+	if l == nil {
+		return
+	}
+	elem, ok := l.items[pathKey]
+	if !ok {
+		return
+	}
+	l.order.Remove(elem)
+	delete(l.items, pathKey)
+}
+
+func (l *verifiedStatDirLRU) len() int {
+	if l == nil {
+		return 0
+	}
+	return len(l.items)
+}
+
+type outputOwnershipState struct {
+	epoch  uint64
+	reused bool
+}
+
+type outputOwnershipLRUEntry struct {
+	pathKey string
+	state   outputOwnershipState
+}
+
+type outputOwnershipDirLRU struct {
+	order *list.List
+	items map[string]*list.Element
+}
+
+func newOutputOwnershipDirLRU() *outputOwnershipDirLRU {
+	return &outputOwnershipDirLRU{
+		order: list.New(),
+		items: make(map[string]*list.Element),
+	}
+}
+
+func (l *outputOwnershipDirLRU) get(pathKey string) (outputOwnershipState, bool) {
+	if l == nil {
+		return outputOwnershipState{}, false
+	}
+	elem, ok := l.items[pathKey]
+	if !ok {
+		return outputOwnershipState{}, false
+	}
+	l.order.MoveToFront(elem)
+	return elem.Value.(*outputOwnershipLRUEntry).state, true
+}
+
+func (l *outputOwnershipDirLRU) set(pathKey string, state outputOwnershipState, capLimit int) {
+	if capLimit < 1 {
+		capLimit = 1
+	}
+	if elem, ok := l.items[pathKey]; ok {
+		elem.Value.(*outputOwnershipLRUEntry).state = state
+		l.order.MoveToFront(elem)
+		return
+	}
+	for l.order.Len() >= capLimit {
+		back := l.order.Back()
+		if back == nil {
+			break
+		}
+		l.order.Remove(back)
+		delete(l.items, back.Value.(*outputOwnershipLRUEntry).pathKey)
+	}
+	elem := l.order.PushFront(&outputOwnershipLRUEntry{pathKey: pathKey, state: state})
+	l.items[pathKey] = elem
+}
+
+func (l *outputOwnershipDirLRU) remove(pathKey string) {
+	if l == nil {
+		return
+	}
+	elem, ok := l.items[pathKey]
+	if !ok {
+		return
+	}
+	l.order.Remove(elem)
+	delete(l.items, pathKey)
+}
+
+func (l *outputOwnershipDirLRU) len() int {
+	if l == nil {
+		return 0
+	}
+	return len(l.items)
 }
 
 // pendingSnapshotOutputs coordinates in-flight deterministic immutable outputs
@@ -37,12 +286,25 @@ var pendingSnapshotOutputs struct {
 	cond         *sync.Cond
 	byDir        map[string]map[string]int
 	pinIdents    map[string]map[string]map[immutableFileIdentity]int
-	verifiedStat map[string]map[string]map[immutableFileIdentity]os.FileInfo
+	verifiedStat map[string]*verifiedStatDirLRU
+	ownership    map[string]*outputOwnershipDirLRU
 	activeBuild  map[string]int
 	deleting     map[string]map[string]int
 }
 
-const maxVerifiedStatPathsPerDir = 8192
+var (
+	maxVerifiedStatPathsPerDir        = 65536
+	maxOutputOwnershipPathsPerDir     = 65536
+	outputOwnershipEpoch              atomic.Uint64
+	verifiedStatFallbackHashes        atomic.Uint64
+	productionManifestWriteEpoch      atomic.Uint64
+	protectedManifestCacheProdReads   atomic.Uint64
+	protectedManifestCachePubDirScans atomic.Uint64
+)
+
+func bumpProductionManifestWriteEpoch() {
+	productionManifestWriteEpoch.Add(1)
+}
 
 func pendingOutputPathKey(canonRoot, relPath string) string {
 	normRel := filepath.ToSlash(filepath.Clean(relPath))
@@ -52,8 +314,8 @@ func pendingOutputPathKey(canonRoot, relPath string) string {
 	return canonicalSnapshotPath(filepath.Join(canonRoot, filepath.FromSlash(normRel)))
 }
 
-func recordVerifiedSnapshotFileStat(dir, relPath string, size uint64, checksum string, info os.FileInfo) {
-	if dir == "" || relPath == "" || info == nil || !info.Mode().IsRegular() {
+func recordVerifiedSnapshotFileFingerprint(dir, relPath string, size uint64, checksum string, fp verifiedSnapshotFileFingerprint, evictIfFull bool) {
+	if dir == "" || relPath == "" || !fp.hasChangeTime || fp.info == nil || !fp.info.Mode().IsRegular() {
 		return
 	}
 	id := normalizeImmutableIdentity(size, checksum)
@@ -67,41 +329,35 @@ func recordVerifiedSnapshotFileStat(dir, relPath string, size uint64, checksum s
 	pathKey := pendingOutputPathKey(norm, relPath)
 	pendingSnapshotOutputs.mu.Lock()
 	if pendingSnapshotOutputs.verifiedStat == nil {
-		pendingSnapshotOutputs.verifiedStat = make(map[string]map[string]map[immutableFileIdentity]os.FileInfo)
+		pendingSnapshotOutputs.verifiedStat = make(map[string]*verifiedStatDirLRU)
 	}
-	byPath := pendingSnapshotOutputs.verifiedStat[norm]
-	if byPath == nil {
-		byPath = make(map[string]map[immutableFileIdentity]os.FileInfo)
-		pendingSnapshotOutputs.verifiedStat[norm] = byPath
-	} else if len(byPath) >= maxVerifiedStatPathsPerDir {
-		if _, exists := byPath[pathKey]; !exists {
-			byPath = make(map[string]map[immutableFileIdentity]os.FileInfo)
-			pendingSnapshotOutputs.verifiedStat[norm] = byPath
-		}
+	lru := pendingSnapshotOutputs.verifiedStat[norm]
+	if lru == nil {
+		lru = newVerifiedStatDirLRU()
+		pendingSnapshotOutputs.verifiedStat[norm] = lru
 	}
-	byPath[pathKey] = map[immutableFileIdentity]os.FileInfo{id: info}
+	lru.put(pathKey, id, fp, maxVerifiedStatPathsPerDir, evictIfFull)
 	pendingSnapshotOutputs.mu.Unlock()
 }
 
-func lookupVerifiedSnapshotFileStat(dir, relPath string, size uint64, checksum string) os.FileInfo {
+func recordVerifiedSnapshotFileStat(dir, relPath string, size uint64, checksum string, info os.FileInfo) {
+	recordVerifiedSnapshotFileFingerprint(dir, relPath, size, checksum, snapshotFileFingerprint(info), true)
+}
+
+func lookupVerifiedSnapshotFileFingerprint(dir, relPath string, size uint64, checksum string) (verifiedSnapshotFileFingerprint, bool) {
 	id := normalizeImmutableIdentity(size, checksum)
 	if dir == "" || relPath == "" || id.checksum == "" {
-		return nil
+		return verifiedSnapshotFileFingerprint{}, false
 	}
 	norm := normalizeImmutableReadCacheDir(dir)
 	if norm == "" {
-		return nil
+		return verifiedSnapshotFileFingerprint{}, false
 	}
 	pathKey := pendingOutputPathKey(norm, relPath)
 	pendingSnapshotOutputs.mu.Lock()
-	var info os.FileInfo
-	if byPath := pendingSnapshotOutputs.verifiedStat[norm]; byPath != nil {
-		if byID := byPath[pathKey]; byID != nil {
-			info = byID[id]
-		}
-	}
+	fp, ok := pendingSnapshotOutputs.verifiedStat[norm].get(pathKey, id)
 	pendingSnapshotOutputs.mu.Unlock()
-	return info
+	return fp, ok
 }
 
 func invalidateVerifiedSnapshotFileStat(dir, relPath string) {
@@ -114,10 +370,89 @@ func invalidateVerifiedSnapshotFileStat(dir, relPath string) {
 	}
 	pathKey := pendingOutputPathKey(norm, relPath)
 	pendingSnapshotOutputs.mu.Lock()
-	if byPath := pendingSnapshotOutputs.verifiedStat[norm]; byPath != nil {
-		delete(byPath, pathKey)
-		if len(byPath) == 0 {
+	if lru := pendingSnapshotOutputs.verifiedStat[norm]; lru != nil {
+		lru.remove(pathKey)
+		if lru.len() == 0 {
 			delete(pendingSnapshotOutputs.verifiedStat, norm)
+		}
+	}
+	pendingSnapshotOutputs.mu.Unlock()
+}
+
+func recordCreatedOutputOwnership(canonRoot, physKey string) uint64 {
+	if canonRoot == "" || physKey == "" {
+		return 0
+	}
+	epoch := outputOwnershipEpoch.Add(1)
+	pendingSnapshotOutputs.mu.Lock()
+	if pendingSnapshotOutputs.ownership == nil {
+		pendingSnapshotOutputs.ownership = make(map[string]*outputOwnershipDirLRU)
+	}
+	lru := pendingSnapshotOutputs.ownership[canonRoot]
+	if lru == nil {
+		lru = newOutputOwnershipDirLRU()
+		pendingSnapshotOutputs.ownership[canonRoot] = lru
+	}
+	lru.set(physKey, outputOwnershipState{epoch: epoch, reused: false}, maxOutputOwnershipPathsPerDir)
+	pendingSnapshotOutputs.mu.Unlock()
+	return epoch
+}
+
+func recordReusedOutputOwnership(canonRoot, physKey string, ownerScope *pendingOutputScope, normRel string) {
+	if canonRoot == "" || physKey == "" {
+		return
+	}
+	var ownEpoch uint64
+	if ownerScope != nil && (ownerScope.dir == "" || ownerScope.dir == canonRoot) {
+		if rec, ok := ownerScope.createdRecord(normRel); ok && rec.ownerEpoch > 0 {
+			ownEpoch = rec.ownerEpoch
+		}
+	}
+	pendingSnapshotOutputs.mu.Lock()
+	if pendingSnapshotOutputs.ownership == nil {
+		pendingSnapshotOutputs.ownership = make(map[string]*outputOwnershipDirLRU)
+	}
+	lru := pendingSnapshotOutputs.ownership[canonRoot]
+	if lru == nil {
+		lru = newOutputOwnershipDirLRU()
+		pendingSnapshotOutputs.ownership[canonRoot] = lru
+	}
+	if cur, ok := lru.get(physKey); ok && ownEpoch > 0 && cur.epoch == ownEpoch && !cur.reused {
+		pendingSnapshotOutputs.mu.Unlock()
+		return
+	}
+	epoch := outputOwnershipEpoch.Add(1)
+	lru.set(physKey, outputOwnershipState{epoch: epoch, reused: true}, maxOutputOwnershipPathsPerDir)
+	pendingSnapshotOutputs.mu.Unlock()
+}
+
+func isOutputOwnershipReclaimable(canonRoot, physKey string, ownerEpoch uint64) bool {
+	if canonRoot == "" || physKey == "" {
+		return true
+	}
+	pendingSnapshotOutputs.mu.Lock()
+	state, ok := pendingSnapshotOutputs.ownership[canonRoot].get(physKey)
+	pendingSnapshotOutputs.mu.Unlock()
+	if ownerEpoch > 0 {
+		return ok && state.epoch == ownerEpoch && !state.reused
+	}
+	if ok && state.reused {
+		return false
+	}
+	return true
+}
+
+func clearOutputOwnershipIfMatch(canonRoot, physKey string, ownerEpoch uint64) {
+	if canonRoot == "" || physKey == "" {
+		return
+	}
+	pendingSnapshotOutputs.mu.Lock()
+	if lru := pendingSnapshotOutputs.ownership[canonRoot]; lru != nil {
+		if cur, ok := lru.get(physKey); ok && (ownerEpoch == 0 || cur.epoch == ownerEpoch) {
+			lru.remove(physKey)
+			if lru.len() == 0 {
+				delete(pendingSnapshotOutputs.ownership, canonRoot)
+			}
 		}
 	}
 	pendingSnapshotOutputs.mu.Unlock()
@@ -200,80 +535,95 @@ func resolveSnapshotRootStrict(dir string) (string, error) {
 	return resolveSnapshotPathStrict(dir, true)
 }
 
-// validateNoSymlinkRelativePath validates that relPath is a clean relative path
-// under canonRoot and walks every existing path component underneath canonRoot
-// with os.Lstat. It rejects dangling symlinks, leaf symlinks, non-directory
+// resolveValidatedSnapshotPath validates that relPath is a clean relative path
+// under canonRoot, walks every existing path component underneath canonRoot
+// with os.Lstat, rejects dangling symlinks, leaf symlinks, non-directory
 // intermediate components, and intra-root directory symlink aliases (such as
-// dir/alternate -> dir/latest or dir/loop -> dir). External tiered-storage
-// directory symlinks (such as dir/history -> /mnt/hdd/cold-history, resolving
-// outside canonRoot) are permitted and resolved consistently through physical
-// path keys across pending outputs, fetch locks, and manifest protection.
-func validateNoSymlinkRelativePath(canonRoot, relPath string) (string, string, error) {
+// dir/alternate -> dir/latest or dir/loop -> dir), and returns the normalized
+// relative path, lexical absolute path, and authenticated physical path.
+// External tiered-storage directory symlinks (such as dir/history ->
+// /mnt/hdd/cold-history, resolving outside canonRoot) are permitted and
+// resolved consistently through physPath across pending outputs, fetch locks,
+// retirement, cache eviction, and manifest protection.
+func resolveValidatedSnapshotPath(canonRoot, relPath string) (string, string, string, error) {
 	if canonRoot == "" || relPath == "" {
-		return "", "", errors.New("snapshots: empty snapshot root or relative path")
+		return "", "", "", errors.New("snapshots: empty snapshot root or relative path")
 	}
 	if strings.ContainsRune(relPath, '\x00') {
-		return "", "", fmt.Errorf("snapshots: invalid relative snapshot path %q", relPath)
+		return "", "", "", fmt.Errorf("snapshots: invalid relative snapshot path %q", relPath)
 	}
 	normRel := filepath.ToSlash(filepath.Clean(relPath))
 	if normRel == "" || normRel == "." || filepath.IsAbs(normRel) || strings.HasPrefix(normRel, "/") || hasParentDir(normRel) {
-		return "", "", fmt.Errorf("snapshots: invalid relative snapshot path %q", relPath)
+		return "", "", "", fmt.Errorf("snapshots: invalid relative snapshot path %q", relPath)
 	}
 	if rootInfo, err := os.Lstat(canonRoot); err == nil {
 		if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
-			return "", "", fmt.Errorf("snapshots: snapshot root %q is not a physical directory", canonRoot)
+			return "", "", "", fmt.Errorf("snapshots: snapshot root %q is not a physical directory", canonRoot)
 		}
 	} else if !os.IsNotExist(err) {
-		return "", "", fmt.Errorf("snapshots: inspect snapshot root %q: %w", canonRoot, err)
+		return "", "", "", fmt.Errorf("snapshots: inspect snapshot root %q: %w", canonRoot, err)
 	}
 	parts := strings.Split(normRel, "/")
 	cur := canonRoot
 	for i, part := range parts {
 		if part == "" || part == "." || part == ".." {
-			return "", "", fmt.Errorf("snapshots: invalid relative snapshot path %q", relPath)
+			return "", "", "", fmt.Errorf("snapshots: invalid relative snapshot path %q", relPath)
 		}
 		cur = filepath.Join(cur, part)
 		info, err := os.Lstat(cur)
 		if os.IsNotExist(err) {
+			if i+1 < len(parts) {
+				cur = filepath.Join(append([]string{cur}, parts[i+1:]...)...)
+			}
 			break
 		}
 		if err != nil {
-			return "", "", fmt.Errorf("snapshots: inspect snapshot path component %q: %w", filepath.ToSlash(strings.Join(parts[:i+1], "/")), err)
+			return "", "", "", fmt.Errorf("snapshots: inspect snapshot path component %q: %w", filepath.ToSlash(strings.Join(parts[:i+1], "/")), err)
 		}
 		isLeaf := i == len(parts)-1
 		if info.Mode()&os.ModeSymlink != 0 {
 			if isLeaf {
-				return "", "", fmt.Errorf("snapshots: refusing symlink leaf component %q in snapshot path %q", filepath.ToSlash(strings.Join(parts[:i+1], "/")), normRel)
+				return "", "", "", fmt.Errorf("snapshots: refusing symlink leaf component %q in snapshot path %q", filepath.ToSlash(strings.Join(parts[:i+1], "/")), normRel)
 			}
 			resolvedDir, evalErr := filepath.EvalSymlinks(cur)
 			if evalErr != nil {
-				return "", "", fmt.Errorf("snapshots: refusing dangling or unresolvable symlink component %q in snapshot path %q: %w", filepath.ToSlash(strings.Join(parts[:i+1], "/")), normRel, evalErr)
+				return "", "", "", fmt.Errorf("snapshots: refusing dangling or unresolvable symlink component %q in snapshot path %q: %w", filepath.ToSlash(strings.Join(parts[:i+1], "/")), normRel, evalErr)
 			}
 			resolvedDir = filepath.Clean(resolvedDir)
 			targetInfo, statErr := os.Stat(resolvedDir)
 			if statErr != nil || !targetInfo.IsDir() {
-				return "", "", fmt.Errorf("snapshots: symlink component %q in snapshot path %q does not target a directory", filepath.ToSlash(strings.Join(parts[:i+1], "/")), normRel)
+				return "", "", "", fmt.Errorf("snapshots: symlink component %q in snapshot path %q does not target a directory", filepath.ToSlash(strings.Join(parts[:i+1], "/")), normRel)
 			}
 			relToRoot, relErr := filepath.Rel(canonRoot, resolvedDir)
 			if relErr == nil && relToRoot != ".." && !strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
-				return "", "", fmt.Errorf("snapshots: refusing intra-root symlink alias component %q in snapshot path %q", filepath.ToSlash(strings.Join(parts[:i+1], "/")), normRel)
+				return "", "", "", fmt.Errorf("snapshots: refusing intra-root symlink alias component %q in snapshot path %q", filepath.ToSlash(strings.Join(parts[:i+1], "/")), normRel)
 			}
 			cur = resolvedDir
 			continue
 		}
 		if !isLeaf && !info.IsDir() {
-			return "", "", fmt.Errorf("snapshots: non-directory component %q in snapshot path %q", filepath.ToSlash(strings.Join(parts[:i+1], "/")), normRel)
+			return "", "", "", fmt.Errorf("snapshots: non-directory component %q in snapshot path %q", filepath.ToSlash(strings.Join(parts[:i+1], "/")), normRel)
 		}
 	}
 	finalAbs := filepath.Join(canonRoot, filepath.FromSlash(normRel))
 	relCheck, err := filepath.Rel(canonRoot, finalAbs)
 	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || filepath.ToSlash(relCheck) != normRel {
-		return "", "", fmt.Errorf("snapshots: snapshot path %q escapes root %q", relPath, canonRoot)
+		return "", "", "", fmt.Errorf("snapshots: snapshot path %q escapes root %q", relPath, canonRoot)
 	}
-	if _, strictErr := resolveSnapshotPathStrict(finalAbs, false); strictErr != nil {
-		return "", "", strictErr
+	strictPhys, strictErr := resolveSnapshotPathStrict(finalAbs, false)
+	if strictErr != nil {
+		return "", "", "", strictErr
 	}
-	return normRel, finalAbs, nil
+	physPath := filepath.Clean(cur)
+	if strictPhys != physPath {
+		return "", "", "", fmt.Errorf("snapshots: snapshot path %q changed resolution during validation (%q != %q)", normRel, physPath, strictPhys)
+	}
+	return normRel, finalAbs, physPath, nil
+}
+
+func validateNoSymlinkRelativePath(canonRoot, relPath string) (string, string, error) {
+	normRel, finalAbs, _, err := resolveValidatedSnapshotPath(canonRoot, relPath)
+	return normRel, finalAbs, err
 }
 
 // canonicalSnapshotPath resolves path to a clean absolute physical path,
@@ -297,13 +647,25 @@ func canonicalSnapshotPath(path string) string {
 
 type pendingOutputScopeKey struct{}
 
+type createdOutputRecord struct {
+	id         immutableFileIdentity
+	ownerEpoch uint64
+	physKey    string
+}
+
+type builtOutputCleanupCandidate struct {
+	ref        SegmentRef
+	ownerEpoch uint64
+	physKey    string
+}
+
 type pendingOutputScope struct {
 	dir string
 
 	mu        sync.Mutex
 	pinCounts map[string]int
 	pinIdents map[string]map[immutableFileIdentity]int
-	created   map[string]immutableFileIdentity
+	created   map[string]createdOutputRecord
 	released  bool
 }
 
@@ -344,10 +706,10 @@ type deferredFailedOutputCleanupKey struct{}
 // history source view) can reclaim them AFTER releasing both their pending
 // output scope and their own shared read lease.
 type deferredFailedOutputCleanup struct {
-	mu       sync.Mutex
-	dir      string
-	manifest *Manifest
-	refs     []SegmentRef
+	mu         sync.Mutex
+	dir        string
+	manifest   *Manifest
+	candidates []builtOutputCleanupCandidate
 }
 
 func withDeferredFailedOutputCleanup(ctx context.Context, cleanup *deferredFailedOutputCleanup) context.Context {
@@ -372,13 +734,26 @@ func (c *deferredFailedOutputCleanup) Add(manifest *Manifest, refs ...SegmentRef
 	if c == nil || len(refs) == 0 {
 		return
 	}
+	cands := make([]builtOutputCleanupCandidate, 0, len(refs))
+	for _, ref := range refs {
+		if ref.Path != "" {
+			cands = append(cands, builtOutputCleanupCandidate{ref: ref})
+		}
+	}
+	c.AddCandidates(manifest, cands...)
+}
+
+func (c *deferredFailedOutputCleanup) AddCandidates(manifest *Manifest, candidates ...builtOutputCleanupCandidate) {
+	if c == nil || len(candidates) == 0 {
+		return
+	}
 	c.mu.Lock()
 	if c.manifest == nil && manifest != nil {
 		c.manifest = manifest
 	}
-	for _, ref := range refs {
-		if ref.Path != "" {
-			c.refs = append(c.refs, ref)
+	for _, cand := range candidates {
+		if cand.ref.Path != "" {
+			c.candidates = append(c.candidates, cand)
 		}
 	}
 	c.mu.Unlock()
@@ -391,30 +766,32 @@ func (c *deferredFailedOutputCleanup) Run() {
 	c.mu.Lock()
 	dir := c.dir
 	manifest := c.manifest
-	refs := c.refs
-	c.refs = nil
+	candidates := c.candidates
+	c.candidates = nil
 	c.mu.Unlock()
-	if dir == "" || len(refs) == 0 {
+	if dir == "" || len(candidates) == 0 {
 		return
 	}
-	byPath := make(map[string]SegmentRef, len(refs))
-	order := make([]string, 0, len(refs))
-	for _, ref := range refs {
-		if ref.Path == "" {
+	byPath := make(map[string]builtOutputCleanupCandidate, len(candidates))
+	order := make([]string, 0, len(candidates))
+	for _, cand := range candidates {
+		if cand.ref.Path == "" {
 			continue
 		}
-		if existing, dup := byPath[ref.Path]; dup {
-			if existing.Checksum == "" && ref.Checksum != "" {
-				byPath[ref.Path] = ref
+		if existing, dup := byPath[cand.ref.Path]; dup {
+			if (existing.ref.Checksum == "" && cand.ref.Checksum != "") || (existing.ownerEpoch == 0 && cand.ownerEpoch > 0) {
+				byPath[cand.ref.Path] = cand
 			}
 			continue
 		}
-		byPath[ref.Path] = ref
-		order = append(order, ref.Path)
+		byPath[cand.ref.Path] = cand
+		order = append(order, cand.ref.Path)
 	}
+	batch := make([]builtOutputCleanupCandidate, 0, len(order))
 	for _, p := range order {
-		removeUnreferencedBuiltRoutingFile(dir, manifest, byPath[p])
+		batch = append(batch, byPath[p])
 	}
+	reclaimUnreferencedBuiltOutputs(dir, manifest, batch...)
 }
 
 // queueOrRemoveUnreferencedBuiltOutput defers reclamation to an enclosing
@@ -424,13 +801,152 @@ func queueOrRemoveUnreferencedBuiltOutput(ctx context.Context, dir string, manif
 	if ref.Path == "" {
 		return
 	}
+	queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, manifest, builtOutputCleanupCandidate{ref: ref})
+}
+
+func queueOrReclaimUnreferencedBuiltOutputs(ctx context.Context, dir string, manifest *Manifest, candidates ...builtOutputCleanupCandidate) {
+	if len(candidates) == 0 {
+		return
+	}
 	if cleanup := deferredFailedOutputCleanupFromContext(ctx); cleanup != nil {
 		if cleanup.dir == "" || normalizeImmutableReadCacheDir(cleanup.dir) == normalizeImmutableReadCacheDir(dir) {
-			cleanup.Add(manifest, ref)
+			cleanup.AddCandidates(manifest, candidates...)
 			return
 		}
 	}
-	removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+	reclaimUnreferencedBuiltOutputs(dir, manifest, candidates...)
+}
+
+const (
+	maxAbandonedOutputsPerDir = 4096
+	maxAbandonedOutputsTotal  = 16384
+)
+
+// abandonedBuiltOutputs retains authenticated cleanup candidates that could not
+// be unlinked immediately (for example because a PinHistoryReadView reader held
+// historyReadLeaseGate, another build was active, or a transient I/O error
+// occurred). Subsequent cleanups and PruneRetiredSegmentFiles passes drain this
+// queue once retirement admission is available.
+var abandonedBuiltOutputs struct {
+	mu    sync.Mutex
+	byDir map[string]map[string]builtOutputCleanupCandidate
+	total int
+}
+
+func abandonedCandidateQueueKey(canonRoot string, cand builtOutputCleanupCandidate) string {
+	if cand.physKey != "" {
+		return cand.physKey
+	}
+	return pendingOutputPathKey(canonRoot, cand.ref.Path)
+}
+
+func enqueueAbandonedBuiltOutput(canonRoot string, cand builtOutputCleanupCandidate) {
+	if canonRoot == "" || cand.ref.Path == "" {
+		return
+	}
+	qKey := abandonedCandidateQueueKey(canonRoot, cand)
+	if qKey == "" {
+		return
+	}
+	abandonedBuiltOutputs.mu.Lock()
+	defer abandonedBuiltOutputs.mu.Unlock()
+	if abandonedBuiltOutputs.byDir == nil {
+		abandonedBuiltOutputs.byDir = make(map[string]map[string]builtOutputCleanupCandidate)
+	}
+	dirMap := abandonedBuiltOutputs.byDir[canonRoot]
+	if dirMap == nil {
+		dirMap = make(map[string]builtOutputCleanupCandidate)
+		abandonedBuiltOutputs.byDir[canonRoot] = dirMap
+	}
+	if existing, exists := dirMap[qKey]; exists {
+		if cand.ownerEpoch >= existing.ownerEpoch {
+			dirMap[qKey] = cand
+		}
+		return
+	}
+	if len(dirMap) >= maxAbandonedOutputsPerDir || abandonedBuiltOutputs.total >= maxAbandonedOutputsTotal {
+		return
+	}
+	dirMap[qKey] = cand
+	abandonedBuiltOutputs.total++
+}
+
+func dequeueAbandonedBuiltOutput(canonRoot, qKey string, ownerEpoch uint64) {
+	if canonRoot == "" || qKey == "" {
+		return
+	}
+	abandonedBuiltOutputs.mu.Lock()
+	defer abandonedBuiltOutputs.mu.Unlock()
+	if dirMap := abandonedBuiltOutputs.byDir[canonRoot]; dirMap != nil {
+		if cur, ok := dirMap[qKey]; ok && (ownerEpoch == 0 || cur.ownerEpoch == ownerEpoch) {
+			delete(dirMap, qKey)
+			abandonedBuiltOutputs.total--
+			if len(dirMap) == 0 {
+				delete(abandonedBuiltOutputs.byDir, canonRoot)
+			}
+		}
+	}
+}
+
+func pendingAbandonedBuiltOutputCount(dir string) int {
+	canonRoot := normalizeImmutableReadCacheDir(dir)
+	if canonRoot == "" {
+		return 0
+	}
+	abandonedBuiltOutputs.mu.Lock()
+	n := len(abandonedBuiltOutputs.byDir[canonRoot])
+	abandonedBuiltOutputs.mu.Unlock()
+	return n
+}
+
+func drainAbandonedBuiltOutputs(dir string) {
+	canonRoot := normalizeImmutableReadCacheDir(dir)
+	if canonRoot == "" {
+		return
+	}
+	abandonedBuiltOutputs.mu.Lock()
+	dirMap := abandonedBuiltOutputs.byDir[canonRoot]
+	if len(dirMap) == 0 {
+		abandonedBuiltOutputs.mu.Unlock()
+		return
+	}
+	snapshot := make([]builtOutputCleanupCandidate, 0, len(dirMap))
+	for _, cand := range dirMap {
+		snapshot = append(snapshot, cand)
+	}
+	abandonedBuiltOutputs.mu.Unlock()
+
+	for _, cand := range snapshot {
+		if attemptRemoveUnreferencedBuiltOutput(canonRoot, nil, cand) == builtOutputReclaimDone {
+			dequeueAbandonedBuiltOutput(canonRoot, abandonedCandidateQueueKey(canonRoot, cand), cand.ownerEpoch)
+		}
+	}
+}
+
+func reclaimUnreferencedBuiltOutput(dir string, manifest *Manifest, cand builtOutputCleanupCandidate) {
+	reclaimUnreferencedBuiltOutputs(dir, manifest, cand)
+}
+
+func reclaimUnreferencedBuiltOutputs(dir string, manifest *Manifest, candidates ...builtOutputCleanupCandidate) {
+	if dir == "" {
+		return
+	}
+	canonRoot := normalizeImmutableReadCacheDir(dir)
+	for _, cand := range candidates {
+		if cand.ref.Path == "" {
+			continue
+		}
+		if attemptRemoveUnreferencedBuiltOutput(dir, manifest, cand) == builtOutputReclaimRetry {
+			if canonRoot != "" {
+				enqueueAbandonedBuiltOutput(canonRoot, cand)
+			}
+		} else if canonRoot != "" {
+			dequeueAbandonedBuiltOutput(canonRoot, abandonedCandidateQueueKey(canonRoot, cand), cand.ownerEpoch)
+		}
+	}
+	if canonRoot != "" {
+		drainAbandonedBuiltOutputs(canonRoot)
+	}
 }
 
 func pinPendingOutputFromContext(ctx context.Context, dir, relPath string) {
@@ -637,10 +1153,14 @@ func (s *pendingOutputScope) EnsurePinnedWithIdentity(relPath string, size uint6
 // identical pre-existing file) by this scope so failed-output cleanup reclaims
 // only outputs this build actually created.
 func (s *pendingOutputScope) RecordCreated(relPath string) {
-	s.RecordCreatedWithIdentity(relPath, 0, "")
+	s.RecordCreatedWithOwnership(relPath, 0, "", 0, "")
 }
 
 func (s *pendingOutputScope) RecordCreatedWithIdentity(relPath string, size uint64, checksum string) {
+	s.RecordCreatedWithOwnership(relPath, size, checksum, 0, "")
+}
+
+func (s *pendingOutputScope) RecordCreatedWithOwnership(relPath string, size uint64, checksum string, ownerEpoch uint64, physKey string) {
 	if s == nil || relPath == "" {
 		return
 	}
@@ -649,12 +1169,20 @@ func (s *pendingOutputScope) RecordCreatedWithIdentity(relPath string, size uint
 	s.mu.Lock()
 	if !s.released {
 		if s.created == nil {
-			s.created = make(map[string]immutableFileIdentity)
+			s.created = make(map[string]createdOutputRecord)
 		}
 		existing, exists := s.created[relPath]
-		if !exists || (existing.checksum == "" && id.checksum != "") || id.checksum != "" {
-			s.created[relPath] = id
+		next := existing
+		if !exists || (existing.id.checksum == "" && id.checksum != "") || id.checksum != "" {
+			next.id = id
 		}
+		if ownerEpoch > 0 && (next.ownerEpoch == 0 || ownerEpoch > next.ownerEpoch) {
+			next.ownerEpoch = ownerEpoch
+		}
+		if physKey != "" {
+			next.physKey = physKey
+		}
+		s.created[relPath] = next
 	}
 	s.mu.Unlock()
 }
@@ -667,11 +1195,34 @@ func (s *pendingOutputScope) CreatedRefs() []SegmentRef {
 	}
 	s.mu.Lock()
 	out := make([]SegmentRef, 0, len(s.created))
-	for p, id := range s.created {
+	for p, rec := range s.created {
 		out = append(out, SegmentRef{
 			Path:     p,
-			Size:     id.size,
-			Checksum: id.checksum,
+			Size:     rec.id.size,
+			Checksum: rec.id.checksum,
+		})
+	}
+	s.mu.Unlock()
+	return out
+}
+
+// CreatedCandidates returns full ownership-authenticated cleanup candidates for
+// every path newly created within s.
+func (s *pendingOutputScope) CreatedCandidates() []builtOutputCleanupCandidate {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	out := make([]builtOutputCleanupCandidate, 0, len(s.created))
+	for p, rec := range s.created {
+		out = append(out, builtOutputCleanupCandidate{
+			ref: SegmentRef{
+				Path:     p,
+				Size:     rec.id.size,
+				Checksum: rec.id.checksum,
+			},
+			ownerEpoch: rec.ownerEpoch,
+			physKey:    rec.physKey,
 		})
 	}
 	s.mu.Unlock()
@@ -690,21 +1241,21 @@ func (s *pendingOutputScope) WasCreated(relPath string) bool {
 	return ok
 }
 
-func (s *pendingOutputScope) createdIdentity(relPath string) (immutableFileIdentity, bool) {
+func (s *pendingOutputScope) createdRecord(relPath string) (createdOutputRecord, bool) {
 	if s == nil || relPath == "" {
-		return immutableFileIdentity{}, false
+		return createdOutputRecord{}, false
 	}
 	relPath = filepath.ToSlash(filepath.Clean(relPath))
 	s.mu.Lock()
-	id, ok := s.created[relPath]
+	rec, ok := s.created[relPath]
 	s.mu.Unlock()
-	return id, ok
+	return rec, ok
 }
 
 // handoffPendingOutputsToContext transfers both pending pins and newly-created
-// provenance (including authenticated file identities) from localScope into
-// any enclosing parent scope in ctx before localScope releases, maintaining
-// zero-gap ownership and creation provenance.
+// provenance (including authenticated file identities and ownership epochs)
+// from localScope into any enclosing parent scope in ctx before localScope
+// releases, maintaining zero-gap ownership and creation provenance.
 func handoffPendingOutputsToContext(ctx context.Context, dir string, localScope *pendingOutputScope, refs ...SegmentRef) {
 	parent := pendingOutputScopeFromContext(ctx)
 	if parent == nil {
@@ -720,19 +1271,19 @@ func handoffPendingOutputsToContext(ctx context.Context, dir string, localScope 
 		}
 		parent.EnsurePinnedWithIdentity(ref.Path, ref.Size, ref.Checksum)
 		if localScope != nil {
-			if id, ok := localScope.createdIdentity(ref.Path); ok {
-				size, checksum := id.size, id.checksum
+			if rec, ok := localScope.createdRecord(ref.Path); ok {
+				size, checksum := rec.id.size, rec.id.checksum
 				if checksum == "" && ref.Checksum != "" {
 					size, checksum = ref.Size, ref.Checksum
 				}
-				parent.RecordCreatedWithIdentity(ref.Path, size, checksum)
+				parent.RecordCreatedWithOwnership(ref.Path, size, checksum, rec.ownerEpoch, rec.physKey)
 			}
 		}
 	}
 	if localScope != nil {
-		for _, createdRef := range localScope.CreatedRefs() {
-			parent.EnsurePinnedWithIdentity(createdRef.Path, createdRef.Size, createdRef.Checksum)
-			parent.RecordCreatedWithIdentity(createdRef.Path, createdRef.Size, createdRef.Checksum)
+		for _, cand := range localScope.CreatedCandidates() {
+			parent.EnsurePinnedWithIdentity(cand.ref.Path, cand.ref.Size, cand.ref.Checksum)
+			parent.RecordCreatedWithOwnership(cand.ref.Path, cand.ref.Size, cand.ref.Checksum, cand.ownerEpoch, cand.physKey)
 		}
 	}
 }
@@ -847,9 +1398,9 @@ func beginPendingOutputDelete(dir, relPath string) (func(), bool) {
 		pendingSnapshotOutputs.deleting[norm] = set
 	}
 	set[pathKey]++
-	if byPath := pendingSnapshotOutputs.verifiedStat[norm]; byPath != nil {
-		delete(byPath, pathKey)
-		if len(byPath) == 0 {
+	if lru := pendingSnapshotOutputs.verifiedStat[norm]; lru != nil {
+		lru.remove(pathKey)
+		if lru.len() == 0 {
 			delete(pendingSnapshotOutputs.verifiedStat, norm)
 		}
 	}
@@ -1029,18 +1580,33 @@ type cachedPublishedManifestStamp struct {
 	info    os.FileInfo
 	size    int64
 	modUnix int64
+	fp      verifiedSnapshotFileFingerprint
+}
+
+type protectedManifestDirBinding struct {
+	relDir   string
+	resolved string
 }
 
 type protectedManifestDirIndex struct {
-	prodManifest *Manifest
-	prodByPath   map[string][]SegmentRef
-	prodByPhys   map[string][]SegmentRef
+	prodValid       bool
+	prodExists      bool
+	prodWriteEpoch  uint64
+	prodFileFP      verifiedSnapshotFileFingerprint
+	prodManifest    *Manifest
+	prodByPath      map[string][]SegmentRef
+	prodByPhys      map[string][]SegmentRef
+	prodDirBindings []protectedManifestDirBinding
 
-	pubValid  bool
-	pubEpoch  uint64
-	pubStamps []cachedPublishedManifestStamp
-	pubByPath map[string][]SegmentRef
-	pubByPhys map[string][]SegmentRef
+	pubValid       bool
+	pubStampsValid bool
+	pubDirExists   bool
+	pubEpoch       uint64
+	pubDirFP       verifiedSnapshotFileFingerprint
+	pubStamps      []cachedPublishedManifestStamp
+	pubByPath      map[string][]SegmentRef
+	pubByPhys      map[string][]SegmentRef
+	pubDirBindings []protectedManifestDirBinding
 }
 
 const maxProtectedManifestIndexDirs = 64
@@ -1057,44 +1623,89 @@ func invalidatePublishedManifestPathCache() {
 	publishedManifestCacheEpoch.Add(1)
 }
 
-func resolveRefPhysicalPathCached(canonRoot, relPath string, dirCache map[string]string) string {
+func resolveRefPhysicalPathStrictCached(canonRoot, relPath string, dirCache map[string]string, bindings *[]protectedManifestDirBinding) (string, error) {
+	if strings.ContainsRune(relPath, '\x00') {
+		return "", fmt.Errorf("snapshots: invalid manifest reference path %q", relPath)
+	}
 	normRel := filepath.ToSlash(filepath.Clean(relPath))
+	if normRel == "" || normRel == "." || filepath.IsAbs(normRel) || strings.HasPrefix(normRel, "/") || hasParentDir(normRel) {
+		return "", fmt.Errorf("snapshots: invalid manifest reference path %q", relPath)
+	}
 	dirPart := filepath.Dir(filepath.FromSlash(normRel))
 	basePart := filepath.Base(filepath.FromSlash(normRel))
 	resolvedDir, ok := dirCache[dirPart]
 	if !ok {
-		absDir := canonRoot
-		if dirPart != "." && dirPart != "" {
-			absDir = filepath.Join(canonRoot, dirPart)
+		var err error
+		if dirPart == "." || dirPart == "" {
+			resolvedDir = canonRoot
+		} else {
+			absDir := filepath.Join(canonRoot, dirPart)
+			resolvedDir, err = resolveSnapshotPathStrict(absDir, false)
+			if err != nil {
+				return "", fmt.Errorf("snapshots: resolve manifest reference directory %q: %w", filepath.ToSlash(dirPart), err)
+			}
 		}
-		resolvedDir = canonicalSnapshotPath(absDir)
 		dirCache[dirPart] = resolvedDir
+		if bindings != nil {
+			*bindings = append(*bindings, protectedManifestDirBinding{
+				relDir:   filepath.ToSlash(dirPart),
+				resolved: resolvedDir,
+			})
+		}
 	}
-	return filepath.Clean(filepath.Join(resolvedDir, basePart))
+	return filepath.Clean(filepath.Join(resolvedDir, basePart)), nil
 }
 
-func indexManifestRefsByPath(canonRoot string, m *Manifest) (map[string][]SegmentRef, map[string][]SegmentRef) {
+func verifyProtectedDirBindings(canonRoot string, bindings []protectedManifestDirBinding) (bool, error) {
+	for _, b := range bindings {
+		var resolved string
+		var err error
+		if b.relDir == "." || b.relDir == "" {
+			resolved = canonRoot
+		} else {
+			resolved, err = resolveSnapshotPathStrict(filepath.Join(canonRoot, filepath.FromSlash(b.relDir)), false)
+			if err != nil {
+				return false, fmt.Errorf("snapshots: re-authenticate snapshot directory %q: %w", b.relDir, err)
+			}
+		}
+		if resolved != b.resolved {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func indexManifestRefsByPathStrict(canonRoot string, m *Manifest) (map[string][]SegmentRef, map[string][]SegmentRef, []protectedManifestDirBinding, error) {
 	if m == nil || (len(m.Segments) == 0 && len(m.Retired) == 0) {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 	byPath := make(map[string][]SegmentRef, len(m.Segments)+len(m.Retired))
 	byPhys := make(map[string][]SegmentRef, len(m.Segments)+len(m.Retired))
 	dirCache := make(map[string]string, 8)
-	addRef := func(ref SegmentRef) {
+	var bindings []protectedManifestDirBinding
+	addRef := func(ref SegmentRef) error {
 		if ref.Path == "" {
-			return
+			return nil
+		}
+		phys, err := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, dirCache, &bindings)
+		if err != nil {
+			return err
 		}
 		byPath[ref.Path] = append(byPath[ref.Path], ref)
-		phys := resolveRefPhysicalPathCached(canonRoot, ref.Path, dirCache)
 		byPhys[phys] = append(byPhys[phys], ref)
+		return nil
 	}
 	for _, ref := range m.Segments {
-		addRef(ref)
+		if err := addRef(ref); err != nil {
+			return nil, nil, nil, err
+		}
 	}
 	for _, ref := range m.Retired {
-		addRef(ref)
+		if err := addRef(ref); err != nil {
+			return nil, nil, nil, err
+		}
 	}
-	return byPath, byPhys
+	return byPath, byPhys, bindings, nil
 }
 
 func snapshotPublishedManifestStamps(dir string) ([]cachedPublishedManifestStamp, bool, error) {
@@ -1120,6 +1731,7 @@ func snapshotPublishedManifestStamps(dir string) ([]cachedPublishedManifestStamp
 			info:    info,
 			size:    info.Size(),
 			modUnix: info.ModTime().UnixNano(),
+			fp:      snapshotFileFingerprint(info),
 		})
 	}
 	sort.Slice(stamps, func(i, j int) bool { return stamps[i].name < stamps[j].name })
@@ -1131,7 +1743,16 @@ func publishedManifestStampsMatch(a, b []cachedPublishedManifestStamp) bool {
 		return false
 	}
 	for i := range a {
-		if a[i].name != b[i].name || a[i].size != b[i].size || a[i].modUnix != b[i].modUnix ||
+		if a[i].name != b[i].name {
+			return false
+		}
+		if a[i].fp.hasChangeTime && b[i].fp.hasChangeTime {
+			if !a[i].fp.same(b[i].fp) {
+				return false
+			}
+			continue
+		}
+		if a[i].size != b[i].size || a[i].modUnix != b[i].modUnix ||
 			!a[i].info.Mode().IsRegular() || !b[i].info.Mode().IsRegular() || !os.SameFile(a[i].info, b[i].info) {
 			return false
 		}
@@ -1139,108 +1760,254 @@ func publishedManifestStampsMatch(a, b []cachedPublishedManifestStamp) bool {
 	return true
 }
 
+func appendUniqueProtectedRefs(dst []SegmentRef, lists ...[]SegmentRef) []SegmentRef {
+	for _, refs := range lists {
+		for _, ref := range refs {
+			dup := false
+			for _, existing := range dst {
+				if existing == ref {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				dst = append(dst, ref)
+			}
+		}
+	}
+	return dst
+}
+
 // lookupProtectedPathRefsLocked returns (under manifestPublicationMu) every
-// SegmentRef matching relPath across the live production manifest (Segments +
-// Retired) and all retained published generations. It maintains a per-directory
-// path-to-identity index keyed on the authenticated read-only production
-// manifest pointer and the immutable published-manifest directory listing +
-// publication/prune epoch so fresh installs run in O(1) without repeated O(M)
-// scans or JSON decodes. Destructive / differing-replacement callers pass
-// forceRefreshPublished=true to re-authenticate published manifests from disk.
-func lookupProtectedPathRefsLocked(canonRoot, relPath string, forceRefreshPublished bool) ([]SegmentRef, error) {
+// SegmentRef matching relPath (lexically OR via resolved physical path) across
+// the live production manifest (Segments + Retired) and all retained published
+// generations. On non-destructive fast lookups (forceRefresh=false), unchanged
+// manifest.json and published/manifests directory fingerprints (including OS
+// change time, write/publish epochs, and tracked directory symlink targets)
+// skip full file reads, ReadDir scans, per-file stats, and JSON decodes.
+// Destructive / differing-replacement callers pass forceRefresh=true to
+// re-authenticate both production and published manifests directly from disk.
+func lookupProtectedPathRefsLocked(canonRoot, relPath string, forceRefresh bool) ([]SegmentRef, error) {
+	_, _, physKey, physErr := resolveValidatedSnapshotPath(canonRoot, relPath)
+	if physErr != nil {
+		return nil, physErr
+	}
 	if protectedManifestPathCache.byDir == nil {
 		protectedManifestPathCache.byDir = make(map[string]*protectedManifestDirIndex)
 	}
 	entry := protectedManifestPathCache.byDir[canonRoot]
 	if entry == nil {
 		if len(protectedManifestPathCache.byDir) >= maxProtectedManifestIndexDirs {
-			protectedManifestPathCache.byDir = make(map[string]*protectedManifestDirIndex)
+			for k := range protectedManifestPathCache.byDir {
+				delete(protectedManifestPathCache.byDir, k)
+				break
+			}
 		}
 		entry = &protectedManifestDirIndex{}
 		protectedManifestPathCache.byDir[canonRoot] = entry
 	}
 
-	// Production manifest: loadProductionManifestReadOnly authenticates the
-	// current manifest.json bytes and returns the exact cached *Manifest
-	// pointer on hits, allowing O(1) path lookup without scanning M refs.
-	current, err := loadProductionManifestReadOnly(canonRoot)
-	if err != nil {
-		if os.IsNotExist(err) {
+	// Production manifest index: authenticate stat+ctime+epoch+dirBindings on
+	// non-destructive lookups; re-read & re-index from disk on miss or
+	// forceRefresh.
+	curProdEpoch := productionManifestWriteEpoch.Load()
+	manifestPath := filepath.Join(canonRoot, ManifestFile)
+	prodHit := false
+	if !forceRefresh && entry.prodValid && entry.prodWriteEpoch == curProdEpoch {
+		info, lErr := os.Lstat(manifestPath)
+		if os.IsNotExist(lErr) {
+			if !entry.prodExists {
+				prodHit = true
+			}
+		} else if lErr == nil && entry.prodExists {
+			if entry.prodFileFP.same(snapshotFileFingerprint(info)) {
+				dirsOK, dirErr := verifyProtectedDirBindings(canonRoot, entry.prodDirBindings)
+				if dirErr != nil {
+					entry.prodValid = false
+					return nil, dirErr
+				}
+				if dirsOK {
+					prodHit = true
+				}
+			}
+		}
+	}
+	if !prodHit {
+		protectedManifestCacheProdReads.Add(1)
+		preInfo, preErr := os.Lstat(manifestPath)
+		if os.IsNotExist(preErr) {
+			entry.prodValid = true
+			entry.prodExists = false
+			entry.prodWriteEpoch = curProdEpoch
+			entry.prodFileFP = verifiedSnapshotFileFingerprint{}
 			entry.prodManifest = nil
 			entry.prodByPath = nil
 			entry.prodByPhys = nil
+			entry.prodDirBindings = nil
+		} else if preErr != nil {
+			entry.prodValid = false
+			return nil, fmt.Errorf("snapshots: stat production manifest before inspecting %q: %w", relPath, preErr)
 		} else {
-			return nil, fmt.Errorf("snapshots: load production manifest before inspecting %q: %w", relPath, err)
+			current, err := loadProductionManifestReadOnly(canonRoot)
+			if err != nil {
+				if os.IsNotExist(err) {
+					entry.prodValid = true
+					entry.prodExists = false
+					entry.prodWriteEpoch = curProdEpoch
+					entry.prodFileFP = verifiedSnapshotFileFingerprint{}
+					entry.prodManifest = nil
+					entry.prodByPath = nil
+					entry.prodByPhys = nil
+					entry.prodDirBindings = nil
+				} else {
+					entry.prodValid = false
+					return nil, fmt.Errorf("snapshots: load production manifest before inspecting %q: %w", relPath, err)
+				}
+			} else {
+				byPath, byPhys, dirBindings, idxErr := indexManifestRefsByPathStrict(canonRoot, current)
+				if idxErr != nil {
+					entry.prodValid = false
+					return nil, idxErr
+				}
+				postInfo, postErr := os.Lstat(manifestPath)
+				preFP := snapshotFileFingerprint(preInfo)
+				postFP := snapshotFileFingerprint(postInfo)
+				entry.prodManifest = current
+				entry.prodByPath = byPath
+				entry.prodByPhys = byPhys
+				entry.prodDirBindings = dirBindings
+				entry.prodExists = true
+				entry.prodWriteEpoch = curProdEpoch
+				entry.prodFileFP = postFP
+				entry.prodValid = postErr == nil && preFP.same(postFP)
+			}
 		}
-	} else if entry.prodManifest != current {
-		entry.prodManifest = current
-		entry.prodByPath, entry.prodByPhys = indexManifestRefsByPath(canonRoot, current)
 	}
 
-	// Published manifests: content-addressed immutable files under
-	// published/manifests. Re-authenticate whenever epoch advanced, the
-	// directory listing/stat changed, or caller requires fresh authentication.
+	// Published manifests index: on non-destructive lookups, authenticate
+	// published/manifests directory stat+ctime + epoch + dirBindings with zero
+	// ReadDir/per-file Lstat/sort/JSON decode; on miss or forceRefresh, re-scan
+	// and re-authenticate from disk.
 	curPubEpoch := publishedManifestCacheEpoch.Load()
-	stamps, _, stampErr := snapshotPublishedManifestStamps(canonRoot)
-	if stampErr != nil {
-		entry.pubValid = false
-		return nil, fmt.Errorf("snapshots: inspect published manifests before inspecting %q: %w", relPath, stampErr)
+	pubRoot := filepath.Join(canonRoot, SnapshotPublishedDir)
+	pubHit := false
+	if !forceRefresh && entry.pubValid && entry.pubEpoch == curPubEpoch {
+		dirInfo, dirErr := os.Lstat(pubRoot)
+		if os.IsNotExist(dirErr) {
+			if !entry.pubDirExists {
+				pubHit = true
+			}
+		} else if dirErr == nil && entry.pubDirExists {
+			if entry.pubDirFP.sameDir(snapshotFileFingerprint(dirInfo)) {
+				dirsOK, bindErr := verifyProtectedDirBindings(canonRoot, entry.pubDirBindings)
+				if bindErr != nil {
+					entry.pubValid = false
+					return nil, bindErr
+				}
+				if dirsOK {
+					pubHit = true
+				}
+			}
+		}
 	}
-	if forceRefreshPublished || !entry.pubValid || entry.pubEpoch != curPubEpoch || !publishedManifestStampsMatch(entry.pubStamps, stamps) {
-		protectedManifestCachePublishedOps.Add(1)
-		published, pubErr := LoadPublishedSnapshotManifests(canonRoot)
-		if pubErr != nil {
+	if !pubHit {
+		protectedManifestCachePubDirScans.Add(1)
+		preDirInfo, preDirErr := os.Lstat(pubRoot)
+		stamps, dirExists, stampErr := snapshotPublishedManifestStamps(canonRoot)
+		if stampErr != nil {
 			entry.pubValid = false
-			return nil, fmt.Errorf("snapshots: load published manifests before inspecting %q: %w", relPath, pubErr)
+			entry.pubStampsValid = false
+			return nil, fmt.Errorf("snapshots: inspect published manifests before inspecting %q: %w", relPath, stampErr)
 		}
-		var pubByPath map[string][]SegmentRef
-		var pubByPhys map[string][]SegmentRef
-		if len(published) > 0 {
-			pubByPath = make(map[string][]SegmentRef)
-			pubByPhys = make(map[string][]SegmentRef)
-			dirCache := make(map[string]string, 8)
-			addPubRef := func(ref SegmentRef) {
-				if ref.Path == "" {
-					return
-				}
-				pubByPath[ref.Path] = append(pubByPath[ref.Path], ref)
-				phys := resolveRefPhysicalPathCached(canonRoot, ref.Path, dirCache)
-				pubByPhys[phys] = append(pubByPhys[phys], ref)
+		needDecode := forceRefresh || !entry.pubStampsValid || entry.pubEpoch != curPubEpoch || !publishedManifestStampsMatch(entry.pubStamps, stamps)
+		if !needDecode {
+			dirsOK, bindErr := verifyProtectedDirBindings(canonRoot, entry.pubDirBindings)
+			if bindErr != nil {
+				entry.pubValid = false
+				return nil, bindErr
 			}
-			for _, generation := range published {
-				if generation.Manifest == nil {
-					continue
-				}
-				for _, ref := range generation.Manifest.Segments {
-					addPubRef(ref)
-				}
-				for _, ref := range generation.Manifest.Retired {
-					addPubRef(ref)
-				}
+			if !dirsOK {
+				needDecode = true
 			}
 		}
-		entry.pubValid = true
+		if needDecode {
+			protectedManifestCachePublishedOps.Add(1)
+			published, pubErr := LoadPublishedSnapshotManifests(canonRoot)
+			if pubErr != nil {
+				entry.pubValid = false
+				entry.pubStampsValid = false
+				return nil, fmt.Errorf("snapshots: load published manifests before inspecting %q: %w", relPath, pubErr)
+			}
+			var pubByPath map[string][]SegmentRef
+			var pubByPhys map[string][]SegmentRef
+			var pubDirBindings []protectedManifestDirBinding
+			if len(published) > 0 {
+				pubByPath = make(map[string][]SegmentRef)
+				pubByPhys = make(map[string][]SegmentRef)
+				dirCache := make(map[string]string, 8)
+				addPubRef := func(ref SegmentRef) error {
+					if ref.Path == "" {
+						return nil
+					}
+					phys, err := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, dirCache, &pubDirBindings)
+					if err != nil {
+						return err
+					}
+					pubByPath[ref.Path] = append(pubByPath[ref.Path], ref)
+					pubByPhys[phys] = append(pubByPhys[phys], ref)
+					return nil
+				}
+				for _, generation := range published {
+					if generation.Manifest == nil {
+						continue
+					}
+					for _, ref := range generation.Manifest.Segments {
+						if err := addPubRef(ref); err != nil {
+							entry.pubValid = false
+							entry.pubStampsValid = false
+							return nil, err
+						}
+					}
+					for _, ref := range generation.Manifest.Retired {
+						if err := addPubRef(ref); err != nil {
+							entry.pubValid = false
+							entry.pubStampsValid = false
+							return nil, err
+						}
+					}
+				}
+			}
+			entry.pubStamps = stamps
+			entry.pubByPath = pubByPath
+			entry.pubByPhys = pubByPhys
+			entry.pubDirBindings = pubDirBindings
+			entry.pubStampsValid = true
+		}
 		entry.pubEpoch = curPubEpoch
-		entry.pubStamps = stamps
-		entry.pubByPath = pubByPath
-		entry.pubByPhys = pubByPhys
+		entry.pubDirExists = dirExists
+		postDirInfo, postDirErr := os.Lstat(pubRoot)
+		if !dirExists {
+			entry.pubDirFP = verifiedSnapshotFileFingerprint{}
+			entry.pubValid = os.IsNotExist(preDirErr) && os.IsNotExist(postDirErr)
+		} else {
+			preFP := snapshotFileFingerprint(preDirInfo)
+			postFP := snapshotFileFingerprint(postDirInfo)
+			entry.pubDirFP = postFP
+			entry.pubValid = preDirErr == nil && postDirErr == nil && preFP.sameDir(postFP)
+		}
 	}
 
-	physKey := pendingOutputPathKey(canonRoot, relPath)
-	prodMatches := entry.prodByPath[relPath]
-	if len(prodMatches) == 0 {
-		prodMatches = entry.prodByPhys[physKey]
-	}
-	pubMatches := entry.pubByPath[relPath]
-	if len(pubMatches) == 0 {
-		pubMatches = entry.pubByPhys[physKey]
-	}
-	if len(prodMatches) == 0 && len(pubMatches) == 0 {
+	// Always combine BOTH lexical and physical matches so one lexical match can
+	// never hide a conflicting or checksum-less physical alias reference.
+	prodLex := entry.prodByPath[relPath]
+	prodPhys := entry.prodByPhys[physKey]
+	pubLex := entry.pubByPath[relPath]
+	pubPhys := entry.pubByPhys[physKey]
+	if len(prodLex) == 0 && len(prodPhys) == 0 && len(pubLex) == 0 && len(pubPhys) == 0 {
 		return nil, nil
 	}
-	out := make([]SegmentRef, 0, len(prodMatches)+len(pubMatches))
-	out = append(out, prodMatches...)
-	out = append(out, pubMatches...)
+	out := make([]SegmentRef, 0, len(prodLex)+len(prodPhys)+len(pubLex)+len(pubPhys))
+	out = appendUniqueProtectedRefs(out, prodLex, prodPhys, pubLex, pubPhys)
 	return out, nil
 }
 
@@ -1301,6 +2068,28 @@ func checkMissingReferencedPathLocked(canonRoot, relPath string, size uint64, ch
 	return checkCompetingPendingPinForMissingLocked(canonRoot, relPath, size, checksum, ownerScope, extraOwnPins)
 }
 
+func verifyStagedTempBeforeRename(srcTmp string, expectedFP verifiedSnapshotFileFingerprint) (os.FileInfo, error) {
+	preInfo, err := os.Lstat(srcTmp)
+	if err != nil {
+		return nil, fmt.Errorf("snapshots: inspect staged temp file %q before rename: %w", srcTmp, err)
+	}
+	if !preInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("snapshots: refusing to rename non-regular staged temp file %q", srcTmp)
+	}
+	preFP := snapshotFileFingerprint(preInfo)
+	if expectedFP.hasChangeTime {
+		if !expectedFP.same(preFP) {
+			return nil, fmt.Errorf("snapshots: staged temp file %q changed identity before install", srcTmp)
+		}
+	} else {
+		if expectedFP.info == nil || !os.SameFile(expectedFP.info, preInfo) ||
+			expectedFP.size != preInfo.Size() || !expectedFP.modTime.Equal(preInfo.ModTime()) || expectedFP.mode != preInfo.Mode() {
+			return nil, fmt.Errorf("snapshots: staged temp file %q changed identity before install", srcTmp)
+		}
+	}
+	return preInfo, nil
+}
+
 // installImmutableSnapshotFile atomically installs srcTmp at dir/relPath under
 // manifestPublicationMu without overwriting an existing immutable file owned by
 // the live production manifest (active or retired), any published generation,
@@ -1311,6 +2100,16 @@ func checkMissingReferencedPathLocked(canonRoot, relPath string, size uint64, ch
 // manifest omission. Identical-byte existing files are reused after removing
 // srcTmp and re-syncing their directory ancestry.
 func installImmutableSnapshotFile(dir, relPath, srcTmp string, size uint64, checksum string, ownerScope *pendingOutputScope) (immutableInstallOutcome, error) {
+	return installImmutableSnapshotFileWithAuth(dir, relPath, srcTmp, size, checksum, ownerScope, "", nil)
+}
+
+// installImmutableSnapshotFileWithAuth installs srcTmp at dir/relPath with
+// optional pinned physical destination verification (expectedPhys) and optional
+// pre-authenticated source fingerprint (srcAuth, captured from an immutable
+// read-back hash of srcTmp). Without srcAuth, the installer still verifies
+// srcTmp continuity across the pre-rename window, but does NOT populate
+// verifiedStat so pre-publication verification hashes the installed bytes.
+func installImmutableSnapshotFileWithAuth(dir, relPath, srcTmp string, size uint64, checksum string, ownerScope *pendingOutputScope, expectedPhys string, srcAuth *verifiedSnapshotFileFingerprint) (immutableInstallOutcome, error) {
 	if dir == "" || relPath == "" {
 		return immutableInstallOutcome{}, errors.New("snapshots: empty snapshot output directory or relative path")
 	}
@@ -1318,9 +2117,12 @@ func installImmutableSnapshotFile(dir, relPath, srcTmp string, size uint64, chec
 	if err != nil {
 		return immutableInstallOutcome{}, err
 	}
-	normRel, finalAbs, err := validateNoSymlinkRelativePath(canonRoot, relPath)
+	normRel, finalAbs, physPath, err := resolveValidatedSnapshotPath(canonRoot, relPath)
 	if err != nil {
 		return immutableInstallOutcome{}, err
+	}
+	if expectedPhys != "" && physPath != expectedPhys {
+		return immutableInstallOutcome{}, fmt.Errorf("snapshots: destination %q physical target changed from %q to %q before install", normRel, expectedPhys, physPath)
 	}
 	srcInfo, srcErr := os.Lstat(srcTmp)
 	if srcErr != nil {
@@ -1329,7 +2131,14 @@ func installImmutableSnapshotFile(dir, relPath, srcTmp string, size uint64, chec
 	if !srcInfo.Mode().IsRegular() {
 		return immutableInstallOutcome{}, fmt.Errorf("snapshots: refusing to install non-regular staged temp file %q", srcTmp)
 	}
-	if err := os.MkdirAll(filepath.Dir(finalAbs), 0o755); err != nil {
+	expectedSrcFP := snapshotFileFingerprint(srcInfo)
+	if srcAuth != nil {
+		if !srcAuth.hasChangeTime || !srcAuth.same(expectedSrcFP) {
+			return immutableInstallOutcome{}, fmt.Errorf("snapshots: staged temp file %q no longer matches hashed source fingerprint before install", srcTmp)
+		}
+		expectedSrcFP = *srcAuth
+	}
+	if err := os.MkdirAll(filepath.Dir(physPath), 0o755); err != nil {
 		return immutableInstallOutcome{}, err
 	}
 
@@ -1343,19 +2152,22 @@ func installImmutableSnapshotFile(dir, relPath, srcTmp string, size uint64, chec
 		defer manifestPublicationMu.Unlock()
 
 		var pathErr error
-		normRel, finalAbs, pathErr = validateNoSymlinkRelativePath(canonRoot, normRel)
+		normRel, finalAbs, physPath, pathErr = resolveValidatedSnapshotPath(canonRoot, normRel)
 		if pathErr != nil {
 			return immutableInstallOutcome{}, pathErr
+		}
+		if expectedPhys != "" && physPath != expectedPhys {
+			return immutableInstallOutcome{}, fmt.Errorf("snapshots: destination %q physical target changed from %q to %q before install", normRel, expectedPhys, physPath)
 		}
 
 		endInstall := beginPendingOutputInstall(canonRoot, normRel)
 		defer endInstall()
 
-		if info, err := os.Lstat(finalAbs); err == nil {
+		if info, err := os.Lstat(physPath); err == nil {
 			if !info.Mode().IsRegular() {
 				return immutableInstallOutcome{}, fmt.Errorf("snapshots: refusing to overwrite non-regular snapshot destination %q", normRel)
 			}
-			existingSize, existingChecksum, metaErr := stateDomainChangeBinaryFileMetadata(finalAbs)
+			existingSize, existingChecksum, existingFP, fpStable, metaErr := hashImmutableSnapshotFileWithFingerprint(physPath)
 			if metaErr != nil {
 				return immutableInstallOutcome{}, fmt.Errorf("snapshots: inspect existing snapshot file %q before install: %w", normRel, metaErr)
 			}
@@ -1364,7 +2176,10 @@ func installImmutableSnapshotFile(dir, relPath, srcTmp string, size uint64, chec
 				if rmErr := os.Remove(srcTmp); rmErr != nil && !os.IsNotExist(rmErr) {
 					return immutableInstallOutcome{Reused: true, SrcConsumed: false}, fmt.Errorf("snapshots: remove duplicate staged temp file %q after identical-byte reuse of %q: %w", srcTmp, normRel, rmErr)
 				}
-				recordVerifiedSnapshotFileStat(canonRoot, normRel, existingSize, existingChecksum, info)
+				if fpStable {
+					recordVerifiedSnapshotFileFingerprint(canonRoot, normRel, existingSize, existingChecksum, existingFP, true)
+				}
+				recordReusedOutputOwnership(canonRoot, physPath, ownerScope, normRel)
 				if ownerScope != nil {
 					ownerScope.EnsurePinnedWithIdentity(normRel, existingSize, existingChecksum)
 				}
@@ -1388,16 +2203,28 @@ func installImmutableSnapshotFile(dir, relPath, srcTmp string, size uint64, chec
 		if hook := testBeforeImmutableCompanionRenameHook; hook != nil {
 			hook(canonRoot, normRel)
 		}
+		preRenameInfo, srcCheckErr := verifyStagedTempBeforeRename(srcTmp, expectedSrcFP)
+		if srcCheckErr != nil {
+			return immutableInstallOutcome{}, srcCheckErr
+		}
 		invalidateVerifiedSnapshotFileStat(canonRoot, normRel)
-		if err := os.Rename(srcTmp, finalAbs); err != nil {
+		if err := os.Rename(srcTmp, physPath); err != nil {
 			return immutableInstallOutcome{}, err
 		}
-		if postInfo, statErr := os.Lstat(finalAbs); statErr == nil && postInfo.Mode().IsRegular() {
-			recordVerifiedSnapshotFileStat(canonRoot, normRel, size, checksum, postInfo)
+		if srcAuth != nil {
+			if postInfo, statErr := os.Lstat(physPath); statErr == nil && postInfo.Mode().IsRegular() &&
+				os.SameFile(preRenameInfo, postInfo) && postInfo.Size() == preRenameInfo.Size() &&
+				postInfo.ModTime().Equal(preRenameInfo.ModTime()) && postInfo.Mode() == preRenameInfo.Mode() {
+				postFP := snapshotFileFingerprint(postInfo)
+				if postFP.hasChangeTime {
+					recordVerifiedSnapshotFileFingerprint(canonRoot, normRel, size, checksum, postFP, true)
+				}
+			}
 		}
+		ownerEpoch := recordCreatedOutputOwnership(canonRoot, physPath)
 		if ownerScope != nil {
 			ownerScope.EnsurePinnedWithIdentity(normRel, size, checksum)
-			ownerScope.RecordCreatedWithIdentity(normRel, size, checksum)
+			ownerScope.RecordCreatedWithOwnership(normRel, size, checksum, ownerEpoch, physPath)
 		}
 		if err := syncSnapshotOutputDirWithSync(canonRoot, finalAbs, nil); err != nil {
 			return immutableInstallOutcome{Created: true, SrcConsumed: true}, err
@@ -1421,9 +2248,12 @@ func installImmutableSnapshotFile(dir, relPath, srcTmp string, size uint64, chec
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
 
-	normRel, finalAbs, err = validateNoSymlinkRelativePath(canonRoot, normRel)
+	normRel, finalAbs, physPath, err = resolveValidatedSnapshotPath(canonRoot, normRel)
 	if err != nil {
 		return immutableInstallOutcome{}, err
+	}
+	if expectedPhys != "" && physPath != expectedPhys {
+		return immutableInstallOutcome{}, fmt.Errorf("snapshots: destination %q physical target changed from %q to %q before replace", normRel, expectedPhys, physPath)
 	}
 
 	endInstall := beginPendingOutputInstall(canonRoot, normRel)
@@ -1436,11 +2266,11 @@ func installImmutableSnapshotFile(dir, relPath, srcTmp string, size uint64, chec
 		return immutableInstallOutcome{}, fmt.Errorf("snapshots: sync published manifests before replacing differing file %q: %w", normRel, err)
 	}
 
-	if info, err := os.Lstat(finalAbs); err == nil {
+	if info, err := os.Lstat(physPath); err == nil {
 		if !info.Mode().IsRegular() {
 			return immutableInstallOutcome{}, fmt.Errorf("snapshots: refusing to overwrite non-regular snapshot destination %q", normRel)
 		}
-		existingSize, existingChecksum, metaErr := stateDomainChangeBinaryFileMetadata(finalAbs)
+		existingSize, existingChecksum, existingFP, fpStable, metaErr := hashImmutableSnapshotFileWithFingerprint(physPath)
 		if metaErr != nil {
 			return immutableInstallOutcome{}, fmt.Errorf("snapshots: inspect existing snapshot file %q before replace: %w", normRel, metaErr)
 		}
@@ -1448,7 +2278,10 @@ func installImmutableSnapshotFile(dir, relPath, srcTmp string, size uint64, chec
 			if rmErr := os.Remove(srcTmp); rmErr != nil && !os.IsNotExist(rmErr) {
 				return immutableInstallOutcome{Reused: true, SrcConsumed: false}, fmt.Errorf("snapshots: remove duplicate staged temp file %q after identical-byte reuse of %q: %w", srcTmp, normRel, rmErr)
 			}
-			recordVerifiedSnapshotFileStat(canonRoot, normRel, existingSize, existingChecksum, info)
+			if fpStable {
+				recordVerifiedSnapshotFileFingerprint(canonRoot, normRel, existingSize, existingChecksum, existingFP, true)
+			}
+			recordReusedOutputOwnership(canonRoot, physPath, ownerScope, normRel)
 			if ownerScope != nil {
 				ownerScope.EnsurePinnedWithIdentity(normRel, existingSize, existingChecksum)
 			}
@@ -1471,16 +2304,28 @@ func installImmutableSnapshotFile(dir, relPath, srcTmp string, size uint64, chec
 	if hook := testBeforeImmutableCompanionRenameHook; hook != nil {
 		hook(canonRoot, normRel)
 	}
+	preRenameInfo, srcCheckErr := verifyStagedTempBeforeRename(srcTmp, expectedSrcFP)
+	if srcCheckErr != nil {
+		return immutableInstallOutcome{}, srcCheckErr
+	}
 	invalidateVerifiedSnapshotFileStat(canonRoot, normRel)
-	if err := os.Rename(srcTmp, finalAbs); err != nil {
+	if err := os.Rename(srcTmp, physPath); err != nil {
 		return immutableInstallOutcome{}, err
 	}
-	if postInfo, statErr := os.Lstat(finalAbs); statErr == nil && postInfo.Mode().IsRegular() {
-		recordVerifiedSnapshotFileStat(canonRoot, normRel, size, checksum, postInfo)
+	if srcAuth != nil {
+		if postInfo, statErr := os.Lstat(physPath); statErr == nil && postInfo.Mode().IsRegular() &&
+			os.SameFile(preRenameInfo, postInfo) && postInfo.Size() == preRenameInfo.Size() &&
+			postInfo.ModTime().Equal(preRenameInfo.ModTime()) && postInfo.Mode() == preRenameInfo.Mode() {
+			postFP := snapshotFileFingerprint(postInfo)
+			if postFP.hasChangeTime {
+				recordVerifiedSnapshotFileFingerprint(canonRoot, normRel, size, checksum, postFP, true)
+			}
+		}
 	}
+	ownerEpoch := recordCreatedOutputOwnership(canonRoot, physPath)
 	if ownerScope != nil {
 		ownerScope.EnsurePinnedWithIdentity(normRel, size, checksum)
-		ownerScope.RecordCreatedWithIdentity(normRel, size, checksum)
+		ownerScope.RecordCreatedWithOwnership(normRel, size, checksum, ownerEpoch, physPath)
 	}
 	if err := syncSnapshotOutputDirWithSync(canonRoot, finalAbs, nil); err != nil {
 		return immutableInstallOutcome{Created: true, SrcConsumed: true}, err
@@ -1495,6 +2340,10 @@ func installImmutableSnapshotFile(dir, relPath, srcTmp string, size uint64, chec
 // alreadyPresent=true when an identical-byte file is already on disk and its
 // directory ancestry is durably synced.
 func checkImmutableDestinationAvailable(dir, relPath string, size uint64, checksum string, ownerScope *pendingOutputScope) (alreadyPresent bool, err error) {
+	return checkImmutableDestinationAvailableWithExpectedPhys(dir, relPath, size, checksum, ownerScope, "")
+}
+
+func checkImmutableDestinationAvailableWithExpectedPhys(dir, relPath string, size uint64, checksum string, ownerScope *pendingOutputScope, expectedPhys string) (alreadyPresent bool, err error) {
 	if dir == "" || relPath == "" {
 		return false, errors.New("snapshots: empty snapshot destination")
 	}
@@ -1502,9 +2351,12 @@ func checkImmutableDestinationAvailable(dir, relPath string, size uint64, checks
 	if err != nil {
 		return false, err
 	}
-	normRel, finalAbs, err := validateNoSymlinkRelativePath(canonRoot, relPath)
+	normRel, finalAbs, physPath, err := resolveValidatedSnapshotPath(canonRoot, relPath)
 	if err != nil {
 		return false, err
+	}
+	if expectedPhys != "" && physPath != expectedPhys {
+		return false, fmt.Errorf("snapshots: destination %q physical target changed from %q to %q", normRel, expectedPhys, physPath)
 	}
 	needsDifferingCheck := false
 	present, fastErr := func() (bool, error) {
@@ -1512,15 +2364,18 @@ func checkImmutableDestinationAvailable(dir, relPath string, size uint64, checks
 		defer manifestPublicationMu.Unlock()
 
 		var pathErr error
-		normRel, finalAbs, pathErr = validateNoSymlinkRelativePath(canonRoot, normRel)
+		normRel, finalAbs, physPath, pathErr = resolveValidatedSnapshotPath(canonRoot, normRel)
 		if pathErr != nil {
 			return false, pathErr
+		}
+		if expectedPhys != "" && physPath != expectedPhys {
+			return false, fmt.Errorf("snapshots: destination %q physical target changed from %q to %q", normRel, expectedPhys, physPath)
 		}
 
 		endInstall := beginPendingOutputInstall(canonRoot, normRel)
 		defer endInstall()
 
-		info, statErr := os.Lstat(finalAbs)
+		info, statErr := os.Lstat(physPath)
 		if os.IsNotExist(statErr) {
 			if err := checkMissingReferencedPathLocked(canonRoot, normRel, size, checksum, ownerScope, 1, false); err != nil {
 				return false, err
@@ -1533,13 +2388,16 @@ func checkImmutableDestinationAvailable(dir, relPath string, size uint64, checks
 		if !info.Mode().IsRegular() {
 			return false, fmt.Errorf("snapshots: refusing to overwrite non-regular snapshot destination %q", normRel)
 		}
-		existingSize, existingChecksum, metaErr := stateDomainChangeBinaryFileMetadata(finalAbs)
+		existingSize, existingChecksum, existingFP, fpStable, metaErr := hashImmutableSnapshotFileWithFingerprint(physPath)
 		if metaErr != nil {
 			return false, fmt.Errorf("snapshots: inspect existing snapshot file %q: %w", normRel, metaErr)
 		}
 		sizeMatches := size == 0 || existingSize == size
 		if checksum != "" && sizeMatches && strings.EqualFold(existingChecksum, checksum) {
-			recordVerifiedSnapshotFileStat(canonRoot, normRel, existingSize, existingChecksum, info)
+			if fpStable {
+				recordVerifiedSnapshotFileFingerprint(canonRoot, normRel, existingSize, existingChecksum, existingFP, true)
+			}
+			recordReusedOutputOwnership(canonRoot, physPath, ownerScope, normRel)
 			if ownerScope != nil {
 				ownerScope.EnsurePinnedWithIdentity(normRel, existingSize, existingChecksum)
 			}
@@ -1567,9 +2425,12 @@ func checkImmutableDestinationAvailable(dir, relPath string, size uint64, checks
 	defer releaseRetirement()
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
-	normRel, finalAbs, err = validateNoSymlinkRelativePath(canonRoot, normRel)
+	normRel, finalAbs, physPath, err = resolveValidatedSnapshotPath(canonRoot, normRel)
 	if err != nil {
 		return false, err
+	}
+	if expectedPhys != "" && physPath != expectedPhys {
+		return false, fmt.Errorf("snapshots: destination %q physical target changed from %q to %q", normRel, expectedPhys, physPath)
 	}
 	endInstall := beginPendingOutputInstall(canonRoot, normRel)
 	defer endInstall()
@@ -1579,7 +2440,7 @@ func checkImmutableDestinationAvailable(dir, relPath string, size uint64, checks
 	if err := syncPublishedSnapshotManifestsDir(canonRoot); err != nil {
 		return false, fmt.Errorf("snapshots: sync published manifests before checking differing destination %q: %w", normRel, err)
 	}
-	info, statErr := os.Lstat(finalAbs)
+	info, statErr := os.Lstat(physPath)
 	if os.IsNotExist(statErr) {
 		if err := checkMissingReferencedPathLocked(canonRoot, normRel, size, checksum, ownerScope, 1, true); err != nil {
 			return false, err
@@ -1592,13 +2453,16 @@ func checkImmutableDestinationAvailable(dir, relPath string, size uint64, checks
 	if !info.Mode().IsRegular() {
 		return false, fmt.Errorf("snapshots: refusing to overwrite non-regular snapshot destination %q", normRel)
 	}
-	existingSize, existingChecksum, metaErr := stateDomainChangeBinaryFileMetadata(finalAbs)
+	existingSize, existingChecksum, existingFP, fpStable, metaErr := hashImmutableSnapshotFileWithFingerprint(physPath)
 	if metaErr != nil {
 		return false, fmt.Errorf("snapshots: inspect existing snapshot file %q: %w", normRel, metaErr)
 	}
 	sizeMatches := size == 0 || existingSize == size
 	if checksum != "" && sizeMatches && strings.EqualFold(existingChecksum, checksum) {
-		recordVerifiedSnapshotFileStat(canonRoot, normRel, existingSize, existingChecksum, info)
+		if fpStable {
+			recordVerifiedSnapshotFileFingerprint(canonRoot, normRel, existingSize, existingChecksum, existingFP, true)
+		}
+		recordReusedOutputOwnership(canonRoot, physPath, ownerScope, normRel)
 		if ownerScope != nil {
 			ownerScope.EnsurePinnedWithIdentity(normRel, existingSize, existingChecksum)
 		}
@@ -1623,10 +2487,10 @@ var errPendingOutputPhysicalCheck = errors.New("snapshots: built output failed p
 // verifyPhysicalSegmentRefsExist confirms under manifestPublicationMu that
 // every non-empty output ref physically exists as a non-symlink regular file
 // of the expected size and authenticated content identity on disk before
-// manifest publication makes it active. Uninterrupted inode identity confirmed
-// by installImmutableSnapshotFile / checkSegmentFileMetadataContext takes an
-// O(1) Lstat+SameFile fast path; any unverified or swapped inode falls back to
-// full SHA-256 verification against ref.Checksum.
+// manifest publication makes it active. Uninterrupted inode + change-time
+// identity confirmed by an authenticated read-back hash takes an O(1) Lstat
+// fast path; any unverified, overwritten, or swapped inode falls back to full
+// SHA-256 verification against ref.Checksum.
 func verifyPhysicalSegmentRefsExist(dir string, refs []SegmentRef) error {
 	canonRoot, err := resolveSnapshotRootStrict(dir)
 	if err != nil {
@@ -1636,11 +2500,11 @@ func verifyPhysicalSegmentRefsExist(dir string, refs []SegmentRef) error {
 		if ref.Path == "" {
 			continue
 		}
-		normRel, finalAbs, pathErr := validateNoSymlinkRelativePath(canonRoot, ref.Path)
+		normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
 		if pathErr != nil {
 			return fmt.Errorf("%w: %v", errPendingOutputPhysicalCheck, pathErr)
 		}
-		info, err := os.Lstat(finalAbs)
+		info, err := os.Lstat(physPath)
 		if err != nil {
 			return fmt.Errorf("%w: %q unavailable at publication: %w", errPendingOutputPhysicalCheck, normRel, err)
 		}
@@ -1651,11 +2515,12 @@ func verifyPhysicalSegmentRefsExist(dir string, refs []SegmentRef) error {
 			return fmt.Errorf("%w: %q size %d does not match expected %d", errPendingOutputPhysicalCheck, normRel, info.Size(), ref.Size)
 		}
 		if strings.TrimSpace(ref.Checksum) != "" {
-			verified := lookupVerifiedSnapshotFileStat(canonRoot, normRel, uint64(info.Size()), ref.Checksum)
-			if verified != nil && os.SameFile(verified, info) && verified.Size() == info.Size() && verified.ModTime().Equal(info.ModTime()) {
+			curFP := snapshotFileFingerprint(info)
+			if verifiedFP, ok := lookupVerifiedSnapshotFileFingerprint(canonRoot, normRel, uint64(info.Size()), ref.Checksum); ok && verifiedFP.same(curFP) {
 				continue
 			}
-			actualSize, actualChecksum, metaErr := stateDomainChangeBinaryFileMetadata(finalAbs)
+			verifiedStatFallbackHashes.Add(1)
+			actualSize, actualChecksum, hashedFP, fpStable, metaErr := hashImmutableSnapshotFileWithFingerprint(physPath)
 			if metaErr != nil {
 				return fmt.Errorf("%w: inspect %q at publication: %w", errPendingOutputPhysicalCheck, normRel, metaErr)
 			}
@@ -1663,10 +2528,31 @@ func verifyPhysicalSegmentRefsExist(dir string, refs []SegmentRef) error {
 				return fmt.Errorf("%w: %q content mismatch at publication (got size=%d checksum=%s, want size=%d checksum=%s)",
 					errPendingOutputPhysicalCheck, normRel, actualSize, actualChecksum, ref.Size, ref.Checksum)
 			}
-			recordVerifiedSnapshotFileStat(canonRoot, normRel, actualSize, actualChecksum, info)
+			if fpStable {
+				// Use evictIfFull=false so a sequential scan over >cap entries
+				// does not evict still-warm entries later in the same manifest.
+				recordVerifiedSnapshotFileFingerprint(canonRoot, normRel, actualSize, actualChecksum, hashedFP, false)
+			}
 		}
 	}
 	return nil
+}
+
+// verifyAndSyncBuiltSegmentRefs verifies physical presence and syncs output
+// directory ancestry for every caller-supplied ref carrying an authenticated
+// built-file checksum, while allowing synthetic metadata-only benchmark refs
+// (empty Checksum) on public Aggregator.Integrate.
+func verifyAndSyncBuiltSegmentRefs(dir string, refs []SegmentRef) error {
+	var built []SegmentRef
+	for _, ref := range refs {
+		if ref.Path != "" && strings.TrimSpace(ref.Checksum) != "" {
+			built = append(built, ref)
+		}
+	}
+	if len(built) == 0 {
+		return nil
+	}
+	return verifyAndSyncPhysicalSegmentRefs(dir, built)
 }
 
 // syncSnapshotOutputDirHook is the directory-fsync function used for nested

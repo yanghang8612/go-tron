@@ -456,9 +456,16 @@ func AdoptHistoryAccessorsV11Context(ctx context.Context, dir string, opts Histo
 			}
 			r.AlreadyApplied, r.Trios, r.TuplesVerified = true, len(j.Pairs), j.TuplesVerified
 			r.AfterGeneration, r.AfterManifestSHA = m.Generation, checksumBytes(data)
-			if opts.Apply && j.Status != "published" {
-				j.Status = "published"
-				err = adoptionWriteJournal(receipt, &j)
+			if opts.Apply {
+				// Reconfirm snapshot root directory durability before marking
+				// the journal published following an earlier uncertain rename.
+				if err = syncSnapshotOutputDirWithSync(dir, filepath.Join(dir, ManifestFile), nil); err != nil {
+					return r, err
+				}
+				if j.Status != "published" {
+					j.Status = "published"
+					err = adoptionWriteJournal(receipt, &j)
+				}
 			}
 			return r, err
 		}
@@ -675,9 +682,16 @@ func rollbackAdoptedAccessors(ctx context.Context, dir, receipt string, m *Manif
 	if adoptionPairsActive(m, j.Pairs, true) {
 		r.RolledBack, r.AlreadyApplied, r.Trios = true, true, len(j.Pairs)
 		r.AfterGeneration, r.AfterManifestSHA = m.Generation, r.BeforeManifestSHA
-		if apply && j.Status != "rolled-back" {
-			j.Status = "rolled-back"
-			return r, adoptionWriteJournal(receipt, j)
+		if apply {
+			// Reconfirm snapshot root directory durability before transitioning
+			// the rollback journal following an earlier uncertain rename.
+			if err := syncSnapshotOutputDirWithSync(dir, filepath.Join(dir, ManifestFile), nil); err != nil {
+				return r, err
+			}
+			if j.Status != "rolled-back" {
+				j.Status = "rolled-back"
+				return r, adoptionWriteJournal(receipt, j)
+			}
 		}
 		return r, nil
 	}
