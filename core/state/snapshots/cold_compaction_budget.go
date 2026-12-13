@@ -58,6 +58,7 @@ type historyCompactionBudgetState struct {
 	eventLogCompactMaxToHint    uint64
 	eventLogCompactIdleGen      uint64
 	eventLogCompactLastBusy     bool
+	historyCompactIdleGen       uint64
 	pendingEventLogRetiredTrim  []string
 }
 
@@ -138,17 +139,6 @@ func (r *Runner) hasPotentialBusyCompaction() (bool, error) {
 	return r.hasPotentialEventLogCompaction(manifest, true), nil
 }
 
-func candidateManifestBytes(c historyCompactionCandidate) uint64 {
-	size := c.history.Size
-	for _, companion := range c.companions {
-		if companion.Size > math.MaxUint64-size {
-			return math.MaxUint64
-		}
-		size += companion.Size
-	}
-	return size
-}
-
 func hasPotentialIdleHistoryMerge(candidates []historyCompactionCandidate, maxSteps uint64, applyIdleCaps bool) bool {
 	if len(candidates) < 2 {
 		return false
@@ -160,55 +150,20 @@ func hasPotentialIdleHistoryMerge(candidates []historyCompactionCandidate, maxSt
 		_, ok := selectHistoryCompactionCandidatesRunAtLeast(candidates, 2, maxSteps)
 		return ok
 	}
-	for offset := 0; offset < len(candidates)-1; {
-		sel, ok := selectHistoryCompactionCandidatesRunBounded(candidates[offset:], 2, maxSteps, idleHistoryCompactionMaxSources)
-		if !ok {
-			break
-		}
-		var totalBytes uint64
-		overflow := false
-		for _, c := range sel.candidates {
-			b := candidateManifestBytes(c)
-			if b > math.MaxUint64-totalBytes {
-				overflow = true
-				break
-			}
-			totalBytes += b
-		}
-		if !overflow && uint64(len(sel.candidates)) <= idleHistoryCompactionMaxSources && totalBytes <= idleHistoryCompactionMaxInputBytes {
-			return true
-		}
-		lastPath := sel.candidates[len(sel.candidates)-1].history.Path
-		endIdx := -1
-		for i := offset; i < len(candidates); i++ {
-			if candidates[i].history.Path == lastPath {
-				endIdx = i + 1
-				break
-			}
-		}
-		if endIdx <= offset {
-			offset++
-		} else {
-			offset = endIdx
-		}
-	}
-	halfBytes := idleHistoryCompactionMaxInputBytes / 2
-	for i := 0; i < len(candidates)-1; i++ {
-		if !historySegmentsAreContiguous(candidates[i].history, candidates[i+1].history) {
-			continue
-		}
-		s0 := candidates[i].history.effectiveAggregationSteps()
-		s1 := candidates[i+1].history.effectiveAggregationSteps()
-		if s0 > maxSteps || s1 > maxSteps-s0 {
-			continue
-		}
-		b0 := candidateManifestBytes(candidates[i])
-		b1 := candidateManifestBytes(candidates[i+1])
-		if b0 < halfBytes && b1 < halfBytes && b0 <= idleHistoryCompactionMaxInputBytes-b1 {
-			return true
-		}
-	}
-	return false
+	_, ok, _ := selectCoarseHistoryCompactionCore(
+		context.Background(),
+		candidates,
+		2,
+		maxSteps,
+		CompactionConfig{
+			MaxSteps:      maxSteps,
+			MaxInputBytes: idleHistoryCompactionMaxInputBytes,
+			MaxSources:    idleHistoryCompactionMaxSources,
+		},
+		nil,
+		nil,
+	)
+	return ok
 }
 
 func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore time.Time) bool {
@@ -220,11 +175,11 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 	var maxHistoryTo uint64
 	var smallSeen, metaSeen, sysSeen, accSeen, storSeen, auxSeen bool
 	var smallMaxTo, metaMaxTo, sysMaxTo, accMaxTo, storMaxTo, auxMaxTo uint64
-	var smallMetaPages int
 	var metaMinFrom uint64 = ^uint64(0)
 	var accMinFrom uint64 = ^uint64(0)
 	var storMinFrom uint64 = ^uint64(0)
 	var auxMinFrom uint64 = ^uint64(0)
+	var metaShards [][2]uint64
 	var accShards [][2]uint64
 	var storShards [][2]uint64
 	var auxShards [][2]uint64
@@ -254,9 +209,7 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 			if ref.ToTxNum > metaMaxTo {
 				metaMaxTo = ref.ToTxNum
 			}
-			if ref.Rows < metadataRoutingMaxShardSources {
-				smallMetaPages++
-			}
+			metaShards = append(metaShards, [2]uint64{ref.FromTxNum, ref.ToTxNum})
 		case SegmentSystemHistoryRouting:
 			sysSeen = true
 			if ref.ToTxNum > sysMaxTo {
@@ -302,16 +255,6 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 			return false
 		}
 		sort.Slice(shards, func(i, j int) bool { return shards[i][0] < shards[j][0] })
-		hasGap := false
-		for i := 1; i < len(shards); i++ {
-			if shards[i-1][1]+1 < shards[i][0] {
-				hasGap = true
-				break
-			}
-		}
-		if !hasGap {
-			return false
-		}
 		for _, ref := range manifest.Segments {
 			if ref.Kind != SegmentHistory || ref.normalizedDataset() != SegmentDatasetStateDomainChange {
 				continue
@@ -325,7 +268,8 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 	}
 	metaPending := familyPending(metaSeen, metaMaxTo) ||
 		(metaSeen && metaMinFrom > minHistoryFrom) ||
-		smallMetaPages >= metadataRoutingCoalesceMinExcess
+		shardsHaveUncoveredGap(metaShards) ||
+		metadataRoutingMergeableSmallPages(manifest) >= metadataRoutingCoalesceMinExcess
 	accountPending := (!accSeen && historyCount >= systemHistoryRoutingMaxNewSources) ||
 		(accSeen && (accMaxTo < maxHistoryTo || accMinFrom > minHistoryFrom)) ||
 		shardsHaveUncoveredGap(accShards)
@@ -502,7 +446,7 @@ func (r *Runner) hasPotentialIdleCompaction(now time.Time) (bool, error) {
 	if maxSteps == 0 {
 		maxSteps = defaultCompactionMaxSteps
 	}
-	if ok && maxSteps >= 2 {
+	if ok && maxSteps >= 2 && (r.compactionBudget.historyCompactIdleGen == 0 || r.compactionBudget.historyCompactIdleGen != manifest.Generation) {
 		candidates := filterHistoryProofProtectedCandidates(r.cfg.Dir, historyCompactionCandidates(manifest, cfg))
 		applyIdleCaps := !r.cfg.HistoryReferenceContainer && r.cfg.HistoryDataset == SegmentDatasetStateDomainChange
 		if hasPotentialIdleHistoryMerge(candidates, maxSteps, applyIdleCaps) {
@@ -1099,8 +1043,12 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 			return total, err
 		}
 		if !result.Merged {
+			if !busy && drain && !result.Deferred && result.DeferReason == "" && !result.proofFiltered && result.manifestGeneration > 0 {
+				r.compactionBudget.historyCompactIdleGen = result.manifestGeneration
+			}
 			if !total.Merged && !total.RoutingBuilt {
 				if (deferLightRouting || deferHeavyRouting) && r.cfg.HistoryDataset == SegmentDatasetStateDomainChange {
+					r.compactionBudget.historyCompactIdleGen = 0
 					r.compactionBudget.routingCompactionTurns = 0
 					r.compactionBudget.heavyRoutingCompactionTurns = 0
 					if deferLightRouting {
@@ -1142,6 +1090,7 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 			}
 			return total, nil
 		}
+		r.compactionBudget.historyCompactIdleGen = 0
 		r.compactionBudget.routingCompactionTurns = 0
 		r.compactionBudget.heavyRoutingCompactionTurns = 0
 		r.compactionBudget.nonEventCompactionTurns++

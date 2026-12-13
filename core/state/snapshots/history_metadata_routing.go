@@ -30,13 +30,15 @@ const metadataRoutingSharedCachePages = 64
 const metadataRoutingRequestCachePages = 128
 const metadataRoutingPrefetchWorkers = 16
 const metadataRoutingCoalesceMinExcess = 8
+const metadataRoutingCoalesceUrgentExcess = 64
 const metadataRoutingCoalesceMaxShardsPerPass = 8
 const metadataRoutingCoalesceMaxInputPagesPerPass = 2048
 const metadataRoutingCoalesceMaxDuration = 2 * time.Second
 const metadataRoutingBusyMaxBytes = 128 << 20
 const metadataRoutingBusyMaxDuration = 2 * time.Second
-const metadataRoutingIdleMaxBytes = 1 << 30
+const metadataRoutingIdleMaxBytes = 32 << 30
 const metadataRoutingIdleMaxDuration = 15 * time.Second
+const metadataRoutingWaveFlushBytes = 4 << 30
 const metadataRoutingBuildWorkers = 4
 const metadataRoutingBuildWaveSize = 16
 const metadataRoutingHashBufSize = 1 << 20
@@ -139,9 +141,13 @@ func (c *metadataRoutingPageCache) setLimit(limit int) {
 
 var metadataRoutingRefreshCursor struct {
 	sync.Mutex
-	dir    string
-	nextTx uint64
+	dir                 string
+	nextTx              uint64
+	tailNextTx          uint64
+	urgentCoalesceYield bool
 }
+
+var errMetadataRoutingRequiresMultiPage = errors.New("snapshots: metadata routing overlap preservation exceeds single shard capacity")
 
 type metadataSourceFilter struct {
 	count uint64
@@ -933,8 +939,10 @@ func (r *metadataHistoryRoutingReader) source(ctx context.Context, dir string, h
 }
 
 // BuildMetadataHistoryRoutingContext completes one independent, bounded page.
-// Existing pages are not rewritten. If a canonical merge replaces sources,
-// rebuilding that range retires the old page; uncovered neighbors fall back.
+// Existing pages are not rewritten unless the newly built range overlaps them;
+// on overlap, surviving active rows are carried forward from the overlapped
+// pages (returning errMetadataRoutingRequiresMultiPage if the combined active
+// rows exceed single-shard capacity so valid coverage is never discarded).
 func BuildMetadataHistoryRoutingContext(ctx context.Context, dir string, manifest *Manifest, maxNew int) (SegmentRef, bool, error) {
 	return buildMetadataHistoryRoutingContext(ctx, dir, manifest, maxNew, 0, nil)
 }
@@ -964,9 +972,63 @@ type metadataRoutingBuildResult struct {
 	err error
 }
 
+type metadataRoutingActiveEntry struct {
+	id     [32]byte
+	from   uint64
+	to     uint64
+	filter metadataSourceFilter
+}
+
+// metadataRoutingMergeableSmallPages counts metadata-routing shards in sorted
+// FromTxNum order that are below metadataRoutingMaxShardSources rows AND can
+// pair with an immediate neighbor without exceeding metadataRoutingMaxShardSources
+// based on manifest row counts alone. Counting only mergeable shards prevents
+// unmergeable large shards (e.g. >1024 rows each) from triggering fruitless
+// idle wakeups or preempting tail catch-up.
+func metadataRoutingMergeableSmallPages(manifest *Manifest) int {
+	if manifest == nil {
+		return 0
+	}
+	manifest = manifestLookupView(manifest)
+	if manifestHistorySources(manifest) == nil {
+		return 0
+	}
+	indices, ok := manifestMetadataRoutingRows(manifest)
+	if !ok || len(indices) < 2 {
+		return 0
+	}
+	count := 0
+	for i, idx := range indices {
+		rows := manifest.Segments[idx].Rows
+		if rows >= metadataRoutingMaxShardSources {
+			continue
+		}
+		canMergeLeft := i > 0 && manifest.Segments[indices[i-1]].Rows < metadataRoutingMaxShardSources &&
+			manifest.Segments[indices[i-1]].Rows <= metadataRoutingMaxShardSources-rows
+		canMergeRight := i+1 < len(indices) && manifest.Segments[indices[i+1]].Rows < metadataRoutingMaxShardSources &&
+			manifest.Segments[indices[i+1]].Rows <= metadataRoutingMaxShardSources-rows
+		if canMergeLeft || canMergeRight {
+			count++
+		}
+	}
+	return count
+}
+
 func buildMetadataHistoryRoutingInternal(ctx context.Context, dir string, manifest *Manifest, maxNew int, startTx uint64, nextTx *uint64, work smallSystemRoutingWorkLimit, minTailRows int, parallel bool) (SegmentRef, bool, bool, error) {
+	refs, built, tailMode, err := buildMetadataHistoryRoutingPagesInternal(ctx, dir, manifest, maxNew, startTx, nextTx, work, minTailRows, parallel, true)
+	if err != nil || !built || len(refs) == 0 {
+		return SegmentRef{}, false, tailMode, err
+	}
+	return refs[0], true, tailMode, nil
+}
+
+func buildMetadataHistoryRoutingPagesInternal(ctx context.Context, dir string, manifest *Manifest, maxNew int, startTx uint64, nextTx *uint64, work smallSystemRoutingWorkLimit, minTailRows int, parallel bool, singlePageOnly bool) ([]SegmentRef, bool, bool, error) {
+	return buildMetadataHistoryRoutingPagesWithCursors(ctx, dir, manifest, maxNew, startTx, nextTx, startTx, nextTx, work, minTailRows, parallel, singlePageOnly)
+}
+
+func buildMetadataHistoryRoutingPagesWithCursors(ctx context.Context, dir string, manifest *Manifest, maxNew int, interiorStartTx uint64, interiorNextTx *uint64, tailStartTx uint64, tailNextTx *uint64, work smallSystemRoutingWorkLimit, minTailRows int, parallel bool, singlePageOnly bool) ([]SegmentRef, bool, bool, error) {
 	if manifest == nil || maxNew < 1 {
-		return SegmentRef{}, false, false, nil
+		return nil, false, false, nil
 	}
 	manifest = manifestLookupView(manifest)
 	reader := newMetadataHistoryRoutingReader(manifest)
@@ -1009,18 +1071,31 @@ func buildMetadataHistoryRoutingInternal(ctx context.Context, dir string, manife
 
 	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 	rows := make(map[[32]byte]metadataSourceFilter)
+	builtEntries := make(map[[32]byte]metadataRoutingActiveEntry)
 	var from, to uint64
 	attempts := 0
 	var bootstrap *historyRoutingBootstrap
 	bootstrapLoaded := false
 	var readBytes uint64
+	var pendingBytes uint64
+	pendingUnseeded := 0
 	readSources := 0
 	started := time.Now()
-	if nextTx != nil {
-		*nextTx = 0
+	separateTailCursor := tailNextTx != nil && tailNextTx != interiorNextTx
+	activeNextTx := interiorNextTx
+	if tailMode && separateTailCursor {
+		activeNextTx = tailNextTx
+	}
+	if activeNextTx != nil {
+		*activeNextTx = 0
 	}
 
 	pending := make([]metadataRoutingBuildCandidate, 0, waveSize)
+	resetPending := func() {
+		pending = pending[:0]
+		pendingBytes = 0
+		pendingUnseeded = 0
+	}
 	flushPending := func() error {
 		if len(pending) == 0 {
 			return nil
@@ -1063,12 +1138,12 @@ func buildMetadataHistoryRoutingInternal(ctx context.Context, dir string, manife
 			}
 			wg.Wait()
 			if err := contextError(ctx); err != nil {
-				pending = pending[:0]
+				resetPending()
 				return err
 			}
 			for _, idx := range unseeded {
 				if e := results[idx].err; e != nil && !errors.Is(e, errSystemHistoryRoutingBudget) && !errors.Is(e, context.Canceled) {
-					pending = pending[:0]
+					resetPending()
 					return e
 				}
 			}
@@ -1085,8 +1160,8 @@ func buildMetadataHistoryRoutingInternal(ctx context.Context, dir string, manife
 		for i, c := range pending {
 			res := results[i]
 			attempts++
-			if nextTx != nil && c.h.ToTxNum != ^uint64(0) {
-				*nextTx = c.h.ToTxNum + 1
+			if activeNextTx != nil && c.h.ToTxNum != ^uint64(0) {
+				*activeNextTx = c.h.ToTxNum + 1
 			}
 			if errors.Is(res.err, errSystemHistoryRoutingBudget) {
 				// Unsupported/oversized sources remain unknown. Never repeatedly
@@ -1094,7 +1169,7 @@ func buildMetadataHistoryRoutingInternal(ctx context.Context, dir string, manife
 				continue
 			}
 			if res.err != nil {
-				pending = pending[:0]
+				resetPending()
 				return res.err
 			}
 			if len(rows) == 0 {
@@ -1102,91 +1177,453 @@ func buildMetadataHistoryRoutingInternal(ctx context.Context, dir string, manife
 			}
 			to = c.h.ToTxNum
 			rows[c.id] = res.row
+			builtEntries[c.id] = metadataRoutingActiveEntry{
+				id:     c.id,
+				from:   c.h.FromTxNum,
+				to:     c.h.ToTxNum,
+				filter: res.row,
+			}
 		}
-		pending = pending[:0]
+		resetPending()
 		return contextError(ctx)
 	}
 
-	for _, h := range manifest.Segments {
-		if err := contextError(ctx); err != nil {
-			return SegmentRef{}, false, tailMode, err
+	scanPass := func(passTailPriority, passStraddlePriority bool, passStartTx, passEndBeforeTx uint64) (bool, error) {
+		budgetStopped := false
+		for _, h := range manifest.Segments {
+			if err := contextError(ctx); err != nil {
+				return budgetStopped, err
+			}
+			if h.Kind != SegmentHistory || h.normalizedDataset() != SegmentDatasetStateDomainChange || !isStateDomainChangeBinarySegmentPath(h.Path) {
+				continue
+			}
+			if passEndBeforeTx > 0 && h.FromTxNum >= passEndBeforeTx {
+				break
+			}
+			if passTailPriority && h.FromTxNum <= maxCoveredToTx {
+				continue
+			}
+			if passStraddlePriority && h.ToTxNum <= maxCoveredToTx {
+				continue
+			}
+			if h.ToTxNum < passStartTx {
+				continue
+			}
+			if minTailRows > 0 && len(rows) == 0 && len(pending) == 0 && h.FromTxNum > maxCoveredToTx && tailUncovered < minTailRows {
+				if activeNextTx != nil {
+					*activeNextTx = h.FromTxNum
+				}
+				break
+			}
+			a, ok := cfg.HistoryAccessorRef(manifest, h)
+			if !ok {
+				return budgetStopped, errors.New("snapshots: metadata source missing accessor")
+			}
+			id := systemHistoryRoutingPairID(h, a)
+			_, covered, err := reader.source(ctx, dir, h, id)
+			if err != nil {
+				return budgetStopped, err
+			}
+			if covered {
+				if err := flushPending(); err != nil {
+					return budgetStopped, err
+				}
+				if len(rows) > 0 {
+					break // Never span a retained page, even after a source replacement.
+				}
+				continue
+			}
+			if !bootstrapLoaded {
+				bootstrap, err = loadHistoryRoutingBootstrap(ctx, dir, manifest)
+				if err != nil {
+					return budgetStopped, err
+				}
+				bootstrapLoaded = true
+			}
+			seeded := false
+			if bootstrap != nil {
+				if column, ok := bootstrap.columns[id]; ok && !bootstrap.metadataNonempty[column] {
+					seeded = true
+				}
+			}
+			if !seeded {
+				// Page capacity is not a heavy-I/O budget. Zero-I/O broad
+				// migrations can fill a page; uncached dictionaries remain bounded.
+				// Oversized accessors (> historyRoutingMaxAccessorBytes) are
+				// rejected on stat() without hashing, so don't let one oversized
+				// tail file burn the entire byte budget and starve interior work.
+				chargeBytes := a.Size
+				if chargeBytes > historyRoutingMaxAccessorBytes {
+					chargeBytes = 0
+				}
+				if readSources > 0 && (work.bytes > 0 && (readBytes >= work.bytes || chargeBytes > work.bytes-readBytes) || work.duration > 0 && time.Since(started) >= work.duration) {
+					budgetStopped = true
+					break
+				}
+				readSources++
+				if chargeBytes > math.MaxUint64-readBytes {
+					readBytes = math.MaxUint64
+				} else {
+					readBytes += chargeBytes
+				}
+				if chargeBytes > math.MaxUint64-pendingBytes {
+					pendingBytes = math.MaxUint64
+				} else {
+					pendingBytes += chargeBytes
+				}
+				pendingUnseeded++
+			}
+			pending = append(pending, metadataRoutingBuildCandidate{h: h, a: a, id: id, seeded: seeded})
+			waveFlush := len(pending) >= waveSize ||
+				attempts+len(pending) >= maxSources ||
+				(parallel && ((pendingUnseeded >= metadataRoutingBuildWorkers && pendingBytes >= metadataRoutingWaveFlushBytes) || pendingBytes >= 2*metadataRoutingWaveFlushBytes))
+			if waveFlush {
+				if err := flushPending(); err != nil {
+					return budgetStopped, err
+				}
+				if attempts >= maxSources {
+					budgetStopped = true
+					break
+				}
+			}
 		}
+		return budgetStopped, flushPending()
+	}
+
+	initialStartTx := interiorStartTx
+	if tailMode {
+		initialStartTx = tailStartTx
+	}
+	budgetStopped, err := scanPass(tailPriority, straddlePriority, initialStartTx, 0)
+	if err != nil {
+		return nil, false, tailMode, err
+	}
+	// If tail/straddle priority built nothing (e.g. an unsupported/oversized
+	// tail source returned errSystemHistoryRoutingBudget or tailStartTx was past
+	// the tail) and both time and byte budgets remain, fall back to a bounded
+	// interior repair pass (strictly below maxCoveredToTx+1 so rejected tail
+	// sources aren't retried in the same call). When independent interior/tail
+	// cursors are provided, preserve interior progress whenever remaining budget
+	// blocks the next interior source instead of resetting it to zero.
+	if len(rows) == 0 && tailMode && minTailRows == 0 && attempts < maxSources &&
+		(work.duration == 0 || time.Since(started) < work.duration) &&
+		(work.bytes == 0 || readBytes < work.bytes) {
+		savedNextTx := uint64(0)
+		if !separateTailCursor && interiorNextTx != nil {
+			savedNextTx = *interiorNextTx
+			*interiorNextTx = 0
+		}
+		activeNextTx = interiorNextTx
+		tailMode = false
+		interiorEndBefore := uint64(0)
+		if maxCoveredToTx < math.MaxUint64 {
+			interiorEndBefore = maxCoveredToTx + 1
+		}
+		priorAttempts := attempts
+		intBudgetStopped, err := scanPass(false, false, interiorStartTx, interiorEndBefore)
+		if err != nil {
+			return nil, false, tailMode, err
+		}
+		if len(rows) == 0 && !intBudgetStopped && interiorStartTx > 0 && attempts == priorAttempts {
+			wrapEnd := interiorStartTx
+			if interiorEndBefore > 0 && interiorEndBefore < wrapEnd {
+				wrapEnd = interiorEndBefore
+			}
+			intBudgetStopped, err = scanPass(false, false, 0, wrapEnd)
+			if err != nil {
+				return nil, false, tailMode, err
+			}
+		}
+		if separateTailCursor && interiorNextTx != nil {
+			if attempts == priorAttempts {
+				if intBudgetStopped {
+					*interiorNextTx = interiorStartTx
+				} else {
+					*interiorNextTx = 0
+				}
+			}
+		} else if len(rows) == 0 && attempts == priorAttempts && interiorNextTx != nil && savedNextTx > 0 {
+			*interiorNextTx = savedNextTx
+		}
+	} else if len(rows) == 0 && !tailMode && !budgetStopped && interiorStartTx > 0 && attempts == 0 {
+		// Cursor reached the end of the manifest with zero uncovered sources
+		// (zero .kv reads): wrap once to [0..interiorStartTx) in the same call so
+		// earlier interior repairs do not wait for an extra no-op refresh turn.
+		if _, err := scanPass(false, false, 0, interiorStartTx); err != nil {
+			return nil, false, tailMode, err
+		}
+	}
+	if len(rows) == 0 {
+		return nil, false, tailMode, nil
+	}
+
+	// If the newly built range [from..to] overlaps one or more existing
+	// metadata-routing shards (e.g. repairing an interior or straddling
+	// Stage-2 compaction inside a coalesced shard), Aggregator.Integrate will
+	// retire every overlapped shard. Carry forward their surviving active rows
+	// directly from those small verified routing pages (zero .kv re-reads) so a
+	// single compaction repair never wipes out hundreds of untouched rows.
+	n := reader.count()
+	firstOverlap := sort.Search(n, func(i int) bool { return reader.refAt(i).ToTxNum >= from })
+	var overlapped []SegmentRef
+	for i := firstOverlap; i < n; i++ {
+		existing := reader.refAt(i)
+		if existing.FromTxNum > to {
+			break
+		}
+		overlapped = append(overlapped, existing)
+	}
+	if len(overlapped) > 0 {
+		spanFrom := overlapped[0].FromTxNum
+		spanTo := overlapped[len(overlapped)-1].ToTxNum
+		lookupActive, hasUntouchedInRange := buildActiveMetadataHistoryRangeLookup(manifest, cfg, spanFrom, spanTo)
+		for _, existing := range overlapped {
+			// Skip reading completely superseded old routing pages whose active
+			// history sources were all freshly rebuilt into builtEntries.
+			if !hasUntouchedInRange(existing.FromTxNum, existing.ToTxNum, builtEntries) {
+				continue
+			}
+			pageRows, err := reader.loadPageRows(ctx, dir, existing)
+			if err != nil {
+				return nil, false, tailMode, err
+			}
+			for id, filter := range pageRows {
+				if _, exists := builtEntries[id]; exists {
+					continue
+				}
+				h, ok := lookupActive(id)
+				if !ok {
+					continue
+				}
+				if h.FromTxNum < existing.FromTxNum || h.ToTxNum > existing.ToTxNum {
+					continue
+				}
+				builtEntries[id] = metadataRoutingActiveEntry{
+					id:     id,
+					from:   h.FromTxNum,
+					to:     h.ToTxNum,
+					filter: filter,
+				}
+			}
+		}
+		if singlePageOnly && len(builtEntries) > metadataRoutingMaxShardSources {
+			return nil, false, tailMode, errMetadataRoutingRequiresMultiPage
+		}
+		entries := make([]metadataRoutingActiveEntry, 0, len(builtEntries))
+		for _, e := range builtEntries {
+			entries = append(entries, e)
+		}
+		refs, err := writeMetadataHistoryRoutingShards(ctx, dir, manifest, entries, metadataRoutingMaxShardSources)
+		if err != nil {
+			return nil, false, tailMode, err
+		}
+		return refs, len(refs) > 0, tailMode, nil
+	}
+
+	ref, built, err := writeMetadataHistoryRoutingPage(ctx, dir, from, to, rows)
+	if err != nil || !built {
+		return nil, false, tailMode, err
+	}
+	return []SegmentRef{ref}, true, tailMode, nil
+}
+
+// buildActiveMetadataHistoryRangeLookup builds an exact active history-source
+// lookup over [spanFrom, spanTo], using the O(1) manifestHistorySources table
+// when present and falling back to a single bounded scan of manifest.Segments
+// on oversized catalogs where manifestHistorySources returns nil.
+func buildActiveMetadataHistoryRangeLookup(
+	manifest *Manifest,
+	cfg DomainCfg,
+	spanFrom, spanTo uint64,
+) (lookupByID func([32]byte) (SegmentRef, bool), hasUntouchedInRange func(from, to uint64, built map[[32]byte]metadataRoutingActiveEntry) bool) {
+	if table := manifestHistorySources(manifest); table != nil {
+		lookupByID = func(id [32]byte) (SegmentRef, bool) {
+			srcIdx, ok := table.byID[id]
+			if !ok {
+				return SegmentRef{}, false
+			}
+			return manifest.Segments[table.sources[srcIdx].row], true
+		}
+		hasUntouchedInRange = func(from, to uint64, built map[[32]byte]metadataRoutingActiveEntry) bool {
+			if table.sortedByTx {
+				idx := sort.Search(len(table.sources), func(i int) bool {
+					return manifest.Segments[table.sources[i].row].ToTxNum >= from
+				})
+				for i := idx; i < len(table.sources); i++ {
+					src := table.sources[i]
+					h := manifest.Segments[src.row]
+					if h.FromTxNum > to {
+						break
+					}
+					if !src.paired || h.FromTxNum < from || h.ToTxNum > to {
+						continue
+					}
+					if _, ok := built[src.id]; !ok {
+						return true
+					}
+				}
+				return false
+			}
+			for _, src := range table.sources {
+				if !src.paired {
+					continue
+				}
+				h := manifest.Segments[src.row]
+				if h.FromTxNum < from || h.ToTxNum > to {
+					continue
+				}
+				if _, ok := built[src.id]; !ok {
+					return true
+				}
+			}
+			return false
+		}
+		return lookupByID, hasUntouchedInRange
+	}
+	type activeItem struct {
+		id [32]byte
+		h  SegmentRef
+	}
+	// Single O(M) pass to build a bounded companion accessor index over
+	// [spanFrom, spanTo], avoiding O(H * M) fallback scans when the manifest
+	// exceeds the optional manifestLookupView size limit.
+	accessorByPath := make(map[string]SegmentRef)
+	for _, ref := range manifest.Segments {
+		if ref.Kind != SegmentAccessor || ref.normalizedDataset() != SegmentDatasetStateDomainChange {
+			continue
+		}
+		if ref.ToTxNum < spanFrom || ref.FromTxNum > spanTo {
+			continue
+		}
+		accessorByPath[ref.Path] = ref
+	}
+	byID := make(map[[32]byte]SegmentRef)
+	var items []activeItem
+	sortedByTx := true
+	var prevTo uint64
+	for _, h := range manifest.Segments {
 		if h.Kind != SegmentHistory || h.normalizedDataset() != SegmentDatasetStateDomainChange || !isStateDomainChangeBinarySegmentPath(h.Path) {
 			continue
 		}
-		if tailPriority && h.FromTxNum <= maxCoveredToTx {
+		if h.ToTxNum < spanFrom || h.FromTxNum > spanTo {
 			continue
 		}
-		if straddlePriority && h.ToTxNum <= maxCoveredToTx {
+		accPath := cfg.HistoryAccessorPath(h.Path)
+		a, ok := accessorByPath[accPath]
+		if !ok || a.FromTxNum != h.FromTxNum || a.ToTxNum != h.ToTxNum {
 			continue
-		}
-		if h.ToTxNum < startTx {
-			continue
-		}
-		if minTailRows > 0 && len(rows) == 0 && len(pending) == 0 && h.FromTxNum > maxCoveredToTx && tailUncovered < minTailRows {
-			if nextTx != nil {
-				*nextTx = h.FromTxNum
-			}
-			break
-		}
-		a, ok := cfg.HistoryAccessorRef(manifest, h)
-		if !ok {
-			return SegmentRef{}, false, tailMode, errors.New("snapshots: metadata source missing accessor")
 		}
 		id := systemHistoryRoutingPairID(h, a)
-		_, covered, err := reader.source(ctx, dir, h, id)
+		byID[id] = h
+		if len(items) > 0 && (h.ToTxNum < h.FromTxNum || h.FromTxNum <= prevTo) {
+			sortedByTx = false
+		}
+		prevTo = h.ToTxNum
+		items = append(items, activeItem{id: id, h: h})
+	}
+	if !sortedByTx {
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].h.FromTxNum != items[j].h.FromTxNum {
+				return items[i].h.FromTxNum < items[j].h.FromTxNum
+			}
+			return items[i].h.ToTxNum < items[j].h.ToTxNum
+		})
+		sortedByTx = true
+		for i := 1; i < len(items); i++ {
+			if items[i].h.FromTxNum <= items[i-1].h.ToTxNum {
+				sortedByTx = false
+				break
+			}
+		}
+	}
+	lookupByID = func(id [32]byte) (SegmentRef, bool) {
+		h, ok := byID[id]
+		return h, ok
+	}
+	hasUntouchedInRange = func(from, to uint64, built map[[32]byte]metadataRoutingActiveEntry) bool {
+		if sortedByTx {
+			idx := sort.Search(len(items), func(i int) bool {
+				return items[i].h.ToTxNum >= from
+			})
+			for i := idx; i < len(items); i++ {
+				item := items[i]
+				if item.h.FromTxNum > to {
+					break
+				}
+				if item.h.FromTxNum < from || item.h.ToTxNum > to {
+					continue
+				}
+				if _, ok := built[item.id]; !ok {
+					return true
+				}
+			}
+			return false
+		}
+		for _, item := range items {
+			if item.h.FromTxNum < from || item.h.ToTxNum > to {
+				continue
+			}
+			if _, ok := built[item.id]; !ok {
+				return true
+			}
+		}
+		return false
+	}
+	return lookupByID, hasUntouchedInRange
+}
+
+func writeMetadataHistoryRoutingShards(ctx context.Context, dir string, manifest *Manifest, entries []metadataRoutingActiveEntry, maxRowsPerShard int) ([]SegmentRef, error) {
+	if len(entries) == 0 || maxRowsPerShard < 1 || maxRowsPerShard > metadataRoutingMaxShardSources {
+		return nil, errors.New("snapshots: invalid metadata shard split parameters")
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].from != entries[j].from {
+			return entries[i].from < entries[j].from
+		}
+		if entries[i].to != entries[j].to {
+			return entries[i].to < entries[j].to
+		}
+		return bytes.Compare(entries[i].id[:], entries[j].id[:]) < 0
+	})
+	var refs []SegmentRef
+	cleanup := func() {
+		for _, ref := range refs {
+			removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+		}
+	}
+	for start := 0; start < len(entries); {
+		end := min(start+maxRowsPerShard, len(entries))
+		if end < len(entries) {
+			for end > start+1 && entries[end-1].to >= entries[end].from {
+				end--
+			}
+			if entries[end-1].to >= entries[end].from {
+				cleanup()
+				return nil, errors.New("snapshots: overlapping history sources while splitting metadata routing shard")
+			}
+		}
+		chunkFrom, chunkTo := entries[start].from, entries[start].to
+		chunkRows := make(map[[32]byte]metadataSourceFilter, end-start)
+		for _, e := range entries[start:end] {
+			if e.from < chunkFrom {
+				chunkFrom = e.from
+			}
+			if e.to > chunkTo {
+				chunkTo = e.to
+			}
+			chunkRows[e.id] = e.filter
+		}
+		ref, built, err := writeMetadataHistoryRoutingPage(ctx, dir, chunkFrom, chunkTo, chunkRows)
 		if err != nil {
-			return SegmentRef{}, false, tailMode, err
+			cleanup()
+			return nil, err
 		}
-		if covered {
-			if err := flushPending(); err != nil {
-				return SegmentRef{}, false, tailMode, err
-			}
-			if len(rows) > 0 {
-				break // Never span a retained page, even after a source replacement.
-			}
-			continue
+		if built {
+			refs = append(refs, ref)
 		}
-		if !bootstrapLoaded {
-			bootstrap, err = loadHistoryRoutingBootstrap(ctx, dir, manifest)
-			if err != nil {
-				return SegmentRef{}, false, tailMode, err
-			}
-			bootstrapLoaded = true
-		}
-		seeded := false
-		if bootstrap != nil {
-			if column, ok := bootstrap.columns[id]; ok && !bootstrap.metadataNonempty[column] {
-				seeded = true
-			}
-		}
-		if !seeded {
-			// Page capacity is not a heavy-I/O budget. Zero-I/O broad
-			// migrations can fill a page; uncached dictionaries remain bounded.
-			if readSources > 0 && (work.bytes > 0 && (readBytes >= work.bytes || a.Size > work.bytes-readBytes) || work.duration > 0 && time.Since(started) >= work.duration) {
-				break
-			}
-			readSources++
-			readBytes += a.Size
-		}
-		pending = append(pending, metadataRoutingBuildCandidate{h: h, a: a, id: id, seeded: seeded})
-		if len(pending) >= waveSize || attempts+len(pending) >= maxSources {
-			if err := flushPending(); err != nil {
-				return SegmentRef{}, false, tailMode, err
-			}
-			if attempts >= maxSources {
-				break
-			}
-		}
+		start = end
 	}
-	if err := flushPending(); err != nil {
-		return SegmentRef{}, false, tailMode, err
-	}
-	if len(rows) == 0 {
-		return SegmentRef{}, false, tailMode, nil
-	}
-	ref, built, err := writeMetadataHistoryRoutingPage(ctx, dir, from, to, rows)
-	return ref, built, tailMode, err
+	return refs, nil
 }
 
 func writeMetadataHistoryRoutingPage(ctx context.Context, dir string, from, to uint64, rows map[[32]byte]metadataSourceFilter) (SegmentRef, bool, error) {
@@ -1333,6 +1770,8 @@ func coalesceMetadataHistoryRoutingContext(ctx context.Context, dir string, mani
 	if table == nil {
 		return nil, false, nil
 	}
+	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
+	_, hasActiveInRange := buildActiveMetadataHistoryRangeLookup(manifest, cfg, 0, math.MaxUint64)
 
 	smallPages := 0
 	for _, rowIdx := range pageIndices {
@@ -1346,15 +1785,17 @@ func coalesceMetadataHistoryRoutingContext(ctx context.Context, dir string, mani
 
 	started := time.Now()
 	var builtRefs []SegmentRef
-	consumedPages := 0
+	inspectedPages := 0
+	cachedIdx := -1
+	var cachedRows map[[32]byte]metadataSourceFilter
 	cleanupBuilt := func() {
 		for _, ref := range builtRefs {
 			removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 		}
 	}
 
-	for i := 0; i < len(pageIndices) && len(builtRefs) < maxShards && consumedPages < maxInputPages; {
-		if len(builtRefs) > 0 && maxDuration > 0 && time.Since(started) >= maxDuration {
+	for i := 0; i < len(pageIndices) && len(builtRefs) < maxShards && inspectedPages < maxInputPages; {
+		if inspectedPages >= 2 && maxDuration > 0 && time.Since(started) >= maxDuration {
 			break
 		}
 		if err := contextError(ctx); err != nil {
@@ -1377,18 +1818,32 @@ func coalesceMetadataHistoryRoutingContext(ctx context.Context, dir string, mani
 		groupTo := first.ToTxNum
 		groupPages := 0
 
-		for i < len(pageIndices) && consumedPages+groupPages < maxInputPages {
-			if groupPages >= 2 && maxDuration > 0 && time.Since(started) >= maxDuration {
+		for i < len(pageIndices) && inspectedPages < maxInputPages {
+			if (groupPages >= 2 || inspectedPages >= 2) && maxDuration > 0 && time.Since(started) >= maxDuration {
 				break
 			}
 			ref := manifest.Segments[pageIndices[i]]
 			if ref.Rows >= metadataRoutingMaxShardSources {
 				break
 			}
-			pageRows, err := readMetadataHistoryRouting(ctx, dir, ref)
-			if err != nil {
-				cleanupBuilt()
-				return nil, false, err
+			var pageRows map[[32]byte]metadataSourceFilter
+			if !hasActiveInRange(ref.FromTxNum, ref.ToTxNum, nil) {
+				// Completely superseded old page (zero active history sources
+				// remain inside its tx bounds): skip opening it so a corrupt
+				// obsolete file cannot block coalescing or repair.
+				pageRows = nil
+			} else if cachedIdx == i {
+				pageRows = cachedRows
+				cachedIdx = -1
+				cachedRows = nil
+			} else {
+				var err error
+				pageRows, err = readMetadataHistoryRouting(ctx, dir, ref)
+				if err != nil {
+					cleanupBuilt()
+					return nil, false, err
+				}
+				inspectedPages++
 			}
 			candTo := max(groupTo, ref.ToTxNum)
 			activeRows := make(map[[32]byte]metadataSourceFilter, len(pageRows))
@@ -1404,6 +1859,10 @@ func coalesceMetadataHistoryRoutingContext(ctx context.Context, dir string, mani
 				activeRows[id] = f
 			}
 			if groupPages > 0 && len(merged)+len(activeRows) > metadataRoutingMaxShardSources {
+				// Keep the already-authenticated boundary page for the next group
+				// instead of reopening and re-hashing it.
+				cachedIdx = i
+				cachedRows = pageRows
 				break
 			}
 			for id, f := range activeRows {
@@ -1430,7 +1889,6 @@ func coalesceMetadataHistoryRoutingContext(ctx context.Context, dir string, mani
 		}
 		if ok {
 			builtRefs = append(builtRefs, shardRef)
-			consumedPages += groupPages
 		}
 	}
 
@@ -1502,24 +1960,47 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 		return true, nil
 	}
 
+	metadataRoutingRefreshCursor.Lock()
+	start := uint64(0)
+	tailStart := uint64(0)
+	urgentYield := false
+	if metadataRoutingRefreshCursor.dir == dir {
+		start = metadataRoutingRefreshCursor.nextTx
+		tailStart = metadataRoutingRefreshCursor.tailNextTx
+		urgentYield = metadataRoutingRefreshCursor.urgentCoalesceYield
+	}
+	metadataRoutingRefreshCursor.Unlock()
+
 	tailUncovered := indexed && maxHistoryTo > maxCoveredToTx
+	urgentCoalesce := !busy && indexed && tailUncovered && !urgentYield && metadataRoutingMergeableSmallPages(m) >= metadataRoutingCoalesceUrgentExcess
 	// Once the tail is caught up (maxCoveredToTx >= maxHistoryTo), preserve the
 	// existing order: coalesce fragmented small pages before interior repair.
-	// While uncovered tail history exists, build the tail first so old small
-	// pages never starve recent ContractMetadata routing.
-	if !busy && indexed && !tailUncovered {
-		if built, err := runCoalesce(); err != nil || built {
-			return built, err
+	// While uncovered tail history exists, build the tail first unless severe
+	// small-page fragmentation (>= metadataRoutingCoalesceUrgentExcess mergeable
+	// pages) has accumulated, in which case urgent coalescing alternates 1:1
+	// with tail catch-up so neither can starve the other.
+	if !busy && indexed && (!tailUncovered || urgentCoalesce) {
+		built, err := runCoalesce()
+		if err != nil {
+			return false, err
+		}
+		if built {
+			if urgentCoalesce {
+				metadataRoutingRefreshCursor.Lock()
+				if metadataRoutingRefreshCursor.dir != dir {
+					metadataRoutingRefreshCursor.dir = dir
+					metadataRoutingRefreshCursor.nextTx = 0
+					metadataRoutingRefreshCursor.tailNextTx = 0
+				}
+				metadataRoutingRefreshCursor.urgentCoalesceYield = true
+				metadataRoutingRefreshCursor.Unlock()
+			}
+			return true, nil
 		}
 	}
 
-	metadataRoutingRefreshCursor.Lock()
-	start := uint64(0)
-	if metadataRoutingRefreshCursor.dir == dir {
-		start = metadataRoutingRefreshCursor.nextTx
-	}
-	metadataRoutingRefreshCursor.Unlock()
 	next := start
+	tailNext := tailStart
 	maxNew := metadataRoutingPageSources
 	work := smallSystemRoutingWorkLimit{bytes: metadataRoutingBusyMaxBytes, duration: metadataRoutingBusyMaxDuration}
 	minTailRows := systemHistoryRoutingMaxNewSources
@@ -1528,15 +2009,26 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 		work = smallSystemRoutingWorkLimit{bytes: metadataRoutingIdleMaxBytes, duration: metadataRoutingIdleMaxDuration}
 		minTailRows = 0
 	}
-	ref, built, tailMode, err := buildMetadataHistoryRoutingInternal(ctx, dir, m, maxNew, start, &next, work, minTailRows, !busy)
+	refs, built, tailMode, err := buildMetadataHistoryRoutingPagesWithCursors(ctx, dir, m, maxNew, start, &next, tailStart, &tailNext, work, minTailRows, !busy, false)
 	if err == nil {
 		metadataRoutingRefreshCursor.Lock()
+		if metadataRoutingRefreshCursor.dir != dir {
+			metadataRoutingRefreshCursor.dir = dir
+			metadataRoutingRefreshCursor.nextTx = 0
+			metadataRoutingRefreshCursor.tailNextTx = 0
+			metadataRoutingRefreshCursor.urgentCoalesceYield = false
+		}
+		if urgentYield && !busy {
+			metadataRoutingRefreshCursor.urgentCoalesceYield = false
+		}
+		metadataRoutingRefreshCursor.nextTx = next
 		if tailMode && built {
-			if metadataRoutingRefreshCursor.dir == dir && metadataRoutingRefreshCursor.nextTx > maxCoveredToTx {
+			metadataRoutingRefreshCursor.tailNextTx = 0
+			if metadataRoutingRefreshCursor.nextTx > maxCoveredToTx {
 				metadataRoutingRefreshCursor.nextTx = 0
 			}
 		} else {
-			metadataRoutingRefreshCursor.dir, metadataRoutingRefreshCursor.nextTx = dir, next
+			metadataRoutingRefreshCursor.tailNextTx = tailNext
 		}
 		metadataRoutingRefreshCursor.Unlock()
 	}
@@ -1544,17 +2036,21 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 		return false, err
 	}
 	if !built {
-		if !busy && indexed && tailUncovered {
+		if !busy && indexed && tailUncovered && !urgentCoalesce {
 			return runCoalesce()
 		}
 		return false, nil
 	}
 	if err := contextError(ctx); err != nil {
-		removeUnreferencedBuiltRoutingFile(dir, m, ref)
+		for _, ref := range refs {
+			removeUnreferencedBuiltRoutingFile(dir, m, ref)
+		}
 		return false, err
 	}
-	if _, err = NewAggregator(dir).Integrate(m.VisibleTxStart, m.VisibleTxEnd, []SegmentRef{ref}); err != nil {
-		removeUnreferencedBuiltRoutingFile(dir, m, ref)
+	if _, err = NewAggregator(dir).Integrate(m.VisibleTxStart, m.VisibleTxEnd, refs); err != nil {
+		for _, ref := range refs {
+			removeUnreferencedBuiltRoutingFile(dir, m, ref)
+		}
 		return false, err
 	}
 	return true, nil

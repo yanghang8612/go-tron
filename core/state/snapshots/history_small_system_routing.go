@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,6 +29,13 @@ const smallSystemHistoryRoutingIdleTipHysteresis = 8
 
 // Working-set charge for accumulated memberships, not a peak RSS limit.
 const smallSystemHistoryRoutingBuildBytes = 64 << 20
+
+const (
+	smallSystemRoutingBusyMaxBytes    = 128 << 20
+	smallSystemRoutingBusyMaxDuration = 2 * time.Second
+	smallSystemRoutingIdleMaxBytes    = 16 << 30
+	smallSystemRoutingIdleMaxDuration = 15 * time.Second
+)
 
 // Only an attempt-order hint. Never used as evidence of source coverage.
 var smallSystemRoutingRefreshCursor struct {
@@ -295,7 +303,11 @@ func buildSmallSystemHistoryRoutingWithBudget(ctx context.Context, dir string, m
 				continue
 			}
 			attempted++
-			readBytes += a.Size
+			if a.Size > math.MaxUint64-readBytes {
+				readBytes = math.MaxUint64
+			} else {
+				readBytes += a.Size
+			}
 			if next != nil {
 				*next = (index + 1) % len(manifest.Segments)
 			}
@@ -602,7 +614,11 @@ func refreshSmallSystemHistoryRoutingWithMinTipContext(ctx context.Context, dir 
 	}
 	smallSystemRoutingRefreshCursor.Unlock()
 	next := start
-	ref, built, err := buildSmallSystemHistoryRoutingWithBudget(ctx, dir, manifest, 256, start, &next, smallSystemRoutingWorkLimit{bytes: 128 << 20, duration: 2 * time.Second})
+	work := smallSystemRoutingWorkLimit{bytes: smallSystemRoutingBusyMaxBytes, duration: smallSystemRoutingBusyMaxDuration}
+	if !busy {
+		work = smallSystemRoutingWorkLimit{bytes: smallSystemRoutingIdleMaxBytes, duration: smallSystemRoutingIdleMaxDuration}
+	}
+	ref, built, err := buildSmallSystemHistoryRoutingWithBudget(ctx, dir, manifest, 256, start, &next, work)
 	if err == nil {
 		smallSystemRoutingRefreshCursor.Lock()
 		smallSystemRoutingRefreshCursor.dir, smallSystemRoutingRefreshCursor.start = dir, next

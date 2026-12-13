@@ -229,8 +229,10 @@ func PublishManifest(dir string, manifest *Manifest) error {
 	return publishManifestLocked(dir, manifest)
 }
 
+var manifestPublishSyncDir = syncSnapshotDir
+
 func publishManifestLocked(dir string, manifest *Manifest) error {
-	return publishManifestLockedWithSync(dir, manifest, syncSnapshotDir)
+	return publishManifestLockedWithSync(dir, manifest, manifestPublishSyncDir)
 }
 
 func publishManifestLockedWithSync(dir string, manifest *Manifest, syncDir func(string) error) error {

@@ -301,22 +301,45 @@ func readRoutingRetiredMetadata(ctx context.Context, path string, limit int64) (
 }
 
 // removeUnreferencedBuiltRoutingFile unlinks a freshly built auxiliary routing
-// file after context cancellation or Integrate failure, only if it was not
-// already referenced in the pre-build manifest.
+// file after context cancellation or Integrate failure, ONLY when both the
+// pre-build manifest and the current live on-disk manifest can be verified not
+// to reference ref.Path. If an Integrate error occurred after atomic manifest
+// rename (e.g. directory sync failure) or another publisher concurrently
+// adopted the same content-addressed file, fail closed and preserve the file
+// on disk (leaving true unreferenced orphans to lease-aware orphan GC).
 func removeUnreferencedBuiltRoutingFile(dir string, manifest *Manifest, ref SegmentRef) {
 	if ref.Path == "" {
 		return
 	}
-	if manifest != nil {
-		for _, existing := range manifest.Segments {
-			if existing.Path == ref.Path {
-				return
+	manifestRefsPath := func(m *Manifest, path string) bool {
+		if m == nil {
+			return false
+		}
+		for _, existing := range m.Segments {
+			if existing.Path == path {
+				return true
 			}
 		}
-		for _, existing := range manifest.Retired {
-			if existing.Path == ref.Path {
+		for _, existing := range m.Retired {
+			if existing.Path == path {
+				return true
+			}
+		}
+		return false
+	}
+	if manifestRefsPath(manifest, ref.Path) {
+		return
+	}
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+	if dir != "" {
+		live, err := LoadProductionManifest(dir)
+		if err != nil {
+			if !os.IsNotExist(err) {
 				return
 			}
+		} else if manifestRefsPath(live, ref.Path) {
+			return
 		}
 	}
 	_ = os.Remove(filepath.Join(dir, ref.Path))

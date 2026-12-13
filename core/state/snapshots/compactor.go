@@ -17,6 +17,15 @@ const defaultCompactionMaxSteps = uint64(1024)
 const irregularCompactionMaxSources = 64
 const idleStep1BacklogPriorityThreshold = 256
 
+// Anti-write-amplification guard for budgeted Stage-2 coarse history compaction:
+// once a single candidate reaches at least 1/16 of the configured byte/record
+// budget (256 MiB / 8M records under the 4 GiB / 128M idle cap), refuse merges
+// where that candidate outweighs all other candidates combined by more than 4:1
+// (>5x total write amplification). Trailing step=1 leaves instead coalesce
+// cleanly among themselves until they form a balanced peer or the giant seals.
+const coarseCompactionLargeSegmentDivisor = uint64(16)
+const coarseCompactionMaxDominanceRatio = uint64(4)
+
 // CompactionConfig controls history segment compaction.
 type CompactionConfig struct {
 	// ReferenceContainer opts into R1 output. False rewrites R1 inputs through
@@ -77,7 +86,9 @@ type HistoryCompactionResult struct {
 	RetryAfter        time.Duration
 	// RetryDeadline schedules only another optional merge opportunity. It must
 	// never replace or shorten the deadline for new history publication.
-	RetryDeadline time.Time
+	RetryDeadline      time.Time
+	manifestGeneration uint64
+	proofFiltered      bool
 }
 
 type historyCompactionCandidate struct {
@@ -216,8 +227,11 @@ func CompactHistoryDomainContext(ctx context.Context, dir string, dataset Segmen
 		}
 	}
 	candidates := historyCompactionCandidates(manifest, historyCfg)
+	proofFiltered := false
 	if dataset == SegmentDatasetStateDomainChange {
+		beforeFilter := len(candidates)
 		candidates = filterHistoryProofProtectedCandidates(dir, candidates)
+		proofFiltered = len(candidates) < beforeFilter
 	}
 	outer.setCandidates(len(candidates))
 	outer.setPhase(historyCompactionOuterSelect)
@@ -239,7 +253,13 @@ func CompactHistoryDomainContext(ctx context.Context, dir string, dataset Segmen
 		if reason == "" {
 			reason = historyCompactionNoSelectionReason(cfg)
 		}
-		return HistoryCompactionResult{Dataset: historyCfg.Dataset, Deferred: cfg.BusyLeafOnly || selection.referenceDeferReason != "", DeferReason: reason}, nil
+		return HistoryCompactionResult{
+			Dataset:            historyCfg.Dataset,
+			Deferred:           cfg.BusyLeafOnly || selection.referenceDeferReason != "",
+			DeferReason:        reason,
+			manifestGeneration: manifest.Generation,
+			proofFiltered:      proofFiltered,
+		}, nil
 	}
 	if !cfg.ReferenceContainer {
 		selection.outputMode = historyCompactionOutputStreaming
@@ -499,17 +519,144 @@ func selectIrregularHistoryCompactionRunAtLeast(candidates []historyCompactionCa
 	return historyCompactionSelection{}, false
 }
 
+// coarseCompactionMetricImbalanced returns true when a single candidate in a
+// coarse Stage-2 selection is already large (>= ceil(maxCap/16)) and outweighs
+// all other candidates combined by more than 4:1 (>5x write amplification).
+func coarseCompactionMetricImbalanced(maxVal, totalVal, maxCap uint64) bool {
+	if maxCap == 0 {
+		return false
+	}
+	largeThreshold := (maxCap-1)/coarseCompactionLargeSegmentDivisor + 1
+	if maxVal < largeThreshold {
+		return false
+	}
+	otherVal := totalVal - maxVal
+	if otherVal == 0 {
+		return true
+	}
+	q := maxVal / coarseCompactionMaxDominanceRatio
+	rem := maxVal % coarseCompactionMaxDominanceRatio
+	return otherVal < q || (otherVal == q && rem != 0)
+}
+
+// coarseCompactionMetricSealed returns true when a single candidate's metric
+// is so close to maxCap (> 4/5 of maxCap when maxCap >= 16) that no companion
+// set can simultaneously fit within maxCap and satisfy the 4:1 balance rule.
+func coarseCompactionMetricSealed(val, maxCap uint64) bool {
+	return maxCap > 0 && (val >= maxCap || coarseCompactionMetricImbalanced(val, maxCap, maxCap))
+}
+
+// candidateManifestBytesInfo returns the sum of known physical sizes across
+// history and companion refs, plus complete=true iff history and every
+// companion have a non-zero manifest Size. Partial sums remain valid lower
+// bounds for aggregate-budget fail-fast and sealing, whereas dominance
+// rejection requires complete sizes so missing manifest metadata never causes
+// a false imbalance rejection.
+func candidateManifestBytesInfo(c historyCompactionCandidate) (uint64, bool) {
+	complete := c.history.Size > 0
+	size := c.history.Size
+	for _, companion := range c.companions {
+		if companion.Size == 0 {
+			complete = false
+			continue
+		}
+		if companion.Size > math.MaxUint64-size {
+			return math.MaxUint64, complete
+		}
+		size += companion.Size
+	}
+	return size, complete
+}
+
+func hasPowerOfTwoInRange(minSteps, maxSteps uint64) bool {
+	if minSteps == 0 || minSteps > maxSteps {
+		return false
+	}
+	if isPowerOfTwoSteps(minSteps) {
+		return true
+	}
+	p := uint64(1)
+	for p < minSteps {
+		if p > math.MaxUint64/2 {
+			return false
+		}
+		p <<= 1
+	}
+	return p <= maxSteps
+}
+
+// splitCoarseCompactionManifestRuns partitions candidates into maximal
+// contiguous sub-runs of length >= 2 by dropping manifest-sealed segments and
+// splitting at adjacent pairs whose combined known manifest bytes already
+// exceed maxInputBytes (no valid merge can ever include a sealed segment or
+// cross an oversized adjacent edge).
+func splitCoarseCompactionManifestRuns(ctx context.Context, candidates []historyCompactionCandidate, maxInputBytes uint64) ([][]historyCompactionCandidate, error) {
+	if len(candidates) < 2 {
+		return nil, contextError(ctx)
+	}
+	var runs [][]historyCompactionCandidate
+	runStart := -1
+	var prevBytes uint64
+	flush := func(end int) {
+		if runStart >= 0 && end-runStart >= 2 {
+			runs = append(runs, candidates[runStart:end])
+		}
+		runStart = -1
+		prevBytes = 0
+	}
+	for i, c := range candidates {
+		if i&255 == 0 {
+			if err := contextError(ctx); err != nil {
+				return nil, err
+			}
+		}
+		b, _ := candidateManifestBytesInfo(c)
+		if maxInputBytes > 0 && b > 0 && coarseCompactionMetricSealed(b, maxInputBytes) {
+			flush(i)
+			continue
+		}
+		if runStart < 0 {
+			runStart = i
+			prevBytes = b
+			continue
+		}
+		if !historySegmentsAreContiguous(candidates[i-1].history, c.history) ||
+			(maxInputBytes > 0 && prevBytes > 0 && b > 0 && (prevBytes > maxInputBytes || b > maxInputBytes-prevBytes)) {
+			flush(i)
+			runStart = i
+			prevBytes = b
+			continue
+		}
+		prevBytes = b
+	}
+	flush(len(candidates))
+	return runs, contextError(ctx)
+}
+
 // selectBudgetedCoarseHistoryCompactionRun applies Stage-2 coarse compaction
-// with explicit byte/record/source safety bounds. When the earliest aligned
-// selection fits within budget it is used unchanged; when a pair of already-large
-// segments exceeds the safety budget, selection shrinks or advances past that
-// boundary instead of deadlocking compaction of smaller trailing segments.
+// with explicit byte/record/source safety bounds and write-amplification
+// protection. Both the actual compactor and the manifest-only idle readiness
+// hint delegate to selectCoarseHistoryCompactionCore so they share identical
+// bounded O(N * min(MaxSources, MaxSteps)) traversal, step-1 priority, aligned
+// power-of-two selection, irregular longest-balanced-prefix recovery, and
+// incomplete-manifest-size handling.
 func selectBudgetedCoarseHistoryCompactionRun(
 	ctx context.Context,
 	candidates []historyCompactionCandidate,
 	minSteps, maxSteps uint64,
 	cfg CompactionConfig,
 	readCost func(historyCompactionCandidate) (historyCompactionInputCost, error),
+) (historyCompactionSelection, bool, error) {
+	return selectCoarseHistoryCompactionCore(ctx, candidates, minSteps, maxSteps, cfg, readCost, nil)
+}
+
+func selectCoarseHistoryCompactionCore(
+	ctx context.Context,
+	candidates []historyCompactionCandidate,
+	minSteps, maxSteps uint64,
+	cfg CompactionConfig,
+	readCost func(historyCompactionCandidate) (historyCompactionInputCost, error),
+	onInspect func(),
 ) (historyCompactionSelection, bool, error) {
 	if err := contextError(ctx); err != nil {
 		return historyCompactionSelection{}, false, err
@@ -526,22 +673,47 @@ func selectBudgetedCoarseHistoryCompactionRun(
 	if minSteps > maxSteps {
 		minSteps = maxSteps
 	}
-	measure := func(sel historyCompactionSelection) (historyCompactionSelection, bool, error) {
-		if cfg.MaxSources > 0 && uint64(len(sel.candidates)) > cfg.MaxSources {
+	if cfg.MaxSources == 1 {
+		return historyCompactionSelection{}, false, nil
+	}
+
+	evalSlice := func(slice []historyCompactionCandidate, steps uint64) (historyCompactionSelection, bool, error) {
+		if len(slice) < 2 || (cfg.MaxSources > 0 && uint64(len(slice)) > cfg.MaxSources) {
 			return historyCompactionSelection{}, false, nil
 		}
 		if cfg.MaxInputBytes > 0 {
-			var manifestBytes uint64
-			for _, c := range sel.candidates {
-				b := candidateManifestBytes(c)
+			var manifestBytes, maxManifestBytes uint64
+			allComplete := true
+			for _, c := range slice {
+				b, complete := candidateManifestBytesInfo(c)
+				if !complete {
+					allComplete = false
+				}
 				if b > cfg.MaxInputBytes-manifestBytes {
 					return historyCompactionSelection{}, false, nil
 				}
 				manifestBytes += b
+				if b > maxManifestBytes {
+					maxManifestBytes = b
+				}
+			}
+			if allComplete && coarseCompactionMetricImbalanced(maxManifestBytes, manifestBytes, cfg.MaxInputBytes) {
+				return historyCompactionSelection{}, false, nil
 			}
 		}
-		var totalBytes, totalLogical, totalRecords uint64
-		for _, c := range sel.candidates {
+		if readCost == nil {
+			selected := append([]historyCompactionCandidate(nil), slice...)
+			return historyCompactionSelection{
+				candidates:       selected,
+				fromTxNum:        selected[0].history.FromTxNum,
+				toTxNum:          selected[len(selected)-1].history.ToTxNum,
+				aggregationSteps: steps,
+			}, true, nil
+		}
+		var totalBytes, maxBytes uint64
+		var totalLogical, maxLogical uint64
+		var totalRecords, maxRecords uint64
+		for _, c := range slice {
 			if err := contextError(ctx); err != nil {
 				return historyCompactionSelection{}, false, err
 			}
@@ -553,74 +725,218 @@ func selectBudgetedCoarseHistoryCompactionRun(
 				return historyCompactionSelection{}, false, nil
 			}
 			totalBytes += cost.bytes
+			if cost.bytes > maxBytes {
+				maxBytes = cost.bytes
+			}
 			totalLogical += cost.logicalBytes
+			if cost.logicalBytes > maxLogical {
+				maxLogical = cost.logicalBytes
+			}
 			totalRecords += cost.records
-			if !historyCompactionWithinBudget(cfg, totalBytes, totalLogical, totalRecords, uint64(len(sel.candidates))) {
+			if cost.records > maxRecords {
+				maxRecords = cost.records
+			}
+			if !historyCompactionWithinBudget(cfg, totalBytes, totalLogical, totalRecords, uint64(len(slice))) {
 				return historyCompactionSelection{}, false, nil
 			}
 		}
-		sel.inputBytes = totalBytes
-		sel.inputLogicalBytes = totalLogical
-		sel.inputRecords = totalRecords
-		return sel, true, nil
+		if coarseCompactionMetricImbalanced(maxBytes, totalBytes, cfg.MaxInputBytes) ||
+			coarseCompactionMetricImbalanced(maxRecords, totalRecords, cfg.MaxInputRecords) ||
+			coarseCompactionMetricImbalanced(maxLogical, totalLogical, cfg.MaxInputLogicalBytes) {
+			return historyCompactionSelection{}, false, nil
+		}
+		selected := append([]historyCompactionCandidate(nil), slice...)
+		return historyCompactionSelection{
+			candidates:        selected,
+			fromTxNum:         selected[0].history.FromTxNum,
+			toTxNum:           selected[len(selected)-1].history.ToTxNum,
+			aggregationSteps:  steps,
+			inputBytes:        totalBytes,
+			inputLogicalBytes: totalLogical,
+			inputRecords:      totalRecords,
+		}, true, nil
 	}
 
-	selectAlignedBudgeted := func(slice []historyCompactionCandidate) (historyCompactionSelection, bool, error) {
-		for offset := 0; offset < len(slice)-1; {
-			primary, ok := selectHistoryCompactionCandidatesRunBounded(slice[offset:], minSteps, maxSteps, cfg.MaxSources)
-			if !ok {
+	type pow2Prefix struct {
+		end   int
+		steps uint64
+	}
+	var prefixes []pow2Prefix
+
+	selectFromRun := func(run []historyCompactionCandidate) (historyCompactionSelection, bool, error) {
+		runHasIrregular := false
+		for _, c := range run {
+			if !isPowerOfTwoSteps(c.history.effectiveAggregationSteps()) {
+				runHasIrregular = true
 				break
 			}
-			if measured, fits, err := measure(primary); err != nil {
-				return historyCompactionSelection{}, false, err
-			} else if fits {
-				return measured, true, nil
-			}
-			if len(primary.candidates) > 2 && primary.aggregationSteps > minSteps {
-				for subMax := primary.aggregationSteps / 2; subMax >= minSteps; subMax /= 2 {
-					sub, subOK := selectHistoryCompactionCandidatesRunBounded(primary.candidates, minSteps, subMax, cfg.MaxSources)
-					if !subOK {
-						break
-					}
-					if measured, fits, err := measure(sub); err != nil {
-						return historyCompactionSelection{}, false, err
-					} else if fits {
-						return measured, true, nil
-					}
-					if subMax == minSteps {
-						break
-					}
-				}
-			}
-			// Locate primary's span in slice[offset:] and advance past it so
-			// later smaller runs can still compact cleanly under Erigon alignment.
-			firstPath := primary.candidates[0].history.Path
-			lastPath := primary.candidates[len(primary.candidates)-1].history.Path
-			endIdx := -1
-			for i := offset; i < len(slice); i++ {
-				if slice[i].history.Path == lastPath {
-					endIdx = i + 1
-					break
-				}
-			}
-			if endIdx <= offset {
-				// Fallback safety: advance past firstPath.
-				advanced := false
-				for i := offset; i < len(slice); i++ {
-					if slice[i].history.Path == firstPath {
-						offset = i + 1
-						advanced = true
-						break
-					}
-				}
-				if !advanced {
-					break
-				}
-				continue
-			}
-			offset = endIdx
 		}
-		return historyCompactionSelection{}, false, nil
+
+		// Pass A: earliest maximally aligned Erigon power-of-two prefix
+		// starting at each offset where logicalStart % span == 0, bounded per
+		// offset by MaxSources, maxSteps, and known manifest aggregate bytes
+		// (strictly O(len(run) * window)).
+		var logicalStart uint64
+		for offset := 0; offset < len(run)-1; offset++ {
+			if err := contextError(ctx); err != nil {
+				return historyCompactionSelection{}, false, err
+			}
+			prefixes = prefixes[:0]
+			var sumSteps, sumKnownBytes uint64
+			for end := offset; end < len(run); end++ {
+				if cfg.MaxSources > 0 && uint64(end-offset) >= cfg.MaxSources {
+					break
+				}
+				steps := run[end].history.effectiveAggregationSteps()
+				if steps > maxSteps-sumSteps {
+					break
+				}
+				if onInspect != nil {
+					onInspect()
+				}
+				knownBytes, _ := candidateManifestBytesInfo(run[end])
+				if cfg.MaxInputBytes > 0 && knownBytes > cfg.MaxInputBytes-sumKnownBytes {
+					break
+				}
+				sumSteps += steps
+				sumKnownBytes += knownBytes
+				if end > offset && sumSteps >= minSteps && isPowerOfTwoSteps(sumSteps) && logicalStart&(sumSteps-1) == 0 {
+					prefixes = append(prefixes, pow2Prefix{end: end + 1, steps: sumSteps})
+				}
+			}
+			for i := len(prefixes) - 1; i >= 0; i-- {
+				sel, ok, err := evalSlice(run[offset:prefixes[i].end], prefixes[i].steps)
+				if err != nil || ok {
+					return sel, ok, err
+				}
+			}
+			stepAtOffset := run[offset].history.effectiveAggregationSteps()
+			if stepAtOffset > math.MaxUint64-logicalStart {
+				break
+			}
+			logicalStart += stepAtOffset
+		}
+
+		if !runHasIrregular && hasPowerOfTwoInRange(minSteps, maxSteps) {
+			return historyCompactionSelection{}, false, contextError(ctx)
+		}
+
+		// Pass B: irregular-step recovery. Evaluate admissible contiguous
+		// prefixes from each offset and preserve the longest balanced prefix
+		// satisfying all budgets, so a budget-clipped irregular span (e.g.
+		// [100(2300M), 100(1750M), 1(50M)]) never strands its legal prefix.
+		maxIrregSources := uint64(irregularCompactionMaxSources)
+		if !hasPowerOfTwoInRange(minSteps, maxSteps) {
+			if cfg.MaxSources > 0 {
+				maxIrregSources = cfg.MaxSources
+			} else {
+				maxIrregSources = maxSteps
+			}
+		} else if cfg.MaxSources > 0 && cfg.MaxSources < maxIrregSources {
+			maxIrregSources = cfg.MaxSources
+		}
+		for offset := 0; offset < len(run)-1; offset++ {
+			if err := contextError(ctx); err != nil {
+				return historyCompactionSelection{}, false, err
+			}
+			var sumSteps, sumKnownBytes, maxKnownBytes uint64
+			allComplete := true
+			var totalBytes, maxBytes uint64
+			var totalLogical, maxLogical uint64
+			var totalRecords, maxRecords uint64
+			bestEnd := offset
+			var bestSteps, bestBytes, bestLogical, bestRecords uint64
+			for end := offset; end < len(run) && uint64(end-offset) < maxIrregSources; end++ {
+				steps := run[end].history.effectiveAggregationSteps()
+				if steps > maxSteps-sumSteps {
+					break
+				}
+				if onInspect != nil {
+					onInspect()
+				}
+				knownBytes, complete := candidateManifestBytesInfo(run[end])
+				if cfg.MaxInputBytes > 0 && knownBytes > cfg.MaxInputBytes-sumKnownBytes {
+					break
+				}
+				if !complete {
+					allComplete = false
+				}
+				sumKnownBytes += knownBytes
+				if knownBytes > maxKnownBytes {
+					maxKnownBytes = knownBytes
+				}
+				sumSteps += steps
+				if readCost == nil {
+					if end > offset && sumSteps >= minSteps &&
+						!(allComplete && coarseCompactionMetricImbalanced(maxKnownBytes, sumKnownBytes, cfg.MaxInputBytes)) {
+						bestEnd = end + 1
+						bestSteps = sumSteps
+					}
+					continue
+				}
+				if err := contextError(ctx); err != nil {
+					return historyCompactionSelection{}, false, err
+				}
+				cost, err := readCost(run[end])
+				if err != nil {
+					return historyCompactionSelection{}, false, err
+				}
+				if cost.bytes > math.MaxUint64-totalBytes || cost.logicalBytes > math.MaxUint64-totalLogical || cost.records > math.MaxUint64-totalRecords {
+					break
+				}
+				if !historyCompactionWithinBudget(cfg, totalBytes+cost.bytes, totalLogical+cost.logicalBytes, totalRecords+cost.records, uint64(end-offset+1)) {
+					break
+				}
+				totalBytes += cost.bytes
+				if cost.bytes > maxBytes {
+					maxBytes = cost.bytes
+				}
+				totalLogical += cost.logicalBytes
+				if cost.logicalBytes > maxLogical {
+					maxLogical = cost.logicalBytes
+				}
+				totalRecords += cost.records
+				if cost.records > maxRecords {
+					maxRecords = cost.records
+				}
+				if end > offset && sumSteps >= minSteps &&
+					!coarseCompactionMetricImbalanced(maxBytes, totalBytes, cfg.MaxInputBytes) &&
+					!coarseCompactionMetricImbalanced(maxRecords, totalRecords, cfg.MaxInputRecords) &&
+					!coarseCompactionMetricImbalanced(maxLogical, totalLogical, cfg.MaxInputLogicalBytes) {
+					bestEnd = end + 1
+					bestSteps = sumSteps
+					bestBytes = totalBytes
+					bestLogical = totalLogical
+					bestRecords = totalRecords
+				}
+			}
+			if bestEnd-offset >= 2 && bestSteps >= minSteps {
+				selected := append([]historyCompactionCandidate(nil), run[offset:bestEnd]...)
+				return historyCompactionSelection{
+					candidates:        selected,
+					fromTxNum:         selected[0].history.FromTxNum,
+					toTxNum:           selected[len(selected)-1].history.ToTxNum,
+					aggregationSteps:  bestSteps,
+					inputBytes:        bestBytes,
+					inputLogicalBytes: bestLogical,
+					inputRecords:      bestRecords,
+				}, true, nil
+			}
+		}
+		return historyCompactionSelection{}, false, contextError(ctx)
+	}
+
+	selectAcrossRuns := func(slice []historyCompactionCandidate) (historyCompactionSelection, bool, error) {
+		runs, err := splitCoarseCompactionManifestRuns(ctx, slice, cfg.MaxInputBytes)
+		if err != nil {
+			return historyCompactionSelection{}, false, err
+		}
+		for _, run := range runs {
+			if sel, ok, err := selectFromRun(run); err != nil || ok {
+				return sel, ok, err
+			}
+		}
+		return historyCompactionSelection{}, false, contextError(ctx)
 	}
 
 	// Under a heavy step=1 backlog, prioritize draining contiguous pure-step=1
@@ -628,7 +944,12 @@ func selectBudgetedCoarseHistoryCompactionRun(
 	// (e.g. 64+64 -> 128). Once step=1 drops below the threshold (or no pure
 	// step=1 run fits the budget), resume normal oldest-first alignment.
 	step1Count := 0
-	for _, c := range candidates {
+	for i, c := range candidates {
+		if i&255 == 0 {
+			if err := contextError(ctx); err != nil {
+				return historyCompactionSelection{}, false, err
+			}
+		}
 		if c.history.effectiveAggregationSteps() == 1 {
 			step1Count++
 		}
@@ -646,7 +967,7 @@ func selectBudgetedCoarseHistoryCompactionRun(
 				runEnd++
 			}
 			if runEnd-runStart >= 2 {
-				if sel, ok, err := selectAlignedBudgeted(candidates[runStart:runEnd]); err != nil || ok {
+				if sel, ok, err := selectAcrossRuns(candidates[runStart:runEnd]); err != nil || ok {
 					return sel, ok, err
 				}
 			}
@@ -654,73 +975,7 @@ func selectBudgetedCoarseHistoryCompactionRun(
 		}
 	}
 
-	// Try aligned/irregular selection (bounded by cfg.MaxSources so
-	// step=1 catalogs pick a clean power-of-two run immediately instead of
-	// probing oversized spans across the entire manifest). If the selected run
-	// exceeds byte/record caps, bisect its power-of-two step cap before treating
-	// an oversized boundary as frozen and advancing past it.
-	if sel, ok, err := selectAlignedBudgeted(candidates); err != nil || ok {
-		return sel, ok, err
-	}
-
-	// Secondary fallback: if an irregular/budget-clipped run still exists where
-	// every segment is below half the byte/record cap, take the earliest fitting
-	// contiguous prefix of >= 2 segments without dragging in an already-giant file.
-	for runStart := 0; runStart < len(candidates); {
-		runEnd := runStart + 1
-		for runEnd < len(candidates) && historySegmentsAreContiguous(candidates[runEnd-1].history, candidates[runEnd].history) {
-			runEnd++
-		}
-		run := candidates[runStart:runEnd]
-		for start := 0; start < len(run)-1; start++ {
-			var sumSteps, totalBytes, totalLogical, totalRecords uint64
-			end := start
-			for end < len(run) {
-				if err := contextError(ctx); err != nil {
-					return historyCompactionSelection{}, false, err
-				}
-				steps := run[end].history.effectiveAggregationSteps()
-				if steps > maxSteps-sumSteps {
-					break
-				}
-				cost, err := readCost(run[end])
-				if err != nil {
-					return historyCompactionSelection{}, false, err
-				}
-				// Never drag an already-large (>= half budget) segment into a
-				// fallback prefix merge.
-				if (cfg.MaxInputBytes > 0 && cost.bytes >= cfg.MaxInputBytes/2) ||
-					(cfg.MaxInputRecords > 0 && cost.records >= cfg.MaxInputRecords/2) {
-					break
-				}
-				if cost.bytes > math.MaxUint64-totalBytes || cost.logicalBytes > math.MaxUint64-totalLogical || cost.records > math.MaxUint64-totalRecords {
-					break
-				}
-				if !historyCompactionWithinBudget(cfg, totalBytes+cost.bytes, totalLogical+cost.logicalBytes, totalRecords+cost.records, uint64(end-start+1)) {
-					break
-				}
-				sumSteps += steps
-				totalBytes += cost.bytes
-				totalLogical += cost.logicalBytes
-				totalRecords += cost.records
-				end++
-			}
-			if end-start >= 2 && sumSteps >= minSteps {
-				selected := append([]historyCompactionCandidate(nil), run[start:end]...)
-				return historyCompactionSelection{
-					candidates:        selected,
-					fromTxNum:         selected[0].history.FromTxNum,
-					toTxNum:           selected[len(selected)-1].history.ToTxNum,
-					aggregationSteps:  sumSteps,
-					inputBytes:        totalBytes,
-					inputLogicalBytes: totalLogical,
-					inputRecords:      totalRecords,
-				}, true, nil
-			}
-		}
-		runStart = runEnd
-	}
-	return historyCompactionSelection{}, false, nil
+	return selectAcrossRuns(candidates)
 }
 
 func selectAlignedHistoryCompactionRun(candidates []historyCompactionCandidate, maxSteps uint64) (historyCompactionSelection, bool) {
