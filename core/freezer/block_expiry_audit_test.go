@@ -323,6 +323,13 @@ func (b *orderingExpiryBatch) Delete(key []byte) error {
 	return b.Batch.Delete(key)
 }
 
+func (b *orderingExpiryBatch) DeleteRange(start, end []byte) error {
+	if isDerivedExpiryKey(start) {
+		b.hasDerived = true
+	}
+	return b.Batch.DeleteRange(start, end)
+}
+
 func (b *orderingExpiryBatch) Write() error {
 	if err := b.Batch.Write(); err != nil {
 		return err
@@ -359,6 +366,17 @@ func (db *orderingExpiryDB) Delete(key []byte) error {
 		return err
 	}
 	if isDerivedExpiryKey(key) {
+		db.derivedSeen.Store(true)
+		db.log.record("derived-delete")
+	}
+	return nil
+}
+
+func (db *orderingExpiryDB) DeleteRange(start, end []byte) error {
+	if err := db.KeyValueStore.DeleteRange(start, end); err != nil {
+		return err
+	}
+	if isDerivedExpiryKey(start) {
 		db.derivedSeen.Store(true)
 		db.log.record("derived-delete")
 	}
@@ -468,32 +486,28 @@ func TestExpireDirectHotSegmentDurabilitySyncOrderAndOrphanSpoolCleanup(t *testi
 
 	assertSyncBetweenDerivedDeleteAndAdvance := func(t *testing.T, events []string) {
 		t.Helper()
-		lastDerived := -1
-		advanceIdx := -1
+		pendingDerivedDelete := false
+		sawDerivedDelete := false
+		advances := 0
 		for i, ev := range events {
-			if ev == "derived-delete" && advanceIdx == -1 {
-				lastDerived = i
-			}
-			if ev == "advance-v2-range" && advanceIdx == -1 {
-				advanceIdx = i
-			}
-		}
-		if lastDerived == -1 || advanceIdx == -1 {
-			t.Fatalf("missing expected events in %v (lastDerived=%d advanceIdx=%d)", events, lastDerived, advanceIdx)
-		}
-		if lastDerived >= advanceIdx {
-			t.Fatalf("derived-delete occurred after advance-v2-range in %v", events)
-		}
-		foundSync := false
-		for i := lastDerived + 1; i < advanceIdx; i++ {
-			if events[i] == "sync" {
-				foundSync = true
-				break
+			switch ev {
+			case "derived-delete":
+				sawDerivedDelete = true
+				pendingDerivedDelete = true
+			case "sync":
+				pendingDerivedDelete = false
+			case "advance-v2-range":
+				advances++
+				if pendingDerivedDelete {
+					t.Fatalf("advance-v2-range at index %d ran without a SyncKeyValue durability barrier after derived-delete: %v", i, events)
+				}
 			}
 		}
-		if !foundSync {
-			t.Fatalf("no SyncKeyValue durability barrier between last derived-delete (%d) and advance-v2-range (%d): %v",
-				lastDerived, advanceIdx, events)
+		if !sawDerivedDelete || advances == 0 {
+			t.Fatalf("missing expected events in %v (sawDerivedDelete=%v advances=%d)", events, sawDerivedDelete, advances)
+		}
+		if pendingDerivedDelete {
+			t.Fatalf("derived-delete occurred after final sync/advance in %v", events)
 		}
 	}
 
@@ -561,6 +575,272 @@ func TestExpireDirectHotSegmentDurabilitySyncOrderAndOrphanSpoolCleanup(t *testi
 			}
 		}
 	})
+
+	// Model an abrupt power loss RIGHT AFTER AdvanceExpiredV2Range durably
+	// fsyncs v2/tail.json: any unsynchronized KV writes (deletions not yet
+	// flushed via SyncKeyValue) are lost on reboot. Because expireDirectHotSegment
+	// calls SyncKeyValue() BEFORE AdvanceExpiredV2Range, derived deletions MUST
+	// already be durable at the instant v2/tail.json commits, leaving 0 orphans
+	// after reboot + restart reconciliation!
+	t.Run("powerLossAfterDurableV2TailAdvanceLeavesZeroOrphans", func(t *testing.T) {
+		ancientDir := t.TempDir()
+		rawStore, err := rawdbfreezer.NewFreezer(ancientDir, "", false, 2049, FreezerTableSet())
+		if err != nil {
+			t.Fatalf("open freezer: %v", err)
+		}
+
+		fc := newFakeChain()
+		const segBlocks = uint64(8)
+		hashes := make(map[uint64]tcommon.Hash)
+		txHashes := make(map[uint64][][32]byte)
+		for n := uint64(0); n <= 16; n++ {
+			h, ths := plantMultiTxBlock(t, fc, n, 4)
+			hashes[n] = h
+			txHashes[n] = ths
+		}
+		if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageFinish, 16, hashes[16]); err != nil {
+			_ = rawStore.Close()
+			t.Fatal(err)
+		}
+		fc.setSolidified(16)
+
+		crashDB := newCrashBufferedKV(fc.db)
+		fc.db = crashDB
+		errPowerLoss := errors.New("simulated power loss right after AdvanceExpiredV2Range")
+		crashStore := &powerLossAfterAdvanceStore{
+			Freezer: rawStore,
+			onAfterAdvance: func() error {
+				// Simulate sudden power loss: drop all unsynchronized KV writes
+				// immediately after durable v2/tail.json publication!
+				crashDB.crashDropUnsynced()
+				return errPowerLoss
+			},
+		}
+
+		runner := New(fc, crashStore, Config{
+			Enabled:           true,
+			MarginBlocks:      1,
+			BatchBlocks:       16,
+			V2Enabled:         true,
+			DirectV2:          true,
+			V2SegmentBlocks:   segBlocks,
+			V2FrameBlocks:     4,
+			BlockExpiryWindow: 6,
+			Interval:          time.Hour,
+		})
+		if _, err := runner.expireDirectHotSegment(0, segBlocks); !errors.Is(err, errPowerLoss) {
+			_ = rawStore.Close()
+			t.Fatalf("expireDirectHotSegment err = %v, want %v", err, errPowerLoss)
+		}
+		if err := rawStore.Close(); err != nil {
+			t.Fatalf("close freezer before reboot: %v", err)
+		}
+
+		// Reboot: reopen freezer from durable disk state (v2/tail.json == 8)
+		// against ONLY the durable KV snapshot (unsynced writes discarded!).
+		reopenedStore, err := rawdbfreezer.NewFreezer(ancientDir, "", false, 2049, FreezerTableSet())
+		if err != nil {
+			t.Fatalf("reopen freezer after power loss: %v", err)
+		}
+		defer reopenedStore.Close()
+		if reopenedStore.V2Tail() != segBlocks {
+			t.Fatalf("reopened V2Tail = %d, want %d", reopenedStore.V2Tail(), segBlocks)
+		}
+		fc.db = crashDB.durable
+		rebootRunner := New(fc, reopenedStore, Config{
+			Enabled:           true,
+			MarginBlocks:      1,
+			BatchBlocks:       16,
+			V2Enabled:         true,
+			DirectV2:          true,
+			V2SegmentBlocks:   segBlocks,
+			V2FrameBlocks:     4,
+			BlockExpiryWindow: 6,
+			Interval:          time.Hour,
+		})
+		if _, err := rebootRunner.OnePass(); err != nil {
+			t.Fatalf("post-reboot OnePass: %v", err)
+		}
+		// Verify zero derived-key orphans survived power loss + reconciliation!
+		hot := rawdb.NewChainDB(crashDB.durable, nil)
+		for n := uint64(1); n < segBlocks; n++ {
+			if rawdb.ReadBlock(hot, n) != nil {
+				t.Fatalf("block %d body survived reboot reconciliation", n)
+			}
+			if rawdb.ReadBlockNumber(hot, hashes[n]) != nil {
+				t.Fatalf("block %d bh- orphaned after power loss", n)
+			}
+			if rawdb.ReadBlockStateRootRaw(hot, hashes[n]) != nil {
+				t.Fatalf("block %d bsr- orphaned after power loss", n)
+			}
+			for _, th := range txHashes[n] {
+				if rawdb.ReadTransactionIndex(hot, th[:]) != nil {
+					t.Fatalf("block %d tx-%x orphaned after power loss", n, th)
+				}
+				if rawdb.ReadTransactionInfo(hot, th[:]) != nil {
+					t.Fatalf("block %d ti-%x orphaned after power loss", n, th)
+				}
+			}
+		}
+	})
+}
+
+type powerLossAfterAdvanceStore struct {
+	*rawdbfreezer.Freezer
+	onAfterAdvance func() error
+}
+
+func (s *powerLossAfterAdvanceStore) AdvanceExpiredV2Range(from, to uint64) error {
+	if err := s.Freezer.AdvanceExpiredV2Range(from, to); err != nil {
+		return err
+	}
+	if s.onAfterAdvance != nil {
+		return s.onAfterAdvance()
+	}
+	return nil
+}
+
+// crashBufferedKV models asynchronous Pebble writes vs SyncKeyValue():
+// Put/Delete/Batch.Write apply to `live` and record pending ops; SyncKeyValue()
+// flushes pending ops into `durable`; crashDropUnsynced() discards any writes
+// that were not flushed by SyncKeyValue().
+type crashBufferedKV struct {
+	ethdb.KeyValueStore
+	durable ethdb.KeyValueStore
+	mu      sync.Mutex
+	pending []crashKVOp
+}
+
+type crashKVOp struct {
+	del      bool
+	delRange bool
+	key      []byte
+	value    []byte
+}
+
+func newCrashBufferedKV(initial ethdb.KeyValueStore) *crashBufferedKV {
+	durable := rawdb.NewMemoryDatabase()
+	it := initial.NewIterator(nil, nil)
+	for it.Next() {
+		_ = durable.Put(append([]byte(nil), it.Key()...), append([]byte(nil), it.Value()...))
+	}
+	it.Release()
+	return &crashBufferedKV{
+		KeyValueStore: initial,
+		durable:       durable,
+	}
+}
+
+func (db *crashBufferedKV) Put(key, value []byte) error {
+	if err := db.KeyValueStore.Put(key, value); err != nil {
+		return err
+	}
+	db.mu.Lock()
+	db.pending = append(db.pending, crashKVOp{key: append([]byte(nil), key...), value: append([]byte(nil), value...)})
+	db.mu.Unlock()
+	return nil
+}
+
+func (db *crashBufferedKV) Delete(key []byte) error {
+	if err := db.KeyValueStore.Delete(key); err != nil {
+		return err
+	}
+	db.mu.Lock()
+	db.pending = append(db.pending, crashKVOp{del: true, key: append([]byte(nil), key...)})
+	db.mu.Unlock()
+	return nil
+}
+
+func (db *crashBufferedKV) DeleteRange(start, end []byte) error {
+	if err := db.KeyValueStore.DeleteRange(start, end); err != nil {
+		return err
+	}
+	db.mu.Lock()
+	db.pending = append(db.pending, crashKVOp{delRange: true, key: append([]byte(nil), start...), value: append([]byte(nil), end...)})
+	db.mu.Unlock()
+	return nil
+}
+
+func (db *crashBufferedKV) NewBatch() ethdb.Batch {
+	return &crashBufferedBatch{Batch: db.KeyValueStore.NewBatch(), db: db}
+}
+
+func (db *crashBufferedKV) NewBatchWithSize(size int) ethdb.Batch {
+	return &crashBufferedBatch{Batch: db.KeyValueStore.NewBatchWithSize(size), db: db}
+}
+
+func (db *crashBufferedKV) SyncKeyValue() error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	for _, op := range db.pending {
+		switch {
+		case op.delRange:
+			if err := db.durable.DeleteRange(op.key, op.value); err != nil {
+				return err
+			}
+		case op.del:
+			if err := db.durable.Delete(op.key); err != nil {
+				return err
+			}
+		default:
+			if err := db.durable.Put(op.key, op.value); err != nil {
+				return err
+			}
+		}
+	}
+	db.pending = nil
+	return nil
+}
+
+func (db *crashBufferedKV) crashDropUnsynced() {
+	db.mu.Lock()
+	db.pending = nil
+	db.mu.Unlock()
+}
+
+type crashBufferedBatch struct {
+	ethdb.Batch
+	db  *crashBufferedKV
+	ops []crashKVOp
+}
+
+func (b *crashBufferedBatch) Put(key, value []byte) error {
+	if err := b.Batch.Put(key, value); err != nil {
+		return err
+	}
+	b.ops = append(b.ops, crashKVOp{key: append([]byte(nil), key...), value: append([]byte(nil), value...)})
+	return nil
+}
+
+func (b *crashBufferedBatch) Delete(key []byte) error {
+	if err := b.Batch.Delete(key); err != nil {
+		return err
+	}
+	b.ops = append(b.ops, crashKVOp{del: true, key: append([]byte(nil), key...)})
+	return nil
+}
+
+func (b *crashBufferedBatch) DeleteRange(start, end []byte) error {
+	if err := b.Batch.DeleteRange(start, end); err != nil {
+		return err
+	}
+	b.ops = append(b.ops, crashKVOp{delRange: true, key: append([]byte(nil), start...), value: append([]byte(nil), end...)})
+	return nil
+}
+
+func (b *crashBufferedBatch) Write() error {
+	if err := b.Batch.Write(); err != nil {
+		return err
+	}
+	b.db.mu.Lock()
+	b.db.pending = append(b.db.pending, b.ops...)
+	b.db.mu.Unlock()
+	return nil
+}
+
+func (b *crashBufferedBatch) Reset() {
+	b.ops = nil
+	b.Batch.Reset()
 }
 
 func BenchmarkExpireDirectHotSegment(b *testing.B) {

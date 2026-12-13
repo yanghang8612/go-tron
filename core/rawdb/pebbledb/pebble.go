@@ -348,14 +348,14 @@ type Database struct {
 	levelFlushBytesGauge   []*metrics.Gauge // Gauges for cumulative flush bytes written per level
 	levelFlushTablesGauge  []*metrics.Gauge // Gauges for cumulative flush tables written per level
 
-	closeMu     sync.Mutex      // Serializes concurrent Close() calls across iterator drain and quitLock shutdown
-	quitLock    sync.RWMutex    // Mutex protecting the quit channel and the closed flag
-	quitChan    chan chan error // Quit channel to stop the metrics collection before closing the database
-	closed      bool            // keep track of whether we're Closed
-	iterMu      sync.Mutex      // Protects iterClosed, activeIters, and iterDone; never held across I/O
-	iterClosed  bool            // Set by Close before draining active Database iterators
-	activeIters int             // Active iterators returned by (*Database).NewIterator awaiting Release
-	iterDone    chan struct{}   // Closed when iterClosed && activeIters == 0
+	closeMu       sync.Mutex      // Serializes concurrent Close() calls across handle drain and quitLock shutdown
+	quitLock      sync.RWMutex    // Mutex protecting the quit channel and the closed flag
+	quitChan      chan chan error // Quit channel to stop the metrics collection before closing the database
+	closed        bool            // keep track of whether we're Closed
+	handleMu      sync.Mutex      // Protects handleClosed, activeHandles, and handleDone; never held across I/O
+	handleClosed  bool            // Set by Close before draining active iterators, views, and snapshots
+	activeHandles int             // Active long-lived handles (iterators, views, snapshots) awaiting Close/Release
+	handleDone    chan struct{}   // Closed when handleClosed && activeHandles == 0
 
 	log gtronlog.Module // Contextual module logger tracking the database name
 
@@ -447,13 +447,11 @@ var _ pointread.KeyValueSnapshotter = (*Database)(nil)
 var _ pointread.KeyValueSnapshot = (*keyValueSnapshot)(nil)
 var _ pointread.PrefixSeeker = (*keyValueSnapshot)(nil)
 
-// NewPointReadView acquires one read-side lifecycle lease. Close must be called
+// NewPointReadView acquires one handle lifecycle lease. Close must be called
 // before Database.Close can complete; normal reads, writes, flushes and
-// compactions remain concurrent because they use the same RWMutex read side.
+// compactions remain concurrent and cannot deadlock with Close while active.
 func (d *Database) NewPointReadView() (pointread.View, error) {
-	d.quitLock.RLock()
-	if d.closed {
-		d.quitLock.RUnlock()
+	if !d.acquireHandleRef() {
 		return nil, pebble.ErrClosed
 	}
 	return &pointReadView{db: d}, nil
@@ -479,8 +477,9 @@ func (v *pointReadView) Close() error {
 	if v == nil || v.db == nil {
 		return nil
 	}
-	v.db.quitLock.RUnlock()
+	db := v.db
 	v.db = nil
+	db.releaseHandleRef()
 	return nil
 }
 
@@ -499,15 +498,20 @@ func (d *Database) NewPointReadSnapshotWithCapacity(cursors int) (pointread.Snap
 }
 
 func (d *Database) newPointReadSnapshot(cursors int) (pointread.Snapshot, error) {
-	d.quitLock.RLock()
-	if d.closed {
-		d.quitLock.RUnlock()
+	if !d.acquireHandleRef() {
 		return nil, pebble.ErrClosed
 	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			d.releaseHandleRef()
+		}
+	}()
 	s := &pointReadSnapshot{db: d, snapshot: d.db.NewSnapshot()}
 	if cursors > 0 {
 		s.cursorCapacity = cursors
 	}
+	handedOff = true
 	return s, nil
 }
 
@@ -516,12 +520,18 @@ func (d *Database) newPointReadSnapshot(cursors int) (pointread.Snapshot, error)
 // topology so canonical imports can proceed without changing the query's head
 // baseline.
 func (d *Database) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, error) {
-	d.quitLock.RLock()
-	if d.closed {
-		d.quitLock.RUnlock()
+	if !d.acquireHandleRef() {
 		return nil, pebble.ErrClosed
 	}
-	return &keyValueSnapshot{db: d, snapshot: d.db.NewSnapshot()}, nil
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			d.releaseHandleRef()
+		}
+	}()
+	s := &keyValueSnapshot{db: d, snapshot: d.db.NewSnapshot()}
+	handedOff = true
+	return s, nil
 }
 
 func (s *keyValueSnapshot) Has(key []byte) (bool, error) {
@@ -595,11 +605,14 @@ func (s *keyValueSnapshot) Close() error {
 	if s == nil || s.snapshot == nil {
 		return nil
 	}
-	err := s.snapshot.Close()
+	snap := s.snapshot
+	db := s.db
 	s.snapshot = nil
-	s.db.quitLock.RUnlock()
 	s.db = nil
-	return err
+	if db != nil {
+		defer db.releaseHandleRef()
+	}
+	return snap.Close()
 }
 
 func (s *pointReadSnapshot) NewCursor(prefix []byte) (pointread.Cursor, error) {
@@ -669,13 +682,16 @@ func (s *pointReadSnapshot) Close() error {
 	if s == nil || s.snapshot == nil {
 		return nil
 	}
-	err := s.snapshot.Close()
+	snap := s.snapshot
+	db := s.db
 	s.snapshot = nil
 	s.reservedCursors = nil
 	s.reservedBounds = nil
-	s.db.quitLock.RUnlock()
 	s.db = nil
-	return err
+	if db != nil {
+		defer db.releaseHandleRef()
+	}
+	return snap.Close()
 }
 
 func (c *pointReadCursor) View(key []byte, fn func(value []byte) error) (bool, error) {
@@ -1157,28 +1173,29 @@ func (d *Database) Close() error {
 	d.closeMu.Lock()
 	defer d.closeMu.Unlock()
 
-	// Phase 1: block new Database.NewIterator calls and wait for active
-	// iterators to Release() BEFORE taking quitLock.Lock(). Draining iterators
-	// outside quitLock avoids self-deadlocking goroutines that perform Get/Put/
-	// batch.Write inside an active iteration loop while Close() is waiting.
-	d.iterMu.Lock()
-	if d.iterClosed {
-		d.iterMu.Unlock()
+	// Phase 1: block new long-lived handles (iterators, views, snapshots) and
+	// wait for active handles to Close()/Release() BEFORE taking quitLock.Lock().
+	// Draining handles outside quitLock prevents writer-preferring RWMutex
+	// self-deadlocks when an active iterator or snapshot owner performs Get,
+	// Put, Stat, SyncKeyValue, or batch.Write while Close() is waiting.
+	d.handleMu.Lock()
+	if d.handleClosed {
+		d.handleMu.Unlock()
 		return nil
 	}
-	d.iterClosed = true
-	var iterWait chan struct{}
-	if d.activeIters > 0 {
-		iterWait = make(chan struct{})
-		d.iterDone = iterWait
+	d.handleClosed = true
+	var handleWait chan struct{}
+	if d.activeHandles > 0 {
+		handleWait = make(chan struct{})
+		d.handleDone = handleWait
 	}
-	d.iterMu.Unlock()
-	if iterWait != nil {
-		<-iterWait
+	d.handleMu.Unlock()
+	if handleWait != nil {
+		<-handleWait
 	}
 
-	// Phase 2: drain all remaining DB operations, views, and snapshots before
-	// closing the underlying Pebble DB.
+	// Phase 2: drain all remaining short-lived DB operations before closing the
+	// underlying Pebble DB.
 	d.quitLock.Lock()
 	defer d.quitLock.Unlock()
 	// Allow double closing, simplifies things
@@ -1203,14 +1220,25 @@ func (d *Database) Close() error {
 	return err
 }
 
-func (d *Database) releaseIterRef() {
-	d.iterMu.Lock()
-	d.activeIters--
-	if d.iterClosed && d.activeIters == 0 && d.iterDone != nil {
-		close(d.iterDone)
-		d.iterDone = nil
+func (d *Database) acquireHandleRef() bool {
+	d.handleMu.Lock()
+	if d.handleClosed {
+		d.handleMu.Unlock()
+		return false
 	}
-	d.iterMu.Unlock()
+	d.activeHandles++
+	d.handleMu.Unlock()
+	return true
+}
+
+func (d *Database) releaseHandleRef() {
+	d.handleMu.Lock()
+	d.activeHandles--
+	if d.handleClosed && d.activeHandles == 0 && d.handleDone != nil {
+		close(d.handleDone)
+		d.handleDone = nil
+	}
+	d.handleMu.Unlock()
 }
 
 // Has retrieves if a key is present in the key-value store.
@@ -1855,10 +1883,10 @@ func (b *batch) Close() {
 // The purpose of this structure is to implement the missing APIs.
 //
 // When created from (*Database).NewIterator, db is non-nil and the iterator
-// holds an active-iterator reference until Release() so Database.Close waits
+// holds an active-handle reference until Release() so Database.Close waits
 // for iter.Close() before closing Pebble without blocking re-entrant DB calls
 // inside an active iteration loop. Snapshot iterators leave db nil because the
-// owning snapshot already holds quitLock.RLock().
+// owning snapshot already holds a handle reference.
 //
 // The pebble iterator is not thread-safe.
 type pebbleIterator struct {
@@ -1873,13 +1901,9 @@ type pebbleIterator struct {
 // of database content with a particular key prefix, starting at a particular
 // initial key (or after, if it does not exist).
 func (d *Database) NewIterator(prefix []byte, start []byte) ethdb.Iterator {
-	d.iterMu.Lock()
-	if d.iterClosed {
-		d.iterMu.Unlock()
+	if !d.acquireHandleRef() {
 		return &pebbleIterator{err: pebble.ErrClosed, released: true}
 	}
-	d.activeIters++
-	d.iterMu.Unlock()
 
 	var lower []byte
 	if n := len(prefix) + len(start); n > 0 {
@@ -1894,7 +1918,7 @@ func (d *Database) NewIterator(prefix []byte, start []byte) ethdb.Iterator {
 			if iter != nil {
 				_ = iter.Close()
 			}
-			d.releaseIterRef()
+			d.releaseHandleRef()
 		}
 	}()
 	var err error
@@ -1966,7 +1990,7 @@ func (iter *pebbleIterator) Release() {
 		if iter.db != nil {
 			db := iter.db
 			iter.db = nil
-			defer db.releaseIterRef()
+			defer db.releaseHandleRef()
 		}
 		if iter.iter != nil {
 			if iter.err == nil {

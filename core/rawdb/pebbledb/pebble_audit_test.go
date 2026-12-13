@@ -371,18 +371,18 @@ func TestDatabaseCloseWaitsForActiveIteratorWithoutDeadlockingNestedOps(t *testi
 		closeDone <- db.Close()
 	}()
 
-	// Wait deterministically until Close() has entered Phase 1 (iterClosed=true).
+	// Wait deterministically until Close() has entered Phase 1 (handleClosed=true).
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		db.iterMu.Lock()
-		waiting := db.iterClosed && db.iterDone != nil
-		db.iterMu.Unlock()
+		db.handleMu.Lock()
+		waiting := db.handleClosed && db.handleDone != nil
+		db.handleMu.Unlock()
 		if waiting {
 			break
 		}
 		if time.Now().After(deadline) {
 			it.Release()
-			t.Fatal("timed out waiting for Close() to enter iterator-drain phase")
+			t.Fatal("timed out waiting for Close() to enter handle-drain phase")
 		}
 		runtime.Gosched()
 	}
@@ -434,6 +434,142 @@ func TestDatabaseCloseWaitsForActiveIteratorWithoutDeadlockingNestedOps(t *testi
 	}
 }
 
+// TestDatabaseCloseWaitsForActiveSnapshotsAndViewsWithoutDeadlockingNestedOps
+// covers STORAGE-03 snapshot/view re-entrancy safety: holding KeyValueSnapshot,
+// PointReadSnapshot, or PointReadView while Database.Close() waits in Phase 1
+// must NOT deadlock re-entrant Get, Stat, SyncKeyValue, or batch.Write calls,
+// while nested handle creation immediately returns pebble.ErrClosed.
+func TestDatabaseCloseWaitsForActiveSnapshotsAndViewsWithoutDeadlockingNestedOps(t *testing.T) {
+	db, err := New(t.TempDir(), 16, 16, "", false, Options{})
+	if err != nil {
+		t.Fatalf("open pebble db: %v", err)
+	}
+	if err := db.Put([]byte("snap-k"), []byte("snap-v")); err != nil {
+		t.Fatal(err)
+	}
+
+	kvSnap, err := db.NewKeyValueSnapshot()
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("NewKeyValueSnapshot: %v", err)
+	}
+	prSnap, err := db.NewPointReadSnapshot()
+	if err != nil {
+		_ = kvSnap.Close()
+		_ = db.Close()
+		t.Fatalf("NewPointReadSnapshot: %v", err)
+	}
+	prView, err := db.NewPointReadView()
+	if err != nil {
+		_ = prSnap.Close()
+		_ = kvSnap.Close()
+		_ = db.Close()
+		t.Fatalf("NewPointReadView: %v", err)
+	}
+
+	// Also iterate inside kvSnap while Close() is waiting.
+	snapIt := kvSnap.NewIterator([]byte("snap-"), nil)
+	if !snapIt.Next() {
+		snapIt.Release()
+		_ = prView.Close()
+		_ = prSnap.Close()
+		_ = kvSnap.Close()
+		_ = db.Close()
+		t.Fatalf("snapshot iterator empty: err=%v", snapIt.Error())
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- db.Close()
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		db.handleMu.Lock()
+		waiting := db.handleClosed && db.handleDone != nil
+		db.handleMu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			snapIt.Release()
+			_ = prView.Close()
+			_ = prSnap.Close()
+			_ = kvSnap.Close()
+			t.Fatal("timed out waiting for Close() to enter Phase 1 handle drain")
+		}
+		runtime.Gosched()
+	}
+
+	select {
+	case err := <-closeDone:
+		snapIt.Release()
+		_ = prView.Close()
+		_ = prSnap.Close()
+		_ = kvSnap.Close()
+		t.Fatalf("Close() returned prematurely while snapshots/views were active: %v", err)
+	default:
+	}
+
+	// Re-entrant DB calls from the snapshot owner must NOT deadlock.
+	if v, err := db.Get([]byte("snap-k")); err != nil || string(v) != "snap-v" {
+		t.Fatalf("re-entrant Get during Close wait = %q/%v", v, err)
+	}
+	if _, err := db.Stat(); err != nil {
+		t.Fatalf("re-entrant Stat during Close wait: %v", err)
+	}
+	b := db.NewBatch()
+	if err := b.Put([]byte("snap-after"), []byte("ok")); err != nil {
+		b.Close()
+		t.Fatalf("re-entrant batch Put: %v", err)
+	}
+	if err := b.Write(); err != nil {
+		b.Close()
+		t.Fatalf("re-entrant batch Write during Close wait: %v", err)
+	}
+	b.Close()
+	if err := db.SyncKeyValue(); err != nil {
+		t.Fatalf("re-entrant SyncKeyValue during Close wait: %v", err)
+	}
+
+	// Nested handle factories fail closed immediately without blocking.
+	if _, err := db.NewKeyValueSnapshot(); !errors.Is(err, pebble.ErrClosed) {
+		t.Fatalf("nested NewKeyValueSnapshot err = %v, want ErrClosed", err)
+	}
+	if _, err := db.NewPointReadSnapshot(); !errors.Is(err, pebble.ErrClosed) {
+		t.Fatalf("nested NewPointReadSnapshot err = %v, want ErrClosed", err)
+	}
+	if _, err := db.NewPointReadView(); !errors.Is(err, pebble.ErrClosed) {
+		t.Fatalf("nested NewPointReadView err = %v, want ErrClosed", err)
+	}
+	nestedIt := db.NewIterator([]byte("snap-"), nil)
+	if !errors.Is(nestedIt.Error(), pebble.ErrClosed) {
+		nestedIt.Release()
+		t.Fatalf("nested NewIterator err = %v, want ErrClosed", nestedIt.Error())
+	}
+	nestedIt.Release()
+
+	// Closing all active handles lets Close() complete cleanly.
+	snapIt.Release()
+	if err := prView.Close(); err != nil {
+		t.Fatalf("prView.Close: %v", err)
+	}
+	if err := prSnap.Close(); err != nil {
+		t.Fatalf("prSnap.Close: %v", err)
+	}
+	if err := kvSnap.Close(); err != nil {
+		t.Fatalf("kvSnap.Close: %v", err)
+	}
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() failed after releasing snapshots/views: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() did not complete after releasing snapshots/views")
+	}
+}
+
 // TestBatchPoolReuseCloseVsReset covers STORAGE-23:
 // closing a sized batch returns its multi-MiB slab to the pool, whereas
 // Reset() alone discards it to GC when the batch leaves scope.
@@ -445,6 +581,20 @@ func TestBatchPoolReuseCloseVsReset(t *testing.T) {
 	defer db.Close()
 
 	const size = 2 << 20
+	// Drain any previously pooled slabs in this size class so b1 -> Close -> b2
+	// deterministically tests backing-array reuse from the channel pool.
+	class, _, ok := batchBufferClass(size)
+	if !ok {
+		t.Fatalf("expected valid batch buffer class for size %d", size)
+	}
+	for {
+		select {
+		case <-batchBufferPools[class]:
+		default:
+			goto drained
+		}
+	}
+drained:
 	b1 := db.NewBatchWithSize(size).(*batch)
 	if len(b1.pooledData) == 0 {
 		b1.Close()
@@ -453,46 +603,67 @@ func TestBatchPoolReuseCloseVsReset(t *testing.T) {
 	ptr1 := &b1.pooledData[0]
 	b1.Close()
 
-	// Next allocation in the same goroutine/P should normally observe pool reuse
-	// (we verify Close clears pooledData and returns without panicking, and
-	// measure allocation savings in BenchmarkBatchPoolReuseCloseVsReset).
 	b2 := db.NewBatchWithSize(size).(*batch)
 	if len(b2.pooledData) == 0 {
 		b2.Close()
 		t.Fatalf("expected pooledData for second batch size %d", size)
 	}
-	_ = ptr1
+	ptr2 := &b2.pooledData[0]
 	b2.Close()
-
-	closeRes := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			batch := db.NewBatchWithSize(size)
-			if err := batch.Put([]byte("k"), []byte("v")); err != nil {
-				b.Fatal(err)
-			}
-			batch.Close()
-		}
-	})
-	resetRes := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			batch := db.NewBatchWithSize(size)
-			if err := batch.Put([]byte("k"), []byte("v")); err != nil {
-				b.Fatal(err)
-			}
-			batch.Reset()
-		}
-	})
-	t.Logf("2MiB batch Close: %d B/op (%d allocs/op), ResetOnly: %d B/op (%d allocs/op)",
-		closeRes.AllocedBytesPerOp(), closeRes.AllocsPerOp(),
-		resetRes.AllocedBytesPerOp(), resetRes.AllocsPerOp())
-	if resetRes.AllocedBytesPerOp() < size {
-		t.Fatalf("expected ResetOnly to allocate >= %d B/op, got %d", size, resetRes.AllocedBytesPerOp())
+	if ptr1 != ptr2 {
+		t.Fatalf("expected Close() to return slab %p to pool for immediate reuse, got %p", ptr1, ptr2)
 	}
-	if closeRes.AllocedBytesPerOp() >= resetRes.AllocedBytesPerOp()/4 {
+
+	// Measure allocation savings deterministically independent of -benchtime.
+	const runs = 40
+	closeAllocs := testing.AllocsPerRun(runs, func() {
+		batch := db.NewBatchWithSize(size)
+		if err := batch.Put([]byte("k"), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+		batch.Close()
+	})
+	var mBefore, mAfter runtime.MemStats
+	runtime.ReadMemStats(&mBefore)
+	for i := 0; i < runs; i++ {
+		batch := db.NewBatchWithSize(size)
+		if err := batch.Put([]byte("k"), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+		batch.Close()
+	}
+	runtime.ReadMemStats(&mAfter)
+	closeBytesPerOp := (mAfter.TotalAlloc - mBefore.TotalAlloc) / runs
+
+	resetAllocs := testing.AllocsPerRun(runs, func() {
+		batch := db.NewBatchWithSize(size)
+		if err := batch.Put([]byte("k"), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+		batch.Reset()
+	})
+	runtime.ReadMemStats(&mBefore)
+	for i := 0; i < runs; i++ {
+		batch := db.NewBatchWithSize(size)
+		if err := batch.Put([]byte("k"), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+		batch.Reset()
+	}
+	runtime.ReadMemStats(&mAfter)
+	resetBytesPerOp := (mAfter.TotalAlloc - mBefore.TotalAlloc) / runs
+
+	t.Logf("2MiB batch Close: %d B/op (%.1f allocs/op), ResetOnly: %d B/op (%.1f allocs/op)",
+		closeBytesPerOp, closeAllocs, resetBytesPerOp, resetAllocs)
+	if resetBytesPerOp < uint64(size*3/4) {
+		t.Fatalf("expected ResetOnly to allocate >= %d B/op, got %d", size*3/4, resetBytesPerOp)
+	}
+	if closeBytesPerOp >= resetBytesPerOp/4 {
 		t.Fatalf("expected Close() pool reuse to reduce B/op by >4x: Close=%d B/op vs ResetOnly=%d B/op",
-			closeRes.AllocedBytesPerOp(), resetRes.AllocedBytesPerOp())
+			closeBytesPerOp, resetBytesPerOp)
+	}
+	if closeAllocs >= resetAllocs {
+		t.Fatalf("expected Close() allocs/op (%.1f) < ResetOnly allocs/op (%.1f)", closeAllocs, resetAllocs)
 	}
 }
 

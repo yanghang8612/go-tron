@@ -114,11 +114,17 @@ func OpenTransactionIndexStore(ancientDir string) (*TransactionIndexStore, error
 // A run extending beyond the published coverage is an interrupted/future build
 // and is deliberately retained for recovery. Unknown names and non-regular
 // entries are also left untouched.
+var transactionIndexCleanupSyncDir = syncDir
+
 func cleanupUnreferencedTransactionIndexRuns(ancientDir string, selected *TransactionIndexStore) (transactionIndexOrphanCleanupResult, error) {
-	return cleanupUnreferencedTransactionIndexRunsContext(context.Background(), ancientDir, selected)
+	return cleanupUnreferencedTransactionIndexRunsWithSyncContext(context.Background(), ancientDir, selected, false)
 }
 
 func cleanupUnreferencedTransactionIndexRunsContext(ctx context.Context, ancientDir string, selected *TransactionIndexStore) (transactionIndexOrphanCleanupResult, error) {
+	return cleanupUnreferencedTransactionIndexRunsWithSyncContext(ctx, ancientDir, selected, false)
+}
+
+func cleanupUnreferencedTransactionIndexRunsWithSyncContext(ctx context.Context, ancientDir string, selected *TransactionIndexStore, forceSyncDir bool) (transactionIndexOrphanCleanupResult, error) {
 	var result transactionIndexOrphanCleanupResult
 	if ctx == nil {
 		ctx = context.Background()
@@ -187,8 +193,8 @@ func cleanupUnreferencedTransactionIndexRunsContext(ctx context.Context, ancient
 			return result, fmt.Errorf("transaction index orphan cleanup: read runs: %w", readErr)
 		}
 	}
-	if result.Files > 0 {
-		if err := syncDir(runsDir); err != nil {
+	if result.Files > 0 || forceSyncDir {
+		if err := transactionIndexCleanupSyncDir(runsDir); err != nil {
 			return result, fmt.Errorf("transaction index orphan cleanup: sync runs directory: %w", err)
 		}
 	}

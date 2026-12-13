@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -239,6 +240,115 @@ func TestReadFirstStateDomainChangeSinglePassDecodeAndSemantics(t *testing.T) {
 			counter.changeSetIterCreates.Load(), counter.changeSetRowReads.Load(), counter.changeSetValueReads.Load())
 	}
 
+	// Case 4b: standalone repair row REPLACING an existing packed sequence
+	// (accessors_state_changeset.go:940-945) overrides packed Seq=1 with repaired
+	// Prev bytes and is decoded in a single pass (1 iter, 2 physical rows).
+	overrideKey := []byte("slot-repaired-override")
+	writePackedBlock([]*StateDomainChange{
+		{
+			BlockNum:   19,
+			TxNum:      190,
+			Seq:        1,
+			FlatDomain: StateFlatDomainKVLatest,
+			Owner:      owner,
+			Generation: 0,
+			Domain:     kvdomains.ContractStorage,
+			Key:        overrideKey,
+			PrevExists: true,
+			Prev:       []byte("stale-packed-19"),
+		},
+		{
+			BlockNum:   19,
+			TxNum:      191,
+			Seq:        2,
+			FlatDomain: StateFlatDomainKVLatest,
+			Owner:      otherOwner,
+			Generation: 0,
+			Domain:     kvdomains.ContractStorage,
+			Key:        []byte("slot-other-19"),
+			PrevExists: true,
+			Prev:       []byte("other-19"),
+		},
+	})
+	if err := WriteStateDomainChange(base, &StateDomainChange{
+		BlockNum:   19,
+		TxNum:      190,
+		Seq:        1,
+		FlatDomain: StateFlatDomainKVLatest,
+		Owner:      owner,
+		Generation: 0,
+		Domain:     kvdomains.ContractStorage,
+		Key:        overrideKey,
+		PrevExists: true,
+		Prev:       []byte("repaired-override-19"),
+	}); err != nil {
+		t.Fatalf("WriteStateDomainChange override row: %v", err)
+	}
+	counter.changeSetIterCreates.Store(0)
+	counter.changeSetRowReads.Store(0)
+	counter.changeSetValueReads.Store(0)
+	gotOverride, err := ReadFirstStateDomainChangeByKeyBlockRangeContext(
+		context.Background(), counter, 18, 19, 180, 200,
+		StateFlatDomainKVLatest, owner, 0, kvdomains.ContractStorage, overrideKey,
+	)
+	if err != nil {
+		t.Fatalf("repaired override lookup: %v", err)
+	}
+	if gotOverride == nil || gotOverride.BlockNum != 19 || gotOverride.Seq != 1 || !bytes.Equal(gotOverride.Prev, []byte("repaired-override-19")) {
+		t.Fatalf("unexpected repaired override result: %+v", gotOverride)
+	}
+	if counter.changeSetIterCreates.Load() != 1 || counter.changeSetRowReads.Load() != 2 || counter.changeSetValueReads.Load() != 2 {
+		t.Fatalf("repaired override counts: iters=%d rows=%d values=%d, want 1/2/2",
+			counter.changeSetIterCreates.Load(), counter.changeSetRowReads.Load(), counter.changeSetValueReads.Load())
+	}
+
+	// Case 4c: standalone repair row replacing packed Seq=1 with a different key
+	// suppresses the stale packed entry in a single scan pass.
+	removedKey := []byte("slot-repaired-away")
+	writePackedBlock([]*StateDomainChange{{
+		BlockNum:   20,
+		TxNum:      200,
+		Seq:        1,
+		FlatDomain: StateFlatDomainKVLatest,
+		Owner:      owner,
+		Generation: 0,
+		Domain:     kvdomains.ContractStorage,
+		Key:        removedKey,
+		PrevExists: true,
+		Prev:       []byte("stale-removed-20"),
+	}})
+	if err := WriteStateDomainChange(base, &StateDomainChange{
+		BlockNum:   20,
+		TxNum:      200,
+		Seq:        1,
+		FlatDomain: StateFlatDomainKVLatest,
+		Owner:      otherOwner,
+		Generation: 0,
+		Domain:     kvdomains.ContractStorage,
+		Key:        []byte("slot-replacement-20"),
+		PrevExists: true,
+		Prev:       []byte("replacement-20"),
+	}); err != nil {
+		t.Fatalf("WriteStateDomainChange replacement row: %v", err)
+	}
+	counter.changeSetIterCreates.Store(0)
+	counter.changeSetRowReads.Store(0)
+	counter.changeSetValueReads.Store(0)
+	gotRemoved, err := ReadFirstStateDomainChangeByKeyBlockRangeContext(
+		context.Background(), counter, 19, 20, 190, 210,
+		StateFlatDomainKVLatest, owner, 0, kvdomains.ContractStorage, removedKey,
+	)
+	if err != nil {
+		t.Fatalf("repaired-away lookup: %v", err)
+	}
+	if gotRemoved != nil {
+		t.Fatalf("expected nil after packed Seq=1 replaced by another key, got %+v", gotRemoved)
+	}
+	if counter.changeSetIterCreates.Load() != 1 || counter.changeSetRowReads.Load() != 2 || counter.changeSetValueReads.Load() != 2 {
+		t.Fatalf("repaired-away counts: iters=%d rows=%d values=%d, want 1/2/2",
+			counter.changeSetIterCreates.Load(), counter.changeSetRowReads.Load(), counter.changeSetValueReads.Load())
+	}
+
 	// Case 5: context cancellation fails immediately.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -425,7 +535,57 @@ func TestReadTransactionInfosAndStateRootRawStrictPresence(t *testing.T) {
 	if got, ok, err := ReadTransactionInfosRawStrict(cdbVanish, 9); err != nil || !ok || !bytes.Equal(got, ancientTx9) {
 		t.Fatalf("generic fallback vanished key = %q/%v/%v, want ancient row", got, ok, err)
 	}
+
+	// Combined counterexample: genuine hot I/O error AT THE SAME TIME as the
+	// hot key vanishes and ancient becomes populated MUST still propagate ioErr
+	// (never infer missing-key from a follow-up Has(key) == false).
+	combinedAncient := newFakeAncient()
+	combinedHot := &genericStrictFallbackKV{
+		KeyValueStore:   NewMemoryDatabase(),
+		getErr:          ioErr,
+		deleteBeforeGet: true,
+		onGet: func() {
+			combinedAncient.put(ancientTxInfos, 9, ancientTx9)
+		},
+	}
+	if err := combinedHot.Put(txInfoBlockKey(9), txBlob); err != nil {
+		t.Fatal(err)
+	}
+	cdbCombined := NewChainDB(combinedHot, combinedAncient)
+	if got, ok, err := ReadTransactionInfosRawStrict(cdbCombined, 9); !errors.Is(err, ioErr) || ok || got != nil {
+		t.Fatalf("combined I/O error + concurrent vanish masked ioErr: got=%q ok=%v err=%v, want err=%v", got, ok, err, ioErr)
+	}
+
+	// Unwrapped ChainDB.KeyValueStore implementing IsKeyNotFound(err) == false
+	// MUST propagate the error directly even if its message resembles "not found".
+	classifiedAncient := newFakeAncient()
+	classifiedErr := errors.New("not found")
+	classifiedHot := &classifiedStrictFallbackKV{
+		genericStrictFallbackKV: genericStrictFallbackKV{
+			KeyValueStore:   NewMemoryDatabase(),
+			getErr:          classifiedErr,
+			deleteBeforeGet: true,
+			onGet: func() {
+				classifiedAncient.put(ancientTxInfos, 9, ancientTx9)
+			},
+		},
+		notFound: false,
+	}
+	if err := classifiedHot.Put(txInfoBlockKey(9), txBlob); err != nil {
+		t.Fatal(err)
+	}
+	cdbClassified := NewChainDB(classifiedHot, classifiedAncient)
+	if got, ok, err := ReadTransactionInfosRawStrict(cdbClassified, 9); !errors.Is(err, classifiedErr) || ok || got != nil {
+		t.Fatalf("classified IsKeyNotFound=false masked error: got=%q ok=%v err=%v", got, ok, err)
+	}
 }
+
+type classifiedStrictFallbackKV struct {
+	genericStrictFallbackKV
+	notFound bool
+}
+
+func (kv *classifiedStrictFallbackKV) IsKeyNotFound(error) bool { return kv.notFound }
 
 type genericStrictFallbackKV struct {
 	ethdb.KeyValueStore
@@ -801,6 +961,144 @@ func TestWriteSyncStagedBlockSplitBatchAndCallerSliceIsolation(t *testing.T) {
 				t.Fatalf("batch Close counts: hot=%d history=%d, want 1/1", hotSpy.closed, histSpy.closed)
 			}
 		})
+	}
+}
+
+// TestDirectHistoryStoreCloseWaitsForActiveIteratorAndSnapshotWithoutDeadlocking
+// covers STORAGE-03 split-storage shutdown safety: DirectHistoryStore.Close()
+// must drain active iterators and snapshots OUTSIDE d.mu so active handle
+// owners flushing hot/mixed batches or calling SyncKeyValue() never deadlock,
+// while nested handle factories fail closed immediately.
+func TestDirectHistoryStoreCloseWaitsForActiveIteratorAndSnapshotWithoutDeadlocking(t *testing.T) {
+	hotDB, err := NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	histDB, err := NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		_ = hotDB.Close()
+		t.Fatal(err)
+	}
+	store := NewDirectHistoryStore(hotDB, histDB)
+
+	hotKey := append(append([]byte(nil), blockPrefix...), 0, 0, 0, 0, 0, 0, 0, 1)
+	histKey := append(append([]byte(nil), stateChangeSetPrefix...), 0, 0, 0, 0, 0, 0, 0, 1)
+	if err := store.Put(hotKey, []byte("hot-val")); err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+	if err := store.Put(histKey, []byte("hist-val")); err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+
+	it := store.NewIterator(blockPrefix, nil)
+	if !it.Next() {
+		it.Release()
+		_ = store.Close()
+		t.Fatalf("expected DirectHistoryStore iterator row, err=%v", it.Error())
+	}
+	snap, err := store.NewKeyValueSnapshot()
+	if err != nil {
+		it.Release()
+		_ = store.Close()
+		t.Fatalf("NewKeyValueSnapshot: %v", err)
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- store.Close()
+	}()
+
+	// Wait deterministically until Close() has entered Phase 1 handle drain.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		store.handleMu.Lock()
+		waiting := store.handleClosed && store.handleDone != nil
+		store.handleMu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			it.Release()
+			_ = snap.Close()
+			t.Fatal("timed out waiting for DirectHistoryStore.Close() Phase 1 handle drain")
+		}
+		runtime.Gosched()
+	}
+
+	select {
+	case err := <-closeDone:
+		it.Release()
+		_ = snap.Close()
+		t.Fatalf("DirectHistoryStore.Close() returned prematurely: %v", err)
+	default:
+	}
+
+	// Re-entrant hot-only batch.Write (d.mu.RLock), mixed hot+history
+	// batch.Write (d.mu.Lock), and SyncKeyValue (d.mu.Lock) MUST NOT deadlock!
+	hotBatch := store.NewBatch()
+	if err := hotBatch.Put(append(append([]byte(nil), blockPrefix...), 0, 0, 0, 0, 0, 0, 0, 2), []byte("hot-2")); err != nil {
+		hotBatch.Close()
+		t.Fatal(err)
+	}
+	if err := hotBatch.Write(); err != nil {
+		hotBatch.Close()
+		t.Fatalf("re-entrant hot batch.Write deadlocked/failed: %v", err)
+	}
+	hotBatch.Close()
+
+	mixedBatch := store.NewBatch()
+	if err := mixedBatch.Put(append(append([]byte(nil), blockPrefix...), 0, 0, 0, 0, 0, 0, 0, 3), []byte("hot-3")); err != nil {
+		mixedBatch.Close()
+		t.Fatal(err)
+	}
+	if err := mixedBatch.Put(append(append([]byte(nil), stateChangeSetPrefix...), 0, 0, 0, 0, 0, 0, 0, 3), []byte("hist-3")); err != nil {
+		mixedBatch.Close()
+		t.Fatal(err)
+	}
+	if err := mixedBatch.Write(); err != nil {
+		mixedBatch.Close()
+		t.Fatalf("re-entrant mixed batch.Write deadlocked/failed: %v", err)
+	}
+	mixedBatch.Close()
+
+	if err := store.SyncKeyValue(); err != nil {
+		t.Fatalf("re-entrant SyncKeyValue failed: %v", err)
+	}
+
+	// Nested handle factories fail closed immediately without blocking on d.mu.
+	nestedIt := store.NewIterator(blockPrefix, nil)
+	if !errors.Is(nestedIt.Error(), errDirectHistoryStoreClosed) {
+		nestedIt.Release()
+		t.Fatalf("nested NewIterator err = %v, want %v", nestedIt.Error(), errDirectHistoryStoreClosed)
+	}
+	nestedIt.Release()
+	if _, err := store.NewKeyValueSnapshot(); !errors.Is(err, errDirectHistoryStoreClosed) {
+		t.Fatalf("nested NewKeyValueSnapshot err = %v, want %v", err, errDirectHistoryStoreClosed)
+	}
+	if _, err := store.NewStateHistoryReadSnapshot(); !errors.Is(err, errDirectHistoryStoreClosed) {
+		t.Fatalf("nested NewStateHistoryReadSnapshot err = %v, want %v", err, errDirectHistoryStoreClosed)
+	}
+	if _, err := store.NewPointReadView(); !errors.Is(err, errDirectHistoryStoreClosed) {
+		t.Fatalf("nested NewPointReadView err = %v, want %v", err, errDirectHistoryStoreClosed)
+	}
+	if _, err := store.NewPointReadSnapshot(); !errors.Is(err, errDirectHistoryStoreClosed) {
+		t.Fatalf("nested NewPointReadSnapshot err = %v, want %v", err, errDirectHistoryStoreClosed)
+	}
+
+	// Releasing iterator and snapshot unblocks DirectHistoryStore.Close() cleanly.
+	it.Release()
+	if err := snap.Close(); err != nil {
+		t.Fatalf("snap.Close: %v", err)
+	}
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("DirectHistoryStore.Close() failed after handle release: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("DirectHistoryStore.Close() did not complete after handle release")
 	}
 }
 

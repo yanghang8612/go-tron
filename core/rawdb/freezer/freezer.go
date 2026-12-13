@@ -734,7 +734,7 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 	stats.EndBlock = outcome.result.EndBlock
 	stats.Rows = outcome.result.Rows
 	stats.FileBytes = outcome.result.FileBytes
-	postCleanup, err := cleanupUnreferencedTransactionIndexRunsContext(ctx, f.datadir, current)
+	postCleanup, err := cleanupUnreferencedTransactionIndexRunsWithSyncContext(ctx, f.datadir, current, f.txIndexCleanupPending.Load())
 	stats.CleanedFiles += postCleanup.Files
 	if err != nil {
 		f.txIndexCleanupPending.Store(true)
@@ -1566,9 +1566,9 @@ func (f *Freezer) expireTransactionIndexTailLocked(targetTail uint64) (uint64, e
 		// Manifest did not change (e.g. a compacted .gtxi run straddles
 		// targetTail) and the live store already reflects newTail; avoid
 		// reopening and CRC-validating every run on disk, while still retrying
-		// any pending orphan-run cleanup from an earlier failed unlink.
+		// any pending orphan-run unlink or directory sync from an earlier failure.
 		if f.txIndexCleanupPending.Load() {
-			if _, err := cleanupUnreferencedTransactionIndexRuns(f.datadir, liveStore); err != nil {
+			if _, err := cleanupUnreferencedTransactionIndexRunsWithSyncContext(context.Background(), f.datadir, liveStore, true); err != nil {
 				return newTail, err
 			}
 			f.txIndexCleanupPending.Store(false)
@@ -1580,8 +1580,8 @@ func (f *Freezer) expireTransactionIndexTailLocked(targetTail uint64) (uint64, e
 		return newTail, err
 	}
 	f.replaceTransactionIndexStore(store)
-	f.txIndexCleanupPending.Store(true)
-	if _, err := cleanupUnreferencedTransactionIndexRuns(f.datadir, store); err != nil {
+	hadPending := f.txIndexCleanupPending.Swap(true)
+	if _, err := cleanupUnreferencedTransactionIndexRunsWithSyncContext(context.Background(), f.datadir, store, hadPending); err != nil {
 		return newTail, err
 	}
 	f.txIndexCleanupPending.Store(false)

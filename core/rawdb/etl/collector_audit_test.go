@@ -326,14 +326,40 @@ func BenchmarkCollectorMerge(b *testing.B) {
 		fanIn       = 8
 	)
 	b.ReportAllocs()
-	var peakLiveHeap uint64
+	var peakLiveHeapDelta uint64
 	var spilledRuns int
+	var mergeSamples uint64
 	for i := 0; i < b.N; i++ {
 		b.StopTimer()
+		var inMerge bool
+		var baselineHeap uint64
+		var checkpointCount uint64
+		sampleHeap := func() {
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			if ms.HeapAlloc > baselineHeap {
+				if delta := ms.HeapAlloc - baselineHeap; delta > peakLiveHeapDelta {
+					peakLiveHeapDelta = delta
+				}
+			}
+		}
 		c, err := NewCollector(Options{
 			TempDir:       b.TempDir(),
 			BufferLimit:   bufferLimit,
 			MaxMergeFanIn: fanIn,
+			// Sample HeapAlloc across intermediate multipass merge chunks as
+			// well as the final merge pass, avoiding sampling only post-merge.
+			Checkpoint: func(uint64) error {
+				if !inMerge {
+					return nil
+				}
+				checkpointCount++
+				if checkpointCount == 1 || checkpointCount%128 == 0 {
+					mergeSamples++
+					sampleHeap()
+				}
+				return nil
+			},
 		})
 		if err != nil {
 			b.Fatal(err)
@@ -355,27 +381,34 @@ func BenchmarkCollectorMerge(b *testing.B) {
 		if spilledRuns <= fanIn {
 			b.Fatalf("expected multipass merge (spilledRuns > %d), got %d", fanIn, spilledRuns)
 		}
+		runtime.GC()
+		var baseMS runtime.MemStats
+		runtime.ReadMemStats(&baseMS)
+		baselineHeap = baseMS.HeapAlloc
+		inMerge = true
 		emitted := 0
 		b.StartTimer()
 		_, err = c.Iterate(func(key, value []byte) error {
 			emitted++
 			if emitted == 1 || emitted == entries/2 {
-				var ms runtime.MemStats
-				runtime.ReadMemStats(&ms)
-				if ms.HeapAlloc > peakLiveHeap {
-					peakLiveHeap = ms.HeapAlloc
-				}
+				mergeSamples++
+				sampleHeap()
 			}
 			return nil
 		})
 		b.StopTimer()
+		inMerge = false
 		if err != nil {
 			b.Fatal(err)
+		}
+		if checkpointCount == 0 {
+			b.Fatal("expected intermediate merge checkpoints to execute")
 		}
 		if err := c.Close(); err != nil {
 			b.Fatal(err)
 		}
 	}
 	b.ReportMetric(float64(spilledRuns), "spilled-runs/op")
-	b.ReportMetric(float64(peakLiveHeap)/(1024*1024), "live-merge-heap-MiB")
+	b.ReportMetric(float64(mergeSamples)/float64(b.N), "heap-samples/op")
+	b.ReportMetric(float64(peakLiveHeapDelta)/(1024*1024), "peak-merge-heap-delta-MiB")
 }

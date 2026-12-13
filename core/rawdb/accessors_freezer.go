@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -189,9 +190,10 @@ func ReadTransactionInfosRawStrict(db ethdb.KeyValueReader, number uint64) ([]by
 	}
 	data, err := db.Get(key)
 	if err != nil {
-		// Only retry ancient when the hot key genuinely vanished between Has
-		// and Get (concurrent freeze); never mask a genuine hot-KV I/O error.
-		if cdb != nil && isHotKeyVanishedOnGetError(db, key, err) {
+		// Only retry ancient when Get itself reports a positively classified
+		// missing-key error (concurrent freeze between Has and Get); never mask
+		// an unclassified/genuine hot-KV I/O error even if the key also vanished.
+		if cdb != nil && isHotKeyNotFoundError(kv, err) {
 			if ancientData, ok, ancientErr := readAncientStrict(cdb, ancientTxInfos, number); ancientErr != nil || ok {
 				return ancientData, ok, ancientErr
 			}
@@ -201,12 +203,18 @@ func ReadTransactionInfosRawStrict(db ethdb.KeyValueReader, number uint64) ([]by
 	return data, true, nil
 }
 
-func isHotKeyVanishedOnGetError(db ethdb.KeyValueReader, key []byte, getErr error) bool {
-	if checker, ok := db.(interface{ IsKeyNotFound(error) bool }); ok && checker.IsKeyNotFound(getErr) {
+func isHotKeyNotFoundError(kv ethdb.KeyValueReader, getErr error) bool {
+	if getErr == nil {
+		return false
+	}
+	if checker, ok := kv.(interface{ IsKeyNotFound(error) bool }); ok {
+		return checker.IsKeyNotFound(getErr)
+	}
+	if errors.Is(getErr, pebble.ErrNotFound) {
 		return true
 	}
-	stillExists, hasErr := db.Has(key)
-	return hasErr == nil && !stillExists
+	msg := getErr.Error()
+	return msg == "not found" || msg == "leveldb: not found" || msg == "pebble: not found"
 }
 
 // WriteTransactionInfosRaw stores a pre-marshalled `corepb.TransactionRet`
