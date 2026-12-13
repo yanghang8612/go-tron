@@ -40,6 +40,7 @@ func TestNET03_SinglePeerFetchTimeoutDisconnectsForRecycle(t *testing.T) {
 	defer h.Stop()
 	ss := NewSyncService(bc, h)
 	h.SetSyncService(ss)
+	defer ss.Stop()
 
 	c1, c2 := stdnet.Pipe()
 	defer c2.Close()
@@ -81,8 +82,16 @@ func TestNET03_SinglePeerFetchTimeoutDisconnectsForRecycle(t *testing.T) {
 	// is cleared on the new connection, StartSync succeeds, and block #1 imports!
 	h.OnPeerDisconnected(peer)
 	r1, r2 := stdnet.Pipe()
-	defer r2.Close()
+	reconn := p2p.NewPeer(r1, peer.ID(), false, h)
+	reconn.Start()
+	reconnReaderDone := make(chan struct{})
+	defer func() {
+		_ = r2.Close()
+		reconn.Stop()
+		<-reconnReaderDone
+	}()
 	go func() {
+		defer close(reconnReaderDone)
 		buf := make([]byte, 4096)
 		for {
 			if _, err := r2.Read(buf); err != nil {
@@ -90,9 +99,6 @@ func TestNET03_SinglePeerFetchTimeoutDisconnectsForRecycle(t *testing.T) {
 			}
 		}
 	}()
-	reconn := p2p.NewPeer(r1, peer.ID(), false, h)
-	reconn.Start()
-	defer reconn.Stop()
 	h.mu.Lock()
 	h.peers[reconn.ID()] = &peerState{
 		peer:      reconn,
@@ -136,6 +142,7 @@ func TestNET03_MultiPeerSyncChainTimeoutCooldownAndEscalation(t *testing.T) {
 	defer h.Stop()
 	ss := NewSyncService(bc, h)
 	h.SetSyncService(ss)
+	defer ss.Stop()
 
 	c1, c2 := stdnet.Pipe()
 	defer c2.Close()
@@ -144,12 +151,16 @@ func TestNET03_MultiPeerSyncChainTimeoutCooldownAndEscalation(t *testing.T) {
 	defer hung.Stop()
 
 	d1, d2 := stdnet.Pipe()
-	defer d2.Close()
 	healthy := p2p.NewPeer(d1, "healthy-peer:18888", false, h)
 	healthy.Start()
-	defer healthy.Stop()
-
+	healthyReaderDone := make(chan struct{})
+	defer func() {
+		_ = d2.Close()
+		healthy.Stop()
+		<-healthyReaderDone
+	}()
 	go func() {
+		defer close(healthyReaderDone)
 		buf := make([]byte, 4096)
 		for {
 			if _, err := d2.Read(buf); err != nil {
@@ -209,6 +220,7 @@ func TestNET03_MultiPeerSyncChainTimeoutCooldownAndEscalation(t *testing.T) {
 	h.mu.Unlock()
 
 	ss.mu.Lock()
+	ss.doReset()
 	ss.initSessionLocked(time.Now())
 	ps2, _ := ss.addPeerStateLocked(hung)
 	ps2.chainRequested = true
@@ -271,7 +283,12 @@ func TestNET08_ForkBlockDrainLifecycleLostWakeupAndStop(t *testing.T) {
 
 	afterScan := make(chan struct{})
 	releaseScan := make(chan struct{})
-	var scanOnce sync.Once
+	var scanOnce, releaseScanOnce sync.Once
+	closeReleaseScan := func() { releaseScanOnce.Do(func() { close(releaseScan) }) }
+	defer func() {
+		ss2.testAfterForkDrainScan.Store(nil)
+		closeReleaseScan()
+	}()
 	scanHook := func() {
 		scanOnce.Do(func() {
 			close(afterScan)
@@ -296,7 +313,7 @@ func TestNET08_ForkBlockDrainLifecycleLostWakeupAndStop(t *testing.T) {
 	}
 	ss2.forkMu.Unlock()
 	ss2.triggerForkBlockDrain()
-	close(releaseScan)
+	closeReleaseScan()
 
 	if !waitUntil(3*time.Second, func() bool {
 		return bc2.CurrentBlock().Number() == 2
@@ -326,54 +343,62 @@ func TestNET08_ForkBlockDrainLifecycleLostWakeupAndStop(t *testing.T) {
 // timer callbacks against SyncService.Stop() under -race.
 func TestNET09_StartSyncAndTimersDoNotOutliveStop(t *testing.T) {
 	for iter := 0; iter < 5; iter++ {
-		bc := makeTestChain(t)
-		h := NewTronHandler(bc, txpool.New(), nil)
-		ss := NewSyncService(bc, h)
-		h.SetSyncService(ss)
-		ss.fetchTimeout = 2 * time.Millisecond
-		ss.Start()
+		func() {
+			bc := makeTestChain(t)
+			h := NewTronHandler(bc, txpool.New(), nil)
+			defer h.Stop()
+			ss := NewSyncService(bc, h)
+			h.SetSyncService(ss)
+			defer ss.Stop()
+			ss.fetchTimeout = 2 * time.Millisecond
+			ss.Start()
 
-		c1, c2 := stdnet.Pipe()
-		go func() {
-			buf := make([]byte, 4096)
-			for {
-				if _, err := c2.Read(buf); err != nil {
-					return
+			c1, c2 := stdnet.Pipe()
+			peer := p2p.NewPeer(c1, "stop-race-peer:18888", false, h)
+			peer.Start()
+			readerDone := make(chan struct{})
+			defer func() {
+				_ = c2.Close()
+				peer.Stop()
+				<-readerDone
+			}()
+			go func() {
+				defer close(readerDone)
+				buf := make([]byte, 4096)
+				for {
+					if _, err := c2.Read(buf); err != nil {
+						return
+					}
 				}
+			}()
+			h.mu.Lock()
+			h.peers[peer.ID()] = &peerState{
+				peer:      peer,
+				connState: peerStateHandshaked,
+				rl:        p2p.NewRateLimiter(),
+				headNum:   100,
+			}
+			h.mu.Unlock()
+
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 10; i++ {
+					ss.StartSyncWithReason(peer, "race")
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				time.Sleep(time.Millisecond)
+				ss.Stop()
+			}()
+			wg.Wait()
+
+			if ss.IsSyncing() {
+				t.Fatalf("iter %d: StartSyncWithReason activated session after Stop()", iter)
 			}
 		}()
-		peer := p2p.NewPeer(c1, "stop-race-peer:18888", false, h)
-		peer.Start()
-		h.mu.Lock()
-		h.peers[peer.ID()] = &peerState{
-			peer:      peer,
-			connState: peerStateHandshaked,
-			rl:        p2p.NewRateLimiter(),
-			headNum:   100,
-		}
-		h.mu.Unlock()
-
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			for i := 0; i < 10; i++ {
-				ss.StartSyncWithReason(peer, "race")
-			}
-		}()
-		go func() {
-			defer wg.Done()
-			time.Sleep(time.Millisecond)
-			ss.Stop()
-		}()
-		wg.Wait()
-
-		if ss.IsSyncing() {
-			t.Fatalf("iter %d: StartSyncWithReason activated session after Stop()", iter)
-		}
-		peer.Stop()
-		c2.Close()
-		h.Stop()
 	}
 
 	// Deterministic Stop() join barrier for: (a) already-fired fetch + delay
@@ -523,7 +548,7 @@ func TestNET09_StartSyncAndTimersDoNotOutliveStop(t *testing.T) {
 	})
 
 	// (c) Verify concurrent Start() and Stop() serialized by lifecycleMu never hang (R2-05).
-	{
+	t.Run("concurrent-start-stop", func(t *testing.T) {
 		bcLC := makeTestChain(t)
 		ssLC := NewSyncService(bcLC, nil)
 		var wg sync.WaitGroup
@@ -544,12 +569,15 @@ func TestNET09_StartSyncAndTimersDoNotOutliveStop(t *testing.T) {
 			ssLC.Stop()
 			close(doneLC)
 		}()
+		defer func() {
+			<-doneLC
+		}()
 		select {
 		case <-doneLC:
 		case <-time.After(5 * time.Second):
 			t.Fatal("concurrent Start() and Stop() deadlocked on drainLoopWG")
 		}
-	}
+	})
 
 	// (d) Verify onFetchTimeoutBound is a complete no-op when sync is paused:
 	// peer state, fetchTimer, fetchDeadline, and fetchSeq must remain unchanged.
@@ -652,6 +680,7 @@ func TestNET12_StartSyncRejectsDisconnectedAndReplacesSupersededPeer(t *testing.
 func TestNET11_StaleFetchChainReconnectAndDelayTimersIgnored(t *testing.T) {
 	bc := makeTestChain(t)
 	ss := NewSyncService(bc, nil)
+	defer ss.Stop()
 	ss.fetchTimeout = time.Hour
 
 	p1, close1 := testPeer(t, "same-id-peer:18888")
@@ -1845,13 +1874,18 @@ func TestNET17_HandleChainInventoryStopHeightDoesNotBanHonestPeer(t *testing.T) 
 	ss.SetStopAtHeight(105)
 
 	c1, c2 := stdnet.Pipe()
-	defer c2.Close()
 	peer := p2p.NewPeer(c1, "honest-stop-peer:18888", false, h)
 	peer.Start()
-	defer peer.Stop()
+	readerDone := make(chan struct{})
+	defer func() {
+		_ = c2.Close()
+		peer.Stop()
+		<-readerDone
+	}()
 
 	// Drain outbound FETCH_INV_DATA frames cleanly.
 	go func() {
+		defer close(readerDone)
 		buf := make([]byte, 4096)
 		for {
 			if _, err := c2.Read(buf); err != nil {
@@ -2172,12 +2206,16 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 		ss.testStageBodyHook.Store(&inHook)
 		ss.testAfterStageBodyHook.Store(&afterHook)
 		done := make(chan struct{})
+		var muAcquired chan struct{}
 		defer func() {
 			ss.testStageBodyHook.Store(nil)
 			ss.testAfterStageBodyHook.Store(nil)
 			closeRelStage()
 			closeRelAfter()
 			<-done
+			if muAcquired != nil {
+				<-muAcquired
+			}
 		}()
 
 		go func() {
@@ -2195,7 +2233,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 		if !ss.IsSyncing() {
 			t.Fatal("IsSyncing() = false while active session is staging")
 		}
-		muAcquired := make(chan struct{})
+		muAcquired = make(chan struct{})
 		go func() {
 			ss.mu.Lock()
 			ss.mu.Unlock()
@@ -2205,6 +2243,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 		case <-muAcquired:
 		case <-time.After(500 * time.Millisecond):
 			closeRelStage()
+			closeRelAfter()
 			<-muAcquired
 			t.Fatal("ss.mu was held across Pebble staging I/O")
 		}
@@ -6233,15 +6272,21 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 					ssW.testAfterSplitAsyncDeletes.Store(&oddSplitHook)
 					allowOddRetry := make(chan struct{})
 					var allowOddOnce sync.Once
+					closeAllowOdd := func() { allowOddOnce.Do(func() { close(allowOddRetry) }) }
 					var oddTimerFired atomic.Bool
-					defer allowOddOnce.Do(func() { close(allowOddRetry) })
 					oddTimerGate := func() {
 						oddTimerFired.Store(true)
 						<-allowOddRetry
 					}
 					ssW.testOnDelayedDrainCallback.Store(&oddTimerGate)
 					ssW.Start()
-					defer ssW.Stop()
+					defer func() {
+						fdbW.onGetHook.Store(nil)
+						ssW.testAfterSplitAsyncDeletes.Store(nil)
+						ssW.testOnDelayedDrainCallback.Store(nil)
+						closeAllowOdd()
+						ssW.Stop()
+					}()
 
 					var oddWorkerRan atomic.Bool
 					var oddWorkerReenter atomic.Bool
@@ -6362,15 +6407,21 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 					ssWEv.testAfterHandoffReconcile.Store(&pass1EvHook)
 					allowEvRetry := make(chan struct{})
 					var allowEvOnce sync.Once
+					closeAllowEv := func() { allowEvOnce.Do(func() { close(allowEvRetry) }) }
 					var evTimerFired atomic.Bool
-					defer allowEvOnce.Do(func() { close(allowEvRetry) })
 					evTimerGateHook := func() {
 						evTimerFired.Store(true)
 						<-allowEvRetry
 					}
 					ssWEv.testOnDelayedDrainCallback.Store(&evTimerGateHook)
 					ssWEv.Start()
-					defer ssWEv.Stop()
+					defer func() {
+						fdbW.failGetFilter.Store(nil)
+						ssWEv.testAfterHandoffReconcile.Store(nil)
+						ssWEv.testOnDelayedDrainCallback.Store(nil)
+						closeAllowEv()
+						ssWEv.Stop()
+					}()
 					ssWEv.triggerDrain()
 					select {
 					case <-pass1DoneEv:
@@ -6551,6 +6602,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
 						bcCancel := makeTestChain(t)
 						ssWCancel := NewSyncService(bcCancel, nil)
+						defer ssWCancel.Stop()
 						ssWCancel.syncing.Store(true)
 						var cancelFired atomic.Bool
 						cancelHook := func() { cancelFired.Store(true) }
@@ -8617,6 +8669,11 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 							//         at 0ms, complete cleanly in bounded attempts (3), and retain BOTH
 							//         diagnostic identities!
 							ssP2 := NewSyncService(bcMix, nil)
+							defer func() {
+								fdbMix.failGetFilter.Store(nil)
+								ssP2.testAfterHandoffReconcile.Store(nil)
+								ssP2.Stop()
+							}()
 							ssP2.testDelayedDrainDelay.Store(int64(5 * time.Millisecond))
 							pP2Peer, closePP2 := testPeer(t, "r23-p2r22-1-dual-fail:18888")
 							defer closePP2()
@@ -8710,6 +8767,11 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 								}
 							}
 							ssP3 := NewSyncService(bcMix, nil)
+							defer func() {
+								fdbMix.failGetFilter.Store(nil)
+								ssP3.testAfterHandoffReconcile.Store(nil)
+								ssP3.Stop()
+							}()
 							ssP3.testDelayedDrainDelay.Store(int64(5 * time.Millisecond))
 							pP3Peer, closePP3 := testPeer(t, "r23-p3r22-1-mixed:18888")
 							defer closePP3()
@@ -13691,11 +13753,16 @@ func TestNET22_RejectBadSyncBlockDefersResetAfterAsyncFinishAndDeletesPoppedSuff
 	defer ss.Stop()
 
 	c1, c2 := stdnet.Pipe()
-	defer c2.Close()
 	badPeer := p2p.NewPeer(c1, "bad-batch-peer:18888", false, h)
 	badPeer.Start()
-	defer badPeer.Stop()
+	badReaderDone := make(chan struct{})
+	defer func() {
+		_ = c2.Close()
+		badPeer.Stop()
+		<-badReaderDone
+	}()
 	go func() {
+		defer close(badReaderDone)
 		buf := make([]byte, 4096)
 		for {
 			if _, err := c2.Read(buf); err != nil {
@@ -13705,15 +13772,20 @@ func TestNET22_RejectBadSyncBlockDefersResetAfterAsyncFinishAndDeletesPoppedSuff
 	}()
 
 	d1, d2 := stdnet.Pipe()
-	defer d2.Close()
 	honestPeer := p2p.NewPeer(d1, "honest-failover-peer:18888", false, h)
 	honestPeer.Start()
-	defer honestPeer.Stop()
 	var finishSettled atomic.Bool
 	var enqueuedHonestChain atomic.Bool
 	var failoverBeforeCommit atomic.Bool
 	honestSentChain := make(chan *corepb.BlockInventory, 1)
+	honestReaderDone := make(chan struct{})
+	defer func() {
+		_ = d2.Close()
+		honestPeer.Stop()
+		<-honestReaderDone
+	}()
 	go func() {
+		defer close(honestReaderDone)
 		for {
 			body, err := p2p.ReadFrameBody(d2)
 			if err != nil {
@@ -14164,13 +14236,18 @@ func TestNET23_NET24_InterruptedStartupDoesNotActivateSyncOrPruneTail(t *testing
 	defer ss.Stop()
 
 	c1, c2 := stdnet.Pipe()
-	defer c2.Close()
 	peer := p2p.NewPeer(c1, "startup-fail-peer:18888", false, h)
 	peer.Start()
-	defer peer.Stop()
 
 	sentCh := make(chan struct{}, 1)
+	readerDone := make(chan struct{})
+	defer func() {
+		_ = c2.Close()
+		peer.Stop()
+		<-readerDone
+	}()
 	go func() {
+		defer close(readerDone)
 		buf := make([]byte, 4096)
 		for {
 			n, err := c2.Read(buf)
@@ -14626,9 +14703,17 @@ func BenchmarkNET50_RefillAndSendFetch100Blocks(b *testing.B) {
 	defer ss.Stop()
 
 	c1, c2 := stdnet.Pipe()
-	defer c1.Close()
-	defer c2.Close()
+	peer := p2p.NewPeer(c1, "bench-refill-peer:18888", false, h)
+	peer.Start()
+	readerDone := make(chan struct{})
+	defer func() {
+		_ = c2.Close()
+		peer.Stop()
+		_ = c1.Close()
+		<-readerDone
+	}()
 	go func() {
+		defer close(readerDone)
 		buf := make([]byte, 65536)
 		for {
 			if _, err := c2.Read(buf); err != nil {
@@ -14636,9 +14721,6 @@ func BenchmarkNET50_RefillAndSendFetch100Blocks(b *testing.B) {
 			}
 		}
 	}()
-	peer := p2p.NewPeer(c1, "bench-refill-peer:18888", false, h)
-	peer.Start()
-	defer peer.Stop()
 	hps := &peerState{peer: peer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 5000}
 	h.mu.Lock()
 	h.peers[peer.ID()] = hps
