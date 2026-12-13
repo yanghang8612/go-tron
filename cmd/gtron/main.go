@@ -1440,8 +1440,12 @@ func gtron(ctx *cli.Context) error {
 			}
 		}, core.RestartSyncOptions{RequireIncremental: ctx.Bool(syncRestartRequireIncrementalFlag.Name)}); err != nil {
 			// A failed --sync.restart-from leaves a partial materialized image.
-			// Release the stores without calling bc.Close so no additional
-			// partial buffer state is flushed; the operator re-runs the command.
+			// Drain in-flight async commit/flush workers scheduled by earlier
+			// replayed blocks before closing Pebble, without calling bc.Close so
+			// no additional partial buffer state or head update is flushed; the
+			// operator re-runs the command.
+			bc.WaitForCommitSettled()
+			bc.WaitForFlushSettled()
 			closeStores()
 			return err
 		}

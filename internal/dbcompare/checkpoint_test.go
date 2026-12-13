@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -189,13 +190,25 @@ func TestStoreCheckpointInvalidationAndReuse(t *testing.T) {
 		t.Fatalf("bidirectional result = %+v, want MissingJava=1", rep2.Stores)
 	}
 
-	// Identical bidirectional re-run hits checkpoint and preserves retained differences.
+	// Identical bidirectional re-run hits checkpoint, preserves retained
+	// differences, and does NOT double-count mismatches in progress snapshots.
 	rep2Hit, ev2Hit := runWithProgress(biOpts)
 	if !loadedFromCheckpoint(ev2Hit, "contract") {
 		t.Fatal("identical bidirectional re-run did not hit checkpoint")
 	}
 	if len(rep2Hit.Stores) != 1 || rep2Hit.Stores[0].MissingJava != 1 || len(rep2Hit.Differences) != 1 {
 		t.Fatalf("cached bidirectional result = %+v diffs=%+v", rep2Hit.Stores, rep2Hit.Differences)
+	}
+	for _, ev := range ev2Hit {
+		if ev.Phase == "skip" && equalStoreName(ev.Store, "contract") && ev.Detail == "loaded from checkpoint" {
+			if ev.Snapshot == nil || ev.Snapshot.Progress == nil {
+				t.Fatalf("checkpoint skip progress snapshot missing: %+v", ev)
+			}
+			if len(ev.Snapshot.Stores) != 1 || ev.Snapshot.Mismatches() != 1 || ev.Snapshot.Progress.Mismatches != 1 {
+				t.Fatalf("checkpoint skip progress snapshot doubled store/mismatches: stores=%d mismatches=%d progressMismatches=%d",
+					len(ev.Snapshot.Stores), ev.Snapshot.Mismatches(), ev.Snapshot.Progress.Mismatches)
+			}
+		}
 	}
 
 	// (b) Changing StorageMode, ReverseAccounts, Network, CheckpointFingerprint,
@@ -238,6 +251,91 @@ func TestStoreCheckpointInvalidationAndReuse(t *testing.T) {
 		}
 		if loadedFromCheckpoint(events, "contract") {
 			t.Fatal("checkpoint was illegally reused despite changed block hash at height 10")
+		}
+	})
+
+	// Changed Java discovered store list at the same height must invalidate checkpoint.
+	t.Run("changed-java-discovered-stores", func(t *testing.T) {
+		_, _ = runWithProgress(biOpts)
+		altGtron, altJava, _ := seedCheckpointCompareFixture(t, 10, 1_700_000_000_000)
+		altJava.discovered = append(altJava.discovered, "delegation")
+		var events []ProgressEvent
+		opts := biOpts
+		opts.Progress = func(ev ProgressEvent) { events = append(events, ev) }
+		if _, err := Compare(altGtron, altJava, opts); err != nil {
+			t.Fatalf("Compare with extra java discovered store: %v", err)
+		}
+		if loadedFromCheckpoint(events, "contract") {
+			t.Fatal("checkpoint was illegally reused despite changed java.Discovered() store inventory")
+		}
+	})
+
+	// Removing target-height java.BlockIndex while Properties still retains
+	// latest_block_header_hash must invalidate a passing "block" checkpoint and
+	// report MissingJava=1 instead of reusing the stale passing checkpoint.
+	t.Run("missing-java-block-index-invalidates-block-checkpoint", func(t *testing.T) {
+		blockOpts := baseOpts
+		blockOpts.OnlyStore = "block"
+		repOK, evOK := runWithProgress(blockOpts)
+		if loadedFromCheckpoint(evOK, "block") || len(repOK.Stores) != 1 || repOK.Stores[0].Mismatches() != 0 {
+			t.Fatalf("initial block compare = %+v", repOK.Stores)
+		}
+		// Remove target-height block-index entry on a fresh fixture while keeping
+		// Properties/latest_block_header_hash intact.
+		altGtron, altJava, _ := seedCheckpointCompareFixture(t, 10, 1_700_000_000_000)
+		var heightKey [8]byte
+		binary.BigEndian.PutUint64(heightKey[:], 10)
+		if err := altJava.BlockIndex.Delete(heightKey[:]); err != nil {
+			t.Fatal(err)
+		}
+		var events []ProgressEvent
+		opts := blockOpts
+		opts.Progress = func(ev ProgressEvent) { events = append(events, ev) }
+		repMissing, err := Compare(altGtron, altJava, opts)
+		if err != nil {
+			t.Fatalf("Compare(block) after deleting java block-index: %v", err)
+		}
+		if loadedFromCheckpoint(events, "block") {
+			t.Fatal("stale passing block checkpoint was reused after java block-index target row was removed")
+		}
+		if len(repMissing.Stores) != 1 || repMissing.Stores[0].MissingJava != 1 {
+			t.Fatalf("expected MissingJava=1 for missing java block-index, got %+v", repMissing.Stores)
+		}
+	})
+
+	// Removing gtron canonical block at target height while HeadBlockHash and
+	// DP latest_block_header_number remain intact must invalidate "block" checkpoint.
+	t.Run("missing-gtron-canonical-block-invalidates-block-checkpoint", func(t *testing.T) {
+		blockOpts := baseOpts
+		blockOpts.OnlyStore = "block"
+		_, _ = runWithProgress(blockOpts)
+
+		altGtron, altJava, blk := seedCheckpointCompareFixture(t, 10, 1_700_000_000_000)
+		var heightBytes [8]byte
+		binary.BigEndian.PutUint64(heightBytes[:], 10)
+		rawdb.WriteDynamicProperty(altGtron, "latest_block_header_number", heightBytes[:])
+		// Delete canonical block + number/hash index while preserving HeadBlockHash.
+		if err := rawdb.DeleteBlockBody(altGtron, 10); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.DeleteBlockNumberHash(altGtron, 10); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.DeleteBlockNumber(altGtron, blk.Hash()); err != nil {
+			t.Fatal(err)
+		}
+		var events []ProgressEvent
+		opts := blockOpts
+		opts.Progress = func(ev ProgressEvent) { events = append(events, ev) }
+		repMissing, err := Compare(altGtron, altJava, opts)
+		if err != nil {
+			t.Fatalf("Compare(block) after deleting gtron canonical block: %v", err)
+		}
+		if loadedFromCheckpoint(events, "block") {
+			t.Fatal("stale passing block checkpoint was reused after gtron canonical block was removed")
+		}
+		if len(repMissing.Stores) != 1 || repMissing.Stores[0].MissingGtron != 1 {
+			t.Fatalf("expected MissingGtron=1 for missing gtron canonical block, got %+v", repMissing.Stores)
 		}
 	})
 
@@ -354,5 +452,82 @@ func TestValidateStoreSelectionAndCompareRejection(t *testing.T) {
 	selected, err := ValidateStoreSelection("DELEGATEDRESOURCE", nil, nil)
 	if err != nil || len(selected) != 1 || selected[0] != "DelegatedResource" {
 		t.Fatalf("case-insensitive ValidateStoreSelection = %v, %v", selected, err)
+	}
+}
+
+func TestSaveStoreCheckpointConcurrentWriters(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "concurrent-cp")
+	meta := storeCheckpointMeta{
+		Version: storeCheckpointVersion,
+		Store:   "contract",
+		Height:  10,
+	}
+	fp, err := meta.fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp := storeCheckpoint{
+		Version:     storeCheckpointVersion,
+		Fingerprint: fp,
+		Meta:        meta,
+		Height:      10,
+		Result:      StoreResult{Name: "contract", Scope: "state", Present: true, Equal: 1},
+	}
+
+	const writers = 8
+	errs := make(chan error, writers)
+	var wg sync.WaitGroup
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				if err := saveStoreCheckpoint(dir, cp); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent saveStoreCheckpoint failed: %v", err)
+	}
+
+	loaded, ok, err := loadStoreCheckpoint(dir, "contract", meta)
+	if err != nil || !ok || loaded.Result.Equal != 1 {
+		t.Fatalf("loadStoreCheckpoint after concurrent writes = %+v, %t, %v", loaded, ok, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Fatalf("leftover temp file in checkpoint dir: %s", entry.Name())
+		}
+	}
+}
+
+func TestNormalizeStorageModeConsistency(t *testing.T) {
+	if got := normalizeStorageMode("  FULL-INDEX \t"); got != "full-index" {
+		t.Fatalf("normalizeStorageMode(padded full-index) = %q, want full-index", got)
+	}
+	if got := normalizeStorageMode(""); got != "bucket" {
+		t.Fatalf("normalizeStorageMode(empty) = %q, want bucket", got)
+	}
+	gtron := rawdb.NewMemoryDatabase()
+	javaRows := rawdb.NewMemoryDatabase()
+	javaContracts := rawdb.NewMemoryDatabase()
+	c := &comparer{
+		opts:   Options{MaxDifferences: 10, StorageMode: " full-index ", TmpDir: t.TempDir()},
+		report: new(Report),
+	}
+	if err := c.compareStorageRows(gtron, javaRows, javaContracts); err != nil {
+		t.Fatalf("compareStorageRows with padded full-index: %v", err)
+	}
+	if len(c.report.Stores) != 1 || c.report.Stores[0].Name != "storage-row" {
+		t.Fatalf("unexpected storage-row result: %+v", c.report.Stores)
 	}
 }

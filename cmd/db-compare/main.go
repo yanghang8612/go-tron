@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -433,6 +435,14 @@ func canonicalCLIPath(p string) string {
 }
 
 func buildCLICheckpointFingerprint(gtronDir, historyDir, ancientDir, snapDir, javaDir, overlayDir string, snapMgr *statesnapshots.Manager) string {
+	var manifest *statesnapshots.Manifest
+	if snapMgr != nil {
+		manifest = snapMgr.Manifest()
+	}
+	return buildCLICheckpointFingerprintWithManifest(gtronDir, historyDir, ancientDir, snapDir, javaDir, overlayDir, manifest)
+}
+
+func buildCLICheckpointFingerprintWithManifest(gtronDir, historyDir, ancientDir, snapDir, javaDir, overlayDir string, manifest *statesnapshots.Manifest) string {
 	parts := []string{
 		"gtron=" + canonicalCLIPath(gtronDir),
 		"history=" + canonicalCLIPath(historyDir),
@@ -441,9 +451,14 @@ func buildCLICheckpointFingerprint(gtronDir, historyDir, ancientDir, snapDir, ja
 		"java=" + canonicalCLIPath(javaDir),
 		"overlay=" + canonicalCLIPath(overlayDir),
 	}
-	if snapMgr != nil {
-		if m := snapMgr.Manifest(); m != nil {
-			parts = append(parts, fmt.Sprintf("manifest=v%d:%d:%d:%d", m.Version, len(m.Segments), m.VisibleTxStart, m.VisibleTxEnd))
+	if manifest != nil {
+		if raw, err := json.Marshal(manifest); err == nil {
+			sum := sha256.Sum256(raw)
+			parts = append(parts, "manifest_sha256="+hex.EncodeToString(sum[:]))
+		} else {
+			parts = append(parts, fmt.Sprintf("manifest=v%d:g%d:%d:%d:%d:%d",
+				manifest.Version, manifest.Generation, manifest.LatestStateTxNum,
+				len(manifest.Segments), manifest.VisibleTxStart, manifest.VisibleTxEnd))
 		}
 	}
 	return strings.Join(parts, "|")

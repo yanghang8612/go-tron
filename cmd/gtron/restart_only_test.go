@@ -97,3 +97,54 @@ func TestGtronRestartFromRejectsBadWitnessSignature(t *testing.T) {
 	}
 	assertStoredReplayNoNodeKey(t, fixture.dir)
 }
+
+func TestGtronRestartFromMidReplayFailureDrainsAsyncWorkers(t *testing.T) {
+	fixture := seedStoredReplayTestDatadir(t, false)
+	if err := gtron(storedReplayTestContext(t, append(fixture.args(filepath.Join(t.TempDir(), "replay.jsonl"), "2"), "--history.enabled=false")...)); err != nil {
+		t.Fatalf("seed head at block 2: %v", err)
+	}
+	// Keep block 1 completely valid and corrupt block 2's WitnessSignature so
+	// reset+replay successfully executes block 1 (potentially scheduling async
+	// commit/flush work) and then fails mid-replay on block 2 before closing stores.
+	db, err := openPebbleDB(makeDBFlagSet(t, nil), chainDataDir(fixture.dir))
+	if err != nil {
+		t.Fatalf("open fixture db: %v", err)
+	}
+	corruptedPB := proto.Clone(fixture.blocks[1].Proto()).(*corepb.Block)
+	corruptedPB.BlockHeader.WitnessSignature = nil
+	corruptedBlock2 := types.NewBlockFromPB(corruptedPB)
+	if corruptedBlock2.Hash() != fixture.blocks[1].Hash() {
+		storedReplayTestClose(t, db)
+		t.Fatalf("corrupted block 2 hash changed: got %s want %s", corruptedBlock2.Hash().Hex(), fixture.blocks[1].Hash().Hex())
+	}
+	if err := rawdb.WriteBlock(db, corruptedBlock2); err != nil {
+		storedReplayTestClose(t, db)
+		t.Fatalf("write corrupted block 2: %v", err)
+	}
+	storedReplayTestClose(t, db)
+
+	args := []string{
+		"--datadir", fixture.dir,
+		"--genesis", fixture.genesisPath,
+		"--history.enabled=false",
+		"--sync.async-commit",
+		"--sync.restart-from", "2",
+		"--sync.restart-only",
+		"--freezer.disable",
+		"--db.cache", "32",
+		"--db.memtable", "8",
+		"--state.trie.cache", "0",
+	}
+	err = gtron(storedReplayTestContext(t, args...))
+	if err == nil || !strings.Contains(err.Error(), dpos.ErrInvalidSignature.Error()) {
+		t.Fatalf("mid-replay restart-from error = %v, want %q", err, dpos.ErrInvalidSignature.Error())
+	}
+	assertStoredReplayNoNodeKey(t, fixture.dir)
+
+	// Store must be cleanly closed and reopenable after draining in-flight workers.
+	reopened, err := openPebbleDB(makeDBFlagSet(t, nil), chainDataDir(fixture.dir))
+	if err != nil {
+		t.Fatalf("reopen db after mid-replay failure: %v", err)
+	}
+	storedReplayTestClose(t, reopened)
+}

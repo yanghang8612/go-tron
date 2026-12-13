@@ -385,19 +385,21 @@ func TestAsOfOverlayRewindsFlatStateAndReusesMeta(t *testing.T) {
 func TestStoreCheckpointSaveLoadAndFilter(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "cp")
 	meta := storeCheckpointMeta{
-		Version:                storeCheckpointVersion,
-		Store:                  "witness",
-		Height:                 100,
-		GtronHead:              100,
-		JavaHead:               100,
-		Network:                "mainnet",
-		GtronTargetBlockHash:   "0x1111",
-		JavaTargetBlockHash:    "0x1111",
-		ReverseAccounts:        true,
-		ReverseStores:          true,
-		StorageMode:            "bucket",
-		MaxDifferences:         100,
-		MaxDifferencesPerStore: 100,
+		Version:                       storeCheckpointVersion,
+		Store:                         "witness",
+		Height:                        100,
+		GtronHead:                     100,
+		JavaHead:                      100,
+		Network:                       "mainnet",
+		GtronCanonicalTargetBlockHash: "0x1111",
+		GtronHeadBlockHash:            "0x1111",
+		JavaBlockIndexTargetHash:      "0x1111",
+		JavaHeaderPropertyHash:        "0x1111",
+		ReverseAccounts:               true,
+		ReverseStores:                 true,
+		StorageMode:                   "bucket",
+		MaxDifferences:                100,
+		MaxDifferencesPerStore:        100,
 	}
 	fp, err := meta.fingerprint()
 	if err != nil {

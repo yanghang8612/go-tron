@@ -406,7 +406,7 @@ func (c *comparer) progressSnapshot(event ProgressEvent) *Report {
 		differenceLimit = *c.opts.ProgressMaxDifferences
 	}
 	snapshot.Differences = sampleDifferencesByStoreKind(c.report.Differences, differenceLimit)
-	if event.Result.Name != "" && event.Phase != "done" {
+	if event.Result.Name != "" && event.Phase != "done" && event.Phase != "skip" {
 		snapshot.Stores = append(snapshot.Stores, cloneStoreResult(event.Result))
 	}
 	snapshot.Progress = &ReportProgress{
@@ -749,16 +749,21 @@ func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *r
 		asOfCopy := *c.opts.AsOfMeta
 		meta.AsOf = &asOfCopy
 	}
-	if chainDB != nil {
-		var gtronTarget tcommon.Hash
-		if h, ok, err := chainDB.BlockHashByNumberStrict(c.opts.Height); err == nil && ok && h != (tcommon.Hash{}) {
-			gtronTarget = h
-		} else if h := rawdb.ReadHeadBlockHash(gtron); h != (tcommon.Hash{}) {
-			gtronTarget = h
+	if gtron != nil {
+		if headHash := rawdb.ReadHeadBlockHash(gtron); headHash != (tcommon.Hash{}) {
+			meta.GtronHeadBlockHash = headHash.Hex()
 		}
-		if gtronTarget != (tcommon.Hash{}) {
-			meta.GtronTargetBlockHash = gtronTarget.Hex()
-			if root := rawdb.ReadBlockStateRoot(chainDB, gtronTarget); root != (tcommon.Hash{}) {
+	}
+	if chainDB != nil {
+		var stateRootTarget tcommon.Hash
+		if h, ok, err := chainDB.BlockHashByNumberStrict(c.opts.Height); err == nil && ok && h != (tcommon.Hash{}) {
+			meta.GtronCanonicalTargetBlockHash = h.Hex()
+			stateRootTarget = h
+		} else if gtron != nil {
+			stateRootTarget = rawdb.ReadHeadBlockHash(gtron)
+		}
+		if stateRootTarget != (tcommon.Hash{}) {
+			if root := rawdb.ReadBlockStateRoot(chainDB, stateRootTarget); root != (tcommon.Hash{}) {
 				meta.GtronStateRoot = root.Hex()
 			}
 		}
@@ -775,6 +780,10 @@ func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *r
 		meta.JavaRoot = java.Root
 		meta.JavaEngine = java.Engine
 		meta.JavaSplitBlockNum = java.SplitBlockNum
+		if discovered := java.Discovered(); len(discovered) > 0 {
+			sort.Strings(discovered)
+			meta.JavaDiscoveredStores = discovered
+		}
 		if len(java.WALRecoveredStores) > 0 {
 			meta.JavaWALRecoveredStores = make(map[string]int, len(java.WALRecoveredStores))
 			for k, v := range java.WALRecoveredStores {
@@ -785,18 +794,18 @@ func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *r
 			var num [8]byte
 			binary.BigEndian.PutUint64(num[:], c.opts.Height)
 			if id, err := java.BlockIndex.Get(num[:]); err == nil && len(id) > 0 {
-				meta.JavaTargetBlockHash = hex.EncodeToString(id)
+				meta.JavaBlockIndexTargetHash = hex.EncodeToString(id)
 			}
 			var zero [8]byte
 			if id, err := java.BlockIndex.Get(zero[:]); err == nil && len(id) > 0 {
 				meta.JavaGenesisHash = hex.EncodeToString(id)
 			}
 		}
-		if meta.JavaTargetBlockHash == "" && java.Properties != nil {
+		if java.Properties != nil {
 			it := java.Properties.NewIterator(nil, nil)
 			for it.Next() {
 				if normalizePropertyKey(it.Key()) == "latest_block_header_hash" && len(it.Value()) > 0 {
-					meta.JavaTargetBlockHash = hex.EncodeToString(it.Value())
+					meta.JavaHeaderPropertyHash = hex.EncodeToString(it.Value())
 					break
 				}
 			}

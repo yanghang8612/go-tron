@@ -14,31 +14,34 @@ import (
 const storeCheckpointVersion = 2
 
 type storeCheckpointMeta struct {
-	Version                int              `json:"version"`
-	Store                  string           `json:"store"`
-	Height                 uint64           `json:"height"`
-	GtronHead              uint64           `json:"gtron_head"`
-	JavaHead               uint64           `json:"java_head"`
-	Network                string           `json:"network"`
-	GtronTargetBlockHash   string           `json:"gtron_target_block_hash,omitempty"`
-	JavaTargetBlockHash    string           `json:"java_target_block_hash,omitempty"`
-	GtronGenesisHash       string           `json:"gtron_genesis_hash,omitempty"`
-	JavaGenesisHash        string           `json:"java_genesis_hash,omitempty"`
-	GtronStateRoot         string           `json:"gtron_state_root,omitempty"`
-	GtronMuHashRoot        string           `json:"gtron_muhash_root,omitempty"`
-	JavaRoot               string           `json:"java_root,omitempty"`
-	JavaEngine             string           `json:"java_engine,omitempty"`
-	JavaSplitBlockNum      uint64           `json:"java_split_block_num,omitempty"`
-	JavaWALRecoveredStores map[string]int   `json:"java_wal_recovered_stores,omitempty"`
-	ReverseAccounts        bool             `json:"reverse_accounts"`
-	ReverseStores          bool             `json:"reverse_stores"`
-	StorageMode            string           `json:"storage_mode"`
-	CodeColdHistory        bool             `json:"code_cold_history,omitempty"`
-	CodeColdTxNum          uint64           `json:"code_cold_tx_num,omitempty"`
-	AsOf                   *AsOfOverlayMeta `json:"as_of,omitempty"`
-	MaxDifferences         int              `json:"max_differences"`
-	MaxDifferencesPerStore int              `json:"max_differences_per_store"`
-	CheckpointFingerprint  string           `json:"checkpoint_fingerprint,omitempty"`
+	Version                       int              `json:"version"`
+	Store                         string           `json:"store"`
+	Height                        uint64           `json:"height"`
+	GtronHead                     uint64           `json:"gtron_head"`
+	JavaHead                      uint64           `json:"java_head"`
+	Network                       string           `json:"network"`
+	GtronCanonicalTargetBlockHash string           `json:"gtron_canonical_target_block_hash,omitempty"`
+	GtronHeadBlockHash            string           `json:"gtron_head_block_hash,omitempty"`
+	JavaBlockIndexTargetHash      string           `json:"java_block_index_target_hash,omitempty"`
+	JavaHeaderPropertyHash        string           `json:"java_header_property_hash,omitempty"`
+	GtronGenesisHash              string           `json:"gtron_genesis_hash,omitempty"`
+	JavaGenesisHash               string           `json:"java_genesis_hash,omitempty"`
+	GtronStateRoot                string           `json:"gtron_state_root,omitempty"`
+	GtronMuHashRoot               string           `json:"gtron_muhash_root,omitempty"`
+	JavaRoot                      string           `json:"java_root,omitempty"`
+	JavaEngine                    string           `json:"java_engine,omitempty"`
+	JavaSplitBlockNum             uint64           `json:"java_split_block_num,omitempty"`
+	JavaDiscoveredStores          []string         `json:"java_discovered_stores,omitempty"`
+	JavaWALRecoveredStores        map[string]int   `json:"java_wal_recovered_stores,omitempty"`
+	ReverseAccounts               bool             `json:"reverse_accounts"`
+	ReverseStores                 bool             `json:"reverse_stores"`
+	StorageMode                   string           `json:"storage_mode"`
+	CodeColdHistory               bool             `json:"code_cold_history,omitempty"`
+	CodeColdTxNum                 uint64           `json:"code_cold_tx_num,omitempty"`
+	AsOf                          *AsOfOverlayMeta `json:"as_of,omitempty"`
+	MaxDifferences                int              `json:"max_differences"`
+	MaxDifferencesPerStore        int              `json:"max_differences_per_store"`
+	CheckpointFingerprint         string           `json:"checkpoint_fingerprint,omitempty"`
 }
 
 func normalizeStorageMode(mode string) string {
@@ -51,6 +54,13 @@ func normalizeStorageMode(mode string) string {
 func (m storeCheckpointMeta) normalized() storeCheckpointMeta {
 	m.Store = strings.ToLower(strings.TrimSpace(m.Store))
 	m.StorageMode = normalizeStorageMode(m.StorageMode)
+	if len(m.JavaDiscoveredStores) == 0 {
+		m.JavaDiscoveredStores = nil
+	} else {
+		cloned := append([]string(nil), m.JavaDiscoveredStores...)
+		sort.Strings(cloned)
+		m.JavaDiscoveredStores = cloned
+	}
 	if len(m.JavaWALRecoveredStores) == 0 {
 		m.JavaWALRecoveredStores = nil
 	}
@@ -133,14 +143,33 @@ func saveStoreCheckpoint(dir string, cp storeCheckpoint) error {
 	}
 	data = append(data, '\n')
 	dst := checkpointPath(dir, cp.Result.Name)
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	safe := strings.ReplaceAll(cp.Result.Name, string(filepath.Separator), "_")
+	f, err := os.CreateTemp(dir, safe+".checkpoint.*.tmp")
+	if err != nil {
+		return fmt.Errorf("create checkpoint temp %s: %w", dst, err)
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
 		return fmt.Errorf("write checkpoint temp %s: %w", tmp, err)
 	}
+	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("chmod checkpoint temp %s: %w", tmp, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close checkpoint temp %s: %w", tmp, err)
+	}
 	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
 		return fmt.Errorf("publish checkpoint %s: %w", dst, err)
 	}
+	cleanup = false
 	return nil
 }
 
