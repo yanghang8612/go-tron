@@ -2797,7 +2797,9 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 	if err := s.Error(); err != nil {
 		return nil, err
 	}
-	if txNum == s.changeSet.endTxNum {
+	// R22-P2-03: Never mutate live ABI kvDirty/journal state during a read-only
+	// raw preview at endTxNum.
+	if !forPreview && txNum == s.changeSet.endTxNum {
 		if err := s.stageFinalContractABIHistory(); err != nil {
 			return nil, err
 		}
@@ -2834,6 +2836,14 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 		s.clearPendingDomainChangeFlushState()
 		s.changeSet.lastCollectedStartMark = mark
 		if mark < s.changeSet.flushedJournalMark {
+			isEarlierPreview = true
+		}
+		// R22-P2-04: A preview requesting an earlier txNum than a written
+		// checkpoint's lastTxNum for this block (matching SetDomainChangeTxNum)
+		// is also a throwaway preview and must never promote into
+		// collectedOverlay or advance accepted seq.
+		if cp := s.domainPublishCheckpoint; cp.valid && cp.hasWrittenRows && cp.hasLastTxNum &&
+			cp.blockNum == s.changeSet.blockNum && txNum < cp.lastTxNum {
 			isEarlierPreview = true
 		}
 		if curOv := s.changeSet.collectedOverlay; curOv != nil && mark < curOv.validAtMark {
@@ -2890,6 +2900,7 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 	}
 	hasJournal := mark < s.journal.length()
 	hasNoJournal := len(s.domainChangeNoJournalAccounts) > 0 || len(s.domainChangeNoJournalKVs) > 0
+	origDstLen := len(dst)
 	var err error
 	switch {
 	case hasJournal && hasNoJournal:
@@ -2918,6 +2929,13 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 				s.changeSet.pendingProcessedDirtySynth = append(s.changeSet.pendingProcessedDirtySynth, dirtySynthEntry{addr: addr, rev: rev})
 			}
 			dst, err = s.emitSyntheticOwnerDisappearances(dst, ov, cands, nil)
+		}
+	}
+	if err == nil && forPreview && txNum == s.changeSet.endTxNum && len(s.dirtyContractMeta) > 0 {
+		var synthPreviewABI bool
+		dst, synthPreviewABI, err = s.appendPreviewFinalContractABIDeletions(dst, origDstLen, txNum)
+		if synthPreviewABI {
+			isEarlierPreview = true
 		}
 	}
 	if err != nil {
@@ -2958,11 +2976,116 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 	return dst, nil
 }
 
+// appendPreviewFinalContractABIDeletions synthesizes block-final ContractABI
+// deletion rows for raw end-txNum previews (forPreview == true) strictly
+// read-only, without mutating obj.kvDirty or s.journal (R22-P2-03).
+func (s *StateDB) appendPreviewFinalContractABIDeletions(dst []*rawdb.StateDomainChange, startIdx int, txNum uint64) ([]*rawdb.StateDomainChange, bool, error) {
+	if len(s.dirtyContractMeta) == 0 {
+		return dst, false, nil
+	}
+	addrs := make([]tcommon.Address, 0, len(s.dirtyContractMeta))
+	for addr := range s.dirtyContractMeta {
+		obj := s.stateObjects[addr]
+		if obj == nil || obj.deleted || obj.selfDestructed || !obj.contractMetaDirty || obj.contractMeta != nil {
+			continue
+		}
+		if cur, dirty := obj.kvDirty[contractABICompositeKey]; dirty && cur.deleted {
+			continue
+		}
+		if hasFreshAccountKVGeneration(obj) {
+			if _, dirty := obj.kvDirty[contractABICompositeKey]; !dirty {
+				continue
+			}
+		}
+		addrs = append(addrs, addr)
+	}
+	if len(addrs) == 0 {
+		return dst, false, nil
+	}
+	if len(addrs) > 1 {
+		slices.SortFunc(addrs, func(a, b tcommon.Address) int {
+			return bytes.Compare(a[:], b[:])
+		})
+	}
+	synthesized := false
+	for _, addr := range addrs {
+		obj := s.stateObjects[addr]
+		var (
+			curVal    []byte
+			curExists bool
+		)
+		if cur, dirty := obj.kvDirty[contractABICompositeKey]; dirty {
+			curExists = !cur.deleted
+			curVal = cur.val
+		} else {
+			raw, ok, err := s.readAccountKVLatest(addr, obj.accountKVGeneration, kvdomains.ContractABI, contractABIKVKey)
+			if err != nil {
+				return nil, false, err
+			}
+			curExists = ok
+			curVal = raw
+		}
+		if !curExists {
+			continue
+		}
+		synthesized = true
+		existingIdx := -1
+		for i := startIdx; i < len(dst); i++ {
+			ch := dst[i]
+			if ch.FlatDomain == rawdb.StateFlatDomainKVLatest && ch.Owner == addr &&
+				ch.Generation == obj.accountKVGeneration &&
+				ch.Domain == kvdomains.ContractABI && bytes.Equal(ch.Key, contractABIKVKey) {
+				existingIdx = i
+				break
+			}
+		}
+		if existingIdx >= 0 {
+			ch := dst[existingIdx]
+			if !ch.PrevExists {
+				dst = append(dst[:existingIdx], dst[existingIdx+1:]...)
+				for j := existingIdx; j < len(dst); j++ {
+					if dst[j].Seq > 0 {
+						dst[j].Seq--
+					}
+				}
+				if s.changeSet.seq > 0 {
+					s.changeSet.seq--
+				}
+			} else {
+				ch.NextExists = false
+				ch.Next = nil
+			}
+			continue
+		}
+		s.changeSet.seq++
+		dst = append(dst, &rawdb.StateDomainChange{
+			BlockNum:   s.changeSet.blockNum,
+			TxNum:      txNum,
+			Seq:        s.changeSet.seq,
+			FlatDomain: rawdb.StateFlatDomainKVLatest,
+			Owner:      addr,
+			Generation: obj.accountKVGeneration,
+			Domain:     kvdomains.ContractABI,
+			Key:        bytes.Clone(contractABIKVKey),
+			PrevExists: true,
+			Prev:       bytes.Clone(curVal),
+			NextExists: false,
+		})
+	}
+	return dst, synthesized, nil
+}
+
 func (s *StateDB) finishDomainChangeFlush() {
 	if s == nil || !s.changeSet.enabled || s.changeSet.captureAtCommit {
 		return
 	}
 	if s.changeSet.hasPendingCollected {
+		// R22-P2-04: Never commit an earlier throwaway preview's provisional
+		// sequence, txNum, or pending flushed mutations into accepted state.
+		if s.changeSet.pendingIsEarlierPreview {
+			s.clearPendingDomainChangeFlushState()
+			return
+		}
 		// Caller followed collectDomainChangesSince with manual finishDomainChangeFlush:
 		// commit the preview's sequence and txNum range into accepted bookkeeping
 		// (including txNum == 0 via hasPendingCollectTxNum, R13-P2-05).

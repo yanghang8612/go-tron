@@ -646,6 +646,11 @@ type CommitOptions struct {
 	DeepAsync bool
 }
 
+type pendingScopeHistory struct {
+	blockNum uint64
+	writer   ethdb.KeyValueWriter
+}
+
 // CommitScope carries the domain transaction objects reused by a staged range
 // import. A scope is tied to one live StateDB instance; each block still emits
 // its own state root and history range, but generic account-KV writes flow
@@ -660,6 +665,7 @@ type CommitScope struct {
 	atomicClosed       bool
 	atomicParent       rawdb.StateCommitmentHead
 	atomicParentErr    error
+	pendingHistory     []pendingScopeHistory
 	state              *StateDB
 	generationResolver statedomains.GenerationResolver
 	history            *DomainHistoryState
@@ -778,6 +784,17 @@ func (scope *CommitScope) checkAtomicParent() error {
 	return nil
 }
 
+func (scope *CommitScope) markPendingHistoryStale() {
+	if scope == nil || scope.state == nil || len(scope.pendingHistory) == 0 {
+		return
+	}
+	for _, h := range scope.pendingHistory {
+		if h.writer != nil {
+			scope.state.recordStalePublishedWriter(h.blockNum, h.writer)
+		}
+	}
+}
+
 func (scope *CommitScope) FlushLatest() error {
 	if scope == nil || scope.latestWriter == nil {
 		return nil
@@ -786,6 +803,7 @@ func (scope *CommitScope) FlushLatest() error {
 		return errors.New("standalone commit scope is closed")
 	}
 	if err := scope.checkAtomicParent(); err != nil {
+		scope.markPendingHistoryStale()
 		return err
 	}
 	if scope.atomicPending {
@@ -793,23 +811,32 @@ func (scope *CommitScope) FlushLatest() error {
 	}
 	scope.flushRequested = true
 	if err := scope.latestWriter.flush(); err != nil {
+		scope.markPendingHistoryStale()
 		return err
 	}
 	if scope.atomicBuffer != nil && scope.atomicReady {
 		head, present, err := rawdb.ReadStateCommitmentHead(scope.atomicBuffer)
 		if err != nil {
+			scope.markPendingHistoryStale()
 			return err
 		}
 		if !present {
+			scope.markPendingHistoryStale()
 			return rawdb.ErrStateCommitmentHead
 		}
 		scope.atomicBuffer.CommitBlock()
 		writer, ok := scope.atomicBase.(ethdb.KeyValueStore)
 		if !ok {
+			scope.markPendingHistoryStale()
 			return errors.New("standalone scope requires atomic backend batch")
 		}
 		if err := scope.atomicBuffer.Flush(writer); err != nil {
+			scope.markPendingHistoryStale()
 			return err
+		}
+		if len(scope.pendingHistory) > 0 {
+			clear(scope.pendingHistory)
+			scope.pendingHistory = scope.pendingHistory[:0]
 		}
 		scope.atomicParent = head
 		scope.state.originRoot = ethcommon.Hash(head.Root)
@@ -883,6 +910,15 @@ func (scope *CommitScope) discardWithCachePolicy(preserveAtomicCaches bool) {
 	}
 	scope.detachLatestView(preserveAtomicCaches)
 	if scope.atomicBuffer != nil {
+		// R22-P1-04: Any un-flushed or un-joined bare-store scope that already
+		// wrote external history must mark those history writers stale when
+		// discarded (failed Fold, abandoned CapturedCommit.Release, Discard,
+		// Abort, or failed FlushLatest).
+		if len(scope.pendingHistory) > 0 {
+			scope.markPendingHistoryStale()
+			clear(scope.pendingHistory)
+			scope.pendingHistory = nil
+		}
 		scope.atomicClosed = true
 		scope.atomicPending = false
 		scope.atomicReady = false
@@ -3585,11 +3621,26 @@ func (s *StateDB) setDomainChangeSetWriterRangeInternal(writer ethdb.KeyValueWri
 		s.domainCaptureReconstructPending = false
 		s.domainCaptureReconstructStartMark = 0
 	}
-	// R21-P1-03: Whenever any written checkpoint is displaced by a different
-	// blockNum or blockHash without continuation, unconditionally record its
-	// writer stale under its OWN cp.blockNum so switching H -> H+1 -> H cannot
-	// forget stale higher-sequence rows on the height-H writer.
-	if writer != nil && s.domainPublishCheckpoint.valid &&
+	// R22-P2-05(A): Validate stale writer identity and sticky finalized
+	// no-journal replay protection BEFORE displacing s.domainPublishCheckpoint
+	// so a rejected implicit init (e.g. height H+1 after finalized no-journal
+	// work) never destroys the only recoverable checkpoint.
+	var implicitInitErr error
+	if !keepNoJournal && writer != nil {
+		if s.hasStalePublishedWriter(blockNum, writer) {
+			implicitInitErr = fmt.Errorf("state domain change capture: cannot reuse writer containing stale published history for block %d; supply a fresh writer", blockNum)
+		}
+		sameBlockForCheck := s.domainPublishCheckpoint.hasAcceptedState() &&
+			s.domainPublishCheckpoint.blockNum == blockNum && s.domainPublishCheckpoint.blockHash == blockHash
+		if s.domainCapturePublishedNoJournal && !sameBlockForCheck && implicitInitErr == nil {
+			implicitInitErr = fmt.Errorf("state domain change capture: cannot restart block %d implicitly across previously finalized no-journal mutations", blockNum)
+		}
+	}
+	// R21-P1-03: Whenever any written checkpoint is displaced by an accepted
+	// switch to a different blockNum or blockHash without continuation,
+	// unconditionally record its writer stale under its OWN cp.blockNum so
+	// switching H -> H+1 -> H cannot forget stale higher-sequence rows.
+	if writer != nil && implicitInitErr == nil && s.domainPublishCheckpoint.valid &&
 		(s.domainPublishCheckpoint.blockNum != blockNum || s.domainPublishCheckpoint.blockHash != blockHash) {
 		if s.domainPublishCheckpoint.hasWrittenRows && s.domainPublishCheckpoint.writer != nil {
 			s.recordStalePublishedWriter(s.domainPublishCheckpoint.blockNum, s.domainPublishCheckpoint.writer)
@@ -3608,20 +3659,13 @@ func (s *StateDB) setDomainChangeSetWriterRangeInternal(writer ethdb.KeyValueWri
 		}
 		return
 	}
-	// R19-P2-01 / R20-P2-04 / R21-P1-01 / R21-P2-03 / R21-P2-05: Validate stale
-	// writer identity, sticky finalized no-journal replay protection, and
-	// implicit same-block checkpoint continuations (including zero-row
+	// R19-P2-01 / R20-P2-04 / R21-P1-01 / R21-P2-03 / R21-P2-05 / R22-P1-03:
+	// Validate implicit same-block checkpoint continuations (including zero-row
 	// checkpoints with positive publishedMark, publishedNoJournal, or non-empty
-	// publishedBaseline).
-	var implicitInitErr error
-	if !keepNoJournal && s.hasStalePublishedWriter(blockNum, writer) {
-		implicitInitErr = fmt.Errorf("state domain change capture: cannot reuse writer containing stale published history for block %d; supply a fresh writer", blockNum)
-	}
-	implicitSameBlockCP := !keepNoJournal && s.domainPublishCheckpoint.hasAcceptedState() &&
+	// publishedBaseline) and guard unconsumed no-journal inputs coexisting with
+	// surviving journal entries.
+	implicitSameBlockCP := !keepNoJournal && implicitInitErr == nil && s.domainPublishCheckpoint.hasAcceptedState() &&
 		s.domainPublishCheckpoint.blockNum == blockNum && s.domainPublishCheckpoint.blockHash == blockHash
-	if !keepNoJournal && s.domainCapturePublishedNoJournal && !implicitSameBlockCP && implicitInitErr == nil {
-		implicitInitErr = fmt.Errorf("state domain change capture: cannot restart block %d implicitly across previously finalized no-journal mutations", blockNum)
-	}
 	if implicitSameBlockCP {
 		cp := s.domainPublishCheckpoint
 		if cp.hasWrittenRows {
@@ -3648,6 +3692,13 @@ func (s *StateDB) setDomainChangeSetWriterRangeInternal(writer ethdb.KeyValueWri
 			s.domainCaptureReconstructPending = true
 			s.domainCaptureReconstructStartMark = cp.publishedMark
 		}
+	} else if !keepNoJournal && implicitInitErr == nil && hasSurvivingNoJournal && s.journal.length() > 0 {
+		// R22-P1-03: Unconsumed no-journal inputs coexist with surviving
+		// journal entries and no matching checkpoint covers them; require
+		// reconstruction from mark 0 so neither flush nor commit skips the
+		// journaled prefix.
+		s.domainCaptureReconstructPending = true
+		s.domainCaptureReconstructStartMark = 0
 	}
 	s.changeSet = domainChangeSetCapture{
 		writer:                   writer,
@@ -7532,6 +7583,12 @@ func (s *StateDB) stageFinalContractABIHistory() error {
 		if obj == nil || obj.deleted || obj.selfDestructed || !obj.contractMetaDirty || obj.contractMeta != nil {
 			continue
 		}
+		// R22-P2-03: Idempotently skip addresses whose ABI deletion tombstone is
+		// already staged in kvDirty so transient FlushFinal retries never append
+		// duplicate kvChange entries.
+		if cur, dirty := obj.kvDirty[contractABICompositeKey]; dirty && cur.deleted {
+			continue
+		}
 		if hasFreshAccountKVGeneration(obj) {
 			if _, dirty := obj.kvDirty[contractABICompositeKey]; !dirty {
 				recordFreshAccountKVPreimageReadAvoided()
@@ -9452,6 +9509,9 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 			if s.deferFold {
 				return tcommon.Hash{}, CommitStats{}, errors.New("standalone deferred fold requires an explicit commit scope")
 			}
+			outerHistoryEnabled := s.changeSet.enabled
+			outerHistoryBlockNum := s.changeSet.blockNum
+			outerHistoryWriter := s.changeSet.writer
 			owned := s.NewCommitScope()
 			root, stats, err := s.commitWithStatsOptions(opts, owned)
 			if err != nil {
@@ -9459,6 +9519,14 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 				return root, stats, err
 			}
 			if err = owned.Close(); err != nil {
+				// R22-P1-04(A): Inner commit already wrote external history and
+				// reset s.changeSet before owned.Close() failed; discard the
+				// failed standalone scope and mark the external history writer
+				// stale so later retries cannot reuse it.
+				owned.Discard()
+				if outerHistoryEnabled && outerHistoryWriter != nil {
+					s.recordStalePublishedWriter(outerHistoryBlockNum, outerHistoryWriter)
+				}
 				return tcommon.Hash{}, stats, err
 			}
 			return root, stats, nil
@@ -9509,22 +9577,39 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 		return tcommon.Hash{}, stats, errors.New("state commit scope belongs to a different StateDB")
 	}
 
+	var (
+		deferHistoryBlockNum uint64
+		deferHistoryWriter   ethdb.KeyValueWriter
+		deferHistoryWritten  bool
+	)
 	if s.changeSet.enabled {
 		commitBlockNum := s.changeSet.blockNum
 		commitWriter := s.changeSet.writer
+		// R22-P2-01: Validate tx range BEFORE touching commitWriter so an
+		// invalid pre-write range [end < begin] never marks a clean writer stale.
+		if s.changeSet.endTxNum < s.changeSet.beginTxNum {
+			return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: invalid tx range for block %d: [%d,%d]", commitBlockNum, s.changeSet.beginTxNum, s.changeSet.endTxNum)
+		}
 		if err := defaultStateDomainChangeRunner(commitWriter).PublishStateTxRange(commitBlockNum, s.changeSet.blockHash, s.changeSet.beginTxNum, s.changeSet.endTxNum); err != nil {
 			if commitWriter != nil {
 				s.recordStalePublishedWriter(commitBlockNum, commitWriter)
 			}
 			return tcommon.Hash{}, stats, err
 		}
+		// R22-P1-04(B): Keep commit-local attempted-write ownership independent
+		// of mutable s.changeSet so a failing FlushLatestDomain callback that
+		// resets s.changeSet cannot suppress stale-writer marking on retErr != nil.
+		commitAttemptedWrite := true
 		s.changeSet.attemptedCommitWrite = true
+		deferHistoryBlockNum = commitBlockNum
+		deferHistoryWriter = commitWriter
+		deferHistoryWritten = true
 		defer func() {
-			// R21-P1-05: If Commit fails after writing TxRange or any
-			// compatibility history row to commitWriter, record commitWriter
+			// R21-P1-05 / R22-P1-04(B): If Commit fails after writing TxRange or
+			// any compatibility history row to commitWriter, record commitWriter
 			// stale before clearing s.changeSet so later reconstruction cannot
 			// mix new packed history with stale positive-seq rows.
-			if retErr != nil && s.changeSet.attemptedCommitWrite && commitWriter != nil {
+			if retErr != nil && (commitAttemptedWrite || s.changeSet.attemptedCommitWrite) && commitWriter != nil {
 				s.recordStalePublishedWriter(commitBlockNum, commitWriter)
 			}
 			s.captureEpoch++
@@ -9769,6 +9854,12 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 			scope.atomicPending = true
 			s.capturedFold.privateScope = scope
 			s.capturedFold.privateLayer, _ = scope.atomicBuffer.NewestInflight()
+			if deferHistoryWritten && deferHistoryWriter != nil {
+				scope.pendingHistory = append(scope.pendingHistory, pendingScopeHistory{
+					blockNum: deferHistoryBlockNum,
+					writer:   deferHistoryWriter,
+				})
+			}
 		}
 		s.deferFold = false
 		s.resetJournal()
@@ -9835,6 +9926,12 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 		}
 	}
 	if scope != nil && scope.atomicBuffer != nil {
+		if deferHistoryWritten && deferHistoryWriter != nil {
+			scope.pendingHistory = append(scope.pendingHistory, pendingScopeHistory{
+				blockNum: deferHistoryBlockNum,
+				writer:   deferHistoryWriter,
+			})
+		}
 		scope.atomicReady = true
 		if opts.FlushLatestDomain == nil || scope.flushRequested {
 			if err = scope.FlushLatest(); err != nil {

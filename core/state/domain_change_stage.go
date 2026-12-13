@@ -20,6 +20,7 @@ type DomainChangeStage struct {
 	pending                 []*rawdb.StateDomainChange
 	pendingDeltas           []*domainPublishedDelta
 	captureEpoch            uint64
+	stageRev                uint64
 	finalized               bool
 	failedPublishRetryReady bool
 	failedPublishStageRev   uint64
@@ -43,16 +44,31 @@ func (s *StateDB) BeginDomainChangeStageWithConfig(writer ethdb.KeyValueWriter, 
 	if txRange.EndTxNum < txRange.BeginTxNum {
 		return nil, fmt.Errorf("state domain change stage: invalid tx range for block %d: [%d,%d]", txRange.BlockNum, txRange.BeginTxNum, txRange.EndTxNum)
 	}
-	hasSurvivingWork := s.journal.length() > 0 || len(s.domainChangeNoJournalAccounts) > 0 || len(s.domainChangeNoJournalKVs) > 0 ||
+	hasSurvivingNoJournal := len(s.domainChangeNoJournalAccounts) > 0 || len(s.domainChangeNoJournalKVs) > 0 ||
 		len(s.domainStageRetainedNoJournalAccounts) > 0 || len(s.domainStageRetainedNoJournalKVs) > 0
-	if (s.domainCaptureRevertedPastAccepted || s.changeSet.revertedPastAccepted) && hasSurvivingWork {
-		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage after snapshot revert below accepted mark %d with surviving work; use BeginDomainChangeStageFromMark", s.domainCaptureRevertedAcceptedMark)
+	hasSurvivingWork := s.journal.length() > 0 || hasSurvivingNoJournal
+	// R22-P2-05(B): Reject implicit stage creation whenever rollback
+	// invalidation remains active (including empty-journal rollbacks that keep
+	// the rollback latch due to stale writers or finalized no-journal state).
+	if (s.domainCaptureRevertedPastAccepted || s.changeSet.revertedPastAccepted) &&
+		(hasSurvivingWork || s.hasAnyStalePublishedWriters() || s.domainCapturePublishedNoJournal) {
+		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage after snapshot revert below accepted mark %d; use BeginDomainChangeStageFromMark", s.domainCaptureRevertedAcceptedMark)
 	}
 	if s.domainCaptureReconstructPending || s.changeSet.reconstructPrefixPending {
 		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage while reconstructed journal prefix starting at mark %d remains un-flushed; flush existing capture or use BeginDomainChangeStageFromMark", s.domainCaptureReconstructStartMark)
 	}
 	if s.domainCaptureHasUnpublishedStage && hasSurvivingWork {
 		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage while unpublished buffered changes starting at mark %d remain un-flushed; publish existing stage or use BeginDomainChangeStageFromMark", s.domainCaptureUnpublishedStageStartMark)
+	}
+	// R22-P1-03: Reject implicit stage creation when preserved unconsumed
+	// no-journal inputs coexist with surviving journal entries not covered by a
+	// matching checkpoint, preventing the journaled prefix from being skipped.
+	if hasSurvivingNoJournal && s.journal.length() > 0 &&
+		!(s.domainPublishCheckpoint.hasAcceptedState() &&
+			s.domainPublishCheckpoint.blockNum == txRange.BlockNum &&
+			s.domainPublishCheckpoint.blockHash == tcommon.Hash(txRange.BlockHash) &&
+			s.domainPublishCheckpoint.publishedMark == s.journal.length()) {
+		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage while unconsumed no-journal inputs coexist with surviving journal prefix (len=%d); use BeginDomainChangeStageFromMark", s.journal.length())
 	}
 	// R19-P1-04 / R20-P1-02 / R20-P2-01: Reject reusing ANY writer recorded
 	// stale for this block height (keyed by blockNum only).
@@ -124,11 +140,15 @@ func (s *DomainChangeStage) checkActive() error {
 	if s.finalized {
 		return fmt.Errorf("state domain change stage: handle already finalized by CollectFinal")
 	}
-	// R21-P2-01: Enforce unique active pointer ownership on StateDB so a
-	// value-copied handle (retry := *stage) can never steal retry authorization
-	// or finalize over another handle's buffered changes.
+	// R21-P2-01 / R22-P2-02: Enforce unique active pointer ownership AND
+	// matching stage revision against StateDB so neither a value copy
+	// (retry := *stage) nor an in-place overwrite (*stage = saved) can steal
+	// retry authorization or finalize over buffered changes.
 	if s.state.domainCaptureActiveStage != s {
 		return fmt.Errorf("state domain change stage: handle is not the active stage owner (copied or superseded handle)")
+	}
+	if s.stageRev != s.state.domainCaptureActiveStageRev {
+		return fmt.Errorf("state domain change stage: handle revision %d does not match active stage revision %d", s.stageRev, s.state.domainCaptureActiveStageRev)
 	}
 	if s.state.captureEpoch != s.captureEpoch {
 		return fmt.Errorf("state domain change stage: invalidated by capture reset or commit (stage epoch %d != state epoch %d)", s.captureEpoch, s.state.captureEpoch)
@@ -421,6 +441,7 @@ func (s *DomainChangeStage) collectPending(mark int, txNum uint64) error {
 	hasMeaningfulDelta := delta != nil && !isEmptyPublishedDeltas([]*domainPublishedDelta{delta})
 	if len(s.pending) > origLen || hadNoJournal || hasMeaningfulDelta {
 		s.state.domainCaptureActiveStageRev++
+		s.stageRev = s.state.domainCaptureActiveStageRev
 		if !s.state.domainCaptureHasUnpublishedStage || mark < s.state.domainCaptureUnpublishedStageStartMark {
 			s.state.domainCaptureHasUnpublishedStage = true
 			s.state.domainCaptureUnpublishedStageStartMark = mark
