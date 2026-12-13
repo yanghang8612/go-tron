@@ -1631,8 +1631,9 @@ func formatGRPCConstantCallErrorMessage(code apipb.ReturnResponseCode, err error
 
 // formatGRPCTriggerErrorMessage mirrors java-tron RpcApiService.java:1528-1536:
 // escaped VM runtime exceptions on TriggerContract / TriggerConstantContract
-// format as "class <JavaClass> : <message>" (unlike failed EstimateEnergy
-// probes in Wallet.java:3216-3222, 3384-3389 which preserve bare messages).
+// format as "class <JavaClass> : <message>" (unlike ordinary failed
+// EstimateEnergy probes in Wallet.java:3216-3222, 3384-3389 which preserve bare
+// runtime messages).
 func formatGRPCTriggerErrorMessage(code apipb.ReturnResponseCode, err error) []byte {
 	if err == nil {
 		return nil
@@ -1641,6 +1642,36 @@ func formatGRPCTriggerErrorMessage(code apipb.ReturnResponseCode, err error) []b
 		return []byte(tronapi.FormatTriggerVMErrorMessage(err))
 	}
 	return formatGRPCConstantCallErrorMessage(code, err)
+}
+
+// formatGRPCEstimateEnergyErrorMessage mirrors java-tron Wallet.java:3208-3222,
+// 3367-3389 and RpcApiService.java:1489-1492: ordinary failed probes keep bare
+// runtime messages, while escaped OutOfTimeException includes its Java class.
+func formatGRPCEstimateEnergyErrorMessage(code apipb.ReturnResponseCode, err error) []byte {
+	if err == nil {
+		return nil
+	}
+	if code == apipb.Return_CONTRACT_EXE_ERROR && errors.Is(err, vm.ErrAlreadyTimeOut) {
+		return []byte(tronapi.FormatTriggerVMErrorMessage(err))
+	}
+	return formatGRPCConstantCallErrorMessage(code, err)
+}
+
+func isValidRawTronAddress(raw []byte) bool {
+	return len(raw) == common.AddressLength && raw[0] == 0x41
+}
+
+func triggerCallOptionsWithRawAddresses(in *contractpb.TriggerSmartContract, feeLimit int64) tronapi.ContractCallOptions {
+	opts := triggerCallOptionsFromPB(in, feeLimit)
+	if in != nil {
+		if len(in.OwnerAddress) > 0 && !isValidRawTronAddress(in.OwnerAddress) {
+			opts.InvalidOwnerAddress = true
+		}
+		if len(in.ContractAddress) > 0 {
+			opts.NonEmptyContractAddress = true
+		}
+	}
+	return opts
 }
 
 func isGRPCInfraErrorMessage(msg string) bool {
@@ -1939,9 +1970,18 @@ func (s *Server) TriggerContract(ctx context.Context, in *contractpb.TriggerSmar
 			},
 		}, nil
 	}
+	if len(in.ContractAddress) > 0 && !isValidRawTronAddress(in.ContractAddress) {
+		return &apipb.TransactionExtention{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
+				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("No contract or not a valid smart contract")),
+			},
+		}, nil
+	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
-	tx, result, err := s.backend.BuildTriggerContractTransactionWithOptionsContext(ctx, owner, contract, in.Data, 0, triggerCallOptionsFromPB(in, 0))
+	tx, result, err := s.backend.BuildTriggerContractTransactionWithOptionsContext(ctx, owner, contract, in.Data, 0, triggerCallOptionsWithRawAddresses(in, 0))
 	isRevert := isTriggerRevert(result, err)
 	if err != nil && !isRevert {
 		// Match java-tron Wallet.java:3367-3382 & RpcApiService.java:1528-1546:
@@ -1997,6 +2037,15 @@ func (s *Server) TriggerConstantContract(ctx context.Context, in *contractpb.Tri
 			},
 		}, nil
 	}
+	if len(in.ContractAddress) > 0 && !isValidRawTronAddress(in.ContractAddress) {
+		return &apipb.TransactionExtention{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
+				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("Smart contract is not exist.")),
+			},
+		}, nil
+	}
 	var (
 		headBlock      *types.Block
 		origDeployTxID []byte
@@ -2007,7 +2056,7 @@ func (s *Server) TriggerConstantContract(ctx context.Context, in *contractpb.Tri
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
-	result, err := s.backend.TriggerConstantContractWithOptionsContext(ctx, owner, contract, in.Data, triggerCallOptionsFromPB(in, 0))
+	result, err := s.backend.TriggerConstantContractWithOptionsContext(ctx, owner, contract, in.Data, triggerCallOptionsWithRawAddresses(in, 0))
 	if headBlock == nil && (result == nil || result.Transaction == nil) {
 		headBlock = s.backend.CurrentBlock()
 	}
@@ -2025,13 +2074,23 @@ func (s *Server) EstimateEnergy(ctx context.Context, in *contractpb.TriggerSmart
 			},
 		}, nil
 	}
+	if len(in.ContractAddress) > 0 && !isValidRawTronAddress(in.ContractAddress) {
+		return &apipb.EstimateEnergyMessage{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
+				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("Smart contract is not exist.")),
+			},
+			EnergyRequired: 0,
+		}, nil
+	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
-	energy, err := s.backend.EstimateEnergyWithOptionsContext(ctx, owner, contract, in.Data, triggerCallOptionsFromPB(in, 0))
+	energy, err := s.backend.EstimateEnergyWithOptionsContext(ctx, owner, contract, in.Data, triggerCallOptionsWithRawAddresses(in, 0))
 	if err != nil {
 		code := constantCallErrorCode(err)
 		return &apipb.EstimateEnergyMessage{
-			Result:         &apipb.Return{Result: false, Code: code, Message: formatGRPCConstantCallErrorMessage(code, err)},
+			Result:         &apipb.Return{Result: false, Code: code, Message: formatGRPCEstimateEnergyErrorMessage(code, err)},
 			EnergyRequired: 0,
 		}, nil
 	}

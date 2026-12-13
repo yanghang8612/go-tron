@@ -675,9 +675,12 @@ func TestTriggerConstantContractCarriesEnergyPenalty(t *testing.T) {
 		EnergyUsed:    123,
 		EnergyPenalty: 17,
 	}})
+	var ownerAddr, contractAddr common.Address
+	ownerAddr[0], ownerAddr[20] = 0x41, 0x01
+	contractAddr[0], contractAddr[20] = 0x41, 0x02
 	resp, err := client.TriggerConstantContract(context.Background(), &contractpb.TriggerSmartContract{
-		OwnerAddress:    []byte{0x41, 0x01},
-		ContractAddress: []byte{0x41, 0x02},
+		OwnerAddress:    ownerAddr.Bytes(),
+		ContractAddress: contractAddr.Bytes(),
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -153,8 +153,16 @@ func (api *API) getPbftTransactionCountByBlockNum(w http.ResponseWriter, r *http
 	api.handleGetTransactionCountByBlockNum(w, r, api.pbftBoundNum)
 }
 
-// solidBoundNum returns the solid block number as the upper bound.
+type strictSolidifiedBlockBackend interface {
+	SolidifiedBlockNumStrict() (uint64, error)
+}
+
+// solidBoundNum returns the solid block number as the upper bound, failing
+// closed when the backend reports a sticky commit or DP-read error.
 func (api *API) solidBoundNum() (uint64, error) {
+	if api.strictSolidified != nil {
+		return api.strictSolidified.SolidifiedBlockNumStrict()
+	}
 	return api.backend.SolidifiedBlockNum(), nil
 }
 
@@ -162,6 +170,11 @@ func (api *API) solidBoundNum() (uint64, error) {
 // block if PBFT has not been activated yet (ReadLatestPbftBlockNumStrict
 // returns -1/false/nil).
 func (api *API) pbftBoundNum() (uint64, error) {
+	if api.strictSolidified != nil {
+		if _, err := api.strictSolidified.SolidifiedBlockNumStrict(); err != nil {
+			return 0, err
+		}
+	}
 	n, err := api.backend.LatestPbftBlockNum()
 	if err != nil {
 		return 0, err

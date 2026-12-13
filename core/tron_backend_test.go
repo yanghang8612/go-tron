@@ -3937,6 +3937,11 @@ func TestTronBackend_ArchiveCachesReuseAndReorgReset(t *testing.T) {
 	// existing SmartContract per Java Wallet.java:3327-3331, not a bare EOA/precompile address).
 	contractAddr := testCoreAddr(0xaa)
 	commitHeadStateForBackendTest(t, bc, func(sdb *state.StateDB) {
+		dp := state.LoadDynamicProperties(bc.buffer, sdb)
+		dp.SetAllowCreationOfContracts(true)
+		if err := dp.FlushRooted(sdb); err != nil {
+			t.Fatalf("FlushRooted: %v", err)
+		}
 		sdb.CreateAccount(contractAddr, corepb.AccountType_Contract)
 		sdb.SetContract(contractAddr, &contractpb.SmartContract{
 			OriginAddress:   witness[:],

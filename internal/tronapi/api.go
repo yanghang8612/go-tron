@@ -26,7 +26,8 @@ import (
 )
 
 type API struct {
-	backend Backend
+	backend          Backend
+	strictSolidified strictSolidifiedBlockBackend
 }
 
 func resolveBound(w http.ResponseWriter, boundFn blockBoundFunc) (uint64, bool) {
@@ -42,7 +43,8 @@ func resolveBound(w http.ResponseWriter, boundFn blockBoundFunc) (uint64, bool) 
 }
 
 func NewAPI(backend Backend) *API {
-	return &API{backend: backend}
+	strictSolid, _ := backend.(strictSolidifiedBlockBackend)
+	return &API{backend: backend, strictSolidified: strictSolid}
 }
 
 func (api *API) RegisterRoutes(root *http.ServeMux) {
@@ -632,14 +634,16 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		return
 	}
 	// Match java-tron TriggerConstantContractServlet.java:41-72: JSON fee_limit
-	// is ignored on /wallet/triggerconstantcontract (FeeLimit stays 0), and
-	// Permission_id is matched by exact case-sensitive key ("Permission_id").
+	// is ignored on /wallet/triggerconstantcontract (FeeLimit stays 0),
+	// Permission_id is matched by exact case-sensitive key ("Permission_id"),
+	// and extra_data is applied to raw_data.data AFTER simulation (Util.java:571-594).
 	var body struct {
 		OwnerAddress     string `json:"owner_address"`
 		ContractAddress  string `json:"contract_address"`
 		FunctionSelector string `json:"function_selector"`
 		Parameter        string `json:"parameter"`
 		Data             string `json:"data"`
+		ExtraData        string `json:"extra_data"`
 		CallValue        int64  `json:"call_value"`
 		CallTokenValue   int64  `json:"call_token_value"`
 		TokenID          int64  `json:"token_id"`
@@ -648,6 +652,20 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 	permID, ok := decodeJSONWithExactPermissionID(w, r, &body)
 	if !ok {
 		return
+	}
+
+	var extraDataBytes []byte
+	if len(body.ExtraData) > 0 {
+		if body.Visible {
+			extraDataBytes = []byte(body.ExtraData)
+		} else {
+			var edErr error
+			extraDataBytes, edErr = parseBytes(body.ExtraData, false)
+			if edErr != nil {
+				httpFieldErr(w, "extra_data", edErr)
+				return
+			}
+		}
 	}
 
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -745,8 +763,16 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		}
 		resp["constant_result"] = []string{hex.EncodeToString(result.Result)}
 		if result.Transaction != nil {
-			txResult := responseTronJSON(w).withVisible(body.Visible).marshalMessage(result.Transaction.ProtoReflect())
-			addTxComputedFields(txResult, result.Transaction.ProtoReflect())
+			txOut := result.Transaction
+			if len(extraDataBytes) > 0 {
+				txOut = proto.Clone(txOut).(*corepb.Transaction)
+				if txOut.RawData == nil {
+					txOut.RawData = &corepb.TransactionRaw{}
+				}
+				txOut.RawData.Data = extraDataBytes
+			}
+			txResult := responseTronJSON(w).withVisible(body.Visible).marshalMessage(txOut.ProtoReflect())
+			addTxComputedFields(txResult, txOut.ProtoReflect())
 			if body.Visible {
 				txResult["visible"] = true
 			}
@@ -1091,7 +1117,7 @@ func (api *API) handleEstimateEnergy(w http.ResponseWriter, r *http.Request, bou
 	} else {
 		resultMap := resp["result"].(map[string]interface{})
 		resultMap["code"] = httpEstimateEnergyErrorCode(err)
-		resultMap["message"] = formatHTTPResultMessage(err.Error(), body.Visible)
+		resultMap["message"] = formatHTTPResultMessage(FormatEstimateEnergyErrorMessage(err), body.Visible)
 	}
 
 	jsonData, _ := json.Marshal(resp)
@@ -1106,39 +1132,82 @@ func formatHTTPResultMessage(msg string, visible bool) string {
 	return hex.EncodeToString([]byte(msg))
 }
 
-// jsonInt64 mirrors java-tron Util.getJsonLongValue (Util.java:527-535, 621-633):
-// accepts JSON numbers or decimal/exponent strings up to 64 characters whose
-// exact BigDecimal value fits in int64 (e.g. 420, "420", "420.0", "4.2e2"), or
-// explicit null (-> 0); rejects fractional values, booleans, whitespace,
-// length > 64, and int64 overflow.
+// jsonInt64 mirrors java-tron TriggerSmartContractServlet.java:62-77:
+//   - Bare JSON numbers pass through JsonFormat.handleMissingField -> consumeInt64(),
+//     so bare decimals/exponents (420.0, 4.2e2) are rejected and only exact int64
+//     integer tokens are accepted.
+//   - Quoted JSON strings pass through Util.getJsonLongValue -> FastJSON
+//     TypeUtils.castToBigDecimal + BigDecimal.longValueExact() with a 64 UTF-16
+//     code-unit limit (accepting "", "null", commas "4,200", BMP Unicode digits
+//     "４２０", exact decimals/exponents "420.0"/"4.2e2", and validating int32
+//     exponent/scale bounds even on zero mantissas like "0e2147483648").
+//   - Explicit JSON null yields 0.
 type jsonInt64 int64
 
 const maxJavaJSONIntValueLen = 64
 
-func parseJavaBigDecimalLongExact(s string) (int64, error) {
-	if len(s) == 0 || len(s) > maxJavaJSONIntValueLen {
+func utf16CodeUnitLen(s string) int {
+	n := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
+func parseJavaFeeLimitString(s string) (int64, error) {
+	if utf16CodeUnitLen(s) > maxJavaJSONIntValueLen {
 		return 0, errors.New("invalid integer field")
 	}
-	// Strict Java BigDecimal(String) lexical grammar:
+	if s == "" || s == "null" {
+		return 0, nil
+	}
+	if strings.ContainsRune(s, ',') {
+		s = strings.ReplaceAll(s, ",", "")
+		if s == "" {
+			return 0, errors.New("invalid integer field")
+		}
+	}
+	var norm strings.Builder
+	norm.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r >= '0' && r <= '9':
+			norm.WriteByte(byte(r))
+		case r == '+' || r == '-' || r == '.' || r == 'e' || r == 'E':
+			norm.WriteByte(byte(r))
+		default:
+			d, ok := javaDecimalDigit(r)
+			if !ok {
+				return 0, errors.New("invalid integer field")
+			}
+			norm.WriteByte(byte('0' + d))
+		}
+	}
+	ascii := norm.String()
+	// Strict Java BigDecimal(String) decimal grammar:
 	// [+-]? (digits ('.' digits?)? | '.' digits) ([eE] [+-]? digits)?
 	i := 0
-	if s[i] == '+' || s[i] == '-' {
+	if ascii[i] == '+' || ascii[i] == '-' {
 		i++
 	}
 	intDigits := 0
 	fracDigits := 0
 	nonZero := false
-	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-		if s[i] != '0' {
+	for i < len(ascii) && ascii[i] >= '0' && ascii[i] <= '9' {
+		if ascii[i] != '0' {
 			nonZero = true
 		}
 		intDigits++
 		i++
 	}
-	if i < len(s) && s[i] == '.' {
+	if i < len(ascii) && ascii[i] == '.' {
 		i++
-		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-			if s[i] != '0' {
+		for i < len(ascii) && ascii[i] >= '0' && ascii[i] <= '9' {
+			if ascii[i] != '0' {
 				nonZero = true
 			}
 			fracDigits++
@@ -1148,22 +1217,24 @@ func parseJavaBigDecimalLongExact(s string) (int64, error) {
 	if intDigits == 0 && fracDigits == 0 {
 		return 0, errors.New("invalid integer field")
 	}
-	expVal := 0
-	expOverflow := false
-	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+	var expVal int64
+	if i < len(ascii) && (ascii[i] == 'e' || ascii[i] == 'E') {
 		i++
 		expNeg := false
-		if i < len(s) && (s[i] == '+' || s[i] == '-') {
-			expNeg = s[i] == '-'
+		if i < len(ascii) && (ascii[i] == '+' || ascii[i] == '-') {
+			expNeg = ascii[i] == '-'
 			i++
 		}
 		expDigits := 0
-		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		expLimit := int64(math.MaxInt32)
+		if expNeg {
+			expLimit = -int64(math.MinInt32)
+		}
+		for i < len(ascii) && ascii[i] >= '0' && ascii[i] <= '9' {
 			expDigits++
-			if expVal < 1000 {
-				expVal = expVal*10 + int(s[i]-'0')
-			} else {
-				expOverflow = true
+			expVal = expVal*10 + int64(ascii[i]-'0')
+			if expVal > expLimit {
+				return 0, errors.New("invalid integer field")
 			}
 			i++
 		}
@@ -1174,18 +1245,24 @@ func parseJavaBigDecimalLongExact(s string) (int64, error) {
 			expVal = -expVal
 		}
 	}
-	if i != len(s) {
+	if i != len(ascii) {
+		return 0, errors.New("invalid integer field")
+	}
+	// Mirror Java BigDecimal.checkScale(fracDigits - expVal) even when !nonZero
+	// so e.g. "0e2147483648" and "0e-2147483648" are rejected.
+	scale := int64(fracDigits) - expVal
+	if scale < math.MinInt32 || scale > math.MaxInt32 {
 		return 0, errors.New("invalid integer field")
 	}
 	if !nonZero {
 		return 0, nil
 	}
-	// With len(s) <= 64, any non-zero decimal with |exp| > 100 either overflows
-	// int64 or has magnitude < 1 (cannot be an exact int64).
-	if expOverflow || expVal < -100 || expVal > 100 {
+	// With UTF-16 length <= 64, any non-zero decimal with |exp| > 100 either
+	// overflows int64 or has magnitude < 1 (cannot be an exact int64).
+	if expVal < -100 || expVal > 100 {
 		return 0, errors.New("invalid integer field")
 	}
-	rat, ok := new(big.Rat).SetString(s)
+	rat, ok := new(big.Rat).SetString(ascii)
 	if !ok || !rat.IsInt() {
 		return 0, errors.New("invalid integer field")
 	}
@@ -1207,16 +1284,21 @@ func (v *jsonInt64) UnmarshalJSON(b []byte) error {
 		if err := json.Unmarshal(trimmed, &s); err != nil {
 			return errors.New("invalid integer field")
 		}
-		n, err := parseJavaBigDecimalLongExact(s)
+		n, err := parseJavaFeeLimitString(s)
 		if err != nil {
 			return err
 		}
 		*v = jsonInt64(n)
 		return nil
 	}
-	n, err := parseJavaBigDecimalLongExact(string(trimmed))
+	// Bare JSON numbers reach JsonFormat.handleMissingField -> consumeInt64(),
+	// rejecting bare decimals (420.0) and exponents (4.2e2).
+	if len(trimmed) > maxJavaJSONIntValueLen {
+		return errors.New("invalid integer field")
+	}
+	n, err := strconv.ParseInt(string(trimmed), 10, 64)
 	if err != nil {
-		return err
+		return errors.New("invalid integer field")
 	}
 	*v = jsonInt64(n)
 	return nil
@@ -1284,55 +1366,265 @@ func parseJavaInt32(s string) (int32, error) {
 	return int32(-acc), nil
 }
 
-// extractExactPermissionID mirrors java-tron JsonFormat.handleMissingField
-// (JsonFormat.java:685-699) and Util.setTransactionPermissionId
-// (Util.java:108, 537-569): inspects top-level occurrences of the exact
-// case-sensitive key "Permission_id" in wire order (rejecting non-int64 bare
-// numeric tokens even on earlier duplicates), then parses the final value as a
-// JSON int32 number or quoted Java Integer.parseInt string (rejecting null,
-// floats, booleans, whitespace, supplementary digits, and int32 overflow).
+type javaJSONFirstPassScanner struct {
+	src []byte
+	pos int
+}
+
+func (s *javaJSONFirstPassScanner) skipWS() {
+	for s.pos < len(s.src) {
+		switch s.src[s.pos] {
+		case ' ', '\t', '\r', '\n':
+			s.pos++
+		default:
+			return
+		}
+	}
+}
+
+func isHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func (s *javaJSONFirstPassScanner) parseString(allowEscapes bool) ([]byte, error) {
+	if s.pos >= len(s.src) || s.src[s.pos] != '"' {
+		return nil, errors.New("invalid request")
+	}
+	start := s.pos
+	s.pos++
+	for s.pos < len(s.src) {
+		c := s.src[s.pos]
+		if c == '"' {
+			s.pos++
+			return s.src[start:s.pos], nil
+		}
+		if c < 0x20 {
+			return nil, errors.New("invalid request")
+		}
+		if c == '\\' {
+			if !allowEscapes {
+				// Java JsonFormat.consumeIdentifier reads raw unescaped field
+				// names and rejects \uXXXX escapes such as "Permiss\u0069on_id".
+				return nil, errors.New("invalid request")
+			}
+			s.pos++
+			if s.pos >= len(s.src) {
+				return nil, errors.New("invalid request")
+			}
+			esc := s.src[s.pos]
+			switch esc {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				s.pos++
+			case 'u':
+				if s.pos+4 >= len(s.src) {
+					return nil, errors.New("invalid request")
+				}
+				for j := 1; j <= 4; j++ {
+					if !isHexByte(s.src[s.pos+j]) {
+						return nil, errors.New("invalid request")
+					}
+				}
+				s.pos += 5
+			default:
+				return nil, errors.New("invalid request")
+			}
+			continue
+		}
+		s.pos++
+	}
+	return nil, errors.New("invalid request")
+}
+
+func (s *javaJSONFirstPassScanner) parseBareInt64() ([]byte, error) {
+	start := s.pos
+	if s.pos < len(s.src) && s.src[s.pos] == '-' {
+		s.pos++
+	}
+	if s.pos >= len(s.src) {
+		return nil, errors.New("invalid request")
+	}
+	if s.src[s.pos] == '0' {
+		s.pos++
+	} else if s.src[s.pos] >= '1' && s.src[s.pos] <= '9' {
+		for s.pos < len(s.src) && s.src[s.pos] >= '0' && s.src[s.pos] <= '9' {
+			s.pos++
+		}
+	} else {
+		return nil, errors.New("invalid request")
+	}
+	if s.pos < len(s.src) && s.src[s.pos] == '.' {
+		// Decimal token -> consume and reject per JsonFormat.consumeInt64().
+		s.pos++
+		for s.pos < len(s.src) && s.src[s.pos] >= '0' && s.src[s.pos] <= '9' {
+			s.pos++
+		}
+		return nil, errors.New("invalid request")
+	}
+	if s.pos < len(s.src) && (s.src[s.pos] == 'e' || s.src[s.pos] == 'E') {
+		// Exponent token -> reject per JsonFormat.consumeInt64().
+		return nil, errors.New("invalid request")
+	}
+	tok := s.src[start:s.pos]
+	if _, err := strconv.ParseInt(string(tok), 10, 64); err != nil {
+		return nil, errors.New("invalid request")
+	}
+	return tok, nil
+}
+
+func (s *javaJSONFirstPassScanner) parseValue(depth int) ([]byte, error) {
+	if depth > 64 {
+		return nil, errors.New("invalid request")
+	}
+	s.skipWS()
+	if s.pos >= len(s.src) {
+		return nil, errors.New("invalid request")
+	}
+	start := s.pos
+	switch s.src[s.pos] {
+	case '{':
+		s.pos++
+		s.skipWS()
+		if s.pos < len(s.src) && s.src[s.pos] == '}' {
+			s.pos++
+			return s.src[start:s.pos], nil
+		}
+		for {
+			s.skipWS()
+			if _, err := s.parseString(false); err != nil {
+				return nil, err
+			}
+			s.skipWS()
+			if s.pos >= len(s.src) || s.src[s.pos] != ':' {
+				return nil, errors.New("invalid request")
+			}
+			s.pos++
+			if _, err := s.parseValue(depth + 1); err != nil {
+				return nil, err
+			}
+			s.skipWS()
+			if s.pos >= len(s.src) {
+				return nil, errors.New("invalid request")
+			}
+			if s.src[s.pos] == '}' {
+				s.pos++
+				return s.src[start:s.pos], nil
+			}
+			if s.src[s.pos] != ',' {
+				return nil, errors.New("invalid request")
+			}
+			s.pos++
+		}
+	case '[':
+		s.pos++
+		s.skipWS()
+		if s.pos < len(s.src) && s.src[s.pos] == ']' {
+			s.pos++
+			return s.src[start:s.pos], nil
+		}
+		for {
+			if _, err := s.parseValue(depth + 1); err != nil {
+				return nil, err
+			}
+			s.skipWS()
+			if s.pos >= len(s.src) {
+				return nil, errors.New("invalid request")
+			}
+			if s.src[s.pos] == ']' {
+				s.pos++
+				return s.src[start:s.pos], nil
+			}
+			if s.src[s.pos] != ',' {
+				return nil, errors.New("invalid request")
+			}
+			s.pos++
+		}
+	case '"':
+		return s.parseString(true)
+	case 't':
+		if s.pos+4 <= len(s.src) && string(s.src[s.pos:s.pos+4]) == "true" {
+			s.pos += 4
+			return s.src[start:s.pos], nil
+		}
+		return nil, errors.New("invalid request")
+	case 'f':
+		if s.pos+5 <= len(s.src) && string(s.src[s.pos:s.pos+5]) == "false" {
+			s.pos += 5
+			return s.src[start:s.pos], nil
+		}
+		return nil, errors.New("invalid request")
+	case 'n':
+		if s.pos+4 <= len(s.src) && string(s.src[s.pos:s.pos+4]) == "null" {
+			s.pos += 4
+			return s.src[start:s.pos], nil
+		}
+		return nil, errors.New("invalid request")
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return s.parseBareInt64()
+	default:
+		return nil, errors.New("invalid request")
+	}
+}
+
+// extractExactPermissionID mirrors java-tron JsonFormat.merge / handleMissingField
+// (JsonFormat.java:591-605, 685-701) and Util.setTransactionPermissionId
+// (Util.java:108, 537-569):
+//   - Rejects trailing non-whitespace bytes after the root JSON object.
+//   - Rejects escaped JSON object keys (e.g. "Permiss\u0069on_id") per consumeIdentifier.
+//   - Recursively validates bare numeric tokens at any depth as exact int64
+//     (rejecting e.g. "permission_id":2.5, "meta":{"Permission_id":2.5}, 2e0, 420.0).
+//   - Extracts the final top-level exact-case "Permission_id" as JSON int32 or
+//     quoted BMP Java Integer.parseInt string.
 func extractExactPermissionID(rawBody []byte) (int32, error) {
-	dec := json.NewDecoder(bytes.NewReader(rawBody))
-	tok, err := dec.Token()
-	if err != nil {
+	sc := javaJSONFirstPassScanner{src: rawBody}
+	sc.skipWS()
+	if sc.pos >= len(sc.src) || sc.src[sc.pos] != '{' {
 		return 0, errors.New("invalid request")
 	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '{' {
-		return 0, errors.New("invalid request")
-	}
+	sc.pos++
+	sc.skipWS()
 	var (
-		lastRaw json.RawMessage
+		lastRaw []byte
 		found   bool
 	)
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return 0, errors.New("invalid request")
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return 0, errors.New("invalid request")
-		}
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			return 0, errors.New("invalid request")
-		}
-		if key == "Permission_id" {
-			trimmed := bytes.TrimSpace(raw)
-			// Match JsonFormat.handleMissingField first-pass validation: a bare
-			// numeric unknown field must parse as int64 (so e.g. 2.5 fails even
-			// if followed by a later duplicate "Permission_id": 2).
-			if len(trimmed) > 0 && (trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9')) {
-				if _, err := strconv.ParseInt(string(trimmed), 10, 64); err != nil {
-					return 0, errors.New("invalid Permission_id")
-				}
+	if sc.pos < len(sc.src) && sc.src[sc.pos] == '}' {
+		sc.pos++
+	} else {
+		for {
+			sc.skipWS()
+			rawKey, err := sc.parseString(false)
+			if err != nil {
+				return 0, err
 			}
-			lastRaw = raw
-			found = true
+			key := string(rawKey[1 : len(rawKey)-1])
+			sc.skipWS()
+			if sc.pos >= len(sc.src) || sc.src[sc.pos] != ':' {
+				return 0, errors.New("invalid request")
+			}
+			sc.pos++
+			rawVal, err := sc.parseValue(1)
+			if err != nil {
+				return 0, err
+			}
+			if key == "Permission_id" {
+				lastRaw = rawVal
+				found = true
+			}
+			sc.skipWS()
+			if sc.pos >= len(sc.src) {
+				return 0, errors.New("invalid request")
+			}
+			if sc.src[sc.pos] == '}' {
+				sc.pos++
+				break
+			}
+			if sc.src[sc.pos] != ',' {
+				return 0, errors.New("invalid request")
+			}
+			sc.pos++
 		}
 	}
-	if _, err := dec.Token(); err != nil {
+	sc.skipWS()
+	if sc.pos != len(sc.src) {
 		return 0, errors.New("invalid request")
 	}
 	if !found {
@@ -1402,6 +1694,7 @@ func javaVMExceptionClass(err error, msg string) string {
 		return "class org.tron.core.vm.program.Program$PrecompiledContractException"
 	case errors.Is(err, vm.ErrTransferFailed),
 		errors.Is(err, vm.ErrTokenTransferFailed),
+		errors.Is(err, vm.ErrInvalidTokenIDTransfer),
 		errors.Is(err, vm.ErrEndowmentOutOfRange):
 		return "class org.tron.core.vm.program.Program$TransferException"
 	case errors.Is(err, vm.ErrLegacyEndowmentOutOfRange):
@@ -1459,6 +1752,21 @@ func FormatTriggerVMErrorMessage(err error) string {
 
 func formatHTTPTriggerErrorMessage(err error) string {
 	return FormatTriggerVMErrorMessage(err)
+}
+
+// FormatEstimateEnergyErrorMessage mirrors java-tron Wallet.java:3208-3222,
+// 3367-3389, EstimateEnergyServlet.java:71-77, and RpcApiService.java:1489-1492:
+// ordinary failed EstimateEnergy probes keep bare runtime messages, whereas
+// escaped Program$OutOfTimeException (exhausted retries or final probe timeout)
+// is rethrown and formatted with its Java exception class prefix.
+func FormatEstimateEnergyErrorMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, vm.ErrAlreadyTimeOut) {
+		return FormatTriggerVMErrorMessage(err)
+	}
+	return err.Error()
 }
 
 // httpConstantCallErrorCode mirrors java-tron TriggerConstantContractServlet.java:74-84

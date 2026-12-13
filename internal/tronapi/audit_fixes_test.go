@@ -1856,9 +1856,14 @@ func TestHTTP_Round6PermissionIDErrorCodesAndNonCanonicalDeploy(t *testing.T) {
 		}
 	}
 
-	// 1f. P3-R7-01: /wallet/triggersmartcontract accepts Util.getJsonLongValue (BigDecimal.longValueExact,
-	// 64-char limit) ONLY for fee_limit ("420", "420.0", "4.2e2", 420, 420.0, 4.2e2, null->0), while
-	// proto int64 fields (call_value, token_id, call_token_value) REJECT quoted strings per JsonFormat.merge!
+	// 1f. P3-R7-01 + P3-R8-01: /wallet/triggersmartcontract mirrors Java TriggerSmartContractServlet:
+	//   - Bare JSON numbers pass through JsonFormat.handleMissingField -> consumeInt64(),
+	//     rejecting bare 420.0 and 4.2e2.
+	//   - Quoted strings pass through Util.getJsonLongValue -> TypeUtils.castToBigDecimal +
+	//     BigDecimal.longValueExact() (64 UTF-16 code units, "", "null", commas, BMP digits,
+	//     exact decimals/exponents, int32 exponent & scale validation even on zero mantissas).
+	//   - Proto int64 fields (call_value, token_id, call_token_value) REJECT quoted strings.
+	fullWidth64Zeros := `"` + strings.Repeat("０", 64) + `"`
 	for _, tc := range []struct {
 		rawFee  string
 		wantFee int64
@@ -1866,9 +1871,14 @@ func TestHTTP_Round6PermissionIDErrorCodesAndNonCanonicalDeploy(t *testing.T) {
 		{`"420"`, 420},
 		{`"420.0"`, 420},
 		{`"4.2e2"`, 420},
+		{`""`, 0},
+		{`"null"`, 0},
+		{`"4,200"`, 4200},
+		{`"４２０"`, 420},
+		{fullWidth64Zeros, 0},
+		{`"0e2147483647"`, 0},
+		{`"0e-2147483647"`, 0},
 		{`420`, 420},
-		{`420.0`, 420},
-		{`4.2e2`, 420},
 		{`null`, 0},
 	} {
 		stub.lastCallOpts = tronapi.ContractCallOptions{}
@@ -1886,7 +1896,12 @@ func TestHTTP_Round6PermissionIDErrorCodesAndNonCanonicalDeploy(t *testing.T) {
 		}
 	}
 	tooLongFee := `"` + strings.Repeat("0", 65) + `"`
-	for _, badFee := range []string{`"420.5"`, `420.5`, `" 420 "`, `"1/1"`, `"0x10"`, `"9223372036854775808"`, tooLongFee, `"abc"`, `true`} {
+	tooLongFullWidthFee := `"` + strings.Repeat("０", 65) + `"`
+	for _, badFee := range []string{
+		`420.0`, `4.2e2`, `420.5`, `"420.5"`, `" 420 "`, `"1/1"`, `"0x10"`,
+		`"9223372036854775808"`, `"0e2147483648"`, `"0e-2147483648"`, `"0.0e-2147483647"`,
+		`"NaN"`, `"Infinity"`, `","`, tooLongFee, tooLongFullWidthFee, `"abc"`, `true`,
+	} {
 		recBadFee := httptest.NewRecorder()
 		mux.ServeHTTP(recBadFee, httptest.NewRequest(http.MethodPost, "/wallet/triggersmartcontract", strings.NewReader(fmt.Sprintf(
 			`{"owner_address":"%s","contract_address":"%s","data":"6000","fee_limit":%s,"visible":true}`,
@@ -1905,6 +1920,84 @@ func TestHTTP_Round6PermissionIDErrorCodesAndNonCanonicalDeploy(t *testing.T) {
 		if recBadProto.Code != http.StatusBadRequest {
 			t.Fatalf("triggersmartcontract quoted proto field %s status=%d, want 400 (Java JsonFormat.merge rejects quoted int64)", quotedProtoField, recBadProto.Code)
 		}
+	}
+
+	// 1g. P2-R8-08: Java JsonFormat first-pass scanner rejects escaped object keys,
+	// bare exponents, unknown/nested bare decimals, and trailing JSON tokens.
+	for _, badJSON := range []struct {
+		name string
+		body string
+	}{
+		{"escaped_key", fmt.Sprintf(`{"owner_address":"%s","contract_address":"%s","data":"6000","Permiss\u0069on_id":2,"visible":true}`, ownerB58, contractB58)},
+		{"bare_exponent_perm", fmt.Sprintf(`{"owner_address":"%s","contract_address":"%s","data":"6000","Permission_id":2e0,"visible":true}`, ownerB58, contractB58)},
+		{"unknown_bare_float", fmt.Sprintf(`{"owner_address":"%s","contract_address":"%s","data":"6000","permission_id":2.5,"visible":true}`, ownerB58, contractB58)},
+		{"nested_bare_float", fmt.Sprintf(`{"owner_address":"%s","contract_address":"%s","data":"6000","meta":{"Permission_id":2.5},"visible":true}`, ownerB58, contractB58)},
+		{"trailing_tokens", fmt.Sprintf(`{"owner_address":"%s","contract_address":"%s","data":"6000","Permission_id":2,"visible":true} {}`, ownerB58, contractB58)},
+	} {
+		for _, path := range []string{"/wallet/triggerconstantcontract", "/wallet/triggersmartcontract"} {
+			recBad := httptest.NewRecorder()
+			mux.ServeHTTP(recBad, httptest.NewRequest(http.MethodPost, path, strings.NewReader(badJSON.body)))
+			if recBad.Code != http.StatusBadRequest {
+				t.Fatalf("%s %s status=%d, want 400 body=%s", path, badJSON.name, recBad.Code, recBad.Body.String())
+			}
+		}
+	}
+
+	// 1h. P2-R8-09: /wallet/triggerconstantcontract applies extra_data (UTF-8 when
+	// visible=true, hex when visible=false) to returned tx.RawData.Data after
+	// simulation, yielding matching raw_data_hex & sha256 txID distinct from omitted.
+	baseConstTx := proto.Clone(fixedTriggerTx).(*corepb.Transaction)
+	stub.triggerResult = &tronapi.TriggerResult{Result: []byte{0x01}, EnergyUsed: 50, Transaction: baseConstTx}
+	postConstTx := func(payload string) (map[string]any, int) {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/wallet/triggerconstantcontract", strings.NewReader(payload)))
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out, rec.Code
+	}
+	baseResp, codeBase := postConstTx(fmt.Sprintf(`{"owner_address":"%s","contract_address":"%s","data":"6000","visible":true}`, ownerB58, contractB58))
+	visResp, codeVis := postConstTx(fmt.Sprintf(`{"owner_address":"%s","contract_address":"%s","data":"6000","extra_data":"abc","visible":true}`, ownerB58, contractB58))
+	hexResp, codeHex := postConstTx(fmt.Sprintf(`{"owner_address":"%s","contract_address":"%s","data":"6000","extra_data":"616263","visible":false}`, owner.Hex(), contract.Hex()))
+	if codeBase != http.StatusOK || codeVis != http.StatusOK || codeHex != http.StatusOK {
+		t.Fatalf("extra_data status codes = (%d,%d,%d), want all 200", codeBase, codeVis, codeHex)
+	}
+	if len(baseConstTx.GetRawData().GetData()) != 0 {
+		t.Fatalf("extra_data mutated shared stub transaction in place: %x", baseConstTx.GetRawData().GetData())
+	}
+	extractTxRawAndID := func(label string, resp map[string]any) (*corepb.TransactionRaw, string) {
+		t.Helper()
+		txMap, ok := resp["transaction"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s missing transaction: %+v", label, resp)
+		}
+		rawHex, _ := txMap["raw_data_hex"].(string)
+		txID, _ := txMap["txID"].(string)
+		rawBytes, err := hex.DecodeString(rawHex)
+		if err != nil || len(rawBytes) == 0 {
+			t.Fatalf("%s invalid raw_data_hex %q: %v", label, rawHex, err)
+		}
+		sum := sha256.Sum256(rawBytes)
+		if hex.EncodeToString(sum[:]) != txID {
+			t.Fatalf("%s txID=%s != sha256(raw_data_hex)=%x", label, txID, sum)
+		}
+		var raw corepb.TransactionRaw
+		if err := proto.Unmarshal(rawBytes, &raw); err != nil {
+			t.Fatalf("%s unmarshal raw_data: %v", label, err)
+		}
+		return &raw, txID
+	}
+	baseRaw, baseID := extractTxRawAndID("base", baseResp)
+	visRaw, visID := extractTxRawAndID("extra_visible", visResp)
+	hexRaw, hexID := extractTxRawAndID("extra_hex", hexResp)
+	if string(baseRaw.GetData()) != "" || string(visRaw.GetData()) != "abc" || string(hexRaw.GetData()) != "abc" {
+		t.Fatalf("extra_data decoded data = (%q, %q, %q), want (\"\", \"abc\", \"abc\")", baseRaw.GetData(), visRaw.GetData(), hexRaw.GetData())
+	}
+	if visID != hexID || visID == baseID {
+		t.Fatalf("extra_data txIDs = (base=%s, vis=%s, hex=%s), want vis==hex && vis!=base", baseID, visID, hexID)
+	}
+	_, badExtraCode := postConstTx(fmt.Sprintf(`{"owner_address":"%s","contract_address":"%s","data":"6000","extra_data":"zzzz","visible":false}`, owner.Hex(), contract.Hex()))
+	if badExtraCode != http.StatusBadRequest {
+		t.Fatalf("invalid hex extra_data status = %d, want 400", badExtraCode)
 	}
 
 	// 2. P2-R5-02 + P2-R6-02 + P2-R6-05 + P3-R7-02: Corrupt DP/metadata, typed provenance isolation
@@ -1929,7 +2022,8 @@ func TestHTTP_Round6PermissionIDErrorCodesAndNonCanonicalDeploy(t *testing.T) {
 		{"typed_validate", &tronapi.ContractValidateError{Err: errors.New("custom validate fail")}, "CONTRACT_VALIDATE_ERROR", "custom validate fail", "CONTRACT_VALIDATE_ERROR", "custom validate fail"},
 		{"typed_unexported_vm_exe", &tronapi.ContractExeError{Err: errors.New("Unknown Exception"), Msg: "Unknown Exception"}, "OTHER_ERROR", "class java.lang.RuntimeException : Unknown Exception", "CONTRACT_EXE_ERROR", "Unknown Exception"},
 		{"vm_invalid_op_class_prefix", &tronapi.ContractExeError{Err: vm.ErrInvalidOpCode, Msg: "Invalid operation code: opCode[fe];"}, "OTHER_ERROR", "class org.tron.core.vm.program.Program$IllegalOperationException : Invalid operation code: opCode[fe];", "CONTRACT_EXE_ERROR", "Invalid operation code: opCode[fe];"},
-		{"typed_timeout_exe", &tronapi.ContractExeError{Err: vm.ErrAlreadyTimeOut, Msg: vm.ErrAlreadyTimeOut.Error()}, "OTHER_ERROR", "class org.tron.core.vm.program.Program$OutOfTimeException : Already Time Out", "OTHER_ERROR", "Already Time Out"},
+		{"vm_invalid_token_id_transfer", &tronapi.ContractExeError{Err: vm.ErrInvalidTokenIDTransfer, Msg: vm.ErrInvalidTokenIDTransfer.Error()}, "OTHER_ERROR", "class org.tron.core.vm.program.Program$TransferException : " + vm.ErrInvalidTokenIDTransfer.Error(), "CONTRACT_EXE_ERROR", vm.ErrInvalidTokenIDTransfer.Error()},
+		{"typed_timeout_exe", &tronapi.ContractExeError{Err: vm.ErrAlreadyTimeOut, Msg: vm.ErrAlreadyTimeOut.Error()}, "OTHER_ERROR", "class org.tron.core.vm.program.Program$OutOfTimeException : Already Time Out", "OTHER_ERROR", "class org.tron.core.vm.program.Program$OutOfTimeException : Already Time Out"},
 		{"typed_revert_estimate", &tronapi.ContractExeError{Err: vm.ErrExecutionReverted, Msg: "REVERT opcode executed"}, "OTHER_ERROR", "", "CONTRACT_EXE_ERROR", "REVERT opcode executed"},
 		{"replay_diverged_infra", errors.New("revert replay diverged: primary reverted but replay succeeded"), "OTHER_ERROR", "", "OTHER_ERROR", ""},
 	} {
@@ -2029,6 +2123,54 @@ func TestHTTP_Round6PermissionIDErrorCodesAndNonCanonicalDeploy(t *testing.T) {
 				t.Fatalf("%s (visible=%v) non-canonical raw_data_hex = %+v, want txID=%s contract_address=%s",
 					ep, vis, innerTx, wantTxID, wantContractAddr)
 			}
+		}
+	}
+}
+
+type strictSolidHTTPStub struct {
+	*auditHTTPStub
+	strictSolidErr error
+}
+
+func (s *strictSolidHTTPStub) SolidifiedBlockNumStrict() (uint64, error) {
+	if s.strictSolidErr != nil {
+		return 0, s.strictSolidErr
+	}
+	return s.auditHTTPStub.SolidifiedBlockNum(), nil
+}
+
+// P2-R8-03: HTTP /walletsolidity/* and /walletpbft/* fail closed when
+// SolidifiedBlockNumStrict reports a sticky commit error.
+func TestHTTP_Round9SolidityAndPBFTFailClosedOnStrictSolidErr(t *testing.T) {
+	owner := common.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x11}, 20)...))
+	ownerB58 := crypto.AddressToBase58(owner)
+	contract := common.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x22}, 20)...))
+	contractB58 := crypto.AddressToBase58(contract)
+
+	stub := &strictSolidHTTPStub{
+		auditHTTPStub:  &auditHTTPStub{},
+		strictSolidErr: errors.New("settle head state snapshot: injected sticky commit failure"),
+	}
+	stub.pbftNum = 100
+	stub.solidNum = 50
+	api := tronapi.NewAPI(stub)
+	mux := http.NewServeMux()
+	api.RegisterRoutes(mux)
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/walletsolidity/getnowblock", `{}`},
+		{http.MethodPost, "/walletsolidity/getaccount", fmt.Sprintf(`{"address":"%s","visible":true}`, ownerB58)},
+		{http.MethodPost, "/walletsolidity/triggerconstantcontract", fmt.Sprintf(`{"owner_address":"%s","contract_address":"%s","data":"6000","visible":true}`, ownerB58, contractB58)},
+		{http.MethodPost, "/walletpbft/getnowblock", `{}`},
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)))
+		if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "injected sticky commit failure") {
+			t.Fatalf("%s %s = (%d, %q), want 500 with strict solid error", tc.method, tc.path, rec.Code, rec.Body.String())
 		}
 	}
 }

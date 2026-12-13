@@ -608,6 +608,8 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 			{"TypedUnexportedVMExeError", &tronapi.ContractExeError{Err: errors.New("Unknown Exception"), Msg: "Unknown Exception"}, apipb.Return_CONTRACT_EXE_ERROR, "class java.lang.RuntimeException : Unknown Exception", "Unknown Exception"},
 			{"ErrOutOfEnergy", &tronapi.ContractExeError{Err: vm.ErrOutOfEnergy, Msg: "Not enough energy for 'PUSH1' operation executing"}, apipb.Return_CONTRACT_EXE_ERROR, "class org.tron.core.vm.program.Program$OutOfEnergyException : Not enough energy for 'PUSH1' operation executing", "Not enough energy for 'PUSH1' operation executing"},
 			{"ErrInvalidOpCode", &tronapi.ContractExeError{Err: vm.ErrInvalidOpCode, Msg: "Invalid operation code: opCode[fe];"}, apipb.Return_CONTRACT_EXE_ERROR, "class org.tron.core.vm.program.Program$IllegalOperationException : Invalid operation code: opCode[fe];", "Invalid operation code: opCode[fe];"},
+			{"ErrAlreadyTimeOut", &tronapi.ContractExeError{Err: vm.ErrAlreadyTimeOut, Msg: vm.ErrAlreadyTimeOut.Error()}, apipb.Return_CONTRACT_EXE_ERROR, "class org.tron.core.vm.program.Program$OutOfTimeException : Already Time Out", "class org.tron.core.vm.program.Program$OutOfTimeException : Already Time Out"},
+			{"ErrInvalidTokenIDTransfer", &tronapi.ContractExeError{Err: vm.ErrInvalidTokenIDTransfer, Msg: vm.ErrInvalidTokenIDTransfer.Error()}, apipb.Return_CONTRACT_EXE_ERROR, "class org.tron.core.vm.program.Program$TransferException : " + vm.ErrInvalidTokenIDTransfer.Error(), vm.ErrInvalidTokenIDTransfer.Error()},
 			{"ErrContractAlreadyExists", vm.ErrContractAlreadyExists, apipb.Return_CONTRACT_EXE_ERROR, "", ""},
 			{"ErrLegacyEndowmentOutOfRange", vm.ErrLegacyEndowmentOutOfRange, apipb.Return_CONTRACT_EXE_ERROR, "", ""},
 			{"ErrLegacyCreateEmptyCode", vm.ErrLegacyCreateEmptyCode, apipb.Return_CONTRACT_EXE_ERROR, "", ""},
@@ -961,5 +963,144 @@ func TestGRPC_ServerFakeMethodsDoNotExhaustRateLimiter(t *testing.T) {
 	}
 	if got := mgr.RPCLimiterCount(); got != 1 {
 		t.Fatalf("RPCLimiterCount = %d, want 1 after GetNowBlock", got)
+	}
+}
+
+type strictSolidGRPCBackend struct {
+	*solidTestBackend
+	strictSolidErr error
+}
+
+func (b *strictSolidGRPCBackend) SolidifiedBlockNumStrict() (uint64, error) {
+	if b.strictSolidErr != nil {
+		return 0, b.strictSolidErr
+	}
+	return b.solidTestBackend.SolidifiedBlockNum(), nil
+}
+
+// P2-R8-07 + P2-R8-03: Malformed / all-zero gRPC ContractAddress must NEVER
+// become contract creation, malformed OwnerAddress sets InvalidOwnerAddress,
+// and strict SolidifiedBlockNumStrict errors fail closed across Database & Solidity RPCs.
+func TestGRPC_Round9MalformedAddressesAndStrictSolidBound(t *testing.T) {
+	validOwner := append([]byte{0x41}, bytes.Repeat([]byte{0x11}, 20)...)
+	validContract := append([]byte{0x41}, bytes.Repeat([]byte{0x22}, 20)...)
+
+	backend := &solidTestBackend{
+		solidNum: 42,
+		testBackend: testBackend{
+			constantResult: &tronapi.TriggerResult{
+				Result:     []byte{0x01},
+				EnergyUsed: 100,
+			},
+			estimateEnergy: 42000,
+		},
+	}
+	conn, _ := startLiveGRPCServer(t, backend, grpcapi.ServerOptions{})
+	wallet := apipb.NewWalletClient(conn)
+	solid := apipb.NewWalletSolidityClient(conn)
+
+	// 1. P2-R8-07: Non-empty malformed ContractAddress (21 zero bytes, 2-byte short,
+	// wrong-prefix 21 bytes, and 22-byte truncated-to-valid) must fail with
+	// CONTRACT_VALIDATE_ERROR and NEVER invoke contract creation or backend execution.
+	badContracts := []struct {
+		name string
+		raw  []byte
+	}{
+		{"all_zero_21", make([]byte, 21)},
+		{"short_2", []byte{0x41, 0x02}},
+		{"wrong_prefix_21", append([]byte{0x42}, bytes.Repeat([]byte{0x22}, 20)...)},
+		{"too_long_22_suffix_valid", append([]byte{0x99}, validContract...)},
+	}
+	for _, bc := range badContracts {
+		backend.lastCallOpts = tronapi.ContractCallOptions{}
+		req := &contractpb.TriggerSmartContract{
+			OwnerAddress:    validOwner,
+			ContractAddress: bc.raw,
+			Data:            []byte{0x60, 0x00, 0x60, 0x00, 0xf3},
+		}
+		tExt, err := wallet.TriggerContract(context.Background(), req)
+		if err != nil || tExt.GetResult().GetResult() || tExt.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR ||
+			string(tExt.GetResult().GetMessage()) != "Contract validate error : No contract or not a valid smart contract" {
+			t.Fatalf("Wallet.TriggerContract(%s) = (%+v, %v)", bc.name, tExt, err)
+		}
+		wExt, err := wallet.TriggerConstantContract(context.Background(), req)
+		if err != nil || wExt.GetResult().GetResult() || wExt.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR ||
+			string(wExt.GetResult().GetMessage()) != "Contract validate error : Smart contract is not exist." {
+			t.Fatalf("Wallet.TriggerConstantContract(%s) = (%+v, %v)", bc.name, wExt, err)
+		}
+		eExt, err := wallet.EstimateEnergy(context.Background(), req)
+		if err != nil || eExt.GetResult().GetResult() || eExt.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR ||
+			string(eExt.GetResult().GetMessage()) != "Contract validate error : Smart contract is not exist." {
+			t.Fatalf("Wallet.EstimateEnergy(%s) = (%+v, %v)", bc.name, eExt, err)
+		}
+		sExt, err := solid.TriggerConstantContract(context.Background(), req)
+		if err != nil || sExt.GetResult().GetResult() || sExt.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR ||
+			string(sExt.GetResult().GetMessage()) != "Contract validate error : Smart contract is not exist." {
+			t.Fatalf("Solidity.TriggerConstantContract(%s) = (%+v, %v)", bc.name, sExt, err)
+		}
+		seExt, err := solid.EstimateEnergy(context.Background(), req)
+		if err != nil || seExt.GetResult().GetResult() || seExt.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR ||
+			string(seExt.GetResult().GetMessage()) != "Contract validate error : Smart contract is not exist." {
+			t.Fatalf("Solidity.EstimateEnergy(%s) = (%+v, %v)", bc.name, seExt, err)
+		}
+		if backend.lastCallOpts.NonEmptyContractAddress {
+			t.Fatalf("malformed contract address %s reached backend unexpectedly", bc.name)
+		}
+	}
+
+	// 2. P2-R8-07: Malformed OwnerAddress forwards InvalidOwnerAddress=true to backend.
+	for _, badOwner := range [][]byte{
+		append([]byte{0x42}, bytes.Repeat([]byte{0x11}, 20)...),
+		append([]byte{0x99}, validOwner...),
+		{0x41, 0x01},
+	} {
+		backend.lastCallOpts = tronapi.ContractCallOptions{}
+		req := &contractpb.TriggerSmartContract{
+			OwnerAddress:    badOwner,
+			ContractAddress: validContract,
+			CallValue:       10,
+		}
+		if _, err := wallet.TriggerConstantContract(context.Background(), req); err != nil {
+			t.Fatalf("TriggerConstantContract malformed owner: %v", err)
+		}
+		if !backend.lastCallOpts.InvalidOwnerAddress || !backend.lastCallOpts.NonEmptyContractAddress {
+			t.Fatalf("malformed owner %x opts = %+v, want InvalidOwnerAddress=true NonEmptyContractAddress=true", badOwner, backend.lastCallOpts)
+		}
+	}
+
+	// 3. P2-R8-03: SolidifiedBlockNumStrict error fails closed across Database & Solidity servers.
+	strictBackend := &strictSolidGRPCBackend{
+		solidTestBackend: &solidTestBackend{
+			solidNum: 42,
+			testBackend: testBackend{
+				block: types.NewBlockFromPB(&corepb.Block{
+					BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 42}},
+				}),
+			},
+		},
+		strictSolidErr: errors.New("settle head state snapshot: injected sticky commit failure"),
+	}
+	sConn, _ := startLiveGRPCServer(t, strictBackend, grpcapi.ServerOptions{})
+	dbClient := apipb.NewDatabaseClient(sConn)
+	solidClient := apipb.NewWalletSolidityClient(sConn)
+
+	if _, err := dbClient.GetDynamicProperties(context.Background(), &apipb.EmptyMessage{}); status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "injected sticky commit failure") {
+		t.Fatalf("Database.GetDynamicProperties = %v, want Internal with sticky commit error", err)
+	}
+	if _, err := solidClient.GetNowBlock(context.Background(), &apipb.EmptyMessage{}); status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "injected sticky commit failure") {
+		t.Fatalf("Solidity.GetNowBlock = %v, want Internal with sticky commit error", err)
+	}
+	if _, err := solidClient.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "latest"}); status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "injected sticky commit failure") {
+		t.Fatalf("Solidity.GetBlock = %v, want Internal with sticky commit error", err)
+	}
+	if _, err := solidClient.GetAccount(context.Background(), &corepb.Account{Address: validOwner}); status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "injected sticky commit failure") {
+		t.Fatalf("Solidity.GetAccount = %v, want Internal with sticky commit error", err)
+	}
+	validReq := &contractpb.TriggerSmartContract{OwnerAddress: validOwner, ContractAddress: validContract}
+	if ext, err := solidClient.TriggerConstantContract(context.Background(), validReq); err != nil || ext.GetResult().GetResult() || ext.GetResult().GetCode() != apipb.Return_OTHER_ERROR {
+		t.Fatalf("Solidity.TriggerConstantContract(strict solid err) = (%+v, %v), want OTHER_ERROR", ext, err)
+	}
+	if est, err := solidClient.EstimateEnergy(context.Background(), validReq); err != nil || est.GetResult().GetResult() || est.GetResult().GetCode() != apipb.Return_OTHER_ERROR {
+		t.Fatalf("Solidity.EstimateEnergy(strict solid err) = (%+v, %v), want OTHER_ERROR", est, err)
 	}
 }

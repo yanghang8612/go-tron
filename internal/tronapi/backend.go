@@ -175,12 +175,14 @@ type TriggerResult struct {
 // fee/energy-limit overrides for smart-contract simulation and transaction
 // building.
 type ContractCallOptions struct {
-	CallValue      int64
-	TokenID        int64
-	CallTokenValue int64
-	FeeLimit       int64
-	EnergyLimit    int64
-	PermissionID   int32
+	CallValue               int64
+	TokenID                 int64
+	CallTokenValue          int64
+	FeeLimit                int64
+	EnergyLimit             int64
+	PermissionID            int32
+	InvalidOwnerAddress     bool // caller supplied raw owner_address bytes failing DecodeUtil.addressValid
+	NonEmptyContractAddress bool // caller supplied non-empty raw contract_address bytes (never treat zero as creation)
 }
 
 // DeployContractOptions carries CreateSmartContract parameters including ABI

@@ -714,6 +714,11 @@ func TestArchiveQuery_TriggerConstantContractAtUsesBlockStateRoot(t *testing.T) 
 			t.Fatalf("open state block %d: %v", blk.Number(), err)
 		}
 		statedb.SetDomainChangeSetWriter(bc.buffer, blk.Number(), blk.Hash())
+		dp := state.LoadDynamicProperties(bc.buffer, statedb)
+		dp.SetAllowCreationOfContracts(true)
+		if err := dp.FlushRooted(statedb); err != nil {
+			t.Fatalf("FlushRooted block %d: %v", blk.Number(), err)
+		}
 		statedb.CreateAccount(contractAddr, corepb.AccountType_Contract)
 		statedb.SetCode(contractAddr, code)
 		statedb.SetContract(contractAddr, &contractpb.SmartContract{
