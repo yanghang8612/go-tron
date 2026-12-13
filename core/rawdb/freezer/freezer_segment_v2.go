@@ -1829,12 +1829,15 @@ func (s *v2Store) dropExpiredSegmentsLocked(newTail uint64) ([]*v2SegmentReader,
 	return removedReaders, ranges, nil
 }
 
+var durableV2CoverageScanCount atomic.Uint64
+
 // durableV2CoverageOnDisk inspects durable V2 metadata (v2/tail.json and
 // v2/manifests/*.json) to determine the highest published V2 block coverage on
 // disk. TruncateHead checks this alongside live V2Coverage so a migration that
 // durably published a V2 manifest before failing a subsequent step (such as
 // tx-index publication) can never leave V1 truncated below durable V2 coverage.
 func durableV2CoverageOnDisk(ancientDir string) (uint64, error) {
+	durableV2CoverageScanCount.Add(1)
 	base := filepath.Join(ancientDir, "v2")
 	tailState, hasTail, err := readV2TailState(base)
 	if err != nil {
@@ -2000,6 +2003,24 @@ func cleanupExpiredV2FilesWithPending(base string, tail uint64, pendingDirs map[
 				segPath := filepath.Join(segDir, name)
 				if err := os.Remove(segPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 					return 0, fmt.Errorf("remove expired ancient V2 segment %s: %w", segPath, err)
+				}
+				// An interrupted tx_infos compaction rewrite can leave the
+				// superseded original .gtv2 (or unreferenced -txidless.gtv2)
+				// sibling on disk alongside the manifest's active filename.
+				// Clean both before unlinking the manifest so expiry never
+				// permanently orphans superseded rewrite files.
+				if kind == "tx_infos" {
+					origName := v2SegmentName(manifest.Start, manifest.Count)
+					compactedName := strings.TrimSuffix(origName, ".gtv2") + "-txidless.gtv2"
+					for _, alt := range []string{origName, compactedName} {
+						if alt == name {
+							continue
+						}
+						altPath := filepath.Join(segDir, alt)
+						if err := os.Remove(altPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+							return 0, fmt.Errorf("remove superseded expired ancient V2 segment %s: %w", altPath, err)
+						}
+					}
 				}
 				recordSegDir(segDir)
 			}

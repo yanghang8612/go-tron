@@ -85,6 +85,9 @@ func (batch *freezerBatch) setBeforeEagerCommit(fn func() error) {
 // commit is called at the end of a write operation and
 // writes all remaining data to tables.
 func (batch *freezerBatch) commit() (item uint64, writeSize int64, err error) {
+	if len(batch.tables) == 0 {
+		return 0, 0, nil
+	}
 	// Check that count agrees on all batches.
 	item = uint64(math.MaxUint64)
 	for name, tb := range batch.tables {

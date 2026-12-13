@@ -1062,6 +1062,73 @@ func (r *Runner) noteCleanV2ExpiryReconciliation(v2Tail uint64) {
 	r.recordReconciledV2ExpiryState(v2Tail, txTail, txCov)
 }
 
+// validateStageAheadDirectExpiryBounds validates geometry and stage prerequisites
+// for a verified stage-ahead direct-expiry boundary strictly without mutating state.
+func (r *Runner) validateStageAheadDirectExpiryBounds(freezeFromN, verifiedTail, solid, finishStage uint64, hasFinishStage bool) error {
+	if verifiedTail > solid {
+		return fmt.Errorf("freezer: stage-ahead direct expiry boundary %d exceeds solidified block %d", verifiedTail, solid)
+	}
+	if hasFinishStage && verifiedTail > finishStage+1 {
+		return fmt.Errorf("freezer: stage-ahead direct expiry boundary %d exceeds verified finish stage %d", verifiedTail, finishStage)
+	}
+	if r.cfg.V2SegmentBlocks > 0 {
+		if freezeFromN%r.cfg.V2SegmentBlocks != 0 {
+			return fmt.Errorf("freezer: direct ancient head %d is not aligned to configured V2SegmentBlocks %d", freezeFromN, r.cfg.V2SegmentBlocks)
+		}
+		if verifiedTail%r.cfg.V2SegmentBlocks != 0 {
+			return fmt.Errorf("freezer: stage-ahead direct expiry boundary %d is not aligned to configured V2SegmentBlocks %d", verifiedTail, r.cfg.V2SegmentBlocks)
+		}
+	}
+	txLookupBlock, hasTxLookup, err := r.verifiedStageBlock(rawdb.StageTxLookup)
+	if err != nil {
+		return err
+	}
+	if hasTxLookup && txLookupBlock < verifiedTail {
+		return fmt.Errorf("freezer: stage-ahead direct expiry boundary %d exceeds verified %s %d", verifiedTail, rawdb.StageTxLookup, txLookupBlock)
+	}
+	if !r.cfg.DisableStateHistoryIndexExpiryGuard {
+		histIdxBlock, hasHistIdx, err := r.verifiedStageBlock(rawdb.StageStateHistoryIndex)
+		if err != nil {
+			return err
+		}
+		if hasHistIdx && histIdxBlock < verifiedTail {
+			return fmt.Errorf("freezer: stage-ahead direct expiry boundary %d exceeds verified %s %d", verifiedTail, rawdb.StageStateHistoryIndex, histIdxBlock)
+		}
+	}
+	return nil
+}
+
+// preflightDirectExpiryState validates direct-V2 head alignment and any
+// stage-ahead direct-expiry prerequisites BEFORE expireRetainedAncient can
+// delete derived hot rows or mutate ancient tail state.
+func (r *Runner) preflightDirectExpiryState(freezeFromN, solid, finishStage uint64, hasFinishStage bool) error {
+	if !r.blockExpiryEnabled() || !r.cfg.V2Enabled || !r.cfg.DirectV2 {
+		return nil
+	}
+	directAppender, ok := r.freezer.(V2DirectAppender)
+	if !ok || !directAppender.CanAppendV2Direct(freezeFromN) {
+		return nil
+	}
+	if r.cfg.V2SegmentBlocks > 0 && freezeFromN%r.cfg.V2SegmentBlocks != 0 {
+		return fmt.Errorf("freezer: direct ancient head %d is not aligned to configured V2SegmentBlocks %d", freezeFromN, r.cfg.V2SegmentBlocks)
+	}
+	stageTail, hasStage, err := rawdb.ReadChainBlockExpiryTail(r.chain.DB())
+	if err != nil {
+		return err
+	}
+	if !hasStage || stageTail <= freezeFromN {
+		return nil
+	}
+	verifiedTail, ok, err := r.verifiedStageBlock(rawdb.StageChainBlockExpiry)
+	if err != nil {
+		return err
+	}
+	if !ok || verifiedTail <= freezeFromN {
+		return nil
+	}
+	return r.validateStageAheadDirectExpiryBounds(freezeFromN, verifiedTail, solid, finishStage, hasFinishStage)
+}
+
 // reconcileStageAheadDirectExpiry completes an interrupted direct hot-expiry
 // transaction whose durable StageChainBlockExpiry marker already advanced past
 // freezeFromN before AdvanceExpiredV2Range ran. Running this before
@@ -1092,35 +1159,8 @@ func (r *Runner) reconcileStageAheadDirectExpiry(freezeFromN, solid, finishStage
 	if !ok || verifiedTail <= freezeFromN {
 		return 0, false, nil
 	}
-	if verifiedTail > solid {
-		return 0, false, fmt.Errorf("freezer: stage-ahead direct expiry boundary %d exceeds solidified block %d", verifiedTail, solid)
-	}
-	if hasFinishStage && verifiedTail > finishStage+1 {
-		return 0, false, fmt.Errorf("freezer: stage-ahead direct expiry boundary %d exceeds verified finish stage %d", verifiedTail, finishStage)
-	}
-	if r.cfg.V2SegmentBlocks > 0 {
-		if freezeFromN%r.cfg.V2SegmentBlocks != 0 {
-			return 0, false, fmt.Errorf("freezer: direct ancient head %d is not aligned to configured V2SegmentBlocks %d", freezeFromN, r.cfg.V2SegmentBlocks)
-		}
-		if verifiedTail%r.cfg.V2SegmentBlocks != 0 {
-			return 0, false, fmt.Errorf("freezer: stage-ahead direct expiry boundary %d is not aligned to configured V2SegmentBlocks %d", verifiedTail, r.cfg.V2SegmentBlocks)
-		}
-	}
-	txLookupBlock, hasTxLookup, err := r.verifiedStageBlock(rawdb.StageTxLookup)
-	if err != nil {
+	if err := r.validateStageAheadDirectExpiryBounds(freezeFromN, verifiedTail, solid, finishStage, hasFinishStage); err != nil {
 		return 0, false, err
-	}
-	if hasTxLookup && txLookupBlock < verifiedTail {
-		return 0, false, fmt.Errorf("freezer: stage-ahead direct expiry boundary %d exceeds verified %s %d", verifiedTail, rawdb.StageTxLookup, txLookupBlock)
-	}
-	if !r.cfg.DisableStateHistoryIndexExpiryGuard {
-		histIdxBlock, hasHistIdx, err := r.verifiedStageBlock(rawdb.StageStateHistoryIndex)
-		if err != nil {
-			return 0, false, err
-		}
-		if hasHistIdx && histIdxBlock < verifiedTail {
-			return 0, false, fmt.Errorf("freezer: stage-ahead direct expiry boundary %d exceeds verified %s %d", verifiedTail, rawdb.StageStateHistoryIndex, histIdxBlock)
-		}
 	}
 	if curV2Tail := store.V2Tail(); curV2Tail < freezeFromN {
 		if curV2Tail == 0 {

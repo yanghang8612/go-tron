@@ -267,6 +267,7 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 		manifest.Tables["tx_infos"] = newName
 		manifest.TxInfoIDsCompacted = true
 		if err := f.withRecoveryCheckReadLock(false, func() error {
+			f.v2PublishPending.Store(true)
 			if err := publishV2Manifest(base, manifest); err != nil {
 				return fmt.Errorf("publish rewritten ancient V2 manifest %d: %w", manifest.Start, err)
 			}
@@ -275,6 +276,7 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 				return fmt.Errorf("reload rewritten ancient V2 segment %d: %w", manifest.Start, err)
 			}
 			f.replaceV2Store(newStore)
+			f.v2PublishPending.Store(false)
 			if oldName != newName {
 				return f.removeSupersededTxInfoFile(base, oldName, newName)
 			}

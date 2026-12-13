@@ -180,6 +180,28 @@ func newTable(path string, name string, readMeter, writeMeter *metrics.Meter, si
 			return nil, err
 		}
 	}
+	indexStat, err := index.Stat()
+	if err != nil {
+		meta.Close()
+		index.Close()
+		return nil, err
+	}
+	metaStat, err := meta.Stat()
+	if err != nil {
+		meta.Close()
+		index.Close()
+		return nil, err
+	}
+	if indexStat.Size() > 0 && indexStat.Size() < indexEntrySize {
+		meta.Close()
+		index.Close()
+		return nil, fmt.Errorf("freezer table %s has truncated index (%d bytes < %d-byte header)", name, indexStat.Size(), indexEntrySize)
+	}
+	if indexStat.Size() > indexEntrySize && metaStat.Size() == 0 {
+		meta.Close()
+		index.Close()
+		return nil, fmt.Errorf("freezer table %s has empty metadata for non-empty index (%d bytes)", name, indexStat.Size())
+	}
 	// Load metadata from the file. The tag will be true if legacy metadata
 	// is detected.
 	metadata, err := newMetadata(meta)
@@ -187,6 +209,17 @@ func newTable(path string, name string, readMeter, writeMeter *metrics.Meter, si
 		meta.Close()
 		index.Close()
 		return nil, err
+	}
+	if indexStat.Size() == 0 && metaStat.Size() > 0 && (metadata.flushOffset > indexEntrySize || metadata.virtualTail > 0) {
+		oppIdxName := fmt.Sprintf("%s.ridx", name)
+		if config.noSnappy {
+			oppIdxName = fmt.Sprintf("%s.cidx", name)
+		}
+		if _, oppErr := os.Stat(filepath.Join(path, oppIdxName)); errors.Is(oppErr, os.ErrNotExist) {
+			meta.Close()
+			index.Close()
+			return nil, fmt.Errorf("freezer table %s has empty index with surviving metadata (flushOffset=%d, virtualTail=%d)", name, metadata.flushOffset, metadata.virtualTail)
+		}
 	}
 	// Create the table and repair any past inconsistency
 	tab := &freezerTable{
@@ -205,13 +238,13 @@ func newTable(path string, name string, readMeter, writeMeter *metrics.Meter, si
 		maxFileSize: maxFilesize,
 	}
 	if err := tab.repair(); err != nil {
-		tab.Close()
+		_ = tab.closeWithoutSync()
 		return nil, err
 	}
 	// Initialize the starting size counter
 	size, err := tab.sizeNolock()
 	if err != nil {
-		tab.Close()
+		_ = tab.closeWithoutSync()
 		return nil, err
 	}
 	tab.sizeGauge.Inc(int64(size))
@@ -234,6 +267,8 @@ func (t *freezerTable) repair() error {
 		if _, err := t.index.Write(buffer); err != nil {
 			return err
 		}
+	} else if stat.Size() < indexEntrySize {
+		return fmt.Errorf("index file(path: %s, name: %s) size %d is shorter than %d-byte header", t.path, t.name, stat.Size(), indexEntrySize)
 	}
 	// Ensure the index is a multiple of indexEntrySize bytes
 	if overflow := stat.Size() % indexEntrySize; overflow != 0 {
@@ -258,6 +293,9 @@ func (t *freezerTable) repair() error {
 		return err
 	}
 	offsetsSize := stat.Size()
+	if offsetsSize < indexEntrySize || offsetsSize%indexEntrySize != 0 {
+		return fmt.Errorf("index file(path: %s, name: %s) has invalid repaired size %d", t.path, t.name, offsetsSize)
+	}
 
 	// Open the head file
 	var (
@@ -269,7 +307,9 @@ func (t *freezerTable) repair() error {
 	)
 	// Read index zero, determine what file is the earliest
 	// and what item offset to use
-	t.index.ReadAt(buffer, 0)
+	if _, err := t.index.ReadAt(buffer, 0); err != nil {
+		return fmt.Errorf("read freezer table %s index header: %w", t.name, err)
+	}
 	firstIndex.unmarshalBinary(buffer)
 
 	// Assign the tail fields with the first stored index.
@@ -292,7 +332,9 @@ func (t *freezerTable) repair() error {
 	if offsetsSize == indexEntrySize {
 		lastIndex = indexEntry{filenum: t.tailId, offset: 0}
 	} else {
-		t.index.ReadAt(buffer, offsetsSize-indexEntrySize)
+		if _, err := t.index.ReadAt(buffer, offsetsSize-indexEntrySize); err != nil {
+			return fmt.Errorf("read freezer table %s last index entry: %w", t.name, err)
+		}
 		lastIndex.unmarshalBinary(buffer)
 	}
 	createdHeadFile := false
@@ -333,6 +375,9 @@ func (t *freezerTable) repair() error {
 			t.logger.Warn("Truncating dangling indexes", "indexes", offsetsSize/indexEntrySize, "indexed", contentExp, "stored", contentSize)
 
 			newOffset := offsetsSize - indexEntrySize
+			if newOffset < indexEntrySize {
+				return fmt.Errorf("freezer table %s dangling index truncation would drop header sentinel", t.name)
+			}
 			if err := truncateFreezerFile(t.index, newOffset); err != nil {
 				return err
 			}
@@ -354,7 +399,9 @@ func (t *freezerTable) repair() error {
 			if offsetsSize == indexEntrySize {
 				newLastIndex = indexEntry{filenum: t.tailId, offset: 0}
 			} else {
-				t.index.ReadAt(buffer, offsetsSize-indexEntrySize)
+				if _, err := t.index.ReadAt(buffer, offsetsSize-indexEntrySize); err != nil {
+					return fmt.Errorf("read freezer table %s rewound index entry: %w", t.name, err)
+				}
 				newLastIndex.unmarshalBinary(buffer)
 			}
 			// We might have slipped back into an earlier head-file here
@@ -458,6 +505,11 @@ func (t *freezerTable) repairIndex() error {
 		return nil
 
 	case size > t.metadata.flushOffset:
+		// Never truncate an index below its mandatory 6-byte header sentinel
+		// (e.g. from a corrupt/empty metadata file with flushOffset=0).
+		if t.metadata.flushOffset < indexEntrySize {
+			return fmt.Errorf("index file(path: %s, name: %s) has invalid flushOffset %d for size %d", t.path, t.name, t.metadata.flushOffset, size)
+		}
 		// Extra index items have been detected beyond the flush offset. Since these
 		// entries correspond to data that has not been fully flushed to disk in the
 		// last run (because of unclean shutdown), their integrity cannot be guaranteed.
@@ -995,12 +1047,25 @@ func (t *freezerTable) sizeHidden() (uint64, error) {
 // This operation must be completed before shutdown to prevent the loss of
 // recent writes. All open descriptors are closed even if doSync fails.
 func (t *freezerTable) Close() error {
+	return t.closeWithSync(true)
+}
+
+// closeWithoutSync releases open descriptors without synchronizing or advancing
+// flushOffset. Used when closing a poisoned freezer or failed table open so
+// unresolved physical writes can never be promoted into committed metadata.
+func (t *freezerTable) closeWithoutSync() error {
+	return t.closeWithSync(false)
+}
+
+func (t *freezerTable) closeWithSync(sync bool) error {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
 	var errs []error
-	if err := t.doSync(); err != nil {
-		errs = append(errs, err)
+	if sync {
+		if err := t.doSync(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	doClose := func(f *os.File) {
 		if f == nil {
@@ -1245,12 +1310,12 @@ func (t *freezerTable) retrieveItems(start, count, maxBytes uint64) ([]byte, []i
 	if start+count > items {
 		count = items - start
 	}
-	var output []byte // Buffer to read data into
+	const maxInitialRetrieveCap uint64 = 256 * 1024
+	initCap := uint64(1024)
 	if maxBytes != 0 {
-		output = make([]byte, 0, maxBytes)
-	} else {
-		output = make([]byte, 0, 1024) // initial buffer cap
+		initCap = min(maxBytes, maxInitialRetrieveCap)
 	}
+	output := make([]byte, 0, int(initCap)) // grow() expands on demand without panicking on huge maxBytes
 	// readData is a helper method to read a single data item from disk.
 	readData := func(fileId, start uint32, length int) error {
 		output = grow(output, length)

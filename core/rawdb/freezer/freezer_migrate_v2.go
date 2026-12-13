@@ -232,26 +232,41 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 
 	started := time.Now()
 	start := f.V2Coverage()
+	recoveredDirectSegments := uint64(0)
 	if direct {
+		// Enforce direct-mode eligibility BEFORE recovering any disk-ahead
+		// manifest so direct recovery can never lower f.head over a live V1 suffix.
+		if !f.canAppendV2DirectLocked(start) {
+			return result, fmt.Errorf("ancient V2: direct append at %d requires a fully reclaimed V1 suffix", start)
+		}
 		recoveredEnd, recovered, err := f.recoverPublishedDirectV2(options, start)
 		if err != nil {
 			return result, err
 		}
 		if recovered {
 			indexRuns, indexRows := f.transactionIndexRangeStats(start, recoveredEnd)
-			return V2MigrationResult{
-				Start:                start,
-				End:                  recoveredEnd,
-				Head:                 options.SourceHead,
-				Segments:             1,
-				FrameBlocks:          options.FrameBlocks,
-				SegmentBlocks:        options.SegmentBlocks,
-				PhysicalBytesBefore:  f.selectedPhysicalBytes(options.Tables, writeLocked),
-				PhysicalBytesAfter:   f.selectedPhysicalBytes(options.Tables, writeLocked),
-				Elapsed:              time.Since(started),
-				TransactionIndexRuns: indexRuns,
-				TransactionIndexRows: indexRows,
-			}, nil
+			if options.SourceHead == recoveredEnd || options.MaxSegments == 1 {
+				return V2MigrationResult{
+					Start:                start,
+					End:                  recoveredEnd,
+					Head:                 options.SourceHead,
+					Segments:             1,
+					FrameBlocks:          options.FrameBlocks,
+					SegmentBlocks:        options.SegmentBlocks,
+					PhysicalBytesBefore:  f.selectedPhysicalBytes(options.Tables, writeLocked),
+					PhysicalBytesAfter:   f.selectedPhysicalBytes(options.Tables, writeLocked),
+					Elapsed:              time.Since(started),
+					TransactionIndexRuns: indexRuns,
+					TransactionIndexRows: indexRows,
+				}, nil
+			}
+			result.Start = start
+			result.End = recoveredEnd
+			result.Segments = 1
+			result.TransactionIndexRuns = indexRuns
+			result.TransactionIndexRows = indexRows
+			start = recoveredEnd
+			recoveredDirectSegments = 1
 		}
 	} else {
 		reconciledStart, err := f.reconcilePublishedV2Locked(start, options.Tables)
@@ -260,7 +275,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 		}
 		start = reconciledStart
 	}
-	result.Start = start
+	if recoveredDirectSegments == 0 {
+		result.Start = start
+	}
 	result.FrameBlocks = options.FrameBlocks
 	result.SegmentBlocks = options.SegmentBlocks
 	result.KeptV1 = options.KeepV1
@@ -625,6 +642,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 					return fmt.Errorf("ancient V2 candidate manifest at %d is missing table %s", manifest.Start, kind)
 				}
 			}
+			f.v2PublishPending.Store(true)
 			return publishV2Manifest(base, manifest)
 		}); err != nil {
 			return result, fmt.Errorf("publish ancient V2 segment %d: %w", start, err)
@@ -685,6 +703,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 				}
 				return result, fmt.Errorf("install ancient V2 after segment %d: %w", start, err)
 			}
+			f.v2PublishPending.Store(false)
 		} else if direct {
 			f.head.Store(end)
 		}
@@ -801,6 +820,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 				f.txIndex = newIndex
 			}
 			f.v2Mu.Unlock()
+			f.v2PublishPending.Store(false)
 			return nil
 		}); err != nil {
 			if newIndex != nil {
@@ -1223,9 +1243,13 @@ func (f *Freezer) syncLiveTransactionIndexDirs() error {
 // or V1 reclamation. The caller must hold v2BuildMu, tailMutation, and
 // v2Migrate.
 func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uint64, error) {
-	durableCoverage, err := durableV2CoverageOnDisk(f.datadir)
-	if err != nil {
-		return start, fmt.Errorf("inspect durable ancient V2 coverage: %w", err)
+	var durableCoverage uint64
+	if f.hasUnresolvedV2Publication() {
+		var err error
+		durableCoverage, err = durableV2CoverageOnDisk(f.datadir)
+		if err != nil {
+			return start, fmt.Errorf("inspect durable ancient V2 coverage: %w", err)
+		}
 	}
 	if durableCoverage <= start {
 		liveTxCoverage := f.TransactionIndexCoverage()
@@ -1255,6 +1279,9 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 				_ = diskIndex.Close()
 			}
 		}
+		if f.hasUnresolvedV2Publication() {
+			f.v2PublishPending.Store(false)
+		}
 		return start, nil
 	}
 	newStore, err := openV2Store(f.datadir)
@@ -1267,6 +1294,7 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 	}
 	if newStore.coverage <= start {
 		_ = newStore.Close()
+		f.v2PublishPending.Store(false)
 		return start, nil
 	}
 	if head := f.head.Load(); newStore.coverage > head {
@@ -1298,6 +1326,7 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 		oldStore, oldIndex = f.v2, f.txIndex
 		f.v2, f.txIndex = newStore, newIndex
 		f.v2Mu.Unlock()
+		f.v2PublishPending.Store(false)
 		return nil
 	}); err != nil {
 		_ = newIndex.Close()
@@ -1318,6 +1347,14 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 // A manifest is the commit marker, so retrying must adopt it instead of
 // rewriting or deleting any of its referenced segment files.
 func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uint64) (uint64, bool, error) {
+	// Fast path: when no V2 publication is unresolved, live installed coverage
+	// already matches durable on-disk manifests in O(1) without scanning disk.
+	if !f.hasUnresolvedV2Publication() {
+		return start, false, nil
+	}
+	if !f.canAppendV2DirectLocked(start) {
+		return start, false, fmt.Errorf("ancient V2: direct append at %d requires a fully reclaimed V1 suffix", start)
+	}
 	// Discover any disk-ahead published V2 coverage independently of the
 	// caller's requested SegmentBlocks so retrying with a changed segment size
 	// cannot miss an already-durable manifest and publish an overlapping one.
@@ -1329,10 +1366,11 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 		durableCoverage = recorded
 	}
 	if durableCoverage <= start {
+		f.v2PublishPending.Store(false)
 		return start, false, nil
 	}
 	expectedEnd := start + options.SegmentBlocks
-	if expectedEnd < start || options.SourceHead != expectedEnd {
+	if expectedEnd < start || options.SourceHead < expectedEnd {
 		return start, false, fmt.Errorf("ancient V2: disk-ahead direct coverage %d conflicts with requested direct segment [%d,%d) (source head %d)", durableCoverage, start, expectedEnd, options.SourceHead)
 	}
 	if durableCoverage != expectedEnd {
@@ -1376,6 +1414,7 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 	f.v2, f.txIndex = newStore, newIndex
 	f.head.Store(expectedEnd)
 	f.v2Mu.Unlock()
+	f.v2PublishPending.Store(false)
 	if oldIndex != nil {
 		_ = oldIndex.Close()
 	}

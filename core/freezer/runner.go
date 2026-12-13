@@ -2203,12 +2203,37 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 		}
 	}
 	if r.blockExpiryEnabled() {
-		// Verify any persisted StageChainBlockExpiry hash binding BEFORE
-		// expiry reconciliation or retained expiry mutates ancient tail state
-		// so corrupt or unbound markers fail closed without partial mutation.
-		if _, _, stageVerifyErr := r.verifiedStageBlock(rawdb.StageChainBlockExpiry); stageVerifyErr != nil {
+		var freezerTail uint64
+		if store, ok := r.freezer.(BlockExpiryStore); ok {
+			var tailErr error
+			freezerTail, tailErr = store.Tail()
+			if tailErr != nil {
+				return 0, fmt.Errorf("freezer: read ancient tail during expiry reconciliation: %w", tailErr)
+			}
+		}
+		// Distinguish stale StageChainBlockExpiry markers strictly below an
+		// already authoritative durable freezerTail (whose expired block may
+		// have been deleted, allowing the tail-repair branch below to advance
+		// the marker to freezerTail) from untrusted or stage-ahead markers
+		// (>= freezerTail), which MUST verify canonical hash binding BEFORE
+		// any reconciliation or retained-expiry mutation runs.
+		stageTail, hasStage, stageErr := rawdb.ReadChainBlockExpiryTail(r.chain.DB())
+		if stageErr != nil {
 			r.blockExpiryErrors.Add(1)
-			return 0, stageVerifyErr
+			return 0, stageErr
+		}
+		if hasStage && (freezerTail == 0 || stageTail >= freezerTail) {
+			if _, _, stageVerifyErr := r.verifiedStageBlock(rawdb.StageChainBlockExpiry); stageVerifyErr != nil {
+				r.blockExpiryErrors.Add(1)
+				return 0, stageVerifyErr
+			}
+		}
+		// Validate direct-V2 head alignment and any stage-ahead direct-expiry
+		// prerequisites BEFORE reconcilePendingV2Expiry / expireRetainedAncient
+		// can mutate hot rows or ancient segments.
+		if preflightErr := r.preflightDirectExpiryState(freezeFromN, uint64(solid), finishStage, hasFinishStage); preflightErr != nil {
+			r.blockExpiryErrors.Add(1)
+			return 0, preflightErr
 		}
 		if store, ok := r.freezer.(BlockExpiryStore); ok {
 			if err := r.reconcilePendingV2Expiry(store); err != nil {
@@ -2217,15 +2242,7 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 				}
 				return 0, err
 			}
-			freezerTail, tailErr := store.Tail()
-			if tailErr != nil {
-				return 0, fmt.Errorf("freezer: read ancient tail during expiry reconciliation: %w", tailErr)
-			}
 			if freezerTail > 0 {
-				stageTail, hasStage, stageErr := rawdb.ReadChainBlockExpiryTail(r.chain.DB())
-				if stageErr != nil {
-					return 0, stageErr
-				}
 				if !hasStage || stageTail < freezerTail {
 					boundaryHash, ok, err := r.chain.ReadBlockHashByNumberStrict(freezerTail)
 					if err != nil {
