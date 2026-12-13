@@ -9818,7 +9818,7 @@ func TestTronBackend_Round23DurableIdentityErrorPropagationAndReorgTrace(t *test
 		t.Fatalf("WriteTransactionInfosByBlock(5): %v", err)
 	}
 
-	// Legacy receipt-only record (no readable block body at height 99, matching Id) to verify preservation.
+	// Legacy receipt-only record (height 3 has no alias for legacyHash) to verify preservation.
 	legacyHash := tcommon.HexToHash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	if err := rawdb.WriteTransactionInfo(mem, legacyHash[:], &corepb.TransactionInfo{
 		Id:          legacyHash[:],
@@ -10092,5 +10092,240 @@ func TestTronBackend_Round23DurableIdentityErrorPropagationAndReorgTrace(t *test
 		if err == nil || got != nil || !strings.Contains(err.Error(), "number and hash do not match") {
 			t.Fatalf("P2-R22-04 [%s] GetBlockBalanceTrace across reorg = (%+v, %v), want mismatch rejection (never relabel B as A)", tc.name, got, err)
 		}
+	}
+}
+
+type round24ColdChainIndex struct {
+	txs       map[tcommon.Hash]uint64
+	positions map[tcommon.Hash]rawdb.ChainIndexTxLookup
+}
+
+func (f *round24ColdChainIndex) BlockNumberByHash(tcommon.Hash) (uint64, bool, error) {
+	return 0, false, nil
+}
+func (f *round24ColdChainIndex) TransactionBlockNumberByHash(h tcommon.Hash) (uint64, bool, error) {
+	n, ok := f.txs[h]
+	return n, ok, nil
+}
+func (f *round24ColdChainIndex) TransactionIndexByHash(h tcommon.Hash) (rawdb.ChainIndexTxLookup, bool, error) {
+	loc, ok := f.positions[h]
+	return loc, ok, nil
+}
+
+// P2-R23-01 + P2-R23-02 + P2-R23-03:
+//   - Receipt-only legacy hits consult strict tx-index first when BlockNumber == 0
+//     (rejecting ordinary-hash alias 81cf... -> block 5, rejecting inconsistent nonzero
+//     receipt heights, propagating idx/block errors, and preserving missing-block legacy
+//     receipts).
+//   - Corrupt explicit receipt IDs (0xee...) in tib-* MUST propagate on BOTH ordinary-alias
+//     (81cf...) and canonical (957d...) queries instead of being masked as a clean miss.
+//   - Cold transaction-position mismatches MUST propagate for ordinary txs at the wrong
+//     slot (Block 7 [T1, T2], cold pos (7, 1) for T1) and for non-canonical txs at the wrong
+//     slot, while recovering ONLY when the exact recorded cold slot holds the matching
+//     non-canonical tx under its canonical Java hash.
+func TestTronBackend_Round24ReceiptAliasCorruptIDAndColdPosition(t *testing.T) {
+	const (
+		ncTxHex          = "0a087002f80101f00102"
+		wantNormTxRawHex = "7002f00102f80101"
+		wantNCTxIDHex    = "957d1274e792606da4d0b4fae3cae18fadff6dc379e24532d9618c722d608103"
+	)
+
+	mem := ethrawdb.NewMemoryDatabase()
+	intercept := &auditInterceptKV{Database: mem}
+	sdb := state.NewDatabase(intercept)
+	owner := testProcessorAddr(1)
+	witness := testProcessorAddr(2)
+	_, _, err := SetupGenesisBlock(intercept, &params.Genesis{
+		Config:    params.MainnetChainConfig,
+		Timestamp: 0,
+		Accounts:  []params.GenesisAccount{{Address: owner, Balance: 50_000_000}},
+		Witnesses: []params.GenesisWitness{{Address: witness, VoteCount: 100}},
+	})
+	if err != nil {
+		t.Fatalf("SetupGenesisBlock: %v", err)
+	}
+	bc, err := NewBlockChain(intercept, sdb, params.MainnetChainConfig)
+	if err != nil {
+		t.Fatalf("NewBlockChain: %v", err)
+	}
+	defer bc.Close()
+	for n := int64(1); n <= 7; n++ {
+		blk := makeSignedBlockForAuditTest(t, n, n*3000, bc.CurrentBlock().Hash(), witness)
+		if err := bc.InsertBlock(blk); err != nil {
+			t.Fatalf("InsertBlock(%d): %v", n, err)
+		}
+	}
+
+	ncTxBytes, _ := hex.DecodeString(ncTxHex)
+	var ncTxPB corepb.Transaction
+	if err := proto.Unmarshal(ncTxBytes, &ncTxPB); err != nil {
+		t.Fatalf("unmarshal ncTx: %v", err)
+	}
+	ordinaryGoHash := types.NewTransactionFromPB(&ncTxPB).Hash()
+	canonTxHash := tcommon.HexToHash(wantNCTxIDHex)
+
+	blk5 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 5, Timestamp: 15000, WitnessAddress: witness[:]},
+		},
+		Transactions: []*corepb.Transaction{&ncTxPB},
+	})
+	if err := rawdb.WriteBlock(mem, blk5); err != nil {
+		t.Fatalf("WriteBlock(5): %v", err)
+	}
+	if err := rawdb.WriteTransactionIndex(mem, ordinaryGoHash[:], 5); err != nil {
+		t.Fatalf("WriteTransactionIndex(ordinaryGoHash): %v", err)
+	}
+	if err := rawdb.WriteTransactionIndex(mem, canonTxHash[:], 5); err != nil {
+		t.Fatalf("WriteTransactionIndex(canonTxHash): %v", err)
+	}
+
+	backend := NewTronBackend(bc, nil)
+
+	// 1. P2-R23-01: Legacy receipt-only ti-81cf with BlockNumber == 0 + hot tx-81cf -> 5 + absent tib-5
+	// MUST inspect indexed block 5 (NOT genesis!) and reject ordinary alias 81cf...
+	var tib5Key [len("tib-") + 8]byte
+	copy(tib5Key[:], "tib-")
+	binary.BigEndian.PutUint64(tib5Key[4:], 5)
+	_ = mem.Delete(tib5Key[:])
+	if err := rawdb.WriteTransactionInfo(mem, ordinaryGoHash[:], &corepb.TransactionInfo{
+		Id:          ordinaryGoHash[:],
+		BlockNumber: 0,
+		Fee:         99,
+	}); err != nil {
+		t.Fatalf("WriteTransactionInfo(81cf, block=0): %v", err)
+	}
+	if got, err := backend.GetTransactionInfoByID(ordinaryGoHash); err == nil || got != nil {
+		t.Fatalf("P2-R23-01 legacy ti-81cf (BlockNumber=0, indexed->5) GetTransactionInfoByID = (%+v, %v), want not found", got, err)
+	}
+	if got, tx, blk, _, _, err := backend.GetTransactionReceiptData(ordinaryGoHash); err != nil || got != nil || tx != nil || blk != nil {
+		t.Fatalf("P2-R23-01 legacy ti-81cf (BlockNumber=0, indexed->5) GetTransactionReceiptData = (%+v, %v, %v, %v), want all nil", got, tx, blk, err)
+	}
+
+	// Inconsistent nonzero receipt height (legacy ti BlockNumber=4 vs tx-index -> 5) MUST surface error.
+	if err := rawdb.WriteTransactionInfo(mem, canonTxHash[:], &corepb.TransactionInfo{
+		Id:          canonTxHash[:],
+		BlockNumber: 4,
+		Fee:         77,
+	}); err != nil {
+		t.Fatalf("WriteTransactionInfo(957d, block=4): %v", err)
+	}
+	if got, err := backend.GetTransactionInfoByID(canonTxHash); err == nil || got != nil || !strings.Contains(err.Error(), "does not match indexed block 5") {
+		t.Fatalf("P2-R23-01 inconsistent nonzero legacy height = (%+v, %v), want indexed-block mismatch error", got, err)
+	}
+	_ = mem.Delete(append([]byte("ti-"), ordinaryGoHash[:]...))
+	_ = mem.Delete(append([]byte("ti-"), canonTxHash[:]...))
+
+	// Genuinely missing-block legacy receipt (block 2 deleted from DB, no tx-index, BlockNumber=2 <= head)
+	// MUST still be preserved!
+	var blk2Key [len("b-") + 8]byte
+	copy(blk2Key[:], "b-")
+	binary.BigEndian.PutUint64(blk2Key[2:], 2)
+	if err := mem.Delete(blk2Key[:]); err != nil {
+		t.Fatalf("delete block 2 body: %v", err)
+	}
+	missingBlkLegacyHash := tcommon.HexToHash("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	if err := rawdb.WriteTransactionInfo(mem, missingBlkLegacyHash[:], &corepb.TransactionInfo{
+		Id:          missingBlkLegacyHash[:],
+		BlockNumber: 2,
+		Fee:         123,
+	}); err != nil {
+		t.Fatalf("WriteTransactionInfo(missing-block legacy): %v", err)
+	}
+	if got, err := backend.GetTransactionInfoByID(missingBlkLegacyHash); err != nil || got == nil || got.GetFee() != 123 {
+		t.Fatalf("P2-R23-01 missing-block legacy receipt GetTransactionInfoByID = (%+v, %v), want fee=123", got, err)
+	}
+
+	// 2. P2-R23-02: Corrupt explicit receipt ID (0xee...) in tib-5 MUST surface corruption error
+	// on BOTH ordinary-hash query (81cf...) AND canonical-hash query (957d...), never clean miss!
+	corruptID := bytes.Repeat([]byte{0xee}, 32)
+	if err := rawdb.WriteTransactionInfosByBlock(mem, 5, []*corepb.TransactionInfo{{
+		Id:          corruptID,
+		BlockNumber: 5,
+		Fee:         42,
+	}}); err != nil {
+		t.Fatalf("WriteTransactionInfosByBlock(5, corrupt 0xee): %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		hash tcommon.Hash
+	}{
+		{"ordinary_alias_81cf", ordinaryGoHash},
+		{"canonical_957d", canonTxHash},
+	} {
+		if info, err := backend.GetTransactionInfoByID(tc.hash); err == nil || info != nil || !strings.Contains(err.Error(), "does not match canonical tx") {
+			t.Fatalf("P2-R23-02 [%s] GetTransactionInfoByID(corrupt 0xee) = (%+v, %v), want canonical tx mismatch error", tc.name, info, err)
+		}
+		if info, _, _, _, _, err := backend.GetTransactionReceiptData(tc.hash); err == nil || info != nil || !strings.Contains(err.Error(), "does not match canonical tx") {
+			t.Fatalf("P2-R23-02 [%s] GetTransactionReceiptData(corrupt 0xee) = (%+v, %v), want canonical tx mismatch error", tc.name, info, err)
+		}
+	}
+
+	// 3. P2-R23-03: Cold transaction-position mismatches MUST fail closed when the exact recorded
+	// cold slot does not match (both ordinary T1 at wrong slot 1 AND non-canonical 957d at wrong
+	// slot 0), while succeeding ONLY when the exact recorded cold slot holds the matching
+	// non-canonical tx under its canonical Java hash!
+	tx1PB := &corepb.Transaction{RawData: &corepb.TransactionRaw{Timestamp: 7101, Expiration: 8101, Data: []byte{0x11}}}
+	tx2PB := &corepb.Transaction{RawData: &corepb.TransactionRaw{Timestamp: 7102, Expiration: 8102, Data: []byte{0x12}}}
+	tx1Hash := types.NewTransactionFromPB(tx1PB).Hash()
+	blk7 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 7, Timestamp: 21000, WitnessAddress: witness[:]},
+		},
+		Transactions: []*corepb.Transaction{tx1PB, tx2PB, proto.Clone(&ncTxPB).(*corepb.Transaction)},
+	})
+	if err := rawdb.WriteBlock(mem, blk7); err != nil {
+		t.Fatalf("WriteBlock(7): %v", err)
+	}
+	if err := rawdb.WriteTransactionInfosByBlock(mem, 7, []*corepb.TransactionInfo{
+		{Fee: 100, BlockNumber: 7, BlockTimeStamp: 21000},
+		{Fee: 200, BlockNumber: 7, BlockTimeStamp: 21000},
+		{Fee: 300, BlockNumber: 7, BlockTimeStamp: 21000},
+	}); err != nil {
+		t.Fatalf("WriteTransactionInfosByBlock(7): %v", err)
+	}
+	// Remove hot tx-index for canonTxHash so cold chainIndex is consulted!
+	_ = mem.Delete(append([]byte("tx-"), canonTxHash[:]...))
+
+	coldIdx := &round24ColdChainIndex{
+		txs: map[tcommon.Hash]uint64{
+			tx1Hash:     7,
+			canonTxHash: 7,
+		},
+		positions: map[tcommon.Hash]rawdb.ChainIndexTxLookup{
+			tx1Hash:     {BlockNum: 7, TxIndex: 1}, // WRONG slot: T1 is at 0, slot 1 is T2!
+			canonTxHash: {BlockNum: 7, TxIndex: 0}, // WRONG slot: ncTx is at 2, slot 0 is T1!
+		},
+	}
+	bc.chaindb.SetChainIndexReader(coldIdx)
+	defer bc.chaindb.SetChainIndexReader(nil)
+
+	// (a) Ordinary T1 with mismatched cold position (7, 1) MUST fail (never scan block 7 and return fee 100)!
+	if info, err := backend.GetTransactionInfoByID(tx1Hash); err == nil || info != nil || !strings.Contains(err.Error(), "cold transaction index position") {
+		t.Fatalf("P2-R23-03 ordinary T1 wrong cold pos (7,1) GetTransactionInfoByID = (%+v, %v), want cold position error", info, err)
+	}
+	if info, _, _, _, _, err := backend.GetTransactionReceiptData(tx1Hash); err == nil || info != nil || !strings.Contains(err.Error(), "cold transaction index position") {
+		t.Fatalf("P2-R23-03 ordinary T1 wrong cold pos (7,1) GetTransactionReceiptData = (%+v, %v), want cold position error", info, err)
+	}
+
+	// (b) Non-canonical 957d with mismatched cold position (7, 0) MUST ALSO fail!
+	if info, err := backend.GetTransactionInfoByID(canonTxHash); err == nil || info != nil || !strings.Contains(err.Error(), "cold transaction index position") {
+		t.Fatalf("P2-R23-03 non-canon 957d wrong cold pos (7,0) GetTransactionInfoByID = (%+v, %v), want cold position error", info, err)
+	}
+
+	// (c) Non-canonical 957d with EXACT matching cold position (7, 2) MUST succeed with fee 300,
+	// normalized tx raw 7002f00102f80101, and canonical info.Id == 957d...!
+	coldIdx.positions[canonTxHash] = rawdb.ChainIndexTxLookup{BlockNum: 7, TxIndex: 2}
+	infoExact, err := backend.GetTransactionInfoByID(canonTxHash)
+	if err != nil || infoExact == nil || infoExact.GetFee() != 300 || !bytes.Equal(infoExact.GetId(), canonTxHash[:]) {
+		t.Fatalf("P2-R23-03 non-canon 957d exact cold pos (7,2) GetTransactionInfoByID = (%+v, %v), want fee=300 id=%s", infoExact, err, wantNCTxIDHex)
+	}
+	rcptInfo, rcptTx, _, rcptIdx, _, err := backend.GetTransactionReceiptData(canonTxHash)
+	if err != nil || rcptInfo == nil || rcptTx == nil || rcptIdx != 2 || rcptInfo.GetFee() != 300 || !bytes.Equal(rcptInfo.GetId(), canonTxHash[:]) {
+		t.Fatalf("P2-R23-03 non-canon 957d exact cold pos (7,2) GetTransactionReceiptData = (%+v, %v, idx=%d, err=%v)", rcptInfo, rcptTx, rcptIdx, err)
+	}
+	gotRaw, _ := proto.Marshal(rcptTx.GetRawData())
+	if hex.EncodeToString(gotRaw) != wantNormTxRawHex {
+		t.Fatalf("P2-R23-03 exact cold pos normalized tx raw = %x, want %s", gotRaw, wantNormTxRawHex)
 	}
 }

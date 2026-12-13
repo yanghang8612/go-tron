@@ -4307,15 +4307,57 @@ func (b *TronBackend) lookupPendingTransactionReceiptData(txHash tcommon.Hash) (
 	return infos[txIndex], tx.Proto(), block, txIndex, infos, true, nil
 }
 
-func isRawDBTxIdentityMismatchError(err error) bool {
+func isRawDBTxByHashIdentityMismatchError(err error) bool {
+	return err != nil && strings.HasPrefix(err.Error(), "transaction not found in block ")
+}
+
+func isRawDBTxReceiptIdentityMismatchError(err error) bool {
 	if err == nil {
 		return false
 	}
 	msg := err.Error()
-	return strings.HasPrefix(msg, "transaction not found in block ") ||
-		strings.Contains(msg, "is not in the readable block body") ||
-		strings.Contains(msg, "does not match canonical tx ") ||
-		strings.Contains(msg, "does not match transaction ")
+	return strings.Contains(msg, "is not in the readable block body") ||
+		strings.Contains(msg, "does not match canonical tx ")
+}
+
+// parseRawDBColdTxPositionMismatchError parses rawdb's strict cold transaction-position
+// mismatch diagnostic ("rawdb: cold transaction index position block <N> tx <I> does not match transaction <hex>").
+// It returns (blockNum, txIndex, true) only when err matches that exact format for txHash.
+func parseRawDBColdTxPositionMismatchError(err error, txHash tcommon.Hash) (uint64, int, bool) {
+	if err == nil {
+		return 0, 0, false
+	}
+	const (
+		prefix   = "rawdb: cold transaction index position block "
+		txSep    = " tx "
+		matchSep = " does not match transaction "
+	)
+	msg := err.Error()
+	if !strings.HasPrefix(msg, prefix) {
+		return 0, 0, false
+	}
+	rest := msg[len(prefix):]
+	txPos := strings.Index(rest, txSep)
+	if txPos <= 0 {
+		return 0, 0, false
+	}
+	blkNum, errNum := strconv.ParseUint(rest[:txPos], 10, 64)
+	if errNum != nil {
+		return 0, 0, false
+	}
+	rest = rest[txPos+len(txSep):]
+	matchPos := strings.Index(rest, matchSep)
+	if matchPos <= 0 {
+		return 0, 0, false
+	}
+	txIdxU64, errIdx := strconv.ParseUint(rest[:matchPos], 10, 31)
+	if errIdx != nil {
+		return 0, 0, false
+	}
+	if rest[matchPos+len(matchSep):] != txHash.Hex() {
+		return 0, 0, false
+	}
+	return blkNum, int(txIdxU64), true
 }
 
 func blockContainsOrdinaryTxHashAlias(block *types.Block, txHash tcommon.Hash) bool {
@@ -4347,7 +4389,7 @@ func (b *TronBackend) readDurableTransactionByHashStrict(txHash tcommon.Hash) (*
 	// Only attempt canonical Java identity recovery when rawdb specifically rejected
 	// ordinary tx.Hash() membership inside a readable block; never mask storage,
 	// decode, or missing-body errors (P2-R22-03).
-	if !isRawDBTxIdentityMismatchError(err) {
+	if !isRawDBTxByHashIdentityMismatchError(err) {
 		return nil, nil, 0, false, err
 	}
 	blockNum, hasIdx, idxErr := rawdb.ReadTransactionIndexStrict(b.chain.chaindb, txHash[:])
@@ -4388,9 +4430,28 @@ func (b *TronBackend) readDurableTransactionReceiptDataStrict(txHash tcommon.Has
 			}
 			return info, types.NormalizeJavaTransactionProtoCopy(tx), block, idx, blockInfos, true, nil
 		}
-		// Legacy or cold receipt-only hit without a loaded tx: if the block body is readable
-		// and contains a non-canonical tx whose ordinary Go hash aliases txHash, reject the
-		// mismatched alias while preserving legitimate receipt-only records.
+		// Legacy or cold receipt-only hit without a loaded tx: consult the strict
+		// transaction index first so omitted receipt BlockNumber == 0 still verifies
+		// the indexed containing block rather than genesis, and reject inconsistent
+		// nonzero receipt heights while preserving genuine receipt-only records when
+		// no authoritative block body aliases txHash (P2-R23-01).
+		idxBlockNum, hasIdx, idxErr := rawdb.ReadTransactionIndexStrict(b.chain.chaindb, txHash[:])
+		if idxErr != nil {
+			return nil, nil, nil, 0, nil, false, idxErr
+		}
+		if hasIdx {
+			if info != nil && (info.BlockNumber < 0 || (info.BlockNumber > 0 && uint64(info.BlockNumber) != idxBlockNum)) {
+				return nil, nil, nil, 0, nil, false, fmt.Errorf("rawdb: transaction info block number %d does not match indexed block %d", info.BlockNumber, idxBlockNum)
+			}
+			blk, hasBlk, blkErr := rawdb.ReadBlockStrict(b.chain.chaindb, idxBlockNum)
+			if blkErr != nil {
+				return nil, nil, nil, 0, nil, false, blkErr
+			}
+			if hasBlk && blockContainsOrdinaryTxHashAlias(blk, txHash) {
+				return nil, nil, nil, 0, nil, false, nil
+			}
+			return info, nil, nil, 0, nil, true, nil
+		}
 		if info != nil && info.BlockNumber >= 0 {
 			blk, hasBlk, blkErr := rawdb.ReadBlockStrict(b.chain.chaindb, uint64(info.BlockNumber))
 			if blkErr != nil {
@@ -4405,7 +4466,8 @@ func (b *TronBackend) readDurableTransactionReceiptDataStrict(txHash tcommon.Has
 	if err == nil {
 		return nil, nil, nil, 0, nil, false, nil
 	}
-	if !isRawDBTxIdentityMismatchError(err) {
+	coldPosBlockNum, coldPosTxIdx, isColdPosMismatch := parseRawDBColdTxPositionMismatchError(err, txHash)
+	if !isColdPosMismatch && !isRawDBTxReceiptIdentityMismatchError(err) {
 		return nil, nil, nil, 0, nil, false, err
 	}
 	blockNum, hasIdx, idxErr := rawdb.ReadTransactionIndexStrict(b.chain.chaindb, txHash[:])
@@ -4415,6 +4477,9 @@ func (b *TronBackend) readDurableTransactionReceiptDataStrict(txHash tcommon.Has
 	if !hasIdx {
 		return nil, nil, nil, 0, nil, false, err
 	}
+	if isColdPosMismatch && blockNum != coldPosBlockNum {
+		return nil, nil, nil, 0, nil, false, err
+	}
 	idxBlock, hasBlock, blkErr := rawdb.ReadBlockStrict(b.chain.chaindb, blockNum)
 	if blkErr != nil {
 		return nil, nil, nil, 0, nil, false, blkErr
@@ -4422,13 +4487,37 @@ func (b *TronBackend) readDurableTransactionReceiptDataStrict(txHash tcommon.Has
 	if !hasBlock {
 		return nil, nil, nil, 0, nil, false, err
 	}
-	normTx, txIdx, found := findTransactionInCanonicalBlock(idxBlock, txHash)
-	if !found {
-		if blockContainsOrdinaryTxHashAlias(idxBlock, txHash) {
-			return nil, nil, nil, 0, nil, false, nil
+	if isColdPosMismatch {
+		// P2-R23-03: Preserve rawdb's strict cold-position check unless the EXACT
+		// recorded slot (coldPosBlockNum, coldPosTxIdx) holds a non-canonical tx whose
+		// canonical Java hash equals txHash while its ordinary Go hash differs.
+		txs := idxBlock.Transactions()
+		if coldPosTxIdx < 0 || coldPosTxIdx >= len(txs) {
+			return nil, nil, nil, 0, nil, false, err
+		}
+		cand := txs[coldPosTxIdx]
+		if cand == nil || types.CanonicalJavaTransactionHash(cand) != txHash || cand.Hash() == txHash {
+			return nil, nil, nil, 0, nil, false, err
+		}
+		infos, hasInfos, infoErr := rawdb.ReadTransactionInfosByBlockStrict(b.chain.chaindb, blockNum)
+		if infoErr != nil {
+			return nil, nil, nil, 0, nil, false, infoErr
+		}
+		if !hasInfos {
+			return nil, nil, nil, 0, nil, false, err
+		}
+		if valErr := populateCanonicalTransactionInfoIDs(blockNum, txs, infos, "read transaction info"); valErr != nil {
+			return nil, nil, nil, 0, nil, false, valErr
+		}
+		if coldPosTxIdx < len(infos) && infos[coldPosTxIdx] != nil {
+			return infos[coldPosTxIdx], types.NormalizeJavaTransaction(cand).Proto(), idxBlock, coldPosTxIdx, infos, true, nil
 		}
 		return nil, nil, nil, 0, nil, false, err
 	}
+
+	// P2-R23-02: Validate per-block receipts under canonical Java hashes BEFORE
+	// converting an identity-mismatch error into an ordinary-alias clean miss so
+	// unrelated/corrupt receipt IDs (e.g. 0xee...) are never suppressed.
 	infos, hasInfos, infoErr := rawdb.ReadTransactionInfosByBlockStrict(b.chain.chaindb, blockNum)
 	if infoErr != nil {
 		return nil, nil, nil, 0, nil, false, infoErr
@@ -4438,6 +4527,13 @@ func (b *TronBackend) readDurableTransactionReceiptDataStrict(txHash tcommon.Has
 	}
 	if valErr := populateCanonicalTransactionInfoIDs(blockNum, idxBlock.Transactions(), infos, "read transaction info"); valErr != nil {
 		return nil, nil, nil, 0, nil, false, valErr
+	}
+	normTx, txIdx, found := findTransactionInCanonicalBlock(idxBlock, txHash)
+	if !found {
+		if blockContainsOrdinaryTxHashAlias(idxBlock, txHash) {
+			return nil, nil, nil, 0, nil, false, nil
+		}
+		return nil, nil, nil, 0, nil, false, err
 	}
 	if txIdx >= 0 && txIdx < len(infos) && infos[txIdx] != nil {
 		return infos[txIdx], normTx.Proto(), idxBlock, txIdx, infos, true, nil
