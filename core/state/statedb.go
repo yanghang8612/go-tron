@@ -98,6 +98,7 @@ type StateDB struct {
 	versionedStorageCheckedVisits    uint64
 	optConflictSlotVisits            uint64
 	versionedUnbindJournalScans      uint64
+	versionedUnbindPreimageVisits    uint64
 
 	// Small encoded logical keys are borrowed only for the duration of a
 	// synchronous account-KV lookup/write. Keeping their backing arrays on the
@@ -215,6 +216,7 @@ type StateDB struct {
 	txZeroStorageSlots        []txZeroStorageSlot
 	storageOverlayEpoch       uint64
 	storageTxEpoch            uint64
+	txFinalizeEpoch           uint64
 	needStorageOptReconcile   bool
 	needContractMetaReconcile bool
 
@@ -1102,7 +1104,13 @@ type domainChangeSetCapture struct {
 	flushedKVLookupVisits        uint64
 	flushedSlotSecondaryVisits   uint64
 	deletedGenDedupChecks        uint64
+	discardFilterVisits          uint64
 	synthDisappearChecks         uint64
+	collectedOverlay             *domainChangeCollectedOverlay
+	hasPendingCollected          bool
+	pendingCollectStart          int
+	pendingCollectEnd            int
+	lastCollectedStartMark       int
 }
 
 func (s *StateDB) isUnpublishedSyntheticOwner(addr tcommon.Address, obj *stateObject) bool {
@@ -1122,10 +1130,22 @@ func (s *StateDB) isUnpublishedSyntheticOwner(addr tcommon.Address, obj *stateOb
 }
 
 func (s *StateDB) markFlushedSyntheticOwnerDirty(addr tcommon.Address) {
-	if s == nil || len(s.changeSet.flushedSyntheticOwners) == 0 {
+	if s == nil {
 		return
 	}
-	if _, ok := s.changeSet.flushedSyntheticOwners[addr]; !ok {
+	_, tracked := s.changeSet.flushedSyntheticOwners[addr]
+	if !tracked && s.changeSet.collectedOverlay != nil {
+		_, tracked = s.changeSet.collectedOverlay.syntheticOwners[addr]
+	}
+	if !tracked && s.changeSet.hasPendingCollected {
+		for _, item := range s.changeSet.pendingSyntheticOwners {
+			if item.addr == addr && !item.remove {
+				tracked = true
+				break
+			}
+		}
+	}
+	if !tracked {
 		return
 	}
 	if s.changeSet.dirtySyntheticOwners == nil {
@@ -1864,11 +1884,11 @@ func (s *StateDB) getOrCreateAccountForField(addr tcommon.Address, field Transac
 }
 
 func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObject) *stateObject {
+	if s.Error() != nil {
+		return nil
+	}
 	if obj != nil && !obj.deleted {
 		return obj
-	}
-	if obj == nil && s.Error() != nil {
-		return nil
 	}
 	nextGeneration, err := s.nextAccountKVGeneration(addr, obj)
 	if err != nil {
@@ -1891,11 +1911,11 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 			delete(s.transactionVersionedHidden, addr)
 			delete(s.transactionVersionedMissing, addr)
 			s.journal.append(hiddenObjectDisplaceChange{
-				address:            addr,
-				prevHidden:         hidden,
-				prevGen:            hidden.accountKVGeneration,
-				hasPrevGen:         true,
-				displacedAtTxEpoch: s.storageTxEpoch,
+				address:                  addr,
+				prevHidden:               hidden,
+				prevGen:                  hidden.accountKVGeneration,
+				hasPrevGen:               true,
+				displacedAtFinalizeEpoch: s.txFinalizeEpoch,
 			})
 		}
 	}
@@ -1920,7 +1940,12 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 	s.settleOversizedStorageSample(addr)
 	obj = s.newEmptyStateObject(addr)
 	obj.accountKVGeneration = nextGeneration
-	if s.transactionVersionedReader != nil {
+	if prevObj != nil && prevObj.speculativeGenOrigin == speculativeGenOriginCopied {
+		// R11-P1-02: Preserve inherited copied generation provenance across
+		// recreation so rollback to a pre-delete snapshot still rebases the
+		// copied incarnation and every descendant generation together.
+		obj.speculativeGenOrigin = speculativeGenOriginCopied
+	} else if s.transactionVersionedReader != nil {
 		obj.speculativeGenOrigin = speculativeGenOriginCreated
 	}
 	obj.blockStartLatest = prevStartLatest
@@ -1995,6 +2020,7 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 			prevStorageHighWater:      prevStorageHighWater,
 			prevDirtyStorage:          prevDirtyStorage,
 			prevDirtyStorageHighWater: prevDirtyStorageHighWater,
+			resetAtFinalizeEpoch:      s.txFinalizeEpoch,
 		})
 		obj.accountKVGenerationDirty = true
 	}
@@ -2783,6 +2809,12 @@ func (s *StateDB) RevertToSnapshot(id int) {
 	if s.journal.revertForState(s, journalLen) {
 		s.shieldedBest = shieldedBestCache{}
 	}
+	if s.changeSet.hasPendingCollected && s.journal.length() < s.changeSet.pendingCollectEnd {
+		s.changeSet.hasPendingCollected = false
+	}
+	if s.changeSet.collectedOverlay != nil && s.journal.length() < s.changeSet.collectedOverlay.validAtMark {
+		s.changeSet.collectedOverlay = nil
+	}
 	// accountChange/codeChange/contractMetaChange may delete or replace an
 	// object in stateObjects. Never retain a pointer across journal replay.
 	s.lastStateObject = nil
@@ -2807,6 +2839,7 @@ func (s *StateDB) RevertToSnapshot(id int) {
 func (s *StateDB) FinalizeTransaction() {
 	s.storageOverlayEpoch++
 	s.storageTxEpoch++
+	s.txFinalizeEpoch++
 	for _, item := range s.txZeroStorageSlots {
 		// Re-resolve the live object by address: a reverted create/recreate may
 		// have replaced or removed the object since it was recorded, so the
@@ -4586,18 +4619,19 @@ func (s *StateDB) clearConflictingDirtyStorageSlot(obj *stateObject, slot tcommo
 		return
 	}
 	prevSlot, hadSlot := obj.storage[slot]
-	delete(obj.dirtyStorage, slot)
+	obj.deleteDirtyStorageOrigin(slot)
 	delete(obj.storage, slot)
 	s.storageOverlayEpoch++
 	s.journal.append(storageOverlayClearChange{
-		address:     obj.address,
-		key:         slot,
-		rowKey:      rowKey,
-		prevOrigin:  prevOrigin,
-		prevSlot:    prevSlot,
-		hadSlot:     hadSlot,
-		prevLogical: prevSlot.value,
-		hadLogical:  hadSlot && prevSlot.value != (tcommon.Hash{}),
+		address:                obj.address,
+		key:                    slot,
+		rowKey:                 rowKey,
+		prevOrigin:             prevOrigin,
+		prevSlot:               prevSlot,
+		hadSlot:                hadSlot,
+		prevLogical:            prevSlot.value,
+		hadLogical:             hadSlot && prevSlot.value != (tcommon.Hash{}),
+		clearedAtFinalizeEpoch: s.txFinalizeEpoch,
 	})
 }
 
@@ -4824,14 +4858,21 @@ func (s *StateDB) storageAddressHash(addr tcommon.Address) tcommon.Hash {
 	return addrHash
 }
 
-// GetContract returns the contract metadata at addr.
+// GetContract returns an isolated copy of the contract metadata at addr so
+// caller mutations cannot silently diverge cached storage layout, metadata
+// byte views, or write-set extraction from the authoritative SetContract bytes
+// persisted by Commit (R11-P1-01).
 func (s *StateDB) GetContract(addr tcommon.Address) *contractpb.SmartContract {
 	s.recordContractMetadataRead(addr)
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
 	if obj == nil || obj.deleted {
 		return nil
 	}
-	return s.loadContract(obj)
+	meta := s.loadContract(obj)
+	if meta == nil {
+		return nil
+	}
+	return proto.Clone(meta).(*contractpb.SmartContract)
 }
 
 func (s *StateDB) loadContract(obj *stateObject) *contractpb.SmartContract {
@@ -4869,6 +4910,14 @@ func (s *StateDB) GetContractMetadataBytes(addr tcommon.Address) ([]byte, bool, 
 		return nil, false, nil
 	}
 	if obj.contractMetaDirty {
+		if len(obj.contractMetaEncoded) > 0 {
+			var meta contractpb.SmartContract
+			if err := statecodec.Unmarshal(obj.contractMetaEncoded, &meta); err != nil {
+				return nil, true, err
+			}
+			data, err := proto.Marshal(&meta)
+			return data, true, err
+		}
 		if obj.contractMeta == nil {
 			return nil, false, nil
 		}
@@ -5070,6 +5119,9 @@ func (s *StateDB) stageFinalContractABIHistory() error {
 	if len(s.dirtyContractMeta) == 0 {
 		return nil
 	}
+	// R11-P3-03: Sort eligible addresses deterministically before appending
+	// ABI history journal entries (matching reconcileDirtyContractMetadata).
+	addrs := make([]tcommon.Address, 0, len(s.dirtyContractMeta))
 	for addr := range s.dirtyContractMeta {
 		obj := s.stateObjects[addr]
 		if obj == nil || obj.deleted || obj.selfDestructed || !obj.contractMetaDirty || obj.contractMeta != nil {
@@ -5081,6 +5133,15 @@ func (s *StateDB) stageFinalContractABIHistory() error {
 				continue
 			}
 		}
+		addrs = append(addrs, addr)
+	}
+	if len(addrs) > 1 {
+		slices.SortFunc(addrs, func(a, b tcommon.Address) int {
+			return bytes.Compare(a[:], b[:])
+		})
+	}
+	for _, addr := range addrs {
+		obj := s.stateObjects[addr]
 		if err := s.stageContractMetadataJournal(obj, kvdomains.ContractABI, contractABIKVKey, nil, true, obj.contractMetaDirty, nil, nil); err != nil {
 			return err
 		}
@@ -7244,35 +7305,44 @@ func (s *StateDB) getStateObjectWithoutAccess(addr tcommon.Address) *stateObject
 	var obj *stateObject
 	if err != nil {
 		s.setError(fmt.Errorf("read rooted account %s: %w", addr.Hex(), err))
-	} else if ok {
+		return nil
+	}
+	if ok {
 		ownedData := bytes.Clone(data)
 		var accountKVRoot, codeHash tcommon.Hash
-		if fields, decodeErr := splitStateAccountV3(ownedData); decodeErr != nil {
+		fields, decodeErr := splitStateAccountV3(ownedData)
+		if decodeErr != nil {
 			s.setError(fmt.Errorf("decode rooted account envelope %s: %w", addr.Hex(), decodeErr))
-		} else {
-			copy(accountKVRoot[:], fields.accountKVRoot)
-			copy(codeHash[:], fields.codeHash)
-			if acc, decodeErr := types.UnmarshalAccountStorageCoreV4(fields.accountProto, addr); decodeErr != nil {
-				s.setError(fmt.Errorf("decode rooted account core %s: %w", addr.Hex(), decodeErr))
-			} else if acc.Address() != addr {
-				s.setError(fmt.Errorf("rooted account address mismatch: key %s, value %s", addr.Hex(), acc.Address().Hex()))
-			} else {
-				stateObjectCacheHydrationCounter.Inc(1)
-				obj = s.newStateObject(addr, acc)
-				// ownedData owns the immutable durable envelope bytes, so slicing
-				// fields.accountProto avoids a second heap copy for hot hydration.
-				obj.accountProto = fields.accountProto[:len(fields.accountProto):len(fields.accountProto)]
-				obj.accountProtoLoaded = true
-				obj.blockStartLatest = ownedData
-				obj.blockStartLatestExists = true
-				obj.blockStartLatestLoaded = true
-				obj.accountKVRoot = accountKVRoot
-				obj.accountKVGeneration = fields.accountKVGeneration
-				obj.accountKVGenerationDirty = false
-				obj.codeHash = codeHash
-				obj.dirtySet = s.dirtyObjects
-			}
+			return nil
 		}
+		copy(accountKVRoot[:], fields.accountKVRoot)
+		copy(codeHash[:], fields.codeHash)
+		acc, decodeErr := types.UnmarshalAccountStorageCoreV4(fields.accountProto, addr)
+		if decodeErr != nil {
+			s.setError(fmt.Errorf("decode rooted account core %s: %w", addr.Hex(), decodeErr))
+			return nil
+		}
+		if acc.Address() != addr {
+			s.setError(fmt.Errorf("rooted account address mismatch: key %s, value %s", addr.Hex(), acc.Address().Hex()))
+			return nil
+		}
+		stateObjectCacheHydrationCounter.Inc(1)
+		obj = s.newStateObject(addr, acc)
+		// ownedData owns the immutable durable envelope bytes, so slicing
+		// fields.accountProto avoids a second heap copy for hot hydration.
+		obj.accountProto = fields.accountProto[:len(fields.accountProto):len(fields.accountProto)]
+		obj.accountProtoLoaded = true
+		obj.blockStartLatest = ownedData
+		obj.blockStartLatestExists = true
+		obj.blockStartLatestLoaded = true
+		obj.accountKVRoot = accountKVRoot
+		obj.accountKVGeneration = fields.accountKVGeneration
+		obj.accountKVGenerationDirty = false
+		obj.codeHash = codeHash
+		obj.dirtySet = s.dirtyObjects
+	}
+	if s.Error() != nil {
+		return nil
 	}
 	if s.transactionVersionedReader != nil {
 		obj = s.hydrateTransactionVersionedAccount(addr, obj)

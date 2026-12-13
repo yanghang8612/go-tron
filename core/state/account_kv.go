@@ -2819,9 +2819,9 @@ func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDoma
 	}
 	s.invalidateDerivedKVKeyCache(obj.address, domain, key)
 	obj.setKVDirty(mk, entry)
-	invalidateAccountKVMaterialization(obj, domain)
+	invalidateAccountKVMaterializationForKey(obj, domain, key)
 	obj.markDirty()
-	if domain == kvdomains.ContractMetadata && len(obj.dirtyStorage) > 0 {
+	if domain == kvdomains.ContractMetadata && bytes.Equal(key, contractMetaKVKey) && len(obj.dirtyStorage) > 0 {
 		if err := s.reconcileDirtyStorageOnLayoutChange(obj); err != nil {
 			s.needStorageOptReconcile = true
 			return err
@@ -3054,9 +3054,9 @@ func (s *StateDB) deleteAccountKVForObjectWithPrevOpts(obj *stateObject, domain 
 		s.oldRewardVICache.Reset()
 	}
 	obj.setKVDirty(mk, entry)
-	invalidateAccountKVMaterialization(obj, domain)
+	invalidateAccountKVMaterializationForKey(obj, domain, key)
 	obj.markDirty()
-	if domain == kvdomains.ContractMetadata && len(obj.dirtyStorage) > 0 {
+	if domain == kvdomains.ContractMetadata && bytes.Equal(key, contractMetaKVKey) && len(obj.dirtyStorage) > 0 {
 		if err := s.reconcileDirtyStorageOnLayoutChange(obj); err != nil {
 			s.needStorageOptReconcile = true
 			return err
@@ -3186,6 +3186,7 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 		prevStorageHighWater:      obj.storageHighWater,
 		prevDirtyStorage:          obj.dirtyStorage,
 		prevDirtyStorageHighWater: obj.dirtyStorageHighWater,
+		resetAtFinalizeEpoch:      s.txFinalizeEpoch,
 	})
 	// Transfer the old namespace's maps to the journal instead of releasing
 	// them to pools: reset/revert must preserve pending SSTOREs and pre-images.

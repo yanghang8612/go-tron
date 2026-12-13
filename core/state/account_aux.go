@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"strconv"
@@ -46,10 +47,20 @@ func isAccountSplitDomain(domain kvdomains.KVDomain) bool {
 }
 
 func invalidateAccountKVMaterialization(obj *stateObject, domain kvdomains.KVDomain) {
+	invalidateAccountKVMaterializationForKey(obj, domain, contractMetaKVKey)
+}
+
+// invalidateAccountKVMaterializationForKey invalidates derived materializations
+// for domain, restricting ContractMetadata typed-intent invalidation strictly
+// to the canonical contractMetaKVKey ("meta") row (R11-P2-01).
+func invalidateAccountKVMaterializationForKey(obj *stateObject, domain kvdomains.KVDomain, key []byte) {
 	if obj == nil {
 		return
 	}
 	if domain == kvdomains.ContractMetadata {
+		if !bytes.Equal(key, contractMetaKVKey) {
+			return
+		}
 		// Generic domain writers are also allowed to replace the canonical
 		// metadata row. Drop both full and lightweight materializations so the
 		// next reader observes the dirty overlay and recomputes storage layout.

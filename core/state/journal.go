@@ -308,7 +308,7 @@ func (e *storageChange) revert(stateObjects map[tcommon.Address]*stateObject, _ 
 			obj.recordDirtyStorageOrigin(e.key, storageOrigin{})
 		}
 	} else {
-		delete(obj.dirtyStorage, e.key)
+		obj.deleteDirtyStorageOrigin(e.key)
 	}
 	obj.markDirty()
 }
@@ -343,14 +343,15 @@ func (e storageOriginReconcileChange) revert(stateObjects map[tcommon.Address]*s
 // hadLogical) and its 32-byte legacy rowKey so domain-change history emits the
 // exact transition even if the superseding physical write is a durable no-op.
 type storageOverlayClearChange struct {
-	address     tcommon.Address
-	key         tcommon.Hash
-	rowKey      tcommon.Hash
-	prevOrigin  storageOrigin
-	prevSlot    storageSlot
-	hadSlot     bool
-	prevLogical tcommon.Hash
-	hadLogical  bool
+	address                tcommon.Address
+	key                    tcommon.Hash
+	rowKey                 tcommon.Hash
+	prevOrigin             storageOrigin
+	prevSlot               storageSlot
+	hadSlot                bool
+	prevLogical            tcommon.Hash
+	hadLogical             bool
+	clearedAtFinalizeEpoch uint64
 }
 
 func (e storageOverlayClearChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
@@ -573,8 +574,8 @@ func (e kvChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tc
 		obj.invalidateLegacyDelegation(e.mapKey)
 		obj.deleteKVDirty(e.mapKey)
 	}
-	if domain, _, ok := splitKVCompositeKeyView([]byte(e.mapKey)); ok {
-		invalidateAccountKVMaterialization(obj, domain)
+	if domain, key, ok := splitKVCompositeKeyView([]byte(e.mapKey)); ok {
+		invalidateAccountKVMaterializationForKey(obj, domain, key)
 	}
 }
 
@@ -601,6 +602,7 @@ type kvResetChange struct {
 	prevStorageHighWater      int
 	prevDirtyStorage          map[tcommon.Hash]storageOrigin
 	prevDirtyStorageHighWater int
+	resetAtFinalizeEpoch      uint64
 }
 
 func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
@@ -622,17 +624,31 @@ func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, _ m
 	obj.kvDirtyHighWater = len(e.prevDirty)
 	obj.kvDirtyLiveCount = e.prevKVDirtyLiveCount
 	obj.contractMetaDirty = e.prevContractMetaDirty
-	if e.prevContractMetaDirty && len(e.prevContractMetaEncoded) > 0 {
-		var sc contractpb.SmartContract
-		if err := statecodec.Unmarshal(e.prevContractMetaEncoded, &sc); err == nil {
-			obj.contractMeta = &sc
-			obj.contractMetaEncoded = bytes.Clone(e.prevContractMetaEncoded)
+	if e.prevContractMetaDirty {
+		if len(e.prevContractMetaEncoded) > 0 {
+			var sc contractpb.SmartContract
+			if err := statecodec.Unmarshal(e.prevContractMetaEncoded, &sc); err == nil {
+				obj.contractMeta = &sc
+				obj.contractMetaEncoded = bytes.Clone(e.prevContractMetaEncoded)
+			} else if e.prevContractMeta != nil {
+				obj.contractMeta = proto.Clone(e.prevContractMeta).(*contractpb.SmartContract)
+				obj.contractMetaEncoded = nil
+			} else {
+				obj.contractMeta = nil
+				obj.contractMetaEncoded = nil
+				obj.contractMetaDirty = false
+			}
+		} else if e.prevContractMeta != nil {
+			obj.contractMeta = proto.Clone(e.prevContractMeta).(*contractpb.SmartContract)
+			obj.contractMetaEncoded = nil
 		} else {
-			obj.contractMeta = e.prevContractMeta
+			obj.contractMeta = nil
 			obj.contractMetaEncoded = nil
 		}
 	} else {
-		obj.contractMeta = e.prevContractMeta
+		// R11-P2-01: Discard cached clean metadata on reset rollback so next
+		// read reloads the authoritative row from kvDirty or durable state.
+		obj.contractMeta = nil
 		obj.contractMetaEncoded = nil
 	}
 	obj.contractRuntime = ContractRuntimeMetadata{}
@@ -668,15 +684,15 @@ func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, _ m
 // rehydration re-hides it if the active reader still reports absence, or leaves
 // it active after unbind). prevGen/hasPrevGen capture the discarded effective
 // generation so successful displacement emits inverse restorations for any
-// earlier flushed KV rows in that namespace (R10-P1-04), and displacedAtTxEpoch
-// lets revertForState finalize present-zero storage slots if FinalizeTransaction
-// ran while the object was displaced (R10-P2-05).
+// earlier flushed KV rows in that namespace (R10-P1-04), and
+// displacedAtFinalizeEpoch lets revertForState finalize present-zero storage
+// slots if FinalizeTransaction ran while the object was displaced (R11-P2-02).
 type hiddenObjectDisplaceChange struct {
-	address            tcommon.Address
-	prevHidden         *stateObject
-	prevGen            uint64
-	hasPrevGen         bool
-	displacedAtTxEpoch uint64
+	address                  tcommon.Address
+	prevHidden               *stateObject
+	prevGen                  uint64
+	hasPrevGen               bool
+	displacedAtFinalizeEpoch uint64
 }
 
 func (e hiddenObjectDisplaceChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
@@ -957,10 +973,22 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 				s.needStorageOptReconcile = true
 			}
 		case storageOverlayClearChange:
+			if e.clearedAtFinalizeEpoch != s.txFinalizeEpoch && e.hadSlot && e.prevSlot.value == (tcommon.Hash{}) && e.prevSlot.exists {
+				e.prevSlot.exists = false
+				entry = e
+			}
 			if !e.prevOrigin.reconciledOpt {
 				s.needStorageOptReconcile = true
 			}
 		case kvResetChange:
+			if e.resetAtFinalizeEpoch != s.txFinalizeEpoch && len(e.prevStorage) > 0 {
+				for slotKey := range e.prevDirtyStorage {
+					if slot, ok := e.prevStorage[slotKey]; ok && slot.value == (tcommon.Hash{}) && slot.exists {
+						slot.exists = false
+						e.prevStorage[slotKey] = slot
+					}
+				}
+			}
 			for _, origin := range e.prevDirtyStorage {
 				if !origin.reconciledOpt {
 					s.needStorageOptReconcile = true
@@ -969,7 +997,7 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 			}
 		case hiddenObjectDisplaceChange:
 			if e.prevHidden != nil {
-				if e.displacedAtTxEpoch != s.storageTxEpoch {
+				if e.displacedAtFinalizeEpoch != s.txFinalizeEpoch {
 					for slotKey := range e.prevHidden.dirtyStorage {
 						if slot, ok := e.prevHidden.storage[slotKey]; ok && slot.value == (tcommon.Hash{}) && slot.exists {
 							slot.exists = false

@@ -861,31 +861,6 @@ func (s *StateDB) StoragePreimageCount() int {
 	return len(s.storagePreimages)
 }
 
-// shiftBufferedStoragePreimageAt advances the generation of a single buffered
-// storage preimage record belonging to addr without altering journal snapshot
-// truncation boundaries.
-func (s *StateDB) shiftBufferedStoragePreimageAt(idx int, addr tcommon.Address, delta uint64) {
-	if s == nil || delta == 0 || idx < 0 || idx >= len(s.storagePreimages) {
-		return
-	}
-	if s.storagePreimages[idx].Owner == addr {
-		s.storagePreimages[idx].Generation += delta
-	}
-}
-
-// shiftAllBufferedStoragePreimages advances the generation of every buffered
-// storage preimage record for addr when no journal boundary entry exists.
-func (s *StateDB) shiftAllBufferedStoragePreimages(addr tcommon.Address, delta uint64) {
-	if s == nil || delta == 0 {
-		return
-	}
-	for i := range s.storagePreimages {
-		if s.storagePreimages[i].Owner == addr {
-			s.storagePreimages[i].Generation += delta
-		}
-	}
-}
-
 // SnapshotStoragePreimagesSince returns an owned copy of uncommitted storage
 // preimage records appended at or after mark.
 func (s *StateDB) SnapshotStoragePreimagesSince(mark int) []StoragePreimageRecord {

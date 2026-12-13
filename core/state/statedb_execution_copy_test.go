@@ -10,6 +10,8 @@ import (
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/proto"
 )
 
 // TestStateObjectCopyFieldPolicy is deliberately exhaustive. stateObject is a
@@ -87,6 +89,7 @@ func TestStateDBCopyTopLevelFieldPolicy(t *testing.T) {
 		"versionedStorageCheckedVisits":      "reset-metrics",
 		"optConflictSlotVisits":              "reset-metrics",
 		"versionedUnbindJournalScans":        "reset-metrics",
+		"versionedUnbindPreimageVisits":      "reset-metrics",
 		"trc10TokenKeyScratch":               "reset-scratch", "assetIDKeyScratch": "reset-scratch",
 		"assetBytesKeyScratch": "reset-scratch", "assetBandwidthKeyScratch": "reset-scratch",
 		"accountUint32KeyScratch": "reset-scratch", "witnessCapsuleKeys": "reset-cache",
@@ -101,7 +104,7 @@ func TestStateDBCopyTopLevelFieldPolicy(t *testing.T) {
 		"storageObservability":         "reset-metrics", "oversizedStorageSamples": "reset-metrics",
 		"loadedAccountProtoObjects": "reset-owned-copy-protos",
 		"dirtyWitnesses":            "deep-copy", "standbyWitnessVersion": "copy",
-		"txFinalizeDirty": "deep-copy", "txZeroStorageSlots": "deep-copy", "storageOverlayEpoch": "reset-cache", "storageTxEpoch": "reset-cache", "needStorageOptReconcile": "copy", "needContractMetaReconcile": "copy", "dirtyObjects": "rebuild",
+		"txFinalizeDirty": "deep-copy", "txZeroStorageSlots": "deep-copy", "storageOverlayEpoch": "reset-cache", "storageTxEpoch": "reset-cache", "txFinalizeEpoch": "reset-cache", "needStorageOptReconcile": "copy", "needContractMetaReconcile": "copy", "dirtyObjects": "rebuild",
 		"dirtyContractMeta": "rebuild", "systemRewardCycleDataDirty": "copy",
 		"accountCommitPlans": "reset-workspace", "kvEntryArena": "reset-owned-copy-values",
 		"journalLatestArena": "reset-owned-copy-values",
@@ -720,6 +723,167 @@ func TestStateDBCopiesPreservePendingSpeculativeResetProvenance(t *testing.T) {
 				t.Fatalf("detaching copy mutated source generation to %d", source.stateObjects[addr].accountKVGeneration)
 			}
 		})
+	}
+}
+
+func TestStateDBCopiesContractMetadataEncodedIndependence(t *testing.T) {
+	sdb := newTestStateDB(t)
+	addr := testAddr(0x8b)
+	metaA := &contractpb.SmartContract{
+		ContractAddress: addr.Bytes(),
+		Name:            "MetaA",
+		TrxHash:         bytes.Repeat([]byte{0x11}, 32),
+		Version:         1,
+	}
+	metaB := &contractpb.SmartContract{
+		ContractAddress: addr.Bytes(),
+		Name:            "MetaB",
+		TrxHash:         bytes.Repeat([]byte{0x22}, 32),
+		Version:         1,
+	}
+	sdb.CreateAccount(addr, corepb.AccountType_Contract)
+	sdb.SetContract(addr, metaA)
+	origEnc := bytes.Clone(sdb.stateObjects[addr].contractMetaEncoded)
+	if len(origEnc) == 0 {
+		t.Fatal("expected populated contractMetaEncoded on source")
+	}
+
+	for name, copyFn := range map[string]func() (*StateDB, error){
+		"Copy":                   sdb.Copy,
+		"CopyBlockExecutionBase": sdb.CopyBlockExecutionBase,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cp, err := copyFn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Mutating the copied encoded byte slice in place must not alias source.
+			cp.stateObjects[addr].contractMetaEncoded[0] ^= 0xff
+			if !bytes.Equal(sdb.stateObjects[addr].contractMetaEncoded, origEnc) {
+				t.Fatal("mutating copy contractMetaEncoded aliased source backing array")
+			}
+			// Re-setting contract metadata on copy must not affect source bytes/layout/GetContract.
+			cp.SetContract(addr, metaB)
+			if got := sdb.GetContract(addr); got == nil || got.Name != "MetaA" || !bytes.Equal(got.TrxHash, metaA.TrxHash) {
+				t.Fatalf("source GetContract mutated by copy SetContract: %+v", got)
+			}
+			srcRaw, srcOK, err := sdb.GetContractMetadataBytes(addr)
+			if err != nil || !srcOK {
+				t.Fatalf("source GetContractMetadataBytes=(%v,%v)", srcOK, err)
+			}
+			var srcDecoded contractpb.SmartContract
+			if err := proto.Unmarshal(srcRaw, &srcDecoded); err != nil {
+				t.Fatal(err)
+			}
+			if srcDecoded.Name != "MetaA" || !bytes.Equal(srcDecoded.TrxHash, metaA.TrxHash) {
+				t.Fatalf("source metadata bytes=%+v, want MetaA", &srcDecoded)
+			}
+			if got := cp.GetContract(addr); got == nil || got.Name != "MetaB" || !bytes.Equal(got.TrxHash, metaB.TrxHash) {
+				t.Fatalf("copy GetContract=%+v, want MetaB", got)
+			}
+		})
+	}
+}
+
+func TestStateDBCopiesPreserveProvenanceAcrossNestedRecreation(t *testing.T) {
+	for _, revertRecreation := range []bool{false, true} {
+		mode := "surviving_recreation"
+		if revertRecreation {
+			mode = "reverted_recreation"
+		}
+		for _, copyKind := range []string{"Copy", "CopyBlockExecutionBase"} {
+			t.Run(mode+"_"+copyKind, func(t *testing.T) {
+				sdb := newTestStateDB(t)
+				addr := testAddr(0x8c)
+
+				// Seed durable generation 5 with Q0=durable-gen5.
+				sdb.CreateAccount(addr, corepb.AccountType_Contract)
+				for i := 0; i < 5; i++ {
+					if err := sdb.ResetAccountKV(addr); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := sdb.SetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q0"), []byte("durable-gen5")); err != nil {
+					t.Fatal(err)
+				}
+				root, err := sdb.Commit()
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				// Speculative reader reports lower generation 1.
+				acc := types.NewAccount(addr, corepb.AccountType_Contract)
+				coreBytes, _ := acc.MarshalStorageCoreV4(addr)
+				envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+				reader := testTransactionVersionedReader{
+					{Kind: TransactionAccessAccount, Address: addr}: {
+						{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}},
+					},
+				}
+
+				source := reopenStateDB(t, root, sdb.db)
+				source.SetTransactionVersionedValueReader(reader, 2)
+				// Inherited reset bumps speculative gen 1 -> 2.
+				if err := source.ResetAccountKV(addr); err != nil {
+					t.Fatal(err)
+				}
+				if err := source.SetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q1"), []byte("inherited-reset")); err != nil {
+					t.Fatal(err)
+				}
+
+				var cp *StateDB
+				if copyKind == "Copy" {
+					cp, err = source.Copy()
+				} else {
+					cp, err = source.CopyBlockExecutionBase()
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				snap := cp.Snapshot()
+				cp.DeleteAccount(addr)
+				cp.CreateAccount(addr, corepb.AccountType_Contract)
+				if err := cp.SetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q2"), []byte("nested-recreate")); err != nil {
+					t.Fatal(err)
+				}
+				// Detach rebases inherited gen 2 -> 6 and nested recreation gen 3 -> 7.
+				cp.SetTransactionVersionedValueReader(nil, 0)
+				if got := cp.stateObjects[addr].accountKVGeneration; got != 7 {
+					t.Fatalf("after detach surviving nested recreation gen=%d, want 7", got)
+				}
+				if revertRecreation {
+					cp.RevertToSnapshot(snap)
+					if got := cp.stateObjects[addr].accountKVGeneration; got != 6 {
+						t.Fatalf("after revert nested recreation gen=%d, want 6", got)
+					}
+					if got, ok, err := cp.GetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q1")); err != nil || !ok || !bytes.Equal(got, []byte("inherited-reset")) {
+						t.Fatalf("after revert Q1=(%q,%v,%v), want inherited-reset", got, ok, err)
+					}
+				}
+				if got, ok, err := cp.GetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q0")); err != nil || ok {
+					t.Fatalf("detached copy leaked durable gen-5 Q0=(%q,%v,%v)", got, ok, err)
+				}
+				r2, err := cp.Commit()
+				if err != nil {
+					t.Fatal(err)
+				}
+				fwd := reopenStateDB(t, r2, sdb.db)
+				wantGen := uint64(7)
+				if revertRecreation {
+					wantGen = 6
+				}
+				if gotGen, ok, err := rawdb.ReadStateKVGeneration(sdb.db.DiskDB(), addr); err != nil || !ok || gotGen != wantGen {
+					t.Fatalf("committed KVGeneration=(%d,%v,%v), want %d", gotGen, ok, err, wantGen)
+				}
+				if got, ok, err := fwd.GetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q0")); err != nil || ok {
+					t.Fatalf("reopened copy leaked durable gen-5 Q0=(%q,%v,%v)", got, ok, err)
+				}
+				// Source remains completely unaffected at speculative gen 2.
+				if source.stateObjects[addr].accountKVGeneration != 2 {
+					t.Fatalf("source generation mutated to %d, want 2", source.stateObjects[addr].accountKVGeneration)
+				}
+			})
+		}
 	}
 }
 

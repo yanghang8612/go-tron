@@ -606,12 +606,36 @@ func (s *StateDB) validateTransactionWriteSetApply(writes TransactionWriteSet, d
 		if err := s.Error(); err != nil {
 			return nil, fmt.Errorf("apply transaction writes: inspect account %s: %w", key.Address.Hex(), err)
 		}
-		// R10-P2-08: Reject fresh gen-0 write-set creation whenever a durable
-		// or flushed generation counter exists (including counter 0) so
-		// reincarnated accounts fall back to serial execution instead of
-		// overwriting an allocated generation with 0.
+		// R10-P2-08 / R11-P2-05: Reject fresh gen-0 write-set creation whenever
+		// ANY durable, flushed, synthetic, or versioned generation counter or
+		// durable account envelope exists (including counter 0 or malformed
+		// versioned generation rows) so reincarnated accounts fall back to
+		// serial execution instead of overwriting an allocated generation with 0.
 		if fg, ok := s.changeSet.flushedKVGenerations[key.Address]; ok && fg.curExists {
-			return nil, fmt.Errorf("apply transaction writes: account %s has existing kv generation %d; fresh creation requires serial fallback", key.Address.Hex(), fg.curGen)
+			return nil, fmt.Errorf("apply transaction writes: account %s has existing flushed kv generation %d; fresh creation requires serial fallback", key.Address.Hex(), fg.curGen)
+		}
+		if st, ok := s.changeSet.flushedSyntheticOwners[key.Address]; ok {
+			return nil, fmt.Errorf("apply transaction writes: account %s has existing synthetic owner at generation %d; fresh creation requires serial fallback", key.Address.Hex(), st.gen)
+		}
+		if durableGen, durableExists, err := s.readDurableStateKVGeneration(key.Address); err != nil {
+			return nil, fmt.Errorf("apply transaction writes: read durable kv generation %s: %w", key.Address.Hex(), err)
+		} else if durableExists {
+			return nil, fmt.Errorf("apply transaction writes: account %s has existing durable kv generation %d; fresh creation requires serial fallback", key.Address.Hex(), durableGen)
+		}
+		if s.transactionVersionedReader != nil {
+			if _, durableAccExists, err := s.readStateAccountLatestForHydration(key.Address); err != nil {
+				return nil, fmt.Errorf("apply transaction writes: read durable account %s: %w", key.Address.Hex(), err)
+			} else if durableAccExists {
+				return nil, fmt.Errorf("apply transaction writes: account %s exists in durable state; fresh creation requires serial fallback", key.Address.Hex())
+			}
+			if vVal, _, vOK := s.readTransactionVersionedValue(TransactionAccessKey{
+				Kind: TransactionAccessAccountKVGeneration, Address: key.Address,
+			}); vOK && vVal.Exists {
+				if len(vVal.Value) != 8 {
+					return nil, fmt.Errorf("apply transaction writes: account %s has malformed versioned kv generation (len=%d)", key.Address.Hex(), len(vVal.Value))
+				}
+				return nil, fmt.Errorf("apply transaction writes: account %s has existing versioned kv generation; fresh creation requires serial fallback", key.Address.Hex())
+			}
 		}
 		if existingGen, exists, err := s.readStateKVGeneration(key.Address); err != nil {
 			return nil, fmt.Errorf("apply transaction writes: read kv generation %s: %w", key.Address.Hex(), err)

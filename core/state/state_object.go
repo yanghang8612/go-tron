@@ -704,6 +704,34 @@ func (s *stateObject) recordDirtyStorageOrigin(key tcommon.Hash, origin storageO
 	}
 }
 
+// deleteDirtyStorageOrigin removes key from dirtyStorage and keeps both
+// physical reverse indexes (optByHash and legacyByRow) synchronized so
+// transient rollbacks and cross-index clears cannot leak stale candidates
+// (R11-P3-01).
+func (s *stateObject) deleteDirtyStorageOrigin(key tcommon.Hash) {
+	if s == nil || len(s.dirtyStorage) == 0 {
+		return
+	}
+	if _, existed := s.dirtyStorage[key]; !existed {
+		return
+	}
+	delete(s.dirtyStorage, key)
+	if idx := s.dirtyStoragePhysIdx; idx != nil {
+		if idx.optByHash != nil {
+			delete(idx.optByHash, optimizedStorageSlotHash(idx.addrHash, key))
+		}
+		if idx.legacyByRow != nil {
+			rowKey := storageRowKeyWithLayout(key, idx.prefix, idx.hashSlot)
+			if bucket := idx.legacyByRow[rowKey]; len(bucket) > 0 {
+				delete(bucket, key)
+				if len(bucket) == 0 {
+					delete(idx.legacyByRow, rowKey)
+				}
+			}
+		}
+	}
+}
+
 // releaseDirtyStorage detaches the origin table after commit planning has
 // consumed it. The stateObject remains observably clean (nil map), while a
 // later contract/account can reuse the cleared bucket array.
