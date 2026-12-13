@@ -104,15 +104,23 @@ type StateDB struct {
 	// reconciliation never touches pre-binding records (R12-P2-02).
 	versionedBindJournalMark  int
 	versionedBindPreimageMark int
-	// Copy-carried effective published synthetic-owner, KV-generation, and
-	// physical KV/storage-slot baselines preserved across Copy /
+	// Copy-carried immutable effective published synthetic-owner, KV-generation,
+	// live-owner, and physical KV/storage-slot baselines preserved across Copy /
 	// CopyBlockExecutionBase (including nested copies and gen-0 synthetic
 	// owners) independently of the copied journal and history writer (R13-P1-01,
-	// R15-P1-01, R15-P2-01, R15-P3-02).
+	// R15-P1-01, R15-P2-01, R15-P3-02, R16-P1-01..03).
 	copiedPublished *copiedPublishedState
+	// Test-observable linear-work counter for snapshotCopiedPublishedState (R16-P3-03).
+	copiedPublishedSnapshotWork uint64
 	// Monotonic capture epoch retained across capture resets and commits so
 	// stale DomainChangeStage handles can never reactivate (R15-P2-05).
 	captureEpoch uint64
+	// Authoritative rollback-invalidation latch persisted on StateDB so direct
+	// implicit capture reinitialization or Copy() cannot silently bypass an
+	// invalidated accepted flush until explicitly reconstructed (R16-P2-02).
+	domainCaptureRevertedPastAccepted bool
+	domainCaptureRevertedAcceptedMark int
+	domainCaptureRevertedToMark       int
 
 	// Small encoded logical keys are borrowed only for the duration of a
 	// synchronous account-KV lookup/write. Keeping their backing arrays on the
@@ -1141,16 +1149,24 @@ type domainChangeSetCapture struct {
 	revertedPastAccepted           bool
 	revertedAcceptedMark           int
 	revertedToMark                 int
+	reconstructPrefixPending       bool
+	reconstructStartMark           int
 	captureAtCommit                bool
 	enabled                        bool
 	scratch                        *domainChangeCollectScratch
 	arena                          *domainChangeBlockArena
 	flushedPhysicalKV              map[flushedPhysicalKVKey]flushedPhysicalKVState
 	flushedKVByAddrGen             map[flushedAddrGenKey][]flushedPhysicalKVKey
+	flushedKVCleared               map[flushedAddrGenKey]bool
 	flushedStorageSlots            map[flushedStorageSlotKey]tcommon.Hash
+	flushedStorageSlotsDel         map[flushedStorageSlotKey]struct{}
 	flushedStorageSlotsByAddrGen   map[flushedAddrGenKey]map[flushedStorageSlotKey]struct{}
+	flushedStorageSlotsCleared     map[flushedAddrGenKey]struct{}
 	flushedKVGenerations           map[tcommon.Address]flushedKVGenState
 	flushedSyntheticOwners         map[tcommon.Address]flushedSyntheticOwnerState
+	flushedSyntheticOwnersDel      map[tcommon.Address]struct{}
+	flushedCopiedSynthRemoved      int
+	flushedLiveOwners              map[tcommon.Address]flushedLiveOwnerState
 	dirtySyntheticOwners           map[tcommon.Address]uint64
 	dirtySyntheticRev              uint64
 	pendingFlushedPhysicalKV       []pendingFlushedPhysicalKV
@@ -1160,8 +1176,12 @@ type domainChangeSetCapture struct {
 	pendingResetClears             []pendingFlushedGenClear
 	pendingSyntheticOwners         []pendingSyntheticOwnerUpdate
 	pendingSyntheticOwnerMap       map[tcommon.Address]pendingSyntheticOwnerUpdate
+	pendingLiveOwners              []pendingLiveOwnerUpdate
+	pendingLiveOwnerMap            map[tcommon.Address]pendingLiveOwnerUpdate
 	pendingProcessedDirtySynth     []dirtySynthEntry
 	flushedKVLookupVisits          uint64
+	copiedPhysicalKVLookups        uint64
+	copiedSynthOwnerChecks         uint64
 	flushedSlotSecondaryVisits     uint64
 	deletedGenDedupChecks          uint64
 	discardFilterVisits            uint64
@@ -1234,7 +1254,13 @@ func (s *StateDB) markFlushedSyntheticOwnerDirty(addr tcommon.Address) {
 		s.changeSet.synthDirtyLookupVisits++
 		_, tracked = s.changeSet.flushedSyntheticOwners[addr]
 	}
-	if !tracked && s.copiedPublished != nil && s.copiedPublished.syntheticCount > 0 {
+	if !tracked && len(s.changeSet.flushedSyntheticOwnersDel) > 0 {
+		s.changeSet.synthDirtyLookupVisits++
+		if _, del := s.changeSet.flushedSyntheticOwnersDel[addr]; del {
+			return
+		}
+	}
+	if !tracked && s.copiedPublished != nil && s.copiedPublished.syntheticCount > s.changeSet.flushedCopiedSynthRemoved {
 		s.changeSet.synthDirtyLookupVisits++
 		if cg, ok := s.copiedPublished.gens[addr]; ok && cg.hasSynthetic {
 			tracked = true
@@ -1700,22 +1726,39 @@ func (s *StateDB) SetDomainChangeSetWriterRange(writer ethdb.KeyValueWriter, blo
 		clear(s.domainChangeNoJournalKVs)
 		s.domainChangeNoJournalKVs = s.domainChangeNoJournalKVs[:0]
 	}
+	// R16-P2-02: Preserve rollback invalidation across implicit capture
+	// reinitialization whenever surviving journal entries remain; only explicit
+	// BeginDomainChangeJournalCaptureFromMark / BeginDomainChangeStageFromMark
+	// (or an empty journal with zero surviving entries) may clear the latch.
+	if s.domainCaptureRevertedPastAccepted && s.journal.length() == 0 {
+		s.domainCaptureRevertedPastAccepted = false
+		s.domainCaptureRevertedAcceptedMark = 0
+		s.domainCaptureRevertedToMark = 0
+	}
 	if writer == nil {
-		s.changeSet = domainChangeSetCapture{scratch: scratch}
+		s.changeSet = domainChangeSetCapture{
+			scratch:              scratch,
+			revertedPastAccepted: s.domainCaptureRevertedPastAccepted,
+			revertedAcceptedMark: s.domainCaptureRevertedAcceptedMark,
+			revertedToMark:       s.domainCaptureRevertedToMark,
+		}
 		return
 	}
 	s.changeSet = domainChangeSetCapture{
-		writer:          writer,
-		blockNum:        blockNum,
-		blockHash:       blockHash,
-		beginTxNum:      beginTxNum,
-		endTxNum:        endTxNum,
-		txNum:           endTxNum,
-		journalMark:     s.journal.length(),
-		captureAtCommit: true,
-		enabled:         true,
-		scratch:         scratch,
-		arena:           acquireDomainChangeBlockArena(),
+		writer:               writer,
+		blockNum:             blockNum,
+		blockHash:            blockHash,
+		beginTxNum:           beginTxNum,
+		endTxNum:             endTxNum,
+		txNum:                endTxNum,
+		journalMark:          s.journal.length(),
+		revertedPastAccepted: s.domainCaptureRevertedPastAccepted,
+		revertedAcceptedMark: s.domainCaptureRevertedAcceptedMark,
+		revertedToMark:       s.domainCaptureRevertedToMark,
+		captureAtCommit:      true,
+		enabled:              true,
+		scratch:              scratch,
+		arena:                acquireDomainChangeBlockArena(),
 	}
 }
 
@@ -1732,7 +1775,7 @@ func (s *StateDB) BeginDomainChangeJournalCapture(writer ethdb.KeyValueWriter, b
 // BeginDomainChangeJournalCaptureFromMark resets temporal journal capture and
 // sets its starting journal replay boundary explicitly (for example startMark=0
 // when reconstructing capture after reverting across an accepted flush,
-// R15-P2-04).
+// R15-P2-04, R16-P2-02, R16-P2-03).
 func (s *StateDB) BeginDomainChangeJournalCaptureFromMark(writer ethdb.KeyValueWriter, blockNum uint64, blockHash tcommon.Hash, beginTxNum, endTxNum uint64, startMark int) error {
 	if s == nil {
 		return nil
@@ -1740,9 +1783,19 @@ func (s *StateDB) BeginDomainChangeJournalCaptureFromMark(writer ethdb.KeyValueW
 	if startMark < 0 || startMark > s.journal.length() {
 		return fmt.Errorf("state domain change capture: invalid startMark %d for journal length %d", startMark, s.journal.length())
 	}
+	if s.domainCaptureRevertedPastAccepted && startMark > s.domainCaptureRevertedToMark {
+		return fmt.Errorf("state domain change capture: reconstruction startMark %d skips surviving work past reverted mark %d", startMark, s.domainCaptureRevertedToMark)
+	}
+	s.domainCaptureRevertedPastAccepted = false
+	s.domainCaptureRevertedAcceptedMark = 0
+	s.domainCaptureRevertedToMark = 0
 	s.SetDomainChangeSetWriterRange(writer, blockNum, blockHash, beginTxNum, endTxNum)
 	s.changeSet.captureAtCommit = false
 	s.changeSet.journalMark = startMark
+	if startMark < s.journal.length() {
+		s.changeSet.reconstructPrefixPending = true
+		s.changeSet.reconstructStartMark = startMark
+	}
 	return nil
 }
 
@@ -2963,40 +3016,63 @@ func (s *StateDB) RevertToSnapshot(id int) {
 		return
 	}
 	journalLen := s.snapshots[id]
-	if s.journal.revertForState(s, journalLen) {
-		s.shieldedBest = shieldedBestCache{}
+	if journalLen > s.journal.length() {
+		journalLen = s.journal.length()
 	}
-	if s.changeSet.hasPendingCollected && s.journal.length() < s.changeSet.pendingCollectEnd {
+	// R16-P1-03: Rewind superseded pending/overlay capture state and latch
+	// accepted-flush rollback invalidation BEFORE replaying journal reverts so
+	// durable-absent generation repair inside revertForState never observes
+	// rolled-back flushed/overlay generations (e.g. an accepted ResetAccountKV
+	// whose flush is being unwound).
+	if s.changeSet.hasPendingCollected && journalLen < s.changeSet.pendingCollectEnd {
 		s.clearPendingDomainChangeFlushState()
 	}
-	if s.changeSet.collectedOverlay != nil && s.journal.length() < s.changeSet.collectedOverlay.validAtMark {
+	if s.changeSet.collectedOverlay != nil && journalLen < s.changeSet.collectedOverlay.validAtMark {
 		// R12-P2-03: Rewind only superseded tail overlay frames above
 		// journalLen so surviving earlier collected prefix frames remain intact.
-		s.rewindCollectedOverlayToMark(s.journal.length())
+		s.rewindCollectedOverlayToMark(journalLen)
 	}
 	if s.changeSet.hasUnacceptedPreviewMark {
-		if s.journal.length() <= s.changeSet.earliestUnacceptedPreviewStart || s.journal.length() <= s.changeSet.journalMark {
+		if journalLen <= s.changeSet.earliestUnacceptedPreviewStart || journalLen <= s.changeSet.journalMark {
 			s.changeSet.hasUnacceptedPreviewMark = false
 			s.changeSet.earliestUnacceptedPreviewStart = 0
 			s.changeSet.latestUnacceptedPreviewEnd = 0
-		} else if s.journal.length() < s.changeSet.latestUnacceptedPreviewEnd {
-			s.changeSet.latestUnacceptedPreviewEnd = s.journal.length()
+		} else if journalLen < s.changeSet.latestUnacceptedPreviewEnd {
+			s.changeSet.latestUnacceptedPreviewEnd = journalLen
 		}
 	}
-	// R14-P2-08 / R15-P2-04: Clamp journalMark/flushedJournalMark so rollback
-	// never strands them ahead of journal.entries, and latch revertedPastAccepted
-	// when reverting across an accepted flush so staged/direct publication and
-	// Commit fail closed until capture is explicitly reconstructed.
+	// R14-P2-08 / R15-P2-04 / R16-P2-02 / R16-P2-03: Clamp journalMark and
+	// flushedJournalMark so rollback never strands them ahead of journal.entries,
+	// clear pending reconstruction prefix when reverted at or below its start,
+	// and latch authoritative domainCaptureRevertedPastAccepted on StateDB so
+	// staged/direct publication, implicit reinit, Copy(), and Commit all fail
+	// closed until explicitly reconstructed.
+	if s.changeSet.reconstructPrefixPending && journalLen <= s.changeSet.reconstructStartMark {
+		s.changeSet.reconstructPrefixPending = false
+		s.changeSet.reconstructStartMark = 0
+	}
+	if s.domainCaptureRevertedPastAccepted && journalLen < s.domainCaptureRevertedToMark {
+		s.domainCaptureRevertedToMark = journalLen
+		s.changeSet.revertedToMark = journalLen
+	}
 	if s.changeSet.enabled && !s.changeSet.captureAtCommit {
-		if s.journal.length() < s.changeSet.flushedJournalMark {
+		if journalLen < s.changeSet.flushedJournalMark {
+			s.domainCaptureRevertedPastAccepted = true
+			if s.changeSet.flushedJournalMark > s.domainCaptureRevertedAcceptedMark {
+				s.domainCaptureRevertedAcceptedMark = s.changeSet.flushedJournalMark
+			}
+			s.domainCaptureRevertedToMark = journalLen
 			s.changeSet.revertedPastAccepted = true
-			s.changeSet.revertedAcceptedMark = s.changeSet.flushedJournalMark
-			s.changeSet.revertedToMark = s.journal.length()
-			s.changeSet.flushedJournalMark = s.journal.length()
+			s.changeSet.revertedAcceptedMark = s.domainCaptureRevertedAcceptedMark
+			s.changeSet.revertedToMark = s.domainCaptureRevertedToMark
+			s.changeSet.flushedJournalMark = journalLen
 		}
-		if s.journal.length() < s.changeSet.journalMark {
-			s.changeSet.journalMark = s.journal.length()
+		if journalLen < s.changeSet.journalMark {
+			s.changeSet.journalMark = journalLen
 		}
+	}
+	if s.journal.revertForState(s, journalLen) {
+		s.shieldedBest = shieldedBestCache{}
 	}
 	if s.versionedBindJournalMark > s.journal.length() {
 		s.versionedBindJournalMark = s.journal.length()
@@ -5490,6 +5566,7 @@ func (s *StateDB) SelfDestruct(addr tcommon.Address) {
 		hasPrevDirty:  true,
 		prevDirty:     prevObjDirty,
 		prevCodeDirty: prevCodeDirty,
+		fromDelete:    true,
 	})
 	s.journal.append(contractMetaChange{
 		address:       addr,
@@ -5549,6 +5626,7 @@ func (s *StateDB) DeleteAccount(addr tcommon.Address) {
 		hasPrevDirty:  true,
 		prevDirty:     prevObjDirty,
 		prevCodeDirty: prevCodeDirty,
+		fromDelete:    true,
 	})
 	s.journal.append(contractMetaChange{
 		address:       addr,
@@ -5600,6 +5678,9 @@ func (s *StateDB) HasSelfDestructed(addr tcommon.Address) bool {
 // DynamicProperties remains a separately-owned execution component; callers
 // that execute against a copy must install dynProps.Copy() before mutation.
 func (s *StateDB) Copy() (*StateDB, error) {
+	if s.domainCaptureRevertedPastAccepted || s.changeSet.revertedPastAccepted {
+		return nil, fmt.Errorf("state copy blocked: domain change capture invalidated by snapshot revert to journal mark %d below accepted mark %d; reconstruct capture before copying", s.domainCaptureRevertedToMark, s.domainCaptureRevertedAcceptedMark)
+	}
 	// CommitScope can retain several committed-but-not-yet-flushed latest-domain
 	// batches. A read-only copy must share those read views; falling back to the
 	// physical index would silently execute against an older head. Copy callers
@@ -5631,6 +5712,9 @@ func (s *StateDB) Copy() (*StateDB, error) {
 // before publishing the source block's latest-domain writes; ordinary Copy
 // retains its unrestricted deep-copy semantics for RPC/debug callers.
 func (s *StateDB) CopyBlockExecutionBase() (*StateDB, error) {
+	if s.domainCaptureRevertedPastAccepted || s.changeSet.revertedPastAccepted {
+		return nil, fmt.Errorf("state execution copy blocked: domain change capture invalidated by snapshot revert to journal mark %d below accepted mark %d; reconstruct capture before copying", s.domainCaptureRevertedToMark, s.domainCaptureRevertedAcceptedMark)
+	}
 	cp := s.newCopyBase(len(s.dirtyObjects))
 	copied := 0
 	for addr := range s.dirtyObjects {
@@ -5761,11 +5845,12 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 
 // snapshotCopiedPublishedState captures the effective published KV-generation,
 // live-owner incarnation, synthetic-owner, physical KV, and storage-slot
-// baselines in chronological layer order (copied -> flushed -> overlay ->
-// non-earlier pending) in O(N + M) time so Copy / CopyBlockExecutionBase
-// preserve generation identity and fresh-capture history without promoting
-// reader-hydrated/speculative live generations (R13-P1-01, R14-P1-02,
-// R14-P2-01, R14-P2-02, R15-P1-01, R15-P2-01, R15-P3-02). Returns nil with zero
+// baselines in chronological layer order (immutable copied -> flushed ->
+// overlay -> non-earlier pending) in O(N + M) time so Copy /
+// CopyBlockExecutionBase preserve generation identity and fresh-capture history
+// without promoting reader-hydrated, speculative, or unpublished material
+// objects into published ownership (R13-P1-01, R14-P1-02, R14-P2-01, R14-P2-02,
+// R15-P1-01, R15-P2-01, R15-P3-02, R16-P1-01..03). Returns nil with zero
 // allocations when empty.
 func (s *StateDB) snapshotCopiedPublishedState() *copiedPublishedState {
 	if s == nil {
@@ -5776,70 +5861,104 @@ func (s *StateDB) snapshotCopiedPublishedState() *copiedPublishedState {
 	prev := s.copiedPublished
 	hasCopied := prev != nil && (len(prev.gens) > 0 || len(prev.physicalKV) > 0 || len(prev.storageSlots) > 0)
 	hasFlushed := len(s.changeSet.flushedKVGenerations) > 0 || len(s.changeSet.flushedSyntheticOwners) > 0 ||
-		len(s.changeSet.flushedPhysicalKV) > 0 || len(s.changeSet.flushedStorageSlots) > 0
+		len(s.changeSet.flushedSyntheticOwnersDel) > 0 || len(s.changeSet.flushedLiveOwners) > 0 ||
+		len(s.changeSet.flushedPhysicalKV) > 0 || len(s.changeSet.flushedKVCleared) > 0 ||
+		len(s.changeSet.flushedStorageSlots) > 0 || len(s.changeSet.flushedStorageSlotsDel) > 0 ||
+		len(s.changeSet.flushedStorageSlotsCleared) > 0
 	hasOv := ov != nil && (len(ov.kvGenerations) > 0 || len(ov.syntheticOwners) > 0 || len(ov.syntheticOwnersDel) > 0 ||
+		len(ov.liveOwners) > 0 ||
 		len(ov.physicalKV) > 0 || len(ov.kvCleared) > 0 ||
 		len(ov.storageSlots) > 0 || len(ov.storageSlotsDel) > 0 || len(ov.storageSlotsCleared) > 0)
 	hasPendingGen := usePending && len(s.changeSet.pendingFlushedGenMap) > 0
 	hasPendingSynth := usePending && len(s.changeSet.pendingSyntheticOwnerMap) > 0
+	hasPendingLive := usePending && len(s.changeSet.pendingLiveOwnerMap) > 0
 	hasPendingKV := usePending && (len(s.changeSet.pendingFlushedPhysicalKV) > 0 || len(s.changeSet.pendingResetClears) > 0)
 	hasPendingSlots := usePending && (len(s.changeSet.pendingFlushedSlots) > 0 || len(s.changeSet.pendingResetClears) > 0)
-	if !hasCopied && !hasFlushed && !hasOv && !hasPendingGen && !hasPendingSynth && !hasPendingKV && !hasPendingSlots {
+	if !hasCopied && !hasFlushed && !hasOv && !hasPendingGen && !hasPendingSynth && !hasPendingLive && !hasPendingKV && !hasPendingSlots {
 		return nil
 	}
 
 	out := &copiedPublishedState{}
 
-	// Phase 1: Resolve generation & synthetic-owner occupancy in chronological layer order.
+	// Phase 1: Resolve generation, synthetic-owner, and published live-owner
+	// occupancy in strict chronological layer order.
 	hasGenInputs := (prev != nil && len(prev.gens) > 0) ||
 		len(s.changeSet.flushedKVGenerations) > 0 || len(s.changeSet.flushedSyntheticOwners) > 0 ||
-		(ov != nil && (len(ov.kvGenerations) > 0 || len(ov.syntheticOwners) > 0 || len(ov.syntheticOwnersDel) > 0)) ||
-		hasPendingGen || hasPendingSynth
+		len(s.changeSet.flushedSyntheticOwnersDel) > 0 || len(s.changeSet.flushedLiveOwners) > 0 ||
+		(ov != nil && (len(ov.kvGenerations) > 0 || len(ov.syntheticOwners) > 0 || len(ov.syntheticOwnersDel) > 0 || len(ov.liveOwners) > 0)) ||
+		hasPendingGen || hasPendingSynth || hasPendingLive
 	if hasGenInputs {
 		addrs := make(map[tcommon.Address]struct{},
-			len(s.changeSet.flushedKVGenerations)+len(s.changeSet.flushedSyntheticOwners)+4)
+			len(s.changeSet.flushedKVGenerations)+len(s.changeSet.flushedSyntheticOwners)+len(s.changeSet.flushedLiveOwners)+4)
 		if prev != nil {
 			for addr := range prev.gens {
 				addrs[addr] = struct{}{}
+				s.copiedPublishedSnapshotWork++
 			}
 		}
 		for addr := range s.changeSet.flushedKVGenerations {
 			addrs[addr] = struct{}{}
+			s.copiedPublishedSnapshotWork++
 		}
 		for addr := range s.changeSet.flushedSyntheticOwners {
 			addrs[addr] = struct{}{}
+			s.copiedPublishedSnapshotWork++
+		}
+		for addr := range s.changeSet.flushedSyntheticOwnersDel {
+			addrs[addr] = struct{}{}
+			s.copiedPublishedSnapshotWork++
+		}
+		for addr := range s.changeSet.flushedLiveOwners {
+			addrs[addr] = struct{}{}
+			s.copiedPublishedSnapshotWork++
 		}
 		if ov != nil {
 			for addr := range ov.kvGenerations {
 				addrs[addr] = struct{}{}
+				s.copiedPublishedSnapshotWork++
 			}
 			for addr := range ov.syntheticOwners {
 				addrs[addr] = struct{}{}
+				s.copiedPublishedSnapshotWork++
 			}
 			for addr := range ov.syntheticOwnersDel {
 				addrs[addr] = struct{}{}
+				s.copiedPublishedSnapshotWork++
+			}
+			for addr := range ov.liveOwners {
+				addrs[addr] = struct{}{}
+				s.copiedPublishedSnapshotWork++
 			}
 		}
 		if hasPendingGen {
 			for addr := range s.changeSet.pendingFlushedGenMap {
 				addrs[addr] = struct{}{}
+				s.copiedPublishedSnapshotWork++
 			}
 		}
 		if hasPendingSynth {
 			for addr := range s.changeSet.pendingSyntheticOwnerMap {
 				addrs[addr] = struct{}{}
+				s.copiedPublishedSnapshotWork++
+			}
+		}
+		if hasPendingLive {
+			for addr := range s.changeSet.pendingLiveOwnerMap {
+				addrs[addr] = struct{}{}
+				s.copiedPublishedSnapshotWork++
 			}
 		}
 		if len(addrs) > 0 {
 			out.gens = make(map[tcommon.Address]copiedPublishedGenInfo, len(addrs))
 			for addr := range addrs {
+				s.copiedPublishedSnapshotWork++
 				var (
 					hasGen       bool
 					gen          uint64
 					hasSynthetic bool
 					synthetic    flushedSyntheticOwnerState
-					prevLive     bool
-					prevLiveGen  uint64
+					liveOwner    bool
+					liveOwnerGen uint64
 				)
 				if prev != nil {
 					if cg, ok := prev.gens[addr]; ok {
@@ -5851,31 +5970,31 @@ func (s *StateDB) snapshotCopiedPublishedState() *copiedPublishedState {
 							hasSynthetic = true
 							synthetic = cloneFlushedSyntheticOwnerState(cg.synthetic)
 						}
-						prevLive = cg.liveOwner
-						prevLiveGen = cg.liveOwnerGen
+						liveOwner = cg.liveOwner
+						liveOwnerGen = cg.liveOwnerGen
 					}
 				}
 				if fg, ok := s.changeSet.flushedKVGenerations[addr]; ok {
 					hasGen = fg.curExists
 					gen = fg.curGen
 				}
-				if ov != nil {
-					if fg, ok := ov.kvGenerations[addr]; ok {
-						hasGen = fg.curExists
-						gen = fg.curGen
-					}
-				}
-				if hasPendingGen {
-					if item, ok := s.changeSet.pendingFlushedGenMap[addr]; ok {
-						hasGen = item.nextExists
-						gen = item.nextGen
-					}
+				if _, del := s.changeSet.flushedSyntheticOwnersDel[addr]; del {
+					hasSynthetic = false
+					synthetic = flushedSyntheticOwnerState{}
 				}
 				if st, ok := s.changeSet.flushedSyntheticOwners[addr]; ok {
 					hasSynthetic = true
 					synthetic = cloneFlushedSyntheticOwnerState(st)
 				}
+				if lo, ok := s.changeSet.flushedLiveOwners[addr]; ok {
+					liveOwner = lo.live
+					liveOwnerGen = lo.gen
+				}
 				if ov != nil {
+					if fg, ok := ov.kvGenerations[addr]; ok {
+						hasGen = fg.curExists
+						gen = fg.curGen
+					}
 					if _, del := ov.syntheticOwnersDel[addr]; del {
 						hasSynthetic = false
 						synthetic = flushedSyntheticOwnerState{}
@@ -5884,46 +6003,64 @@ func (s *StateDB) snapshotCopiedPublishedState() *copiedPublishedState {
 						hasSynthetic = true
 						synthetic = cloneFlushedSyntheticOwnerState(st)
 					}
+					if lo, ok := ov.liveOwners[addr]; ok {
+						liveOwner = lo.live
+						liveOwnerGen = lo.gen
+					}
+				}
+				if hasPendingGen {
+					if item, ok := s.changeSet.pendingFlushedGenMap[addr]; ok {
+						hasGen = item.nextExists
+						gen = item.nextGen
+					}
 				}
 				if hasPendingSynth {
 					if item, ok := s.changeSet.pendingSyntheticOwnerMap[addr]; ok {
 						if item.remove {
 							hasSynthetic = false
 							synthetic = flushedSyntheticOwnerState{}
+							if item.evictIfNonMaterial {
+								liveOwner = false
+								liveOwnerGen = 0
+							}
 						} else {
 							hasSynthetic = true
 							synthetic = cloneFlushedSyntheticOwnerState(item.state)
+							liveOwner = true
+							liveOwnerGen = item.state.gen
 						}
 					}
 				}
-				if !hasGen && !hasSynthetic {
+				if hasPendingLive {
+					if item, ok := s.changeSet.pendingLiveOwnerMap[addr]; ok {
+						liveOwner = item.state.live
+						liveOwnerGen = item.state.gen
+					}
+				}
+				// R16-P1-01 / R16-P1-02: Never infer published liveOwner=true from
+				// current mutable object materiality (e.g., an unpublished KV write
+				// over a deleted counter). Only clear liveOwner when a previously
+				// live published owner has been locally deleted/self-destructed.
+				if liveOwner {
+					obj := s.stateObjects[addr]
+					if obj == nil && len(s.transactionVersionedHidden) > 0 {
+						obj = s.transactionVersionedHidden[addr]
+					}
+					if obj != nil && (obj.deleted || obj.selfDestructed) {
+						liveOwner = false
+						liveOwnerGen = 0
+					}
+				}
+				if !hasGen && !hasSynthetic && !liveOwner {
 					continue
 				}
 				info := copiedPublishedGenInfo{
 					hasGen:       hasGen,
 					gen:          gen,
+					liveOwner:    liveOwner,
+					liveOwnerGen: liveOwnerGen,
 					hasSynthetic: hasSynthetic,
 					synthetic:    synthetic,
-				}
-				// R15-P1-01: Derive liveOwnerGen strictly from the resolved
-				// published boundary (never from reader-hydrated or speculative
-				// obj.accountKVGeneration), checking both live stateObjects and
-				// versioned-hidden live overlays.
-				obj := s.stateObjects[addr]
-				if obj == nil && len(s.transactionVersionedHidden) > 0 {
-					obj = s.transactionVersionedHidden[addr]
-				}
-				if obj != nil && !obj.deleted && !obj.selfDestructed && stateObjectHasMaterialLocalState(obj) {
-					if hasSynthetic {
-						info.liveOwner = true
-						info.liveOwnerGen = synthetic.gen
-					} else if hasGen {
-						info.liveOwner = true
-						info.liveOwnerGen = gen
-					} else if prevLive {
-						info.liveOwner = true
-						info.liveOwnerGen = prevLiveGen
-					}
 				}
 				if info.hasSynthetic {
 					out.syntheticCount++
@@ -5936,13 +6073,14 @@ func (s *StateDB) snapshotCopiedPublishedState() *copiedPublishedState {
 		}
 	}
 
-	// Phase 2: Resolve physical KV baselines in one linear pass per layer (R15-P2-01, R15-P3-02).
+	// Phase 2: Resolve physical KV baselines in one linear pass per layer (R15-P2-01, R15-P3-02, R16-P1-03).
 	hasKVInputs := (prev != nil && len(prev.physicalKV) > 0) ||
 		len(s.changeSet.flushedPhysicalKV) > 0 ||
 		(ov != nil && len(ov.physicalKV) > 0) ||
 		(usePending && len(s.changeSet.pendingFlushedPhysicalKV) > 0)
 	if hasKVInputs {
 		putKV := func(fk flushedPhysicalKVKey, st flushedPhysicalKVState) {
+			s.copiedPublishedSnapshotWork++
 			if out.physicalKV == nil {
 				out.physicalKV = make(map[flushedPhysicalKVKey]flushedPhysicalKVState, 8)
 				out.kvByAddrGen = make(map[flushedAddrGenKey]map[flushedPhysicalKVKey]struct{}, 4)
@@ -5962,6 +6100,7 @@ func (s *StateDB) snapshotCopiedPublishedState() *copiedPublishedState {
 				return
 			}
 			for fk := range keys {
+				s.copiedPublishedSnapshotWork++
 				if preserveRT && fk.domain == kvdomains.ContractRuntimeState && fk.key == string(contractStateKVKey) {
 					continue
 				}
@@ -5976,6 +6115,9 @@ func (s *StateDB) snapshotCopiedPublishedState() *copiedPublishedState {
 			for fk, st := range prev.physicalKV {
 				putKV(fk, cloneFlushedPhysicalKVState(st))
 			}
+		}
+		for ag, keepRT := range s.changeSet.flushedKVCleared {
+			clearKVAddrGen(ag, keepRT)
 		}
 		for fk, st := range s.changeSet.flushedPhysicalKV {
 			putKV(fk, cloneFlushedPhysicalKVState(st))
@@ -5994,6 +6136,7 @@ func (s *StateDB) snapshotCopiedPublishedState() *copiedPublishedState {
 			}
 			for _, item := range s.changeSet.pendingFlushedPhysicalKV {
 				if st, ok := out.physicalKV[item.key]; ok {
+					s.copiedPublishedSnapshotWork++
 					st.curExists = item.nextExists
 					st.curVal = bytes.Clone(item.nextVal)
 					out.physicalKV[item.key] = st
@@ -6022,13 +6165,14 @@ func (s *StateDB) snapshotCopiedPublishedState() *copiedPublishedState {
 		}
 	}
 
-	// Phase 3: Resolve flushed storage-slot indexes in one linear pass per layer (R15-P2-01).
+	// Phase 3: Resolve flushed storage-slot indexes in one linear pass per layer (R15-P2-01, R16-P1-03).
 	hasSlotInputs := (prev != nil && len(prev.storageSlots) > 0) ||
 		len(s.changeSet.flushedStorageSlots) > 0 ||
 		(ov != nil && len(ov.storageSlots) > 0) ||
 		(usePending && len(s.changeSet.pendingFlushedSlots) > 0)
 	if hasSlotInputs {
 		putSlot := func(sk flushedStorageSlotKey, rowKey tcommon.Hash) {
+			s.copiedPublishedSnapshotWork++
 			if out.storageSlots == nil {
 				out.storageSlots = make(map[flushedStorageSlotKey]tcommon.Hash, 8)
 				out.storageSlotsByAddrGen = make(map[flushedAddrGenKey]map[flushedStorageSlotKey]struct{}, 4)
@@ -6043,6 +6187,7 @@ func (s *StateDB) snapshotCopiedPublishedState() *copiedPublishedState {
 			slots[sk] = struct{}{}
 		}
 		delSlot := func(sk flushedStorageSlotKey) {
+			s.copiedPublishedSnapshotWork++
 			delete(out.storageSlots, sk)
 			ag := flushedAddrGenKey{addr: sk.addr, gen: sk.gen}
 			if slots := out.storageSlotsByAddrGen[ag]; len(slots) > 0 {
@@ -6055,6 +6200,7 @@ func (s *StateDB) snapshotCopiedPublishedState() *copiedPublishedState {
 		clearSlotsAddrGen := func(ag flushedAddrGenKey) {
 			if slots := out.storageSlotsByAddrGen[ag]; len(slots) > 0 {
 				for sk := range slots {
+					s.copiedPublishedSnapshotWork++
 					delete(out.storageSlots, sk)
 				}
 				delete(out.storageSlotsByAddrGen, ag)
@@ -6064,6 +6210,12 @@ func (s *StateDB) snapshotCopiedPublishedState() *copiedPublishedState {
 			for sk, rowKey := range prev.storageSlots {
 				putSlot(sk, rowKey)
 			}
+		}
+		for ag := range s.changeSet.flushedStorageSlotsCleared {
+			clearSlotsAddrGen(ag)
+		}
+		for sk := range s.changeSet.flushedStorageSlotsDel {
+			delSlot(sk)
 		}
 		for sk, rowKey := range s.changeSet.flushedStorageSlots {
 			putSlot(sk, rowKey)
@@ -7123,8 +7275,8 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	if s.transactionVersionedReader != nil || len(s.transactionVersionedHidden) > 0 {
 		return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked by active versioned reader or %d unresolved versioned-hidden overlays", len(s.transactionVersionedHidden))
 	}
-	if s.changeSet.enabled && s.changeSet.revertedPastAccepted {
-		return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: domain change capture invalidated by snapshot revert to journal mark %d below accepted mark %d; reconstruct capture before commit", s.changeSet.revertedToMark, s.changeSet.revertedAcceptedMark)
+	if s.domainCaptureRevertedPastAccepted || (s.changeSet.enabled && s.changeSet.revertedPastAccepted) {
+		return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: domain change capture invalidated by snapshot revert to journal mark %d below accepted mark %d; reconstruct capture before commit", s.domainCaptureRevertedToMark, s.domainCaptureRevertedAcceptedMark)
 	}
 	last := time.Now()
 	mark := func(phase *time.Duration) {
@@ -8308,22 +8460,19 @@ func (s *StateDB) hasJournaledAccount(addr tcommon.Address) bool {
 	}
 }
 
-// effectiveCommitStoragePreimages filters out rollback-only future-generation
-// preimages when a terminal deletion survives commit (R15-P3-01), while
-// returning s.storagePreimages directly with zero allocations in the common
-// path.
+// effectiveCommitStoragePreimages filters out rollback-only terminal-delete
+// preimages whose specific deletion was never reverted (R15-P3-01, R16-P3-01,
+// R16-P3-02), while returning s.storagePreimages directly with zero
+// allocations in the common path.
 func (s *StateDB) effectiveCommitStoragePreimages() []StoragePreimageRecord {
 	if s == nil || len(s.storagePreimages) == 0 {
 		return nil
 	}
 	hasDrop := false
 	for i := range s.storagePreimages {
-		rec := &s.storagePreimages[i]
-		if rec.terminalDeleteRollbackOnly {
-			if obj := s.stateObjects[rec.Owner]; obj == nil || obj.deleted || obj.selfDestructed {
-				hasDrop = true
-				break
-			}
+		if s.storagePreimages[i].terminalDeleteRollbackOnly {
+			hasDrop = true
+			break
 		}
 	}
 	if !hasDrop {
@@ -8333,9 +8482,7 @@ func (s *StateDB) effectiveCommitStoragePreimages() []StoragePreimageRecord {
 	for i := range s.storagePreimages {
 		rec := s.storagePreimages[i]
 		if rec.terminalDeleteRollbackOnly {
-			if obj := s.stateObjects[rec.Owner]; obj == nil || obj.deleted || obj.selfDestructed {
-				continue
-			}
+			continue
 		}
 		out = append(out, rec)
 	}
@@ -8346,6 +8493,9 @@ func (s *StateDB) resetJournal() {
 	s.journal.reset()
 	s.journalLatestArena.reset()
 	s.copiedPublished = nil
+	s.domainCaptureRevertedPastAccepted = false
+	s.domainCaptureRevertedAcceptedMark = 0
+	s.domainCaptureRevertedToMark = 0
 	if len(s.domainChangeNoJournalAccounts) > 0 {
 		clear(s.domainChangeNoJournalAccounts)
 		s.domainChangeNoJournalAccounts = s.domainChangeNoJournalAccounts[:0]

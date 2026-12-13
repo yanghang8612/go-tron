@@ -378,18 +378,20 @@ func (e storageOverlayClearChange) revert(stateObjects map[tcommon.Address]*stat
 
 // codeChange records a code change for revert.
 type codeChange struct {
-	address                tcommon.Address
-	prevCode               []byte
-	prevHash               tcommon.Hash
-	prevLatest             []byte
-	hasPrevDirty           bool
-	prevDirty              bool
-	prevCodeDirty          bool
-	prevAccountDirty       bool
-	prevCreated            bool
-	prevGenDirty           bool
-	prevLocalAccountFields uint32
-	prevSyntheticCandidate bool
+	address                  tcommon.Address
+	prevCode                 []byte
+	prevHash                 tcommon.Hash
+	prevLatest               []byte
+	hasPrevDirty             bool
+	prevDirty                bool
+	prevCodeDirty            bool
+	prevAccountDirty         bool
+	prevCreated              bool
+	prevGenDirty             bool
+	prevLocalAccountFields   uint32
+	prevSyntheticCandidate   bool
+	fromDelete               bool
+	promoteRollbackPreimages []int
 }
 
 func (e codeChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
@@ -467,8 +469,9 @@ func (e contractMetaChange) revert(stateObjects map[tcommon.Address]*stateObject
 
 // selfDestructChange records a self-destruct for revert.
 type selfDestructChange struct {
-	address tcommon.Address
-	prev    bool
+	address                  tcommon.Address
+	prev                     bool
+	promoteRollbackPreimages []int
 }
 
 func (e selfDestructChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
@@ -1071,6 +1074,20 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 			}
 		}
 		entry.revert(s.stateObjects, s.witnesses)
+		switch e := entry.(type) {
+		case codeChange:
+			for _, idx := range e.promoteRollbackPreimages {
+				if idx >= 0 && idx < len(s.storagePreimages) {
+					s.storagePreimages[idx].terminalDeleteRollbackOnly = false
+				}
+			}
+		case selfDestructChange:
+			for _, idx := range e.promoteRollbackPreimages {
+				if idx >= 0 && idx < len(s.storagePreimages) {
+					s.storagePreimages[idx].terminalDeleteRollbackOnly = false
+				}
+			}
+		}
 		if hasAddr {
 			s.markFlushedSyntheticOwnerDirty(addr)
 			if obj := s.stateObjects[addr]; obj == nil {
@@ -1144,7 +1161,9 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 		// while explicit reader generation overrides still take precedence below.
 		if s.Error() == nil && !obj.deleted && !obj.selfDestructed && !obj.accountKVGenerationDirty && stateObjectHasMaterialLocalState(obj) {
 			if wantGen, ok := s.recomputeDurableAbsentGeneration(addr); ok {
-				obj.accountKVGeneration = wantGen
+				if to == 0 || (!s.domainCaptureRevertedPastAccepted && !s.changeSet.revertedPastAccepted) || wantGen > obj.accountKVGeneration {
+					obj.accountKVGeneration = wantGen
+				}
 			}
 		}
 	}

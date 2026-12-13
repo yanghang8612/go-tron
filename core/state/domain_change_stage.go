@@ -36,8 +36,8 @@ func (s *StateDB) BeginDomainChangeStageWithConfig(writer ethdb.KeyValueWriter, 
 	if txRange.EndTxNum < txRange.BeginTxNum {
 		return nil, fmt.Errorf("state domain change stage: invalid tx range for block %d: [%d,%d]", txRange.BlockNum, txRange.BeginTxNum, txRange.EndTxNum)
 	}
-	if s.changeSet.revertedPastAccepted && s.journal.length() > 0 {
-		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage after snapshot revert below accepted mark %d with %d surviving journal entries; use BeginDomainChangeStageFromMark", s.changeSet.revertedAcceptedMark, s.journal.length())
+	if (s.domainCaptureRevertedPastAccepted || s.changeSet.revertedPastAccepted) && s.journal.length() > 0 {
+		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage after snapshot revert below accepted mark %d with %d surviving journal entries; use BeginDomainChangeStageFromMark", s.domainCaptureRevertedAcceptedMark, s.journal.length())
 	}
 	s.BeginDomainChangeJournalCapture(writer, txRange.BlockNum, tcommon.Hash(txRange.BlockHash), txRange.BeginTxNum, txRange.EndTxNum)
 	return &DomainChangeStage{
@@ -80,8 +80,8 @@ func (s *DomainChangeStage) checkActive() error {
 	if s.state.captureEpoch != s.captureEpoch {
 		return fmt.Errorf("state domain change stage: invalidated by capture reset or commit (stage epoch %d != state epoch %d)", s.captureEpoch, s.state.captureEpoch)
 	}
-	if s.state.changeSet.revertedPastAccepted {
-		return fmt.Errorf("state domain change stage: invalidated by snapshot revert to journal mark %d below accepted mark %d; reconstruct stage before publishing", s.state.changeSet.revertedToMark, s.state.changeSet.revertedAcceptedMark)
+	if s.state.domainCaptureRevertedPastAccepted || s.state.changeSet.revertedPastAccepted {
+		return fmt.Errorf("state domain change stage: invalidated by snapshot revert to journal mark %d below accepted mark %d; reconstruct stage before publishing", s.state.domainCaptureRevertedToMark, s.state.domainCaptureRevertedAcceptedMark)
 	}
 	return nil
 }
@@ -169,6 +169,9 @@ func (s *DomainChangeStage) CollectFinal() ([]*rawdb.StateDomainChange, StateDom
 func (s *DomainChangeStage) collectPending(mark int, txNum uint64) error {
 	if err := s.checkActive(); err != nil {
 		return err
+	}
+	if s.state.changeSet.enabled && !s.state.changeSet.captureAtCommit && s.state.changeSet.reconstructPrefixPending && mark > s.state.changeSet.reconstructStartMark {
+		return fmt.Errorf("state domain change stage: mark %d skips surviving reconstructed journal prefix starting at mark %d", mark, s.state.changeSet.reconstructStartMark)
 	}
 	if s.state.changeSet.enabled && !s.state.changeSet.captureAtCommit && s.state.hasUnacceptedPreviewBefore(mark) {
 		return fmt.Errorf("state domain change stage: mark %d skips unaccepted preview past journalMark %d", mark, s.state.changeSet.journalMark)

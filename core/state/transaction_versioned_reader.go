@@ -194,7 +194,7 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 								terminalDeleteRollbackOnly = targetPreimageGen > obj.accountKVGeneration || (!hasSynth && !hasPublishedGen)
 							}
 						}
-						if targetPreimageGen != prevGen {
+						if targetPreimageGen != prevGen || terminalDeleteRollbackOnly {
 							if rebasedGens == nil {
 								rebasedGens = make(map[tcommon.Address]rebasedGenIncarnation, 2)
 							}
@@ -543,26 +543,34 @@ func (s *StateDB) readMaxExistingIncarnationForUnbind(addr tcommon.Address, obj 
 }
 
 func (s *StateDB) recomputeDurableAbsentGeneration(addr tcommon.Address) (uint64, bool) {
-	if st, ok := s.effectiveCurrentSyntheticOwner(addr); ok {
-		return st.gen, true
-	}
-	// R14-P1-02 / R15-P1-01 / R15-P1-02: Preserve an inherited published live
-	// owner incarnation without advancing it; only absent/deleted inherited
-	// generation counters advance by +1, honoring newer chronological flushed/
-	// overlay/pending generation transitions instead of raw stale copied gens.
-	var (
-		cg    copiedPublishedGenInfo
-		hasCG bool
-	)
-	if s.copiedPublished != nil {
-		cg, hasCG = s.copiedPublished.gens[addr]
-	}
-	if hasCG && cg.liveOwner {
-		if !cg.hasSynthetic {
-			return cg.liveOwnerGen, true
+	revertedPastAccepted := s.domainCaptureRevertedPastAccepted || s.changeSet.revertedPastAccepted
+	if !revertedPastAccepted {
+		if st, ok := s.effectiveCurrentSyntheticOwner(addr); ok {
+			return st.gen, true
 		}
-		if obj := s.stateObjects[addr]; obj != nil && !obj.deleted && !obj.selfDestructed && (obj.accountDirty || obj.created || obj.codeDirty) {
-			return cg.liveOwnerGen, true
+		// R14-P1-02 / R15-P1-01 / R16-P1-01 / R16-P1-02: Preserve an actively live
+		// published owner incarnation without advancing it (both on the publishing
+		// StateDB and across nested copies), while deleted/absent published
+		// counters advance by +1.
+		if liveGen, isLive := s.effectiveLivePublishedOwner(addr); isLive {
+			if obj := s.stateObjects[addr]; obj == nil || (!obj.deleted && !obj.selfDestructed) {
+				return liveGen, true
+			}
+		}
+	} else if s.copiedPublished != nil {
+		// R16-P1-03: After rolling back across an accepted flush, local flushed*
+		// state is invalidated; consult only the immutable mark-0 copiedPublished
+		// baseline (plus durable disk below) so rolled-back generations never
+		// contaminate reverted objects.
+		if cg, ok := s.copiedPublished.gens[addr]; ok {
+			if cg.hasSynthetic {
+				return cg.synthetic.gen, true
+			}
+			if cg.liveOwner {
+				if obj := s.stateObjects[addr]; obj == nil || (!obj.deleted && !obj.selfDestructed) {
+					return cg.liveOwnerGen, true
+				}
+			}
 		}
 	}
 	durableGen, genExists, genErr := s.readDurableStateKVGeneration(addr)
@@ -570,10 +578,17 @@ func (s *StateDB) recomputeDurableAbsentGeneration(addr tcommon.Address) (uint64
 		s.setError(fmt.Errorf("reload durable kv generation %s on versioned reader unbind: %w", addr.Hex(), genErr))
 		return 0, false
 	}
-	if hasCG && !cg.liveOwner {
-		if fg, okFG := s.effectiveCurrentKVGeneration(addr); okFG {
-			if fg.curExists && (!genExists || fg.curGen > durableGen) {
+	if !revertedPastAccepted {
+		if fg, okFG := s.effectiveCurrentKVGeneration(addr); okFG && fg.curExists {
+			if !genExists || fg.curGen > durableGen {
 				durableGen = fg.curGen
+				genExists = true
+			}
+		}
+	} else if s.copiedPublished != nil {
+		if cg, ok := s.copiedPublished.gens[addr]; ok && cg.hasGen {
+			if !genExists || cg.gen > durableGen {
+				durableGen = cg.gen
 				genExists = true
 			}
 		}
@@ -940,7 +955,17 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 		if journalIdx < collectedWatermark {
 			return flushedSyntheticOwnerState{}, false
 		}
-		return s.effectiveCurrentSyntheticOwner(addr)
+		if st, ok := s.effectiveCurrentSyntheticOwner(addr); ok {
+			return st, true
+		}
+		// R16-P2-01: Preserve accepted synthetic occupancy for bound nil-prev
+		// replacements when an unaccepted disappearance preview temporarily hid
+		// the owner in pending*, while keeping prevSyntheticCandidate dynamic so
+		// promoted disappearances still resolve to absent.
+		if journalIdx >= s.changeSet.flushedJournalMark {
+			return s.acceptedSyntheticOwner(addr)
+		}
+		return flushedSyntheticOwnerState{}, false
 	}
 	rebaseAccountChangeEntry := func(e *accountChange, journalIdx int) {
 		if e == nil {
@@ -1094,6 +1119,7 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 		}
 	}
 
+	var rollbackTaggedPreimages map[tcommon.Address][]int
 	for i, entry := range s.journal.entries {
 		switch e := entry.(type) {
 		case accountChange:
@@ -1264,10 +1290,27 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 					}
 				}
 			}
+			if i >= bindJournalMark && e.fromDelete && len(rollbackTaggedPreimages) > 0 {
+				if indices := rollbackTaggedPreimages[addr]; len(indices) > 0 {
+					// R16-P3-02: Bind rollback-only terminal-delete preimages to
+					// the exact deletion entry that follows them in O(J) single pass.
+					e.promoteRollbackPreimages = append(e.promoteRollbackPreimages, indices...)
+					s.journal.entries[i] = e
+					delete(rollbackTaggedPreimages, addr)
+				}
+			}
 			if curCodeDirty == nil {
 				curCodeDirty = make(map[tcommon.Address]bool, 4)
 			}
 			curCodeDirty[addr] = true
+		case selfDestructChange:
+			if i >= bindJournalMark && !e.prev && len(rollbackTaggedPreimages) > 0 {
+				if indices := rollbackTaggedPreimages[e.address]; len(indices) > 0 {
+					e.promoteRollbackPreimages = append(e.promoteRollbackPreimages, indices...)
+					s.journal.entries[i] = e
+					delete(rollbackTaggedPreimages, e.address)
+				}
+			}
 		case contractMetaChange:
 			if i < bindJournalMark {
 				continue
@@ -1334,6 +1377,10 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 							s.storagePreimages[k].Generation = rb.toGen
 							if rb.terminalDeleteRollbackOnly {
 								s.storagePreimages[k].terminalDeleteRollbackOnly = true
+								if rollbackTaggedPreimages == nil {
+									rollbackTaggedPreimages = make(map[tcommon.Address][]int, 2)
+								}
+								rollbackTaggedPreimages[owner] = append(rollbackTaggedPreimages[owner], k)
 							}
 						}
 					}
