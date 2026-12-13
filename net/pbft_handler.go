@@ -1151,13 +1151,23 @@ func (h *PbftHandler) onCommitForSlotWithDedup(raw *corepb.PBFTMessage_Raw, rawB
 		// h.smMu unlocked across Pebble I/O (lock order: stripe -> smMu).
 		stripe.Lock()
 		h.smMu.Lock()
-		if h.slotGen[no] != curGen || (h.sync != nil && (h.sync.IsSyncing() || h.sync.IsPaused())) {
+		if h.slotGen[no] != curGen {
 			if h.persistingSlots[no] == curGen {
 				delete(h.persistingSlots, no)
 			}
 			if h.persistRetryNeeded[no] == curGen {
 				delete(h.persistRetryNeeded, no)
 			}
+			h.smMu.Unlock()
+			stripe.Unlock()
+			return
+		}
+		if h.sync != nil && (h.sync.IsSyncing() || h.sync.IsPaused()) {
+			// Match java-tron PbftMessageHandle.java:210-216,265-284: discard
+			// active voting state for this slot when rejecting persistence during
+			// sync/pause (without marking completedSlots) so a late COMMIT after
+			// sync ends cannot revive and persist the old proposal.
+			h.removeNoLock(no)
 			h.smMu.Unlock()
 			stripe.Unlock()
 			return

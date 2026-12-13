@@ -3,6 +3,7 @@ package net
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	stdnet "net"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
+	tsync "github.com/tronprotocol/go-tron/net/sync"
 	syncdl "github.com/tronprotocol/go-tron/net/sync/downloader"
 	"github.com/tronprotocol/go-tron/p2p"
 	"github.com/tronprotocol/go-tron/params"
@@ -1258,8 +1260,10 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 			t.Fatal("R3-06: unanswered chain probe did not autonomously retire peer on virtual timeout")
 		}
 
-		// Also verify Stop() cancels a live probe timer cleanly: advancing virtual
-		// time past syncChainRequestTimeout after Stop() MUST NOT close pCancel.
+		// Also verify Stop() cancels a live probe timer cleanly: capture the live
+		// timer installed in pendingChainProbes, call Stop(), verify BOTH map
+		// removal AND capturedTimer.Stop()==false BEFORE advancing virtual time,
+		// and verify advancing virtual time past timeout does NOT close pCancel.
 		bc2, bc2Peer := stdnet.Pipe()
 		defer bc2Peer.Close()
 		pCancel := p2p.NewPeer(bc2, "probe-cancel-stop:18888", false, hAuto)
@@ -1269,7 +1273,23 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 		}
 		testPeerTrySendHook.Store(&allowCancelProbe)
 		ssAuto.SendSyncChainProbe(pCancel, types.BlockID{})
+		ssAuto.mu.Lock()
+		cancelEntry, hasCancelEntry := ssAuto.pendingChainProbes[pCancel]
+		ssAuto.mu.Unlock()
+		if !hasCancelEntry || cancelEntry.timer == nil {
+			t.Fatalf("R3-06: expected live probe timer before Stop(), got hasEntry=%v entry=%+v", hasCancelEntry, cancelEntry)
+		}
+		capturedTimer := cancelEntry.timer
 		ssAuto.Stop()
+		ssAuto.mu.Lock()
+		_, stillInMap := ssAuto.pendingChainProbes[pCancel]
+		ssAuto.mu.Unlock()
+		if stillInMap {
+			t.Fatal("R3-06: Stop() did not remove pendingChainProbes entry before virtual time advanced")
+		}
+		if capturedTimer.Stop() {
+			t.Fatal("R3-06: Stop() left live probe timer running instead of cancelling it")
+		}
 		time.Sleep(syncChainRequestTimeout + time.Second)
 		synctest.Wait()
 		if pCancel.IsClosed() {
@@ -1317,6 +1337,165 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 	if !stillProbeB || pSeq.IsClosed() || psSeq.closing.Load() {
 		t.Fatalf("R3-06a: stale Probe A timeout callback disrupted Probe B or closed healthy peer: stillProbeB=%v closed=%v closing=%v",
 			stillProbeB, pSeq.IsClosed(), psSeq.closing.Load())
+	}
+
+	// R3-06a (post-validation retirement barrier): Once onChainProbeTimeout passes
+	// sequence validation and unlocks ss.mu, a late CHAIN_INVENTORY MUST NOT make
+	// the peer eligible for a replacement Probe B or real session attachment, and
+	// shutdown while parked MUST join cleanly without post-Stop delayed disconnect.
+	{
+		pRetire, closeRetire := testPeer(t, "probe-post-val-retire:18888")
+		defer closeRetire()
+		psRetire := &peerState{peer: pRetire, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 20}
+		h.mu.Lock()
+		h.peers[pRetire.ID()] = psRetire
+		h.mu.Unlock()
+		var retireSends atomic.Int32
+		countRetireProbe := func(p *p2p.Peer, code byte, _ []byte) bool {
+			if p == pRetire && code == p2p.MsgSyncBlockChain {
+				retireSends.Add(1)
+				return true
+			}
+			return false
+		}
+		testPeerTrySendHook.Store(&countRetireProbe)
+		ss.mu.Lock()
+		ss.doReset()
+		ss.mu.Unlock()
+		ss.SendSyncChainProbe(pRetire, types.BlockID{})
+		ss.mu.Lock()
+		retireSeq := ss.pendingChainProbes[pRetire].seq
+		ss.mu.Unlock()
+		if retireSends.Load() != 1 || retireSeq == 0 {
+			t.Fatalf("R3-06a retire setup failed: sends=%d seq=%d", retireSends.Load(), retireSeq)
+		}
+
+		atProbeRetire := make(chan struct{})
+		releaseProbeRetire := make(chan struct{})
+		var retireOnce sync.Once
+		retireHook := func(p *p2p.Peer) {
+			if p == pRetire {
+				retireOnce.Do(func() {
+					close(atProbeRetire)
+					<-releaseProbeRetire
+				})
+			}
+		}
+		ss.testBeforeProbeRetire.Store(&retireHook)
+		defer func() {
+			ss.testBeforeProbeRetire.Store(nil)
+			select {
+			case <-releaseProbeRetire:
+			default:
+				close(releaseProbeRetire)
+			}
+		}()
+
+		timeoutDone := make(chan struct{})
+		go func() {
+			defer close(timeoutDone)
+			ss.onChainProbeTimeout(pRetire, retireSeq)
+		}()
+		select {
+		case <-atProbeRetire:
+		case <-time.After(2 * time.Second):
+			t.Fatal("R3-06a: timed out waiting for testBeforeProbeRetire barrier")
+		}
+		ss.testBeforeProbeRetire.Store(nil)
+
+		// While parked AFTER validation and BEFORE transport retirement:
+		// 1) Late CHAIN_INVENTORY reply MUST be dropped without clearing retiring entry.
+		ss.HandleChainInventory(pRetire, probeInvPayload)
+		ss.mu.Lock()
+		retireEntry, hasRetireEntry := ss.pendingChainProbes[pRetire]
+		ss.mu.Unlock()
+		if !hasRetireEntry || !retireEntry.retiring {
+			t.Fatalf("R3-06a: late reply cleared retiring probe entry: has=%v entry=%+v", hasRetireEntry, retireEntry)
+		}
+		// 2) Replacement Probe B MUST be blocked (0 additional frames).
+		ss.SendSyncChainProbe(pRetire, types.BlockID{})
+		// 3) Real StartSyncWithReason MUST be blocked (peer not attached, 0 additional frames).
+		ss.StartSyncWithReason(pRetire, "r306a-attach-during-retire")
+		if ss.IsSyncPeer(pRetire.ID()) || retireSends.Load() != 1 {
+			t.Fatalf("R3-06a: peer reused while retiring: isSyncPeer=%v sends=%d want=1", ss.IsSyncPeer(pRetire.ID()), retireSends.Load())
+		}
+		close(releaseProbeRetire)
+		select {
+		case <-timeoutDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("R3-06a: timed out waiting for onChainProbeTimeout completion")
+		}
+		if !pRetire.IsClosed() && !psRetire.closing.Load() {
+			t.Fatal("R3-06a: released timeout callback did not retire peer")
+		}
+		ss.PeerDisconnected(pRetire)
+
+		// Shutdown while timer callback is parked at testBeforeProbeRetire MUST join
+		// the callback and avoid issuing a post-Stop delayed disconnect/close.
+		bcStopProbe := makeTestChain(t)
+		hStopProbe := NewTronHandler(bcStopProbe, txpool.New(), nil)
+		defer hStopProbe.Stop()
+		ssStopProbe := NewSyncService(bcStopProbe, hStopProbe)
+		hStopProbe.SetSyncService(ssStopProbe)
+		pRetireStop, closeRetireStop := testPeer(t, "probe-retire-stop:18888")
+		defer closeRetireStop()
+		psRetireStop := &peerState{peer: pRetireStop, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 20}
+		hStopProbe.mu.Lock()
+		hStopProbe.peers[pRetireStop.ID()] = psRetireStop
+		hStopProbe.mu.Unlock()
+		allowStopProbe := func(p *p2p.Peer, code byte, _ []byte) bool {
+			return p == pRetireStop && code == p2p.MsgSyncBlockChain
+		}
+		testPeerTrySendHook.Store(&allowStopProbe)
+		ssStopProbe.SendSyncChainProbe(pRetireStop, types.BlockID{})
+		ssStopProbe.mu.Lock()
+		stopProbeSeq := ssStopProbe.pendingChainProbes[pRetireStop].seq
+		ssStopProbe.mu.Unlock()
+
+		atStopRetire := make(chan struct{})
+		releaseStopRetire := make(chan struct{})
+		var stopRetireOnce sync.Once
+		stopRetireHook := func(p *p2p.Peer) {
+			if p == pRetireStop {
+				stopRetireOnce.Do(func() {
+					close(atStopRetire)
+					<-releaseStopRetire
+				})
+			}
+		}
+		ssStopProbe.testBeforeProbeRetire.Store(&stopRetireHook)
+		go func() {
+			ssStopProbe.runTimerCallback(func() {
+				ssStopProbe.onChainProbeTimeout(pRetireStop, stopProbeSeq)
+			})
+		}()
+		select {
+		case <-atStopRetire:
+		case <-time.After(2 * time.Second):
+			t.Fatal("R3-06a stop: timed out waiting for testBeforeProbeRetire")
+		}
+		stopProbeDone := make(chan struct{})
+		go func() {
+			defer close(stopProbeDone)
+			ssStopProbe.Stop()
+		}()
+		waitStopProbe := time.After(2 * time.Second)
+		for !ssStopProbe.stopping.Load() {
+			select {
+			case <-waitStopProbe:
+				t.Fatal("R3-06a stop: timed out waiting for Stop() to set stopping=true")
+			case <-time.After(1 * time.Millisecond):
+			}
+		}
+		close(releaseStopRetire)
+		select {
+		case <-stopProbeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("R3-06a stop: Stop() did not join parked probe timeout callback")
+		}
+		if pRetireStop.IsClosed() || psRetireStop.closing.Load() {
+			t.Fatal("R3-06a stop: parked timeout callback still disconnected peer after Stop()")
+		}
 	}
 
 	// R3-06b: Delayed StartSyncWithReason stalling before ss.mu while a pending
@@ -1399,6 +1578,87 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 	if delaySends.Load() != 0 || !rolledBackFloor {
 		t.Fatalf("R3-06b: summary tail=0 bypassed observedTip=1 floor: sends=%d rolledBack=%v", delaySends.Load(), rolledBackFloor)
 	}
+
+	// R3-06b (empty chain summary regressions): BOTH observedTip==0 and observedTip>0
+	// must reject len(summary)==0 without panicking, transmitting an illegal empty
+	// SYNC_BLOCK_CHAIN frame, installing a probe timer, or releasing recovery preservation.
+	for _, tip := range []uint64{0, 5} {
+		pEmpty, closeEmpty := testPeer(t, fmt.Sprintf("probe-empty-tip-%d:18888", tip))
+		defer closeEmpty()
+		var emptySends atomic.Int32
+		countEmpty := func(p *p2p.Peer, code byte, _ []byte) bool {
+			if p == pEmpty && code == p2p.MsgSyncBlockChain {
+				emptySends.Add(1)
+			}
+			return true
+		}
+		testPeerTrySendHook.Store(&countEmpty)
+		ss.mu.Lock()
+		ss.doReset()
+		ss.initSessionLocked(time.Now())
+		if tip > 0 {
+			if ss.peerRemoteSyncTip == nil {
+				ss.peerRemoteSyncTip = make(map[*p2p.Peer]uint64)
+			}
+			ss.peerRemoteSyncTip[pEmpty] = tip
+		} else {
+			delete(ss.peerRemoteSyncTip, pEmpty)
+		}
+		psEmpty, _ := ss.addPeerStateLocked(pEmpty)
+		psEmpty.chainRequested = true
+		psEmpty.chainSeq = 1
+		reqEmpty := outboundSyncRequest{peer: pEmpty, peerState: psEmpty, sessionGen: ss.sessionGen, reqSeq: 1, chain: true}
+		ss.stageDiskMu.Lock()
+		ss.preserveEpoch++
+		ss.preserveStagedOnStop.Store(true)
+		ss.recoveryPreserveGen = ss.sessionGen
+		ss.recoveryPreserveEpoch = ss.preserveEpoch
+		ss.stageDiskMu.Unlock()
+		ss.mu.Unlock()
+
+		ss.sendSyncBlockChainWithSummaryForReq(reqEmpty, nil)
+		ss.mu.Lock()
+		emptyRolledBack := !psEmpty.chainRequested && !psEmpty.initialSyncRequested
+		preserveIntact := ss.preserveStagedOnStop.Load()
+		ss.stageDiskMu.Lock()
+		ss.recoveryPreserveGen = 0
+		ss.recoveryPreserveEpoch = 0
+		ss.preserveStagedOnStop.Store(false)
+		ss.stageDiskMu.Unlock()
+		ss.doReset()
+		ss.mu.Unlock()
+		if emptySends.Load() != 0 || !emptyRolledBack || !preserveIntact {
+			t.Fatalf("R3-06b empty summary (tip=%d): sends=%d rolledBack=%v preserveIntact=%v",
+				tip, emptySends.Load(), emptyRolledBack, preserveIntact)
+		}
+
+		ss.sendSyncChainProbeWithSummary(pEmpty, nil)
+		ss.mu.Lock()
+		_, hasEmptyProbe := ss.pendingChainProbes[pEmpty]
+		delete(ss.peerRemoteSyncTip, pEmpty)
+		ss.mu.Unlock()
+		if emptySends.Load() != 0 || hasEmptyProbe {
+			t.Fatalf("R3-06b empty probe summary (tip=%d): sends=%d hasProbe=%v", tip, emptySends.Load(), hasEmptyProbe)
+		}
+	}
+
+	// R3-06b (catch-up recovery): Once local head catches up to observedTip=1 via
+	// another peer or block import, pDelay becomes usable again for StartSyncWithReason!
+	testPeerTrySendHook.Store(&countDelaySends)
+	if err := bc.InsertBlockWithoutVerify(blk1Stub); err != nil {
+		t.Fatalf("R3-06b catch-up insert blk1Stub: %v", err)
+	}
+	ss.mu.Lock()
+	ss.doReset()
+	ss.mu.Unlock()
+	ss.StartSyncWithReason(pDelay, "r306b-caught-up")
+	if !ss.IsSyncPeer(pDelay.ID()) || delaySends.Load() != 1 {
+		t.Fatalf("R3-06b catch-up: peer remained stuck after local head caught up to tip=1: isSyncPeer=%v sends=%d",
+			ss.IsSyncPeer(pDelay.ID()), delaySends.Load())
+	}
+	ss.mu.Lock()
+	ss.doReset()
+	ss.mu.Unlock()
 	testPeerTrySendHook.Store(&allowProbeSend)
 
 	// (b) sendFetchBlocksReq must transmit 0 frames when sync is paused!
@@ -2118,11 +2378,9 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 		ss.flushPendingAsyncStagedDeletes(&pending, false)
 		fdb.failWrite.Store(false)
 
-		if len(pending) != 1 || pending[0].Number != 1 {
-			t.Fatalf("failed async delete was dropped from pending slice: got=%+v", pending)
-		}
-		if !ss.hasPendingAsyncDeletes() {
-			t.Fatal("R3-04: failed async delete was not retained on SyncService.pendingAsyncDeletes")
+		if len(pending) != 0 || ss.pendingAsyncDeletesCount() != 1 {
+			t.Fatalf("failed async delete must move into authoritative service map (clearing local slice): len(pending)=%d count=%d",
+				len(pending), ss.pendingAsyncDeletesCount())
 		}
 		ss.stageDiskMu.Lock()
 		_, stillOwned := ss.stagedDiskOwner[1]
@@ -2186,9 +2444,9 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 		retryOnReadErr := []rawdb.SyncStagedBlockDelete{{Number: 2, Hash: b2.Hash()}}
 		ss.flushPendingAsyncStagedDeletes(&retryOnReadErr, false)
 		fdb.failGet.Store(false)
-		if !ss.hasPendingAsyncDeletes() || len(retryOnReadErr) != 1 {
-			t.Fatalf("R3-04a(3): transient metadata read error dropped candidate from retry set: has=%v pending=%+v",
-				ss.hasPendingAsyncDeletes(), retryOnReadErr)
+		if ss.pendingAsyncDeletesCount() != 1 || len(retryOnReadErr) != 0 {
+			t.Fatalf("R3-04a(3): transient metadata read error must retain candidate in authoritative retry map only: count=%d local=%+v",
+				ss.pendingAsyncDeletesCount(), retryOnReadErr)
 		}
 		if row2C, ok2C, err2C := rawdb.ReadSyncStagedBlockMetadata(baseDB, 2); err2C != nil || !ok2C || row2C.Hash != b2Mismatch.Hash() {
 			t.Fatalf("R3-04a(3): transient metadata read error deleted row #2: row=%+v ok=%v err=%v", row2C, ok2C, err2C)
@@ -2302,12 +2560,88 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 		close(releaseOverflowLock)
 		select {
 		case <-drainOverflowDone:
-			if ss.IsPaused() || !ss.IsSyncing() {
-				t.Fatalf("R3-04b(2): stale overflow paused healthy replacement: isPaused=%v isSyncing=%v",
-					ss.IsPaused(), ss.IsSyncing())
+			if ss.IsPaused() || !ss.IsSyncing() || ss.pendingAsyncDeletesCount() != 0 {
+				t.Fatalf("R3-04b(2): stale overflow contaminated or paused healthy replacement: isPaused=%v isSyncing=%v pending=%d",
+					ss.IsPaused(), ss.IsSyncing(), ss.pendingAsyncDeletesCount())
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("R3-04b(2): timed out waiting for drainBufferedBlocks() to exit")
+		}
+
+		// R3-04b(2b): All-above-head stale-backlog variant (ALL 8,192 candidates
+		// strictly above head, zero committed below-head entries): if the resumed old
+		// drain resurrected its stale snapshot, it would hit the cap again and pause!
+		{
+			seedAllAbove := make([]rawdb.SyncStagedBlockDelete, maxPendingAsyncStagedDeletes)
+			for i := range seedAllAbove {
+				var h tcommon.Hash
+				h[0] = byte(i >> 8)
+				h[1] = byte(i)
+				h[2] = 0xab
+				seedAllAbove[i] = rawdb.SyncStagedBlockDelete{Number: uint64(2000 + i), Hash: h}
+			}
+			ss.stageDiskMu.Lock()
+			ss.mergePendingAsyncDeletesLocked(seedAllAbove)
+			ss.stageDiskMu.Unlock()
+
+			atAllAbove := make(chan struct{})
+			releaseAllAbove := make(chan struct{})
+			var allAboveOnce sync.Once
+			allAboveHook := func() {
+				allAboveOnce.Do(func() {
+					close(atAllAbove)
+					<-releaseAllAbove
+				})
+			}
+			ss.testBeforeOverflowPauseLock.Store(&allAboveHook)
+			defer func() {
+				ss.testBeforeOverflowPauseLock.Store(nil)
+				select {
+				case <-releaseAllAbove:
+				default:
+					close(releaseAllAbove)
+				}
+			}()
+
+			drainAboveDone := make(chan struct{})
+			go func() {
+				defer close(drainAboveDone)
+				ss.drainBufferedBlocks()
+			}()
+			select {
+			case <-atAllAbove:
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-04b(2b): timed out waiting for all-above-head overflow barrier")
+			}
+			ss.testBeforeOverflowPauseLock.Store(nil)
+
+			ss.mu.Lock()
+			ss.doReset()
+			ss.mu.Unlock()
+			if got := ss.pendingAsyncDeletesCount(); got != maxPendingAsyncStagedDeletes {
+				t.Fatalf("R3-04b(2b): expected backlog=%d after doReset while draining, got %d", maxPendingAsyncStagedDeletes, got)
+			}
+			ss.mu.Lock()
+			startedAbove := ss.initSessionLocked(time.Now())
+			if startedAbove {
+				psRepl2, _ := ss.addPeerStateLocked(pRepl)
+				psRepl2.chainRequested = true
+			}
+			ss.mu.Unlock()
+			if !startedAbove || ss.pendingAsyncDeletesCount() != 0 {
+				t.Fatalf("R3-04b(2b): replacement initSessionLocked did not clear all-above-head backlog: started=%v pending=%d",
+					startedAbove, ss.pendingAsyncDeletesCount())
+			}
+			close(releaseAllAbove)
+			select {
+			case <-drainAboveDone:
+				if ss.IsPaused() || !ss.IsSyncing() || ss.pendingAsyncDeletesCount() != 0 {
+					t.Fatalf("R3-04b(2b): resumed drain resurrected all-above-head backlog or paused replacement: paused=%v syncing=%v pending=%d",
+						ss.IsPaused(), ss.IsSyncing(), ss.pendingAsyncDeletesCount())
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-04b(2b): timed out waiting for all-above-head drain exit")
+			}
 		}
 
 		// R3-04b(3): Real drainBufferedBlocksOnce() admission clamping across failed
@@ -2495,14 +2829,69 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				t.Fatalf("R3-01 Case 1: late SetStopAtHeight(5) failed to pause+preserve: syncing=%v paused=%v preserve=%v",
 					ss.IsSyncing(), ss.IsPaused(), ss.preserveStagedOnStop.Load())
 			}
-			// Inject a transient metadata read error on staged blocks DURING BOTH an
-			// overlapping late async drain flush (local paused==false -> refreshReady=true
-			// and writeAsyncImportedSyncProgress clearReady=true) AND Stop() to prove
-			// preserved hash-bound #10 StageSyncBodiesReady is NEVER deleted or downgraded!
+
+			// R3-01b: Park a REAL nonempty pending-delete flush BEFORE stageDiskMu
+			// reacquisition, transition to preservation, inject metadata-only staged
+			// read fault, and overlap Stop()! Preserved #10 StageSyncBodiesReady MUST
+			// survive intact!
+			blk5Canon := bc.GetBlockByNumber(5)
+			if blk5Canon == nil {
+				t.Fatal("R3-01b Case 1: missing canonical block #5")
+			}
+			if err := rawdb.WriteSyncStagedBlock(baseDB, blk5Canon); err != nil {
+				t.Fatalf("R3-01b Case 1: restage block #5: %v", err)
+			}
+			nonEmptyPending := []rawdb.SyncStagedBlockDelete{{Number: 5, Hash: blk5Canon.Hash()}}
+			atSplit := make(chan struct{})
+			releaseSplit := make(chan struct{})
+			var splitOnce sync.Once
+			splitHook := func() {
+				splitOnce.Do(func() {
+					close(atSplit)
+					<-releaseSplit
+				})
+			}
+			ss.testAfterSplitAsyncDeletes.Store(&splitHook)
+			defer func() {
+				ss.testAfterSplitAsyncDeletes.Store(nil)
+				select {
+				case <-releaseSplit:
+				default:
+					close(releaseSplit)
+				}
+			}()
+			flushDone := make(chan struct{})
+			go func() {
+				defer close(flushDone)
+				ss.flushPendingAsyncStagedDeletes(&nonEmptyPending, true)
+			}()
+			select {
+			case <-atSplit:
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-01b Case 1: timed out waiting for parked nonempty async delete flush")
+			}
+			ss.testAfterSplitAsyncDeletes.Store(nil)
+
+			// Inject metadata-only read fault on staged blocks while overlapping
+			// resumed nonempty flush, async progress write, and Stop()!
 			fdb.failStagedMetaGet.Store(true)
-			ss.flushPendingAsyncStagedDeletes(nil, true)
+			stopOverlapDone := make(chan struct{})
+			go func() {
+				defer close(stopOverlapDone)
+				ss.Stop()
+			}()
+			close(releaseSplit)
+			select {
+			case <-flushDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-01b Case 1: timed out waiting for overlapping nonempty flush")
+			}
 			_, _ = ss.writeAsyncImportedSyncProgress(nil, nil, nil, true)
-			ss.Stop()
+			select {
+			case <-stopOverlapDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-01b Case 1: timed out waiting for overlapping Stop()")
+			}
 			fdb.failStagedMetaGet.Store(false)
 
 			for n := uint64(6); n <= 10; n++ {
@@ -2514,6 +2903,44 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			if errReady != nil || !okReady || readyRow.BlockNum != 10 || !readyRow.HasBlockHash || readyRow.BlockHash != blk10Hash {
 				t.Fatalf("R3-01b Case 1: StageSyncBodiesReady after Stop() with transient scan error = (%+v, ok=%v, err=%v), want BlockNum=10 Hash=%s",
 					readyRow, okReady, errReady, blk10Hash.Hex())
+			}
+
+			// R3-01b (startup cleanup & tail pruning with metadata-only read fault):
+			// Retry startup (both with preserveStagedOnStop==true and on a fresh
+			// SyncService) with valid hash-bound Ready #10 and staged-metadata Get()
+			// error (iterator still working so RestoreStagedBodies restores #6..#10
+			// and invokes deleteImportedSyncBodiesThrough + deleteStaleSyncBodiesFromDiskLocked).
+			// Ready #10 MUST NOT be deleted or downgraded, and Stop() MUST preserve rows + #10!
+			for _, freshService := range []bool{false, true} {
+				var targetSS *SyncService
+				if freshService {
+					targetSS = NewSyncService(bc, h)
+				} else {
+					ss.Start()
+					ss.pause = tsync.NewPauseGate()
+					ss.stopAtConfigured.Store(false)
+					ss.markStagedDiskPreserved()
+					targetSS = ss
+				}
+				fdb.failStagedMetaGet.Store(true)
+				targetSS.mu.Lock()
+				okRetry := targetSS.initSessionLockedWithOptions(time.Now(), true)
+				targetSS.mu.Unlock()
+				targetSS.Stop()
+				fdb.failStagedMetaGet.Store(false)
+				if okRetry || targetSS.IsSyncing() {
+					t.Fatalf("R3-01b startup (fresh=%v): activated sync despite metadata-only read fault", freshService)
+				}
+				for n := uint64(6); n <= 10; n++ {
+					if _, ok, err := rawdb.ReadSyncStagedBlock(baseDB, n); err != nil || !ok {
+						t.Fatalf("R3-01b startup (fresh=%v): staged block #%d lost: ok=%v err=%v", freshService, n, ok, err)
+					}
+				}
+				readyAfterStartup, okAfterStartup, errAfterStartup := rawdb.ReadStageProgressRow(baseDB, rawdb.StageSyncBodiesReady)
+				if errAfterStartup != nil || !okAfterStartup || readyAfterStartup.BlockNum != 10 || !readyAfterStartup.HasBlockHash || readyAfterStartup.BlockHash != blk10Hash {
+					t.Fatalf("R3-01b startup (fresh=%v): valid Ready #10 destroyed by startup cleanup/prune on metadata fault: row=%+v ok=%v err=%v",
+						freshService, readyAfterStartup, okAfterStartup, errAfterStartup)
+				}
 			}
 		}
 
@@ -2713,15 +3140,325 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			// dispatches its initial SYNC_BLOCK_CHAIN, deferred preservation clears!
 			ss.Start()
 			ss.testAfterStartSyncUnlock.Store(nil)
+			var acceptedDispatches atomic.Int32
 			allowInitialChain := func(p *p2p.Peer, code byte, _ []byte) bool {
-				return p == p3 && code == p2p.MsgSyncBlockChain
+				if p == p3 && code == p2p.MsgSyncBlockChain {
+					acceptedDispatches.Add(1)
+					return true
+				}
+				return false
 			}
 			prevHook := testPeerTrySendHook.Swap(&allowInitialChain)
 			defer testPeerTrySendHook.Store(prevHook)
 			ss.StartSyncWithReason(p3, "r301a-recovery-dispatch-ok")
-			if !ss.IsSyncing() || ss.preserveStagedOnStop.Load() {
-				t.Fatalf("R3-01a Case 3: successful initial dispatch did not clear deferred preservation: syncing=%v preserve=%v",
-					ss.IsSyncing(), ss.preserveStagedOnStop.Load())
+			if !ss.IsSyncing() || ss.preserveStagedOnStop.Load() || acceptedDispatches.Load() != 1 {
+				t.Fatalf("R3-01a Case 3: successful initial dispatch did not clear deferred preservation: syncing=%v preserve=%v dispatches=%d",
+					ss.IsSyncing(), ss.preserveStagedOnStop.Load(), acceptedDispatches.Load())
+			}
+		}
+
+		// Case 3b (R3-01a fresh-service recovery, NO manual markStagedDiskPreserved):
+		// A freshly constructed SyncService (preserveStagedOnStop==false) reopening a DB
+		// with persisted staged rows #1..#3 MUST arm deferred preservation when startup
+		// restores them, protecting against:
+		// (i) post-unlock Stop() before dispatch,
+		// (ii) failed initial enqueue followed by last-peer disconnect doReset(), and
+		// (iii) clearing only once a second peer dispatches SYNC_BLOCK_CHAIN cleanly.
+		{
+			bc := makeTestChain(t)
+			parent := bc.CurrentBlock().Hash()
+			var blk3Hash tcommon.Hash
+			for n := int64(1); n <= 3; n++ {
+				blk := stubBlock(n, parent)
+				if res := rawdb.WriteSyncStagedBlockRawAndProgress(bc.DB(), blk, rawOf(t, blk)); res.StageError != nil {
+					t.Fatalf("Case 3b stage block #%d: %v", n, res.StageError)
+				}
+				if n == 3 {
+					blk3Hash = blk.Hash()
+				}
+				parent = blk.Hash()
+			}
+			if err := rawdb.WriteStageProgressWithHash(bc.DB(), rawdb.StageSyncBodiesReady, 3, blk3Hash); err != nil {
+				t.Fatalf("Case 3b write ready #3: %v", err)
+			}
+
+			// (i) Fresh service + post-unlock Stop() before dispatch!
+			hFresh1 := NewTronHandler(bc, txpool.New(), nil)
+			defer hFresh1.Stop()
+			ssFresh1 := NewSyncService(bc, hFresh1)
+			hFresh1.SetSyncService(ssFresh1)
+			defer ssFresh1.Stop()
+			if ssFresh1.preserveStagedOnStop.Load() {
+				t.Fatal("Case 3b(i): fresh SyncService unexpectedly started with preserveStagedOnStop=true")
+			}
+			pF1, closeF1 := testPeer(t, "r301a-fresh-stop:18888")
+			defer closeF1()
+			hFresh1.mu.Lock()
+			hFresh1.peers[pF1.ID()] = &peerState{peer: pF1, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 20}
+			hFresh1.mu.Unlock()
+
+			var fresh1Dispatches atomic.Int32
+			countF1 := func(p *p2p.Peer, code byte, _ []byte) bool {
+				if p == pF1 && code == p2p.MsgSyncBlockChain {
+					fresh1Dispatches.Add(1)
+					return true
+				}
+				return false
+			}
+			prevF1 := testPeerTrySendHook.Swap(&countF1)
+			defer testPeerTrySendHook.Store(prevF1)
+
+			atF1Unlock := make(chan struct{})
+			releaseF1Unlock := make(chan struct{})
+			var f1Once sync.Once
+			f1Hook := func() {
+				f1Once.Do(func() {
+					close(atF1Unlock)
+					<-releaseF1Unlock
+				})
+			}
+			ssFresh1.testAfterStartSyncUnlock.Store(&f1Hook)
+			startF1Done := make(chan struct{})
+			go func() {
+				defer close(startF1Done)
+				ssFresh1.StartSyncWithReason(pF1, "r301a-fresh-post-unlock-stop")
+			}()
+			select {
+			case <-atF1Unlock:
+			case <-time.After(3 * time.Second):
+				t.Fatal("Case 3b(i): timed out waiting for testAfterStartSyncUnlock")
+			}
+			stopF1Done := make(chan struct{})
+			go func() {
+				defer close(stopF1Done)
+				ssFresh1.Stop()
+			}()
+			waitF1Stop := time.After(3 * time.Second)
+			for !ssFresh1.stopping.Load() {
+				select {
+				case <-waitF1Stop:
+					t.Fatal("Case 3b(i): timed out waiting for Stop() to set stopping=true")
+				case <-time.After(1 * time.Millisecond):
+				}
+			}
+			close(releaseF1Unlock)
+			<-startF1Done
+			<-stopF1Done
+			if fresh1Dispatches.Load() != 0 || !ssFresh1.preserveStagedOnStop.Load() {
+				t.Fatalf("Case 3b(i): fresh service lost preservation on post-unlock Stop(): dispatches=%d preserve=%v",
+					fresh1Dispatches.Load(), ssFresh1.preserveStagedOnStop.Load())
+			}
+			for n := uint64(1); n <= 3; n++ {
+				if _, ok, err := rawdb.ReadSyncStagedBlock(bc.DB(), n); err != nil || !ok {
+					t.Fatalf("Case 3b(i): fresh service wiped restored row #%d on post-unlock Stop(): ok=%v err=%v", n, ok, err)
+				}
+			}
+
+			// (ii) Fresh service + failed enqueue followed by last-peer disconnect doReset()
+			// MUST preserve rows #1..#3; (iii) subsequent second peer dispatch clears preservation!
+			hFresh2 := NewTronHandler(bc, txpool.New(), nil)
+			defer hFresh2.Stop()
+			ssFresh2 := NewSyncService(bc, hFresh2)
+			hFresh2.SetSyncService(ssFresh2)
+			defer ssFresh2.Stop()
+			pF2A, closeF2A := testPeer(t, "r301a-fresh-fail-a:18888")
+			defer closeF2A()
+			pF2B, closeF2B := testPeer(t, "r301a-fresh-ok-b:18888")
+			defer closeF2B()
+			hFresh2.mu.Lock()
+			hFresh2.peers[pF2A.ID()] = &peerState{peer: pF2A, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 20}
+			hFresh2.peers[pF2B.ID()] = &peerState{peer: pF2B, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 20}
+			hFresh2.mu.Unlock()
+
+			var f2Accepted atomic.Int32
+			var allowF2B atomic.Bool
+			f2SendHook := func(p *p2p.Peer, code byte, _ []byte) bool {
+				if code == p2p.MsgSyncBlockChain && p == pF2B && allowF2B.Load() {
+					f2Accepted.Add(1)
+					return true
+				}
+				return false
+			}
+			testPeerTrySendHook.Store(&f2SendHook)
+			// Remove pF2B temporarily so joinAvailablePeers doesn't join it before disconnect test.
+			hFresh2.mu.Lock()
+			delete(hFresh2.peers, pF2B.ID())
+			hFresh2.mu.Unlock()
+			ssFresh2.StartSyncWithReason(pF2A, "r301a-fresh-failed-enqueue")
+			if f2Accepted.Load() != 0 || !ssFresh2.preserveStagedOnStop.Load() {
+				t.Fatalf("Case 3b(ii): failed enqueue cleared preservation: accepted=%d preserve=%v",
+					f2Accepted.Load(), ssFresh2.preserveStagedOnStop.Load())
+			}
+			// Last-peer disconnect triggers doReset() -> DeleteStagedBodies() MUST preserve #1..#3!
+			ssFresh2.PeerDisconnected(pF2A)
+			for n := uint64(1); n <= 3; n++ {
+				if _, ok, err := rawdb.ReadSyncStagedBlock(bc.DB(), n); err != nil || !ok {
+					t.Fatalf("Case 3b(ii): failed enqueue + disconnect wiped restored row #%d: ok=%v err=%v", n, ok, err)
+				}
+			}
+
+			// (iii) Fresh service: pF2A fails initial enqueue, then pF2B joins the SAME
+			// generation and succeeds -> deferred preservation clears after accepted dispatch!
+			hFresh3 := NewTronHandler(bc, txpool.New(), nil)
+			defer hFresh3.Stop()
+			ssFresh3 := NewSyncService(bc, hFresh3)
+			hFresh3.SetSyncService(ssFresh3)
+			defer ssFresh3.Stop()
+			hFresh3.mu.Lock()
+			hFresh3.peers[pF2A.ID()] = &peerState{peer: pF2A, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 20}
+			hFresh3.mu.Unlock()
+			allowF2B.Store(false)
+			ssFresh3.StartSyncWithReason(pF2A, "r301a-fresh-peer-a-fail")
+			if !ssFresh3.IsSyncing() || !ssFresh3.preserveStagedOnStop.Load() || f2Accepted.Load() != 0 {
+				t.Fatalf("Case 3b(iii): after pF2A failed enqueue: syncing=%v preserve=%v accepted=%d",
+					ssFresh3.IsSyncing(), ssFresh3.preserveStagedOnStop.Load(), f2Accepted.Load())
+			}
+			gen3 := ssFresh3.sessionGenAtomic.Load()
+			hFresh3.mu.Lock()
+			hFresh3.peers[pF2B.ID()] = &peerState{peer: pF2B, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 20}
+			hFresh3.mu.Unlock()
+			allowF2B.Store(true)
+			ssFresh3.StartSyncWithReason(pF2B, "r301a-fresh-peer-b-dispatch")
+			if ssFresh3.sessionGenAtomic.Load() != gen3 || f2Accepted.Load() != 1 || ssFresh3.preserveStagedOnStop.Load() {
+				t.Fatalf("Case 3b(iii): second-peer dispatch did not hand off same-gen preservation cleanly: gen=%d/%d accepted=%d preserve=%v",
+					ssFresh3.sessionGenAtomic.Load(), gen3, f2Accepted.Load(), ssFresh3.preserveStagedOnStop.Load())
+			}
+		}
+
+		// Case 4 (R3-01a same-generation newer preservation event):
+		// Generation G activates with deferred preservation (first enqueue fails).
+		// Before any successful dispatch, drain hits a decode + metadata error calling
+		// markStagedDiskPreserved() and parks in testAfterDecodeCommitErr. A joining
+		// peer B then dispatches SYNC_BLOCK_CHAIN for the SAME generation G. Peer B's
+		// dispatch MUST NOT clear the newer preservation event, and concurrent Stop()
+		// MUST preserve the unresolved staged row!
+		{
+			baseDB4 := ethrawdb.NewMemoryDatabase()
+			fgdb4 := &failingGetDB{Database: baseDB4}
+			genesis4 := &params.Genesis{Config: params.MainnetChainConfig, Timestamp: 0}
+			if _, _, err := core.SetupGenesisBlock(fgdb4, genesis4); err != nil {
+				t.Fatalf("Case 4 setup genesis: %v", err)
+			}
+			bc4, err := core.NewBlockChain(fgdb4, state.NewDatabase(fgdb4), params.MainnetChainConfig)
+			if err != nil {
+				t.Fatalf("Case 4 new blockchain: %v", err)
+			}
+			t.Cleanup(func() { _ = bc4.Close() })
+			h4 := NewTronHandler(bc4, txpool.New(), nil)
+			defer h4.Stop()
+			ss4 := NewSyncService(bc4, h4)
+			h4.SetSyncService(ss4)
+			defer ss4.Stop()
+
+			p4A, close4A := testPeer(t, "r301a-samegen-a:18888")
+			defer close4A()
+			p4B, close4B := testPeer(t, "r301a-samegen-b:18888")
+			defer close4B()
+			h4.mu.Lock()
+			h4.peers[p4A.ID()] = &peerState{peer: p4A, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 20}
+			h4.mu.Unlock()
+
+			good4Blk1 := stubBlock(1, bc4.CurrentBlock().Hash())
+			if res := rawdb.WriteSyncStagedBlockRawAndProgress(baseDB4, good4Blk1, rawOf(t, good4Blk1)); res.StageError != nil {
+				t.Fatalf("Case 4 stage block #1: %v", res.StageError)
+			}
+
+			var p4BDispatches atomic.Int32
+			sendHook4 := func(p *p2p.Peer, code byte, _ []byte) bool {
+				if p == p4B && code == p2p.MsgSyncBlockChain {
+					p4BDispatches.Add(1)
+					return true
+				}
+				return false
+			}
+			prev4 := testPeerTrySendHook.Swap(&sendHook4)
+			defer testPeerTrySendHook.Store(prev4)
+
+			// Activate generation G on p4A with failed initial enqueue -> deferred recovery preservation armed!
+			ss4.StartSyncWithReason(p4A, "r301a-samegen-start")
+			genG := ss4.sessionGenAtomic.Load()
+			if !ss4.IsSyncing() || !ss4.preserveStagedOnStop.Load() {
+				t.Fatalf("Case 4 setup: expected active syncing with deferred preservation: syncing=%v preserve=%v",
+					ss4.IsSyncing(), ss4.preserveStagedOnStop.Load())
+			}
+
+			// Corrupt in-memory raw buffer entry for #1 so drainBufferedBlocks hits decode
+			// failure + metadata lookup failure -> markStagedDiskPreserved() in generation G!
+			ss4.mu.Lock()
+			ss4.blockBuffer[1] = syncdl.BufferedBlock{Raw: []byte{0x03}, Hash: good4Blk1.Hash(), Num: 1, Peer: p4A}
+			ss4.bufferedHash[good4Blk1.Hash()] = struct{}{}
+			ss4.blockPath[1] = good4Blk1.Hash()
+			ss4.mu.Unlock()
+
+			atErr4 := make(chan struct{})
+			releaseErr4 := make(chan struct{})
+			var err4Once sync.Once
+			errHook4 := func() {
+				err4Once.Do(func() {
+					close(atErr4)
+					<-releaseErr4
+				})
+			}
+			ss4.testAfterDecodeCommitErr.Store(&errHook4)
+			defer func() {
+				ss4.testAfterDecodeCommitErr.Store(nil)
+				select {
+				case <-releaseErr4:
+				default:
+					close(releaseErr4)
+				}
+			}()
+			armFail4 := func() { fgdb4.failNextGet.Store(true) }
+			ss4.testBeforeDecodeCommit.Store(&armFail4)
+			defer ss4.testBeforeDecodeCommit.Store(nil)
+
+			drain4Done := make(chan struct{})
+			go func() {
+				defer close(drain4Done)
+				ss4.drainBufferedBlocks()
+			}()
+			select {
+			case <-atErr4:
+			case <-time.After(3 * time.Second):
+				t.Fatal("Case 4: timed out waiting for testAfterDecodeCommitErr")
+			}
+			ss4.testBeforeDecodeCommit.Store(nil)
+			ss4.testAfterDecodeCommitErr.Store(nil)
+			fgdb4.failNextGet.Store(false)
+
+			// Now join peer B in the EXACT SAME generation G and succeed SYNC_BLOCK_CHAIN dispatch!
+			h4.mu.Lock()
+			h4.peers[p4B.ID()] = &peerState{peer: p4B, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 20}
+			h4.mu.Unlock()
+			ss4.StartSyncWithReason(p4B, "r301a-samegen-peer-b")
+			if ss4.sessionGenAtomic.Load() != genG || p4BDispatches.Load() != 1 {
+				t.Fatalf("Case 4: peer B did not dispatch in same gen G: gen=%d/%d dispatches=%d",
+					ss4.sessionGenAtomic.Load(), genG, p4BDispatches.Load())
+			}
+			if !ss4.preserveStagedOnStop.Load() {
+				t.Fatal("R3-01a Case 4: peer B same-generation dispatch cleared a newer preservation event!")
+			}
+
+			// Concurrent Stop() before deferred pause MUST preserve staged row #1!
+			stop4Done := make(chan struct{})
+			go func() {
+				defer close(stop4Done)
+				ss4.Stop()
+			}()
+			waitStop4 := time.After(3 * time.Second)
+			for !ss4.stopping.Load() {
+				select {
+				case <-waitStop4:
+					t.Fatal("Case 4: timed out waiting for Stop() to set stopping=true")
+				case <-time.After(1 * time.Millisecond):
+				}
+			}
+			close(releaseErr4)
+			<-drain4Done
+			<-stop4Done
+			if row4, ok4, err4 := rawdb.ReadSyncStagedBlockMetadata(baseDB4, 1); err4 != nil || !ok4 || row4.Hash != good4Blk1.Hash() {
+				t.Fatalf("R3-01a Case 4: staged row #1 lost on Stop() after same-gen dispatch + newer preservation: row=%+v ok=%v err=%v",
+					row4, ok4, err4)
 			}
 		}
 	})
@@ -3934,6 +4671,11 @@ func TestNET23_NET24_InterruptedStartupDoesNotActivateSyncOrPruneTail(t *testing
 		RestoreLimit: maxFetchBatch,
 	})
 
+	// Remove existing matching StageSyncBodiesReady so the Put fault exercises a
+	// genuinely missing frontier (while an already-matching row skips redundant Put).
+	if err := rawdb.DeleteStageProgress(baseDB, rawdb.StageSyncBodiesReady); err != nil {
+		t.Fatalf("delete StageSyncBodiesReady before write fault test: %v", err)
+	}
 	fdb.hitReadyPut.Store(false)
 	fdb.failReadyPut.Store(true)
 	ss.mu.Lock()
@@ -3951,14 +4693,28 @@ func TestNET23_NET24_InterruptedStartupDoesNotActivateSyncOrPruneTail(t *testing
 		t.Fatal("initSessionLocked activated sync despite injected StageSyncBodiesReady write failure")
 	}
 
-	// Measure exact StageSyncBodiesReady Get() count across a clean startup plan run so
-	// we fail specifically on the final read inside CheckSyncPipelineProgressOrder (Step 8).
+	// First run a clean startup plan to repopulate StageSyncBodiesReady == #5, then
+	// verify exact-match skip under failReadyPut while counting the exact steady-state
+	// StageSyncBodiesReady Get() count so we fail specifically on Step 8 (CheckSyncPipelineOrder).
+	ss.mu.Lock()
+	cleanRes := ss.applySessionStartupPlan(bc.CurrentBlock(), startupPlan)
+	ss.mu.Unlock()
+	if cleanRes.Interrupted {
+		t.Fatalf("clean startup plan unexpectedly interrupted: %+v", cleanRes)
+	}
 	fdb.stageGetCount.Store(0)
 	fdb.countStageGets.Store(true)
+	fdb.hitReadyPut.Store(false)
+	fdb.failReadyPut.Store(true)
 	ss.mu.Lock()
-	_ = ss.applySessionStartupPlan(bc.CurrentBlock(), startupPlan)
+	exactRes := ss.applySessionStartupPlan(bc.CurrentBlock(), startupPlan)
 	ss.mu.Unlock()
+	fdb.failReadyPut.Store(false)
 	fdb.countStageGets.Store(false)
+	if fdb.hitReadyPut.Load() || exactRes.Interrupted {
+		t.Fatalf("exact-match StageSyncBodiesReady issued redundant Put: hitReadyPut=%v interrupted=%v",
+			fdb.hitReadyPut.Load(), exactRes.Interrupted)
+	}
 	totalReadyGets := fdb.stageGetCount.Load()
 	if totalReadyGets < 2 {
 		t.Fatalf("expected >= 2 StageSyncBodiesReady reads during startup plan, got %d", totalReadyGets)

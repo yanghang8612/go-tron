@@ -982,10 +982,12 @@ func TestNET27_PbftPersistOffLockAtomicAndErrorHandling(t *testing.T) {
 		}
 	}()
 
+	// Precompute signed payload on the main test goroutine (never call t.Fatal from a worker goroutine).
+	syncCommit1Payload := makeSyncEpochPayload(keys[1], corepb.PBFTMessage_COMMIT)
 	syncCommitDone := make(chan struct{})
 	go func() {
 		defer close(syncCommitDone)
-		hSync.HandlePbftMsg(nil, makeSyncEpochPayload(keys[1], corepb.PBFTMessage_COMMIT))
+		hSync.HandlePbftMsg(nil, syncCommit1Payload)
 	}()
 	select {
 	case <-syncPersistEntered:
@@ -1015,6 +1017,153 @@ func TestNET27_PbftPersistOffLockAtomicAndErrorHandling(t *testing.T) {
 	}
 	if got := rawdb.ReadSrSignData(fdb, srlEpochSync); got != nil {
 		t.Fatalf("NET-27 SRL sync: superseded quorum persisted stale SrSignData during sync fork switch: %+v", got)
+	}
+
+	// 1g) NET-27 independent SYNC-ONLY rejection (NO fork switch, unchanged slotGen)
+	// AND 1h) independent PAUSE-ONLY rejection (IsSyncing()==false, IsPaused()==true):
+	// Match Java PbftMessageHandle.java:210-216,265-284 — rejecting persistence
+	// during sync or pause MUST remove active voting state (removeNoLock) without
+	// marking completedSlots, so once sync/pause ends a late 3rd SR's COMMIT CANNOT
+	// revive the retained tally and persist the old proposal!
+	for _, tc := range []struct {
+		name      string
+		epoch     int64
+		pauseOnly bool
+	}{
+		{name: "1g-sync-only", epoch: 1700025200000, pauseOnly: false},
+		{name: "1h-pause-only", epoch: 1700028800000, pauseOnly: true},
+	} {
+		ssGuard := NewSyncService(bc, nil)
+		defer ssGuard.Stop()
+		hGuard := NewPbftHandler(bc, fdb, nil, ssGuard)
+		hGuard.SetAgreeNodeCount(2)
+		dp.Set("next_maintenance_time", tc.epoch)
+		bc.SetDynPropsCacheForTest(dp)
+
+		makeGuardPayload := func(key *ecdsa.PrivateKey, msgType corepb.PBFTMessage_MsgType) []byte {
+			raw := &corepb.PBFTMessage_Raw{
+				MsgType:  msgType,
+				DataType: corepb.PBFTMessage_SRL,
+				ViewN:    tc.epoch,
+				Epoch:    tc.epoch,
+				Data:     srlData,
+			}
+			rawBytes, err := proto.Marshal(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sum := sha256.Sum256(rawBytes)
+			sig, err := crypto.Sign(sum[:], key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload, err := proto.Marshal(&corepb.PBFTMessage{RawData: raw, Signature: sig})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return payload
+		}
+		// Precompute ALL payloads on the main test goroutine.
+		prep0 := makeGuardPayload(keys[0], corepb.PBFTMessage_PREPARE)
+		prep1 := makeGuardPayload(keys[1], corepb.PBFTMessage_PREPARE)
+		prep2 := makeGuardPayload(keys[2], corepb.PBFTMessage_PREPARE)
+		comm0 := makeGuardPayload(keys[0], corepb.PBFTMessage_COMMIT)
+		comm1 := makeGuardPayload(keys[1], corepb.PBFTMessage_COMMIT)
+		comm2 := makeGuardPayload(keys[2], corepb.PBFTMessage_COMMIT)
+
+		hGuard.OnMaintenanceWithEpoch(blk9, oldSRs, tc.epoch, false)
+		hGuard.HandlePbftMsg(nil, prep0)
+		hGuard.HandlePbftMsg(nil, prep1)
+		hGuard.HandlePbftMsg(nil, prep2)
+		hGuard.HandlePbftMsg(nil, comm0)
+
+		guardEntered := make(chan struct{})
+		guardRelease := make(chan struct{})
+		var guardOnce sync.Once
+		hGuard.smMu.Lock()
+		hGuard.testBeforePersist = func(viewN int64) {
+			if viewN == tc.epoch {
+				guardOnce.Do(func() {
+					close(guardEntered)
+					<-guardRelease
+				})
+			}
+		}
+		slotNo := pbftNo(tc.epoch, corepb.PBFTMessage_SRL)
+		genBeforeGuard := hGuard.slotGen[slotNo]
+		hGuard.smMu.Unlock()
+		if genBeforeGuard == 0 {
+			t.Fatalf("NET-27 %s: expected non-zero slotGen before persist", tc.name)
+		}
+
+		guardDone := make(chan struct{})
+		go func() {
+			defer close(guardDone)
+			hGuard.HandlePbftMsg(nil, comm1)
+		}()
+		select {
+		case <-guardEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("NET-27 %s: timed out waiting for testBeforePersist", tc.name)
+		}
+
+		// Enter sync-only OR pause-only WITHOUT any fork switch (slotGen MUST stay unchanged!).
+		if tc.pauseOnly {
+			ssGuard.pause.Enter(10, errors.New("test pbft pause-only guard"))
+			if ssGuard.IsSyncing() || !ssGuard.IsPaused() {
+				t.Fatalf("NET-27 %s: expected IsSyncing()==false && IsPaused()==true", tc.name)
+			}
+		} else {
+			ssGuard.mu.Lock()
+			ssGuard.initSessionLocked(time.Now())
+			ssGuard.mu.Unlock()
+			if !ssGuard.IsSyncing() || ssGuard.IsPaused() {
+				t.Fatalf("NET-27 %s: expected IsSyncing()==true && IsPaused()==false", tc.name)
+			}
+		}
+		hGuard.smMu.Lock()
+		genDuringGuard := hGuard.slotGen[slotNo]
+		hGuard.smMu.Unlock()
+		if genDuringGuard != genBeforeGuard {
+			t.Fatalf("NET-27 %s: slotGen unexpectedly changed without fork switch: got %d want %d",
+				tc.name, genDuringGuard, genBeforeGuard)
+		}
+
+		close(guardRelease)
+		select {
+		case <-guardDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("NET-27 %s: timed out waiting for commit worker exit", tc.name)
+		}
+		hGuard.smMu.Lock()
+		hGuard.testBeforePersist = nil
+		genAfterGuard := hGuard.slotGen[slotNo]
+		_, stillHasPre := hGuard.preVotes[slotNo]
+		completedAfterGuard := hGuard.isSlotCompletedNoLock(slotNo, srlData, time.Now())
+		hGuard.smMu.Unlock()
+		if got := rawdb.ReadSrSignData(fdb, tc.epoch); got != nil {
+			t.Fatalf("NET-27 %s: persisted SrSignData despite active sync/pause guard: %+v", tc.name, got)
+		}
+		if genAfterGuard != 0 || stillHasPre || completedAfterGuard {
+			t.Fatalf("NET-27 %s: sync/pause rejection failed to discard active voting state cleanly: slotGen=%d hasPre=%v completed=%v",
+				tc.name, genAfterGuard, stillHasPre, completedAfterGuard)
+		}
+
+		// End sync / clear pause before slot expiration and deliver 3rd SR's late COMMIT!
+		if tc.pauseOnly {
+			ssUnpaused := NewSyncService(bc, nil)
+			defer ssUnpaused.Stop()
+			hGuard.sync = ssUnpaused
+		} else {
+			ssGuard.mu.Lock()
+			ssGuard.doReset()
+			ssGuard.mu.Unlock()
+		}
+		hGuard.HandlePbftMsg(nil, comm2)
+		if got := rawdb.ReadSrSignData(fdb, tc.epoch); got != nil {
+			t.Fatalf("NET-27 %s: late 3rd SR COMMIT after sync/pause ended revived discarded quorum and persisted SrSignData: %+v",
+				tc.name, got)
+		}
 	}
 
 	// 2) PbftDataSyncHandler.ProcessOnBlock retains cache entry on transient Put error and succeeds on retry.
