@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"sync"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -675,7 +676,105 @@ type dirtyStoragePhysicalIndex struct {
 	hashSlot        bool
 	optByHash       map[tcommon.Hash]tcommon.Hash              // Keccak256(addrHash || slot) -> logical slot
 	legacyByRow     map[tcommon.Hash]map[tcommon.Hash]struct{} // storageRowKeyWithLayout(slot, prefix, hashSlot) -> logical slots
+	legacyMaxHeap   map[tcommon.Hash][]tcommon.Hash            // lazy max-heap of logical slots per colliding legacy row (R19-P3-04)
 	legacyInsertOps uint64
+}
+
+func pushSlotMaxHeap(h []tcommon.Hash, val tcommon.Hash) []tcommon.Hash {
+	h = append(h, val)
+	for i := len(h) - 1; i > 0; {
+		p := (i - 1) >> 1
+		if bytes.Compare(h[p][:], h[i][:]) >= 0 {
+			break
+		}
+		h[p], h[i] = h[i], h[p]
+		i = p
+	}
+	return h
+}
+
+func siftDownSlotMaxHeap(h []tcommon.Hash, i int, visits *uint64) {
+	n := len(h)
+	for {
+		left := (i << 1) + 1
+		if left >= n {
+			break
+		}
+		largest := left
+		if right := left + 1; right < n && bytes.Compare(h[right][:], h[left][:]) > 0 {
+			largest = right
+		}
+		if visits != nil {
+			*visits++
+		}
+		if bytes.Compare(h[i][:], h[largest][:]) >= 0 {
+			break
+		}
+		h[i], h[largest] = h[largest], h[i]
+		i = largest
+	}
+}
+
+// maxLegacySlot returns the lexicographically largest logical slot currently
+// mapped to rowKey under Java TRON V0 storage semantics. Single-slot buckets
+// resolve in O(1); multi-slot colliding buckets use a lazily built max-heap
+// with amortized O(log B) winner updates and periodic compaction (R19-P3-04).
+func (idx *dirtyStoragePhysicalIndex) maxLegacySlot(rowKey tcommon.Hash, visits *uint64) (tcommon.Hash, bool) {
+	if idx == nil || idx.legacyByRow == nil {
+		return tcommon.Hash{}, false
+	}
+	bucket := idx.legacyByRow[rowKey]
+	switch len(bucket) {
+	case 0:
+		return tcommon.Hash{}, false
+	case 1:
+		for sl := range bucket {
+			if visits != nil {
+				*visits++
+			}
+			return sl, true
+		}
+	}
+	h := idx.legacyMaxHeap[rowKey]
+	if len(h) == 0 || (len(h) > len(bucket)*4 && len(h) >= 32) {
+		if idx.legacyMaxHeap == nil {
+			idx.legacyMaxHeap = make(map[tcommon.Hash][]tcommon.Hash, 2)
+		}
+		if cap(h) < len(bucket) {
+			h = make([]tcommon.Hash, 0, len(bucket))
+		} else {
+			h = h[:0]
+		}
+		for sl := range bucket {
+			if visits != nil {
+				*visits++
+			}
+			h = append(h, sl)
+		}
+		for i := len(h)/2 - 1; i >= 0; i-- {
+			siftDownSlotMaxHeap(h, i, visits)
+		}
+		idx.legacyMaxHeap[rowKey] = h
+	}
+	for len(h) > 0 {
+		top := h[0]
+		if visits != nil {
+			*visits++
+		}
+		if _, alive := bucket[top]; alive {
+			idx.legacyMaxHeap[rowKey] = h
+			return top, true
+		}
+		last := len(h) - 1
+		h[0] = h[last]
+		h[last] = tcommon.Hash{}
+		h = h[:last]
+		if len(h) > 0 {
+			siftDownSlotMaxHeap(h, 0, visits)
+		}
+	}
+	delete(idx.legacyMaxHeap, rowKey)
+	return tcommon.Hash{}, false
 }
 
 func optimizedStorageSlotHash(addrHash, key tcommon.Hash) tcommon.Hash {
@@ -702,8 +801,14 @@ func (s *stateObject) recordDirtyStorageOrigin(key tcommon.Hash, origin storageO
 				slots = make(map[tcommon.Hash]struct{}, 1)
 				idx.legacyByRow[rowKey] = slots
 			}
+			_, already := slots[key]
 			slots[key] = struct{}{}
 			idx.legacyInsertOps++
+			if !already && len(idx.legacyMaxHeap) > 0 {
+				if h := idx.legacyMaxHeap[rowKey]; len(h) > 0 {
+					idx.legacyMaxHeap[rowKey] = pushSlotMaxHeap(h, key)
+				}
+			}
 		}
 	}
 }
@@ -730,6 +835,7 @@ func (s *stateObject) deleteDirtyStorageOrigin(key tcommon.Hash) {
 				delete(bucket, key)
 				if len(bucket) == 0 {
 					delete(idx.legacyByRow, rowKey)
+					delete(idx.legacyMaxHeap, rowKey)
 				}
 			}
 		}

@@ -2837,6 +2837,8 @@ func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDoma
 			journalPos: s.journal.length(),
 			change:     kvChange{address: obj.address, mapKey: mk, hadEntry: dirty, prevEntry: prevDirty},
 		})
+	} else {
+		s.disabledCaptureUnreplayableNoJournal = true
 	}
 	var entry kvEntry
 	if ownedWrapped == nil {

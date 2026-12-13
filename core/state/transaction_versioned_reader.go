@@ -1168,7 +1168,9 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 		if known, hasKnown := firstPreJournalExplicit[addr]; hasKnown {
 			preJournalExplicit = known
 		} else if obj := s.stateObjects[addr]; obj != nil {
-			preJournalExplicit = obj.created || obj.accountKVGenerationDirty
+			// R19-P3-02: Only an explicit dirty generation (not a fresh
+			// pre-session gen-0 creation) guarantees a resolved incarnation.
+			preJournalExplicit = obj.accountKVGenerationDirty
 		}
 		matGenLoaded := false
 		var matGen uint64
@@ -1198,16 +1200,16 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 	for i, entry := range s.journal.entries {
 		switch e := entry.(type) {
 		case accountChange:
-			recordFirstPreJournalExplicit(e.address, e.prevCreated || e.prevGenDirty)
-			if e.prev == nil || e.prevDeleted || e.prevSelfDestruct {
+			recordFirstPreJournalExplicit(e.address, e.prevGenDirty)
+			if i >= bindJournalMark && (e.prev == nil || e.prevDeleted || e.prevSelfDestruct) {
 				markExplicitIncarnation(e.address)
 			}
 			rebaseAccountChangeEntry(&e, i)
 			s.journal.entries[i] = e
 		case *accountChange:
 			if e != nil {
-				recordFirstPreJournalExplicit(e.address, e.prevCreated || e.prevGenDirty)
-				if e.prev == nil || e.prevDeleted || e.prevSelfDestruct {
+				recordFirstPreJournalExplicit(e.address, e.prevGenDirty)
+				if i >= bindJournalMark && (e.prev == nil || e.prevDeleted || e.prevSelfDestruct) {
 					markExplicitIncarnation(e.address)
 				}
 			}
@@ -1375,22 +1377,28 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 					}
 				}
 			}
-			if i >= sessionJournalMark && e.fromDelete && len(rollbackTaggedPreimages) > 0 {
-				if bindRollbackPreimagesToDeletion(addr, &e.promoteRollbackPreimages) {
-					// R16-P3-02 / R17-P3-02: Bind unpublished session preimages
-					// to the exact following deletion entry in O(J) single pass.
-					s.journal.entries[i] = e
+			if e.fromDelete {
+				if i >= sessionJournalMark && len(rollbackTaggedPreimages) > 0 {
+					if bindRollbackPreimagesToDeletion(addr, &e.promoteRollbackPreimages) {
+						// R16-P3-02 / R17-P3-02: Bind unpublished session preimages
+						// to the exact following deletion entry in O(J) single pass.
+						s.journal.entries[i] = e
+					}
 				}
+				delete(sawExplicitCreateOrReset, addr)
 			}
 			if curCodeDirty == nil {
 				curCodeDirty = make(map[tcommon.Address]bool, 4)
 			}
 			curCodeDirty[addr] = true
 		case selfDestructChange:
-			if i >= sessionJournalMark && !e.prev && len(rollbackTaggedPreimages) > 0 {
-				if bindRollbackPreimagesToDeletion(e.address, &e.promoteRollbackPreimages) {
-					s.journal.entries[i] = e
+			if !e.prev {
+				if i >= sessionJournalMark && len(rollbackTaggedPreimages) > 0 {
+					if bindRollbackPreimagesToDeletion(e.address, &e.promoteRollbackPreimages) {
+						s.journal.entries[i] = e
+					}
 				}
+				delete(sawExplicitCreateOrReset, e.address)
 			}
 		case contractMetaChange:
 			if i < bindJournalMark {
@@ -1993,11 +2001,13 @@ func (s *StateDB) hydrateTransactionVersionedAccount(addr tcommon.Address, obj *
 					obj.accountProtoLoaded = true
 				}
 			}
-			obj.accountKVRoot = envelope.AccountKVRoot
-			if !obj.accountKVGenerationDirty {
-				obj.accountKVGeneration = envelope.AccountKVGeneration
+			if !obj.created {
+				obj.accountKVRoot = envelope.AccountKVRoot
+				if !obj.accountKVGenerationDirty {
+					obj.accountKVGeneration = envelope.AccountKVGeneration
+				}
+				clearCleanCodeCacheIfHashChanged(obj, envelope.CodeHash)
 			}
-			clearCleanCodeCacheIfHashChanged(obj, envelope.CodeHash)
 		} else {
 			obj = s.newStateObject(addr, account)
 			obj.accountProto = envelope.AccountProto
@@ -2072,7 +2082,7 @@ func (s *StateDB) hydrateTransactionVersionedAccount(addr tcommon.Address, obj *
 			overlaid = true
 		}
 	}
-	if !obj.accountKVGenerationDirty {
+	if !obj.created && !obj.accountKVGenerationDirty {
 		if value, writer, ok := s.readTransactionVersionedValue(TransactionAccessKey{
 			Kind: TransactionAccessAccountKVGeneration, Address: addr,
 		}); ok && writer > fullWriter && value.Exists && len(value.Value) == 8 {

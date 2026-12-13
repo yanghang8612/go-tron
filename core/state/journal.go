@@ -971,6 +971,7 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 		revertedDurableAbsentAddrs map[tcommon.Address]struct{}
 		revertedMetaAddrs          map[tcommon.Address]struct{}
 		minAccUndoIdx              map[tcommon.Address]int
+		minEnvUndoIdx              map[tcommon.Address]int
 		minKVUndoIdx               map[noJournalKVKey]int
 		minKVResetUndoIdx          map[tcommon.Address]int
 	)
@@ -1158,7 +1159,20 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 					}
 					minKVUndoIdx[noJournalKVKey{addr: e.address, mapKey: e.mapKey}] = i
 				}
+			case codeChange:
+				if trackNoJournalAcc {
+					if minEnvUndoIdx == nil {
+						minEnvUndoIdx = make(map[tcommon.Address]int, 2)
+					}
+					minEnvUndoIdx[e.address] = i
+				}
 			case kvResetChange:
+				if trackNoJournalAcc {
+					if minEnvUndoIdx == nil {
+						minEnvUndoIdx = make(map[tcommon.Address]int, 2)
+					}
+					minEnvUndoIdx[e.address] = i
+				}
 				if trackNoJournalKV {
 					if minKVResetUndoIdx == nil {
 						minKVResetUndoIdx = make(map[tcommon.Address]int, 2)
@@ -1192,6 +1206,11 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 					obj.dirtySet = s.dirtyObjects
 				}
 				if stateObjectHasLocalState(obj) || obj.dirty {
+					// R19-P2-03(A): Ensure obj.dirty stays true whenever any
+					// surviving local mutation (e.g. SetAccountKVFinal) remains
+					// after an account entry restores obj.dirty=false so
+					// dirtyAccountCommitPlans and CopyBlockExecutionBase see it.
+					obj.dirty = true
 					s.dirtyObjects[addr] = struct{}{}
 				}
 				if obj.contractMetaDirty && !obj.deleted && !obj.selfDestructed {
@@ -1236,6 +1255,20 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 				item := src[i]
 				if minIdx, undone := minAccUndoIdx[item.address]; undone && minIdx < item.journalPos {
 					continue
+				}
+				// R19-P2-03(B): When an earlier codeChange or kvResetChange
+				// reverted codeHash / accountKVGeneration while leaving the
+				// no-journal reward alive, rebase the serialized V5 outer
+				// envelope with the restored post-revert generation & codeHash.
+				if minEnv, envUndone := minEnvUndoIdx[item.address]; envUndone && minEnv < item.journalPos && len(item.prevLatest) > 0 {
+					if obj := s.stateObjects[item.address]; obj != nil && !obj.deleted && !obj.selfDestructed {
+						if fields, err := splitStateAccountV3(item.prevLatest); err == nil {
+							size := stateAccountV5EncodedSize(fields.accountProto, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
+							buf := s.journalLatestArena.alloc(size)
+							out := appendStateAccountV2Fields(buf[:0], StateAccountVersion, fields.accountProto, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
+							item.prevLatest = out[:len(out):len(out)]
+						}
+					}
 				}
 				item.journalPos = to
 				src[dst] = item
