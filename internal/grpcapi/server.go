@@ -1629,9 +1629,27 @@ func formatGRPCConstantCallErrorMessage(code apipb.ReturnResponseCode, err error
 	return []byte(msg)
 }
 
+// formatGRPCTriggerErrorMessage mirrors java-tron RpcApiService.java:1528-1536:
+// escaped normalized unknown VM runtime exceptions on TriggerContract /
+// TriggerConstantContract format as "class java.lang.RuntimeException : Unknown Exception"
+// (unlike failed EstimateEnergy probes in Wallet.java:3216-3222, 3384-3389 which
+// preserve the bare "Unknown Exception" runtime message).
+func formatGRPCTriggerErrorMessage(code apipb.ReturnResponseCode, err error) []byte {
+	if err == nil {
+		return nil
+	}
+	var ce *tronapi.ContractExeError
+	if code == apipb.Return_CONTRACT_EXE_ERROR && errors.As(err, &ce) && ce.Error() == "Unknown Exception" {
+		return []byte("class java.lang.RuntimeException : Unknown Exception")
+	}
+	return formatGRPCConstantCallErrorMessage(code, err)
+}
+
 func isGRPCInfraErrorMessage(msg string) bool {
 	return strings.Contains(msg, "dynamic property") ||
 		strings.Contains(msg, "corrupt") ||
+		strings.Contains(msg, "statecodec:") ||
+		strings.Contains(msg, "decode contract") ||
 		strings.Contains(msg, "state root") ||
 		strings.Contains(msg, "open state") ||
 		strings.Contains(msg, "runtime code unavailable") ||
@@ -1648,6 +1666,10 @@ func isGRPCInfraErrorMessage(msg string) bool {
 func constantCallErrorCode(err error) apipb.ReturnResponseCode {
 	if err == nil {
 		return apipb.Return_SUCCESS
+	}
+	var ie *tronapi.ContractInfraError
+	if errors.As(err, &ie) {
+		return apipb.Return_OTHER_ERROR
 	}
 	var ve *tronapi.ContractValidateError
 	if errors.As(err, &ve) || errors.Is(err, vm.ErrInsufficientBalance) {
@@ -1849,7 +1871,7 @@ func buildTriggerConstantExtention(in *contractpb.TriggerSmartContract, headBloc
 			Result: &apipb.Return{
 				Result:  false,
 				Code:    code,
-				Message: formatGRPCConstantCallErrorMessage(code, err),
+				Message: formatGRPCTriggerErrorMessage(code, err),
 			},
 		}
 	}
@@ -1927,7 +1949,7 @@ func (s *Server) TriggerContract(ctx context.Context, in *contractpb.TriggerSmar
 			Result: &apipb.Return{
 				Result:  false,
 				Code:    code,
-				Message: formatGRPCConstantCallErrorMessage(code, err),
+				Message: formatGRPCTriggerErrorMessage(code, err),
 			},
 		}, nil
 	}

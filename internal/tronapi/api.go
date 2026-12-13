@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -629,21 +631,21 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		return
 	}
 	// Match java-tron TriggerConstantContractServlet.java:41-72: JSON fee_limit
-	// is ignored on /wallet/triggerconstantcontract (FeeLimit stays 0).
+	// is ignored on /wallet/triggerconstantcontract (FeeLimit stays 0), and
+	// Permission_id is matched by exact case-sensitive key ("Permission_id").
 	var body struct {
-		OwnerAddress     string               `json:"owner_address"`
-		ContractAddress  string               `json:"contract_address"`
-		FunctionSelector string               `json:"function_selector"`
-		Parameter        string               `json:"parameter"`
-		Data             string               `json:"data"`
-		CallValue        int64                `json:"call_value"`
-		CallTokenValue   int64                `json:"call_token_value"`
-		TokenID          int64                `json:"token_id"`
-		PermissionID     optionalPermissionID `json:"Permission_id"`
-		Visible          bool                 `json:"visible"`
+		OwnerAddress     string `json:"owner_address"`
+		ContractAddress  string `json:"contract_address"`
+		FunctionSelector string `json:"function_selector"`
+		Parameter        string `json:"parameter"`
+		Data             string `json:"data"`
+		CallValue        int64  `json:"call_value"`
+		CallTokenValue   int64  `json:"call_token_value"`
+		TokenID          int64  `json:"token_id"`
+		Visible          bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	permID, ok := decodeJSONWithExactPermissionID(w, r, &body)
+	if !ok {
 		return
 	}
 
@@ -698,7 +700,7 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		CallValue:      body.CallValue,
 		TokenID:        body.TokenID,
 		CallTokenValue: body.CallTokenValue,
-		PermissionID:   int32(body.PermissionID),
+		PermissionID:   permID,
 	}
 
 	start := time.Now()
@@ -725,7 +727,7 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		resultField["message"] = formatHTTPResultMessage(msg, body.Visible)
 	} else if err != nil {
 		resultField["code"] = httpConstantCallErrorCode(err)
-		resultField["message"] = formatHTTPResultMessage(err.Error(), body.Visible)
+		resultField["message"] = formatHTTPResultMessage(formatHTTPTriggerErrorMessage(err), body.Visible)
 	}
 	resp := map[string]interface{}{
 		"result":            resultField,
@@ -874,20 +876,19 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		OwnerAddress     string               `json:"owner_address"`
-		ContractAddress  string               `json:"contract_address"`
-		FunctionSelector string               `json:"function_selector"`
-		Parameter        string               `json:"parameter"`
-		Data             string               `json:"data"`
-		FeeLimit         int64                `json:"fee_limit"`
-		CallValue        int64                `json:"call_value"`
-		CallTokenValue   int64                `json:"call_token_value"`
-		TokenID          int64                `json:"token_id"`
-		PermissionID     optionalPermissionID `json:"Permission_id"`
-		Visible          bool                 `json:"visible"`
+		OwnerAddress     string    `json:"owner_address"`
+		ContractAddress  string    `json:"contract_address"`
+		FunctionSelector string    `json:"function_selector"`
+		Parameter        string    `json:"parameter"`
+		Data             string    `json:"data"`
+		FeeLimit         jsonInt64 `json:"fee_limit"`
+		CallValue        jsonInt64 `json:"call_value"`
+		CallTokenValue   jsonInt64 `json:"call_token_value"`
+		TokenID          jsonInt64 `json:"token_id"`
+		Visible          bool      `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	permID, ok := decodeJSONWithExactPermissionID(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -922,15 +923,14 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	permID := int32(body.PermissionID)
 	callOpts := ContractCallOptions{
-		CallValue:      body.CallValue,
-		TokenID:        body.TokenID,
-		CallTokenValue: body.CallTokenValue,
-		FeeLimit:       body.FeeLimit,
+		CallValue:      int64(body.CallValue),
+		TokenID:        int64(body.TokenID),
+		CallTokenValue: int64(body.CallTokenValue),
+		FeeLimit:       int64(body.FeeLimit),
 		PermissionID:   permID,
 	}
-	tx, triggerResult, err := api.backend.BuildTriggerContractTransactionWithOptionsContext(r.Context(), owner, contract, data, body.FeeLimit, callOpts)
+	tx, triggerResult, err := api.backend.BuildTriggerContractTransactionWithOptionsContext(r.Context(), owner, contract, data, int64(body.FeeLimit), callOpts)
 	if tx != nil && permID > 0 && tx.GetRawData() != nil && len(tx.RawData.Contract) > 0 && tx.RawData.Contract[0].PermissionId == 0 {
 		tx.RawData.Contract[0].PermissionId = permID
 	}
@@ -947,7 +947,7 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 		resultField["message"] = formatHTTPResultMessage(msg, body.Visible)
 	} else if err != nil {
 		resultField["code"] = httpConstantCallErrorCode(err)
-		resultField["message"] = formatHTTPResultMessage(err.Error(), body.Visible)
+		resultField["message"] = formatHTTPResultMessage(formatHTTPTriggerErrorMessage(err), body.Visible)
 	}
 	resp := map[string]interface{}{
 		"result": resultField,
@@ -1103,35 +1103,172 @@ func formatHTTPResultMessage(msg string, visible bool) string {
 	return hex.EncodeToString([]byte(msg))
 }
 
-// optionalPermissionID mirrors java-tron Util.setTransactionPermissionId
-// (Util.java:537-569): accepts a JSON int32 integer or quoted int32 decimal
-// string, rejects null, floats, booleans, whitespace/non-integer strings, and
-// int32 overflow. Values <= 0 are accepted and ignored by callers.
-type optionalPermissionID int32
+// jsonInt64 mirrors java-tron Util.getJsonLongValue (Util.java:621-633):
+// accepts JSON int64 numbers, exact base-10 integer strings (e.g. "420"), or
+// explicit null (-> 0); rejects floats, booleans, whitespace, and overflow.
+type jsonInt64 int64
 
-func (p *optionalPermissionID) UnmarshalJSON(b []byte) error {
+func (v *jsonInt64) UnmarshalJSON(b []byte) error {
 	trimmed := bytes.TrimSpace(b)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return errors.New("invalid Permission_id")
+		*v = 0
+		return nil
 	}
 	if trimmed[0] == '"' {
 		var s string
 		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return errors.New("invalid Permission_id")
+			return errors.New("invalid integer field")
 		}
-		v, err := strconv.ParseInt(s, 10, 32)
+		n, err := strconv.ParseInt(s, 10, 64)
 		if err != nil {
-			return errors.New("invalid Permission_id")
+			return errors.New("invalid integer field")
 		}
-		*p = optionalPermissionID(v)
+		*v = jsonInt64(n)
 		return nil
+	}
+	n, err := strconv.ParseInt(string(trimmed), 10, 64)
+	if err != nil {
+		return errors.New("invalid integer field")
+	}
+	*v = jsonInt64(n)
+	return nil
+}
+
+// javaDecimalDigit returns the base-10 value of any ASCII or Unicode Nd digit
+// (matching Java Character.digit(ch, 10) used by Integer.parseInt).
+func javaDecimalDigit(r rune) (int, bool) {
+	if r >= '0' && r <= '9' {
+		return int(r - '0'), true
+	}
+	if !unicode.IsDigit(r) {
+		return 0, false
+	}
+	if r <= 0xFFFF {
+		ru := uint16(r)
+		for _, rng := range unicode.Digit.R16 {
+			if ru < rng.Lo {
+				break
+			}
+			if ru <= rng.Hi && rng.Stride == 1 {
+				return int((ru - rng.Lo) % 10), true
+			}
+		}
+		return 0, false
+	}
+	ru := uint32(r)
+	for _, rng := range unicode.Digit.R32 {
+		if ru < rng.Lo {
+			break
+		}
+		if ru <= rng.Hi && rng.Stride == 1 {
+			return int((ru - rng.Lo) % 10), true
+		}
+	}
+	return 0, false
+}
+
+// parseJavaInt32 mirrors java.lang.Integer.parseInt(s, 10): supports optional
+// leading '+' or '-', leading zeros, "-0", full int32 range [-2147483648, 2147483647],
+// and Unicode Nd decimal digits; rejects empty strings, whitespace, floats, and overflow.
+func parseJavaInt32(s string) (int32, error) {
+	if s == "" {
+		return 0, errors.New("invalid Permission_id")
+	}
+	neg := false
+	i := 0
+	if s[0] == '-' {
+		neg = true
+		i = 1
+	} else if s[0] == '+' {
+		i = 1
+	}
+	if i >= len(s) {
+		return 0, errors.New("invalid Permission_id")
+	}
+	limit := int64(-math.MaxInt32)
+	if neg {
+		limit = math.MinInt32
+	}
+	var acc int64
+	for _, r := range s[i:] {
+		d, ok := javaDecimalDigit(r)
+		if !ok {
+			return 0, errors.New("invalid Permission_id")
+		}
+		acc = acc*10 - int64(d)
+		if acc < limit {
+			return 0, errors.New("invalid Permission_id")
+		}
+	}
+	if neg {
+		return int32(acc), nil
+	}
+	return int32(-acc), nil
+}
+
+// extractExactPermissionID mirrors java-tron Util.setTransactionPermissionId
+// (Util.java:108, 537-569): looks up ONLY the exact case-sensitive JSON key
+// "Permission_id" (ignoring lowercase "permission_id"), accepting JSON int32
+// numbers or quoted Java Integer.parseInt strings, and rejecting null, floats,
+// booleans, whitespace/non-integer strings, and int32 overflow.
+func extractExactPermissionID(rawBody []byte) (int32, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(rawBody, &fields); err != nil {
+		return 0, errors.New("invalid request")
+	}
+	raw, ok := fields["Permission_id"]
+	if !ok {
+		return 0, nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, errors.New("invalid Permission_id")
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return 0, errors.New("invalid Permission_id")
+		}
+		return parseJavaInt32(s)
 	}
 	v, err := strconv.ParseInt(string(trimmed), 10, 32)
 	if err != nil {
-		return errors.New("invalid Permission_id")
+		return 0, errors.New("invalid Permission_id")
 	}
-	*p = optionalPermissionID(v)
-	return nil
+	return int32(v), nil
+}
+
+func decodeJSONWithExactPermissionID(w http.ResponseWriter, r *http.Request, dst any) (int32, bool) {
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeReadBodyError(w, err)
+		return 0, false
+	}
+	if err := json.Unmarshal(rawBody, dst); err != nil {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return 0, false
+	}
+	permID, err := extractExactPermissionID(rawBody)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return 0, false
+	}
+	return permID, true
+}
+
+// formatHTTPTriggerErrorMessage distinguishes escaped trigger runtime exceptions
+// (TriggerConstantContractServlet.java:77-83 -> "class java.lang.RuntimeException : Unknown Exception"
+// for normalized unknown VM exceptions) from failed EstimateEnergy probes
+// (Wallet.java:3216-3222, 3384-3389 -> bare "Unknown Exception").
+func formatHTTPTriggerErrorMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	var ce *ContractExeError
+	if errors.As(err, &ce) && ce.Error() == "Unknown Exception" {
+		return "class java.lang.RuntimeException : Unknown Exception"
+	}
+	return err.Error()
 }
 
 // httpConstantCallErrorCode mirrors java-tron TriggerConstantContractServlet.java:74-84
@@ -1142,6 +1279,10 @@ func (p *optionalPermissionID) UnmarshalJSON(b []byte) error {
 func httpConstantCallErrorCode(err error) string {
 	if err == nil {
 		return "SUCCESS"
+	}
+	var ie *ContractInfraError
+	if errors.As(err, &ie) {
+		return "OTHER_ERROR"
 	}
 	var ve *ContractValidateError
 	if errors.As(err, &ve) || errors.Is(err, vm.ErrInsufficientBalance) {
@@ -1170,6 +1311,10 @@ func httpEstimateEnergyErrorCode(err error) string {
 	if err == nil {
 		return "SUCCESS"
 	}
+	var ie *ContractInfraError
+	if errors.As(err, &ie) {
+		return "OTHER_ERROR"
+	}
 	var ve *ContractValidateError
 	if errors.As(err, &ve) || errors.Is(err, vm.ErrInsufficientBalance) {
 		return "CONTRACT_VALIDATE_ERROR"
@@ -1194,6 +1339,8 @@ func httpEstimateEnergyErrorCode(err error) string {
 func isInfraErrorMessage(msg string) bool {
 	return strings.Contains(msg, "dynamic property") ||
 		strings.Contains(msg, "corrupt") ||
+		strings.Contains(msg, "statecodec:") ||
+		strings.Contains(msg, "decode contract") ||
 		strings.Contains(msg, "state root") ||
 		strings.Contains(msg, "open state") ||
 		strings.Contains(msg, "runtime code unavailable") ||
@@ -1988,11 +2135,10 @@ func (api *API) proposalCreate(w http.ResponseWriter, r *http.Request) {
 			Key   int64 `json:"key"`
 			Value int64 `json:"value"`
 		} `json:"parameters"`
-		PermissionID optionalPermissionID `json:"Permission_id"`
-		Visible      bool                 `json:"visible"`
+		Visible bool `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	permID, ok := decodeJSONWithExactPermissionID(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -2017,7 +2163,7 @@ func (api *API) proposalCreate(w http.ResponseWriter, r *http.Request) {
 		if len(orderedParams) > 0 && tx.RawData.Contract[0].Parameter != nil {
 			tx.RawData.Contract[0].Parameter.Value = encodeOrderedProposalCreateContract(owner, orderedParams)
 		}
-		if permID := int32(body.PermissionID); permID > 0 {
+		if permID > 0 {
 			tx.RawData.Contract[0].PermissionId = permID
 		}
 	}

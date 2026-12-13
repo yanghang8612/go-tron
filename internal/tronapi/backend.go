@@ -24,13 +24,20 @@ type NodeConfigInfo struct {
 // (java-tron ContractValidateException / VMIllegalException -> CONTRACT_VALIDATE_ERROR).
 type ContractValidateError struct {
 	Err error
+	Msg string // optional Java-compatible validation message
 }
 
 func (e *ContractValidateError) Error() string {
-	if e == nil || e.Err == nil {
+	if e == nil {
 		return ""
 	}
-	return e.Err.Error()
+	if e.Msg != "" {
+		return e.Msg
+	}
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return ""
 }
 
 func (e *ContractValidateError) Unwrap() error {
@@ -61,6 +68,27 @@ func (e *ContractExeError) Error() string {
 }
 
 func (e *ContractExeError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// ContractInfraError classifies a storage, state, codec, or infrastructure
+// failure during contract validation or simulation (maps to OTHER_ERROR even
+// when the underlying message contains validation-like substrings such as "invalid").
+type ContractInfraError struct {
+	Err error
+}
+
+func (e *ContractInfraError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+func (e *ContractInfraError) Unwrap() error {
 	if e == nil {
 		return nil
 	}

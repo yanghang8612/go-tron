@@ -589,27 +589,31 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 		//  - vm.ErrTraceTimeout / ErrUnreproducibleJavaHashMapOrder -> OTHER_ERROR
 		//  - All VM runtime execution sentinels -> CONTRACT_EXE_ERROR
 		sentinelCases := []struct {
-			name     string
-			err      error
-			wantCode apipb.ReturnResponseCode
+			name           string
+			err            error
+			wantCode       apipb.ReturnResponseCode
+			wantTriggerMsg string
+			wantEstMsg     string
 		}{
-			{"ErrInsufficientBalance", fmt.Errorf("transfer: %w", vm.ErrInsufficientBalance), apipb.Return_CONTRACT_VALIDATE_ERROR},
-			{"TypedContractValidateError", &tronapi.ContractValidateError{Err: errors.New("custom validate")}, apipb.Return_CONTRACT_VALIDATE_ERROR},
-			{"CorruptMaxFeeLimitDP", errors.New(`load constant-call dynamic properties: dynamic property "max_fee_limit" has length 7, want 8`), apipb.Return_OTHER_ERROR},
-			{"RevertReplayDiverged", errors.New("revert replay diverged: primary reverted but replay succeeded"), apipb.Return_OTHER_ERROR},
-			{"ErrTraceTimeout", vm.ErrTraceTimeout, apipb.Return_OTHER_ERROR},
-			{"ErrUnreproducibleJavaHashMapOrder", vm.ErrUnreproducibleJavaHashMapOrder, apipb.Return_OTHER_ERROR},
-			{"TypedUnexportedVMExeError", &tronapi.ContractExeError{Err: errors.New("Unknown Exception"), Msg: "Unknown Exception"}, apipb.Return_CONTRACT_EXE_ERROR},
-			{"ErrOutOfEnergy", fmt.Errorf("Not enough energy for 'PUSH1' operation executing: %w", vm.ErrOutOfEnergy), apipb.Return_CONTRACT_EXE_ERROR},
-			{"ErrInvalidOpCode", fmt.Errorf("Invalid operation code: opCode[fe]: %w", vm.ErrInvalidOpCode), apipb.Return_CONTRACT_EXE_ERROR},
-			{"ErrContractAlreadyExists", vm.ErrContractAlreadyExists, apipb.Return_CONTRACT_EXE_ERROR},
-			{"ErrLegacyEndowmentOutOfRange", vm.ErrLegacyEndowmentOutOfRange, apipb.Return_CONTRACT_EXE_ERROR},
-			{"ErrLegacyCreateEmptyCode", vm.ErrLegacyCreateEmptyCode, apipb.Return_CONTRACT_EXE_ERROR},
-			{"ErrInvalidTokenID", vm.ErrInvalidTokenID, apipb.Return_CONTRACT_EXE_ERROR},
-			{"ErrSelfDestructTransferFailure", vm.ErrSelfDestructTransferFailure, apipb.Return_CONTRACT_EXE_ERROR},
-			{"ErrSelfDestructBalanceAllowanceOverflow", vm.ErrSelfDestructBalanceAllowanceOverflow, apipb.Return_CONTRACT_EXE_ERROR},
-			{"ErrPrecompileTransferFailure", vm.ErrPrecompileTransferFailure, apipb.Return_CONTRACT_EXE_ERROR},
-			{"ErrValidateForSmartContract", vm.ErrValidateForSmartContract, apipb.Return_CONTRACT_EXE_ERROR},
+			{"ErrInsufficientBalance", fmt.Errorf("transfer: %w", vm.ErrInsufficientBalance), apipb.Return_CONTRACT_VALIDATE_ERROR, "", ""},
+			{"TypedContractValidateError", &tronapi.ContractValidateError{Err: errors.New("custom validate")}, apipb.Return_CONTRACT_VALIDATE_ERROR, "Contract validate error : custom validate", "Contract validate error : custom validate"},
+			{"AlreadyPrefixedValidateError", &tronapi.ContractValidateError{Err: errors.New("Contract validate error : already prefixed")}, apipb.Return_CONTRACT_VALIDATE_ERROR, "Contract validate error : already prefixed", "Contract validate error : already prefixed"},
+			{"TypedContractInfraError", &tronapi.ContractInfraError{Err: errors.New("decode contract metadata 4100: statecodec: field count: invalid uvarint")}, apipb.Return_OTHER_ERROR, "", ""},
+			{"CorruptMaxFeeLimitDP", errors.New(`load constant-call dynamic properties: dynamic property "max_fee_limit" has length 7, want 8`), apipb.Return_OTHER_ERROR, "", ""},
+			{"RevertReplayDiverged", errors.New("revert replay diverged: primary reverted but replay succeeded"), apipb.Return_OTHER_ERROR, "", ""},
+			{"ErrTraceTimeout", vm.ErrTraceTimeout, apipb.Return_OTHER_ERROR, "", ""},
+			{"ErrUnreproducibleJavaHashMapOrder", vm.ErrUnreproducibleJavaHashMapOrder, apipb.Return_OTHER_ERROR, "", ""},
+			{"TypedUnexportedVMExeError", &tronapi.ContractExeError{Err: errors.New("Unknown Exception"), Msg: "Unknown Exception"}, apipb.Return_CONTRACT_EXE_ERROR, "class java.lang.RuntimeException : Unknown Exception", "Unknown Exception"},
+			{"ErrOutOfEnergy", fmt.Errorf("Not enough energy for 'PUSH1' operation executing: %w", vm.ErrOutOfEnergy), apipb.Return_CONTRACT_EXE_ERROR, "", ""},
+			{"ErrInvalidOpCode", fmt.Errorf("Invalid operation code: opCode[fe]: %w", vm.ErrInvalidOpCode), apipb.Return_CONTRACT_EXE_ERROR, "", ""},
+			{"ErrContractAlreadyExists", vm.ErrContractAlreadyExists, apipb.Return_CONTRACT_EXE_ERROR, "", ""},
+			{"ErrLegacyEndowmentOutOfRange", vm.ErrLegacyEndowmentOutOfRange, apipb.Return_CONTRACT_EXE_ERROR, "", ""},
+			{"ErrLegacyCreateEmptyCode", vm.ErrLegacyCreateEmptyCode, apipb.Return_CONTRACT_EXE_ERROR, "", ""},
+			{"ErrInvalidTokenID", vm.ErrInvalidTokenID, apipb.Return_CONTRACT_EXE_ERROR, "", ""},
+			{"ErrSelfDestructTransferFailure", vm.ErrSelfDestructTransferFailure, apipb.Return_CONTRACT_EXE_ERROR, "", ""},
+			{"ErrSelfDestructBalanceAllowanceOverflow", vm.ErrSelfDestructBalanceAllowanceOverflow, apipb.Return_CONTRACT_EXE_ERROR, "", ""},
+			{"ErrPrecompileTransferFailure", vm.ErrPrecompileTransferFailure, apipb.Return_CONTRACT_EXE_ERROR, "", ""},
+			{"ErrValidateForSmartContract", vm.ErrValidateForSmartContract, apipb.Return_CONTRACT_EXE_ERROR, "", ""},
 		}
 		assertEmptyFailureExt := func(t *testing.T, label string, ext *apipb.TransactionExtention, err error, wantCode apipb.ReturnResponseCode) {
 			t.Helper()
@@ -625,21 +629,43 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 			backend.constantErr = sc.err
 			wExt, err := wallet.TriggerConstantContract(context.Background(), req)
 			assertEmptyFailureExt(t, "Wallet.TriggerConstantContract/"+sc.name, wExt, err, sc.wantCode)
+			if sc.wantTriggerMsg != "" && string(wExt.GetResult().GetMessage()) != sc.wantTriggerMsg {
+				t.Fatalf("Wallet.TriggerConstantContract/%s msg = %q, want %q", sc.name, string(wExt.GetResult().GetMessage()), sc.wantTriggerMsg)
+			}
 
 			backend.constantAtErr = sc.err
 			sExt, err := solid.TriggerConstantContract(context.Background(), req)
 			assertEmptyFailureExt(t, "Solidity.TriggerConstantContract/"+sc.name, sExt, err, sc.wantCode)
+			if sc.wantTriggerMsg != "" && string(sExt.GetResult().GetMessage()) != sc.wantTriggerMsg {
+				t.Fatalf("Solidity.TriggerConstantContract/%s msg = %q, want %q", sc.name, string(sExt.GetResult().GetMessage()), sc.wantTriggerMsg)
+			}
 
 			backend.triggerErr = sc.err
 			tExt, err := wallet.TriggerContract(context.Background(), req)
 			assertEmptyFailureExt(t, "Wallet.TriggerContract/"+sc.name, tExt, err, sc.wantCode)
+			if sc.wantTriggerMsg != "" && string(tExt.GetResult().GetMessage()) != sc.wantTriggerMsg {
+				t.Fatalf("Wallet.TriggerContract/%s msg = %q, want %q", sc.name, string(tExt.GetResult().GetMessage()), sc.wantTriggerMsg)
+			}
 
 			backend.estimateErr = sc.err
 			eExt, err := wallet.EstimateEnergy(context.Background(), req)
 			if err != nil || eExt.GetResult().GetResult() || eExt.GetResult().GetCode() != sc.wantCode || eExt.GetEnergyRequired() != 0 {
 				t.Fatalf("Wallet.EstimateEnergy/%s = (%+v, %v), want code=%v", sc.name, eExt, err, sc.wantCode)
 			}
+			if sc.wantEstMsg != "" && string(eExt.GetResult().GetMessage()) != sc.wantEstMsg {
+				t.Fatalf("Wallet.EstimateEnergy/%s msg = %q, want %q", sc.name, string(eExt.GetResult().GetMessage()), sc.wantEstMsg)
+			}
+
+			backend.estimateAtErr = sc.err
+			seExt, err := solid.EstimateEnergy(context.Background(), req)
+			if err != nil || seExt.GetResult().GetResult() || seExt.GetResult().GetCode() != sc.wantCode || seExt.GetEnergyRequired() != 0 {
+				t.Fatalf("Solidity.EstimateEnergy/%s = (%+v, %v), want code=%v", sc.name, seExt, err, sc.wantCode)
+			}
+			if sc.wantEstMsg != "" && string(seExt.GetResult().GetMessage()) != sc.wantEstMsg {
+				t.Fatalf("Solidity.EstimateEnergy/%s msg = %q, want %q", sc.name, string(seExt.GetResult().GetMessage()), sc.wantEstMsg)
+			}
 		}
+		backend.estimateAtErr = nil
 
 		// Deployment simulation (P2-R3-06 + P2-R4-07):
 		// Verify AFFIRMATIVE expected pre-conversion TriggerSmartContract capsule hash for BOTH
@@ -730,8 +756,18 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 		}
 		assertMatchesExpectedTriggerHash("Solidity", solidDeployExt.GetTxid(), refBlock, tBeforeS, tAfterS)
 
-		// P2-R4-07 + P3-R5-01: Solidity deployment when solidified ref block errors, is nil, OR
-		// has nil BlockHeader/RawData MUST fail cleanly without panicking!
+		// P3-R5-01: Solidity.GetBlock("latest") MUST also sample SolidifiedBlockNum() EXACTLY ONCE!
+		backend.solidNumCalls.Store(0)
+		latestBlkExt, err := solid.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "latest"})
+		if err != nil || latestBlkExt.GetBlockHeader().GetRawData().GetNumber() != 42 {
+			t.Fatalf("Solidity.GetBlock(latest) = (%+v, %v), want block 42", latestBlkExt, err)
+		}
+		if gotCalls := backend.solidNumCalls.Load(); gotCalls != 1 {
+			t.Fatalf("Solidity.GetBlock(latest) called SolidifiedBlockNum() %d times, want 1", gotCalls)
+		}
+
+		// P2-R4-07 + P3-R5-01: Solidity deployment when solidified ref block errors, is nil,
+		// has nil BlockHeader, OR has non-nil BlockHeader with nil RawData MUST fail cleanly!
 		backend.blockErr = errors.New("solidified header lookup failed")
 		solidErrExt, err := solid.TriggerConstantContract(context.Background(), deployTrigReq)
 		assertEmptyFailureExt(t, "Solidity.TriggerConstantContract/ref-err", solidErrExt, err, apipb.Return_OTHER_ERROR)
@@ -742,6 +778,9 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 		backend.block = types.NewBlockFromPB(&corepb.Block{})
 		solidNilHdrExt, err := solid.TriggerConstantContract(context.Background(), deployTrigReq)
 		assertEmptyFailureExt(t, "Solidity.TriggerConstantContract/ref-nil-header", solidNilHdrExt, err, apipb.Return_OTHER_ERROR)
+		backend.block = types.NewBlockFromPB(&corepb.Block{BlockHeader: &corepb.BlockHeader{}})
+		solidNilRawExt, err := solid.TriggerConstantContract(context.Background(), deployTrigReq)
+		assertEmptyFailureExt(t, "Solidity.TriggerConstantContract/ref-nil-rawdata", solidNilRawExt, err, apipb.Return_OTHER_ERROR)
 		backend.block = refBlock
 
 		// Server-side in-flight cancellation test (Section 6): verify the gRPC server ACTUALLY
