@@ -748,31 +748,33 @@ func TestPre94SignaturePrecompiles_JavaWordIndexParity(t *testing.T) {
 
 		// 0. Sanity: valid pre-#94 0x0a call completes cleanly through B -> A returns [0x01, 0xaa],
 		//    and B's 2.0x penalty, B->C internal tx, and both logs are merged normally.
-		validIn := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig})
-		tvm0, ret, left, err := runNested(validIn, false)
-		if err != nil || len(ret) != 2 || ret[0] != 0x01 || ret[1] != 0xaa || left == 0 {
-			ReleaseTVM(tvm0)
-			t.Fatalf("nested valid 0x0a sanity failed: ret=%x left=%d err=%v", ret, left, err)
-		}
-		if tvm0.EnergyPenaltyTotal == 0 || len(tvm0.InternalTransactions) != 2 || len(tvm0.Logs) != 2 {
-			ReleaseTVM(tvm0)
-			t.Fatalf("nested valid sanity expected non-zero B penalty, 2 internal txs, 2 logs; got pen=%d itxs=%d logs=%d",
-				tvm0.EnergyPenaltyTotal, len(tvm0.InternalTransactions), len(tvm0.Logs))
-		}
-		ReleaseTVM(tvm0)
+		func() {
+			validIn := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig})
+			tvm0, ret, left, err := runNested(validIn, false)
+			defer ReleaseTVM(tvm0)
+			if err != nil || len(ret) != 2 || ret[0] != 0x01 || ret[1] != 0xaa || left == 0 {
+				t.Fatalf("nested valid 0x0a sanity failed: ret=%x left=%d err=%v", ret, left, err)
+			}
+			if tvm0.EnergyPenaltyTotal == 0 || len(tvm0.InternalTransactions) != 2 || len(tvm0.Logs) != 2 {
+				t.Fatalf("nested valid sanity expected non-zero B penalty, 2 internal txs, 2 logs; got pen=%d itxs=%d logs=%d",
+					tvm0.EnergyPenaltyTotal, len(tvm0.InternalTransactions), len(tvm0.Logs))
+			}
+		}()
 
 		// 1. AIOOBE (RuntimeException): aborts B, but VM.play catches RuntimeException
 		//    so A observes CALL=0 and finishes normally returning [0x00, 0xaa].
-		aioobeIn := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig, multiSig})
-		putUint64Word(aioobeIn, 192, 10_000) // sigs[1] relOff past EOF -> AIOOBE
-		tvm1, ret, left, err := runNested(aioobeIn, false)
-		ReleaseTVM(tvm1)
-		if err != nil {
-			t.Fatalf("nested AIOOBE should be caught by caller A, got err=%v", err)
-		}
-		if len(ret) != 2 || ret[0] != 0x00 || ret[1] != 0xaa || left == 0 {
-			t.Fatalf("nested AIOOBE expected A to observe CALL=0 and return [00 aa] with remaining energy, got ret=%x left=%d", ret, left)
-		}
+		func() {
+			aioobeIn := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig, multiSig})
+			putUint64Word(aioobeIn, 192, 10_000) // sigs[1] relOff past EOF -> AIOOBE
+			tvm1, ret, left, err := runNested(aioobeIn, false)
+			defer ReleaseTVM(tvm1)
+			if err != nil {
+				t.Fatalf("nested AIOOBE should be caught by caller A, got err=%v", err)
+			}
+			if len(ret) != 2 || ret[0] != 0x00 || ret[1] != 0xaa || left == 0 {
+				t.Fatalf("nested AIOOBE expected A to observe CALL=0 and return [00 aa] with remaining energy, got ret=%x left=%d", ret, left)
+			}
+		}()
 
 		// 2. Inner copyOfRange OOM & outer new byte[len][] OOM across pre-Osaka vs Osaka:
 		//    - escapes both B and A with exact message "Unknown Throwable" and left=0;
@@ -801,35 +803,32 @@ func TestPre94SignaturePrecompiles_JavaWordIndexParity(t *testing.T) {
 					},
 				},
 			} {
-				// Note: Osaka ABI validation runs on 0x0a before extractBytesArray, and buildPre94ValidateMultiSignInput
-				// has 10 words = 5 header + 1*5 item words, so validAbiEncoding(in, 5, 5) == true!
-				tvmOOM, _, left, err := runNested(tc.build(), osaka)
-				if !errors.Is(err, ErrPrecompileJVMOOM) || !errors.Is(err, ErrPrecompileUnknown) || err.Error() != "Unknown Throwable" || left != 0 {
-					ReleaseTVM(tvmOOM)
-					t.Fatalf("osaka=%v %s: got err=%q left=%d, want ErrPrecompileJVMOOM(\"Unknown Throwable\") left=0", osaka, tc.name, err, left)
-				}
-				if tvmOOM.EnergyPenaltyTotal != 0 {
-					ReleaseTVM(tvmOOM)
-					t.Fatalf("osaka=%v %s: unmerged child B penalty leaked into EnergyPenaltyTotal=%d, want 0", osaka, tc.name, tvmOOM.EnergyPenaltyTotal)
-				}
-				if len(tvmOOM.InternalTransactions) != 1 || !tvmOOM.InternalTransactions[0].Rejected {
-					ReleaseTVM(tvmOOM)
-					t.Fatalf("osaka=%v %s: expected 1 rejected internal tx (A->B only, B->C truncated), got %d (%+v)",
-						osaka, tc.name, len(tvmOOM.InternalTransactions), tvmOOM.InternalTransactions)
-				}
-				wantLogs := 1
-				if osaka {
-					wantLogs = 0
-				}
-				if len(tvmOOM.Logs) != wantLogs {
-					ReleaseTVM(tvmOOM)
-					t.Fatalf("osaka=%v %s: entry-frame logs=%d, want %d", osaka, tc.name, len(tvmOOM.Logs), wantLogs)
-				}
-				if !osaka && (len(tvmOOM.Logs[0].Data) != 1 || tvmOOM.Logs[0].Data[0] != 0xaa) {
-					ReleaseTVM(tvmOOM)
-					t.Fatalf("pre-Osaka %s: retained wrong log data %x, want [aa]", tc.name, tvmOOM.Logs[0].Data)
-				}
-				ReleaseTVM(tvmOOM)
+				func() {
+					// Note: Osaka ABI validation runs on 0x0a before extractBytesArray, and buildPre94ValidateMultiSignInput
+					// has 10 words = 5 header + 1*5 item words, so validAbiEncoding(in, 5, 5) == true!
+					tvmOOM, _, left, err := runNested(tc.build(), osaka)
+					defer ReleaseTVM(tvmOOM)
+					if !errors.Is(err, ErrPrecompileJVMOOM) || !errors.Is(err, ErrPrecompileUnknown) || err.Error() != "Unknown Throwable" || left != 0 {
+						t.Fatalf("osaka=%v %s: got err=%q left=%d, want ErrPrecompileJVMOOM(\"Unknown Throwable\") left=0", osaka, tc.name, err, left)
+					}
+					if tvmOOM.EnergyPenaltyTotal != 0 {
+						t.Fatalf("osaka=%v %s: unmerged child B penalty leaked into EnergyPenaltyTotal=%d, want 0", osaka, tc.name, tvmOOM.EnergyPenaltyTotal)
+					}
+					if len(tvmOOM.InternalTransactions) != 1 || !tvmOOM.InternalTransactions[0].Rejected {
+						t.Fatalf("osaka=%v %s: expected 1 rejected internal tx (A->B only, B->C truncated), got %d (%+v)",
+							osaka, tc.name, len(tvmOOM.InternalTransactions), tvmOOM.InternalTransactions)
+					}
+					wantLogs := 1
+					if osaka {
+						wantLogs = 0
+					}
+					if len(tvmOOM.Logs) != wantLogs {
+						t.Fatalf("osaka=%v %s: entry-frame logs=%d, want %d", osaka, tc.name, len(tvmOOM.Logs), wantLogs)
+					}
+					if !osaka && (len(tvmOOM.Logs[0].Data) != 1 || tvmOOM.Logs[0].Data[0] != 0xaa) {
+						t.Fatalf("pre-Osaka %s: retained wrong log data %x, want [aa]", tc.name, tvmOOM.Logs[0].Data)
+					}
+				}()
 			}
 		}
 	})

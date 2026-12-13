@@ -861,57 +861,121 @@ func TestNestedTraceTimeoutSuppressesCaptureFaultAcrossTracers(t *testing.T) {
 
 type topKStackCapTracer struct {
 	recorderTracer
+	targetOp     OpCode
 	k            int
-	stopStackLen int
-	stopWords    []uint64
+	stateStack   *Stack
+	stateWords   []uint64
+	faultWords   []uint64
+	sawStateStep bool
 }
 
 var _ StepTraceCapability = (*topKStackCapTracer)(nil)
 
 func (t *topKStackCapTracer) NeedsStepTrace() bool       { return true }
-func (t *topKStackCapTracer) NeedsOpStep(op OpCode) bool { return op == STOP }
+func (t *topKStackCapTracer) NeedsOpStep(op OpCode) bool { return op == t.targetOp }
 func (t *topKStackCapTracer) PreStackWords(op OpCode) int {
-	if op == STOP {
+	if op == t.targetOp {
 		return t.k
 	}
 	return 0
 }
 func (t *topKStackCapTracer) CaptureState(_ uint64, op OpCode, _, _ uint64, scope *ScopeContext, _ []byte, _ int, _ error) {
-	if op == STOP && scope != nil && scope.Stack != nil {
+	if op == t.targetOp {
+		t.sawStateStep = true
+		if scope != nil {
+			t.stateStack = scope.Stack
+			if scope.Stack != nil {
+				data := scope.Stack.Data()
+				t.stateWords = make([]uint64, len(data))
+				for i := range data {
+					t.stateWords[i] = data[i].Uint64()
+				}
+			}
+		}
+	}
+}
+func (t *topKStackCapTracer) CaptureFault(pc uint64, op OpCode, energy, cost uint64, scope *ScopeContext, depth int, err error) {
+	t.recorderTracer.CaptureFault(pc, op, energy, cost, scope, depth, err)
+	if op == t.targetOp && scope != nil && scope.Stack != nil {
 		data := scope.Stack.Data()
-		t.stopStackLen = len(data)
-		t.stopWords = make([]uint64, len(data))
+		t.faultWords = make([]uint64, len(data))
 		for i := range data {
-			t.stopWords[i] = data[i].Uint64()
+			t.faultWords[i] = data[i].Uint64()
 		}
 	}
 }
 
 // TestStepTraceCapabilityPreStackWordsGreaterThanSmallBuf verifies EXEC-05:
 // when PreStackWords(op) = k > len(smallStackBuf) (e.g. k=9 on a 20-word stack),
-// only the top k words are copied (not the entire stack).
+// only the top k words are copied on both normal execution AND pre-execute
+// fault CaptureState (while CaptureFault still observes the full stack), and
+// PreStackWords(op) == 0 passes nil Stack to CaptureState on pre-execute fault.
 func TestStepTraceCapabilityPreStackWordsGreaterThanSmallBuf(t *testing.T) {
-	var code []byte
+	push20 := make([]byte, 0, 41)
 	for i := byte(1); i <= 20; i++ {
-		code = append(code, byte(PUSH1), i)
+		push20 = append(push20, byte(PUSH1), i)
 	}
-	code = append(code, byte(STOP))
 
-	tr := &topKStackCapTracer{k: 9}
-	evm := newTestEVMWithConfig(t, TVMConfig{Tracer: tr})
-	evm.Depth = 1
-	contract := NewContract(tcommon.Address{0x41, 0x01}, tcommon.Address{0x41, 0x02}, 0, 100_000)
-	contract.SetCode(tcommon.Address{0x41, 0x02}, code)
-	if _, err := evm.interpreter.Run(contract); err != nil {
-		t.Fatalf("Run failed: %v", err)
-	}
-	if tr.stopStackLen != 9 {
-		t.Fatalf("PreStackWords(9) on 20-word stack delivered %d words, want 9 (%v)", tr.stopStackLen, tr.stopWords)
-	}
-	for i := 0; i < 9; i++ {
-		want := uint64(12 + i) // top 9 of 1..20 -> [12..20]
-		if tr.stopWords[i] != want {
-			t.Fatalf("stopWords[%d] = %d, want %d (all=%v)", i, tr.stopWords[i], want, tr.stopWords)
+	t.Run("normal_op_k9", func(t *testing.T) {
+		code := append(append([]byte(nil), push20...), byte(STOP))
+		tr := &topKStackCapTracer{targetOp: STOP, k: 9}
+		evm := newTestEVMWithConfig(t, TVMConfig{Tracer: tr})
+		evm.Depth = 1
+		contract := NewContract(tcommon.Address{0x41, 0x01}, tcommon.Address{0x41, 0x02}, 0, 100_000)
+		contract.SetCode(tcommon.Address{0x41, 0x02}, code)
+		if _, err := evm.interpreter.Run(contract); err != nil {
+			t.Fatalf("Run failed: %v", err)
 		}
-	}
+		if !tr.sawStateStep || len(tr.stateWords) != 9 {
+			t.Fatalf("PreStackWords(9) on 20-word stack delivered %d words, want 9 (%v)", len(tr.stateWords), tr.stateWords)
+		}
+		for i := 0; i < 9; i++ {
+			want := uint64(12 + i) // top 9 of 1..20 -> [12..20]
+			if tr.stateWords[i] != want {
+				t.Fatalf("stateWords[%d] = %d, want %d (all=%v)", i, tr.stateWords[i], want, tr.stateWords)
+			}
+		}
+	})
+
+	t.Run("pre_exec_invalid_opcode_k9", func(t *testing.T) {
+		code := append(append([]byte(nil), push20...), byte(OpCode(0xfe)))
+		tr := &topKStackCapTracer{targetOp: OpCode(0xfe), k: 9}
+		evm := newTestEVMWithConfig(t, TVMConfig{Tracer: tr})
+		evm.Depth = 1
+		contract := NewContract(tcommon.Address{0x41, 0x01}, tcommon.Address{0x41, 0x02}, 0, 100_000)
+		contract.SetCode(tcommon.Address{0x41, 0x02}, code)
+		if _, err := evm.interpreter.Run(contract); !errors.Is(err, ErrInvalidOpCode) {
+			t.Fatalf("expected ErrInvalidOpCode, got %v", err)
+		}
+		if !tr.sawStateStep || len(tr.stateWords) != 9 {
+			t.Fatalf("pre-exec fault PreStackWords(9) delivered %d words, want 9 (%v)", len(tr.stateWords), tr.stateWords)
+		}
+		for i := 0; i < 9; i++ {
+			want := uint64(12 + i)
+			if tr.stateWords[i] != want {
+				t.Fatalf("pre-exec stateWords[%d] = %d, want %d (all=%v)", i, tr.stateWords[i], want, tr.stateWords)
+			}
+		}
+		if len(tr.faultWords) != 20 {
+			t.Fatalf("CaptureFault expected full 20-word stack, got %d", len(tr.faultWords))
+		}
+	})
+
+	t.Run("pre_exec_invalid_opcode_k0", func(t *testing.T) {
+		code := append(append([]byte(nil), push20...), byte(OpCode(0xfe)))
+		tr := &topKStackCapTracer{targetOp: OpCode(0xfe), k: 0}
+		evm := newTestEVMWithConfig(t, TVMConfig{Tracer: tr})
+		evm.Depth = 1
+		contract := NewContract(tcommon.Address{0x41, 0x01}, tcommon.Address{0x41, 0x02}, 0, 100_000)
+		contract.SetCode(tcommon.Address{0x41, 0x02}, code)
+		if _, err := evm.interpreter.Run(contract); !errors.Is(err, ErrInvalidOpCode) {
+			t.Fatalf("expected ErrInvalidOpCode, got %v", err)
+		}
+		if !tr.sawStateStep || tr.stateStack != nil {
+			t.Fatalf("pre-exec fault PreStackWords(0) expected nil Stack on CaptureState, got saw=%v stack=%v", tr.sawStateStep, tr.stateStack)
+		}
+		if len(tr.faultWords) != 20 {
+			t.Fatalf("CaptureFault expected full 20-word stack, got %d", len(tr.faultWords))
+		}
+	})
 }

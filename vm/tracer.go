@@ -245,12 +245,25 @@ func (in *Interpreter) tracePreExecuteFault(
 		return
 	}
 	if capTracer != nil {
-		*scratchScope = ScopeContext{Memory: mem, Stack: stack, Contract: contract, tvm: in.tvm}
 		depth := in.traceDepth()
 		if needsStep && capTracer.NeedsOpStep(op) {
+			var stateStack *Stack
+			var view Stack
+			preWords := capTracer.PreStackWords(op)
+			switch {
+			case preWords == 0:
+				stateStack = nil
+			case preWords > 0 && len(stack.data) > preWords:
+				view.data = stack.data[len(stack.data)-preWords:]
+				stateStack = &view
+			default:
+				stateStack = stack
+			}
+			*scratchScope = ScopeContext{Memory: mem, Stack: stateStack, Contract: contract, tvm: in.tvm}
 			tracer.CaptureState(pc, op, gas, cost, scratchScope, in.returnData, depth, err)
 		}
 		if !errors.Is(err, ErrTraceTimeout) {
+			*scratchScope = ScopeContext{Memory: mem, Stack: stack, Contract: contract, tvm: in.tvm}
 			tracer.CaptureFault(pc, op, gas, cost, scratchScope, depth, err)
 		}
 		return
