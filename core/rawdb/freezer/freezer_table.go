@@ -117,13 +117,14 @@ type freezerTable struct {
 	name        string
 	path        string
 
-	head               *os.File            // File descriptor for the data head of the table
-	index              *os.File            // File descriptor for the indexEntry file of the table
-	files              map[uint32]*os.File // open files
-	headId             uint32              // number of the currently active head file
-	tailId             uint32              // number of the earliest file
-	tailDirSyncPending bool                // retry dir sync before persisting flushOffset or mutating shards
-	tailCleanupPending bool                // retry dir sync + shard cleanup after post-rename index sync failure
+	head                *os.File            // File descriptor for the data head of the table
+	index               *os.File            // File descriptor for the indexEntry file of the table
+	files               map[uint32]*os.File // open files
+	headId              uint32              // number of the currently active head file
+	tailId              uint32              // number of the earliest file
+	tailDirSyncPending  bool                // retry dir sync before persisting flushOffset or mutating shards
+	tailCleanupPending  bool                // retry dir sync + shard cleanup after post-rename index sync failure
+	shardDirSyncPending bool                // retry dir sync after creating a new shard before advancing flushOffset
 
 	metadata    *freezerTableMeta // metadata of the table
 	uncommitted uint64            // Count of items written without flushing to file
@@ -294,9 +295,13 @@ func (t *freezerTable) repair() error {
 		t.index.ReadAt(buffer, offsetsSize-indexEntrySize)
 		lastIndex.unmarshalBinary(buffer)
 	}
+	createdHeadFile := false
 	if t.readonly {
 		t.head, err = t.openFile(lastIndex.filenum, openFreezerFileForReadOnly)
 	} else {
+		if _, statErr := os.Stat(t.dataFilePath(lastIndex.filenum)); errors.Is(statErr, os.ErrNotExist) {
+			createdHeadFile = true
+		}
 		t.head, err = t.openFile(lastIndex.filenum, openFreezerFileForAppend)
 	}
 	if err != nil {
@@ -381,6 +386,11 @@ func (t *freezerTable) repair() error {
 		}
 		if err := t.metadata.file.Sync(); err != nil {
 			return err
+		}
+		if createdHeadFile {
+			if err := atomicRenameSyncDir(t.path); err != nil {
+				return err
+			}
 		}
 	}
 	// Update the item and byte counters and return
@@ -1380,6 +1390,7 @@ func (t *freezerTable) advanceHead() error {
 	if err != nil {
 		return err
 	}
+	t.shardDirSyncPending = true
 	// Commit the contents of the old file to stable storage and
 	// tear it down. It will be re-opened in read-only mode.
 	if err := t.head.Sync(); err != nil {
@@ -1437,7 +1448,7 @@ func (t *freezerTable) prepareForAppend() error {
 	if items > offset {
 		expectedIndexSize = int64((items - offset + 1) * indexEntrySize)
 	}
-	if !t.tailDirSyncPending && t.metadata.flushOffset <= expectedIndexSize {
+	if !t.tailDirSyncPending && !t.metadata.flushOffsetDirty && t.metadata.flushOffset <= expectedIndexSize {
 		return nil
 	}
 	if err := t.ensureTailDirSynced(); err != nil {
@@ -1571,6 +1582,12 @@ func (t *freezerTable) doSync() error {
 	}
 	if err := t.head.Sync(); err != nil {
 		return err
+	}
+	if t.shardDirSyncPending {
+		if err := atomicRenameSyncDir(t.path); err != nil {
+			return err
+		}
+		t.shardDirSyncPending = false
 	}
 	// A crash may occur before the offset is updated, leaving the offset
 	// points to an old position. If so, the extra items above the offset

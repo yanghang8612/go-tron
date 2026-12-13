@@ -30,6 +30,11 @@ const (
 	freezerVersion = freezerTableV2 // The current used version
 )
 
+var (
+	freezerMetaWriteHook func(file *os.File, tail uint64, offset int64, sync bool) error
+	freezerMetaSyncHook  func(file *os.File) error
+)
+
 // freezerTableMeta is a collection of additional properties that describe the
 // freezer table. These properties are designed with error resilience, allowing
 // them to be automatically corrected after an error occurs without significantly
@@ -62,7 +67,8 @@ type freezerTableMeta struct {
 	//
 	// The offset could be moved forward by applying sync operation, or be moved
 	// backward in cases of head/tail truncation, etc.
-	flushOffset int64
+	flushOffset      int64
+	flushOffsetDirty bool // set whenever flushOffset persistence fails so preflight retries doSync
 }
 
 // decodeV1 attempts to decode the metadata structure in v1 format. If fails or
@@ -135,7 +141,7 @@ func newMetadata(file *os.File) (*freezerTableMeta, error) {
 			virtualTail: 0,
 			flushOffset: 0,
 		}
-		if err := m.write(true); err != nil {
+		if err := m.writeValues(0, 0, true); err != nil {
 			return nil, err
 		}
 		return m, nil
@@ -150,19 +156,37 @@ func newMetadata(file *os.File) (*freezerTableMeta, error) {
 }
 
 // setVirtualTail sets the virtual tail and flushes the metadata if sync is true.
+// Cached state advances only after persistence succeeds so a failed write/sync
+// never poisons subsequent durability checks.
 func (m *freezerTableMeta) setVirtualTail(tail uint64, sync bool) error {
+	if err := m.writeValues(tail, m.flushOffset, sync); err != nil {
+		return err
+	}
 	m.virtualTail = tail
-	return m.write(sync)
+	return nil
 }
 
 // setFlushOffset sets the flush offset and flushes the metadata if sync is true.
+// Cached state advances and flushOffsetDirty clears only after persistence
+// (including fsync when sync is true) succeeds.
 func (m *freezerTableMeta) setFlushOffset(offset int64, sync bool) error {
+	m.flushOffsetDirty = true
+	if err := m.writeValues(m.virtualTail, offset, sync); err != nil {
+		return err
+	}
 	m.flushOffset = offset
-	return m.write(sync)
+	m.flushOffsetDirty = false
+	return nil
 }
 
-// write flushes the content of metadata into file and performs a fsync if required.
-func (m *freezerTableMeta) write(sync bool) error {
+// writeValues flushes the provided metadata values into file and performs an
+// fsync if required without mutating cached metadata fields before persistence.
+func (m *freezerTableMeta) writeValues(tail uint64, offset int64, sync bool) error {
+	if freezerMetaWriteHook != nil {
+		if err := freezerMetaWriteHook(m.file, tail, offset, sync); err != nil {
+			return err
+		}
+	}
 	type obj struct {
 		Version uint16
 		Tail    uint64
@@ -170,8 +194,8 @@ func (m *freezerTableMeta) write(sync bool) error {
 	}
 	var o obj
 	o.Version = freezerVersion // forcibly use the current version
-	o.Tail = m.virtualTail
-	o.Offset = uint64(m.flushOffset)
+	o.Tail = tail
+	o.Offset = uint64(offset)
 
 	_, err := m.file.Seek(0, io.SeekStart)
 	if err != nil {
@@ -182,6 +206,11 @@ func (m *freezerTableMeta) write(sync bool) error {
 	}
 	if !sync {
 		return nil
+	}
+	if freezerMetaSyncHook != nil {
+		if err := freezerMetaSyncHook(m.file); err != nil {
+			return err
+		}
 	}
 	return m.file.Sync()
 }

@@ -715,6 +715,7 @@ type Runner struct {
 	blockExpirySegmentsRemoved    atomic.Uint64
 	blockExpiryDirectHotExpired   atomic.Uint64
 	blockExpiryErrors             atomic.Uint64
+	v2ExpiryReconcilePending      atomic.Bool
 	lastV2CatchupMaintenance      atomic.Int64
 	lastTxIndexCatchupMaintenance atomic.Int64
 	lastV2MaintenanceError        atomic.Int64
@@ -2198,6 +2199,12 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 	}
 	if r.blockExpiryEnabled() {
 		if store, ok := r.freezer.(BlockExpiryStore); ok {
+			if err := r.reconcilePendingV2Expiry(store); err != nil {
+				if !errors.Is(err, errRunnerStopping) {
+					r.blockExpiryErrors.Add(1)
+				}
+				return 0, err
+			}
 			freezerTail, tailErr := store.Tail()
 			if tailErr != nil {
 				return 0, fmt.Errorf("freezer: read ancient tail during expiry reconciliation: %w", tailErr)

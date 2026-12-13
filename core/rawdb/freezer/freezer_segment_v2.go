@@ -312,6 +312,9 @@ func writeV2TailState(base string, state v2TailState) error {
 	if err := os.MkdirAll(base, 0755); err != nil {
 		return err
 	}
+	if err := v2ReconcileSyncDir(filepath.Dir(base)); err != nil {
+		return fmt.Errorf("sync ancient root directory for V2 tail state: %w", err)
+	}
 	return reset(filepath.Join(base, v2TailFilename), data)
 }
 
@@ -1722,6 +1725,14 @@ func publishV2Manifest(base string, manifest v2Manifest) (resultErr error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
+	// Ensure newly created V2 subdirectories (v2/<table>, v2/manifests) and
+	// the v2/ entry in ancientDir are durable before committing the manifest.
+	if err := v2ReconcileSyncDir(base); err != nil {
+		return fmt.Errorf("sync ancient V2 directory before manifest publish: %w", err)
+	}
+	if err := v2ReconcileSyncDir(filepath.Dir(base)); err != nil {
+		return fmt.Errorf("sync ancient root directory before V2 manifest publish: %w", err)
+	}
 	return reset(filepath.Join(dir, v2ManifestName(manifest.Start, manifest.Count)), data)
 }
 
@@ -1911,67 +1922,87 @@ type v2ExpiredRange struct {
 // cleanupExpiredV2Files unlinks every manifest (and its referenced table files)
 // whose range ends at or below tail. Safe to re-run after an interrupted unlink.
 func cleanupExpiredV2Files(base string, tail uint64) (int, error) {
-	if tail == 0 {
+	return cleanupExpiredV2FilesWithPending(base, tail, nil)
+}
+
+func cleanupExpiredV2FilesWithPending(base string, tail uint64, pendingDirs map[string]struct{}) (int, error) {
+	if tail == 0 && len(pendingDirs) == 0 {
 		return 0, nil
-	}
-	manifestDir := filepath.Join(base, "manifests")
-	entries, err := os.ReadDir(manifestDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, fmt.Errorf("read ancient V2 manifests for cleanup: %w", err)
 	}
 	removed := 0
-	tailDirSynced := false
-	touchedDirs := make(map[string]struct{})
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
+	touchedDirs := make(map[string]struct{}, len(pendingDirs)+4)
+	for dir := range pendingDirs {
+		touchedDirs[dir] = struct{}{}
+	}
+	recordTouched := func(dir string) {
+		touchedDirs[dir] = struct{}{}
+		if pendingDirs != nil {
+			pendingDirs[dir] = struct{}{}
 		}
-		manifestPath := filepath.Join(manifestDir, entry.Name())
-		data, err := os.ReadFile(manifestPath)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
+	}
+	if tail > 0 {
+		manifestDir := filepath.Join(base, "manifests")
+		entries, err := os.ReadDir(manifestDir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return 0, fmt.Errorf("read ancient V2 manifests for cleanup: %w", err)
 		}
-		if err != nil {
-			return removed, fmt.Errorf("read expired ancient V2 manifest %s: %w", entry.Name(), err)
-		}
-		var manifest v2Manifest
-		if err := json.Unmarshal(data, &manifest); err != nil {
-			continue
-		}
-		if manifest.Version != v2Version || manifest.Count == 0 || manifest.Start+manifest.Count > tail {
-			continue
-		}
-		if !tailDirSynced {
-			// Ensure v2/tail.json's parent directory is durably synced before
-			// unlinking any expired segment or manifest it superseded.
-			if err := v2ReconcileSyncDir(base); err != nil {
-				return removed, fmt.Errorf("sync ancient V2 directory before expired cleanup: %w", err)
-			}
-			tailDirSynced = true
-		}
-		for kind, name := range manifest.Tables {
-			if filepath.Base(name) != name {
+		tailDirSynced := false
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 				continue
 			}
-			segDir := filepath.Join(base, kind)
-			segPath := filepath.Join(segDir, name)
-			if err := os.Remove(segPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return removed, fmt.Errorf("remove expired ancient V2 segment %s: %w", segPath, err)
+			manifestPath := filepath.Join(manifestDir, entry.Name())
+			data, err := os.ReadFile(manifestPath)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
 			}
-			touchedDirs[segDir] = struct{}{}
+			if err != nil {
+				return removed, fmt.Errorf("read expired ancient V2 manifest %s: %w", entry.Name(), err)
+			}
+			var manifest v2Manifest
+			if err := json.Unmarshal(data, &manifest); err != nil {
+				continue
+			}
+			if manifest.Version != v2Version || manifest.Count == 0 || manifest.Start+manifest.Count > tail {
+				continue
+			}
+			if !tailDirSynced {
+				// Ensure v2/tail.json's parent directory is durably synced before
+				// unlinking any expired segment or manifest it superseded.
+				if err := v2ReconcileSyncDir(base); err != nil {
+					return removed, fmt.Errorf("sync ancient V2 directory before expired cleanup: %w", err)
+				}
+				tailDirSynced = true
+			}
+			for kind, name := range manifest.Tables {
+				if filepath.Base(name) != name {
+					continue
+				}
+				segDir := filepath.Join(base, kind)
+				segPath := filepath.Join(segDir, name)
+				if err := os.Remove(segPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return removed, fmt.Errorf("remove expired ancient V2 segment %s: %w", segPath, err)
+				}
+				recordTouched(segDir)
+			}
+			if err := os.Remove(manifestPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return removed, fmt.Errorf("remove expired ancient V2 manifest %s: %w", manifestPath, err)
+			}
+			recordTouched(manifestDir)
+			removed++
 		}
-		if err := os.Remove(manifestPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return removed, fmt.Errorf("remove expired ancient V2 manifest %s: %w", manifestPath, err)
-		}
-		touchedDirs[manifestDir] = struct{}{}
-		removed++
 	}
+	dirs := make([]string, 0, len(touchedDirs))
 	for dir := range touchedDirs {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+	for _, dir := range dirs {
 		if err := v2ReconcileSyncDir(dir); err != nil {
 			return removed, fmt.Errorf("sync ancient V2 dir %s: %w", dir, err)
+		}
+		if pendingDirs != nil {
+			delete(pendingDirs, dir)
 		}
 	}
 	return removed, nil

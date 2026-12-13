@@ -3,6 +3,8 @@ package freezer
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1194,26 +1196,50 @@ func TestRunnerOnePassRefusesDivergedTableCountsAndSyncsBeforeCrashLeftoverDelet
 	}
 
 	t.Run("divergedTableCountsRefused", func(t *testing.T) {
-		chain := seedHotChain(t, 5)
-		fz := newFreezer(t)
-		store := &auditDivergedOrSyncFailStore{
-			FreezerStore: wrapFreezer(fz),
-			countOverride: map[string]uint64{
-				rawdbAncientBlocks:     4,
-				rawdbAncientTxInfos:    3,
-				rawdbAncientStateRoots: 4,
+		for _, tc := range []struct {
+			name   string
+			counts map[string]uint64
+		}{
+			{
+				name: "tx_infos_diverged",
+				counts: map[string]uint64{
+					rawdbAncientBlocks:     4,
+					rawdbAncientTxInfos:    3,
+					rawdbAncientStateRoots: 4,
+				},
 			},
-		}
-		r := New(chain, store, Config{Enabled: true})
-		if _, err := r.OnePass(); err == nil || !strings.Contains(err.Error(), "diverged ancient table counts") {
-			t.Fatalf("OnePass() with diverged table counts err=%v, want diverged ancient table counts", err)
-		}
-		// Hot blocks must remain completely untouched.
-		for n := uint64(0); n < 5; n++ {
-			hasBlock, hasTxInfo, err := rawdb.HasHotFrozenBlockRows(chain.DB(), n)
-			if err != nil || !hasBlock || !hasTxInfo {
-				t.Fatalf("hot rows for block %d deleted despite diverged counts: block=%v txInfo=%v err=%v", n, hasBlock, hasTxInfo, err)
-			}
+			{
+				name: "state_roots_diverged",
+				counts: map[string]uint64{
+					rawdbAncientBlocks:     4,
+					rawdbAncientTxInfos:    4,
+					rawdbAncientStateRoots: 3,
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				chain := seedHotChain(t, 5)
+				fz := newFreezer(t)
+				store := &auditDivergedOrSyncFailStore{
+					FreezerStore:  wrapFreezer(fz),
+					countOverride: tc.counts,
+				}
+				r := New(chain, store, Config{Enabled: true})
+				if _, err := r.OnePass(); err == nil || !strings.Contains(err.Error(), "diverged ancient table counts") {
+					t.Fatalf("OnePass() with %s err=%v, want diverged ancient table counts", tc.name, err)
+				}
+				// StageChainFreezer must NOT advance on failure.
+				if stage, ok, err := rawdb.ReadStageProgress(chain.DB(), rawdb.StageChainFreezer); err != nil || ok {
+					t.Fatalf("StageChainFreezer advanced despite %s failure: stage=%d ok=%v err=%v", tc.name, stage, ok, err)
+				}
+				// Hot blocks must remain completely untouched.
+				for n := uint64(0); n < 5; n++ {
+					hasBlock, hasTxInfo, err := rawdb.HasHotFrozenBlockRows(chain.DB(), n)
+					if err != nil || !hasBlock || !hasTxInfo {
+						t.Fatalf("hot rows for block %d deleted despite %s: block=%v txInfo=%v err=%v", n, tc.name, hasBlock, hasTxInfo, err)
+					}
+				}
+			})
 		}
 	})
 
@@ -1246,12 +1272,15 @@ func TestRunnerOnePassRefusesDivergedTableCountsAndSyncsBeforeCrashLeftoverDelet
 		}
 		r := New(chain, store, Config{Enabled: true})
 
-		// While Sync() fails, OnePass() MUST NOT delete hot rows [0,3].
+		// While Sync() fails, OnePass() MUST NOT delete hot rows [0,3] or advance StageChainFreezer.
 		if _, err := r.OnePass(); !errors.Is(err, syncFail) {
 			t.Fatalf("OnePass() with failing leftover Sync err=%v, want %v", err, syncFail)
 		}
 		if store.syncCalls.Load() != 1 {
 			t.Fatalf("syncCalls=%d, want 1", store.syncCalls.Load())
+		}
+		if stage, ok, err := rawdb.ReadStageProgress(chain.DB(), rawdb.StageChainFreezer); err != nil || ok {
+			t.Fatalf("StageChainFreezer advanced despite failing leftover Sync(): stage=%d ok=%v err=%v", stage, ok, err)
 		}
 		for n := uint64(0); n < 4; n++ {
 			hasBlock, hasTxInfo, err := rawdb.HasHotFrozenBlockRows(chain.DB(), n)
@@ -1279,4 +1308,144 @@ func TestRunnerOnePassRefusesDivergedTableCountsAndSyncsBeforeCrashLeftoverDelet
 			t.Fatalf("StageChainFreezer=%d/%t/%v, want 3/true/nil", stage, ok, err)
 		}
 	})
+}
+
+func TestRunnerRetriesFailedPostTailAdvanceV2ExpiryCleanupAndTxIndexTail(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod read-only directory test requires non-root euid")
+	}
+	chain := newFakeChain()
+	t.Cleanup(func() { _ = chain.db.Close() })
+	fz := newFreezer(t)
+
+	// Seed 10 canonical blocks: freeze [0,4) into direct V2 with tx-index
+	// deferred (coverage=0), then expire [0,4) while making tx-index dir
+	// read-only so V2Tail advances to 4 and expireTransactionIndexTail fails.
+	for n := uint64(0); n < 10; n++ {
+		blk := coretypes.NewBlockFromPB(&corepb.Block{
+			BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: int64(n), Timestamp: int64(n) * 3000}},
+			Transactions: []*corepb.Transaction{{RawData: &corepb.TransactionRaw{Timestamp: int64(n + 1)}}},
+		})
+		body, err := blk.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		txHash := blk.Transactions()[0].Hash()
+		ret, err := proto.Marshal(&corepb.TransactionRet{Transactioninfo: []*corepb.TransactionInfo{{Id: txHash[:]}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain.blockRaw[n] = body
+		chain.txInfosRaw[n] = ret
+		chain.stateRootRaw[n] = stateRootBytes(n)
+		chain.blockHashByNo[n] = blk.Hash()
+		if err := rawdb.WriteBlock(chain.db, blk); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteTransactionLocation(chain.db, txHash[:], n, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteBlockStateRoot(chain.db, blk.Hash(), common.BytesToHash(stateRootBytes(n))); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeTxInfosKV(chain.db, n, ret); err != nil {
+			t.Fatal(err)
+		}
+	}
+	chain.setSolidified(9)
+	if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageTxLookup, 9, chain.blockHashByNo[9]); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageStateHistoryIndex, 9, chain.blockHashByNo[9]); err != nil {
+		t.Fatal(err)
+	}
+
+	// Directly publish V2 segment [0,4) with tx-index coverage left at 0.
+	if _, err := fz.MigrateV2(rawdbfreezer.V2MigrationOptions{
+		Tables:        []string{rawdbAncientBlocks, rawdbAncientTxInfos, rawdbAncientStateRoots},
+		SegmentBlocks: 4,
+		FrameBlocks:   2,
+		Online:        true,
+		SourceHead:    4,
+		Source: func(kind string, number uint64) ([]byte, error) {
+			switch kind {
+			case rawdbAncientBlocks:
+				return chain.blockRaw[number], nil
+			case rawdbAncientTxInfos:
+				return chain.txInfosRaw[number], nil
+			default:
+				return chain.stateRootRaw[number], nil
+			}
+		},
+	}); err != nil {
+		t.Fatalf("seed direct V2 [0,4): %v", err)
+	}
+	if err := rawdb.DeleteFrozenBlockRange(chain.db, 1, 3); err != nil {
+		t.Fatal(err)
+	}
+
+	ancientDir, err := fz.AncientDatadir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	txIndexDir := filepath.Join(ancientDir, "tx-index")
+	if err := os.MkdirAll(txIndexDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(txIndexDir, 0555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(txIndexDir, 0755) })
+
+	syncActive := true
+	r := New(chain, fz, Config{
+		Enabled:                 true,
+		MarginBlocks:            1,
+		BatchBlocks:             16,
+		V2Enabled:               true,
+		DirectV2:                true,
+		V2SegmentBlocks:         4,
+		V2FrameBlocks:           2,
+		TransactionIndexEnabled: true,
+		BlockExpiryWindow:       4, // solid=9 -> expireTarget=5 -> alignedTarget=4
+		Interval:                time.Hour,
+		SyncActive:              func() bool { return syncActive },
+	})
+
+	// Pass 1: ExpireV2Tail(4) advances V2Tail to 4, then fails creating
+	// tx-index/manifest.json in read-only tx-index/.
+	if _, err := r.OnePass(); err == nil {
+		t.Fatal("expected Pass 1 OnePass() to fail when tx-index dir is read-only")
+	}
+	if fz.V2Tail() != 4 || fz.TransactionIndexTail() != 0 || fz.TransactionIndexCoverage() != 0 {
+		t.Fatalf("post-Pass-1 state: v2Tail=%d txTail=%d txCov=%d, want 4/0/0",
+			fz.V2Tail(), fz.TransactionIndexTail(), fz.TransactionIndexCoverage())
+	}
+
+	// Pass 2 (sync now inactive, alignedTarget == currentTail == 4, fault still
+	// active): MUST retry reconciliation instead of returning early or advancing
+	// StageFreezerTxIndexPrune ahead of TransactionIndexCoverage.
+	syncActive = false
+	if _, err := r.OnePass(); err == nil {
+		t.Fatal("expected Pass 2 OnePass() to keep failing while tx-index tail reconciliation fails")
+	}
+	if p, ok, err := rawdb.ReadStageProgress(chain.db, rawdb.StageFreezerTxIndexPrune); err != nil || (ok && p > fz.TransactionIndexCoverage()) {
+		t.Fatalf("StageFreezerTxIndexPrune=%d/%v exceeded txIndexCoverage=%d err=%v", p, ok, fz.TransactionIndexCoverage(), err)
+	}
+
+	// Restore tx-index dir permissions: Pass 3 MUST reconcile tx-index tail to 4
+	// even though alignedTarget == currentTail == 4, leaving no stall!
+	if err := os.Chmod(txIndexDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.OnePass(); err != nil {
+		t.Fatalf("Pass 3 OnePass() after fault cleared: %v", err)
+	}
+	if fz.V2Tail() != 4 || fz.TransactionIndexTail() != 4 || fz.TransactionIndexCoverage() < 4 {
+		t.Fatalf("post-Pass-3 state: v2Tail=%d txTail=%d txCov=%d, want 4/4/>=4",
+			fz.V2Tail(), fz.TransactionIndexTail(), fz.TransactionIndexCoverage())
+	}
+	if p, ok, err := rawdb.ReadStageProgress(chain.db, rawdb.StageFreezerTxIndexPrune); err != nil || !ok || p < 4 {
+		t.Fatalf("post-Pass-3 StageFreezerTxIndexPrune=%d/%v/%v, want >=4/true/nil", p, ok, err)
+	}
 }

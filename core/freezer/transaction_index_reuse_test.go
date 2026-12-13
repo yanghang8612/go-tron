@@ -90,8 +90,8 @@ func TestTransactionIndexReplayReadsBodiesOnceAndPreservesColdLookups(t *testing
 		t.Fatalf("read %d bodies, want one pass over four blocks", store.reads)
 	}
 	for number, hash := range hashes {
-		if got := rawdb.ReadTransactionIndex(rawdb.NewChainDB(r.chain.DB(), nil), hash[:]); got != nil {
-			t.Fatalf("hot index %d remains", number)
+		if _, ok, err := rawdb.ReadTransactionIndexStrict(rawdb.NewChainDB(r.chain.DB(), nil), hash[:]); err != nil || ok {
+			t.Fatalf("hot index %d remains: ok=%v err=%v", number, ok, err)
 		}
 		locations, err := store.f.TransactionIndexCandidates(hash)
 		want, _ := rawdb.EncodeTransactionLocation(uint64(number), 0)
@@ -142,8 +142,8 @@ func TestTransactionIndexReplayPublicationFailureAndCanceledPruneRecover(t *test
 				t.Fatalf("recovery read %d bodies, want four", store.reads)
 			}
 			for _, hash := range hashes {
-				if got := rawdb.ReadTransactionIndex(rawdb.NewChainDB(r.chain.DB(), nil), hash[:]); got != nil {
-					t.Fatal("recovery left hot duplicate")
+				if _, ok, err := rawdb.ReadTransactionIndexStrict(rawdb.NewChainDB(r.chain.DB(), nil), hash[:]); err != nil || ok {
+					t.Fatalf("recovery left hot duplicate: ok=%v err=%v", ok, err)
 				}
 			}
 		})
@@ -236,8 +236,8 @@ func TestOnlineBackfillRebuildsStaleUncommittedTxIndexRun(t *testing.T) {
 		t.Fatalf("MaintainTransactionIndexOnce = %v/%v, want true/nil", changed, err)
 	}
 	for number, hash := range newHashes {
-		if got := rawdb.ReadTransactionIndex(rawdb.NewChainDB(r.chain.DB(), nil), hash[:]); got != nil {
-			t.Fatalf("hot lookup %d remains after online backfill", number)
+		if _, ok, err := rawdb.ReadTransactionIndexStrict(rawdb.NewChainDB(r.chain.DB(), nil), hash[:]); err != nil || ok {
+			t.Fatalf("hot lookup %d remains after online backfill: ok=%v err=%v", number, ok, err)
 		}
 		locations, err := store.f.TransactionIndexCandidates(hash)
 		want, _ := rawdb.EncodeTransactionLocation(uint64(number), 0)
@@ -337,6 +337,7 @@ func TestTransactionHashReplaySpillResetOnLateLocationMismatch(t *testing.T) {
 		defer replay.close()
 
 		var (
+			firstSpillFile *os.File
 			firstSpillPath string
 			resetCalled    bool
 		)
@@ -353,6 +354,7 @@ func TestTransactionHashReplaySpillResetOnLateLocationMismatch(t *testing.T) {
 					if replay.file == nil || replay.spilledBytes == 0 {
 						t.Fatalf("expected 3rd matching entry under 64B budget to spill, file=%v spilled=%d", replay.file, replay.spilledBytes)
 					}
+					firstSpillFile = replay.file
 					firstSpillPath = replay.file.Name()
 					if _, statErr := os.Stat(firstSpillPath); statErr != nil {
 						t.Fatalf("expected spill file %s to exist before reset: %v", firstSpillPath, statErr)
@@ -361,7 +363,7 @@ func TestTransactionHashReplaySpillResetOnLateLocationMismatch(t *testing.T) {
 				return nil
 			},
 			func() {
-				if firstSpillPath == "" {
+				if firstSpillPath == "" || firstSpillFile == nil {
 					t.Fatal("onReset called before spill file was created")
 				}
 				if replay.rows != 3 || replay.spilledBytes == 0 {
@@ -372,6 +374,9 @@ func TestTransactionHashReplaySpillResetOnLateLocationMismatch(t *testing.T) {
 				if replay.file != nil || len(replay.buffer) != 0 || replay.rows != 0 || replay.spilledBytes != 0 || replay.sealed {
 					t.Fatalf("reset did not clear replay state: file=%v bufLen=%d rows=%d spilled=%d sealed=%v",
 						replay.file, len(replay.buffer), replay.rows, replay.spilledBytes, replay.sealed)
+				}
+				if _, statErr := firstSpillFile.Stat(); !errors.Is(statErr, os.ErrClosed) {
+					t.Fatalf("reset did not close spill file descriptor %s: stat err=%v, want os.ErrClosed", firstSpillPath, statErr)
 				}
 				if _, statErr := os.Stat(firstSpillPath); !errors.Is(statErr, os.ErrNotExist) {
 					t.Fatalf("reset did not remove spill file %s: stat err=%v", firstSpillPath, statErr)

@@ -71,10 +71,10 @@ func CompactTransactionIndexBoundedContext(ctx context.Context, ancientDir strin
 }
 
 func compactTransactionIndexContext(ctx context.Context, ancientDir string, maxRows uint64) (transactionIndexMergeOutcome, bool, error) {
-	return compactTransactionIndexWithVersionsContext(ctx, ancientDir, maxRows, nil)
+	return compactTransactionIndexWithVersionsContext(ctx, ancientDir, maxRows, nil, nil)
 }
 
-func compactTransactionIndexWithVersionsContext(ctx context.Context, ancientDir string, maxRows uint64, knownVersions []uint32) (transactionIndexMergeOutcome, bool, error) {
+func compactTransactionIndexWithVersionsContext(ctx context.Context, ancientDir string, maxRows uint64, knownVersions []uint32, publishWrap func(func() error) error) (transactionIndexMergeOutcome, bool, error) {
 	var zero transactionIndexMergeOutcome
 	if ctx == nil {
 		ctx = context.Background()
@@ -145,7 +145,17 @@ func compactTransactionIndexWithVersionsContext(ctx context.Context, ancientDir 
 	if err != nil {
 		return zero, false, err
 	}
-	mergedDecl, err := publishTransactionIndexMergeContext(ctx, ancientDir, result, mergeAt, leftDecl, rightDecl)
+	var mergedDecl transactionIndexManifestRun
+	publish := func() error {
+		var pubErr error
+		mergedDecl, pubErr = publishTransactionIndexMergeContext(ctx, ancientDir, result, mergeAt, leftDecl, rightDecl)
+		return pubErr
+	}
+	if publishWrap != nil {
+		err = publishWrap(publish)
+	} else {
+		err = publish()
+	}
 	if err != nil {
 		return zero, false, err
 	}
@@ -421,7 +431,11 @@ func buildOrRecoverMergedTransactionIndexContext(ctx context.Context, path strin
 	expectedRows := left.Rows() + right.Rows()
 	needReplace := false
 	if run, err := OpenTransactionIndexRun(path); err == nil {
-		canRecover := run.StartBlock() == left.StartBlock() &&
+		// Require the current output version (V3): V3 inputs retain only the top
+		// 64 hash bits, which cannot verify the 72-bit fingerprints stored in a
+		// legacy V2 run. Any unpublished legacy file is removed and rebuilt as V3.
+		canRecover := run.Version() == transactionIndexVersion &&
+			run.StartBlock() == left.StartBlock() &&
 			run.EndBlock() == right.EndBlock() &&
 			run.PrefixBits() == prefixBits &&
 			run.Rows() == expectedRows

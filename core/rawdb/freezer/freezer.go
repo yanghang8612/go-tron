@@ -117,18 +117,20 @@ type Freezer struct {
 	// uses truncateTailLocked for its own post-publication reclamation.
 	tailMutation sync.Mutex
 
-	readonly              bool
-	tables                map[string]*freezerTable // Data tables for storing everything
-	v2                    *v2Store                 // Immutable Zstd segment prefix, if present
-	txIndex               *TransactionIndexStore   // Immutable transaction hash -> location runs
-	v2DurableCoverage     atomic.Uint64            // Monotonic high-water durable V2 coverage published on disk
-	txIndexCleanupPending atomic.Bool              // Retry pending orphan .gtxi cleanup on next tail expire
-	repairStats           RepairStats
-	repairMetrics         freezerRepairMetrics
-	instanceLock          *flock.Flock // File-system lock to prevent double opens
-	closeOnce             sync.Once
-	closed                atomic.Bool
-	recoveryErr           atomic.Pointer[error]
+	readonly                   bool
+	tables                     map[string]*freezerTable // Data tables for storing everything
+	v2                         *v2Store                 // Immutable Zstd segment prefix, if present
+	txIndex                    *TransactionIndexStore   // Immutable transaction hash -> location runs
+	v2DurableCoverage          atomic.Uint64            // Monotonic high-water durable V2 coverage published on disk
+	txIndexCleanupPending      atomic.Bool              // Retry pending orphan .gtxi cleanup on next tail expire
+	v2ExpiredSyncDirs          map[string]struct{}      // Post-unlink V2 dirs still awaiting syncDir (guarded by v2Migrate)
+	v2RewriteTxInfoSyncPending bool                     // Post-unlink v2/tx_infos dir still awaiting syncDir (guarded by v2Migrate)
+	repairStats                RepairStats
+	repairMetrics              freezerRepairMetrics
+	instanceLock               *flock.Flock // File-system lock to prevent double opens
+	closeOnce                  sync.Once
+	closed                     atomic.Bool
+	recoveryErr                atomic.Pointer[error]
 
 	// Test-only hooks invoked immediately before Close acquires v2BuildMu,
 	// TruncateTail acquires tailMutation, and Sync iterates tables under
@@ -151,6 +153,27 @@ func (f *Freezer) checkRecoveryErr() error {
 		return *errPtr
 	}
 	return nil
+}
+
+// withRecoveryCheckReadLock serializes a publication/reclamation critical
+// section against concurrent ModifyAncients rollbacks via writeLock.RLock
+// (when the caller does not already hold writeLock) and fails closed if the
+// freezer is closed or has latched recoveryErr.
+func (f *Freezer) withRecoveryCheckReadLock(writeLocked bool, fn func() error) error {
+	if !writeLocked {
+		f.writeLock.RLock()
+		defer f.writeLock.RUnlock()
+	}
+	if f.closed.Load() {
+		return errClosed
+	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return err
+	}
+	if fn == nil {
+		return nil
+	}
+	return fn()
 }
 
 func (f *Freezer) recordDurableV2Coverage(end uint64) {
@@ -368,6 +391,18 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 		return nil, fmt.Errorf("open ancient V2: %w", err)
 	}
 	if freezer.v2 != nil {
+		if freezer.v2.coverage > freezer.v2.tail {
+			for kind := range freezer.tables {
+				if len(freezer.v2.segments[kind]) == 0 {
+					freezer.v2.Close()
+					for _, opened := range freezer.tables {
+						opened.Close()
+					}
+					lock.Unlock()
+					return nil, fmt.Errorf("ancient V2 coverage [%d,%d) is missing configured table %s", freezer.v2.tail, freezer.v2.coverage, kind)
+				}
+			}
+		}
 		freezer.v2DurableCoverage.Store(freezer.v2.coverage)
 	}
 	if coverage := freezer.v2.coverage; coverage > freezer.head.Load() {
@@ -524,6 +559,9 @@ func (f *Freezer) TransactionIndexCandidates(hash [32]byte) ([]uint64, error) {
 	if f == nil {
 		return nil, nil
 	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return nil, err
+	}
 	f.v2Mu.RLock()
 	defer f.v2Mu.RUnlock()
 	if f.txIndex == nil {
@@ -537,6 +575,9 @@ func (f *Freezer) TransactionIndexCandidates(hash [32]byte) ([]uint64, error) {
 func (f *Freezer) TransactionIndexCandidatesSince(hash [32]byte, minBlock uint64) ([]uint64, error) {
 	if f == nil {
 		return nil, nil
+	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return nil, err
 	}
 	f.v2Mu.RLock()
 	defer f.v2Mu.RUnlock()
@@ -575,6 +616,8 @@ func (f *Freezer) TransactionIndexTail() uint64 {
 func (f *Freezer) PublishTransactionIndexRun(result TransactionIndexBuildResult) error {
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
+	f.writeLock.RLock()
+	defer f.writeLock.RUnlock()
 	if f.closed.Load() {
 		return errClosed
 	}
@@ -645,7 +688,7 @@ func (f *Freezer) PublishTransactionIndexRun(result TransactionIndexBuildResult)
 }
 
 func (f *Freezer) HasBoundedTransactionIndexCompaction(maxRows uint64) bool {
-	if f == nil {
+	if f == nil || f.checkRecoveryErr() != nil {
 		return false
 	}
 	f.v2Mu.RLock()
@@ -717,12 +760,6 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 	}
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
-	if f.closed.Load() {
-		return stats, errClosed
-	}
-	if err := f.checkRecoveryErr(); err != nil {
-		return stats, err
-	}
 	if f.readonly {
 		return stats, errReadOnly
 	}
@@ -731,31 +768,38 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 	// that stale view as a deletion authority could remove the newly selected
 	// merged run. Avoid reopening the multi-megabyte run directories on every
 	// healthy maintenance pass.
-	current := f.txIndex
-	if err := validateSelectedTransactionIndexStoreContext(ctx, f.datadir, current); err != nil {
-		current, err = OpenTransactionIndexStore(f.datadir)
-		if err != nil {
-			return stats, err
+	var current *TransactionIndexStore
+	if err := f.withRecoveryCheckReadLock(false, func() error {
+		current = f.txIndex
+		if err := validateSelectedTransactionIndexStoreContext(ctx, f.datadir, current); err != nil {
+			var openErr error
+			current, openErr = OpenTransactionIndexStore(f.datadir)
+			if openErr != nil {
+				return openErr
+			}
+			if current.Coverage() > f.V2Coverage() {
+				_ = current.Close()
+				return fmt.Errorf("transaction index coverage %d exceeds ancient V2 coverage %d", current.Coverage(), f.V2Coverage())
+			}
+			if syncErr := syncPublishedTransactionIndexDirs(f.datadir, current); syncErr != nil {
+				_ = current.Close()
+				return syncErr
+			}
+			f.replaceTransactionIndexStore(current)
 		}
-		if current.Coverage() > f.V2Coverage() {
-			_ = current.Close()
-			return stats, fmt.Errorf("transaction index coverage %d exceeds ancient V2 coverage %d", current.Coverage(), f.V2Coverage())
+		prePending := f.txIndexCleanupPending.Load()
+		cleanup, cleanupErr := cleanupUnreferencedTransactionIndexRunsWithSyncContext(ctx, f.datadir, current, prePending)
+		stats.CleanedFiles = cleanup.Files
+		if cleanupErr != nil {
+			f.txIndexCleanupPending.Store(true)
+			return cleanupErr
 		}
-		if syncErr := syncPublishedTransactionIndexDirs(f.datadir, current); syncErr != nil {
-			_ = current.Close()
-			return stats, syncErr
+		if prePending {
+			f.txIndexCleanupPending.Store(false)
 		}
-		f.replaceTransactionIndexStore(current)
-	}
-	prePending := f.txIndexCleanupPending.Load()
-	cleanup, err := cleanupUnreferencedTransactionIndexRunsWithSyncContext(ctx, f.datadir, current, prePending)
-	stats.CleanedFiles = cleanup.Files
-	if err != nil {
-		f.txIndexCleanupPending.Store(true)
+		return nil
+	}); err != nil {
 		return stats, err
-	}
-	if prePending {
-		f.txIndexCleanupPending.Store(false)
 	}
 	if err := ctx.Err(); err != nil {
 		return stats, err
@@ -771,7 +815,9 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 		}
 	}
 	f.v2Mu.RUnlock()
-	outcome, merged, err := compactTransactionIndexWithVersionsContext(ctx, f.datadir, maxRows, knownVersions)
+	outcome, merged, err := compactTransactionIndexWithVersionsContext(ctx, f.datadir, maxRows, knownVersions, func(pub func() error) error {
+		return f.withRecoveryCheckReadLock(false, pub)
+	})
 	if err != nil || !merged {
 		return stats, err
 	}
@@ -779,60 +825,65 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 		stats.Merged = true
 		return stats, err
 	}
-	swapped := false
-	if mergedRun, err := OpenTransactionIndexRun(outcome.result.Path); err == nil {
-		var oldLeft, oldRight *TransactionIndexRun
-		f.v2Mu.Lock()
-		if f.txIndex == current && outcome.mergeAt >= 0 && outcome.mergeAt+1 < len(current.runs) &&
-			len(current.runs) == len(current.manifestRuns) &&
-			current.manifestRuns[outcome.mergeAt] == outcome.left &&
-			current.manifestRuns[outcome.mergeAt+1] == outcome.right {
-			oldLeft, oldRight = current.runs[outcome.mergeAt], current.runs[outcome.mergeAt+1]
-			newRuns := make([]*TransactionIndexRun, 0, len(current.runs)-1)
-			newRuns = append(newRuns, current.runs[:outcome.mergeAt]...)
-			newRuns = append(newRuns, mergedRun)
-			newRuns = append(newRuns, current.runs[outcome.mergeAt+2:]...)
-			newManifest := make([]transactionIndexManifestRun, 0, len(current.manifestRuns)-1)
-			newManifest = append(newManifest, current.manifestRuns[:outcome.mergeAt]...)
-			newManifest = append(newManifest, outcome.mergedDecl)
-			newManifest = append(newManifest, current.manifestRuns[outcome.mergeAt+2:]...)
-			current.runs = newRuns
-			current.manifestRuns = newManifest
-			swapped = true
+	if err := f.withRecoveryCheckReadLock(false, func() error {
+		swapped := false
+		if mergedRun, openErr := OpenTransactionIndexRun(outcome.result.Path); openErr == nil {
+			var oldLeft, oldRight *TransactionIndexRun
+			f.v2Mu.Lock()
+			if f.txIndex == current && outcome.mergeAt >= 0 && outcome.mergeAt+1 < len(current.runs) &&
+				len(current.runs) == len(current.manifestRuns) &&
+				current.manifestRuns[outcome.mergeAt] == outcome.left &&
+				current.manifestRuns[outcome.mergeAt+1] == outcome.right {
+				oldLeft, oldRight = current.runs[outcome.mergeAt], current.runs[outcome.mergeAt+1]
+				newRuns := make([]*TransactionIndexRun, 0, len(current.runs)-1)
+				newRuns = append(newRuns, current.runs[:outcome.mergeAt]...)
+				newRuns = append(newRuns, mergedRun)
+				newRuns = append(newRuns, current.runs[outcome.mergeAt+2:]...)
+				newManifest := make([]transactionIndexManifestRun, 0, len(current.manifestRuns)-1)
+				newManifest = append(newManifest, current.manifestRuns[:outcome.mergeAt]...)
+				newManifest = append(newManifest, outcome.mergedDecl)
+				newManifest = append(newManifest, current.manifestRuns[outcome.mergeAt+2:]...)
+				current.runs = newRuns
+				current.manifestRuns = newManifest
+				swapped = true
+			}
+			f.v2Mu.Unlock()
+			if swapped {
+				_ = oldLeft.Close()
+				_ = oldRight.Close()
+			} else {
+				_ = mergedRun.Close()
+			}
 		}
-		f.v2Mu.Unlock()
-		if swapped {
-			_ = oldLeft.Close()
-			_ = oldRight.Close()
-		} else {
-			_ = mergedRun.Close()
+		if !swapped {
+			store, openErr := OpenTransactionIndexStore(f.datadir)
+			if openErr != nil {
+				return openErr
+			}
+			f.replaceTransactionIndexStore(store)
+			current = store
 		}
-	}
-	if !swapped {
-		store, err := OpenTransactionIndexStore(f.datadir)
-		if err != nil {
-			return stats, err
+		f.v2Mu.RLock()
+		if current != nil {
+			stats.RemainingRuns = len(current.runs)
 		}
-		f.replaceTransactionIndexStore(store)
-		current = store
-	}
-	f.v2Mu.RLock()
-	if current != nil {
-		stats.RemainingRuns = len(current.runs)
-	}
-	f.v2Mu.RUnlock()
-	stats.Merged = true
-	stats.StartBlock = outcome.result.StartBlock
-	stats.EndBlock = outcome.result.EndBlock
-	stats.Rows = outcome.result.Rows
-	stats.FileBytes = outcome.result.FileBytes
-	postCleanup, err := cleanupUnreferencedTransactionIndexRunsWithSyncContext(ctx, f.datadir, current, f.txIndexCleanupPending.Load())
-	stats.CleanedFiles += postCleanup.Files
-	if err != nil {
-		f.txIndexCleanupPending.Store(true)
+		f.v2Mu.RUnlock()
+		stats.Merged = true
+		stats.StartBlock = outcome.result.StartBlock
+		stats.EndBlock = outcome.result.EndBlock
+		stats.Rows = outcome.result.Rows
+		stats.FileBytes = outcome.result.FileBytes
+		postCleanup, cleanupErr := cleanupUnreferencedTransactionIndexRunsWithSyncContext(ctx, f.datadir, current, f.txIndexCleanupPending.Load())
+		stats.CleanedFiles += postCleanup.Files
+		if cleanupErr != nil {
+			f.txIndexCleanupPending.Store(true)
+			return cleanupErr
+		}
+		f.txIndexCleanupPending.Store(false)
+		return nil
+	}); err != nil {
 		return stats, err
 	}
-	f.txIndexCleanupPending.Store(false)
 	return stats, nil
 }
 
@@ -1067,7 +1118,13 @@ func (f *Freezer) AncientCount(kind string) (uint64, error) {
 		return 0, errUnknownTable
 	}
 	count := table.items.Load()
-	if coverage := f.V2Coverage(); coverage > count {
+	f.v2Mu.RLock()
+	var coverage uint64
+	if f.v2 != nil && (f.v2.coverage == f.v2.tail || len(f.v2.segments[kind]) > 0) {
+		coverage = f.v2.coverage
+	}
+	f.v2Mu.RUnlock()
+	if coverage > count {
 		count = coverage
 	}
 	return count, nil
@@ -1102,6 +1159,9 @@ func (f *Freezer) HasAncient(kind string, number uint64) (bool, error) {
 func (f *Freezer) Tail() (uint64, error) {
 	if f == nil {
 		return 0, nil
+	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return 0, err
 	}
 	f.v2Mu.RLock()
 	defer f.v2Mu.RUnlock()
@@ -1210,6 +1270,9 @@ func (f *Freezer) canAppendV2DirectLocked(start uint64) bool {
 }
 
 func (f *Freezer) canAppendV2DirectWithCoverageLocked(start, coverage uint64) bool {
+	if f.checkRecoveryErr() != nil {
+		return false
+	}
 	if f.head.Load() != start || coverage != start {
 		return false
 	}
@@ -1227,6 +1290,9 @@ func (f *Freezer) AncientSize(kind string) (uint64, error) {
 	// Speed doesn't matter here, AncientSize is for debugging.
 	f.writeLock.RLock()
 	defer f.writeLock.RUnlock()
+	if err := f.checkRecoveryErr(); err != nil {
+		return 0, err
+	}
 
 	if table := f.tables[kind]; table != nil {
 		size, err := table.size()
@@ -1248,6 +1314,9 @@ func (f *Freezer) AncientSize(kind string) (uint64, error) {
 func (f *Freezer) Stats() (Stats, error) {
 	f.writeLock.RLock()
 	defer f.writeLock.RUnlock()
+	if err := f.checkRecoveryErr(); err != nil {
+		return Stats{}, err
+	}
 
 	stats := Stats{
 		Datadir:    f.datadir,
@@ -1362,11 +1431,12 @@ func (f *Freezer) ModifyAncients(fn func(AncientWriteOp) error) (writeSize int64
 		}
 	}
 
-	// Roll back all tables to the starting position in case of error.
+	// Roll back all tables to the starting position in case of error or panic.
 	prevItem := f.head.Load()
+	committed := false
 	defer func() {
-		if err != nil {
-			// The write operation has failed. Go back to the previous item position.
+		if !committed {
+			// The write operation failed or panicked. Go back to the previous item position.
 			for name, table := range f.tables {
 				var rbErr error
 				if table.items.Load() > prevItem {
@@ -1392,6 +1462,7 @@ func (f *Freezer) ModifyAncients(fn func(AncientWriteOp) error) (writeSize int64
 		return 0, err
 	}
 	f.head.Store(item)
+	committed = true
 	return writeSize, nil
 }
 
@@ -1406,14 +1477,14 @@ func (f *Freezer) TruncateHead(items uint64) (uint64, error) {
 	// between the coverage check and V1 table truncation.
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
+	f.writeLock.Lock()
+	defer f.writeLock.Unlock()
 	if f.closed.Load() {
 		return 0, errClosed
 	}
 	if err := f.checkRecoveryErr(); err != nil {
 		return 0, err
 	}
-	f.writeLock.Lock()
-	defer f.writeLock.Unlock()
 
 	coverage := f.V2Coverage()
 	if recorded := f.v2DurableCoverage.Load(); recorded > coverage {
@@ -1502,6 +1573,7 @@ func (f *Freezer) truncateTailLocked(items uint64) (uint64, error) {
 	f.mutationGeneration.Add(1)
 	for _, table := range f.tables {
 		if err := table.truncateTail(items); err != nil {
+			f.recordRecoveryErr(err)
 			return 0, err
 		}
 	}
@@ -1545,6 +1617,9 @@ func (f *Freezer) PruneTailFiles() (uint64, error) {
 // ExpirableV2Tail returns the exact segment-aligned V2 tail boundary that
 // ExpireV2Tail(targetTail) would advance to without mutating the store.
 func (f *Freezer) ExpirableV2Tail(targetTail uint64) uint64 {
+	if f == nil || f.checkRecoveryErr() != nil {
+		return 0
+	}
 	f.v2Mu.RLock()
 	defer f.v2Mu.RUnlock()
 	if f.v2 == nil {
@@ -1566,20 +1641,23 @@ func (f *Freezer) ExpireV2Tail(targetTail uint64) (uint64, uint64, int, error) {
 	defer f.tailMutation.Unlock()
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
+	f.writeLock.Lock()
+	defer f.writeLock.Unlock()
 	if f.closed.Load() {
 		return 0, 0, 0, errClosed
 	}
 	if err := f.checkRecoveryErr(); err != nil {
 		return 0, 0, 0, err
 	}
-	f.writeLock.Lock()
-	defer f.writeLock.Unlock()
 	return f.expireV2TailLocked(targetTail)
 }
 
 func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, error) {
 	if f.readonly {
 		return 0, 0, 0, errReadOnly
+	}
+	if f.v2ExpiredSyncDirs == nil {
+		f.v2ExpiredSyncDirs = make(map[string]struct{})
 	}
 	f.v2Mu.RLock()
 	store := f.v2
@@ -1593,11 +1671,11 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 	f.v2Mu.RUnlock()
 
 	if count == 0 || candidateTail <= oldTail {
-		if oldTail > 0 {
-			if _, err := cleanupExpiredV2Files(store.base, oldTail); err != nil {
+		if oldTail > 0 || len(f.v2ExpiredSyncDirs) > 0 {
+			if _, err := cleanupExpiredV2FilesWithPending(store.base, oldTail, f.v2ExpiredSyncDirs); err != nil {
 				return oldTail, oldTail, 0, err
 			}
-			if f.TransactionIndexTail() < oldTail || f.txIndexCleanupPending.Load() {
+			if oldTail > 0 && (f.TransactionIndexTail() < oldTail || f.txIndexCleanupPending.Load()) {
 				if _, err := f.expireTransactionIndexTailLocked(oldTail); err != nil {
 					return oldTail, oldTail, 0, err
 				}
@@ -1622,7 +1700,7 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 	for _, reader := range removedReaders {
 		_ = reader.Close()
 	}
-	if _, err := cleanupExpiredV2Files(store.base, candidateTail); err != nil {
+	if _, err := cleanupExpiredV2FilesWithPending(store.base, candidateTail, f.v2ExpiredSyncDirs); err != nil {
 		return oldTail, candidateTail, count, err
 	}
 	if _, err := f.expireTransactionIndexTailLocked(candidateTail); err != nil {
@@ -1640,14 +1718,14 @@ func (f *Freezer) AdvanceExpiredV2Range(from, to uint64) error {
 	defer f.tailMutation.Unlock()
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
+	f.writeLock.Lock()
+	defer f.writeLock.Unlock()
 	if f.closed.Load() {
 		return errClosed
 	}
 	if err := f.checkRecoveryErr(); err != nil {
 		return err
 	}
-	f.writeLock.Lock()
-	defer f.writeLock.Unlock()
 	if f.readonly {
 		return errReadOnly
 	}
@@ -1699,6 +1777,8 @@ func (f *Freezer) AdvanceExpiredV2Range(from, to uint64) error {
 func (f *Freezer) ExpireTransactionIndexTail(targetTail uint64) (uint64, error) {
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
+	f.writeLock.RLock()
+	defer f.writeLock.RUnlock()
 	if f.closed.Load() {
 		return 0, errClosed
 	}

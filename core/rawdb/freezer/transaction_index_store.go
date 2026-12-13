@@ -370,6 +370,9 @@ func writeTransactionIndexManifest(base string, manifest transactionIndexManifes
 	if err := os.MkdirAll(base, 0755); err != nil {
 		return err
 	}
+	if err := v2ReconcileSyncDir(filepath.Dir(base)); err != nil {
+		return fmt.Errorf("transaction index manifest: sync ancient root directory: %w", err)
+	}
 	return reset(filepath.Join(base, transactionIndexManifestName), data)
 }
 

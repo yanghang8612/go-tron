@@ -160,15 +160,12 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 	}()
 	f.v2Migrate.Lock()
 	v2MigrateLocked = true
-	if f.closed.Load() {
-		return result, errClosed
-	}
-	if err := f.checkRecoveryErr(); err != nil {
-		return result, err
-	}
 	if direct {
 		f.writeLock.Lock()
 		writeLocked = true
+	}
+	if err := f.withRecoveryCheckReadLock(writeLocked, nil); err != nil {
+		return result, err
 	}
 	if options.CooperativeYield != nil && (!direct || options.CooperativeYield.Due == nil || options.CooperativeYield.Yield == nil) {
 		return result, errors.New("ancient V2: cooperative yield requires a direct source and both hooks")
@@ -328,6 +325,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			}
 			if f.closed.Load() {
 				return errClosed
+			}
+			if err := f.checkRecoveryErr(); err != nil {
+				return err
 			}
 			if err := options.Context.Err(); err != nil {
 				return err
@@ -573,7 +573,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 		if options.CooperativeYield != nil && options.CooperativeYield.Phase != nil {
 			options.CooperativeYield.Phase("commit")
 		}
-		if err := publishV2Manifest(base, manifest); err != nil {
+		if err := f.withRecoveryCheckReadLock(writeLocked, func() error {
+			return publishV2Manifest(base, manifest)
+		}); err != nil {
 			return result, fmt.Errorf("publish ancient V2 segment %d: %w", start, err)
 		}
 		end := start + count
@@ -590,7 +592,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 					return result, fmt.Errorf("publish fused transaction index [%d,%d): prerequisite: %w", start, end, err)
 				}
 			}
-			if err := PublishTransactionIndexRun(f.datadir, transactionIndexResult); err != nil {
+			if err := f.withRecoveryCheckReadLock(writeLocked, func() error {
+				return PublishTransactionIndexRun(f.datadir, transactionIndexResult)
+			}); err != nil {
 				return result, fmt.Errorf("publish fused transaction index [%d,%d): %w", start, end, err)
 			}
 			result.TransactionIndexRuns++
@@ -619,7 +623,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 					newIndex = openedIndex
 				}
 			}
-			if err := f.installV2ManifestStateIncremental(manifest, newIndex, appendTxIndexTarget, appendRun, appendDecl, end, direct); err != nil {
+			if err := f.withRecoveryCheckReadLock(writeLocked, func() error {
+				return f.installV2ManifestStateIncremental(manifest, newIndex, appendTxIndexTarget, appendRun, appendDecl, end, direct)
+			}); err != nil {
 				if appendRun != nil {
 					_ = appendRun.Close()
 				}
@@ -672,8 +678,8 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 				f.writeLock.Lock()
 				writeLocked = true
 			}
-			if f.closed.Load() {
-				return result, errClosed
+			if err := f.withRecoveryCheckReadLock(writeLocked, nil); err != nil {
+				return result, err
 			}
 			if direct {
 				if !f.canAppendV2DirectLocked(start) {
@@ -728,16 +734,26 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			}
 			newIndex = openedIndex
 		}
-		f.recordDurableV2Coverage(newStore.coverage)
-		f.v2Mu.Lock()
-		oldStore := f.v2
-		f.v2 = newStore
+		var oldStore *v2Store
 		var oldIndex *TransactionIndexStore
-		if newIndex != nil {
-			oldIndex = f.txIndex
-			f.txIndex = newIndex
+		if err := f.withRecoveryCheckReadLock(writeLocked, func() error {
+			f.recordDurableV2Coverage(newStore.coverage)
+			f.v2Mu.Lock()
+			oldStore = f.v2
+			f.v2 = newStore
+			if newIndex != nil {
+				oldIndex = f.txIndex
+				f.txIndex = newIndex
+			}
+			f.v2Mu.Unlock()
+			return nil
+		}); err != nil {
+			if newIndex != nil {
+				_ = newIndex.Close()
+			}
+			_ = newStore.Close()
+			return result, err
 		}
-		f.v2Mu.Unlock()
 		if oldIndex != nil {
 			_ = oldIndex.Close()
 		}
@@ -1058,16 +1074,22 @@ func collectPublishedTransactionIndexSyncDirs(ancientDir string, index *Transact
 			label: "transaction index runs directory",
 		})
 	}
-	entries = append(entries, publishedSyncDirEntry{
-		path:  txBase,
-		label: "transaction index directory",
-	})
+	entries = append(entries,
+		publishedSyncDirEntry{
+			path:  txBase,
+			label: "transaction index directory",
+		},
+		publishedSyncDirEntry{
+			path:  filepath.Clean(ancientDir),
+			label: "ancient root directory",
+		},
+	)
 	return entries
 }
 
 func collectPublishedV2SyncDirs(ancientDir string, tables []string, store *v2Store, index *TransactionIndexStore) []publishedSyncDirEntry {
 	base := filepath.Join(ancientDir, "v2")
-	entries := make([]publishedSyncDirEntry, 0, len(tables)+4)
+	entries := make([]publishedSyncDirEntry, 0, len(tables)+5)
 	for _, kind := range tables {
 		if store == nil || len(store.segments[kind]) == 0 {
 			continue
@@ -1088,7 +1110,15 @@ func collectPublishedV2SyncDirs(ancientDir string, tables []string, store *v2Sto
 			label: "ancient V2 directory",
 		},
 	)
-	entries = append(entries, collectPublishedTransactionIndexSyncDirs(ancientDir, index)...)
+	txEntries := collectPublishedTransactionIndexSyncDirs(ancientDir, index)
+	if len(txEntries) > 0 {
+		entries = append(entries, txEntries...)
+	} else {
+		entries = append(entries, publishedSyncDirEntry{
+			path:  filepath.Clean(ancientDir),
+			label: "ancient root directory",
+		})
+	}
 	return entries
 }
 
@@ -1155,7 +1185,13 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 					_ = diskIndex.Close()
 					return start, err
 				}
-				f.replaceTransactionIndexStore(diskIndex)
+				if err := f.withRecoveryCheckReadLock(false, func() error {
+					f.replaceTransactionIndexStore(diskIndex)
+					return nil
+				}); err != nil {
+					_ = diskIndex.Close()
+					return start, err
+				}
 			} else {
 				_ = diskIndex.Close()
 			}
@@ -1191,11 +1227,20 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 		_ = newStore.Close()
 		return start, err
 	}
-	f.recordDurableV2Coverage(newStore.coverage)
-	f.v2Mu.Lock()
-	oldStore, oldIndex := f.v2, f.txIndex
-	f.v2, f.txIndex = newStore, newIndex
-	f.v2Mu.Unlock()
+	var oldStore *v2Store
+	var oldIndex *TransactionIndexStore
+	if err := f.withRecoveryCheckReadLock(false, func() error {
+		f.recordDurableV2Coverage(newStore.coverage)
+		f.v2Mu.Lock()
+		oldStore, oldIndex = f.v2, f.txIndex
+		f.v2, f.txIndex = newStore, newIndex
+		f.v2Mu.Unlock()
+		return nil
+	}); err != nil {
+		_ = newIndex.Close()
+		_ = newStore.Close()
+		return start, err
+	}
 	if oldIndex != nil {
 		_ = oldIndex.Close()
 	}

@@ -913,8 +913,10 @@ func (r *Runner) expireDirectHotSegment(freezeFromN, capExclusive uint64) (uint6
 		return 0, fmt.Errorf("freezer: sync deleted hot block artifacts [%d,%d] before V2 tail advance: %w", freezeFromN, frozenHi, err)
 	}
 	if err := store.AdvanceExpiredV2Range(freezeFromN, capExclusive); err != nil {
+		r.v2ExpiryReconcilePending.Store(true)
 		return 0, fmt.Errorf("freezer: advance expired V2 range [%d,%d): %w", freezeFromN, capExclusive, err)
 	}
+	r.v2ExpiryReconcilePending.Store(false)
 	compactLo := freezeFromN
 	if compactLo == 0 {
 		compactLo = 1
@@ -999,6 +1001,37 @@ func (r *Runner) writeExpiredStageBounds(db ethdb.KeyValueStore, lastExpiredBloc
 	return syncKVStore(db)
 }
 
+// reconcilePendingV2Expiry retries expired V2 file cleanup and transaction-index
+// tail reconciliation whenever a prior expiry pass failed after advancing
+// V2Tail, or whenever the transaction-index tail/coverage still lags V2Tail.
+func (r *Runner) reconcilePendingV2Expiry(store BlockExpiryStore) error {
+	if store == nil {
+		return nil
+	}
+	v2Tail := store.V2Tail()
+	if v2Tail == 0 {
+		r.v2ExpiryReconcilePending.Store(false)
+		return nil
+	}
+	needReconcile := r.v2ExpiryReconcilePending.Load()
+	if !needReconcile {
+		if txIdx, ok := r.freezer.(TransactionIndexCompactor); ok && txIdx.TransactionIndexCoverage() < v2Tail {
+			needReconcile = true
+		} else if txTailer, ok := r.freezer.(interface{ TransactionIndexTail() uint64 }); ok && txTailer.TransactionIndexTail() < v2Tail {
+			needReconcile = true
+		}
+	}
+	if !needReconcile {
+		return nil
+	}
+	if _, _, _, err := store.ExpireV2Tail(v2Tail); err != nil {
+		r.v2ExpiryReconcilePending.Store(true)
+		return fmt.Errorf("freezer: reconcile expired ancient V2 tail %d: %w", v2Tail, err)
+	}
+	r.v2ExpiryReconcilePending.Store(false)
+	return nil
+}
+
 // expireRetainedAncient physically drops already-frozen V2 segments or V1
 // shards whose blocks have fallen outside BlockExpiryWindow. Genesis #0 is
 // pinned in hot KV before block 0 leaves ancient, and any remaining hot tx-*,
@@ -1032,7 +1065,7 @@ func (r *Runner) expireRetainedAncient(solid, freezeTo uint64) (uint64, error) {
 			alignedTarget = store.ExpirableV2Tail(v2Coverage)
 		}
 		if alignedTarget <= currentTail {
-			return 0, nil
+			return 0, r.reconcilePendingV2Expiry(store)
 		}
 		boundaryHash, hasBoundary, err := r.chain.ReadBlockHashByNumberStrict(alignedTarget)
 		if err != nil {
@@ -1063,8 +1096,10 @@ func (r *Runner) expireRetainedAncient(solid, freezeTo uint64) (uint64, error) {
 		}
 		oldTail, newTail, removedSegs, err := store.ExpireV2Tail(alignedTarget)
 		if err != nil {
+			r.v2ExpiryReconcilePending.Store(true)
 			return 0, fmt.Errorf("freezer: expire ancient V2 tail to %d: %w", alignedTarget, err)
 		}
+		r.v2ExpiryReconcilePending.Store(false)
 		if newTail <= oldTail {
 			return 0, nil
 		}
