@@ -9718,3 +9718,379 @@ func TestTronBackend_Round22CanonicalTxHeaderAndGetLogsNotFound(t *testing.T) {
 		t.Fatalf("P2-R21-06 GetLogsContext(untyped 'block not found' storage err) = (%+v, %v), want %v", logs, err, untypedStorageErr)
 	}
 }
+
+// P2-R22-02 + P2-R22-03 + P2-R22-04:
+//   - Durable success paths verify canonical Java identity and reject ordinary-hash
+//     aliases (81cf...) while preserving canonical lookups (957d...) and legacy receipt-only
+//     records (no readable block body).
+//   - Primary-read and fallback-read storage errors are never masked across durable tx,
+//     info, and receipt lookups, and pendingTxIndex.PruneGeneration retries are preserved.
+//   - Balance-trace canonicalization propagates canonical-block ReadBlockStrict storage
+//     errors and rejects same-height reorg traces (both hashed and headerless) instead of
+//     relabeling block B's trace with block A's identifier.
+func TestTronBackend_Round23DurableIdentityErrorPropagationAndReorgTrace(t *testing.T) {
+	const (
+		ncTxHex          = "0a087002f80101f00102"
+		wantNormTxRawHex = "7002f00102f80101"
+		wantNCTxIDHex    = "957d1274e792606da4d0b4fae3cae18fadff6dc379e24532d9618c722d608103"
+		ncHdrHex         = "0a093805f80101f0018200"
+		wantCanonBlkID   = "0000000000000005767e6585c9f4bc432c5e33fcf4e454cb385bbc3dc4da25b3"
+	)
+
+	mem := ethrawdb.NewMemoryDatabase()
+	intercept := &auditInterceptKV{Database: mem}
+	sdb := state.NewDatabase(intercept)
+	owner := testProcessorAddr(1)
+	witness := testProcessorAddr(2)
+	_, _, err := SetupGenesisBlock(intercept, &params.Genesis{
+		Config:    params.MainnetChainConfig,
+		Timestamp: 0,
+		Accounts:  []params.GenesisAccount{{Address: owner, Balance: 50_000_000}},
+		Witnesses: []params.GenesisWitness{{Address: witness, VoteCount: 100}},
+	})
+	if err != nil {
+		t.Fatalf("SetupGenesisBlock: %v", err)
+	}
+	bc, err := NewBlockChain(intercept, sdb, params.MainnetChainConfig)
+	if err != nil {
+		t.Fatalf("NewBlockChain: %v", err)
+	}
+	defer bc.Close()
+	for n := int64(1); n <= 5; n++ {
+		blk := makeSignedBlockForAuditTest(t, n, n*3000, bc.CurrentBlock().Hash(), witness)
+		if err := bc.InsertBlock(blk); err != nil {
+			t.Fatalf("InsertBlock(%d): %v", n, err)
+		}
+	}
+
+	// Normal tx in block 4 for transient primary-read error tests.
+	normalTx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{Timestamp: 4444},
+	})
+	normalHash := normalTx.Hash()
+	blk4WithTx := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 4, Timestamp: 12000, WitnessAddress: witness[:]}},
+		Transactions: []*corepb.Transaction{normalTx.Proto()},
+	})
+	if err := rawdb.WriteBlock(mem, blk4WithTx); err != nil {
+		t.Fatalf("WriteBlock(4): %v", err)
+	}
+	if err := rawdb.WriteTransactionIndex(mem, normalHash[:], 4); err != nil {
+		t.Fatalf("WriteTransactionIndex(4): %v", err)
+	}
+	if err := rawdb.WriteTransactionInfosByBlock(mem, 4, []*corepb.TransactionInfo{{BlockNumber: 4, Fee: 7}}); err != nil {
+		t.Fatalf("WriteTransactionInfosByBlock(4): %v", err)
+	}
+
+	// Non-canonical tx + nonminimal header in block 5, indexed under BOTH ordinary Go hash (81cf...)
+	// and canonical Java hash (957d...).
+	ncHdrBytes, _ := hex.DecodeString(ncHdrHex)
+	var ncHdr corepb.BlockHeader
+	if err := proto.Unmarshal(ncHdrBytes, &ncHdr); err != nil {
+		t.Fatalf("unmarshal ncHdr: %v", err)
+	}
+	ncTxBytes, _ := hex.DecodeString(ncTxHex)
+	var ncTxPB corepb.Transaction
+	if err := proto.Unmarshal(ncTxBytes, &ncTxPB); err != nil {
+		t.Fatalf("unmarshal ncTx: %v", err)
+	}
+	ncTx := types.NewTransactionFromPB(&ncTxPB)
+	ordinaryGoHash := ncTx.Hash()
+	canonTxHash := tcommon.HexToHash(wantNCTxIDHex)
+	if ordinaryGoHash == canonTxHash {
+		t.Fatal("expected distinct ordinary Go vs canonical Java tx hashes")
+	}
+	blk5A := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader:  &ncHdr,
+		Transactions: []*corepb.Transaction{&ncTxPB},
+	})
+	canonBlk5AHash := tcommon.HexToHash(wantCanonBlkID)
+	if err := rawdb.WriteBlock(mem, blk5A); err != nil {
+		t.Fatalf("WriteBlock(5): %v", err)
+	}
+	if err := rawdb.WriteTransactionIndex(mem, ordinaryGoHash[:], 5); err != nil {
+		t.Fatalf("WriteTransactionIndex(ordinaryGoHash): %v", err)
+	}
+	if err := rawdb.WriteTransactionIndex(mem, canonTxHash[:], 5); err != nil {
+		t.Fatalf("WriteTransactionIndex(canonTxHash): %v", err)
+	}
+	if err := rawdb.WriteTransactionInfosByBlock(mem, 5, []*corepb.TransactionInfo{{BlockNumber: 5, Fee: 42}}); err != nil {
+		t.Fatalf("WriteTransactionInfosByBlock(5): %v", err)
+	}
+
+	// Legacy receipt-only record (no readable block body at height 99, matching Id) to verify preservation.
+	legacyHash := tcommon.HexToHash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	if err := rawdb.WriteTransactionInfo(mem, legacyHash[:], &corepb.TransactionInfo{
+		Id:          legacyHash[:],
+		BlockNumber: 3, // <= head (5); block 3 has no alias for legacyHash
+		Fee:         99,
+	}); err != nil {
+		t.Fatalf("WriteTransactionInfo(legacy): %v", err)
+	}
+
+	backend := NewTronBackend(bc, nil)
+
+	// 1. P2-R22-02: Ordinary-hash alias (81cf...) MUST be rejected across tx, info, and receipt
+	// lookups (both with compact empty info.Id AND explicit canonical info.Id), while canonical
+	// hash (957d...) and legacy receipt-only records succeed.
+	for _, infoMode := range []struct {
+		name string
+		id   []byte
+	}{
+		{"compact_empty_id", nil},
+		{"explicit_canonical_id", canonTxHash[:]},
+	} {
+		if err := rawdb.WriteTransactionInfosByBlock(mem, 5, []*corepb.TransactionInfo{{
+			Id:          infoMode.id,
+			BlockNumber: 5,
+			Fee:         42,
+		}}); err != nil {
+			t.Fatalf("WriteTransactionInfosByBlock(%s): %v", infoMode.name, err)
+		}
+		if got, err := backend.GetTransactionByID(ordinaryGoHash); err == nil || got != nil {
+			t.Fatalf("P2-R22-02 [%s] GetTransactionByID(ordinary alias %x) = (%v, %v), want not found", infoMode.name, ordinaryGoHash, got, err)
+		}
+		if got, blk, _, err := backend.GetTransactionByHash(ordinaryGoHash); err != nil || got != nil || blk != nil {
+			t.Fatalf("P2-R22-02 [%s] GetTransactionByHash(ordinary alias %x) = (%v, %v, %v), want (nil, nil, nil)", infoMode.name, ordinaryGoHash, got, blk, err)
+		}
+		if info, err := backend.GetTransactionInfoByID(ordinaryGoHash); err == nil || info != nil {
+			t.Fatalf("P2-R22-02 [%s] GetTransactionInfoByID(ordinary alias %x) = (%+v, %v), want not found", infoMode.name, ordinaryGoHash, info, err)
+		}
+		if info, tx, blk, _, _, err := backend.GetTransactionReceiptData(ordinaryGoHash); err != nil || info != nil || tx != nil || blk != nil {
+			t.Fatalf("P2-R22-02 [%s] GetTransactionReceiptData(ordinary alias %x) = (%+v, %v, %v, %v), want all nil", infoMode.name, ordinaryGoHash, info, tx, blk, err)
+		}
+
+		// Canonical Java hash 957d... still resolves with normalized tx + canonical info.Id!
+		gotTx, err := backend.GetTransactionByID(canonTxHash)
+		if err != nil || gotTx == nil {
+			t.Fatalf("P2-R22-02 [%s] GetTransactionByID(canon) = (%v, %v)", infoMode.name, gotTx, err)
+		}
+		gotRaw, _ := proto.Marshal(gotTx.GetRawData())
+		if hex.EncodeToString(gotRaw) != wantNormTxRawHex {
+			t.Fatalf("P2-R22-02 [%s] GetTransactionByID(canon) raw = %x, want %s", infoMode.name, gotRaw, wantNormTxRawHex)
+		}
+		gotInfo, err := backend.GetTransactionInfoByID(canonTxHash)
+		if err != nil || gotInfo == nil || !bytes.Equal(gotInfo.GetId(), canonTxHash[:]) {
+			t.Fatalf("P2-R22-02 [%s] GetTransactionInfoByID(canon) = (%+v, %v)", infoMode.name, gotInfo, err)
+		}
+	}
+	// Restore compact empty info.Id on block 5.
+	if err := rawdb.WriteTransactionInfosByBlock(mem, 5, []*corepb.TransactionInfo{{BlockNumber: 5, Fee: 42}}); err != nil {
+		t.Fatalf("restore TransactionInfos(5): %v", err)
+	}
+	// Legacy receipt-only lookup still succeeds.
+	if legInfo, err := backend.GetTransactionInfoByID(legacyHash); err != nil || legInfo == nil || legInfo.GetFee() != 99 || !bytes.Equal(legInfo.GetId(), legacyHash[:]) {
+		t.Fatalf("P2-R22-02 legacy receipt GetTransactionInfoByID = (%+v, %v), want fee=99 id=%x", legInfo, err, legacyHash)
+	}
+	if legInfo, _, _, _, _, err := backend.GetTransactionReceiptData(legacyHash); err != nil || legInfo == nil || legInfo.GetFee() != 99 {
+		t.Fatalf("P2-R22-02 legacy receipt GetTransactionReceiptData = (%+v, %v), want fee=99", legInfo, err)
+	}
+
+	// 2a. P2-R22-03: Transient primary-read storage error on 1st tx-index read MUST propagate
+	// across GetTransactionByID, GetTransactionInfoByID, and GetTransactionReceiptData (never masked).
+	primaryErr := errors.New("injected transient primary tx-index read error")
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"GetTransactionByID", func() error { _, err := backend.GetTransactionByID(normalHash); return err }},
+		{"GetTransactionInfoByID", func() error { _, err := backend.GetTransactionInfoByID(normalHash); return err }},
+		{"GetTransactionReceiptData", func() error { _, _, _, _, _, err := backend.GetTransactionReceiptData(normalHash); return err }},
+	} {
+		var txIdxReads atomic.Int64
+		intercept.onGet = func(_ []byte, fam rawdb.PhysicalKeyFamily) error {
+			if fam == rawdb.PhysicalKeyFamilyTransactionIndex && txIdxReads.Add(1) == 1 {
+				return primaryErr
+			}
+			return nil
+		}
+		if err := tc.call(); !errors.Is(err, primaryErr) {
+			intercept.onGet = nil
+			t.Fatalf("P2-R22-03 transient primary %s err = %v, want %v", tc.name, err, primaryErr)
+		}
+		intercept.onGet = nil
+	}
+
+	// 2b. P2-R22-03: Fallback-read storage errors (idxErr, blkErr, infoErr) on canonical recovery
+	// MUST propagate instead of returning a clean miss or stale error.
+	fallbackIdxErr := errors.New("injected fallback tx-index error")
+	fallbackBlkErr := errors.New("injected fallback block-body error")
+	fallbackInfoErr := errors.New("injected fallback tx-info error")
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"GetTransactionByID", func() error { _, err := backend.GetTransactionByID(canonTxHash); return err }},
+		{"GetTransactionInfoByID", func() error { _, err := backend.GetTransactionInfoByID(canonTxHash); return err }},
+		{"GetTransactionReceiptData", func() error { _, _, _, _, _, err := backend.GetTransactionReceiptData(canonTxHash); return err }},
+	} {
+		var idxReads atomic.Int64
+		intercept.onGet = func(_ []byte, fam rawdb.PhysicalKeyFamily) error {
+			if fam == rawdb.PhysicalKeyFamilyTransactionIndex && idxReads.Add(1) == 2 {
+				return fallbackIdxErr
+			}
+			return nil
+		}
+		if err := tc.call(); !errors.Is(err, fallbackIdxErr) {
+			intercept.onGet = nil
+			t.Fatalf("P2-R22-03 fallback idxErr %s = %v, want %v", tc.name, err, fallbackIdxErr)
+		}
+		intercept.onGet = nil
+
+		var blkReads atomic.Int64
+		intercept.onGet = func(_ []byte, fam rawdb.PhysicalKeyFamily) error {
+			if fam == rawdb.PhysicalKeyFamilyBlockBody && blkReads.Add(1) == 2 {
+				return fallbackBlkErr
+			}
+			return nil
+		}
+		if err := tc.call(); !errors.Is(err, fallbackBlkErr) {
+			intercept.onGet = nil
+			t.Fatalf("P2-R22-03 fallback blkErr %s = %v, want %v", tc.name, err, fallbackBlkErr)
+		}
+		intercept.onGet = nil
+	}
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"GetTransactionInfoByID", func() error { _, err := backend.GetTransactionInfoByID(canonTxHash); return err }},
+		{"GetTransactionReceiptData", func() error { _, _, _, _, _, err := backend.GetTransactionReceiptData(canonTxHash); return err }},
+	} {
+		var retReads atomic.Int64
+		intercept.onGet = func(key []byte, _ rawdb.PhysicalKeyFamily) error {
+			if bytes.HasPrefix(key, []byte("tib-")) && retReads.Add(1) == 2 {
+				return fallbackInfoErr
+			}
+			return nil
+		}
+		if err := tc.call(); !errors.Is(err, fallbackInfoErr) {
+			intercept.onGet = nil
+			t.Fatalf("P2-R22-03 fallback infoErr %s = %v, want %v", tc.name, err, fallbackInfoErr)
+		}
+		intercept.onGet = nil
+	}
+
+	// 2c. P2-R22-03: PruneGeneration retry remains intact for canonical non-canonical txs!
+	if err := mem.Delete(append([]byte("tx-"), canonTxHash[:]...)); err != nil {
+		t.Fatalf("Delete tx-index(canon): %v", err)
+	}
+	var hookFired atomic.Int64
+	backend.beforePendingTxLookupHook = func() {
+		if hookFired.Add(1) == 1 {
+			_ = rawdb.WriteTransactionIndex(mem, canonTxHash[:], 5)
+			bc.pendingTxIndex.BumpPruneGeneration()
+		}
+	}
+	if gotTx, err := backend.GetTransactionByID(canonTxHash); err != nil || gotTx == nil {
+		t.Fatalf("P2-R22-03 PruneGeneration retry GetTransactionByID = (%v, %v)", gotTx, err)
+	}
+	if err := mem.Delete(append([]byte("tx-"), canonTxHash[:]...)); err != nil {
+		t.Fatalf("Delete tx-index(canon) 2: %v", err)
+	}
+	hookFired.Store(0)
+	if gotInfo, err := backend.GetTransactionInfoByID(canonTxHash); err != nil || gotInfo == nil || !bytes.Equal(gotInfo.GetId(), canonTxHash[:]) {
+		t.Fatalf("P2-R22-03 PruneGeneration retry GetTransactionInfoByID = (%+v, %v)", gotInfo, err)
+	}
+	if err := mem.Delete(append([]byte("tx-"), canonTxHash[:]...)); err != nil {
+		t.Fatalf("Delete tx-index(canon) 3: %v", err)
+	}
+	hookFired.Store(0)
+	if gotInfo, gotTx, _, _, _, err := backend.GetTransactionReceiptData(canonTxHash); err != nil || gotInfo == nil || gotTx == nil || !bytes.Equal(gotInfo.GetId(), canonTxHash[:]) {
+		t.Fatalf("P2-R22-03 PruneGeneration retry GetTransactionReceiptData = (%+v, %v, %v)", gotInfo, gotTx, err)
+	}
+	backend.beforePendingTxLookupHook = nil
+
+	// 3a. P2-R22-04: Canonical-block ReadBlockStrict storage failure inside rawdb's
+	// validateBlockBalanceTraceCanonicalHash MUST propagate (never swallowed even when
+	// trace.BlockIdentifier matches block A's canonical Java ID!).
+	if err := rawdb.WriteBlockBalanceTrace(mem, 5, &contractpb.BlockBalanceTrace{
+		BlockIdentifier: &contractpb.BlockBalanceTrace_BlockIdentifier{
+			Number: 5,
+			Hash:   canonBlk5AHash[:],
+		},
+	}); err != nil {
+		t.Fatalf("WriteBlockBalanceTrace(5A canon): %v", err)
+	}
+	traceBlkErr := errors.New("injected canonical-block read error during balance trace validation")
+	var traceBlkReads atomic.Int64
+	intercept.onGet = func(_ []byte, fam rawdb.PhysicalKeyFamily) error {
+		if fam == rawdb.PhysicalKeyFamilyBlockBody && traceBlkReads.Add(1) == 2 {
+			return traceBlkErr
+		}
+		return nil
+	}
+	if got, err := backend.GetBlockBalanceTrace(&contractpb.BlockBalanceTrace_BlockIdentifier{
+		Number: 5,
+		Hash:   canonBlk5AHash[:],
+	}); !errors.Is(err, traceBlkErr) || got != nil {
+		intercept.onGet = nil
+		t.Fatalf("P2-R22-04 balance trace canonical-block read err = (%+v, %v), want %v", got, err, traceBlkErr)
+	}
+	intercept.onGet = nil
+
+	// 3b. P2-R22-04: Same-height reorg from Block A -> Block B between balanceTraceBlock
+	// and ReadBlockBalanceTraceStrict MUST reject Block B's trace (both with Block B's hash
+	// AND with an empty headerless hash) instead of relabeling Block B's operations as Block A!
+	blk5B := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         5,
+				Timestamp:      99999,
+				WitnessAddress: witness[:],
+			},
+		},
+	})
+	if blk5B.Hash() == blk5A.Hash() || blk5B.Hash() == canonBlk5AHash {
+		t.Fatal("expected distinct block B hash at height 5")
+	}
+	for _, tc := range []struct {
+		name      string
+		traceHash []byte
+	}{
+		{"reorg_hashed_trace_B", blk5B.Hash().Bytes()},
+		{"reorg_headerless_trace_B", nil},
+	} {
+		// Restore Block A before each reorg test.
+		if err := rawdb.WriteBlock(mem, blk5A); err != nil {
+			t.Fatalf("restore blk5A: %v", err)
+		}
+		if err := rawdb.WriteBlockBalanceTrace(mem, 5, &contractpb.BlockBalanceTrace{
+			BlockIdentifier: &contractpb.BlockBalanceTrace_BlockIdentifier{
+				Number: 5,
+				Hash:   blk5A.Hash().Bytes(),
+			},
+		}); err != nil {
+			t.Fatalf("restore trace 5A: %v", err)
+		}
+		var reorgDone atomic.Bool
+		intercept.onGet = func(key []byte, _ rawdb.PhysicalKeyFamily) error {
+			if bytes.HasPrefix(key, []byte("btrace-")) && reorgDone.CompareAndSwap(false, true) {
+				// Simulate same-height reorg A -> B right before ReadBlockBalanceTraceStrict reads btrace-5!
+				if err := rawdb.WriteBlock(mem, blk5B); err != nil {
+					return err
+				}
+				if err := rawdb.WriteBlockBalanceTrace(mem, 5, &contractpb.BlockBalanceTrace{
+					BlockIdentifier: &contractpb.BlockBalanceTrace_BlockIdentifier{
+						Number: 5,
+						Hash:   tc.traceHash,
+					},
+					TransactionBalanceTrace: []*contractpb.TransactionBalanceTrace{{
+						TransactionIdentifier: bytes.Repeat([]byte{0xbb}, 32),
+					}},
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		got, err := backend.GetBlockBalanceTrace(&contractpb.BlockBalanceTrace_BlockIdentifier{
+			Number: 5,
+			Hash:   canonBlk5AHash[:],
+		})
+		intercept.onGet = nil
+		if err == nil || got != nil || !strings.Contains(err.Error(), "number and hash do not match") {
+			t.Fatalf("P2-R22-04 [%s] GetBlockBalanceTrace across reorg = (%+v, %v), want mismatch rejection (never relabel B as A)", tc.name, got, err)
+		}
+	}
+}

@@ -6584,4 +6584,44 @@ func TestHTTP_Round21CodexAuditParity(t *testing.T) {
 			t.Fatalf("P2-R21-08 defaulted key/val Any.value = %s, want 120408001001120408051000", valHex3)
 		}
 	})
+
+	// P2-R22-01: Direct signing evaluators on absent raw_data (2a10e201050a015a1001e201050a01411002)
+	// and HTTP /wallet/getsignweight & /wallet/getapprovedlist on empty raw_data emit canonical
+	// empty-raw SHA-256("") txid (e3b0c442...) inside TransactionExtention before reporting no contract.
+	t.Run("P2-R22-01_absent_and_empty_raw_data_signing_evaluators", func(t *testing.T) {
+		const wantEmptySHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+		absentBytes, _ := hex.DecodeString("2a10e201050a015a1001e201050a01411002")
+		var absentTx corepb.Transaction
+		if err := proto.Unmarshal(absentBytes, &absentTx); err != nil {
+			t.Fatalf("unmarshal absent tx: %v", err)
+		}
+		sw := tronapi.EvaluateTransactionSignWeight(stub, &absentTx)
+		if sw.GetTransaction() == nil || hex.EncodeToString(sw.GetTransaction().GetTxid()) != wantEmptySHA ||
+			sw.GetResult().GetCode() != apipb.TransactionSignWeight_Result_OTHER_ERROR ||
+			sw.GetResult().GetMessage() != "Invalid transaction: no valid contract" {
+			t.Fatalf("EvaluateTransactionSignWeight(absent) = %+v, want txid=%s + no valid contract", sw, wantEmptySHA)
+		}
+		al := tronapi.EvaluateTransactionApprovedList(stub, &absentTx)
+		if al.GetTransaction() == nil || hex.EncodeToString(al.GetTransaction().GetTxid()) != wantEmptySHA ||
+			al.GetResult().GetCode() != apipb.TransactionApprovedList_Result_OTHER_ERROR ||
+			al.GetResult().GetMessage() != "Invalid transaction: no valid contract" {
+			t.Fatalf("EvaluateTransactionApprovedList(absent) = %+v, want txid=%s + no valid contract", al, wantEmptySHA)
+		}
+		if swNil := tronapi.EvaluateTransactionSignWeight(stub, nil); swNil.GetTransaction() != nil ||
+			swNil.GetResult().GetCode() != apipb.TransactionSignWeight_Result_OTHER_ERROR {
+			t.Fatalf("EvaluateTransactionSignWeight(nil) = %+v, want OTHER_ERROR + nil ext", swNil)
+		}
+		if alNil := tronapi.EvaluateTransactionApprovedList(stub, nil); alNil.GetTransaction() != nil ||
+			alNil.GetResult().GetCode() != apipb.TransactionApprovedList_Result_OTHER_ERROR {
+			t.Fatalf("EvaluateTransactionApprovedList(nil) = %+v, want OTHER_ERROR + nil ext", alNil)
+		}
+		for _, ep := range []string{"/wallet/getsignweight", "/wallet/getapprovedlist"} {
+			rec, out := postJSON(ep, `{"raw_data":{"contract":[]}}`)
+			txExt, _ := out["transaction"].(map[string]any)
+			resObj, _ := out["result"].(map[string]any)
+			if rec.Code != 200 || txExt["txid"] != wantEmptySHA || resObj["message"] != "Invalid transaction: no valid contract" {
+				t.Fatalf("P2-R22-01 HTTP %s empty raw_data = (%d, %+v), want txid=%s + no valid contract", ep, rec.Code, out, wantEmptySHA)
+			}
+		}
+	})
 }

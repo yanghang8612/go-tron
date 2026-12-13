@@ -1354,6 +1354,52 @@ func TestGRPC_Round22CanonicalTxAndBlockHeaderNormalization(t *testing.T) {
 		t.Fatalf("P2-R21-01 GetTransactionSignWeight(bare) raw = %x, want %s", gotBareRaw, wantNormTxRawHex)
 	}
 
+	// P2-R22-01: Absent raw_data fixture (2a10e201050a015a1001e201050a01411002) MUST populate
+	// TransactionExtention with canonical Txid = SHA-256("") = e3b0c442... before returning
+	// OTHER_ERROR / "Invalid transaction: no valid contract", while still validating
+	// signature lengths beforehand.
+	swAbsent, err := wallet.GetTransactionSignWeight(context.Background(), &absentTx)
+	if err != nil {
+		t.Fatalf("GetTransactionSignWeight(absent raw_data): %v", err)
+	}
+	if swAbsent.GetTransaction() == nil ||
+		!swAbsent.GetTransaction().GetResult().GetResult() ||
+		swAbsent.GetTransaction().GetResult().GetCode() != apipb.Return_SUCCESS ||
+		hex.EncodeToString(swAbsent.GetTransaction().GetTxid()) != wantEmptyTxIDHex ||
+		swAbsent.GetResult().GetCode() != apipb.TransactionSignWeight_Result_OTHER_ERROR ||
+		swAbsent.GetResult().GetMessage() != "Invalid transaction: no valid contract" {
+		t.Fatalf("P2-R22-01 GetTransactionSignWeight(absent raw_data) = %+v, want ext txid=%s + no valid contract", swAbsent, wantEmptyTxIDHex)
+	}
+	alAbsent, err := wallet.GetTransactionApprovedList(context.Background(), &absentTx)
+	if err != nil {
+		t.Fatalf("GetTransactionApprovedList(absent raw_data): %v", err)
+	}
+	if alAbsent.GetTransaction() == nil ||
+		!alAbsent.GetTransaction().GetResult().GetResult() ||
+		alAbsent.GetTransaction().GetResult().GetCode() != apipb.Return_SUCCESS ||
+		hex.EncodeToString(alAbsent.GetTransaction().GetTxid()) != wantEmptyTxIDHex ||
+		alAbsent.GetResult().GetCode() != apipb.TransactionApprovedList_Result_OTHER_ERROR ||
+		alAbsent.GetResult().GetMessage() != "Invalid transaction: no valid contract" {
+		t.Fatalf("P2-R22-01 GetTransactionApprovedList(absent raw_data) = %+v, want ext txid=%s + no valid contract", alAbsent, wantEmptyTxIDHex)
+	}
+	// Signature length validation still runs BEFORE constructing TransactionExtention.
+	absentBadSig := proto.Clone(&absentTx).(*corepb.Transaction)
+	absentBadSig.Signature = [][]byte{{0x01, 0x02, 0x03}}
+	swAbsentBadSig, err := wallet.GetTransactionSignWeight(context.Background(), absentBadSig)
+	if err != nil {
+		t.Fatalf("GetTransactionSignWeight(absent + bad sig): %v", err)
+	}
+	if swAbsentBadSig.GetResult().GetCode() != apipb.TransactionSignWeight_Result_SIGNATURE_FORMAT_ERROR || swAbsentBadSig.GetTransaction() != nil {
+		t.Fatalf("P2-R22-01 GetTransactionSignWeight(absent + bad sig) = %+v, want SIGNATURE_FORMAT_ERROR with nil ext", swAbsentBadSig)
+	}
+	alAbsentBadSig, err := wallet.GetTransactionApprovedList(context.Background(), absentBadSig)
+	if err != nil {
+		t.Fatalf("GetTransactionApprovedList(absent + bad sig): %v", err)
+	}
+	if alAbsentBadSig.GetResult().GetCode() != apipb.TransactionApprovedList_Result_SIGNATURE_FORMAT_ERROR || alAbsentBadSig.GetTransaction() != nil {
+		t.Fatalf("P2-R22-01 GetTransactionApprovedList(absent + bad sig) = %+v, want SIGNATURE_FORMAT_ERROR with nil ext", alAbsentBadSig)
+	}
+
 	// 3. P2-R21-02: Wallet & Solidity GetTransactionById normalize returned tx bytes.
 	wTx, err := wallet.GetTransactionById(context.Background(), &apipb.BytesMessage{Value: canonTxHash[:]})
 	if err != nil {

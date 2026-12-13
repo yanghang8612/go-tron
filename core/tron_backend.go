@@ -4307,84 +4307,142 @@ func (b *TronBackend) lookupPendingTransactionReceiptData(txHash tcommon.Hash) (
 	return infos[txIndex], tx.Proto(), block, txIndex, infos, true, nil
 }
 
+func isRawDBTxIdentityMismatchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.HasPrefix(msg, "transaction not found in block ") ||
+		strings.Contains(msg, "is not in the readable block body") ||
+		strings.Contains(msg, "does not match canonical tx ") ||
+		strings.Contains(msg, "does not match transaction ")
+}
+
+func blockContainsOrdinaryTxHashAlias(block *types.Block, txHash tcommon.Hash) bool {
+	if block == nil {
+		return false
+	}
+	for _, cand := range block.Transactions() {
+		if cand != nil && cand.Hash() == txHash && types.CanonicalJavaTransactionHash(cand) != txHash {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *TronBackend) readDurableTransactionByHashStrict(txHash tcommon.Hash) (*corepb.Transaction, *types.Block, int, bool, error) {
 	tx, block, idx, ok, err := rawdb.ReadTransactionByHashStrict(b.chain.chaindb, txHash[:])
 	if err == nil && ok {
+		// Verify canonical Java identity on successful durable lookups so an
+		// ordinary-hash index alias (e.g. 81cf...) never serves a normalized tx
+		// whose canonical Java hash differs (P2-R22-02).
+		if types.CanonicalJavaTransactionHash(types.NewTransactionFromPB(tx)) != txHash {
+			return nil, nil, 0, false, nil
+		}
 		return types.NormalizeJavaTransactionProtoCopy(tx), block, idx, true, nil
 	}
-	// When a transaction carrying non-canonical unknown protobuf fields was indexed
-	// under its canonical Java hash, rawdb's ordinary tx.Hash() membership check can
-	// fail to match inside the indexed block. Verify canonical membership directly
-	// against that indexed block while preserving all genuine storage errors.
-	if blockNum, hasIdx, idxErr := rawdb.ReadTransactionIndexStrict(b.chain.chaindb, txHash[:]); idxErr == nil && hasIdx {
-		if idxBlock, hasBlock, blkErr := rawdb.ReadBlockStrict(b.chain.chaindb, blockNum); blkErr == nil && hasBlock {
-			if normTx, txIdx, found := findTransactionInCanonicalBlock(idxBlock, txHash); found {
-				return normTx.Proto(), idxBlock, txIdx, true, nil
-			}
-		}
+	if err == nil {
+		return nil, nil, 0, false, nil
 	}
-	if err != nil {
+	// Only attempt canonical Java identity recovery when rawdb specifically rejected
+	// ordinary tx.Hash() membership inside a readable block; never mask storage,
+	// decode, or missing-body errors (P2-R22-03).
+	if !isRawDBTxIdentityMismatchError(err) {
 		return nil, nil, 0, false, err
 	}
-	return nil, nil, 0, false, nil
+	blockNum, hasIdx, idxErr := rawdb.ReadTransactionIndexStrict(b.chain.chaindb, txHash[:])
+	if idxErr != nil {
+		return nil, nil, 0, false, idxErr
+	}
+	if !hasIdx {
+		return nil, nil, 0, false, err
+	}
+	idxBlock, hasBlock, blkErr := rawdb.ReadBlockStrict(b.chain.chaindb, blockNum)
+	if blkErr != nil {
+		return nil, nil, 0, false, blkErr
+	}
+	if !hasBlock {
+		return nil, nil, 0, false, err
+	}
+	if normTx, txIdx, found := findTransactionInCanonicalBlock(idxBlock, txHash); found {
+		return normTx.Proto(), idxBlock, txIdx, true, nil
+	}
+	if blockContainsOrdinaryTxHashAlias(idxBlock, txHash) {
+		return nil, nil, 0, false, nil
+	}
+	return nil, nil, 0, false, err
 }
 
 func (b *TronBackend) readDurableTransactionInfoStrict(txHash tcommon.Hash) (*corepb.TransactionInfo, bool, error) {
-	info, ok, err := rawdb.ReadTransactionInfoStrict(b.chain.chaindb, txHash[:])
-	if err == nil && ok {
-		return info, true, nil
-	}
-	if blockNum, hasIdx, idxErr := rawdb.ReadTransactionIndexStrict(b.chain.chaindb, txHash[:]); idxErr == nil && hasIdx {
-		if idxBlock, hasBlock, blkErr := rawdb.ReadBlockStrict(b.chain.chaindb, blockNum); blkErr == nil && hasBlock {
-			if _, txIdx, found := findTransactionInCanonicalBlock(idxBlock, txHash); found {
-				infos, hasInfos, infoErr := rawdb.ReadTransactionInfosByBlockStrict(b.chain.chaindb, blockNum)
-				if infoErr != nil {
-					return nil, false, infoErr
-				}
-				if hasInfos {
-					if valErr := populateCanonicalTransactionInfoIDs(blockNum, idxBlock.Transactions(), infos, "read transaction info"); valErr != nil {
-						return nil, false, valErr
-					}
-					if txIdx >= 0 && txIdx < len(infos) && infos[txIdx] != nil {
-						return infos[txIdx], true, nil
-					}
-				}
-			}
-		}
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	return nil, false, nil
+	info, _, _, _, _, ok, err := b.readDurableTransactionReceiptDataStrict(txHash)
+	return info, ok, err
 }
 
 func (b *TronBackend) readDurableTransactionReceiptDataStrict(txHash tcommon.Hash) (*corepb.TransactionInfo, *corepb.Transaction, *types.Block, int, []*corepb.TransactionInfo, bool, error) {
 	info, tx, block, idx, blockInfos, ok, err := rawdb.ReadTransactionReceiptDataStrict(b.chain.chaindb, txHash[:])
 	if err == nil && ok {
-		return info, types.NormalizeJavaTransactionProtoCopy(tx), block, idx, blockInfos, true, nil
-	}
-	if blockNum, hasIdx, idxErr := rawdb.ReadTransactionIndexStrict(b.chain.chaindb, txHash[:]); idxErr == nil && hasIdx {
-		if idxBlock, hasBlock, blkErr := rawdb.ReadBlockStrict(b.chain.chaindb, blockNum); blkErr == nil && hasBlock {
-			if normTx, txIdx, found := findTransactionInCanonicalBlock(idxBlock, txHash); found {
-				infos, hasInfos, infoErr := rawdb.ReadTransactionInfosByBlockStrict(b.chain.chaindb, blockNum)
-				if infoErr != nil {
-					return nil, nil, nil, 0, nil, false, infoErr
-				}
-				if hasInfos {
-					if valErr := populateCanonicalTransactionInfoIDs(blockNum, idxBlock.Transactions(), infos, "read transaction info"); valErr != nil {
-						return nil, nil, nil, 0, nil, false, valErr
-					}
-					if txIdx >= 0 && txIdx < len(infos) && infos[txIdx] != nil {
-						return infos[txIdx], normTx.Proto(), idxBlock, txIdx, infos, true, nil
-					}
-				}
+		if tx != nil {
+			// Verify canonical Java identity on successful durable lookups in zero extra DB reads.
+			if types.CanonicalJavaTransactionHash(types.NewTransactionFromPB(tx)) != txHash {
+				return nil, nil, nil, 0, nil, false, nil
+			}
+			return info, types.NormalizeJavaTransactionProtoCopy(tx), block, idx, blockInfos, true, nil
+		}
+		// Legacy or cold receipt-only hit without a loaded tx: if the block body is readable
+		// and contains a non-canonical tx whose ordinary Go hash aliases txHash, reject the
+		// mismatched alias while preserving legitimate receipt-only records.
+		if info != nil && info.BlockNumber >= 0 {
+			blk, hasBlk, blkErr := rawdb.ReadBlockStrict(b.chain.chaindb, uint64(info.BlockNumber))
+			if blkErr != nil {
+				return nil, nil, nil, 0, nil, false, blkErr
+			}
+			if hasBlk && blockContainsOrdinaryTxHashAlias(blk, txHash) {
+				return nil, nil, nil, 0, nil, false, nil
 			}
 		}
+		return info, nil, nil, 0, nil, true, nil
 	}
-	if err != nil {
+	if err == nil {
+		return nil, nil, nil, 0, nil, false, nil
+	}
+	if !isRawDBTxIdentityMismatchError(err) {
 		return nil, nil, nil, 0, nil, false, err
 	}
-	return nil, nil, nil, 0, nil, false, nil
+	blockNum, hasIdx, idxErr := rawdb.ReadTransactionIndexStrict(b.chain.chaindb, txHash[:])
+	if idxErr != nil {
+		return nil, nil, nil, 0, nil, false, idxErr
+	}
+	if !hasIdx {
+		return nil, nil, nil, 0, nil, false, err
+	}
+	idxBlock, hasBlock, blkErr := rawdb.ReadBlockStrict(b.chain.chaindb, blockNum)
+	if blkErr != nil {
+		return nil, nil, nil, 0, nil, false, blkErr
+	}
+	if !hasBlock {
+		return nil, nil, nil, 0, nil, false, err
+	}
+	normTx, txIdx, found := findTransactionInCanonicalBlock(idxBlock, txHash)
+	if !found {
+		if blockContainsOrdinaryTxHashAlias(idxBlock, txHash) {
+			return nil, nil, nil, 0, nil, false, nil
+		}
+		return nil, nil, nil, 0, nil, false, err
+	}
+	infos, hasInfos, infoErr := rawdb.ReadTransactionInfosByBlockStrict(b.chain.chaindb, blockNum)
+	if infoErr != nil {
+		return nil, nil, nil, 0, nil, false, infoErr
+	}
+	if !hasInfos {
+		return nil, nil, nil, 0, nil, false, err
+	}
+	if valErr := populateCanonicalTransactionInfoIDs(blockNum, idxBlock.Transactions(), infos, "read transaction info"); valErr != nil {
+		return nil, nil, nil, 0, nil, false, valErr
+	}
+	if txIdx >= 0 && txIdx < len(infos) && infos[txIdx] != nil {
+		return infos[txIdx], normTx.Proto(), idxBlock, txIdx, infos, true, nil
+	}
+	return nil, nil, nil, 0, nil, false, err
 }
 
 func (b *TronBackend) lookupTransactionByHashStrict(txHash tcommon.Hash) (*corepb.Transaction, *types.Block, int, bool, error) {
@@ -9053,21 +9111,69 @@ func (b *TronBackend) GetAccountBalanceTrace(req *contractpb.AccountBalanceReque
 	}, nil
 }
 
+func isRawDBBalanceTraceHashMismatchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "block balance trace payload hash ") &&
+		strings.Contains(msg, " does not match canonical block ")
+}
+
 func (b *TronBackend) readCanonicalBlockBalanceTraceStrict(block *types.Block) (*contractpb.BlockBalanceTrace, bool, error) {
-	trace, ok, err := rawdb.ReadBlockBalanceTraceStrict(b.chain.chaindb, int64(block.Number()))
+	if block == nil {
+		return nil, false, fmt.Errorf("nil block for balance trace lookup")
+	}
+	blockNum := block.Number()
+	canonHash := types.CanonicalJavaBlockHash(block)
+	goHash := block.Hash()
 	canonID := blockBalanceIdentifier(block)
+
+	trace, ok, err := rawdb.ReadBlockBalanceTraceStrict(b.chain.chaindb, int64(blockNum))
 	if err != nil {
-		// If rawdb rejected the trace solely because its stored identifier carries the
-		// canonical Java block hash rather than Go's non-canonical block.Hash(), accept it.
-		if ok && trace != nil && trace.GetBlockIdentifier() != nil &&
-			trace.GetBlockIdentifier().GetNumber() == canonID.GetNumber() &&
-			bytes.Equal(trace.GetBlockIdentifier().GetHash(), canonID.GetHash()) {
-			return trace, true, nil
+		// Only recover when rawdb specifically rejected a payload hash mismatch (never
+		// for canonical-block ReadBlockStrict storage/decode failures or number/length
+		// validation errors), and only after confirming the live canonical block at
+		// blockNum is still this exact block (P2-R22-04).
+		if !ok || trace == nil || !isRawDBBalanceTraceHashMismatchError(err) {
+			return nil, ok, err
 		}
-		return nil, ok, err
+		traceID := trace.GetBlockIdentifier()
+		if traceID == nil || traceID.GetNumber() != canonID.GetNumber() || !bytes.Equal(traceID.GetHash(), canonHash.Bytes()) {
+			return nil, ok, err
+		}
+		liveBlock, hasLive, liveErr := rawdb.ReadBlockStrict(b.chain.chaindb, blockNum)
+		if liveErr != nil {
+			return nil, false, liveErr
+		}
+		if !hasLive || types.CanonicalJavaBlockHash(liveBlock) != canonHash {
+			return nil, false, fmt.Errorf("number and hash do not match")
+		}
+		return trace, true, nil
 	}
 	if !ok || trace == nil {
 		return trace, ok, nil
+	}
+
+	// Verify the returned trace belongs to this exact block before normalizing so a
+	// same-height reorganization between balanceTraceBlock and ReadBlockBalanceTraceStrict
+	// can never relabel block B's balance operations with block A's identifier (P2-R22-04).
+	if traceID := trace.GetBlockIdentifier(); traceID != nil {
+		if traceID.GetNumber() != canonID.GetNumber() {
+			return nil, false, fmt.Errorf("rawdb: block balance trace payload number %d does not match block %d", traceID.GetNumber(), blockNum)
+		}
+		if len(traceID.GetHash()) > 0 &&
+			!bytes.Equal(traceID.GetHash(), canonHash.Bytes()) &&
+			!bytes.Equal(traceID.GetHash(), goHash.Bytes()) {
+			return nil, false, fmt.Errorf("number and hash do not match")
+		}
+	}
+	liveBlock, hasLive, liveErr := rawdb.ReadBlockStrict(b.chain.chaindb, blockNum)
+	if liveErr != nil {
+		return nil, false, liveErr
+	}
+	if !hasLive || types.CanonicalJavaBlockHash(liveBlock) != canonHash {
+		return nil, false, fmt.Errorf("number and hash do not match")
 	}
 	if trace.BlockIdentifier == nil || !bytes.Equal(trace.BlockIdentifier.Hash, canonID.Hash) {
 		cloned := proto.Clone(trace).(*contractpb.BlockBalanceTrace)

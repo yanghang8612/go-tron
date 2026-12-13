@@ -72,13 +72,13 @@ func EvaluateTransactionSignWeightWithRawBytes(backend Backend, tx *corepb.Trans
 	res := &apipb.TransactionSignWeight{
 		Result: &apipb.TransactionSignWeight_Result{},
 	}
-	if tx == nil || tx.RawData == nil {
+	if tx == nil {
 		res.Result.Code = apipb.TransactionSignWeight_Result_OTHER_ERROR
 		res.Result.Message = "Invalid transaction: missing raw_data"
 		return res
 	}
 
-	contractCount := len(tx.RawData.Contract)
+	contractCount := len(tx.GetRawData().GetContract())
 	if contractCount > 1 {
 		res.Result.Code = apipb.TransactionSignWeight_Result_OTHER_ERROR
 		res.Result.Message = fmt.Sprintf("Invalid transaction: contract size is %d, expected 1", contractCount)
@@ -142,7 +142,7 @@ func EvaluateTransactionSignWeightWithRawBytes(backend Backend, tx *corepb.Trans
 		return res
 	}
 
-	contract := tx.RawData.Contract[0]
+	contract := normTx.GetRawData().GetContract()[0]
 	perm := resolveAccountPermission(acc.Proto(), ownerAddr, contract.PermissionId, contract.Type)
 	if perm == nil {
 		res.Result.Code = apipb.TransactionSignWeight_Result_PERMISSION_ERROR
@@ -227,13 +227,13 @@ func EvaluateTransactionApprovedListWithRawBytes(backend Backend, tx *corepb.Tra
 	res := &apipb.TransactionApprovedList{
 		Result: &apipb.TransactionApprovedList_Result{},
 	}
-	if tx == nil || tx.RawData == nil {
+	if tx == nil {
 		res.Result.Code = apipb.TransactionApprovedList_Result_OTHER_ERROR
 		res.Result.Message = "Invalid transaction: missing raw_data"
 		return res
 	}
 
-	contractCount := len(tx.RawData.Contract)
+	contractCount := len(tx.GetRawData().GetContract())
 	if contractCount > 1 {
 		res.Result.Code = apipb.TransactionApprovedList_Result_OTHER_ERROR
 		res.Result.Message = fmt.Sprintf("Invalid transaction: contract size is %d, expected 1", contractCount)
