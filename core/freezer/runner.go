@@ -1924,7 +1924,7 @@ func (r *Runner) pruneHotTransactionIndexRangeReplay(ctx context.Context, start,
 		ctx = context.Background()
 	}
 	batch := r.chain.DB().NewBatchWithSize(txIndexDeleteBatchBytes)
-	defer batch.Reset()
+	defer batch.Close()
 	flush := func() error {
 		if batch.ValueSize() == 0 {
 			return nil

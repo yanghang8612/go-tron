@@ -109,7 +109,7 @@ func (m *HistoryStagingManager) BeginClaim(ctx context.Context, proof HistorySta
 		claim.WriteVersion = route.WriteVersion + 1
 	}
 	batch := m.hot.NewBatch()
-	defer batch.Reset()
+	defer batch.Close()
 	if err := writeHistoryStagingValue(batch, historyStagingBucketKey(historyStagingClaimPrefix, proof.Bucket), claim); err != nil {
 		m.routeMu.Unlock()
 		return zero, err
@@ -455,7 +455,7 @@ func (m *HistoryStagingManager) CopyClaim(ctx context.Context, claim HistoryStag
 		return zero, errors.New("rawdb: insufficient source-sized target and compaction reservation")
 	}
 	batch := m.stage.NewBatch()
-	defer batch.Reset()
+	defer batch.Close()
 	var pending uint64
 	flush := func() error {
 		if pending == 0 {

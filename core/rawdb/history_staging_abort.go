@@ -125,7 +125,7 @@ func (m *HistoryStagingManager) purgeCancelledClaim(ctx context.Context, claim H
 		return errors.New("rawdb: cancelled claim purge space floor")
 	}
 	batch := m.stage.NewBatch()
-	defer batch.Reset()
+	defer batch.Close()
 	for _, family := range [][]byte{stateTxRangePrefix, stateChangeSetPrefix} {
 		lower := historyStagingPayloadKey(claim.Epoch, append(bytes.Clone(family), stateTxRangeKey(first)[len(stateTxRangePrefix):]...))
 		var upper []byte
@@ -187,7 +187,7 @@ func (m *HistoryStagingManager) purgeCancelledClaim(ctx context.Context, claim H
 		return ErrHistoryStagingConflict
 	}
 	batchHot := m.hot.NewBatch()
-	defer batchHot.Reset()
+	defer batchHot.Close()
 	if err := batchHot.Delete(historyStagingBucketKey(historyStagingClaimPrefix, claim.Bucket)); err != nil {
 		m.routeMu.Unlock()
 		return err

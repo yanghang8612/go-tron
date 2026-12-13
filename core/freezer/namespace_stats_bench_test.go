@@ -22,7 +22,7 @@ func BenchmarkHotBlockNamespaceSize(b *testing.B) {
 	}
 	defer db.Close()
 	batch := db.NewBatch()
-	defer batch.Reset()
+	defer batch.Close()
 	payload := bytes.Repeat([]byte{0x5a}, 1024)
 	for number := uint64(0); number < blocks; number++ {
 		block := coretypes.NewBlockFromPB(&corepb.Block{BlockHeader: &corepb.BlockHeader{

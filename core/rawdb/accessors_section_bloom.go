@@ -262,7 +262,7 @@ func DeleteHotSectionBloomsBefore(db ethdb.KeyValueStore, beforeBlock uint64) (u
 	}
 	if batcher, ok := db.(ethdb.Batcher); ok {
 		batch := batcher.NewBatch()
-		defer batch.Reset()
+		defer batch.Close()
 		for _, k := range keys {
 			if err := batch.Delete(k); err != nil {
 				return 0, err

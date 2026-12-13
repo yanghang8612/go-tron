@@ -89,7 +89,7 @@ func (m *HistoryStagingManager) Initialize(ctx context.Context) error {
 	}
 	if !hasSource {
 		batch := m.hot.NewBatch()
-		defer batch.Reset()
+		defer batch.Close()
 		if err := writeHistoryStagingValue(batch, historyStagingIdentityKey, m.identity); err != nil {
 			return err
 		}

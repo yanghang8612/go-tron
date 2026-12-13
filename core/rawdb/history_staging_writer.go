@@ -50,7 +50,7 @@ func (m *HistoryStagingManager) EnsureCanonicalSourceRoute(ctx context.Context, 
 	}
 	route := HistoryStagingRoute{Version: HistoryStagingFormatVersion, Bucket: bucket, Epoch: epoch, WriteVersion: 1, Owner: HistoryStagingOwnerSource}
 	batch := m.hot.NewBatch()
-	defer batch.Reset()
+	defer batch.Close()
 	if err := writeHistoryStagingValue(batch, historyStagingBucketKey(historyStagingRoutePrefix, bucket), route); err != nil {
 		m.routeMu.Unlock()
 		return err
@@ -102,7 +102,7 @@ func (m *HistoryStagingManager) InitializeOfflineSourceRoutes(ctx context.Contex
 		}
 	}
 	batch := m.hot.NewBatch()
-	defer batch.Reset()
+	defer batch.Close()
 	var added bool
 	for bucket := fromBucket; bucket <= toBucket; bucket++ {
 		if route, present, err := m.ReadRoute(bucket); err != nil {

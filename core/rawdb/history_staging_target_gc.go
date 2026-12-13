@@ -110,7 +110,7 @@ func (m *HistoryStagingManager) ClearColdTarget(ctx context.Context, bucket uint
 		return ErrHistoryStagingConflict
 	}
 	batch := m.stage.NewBatch()
-	defer batch.Reset()
+	defer batch.Close()
 	var pending, work uint64
 	flush := func() error {
 		if pending == 0 {
@@ -278,7 +278,7 @@ func (m *HistoryStagingManager) ClearColdTarget(ctx context.Context, bucket uint
 	}
 	current.TargetCleared = true
 	finish := m.hot.NewBatch()
-	defer finish.Reset()
+	defer finish.Close()
 	if err := writeHistoryStagingValue(finish, historyStagingBucketKey(historyStagingRoutePrefix, bucket), current); err != nil {
 		m.routeMu.Unlock()
 		return err

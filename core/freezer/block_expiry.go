@@ -5,6 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"io"
+	"os"
 	"runtime"
 
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -16,7 +19,219 @@ import (
 // expiryDeleteBatchBytes bounds each Pebble delete batch during rolling block
 // expiry so background cleanup avoids multi-ten-MiB L0 write bursts while
 // syncing.
-const expiryDeleteBatchBytes = 2 << 20
+const (
+	expiryDeleteBatchBytes           = 2 << 20
+	defaultExpiryTxHashSpoolMemBytes = 4 << 20 // 4 MiB (~131k tx hashes) before spilling to temp file
+	expiryTxHashSpoolChunkBytes      = 256 << 10
+)
+
+var (
+	expiryTxHashSpoolMemBytes       = defaultExpiryTxHashSpoolMemBytes
+	expiryTxHashSpoolCRC            = crc32.MakeTable(crc32.Castagnoli)
+	expiryTxHashSpoolCreateTemp     = os.CreateTemp
+	errExpiryTxHashSpoolUnavailable = errors.New("freezer: expiry tx-hash spool unavailable")
+)
+
+// expiryTxHashSpool retains validated 32-byte transaction hashes collected
+// during pass 1 of expireDirectHotSegment so pass 2 can delete tx-*/ti-*
+// without re-reading every hot block body and re-hashing every transaction.
+// Memory is strictly capped at memLimit; larger segments spill to CRC32C-
+// checksummed sequential chunks in a temporary file removed on close.
+// Any spool I/O failure degrades gracefully to the hot-body fallback path.
+type expiryTxHashSpool struct {
+	dir      string
+	memLimit int
+	mem      []byte
+	file     *os.File
+	path     string
+	rows     uint64
+	spilled  bool
+	failed   bool
+}
+
+func newExpiryTxHashSpool(dir string, memLimit int) *expiryTxHashSpool {
+	if memLimit <= 0 {
+		memLimit = expiryTxHashSpoolMemBytes
+	}
+	memLimit = (memLimit / tcommon.HashLength) * tcommon.HashLength
+	if memLimit < tcommon.HashLength {
+		memLimit = tcommon.HashLength
+	}
+	return &expiryTxHashSpool{
+		dir:      dir,
+		memLimit: memLimit,
+	}
+}
+
+func (s *expiryTxHashSpool) appendHashes(hashes []tcommon.Hash) {
+	if s == nil || s.failed || len(hashes) == 0 {
+		return
+	}
+	for _, h := range hashes {
+		if !s.spilled {
+			if len(s.mem)+tcommon.HashLength > s.memLimit {
+				file, err := expiryTxHashSpoolCreateTemp(s.dir, ".gtron-expiry-txspool-*.tmp")
+				if err != nil {
+					s.fail()
+					return
+				}
+				s.file = file
+				s.path = file.Name()
+				s.spilled = true
+				if err := s.flushChunks(); err != nil {
+					s.fail()
+					return
+				}
+				chunkCap := min(s.memLimit, expiryTxHashSpoolChunkBytes)
+				chunkCap = max((chunkCap/tcommon.HashLength)*tcommon.HashLength, tcommon.HashLength)
+				s.mem = make([]byte, 0, chunkCap)
+			} else if len(s.mem)+tcommon.HashLength > cap(s.mem) {
+				nextCap := cap(s.mem) * 2
+				if nextCap < 4096 {
+					nextCap = 4096
+				}
+				if nextCap > s.memLimit {
+					nextCap = s.memLimit
+				}
+				nextCap = (nextCap / tcommon.HashLength) * tcommon.HashLength
+				if nextCap < len(s.mem)+tcommon.HashLength {
+					nextCap = s.memLimit
+				}
+				buf := make([]byte, len(s.mem), nextCap)
+				copy(buf, s.mem)
+				s.mem = buf
+			}
+		} else if len(s.mem)+tcommon.HashLength > cap(s.mem) {
+			if err := s.flushChunks(); err != nil {
+				s.fail()
+				return
+			}
+		}
+		s.mem = append(s.mem, h[:]...)
+		s.rows++
+	}
+}
+
+func (s *expiryTxHashSpool) flushChunks() error {
+	for offset := 0; offset < len(s.mem); {
+		end := min(len(s.mem), offset+expiryTxHashSpoolChunkBytes)
+		chunk := s.mem[offset:end]
+		var header [8]byte
+		binary.BigEndian.PutUint32(header[:4], uint32(len(chunk)))
+		binary.BigEndian.PutUint32(header[4:], crc32.Checksum(chunk, expiryTxHashSpoolCRC))
+		if _, err := s.file.Write(header[:]); err != nil {
+			return err
+		}
+		if _, err := s.file.Write(chunk); err != nil {
+			return err
+		}
+		offset = end
+	}
+	s.mem = s.mem[:0]
+	return nil
+}
+
+func (s *expiryTxHashSpool) finishWrite() error {
+	if s == nil || s.failed {
+		return errExpiryTxHashSpoolUnavailable
+	}
+	if s.spilled {
+		if len(s.mem) > 0 {
+			if err := s.flushChunks(); err != nil {
+				s.fail()
+				return err
+			}
+		}
+		if _, err := s.file.Seek(0, io.SeekStart); err != nil {
+			s.fail()
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *expiryTxHashSpool) forEach(fn func(hash []byte) error) (spoolErr error, callbackErr error) {
+	if s == nil || s.failed {
+		return errExpiryTxHashSpoolUnavailable, nil
+	}
+	var seen uint64
+	visit := func(data []byte) (error, error) {
+		if uint64(len(data)/tcommon.HashLength) > s.rows-seen {
+			return errors.New("freezer: expiry tx-hash spool excessive rows"), nil
+		}
+		for len(data) > 0 {
+			if err := fn(data[:tcommon.HashLength]); err != nil {
+				return nil, err
+			}
+			data = data[tcommon.HashLength:]
+			seen++
+		}
+		return nil, nil
+	}
+	if !s.spilled {
+		if sErr, cErr := visit(s.mem); sErr != nil || cErr != nil {
+			return sErr, cErr
+		}
+	} else {
+		if _, err := s.file.Seek(0, io.SeekStart); err != nil {
+			return err, nil
+		}
+		readBuf := s.mem[:0]
+		if cap(readBuf) < expiryTxHashSpoolChunkBytes {
+			readBuf = make([]byte, 0, expiryTxHashSpoolChunkBytes)
+		}
+		for {
+			var header [8]byte
+			if _, err := io.ReadFull(s.file, header[:]); err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				return err, nil
+			}
+			size := int(binary.BigEndian.Uint32(header[:4]))
+			if size == 0 || size%tcommon.HashLength != 0 || size > cap(readBuf) {
+				return errors.New("freezer: expiry tx-hash spool invalid chunk size"), nil
+			}
+			chunk := readBuf[:size]
+			if _, err := io.ReadFull(s.file, chunk); err != nil {
+				return err, nil
+			}
+			if crc32.Checksum(chunk, expiryTxHashSpoolCRC) != binary.BigEndian.Uint32(header[4:]) {
+				return errors.New("freezer: expiry tx-hash spool checksum mismatch"), nil
+			}
+			if sErr, cErr := visit(chunk); sErr != nil || cErr != nil {
+				return sErr, cErr
+			}
+		}
+	}
+	if seen != s.rows {
+		return fmt.Errorf("freezer: expiry tx-hash spool read %d rows, want %d", seen, s.rows), nil
+	}
+	return nil, nil
+}
+
+func (s *expiryTxHashSpool) fail() {
+	if s == nil {
+		return
+	}
+	s.failed = true
+	s.close()
+}
+
+func (s *expiryTxHashSpool) close() {
+	if s == nil {
+		return
+	}
+	if s.file != nil {
+		_ = s.file.Close()
+		s.file = nil
+	}
+	if s.path != "" {
+		_ = os.Remove(s.path)
+		s.path = ""
+	}
+	s.mem = nil
+}
 
 // BlockExpiryStore is the optional ancient-store surface used by Erigon-aligned
 // full and minimal modes to permanently discard historical blocks, receipts,
@@ -122,7 +337,7 @@ func (r *Runner) pinGenesisHot() error {
 		return fmt.Errorf("freezer: ancient genesis block has number %d", genesisBlock.Number())
 	}
 	batch := db.NewBatch()
-	defer batch.Reset()
+	defer batch.Close()
 	if err := rawdb.WriteBlockEncoded(batch, genesisBlock, rawBody); err != nil {
 		return fmt.Errorf("freezer: pin genesis block body: %w", err)
 	}
@@ -464,22 +679,111 @@ func (r *Runner) deleteExpiredDerivedHotArtifactsFromHotBodies(lo, hi uint64, bl
 		return txsDeleted, err
 	}
 
-	// 2. Delete bsr-* and bh-* rows without touching b-* / tib-* yet.
+	// 2. Delete bsr-*, bh-*, block-keyed derived rows, and section blooms.
+	if err := deleteExpiredDerivedHotNonTxArtifacts(db, lo, hi, blockHashes); err != nil {
+		return txsDeleted, err
+	}
+	return txsDeleted, nil
+}
+
+func deleteExpiredDerivedHotNonTxArtifacts(db ethdb.KeyValueStore, lo, hi uint64, blockHashes []tcommon.Hash) error {
 	if len(blockHashes) > 0 && uint64(len(blockHashes)-1) == hi-lo {
 		if err := rawdb.DeleteFrozenBlockStateRoots(db, blockHashes); err != nil {
-			return txsDeleted, err
+			return err
 		}
 	}
 	if err := deleteExpiringBlockHashes(db, lo, hi, blockHashes); err != nil {
-		return txsDeleted, err
+		return err
 	}
-
-	// 3. Delete block-keyed derived rows (at-*, btrace-*, psd-*, tbi-*, mti-*)
-	// and hot section blooms (sb-*).
 	if err := deleteBlockScopedDerivedHotRows(db, lo, hi); err != nil {
-		return txsDeleted, err
+		return err
 	}
 	if _, err := rawdb.DeleteHotSectionBloomsBefore(db, hi+1); err != nil {
+		return err
+	}
+	return nil
+}
+
+// deleteExpiredDerivedHotArtifactsFromSpool streams tx-*/ti-* deletions from
+// the validated pass-1 tx-hash spool (avoiding a second pass over hot block
+// bodies and SHA-256 tx hashing), then deletes bsr-*, bh-*, block-scoped
+// derived rows, and section blooms. If the spool itself encounters an I/O or
+// corruption error, it transparently falls back to scanning hot block bodies.
+func (r *Runner) deleteExpiredDerivedHotArtifactsFromSpool(lo, hi uint64, blockHashes []tcommon.Hash, spool *expiryTxHashSpool) (int, error) {
+	if r == nil || r.chain == nil || r.chain.DB() == nil {
+		return 0, nil
+	}
+	db := r.chain.DB()
+	origLo, origBlockHashes := lo, blockHashes
+	if lo == 0 {
+		lo = 1
+		if len(blockHashes) > 0 {
+			blockHashes = blockHashes[1:]
+		}
+	}
+	if lo > hi {
+		return 0, nil
+	}
+	hasLegacyTxInfo, err := rawdb.HasAnyTransactionInfo(db)
+	if err != nil {
+		return 0, err
+	}
+	syncActive := r.cfg.SyncActive != nil && r.cfg.SyncActive()
+
+	txBatch := newHotExpiryBatch(db, expiryDeleteBatchBytes)
+	defer txBatch.Close()
+	flushTx := func() error {
+		if txBatch.ValueSize() == 0 {
+			return nil
+		}
+		if err := txBatch.Write(); err != nil {
+			return err
+		}
+		txBatch.Reset()
+		if syncActive {
+			runtime.Gosched()
+		}
+		return nil
+	}
+	var (
+		txKeyBuf   [3 + tcommon.HashLength]byte
+		tiKeyBuf   [3 + tcommon.HashLength]byte
+		txsDeleted int
+	)
+	if err := r.checkStopping(); err != nil {
+		return 0, err
+	}
+	spoolErr, cbErr := spool.forEach(func(hash []byte) error {
+		if txsDeleted&1023 == 0 {
+			if err := r.checkStopping(); err != nil {
+				return err
+			}
+		}
+		if err := rawdb.DeleteTransactionIndexInto(txBatch, txKeyBuf[:], hash); err != nil {
+			return err
+		}
+		if hasLegacyTxInfo {
+			if err := rawdb.DeleteTransactionInfoInto(txBatch, tiKeyBuf[:], hash); err != nil {
+				return err
+			}
+		}
+		txsDeleted++
+		if txBatch.ValueSize() >= expiryDeleteBatchBytes {
+			return flushTx()
+		}
+		return nil
+	})
+	if cbErr != nil {
+		return txsDeleted, cbErr
+	}
+	if spoolErr != nil {
+		spool.close()
+		return r.deleteExpiredDerivedHotArtifactsFromHotBodies(origLo, hi, origBlockHashes)
+	}
+	if err := flushTx(); err != nil {
+		return txsDeleted, err
+	}
+	if err := deleteExpiredDerivedHotNonTxArtifacts(db, lo, hi, blockHashes); err != nil {
 		return txsDeleted, err
 	}
 	return txsDeleted, nil
@@ -520,6 +824,15 @@ func (r *Runner) expireDirectHotSegment(freezeFromN, capExclusive uint64) (uint6
 		}
 	}
 
+	var spoolDir string
+	if dirProvider, ok := r.freezer.(interface{ AncientDatadir() (string, error) }); ok {
+		if d, err := dirProvider.AncientDatadir(); err == nil && d != "" {
+			spoolDir = d
+		}
+	}
+	spool := newExpiryTxHashSpool(spoolDir, expiryTxHashSpoolMemBytes)
+	defer spool.close()
+
 	blockHashes := make([]tcommon.Hash, 0, capExclusive-freezeFromN)
 	var validateTxScratch []tcommon.Hash
 	for num := freezeFromN; num < capExclusive; num++ {
@@ -542,6 +855,9 @@ func (r *Runner) expireDirectHotSegment(freezeFromN, capExclusive uint64) (uint6
 		}
 		validateTxScratch = txHashes
 		blockHashes = append(blockHashes, hash)
+		if num > 0 && len(txHashes) > 0 {
+			spool.appendHashes(txHashes)
+		}
 	}
 
 	frozenHi := capExclusive - 1
@@ -552,7 +868,13 @@ func (r *Runner) expireDirectHotSegment(freezeFromN, capExclusive uint64) (uint6
 	}
 	// Remove derived hot rows while b-*/tib-* are still intact so any crash
 	// before AdvanceExpiredV2Range can retry cleanly without orphaning keys.
-	txsDeleted, err := r.deleteExpiredDerivedHotArtifactsFromHotBodies(freezeFromN, frozenHi, blockHashes)
+	var txsDeleted int
+	if spoolErr := spool.finishWrite(); spoolErr == nil {
+		txsDeleted, err = r.deleteExpiredDerivedHotArtifactsFromSpool(freezeFromN, frozenHi, blockHashes, spool)
+	} else {
+		txsDeleted, err = r.deleteExpiredDerivedHotArtifactsFromHotBodies(freezeFromN, frozenHi, blockHashes)
+	}
+	spool.close()
 	if err != nil {
 		return 0, fmt.Errorf("freezer: delete expired hot block artifacts [%d,%d]: %w", freezeFromN, frozenHi, err)
 	}

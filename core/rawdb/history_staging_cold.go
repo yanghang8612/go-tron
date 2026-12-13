@@ -94,7 +94,7 @@ func (m *HistoryStagingManager) CertifyColdRange(ctx context.Context, binding Hi
 		return ErrHistoryStagingConflict
 	}
 	batch := m.hot.NewBatch()
-	defer batch.Reset()
+	defer batch.Close()
 	if err := writeHistoryStagingValue(batch, historyStagingColdBindingKey(binding.Epoch, binding.Bucket), binding); err != nil {
 		m.routeMu.Unlock()
 		return err
@@ -243,7 +243,7 @@ func (m *HistoryStagingManager) RebindCold(ctx context.Context, oldContentID [32
 				return ErrHistoryStagingResetting
 			}
 			batch := m.hot.NewBatch()
-			defer batch.Reset()
+			defer batch.Close()
 			for _, item := range prepared {
 				old, present, err := m.ReadColdBindingAt(item.old.Epoch, item.old.Bucket)
 				if err != nil || !present || !reflect.DeepEqual(old, item.old) {
