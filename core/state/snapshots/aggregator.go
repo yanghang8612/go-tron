@@ -65,8 +65,9 @@ func (a *Aggregator) Build(db AggregatorDB, opts AggregatorBuildOptions) (*Aggre
 	defer pending.Release()
 	refs, err := a.buildSegmentsWithScope(db, opts, pending)
 	if err != nil {
+		created := pending.CreatedRefs()
 		pending.Release()
-		for _, ref := range refs {
+		for _, ref := range created {
 			removeUnreferencedBuiltRoutingFile(a.dir, nil, ref)
 		}
 		return nil, err
@@ -77,9 +78,10 @@ func (a *Aggregator) Build(db AggregatorDB, opts AggregatorBuildOptions) (*Aggre
 	}
 	manifest, err := a.integrateWithOptionsPhysicalCheck(opts.FromTxNum, opts.ToTxNum, refs, &pagedCertified)
 	if err != nil {
+		created := pending.CreatedRefs()
 		pending.Release()
 		if !isManifestPostRenameSyncError(err) {
-			for _, ref := range refs {
+			for _, ref := range created {
 				removeUnreferencedBuiltRoutingFile(a.dir, nil, ref)
 			}
 		}
@@ -260,14 +262,20 @@ func (a *Aggregator) BuildLatestContext(ctx context.Context, db AggregatorDB, op
 	}
 	pending := newPendingOutputScope(a.dir)
 	defer pending.Release()
+	buildCtx := withExistingPendingOutputScope(ctx, pending)
 	endBuild := beginPendingSnapshotBuild(a.dir)
 	defer endBuild()
-	refs, err := a.buildLatestSegmentsContext(ctx, db, opts)
+	refs, err := a.buildLatestSegmentsContext(buildCtx, db, opts)
 	if err == nil {
 		pending.PinRefs(refs...)
 	}
 	endBuild()
 	if err != nil {
+		created := pending.CreatedRefs()
+		pending.Release()
+		for _, ref := range created {
+			removeUnreferencedBuiltRoutingFile(a.dir, nil, ref)
+		}
 		return nil, err
 	}
 	if len(refs) == 0 {
@@ -275,14 +283,31 @@ func (a *Aggregator) BuildLatestContext(ctx context.Context, db AggregatorDB, op
 	}
 	sortSegments(refs)
 	if err := ctx.Err(); err != nil {
+		created := pending.CreatedRefs()
+		pending.Release()
+		for _, ref := range created {
+			removeUnreferencedBuiltRoutingFile(a.dir, nil, ref)
+		}
 		return nil, err
 	}
 	pagedCertified, err := rawdb.ReadPagedDelegationLayout(db)
 	if err != nil {
+		created := pending.CreatedRefs()
+		pending.Release()
+		for _, ref := range created {
+			removeUnreferencedBuiltRoutingFile(a.dir, nil, ref)
+		}
 		return nil, err
 	}
 	manifest, err := a.integrateWithOptionsPhysicalCheck(opts.FromTxNum, opts.ToTxNum, refs, &pagedCertified)
 	if err != nil {
+		created := pending.CreatedRefs()
+		pending.Release()
+		if !isManifestPostRenameSyncError(err) {
+			for _, ref := range created {
+				removeUnreferencedBuiltRoutingFile(a.dir, nil, ref)
+			}
+		}
 		return nil, err
 	}
 	if writer, ok := db.(ethdb.KeyValueWriter); ok {
@@ -350,19 +375,27 @@ func (a *Aggregator) BuildBalanceTracesFromReaderWithOptions(reader rawdb.Balanc
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
 	pending := newPendingOutputScope(a.dir)
-	defer pending.Release()
+	published := false
+	postRenameUncertain := false
+	defer func() {
+		if published || postRenameUncertain {
+			pending.Release()
+			return
+		}
+		created := pending.CreatedRefs()
+		pending.Release()
+		for _, out := range created {
+			removeUnreferencedBuiltRoutingFile(a.dir, nil, out)
+		}
+	}()
 	endBuild := beginPendingSnapshotBuild(a.dir)
 	defer endBuild()
-	ref, err := BuildBalanceTraceSegmentFromReaderWithOptions(reader, a.dir, BalanceTraceSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts)
+	ref, err := buildBalanceTraceSegmentFromReaderWithScope(reader, a.dir, BalanceTraceSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts, pending)
 	if err == nil {
 		pending.PinRefs(ref)
 	}
 	endBuild()
 	if err != nil {
-		if ref.Path != "" {
-			pending.Release()
-			removeUnreferencedBuiltRoutingFile(a.dir, nil, ref)
-		}
 		return nil, err
 	}
 	if hook := testBeforeReaderSidecarIntegrateHook; hook != nil {
@@ -377,8 +410,12 @@ func (a *Aggregator) BuildBalanceTracesFromReaderWithOptions(reader rawdb.Balanc
 	}
 	manifest, err := a.integrateWithPhysicalCheck(visibleStart, visibleEnd, []SegmentRef{ref})
 	if err != nil {
+		if isManifestPostRenameSyncError(err) {
+			postRenameUncertain = true
+		}
 		return nil, err
 	}
+	published = true
 	return &AggregatorBuildResult{Manifest: manifest, Segments: []SegmentRef{ref}}, nil
 }
 
@@ -399,10 +436,22 @@ func (a *Aggregator) BuildSectionBloomsFromReaderWithOptions(reader rawdb.Sectio
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
 	pending := newPendingOutputScope(a.dir)
-	defer pending.Release()
+	published := false
+	postRenameUncertain := false
+	defer func() {
+		if published || postRenameUncertain {
+			pending.Release()
+			return
+		}
+		created := pending.CreatedRefs()
+		pending.Release()
+		for _, out := range created {
+			removeUnreferencedBuiltRoutingFile(a.dir, nil, out)
+		}
+	}()
 	endBuild := beginPendingSnapshotBuild(a.dir)
 	defer endBuild()
-	ref, err := BuildSectionBloomSegmentFromReaderWithOptions(reader, a.dir, SectionBloomSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts)
+	ref, err := buildSectionBloomSegmentFromReaderWithScope(reader, a.dir, SectionBloomSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts, pending)
 	if err == nil {
 		pending.PinRefs(ref)
 	}
@@ -422,8 +471,12 @@ func (a *Aggregator) BuildSectionBloomsFromReaderWithOptions(reader rawdb.Sectio
 	}
 	manifest, err := a.integrateWithPhysicalCheck(visibleStart, visibleEnd, []SegmentRef{ref})
 	if err != nil {
+		if isManifestPostRenameSyncError(err) {
+			postRenameUncertain = true
+		}
 		return nil, err
 	}
+	published = true
 	return &AggregatorBuildResult{Manifest: manifest, Segments: []SegmentRef{ref}}, nil
 }
 
@@ -453,7 +506,19 @@ func (a *Aggregator) BuildEventLogsWithBuildOptions(chain *rawdb.ChainDB, fromBl
 		return nil, err
 	}
 	pending := newPendingOutputScope(a.dir)
-	defer pending.Release()
+	published := false
+	postRenameUncertain := false
+	defer func() {
+		if published || postRenameUncertain {
+			pending.Release()
+			return
+		}
+		created := pending.CreatedRefs()
+		pending.Release()
+		for _, out := range created {
+			removeUnreferencedBuiltRoutingFile(a.dir, initialOld, out)
+		}
+	}()
 	refs, err := buildEventLogPairFromChainWithScope(chain, a.dir, fromBlock, toBlock, opts, pending)
 	if err != nil {
 		return nil, err
@@ -465,8 +530,12 @@ func (a *Aggregator) BuildEventLogsWithBuildOptions(chain *rawdb.ChainDB, fromBl
 		return verifyAndSyncPhysicalSegmentRefs(a.dir, refs)
 	})
 	if err != nil {
+		if isManifestPostRenameSyncError(err) {
+			postRenameUncertain = true
+		}
 		return nil, err
 	}
+	published = true
 	if err := writeEventLogBuildStage(chain, manifest); err != nil {
 		return nil, err
 	}
@@ -496,8 +565,20 @@ func (a *Aggregator) BuildEventLogsFromReaderWithBuildOptions(reader rawdb.Event
 	if err != nil {
 		return nil, err
 	}
-	defer release()
 	pending := newPendingOutputScope(a.dir)
+	published := false
+	postRenameUncertain := false
+	// Defer cleanup BEFORE defer release() so pending pins AND the pinned
+	// rewrite reader lease are both released prior to coordinated unlink.
+	defer func() {
+		if published || postRenameUncertain {
+			return
+		}
+		for _, out := range pending.CreatedRefs() {
+			removeUnreferencedBuiltRoutingFile(a.dir, initialOld, out)
+		}
+	}()
+	defer release()
 	defer pending.Release()
 	refs, err := buildEventLogPairFromReaderWithScope(reader, a.dir, fromBlock, toBlock, opts, pending)
 	if err != nil {
@@ -514,8 +595,12 @@ func (a *Aggregator) BuildEventLogsFromReaderWithBuildOptions(reader rawdb.Event
 		return verifyAndSyncPhysicalSegmentRefs(a.dir, refs)
 	})
 	if err != nil {
+		if isManifestPostRenameSyncError(err) {
+			postRenameUncertain = true
+		}
 		return nil, err
 	}
+	published = true
 	return &AggregatorBuildResult{Manifest: manifest, Segments: refs}, nil
 }
 
@@ -589,35 +674,35 @@ func buildEventLogPairFromChainWithScope(chain *rawdb.ChainDB, dir string, fromB
 		return nil, err
 	}
 	if version == EventLogSegmentV6Version {
-		ref, indexRef, err := buildEventLogV6PairChainReplay(chain, dir, fromBlock, toBlock)
+		ref, indexRef, err := buildEventLogCompactPairChainReplayWithScope(chain, dir, fromBlock, toBlock, EventLogSegmentV6Version, pending)
 		if err != nil {
 			return nil, err
 		}
 		return pinAndReturn([]SegmentRef{ref, indexRef})
 	}
 	if version == EventLogSegmentV5Version {
-		ref, indexRef, err := buildEventLogV5PairChainReplay(chain, dir, fromBlock, toBlock)
+		ref, indexRef, err := buildEventLogCompactPairChainReplayWithScope(chain, dir, fromBlock, toBlock, EventLogSegmentV5Version, pending)
 		if err != nil {
 			return nil, err
 		}
 		return pinAndReturn([]SegmentRef{ref, indexRef})
 	}
 	if version == EventLogSegmentV4Version {
-		ref, err := BuildEventLogV4SegmentFromChain(chain, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock)
+		ref, err := buildEventLogV4SegmentFromChainWithScope(chain, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, pending)
 		if err != nil {
 			return nil, err
 		}
-		indexRef, err := writeFreshEventLogV4Index(dir, ref, EventLogIndexSegmentPath(fromBlock, toBlock))
+		indexRef, err := writeFreshEventLogV4IndexWithScope(dir, ref, EventLogIndexSegmentPath(fromBlock, toBlock), pending)
 		if err != nil {
 			return nil, err
 		}
 		return pinAndReturn([]SegmentRef{ref, indexRef})
 	}
-	build, err := buildEventLogSegmentFromChainWithOptions(chain, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts.ETL)
+	build, err := buildEventLogSegmentFromChainWithScope(chain, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts.ETL, pending)
 	if err != nil {
 		return nil, err
 	}
-	indexRef, err := writeFreshEventLogIndexSegment(dir, build, EventLogIndexSegmentPath(fromBlock, toBlock))
+	indexRef, err := writeFreshEventLogIndexSegmentWithScope(dir, build, EventLogIndexSegmentPath(fromBlock, toBlock), pending)
 	if err != nil {
 		return nil, err
 	}
@@ -664,35 +749,35 @@ func buildEventLogPairFromReaderWithScope(reader rawdb.EventLogReader, dir strin
 		return built, nil
 	}
 	if version == EventLogSegmentV6Version {
-		ref, indexRef, err := buildEventLogV6PairFromReaderWorkers(reader, dir, fromBlock, toBlock, eventLogPayloadWorkers())
+		ref, indexRef, err := buildEventLogCompactPairFromReaderWorkersWithScope(reader, dir, fromBlock, toBlock, EventLogSegmentV6Version, eventLogPayloadWorkers(), pending)
 		if err != nil {
 			return nil, err
 		}
 		return pinAndReturn([]SegmentRef{ref, indexRef})
 	}
 	if version == EventLogSegmentV5Version {
-		ref, indexRef, err := buildEventLogV5PairFromReaderWorkers(reader, dir, fromBlock, toBlock, eventLogPayloadWorkers())
+		ref, indexRef, err := buildEventLogCompactPairFromReaderWorkersWithScope(reader, dir, fromBlock, toBlock, EventLogSegmentV5Version, eventLogPayloadWorkers(), pending)
 		if err != nil {
 			return nil, err
 		}
 		return pinAndReturn([]SegmentRef{ref, indexRef})
 	}
 	if version == EventLogSegmentV4Version {
-		ref, err := BuildEventLogV4SegmentFromReader(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock)
+		ref, err := buildEventLogVersionFromReaderWithScope(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, EventLogSegmentV4Version, pending)
 		if err != nil {
 			return nil, err
 		}
-		indexRef, err := writeFreshEventLogV4Index(dir, ref, EventLogIndexSegmentPath(fromBlock, toBlock))
+		indexRef, err := writeFreshEventLogV4IndexWithScope(dir, ref, EventLogIndexSegmentPath(fromBlock, toBlock), pending)
 		if err != nil {
 			return nil, err
 		}
 		return pinAndReturn([]SegmentRef{ref, indexRef})
 	}
-	build, err := buildEventLogSegmentFromReaderWithOptions(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts.ETL)
+	build, err := buildEventLogSegmentFromReaderWithScope(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts.ETL, pending)
 	if err != nil {
 		return nil, err
 	}
-	indexRef, err := writeFreshEventLogIndexSegment(dir, build, EventLogIndexSegmentPath(fromBlock, toBlock))
+	indexRef, err := writeFreshEventLogIndexSegmentWithScope(dir, build, EventLogIndexSegmentPath(fromBlock, toBlock), pending)
 	if err != nil {
 		return nil, err
 	}
@@ -731,23 +816,31 @@ func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uin
 	}
 
 	pending := newPendingOutputScope(a.dir)
-	defer pending.Release()
+	published := false
+	postRenameUncertain := false
+	defer func() {
+		if published || postRenameUncertain {
+			pending.Release()
+			return
+		}
+		created := pending.CreatedRefs()
+		pending.Release()
+		for _, out := range created {
+			removeUnreferencedBuiltRoutingFile(a.dir, initialOld, out)
+		}
+	}()
 	refs := make([]SegmentRef, 0, 3)
 	if opts.BalanceTraces {
 		ref, err := func() (SegmentRef, error) {
 			endBuild := beginPendingSnapshotBuild(a.dir)
 			defer endBuild()
-			built, buildErr := BuildBalanceTraceSegmentFromDBWithOptions(db, a.dir, BalanceTraceSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts.ETL)
+			built, buildErr := buildBalanceTraceSegmentFromDBWithScope(db, a.dir, BalanceTraceSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts.ETL, pending)
 			if buildErr == nil {
 				pending.PinRefs(built)
 			}
 			return built, buildErr
 		}()
 		if err != nil {
-			if ref.Path != "" {
-				pending.Release()
-				removeUnreferencedBuiltRoutingFile(a.dir, nil, ref)
-			}
 			return nil, err
 		}
 		refs = append(refs, ref)
@@ -756,7 +849,7 @@ func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uin
 		ref, err := func() (SegmentRef, error) {
 			endBuild := beginPendingSnapshotBuild(a.dir)
 			defer endBuild()
-			built, buildErr := BuildSectionBloomSegmentFromDBWithOptions(db, a.dir, SectionBloomSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts.ETL)
+			built, buildErr := buildSectionBloomSegmentFromDBWithScope(db, a.dir, SectionBloomSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts.ETL, pending)
 			if buildErr == nil {
 				pending.PinRefs(built)
 			}
@@ -785,8 +878,12 @@ func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uin
 		return verifyAndSyncPhysicalSegmentRefs(a.dir, refs)
 	})
 	if err != nil {
+		if isManifestPostRenameSyncError(err) {
+			postRenameUncertain = true
+		}
 		return nil, err
 	}
+	published = true
 	if opts.EventLogs {
 		if err := writeEventLogBuildStage(db, manifest); err != nil {
 			return nil, err
@@ -1324,11 +1421,42 @@ func UpdateStateChangeIndexPruneProgress(dir string, blockNum uint64) error {
 	return updateManifestPruneProgress(dir, 0, 0, blockNum)
 }
 
+// manifestProgressStageWriteMu serializes shared manifest progress stage writes
+// across concurrent Runners and Aggregators so monotonic conditional updates
+// cannot interleave and regress shared progress rows.
+var manifestProgressStageWriteMu sync.Mutex
+
 func WriteManifestProgressStages(db ethdb.KeyValueWriter, progress *Progress) error {
 	if db == nil {
 		return nil
 	}
+	manifestProgressStageWriteMu.Lock()
+	defer manifestProgressStageWriteMu.Unlock()
+	if reader, ok := db.(ethdb.KeyValueReader); ok {
+		return writeManifestProgressStagesMonotonic(rawDBStageProgressStore{reader: reader, writer: db}, progress)
+	}
 	return writeManifestProgressStages(newRawDBStageProgressStore(db), progress)
+}
+
+func writeSnapshotBuildStageMonotonic(writer ethdb.KeyValueWriter, stage rawdb.StageID, blockNum uint64, blockHash common.Hash) error {
+	if writer == nil {
+		return nil
+	}
+	manifestProgressStageWriteMu.Lock()
+	defer manifestProgressStageWriteMu.Unlock()
+	if reader, ok := writer.(ethdb.KeyValueReader); ok {
+		existing, exists, err := rawdb.ReadStageProgressRow(reader, stage)
+		if err != nil {
+			return err
+		}
+		if exists && existing.BlockNum > blockNum {
+			return nil
+		}
+		if exists && existing.BlockNum == blockNum && existing.BlockHash == blockHash {
+			return nil
+		}
+	}
+	return writeSnapshotBuildStage(writer, stage, blockNum, blockHash)
 }
 
 func WriteSnapshotInstallProgress(db ethdb.KeyValueWriter, manifest *Manifest) (*Progress, error) {
@@ -1340,6 +1468,8 @@ func WriteSnapshotInstallProgress(db ethdb.KeyValueWriter, manifest *Manifest) (
 	if err != nil {
 		return nil, err
 	}
+	manifestProgressStageWriteMu.Lock()
+	defer manifestProgressStageWriteMu.Unlock()
 	if err := rawdb.WriteStageProgressRows(db, rows); err != nil {
 		return nil, err
 	}
@@ -1426,6 +1556,25 @@ func writeManifestProgressStages(store stageProgressStore, progress *Progress) e
 		return nil
 	}
 	for _, row := range manifestProgressStageRows(progress) {
+		if err := store.Write(row.Stage, row.BlockNum); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeManifestProgressStagesMonotonic(store stageProgressStore, progress *Progress) error {
+	if store == nil {
+		return nil
+	}
+	for _, row := range manifestProgressStageRows(progress) {
+		existing, exists, err := store.Read(row.Stage)
+		if err != nil {
+			return err
+		}
+		if exists && existing.BlockNum >= row.BlockNum {
+			continue
+		}
 		if err := store.Write(row.Stage, row.BlockNum); err != nil {
 			return err
 		}

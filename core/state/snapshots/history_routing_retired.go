@@ -238,6 +238,9 @@ func protectPublishedRoutingObjects(ctx context.Context, dir string, candidates 
 	if err != nil {
 		return false, err
 	}
+	if err := syncPublishedSnapshotManifestsDir(dir); err != nil {
+		return false, err
+	}
 	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
 		return false, nil
 	}
@@ -367,9 +370,12 @@ func removeUnreferencedBuiltRoutingFile(dir string, manifest *Manifest, ref Segm
 	defer releaseRetirement()
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
-	// Confirm root manifest directory durability before trusting a visible
-	// replacement manifest's absence of ref.Path.
+	// Confirm root manifest and published-manifest directory durability before
+	// trusting a visible replacement manifest or expiration's absence of ref.Path.
 	if err := syncSnapshotDir(dir); err != nil {
+		return
+	}
+	if err := syncPublishedSnapshotManifestsDir(dir); err != nil {
 		return
 	}
 	if current, err := loadProductionManifestReadOnly(dir); err == nil {

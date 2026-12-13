@@ -390,8 +390,32 @@ func writeLatestBinarySegmentWithCompanionsContext(ctx context.Context, dir stri
 	segRef.Size = size
 	segRef.Rows = count
 	segRef.Checksum = checksum
-	if installed, err := installImmutableSnapshotFile(dir, segRef.Path, tmpName, size, checksum, pendingOutputScopeFromContext(ctx)); err != nil {
-		if installed {
+	// When invoked without an enclosing pendingOutputScope, own a local scope
+	// so partial companion failures (e.g. .seg created then .kvi/.bt fails)
+	// reclaim only newly created files while preserving pre-existing reused ones.
+	var localPending *pendingOutputScope
+	installCtx := ctx
+	if pendingOutputScopeFromContext(ctx) == nil {
+		localPending = newPendingOutputScope(dir)
+		installCtx = withExistingPendingOutputScope(ctx, localPending)
+	}
+	succeeded := false
+	defer func() {
+		if localPending == nil {
+			return
+		}
+		if succeeded {
+			localPending.Release()
+			return
+		}
+		created := localPending.CreatedRefs()
+		localPending.Release()
+		for _, createdRef := range created {
+			queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, createdRef)
+		}
+	}()
+	if outcome, err := installImmutableSnapshotFile(dir, segRef.Path, tmpName, size, checksum, pendingOutputScopeFromContext(installCtx)); err != nil {
+		if outcome.Created {
 			return segRef, SegmentRef{}, SegmentRef{}, err
 		}
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
@@ -399,15 +423,16 @@ func writeLatestBinarySegmentWithCompanionsContext(ctx context.Context, dir stri
 
 	var accessorRef SegmentRef
 	if writeAccessor {
-		accessorRef, err = writeLatestBinaryAccessorFromOffsetsFileContext(ctx, dir, segRef, checksumBytes, offsetsName, count)
+		accessorRef, err = writeLatestBinaryAccessorFromOffsetsFileContext(installCtx, dir, segRef, checksumBytes, offsetsName, count)
 		if err != nil {
 			return segRef, accessorRef, SegmentRef{}, err
 		}
 	}
-	btreeRef, err := writeLatestBinaryBTreeFromTempFilesContext(ctx, dir, segRef, checksumBytes, btreePayloadName, btreeOffsetsName, btreeCount)
+	btreeRef, err := writeLatestBinaryBTreeFromTempFilesContext(installCtx, dir, segRef, checksumBytes, btreePayloadName, btreeOffsetsName, btreeCount)
 	if err != nil {
 		return segRef, accessorRef, btreeRef, err
 	}
+	succeeded = true
 	return segRef, accessorRef, btreeRef, nil
 }
 
@@ -1132,8 +1157,8 @@ func writeLatestBinaryAccessorFromOffsetsFileContext(ctx context.Context, dir st
 	if err := contextError(ctx); err != nil {
 		return SegmentRef{}, err
 	}
-	if installed, err := installImmutableSnapshotFile(dir, accessorRef.Path, tmpName, size, checksum, pendingOutputScopeFromContext(ctx)); err != nil {
-		if installed {
+	if outcome, err := installImmutableSnapshotFile(dir, accessorRef.Path, tmpName, size, checksum, pendingOutputScopeFromContext(ctx)); err != nil {
+		if outcome.Created {
 			return accessorRef, err
 		}
 		return SegmentRef{}, err
@@ -1272,8 +1297,8 @@ func writeLatestBinaryBTreeFromTempFilesContext(ctx context.Context, dir string,
 	if err := contextError(ctx); err != nil {
 		return SegmentRef{}, err
 	}
-	if installed, err := installImmutableSnapshotFile(dir, btreeRef.Path, tmpName, size, checksum, pendingOutputScopeFromContext(ctx)); err != nil {
-		if installed {
+	if outcome, err := installImmutableSnapshotFile(dir, btreeRef.Path, tmpName, size, checksum, pendingOutputScopeFromContext(ctx)); err != nil {
+		if outcome.Created {
 			return btreeRef, err
 		}
 		return SegmentRef{}, err

@@ -143,7 +143,7 @@ func buildStateDomainChangeHistorySegmentsFromDBContext(ctx context.Context, db 
 	}
 	endBuild := beginPendingSnapshotBuild(dir)
 	defer endBuild()
-	segRef, err := WriteStateDomainChangeSegment(dir, ref, changes, txRanges)
+	segRef, err := writeStateDomainChangeSegmentContext(ctx, dir, ref, changes, txRanges)
 	if err == nil {
 		pinPendingOutputFromContext(ctx, dir, segRef.Path)
 	}
@@ -155,6 +155,10 @@ func buildStateDomainChangeHistorySegmentsFromDBContext(ctx context.Context, db 
 }
 
 func WriteStateDomainChangeSegment(dir string, ref SegmentRef, changes []*rawdb.StateDomainChange, txRanges ...[]*rawdb.StateTxRange) (SegmentRef, error) {
+	return writeStateDomainChangeSegmentContext(context.Background(), dir, ref, changes, txRanges...)
+}
+
+func writeStateDomainChangeSegmentContext(ctx context.Context, dir string, ref SegmentRef, changes []*rawdb.StateDomainChange, txRanges ...[]*rawdb.StateTxRange) (SegmentRef, error) {
 	if ref.Kind == "" {
 		ref.Kind = SegmentHistory
 	}
@@ -205,7 +209,10 @@ func WriteStateDomainChangeSegment(dir string, ref SegmentRef, changes []*rawdb.
 	if err := tmp.Close(); err != nil {
 		return SegmentRef{}, err
 	}
-	if err := os.Rename(tmpName, abs); err != nil {
+	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, pendingOutputScopeFromContext(ctx)); err != nil {
+		if outcome.Created {
+			return ref, err
+		}
 		return SegmentRef{}, err
 	}
 	return ref, nil

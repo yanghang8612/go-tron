@@ -34,10 +34,7 @@ func (s *historyStagingRetirementFaultStore) NewKeyValueSnapshot() (pointread.Ke
 
 func TestHistoryStagingPublicationGateHoldsOnlyCapture(t *testing.T) {
 	dir := t.TempDir()
-	key, err := filepath.Abs(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	key := historyStagingRetentionKey(dir)
 	binding := &historyStagingRetentionBinding{ready: true}
 	historyStagingRetention.Store(key, binding)
 	defer historyStagingRetention.Delete(key)

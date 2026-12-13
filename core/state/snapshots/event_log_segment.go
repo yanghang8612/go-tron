@@ -207,7 +207,11 @@ func BuildEventLogSegmentFromChainWithOptions(chain *rawdb.ChainDB, dir, relPath
 	})
 }
 
-func buildEventLogSegmentFromChainWithOptions(chain *rawdb.ChainDB, dir, relPath string, fromBlock, toBlock uint64, _ RestoreETLOptions) (eventLogSegmentBuild, error) {
+func buildEventLogSegmentFromChainWithOptions(chain *rawdb.ChainDB, dir, relPath string, fromBlock, toBlock uint64, opts RestoreETLOptions) (eventLogSegmentBuild, error) {
+	return buildEventLogSegmentFromChainWithScope(chain, dir, relPath, fromBlock, toBlock, opts, nil)
+}
+
+func buildEventLogSegmentFromChainWithScope(chain *rawdb.ChainDB, dir, relPath string, fromBlock, toBlock uint64, _ RestoreETLOptions, ownerScope *pendingOutputScope) (eventLogSegmentBuild, error) {
 	if chain == nil {
 		return eventLogSegmentBuild{}, errors.New("snapshots: nil chain database")
 	}
@@ -234,7 +238,7 @@ func buildEventLogSegmentFromChainWithOptions(chain *rawdb.ChainDB, dir, relPath
 	if err != nil {
 		return eventLogSegmentBuild{}, err
 	}
-	return writeEventLogSegmentBuildFromOrderedRows(dir, ref, rows)
+	return writeEventLogSegmentBuildFromOrderedRowsWithScope(dir, ref, rows, ownerScope)
 }
 
 func BuildEventLogSegmentFromReader(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64) (SegmentRef, error) {
@@ -247,6 +251,10 @@ func BuildEventLogSegmentFromReaderWithOptions(reader rawdb.EventLogReader, dir,
 }
 
 func buildEventLogSegmentFromReaderWithOptions(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, opts RestoreETLOptions) (eventLogSegmentBuild, error) {
+	return buildEventLogSegmentFromReaderWithScope(reader, dir, relPath, fromBlock, toBlock, opts, nil)
+}
+
+func buildEventLogSegmentFromReaderWithScope(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, opts RestoreETLOptions, ownerScope *pendingOutputScope) (eventLogSegmentBuild, error) {
 	if reader == nil {
 		return eventLogSegmentBuild{}, errors.New("snapshots: nil event log reader")
 	}
@@ -285,7 +293,7 @@ func buildEventLogSegmentFromReaderWithOptions(reader rawdb.EventLogReader, dir,
 	if err != nil {
 		return eventLogSegmentBuild{}, err
 	}
-	return writeEventLogSegmentBuildFromETL(dir, ref, collector, rowCount)
+	return writeEventLogSegmentBuildFromETLWithScope(dir, ref, collector, rowCount, ownerScope)
 }
 
 func BuildEventLogIndexSegmentFromEventLogSegments(dir string, eventRefs []SegmentRef, relPath string) (SegmentRef, error) {
@@ -1949,10 +1957,15 @@ func validateEventLogPayload(entry eventLogIndexEntry, log *corepb.TransactionIn
 }
 
 func writeEventLogSegmentBuildFromETL(dir string, ref SegmentRef, collector *etl.Collector, rowCount uint64) (eventLogSegmentBuild, error) {
+	return writeEventLogSegmentBuildFromETLWithScope(dir, ref, collector, rowCount, nil)
+}
+
+func writeEventLogSegmentBuildFromETLWithScope(dir string, ref SegmentRef, collector *etl.Collector, rowCount uint64, ownerScope *pendingOutputScope) (eventLogSegmentBuild, error) {
 	writer, err := newEventLogSegmentETLWriter(dir, ref, rowCount)
 	if err != nil {
 		return eventLogSegmentBuild{}, err
 	}
+	writer.ownerScope = ownerScope
 	finalized := false
 	defer func() {
 		if !finalized {
@@ -1975,6 +1988,10 @@ func writeEventLogSegmentBuildFromETL(dir string, ref SegmentRef, collector *etl
 }
 
 func writeEventLogSegmentBuildFromOrderedRows(dir string, ref SegmentRef, rows *orderedEventLogRows) (eventLogSegmentBuild, error) {
+	return writeEventLogSegmentBuildFromOrderedRowsWithScope(dir, ref, rows, nil)
+}
+
+func writeEventLogSegmentBuildFromOrderedRowsWithScope(dir string, ref SegmentRef, rows *orderedEventLogRows, ownerScope *pendingOutputScope) (eventLogSegmentBuild, error) {
 	if rows == nil {
 		return eventLogSegmentBuild{}, errors.New("snapshots: nil ordered event log rows")
 	}
@@ -1982,6 +1999,7 @@ func writeEventLogSegmentBuildFromOrderedRows(dir string, ref SegmentRef, rows *
 	if err != nil {
 		return eventLogSegmentBuild{}, err
 	}
+	writer.ownerScope = ownerScope
 	writer.addressPostings = rows.addressPostings
 	writer.topicPostings = rows.topicPostings
 	finalized := false
@@ -2013,6 +2031,10 @@ func writeEventLogSegmentBuildFromOrderedRows(dir string, ref SegmentRef, rows *
 // segments continue through BuildEventLogIndexSegmentFromEventLogSegments and
 // its exhaustive source verification.
 func writeFreshEventLogIndexSegment(dir string, build eventLogSegmentBuild, relPath string) (SegmentRef, error) {
+	return writeFreshEventLogIndexSegmentWithScope(dir, build, relPath, nil)
+}
+
+func writeFreshEventLogIndexSegmentWithScope(dir string, build eventLogSegmentBuild, relPath string, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	if err := validateEventLogRef(build.Ref); err != nil {
 		return SegmentRef{}, err
 	}
@@ -2035,7 +2057,7 @@ func writeFreshEventLogIndexSegment(dir string, build eventLogSegmentBuild, relP
 	if err := collapseEventLogPostingsToSegmentStart(build.topicPostings, build.Ref.FromTxNum); err != nil {
 		return SegmentRef{}, err
 	}
-	return writeEventLogIndexSegment(dir, ref, build.addressPostings, build.topicPostings)
+	return writeEventLogIndexSegmentWithScope(dir, ref, build.addressPostings, build.topicPostings, ownerScope)
 }
 
 func collapseEventLogPostingsToSegmentStart(postings map[string][]uint64, segmentStart uint64) error {
@@ -2052,6 +2074,7 @@ func collapseEventLogPostingsToSegmentStart(postings map[string][]uint64, segmen
 type eventLogSegmentETLWriter struct {
 	dir              string
 	ref              SegmentRef
+	ownerScope       *pendingOutputScope
 	tmp              *os.File
 	payload          *bufio.Writer
 	indexBuffer      []byte
@@ -2230,14 +2253,13 @@ func (w *eventLogSegmentETLWriter) finalize() (SegmentRef, error) {
 	ref.Size = size
 	ref.Checksum = checksum
 	ref.Path = contentAddressedSnapshotPath(ref.Path, ref.Checksum)
-	finalAbs := filepath.Join(w.dir, ref.Path)
-	if err := os.Rename(w.tmpName, finalAbs); err != nil {
+	outcome, err := installImmutableSnapshotFile(w.dir, ref.Path, w.tmpName, ref.Size, ref.Checksum, w.ownerScope)
+	if outcome.SrcConsumed {
+		w.tmpName = ""
+	}
+	if err != nil {
 		return SegmentRef{}, err
 	}
-	if err := syncSnapshotDir(filepath.Dir(finalAbs)); err != nil {
-		return SegmentRef{}, err
-	}
-	w.tmpName = ""
 	return ref, nil
 }
 
@@ -2582,6 +2604,10 @@ func parseEventLogIndexETLKey(key []byte) (byte, []byte, uint64, error) {
 }
 
 func writeEventLogIndexSegment(dir string, ref SegmentRef, addressPostings, topicPostings map[string][]uint64) (SegmentRef, error) {
+	return writeEventLogIndexSegmentWithScope(dir, ref, addressPostings, topicPostings, nil)
+}
+
+func writeEventLogIndexSegmentWithScope(dir string, ref SegmentRef, addressPostings, topicPostings map[string][]uint64, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	if err := validateEventLogIndexRef(ref); err != nil {
 		return SegmentRef{}, err
 	}
@@ -2652,11 +2678,7 @@ func writeEventLogIndexSegment(dir string, ref SegmentRef, addressPostings, topi
 	ref.Size = size
 	ref.Checksum = checksum
 	ref.Path = contentAddressedSnapshotPath(ref.Path, ref.Checksum)
-	finalAbs := filepath.Join(dir, ref.Path)
-	if err := os.Rename(tmpName, finalAbs); err != nil {
-		return SegmentRef{}, err
-	}
-	if err := syncSnapshotDir(filepath.Dir(finalAbs)); err != nil {
+	if _, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, ownerScope); err != nil {
 		return SegmentRef{}, err
 	}
 	return ref, nil

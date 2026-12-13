@@ -188,6 +188,9 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	if err := syncDir(dir); err != nil {
 		return result, err
 	}
+	if err := syncPublishedSnapshotManifestsDir(dir); err != nil {
+		return result, fmt.Errorf("snapshots: sync published manifests before retired prune: %w", err)
+	}
 	if hasPendingSnapshotBuild(dir) {
 		result.DeferredForReaders = true
 		return result, nil

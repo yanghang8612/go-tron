@@ -1778,6 +1778,19 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	ctx, releasePending := withPendingOutputScope(ctx, r.cfg.Dir)
 	defer releasePending()
 	pendingScope := pendingOutputScopeFromContext(ctx)
+	publishedManifest := false
+	postRenameUncertain := false
+	// Capture ONLY newly created outputs before releasePending() runs (LIFO).
+	// Pre-existing identical files reused by this pass are excluded from
+	// CreatedRefs(), preserving them even when a sibling builder or publish fails.
+	defer func() {
+		if publishedManifest || postRenameUncertain {
+			return
+		}
+		if created := pendingScope.CreatedRefs(); len(created) > 0 {
+			failedCleanup.Add(productionManifest, created...)
+		}
+	}()
 	buildHistory := func() ([]SegmentRef, error) {
 		relPath := historyCfg.HistoryPath(fromTxNum, toTxNum)
 		if historyCfg.Dataset == SegmentDatasetStateDomainChange && productionManifest != nil && productionManifest.HistoryStagingResetEpoch != 0 {
@@ -1916,14 +1929,13 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		traceRefs, err := func() ([]SegmentRef, error) {
 			endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
 			defer endBuild()
-			built, buildErr := r.balanceTracePass(chainDB, db, startBlock, cutoffBlock)
+			built, buildErr := r.balanceTracePassWithScope(chainDB, db, startBlock, cutoffBlock, pendingScope)
 			if buildErr == nil {
 				pendingScope.PinRefs(built...)
 			}
 			return built, buildErr
 		}()
 		if err != nil {
-			failedCleanup.Add(productionManifest, traceRefs...)
 			return result, err
 		}
 		if len(traceRefs) > 0 {
@@ -1964,7 +1976,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		sectionRefs, err := func() ([]SegmentRef, error) {
 			endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
 			defer endBuild()
-			built, buildErr := r.sectionBloomPassWithManifest(db, cutoffBlock, productionManifest)
+			built, buildErr := r.sectionBloomPassWithManifestScope(db, cutoffBlock, productionManifest, pendingScope)
 			if buildErr == nil {
 				pendingScope.PinRefs(built...)
 			}
@@ -2009,8 +2021,12 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	result.RetiredMetadataDeferred = retiredSweep.Deferred
 	result.HistoryMetadataDuration += coldSnapshotPhaseDuration(metadataStarted)
 	if err != nil {
+		if isManifestPostRenameSyncError(err) {
+			postRenameUncertain = true
+		}
 		return result, err
 	}
+	publishedManifest = true
 	if eventLogBuilt {
 		eventRefs := []SegmentRef{eventLogRef, eventLogIndexRef}
 		if err := requireBuiltSegmentsActive(manifest, eventRefs); err != nil {
@@ -2028,7 +2044,6 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		result.DerivedSidecarsPending = plan.pending()
 	}
 	if writer, ok := db.(ethdb.KeyValueWriter); ok {
-		stageProgress := newRawDBStageProgressStore(writer)
 		if err := writeSnapshotBuildStage(writer, rawdb.StageSnapshotBuild, cutoffBlock, snapshotBuildHash); err != nil {
 			return result, err
 		}
@@ -2037,7 +2052,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 				return result, err
 			}
 		}
-		if err := writeManifestProgressStages(stageProgress, manifest.Progress); err != nil {
+		if err := WriteManifestProgressStages(writer, manifest.Progress); err != nil {
 			return result, err
 		}
 	}
@@ -2570,6 +2585,10 @@ func (r *Runner) canonicalHashLookup(db AggregatorDB) func(uint64) (common.Hash,
 }
 
 func (r *Runner) balanceTracePass(chain *rawdb.ChainDB, db AggregatorDB, fromBlock, toBlock uint64) ([]SegmentRef, error) {
+	return r.balanceTracePassWithScope(chain, db, fromBlock, toBlock, nil)
+}
+
+func (r *Runner) balanceTracePassWithScope(chain *rawdb.ChainDB, db AggregatorDB, fromBlock, toBlock uint64, ownerScope *pendingOutputScope) ([]SegmentRef, error) {
 	if r == nil || !r.cfg.BuildBalanceTraces {
 		return nil, nil
 	}
@@ -2607,7 +2626,7 @@ func (r *Runner) balanceTracePass(chain *rawdb.ChainDB, db AggregatorDB, fromBlo
 	if coverage.MissingBlockBalanceTrace > 0 || coverage.MissingAccountTrace > 0 {
 		return nil, nil
 	}
-	ref, err := BuildBalanceTraceSegmentFromDBWithOptions(db, r.cfg.Dir, BalanceTraceSegmentPath(fromBlock, toBlock), fromBlock, toBlock, r.cfg.ETL)
+	ref, err := buildBalanceTraceSegmentFromDBWithScope(db, r.cfg.Dir, BalanceTraceSegmentPath(fromBlock, toBlock), fromBlock, toBlock, r.cfg.ETL, ownerScope)
 	if err != nil {
 		if ref.Path != "" {
 			return []SegmentRef{ref}, err
@@ -2626,6 +2645,10 @@ func (r *Runner) sectionBloomPass(db AggregatorDB, cutoffBlock uint64) ([]Segmen
 }
 
 func (r *Runner) sectionBloomPassWithManifest(db AggregatorDB, cutoffBlock uint64, manifest *Manifest) ([]SegmentRef, error) {
+	return r.sectionBloomPassWithManifestScope(db, cutoffBlock, manifest, nil)
+}
+
+func (r *Runner) sectionBloomPassWithManifestScope(db AggregatorDB, cutoffBlock uint64, manifest *Manifest, ownerScope *pendingOutputScope) ([]SegmentRef, error) {
 	if r == nil || !r.cfg.BuildSectionBlooms {
 		return nil, nil
 	}
@@ -2639,7 +2662,7 @@ func (r *Runner) sectionBloomPassWithManifest(db AggregatorDB, cutoffBlock uint6
 	if !ok {
 		return nil, nil
 	}
-	ref, err := BuildSectionBloomSegmentFromDBWithOptions(db, r.cfg.Dir, SectionBloomSegmentPath(next.from, next.to), next.from, next.to, r.cfg.ETL)
+	ref, err := buildSectionBloomSegmentFromDBWithScope(db, r.cfg.Dir, SectionBloomSegmentPath(next.from, next.to), next.from, next.to, r.cfg.ETL, ownerScope)
 	if err != nil {
 		return nil, err
 	}
@@ -2888,13 +2911,25 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 		}
 	}
 	sidecarPending := newPendingOutputScope(r.cfg.Dir)
-	defer sidecarPending.Release()
+	sidecarPublished := false
+	sidecarPostRenameUncertain := false
+	defer func() {
+		if sidecarPublished || sidecarPostRenameUncertain {
+			sidecarPending.Release()
+			return
+		}
+		created := sidecarPending.CreatedRefs()
+		sidecarPending.Release()
+		for _, out := range created {
+			removeUnreferencedBuiltRoutingFile(r.cfg.Dir, baseManifest, out)
+		}
+	}()
 	if plan.balance != nil {
 		phaseStarted := time.Now()
 		traceRefs, buildErr := func() ([]SegmentRef, error) {
 			endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
 			defer endBuild()
-			built, err := r.balanceTracePass(chainDB, db, plan.balance.from, plan.balance.to)
+			built, err := r.balanceTracePassWithScope(chainDB, db, plan.balance.from, plan.balance.to, sidecarPending)
 			if err == nil {
 				sidecarPending.PinRefs(built...)
 			}
@@ -2932,8 +2967,8 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 		ref, buildErr := func() (SegmentRef, error) {
 			endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
 			defer endBuild()
-			built, err := BuildSectionBloomSegmentFromDBWithOptions(db, r.cfg.Dir,
-				SectionBloomSegmentPath(plan.section.from, plan.section.to), plan.section.from, plan.section.to, r.cfg.ETL)
+			built, err := buildSectionBloomSegmentFromDBWithScope(db, r.cfg.Dir,
+				SectionBloomSegmentPath(plan.section.from, plan.section.to), plan.section.from, plan.section.to, r.cfg.ETL, sidecarPending)
 			if err == nil {
 				sidecarPending.PinRefs(built)
 			}
@@ -2976,8 +3011,12 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 	}
 	updated, err := NewAggregator(r.cfg.Dir).integrateWithManifestValidated(manifest.VisibleTxStart, manifest.VisibleTxEnd, refs, baseManifest, validate)
 	if err != nil {
+		if isManifestPostRenameSyncError(err) {
+			sidecarPostRenameUncertain = true
+		}
 		return syncCriticalEventLog, err
 	}
+	sidecarPublished = true
 	if result.EventLogBuilt {
 		eventRefs := []SegmentRef{eventLogRef, eventLogIndexRef}
 		if err := requireBuiltSegmentsActive(updated, eventRefs); err != nil {
@@ -4000,8 +4039,9 @@ type preparedLatestCut struct {
 }
 
 var (
-	testBeforeSetPendingLatestHook     func(dir string)
-	testBeforeDisposePendingLatestHook func(dir string)
+	testBeforeSetPendingLatestHook          func(dir string)
+	testBeforeDisposePendingLatestHook      func(dir string)
+	testBeforeWaitPendingLatestDisposalHook func(dir string)
 )
 
 func disposePreparedLatestCut(cut *preparedLatestCut) {
@@ -4027,6 +4067,9 @@ func (r *Runner) pendingLatestCondLocked() *sync.Cond {
 
 func (r *Runner) waitPendingLatestDisposalsLocked() {
 	for r.pendingLatestDisposing > 0 {
+		if hook := testBeforeWaitPendingLatestDisposalHook; hook != nil {
+			hook(r.cfg.Dir)
+		}
 		r.pendingLatestCondLocked().Wait()
 	}
 }
@@ -4297,7 +4340,11 @@ func (r *Runner) latestPassWithStatusContext(ctx context.Context) (built bool, d
 	transferred := false
 	defer func() {
 		if !transferred {
+			created := pending.CreatedRefs()
 			pending.Release()
+			for _, out := range created {
+				removeUnreferencedBuiltRoutingFile(r.cfg.Dir, nil, out)
+			}
 		}
 	}()
 	buildCtx := withExistingPendingOutputScope(ctx, pending)
@@ -4314,6 +4361,7 @@ func (r *Runner) latestPassWithStatusContext(ctx context.Context) (built bool, d
 	if err = ctx.Err(); err != nil {
 		return false, false, err
 	}
+	created := pending.CreatedRefs()
 	cut := &preparedLatestCut{
 		head:           head,
 		refs:           refs,
@@ -4330,6 +4378,9 @@ func (r *Runner) latestPassWithStatusContext(ctx context.Context) (built bool, d
 	}
 	transferred = true
 	if !r.setPendingLatest(cut, buildGen) {
+		for _, out := range created {
+			removeUnreferencedBuiltRoutingFile(r.cfg.Dir, nil, out)
+		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return false, false, ctxErr
 		}
@@ -4395,32 +4446,91 @@ func (r *Runner) publishPreparedLatest(ctx context.Context) (bool, bool, error) 
 		// completes stage bookkeeping without re-integrating the manifest.
 		r.markPendingLatestPublished(prepared, manifest)
 	}
+	var currentManifest *Manifest
+	superseded := false
+	if retryingCommitted {
+		// Authenticate that the previously committed latest cut still represents
+		// the currently installed latest generation before completing either
+		// shared progress bookkeeping or hash-bound StageSnapshotLatestBuild.
+		current, loadErr := LoadProductionManifest(r.cfg.Dir)
+		if loadErr != nil {
+			return false, false, loadErr
+		}
+		if current.Generation < manifest.Generation {
+			return false, false, fmt.Errorf("snapshots: production manifest generation %d regressed below committed latest generation %d", current.Generation, manifest.Generation)
+		}
+		currentManifest = current
+		superseded = !preparedLatestCutMatchesManifest(current, manifest, refs)
+	}
 	if writer, ok := r.chain.DB().(ethdb.KeyValueWriter); ok {
 		if !progressStagesWritten {
 			progressToWrite := manifest.Progress
-			if retryingCommitted {
-				// A later pass may have advanced history/accessor/prune progress
-				// in manifest.json since this latest cut committed. Reload and
-				// merge monotonically so retrying never regresses unrelated stages.
-				current, loadErr := LoadProductionManifest(r.cfg.Dir)
-				if loadErr != nil {
-					return false, false, loadErr
-				}
-				if current.Generation < manifest.Generation {
-					return false, false, fmt.Errorf("snapshots: production manifest generation %d regressed below committed latest generation %d", current.Generation, manifest.Generation)
-				}
-				progressToWrite = mergeProgress(manifest.Progress, current.Progress)
+			if currentManifest != nil {
+				progressToWrite = mergeProgress(manifest.Progress, currentManifest.Progress)
 			}
 			if err = WriteManifestProgressStages(writer, progressToWrite); err != nil {
 				return false, false, err
 			}
 			r.markPendingLatestProgressStagesWritten(prepared)
 		}
-		if err = writeSnapshotBuildStage(writer, rawdb.StageSnapshotLatestBuild, head.BlockNum, head.BlockHash); err != nil {
+		if superseded {
+			r.clearPendingLatestIf(prepared)
+			return false, false, nil
+		}
+		if err = writeSnapshotBuildStageMonotonic(writer, rawdb.StageSnapshotLatestBuild, head.BlockNum, head.BlockHash); err != nil {
 			return false, false, err
 		}
+	} else if superseded {
+		r.clearPendingLatestIf(prepared)
+		return false, false, nil
 	}
-	r.lastLatestBuildBlock.Store(head.BlockNum)
+	r.advanceLastLatestBuildBlock(head.BlockNum)
 	r.clearPendingLatestIf(prepared)
 	return true, false, nil
+}
+
+func preparedLatestCutMatchesManifest(current, committed *Manifest, refs []SegmentRef) bool {
+	if current == nil || committed == nil {
+		return false
+	}
+	if current.LatestStateTxNum != committed.LatestStateTxNum {
+		return false
+	}
+	if committed.Progress != nil && current.Progress != nil && current.Progress.LatestBuildTxNum != committed.Progress.LatestBuildTxNum {
+		return false
+	}
+	active := make(map[string]SegmentRef, len(current.Segments))
+	for _, seg := range current.Segments {
+		active[seg.Path] = seg
+	}
+	for _, ref := range refs {
+		got, ok := active[ref.Path]
+		if !ok {
+			return false
+		}
+		if got.Kind != ref.Kind ||
+			got.normalizedDataset() != ref.normalizedDataset() ||
+			got.Domain != ref.Domain ||
+			got.FromTxNum != ref.FromTxNum ||
+			got.ToTxNum != ref.ToTxNum ||
+			got.Checksum != ref.Checksum {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Runner) advanceLastLatestBuildBlock(blockNum uint64) {
+	if r == nil {
+		return
+	}
+	for {
+		cur := r.lastLatestBuildBlock.Load()
+		if cur >= blockNum {
+			return
+		}
+		if r.lastLatestBuildBlock.CompareAndSwap(cur, blockNum) {
+			return
+		}
+	}
 }

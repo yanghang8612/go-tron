@@ -2161,11 +2161,7 @@ func buildAccountHistoryRoutingShard(
 	}
 	ref.Checksum = fmt.Sprintf("sha256:%x", hash.Sum(nil))
 	ref.Path = fmt.Sprintf("history/account-routing-%d-%d-%x.route", from, to, hash.Sum(nil))
-	pinPendingOutputFromContext(ctx, dir, ref.Path)
-	if err = os.Rename(name, filepath.Join(dir, ref.Path)); err != nil {
-		return ref, false, err
-	}
-	if err = syncSnapshotDir(filepath.Join(dir, "history")); err != nil {
+	if _, err = installImmutableSnapshotFile(dir, ref.Path, name, ref.Size, ref.Checksum, pendingOutputScopeFromContext(ctx)); err != nil {
 		return ref, false, err
 	}
 	markVerifiedAccountRoutingV2(ref.LookupRoot)
@@ -2357,6 +2353,7 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 	defer historyReadLeaseGate.RUnlock()
 	ctx = withDeferredFailedOutputCleanup(ctx, failedCleanup)
 	ctx, releasePending := withPendingOutputScope(ctx, dir)
+	pendingScope := pendingOutputScopeFromContext(ctx)
 	defer releasePending()
 	manifest, err := loadProductionManifestReadOnly(dir)
 	if os.IsNotExist(err) {
@@ -2463,6 +2460,11 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 		ref   SegmentRef
 		built bool
 	)
+	cleanupCreated := func() {
+		created := pendingScope.CreatedRefs()
+		releasePending()
+		failedCleanup.Add(manifest, created...)
+	}
 	if canRunPriority1 {
 		// Keep busy sync conservative. When idle with production default limits,
 		// widen batch & dictionary budgets (0x02 storage blocks are skipped during
@@ -2491,6 +2493,7 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 		}
 		ref, built, err = buildAccountHistoryRoutingWithPolicy(ctx, dir, manifest, maxNew, budget, policy, !busy)
 		if err != nil {
+			cleanupCreated()
 			return false, err
 		}
 	}
@@ -2499,6 +2502,7 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 		// upgrade one legacy v1 shard to v2 per idle turn, newest-first.
 		ref, built, err = upgradeNewestAccountHistoryRoutingV1Shard(ctx, dir, manifest, shards)
 		if err != nil {
+			cleanupCreated()
 			return false, err
 		}
 	}
@@ -2506,14 +2510,14 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 		return false, nil
 	}
 	if err := contextError(ctx); err != nil {
-		releasePending()
-		failedCleanup.Add(manifest, ref)
+		cleanupCreated()
 		return false, err
 	}
 	if _, err = NewAggregator(dir).integrateWithPhysicalCheck(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
-		releasePending()
 		if !isManifestPostRenameSyncError(err) {
-			failedCleanup.Add(manifest, ref)
+			cleanupCreated()
+		} else {
+			releasePending()
 		}
 		return false, err
 	}

@@ -252,10 +252,11 @@ func buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(ctx 
 			return
 		}
 		// Release only THIS build's pending pin before coordinated ownership-aware
-		// cleanup so active, published-generation, or peer-pending outputs are
-		// never removed if a duplicate/concurrent build fails mid-finalization.
+		// cleanup, reclaiming ONLY newly created outputs (preserving any
+		// pre-existing identical reused files).
+		created := localPending.CreatedRefs()
 		localPending.Release()
-		for _, output := range []SegmentRef{segmentRef, indexRef, accessorRef} {
+		for _, output := range created {
 			if output.Path != "" {
 				queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, output)
 			}
@@ -284,11 +285,9 @@ func buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(ctx 
 	if err := validateBuiltStateDomainChangeBinaryFiles(dir, segmentRef, indexRef, accessorRef, recordWriter.segmentOff, recordWriter.indexWritten, recordCount, txRangeCount); err != nil {
 		return result, err
 	}
-	// Hand off pending pins to parent context scope (if any) BEFORE releasing
-	// localPending so protection overlaps with zero gap.
-	pinPendingOutputFromContext(ctx, dir, segmentRef.Path)
-	pinPendingOutputFromContext(ctx, dir, accessorRef.Path)
-	pinPendingOutputFromContext(ctx, dir, indexRef.Path)
+	// Hand off pending pins and creation provenance to parent context scope
+	// (if any) BEFORE releasing localPending so protection overlaps with zero gap.
+	handoffPendingOutputsToContext(ctx, dir, localPending, segmentRef, accessorRef, indexRef)
 	published = true
 	result.refs = []SegmentRef{segmentRef, accessorRef, indexRef}
 	return result, nil

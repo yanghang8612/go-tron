@@ -80,10 +80,14 @@ func buildEventLogV6ChainReplay(chain *rawdb.ChainDB, dir, relPath string, from,
 }
 
 func buildEventLogChainReplayVersion(chain *rawdb.ChainDB, dir, relPath string, from, to uint64, version uint32) (ref SegmentRef, err error) {
+	return buildEventLogVersionChainReplayWithScope(chain, dir, relPath, from, to, version, nil)
+}
+
+func buildEventLogVersionChainReplayWithScope(chain *rawdb.ChainDB, dir, relPath string, from, to uint64, version uint32, ownerScope *pendingOutputScope) (ref SegmentRef, err error) {
 	snapshot, err := chain.NewKeyValueSnapshot()
 	if errors.Is(err, pointread.ErrKeyValueSnapshotUnsupported) {
 		eventReplayMetrics.unavailable.Inc(1)
-		return buildEventLogVersionFromReader(eventLogV3ChainReader{chain: chain, identities: newEventLogChainIdentityCache()}, dir, relPath, from, to, version)
+		return buildEventLogVersionFromReaderWithScope(eventLogV3ChainReader{chain: chain, identities: newEventLogChainIdentityCache()}, dir, relPath, from, to, version, ownerScope)
 	}
 	if err != nil {
 		return ref, err
@@ -99,22 +103,26 @@ func buildEventLogChainReplayVersion(chain *rawdb.ChainDB, dir, relPath string, 
 	view.KeyValueStore = eventLogSnapshotStore{KeyValueStore: chain.KeyValueStore, snapshot: snapshot}
 	replay := &eventLogBuildReplay{EventLogReader: eventLogV3ChainReader{chain: &view, identities: newEventLogChainIdentityCache()}, limit: eventLogReplayMemory}
 	defer eventReplayMetrics.record(replay)
-	return buildEventLogVersionFromReader(replay, dir, relPath, from, to, version)
+	return buildEventLogVersionFromReaderWithScope(replay, dir, relPath, from, to, version, ownerScope)
 }
 
 func buildEventLogV5PairChainReplay(chain *rawdb.ChainDB, dir string, from, to uint64) (eventRef, indexRef SegmentRef, err error) {
-	return buildEventLogCompactPairChainReplay(chain, dir, from, to, EventLogSegmentV5Version)
+	return buildEventLogCompactPairChainReplayWithScope(chain, dir, from, to, EventLogSegmentV5Version, nil)
 }
 
 func buildEventLogV6PairChainReplay(chain *rawdb.ChainDB, dir string, from, to uint64) (eventRef, indexRef SegmentRef, err error) {
-	return buildEventLogCompactPairChainReplay(chain, dir, from, to, EventLogSegmentV6Version)
+	return buildEventLogCompactPairChainReplayWithScope(chain, dir, from, to, EventLogSegmentV6Version, nil)
 }
 
 func buildEventLogCompactPairChainReplay(chain *rawdb.ChainDB, dir string, from, to uint64, version uint32) (eventRef, indexRef SegmentRef, err error) {
+	return buildEventLogCompactPairChainReplayWithScope(chain, dir, from, to, version, nil)
+}
+
+func buildEventLogCompactPairChainReplayWithScope(chain *rawdb.ChainDB, dir string, from, to uint64, version uint32, ownerScope *pendingOutputScope) (eventRef, indexRef SegmentRef, err error) {
 	snapshot, err := chain.NewKeyValueSnapshot()
 	if errors.Is(err, pointread.ErrKeyValueSnapshotUnsupported) {
 		eventReplayMetrics.unavailable.Inc(1)
-		return buildEventLogCompactPairFromReaderWorkers(eventLogV3ChainReader{chain: chain, identities: newEventLogChainIdentityCache()}, dir, from, to, version, eventLogPayloadWorkers())
+		return buildEventLogCompactPairFromReaderWorkersWithScope(eventLogV3ChainReader{chain: chain, identities: newEventLogChainIdentityCache()}, dir, from, to, version, eventLogPayloadWorkers(), ownerScope)
 	}
 	if err != nil {
 		return eventRef, indexRef, err
@@ -129,7 +137,7 @@ func buildEventLogCompactPairChainReplay(chain *rawdb.ChainDB, dir string, from,
 	view.KeyValueStore = eventLogSnapshotStore{KeyValueStore: chain.KeyValueStore, snapshot: snapshot}
 	replay := &eventLogBuildReplay{EventLogReader: eventLogV3ChainReader{chain: &view, identities: newEventLogChainIdentityCache()}, limit: eventLogReplayMemory}
 	defer eventReplayMetrics.record(replay)
-	return buildEventLogCompactPairFromReaderWorkers(replay, dir, from, to, version, eventLogPayloadWorkers())
+	return buildEventLogCompactPairFromReaderWorkersWithScope(replay, dir, from, to, version, eventLogPayloadWorkers(), ownerScope)
 }
 
 // A build-local cache of owned verified rows. Exceeding the charged budget

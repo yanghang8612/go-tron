@@ -649,14 +649,7 @@ func writeChainIndexSegment(dir string, ref SegmentRef, blocks []chainIndexBlock
 	ref.Size = counter.n
 	ref.Checksum = "sha256:" + hex.EncodeToString(hash.Sum(nil))
 	ref.Path = contentAddressedSnapshotPath(ref.Path, ref.Checksum)
-	finalAbs := filepath.Join(dir, ref.Path)
-	if err := os.MkdirAll(filepath.Dir(finalAbs), 0o755); err != nil {
-		return SegmentRef{}, err
-	}
-	if err := os.Rename(tmpName, finalAbs); err != nil {
-		return SegmentRef{}, err
-	}
-	if err := syncSnapshotOutputDirWithSync(dir, finalAbs, nil); err != nil {
+	if _, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, nil); err != nil {
 		return SegmentRef{}, err
 	}
 	return ref, nil
@@ -729,14 +722,7 @@ func writeChainIndexSegmentFromETL(dir string, ref SegmentRef, collector *etl.Co
 	ref.Size = size
 	ref.Checksum = checksum
 	ref.Path = contentAddressedSnapshotPath(ref.Path, ref.Checksum)
-	finalAbs := filepath.Join(dir, ref.Path)
-	if err := os.MkdirAll(filepath.Dir(finalAbs), 0o755); err != nil {
-		return SegmentRef{}, err
-	}
-	if err := os.Rename(tmpName, finalAbs); err != nil {
-		return SegmentRef{}, err
-	}
-	if err := syncSnapshotOutputDirWithSync(dir, finalAbs, nil); err != nil {
+	if _, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, nil); err != nil {
 		return SegmentRef{}, err
 	}
 	return ref, nil

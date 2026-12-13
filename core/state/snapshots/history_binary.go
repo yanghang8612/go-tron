@@ -365,15 +365,29 @@ func writeStateDomainChangeBinaryFilesWithAccessor(dir string, ref SegmentRef, c
 	}
 	setStateDomainChangeBinaryRefMetadata(&accessorRef, accessorData)
 
-	if err := writeStateDomainChangeBinaryFileInDir(dir, segRef.Path, segmentData, nil); err != nil {
+	localPending := newPendingOutputScope(dir)
+	succeeded := false
+	defer func() {
+		if succeeded {
+			localPending.Release()
+			return
+		}
+		created := localPending.CreatedRefs()
+		localPending.Release()
+		for _, output := range created {
+			removeUnreferencedBuiltRoutingFile(dir, nil, output)
+		}
+	}()
+	if err := writeStateDomainChangeBinaryFileInDir(dir, segRef.Path, segmentData, localPending); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
-	if err := writeStateDomainChangeBinaryFileInDir(dir, idxRef.Path, indexData, nil); err != nil {
+	if err := writeStateDomainChangeBinaryFileInDir(dir, idxRef.Path, indexData, localPending); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
-	if err := writeStateDomainChangeBinaryFileInDir(dir, accessorRef.Path, accessorData, nil); err != nil {
+	if err := writeStateDomainChangeBinaryFileInDir(dir, accessorRef.Path, accessorData, localPending); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
+	succeeded = true
 	return segRef, idxRef, accessorRef, nil
 }
 
@@ -468,7 +482,20 @@ func writeStateDomainChangeBinaryCompressedSegmentFiles(dir string, ref SegmentR
 	if err := validateSegment(segRef, segRef.FromTxNum, segRef.ToTxNum); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
-	if _, err := installImmutableSnapshotFile(dir, segRef.Path, tmpAbs, segRef.Size, segRef.Checksum, nil); err != nil {
+	localPending := newPendingOutputScope(dir)
+	succeeded := false
+	defer func() {
+		if succeeded {
+			localPending.Release()
+			return
+		}
+		created := localPending.CreatedRefs()
+		localPending.Release()
+		for _, output := range created {
+			removeUnreferencedBuiltRoutingFile(dir, nil, output)
+		}
+	}()
+	if _, err := installImmutableSnapshotFile(dir, segRef.Path, tmpAbs, segRef.Size, segRef.Checksum, localPending); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
 
@@ -493,10 +520,10 @@ func writeStateDomainChangeBinaryCompressedSegmentFiles(dir string, ref SegmentR
 	// .idx and the v3/v4 exact/group accessor stay uncompressed. The accessor is a
 	// random-read index rather than bulk payload; raw fixed-width hash probes
 	// avoid repeated zstd block expansion during archive point lookups.
-	if err := writeStateDomainChangeBinaryFileInDir(dir, idxRef.Path, indexData, nil); err != nil {
+	if err := writeStateDomainChangeBinaryFileInDir(dir, idxRef.Path, indexData, localPending); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
-	if err := writeStateDomainChangeBinaryFileInDir(dir, accessorRef.Path, accessorData, nil); err != nil {
+	if err := writeStateDomainChangeBinaryFileInDir(dir, accessorRef.Path, accessorData, localPending); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
 	accessorAbs := filepath.Join(dir, accessorRef.Path)
@@ -515,11 +542,9 @@ func writeStateDomainChangeBinaryCompressedSegmentFiles(dir string, ref SegmentR
 	// catches any writer/codec edge case at build time (bounded memory: ReadAt
 	// decompresses one block at a time), so a bad segment never gets published.
 	if err := validateHistorySegmentReadable(dir, segRef); err != nil {
-		removeUnreferencedBuiltRoutingFile(dir, nil, segRef)
-		removeUnreferencedBuiltRoutingFile(dir, nil, accessorRef)
-		removeUnreferencedBuiltRoutingFile(dir, nil, idxRef)
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, fmt.Errorf("snapshots: compressed history segment self-check failed: %w", err)
 	}
+	succeeded = true
 	return segRef, idxRef, accessorRef, nil
 }
 
@@ -924,8 +949,8 @@ func (w *stateDomainChangeHistoryTemp) FinalizeContext(ctx context.Context, ref 
 			return SegmentRef{}, err
 		}
 		w.raw = nil
-		result, err := publishStateDomainChangeBinaryFinalContext(ctx, w.dir, ref, w.tmpName, size, checksum, contentAddress)
-		if result.Path != "" {
+		result, outcome, err := publishStateDomainChangeBinaryFinalWithOutcome(ctx, w.dir, ref, w.tmpName, size, checksum, contentAddress)
+		if outcome.SrcConsumed {
 			w.finalized = true
 		}
 		return result, err
@@ -943,8 +968,8 @@ func (w *stateDomainChangeHistoryTemp) FinalizeContext(ctx context.Context, ref 
 		return SegmentRef{}, err
 	}
 	checksum := "sha256:" + hex.EncodeToString(metadata.checksum[:])
-	result, err := publishStateDomainChangeBinaryFinalContext(ctx, w.dir, ref, w.tmpName, metadata.size, checksum, contentAddress)
-	if result.Path != "" {
+	result, outcome, err := publishStateDomainChangeBinaryFinalWithOutcome(ctx, w.dir, ref, w.tmpName, metadata.size, checksum, contentAddress)
+	if outcome.SrcConsumed {
 		w.finalized = true
 	}
 	return result, err
@@ -1000,23 +1025,28 @@ func publishStateDomainChangeBinaryFinal(dir string, ref SegmentRef, src string,
 }
 
 func publishStateDomainChangeBinaryFinalContext(ctx context.Context, dir string, ref SegmentRef, src string, size uint64, checksum string, contentAddress bool) (SegmentRef, error) {
+	result, _, err := publishStateDomainChangeBinaryFinalWithOutcome(ctx, dir, ref, src, size, checksum, contentAddress)
+	return result, err
+}
+
+func publishStateDomainChangeBinaryFinalWithOutcome(ctx context.Context, dir string, ref SegmentRef, src string, size uint64, checksum string, contentAddress bool) (SegmentRef, immutableInstallOutcome, error) {
 	finalRel := ref.Path
 	if contentAddress {
 		finalAbs := contentAddressedSnapshotPath(filepath.Join(dir, ref.Path), checksum)
 		rel, err := filepath.Rel(dir, finalAbs)
 		if err != nil {
-			return SegmentRef{}, err
+			return SegmentRef{}, immutableInstallOutcome{}, err
 		}
 		finalRel = filepath.ToSlash(rel)
 	}
-	installed, err := installImmutableSnapshotFile(dir, finalRel, src, size, checksum, pendingOutputScopeFromContext(ctx))
-	if installed {
+	outcome, err := installImmutableSnapshotFile(dir, finalRel, src, size, checksum, pendingOutputScopeFromContext(ctx))
+	if outcome.Installed() {
 		ref.Path = finalRel
 		ref.Size = size
 		ref.Checksum = checksum
-		return ref, err
+		return ref, outcome, err
 	}
-	return SegmentRef{}, err
+	return SegmentRef{}, outcome, err
 }
 
 func writeCompactedStateDomainChangeBinaryFiles(ctx context.Context, dir string, cfg DomainCfg, selection historyCompactionSelection, sources []stateDomainChangeBinaryCompactionSource, progress *historyCompactionProgress) (segRef SegmentRef, idxRef SegmentRef, accessorRef SegmentRef, err error) {
@@ -1071,17 +1101,16 @@ func writeCompactedStateDomainChangeBinaryFiles(ctx context.Context, dir string,
 	defer func() {
 		endBuild()
 		if err == nil {
-			for _, output := range outputs {
-				pinPendingOutputFromContext(ctx, dir, output.Path)
-			}
+			handoffPendingOutputsToContext(ctx, dir, localPending, outputs...)
 			localPending.Release()
 			return
 		}
 		// Release only this build's pin before coordinated ownership-aware cleanup
-		// so active sources, live generations, published catalogs, and concurrent
-		// peer pending outputs are never deleted on failure.
+		// and reclaim ONLY newly created outputs (never pre-existing reused files,
+		// active inputs, published catalogs, or concurrent peer pending outputs).
+		created := localPending.CreatedRefs()
 		localPending.Release()
-		for _, output := range outputs {
+		for _, output := range created {
 			if output.Path == "" {
 				continue
 			}

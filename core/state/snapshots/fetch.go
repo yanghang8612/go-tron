@@ -257,6 +257,9 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 		result.SegmentsSkipped++
 		result.BytesSkipped += ref.Size
 	}
+	if len(skippedRefs) > 0 && historyStagingColdRetentionActive(opts.Dir) {
+		return nil, fmt.Errorf("snapshots: refusing to install partial fetch profile %q (%d skipped segments) into staging-bound snapshot directory", profile, len(skippedRefs))
+	}
 	refs := append([]SegmentRef(nil), selectedRefs...)
 	if opts.CheckRetired && len(skippedRefs) == 0 {
 		refs = append(refs, manifest.Retired...)
@@ -325,13 +328,19 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 		if stagingBinding == nil && historyStagingColdRetentionActive(opts.Dir) {
 			return errors.New("snapshots: history staging cold binding registered concurrently during remote fetch")
 		}
-		if historyStagingColdRetentionActive(opts.Dir) {
+		if stagingBinding != nil || historyStagingColdRetentionActive(opts.Dir) {
+			if len(skippedRefs) > 0 {
+				return fmt.Errorf("snapshots: refusing to install partial fetch profile %q (%d skipped segments) into staging-bound snapshot directory", profile, len(skippedRefs))
+			}
 			prior, err := loadProductionManifestReadOnly(opts.Dir)
 			if err != nil && !os.IsNotExist(err) {
 				return err
 			}
-			if err == nil && manifest.HistoryStagingResetEpoch < prior.HistoryStagingResetEpoch {
-				return errors.New("snapshots: cold publication dropped durable history staging reset epoch")
+			if os.IsNotExist(err) {
+				prior = nil
+			}
+			if err := validateRemoteManifestStagingCompatibility(ctx, opts.Dir, prior, manifest, stagingBinding); err != nil {
+				return err
 			}
 		}
 		if err := verifyAndSyncPhysicalSegmentRefs(opts.Dir, refs); err != nil {
@@ -638,10 +647,7 @@ func acquireSnapshotFetchDestLock(ctx context.Context, abs string) (func(), erro
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	key := filepath.Clean(abs)
-	if absPath, err := filepath.Abs(key); err == nil {
-		key = absPath
-	}
+	key := canonicalSnapshotPath(abs)
 	snapshotFetchDestLocks.mu.Lock()
 	if snapshotFetchDestLocks.locks == nil {
 		snapshotFetchDestLocks.locks = make(map[string]*snapshotFetchDestLock)

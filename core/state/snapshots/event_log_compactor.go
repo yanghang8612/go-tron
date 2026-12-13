@@ -192,10 +192,23 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 	defer releaseReader()
 
 	pending := newPendingOutputScope(dir)
-	defer pending.Release()
+	compacted := false
+	postRenameUncertain := false
+	defer func() {
+		if compacted || postRenameUncertain {
+			pending.Release()
+			return
+		}
+		created := pending.CreatedRefs()
+		pending.Release()
+		releaseReader()
+		for _, out := range created {
+			removeUnreferencedBuiltRoutingFile(dir, manifest, out)
+		}
+	}()
 	endBuild := beginPendingSnapshotBuild(dir)
 	defer endBuild()
-	v5Ref, idxRef, err := buildAnchoredEventLogV6Pair(reader, dir, sel.fromBlock, sel.toBlock, sel.sources)
+	v5Ref, idxRef, err := buildAnchoredEventLogCompactPairWithScope(reader, dir, sel.fromBlock, sel.toBlock, sel.sources, EventLogSegmentV6Version, pending)
 	if err == nil {
 		pending.PinRefs(v5Ref, idxRef)
 	}
@@ -225,10 +238,14 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 
 	publishRefs := []SegmentRef{v5Ref, idxRef}
 	published, pendingTrimmed, err := publishEventLogCompactionManifestWithPendingTrim(dir, sel, publishRefs, cfg.PendingRetiredTrim)
-	pending.Release()
 	if err != nil {
+		if isManifestPostRenameSyncError(err) {
+			postRenameUncertain = true
+		}
 		return EventLogCompactionResult{}, err
 	}
+	compacted = true
+	pending.Release()
 	if cfg.VerificationCache != nil {
 		if err := cfg.VerificationCache.recordTrustedEventLogs(dir, idxRef, []SegmentRef{v5Ref}); err != nil {
 			return EventLogCompactionResult{}, fmt.Errorf("snapshots: record compacted event-log verification proof: %w", err)
@@ -304,6 +321,10 @@ func buildAnchoredEventLogV6Pair(reader rawdbEventLogReaderWithAnchor, dir strin
 }
 
 func buildAnchoredEventLogCompactPair(reader rawdbEventLogReaderWithAnchor, dir string, fromBlock, toBlock uint64, sources []SegmentRef, version uint32) (SegmentRef, SegmentRef, error) {
+	return buildAnchoredEventLogCompactPairWithScope(reader, dir, fromBlock, toBlock, sources, version, nil)
+}
+
+func buildAnchoredEventLogCompactPairWithScope(reader rawdbEventLogReaderWithAnchor, dir string, fromBlock, toBlock uint64, sources []SegmentRef, version uint32, ownerScope *pendingOutputScope) (SegmentRef, SegmentRef, error) {
 	requireAnchor := false
 	for _, ref := range sources {
 		if ref.SourceBlockHash != "" {
@@ -319,7 +340,7 @@ func buildAnchoredEventLogCompactPair(reader rawdbEventLogReaderWithAnchor, dir 
 			return SegmentRef{}, SegmentRef{}, err
 		}
 	}
-	evRef, idxRef, err := buildEventLogCompactPairFromReaderWorkers(reader, dir, fromBlock, toBlock, version, eventLogPayloadWorkers())
+	evRef, idxRef, err := buildEventLogCompactPairFromReaderWorkersWithScope(reader, dir, fromBlock, toBlock, version, eventLogPayloadWorkers(), ownerScope)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, err
 	}
@@ -885,6 +906,9 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 	}
 	if err := syncDir(dir); err != nil {
 		return nil, err
+	}
+	if err := syncPublishedSnapshotManifestsDir(dir); err != nil {
+		return nil, fmt.Errorf("snapshots: sync published manifests before event-log cleanup: %w", err)
 	}
 	if hasPendingSnapshotBuild(dir) {
 		return nil, nil

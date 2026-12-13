@@ -17,19 +17,19 @@ import (
 const (
 	EventLogIndexV3Version = 3
 
-	eventLogIndexV3HeaderSize     = 80
-	eventLogTopicBloomHeaderSize  = 48
-	eventLogTopicBloomBitsPerKey  = 16
-	eventLogTopicBloomPageBlocks  = 128
-	eventLogTopicBloomBlockBytes  = 32
-	eventLogTopicBloomBlockWords  = 8
-	eventLogTopicBloomHashPrefix  = "gtevbf1\x00"
-	eventLogTopicBloomCheckChunk  = 4096
-	eventLogTopicBloomKeysPerBlk  = 16 // 256-bit block / 16 bits per key
+	eventLogIndexV3HeaderSize    = 80
+	eventLogTopicBloomHeaderSize = 48
+	eventLogTopicBloomBitsPerKey = 16
+	eventLogTopicBloomPageBlocks = 128
+	eventLogTopicBloomBlockBytes = 32
+	eventLogTopicBloomBlockWords = 8
+	eventLogTopicBloomHashPrefix = "gtevbf1\x00"
+	eventLogTopicBloomCheckChunk = 4096
+	eventLogTopicBloomKeysPerBlk = 16 // 256-bit block / 16 bits per key
 )
 
 var (
-	eventLogIndexMagicV3     = [8]byte{'g', 't', 'e', 'v', 'l', 'x', '3', '\n'}
+	eventLogIndexMagicV3      = [8]byte{'g', 't', 'e', 'v', 'l', 'x', '3', '\n'}
 	eventLogTopicBloomMagicV1 = [8]byte{'g', 't', 'e', 'v', 'b', 'f', '1', '\n'}
 )
 
@@ -263,6 +263,10 @@ func eventLogTopicBloomContains(file io.ReaderAt, offset, length, size uint64, h
 }
 
 func writeEventLogIndexV3Segment(dir string, ref SegmentRef, addressKeys, topicKeys []string) (SegmentRef, error) {
+	return writeEventLogIndexV3SegmentWithScope(dir, ref, addressKeys, topicKeys, nil)
+}
+
+func writeEventLogIndexV3SegmentWithScope(dir string, ref SegmentRef, addressKeys, topicKeys []string, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	if err := validateEventLogIndexRef(ref); err != nil {
 		return SegmentRef{}, err
 	}
@@ -340,11 +344,7 @@ func writeEventLogIndexV3Segment(dir string, ref SegmentRef, addressKeys, topicK
 	ref.Size = size
 	ref.Checksum = checksum
 	ref.Path = contentAddressedSnapshotPath(ref.Path, ref.Checksum)
-	finalAbs := filepath.Join(dir, ref.Path)
-	if err := os.Rename(tmpName, finalAbs); err != nil {
-		return SegmentRef{}, err
-	}
-	if err := syncSnapshotDir(filepath.Dir(finalAbs)); err != nil {
+	if _, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, ownerScope); err != nil {
 		return SegmentRef{}, err
 	}
 	return ref, nil

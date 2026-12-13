@@ -442,7 +442,13 @@ func refreshSystemHistoryRoutingWithLimitsContext(ctx context.Context, dir strin
 		return false, nil
 	}
 	ctx, releasePending := withPendingOutputScope(ctx, dir)
+	pendingScope := pendingOutputScopeFromContext(ctx)
 	defer releasePending()
+	cleanupCreated := func() {
+		created := pendingScope.CreatedRefs()
+		releasePending()
+		failedCleanup.Add(manifest, created...)
+	}
 	stats, ref, built, err := buildAdaptiveSystemHistoryRouting(ctx, dir, manifest, old, limit, startTx, limits)
 	if state != nil && state.metric != nil {
 		state.metric.attempts.Inc(int64(stats.attempts))
@@ -450,20 +456,19 @@ func refreshSystemHistoryRoutingWithLimitsContext(ctx context.Context, dir strin
 		state.metric.budgets.Inc(int64(stats.budgetRejects))
 	}
 	if err != nil {
+		cleanupCreated()
 		return false, err
 	}
 	if err := contextError(ctx); err != nil {
-		releasePending()
-		if built {
-			failedCleanup.Add(manifest, ref)
-		}
+		cleanupCreated()
 		return false, err
 	}
 	if built {
 		if _, err := NewAggregator(dir).integrateWithPhysicalCheck(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
-			releasePending()
 			if !isManifestPostRenameSyncError(err) {
-				failedCleanup.Add(manifest, ref)
+				cleanupCreated()
+			} else {
+				releasePending()
 			}
 			return false, err
 		}

@@ -947,6 +947,9 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 	if err := syncDir(dir); err != nil {
 		return err
 	}
+	if err := syncPublishedSnapshotManifestsDir(dir); err != nil {
+		return fmt.Errorf("snapshots: sync published manifests before compaction cleanup: %w", err)
+	}
 	if hasPendingSnapshotBuild(dir) {
 		return nil
 	}

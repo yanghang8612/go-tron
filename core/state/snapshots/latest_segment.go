@@ -908,13 +908,17 @@ func WriteLatestSegment(dir string, ref SegmentRef, entries []LatestEntry) (Segm
 	if err := tmp.Close(); err != nil {
 		return SegmentRef{}, err
 	}
-	if err := os.Rename(tmpName, abs); err != nil {
+	if _, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, nil); err != nil {
 		return SegmentRef{}, err
 	}
 	return ref, nil
 }
 
 func writeLatestSegmentFromIterator(dir string, ref SegmentRef, iter latestEntryIterator) (SegmentRef, error) {
+	return writeLatestSegmentFromIteratorContext(context.Background(), dir, ref, iter)
+}
+
+func writeLatestSegmentFromIteratorContext(ctx context.Context, dir string, ref SegmentRef, iter latestEntryIterator) (SegmentRef, error) {
 	if iter == nil {
 		return SegmentRef{}, errors.New("snapshots: nil latest entry iterator")
 	}
@@ -925,13 +929,13 @@ func writeLatestSegmentFromIterator(dir string, ref SegmentRef, iter latestEntry
 		ref.Dataset = SegmentDatasetKVLatest
 	}
 	if isLatestBinarySegmentPath(ref.Path) {
-		segRef, _, _, err := writeLatestBinarySegmentAndAccessor(dir, ref, iter)
+		segRef, _, _, err := writeLatestBinarySegmentWithCompanionsContext(ctx, dir, ref, iter, true)
 		return segRef, err
 	}
 	if err := validateLatestStreamRef(ref); err != nil {
 		return SegmentRef{}, err
 	}
-	return writeLatestJSONSegmentFromIterator(dir, ref, iter)
+	return writeLatestJSONSegmentFromIteratorContext(ctx, dir, ref, iter)
 }
 
 func validateLatestStreamRef(ref SegmentRef) error {
@@ -958,6 +962,10 @@ func validateLatestStreamRef(ref SegmentRef) error {
 }
 
 func writeLatestJSONSegmentFromIterator(dir string, ref SegmentRef, iter latestEntryIterator) (SegmentRef, error) {
+	return writeLatestJSONSegmentFromIteratorContext(context.Background(), dir, ref, iter)
+}
+
+func writeLatestJSONSegmentFromIteratorContext(ctx context.Context, dir string, ref SegmentRef, iter latestEntryIterator) (SegmentRef, error) {
 	abs := filepath.Join(dir, ref.Path)
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return SegmentRef{}, err
@@ -1031,7 +1039,10 @@ func writeLatestJSONSegmentFromIterator(dir string, ref SegmentRef, iter latestE
 	ref.Size = size
 	ref.Rows = uint64(count)
 	ref.Checksum = checksum
-	if err := os.Rename(tmpName, abs); err != nil {
+	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, pendingOutputScopeFromContext(ctx)); err != nil {
+		if outcome.Created {
+			return ref, err
+		}
 		return SegmentRef{}, err
 	}
 	return ref, nil

@@ -2030,11 +2030,7 @@ func (f *hashedRoutingFamily) buildShard(
 	}
 	ref.Checksum = fmt.Sprintf("sha256:%x", fileHash.Sum(nil))
 	ref.Path = fmt.Sprintf("history/%s-%d-%d-%x.route", f.fileStem, from, to, fileHash.Sum(nil))
-	pinPendingOutputFromContext(ctx, dir, ref.Path)
-	if err = os.Rename(name, filepath.Join(dir, ref.Path)); err != nil {
-		return ref, false, err
-	}
-	if err = syncSnapshotDir(filepath.Join(dir, "history")); err != nil {
+	if _, err = installImmutableSnapshotFile(dir, ref.Path, name, ref.Size, ref.Checksum, pendingOutputScopeFromContext(ctx)); err != nil {
 		return ref, false, err
 	}
 	return ref, true, nil
@@ -2238,20 +2234,30 @@ func (f *hashedRoutingFamily) refreshContext(ctx context.Context, dir string, bu
 		policy = f.defaultPolicy()
 	}
 	ctx, releasePending := withPendingOutputScope(ctx, dir)
+	pendingScope := pendingOutputScopeFromContext(ctx)
 	defer releasePending()
+	cleanupCreated := func() {
+		created := pendingScope.CreatedRefs()
+		releasePending()
+		failedCleanup.Add(manifest, created...)
+	}
 	ref, built, err := f.buildWithPolicy(ctx, dir, manifest, maxNew, dictBudget, policy, !busy)
-	if err != nil || !built {
+	if err != nil {
+		cleanupCreated()
 		return false, err
 	}
+	if !built {
+		return false, nil
+	}
 	if err := contextError(ctx); err != nil {
-		releasePending()
-		failedCleanup.Add(manifest, ref)
+		cleanupCreated()
 		return false, err
 	}
 	if _, err := NewAggregator(dir).integrateWithPhysicalCheck(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
-		releasePending()
 		if !isManifestPostRenameSyncError(err) {
-			failedCleanup.Add(manifest, ref)
+			cleanupCreated()
+		} else {
+			releasePending()
 		}
 		return false, err
 	}

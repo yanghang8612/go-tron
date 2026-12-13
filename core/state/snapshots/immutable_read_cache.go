@@ -8,7 +8,6 @@ import (
 	"errors"
 	"math"
 	"os"
-	"path/filepath"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -459,13 +458,7 @@ var immutableReadCacheRegistry struct {
 }
 
 func normalizeImmutableReadCacheDir(dir string) string {
-	if dir == "" {
-		return ""
-	}
-	if abs, err := filepath.Abs(dir); err == nil {
-		return filepath.Clean(abs)
-	}
-	return filepath.Clean(dir)
+	return canonicalSnapshotPath(dir)
 }
 
 func registerImmutableReadCache(dir string, c *ImmutableReadCache) {
@@ -953,10 +946,12 @@ func (c *ImmutableReadCache) evictPathLocked(relPath string) []func() error {
 		}
 		delete(c.accByPath, relPath)
 	}
-	c.accPageMu.Lock()
-	c.accDirPages.evictPath(relPath)
-	c.accLeafPages.evictPath(relPath)
-	c.accPageMu.Unlock()
+	func() {
+		c.accPageMu.Lock()
+		defer c.accPageMu.Unlock()
+		c.accDirPages.evictPath(relPath)
+		c.accLeafPages.evictPath(relPath)
+	}()
 	if keys := c.storByPath[relPath]; len(keys) > 0 {
 		for k := range keys {
 			if elem, ok := c.storEntries[k]; ok {
@@ -967,10 +962,12 @@ func (c *ImmutableReadCache) evictPathLocked(relPath string) []func() error {
 		}
 		delete(c.storByPath, relPath)
 	}
-	c.storPageMu.Lock()
-	c.storDirPages.evictPath(relPath)
-	c.storLeafPages.evictPath(relPath)
-	c.storPageMu.Unlock()
+	func() {
+		c.storPageMu.Lock()
+		defer c.storPageMu.Unlock()
+		c.storDirPages.evictPath(relPath)
+		c.storLeafPages.evictPath(relPath)
+	}()
 	if keys := c.auxByPath[relPath]; len(keys) > 0 {
 		for k := range keys {
 			if elem, ok := c.auxEntries[k]; ok {
@@ -981,10 +978,12 @@ func (c *ImmutableReadCache) evictPathLocked(relPath string) []func() error {
 		}
 		delete(c.auxByPath, relPath)
 	}
-	c.auxPageMu.Lock()
-	c.auxDirPages.evictPath(relPath)
-	c.auxLeafPages.evictPath(relPath)
-	c.auxPageMu.Unlock()
+	func() {
+		c.auxPageMu.Lock()
+		defer c.auxPageMu.Unlock()
+		c.auxDirPages.evictPath(relPath)
+		c.auxLeafPages.evictPath(relPath)
+	}()
 	if keys := c.kvByPath[relPath]; len(keys) > 0 {
 		for k := range keys {
 			if elem, ok := c.kvEntries[k]; ok {

@@ -332,11 +332,15 @@ func (r eventLogV3ChainReader) IterateEventLogs(fromBlock, toBlock uint64, filte
 }
 
 func BuildEventLogV4SegmentFromChain(chain *rawdb.ChainDB, dir, relPath string, fromBlock, toBlock uint64) (SegmentRef, error) {
+	return buildEventLogV4SegmentFromChainWithScope(chain, dir, relPath, fromBlock, toBlock, nil)
+}
+
+func buildEventLogV4SegmentFromChainWithScope(chain *rawdb.ChainDB, dir, relPath string, fromBlock, toBlock uint64, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	if chain == nil {
 		return SegmentRef{}, errors.New("snapshots: nil chain database")
 	}
 	return buildAnchoredEventLogFromChain(chain, toBlock, func() (SegmentRef, error) {
-		return buildEventLogV4ChainReplay(chain, dir, relPath, fromBlock, toBlock)
+		return buildEventLogVersionChainReplayWithScope(chain, dir, relPath, fromBlock, toBlock, EventLogSegmentV4Version, ownerScope)
 	})
 }
 
@@ -533,25 +537,29 @@ type eventLogLookupAny interface {
 }
 
 func buildEventLogV5PairFromReaderWorkers(reader rawdb.EventLogReader, dir string, fromBlock, toBlock uint64, workers int) (SegmentRef, SegmentRef, error) {
-	return buildEventLogCompactPairFromReaderWorkers(reader, dir, fromBlock, toBlock, EventLogSegmentV5Version, workers)
+	return buildEventLogCompactPairFromReaderWorkersWithScope(reader, dir, fromBlock, toBlock, EventLogSegmentV5Version, workers, nil)
 }
 
 func buildEventLogV6PairFromReaderWorkers(reader rawdb.EventLogReader, dir string, fromBlock, toBlock uint64, workers int) (SegmentRef, SegmentRef, error) {
-	return buildEventLogCompactPairFromReaderWorkers(reader, dir, fromBlock, toBlock, EventLogSegmentV6Version, workers)
+	return buildEventLogCompactPairFromReaderWorkersWithScope(reader, dir, fromBlock, toBlock, EventLogSegmentV6Version, workers, nil)
 }
 
 func buildEventLogCompactPairFromReaderWorkers(reader rawdb.EventLogReader, dir string, fromBlock, toBlock uint64, version uint32, workers int) (SegmentRef, SegmentRef, error) {
-	eventRef, addressKeys, topicKeys, err := buildEventLogCompactSegmentWithKeys(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, version, workers)
+	return buildEventLogCompactPairFromReaderWorkersWithScope(reader, dir, fromBlock, toBlock, version, workers, nil)
+}
+
+func buildEventLogCompactPairFromReaderWorkersWithScope(reader rawdb.EventLogReader, dir string, fromBlock, toBlock uint64, version uint32, workers int, ownerScope *pendingOutputScope) (SegmentRef, SegmentRef, error) {
+	eventRef, addressKeys, topicKeys, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, version, workers, ownerScope)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, err
 	}
-	indexRef, err := writeEventLogIndexV3Segment(dir, SegmentRef{
+	indexRef, err := writeEventLogIndexV3SegmentWithScope(dir, SegmentRef{
 		Dataset:   SegmentDatasetEventLog,
 		Kind:      SegmentEventLogIndex,
 		FromTxNum: fromBlock,
 		ToTxNum:   toBlock,
 		Path:      EventLogIndexSegmentPath(fromBlock, toBlock),
-	}, addressKeys, topicKeys)
+	}, addressKeys, topicKeys, ownerScope)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, err
 	}
@@ -580,22 +588,33 @@ func BuildEventLogV6SegmentFromReader(reader rawdb.EventLogReader, dir, relPath 
 }
 
 func buildEventLogVersionFromReader(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, version uint32) (SegmentRef, error) {
+	return buildEventLogVersionFromReaderWithScope(reader, dir, relPath, fromBlock, toBlock, version, nil)
+}
+
+func buildEventLogVersionFromReaderWithScope(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, version uint32, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	switch version {
 	case EventLogSegmentV6Version:
-		return BuildEventLogV6SegmentFromReader(reader, dir, relPath, fromBlock, toBlock)
+		ref, _, _, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, relPath, fromBlock, toBlock, EventLogSegmentV6Version, eventLogPayloadWorkers(), ownerScope)
+		return ref, err
 	case EventLogSegmentV5Version:
-		return BuildEventLogV5SegmentFromReader(reader, dir, relPath, fromBlock, toBlock)
+		ref, _, _, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, relPath, fromBlock, toBlock, EventLogSegmentV5Version, eventLogPayloadWorkers(), ownerScope)
+		return ref, err
 	default:
-		return BuildEventLogV4SegmentFromReader(reader, dir, relPath, fromBlock, toBlock)
+		ref, _, _, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, relPath, fromBlock, toBlock, EventLogSegmentV4Version, eventLogPayloadWorkers(), ownerScope)
+		return ref, err
 	}
 }
 
 func buildEventLogV4SegmentFromReaderWorkers(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, workers int) (SegmentRef, error) {
-	ref, _, _, err := buildEventLogCompactSegmentWithKeys(reader, dir, relPath, fromBlock, toBlock, EventLogSegmentV4Version, workers)
+	ref, _, _, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, relPath, fromBlock, toBlock, EventLogSegmentV4Version, workers, nil)
 	return ref, err
 }
 
 func buildEventLogCompactSegmentWithKeys(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, version uint32, workers int) (SegmentRef, []string, []string, error) {
+	return buildEventLogCompactSegmentWithKeysAndScope(reader, dir, relPath, fromBlock, toBlock, version, workers, nil)
+}
+
+func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, version uint32, workers int, ownerScope *pendingOutputScope) (SegmentRef, []string, []string, error) {
 	if !isEventLogCompactSegmentVersion(version) {
 		return SegmentRef{}, nil, nil, fmt.Errorf("snapshots: unsupported compact event-log version %d", version)
 	}
@@ -772,19 +791,15 @@ func buildEventLogCompactSegmentWithKeys(reader rawdb.EventLogReader, dir, relPa
 		return SegmentRef{}, nil, nil, err
 	}
 	finalTmp = nil
-	finalAbs := contentAddressedSnapshotPath(filepath.Join(dir, ref.Path), checksum)
-	if err := publishStateDomainChangeBinaryTemp(finalName, finalAbs); err != nil {
-		return SegmentRef{}, nil, nil, err
+	finalRel := filepath.ToSlash(contentAddressedSnapshotPath(ref.Path, checksum))
+	outcome, err := installImmutableSnapshotFile(dir, finalRel, finalName, size, checksum, ownerScope)
+	if outcome.SrcConsumed {
+		removeFinalTmp = false
 	}
-	removeFinalTmp = false
-	if err := syncSnapshotDir(filepath.Dir(finalAbs)); err != nil {
-		return SegmentRef{}, nil, nil, err
-	}
-	rel, err := filepath.Rel(dir, finalAbs)
 	if err != nil {
 		return SegmentRef{}, nil, nil, err
 	}
-	ref.Path, ref.Size, ref.Checksum = filepath.ToSlash(rel), size, checksum
+	ref.Path, ref.Size, ref.Checksum = finalRel, size, checksum
 	if err := CheckEventLogSegment(dir, ref); err != nil {
 		return SegmentRef{}, nil, nil, fmt.Errorf("snapshots: verify newly written V%d event log: %w", version, err)
 	}
@@ -4181,6 +4196,10 @@ func readEventLogV3LookupV2Keys(file io.ReaderAt, offset, length, size uint64, k
 }
 
 func writeFreshEventLogV4Index(dir string, eventRef SegmentRef, relPath string) (SegmentRef, error) {
+	return writeFreshEventLogV4IndexWithScope(dir, eventRef, relPath, nil)
+}
+
+func writeFreshEventLogV4IndexWithScope(dir string, eventRef SegmentRef, relPath string, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	seg, err := OpenEventLogSegment(dir, eventRef)
 	if err != nil {
 		return SegmentRef{}, err
@@ -4210,7 +4229,7 @@ func writeFreshEventLogV4Index(dir string, eventRef SegmentRef, relPath string) 
 		for i, k := range topicKeys {
 			topicStrings[i] = string(k)
 		}
-		return writeEventLogIndexV3Segment(dir, ref, addressStrings, topicStrings)
+		return writeEventLogIndexV3SegmentWithScope(dir, ref, addressStrings, topicStrings, ownerScope)
 	}
 	addressPostings := make(map[string][]uint64, len(addressKeys))
 	for _, key := range addressKeys {
@@ -4220,5 +4239,5 @@ func writeFreshEventLogV4Index(dir string, eventRef SegmentRef, relPath string) 
 	for _, key := range topicKeys {
 		topicPostings[string(key)] = []uint64{eventRef.FromTxNum}
 	}
-	return writeEventLogIndexSegment(dir, ref, addressPostings, topicPostings)
+	return writeEventLogIndexSegmentWithScope(dir, ref, addressPostings, topicPostings, ownerScope)
 }

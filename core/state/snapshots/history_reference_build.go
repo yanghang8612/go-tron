@@ -291,8 +291,9 @@ func BuildStateHistoryReferenceTrioReadContext(ctx context.Context, view rawdb.S
 			localPending.Release()
 			return
 		}
+		created := localPending.CreatedRefs()
 		localPending.Release()
-		for _, output := range []SegmentRef{seg, idx, accessor} {
+		for _, output := range created {
 			if output.Path != "" {
 				queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, output)
 			}
@@ -317,9 +318,7 @@ func BuildStateHistoryReferenceTrioReadContext(ctx context.Context, view rawdb.S
 	if err := ctx.Err(); err != nil {
 		return nil, stats, err
 	}
-	pinPendingOutputFromContext(ctx, dir, seg.Path)
-	pinPendingOutputFromContext(ctx, dir, accessor.Path)
-	pinPendingOutputFromContext(ctx, dir, idx.Path)
+	handoffPendingOutputsToContext(ctx, dir, localPending, seg, accessor, idx)
 	published = true
 	return []SegmentRef{seg, accessor, idx}, stats, nil
 }

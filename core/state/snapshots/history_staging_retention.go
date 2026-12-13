@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -208,6 +207,10 @@ func BindHistoryStagingColdRetention(dir string, manager *rawdb.HistoryStagingMa
 	return bindHistoryStagingColdRetentionWithSync(dir, manager, syncSnapshotDir)
 }
 
+func historyStagingRetentionKey(dir string) string {
+	return canonicalSnapshotPath(dir)
+}
+
 func bindHistoryStagingColdRetentionWithSync(dir string, manager *rawdb.HistoryStagingManager, syncDir func(string) error) error {
 	if syncDir == nil {
 		syncDir = syncSnapshotDir
@@ -215,11 +218,10 @@ func bindHistoryStagingColdRetentionWithSync(dir string, manager *rawdb.HistoryS
 	if dir == "" || manager == nil {
 		return errors.New("snapshots: missing staging cold directory or manager")
 	}
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return err
+	key := historyStagingRetentionKey(dir)
+	if key == "" {
+		return errors.New("snapshots: missing staging cold directory")
 	}
-	key := filepath.Clean(abs)
 	candidate := &historyStagingRetentionBinding{manager: manager}
 	// Coordinate first-time staging registration with manifestPublicationMu so
 	// unstaged retirement paths cannot unlink files concurrently with binding.
@@ -258,11 +260,11 @@ func bindHistoryStagingColdRetentionWithSync(dir string, manager *rawdb.HistoryS
 }
 
 func historyStagingRetentionFor(dir string) (*historyStagingRetentionBinding, bool) {
-	abs, err := filepath.Abs(dir)
-	if err != nil {
+	key := historyStagingRetentionKey(dir)
+	if key == "" {
 		return nil, false
 	}
-	value, present := historyStagingRetention.Load(filepath.Clean(abs))
+	value, present := historyStagingRetention.Load(key)
 	if !present {
 		return nil, false
 	}

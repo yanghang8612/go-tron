@@ -589,8 +589,9 @@ func compactStateDomainChangeReferenceHistoryProjectionContext(ctx context.Conte
 			localPending.Release()
 			return
 		}
+		created := localPending.CreatedRefs()
 		localPending.Release()
-		for _, outRef := range []SegmentRef{seg, idx, accessor} {
+		for _, outRef := range created {
 			if outRef.Path != "" {
 				queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, outRef)
 			}
@@ -616,9 +617,7 @@ func compactStateDomainChangeReferenceHistoryProjectionContext(ctx context.Conte
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	pinPendingOutputFromContext(ctx, dir, seg.Path)
-	pinPendingOutputFromContext(ctx, dir, accessor.Path)
-	pinPendingOutputFromContext(ctx, dir, idx.Path)
+	handoffPendingOutputsToContext(ctx, dir, localPending, seg, accessor, idx)
 	published = true
 	return []SegmentRef{seg, accessor, idx}, nil
 }
