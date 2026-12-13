@@ -1344,6 +1344,107 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 		h.completeNextBlockFetch(hG)
 		h.clearAdvFetching(hG)
 	}
+
+	// Order H (R3-07 Concurrent Primary vs Hedge Single-Offer Claim):
+	// Accepted A disconnects leaving a headless tracker. Peer B advertises hH
+	// (recording its offer) and pauses before claiming its offer; checkHedgedBlockFetch
+	// claims B's offer and sends 1 FETCH_INV_DATA; B's primary handleInventory resumes
+	// and MUST NOT send a second FETCH_INV_DATA on B's connection!
+	{
+		peerHA, closeHA := testPeer(t, "198.51.100.109:18888")
+		defer closeHA()
+		psHA := &peerState{peer: peerHA, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+		peerHB, closeHB := testPeer(t, "198.51.100.110:18888")
+		defer closeHB()
+		psHB := &peerState{peer: peerHB, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+		h.mu.Lock()
+		h.peers[peerHA.ID()] = psHA
+		h.peers[peerHB.ID()] = psHB
+		h.mu.Unlock()
+		defer func() {
+			h.mu.Lock()
+			delete(h.peers, peerHA.ID())
+			delete(h.peers, peerHB.ID())
+			h.mu.Unlock()
+		}()
+
+		var hH tcommon.Hash
+		binary.BigEndian.PutUint64(hH[:8], 1)
+		hH[31] = 0x72
+		h.fetchBlockTimeout = 50 * time.Millisecond
+
+		var hbSends atomic.Int32
+		orderHHook := func(p *p2p.Peer, code byte, _ []byte) bool {
+			if code != p2p.MsgFetchInvData {
+				return false
+			}
+			if p == peerHB {
+				hbSends.Add(1)
+			}
+			return true
+		}
+		testPeerTrySendHook.Store(&orderHHook)
+
+		invH, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{hH[:]}})
+		// 1. Primary A accepts send, then disconnects leaving a headless tracker.
+		h.handleInventory(peerHA, psHA, invH)
+		h.OnPeerDisconnected(peerHA)
+
+		// 2. Peer B advertises hH and parks strictly AFTER recordAdvBlockOffer,
+		//    right BEFORE consuming its offer.
+		atClaim := make(chan struct{})
+		releaseClaim := make(chan struct{})
+		var claimOnce sync.Once
+		claimHook := func(hash tcommon.Hash) {
+			if hash == hH {
+				claimOnce.Do(func() {
+					close(atClaim)
+					<-releaseClaim
+				})
+			}
+		}
+		h.testBeforeBlockOfferClaim.Store(&claimHook)
+		defer func() {
+			h.testBeforeBlockOfferClaim.Store(nil)
+			select {
+			case <-releaseClaim:
+			default:
+				close(releaseClaim)
+			}
+		}()
+
+		primaryBDone := make(chan struct{})
+		go func() {
+			defer close(primaryBDone)
+			h.handleInventory(peerHB, psHB, invH)
+		}()
+		select {
+		case <-atClaim:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Order H: timed out waiting for testBeforeBlockOfferClaim")
+		}
+		h.testBeforeBlockOfferClaim.Store(nil)
+
+		// 3. Concurrent hedge wins B's single-use offer and sends 1 FETCH_INV_DATA!
+		_ = h.checkHedgedBlockFetch(now)
+		if got := hbSends.Load(); got != 1 {
+			t.Fatalf("Order H: hedge dispatched %d fetches to peerHB, want 1", got)
+		}
+
+		// 4. Release B's primary handleInventory: lost offer claim MUST be excluded
+		//    from outgoing batch -> total sends to peerHB remains EXACTLY 1!
+		close(releaseClaim)
+		select {
+		case <-primaryBDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Order H: timed out waiting for peerHB handleInventory")
+		}
+		if got := hbSends.Load(); got != 1 {
+			t.Fatalf("R3-07 Order H: concurrent primary+hedge sent %d FETCH_INV_DATA frames for one offer on peerHB, want 1", got)
+		}
+		h.completeNextBlockFetch(hH)
+		h.clearAdvFetching(hH)
+	}
 	testPeerTrySendHook.Store(&dropAll)
 
 	// 2a) Default TronHandler wiring records advSpread before queueing (preventing

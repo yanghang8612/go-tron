@@ -385,6 +385,7 @@ type TronHandler struct {
 	// Optional test hooks for deterministic concurrency testing.
 	testBeforeInsertAdvBlock  func(hash tcommon.Hash)
 	testBeforeSendSyncAck     func()
+	testBeforeBlockOfferClaim atomic.Pointer[func(tcommon.Hash)]
 	testAfterPeriodicSnapshot func()
 	testPbftNow               func() time.Time
 	testDisableGenesisCache   bool
@@ -4764,13 +4765,54 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 	}
 	// Filter out items we already have or already reserved for fetch, request the rest.
 	var needed [][]byte
+	var consumedOffers map[tcommon.Hash]time.Time
+	var trackedInFlight *inFlightNextBlock
 	switch inv.Type {
 	case corepb.Inventory_BLOCK:
+		var nextNum uint64
+		if h.chain != nil {
+			if cur := h.chain.CurrentBlock(); cur != nil {
+				nextNum = cur.Number() + 1
+			}
+		}
+		offerHook := h.testBeforeBlockOfferClaim.Load()
 		for _, id := range inv.Ids {
 			hash := tcommon.BytesToHash(id)
-			if h.chain.GetBlockByHash(hash) == nil && !h.chain.HasBlockInKhaosDB(hash) && h.reserveAdvBlockFetchForPeerInstance(hash, peer, now) {
-				needed = append(needed, id)
+			if h.chain.GetBlockByHash(hash) != nil || h.chain.HasBlockInKhaosDB(hash) {
+				continue
 			}
+			if offerHook != nil && *offerHook != nil {
+				(*offerHook)(hash)
+			}
+			// Claim this peer's single-use adv block offer FIRST so a concurrent
+			// checkHedgedBlockFetch cannot also claim the same offer and send a
+			// duplicate FETCH_INV_DATA on this connection (java-tron disconnects).
+			var offeredAt time.Time
+			var hasOffer bool
+			if ps != nil {
+				offeredAt, hasOffer = ps.consumeAdvBlockOfferAt(hash)
+				if !hasOffer {
+					continue
+				}
+			}
+			wantTrack := trackedInFlight == nil && nextNum > 0 && len(id) >= 8 && binary.BigEndian.Uint64(id[:8]) == nextNum
+			reserved, fb := h.claimAdvBlockFetchForPeer(hash, nextNum, wantTrack, peer, now)
+			if !reserved {
+				if hasOffer {
+					ps.restoreAdvBlockOffer(hash, offeredAt, now)
+				}
+				continue
+			}
+			if fb != nil {
+				trackedInFlight = fb
+			}
+			if hasOffer {
+				if consumedOffers == nil {
+					consumedOffers = make(map[tcommon.Hash]time.Time, len(inv.Ids))
+				}
+				consumedOffers[hash] = offeredAt
+			}
+			needed = append(needed, id)
 		}
 	case corepb.Inventory_TRX:
 		for _, id := range inv.Ids {
@@ -4790,36 +4832,29 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 		fetch := &corepb.Inventory{Type: inv.Type, Ids: needed}
 		data, err := proto.Marshal(fetch)
 		if err != nil {
+			if trackedInFlight != nil {
+				h.fetchBlockMu.Lock()
+				if h.inFlightBlock == trackedInFlight {
+					h.inFlightBlock = nil
+				}
+				h.clearAdvFetchingIfOwner(trackedInFlight.hash, peer)
+				h.fetchBlockMu.Unlock()
+			}
 			for _, id := range needed {
-				h.clearAdvFetchingIfOwner(tcommon.BytesToHash(id), peer)
+				hash := tcommon.BytesToHash(id)
+				h.clearAdvFetchingIfOwner(hash, peer)
+				if ps != nil {
+					if offeredAt, ok := consumedOffers[hash]; ok {
+						ps.restoreAdvBlockOffer(hash, offeredAt, now)
+					}
+				}
 			}
 			return true
 		}
-		var consumedOffers map[tcommon.Hash]time.Time
 		if ps != nil {
 			for _, id := range needed {
 				hash := tcommon.BytesToHash(id)
 				ps.recordAdvRequestForType(inv.Type, hash, now)
-				if inv.Type == corepb.Inventory_BLOCK {
-					if offeredAt, ok := ps.consumeAdvBlockOfferAt(hash); ok {
-						if consumedOffers == nil {
-							consumedOffers = make(map[tcommon.Hash]time.Time, len(needed))
-						}
-						consumedOffers[hash] = offeredAt
-					}
-				}
-			}
-		}
-		var trackedInFlight *inFlightNextBlock
-		if inv.Type == corepb.Inventory_BLOCK && h.chain != nil {
-			if cur := h.chain.CurrentBlock(); cur != nil {
-				nextNum := cur.Number() + 1
-				for _, id := range needed {
-					if binary.BigEndian.Uint64(id[:8]) == nextNum {
-						trackedInFlight = h.trackNextBlockFetch(tcommon.BytesToHash(id), nextNum, peer, now)
-						break
-					}
-				}
 			}
 		}
 		if peerTrySend(peer, p2p.MsgFetchInvData, data) {
@@ -4949,20 +4984,61 @@ func (h *TronHandler) reserveAdvFetchForPeerInstance(hash tcommon.Hash, peer *p2
 	return h.reserveAdvFetchInternal(hash, peerID, peer, now)
 }
 
+// claimAdvBlockFetchForPeer atomically checks insertingAdvBlocks and active
+// live inFlightBlock ownership, reserves advFetching, and (when wantTrack is
+// true) installs provisional next-block tracking under h.fetchBlockMu -> h.advFetchingMu (leaf).
+func (h *TronHandler) claimAdvBlockFetchForPeer(hash tcommon.Hash, blockNum uint64, wantTrack bool, peer *p2p.Peer, now time.Time) (bool, *inFlightNextBlock) {
+	if h == nil {
+		return false, nil
+	}
+	h.fetchBlockMu.Lock()
+	if _, inserting := h.insertingAdvBlocks[hash]; inserting {
+		h.fetchBlockMu.Unlock()
+		return false, nil
+	}
+	if h.inFlightBlock != nil && h.inFlightBlock.hash == hash && !h.inFlightBlock.completed &&
+		h.survivingInFlightPeerLocked(h.inFlightBlock, hash, nil) != nil {
+		h.fetchBlockMu.Unlock()
+		return false, nil
+	}
+	if !h.reserveAdvFetchForPeerInstance(hash, peer, now) {
+		h.fetchBlockMu.Unlock()
+		return false, nil
+	}
+	var fb *inFlightNextBlock
+	if wantTrack && peer != nil {
+		if h.inFlightBlock == nil || (h.inFlightBlock.hash == hash && h.survivingInFlightPeerLocked(h.inFlightBlock, hash, nil) == nil) {
+			fb = &inFlightNextBlock{
+				hash:             hash,
+				num:              blockNum,
+				peer:             peer,
+				startedAt:        now,
+				lastAttempt:      now,
+				attempts:         1,
+				triedPeers:       map[string]struct{}{peer.ID(): {}},
+				provisionalPeers: map[*p2p.Peer]struct{}{peer: {}},
+				acceptedPeers:    make(map[*p2p.Peer]struct{}),
+			}
+			h.inFlightBlock = fb
+		}
+	}
+	h.fetchBlockMu.Unlock()
+	if fb != nil {
+		select {
+		case h.hedgeSignal <- struct{}{}:
+		default:
+		}
+	}
+	return true, fb
+}
+
 // reserveAdvBlockFetchForPeerInstance atomically checks insertingAdvBlocks
 // before reserving advFetching under h.fetchBlockMu -> h.advFetchingMu (leaf),
 // so long InsertBlock runs (exceeding advFetchingTTL or 2 map rotations) never
 // admit duplicate block fetches.
 func (h *TronHandler) reserveAdvBlockFetchForPeerInstance(hash tcommon.Hash, peer *p2p.Peer, now time.Time) bool {
-	if h == nil {
-		return false
-	}
-	h.fetchBlockMu.Lock()
-	defer h.fetchBlockMu.Unlock()
-	if _, inserting := h.insertingAdvBlocks[hash]; inserting {
-		return false
-	}
-	return h.reserveAdvFetchForPeerInstance(hash, peer, now)
+	reserved, _ := h.claimAdvBlockFetchForPeer(hash, 0, false, peer, now)
+	return reserved
 }
 
 func (h *TronHandler) reserveAdvFetchInternal(hash tcommon.Hash, peerID string, peer *p2p.Peer, now time.Time) bool {

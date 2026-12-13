@@ -1258,7 +1258,8 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 			t.Fatal("R3-06: unanswered chain probe did not autonomously retire peer on virtual timeout")
 		}
 
-		// Also verify Stop() cancels a live probe timer cleanly (synctest detects any leaked goroutine).
+		// Also verify Stop() cancels a live probe timer cleanly: advancing virtual
+		// time past syncChainRequestTimeout after Stop() MUST NOT close pCancel.
 		bc2, bc2Peer := stdnet.Pipe()
 		defer bc2Peer.Close()
 		pCancel := p2p.NewPeer(bc2, "probe-cancel-stop:18888", false, hAuto)
@@ -1269,8 +1270,135 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 		testPeerTrySendHook.Store(&allowCancelProbe)
 		ssAuto.SendSyncChainProbe(pCancel, types.BlockID{})
 		ssAuto.Stop()
+		time.Sleep(syncChainRequestTimeout + time.Second)
 		synctest.Wait()
+		if pCancel.IsClosed() {
+			t.Fatal("R3-06: cancelled chain probe timer still closed peer after Stop()")
+		}
 	})
+
+	// R3-06a: Probe timeout sequence MUST NOT reuse seq=1 across sequential probes
+	// on the same peer; a stalled callback from Probe A (seqA) must ignore Probe B (seqB).
+	pSeq, closeSeq := testPeer(t, "probe-seq-reuse:18888")
+	defer closeSeq()
+	psSeq := &peerState{peer: pSeq, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 20}
+	h.mu.Lock()
+	h.peers[pSeq.ID()] = psSeq
+	h.mu.Unlock()
+	allowSeqProbe := func(p *p2p.Peer, code byte, _ []byte) bool {
+		return p == pSeq && code == p2p.MsgSyncBlockChain
+	}
+	testPeerTrySendHook.Store(&allowSeqProbe)
+	ss.mu.Lock()
+	ss.doReset()
+	ss.mu.Unlock()
+	ss.SendSyncChainProbe(pSeq, types.BlockID{})
+	ss.mu.Lock()
+	seqA := ss.pendingChainProbes[pSeq].seq
+	ss.mu.Unlock()
+	if seqA == 0 {
+		t.Fatal("R3-06a: Probe A did not record non-zero sequence")
+	}
+	// Consume Probe A reply (deletes map entry), then send Probe B on same peer.
+	ss.HandleChainInventory(pSeq, probeInvPayload)
+	ss.SendSyncChainProbe(pSeq, types.BlockID{})
+	ss.mu.Lock()
+	seqB := ss.pendingChainProbes[pSeq].seq
+	ss.mu.Unlock()
+	if seqB <= seqA {
+		t.Fatalf("R3-06a: Probe B reused or did not advance probe sequence: seqA=%d seqB=%d", seqA, seqB)
+	}
+	// Simulate stalled timer callback from Probe A firing after Probe B started!
+	ss.onChainProbeTimeout(pSeq, seqA)
+	ss.mu.Lock()
+	stillProbeB := ss.pendingChainProbes[pSeq].count == 1 && ss.pendingChainProbes[pSeq].seq == seqB
+	ss.stopPendingChainProbeLocked(pSeq)
+	ss.mu.Unlock()
+	if !stillProbeB || pSeq.IsClosed() || psSeq.closing.Load() {
+		t.Fatalf("R3-06a: stale Probe A timeout callback disrupted Probe B or closed healthy peer: stillProbeB=%v closed=%v closing=%v",
+			stillProbeB, pSeq.IsClosed(), psSeq.closing.Load())
+	}
+
+	// R3-06b: Delayed StartSyncWithReason stalling before ss.mu while a pending
+	// probe reply [0, 1] advances peerRemoteSyncTip=1 MUST NOT attach or send a
+	// head=0 summary, and direct sendSyncBlockChain/SendSyncChainProbe also enforce the floor.
+	pDelay, closeDelay := testPeer(t, "probe-delayed-start:18888")
+	defer closeDelay()
+	psDelay := &peerState{peer: pDelay, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 20}
+	h.mu.Lock()
+	h.peers[pDelay.ID()] = psDelay
+	h.mu.Unlock()
+	var delaySends atomic.Int32
+	countDelaySends := func(p *p2p.Peer, code byte, _ []byte) bool {
+		if p == pDelay && code == p2p.MsgSyncBlockChain {
+			delaySends.Add(1)
+		}
+		return true
+	}
+	testPeerTrySendHook.Store(&countDelaySends)
+	ss.mu.Lock()
+	ss.doReset()
+	ss.pendingChainProbes[pDelay] = pendingChainProbe{count: 1, seq: 999, expiresAt: time.Now().Add(time.Minute)}
+	ss.mu.Unlock()
+
+	atDelayLock := make(chan struct{})
+	releaseDelayLock := make(chan struct{})
+	var delayOnce sync.Once
+	delayHook := func() {
+		delayOnce.Do(func() {
+			close(atDelayLock)
+			<-releaseDelayLock
+		})
+	}
+	ss.testBeforeStartSyncLock.Store(&delayHook)
+	defer func() {
+		ss.testBeforeStartSyncLock.Store(nil)
+		select {
+		case <-releaseDelayLock:
+		default:
+			close(releaseDelayLock)
+		}
+	}()
+	delayStartDone := make(chan struct{})
+	go func() {
+		defer close(delayStartDone)
+		ss.StartSyncWithReason(pDelay, "r306b-delayed-start")
+	}()
+	select {
+	case <-atDelayLock:
+	case <-time.After(2 * time.Second):
+		t.Fatal("R3-06b: timed out waiting for StartSyncWithReason pre-lock hook")
+	}
+	ss.testBeforeStartSyncLock.Store(nil)
+	// Probe reply [0, 1] arrives while StartSyncWithReason is parked before ss.mu:
+	// clears pendingChainProbes[pDelay] and advances peerRemoteSyncTip[pDelay] to 1!
+	ss.HandleChainInventory(pDelay, advancingInv)
+	close(releaseDelayLock)
+	select {
+	case <-delayStartDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("R3-06b: timed out waiting for delayed StartSyncWithReason")
+	}
+	if ss.IsSyncPeer(pDelay.ID()) || delaySends.Load() != 0 {
+		t.Fatalf("R3-06b: delayed StartSyncWithReason bypassed advertised-tip floor: isSyncPeer=%v sends=%d",
+			ss.IsSyncPeer(pDelay.ID()), delaySends.Load())
+	}
+	// Direct sendSyncBlockChainWithSummaryForReq and SendSyncChainProbe with tail=0 < tip=1 must also transmit 0 frames.
+	ss.SendSyncChainProbe(pDelay, types.BlockID{})
+	ss.mu.Lock()
+	ss.initSessionLocked(time.Now())
+	psDelaySync, _ := ss.addPeerStateLocked(pDelay)
+	psDelaySync.chainRequested = true
+	psDelaySync.chainSeq = 1
+	reqBelowFloor := outboundSyncRequest{peer: pDelay, peerState: psDelaySync, sessionGen: ss.sessionGen, reqSeq: 1, chain: true}
+	ss.mu.Unlock()
+	ss.sendSyncBlockChainWithSummaryForReq(reqBelowFloor, []types.BlockID{{Num: 0, Hash: genHash}})
+	ss.mu.Lock()
+	rolledBackFloor := !psDelaySync.chainRequested
+	ss.mu.Unlock()
+	if delaySends.Load() != 0 || !rolledBackFloor {
+		t.Fatalf("R3-06b: summary tail=0 bypassed observedTip=1 floor: sends=%d rolledBack=%v", delaySends.Load(), rolledBackFloor)
+	}
 	testPeerTrySendHook.Store(&allowProbeSend)
 
 	// (b) sendFetchBlocksReq must transmit 0 frames when sync is paused!
@@ -2081,7 +2209,9 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 		if ss.hasPendingAsyncDeletes() {
 			t.Fatal("R3-04b(1): non-canonical entry at height <= head was not retired")
 		}
-		// R3-04b(2): Real stale overflow vs REAL replacement startup (doReset + initSessionLocked)!
+		// R3-04b(2): Real stale overflow inside ACTUAL drainBufferedBlocks() wrapper
+		// (so ss.isDraining()==true and doReset() skips DeleteStagedBodies!) vs REAL
+		// replacement initSessionLocked clearing the backlog!
 		ss.mu.Lock()
 		ss.initSessionLocked(time.Now())
 		ss.mu.Unlock()
@@ -2098,10 +2228,12 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			h[1] = byte(i)
 			seedOverflow[i] = rawdb.SyncStagedBlockDelete{Number: uint64(1000 + i), Hash: h}
 		}
+		realCommitted := []rawdb.SyncStagedBlockDelete{{Number: 1, Hash: b1.Hash()}, {Number: 2, Hash: b2.Hash()}}
 		ss.stageDiskMu.Lock()
 		ss.mergePendingAsyncDeletesLocked(seedOverflow)
 		dupCount := ss.pendingAsyncDeleteCountWithLocked(seedOverflow)
 		plusOne := ss.pendingAsyncDeleteCountWithLocked(append(append([]rawdb.SyncStagedBlockDelete(nil), seedOverflow...), rawdb.SyncStagedBlockDelete{Number: 1, Hash: b1.Hash()}))
+		ss.mergePendingAsyncDeletesLocked(realCommitted)
 		ss.stageDiskMu.Unlock()
 		if dupCount != len(seedOverflow) || plusOne != len(seedOverflow)+1 {
 			t.Fatalf("R3-04b: pendingAsyncDeleteCountWithLocked double-counted overlap: dup=%d plusOne=%d want=%d/%d",
@@ -2126,25 +2258,42 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				close(releaseOverflowLock)
 			}
 		}()
-		realCommitted := []rawdb.SyncStagedBlockDelete{{Number: 1, Hash: b1.Hash()}, {Number: 2, Hash: b2.Hash()}}
 		fdb.failStagedDeleteOnly.Store(true)
-		staleOverflowRes := make(chan bool, 1)
+		drainOverflowDone := make(chan struct{})
 		go func() {
-			staleOverflowRes <- ss.flushPendingAsyncStagedDeletes(&realCommitted, false)
+			defer close(drainOverflowDone)
+			ss.drainBufferedBlocks()
 		}()
 		select {
 		case <-atOverflowLock:
 		case <-time.After(3 * time.Second):
-			t.Fatal("R3-04b(2): timed out waiting for testBeforeOverflowPauseLock")
+			t.Fatal("R3-04b(2): timed out waiting for testBeforeOverflowPauseLock inside drainBufferedBlocks()")
 		}
 		ss.testBeforeOverflowPauseLock.Store(nil)
 		fdb.failStagedDeleteOnly.Store(false)
-		// Perform REAL replacement startup (last-peer reset + initSessionLocked),
-		// which cleans the entire pending backlog via real deleteImportedSyncBodiesThrough
-		// and deleteStaleSyncBodiesFromDiskLocked instead of manually clearing maps!
+		// Perform last-peer reset while ss.draining==true so doReset() does NOT
+		// clear pendingAsyncDeletes; verify backlog STILL exists before initSessionLocked!
 		ss.mu.Lock()
 		ss.doReset()
+		ss.mu.Unlock()
+		if !ss.isDraining() {
+			t.Fatal("R3-04b(2): expected ss.isDraining()==true while drainBufferedBlocks() parked at overflow")
+		}
+		if afterReset := ss.pendingAsyncDeletesCount(); afterReset != maxPendingAsyncStagedDeletes {
+			t.Fatalf("R3-04b(2): doReset() cleared pending backlog while draining (got %d, want %d before initSessionLocked)",
+				afterReset, maxPendingAsyncStagedDeletes)
+		}
+		// Now REAL replacement startup (initSessionLocked + attached healthy peer)
+		// clears the entire backlog via deleteImportedSyncBodiesThrough /
+		// deleteStaleSyncBodiesFromDiskLocked!
+		pRepl, closeRepl := testPeer(t, "r304b-healthy-repl:18888")
+		defer closeRepl()
+		ss.mu.Lock()
 		startedRepl := ss.initSessionLocked(time.Now())
+		if startedRepl {
+			psRepl, _ := ss.addPeerStateLocked(pRepl)
+			psRepl.chainRequested = true
+		}
 		ss.mu.Unlock()
 		if !startedRepl || ss.pendingAsyncDeletesCount() != 0 {
 			t.Fatalf("R3-04b(2): real replacement initSessionLocked failed to clear backlog: started=%v pending=%d",
@@ -2152,13 +2301,13 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 		}
 		close(releaseOverflowLock)
 		select {
-		case pausedStale := <-staleOverflowRes:
-			if pausedStale || ss.IsPaused() || !ss.IsSyncing() {
-				t.Fatalf("R3-04b(2): stale overflow paused healthy replacement: pausedStale=%v isPaused=%v isSyncing=%v",
-					pausedStale, ss.IsPaused(), ss.IsSyncing())
+		case <-drainOverflowDone:
+			if ss.IsPaused() || !ss.IsSyncing() {
+				t.Fatalf("R3-04b(2): stale overflow paused healthy replacement: isPaused=%v isSyncing=%v",
+					ss.IsPaused(), ss.IsSyncing())
 			}
 		case <-time.After(3 * time.Second):
-			t.Fatal("R3-04b(2): timed out waiting for stale overflow return")
+			t.Fatal("R3-04b(2): timed out waiting for drainBufferedBlocks() to exit")
 		}
 
 		// R3-04b(3): Real drainBufferedBlocksOnce() admission clamping across failed
@@ -2346,10 +2495,13 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				t.Fatalf("R3-01 Case 1: late SetStopAtHeight(5) failed to pause+preserve: syncing=%v paused=%v preserve=%v",
 					ss.IsSyncing(), ss.IsPaused(), ss.preserveStagedOnStop.Load())
 			}
-			// Inject a transient metadata read error on staged blocks DURING Stop()
-			// to prove Stop()'s non-destructive preservation refresh never deletes
-			// or downgrades the valid hash-bound #10 StageSyncBodiesReady frontier!
+			// Inject a transient metadata read error on staged blocks DURING BOTH an
+			// overlapping late async drain flush (local paused==false -> refreshReady=true
+			// and writeAsyncImportedSyncProgress clearReady=true) AND Stop() to prove
+			// preserved hash-bound #10 StageSyncBodiesReady is NEVER deleted or downgraded!
 			fdb.failStagedMetaGet.Store(true)
+			ss.flushPendingAsyncStagedDeletes(nil, true)
+			_, _ = ss.writeAsyncImportedSyncProgress(nil, nil, nil, true)
 			ss.Stop()
 			fdb.failStagedMetaGet.Store(false)
 
@@ -2459,6 +2611,117 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				if _, ok, err := rawdb.ReadSyncStagedBlock(bc.DB(), n); err != nil || !ok {
 					t.Fatalf("R3-01a Case 2: staged block #%d wiped after late-clear Stop() race: ok=%v err=%v", n, ok, err)
 				}
+			}
+		}
+
+		// Case 3 (R3-01a post-unlock/pre-dispatch): Concurrent Stop() arriving AFTER
+		// initSessionLocked activated and AFTER StartSyncWithReason released ss.mu
+		// (parked at testAfterStartSyncUnlock), BEFORE initial SYNC_BLOCK_CHAIN dispatch!
+		// Deferred recovery preservation stays latched until dispatch succeeds, so
+		// Stop() preserves restored rows 1..3 when startup skips dispatch!
+		{
+			bc := makeTestChain(t)
+			h := NewTronHandler(bc, txpool.New(), nil)
+			defer h.Stop()
+			ss := NewSyncService(bc, h)
+			h.SetSyncService(ss)
+			defer ss.Stop()
+
+			p3, close3 := testPeer(t, "r301a-post-unlock-stop:18888")
+			defer close3()
+			h.mu.Lock()
+			h.peers[p3.ID()] = &peerState{peer: p3, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 20}
+			h.mu.Unlock()
+
+			parent := bc.CurrentBlock().Hash()
+			for n := int64(1); n <= 3; n++ {
+				blk := stubBlock(n, parent)
+				if res := rawdb.WriteSyncStagedBlockRawAndProgress(bc.DB(), blk, rawOf(t, blk)); res.StageError != nil {
+					t.Fatalf("Case 3 stage block #%d: %v", n, res.StageError)
+				}
+				parent = blk.Hash()
+			}
+			ss.markStagedDiskPreserved()
+
+			atAfterUnlock := make(chan struct{})
+			releaseAfterUnlock := make(chan struct{})
+			var afterOnce sync.Once
+			afterHook := func() {
+				afterOnce.Do(func() {
+					close(atAfterUnlock)
+					<-releaseAfterUnlock
+				})
+			}
+			ss.testAfterStartSyncUnlock.Store(&afterHook)
+			defer func() {
+				ss.testAfterStartSyncUnlock.Store(nil)
+				select {
+				case <-releaseAfterUnlock:
+				default:
+					close(releaseAfterUnlock)
+				}
+			}()
+
+			startDone := make(chan struct{})
+			go func() {
+				defer close(startDone)
+				ss.StartSyncWithReason(p3, "r301a-post-unlock-stop")
+			}()
+			select {
+			case <-atAfterUnlock:
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-01a Case 3: timed out waiting for testAfterStartSyncUnlock barrier")
+			}
+
+			stopDone := make(chan struct{})
+			go func() {
+				defer close(stopDone)
+				ss.Stop()
+			}()
+			waitStopping := time.After(3 * time.Second)
+			for !ss.stopping.Load() {
+				select {
+				case <-waitStopping:
+					t.Fatal("R3-01a Case 3: timed out waiting for Stop() to set stopping=true")
+				case <-time.After(1 * time.Millisecond):
+				}
+			}
+
+			close(releaseAfterUnlock)
+			select {
+			case <-startDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-01a Case 3: StartSyncWithReason did not exit")
+			}
+			select {
+			case <-stopDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-01a Case 3: Stop() did not finish")
+			}
+
+			if ss.IsSyncing() || !ss.preserveStagedOnStop.Load() {
+				t.Fatalf("R3-01a Case 3: post-unlock/pre-dispatch Stop() lost preservation: syncing=%v preserve=%v",
+					ss.IsSyncing(), ss.preserveStagedOnStop.Load())
+			}
+			for n := uint64(1); n <= 3; n++ {
+				if _, ok, err := rawdb.ReadSyncStagedBlock(bc.DB(), n); err != nil || !ok {
+					t.Fatalf("R3-01a Case 3: staged block #%d wiped after post-unlock/pre-dispatch Stop(): ok=%v err=%v", n, ok, err)
+				}
+			}
+
+			// Positive check: once a subsequent recovery StartSyncWithReason actually
+			// dispatches its initial SYNC_BLOCK_CHAIN, deferred preservation clears!
+			ss.Start()
+			ss.testAfterStartSyncUnlock.Store(nil)
+			allowInitialChain := func(p *p2p.Peer, code byte, _ []byte) bool {
+				return p == p3 && code == p2p.MsgSyncBlockChain
+			}
+			prevHook := testPeerTrySendHook.Swap(&allowInitialChain)
+			defer testPeerTrySendHook.Store(prevHook)
+			ss.StartSyncWithReason(p3, "r301a-recovery-dispatch-ok")
+			if !ss.IsSyncing() || ss.preserveStagedOnStop.Load() {
+				t.Fatalf("R3-01a Case 3: successful initial dispatch did not clear deferred preservation: syncing=%v preserve=%v",
+					ss.IsSyncing(), ss.preserveStagedOnStop.Load())
 			}
 		}
 	})

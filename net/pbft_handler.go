@@ -192,10 +192,10 @@ func (h *PbftHandler) OnBlockAppliedWithEpoch(block *types.Block, epoch int64, i
 	if h == nil || block == nil || h.chain == nil {
 		return
 	}
-	if !h.allowPBFT() {
+	if !isSwitch && !h.allowPBFT() {
 		return
 	}
-	if h.sync != nil && (h.sync.IsSyncing() || h.sync.IsPaused()) {
+	if !isSwitch && h.sync != nil && (h.sync.IsSyncing() || h.sync.IsPaused()) {
 		return
 	}
 	if epoch <= 0 {
@@ -229,10 +229,10 @@ func (h *PbftHandler) OnMaintenanceWithEpoch(block *types.Block, newWitnesses []
 	if h == nil || block == nil || h.chain == nil {
 		return
 	}
-	if !h.allowPBFT() {
+	if !isSwitch && !h.allowPBFT() {
 		return
 	}
-	if h.sync != nil && (h.sync.IsSyncing() || h.sync.IsPaused()) {
+	if !isSwitch && h.sync != nil && (h.sync.IsSyncing() || h.sync.IsPaused()) {
 		return
 	}
 	srl := &corepb.SRL{}
@@ -1151,7 +1151,7 @@ func (h *PbftHandler) onCommitForSlotWithDedup(raw *corepb.PBFTMessage_Raw, rawB
 		// h.smMu unlocked across Pebble I/O (lock order: stripe -> smMu).
 		stripe.Lock()
 		h.smMu.Lock()
-		if h.slotGen[no] != curGen {
+		if h.slotGen[no] != curGen || (h.sync != nil && (h.sync.IsSyncing() || h.sync.IsPaused())) {
 			if h.persistingSlots[no] == curGen {
 				delete(h.persistingSlots, no)
 			}
