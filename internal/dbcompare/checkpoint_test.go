@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -436,6 +437,124 @@ func TestStoreCheckpointInvalidationAndReuse(t *testing.T) {
 		}
 	})
 
+	// Ancient freezer read error during checkpoint metadata collection must fail
+	// closed (disabling both checkpoint save and load) so hot-KV fallback never
+	// writes or reuses a stale passing checkpoint after hot block deletion.
+	t.Run("freezer-read-error-disables-checkpoint-fail-closed", func(t *testing.T) {
+		localCP := filepath.Join(t.TempDir(), "freezer-err-cp")
+		altGtron, altJava, blk := seedCheckpointCompareFixture(t, 10, 1_700_000_000_000)
+		var heightBytes [8]byte
+		binary.BigEndian.PutUint64(heightBytes[:], 10)
+		rawdb.WriteDynamicProperty(altGtron, "latest_block_header_number", heightBytes[:])
+
+		failingChain := rawdb.NewChainDB(altGtron, failingBlockAncientReader{err: io.ErrUnexpectedEOF})
+		opts := baseOpts
+		opts.OnlyStore = "block"
+		opts.CheckpointDir = localCP
+		opts.ChainDB = failingChain
+
+		// Run 1: compareBlock falls back to hot KV and succeeds, but checkpointing
+		// must fail closed and NOT save a checkpoint file.
+		rep1, err := Compare(altGtron, altJava, opts)
+		if err != nil {
+			t.Fatalf("Compare(block) with failing ancient + hot fallback: %v", err)
+		}
+		if len(rep1.Stores) != 1 || rep1.Stores[0].Equal != 1 || rep1.Stores[0].Mismatches() != 0 {
+			t.Fatalf("hot fallback result = %+v", rep1.Stores)
+		}
+		if _, err := os.Stat(checkpointPath(localCP, "block")); !os.IsNotExist(err) {
+			t.Fatalf("checkpoint file should not be saved when metadata read failed: stat err=%v", err)
+		}
+
+		// Delete the hot block body and re-run: must report MissingGtron=1 (not cached pass).
+		if err := rawdb.DeleteBlockBody(altGtron, 10); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.DeleteBlockNumberHash(altGtron, 10); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.DeleteBlockNumber(altGtron, blk.Hash()); err != nil {
+			t.Fatal(err)
+		}
+		var events []ProgressEvent
+		opts.Progress = func(ev ProgressEvent) { events = append(events, ev) }
+		rep2, err := Compare(altGtron, altJava, opts)
+		if err != nil {
+			t.Fatalf("Compare(block) after deleting hot block with failing ancient: %v", err)
+		}
+		if loadedFromCheckpoint(events, "block") {
+			t.Fatal("stale checkpoint loaded despite failing ancient metadata read")
+		}
+		if len(rep2.Stores) != 1 || rep2.Stores[0].MissingGtron != 1 {
+			t.Fatalf("expected MissingGtron=1, got %+v", rep2.Stores)
+		}
+
+		// Also verify an already-existing passing checkpoint is never loaded when
+		// metadata reads fail (fail-closed on load as well as save).
+		preSeededCP := filepath.Join(t.TempDir(), "preseeded-freezer-err-cp")
+		healthyOpts := baseOpts
+		healthyOpts.OnlyStore = "block"
+		healthyOpts.CheckpointDir = preSeededCP
+		if _, err := Compare(gtron, java, healthyOpts); err != nil {
+			t.Fatalf("seed healthy block checkpoint: %v", err)
+		}
+		var failLoadEvents []ProgressEvent
+		failLoadOpts := opts
+		failLoadOpts.CheckpointDir = preSeededCP
+		failLoadOpts.Progress = func(ev ProgressEvent) { failLoadEvents = append(failLoadEvents, ev) }
+		rep3, err := Compare(altGtron, altJava, failLoadOpts)
+		if err != nil {
+			t.Fatalf("Compare(block) against pre-seeded checkpoint with failing ancient: %v", err)
+		}
+		if loadedFromCheckpoint(failLoadEvents, "block") {
+			t.Fatal("pre-seeded checkpoint was loaded despite failing ancient metadata read")
+		}
+		if len(rep3.Stores) != 1 || rep3.Stores[0].MissingGtron != 1 {
+			t.Fatalf("expected MissingGtron=1 on fail-closed load, got %+v", rep3.Stores)
+		}
+	})
+
+	// Adding a duplicate physical alias for latest_block_header_hash in
+	// java.Properties (e.g. uppercase LATEST_BLOCK_HEADER_HASH with mismatched
+	// value) must invalidate a cached properties checkpoint.
+	t.Run("duplicate-java-header-hash-property-alias-invalidates-checkpoint", func(t *testing.T) {
+		localCP := filepath.Join(t.TempDir(), "dup-prop-cp")
+		altGtron, altJava, blk := seedCheckpointCompareFixture(t, 10, 1_700_000_000_000)
+		var heightBytes [8]byte
+		binary.BigEndian.PutUint64(heightBytes[:], 10)
+		rawdb.WriteDynamicProperty(altGtron, "latest_block_header_number", heightBytes[:])
+		rawdb.WriteDynamicProperty(altGtron, "latest_block_header_hash", blk.Hash().Bytes())
+
+		opts := baseOpts
+		opts.OnlyStore = "properties"
+		opts.CheckpointDir = localCP
+		rep1, err := Compare(altGtron, altJava, opts)
+		if err != nil {
+			t.Fatalf("initial Compare(properties): %v", err)
+		}
+		if len(rep1.Stores) != 1 || rep1.Stores[0].Mismatches() != 0 {
+			t.Fatalf("initial properties result = %+v diffs=%+v", rep1.Stores, rep1.Differences)
+		}
+
+		// Insert an uppercase alias sorting BEFORE lowercase "latest_block_header_hash"
+		// with a mismatched value (and also test an empty-value alias).
+		if err := altJava.Properties.Put([]byte("LATEST_BLOCK_HEADER_HASH"), bytes.Repeat([]byte{0x99}, 32)); err != nil {
+			t.Fatal(err)
+		}
+		var events []ProgressEvent
+		opts.Progress = func(ev ProgressEvent) { events = append(events, ev) }
+		rep2, err := Compare(altGtron, altJava, opts)
+		if err != nil {
+			t.Fatalf("Compare(properties) with duplicate alias: %v", err)
+		}
+		if loadedFromCheckpoint(events, "properties") {
+			t.Fatal("stale passing properties checkpoint was reused despite duplicate latest_block_header_hash alias")
+		}
+		if len(rep2.Stores) != 1 || rep2.Stores[0].Different != 1 {
+			t.Fatalf("expected Different=1 for mismatched uppercase alias, got %+v diffs=%+v", rep2.Stores, rep2.Differences)
+		}
+	})
+
 	// Absent Java store skip progress snapshot must still contain the store once.
 	t.Run("absent-java-store-skip-snapshot-contains-store-once", func(t *testing.T) {
 		var events []ProgressEvent
@@ -703,4 +822,30 @@ func TestNormalizeStorageModeConsistency(t *testing.T) {
 	if !ranFullIndex {
 		t.Fatalf("padded \" full-index \" did not execute full-index path; observed progress stages = %v", stages)
 	}
+}
+
+type failingBlockAncientReader struct {
+	err error
+}
+
+func (r failingBlockAncientReader) Ancient(kind string, _ uint64) ([]byte, error) {
+	if kind == rawdb.AncientBlocksTable {
+		return nil, r.err
+	}
+	return nil, rawdb.ErrNotInAncient
+}
+
+func (r failingBlockAncientReader) AncientRange(string, uint64, uint64, uint64) ([][]byte, error) {
+	return nil, r.err
+}
+
+func (r failingBlockAncientReader) AncientCount(string) (uint64, error) {
+	return 100, nil
+}
+
+func (r failingBlockAncientReader) HasAncient(kind string, _ uint64) (bool, error) {
+	if kind == rawdb.AncientBlocksTable {
+		return true, nil
+	}
+	return false, nil
 }

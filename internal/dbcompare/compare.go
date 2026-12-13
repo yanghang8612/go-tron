@@ -372,6 +372,7 @@ type comparer struct {
 	includeStores          map[string]struct{}
 	excludeStores          map[string]struct{}
 	checkpointBase         storeCheckpointMeta
+	checkpointDisabled     bool
 	isNile                 bool
 	energyLimitForkBlock   int64
 	hasEnergyLimitFork     bool
@@ -618,7 +619,9 @@ func Compare(gtron ethdb.KeyValueStore, java *JavaStores, opts Options) (*Report
 	if gtronHeadNum != opts.Height || javaHeadNum != opts.Height {
 		return nil, fmt.Errorf("height guard failed: requested=%d gtron_head=%d java_head=%d", opts.Height, gtronHeadNum, javaHeadNum)
 	}
-	c.checkpointBase = c.buildCheckpointMetaBase(gtron, chainDB, java)
+	var cacheable bool
+	c.checkpointBase, cacheable = c.buildCheckpointMetaBase(gtron, chainDB, java)
+	c.checkpointDisabled = !cacheable
 
 	// Fast path when only storage-row is selected (matches existing --only-store behavior).
 	if len(selectedStores) == 1 && equalStoreName(selectedStores[0], "storage-row") {
@@ -729,7 +732,26 @@ func (c *comparer) detectNetwork(chainDB *rawdb.ChainDB, java *JavaStores) {
 	}
 }
 
-func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *rawdb.ChainDB, java *JavaStores) storeCheckpointMeta {
+func readKVStrict(store ethdb.KeyValueStore, key []byte) ([]byte, bool, error) {
+	if store == nil {
+		return nil, false, nil
+	}
+	has, err := store.Has(key)
+	if err != nil {
+		return nil, false, err
+	}
+	if !has {
+		return nil, false, nil
+	}
+	val, err := store.Get(key)
+	if err != nil {
+		return nil, false, err
+	}
+	return val, true, nil
+}
+
+func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *rawdb.ChainDB, java *JavaStores) (storeCheckpointMeta, bool) {
+	cacheable := true
 	meta := storeCheckpointMeta{
 		Version:                storeCheckpointVersion,
 		Height:                 c.opts.Height,
@@ -749,40 +771,57 @@ func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *r
 		asOfCopy := *c.opts.AsOfMeta
 		meta.AsOf = &asOfCopy
 	}
+	var headHash tcommon.Hash
 	if gtron != nil {
-		if headHash := rawdb.ReadHeadBlockHash(gtron); headHash != (tcommon.Hash{}) {
-			meta.GtronHeadBlockHash = headHash.Hex()
+		h, ok, err := rawdb.ReadHeadBlockHashStrict(gtron)
+		if err != nil {
+			cacheable = false
+		} else if ok && h != (tcommon.Hash{}) {
+			headHash = h
+			meta.GtronHeadBlockHash = h.Hex()
 		}
 	}
 	if chainDB != nil {
 		var stateRootTarget tcommon.Hash
-		if h, ok, err := chainDB.BlockHashByNumberStrict(c.opts.Height); err == nil && ok && h != (tcommon.Hash{}) {
+		if h, ok, err := chainDB.BlockHashByNumberStrict(c.opts.Height); err != nil {
+			cacheable = false
+		} else if ok && h != (tcommon.Hash{}) {
 			meta.GtronCanonicalTargetBlockHash = h.Hex()
 			stateRootTarget = h
-		} else if gtron != nil {
-			stateRootTarget = rawdb.ReadHeadBlockHash(gtron)
+		} else {
+			stateRootTarget = headHash
 		}
-		if raw, ok, err := rawdb.ReadBlockRawStrict(chainDB, c.opts.Height); err == nil && ok {
+		if raw, ok, err := rawdb.ReadBlockRawStrict(chainDB, c.opts.Height); err != nil {
+			cacheable = false
+		} else if ok {
 			sum := sha256.Sum256(raw)
 			meta.GtronTargetBlockBodySHA256 = "present:" + hex.EncodeToString(sum[:])
 		}
 		if stateRootTarget != (tcommon.Hash{}) {
-			if root := rawdb.ReadBlockStateRoot(chainDB, stateRootTarget); root != (tcommon.Hash{}) {
+			if root, ok, err := rawdb.ReadBlockStateRootStrict(chainDB, stateRootTarget); err != nil {
+				cacheable = false
+			} else if ok && root != (tcommon.Hash{}) {
 				meta.GtronStateRoot = root.Hex()
 			}
 		}
-		if g0, ok, err := chainDB.BlockHashByNumberStrict(0); err == nil && ok && g0 != (tcommon.Hash{}) {
+		if g0, ok, err := chainDB.BlockHashByNumberStrict(0); err != nil {
+			cacheable = false
+		} else if ok && g0 != (tcommon.Hash{}) {
 			meta.GtronGenesisHash = g0.Hex()
 		}
 		if c.opts.Height > 0 {
-			if raw, ok, err := rawdb.ReadBlockRawStrict(chainDB, 0); err == nil && ok {
+			if raw, ok, err := rawdb.ReadBlockRawStrict(chainDB, 0); err != nil {
+				cacheable = false
+			} else if ok {
 				sum := sha256.Sum256(raw)
 				meta.GtronGenesisBlockBodySHA256 = "present:" + hex.EncodeToString(sum[:])
 			}
 		}
 	}
 	if gtron != nil {
-		if head, ok, err := rawdb.ReadStateCommitmentHead(gtron); err == nil && ok {
+		if head, ok, err := rawdb.ReadStateCommitmentHead(gtron); err != nil {
+			cacheable = false
+		} else if ok {
 			meta.GtronMuHashRoot = fmt.Sprintf("%d:%s:%s", head.BlockNum, head.BlockHash.Hex(), head.Root.Hex())
 		}
 	}
@@ -803,20 +842,28 @@ func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *r
 		if java.BlockIndex != nil {
 			var num [8]byte
 			binary.BigEndian.PutUint64(num[:], c.opts.Height)
-			if id, err := java.BlockIndex.Get(num[:]); err == nil {
+			if id, present, err := readKVStrict(java.BlockIndex, num[:]); err != nil {
+				cacheable = false
+			} else if present {
 				meta.JavaBlockIndexTargetHash = "present:" + hex.EncodeToString(id)
 				if java.Block != nil {
-					if raw, err := java.Block.Get(id); err == nil {
+					if raw, bodyPresent, err := readKVStrict(java.Block, id); err != nil {
+						cacheable = false
+					} else if bodyPresent {
 						sum := sha256.Sum256(raw)
 						meta.JavaTargetBlockBodySHA256 = "present:" + hex.EncodeToString(sum[:])
 					}
 				}
 			}
 			var zero [8]byte
-			if id, err := java.BlockIndex.Get(zero[:]); err == nil {
+			if id, present, err := readKVStrict(java.BlockIndex, zero[:]); err != nil {
+				cacheable = false
+			} else if present {
 				meta.JavaGenesisHash = "present:" + hex.EncodeToString(id)
 				if c.opts.Height > 0 && java.Block != nil {
-					if raw, err := java.Block.Get(id); err == nil {
+					if raw, bodyPresent, err := readKVStrict(java.Block, id); err != nil {
+						cacheable = false
+					} else if bodyPresent {
 						sum := sha256.Sum256(raw)
 						meta.JavaGenesisBlockBodySHA256 = "present:" + hex.EncodeToString(sum[:])
 					}
@@ -824,17 +871,45 @@ func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *r
 			}
 		}
 		if java.Properties != nil {
+			type rawKV struct {
+				key []byte
+				val []byte
+			}
+			var headerProps []rawKV
 			it := java.Properties.NewIterator(nil, nil)
 			for it.Next() {
 				if normalizePropertyKey(it.Key()) == "latest_block_header_hash" {
-					meta.JavaHeaderPropertyHash = "present:" + hex.EncodeToString(it.Value())
-					break
+					headerProps = append(headerProps, rawKV{
+						key: append([]byte(nil), it.Key()...),
+						val: append([]byte(nil), it.Value()...),
+					})
 				}
 			}
+			if err := it.Error(); err != nil {
+				cacheable = false
+			}
 			it.Release()
+			if len(headerProps) > 0 {
+				sort.Slice(headerProps, func(i, j int) bool {
+					return bytes.Compare(headerProps[i].key, headerProps[j].key) < 0
+				})
+				h := sha256.New()
+				var lenBuf [8]byte
+				binary.BigEndian.PutUint64(lenBuf[:], uint64(len(headerProps)))
+				h.Write(lenBuf[:])
+				for _, kv := range headerProps {
+					binary.BigEndian.PutUint64(lenBuf[:], uint64(len(kv.key)))
+					h.Write(lenBuf[:])
+					h.Write(kv.key)
+					binary.BigEndian.PutUint64(lenBuf[:], uint64(len(kv.val)))
+					h.Write(lenBuf[:])
+					h.Write(kv.val)
+				}
+				meta.JavaHeaderPropertyHash = "present:" + hex.EncodeToString(h.Sum(nil))
+			}
 		}
 	}
-	return meta
+	return meta, cacheable
 }
 
 func (c *comparer) checkpointMetaForStore(name string) storeCheckpointMeta {
@@ -866,21 +941,24 @@ func (c *comparer) runStore(name string, fn func() error) error {
 	if !c.storeSelected(name) {
 		return nil
 	}
+	checkpointsEnabled := c.opts.CheckpointDir != "" && !c.checkpointDisabled
 	meta := c.checkpointMetaForStore(name)
-	if cp, ok, err := loadStoreCheckpoint(c.opts.CheckpointDir, name, meta); err != nil {
-		return err
-	} else if ok {
-		if !(cp.DifferencesTruncated && c.opts.MaxDifferencesPerStore <= 0 && len(c.report.Differences)+len(cp.Differences) < c.opts.MaxDifferences) {
-			for _, d := range cp.Differences {
-				c.addCategorizedDiff(d.Store, d.Key, d.Kind, d.Category, d.Detail)
+	if checkpointsEnabled {
+		if cp, ok, err := loadStoreCheckpoint(c.opts.CheckpointDir, name, meta); err != nil {
+			return err
+		} else if ok {
+			if !(cp.DifferencesTruncated && c.opts.MaxDifferencesPerStore <= 0 && len(c.report.Differences)+len(cp.Differences) < c.opts.MaxDifferences) {
+				for _, d := range cp.Differences {
+					c.addCategorizedDiff(d.Store, d.Key, d.Kind, d.Category, d.Detail)
+				}
+				// Emit skip progress BEFORE appending cp.Result to c.report.Stores so
+				// progressSnapshot includes cp.Result once (matching beginStore's absent-store skip).
+				c.emitProgress(ProgressEvent{
+					Phase: "skip", Store: name, Detail: "loaded from checkpoint", Result: cp.Result,
+				})
+				c.report.Stores = append(c.report.Stores, cp.Result)
+				return nil
 			}
-			// Emit skip progress BEFORE appending cp.Result to c.report.Stores so
-			// progressSnapshot includes cp.Result once (matching beginStore's absent-store skip).
-			c.emitProgress(ProgressEvent{
-				Phase: "skip", Store: name, Detail: "loaded from checkpoint", Result: cp.Result,
-			})
-			c.report.Stores = append(c.report.Stores, cp.Result)
-			return nil
 		}
 	}
 	beforeStores := len(c.report.Stores)
@@ -888,7 +966,7 @@ func (c *comparer) runStore(name string, fn func() error) error {
 	if err := fn(); err != nil {
 		return err
 	}
-	if c.opts.CheckpointDir != "" && len(c.report.Stores) == beforeStores+1 {
+	if checkpointsEnabled && len(c.report.Stores) == beforeStores+1 {
 		res := c.report.Stores[beforeStores]
 		var storeDiffs []Difference
 		for _, d := range c.report.Differences[beforeDiffs:] {
