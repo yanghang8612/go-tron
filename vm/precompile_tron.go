@@ -74,13 +74,21 @@ type logicalBytes struct {
 const maxJavaByteArrayLen = math.MaxInt32 - 2
 
 // copyOfRangeLogical mirrors Arrays.copyOfRange(data, start, start+size) in
-// O(1) memory: returns ok=false when size < 0, size > maxJavaByteArrayLen,
-// start < 0, or start > len(data) (java AIOOBE / IllegalArgumentException /
-// VM-limit OutOfMemoryError), and otherwise returns a logicalBytes referencing
-// only the overlapping subslice of data with virtual zero padding up to size.
-func copyOfRangeLogical(data []byte, start, size int) (logicalBytes, bool) {
-	if size < 0 || size > maxJavaByteArrayLen || start < 0 || start > len(data) {
-		return logicalBytes{}, false
+// O(1) memory: returns ErrPrecompileUnknown on size < 0 or start out of bounds
+// (java IllegalArgumentException / AIOOBE, both RuntimeExceptions) and
+// ErrPrecompileJVMOOM when size > maxJavaByteArrayLen (HotSpot VM-limit
+// OutOfMemoryError, a java.lang.Error checked before arraycopy bounds).
+// Otherwise returns a logicalBytes referencing only the overlapping subslice
+// of data with virtual zero padding up to size.
+func copyOfRangeLogical(data []byte, start, size int) (logicalBytes, error) {
+	if size < 0 {
+		return logicalBytes{}, ErrPrecompileUnknown
+	}
+	if size > maxJavaByteArrayLen {
+		return logicalBytes{}, ErrPrecompileJVMOOM
+	}
+	if start < 0 || start > len(data) {
+		return logicalBytes{}, ErrPrecompileUnknown
 	}
 	avail := len(data) - start
 	n := size
@@ -91,7 +99,7 @@ func copyOfRangeLogical(data []byte, start, size int) (logicalBytes, bool) {
 	if n > 0 {
 		prefix = data[start : start+n]
 	}
-	return logicalBytes{prefix: prefix, logicalLen: size}, true
+	return logicalBytes{prefix: prefix, logicalLen: size}, nil
 }
 
 // recoverTronAddrLogical recovers a TRON address from a logical signature slice,
@@ -199,8 +207,8 @@ func extractSigArrayLogicalWordIndex(words []byte, offset int) (sigs []logicalBy
 		}
 		bytesOffset := elemWord / tronPrecompileWordSize
 		start := (bytesOffset + offset + 2) * tronPrecompileWordSize
-		sig, ok := copyOfRangeLogical(words, start, 65)
-		if !ok {
+		sig, err := copyOfRangeLogical(words, start, 65)
+		if err != nil {
 			return nil, true
 		}
 		result = append(result, sig)
@@ -210,36 +218,42 @@ func extractSigArrayLogicalWordIndex(words []byte, offset int) (sigs []logicalBy
 
 // extractBytesArrayWordIndex ports extractBytesArray: variable-length elements
 // (length word at words[offset+bytesOffset+1], then bytesLen bytes) represented
-// as bounded logicalBytes slices so large bytesLen values (up to
-// Integer.MAX_VALUE) preserve java's zero-padded copyOfRange semantics in
-// O(len(words)) memory.
-func extractBytesArrayWordIndex(words []byte, offset int) (out []logicalBytes, oob bool) {
+// as bounded logicalBytes slices so large bytesLen values preserve java's
+// zero-padded copyOfRange semantics in O(len(words)) memory. Returns
+// ErrPrecompileJVMOOM on deterministic HotSpot VM array-limit OutOfMemoryError
+// (outer `new byte[len][]` or inner `Arrays.copyOfRange` with len > MaxInt32-2)
+// and ErrPrecompileUnknown on out-of-bounds RuntimeExceptions (AIOOBE).
+func extractBytesArrayWordIndex(words []byte, offset int) ([]logicalBytes, error) {
 	if offset < 0 {
-		return nil, true
+		return nil, ErrPrecompileUnknown
 	}
 	if offset > wordCount(words)-1 {
-		return nil, false
+		return nil, nil
 	}
 	length, _ := wordIntValueSafe(words, offset)
+	if length > maxJavaByteArrayLen {
+		// Mirrors Java `new byte[len][]` HotSpot VM-limit OutOfMemoryError.
+		return nil, ErrPrecompileJVMOOM
+	}
 	result := make([]logicalBytes, 0, clampArrayLen(length))
 	for i := 0; i < length; i++ {
 		elemWord, ok := wordIntValueSafe(words, offset+i+1)
 		if !ok {
-			return nil, true
+			return nil, ErrPrecompileUnknown
 		}
 		bytesOffset := elemWord / tronPrecompileWordSize
 		lenWord, ok := wordIntValueSafe(words, offset+bytesOffset+1)
 		if !ok {
-			return nil, true
+			return nil, ErrPrecompileUnknown
 		}
 		start := (bytesOffset + offset + 2) * tronPrecompileWordSize
-		elem, ok := copyOfRangeLogical(words, start, lenWord)
-		if !ok {
-			return nil, true
+		elem, err := copyOfRangeLogical(words, start, lenWord)
+		if err != nil {
+			return nil, err
 		}
 		result = append(result, elem)
 	}
-	return result, false
+	return result, nil
 }
 
 // extractBytes32ArrayWordIndex ports extractBytes32Array: inlined 32-byte
@@ -373,11 +387,17 @@ func (c *batchValidateSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 			return make([]byte, 32), true, nil // DATA_FALSE
 		}
 		sigs, oob = extractSigArrayLogicalWordIndex(input, sigSizeIdx)
+		if oob {
+			return make([]byte, 32), true, nil
+		}
 	} else {
-		sigs, oob = extractBytesArrayWordIndex(input, sigSizeIdx)
-	}
-	if oob {
-		return make([]byte, 32), true, nil
+		var extractErr error
+		sigs, extractErr = extractBytesArrayWordIndex(input, sigSizeIdx)
+		if extractErr != nil {
+			// BatchValidateSign.execute wraps doExecute in catch(Throwable),
+			// catching both AIOOBE and HotSpot VM-limit OutOfMemoryError.
+			return make([]byte, 32), true, nil
+		}
 	}
 	addrs, oob = extractBytes32ArrayWordIndex(input, addrSizeIdx)
 	if oob {
@@ -516,10 +536,7 @@ func (c *validateMultiSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 	sigsOffsetWord, _ := wordIntValueSafe(input, 3) // word[3] in bounds (len >= 128)
 	sizeIdx := sigsOffsetWord / tronPrecompileWordSize
 
-	var (
-		sigs []logicalBytes
-		oob  bool
-	)
+	var sigs []logicalBytes
 	if tvm != nil && tvm.cfg.SelfdestructRestrict {
 		sigArraySize, ok := wordIntValueSafe(input, sizeIdx)
 		if !ok {
@@ -528,12 +545,17 @@ func (c *validateMultiSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 		if sigArraySize > maxMultiSignSize {
 			return falseResult, true, nil // DATA_FALSE
 		}
+		var oob bool
 		sigs, oob = extractSigArrayLogicalWordIndex(input, sizeIdx)
+		if oob {
+			return nil, false, ErrPrecompileUnknown
+		}
 	} else {
-		sigs, oob = extractBytesArrayWordIndex(input, sizeIdx)
-	}
-	if oob {
-		return nil, false, ErrPrecompileUnknown
+		var extractErr error
+		sigs, extractErr = extractBytesArrayWordIndex(input, sizeIdx)
+		if extractErr != nil {
+			return nil, false, extractErr
+		}
 	}
 	if len(sigs) == 0 || len(sigs) > maxMultiSignSize {
 		return falseResult, true, nil
@@ -572,11 +594,14 @@ func (c *validateMultiSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 		if !ok {
 			return falseResult, true, nil
 		}
-		if sig.logicalLen > math.MaxInt32-tcommon.AddressLength {
-			// Mirrors java ByteUtil.merge(recoveredAddr, sign): signed 32-bit
-			// int addition (21 + sign.length) overflows negative, throwing
-			// NegativeArraySizeException inside ValidateMultiSign's inner
-			// try/catch(Throwable) → DATA_FALSE.
+		if sig.logicalLen > maxJavaByteArrayLen-tcommon.AddressLength {
+			// Mirrors java ByteUtil.merge(recoveredAddr, sign):
+			//   - 21 + sign.length in {MaxInt32-1, MaxInt32} throws HotSpot
+			//     VM-limit OutOfMemoryError;
+			//   - 21 + sign.length > MaxInt32 wraps negative in signed 32-bit
+			//     int and throws NegativeArraySizeException.
+			// Both are caught by ValidateMultiSign's inner try/catch(Throwable)
+			// → DATA_FALSE.
 			return falseResult, true, nil
 		}
 		dedupKey := makeSigDedupKey(recovered, sig)

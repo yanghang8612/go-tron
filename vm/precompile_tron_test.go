@@ -295,8 +295,8 @@ func TestPre94SignaturePrecompiles_MalformedOffsetsAndLengthsSafe(t *testing.T) 
 	})
 
 	// Direct helper checks for negative word offsets.
-	if _, oob := extractBytesArrayWordIndex(make([]byte, 64), -1); !oob {
-		t.Fatal("extractBytesArrayWordIndex negative offset should report oob=true")
+	if _, err := extractBytesArrayWordIndex(make([]byte, 64), -1); !errors.Is(err, ErrPrecompileUnknown) || errors.Is(err, ErrPrecompileJVMOOM) {
+		t.Fatalf("extractBytesArrayWordIndex negative offset = %v, want non-OOM ErrPrecompileUnknown", err)
 	}
 	if _, oob := extractBytes32ArrayWordIndex(make([]byte, 64), -1); !oob {
 		t.Fatal("extractBytes32ArrayWordIndex negative offset should report oob=true")
@@ -427,7 +427,7 @@ func TestPre94SignaturePrecompiles_JavaWordIndexParity(t *testing.T) {
 		// HotSpot VM array limit (MaxInt32 and MaxInt32-1):
 		// Arrays.copyOfRange throws OutOfMemoryError deterministically ->
 		// 0x09 catches Throwable (32 zero bytes, ok=true, err=nil);
-		// 0x0a propagates uncaught outside inner try (ErrPrecompileUnknown, ok=false).
+		// 0x0a propagates uncaught outside inner try as fatal ErrPrecompileJVMOOM (wraps ErrPrecompileUnknown).
 		for _, elemLen := range []uint64{math.MaxInt32, math.MaxInt32 - 1} {
 			in09Lim := buildPre94BatchValidateSignInput(batchHash[:], [][]byte{batchSig}, []tcommon.Address{addr})
 			putUint64Word(in09Lim, 160, elemLen)
@@ -439,16 +439,25 @@ func TestPre94SignaturePrecompiles_JavaWordIndexParity(t *testing.T) {
 			in0aLim := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig})
 			putUint64Word(in0aLim, 192, elemLen)
 			out, _, ok, err = (&validateMultiSign{}).RunWithStatus(tvm, zeroCaller, in0aLim, 100_000)
-			if !errors.Is(err, ErrPrecompileUnknown) || ok {
-				t.Fatalf("0x0a elemLen=%d: got (out=%x, ok=%v, err=%v), want (ErrPrecompileUnknown, false)", elemLen, out, ok, err)
+			if !errors.Is(err, ErrPrecompileJVMOOM) || !errors.Is(err, ErrPrecompileUnknown) || ok {
+				t.Fatalf("0x0a elemLen=%d: got (out=%x, ok=%v, err=%v), want (ErrPrecompileJVMOOM, false)", elemLen, out, ok, err)
 			}
 		}
 
-		// 0x0a ByteUtil.merge(recoveredAddr, sign) 32-bit int overflow:
-		// for elemLen in [MaxInt32-20, MaxInt32-2], 21 + elemLen overflows signed int32
-		// -> NegativeArraySizeException caught by inner try -> (DATA_FALSE, true, nil).
-		// (Meanwhile 0x09 does not call ByteUtil.merge and still recovers validly.)
-		for _, elemLen := range []uint64{math.MaxInt32 - 20, math.MaxInt32 - 2} {
+		// 0x0a ByteUtil.merge(recoveredAddr, sign) merged-array ceiling:
+		//   - maxJavaByteArrayLen - 21 = 2,147,483,624 -> merged len = MaxInt32-2 -> succeeds!
+		//   - 2,147,483,625 / 2,147,483,626 -> merged len = MaxInt32-1 / MaxInt32 -> HotSpot OOM in inner try -> DATA_FALSE!
+		//   - MaxInt32-20 / MaxInt32-2 -> signed int32 overflow -> NegativeArraySizeException in inner try -> DATA_FALSE!
+		// (Meanwhile 0x09 does not call ByteUtil.merge and recovers validly for all of these.)
+		const maxMergeSafe = uint64(maxJavaByteArrayLen - tcommon.AddressLength)
+		in0aBoundaryOK := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig})
+		putUint64Word(in0aBoundaryOK, 192, maxMergeSafe)
+		out, _, ok, err = (&validateMultiSign{}).RunWithStatus(tvm, zeroCaller, in0aBoundaryOK, 100_000)
+		if err != nil || !ok || len(out) != 32 || out[31] != 1 {
+			t.Fatalf("0x0a elemLen=%d (max merge-safe): got (out=%x, ok=%v, err=%v), want out[31]=1", maxMergeSafe, out, ok, err)
+		}
+
+		for _, elemLen := range []uint64{maxMergeSafe + 1, maxMergeSafe + 2, math.MaxInt32 - 20, math.MaxInt32 - 2} {
 			in09Merge := buildPre94BatchValidateSignInput(batchHash[:], [][]byte{batchSig}, []tcommon.Address{addr})
 			putUint64Word(in09Merge, 160, elemLen)
 			out, _, ok, err := (&batchValidateSign{}).RunWithStatus(tvm, zeroCaller, in09Merge, 100_000)
@@ -460,7 +469,7 @@ func TestPre94SignaturePrecompiles_JavaWordIndexParity(t *testing.T) {
 			putUint64Word(in0aMerge, 192, elemLen)
 			out, _, ok, err = (&validateMultiSign{}).RunWithStatus(tvm, zeroCaller, in0aMerge, 100_000)
 			if err != nil || !ok || !isZeroWord32(out) {
-				t.Fatalf("0x0a elemLen=%d (merge int32 overflow): got (out=%x, ok=%v, err=%v), want (DATA_FALSE, true, nil)", elemLen, out, ok, err)
+				t.Fatalf("0x0a elemLen=%d (merge VM-limit/int32 overflow): got (out=%x, ok=%v, err=%v), want (DATA_FALSE, true, nil)", elemLen, out, ok, err)
 			}
 		}
 	})
@@ -626,10 +635,10 @@ func TestPre94SignaturePrecompiles_JavaWordIndexParity(t *testing.T) {
 			t.Fatalf("MultiSigCheckV2=false equal logical padded length (512 vs 512): got (out=%x, ok=%v, err=%v), want exact dup skipped (weight=1 < 2) -> DATA_FALSE", out, ok, err)
 		}
 
-		// Case C: largest merge-safe logical length = math.MaxInt32 - AddressLength:
+		// Case C: largest merge-safe logical length = maxJavaByteArrayLen - AddressLength (2,147,483,624):
 		//   - two distinct payloads (byte 70 differs: 0x01 vs 0x00) -> ErrAlreadyTimeOut with O(input) memory;
 		//   - two entries pointing to the same huge payload -> exact dup skipped without OOM!
-		const maxMergeSafeLen = uint64(math.MaxInt32 - tcommon.AddressLength)
+		const maxMergeSafeLen = uint64(maxJavaByteArrayLen - tcommon.AddressLength)
 		hugeDiffByteIn := buildTwoSig(maxMergeSafeLen, maxMergeSafeLen, false, 0x01)
 		tvm.cfg.MultiSigCheckV2 = true
 		_, _, ok, err = (&validateMultiSign{}).RunWithStatus(tvm, zeroCaller, hugeDiffByteIn, 100_000)
@@ -642,6 +651,95 @@ func TestPre94SignaturePrecompiles_JavaWordIndexParity(t *testing.T) {
 		out, _, ok, err = (&validateMultiSign{}).RunWithStatus(tvm, zeroCaller, hugeSameIn, 100_000)
 		if err != nil || !ok || !isZeroWord32(out) {
 			t.Fatalf("MultiSigCheckV2=true equal maxMergeSafeLen padded slices: got (out=%x, ok=%v, err=%v), want exact dup skipped -> DATA_FALSE", out, ok, err)
+		}
+	})
+
+	t.Run("nested_A_calls_B_calls_0x0a_OOM_escapes_vs_AIOOBE_caught", func(t *testing.T) {
+		// Build contract B: copies calldata to memory[0..calldatasize] and calls precompile 0x0a,
+		// then returns 1 byte (0x01) if the precompile call returned without propagating.
+		addrA := tcommon.Address{0x41, 0xa1}
+		addrB := tcommon.Address{0x41, 0xb1}
+		caller := tcommon.Address{0x41, 0x01}
+
+		codeB := []byte{
+			// CALLDATACOPY(0, 0, CALLDATASIZE)
+			byte(CALLDATASIZE), byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(CALLDATACOPY),
+			// CALL(gas=50000, addr=0x0a, value=0, inOff=0, inSize=CALLDATASIZE, outOff=0, outSize=32)
+			byte(PUSH1), 0x20, byte(PUSH1), 0x00,
+			byte(CALLDATASIZE), byte(PUSH1), 0x00,
+			byte(PUSH1), 0x00,
+			byte(PUSH1), 0x0a,
+			byte(PUSH2), 0xc3, 0x50,
+			byte(CALL), byte(POP),
+			byte(PUSH1), 0x01, byte(PUSH1), 0x00, byte(MSTORE8),
+			byte(PUSH1), 0x01, byte(PUSH1), 0x00, byte(RETURN),
+		}
+		// Build contract A: forwards its calldata to B via CALL, stores CALL's
+		// status (0 or 1) at mem[0] and sentinel 0xaa at mem[1], and returns 2 bytes.
+		var codeA []byte
+		codeA = append(codeA,
+			byte(CALLDATASIZE), byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(CALLDATACOPY),
+			byte(PUSH1), 0x00, byte(PUSH1), 0x00,
+			byte(CALLDATASIZE), byte(PUSH1), 0x00,
+			byte(PUSH1), 0x00,
+			byte(PUSH20),
+		)
+		codeA = append(codeA, addrB[1:]...)
+		codeA = append(codeA,
+			byte(PUSH3), 0x01, 0x86, 0xa0,
+			byte(CALL),
+			byte(PUSH1), 0x00, byte(MSTORE8),
+			byte(PUSH1), 0xaa, byte(PUSH1), 0x01, byte(MSTORE8),
+			byte(PUSH1), 0x02, byte(PUSH1), 0x00, byte(RETURN),
+		)
+
+		runNested := func(precompileInput []byte) ([]byte, uint64, error) {
+			runTVM, sdb, _ := newTestTVMWithDB(t)
+			defer ReleaseTVM(runTVM)
+			runTVM.cfg.Solidity059 = true
+			runTVM.cfg.SelfdestructRestrict = false
+			sdb.CreateAccount(caller, corepb.AccountType_Normal)
+			sdb.CreateAccount(addrA, corepb.AccountType_Contract)
+			sdb.CreateAccount(addrB, corepb.AccountType_Contract)
+			sdb.SetCode(addrA, codeA)
+			sdb.SetCode(addrB, codeB)
+			return runTVM.Call(caller, addrA, precompileInput, 500_000, 0)
+		}
+
+		// 0. Sanity: valid pre-#94 0x0a call completes cleanly through B -> A returns [0x01, 0xaa].
+		validIn := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig})
+		ret, left, err := runNested(validIn)
+		if err != nil || len(ret) != 2 || ret[0] != 0x01 || ret[1] != 0xaa || left == 0 {
+			t.Fatalf("nested valid 0x0a sanity failed: ret=%x left=%d err=%v", ret, left, err)
+		}
+
+		// 1. AIOOBE (RuntimeException): aborts B, but VM.play catches RuntimeException
+		//    so A observes CALL=0 and finishes normally returning [0x00, 0xaa].
+		aioobeIn := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig, multiSig})
+		putUint64Word(aioobeIn, 192, 10_000) // sigs[1] relOff past EOF -> AIOOBE
+		ret, left, err = runNested(aioobeIn)
+		if err != nil {
+			t.Fatalf("nested AIOOBE should be caught by caller A, got err=%v", err)
+		}
+		if len(ret) != 2 || ret[0] != 0x00 || ret[1] != 0xaa || left == 0 {
+			t.Fatalf("nested AIOOBE expected A to observe CALL=0 and return [00 aa] with remaining energy, got ret=%x left=%d", ret, left)
+		}
+
+		// 2. Inner copyOfRange HotSpot VM-limit OOM (elemLen = MaxInt32): java.lang.Error
+		//    is NOT caught by VM.play, so it escapes B AND A -> ErrPrecompileJVMOOM + spendAllEnergy.
+		innerOOMIn := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig})
+		putUint64Word(innerOOMIn, 192, math.MaxInt32)
+		_, left, err = runNested(innerOOMIn)
+		if !errors.Is(err, ErrPrecompileJVMOOM) || !errors.Is(err, ErrPrecompileUnknown) || left != 0 {
+			t.Fatalf("nested inner OOM must escape A with ErrPrecompileJVMOOM and left=0, got err=%v left=%d", err, left)
+		}
+
+		// 3. Outer `new byte[len][]` HotSpot VM-limit OOM (count = MaxInt32): also escapes A!
+		outerOOMIn := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig})
+		putUint64Word(outerOOMIn, 128, math.MaxInt32) // sigs count = MaxInt32
+		_, left, err = runNested(outerOOMIn)
+		if !errors.Is(err, ErrPrecompileJVMOOM) || !errors.Is(err, ErrPrecompileUnknown) || left != 0 {
+			t.Fatalf("nested outer new byte[len][] OOM must escape A with ErrPrecompileJVMOOM and left=0, got err=%v left=%d", err, left)
 		}
 	})
 }

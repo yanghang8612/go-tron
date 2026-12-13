@@ -672,4 +672,50 @@ func TestCPUTimeoutDispatchesCaptureFaultAcrossTracerTypes(t *testing.T) {
 			t.Fatalf("two-phase fault mismatch: got %+v", tr.faults[0])
 		}
 	})
+
+	t.Run("empty_bytecode_implicit_STOP_ordinary_and_filtered", func(t *testing.T) {
+		rec := &recorderTracer{}
+		evm := newTestEVMWithConfig(t, TVMConfig{Tracer: rec, Deadline: pastDeadline})
+		evm.Depth = 1
+		contract := NewContract(tcommon.Address{0x41, 0x01}, tcommon.Address{0x41, 0x02}, 0, 100_000)
+		contract.SetCode(tcommon.Address{0x41, 0x02}, nil)
+		_, err := evm.interpreter.Run(contract)
+		if !errors.Is(err, ErrAlreadyTimeOut) {
+			t.Fatalf("empty-code Run err = %v, want ErrAlreadyTimeOut", err)
+		}
+		if len(rec.steps) != 1 || len(rec.faults) != 1 {
+			t.Fatalf("empty-code ordinary tracer expected 1 step + 1 fault, got steps=%d faults=%d", len(rec.steps), len(rec.faults))
+		}
+		if rec.faults[0].op != STOP || rec.faults[0].pc != 0 || rec.faults[0].cost != 0 || !errors.Is(rec.faults[0].err, ErrAlreadyTimeOut) {
+			t.Fatalf("empty-code ordinary fault mismatch: got %+v", rec.faults[0])
+		}
+
+		// Filtered StepTraceCapability tracer (NeedsStepTrace=false) still receives CaptureFault.
+		tr := &filteredCapabilityTracer{needsStep: false}
+		evm2 := newTestEVMWithConfig(t, TVMConfig{Tracer: tr, Deadline: pastDeadline})
+		evm2.Depth = 1
+		c2 := NewContract(tcommon.Address{0x41, 0x01}, tcommon.Address{0x41, 0x02}, 0, 100_000)
+		c2.SetCode(tcommon.Address{0x41, 0x02}, nil)
+		_, err = evm2.interpreter.Run(c2)
+		if !errors.Is(err, ErrAlreadyTimeOut) {
+			t.Fatalf("empty-code filtered Run err = %v, want ErrAlreadyTimeOut", err)
+		}
+		if len(tr.steps) != 0 || len(tr.faults) != 1 || tr.faults[0].op != STOP || !errors.Is(tr.faults[0].err, ErrAlreadyTimeOut) {
+			t.Fatalf("empty-code filtered tracer mismatch: steps=%d faults=%+v", len(tr.steps), tr.faults)
+		}
+
+		// ErrTraceTimeout retains its separate cancellation semantics (no CaptureFault).
+		recCancel := &recorderTracer{}
+		evm3 := newTestEVMWithConfig(t, TVMConfig{Tracer: recCancel, TraceDeadline: pastDeadline})
+		evm3.Depth = 1
+		c3 := NewContract(tcommon.Address{0x41, 0x01}, tcommon.Address{0x41, 0x02}, 0, 100_000)
+		c3.SetCode(tcommon.Address{0x41, 0x02}, nil)
+		_, err = evm3.interpreter.Run(c3)
+		if !errors.Is(err, ErrTraceTimeout) {
+			t.Fatalf("empty-code TraceDeadline err = %v, want ErrTraceTimeout", err)
+		}
+		if len(recCancel.faults) != 0 {
+			t.Fatalf("ErrTraceTimeout must not dispatch CaptureFault, got %+v", recCancel.faults)
+		}
+	})
 }

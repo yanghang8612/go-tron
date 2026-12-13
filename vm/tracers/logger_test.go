@@ -302,12 +302,32 @@ func TestStructLoggerFailedSStoreDoesNotLeakIntoStorage(t *testing.T) {
 		sdb.CreateAccount(inner, corepb.AccountType_Contract)
 		sdb.SetContract(inner, &contractpb.SmartContract{ContractAddress: inner[:]})
 
-		// Inner attempts SSTORE(0, 0x77) -> fails with ErrWriteProtection inside STATICCALL.
-		sdb.SetCode(inner, []byte{byte(vm.PUSH1), 0x77, byte(vm.PUSH1), 0x00, byte(vm.SSTORE), byte(vm.STOP)})
-		// Outer invokes STATICCALL(inner), then regular CALL(inner) with STOP? Even simpler:
-		// Outer calls STATICCALL(inner) -> fails; then calls inner with a normal CALL reading slot 0!
+		// Inner branches on CALLDATASIZE:
+		//   - empty calldata (from STATICCALL): attempts SSTORE(0, 0x77) -> fails with ErrWriteProtection
+		//   - non-empty calldata (follow-up regular CALL): executes SLOAD(0), POP, STOP
+		// PC layout:
+		//   0: CALLDATASIZE
+		//   1: PUSH1 0x09 (pc=9 JUMPDEST)
+		//   3: JUMPI
+		//   4: PUSH1 0x77
+		//   6: PUSH1 0x00
+		//   8: SSTORE (fails under STATICCALL)
+		//   9: JUMPDEST
+		//  10: PUSH1 0x00
+		//  12: SLOAD
+		//  13: POP
+		//  14: STOP
+		innerCode := []byte{
+			byte(vm.CALLDATASIZE), byte(vm.PUSH1), 0x09, byte(vm.JUMPI),
+			byte(vm.PUSH1), 0x77, byte(vm.PUSH1), 0x00, byte(vm.SSTORE),
+			byte(vm.JUMPDEST), byte(vm.PUSH1), 0x00, byte(vm.SLOAD), byte(vm.POP), byte(vm.STOP),
+		}
+		sdb.SetCode(inner, innerCode)
+		// Outer invokes STATICCALL(inner, "") -> SSTORE fails; then invokes regular
+		// CALL(inner, 0x01) -> reads slot 0 and stops cleanly.
 		var outerCode []byte
 		outerCode = append(outerCode,
+			// STATICCALL(gas=100000, addr=inner, inOff=0, inSize=0, outOff=0, outSize=0)
 			byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00,
 			byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00,
 			byte(vm.PUSH20),
@@ -316,6 +336,17 @@ func TestStructLoggerFailedSStoreDoesNotLeakIntoStorage(t *testing.T) {
 		outerCode = append(outerCode,
 			byte(vm.PUSH3), 0x01, 0x86, 0xa0,
 			byte(vm.STATICCALL), byte(vm.POP),
+			// Prepare 1-byte calldata in memory[0] = 0x01 and invoke regular CALL(inner, mem[0:1]).
+			byte(vm.PUSH1), 0x01, byte(vm.PUSH1), 0x00, byte(vm.MSTORE8),
+			byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00,
+			byte(vm.PUSH1), 0x01, byte(vm.PUSH1), 0x00,
+			byte(vm.PUSH1), 0x00,
+			byte(vm.PUSH20),
+		)
+		outerCode = append(outerCode, inner[1:]...)
+		outerCode = append(outerCode,
+			byte(vm.PUSH3), 0x01, 0x86, 0xa0,
+			byte(vm.CALL), byte(vm.POP),
 			byte(vm.STOP),
 		)
 		sdb.SetCode(outer, outerCode)
@@ -330,12 +361,26 @@ func TestStructLoggerFailedSStoreDoesNotLeakIntoStorage(t *testing.T) {
 			t.Fatal(err)
 		}
 		exec := res.(*tracers.ExecutionResult)
+		sawFailedSStore := false
+		sawFollowupSLoad := false
 		for i, l := range exec.StructLogs {
+			if l.Op == "SSTORE" && l.Error != "" {
+				sawFailedSStore = true
+			}
+			if l.Op == "SLOAD" && l.Depth == 2 && l.Error == "" {
+				sawFollowupSLoad = true
+			}
 			if l.Storage != nil {
 				if v, ok := (*l.Storage)[zeroSlot]; ok && strings.HasSuffix(v, "77") {
 					t.Fatalf("step %d (%s): failed SSTORE value 0x77 leaked into storage: %+v", i, l.Op, *l.Storage)
 				}
 			}
+		}
+		if !sawFailedSStore {
+			t.Fatal("expected to observe failing SSTORE step inside STATICCALL")
+		}
+		if !sawFollowupSLoad {
+			t.Fatal("expected to observe follow-up SLOAD step inside regular CALL to inner")
 		}
 	})
 

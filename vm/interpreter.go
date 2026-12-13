@@ -169,18 +169,6 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 		}
 		return err
 	}
-	// Mirror java-tron Program.getCurrentOp() returning 0 (STOP) for empty
-	// bytecode (e.g. empty constructor initcode): VM.play runs STOP's
-	// checkCPUTimeLimit even when EnergyAdjustment is disabled.
-	if codeLen == 0 {
-		if checkTraceDeadline && time.Now().After(traceDeadline) {
-			return nil, ErrTraceTimeout
-		}
-		if checkDeadline && time.Now().After(deadline) {
-			return nil, cpuTimeoutError("CPU timeout for 'STOP' operation executing")
-		}
-		return nil, nil
-	}
 	var (
 		traceSteps      uint64
 		needsStep       bool
@@ -210,6 +198,20 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 		if psd, ok := tracer.(PreSelfDestructTracer); ok {
 			preSelfDestruct = psd
 		}
+	}
+	// Mirror java-tron Program.getCurrentOp() returning 0 (STOP) for empty
+	// bytecode (e.g. empty constructor initcode): VM.play runs STOP's
+	// checkCPUTimeLimit even when EnergyAdjustment is disabled.
+	if codeLen == 0 {
+		if checkTraceDeadline && time.Now().After(traceDeadline) {
+			return nil, ErrTraceTimeout
+		}
+		if checkDeadline && time.Now().After(deadline) {
+			opErr := cpuTimeoutError("CPU timeout for 'STOP' operation executing")
+			in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, 0, STOP, contract.Energy, 0, mem, stack, contract, opErr)
+			return nil, opErr
+		}
+		return nil, nil
 	}
 	for {
 		if *pc >= codeLen {

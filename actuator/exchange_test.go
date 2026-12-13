@@ -816,6 +816,46 @@ func TestExchangeTransactionValidatedPlanParityAndFallback(t *testing.T) {
 				ex.FirstTokenBalance, ex.SecondTokenBalance, 800_000-wantQuote)
 		}
 	})
+
+	t.Run("balance_limit_lowered_between_validate_and_execute", func(t *testing.T) {
+		c := &contractpb.ExchangeTransactionContract{
+			OwnerAddress: ownerExchAddr.Bytes(),
+			ExchangeId:   1,
+			TokenId:      []byte("_"),
+			Quant:        100_000_000,
+			Expected:     1,
+		}
+		ctx := setupExchangeCtx(t, makeExchangeTransactionTx(c))
+		ctx.DynProps.SetAllowHardenExchangeCalculation(true)
+		ctx.DynProps.SetAllowStrictMath(true)
+		ctx.State.WriteExchange(&corepb.Exchange{
+			ExchangeId:         1,
+			CreatorAddress:     ownerExchAddr.Bytes(),
+			FirstTokenId:       []byte("_"),
+			FirstTokenBalance:  1_000_000_000,
+			SecondTokenId:      []byte("1000001"),
+			SecondTokenBalance: 500_000,
+		})
+		act := &ExchangeTransactionActuator{}
+		if err := act.Validate(ctx); err != nil {
+			t.Fatalf("Validate failed: %v", err)
+		}
+		balBefore := ctx.State.GetBalance(ownerExchAddr)
+
+		// Lower ExchangeBalanceLimit below post-swap reserve (1_100_000_000) before Execute.
+		ctx.DynProps.Set("exchange_balance_limit", int64(1_050_000_000))
+		if _, err := act.Execute(ctx); err == nil || !strings.Contains(err.Error(), "token balance must less than") {
+			t.Fatalf("Execute must reject when live ExchangeBalanceLimit is lowered, got err=%v", err)
+		}
+		if ctx.State.GetBalance(ownerExchAddr) != balBefore {
+			t.Fatalf("owner balance mutated on balance-limit rejection")
+		}
+		ex := ctx.State.ReadExchange(1)
+		if ex.FirstTokenBalance != 1_000_000_000 || ex.SecondTokenBalance != 500_000 {
+			t.Fatalf("exchange reserves mutated on balance-limit rejection: first=%d second=%d",
+				ex.FirstTokenBalance, ex.SecondTokenBalance)
+		}
+	})
 }
 
 func BenchmarkExchangeTransactionHardenedEXEC18(b *testing.B) {

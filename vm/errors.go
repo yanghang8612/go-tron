@@ -36,11 +36,11 @@ var (
 	// ErrTraceTimeout is returned exclusively by the traced interpreter loop
 	// when a caller-configured RPC trace deadline expires. It is never raised
 	// during consensus execution.
-	ErrTraceTimeout          = errors.New("execution aborted (timeout)")
-	ErrOutOfMemory           = errors.New("out of memory")
-	ErrJVMStackOverflow      = errors.New("StackOverflowError:  exceed default JVM stack size!")
-	ErrPrecompiledContract   = errors.New("precompiled contract error")
-	ErrEndowmentOutOfRange   = errors.New("endowment out of long range")
+	ErrTraceTimeout        = errors.New("execution aborted (timeout)")
+	ErrOutOfMemory         = errors.New("out of memory")
+	ErrJVMStackOverflow    = errors.New("StackOverflowError:  exceed default JVM stack size!")
+	ErrPrecompiledContract = errors.New("precompiled contract error")
+	ErrEndowmentOutOfRange = errors.New("endowment out of long range")
 	// ErrLegacyEndowmentOutOfRange mirrors BigInteger.longValueExact before
 	// Program.callToAddress began converting the ArithmeticException into a
 	// TransferException under ALLOW_TVM_CONSTANTINOPLE. It also applies to
@@ -63,8 +63,17 @@ var (
 	// access on a short input). java's RuntimeImpl.setResultCode maps such a raw
 	// exception to contractResult.UNKNOWN(13) with spendAllEnergy + tx failure;
 	// gtron mirrors that by surfacing this sentinel, which contractRetFromError
-	// maps to its default UNKNOWN(13) and which propagates from sub-calls.
+	// maps to its default UNKNOWN(13) and which propagates from the direct caller
+	// frame while VM.play's catch(RuntimeException) allows outer callers to
+	// observe a failed sub-call.
 	ErrPrecompileUnknown = errors.New("precompiled contract: uncaught exception")
+	// ErrPrecompileJVMOOM models a deterministic OpenJDK HotSpot
+	// OutOfMemoryError ("Requested array size exceeds VM limit") escaping an
+	// unguarded precompile array allocation (e.g. pre-#94 ValidateMultiSign
+	// extractBytesArray). Unlike RuntimeException (ErrPrecompileUnknown),
+	// java.lang.Error is not caught by VM.play's catch(RuntimeException) and
+	// escapes every nested call frame up to VMActuator (UNKNOWN + spendAllEnergy).
+	ErrPrecompileJVMOOM = fmt.Errorf("Unknown Throwable: %w", ErrPrecompileUnknown)
 	// ErrSelfDestructTransferFailure mirrors java-tron's pre-Constantinople
 	// Program.suicide BytecodeExecutionException when the beneficiary transfer
 	// fails validation. VM.play spends all remaining energy and records UNKNOWN
@@ -284,6 +293,7 @@ func IsShieldedBackendUnavailableError(err error) bool {
 func isFatalVMError(err error) bool {
 	return errors.Is(err, ErrAlreadyTimeOut) ||
 		errors.Is(err, ErrJVMStackOverflow) ||
+		errors.Is(err, ErrPrecompileJVMOOM) ||
 		IsShieldedBackendUnavailableError(err)
 }
 

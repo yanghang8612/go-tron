@@ -25,6 +25,7 @@ type exchangeTransactionValidation struct {
 	secondTokenBalance int64
 	firstIsSell        bool
 	receive            int64
+	balanceLimit       int64
 	allowSameTokenName bool
 	allowStrictMath    bool
 	harden             bool
@@ -39,6 +40,7 @@ func (v *exchangeTransactionValidation) matchesCtx(ctx *Context) bool {
 		v.tx == ctx.Tx &&
 		v.contract != nil &&
 		ctx.DynProps != nil &&
+		v.balanceLimit == ctx.DynProps.ExchangeBalanceLimit() &&
 		v.allowSameTokenName == ctx.DynProps.AllowSameTokenName() &&
 		v.allowStrictMath == ctx.DynProps.AllowStrictMath() &&
 		v.harden == ctx.DynProps.AllowHardenExchangeCalculation()
@@ -164,6 +166,7 @@ func (a *ExchangeTransactionActuator) Validate(ctx *Context) error {
 		secondTokenBalance: ex.SecondTokenBalance,
 		firstIsSell:        firstIsSell,
 		receive:            anotherTokenQuant,
+		balanceLimit:       balanceLimit,
 		allowSameTokenName: ctx.DynProps.AllowSameTokenName(),
 		allowStrictMath:    allowStrictMath,
 		harden:             harden,

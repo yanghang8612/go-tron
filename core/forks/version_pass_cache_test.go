@@ -483,6 +483,43 @@ func TestVersionPassCache_PassResetNoABAPollution(t *testing.T) {
 			t.Fatal("epoch pollution: fresh post-reset BlockScope must return false on newStore")
 		}
 	})
+
+	t.Run("concurrent_scope_resets_keep_passed_and_pending_atomic_and_aligned_with_root", func(t *testing.T) {
+		root := NewVersionPassCache()
+		scope := root.BlockScope()
+		passingStore := concurrentForkStore{35: statsWithUpvotes(27, 19)}
+		pendingStore := concurrentForkStore{35: statsWithUpvotes(27, 3)}
+
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 200; i++ {
+					if id%2 == 0 {
+						scope.Reset()
+					} else {
+						_ = scope.Pass(pendingStore, 35, ts, maintenanceInterval)
+						_ = scope.Pass(passingStore, 27, ts, maintenanceInterval)
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+
+		// Serialized Reset guarantees scope.state.passed never diverges from root.epoch.
+		if scope.state.Load().passed != root.epoch.Load() {
+			t.Fatal("concurrent scope.Reset() diverged scope.state.passed from root.epoch")
+		}
+		// Final clean reset + pass through scope must promote into root.epoch.
+		scope.Reset()
+		if !scope.Pass(passingStore, 35, ts, maintenanceInterval) {
+			t.Fatal("post-reset scope.Pass should observe passingStore")
+		}
+		if !root.IsPassed(35) {
+			t.Fatal("post-reset scope.Pass(true) must promote to root.IsPassed(35)")
+		}
+	})
 }
 
 func BenchmarkVersionPassCacheBlockScopeAndPassEXEC20(b *testing.B) {

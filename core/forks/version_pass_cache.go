@@ -73,15 +73,33 @@ func (e *versionPassEpoch) set(version int32) {
 	e.mu.Unlock()
 }
 
+// versionPassScopeState pairs a BlockScope's root-passed epoch and its local
+// pending-false epoch in a single immutable generation object. Publishing both
+// pointers together via one atomic.Pointer ensures Pass() captures a consistent
+// (passed, pending) pair in a single atomic load and can never mix a pre-reset
+// passed epoch with a post-reset pending epoch.
+type versionPassScopeState struct {
+	passed  *versionPassEpoch
+	pending *versionPassEpoch
+}
+
 type VersionPassCache struct {
+	// resetMu (used only on the root cache) serializes competing Reset() calls
+	// so root.epoch and a child scope's state.passed can never diverge. Pass()
+	// and IsPassed() never acquire resetMu.
+	resetMu sync.Mutex
+
 	// epoch holds the cross-block monotonic TRUE set on the root cache.
 	epoch atomic.Pointer[versionPassEpoch]
-	// pending holds the per-block FALSE set on a BlockScope view.
-	pending atomic.Pointer[versionPassEpoch]
-	// inlineEpoch provides the initial epoch storage without an extra heap
-	// allocation in NewVersionPassCache / BlockScope; Reset swaps to a fresh
-	// heap epoch so abandoned epochs remain valid for any in-flight Pass.
+	// state holds the atomic (passed, pending) generation pair on a BlockScope.
+	state atomic.Pointer[versionPassScopeState]
+
+	// inlineEpoch and inlineState provide initial backing storage without extra
+	// heap allocations in NewVersionPassCache() / BlockScope(); Reset() swaps
+	// in fresh heap structs so abandoned generations stay valid for in-flight
+	// Pass() calls.
 	inlineEpoch versionPassEpoch
+	inlineState versionPassScopeState
 
 	// parent is non-nil only for a block-scoped view. Cross-block TRUE results
 	// live in the root cache; pending contains FALSE results observed by this
@@ -109,12 +127,14 @@ func (c *VersionPassCache) BlockScope() *VersionPassCache {
 	scope := &VersionPassCache{
 		parent: root,
 	}
-	// Bind the block scope to the root epoch active at creation time so a
-	// pre-rewind scope holding an old store snapshot can never load a
-	// post-Reset root epoch on its first Pass call and pollute it with stale
-	// TRUE results.
-	scope.epoch.Store(root.loadEpoch())
-	scope.pending.Store(&scope.inlineEpoch)
+	// Bind the block scope atomically to the root epoch active at creation time
+	// paired with its fresh pending epoch so a pre-rewind scope holding an old
+	// store snapshot can never pollute a post-Reset root epoch.
+	scope.inlineState = versionPassScopeState{
+		passed:  root.loadEpoch(),
+		pending: &scope.inlineEpoch,
+	}
+	scope.state.Store(&scope.inlineState)
 	return scope
 }
 
@@ -129,15 +149,18 @@ func (c *VersionPassCache) loadEpoch() *versionPassEpoch {
 	return c.epoch.Load()
 }
 
-func (c *VersionPassCache) loadPending() *versionPassEpoch {
-	if ep := c.pending.Load(); ep != nil {
-		return ep
+func (c *VersionPassCache) loadScopeState(root *VersionPassCache) *versionPassScopeState {
+	if st := c.state.Load(); st != nil {
+		return st
 	}
-	ep := &versionPassEpoch{}
-	if c.pending.CompareAndSwap(nil, ep) {
-		return ep
+	st := &versionPassScopeState{
+		passed:  root.loadEpoch(),
+		pending: &versionPassEpoch{},
 	}
-	return c.pending.Load()
+	if c.state.CompareAndSwap(nil, st) {
+		return st
+	}
+	return c.state.Load()
 }
 
 // Pass is PassVersionFromStore(store, version, latestBlockTime,
@@ -151,20 +174,22 @@ func (c *VersionPassCache) Pass(store ForkStatsReader, version int32, latestBloc
 		return PassVersionFromStore(store, version, latestBlockTime, maintenanceIntervalMs, nile...)
 	}
 	root := c.root()
-	// Capture epoch pointer(s) BEFORE reading the store. A BlockScope uses the
-	// root epoch bound at BlockScope() creation time (updated only if Reset is
-	// called directly on that scope), so a pre-rewind scope can never publish
-	// stale observations into a replacement root epoch after root.Reset().
-	ep := c.loadEpoch()
+	var ep, pendingEp *versionPassEpoch
+	if c == root {
+		ep = root.loadEpoch()
+	} else {
+		// Single atomic load captures both passed and pending epochs from the
+		// same generation so a concurrent Reset() can never mix a pre-reset
+		// passed epoch with a post-reset pending epoch.
+		st := c.loadScopeState(root)
+		ep = st.passed
+		pendingEp = st.pending
+	}
 	if ep.has(version) {
 		return true
 	}
-	var pendingEp *versionPassEpoch
-	if c != root {
-		pendingEp = c.loadPending()
-		if pendingEp.has(version) {
-			return false
-		}
+	if pendingEp != nil && pendingEp.has(version) {
+		return false
 	}
 	passed := PassVersionFromStore(store, version, latestBlockTime, maintenanceIntervalMs, nile...)
 	if passed {
@@ -192,12 +217,16 @@ func (c *VersionPassCache) Reset() {
 		return
 	}
 	root := c.root()
+	root.resetMu.Lock()
 	ep := &versionPassEpoch{}
 	root.epoch.Store(ep)
 	if c != root {
-		c.epoch.Store(ep)
-		c.pending.Store(&versionPassEpoch{})
+		c.state.Store(&versionPassScopeState{
+			passed:  ep,
+			pending: &versionPassEpoch{},
+		})
 	}
+	root.resetMu.Unlock()
 }
 
 func (c *VersionPassCache) root() *VersionPassCache {
