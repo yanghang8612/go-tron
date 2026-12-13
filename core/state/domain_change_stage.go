@@ -36,12 +36,40 @@ func (s *StateDB) BeginDomainChangeStageWithConfig(writer ethdb.KeyValueWriter, 
 	if txRange.EndTxNum < txRange.BeginTxNum {
 		return nil, fmt.Errorf("state domain change stage: invalid tx range for block %d: [%d,%d]", txRange.BlockNum, txRange.BeginTxNum, txRange.EndTxNum)
 	}
+	if s.changeSet.revertedPastAccepted && s.journal.length() > 0 {
+		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage after snapshot revert below accepted mark %d with %d surviving journal entries; use BeginDomainChangeStageFromMark", s.changeSet.revertedAcceptedMark, s.journal.length())
+	}
 	s.BeginDomainChangeJournalCapture(writer, txRange.BlockNum, tcommon.Hash(txRange.BlockHash), txRange.BeginTxNum, txRange.EndTxNum)
 	return &DomainChangeStage{
 		state:        s,
 		publisher:    NewStateDomainChangeRunner(writer, cfg),
 		tx:           *txRange,
-		captureEpoch: s.changeSet.captureEpoch,
+		captureEpoch: s.captureEpoch,
+	}, nil
+}
+
+// BeginDomainChangeStageFromMark reconstructs temporal journal capture starting
+// from an explicit surviving journal boundary (for example startMark=0 after a
+// snapshot rollback crossed an earlier accepted flush, R15-P2-04).
+func (s *StateDB) BeginDomainChangeStageFromMark(writer ethdb.KeyValueWriter, txRange *rawdb.StateTxRange, startMark int) (*DomainChangeStage, error) {
+	return s.BeginDomainChangeStageFromMarkWithConfig(writer, txRange, startMark, DefaultStateDomainChangePublicationConfig())
+}
+
+func (s *StateDB) BeginDomainChangeStageFromMarkWithConfig(writer ethdb.KeyValueWriter, txRange *rawdb.StateTxRange, startMark int, cfg StateDomainChangePublicationConfig) (*DomainChangeStage, error) {
+	if s == nil || writer == nil || txRange == nil {
+		return nil, nil
+	}
+	if txRange.EndTxNum < txRange.BeginTxNum {
+		return nil, fmt.Errorf("state domain change stage: invalid tx range for block %d: [%d,%d]", txRange.BlockNum, txRange.BeginTxNum, txRange.EndTxNum)
+	}
+	if err := s.BeginDomainChangeJournalCaptureFromMark(writer, txRange.BlockNum, tcommon.Hash(txRange.BlockHash), txRange.BeginTxNum, txRange.EndTxNum, startMark); err != nil {
+		return nil, err
+	}
+	return &DomainChangeStage{
+		state:        s,
+		publisher:    NewStateDomainChangeRunner(writer, cfg),
+		tx:           *txRange,
+		captureEpoch: s.captureEpoch,
 	}, nil
 }
 
@@ -49,8 +77,8 @@ func (s *DomainChangeStage) checkActive() error {
 	if s == nil || s.state == nil {
 		return nil
 	}
-	if s.state.changeSet.captureEpoch != s.captureEpoch {
-		return fmt.Errorf("state domain change stage: invalidated by capture reset (stage epoch %d != state epoch %d)", s.captureEpoch, s.state.changeSet.captureEpoch)
+	if s.state.captureEpoch != s.captureEpoch {
+		return fmt.Errorf("state domain change stage: invalidated by capture reset or commit (stage epoch %d != state epoch %d)", s.captureEpoch, s.state.captureEpoch)
 	}
 	if s.state.changeSet.revertedPastAccepted {
 		return fmt.Errorf("state domain change stage: invalidated by snapshot revert to journal mark %d below accepted mark %d; reconstruct stage before publishing", s.state.changeSet.revertedToMark, s.state.changeSet.revertedAcceptedMark)

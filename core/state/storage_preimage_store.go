@@ -41,11 +41,12 @@ var (
 // ContractStorage row key (32-byte legacy or 48-byte Proposal 99/102 optimized)
 // back to its original 32-byte TVM storage slot key.
 type StoragePreimageRecord struct {
-	Owner          tcommon.Address
-	Generation     uint64
-	PhysicalKeyLen uint8
-	PhysicalKey    [rawdb.StateStoragePreimageOptimizedKeyLen]byte
-	RawSlot        tcommon.Hash
+	Owner                      tcommon.Address
+	Generation                 uint64
+	PhysicalKeyLen             uint8
+	PhysicalKey                [rawdb.StateStoragePreimageOptimizedKeyLen]byte
+	RawSlot                    tcommon.Hash
+	terminalDeleteRollbackOnly bool
 }
 
 type storagePreimageCacheEntry struct {

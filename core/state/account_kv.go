@@ -2341,11 +2341,19 @@ func (s *StateDB) nextAccountKVGenerationWithDurable(owner tcommon.Address, prev
 	}
 	durableGen, durableExists = gen, ok
 	if s.transactionVersionedReader == nil {
-		// R13-P1-01 / R14-P1-03: Consult the active StateDB's effective published
-		// KV generation and synthetic-owner occupancy (including inherited copy
-		// metadata) so unbound recreation after non-material wrapper eviction
-		// never reuses a published generation.
+		// R13-P1-01 / R14-P1-03 / R15-P1-02 / R15-P1-04: Consult BOTH the
+		// current chronological effective generation/synthetic occupancy (which
+		// honors newer flushed/ov/pending supersessions over copiedPublished)
+		// AND the accepted (flushed/copied) occupancy floor so an unaccepted
+		// disappearance preview cannot hide an accepted owner from unbound
+		// replacement.
 		if fg, okFG := s.effectiveCurrentKVGeneration(owner); okFG && fg.curExists {
+			if !ok || fg.curGen > gen {
+				gen = fg.curGen
+				ok = true
+			}
+		}
+		if fg, okFG := s.acceptedKVGeneration(owner); okFG && fg.curExists {
 			if !ok || fg.curGen > gen {
 				gen = fg.curGen
 				ok = true
@@ -2357,9 +2365,9 @@ func (s *StateDB) nextAccountKVGenerationWithDurable(owner tcommon.Address, prev
 				ok = true
 			}
 		}
-		if cg, okCG := s.copiedPublishedGens[owner]; okCG {
-			if cgen, okC := cg.occupiedGen(); okC && (!ok || cgen > gen) {
-				gen = cgen
+		if st, okSynth := s.acceptedSyntheticOwner(owner); okSynth {
+			if !ok || st.gen > gen {
+				gen = st.gen
 				ok = true
 			}
 		}
@@ -3174,15 +3182,12 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 			return s.recordStateError(fmt.Sprintf("read account kv generation %s", owner.Hex()), err)
 		}
 		prevGenerationExists = exists
-		if fg, ok := s.changeSet.flushedKVGenerations[owner]; ok {
-			historyPrevGen = fg.curGen
-			historyPrevGenExists = fg.curExists
-			hasHistoryPrevGen = true
-		} else {
-			historyPrevGen = durableGen
-			historyPrevGenExists = exists
-			hasHistoryPrevGen = true
-		}
+		// R15-P1-03: Preserve the durable generation fallback on kvResetChange;
+		// generationJournalDomainChange dynamically overlays any accepted or
+		// promoted generation at the collection's starting boundary ov.
+		historyPrevGen = durableGen
+		historyPrevGenExists = exists
+		hasHistoryPrevGen = true
 	}
 	obj.legacyDelegation = nil
 	s.journalAccountWithMask(owner, obj, localAccFieldKVReset)

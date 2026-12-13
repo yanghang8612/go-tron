@@ -22,15 +22,16 @@ type transactionVersionedStorageKey struct {
 }
 
 type rebasedGenIncarnation struct {
-	startJournalIdx   int
-	isCreated         bool
-	implicitOnly      bool
-	hasPrefixImplicit bool
-	delta             uint64
-	fromGen           uint64
-	toGen             uint64
-	prevGen           uint64
-	prevExists        bool
+	startJournalIdx            int
+	isCreated                  bool
+	implicitOnly               bool
+	hasPrefixImplicit          bool
+	terminalDeleteRollbackOnly bool
+	delta                      uint64
+	fromGen                    uint64
+	toGen                      uint64
+	prevGen                    uint64
+	prevExists                 bool
 }
 
 type unbindGenBoundary struct {
@@ -183,9 +184,14 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 						// live material incarnation that RevertToSnapshot would
 						// restore.
 						targetPreimageGen := obj.accountKVGeneration
+						terminalDeleteRollbackOnly := false
 						if !obj.blockStartLatestExists && !obj.created && !obj.accountKVGenerationDirty {
 							if matGen, ok := s.recomputeDurableAbsentGeneration(addr); ok {
 								targetPreimageGen = matGen
+								_, hasSynth := s.effectiveCurrentSyntheticOwner(addr)
+								fg, hasFG := s.effectiveCurrentKVGeneration(addr)
+								hasPublishedGen := hasFG && fg.curExists
+								terminalDeleteRollbackOnly = targetPreimageGen > obj.accountKVGeneration || (!hasSynth && !hasPublishedGen)
 							}
 						}
 						if targetPreimageGen != prevGen {
@@ -193,10 +199,11 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 								rebasedGens = make(map[tcommon.Address]rebasedGenIncarnation, 2)
 							}
 							rebasedGens[addr] = rebasedGenIncarnation{
-								startJournalIdx: -1,
-								implicitOnly:    true,
-								fromGen:         prevGen,
-								toGen:           targetPreimageGen,
+								startJournalIdx:            -1,
+								implicitOnly:               true,
+								terminalDeleteRollbackOnly: terminalDeleteRollbackOnly,
+								fromGen:                    prevGen,
+								toGen:                      targetPreimageGen,
 							}
 						}
 					}
@@ -437,22 +444,17 @@ func (s *StateDB) reloadDurableDeletedObjectForUnbind(addr tcommon.Address, obj 
 	obj.accountKVRoot = EmptyKVRoot
 	if !obj.accountKVGenerationDirty && !deferCreatedGen {
 		if !obj.created {
-			// R12-P1-01 / R13-P1-01: Preserve effective published synthetic/flushed
-			// (or copy-inherited) generation on terminal deletion instead of
-			// regressing to the pre-block durable counter.
-			if st, hasSynth := s.effectiveCurrentSyntheticOwner(addr); hasSynth {
+			// R12-P1-01 / R13-P1-01 / R15-P1-03: Preserve accepted published
+			// synthetic/flushed (or copy-inherited) generation on terminal
+			// deletion without letting an unaccepted provisional preview
+			// contaminate obj.accountKVGeneration when the preview is discarded.
+			if st, hasSynth := s.acceptedSyntheticOwner(addr); hasSynth {
 				obj.accountKVGeneration = st.gen
 				return
 			}
-			if fg, hasFG := s.effectiveCurrentKVGeneration(addr); hasFG && fg.curExists {
+			if fg, hasFG := s.acceptedKVGeneration(addr); hasFG && fg.curExists {
 				obj.accountKVGeneration = fg.curGen
 				return
-			}
-			if cg, hasCG := s.copiedPublishedGens[addr]; hasCG {
-				if cgen, okC := cg.occupiedGen(); okC {
-					obj.accountKVGeneration = cgen
-					return
-				}
 			}
 		}
 		durableGen, genExists, genErr := s.readDurableStateKVGeneration(addr)
@@ -516,6 +518,12 @@ func (s *StateDB) readMaxExistingIncarnationForUnbind(addr tcommon.Address, obj 
 		}
 		hasExisting = true
 	}
+	if fg, okFG := s.acceptedKVGeneration(addr); okFG && fg.curExists {
+		if !hasExisting || fg.curGen > maxGen {
+			maxGen = fg.curGen
+		}
+		hasExisting = true
+	}
 	if st, okSynth := s.effectiveCurrentSyntheticOwner(addr); okSynth {
 		// R11-P1-04 / R12-P2-04: A previously published or independently
 		// collected generation-0 synthetic owner occupies generation 0 even when
@@ -525,16 +533,11 @@ func (s *StateDB) readMaxExistingIncarnationForUnbind(addr tcommon.Address, obj 
 		}
 		hasExisting = true
 	}
-	if cg, okCG := s.copiedPublishedGens[addr]; okCG {
-		// R13-P1-01 / R14-P1-02: Preserve published generation, live-owner, and
-		// gen-0 synthetic-owner occupancy across Copy / CopyBlockExecutionBase
-		// and nested copies.
-		if cgen, okC := cg.occupiedGen(); okC {
-			if !hasExisting || cgen > maxGen {
-				maxGen = cgen
-			}
-			hasExisting = true
+	if st, okSynth := s.acceptedSyntheticOwner(addr); okSynth {
+		if !hasExisting || st.gen > maxGen {
+			maxGen = st.gen
 		}
+		hasExisting = true
 	}
 	return hasExisting, maxGen, envExists, envGen, durableGenRow, genRowExists, true
 }
@@ -543,13 +546,18 @@ func (s *StateDB) recomputeDurableAbsentGeneration(addr tcommon.Address) (uint64
 	if st, ok := s.effectiveCurrentSyntheticOwner(addr); ok {
 		return st.gen, true
 	}
-	// R14-P1-02: Preserve an inherited live owner incarnation without advancing
-	// it; only absent/deleted inherited generation counters advance by +1. If
-	// an inherited synthetic owner disappeared in overlay/pending (so
-	// effectiveCurrentSyntheticOwner returned false and the wrapper is not an
-	// explicit owner), fall through to durable counter + 1 instead of reusing
-	// the disappeared synthetic generation.
-	if cg, ok := s.copiedPublishedGens[addr]; ok && cg.liveOwner {
+	// R14-P1-02 / R15-P1-01 / R15-P1-02: Preserve an inherited published live
+	// owner incarnation without advancing it; only absent/deleted inherited
+	// generation counters advance by +1, honoring newer chronological flushed/
+	// overlay/pending generation transitions instead of raw stale copied gens.
+	var (
+		cg    copiedPublishedGenInfo
+		hasCG bool
+	)
+	if s.copiedPublished != nil {
+		cg, hasCG = s.copiedPublished.gens[addr]
+	}
+	if hasCG && cg.liveOwner {
 		if !cg.hasSynthetic {
 			return cg.liveOwnerGen, true
 		}
@@ -562,10 +570,12 @@ func (s *StateDB) recomputeDurableAbsentGeneration(addr tcommon.Address) (uint64
 		s.setError(fmt.Errorf("reload durable kv generation %s on versioned reader unbind: %w", addr.Hex(), genErr))
 		return 0, false
 	}
-	if cg, ok := s.copiedPublishedGens[addr]; ok && cg.hasGen && !cg.liveOwner {
-		if !genExists || cg.gen > durableGen {
-			durableGen = cg.gen
-			genExists = true
+	if hasCG && !cg.liveOwner {
+		if fg, okFG := s.effectiveCurrentKVGeneration(addr); okFG {
+			if fg.curExists && (!genExists || fg.curGen > durableGen) {
+				durableGen = fg.curGen
+				genExists = true
+			}
 		}
 	}
 	if genExists {
@@ -909,8 +919,8 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 	collectedWatermark := s.effectiveCollectedWatermark()
 	bindJournalMark := s.versionedBindJournalMark
 	bindPreimageMark := s.versionedBindPreimageMark
-	effectivePriorGen := func(addr tcommon.Address, info *durableAccountRebaseInfo, hasOld bool, oldGen uint64, journalIdx int) uint64 {
-		if curGenDirty[addr] && hasOld {
+	effectivePriorGen := func(addr tcommon.Address, info *durableAccountRebaseInfo, priorGenDirty, hasOld bool, oldGen uint64, journalIdx int) uint64 {
+		if (curGenDirty[addr] || priorGenDirty) && hasOld {
 			return oldGen
 		}
 		if journalIdx >= collectedWatermark {
@@ -1012,15 +1022,17 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 			oldGen += rb.delta
 			shiftedOldGen = true
 		}
-		gen := effectivePriorGen(addr, info, hasOldEnv, oldGen, journalIdx)
+		priorCodeDirty := curCodeDirty[addr] || (e.hasPrevDirty && e.prevCodeDirty)
+		priorGenDirty := curGenDirty[addr] || (e.hasPrevDirty && e.prevGenDirty)
+		gen := effectivePriorGen(addr, info, priorGenDirty, hasOldEnv, oldGen, journalIdx)
 		codeHash := info.codeHash
-		if curCodeDirty[addr] && hasOldEnv {
+		if priorCodeDirty && hasOldEnv {
 			codeHash = oldCodeHash
 		}
 		if !prevFullLocal {
 			if !info.exists {
 				flushedSynth, hasFlushedSynth := flushedSynthForEntry(addr, journalIdx)
-				if !e.prevDirty && !e.prevAccountDirty && !e.prevCreated && !e.prevDeleted && !e.prevSelfDestruct && !curCodeDirty[addr] && !curGenDirty[addr] && !hasFlushedSynth {
+				if !e.prevDirty && !e.prevAccountDirty && !e.prevCreated && !e.prevDeleted && !e.prevSelfDestruct && !priorCodeDirty && !priorGenDirty && !hasFlushedSynth {
 					e.prev = nil
 					e.prevLatest = nil
 					e.prevProtoLoaded = false
@@ -1039,7 +1051,7 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 					e.prevProtoLoaded = false
 					e.prevArena = false
 				}
-				hadPriorExplicitEnvelope := e.prevAccountDirty || e.prevCreated || curCodeDirty[addr] || curGenDirty[addr]
+				hadPriorExplicitEnvelope := e.prevAccountDirty || e.prevCreated || priorCodeDirty || priorGenDirty
 				if !e.prevDeleted && !e.prevSelfDestruct && !hadPriorExplicitEnvelope {
 					e.prevSyntheticCandidate = true
 				}
@@ -1075,7 +1087,7 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 			} else {
 				e.prevLatest = nil
 			}
-		} else if len(e.prevLatest) > 0 && (!curGenDirty[addr] || !curCodeDirty[addr] || shiftedOldGen) {
+		} else if len(e.prevLatest) > 0 && (!priorGenDirty || !priorCodeDirty || shiftedOldGen) {
 			if !e.prevDeleted && !e.prevSelfDestruct {
 				e.prevLatest = encodeAccountLatestEnvelope(e.prev, gen, codeHash)
 			}
@@ -1184,6 +1196,13 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 						}
 						if len(e.prevLatest) > 0 {
 							mask := curAccMask[addr]
+							if e.hasPrevDirty && e.prevAccountDirty {
+								if e.prevLocalAccountFields == 0 {
+									mask |= localAccFieldFull
+								} else {
+									mask |= e.prevLocalAccountFields
+								}
+							}
 							fullLocal := mask&localAccFieldFull != 0
 							var oldFields borrowedStateAccountV3Fields
 							hasOld := false
@@ -1195,11 +1214,14 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 							if rb, hasRB := rebasedGens[addr]; hasRB && !rb.implicitOnly && rb.delta > 0 && hasOld && i > rb.startJournalIdx {
 								oldGen += rb.delta
 							}
-							gen := effectivePriorGen(addr, info, hasOld, oldGen, i)
+							priorGenDirty := curGenDirty[addr] || (e.hasPrevDirty && e.prevGenDirty)
+							gen := effectivePriorGen(addr, info, priorGenDirty, hasOld, oldGen, i)
 							if !fullLocal {
 								if !info.exists {
 									flushedSynth, hasFlushedSynth := flushedSynthForEntry(addr, i)
-									hadPriorExplicitEnvelope := mask != 0 || (e.hasPrevDirty && e.prevCodeDirty) || curCodeDirty[addr] || curGenDirty[addr]
+									hadPriorExplicitEnvelope := mask != 0 ||
+										(e.hasPrevDirty && (e.prevCodeDirty || e.prevAccountDirty || e.prevCreated || e.prevGenDirty)) ||
+										curCodeDirty[addr] || curGenDirty[addr]
 									if !hadPriorExplicitEnvelope {
 										e.prevSyntheticCandidate = true
 									}
@@ -1264,11 +1286,11 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 				s.journal.entries[i] = e
 			} else if i >= bindJournalMark && !curGenDirty[e.address] {
 				if _, hydrated := hydratedAddrs[e.address]; hydrated {
-					if fg, okFG := s.effectiveCurrentKVGeneration(e.address); okFG && i >= collectedWatermark {
-						e.previous = fg.curGen
-						e.prevExists = fg.curExists
-						s.journal.entries[i] = e
-					} else if info, ok := loadDurable(e.address); ok {
+					// R15-P1-03: Preserve durable generation fallback here so a
+					// discarded provisional preview never contaminates history;
+					// generationJournalDomainChange overlays any accepted or
+					// promoted generation at the collection starting boundary ov.
+					if info, ok := loadDurable(e.address); ok {
 						if prev, present, okGen := loadDurableGen(e.address, info); okGen {
 							e.previous = prev
 							e.prevExists = present
@@ -1310,6 +1332,9 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 							s.storagePreimages[k].Generation = rb.toGen
 						} else if rb.implicitOnly && s.storagePreimages[k].Generation == rb.fromGen {
 							s.storagePreimages[k].Generation = rb.toGen
+							if rb.terminalDeleteRollbackOnly {
+								s.storagePreimages[k].terminalDeleteRollbackOnly = true
+							}
 						}
 					}
 				}
@@ -1331,11 +1356,6 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 					} else if fg, ok := s.effectiveCurrentKVGeneration(e.address); ok && fg.curExists {
 						e.prevGen = fg.curGen
 						e.hasPrevGen = true
-					} else if cg, ok := s.copiedPublishedGens[e.address]; ok {
-						if cgen, okC := cg.occupiedGen(); okC {
-							e.prevGen = cgen
-							e.hasPrevGen = true
-						}
 					}
 					e.prevHidden = nil
 					s.journal.entries[i] = e
@@ -1459,17 +1479,19 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 				if !e.prevGenerationDirty {
 					if info, ok := loadDurable(e.address); ok {
 						e.prevRoot = info.kvRoot
-						if fg, okFG := s.effectiveCurrentKVGeneration(e.address); okFG && i >= collectedWatermark {
-							e.prevGeneration = fg.curGen
-							e.prevGenerationExists = fg.curExists
-							e.historyPrevGen = fg.curGen
-							e.historyPrevGenExists = fg.curExists
-							e.hasHistoryPrevGen = true
-						} else if prevGen, exists, okGen := loadDurableGen(e.address, info); okGen {
+						// R15-P1-03: Preserve durable historyPrevGen fallback
+						// independently of rollback prevGeneration so a discarded
+						// provisional preview never contaminates KVGeneration
+						// history or whole-block unwind; accepted/promoted
+						// generations are overlaid dynamically at collection time.
+						if prevGen, exists, okGen := loadDurableGen(e.address, info); okGen {
 							e.historyPrevGen = prevGen
 							e.historyPrevGenExists = exists
 							e.hasHistoryPrevGen = true
-							if info.exists {
+							if fg, okFG := s.effectiveCurrentKVGeneration(e.address); okFG && i >= collectedWatermark {
+								e.prevGeneration = fg.curGen
+								e.prevGenerationExists = fg.curExists
+							} else if info.exists {
 								e.prevGeneration = info.gen
 								e.prevGenerationExists = exists
 							} else if exists {

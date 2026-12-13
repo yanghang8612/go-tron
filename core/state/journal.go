@@ -104,6 +104,8 @@ type accountChange struct {
 	hasPrevDirty           bool
 	prevDirty              bool
 	prevAccountDirty       bool
+	prevCodeDirty          bool
+	prevGenDirty           bool
 	prevLocalAccountFields uint32
 	newLocalAccountFields  uint32
 	rebasedGenHistory      bool
@@ -383,6 +385,10 @@ type codeChange struct {
 	hasPrevDirty           bool
 	prevDirty              bool
 	prevCodeDirty          bool
+	prevAccountDirty       bool
+	prevCreated            bool
+	prevGenDirty           bool
+	prevLocalAccountFields uint32
 	prevSyntheticCandidate bool
 }
 

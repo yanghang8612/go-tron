@@ -606,21 +606,21 @@ func (s *StateDB) validateTransactionWriteSetApply(writes TransactionWriteSet, d
 		if err := s.Error(); err != nil {
 			return nil, fmt.Errorf("apply transaction writes: inspect account %s: %w", key.Address.Hex(), err)
 		}
-		// R10-P2-08 / R11-P2-05: Reject fresh gen-0 write-set creation whenever
-		// ANY durable, flushed, synthetic, or versioned generation counter or
-		// durable account envelope exists (including counter 0 or malformed
-		// versioned generation rows) so reincarnated accounts fall back to
-		// serial execution instead of overwriting an allocated generation with 0.
+		// R10-P2-08 / R11-P2-05 / R15-P1-02 / R15-P1-04: Reject fresh gen-0
+		// write-set creation whenever ANY durable, accepted, current effective,
+		// synthetic, or versioned generation counter or durable account envelope
+		// exists (honoring chronological supersessions over copiedPublished).
 		if fg, ok := s.effectiveCurrentKVGeneration(key.Address); ok && fg.curExists {
 			return nil, fmt.Errorf("apply transaction writes: account %s has existing flushed kv generation %d; fresh creation requires serial fallback", key.Address.Hex(), fg.curGen)
+		}
+		if fg, ok := s.acceptedKVGeneration(key.Address); ok && fg.curExists {
+			return nil, fmt.Errorf("apply transaction writes: account %s has accepted kv generation %d; fresh creation requires serial fallback", key.Address.Hex(), fg.curGen)
 		}
 		if st, ok := s.effectiveCurrentSyntheticOwner(key.Address); ok {
 			return nil, fmt.Errorf("apply transaction writes: account %s has existing synthetic owner at generation %d; fresh creation requires serial fallback", key.Address.Hex(), st.gen)
 		}
-		if cg, ok := s.copiedPublishedGens[key.Address]; ok {
-			if cgen, okC := cg.occupiedGen(); okC {
-				return nil, fmt.Errorf("apply transaction writes: account %s has inherited published generation %d; fresh creation requires serial fallback", key.Address.Hex(), cgen)
-			}
+		if st, ok := s.acceptedSyntheticOwner(key.Address); ok {
+			return nil, fmt.Errorf("apply transaction writes: account %s has accepted synthetic owner at generation %d; fresh creation requires serial fallback", key.Address.Hex(), st.gen)
 		}
 		if durableGen, durableExists, err := s.readDurableStateKVGeneration(key.Address); err != nil {
 			return nil, fmt.Errorf("apply transaction writes: read durable kv generation %s: %w", key.Address.Hex(), err)
