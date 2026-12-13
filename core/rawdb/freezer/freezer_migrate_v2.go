@@ -16,6 +16,11 @@ import (
 
 const fusedTransactionIndexETLBufferBytes = 32 << 20
 
+var (
+	v2ReconcileSyncDir                 = syncDir
+	openTransactionIndexStoreForReload = OpenTransactionIndexStore
+)
+
 // V2MigrationOptions controls conversion of prunable V1 tables into immutable
 // Zstd segments. Online installs each published segment before reclaiming its
 // V1 source; the offline command keeps the lower-overhead final reload path.
@@ -239,7 +244,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			}, nil
 		}
 	} else {
-		reconciledStart, err := f.reconcilePublishedV2Locked(start)
+		reconciledStart, err := f.reconcilePublishedV2Locked(start, options.Tables)
 		if err != nil {
 			return result, err
 		}
@@ -518,6 +523,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 				return writeV2TableSegmentWithCheckpoint(path, kind, start, count, options.FrameBlocks, readForWrite, readExpected, options.CompressionWorkers, windowRecords, checkpoint)
 			}()
 			if writeErr != nil {
+				if _, statErr := os.Stat(path); statErr == nil {
+					unpublished = append(unpublished, path)
+				}
 				cleanupUnpublished()
 				return result, fmt.Errorf("write ancient V2 %s segment %d: %w", kind, start, writeErr)
 			}
@@ -699,13 +707,36 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 		if err != nil {
 			return result, fmt.Errorf("reload ancient V2: %w", err)
 		}
-		f.replaceV2Store(newStore)
+		var newIndex *TransactionIndexStore
 		if result.TransactionIndexRuns > 0 {
-			newIndex, err := OpenTransactionIndexStore(f.datadir)
+			openedIndex, err := openTransactionIndexStoreForReload(f.datadir)
 			if err != nil {
+				_ = newStore.Close()
 				return result, fmt.Errorf("reload fused transaction index: %w", err)
 			}
-			f.replaceTransactionIndexStore(newIndex)
+			if openedIndex.Coverage() > newStore.coverage {
+				idxCov, v2Cov := openedIndex.Coverage(), newStore.coverage
+				_ = openedIndex.Close()
+				_ = newStore.Close()
+				return result, fmt.Errorf("reload fused transaction index coverage %d exceeds V2 coverage %d", idxCov, v2Cov)
+			}
+			newIndex = openedIndex
+		}
+		f.recordDurableV2Coverage(newStore.coverage)
+		f.v2Mu.Lock()
+		oldStore := f.v2
+		f.v2 = newStore
+		var oldIndex *TransactionIndexStore
+		if newIndex != nil {
+			oldIndex = f.txIndex
+			f.txIndex = newIndex
+		}
+		f.v2Mu.Unlock()
+		if oldIndex != nil {
+			_ = oldIndex.Close()
+		}
+		if oldStore != nil {
+			_ = oldStore.Close()
 		}
 	}
 	result.PhysicalBytesAfter = f.selectedPhysicalBytes(options.Tables, writeLocked)
@@ -773,17 +804,78 @@ func readSourceForKind(options V2MigrationOptions, f *Freezer, direct bool) func
 	}
 }
 
+func syncPublishedTransactionIndexDirs(ancientDir string, index *TransactionIndexStore) error {
+	if index == nil || index.Coverage() == 0 {
+		return nil
+	}
+	txBase := filepath.Join(ancientDir, transactionIndexDirectoryName)
+	if len(index.runs) > 0 {
+		if err := v2ReconcileSyncDir(filepath.Join(txBase, transactionIndexRunsDirectory)); err != nil {
+			return fmt.Errorf("sync transaction index runs directory: %w", err)
+		}
+	}
+	if err := v2ReconcileSyncDir(txBase); err != nil {
+		return fmt.Errorf("sync transaction index directory: %w", err)
+	}
+	return nil
+}
+
+func syncPublishedV2Dirs(ancientDir string, tables []string, store *v2Store, index *TransactionIndexStore) error {
+	base := filepath.Join(ancientDir, "v2")
+	for _, kind := range tables {
+		if store == nil || len(store.segments[kind]) == 0 {
+			continue
+		}
+		if err := v2ReconcileSyncDir(filepath.Join(base, kind)); err != nil {
+			return fmt.Errorf("sync ancient V2 %s directory: %w", kind, err)
+		}
+	}
+	manifestDir := filepath.Join(base, "manifests")
+	if err := v2ReconcileSyncDir(manifestDir); err != nil {
+		if !(errors.Is(err, os.ErrNotExist) && store != nil && store.tail == store.coverage) {
+			return fmt.Errorf("sync ancient V2 manifests directory: %w", err)
+		}
+	}
+	if err := v2ReconcileSyncDir(base); err != nil {
+		return fmt.Errorf("sync ancient V2 directory: %w", err)
+	}
+	return syncPublishedTransactionIndexDirs(ancientDir, index)
+}
+
 // reconcilePublishedV2Locked aligns live V2 and transaction-index state with
-// any already-durable on-disk V2 manifests that are ahead of start (for example
-// after an interrupted offline migration or a failure between manifest
-// publication and live installation). The caller must hold v2BuildMu,
-// tailMutation, and v2Migrate.
-func (f *Freezer) reconcilePublishedV2Locked(start uint64) (uint64, error) {
+// any already-durable on-disk V2 manifests or published transaction-index runs
+// ahead of live state (for example after an interrupted offline migration or a
+// failure between manifest rename/publication and live installation). Directory
+// metadata is synced before newly discovered manifests authorize live adoption
+// or V1 reclamation. The caller must hold v2BuildMu, tailMutation, and
+// v2Migrate.
+func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uint64, error) {
 	durableCoverage, err := durableV2CoverageOnDisk(f.datadir)
 	if err != nil {
 		return start, fmt.Errorf("inspect durable ancient V2 coverage: %w", err)
 	}
 	if durableCoverage <= start {
+		liveTxCoverage := f.TransactionIndexCoverage()
+		if liveTxCoverage < start {
+			diskIndex, err := openTransactionIndexStoreForReload(f.datadir)
+			if err != nil {
+				return start, fmt.Errorf("reconcile published transaction index: %w", err)
+			}
+			if diskIndex.Coverage() > start {
+				idxCov := diskIndex.Coverage()
+				_ = diskIndex.Close()
+				return start, fmt.Errorf("reconcile transaction index coverage %d exceeds V2 coverage %d", idxCov, start)
+			}
+			if diskIndex.Coverage() > liveTxCoverage {
+				if err := syncPublishedTransactionIndexDirs(f.datadir, diskIndex); err != nil {
+					_ = diskIndex.Close()
+					return start, err
+				}
+				f.replaceTransactionIndexStore(diskIndex)
+			} else {
+				_ = diskIndex.Close()
+			}
+		}
 		return start, nil
 	}
 	newStore, err := openV2Store(f.datadir)
@@ -799,7 +891,7 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64) (uint64, error) {
 		_ = newStore.Close()
 		return start, fmt.Errorf("reconcile published ancient V2 coverage %d exceeds freezer head %d", cov, head)
 	}
-	newIndex, err := OpenTransactionIndexStore(f.datadir)
+	newIndex, err := openTransactionIndexStoreForReload(f.datadir)
 	if err != nil {
 		_ = newStore.Close()
 		return start, fmt.Errorf("reconcile published transaction index: %w", err)
@@ -809,6 +901,11 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64) (uint64, error) {
 		_ = newIndex.Close()
 		_ = newStore.Close()
 		return start, fmt.Errorf("reconcile transaction index coverage %d exceeds V2 coverage %d", idxCov, v2Cov)
+	}
+	if err := syncPublishedV2Dirs(f.datadir, tables, newStore, newIndex); err != nil {
+		_ = newIndex.Close()
+		_ = newStore.Close()
+		return start, err
 	}
 	f.recordDurableV2Coverage(newStore.coverage)
 	f.v2Mu.Lock()
@@ -856,6 +953,11 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 		_ = newIndex.Close()
 		_ = newStore.Close()
 		return start, false, fmt.Errorf("recover transaction index coverage %d exceeds V2 coverage %d", newIndex.Coverage(), expectedEnd)
+	}
+	if err := syncPublishedV2Dirs(f.datadir, options.Tables, newStore, newIndex); err != nil {
+		_ = newIndex.Close()
+		_ = newStore.Close()
+		return start, false, err
 	}
 
 	f.recordDurableV2Coverage(expectedEnd)

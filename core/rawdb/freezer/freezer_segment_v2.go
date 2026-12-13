@@ -1590,12 +1590,14 @@ func writeV2SegmentProfileWithCheckpoint(path string, start, count uint64, frame
 	if err := os.Rename(tempName, path); err != nil {
 		return err
 	}
-	if err := syncDir(filepath.Dir(path)); err != nil {
+	if err := v2SegmentSyncDir(filepath.Dir(path)); err != nil {
 		return err
 	}
 	segmentSucceeded = true
 	return nil
 }
+
+var v2SegmentSyncDir = syncDir
 
 // trainV2BodiesDictionary samples immutable block bodies from evenly spaced
 // positions across a segment. The sample and history budgets are fixed, so

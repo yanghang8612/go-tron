@@ -477,6 +477,13 @@ func TestFreezerMigrateV2CooperativeYieldTruncateHeadNoDeadlock(t *testing.T) {
 			_ = f.Close()
 			t.Fatal("timed out waiting for external TruncateTail(32) to enter tailMutation.Lock")
 		}
+		if f.tailMutation.TryLock() {
+			f.tailMutation.Unlock()
+			close(resumeComplete)
+			<-migDone
+			_ = f.Close()
+			t.Fatal("expected tailMutation to remain held during Progress(complete)")
+		}
 		runtime.Gosched()
 		select {
 		case err := <-pruneDone:
@@ -1501,6 +1508,14 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 			wg.Wait()
 			t.Fatal("timed out waiting for Close() to enter v2BuildMu.Lock")
 		}
+		if f2.v2BuildMu.TryLock() {
+			f2.v2BuildMu.Unlock()
+			close(resumeSeg3Callback)
+			close(closeCompleted)
+			stop.Store(true)
+			wg.Wait()
+			t.Fatal("expected v2BuildMu to remain held by seg 3 MigrateV2 during Progress(complete)")
+		}
 		runtime.Gosched()
 		select {
 		case err := <-closeErrCh:
@@ -2228,7 +2243,13 @@ func TestMigrateV2NonDirectConcurrentModifyAncientsRace(t *testing.T) {
 		appendDone <- nil
 	}()
 
-	<-appendStarted
+	select {
+	case <-appendStarted:
+	case err := <-appendDone:
+		t.Fatalf("initial ModifyAncients failed before migration started: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial ModifyAncients batch")
+	}
 	var progressBytes atomic.Uint64
 	var progressCount atomic.Uint64
 	for {
@@ -2400,5 +2421,345 @@ func TestRewriteV2TransactionInfosCallbackPanicReleasesV2Mu(t *testing.T) {
 				t.Fatalf("Close deadlocked after RewriteV2TransactionInfos %s (v2Mu.RLock leaked)", tc.name)
 			}
 		})
+	}
+}
+
+func TestMigrateV2ReconcileRequiresSyncDirBeforeV1Reclamation(t *testing.T) {
+	tables := []string{"bodies", "tx_infos", "state_roots"}
+
+	// Migrate [0,16) online, publish [16,32) on disk without live install, then
+	// verify failing syncDir blocks V1 reclamation through 32 until syncDir
+	// succeeds.
+	dir2 := t.TempDir()
+	f2, err := NewFreezer(dir2, "", false, 2049, auditTableConfigs())
+	if err != nil {
+		t.Fatalf("NewFreezer: %v", err)
+	}
+	auditSeedFreezerV1(t, f2, 48)
+	if _, err := f2.MigrateV2(V2MigrationOptions{
+		Tables:        tables,
+		SegmentBlocks: 16,
+		FrameBlocks:   8,
+		MaxSegments:   1,
+		Online:        true,
+		KeepV1:        false,
+	}); err != nil {
+		_ = f2.Close()
+		t.Fatalf("dir2 MigrateV2 [0,16): %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err = f2.MigrateV2(V2MigrationOptions{
+		Tables:        tables,
+		SegmentBlocks: 16,
+		FrameBlocks:   8,
+		Online:        false,
+		KeepV1:        true,
+		Context:       ctx,
+		Progress: func(p V2MigrationProgress) {
+			if p.Stage == "complete" && p.End == 32 {
+				cancel()
+			}
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		_ = f2.Close()
+		t.Fatalf("dir2 offline cancel err=%v, want context.Canceled", err)
+	}
+	if f2.V2Coverage() != 16 || f2.V1Tail() != 16 {
+		_ = f2.Close()
+		t.Fatalf("dir2 before reconcile: v2=%d tail=%d, want 16/16", f2.V2Coverage(), f2.V1Tail())
+	}
+
+	origSyncDir := v2ReconcileSyncDir
+	defer func() { v2ReconcileSyncDir = origSyncDir }()
+
+	syncFail := errors.New("injected manifests syncDir failure")
+	manifestsDir := filepath.Clean(filepath.Join(dir2, "v2", "manifests"))
+	v2ReconcileSyncDir = func(name string) error {
+		if filepath.Clean(name) == manifestsDir {
+			return syncFail
+		}
+		return origSyncDir(name)
+	}
+
+	// Retry with KeepV1=false while syncDir fails: reconciliation MUST abort
+	// before live adoption or V1 reclamation through 32.
+	_, err = f2.MigrateV2(V2MigrationOptions{
+		Tables:        tables,
+		SegmentBlocks: 16,
+		FrameBlocks:   8,
+		MaxSegments:   1,
+		Online:        true,
+		KeepV1:        false,
+	})
+	if !errors.Is(err, syncFail) {
+		_ = f2.Close()
+		t.Fatalf("reconcile with failing syncDir err=%v, want %v", err, syncFail)
+	}
+	if f2.V2Coverage() != 16 || f2.V1Tail() != 16 {
+		_ = f2.Close()
+		t.Fatalf("failed reconcile syncDir mutated state: v2=%d tail=%d, want 16/16", f2.V2Coverage(), f2.V1Tail())
+	}
+	if got, rErr := f2.tables["bodies"].Retrieve(20); rErr != nil || !bytes.Equal(got, auditBodyPayload(20)) {
+		_ = f2.Close()
+		t.Fatalf("V1 row 20 lost despite failed reconcile syncDir: err=%v", rErr)
+	}
+
+	// Restore working syncDir with recording and retry: must sync v2/manifests
+	// and table dirs, adopt [16,32), reclaim V1, and finish through 48 cleanly.
+	synced := make(map[string]int)
+	v2ReconcileSyncDir = func(name string) error {
+		synced[filepath.Clean(name)]++
+		return origSyncDir(name)
+	}
+	res, err := f2.MigrateV2(V2MigrationOptions{
+		Tables:        tables,
+		SegmentBlocks: 16,
+		FrameBlocks:   8,
+		Online:        true,
+		KeepV1:        false,
+	})
+	if err != nil {
+		_ = f2.Close()
+		t.Fatalf("retry MigrateV2 after syncDir cleared: %v", err)
+	}
+	if res.Start != 32 || res.End != 48 || f2.V2Coverage() != 48 || f2.V1Tail() != 48 {
+		_ = f2.Close()
+		t.Fatalf("after cleared syncDir: res=%+v v2=%d tail=%d", res, f2.V2Coverage(), f2.V1Tail())
+	}
+	if synced[manifestsDir] == 0 {
+		_ = f2.Close()
+		t.Fatalf("expected reconciliation to sync %s, synced=%v", manifestsDir, synced)
+	}
+	for _, kind := range tables {
+		tableDir := filepath.Clean(filepath.Join(dir2, "v2", kind))
+		if synced[tableDir] == 0 {
+			_ = f2.Close()
+			t.Fatalf("expected reconciliation to sync %s, synced=%v", tableDir, synced)
+		}
+	}
+	if err := f2.Close(); err != nil {
+		t.Fatalf("Close dir2: %v", err)
+	}
+	reopened, err := NewFreezer(dir2, "", false, 2049, auditTableConfigs())
+	if err != nil {
+		t.Fatalf("reopen dir2: %v", err)
+	}
+	defer reopened.Close()
+	if reopened.V2Coverage() != 48 || reopened.V1Tail() != 48 {
+		t.Fatalf("reopened dir2 v2=%d tail=%d, want 48/48", reopened.V2Coverage(), reopened.V1Tail())
+	}
+}
+
+func TestMigrateV2OfflineTxIndexReloadFailureAndRetryReconciliation(t *testing.T) {
+	tables := []string{"bodies", "tx_infos", "state_roots"}
+	txEntries := func(number uint64, _ []byte) ([]TransactionIndexEntry, error) {
+		var hash [32]byte
+		binary.BigEndian.PutUint64(hash[24:], number+1)
+		return []TransactionIndexEntry{{
+			Hash:     hash,
+			Location: transactionLocationMarker | number<<transactionLocationOrdinalBits,
+		}}, nil
+	}
+
+	t.Run("atomicOfflineReloadFailure", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("NewFreezer: %v", err)
+		}
+		auditSeedFreezerV1(t, f, 32)
+
+		origOpenIdx := openTransactionIndexStoreForReload
+		defer func() { openTransactionIndexStoreForReload = origOpenIdx }()
+
+		idxFail := errors.New("transient offline tx-index reload failure")
+		openTransactionIndexStoreForReload = func(ancientDir string) (*TransactionIndexStore, error) {
+			return nil, idxFail
+		}
+
+		_, err = f.MigrateV2(V2MigrationOptions{
+			Tables:                     tables,
+			SegmentBlocks:              16,
+			FrameBlocks:                8,
+			MaxSegments:                1,
+			Online:                     false,
+			KeepV1:                     true,
+			TransactionIndexPrefixBits: 8,
+			TransactionIndexEntries:    txEntries,
+		})
+		if !errors.Is(err, idxFail) {
+			_ = f.Close()
+			t.Fatalf("offline MigrateV2 err=%v, want %v", err, idxFail)
+		}
+		// Both live stores must stay unmodified when offline tx-index reload fails.
+		if f.V2Coverage() != 0 || f.TransactionIndexCoverage() != 0 {
+			_ = f.Close()
+			t.Fatalf("failed offline tx-index reload partially installed live state: v2=%d txIndex=%d",
+				f.V2Coverage(), f.TransactionIndexCoverage())
+		}
+
+		// Clear transient failure and retry: must adopt durable [0,16) V2 +
+		// tx-index and fuse [16,32) cleanly to 32/32.
+		openTransactionIndexStoreForReload = origOpenIdx
+		res, err := f.MigrateV2(V2MigrationOptions{
+			Tables:                     tables,
+			SegmentBlocks:              16,
+			FrameBlocks:                8,
+			Online:                     false,
+			KeepV1:                     true,
+			TransactionIndexPrefixBits: 8,
+			TransactionIndexEntries:    txEntries,
+		})
+		if err != nil {
+			_ = f.Close()
+			t.Fatalf("retry offline MigrateV2 failed: %v", err)
+		}
+		if res.Start != 16 || res.End != 32 || res.TransactionIndexRuns != 1 {
+			_ = f.Close()
+			t.Fatalf("unexpected retry result=%+v", res)
+		}
+		if f.V2Coverage() != 32 || f.TransactionIndexCoverage() != 32 {
+			_ = f.Close()
+			t.Fatalf("after retry: v2=%d txIndex=%d, want 32/32", f.V2Coverage(), f.TransactionIndexCoverage())
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		reopened, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("reopen NewFreezer: %v", err)
+		}
+		defer reopened.Close()
+		if reopened.V2Coverage() != 32 || reopened.TransactionIndexCoverage() != 32 {
+			t.Fatalf("reopened v2=%d txIndex=%d, want 32/32", reopened.V2Coverage(), reopened.TransactionIndexCoverage())
+		}
+	})
+
+	t.Run("reconcilesPublishedTxIndexWhenV2AlreadyMatched", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("NewFreezer: %v", err)
+		}
+		auditSeedFreezerV1(t, f, 32)
+
+		if _, err := f.MigrateV2(V2MigrationOptions{
+			Tables:                     tables,
+			SegmentBlocks:              16,
+			FrameBlocks:                8,
+			MaxSegments:                1,
+			Online:                     true,
+			KeepV1:                     true,
+			TransactionIndexPrefixBits: 8,
+			TransactionIndexEntries:    txEntries,
+		}); err != nil {
+			_ = f.Close()
+			t.Fatalf("MigrateV2 [0,16): %v", err)
+		}
+		if f.V2Coverage() != 16 || f.TransactionIndexCoverage() != 16 {
+			_ = f.Close()
+			t.Fatalf("after [0,16): v2=%d txIndex=%d, want 16/16", f.V2Coverage(), f.TransactionIndexCoverage())
+		}
+
+		// Simulate a stale live tx-index store while durable V2 (16) and
+		// durable tx-index (16) are both already on disk.
+		f.replaceTransactionIndexStore(&TransactionIndexStore{base: filepath.Join(dir, transactionIndexDirectoryName)})
+		if f.V2Coverage() != 16 || f.TransactionIndexCoverage() != 0 {
+			_ = f.Close()
+			t.Fatalf("simulated stale txIndex: v2=%d txIndex=%d, want 16/0", f.V2Coverage(), f.TransactionIndexCoverage())
+		}
+
+		origSyncDir := v2ReconcileSyncDir
+		defer func() { v2ReconcileSyncDir = origSyncDir }()
+		synced := make(map[string]int)
+		v2ReconcileSyncDir = func(name string) error {
+			synced[filepath.Clean(name)]++
+			return origSyncDir(name)
+		}
+
+		res, err := f.MigrateV2(V2MigrationOptions{
+			Tables:                     tables,
+			SegmentBlocks:              16,
+			FrameBlocks:                8,
+			Online:                     true,
+			KeepV1:                     true,
+			TransactionIndexPrefixBits: 8,
+			TransactionIndexEntries:    txEntries,
+		})
+		if err != nil {
+			_ = f.Close()
+			t.Fatalf("retry MigrateV2 with stale live txIndex: %v", err)
+		}
+		if res.Start != 16 || res.End != 32 || res.TransactionIndexRuns != 1 {
+			_ = f.Close()
+			t.Fatalf("unexpected retry result=%+v", res)
+		}
+		if f.V2Coverage() != 32 || f.TransactionIndexCoverage() != 32 {
+			_ = f.Close()
+			t.Fatalf("after retry: v2=%d txIndex=%d, want 32/32", f.V2Coverage(), f.TransactionIndexCoverage())
+		}
+		txDir := filepath.Clean(filepath.Join(dir, transactionIndexDirectoryName))
+		if synced[txDir] == 0 {
+			_ = f.Close()
+			t.Fatalf("expected tx-index reconciliation to sync %s, synced=%v", txDir, synced)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+}
+
+func TestMigrateV2PostRenameSegmentSyncFailureCleansOrphan(t *testing.T) {
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+	if err != nil {
+		t.Fatalf("NewFreezer: %v", err)
+	}
+	defer f.Close()
+	auditSeedFreezerV1(t, f, 16)
+
+	origSegSync := v2SegmentSyncDir
+	defer func() { v2SegmentSyncDir = origSegSync }()
+
+	bodiesDir := filepath.Clean(filepath.Join(dir, "v2", "bodies"))
+	syncFail := errors.New("injected post-rename segment syncDir failure")
+	v2SegmentSyncDir = func(name string) error {
+		if filepath.Clean(name) == bodiesDir {
+			return syncFail
+		}
+		return origSegSync(name)
+	}
+
+	_, err = f.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 16,
+		FrameBlocks:   8,
+		Online:        true,
+		KeepV1:        true,
+	})
+	if !errors.Is(err, syncFail) {
+		t.Fatalf("MigrateV2 with failing post-rename syncDir err=%v, want %v", err, syncFail)
+	}
+	segPath := filepath.Join(dir, "v2", "bodies", v2SegmentName(0, 16))
+	if _, statErr := os.Stat(segPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected post-rename failed segment %s to be cleaned up, stat err=%v", segPath, statErr)
+	}
+
+	// Restore syncDir and confirm subsequent migration completes cleanly.
+	v2SegmentSyncDir = origSegSync
+	res, err := f.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 16,
+		FrameBlocks:   8,
+		Online:        true,
+		KeepV1:        true,
+	})
+	if err != nil {
+		t.Fatalf("retry MigrateV2 after syncDir restored: %v", err)
+	}
+	if res.End != 16 || f.V2Coverage() != 16 {
+		t.Fatalf("retry result=%+v coverage=%d, want 16", res, f.V2Coverage())
 	}
 }
