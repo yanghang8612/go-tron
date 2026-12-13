@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 
+	"github.com/tronprotocol/go-tron/common"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
@@ -15,6 +16,7 @@ func (a *TransferActuator) getContract(ctx *Context) (*contractpb.TransferContra
 }
 
 func (a *TransferActuator) Validate(ctx *Context) error {
+	ctx.transferPlan = transferPlan{}
 	tc, err := a.getContract(ctx)
 	if err != nil {
 		return err
@@ -65,36 +67,66 @@ func (a *TransferActuator) Validate(ctx *Context) error {
 	if toExists && ctx.State.GetBalance(toAddr) > math.MaxInt64-tc.Amount {
 		return errors.New("recipient balance overflows int64")
 	}
+	ctx.transferPlan = transferPlan{
+		valid:           true,
+		state:           ctx.State,
+		tx:              ctx.Tx,
+		journalMark:     ctx.State.JournalMark(),
+		ownerAddr:       ownerAddr,
+		toAddr:          toAddr,
+		amount:          tc.Amount,
+		fee:             fee,
+		recipientExists: toExists,
+	}
 	return nil
 }
 
 func (a *TransferActuator) Execute(ctx *Context) (*Result, error) {
-	tc, err := a.getContract(ctx)
-	if err != nil {
-		return nil, err
-	}
-	ownerAddr, err := checkedAddress(tc.OwnerAddress, "ownerAddress")
-	if err != nil {
-		return nil, err
-	}
-	toAddr, err := checkedAddress(tc.ToAddress, "toAddress")
-	if err != nil {
-		return nil, err
-	}
-
-	fee := int64(0)
-	recipientExists := ctx.State.AccountExists(toAddr)
-	if !recipientExists {
-		fee = ctx.DynProps.CreateNewAccountFeeInSystemContract()
-	}
-	if fee > math.MaxInt64-tc.Amount {
-		return nil, errors.New("transfer amount plus fee overflows int64")
-	}
-	if ctx.State.GetBalance(ownerAddr) < tc.Amount+fee {
-		return nil, errors.New("insufficient balance")
-	}
-	if recipientExists && ctx.State.GetBalance(toAddr) > math.MaxInt64-tc.Amount {
-		return nil, errors.New("recipient balance overflows int64")
+	var (
+		ownerAddr       common.Address
+		toAddr          common.Address
+		amount          int64
+		fee             int64
+		recipientExists bool
+	)
+	plan := ctx.transferPlan
+	ctx.transferPlan = transferPlan{}
+	if plan.valid &&
+		plan.state == ctx.State &&
+		plan.tx == ctx.Tx &&
+		plan.journalMark == ctx.State.JournalMark() {
+		ownerAddr = plan.ownerAddr
+		toAddr = plan.toAddr
+		amount = plan.amount
+		fee = plan.fee
+		recipientExists = plan.recipientExists
+	} else {
+		tc, err := a.getContract(ctx)
+		if err != nil {
+			return nil, err
+		}
+		ownerAddr, err = checkedAddress(tc.OwnerAddress, "ownerAddress")
+		if err != nil {
+			return nil, err
+		}
+		toAddr, err = checkedAddress(tc.ToAddress, "toAddress")
+		if err != nil {
+			return nil, err
+		}
+		amount = tc.Amount
+		recipientExists = ctx.State.AccountExists(toAddr)
+		if !recipientExists {
+			fee = ctx.DynProps.CreateNewAccountFeeInSystemContract()
+		}
+		if fee > math.MaxInt64-amount {
+			return nil, errors.New("transfer amount plus fee overflows int64")
+		}
+		if ctx.State.GetBalance(ownerAddr) < amount+fee {
+			return nil, errors.New("insufficient balance")
+		}
+		if recipientExists && ctx.State.GetBalance(toAddr) > math.MaxInt64-amount {
+			return nil, errors.New("recipient balance overflows int64")
+		}
 	}
 	if !recipientExists {
 		ctx.State.CreateAccountWithTime(toAddr, corepb.AccountType_Normal, ctx.DynProps.LatestBlockHeaderTimestamp())
@@ -110,10 +142,10 @@ func (a *TransferActuator) Execute(ctx *Context) (*Result, error) {
 			return nil, err
 		}
 	}
-	if err := ctx.State.SubBalance(ownerAddr, tc.Amount); err != nil {
+	if err := ctx.State.SubBalance(ownerAddr, amount); err != nil {
 		return nil, err
 	}
-	ctx.State.AddBalance(toAddr, tc.Amount)
+	ctx.State.AddBalance(toAddr, amount)
 	result := ctx.newResult()
 	result.Fee = fee
 	result.ContractRet = 1

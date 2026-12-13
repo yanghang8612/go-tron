@@ -604,12 +604,12 @@ func accountEnergyLimit(ctx *Context, account common.Address, feeLimit, callValu
 }
 
 func accountEnergyLimitWithFixRatio(ctx *Context, account common.Address, feeLimit, callValue int64, result *Result) int64 {
-	acct, _ := accountEnergyResourceView(ctx.State, ctx.DynProps, account)
+	acct, frozen := accountEnergyResourceView(ctx.State, ctx.DynProps, account)
 	if acct == nil {
 		return 0
 	}
 	sunPerEnergy := vmEnergyFee(ctx)
-	leftFrozenEnergy := availableAccountEnergyForBill(ctx.State, ctx.DynProps, account, ctx.ResourceTime())
+	leftFrozenEnergy := availableAccountEnergyFromView(ctx.State, ctx.DynProps, acct, frozen, account, ctx.ResourceTime())
 	// Carry the exact VM-start value into billing. Re-reading after VM execution
 	// can observe a different recovery state.
 	if result != nil {
@@ -637,7 +637,7 @@ func accountEnergyLimitWithFloatRatio(ctx *Context, account common.Address, feeL
 		return 0
 	}
 	sunPerEnergy := vmEnergyFee(ctx)
-	leftFrozenEnergy := availableAccountEnergyForBill(ctx.State, ctx.DynProps, account, ctx.ResourceTime())
+	leftFrozenEnergy := availableAccountEnergyFromView(ctx.State, ctx.DynProps, acct, totalFrozen, account, ctx.ResourceTime())
 	if callValue < 0 {
 		callValue = 0
 	}

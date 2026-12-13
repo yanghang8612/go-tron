@@ -3,8 +3,8 @@ package actuator
 import (
 	"testing"
 
-	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
+	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -18,7 +18,7 @@ func makeTestAddr(b byte) tcommon.Address {
 	return addr
 }
 
-func setupStateDB(t *testing.T) *state.StateDB {
+func setupStateDB(t testing.TB) *state.StateDB {
 	t.Helper()
 	diskdb := ethrawdb.NewMemoryDatabase()
 	sdb := state.NewDatabase(diskdb)
@@ -29,7 +29,7 @@ func setupStateDB(t *testing.T) *state.StateDB {
 	return statedb
 }
 
-func setupContext(t *testing.T, statedb *state.StateDB, tx *types.Transaction) *Context {
+func setupContext(t testing.TB, statedb *state.StateDB, tx *types.Transaction) *Context {
 	t.Helper()
 	return &Context{
 		State:         statedb,

@@ -83,13 +83,14 @@ func billCallerSide(ctx *Context, result *Result, caller common.Address, usage i
 		return nil
 	}
 
-	resourceTime := ctx.ResourceTime()
-	stakeLeft := availableAccountEnergyForBill(ctx.State, ctx.DynProps, caller, resourceTime)
-	if vmReceiptEnergyLeftMode(ctx) && result.HasCallerEnergyLeft {
-		stakeLeft = result.CallerEnergyLeft
-	}
-	if legacyVMReceiptEnergyLeftMode(ctx) {
+	var stakeLeft int64
+	switch {
+	case legacyVMReceiptEnergyLeftMode(ctx):
 		stakeLeft = 0
+	case vmReceiptEnergyLeftMode(ctx) && result.HasCallerEnergyLeft:
+		stakeLeft = result.CallerEnergyLeft
+	default:
+		stakeLeft = availableAccountEnergyForBill(ctx.State, ctx.DynProps, caller, ctx.ResourceTime())
 	}
 
 	stakeUsed := stakeLeft
@@ -293,9 +294,11 @@ func splitOriginCallerUsage(ctx *Context, result *Result, caller common.Address,
 
 	want := totalEnergy * originPercent / 100
 
-	originStakeLeft := availableAccountEnergyForBill(ctx.State, ctx.DynProps, originAddr, ctx.ResourceTime())
+	var originStakeLeft int64
 	if vmReceiptEnergyLeftMode(ctx) && result != nil && result.HasOriginEnergyLeft {
 		originStakeLeft = result.OriginEnergyLeft
+	} else {
+		originStakeLeft = availableAccountEnergyForBill(ctx.State, ctx.DynProps, originAddr, ctx.ResourceTime())
 	}
 
 	capLeft := originStakeLeft
@@ -359,6 +362,10 @@ func extractOwnerAddress(ctx *Context) common.Address {
 // usage already meets the entitled limit.
 func availableAccountEnergyForBill(s *state.StateDB, dp *state.DynamicProperties, addr common.Address, now int64) int64 {
 	acct, frozen := accountEnergyResourceView(s, dp, addr)
+	return availableAccountEnergyFromView(s, dp, acct, frozen, addr, now)
+}
+
+func availableAccountEnergyFromView(s *state.StateDB, dp *state.DynamicProperties, acct *types.Account, frozen int64, addr common.Address, now int64) int64 {
 	if acct == nil {
 		return 0
 	}
@@ -478,11 +485,5 @@ func divideCeilBigInt(numerator, denominator *big.Int) int64 {
 }
 
 func bigMulDivInt64(a, b, c int64) int64 {
-	return bigMulDivBigInt64(big.NewInt(a), big.NewInt(b), big.NewInt(c))
-}
-
-func bigMulDivBigInt64(a, b, c *big.Int) int64 {
-	n := new(big.Int).Mul(a, b)
-	n.Quo(n, c)
-	return common.BigInt64Exact(n, "energy multiply/divide")
+	return mulDivInt64Exact(a, b, c, "energy multiply/divide")
 }

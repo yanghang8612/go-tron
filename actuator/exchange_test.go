@@ -77,7 +77,7 @@ func makeExchangeTransactionTx(c *contractpb.ExchangeTransactionContract) *types
 
 // setupExchangeCtx creates a test context with an owner seeded with 3000 TRX + 1,000,000 TRC10.
 // 3000 TRX covers the 1024 TRX create fee + up to 1000 TRX token deposit.
-func setupExchangeCtx(t *testing.T, tx *types.Transaction) *Context {
+func setupExchangeCtx(t testing.TB, tx *types.Transaction) *Context {
 	t.Helper()
 	statedb := setupStateDB(t)
 	seedAccount(statedb, ownerExchAddr, 3_000_000_000)
@@ -516,5 +516,147 @@ func TestExchangeOperationRejectsNonNumericTokenIDAfterSameTokenName(t *testing.
 				t.Fatalf("expected non-numeric token id rejection, got %v", err)
 			}
 		})
+	}
+}
+
+// TestExchangeTransactionValidatedPlanParityAndFallback verifies EXEC-18:
+// Validate -> Execute matches standalone Execute identically across
+// (harden x strictMath) modes, and intervening pool mutations invalidate the
+// cached quote so Execute recomputes against live state.
+func TestExchangeTransactionValidatedPlanParityAndFallback(t *testing.T) {
+	for _, harden := range []bool{false, true} {
+		for _, strictMath := range []bool{false, true} {
+			name := "unhardened"
+			if harden {
+				name = "hardened"
+			}
+			if strictMath {
+				name += "_strictMath"
+			}
+			t.Run(name, func(t *testing.T) {
+				run := func(withValidate bool) (int64, int64, int64) {
+					c := &contractpb.ExchangeTransactionContract{
+						OwnerAddress: ownerExchAddr.Bytes(),
+						ExchangeId:   1,
+						TokenId:      []byte("_"),
+						Quant:        100_000_000,
+						Expected:     1,
+					}
+					ctx := setupExchangeCtx(t, makeExchangeTransactionTx(c))
+					ctx.DynProps.SetAllowHardenExchangeCalculation(harden)
+					ctx.DynProps.SetAllowStrictMath(strictMath)
+					ctx.State.WriteExchange(&corepb.Exchange{
+						ExchangeId:         1,
+						CreatorAddress:     ownerExchAddr.Bytes(),
+						FirstTokenId:       []byte("_"),
+						FirstTokenBalance:  1_000_000_000,
+						SecondTokenId:      []byte("1000001"),
+						SecondTokenBalance: 500_000,
+					})
+					act := &ExchangeTransactionActuator{}
+					if withValidate {
+						if err := act.Validate(ctx); err != nil {
+							t.Fatalf("Validate failed: %v", err)
+						}
+					}
+					res, err := act.Execute(ctx)
+					if err != nil {
+						t.Fatalf("Execute failed: %v", err)
+					}
+					ex := ctx.State.ReadExchange(1)
+					return res.ExchangeReceivedAmount, ex.FirstTokenBalance, ex.SecondTokenBalance
+				}
+
+				gotR, gotF, gotS := run(true)
+				wantR, wantF, wantS := run(false)
+				if gotR != wantR || gotF != wantF || gotS != wantS {
+					t.Fatalf("Validate+Execute != standalone Execute: got=(%d,%d,%d) want=(%d,%d,%d)",
+						gotR, gotF, gotS, wantR, wantF, wantS)
+				}
+			})
+		}
+	}
+
+	t.Run("stale_plan_fallback_on_pool_mutation", func(t *testing.T) {
+		c := &contractpb.ExchangeTransactionContract{
+			OwnerAddress: ownerExchAddr.Bytes(),
+			ExchangeId:   1,
+			TokenId:      []byte("_"),
+			Quant:        100_000_000,
+			Expected:     1,
+		}
+		ctx := setupExchangeCtx(t, makeExchangeTransactionTx(c))
+		ctx.DynProps.SetAllowHardenExchangeCalculation(true)
+		ctx.DynProps.SetAllowStrictMath(true)
+		ctx.State.WriteExchange(&corepb.Exchange{
+			ExchangeId:         1,
+			CreatorAddress:     ownerExchAddr.Bytes(),
+			FirstTokenId:       []byte("_"),
+			FirstTokenBalance:  1_000_000_000,
+			SecondTokenId:      []byte("1000001"),
+			SecondTokenBalance: 500_000,
+		})
+		act := &ExchangeTransactionActuator{}
+		if err := act.Validate(ctx); err != nil {
+			t.Fatalf("Validate failed: %v", err)
+		}
+		cachedQuote := act.validated.receive
+
+		// Mutate the pool before Execute -> must invalidate cached quote and recompute.
+		ctx.State.WriteExchange(&corepb.Exchange{
+			ExchangeId:         1,
+			CreatorAddress:     ownerExchAddr.Bytes(),
+			FirstTokenId:       []byte("_"),
+			FirstTokenBalance:  1_000_000_000,
+			SecondTokenId:      []byte("1000001"),
+			SecondTokenBalance: 1_000_000, // doubled buy-side pool
+		})
+		res, err := act.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute after mutation failed: %v", err)
+		}
+		if res.ExchangeReceivedAmount <= cachedQuote {
+			t.Fatalf("Execute reused stale quote %d instead of recomputing against doubled pool (got %d)",
+				cachedQuote, res.ExchangeReceivedAmount)
+		}
+	})
+}
+
+func BenchmarkExchangeTransactionHardenedEXEC18(b *testing.B) {
+	c := &contractpb.ExchangeTransactionContract{
+		OwnerAddress: ownerExchAddr.Bytes(),
+		ExchangeId:   1,
+		TokenId:      []byte("_"),
+		Quant:        100_000_000,
+		Expected:     1,
+	}
+	tx := makeExchangeTransactionTx(c)
+	if _, err := tx.DecodedContract(); err != nil {
+		b.Fatal(err)
+	}
+	ctx := setupExchangeCtx(b, tx)
+	ctx.DynProps.SetAllowHardenExchangeCalculation(true)
+	ctx.DynProps.SetAllowStrictMath(true)
+	ctx.State.WriteExchange(&corepb.Exchange{
+		ExchangeId:         1,
+		CreatorAddress:     ownerExchAddr.Bytes(),
+		FirstTokenId:       []byte("_"),
+		FirstTokenBalance:  1_000_000_000,
+		SecondTokenId:      []byte("1000001"),
+		SecondTokenBalance: 500_000,
+	})
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		snap := ctx.State.Snapshot()
+		act := &ExchangeTransactionActuator{}
+		if err := act.Validate(ctx); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := act.Execute(ctx); err != nil {
+			b.Fatal(err)
+		}
+		ctx.State.RevertToSnapshot(snap)
 	}
 }
