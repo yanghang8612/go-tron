@@ -579,17 +579,26 @@ func TestAccessSetSymmetryNoTripleRecordPermissionsAndAssets(t *testing.T) {
 		return out, callCounts
 	}
 
-	// Permissions: cold miss vs warm cache hit must record identical access set
-	// AND invoke recordAccountKVRead exactly once per logical key (never 2x or 3x).
+	// Permissions: cold miss vs warm cache hit must record the exact expected
+	// dependency key set AND invoke recordAccountKVRead exactly once per key.
+	wantPermLogicalKey := accountActivePermissionKey(2)
+	wantPermCountKey := fmt.Sprintf("%x:%d:%x", owner[:], kvdomains.AccountPermissionAux, wantPermLogicalKey)
+	wantPermAccessKey := TransactionAccessKey{
+		Kind:       TransactionAccessAccountKV,
+		Address:    owner,
+		KVDomain:   kvdomains.AccountPermissionAux,
+		LogicalKey: string(wantPermLogicalKey),
+	}
 	permCold, permColdCounts := collect(func(s *StateDB) {
 		if _, err := s.AccountPermissionByID(owner, 2); err != nil {
 			t.Fatalf("cold AccountPermissionByID err=%v", err)
 		}
 	})
-	for k, n := range permColdCounts {
-		if n != 1 {
-			t.Fatalf("cold AccountPermissionByID called recordAccountKVRead %d times for %s, want 1", n, k)
-		}
+	if len(permColdCounts) != 1 || permColdCounts[wantPermCountKey] != 1 {
+		t.Fatalf("cold AccountPermissionByID recordAccountKVRead counts = %v, want {%s: 1}", permColdCounts, wantPermCountKey)
+	}
+	if permCold[wantPermAccessKey] != TransactionAccessRead {
+		t.Fatalf("cold AccountPermissionByID missing expected access key %+v: got %v", wantPermAccessKey, permCold)
 	}
 	sdbWarm, err := New(root, db)
 	if err != nil {
@@ -608,16 +617,17 @@ func TestAccessSetSymmetryNoTripleRecordPermissionsAndAssets(t *testing.T) {
 	}
 	sdbWarm.SetTransactionAccessRecorder(nil)
 	recordAccountKVReadHook = nil
-	for k, n := range permWarmCounts {
-		if n != 1 {
-			t.Fatalf("warm AccountPermissionByID called recordAccountKVRead %d times for %s, want 1", n, k)
-		}
+	if len(permWarmCounts) != 1 || permWarmCounts[wantPermCountKey] != 1 {
+		t.Fatalf("warm AccountPermissionByID recordAccountKVRead counts = %v, want {%s: 1}", permWarmCounts, wantPermCountKey)
 	}
 	permWarm := make(map[TransactionAccessKey]TransactionAccessMode)
 	warmRec.Visit(func(k TransactionAccessKey, m TransactionAccessMode) bool {
 		permWarm[k] = m
 		return true
 	})
+	if permWarm[wantPermAccessKey] != TransactionAccessRead {
+		t.Fatalf("warm AccountPermissionByID missing expected access key %+v: got %v", wantPermAccessKey, permWarm)
+	}
 	if len(permCold) != len(permWarm) {
 		t.Fatalf("permission access sets diverged: cold=%v warm=%v", permCold, permWarm)
 	}
@@ -627,16 +637,48 @@ func TestAccessSetSymmetryNoTripleRecordPermissionsAndAssets(t *testing.T) {
 		}
 	}
 
-	// Assets: cold miss vs warm cache hit must record identical access set
-	// AND invoke recordAccountKVRead exactly once per logical key (never 2x or 3x).
+	// Assets: cold miss vs warm cache hit must record the exact expected static
+	// + bandwidth dependency keys AND invoke recordAccountKVRead once per key.
+	var wantAssetStaticKey [9]byte
+	wantAssetStaticKey[0] = assetV2Tag
+	binary.BigEndian.PutUint64(wantAssetStaticKey[1:], 1000001)
+	var wantAssetHotKey [9]byte
+	wantAssetHotKey[0] = assetV2BandwidthTag
+	binary.BigEndian.PutUint64(wantAssetHotKey[1:], 1000001)
+	wantAssetCountKeys := []string{
+		fmt.Sprintf("%x:%d:%x", tcommon.SystemAccountAddress[:], kvdomains.SystemAsset, wantAssetStaticKey[:]),
+		fmt.Sprintf("%x:%d:%x", tcommon.SystemAccountAddress[:], kvdomains.SystemAsset, wantAssetHotKey[:]),
+	}
+	wantAssetAccessKeys := []TransactionAccessKey{
+		{
+			Kind:       TransactionAccessAccountKV,
+			Address:    tcommon.SystemAccountAddress,
+			KVDomain:   kvdomains.SystemAsset,
+			LogicalKey: string(wantAssetStaticKey[:]),
+		},
+		{
+			Kind:       TransactionAccessAccountKV,
+			Address:    tcommon.SystemAccountAddress,
+			KVDomain:   kvdomains.SystemAsset,
+			LogicalKey: string(wantAssetHotKey[:]),
+		},
+	}
 	assetCold, assetColdCounts := collect(func(s *StateDB) {
 		if _, ok, err := s.ReadAssetBandwidthView(1000001); err != nil || !ok {
 			t.Fatalf("cold ReadAssetBandwidthView ok=%v err=%v", ok, err)
 		}
 	})
-	for k, n := range assetColdCounts {
-		if n != 1 {
-			t.Fatalf("cold ReadAssetBandwidthView called recordAccountKVRead %d times for %s, want 1", n, k)
+	if len(assetColdCounts) != len(wantAssetCountKeys) {
+		t.Fatalf("cold ReadAssetBandwidthView counts = %v, want %v", assetColdCounts, wantAssetCountKeys)
+	}
+	for _, k := range wantAssetCountKeys {
+		if assetColdCounts[k] != 1 {
+			t.Fatalf("cold ReadAssetBandwidthView called recordAccountKVRead %d times for %s, want 1", assetColdCounts[k], k)
+		}
+	}
+	for _, k := range wantAssetAccessKeys {
+		if assetCold[k] != TransactionAccessRead {
+			t.Fatalf("cold ReadAssetBandwidthView missing expected access key %+v: got %v", k, assetCold)
 		}
 	}
 	sdbAsset, err := New(root, db)
@@ -656,9 +698,12 @@ func TestAccessSetSymmetryNoTripleRecordPermissionsAndAssets(t *testing.T) {
 	}
 	sdbAsset.SetTransactionAccessRecorder(nil)
 	recordAccountKVReadHook = nil
-	for k, n := range assetWarmCounts {
-		if n != 1 {
-			t.Fatalf("warm ReadAssetBandwidthView called recordAccountKVRead %d times for %s, want 1", n, k)
+	if len(assetWarmCounts) != len(wantAssetCountKeys) {
+		t.Fatalf("warm ReadAssetBandwidthView counts = %v, want %v", assetWarmCounts, wantAssetCountKeys)
+	}
+	for _, k := range wantAssetCountKeys {
+		if assetWarmCounts[k] != 1 {
+			t.Fatalf("warm ReadAssetBandwidthView called recordAccountKVRead %d times for %s, want 1", assetWarmCounts[k], k)
 		}
 	}
 	assetWarm := make(map[TransactionAccessKey]TransactionAccessMode)
@@ -666,6 +711,11 @@ func TestAccessSetSymmetryNoTripleRecordPermissionsAndAssets(t *testing.T) {
 		assetWarm[k] = m
 		return true
 	})
+	for _, k := range wantAssetAccessKeys {
+		if assetWarm[k] != TransactionAccessRead {
+			t.Fatalf("warm ReadAssetBandwidthView missing expected access key %+v: got %v", k, assetWarm)
+		}
+	}
 	if len(assetCold) != len(assetWarm) {
 		t.Fatalf("asset access sets diverged: cold=%v warm=%v", assetCold, assetWarm)
 	}

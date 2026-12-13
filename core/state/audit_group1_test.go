@@ -769,10 +769,14 @@ type barrierKVLatestReader struct {
 }
 
 func (r *barrierKVLatestReader) GetLatest(owner tcommon.Address, domain kvdomains.KVDomain, key []byte) ([]byte, bool, error) {
+	// Read the pre-invalidation bytes BEFORE blocking so the resumed caller
+	// genuinely attempts to publish the stale 6000/10 snapshot after
+	// InvalidateCycle(5) has already advanced the cache generation.
+	val, ok, err := r.base.ReadKVLatest(owner, 0, domain, key)
 	if r.onRead != nil {
 		r.onRead(domain)
 	}
-	return r.base.ReadKVLatest(owner, 0, domain, key)
+	return val, ok, err
 }
 
 // STATE-18: recordKVLatestEncodedValue followed by recordKVLatestValue must not

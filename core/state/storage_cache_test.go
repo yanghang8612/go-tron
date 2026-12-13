@@ -12,15 +12,23 @@ import (
 )
 
 type countingStorageReader struct {
-	storageReads int
-	value        []byte
-	found        bool
-	err          error
+	storageReads          int
+	legacyStorageReads    int
+	optimizedStorageReads int
+	value                 []byte
+	found                 bool
+	err                   error
 }
 
-func (r *countingStorageReader) GetLatest(_ tcommon.Address, domain kvdomains.KVDomain, _ []byte) ([]byte, bool, error) {
+func (r *countingStorageReader) GetLatest(_ tcommon.Address, domain kvdomains.KVDomain, key []byte) ([]byte, bool, error) {
 	if domain == kvdomains.ContractStorage {
 		r.storageReads++
+		switch len(key) {
+		case tcommon.HashLength:
+			r.legacyStorageReads++
+		case OptimizedStorageRowKeyLength:
+			r.optimizedStorageReads++
+		}
 	}
 	return append([]byte(nil), r.value...), r.found, r.err
 }
@@ -99,8 +107,11 @@ func TestSetStateUsesCachedMissingOrigin(t *testing.T) {
 	if got, exists := sdb.GetStateWithExist(addr, slot); got != value || !exists {
 		t.Fatalf("written slot = (%x,%v), want (%x,true)", got, exists, value)
 	}
-	if reader.storageReads != 1 {
-		t.Fatalf("durable storage reads = %d, want 1", reader.storageReads)
+	if reader.legacyStorageReads != 1 {
+		t.Fatalf("durable legacy storage reads = %d, want 1", reader.legacyStorageReads)
+	}
+	if reader.optimizedStorageReads != 1 {
+		t.Fatalf("durable optimized 48B reconciliation reads = %d, want 1", reader.optimizedStorageReads)
 	}
 	origin := sdb.getStateObject(addr).dirtyStorage[slot]
 	if !origin.loaded || origin.exists || origin.value != (tcommon.Hash{}) {

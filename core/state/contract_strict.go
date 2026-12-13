@@ -50,26 +50,17 @@ func (s *StateDB) GetStateStrict(addr tcommon.Address, key tcommon.Hash) (tcommo
 					return bytes.Clone(slot.value[:]), true, nil
 				}
 			} else if _, current := lookupKVEntry(obj.kvDirty, domain, row); current {
-				raw, ok, err := s.getAccountKVForDecoding(addr, domain, row)
-				if err == nil && ok && len(row) == OptimizedStorageRowKeyLength {
-					s.noteOptimizedStorageObserved()
-				}
-				return raw, ok, err
+				return s.getAccountKVForDecoding(addr, domain, row)
 			} else if _, dirty := obj.dirtyStorage[key]; dirty {
-				// Direct logical SetState supersedes any pre-existing durable
-				// 48-byte row (which Commit/history deletes); fall through to
-				// the 32-byte legacy branch where obj.dirtyStorage[key] wins.
+				// Direct logical SetState already tombstoned any 48-byte row;
+				// fall through to the 32-byte legacy branch where dirtyStorage wins.
 				return nil, false, nil
 			}
 			if obj.overrideClearedStorage {
 				return nil, false, nil
 			}
 		}
-		raw, ok, err := s.getAccountKVForDecoding(addr, domain, row)
-		if err == nil && ok && domain == kvdomains.ContractStorage && len(row) == OptimizedStorageRowKeyLength {
-			s.noteOptimizedStorageObserved()
-		}
-		return raw, ok, err
+		return s.getAccountKVForDecoding(addr, domain, row)
 	}
 	if obj.contractMeta != nil || obj.contractMetaDirty {
 		return readStorageRowsWithMetadata(addr, key, context, obj.contractMeta, read)

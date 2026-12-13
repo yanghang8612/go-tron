@@ -26,6 +26,7 @@ const (
 	storagePreimageCacheEntryBytes = 32 // 4 * uint64, pointer-free
 	storagePreimageCacheWays       = 2
 	storagePreimageMaxRetainedCap  = 4096
+	storagePreimageMaxBypassedKeys = 65536
 )
 
 var (
@@ -61,10 +62,12 @@ type storagePreimageCacheEntry struct {
 // (slotA -> slotB -> slotA), updating the matching key slot in place prevents
 // stale fingerprints from falsely deduplicating a revert back to slotA.
 type storagePreimageCache struct {
-	mu      sync.Mutex
-	table   []storagePreimageCacheEntry
-	setMask uint64
-	closed  bool
+	mu           sync.Mutex
+	table        []storagePreimageCacheEntry
+	setMask      uint64
+	bypassedKeys map[[2]uint64]struct{}
+	bypassAll    bool
+	closed       bool
 }
 
 func newStoragePreimageCache(sizeBytes int) *storagePreimageCache {
@@ -94,6 +97,8 @@ func (c *storagePreimageCache) close() {
 	c.closed = true
 	c.table = nil
 	c.setMask = 0
+	c.bypassedKeys = nil
+	c.bypassAll = false
 	c.mu.Unlock()
 }
 
@@ -257,8 +262,14 @@ func (c *storagePreimageCache) prepareFlush(records []StoragePreimageRecord, che
 		// Filter against the cross-block cache under a single lock acquisition.
 		toWrite = candidates[:0]
 		c.mu.Lock()
-		if !c.closed && len(c.table) > 0 {
+		if !c.closed && len(c.table) > 0 && !c.bypassAll {
 			for _, item := range candidates {
+				if c.bypassedKeys != nil {
+					if _, bypassed := c.bypassedKeys[[2]uint64{item.entry.kLo, item.entry.kHi}]; bypassed {
+						toWrite = append(toWrite, item)
+						continue
+					}
+				}
 				if !c.containsLocked(item.entry) {
 					toWrite = append(toWrite, item)
 				}
@@ -305,16 +316,36 @@ func (c *storagePreimageCache) recordFlushed(toWrite []pendingStoragePreimageWri
 		c.mu.Lock()
 		if !c.closed && len(c.table) > 0 {
 			if admitCache {
-				for _, item := range toWrite {
-					c.insertLocked(item.entry)
+				if !c.bypassAll {
+					for _, item := range toWrite {
+						if c.bypassedKeys != nil {
+							if _, bypassed := c.bypassedKeys[[2]uint64{item.entry.kLo, item.entry.kHi}]; bypassed {
+								continue
+							}
+						}
+						c.insertLocked(item.entry)
+					}
 				}
 			} else {
-				// A buffered/deferred flush may later update canonical DiskDB()
-				// with a colliding V0 raw slot for the same physical key; evict
-				// any stale canonical entry so a subsequent sync commit cannot
-				// suppress rewriting the original slot.
+				// A buffered/deferred flush may publish a colliding V0 raw slot
+				// to canonical DiskDB() at a later time (even after an
+				// intervening standalone sync write). Evict any cached entry
+				// AND mark the key unadmittable until reset/close so delayed
+				// buffer publication can never be shadowed by cache re-admission.
 				for _, item := range toWrite {
 					c.evictKeyLocked(item.entry.kLo, item.entry.kHi)
+					if !c.bypassAll {
+						if c.bypassedKeys == nil {
+							c.bypassedKeys = make(map[[2]uint64]struct{}, len(toWrite))
+						}
+						if len(c.bypassedKeys) >= storagePreimageMaxBypassedKeys {
+							c.bypassAll = true
+							c.bypassedKeys = nil
+							clear(c.table)
+						} else {
+							c.bypassedKeys[[2]uint64{item.entry.kLo, item.entry.kHi}] = struct{}{}
+						}
+					}
 				}
 			}
 		}

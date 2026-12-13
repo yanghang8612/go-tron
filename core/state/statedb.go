@@ -114,10 +114,11 @@ type StateDB struct {
 	// Physical TVM legacy storage keys/values and V2 delegation/index keys are
 	// borrowed synchronously across interface calls; keeping them on StateDB
 	// prevents stack arrays from escaping to the heap.
-	storageRowKeyScratch [tcommon.HashLength]byte
-	storageRowValScratch [tcommon.HashLength]byte
-	kvDecodeScratch      [tcommon.HashLength]byte
-	delegKeyScratch      [64]byte
+	storageRowKeyScratch    [tcommon.HashLength]byte
+	storageOptRowKeyScratch [OptimizedStorageRowKeyLength]byte
+	storageRowValScratch    [tcommon.HashLength]byte
+	kvDecodeScratch         [tcommon.HashLength]byte
+	delegKeyScratch         [64]byte
 
 	// lastStateObject is a single-entry lookup cache for the account map. TVM
 	// execution commonly performs long runs of SLOAD/SSTORE and account queries
@@ -202,6 +203,7 @@ type StateDB struct {
 	txFinalizeDirty     map[tcommon.Address]struct{}
 	txZeroStorageSlots  []txZeroStorageSlot
 	storageOverlayEpoch uint64
+	storageTxEpoch      uint64
 
 	// dirtyObjects tracks the addresses of every stateObject marked dirty since
 	// the last commit. dirtyAccountCommitPlans iterates this set instead of
@@ -1205,6 +1207,7 @@ func (s *StateDB) clearLegacyStorageRowCache() {
 			obj.releaseLegacyStorageRows()
 			obj.codeReadOnly = nil
 			obj.codeReadOnlyHash = tcommon.Hash{}
+			clearTRC10PointCache(obj)
 		}
 	}
 	if len(s.contractRuntimeCache) > 0 {
@@ -2669,9 +2672,6 @@ func (s *StateDB) RevertToSnapshot(id int) {
 		return
 	}
 	journalLen := s.snapshots[id]
-	if journalLen < s.journal.length() {
-		s.storageOverlayEpoch++
-	}
 	if s.journal.revert(s.stateObjects, s.witnesses, journalLen, s.shieldedBest.valid) {
 		s.shieldedBest = shieldedBestCache{}
 	}
@@ -2697,6 +2697,8 @@ func (s *StateDB) RevertToSnapshot(id int) {
 // StateDB commits only once per block, so keep the zero value cached for the
 // eventual disk delete but make later SSTORE cost checks see the row as absent.
 func (s *StateDB) FinalizeTransaction() {
+	s.storageOverlayEpoch++
+	s.storageTxEpoch++
 	for _, item := range s.txZeroStorageSlots {
 		// Re-resolve the live object by address: a reverted create/recreate may
 		// have replaced or removed the object since it was recorded, so the
@@ -2708,7 +2710,6 @@ func (s *StateDB) FinalizeTransaction() {
 		if slot, ok := obj.storage[item.key]; ok && slot.value == (tcommon.Hash{}) && slot.exists {
 			slot.exists = false
 			obj.cacheStorageSlot(item.key, slot)
-			s.storageOverlayEpoch++
 		}
 	}
 	if len(s.txZeroStorageSlots) > 0 {
@@ -4114,6 +4115,7 @@ func (s *StateDB) ReplaceContractStorageForOverride(addr tcommon.Address, slots 
 	}
 	obj.overrideClearedStorage = true
 	s.storageOverlayEpoch++
+	s.storageTxEpoch++
 	for k, v := range slots {
 		s.SetStateForOverride(addr, k, v, optimizeStorage)
 	}
@@ -4124,15 +4126,44 @@ func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 	s.recordContractMetadataRead(addr)
 	obj := s.getOrCreateAccountForField(addr, TransactionAccountFieldExistence)
 	_, prevDirty := obj.dirtyStorage[key]
-	if !prevDirty && len(obj.kvDirty) > 0 {
-		// Reconcile any same-block dirty 48-byte Proposal 99/102 optimized row
-		// so it cannot shadow this direct logical write (0 durable reads).
+	if !prevDirty && !obj.overrideClearedStorage && (len(obj.kvDirty) > 0 || !hasFreshAccountKVGeneration(obj)) {
+		// Reconcile any same-block dirty, versioned, or durable 48-byte
+		// Proposal 99/102 optimized row in the authoritative mutation path so
+		// it can never shadow this direct logical write across GetStateStrict,
+		// history capture, Commit, or reopen (regardless of history mode or
+		// independent Database wrappers).
 		if addrHash, _, _, okLayout := s.resolveStorageLayoutForObject(obj); okLayout {
-			var optBuf [OptimizedStorageRowKeyLength]byte
-			optRow := appendOptimizedStorageRowKeyWithAddrHash(optBuf[:0], addrHash, key)
-			if optEntry, optDirty := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, optRow); optDirty && !optEntry.deleted {
-				if err := s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, optRow, nil, false, false); err != nil {
-					return
+			optRow := appendOptimizedStorageRowKeyWithAddrHash(s.storageOptRowKeyScratch[:0], addrHash, key)
+			optHandled := false
+			if len(obj.kvDirty) > 0 {
+				if optEntry, optDirty := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, optRow); optDirty {
+					optHandled = true
+					if !optEntry.deleted {
+						if err := s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, optRow, nil, false, false); err != nil {
+							return
+						}
+					}
+				}
+			}
+			if !optHandled && !hasFreshAccountKVGeneration(obj) {
+				if _, vExists, vOK := s.readTransactionVersionedAccountKV(addr, kvdomains.ContractStorage, optRow); vOK {
+					if vExists {
+						if err := s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, optRow, nil, false, false); err != nil {
+							return
+						}
+					}
+				} else {
+					optRaw, optExists, err := s.readAccountKVLatestBorrowed(addr, obj.accountKVGeneration, kvdomains.ContractStorage, optRow, false)
+					if err != nil {
+						s.recordStateError("reconcile optimized storage before SetState", err)
+						return
+					}
+					if optExists {
+						optPrev := bytes.Clone(optRaw)
+						if err := s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, optRow, optPrev, true, true); err != nil {
+							return
+						}
+					}
 				}
 			}
 		}
@@ -4159,27 +4190,6 @@ func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 		prev, prevExists = s.GetStateWithExist(addr, key)
 	}
 	if prevExists && prev == value {
-		// Even if the 32-byte legacy row already holds value, a Proposal 102
-		// durable 48-byte optimized row could still shadow it (e.g. preserveLegacy
-		// wrote 48B=A over legacy=B, and SetState(K, B) is now called). Reconcile
-		// that 48-byte row before returning early.
-		if !prevDirty && s.mayHaveDurableOptimizedStorage() && !hasFreshAccountKVGeneration(obj) && !obj.overrideClearedStorage {
-			if addrHash, _, _, okLayout := s.resolveStorageLayoutForObject(obj); okLayout {
-				var optBuf [OptimizedStorageRowKeyLength]byte
-				optRow := appendOptimizedStorageRowKeyWithAddrHash(optBuf[:0], addrHash, key)
-				if _, optDirty := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, optRow); !optDirty {
-					optRaw, optExists, err := s.readAccountKVLatestBorrowed(addr, obj.accountKVGeneration, kvdomains.ContractStorage, optRow, false)
-					if err != nil {
-						s.recordStateError("reconcile optimized storage before SetState", err)
-						return
-					}
-					if optExists {
-						optPrev := bytes.Clone(optRaw)
-						_ = s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, optRow, optPrev, true, true)
-					}
-				}
-			}
-		}
 		return
 	}
 	if !prevDirty {
@@ -4213,7 +4223,9 @@ func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 		}
 		obj.recordDirtyStorageOrigin(key, origin)
 	}
-	s.journal.append(s.journal.allocStorageChange(addr, key, prev, prevExists, prevDirty))
+	sc := s.journal.allocStorageChange(addr, key, prev, prevExists, prevDirty)
+	sc.prevFromKV = hasDirtyLegacyKV
+	s.journal.append(sc)
 	obj.setStorageValue(key, value, true)
 	s.storageOverlayEpoch++
 	if s.shouldCaptureStoragePreimages() {
@@ -4227,23 +4239,6 @@ func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 	if value == (tcommon.Hash{}) {
 		s.txZeroStorageSlots = append(s.txZeroStorageSlots, txZeroStorageSlot{addr: addr, key: key})
 		s.txFinalizeDirty[addr] = struct{}{}
-	}
-}
-
-func (s *StateDB) mayHaveDurableOptimizedStorage() bool {
-	if s == nil || s.db == nil {
-		return true
-	}
-	if s.db.hasOptimizedStorage.Load() {
-		return true
-	}
-	_, isHistorical := s.flatLatestReader.(historicalLatestView)
-	return isHistorical
-}
-
-func (s *StateDB) noteOptimizedStorageObserved() {
-	if s != nil && s.db != nil && !s.db.hasOptimizedStorage.Load() {
-		s.db.hasOptimizedStorage.Store(true)
 	}
 }
 
@@ -4523,7 +4518,7 @@ func (s *StateDB) SetContract(addr tcommon.Address, contract *contractpb.SmartCo
 			return
 		}
 	}
-	if err := s.stageContractMetadataJournal(obj, kvdomains.ContractMetadata, contractMetaKVKey, encoded, contract == nil, prevDirty); err != nil {
+	if err := s.stageContractMetadataJournal(obj, kvdomains.ContractMetadata, contractMetaKVKey, encoded, contract == nil, prevDirty, prevMeta); err != nil {
 		s.recordStateError("stage contract metadata", err)
 		return
 	}
@@ -4541,11 +4536,12 @@ func (s *StateDB) SetContract(addr tcommon.Address, contract *contractpb.SmartCo
 	obj.contractMetaDirty = true
 	s.markContractMetaDirty(addr)
 	obj.invalidateStorageKeyLayout()
+	s.storageOverlayEpoch++
 	delete(s.contractRuntimeCache, addr)
 	obj.markDirty()
 }
 
-func (s *StateDB) stageContractMetadataJournal(obj *stateObject, domain kvdomains.KVDomain, key, value []byte, deleted, prevMetaDirty bool) error {
+func (s *StateDB) stageContractMetadataJournal(obj *stateObject, domain kvdomains.KVDomain, key, value []byte, deleted, prevMetaDirty bool, prevMeta *contractpb.SmartContract) error {
 	mk := s.kvCompositeKeyString(domain, key)
 	previous, dirty := obj.kvDirty[mk]
 	// Capture rooted bytes before the transaction flush. GetContract's mutable
@@ -4556,7 +4552,15 @@ func (s *StateDB) stageContractMetadataJournal(obj *stateObject, domain kvdomain
 	}
 	change := kvChange{address: obj.address, mapKey: mk, hadEntry: dirty, prevEntry: previous}
 	if domain == kvdomains.ContractMetadata {
-		s.journal.append(contractMetadataKVChange{kvChange: change, prevMetaDirty: prevMetaDirty})
+		metaChange := contractMetadataKVChange{kvChange: change, prevMetaDirty: prevMetaDirty}
+		if prevMetaDirty && !dirty && prevMeta != nil {
+			if cur, ok := obj.kvDirty[mk]; ok && cur.prevLoaded && cur.prevExists && len(cur.prev) > 0 {
+				metaChange.prevMetaBytes = bytes.Clone(cur.prev)
+			} else {
+				metaChange.prevMetaFallback = prevMeta
+			}
+		}
+		s.journal.append(metaChange)
 	} else {
 		// ABI is an independent cell with its own speculative post-image.
 		s.journal.append(change)
@@ -4582,7 +4586,7 @@ func (s *StateDB) stageFinalContractABIHistory() error {
 				continue
 			}
 		}
-		if err := s.stageContractMetadataJournal(obj, kvdomains.ContractABI, contractABIKVKey, nil, true, obj.contractMetaDirty); err != nil {
+		if err := s.stageContractMetadataJournal(obj, kvdomains.ContractABI, contractABIKVKey, nil, true, obj.contractMetaDirty, nil); err != nil {
 			return err
 		}
 	}
@@ -5370,8 +5374,7 @@ func (s *StateDB) prepareAccountCommitPlanWithArena(addr tcommon.Address, obj *s
 		slices.SortFunc(storageKeys, func(a, b tcommon.Hash) int {
 			return bytes.Compare(a[:], b[:])
 		})
-		addrHash, prefix, hashSlot, okLayout := s.resolveStorageLayoutForObject(obj)
-		var optBuf [OptimizedStorageRowKeyLength]byte
+		_, prefix, hashSlot, okLayout := s.resolveStorageLayoutForObject(obj)
 		for _, key := range storageKeys {
 			value := obj.storage[key].value
 			origin := obj.dirtyStorage[key]
@@ -5380,16 +5383,6 @@ func (s *StateDB) prepareAccountCommitPlanWithArena(addr tcommon.Address, obj *s
 				rowKey = storageRowKeyWithLayout(key, prefix, hashSlot)
 			} else {
 				rowKey = s.storageRowKey(addr, key)
-			}
-			// Reconcile any durable 48-byte Proposal 99/102 row so it cannot
-			// shadow the newly committed 32-byte legacy row after reopen.
-			if okLayout && s.mayHaveDurableOptimizedStorage() && !hasFreshAccountKVGeneration(obj) {
-				optRow := appendOptimizedStorageRowKeyWithAddrHash(optBuf[:0], addrHash, key)
-				if _, optDirty := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, optRow); !optDirty {
-					if _, err := s.stageAccountKVCommit(obj, kvdomains.ContractStorage, optRow, nil, true); err != nil {
-						return err
-					}
-				}
 			}
 			if s.shouldCaptureStoragePreimages() {
 				s.recordStoragePreimageForCommit(addr, obj.accountKVGeneration, rowKey[:], key)
@@ -6311,11 +6304,8 @@ func sameLatestStore(a, b any) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
-	if ta != tb || !ta.Comparable() {
-		return false
-	}
-	return a == b
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	return va.Kind() == reflect.Ptr && vb.Kind() == reflect.Ptr && va.Type() == vb.Type() && va.Pointer() == vb.Pointer()
 }
 
 // Release drops a captured fold without running it. It is idempotent so the

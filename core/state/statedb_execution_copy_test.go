@@ -85,7 +85,7 @@ func TestStateDBCopyTopLevelFieldPolicy(t *testing.T) {
 		"assetBytesKeyScratch": "reset-scratch", "assetBandwidthKeyScratch": "reset-scratch",
 		"accountUint32KeyScratch": "reset-scratch", "witnessCapsuleKeys": "reset-cache",
 		"accountRowMarshalScratch": "reset-scratch", "delegRewardKeyScratch": "reset-scratch",
-		"storageRowKeyScratch": "reset-scratch", "storageRowValScratch": "reset-scratch",
+		"storageRowKeyScratch": "reset-scratch", "storageOptRowKeyScratch": "reset-scratch", "storageRowValScratch": "reset-scratch",
 		"kvDecodeScratch": "reset-scratch",
 		"delegKeyScratch": "reset-scratch",
 		"lastStateObject": "reset-cache", "touchedStateObjects": "reset-working-set",
@@ -95,7 +95,7 @@ func TestStateDBCopyTopLevelFieldPolicy(t *testing.T) {
 		"storageObservability":         "reset-metrics", "oversizedStorageSamples": "reset-metrics",
 		"loadedAccountProtoObjects": "reset-owned-copy-protos",
 		"dirtyWitnesses":            "deep-copy", "standbyWitnessVersion": "copy",
-		"txFinalizeDirty": "deep-copy", "txZeroStorageSlots": "deep-copy", "storageOverlayEpoch": "reset-cache", "dirtyObjects": "rebuild",
+		"txFinalizeDirty": "deep-copy", "txZeroStorageSlots": "deep-copy", "storageOverlayEpoch": "reset-cache", "storageTxEpoch": "reset-cache", "dirtyObjects": "rebuild",
 		"dirtyContractMeta": "rebuild", "systemRewardCycleDataDirty": "copy",
 		"accountCommitPlans": "reset-workspace", "kvEntryArena": "reset-owned-copy-values",
 		"journalLatestArena": "reset-owned-copy-values",
@@ -206,11 +206,6 @@ func TestStateDBCopiesPreserveMaterializedSnapshotCaches(t *testing.T) {
 	obj.accountResourceLoaded = true
 	obj.accountFrozenBandwidthLoaded = true
 	obj.accountTronPowerLoaded = true
-	obj.trc10PointDomain = kvdomains.AccountAssetV2
-	obj.trc10PointKey = "1000001"
-	obj.trc10PointValue = 123
-	obj.trc10PointExists = true
-	obj.trc10PointLoaded = true
 	obj.accountFrozenV2PointLoaded = 0b111
 	obj.accountFrozenV2PointExists = 0b101
 	obj.accountFrozenV2PointAmounts = [3]int64{11, 22, 33}
@@ -231,7 +226,14 @@ func TestStateDBCopiesPreserveMaterializedSnapshotCaches(t *testing.T) {
 
 	// If a copy loses a loaded marker, these deliberately empty shared rows
 	// replace the source's exact in-memory snapshot on the first accessor call.
+	// Install the reader before populating trc10Point since changing the backing
+	// latest view intentionally invalidates stale durable TRC10 point caches.
 	sdb.setAccountKVLatestView(&countingAccountKVLatestReader{}, nil)
+	obj.trc10PointDomain = kvdomains.AccountAssetV2
+	obj.trc10PointKey = "1000001"
+	obj.trc10PointValue = 123
+	obj.trc10PointExists = true
+	obj.trc10PointLoaded = true
 
 	for name, copyFn := range map[string]func() (*StateDB, error){
 		"full":            sdb.Copy,

@@ -29,9 +29,34 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 	s.clearLegacyDelegationCache()
 	s.clearLegacyStorageRowCache()
 	if reader != nil || s.transactionVersionedReader != nil {
-		for _, obj := range s.stateObjects {
+		for addr, obj := range s.stateObjects {
+			if obj == nil {
+				continue
+			}
+			// Evict clean, unmutated objects that were hydrated from a
+			// speculative versioned reader so speculative account fields /
+			// KV generation cannot survive unbinding or rebinding.
+			if s.transactionVersionedHydrated != nil {
+				if _, hydrated := s.transactionVersionedHydrated[addr]; hydrated && !obj.dirty && len(obj.kvDirty) == 0 && len(obj.dirtyStorage) == 0 && !obj.contractMetaDirty {
+					delete(s.stateObjects, addr)
+					continue
+				}
+			}
+			// Drop clean (non-dirty) storage cache entries that may hold
+			// speculative versioned values or stale pre-binding values.
+			if len(obj.storage) > 0 {
+				if len(obj.dirtyStorage) == 0 {
+					clear(obj.storage)
+				} else {
+					for slot := range obj.storage {
+						if _, dirty := obj.dirtyStorage[slot]; !dirty {
+							delete(obj.storage, slot)
+						}
+					}
+				}
+			}
 			clearCleanSplitDomainCaches(obj)
-			if obj != nil && !obj.contractMetaDirty {
+			if !obj.contractMetaDirty {
 				if _, dirty := obj.kvDirty[contractMetaCompositeKey]; !dirty {
 					invalidateAccountKVMaterialization(obj, kvdomains.ContractMetadata)
 				}
@@ -260,10 +285,29 @@ func (s *StateDB) overlayTransactionVersionedAccountKVEntries(owner tcommon.Addr
 	if s == nil || s.transactionVersionedReader == nil {
 		return
 	}
+	var (
+		maxExisting32 uint32
+		hasExisting32 bool
+		maxExisting64 uint64
+		hasExisting64 bool
+	)
 	if len(entries) > 0 {
 		existing := make([]string, 0, len(entries))
 		for k := range entries {
 			existing = append(existing, k)
+			if len(k) == 4 {
+				idx := binary.BigEndian.Uint32([]byte(k))
+				if !hasExisting32 || idx > maxExisting32 {
+					maxExisting32 = idx
+					hasExisting32 = true
+				}
+			} else if len(k) == 8 {
+				seq := binary.BigEndian.Uint64([]byte(k))
+				if !hasExisting64 || seq > maxExisting64 {
+					maxExisting64 = seq
+					hasExisting64 = true
+				}
+			}
 		}
 		for _, k := range existing {
 			val, exists, ok := s.readTransactionVersionedAccountKV(owner, domain, []byte(k))
@@ -277,24 +321,12 @@ func (s *StateDB) overlayTransactionVersionedAccountKVEntries(owner tcommon.Addr
 			entries[k] = kvIterEntry{value: val, owned: false}
 		}
 	}
-	if len(prefix) != 0 {
-		return
-	}
 	switch domain {
 	case kvdomains.AccountFrozenSupplyAux,
 		kvdomains.AccountVotesAux,
-		kvdomains.AccountFrozenBandwidthAux,
-		kvdomains.AccountUnfrozenV2Aux:
-		maxExisting := uint32(0)
-		hasExisting := false
-		for k := range entries {
-			if len(k) == 4 {
-				idx := binary.BigEndian.Uint32([]byte(k))
-				if !hasExisting || idx > maxExisting {
-					maxExisting = idx
-					hasExisting = true
-				}
-			}
+		kvdomains.AccountFrozenBandwidthAux:
+		if len(prefix) != 0 {
+			return
 		}
 		var keyBuf [4]byte
 		for idx := uint32(0); idx < 256; idx++ {
@@ -310,11 +342,45 @@ func (s *StateDB) overlayTransactionVersionedAccountKVEntries(owner tcommon.Addr
 				}
 				continue
 			}
-			if !hasExisting || idx > maxExisting {
+			if !hasExisting32 || idx > maxExisting32 {
 				break
 			}
 		}
+	case kvdomains.AccountUnfrozenV2Aux:
+		if len(prefix) != 0 {
+			return
+		}
+		// UnfrozenV2 entries use 8-byte big-endian uint64 sequences starting at 0
+		// (or maxExisting64+1 when appending after existing/withdrawn sequences).
+		probeRange := func(start uint64) {
+			for step := uint64(0); step < 64; step++ {
+				seq := start + step
+				if seq < start {
+					break
+				}
+				key := accountUnfrozenV2Key(seq)
+				kStr := string(key)
+				if _, already := entries[kStr]; already {
+					continue
+				}
+				val, exists, ok := s.readTransactionVersionedAccountKV(owner, domain, key)
+				if ok {
+					if exists {
+						entries[kStr] = kvIterEntry{value: val, owned: false}
+					}
+					continue
+				}
+				break
+			}
+		}
+		probeRange(0)
+		if hasExisting64 {
+			probeRange(maxExisting64 + 1)
+		}
 	case kvdomains.AccountFrozenV2Aux:
+		if len(prefix) != 0 {
+			return
+		}
 		for _, code := range []corepb.ResourceCode{
 			corepb.ResourceCode_BANDWIDTH,
 			corepb.ResourceCode_ENERGY,
@@ -330,12 +396,26 @@ func (s *StateDB) overlayTransactionVersionedAccountKVEntries(owner tcommon.Addr
 			}
 		}
 	case kvdomains.AccountPermissionAux:
-		for _, key := range [][]byte{accountOwnerPermissionKey, accountWitnessPermissionKey} {
-			if val, exists, ok := s.readTransactionVersionedAccountKV(owner, domain, key); ok {
-				if exists {
-					entries[string(key)] = kvIterEntry{value: val, owned: false}
-				} else {
-					delete(entries, string(key))
+		if len(prefix) == 0 {
+			for _, key := range [][]byte{accountOwnerPermissionKey, accountWitnessPermissionKey} {
+				if val, exists, ok := s.readTransactionVersionedAccountKV(owner, domain, key); ok {
+					if exists {
+						entries[string(key)] = kvIterEntry{value: val, owned: false}
+					} else {
+						delete(entries, string(key))
+					}
+				}
+			}
+		}
+		if len(prefix) == 0 || bytes.Equal(prefix, accountActivePermissionRoot) {
+			for id := int32(2); id <= 9; id++ {
+				key := accountActivePermissionKey(id)
+				if val, exists, ok := s.readTransactionVersionedAccountKV(owner, domain, key); ok {
+					if exists {
+						entries[string(key)] = kvIterEntry{value: val, owned: false}
+					} else {
+						delete(entries, string(key))
+					}
 				}
 			}
 		}

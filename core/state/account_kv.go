@@ -2574,9 +2574,9 @@ func (s *StateDB) IterateAccountKV(owner tcommon.Address, domain kvdomains.KVDom
 		if err := s.collectAccountKVLatestInto(owner, obj.accountKVGeneration, domain, prefix, entries); err != nil {
 			return err
 		}
-	}
-	if s.transactionVersionedReader != nil {
-		s.overlayTransactionVersionedAccountKVEntries(owner, domain, prefix, entries)
+		if s.transactionVersionedReader != nil {
+			s.overlayTransactionVersionedAccountKVEntries(owner, domain, prefix, entries)
+		}
 	}
 	if len(obj.kvDirty) > 0 {
 		prefixStr := borrowedBytesString(prefix)
@@ -2788,9 +2788,6 @@ func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDoma
 	}
 	if domain == kvdomains.ContractStorage {
 		s.storageOverlayEpoch++
-		if len(key) == OptimizedStorageRowKeyLength {
-			s.noteOptimizedStorageObserved()
-		}
 	}
 	s.invalidateDerivedKVKeyCache(obj.address, domain, key)
 	obj.setKVDirty(mk, entry)
@@ -2898,9 +2895,6 @@ func (s *StateDB) stageAccountKVCommitWithPrev(obj *stateObject, domain kvdomain
 	}
 	if domain == kvdomains.ContractStorage {
 		s.storageOverlayEpoch++
-		if len(key) == OptimizedStorageRowKeyLength && !deleted {
-			s.noteOptimizedStorageObserved()
-		}
 	}
 	s.invalidateDerivedKVKeyCache(obj.address, domain, key)
 	obj.setKVDirty(mk, entry)
@@ -2990,9 +2984,6 @@ func (s *StateDB) deleteAccountKVForObjectWithPrev(obj *stateObject, domain kvdo
 	}
 	if domain == kvdomains.ContractStorage {
 		s.storageOverlayEpoch++
-		if len(key) == OptimizedStorageRowKeyLength {
-			s.noteOptimizedStorageObserved()
-		}
 	}
 	s.invalidateDerivedKVKeyCache(owner, domain, key)
 	if owner == tcommon.SystemAccountAddress && domain == kvdomains.SystemReward && s.oldRewardVICache != nil &&
@@ -3114,6 +3105,8 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 	clearAccountFrozenV2PointCache(obj)
 	obj.accountKVRoot = EmptyKVRoot
 	obj.accountKVGeneration++
+	s.storageOverlayEpoch++
+	s.storageTxEpoch++
 	clearAccountResourceRawCache(obj)
 	clearAccountFrozenBandwidthCache(obj)
 	if obj.account != nil {

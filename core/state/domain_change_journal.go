@@ -274,13 +274,17 @@ type kvDomainJournalTouch struct {
 	prevExist         bool
 	prevLoaded        bool
 	allowMissingDirty bool
+	fromOverlayClear  bool
 }
 
 type storageDomainJournalTouch struct {
-	addr      tcommon.Address
-	slot      tcommon.Hash
-	prev      tcommon.Hash
-	prevExist bool
+	addr               tcommon.Address
+	slot               tcommon.Hash
+	prev               tcommon.Hash
+	prevRaw            []byte
+	prevExist          bool
+	usePrevRaw         bool
+	needDurablePrevRaw bool
 }
 
 type generationDomainJournalTouch struct {
@@ -657,10 +661,13 @@ func (s *StateDB) appendJournalDomainChanges(dst []*rawdb.StateDomainChange, ent
 	return s.emitDomainChangeScratch(dst, scratch)
 }
 
-func (s *StateDB) addKVDomainTouch(scratch *domainChangeCollectScratch, touch kvDomainJournalTouch) {
+func (s *StateDB) addKVDomainTouch(scratch *domainChangeCollectScratch, touch kvDomainJournalTouch, overwriteOverlayClear bool) {
 	if len(scratch.kvs) == 0 {
 		for i := range scratch.kvList {
 			if scratch.kvList[i].addr == touch.addr && scratch.kvList[i].mapKey == touch.mapKey {
+				if overwriteOverlayClear && scratch.kvList[i].fromOverlayClear {
+					scratch.kvList[i] = touch
+				}
 				return
 			}
 		}
@@ -681,7 +688,10 @@ func (s *StateDB) addKVDomainTouch(scratch *domainChangeCollectScratch, touch kv
 		scratch.kvList = scratch.kvList[:0]
 	}
 	id := kvDomainTouchKey{addr: touch.addr, mapKey: touch.mapKey}
-	if _, ok := scratch.kvs[id]; ok {
+	if existing, ok := scratch.kvs[id]; ok {
+		if overwriteOverlayClear && existing.fromOverlayClear {
+			scratch.kvs[id] = touch
+		}
 		return
 	}
 	scratch.kvs[id] = touch
@@ -707,18 +717,31 @@ func (s *StateDB) collectStorageOverlayClearTouch(scratch *domainChangeCollectSc
 		return
 	}
 	mk := kvCompositeHashKeyString(kvdomains.ContractStorage, e.rowKey)
-	if _, exists := findKVDomainTouch(scratch, e.address, mk); exists {
-		return
-	}
 	var (
-		prevExist bool
-		prev      []byte
+		prevExist  bool
+		prev       []byte
+		prevLoaded = true
 	)
-	if st, sameTx := scratch.storages[storageDomainTouchKey{addr: e.address, slot: e.key}]; sameTx {
-		prevExist = st.prevExist
-		if prevExist {
-			prevCopy := st.prev
-			prev = prevCopy[:]
+	st, sameTx := scratch.storages[storageDomainTouchKey{addr: e.address, slot: e.key}]
+	if existing, exists := findKVDomainTouch(scratch, e.address, mk); exists {
+		if !existing.fromOverlayClear || sameTx {
+			return
+		}
+	}
+	if sameTx {
+		if st.usePrevRaw {
+			if st.needDurablePrevRaw {
+				prevLoaded = false
+			} else {
+				prevExist = st.prevExist
+				prev = st.prevRaw
+			}
+		} else {
+			prevExist = st.prevExist
+			if prevExist {
+				prevCopy := st.prev
+				prev = prevCopy[:]
+			}
 		}
 	} else {
 		prevExist = e.hadLogical
@@ -735,9 +758,10 @@ func (s *StateDB) collectStorageOverlayClearTouch(scratch *domainChangeCollectSc
 		keyStr:            mk[2:],
 		prev:              prev,
 		prevExist:         prevExist,
-		prevLoaded:        true,
+		prevLoaded:        prevLoaded,
 		allowMissingDirty: true,
-	})
+		fromOverlayClear:  true,
+	}, !sameTx)
 }
 
 func (s *StateDB) collectJournalEntryTouch(scratch *domainChangeCollectScratch, entry journalChange) {
@@ -768,27 +792,37 @@ func (s *StateDB) collectJournalEntryTouch(scratch *domainChangeCollectScratch, 
 		}
 		prevExist := e.prevExists && e.prev != (tcommon.Hash{})
 		prevHash := e.prev
+		var (
+			prevRaw            []byte
+			usePrevRaw         bool
+			needDurablePrevRaw bool
+		)
 		// If an earlier physical ContractStorage write or storageOverlayClearChange
 		// in this same transaction touched the same 32-byte legacy row, inherit
-		// that transaction-start before-image so history never records an
-		// intra-transaction intermediate state as Prev.
+		// that exact raw transaction-start before-image (preserving non-32B and
+		// present encoded-zero rows without lossy Hash coercion).
 		if obj := s.stateObjects[e.address]; obj != nil {
 			if rowKey, okKey := s.resolveStorageRowKeyForObject(obj, e.key); okKey {
 				mk := kvCompositeHashKeyString(kvdomains.ContractStorage, rowKey)
-				if kvTouch, hadKV := findKVDomainTouch(scratch, e.address, mk); hadKV && kvTouch.prevLoaded {
-					prevExist = kvTouch.prevExist && len(kvTouch.prev) > 0
-					prevHash = tcommon.BytesToHash(kvTouch.prev)
-					if prevHash == (tcommon.Hash{}) {
-						prevExist = false
+				if kvTouch, hadKV := findKVDomainTouch(scratch, e.address, mk); hadKV {
+					usePrevRaw = true
+					if kvTouch.prevLoaded {
+						prevExist = kvTouch.prevExist
+						prevRaw = kvTouch.prev
+					} else {
+						needDurablePrevRaw = true
 					}
 				}
 			}
 		}
 		scratch.storages[id] = storageDomainJournalTouch{
-			addr:      e.address,
-			slot:      e.key,
-			prev:      prevHash,
-			prevExist: prevExist,
+			addr:               e.address,
+			slot:               e.key,
+			prev:               prevHash,
+			prevRaw:            prevRaw,
+			prevExist:          prevExist,
+			usePrevRaw:         usePrevRaw,
+			needDurablePrevRaw: needDurablePrevRaw,
 		}
 		scratch.storageKeys = append(scratch.storageKeys, id)
 	case kvResetChange:
@@ -908,40 +942,7 @@ func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratc
 		})
 	}
 	for _, id := range scratch.storageKeys {
-		touch := scratch.storages[id]
-		if obj := s.stateObjects[touch.addr]; obj != nil && !obj.deleted && !obj.selfDestructed {
-			if _, dirty := obj.dirtyStorage[touch.slot]; dirty && s.mayHaveDurableOptimizedStorage() && !hasFreshAccountKVGeneration(obj) {
-				if addrHash, _, _, okLayout := s.resolveStorageLayoutForObject(obj); okLayout {
-					var optBuf [OptimizedStorageRowKeyLength]byte
-					optRow := appendOptimizedStorageRowKeyWithAddrHash(optBuf[:0], addrHash, touch.slot)
-					if _, optDirty := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, optRow); !optDirty {
-						optRaw, optExists, err := s.readAccountKVLatest(touch.addr, obj.accountKVGeneration, kvdomains.ContractStorage, optRow)
-						if err != nil {
-							return nil, err
-						}
-						if optExists {
-							if _, err := s.stageAccountKVCommitWithPrev(obj, kvdomains.ContractStorage, optRow, nil, true, optRaw, true, true); err != nil {
-								return nil, err
-							}
-							arena := s.changeSet.ensureArena()
-							optChange := arena.allocChange()
-							*optChange = rawdb.StateDomainChange{
-								FlatDomain: rawdb.StateFlatDomainKVLatest,
-								Owner:      touch.addr,
-								Generation: obj.accountKVGeneration,
-								Domain:     kvdomains.ContractStorage,
-								Key:        arena.copyBytes(optRow),
-								PrevExists: true,
-								Prev:       arena.copyBytes(optRaw),
-								NextExists: false,
-							}
-							dst = append(dst, s.prepareJournalDomainChange(optChange))
-						}
-					}
-				}
-			}
-		}
-		change, err := s.storageJournalDomainChange(touch)
+		change, err := s.storageJournalDomainChange(scratch.storages[id])
 		if err != nil {
 			return nil, err
 		}
@@ -1106,13 +1107,42 @@ func (s *StateDB) storageJournalDomainChange(touch storageDomainJournalTouch) (*
 	}
 	value := obj.storage[touch.slot].value
 	nextExist := value != (tcommon.Hash{})
-	if touch.prevExist == nextExist && (!nextExist || touch.prev == value) {
+	var (
+		prevExist = touch.prevExist
+		prevBytes []byte
+		prevOwned bool
+	)
+	if touch.usePrevRaw {
+		if touch.needDurablePrevRaw {
+			if hasFreshAccountKVGeneration(obj) {
+				recordFreshAccountKVPreimageReadAvoided()
+				prevExist = false
+			} else {
+				rowHash := s.storageRowKey(touch.addr, touch.slot)
+				var err error
+				prevBytes, prevExist, err = s.readAccountKVLatest(touch.addr, obj.accountKVGeneration, kvdomains.ContractStorage, rowHash[:])
+				if err != nil {
+					return nil, err
+				}
+				prevOwned = true
+			}
+		} else if prevExist {
+			prevBytes = touch.prevRaw
+		}
+	} else if prevExist {
+		prevBytes = touch.prev[:]
+	}
+	if prevExist == nextExist && (!nextExist || bytes.Equal(prevBytes, value[:])) {
 		return nil, nil
 	}
 	arena := s.changeSet.ensureArena()
 	var prev []byte
-	if touch.prevExist {
-		prev = arena.copyBytes(touch.prev[:])
+	if prevExist {
+		if prevOwned {
+			prev = prevBytes
+		} else if len(prevBytes) > 0 {
+			prev = arena.copyBytes(prevBytes)
+		}
 	}
 	var next []byte
 	if nextExist {
@@ -1127,7 +1157,7 @@ func (s *StateDB) storageJournalDomainChange(touch storageDomainJournalTouch) (*
 		Generation: obj.accountKVGeneration,
 		Domain:     kvdomains.ContractStorage,
 		Key:        rowKey,
-		PrevExists: touch.prevExist,
+		PrevExists: prevExist,
 		Prev:       prev,
 		NextExists: nextExist,
 		Next:       next,

@@ -7,6 +7,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -229,6 +230,7 @@ type storageChange struct {
 	prev       tcommon.Hash
 	prevExists bool
 	prevDirty  bool
+	prevFromKV bool
 }
 
 func (e *storageChange) release() {
@@ -242,8 +244,11 @@ func (e *storageChange) revert(stateObjects map[tcommon.Address]*stateObject, _ 
 		// the same block is a pending delete that must continue to shadow the
 		// durable pre-block row. Dropping it from the cache here would make the
 		// next SLOAD fall through to disk and resurrect the old non-zero value.
-		// Only a clean absent pre-image can safely be uncached.
-		if e.prev == (tcommon.Hash{}) && !e.prevExists && !e.prevDirty {
+		// Conversely, a clean absent pre-image OR a value sourced from a dirty
+		// physical kvDirty row (which may itself be undone next in this revert)
+		// must be evicted from clean obj.storage so stale physical overlay bytes
+		// never poison future reads or MuHash before-images.
+		if !e.prevDirty && (e.prevFromKV || (e.prev == (tcommon.Hash{}) && !e.prevExists)) {
 			delete(obj.storage, e.key)
 		} else {
 			obj.cacheStorageSlot(e.key, storageSlot{value: e.prev, exists: e.prevExists})
@@ -366,7 +371,9 @@ type kvChange struct {
 // SetContract never clobbers or synthesizes deferred ABI deletion semantics.
 type contractMetadataKVChange struct {
 	kvChange
-	prevMetaDirty bool
+	prevMetaDirty    bool
+	prevMetaBytes    []byte
+	prevMetaFallback *contractpb.SmartContract
 }
 
 func (e contractMetadataKVChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
@@ -384,16 +391,26 @@ func (e contractMetadataKVChange) revert(stateObjects map[tcommon.Address]*state
 	// SetContract). Drop the cached protobuf so the next reader reloads from
 	// the restored kvDirty/durable state, while preserving the exact prior
 	// typed contractMetaDirty flag independently of generic KV tombstones.
-	// When reverting back to a live dirty SetContract (prevMetaDirty && non-deleted
-	// kvDirty row), rehydrate obj.contractMeta from the immutable restored bytes so
-	// loadContract does not misinterpret (contractMeta==nil && contractMetaDirty) as
-	// an explicit SetContract(nil) deletion.
+	// When reverting back to a live dirty SetContract — either with a dirty
+	// kvDirty row (prevEntry) or after an identical-bytes no-op SetContract(M)
+	// that left kvDirty absent (prevMetaBytes / prevMetaFallback) — rehydrate
+	// obj.contractMeta so loadContract/Commit do not misinterpret
+	// (contractMeta==nil && contractMetaDirty) as an explicit SetContract(nil).
 	invalidateAccountKVMaterialization(obj, kvdomains.ContractMetadata)
 	obj.contractMetaDirty = e.prevMetaDirty
-	if e.prevMetaDirty && e.hadEntry && !e.prevEntry.deleted && len(e.prevEntry.val) > 0 {
-		var sc contractpb.SmartContract
-		if err := statecodec.Unmarshal(e.prevEntry.val, &sc); err == nil {
-			obj.contractMeta = &sc
+	if e.prevMetaDirty {
+		if e.hadEntry && !e.prevEntry.deleted && len(e.prevEntry.val) > 0 {
+			var sc contractpb.SmartContract
+			if err := statecodec.Unmarshal(e.prevEntry.val, &sc); err == nil {
+				obj.contractMeta = &sc
+			}
+		} else if !e.hadEntry && len(e.prevMetaBytes) > 0 {
+			var sc contractpb.SmartContract
+			if err := statecodec.Unmarshal(e.prevMetaBytes, &sc); err == nil {
+				obj.contractMeta = &sc
+			}
+		} else if !e.hadEntry && e.prevMetaFallback != nil {
+			obj.contractMeta = proto.Clone(e.prevMetaFallback).(*contractpb.SmartContract)
 		}
 	}
 }
