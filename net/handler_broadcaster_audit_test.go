@@ -4015,7 +4015,16 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 					}()
 				}
 				close(startCh)
-				wg.Wait()
+				roundDone := make(chan struct{})
+				go func() {
+					wg.Wait()
+					close(roundDone)
+				}()
+				select {
+				case <-roundDone:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("P2-1/P3-8 round %d: timed out waiting for concurrent hedge/INV/discard goroutines", round)
+				}
 				h.testAfterHedgeSendBeforeSettle.Store(nil)
 				testPeerTrySendHook.Store(prevRaceSend)
 
