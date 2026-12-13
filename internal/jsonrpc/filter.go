@@ -47,6 +47,7 @@ type filter struct {
 // It subscribes to new blocks from the backend and fans out to registered filters.
 type FilterManager struct {
 	mu              sync.Mutex
+	lifecycleMu     sync.Mutex
 	filters         map[string]*filter
 	backend         Backend
 	subMgr          *SubscriptionManager // optional; notified after poll filters on each block
@@ -58,7 +59,7 @@ type FilterManager struct {
 	quit            chan struct{}
 	wg              sync.WaitGroup
 	started         bool
-	stopOnce        sync.Once
+	stopped         bool
 }
 
 // NewFilterManager creates a FilterManager backed by the given backend.
@@ -93,15 +94,13 @@ func (fm *FilterManager) SetLimits(maxFilters, maxPendingItems int) {
 }
 
 // Start subscribes to new blocks and begins the GC loop.
+// Calling Start after Stop is a no-op.
 func (fm *FilterManager) Start() {
-	fm.mu.Lock()
-	if fm.started {
-		fm.mu.Unlock()
+	fm.lifecycleMu.Lock()
+	defer fm.lifecycleMu.Unlock()
+	if fm.started || fm.stopped {
 		return
 	}
-	fm.started = true
-	fm.mu.Unlock()
-
 	if backend, ok := fm.backend.(FilterEventBackend); ok {
 		fm.eventCh = make(chan []FilterBlockEvent, 64)
 		backend.SubscribeFilterEvents(fm.eventCh, func() bool {
@@ -112,30 +111,32 @@ func (fm *FilterManager) Start() {
 		fm.backend.SubscribeBlocks(fm.blockCh)
 	}
 	fm.wg.Add(1)
+	fm.started = true
 	go fm.run()
 }
 
 // Stop unsubscribes and waits for the background goroutine to finish.
-// It is idempotent and safe to call even if Start was never invoked.
+// It is idempotent and safe to call concurrently or even if Start never ran.
 func (fm *FilterManager) Stop() {
 	if fm == nil {
 		return
 	}
-	fm.stopOnce.Do(func() {
-		fm.mu.Lock()
-		started := fm.started
-		fm.mu.Unlock()
-		if !started {
-			return
-		}
-		close(fm.quit)
-		fm.wg.Wait()
-		if backend, ok := fm.backend.(FilterEventBackend); ok {
-			backend.UnsubscribeFilterEvents(fm.eventCh)
-		} else {
-			fm.backend.UnsubscribeBlocks(fm.blockCh)
-		}
-	})
+	fm.lifecycleMu.Lock()
+	defer fm.lifecycleMu.Unlock()
+	if fm.stopped {
+		return
+	}
+	fm.stopped = true
+	if !fm.started {
+		return
+	}
+	close(fm.quit)
+	fm.wg.Wait()
+	if backend, ok := fm.backend.(FilterEventBackend); ok {
+		backend.UnsubscribeFilterEvents(fm.eventCh)
+	} else {
+		fm.backend.UnsubscribeBlocks(fm.blockCh)
+	}
 }
 
 func (fm *FilterManager) run() {
@@ -306,8 +307,9 @@ func (fm *FilterManager) NewLogFilter(lf LogFilter) (string, error) {
 	if fm.maxFilters > 0 && len(fm.filters) >= fm.maxFilters {
 		fm.evictExpiredLocked(now)
 		if len(fm.filters) >= fm.maxFilters {
+			maxF := fm.maxFilters
 			fm.mu.Unlock()
-			return "", &limitExceededRPCError{message: fmt.Sprintf("filter limit reached: max %d active filters", fm.maxFilters)}
+			return "", &limitExceededRPCError{message: fmt.Sprintf("filter limit reached: max %d active filters", maxF)}
 		}
 	}
 	fm.filters[id] = &filter{
@@ -331,8 +333,9 @@ func (fm *FilterManager) NewBlockFilter() (string, error) {
 	if fm.maxFilters > 0 && len(fm.filters) >= fm.maxFilters {
 		fm.evictExpiredLocked(now)
 		if len(fm.filters) >= fm.maxFilters {
+			maxF := fm.maxFilters
 			fm.mu.Unlock()
-			return "", &limitExceededRPCError{message: fmt.Sprintf("filter limit reached: max %d active filters", fm.maxFilters)}
+			return "", &limitExceededRPCError{message: fmt.Sprintf("filter limit reached: max %d active filters", maxF)}
 		}
 	}
 	fm.filters[id] = &filter{
@@ -539,6 +542,9 @@ func (cf *compiledLogFilter) matchesLog(log *RPCLog) bool {
 		}
 	}
 	for i := range cf.topics {
+		if i >= len(log.Topics) {
+			return false
+		}
 		var set map[string]struct{}
 		if cf.topicSets != nil {
 			set = cf.topicSets[i]
@@ -546,9 +552,6 @@ func (cf *compiledLogFilter) matchesLog(log *RPCLog) bool {
 		req := cf.topics[i]
 		if len(req) == 0 && len(set) == 0 {
 			continue
-		}
-		if i >= len(log.Topics) {
-			return false
 		}
 		if set != nil {
 			if _, ok := set[log.Topics[i]]; !ok {
@@ -605,11 +608,11 @@ func matchesLogFilter(log *RPCLog, lf *LogFilter) bool {
 		}
 	}
 	for i, required := range lf.Topics {
-		if len(required) == 0 {
-			continue
-		}
 		if i >= len(log.Topics) {
 			return false
+		}
+		if len(required) == 0 {
+			continue
 		}
 		matched := false
 		for _, h := range required {

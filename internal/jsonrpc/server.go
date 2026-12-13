@@ -263,15 +263,17 @@ func (s *Server) Stop() error {
 		if s.filters != nil {
 			s.filters.Stop()
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
 		var wsErr error
 		if s.subMgr != nil {
-			wsErr = s.subMgr.Close(ctx)
+			wsCtx, wsCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			wsErr = s.subMgr.Close(wsCtx)
+			wsCancel()
 		}
 		var httpErr error
 		if s.httpServer != nil {
-			httpErr = s.httpServer.Shutdown(ctx)
+			httpCtx, httpCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			httpErr = s.httpServer.Shutdown(httpCtx)
+			httpCancel()
 		}
 		s.stopErr = errors.Join(wsErr, httpErr)
 	})

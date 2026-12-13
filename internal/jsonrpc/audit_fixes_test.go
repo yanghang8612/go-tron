@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/internal/jsonrpc"
+	"github.com/tronprotocol/go-tron/internal/ratelimit"
 	"github.com/tronprotocol/go-tron/internal/rpc"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -174,8 +176,8 @@ func TestAPI19_InvalidCallValueAndContextCancellation(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// Negative, malformed, and > MaxInt64 call values must return -32602 across all 4 call methods.
-	badValues := []string{"-0x1", "-1", "0x-1", "0xzzzz", "0x8000000000000000", "0xffffffffffffffff"}
+	// Negative, malformed, empty-hex ("0x"/"0X"), and > MaxInt64 call values must return -32602.
+	badValues := []string{"0x", "0X", "-0x1", "-1", "0x-1", "0xzzzz", "0x8000000000000000", "0xffffffffffffffff"}
 	for _, val := range badValues {
 		for _, body := range []string{
 			fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"%s","value":"%s"},"latest"]}`, freezeContractAddr20, val),
@@ -189,6 +191,19 @@ func TestAPI19_InvalidCallValueAndContextCancellation(t *testing.T) {
 			}
 		}
 	}
+	if be.callCtxCalls.Load() != 0 || be.estimateCtxCalls.Load() != 0 {
+		t.Fatalf("bad values must not reach backend, got call=%d estimate=%d", be.callCtxCalls.Load(), be.estimateCtxCalls.Load())
+	}
+	// Empty string "" and "0x0" must still be accepted as 0.
+	for _, okVal := range []string{"", "0x0"} {
+		body := fmt.Sprintf(`{"jsonrpc":"2.0","id":5,"method":"eth_call","params":[{"to":"%s","value":"%s"},"latest"]}`, freezeContractAddr20, okVal)
+		if _, errObj := postRPC(t, ts.URL, body); errObj != nil {
+			t.Fatalf("value=%q unexpectedly failed: %+v", okVal, errObj)
+		}
+	}
+	if be.callCtxCalls.Load() != 2 {
+		t.Fatalf("expected 2 CallContext calls for valid zero values, got %d", be.callCtxCalls.Load())
+	}
 
 	// Cancelled ctx aborts latest eth_call and eth_estimateGas via CallContextBackend.
 	ethAPI := jsonrpc.NewEthAPI(be, nil)
@@ -200,8 +215,8 @@ func TestAPI19_InvalidCallValueAndContextCancellation(t *testing.T) {
 	if _, err := ethAPI.EstimateGas(ctx, jsonrpc.CallArgsForTest(freezeContractAddr20, "0x70a08231"), jsonrpc.BlockNumberArgForTest("latest")); !errors.Is(err, context.Canceled) {
 		t.Fatalf("EstimateGas(latest, canceled ctx) err = %v, want context.Canceled", err)
 	}
-	if be.callCtxCalls.Load() != 1 || be.estimateCtxCalls.Load() != 1 {
-		t.Fatalf("expected CallContext/EstimateGasContext invoked once each, got %d/%d", be.callCtxCalls.Load(), be.estimateCtxCalls.Load())
+	if be.callCtxCalls.Load() != 3 || be.estimateCtxCalls.Load() != 1 {
+		t.Fatalf("expected CallContext/EstimateGasContext invoked 3/1 times, got %d/%d", be.callCtxCalls.Load(), be.estimateCtxCalls.Load())
 	}
 
 	// Fallback backend (without CallContextBackend) also honors pre-canceled ctx.
@@ -293,6 +308,67 @@ func TestAPI30_EIP1898BlockSelectorObjects(t *testing.T) {
 	if _, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":6,"method":"eth_call","params":[{"to":"`+freezeContractAddr20+`"},{}]}`); errObj == nil || errObj.Code != -32602 {
 		t.Fatalf("expected -32602 for empty selector, got %+v", errObj)
 	}
+
+	// 7. Mid-call reorg after initial canonical check must be rejected (Defect 11).
+	var reorged atomic.Bool
+	reorgBe := &midCallReorgBackend{
+		callContextStubBackend: callContextStubBackend{
+			stubBackend: stubBackend{
+				blockNumber:  200,
+				callAtResult: []byte{0xbb},
+				balanceAt:    99,
+				getBlockByNumber: func(num uint64) (*types.Block, error) {
+					if num == 100 {
+						if reorged.Load() {
+							return forkBlock, nil
+						}
+						return canonBlock, nil
+					}
+					return nil, nil
+				},
+			},
+			getBlockByHashFn: func(h common.Hash) (*types.Block, error) {
+				if h == canonHash {
+					return canonBlock, nil
+				}
+				return nil, nil
+			},
+		},
+		onCallAt: func() { reorged.Store(true) },
+	}
+	reorgSrv := jsonrpc.NewServer(reorgBe, 0)
+	defer reorgSrv.Stop()
+	reorgTS := httptest.NewServer(reorgSrv.Handler())
+	defer reorgTS.Close()
+
+	_, errObj = postRPC(t, reorgTS.URL, `{"jsonrpc":"2.0","id":7,"method":"eth_call","params":[{"to":"`+freezeContractAddr20+`","data":"0x70a08231"},{"blockHash":"`+canonHashHex+`"}]}`)
+	if errObj == nil || !strings.Contains(errObj.Message, "no longer canonical") {
+		t.Fatalf("expected mid-call reorg rejection for eth_call, got %+v", errObj)
+	}
+	reorged.Store(false)
+	_, errObj = postRPC(t, reorgTS.URL, `{"jsonrpc":"2.0","id":8,"method":"eth_getBalance","params":["`+freezeContractAddr20+`",{"blockHash":"`+canonHashHex+`"}]}`)
+	if errObj == nil || !strings.Contains(errObj.Message, "no longer canonical") {
+		t.Fatalf("expected mid-call reorg rejection for eth_getBalance, got %+v", errObj)
+	}
+}
+
+type midCallReorgBackend struct {
+	callContextStubBackend
+	onCallAt func()
+}
+
+func (b *midCallReorgBackend) CallAtContext(ctx context.Context, from, to *common.Address, data []byte, value int64, blockNum uint64) ([]byte, error) {
+	if b.onCallAt != nil {
+		b.onCallAt()
+	}
+	return b.stubBackend.CallAtContext(ctx, from, to, data, value, blockNum)
+}
+
+func (b *midCallReorgBackend) GetBalanceAtContext(ctx context.Context, addr common.Address, blockNum uint64) (int64, error) {
+	if b.onCallAt != nil {
+		b.onCallAt()
+	}
+	return b.stubBackend.GetBalanceAtContext(ctx, addr, blockNum)
 }
 
 // ── API-08: eth_getFilterLogs honors ctx and MaxResponseBytes (-32003) ──────
@@ -423,6 +499,115 @@ func TestAPI20_ServerStopIdempotentWithoutStartAndClosesActiveWS(t *testing.T) {
 	if err := srv.Stop(); err != nil {
 		t.Fatalf("second srv.Stop: %v", err)
 	}
+
+	// 3. Defect 7: WS reader blocked inside blocking rate-limiter permit wait unblocks promptly on Stop().
+	rlCfg := ratelimit.DefaultConfig()
+	rlCfg.APINonBlocking = false
+	rlCfg.HTTPRules = []ratelimit.Rule{
+		{Component: ratelimit.JSONRPCComponentName, Strategy: ratelimit.AdapterGlobalPreemptible, ParamString: "permit=1"},
+	}
+	rlMgr, err := ratelimit.NewManager(rlCfg)
+	if err != nil {
+		t.Fatalf("ratelimit.NewManager: %v", err)
+	}
+	rlSrv := jsonrpc.NewServerWithOptions(&wsTestBackend{}, 0, jsonrpc.ServerOptions{
+		RateLimiter: rlMgr,
+	})
+	if err := rlSrv.Start(); err != nil {
+		t.Fatalf("rlSrv.Start: %v", err)
+	}
+	rlConn, _, err := websocket.DefaultDialer.Dial("ws://"+rlSrv.ListenAddr(), nil)
+	if err != nil {
+		t.Fatalf("rl ws dial: %v", err)
+	}
+	defer rlConn.Close()
+
+	// Hold the single GlobalPreemptible permit so the WS message's AcquireJSONRPC blocks.
+	holdRelease, _, ok := rlMgr.AcquireJSONRPC(context.Background(), "127.0.0.1")
+	if !ok {
+		t.Fatal("failed to acquire test permit")
+	}
+	defer func() {
+		if holdRelease != nil {
+			holdRelease()
+		}
+	}()
+
+	// Send a WS message that will block inside AcquireJSONRPC(sm.lifecycleCtx(), ...).
+	if err := rlConn.WriteMessage(websocket.TextMessage, rpcMsg("eth_subscribe", []any{"newHeads"})); err != nil {
+		t.Fatalf("rl ws write: %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	stopStart := time.Now()
+	if err := rlSrv.Stop(); err != nil {
+		t.Fatalf("rlSrv.Stop: %v", err)
+	}
+	if elapsed := time.Since(stopStart); elapsed > time.Second {
+		t.Fatalf("rlSrv.Stop blocked for %v while WS reader waited on rate limiter", elapsed)
+	}
+
+	// 4. Defect 8: End-to-end WS post-unsubscribe silence under continuous notify blasts.
+	wsBe := &wsTestBackend{}
+	wsSrv := jsonrpc.NewServer(wsBe, 0)
+	if err := wsSrv.Start(); err != nil {
+		t.Fatalf("wsSrv.Start: %v", err)
+	}
+	defer wsSrv.Stop()
+	wsConn, _, err := websocket.DefaultDialer.Dial("ws://"+wsSrv.ListenAddr(), nil)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer wsConn.Close()
+
+	if err := wsConn.WriteMessage(websocket.TextMessage, rpcMsg("eth_subscribe", []any{"newHeads"})); err != nil {
+		t.Fatal(err)
+	}
+	subResp := readWSMsg(t, wsConn)
+	subID := subResp["result"].(string)
+
+	stopBlast := make(chan struct{})
+	blastDone := make(chan struct{})
+	go func() {
+		defer close(blastDone)
+		for i := uint64(1); ; i++ {
+			select {
+			case <-stopBlast:
+				return
+			default:
+				wsBe.injectBlock(makeBlock(i))
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+
+	// Receive at least one push before unsubscribing.
+	_ = readWSMsg(t, wsConn)
+
+	// Send unsubscribe and read until we observe its response (id=1, result=true).
+	if err := wsConn.WriteMessage(websocket.TextMessage, rpcMsg("eth_unsubscribe", []any{subID})); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		msg := readWSMsg(t, wsConn)
+		if msg["method"] == "eth_subscription" {
+			continue
+		}
+		if msg["result"] != true {
+			t.Fatalf("expected eth_unsubscribe true, got %v", msg)
+		}
+		break
+	}
+
+	// After eth_unsubscribe response is received, zero further pushes may arrive even while blocks keep arriving.
+	wsConn.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	_, extra, err := wsConn.ReadMessage()
+	wsConn.SetReadDeadline(time.Time{})
+	close(stopBlast)
+	<-blastDone
+	if err == nil {
+		t.Fatalf("received push frame after eth_unsubscribe returned true: %s", extra)
+	}
 }
 
 // ── API-23 & API-42: TraceCallMultiBackend, Parity stateDiff, TraceResolvedTxBackend ──
@@ -484,12 +669,17 @@ func TestAPI23_TraceCallSinglePassOutputAndParityStateDiff(t *testing.T) {
 	slotCreated := "0x0000000000000000000000000000000000000000000000000000000000000001"
 	slotModified := "0x0000000000000000000000000000000000000000000000000000000000000002"
 	slotCleared := "0x0000000000000000000000000000000000000000000000000000000000000003"
+	valZero := "0x0000000000000000000000000000000000000000000000000000000000000000"
 	valA := "0x00000000000000000000000000000000000000000000000000000000000000aa"
 	valB := "0x00000000000000000000000000000000000000000000000000000000000000bb"
+	// Realistic 21-byte TRON addresses as emitted by vm/tracers/prestate.go.
+	addrMod := "0x410000000000000000000000000000000000000001"
+	addrCreated := "0x410000000000000000000000000000000000000002"
+	addrDeleted := "0x410000000000000000000000000000000000000003"
 
 	prestateDiff := tracers.PrestateDiffResult{
 		Pre: map[string]*tracers.PrestateAccount{
-			"0x0000000000000000000000000000000000000001": { // modified balance + code + storage (set/mod/clear)
+			addrMod: { // modified balance + code + storage (0->X, X->Y, X->0)
 				Balance: "0x100",
 				Code:    "0x6001",
 				Storage: map[string]string{
@@ -497,14 +687,14 @@ func TestAPI23_TraceCallSinglePassOutputAndParityStateDiff(t *testing.T) {
 					slotCleared:  valA,
 				},
 			},
-			"0x0000000000000000000000000000000000000003": { // self-destructed
+			addrDeleted: { // self-destructed
 				Balance: "0x50",
 				Code:    "0x6003",
 				Storage: map[string]string{slotCreated: valA},
 			},
 		},
 		Post: map[string]*tracers.PrestateAccount{
-			"0x0000000000000000000000000000000000000001": {
+			addrMod: {
 				Balance: "0x200",
 				Code:    "0x6002",
 				Storage: map[string]string{
@@ -512,7 +702,7 @@ func TestAPI23_TraceCallSinglePassOutputAndParityStateDiff(t *testing.T) {
 					slotModified: valB,
 				},
 			},
-			"0x0000000000000000000000000000000000000002": { // created
+			addrCreated: { // created
 				Balance: "0x77",
 				Code:    "0x60ff",
 				Storage: map[string]string{slotCreated: valA},
@@ -559,8 +749,8 @@ func TestAPI23_TraceCallSinglePassOutputAndParityStateDiff(t *testing.T) {
 	if !ok {
 		t.Fatalf("stateDiff = %T %v, want Parity object", combined["stateDiff"], combined["stateDiff"])
 	}
-	// Verify modified account 0x...01
-	acc1 := sd["0x0000000000000000000000000000000000000001"].(map[string]any)
+	// Verify modified existing account addrMod: all storage changes use {"*": {from, to}}
+	acc1 := sd[addrMod].(map[string]any)
 	if acc1["nonce"] != "=" {
 		t.Fatalf("acc1 nonce = %v, want =", acc1["nonce"])
 	}
@@ -573,24 +763,33 @@ func TestAPI23_TraceCallSinglePassOutputAndParityStateDiff(t *testing.T) {
 		t.Fatalf("acc1 code diff = %v", acc1["code"])
 	}
 	st1 := acc1["storage"].(map[string]any)
-	if st1[slotCreated].(map[string]any)["+"] != valB {
-		t.Fatalf("slotCreated = %v, want + %s", st1[slotCreated], valB)
+	createdStar := st1[slotCreated].(map[string]any)["*"].(map[string]any)
+	if createdStar["from"] != valZero || createdStar["to"] != valB {
+		t.Fatalf("slotCreated = %v, want * {from:%s, to:%s}", st1[slotCreated], valZero, valB)
 	}
-	if st1[slotModified].(map[string]any)["*"].(map[string]any)["from"] != valA || st1[slotModified].(map[string]any)["*"].(map[string]any)["to"] != valB {
+	modStar := st1[slotModified].(map[string]any)["*"].(map[string]any)
+	if modStar["from"] != valA || modStar["to"] != valB {
 		t.Fatalf("slotModified = %v", st1[slotModified])
 	}
-	if st1[slotCleared].(map[string]any)["-"] != valA {
-		t.Fatalf("slotCleared = %v, want - %s", st1[slotCleared], valA)
+	clearedStar := st1[slotCleared].(map[string]any)["*"].(map[string]any)
+	if clearedStar["from"] != valA || clearedStar["to"] != valZero {
+		t.Fatalf("slotCleared = %v, want * {from:%s, to:%s}", st1[slotCleared], valA, valZero)
 	}
-	// Verify created account 0x...02
-	acc2 := sd["0x0000000000000000000000000000000000000002"].(map[string]any)
+	// Verify created account addrCreated uses "+"
+	acc2 := sd[addrCreated].(map[string]any)
 	if acc2["balance"].(map[string]any)["+"] != "0x77" || acc2["code"].(map[string]any)["+"] != "0x60ff" || acc2["nonce"].(map[string]any)["+"] != "0x0" {
 		t.Fatalf("acc2 created diff = %v", acc2)
 	}
-	// Verify deleted account 0x...03
-	acc3 := sd["0x0000000000000000000000000000000000000003"].(map[string]any)
+	if acc2["storage"].(map[string]any)[slotCreated].(map[string]any)["+"] != valA {
+		t.Fatalf("acc2 created storage = %v", acc2["storage"])
+	}
+	// Verify deleted account addrDeleted uses "-"
+	acc3 := sd[addrDeleted].(map[string]any)
 	if acc3["balance"].(map[string]any)["-"] != "0x50" || acc3["code"].(map[string]any)["-"] != "0x6003" || acc3["nonce"].(map[string]any)["-"] != "0x0" {
 		t.Fatalf("acc3 deleted diff = %v", acc3)
+	}
+	if acc3["storage"].(map[string]any)[slotCreated].(map[string]any)["-"] != valA {
+		t.Fatalf("acc3 deleted storage = %v", acc3["storage"])
 	}
 
 	// 2. ["stateDiff"]-only call STILL captures actual non-empty output bytes.
@@ -654,7 +853,7 @@ func TestAPI23_TraceCallSinglePassOutputAndParityStateDiff(t *testing.T) {
 	if err := json.Unmarshal(rawFB, &fbRes); err != nil {
 		t.Fatal(err)
 	}
-	if fbSD, ok := fbRes["stateDiff"].(map[string]any); !ok || fbSD["0x0000000000000000000000000000000000000002"] == nil {
+	if fbSD, ok := fbRes["stateDiff"].(map[string]any); !ok || fbSD[addrCreated] == nil {
 		t.Fatalf("fallback trace_call stateDiff must use Parity schema, got %s", rawFB)
 	}
 }
@@ -867,9 +1066,9 @@ func TestAPI32_API33_BlockAndTransactionJavaParity(t *testing.T) {
 				t1["r"] != "0x"+strings.Repeat("33", 32) || t1["s"] != "0x"+strings.Repeat("44", 32) {
 				t.Fatalf("trigger tx mismatch: %+v", t1)
 			}
-			// Tx 2: CreateSmartContract (to == nil, unsigned v=0x00)
+			// Tx 2: CreateSmartContract (to == nil, unsigned v=0x00, value == "0x0" per Java JsonRpcApiUtil)
 			t2 := txList[2].(map[string]any)
-			if t2["to"] != nil || t2["gas"] != "0x15f90" || t2["gasPrice"] != "0x1a4" || t2["v"] != "0x00" ||
+			if t2["to"] != nil || t2["value"] != "0x0" || t2["gas"] != "0x15f90" || t2["gasPrice"] != "0x1a4" || t2["v"] != "0x00" ||
 				t2["r"] != "0x"+strings.Repeat("00", 32) || t2["s"] != "0x"+strings.Repeat("00", 32) || t2["input"] != "0x60806040" {
 				t.Fatalf("create tx mismatch: %+v", t2)
 			}
@@ -891,7 +1090,21 @@ func TestAPI32_API33_BlockAndTransactionJavaParity(t *testing.T) {
 		t.Fatalf("eth_getTransactionByHash mismatch: %+v", txObj)
 	}
 
-	// Verify empty genesis block (number 0) reports zero miner, zero gasUsed/gasLimit, non-zero proto size.
+	// Defect 3: Genesis block 0 with Blackhole TransferContract (Amount = -9223372036854775808)
+	// must format value as "0x8000000000000000" and compute identical gasPrice on fullTx and tx lookup.
+	blackholeParam, _ := anypb.New(&contractpb.TransferContract{
+		OwnerAddress: owner[:],
+		ToAddress:    recipient[:],
+		Amount:       math.MinInt64, // -9223372036854775808
+	})
+	genesisTx := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_TransferContract,
+				Parameter: blackholeParam,
+			}},
+		},
+	}
 	genesisPB := &corepb.Block{
 		BlockHeader: &corepb.BlockHeader{
 			RawData: &corepb.BlockHeaderRaw{
@@ -900,15 +1113,23 @@ func TestAPI32_API33_BlockAndTransactionJavaParity(t *testing.T) {
 				WitnessAddress: owner[:],
 			},
 		},
+		Transactions: []*corepb.Transaction{genesisTx},
 	}
 	genesisBlk := types.NewBlockFromPB(genesisPB)
-	genSrv := jsonrpc.NewServer(&stubBackend{blockNumber: 0, block: genesisBlk}, 0)
+	genBe := &stubBackend{
+		blockNumber: 0,
+		block:       genesisBlk,
+		gasPrice:    420,
+		txInfoErr:   errors.New("must not query tx infos for genesis block 0"),
+	}
+	genSrv := jsonrpc.NewServer(genBe, 0)
 	defer genSrv.Stop()
 	genTS := httptest.NewServer(genSrv.Handler())
 	defer genTS.Close()
-	rawGen, errObj := postRPC(t, genTS.URL, `{"jsonrpc":"2.0","id":3,"method":"eth_getBlockByNumber","params":["0x0",false]}`)
+
+	rawGen, errObj := postRPC(t, genTS.URL, `{"jsonrpc":"2.0","id":3,"method":"eth_getBlockByNumber","params":["0x0",true]}`)
 	if errObj != nil {
-		t.Fatalf("eth_getBlockByNumber(0x0): %+v", errObj)
+		t.Fatalf("eth_getBlockByNumber(0x0, true): %+v", errObj)
 	}
 	var genObj map[string]any
 	if err := json.Unmarshal(rawGen, &genObj); err != nil {
@@ -918,6 +1139,76 @@ func TestAPI32_API33_BlockAndTransactionJavaParity(t *testing.T) {
 		genObj["size"] != fmt.Sprintf("0x%x", proto.Size(genesisPB)) {
 		t.Fatalf("genesis block mismatch: %+v", genObj)
 	}
+	genTx0 := genObj["transactions"].([]any)[0].(map[string]any)
+	if genTx0["value"] != "0x8000000000000000" || genTx0["gasPrice"] != "0x1a4" || genTx0["gas"] != "0x0" {
+		t.Fatalf("genesis blackhole tx mismatch: %+v", genTx0)
+	}
+	rawGenTx, errObj := postRPC(t, genTS.URL, `{"jsonrpc":"2.0","id":4,"method":"eth_getTransactionByBlockNumberAndIndex","params":["0x0","0x0"]}`)
+	if errObj != nil {
+		t.Fatalf("eth_getTransactionByBlockNumberAndIndex(0x0, 0x0): %+v", errObj)
+	}
+	var genTxLookup map[string]any
+	if err := json.Unmarshal(rawGenTx, &genTxLookup); err != nil {
+		t.Fatal(err)
+	}
+	if genTxLookup["value"] != "0x8000000000000000" || genTxLookup["gasPrice"] != genTx0["gasPrice"] {
+		t.Fatalf("genesis tx lookup mismatch vs fullTx block: lookup=%+v block=%+v", genTxLookup, genTx0)
+	}
+
+	// Defect 2: Reorg / mismatched TransactionInfo validation & error propagation on block & tx lookups.
+	t.Run("reorg_mismatched_tx_info_rejected", func(t *testing.T) {
+		wrongHash := common.Hash{0xde, 0xad}
+		mismatchedInfos := []*corepb.TransactionInfo{
+			{Id: wrongHash.Bytes(), BlockNumber: 77, Receipt: &corepb.ResourceReceipt{EnergyUsageTotal: 1}},
+			{Id: blk.Transactions()[1].Hash().Bytes(), BlockNumber: 77, Receipt: &corepb.ResourceReceipt{EnergyUsageTotal: 2}},
+			{Id: blk.Transactions()[2].Hash().Bytes(), BlockNumber: 77, Receipt: &corepb.ResourceReceipt{EnergyUsageTotal: 3}},
+		}
+		badBlkSrv := jsonrpc.NewServer(&stubBackend{blockNumber: 77, block: blk, txInfos: mismatchedInfos, gasPrice: 420}, 0)
+		defer badBlkSrv.Stop()
+		badBlkTS := httptest.NewServer(badBlkSrv.Handler())
+		defer badBlkTS.Close()
+
+		if _, errObj := postRPC(t, badBlkTS.URL, `{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x4d",false]}`); errObj == nil {
+			t.Fatal("expected error when block txInfos have mismatched tx ID (reorg)")
+		}
+		if _, errObj := postRPC(t, badBlkTS.URL, `{"jsonrpc":"2.0","id":2,"method":"eth_getBlockByNumber","params":["0x4d",true]}`); errObj == nil {
+			t.Fatal("expected error when fullTx block txInfos have mismatched tx ID (reorg)")
+		}
+
+		// Mismatched info count rejected.
+		shortSrv := jsonrpc.NewServer(&stubBackend{blockNumber: 77, block: blk, txInfos: infos[:1], gasPrice: 420}, 0)
+		defer shortSrv.Stop()
+		shortTS := httptest.NewServer(shortSrv.Handler())
+		defer shortTS.Close()
+		if _, errObj := postRPC(t, shortTS.URL, `{"jsonrpc":"2.0","id":3,"method":"eth_getBlockByNumber","params":["0x4d",false]}`); errObj == nil {
+			t.Fatal("expected error when block txInfos count mismatches block txs")
+		}
+
+		// GetTransactionInfoByBlockNum error propagated.
+		errSrv := jsonrpc.NewServer(&stubBackend{blockNumber: 77, block: blk, txInfoErr: errors.New("receipt db failed"), gasPrice: 420}, 0)
+		defer errSrv.Stop()
+		errTS := httptest.NewServer(errSrv.Handler())
+		defer errTS.Close()
+		if _, errObj := postRPC(t, errTS.URL, `{"jsonrpc":"2.0","id":4,"method":"eth_getBlockByNumber","params":["0x4d",false]}`); errObj == nil || !strings.Contains(errObj.Message, "receipt db failed") {
+			t.Fatalf("expected propagated GetTransactionInfoByBlockNum error, got %+v", errObj)
+		}
+
+		// Mismatched txInfo block number rejected in eth_getTransactionByHash.
+		badTxSrv := jsonrpc.NewServer(&stubBackend{
+			blockNumber: 77,
+			tx:          txTrigger,
+			txBlock:     blk,
+			txIndex:     1,
+			txInfo:      &corepb.TransactionInfo{Id: blk.Transactions()[1].Hash().Bytes(), BlockNumber: 999},
+			gasPrice:    420,
+		}, 0)
+		defer badTxSrv.Stop()
+		badTxTS := httptest.NewServer(badTxSrv.Handler())
+		defer badTxTS.Close()
+		if _, errObj := postRPC(t, badTxTS.URL, `{"jsonrpc":"2.0","id":5,"method":"eth_getTransactionByHash","params":["`+tx1Hash+`"]}`); errObj == nil {
+			t.Fatal("expected error when txInfo block number mismatches containing block")
+		}
+	})
 }
 
 // ── Benchmarks for API-23 (single-pass vs two-pass trace_call) & API-42 ─────
@@ -1009,7 +1300,8 @@ func TestAPI17_HTTPEndToEndInvalidFiltersReturn32602(t *testing.T) {
 		`{"jsonrpc":"2.0","id":3,"method":"eth_getLogs","params":[{"topics":[42]}]}`,
 		`{"jsonrpc":"2.0","id":4,"method":"eth_getLogs","params":[{"topics":["0x1234"]}]}`,
 		`{"jsonrpc":"2.0","id":5,"method":"eth_getLogs","params":[{"blockHash":"0x1234"}]}`,
-		`{"jsonrpc":"2.0","id":6,"method":"eth_newFilter","params":[{"topics":[{}]}]}`,
+		`{"jsonrpc":"2.0","id":6,"method":"eth_getLogs","params":[{"blockHash":""}]}`,
+		`{"jsonrpc":"2.0","id":7,"method":"eth_newFilter","params":[{"topics":[{}]}]}`,
 	} {
 		_, errObj := postRPC(t, ts.URL, body)
 		if errObj == nil || errObj.Code != -32602 {

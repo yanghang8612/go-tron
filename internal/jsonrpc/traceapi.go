@@ -535,13 +535,15 @@ func convertPrestateDiffToParityStateDiff(raw interface{}) (map[string]*ParitySt
 				continue
 			}
 			changed = true
-			if !preZero && postZero {
-				storage[slot] = parityDiffDied{Minus: preVal}
-			} else if preZero && !postZero {
-				storage[slot] = parityDiffBorn{Plus: postVal}
-			} else {
-				storage[slot] = parityDiffChanged{Star: parityDiffFromTo{From: preVal, To: postVal}}
+			fromVal := preVal
+			if preZero {
+				fromVal = zeroHashHex
 			}
+			toVal := postVal
+			if postZero {
+				toVal = zeroHashHex
+			}
+			storage[slot] = parityDiffChanged{Star: parityDiffFromTo{From: fromVal, To: toVal}}
 		}
 		for slot, postVal := range postAcct.Storage {
 			if _, seen := preAcct.Storage[slot]; seen {
@@ -549,7 +551,7 @@ func convertPrestateDiffToParityStateDiff(raw interface{}) (map[string]*ParitySt
 			}
 			if !isZeroStorageValue(postVal) {
 				changed = true
-				storage[slot] = parityDiffBorn{Plus: postVal}
+				storage[slot] = parityDiffChanged{Star: parityDiffFromTo{From: zeroHashHex, To: postVal}}
 			}
 		}
 

@@ -18,7 +18,7 @@ const maxFilterTopics = 4
 type logFilterArgs struct {
 	FromBlock string          `json:"fromBlock"`
 	ToBlock   string          `json:"toBlock"`
-	BlockHash string          `json:"blockHash"`
+	BlockHash *string         `json:"blockHash"`
 	Address   json.RawMessage `json:"address"`
 	Topics    json.RawMessage `json:"topics"`
 }
@@ -104,8 +104,8 @@ func logFilterFromArgsWithLimits(obj logFilterArgs, resolveLatest, resolveFinali
 	}
 
 	filter := LogFilter{}
-	if obj.BlockHash != "" {
-		h, err := parseHash32Param(obj.BlockHash, "blockHash")
+	if obj.BlockHash != nil {
+		h, err := parseHash32Param(*obj.BlockHash, "blockHash")
 		if err != nil {
 			return filter, err
 		}
@@ -196,7 +196,7 @@ func rpcLogFilter(obj logFilterArgs, head uint64, resolveFinalized func() uint64
 }
 
 func rpcLogFilterWithLimits(obj logFilterArgs, head uint64, resolveFinalized func() uint64, limits LogQueryLimits) (LogFilter, error) {
-	if obj.BlockHash != "" && (obj.FromBlock != "" || obj.ToBlock != "") {
+	if obj.BlockHash != nil && (obj.FromBlock != "" || obj.ToBlock != "") {
 		return LogFilter{}, &invalidParamsError{message: "cannot specify both BlockHash and FromBlock/ToBlock, choose one or the other"}
 	}
 	if strings.EqualFold(obj.FromBlock, "latest") {

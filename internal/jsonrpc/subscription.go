@@ -33,6 +33,29 @@ type wsSub struct {
 	logFilter *LogFilter         // non-nil for "logs"
 	compiled  *compiledLogFilter // precompiled matcher for "logs"
 	outCh     chan<- []byte
+
+	mu     sync.Mutex
+	closed bool
+}
+
+func (s *wsSub) trySend(frame []byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	select {
+	case s.outCh <- frame:
+		return true
+	default: // slow subscriber — drop
+		return false
+	}
+}
+
+func (s *wsSub) markClosed() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
 }
 
 // SubscriptionManager tracks active WebSocket subscriptions and connections.
@@ -41,6 +64,8 @@ type SubscriptionManager struct {
 	subs           map[string]*wsSub
 	conns          map[*websocket.Conn]struct{}
 	closed         bool
+	ctx            context.Context
+	cancel         context.CancelFunc
 	activeConns    int
 	connWG         sync.WaitGroup
 	logLimits      LogQueryLimits
@@ -77,9 +102,12 @@ func newSubscriptionManagerWithOptions(limits LogQueryLimits, rl *ratelimit.Mana
 			pingInterval = time.Millisecond
 		}
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &SubscriptionManager{
 		subs:           make(map[string]*wsSub),
 		conns:          make(map[*websocket.Conn]struct{}),
+		ctx:            ctx,
+		cancel:         cancel,
 		logLimits:      limits.normalized(),
 		rateLimiter:    rl,
 		maxReadBytes:   maxReadBytes,
@@ -91,20 +119,32 @@ func newSubscriptionManagerWithOptions(limits LogQueryLimits, rl *ratelimit.Mana
 	}
 }
 
-// Close closes all active WebSocket connections and waits (bounded by ctx) for
-// their reader and writer goroutines to exit. It is safe to call multiple times.
+func (sm *SubscriptionManager) lifecycleCtx() context.Context {
+	if sm != nil && sm.ctx != nil {
+		return sm.ctx
+	}
+	return context.Background()
+}
+
+// Close closes all active WebSocket connections, cancels any pending WS
+// rate-limiter waits, and waits (bounded by ctx) for reader/writer goroutines
+// to exit. It is safe to call multiple times.
 func (sm *SubscriptionManager) Close(ctx context.Context) error {
 	if sm == nil {
 		return nil
 	}
 	sm.mu.Lock()
 	sm.closed = true
+	cancel := sm.cancel
 	active := make([]*websocket.Conn, 0, len(sm.conns))
 	for conn := range sm.conns {
 		active = append(active, conn)
 	}
 	sm.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
 	for _, conn := range active {
 		_ = conn.Close()
 	}
@@ -173,10 +213,7 @@ func (sm *SubscriptionManager) notify(block *types.Block, logs []*RPCLog, remove
 		if blockJSON, err := json.Marshal(blockToRPC(block, false)); err == nil {
 			for _, sub := range headSubs {
 				frame := buildSubscriptionPushFrame(sub.id, blockJSON)
-				select {
-				case sub.outCh <- frame:
-				default: // slow subscriber — drop
-				}
+				sub.trySend(frame)
 			}
 		}
 	}
@@ -214,10 +251,7 @@ func (sm *SubscriptionManager) notify(block *types.Block, logs []*RPCLog, remove
 					encodedLogs[i] = b
 				}
 				frame := buildSubscriptionPushFrame(sub.id, encodedLogs[i])
-				select {
-				case sub.outCh <- frame:
-				default: // slow subscriber — drop
-				}
+				sub.trySend(frame)
 			}
 		}
 	}
@@ -323,13 +357,20 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 
 	connSubIDs := make(map[string]struct{})
 	defer func() {
-		close(quit)
-		wg.Wait()
+		var removedSubs []*wsSub
 		sm.mu.Lock()
 		for id := range connSubIDs {
-			delete(sm.subs, id)
+			if sub, ok := sm.subs[id]; ok {
+				delete(sm.subs, id)
+				removedSubs = append(removedSubs, sub)
+			}
 		}
 		sm.mu.Unlock()
+		for _, sub := range removedSubs {
+			sub.markClosed()
+		}
+		close(quit)
+		wg.Wait()
 	}()
 
 	for {
@@ -339,8 +380,12 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(pongWait))
 		if sm.rateLimiter.Enabled() {
-			msgRelease, _, ok := sm.rateLimiter.AcquireJSONRPC(context.Background(), clientIP)
+			wsCtx := sm.lifecycleCtx()
+			msgRelease, _, ok := sm.rateLimiter.AcquireJSONRPC(wsCtx, clientIP)
 			if !ok {
+				if wsCtx.Err() != nil {
+					return
+				}
 				var reqMeta struct {
 					ID json.RawMessage `json:"id"`
 				}
@@ -437,10 +482,15 @@ func (sm *SubscriptionManager) handleSubscribe(req rpcRequest, outCh chan<- []by
 
 func (sm *SubscriptionManager) removeByID(id string) bool {
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
-	_, ok := sm.subs[id]
+	sub, ok := sm.subs[id]
 	if ok {
 		delete(sm.subs, id)
+	}
+	sm.mu.Unlock()
+	if ok && sub != nil {
+		// Synchronize with any concurrent notify() holding a snapshot of sub so
+		// no notification can be enqueued to outCh after unsubscribe returns.
+		sub.markClosed()
 	}
 	return ok
 }

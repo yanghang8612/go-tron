@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -164,6 +165,96 @@ func TestCompiledLogFilterMatchesParity(t *testing.T) {
 			}
 		}
 	}
+
+	// Defect 5b: wildcard nil topic slots require log.Topics to have at least i+1 entries.
+	tA := topics[0]
+	tB := topics[1]
+	wildcardCases := []struct {
+		name      string
+		topics    [][]common.Hash
+		logTopics []string
+		want      bool
+	}{
+		{"single_null_vs_empty", [][]common.Hash{nil}, nil, false},
+		{"single_null_vs_one", [][]common.Hash{nil}, []string{hexHash(tA)}, true},
+		{"A_null_vs_A", [][]common.Hash{{tA}, nil}, []string{hexHash(tA)}, false},
+		{"A_null_vs_A_B", [][]common.Hash{{tA}, nil}, []string{hexHash(tA), hexHash(tB)}, true},
+		{"empty_filter_vs_empty_log", nil, nil, true},
+	}
+	for _, tc := range wildcardCases {
+		lf := LogFilter{Topics: tc.topics}
+		cf := compileLogFilter(&lf)
+		log := &RPCLog{Topics: tc.logTopics}
+		if got := cf.matchesLog(log); got != tc.want {
+			t.Fatalf("%s: compiled matchesLog = %v, want %v", tc.name, got, tc.want)
+		}
+		if got := matchesLogFilter(log, &lf); got != tc.want {
+			t.Fatalf("%s: uncompiled matchesLogFilter = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+type noopSubBackend struct {
+	Backend
+	subCalls   atomic.Int32
+	unsubCalls atomic.Int32
+}
+
+func (b *noopSubBackend) SubscribeBlocks(chan<- *types.Block)   { b.subCalls.Add(1) }
+func (b *noopSubBackend) UnsubscribeBlocks(chan<- *types.Block) { b.unsubCalls.Add(1) }
+
+func TestFilterManagerConcurrentSetLimitsAndLifecycleRace(t *testing.T) {
+	// Concurrent SetLimits + NewLogFilter/NewBlockFilter hitting capacity (Defect 4a).
+	be := &noopSubBackend{}
+	fm := NewFilterManager(be)
+	fm.SetLimits(2, 4)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				fm.SetLimits(1+(i%3), 2+(i%4))
+			}
+		}(g)
+	}
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				if id, err := fm.NewLogFilter(LogFilter{}); err == nil {
+					fm.UninstallFilter(id)
+				}
+				if id, err := fm.NewBlockFilter(); err == nil {
+					fm.UninstallFilter(id)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Concurrent Start/Stop lifecycle serialization + Start after Stop rejected (Defect 4b).
+	for iter := 0; iter < 50; iter++ {
+		lbe := &noopSubBackend{}
+		lfm := NewFilterManager(lbe)
+		var lwg sync.WaitGroup
+		lwg.Add(3)
+		go func() { defer lwg.Done(); lfm.Start() }()
+		go func() { defer lwg.Done(); lfm.Stop() }()
+		go func() { defer lwg.Done(); lfm.Stop() }()
+		lwg.Wait()
+		// Start after Stop must be a no-op (no leaked goroutine).
+		subsBefore := lbe.subCalls.Load()
+		lfm.Start()
+		if lbe.subCalls.Load() != subsBefore {
+			t.Fatalf("iter %d: Start() after Stop() unexpectedly subscribed", iter)
+		}
+		if lbe.subCalls.Load() != lbe.unsubCalls.Load() {
+			t.Fatalf("iter %d: sub=%d != unsub=%d", iter, lbe.subCalls.Load(), lbe.unsubCalls.Load())
+		}
+	}
 }
 
 func TestSubscriptionManagerConcurrentNotifyRace(t *testing.T) {
@@ -176,21 +267,22 @@ func TestSubscriptionManagerConcurrentNotifyRace(t *testing.T) {
 		{Address: zeroAddressHex, Topics: []string{hexHash(common.Hash{31: 0x01})}, Data: "0x02", BlockNumber: "0x2a"},
 	}
 
+	var delivered atomic.Int64
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
 
-	// Concurrent subscribe/unsubscribe goroutines.
+	// Concurrent subscribe/unsubscribe goroutines verifying delivery and post-unsubscribe silence.
 	for g := 0; g < 8; g++ {
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
-			ch := make(chan []byte, 64)
-			for i := 0; i < 50; i++ {
+			for i := 0; i < 40; i++ {
 				select {
 				case <-stop:
 					return
 				default:
 				}
+				ch := make(chan []byte, 256)
 				id := fmt.Sprintf("sub-%d-%d", worker, i)
 				var sub *wsSub
 				if (worker+i)%2 == 0 {
@@ -202,10 +294,16 @@ func TestSubscriptionManagerConcurrentNotifyRace(t *testing.T) {
 				sm.mu.Lock()
 				sm.subs[id] = sub
 				sm.mu.Unlock()
-				// Drain channel non-blockingly.
+
+				// Trigger at least one direct notify while subscribed to guarantee deliveries.
+				sm.notify(block, logs, false)
+
+				// Remove subscription: after removeByID returns, zero new frames may be enqueued.
+				sm.removeByID(id)
 				for {
 					select {
 					case frame := <-ch:
+						delivered.Add(1)
 						var decoded map[string]any
 						if err := json.Unmarshal(frame, &decoded); err != nil {
 							t.Errorf("invalid push JSON: %v (%s)", err, frame)
@@ -215,7 +313,13 @@ func TestSubscriptionManagerConcurrentNotifyRace(t *testing.T) {
 					}
 				}
 			drained:
-				sm.removeByID(id)
+				// Post-unsubscribe silence check while concurrent notify goroutines run.
+				sm.notify(block, logs, false)
+				select {
+				case extra := <-ch:
+					t.Errorf("received frame after removeByID(%s): %s", id, extra)
+				default:
+				}
 			}
 		}(g)
 	}
@@ -233,6 +337,9 @@ func TestSubscriptionManagerConcurrentNotifyRace(t *testing.T) {
 
 	wg.Wait()
 	close(stop)
+	if delivered.Load() == 0 {
+		t.Fatal("expected non-zero subscription deliveries during concurrent test")
+	}
 	if err := sm.Close(context.Background()); err != nil {
 		t.Fatalf("sm.Close: %v", err)
 	}
@@ -391,7 +498,10 @@ func BenchmarkBlockToRPC(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			res := blockToRPCWithBackend(be, block, false)
+			res, err := blockToRPCWithBackend(be, block, false)
+			if err != nil {
+				b.Fatal(err)
+			}
 			if _, err := json.Marshal(res); err != nil {
 				b.Fatal(err)
 			}
@@ -401,7 +511,10 @@ func BenchmarkBlockToRPC(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			res := blockToRPCWithBackend(be, block, true)
+			res, err := blockToRPCWithBackend(be, block, true)
+			if err != nil {
+				b.Fatal(err)
+			}
 			if _, err := json.Marshal(res); err != nil {
 				b.Fatal(err)
 			}
@@ -426,6 +539,7 @@ func TestParseLogFilterJSONValidatesInvalidShapes(t *testing.T) {
 		{"topic_short_hex", `{"topics":["0x1234"]}`},
 		{"topic_bad_hex", `{"topics":["0xzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]}`},
 		{"topic_too_long", `{"topics":["0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00"]}`},
+		{"blockhash_empty", `{"blockHash":""}`},
 		{"blockhash_short", `{"blockHash":"0x1234"}`},
 		{"blockhash_bad_hex", `{"blockHash":"0xzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}`},
 	}

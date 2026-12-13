@@ -638,4 +638,55 @@ func TestServerBatchResponseSizeLimitEnforcedBeforePush(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("parallel_successful_batches_do_not_use_error_response_path", func(t *testing.T) {
+		// Each Blob(10) produces `"AAAAAAAAAA"` (12 JSON bytes); 3 items = 36 bytes total.
+		for _, tc := range []struct {
+			name     string
+			maxBytes int
+		}{
+			{name: "unlimited", maxBytes: 0},
+			{name: "below_limit", maxBytes: 100},
+			{name: "exact_at_limit", maxBytes: 36},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				svc := &oversizedBatchService{}
+				srv := NewServer()
+				defer srv.Stop()
+				if err := srv.RegisterName("big", svc); err != nil {
+					t.Fatal(err)
+				}
+				srv.SetBatchLimits(100, tc.maxBytes)
+				srv.SetBatchConcurrency(4, func(string) bool { return true })
+
+				reqBody := `[{"jsonrpc":"2.0","id":1,"method":"big_blob","params":[10]},{"jsonrpc":"2.0","id":2,"method":"big_blob","params":[10]},{"jsonrpc":"2.0","id":3,"method":"big_blob","params":[10]}]`
+				req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(reqBody))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, req)
+
+				// Successful batches must write via normal encoder (isErrorResponse == false),
+				// never setting Transfer-Encoding: identity from http.go's error encoder.
+				if te := rec.Header().Get("Transfer-Encoding"); te != "" {
+					t.Fatalf("successful parallel batch (%s) unexpectedly set Transfer-Encoding=%q", tc.name, te)
+				}
+				var resp []struct {
+					ID     int    `json:"id"`
+					Result string `json:"result"`
+					Error  any    `json:"error"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+					t.Fatalf("unmarshal response %q: %v", rec.Body.String(), err)
+				}
+				if len(resp) != 3 {
+					t.Fatalf("len(resp) = %d, want 3", len(resp))
+				}
+				for i := range resp {
+					if resp[i].Error != nil || len(resp[i].Result) != 10 {
+						t.Fatalf("item %d unexpected: %+v", i, resp[i])
+					}
+				}
+			})
+		}
+	})
 }

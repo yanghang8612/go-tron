@@ -465,7 +465,7 @@ func (h *handler) executeBatchParallel(cp *callProc, calls []*jsonrpcMessage, ca
 					prefixNext++
 					prefixAdvanced = true
 				}
-				if !sizeExceeded && cp.ctx.Err() == nil && prefixNext == sizeCutoffLimit {
+				if !sizeExceeded && cp.ctx.Err() == nil && sizeCutoffLimit < total && prefixNext == sizeCutoffLimit {
 					sizeExceeded = true
 					sendSizeErr = true
 					shrinkDispatchLimitLocked(prefixNext)
