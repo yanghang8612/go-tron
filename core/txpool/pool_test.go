@@ -1261,6 +1261,219 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 				len(poolCap.seenHeadSet), len(poolCap.seenHeadRing), seenHeadHashCap, seenHeadHashCap)
 		}
 	})
+
+	// Deep-fork ring-overflow boundary regression (CHAIN-09 R6 P1-1):
+	// Verify BOTH 1,023-block (within seenHeadRing) AND 1,024-block (evicts B1025
+	// from seenHeadRing!) reorgs fence a delayed Switch-1 ReorgRePush via
+	// maxHeadNum + forkReplayActive across stale PruneExpired, full maxSize, and
+	// full maxBytes sweeps—including when paused before C_{N+1} OR after C_{N+1}
+	// before C_{N+2}—while keeping candidate re-admission independent.
+	for _, prefixLen := range []int{seenHeadHashCap - 1, seenHeadHashCap} {
+		t.Run(fmt.Sprintf("deep_fork_ring_boundary_%d_blocks", prefixLen), func(t *testing.T) {
+			droppedCandidate := makeTxWithExpiration(29, 100, baseMs+9_500_000)
+			// Build A1..A{prefixLen} (ending at T + prefixLen*3s) and
+			// B1..B{prefixLen+1} (ending at tsB = T + 9_234_000).
+			aChain := make([]*types.Block, prefixLen)
+			aChainWithTx := make([]*types.Block, prefixLen)
+			var prevHash []byte
+			for i := 0; i < prefixLen; i++ {
+				num := int64(i + 1)
+				ts := baseMs + num*3_000
+				b := types.NewBlockFromPB(&corepb.Block{
+					BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{
+						Number:     num,
+						Timestamp:  ts,
+						ParentHash: prevHash,
+					}},
+				})
+				aChain[i] = b
+				if i == 0 {
+					aChainWithTx[i] = types.NewBlockFromPB(&corepb.Block{
+						BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{
+							Number:     num,
+							Timestamp:  ts,
+							ParentHash: prevHash,
+						}},
+						Transactions: []*corepb.Transaction{droppedCandidate.Proto()},
+					})
+				} else {
+					aChainWithTx[i] = b
+				}
+				prevHash = b.Hash().Bytes()
+			}
+
+			const tsB = int64(9_234_000)
+			const tsValidExp = int64(9_225_000)
+			const tsC = int64(9_219_000)
+			bLen := prefixLen + 1
+			bChain := make([]*types.Block, bLen)
+			prevHash = nil
+			for i := 0; i < bLen; i++ {
+				num := int64(i + 1)
+				ts := baseMs + num*3_000 + 1_000 // distinct hashes from A
+				if i == bLen-1 {
+					ts = baseMs + tsB
+				}
+				b := types.NewBlockFromPB(&corepb.Block{
+					BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{
+						Number:     num,
+						Timestamp:  ts,
+						ParentHash: prevHash,
+					}},
+				})
+				bChain[i] = b
+				prevHash = b.Hash().Bytes()
+			}
+			bTip := bChain[len(bChain)-1]
+			aTip := aChain[len(aChain)-1]
+
+			cMid := types.NewBlockFromPB(&corepb.Block{
+				BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{
+					Number:     int64(prefixLen + 1),
+					Timestamp:  baseMs + tsC - 3_000,
+					ParentHash: aTip.Hash().Bytes(),
+				}},
+			})
+			cTip := types.NewBlockFromPB(&corepb.Block{
+				BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{
+					Number:     int64(prefixLen + 2),
+					Timestamp:  baseMs + tsC,
+					ParentHash: cMid.Hash().Bytes(),
+				}},
+			})
+			cNext := types.NewBlockFromPB(&corepb.Block{
+				BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{
+					Number:     int64(prefixLen + 3),
+					Timestamp:  baseMs + tsValidExp,
+					ParentHash: cTip.Hash().Bytes(),
+				}},
+			})
+
+			txValid := makeTxWithExpiration(30, 200, baseMs+tsValidExp)
+			txExtra := makeTxWithExpiration(31, 300, baseMs+9_500_000)
+			txValidSize := int64(proto.Size(txValid.Proto()))
+			liveNow := time.UnixMilli(baseMs + tsB + 2_000)
+
+			for _, tc := range []struct {
+				name string
+				opt  Option
+			}{
+				{"default_stale_prune", nil},
+				{"maxSize", WithMaxSize(1)},
+				{"maxBytes", WithMaxBytes(txValidSize)},
+			} {
+				curNow := liveNow
+				var opts []Option
+				if tc.opt != nil {
+					opts = append(opts, tc.opt)
+				}
+				opts = append(opts, WithNowFunc(func() time.Time { return curNow }))
+				pool := New(opts...)
+
+				// 1. Apply A1..A{prefixLen}, then Switch 1 (A -> B1..B{prefixLen+1}).
+				for _, b := range aChain {
+					pool.OnBlock(b)
+				}
+				for _, b := range bChain {
+					pool.OnBlock(b)
+				}
+				if pool.maxHeadNum != uint64(bLen) || pool.forkReplayActive {
+					t.Fatalf("%s: after Switch 1 (maxHeadNum=%d, forkReplayActive=%v), want (%d, false)",
+						tc.name, pool.maxHeadNum, pool.forkReplayActive, bLen)
+				}
+
+				// 2. Switch 2 replays A1..A{prefixLen} and pauses right before C_{prefixLen+1}.
+				for _, b := range aChain {
+					pool.OnBlock(b)
+				}
+				if prefixLen == seenHeadHashCap {
+					if _, stillSeen := pool.seenHeadSet[bTip.Hash()]; stillSeen {
+						t.Fatalf("%s: precondition failed: expected B%d to be evicted from %d-entry seenHeadRing",
+							tc.name, bLen, seenHeadHashCap)
+					}
+				}
+				if pool.maxHeadNum != uint64(bLen) || !pool.forkReplayActive {
+					t.Fatalf("%s: during Switch 2 replay (maxHeadNum=%d, forkReplayActive=%v), want (%d, true)",
+						tc.name, pool.maxHeadNum, pool.forkReplayActive, bLen)
+				}
+
+				genBefore := pool.headGen
+				if err := pool.Add(txValid); err != nil {
+					t.Fatalf("%s: Add txValid: %v", tc.name, err)
+				}
+
+				// 3. Delayed Switch-1 ReorgRePush([A...], [B...]) resumes AFTER B{bLen} was evicted!
+				_ = pool.ReorgRePush(aChain, bChain, nil)
+				if pool.lastHeadHash != aTip.Hash() || pool.headGen != genBefore {
+					t.Fatalf("%s: delayed Switch-1 ReorgRePush overtook ring-overflow replay: hash=%x gen=%d (want A%d=%x gen=%d)",
+						tc.name, pool.lastHeadHash, pool.headGen, prefixLen, aTip.Hash(), genBefore)
+				}
+				if evicted := pool.PruneExpired(baseMs + tsB); evicted != 0 {
+					t.Fatalf("%s: stale PruneExpired(tsB) evicted %d, want 0", tc.name, evicted)
+				}
+				if pool.Get(txValid.Hash()) == nil {
+					t.Fatalf("%s: txValid evicted by stale PruneExpired(tsB)", tc.name)
+				}
+				if tc.opt != nil {
+					curNow = curNow.Add(poolFullOnDemandSweepInterval + time.Second)
+					if err := pool.Add(txExtra); err != ErrPoolFull {
+						t.Fatalf("%s: full-pool Add = %v, want ErrPoolFull", tc.name, err)
+					}
+					if pool.Get(txValid.Hash()) == nil {
+						t.Fatalf("%s: full-pool Add falsely evicted txValid", tc.name)
+					}
+				}
+
+				// 4. Pausing after OnBlock(cMid) (height == maxHeadNum) MUST STILL keep forkReplayActive=true and fence Switch-1.
+				pool.OnBlock(cMid)
+				if !pool.forkReplayActive || pool.maxHeadNum != uint64(bLen) {
+					t.Fatalf("%s: after cMid (maxHeadNum=%d, forkReplayActive=%v), want (%d, true)",
+						tc.name, pool.maxHeadNum, pool.forkReplayActive, bLen)
+				}
+				genAtCMid := pool.headGen
+				_ = pool.ReorgRePush(aChain, bChain, nil)
+				if pool.lastHeadHash != cMid.Hash() || pool.headGen != genAtCMid {
+					t.Fatalf("%s: delayed Switch-1 ReorgRePush clobbered cMid: hash=%x gen=%d", tc.name, pool.lastHeadHash, pool.headGen)
+				}
+
+				// 5. Finishing OnBlock(cTip) advances maxHeadNum and clears forkReplayActive; txValid survives, then cNext evicts it.
+				pool.OnBlock(cTip)
+				if pool.maxHeadNum != uint64(prefixLen+2) || pool.forkReplayActive {
+					t.Fatalf("%s: after cTip (maxHeadNum=%d, forkReplayActive=%v), want (%d, false)",
+						tc.name, pool.maxHeadNum, pool.forkReplayActive, prefixLen+2)
+				}
+				if pool.Get(txValid.Hash()) == nil {
+					t.Fatalf("%s: txValid missing after OnBlock(cTip)", tc.name)
+				}
+				pool.OnBlock(cNext)
+				if pool.Get(txValid.Hash()) != nil {
+					t.Fatalf("%s: txValid not evicted on cNext (tsValidExp)", tc.name)
+				}
+			}
+
+			// Verify candidate re-admission remains independent after ring eviction fences head reset.
+			poolCand := New(WithNowFunc(func() time.Time { return liveNow }))
+			for _, b := range aChainWithTx {
+				poolCand.OnBlock(b)
+			}
+			for _, b := range bChain {
+				poolCand.OnBlock(b)
+			}
+			for _, b := range aChain {
+				poolCand.OnBlock(b)
+			}
+			genCand := poolCand.headGen
+			if reAdded := poolCand.ReorgRePush(aChainWithTx, bChain, nil); reAdded != 1 {
+				t.Fatalf("ring-eviction fenced ReorgRePush reAdded = %d, want 1", reAdded)
+			}
+			if poolCand.Get(droppedCandidate.Hash()) == nil {
+				t.Fatal("ring-eviction fenced ReorgRePush failed to re-admit droppedCandidate")
+			}
+			if poolCand.lastHeadHash != aTip.Hash() || poolCand.headGen != genCand {
+				t.Fatalf("ring-eviction fenced ReorgRePush mutated head/gen: hash=%x gen=%d", poolCand.lastHeadHash, poolCand.headGen)
+			}
+		})
+	}
 }
 
 // TestTxPool_MaxBytesEnforcementAndAccounting verifies CHAIN-19:

@@ -854,38 +854,75 @@ func TestConformance_DiffCCatchesUnapprovedDPStrings(t *testing.T) {
 		}
 
 		// End-to-end ReplayRange regression: malformed "dpStringsEncoding": null
-		// combined with allowlisted dp:energy_fee MUST fail closed with dpStringsEncoding
-		// even when dpStrings values themselves match.
-		nullEncObj := make(map[string]json.RawMessage, len(legacyLitObj)+1)
-		for k, v := range legacyLitObj {
-			nullEncObj[k] = v
+		// combined with allowlisted dp:energy_fee MUST fail closed with
+		// dpStringsEncoding even when ALL dpStrings values are identical plain
+		// printable ASCII (testing the null marker independently of any binary
+		// or hex:-prefix ambiguity).
+		printDir := t.TempDir()
+		printSeed := Seed{
+			Schema:       SchemaVersion,
+			StartHeight:  100,
+			DynamicProps: map[string]int64{"witness_pay_per_block": 32_000_000, "energy_fee": 100},
+			DynamicPropsHex: map[string]string{
+				"active_default_operations": hex.EncodeToString([]byte("ops")),
+				"available_contract_type":   hex.EncodeToString([]byte("types")),
+				"raw_bitmap":                hex.EncodeToString([]byte("ok")),
+			},
+			Accounts:         []SeedAccount{{Address: mixWitnessHex, Balance: 1000, AccountType: 0}},
+			ClosureAddresses: []string{mixWitnessHex},
+		}
+		printSeedPath := filepath.Join(printDir, "seed.json")
+		writeJSON(t, printSeedPath, printSeed)
+		printLoaded, err := LoadSeed(printSeedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := core.ProcessBlock(printLoaded.StateDB, printLoaded.DynProps, mixBlk, printLoaded.DiskDB,
+			[]tcommon.Address{mixWitness}, 0, false); err != nil {
+			t.Fatal(err)
+		}
+		printDigestB := DigestB(printLoaded.StateDB, printLoaded.DiskDB, printLoaded.Closure, printLoaded.DynProps)
+		printDiagC := DigestC(printLoaded.StateDB, printLoaded.DiskDB, printLoaded.Closure, printLoaded.DynProps)
+		var nullEncObj map[string]json.RawMessage
+		if err := json.Unmarshal(printDiagC, &nullEncObj); err != nil {
+			t.Fatal(err)
 		}
 		nullEncObj["dpStringsEncoding"] = json.RawMessage(`null`)
 		nullEncDiag, err := json.Marshal(nullEncObj)
 		if err != nil {
 			t.Fatal(err)
 		}
-		nullOraclePath := filepath.Join(litDir, "oracle_null_enc.ndjson")
+		// Replay seed mutates ONLY allowlisted dp:energy_fee (all dpStrings remain identical printable ASCII).
+		printSeed.DynamicProps["energy_fee"] = 420
+		writeJSON(t, printSeedPath, printSeed)
+		printBlocksPath := filepath.Join(printDir, "blocks.bin")
+		if err := WriteBlocks(printBlocksPath, []*types.Block{mixBlk}); err != nil {
+			t.Fatal(err)
+		}
+		nullOraclePath := filepath.Join(printDir, "oracle_null_enc.ndjson")
 		if err := WriteOracle(nullOraclePath, []OracleEntry{{
 			BlockNum: 100,
-			DigestB:  hex.EncodeToString(litDigestB[:]),
+			DigestB:  hex.EncodeToString(printDigestB[:]),
 			DiagC:    nullEncDiag,
 		}}); err != nil {
 			t.Fatal(err)
 		}
+		printAllowPath := filepath.Join(printDir, "allowlist.json")
+		writeJSON(t, printAllowPath, []AllowlistEntry{{BlockNum: 100, Field: "dp:energy_fee", Reason: "allow int dp only"}})
+
 		nullRep, err := ReplayRange(context.Background(), ReplayConfig{
-			RangeName:       "test-fail-closed-null-encoding",
-			SeedPath:        litSeedPath,
-			BlocksPath:      litBlocksPath,
+			RangeName:       "test-fail-closed-null-encoding-all-printable",
+			SeedPath:        printSeedPath,
+			BlocksPath:      printBlocksPath,
 			OraclePath:      nullOraclePath,
-			AllowlistPath:   litAllowPath,
+			AllowlistPath:   printAllowPath,
 			ActiveWitnesses: []tcommon.Address{mixWitness},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if nullRep.Passed {
-			t.Fatal("ReplayRange silently passed malformed \"dpStringsEncoding\": null with allowlisted dp:energy_fee")
+			t.Fatal("ReplayRange silently passed malformed \"dpStringsEncoding\": null with all-printable dpStrings and allowlisted dp:energy_fee")
 		}
 		var sawEncDiff bool
 		for _, fd := range nullRep.FirstFailure.FieldDiffs {

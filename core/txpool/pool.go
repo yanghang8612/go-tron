@@ -102,6 +102,8 @@ type TxPool struct {
 	lastHeadTimeMs      int64
 	lastHeadNum         uint64
 	lastHeadHash        tcommon.Hash
+	maxHeadNum          uint64
+	forkReplayActive    bool
 	headGen             uint64
 	seenHeadRing        []tcommon.Hash
 	seenHeadPos         int
@@ -419,18 +421,23 @@ func (pool *TxPool) ReorgRePush(dropped, applied []*types.Block, validateFn func
 	}
 	if newTip != nil {
 		pool.mu.Lock()
-		// Fence delayed async ReorgRePush callbacks: once a tip hash has already
-		// been observed via OnBlock (or an earlier ReorgRePush), a late callback
-		// for that tip must NEVER reinstall it or bump headGen—even if a later
-		// fork temporarily reuses a block from dropped (e.g. A1 -> B1,B2 -> A1,C2,C3).
+		// Fence delayed async ReorgRePush callbacks across arbitrarily long forks:
+		// 1) If newTip was already observed in seenHeadSet or matches current head,
+		//    the callback is a pure no-op on head/headGen.
+		// 2) If newTip is below the pool's canonical high-water mark maxHeadNum—or
+		//    at maxHeadNum while the pool is actively replaying a fork prefix—this
+		//    callback is strictly obsolete even if seenHeadRing evicted newTip on a
+		//    >1024-block reorg.
 		_, seenTip := pool.seenHeadSet[newTip.Hash()]
 		alreadySeenNewTip := newTip.Number() > 0 && newTip.Hash() != (tcommon.Hash{}) && seenTip
 		alreadyAtNewTip := newTip.Number() > 0 &&
 			pool.lastHeadNum == newTip.Number() &&
 			pool.lastHeadHash == newTip.Hash() &&
 			pool.lastHeadTimeMs == newTip.Timestamp()
+		staleHeightOrReplay := newTip.Number() > 0 &&
+			(newTip.Number() < pool.maxHeadNum || (newTip.Number() == pool.maxHeadNum && pool.forkReplayActive))
 		shouldReset := false
-		if !alreadySeenNewTip && !alreadyAtNewTip {
+		if !alreadySeenNewTip && !alreadyAtNewTip && !staleHeightOrReplay {
 			if pool.lastHeadNum == 0 {
 				shouldReset = true
 			} else if pool.lastHeadHash != (tcommon.Hash{}) {
@@ -453,6 +460,10 @@ func (pool *TxPool) ReorgRePush(dropped, applied []*types.Block, validateFn func
 		if shouldReset {
 			pool.lastHeadTimeMs = newTip.Timestamp()
 			if newTip.Number() > 0 {
+				if newTip.Number() > pool.maxHeadNum {
+					pool.maxHeadNum = newTip.Number()
+					pool.forkReplayActive = false
+				}
 				pool.lastHeadNum = newTip.Number()
 				pool.lastHeadHash = newTip.Hash()
 				pool.recordSeenHeadHashLocked(newTip.Hash())
@@ -540,6 +551,12 @@ func (pool *TxPool) recordCanonicalHeadLocked(blockNum uint64, blockHash, parent
 		pool.lastHeadTimeMs = blockTimeMs
 	}
 	if blockNum > 0 {
+		if blockNum > pool.maxHeadNum {
+			pool.maxHeadNum = blockNum
+			pool.forkReplayActive = false
+		} else {
+			pool.forkReplayActive = true
+		}
 		pool.lastHeadNum = blockNum
 		pool.lastHeadHash = blockHash
 		pool.recordSeenHeadHashLocked(blockHash)
