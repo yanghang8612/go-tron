@@ -58,8 +58,21 @@ func (r *PersistentHistoryReader) materializeHistoricalAccountAux(pb *corepb.Acc
 			// Preserve the generic compatibility path for test or external cold
 			// readers that have not implemented owner-prefix history seeks.
 			if err := r.coldHistory.IterateStateDomainChanges(targetTxNum+1, headTxNum, func(change *rawdb.StateDomainChange) (bool, error) {
-				if change.FlatDomain == rawdb.StateFlatDomainKVLatest && change.Owner == owner && isAccountSplitDomain(change.Domain) {
+				if change != nil && change.FlatDomain == rawdb.StateFlatDomainKVLatest && change.Owner == owner && change.Generation == generation && isAccountSplitDomain(change.Domain) {
 					candidates[change.Domain][string(change.Key)] = struct{}{}
+				}
+				return true, nil
+			}); err != nil {
+				return err
+			}
+		}
+		// Include hot StateDomainChange entries in (targetTxNum, headTxNum] so
+		// split-domain keys mutated or deleted above the cold frontier are not
+		// missed when reconstructing historical account state.
+		for _, domain := range accountSplitDomains {
+			if err := r.iterateHotStateDomainChangesByPrefix(targetTxNum, headTxNum, owner, generation, domain, nil, func(change *rawdb.StateDomainChange) (bool, error) {
+				if change != nil && change.FlatDomain == rawdb.StateFlatDomainKVLatest && change.Owner == owner && change.Generation == generation && change.Domain == domain {
+					candidates[domain][string(change.Key)] = struct{}{}
 				}
 				return true, nil
 			}); err != nil {
@@ -68,18 +81,14 @@ func (r *PersistentHistoryReader) materializeHistoricalAccountAux(pb *corepb.Acc
 		}
 	}
 	if r.coldHistory != nil {
-		currentGeneration, exists, err := r.hotLatest().KVGeneration(owner)
-		if err != nil {
-			return err
-		}
-		if exists {
-			for _, domain := range accountSplitDomains {
-				if err := rawdb.IterateStateKVLatest(r.db, owner, currentGeneration, domain, nil, func(key, _ []byte) (bool, error) {
-					candidates[domain][string(key)] = struct{}{}
-					return true, nil
-				}); err != nil {
-					return err
-				}
+		// Generation-0 accounts have no physical KVGeneration row; always scan
+		// hot StateKVLatest directly for the requested historical generation.
+		for _, domain := range accountSplitDomains {
+			if err := rawdb.IterateStateKVLatest(r.db, owner, generation, domain, nil, func(key, _ []byte) (bool, error) {
+				candidates[domain][string(key)] = struct{}{}
+				return true, nil
+			}); err != nil {
+				return err
 			}
 		}
 	}
@@ -90,6 +99,14 @@ func (r *PersistentHistoryReader) materializeHistoricalAccountAux(pb *corepb.Acc
 				return true, nil
 			}); err != nil {
 				return err
+			}
+			if headTxNum != targetTxNum {
+				if err := boundary.IterateKVLatestPrefix(domain, owner, generation, nil, headTxNum, func(key, _ []byte) (bool, error) {
+					candidates[domain][string(key)] = struct{}{}
+					return true, nil
+				}); err != nil {
+					return err
+				}
 			}
 		}
 	}

@@ -479,34 +479,38 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 		stats.DeletedStateCodeRows = deletedCodeRows
 	}
 
-	checkpointCfg, err := latestDomainConfig(snapshots.SegmentDatasetCommitmentCheckpoint)
-	if err != nil {
-		return Stats{}, err
-	}
-	if checkpointCfg.IterateHotCommitmentCheckpoints == nil || checkpointCfg.DeleteHotCommitmentCheckpoint == nil {
-		return Stats{}, errors.New("pruning: missing commitment checkpoint lifecycle hooks")
-	}
-	checkpointStore, flushCheckpoints := newPruneBatchStore(w.DB)
-	var commitmentBlocks []uint64
-	if err := checkpointCfg.IterateHotCommitmentCheckpoints(checkpointStore, func(cp *rawdb.StateCommitmentCheckpoint) (bool, error) {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		if !w.Policy.RetainReorgData(cp.BlockNum, headNum) {
-			commitmentBlocks = append(commitmentBlocks, cp.BlockNum)
-		}
-		return true, nil
-	}); err != nil {
-		return Stats{}, err
-	}
-	for _, blockNum := range commitmentBlocks {
-		if err := checkpointCfg.DeleteHotCommitmentCheckpoint(checkpointStore, blockNum); err != nil {
+	if w.Policy.Mode != ModeArchive {
+		checkpointCfg, err := latestDomainConfig(snapshots.SegmentDatasetCommitmentCheckpoint)
+		if err != nil {
 			return Stats{}, err
 		}
-		stats.DeletedCommitmentCheckpoints++
-	}
-	if err := flushCheckpoints(); err != nil {
-		return Stats{}, fmt.Errorf("pruning: flush commitment checkpoint delete batch: %w", err)
+		if checkpointCfg.IterateHotCommitmentCheckpoints == nil || checkpointCfg.DeleteHotCommitmentCheckpoint == nil {
+			return Stats{}, errors.New("pruning: missing commitment checkpoint lifecycle hooks")
+		}
+		checkpointStore, flushCheckpoints := newPruneBatchStore(w.DB)
+		var commitmentBlocks []uint64
+		if err := checkpointCfg.IterateHotCommitmentCheckpoints(checkpointStore, func(cp *rawdb.StateCommitmentCheckpoint) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if !w.Policy.RetainReorgData(cp.BlockNum, headNum) {
+				commitmentBlocks = append(commitmentBlocks, cp.BlockNum)
+			}
+			return true, nil
+		}); err != nil {
+			return Stats{}, err
+		}
+		for _, blockNum := range commitmentBlocks {
+			if err := checkpointCfg.DeleteHotCommitmentCheckpoint(checkpointStore, blockNum); err != nil {
+				return Stats{}, err
+			}
+			stats.DeletedCommitmentCheckpoints++
+		}
+		if err := flushCheckpoints(); err != nil {
+			return Stats{}, fmt.Errorf("pruning: flush commitment checkpoint delete batch: %w", err)
+		}
+	} else if err := ctx.Err(); err != nil {
+		return Stats{}, err
 	}
 	if err := w.writeSnapshotPruneProgress(headNum); err != nil {
 		return Stats{}, fmt.Errorf("pruning: write snapshot/prune stage progress: %w", err)
@@ -689,14 +693,12 @@ func (w Worker) pruneStateCodeRowsContext(ctx context.Context, db Store, headNum
 	// row. Once all eligible rows have been moved behind snapshot coverage,
 	// avoid rescanning the entire account history on every lifecycle pass.
 	var hotCodeHashes []common.Hash
-	hotCodeSet := make(map[common.Hash]struct{})
 	if err := codeCfg.IterateHotCodeHashes(db, func(hash common.Hash) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
 		if isMeaningfulCodeHash(hash) {
 			hotCodeHashes = append(hotCodeHashes, hash)
-			hotCodeSet[hash] = struct{}{}
 		}
 		return true, nil
 	}); err != nil {
@@ -730,7 +732,6 @@ func (w Worker) pruneStateCodeRowsContext(ctx context.Context, db Store, headNum
 		return 0, nil
 	}
 	hotCodeHashes = coveredHotCodeHashes
-	hotCodeSet = coveredHotCodeSet
 	refs := make(codeHashRefs)
 	if err := accountCfg.IterateHotAccountLatest(db, nil, func(row rawdb.StateAccountLatestRow) (bool, error) {
 		if err := ctx.Err(); err != nil {
@@ -740,7 +741,7 @@ func (w Worker) pruneStateCodeRowsContext(ctx context.Context, db Store, headNum
 		if err != nil {
 			return false, fmt.Errorf("pruning: decode account latest %x: %w", row.Owner, err)
 		}
-		if _, ok := hotCodeSet[hash]; ok {
+		if _, ok := coveredHotCodeSet[hash]; ok {
 			refs.add(hash, headTxNum)
 		}
 		return true, nil
@@ -752,13 +753,19 @@ func (w Worker) pruneStateCodeRowsContext(ctx context.Context, db Store, headNum
 	if !ok {
 		return 0, errors.New("pruning: missing state-domain history config")
 	}
-	if err := collectHotHistoryCodeHashesFiltered(ctx, historyCfg, db, refs, hotCodeSet); err != nil {
+	if err := collectHotHistoryCodeHashesFiltered(ctx, historyCfg, db, refs, coveredHotCodeSet); err != nil {
 		return 0, err
 	}
 
 	// CodeDomain is immutable and GetCodeAtOrBefore keeps older segments
-	// visible. Coverage at the earliest possible reference therefore covers
-	// every later reference and lets the common case skip cold-history decode.
+	// visible. Coverage at the earliest possible reference (VisibleTxStart or
+	// an even earlier hot reference) guarantees every historical query can
+	// resolve the code hash without hot Pebble rows. A referenced hash whose
+	// CodeDomain snapshot starts after VisibleTxStart (e.g. FromTxNum >
+	// VisibleTxStart) must NOT be deleted because AccountLatest and
+	// StateDomainChange.Prev records remain valid back to VisibleTxStart.
+	// Unreferenced hot hashes still need a cold-history check before orphan
+	// deletion.
 	fullyCovered := make(map[common.Hash]struct{})
 	coldWanted := make(map[common.Hash]struct{})
 	for _, hash := range hotCodeHashes {
@@ -766,7 +773,8 @@ func (w Worker) pruneStateCodeRowsContext(ctx context.Context, db Store, headNum
 			return 0, err
 		}
 		earliest := manifest.VisibleTxStart
-		if hotTxNum, ok := refs[hash]; ok && hotTxNum < earliest {
+		hotTxNum, hotReferenced := refs[hash]
+		if hotReferenced && hotTxNum < earliest {
 			earliest = hotTxNum
 		}
 		covered, err := codeHashAvailableInSnapshot(mgr, hash, earliest)
@@ -775,7 +783,9 @@ func (w Worker) pruneStateCodeRowsContext(ctx context.Context, db Store, headNum
 		}
 		if covered {
 			fullyCovered[hash] = struct{}{}
-		} else {
+		} else if !hotReferenced {
+			// Not yet referenced in hot state; check cold history to determine
+			// whether this hash is a truly unreferenced orphan covered at head.
 			coldWanted[hash] = struct{}{}
 		}
 	}
@@ -794,17 +804,13 @@ func (w Worker) pruneStateCodeRowsContext(ctx context.Context, db Store, headNum
 			deleteHashes = append(deleteHashes, hash)
 			continue
 		}
-		earliestTxNum, referenced := refs[hash]
-		if !referenced {
-			earliestTxNum = headTxNum
+		if _, referenced := refs[hash]; referenced {
+			// Referenced hashes not covered at min(VisibleTxStart, earliestRef)
+			// must retain their hot CodeDomain row.
+			continue
 		}
-		covered, err := codeHashAvailableInSnapshot(mgr, hash, earliestTxNum)
-		if err != nil {
-			return 0, err
-		}
-		if covered {
-			deleteHashes = append(deleteHashes, hash)
-		}
+		// Completely unreferenced orphan hash (already verified covered at headTxNum).
+		deleteHashes = append(deleteHashes, hash)
 	}
 	for _, hash := range deleteHashes {
 		if err := codeCfg.DeleteHotCode(db, hash); err != nil {
