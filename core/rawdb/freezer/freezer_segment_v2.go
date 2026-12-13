@@ -74,6 +74,7 @@ type v2SegmentReader struct {
 	kind          string
 	path          string
 	file          *os.File
+	openInfo      os.FileInfo
 	size          uint64
 	start         uint64
 	count         uint64
@@ -1448,7 +1449,7 @@ func openV2Segment(path, kind string) (*v2SegmentReader, error) {
 		return fail(err)
 	}
 	reader := &v2SegmentReader{
-		kind: kind, path: path, file: file, size: uint64(info.Size()),
+		kind: kind, path: path, file: file, openInfo: info, size: uint64(info.Size()),
 		start: start, count: count, frameBlocks: frameBlocks,
 		codec: codec, dictionary: dictionary, dictionaryID: v2DictionaryID(start),
 		frames: make([]v2FrameEntry, frameCount),
@@ -1956,43 +1957,45 @@ func publishV2ManifestWithRenamed(base string, manifest v2Manifest) (renamed boo
 // Zstd decompression with segment dictionary, exact uncompressed length match,
 // and exact record-boundary framing) so no unreadable or corrupt segment can
 // ever pass V1 reclamation or restart cleanup.
-var v2PersistentVerifyFrameCount atomic.Uint64
+var (
+	v2PersistentVerifyFrameCount       atomic.Uint64
+	v2PersistentVerifyHeaderTableBytes atomic.Uint64
+	v2PersistentVerifyAfterFrameHook   func(frameIdx int)
+)
 
 func verifyV2SegmentFileIntegrity(path, kind string, wantStart, wantCount uint64, wantFrameBlocks uint32) error {
 	return verifyV2SegmentFileIntegrityChecked(path, kind, wantStart, wantCount, wantFrameBlocks, false)
 }
 
 func verifyV2SegmentFileIntegrityChecked(path, kind string, wantStart, wantCount uint64, wantFrameBlocks uint32, requireNonEmptyRecordZero bool) error {
-	return verifyV2SegmentFileRangeIntegrity(context.Background(), path, kind, wantStart, wantCount, wantFrameBlocks, wantStart, wantStart+wantCount, requireNonEmptyRecordZero, false)
+	return verifyV2SegmentFileRangeIntegrity(context.Background(), path, kind, wantStart, wantCount, wantFrameBlocks, wantStart, wantStart+wantCount, requireNonEmptyRecordZero, false, nil)
 }
 
-// verifyV2SegmentFileRangeIntegrity verifies structural metadata and performs
-// uncached frame decompression + CRC32C verification ONLY for frames
-// intersecting [checkFrom, checkTo) clamped to [wantStart, wantStart+wantCount),
-// checking ctx cancellation between frames (R24-P1-1, R24-P1-3, R24-P2-9).
-func verifyV2SegmentFileRangeIntegrity(
+// verifyV2ReaderRangeIntegrity performs strictly uncached frame reads (via
+// reader.file.ReadAt, bypassing v2Store frame cache), CRC32C checks, Zstd
+// decompression, and optional per-row inspection ONLY for frames intersecting
+// [checkFrom, checkTo), reusing the already-authenticated structural metadata
+// (frame table + dictionary) held by reader (R25-P2-6).
+func verifyV2ReaderRangeIntegrity(
 	ctx context.Context,
-	path, kind string,
-	wantStart, wantCount uint64,
-	wantFrameBlocks uint32,
+	reader *v2SegmentReader,
+	store *v2Store,
 	checkFrom, checkTo uint64,
 	requireNonEmptyRecordZero bool,
 	requireStateRootLen bool,
+	inspectRow func(blockNum uint64, data []byte) error,
 ) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 	}
-	reader, err := openV2Segment(path, kind)
-	if err != nil {
-		return err
+	if reader == nil || reader.file == nil {
+		return errClosed
 	}
-	defer reader.Close()
-	if reader.start != wantStart || reader.count != wantCount || reader.frameBlocks != wantFrameBlocks {
-		return fmt.Errorf("ancient V2 segment %s geometry (%d,%d,%d) does not match manifest (%d,%d,%d)",
-			path, reader.start, reader.count, reader.frameBlocks, wantStart, wantCount, wantFrameBlocks)
-	}
+	wantStart := reader.start
+	wantCount := reader.count
+	wantFrameBlocks := reader.frameBlocks
 	segEnd := wantStart + wantCount
 	effFrom := checkFrom
 	if effFrom < wantStart {
@@ -2013,16 +2016,41 @@ func verifyV2SegmentFileRangeIntegrity(
 	if lastFrame >= len(reader.frames) {
 		lastFrame = len(reader.frames) - 1
 	}
-	var decoder *zstd.Decoder
+	var (
+		decoder      *zstd.Decoder
+		closeDecoder bool
+		dictEntry    *v2DictDecoder
+		err          error
+	)
 	if len(reader.dictionary) != 0 {
-		decoder, err = newV2SegmentDictDecoder(reader)
+		if store != nil {
+			dictEntry, err = store.acquireDictDecoder(reader)
+			if err != nil {
+				return fmt.Errorf("acquire ancient V2 dict decoder for %s: %w", reader.path, err)
+			}
+			defer dictEntry.unref()
+			decoder = dictEntry.decoder
+		} else {
+			decoder, err = newV2SegmentDictDecoder(reader)
+			if err != nil {
+				return fmt.Errorf("create ancient V2 decoder for %s: %w", reader.path, err)
+			}
+			closeDecoder = true
+		}
 	} else {
-		decoder, err = newV2Decoder()
+		if store != nil && store.decoder != nil {
+			decoder = store.decoder
+		} else {
+			decoder, err = newV2Decoder()
+			if err != nil {
+				return fmt.Errorf("create ancient V2 decoder for %s: %w", reader.path, err)
+			}
+			closeDecoder = true
+		}
 	}
-	if err != nil {
-		return fmt.Errorf("create ancient V2 decoder for %s: %w", path, err)
+	if closeDecoder {
+		defer decoder.Close()
 	}
-	defer decoder.Close()
 	var buf []byte
 	for i := firstFrame; i <= lastFrame; i++ {
 		if ctx != nil {
@@ -2031,7 +2059,7 @@ func verifyV2SegmentFileRangeIntegrity(
 			}
 		}
 		frame := reader.frames[i]
-		if err := validateV2FrameLimits(path, frame); err != nil {
+		if err := validateV2FrameLimits(reader.path, frame); err != nil {
 			return err
 		}
 		need := int(frame.compressedLen)
@@ -2046,26 +2074,67 @@ func verifyV2SegmentFileRangeIntegrity(
 			return err
 		}
 		if uint32(len(decoded.records)) != frame.records {
-			return fmt.Errorf("ancient V2 segment %s frame %d decoded %d records, want %d", path, i, len(decoded.records), frame.records)
+			return fmt.Errorf("ancient V2 segment %s frame %d decoded %d records, want %d", reader.path, i, len(decoded.records), frame.records)
 		}
 		if requireNonEmptyRecordZero && i == 0 && (len(decoded.records) == 0 || decoded.records[0].end == decoded.records[0].start) {
-			return fmt.Errorf("ancient V2 segment %s record 0 payload is empty", path)
+			return fmt.Errorf("ancient V2 segment %s record 0 payload is empty", reader.path)
 		}
-		if requireStateRootLen {
+		if requireStateRootLen || inspectRow != nil {
 			frameStartBlock := wantStart + uint64(i)*uint64(wantFrameBlocks)
 			for rIdx, rec := range decoded.records {
 				blockNum := frameStartBlock + uint64(rIdx)
 				if blockNum < effFrom || blockNum >= effTo {
 					continue
 				}
-				recLen := rec.end - rec.start
-				if recLen != 0 && recLen != 32 {
-					return fmt.Errorf("ancient V2 segment %s state_roots[%d] has invalid length %d, want 0 or 32", path, blockNum, recLen)
+				rowBytes := decoded.data[rec.start:rec.end]
+				if requireStateRootLen && len(rowBytes) != 0 && len(rowBytes) != 32 {
+					return fmt.Errorf("ancient V2 segment %s state_roots[%d] has invalid length %d, want 0 or 32", reader.path, blockNum, len(rowBytes))
+				}
+				if inspectRow != nil {
+					if err := inspectRow(blockNum, rowBytes); err != nil {
+						return err
+					}
 				}
 			}
 		}
+		if v2PersistentVerifyAfterFrameHook != nil {
+			v2PersistentVerifyAfterFrameHook(i)
+		}
 	}
 	return nil
+}
+
+// verifyV2SegmentFileRangeIntegrity verifies structural metadata and performs
+// uncached frame decompression + CRC32C verification ONLY for frames
+// intersecting [checkFrom, checkTo) clamped to [wantStart, wantStart+wantCount),
+// checking ctx cancellation between frames (R24-P1-1, R24-P1-3, R24-P2-9,
+// R25-P2-6).
+func verifyV2SegmentFileRangeIntegrity(
+	ctx context.Context,
+	path, kind string,
+	wantStart, wantCount uint64,
+	wantFrameBlocks uint32,
+	checkFrom, checkTo uint64,
+	requireNonEmptyRecordZero bool,
+	requireStateRootLen bool,
+	inspectRow func(blockNum uint64, data []byte) error,
+) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	reader, err := openV2Segment(path, kind)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	v2PersistentVerifyHeaderTableBytes.Add(uint64(v2HeaderSize) + uint64(len(reader.frames))*uint64(v2FrameEntrySize) + uint64(len(reader.dictionary)))
+	if reader.start != wantStart || reader.count != wantCount || reader.frameBlocks != wantFrameBlocks {
+		return fmt.Errorf("ancient V2 segment %s geometry (%d,%d,%d) does not match manifest (%d,%d,%d)",
+			path, reader.start, reader.count, reader.frameBlocks, wantStart, wantCount, wantFrameBlocks)
+	}
+	return verifyV2ReaderRangeIntegrity(ctx, reader, nil, checkFrom, checkTo, requireNonEmptyRecordZero, requireStateRootLen, inspectRow)
 }
 
 func (s *v2Store) evictSegmentCache(removed map[*v2SegmentReader]struct{}) {
@@ -2311,12 +2380,24 @@ func verifyRewrittenTxInfoReplacement(base string, start, count uint64, frameBlo
 	return newInfo, nil
 }
 
-// verifyV2PublishedManifestAndPayloads re-verifies persisted manifest presence,
-// regular-file identity, geometry, and exact table filenames (and optionally
-// full compressed-payload integrity across every table) after external
-// prerequisites such as BeforeTransactionIndexPublish before incremental live
-// installation (R24-P1-5).
-func verifyV2PublishedManifestAndPayloads(base string, manifest v2Manifest, verifyPayloads bool) error {
+// verifyV2PublishedManifestAndPayloads re-verifies persisted durable tail
+// selection (v2/tail.json), manifest presence, regular-file identity, geometry,
+// and exact table filenames (and optionally full compressed-payload integrity
+// across every table) after external prerequisites such as
+// BeforeTransactionIndexPublish before exposing live installation or head
+// advancement (R24-P1-5, R25-P1-7).
+func verifyV2PublishedManifestAndPayloads(base string, manifest v2Manifest, expectedTail, expectedCovBefore uint64, verifyPayloads bool) error {
+	tailState, hasTail, err := readV2TailState(base)
+	if err != nil {
+		return fmt.Errorf("verify published ancient V2 tail state: %w", err)
+	}
+	if expectedTail > 0 && !hasTail {
+		return fmt.Errorf("verify published ancient V2 tail state: missing persisted tail record for installed tail %d", expectedTail)
+	}
+	if hasTail && (tailState.Tail != expectedTail || tailState.Head > expectedCovBefore) {
+		return fmt.Errorf("verify published ancient V2 tail state: %w persisted tail [%d,%d) conflicts with live [%d,%d) for segment [%d,%d)",
+			ErrUnresolvedV2Publication, tailState.Tail, tailState.Head, expectedTail, expectedCovBefore, manifest.Start, manifest.Start+manifest.Count)
+	}
 	manifestName := v2ManifestName(manifest.Start, manifest.Count)
 	manifestPath := filepath.Join(base, "manifests", manifestName)
 	if err := rejectNonRegularPath(manifestPath); err != nil {
@@ -2440,6 +2521,22 @@ func AcquireV2ExpiryLeaseOnDisk(ancientDir string) (func(), error) {
 	return live.AcquireV2ExpiryLease()
 }
 
+// CanTruncateTailOnDisk verifies exclusive writer FLOCK on ancientDir,
+// resolves the registered live writable *Freezer instance, and runs its
+// non-mutating CanTruncateTail(targetTail) eligibility check. Callers wrapping
+// *Freezer behind adapters that expose AncientDatadir (such as cmd/gtron) can
+// call this under an acquired expiry lease without widening the adapter (R25-P2-4).
+func CanTruncateTailOnDisk(ancientDir string, targetTail uint64) error {
+	if err := CheckAncientDatadirWritableLock(ancientDir); err != nil {
+		return err
+	}
+	live := lookupOpenWritableFreezer(ancientDir)
+	if live == nil {
+		return fmt.Errorf("ancient datadir %q has no active writable freezer instance: %w", filepath.Clean(ancientDir), errReadOnly)
+	}
+	return live.CanTruncateTail(targetTail)
+}
+
 // VerifyPersistentRangeOnDisk verifies uncached persistent readability for
 // every retained block in [from, to) across tables on ancientDir. Returns
 // (true, nil) ONLY when the entire requested retained range [from, to) was
@@ -2453,6 +2550,126 @@ func VerifyPersistentRangeOnDisk(ancientDir string, from, to uint64, tables ...s
 // VerifyPersistentRangeOnDiskContext is the cancellable form of
 // VerifyPersistentRangeOnDisk.
 func VerifyPersistentRangeOnDiskContext(ctx context.Context, ancientDir string, from, to uint64, tables ...string) (bool, error) {
+	return verifyPersistentRangeOnDiskContext(ctx, ancientDir, from, to, tables, nil)
+}
+
+// VerifyPersistentStateRootsOnDiskContext verifies uncached persistent
+// readability for state_roots in [from, to) on ancientDir and invokes inspect
+// for every verified row with its uncached on-disk bytes (R25-P1-8).
+func VerifyPersistentStateRootsOnDiskContext(ctx context.Context, ancientDir string, from, to uint64, inspect func(blockNum uint64, ancientRoot []byte) error) (bool, error) {
+	return verifyPersistentRangeOnDiskContext(ctx, ancientDir, from, to, []string{"state_roots"}, inspect)
+}
+
+func loadV2ManifestIndexOnDisk(ctx context.Context, ancientDir string) (tail uint64, cov uint64, manifests []v2Manifest, present bool, err error) {
+	base := filepath.Join(ancientDir, "v2")
+	if _, statErr := os.Stat(base); errors.Is(statErr, os.ErrNotExist) {
+		return 0, 0, nil, false, nil
+	} else if statErr != nil {
+		return 0, 0, nil, false, statErr
+	}
+	tailState, hasTail, err := readV2TailState(base)
+	if err != nil {
+		return 0, 0, nil, false, err
+	}
+	if hasTail {
+		tail = tailState.Tail
+		cov = tailState.Tail
+	}
+	manifestDir := filepath.Join(base, "manifests")
+	durableV2CoverageScanCount.Add(1)
+	entries, err := os.ReadDir(manifestDir)
+	if errors.Is(err, os.ErrNotExist) {
+		if hasTail && cov < tailState.Head {
+			return 0, 0, nil, false, fmt.Errorf("ancient V2 manifests missing: tail %d head %d", tailState.Tail, tailState.Head)
+		}
+		return tail, cov, nil, hasTail, nil
+	}
+	if err != nil {
+		return 0, 0, nil, false, err
+	}
+	for _, entry := range entries {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return 0, 0, nil, false, err
+			}
+		}
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		manifestPath := filepath.Join(manifestDir, entry.Name())
+		if err := rejectNonRegularPath(manifestPath); err != nil {
+			return 0, 0, nil, false, fmt.Errorf("ancient V2 manifest %s: %w", manifestPath, err)
+		}
+		data, err := os.ReadFile(manifestPath)
+		if err != nil {
+			return 0, 0, nil, false, err
+		}
+		var manifest v2Manifest
+		if err := json.Unmarshal(data, &manifest); err != nil {
+			return 0, 0, nil, false, fmt.Errorf("decode ancient V2 manifest %s: %w", entry.Name(), err)
+		}
+		end, err := validateV2ManifestIdentity(entry.Name(), manifest)
+		if err != nil {
+			return 0, 0, nil, false, fmt.Errorf("invalid ancient V2 manifest %s: %w", entry.Name(), err)
+		}
+		if hasTail && end <= tailState.Tail {
+			continue
+		}
+		manifests = append(manifests, manifest)
+	}
+	sort.Slice(manifests, func(i, j int) bool { return manifests[i].Start < manifests[j].Start })
+	expected := tail
+	var tableSet map[string]struct{}
+	for _, m := range manifests {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return 0, 0, nil, false, err
+			}
+		}
+		if m.Start != expected {
+			return 0, 0, nil, false, fmt.Errorf("ancient V2 manifest gap: start %d, want %d", m.Start, expected)
+		}
+		if tableSet == nil {
+			tableSet = make(map[string]struct{}, len(m.Tables))
+			for k := range m.Tables {
+				tableSet[k] = struct{}{}
+			}
+		} else {
+			if len(m.Tables) != len(tableSet) {
+				return 0, 0, nil, false, fmt.Errorf("ancient V2 manifest at %d changes table set", m.Start)
+			}
+			for k := range tableSet {
+				if _, ok := m.Tables[k]; !ok {
+					return 0, 0, nil, false, fmt.Errorf("ancient V2 manifest at %d misses table %s", m.Start, k)
+				}
+			}
+		}
+		// Verify every referenced segment file in every active manifest exists
+		// as a regular file so restart-selectability is established without
+		// opening unrelated frame tables (R25-P1-2, R25-P2-6).
+		for kind, name := range m.Tables {
+			segPath := filepath.Join(base, kind, name)
+			st, exists, stErr := lstatRegularFile(segPath)
+			if stErr != nil {
+				return 0, 0, nil, false, fmt.Errorf("ancient V2 segment %s: %w", segPath, stErr)
+			}
+			if !exists {
+				return 0, 0, nil, false, fmt.Errorf("ancient V2 segment %s missing: %w", segPath, os.ErrNotExist)
+			}
+			if st.Size() < v2HeaderSize {
+				return 0, 0, nil, false, fmt.Errorf("ancient V2 segment %s truncated: size %d", segPath, st.Size())
+			}
+		}
+		expected = m.Start + m.Count
+	}
+	cov = expected
+	if hasTail && cov < tailState.Head {
+		return 0, 0, nil, false, fmt.Errorf("ancient V2 manifests incomplete: coverage %d < persisted head %d", cov, tailState.Head)
+	}
+	return tail, cov, manifests, hasTail || len(manifests) > 0, nil
+}
+
+func verifyPersistentRangeOnDiskContext(ctx context.Context, ancientDir string, from, to uint64, tables []string, inspectStateRoot func(blockNum uint64, ancientRoot []byte) error) (bool, error) {
 	if to <= from || len(tables) == 0 {
 		return true, nil
 	}
@@ -2462,61 +2679,71 @@ func VerifyPersistentRangeOnDiskContext(ctx context.Context, ancientDir string, 
 		}
 	}
 	if live := lookupOpenWritableFreezer(ancientDir); live != nil && !live.closed.Load() {
-		if err := live.VerifyPersistentRangeContext(ctx, from, to, tables...); err != nil {
+		if err := live.verifyPersistentRangeContext(ctx, from, to, tables, inspectStateRoot); err != nil {
 			return false, err
 		}
 		return true, nil
 	}
-	store, err := openV2Store(ancientDir)
+	// Directory-only fallback without a live registered *Freezer: validate
+	// manifest continuity and active table presence without opening unrelated
+	// segment frame tables, then verify ONLY intersecting frames of requested
+	// tables (R25-P1-2, R25-P2-6).
+	v2Tail, v2Cov, manifests, present, err := loadV2ManifestIndexOnDisk(ctx, ancientDir)
 	if err != nil {
-		return false, fmt.Errorf("open ancient V2 store for persistent verification: %w", err)
+		return false, fmt.Errorf("open ancient V2 manifests for persistent verification: %w", err)
 	}
-	if store != nil {
-		defer store.Close()
-	}
-	if store == nil || store.coverage == 0 {
+	if !present || v2Cov == 0 {
 		// No V2 coverage and no live writable *Freezer to verify V1 descriptors.
 		return false, nil
 	}
+	base := filepath.Join(ancientDir, "v2")
 	effFrom := from
-	if effFrom < store.tail {
-		effFrom = store.tail
+	if effFrom < v2Tail {
+		effFrom = v2Tail
 	}
 	effTo := to
-	if effTo > store.coverage {
-		effTo = store.coverage
+	if effTo > v2Cov {
+		effTo = v2Cov
 	}
 	if effTo > effFrom {
+		idx := sort.Search(len(manifests), func(i int) bool {
+			m := manifests[i]
+			if m.Count > math.MaxUint64-m.Start {
+				return true
+			}
+			return m.Start+m.Count > effFrom
+		})
 		for _, kind := range tables {
-			segs := store.segments[kind]
-			idx := sort.Search(len(segs), func(i int) bool {
-				s := segs[i]
-				if s.count > math.MaxUint64-s.start {
-					return true
-				}
-				return s.start+s.count > effFrom
-			})
 			covered := effFrom
-			for i := idx; i < len(segs); i++ {
+			for i := idx; i < len(manifests); i++ {
 				if ctx != nil {
 					if err := ctx.Err(); err != nil {
 						return false, err
 					}
 				}
-				seg := segs[i]
-				if seg.start >= effTo {
+				m := manifests[i]
+				if m.Start >= effTo {
 					break
 				}
-				if seg.start > covered {
-					return false, fmt.Errorf("ancient V2 table %s missing segment covering [%d,%d)", kind, covered, seg.start)
+				if m.Start > covered {
+					return false, fmt.Errorf("ancient V2 table %s missing segment covering [%d,%d)", kind, covered, m.Start)
 				}
-				reqNonEmptyZero := kind == "bodies" && from == 0 && seg.start == 0
+				name, ok := m.Tables[kind]
+				if !ok || name == "" {
+					return false, fmt.Errorf("ancient V2 manifest [%d,%d) missing table %s", m.Start, m.Start+m.Count, kind)
+				}
+				segPath := filepath.Join(base, kind, name)
+				reqNonEmptyZero := kind == "bodies" && from == 0 && m.Start == 0
 				reqStateRoot := kind == "state_roots"
-				if err := verifyV2SegmentFileRangeIntegrity(ctx, seg.path, kind, seg.start, seg.count, seg.frameBlocks, effFrom, effTo, reqNonEmptyZero, reqStateRoot); err != nil {
+				var rowInspector func(blockNum uint64, data []byte) error
+				if reqStateRoot {
+					rowInspector = inspectStateRoot
+				}
+				if err := verifyV2SegmentFileRangeIntegrity(ctx, segPath, kind, m.Start, m.Count, m.FrameBlocks, effFrom, effTo, reqNonEmptyZero, reqStateRoot, rowInspector); err != nil {
 					return false, err
 				}
-				if seg.start+seg.count > covered {
-					covered = seg.start + seg.count
+				if m.Start+m.Count > covered {
+					covered = m.Start + m.Count
 				}
 			}
 			if covered < effTo {
@@ -2524,8 +2751,8 @@ func VerifyPersistentRangeOnDiskContext(ctx context.Context, ancientDir string, 
 			}
 		}
 	}
-	if store.coverage < to {
-		// V2 portion verified clean, but V1 suffix [max(from, store.coverage), to)
+	if v2Cov < to {
+		// V2 portion verified clean, but V1 suffix [max(from, v2Cov), to)
 		// cannot be verified uncached without an open writable *Freezer.
 		return false, nil
 	}

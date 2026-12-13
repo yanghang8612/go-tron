@@ -145,6 +145,32 @@ func decodeV2(file *os.File) *freezerTableMeta {
 	}
 }
 
+// decodeMetaBytes decodes freezer table metadata from raw bytes without
+// touching any open file descriptor's seek cursor.
+func decodeMetaBytes(data []byte) (version uint16, virtualTail uint64, flushOffset int64, ok bool) {
+	if len(data) == 0 {
+		return 0, 0, 0, false
+	}
+	type v2Obj struct {
+		Version uint16
+		Tail    uint64
+		Offset  uint64
+	}
+	var o2 v2Obj
+	if err := rlp.Decode(bytes.NewReader(data), &o2); err == nil && o2.Version == freezerTableV2 && o2.Offset <= math.MaxInt64 {
+		return o2.Version, o2.Tail, int64(o2.Offset), true
+	}
+	type v1Obj struct {
+		Version uint16
+		Tail    uint64
+	}
+	var o1 v1Obj
+	if err := rlp.Decode(bytes.NewReader(data), &o1); err == nil && o1.Version == freezerTableV1 {
+		return o1.Version, o1.Tail, 0, true
+	}
+	return 0, 0, 0, false
+}
+
 // newMetadata initializes the metadata object, either by loading it from the file
 // or by constructing a new one from scratch. In read-only mode, uninitialized
 // zero-byte metadata is rejected without writing to disk.

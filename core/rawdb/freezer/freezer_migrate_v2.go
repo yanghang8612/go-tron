@@ -699,16 +699,89 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 				return fmt.Errorf("publish ancient V2 segment %d: %w", start, err)
 			}
 			f.recordDurableV2Coverage(end)
-			var canAppendTxIndex bool
-			var appendTxIndexTarget *TransactionIndexStore
+			installedTailBefore := f.V2Tail()
+			var (
+				canAppendTxIndex    bool
+				appendTxIndexTarget *TransactionIndexStore
+				expectedTxTail      uint64
+				expectedTxRuns      []transactionIndexManifestRun
+			)
 			if buildTransactionIndex {
-				if options.Online && f.txIndex != nil && f.txIndex.Coverage() == start && validateSelectedTransactionIndexStore(f.datadir, f.txIndex) == nil {
-					canAppendTxIndex = true
-					appendTxIndexTarget = f.txIndex
+				txBase := filepath.Join(f.datadir, transactionIndexDirectoryName)
+				var (
+					liveTxStore *TransactionIndexStore
+					liveTxTail  uint64
+					liveTxCov   uint64
+				)
+				if options.Online {
+					f.v2Mu.RLock()
+					liveTxStore = f.txIndex
+					if liveTxStore != nil {
+						liveTxTail = liveTxStore.Tail()
+						liveTxCov = liveTxStore.Coverage()
+						expectedTxTail = liveTxTail
+						expectedTxRuns = append([]transactionIndexManifestRun(nil), liveTxStore.manifestRuns...)
+					}
+					f.v2Mu.RUnlock()
+				} else {
+					preManifest, preErr := readTransactionIndexManifest(txBase)
+					if preErr == nil {
+						if vErr := validateTransactionIndexManifest(preManifest); vErr != nil {
+							return fmt.Errorf("publish fused transaction index [%d,%d): invalid pre-publish manifest: %w", start, end, vErr)
+						}
+						expectedTxTail = preManifest.TailBlock
+						expectedTxRuns = append([]transactionIndexManifestRun(nil), preManifest.Runs...)
+					} else if !errors.Is(preErr, os.ErrNotExist) {
+						return fmt.Errorf("publish fused transaction index [%d,%d): read pre-publish manifest: %w", start, end, preErr)
+					}
 				}
 				if options.BeforeTransactionIndexPublish != nil {
 					if err := options.BeforeTransactionIndexPublish(); err != nil {
 						return fmt.Errorf("publish fused transaction index [%d,%d): prerequisite: %w", start, end, err)
+					}
+				}
+				// Revalidate persisted tx-index prefix AFTER BeforeTransactionIndexPublish
+				// and BEFORE PublishTransactionIndexRun so an external manifest replacement
+				// (e.g. jumping TailBlock to start) cannot silently drop retained runs
+				// while fast-append extends the stale live reader (R25-P1-6).
+				if options.Online {
+					if liveTxStore != nil && (liveTxCov > 0 || liveTxTail > 0) {
+						if err := validateSelectedTransactionIndexStore(f.datadir, liveTxStore); err != nil {
+							return fmt.Errorf("publish fused transaction index [%d,%d): persisted manifest diverged from live store: %w", start, end, err)
+						}
+					} else {
+						diskManifest, mErr := readTransactionIndexManifest(txBase)
+						if mErr == nil {
+							if vErr := validateTransactionIndexManifest(diskManifest); vErr != nil {
+								return fmt.Errorf("publish fused transaction index [%d,%d): invalid persisted manifest: %w", start, end, vErr)
+							}
+							if diskManifest.TailBlock != 0 || len(diskManifest.Runs) != 0 {
+								return fmt.Errorf("publish fused transaction index [%d,%d): persisted manifest [%d, runs=%d) conflicts with empty live store", start, end, diskManifest.TailBlock, len(diskManifest.Runs))
+							}
+						} else if !errors.Is(mErr, os.ErrNotExist) {
+							return fmt.Errorf("publish fused transaction index [%d,%d): inspect persisted manifest: %w", start, end, mErr)
+						}
+					}
+					if liveTxStore != nil && liveTxCov == start {
+						canAppendTxIndex = true
+						appendTxIndexTarget = liveTxStore
+					}
+				} else {
+					diskManifest, mErr := readTransactionIndexManifest(txBase)
+					if mErr == nil {
+						if vErr := validateTransactionIndexManifest(diskManifest); vErr != nil {
+							return fmt.Errorf("publish fused transaction index [%d,%d): invalid persisted manifest: %w", start, end, vErr)
+						}
+						if diskManifest.TailBlock != expectedTxTail || len(diskManifest.Runs) != len(expectedTxRuns) {
+							return fmt.Errorf("publish fused transaction index [%d,%d): persisted manifest changed during prerequisite", start, end)
+						}
+						for i := range expectedTxRuns {
+							if diskManifest.Runs[i] != expectedTxRuns[i] {
+								return fmt.Errorf("publish fused transaction index [%d,%d): persisted run %d changed during prerequisite", start, end, i)
+							}
+						}
+					} else if !errors.Is(mErr, os.ErrNotExist) || len(expectedTxRuns) > 0 || expectedTxTail > 0 {
+						return fmt.Errorf("publish fused transaction index [%d,%d): persisted manifest changed during prerequisite: %w", start, end, mErr)
 					}
 				}
 				if err := f.withRecoveryCheckReadLock(writeLocked, func() error {
@@ -716,13 +789,36 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 				}); err != nil {
 					return fmt.Errorf("publish fused transaction index [%d,%d): %w", start, end, err)
 				}
+				// Verify the published manifest retained the complete prefix and
+				// appended the exact published run before installing or advancing
+				// the durable coverage high-water mark (R25-P1-6).
+				postManifest, postErr := readTransactionIndexManifest(txBase)
+				if postErr != nil {
+					return fmt.Errorf("verify published fused transaction index [%d,%d): %w", start, end, postErr)
+				}
+				if vErr := validateTransactionIndexManifest(postManifest); vErr != nil {
+					return fmt.Errorf("verify published fused transaction index [%d,%d): %w", start, end, vErr)
+				}
+				wantRun := transactionIndexManifestRunForResult(transactionIndexResult)
+				if postManifest.TailBlock != expectedTxTail || len(postManifest.Runs) != len(expectedTxRuns)+1 {
+					return fmt.Errorf("verify published fused transaction index [%d,%d): manifest tail=%d runs=%d != expected tail=%d runs=%d",
+						start, end, postManifest.TailBlock, len(postManifest.Runs), expectedTxTail, len(expectedTxRuns)+1)
+				}
+				for i := range expectedTxRuns {
+					if postManifest.Runs[i] != expectedTxRuns[i] {
+						return fmt.Errorf("verify published fused transaction index [%d,%d): retained run %d diverged after publish", start, end, i)
+					}
+				}
+				if postManifest.Runs[len(expectedTxRuns)] != wantRun {
+					return fmt.Errorf("verify published fused transaction index [%d,%d): published run %+v != expected %+v", start, end, postManifest.Runs[len(expectedTxRuns)], wantRun)
+				}
 				result.TransactionIndexRuns++
 				result.TransactionIndexRows += transactionIndexResult.Rows
 				transactionIndexCoverage = end
 				f.recordDurableTxIndexCoverage(end)
 			}
 			if options.Online {
-				if err := verifyV2PublishedManifestAndPayloads(base, manifest, direct || options.BeforeTransactionIndexPublish != nil); err != nil {
+				if err := verifyV2PublishedManifestAndPayloads(base, manifest, installedTailBefore, start, true); err != nil {
 					return fmt.Errorf("verify published ancient V2 after segment %d: %w", start, err)
 				}
 				var (
@@ -763,6 +859,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 				}
 				f.clearPendingV2Publication()
 			} else if direct {
+				if err := verifyV2PublishedManifestAndPayloads(base, manifest, installedTailBefore, start, true); err != nil {
+					return fmt.Errorf("verify published ancient V2 after direct segment %d: %w", start, err)
+				}
 				f.head.Store(end)
 			}
 			return nil

@@ -23,10 +23,15 @@ import (
 // expiryDeleteBatchBytes bounds each Pebble delete batch during rolling block
 // expiry so background cleanup avoids multi-ten-MiB L0 write bursts while
 // syncing.
-var directV2HashSliceAllocCount atomic.Uint64
+var (
+	directV2HashSliceAllocCount      atomic.Uint64
+	expiryCleanupHashChunkFlushCount atomic.Uint64
+	expiryCleanupMaxHashSliceCap     atomic.Uint64
+)
 
 const (
 	expiryDeleteBatchBytes           = 2 << 20
+	expiryCleanupHashChunkBlocks     = 4096
 	defaultExpiryTxHashSpoolMemBytes = 4 << 20 // 4 MiB (~131k tx hashes) before spilling to temp file
 	expiryTxHashSpoolChunkBytes      = 256 << 10
 	expiryTxHashSpoolPrefix          = ".gtron-expiry-txspool-"
@@ -291,15 +296,6 @@ func (r *Runner) resolveBlockExpiryFloor() (uint64, error) {
 	if r == nil {
 		return 0, nil
 	}
-	if r.chain != nil && r.chain.DB() != nil {
-		tail, ok, err := rawdb.ReadChainBlockExpiryTail(r.chain.DB())
-		if err != nil {
-			return 0, fmt.Errorf("freezer: read chain block expiry tail: %w", err)
-		}
-		if ok && tail > floor {
-			floor = tail
-		}
-	}
 	if r.freezer != nil {
 		gotExactTail := false
 		if tailer, ok := r.freezer.(rawdb.AncientTailReader); ok {
@@ -344,6 +340,26 @@ func (r *Runner) resolveBlockExpiryFloor() (uint64, error) {
 					}
 					floor = lo
 				}
+			}
+		}
+	}
+	if r.chain != nil && r.chain.DB() != nil {
+		stageTail, hasStage, err := rawdb.ReadChainBlockExpiryTail(r.chain.DB())
+		if err != nil {
+			return 0, fmt.Errorf("freezer: read chain block expiry tail: %w", err)
+		}
+		// Never grant missing-row exemptions from an unverified or hash-mismatched
+		// StageChainBlockExpiry marker. Stale markers strictly below an already
+		// authoritative freezer floor remain repairable without raising floor;
+		// any marker at or above the authoritative floor (or when floor == 0)
+		// MUST pass canonical hash verification before proceeding (R25-P1-4).
+		if hasStage && (floor == 0 || stageTail >= floor) {
+			verifiedTail, _, verifyErr := r.verifiedStageBlock(rawdb.StageChainBlockExpiry)
+			if verifyErr != nil {
+				return 0, verifyErr
+			}
+			if verifiedTail > floor {
+				floor = verifiedTail
 			}
 		}
 	}
@@ -1276,6 +1292,59 @@ func (r *Runner) verifyPersistentAncientRange(from, to uint64, tables ...string)
 	return false, nil
 }
 
+// verifyPersistentStateRoots verifies uncached persistent readability for
+// state_roots in [from, to) and invokes inspect with the uncached on-disk
+// payload bytes for each block in [from, to). Returns verifiedUncached=true
+// ONLY when the entire range [from, to) was verified uncached on disk
+// (R25-P1-3, R25-P1-8).
+func (r *Runner) verifyPersistentStateRoots(from, to uint64, inspect func(blockNum uint64, ancientRoot []byte) error) (bool, error) {
+	if to <= from || r == nil || r.freezer == nil {
+		return true, nil
+	}
+	if err := r.checkStopping(); err != nil {
+		return false, err
+	}
+	ctx := r.pauseCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	mapStopErr := func(err error) error {
+		if err != nil && errors.Is(err, context.Canceled) && r.checkStopping() != nil {
+			return errRunnerStopping
+		}
+		return err
+	}
+	if verifier, ok := r.freezer.(interface {
+		VerifyPersistentStateRootsContext(ctx context.Context, from, to uint64, inspect func(blockNum uint64, ancientRoot []byte) error) error
+	}); ok {
+		if err := mapStopErr(verifier.VerifyPersistentStateRootsContext(ctx, from, to, inspect)); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if dirProvider, ok := r.freezer.(interface{ AncientDatadir() (string, error) }); ok {
+		dir, err := dirProvider.AncientDatadir()
+		if err != nil {
+			return false, fmt.Errorf("freezer: resolve ancient datadir for state-root persistent verification: %w", err)
+		}
+		if dir != "" {
+			verified, vErr := rawdbfreezer.VerifyPersistentStateRootsOnDiskContext(ctx, dir, from, to, inspect)
+			return verified, mapStopErr(vErr)
+		}
+	}
+	if statsReader, ok := r.freezer.(rawdb.AncientStatsReader); ok {
+		st, err := statsReader.Stats()
+		if err != nil {
+			return false, fmt.Errorf("freezer: read ancient stats for state-root persistent verification: %w", err)
+		}
+		if st.Datadir != "" {
+			verified, vErr := rawdbfreezer.VerifyPersistentStateRootsOnDiskContext(ctx, st.Datadir, from, to, inspect)
+			return verified, mapStopErr(vErr)
+		}
+	}
+	return false, nil
+}
+
 func (r *Runner) checkCanAdvanceExpiredV2Range(from, to uint64) error {
 	release, err := r.checkCanAdvanceExpiredV2RangeWithLease(from, to)
 	if err != nil {
@@ -1582,6 +1651,19 @@ func (r *Runner) checkCanTruncateV1TailWithLease(targetTail uint64) (func(), err
 			held()
 		}
 	}()
+	if dirProvider, ok := r.freezer.(interface{ AncientDatadir() (string, error) }); ok {
+		dir, dErr := dirProvider.AncientDatadir()
+		if dErr != nil {
+			return nil, fmt.Errorf("freezer: resolve ancient datadir before V1 tail truncation to %d: %w", targetTail, dErr)
+		}
+		if dir != "" {
+			if err := rawdbfreezer.CanTruncateTailOnDisk(dir, targetTail); err != nil {
+				return nil, err
+			}
+			held = nil
+			return release, nil
+		}
+	}
 	statsReader, ok := r.freezer.(rawdb.AncientStatsReader)
 	if !ok {
 		return nil, fmt.Errorf("freezer: store lacks V1 tail truncation eligibility inspection capability for tail %d", targetTail)
@@ -2237,8 +2319,46 @@ func (r *Runner) cleanupHotRowsBeforeAncientExpiry(from, to uint64) error {
 			}
 			return nil
 		}
+		var chunkLo uint64 = lo
 		if needSR || needBH {
-			blockHashes = make([]tcommon.Hash, 0, to-lo)
+			chunkCap := to - lo
+			if chunkCap > expiryCleanupHashChunkBlocks {
+				chunkCap = expiryCleanupHashChunkBlocks
+			}
+			blockHashes = make([]tcommon.Hash, 0, int(chunkCap))
+			for {
+				curMax := expiryCleanupMaxHashSliceCap.Load()
+				if uint64(cap(blockHashes)) <= curMax {
+					break
+				}
+				if expiryCleanupMaxHashSliceCap.CompareAndSwap(curMax, uint64(cap(blockHashes))) {
+					break
+				}
+			}
+		}
+		flushHashChunk := func(cLo, cHi uint64) error {
+			if !needSR && !needBH {
+				return nil
+			}
+			if cLo > cHi {
+				return nil
+			}
+			if needSR && len(blockHashes) > 0 {
+				if err := rawdb.DeleteFrozenBlockStateRoots(db, blockHashes); err != nil {
+					return err
+				}
+			}
+			if needBH {
+				if err := deleteExpiringBlockHashes(db, cLo, cHi, blockHashes); err != nil {
+					return err
+				}
+			}
+			expiryCleanupHashChunkFlushCount.Add(1)
+			blockHashes = blockHashes[:0]
+			if syncActive {
+				runtime.Gosched()
+			}
+			return nil
 		}
 		noCopyReader, hasNoCopy := r.freezer.(interface {
 			AncientNoCopy(kind string, number uint64) ([]byte, error)
@@ -2261,6 +2381,12 @@ func (r *Runner) cleanupHotRowsBeforeAncientExpiry(from, to uint64) error {
 			if err != nil {
 				has, hasErr := r.freezer.HasAncient(rawdbAncientBlocks, num)
 				if hasErr == nil && !has {
+					if (needSR || needBH) && num-chunkLo+1 >= expiryCleanupHashChunkBlocks {
+						if err := flushHashChunk(chunkLo, num); err != nil {
+							return err
+						}
+						chunkLo = num + 1
+					}
 					continue
 				}
 				return fmt.Errorf("freezer: read ancient block %d before expiry: %w", num, err)
@@ -2291,18 +2417,19 @@ func (r *Runner) cleanupHotRowsBeforeAncientExpiry(from, to uint64) error {
 			}
 			if needSR || needBH {
 				blockHashes = append(blockHashes, hash)
+				if uint64(len(blockHashes)) >= expiryCleanupHashChunkBlocks || num-chunkLo+1 >= expiryCleanupHashChunkBlocks {
+					if err := flushHashChunk(chunkLo, num); err != nil {
+						return err
+					}
+					chunkLo = num + 1
+				}
 			}
 		}
 		if err := flushTx(); err != nil {
 			return err
 		}
-		if needSR && len(blockHashes) > 0 {
-			if err := rawdb.DeleteFrozenBlockStateRoots(db, blockHashes); err != nil {
-				return err
-			}
-		}
-		if needBH {
-			if err := deleteExpiringBlockHashes(db, lo, hi, blockHashes); err != nil {
+		if needSR || needBH {
+			if err := flushHashChunk(chunkLo, hi); err != nil {
 				return err
 			}
 		}

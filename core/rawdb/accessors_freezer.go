@@ -514,6 +514,26 @@ func HasHotBlockStateRoot(db ethdb.KeyValueReader, hash common.Hash) (bool, erro
 	return db.Has(blockStateRootKey(hash.Bytes()))
 }
 
+// ReadHotBlockStateRootRaw reads only the canonical Pebble `bsr-<hash>` row
+// without consulting ancient fallbacks. Returns (nil, false, nil) when absent
+// and fails closed if a stored hot row is not exactly 32 bytes (R25-P1-8).
+func ReadHotBlockStateRootRaw(db ethdb.KeyValueReader, hash common.Hash) ([]byte, bool, error) {
+	if db == nil {
+		return nil, false, errors.New("rawdb: nil database while reading hot block state root")
+	}
+	raw, err := db.Get(blockStateRootKey(hash.Bytes()))
+	if err != nil {
+		if isHotKeyNotFoundError(db, err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if len(raw) != common.HashLength {
+		return nil, false, fmt.Errorf("rawdb: hot block state root %s has invalid length %d, want %d", hash.Hex(), len(raw), common.HashLength)
+	}
+	return raw, true, nil
+}
+
 // FirstHotFrozenBlockInRange returns the lowest block number in [lo, hi] that
 // still has a hot `b-<num>` or `tib-<num>` row in db using two single-step
 // iterator seeks (O(log N)), allowing crash-leftover reconciliation to avoid
@@ -583,6 +603,15 @@ func deleteFrozenBlockRanges(db ethdb.KeyValueRangeDeleter, lo, hi uint64) error
 // canonical TRON BlockID), preserving ReadBlockNumberStrict's ancient fallback
 // while keeping any non-standard synthetic test hashes intact.
 func DeleteFrozenBlockRangeWithStateRoots(db ethdb.KeyValueStore, lo, hi uint64, blockHashes []common.Hash) error {
+	return DeleteFrozenBlockRangeWithSelectiveStateRoots(db, lo, hi, blockHashes, blockHashes)
+}
+
+// DeleteFrozenBlockRangeWithSelectiveStateRoots removes frozen number-keyed
+// block rows (`b-<num>`, `tib-<num>`) for [lo, hi], self-identifying
+// `bh-<hash>` rows for blockHashes, and ONLY the `bsr-<hash>` rows listed in
+// stateRootHashes so blocks whose ancient state_roots entry is an empty
+// placeholder preserve any valid hot `bsr-<hash>` copy (R25-P1-8).
+func DeleteFrozenBlockRangeWithSelectiveStateRoots(db ethdb.KeyValueStore, lo, hi uint64, blockHashes []common.Hash, stateRootHashes []common.Hash) error {
 	if db == nil {
 		return errors.New("rawdb: nil database while deleting frozen block range")
 	}
@@ -598,10 +627,12 @@ func DeleteFrozenBlockRangeWithStateRoots(db ethdb.KeyValueStore, lo, hi uint64,
 		if err := deleteFrozenBlockRows(batch, lo, hi); err != nil {
 			return err
 		}
-		for i, hash := range blockHashes {
+		for _, hash := range stateRootHashes {
 			if err := batch.Delete(blockStateRootKey(hash.Bytes())); err != nil {
 				return err
 			}
+		}
+		for i, hash := range blockHashes {
 			if binary.BigEndian.Uint64(hash[:8]) == lo+uint64(i) {
 				if err := batch.Delete(blockHashKey(hash.Bytes())); err != nil {
 					return err
@@ -613,10 +644,12 @@ func DeleteFrozenBlockRangeWithStateRoots(db ethdb.KeyValueStore, lo, hi uint64,
 	if err := DeleteFrozenBlockRange(db, lo, hi); err != nil {
 		return err
 	}
-	for i, hash := range blockHashes {
+	for _, hash := range stateRootHashes {
 		if err := db.Delete(blockStateRootKey(hash.Bytes())); err != nil {
 			return err
 		}
+	}
+	for i, hash := range blockHashes {
 		if binary.BigEndian.Uint64(hash[:8]) == lo+uint64(i) {
 			if err := db.Delete(blockHashKey(hash.Bytes())); err != nil {
 				return err

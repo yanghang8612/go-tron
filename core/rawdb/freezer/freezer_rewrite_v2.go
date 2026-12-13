@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -216,7 +217,10 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 						_ = newStore.Close()
 						return fmt.Errorf("reload rewritten ancient V2 segment %d: reopened tx_infos descriptor identity changed", manifest.Start)
 					}
-					f.replaceV2Store(newStore)
+					if err := f.replaceRewrittenV2Store(newStore, "tx_infos", manifest.Start); err != nil {
+						_ = newStore.Close()
+						return err
+					}
 					if active, _, _ := f.getPendingTailAdvance(); !active && f.v2DurableCoverage.Load() <= installedCov {
 						f.clearPendingV2Publication()
 					}
@@ -452,7 +456,10 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 				_ = newStore.Close()
 				return fmt.Errorf("reload rewritten ancient V2 segment %d: reopened tx_infos descriptor identity changed", manifest.Start)
 			}
-			f.replaceV2Store(newStore)
+			if err := f.replaceRewrittenV2Store(newStore, "tx_infos", manifest.Start); err != nil {
+				_ = newStore.Close()
+				return err
+			}
 			if active, _, _ := f.getPendingTailAdvance(); !active && f.v2DurableCoverage.Load() <= installedCov {
 				f.clearPendingV2Publication()
 			}
@@ -615,4 +622,72 @@ func (f *Freezer) removeSupersededTxInfoFile(base string, manifest v2Manifest, l
 	}
 	f.v2RewriteTxInfoSyncPending = true
 	return f.flushPendingRewriteTxInfoDirSync(base)
+}
+
+// replaceRewrittenV2Store verifies under v2Mu.Lock that EVERY non-target
+// sibling segment in newStore matches the currently installed f.v2 reader in
+// filename, geometry, size, inode identity (os.SameFile), and modification
+// timestamp before swapping f.v2, preventing a whole-store reload from
+// silently installing an unverified corrupted sibling replacement (R25-P2-1).
+func (f *Freezer) replaceRewrittenV2Store(newStore *v2Store, targetKind string, targetStart uint64) error {
+	if newStore == nil {
+		return errors.New("reload rewritten ancient V2 store: replacement store is nil")
+	}
+	f.v2Mu.Lock()
+	oldStore := f.v2
+	if oldStore == nil {
+		f.v2Mu.Unlock()
+		return errors.New("ancient V2 store is closed")
+	}
+	if newStore.tail != oldStore.tail || newStore.coverage != oldStore.coverage {
+		gotTail, gotCov, wantTail, wantCov := newStore.tail, newStore.coverage, oldStore.tail, oldStore.coverage
+		f.v2Mu.Unlock()
+		return fmt.Errorf("reload rewritten ancient V2 segment %d: store bounds [%d,%d) differ from installed [%d,%d)", targetStart, gotTail, gotCov, wantTail, wantCov)
+	}
+	if len(newStore.segments) != len(oldStore.segments) {
+		f.v2Mu.Unlock()
+		return fmt.Errorf("reload rewritten ancient V2 segment %d: table count %d differs from installed %d", targetStart, len(newStore.segments), len(oldStore.segments))
+	}
+	for kind, oldSegs := range oldStore.segments {
+		newSegs := newStore.segments[kind]
+		if len(newSegs) != len(oldSegs) {
+			f.v2Mu.Unlock()
+			return fmt.Errorf("reload rewritten ancient V2 segment %d: table %s segment count %d differs from installed %d", targetStart, kind, len(newSegs), len(oldSegs))
+		}
+		for i, oldSeg := range oldSegs {
+			newSeg := newSegs[i]
+			if newSeg.start != oldSeg.start || newSeg.count != oldSeg.count || newSeg.frameBlocks != oldSeg.frameBlocks {
+				f.v2Mu.Unlock()
+				return fmt.Errorf("reload rewritten ancient V2 segment %d: sibling %s[%d,%d) geometry changed", targetStart, kind, oldSeg.start, oldSeg.start+oldSeg.count)
+			}
+			if kind == targetKind && oldSeg.start == targetStart {
+				continue
+			}
+			if filepath.Base(newSeg.path) != filepath.Base(oldSeg.path) {
+				f.v2Mu.Unlock()
+				return fmt.Errorf("reload rewritten ancient V2 segment %d: unrelated sibling %s[%d,%d) file %q changed to %q",
+					targetStart, kind, oldSeg.start, oldSeg.start+oldSeg.count, filepath.Base(oldSeg.path), filepath.Base(newSeg.path))
+			}
+			if newSeg.size != oldSeg.size {
+				f.v2Mu.Unlock()
+				return fmt.Errorf("reload rewritten ancient V2 segment %d: unrelated sibling %s[%d,%d) size %d changed to %d",
+					targetStart, kind, oldSeg.start, oldSeg.start+oldSeg.count, oldSeg.size, newSeg.size)
+			}
+			if oldSeg.openInfo == nil || newSeg.openInfo == nil || !os.SameFile(oldSeg.openInfo, newSeg.openInfo) {
+				f.v2Mu.Unlock()
+				return fmt.Errorf("reload rewritten ancient V2 segment %d: unrelated sibling %s[%d,%d) on-disk file identity changed",
+					targetStart, kind, oldSeg.start, oldSeg.start+oldSeg.count)
+			}
+			if !oldSeg.openInfo.ModTime().Equal(newSeg.openInfo.ModTime()) {
+				f.v2Mu.Unlock()
+				return fmt.Errorf("reload rewritten ancient V2 segment %d: unrelated sibling %s[%d,%d) was modified on disk",
+					targetStart, kind, oldSeg.start, oldSeg.start+oldSeg.count)
+			}
+		}
+	}
+	f.v2 = newStore
+	f.v2Tail.Store(newStore.tail)
+	f.v2Mu.Unlock()
+	_ = oldStore.Close()
+	return nil
 }

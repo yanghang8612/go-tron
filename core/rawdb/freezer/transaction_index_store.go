@@ -117,14 +117,28 @@ func OpenTransactionIndexStore(ancientDir string) (*TransactionIndexStore, error
 var transactionIndexCleanupSyncDir = syncDir
 
 func cleanupUnreferencedTransactionIndexRuns(ancientDir string, selected *TransactionIndexStore) (transactionIndexOrphanCleanupResult, error) {
-	return cleanupUnreferencedTransactionIndexRunsWithSyncContext(context.Background(), ancientDir, selected, false)
+	return cleanupUnreferencedTransactionIndexRunsWithFloor(context.Background(), ancientDir, selected, 0, false)
 }
 
 func cleanupUnreferencedTransactionIndexRunsContext(ctx context.Context, ancientDir string, selected *TransactionIndexStore) (transactionIndexOrphanCleanupResult, error) {
-	return cleanupUnreferencedTransactionIndexRunsWithSyncContext(ctx, ancientDir, selected, false)
+	return cleanupUnreferencedTransactionIndexRunsWithFloor(ctx, ancientDir, selected, 0, false)
 }
 
 func cleanupUnreferencedTransactionIndexRunsWithSyncContext(ctx context.Context, ancientDir string, selected *TransactionIndexStore, forceSyncDir bool) (transactionIndexOrphanCleanupResult, error) {
+	return cleanupUnreferencedTransactionIndexRunsWithFloor(ctx, ancientDir, selected, 0, forceSyncDir)
+}
+
+// cleanupUnreferencedTransactionIndexRunsWithFloor removes ONLY unreferenced
+// regular .gtxi runs that are independently proven obsolete:
+//   - superseded by active runs in selected (len(selected.runs) > 0 &&
+//     start >= selected.Tail() && end <= selected.Coverage()), OR
+//   - expired at or below the explicitly authorized floor maxExpiredEnd
+//     (end <= maxExpiredEnd).
+//
+// Any unreferenced run below selected.Tail() that extends past maxExpiredEnd
+// is preserved so an unexplained advanced manifest TailBlock can never trigger
+// destructive orphan deletion on startup or maintenance (R25-P1-5).
+func cleanupUnreferencedTransactionIndexRunsWithFloor(ctx context.Context, ancientDir string, selected *TransactionIndexStore, maxExpiredEnd uint64, forceSyncDir bool) (transactionIndexOrphanCleanupResult, error) {
 	var result transactionIndexOrphanCleanupResult
 	if ctx == nil {
 		ctx = context.Background()
@@ -154,6 +168,9 @@ func cleanupUnreferencedTransactionIndexRunsWithSyncContext(ctx context.Context,
 		}
 		active[filepath.Base(run.Path())] = struct{}{}
 	}
+	selectedTail := selected.Tail()
+	selectedCov := selected.Coverage()
+	hasActiveRuns := len(selected.runs) > 0
 	manifestSynced := false
 	for {
 		if err := ctx.Err(); err != nil {
@@ -168,8 +185,13 @@ func cleanupUnreferencedTransactionIndexRunsWithSyncContext(ctx context.Context,
 			if _, ok := active[name]; ok {
 				continue
 			}
-			_, end, ok := parseTransactionIndexRunFilename(name)
-			if !ok || end > selected.Coverage() {
+			start, end, ok := parseTransactionIndexRunFilename(name)
+			if !ok || end > selectedCov {
+				continue
+			}
+			supersededByActive := hasActiveRuns && start >= selectedTail && end <= selectedCov
+			authorizedExpired := end <= maxExpiredEnd
+			if !supersededByActive && !authorizedExpired {
 				continue
 			}
 			info, err := entry.Info()
@@ -206,6 +228,44 @@ func cleanupUnreferencedTransactionIndexRunsWithSyncContext(ctx context.Context,
 		}
 	}
 	return result, nil
+}
+
+// checkUnexplainedAdvancedTransactionIndexTail rejects writable startup when
+// txIndex.Tail() exceeds the authoritative V2 tail while unreferenced .gtxi
+// runs still cover blocks in (v2Tail, txIndex.Tail()], preventing a tampered or
+// unexplained empty/advanced manifest from silently dropping retained lookup
+// coverage or triggering destructive orphan cleanup (R25-P1-5).
+func checkUnexplainedAdvancedTransactionIndexTail(ancientDir string, selected *TransactionIndexStore, v2Tail uint64) error {
+	if selected == nil || selected.Tail() <= v2Tail {
+		return nil
+	}
+	runsDir := filepath.Join(ancientDir, transactionIndexDirectoryName, transactionIndexRunsDirectory)
+	entries, err := os.ReadDir(runsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect transaction index runs for advanced tail %d (v2 tail %d): %w", selected.Tail(), v2Tail, err)
+	}
+	active := make(map[string]struct{}, len(selected.runs))
+	for _, run := range selected.runs {
+		active[filepath.Base(run.Path())] = struct{}{}
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if _, ok := active[name]; ok {
+			continue
+		}
+		start, end, ok := parseTransactionIndexRunFilename(name)
+		if !ok {
+			continue
+		}
+		if end > v2Tail && start < selected.Tail() {
+			return fmt.Errorf("transaction index tail %d exceeds ancient V2 tail %d while unreferenced run %s covers [%d,%d)",
+				selected.Tail(), v2Tail, name, start, end)
+		}
+	}
+	return nil
 }
 
 func validateSelectedTransactionIndexStore(ancientDir string, selected *TransactionIndexStore) error {
