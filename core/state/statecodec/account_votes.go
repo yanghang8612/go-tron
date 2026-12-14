@@ -152,6 +152,51 @@ func ReadAccountVotes(data []byte) ([]AccountVote, bool, error) {
 	return votes, proto.Size(&account) > 0, nil
 }
 
+// HasNonEmptyAccountVotes reports whether data decodes to a non-empty Account
+// protobuf, applying the exact same native/protobuf validation as
+// ReadAccountVotes without allocating the vote slice or copying vote addresses.
+func HasNonEmptyAccountVotes(data []byte) (bool, error) {
+	if IsNative(data) {
+		if nonEmpty, ok := hasNativeNonEmptyAccountVotes(data[len(magic):]); ok {
+			return nonEmpty, nil
+		}
+	}
+	var account corepb.Account
+	if err := Unmarshal(data, &account); err != nil {
+		return false, err
+	}
+	return proto.Size(&account) > 0, nil
+}
+
+func hasNativeNonEmptyAccountVotes(data []byte) (bool, bool) {
+	count, data, err := consumeUvarint(data)
+	if err != nil || count > uint64(len(accountSchema)) {
+		return false, false
+	}
+	var previous uint64
+	for i := uint64(0); i < count; i++ {
+		number, rest, err := consumeUvarint(data)
+		if err != nil || number <= previous || len(rest) == 0 {
+			return false, false
+		}
+		previous = number
+		spec, exists := accountSchema[number]
+		if !exists || rest[0] != spec.typeCode {
+			return false, false
+		}
+		payload, rest, err := consumeBytes(rest[1:])
+		if err != nil || !validateAccountField(payload, spec) {
+			return false, false
+		}
+		data = rest
+	}
+	unknownLen, rest, err := consumeUvarint(data)
+	if err != nil || unknownLen != uint64(len(rest)) {
+		return false, false
+	}
+	return count > 0 || unknownLen > 0, true
+}
+
 func readNativeAccountVotes(data []byte) ([]AccountVote, bool, bool) {
 	count, data, err := consumeUvarint(data)
 	if err != nil || count > uint64(len(accountSchema)) {

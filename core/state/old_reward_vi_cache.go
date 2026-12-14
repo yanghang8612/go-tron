@@ -205,12 +205,6 @@ func (c *OldRewardVICache) InvalidateCycle(cycle int64) {
 	if c == nil || cycle < 0 {
 		return
 	}
-	c.mu.RLock()
-	maxLoaded := c.maxLoadedCycle
-	c.mu.RUnlock()
-	if cycle > maxLoaded && c.inFlight.Load() == 0 {
-		return
-	}
 	c.mu.Lock()
 	if cycle <= c.maxLoadedCycle {
 		c.resetLocked()

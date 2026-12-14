@@ -88,16 +88,85 @@ func storageRowKeyWithLayout(key tcommon.Hash, prefix [storageKeyPrefixBytes]byt
 	return rowKey
 }
 
+func (s *stateObject) setCachedStorageLayout(addrHash tcommon.Hash, prefix [storageKeyPrefixBytes]byte, hashSlot bool, meta *contractpb.SmartContract) {
+	s.storageAddrHash = addrHash
+	s.storageKeyPrefix = prefix
+	s.storageKeyHashSlot = hashSlot
+	if meta != nil {
+		trxHash := meta.GetTrxHash()
+		if len(trxHash) <= tcommon.HashLength {
+			s.storageLayoutFromMeta = true
+			s.storageLayoutVersion = meta.GetVersion()
+			s.storageLayoutTrxHashLen = uint8(len(trxHash))
+			s.storageLayoutTrxHash = tcommon.Hash{}
+			copy(s.storageLayoutTrxHash[:], trxHash)
+			s.storageKeyLayoutCached = true
+			return
+		}
+		// Oversized non-standard trxHash (>32B): keep layout cached unless
+		// meta is mutated (rare; recompute via contractMeta check when needed).
+		s.storageLayoutFromMeta = false
+		s.storageLayoutTrxHashLen = 0xff
+		s.storageKeyLayoutCached = true
+		return
+	}
+	s.storageLayoutFromMeta = false
+	s.storageLayoutVersion = 0
+	s.storageLayoutTrxHashLen = 0
+	s.storageLayoutTrxHash = tcommon.Hash{}
+	s.storageKeyLayoutCached = true
+}
+
+func (s *stateObject) storageLayoutMatchesMeta() bool {
+	if !s.storageKeyLayoutCached {
+		return false
+	}
+	if s.contractMeta == nil {
+		return !s.storageLayoutFromMeta && s.storageLayoutTrxHashLen != 0xff
+	}
+	if !s.storageLayoutFromMeta {
+		return false
+	}
+	trxHash := s.contractMeta.GetTrxHash()
+	if s.contractMeta.GetVersion() != s.storageLayoutVersion || len(trxHash) != int(s.storageLayoutTrxHashLen) {
+		return false
+	}
+	for i := 0; i < len(trxHash); i++ {
+		if trxHash[i] != s.storageLayoutTrxHash[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *stateObject) storageRowKey(key tcommon.Hash, meta *contractpb.SmartContract) tcommon.Hash {
 	if !s.storageKeyLayoutCached {
-		s.storageKeyPrefix, s.storageKeyHashSlot = javaStorageKeyLayout(s.address, meta)
-		s.storageKeyLayoutCached = true
+		addrHash := javaStorageAddressHash(s.address, meta.GetTrxHash())
+		var prefix [storageKeyPrefixBytes]byte
+		copy(prefix[:], addrHash[:storageKeyPrefixBytes])
+		s.setCachedStorageLayout(addrHash, prefix, meta != nil && meta.GetVersion() == 1, meta)
 	}
 	return storageRowKeyWithLayout(key, s.storageKeyPrefix, s.storageKeyHashSlot)
 }
 
 func (s *stateObject) invalidateStorageKeyLayout() {
 	s.storageKeyLayoutCached = false
+	s.storageLayoutFromMeta = false
+	s.storageLayoutTrxHashLen = 0
+	// Clean logical storage observations depend on the active contract metadata
+	// layout (TrxHash / Version). Drop non-dirty slots so a temporary layout
+	// transition or rollback cannot leak stale observations across layouts.
+	if len(s.storage) > 0 {
+		if len(s.dirtyStorage) == 0 {
+			clear(s.storage)
+		} else {
+			for slot := range s.storage {
+				if _, dirty := s.dirtyStorage[slot]; !dirty {
+					delete(s.storage, slot)
+				}
+			}
+		}
+	}
 }
 
 func storageRowKeyFromFlatLatest(latest accountKVLatestGenerationReader, addr tcommon.Address, generation uint64, key tcommon.Hash) (tcommon.Hash, error) {

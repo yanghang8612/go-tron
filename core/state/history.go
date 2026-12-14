@@ -17,6 +17,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/state/snapshots"
 	"github.com/tronprotocol/go-tron/core/state/statecodec"
 	"github.com/tronprotocol/go-tron/core/types"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
 
@@ -979,9 +980,14 @@ func (r *PersistentHistoryReader) storageFromStateDomain(addr tcommon.Address, s
 		return tcommon.Hash{}, false, err
 	}
 	generation := envelope.AccountKVGeneration
+	account, err := types.UnmarshalAccountStorageCoreV4(envelope.AccountProto, addr)
+	if err != nil {
+		return tcommon.Hash{}, false, err
+	}
+	isContract := account != nil && account.Type() == corepb.AccountType_Contract
 
 	ctxDesc := fmt.Sprintf("storage value at block %d", blockNum)
-	layout, layoutExists, err := r.storageLayoutInfoAt(addr, generation, blockNum, ctxDesc)
+	layout, layoutExists, err := r.storageLayoutInfoAt(addr, generation, blockNum, isContract, ctxDesc)
 	if err != nil {
 		return tcommon.Hash{}, false, err
 	}
@@ -1028,6 +1034,7 @@ func (r *PersistentHistoryReader) storageFromStateDomain(addr tcommon.Address, s
 
 type contractLayoutCacheEntry struct {
 	generation uint64
+	isContract bool
 	info       contractStorageLayoutInfo
 	exists     bool
 }
@@ -1036,37 +1043,40 @@ type contractLayoutCacheEntry struct {
 // (TrxHash -> addrHash/prefix, Version -> hashSlot/version) within a single
 // AccountKVGeneration without materializing ABI. Since TrxHash and Version are
 // immutable within a single AccountKVGeneration, an identical head generation
-// with present head metadata avoids any historical ContractMetadata scan.
-func (r *PersistentHistoryReader) storageLayoutInfoAt(addr tcommon.Address, generation, blockNum uint64, ctxDesc string) (contractStorageLayoutInfo, bool, error) {
+// with present head metadata avoids any historical ContractMetadata scan when
+// the historical account was already AccountType_Contract.
+func (r *PersistentHistoryReader) storageLayoutInfoAt(addr tcommon.Address, generation, blockNum uint64, isContract bool, ctxDesc string) (contractStorageLayoutInfo, bool, error) {
 	cacheKey := reqCacheKey{kind: cacheKindContractLayout, addr: addr, blockNum: blockNum}
 	if cached, ok := r.cache[cacheKey]; ok {
 		entry := cached.(contractLayoutCacheEntry)
-		if entry.generation == generation {
+		if entry.generation == generation && entry.isContract == isContract {
 			return entry.info, entry.exists, nil
 		}
 	}
-	if latest, err := r.latestAtHead(); err == nil && latest != nil {
-		if headGen, _, genErr := latest.KVGeneration(addr); genErr == nil && headGen == generation {
-			headMetaBytes, headMetaOK, metaErr := latest.KVLatest(addr, generation, kvdomains.ContractMetadata, contractMetaKVKey)
-			if metaErr != nil {
-				return contractStorageLayoutInfo{}, false, metaErr
-			}
-			if headMetaOK && len(headMetaBytes) > 0 {
-				info, err := decodeContractStorageLayoutInfo(addr, headMetaBytes)
-				if err == nil {
-					r.cache[cacheKey] = contractLayoutCacheEntry{generation: generation, info: info, exists: true}
-					return info, true, nil
+	if isContract {
+		if latest, err := r.latestAtHead(); err == nil && latest != nil {
+			if headGen, _, genErr := latest.KVGeneration(addr); genErr == nil && headGen == generation {
+				headMetaBytes, headMetaOK, metaErr := latest.KVLatest(addr, generation, kvdomains.ContractMetadata, contractMetaKVKey)
+				if metaErr != nil {
+					return contractStorageLayoutInfo{}, false, metaErr
 				}
-				if blockNum >= r.headNum {
-					return contractStorageLayoutInfo{}, false, fmt.Errorf("decode contract metadata for storage key %s (%s): %w", addr.Hex(), ctxDesc, err)
+				if headMetaOK && len(headMetaBytes) > 0 {
+					info, err := decodeContractStorageLayoutInfo(addr, headMetaBytes)
+					if err == nil {
+						r.cache[cacheKey] = contractLayoutCacheEntry{generation: generation, isContract: isContract, info: info, exists: true}
+						return info, true, nil
+					}
+					if blockNum >= r.headNum {
+						return contractStorageLayoutInfo{}, false, fmt.Errorf("decode contract metadata for storage key %s (%s): %w", addr.Hex(), ctxDesc, err)
+					}
+					stateHistoryLog.Warn("Head contract metadata decode failed; falling back to historical metadata",
+						"contract", addr.Hex(),
+						"generation", generation,
+						"block", blockNum,
+						"head", r.headNum,
+						"err", err,
+					)
 				}
-				stateHistoryLog.Warn("Head contract metadata decode failed; falling back to historical metadata",
-					"contract", addr.Hex(),
-					"generation", generation,
-					"block", blockNum,
-					"head", r.headNum,
-					"err", err,
-				)
 			}
 		}
 	}
@@ -1075,18 +1085,18 @@ func (r *PersistentHistoryReader) storageLayoutInfoAt(addr tcommon.Address, gene
 		return contractStorageLayoutInfo{}, false, err
 	}
 	if !metaOK || len(metaBytes) == 0 {
-		r.cache[cacheKey] = contractLayoutCacheEntry{generation: generation, exists: false}
+		r.cache[cacheKey] = contractLayoutCacheEntry{generation: generation, isContract: isContract, exists: false}
 		return contractStorageLayoutInfo{}, false, nil
 	}
 	info, err := decodeContractStorageLayoutInfo(addr, metaBytes)
 	if err != nil {
 		return contractStorageLayoutInfo{}, false, fmt.Errorf("decode contract metadata for storage key %s (%s): %w", addr.Hex(), ctxDesc, err)
 	}
-	r.cache[cacheKey] = contractLayoutCacheEntry{generation: generation, info: info, exists: true}
+	r.cache[cacheKey] = contractLayoutCacheEntry{generation: generation, isContract: isContract, info: info, exists: true}
 	return info, true, nil
 }
 
-func (r *PersistentHistoryReader) storageLayoutInfoAtTxNum(addr tcommon.Address, generation, cycleBlockNum, targetTxNum uint64, ctxDesc string) (contractStorageLayoutInfo, bool, error) {
+func (r *PersistentHistoryReader) storageLayoutInfoAtTxNum(addr tcommon.Address, generation, cycleBlockNum, targetTxNum uint64, isContract bool, ctxDesc string) (contractStorageLayoutInfo, bool, error) {
 	var (
 		headTxNum   uint64
 		headTxReady bool
@@ -1103,32 +1113,34 @@ func (r *PersistentHistoryReader) storageLayoutInfoAtTxNum(addr tcommon.Address,
 		headTxReady = true
 		return headTxNum, nil
 	}
-	if latest, err := r.latestAtHead(); err == nil && latest != nil {
-		if headGen, _, genErr := latest.KVGeneration(addr); genErr == nil && headGen == generation {
-			headMetaBytes, headMetaOK, metaErr := latest.KVLatest(addr, generation, kvdomains.ContractMetadata, contractMetaKVKey)
-			if metaErr != nil {
-				return contractStorageLayoutInfo{}, false, metaErr
-			}
-			if headMetaOK && len(headMetaBytes) > 0 {
-				info, err := decodeContractStorageLayoutInfo(addr, headMetaBytes)
-				if err == nil {
-					return info, true, nil
+	if isContract {
+		if latest, err := r.latestAtHead(); err == nil && latest != nil {
+			if headGen, _, genErr := latest.KVGeneration(addr); genErr == nil && headGen == generation {
+				headMetaBytes, headMetaOK, metaErr := latest.KVLatest(addr, generation, kvdomains.ContractMetadata, contractMetaKVKey)
+				if metaErr != nil {
+					return contractStorageLayoutInfo{}, false, metaErr
 				}
-				hTx, headTxErr := resolveHeadTxNum()
-				if headTxErr != nil {
-					return contractStorageLayoutInfo{}, false, headTxErr
+				if headMetaOK && len(headMetaBytes) > 0 {
+					info, err := decodeContractStorageLayoutInfo(addr, headMetaBytes)
+					if err == nil {
+						return info, true, nil
+					}
+					hTx, headTxErr := resolveHeadTxNum()
+					if headTxErr != nil {
+						return contractStorageLayoutInfo{}, false, headTxErr
+					}
+					if targetTxNum >= hTx {
+						return contractStorageLayoutInfo{}, false, fmt.Errorf("decode contract metadata for storage key %s (%s): %w", addr.Hex(), ctxDesc, err)
+					}
+					stateHistoryLog.Warn("Head contract metadata decode failed; falling back to historical txNum metadata",
+						"contract", addr.Hex(),
+						"generation", generation,
+						"txNum", targetTxNum,
+						"headTxNum", hTx,
+						"head", r.headNum,
+						"err", err,
+					)
 				}
-				if targetTxNum >= hTx {
-					return contractStorageLayoutInfo{}, false, fmt.Errorf("decode contract metadata for storage key %s (%s): %w", addr.Hex(), ctxDesc, err)
-				}
-				stateHistoryLog.Warn("Head contract metadata decode failed; falling back to historical txNum metadata",
-					"contract", addr.Hex(),
-					"generation", generation,
-					"txNum", targetTxNum,
-					"headTxNum", hTx,
-					"head", r.headNum,
-					"err", err,
-				)
 			}
 		}
 	}
@@ -1785,16 +1797,15 @@ func (r *PersistentHistoryReader) readStateKVPrefixAsOfTxNum(owner tcommon.Addre
 		return err
 	}
 	if targetTxNum < headTxNum {
-		changes, err := r.collectStateDomainChangesByPrefix(targetTxNum, headTxNum, owner, generation, domain, prefix)
+		earliest, err := r.collectEarliestStateKVPrevByPrefix(targetTxNum, headTxNum, owner, generation, domain, prefix)
 		if err != nil {
 			return err
 		}
-		for i := len(changes) - 1; i >= 0; i-- {
-			change := changes[i]
-			if change.PrevExists {
-				entries[string(change.Key)] = append([]byte(nil), change.Prev...)
+		for key, item := range earliest {
+			if item.prevExists {
+				entries[key] = item.prev
 			} else {
-				delete(entries, string(change.Key))
+				delete(entries, key)
 			}
 		}
 	}
@@ -2147,6 +2158,83 @@ func (r *PersistentHistoryReader) collectStateDomainChangesByKey(targetTxNum, he
 	}
 	sortStateDomainChanges(changes)
 	return changes, nil
+}
+
+type earliestHistoryPrev struct {
+	txNum      uint64
+	blockNum   uint64
+	seq        uint64
+	prevExists bool
+	prev       []byte
+}
+
+func changeEarlierThanPrev(change *rawdb.StateDomainChange, cur earliestHistoryPrev) bool {
+	if change.TxNum != cur.txNum {
+		return change.TxNum < cur.txNum
+	}
+	if change.BlockNum != cur.blockNum {
+		return change.BlockNum < cur.blockNum
+	}
+	return change.Seq < cur.seq
+}
+
+// collectEarliestStateKVPrevByPrefix scans hot and cold changes in
+// (targetTxNum, headTxNum] for a fixed (owner, generation, domain, prefix) and
+// retains only the earliest (TxNum, BlockNum, Seq) before-image per distinct
+// logical key K, avoiding O(M) change cloning and O(M log M) sorting.
+func (r *PersistentHistoryReader) collectEarliestStateKVPrevByPrefix(targetTxNum, headTxNum uint64, owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte) (map[string]earliestHistoryPrev, error) {
+	if r == nil || targetTxNum >= headTxNum {
+		return nil, nil
+	}
+	if err := r.contextError(); err != nil {
+		return nil, err
+	}
+	var earliest map[string]earliestHistoryPrev
+	visit := func(change *rawdb.StateDomainChange) error {
+		if err := r.contextError(); err != nil {
+			return err
+		}
+		if change == nil || change.TxNum <= targetTxNum || change.TxNum > headTxNum ||
+			!historyStateDomainChangeMatchesKVLatestPrefix(change, owner, generation, domain, prefix) {
+			return nil
+		}
+		if earliest == nil {
+			earliest = make(map[string]earliestHistoryPrev)
+		} else if cur, exists := earliest[string(change.Key)]; exists && !changeEarlierThanPrev(change, cur) {
+			return nil
+		}
+		var prev []byte
+		if change.PrevExists {
+			prev = append([]byte(nil), change.Prev...)
+		}
+		earliest[string(change.Key)] = earliestHistoryPrev{
+			txNum:      change.TxNum,
+			blockNum:   change.BlockNum,
+			seq:        change.Seq,
+			prevExists: change.PrevExists,
+			prev:       prev,
+		}
+		return nil
+	}
+	if err := r.iterateHotStateDomainChangesByPrefix(targetTxNum, headTxNum, owner, generation, domain, prefix, func(change *rawdb.StateDomainChange) (bool, error) {
+		return true, visit(change)
+	}); err != nil {
+		return nil, err
+	}
+	if r.coldHistory != nil && targetTxNum != ^uint64(0) {
+		if prefixed, ok := r.coldHistory.(StateDomainChangeColdPrefixHistory); ok {
+			if err := prefixed.IterateStateDomainChangesByPrefix(targetTxNum+1, headTxNum, owner, generation, domain, prefix, func(change *rawdb.StateDomainChange) (bool, error) {
+				return true, visit(change)
+			}); err != nil {
+				return nil, err
+			}
+		} else if err := r.coldHistory.IterateStateDomainChanges(targetTxNum+1, headTxNum, func(change *rawdb.StateDomainChange) (bool, error) {
+			return true, visit(change)
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return earliest, nil
 }
 
 func (r *PersistentHistoryReader) collectStateDomainChangesByPrefix(targetTxNum, headTxNum uint64, owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte) ([]*rawdb.StateDomainChange, error) {

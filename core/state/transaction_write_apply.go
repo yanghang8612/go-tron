@@ -600,6 +600,54 @@ func (s *StateDB) validateTransactionWriteSetApply(writes TransactionWriteSet, d
 		if obj := s.getStateObjectWithoutAccess(key.Address); obj != nil {
 			return nil, fmt.Errorf("apply transaction writes: full account replacement %s is not supported", key.Address.Hex())
 		}
+		if s.transactionVersionedHidden[key.Address] != nil {
+			return nil, fmt.Errorf("apply transaction writes: hidden local account %s requires serial fallback", key.Address.Hex())
+		}
+		if err := s.Error(); err != nil {
+			return nil, fmt.Errorf("apply transaction writes: inspect account %s: %w", key.Address.Hex(), err)
+		}
+		// R10-P2-08 / R11-P2-05 / R15-P1-02 / R15-P1-04 / R17-P1-01 / R17-P1-02:
+		// Reject fresh gen-0 write-set creation whenever ANY durable, settled
+		// (overlay/flushed/copied), current effective, synthetic, or versioned
+		// generation counter or durable account envelope exists (excluding
+		// rollback-invalidated local layers).
+		if fg, ok := s.effectiveCurrentKVGeneration(key.Address); ok && fg.curExists {
+			return nil, fmt.Errorf("apply transaction writes: account %s has existing flushed kv generation %d; fresh creation requires serial fallback", key.Address.Hex(), fg.curGen)
+		}
+		if fg, ok := s.settledKVGeneration(key.Address); ok && fg.curExists {
+			return nil, fmt.Errorf("apply transaction writes: account %s has accepted kv generation %d; fresh creation requires serial fallback", key.Address.Hex(), fg.curGen)
+		}
+		if st, ok := s.effectiveCurrentSyntheticOwner(key.Address); ok {
+			return nil, fmt.Errorf("apply transaction writes: account %s has existing synthetic owner at generation %d; fresh creation requires serial fallback", key.Address.Hex(), st.gen)
+		}
+		if st, ok := s.settledSyntheticOwner(key.Address); ok {
+			return nil, fmt.Errorf("apply transaction writes: account %s has accepted synthetic owner at generation %d; fresh creation requires serial fallback", key.Address.Hex(), st.gen)
+		}
+		if durableGen, durableExists, err := s.readDurableStateKVGeneration(key.Address); err != nil {
+			return nil, fmt.Errorf("apply transaction writes: read durable kv generation %s: %w", key.Address.Hex(), err)
+		} else if durableExists {
+			return nil, fmt.Errorf("apply transaction writes: account %s has existing durable kv generation %d; fresh creation requires serial fallback", key.Address.Hex(), durableGen)
+		}
+		if s.transactionVersionedReader != nil {
+			if _, durableAccExists, err := s.readStateAccountLatestForHydration(key.Address); err != nil {
+				return nil, fmt.Errorf("apply transaction writes: read durable account %s: %w", key.Address.Hex(), err)
+			} else if durableAccExists {
+				return nil, fmt.Errorf("apply transaction writes: account %s exists in durable state; fresh creation requires serial fallback", key.Address.Hex())
+			}
+			if vVal, _, vOK := s.readTransactionVersionedValue(TransactionAccessKey{
+				Kind: TransactionAccessAccountKVGeneration, Address: key.Address,
+			}); vOK && vVal.Exists {
+				if len(vVal.Value) != 8 {
+					return nil, fmt.Errorf("apply transaction writes: account %s has malformed versioned kv generation (len=%d)", key.Address.Hex(), len(vVal.Value))
+				}
+				return nil, fmt.Errorf("apply transaction writes: account %s has existing versioned kv generation; fresh creation requires serial fallback", key.Address.Hex())
+			}
+		}
+		if existingGen, exists, err := s.readStateKVGeneration(key.Address); err != nil {
+			return nil, fmt.Errorf("apply transaction writes: read kv generation %s: %w", key.Address.Hex(), err)
+		} else if exists {
+			return nil, fmt.Errorf("apply transaction writes: account %s has existing kv generation %d; fresh creation requires serial fallback", key.Address.Hex(), existingGen)
+		}
 		if creates == nil {
 			creates = make(map[tcommon.Address]struct{}, 1)
 		}
@@ -799,6 +847,15 @@ func (s *StateDB) applyTransactionAccountCreate(key TransactionAccessKey, value 
 		return err
 	}
 	obj := s.getOrCreateAccountLoaded(key.Address, nil)
+	if obj == nil {
+		if err := s.Error(); err != nil {
+			return err
+		}
+		return fmt.Errorf("apply transaction account create %s: create account failed", key.Address.Hex())
+	}
+	if obj.accountKVGeneration != envelope.AccountKVGeneration {
+		return fmt.Errorf("apply transaction account create %s: allocated generation %d mismatches envelope generation %d", key.Address.Hex(), obj.accountKVGeneration, envelope.AccountKVGeneration)
+	}
 	obj.releaseLegacyStorageRows()
 	obj.account = account
 	obj.accountProto = envelope.AccountProto

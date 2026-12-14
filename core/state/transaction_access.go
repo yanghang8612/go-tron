@@ -525,6 +525,11 @@ func (r *TransactionAccessRecorder) recordJournalWrite(entry journalChange) {
 			r.markWriteUnsupported()
 		}
 		return
+	case storagePreimageChange, storageOriginReconcileChange, tvmStorageOwnerChange, tvmStorageSlotChange, tvmStorageTxWrittenChange:
+		// Auxiliary rollback bookkeeping: authoritative state mutations are
+		// already tracked by the surrounding SetAccountKV/DeleteAccountKV/SetState
+		// journal entries, and preimages are captured separately.
+		return
 	}
 	key, ok := transactionAccessFromWrite(transactionWriteFromJournal(entry))
 	if !ok {
@@ -794,9 +799,16 @@ func (s *StateDB) recordTransientStorageRead(address tcommon.Address, key tcommo
 	}
 }
 
+// recordAccountKVReadHook is an optional test-only callback (nil in production)
+// used to assert exact single-recording behavior without duplicate KV reads.
+var recordAccountKVReadHook func(owner tcommon.Address, domain kvdomains.KVDomain, logicalKey []byte)
+
 func (s *StateDB) recordAccountKVRead(owner tcommon.Address, domain kvdomains.KVDomain, logicalKey []byte) {
 	if s == nil || s.transactionAccess == nil {
 		return
+	}
+	if recordAccountKVReadHook != nil {
+		recordAccountKVReadHook(owner, domain, logicalKey)
 	}
 	// Every logical KV read also consumes the owner's namespace generation.
 	// ResetAccountKV/recreation writes that cell, preventing an old-generation
@@ -969,10 +981,22 @@ func (s *StateDB) VisitTransactionWritesSince(mark int, visit func(TransactionWr
 		mark = s.journal.length()
 	}
 	for _, entry := range s.journal.entries[mark:] {
+		if isAuxiliaryJournalChange(entry) {
+			continue
+		}
 		write := transactionWriteFromJournal(entry)
 		if !visit(write) {
 			return
 		}
+	}
+}
+
+func isAuxiliaryJournalChange(entry journalChange) bool {
+	switch entry.(type) {
+	case storagePreimageChange, storageOriginReconcileChange, tvmStorageOwnerChange, tvmStorageSlotChange, tvmStorageTxWrittenChange:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1021,7 +1045,10 @@ func transactionWriteFromJournal(entry journalChange) TransactionWrite {
 	case contractMetaChange:
 		return TransactionWrite{Kind: TransactionWriteContractMetadata, Address: change.address}
 	case contractMetadataKVChange:
-		return TransactionWrite{Kind: TransactionWriteContractMetadata, Address: change.address}
+		if change.fromTypedSetter {
+			return TransactionWrite{Kind: TransactionWriteContractMetadata, Address: change.address}
+		}
+		return transactionKVWrite(change.address, change.mapKey)
 	case selfDestructChange:
 		return TransactionWrite{Kind: TransactionWriteSelfDestruct, Address: change.address}
 	case kvChange:

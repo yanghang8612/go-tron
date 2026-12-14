@@ -177,13 +177,14 @@ type domainCommitmentTouch struct {
 // physical commitment keys during capture and avoids a second map lookup when
 // assembling commitment updates.
 type domainCommitmentCapturedValue struct {
-	encodedValue []byte
-	exists       bool
-	loaded       bool
-	touched      bool
-	before       []byte
-	beforeExists bool
-	beforeKnown  bool
+	encodedValue    []byte
+	encodedBorrowed bool
+	exists          bool
+	loaded          bool
+	touched         bool
+	before          []byte
+	beforeExists    bool
+	beforeKnown     bool
 }
 
 type domainCommitmentLatestReader interface {
@@ -376,6 +377,7 @@ func (d *DomainCommitmentState) RecordCommitmentMutations(ctx context.Context, m
 						d.touchedCount++
 					}
 					entry.encodedValue = nil
+					entry.encodedBorrowed = false
 					entry.exists = false
 					entry.loaded = true
 				}
@@ -601,9 +603,15 @@ func (d *DomainCommitmentState) recordKVLatestValue(owner tcommon.Address, gener
 		captured.exists = exists
 		captured.loaded = true
 		if exists {
-			captured.encodedValue = rawdb.AppendStateKVLatestValue(captured.encodedValue[:0], value)
+			if captured.encodedBorrowed {
+				captured.encodedValue = rawdb.EncodeStateKVLatestValue(value)
+				captured.encodedBorrowed = false
+			} else {
+				captured.encodedValue = rawdb.AppendStateKVLatestValue(captured.encodedValue[:0], value)
+			}
 		} else {
 			captured.encodedValue = nil
+			captured.encodedBorrowed = false
 		}
 		return
 	}
@@ -638,6 +646,7 @@ func (d *DomainCommitmentState) recordKVLatestEncodedValue(owner tcommon.Address
 			d.touchedCount++
 		}
 		captured.encodedValue = encodedValue
+		captured.encodedBorrowed = true
 		captured.exists = true
 		captured.loaded = true
 		return
@@ -648,7 +657,7 @@ func (d *DomainCommitmentState) recordKVLatestEncodedValue(owner tcommon.Address
 		generation: generation,
 		domain:     domain,
 		key:        ownedBytesString(key),
-	}, domainCommitmentCapturedValue{encodedValue: encodedValue, exists: true, loaded: true, touched: true})
+	}, domainCommitmentCapturedValue{encodedValue: encodedValue, encodedBorrowed: true, exists: true, loaded: true, touched: true})
 }
 
 func (d *DomainCommitmentState) hasKVLatestTouch(owner tcommon.AccountID, generation uint64, domain kvdomains.KVDomain, key []byte) bool {
@@ -694,6 +703,7 @@ func (d *DomainCommitmentState) recordTouchWithValue(touch domainCommitmentTouch
 		}
 		if captured.loaded {
 			entry.encodedValue = captured.encodedValue
+			entry.encodedBorrowed = captured.encodedBorrowed
 			entry.exists = captured.exists
 			entry.loaded = true
 		}

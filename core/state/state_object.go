@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"sync"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -82,11 +83,15 @@ const maxDatabaseStateObjectPool = 4096
 // same flat-latest row again. loaded distinguishes a known absent row from the
 // fallback entries produced by direct stateObject tests/helpers.
 type storageOrigin struct {
-	value  tcommon.Hash
-	exists bool
-	loaded bool
-	// Only semantic-zero rows need a separate physical pre-image. Nonzero
-	// SSTORE reuses its already loaded hash without another source lookup.
+	value              tcommon.Hash
+	exists             bool
+	loaded             bool
+	reconciledOpt      bool
+	reconciledAddrHash tcommon.Hash
+	rowKey             tcommon.Hash
+	hasRowKey          bool
+	// Noncanonical-width (1..31B nonzero) and semantic-zero rows retain their
+	// exact physical pre-image so MuHash removal matches persisted bytes.
 	physical *storagePhysicalBefore
 }
 
@@ -107,7 +112,40 @@ type storageSlot struct {
 	// 2 present-empty, 3..34 present zero with length marker-2. This costs
 	// one byte per cached slot and avoids a second read for a known miss.
 	physicalZero uint8
+	// Nonzero physical width provenance: 0 means canonical 32 bytes (or
+	// unknown), 1..31 means the durable legacy row stored the exact big-endian
+	// suffix value[32-physicalNonZeroLen:]. Fits in existing struct padding.
+	physicalNonZeroLen uint8
 }
+
+// Bitmask tracking which Account protobuf fields were modified locally on a
+// stateObject since load/commit. Allows versioned-reader unbind/rebind to
+// reload unrelated durable/versioned account fields without discarding
+// surviving local field writes.
+const (
+	localAccFieldAccountType uint32 = 1 << iota
+	localAccFieldBalance
+	localAccFieldAllowance
+	localAccFieldLatestWithdrawTime
+	localAccFieldNetUsage
+	localAccFieldLatestOperationTime
+	localAccFieldLatestConsumeTime
+	localAccFieldFreeNetUsage
+	localAccFieldLatestConsumeFreeTime
+	localAccFieldNetWindow
+	localAccFieldIsWitness
+	localAccFieldOldTronPower
+	localAccFieldAccountName
+	localAccFieldAccountId
+	localAccFieldCreateTime
+	localAccFieldAssetIssued
+	localAccFieldDelegatedV1Bandwidth
+	localAccFieldAcquiredDelegatedV1Bandwidth
+	localAccFieldDelegatedV2Bandwidth
+	localAccFieldAcquiredDelegatedV2Bandwidth
+	localAccFieldKVReset
+	localAccFieldFull
+)
 
 // stateObject represents an in-memory account with dirty tracking.
 type stateObject struct {
@@ -144,7 +182,8 @@ type stateObject struct {
 	// accountDirty tracks protobuf-account envelope changes separately from
 	// rooted KV/storage/code changes so net-zero KV overlays can skip account
 	// trie updates at commit.
-	accountDirty bool
+	accountDirty       bool
+	localAccountFields uint32
 	// blockStartLatest caches the pre-block flat AccountLatest envelope bytes
 	// when hydrated or committed on a reused StateDB so DomainCommitmentState can
 	// record account before-images without re-reading blockbuffer or Pebble.
@@ -213,43 +252,61 @@ type stateObject struct {
 	created                     bool
 
 	// Contract fields
-	code              []byte                    // contract bytecode
-	codeHash          tcommon.Hash              // Keccak-256 hash of the code
-	codeDirty         bool                      // true if code was modified
-	codeReadOnly      []byte                    // private immutable cache-backed bytecode for read-only VM execution
-	codeReadOnlyHash  tcommon.Hash              // codeHash matching codeReadOnly
-	contractMeta      *contractpb.SmartContract // contract metadata
-	contractMetaDirty bool                      // true if contractMeta was modified
+	code                []byte                    // contract bytecode
+	codeHash            tcommon.Hash              // Keccak-256 hash of the code
+	codeDirty           bool                      // true if code was modified
+	codeReadOnly        []byte                    // private immutable cache-backed bytecode for read-only VM execution
+	codeReadOnlyHash    tcommon.Hash              // codeHash matching codeReadOnly
+	contractMeta        *contractpb.SmartContract // contract metadata
+	contractMetaEncoded []byte                    // immutable serialized bytes of last typed SetContract(non-nil) while contractMetaDirty is true
+	contractMetaDirty   bool                      // true if contractMeta was modified
 	// contractRuntime caches the scalar metadata and storage-key layout decoded
 	// directly from the committed wire value. Ordinary VM execution does not
 	// need to materialize the embedded ABI graph in SmartContract.
 	contractRuntime       ContractRuntimeMetadata
 	contractRuntimeLoaded bool
 	contractRuntimeExists bool
-	// storageKeyPrefix is the java StorageRow address-derived prefix. Every
-	// slot of one contract shares it, so cache the Keccak result instead of
-	// hashing address||creationTxHash for every first SLOAD/SSTORE.
+	// storageKeyPrefix and storageAddrHash cache the java StorageRow
+	// address-derived prefix and full address hash. Every slot of one contract
+	// shares them, avoiding repeated Keccak hashing on SLOAD/SSTORE and
+	// TVMStorage hits. When derived from a materialized contractMeta protobuf,
+	// storageLayoutVersion/TrxHash detect in-place caller mutations.
+	storageAddrHash            tcommon.Hash
 	storageKeyPrefix           [storageKeyPrefixBytes]byte
 	storageKeyLayoutCached     bool
 	storageKeyHashSlot         bool
+	storageLayoutFromMeta      bool
+	storageLayoutVersion       int32
+	storageLayoutTrxHash       [tcommon.HashLength]byte
+	storageLayoutTrxHashLen    uint8
 	storage                    map[tcommon.Hash]storageSlot // cached current contract storage and StorageRow existence
 	storageHighWater           int
 	legacyStorageRows          map[tcommon.Hash]legacyPhysicalRow // cached committed 32-byte physical ContractStorage rows
 	legacyStorageRowsHighWater int
 	dirtyStorage               map[tcommon.Hash]storageOrigin // slots written this block and their pre-write values
 	dirtyStorageHighWater      int
+	dirtyStoragePhysIdx        *dirtyStoragePhysicalIndex
 	selfDestructed             bool
 
 	// Generic-KV generation is the Erigon-style incarnation number. AccountKVRoot
 	// is retained in the envelope as EmptyKVRoot while the flat latest rows carry
-	// actual generic-KV content.
+	// actual generic-KV content. speculativeGenOrigin tracks whether an unflushed
+	// creation/reset originated under a versioned reader (1=created, 2=reset,
+	// 3=inherited via Copy), while speculativeFirstGen/hasSpeculativeFirstGen
+	// preserve the earliest pending speculative incarnation across multiple
+	// pre-copy resets/recreations so copies and originals reconcile identically
+	// (R12-P1-03).
 	accountKVRoot            tcommon.Hash
 	accountKVGeneration      uint64
 	accountKVGenerationDirty bool
+	speculativeGenOrigin     uint8
+	speculativeFirstGen      uint64
+	hasSpeculativeFirstGen   bool
 
 	// kvDirty holds pending generic-KV writes keyed by string(domainBE2||key).
 	kvDirty          map[string]kvEntry
 	kvDirtyHighWater int
+	kvDirtyLiveCount int
 	// Only the system account uses this bounded, private decoded index cache.
 	// It is derived from encoded KV, invalidated by mutations, and not copied.
 	legacyDelegation *legacyDelegationCache
@@ -297,12 +354,28 @@ func newStateObject(addr tcommon.Address, acc *types.Account) *stateObject {
 func newEmptyStateObject(addr tcommon.Address) *stateObject {
 	obj := acquireStateObject()
 	*obj = stateObject{
-		address:       addr,
-		account:       types.NewAccount(addr, corepb.AccountType_Normal),
-		dirty:         true,
-		accountDirty:  true,
-		created:       true,
-		accountKVRoot: EmptyKVRoot,
+		address:            addr,
+		account:            types.NewAccount(addr, corepb.AccountType_Normal),
+		dirty:              true,
+		accountDirty:       true,
+		localAccountFields: localAccFieldFull,
+		created:            true,
+		accountKVRoot:      EmptyKVRoot,
+	}
+	return obj
+}
+
+// newRestoredLocalStateObject recreates a minimal local overlay wrapper during
+// journal rollback after a durable-absent object was evicted on versioned
+// reader unbind, without fabricating created/accountDirty flags.
+func newRestoredLocalStateObject(addr tcommon.Address) *stateObject {
+	obj := acquireStateObject()
+	*obj = stateObject{
+		address:                addr,
+		account:                types.NewAccount(addr, corepb.AccountType_Normal),
+		dirty:                  true,
+		blockStartLatestLoaded: true,
+		accountKVRoot:          EmptyKVRoot,
 	}
 	return obj
 }
@@ -359,12 +432,13 @@ func (db *StateDB) newStateObject(addr tcommon.Address, acc *types.Account) *sta
 func (db *StateDB) newEmptyStateObject(addr tcommon.Address) *stateObject {
 	obj := db.acquireStateObject()
 	*obj = stateObject{
-		address:       addr,
-		account:       types.NewAccount(addr, corepb.AccountType_Normal),
-		dirty:         true,
-		accountDirty:  true,
-		created:       true,
-		accountKVRoot: EmptyKVRoot,
+		address:            addr,
+		account:            types.NewAccount(addr, corepb.AccountType_Normal),
+		dirty:              true,
+		accountDirty:       true,
+		localAccountFields: localAccFieldFull,
+		created:            true,
+		accountKVRoot:      EmptyKVRoot,
 	}
 	return obj
 }
@@ -589,11 +663,263 @@ func (s *stateObject) ensureDirtyStorage() {
 	}
 }
 
+const (
+	speculativeGenOriginNone    uint8 = 0
+	speculativeGenOriginCreated uint8 = 1
+	speculativeGenOriginReset   uint8 = 2
+	speculativeGenOriginCopied  uint8 = 3
+)
+
+type dirtyStoragePhysicalIndex struct {
+	addrHash        tcommon.Hash
+	prefix          [storageKeyPrefixBytes]byte
+	hashSlot        bool
+	optByHash       map[tcommon.Hash]tcommon.Hash              // Keccak256(addrHash || slot) -> logical slot
+	legacyByRow     map[tcommon.Hash]map[tcommon.Hash]struct{} // storageRowKeyWithLayout(slot, prefix, hashSlot) -> logical slots
+	legacyByRowCap  map[tcommon.Hash]int                       // peak bucket cardinality for geometric compaction (R20-P3-03)
+	legacySingleton map[tcommon.Hash]tcommon.Hash              // O(1) direct singleton logical slot cache (R20-P3-03)
+	legacyMaxHeap   map[tcommon.Hash][]tcommon.Hash            // lazy max-heap of logical slots per colliding legacy row (R19-P3-04)
+	legacyInsertOps uint64
+}
+
+func pushSlotMaxHeap(h []tcommon.Hash, val tcommon.Hash) []tcommon.Hash {
+	h = append(h, val)
+	for i := len(h) - 1; i > 0; {
+		p := (i - 1) >> 1
+		if bytes.Compare(h[p][:], h[i][:]) >= 0 {
+			break
+		}
+		h[p], h[i] = h[i], h[p]
+		i = p
+	}
+	return h
+}
+
+func siftDownSlotMaxHeap(h []tcommon.Hash, i int, visits *uint64) {
+	n := len(h)
+	for {
+		left := (i << 1) + 1
+		if left >= n {
+			break
+		}
+		largest := left
+		if right := left + 1; right < n && bytes.Compare(h[right][:], h[left][:]) > 0 {
+			largest = right
+		}
+		if visits != nil {
+			*visits++
+		}
+		if bytes.Compare(h[i][:], h[largest][:]) >= 0 {
+			break
+		}
+		h[i], h[largest] = h[largest], h[i]
+		i = largest
+	}
+}
+
+// maxLegacySlot returns the lexicographically largest logical slot currently
+// mapped to rowKey under Go logical dirty-storage commit ordering (bytes.Compare).
+// Single-slot buckets resolve in O(1) via legacySingleton; multi-slot colliding
+// buckets use a lazily built max-heap with amortized O(log B) winner updates
+// and bounded retention (R19-P3-04, R20-P3-03).
+func (idx *dirtyStoragePhysicalIndex) maxLegacySlot(rowKey tcommon.Hash, visits *uint64) (tcommon.Hash, bool) {
+	if idx == nil || idx.legacyByRow == nil {
+		return tcommon.Hash{}, false
+	}
+	bucket := idx.legacyByRow[rowKey]
+	switch len(bucket) {
+	case 0:
+		return tcommon.Hash{}, false
+	case 1:
+		if sl, ok := idx.legacySingleton[rowKey]; ok {
+			if visits != nil {
+				*visits++
+			}
+			return sl, true
+		}
+		for sl := range bucket {
+			if visits != nil {
+				*visits++
+			}
+			if idx.legacySingleton == nil {
+				idx.legacySingleton = make(map[tcommon.Hash]tcommon.Hash, 2)
+			}
+			idx.legacySingleton[rowKey] = sl
+			return sl, true
+		}
+	}
+	h := idx.legacyMaxHeap[rowKey]
+	if len(h) == 0 || (len(h) > len(bucket)*4 && len(h) >= 32) || (cap(h) > len(bucket)*4 && cap(h) >= 32) {
+		if idx.legacyMaxHeap == nil {
+			idx.legacyMaxHeap = make(map[tcommon.Hash][]tcommon.Hash, 2)
+		}
+		if cap(h) < len(bucket) || (cap(h) > len(bucket)*4 && cap(h) >= 32) {
+			h = make([]tcommon.Hash, 0, len(bucket))
+		} else {
+			h = h[:0]
+		}
+		for sl := range bucket {
+			if visits != nil {
+				*visits++
+			}
+			h = append(h, sl)
+		}
+		for i := len(h)/2 - 1; i >= 0; i-- {
+			siftDownSlotMaxHeap(h, i, visits)
+		}
+		idx.legacyMaxHeap[rowKey] = h
+	}
+	for len(h) > 0 {
+		top := h[0]
+		if visits != nil {
+			*visits++
+		}
+		if _, alive := bucket[top]; alive {
+			// R21-P3-01: Shrink oversized backing capacity after repeated
+			// max-pops so a shrinking multi-alias bucket never retains an
+			// Ω(N) backing slice indefinitely.
+			if cap(h) > len(bucket)*4 && cap(h) >= 32 {
+				compact := make([]tcommon.Hash, len(h))
+				copy(compact, h)
+				h = compact
+			}
+			idx.legacyMaxHeap[rowKey] = h
+			return top, true
+		}
+		last := len(h) - 1
+		h[0] = h[last]
+		h[last] = tcommon.Hash{}
+		h = h[:last]
+		if len(h) > 0 {
+			siftDownSlotMaxHeap(h, 0, visits)
+		}
+	}
+	delete(idx.legacyMaxHeap, rowKey)
+	return tcommon.Hash{}, false
+}
+
+func optimizedStorageSlotHash(addrHash, key tcommon.Hash) tcommon.Hash {
+	var seed [2 * tcommon.HashLength]byte
+	copy(seed[:], addrHash[:])
+	copy(seed[tcommon.HashLength:], key[:])
+	return tcommon.Keccak256(seed[:])
+}
+
 func (s *stateObject) recordDirtyStorageOrigin(key tcommon.Hash, origin storageOrigin) {
 	s.ensureDirtyStorage()
 	s.dirtyStorage[key] = origin
 	if len(s.dirtyStorage) > s.dirtyStorageHighWater {
 		s.dirtyStorageHighWater = len(s.dirtyStorage)
+	}
+	if idx := s.dirtyStoragePhysIdx; idx != nil {
+		if idx.optByHash != nil {
+			idx.optByHash[optimizedStorageSlotHash(idx.addrHash, key)] = key
+		}
+		if idx.legacyByRow != nil {
+			rowKey := storageRowKeyWithLayout(key, idx.prefix, idx.hashSlot)
+			slots := idx.legacyByRow[rowKey]
+			if slots == nil {
+				slots = make(map[tcommon.Hash]struct{}, 1)
+				idx.legacyByRow[rowKey] = slots
+			}
+			_, already := slots[key]
+			slots[key] = struct{}{}
+			idx.legacyInsertOps++
+			if len(slots) == 1 {
+				if idx.legacySingleton == nil {
+					idx.legacySingleton = make(map[tcommon.Hash]tcommon.Hash, 2)
+				}
+				idx.legacySingleton[rowKey] = key
+			} else {
+				delete(idx.legacySingleton, rowKey)
+			}
+			if len(slots) > idx.legacyByRowCap[rowKey] {
+				if idx.legacyByRowCap == nil {
+					idx.legacyByRowCap = make(map[tcommon.Hash]int, 2)
+				}
+				idx.legacyByRowCap[rowKey] = len(slots)
+			}
+			if !already && len(idx.legacyMaxHeap) > 0 {
+				if h := idx.legacyMaxHeap[rowKey]; len(h) > 0 {
+					h = pushSlotMaxHeap(h, key)
+					if len(h) > len(slots)*4 && len(h) >= 32 {
+						delete(idx.legacyMaxHeap, rowKey)
+					} else {
+						idx.legacyMaxHeap[rowKey] = h
+					}
+				}
+			}
+		}
+	}
+}
+
+// deleteDirtyStorageOrigin removes key from dirtyStorage and keeps both
+// physical reverse indexes (optByHash and legacyByRow) synchronized so
+// transient rollbacks and cross-index clears cannot leak stale candidates
+// (R11-P3-01).
+func (s *stateObject) deleteDirtyStorageOrigin(key tcommon.Hash) {
+	if s == nil || len(s.dirtyStorage) == 0 {
+		return
+	}
+	if _, existed := s.dirtyStorage[key]; !existed {
+		return
+	}
+	delete(s.dirtyStorage, key)
+	if idx := s.dirtyStoragePhysIdx; idx != nil {
+		if idx.optByHash != nil {
+			delete(idx.optByHash, optimizedStorageSlotHash(idx.addrHash, key))
+		}
+		if idx.legacyByRow != nil {
+			rowKey := storageRowKeyWithLayout(key, idx.prefix, idx.hashSlot)
+			if bucket := idx.legacyByRow[rowKey]; len(bucket) > 0 {
+				delete(bucket, key)
+				switch len(bucket) {
+				case 0:
+					delete(idx.legacyByRow, rowKey)
+					delete(idx.legacyByRowCap, rowKey)
+					delete(idx.legacySingleton, rowKey)
+					delete(idx.legacyMaxHeap, rowKey)
+				case 1:
+					// R20-P3-03(A): Compact sparse singleton buckets back to
+					// capacity 1 and cache the sole surviving slot directly for
+					// O(1) lookup; drop any stale multi-slot heap.
+					var sole tcommon.Hash
+					for sl := range bucket {
+						sole = sl
+					}
+					if idx.legacyByRowCap[rowKey] > 1 {
+						compact := make(map[tcommon.Hash]struct{}, 1)
+						compact[sole] = struct{}{}
+						idx.legacyByRow[rowKey] = compact
+						if idx.legacyByRowCap == nil {
+							idx.legacyByRowCap = make(map[tcommon.Hash]int, 2)
+						}
+						idx.legacyByRowCap[rowKey] = 1
+					}
+					if idx.legacySingleton == nil {
+						idx.legacySingleton = make(map[tcommon.Hash]tcommon.Hash, 2)
+					}
+					idx.legacySingleton[rowKey] = sole
+					delete(idx.legacyMaxHeap, rowKey)
+				default:
+					if capHint := idx.legacyByRowCap[rowKey]; capHint >= 16 && len(bucket)*4 <= capHint {
+						compact := make(map[tcommon.Hash]struct{}, len(bucket))
+						for sl := range bucket {
+							compact[sl] = struct{}{}
+						}
+						idx.legacyByRow[rowKey] = compact
+						idx.legacyByRowCap[rowKey] = len(compact)
+					}
+					// R20-P3-03(B) / R21-P3-01: Enforce lazy-heap length AND
+					// backing-capacity bounds during deletion/revert so neither
+					// insert+revert loops nor descending max-pops retain Ω(N)
+					// heap storage for small live buckets.
+					if h := idx.legacyMaxHeap[rowKey]; (len(h) > len(bucket)*4 && len(h) >= 32) || (cap(h) > len(bucket)*4 && cap(h) >= 32) {
+						delete(idx.legacyMaxHeap, rowKey)
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -605,6 +931,7 @@ func (s *stateObject) releaseDirtyStorage() {
 	highWater := s.dirtyStorageHighWater
 	s.dirtyStorage = nil
 	s.dirtyStorageHighWater = 0
+	s.dirtyStoragePhysIdx = nil
 	if dirty == nil {
 		return
 	}
@@ -630,10 +957,32 @@ func (s *stateObject) ensureKVDirty() {
 func (s *stateObject) setKVDirty(mapKey string, entry kvEntry) {
 	s.invalidateLegacyDelegation(mapKey)
 	s.ensureKVDirty()
+	if prev, existed := s.kvDirty[mapKey]; existed && !prev.deleted {
+		s.kvDirtyLiveCount--
+	}
+	if !entry.deleted {
+		s.kvDirtyLiveCount++
+	}
 	s.kvDirty[mapKey] = entry
 	if len(s.kvDirty) > s.kvDirtyHighWater {
 		s.kvDirtyHighWater = len(s.kvDirty)
 	}
+}
+
+func (s *stateObject) deleteKVDirty(mapKey string) {
+	if s == nil || len(s.kvDirty) == 0 {
+		return
+	}
+	if prev, existed := s.kvDirty[mapKey]; existed {
+		if !prev.deleted {
+			s.kvDirtyLiveCount--
+		}
+		delete(s.kvDirty, mapKey)
+	}
+}
+
+func (s *stateObject) hasLiveKVDirty() bool {
+	return s != nil && len(s.kvDirty) > 0 && s.kvDirtyLiveCount > 0
 }
 
 // releaseKVDirty detaches and clears the dirty map before making its buckets
@@ -646,6 +995,7 @@ func (s *stateObject) releaseKVDirty() {
 	highWater := s.kvDirtyHighWater
 	s.kvDirty = nil
 	s.kvDirtyHighWater = 0
+	s.kvDirtyLiveCount = 0
 	if dirty == nil {
 		return
 	}

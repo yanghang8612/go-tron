@@ -3,6 +3,7 @@ package state
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"reflect"
 	"sync"
 
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -23,9 +24,11 @@ const (
 	// deduplication while keeping preimage recording active.
 	DisableStoragePreimageCache = -1
 
-	storagePreimageCacheEntryBytes = 32 // 4 * uint64, pointer-free
-	storagePreimageCacheWays       = 2
-	storagePreimageMaxRetainedCap  = 4096
+	storagePreimageCacheEntryBytes  = 32 // 4 * uint64, pointer-free
+	storagePreimageCacheWays        = 2
+	storagePreimageMaxRetainedCap   = 4096
+	storagePreimageMaxBypassedKeys  = 65536
+	storagePreimageMaxRetiredCoords = 256
 )
 
 var (
@@ -38,11 +41,12 @@ var (
 // ContractStorage row key (32-byte legacy or 48-byte Proposal 99/102 optimized)
 // back to its original 32-byte TVM storage slot key.
 type StoragePreimageRecord struct {
-	Owner          tcommon.Address
-	Generation     uint64
-	PhysicalKeyLen uint8
-	PhysicalKey    [rawdb.StateStoragePreimageOptimizedKeyLen]byte
-	RawSlot        tcommon.Hash
+	Owner                      tcommon.Address
+	Generation                 uint64
+	PhysicalKeyLen             uint8
+	PhysicalKey                [rawdb.StateStoragePreimageOptimizedKeyLen]byte
+	RawSlot                    tcommon.Hash
+	terminalDeleteRollbackOnly bool
 }
 
 type storagePreimageCacheEntry struct {
@@ -60,29 +64,151 @@ type storagePreimageCacheEntry struct {
 // collide on the same physical row key and overwrite each other across blocks
 // (slotA -> slotB -> slotA), updating the matching key slot in place prevents
 // stale fingerprints from falsely deduplicating a revert back to slotA.
+type storagePreimageDiskKey struct {
+	typ reflect.Type
+	ptr uintptr
+}
+
+// storagePreimageDiskCoordinator synchronizes preimage cache invalidation,
+// delayed-buffer bypass state, and concurrent write ordering across all
+// Database wrappers sharing the same underlying ethdb.Database pointer.
+//
+// Strict lock hierarchy: storagePreimageCoordMu -> coord.mu -> cache.mu.
+// No lock is ever held across database I/O.
+type storagePreimageDiskCoordinator struct {
+	mu             sync.Mutex
+	writeSeq       uint64
+	inFlightWrites int
+	bypassedKeys   map[[2]uint64]struct{}
+	bypassAll      bool
+	peers          map[*storagePreimageCache]struct{}
+}
+
+var (
+	storagePreimageCoordMu           sync.Mutex
+	storagePreimageCoords            = make(map[storagePreimageDiskKey]*storagePreimageDiskCoordinator)
+	storagePreimageRetiredBypassed   []storagePreimageDiskKey
+	storagePreimageRetiredOverflowed bool
+	storagePreimageAfterWriteHook    func() // test-only hook invoked after writeStoragePreimageRecords, before recordFlushed
+)
+
+func storagePreimageDiskKeyOf(diskdb ethdb.Database) (storagePreimageDiskKey, bool) {
+	if diskdb == nil {
+		return storagePreimageDiskKey{}, false
+	}
+	v := reflect.ValueOf(diskdb)
+	if v.Kind() != reflect.Ptr || v.IsNil() {
+		return storagePreimageDiskKey{}, false
+	}
+	return storagePreimageDiskKey{typ: v.Type(), ptr: v.Pointer()}, true
+}
+
+func removeRetiredPreimageDiskKeyLocked(key storagePreimageDiskKey) {
+	for i, k := range storagePreimageRetiredBypassed {
+		if k == key {
+			storagePreimageRetiredBypassed = append(storagePreimageRetiredBypassed[:i], storagePreimageRetiredBypassed[i+1:]...)
+			return
+		}
+	}
+}
+
+func (coord *storagePreimageDiskCoordinator) markBypassedLocked(toWrite []pendingStoragePreimageWrite) {
+	if len(toWrite) == 0 {
+		return
+	}
+	if coord.bypassAll {
+		for peer := range coord.peers {
+			peer.evictKeys(toWrite)
+		}
+		return
+	}
+	if len(toWrite) > storagePreimageMaxBypassedKeys {
+		coord.bypassAll = true
+		coord.bypassedKeys = nil
+		for peer := range coord.peers {
+			peer.clearTable()
+		}
+		return
+	}
+	if coord.bypassedKeys == nil {
+		coord.bypassedKeys = make(map[[2]uint64]struct{}, len(toWrite))
+	}
+	overflow := false
+	for _, item := range toWrite {
+		k := [2]uint64{item.entry.kLo, item.entry.kHi}
+		if _, exists := coord.bypassedKeys[k]; exists {
+			continue
+		}
+		if len(coord.bypassedKeys) >= storagePreimageMaxBypassedKeys {
+			coord.bypassAll = true
+			coord.bypassedKeys = nil
+			overflow = true
+			break
+		}
+		coord.bypassedKeys[k] = struct{}{}
+	}
+	if overflow {
+		for peer := range coord.peers {
+			peer.clearTable()
+		}
+		return
+	}
+	for peer := range coord.peers {
+		peer.evictKeys(toWrite)
+	}
+}
+
 type storagePreimageCache struct {
-	mu      sync.Mutex
-	table   []storagePreimageCacheEntry
-	setMask uint64
-	closed  bool
+	mu           sync.Mutex
+	table        []storagePreimageCacheEntry
+	setMask      uint64
+	bypassedKeys map[[2]uint64]struct{} // local fallback only when coord == nil
+	bypassAll    bool                   // local fallback only when coord == nil
+	closed       bool
+	diskKey      storagePreimageDiskKey
+	hasDiskKey   bool
+	coord        *storagePreimageDiskCoordinator
 }
 
 func newStoragePreimageCache(sizeBytes int) *storagePreimageCache {
+	return newStoragePreimageCacheForDisk(nil, sizeBytes)
+}
+
+func newStoragePreimageCacheForDisk(diskdb ethdb.Database, sizeBytes int) *storagePreimageCache {
 	c := &storagePreimageCache{}
-	if sizeBytes <= 0 {
-		return c
+	if sizeBytes > 0 {
+		const setBytes = storagePreimageCacheWays * storagePreimageCacheEntryBytes
+		maxSets := uint64(sizeBytes / setBytes)
+		if maxSets == 0 {
+			maxSets = 1
+		}
+		numSets := uint64(1)
+		for (numSets << 1) <= maxSets {
+			numSets <<= 1
+		}
+		c.table = make([]storagePreimageCacheEntry, numSets*storagePreimageCacheWays)
+		c.setMask = numSets - 1
 	}
-	const setBytes = storagePreimageCacheWays * storagePreimageCacheEntryBytes
-	maxSets := uint64(sizeBytes / setBytes)
-	if maxSets == 0 {
-		maxSets = 1
+	if key, ok := storagePreimageDiskKeyOf(diskdb); ok {
+		c.diskKey = key
+		c.hasDiskKey = true
+		storagePreimageCoordMu.Lock()
+		coord := storagePreimageCoords[key]
+		if coord == nil {
+			coord = &storagePreimageDiskCoordinator{
+				bypassAll: storagePreimageRetiredOverflowed,
+				peers:     make(map[*storagePreimageCache]struct{}),
+			}
+			storagePreimageCoords[key] = coord
+		} else {
+			removeRetiredPreimageDiskKeyLocked(key)
+		}
+		coord.mu.Lock()
+		coord.peers[c] = struct{}{}
+		coord.mu.Unlock()
+		storagePreimageCoordMu.Unlock()
+		c.coord = coord
 	}
-	numSets := uint64(1)
-	for (numSets << 1) <= maxSets {
-		numSets <<= 1
-	}
-	c.table = make([]storagePreimageCacheEntry, numSets*storagePreimageCacheWays)
-	c.setMask = numSets - 1
 	return c
 }
 
@@ -94,10 +220,116 @@ func (c *storagePreimageCache) close() {
 	c.closed = true
 	c.table = nil
 	c.setMask = 0
+	c.bypassedKeys = nil
+	c.bypassAll = false
+	c.mu.Unlock()
+	if c.hasDiskKey && c.coord != nil {
+		storagePreimageCoordMu.Lock()
+		c.coord.mu.Lock()
+		delete(c.coord.peers, c)
+		empty := len(c.coord.peers) == 0 && c.coord.inFlightWrites == 0
+		hasBypass := c.coord.bypassAll || len(c.coord.bypassedKeys) > 0
+		c.coord.mu.Unlock()
+		if empty {
+			if !hasBypass {
+				if storagePreimageCoords[c.diskKey] == c.coord {
+					delete(storagePreimageCoords, c.diskKey)
+				}
+				removeRetiredPreimageDiskKeyLocked(c.diskKey)
+			} else {
+				removeRetiredPreimageDiskKeyLocked(c.diskKey)
+				storagePreimageRetiredBypassed = append(storagePreimageRetiredBypassed, c.diskKey)
+				for len(storagePreimageRetiredBypassed) > storagePreimageMaxRetiredCoords {
+					oldKey := storagePreimageRetiredBypassed[0]
+					storagePreimageRetiredBypassed = storagePreimageRetiredBypassed[1:]
+					if oldCoord := storagePreimageCoords[oldKey]; oldCoord != nil {
+						oldCoord.mu.Lock()
+						oldEmpty := len(oldCoord.peers) == 0 && oldCoord.inFlightWrites == 0
+						oldHasBypass := oldCoord.bypassAll || len(oldCoord.bypassedKeys) > 0
+						oldCoord.mu.Unlock()
+						if oldEmpty {
+							delete(storagePreimageCoords, oldKey)
+							if oldHasBypass {
+								storagePreimageRetiredOverflowed = true
+							}
+						}
+					}
+				}
+			}
+		}
+		storagePreimageCoordMu.Unlock()
+	}
+}
+
+func (c *storagePreimageCache) clearTable() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if !c.closed && len(c.table) > 0 {
+		clear(c.table)
+	}
 	c.mu.Unlock()
 }
 
-func computeStoragePreimageEntry(rec *StoragePreimageRecord) storagePreimageCacheEntry {
+func (c *storagePreimageCache) markBypassed(toWrite []pendingStoragePreimageWrite) {
+	if c == nil || len(toWrite) == 0 {
+		return
+	}
+	if c.coord != nil {
+		c.coord.mu.Lock()
+		c.evictKeys(toWrite)
+		c.coord.markBypassedLocked(toWrite)
+		c.coord.mu.Unlock()
+		return
+	}
+	c.markBypassedLocal(toWrite)
+}
+
+func (c *storagePreimageCache) markBypassedLocal(toWrite []pendingStoragePreimageWrite) {
+	if c == nil || len(toWrite) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || len(c.table) == 0 || c.bypassAll {
+		return
+	}
+	// Strictly cap allocation and bypass-set size before allocating the map.
+	if len(toWrite) > storagePreimageMaxBypassedKeys {
+		c.bypassAll = true
+		c.bypassedKeys = nil
+		clear(c.table)
+		return
+	}
+	if c.bypassedKeys == nil {
+		c.bypassedKeys = make(map[[2]uint64]struct{}, len(toWrite))
+	}
+	for _, item := range toWrite {
+		c.evictKeyLocked(item.entry.kLo, item.entry.kHi)
+		k := [2]uint64{item.entry.kLo, item.entry.kHi}
+		if _, exists := c.bypassedKeys[k]; exists {
+			continue
+		}
+		if len(c.bypassedKeys) >= storagePreimageMaxBypassedKeys {
+			c.bypassAll = true
+			c.bypassedKeys = nil
+			clear(c.table)
+			return
+		}
+		c.bypassedKeys[k] = struct{}{}
+	}
+}
+
+// storagePreimageDigestHook is an optional test-only instrumentation callback
+// (nil in production) used to independently count physical-key vs raw-slot
+// SHA-256 digest evaluations.
+var storagePreimageDigestHook func(isVal bool)
+
+func computeStoragePreimageKeyDigest(rec *StoragePreimageRecord) (uint64, uint64) {
+	if storagePreimageDigestHook != nil {
+		storagePreimageDigestHook(false)
+	}
 	var keyBuf [tcommon.AccountIDLength + 8 + 1 + rawdb.StateStoragePreimageOptimizedKeyLen]byte
 	id := rec.Owner.AccountID()
 	copy(keyBuf[:tcommon.AccountIDLength], id[:])
@@ -110,18 +342,31 @@ func computeStoragePreimageEntry(rec *StoragePreimageRecord) storagePreimageCach
 	off += int(rec.PhysicalKeyLen)
 
 	keyDigest := sha256.Sum256(keyBuf[:off])
-	valDigest := sha256.Sum256(rec.RawSlot[:])
 	kLo := binary.LittleEndian.Uint64(keyDigest[0:8])
 	kHi := binary.LittleEndian.Uint64(keyDigest[8:16])
 	if kLo == 0 && kHi == 0 {
 		// Reserve (0, 0) as the empty-slot sentinel.
 		kLo = 1
 	}
+	return kLo, kHi
+}
+
+func computeStoragePreimageValDigest(rec *StoragePreimageRecord) (uint64, uint64) {
+	if storagePreimageDigestHook != nil {
+		storagePreimageDigestHook(true)
+	}
+	valDigest := sha256.Sum256(rec.RawSlot[:])
+	return binary.LittleEndian.Uint64(valDigest[0:8]), binary.LittleEndian.Uint64(valDigest[8:16])
+}
+
+func computeStoragePreimageEntry(rec *StoragePreimageRecord) storagePreimageCacheEntry {
+	kLo, kHi := computeStoragePreimageKeyDigest(rec)
+	vLo, vHi := computeStoragePreimageValDigest(rec)
 	return storagePreimageCacheEntry{
 		kLo: kLo,
 		kHi: kHi,
-		vLo: binary.LittleEndian.Uint64(valDigest[0:8]),
-		vHi: binary.LittleEndian.Uint64(valDigest[8:16]),
+		vLo: vLo,
+		vHi: vHi,
 	}
 }
 
@@ -160,28 +405,51 @@ func (c *storagePreimageCache) insertLocked(e storagePreimageCacheEntry) {
 	c.table[base+1] = w0
 }
 
+func (c *storagePreimageCache) evictKeyLocked(kLo, kHi uint64) {
+	if len(c.table) == 0 || (kLo == 0 && kHi == 0) {
+		return
+	}
+	base := (kLo & c.setMask) * storagePreimageCacheWays
+	if c.table[base].kLo == kLo && c.table[base].kHi == kHi {
+		c.table[base] = c.table[base+1]
+		c.table[base+1] = storagePreimageCacheEntry{}
+		return
+	}
+	if c.table[base+1].kLo == kLo && c.table[base+1].kHi == kHi {
+		c.table[base+1] = storagePreimageCacheEntry{}
+	}
+}
+
 type pendingStoragePreimageWrite struct {
 	idx   int
 	entry storagePreimageCacheEntry
 }
 
-func (c *storagePreimageCache) flushRecords(db ethdb.Database, records []StoragePreimageRecord) error {
-	if c == nil || db == nil || len(records) == 0 {
-		return nil
+func (c *storagePreimageCache) prepareFlush(records []StoragePreimageRecord, checkCache bool) (toWrite []pendingStoragePreimageWrite, dedupHits int) {
+	if c == nil || len(records) == 0 {
+		return nil, 0
 	}
 
 	var candidates []pendingStoragePreimageWrite
 	if len(records) == 1 {
 		rec := &records[0]
 		if !validStoragePreimageRecord(rec) {
-			return nil
+			return nil, 0
+		}
+		var entry storagePreimageCacheEntry
+		if checkCache {
+			entry = computeStoragePreimageEntry(rec)
+		} else {
+			entry.kLo, entry.kHi = computeStoragePreimageKeyDigest(rec)
 		}
 		candidates = []pendingStoragePreimageWrite{{
 			idx:   0,
-			entry: computeStoragePreimageEntry(rec),
+			entry: entry,
 		}}
 	} else {
 		// Coalesce within the block keeping the last writer per physical key.
+		// Deduplicate on the physical-key digest first so duplicate staged
+		// records skip computing raw-slot SHA-256 digests.
 		seen := make(map[[2]uint64]struct{}, len(records))
 		candidates = make([]pendingStoragePreimageWrite, 0, len(records))
 		for i := len(records) - 1; i >= 0; i-- {
@@ -189,12 +457,16 @@ func (c *storagePreimageCache) flushRecords(db ethdb.Database, records []Storage
 			if !validStoragePreimageRecord(rec) {
 				continue
 			}
-			entry := computeStoragePreimageEntry(rec)
-			k := [2]uint64{entry.kLo, entry.kHi}
+			kLo, kHi := computeStoragePreimageKeyDigest(rec)
+			k := [2]uint64{kLo, kHi}
 			if _, dup := seen[k]; dup {
 				continue
 			}
 			seen[k] = struct{}{}
+			entry := storagePreimageCacheEntry{kLo: kLo, kHi: kHi}
+			if checkCache {
+				entry.vLo, entry.vHi = computeStoragePreimageValDigest(rec)
+			}
 			candidates = append(candidates, pendingStoragePreimageWrite{
 				idx:   i,
 				entry: entry,
@@ -202,59 +474,298 @@ func (c *storagePreimageCache) flushRecords(db ethdb.Database, records []Storage
 		}
 	}
 	if len(candidates) == 0 {
-		return nil
+		return nil, 0
 	}
 
-	// Filter against the cross-block cache under a single lock acquisition.
-	toWrite := candidates[:0]
-	c.mu.Lock()
-	if !c.closed && len(c.table) > 0 {
-		for _, item := range candidates {
-			if !c.containsLocked(item.entry) {
-				toWrite = append(toWrite, item)
+	if checkCache {
+		// Filter against the cross-block cache under a single lock acquisition.
+		toWrite = candidates[:0]
+		if c.coord != nil {
+			c.coord.mu.Lock()
+			if c.coord.inFlightWrites == 0 && !c.coord.bypassAll {
+				c.mu.Lock()
+				if !c.closed && len(c.table) > 0 {
+					for _, item := range candidates {
+						if c.coord.bypassedKeys != nil {
+							if _, bypassed := c.coord.bypassedKeys[[2]uint64{item.entry.kLo, item.entry.kHi}]; bypassed {
+								toWrite = append(toWrite, item)
+								continue
+							}
+						}
+						if !c.containsLocked(item.entry) {
+							toWrite = append(toWrite, item)
+						}
+					}
+				} else {
+					toWrite = candidates
+				}
+				c.mu.Unlock()
+			} else {
+				toWrite = candidates
 			}
+			c.coord.mu.Unlock()
+		} else {
+			c.mu.Lock()
+			if !c.closed && len(c.table) > 0 && !c.bypassAll {
+				for _, item := range candidates {
+					if c.bypassedKeys != nil {
+						if _, bypassed := c.bypassedKeys[[2]uint64{item.entry.kLo, item.entry.kHi}]; bypassed {
+							toWrite = append(toWrite, item)
+							continue
+						}
+					}
+					if !c.containsLocked(item.entry) {
+						toWrite = append(toWrite, item)
+					}
+				}
+			} else {
+				toWrite = candidates
+			}
+			c.mu.Unlock()
 		}
 	} else {
 		toWrite = candidates
 	}
-	c.mu.Unlock()
+	dedupHits = len(records) - len(toWrite)
+	return toWrite, dedupHits
+}
 
-	dedupHits := len(records) - len(toWrite)
+func writeStoragePreimageRecords(target ethdb.KeyValueWriter, records []StoragePreimageRecord, toWrite []pendingStoragePreimageWrite) error {
+	if target == nil || len(toWrite) == 0 {
+		return nil
+	}
+	var keyBuf [4 + tcommon.AccountIDLength + 8 + rawdb.StateStoragePreimageOptimizedKeyLen]byte
+	if batcher, ok := target.(ethdb.Batcher); ok {
+		batch := batcher.NewBatch()
+		for _, item := range toWrite {
+			rec := &records[item.idx]
+			k := rawdb.AppendStateStoragePreimageKey(keyBuf[:0], rec.Owner, rec.Generation, rec.PhysicalKey[:rec.PhysicalKeyLen])
+			if err := batch.Put(k, rec.RawSlot[:]); err != nil {
+				return err
+			}
+		}
+		return batch.Write()
+	}
+	for _, item := range toWrite {
+		rec := &records[item.idx]
+		k := rawdb.AppendStateStoragePreimageKey(keyBuf[:0], rec.Owner, rec.Generation, rec.PhysicalKey[:rec.PhysicalKeyLen])
+		if err := target.Put(k, rec.RawSlot[:]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *storagePreimageCache) evictKeys(toWrite []pendingStoragePreimageWrite) {
+	if c == nil || len(toWrite) == 0 {
+		return
+	}
+	c.mu.Lock()
+	if !c.closed && len(c.table) > 0 {
+		for _, item := range toWrite {
+			c.evictKeyLocked(item.entry.kLo, item.entry.kHi)
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *storagePreimageCache) beginWrite() (*storagePreimageDiskCoordinator, uint64) {
+	if c == nil || !c.hasDiskKey {
+		return nil, 0
+	}
+	// Resolve the live coordinator dynamically from storagePreimageCoords so a
+	// post-close CapturedCommit flush still coordinates with any reopened
+	// wrapper sharing the same underlying DiskDB pointer.
+	storagePreimageCoordMu.Lock()
+	coord := storagePreimageCoords[c.diskKey]
+	if coord == nil {
+		coord = &storagePreimageDiskCoordinator{
+			bypassAll: storagePreimageRetiredOverflowed,
+			peers:     make(map[*storagePreimageCache]struct{}),
+		}
+		storagePreimageCoords[c.diskKey] = coord
+	} else {
+		removeRetiredPreimageDiskKeyLocked(c.diskKey)
+	}
+	coord.mu.Lock()
+	coord.writeSeq++
+	coord.inFlightWrites++
+	seq := coord.writeSeq
+	coord.mu.Unlock()
+	storagePreimageCoordMu.Unlock()
+	return coord, seq
+}
+
+func (c *storagePreimageCache) abortWrite(coord *storagePreimageDiskCoordinator, toWrite []pendingStoragePreimageWrite) {
+	if c == nil || coord == nil {
+		return
+	}
+	coord.mu.Lock()
+	if coord.inFlightWrites > 0 {
+		coord.inFlightWrites--
+	}
+	coord.writeSeq++
+	c.evictKeys(toWrite)
+	for peer := range coord.peers {
+		if peer != c {
+			peer.evictKeys(toWrite)
+		}
+	}
+	empty := len(coord.peers) == 0 && coord.inFlightWrites == 0
+	coord.mu.Unlock()
+	if empty {
+		c.cleanupEmptyCoordinator(coord)
+	}
+}
+
+func (c *storagePreimageCache) cleanupEmptyCoordinator(coord *storagePreimageDiskCoordinator) {
+	if c == nil || !c.hasDiskKey || coord == nil {
+		return
+	}
+	storagePreimageCoordMu.Lock()
+	coord.mu.Lock()
+	empty := len(coord.peers) == 0 && coord.inFlightWrites == 0
+	hasBypass := coord.bypassAll || len(coord.bypassedKeys) > 0
+	coord.mu.Unlock()
+	if empty {
+		if !hasBypass {
+			if storagePreimageCoords[c.diskKey] == coord {
+				delete(storagePreimageCoords, c.diskKey)
+			}
+			removeRetiredPreimageDiskKeyLocked(c.diskKey)
+		} else {
+			removeRetiredPreimageDiskKeyLocked(c.diskKey)
+			storagePreimageRetiredBypassed = append(storagePreimageRetiredBypassed, c.diskKey)
+			for len(storagePreimageRetiredBypassed) > storagePreimageMaxRetiredCoords {
+				oldKey := storagePreimageRetiredBypassed[0]
+				storagePreimageRetiredBypassed = storagePreimageRetiredBypassed[1:]
+				if oldCoord := storagePreimageCoords[oldKey]; oldCoord != nil {
+					oldCoord.mu.Lock()
+					oldEmpty := len(oldCoord.peers) == 0 && oldCoord.inFlightWrites == 0
+					oldHasBypass := oldCoord.bypassAll || len(oldCoord.bypassedKeys) > 0
+					oldCoord.mu.Unlock()
+					if oldEmpty {
+						delete(storagePreimageCoords, oldKey)
+						if oldHasBypass {
+							storagePreimageRetiredOverflowed = true
+						}
+					}
+				}
+			}
+		}
+	}
+	storagePreimageCoordMu.Unlock()
+}
+
+func (c *storagePreimageCache) recordFlushed(toWrite []pendingStoragePreimageWrite, dedupHits int, admitCache bool, coord *storagePreimageDiskCoordinator, writeSeq uint64) {
+	if c != nil && len(toWrite) > 0 {
+		if coord != nil {
+			coord.mu.Lock()
+			if coord.inFlightWrites > 0 {
+				coord.inFlightWrites--
+			}
+			// If another writer is still in flight, advance writeSeq so that
+			// overlapping writer cannot positively admit a potentially stale
+			// entry when it finishes after us.
+			if coord.inFlightWrites > 0 {
+				coord.writeSeq++
+			}
+			if admitCache {
+				// Admit only when no concurrent write overlapped our DB write
+				// window; otherwise evict the affected keys across this cache
+				// and every active peer so stale values can never poison dedup.
+				if coord.writeSeq == writeSeq && coord.inFlightWrites == 0 && !coord.bypassAll {
+					c.mu.Lock()
+					if !c.closed && len(c.table) > 0 {
+						for _, item := range toWrite {
+							if coord.bypassedKeys != nil {
+								if _, bypassed := coord.bypassedKeys[[2]uint64{item.entry.kLo, item.entry.kHi}]; bypassed {
+									continue
+								}
+							}
+							c.insertLocked(item.entry)
+						}
+					}
+					c.mu.Unlock()
+					for peer := range coord.peers {
+						if peer != c {
+							peer.evictKeys(toWrite)
+						}
+					}
+				} else {
+					c.evictKeys(toWrite)
+					for peer := range coord.peers {
+						if peer != c {
+							peer.evictKeys(toWrite)
+						}
+					}
+				}
+			} else {
+				// A buffered/deferred flush may publish a colliding V0 raw slot
+				// to canonical DiskDB() at a later time (including across sibling
+				// or late-created Database wrappers sharing the same disk pointer).
+				c.evictKeys(toWrite)
+				coord.markBypassedLocked(toWrite)
+			}
+			empty := len(coord.peers) == 0 && coord.inFlightWrites == 0
+			coord.mu.Unlock()
+			if empty {
+				c.cleanupEmptyCoordinator(coord)
+			}
+		} else {
+			if admitCache {
+				c.mu.Lock()
+				if !c.closed && len(c.table) > 0 && !c.bypassAll {
+					for _, item := range toWrite {
+						if c.bypassedKeys != nil {
+							if _, bypassed := c.bypassedKeys[[2]uint64{item.entry.kLo, item.entry.kHi}]; bypassed {
+								continue
+							}
+						}
+						c.insertLocked(item.entry)
+					}
+				}
+				c.mu.Unlock()
+			} else {
+				c.markBypassedLocal(toWrite)
+			}
+		}
+	}
+	if len(toWrite) > 0 {
+		storagePreimageWritesCounter.Inc(int64(len(toWrite)))
+		storagePreimageBatchesCounter.Inc(1)
+	}
+	if dedupHits > 0 {
+		storagePreimageDedupHitsCounter.Inc(int64(dedupHits))
+	}
+}
+
+func (c *storagePreimageCache) flushRecords(db ethdb.KeyValueWriter, records []StoragePreimageRecord, useCache bool) error {
+	if c == nil || db == nil || len(records) == 0 {
+		return nil
+	}
+	toWrite, dedupHits := c.prepareFlush(records, useCache)
 	if len(toWrite) == 0 {
 		if dedupHits > 0 {
 			storagePreimageDedupHitsCounter.Inc(int64(dedupHits))
 		}
 		return nil
 	}
-
-	batch := db.NewBatch()
-	var keyBuf [4 + tcommon.AccountIDLength + 8 + rawdb.StateStoragePreimageOptimizedKeyLen]byte
-	for _, item := range toWrite {
-		rec := &records[item.idx]
-		k := rawdb.AppendStateStoragePreimageKey(keyBuf[:0], rec.Owner, rec.Generation, rec.PhysicalKey[:rec.PhysicalKeyLen])
-		if err := batch.Put(k, rec.RawSlot[:]); err != nil {
-			return err
+	coord, seq := c.beginWrite()
+	writeBegun := true
+	defer func() {
+		if writeBegun {
+			c.abortWrite(coord, toWrite)
 		}
-	}
-	if err := batch.Write(); err != nil {
+	}()
+	if err := writeStoragePreimageRecords(db, records, toWrite); err != nil {
 		return err
 	}
-
-	// Only admit into the seen-cache after durable batch.Write() succeeds so a
-	// transient write error can never poison deduplication on retry.
-	c.mu.Lock()
-	if !c.closed && len(c.table) > 0 {
-		for _, item := range toWrite {
-			c.insertLocked(item.entry)
-		}
+	if storagePreimageAfterWriteHook != nil {
+		storagePreimageAfterWriteHook()
 	}
-	c.mu.Unlock()
-
-	storagePreimageWritesCounter.Inc(int64(len(toWrite)))
-	if dedupHits > 0 {
-		storagePreimageDedupHitsCounter.Inc(int64(dedupHits))
-	}
-	storagePreimageBatchesCounter.Inc(1)
+	writeBegun = false
+	c.recordFlushed(toWrite, dedupHits, useCache, coord, seq)
 	return nil
 }
 
@@ -266,6 +777,7 @@ func validStoragePreimageRecord(rec *StoragePreimageRecord) bool {
 type storagePreimageChange struct {
 	state   *StateDB
 	prevLen int
+	count   int
 }
 
 func (c storagePreimageChange) revert(_ map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
@@ -313,7 +825,7 @@ func (s *StateDB) recordStoragePreimage(addr tcommon.Address, generation uint64,
 	}
 	prevLen := len(s.storagePreimages)
 	s.storagePreimages = append(s.storagePreimages, rec)
-	s.journal.append(storagePreimageChange{state: s, prevLen: prevLen})
+	s.journal.append(storagePreimageChange{state: s, prevLen: prevLen, count: 1})
 }
 
 func (s *StateDB) recordStoragePreimageForCommit(addr tcommon.Address, generation uint64, physicalKey []byte, rawSlot tcommon.Hash) {
@@ -376,14 +888,7 @@ func (s *StateDB) RecordStoragePreimages(records []StoragePreimageRecord) {
 	}
 	prevLen := len(s.storagePreimages)
 	s.storagePreimages = append(s.storagePreimages, records...)
-	s.journal.append(storagePreimageChange{state: s, prevLen: prevLen})
-}
-
-func (s *StateDB) flushStoragePreimages() error {
-	if s == nil || s.db == nil || s.db.storagePreimages == nil || len(s.storagePreimages) == 0 {
-		return nil
-	}
-	return s.db.storagePreimages.flushRecords(s.db.DiskDB(), s.storagePreimages)
+	s.journal.append(storagePreimageChange{state: s, prevLen: prevLen, count: len(records)})
 }
 
 func (s *StateDB) resetStoragePreimages() {

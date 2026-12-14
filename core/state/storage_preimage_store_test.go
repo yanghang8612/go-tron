@@ -7,6 +7,7 @@ import (
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -569,9 +570,9 @@ func TestStoragePreimageDeferFoldAsyncCommit(t *testing.T) {
 	if s.StoragePreimageCount() != 0 {
 		t.Fatalf("expected buffered preimages cleared after deferFold Commit, got %d", s.StoragePreimageCount())
 	}
-	got, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, phys[:])
-	if err != nil || !ok || got != slot {
-		t.Fatalf("deferFold preimage: got (%s, ok=%v, err=%v), want %s", got.Hex(), ok, err, slot.Hex())
+	// Before Fold and FlushLatest, sp1- must NOT leak to DiskDB().
+	if _, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, phys[:]); err != nil || ok {
+		t.Fatalf("deferFold leaked preimage to disk before Fold/FlushLatest: ok=%v err=%v", ok, err)
 	}
 	captured := s.TakeCapturedFold()
 	if captured == nil {
@@ -580,8 +581,16 @@ func TestStoragePreimageDeferFoldAsyncCommit(t *testing.T) {
 	if _, err := captured.Fold(s.accountKVIndex()); err != nil {
 		t.Fatalf("captured.Fold: %v", err)
 	}
+	gotLayer, okLayer, err := rawdb.ReadStateStoragePreimage(s.accountKVIndex(), addr, 0, phys[:])
+	if err != nil || !okLayer || gotLayer != slot {
+		t.Fatalf("deferFold layer preimage after Fold: got (%s, ok=%v, err=%v), want %s", gotLayer.Hex(), okLayer, err, slot.Hex())
+	}
 	if err := scope.FlushLatest(); err != nil {
 		t.Fatalf("scope.FlushLatest: %v", err)
+	}
+	got, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, phys[:])
+	if err != nil || !ok || got != slot {
+		t.Fatalf("deferFold disk preimage after FlushLatest: got (%s, ok=%v, err=%v), want %s", got.Hex(), ok, err, slot.Hex())
 	}
 }
 
@@ -593,5 +602,138 @@ func TestStoragePreimageHistoricalViewNeverCaptures(t *testing.T) {
 	s.accountKVLatestReader = historicalLatestView{blockNum: 100}
 	if s.shouldCaptureStoragePreimages() {
 		t.Fatal("expected historicalLatestView StateDB to never capture preimages")
+	}
+}
+
+// STATE-06: Commit through a blockbuffer layer followed by Discard (fork rollback)
+// must leak zero sp1- rows to DiskDB() and must not poison storagePreimageCache
+// for a subsequent canonical commit writing a colliding legacy physical key.
+func TestStoragePreimageBlockBufferDiscardNoLeakAndCollidingRetry(t *testing.T) {
+	s, disk, db := newPreimageTestState(t, DatabaseConfig{
+		RecordStoragePreimages:        true,
+		StoragePreimageCacheSizeBytes: 1 << 20,
+	})
+	addr := testAddr(71)
+	s.CreateAccount(addr, corepb.AccountType_Contract)
+	s.SetContract(addr, &contractpb.SmartContract{ContractAddress: addr.Bytes(), Version: 0})
+	root0, err := s.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	slotA := tcommon.HexToHash("0x11111111111111111111111111111111deadbeefcafebabe0123456789abcdef")
+	slotB := tcommon.HexToHash("0x22222222222222222222222222222222deadbeefcafebabe0123456789abcdef")
+	phys := LegacyStorageRowKey(addr, slotA, &contractpb.SmartContract{ContractAddress: addr.Bytes(), Version: 0})
+	if phys != LegacyStorageRowKey(addr, slotB, &contractpb.SmartContract{ContractAddress: addr.Bytes(), Version: 0}) {
+		t.Fatal("expected colliding legacy V0 physical keys")
+	}
+
+	// Unsolidified fork block in blockbuffer -> Commit -> Discard.
+	buf := blockbuffer.New(disk)
+	buf.BeginBlock(tcommon.Hash{31: 1}, 1)
+	forkState, err := New(root0, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forkState.SetAccountKVIndexStore(buf)
+	cFork := forkState.BeginLegacyTVMStorageCommit(addr, false)
+	if err := cFork.WriteRowWithSlot(slotA, phys, tcommon.Hash{31: 1}, tcommon.Hash{}, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := forkState.Commit(); err != nil {
+		t.Fatalf("fork commit into blockbuffer: %v", err)
+	}
+	// Present in blockbuffer layer, absent on DiskDB().
+	if got, ok, err := rawdb.ReadStateStoragePreimage(buf, addr, 0, phys[:]); err != nil || !ok || got != slotA {
+		t.Fatalf("blockbuffer preimage: got (%s, %v, %v), want %s", got.Hex(), ok, err, slotA.Hex())
+	}
+	if _, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, phys[:]); err != nil || ok {
+		t.Fatalf("unsolidified fork leaked sp1- to DiskDB: ok=%v err=%v", ok, err)
+	}
+	buf.Discard()
+
+	// Canonical commit writing slotA (and later colliding slotB) must persist cleanly.
+	canon, err := New(root0, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cCanon := canon.BeginLegacyTVMStorageCommit(addr, false)
+	if err := cCanon.WriteRowWithSlot(slotA, phys, tcommon.Hash{31: 2}, tcommon.Hash{}, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	root1, err := canon.Commit()
+	if err != nil {
+		t.Fatalf("canonical commit slotA: %v", err)
+	}
+	if got, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, phys[:]); err != nil || !ok || got != slotA {
+		t.Fatalf("canonical slotA preimage missing (cache poisoned?): got (%s, %v, %v)", got.Hex(), ok, err)
+	}
+
+	canon2, err := New(root1, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cCanon2 := canon2.BeginLegacyTVMStorageCommit(addr, false)
+	if err := cCanon2.WriteRowWithSlot(slotB, phys, tcommon.Hash{31: 3}, tcommon.Hash{31: 2}, true, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := canon2.Commit(); err != nil {
+		t.Fatalf("canonical commit colliding slotB: %v", err)
+	}
+	if got, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, phys[:]); err != nil || !ok || got != slotB {
+		t.Fatalf("canonical colliding slotB preimage: got (%s, %v, %v), want %s", got.Hex(), ok, err, slotB.Hex())
+	}
+}
+
+// STATE-06: Failed Commit after prepareAccountCommitPlanWithArena must truncate
+// unjournaled commit-time preimage records from s.storagePreimages.
+func TestStoragePreimageFailedCommitTruncatesUnjournaled(t *testing.T) {
+	s, disk, _ := newPreimageTestState(t, DatabaseConfig{RecordStoragePreimages: true})
+	addr := testAddr(72)
+	slot := tcommon.Hash{31: 7}
+	s.CreateAccount(addr, corepb.AccountType_Contract)
+	s.SetState(addr, slot, tcommon.Hash{31: 99})
+	preCommitCount := s.StoragePreimageCount()
+	if preCommitCount != 1 {
+		t.Fatalf("preCommitCount=%d, want 1", preCommitCount)
+	}
+
+	// Inject a commit failure during FlushLatest (after prepareAccountCommitPlanWithArena
+	// appended an unjournaled recordStoragePreimageForCommit entry).
+	disk.injectErr = errors.New("injected commit failure")
+	if _, err := s.Commit(); err == nil {
+		t.Fatal("expected Commit to fail")
+	}
+	disk.injectErr = nil
+	if got := s.StoragePreimageCount(); got != preCommitCount {
+		t.Fatalf("unjournaled preimage records leaked on failed Commit: got %d, want %d", got, preCommitCount)
+	}
+}
+
+// STATE-06: CapturedCommit.Release() without Fold writes zero sp1- rows.
+func TestStoragePreimageCapturedCommitReleaseWritesNothing(t *testing.T) {
+	s, disk, _ := newPreimageTestState(t, DatabaseConfig{RecordStoragePreimages: true})
+	addr := testAddr(73)
+	slot := tcommon.Hash{31: 8}
+	s.CreateAccount(addr, corepb.AccountType_Contract)
+	phys := s.LegacyTVMStorageRowKey(addr, slot)
+	c := s.BeginLegacyTVMStorageCommit(addr, true)
+	if err := c.WriteRowWithSlot(slot, phys, tcommon.Hash{31: 5}, tcommon.Hash{}, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	scope := s.NewCommitScope()
+	defer scope.Discard()
+	s.SetDeferFold(true)
+	if _, _, err := s.CommitWithStatsOptionsInScope(scope, CommitOptions{BlockNumber: 1, DeepAsync: true}); err != nil {
+		t.Fatalf("deferFold Commit: %v", err)
+	}
+	captured := s.TakeCapturedFold()
+	if captured == nil {
+		t.Fatal("expected captured fold")
+	}
+	captured.Release()
+	if has, err := rawdb.HasAnyStateStoragePreimages(disk); err != nil || has {
+		t.Fatalf("CapturedCommit.Release leaked sp1- to disk: has=%v err=%v", has, err)
 	}
 }

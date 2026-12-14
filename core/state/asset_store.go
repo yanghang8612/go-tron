@@ -132,7 +132,7 @@ func (s *StateDB) lookupAssetStaticMeta(key []byte) (cachedAssetStaticMeta, erro
 			return entry, nil
 		}
 	}
-	raw, ok, err := s.getAccountKVForDecodingFromObject(sysObj, tcommon.SystemAccountAddress, kvdomains.SystemAsset, key)
+	raw, ok, err := s.getAccountKVForDecodingFromObjectRecorded(sysObj, tcommon.SystemAccountAddress, kvdomains.SystemAsset, key)
 	if err != nil {
 		return cachedAssetStaticMeta{}, err
 	}
@@ -178,7 +178,7 @@ func (s *StateDB) lookupAssetBandwidthHot(hotKey []byte) (usage, latest int64, e
 			return entry.usage, entry.latest, entry.exists, nil
 		}
 	}
-	hotRaw, hotOK, hotErr := s.getAccountKVForDecodingFromObject(sysObj, tcommon.SystemAccountAddress, kvdomains.SystemAsset, hotKey)
+	hotRaw, hotOK, hotErr := s.getAccountKVForDecodingFromObjectRecorded(sysObj, tcommon.SystemAccountAddress, kvdomains.SystemAsset, hotKey)
 	if hotErr != nil {
 		return 0, 0, false, hotErr
 	}

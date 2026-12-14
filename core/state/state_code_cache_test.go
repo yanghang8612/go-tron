@@ -58,10 +58,10 @@ func TestStateCodeCacheBoundedLRUEviction(t *testing.T) {
 	cache.admit(hashC, codeC)
 
 	cache.mu.Lock()
-	bytesUsed, entries := cache.bytes, len(cache.entries)
-	_, hasA := cache.entries[hashA]
-	_, hasB := cache.entries[hashB]
-	_, hasC := cache.entries[hashC]
+	bytesUsed, entries := cache.bytes, cache.entryCountLocked()
+	hasA := cache.hasEntryLocked(hashA)
+	hasB := cache.hasEntryLocked(hashB)
+	hasC := cache.hasEntryLocked(hashC)
 	cache.mu.Unlock()
 	if bytesUsed > cache.maxBytes || entries != 2 {
 		t.Fatalf("cache bounds = %d bytes/%d entries, max %d", bytesUsed, entries, cache.maxBytes)
@@ -145,7 +145,7 @@ func TestStateCodeCacheDatabaseCloseReleasesEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	cache.mu.Lock()
-	closed, bytesUsed, entries := cache.closed, cache.bytes, len(cache.entries)
+	closed, bytesUsed, entries := cache.closed, cache.bytes, cache.entryCountLocked()
 	cache.mu.Unlock()
 	if !closed || bytesUsed != 0 || entries != 0 {
 		t.Fatalf("closed cache state = closed %v, bytes %d, entries %d", closed, bytesUsed, entries)

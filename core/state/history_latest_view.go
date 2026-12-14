@@ -79,8 +79,8 @@ func (v historicalLatestView) KVGeneration(owner tcommon.Address) (uint64, bool,
 }
 
 func (v historicalLatestView) GetLatest(owner tcommon.Address, domain kvdomains.KVDomain, key []byte) ([]byte, bool, error) {
-	generation, ok, err := v.KVGeneration(owner)
-	if err != nil || !ok {
+	generation, _, err := v.KVGeneration(owner)
+	if err != nil {
 		return nil, false, err
 	}
 	return v.KVLatest(owner, generation, domain, key)

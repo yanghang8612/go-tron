@@ -74,28 +74,34 @@ func UnmarshalDelegationPage(data []byte) ([][]byte, error) {
 	if len(data) < 5 || !bytes.Equal(data[:4], delegationPageMagic) {
 		return nil, fmt.Errorf("invalid delegation page header")
 	}
-	count, n := binary.Uvarint(data[4:])
-	if n <= 0 || count > DelegationPageEntries {
+	count, payload, err := consumeUvarint(data[4:])
+	if err != nil || count > DelegationPageEntries {
 		return nil, fmt.Errorf("invalid delegation page count")
 	}
-	// Keep one owned byte arena and one header array per bounded page.
-	owned := bytes.Clone(data)
-	rest := owned[4+n:]
-	out := make([][]byte, 0, int(count))
+	// Validate canonical framing, entry bounds, and trailing bytes on input
+	// before cloning into the owned byte arena.
+	scan := payload
 	for i := uint64(0); i < count; i++ {
-		size, n := binary.Uvarint(rest)
-		if n <= 0 {
+		size, next, err := consumeUvarint(scan)
+		if err != nil {
 			return nil, fmt.Errorf("invalid delegation page entry length")
 		}
-		rest = rest[n:]
-		if size > uint64(len(rest)) {
+		if size > uint64(len(next)) {
 			return nil, fmt.Errorf("truncated delegation page entry")
 		}
-		out = append(out, rest[:int(size):int(size)])
-		rest = rest[int(size):]
+		scan = next[int(size):]
 	}
-	if len(rest) != 0 {
+	if len(scan) != 0 {
 		return nil, fmt.Errorf("trailing delegation page bytes")
+	}
+	// Keep one owned byte arena and one header array per bounded page.
+	owned := bytes.Clone(payload)
+	rest := owned
+	out := make([][]byte, 0, int(count))
+	for i := uint64(0); i < count; i++ {
+		size, next, _ := consumeUvarint(rest)
+		out = append(out, next[:int(size):int(size)])
+		rest = next[int(size):]
 	}
 	return out, nil
 }

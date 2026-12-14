@@ -10,6 +10,8 @@ import (
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/proto"
 )
 
 // TestStateObjectCopyFieldPolicy is deliberately exhaustive. stateObject is a
@@ -21,8 +23,8 @@ func TestStateObjectCopyFieldPolicy(t *testing.T) {
 		"address": "copy", "account": "deep-copy",
 		"wrapperEscaped": "reset-private-wrapper", "cacheTouched": "reset-working-set",
 		"cacheGeneration": "reset-working-set", "accountProto": "deep-copy-or-reencode",
-		"accountProtoLoaded": "reset-owned-by-copy", "dirty": "copy", "accountDirty": "copy",
-		"blockStartLatest": "reset-cache", "blockStartLatestExists": "reset-cache", "blockStartLatestLoaded": "reset-cache", "blockStartLatestAliased": "reset-cache",
+		"accountProtoLoaded": "reset-owned-by-copy", "dirty": "copy", "accountDirty": "copy", "localAccountFields": "copy",
+		"blockStartLatest": "deep-copy", "blockStartLatestExists": "copy", "blockStartLatestLoaded": "copy", "blockStartLatestAliased": "reset-owned-clone",
 		"accountMapsLoaded": "copy", "accountPermissionsLoaded": "copy",
 		"overrideClearedStorage": "copy",
 		"accountPermissionPoint": "deep-copy", "accountPermissionPointID": "copy",
@@ -42,16 +44,20 @@ func TestStateObjectCopyFieldPolicy(t *testing.T) {
 		"accountFrozenV2PointAmounts": "copy", "deleted": "copy", "created": "copy",
 		"code": "deep-copy", "codeHash": "copy", "codeDirty": "copy",
 		"codeReadOnly": "copy-immutable", "codeReadOnlyHash": "copy-immutable",
-		"contractMeta": "deep-copy", "contractMetaDirty": "copy",
+		"contractMeta": "deep-copy", "contractMetaEncoded": "deep-copy", "contractMetaDirty": "copy",
 		"contractRuntime": "copy", "contractRuntimeLoaded": "copy",
-		"contractRuntimeExists": "copy", "storageKeyPrefix": "copy",
+		"contractRuntimeExists": "copy", "storageAddrHash": "copy", "storageKeyPrefix": "copy",
 		"storageKeyLayoutCached": "copy", "storageKeyHashSlot": "copy",
+		"storageLayoutFromMeta": "copy", "storageLayoutVersion": "copy",
+		"storageLayoutTrxHash": "copy", "storageLayoutTrxHashLen": "copy",
 		"storage": "deep-copy", "storageHighWater": "recompute",
 		"legacyStorageRows": "reset-private-derived-cache", "legacyStorageRowsHighWater": "reset-private-derived-cache",
 		"dirtyStorage": "deep-copy", "dirtyStorageHighWater": "recompute",
-		"selfDestructed": "copy", "accountKVRoot": "copy",
-		"accountKVGeneration": "copy", "accountKVGenerationDirty": "copy",
-		"kvDirty": "deep-copy", "kvDirtyHighWater": "recompute", "dirtySet": "rebind",
+		"dirtyStoragePhysIdx": "reset-private-derived-cache",
+		"selfDestructed":      "copy", "accountKVRoot": "copy",
+		"accountKVGeneration": "copy", "accountKVGenerationDirty": "copy", "speculativeGenOrigin": "copy-provenance",
+		"speculativeFirstGen": "copy-provenance", "hasSpeculativeFirstGen": "copy-provenance",
+		"kvDirty": "deep-copy", "kvDirtyHighWater": "recompute", "kvDirtyLiveCount": "recompute", "dirtySet": "rebind",
 		"legacyDelegation": "reset-private-derived-cache",
 	}
 	typ := reflect.TypeOf(stateObject{})
@@ -74,16 +80,61 @@ func TestStateDBCopyTopLevelFieldPolicy(t *testing.T) {
 	policies := map[string]string{
 		"db": "share-database", "dbErr": "copy-fail-closed",
 		"stateObjects": "deep-copy", "witnesses": "deep-copy",
-		"transactionVersionedReader":         "share-immutable-reader",
-		"transactionVersionedTxIndex":        "copy",
-		"transactionVersionedHydrated":       "deep-copy",
-		"transactionVersionedMissing":        "deep-copy",
-		"transactionVersionedStorageChecked": "deep-copy",
-		"trc10TokenKeyScratch":               "reset-scratch", "assetIDKeyScratch": "reset-scratch",
+		"transactionVersionedReader":                   "share-immutable-reader",
+		"transactionVersionedTxIndex":                  "copy",
+		"transactionVersionedHydrated":                 "deep-copy",
+		"transactionVersionedMissing":                  "deep-copy",
+		"transactionVersionedHidden":                   "deep-copy",
+		"transactionVersionedStorageChecked":           "deep-copy",
+		"versionedStorageCheckedFullScans":             "reset-metrics",
+		"versionedStorageCheckedVisits":                "reset-metrics",
+		"optConflictSlotVisits":                        "reset-metrics",
+		"versionedUnbindJournalScans":                  "reset-metrics",
+		"versionedUnbindPreimageVisits":                "reset-metrics",
+		"versionedBindJournalMark":                     "reset-journal-buffer",
+		"versionedBindPreimageMark":                    "reset-journal-buffer",
+		"versionedSessionJournalMark":                  "reset-journal-buffer",
+		"versionedSessionPreimageMark":                 "reset-journal-buffer",
+		"copiedPublished":                              "deep-copy",
+		"copiedPublishedSnapshotWork":                  "reset-temporal-capture",
+		"captureEpoch":                                 "reset-temporal-capture",
+		"domainCaptureRevertedPastAccepted":            "reset-temporal-capture",
+		"domainCaptureRevertedAcceptedMark":            "reset-temporal-capture",
+		"domainCaptureRevertedToMark":                  "reset-temporal-capture",
+		"domainCaptureReconstructPending":              "reset-temporal-capture",
+		"domainCaptureReconstructStartMark":            "reset-temporal-capture",
+		"domainCaptureHasUnpublishedStage":             "reset-temporal-capture",
+		"domainCaptureUnpublishedStageStartMark":       "reset-temporal-capture",
+		"domainCaptureUnpublishedStageEpoch":           "reset-temporal-capture",
+		"domainCaptureActiveStage":                     "reset-temporal-capture",
+		"domainCaptureActiveStageRev":                  "reset-temporal-capture",
+		"domainCapturePendingPackedTransfer":           "reset-temporal-capture",
+		"domainPublishCheckpoint":                      "reset-temporal-capture",
+		"domainCaptureStaleFast":                       "deep-copy",
+		"domainCaptureStaleFallback":                   "deep-copy",
+		"domainCaptureStaleWorkVisits":                 "reset-metrics",
+		"domainCapturePublishedNoJournal":              "reset-temporal-capture",
+		"domainCaptureAdoptedCopiedPrefix":             "reset-temporal-capture",
+		"hasDisabledCaptureUnreplayableMark":           "reset-temporal-capture",
+		"disabledCaptureUnreplayableMark":              "reset-temporal-capture",
+		"disabledCaptureUnreplayableNoJournal":         "copy",
+		"copiedUnpublishedJournal":                     "deep-copy",
+		"copiedUnpublishedNoJournalAccounts":           "deep-copy",
+		"copiedUnpublishedNoJournalKVs":                "deep-copy",
+		"copiedUnpublishedUnreplayable":                "copy",
+		"copiedUnpublishedFromVersioned":               "copy",
+		"localNoJournalFromVersioned":                  "reset-temporal-capture",
+		"copiedFromTemporalCapture":                    "copy",
+		"copiedHasUnpublishedStage":                    "copy",
+		"domainStageRetainedCopiedUnpublishedJournal":  "reset-temporal-capture",
+		"domainStageRetainedCopiedUnpublishedAccounts": "reset-temporal-capture",
+		"domainStageRetainedCopiedUnpublishedKVs":      "reset-temporal-capture",
+		"noJournalRevertVisits":                        "reset-metrics",
+		"trc10TokenKeyScratch":                         "reset-scratch", "assetIDKeyScratch": "reset-scratch",
 		"assetBytesKeyScratch": "reset-scratch", "assetBandwidthKeyScratch": "reset-scratch",
 		"accountUint32KeyScratch": "reset-scratch", "witnessCapsuleKeys": "reset-cache",
 		"accountRowMarshalScratch": "reset-scratch", "delegRewardKeyScratch": "reset-scratch",
-		"storageRowKeyScratch": "reset-scratch", "storageRowValScratch": "reset-scratch",
+		"storageRowKeyScratch": "reset-scratch", "storageOptRowKeyScratch": "reset-scratch", "storageRowValScratch": "reset-scratch",
 		"kvDecodeScratch": "reset-scratch",
 		"delegKeyScratch": "reset-scratch",
 		"lastStateObject": "reset-cache", "touchedStateObjects": "reset-working-set",
@@ -93,19 +144,21 @@ func TestStateDBCopyTopLevelFieldPolicy(t *testing.T) {
 		"storageObservability":         "reset-metrics", "oversizedStorageSamples": "reset-metrics",
 		"loadedAccountProtoObjects": "reset-owned-copy-protos",
 		"dirtyWitnesses":            "deep-copy", "standbyWitnessVersion": "copy",
-		"txFinalizeDirty": "deep-copy", "dirtyObjects": "rebuild",
+		"txFinalizeDirty": "deep-copy", "txZeroStorageSlots": "deep-copy", "storageOverlayEpoch": "reset-cache", "storageTxEpoch": "reset-cache", "txFinalizeEpoch": "reset-cache", "needStorageOptReconcile": "copy", "needContractMetaReconcile": "copy", "dirtyObjects": "rebuild",
 		"dirtyContractMeta": "rebuild", "systemRewardCycleDataDirty": "copy",
 		"accountCommitPlans": "reset-workspace", "kvEntryArena": "reset-owned-copy-values",
 		"journalLatestArena": "reset-owned-copy-values",
 		"journal":            "fresh", "snapshots": "reset", "balanceTrace": "fresh",
 		"balanceTraceSnapshots": "reset", "accountJournalPos": "reset",
 		"transientStorage": "deep-copy", "selfDestructMarks": "deep-copy",
-		"domainChangeNoJournalAccounts": "reset-temporal-capture",
-		"domainChangeNoJournalKVs":      "reset-temporal-capture",
-		"storagePreimages":              "reset-journal-buffer",
-		"dynProps":                      "share-requires-explicit-copy-before-execution",
-		"transactionAccess":             "reset-recorder", "originRoot": "copy",
-		"deferFold": "reset-commit-control", "capturedFold": "reset-commit-control",
+		"domainChangeNoJournalAccounts":        "reset-temporal-capture",
+		"domainChangeNoJournalKVs":             "reset-temporal-capture",
+		"domainStageRetainedNoJournalAccounts": "reset-temporal-capture",
+		"domainStageRetainedNoJournalKVs":      "reset-temporal-capture",
+		"storagePreimages":                     "reset-journal-buffer",
+		"dynProps":                             "share-requires-explicit-copy-before-execution",
+		"transactionAccess":                    "reset-recorder", "originRoot": "copy",
+		"deferFold": "reset-commit-control", "capturedFold": "reset-commit-control", "activeAtomicScope": "reset-commit-control", "borrowedAtomicBuffer": "copy", "borrowedAtomicCommits": "copy", "copiedFromUnflushedAtomicScope": "copy",
 		"accountKVIndexStore": "share-reader-writer", "accountKVLatestReader": "share-immutable-reader",
 		"accountKVLatestIterator": "share-immutable-reader", "flatLatestReader": "share-immutable-reader",
 		"changeSet": "reset-temporal-capture", "codeStore": "share-code-store",
@@ -204,11 +257,6 @@ func TestStateDBCopiesPreserveMaterializedSnapshotCaches(t *testing.T) {
 	obj.accountResourceLoaded = true
 	obj.accountFrozenBandwidthLoaded = true
 	obj.accountTronPowerLoaded = true
-	obj.trc10PointDomain = kvdomains.AccountAssetV2
-	obj.trc10PointKey = "1000001"
-	obj.trc10PointValue = 123
-	obj.trc10PointExists = true
-	obj.trc10PointLoaded = true
 	obj.accountFrozenV2PointLoaded = 0b111
 	obj.accountFrozenV2PointExists = 0b101
 	obj.accountFrozenV2PointAmounts = [3]int64{11, 22, 33}
@@ -229,7 +277,14 @@ func TestStateDBCopiesPreserveMaterializedSnapshotCaches(t *testing.T) {
 
 	// If a copy loses a loaded marker, these deliberately empty shared rows
 	// replace the source's exact in-memory snapshot on the first accessor call.
+	// Install the reader before populating trc10Point since changing the backing
+	// latest view intentionally invalidates stale durable TRC10 point caches.
 	sdb.setAccountKVLatestView(&countingAccountKVLatestReader{}, nil)
+	obj.trc10PointDomain = kvdomains.AccountAssetV2
+	obj.trc10PointKey = "1000001"
+	obj.trc10PointValue = 123
+	obj.trc10PointExists = true
+	obj.trc10PointLoaded = true
 
 	for name, copyFn := range map[string]func() (*StateDB, error){
 		"full":            sdb.Copy,
@@ -545,6 +600,564 @@ func TestStateDBCopiesRetainUnflushedWitnessView(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStateDBCopiesIsolateHiddenOverlaysAndBlockStartLatest(t *testing.T) {
+	sdb := newTestStateDB(t)
+	addr := testAddr(0x88)
+	key := []byte("hidden-copy-key")
+	val := []byte("durable-val")
+	slot := tcommon.Hash{0x11}
+	slotVal := tcommon.Hash{0x22}
+
+	sdb.CreateAccount(addr, corepb.AccountType_Contract)
+	sdb.AddBalance(addr, 500)
+	if err := sdb.SetAccountKV(addr, kvdomains.AccountAsset, key, val); err != nil {
+		t.Fatal(err)
+	}
+	sdb.SetState(addr, slot, slotVal)
+	root, err := sdb.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	source := reopenStateDB(t, root, sdb.db)
+	// Hydrate blockStartLatest and stage local KV deletion + present-zero storage.
+	liveReader := testTransactionVersionedReader{}
+	source.SetTransactionVersionedValueReader(liveReader, 1)
+	if err := source.DeleteAccountKV(addr, kvdomains.AccountAsset, key); err != nil {
+		t.Fatal(err)
+	}
+	source.SetState(addr, slot, tcommon.Hash{})
+	// Ensure blockStartLatest is populated on a durable-present dirty object as well.
+	other := testAddr(0x89)
+	source.SetTransactionVersionedValueReader(nil, 0)
+	source.AddBalance(other, 10)
+	sourceObj := source.stateObjects[addr]
+	if sourceObj == nil || !sourceObj.blockStartLatestLoaded || !sourceObj.blockStartLatestExists || len(sourceObj.blockStartLatest) == 0 {
+		t.Fatalf("expected loaded durable blockStartLatest on %x", addr)
+	}
+	origBlockStart := bytes.Clone(sourceObj.blockStartLatest)
+
+	// Rebind to a tombstone reader and trigger hiding of addr into transactionVersionedHidden.
+	tombstone := testTransactionVersionedReader{
+		{Kind: TransactionAccessAccountField, Address: addr, AccountField: TransactionAccountFieldExistence}: {
+			{txIndex: 1, value: TransactionWriteValue{Exists: false}},
+		},
+	}
+	source.SetTransactionVersionedValueReader(tombstone, 2)
+	if source.AccountExists(addr) {
+		t.Fatal("expected tombstone reader to report absence")
+	}
+	if source.transactionVersionedHidden[addr] == nil {
+		t.Fatal("expected addr to be preserved in transactionVersionedHidden")
+	}
+
+	for name, copyFn := range map[string]func() (*StateDB, error){
+		"Copy":                   source.Copy,
+		"CopyBlockExecutionBase": source.CopyBlockExecutionBase,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cp, err := copyFn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Verify hidden overlay was cloned independently.
+			cpHidden := cp.transactionVersionedHidden[addr]
+			srcHidden := source.transactionVersionedHidden[addr]
+			if cpHidden == nil || cpHidden == srcHidden {
+				t.Fatalf("expected distinct cloned hidden overlay, got cp=%p src=%p", cpHidden, srcHidden)
+			}
+			if !cpHidden.blockStartLatestLoaded || !cpHidden.blockStartLatestExists || cpHidden.blockStartLatestAliased {
+				t.Fatalf("unexpected copied blockStartLatest metadata: loaded=%v exists=%v aliased=%v",
+					cpHidden.blockStartLatestLoaded, cpHidden.blockStartLatestExists, cpHidden.blockStartLatestAliased)
+			}
+			if !bytes.Equal(cpHidden.blockStartLatest, origBlockStart) {
+				t.Fatalf("copied blockStartLatest mismatch")
+			}
+			// Mutating copy's blockStartLatest backing slice must not affect source.
+			cpHidden.blockStartLatest[0] ^= 0xff
+			if !bytes.Equal(srcHidden.blockStartLatest, origBlockStart) {
+				t.Fatalf("mutating copy blockStartLatest mutated source slice")
+			}
+			// Finalizing and unbinding copy must not affect source's hidden overlay.
+			cp.FinalizeTransaction()
+			cp.SetTransactionVersionedValueReader(nil, 0)
+			if v, exists := cp.GetStateWithExist(addr, slot); v != (tcommon.Hash{}) || exists {
+				t.Fatalf("copy finalized hidden zero slot = (%x, %v), want (0, false)", v, exists)
+			}
+			if _, exists, err := cp.GetAccountKV(addr, kvdomains.AccountAsset, key); err != nil || exists {
+				t.Fatalf("copy hidden KV deletion lost: exists=%v err=%v", exists, err)
+			}
+			// Source's hidden overlay must remain untouched (still present-zero before source FinalizeTransaction).
+			if sl, ok := srcHidden.storage[slot]; !ok || sl.value != (tcommon.Hash{}) || !sl.exists {
+				t.Fatalf("copy FinalizeTransaction mutated source hidden storage slot: %+v ok=%v", sl, ok)
+			}
+			if source.transactionVersionedHidden[addr] == nil {
+				t.Fatalf("copy unbind cleared source transactionVersionedHidden")
+			}
+		})
+	}
+}
+
+func TestStateDBCopiesPreservePendingSpeculativeResetProvenance(t *testing.T) {
+	sdb := newTestStateDB(t)
+	addr := testAddr(0x8a)
+	slotP := tcommon.Hash{31: 0x05}
+	vA := tcommon.Hash{31: 0xaa}
+	vB := tcommon.Hash{31: 0xbb}
+
+	// Durable generation 1 contains Q0 and P=A.
+	sdb.CreateAccount(addr, corepb.AccountType_Contract)
+	if err := sdb.ResetAccountKV(addr); err != nil {
+		t.Fatal(err)
+	}
+	if err := sdb.SetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q0"), []byte("durable-gen1")); err != nil {
+		t.Fatal(err)
+	}
+	sdb.SetState(addr, slotP, vA)
+	root, err := sdb.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Speculative reader reports lower generation 0.
+	acc := types.NewAccount(addr, corepb.AccountType_Contract)
+	coreBytes, _ := acc.MarshalStorageCoreV4(addr)
+	envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+	reader := testTransactionVersionedReader{
+		{Kind: TransactionAccessAccount, Address: addr}: {
+			{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}},
+		},
+	}
+
+	source := reopenStateDB(t, root, sdb.db)
+	source.SetTransactionVersionedValueReader(reader, 2)
+	if err := source.ResetAccountKV(addr); err != nil {
+		t.Fatal(err)
+	}
+	source.SetState(addr, slotP, vB)
+
+	for name, copyFn := range map[string]func() (*StateDB, error){
+		"Copy":                   source.Copy,
+		"CopyBlockExecutionBase": source.CopyBlockExecutionBase,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cp, err := copyFn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cp.stateObjects[addr].speculativeGenOrigin != speculativeGenOriginCopied {
+				t.Fatalf("copied speculativeGenOrigin=%d, want %d", cp.stateObjects[addr].speculativeGenOrigin, speculativeGenOriginCopied)
+			}
+			cp.SetTransactionVersionedValueReader(nil, 0)
+			if got := cp.stateObjects[addr].accountKVGeneration; got != 2 {
+				t.Fatalf("after detach copied generation=%d, want 2", got)
+			}
+			if got, ok, err := cp.GetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q0")); err != nil || ok {
+				t.Fatalf("detached copy leaked durable gen-1 Q0=(%q,%v,%v)", got, ok, err)
+			}
+			if got := cp.GetState(addr, slotP); got != vB {
+				t.Fatalf("detached copy slotP=%x, want %x", got, vB)
+			}
+			// Source must remain unaffected (still bound at speculative gen 1).
+			if source.stateObjects[addr].accountKVGeneration != 1 {
+				t.Fatalf("detaching copy mutated source generation to %d", source.stateObjects[addr].accountKVGeneration)
+			}
+		})
+	}
+}
+
+func TestStateDBCopiesContractMetadataEncodedIndependence(t *testing.T) {
+	sdb := newTestStateDB(t)
+	addr := testAddr(0x8b)
+	metaA := &contractpb.SmartContract{
+		ContractAddress: addr.Bytes(),
+		Name:            "MetaA",
+		TrxHash:         bytes.Repeat([]byte{0x11}, 32),
+		Version:         1,
+	}
+	metaB := &contractpb.SmartContract{
+		ContractAddress: addr.Bytes(),
+		Name:            "MetaB",
+		TrxHash:         bytes.Repeat([]byte{0x22}, 32),
+		Version:         1,
+	}
+	sdb.CreateAccount(addr, corepb.AccountType_Contract)
+	sdb.SetContract(addr, metaA)
+	origEnc := bytes.Clone(sdb.stateObjects[addr].contractMetaEncoded)
+	if len(origEnc) == 0 {
+		t.Fatal("expected populated contractMetaEncoded on source")
+	}
+
+	for name, copyFn := range map[string]func() (*StateDB, error){
+		"Copy":                   sdb.Copy,
+		"CopyBlockExecutionBase": sdb.CopyBlockExecutionBase,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cp, err := copyFn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Mutating the copied encoded byte slice in place must not alias source.
+			cp.stateObjects[addr].contractMetaEncoded[0] ^= 0xff
+			if !bytes.Equal(sdb.stateObjects[addr].contractMetaEncoded, origEnc) {
+				t.Fatal("mutating copy contractMetaEncoded aliased source backing array")
+			}
+			// Re-setting contract metadata on copy must not affect source bytes/layout/GetContract.
+			cp.SetContract(addr, metaB)
+			if got := sdb.GetContract(addr); got == nil || got.Name != "MetaA" || !bytes.Equal(got.TrxHash, metaA.TrxHash) {
+				t.Fatalf("source GetContract mutated by copy SetContract: %+v", got)
+			}
+			srcRaw, srcOK, err := sdb.GetContractMetadataBytes(addr)
+			if err != nil || !srcOK {
+				t.Fatalf("source GetContractMetadataBytes=(%v,%v)", srcOK, err)
+			}
+			var srcDecoded contractpb.SmartContract
+			if err := proto.Unmarshal(srcRaw, &srcDecoded); err != nil {
+				t.Fatal(err)
+			}
+			if srcDecoded.Name != "MetaA" || !bytes.Equal(srcDecoded.TrxHash, metaA.TrxHash) {
+				t.Fatalf("source metadata bytes=%+v, want MetaA", &srcDecoded)
+			}
+			if got := cp.GetContract(addr); got == nil || got.Name != "MetaB" || !bytes.Equal(got.TrxHash, metaB.TrxHash) {
+				t.Fatalf("copy GetContract=%+v, want MetaB", got)
+			}
+		})
+	}
+}
+
+func TestStateDBCopiesPreserveProvenanceAcrossNestedRecreation(t *testing.T) {
+	for _, revertRecreation := range []bool{false, true} {
+		mode := "surviving_recreation"
+		if revertRecreation {
+			mode = "reverted_recreation"
+		}
+		for _, copyKind := range []string{"Copy", "CopyBlockExecutionBase"} {
+			t.Run(mode+"_"+copyKind, func(t *testing.T) {
+				sdb := newTestStateDB(t)
+				addr := testAddr(0x8c)
+
+				// Seed durable generation 5 with Q0=durable-gen5.
+				sdb.CreateAccount(addr, corepb.AccountType_Contract)
+				for i := 0; i < 5; i++ {
+					if err := sdb.ResetAccountKV(addr); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := sdb.SetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q0"), []byte("durable-gen5")); err != nil {
+					t.Fatal(err)
+				}
+				root, err := sdb.Commit()
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				// Speculative reader reports lower generation 1.
+				acc := types.NewAccount(addr, corepb.AccountType_Contract)
+				coreBytes, _ := acc.MarshalStorageCoreV4(addr)
+				envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+				reader := testTransactionVersionedReader{
+					{Kind: TransactionAccessAccount, Address: addr}: {
+						{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}},
+					},
+				}
+
+				source := reopenStateDB(t, root, sdb.db)
+				source.SetTransactionVersionedValueReader(reader, 2)
+				// Inherited reset bumps speculative gen 1 -> 2.
+				if err := source.ResetAccountKV(addr); err != nil {
+					t.Fatal(err)
+				}
+				if err := source.SetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q1"), []byte("inherited-reset")); err != nil {
+					t.Fatal(err)
+				}
+
+				var cp *StateDB
+				if copyKind == "Copy" {
+					cp, err = source.Copy()
+				} else {
+					cp, err = source.CopyBlockExecutionBase()
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				snap := cp.Snapshot()
+				cp.DeleteAccount(addr)
+				cp.CreateAccount(addr, corepb.AccountType_Contract)
+				if err := cp.SetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q2"), []byte("nested-recreate")); err != nil {
+					t.Fatal(err)
+				}
+				// Detach rebases inherited gen 2 -> 6 and nested recreation gen 3 -> 7.
+				cp.SetTransactionVersionedValueReader(nil, 0)
+				if got := cp.stateObjects[addr].accountKVGeneration; got != 7 {
+					t.Fatalf("after detach surviving nested recreation gen=%d, want 7", got)
+				}
+				if revertRecreation {
+					cp.RevertToSnapshot(snap)
+					if got := cp.stateObjects[addr].accountKVGeneration; got != 6 {
+						t.Fatalf("after revert nested recreation gen=%d, want 6", got)
+					}
+					if got, ok, err := cp.GetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q1")); err != nil || !ok || !bytes.Equal(got, []byte("inherited-reset")) {
+						t.Fatalf("after revert Q1=(%q,%v,%v), want inherited-reset", got, ok, err)
+					}
+				}
+				if got, ok, err := cp.GetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q0")); err != nil || ok {
+					t.Fatalf("detached copy leaked durable gen-5 Q0=(%q,%v,%v)", got, ok, err)
+				}
+				r2, err := cp.Commit()
+				if err != nil {
+					t.Fatal(err)
+				}
+				fwd := reopenStateDB(t, r2, sdb.db)
+				wantGen := uint64(7)
+				if revertRecreation {
+					wantGen = 6
+				}
+				if gotGen, ok, err := rawdb.ReadStateKVGeneration(sdb.db.DiskDB(), addr); err != nil || !ok || gotGen != wantGen {
+					t.Fatalf("committed KVGeneration=(%d,%v,%v), want %d", gotGen, ok, err, wantGen)
+				}
+				if got, ok, err := fwd.GetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q0")); err != nil || ok {
+					t.Fatalf("reopened copy leaked durable gen-5 Q0=(%q,%v,%v)", got, ok, err)
+				}
+				// Source remains completely unaffected at speculative gen 2.
+				if source.stateObjects[addr].accountKVGeneration != 2 {
+					t.Fatalf("source generation mutated to %d, want 2", source.stateObjects[addr].accountKVGeneration)
+				}
+			})
+		}
+	}
+}
+
+// TestStateDBCopiesPreserveMultiplePreCopySpeculativeTransitions verifies
+// R12-P1-03: when an account undergoes multiple speculative generation
+// transitions before Copy / CopyBlockExecutionBase (and nested copies or direct
+// reader rebinds), every copy reconciles to the exact same generation as the
+// original without collapsing delta or double-shifting.
+func TestStateDBCopiesPreserveMultiplePreCopySpeculativeTransitions(t *testing.T) {
+	newSeededEnv := func(t *testing.T, seedByte byte) (*StateDB, tcommon.Address, tcommon.Hash, testTransactionVersionedReader) {
+		t.Helper()
+		sdb := newTestStateDB(t)
+		addr := testAddr(seedByte)
+		sdb.CreateAccount(addr, corepb.AccountType_Contract)
+		for i := 0; i < 5; i++ {
+			if err := sdb.ResetAccountKV(addr); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := sdb.SetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q0"), []byte("durable-gen5")); err != nil {
+			t.Fatal(err)
+		}
+		root, err := sdb.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+		acc := types.NewAccount(addr, corepb.AccountType_Contract)
+		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
+		envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+		reader := testTransactionVersionedReader{
+			{Kind: TransactionAccessAccount, Address: addr}: {
+				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}},
+			},
+		}
+		return sdb, addr, root, reader
+	}
+
+	makeTwoResetSource := func(t *testing.T, db *Database, root tcommon.Hash, addr tcommon.Address, reader testTransactionVersionedReader) *StateDB {
+		t.Helper()
+		source := reopenStateDB(t, root, db)
+		source.SetTransactionVersionedValueReader(reader, 2)
+		if err := source.ResetAccountKV(addr); err != nil {
+			t.Fatal(err)
+		}
+		if err := source.SetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q1"), []byte("reset1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := source.ResetAccountKV(addr); err != nil {
+			t.Fatal(err)
+		}
+		if err := source.SetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q2"), []byte("reset2")); err != nil {
+			t.Fatal(err)
+		}
+		if got := source.stateObjects[addr].accountKVGeneration; got != 3 {
+			t.Fatalf("pre-detach source gen=%d, want 3", got)
+		}
+		if !source.stateObjects[addr].hasSpeculativeFirstGen || source.stateObjects[addr].speculativeFirstGen != 2 {
+			t.Fatalf("pre-detach source firstGen=(%d,%v), want (2,true)", source.stateObjects[addr].speculativeFirstGen, source.stateObjects[addr].hasSpeculativeFirstGen)
+		}
+		return source
+	}
+
+	for _, copyKind := range []string{"Original", "Copy", "CopyBlockExecutionBase", "NestedCopy"} {
+		t.Run("detach_"+copyKind, func(t *testing.T) {
+			sdb, addr, root, reader := newSeededEnv(t, 0x8d)
+			source := makeTwoResetSource(t, sdb.db, root, addr, reader)
+			var target *StateDB
+			var err error
+			switch copyKind {
+			case "Original":
+				target = source
+			case "Copy":
+				target, err = source.Copy()
+			case "CopyBlockExecutionBase":
+				target, err = source.CopyBlockExecutionBase()
+			case "NestedCopy":
+				mid, errMid := source.Copy()
+				if errMid != nil {
+					t.Fatal(errMid)
+				}
+				target, err = mid.CopyBlockExecutionBase()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := target.stateObjects[addr].accountKVGeneration; got != 3 {
+				t.Fatalf("pre-detach %s gen=%d, want 3", copyKind, got)
+			}
+			target.SetTransactionVersionedValueReader(nil, 0)
+			if got := target.stateObjects[addr].accountKVGeneration; got != 7 {
+				t.Fatalf("post-detach %s gen=%d, want 7 (matches original two-reset delta +4)", copyKind, got)
+			}
+			if target.stateObjects[addr].hasSpeculativeFirstGen || target.stateObjects[addr].speculativeFirstGen != 0 {
+				t.Fatalf("post-detach %s failed to clear speculativeFirstGen=(%d,%v)", copyKind, target.stateObjects[addr].speculativeFirstGen, target.stateObjects[addr].hasSpeculativeFirstGen)
+			}
+			if got, ok, err := target.GetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q0")); err != nil || ok {
+				t.Fatalf("post-detach %s leaked durable Q0=(%q,%v,%v)", copyKind, got, ok, err)
+			}
+			if got, ok, err := target.GetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q2")); err != nil || !ok || !bytes.Equal(got, []byte("reset2")) {
+				t.Fatalf("post-detach %s Q2=(%q,%v,%v), want reset2", copyKind, got, ok, err)
+			}
+			r2, err := target.Commit()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotGen, ok, err := rawdb.ReadStateKVGeneration(sdb.db.DiskDB(), addr); err != nil || !ok || gotGen != 7 {
+				t.Fatalf("committed KVGeneration=(%d,%v,%v), want 7", gotGen, ok, err)
+			}
+			reopened := reopenStateDB(t, r2, sdb.db)
+			if got, ok, err := reopened.GetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q0")); err != nil || ok {
+				t.Fatalf("reopened %s leaked durable Q0=(%q,%v,%v)", copyKind, got, ok, err)
+			}
+			if got, ok, err := reopened.GetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q2")); err != nil || !ok || !bytes.Equal(got, []byte("reset2")) {
+				t.Fatalf("reopened %s Q2=(%q,%v,%v), want reset2", copyKind, got, ok, err)
+			}
+		})
+	}
+
+	for _, revertRecreation := range []bool{false, true} {
+		name := "post_copy_recreate_surviving"
+		if revertRecreation {
+			name = "post_copy_recreate_reverted"
+		}
+		t.Run(name, func(t *testing.T) {
+			sdb, addr, root, reader := newSeededEnv(t, 0x8e)
+			source := makeTwoResetSource(t, sdb.db, root, addr, reader)
+			cp, err := source.Copy()
+			if err != nil {
+				t.Fatal(err)
+			}
+			snap := cp.Snapshot()
+			cp.DeleteAccount(addr)
+			cp.CreateAccount(addr, corepb.AccountType_Contract)
+			if err := cp.SetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q3"), []byte("recreated")); err != nil {
+				t.Fatal(err)
+			}
+			if got := cp.stateObjects[addr].accountKVGeneration; got != 4 {
+				t.Fatalf("pre-detach recreated copy gen=%d, want 4", got)
+			}
+			cp.SetTransactionVersionedValueReader(nil, 0)
+			if got := cp.stateObjects[addr].accountKVGeneration; got != 8 {
+				t.Fatalf("post-detach recreated copy gen=%d, want 8", got)
+			}
+			wantGen := uint64(8)
+			if revertRecreation {
+				cp.RevertToSnapshot(snap)
+				wantGen = 7
+				if got := cp.stateObjects[addr].accountKVGeneration; got != 7 {
+					t.Fatalf("post-revert copy gen=%d, want 7", got)
+				}
+				if got, ok, err := cp.GetAccountKV(addr, kvdomains.AccountResourceAux, []byte("Q2")); err != nil || !ok || !bytes.Equal(got, []byte("reset2")) {
+					t.Fatalf("post-revert copy Q2=(%q,%v,%v), want reset2", got, ok, err)
+				}
+			}
+			if _, err := cp.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if gotGen, ok, err := rawdb.ReadStateKVGeneration(sdb.db.DiskDB(), addr); err != nil || !ok || gotGen != wantGen {
+				t.Fatalf("committed KVGeneration=(%d,%v,%v), want %d", gotGen, ok, err, wantGen)
+			}
+		})
+	}
+
+	t.Run("direct_rebind_no_double_shift", func(t *testing.T) {
+		sdb, addr, root, reader := newSeededEnv(t, 0x8f)
+		source := makeTwoResetSource(t, sdb.db, root, addr, reader)
+		cp, err := source.Copy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Direct rebind R1 -> R2 rebases once (delta +4: firstGen 2->6, cur 3->7).
+		cp.SetTransactionVersionedValueReader(reader, 3)
+		if got := cp.stateObjects[addr].accountKVGeneration; got != 7 {
+			t.Fatalf("after direct rebind gen=%d, want 7", got)
+		}
+		if !cp.stateObjects[addr].hasSpeculativeFirstGen || cp.stateObjects[addr].speculativeFirstGen != 6 {
+			t.Fatalf("after direct rebind firstGen=(%d,%v), want (6,true)", cp.stateObjects[addr].speculativeFirstGen, cp.stateObjects[addr].hasSpeculativeFirstGen)
+		}
+		// Nested copy after direct rebind and final detach must NOT double-shift.
+		nested, err := cp.Copy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested.SetTransactionVersionedValueReader(nil, 0)
+		if got := nested.stateObjects[addr].accountKVGeneration; got != 7 {
+			t.Fatalf("after nested detach gen=%d, want 7 (no double-shift)", got)
+		}
+		if _, err := nested.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if gotGen, ok, err := rawdb.ReadStateKVGeneration(sdb.db.DiskDB(), addr); err != nil || !ok || gotGen != 7 {
+			t.Fatalf("committed KVGeneration=(%d,%v,%v), want 7", gotGen, ok, err)
+		}
+	})
+
+	t.Run("final_detach_clears_copied_reset_checkpoint_provenance", func(t *testing.T) {
+		sdb, addr, root, reader := newSeededEnv(t, 0x90)
+		source := reopenStateDB(t, root, sdb.db)
+		source.SetTransactionVersionedValueReader(reader, 2)
+		if err := source.ResetAccountKV(addr); err != nil { // 1 -> 2
+			t.Fatal(err)
+		}
+		cp, err := source.Copy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp.BeginDomainChangeJournalCapture(sdb.db.DiskDB(), 2, tcommon.Hash{31: 2}, 2, 3)
+		snapS := cp.Snapshot()
+		if err := cp.ResetAccountKV(addr); err != nil { // 2 -> 3
+			t.Fatal(err)
+		}
+		// Direct rebind R1 -> empty R2 shifts current 3->7 and checkpoint 2->6.
+		cp.SetTransactionVersionedValueReader(testTransactionVersionedReader{}, 3)
+		// Untouched final detach must clear saved checkpoint speculative provenance.
+		cp.SetTransactionVersionedValueReader(nil, 0)
+		cp.RevertToSnapshot(snapS)
+		if obj := cp.stateObjects[addr]; obj == nil || obj.accountKVGeneration != 6 || obj.speculativeGenOrigin != speculativeGenOriginNone || obj.hasSpeculativeFirstGen {
+			t.Fatalf("reverted checkpoint leaked speculative provenance: %+v", obj)
+		}
+		m := cp.DomainChangeJournalMark()
+		if err := cp.ResetAccountKV(addr); err != nil { // 6 -> 7
+			t.Fatal(err)
+		}
+		if err := cp.FlushDomainChangesSince(m, 2); err != nil {
+			t.Fatal(err)
+		}
+		cp.SetTransactionVersionedValueReader(testTransactionVersionedReader{}, 4)
+		cp.SetTransactionVersionedValueReader(nil, 0)
+		if got := cp.stateObjects[addr].accountKVGeneration; got != 7 {
+			t.Fatalf("empty bind/detach mutated flushed gen 7 to %d", got)
+		}
+	})
 }
 
 var stateDBExecutionCopyBenchmarkSink *StateDB

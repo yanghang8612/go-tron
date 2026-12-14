@@ -287,7 +287,7 @@ func (s *StateDB) accountFrozenBandwidthRowAt(obj *stateObject, index uint32) (_
 			}
 		}
 	}
-	value, exists, err := s.getAccountKVForDecodingFromObject(obj, obj.address, kvdomains.AccountFrozenBandwidthAux, key)
+	value, exists, err := s.getAccountKVForDecodingFromObjectRecorded(obj, obj.address, kvdomains.AccountFrozenBandwidthAux, key)
 	if err != nil || !exists {
 		if err == nil && cacheable {
 			obj.accountFrozenBandwidthMissMask |= 1 << index
@@ -368,7 +368,7 @@ func (s *StateDB) materializeAccountFrozenBandwidth(obj *stateObject) (err error
 	if obj == nil || obj.account == nil {
 		return nil
 	}
-	if obj.accountFrozenBandwidthLoaded && obj.accountFrozenBandwidthMode == accountFrozenBandwidthComplete {
+	if obj.accountFrozenBandwidthLoaded && obj.accountFrozenBandwidthMode == accountFrozenBandwidthComplete && s.transactionVersionedReader == nil {
 		s.recordAccountKVPrefixRead(obj.address)
 		return nil
 	}
@@ -388,6 +388,9 @@ func (s *StateDB) materializeAccountFrozenBandwidth(obj *stateObject) (err error
 	}
 	cacheAccountFrozenBandwidthOwned(obj, entries)
 	obj.accountFrozenBandwidthMode = accountFrozenBandwidthComplete
+	if s.transactionVersionedReader != nil {
+		obj.accountFrozenBandwidthLoaded = false
+	}
 	return nil
 }
 
@@ -410,7 +413,7 @@ func (s *StateDB) materializeAccountFrozenBandwidthFast(obj *stateObject) (err e
 	s.recordAccountFieldRead(obj.address, TransactionAccountFieldExistence)
 	s.recordAccountKVRead(obj.address, kvdomains.AccountFrozenBandwidthAux, accountFrozenBandwidthKey(0))
 	s.recordAccountKVRead(obj.address, kvdomains.AccountFrozenBandwidthAux, accountFrozenBandwidthKey(1))
-	if obj.accountFrozenBandwidthLoaded && obj.accountFrozenBandwidthMode != accountFrozenBandwidthCanonical {
+	if obj.accountFrozenBandwidthLoaded && obj.accountFrozenBandwidthMode != accountFrozenBandwidthCanonical && s.transactionVersionedReader == nil {
 		if obj.accountFrozenBandwidthMode == accountFrozenBandwidthComplete {
 			s.recordAccountKVPrefixRead(obj.address)
 		}
@@ -429,6 +432,9 @@ func (s *StateDB) materializeAccountFrozenBandwidthFast(obj *stateObject) (err e
 	obj.accountFrozenBandwidthMode = accountFrozenBandwidthFast
 	if complete {
 		obj.accountFrozenBandwidthMode = accountFrozenBandwidthComplete
+	}
+	if s.transactionVersionedReader != nil {
+		obj.accountFrozenBandwidthLoaded = false
 	}
 	return nil
 }
@@ -451,7 +457,7 @@ func (s *StateDB) materializeAccountFrozenBandwidthCanonical(obj *stateObject) (
 	// current transaction dependent on the canonical physical row as well.
 	s.recordAccountFieldRead(obj.address, TransactionAccountFieldExistence)
 	s.recordAccountKVRead(obj.address, kvdomains.AccountFrozenBandwidthAux, accountFrozenBandwidthKey(0))
-	if obj.accountFrozenBandwidthLoaded {
+	if obj.accountFrozenBandwidthLoaded && s.transactionVersionedReader == nil {
 		if obj.accountFrozenBandwidthMode == accountFrozenBandwidthComplete {
 			s.recordAccountKVPrefixRead(obj.address)
 		}
@@ -465,14 +471,20 @@ func (s *StateDB) materializeAccountFrozenBandwidthCanonical(obj *stateObject) (
 	if !exists {
 		cacheAccountFrozenBandwidthOwned(obj, nil)
 		obj.accountFrozenBandwidthMode = accountFrozenBandwidthCanonical
+		if s.transactionVersionedReader != nil {
+			obj.accountFrozenBandwidthLoaded = false
+		}
 		return nil
 	}
 	cacheAccountFrozenBandwidthCanonicalOwned(obj, row.entry)
+	if s.transactionVersionedReader != nil {
+		obj.accountFrozenBandwidthLoaded = false
+	}
 	return nil
 }
 
 func (s *StateDB) materializeAccountTronPower(obj *stateObject) (err error) {
-	if obj == nil || obj.account == nil || obj.accountTronPowerLoaded {
+	if obj == nil || obj.account == nil || (obj.accountTronPowerLoaded && s.transactionVersionedReader == nil) {
 		return nil
 	}
 	defer func() {
@@ -489,6 +501,9 @@ func (s *StateDB) materializeAccountTronPower(obj *stateObject) (err error) {
 		tronPower = nil
 	}
 	cacheAccountTronPowerOwned(obj, tronPower)
+	if s.transactionVersionedReader != nil {
+		obj.accountTronPowerLoaded = false
+	}
 	return nil
 }
 

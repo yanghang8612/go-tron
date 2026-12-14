@@ -64,18 +64,26 @@ func (c Checker) Check(headNum uint64) (CheckReport, error) {
 	if accountCfg.IterateHotAccountLatest == nil {
 		return CheckReport{}, errors.New("pruning: missing account latest iterator")
 	}
+	var (
+		headTxNum       uint64
+		headTxNumLoaded bool
+	)
 	if err := accountCfg.IterateHotAccountLatest(c.DB, nil, func(row rawdb.StateAccountLatestRow) (bool, error) {
 		report.AccountLatestRows++
 		report.LatestRows++
-		txNum, err := snapshots.StateDomainHistoryTxNumAtBlockEnd(c.DB, headNum)
-		if err != nil {
-			return false, err
+		if !headTxNumLoaded {
+			var err error
+			headTxNum, err = snapshots.StateDomainHistoryTxNumAtBlockEnd(c.DB, headNum)
+			if err != nil {
+				return false, err
+			}
+			headTxNumLoaded = true
 		}
 		hash, err := decodeAccountEnvelopeCodeHash(row.Value)
 		if err != nil {
 			return false, fmt.Errorf("pruning: decode account latest %x: %w", row.Owner, err)
 		}
-		codeHashes.add(hash, txNum)
+		codeHashes.add(hash, headTxNum)
 		return true, nil
 	}); err != nil {
 		return CheckReport{}, err
@@ -402,8 +410,20 @@ func (c Checker) checkReferencedCodeHashes(hashes codeHashRefs) error {
 	if codeCfg.ReadHotCode == nil {
 		return errors.New("pruning: missing CodeDomain hot reader")
 	}
+	var (
+		visibleTxStart    uint64
+		hasVisibleTxStart bool
+	)
+	if codeSnapshots != nil && codeSnapshots.Manifest() != nil {
+		visibleTxStart = codeSnapshots.Manifest().VisibleTxStart
+		hasVisibleTxStart = true
+	}
 	for hash, earliestTxNum := range hashes {
-		covered, err := codeHashAvailableInSnapshot(codeSnapshots, hash, earliestTxNum)
+		checkTxNum := earliestTxNum
+		if hasVisibleTxStart && visibleTxStart < checkTxNum {
+			checkTxNum = visibleTxStart
+		}
+		covered, err := codeHashAvailableInSnapshot(codeSnapshots, hash, checkTxNum)
 		if err != nil {
 			return err
 		}

@@ -64,6 +64,9 @@ func (s *StateDB) materializeAccountAllSplitDomains(obj *stateObject) (err error
 	if obj == nil || obj.account == nil {
 		return nil
 	}
+	if s.transactionVersionedReader != nil {
+		return s.materializeAccountAllSplitDomainsFallback(obj)
+	}
 	needAux := !obj.accountMapsLoaded
 	needPerms := !obj.accountPermissionsLoaded
 	needVotes := !obj.accountVotesLoaded
@@ -86,9 +89,6 @@ func (s *StateDB) materializeAccountAllSplitDomains(obj *stateObject) (err error
 		return nil
 	}
 
-	if s.transactionVersionedReader != nil {
-		return s.materializeAccountAllSplitDomainsFallback(obj)
-	}
 	if s.accountKVLatestReader != nil {
 		csrR, okR := s.accountKVLatestReader.(*commitScopeLatestReader)
 		csrI, okI := s.accountKVLatestIterator.(*commitScopeLatestReader)

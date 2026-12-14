@@ -38,13 +38,23 @@ func (s *StateDB) GetStateStrict(addr tcommon.Address, key tcommon.Hash) (tcommo
 	context := fmt.Sprintf("live storage value generation %d", obj.accountKVGeneration)
 	read := func(domain kvdomains.KVDomain, row []byte) ([]byte, bool, error) {
 		if domain == kvdomains.ContractStorage {
-			if _, current := lookupKVEntry(obj.kvDirty, domain, row); current {
-				return s.getAccountKVForDecoding(addr, domain, row)
-			}
 			if len(row) == tcommon.HashLength {
+				if _, dirty := obj.dirtyStorage[key]; dirty {
+					slot := obj.storage[key]
+					return bytes.Clone(slot.value[:]), true, nil
+				}
+				if _, current := lookupKVEntry(obj.kvDirty, domain, row); current {
+					return s.getAccountKVForDecoding(addr, domain, row)
+				}
 				if slot, ok := obj.storage[key]; ok {
 					return bytes.Clone(slot.value[:]), true, nil
 				}
+			} else if _, current := lookupKVEntry(obj.kvDirty, domain, row); current {
+				return s.getAccountKVForDecoding(addr, domain, row)
+			} else if _, dirty := obj.dirtyStorage[key]; dirty {
+				// Direct logical SetState already tombstoned any 48-byte row;
+				// fall through to the 32-byte legacy branch where dirtyStorage wins.
+				return nil, false, nil
 			}
 			if obj.overrideClearedStorage {
 				return nil, false, nil

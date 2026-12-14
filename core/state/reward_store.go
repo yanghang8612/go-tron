@@ -428,7 +428,7 @@ func (s *StateDB) HasCycleAccountVote(cycle int64, addr []byte) bool {
 	if !ok {
 		return false
 	}
-	_, nonEmpty, err := statecodec.ReadAccountVotes(raw)
+	nonEmpty, err := statecodec.HasNonEmptyAccountVotes(raw)
 	if err != nil {
 		s.recordStateError(fmt.Sprintf("decode cycle account vote cycle=%d addr=%x", cycle, addr), err)
 		return false

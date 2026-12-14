@@ -36,7 +36,7 @@ func (s *StateDB) materializeAccountVotes(obj *stateObject) (err error) {
 	if obj == nil || obj.account == nil {
 		return nil
 	}
-	if obj.accountVotesLoaded {
+	if obj.accountVotesLoaded && s.transactionVersionedReader == nil {
 		// The decoded votes survive transaction boundaries and StateDB copies.
 		// Re-record every bounded slot, including absent ones, so a predecessor
 		// vote insertion, update, or namespace reset invalidates a cached read.
@@ -80,7 +80,9 @@ func (s *StateDB) materializeAccountVotes(obj *stateObject) (err error) {
 	pb := obj.account.Proto()
 	clearAccountVotesProto(pb)
 	pb.Votes = append(pb.Votes, votes...)
-	obj.accountVotesLoaded = true
+	if s.transactionVersionedReader == nil {
+		obj.accountVotesLoaded = true
+	}
 	return nil
 }
 

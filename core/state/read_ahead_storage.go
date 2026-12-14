@@ -865,3 +865,26 @@ func appendPredictedStorageSlots(dst []tcommon.Hash, tpl storageSlotTemplate, ca
 	}
 	return dst
 }
+
+// countPredictedStorageSlots returns the exact number of slots
+// appendPredictedStorageSlots would append for (tpl, caller20, arg0, arg1)
+// without acquiring a Keccak hasher or computing any hashes.
+func countPredictedStorageSlots(tpl storageSlotTemplate, caller20, arg0, arg1 [20]byte) uint64 {
+	var zero20 [20]byte
+	count := uint64(len(tpl.callerMapSlots) + len(tpl.constSlots))
+	if arg0 != zero20 {
+		count += uint64(len(tpl.arg0MapSlots))
+	}
+	if arg1 != zero20 {
+		count += uint64(len(tpl.arg1MapSlots))
+	}
+	for _, spec := range tpl.nestedMapSlots {
+		outerKey := actorKeyByRole(spec.outerRole, caller20, arg0, arg1)
+		innerKey := actorKeyByRole(spec.innerRole, caller20, arg0, arg1)
+		if outerKey == zero20 || innerKey == zero20 {
+			continue
+		}
+		count++
+	}
+	return count
+}

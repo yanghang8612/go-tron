@@ -68,7 +68,7 @@ func (s *StateDB) accountFrozenSupplyRows(obj *stateObject) (_ []accountFrozenSu
 }
 
 func (s *StateDB) materializeAccountFrozenSupply(obj *stateObject) (err error) {
-	if obj == nil || obj.account == nil || obj.accountFrozenSupplyLoaded {
+	if obj == nil || obj.account == nil || (obj.accountFrozenSupplyLoaded && s.transactionVersionedReader == nil) {
 		return nil
 	}
 	defer func() {
@@ -86,7 +86,9 @@ func (s *StateDB) materializeAccountFrozenSupply(obj *stateObject) (err error) {
 	for _, row := range rows {
 		pb.FrozenSupply = append(pb.FrozenSupply, row.entry)
 	}
-	obj.accountFrozenSupplyLoaded = true
+	if s.transactionVersionedReader == nil {
+		obj.accountFrozenSupplyLoaded = true
+	}
 	return nil
 }
 

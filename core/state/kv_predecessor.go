@@ -3,6 +3,8 @@ package state
 import (
 	"bytes"
 	"fmt"
+	"strings"
+
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
@@ -72,6 +74,15 @@ func iterateKVBefore(iterate func([]byte, func([]byte, []byte) (bool, error)) er
 	}
 	return
 }
+func readPhysicalKVBefore(store accountKVPhysicalLatestStore, owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix, upper []byte) ([]byte, []byte, bool, error) {
+	if native, ok := store.(kvPhysicalPredecessor); ok {
+		return native.ReadKVLatestBefore(owner, generation, domain, prefix, upper)
+	}
+	return iterateKVBefore(func(p []byte, fn func([]byte, []byte) (bool, error)) error {
+		return store.IterateKVLatest(owner, generation, domain, p, fn)
+	}, prefix, upper)
+}
+
 func physicalKVBefore(store accountKVPhysicalLatestStore, owner tcommon.Address, generation uint64, domain kvdomains.KVDomain) kvBeforeFunc {
 	if native, ok := store.(kvPhysicalPredecessor); ok {
 		return func(p, u []byte) ([]byte, []byte, bool, error) {
@@ -88,12 +99,39 @@ func (w *accountKVLatestBatch) readLatestBefore(owner tcommon.Address, generatio
 	if w == nil || w.latestStore == nil {
 		return nil, nil, false, nil
 	}
-	overlay := make(map[string]kvBeforeEntry)
+	if len(w.pending) == 0 || w.pendingDomainCount(domain) == 0 || !w.mayHavePendingKV(owner, domain) {
+		return readPhysicalKVBefore(w.latestStore, owner, generation, domain, prefix, upper)
+	}
+	var overlay map[string]kvBeforeEntry
 	id := owner.AccountID()
-	for k, e := range w.pending {
-		if k.owner == id && k.generation == generation && k.domain == domain && bytes.HasPrefix([]byte(k.logicalKey), prefix) {
-			overlay[k.logicalKey] = kvBeforeEntry{e.value, e.deleted}
+	logicalPrefix := borrowedBytesString(prefix)
+	group := accountKVLatestPendingGroup{owner: id, generation: generation, domain: domain}
+	if keys, indexed := w.pendingPrefixKeys(group); indexed {
+		for _, row := range keys {
+			if row.generation != generation || row.domain != domain || !strings.HasPrefix(row.logicalKey, logicalPrefix) {
+				continue
+			}
+			e, present := w.pending[accountKVLatestPendingMapKey{owner: id, generation: generation, domain: domain, logicalKey: row.logicalKey}]
+			if !present {
+				continue
+			}
+			if overlay == nil {
+				overlay = make(map[string]kvBeforeEntry)
+			}
+			overlay[row.logicalKey] = kvBeforeEntry{e.value, e.deleted}
 		}
+	} else {
+		for k, e := range w.pending {
+			if k.owner == id && k.generation == generation && k.domain == domain && strings.HasPrefix(k.logicalKey, logicalPrefix) {
+				if overlay == nil {
+					overlay = make(map[string]kvBeforeEntry)
+				}
+				overlay[k.logicalKey] = kvBeforeEntry{e.value, e.deleted}
+			}
+		}
+	}
+	if len(overlay) == 0 {
+		return readPhysicalKVBefore(w.latestStore, owner, generation, domain, prefix, upper)
 	}
 	return mergeKVBefore(physicalKVBefore(w.latestStore, owner, generation, domain), overlay, prefix, upper)
 }
@@ -120,12 +158,32 @@ func (s *StateDB) AccountKVBefore(owner tcommon.Address, domain kvdomains.KVDoma
 	if obj == nil || obj.deleted {
 		return nil, nil, false, s.Error()
 	}
-	overlay := make(map[string]kvBeforeEntry)
-	for k, e := range obj.kvDirty {
-		d, logical, ok := splitKVCompositeKey(ownedStringBytes(k))
-		if ok && d == domain && bytes.HasPrefix(logical, prefix) {
-			overlay[string(logical)] = kvBeforeEntry{e.val, e.deleted}
+	var overlay map[string]kvBeforeEntry
+	if len(obj.kvDirty) > 0 {
+		prefixStr := borrowedBytesString(prefix)
+		for k, e := range obj.kvDirty {
+			d, logical, ok := splitKVCompositeKeyString(k)
+			if ok && d == domain && strings.HasPrefix(logical, prefixStr) {
+				if overlay == nil {
+					overlay = make(map[string]kvBeforeEntry)
+				}
+				overlay[logical] = kvBeforeEntry{e.val, e.deleted}
+			}
 		}
+	}
+	if len(overlay) == 0 {
+		if hasFreshAccountKVGeneration(obj) {
+			return nil, nil, false, nil
+		}
+		if native, ok := s.accountKVLatestReader.(kvLatestPredecessor); ok {
+			return native.KVLatestBefore(owner, obj.accountKVGeneration, domain, prefix, upper)
+		}
+		if s.accountKVLatestIterator != nil {
+			return iterateKVBefore(func(p []byte, fn func([]byte, []byte) (bool, error)) error {
+				return s.iterateAccountKVLatest(owner, obj.accountKVGeneration, domain, p, fn)
+			}, prefix, upper)
+		}
+		return readPhysicalKVBefore(s.accountKVPhysicalLatestStore(), owner, obj.accountKVGeneration, domain, prefix, upper)
 	}
 	var base kvBeforeFunc
 	if !hasFreshAccountKVGeneration(obj) {
