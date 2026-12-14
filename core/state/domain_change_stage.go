@@ -45,7 +45,8 @@ func (s *StateDB) BeginDomainChangeStageWithConfig(writer ethdb.KeyValueWriter, 
 		return nil, fmt.Errorf("state domain change stage: invalid tx range for block %d: [%d,%d]", txRange.BlockNum, txRange.BeginTxNum, txRange.EndTxNum)
 	}
 	hasSurvivingNoJournal := len(s.domainChangeNoJournalAccounts) > 0 || len(s.domainChangeNoJournalKVs) > 0 ||
-		len(s.domainStageRetainedNoJournalAccounts) > 0 || len(s.domainStageRetainedNoJournalKVs) > 0
+		len(s.domainStageRetainedNoJournalAccounts) > 0 || len(s.domainStageRetainedNoJournalKVs) > 0 ||
+		s.hasAnyCopiedUnpublishedHistory()
 	hasSurvivingWork := s.journal.length() > 0 || hasSurvivingNoJournal
 	// R22-P2-05(B): Reject implicit stage creation whenever rollback
 	// invalidation remains active (including empty-journal rollbacks that keep
@@ -71,7 +72,7 @@ func (s *StateDB) BeginDomainChangeStageWithConfig(writer ethdb.KeyValueWriter, 
 			s.domainPublishCheckpoint.publishedMark == s.journal.length()) {
 		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage while unconsumed no-journal inputs coexist with surviving journal prefix (len=%d); use BeginDomainChangeStageFromMark", s.journal.length())
 	}
-	if hasSurvivingNoJournal || s.disabledCaptureUnreplayableNoJournal {
+	if hasSurvivingNoJournal || s.disabledCaptureUnreplayableNoJournal || s.copiedUnpublishedUnreplayable {
 		if err := s.checkReconstructionReplayableFromMark(0); err != nil {
 			return nil, err
 		}
@@ -460,15 +461,25 @@ func (s *DomainChangeStage) collectPending(mark int, txNum uint64) error {
 		return err
 	}
 	s.pending = pending
-	// R19-P2-04: Unconditionally retain consumed no-journal inputs until
-	// FlushFinal / CollectFinal succeeds, even when a zero-net ordinal emits
-	// zero rows, so subsequent rollback or reconstruction never loses them.
-	hadNoJournal := len(s.state.domainChangeNoJournalAccounts) > 0 || len(s.state.domainChangeNoJournalKVs) > 0
+	// R19-P2-04 / R26-P1-03: Unconditionally retain consumed no-journal and
+	// copied-unpublished inputs until FlushFinal / CollectFinal succeeds, even
+	// when a zero-net ordinal emits zero rows, so subsequent rollback or
+	// reconstruction never loses them.
+	hadNoJournal := len(s.state.domainChangeNoJournalAccounts) > 0 || len(s.state.domainChangeNoJournalKVs) > 0 || s.state.hasCopiedUnpublishedHistory()
 	if len(s.state.domainChangeNoJournalAccounts) > 0 {
 		s.state.domainStageRetainedNoJournalAccounts = append(s.state.domainStageRetainedNoJournalAccounts, s.state.domainChangeNoJournalAccounts...)
 	}
 	if len(s.state.domainChangeNoJournalKVs) > 0 {
 		s.state.domainStageRetainedNoJournalKVs = append(s.state.domainStageRetainedNoJournalKVs, s.state.domainChangeNoJournalKVs...)
+	}
+	if len(s.state.copiedUnpublishedJournal) > 0 {
+		s.state.domainStageRetainedCopiedUnpublishedJournal = append(s.state.domainStageRetainedCopiedUnpublishedJournal, s.state.copiedUnpublishedJournal...)
+	}
+	if len(s.state.copiedUnpublishedNoJournalAccounts) > 0 {
+		s.state.domainStageRetainedCopiedUnpublishedAccounts = append(s.state.domainStageRetainedCopiedUnpublishedAccounts, s.state.copiedUnpublishedNoJournalAccounts...)
+	}
+	if len(s.state.copiedUnpublishedNoJournalKVs) > 0 {
+		s.state.domainStageRetainedCopiedUnpublishedKVs = append(s.state.domainStageRetainedCopiedUnpublishedKVs, s.state.copiedUnpublishedNoJournalKVs...)
 	}
 	delta := s.state.capturePendingFlushDeltaForCheckpoint()
 	s.state.finishDomainChangeFlush()

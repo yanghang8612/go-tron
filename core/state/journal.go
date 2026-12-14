@@ -487,11 +487,13 @@ type kvChange struct {
 	mapKey    string
 	hadEntry  bool
 	prevEntry kvEntry
-	// R25-P2-02: Optional history-only before-image override used when
-	// restaging an inherited dirty ABI tombstone over a durable-only baseline
-	// so history emits durable -> absent while revert still restores prevEntry.
-	hasHistoryPrev bool
-	historyPrevVal []byte
+	// R25-P2-02 / R26-P2-02: Optional history-only before-image override used
+	// when restaging an inherited dirty ABI tombstone or snapshotting an
+	// unpublished KV touch across Copy() so history emits the exact prior state
+	// while revert still restores prevEntry.
+	hasHistoryPrev    bool
+	historyPrevExists bool
+	historyPrevVal    []byte
 }
 
 // contractMetadataKVChange keeps SetContract's physical undo/history bytes

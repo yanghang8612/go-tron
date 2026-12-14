@@ -703,7 +703,7 @@ func (s *StateDB) collectKVJournalTouch(scratch *domainChangeCollectScratch, e *
 	}
 	if e.hasHistoryPrev {
 		touch.prevLoaded = true
-		touch.prevExist = true
+		touch.prevExist = e.historyPrevExists
 		touch.prev = e.historyPrevVal
 	} else if e.hadEntry {
 		touch.prevLoaded = true
@@ -2780,6 +2780,9 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 	if !forPreview && (s.domainCaptureReconstructPending || s.changeSet.reconstructPrefixPending) && mark > s.domainCaptureReconstructStartMark {
 		return nil, fmt.Errorf("state domain change capture: flush mark %d skips surviving reconstructed journal prefix starting at mark %d", mark, s.domainCaptureReconstructStartMark)
 	}
+	if !forPreview && mark > 0 && s.hasCopiedUnpublishedHistory() {
+		return nil, fmt.Errorf("state domain change capture: flush mark %d skips inherited pre-copy unpublished history at mark 0", mark)
+	}
 	if !forPreview && s.domainCaptureHasUnpublishedStage && s.domainCaptureUnpublishedStageEpoch != s.captureEpoch {
 		return nil, fmt.Errorf("state domain change capture: abandoned unpublished staged changes starting at mark %d; reconstruct capture via BeginDomainChangeJournalCaptureFromMark / BeginDomainChangeStageFromMark before publishing", s.domainCaptureUnpublishedStageStartMark)
 	}
@@ -2908,11 +2911,14 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 			}
 		}
 	}
+	includeCopiedUnpub := s.hasCopiedUnpublishedHistory() && (!forPreview || mark == 0)
 	hasJournal := mark < s.journal.length()
 	hasNoJournal := len(s.domainChangeNoJournalAccounts) > 0 || len(s.domainChangeNoJournalKVs) > 0
 	origDstLen := len(dst)
 	var err error
 	switch {
+	case includeCopiedUnpub:
+		dst, err = s.appendCombinedWithCopiedUnpublishedDomainChanges(dst, mark, s.journal.entries[mark:], s.domainChangeNoJournalAccounts, s.domainChangeNoJournalKVs, ov, previewDirtySynth)
 	case hasJournal && hasNoJournal:
 		dst, err = s.appendCombinedDomainChanges(dst, mark, s.journal.entries[mark:], s.domainChangeNoJournalAccounts, s.domainChangeNoJournalKVs, ov, previewDirtySynth)
 	case hasJournal:
@@ -3305,6 +3311,18 @@ func (s *StateDB) finishDomainChangeFlush() {
 		clear(s.domainChangeNoJournalKVs)
 		s.domainChangeNoJournalKVs = s.domainChangeNoJournalKVs[:0]
 	}
+	if len(s.copiedUnpublishedJournal) > 0 {
+		clear(s.copiedUnpublishedJournal)
+		s.copiedUnpublishedJournal = s.copiedUnpublishedJournal[:0]
+	}
+	if len(s.copiedUnpublishedNoJournalAccounts) > 0 {
+		clear(s.copiedUnpublishedNoJournalAccounts)
+		s.copiedUnpublishedNoJournalAccounts = s.copiedUnpublishedNoJournalAccounts[:0]
+	}
+	if len(s.copiedUnpublishedNoJournalKVs) > 0 {
+		clear(s.copiedUnpublishedNoJournalKVs)
+		s.copiedUnpublishedNoJournalKVs = s.copiedUnpublishedNoJournalKVs[:0]
+	}
 	if (s.domainCaptureReconstructPending || s.changeSet.reconstructPrefixPending) && s.changeSet.lastCollectedStartMark <= s.domainCaptureReconstructStartMark {
 		s.domainCaptureReconstructPending = false
 		s.domainCaptureReconstructStartMark = 0
@@ -3445,6 +3463,62 @@ func (s *StateDB) appendNoJournalDomainChanges(dst []*rawdb.StateDomainChange, a
 	}
 	for i := range kvs {
 		s.collectKVJournalTouch(scratch, &kvs[i].change)
+	}
+	return s.emitDomainChangeScratch(dst, scratch, extraDirtySynth)
+}
+
+func (s *StateDB) collectCopiedUnpublishedIntoScratch(scratch *domainChangeCollectScratch) {
+	ai, ki := 0, 0
+	accounts := s.copiedUnpublishedNoJournalAccounts
+	kvs := s.copiedUnpublishedNoJournalKVs
+	for i, entry := range s.copiedUnpublishedJournal {
+		s.changeSet.journalScanEntries++
+		for ai < len(accounts) && accounts[ai].journalPos <= i {
+			a := &accounts[ai]
+			s.collectAccountJournalTouch(scratch, a.address, a.prevLatest, a.prevDeleted, a.prevSyntheticCandidate)
+			ai++
+		}
+		for ki < len(kvs) && kvs[ki].journalPos <= i {
+			s.collectKVJournalTouch(scratch, &kvs[ki].change)
+			ki++
+		}
+		s.collectJournalEntryTouch(scratch, entry)
+	}
+	for ; ai < len(accounts); ai++ {
+		a := &accounts[ai]
+		s.collectAccountJournalTouch(scratch, a.address, a.prevLatest, a.prevDeleted, a.prevSyntheticCandidate)
+	}
+	for ; ki < len(kvs); ki++ {
+		s.collectKVJournalTouch(scratch, &kvs[ki].change)
+	}
+}
+
+func (s *StateDB) appendCombinedWithCopiedUnpublishedDomainChanges(dst []*rawdb.StateDomainChange, mark int, entries []journalChange, accounts []accountFinalDomainTouch, kvs []kvFinalDomainTouch, ov *domainChangeCollectedOverlay, extraDirtySynth map[tcommon.Address]uint64) ([]*rawdb.StateDomainChange, error) {
+	scratch := s.ensureDomainChangeCollectScratch()
+	defer resetDomainChangeCollectScratch(scratch)
+	scratch.overlay = ov
+	s.collectCopiedUnpublishedIntoScratch(scratch)
+	ai, ki := 0, 0
+	for i, entry := range entries {
+		s.changeSet.journalScanEntries++
+		pos := mark + i
+		for ai < len(accounts) && accounts[ai].journalPos <= pos {
+			a := &accounts[ai]
+			s.collectAccountJournalTouch(scratch, a.address, a.prevLatest, a.prevDeleted, a.prevSyntheticCandidate)
+			ai++
+		}
+		for ki < len(kvs) && kvs[ki].journalPos <= pos {
+			s.collectKVJournalTouch(scratch, &kvs[ki].change)
+			ki++
+		}
+		s.collectJournalEntryTouch(scratch, entry)
+	}
+	for ; ai < len(accounts); ai++ {
+		a := &accounts[ai]
+		s.collectAccountJournalTouch(scratch, a.address, a.prevLatest, a.prevDeleted, a.prevSyntheticCandidate)
+	}
+	for ; ki < len(kvs); ki++ {
+		s.collectKVJournalTouch(scratch, &kvs[ki].change)
 	}
 	return s.emitDomainChangeScratch(dst, scratch, extraDirtySynth)
 }
