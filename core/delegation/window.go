@@ -1,8 +1,6 @@
 package delegation
 
 import (
-	"math/big"
-
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/params"
 )
@@ -29,8 +27,8 @@ func computeResourceIncrease(rawWindow int64, optimized bool, lastUsage, usage, 
 
 	var averageLastUsage, averageUsage int64
 	if harden {
-		averageLastUsage = divideCeilBig(new(big.Int).Mul(big.NewInt(lastUsage), big.NewInt(precision)), big.NewInt(oldWindowSize))
-		averageUsage = divideCeilBig(new(big.Int).Mul(big.NewInt(usage), big.NewInt(precision)), big.NewInt(windowSize))
+		averageLastUsage = tcommon.MulDivCeilInt64Exact(lastUsage, precision, oldWindowSize, "delegation divideCeil")
+		averageUsage = tcommon.MulDivCeilInt64Exact(usage, precision, windowSize, "delegation divideCeil")
 	} else {
 		averageLastUsage = divideCeil(lastUsage*precision, oldWindowSize)
 		averageUsage = divideCeil(usage*precision, windowSize)
@@ -57,11 +55,11 @@ func computeResourceIncrease(rawWindow int64, optimized bool, lastUsage, usage, 
 		remainWindowSize := oldWindowSizeV2 - (now-lastTime)*params.WindowSizePrecision
 		var nw int64
 		if harden {
-			bi := new(big.Int).Add(
-				new(big.Int).Mul(big.NewInt(remainUsage), big.NewInt(remainWindowSize)),
-				new(big.Int).Mul(new(big.Int).Mul(big.NewInt(usage), big.NewInt(windowSize)), big.NewInt(params.WindowSizePrecision)),
+			nw = tcommon.MulAddMulDivCeilInt64Exact(
+				remainUsage, remainWindowSize,
+				usage, windowSize*params.WindowSizePrecision,
+				newUsage, "delegation divideCeil",
 			)
-			nw = divideCeilBig(bi, big.NewInt(newUsage))
 		} else {
 			nw = divideCeil(remainUsage*remainWindowSize+usage*windowSize*params.WindowSizePrecision, newUsage)
 		}
@@ -77,11 +75,11 @@ func computeResourceIncrease(rawWindow int64, optimized bool, lastUsage, usage, 
 	remainWindowSize := oldWindowSize - (now - lastTime)
 	var nw int64
 	if harden {
-		bi := new(big.Int).Add(
-			new(big.Int).Mul(big.NewInt(remainUsage), big.NewInt(remainWindowSize)),
-			new(big.Int).Mul(big.NewInt(usage), big.NewInt(windowSize)),
+		nw = tcommon.MulAddMulDivInt64Exact(
+			remainUsage, remainWindowSize,
+			usage, windowSize,
+			newUsage, "delegation resource window size",
 		)
-		nw = tcommon.BigInt64Exact(new(big.Int).Quo(bi, big.NewInt(newUsage)), "delegation resource window size")
 	} else {
 		nw = (remainUsage*remainWindowSize + usage*windowSize) / newUsage
 	}
@@ -112,11 +110,11 @@ func combineOwnerWindow(ownerUsage, ownerRaw int64, ownerOpt bool, transferUsage
 		}
 		var nw int64
 		if harden {
-			bi := new(big.Int).Add(
-				new(big.Int).Mul(big.NewInt(ownerUsage), big.NewInt(ownerWin)),
-				new(big.Int).Mul(big.NewInt(transferUsage), big.NewInt(recvWin)),
+			nw = tcommon.MulAddMulDivCeilInt64Exact(
+				ownerUsage, ownerWin,
+				transferUsage, recvWin,
+				newOwnerUsage, "delegation divideCeil",
 			)
-			nw = divideCeilBig(bi, big.NewInt(newOwnerUsage))
 		} else {
 			nw = divideCeil(ownerUsage*ownerWin+transferUsage*recvWin, newOwnerUsage)
 		}
@@ -135,11 +133,11 @@ func combineOwnerWindow(ownerUsage, ownerRaw int64, ownerOpt bool, transferUsage
 	}
 	var nw int64
 	if harden {
-		bi := new(big.Int).Add(
-			new(big.Int).Mul(big.NewInt(ownerUsage), big.NewInt(ownerWin)),
-			new(big.Int).Mul(big.NewInt(transferUsage), big.NewInt(recvWin)),
+		nw = tcommon.MulAddMulDivInt64Exact(
+			ownerUsage, ownerWin,
+			transferUsage, recvWin,
+			newOwnerUsage, "delegation owner window",
 		)
-		nw = tcommon.BigInt64Exact(new(big.Int).Quo(bi, big.NewInt(newOwnerUsage)), "delegation owner window")
 	} else {
 		nw = (ownerUsage*ownerWin + transferUsage*recvWin) / newOwnerUsage
 	}
@@ -181,18 +179,14 @@ func windowSizeV2View(raw int64, optimized bool) int64 {
 
 func getUsage1(usage, windowSize int64, harden bool) int64 {
 	if harden {
-		return tcommon.BigInt64Exact(new(big.Int).Quo(new(big.Int).Mul(big.NewInt(usage), big.NewInt(windowSize)), big.NewInt(resourcePrecision)), "delegation resource usage")
+		return tcommon.MulDivInt64Exact(usage, windowSize, resourcePrecision, "delegation resource usage")
 	}
 	return usage * windowSize / resourcePrecision
 }
 
 func getUsage2(oldUsage, oldWindowSize, newUsage, newWindowSize int64, harden bool) int64 {
 	if harden {
-		bi := new(big.Int).Add(
-			new(big.Int).Mul(big.NewInt(oldUsage), big.NewInt(oldWindowSize)),
-			new(big.Int).Mul(big.NewInt(newUsage), big.NewInt(newWindowSize)),
-		)
-		return tcommon.BigInt64Exact(new(big.Int).Quo(bi, big.NewInt(resourcePrecision)), "delegation combined resource usage")
+		return tcommon.MulAddMulDivInt64Exact(oldUsage, oldWindowSize, newUsage, newWindowSize, resourcePrecision, "delegation combined resource usage")
 	}
 	return (oldUsage*oldWindowSize + newUsage*newWindowSize) / resourcePrecision
 }
@@ -203,12 +197,4 @@ func divideCeil(num, den int64) int64 {
 		q++
 	}
 	return q
-}
-
-func divideCeilBig(num, den *big.Int) int64 {
-	q, r := new(big.Int).QuoRem(num, den, new(big.Int))
-	if r.Sign() > 0 {
-		q.Add(q, big.NewInt(1))
-	}
-	return tcommon.BigInt64Exact(q, "delegation divideCeil")
 }

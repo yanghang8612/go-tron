@@ -125,3 +125,19 @@ func TestKeccak256PooledMatchesReferenceAndConcurrent(t *testing.T) {
 		t.Fatalf("Keccak256 allocs/op = %v, want 0", allocs)
 	}
 }
+
+func BenchmarkKeccak256(b *testing.B) {
+	payload := make([]byte, 64)
+	for i := range payload {
+		payload[i] = byte(i * 17)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	var sink Hash
+	for i := 0; i < b.N; i++ {
+		sink = Keccak256(payload)
+	}
+	if sink.IsEmpty() {
+		b.Fatal("unexpected empty hash")
+	}
+}

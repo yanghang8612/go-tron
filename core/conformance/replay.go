@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strings"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core"
@@ -23,7 +25,8 @@ type ReplayConfig struct {
 	BlocksPath      string
 	OraclePath      string
 	AllowlistPath   string
-	GenesisTime     int64 // ms; forwarded to ProcessBlock
+	GenesisTime     int64        // ms; forwarded to ProcessBlock
+	GenesisHash     tcommon.Hash // optional; forwarded to ProcessBlock when non-zero (e.g. Nile fork gates)
 	ActiveWitnesses []tcommon.Address
 }
 
@@ -86,7 +89,13 @@ func ReplayRange(ctx context.Context, cfg ReplayConfig) (*Report, error) {
 
 		// validateEnvelope=false: conformance replay consumes pre-validated
 		// java-tron blocks; signatures have already been verified upstream.
-		if _, procErr := core.ProcessBlock(sdb, dp, blk, db, cfg.ActiveWitnesses, cfg.GenesisTime, false); procErr != nil {
+		var procErr error
+		if cfg.GenesisHash != (tcommon.Hash{}) {
+			_, procErr = core.ProcessBlock(sdb, dp, blk, db, cfg.ActiveWitnesses, cfg.GenesisTime, false, cfg.GenesisHash)
+		} else {
+			_, procErr = core.ProcessBlock(sdb, dp, blk, db, cfg.ActiveWitnesses, cfg.GenesisTime, false)
+		}
+		if procErr != nil {
 			div := &Divergence{
 				BlockNum:   blk.Number(),
 				FieldDiffs: []FieldDiff{{Field: "_processBlockError", Got: procErr.Error(), Want: "success"}},
@@ -151,6 +160,16 @@ func ReplayRange(ctx context.Context, cfg ReplayConfig) (*Report, error) {
 		return rep, nil
 	}
 
+	if extra, err := oracle.Next(); err != io.EOF {
+		if err != nil {
+			return nil, fmt.Errorf("read trailing oracle: %w", err)
+		}
+		return nil, fmt.Errorf("blocks stream ended early: unread oracle entry at block %d", extra.BlockNum)
+	}
+	if len(rep.BlockResults) == 0 {
+		return nil, fmt.Errorf("empty conformance range: zero blocks replayed")
+	}
+
 	rep.StaleAllowlistEntries = allowlist.Stale()
 	return rep, nil
 }
@@ -189,6 +208,9 @@ func (r *blockReader) Next() (*types.Block, error) {
 	}
 	buf := make([]byte, n)
 	if _, err := io.ReadFull(r.buf, buf); err != nil {
+		if err == io.EOF && n > 0 {
+			return nil, io.ErrUnexpectedEOF
+		}
 		return nil, err
 	}
 	return types.UnmarshalBlock(buf)
@@ -300,8 +322,102 @@ func diffC(got, want json.RawMessage) []FieldDiff {
 	var out []FieldDiff
 	out = append(out, diffSubtree("account", gotM["accounts"], wantM["accounts"])...)
 	out = append(out, diffMap("dp", gotM["dp"], wantM["dp"])...)
+	out = append(out, diffDPStrings(gotM["dpStrings"], wantM["dpStrings"],
+		gotM["dpStringsEncoding"], wantM["dpStringsEncoding"])...)
 	sort.Slice(out, func(i, j int) bool { return out[i].Field < out[j].Field })
 	return out
+}
+
+// diffDPStrings compares dpStrings maps fail-closed across encoding versions.
+// Legacy encoding is recognized ONLY when dpStringsEncoding is absent. When
+// present, it must be a non-empty JSON string; null, "", non-string JSON tokens,
+// and mismatched unknown versions emit a top-level "dpStringsEncoding" diff
+// even when dpStrings is empty. Across the known (legacy, reversible-hex-v1)
+// pair, any differing key or ambiguous value (non-string such as null, "hex:"
+// prefix, or U+FFFD) fails closed.
+func diffDPStrings(got, want, gotEncRaw, wantEncRaw json.RawMessage) []FieldDiff {
+	gotVer, gotPresent, gotOK := decodeDPStringEncoding(gotEncRaw)
+	wantVer, wantPresent, wantOK := decodeDPStringEncoding(wantEncRaw)
+	gotKnown := gotOK && (!gotPresent || gotVer == dpStringsEncodingVersion)
+	wantKnown := wantOK && (!wantPresent || wantVer == dpStringsEncodingVersion)
+	if !gotOK || !wantOK || (gotVer != wantVer && (!gotKnown || !wantKnown)) {
+		out := []FieldDiff{{
+			Field: "dpStringsEncoding",
+			Got:   string(gotEncRaw),
+			Want:  string(wantEncRaw),
+		}}
+		out = append(out, diffDPStringsFailClosedAll(got, want)...)
+		return out
+	}
+	if gotVer == wantVer {
+		return diffMap("dpStrings", got, want)
+	}
+	var gotM, wantM map[string]json.RawMessage
+	_ = json.Unmarshal(got, &gotM)
+	_ = json.Unmarshal(want, &wantM)
+	if gotM == nil {
+		gotM = map[string]json.RawMessage{}
+	}
+	if wantM == nil {
+		wantM = map[string]json.RawMessage{}
+	}
+	keys := unionKeys(gotM, wantM)
+	var out []FieldDiff
+	for _, k := range keys {
+		g := string(gotM[k])
+		w := string(wantM[k])
+		if g != w || isCrossVersionAmbiguousDPString(gotM[k]) || isCrossVersionAmbiguousDPString(wantM[k]) {
+			out = append(out, FieldDiff{Field: "dpStrings:" + k, Got: g, Want: w})
+		}
+	}
+	return out
+}
+
+func diffDPStringsFailClosedAll(got, want json.RawMessage) []FieldDiff {
+	var gotM, wantM map[string]json.RawMessage
+	_ = json.Unmarshal(got, &gotM)
+	_ = json.Unmarshal(want, &wantM)
+	if gotM == nil {
+		gotM = map[string]json.RawMessage{}
+	}
+	if wantM == nil {
+		wantM = map[string]json.RawMessage{}
+	}
+	keys := unionKeys(gotM, wantM)
+	out := make([]FieldDiff, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, FieldDiff{Field: "dpStrings:" + k, Got: string(gotM[k]), Want: string(wantM[k])})
+	}
+	return out
+}
+
+func decodeDPStringEncoding(raw json.RawMessage) (ver string, present bool, ok bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "", false, true
+	}
+	if trimmed[0] != '"' {
+		return "", true, false
+	}
+	if err := json.Unmarshal(trimmed, &ver); err != nil || ver == "" {
+		return "", true, false
+	}
+	return ver, true, true
+}
+
+func isCrossVersionAmbiguousDPString(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false
+	}
+	if trimmed[0] != '"' {
+		return true
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return true
+	}
+	return strings.HasPrefix(s, "hex:") || strings.ContainsRune(s, '\ufffd')
 }
 
 // diffSubtree compares a "accounts" subtree: { <hex>: { <field>: v } }.

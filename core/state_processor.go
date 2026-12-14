@@ -1105,6 +1105,11 @@ type processBlockOptions struct {
 	// directly from an intra-block AsOf(txNum) state view (always 0 on canonical
 	// block execution).
 	startTxIndex int
+	// cycleRewards and oldRewardVICache optionally expose BlockChain's active
+	// reward sink and VI cache so standby witness reward settlement can batch
+	// deltas in a stack slice without allocating a per-block map.
+	cycleRewards     *cycleRewardAccumulator
+	oldRewardVICache *state.OldRewardVICache
 }
 
 // errSpeculativePublicationAudit marks a publication attempt that cannot
@@ -1254,7 +1259,16 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		recordedTransactionDB = transactionRecordingKVStore{parent: db, recorder: &versionedShadow.recorder}
 		transactionDB = &recordedTransactionDB
 	}
+	startIdx := options.startTxIndex
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	endIdx := len(transactions) - 1
+	if traceTxIndex >= startIdx && len(traceForTxOpt) == 0 && traceTxIndex < len(transactions) {
+		endIdx = traceTxIndex
+	}
 	var txInfoSlots []transactionInfoSlot
+	slotOffset := 0
 	if txInfoBatch != nil {
 		preparedSlots, preparedInfos := txInfoBatch.prepare(len(transactions))
 		txInfoSlots = preparedSlots
@@ -1262,9 +1276,20 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 			txInfos = preparedInfos
 		}
 	} else {
-		txInfoSlots = make([]transactionInfoSlot, len(transactions))
+		slotOffset = startIdx
+		slotCount := 0
+		if startIdx <= endIdx {
+			slotCount = endIdx - startIdx + 1
+		}
+		if slotCount > 0 {
+			txInfoSlots = make([]transactionInfoSlot, slotCount)
+		}
 		if collectTxInfos {
-			txInfos = make([]*corepb.TransactionInfo, len(transactions))
+			txInfoLen := len(transactions)
+			if traceTxIndex >= startIdx && len(traceForTxOpt) == 0 && traceTxIndex < len(transactions) {
+				txInfoLen = traceTxIndex + 1
+			}
+			txInfos = make([]*corepb.TransactionInfo, txInfoLen)
 		}
 	}
 	var discardShadow *discardShadowBlock
@@ -1413,10 +1438,6 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		seenTxIDs = make(map[tcommon.Hash]struct{}, len(transactions))
 	}
 
-	startIdx := options.startTxIndex
-	if startIdx < 0 {
-		startIdx = 0
-	}
 	for i := startIdx; i < len(transactions); i++ {
 		tx := transactions[i]
 		if options.ctx != nil {
@@ -2006,9 +2027,10 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		} else if traceTxIndex >= 0 && i == traceTxIndex {
 			txTracer = traceTracer
 		}
-		internalTxArena := &txInfoSlots[i].internalTxArena
+		slot := &txInfoSlots[i-slotOffset]
+		internalTxArena := &slot.internalTxArena
 		internalTxArena.Reset()
-		executionLogArena := &txInfoSlots[i].executionLogArena
+		executionLogArena := &slot.executionLogArena
 		executionLogArena.Reset()
 		var (
 			observeStorage                          bool
@@ -2071,7 +2093,7 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 			return nil, tcommon.Hash{}, fmt.Errorf("tx %d: %w", i, err)
 		}
 		if collectTxInfos {
-			txInfos[i] = txInfoSlots[i].build(tx, result, block.Number(), block.Timestamp(), dynProps.AllowTransactionFeePool())
+			txInfos[i] = slot.build(tx, result, block.Number(), block.Timestamp(), dynProps.AllowTransactionFeePool())
 		}
 		var balanceTraceStatus string
 		if statedb.BalanceTraceActive() {
@@ -2110,7 +2132,7 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 			if options.skipPostTransactions {
 				if collectTxInfos {
 					txInfos = txInfos[:i+1]
-					filterTransactionInfoInternalTransactions(txInfos, options.saveInternalTx, options.saveFeaturedInternalTx, options.saveCancelAllUnfreezeV2Details)
+					filterTransactionInfoInternalTransactions(txInfos[startIdx:i+1], options.saveInternalTx, options.saveFeaturedInternalTx, options.saveCancelAllUnfreezeV2Details)
 				}
 				return txInfos, tcommon.Hash{}, nil
 			}
@@ -2165,10 +2187,6 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		}
 	}
 
-	if options.skipPostTransactions {
-		return txInfos, javaAccountStateRoot, nil
-	}
-
 	// Per-block adaptive energy limit adjustment. Under harden, an overflow in the
 	// ceiling computation rejects the block (java ArithmeticException unwinds the
 	// block-processing stack); the named-return + deferred revert above mirror that.
@@ -2196,7 +2214,7 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		// The cached set is reusable only while StateDB's membership/vote
 		// generation still matches; payStandbyWitnessWithSet rebuilds from the
 		// post-transaction view on any mutation, preserving the same result.
-		payStandbyWitnessWithSet(db, statedb, dynProps, standbyPaySet)
+		payStandbyWitnessWithSetAndSink(db, statedb, dynProps, standbyPaySet, options.cycleRewards, options.oldRewardVICache)
 		payTransactionFeeReward(db, statedb, dynProps, witnessAddr)
 		if options.timing != nil {
 			options.timing.Rewards = time.Since(phaseStart)

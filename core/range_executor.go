@@ -38,6 +38,9 @@ type canonicalBlockExecution struct {
 	// Authoritative changesets remain inline; the solidified-only
 	// StateHistoryIndex stage rebuilds packed frames by ETL.
 	deferStateHistoryIndex bool
+	// forceSync runs this execution synchronously even when bc.asyncCommit is
+	// enabled, without mutating shared BlockChain fields read off chainmu.
+	forceSync bool
 	// parentDynProps transfers ownership of the previous block's finalized
 	// dynamic properties into this block under async commit (decision-b), so
 	// execution never reads the lazily-published dynPropsCache or deep-copies the
@@ -293,6 +296,11 @@ type canonicalRangeExecutor struct {
 	txDupPrewarm       *SignaturePrewarmRun
 	txDupPrewarmCursor int
 	isForkSwitch       bool
+	forceSync          bool
+}
+
+func (e *canonicalRangeExecutor) useAsyncCommit() bool {
+	return e != nil && e.bc != nil && e.bc.asyncCommit && !e.forceSync
 }
 
 func (e *canonicalRangeExecutor) enableStateReadAhead() {
@@ -436,6 +444,7 @@ func (e *canonicalRangeExecutor) Apply(block *types.Block) error {
 		blockHashMemo:          &e.blockHashMemo,
 		taposRing:              e.taposRing,
 		isForkSwitch:           e.isForkSwitch,
+		forceSync:              e.forceSync,
 	}
 	if e.deferTransactionLookup && e.txDupPrewarm != nil {
 		plan.txDupPrecheck, plan.txDupPrecheckGen = e.txDupPrewarm.txDupForBlock(block, &e.txDupPrewarmCursor)
@@ -448,7 +457,7 @@ func (e *canonicalRangeExecutor) Apply(block *types.Block) error {
 	// Under async commit, thread the previous block's finalized dynamic
 	// properties into this block (decision-b). Left nil for the synchronous
 	// path so applyBlockWithPlan reads the head cache exactly as before.
-	if bc.asyncCommit {
+	if e.useAsyncCommit() {
 		plan.parentDynProps = e.lastDynProps
 	}
 	if err := bc.applyBlockWithPlan(block, plan); err != nil {
@@ -462,7 +471,7 @@ func (e *canonicalRangeExecutor) Apply(block *types.Block) error {
 	// bc.CurrentBlock() (already stored synchronously inside applyBlockWithPlan);
 	// it is the load-bearing tip only once async commit lets currentBlock lag.
 	e.tipBlock = block
-	if bc.asyncCommit {
+	if e.useAsyncCommit() {
 		e.lastDynProps = plan.finalDynProps
 	}
 	return nil

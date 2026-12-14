@@ -1873,11 +1873,18 @@ func (shadow *discardShadowBlock) preexecuteVMSenderChains(cfg discardShadowRunC
 }
 
 func (shadow *discardShadowBlock) preexecuteSenderChainsWithRetryState(cfg discardShadowRunConfig, chains [][]discardShadowSenderChainTask, ready func(*discardShadowTaskResult) bool, forwardRaw, retainRetryState bool) *discardShadowPreexecution {
+	return shadow.preexecuteSenderChainsWithWorkerCount(cfg, chains, ready, forwardRaw, retainRetryState, discardShadowWorkerCount)
+}
+
+func (shadow *discardShadowBlock) preexecuteSenderChainsWithWorkerCount(cfg discardShadowRunConfig, chains [][]discardShadowSenderChainTask, ready func(*discardShadowTaskResult) bool, forwardRaw, retainRetryState bool, maxWorkers int) *discardShadowPreexecution {
 	if shadow == nil || shadow.base == nil || cfg.block == nil {
 		return nil
 	}
 	if len(chains) == 0 || ready == nil {
 		return nil
+	}
+	if maxWorkers <= 0 {
+		maxWorkers = 1
 	}
 	senderTasks := make([]discardShadowSenderChainTask, len(cfg.transactions))
 	senderTaskOK := make([]bool, len(cfg.transactions))
@@ -1895,7 +1902,7 @@ func (shadow *discardShadowBlock) preexecuteSenderChainsWithRetryState(cfg disca
 		}
 	}
 	started := time.Now()
-	workerCount := min(discardShadowWorkerCount, len(chains))
+	workerCount := min(maxWorkers, len(chains))
 	workerStates := make([]*state.StateDB, 0, workerCount)
 	workerStates = append(workerStates, shadow.base)
 	for len(workerStates) < workerCount {
@@ -1948,14 +1955,14 @@ func (shadow *discardShadowBlock) preexecuteSenderChainsWithRetryState(cfg disca
 		workers.Add(1)
 		go func(workerState *state.StateDB) {
 			defer workers.Done()
-			// A block commonly contains dozens of independent one-transaction
-			// sender chains. Keep one version workspace per worker and clear it
-			// between jobs instead of allocating transaction-sized maps and slices
-			// for every chain. The workspace never escapes this goroutine, and
-			// Prepare removes every prior chain's versions before the next task.
-			versions := acquireVersionedAccessShadow(len(preCfg.transactions))
-			defer releaseVersionedAccessShadow(versions)
-			firstChain := true
+			// A block commonly contains hundreds of independent singleton sender
+			// chains. Keep a lightweight map-only version workspace lazily
+			// initialized only for multi-tx chains (len(chain) > 1); singleton
+			// chains have no predecessor in the chain so all reads are pre-block
+			// and require zero version-map work.
+			var versions versionedAccessShadow
+			versionsReady := false
+			versionsDirty := false
 			worker := discardShadowWorker{
 				state:     workerState,
 				dynProps:  workerState.DynamicProperties(),
@@ -1967,16 +1974,19 @@ func (shadow *discardShadowBlock) preexecuteSenderChainsWithRetryState(cfg disca
 				worker.db.resetForwarded()
 				stateSnapshot := worker.state.Snapshot()
 				dpSnapshot := worker.dynProps.Snapshot()
-				if firstChain {
-					firstChain = false
-				} else {
-					versions.Prepare(len(preCfg.transactions))
+				multiTxChain := len(chain) > 1
+				if multiTxChain && (!versionsReady || versionsDirty) {
+					versions.resetSenderChainVersionMaps(len(chain))
+					versionsReady = true
+					versionsDirty = false
 				}
-				for _, task := range chain {
+				for taskIdx, task := range chain {
 					result := worker.execute(task.txIndex, preCfg)
 					result.senderPredecessor = task.senderPredecessor
 					result.senderVersioned = task.senderVersioned
-					annotateSenderChainReadVersions(&result.reads, versions, task.txIndex)
+					if multiTxChain && taskIdx > 0 {
+						annotateSenderChainReadVersions(&result.reads, &versions, task.txIndex)
+					}
 					if ready(&result) {
 						if err := worker.advanceSenderChainWrites(result.writes, forwardRaw); err != nil {
 							result.err = err
@@ -1987,7 +1997,10 @@ func (shadow *discardShadowBlock) preexecuteSenderChainsWithRetryState(cfg disca
 					if !ready(&result) {
 						break
 					}
-					installSenderChainWrites(versions, result.writes, task.txIndex)
+					if multiTxChain && taskIdx+1 < len(chain) {
+						installSenderChainWrites(&versions, result.writes, task.txIndex)
+						versionsDirty = true
+					}
 				}
 				worker.state.RevertToSnapshot(stateSnapshot)
 				worker.dynProps.RevertToSnapshot(dpSnapshot)
@@ -3671,7 +3684,7 @@ func validatePublicNetReservation(reservation state.PublicNetReservation, writes
 		// timestamp already equals this block's resource time.
 		timeOK = reservation.StartTime == reservation.ResourceTime
 	}
-	return usageOK && timeOK && usage == reservation.RecoveredUsage+reservation.Delta
+	return usageOK && timeOK && usage == increaseGlobalUsageForDP(reservation.RecoveredUsage, reservation.Delta, dynProps)
 }
 
 type publicNetWriteOverride struct {
@@ -3704,7 +3717,7 @@ func overridePublicNetReservation(result *discardShadowTaskResult, dynProps *sta
 	currentUsage := dynProps.PublicNetUsage()
 	currentTime := dynProps.PublicNetTime()
 	recoveredUsage := recoverUsageForDP(currentUsage, currentTime, reservation.ResourceTime, dynProps)
-	if publicLimit != reservation.Limit || recoveredUsage > publicLimit || reservation.Delta > publicLimit-recoveredUsage {
+	if publicLimit != reservation.Limit || recoveredUsage < 0 || recoveredUsage > publicLimit || reservation.Delta > publicLimit-recoveredUsage {
 		return publicNetWriteOverride{reservation: true}, false
 	}
 	usageKey := state.TransactionAccessKey{Kind: state.TransactionAccessDynamicInt, LogicalKey: "public_net_usage"}
@@ -3722,7 +3735,7 @@ func overridePublicNetReservation(result *discardShadowTaskResult, dynProps *sta
 	}
 	orderedUsage := usageValue
 	orderedUsage.Value = append([]byte(nil), usageValue.Value...)
-	binary.BigEndian.PutUint64(orderedUsage.Value, uint64(recoveredUsage+reservation.Delta))
+	binary.BigEndian.PutUint64(orderedUsage.Value, uint64(increaseGlobalUsageForDP(recoveredUsage, reservation.Delta, dynProps)))
 	result.writes[usageKey] = orderedUsage
 	if !currentTimeStored || currentTime != reservation.ResourceTime {
 		orderedTime := state.TransactionWriteValue{Exists: true, Value: make([]byte, 8)}
@@ -3792,7 +3805,7 @@ func (pre *discardShadowPreexecution) projectPublicNetBoundary(txIndex int, dynP
 	}
 	projection.admitted = true
 	projection.rebased = currentUsage != reservation.StartUsage || currentTime != reservation.StartTime
-	projection.expectedUsage = recoveredUsage + reservation.Delta
+	projection.expectedUsage = increaseGlobalUsageForDP(recoveredUsage, reservation.Delta, dynProps)
 	projection.expectedTime = reservation.ResourceTime
 	projection.expectedTimeSet = !currentTimeStored || currentTime != reservation.ResourceTime
 }

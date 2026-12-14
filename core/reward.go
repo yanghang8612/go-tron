@@ -10,6 +10,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/reward"
 	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/params"
 )
 
 // payBlockReward distributes a per-block reward to a witness, mirroring
@@ -164,6 +165,10 @@ func payStandbyWitness(db kvReadWriter, statedb *state.StateDB, dp *state.Dynami
 }
 
 func payStandbyWitnessWithSet(db kvReadWriter, statedb *state.StateDB, dp *state.DynamicProperties, set *standbyWitnessPaySet) {
+	payStandbyWitnessWithSetAndSink(db, statedb, dp, set, nil, nil)
+}
+
+func payStandbyWitnessWithSetAndSink(db kvReadWriter, statedb *state.StateDB, dp *state.DynamicProperties, set *standbyWitnessPaySet, cycleRewards *cycleRewardAccumulator, oldRewardVICache *state.OldRewardVICache) {
 	if !dp.ChangeDelegation() {
 		return
 	}
@@ -182,7 +187,8 @@ func payStandbyWitnessWithSet(db kvReadWriter, statedb *state.StateDB, dp *state
 		return
 	}
 	eachVotePay := float64(totalPay) / float64(set.voteSum)
-	voterDeltas := make(map[tcommon.Address]int64, len(set.witnesses))
+	var stackDeltas [params.WitnessStandbyLength]cycleRewardDelta
+	deltas := stackDeltas[:0]
 	for _, v := range set.witnesses {
 		pay := tcommon.JavaDoubleToInt64(float64(v.votes) * eachVotePay)
 		if pay <= 0 {
@@ -192,11 +198,26 @@ func payStandbyWitnessWithSet(db kvReadWriter, statedb *state.StateDB, dp *state
 		brokerageAmount := tcommon.JavaDoubleToInt64(brokerageRate * float64(pay))
 		voterAmount := pay - brokerageAmount
 		if voterAmount > 0 {
-			voterDeltas[v.addr] += voterAmount
+			deltas = append(deltas, cycleRewardDelta{addr: v.addr, amount: voterAmount})
 		}
 		if brokerageAmount > 0 {
 			statedb.AddAllowanceFinalReward(v.addr, brokerageAmount)
 		}
+	}
+	if len(deltas) == 0 {
+		return
+	}
+	if cycleRewards != nil {
+		if oldRewardVICache != nil {
+			oldRewardVICache.InvalidateCycle(cycle)
+		}
+		if handled, err := cycleRewards.AddCycleRewardSliceUnique(cycle, deltas); err == nil && handled {
+			return
+		}
+	}
+	voterDeltas := make(map[tcommon.Address]int64, len(deltas))
+	for _, d := range deltas {
+		voterDeltas[d.addr] += d.amount
 	}
 	_ = statedb.AddCycleRewardsFinal(cycle, voterDeltas)
 }

@@ -1,17 +1,23 @@
 package core
 
 import (
+	"context"
+	"crypto/ecdsa"
+	"encoding/binary"
 	"errors"
 	"strings"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/ethdb"
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/state/domains"
+	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
+	"github.com/tronprotocol/go-tron/crypto"
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -628,8 +634,8 @@ func (s *stubRewindAncientWriter) TruncateHead(items uint64) (uint64, error) {
 	}
 	return items, nil
 }
-func (s *stubRewindAncientWriter) Sync() error          { return nil }
-func (s *stubRewindAncientWriter) V2Coverage() uint64   { return s.v2Coverage }
+func (s *stubRewindAncientWriter) Sync() error           { return nil }
+func (s *stubRewindAncientWriter) V2Coverage() uint64    { return s.v2Coverage }
 func (s *stubRewindAncientWriter) Tail() (uint64, error) { return s.tail, nil }
 
 func setupTestRewindChain(t *testing.T, historyEnabled bool, blocksCount uint64) (ethdb.Database, *BlockChain, *params.Genesis, []*types.Block) {
@@ -864,4 +870,1106 @@ func TestBlockChainLowestBlockNumFallsBackToAncientTail(t *testing.T) {
 	if tail, err := coldCovered.AncientTail(); err != nil || tail != 0 {
 		t.Fatalf("cold-covered AncientTail() = %d err=%v, want 0/nil", tail, err)
 	}
+}
+
+// TestRewindResetsProposalAndVersionPassCaches verifies CHAIN-01:
+// both incremental unwind and reset+replay on a warmed BlockChain where a
+// proposal was processed and a fork version passed above the unwind target must
+// reset proposalCache and versionPassCache so re-syncing produces the exact
+// same proposal state, dynamic properties, fork decisions, and MuHash root as
+// a fresh BlockChain.
+func TestRewindResetsProposalAndVersionPassCaches(t *testing.T) {
+	witness := testInsertAddr(1)
+	const (
+		baseTS        = int64(1_600_000_000_000) // after HardForkTime for Version 38
+		maintInterval = int64(9_000)             // maintenance at baseTS+9000 (block 3) and baseTS+18000 (block 6)
+	)
+
+	makeGenesis := func() *params.Genesis {
+		return &params.Genesis{
+			Config:    params.MainnetChainConfig,
+			Timestamp: baseTS,
+			Accounts: []params.GenesisAccount{
+				{Address: witness, Balance: 100_000_000},
+			},
+			Witnesses: []params.GenesisWitness{
+				{Address: witness, VoteCount: 1000, URL: "http://w"},
+			},
+			DynamicProperties: map[string]int64{
+				"maintenance_time_interval": maintInterval,
+				"next_maintenance_time":     baseTS + maintInterval,
+				"proposal_expire_time":      1,
+			},
+		}
+	}
+
+	// Build a deterministic chain:
+	// - Block 1 (ts=3000): advances next_maintenance_time (block #1 rule)
+	// - Block 2 (ts=6000): normal block (unwind target!)
+	// - Block 3 (ts=9000): ProposalCreateContract + ProposalApproveContract (proposal #1 sets energy_fee=500), version=38 (triggers fork version 38 pass)
+	// - Block 4 (ts=12000, version=38): normal block
+	// - Block 5 (ts=15000, version=38): normal block
+	// - Block 6 (ts=18000, version=38): maintenance boundary -> processes proposal #1 (energy_fee=500) and activates fork version 38!
+	makeProposalCreateTx := func(ts int64, energyFee int64) *types.Transaction {
+		pc := &contractpb.ProposalCreateContract{
+			OwnerAddress: witness.Bytes(),
+			Parameters:   map[int64]int64{11: energyFee}, // param 11 = ENERGY_FEE
+		}
+		param, err := anypb.New(pc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Timestamp:  ts,
+				Expiration: ts + 60_000,
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_ProposalCreateContract,
+					Parameter: param,
+				}},
+			},
+		})
+	}
+	makeProposalApproveTx := func(ts int64, id int64) *types.Transaction {
+		pa := &contractpb.ProposalApproveContract{
+			OwnerAddress:  witness.Bytes(),
+			ProposalId:    id,
+			IsAddApproval: true,
+		}
+		param, err := anypb.New(pa)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Timestamp:  ts,
+				Expiration: ts + 60_000,
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_ProposalApproveContract,
+					Parameter: param,
+				}},
+			},
+		})
+	}
+	makeBlk := func(parent *types.Block, num uint64, ts int64, ver int32, txs ...*types.Transaction) *types.Block {
+		pbTxs := make([]*corepb.Transaction, len(txs))
+		for i, tx := range txs {
+			pbTxs[i] = tx.Proto()
+		}
+		return types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         int64(num),
+					Timestamp:      ts,
+					ParentHash:     parent.Hash().Bytes(),
+					WitnessAddress: witness.Bytes(),
+					Version:        ver,
+				},
+			},
+			Transactions: pbTxs,
+		})
+	}
+
+	buildChain := func(t *testing.T, historyEnabled bool) (*BlockChain, *params.Genesis, []*types.Block) {
+		t.Helper()
+		diskdb := ethrawdb.NewMemoryDatabase()
+		gen := makeGenesis()
+		cfg := *params.MainnetChainConfig
+		cfg.HistoryEnabled = historyEnabled
+		gen.Config = &cfg
+		if _, _, err := SetupGenesisBlock(diskdb, gen); err != nil {
+			t.Fatalf("SetupGenesisBlock: %v", err)
+		}
+		bc, err := NewBlockChain(diskdb, state.NewDatabase(diskdb), gen.Config)
+		if err != nil {
+			t.Fatalf("NewBlockChain: %v", err)
+		}
+		blocks := make([]*types.Block, 7)
+		blocks[0] = bc.CurrentBlock()
+		blocks[1] = makeBlk(blocks[0], 1, baseTS+3_000, 27)
+		blocks[2] = makeBlk(blocks[1], 2, baseTS+6_000, 27)
+		blocks[3] = makeBlk(blocks[2], 3, baseTS+9_000, 38, makeProposalCreateTx(baseTS+9_000, 500), makeProposalApproveTx(baseTS+9_001, 1))
+		blocks[4] = makeBlk(blocks[3], 4, baseTS+12_000, 38)
+		blocks[5] = makeBlk(blocks[4], 5, baseTS+15_000, 38)
+		blocks[6] = makeBlk(blocks[5], 6, baseTS+18_000, 38)
+		for i := 1; i <= 6; i++ {
+			if err := bc.InsertBlock(blocks[i]); err != nil {
+				t.Fatalf("InsertBlock %d: %v", i, err)
+			}
+		}
+		bc.WaitForFlushSettled()
+		return bc, gen, blocks
+	}
+
+	// Alternate branch from block 2 where proposal #1 sets energy_fee=777 and version stays 27 (version 38 NOT passed).
+	buildAltTail := func(b2 *types.Block) []*types.Block {
+		b3 := makeBlk(b2, 3, baseTS+9_000, 27, makeProposalCreateTx(baseTS+9_000, 777), makeProposalApproveTx(baseTS+9_001, 1))
+		b4 := makeBlk(b3, 4, baseTS+12_000, 27)
+		b5 := makeBlk(b4, 5, baseTS+15_000, 27)
+		b6 := makeBlk(b5, 6, baseTS+18_000, 27)
+		return []*types.Block{b3, b4, b5, b6}
+	}
+
+	for _, mode := range []struct {
+		name           string
+		historyEnabled bool
+	}{
+		{"incremental_unwind", true},
+		{"reset_replay", false},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			bc, gen, blocks := buildChain(t, mode.historyEnabled)
+			defer bc.Close()
+
+			// Sanity: caches are warmed above height 2!
+			st6, err := bc.openState(bc.HeadStateRoot())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dp6 := state.LoadDynamicProperties(bc.BufferedDB(), st6)
+			if got := dp6.EnergyFee(); got != 500 {
+				t.Fatalf("pre-rewind energy_fee = %d, want 500 (proposal #1 processed)", got)
+			}
+			// Explicitly warm versionPassCache with version 38 at height 6.
+			if !bc.versionPassCache.Pass(st6, 38, blocks[6].Timestamp(), maintInterval, false) {
+				t.Fatal("expected Version38 passed at height 6")
+			}
+
+			// Rewind warmed BlockChain to height 2.
+			if err := bc.RestartSyncFromHeightWithOptions(2, gen, nil, nil, RestartSyncOptions{
+				RequireIncremental: mode.historyEnabled,
+			}); err != nil {
+				t.Fatalf("RestartSyncFromHeightWithOptions(2, requireIncremental=%v): %v", mode.historyEnabled, err)
+			}
+
+			// Immediately verify cached fork pass and proposal cache were cleared!
+			st2, err := bc.openState(bc.HeadStateRoot())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bc.versionPassCache.Pass(st2, 38, blocks[2].Timestamp(), maintInterval, false) {
+				t.Fatal("stale versionPassCache reported Version38 passed after rewind to height 2")
+			}
+
+			// Sync alternate branch from height 2 -> 6 on the rewound warmed BlockChain.
+			altTail := buildAltTail(blocks[2])
+			for _, b := range altTail {
+				if err := bc.InsertBlock(b); err != nil {
+					t.Fatalf("InsertBlock alt %d: %v", b.Number(), err)
+				}
+			}
+			bc.WaitForFlushSettled()
+
+			// Fresh reference BlockChain synced directly to blocks[1..2] + altTail.
+			refDB := ethrawdb.NewMemoryDatabase()
+			if _, _, err := SetupGenesisBlock(refDB, gen); err != nil {
+				t.Fatal(err)
+			}
+			refBC, err := NewBlockChain(refDB, state.NewDatabase(refDB), gen.Config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer refBC.Close()
+			for _, b := range append([]*types.Block{blocks[1], blocks[2]}, altTail...) {
+				if err := refBC.InsertBlock(b); err != nil {
+					t.Fatalf("ref InsertBlock %d: %v", b.Number(), err)
+				}
+			}
+			refBC.WaitForFlushSettled()
+
+			gotState, err := bc.openState(bc.HeadStateRoot())
+			if err != nil {
+				t.Fatal(err)
+			}
+			refState, err := refBC.openState(refBC.HeadStateRoot())
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotDP := state.LoadDynamicProperties(bc.BufferedDB(), gotState)
+			refDP := state.LoadDynamicProperties(refBC.BufferedDB(), refState)
+			if gotDP.EnergyFee() != 777 || refDP.EnergyFee() != 777 {
+				t.Fatalf("post-alt energy_fee: got=%d ref=%d, want 777 (proposal #1 must re-execute)", gotDP.EnergyFee(), refDP.EnergyFee())
+			}
+			if bc.versionPassCache.Pass(gotState, 38, altTail[len(altTail)-1].Timestamp(), maintInterval, false) {
+				t.Fatal("rewound chain falsely reports Version38 passed on v27 alt branch")
+			}
+			if bc.HeadStateRoot() != refBC.HeadStateRoot() {
+				t.Fatalf("MuHash/state root diverged after %s: got %x want %x", mode.name, bc.HeadStateRoot(), refBC.HeadStateRoot())
+			}
+		})
+	}
+}
+
+// TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash verifies CHAIN-03:
+// 1. incrementalUnwindTo removes bh-, bnh-, atrace-, and hsc- for unwound orphan blocks.
+// 2. BlockChain.GetBlockByHash verifies block.Hash() == hash and returns nil on mismatch.
+func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *testing.T) {
+	diskdb, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatalf("open hot pebble: %v", err)
+	}
+	defer diskdb.Close()
+	stageDB, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatalf("open stage pebble: %v", err)
+	}
+	defer stageDB.Close()
+	witness := testInsertAddr(1)
+	owner := testInsertAddr(2)
+	receiver := testInsertAddr(3)
+	cfg := *params.MainnetChainConfig
+	cfg.HistoryEnabled = true
+	cfg.BalanceTraceEnabled = true
+	genesis := &params.Genesis{
+		Config:    &cfg,
+		Timestamp: 0,
+		Accounts: []params.GenesisAccount{
+			{Address: witness, Balance: 10_000_000},
+			{Address: owner, Balance: 100_000_000},
+		},
+		Witnesses: []params.GenesisWitness{
+			{Address: witness, VoteCount: 1000, URL: "http://w"},
+		},
+		DynamicProperties: map[string]int64{
+			"next_maintenance_time":              1<<62 - 1,
+			"allow_creation_of_contracts":        1,
+			"allow_tvm_constantinople":           1,
+			"allow_tvm_solidity059":              1,
+			"allow_tvm_cancun":                   0,
+			"allow_tvm_selfdestruct_restriction": 0, // pre-TIP-6780 SELFDESTRUCT deletes account
+			"energy_fee":                         100,
+			"total_energy_current_limit":         90_000_000_000,
+			"total_energy_limit":                 90_000_000_000,
+		},
+	}
+	if _, _, err := SetupGenesisBlock(diskdb, genesis); err != nil {
+		t.Fatal(err)
+	}
+	bc, err := NewBlockChain(diskdb, state.NewDatabase(ethrawdb.NewDatabase(diskdb)), genesis.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Close()
+
+	// Attach a history staging manager so hsc- completion markers are written and cleaned.
+	stageMgr, err := rawdb.NewHistoryStagingManager(diskdb, stageDB, rawdb.HistoryStagingIdentity{
+		Version:     rawdb.HistoryStagingFormatVersion,
+		GenesisHash: bc.genesisBlock.Hash(),
+		NetworkID:   1,
+		SourceID:    [32]byte{1},
+		TargetID:    [32]byte{2},
+	})
+	if err != nil {
+		t.Fatalf("NewHistoryStagingManager: %v", err)
+	}
+	if err := stageMgr.Initialize(context.Background()); err != nil {
+		t.Fatalf("stageMgr.Initialize: %v", err)
+	}
+	if err := bc.SetHistoryStagingManager(stageMgr); err != nil {
+		t.Fatalf("SetHistoryStagingManager: %v", err)
+	}
+	epoch, err := stageMgr.CurrentEpoch()
+	if err != nil {
+		t.Fatalf("CurrentEpoch: %v", err)
+	}
+
+	makeTransfer := func(amount, ts int64) *types.Transaction {
+		tc := &contractpb.TransferContract{
+			OwnerAddress: owner.Bytes(),
+			ToAddress:    receiver.Bytes(),
+			Amount:       amount,
+		}
+		param, _ := anypb.New(tc)
+		return types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Timestamp:  ts,
+				Expiration: ts + 60_000,
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_TransferContract,
+					Parameter: param,
+				}},
+			},
+		})
+	}
+
+	// Deploy a zero-balance contract in block 1 whose runtime bytecode executes
+	// PUSH20 <owner[1:21]> SELFDESTRUCT. Triggering it in block 2 deletes the
+	// zero-balance contract: statedb.DeleteAccount records an atrace- row for
+	// contractAddr with ZERO non-zero operation in BlockBalanceTrace!
+	runtimeCode := make([]byte, 0, 22)
+	runtimeCode = append(runtimeCode, 0x73) // PUSH20
+	runtimeCode = append(runtimeCode, owner[1:]...)
+	runtimeCode = append(runtimeCode, 0xff) // SELFDESTRUCT
+	initCode := append([]byte{0x60, 0x16, 0x80, 0x60, 0x0b, 0x60, 0x00, 0x39, 0x60, 0x00, 0xf3}, runtimeCode...)
+	createParam, err := anypb.New(&contractpb.CreateSmartContract{
+		OwnerAddress: owner.Bytes(),
+		NewContract: &contractpb.SmartContract{
+			OriginAddress:              owner.Bytes(),
+			Bytecode:                   initCode,
+			ConsumeUserResourcePercent: 100,
+			OriginEnergyLimit:          10_000_000,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	createTx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Timestamp:  3_000,
+			Expiration: 63_000,
+			FeeLimit:   100_000_000,
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_CreateSmartContract,
+				Parameter: createParam,
+			}},
+		},
+		Ret: []*corepb.Transaction_Result{{ContractRet: corepb.Transaction_Result_SUCCESS}},
+	})
+	createHash := createTx.Hash()
+	addrHash := tcommon.Keccak256(append(append([]byte(nil), createHash[:]...), owner[:]...))
+	var contractAddr tcommon.Address
+	contractAddr[0] = owner[0]
+	copy(contractAddr[1:], addrHash[12:])
+
+	triggerParam, err := anypb.New(&contractpb.TriggerSmartContract{
+		OwnerAddress:    owner.Bytes(),
+		ContractAddress: contractAddr.Bytes(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfDestructTx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Timestamp:  6_000,
+			Expiration: 66_000,
+			FeeLimit:   100_000_000,
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_TriggerSmartContract,
+				Parameter: triggerParam,
+			}},
+		},
+		Ret: []*corepb.Transaction_Result{{ContractRet: corepb.Transaction_Result_SUCCESS}},
+	})
+
+	b0 := bc.CurrentBlock()
+	b1 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         1,
+				Timestamp:      3_000,
+				ParentHash:     b0.Hash().Bytes(),
+				WitnessAddress: witness.Bytes(),
+			},
+		},
+		Transactions: []*corepb.Transaction{makeTransfer(1_000, 3_000).Proto(), createTx.Proto()},
+	})
+	b2Orphan := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         2,
+				Timestamp:      6_000,
+				ParentHash:     b1.Hash().Bytes(),
+				WitnessAddress: witness.Bytes(),
+			},
+		},
+		Transactions: []*corepb.Transaction{makeTransfer(2_000, 6_000).Proto(), selfDestructTx.Proto()},
+	})
+	if err := bc.InsertBlock(b1); err != nil {
+		t.Fatal(err)
+	}
+	if err := bc.InsertBlock(b2Orphan); err != nil {
+		t.Fatal(err)
+	}
+	bc.WaitForFlushSettled()
+
+	// Ensure orphan metadata families exist before unwind, INCLUDING the
+	// zero-balance touched-without-operation contractAddr atrace- row!
+	bnhKey2 := binary.BigEndian.AppendUint64([]byte("bnh-"), 2)
+	if rawdb.ReadBlockNumber(bc.chaindb, b2Orphan.Hash()) == nil {
+		t.Fatal("precondition: bh- missing for b2Orphan")
+	}
+	if ok, err := bc.db.Has(bnhKey2); err != nil || !ok {
+		t.Fatalf("precondition: bnh- missing for block 2: ok=%v err=%v", ok, err)
+	}
+	if _, ok := rawdb.ReadAccountTrace(bc.db, owner.Bytes(), 2); !ok {
+		t.Fatal("precondition: atrace- missing for owner at block 2")
+	}
+	// Precondition: zero-balance self-destruct wrote an atrace- row at block 2
+	// for contractAddr (marshaled as 0-byte proto3 AccountTrace{Balance:0},
+	// visible via ReadAccountTraceAtOrBefore and IterateAccountTraceRows) while
+	// BlockBalanceTrace contains NO operation referencing contractAddr!
+	if atBlock, bal, ok, err := rawdb.ReadAccountTraceAtOrBefore(bc.db, contractAddr.Bytes(), 2); err != nil || !ok || atBlock != 2 || bal != 0 {
+		t.Fatalf("precondition: zero-balance self-destruct atrace- missing for contractAddr at block 2: atBlock=%d bal=%d ok=%v err=%v",
+			atBlock, bal, ok, err)
+	}
+	// Confirm contractAddr has NO operation in BlockBalanceTrace (so operation-only
+	// owner harvesting would miss it!).
+	if btrace, ok, err := rawdb.ReadBlockBalanceTraceStrict(bc.db, 2); err != nil || !ok {
+		t.Fatalf("precondition: ReadBlockBalanceTraceStrict(2) ok=%v err=%v", ok, err)
+	} else {
+		for _, txTrace := range btrace.GetTransactionBalanceTrace() {
+			for _, op := range txTrace.GetOperation() {
+				if string(op.GetAddress()) == string(contractAddr.Bytes()) {
+					t.Fatalf("precondition violated: zero-balance contractAddr unexpectedly appeared in BlockBalanceTrace operation %+v", op)
+				}
+			}
+		}
+	}
+	if _, ok, err := rawdb.ReadHistoryStagingBlockComplete(bc.db, epoch, 2); err != nil || !ok {
+		t.Fatalf("precondition: hsc- missing for block 2: ok=%v err=%v", ok, err)
+	}
+
+	// Incremental unwind to block 1 (RequireIncremental proves incrementalUnwindTo ran).
+	if err := bc.RestartSyncFromHeightWithOptions(1, genesis, nil, nil, RestartSyncOptions{RequireIncremental: true}); err != nil {
+		t.Fatalf("RestartSyncFromHeightWithOptions(1): %v", err)
+	}
+
+	// Assert ALL four orphan metadata families were cleaned, INCLUDING the
+	// zero-balance touched-without-operation contractAddr atrace- row!
+	if got := rawdb.ReadBlockNumber(bc.chaindb, b2Orphan.Hash()); got != nil {
+		t.Fatalf("leaked bh- for unwound orphan: got num=%d", *got)
+	}
+	if ok, err := bc.db.Has(bnhKey2); err != nil || ok {
+		t.Fatalf("leaked bnh- for unwound block 2: ok=%v err=%v", ok, err)
+	}
+	if bal, ok := rawdb.ReadAccountTrace(bc.db, owner.Bytes(), 2); ok {
+		t.Fatalf("leaked atrace- for owner at unwound block 2: balance=%d", bal)
+	}
+	if atBlock, bal, ok, err := rawdb.ReadAccountTraceAtOrBefore(bc.db, contractAddr.Bytes(), 2); err != nil {
+		t.Fatalf("ReadAccountTraceAtOrBefore after unwind: %v", err)
+	} else if ok && atBlock == 2 {
+		t.Fatalf("leaked zero-balance atrace- for touched-without-operation contractAddr at unwound block 2: balance=%d", bal)
+	}
+	var remainingAt2 int
+	if err := rawdb.IterateAccountTraceRows(bc.db, 2, 2, func(_ []byte, _ int64, _ int64) (bool, error) {
+		remainingAt2++
+		return true, nil
+	}); err != nil {
+		t.Fatalf("IterateAccountTraceRows(2,2): %v", err)
+	}
+	if remainingAt2 != 0 {
+		t.Fatalf("leaked %d atrace- rows at unwound block 2", remainingAt2)
+	}
+	if _, ok, err := rawdb.ReadHistoryStagingBlockComplete(bc.db, epoch, 2); err != nil || ok {
+		t.Fatalf("leaked hsc- for unwound block 2: ok=%v err=%v", ok, err)
+	}
+
+	// Sync an alternate block at height 2 that does NOT touch contractAddr, and
+	// verify neither GetBlockByHash nor ReadAccountTraceAtOrBefore leaks orphan state.
+	b2Alt := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         2,
+				Timestamp:      9_000,
+				ParentHash:     b1.Hash().Bytes(),
+				WitnessAddress: witness.Bytes(),
+			},
+		},
+		Transactions: []*corepb.Transaction{makeTransfer(5_000, 9_000).Proto()},
+	})
+	if b2Alt.Hash() == b2Orphan.Hash() {
+		t.Fatal("alt block hash collided with orphan")
+	}
+	if err := bc.InsertBlock(b2Alt); err != nil {
+		t.Fatalf("InsertBlock b2Alt: %v", err)
+	}
+	if atBlock, _, ok, err := rawdb.ReadAccountTraceAtOrBefore(bc.db, contractAddr.Bytes(), 2); err != nil {
+		t.Fatalf("ReadAccountTraceAtOrBefore(contractAddr, 2): %v", err)
+	} else if ok && atBlock == 2 {
+		t.Fatalf("ReadAccountTraceAtOrBefore(contractAddr, 2) leaked unwound orphan trace at block 2")
+	}
+	if got := bc.GetBlockByHash(b2Orphan.Hash()); got != nil {
+		t.Fatalf("GetBlockByHash(oldOrphanHash) returned %x, want nil", got.Hash())
+	}
+	if got := bc.GetBlockByHash(b2Alt.Hash()); got == nil || got.Hash() != b2Alt.Hash() {
+		t.Fatalf("GetBlockByHash(b2Alt) = %v, want b2Alt", got)
+	}
+
+	// Simulate a stale bh- mapping pointing orphanHash -> height 2 (now holding b2Alt):
+	// BlockChain.GetBlockByHash MUST still verify block.Hash() == hash and return nil!
+	rawdb.WriteBlockNumber(bc.db, b2Orphan.Hash(), 2)
+	if got := bc.GetBlockByHash(b2Orphan.Hash()); got != nil {
+		t.Fatalf("GetBlockByHash returned replacement block %x for stale bh- pointing to height 2", got.Hash())
+	}
+}
+
+// TestZeroBalanceSelfDestructAccountTraceCleanupAcrossShutdownAndLiveFork verifies CHAIN-03
+// across the remaining orphan-cleanup paths in core/blockchain.go:
+//  1. Solidified-only shutdown / recovery (cleanupOrphanedMetadataAboveHead)
+//  2. Live fork replacement (deleteOrphanedBlockMetadataWithExcess) with
+//     HistoryEnabled=false and BalanceTraceEnabled=true.
+func TestZeroBalanceSelfDestructAccountTraceCleanupAcrossShutdownAndLiveFork(t *testing.T) {
+	makeZeroBalanceSelfDestructPair := func(t *testing.T, owner tcommon.Address, key *ecdsa.PrivateKey, refCreate, refTrigger *types.Block, createTS, triggerTS int64) (*types.Transaction, *types.Transaction, tcommon.Address) {
+		t.Helper()
+		runtimeCode := make([]byte, 0, 22)
+		runtimeCode = append(runtimeCode, 0x73) // PUSH20
+		runtimeCode = append(runtimeCode, owner[1:]...)
+		runtimeCode = append(runtimeCode, 0xff) // SELFDESTRUCT
+		initCode := append([]byte{0x60, 0x16, 0x80, 0x60, 0x0b, 0x60, 0x00, 0x39, 0x60, 0x00, 0xf3}, runtimeCode...)
+		createParam, err := anypb.New(&contractpb.CreateSmartContract{
+			OwnerAddress: owner.Bytes(),
+			NewContract: &contractpb.SmartContract{
+				OriginAddress:              owner.Bytes(),
+				Bytecode:                   initCode,
+				ConsumeUserResourcePercent: 100,
+				OriginEnergyLimit:          10_000_000,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		createRaw := &corepb.TransactionRaw{
+			Timestamp:  createTS,
+			Expiration: createTS + 60_000,
+			FeeLimit:   100_000_000,
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_CreateSmartContract,
+				Parameter: createParam,
+			}},
+		}
+		if refCreate != nil {
+			n := refCreate.Number()
+			h := refCreate.Hash()
+			createRaw.RefBlockBytes = []byte{byte(n >> 8), byte(n)}
+			createRaw.RefBlockHash = h[8:16]
+		}
+		createTx := types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: createRaw,
+			Ret:     []*corepb.Transaction_Result{{ContractRet: corepb.Transaction_Result_SUCCESS}},
+		})
+		if key != nil {
+			sig, err := crypto.Sign(createTx.Hash().Bytes(), key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			createTx.Proto().Signature = [][]byte{sig}
+		}
+		cHash := createTx.Hash()
+		addrHash := tcommon.Keccak256(append(append([]byte(nil), cHash[:]...), owner[:]...))
+		var contractAddr tcommon.Address
+		contractAddr[0] = owner[0]
+		copy(contractAddr[1:], addrHash[12:])
+
+		triggerParam, err := anypb.New(&contractpb.TriggerSmartContract{
+			OwnerAddress:    owner.Bytes(),
+			ContractAddress: contractAddr.Bytes(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		triggerRaw := &corepb.TransactionRaw{
+			Timestamp:  triggerTS,
+			Expiration: triggerTS + 60_000,
+			FeeLimit:   100_000_000,
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_TriggerSmartContract,
+				Parameter: triggerParam,
+			}},
+		}
+		if refTrigger != nil {
+			n := refTrigger.Number()
+			h := refTrigger.Hash()
+			triggerRaw.RefBlockBytes = []byte{byte(n >> 8), byte(n)}
+			triggerRaw.RefBlockHash = h[8:16]
+		}
+		triggerTx := types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: triggerRaw,
+			Ret:     []*corepb.Transaction_Result{{ContractRet: corepb.Transaction_Result_SUCCESS}},
+		})
+		if key != nil {
+			sig, err := crypto.Sign(triggerTx.Hash().Bytes(), key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			triggerTx.Proto().Signature = [][]byte{sig}
+		}
+		return createTx, triggerTx, contractAddr
+	}
+
+	assertNoOpInBlockBalanceTrace := func(t *testing.T, db ethdb.KeyValueReader, height int64, contractAddr tcommon.Address) {
+		t.Helper()
+		btrace, ok, err := rawdb.ReadBlockBalanceTraceStrict(db, height)
+		if err != nil || !ok {
+			t.Fatalf("precondition: ReadBlockBalanceTraceStrict(%d) ok=%v err=%v", height, ok, err)
+		}
+		for _, txTrace := range btrace.GetTransactionBalanceTrace() {
+			for _, op := range txTrace.GetOperation() {
+				if string(op.GetAddress()) == string(contractAddr.Bytes()) {
+					t.Fatalf("precondition violated: zero-balance contractAddr unexpectedly appeared in BlockBalanceTrace op at block %d", height)
+				}
+			}
+		}
+	}
+
+	t.Run("solidified_only_shutdown_cleans_zero_balance_atrace", func(t *testing.T) {
+		keys := make([]*ecdsa.PrivateKey, 3)
+		addrs := make([]tcommon.Address, 3)
+		witnesses := make([]params.GenesisWitness, 3)
+		accounts := make([]params.GenesisAccount, 3)
+		for i := 0; i < 3; i++ {
+			k, err := crypto.GenerateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys[i] = k
+			addrs[i] = crypto.PubkeyToAddress(&k.PublicKey)
+			witnesses[i] = params.GenesisWitness{Address: addrs[i], VoteCount: int64(100 - i), URL: "http://sr"}
+			accounts[i] = params.GenesisAccount{Address: addrs[i], Balance: 1_000_000_000}
+		}
+		cfg := *params.MainnetChainConfig
+		cfg.HistoryEnabled = false
+		cfg.BalanceTraceEnabled = true
+		genesis := &params.Genesis{
+			Config:    &cfg,
+			Timestamp: 0,
+			Accounts:  accounts,
+			Witnesses: witnesses,
+			DynamicProperties: map[string]int64{
+				"maintenance_time_interval":          21_600_000,
+				"next_maintenance_time":              21_600_000,
+				"allow_creation_of_contracts":        1,
+				"allow_tvm_constantinople":           1,
+				"allow_tvm_solidity059":              1,
+				"allow_tvm_cancun":                   0,
+				"allow_tvm_selfdestruct_restriction": 0,
+				"energy_fee":                         100,
+				"total_energy_current_limit":         90_000_000_000,
+				"total_energy_limit":                 90_000_000_000,
+			},
+		}
+		diskdb := ethrawdb.NewMemoryDatabase()
+		if _, _, err := SetupGenesisBlock(diskdb, genesis); err != nil {
+			t.Fatal(err)
+		}
+		bc, err := NewBlockChain(diskdb, state.NewDatabase(diskdb), &cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine := dpos.New(bc)
+		bc.SetEngine(engine)
+		pool := txpool.New()
+		keyByAddr := map[tcommon.Address]*ecdsa.PrivateKey{
+			addrs[0]: keys[0], addrs[1]: keys[1], addrs[2]: keys[2],
+		}
+
+		var (
+			contractAddr tcommon.Address
+			triggerTx    *types.Transaction
+			block1       *types.Block
+		)
+		// Block 1: deploy zero-balance self-destruct contract (will be solidified before block 6).
+		createTx, _, cAddr := makeZeroBalanceSelfDestructPair(t, addrs[0], keys[0], bc.CurrentBlock(), nil, 3_000, 18_000)
+		contractAddr = cAddr
+		if err := pool.Add(createTx); err != nil {
+			t.Fatal(err)
+		}
+
+		for i := 1; i <= 6; i++ {
+			ts := int64(i) * int64(params.BlockProducedInterval)
+			if i == 6 {
+				// Block 6 (unsolidified above solid cutoff): self-destruct zero-balance contract!
+				_, triggerTx, _ = makeZeroBalanceSelfDestructPair(t, addrs[0], keys[0], block1, bc.CurrentBlock(), 3_000, ts)
+				// Overwrite triggerTx contract address to match the contract deployed in block 1.
+				tParam, _ := anypb.New(&contractpb.TriggerSmartContract{
+					OwnerAddress:    addrs[0].Bytes(),
+					ContractAddress: contractAddr.Bytes(),
+				})
+				head := bc.CurrentBlock()
+				hNum := head.Number()
+				hHash := head.Hash()
+				triggerTx = types.NewTransactionFromPB(&corepb.Transaction{
+					RawData: &corepb.TransactionRaw{
+						RefBlockBytes: []byte{byte(hNum >> 8), byte(hNum)},
+						RefBlockHash:  hHash[8:16],
+						Timestamp:     ts,
+						Expiration:    ts + 60_000,
+						FeeLimit:      100_000_000,
+						Contract: []*corepb.Transaction_Contract{{
+							Type:      corepb.Transaction_Contract_TriggerSmartContract,
+							Parameter: tParam,
+						}},
+					},
+				})
+				sig, err := crypto.Sign(triggerTx.Hash().Bytes(), keys[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				triggerTx.Proto().Signature = [][]byte{sig}
+				if err := pool.Add(triggerTx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			head := bc.CurrentBlock()
+			slot := dpos.SlotForTime(ts, head.Timestamp(), 0, false, 2)
+			w, err := engine.GetScheduledWitness(slot)
+			if err != nil {
+				t.Fatalf("slot %d: %v", i, err)
+			}
+			res, err := BuildBlock(bc, pool, w, ts)
+			if err != nil {
+				t.Fatalf("build %d: %v", i, err)
+			}
+			if i == 1 || i == 6 {
+				if len(res.Block.Transactions()) != 1 {
+					t.Fatalf("block %d tx count = %d, want 1", i, len(res.Block.Transactions()))
+				}
+			}
+			if err := SignBlock(res.Block, keyByAddr[w]); err != nil {
+				t.Fatal(err)
+			}
+			if err := bc.InsertBlock(res.Block); err != nil {
+				t.Fatalf("insert %d: %v", i, err)
+			}
+			pool.OnBlock(res.Block)
+			if i == 1 {
+				block1 = res.Block
+			}
+		}
+		bc.WaitForFlushSettled()
+
+		solid := uint64(bc.cachedDynProps().LatestSolidifiedBlockNum())
+		if solid >= 6 {
+			t.Fatalf("precondition failed: solid=%d must be < 6", solid)
+		}
+		if atBlock, bal, ok, err := rawdb.ReadAccountTraceAtOrBefore(diskdb, contractAddr.Bytes(), 6); err != nil || !ok || atBlock != 6 || bal != 0 {
+			t.Fatalf("precondition: zero-balance atrace- missing at block 6: atBlock=%d bal=%d ok=%v err=%v", atBlock, bal, ok, err)
+		}
+		assertNoOpInBlockBalanceTrace(t, diskdb, 6, contractAddr)
+
+		// Solidified-only graceful close runs cleanupOrphanedMetadataAboveHead(cut).
+		bc.SetFlushSolidifiedOnClose(true)
+		if err := bc.Close(); err != nil {
+			t.Fatalf("solidified-only Close: %v", err)
+		}
+
+		// Verify zero-balance atrace- at unsolidified block 6 was deleted!
+		if atBlock, bal, ok, err := rawdb.ReadAccountTraceAtOrBefore(diskdb, contractAddr.Bytes(), 6); err != nil {
+			t.Fatalf("ReadAccountTraceAtOrBefore after close: %v", err)
+		} else if ok && atBlock > int64(solid) {
+			t.Fatalf("solidified-only Close leaked orphan zero-balance atrace- at block %d (solid=%d, bal=%d)", atBlock, solid, bal)
+		}
+		var leftover int
+		if err := rawdb.IterateAccountTraceRows(diskdb, int64(solid+1), 6, func(_ []byte, _ int64, _ int64) (bool, error) {
+			leftover++
+			return true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if leftover != 0 {
+			t.Fatalf("solidified-only Close left %d orphan atrace- rows above solid %d", leftover, solid)
+		}
+
+		// Reopen and verify startup recovery + empty replacement blocks do not resurrect block 6 trace.
+		bc2, err := NewBlockChain(diskdb, state.NewDatabase(diskdb), &cfg)
+		if err != nil {
+			t.Fatalf("reopen after solidified-only Close: %v", err)
+		}
+		defer bc2.Close()
+		if atBlock, _, ok, err := rawdb.ReadAccountTraceAtOrBefore(diskdb, contractAddr.Bytes(), 6); err != nil {
+			t.Fatal(err)
+		} else if ok && atBlock == 6 {
+			t.Fatal("ReadAccountTraceAtOrBefore resurrected orphan block 6 trace after reopen")
+		}
+	})
+
+	t.Run("live_fork_replacement_without_history_cleans_zero_balance_atrace", func(t *testing.T) {
+		// Use a 3-witness DPoS fixture so block 2 stays unfinalized (durableHead <= 1 == LCA)
+		// and switchFork cleans block 2 strictly via deleteOrphanedBlockMetadataWithExcess
+		// rather than falling back to ResetMutableStateKeepingRestoreMarker.
+		keys := make([]*ecdsa.PrivateKey, 3)
+		addrs := make([]tcommon.Address, 3)
+		witnesses := make([]params.GenesisWitness, 3)
+		accounts := make([]params.GenesisAccount, 3)
+		keyByAddr := make(map[tcommon.Address]*ecdsa.PrivateKey, 3)
+		for i := 0; i < 3; i++ {
+			k, err := crypto.GenerateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys[i] = k
+			addrs[i] = crypto.PubkeyToAddress(&k.PublicKey)
+			keyByAddr[addrs[i]] = k
+			witnesses[i] = params.GenesisWitness{Address: addrs[i], VoteCount: int64(100 - i), URL: "http://w"}
+			accounts[i] = params.GenesisAccount{Address: addrs[i], Balance: 1_000_000_000}
+		}
+
+		cfg := *params.MainnetChainConfig
+		cfg.HistoryEnabled = false
+		cfg.BalanceTraceEnabled = true
+		genesis := &params.Genesis{
+			Config:    &cfg,
+			Timestamp: 0,
+			Accounts:  accounts,
+			Witnesses: witnesses,
+			DynamicProperties: map[string]int64{
+				"maintenance_time_interval":          21_600_000,
+				"next_maintenance_time":              21_600_000,
+				"allow_creation_of_contracts":        1,
+				"allow_tvm_constantinople":           1,
+				"allow_tvm_solidity059":              1,
+				"allow_tvm_cancun":                   0,
+				"allow_tvm_selfdestruct_restriction": 0,
+				"energy_fee":                         100,
+				"total_energy_current_limit":         90_000_000_000,
+				"total_energy_limit":                 90_000_000_000,
+			},
+		}
+		diskdb := ethrawdb.NewMemoryDatabase()
+		if _, _, err := SetupGenesisBlock(diskdb, genesis); err != nil {
+			t.Fatal(err)
+		}
+		bc, err := NewBlockChain(diskdb, state.NewDatabase(diskdb), &cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer bc.Close()
+		engine := dpos.New(bc)
+		bc.SetEngine(engine)
+		pool := txpool.New()
+
+		// Block 1 (ts=3000): deploy zero-balance SELFDESTRUCT contract.
+		createTx, _, contractAddr := makeZeroBalanceSelfDestructPair(t, addrs[0], keys[0], bc.CurrentBlock(), nil, 3_000, 6_000)
+		if err := pool.Add(createTx); err != nil {
+			t.Fatal(err)
+		}
+		slot1 := dpos.SlotForTime(3_000, bc.CurrentBlock().Timestamp(), 0, false, 2)
+		w1, err := engine.GetScheduledWitness(slot1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res1, err := BuildBlock(bc, pool, w1, 3_000)
+		if err != nil {
+			t.Fatalf("build b1: %v", err)
+		}
+		if len(res1.Block.Transactions()) != 1 {
+			t.Fatalf("b1 tx count = %d, want 1", len(res1.Block.Transactions()))
+		}
+		if err := SignBlock(res1.Block, keyByAddr[w1]); err != nil {
+			t.Fatal(err)
+		}
+		if err := bc.InsertBlock(res1.Block); err != nil {
+			t.Fatalf("InsertBlock b1: %v", err)
+		}
+		pool.OnBlock(res1.Block)
+		b1 := res1.Block
+
+		// Persist an unrelated canonical atrace- sentinel at block 1. Block 1's
+		// transactions never write sentinelAddr, so if switchFork fell back to
+		// ResetMutableStateKeepingRestoreMarker + replay it would wipe this row.
+		sentinelAddr := testInsertAddr(99)
+		if err := rawdb.WriteAccountTrace(diskdb, sentinelAddr.Bytes(), 1, 777); err != nil {
+			t.Fatal(err)
+		}
+
+		// Block 2 (old branch, ts=6000): trigger zero-balance SELFDESTRUCT on contractAddr.
+		tParam, err := anypb.New(&contractpb.TriggerSmartContract{
+			OwnerAddress:    addrs[0].Bytes(),
+			ContractAddress: contractAddr.Bytes(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b1Num := b1.Number()
+		b1Hash := b1.Hash()
+		triggerTx := types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				RefBlockBytes: []byte{byte(b1Num >> 8), byte(b1Num)},
+				RefBlockHash:  b1Hash[8:16],
+				Timestamp:     6_000,
+				Expiration:    66_000,
+				FeeLimit:      100_000_000,
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_TriggerSmartContract,
+					Parameter: tParam,
+				}},
+			},
+		})
+		sig, err := crypto.Sign(triggerTx.Hash().Bytes(), keys[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		triggerTx.Proto().Signature = [][]byte{sig}
+		if err := pool.Add(triggerTx); err != nil {
+			t.Fatal(err)
+		}
+		slot2 := dpos.SlotForTime(6_000, b1.Timestamp(), 0, false, 2)
+		w2, err := engine.GetScheduledWitness(slot2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res2, err := BuildBlock(bc, pool, w2, 6_000)
+		if err != nil {
+			t.Fatalf("build b2Old: %v", err)
+		}
+		if len(res2.Block.Transactions()) != 1 {
+			t.Fatalf("b2Old tx count = %d, want 1", len(res2.Block.Transactions()))
+		}
+		if err := SignBlock(res2.Block, keyByAddr[w2]); err != nil {
+			t.Fatal(err)
+		}
+		if err := bc.InsertBlock(res2.Block); err != nil {
+			t.Fatalf("InsertBlock b2Old: %v", err)
+		}
+		pool.OnBlock(res2.Block)
+		bc.WaitForFlushSettled()
+
+		// Precondition: block 2 MUST remain unfinalized (durableHead <= 1 == LCA)
+		// so switchFork cannot wipe atrace- via full mutable-state reset.
+		if solid := uint64(bc.cachedDynProps().LatestSolidifiedBlockNum()); solid > 1 {
+			t.Fatalf("precondition violated: solid=%d > 1 (block 2 solidified prematurely)", solid)
+		}
+		if commitHead, ok, err := rawdb.ReadStateCommitmentHead(diskdb); err != nil {
+			t.Fatalf("ReadStateCommitmentHead: %v", err)
+		} else if ok && commitHead.BlockNum > 1 {
+			t.Fatalf("precondition violated: durableHead=%d > 1 (LCA); switchFork would do full reset", commitHead.BlockNum)
+		}
+		if atBlock, bal, ok, err := rawdb.ReadAccountTraceAtOrBefore(diskdb, contractAddr.Bytes(), 2); err != nil || !ok || atBlock != 2 || bal != 0 {
+			t.Fatalf("precondition: zero-balance atrace- missing at block 2: atBlock=%d bal=%d ok=%v err=%v", atBlock, bal, ok, err)
+		}
+		assertNoOpInBlockBalanceTrace(t, diskdb, 2, contractAddr)
+
+		// Competing signed longer fork (b2Fork -> b3Fork) branching at LCA=b1 triggers live switchFork.
+		buildForkEmptyBlock := func(num int64, parent *types.Block, ts int64) *types.Block {
+			t.Helper()
+			slot := dpos.SlotForTime(ts, parent.Timestamp(), 0, false, 2)
+			w := dpos.GetScheduledWitness(slot, parent.Timestamp(), 0, bc.ActiveWitnesses(), false, 2)
+			blk := types.NewBlockFromPB(&corepb.Block{
+				BlockHeader: &corepb.BlockHeader{
+					RawData: &corepb.BlockHeaderRaw{
+						Number:         num,
+						Timestamp:      ts,
+						ParentHash:     parent.Hash().Bytes(),
+						WitnessAddress: w.Bytes(),
+						TxTrieRoot:     make([]byte, tcommon.HashLength),
+						Version:        params.BlockVersion,
+					},
+				},
+			})
+			if err := SignBlock(blk, keyByAddr[w]); err != nil {
+				t.Fatalf("SignBlock #%d: %v", num, err)
+			}
+			return blk
+		}
+		b2Fork := buildForkEmptyBlock(2, b1, 9_000)
+		b3Fork := buildForkEmptyBlock(3, b2Fork, 12_000)
+		if err := bc.InsertBlock(b2Fork); err != nil {
+			t.Fatalf("InsertBlock b2Fork: %v", err)
+		}
+		if err := bc.InsertBlock(b3Fork); err != nil {
+			t.Fatalf("InsertBlock b3Fork (switchFork): %v", err)
+		}
+		if bc.CurrentBlock().Hash() != b3Fork.Hash() {
+			t.Fatalf("switchFork did not adopt b3Fork: head=%x want=%x", bc.CurrentBlock().Hash(), b3Fork.Hash())
+		}
+
+		// Verify live fork replacement deleted the orphan zero-balance atrace- row at block 2
+		// while preserving the unrelated canonical block-1 atrace- sentinel!
+		if atBlock, bal, ok, err := rawdb.ReadAccountTraceAtOrBefore(diskdb, contractAddr.Bytes(), 3); err != nil {
+			t.Fatalf("ReadAccountTraceAtOrBefore after switchFork: %v", err)
+		} else if ok && atBlock == 2 {
+			t.Fatalf("live switchFork (HistoryEnabled=false) leaked orphan zero-balance atrace- at block 2 (bal=%d)", bal)
+		}
+		var remaining int
+		if err := rawdb.IterateAccountTraceRows(diskdb, 2, 2, func(ownerBytes []byte, _ int64, _ int64) (bool, error) {
+			if string(ownerBytes) == string(contractAddr.Bytes()) {
+				remaining++
+			}
+			return true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if remaining != 0 {
+			t.Fatalf("live switchFork leaked %d orphan atrace- rows for contractAddr at block 2", remaining)
+		}
+		if atBlock, bal, ok, err := rawdb.ReadAccountTraceAtOrBefore(diskdb, sentinelAddr.Bytes(), 1); err != nil || !ok || atBlock != 1 || bal != 777 {
+			t.Fatalf("canonical block-1 atrace- sentinel lost during live switchFork (unexpected full reset): atBlock=%d bal=%d ok=%v err=%v", atBlock, bal, ok, err)
+		}
+	})
+
+	t.Run("startup_recovery_cleans_orphan_atrace_without_tib", func(t *testing.T) {
+		witness := testInsertAddr(10)
+		cfg := *params.MainnetChainConfig
+		cfg.HistoryEnabled = false
+		cfg.BalanceTraceEnabled = true
+		genesis := &params.Genesis{
+			Config:    &cfg,
+			Timestamp: 0,
+			Accounts:  []params.GenesisAccount{{Address: witness, Balance: 10_000_000}},
+			Witnesses: []params.GenesisWitness{{Address: witness, VoteCount: 1000, URL: "http://w"}},
+			DynamicProperties: map[string]int64{
+				"next_maintenance_time": 1<<62 - 1,
+			},
+		}
+		diskdb := ethrawdb.NewMemoryDatabase()
+		if _, _, err := SetupGenesisBlock(diskdb, genesis); err != nil {
+			t.Fatal(err)
+		}
+		bc1, err := NewBlockChain(diskdb, state.NewDatabase(diskdb), &cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b0 := bc1.CurrentBlock()
+		b1 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         1,
+					Timestamp:      3_000,
+					ParentHash:     b0.Hash().Bytes(),
+					WitnessAddress: witness.Bytes(),
+				},
+			},
+		})
+		if err := bc1.InsertBlock(b1); err != nil {
+			t.Fatalf("InsertBlock b1: %v", err)
+		}
+		if err := bc1.Close(); err != nil {
+			t.Fatalf("bc1.Close: %v", err)
+		}
+		commitHead, ok, err := rawdb.ReadStateCommitmentHead(diskdb)
+		if err != nil || !ok || commitHead.BlockNum != 1 {
+			t.Fatalf("precondition durable head: ok=%v head=%+v err=%v", ok, commitHead, err)
+		}
+
+		// Persist a canonical atrace- sentinel at durable head block 1 AND an orphan
+		// zero-balance atrace- row at block 2 with NO tib- row at block 2 (simulating
+		// crash recovery when only atrace- remained above durable head).
+		sentinelAddr := testInsertAddr(80)
+		orphanAddr := testInsertAddr(81)
+		if err := rawdb.WriteAccountTrace(diskdb, sentinelAddr.Bytes(), 1, 555); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteAccountTrace(diskdb, orphanAddr.Bytes(), 2, 0); err != nil {
+			t.Fatal(err)
+		}
+		if tibs, err := rawdb.HotTransactionInfoBlockNumbersAbove(diskdb, 1); err != nil || len(tibs) != 0 {
+			t.Fatalf("precondition: expected no tib- rows above block 1, got %v err=%v", tibs, err)
+		}
+
+		// Opening a fresh BlockChain MUST invoke cleanupOrphanedMetadataAboveHead(1)
+		// and remove the orphan block-2 atrace- row while preserving block 1's sentinel.
+		bc2, err := NewBlockChain(diskdb, state.NewDatabase(diskdb), &cfg)
+		if err != nil {
+			t.Fatalf("NewBlockChain startup recovery: %v", err)
+		}
+		defer bc2.Close()
+
+		if atBlock, bal, ok, err := rawdb.ReadAccountTraceAtOrBefore(diskdb, orphanAddr.Bytes(), 2); err != nil {
+			t.Fatalf("ReadAccountTraceAtOrBefore orphan: %v", err)
+		} else if ok {
+			t.Fatalf("startup recovery leaked orphan zero-balance atrace- without tib- at block %d (bal=%d)", atBlock, bal)
+		}
+		var leftover int
+		if err := rawdb.IterateAccountTraceRows(diskdb, 2, 10, func(_ []byte, _ int64, _ int64) (bool, error) {
+			leftover++
+			return true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if leftover != 0 {
+			t.Fatalf("startup recovery left %d orphan atrace- rows above durable head 1", leftover)
+		}
+		if atBlock, bal, ok, err := rawdb.ReadAccountTraceAtOrBefore(diskdb, sentinelAddr.Bytes(), 1); err != nil || !ok || atBlock != 1 || bal != 555 {
+			t.Fatalf("startup recovery corrupted canonical block-1 atrace- sentinel: atBlock=%d bal=%d ok=%v err=%v", atBlock, bal, ok, err)
+		}
+	})
 }

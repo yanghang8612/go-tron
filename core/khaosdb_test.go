@@ -490,3 +490,152 @@ func TestKhaosDB_GetBlock(t *testing.T) {
 		t.Error("unknown hash should return nil")
 	}
 }
+
+// TestKhaosDB_HeapEvictionEdgeCases verifies CHAIN-26 across steady-state
+// sliding eviction, out-of-order fork insertions, dynamic SetMaxSize shrinks,
+// pinned canonical block retention at num <= threshold, multi-block heights,
+// and remove+reinsert compaction.
+func TestKhaosDB_HeapEvictionEdgeCases(t *testing.T) {
+	// 1. Steady-state window eviction + out-of-order fork + multi-block heights + dynamic shrink.
+	k := NewKhaosDB()
+	k.SetMaxSize(10)
+	stem := chainOfBlocks(15)
+	k.Start(stem[0])
+	for i := 1; i <= 12; i++ {
+		if _, err := k.Push(stem[i]); err != nil {
+			t.Fatalf("push %d: %v", i, err)
+		}
+	}
+	// Head is 12, cap is 10 -> threshold = 2: blocks 0..2 evicted, 3..12 retained.
+	for i := 0; i <= 2; i++ {
+		if k.ContainsBlock(stem[i].Hash()) {
+			t.Fatalf("block %d should have been evicted", i)
+		}
+	}
+	for i := 3; i <= 12; i++ {
+		if !k.ContainsBlock(stem[i].Hash()) {
+			t.Fatalf("block %d should still be retained", i)
+		}
+	}
+
+	// Out-of-order fork insertion at height 5 (multi-block height with stem[5]).
+	fork5 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:     5,
+				ParentHash: stem[4].Hash().Bytes(),
+				Timestamp:  99_999,
+			},
+		},
+	})
+	if _, err := k.Push(fork5); err != nil {
+		t.Fatalf("push fork5: %v", err)
+	}
+	if !k.ContainsBlock(fork5.Hash()) || !k.ContainsBlock(stem[5].Hash()) {
+		t.Fatal("both stem[5] and fork5 should coexist at height 5")
+	}
+
+	// Dynamic shrink SetMaxSize(4) followed by pushing stem[13]: threshold = 13-4 = 9 -> 3..9 (including fork5!) evicted.
+	k.SetMaxSize(4)
+	if _, err := k.Push(stem[13]); err != nil {
+		t.Fatalf("push stem[13]: %v", err)
+	}
+	if k.ContainsBlock(fork5.Hash()) {
+		t.Fatal("fork5 at height 5 was not evicted after dynamic shrink")
+	}
+	for i := 3; i <= 9; i++ {
+		if k.ContainsBlock(stem[i].Hash()) {
+			t.Fatalf("block %d should have been evicted after shrink", i)
+		}
+	}
+	for i := 10; i <= 13; i++ {
+		if !k.ContainsBlock(stem[i].Hash()) {
+			t.Fatalf("block %d should remain after shrink", i)
+		}
+	}
+
+	// 2. Pinned canonical block retention at num <= threshold AND later eviction once unpinned.
+	store := newKhaosStore(5)
+	pinnedBlk := makeKhaosTestBlock(2, tcommon.Hash{1})
+	pinnedKB := &KhaosBlock{block: pinnedBlk, id: pinnedBlk.Hash(), num: 2}
+	siblingBlk := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 2, ParentHash: tcommon.Hash{1}.Bytes(), Timestamp: 777},
+		},
+	})
+	siblingKB := &KhaosBlock{block: siblingBlk, id: siblingBlk.Hash(), num: 2}
+	store.insert(pinnedKB, 2, pinnedKB.id)
+	store.insert(siblingKB, 2, pinnedKB.id)
+
+	// Advance anchor to 10 (threshold = 5 >= 2) while keeping pinnedKB pinned:
+	// siblingKB at height 2 MUST be evicted while pinnedKB MUST survive.
+	blk10 := makeKhaosTestBlock(10, tcommon.Hash{9})
+	store.insert(&KhaosBlock{block: blk10, id: blk10.Hash(), num: 10}, 10, pinnedKB.id)
+	if store.getByHash(siblingKB.id) != nil {
+		t.Fatal("unpinned sibling at height 2 should be evicted")
+	}
+	if store.getByHash(pinnedKB.id) == nil {
+		t.Fatal("pinned block at height 2 should be retained")
+	}
+
+	// Once pin moves to blk10, pinnedKB at height 2 MUST be evicted on next insert!
+	blk11 := makeKhaosTestBlock(11, blk10.Hash())
+	store.insert(&KhaosBlock{block: blk11, id: blk11.Hash(), num: 11}, 11, blk10.Hash())
+	if store.getByHash(pinnedKB.id) != nil {
+		t.Fatal("previously pinned block at height 2 was not evicted after pin moved")
+	}
+
+	// 3. Repeated remove + reinsert triggers heap compaction without losing heights.
+	compactStore := newKhaosStore(100)
+	for i := 0; i < 150; i++ {
+		b := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{Number: 1, Timestamp: int64(i + 1)},
+			},
+		})
+		kb := &KhaosBlock{block: b, id: b.Hash(), num: 1}
+		compactStore.insert(kb, 1, tcommon.Hash{})
+		if i < 149 {
+			compactStore.remove(kb.id)
+		}
+	}
+	if len(compactStore.numHeap) > 2*len(compactStore.byNum)+64 {
+		t.Fatalf("numHeap not compacted: len=%d byNum=%d", len(compactStore.numHeap), len(compactStore.byNum))
+	}
+	// Evict height 1 via anchor 105 (threshold=5 >= 1): the surviving block at height 1 MUST be evicted!
+	b105 := makeKhaosTestBlock(105, tcommon.Hash{1})
+	compactStore.insert(&KhaosBlock{block: b105, id: b105.Hash(), num: 105}, 105, tcommon.Hash{})
+	if len(compactStore.byNum[1]) != 0 {
+		t.Fatalf("compacted height 1 was lost from numHeap and not evicted: %d left", len(compactStore.byNum[1]))
+	}
+}
+
+func BenchmarkKhaosDB_InsertWindow1000(b *testing.B) {
+	k := NewKhaosDB()
+	k.SetMaxSize(1000)
+	prev := makeKhaosTestBlock(0, tcommon.Hash{})
+	k.Start(prev)
+	// Warm up window to full capacity (1000 blocks).
+	for i := uint64(1); i <= 1000; i++ {
+		next := makeKhaosTestBlock(i, prev.Hash())
+		if _, err := k.Push(next); err != nil {
+			b.Fatal(err)
+		}
+		prev = next
+	}
+	// Pre-build blocks so the benchmark measures KhaosDB.Push (not block hashing).
+	prebuilt := make([]*types.Block, b.N)
+	cur := prev
+	for i := 0; i < b.N; i++ {
+		next := makeKhaosTestBlock(1001+uint64(i), cur.Hash())
+		prebuilt[i] = next
+		cur = next
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := k.Push(prebuilt[i]); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

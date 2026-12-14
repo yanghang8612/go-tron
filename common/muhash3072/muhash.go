@@ -13,6 +13,8 @@ import (
 const fieldBytes = 384
 const fieldBits = fieldBytes * 8
 const fieldWords = fieldBytes / (bits.UintSize / 8)
+const fieldCorrectionWord uint64 = 1103717
+const modulusWord0 uint64 = ^uint64(0) - fieldCorrectionWord + 1 // 2^64 - 1103717
 
 // State is the complete canonical group element, fixed-width little endian.
 // Restoring State resumes an accumulator with denominator one.
@@ -39,12 +41,112 @@ type Accumulator struct {
 // above are read-only; high/low never borrow the product receiver's storage.
 type reductionScratch struct{ high, low big.Int }
 
+// wordsGEModulus64 reports whether a 48-limb (64-bit) little-endian value
+// equals or exceeds modulus = 2^3072 - 1103717. Caller guarantees len(w) == 48.
+func wordsGEModulus64(w []big.Word) bool {
+	for i := fieldWords - 1; i >= 1; i-- {
+		if uint64(w[i]) != ^uint64(0) {
+			return false
+		}
+	}
+	return uint64(w[0]) >= modulusWord0
+}
+
+func isCanonicalFieldElement(n *big.Int) bool {
+	if n.Sign() <= 0 {
+		return false
+	}
+	words := n.Bits()
+	if len(words) < fieldWords {
+		return true
+	}
+	if len(words) > fieldWords {
+		return false
+	}
+	if bits.UintSize == 64 {
+		return !wordsGEModulus64(words)
+	}
+	return n.Cmp(modulus) < 0
+}
+
 // reduceProduct replaces x by x mod p for 0 <= x < 2^(2*fieldBits).
 // Callers only pass products of two canonical field elements. For B=2^3072,
 // c=1103717 and p=B-c, fold1=low+c*high < (c+1)*B; fold2 < B+c^2 < 2*p.
 // Thus two folds followed by at most one subtraction yield a canonical value.
 // This is not a reduction API for unbounded or negative big.Int inputs.
 func (s *reductionScratch) reduceProduct(x *big.Int) {
+	if bits.UintSize == 64 && x.Sign() >= 0 {
+		w := x.Bits()
+		n := len(w)
+		if n <= 2*fieldWords {
+			if n > fieldWords {
+				// Fold high[0..hiLen) * c into low[0..fieldWords) in place.
+				// high and low are disjoint sub-slices of w.
+				hiLen := n - fieldWords
+				var carry uint64
+				for i := 0; i < hiLen; i++ {
+					hi, lo := bits.Mul64(uint64(w[fieldWords+i]), fieldCorrectionWord)
+					sum, c1 := bits.Add64(uint64(w[i]), lo, 0)
+					sum, c2 := bits.Add64(sum, carry, 0)
+					w[i] = big.Word(sum)
+					carry = hi + c1 + c2
+				}
+				for i := hiLen; i < fieldWords && carry != 0; i++ {
+					sum, c1 := bits.Add64(uint64(w[i]), carry, 0)
+					w[i] = big.Word(sum)
+					carry = c1
+				}
+				// Fold remaining carry <= c into w[0..fieldWords).
+				// Since carry <= 1103717, carry * c <= c^2 < 2^41 fits in uint64.
+				if carry != 0 {
+					sum, c2 := bits.Add64(uint64(w[0]), carry*fieldCorrectionWord, 0)
+					w[0] = big.Word(sum)
+					for i := 1; i < fieldWords && c2 != 0; i++ {
+						sum, c2 = bits.Add64(uint64(w[i]), c2, 0)
+						w[i] = big.Word(sum)
+					}
+					// If low_1 + carry*c wrapped past 2^3072, value is 2^3072 + rem
+					// with rem < c^2 < 2^41. Subtracting p = 2^3072 - c adds c.
+					if c2 != 0 {
+						sum, c3 := bits.Add64(uint64(w[0]), fieldCorrectionWord, 0)
+						w[0] = big.Word(sum)
+						for i := 1; i < fieldWords && c3 != 0; i++ {
+							sum, c3 = bits.Add64(uint64(w[i]), c3, 0)
+							w[i] = big.Word(sum)
+						}
+					}
+				}
+				w = w[:fieldWords]
+				if wordsGEModulus64(w) {
+					// Since modulus <= w < 2^3072, w - (2^3072 - c) = (w[0] + c) mod 2^64.
+					rem := uint64(w[0]) + fieldCorrectionWord
+					if rem == 0 {
+						x.SetBits(nil)
+						return
+					}
+					w[0] = big.Word(rem)
+					x.SetBits(w[:1])
+					return
+				}
+				trimmed := fieldWords
+				for trimmed > 0 && w[trimmed-1] == 0 {
+					trimmed--
+				}
+				x.SetBits(w[:trimmed])
+				return
+			}
+			if n == fieldWords && wordsGEModulus64(w) {
+				rem := uint64(w[0]) + fieldCorrectionWord
+				if rem == 0 {
+					x.SetBits(nil)
+					return
+				}
+				w[0] = big.Word(rem)
+				x.SetBits(w[:1])
+			}
+			return
+		}
+	}
 	if x.BitLen() > fieldBits {
 		for range 2 {
 			// Capture both halves before changing x. The distinct receivers
@@ -72,7 +174,7 @@ func NewAccumulator() *Accumulator {
 	return a
 }
 func (a *Accumulator) valid() error {
-	if a == nil || a.num.Sign() <= 0 || a.den.Sign() <= 0 || a.num.Cmp(modulus) >= 0 || a.den.Cmp(modulus) >= 0 {
+	if a == nil || !isCanonicalFieldElement(&a.num) || !isCanonicalFieldElement(&a.den) {
 		return errState
 	}
 	return nil
@@ -87,6 +189,16 @@ func (a *Accumulator) Clone() (*Accumulator, error) {
 	return c, nil
 }
 func toLE(n *big.Int) (out [fieldBytes]byte) {
+	if bits.UintSize == 64 {
+		words := n.Bits()
+		for i, w := range words {
+			if i >= fieldWords {
+				break
+			}
+			binary.LittleEndian.PutUint64(out[i*8:], uint64(w))
+		}
+		return out
+	}
 	var be [fieldBytes]byte
 	n.FillBytes(be[:])
 	for i := range be {
@@ -277,7 +389,16 @@ func (a *Accumulator) mapElement(raw []byte) (*big.Int, error) {
 	n := a.mapping.SetBits(words[:trimmed])
 	// The 384-byte mapping is already below 2^3072, so at most one
 	// subtraction is needed. Do not normalize values read by FromState.
-	if n.Cmp(modulus) >= 0 {
+	if bits.UintSize == 64 {
+		if trimmed == fieldWords && wordsGEModulus64(words) {
+			rem := uint64(words[0]) + fieldCorrectionWord
+			if rem == 0 {
+				return nil, errZeroElement
+			}
+			words[0] = big.Word(rem)
+			n = a.mapping.SetBits(words[:1])
+		}
+	} else if n.Cmp(modulus) >= 0 {
 		n.Sub(n, modulus)
 	}
 	if n.Sign() == 0 {
@@ -293,6 +414,10 @@ func (a *Accumulator) Insert(raw []byte) error {
 	if e != nil {
 		return e
 	}
+	if isBigOne(&a.num) {
+		a.num.Set(n)
+		return nil
+	}
 	a.product.Mul(&a.num, n)
 	a.reduction.reduceProduct(&a.product)
 	// Move the two exclusively owned limb buffers; no reference to either
@@ -307,6 +432,10 @@ func (a *Accumulator) Remove(raw []byte) error {
 	n, e := a.mapElement(raw)
 	if e != nil {
 		return e
+	}
+	if isBigOne(&a.den) {
+		a.den.Set(n)
+		return nil
 	}
 	a.product.Mul(&a.den, n)
 	a.reduction.reduceProduct(&a.product)
@@ -325,14 +454,22 @@ func (a *Accumulator) Combine(other *Accumulator) error {
 		return e
 	}
 	if !isBigOne(&other.num) {
-		a.product.Mul(&a.num, &other.num)
-		a.reduction.reduceProduct(&a.product)
-		a.num, a.product = a.product, a.num
+		if isBigOne(&a.num) {
+			a.num.Set(&other.num)
+		} else {
+			a.product.Mul(&a.num, &other.num)
+			a.reduction.reduceProduct(&a.product)
+			a.num, a.product = a.product, a.num
+		}
 	}
 	if !isBigOne(&other.den) {
-		a.product.Mul(&a.den, &other.den)
-		a.reduction.reduceProduct(&a.product)
-		a.den, a.product = a.product, a.den
+		if isBigOne(&a.den) {
+			a.den.Set(&other.den)
+		} else {
+			a.product.Mul(&a.den, &other.den)
+			a.reduction.reduceProduct(&a.product)
+			a.den, a.product = a.product, a.den
+		}
 	}
 	return nil
 }

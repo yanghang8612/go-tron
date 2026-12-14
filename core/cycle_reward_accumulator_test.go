@@ -6,6 +6,8 @@ import (
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/params"
 )
 
 func TestCycleRewardAccumulatorRollbackRestoresChangedEntries(t *testing.T) {
@@ -120,5 +122,152 @@ func TestCycleRewardAccumulatorRollbackScopeReusesJournal(t *testing.T) {
 	}
 	if acc.rewards[addr] != 10 {
 		t.Fatalf("reward after repeated rollback = %d, want 10", acc.rewards[addr])
+	}
+}
+
+// TestCycleRewardAccumulator_SliceUniqueAndRollbackParity verifies CHAIN-24:
+//  1. AddCycleRewardSliceUnique matches AddCycleRewards bit-for-bit, including
+//     when the block producer already appeared in payBlockReward before the
+//     127-witness standby batch.
+//  2. Rollback restores exact pre-block balances with zero duplicate journal entries.
+//  3. payStandbyWitnessWithSetAndSink performs 0 heap map allocations per block.
+func TestCycleRewardAccumulator_SliceUniqueAndRollbackParity(t *testing.T) {
+	const standbyN = params.WitnessStandbyLength
+	addrs := make([]tcommon.Address, standbyN)
+	for i := range standbyN {
+		var a tcommon.Address
+		a[0] = 0x41
+		a[19] = byte(i >> 8)
+		a[20] = byte(i + 1)
+		addrs[i] = a
+	}
+
+	accMap := &cycleRewardAccumulator{cycle: 42, rewards: make(map[tcommon.Address]int64, standbyN)}
+	accSlice := &cycleRewardAccumulator{cycle: 42, rewards: make(map[tcommon.Address]int64, standbyN)}
+	for i := range 20 {
+		accMap.rewards[addrs[i]] = int64(i+1) * 100
+		accSlice.rewards[addrs[i]] = int64(i+1) * 100
+	}
+
+	snapMap := accMap.BeginRollback()
+	snapSlice := accSlice.BeginRollback()
+
+	// Producer (addrs[0]) gets payBlockReward first, then appears again inside the 127-witness batch.
+	_, _ = accMap.AddCycleReward(42, addrs[0], 25_600_000)
+	_, _ = accSlice.AddCycleReward(42, addrs[0], 25_600_000)
+
+	deltaMap := make(map[tcommon.Address]int64, standbyN)
+	deltaSlice := make([]cycleRewardDelta, standbyN)
+	for i := range standbyN {
+		amt := int64(100_000 + i*10)
+		deltaMap[addrs[i]] = amt
+		deltaSlice[i] = cycleRewardDelta{addr: addrs[i], amount: amt}
+	}
+
+	if handled, err := accMap.AddCycleRewards(42, deltaMap); err != nil || !handled {
+		t.Fatalf("AddCycleRewards: handled=%v err=%v", handled, err)
+	}
+	if handled, err := accSlice.AddCycleRewardSliceUnique(42, deltaSlice); err != nil || !handled {
+		t.Fatalf("AddCycleRewardSliceUnique: handled=%v err=%v", handled, err)
+	}
+
+	// Verify exact parity of rewards AND journal deduplication (127 unique journal entries, not 128!).
+	if len(accMap.rewards) != standbyN || len(accSlice.rewards) != standbyN {
+		t.Fatalf("reward len mismatch: map=%d slice=%d", len(accMap.rewards), len(accSlice.rewards))
+	}
+	for _, a := range addrs {
+		if accMap.rewards[a] != accSlice.rewards[a] {
+			t.Fatalf("addr %x mismatch: map=%d slice=%d", a, accMap.rewards[a], accSlice.rewards[a])
+		}
+	}
+	if len(accSlice.rollbackJournal) != standbyN {
+		t.Fatalf("rollbackJournal len = %d, want %d (producer must not be double-journaled)", len(accSlice.rollbackJournal), standbyN)
+	}
+
+	// Rollback must restore exact initial state on both accumulators.
+	accMap.Restore(snapMap)
+	accSlice.Restore(snapSlice)
+	if len(accSlice.rewards) != 20 || len(accMap.rewards) != 20 {
+		t.Fatalf("restored len: map=%d slice=%d, want 20", len(accMap.rewards), len(accSlice.rewards))
+	}
+	for i := range 20 {
+		want := int64(i+1) * 100
+		if accSlice.rewards[addrs[i]] != want || accMap.rewards[addrs[i]] != want {
+			t.Fatalf("restored[%d]: map=%d slice=%d want=%d", i, accMap.rewards[addrs[i]], accSlice.rewards[addrs[i]], want)
+		}
+	}
+
+	// Verify payStandbyWitnessWithSetAndSink allocates 0 maps on warmed 127-witness set.
+	db := ethrawdb.NewMemoryDatabase()
+	sdb, err := state.New(tcommon.Hash{}, state.NewDatabase(db))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dp := state.NewDynamicProperties()
+	dp.Set("change_delegation", 1)
+	dp.Set("witness_127_pay_per_block", 160_000_000)
+	dp.Set("current_cycle_number", 42)
+	set := &standbyWitnessPaySet{
+		cycle:        42,
+		stateVersion: sdb.StandbyWitnessVersion(),
+		witnesses:    make([]standbyWitnessVote, standbyN),
+	}
+	for i := range standbyN {
+		votes := int64(1000 + i)
+		set.witnesses[i] = standbyWitnessVote{addr: addrs[i], votes: votes, brokerage: 0}
+		set.voteSum += votes
+	}
+	// Pre-warm accumulator map & rollback journal.
+	warmSnap := accSlice.BeginRollback()
+	payStandbyWitnessWithSetAndSink(db, sdb, dp, set, accSlice, nil)
+	accSlice.Restore(warmSnap)
+
+	if allocs := testing.AllocsPerRun(50, func() {
+		s := accSlice.BeginRollback()
+		payStandbyWitnessWithSetAndSink(db, sdb, dp, set, accSlice, nil)
+		accSlice.Restore(s)
+	}); allocs != 0 {
+		t.Fatalf("payStandbyWitnessWithSetAndSink allocated %v allocs/op, want 0", allocs)
+	}
+}
+
+func BenchmarkPayStandbyWitness127(b *testing.B) {
+	const standbyN = params.WitnessStandbyLength
+	db := ethrawdb.NewMemoryDatabase()
+	sdb, err := state.New(tcommon.Hash{}, state.NewDatabase(db))
+	if err != nil {
+		b.Fatal(err)
+	}
+	dp := state.NewDynamicProperties()
+	dp.Set("change_delegation", 1)
+	dp.Set("witness_127_pay_per_block", 160_000_000)
+	dp.Set("current_cycle_number", 42)
+	set := &standbyWitnessPaySet{
+		cycle:        42,
+		stateVersion: sdb.StandbyWitnessVersion(),
+		witnesses:    make([]standbyWitnessVote, standbyN),
+	}
+	acc := &cycleRewardAccumulator{cycle: 42, rewards: make(map[tcommon.Address]int64, standbyN)}
+	for i := range standbyN {
+		var a tcommon.Address
+		a[0] = 0x41
+		a[20] = byte(i + 1)
+		votes := int64(1000 + i)
+		set.witnesses[i] = standbyWitnessVote{addr: a, votes: votes, brokerage: 0}
+		set.voteSum += votes
+		acc.rewards[a] = 1
+	}
+	// Warm journal backing.
+	s := acc.BeginRollback()
+	payStandbyWitnessWithSetAndSink(db, sdb, dp, set, acc, nil)
+	acc.Restore(s)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		snap := acc.BeginRollback()
+		_, _ = acc.AddCycleReward(42, set.witnesses[0].addr, 25_600_000)
+		payStandbyWitnessWithSetAndSink(db, sdb, dp, set, acc, nil)
+		acc.Restore(snap)
 	}
 }

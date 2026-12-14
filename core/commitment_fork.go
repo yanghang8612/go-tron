@@ -121,10 +121,9 @@ func (bc *BlockChain) replayForkLCALocked(target *types.Block, expectedRoot [32]
 	if err = syncKeyValueStore(bc.db); err != nil {
 		return err
 	}
-	oldAsync, oldSuppress := bc.asyncCommit, bc.suppressReplayHooks
-	bc.asyncCommit = false
+	oldSuppress := bc.suppressReplayHooks
 	bc.suppressReplayHooks = true
-	defer func() { bc.asyncCommit = oldAsync; bc.suppressReplayHooks = oldSuppress }()
+	defer func() { bc.suppressReplayHooks = oldSuppress }()
 	bc.buffer.Discard()
 	if err = rawdb.ResetMutableStateKeepingRestoreMarker(bc.db); err != nil {
 		return err
@@ -165,7 +164,7 @@ func (bc *BlockChain) replayForkLCALocked(target *types.Block, expectedRoot [32]
 			}
 			blocks = append(blocks, b)
 		}
-		if err = bc.insertBlocksLockedMode(blocks, true); err != nil {
+		if err = bc.insertBlocksLockedSyncMode(blocks, true); err != nil {
 			return err
 		}
 		start = end + 1

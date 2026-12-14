@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"google.golang.org/protobuf/proto"
@@ -40,7 +42,7 @@ func DigestB(sdb *state.StateDB, _ ethdb.KeyValueStore, addrs []tcommon.Address,
 		// missing accounts; write a length-0 marker in that case.
 		var accBytes []byte
 		if acc := sdb.GetAccount(a); acc != nil {
-			b, err := proto.Marshal(acc.Proto())
+			b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(acc.Proto())
 			if err == nil {
 				accBytes = b
 			}
@@ -157,23 +159,37 @@ func DigestC(sdb *state.StateDB, _ ethdb.KeyValueStore, addrs []tcommon.Address,
 	dpStrings := map[string]string{}
 	for _, k := range dp.StringKeys() {
 		v, _ := dp.GetString(k)
-		// block_filled_slots is 128 raw bytes; hex-encode for readable JSON diff.
-		if k == "block_filled_slots" {
-			dpStrings[k] = hex.EncodeToString([]byte(v))
-		} else {
-			dpStrings[k] = v
-		}
+		dpStrings[k] = encodeDiagnosticDPString(k, v)
 	}
 
 	out, err := json.Marshal(map[string]any{
-		"accounts":  accounts,
-		"dp":        dpMap,
-		"dpStrings": dpStrings,
+		"accounts":          accounts,
+		"dp":                dpMap,
+		"dpStrings":         dpStrings,
+		"dpStringsEncoding": dpStringsEncodingVersion,
 	})
 	if err != nil {
 		return json.RawMessage(fmt.Sprintf(`{"error":%q}`, err.Error()))
 	}
 	return out
+}
+
+const dpStringsEncodingVersion = "reversible-hex-v1"
+
+func encodeDiagnosticDPString(k, v string) string {
+	// block_filled_slots is 128 raw bytes; keep unprefixed hex encoding for
+	// readable JSON diffs and backwards compatibility with existing fixtures.
+	if k == "block_filled_slots" {
+		return hex.EncodeToString([]byte(v))
+	}
+	// Encode any non-UTF-8 bytes (or strings sharing the "hex:" escape prefix)
+	// reversibly as "hex:<hex>" so json.Marshal never collapses distinct binary
+	// bytes (e.g. 0xff vs 0xfe) to U+FFFD while remaining injective across all
+	// byte sequences.
+	if !utf8.ValidString(v) || strings.HasPrefix(v, "hex:") {
+		return "hex:" + hex.EncodeToString([]byte(v))
+	}
+	return v
 }
 
 func writeLenPrefixed(h interface{ Write([]byte) (int, error) }, b []byte) {

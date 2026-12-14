@@ -218,11 +218,11 @@ func (bc *BlockChain) insertStoredBlocks(blocks []*types.Block) error {
 // (domains.UnwindCommitment) rather than reset+genesis+replay.
 // The gate is canIncrementalUnwind; false forces the conservative path.
 //
-// Known limitation (incremental path only): TAPOS ring slots in
-// (height, height+65536] survive, whereas the reset+replay path removes them
-// via ResetMutableState. They are self-healing: the ring is a 65536-slot
-// overwrite ring, so within ~65536 blocks all stale slots are replaced.
-// This matches the acceptable behaviour documented in the gap-6 slice-2 spec.
+// TAPOS ring restoration (incremental path): before publishing the rewound cut,
+// each orphan-overwritten TAPOS slot in (height, currentHead] is restored to
+// its last canonical predecessor at or below height (handling 65,536-slot
+// wrap-around) or deleted when height < slot. Missing canonical predecessor
+// blocks fail the unwind explicitly rather than leaving stale TAPOS entries.
 func (bc *BlockChain) RestartSyncFromHeight(height uint64, genesis *params.Genesis, ancient rawdb.AncientWriter, progressFn func(RestartSyncProgress)) error {
 	return bc.RestartSyncFromHeightWithOptions(height, genesis, ancient, progressFn, RestartSyncOptions{})
 }
@@ -848,8 +848,9 @@ func subtractPendingCycleReward(acc *cycleRewardAccumulator, addr tcommon.Addres
 // incrementalUnwindTo rewinds the chain to target.Number() from currentHead via
 // inverse-delta commitment unwind. It is called only when canIncrementalUnwind
 // returned true and leaves the chain in byte-equivalent end state to the
-// reset+replay path for all namespaces EXCEPT the TAPOS ring (see function
-// comment on RestartSyncFromHeight).
+// reset+replay path, including restoring orphan-overwritten TAPOS ring slots to
+// their canonical predecessors (with 65,536-slot wrap-around handling and
+// explicit error propagation if a predecessor block hash is missing).
 func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint64, ancient rawdb.AncientWriter, emit func(string, uint64)) (retErr error) {
 	published := false
 	defer func() {
@@ -1040,11 +1041,57 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 		}
 	}
 
-	// 5. Delete flat block-keyed data + changesets for orphan blocks, and
-	//    accumulate the tx count that will be subtracted from the global counter.
+	// 5. Delete flat block-keyed data + changesets for orphan blocks, matching
+	//    cleanupOrphanedMetadataAboveHead so no stale bh-/bnh-/atrace-/hsc-
+	//    rows survive after tib- is removed.
+	var (
+		stagingEpoch    uint64
+		hasStagingEpoch bool
+	)
+	if manager := bc.historyStaging.Load(); manager != nil {
+		epoch := bc.historyStagingReplayEpoch.Load()
+		if epoch == 0 {
+			epoch, err = manager.CurrentEpoch()
+			if err != nil {
+				return fmt.Errorf("history staging: read canonical epoch: %w", err)
+			}
+		}
+		if epoch != 0 {
+			stagingEpoch = epoch
+			hasStagingEpoch = true
+		}
+	}
 	batch := bc.db.NewBatch()
+	defer batch.Close()
+	// Delete ALL persisted hot per-account balance-trace rows (atrace-) in the
+	// unwound height range BEFORE deleting btrace-. Walking atrace- directly
+	// (rather than harvesting owners only from BlockBalanceTrace operations)
+	// also removes accounts touched without a non-zero balance operation (e.g.,
+	// zero-balance contract self-destruction via DeleteAccount).
+	if currentHead > height {
+		if err := rawdb.IterateAccountTraceRows(bc.db, int64(height+1), int64(currentHead), func(owner []byte, blockNum int64, _ int64) (bool, error) {
+			if err := rawdb.DeleteAccountTrace(batch, owner, blockNum); err != nil {
+				return false, fmt.Errorf("delete account trace %d owner %x: %w", blockNum, owner, err)
+			}
+			return true, nil
+		}); err != nil {
+			return fmt.Errorf("iterate orphan account traces [%d,%d]: %w", height+1, currentHead, err)
+		}
+	}
 	for _, b := range orphans {
-
+		// Hash -> number index (bh-) and number -> hash index (bnh-)
+		if err := rawdb.DeleteBlockNumber(batch, b.Hash()); err != nil {
+			return fmt.Errorf("delete block number %d (%x): %w", b.Number(), b.Hash(), err)
+		}
+		if err := rawdb.DeleteBlockNumberHash(batch, b.Number()); err != nil {
+			return fmt.Errorf("delete block number hash %d: %w", b.Number(), err)
+		}
+		// History staging completion marker (hsc-)
+		if hasStagingEpoch {
+			if err := rawdb.DeleteHistoryStagingBlockComplete(batch, stagingEpoch, b.Number()); err != nil {
+				return fmt.Errorf("delete history staging block complete %d: %w", b.Number(), err)
+			}
+		}
 		// Out-of-band state root (bsr-)
 		rawdb.DeleteBlockStateRoot(batch, b.Hash())
 		// PBFT sign data (psd-)
@@ -1231,6 +1278,12 @@ func (bc *BlockChain) resetRuntimeStateLocked(head *types.Block, root tcommon.Ha
 	bc.clearRewardAccountCache()
 	bc.clearWitnessBlockCache()
 	bc.clearForkStatsCache()
+	if bc.proposalCache != nil {
+		bc.proposalCache.reset()
+	}
+	if bc.versionPassCache != nil {
+		bc.versionPassCache.Reset()
+	}
 	if bc.oldRewardVICache != nil {
 		bc.oldRewardVICache.Reset()
 	}

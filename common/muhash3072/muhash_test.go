@@ -175,3 +175,73 @@ func TestStateStrictAndParentOwnership(t *testing.T) {
 		t.Fatal("accepted wrong magic")
 	}
 }
+
+func TestMuHash3072CombineIdentityAndBoundaryElements(t *testing.T) {
+	// Verify Combine identity short-circuits (1/1 combined with non-identity and
+	// vice versa) match sequential Insert/Remove bit-for-bit.
+	seq := NewAccumulator()
+	c1 := NewAccumulator()
+	c2 := NewAccumulator()
+	for i := range 32 {
+		ins := []byte{0x10, byte(i)}
+		rem := []byte{0x20, byte(i)}
+		if err := seq.Insert(ins); err != nil {
+			t.Fatal(err)
+		}
+		if err := seq.Remove(rem); err != nil {
+			t.Fatal(err)
+		}
+		if i%2 == 0 {
+			if err := c1.Insert(ins); err != nil {
+				t.Fatal(err)
+			}
+			if err := c1.Remove(rem); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := c2.Insert(ins); err != nil {
+				t.Fatal(err)
+			}
+			if err := c2.Remove(rem); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	merged := NewAccumulator()
+	if err := merged.Combine(c1); err != nil {
+		t.Fatal(err)
+	}
+	if err := merged.Combine(c2); err != nil {
+		t.Fatal(err)
+	}
+	want, err := seq.Finalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := merged.Finalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("Combine mismatch: got digest %x, want %x", got.Digest, want.Digest)
+	}
+
+	// Verify boundary elements near modulus - 1, modulus, 1, and (modulus - 1)^2.
+	pm1 := new(big.Int).Sub(new(big.Int).Set(modulus), big.NewInt(1))
+	stPM1 := State(toLE(pm1))
+	aPM1, err := FromState(stPM1)
+	if err != nil {
+		t.Fatalf("FromState(modulus-1) failed: %v", err)
+	}
+	if err := aPM1.Combine(aPM1); err != nil {
+		t.Fatalf("Combine((modulus-1)^2) failed: %v", err)
+	}
+	fin, err := aPM1.Finalize()
+	if err != nil {
+		t.Fatalf("Finalize((modulus-1)^2) failed: %v", err)
+	}
+	// (-1)^2 == 1 (mod p), so state must be EmptyState.
+	if fin.State != EmptyState() || fin.Digest != EmptyDigest() {
+		t.Fatalf("(modulus-1)^2 mod p != 1: got digest %x, want %x", fin.Digest, EmptyDigest())
+	}
+}

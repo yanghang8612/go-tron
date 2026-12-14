@@ -1,12 +1,14 @@
 package core
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/txpool"
@@ -15,6 +17,7 @@ import (
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -667,4 +670,278 @@ func TestSignBlock(t *testing.T) {
 	if len(sig) != 65 {
 		t.Fatalf("signature length: want 65, got %d", len(sig))
 	}
+}
+
+// TestBuildBlock_MaintenanceBoundaryParity verifies CHAIN-14:
+// omitting throwaway rewards/maintenance/FlushRooted/Commit inside buildBlockLocked
+// produces byte-identical serialized block headers (Number, ParentHash,
+// Timestamp, WitnessAddress, Version, TxTrieRoot, AccountStateRoot) and
+// canonical post-InsertBlock state + MuHash3072 commitment at a maintenance
+// boundary compared against an independent reference chain with DPoS enabled.
+func TestBuildBlock_MaintenanceBoundaryParity(t *testing.T) {
+	witnessKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	witnessAddr := crypto.PubkeyToAddress(&witnessKey.PublicKey)
+	senderKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := crypto.PubkeyToAddress(&senderKey.PublicKey)
+	receiver := testProcessorAddr(3)
+	const maintInterval = int64(6_000)
+
+	makeGenesis := func() *params.Genesis {
+		return &params.Genesis{
+			Config:    params.MainnetChainConfig,
+			Timestamp: 0,
+			Accounts: []params.GenesisAccount{
+				{Address: witnessAddr, Balance: 100_000_000},
+				{Address: sender, Balance: 100_000_000},
+			},
+			Witnesses: []params.GenesisWitness{
+				{Address: witnessAddr, VoteCount: 1000, URL: "http://w"},
+			},
+			DynamicProperties: map[string]int64{
+				"maintenance_time_interval": maintInterval,
+				"next_maintenance_time":     maintInterval,
+				"change_delegation":         1,
+				"allow_account_state_root":  1,
+			},
+		}
+	}
+
+	// Primary chain using BuildBlock + real DPoS consensus engine (enforces TxTrieRoot & signatures).
+	diskdb := ethrawdb.NewMemoryDatabase()
+	genesis := makeGenesis()
+	if _, _, err := SetupGenesisBlock(diskdb, genesis); err != nil {
+		t.Fatal(err)
+	}
+	bc, err := NewBlockChain(diskdb, state.NewDatabase(diskdb), genesis.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Close()
+	bc.SetEngine(dpos.New(bc))
+
+	pool := txpool.New()
+	res1, err := BuildBlock(bc, pool, witnessAddr, 3_000)
+	if err != nil {
+		t.Fatalf("BuildBlock 1: %v", err)
+	}
+	if err := SignBlock(res1.Block, witnessKey); err != nil {
+		t.Fatalf("SignBlock 1: %v", err)
+	}
+	if err := bc.InsertBlock(res1.Block); err != nil {
+		t.Fatalf("InsertBlock 1: %v", err)
+	}
+
+	tc := &contractpb.TransferContract{
+		OwnerAddress: sender.Bytes(),
+		ToAddress:    receiver.Bytes(),
+		Amount:       10_000,
+	}
+	param, _ := anypb.New(tc)
+	ref1Num := res1.Block.Number()
+	ref1Hash := res1.Block.Hash()
+	tx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			RefBlockBytes: []byte{byte(ref1Num >> 8), byte(ref1Num)},
+			RefBlockHash:  ref1Hash[8:16],
+			Timestamp:     6_000,
+			Expiration:    66_000,
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_TransferContract,
+				Parameter: param,
+			}},
+		},
+	})
+	txSig, err := crypto.Sign(tx.Hash().Bytes(), senderKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.Proto().Signature = [][]byte{txSig}
+	if err := pool.Add(tx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Independent reference chain built without BuildBlock for block 2:
+	// insert identical block 1, then construct block 2 header fields independently
+	// (TransactionMerkleRoot + ProcessBlockWithJavaAccountStateRoot) and insert.
+	refDB := ethrawdb.NewMemoryDatabase()
+	refGenesis := makeGenesis()
+	if _, _, err := SetupGenesisBlock(refDB, refGenesis); err != nil {
+		t.Fatal(err)
+	}
+	refBC, err := NewBlockChain(refDB, state.NewDatabase(refDB), refGenesis.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer refBC.Close()
+	refBC.SetEngine(dpos.New(refBC))
+	if err := refBC.InsertBlock(res1.Block); err != nil {
+		t.Fatalf("ref InsertBlock 1: %v", err)
+	}
+
+	// Build block 2 on primary chain at maintenance boundary (ts == 6000).
+	rootBefore := bc.HeadStateRoot()
+	res2, err := BuildBlock(bc, pool, witnessAddr, 6_000)
+	if err != nil {
+		t.Fatalf("BuildBlock 2 (maintenance boundary): %v", err)
+	}
+	if bc.HeadStateRoot() != rootBefore {
+		t.Fatal("BuildBlock mutated canonical HeadStateRoot")
+	}
+	if err := SignBlock(res2.Block, witnessKey); err != nil {
+		t.Fatalf("SignBlock 2: %v", err)
+	}
+
+	// Independently compute expected block 2 TxTrieRoot and Java AccountStateRoot
+	// by executing the block transactions on a fresh copy of refBC's block-1 state.
+	if len(res2.Block.Proto().Transactions) != 1 {
+		t.Fatalf("built maintenance block tx count = %d, want 1", len(res2.Block.Proto().Transactions))
+	}
+	refParent := refBC.CurrentBlock()
+	refTxProto := proto.Clone(res2.Block.Proto().Transactions[0]).(*corepb.Transaction)
+	expectedTxTrieRoot, err := types.TransactionMerkleRoot([]*corepb.Transaction{refTxProto})
+	if err != nil {
+		t.Fatalf("TransactionMerkleRoot: %v", err)
+	}
+	refPreState, err := refBC.openState(refBC.HeadStateRoot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	refPreDP := state.LoadDynamicProperties(refBC.BufferedDB(), refPreState)
+	probeBlk := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         2,
+				ParentHash:     refParent.Hash().Bytes(),
+				Timestamp:      6_000,
+				WitnessAddress: witnessAddr.Bytes(),
+				Version:        params.BlockVersion,
+				TxTrieRoot:     expectedTxTrieRoot.Bytes(),
+			},
+		},
+		Transactions: []*corepb.Transaction{refTxProto},
+	})
+	refBC.buffer.BeginBlock(tcommon.Hash{9}, 99)
+	_, expectedAcctRoot, err := ProcessBlockWithJavaAccountStateRoot(
+		refPreState, refPreDP, probeBlk, refBC.buffer,
+		refBC.ActiveWitnesses(), refBC.genesisBlock.Timestamp(), false, refParent.AccountStateRoot(),
+	)
+	refBC.buffer.DiscardActive()
+	if err != nil {
+		t.Fatalf("independent ProcessBlockWithJavaAccountStateRoot: %v", err)
+	}
+	expectedHeaderRaw := &corepb.BlockHeaderRaw{
+		Number:           2,
+		ParentHash:       refParent.Hash().Bytes(),
+		Timestamp:        6_000,
+		WitnessAddress:   witnessAddr.Bytes(),
+		Version:          params.BlockVersion,
+		TxTrieRoot:       expectedTxTrieRoot.Bytes(),
+		AccountStateRoot: expectedAcctRoot.Bytes(),
+	}
+	gotHeaderRaw := res2.Block.Proto().BlockHeader.RawData
+	if !proto.Equal(gotHeaderRaw, expectedHeaderRaw) {
+		t.Fatalf("built maintenance BlockHeader.RawData mismatch:\ngot:  %+v\nwant: %+v", gotHeaderRaw, expectedHeaderRaw)
+	}
+	gotHeaderBytes, err := (proto.MarshalOptions{Deterministic: true}).Marshal(gotHeaderRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantHeaderBytes, err := (proto.MarshalOptions{Deterministic: true}).Marshal(expectedHeaderRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotHeaderBytes, wantHeaderBytes) {
+		t.Fatalf("serialized maintenance BlockHeader.RawData bytes differ: got=%x want=%x", gotHeaderBytes, wantHeaderBytes)
+	}
+
+	// Sign and insert independent reference block 2 into refBC, and insert built block 2 into bc.
+	refBlock2 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader:  &corepb.BlockHeader{RawData: expectedHeaderRaw},
+		Transactions: []*corepb.Transaction{refTxProto},
+	})
+	if err := SignBlock(refBlock2, witnessKey); err != nil {
+		t.Fatalf("SignBlock ref 2: %v", err)
+	}
+	if err := bc.InsertBlock(res2.Block); err != nil {
+		t.Fatalf("InsertBlock 2 (maintenance boundary): %v", err)
+	}
+	if err := refBC.InsertBlock(refBlock2); err != nil {
+		t.Fatalf("ref InsertBlock 2 (maintenance boundary): %v", err)
+	}
+	bc.WaitForFlushSettled()
+	refBC.WaitForFlushSettled()
+
+	if bc.CurrentBlock().Hash() != refBC.CurrentBlock().Hash() {
+		t.Fatalf("canonical block hash mismatch: got=%x want=%x", bc.CurrentBlock().Hash(), refBC.CurrentBlock().Hash())
+	}
+	if bc.HeadStateRoot() != refBC.HeadStateRoot() {
+		t.Fatalf("post-InsertBlock MuHash/HeadStateRoot mismatch: got=%x want=%x", bc.HeadStateRoot(), refBC.HeadStateRoot())
+	}
+	if got, want := bc.DynProps().NextMaintenanceTime(), refBC.DynProps().NextMaintenanceTime(); got <= 6_000 || got != want {
+		t.Fatalf("NextMaintenanceTime mismatch: got=%d want=%d (> 6000)", got, want)
+	}
+	gotSt, err := bc.openState(bc.HeadStateRoot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	refSt, err := refBC.openState(refBC.HeadStateRoot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, addr := range []tcommon.Address{witnessAddr, sender, receiver} {
+		if got, want := gotSt.GetBalance(addr), refSt.GetBalance(addr); got != want {
+			t.Fatalf("post-InsertBlock balance(%x) = %d, want %d", addr, got, want)
+		}
+	}
+}
+
+func BenchmarkBuildBlock_NormalAndMaintenance(b *testing.B) {
+	run := func(b *testing.B, ts int64) {
+		witnessAddr := testProcessorAddr(1)
+		diskdb := ethrawdb.NewMemoryDatabase()
+		genesis := &params.Genesis{
+			Config:    params.MainnetChainConfig,
+			Timestamp: 0,
+			Accounts:  []params.GenesisAccount{{Address: witnessAddr, Balance: 100_000_000}},
+			Witnesses: []params.GenesisWitness{{Address: witnessAddr, VoteCount: 1000, URL: "http://w"}},
+			DynamicProperties: map[string]int64{
+				"maintenance_time_interval": 6_000,
+				"next_maintenance_time":     6_000,
+				"change_delegation":         1,
+			},
+		}
+		if _, _, err := SetupGenesisBlock(diskdb, genesis); err != nil {
+			b.Fatal(err)
+		}
+		bc, err := NewBlockChain(diskdb, state.NewDatabase(diskdb), genesis.Config)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer bc.Close()
+		pool := txpool.New()
+		b1, err := BuildBlock(bc, pool, witnessAddr, 3_000)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := bc.InsertBlock(b1.Block); err != nil {
+			b.Fatal(err)
+		}
+		bc.WaitForFlushSettled()
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := BuildBlock(bc, pool, witnessAddr, ts); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	b.Run("Normal", func(b *testing.B) { run(b, 5_000) })
+	b.Run("MaintenanceBoundary", func(b *testing.B) { run(b, 6_000) })
 }

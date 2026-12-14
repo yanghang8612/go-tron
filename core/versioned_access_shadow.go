@@ -497,6 +497,22 @@ func (s *versionedAccessShadow) Prepare(transactionCount int) {
 	s.lastBarrierTx = -1
 }
 
+// resetSenderChainVersionMaps prepares only the 5 version maps consulted by
+// annotateSenderChainReadVersions and installSenderChainWrites for one multi-tx
+// sender chain, avoiding O(blockSize) clearing of block-level dependency slices
+// on every chain in a block.
+func (s *versionedAccessShadow) resetSenderChainVersionMaps(chainLen int) {
+	hint := chainLen * 4
+	if hint < 16 {
+		hint = 16
+	}
+	s.versions = clearVersionedShadowMap(s.versions, hint)
+	s.rawAccountVersions = clearVersionedShadowMap(s.rawAccountVersions, hint/2+4)
+	s.accountFullVersions = clearVersionedShadowMap(s.accountFullVersions, hint/4+4)
+	s.accountAnyVersions = clearVersionedShadowMap(s.accountAnyVersions, hint/2+4)
+	s.accountFieldVersions = clearVersionedShadowMap(s.accountFieldVersions, hint)
+}
+
 func clearVersionedShadowMap[K comparable, V any](values map[K]V, capacityHint int) map[K]V {
 	if values == nil {
 		return make(map[K]V, capacityHint)

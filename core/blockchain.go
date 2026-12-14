@@ -274,6 +274,7 @@ type BlockChain struct {
 	solidifiedReorgEpoch atomic.Uint64
 	lastInsertNano       atomic.Int64
 	closed               atomic.Bool
+	closeErr             error
 
 	// Fast-path cache for StageChainBlockExpiry so LowestBlockNum() avoids
 	// repeated uncached negative Pebble lookups on snap/archive/blocks nodes.
@@ -1091,7 +1092,11 @@ func (bc *BlockChain) GetBlockByHash(hash tcommon.Hash) *types.Block {
 	if current := bc.CurrentBlock(); current != nil && *num > current.Number() {
 		return nil
 	}
-	return rawdb.ReadBlock(bc.chaindb, *num)
+	block := rawdb.ReadBlock(bc.chaindb, *num)
+	if block == nil || block.Hash() != hash {
+		return nil
+	}
+	return block
 }
 
 // HasBlockInKhaosDB reports whether KhaosDB holds the block in either the
@@ -1321,19 +1326,23 @@ func (bc *BlockChain) insertBlocksLockedMode(blocks []*types.Block, storedReplay
 	return bc.insertBlocksLockedModeWithOptions(blocks, storedReplay, nil, false)
 }
 
+func (bc *BlockChain) insertBlocksLockedSyncMode(blocks []*types.Block, storedReplay bool) (err error) {
+	return bc.insertBlocksLockedInternal(blocks, storedReplay, nil, false, nil, true)
+}
+
 func (bc *BlockChain) insertBlocksLockedWithOptions(blocks []*types.Block, hook StageProgressHook, deferTransactionLookup bool) (err error) {
-	return bc.insertBlocksLockedModeWithOptionsPrewarmed(blocks, false, hook, deferTransactionLookup, nil)
+	return bc.insertBlocksLockedInternal(blocks, false, hook, deferTransactionLookup, nil, false)
 }
 
 func (bc *BlockChain) insertBlocksLockedModeWithOptions(blocks []*types.Block, storedReplay bool, hook StageProgressHook, deferTransactionLookup bool) (err error) {
-	return bc.insertBlocksLockedModeWithOptionsPrewarmed(blocks, storedReplay, hook, deferTransactionLookup, nil)
+	return bc.insertBlocksLockedInternal(blocks, storedReplay, hook, deferTransactionLookup, nil, false)
 }
 
 func (bc *BlockChain) insertBlocksLockedWithOptionsPrewarmed(blocks []*types.Block, hook StageProgressHook, deferTransactionLookup bool, prewarm *SignaturePrewarmRun) (err error) {
-	return bc.insertBlocksLockedModeWithOptionsPrewarmed(blocks, false, hook, deferTransactionLookup, prewarm)
+	return bc.insertBlocksLockedInternal(blocks, false, hook, deferTransactionLookup, prewarm, false)
 }
 
-func (bc *BlockChain) insertBlocksLockedModeWithOptionsPrewarmed(blocks []*types.Block, storedReplay bool, hook StageProgressHook, deferTransactionLookup bool, prewarm *SignaturePrewarmRun) (err error) {
+func (bc *BlockChain) insertBlocksLockedInternal(blocks []*types.Block, storedReplay bool, hook StageProgressHook, deferTransactionLookup bool, prewarm *SignaturePrewarmRun, forceSync bool) (err error) {
 	// The Erigon-aligned layout supports one fresh canonical format. Historical
 	// replay therefore follows the normal writer path instead of branching into
 	// the retired freezer-v2/immutable-index compatibility path.
@@ -1360,12 +1369,13 @@ func (bc *BlockChain) insertBlocksLockedModeWithOptionsPrewarmed(blocks []*types
 	defer sigPrewarm.Wait()
 
 	executor := newCanonicalRangeExecutorWithOptions(bc, true, hook, deferTransactionLookup)
+	executor.forceSync = forceSync
 	if deferTransactionLookup {
 		executor.txDupPrewarm = sigPrewarm
 		executor.enableStateReadAhead()
 		executor.PrepareReadAhead(blocks)
 	}
-	if bc.asyncCommit {
+	if bc.asyncCommit && !forceSync {
 		// Async commit: settle the range at its boundary in one ordered defer so
 		// the persistent state matches the synchronous path exactly. The
 		// per-block flush lags by one (the in-flight layer's scope rows are not
@@ -1510,7 +1520,7 @@ func (bc *BlockChain) insertBlockLockedWithExecutor(block *types.Block, executor
 		// executor never applied a block in this range (commit == nil) — the common
 		// case where the competing branch was all nothing-to-apply until its
 		// heavier tip, so the per-call path is byte-identical.
-		if bc.asyncCommit && executor != nil && executor.commit != nil {
+		if bc.asyncCommit && executor != nil && !executor.forceSync && executor.commit != nil {
 			bc.WaitForCommitSettled()
 			if errPtr := bc.commitErr.Load(); errPtr != nil {
 				return fmt.Errorf("async commit failed before fork: %w", *errPtr)
@@ -1939,7 +1949,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 			// block and their layers are promoted; only this failed block's layer
 			// then remains in flight for DiscardActive to drop, and the witness
 			// reload reads the correct (caught-up) head root.
-			if bc.asyncCommit {
+			if bc.asyncCommit && (plan == nil || !plan.forceSync) {
 				bc.WaitForCommitSettled()
 			}
 			if bc.cycleRewards != nil {
@@ -2082,6 +2092,8 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 		saveFeaturedInternalTx:         bc.saveFeaturedInternalTx,
 		saveCancelAllUnfreezeV2Details: bc.saveCancelAllUnfreezeV2Details,
 		storageLearner:                 plan.readAhead,
+		cycleRewards:                   bc.cycleRewards,
+		oldRewardVICache:               bc.oldRewardVICache,
 		txExists: func(txHash tcommon.Hash) (bool, error) {
 			var slot *txDupPrecheckSlot
 			if precheckCursor < len(precheckSlots) {
@@ -2215,7 +2227,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 			dynProps.SetNextMaintenanceTime(nextMaint)
 			wasMaintenanceBlock = true
 		} else {
-			if bc.asyncCommit {
+			if bc.asyncCommit && (plan == nil || !plan.forceSync) {
 				bc.WaitForCommitSettled()
 				if errPtr := bc.commitErr.Load(); errPtr != nil {
 					return fmt.Errorf("async commit failed before maintenance at block %d: %w", block.Number(), *errPtr)
@@ -2390,7 +2402,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 			deferredHist.release()
 		}
 	}()
-	asyncCommitPath := bc.asyncCommit && plan.commit != nil
+	asyncCommitPath := bc.asyncCommit && plan.commit != nil && !plan.forceSync
 	if domainChangeStage != nil {
 		deferrable := false
 		if asyncCommitPath {
@@ -3132,70 +3144,98 @@ func (bc *BlockChain) Close() error {
 	bc.archiveSnapshotMu.Lock()
 	defer bc.archiveSnapshotMu.Unlock()
 	if bc.closed.Swap(true) {
-		return nil
+		return bc.closeErr
 	}
+	var closeErr error
+	defer func() {
+		bc.closeErr = closeErr
+	}()
 	// Drain the commit worker first: each completed commit posts a solidified
 	// flush, so commits must settle before we wait on the flush queue.
 	bc.WaitForCommitSettled()
 	bc.WaitForFlushSettled()
 	bc.stopCommitWorkerLocked()
 	bc.stopFlushWorkerLocked()
-	if errPtr := bc.commitErr.Load(); errPtr != nil {
-		return fmt.Errorf("close: async commit failed: %w", *errPtr)
-	}
-	if errPtr := bc.flushErr.Load(); errPtr != nil {
-		return fmt.Errorf("close: async buffer flush failed: %w", *errPtr)
-	}
+
 	head := bc.CurrentBlock()
 	persistedHead := head
-	// On live multi-SR nodes, flush only up to max(latest_solidified_block_num,
-	// durable StateCommitmentHead) so graceful restart never cements
-	// unsolidified blocks into durable storage while ALSO never deleting
-	// metadata at or below an already-durable commitment head (e.g. a second
-	// shutdown right after restart before solid advances past the stored head).
-	if bc.flushSolidifiedOnClose.Load() && head != nil && len(bc.ActiveWitnesses()) > 1 {
-		if dp := bc.cachedDynProps(); dp != nil {
+	allowFullFlush := true
+	if errPtr := bc.commitErr.Load(); errPtr != nil {
+		closeErr = fmt.Errorf("close: async commit failed: %w", *errPtr)
+		allowFullFlush = false
+	} else if errPtr := bc.flushErr.Load(); errPtr != nil {
+		closeErr = fmt.Errorf("close: async buffer flush failed: %w", *errPtr)
+		allowFullFlush = false
+	} else if bc.flushSolidifiedOnClose.Load() && head != nil && len(bc.ActiveWitnesses()) > 1 {
+		// On live multi-SR nodes, flush only up to max(latest_solidified_block_num,
+		// durable StateCommitmentHead) so graceful restart never cements
+		// unsolidified blocks into durable storage while ALSO never deleting
+		// metadata at or below an already-durable commitment head (e.g. a second
+		// shutdown right after restart before solid advances past the stored head).
+		allowFullFlush = false
+		dp := bc.cachedDynProps()
+		if dp == nil {
+			closeErr = errors.New("close: dynamic properties unavailable for solidified-only shutdown")
+		} else if durableHead, hasDurable, durableErr := rawdb.ReadStateCommitmentHead(bc.db); durableErr != nil {
+			closeErr = fmt.Errorf("close: read durable state commitment head: %w", durableErr)
+		} else {
+			var cut uint64
 			if solid := dp.LatestSolidifiedBlockNum(); solid > 0 {
-				cut := uint64(solid)
-				durableHead, hasDurable, durableErr := rawdb.ReadStateCommitmentHead(bc.db)
-				if durableErr == nil {
-					if hasDurable && durableHead.BlockNum > cut {
-						cut = durableHead.BlockNum
+				cut = uint64(solid)
+			}
+			if hasDurable && durableHead.BlockNum > cut {
+				cut = durableHead.BlockNum
+			}
+			if cut >= head.Number() {
+				allowFullFlush = true
+			} else if cutBlock, ok, err := rawdb.ReadBlockStrict(bc.chaindb, cut); err != nil {
+				closeErr = fmt.Errorf("close: read solidified cutoff block %d: %w", cut, err)
+			} else if !ok || cutBlock == nil {
+				closeErr = fmt.Errorf("close: solidified cutoff block %d missing", cut)
+			} else {
+				if cut > 0 {
+					if err := bc.buffer.FlushUpTo(cut, bc.db); err != nil {
+						closeErr = fmt.Errorf("close: flush solidified buffer up to %d: %w", cut, err)
 					}
-					if cut < head.Number() {
-						if cutBlock := rawdb.ReadBlock(bc.chaindb, cut); cutBlock != nil {
-							if err := bc.buffer.FlushUpTo(cut, bc.db); err != nil {
-								return fmt.Errorf("close: flush solidified buffer up to %d: %w", cut, err)
-							}
-							bc.beginHeadStateTransition()
-							bc.buffer.Discard()
-							if err := bc.cleanupOrphanedMetadataAboveHead(cut); err != nil {
-								bc.endHeadStateTransition()
-								return fmt.Errorf("close: cleanup unsolidified metadata above %d: %w", cut, err)
-							}
-							bc.currentBlock.Store(cutBlock)
-							bc.archiveHead.Store(cutBlock)
-							bc.endHeadStateTransition()
-							persistedHead = cutBlock
-						}
+				}
+				if closeErr == nil {
+					bc.beginHeadStateTransition()
+					bc.buffer.Discard()
+					if err := bc.cleanupOrphanedMetadataAboveHead(cut); err != nil {
+						bc.endHeadStateTransition()
+						closeErr = fmt.Errorf("close: cleanup unsolidified metadata above %d: %w", cut, err)
+					} else {
+						bc.currentBlock.Store(cutBlock)
+						bc.archiveHead.Store(cutBlock)
+						bc.endHeadStateTransition()
+						persistedHead = cutBlock
 					}
 				}
 			}
 		}
 	}
-	if persistedHead == head {
+	if closeErr == nil && allowFullFlush {
 		if err := bc.buffer.Flush(bc.db); err != nil {
-			return fmt.Errorf("close: flush pending buffer: %w", err)
+			closeErr = fmt.Errorf("close: flush pending buffer: %w", err)
+		} else {
+			bc.buffer.Discard()
 		}
-		bc.buffer.Discard()
 	}
-	if err := bc.stateDB.Close(); err != nil {
-		return fmt.Errorf("close: state trie database: %w", err)
+	// Always release state-database caches/mmap resources after worker shutdown,
+	// even if solidified cutoff validation or buffer flushing failed.
+	if bc.stateDB != nil {
+		if err := bc.stateDB.Close(); err != nil {
+			closeErr = errors.Join(closeErr, fmt.Errorf("close: state trie database: %w", err))
+		}
+	}
+	if closeErr != nil {
+		return closeErr
 	}
 	if persistedHead != nil {
 		rawdb.WriteHeadBlockHash(bc.db, persistedHead.Hash())
 		if err := syncKeyValueStore(bc.db); err != nil {
-			return fmt.Errorf("close: sync head: %w", err)
+			closeErr = fmt.Errorf("close: sync head: %w", err)
+			return closeErr
 		}
 		log.Info("Clean shutdown",
 			"head", persistedHead.Number(), "root", rawdb.ReadBlockStateRoot(bc.chaindb, persistedHead.Hash()))
@@ -3377,10 +3417,10 @@ func (bc *BlockChain) switchFork(newHead *types.Block) error {
 		}
 
 		if len(oldForward) > 0 {
-			oldAsync, oldSuppress := bc.asyncCommit, bc.suppressReplayHooks
-			bc.asyncCommit = false
+			oldSuppress := bc.suppressReplayHooks
 			bc.suppressReplayHooks = true
 			restoreExecutor := newCanonicalRangeExecutor(bc, true)
+			restoreExecutor.forceSync = true
 			var restoreErr error
 			for _, ob := range oldForward {
 				if err := restoreExecutor.Apply(ob); err != nil {
@@ -3394,7 +3434,6 @@ func (bc *BlockChain) switchFork(newHead *types.Block) error {
 					restoreErr = fmt.Errorf("close old-branch restore executor: %w", err)
 				}
 			}
-			bc.asyncCommit = oldAsync
 			bc.suppressReplayHooks = oldSuppress
 			if restoreErr != nil {
 				bc.khaosDB.SetHead(current)
@@ -3847,6 +3886,38 @@ func (bc *BlockChain) deleteOrphanedBlockMetadataWithExcess(orphaned []orphanedB
 		return errors.New("blockchain unavailable")
 	}
 	batch := bc.db.NewBatch()
+	defer batch.Close()
+
+	// Delete ALL persisted hot per-account balance-trace rows (atrace-) for the
+	// orphaned block heights BEFORE removing btrace-/tib-, regardless of whether
+	// HistoryEnabled is set or whether an account had a non-zero balance op
+	// (e.g., zero-balance contract self-destruction via DeleteAccount).
+	orphanNumSet := make(map[uint64]struct{}, len(orphaned))
+	var minOrphan, maxOrphan uint64
+	for i, orphan := range orphaned {
+		num := orphan.block.Number()
+		orphanNumSet[num] = struct{}{}
+		if i == 0 || num < minOrphan {
+			minOrphan = num
+		}
+		if i == 0 || num > maxOrphan {
+			maxOrphan = num
+		}
+	}
+	if len(orphanNumSet) > 0 && maxOrphan <= math.MaxInt64 {
+		if err := rawdb.IterateAccountTraceRows(bc.db, int64(minOrphan), int64(maxOrphan), func(owner []byte, blockNum int64, _ int64) (bool, error) {
+			if _, ok := orphanNumSet[uint64(blockNum)]; !ok {
+				return true, nil
+			}
+			if err := rawdb.DeleteAccountTrace(batch, owner, blockNum); err != nil {
+				return false, fmt.Errorf("delete account trace for block %d owner %x: %w", blockNum, owner, err)
+			}
+			return true, nil
+		}); err != nil {
+			return fmt.Errorf("iterate orphan account traces [%d,%d]: %w", minOrphan, maxOrphan, err)
+		}
+	}
+
 	for _, orphan := range orphaned {
 		block := orphan.block
 		blockNum := block.Number()
@@ -4327,37 +4398,30 @@ func (bc *BlockChain) cleanupOrphanedMetadataAboveHead(headNum uint64) error {
 	if err != nil {
 		return err
 	}
-	if len(orphanNums) == 0 {
-		return nil
-	}
 	batch := bc.db.NewBatch()
 	defer batch.Close()
+	deletedAccountTraces := 0
+	// Delete ALL persisted hot per-account balance-trace rows (atrace-) above
+	// headNum BEFORE removing bnh-/btrace-/tib-. Walking atrace- directly also
+	// removes accounts touched without a non-zero balance operation (such as
+	// zero-balance contract self-destruction) and any rows left after partial
+	// crash recovery.
+	if headNum < math.MaxInt64 {
+		if err := rawdb.IterateAccountTraceRows(bc.db, int64(headNum+1), math.MaxInt64, func(owner []byte, blockNum int64, _ int64) (bool, error) {
+			if err := rawdb.DeleteAccountTrace(batch, owner, blockNum); err != nil {
+				return false, fmt.Errorf("delete orphaned account trace for block %d owner %x: %w", blockNum, owner, err)
+			}
+			deletedAccountTraces++
+			return true, nil
+		}); err != nil {
+			return fmt.Errorf("iterate orphaned account traces above %d: %w", headNum, err)
+		}
+	}
+	if len(orphanNums) == 0 && deletedAccountTraces == 0 {
+		return nil
+	}
 	deletedTxIndexes := 0
 	for _, num := range orphanNums {
-		// Delete orphaned per-account balance-trace rows BEFORE removing bnh-
-		// and btrace- so GetAccountBalanceTrace never observes stale orphan
-		// balances if the replacement branch does not touch those accounts.
-		if btrace, foundTrace, err := rawdb.ReadBlockBalanceTraceStrict(bc.db, int64(num)); err != nil {
-			return fmt.Errorf("read orphaned balance trace for block %d: %w", num, err)
-		} else if foundTrace && btrace != nil {
-			seenTraceOwners := make(map[tcommon.Address]struct{})
-			for _, txTrace := range btrace.GetTransactionBalanceTrace() {
-				for _, op := range txTrace.GetOperation() {
-					addrBytes := op.GetAddress()
-					if len(addrBytes) != tcommon.AddressLength {
-						continue
-					}
-					addr := tcommon.BytesToAddress(addrBytes)
-					if _, dup := seenTraceOwners[addr]; dup {
-						continue
-					}
-					seenTraceOwners[addr] = struct{}{}
-					if err := rawdb.DeleteAccountTrace(batch, addr.Bytes(), int64(num)); err != nil {
-						return fmt.Errorf("delete orphaned account trace for block %d owner %x: %w", num, addr, err)
-					}
-				}
-			}
-		}
 		block, foundBlock, err := rawdb.ReadBlockStrict(bc.chaindb, num)
 		if err != nil {
 			return fmt.Errorf("read orphaned block %d: %w", num, err)
