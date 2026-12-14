@@ -2166,47 +2166,72 @@ func snapshotCompactEventLogsCmd(ctx *cli.Context) error {
 
 func snapshotUpgradeHistoryAccessorsV12Cmd(ctx *cli.Context) (retErr error) {
 	cfg := makeConfig(ctx)
-	dir := snapshotDir(ctx, cfg.DataDir)
+	dir := strings.TrimSpace(snapshotDir(ctx, cfg.DataDir))
+	if dir != "" {
+		dir = filepath.Clean(dir)
+	}
 	dryRun := !ctx.Bool("yes")
 	if !dryRun {
+		if dir == "" {
+			return errors.New("offline V12 accessor upgrade requires a non-empty snapshot directory")
+		}
+		cleanDir := dir
+		dirInfo, err := os.Stat(cleanDir)
+		if err != nil {
+			return fmt.Errorf("offline V12 accessor upgrade inspect snapshot directory %q: %w", cleanDir, err)
+		}
+		if !dirInfo.IsDir() {
+			return fmt.Errorf("offline V12 accessor upgrade snapshot path %q is not a directory", cleanDir)
+		}
+		resolvedDir, err := filepath.EvalSymlinks(cleanDir)
+		if err != nil {
+			return fmt.Errorf("offline V12 accessor upgrade resolve snapshot directory %q: %w", cleanDir, err)
+		}
+		resolvedDir = filepath.Clean(resolvedDir)
+		dir = resolvedDir
+
 		var chainPath string
 		switch {
 		case strings.TrimSpace(ctx.String("snapshot.dir")) != "":
-			if filepath.Base(filepath.Clean(dir)) == "state-snapshots" {
-				chainPath = filepath.Join(filepath.Dir(filepath.Clean(dir)), "chaindata")
+			if filepath.Base(cleanDir) == "state-snapshots" {
+				chainPath = filepath.Join(filepath.Dir(cleanDir), "chaindata")
+			} else if filepath.Base(resolvedDir) == "state-snapshots" {
+				chainPath = filepath.Join(filepath.Dir(resolvedDir), "chaindata")
 			}
 		case ctx.IsSet("datadir"):
 			chainPath = chainDataDir(cfg.DataDir)
 		}
 		if chainPath != "" {
-			if info, err := os.Stat(chainPath); err == nil && info.IsDir() {
-				db, err := rawdb.NewPebbleDBReadOnly(chainPath, 64, 128)
-				if err != nil {
-					return fmt.Errorf("offline V12 accessor upgrade requires an exclusive database lock (stop gtron first): %w", err)
+			if info, err := os.Stat(chainPath); err == nil {
+				if info.IsDir() {
+					db, err := rawdb.NewPebbleDBReadOnly(chainPath, 64, 128)
+					if err != nil {
+						return fmt.Errorf("offline V12 accessor upgrade requires an exclusive database lock (stop gtron first): %w", err)
+					}
+					defer func() { retErr = errors.Join(retErr, db.Close()) }()
 				}
-				defer func() { retErr = errors.Join(retErr, db.Close()) }()
+			} else if !os.IsNotExist(err) {
+				return fmt.Errorf("offline V12 accessor upgrade inspect chaindata %q: %w", chainPath, err)
 			}
 		}
-		// Also serialize standalone offline snapshot-directory runs (including
-		// --snapshot.dir without a sibling chaindata/) against concurrent V12
-		// upgrades, reference migrations, and accessor adoptions.
-		if dirInfo, err := os.Stat(dir); err == nil && dirInfo.IsDir() {
-			lockPath := filepath.Join(dir, ".history-reference-migration.lock")
-			if lockInfo, statErr := os.Lstat(lockPath); statErr == nil && !lockInfo.Mode().IsRegular() {
-				return fmt.Errorf("offline V12 accessor upgrade refuses non-regular lock file %q", lockPath)
-			} else if statErr != nil && !os.IsNotExist(statErr) {
-				return fmt.Errorf("offline V12 accessor upgrade inspect lock file %q: %w", lockPath, statErr)
-			}
-			migLock := flock.New(lockPath)
-			locked, lockErr := migLock.TryLock()
-			if lockErr != nil {
-				return fmt.Errorf("offline V12 accessor upgrade acquire snapshot migration lock: %w", lockErr)
-			}
-			if !locked {
-				return errors.New("offline V12 accessor upgrade requires an exclusive snapshot migration lock (another snapshot migration or V12 upgrade is running)")
-			}
-			defer func() { retErr = errors.Join(retErr, migLock.Close()) }()
+		// Unconditionally serialize offline snapshot-directory runs (including
+		// standalone --snapshot.dir without a sibling chaindata/) against
+		// concurrent V12 upgrades, reference migrations, and accessor adoptions.
+		lockPath := filepath.Join(dir, ".history-reference-migration.lock")
+		if lockInfo, statErr := os.Lstat(lockPath); statErr == nil && !lockInfo.Mode().IsRegular() {
+			return fmt.Errorf("offline V12 accessor upgrade refuses non-regular lock file %q", lockPath)
+		} else if statErr != nil && !os.IsNotExist(statErr) {
+			return fmt.Errorf("offline V12 accessor upgrade inspect lock file %q: %w", lockPath, statErr)
 		}
+		migLock := flock.New(lockPath)
+		locked, lockErr := migLock.TryLock()
+		if lockErr != nil {
+			return fmt.Errorf("offline V12 accessor upgrade acquire snapshot migration lock: %w", lockErr)
+		}
+		if !locked {
+			return errors.New("offline V12 accessor upgrade requires an exclusive snapshot migration lock (another snapshot migration or V12 upgrade is running)")
+		}
+		defer func() { retErr = errors.Join(retErr, migLock.Close()) }()
 	}
 	out := ctx.App.Writer
 	if out == nil {

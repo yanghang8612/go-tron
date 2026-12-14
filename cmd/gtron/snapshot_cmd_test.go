@@ -4128,10 +4128,31 @@ func TestSnapshotUpgradeHistoryAccessorsV12CommandAndFlag(t *testing.T) {
 	if _, err := runCLI("--snapshot.dir", standaloneDir, "--yes"); err == nil {
 		t.Fatal("standalone upgrade --yes succeeded while .history-reference-migration.lock was held")
 	}
+	// Unclean paths like "<dir>/absent/.." must still resolve to standaloneDir
+	// and fail on lock contention rather than bypassing the flock guard.
+	uncleanDir := standaloneDir + string(filepath.Separator) + "absent" + string(filepath.Separator) + ".."
+	if _, err := runCLI("--snapshot.dir", uncleanDir, "--yes"); err == nil {
+		t.Fatal("standalone upgrade --yes with unclean path bypassed .history-reference-migration.lock")
+	} else if !strings.Contains(err.Error(), "snapshot migration lock") {
+		t.Fatalf("unclean path upgrade --yes returned %v, want snapshot migration lock contention error", err)
+	}
+	// Symlink alias to standaloneDir must also hit the same exclusive flock.
+	symlinkDir := filepath.Join(t.TempDir(), "snap-link")
+	if err := os.Symlink(standaloneDir, symlinkDir); err != nil {
+		t.Fatalf("Symlink standaloneDir: %v", err)
+	}
+	if _, err := runCLI("--snapshot.dir", symlinkDir, "--yes"); err == nil {
+		t.Fatal("standalone upgrade --yes via symlink bypassed .history-reference-migration.lock")
+	} else if !strings.Contains(err.Error(), "snapshot migration lock") {
+		t.Fatalf("symlink path upgrade --yes returned %v, want snapshot migration lock contention error", err)
+	}
 	if err := migLock.Close(); err != nil {
 		t.Fatalf("release standalone migration lock: %v", err)
 	}
 	if _, err := runCLI("--snapshot.dir", standaloneDir, "--yes", "--json"); err != nil {
 		t.Fatalf("standalone upgrade --yes failed after releasing migration lock: %v", err)
+	}
+	if _, err := runCLI("--snapshot.dir", uncleanDir, "--yes", "--json"); err != nil {
+		t.Fatalf("standalone upgrade --yes with unclean path failed after releasing migration lock: %v", err)
 	}
 }
