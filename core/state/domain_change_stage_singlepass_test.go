@@ -1,0 +1,914 @@
+package state
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"testing"
+
+	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/ethdb"
+	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/state/kvdomains"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+)
+
+func testSinglePassAddr(i int) tcommon.Address {
+	var a tcommon.Address
+	a[0] = 0x41
+	binary.BigEndian.PutUint64(a[1:9], uint64(i+1))
+	return a
+}
+
+type singlePassWorkloadResult struct {
+	root          tcommon.Hash
+	inMemChanges  []*rawdb.StateDomainChange
+	persistedB2   []*rawdb.StateDomainChange
+	persistedB3   []*rawdb.StateDomainChange
+	txRangeB2     *rawdb.StateTxRange
+	txRangeB3     *rawdb.StateTxRange
+	postingHitsB2 []*rawdb.StateDomainChange
+	rawDBSnapshot map[string][]byte
+}
+
+func snapshotMemoryDB(t *testing.T, db ethdb.Database) map[string][]byte {
+	t.Helper()
+	out := make(map[string][]byte)
+	it := db.NewIterator(nil, nil)
+	defer it.Release()
+	for it.Next() {
+		out[string(it.Key())] = bytes.Clone(it.Value())
+	}
+	if err := it.Error(); err != nil {
+		t.Fatalf("db iterator error: %v", err)
+	}
+	return out
+}
+
+func readPersistedBlockChanges(t *testing.T, db ethdb.Database, blockNum uint64) []*rawdb.StateDomainChange {
+	t.Helper()
+	var rows []*rawdb.StateDomainChange
+	err := rawdb.IterateStateDomainChanges(db, blockNum, func(ch *rawdb.StateDomainChange) (bool, error) {
+		rows = append(rows, cloneStateDomainChangesWithVisits([]*rawdb.StateDomainChange{ch}, nil)[0])
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("IterateStateDomainChanges(%d): %v", blockNum, err)
+	}
+	return rows
+}
+
+func assertStateDomainChangesEqual(t *testing.T, label string, got, want []*rawdb.StateDomainChange, checkNext bool) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s change count mismatch: got=%d want=%d", label, len(got), len(want))
+	}
+	for i := range want {
+		g, w := got[i], want[i]
+		if g.BlockNum != w.BlockNum ||
+			g.BlockHash != w.BlockHash ||
+			g.TxNum != w.TxNum ||
+			g.Seq != w.Seq ||
+			g.Domain != w.Domain ||
+			g.FlatDomain != w.FlatDomain ||
+			g.Owner != w.Owner ||
+			g.Generation != w.Generation ||
+			g.PrevExists != w.PrevExists ||
+			g.NextExists != w.NextExists ||
+			!bytes.Equal(g.Key, w.Key) ||
+			!bytes.Equal(g.Prev, w.Prev) ||
+			(checkNext && !bytes.Equal(g.Next, w.Next)) {
+			t.Fatalf("%s change[%d] mismatch:\ngot =%+v\nwant=%+v", label, i, g, w)
+		}
+	}
+}
+
+func runSinglePassWorkload(t *testing.T, singlePass bool, useCollectFinal bool) singlePassWorkloadResult {
+	t.Helper()
+	db := ethrawdb.NewMemoryDatabase()
+	sdb, err := New(tcommon.Hash{}, NewDatabase(db))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed initial accounts and KV rows in block 1.
+	for i := 0; i < 8; i++ {
+		addr := testSinglePassAddr(i)
+		sdb.CreateAccount(addr, corepb.AccountType_Normal)
+		sdb.AddBalance(addr, 10_000)
+		sdb.SetAccountKV(addr, kvdomains.AccountAssetV2, []byte("1000001"), []byte{0, 0, 0, 0, 0, 0, 0, byte(i + 1)})
+	}
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Block 2: multi-tx workload with transfers, KV writes, intra-tx revert, and delete/recreate.
+	txRange := &rawdb.StateTxRange{
+		BlockNum:   2,
+		BlockHash:  tcommon.HexToHash("0x02"),
+		BeginTxNum: 100,
+		EndTxNum:   110,
+	}
+	cfg := DefaultStateDomainChangePublicationConfig()
+	cfg.SinglePassCommit = singlePass
+	stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Tx 0: balance transfer + KV update
+	m0 := stage.JournalMark()
+	sdb.SubBalance(testSinglePassAddr(0), 500)
+	sdb.AddBalance(testSinglePassAddr(1), 500)
+	sdb.SetAccountKV(testSinglePassAddr(0), kvdomains.AccountAssetV2, []byte("1000001"), []byte{0, 0, 0, 0, 0, 0, 0, 99})
+	if err := stage.FlushOrdinal(m0, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tx 1: reverted tx (zero-net ordinal)
+	m1 := stage.JournalMark()
+	snap := sdb.Snapshot()
+	sdb.SubBalance(testSinglePassAddr(2), 100)
+	sdb.SetAccountKV(testSinglePassAddr(2), kvdomains.AccountAssetV2, []byte("1000001"), []byte{1, 2, 3})
+	sdb.RevertToSnapshot(snap)
+	if err := stage.FlushOrdinal(m1, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tx 2: touch same account as Tx 0 + create fresh account
+	m2 := stage.JournalMark()
+	sdb.SubBalance(testSinglePassAddr(0), 250)
+	sdb.CreateAccount(testSinglePassAddr(99), corepb.AccountType_Normal)
+	sdb.AddBalance(testSinglePassAddr(99), 250)
+	if err := stage.FlushOrdinal(m2, 2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tx 3 & 4: delete account and recreate (tests physical generation bump)
+	m3 := stage.JournalMark()
+	sdb.DeleteAccount(testSinglePassAddr(3))
+	if err := stage.FlushOrdinal(m3, 3); err != nil {
+		t.Fatal(err)
+	}
+	m4 := stage.JournalMark()
+	sdb.CreateAccount(testSinglePassAddr(3), corepb.AccountType_Normal)
+	sdb.AddBalance(testSinglePassAddr(3), 777)
+	if err := stage.FlushOrdinal(m4, 4); err != nil {
+		t.Fatal(err)
+	}
+
+	// Block-final reward mutation
+	sdb.AddBalance(testSinglePassAddr(7), 16_000_000)
+
+	var inMem []*rawdb.StateDomainChange
+	if useCollectFinal {
+		changes, pubCfg, release, ok, err := stage.CollectFinal()
+		if err != nil || !ok {
+			t.Fatalf("CollectFinal failed: ok=%v err=%v", ok, err)
+		}
+		inMem = cloneStateDomainChangesWithVisits(changes, nil)
+		runner := NewStateDomainChangeRunner(db, pubCfg)
+		if _, err := runner.publishBlock(changes); err != nil {
+			t.Fatalf("publishBlock: %v", err)
+		}
+		if release != nil {
+			release()
+		}
+	} else {
+		if err := stage.FlushFinal(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := sdb.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Block 3: verify clean reset and next-block execution after Commit.
+	txRange3 := &rawdb.StateTxRange{
+		BlockNum:   3,
+		BlockHash:  tcommon.HexToHash("0x03"),
+		BeginTxNum: 111,
+		EndTxNum:   115,
+	}
+	stage3, err := sdb.BeginDomainChangeStageWithConfig(db, txRange3, cfg)
+	if err != nil {
+		t.Fatalf("block 3 stage after Commit failed: %v", err)
+	}
+	m30 := stage3.JournalMark()
+	sdb.AddBalance(testSinglePassAddr(1), 1)
+	if err := stage3.FlushOrdinal(m30, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage3.FlushFinal(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	r2, ok2, err := rawdb.ReadStateTxRange(db, 2)
+	if err != nil || !ok2 {
+		t.Fatalf("ReadStateTxRange(2): ok=%v err=%v", ok2, err)
+	}
+	r3, ok3, err := rawdb.ReadStateTxRange(db, 3)
+	if err != nil || !ok3 {
+		t.Fatalf("ReadStateTxRange(3): ok=%v err=%v", ok3, err)
+	}
+
+	gen0, _, err := rawdb.ReadStateKVGeneration(db, testSinglePassAddr(0))
+	if err != nil {
+		t.Fatalf("ReadStateKVGeneration: %v", err)
+	}
+	var postingHits []*rawdb.StateDomainChange
+	err = rawdb.IterateStateDomainChangesByKey(db, 99, 115, rawdb.StateFlatDomainKVLatest, testSinglePassAddr(0), gen0, kvdomains.AccountAssetV2, []byte("1000001"), func(ch *rawdb.StateDomainChange) (bool, error) {
+		postingHits = append(postingHits, cloneStateDomainChangesWithVisits([]*rawdb.StateDomainChange{ch}, nil)[0])
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("IterateStateDomainChangesByKey: %v", err)
+	}
+	if len(postingHits) == 0 {
+		t.Fatalf("expected non-empty posting-index hits for addr 0 KV")
+	}
+
+	return singlePassWorkloadResult{
+		root:          root,
+		inMemChanges:  inMem,
+		persistedB2:   readPersistedBlockChanges(t, db, 2),
+		persistedB3:   readPersistedBlockChanges(t, db, 3),
+		txRangeB2:     r2,
+		txRangeB3:     r3,
+		postingHitsB2: postingHits,
+		rawDBSnapshot: snapshotMemoryDB(t, db),
+	}
+}
+
+func TestDomainChangeStageSinglePassParity(t *testing.T) {
+	for _, useCollectFinal := range []bool{false, true} {
+		want := runSinglePassWorkload(t, false, useCollectFinal)
+		got := runSinglePassWorkload(t, true, useCollectFinal)
+		if got.root != want.root {
+			t.Fatalf("collectFinal=%v root mismatch: got=%x want=%x", useCollectFinal, got.root, want.root)
+		}
+		if *got.txRangeB2 != *want.txRangeB2 || *got.txRangeB3 != *want.txRangeB3 {
+			t.Fatalf("collectFinal=%v txRange mismatch: got=(%+v,%+v) want=(%+v,%+v)", useCollectFinal, got.txRangeB2, got.txRangeB3, want.txRangeB2, want.txRangeB3)
+		}
+		if len(want.persistedB2) == 0 || len(want.persistedB3) == 0 {
+			t.Fatalf("collectFinal=%v expected non-empty persisted rows", useCollectFinal)
+		}
+		assertStateDomainChangesEqual(t, "persistedB2", got.persistedB2, want.persistedB2, false)
+		assertStateDomainChangesEqual(t, "persistedB3", got.persistedB3, want.persistedB3, false)
+		assertStateDomainChangesEqual(t, "postingHitsB2", got.postingHitsB2, want.postingHitsB2, false)
+		if useCollectFinal {
+			assertStateDomainChangesEqual(t, "inMemChanges", got.inMemChanges, want.inMemChanges, true)
+		}
+		if len(got.rawDBSnapshot) != len(want.rawDBSnapshot) {
+			t.Fatalf("collectFinal=%v raw DB key count mismatch: got=%d want=%d", useCollectFinal, len(got.rawDBSnapshot), len(want.rawDBSnapshot))
+		}
+		for k, wv := range want.rawDBSnapshot {
+			gv, ok := got.rawDBSnapshot[k]
+			if !ok || !bytes.Equal(gv, wv) {
+				t.Fatalf("collectFinal=%v raw DB mismatch for key %x", useCollectFinal, []byte(k))
+			}
+		}
+	}
+}
+
+func newSinglePassSeededState(t *testing.T) (ethdb.Database, *StateDB, tcommon.Address, tcommon.Address) {
+	t.Helper()
+	db := ethrawdb.NewMemoryDatabase()
+	sdb, err := New(tcommon.Hash{}, NewDatabase(db))
+	if err != nil {
+		t.Fatal(err)
+	}
+	addrA, addrB := testSinglePassAddr(1), testSinglePassAddr(2)
+	sdb.CreateAccount(addrA, corepb.AccountType_Normal)
+	sdb.AddBalance(addrA, 10_000)
+	sdb.CreateAccount(addrB, corepb.AccountType_Normal)
+	sdb.AddBalance(addrB, 10_000)
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	return db, sdb, addrA, addrB
+}
+
+func TestDomainChangeStageSinglePassFailClosedGuards(t *testing.T) {
+	txRange := &rawdb.StateTxRange{
+		BlockNum:   2,
+		BlockHash:  tcommon.HexToHash("0x02"),
+		BeginTxNum: 10,
+		EndTxNum:   20,
+	}
+	singleCfg := DefaultStateDomainChangePublicationConfig()
+	singleCfg.SinglePassCommit = true
+
+	t.Run("reject_from_mark_and_mid_block_copy_and_terminal_flush", func(t *testing.T) {
+		db, sdb, addrA, _ := newSinglePassSeededState(t)
+		if _, err := sdb.BeginDomainChangeStageFromMarkWithConfig(db, txRange, 0, singleCfg); err == nil {
+			t.Fatal("expected BeginDomainChangeStageFromMarkWithConfig to reject SinglePassCommit")
+		}
+		stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, singleCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m0 := stage.JournalMark()
+		sdb.AddBalance(addrA, 10)
+		if err := stage.FlushOrdinal(m0, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sdb.Copy(); err == nil {
+			t.Fatal("expected Copy() to fail closed under active SinglePassCommit stage")
+		}
+		if _, err := sdb.CopyBlockExecutionBase(); err == nil {
+			t.Fatal("expected CopyBlockExecutionBase() to fail closed under active SinglePassCommit stage")
+		}
+		if _, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, DefaultStateDomainChangePublicationConfig()); err == nil {
+			t.Fatal("expected second BeginDomainChangeStageWithConfig to fail closed")
+		}
+		if _, err := sdb.BeginDomainChangeStageFromMark(db, txRange, 0); err == nil {
+			t.Fatal("expected BeginDomainChangeStageFromMark to fail closed")
+		}
+		if err := sdb.BeginDomainChangeJournalCaptureFromMark(db, txRange.BlockNum, txRange.BlockHash, txRange.BeginTxNum, txRange.EndTxNum, 0); err == nil {
+			t.Fatal("expected BeginDomainChangeJournalCaptureFromMark to fail closed")
+		}
+		if err := sdb.FlushDomainChangesSince(m0, 11); err == nil {
+			t.Fatal("expected direct FlushDomainChangesSince to fail closed")
+		}
+		if err := stage.FlushFinal(); err != nil {
+			t.Fatalf("first FlushFinal failed: %v", err)
+		}
+		if err := stage.FlushOrdinal(stage.JournalMark(), 1); err == nil {
+			t.Fatal("expected FlushOrdinal after terminal SinglePassCommit FlushFinal to fail closed")
+		}
+		if err := stage.FlushFinal(); err == nil {
+			t.Fatal("expected second FlushFinal on SinglePassCommit stage to fail closed")
+		}
+		if _, _, _, _, err := stage.CollectFinal(); err == nil {
+			t.Fatal("expected CollectFinal after terminal SinglePassCommit FlushFinal to fail closed")
+		}
+		if _, err := sdb.Copy(); err == nil {
+			t.Fatal("expected Copy() after SinglePassCommit FlushFinal before Commit to fail closed")
+		}
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatalf("Commit after SinglePassCommit FlushFinal failed: %v", err)
+		}
+		if _, err := sdb.Copy(); err != nil {
+			t.Fatalf("Copy() after Commit should succeed: %v", err)
+		}
+	})
+
+	t.Run("SP01_commit_before_collection_and_before_finalization_rejected", func(t *testing.T) {
+		db, sdb, addrA, _ := newSinglePassSeededState(t)
+		stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, singleCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Mutation without any collection at all.
+		sdb.AddBalance(addrA, 100)
+		if _, err := sdb.Commit(); err == nil {
+			t.Fatal("expected Commit before first collection to fail closed")
+		}
+		// Even after FlushOrdinal, Commit before FlushFinal/CollectFinal must fail closed.
+		if err := stage.FlushOrdinal(0, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sdb.Commit(); err == nil {
+			t.Fatal("expected Commit before FlushFinal/CollectFinal to fail closed")
+		}
+		if err := stage.FlushFinal(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatalf("Commit after FlushFinal should succeed: %v", err)
+		}
+	})
+
+	t.Run("SP01_mutation_after_finalization_rejected", func(t *testing.T) {
+		db, sdb, addrA, addrB := newSinglePassSeededState(t)
+		stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, singleCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sdb.AddBalance(addrA, 100)
+		if err := stage.FlushFinal(); err != nil {
+			t.Fatal(err)
+		}
+		sdb.AddBalance(addrB, 200)
+		if _, err := sdb.Commit(); err == nil {
+			t.Fatal("expected Commit after post-finalization journal mutation to fail closed")
+		}
+	})
+
+	t.Run("SP01_no_journal_mutation_after_finalization_rejected", func(t *testing.T) {
+		db, sdb, addrA, addrB := newSinglePassSeededState(t)
+		stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, singleCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sdb.AddBalance(addrA, 100)
+		if err := stage.FlushFinal(); err != nil {
+			t.Fatal(err)
+		}
+		sdb.AddAllowanceFinalReward(addrB, 50)
+		if _, err := sdb.Commit(); err == nil {
+			t.Fatal("expected Commit after post-finalization no-journal mutation to fail closed")
+		}
+	})
+
+	t.Run("SP02_nil_writer_during_active_and_after_finalization_rejected", func(t *testing.T) {
+		db, sdb, addrA, _ := newSinglePassSeededState(t)
+		stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, singleCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sdb.AddBalance(addrA, 100)
+		sdb.SetDomainChangeSetWriter(nil, 0, tcommon.Hash{})
+		if err := sdb.FlushDomainChangesSince(0, 10); err == nil {
+			t.Fatal("expected FlushDomainChangesSince to fail closed even after nil writer reset")
+		}
+		if err := sdb.FlushPendingDomainChanges(10); err == nil {
+			t.Fatal("expected FlushPendingDomainChanges to fail closed even after nil writer reset")
+		}
+		if err := stage.FlushFinal(); err == nil {
+			t.Fatal("expected FlushFinal after nil writer reset to fail closed")
+		}
+		if _, err := sdb.Commit(); err == nil {
+			t.Fatal("expected Commit after mid-stage nil writer reset to fail closed")
+		}
+
+		// Also verify nil writer AFTER successful FlushFinal.
+		db2, sdb2, addrA2, _ := newSinglePassSeededState(t)
+		stage2, err := sdb2.BeginDomainChangeStageWithConfig(db2, txRange, singleCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sdb2.AddBalance(addrA2, 100)
+		if err := stage2.FlushFinal(); err != nil {
+			t.Fatal(err)
+		}
+		sdb2.SetDomainChangeSetWriter(nil, 0, tcommon.Hash{})
+		if _, err := sdb2.Commit(); err == nil {
+			t.Fatal("expected Commit after post-finalization nil writer reset to fail closed")
+		}
+	})
+
+	t.Run("SP02_commit_failure_before_resetJournal_preserves_restrictions", func(t *testing.T) {
+		db, sdb, addrA, _ := newSinglePassSeededState(t)
+		stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, singleCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sdb.AddBalance(addrA, 100)
+		if err := stage.FlushFinal(); err != nil {
+			t.Fatal(err)
+		}
+		injected := errors.New("injected FlushLatestDomain failure")
+		_, _, err = sdb.CommitWithStatsOptions(CommitOptions{
+			FlushLatestDomain: func() error { return injected },
+		})
+		if !errors.Is(err, injected) {
+			t.Fatalf("expected injected FlushLatestDomain error, got: %v", err)
+		}
+		// Retry Commit must fail closed (single-pass capture lost / writer stale).
+		if _, err := sdb.Commit(); err == nil {
+			t.Fatal("expected second Commit after failed Commit to fail closed")
+		}
+		if _, err := sdb.Copy(); err == nil {
+			t.Fatal("expected Copy() after failed Commit to remain blocked")
+		}
+		if _, err := sdb.BeginDomainChangeStageFromMark(db, txRange, 0); err == nil {
+			t.Fatal("expected BeginDomainChangeStageFromMark after failed Commit to remain blocked")
+		}
+	})
+
+	t.Run("SP04_revert_below_accepted_ordinal_and_finalized_checkpoint", func(t *testing.T) {
+		db, sdb, addrA, _ := newSinglePassSeededState(t)
+		stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, singleCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapBefore := sdb.Snapshot()
+		sdb.AddBalance(addrA, 100)
+		if err := stage.FlushOrdinal(0, 0); err != nil {
+			t.Fatal(err)
+		}
+		sdb.RevertToSnapshot(snapBefore)
+		if err := stage.FlushFinal(); err == nil {
+			t.Fatal("expected FlushFinal after revert below accepted ordinal to fail")
+		}
+		if _, err := sdb.Copy(); err == nil {
+			t.Fatal("expected Copy after revert below accepted ordinal to fail")
+		}
+		if _, err := sdb.Commit(); err == nil {
+			t.Fatal("expected Commit after revert below accepted ordinal to fail")
+		}
+
+		// Revert below finalized checkpoint.
+		db2, sdb2, addrA2, _ := newSinglePassSeededState(t)
+		stage2, err := sdb2.BeginDomainChangeStageWithConfig(db2, txRange, singleCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapBefore2 := sdb2.Snapshot()
+		sdb2.AddBalance(addrA2, 100)
+		if err := stage2.FlushFinal(); err != nil {
+			t.Fatal(err)
+		}
+		sdb2.RevertToSnapshot(snapBefore2)
+		if _, err := sdb2.BeginDomainChangeStageFromMark(db2, txRange, 0); err == nil {
+			t.Fatal("expected reconstruction after revert below finalized single-pass checkpoint to fail")
+		}
+		if _, err := sdb2.Commit(); err == nil {
+			t.Fatal("expected Commit after revert below finalized single-pass checkpoint to fail")
+		}
+	})
+
+	t.Run("SP04_partial_write_and_posting_failure_retry_ownership", func(t *testing.T) {
+		for _, failPosting := range []bool{false, true} {
+			db, sdb, addrA, _ := newSinglePassSeededState(t)
+			cfg := DefaultStateDomainChangePublicationConfig()
+			cfg.SinglePassCommit = true
+			origWriteBlock := cfg.WriteBlock
+			origWritePosting := cfg.WritePostingIndex
+			failOnce := true
+			if !failPosting {
+				cfg.WriteBlock = func(w ethdb.KeyValueWriter, changes []*rawdb.StateDomainChange) error {
+					if failOnce {
+						failOnce = false
+						return errors.New("injected WriteBlock failure")
+					}
+					return origWriteBlock(w, changes)
+				}
+			} else {
+				cfg.WritePostingIndex = func(w ethdb.KeyValueWriter, ch *rawdb.StateDomainChange) error {
+					if failOnce {
+						failOnce = false
+						return errors.New("injected WritePostingIndex failure")
+					}
+					return origWritePosting(w, ch)
+				}
+			}
+
+			stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m0 := stage.JournalMark()
+			sdb.AddBalance(addrA, 100)
+			if err := stage.FlushOrdinal(m0, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := stage.FlushFinal(); err == nil {
+				t.Fatalf("failPosting=%v expected first FlushFinal to fail", failPosting)
+			}
+			// CollectFinal after partial publication failure must fail closed.
+			if _, _, _, _, err := stage.CollectFinal(); err == nil {
+				t.Fatalf("failPosting=%v expected CollectFinal after partial FlushFinal failure to fail", failPosting)
+			}
+			// Unchanged FlushFinal retry must succeed cleanly.
+			if err := stage.FlushFinal(); err != nil {
+				t.Fatalf("failPosting=%v unchanged FlushFinal retry failed: %v", failPosting, err)
+			}
+			if _, err := sdb.Commit(); err != nil {
+				t.Fatalf("failPosting=%v Commit after retry failed: %v", failPosting, err)
+			}
+			if rows := readPersistedBlockChanges(t, db, txRange.BlockNum); len(rows) == 0 {
+				t.Fatalf("failPosting=%v expected persisted rows after retry", failPosting)
+			}
+		}
+
+		// Retry after intervening mutation must be rejected.
+		db, sdb, addrA, addrB := newSinglePassSeededState(t)
+		cfg := DefaultStateDomainChangePublicationConfig()
+		cfg.SinglePassCommit = true
+		origWriteBlock := cfg.WriteBlock
+		failOnce := true
+		cfg.WriteBlock = func(w ethdb.KeyValueWriter, changes []*rawdb.StateDomainChange) error {
+			if failOnce {
+				failOnce = false
+				return errors.New("injected WriteBlock failure")
+			}
+			return origWriteBlock(w, changes)
+		}
+		stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sdb.AddBalance(addrA, 100)
+		if err := stage.FlushFinal(); err == nil {
+			t.Fatal("expected first FlushFinal to fail")
+		}
+		sdb.AddBalance(addrB, 50)
+		if err := stage.FlushFinal(); err == nil {
+			t.Fatal("expected FlushFinal retry after intervening mutation to be rejected")
+		}
+	})
+
+	t.Run("SP04_zero_row_and_no_journal_only_finalization", func(t *testing.T) {
+		// Zero-row finalization: terminal, valid checkpoint, Commit succeeds.
+		db, sdb, _, _ := newSinglePassSeededState(t)
+		stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, singleCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stage.FlushFinal(); err != nil {
+			t.Fatalf("zero-row FlushFinal failed: %v", err)
+		}
+		if err := stage.FlushFinal(); err == nil {
+			t.Fatal("expected second FlushFinal after zero-row finalization to fail")
+		}
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatalf("Commit after zero-row FlushFinal failed: %v", err)
+		}
+
+		// No-journal-only flush (e.g. AddAllowanceFinalReward with zero net balance delta? Use non-zero final reward).
+		db2, sdb2, addrA2, _ := newSinglePassSeededState(t)
+		stage2, err := sdb2.BeginDomainChangeStageWithConfig(db2, txRange, singleCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sdb2.AddAllowanceFinalReward(addrA2, 0)
+		if err := stage2.FlushOrdinal(stage2.JournalMark(), 0); err != nil {
+			t.Fatalf("no-journal zero-row FlushOrdinal failed: %v", err)
+		}
+		if !sdb2.domainCaptureHasUnpublishedStage {
+			t.Fatal("expected no-journal zero-row flush to establish unpublished-stage ownership")
+		}
+		if err := stage2.FlushFinal(); err != nil {
+			t.Fatalf("no-journal zero-row FlushFinal failed: %v", err)
+		}
+		if !sdb2.domainCapturePublishedNoJournal {
+			t.Fatal("expected no-journal zero-row FlushFinal to latch domainCapturePublishedNoJournal")
+		}
+		if _, err := sdb2.Commit(); err != nil {
+			t.Fatalf("Commit after no-journal zero-row FlushFinal failed: %v", err)
+		}
+	})
+
+	t.Run("SP_R2_01_forward_journal_gap_rejected", func(t *testing.T) {
+		db, sdb, addrA, addrB := newSinglePassSeededState(t)
+		stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, singleCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sdb.AddBalance(addrA, 100)
+		gapMark := stage.JournalMark()
+		sdb.AddBalance(addrB, 200)
+		if err := stage.FlushOrdinal(gapMark, 0); err == nil {
+			t.Fatal("expected FlushOrdinal with forward journal gap to fail closed in single-pass mode")
+		}
+		// Contiguous collection from mark 0 must still succeed and capture both A and B.
+		if err := stage.FlushOrdinal(0, 0); err != nil {
+			t.Fatalf("contiguous FlushOrdinal(0, 0) failed: %v", err)
+		}
+		if err := stage.FlushFinal(); err != nil {
+			t.Fatalf("FlushFinal failed: %v", err)
+		}
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatalf("Commit failed: %v", err)
+		}
+		rows := readPersistedBlockChanges(t, db, txRange.BlockNum)
+		var sawA, sawB bool
+		for _, row := range rows {
+			if row.FlatDomain == rawdb.StateFlatDomainAccountLatest {
+				if row.Owner == addrA {
+					sawA = true
+				}
+				if row.Owner == addrB {
+					sawB = true
+				}
+			}
+		}
+		if !sawA || !sawB {
+			t.Fatalf("expected both addrA and addrB in persisted history, got sawA=%v sawB=%v", sawA, sawB)
+		}
+	})
+
+	t.Run("SP_R2_02_tx_range_widening_and_post_finalization_txnum_rejected", func(t *testing.T) {
+		db := ethrawdb.NewMemoryDatabase()
+		sdb, err := New(tcommon.Hash{}, NewDatabase(db))
+		if err != nil {
+			t.Fatal(err)
+		}
+		contractAddr := testSinglePassAddr(40)
+		sdb.CreateAccount(contractAddr, corepb.AccountType_Contract)
+		sdb.SetContract(contractAddr, &contractpb.SmartContract{
+			ContractAddress: contractAddr.Bytes(),
+			Name:            "C",
+			Abi: &contractpb.SmartContract_ABI{
+				Entrys: []*contractpb.SmartContract_ABI_Entry{{Name: "foo", Type: contractpb.SmartContract_ABI_Entry_Function}},
+			},
+		})
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatal(err)
+		}
+
+		stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, singleCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sdb.SetContract(contractAddr, nil)
+		sdb.SetDomainChangeTxNum(txRange.EndTxNum + 1)
+		if err := stage.FlushFinal(); err == nil {
+			t.Fatal("expected FlushFinal to fail after out-of-range SetDomainChangeTxNum")
+		}
+		// Subsequent in-range SetDomainChangeTxNum must not clear the latched error.
+		sdb.SetDomainChangeTxNum(txRange.EndTxNum)
+		if err := stage.FlushFinal(); err == nil {
+			t.Fatal("expected latched single-pass txNum error to remain sticky")
+		}
+		if _, err := sdb.Commit(); err == nil {
+			t.Fatal("expected Commit to fail closed after out-of-range SetDomainChangeTxNum")
+		}
+
+		// Also verify SetDomainChangeTxNum after finalization blocks Commit.
+		db2, sdb2, addrA2, _ := newSinglePassSeededState(t)
+		stage2, err := sdb2.BeginDomainChangeStageWithConfig(db2, txRange, singleCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sdb2.AddBalance(addrA2, 50)
+		if err := stage2.FlushFinal(); err != nil {
+			t.Fatalf("FlushFinal: %v", err)
+		}
+		sdb2.SetDomainChangeTxNum(txRange.BeginTxNum)
+		if _, err := sdb2.Commit(); err == nil {
+			t.Fatal("expected Commit to fail closed after post-finalization SetDomainChangeTxNum")
+		}
+	})
+
+	t.Run("SP_R2_03_live_account_mutation_after_finalization_blocked_or_isolated", func(t *testing.T) {
+		// Case 1: Post-finalization GetAccount returns an isolated copy so
+		// mutating it cannot corrupt finalized account post-images or history.
+		db, sdb, addrA, _ := newSinglePassSeededState(t)
+		origBal := sdb.GetBalance(addrA)
+		stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, singleCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sdb.AddAllowanceFinalReward(addrA, 0)
+		if err := stage.FlushFinal(); err != nil {
+			t.Fatalf("FlushFinal: %v", err)
+		}
+		sdb.GetAccount(addrA).SetBalance(12345)
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatalf("Commit failed after mutating copied post-finalization GetAccount: %v", err)
+		}
+		if got := sdb.GetBalance(addrA); got != origBal {
+			t.Fatalf("in-memory balance drifted after post-finalization GetAccount mutation: got=%d want=%d", got, origBal)
+		}
+		reopened, err := New(tcommon.Hash{}, NewDatabase(db))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := reopened.GetBalance(addrA); got != origBal {
+			t.Fatalf("persisted balance drifted after post-finalization GetAccount mutation: got=%d want=%d", got, origBal)
+		}
+
+		// Case 2: A live pointer captured BEFORE FlushFinal and mutated AFTER
+		// FlushFinal must be detected and rejected fail-closed at Commit.
+		db2, sdb2, addrA2, _ := newSinglePassSeededState(t)
+		stage2, err := sdb2.BeginDomainChangeStageWithConfig(db2, txRange, singleCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sdb2.AddAllowanceFinalReward(addrA2, 0)
+		leaked := sdb2.GetAccount(addrA2)
+		if err := stage2.FlushFinal(); err != nil {
+			t.Fatalf("FlushFinal: %v", err)
+		}
+		leaked.SetBalance(12345)
+		if _, err := sdb2.Commit(); err == nil {
+			t.Fatal("expected Commit to fail closed when pre-finalization live account reference is mutated after FlushFinal")
+		}
+	})
+
+	t.Run("SP_R3_01_revert_across_nonzero_initial_capture_mark_and_regrow_rejected", func(t *testing.T) {
+		db, sdb, addrA, _ := newSinglePassSeededState(t)
+		snap := sdb.Snapshot()
+		// Append a pre-stage journal entry so the stage begins at nonzero mark 1.
+		sdb.SetTransientState(addrA, tcommon.BytesToHash([]byte{0x01}), tcommon.BytesToHash([]byte{0xaa}))
+		if got := sdb.DomainChangeJournalMark(); got != 1 {
+			t.Fatalf("expected journal mark 1 before stage start, got %d", got)
+		}
+		stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, singleCfg)
+		if err != nil {
+			t.Fatalf("BeginDomainChangeStageWithConfig: %v", err)
+		}
+		// Revert across the initial capture boundary (1 -> 0) and regrow the
+		// journal back to length 1 with a durable KV mutation on an existing account.
+		sdb.RevertToSnapshot(snap)
+		sdb.SetAccountKV(addrA, kvdomains.AccountAssetV2, []byte("1000001"), []byte{9, 9, 9})
+		if err := stage.FlushOrdinal(1, 0); err == nil {
+			t.Fatal("expected FlushOrdinal after rollback across initial single-pass capture mark to fail closed")
+		}
+		if err := stage.FlushFinal(); err == nil {
+			t.Fatal("expected FlushFinal after rollback across initial single-pass capture mark to fail closed")
+		}
+		if _, err := sdb.Commit(); err == nil {
+			t.Fatal("expected Commit after rollback across initial single-pass capture mark to fail closed")
+		}
+	})
+
+	t.Run("SP_R3_02_cached_accountProto_mutation_detected_on_FlushFinal_and_CollectFinal", func(t *testing.T) {
+		for _, useCollectFinal := range []bool{false, true} {
+			db, sdb, addrA, _ := newSinglePassSeededState(t)
+			stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, singleCfg)
+			if err != nil {
+				t.Fatalf("collectFinal=%v BeginDomainChangeStageWithConfig: %v", useCollectFinal, err)
+			}
+			leaked := sdb.GetAccount(addrA)
+			// SetCode populates/retains obj.accountProto while marking codeDirty.
+			sdb.SetCode(addrA, []byte{0x00})
+			if obj := sdb.getStateObject(addrA); obj == nil || obj.accountProto == nil {
+				t.Fatalf("collectFinal=%v expected SetCode to leave cached accountProto populated", useCollectFinal)
+			}
+			if useCollectFinal {
+				_, _, release, ok, err := stage.CollectFinal()
+				if err != nil || !ok {
+					t.Fatalf("collectFinal=true CollectFinal failed: ok=%v err=%v", ok, err)
+				}
+				if release != nil {
+					release()
+				}
+			} else {
+				if err := stage.FlushFinal(); err != nil {
+					t.Fatalf("collectFinal=false FlushFinal failed: %v", err)
+				}
+			}
+			leaked.SetBalance(12345)
+			if _, err := sdb.Commit(); err == nil {
+				t.Fatalf("collectFinal=%v expected Commit to detect live account mutation even with cached accountProto", useCollectFinal)
+			}
+		}
+	})
+}
+
+func BenchmarkDomainChangeStageCollectFinal(b *testing.B) {
+	for _, tc := range []struct {
+		name       string
+		singlePass bool
+	}{
+		{"Default", false},
+		{"SinglePass", true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			db := ethrawdb.NewMemoryDatabase()
+			sdb, err := New(tcommon.Hash{}, NewDatabase(db))
+			if err != nil {
+				b.Fatal(err)
+			}
+			const numAccts = 256
+			for i := 0; i < numAccts; i++ {
+				addr := testSinglePassAddr(i)
+				sdb.CreateAccount(addr, corepb.AccountType_Normal)
+				sdb.AddBalance(addr, 1_000_000_000)
+				sdb.SetAccountKV(addr, kvdomains.AccountAssetV2, []byte("1000001"), []byte{0, 0, 0, 0, 0, 0, 0, 1})
+			}
+			if _, err := sdb.Commit(); err != nil {
+				b.Fatal(err)
+			}
+			cfg := DefaultStateDomainChangePublicationConfig()
+			cfg.SinglePassCommit = tc.singlePass
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				txRange := &rawdb.StateTxRange{
+					BlockNum:   uint64(i + 2),
+					BlockHash:  tcommon.BytesToHash(binary.BigEndian.AppendUint64(nil, uint64(i+2))),
+					BeginTxNum: uint64(i*250 + 1),
+					EndTxNum:   uint64((i + 1) * 250),
+				}
+				stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, cfg)
+				if err != nil {
+					b.Fatal(err)
+				}
+				for txIdx := 0; txIdx < 200; txIdx++ {
+					m := stage.JournalMark()
+					from := testSinglePassAddr(txIdx % numAccts)
+					to := testSinglePassAddr((txIdx + 1) % numAccts)
+					sdb.SubBalance(from, 1)
+					sdb.AddBalance(to, 1)
+					if txIdx%2 == 0 {
+						sdb.SetAccountKV(from, kvdomains.AccountAssetV2, []byte("1000001"), []byte{0, 0, 0, 0, 0, 0, byte(i), byte(txIdx)})
+					}
+					if err := stage.FlushOrdinal(m, uint64(txIdx)); err != nil {
+						b.Fatal(err)
+					}
+				}
+				_, _, release, ok, err := stage.CollectFinal()
+				if err != nil || !ok {
+					b.Fatalf("CollectFinal: ok=%v err=%v", ok, err)
+				}
+				if release != nil {
+					release()
+				}
+				if _, err := sdb.Commit(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

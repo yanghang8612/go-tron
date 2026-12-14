@@ -418,8 +418,10 @@ func (a *Accumulator) Insert(raw []byte) error {
 		a.num.Set(n)
 		return nil
 	}
-	a.product.Mul(&a.num, n)
-	a.reduction.reduceProduct(&a.product)
+	if !mulMod3072Big(&a.product, &a.num, n) {
+		a.product.Mul(&a.num, n)
+		a.reduction.reduceProduct(&a.product)
+	}
 	// Move the two exclusively owned limb buffers; no reference to either
 	// field survives this move. This is not a general shallow-copy operation.
 	a.num, a.product = a.product, a.num
@@ -437,8 +439,10 @@ func (a *Accumulator) Remove(raw []byte) error {
 		a.den.Set(n)
 		return nil
 	}
-	a.product.Mul(&a.den, n)
-	a.reduction.reduceProduct(&a.product)
+	if !mulMod3072Big(&a.product, &a.den, n) {
+		a.product.Mul(&a.den, n)
+		a.reduction.reduceProduct(&a.product)
+	}
 	a.den, a.product = a.product, a.den
 	return nil
 }
@@ -457,8 +461,10 @@ func (a *Accumulator) Combine(other *Accumulator) error {
 		if isBigOne(&a.num) {
 			a.num.Set(&other.num)
 		} else {
-			a.product.Mul(&a.num, &other.num)
-			a.reduction.reduceProduct(&a.product)
+			if !mulMod3072Big(&a.product, &a.num, &other.num) {
+				a.product.Mul(&a.num, &other.num)
+				a.reduction.reduceProduct(&a.product)
+			}
 			a.num, a.product = a.product, a.num
 		}
 	}
@@ -466,8 +472,10 @@ func (a *Accumulator) Combine(other *Accumulator) error {
 		if isBigOne(&a.den) {
 			a.den.Set(&other.den)
 		} else {
-			a.product.Mul(&a.den, &other.den)
-			a.reduction.reduceProduct(&a.product)
+			if !mulMod3072Big(&a.product, &a.den, &other.den) {
+				a.product.Mul(&a.den, &other.den)
+				a.reduction.reduceProduct(&a.product)
+			}
 			a.den, a.product = a.product, a.den
 		}
 	}
@@ -496,10 +504,12 @@ func (a *Accumulator) Finalize() (Finalized, error) {
 	if sc.inv.ModInverse(&a.den, modulus) == nil {
 		return out, errState
 	}
-	sc.prod.Mul(&a.num, &sc.inv)
-	// Finalize is observational: never mutate the accumulator's scratch or
-	// field elements, and never share temporary storage with its parent.
-	sc.red.reduceProduct(&sc.prod)
+	if !mulMod3072Big(&sc.prod, &a.num, &sc.inv) {
+		sc.prod.Mul(&a.num, &sc.inv)
+		// Finalize is observational: never mutate the accumulator's scratch or
+		// field elements, and never share temporary storage with its parent.
+		sc.red.reduceProduct(&sc.prod)
+	}
 	if sc.prod.Sign() == 0 {
 		return out, errState
 	}

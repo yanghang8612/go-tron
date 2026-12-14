@@ -2057,6 +2057,9 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 			bc.clearRewardAccountCache()
 		}
 	}()
+	parallelTransfers := bc.parallelTransfers && !bc.speculativeSafetyDisabled.Load()
+	parallelVM := bc.parallelVM && !bc.speculativeSafetyDisabled.Load()
+	shadowSample := bc.shadowSample
 	var domainChangeStage *state.DomainChangeStage
 	var historyStagingHasher *rawdb.HistoryStagingBlockHasher
 	if historyEnabled {
@@ -2065,6 +2068,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 			historyStagingHasher = rawdb.NewHistoryStagingBlockHasher(block.Number())
 			stageWriter = &historyStagingRecordingWriter{Buffer: bc.buffer, hasher: historyStagingHasher}
 		}
+		plan.singlePassDomainStage = !parallelTransfers && !parallelVM && !shadowSample
 		domainChangeStage, err = plan.BeginDomainChangeStage(stageWriter)
 		if err != nil {
 			return fmt.Errorf("begin domain change stage: %w", err)
@@ -2079,9 +2083,9 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	deferTxLookup := plan.deferTransactionLookup
 	processorOptions := processBlockOptions{
 		canonicalStorageReadScope:      true,
-		parallelTransfers:              bc.parallelTransfers && !bc.speculativeSafetyDisabled.Load(),
-		parallelVM:                     bc.parallelVM && !bc.speculativeSafetyDisabled.Load(),
-		shadowSample:                   bc.shadowSample,
+		parallelTransfers:              parallelTransfers,
+		parallelVM:                     parallelVM,
+		shadowSample:                   shadowSample,
 		captureBalanceTrace:            balanceTraceEnabled,
 		speculativePostOracleTestHook:  bc.speculativePostOracleTestHook,
 		speculativePreOracleTestHook:   bc.speculativePreOracleTestHook,

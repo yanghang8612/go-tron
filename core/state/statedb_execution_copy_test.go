@@ -108,6 +108,7 @@ func TestStateDBCopyTopLevelFieldPolicy(t *testing.T) {
 		"domainCaptureUnpublishedStageEpoch":           "reset-temporal-capture",
 		"domainCaptureActiveStage":                     "reset-temporal-capture",
 		"domainCaptureActiveStageRev":                  "reset-temporal-capture",
+		"domainCaptureSinglePassActive":                "reset-temporal-capture",
 		"domainCapturePendingPackedTransfer":           "reset-temporal-capture",
 		"domainPublishCheckpoint":                      "reset-temporal-capture",
 		"domainCaptureStaleFast":                       "deep-copy",

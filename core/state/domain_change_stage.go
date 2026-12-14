@@ -22,6 +22,9 @@ type DomainChangeStage struct {
 	captureEpoch            uint64
 	stageRev                uint64
 	finalized               bool
+	singlePassCommit        bool
+	singlePassHadNoJournal  bool
+	singlePassExpectedMark  int
 	failedPublishRetryReady bool
 	failedPublishStageRev   uint64
 	failedPublishPendingLen int
@@ -40,6 +43,9 @@ func (s *StateDB) BeginDomainChangeStage(writer ethdb.KeyValueWriter, txRange *r
 func (s *StateDB) BeginDomainChangeStageWithConfig(writer ethdb.KeyValueWriter, txRange *rawdb.StateTxRange, cfg StateDomainChangePublicationConfig) (*DomainChangeStage, error) {
 	if s == nil || writer == nil || txRange == nil {
 		return nil, nil
+	}
+	if s.domainCaptureSinglePassActive || s.domainPublishCheckpoint.singlePassOnly {
+		return nil, fmt.Errorf("state domain change stage: cannot start a new stage after single-pass commit stage; commit or reset StateDB first")
 	}
 	if txRange.EndTxNum < txRange.BeginTxNum {
 		return nil, fmt.Errorf("state domain change stage: invalid tx range for block %d: [%d,%d]", txRange.BlockNum, txRange.BeginTxNum, txRange.EndTxNum)
@@ -114,6 +120,9 @@ func (s *StateDB) BeginDomainChangeStageWithConfig(writer ethdb.KeyValueWriter, 
 		return nil, err
 	}
 	if inheritCopiedPrefix {
+		if cfg.SinglePassCommit {
+			return nil, fmt.Errorf("state domain change stage: SinglePassCommit is unsupported when continuing a copied published prefix for block %d", txRange.BlockNum)
+		}
 		if s.journal.length() > 0 {
 			return nil, fmt.Errorf("state domain change stage: copied block %d has surviving journal entries (len=%d) over published prefix; use BeginDomainChangeStageFromMark", txRange.BlockNum, s.journal.length())
 		}
@@ -131,14 +140,28 @@ func (s *StateDB) BeginDomainChangeStageWithConfig(writer ethdb.KeyValueWriter, 
 		return st, nil
 	}
 	s.BeginDomainChangeJournalCapture(writer, txRange.BlockNum, tcommon.Hash(txRange.BlockHash), txRange.BeginTxNum, txRange.EndTxNum)
+	var pending []*rawdb.StateDomainChange
+	if span := txRange.EndTxNum - txRange.BeginTxNum; span > 0 {
+		pendingCap := 2048
+		if span < 1024 {
+			pendingCap = int((span + 1) * 2)
+		}
+		pending = make([]*rawdb.StateDomainChange, 0, pendingCap)
+	}
 	st := &DomainChangeStage{
-		state:        s,
-		publisher:    NewStateDomainChangeRunner(writer, cfg),
-		tx:           *txRange,
-		captureEpoch: s.captureEpoch,
+		state:                  s,
+		publisher:              NewStateDomainChangeRunner(writer, cfg),
+		tx:                     *txRange,
+		pending:                pending,
+		captureEpoch:           s.captureEpoch,
+		singlePassCommit:       cfg.SinglePassCommit,
+		singlePassExpectedMark: s.changeSet.journalMark,
 	}
 	s.domainCaptureActiveStage = st
 	s.domainCaptureActiveStageRev = 0
+	if cfg.SinglePassCommit {
+		s.domainCaptureSinglePassActive = true
+	}
 	return st, nil
 }
 
@@ -152,6 +175,12 @@ func (s *StateDB) BeginDomainChangeStageFromMark(writer ethdb.KeyValueWriter, tx
 func (s *StateDB) BeginDomainChangeStageFromMarkWithConfig(writer ethdb.KeyValueWriter, txRange *rawdb.StateTxRange, startMark int, cfg StateDomainChangePublicationConfig) (*DomainChangeStage, error) {
 	if s == nil || writer == nil || txRange == nil {
 		return nil, nil
+	}
+	if cfg.SinglePassCommit {
+		return nil, fmt.Errorf("state domain change stage: SinglePassCommit is unsupported with BeginDomainChangeStageFromMark")
+	}
+	if s.domainCaptureSinglePassActive || s.domainPublishCheckpoint.singlePassOnly {
+		return nil, fmt.Errorf("state domain change stage: cannot start a new stage after single-pass commit stage; commit or reset StateDB first")
 	}
 	if txRange.EndTxNum < txRange.BeginTxNum {
 		return nil, fmt.Errorf("state domain change stage: invalid tx range for block %d: [%d,%d]", txRange.BlockNum, txRange.BeginTxNum, txRange.EndTxNum)
@@ -175,7 +204,7 @@ func (s *DomainChangeStage) checkActive() error {
 		return nil
 	}
 	if s.finalized {
-		return fmt.Errorf("state domain change stage: handle already finalized by CollectFinal")
+		return fmt.Errorf("state domain change stage: handle already finalized")
 	}
 	// R21-P2-01 / R22-P2-02: Enforce unique active pointer ownership AND
 	// matching stage revision against StateDB so neither a value copy
@@ -204,6 +233,14 @@ func (s *DomainChangeStage) checkActive() error {
 	}
 	if s.state.changeSet.invalidTxNumErr != nil {
 		return s.state.changeSet.invalidTxNumErr
+	}
+	if s.singlePassCommit && (s.state.changeSet.blockNum != s.tx.BlockNum ||
+		s.state.changeSet.blockHash != tcommon.Hash(s.tx.BlockHash) ||
+		s.state.changeSet.beginTxNum != s.tx.BeginTxNum ||
+		s.state.changeSet.endTxNum != s.tx.EndTxNum) {
+		return fmt.Errorf("state domain change stage: single-pass planned range [%d,%d] for block %d does not match active capture range [%d,%d] for block %d",
+			s.tx.BeginTxNum, s.tx.EndTxNum, s.tx.BlockNum,
+			s.state.changeSet.beginTxNum, s.state.changeSet.endTxNum, s.state.changeSet.blockNum)
 	}
 	return nil
 }
@@ -295,7 +332,17 @@ func (s *DomainChangeStage) FlushFinal() error {
 		s.state.domainCaptureUnpublishedStageStartMark = 0
 		s.state.domainCaptureUnpublishedStageEpoch = 0
 		s.state.clearStageRetainedNoJournalTouches()
-		s.state.recordDomainPublishCheckpoint(isPacked, false, nil, 0, false, deltas)
+		if s.singlePassCommit {
+			hadNoJournal := s.singlePassHadNoJournal
+			s.singlePassHadNoJournal = false
+			s.finalized = true
+			s.state.captureEpoch++
+			s.state.domainCaptureActiveStage = nil
+			s.state.domainCaptureActiveStageRev = 0
+			s.state.recordSinglePassDomainPublishCheckpoint(isPacked, false, hadNoJournal, s.tx.BeginTxNum, s.tx.EndTxNum, 0, false)
+		} else {
+			s.state.recordDomainPublishCheckpoint(isPacked, false, nil, 0, false, deltas)
+		}
 		return nil
 	}
 	if s.publisher == nil {
@@ -369,7 +416,17 @@ func (s *DomainChangeStage) FlushFinal() error {
 	s.state.domainCaptureUnpublishedStageStartMark = 0
 	s.state.domainCaptureUnpublishedStageEpoch = 0
 	s.state.clearStageRetainedNoJournalTouches()
-	s.state.recordDomainPublishCheckpoint(isPacked, true, newSuffix, lastTxNum, hasLastTxNum, deltas)
+	if s.singlePassCommit {
+		hadNoJournal := s.singlePassHadNoJournal
+		s.singlePassHadNoJournal = false
+		s.finalized = true
+		s.state.captureEpoch++
+		s.state.domainCaptureActiveStage = nil
+		s.state.domainCaptureActiveStageRev = 0
+		s.state.recordSinglePassDomainPublishCheckpoint(isPacked, true, hadNoJournal, s.tx.BeginTxNum, s.tx.EndTxNum, lastTxNum, hasLastTxNum)
+	} else {
+		s.state.recordDomainPublishCheckpoint(isPacked, true, newSuffix, lastTxNum, hasLastTxNum, deltas)
+	}
 	return nil
 }
 
@@ -436,7 +493,13 @@ func (s *DomainChangeStage) CollectFinal() ([]*rawdb.StateDomainChange, StateDom
 	s.state.domainCaptureUnpublishedStageStartMark = 0
 	s.state.domainCaptureUnpublishedStageEpoch = 0
 	s.state.clearStageRetainedNoJournalTouches()
-	s.state.recordDomainPublishCheckpoint(isPacked, len(changes) > 0, newSuffix, lastTxNum, hasLastTxNum, deltas)
+	if s.singlePassCommit {
+		hadNoJournal := s.singlePassHadNoJournal
+		s.singlePassHadNoJournal = false
+		s.state.recordSinglePassDomainPublishCheckpoint(isPacked, len(changes) > 0, hadNoJournal, s.tx.BeginTxNum, s.tx.EndTxNum, lastTxNum, hasLastTxNum)
+	} else {
+		s.state.recordDomainPublishCheckpoint(isPacked, len(changes) > 0, newSuffix, lastTxNum, hasLastTxNum, deltas)
+	}
 	arena := s.state.detachDomainChangeArena()
 	var release func()
 	if arena != nil {
@@ -448,6 +511,17 @@ func (s *DomainChangeStage) CollectFinal() ([]*rawdb.StateDomainChange, StateDom
 func (s *DomainChangeStage) collectPending(mark int, txNum uint64) error {
 	if err := s.checkActive(); err != nil {
 		return err
+	}
+	if s.singlePassCommit {
+		if s.state.journal.length() < s.singlePassExpectedMark {
+			return fmt.Errorf("state domain change stage: single-pass journal length %d reverted below expected contiguous mark %d", s.state.journal.length(), s.singlePassExpectedMark)
+		}
+		if s.state.changeSet.journalMark != s.singlePassExpectedMark {
+			return fmt.Errorf("state domain change stage: single-pass capture journal mark %d does not match expected contiguous mark %d", s.state.changeSet.journalMark, s.singlePassExpectedMark)
+		}
+		if mark != s.singlePassExpectedMark {
+			return fmt.Errorf("state domain change stage: single-pass flush mark %d must equal expected contiguous mark %d", mark, s.singlePassExpectedMark)
+		}
 	}
 	if s.state.changeSet.enabled && !s.state.changeSet.captureAtCommit && (s.state.domainCaptureReconstructPending || s.state.changeSet.reconstructPrefixPending) && mark > s.state.domainCaptureReconstructStartMark {
 		return fmt.Errorf("state domain change stage: mark %d skips surviving reconstructed journal prefix starting at mark %d", mark, s.state.domainCaptureReconstructStartMark)
@@ -491,17 +565,27 @@ func (s *DomainChangeStage) collectPending(mark int, txNum uint64) error {
 	if len(s.state.copiedUnpublishedNoJournalKVs) > 0 {
 		s.state.domainStageRetainedCopiedUnpublishedKVs = append(s.state.domainStageRetainedCopiedUnpublishedKVs, s.state.copiedUnpublishedNoJournalKVs...)
 	}
-	delta := s.state.capturePendingFlushDeltaForCheckpoint()
-	s.state.finishDomainChangeFlush()
-	if delta != nil {
-		s.state.finalizeCapturedFlushDeltaEvictions(delta)
-		s.pendingDeltas = append(s.pendingDeltas, delta)
+	var hasMeaningfulDelta bool
+	if s.singlePassCommit {
+		if hadNoJournal {
+			s.singlePassHadNoJournal = true
+		}
+		hasMeaningfulDelta = s.state.hasMeaningfulPendingFlushDelta()
+		s.state.finishDomainChangeFlush()
+		s.singlePassExpectedMark = s.state.journal.length()
+	} else {
+		delta := s.state.capturePendingFlushDeltaForCheckpoint()
+		s.state.finishDomainChangeFlush()
+		if delta != nil {
+			s.state.finalizeCapturedFlushDeltaEvictions(delta)
+			s.pendingDeltas = append(s.pendingDeltas, delta)
+		}
+		// R19-P2-04 / R20-P1-03: Establish unpublished-stage ownership whenever
+		// rows were appended, no-journal inputs were consumed, OR a meaningful
+		// physical-KV/slot/owner delta was staged (preventing interleaved direct
+		// publication from racing ahead of a zero-row stage's pendingDeltas).
+		hasMeaningfulDelta = delta != nil && !isEmptyPublishedDeltas([]*domainPublishedDelta{delta})
 	}
-	// R19-P2-04 / R20-P1-03: Establish unpublished-stage ownership whenever
-	// rows were appended, no-journal inputs were consumed, OR a meaningful
-	// physical-KV/slot/owner delta was staged (preventing interleaved direct
-	// publication from racing ahead of a zero-row stage's pendingDeltas).
-	hasMeaningfulDelta := delta != nil && !isEmptyPublishedDeltas([]*domainPublishedDelta{delta})
 	if len(s.pending) > origLen || hadNoJournal || hasMeaningfulDelta {
 		s.state.domainCaptureActiveStageRev++
 		s.stageRev = s.state.domainCaptureActiveStageRev
@@ -548,6 +632,12 @@ type StateDomainChangePublicationConfig struct {
 	// Authoritative rows are still written and a hash-bound derived stage later
 	// rebuilds their posting frames in sorted order.
 	SkipPostingIndex bool
+	// SinglePassCommit marks a single-pass canonical block execution stage
+	// that will never mid-block Copy/CopyBlockExecutionBase or restart via
+	// BeginDomainChangeStageFromMark before Commit/resetJournal. It skips
+	// per-tx checkpoint delta cloning and block-final packed-row deep cloning
+	// while enforcing fail-closed guards against unexpected copy or restart.
+	SinglePassCommit bool
 }
 
 func DefaultStateDomainChangePublicationConfig() StateDomainChangePublicationConfig {

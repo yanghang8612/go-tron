@@ -69,6 +69,10 @@ type canonicalBlockExecution struct {
 	// propagate java-tron's BlockCapsule.isSwitch flag (clearing slot state
 	// without emitting PREPARE).
 	isForkSwitch bool
+	// singlePassDomainStage enables SinglePassCommit on DomainChangeStage when
+	// canonical execution will not invoke mid-block Copy/CopyBlockExecutionBase
+	// or same-block restart (i.e. speculative parallel/shadow execution is off).
+	singlePassDomainStage bool
 }
 
 type canonicalCommitResult struct {
@@ -106,6 +110,7 @@ func (p *canonicalBlockExecution) BeginDomainChangeStage(writer ethdb.KeyValueWr
 	}
 	cfg := state.DefaultStateDomainChangePublicationConfig()
 	cfg.SkipPostingIndex = p.deferStateHistoryIndex
+	cfg.SinglePassCommit = p.singlePassDomainStage
 	return p.state.BeginDomainChangeStageWithConfig(writer, p.txRange, cfg)
 }
 

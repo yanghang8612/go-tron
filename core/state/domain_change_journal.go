@@ -818,16 +818,29 @@ func (s *StateDB) clearPendingDomainChangeFlushState() {
 	if len(s.changeSet.pendingLiveOwnerMap) > 0 {
 		clear(s.changeSet.pendingLiveOwnerMap)
 	}
+	if len(s.changeSet.pendingSinglePassAccountHashes) > 0 {
+		clear(s.changeSet.pendingSinglePassAccountHashes)
+		s.changeSet.pendingSinglePassAccountHashes = s.changeSet.pendingSinglePassAccountHashes[:0]
+	}
 }
 
 func (s *StateDB) FlushDomainChangesSince(mark int, txNum uint64) error {
-	if s == nil || !s.changeSet.enabled || s.changeSet.captureAtCommit {
+	if s == nil {
+		return nil
+	}
+	if s.domainCaptureSinglePassActive || s.domainPublishCheckpoint.singlePassOnly {
+		return fmt.Errorf("state domain change capture: cannot directly publish while single-pass commit stage is active; commit or reset StateDB first")
+	}
+	if !s.changeSet.enabled || s.changeSet.captureAtCommit {
 		return nil
 	}
 	return s.publishDomainChangesSince(defaultStateDomainChangeRunner(s.changeSet.writer), mark, txNum)
 }
 
 func (s *StateDB) publishDomainChangesSince(publisher StateDomainChangePublisher, mark int, txNum uint64) error {
+	if s.domainCaptureSinglePassActive || s.domainPublishCheckpoint.singlePassOnly {
+		return fmt.Errorf("state domain change capture: cannot directly publish while single-pass commit stage is active; commit or reset StateDB first")
+	}
 	if s.changeSet.implicitInitErr != nil {
 		return s.changeSet.implicitInitErr
 	}
@@ -2804,6 +2817,11 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 	if err := s.Error(); err != nil {
 		return nil, err
 	}
+	prevInPreview := s.changeSet.inPreview
+	s.changeSet.inPreview = forPreview
+	defer func() {
+		s.changeSet.inPreview = prevInPreview
+	}()
 	if s.needContractMetaReconcile && s.transactionVersionedReader == nil {
 		if err := s.reconcileDirtyContractMetadata(); err != nil {
 			return nil, err
@@ -3303,6 +3321,16 @@ func (s *StateDB) finishDomainChangeFlush() {
 		if len(s.changeSet.pendingLiveOwnerMap) > 0 {
 			clear(s.changeSet.pendingLiveOwnerMap)
 		}
+	}
+	if len(s.changeSet.pendingSinglePassAccountHashes) > 0 {
+		if s.changeSet.flushedSinglePassAccountHashes == nil {
+			s.changeSet.flushedSinglePassAccountHashes = make(map[tcommon.Address]singlePassAccountHashState, len(s.changeSet.pendingSinglePassAccountHashes)*2)
+		}
+		for _, item := range s.changeSet.pendingSinglePassAccountHashes {
+			s.changeSet.flushedSinglePassAccountHashes[item.addr] = item.state
+		}
+		clear(s.changeSet.pendingSinglePassAccountHashes)
+		s.changeSet.pendingSinglePassAccountHashes = s.changeSet.pendingSinglePassAccountHashes[:0]
 	}
 	if len(s.changeSet.pendingProcessedDirtySynth) > 0 && len(s.changeSet.dirtySyntheticOwners) > 0 {
 		for _, item := range s.changeSet.pendingProcessedDirtySynth {
@@ -3950,6 +3978,12 @@ func (s *StateDB) emitSyntheticOwnerDisappearances(dst []*rawdb.StateDomainChang
 			Prev:       arena.copyBytes(st.envelope),
 			NextExists: false,
 			Next:       nil,
+		}
+		if s.domainCaptureSinglePassActive && !s.changeSet.inPreview {
+			s.changeSet.pendingSinglePassAccountHashes = append(s.changeSet.pendingSinglePassAccountHashes, pendingSinglePassAccountHash{
+				addr:  addr,
+				state: singlePassAccountHashState{},
+			})
 		}
 		dst = append(dst, s.prepareJournalDomainChange(accChange))
 		if st.hasGen {
@@ -5034,6 +5068,12 @@ func (s *StateDB) accountJournalDomainChange(touch accountDomainJournalTouch) (*
 	next, nextExist, rewindStart, rewindable, err := arena.appendAccountLatest(obj, true)
 	if err != nil {
 		return nil, err
+	}
+	if s.domainCaptureSinglePassActive && !s.changeSet.inPreview {
+		s.changeSet.pendingSinglePassAccountHashes = append(s.changeSet.pendingSinglePassAccountHashes, pendingSinglePassAccountHash{
+			addr:  touch.addr,
+			state: singlePassAccountLatestHash(nextExist, next),
+		})
 	}
 	if touch.prevExist == nextExist && (!nextExist || bytes.Equal(touch.prev, next)) {
 		arena.rewindByteSlab(rewindStart, rewindable)

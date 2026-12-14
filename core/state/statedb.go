@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"maps"
 	"math"
 	"reflect"
@@ -30,6 +31,8 @@ import (
 
 var (
 	ErrInsufficientBalance = errors.New("insufficient balance")
+
+	singlePassAccountHashSeed = maphash.MakeSeed()
 
 	stateObjectCachePreviousReuseCounter = metrics.NewRegisteredCounter("state/account_cache/reuse/previous", nil)
 	stateObjectCacheOlderReuseCounter    = metrics.NewRegisteredCounter("state/account_cache/reuse/older", nil)
@@ -132,6 +135,7 @@ type StateDB struct {
 	domainCaptureUnpublishedStageEpoch           uint64
 	domainCaptureActiveStage                     *DomainChangeStage
 	domainCaptureActiveStageRev                  uint64
+	domainCaptureSinglePassActive                bool
 	domainCapturePendingPackedTransfer           bool
 	domainPublishCheckpoint                      domainCapturePublishCheckpoint
 	domainCaptureStaleFast                       map[uint64]map[kvWriterFastKey]stalePublishedWriterInfo
@@ -1788,6 +1792,7 @@ type domainCapturePublishCheckpoint struct {
 	fromCopiedPrefix       bool
 	incompleteCopiedPrefix bool
 	packedBlock            bool
+	singlePassOnly         bool
 	publishedBaseline      *domainPublishedBaseline
 	packedRows             []*rawdb.StateDomainChange
 }
@@ -1796,7 +1801,7 @@ func (cp domainCapturePublishCheckpoint) hasAcceptedState() bool {
 	if !cp.valid {
 		return false
 	}
-	if cp.hasWrittenRows || cp.publishedMark > 0 || cp.publishedNoJournal {
+	if cp.hasWrittenRows || cp.publishedMark > 0 || cp.publishedNoJournal || cp.singlePassOnly {
 		return true
 	}
 	return cp.publishedBaseline != nil && !cp.publishedBaseline.isEmpty()
@@ -2526,6 +2531,28 @@ type dirtySynthEntry struct {
 	rev  uint64
 }
 
+type singlePassAccountHashState struct {
+	exists bool
+	size   int
+	hash   uint64
+}
+
+type pendingSinglePassAccountHash struct {
+	addr  tcommon.Address
+	state singlePassAccountHashState
+}
+
+func singlePassAccountLatestHash(exists bool, data []byte) singlePassAccountHashState {
+	if !exists {
+		return singlePassAccountHashState{}
+	}
+	return singlePassAccountHashState{
+		exists: true,
+		size:   len(data),
+		hash:   maphash.Bytes(singlePassAccountHashSeed, data),
+	}
+}
+
 type domainChangeSetCapture struct {
 	writer                         ethdb.KeyValueWriter
 	blockNum                       uint64
@@ -2601,6 +2628,9 @@ type domainChangeSetCapture struct {
 	hasUnacceptedPreviewMark       bool
 	earliestUnacceptedPreviewStart int
 	latestUnacceptedPreviewEnd     int
+	inPreview                      bool
+	flushedSinglePassAccountHashes map[tcommon.Address]singlePassAccountHashState
+	pendingSinglePassAccountHashes []pendingSinglePassAccountHash
 	lastCollectedStartMark         int
 }
 
@@ -3235,6 +3265,32 @@ func (s *StateDB) recordDisabledCaptureUnreplayableMark() {
 	}
 }
 
+// hasMeaningfulPendingFlushDelta reports whether the pending flush state
+// contains any non-empty overlay, physical KV, slot, generation, owner, or
+// no-journal delta, matching !isEmptyPublishedDeltas([]*domainPublishedDelta{capturePendingFlushDeltaForCheckpoint()})
+// with zero allocations for single-pass commit stages.
+func (s *StateDB) hasMeaningfulPendingFlushDelta() bool {
+	if s == nil || !s.changeSet.enabled || s.changeSet.captureAtCommit {
+		return false
+	}
+	if len(s.domainChangeNoJournalAccounts) > 0 || len(s.domainChangeNoJournalKVs) > 0 || s.hasCopiedUnpublishedHistory() {
+		return true
+	}
+	ov := s.changeSet.collectedOverlay
+	if ov != nil && s.changeSet.lastCollectedStartMark < ov.validAtMark {
+		s.rewindCollectedOverlayToMark(s.changeSet.lastCollectedStartMark)
+		ov = s.changeSet.collectedOverlay
+	}
+	if ov != nil && (len(ov.kvCleared) > 0 || len(ov.physicalKV) > 0 || len(ov.storageSlotsCleared) > 0 ||
+		len(ov.storageSlotsDel) > 0 || len(ov.storageSlots) > 0 || len(ov.kvGenerations) > 0 ||
+		len(ov.syntheticOwnersDel) > 0 || len(ov.syntheticOwners) > 0 || len(ov.liveOwners) > 0) {
+		return true
+	}
+	return len(s.changeSet.pendingResetClears) > 0 || len(s.changeSet.pendingFlushedPhysicalKV) > 0 ||
+		len(s.changeSet.pendingFlushedSlots) > 0 || len(s.changeSet.pendingFlushedGenerations) > 0 ||
+		len(s.changeSet.pendingSyntheticOwners) > 0 || len(s.changeSet.pendingLiveOwners) > 0
+}
+
 // capturePendingFlushDeltaForCheckpoint extracts ONLY the incremental O(delta)
 // overlay and pending flush updates right before finishDomainChangeFlush clears
 // them, avoiding O(N) re-cloning of immutable s.copiedPublished on every flush
@@ -3558,6 +3614,37 @@ func (b *domainPublishedBaseline) snapshotToCopiedPublishedState(fallbackCopied 
 		return nil, work
 	}
 	return out, work
+}
+
+func (s *StateDB) recordSinglePassDomainPublishCheckpoint(packed bool, wroteRows bool, hadNoJournal bool, beginTxNum, endTxNum uint64, lastPublishedTxNum uint64, hasLastPublishedTxNum bool) {
+	if s == nil || !s.changeSet.enabled || s.changeSet.captureAtCommit {
+		return
+	}
+	if hadNoJournal {
+		s.domainCapturePublishedNoJournal = true
+	}
+	cp := domainCapturePublishCheckpoint{
+		valid:              true,
+		singlePassOnly:     true,
+		blockNum:           s.changeSet.blockNum,
+		blockHash:          s.changeSet.blockHash,
+		writer:             s.changeSet.writer,
+		beginTxNum:         beginTxNum,
+		endTxNum:           endTxNum,
+		publishedMark:      s.changeSet.flushedJournalMark,
+		publishedSeq:       s.changeSet.seq,
+		hasWrittenRows:     wroteRows,
+		publishedNoJournal: hadNoJournal || s.domainCapturePublishedNoJournal,
+		packedBlock:        packed,
+	}
+	if wroteRows && hasLastPublishedTxNum {
+		cp.lastTxNum = lastPublishedTxNum
+		cp.hasLastTxNum = true
+	}
+	if packed && wroteRows {
+		s.domainCapturePendingPackedTransfer = false
+	}
+	s.domainPublishCheckpoint = cp
 }
 
 func (s *StateDB) recordDomainPublishCheckpoint(packed bool, wroteRows bool, newPackedSuffix []*rawdb.StateDomainChange, lastPublishedTxNum uint64, hasLastPublishedTxNum bool, deltas []*domainPublishedDelta) {
@@ -3933,6 +4020,12 @@ func (s *StateDB) validateCopiedPublishedPrefixForInit(writer ethdb.KeyValueWrit
 
 func (s *StateDB) setDomainChangeSetWriterRangeInternal(writer ethdb.KeyValueWriter, blockNum uint64, blockHash tcommon.Hash, beginTxNum, endTxNum uint64, keepNoJournal bool) {
 	scratch := s.changeSet.scratch
+	singlePassHashes := s.changeSet.flushedSinglePassAccountHashes
+	if len(singlePassHashes) > 4096 {
+		singlePassHashes = nil
+	} else if len(singlePassHashes) > 0 {
+		clear(singlePassHashes)
+	}
 	s.captureEpoch++
 	s.domainCaptureActiveStage = nil
 	s.domainCaptureActiveStageRev = 0
@@ -3970,7 +4063,10 @@ func (s *StateDB) setDomainChangeSetWriterRangeInternal(writer ethdb.KeyValueWri
 	var implicitInitErr error
 	var inheritCopiedPrefix bool
 	if !keepNoJournal && writer != nil {
-		if s.copiedHasUnpublishedStage {
+		if s.domainCaptureSinglePassActive || s.domainPublishCheckpoint.singlePassOnly {
+			implicitInitErr = fmt.Errorf("state domain change capture: cannot reinitialize capture after single-pass commit stage; commit or reset StateDB first")
+		}
+		if implicitInitErr == nil && s.copiedHasUnpublishedStage {
 			implicitInitErr = fmt.Errorf("state domain change capture: copy inherited buffered unpublished stage work whose per-transaction boundaries cannot be reconstructed; finish parent stage before copying")
 		}
 		if implicitInitErr == nil && s.copiedUnpublishedUnreplayable {
@@ -4028,8 +4124,13 @@ func (s *StateDB) setDomainChangeSetWriterRangeInternal(writer ethdb.KeyValueWri
 		s.domainCapturePendingPackedTransfer = false
 	}
 	if writer == nil {
+		var nilWriterErr error
+		if s.domainCaptureSinglePassActive || s.domainPublishCheckpoint.singlePassOnly {
+			nilWriterErr = fmt.Errorf("state domain change capture: cannot disable capture writer while single-pass commit stage is active; commit or reset StateDB first")
+		}
 		s.changeSet = domainChangeSetCapture{
 			scratch:                  scratch,
+			implicitInitErr:          nilWriterErr,
 			revertedPastAccepted:     s.domainCaptureRevertedPastAccepted,
 			revertedAcceptedMark:     s.domainCaptureRevertedAcceptedMark,
 			revertedToMark:           s.domainCaptureRevertedToMark,
@@ -4093,23 +4194,24 @@ func (s *StateDB) setDomainChangeSetWriterRangeInternal(writer ethdb.KeyValueWri
 		}
 	}
 	s.changeSet = domainChangeSetCapture{
-		writer:                   writer,
-		blockNum:                 blockNum,
-		blockHash:                blockHash,
-		beginTxNum:               beginTxNum,
-		endTxNum:                 endTxNum,
-		txNum:                    endTxNum,
-		journalMark:              s.journal.length(),
-		revertedPastAccepted:     s.domainCaptureRevertedPastAccepted,
-		revertedAcceptedMark:     s.domainCaptureRevertedAcceptedMark,
-		revertedToMark:           s.domainCaptureRevertedToMark,
-		reconstructPrefixPending: s.domainCaptureReconstructPending,
-		reconstructStartMark:     s.domainCaptureReconstructStartMark,
-		captureAtCommit:          true,
-		enabled:                  true,
-		implicitInitErr:          implicitInitErr,
-		scratch:                  scratch,
-		arena:                    acquireDomainChangeBlockArena(),
+		writer:                         writer,
+		blockNum:                       blockNum,
+		blockHash:                      blockHash,
+		beginTxNum:                     beginTxNum,
+		endTxNum:                       endTxNum,
+		txNum:                          endTxNum,
+		journalMark:                    s.journal.length(),
+		revertedPastAccepted:           s.domainCaptureRevertedPastAccepted,
+		revertedAcceptedMark:           s.domainCaptureRevertedAcceptedMark,
+		revertedToMark:                 s.domainCaptureRevertedToMark,
+		reconstructPrefixPending:       s.domainCaptureReconstructPending,
+		reconstructStartMark:           s.domainCaptureReconstructStartMark,
+		captureAtCommit:                true,
+		enabled:                        true,
+		implicitInitErr:                implicitInitErr,
+		scratch:                        scratch,
+		arena:                          acquireDomainChangeBlockArena(),
+		flushedSinglePassAccountHashes: singlePassHashes,
 	}
 	if implicitSameBlockCP {
 		cp := s.domainPublishCheckpoint
@@ -4156,6 +4258,9 @@ func (s *StateDB) beginDomainChangeJournalCaptureFromMarkInternal(writer ethdb.K
 	}
 	if startMark < 0 || startMark > s.journal.length() {
 		return fmt.Errorf("state domain change capture: invalid startMark %d for journal length %d", startMark, s.journal.length())
+	}
+	if s.domainCaptureSinglePassActive || s.domainPublishCheckpoint.singlePassOnly {
+		return fmt.Errorf("state domain change capture: cannot reconstruct or continue from single-pass commit stage; commit or reset StateDB first")
 	}
 	if s.copiedHasUnpublishedStage {
 		return fmt.Errorf("state domain change capture: copy inherited buffered unpublished stage work whose per-transaction boundaries cannot be reconstructed; finish parent stage before copying")
@@ -4343,6 +4448,21 @@ func (s *StateDB) SetDomainChangeTxNum(txNum uint64) {
 	if !s.changeSet.enabled {
 		return
 	}
+	if s.domainCaptureSinglePassActive || s.domainPublishCheckpoint.singlePassOnly {
+		if s.changeSet.invalidTxNumErr != nil {
+			return
+		}
+		if s.domainPublishCheckpoint.valid && s.domainPublishCheckpoint.singlePassOnly && s.domainCaptureActiveStage == nil {
+			s.changeSet.invalidTxNumErr = fmt.Errorf("state domain change capture: cannot modify txNum %d after single-pass stage finalization for block %d", txNum, s.changeSet.blockNum)
+			return
+		}
+		if txNum < s.changeSet.beginTxNum || txNum > s.changeSet.endTxNum {
+			s.changeSet.invalidTxNumErr = fmt.Errorf("state domain change capture: txNum %d outside single-pass planned range [%d,%d] for block %d", txNum, s.changeSet.beginTxNum, s.changeSet.endTxNum, s.changeSet.blockNum)
+			return
+		}
+		s.changeSet.txNum = txNum
+		return
+	}
 	// R20-P2-04: Reject decreasing txNum below a surviving written checkpoint.
 	if cp := s.domainPublishCheckpoint; cp.valid && cp.hasWrittenRows &&
 		cp.blockNum == s.changeSet.blockNum && cp.hasLastTxNum && txNum < cp.lastTxNum {
@@ -4374,7 +4494,13 @@ func (s *StateDB) DomainChangeJournalMark() int {
 }
 
 func (s *StateDB) FlushPendingDomainChanges(txNum uint64) error {
-	if s == nil || !s.changeSet.enabled || s.changeSet.captureAtCommit {
+	if s == nil {
+		return nil
+	}
+	if s.domainCaptureSinglePassActive || s.domainPublishCheckpoint.singlePassOnly {
+		return fmt.Errorf("state domain change capture: direct FlushPendingDomainChanges is unsupported while single-pass commit stage is active; use DomainChangeStage")
+	}
+	if !s.changeSet.enabled || s.changeSet.captureAtCommit {
 		return nil
 	}
 	return s.FlushDomainChangesSince(s.changeSet.journalMark, txNum)
@@ -4388,6 +4514,9 @@ func (s *StateDB) GetAccount(addr tcommon.Address) *types.Account {
 	}
 	if err := s.materializeAccountAllSplitDomains(obj); err != nil {
 		return nil
+	}
+	if s.domainPublishCheckpoint.valid && s.domainPublishCheckpoint.singlePassOnly && s.domainCaptureActiveStage == nil {
+		return obj.account.Copy()
 	}
 	return obj.account
 }
@@ -4485,6 +4614,9 @@ func (s *StateDB) AccountReference(addr tcommon.Address) *types.Account {
 	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return nil
+	}
+	if s.domainPublishCheckpoint.valid && s.domainPublishCheckpoint.singlePassOnly && s.domainCaptureActiveStage == nil {
+		return obj.account.Copy()
 	}
 	return obj.account
 }
@@ -5618,6 +5750,19 @@ func (s *StateDB) RevertToSnapshot(id int) {
 	if s.domainCaptureRevertedPastAccepted && journalLen < s.domainCaptureRevertedToMark {
 		s.domainCaptureRevertedToMark = journalLen
 		s.changeSet.revertedToMark = journalLen
+	}
+	if s.domainCaptureActiveStage != nil && s.domainCaptureActiveStage.singlePassCommit &&
+		journalLen < s.domainCaptureActiveStage.singlePassExpectedMark {
+		s.domainCaptureRevertedPastAccepted = true
+		if s.domainCaptureActiveStage.singlePassExpectedMark > s.domainCaptureRevertedAcceptedMark {
+			s.domainCaptureRevertedAcceptedMark = s.domainCaptureActiveStage.singlePassExpectedMark
+		}
+		s.domainCaptureRevertedToMark = journalLen
+		if s.changeSet.enabled && !s.changeSet.captureAtCommit {
+			s.changeSet.revertedPastAccepted = true
+			s.changeSet.revertedAcceptedMark = s.domainCaptureRevertedAcceptedMark
+			s.changeSet.revertedToMark = s.domainCaptureRevertedToMark
+		}
 	}
 	if s.changeSet.enabled && !s.changeSet.captureAtCommit {
 		if journalLen < s.changeSet.flushedJournalMark {
@@ -8396,6 +8541,9 @@ func (s *StateDB) shouldOmitNonMaterialDisappearedWrapperForCopy(addr tcommon.Ad
 }
 
 func (s *StateDB) Copy() (*StateDB, error) {
+	if s.domainCaptureSinglePassActive || s.domainPublishCheckpoint.singlePassOnly {
+		return nil, fmt.Errorf("state copy blocked: single-pass domain change stage does not retain copyable checkpoint state")
+	}
 	if s.domainCaptureRevertedPastAccepted || s.changeSet.revertedPastAccepted {
 		return nil, fmt.Errorf("state copy blocked: domain change capture invalidated by snapshot revert to journal mark %d below accepted mark %d; reconstruct capture before copying", s.domainCaptureRevertedToMark, s.domainCaptureRevertedAcceptedMark)
 	}
@@ -8439,6 +8587,9 @@ func (s *StateDB) Copy() (*StateDB, error) {
 // before publishing the source block's latest-domain writes; ordinary Copy
 // retains its unrestricted deep-copy semantics for RPC/debug callers.
 func (s *StateDB) CopyBlockExecutionBase() (*StateDB, error) {
+	if s.domainCaptureSinglePassActive || s.domainPublishCheckpoint.singlePassOnly {
+		return nil, fmt.Errorf("state execution copy blocked: single-pass domain change stage does not retain copyable checkpoint state")
+	}
 	if s.domainCaptureRevertedPastAccepted || s.changeSet.revertedPastAccepted {
 		return nil, fmt.Errorf("state execution copy blocked: domain change capture invalidated by snapshot revert to journal mark %d below accepted mark %d; reconstruct capture before copying", s.domainCaptureRevertedToMark, s.domainCaptureRevertedAcceptedMark)
 	}
@@ -10441,6 +10592,32 @@ func (s *StateDB) writeFlatAccountLatestPlans(plans []*accountCommitPlan, flatRo
 				accountLatestData = valueArena[start:len(valueArena):len(valueArena)]
 			}
 		}
+		if (s.domainCaptureSinglePassActive || s.domainPublishCheckpoint.singlePassOnly) && plan != nil && (plan.deleteAccount || plan.accountLatestDirty) {
+			st, ok := s.changeSet.flushedSinglePassAccountHashes[plan.addr]
+			if !ok {
+				return fmt.Errorf("state commit blocked: account %s was dirty at commit without finalized single-pass domain history", plan.addr.Hex())
+			}
+			if plan.deleteAccount {
+				if st.exists {
+					return fmt.Errorf("state commit blocked: account %s deletion state changed after single-pass domain change finalization", plan.addr.Hex())
+				}
+			} else {
+				if plan.obj != nil && plan.obj.account != nil && plan.obj.accountProto != nil {
+					var coreScratch [256]byte
+					liveCore, err := plan.obj.account.AppendStorageCoreV4(coreScratch[:0], plan.obj.address)
+					if err != nil {
+						return fmt.Errorf("state commit blocked: verify live account %s encoding: %w", plan.addr.Hex(), err)
+					}
+					if !bytes.Equal(liveCore, plan.obj.accountProto) {
+						return fmt.Errorf("state commit blocked: account %s live account diverged from cached encoding after single-pass domain change finalization", plan.addr.Hex())
+					}
+				}
+				got := singlePassAccountLatestHash(accountLatestExists, accountLatestData)
+				if got != st {
+					return fmt.Errorf("state commit blocked: account %s post-image changed after single-pass domain change finalization", plan.addr.Hex())
+				}
+			}
+		}
 		if err := s.writeFlatAccountLatestWithPlan(plan, commitment, latestWriter, physicalKey, accountLatestData, accountLatestExists); err != nil {
 			return err
 		}
@@ -10650,6 +10827,29 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	}
 	if s.domainCapturePendingPackedTransfer {
 		return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: packed history prefix has not been transferred to the new writer yet; call FlushFinal or CollectFinal before commit")
+	}
+	if s.domainCaptureSinglePassActive || s.domainPublishCheckpoint.singlePassOnly {
+		if !s.changeSet.enabled || s.changeSet.captureAtCommit || s.changeSet.writer == nil {
+			return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: single-pass domain change capture was disabled or lost before commit")
+		}
+		cp := s.domainPublishCheckpoint
+		if !cp.valid || !cp.singlePassOnly || s.domainCaptureActiveStage != nil {
+			return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: single-pass domain change stage has not been finalized via FlushFinal or CollectFinal")
+		}
+		if cp.blockNum != s.changeSet.blockNum || cp.blockHash != s.changeSet.blockHash ||
+			cp.beginTxNum != s.changeSet.beginTxNum || cp.endTxNum != s.changeSet.endTxNum ||
+			cp.writer == nil || compareKVWriters(s.changeSet.writer, cp.writer) != kvWriterSame {
+			return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: single-pass domain change capture identity does not match finalized checkpoint for block %d", cp.blockNum)
+		}
+		if s.hasStalePublishedWriter(cp.blockNum, cp.writer) {
+			return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: single-pass checkpoint writer contains stale published history for block %d", cp.blockNum)
+		}
+		if s.journal.length() != cp.publishedMark || s.changeSet.flushedJournalMark != cp.publishedMark ||
+			len(s.domainChangeNoJournalAccounts) != 0 || len(s.domainChangeNoJournalKVs) != 0 ||
+			len(s.domainStageRetainedNoJournalAccounts) != 0 || len(s.domainStageRetainedNoJournalKVs) != 0 ||
+			s.hasAnyCopiedUnpublishedHistory() || s.changeSet.hasPendingCollected || s.changeSet.collectedOverlay != nil {
+			return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: unpublished state mutations exist after single-pass domain change stage finalization (journal=%d publishedMark=%d)", s.journal.length(), cp.publishedMark)
+		}
 	}
 	if s.changeSet.enabled {
 		if s.changeSet.implicitInitErr != nil {
@@ -11999,6 +12199,7 @@ func (s *StateDB) resetJournal() {
 	s.domainCaptureUnpublishedStageEpoch = 0
 	s.domainCaptureActiveStage = nil
 	s.domainCaptureActiveStageRev = 0
+	s.domainCaptureSinglePassActive = false
 	s.domainCapturePendingPackedTransfer = false
 	s.domainPublishCheckpoint = domainCapturePublishCheckpoint{}
 	s.domainCaptureStaleFast = nil
