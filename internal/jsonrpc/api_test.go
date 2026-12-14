@@ -1022,9 +1022,13 @@ func TestEthGetBlockReceipts_UsesBlockGlobalLogIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EthAPI.GetBlockReceipts: %v", err)
 	}
-	apiReceipts, ok := got.([]interface{})
-	if !ok || len(apiReceipts) != 2 {
-		t.Fatalf("EthAPI.GetBlockReceipts = %T %v, want two receipts", got, got)
+	rawAPIReceipts, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal EthAPI.GetBlockReceipts: %v", err)
+	}
+	var apiReceipts []interface{}
+	if err := json.Unmarshal(rawAPIReceipts, &apiReceipts); err != nil || len(apiReceipts) != 2 {
+		t.Fatalf("EthAPI.GetBlockReceipts = %s (err=%v), want two receipts", rawAPIReceipts, err)
 	}
 	if got := receiptLogIndexes(t, apiReceipts[1]); !stringSlicesEqual(got, []string{"0x1", "0x2"}) {
 		t.Fatalf("EthAPI second receipt log indexes = %v, want [0x1 0x2]", got)
@@ -1034,7 +1038,7 @@ func TestEthGetBlockReceipts_UsesBlockGlobalLogIndexes(t *testing.T) {
 	if got := second["cumulativeGasUsed"]; got != "0x30" {
 		t.Fatalf("second cumulative gas = %v, want 0x30", got)
 	}
-	if got := second["logs"].([]map[string]interface{})[0]["blockTimestamp"]; got != "0x1e" {
+	if got := second["logs"].([]interface{})[0].(map[string]interface{})["blockTimestamp"]; got != "0x1e" {
 		t.Fatalf("second log timestamp = %v, want 0x1e", got)
 	}
 }
@@ -1376,9 +1380,13 @@ func TestEthGetTransactionReceipt_CumulativeGasIncludesEarlierTransactions(t *te
 	if err != nil {
 		t.Fatalf("EthAPI.GetTransactionReceipt: %v", err)
 	}
-	apiReceipt, ok := got.(map[string]interface{})
-	if !ok {
-		t.Fatalf("EthAPI.GetTransactionReceipt = %T %v, want receipt", got, got)
+	rawAPIReceipt, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal EthAPI.GetTransactionReceipt: %v", err)
+	}
+	var apiReceipt map[string]interface{}
+	if err := json.Unmarshal(rawAPIReceipt, &apiReceipt); err != nil {
+		t.Fatalf("EthAPI.GetTransactionReceipt = %s (err=%v), want receipt", rawAPIReceipt, err)
 	}
 	if apiReceipt["cumulativeGasUsed"] != "0x30" || apiReceipt["effectiveGasPrice"] != "0x64" {
 		t.Fatalf("receipt economic fields = %v; want total 0x30 and price 0x64", apiReceipt)
@@ -1804,8 +1812,16 @@ func TestFinalizedBlockSelectors(t *testing.T) {
 	}
 	api := jsonrpc.NewEthAPI(stub, nil)
 	got, err := api.GetBlockByNumber("FINALIZED", nil)
-	if err != nil || got == nil || got.(map[string]interface{})["number"] != "0x64" {
+	if err != nil || got == nil {
 		t.Fatalf("finalized block = %v, %v", got, err)
+	}
+	rawFinalized, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal finalized block: %v", err)
+	}
+	var finalizedObj map[string]interface{}
+	if err := json.Unmarshal(rawFinalized, &finalizedObj); err != nil || finalizedObj["number"] != "0x64" {
+		t.Fatalf("finalized block = %s, %v", rawFinalized, err)
 	}
 	if count, err := api.GetBlockTransactionCountByNumber("finalized"); err != nil || count != "0x2" {
 		t.Fatalf("finalized tx count = %v, %v", count, err)

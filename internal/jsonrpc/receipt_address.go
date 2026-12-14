@@ -6,16 +6,27 @@ import (
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
 
-// receiptAddress matches java-tron's ByteArray.toJsonHexAddress. A missing
-// recipient is JSON null. Present TRON addresses omit their network prefix.
-func receiptAddress(raw []byte) any {
+// receiptAddressPtr matches java-tron's ByteArray.toJsonHexAddress returning a
+// *string so typed receipt structs encode missing recipients as JSON null
+// without boxing into interface{}.
+func receiptAddressPtr(raw []byte) *string {
 	if len(raw) == 0 {
 		return nil
 	}
 	if raw[0] == common.AddressPrefixMainnet {
 		raw = raw[1:]
 	}
-	return hexBytes(raw)
+	s := hexBytes(raw)
+	return &s
+}
+
+// receiptAddress matches java-tron's ByteArray.toJsonHexAddress. A missing
+// recipient is JSON null. Present TRON addresses omit their network prefix.
+func receiptAddress(raw []byte) any {
+	if p := receiptAddressPtr(raw); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // receiptRecipient follows JsonRpcApiUtil.getToAddress, which selects the

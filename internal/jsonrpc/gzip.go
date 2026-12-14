@@ -198,6 +198,7 @@ func (w *gzipResponseWriter) startCompression() {
 		return
 	}
 	w.Header().Del("Content-Length")
+	w.Header().Del("Transfer-Encoding")
 	w.Header().Set("Content-Encoding", "gzip")
 	w.Header().Add("Vary", "Accept-Encoding")
 	w.compressing = true

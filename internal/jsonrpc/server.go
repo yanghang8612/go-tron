@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -101,7 +102,10 @@ var log = gtronlog.NewModule("api/jsonrpc")
 type Server struct {
 	httpServer *http.Server
 	filters    *FilterManager
+	subMgr     *SubscriptionManager
 	listener   net.Listener
+	stopOnce   sync.Once
+	stopErr    error
 }
 
 // ServerOptions configures optional JSON-RPC server behavior.
@@ -217,6 +221,7 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 			IdleTimeout:       defaultHTTPIdleTimeout,
 		},
 		filters: fm,
+		subMgr:  sm,
 	}
 }
 
@@ -251,10 +256,26 @@ func (s *Server) Start() error {
 }
 
 func (s *Server) Stop() error {
-	if s.filters != nil {
-		s.filters.Stop()
+	if s == nil {
+		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return s.httpServer.Shutdown(ctx)
+	s.stopOnce.Do(func() {
+		if s.filters != nil {
+			s.filters.Stop()
+		}
+		var wsErr error
+		if s.subMgr != nil {
+			wsCtx, wsCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			wsErr = s.subMgr.Close(wsCtx)
+			wsCancel()
+		}
+		var httpErr error
+		if s.httpServer != nil {
+			httpCtx, httpCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			httpErr = s.httpServer.Shutdown(httpCtx)
+			httpCancel()
+		}
+		s.stopErr = errors.Join(wsErr, httpErr)
+	})
+	return s.stopErr
 }

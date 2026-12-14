@@ -83,16 +83,28 @@ func TestParseLogFilterJSONBlockHashOverridesRange(t *testing.T) {
 	}
 }
 
-func TestParseLogFilterObjectKeepsLatestSentinelForSubscriptions(t *testing.T) {
+func TestParseLogFilterObjectKeepsLatestOpenForSubscriptions(t *testing.T) {
 	filter, err := parseLogFilterObject(json.RawMessage(`{"fromBlock":"latest","toBlock":"pending"}`))
 	if err != nil {
 		t.Fatalf("parseLogFilterObject: %v", err)
 	}
-	if filter.FromBlock == nil || *filter.FromBlock != ^uint64(0) {
-		t.Fatalf("FromBlock = %v, want latest sentinel", filter.FromBlock)
+	if filter.FromBlock != nil {
+		t.Fatalf("FromBlock = %v, want nil (open latest bound)", *filter.FromBlock)
 	}
-	if filter.ToBlock == nil || *filter.ToBlock != ^uint64(0) {
-		t.Fatalf("ToBlock = %v, want pending/latest sentinel", filter.ToBlock)
+	if filter.ToBlock != nil {
+		t.Fatalf("ToBlock = %v, want nil (open pending/latest bound)", *filter.ToBlock)
+	}
+
+	// Explicit 0xffffffffffffffff must NOT collide with "latest".
+	maxFilter, err := parseLogFilterObject(json.RawMessage(`{"fromBlock":"0xffffffffffffffff","toBlock":"0xffffffffffffffff"}`))
+	if err != nil {
+		t.Fatalf("parseLogFilterObject(max): %v", err)
+	}
+	if maxFilter.FromBlock == nil || *maxFilter.FromBlock != ^uint64(0) {
+		t.Fatalf("FromBlock = %v, want explicit 0xffffffffffffffff", maxFilter.FromBlock)
+	}
+	if maxFilter.ToBlock == nil || *maxFilter.ToBlock != ^uint64(0) {
+		t.Fatalf("ToBlock = %v, want explicit 0xffffffffffffffff", maxFilter.ToBlock)
 	}
 }
 
@@ -154,11 +166,16 @@ func TestConfigurableLogQueryLimits(t *testing.T) {
 	}
 
 	// Custom MaxSubTopics=2 accepts 2 alternatives and rejects 3.
-	okRaw := json.RawMessage(`{"topics":[["0x01","0x02"]]}`)
+	const (
+		topic1 = "0x0000000000000000000000000000000000000000000000000000000000000001"
+		topic2 = "0x0000000000000000000000000000000000000000000000000000000000000002"
+		topic3 = "0x0000000000000000000000000000000000000000000000000000000000000003"
+	)
+	okRaw := json.RawMessage(`{"topics":[["` + topic1 + `","` + topic2 + `"]]}`)
 	if _, err := parseLogFilterJSONWithLimits(okRaw, func() uint64 { return head }, limits); err != nil {
 		t.Fatalf("2 subtopics should pass MaxSubTopics=2: %v", err)
 	}
-	tooManyRaw := json.RawMessage(`{"topics":[["0x01","0x02","0x03"]]}`)
+	tooManyRaw := json.RawMessage(`{"topics":[["` + topic1 + `","` + topic2 + `","` + topic3 + `"]]}`)
 	if _, err := parseLogFilterJSONWithLimits(tooManyRaw, func() uint64 { return head }, limits); err == nil {
 		t.Fatal("3 subtopics must fail MaxSubTopics=2")
 	}

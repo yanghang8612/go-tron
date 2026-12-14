@@ -213,11 +213,14 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 		cp.ctx, cancel = context.WithCancel(cp.ctx)
 		defer cancel()
 
+		var releaseBatch func()
 		if h.batchContextWrapper != nil && len(calls) > 1 {
 			var finishBatch func()
 			cp.ctx, finishBatch = h.batchContextWrapper(cp.ctx)
 			if finishBatch != nil {
-				defer finishBatch()
+				var once sync.Once
+				releaseBatch = func() { once.Do(finishBatch) }
+				defer releaseBatch()
 			}
 		}
 
@@ -256,19 +259,23 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 				}
 				itemIdx++
 				resp := h.handleCallMsg(cp, msg)
+				if resp != nil && h.batchResponseMaxSize != 0 && responseBytes+len(resp.Result) > h.batchResponseMaxSize {
+					resp = nil
+					err := &internalServerError{errcodeResponseTooLarge, errMsgResponseTooLarge}
+					callBuffer.respondWithError(cp.ctx, h.conn, err)
+					break
+				}
 				callBuffer.pushResponse(resp)
 				if resp != nil && h.batchResponseMaxSize != 0 {
 					responseBytes += len(resp.Result)
-					if responseBytes > h.batchResponseMaxSize {
-						err := &internalServerError{errcodeResponseTooLarge, errMsgResponseTooLarge}
-						callBuffer.respondWithError(cp.ctx, h.conn, err)
-						break
-					}
 				}
 			}
 		}
 		if timer != nil {
 			timer.Stop()
+		}
+		if releaseBatch != nil {
+			releaseBatch()
 		}
 
 		h.addSubscriptions(cp.notifiers)
@@ -316,18 +323,19 @@ func (h *handler) executeBatchParallel(cp *callProc, calls []*jsonrpcMessage, ca
 	defer subCancel()
 
 	var (
-		mu            sync.Mutex
-		cond          = sync.NewCond(&mu)
-		prefixNext    int
-		prefixBytes   int
-		nextDispatch  int
-		dispatchLimit = total
-		sizeExceeded  bool
-		rateLimitErr  error
-		rateLimiting  bool
-		done          = make([]bool, total)
-		results       = make([]*jsonrpcMessage, total)
-		itemCancels   = make([]context.CancelFunc, total)
+		mu              sync.Mutex
+		cond            = sync.NewCond(&mu)
+		prefixNext      int
+		prefixBytes     int
+		nextDispatch    int
+		dispatchLimit   = total
+		sizeCutoffLimit = total
+		sizeExceeded    bool
+		rateLimitErr    error
+		rateLimiting    bool
+		done            = make([]bool, total)
+		results         = make([]*jsonrpcMessage, total)
+		itemCancels     = make([]context.CancelFunc, total)
 	)
 
 	// Wake any workers parked on the sliding window when subCtx is canceled
@@ -443,19 +451,25 @@ func (h *handler) executeBatchParallel(cp *callProc, calls []*jsonrpcMessage, ca
 				for prefixNext < dispatchLimit && done[prefixNext] && !sizeExceeded && cp.ctx.Err() == nil {
 					r := results[prefixNext]
 					results[prefixNext] = nil
+					if r != nil && h.batchResponseMaxSize != 0 && prefixBytes+len(r.Result) > h.batchResponseMaxSize {
+						sizeExceeded = true
+						sendSizeErr = true
+						shrinkDispatchLimitLocked(prefixNext)
+						subCancel()
+						break
+					}
 					callBuffer.pushResponse(r)
-					prefixNext++
-					prefixAdvanced = true
 					if r != nil && h.batchResponseMaxSize != 0 {
 						prefixBytes += len(r.Result)
-						if prefixBytes > h.batchResponseMaxSize {
-							sizeExceeded = true
-							sendSizeErr = true
-							shrinkDispatchLimitLocked(prefixNext)
-							subCancel()
-							break
-						}
 					}
+					prefixNext++
+					prefixAdvanced = true
+				}
+				if !sizeExceeded && cp.ctx.Err() == nil && sizeCutoffLimit < total && prefixNext == sizeCutoffLimit {
+					sizeExceeded = true
+					sendSizeErr = true
+					shrinkDispatchLimitLocked(prefixNext)
+					subCancel()
 				}
 
 				limitShrank := false
@@ -463,7 +477,7 @@ func (h *handler) executeBatchParallel(cp *callProc, calls []*jsonrpcMessage, ca
 					// Monotonic lower bound over completed items in [prefixNext, scanEnd):
 					// every unfinished item contributes >= 0 bytes, so at the earliest c
 					// where prefixBytes + sum(completed <= c) > batchResponseMaxSize,
-					// no item > c can ever be returned in serial order.
+					// item c and all items > c can never fit in serial order.
 					acc := 0
 					scanEnd := nextDispatch
 					if scanEnd > dispatchLimit {
@@ -473,8 +487,12 @@ func (h *handler) executeBatchParallel(cp *callProc, calls []*jsonrpcMessage, ca
 						if done[j] && results[j] != nil {
 							acc += len(results[j].Result)
 							if prefixBytes+acc > h.batchResponseMaxSize {
-								if j+1 < dispatchLimit {
-									shrinkDispatchLimitLocked(j + 1)
+								if j < sizeCutoffLimit {
+									sizeCutoffLimit = j
+								}
+								if j < dispatchLimit {
+									rateLimitErr = nil
+									shrinkDispatchLimitLocked(j)
 									limitShrank = true
 								}
 								break

@@ -86,7 +86,7 @@ func TestEthGetBalance_ArchivePropagatesRequestContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	block := "0x5"
-	if _, err := api.GetBalance(ctx, archiveTestAddr, &block); !errors.Is(err, context.Canceled) {
+	if _, err := api.GetBalance(ctx, archiveTestAddr, jsonrpc.BlockNumberArgForTest(block)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("GetBalance canceled context err = %v, want context.Canceled", err)
 	}
 }
@@ -234,7 +234,7 @@ func TestEthEstimateGas_ArchivePropagatesRequestContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	block := "0x8"
-	if _, err := api.EstimateGas(ctx, jsonrpc.CallArgsForTest(archiveTestAddr, "0x70a08231"), &block); !errors.Is(err, context.Canceled) {
+	if _, err := api.EstimateGas(ctx, jsonrpc.CallArgsForTest(archiveTestAddr, "0x70a08231"), jsonrpc.BlockNumberArgForTest(block)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("EstimateGas canceled context err = %v, want context.Canceled", err)
 	}
 }
