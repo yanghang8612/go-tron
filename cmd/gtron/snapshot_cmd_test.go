@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/gofrs/flock"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -4102,5 +4103,35 @@ func TestSnapshotUpgradeHistoryAccessorsV12CommandAndFlag(t *testing.T) {
 	}
 	if applyRes.DryRun || applyRes.TotalTrios != 0 {
 		t.Fatalf("unexpected apply result: %+v", applyRes)
+	}
+
+	// Standalone --snapshot.dir (without any sibling chaindata/) must still
+	// serialize concurrent --yes runs via .history-reference-migration.lock
+	// while keeping read-only dry-run allowed.
+	standaloneDir := filepath.Join(t.TempDir(), "custom-snapshots")
+	if err := os.MkdirAll(standaloneDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll standaloneDir: %v", err)
+	}
+	if _, err := statesnapshots.NewAggregator(standaloneDir).Integrate(0, 0, nil); err != nil {
+		t.Fatalf("Integrate empty standalone manifest: %v", err)
+	}
+	migLock := flock.New(filepath.Join(standaloneDir, ".history-reference-migration.lock"))
+	locked, err := migLock.TryLock()
+	if err != nil || !locked {
+		t.Fatalf("acquire standalone migration lock: locked=%v err=%v", locked, err)
+	}
+	defer func() { _ = migLock.Close() }()
+
+	if _, err := runCLI("--snapshot.dir", standaloneDir, "--json"); err != nil {
+		t.Fatalf("standalone dry-run failed while migration lock held: %v", err)
+	}
+	if _, err := runCLI("--snapshot.dir", standaloneDir, "--yes"); err == nil {
+		t.Fatal("standalone upgrade --yes succeeded while .history-reference-migration.lock was held")
+	}
+	if err := migLock.Close(); err != nil {
+		t.Fatalf("release standalone migration lock: %v", err)
+	}
+	if _, err := runCLI("--snapshot.dir", standaloneDir, "--yes", "--json"); err != nil {
+		t.Fatalf("standalone upgrade --yes failed after releasing migration lock: %v", err)
 	}
 }

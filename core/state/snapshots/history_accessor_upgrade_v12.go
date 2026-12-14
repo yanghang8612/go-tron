@@ -1041,27 +1041,151 @@ func populateTxBuilderFromIndex(ctx context.Context, dir string, idxRef SegmentR
 	return hLo, hHi, nil
 }
 
-func installHistoryAccessorV12HardLink(ctx context.Context, src, dst string, ref SegmentRef) (created bool, err error) {
+var testAfterHistoryAccessorV12InstallHook func(dir string)
+
+func installHistoryAccessorV12HardLink(ctx context.Context, dir, srcRel, dstRel string, ref SegmentRef, ownerScope *pendingOutputScope) error {
 	if err := contextError(ctx); err != nil {
-		return false, err
+		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return false, err
+	if dir == "" || srcRel == "" || dstRel == "" {
+		return errors.New("snapshots: empty V12 hard-link directory or relative path")
 	}
-	if err := os.Link(src, dst); err != nil {
-		if !os.IsExist(err) {
-			return false, err
-		}
-		size, checksum, metaErr := stateDomainChangeBinaryFileMetadataContext(ctx, dst)
-		if metaErr != nil {
-			return false, metaErr
-		}
-		if size != ref.Size || checksum != ref.Checksum {
-			return false, fmt.Errorf("snapshots: conflicting existing file at %q", dst)
-		}
-		return false, nil
+	canonRoot, err := resolveSnapshotRootStrict(dir)
+	if err != nil {
+		return err
 	}
-	return true, nil
+	var slot *abandonedSlotReservation
+	if ownerScope == nil || !ownerScope.noAbandonedCleanup {
+		var slotErr error
+		slot, slotErr = reserveAbandonedOutputSlot(canonRoot)
+		if slotErr != nil {
+			return slotErr
+		}
+	}
+	slotAdopted := false
+	standalonePinnedPhys := ""
+	defer func() {
+		if standalonePinnedPhys != "" {
+			unpinOutputOwnership(canonRoot, standalonePinnedPhys)
+		}
+		if !slotAdopted && slot != nil {
+			slot.release()
+		}
+	}()
+	srcNorm, _, srcPhys, err := resolveValidatedSnapshotPath(canonRoot, srcRel)
+	if err != nil {
+		return err
+	}
+	dstNorm, dstFinalAbs, dstPhys, err := resolveValidatedSnapshotPath(canonRoot, dstRel)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dstPhys), 0o755); err != nil {
+		return err
+	}
+
+	var (
+		created     bool
+		ownerEpoch  uint64
+		createdPhys string
+		createdRel  string
+	)
+	installErr := func() error {
+		manifestPublicationMu.Lock()
+		defer manifestPublicationMu.Unlock()
+
+		var pathErr error
+		srcNorm, _, srcPhys, pathErr = resolveValidatedSnapshotPath(canonRoot, srcNorm)
+		if pathErr != nil {
+			return pathErr
+		}
+		dstNorm, dstFinalAbs, dstPhys, pathErr = resolveValidatedSnapshotPath(canonRoot, dstNorm)
+		if pathErr != nil {
+			return pathErr
+		}
+
+		endInstall := beginPendingOutputInstall(canonRoot, dstNorm)
+		defer endInstall()
+
+		reuseExisting := func(info os.FileInfo) error {
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("snapshots: refusing to reuse non-regular snapshot destination %q", dstNorm)
+			}
+			existingSize, existingChecksum, existingFP, fpStable, metaErr := hashImmutableSnapshotFileWithFingerprint(dstPhys)
+			if metaErr != nil {
+				return fmt.Errorf("snapshots: inspect existing snapshot file %q before V12 hard-link: %w", dstNorm, metaErr)
+			}
+			if ref.Checksum == "" || existingSize != ref.Size || !strings.EqualFold(existingChecksum, ref.Checksum) {
+				return fmt.Errorf("snapshots: conflicting existing file at %q (existing size=%d checksum=%s, expected size=%d checksum=%s)",
+					dstNorm, existingSize, existingChecksum, ref.Size, ref.Checksum)
+			}
+			if fpStable {
+				recordVerifiedSnapshotFileFingerprint(canonRoot, dstNorm, existingSize, existingChecksum, existingFP, true)
+			}
+			recordReusedOutputOwnership(canonRoot, dstPhys, ownerScope, dstNorm)
+			if ownerScope != nil {
+				ownerScope.EnsurePinnedWithIdentity(dstNorm, existingSize, existingChecksum)
+			}
+			return syncSnapshotOutputDirWithSync(canonRoot, dstFinalAbs, nil)
+		}
+
+		if info, statErr := os.Lstat(dstPhys); statErr == nil {
+			return reuseExisting(info)
+		} else if !os.IsNotExist(statErr) {
+			return statErr
+		}
+
+		if err := checkMissingReferencedPathLocked(canonRoot, dstNorm, ref.Size, ref.Checksum, ownerScope, 1, false); err != nil {
+			return err
+		}
+		srcInfo, srcErr := os.Lstat(srcPhys)
+		if srcErr != nil {
+			return srcErr
+		}
+		if !srcInfo.Mode().IsRegular() {
+			return fmt.Errorf("snapshots: refusing to hard-link non-regular source snapshot file %q", srcNorm)
+		}
+		invalidateVerifiedSnapshotFileStat(canonRoot, dstNorm)
+		if err := os.Link(srcPhys, dstPhys); err != nil {
+			if os.IsExist(err) {
+				info, statErr := os.Lstat(dstPhys)
+				if statErr != nil {
+					return statErr
+				}
+				return reuseExisting(info)
+			}
+			return err
+		}
+		if ownerScope == nil {
+			ownerEpoch = recordCreatedOutputOwnershipAndPin(canonRoot, dstPhys)
+			standalonePinnedPhys = dstPhys
+		} else {
+			ownerEpoch = recordCreatedOutputOwnership(canonRoot, dstPhys)
+			ownerScope.EnsurePinnedWithIdentity(dstNorm, ref.Size, ref.Checksum)
+			if !ownerScope.noAbandonedCleanup {
+				if ownerScope.RecordCreatedWithOwnershipAndSlot(dstNorm, ref.Size, ref.Checksum, ownerEpoch, dstPhys, slot) {
+					slotAdopted = true
+				}
+			}
+		}
+		created = true
+		createdPhys = dstPhys
+		createdRel = dstNorm
+		return syncSnapshotOutputDirWithSync(canonRoot, dstFinalAbs, nil)
+	}()
+	if installErr != nil && created && ownerScope == nil {
+		cand := builtOutputCleanupCandidate{
+			ref:        SegmentRef{Path: createdRel, Size: ref.Size, Checksum: ref.Checksum},
+			ownerEpoch: ownerEpoch,
+			physKey:    createdPhys,
+			slot:       slot,
+			ownPinDir:  canonRoot,
+		}
+		slotAdopted = true
+		standalonePinnedPhys = ""
+		reclaimUnreferencedBuiltOutputs(canonRoot, nil, cand)
+	}
+	return installErr
 }
 
 func publishHistoryAccessorV12Built(ctx context.Context, dir string, built historyAccessorV12Built, deleteObsolete bool) (newAccessorPath string, published bool, skipReason string, retErr error) {
@@ -1094,22 +1218,76 @@ func publishHistoryAccessorV12Built(ctx context.Context, dir string, built histo
 		return "", false, "", errors.New("snapshots: V12 trio companion stem mismatch")
 	}
 
-	var createdPaths []string
-	cleanupCreated := func() {
-		for _, p := range createdPaths {
-			_ = os.Remove(p)
-		}
+	ctx, releasePending := withPendingOutputScope(ctx, dir)
+	pendingScope := pendingOutputScopeFromContext(ctx)
+	defer releasePending()
+
+	latestManifest, err := LoadProductionManifest(dir)
+	if err != nil {
+		return "", false, "", err
+	}
+	if !manifestHasExactActiveRefs(latestManifest, oldH, oldI, oldA) {
+		return "", false, "source-changed", nil
 	}
 
-	// Acquire optional staging publication barrier only around manifest
-	// verification, hard-link installation, and coordinated manifest publication.
-	// Release bound.mu and bound.publication BEFORE deleteObsoleteHistoryCompactionFiles
-	// so lease-aware obsolete cleanup (which acquires bound.mu) never self-deadlocks.
+	cleanupPending := func() {
+		created := pendingScope.ReleaseForCleanup()
+		reclaimUnreferencedBuiltOutputs(dir, latestManifest, created...)
+	}
+
 	var (
 		errV12SourceChanged = errors.New("snapshots: V12 upgrade source trio changed")
 		newRefs             = []SegmentRef{newH, newI, newA}
 		manifestPublished   bool
 	)
+
+	// Install destination files BEFORE acquiring stagingBinding.publication /
+	// stagingBinding.mu so installImmutableSnapshotFile (which may acquire
+	// historyRetirement -> manifestPublicationMu) and rollback reclamation
+	// (reclaimUnreferencedBuiltOutputs, which acquires historyRetirement ->
+	// manifestPublicationMu) never invert lock order with stagingBinding.
+	for _, pair := range []struct {
+		src string
+		dst string
+		ref SegmentRef
+	}{
+		{oldH.Path, newH.Path, newH},
+		{oldI.Path, newI.Path, newI},
+	} {
+		if linkErr := installHistoryAccessorV12HardLink(ctx, dir, pair.src, pair.dst, pair.ref, pendingScope); linkErr != nil {
+			if os.IsNotExist(linkErr) {
+				if cur, curErr := LoadProductionManifest(dir); curErr == nil && !manifestHasExactActiveRefs(cur, oldH, oldI, oldA) {
+					linkErr = errV12SourceChanged
+				}
+			}
+			cleanupPending()
+			if errors.Is(linkErr, errV12SourceChanged) {
+				return "", false, "source-changed", nil
+			}
+			return "", false, "", linkErr
+		}
+	}
+	accOutcome, accErr := installImmutableSnapshotFile(dir, newA.Path, built.tmpPath, newA.Size, newA.Checksum, pendingScope)
+	if accOutcome.SrcConsumed {
+		built.tmpPath = ""
+	}
+	if accErr != nil {
+		cleanupPending()
+		return "", false, "", accErr
+	}
+	if hook := testAfterHistoryAccessorV12InstallHook; hook != nil {
+		hook(dir)
+	}
+	if err := contextError(ctx); err != nil {
+		cleanupPending()
+		return "", false, "", err
+	}
+
+	// Acquire optional staging publication barrier only around coordinated
+	// manifest publication. Release bound.mu and bound.publication BEFORE
+	// rollback reclamation (reclaimUnreferencedBuiltOutputs) AND before
+	// deleteObsoleteHistoryCompactionFiles so neither self-deadlocks nor
+	// inverts lock order with historyRetirement -> manifestPublicationMu.
 	if err := func() error {
 		var stagingBinding *historyStagingRetentionBinding
 		if bound, present := historyStagingRetentionFor(dir); present {
@@ -1124,44 +1302,6 @@ func publishHistoryAccessorV12Built(ctx context.Context, dir string, built histo
 				return errors.New("snapshots: history staging cold dependencies not reconciled")
 			}
 			stagingBinding = bound
-		}
-
-		// Pre-check that the exact source trio is still active in manifest.json
-		// before creating destination hard links.
-		latestManifest, err := LoadProductionManifest(dir)
-		if err != nil {
-			return err
-		}
-		if !manifestHasExactActiveRefs(latestManifest, oldH, oldI, oldA) {
-			return errV12SourceChanged
-		}
-
-		installPairs := []struct {
-			src string
-			dst string
-			ref SegmentRef
-		}{
-			{filepath.Join(dir, oldH.Path), filepath.Join(dir, newH.Path), newH},
-			{filepath.Join(dir, oldI.Path), filepath.Join(dir, newI.Path), newI},
-			{built.tmpPath, filepath.Join(dir, newA.Path), newA},
-		}
-		for _, pair := range installPairs {
-			created, linkErr := installHistoryAccessorV12HardLink(ctx, pair.src, pair.dst, pair.ref)
-			if linkErr != nil {
-				cleanupCreated()
-				return linkErr
-			}
-			if created {
-				createdPaths = append(createdPaths, pair.dst)
-			}
-		}
-		if err := syncSnapshotDir(filepath.Dir(filepath.Join(dir, newA.Path))); err != nil {
-			cleanupCreated()
-			return err
-		}
-		if err := contextError(ctx); err != nil {
-			cleanupCreated()
-			return err
 		}
 
 		prevStagingReady := false
@@ -1207,15 +1347,18 @@ func publishHistoryAccessorV12Built(ctx context.Context, dir string, built histo
 			if stagingBinding != nil && prevStagingReady && !manifestPublished && !isManifestPostRenameSyncError(err) {
 				stagingBinding.setReadyLocked(prevStagingReady)
 			}
-			// Only unlink destination files on definitive pre-rename errors;
-			// never unlink after an uncertain post-rename sync error.
-			if !manifestPublished && !isManifestPostRenameSyncError(err) {
-				cleanupCreated()
-			}
 			return err
 		}
 		return nil
 	}(); err != nil {
+		// Reclaim unreferenced newly created outputs STRICTLY AFTER releasing
+		// bound.mu and bound.publication, and ONLY on definitive pre-rename
+		// failures; never reclaim after an uncertain post-rename sync error.
+		if !manifestPublished && !isManifestPostRenameSyncError(err) {
+			cleanupPending()
+		} else {
+			releasePending()
+		}
 		if errors.Is(err, errV12SourceChanged) {
 			return "", false, "source-changed", nil
 		}
@@ -1224,6 +1367,7 @@ func publishHistoryAccessorV12Built(ctx context.Context, dir string, built histo
 		}
 		return "", false, "", err
 	}
+	releasePending()
 	if deleteObsolete {
 		if err := deleteObsoleteHistoryCompactionFiles(dir, []historyCompactionCandidate{built.entry.candidate}, newRefs); err != nil {
 			return newA.Path, true, "", err

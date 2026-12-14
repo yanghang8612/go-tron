@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -775,4 +776,497 @@ func TestIdleRunnerUpgradeHistoryAccessorsV12LowestPriorityAndNoOpSettled(t *tes
 	if runner.compactionBudget.accessorV12UpgradeIdleGen != mAfter.Generation {
 		t.Fatalf("accessorV12UpgradeIdleGen = %d, want %d", runner.compactionBudget.accessorV12UpgradeIdleGen, mAfter.Generation)
 	}
+}
+
+func collectHistorySegmentFiles(t *testing.T, dir string) map[string]struct{} {
+	t.Helper()
+	files := make(map[string]struct{})
+	err := filepath.Walk(dir, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if info.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if strings.HasSuffix(rel, ".seg") || strings.HasSuffix(rel, ".idx") || strings.HasSuffix(rel, ".kv") {
+			files[rel] = struct{}{}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %q: %v", dir, err)
+	}
+	return files
+}
+
+func assertV12TrioIntactAndReadable(t *testing.T, ctx context.Context, dir string, expectedChanges []*rawdb.StateDomainChange, fromTx, toTx uint64) {
+	t.Helper()
+	mAfter, err := LoadProductionManifest(dir)
+	if err != nil {
+		t.Fatalf("LoadProductionManifest: %v", err)
+	}
+	if err := mAfter.ValidateProduction(); err != nil {
+		t.Fatalf("ValidateProduction: %v", err)
+	}
+	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
+	candidates := historyCompactionCandidates(mAfter, cfg)
+	if len(candidates) != 1 {
+		t.Fatalf("active trios = %d, want 1", len(candidates))
+	}
+	c := candidates[0]
+	accRef, okAcc := historyCompactionCompanion(c, SegmentAccessor)
+	idxRef, okIdx := historyCompactionCompanion(c, SegmentInverted)
+	if !okAcc || !okIdx {
+		t.Fatalf("missing companions for %+v", c.history)
+	}
+	for _, ref := range []SegmentRef{c.history, idxRef, accRef} {
+		size, checksum, metaErr := stateDomainChangeBinaryFileMetadataContext(ctx, filepath.Join(dir, ref.Path))
+		if metaErr != nil {
+			t.Fatalf("stat/hash active ref %q: %v", ref.Path, metaErr)
+		}
+		if size != ref.Size || !strings.EqualFold(checksum, ref.Checksum) {
+			t.Fatalf("active ref %q mismatch: got (%d,%s), want (%d,%s)", ref.Path, size, checksum, ref.Size, ref.Checksum)
+		}
+	}
+	ver, raw, err := probeHistoryAccessorV12Version(dir, accRef)
+	if err != nil || !raw || ver != stateDomainChangeBinaryAccessorVersionV12 {
+		t.Fatalf("upgraded accessor %q version=(v%d, raw=%v, err=%v), want V12", accRef.Path, ver, raw, err)
+	}
+	if err := verifyStateDomainChangeBinaryTriplet(dir, c.history, idxRef, accRef); err != nil {
+		t.Fatalf("verifyStateDomainChangeBinaryTriplet(%q): %v", accRef.Path, err)
+	}
+	byKey := make(map[string][]*rawdb.StateDomainChange)
+	for _, ch := range expectedChanges {
+		k := string(stateDomainChangeBinaryAccessorKey(ch))
+		byKey[k] = append(byKey[k], ch)
+	}
+	for k, wantRows := range byKey {
+		gotRows, err := lookupStateDomainChangeHistoryByAccessorKey(ctx, dir, mAfter, []byte(k), fromTx, toTx)
+		if err != nil {
+			t.Fatalf("lookup key %x: %v", []byte(k), err)
+		}
+		if len(gotRows) != len(wantRows) {
+			t.Fatalf("key %x rows=%d, want %d", []byte(k), len(gotRows), len(wantRows))
+		}
+		for i := range wantRows {
+			if gotRows[i].TxNum != wantRows[i].TxNum || !bytes.Equal(gotRows[i].Prev, wantRows[i].Prev) {
+				t.Fatalf("key %x row %d mismatch: got (tx=%d prev=%x) want (tx=%d prev=%x)",
+					[]byte(k), i, gotRows[i].TxNum, gotRows[i].Prev, wantRows[i].TxNum, wantRows[i].Prev)
+			}
+		}
+	}
+}
+
+func TestUpgradeHistoryAccessorsV12_ConcurrentPublisherAdoptionPreservesActiveFiles(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("concurrent-in-process-v12-publisher-adoption", func(t *testing.T) {
+		dir := t.TempDir()
+		v9Refs, v9Changes := buildVersionedHistoryTrioFixture(t, dir, 100, 1999, stateDomainChangeBinaryAccessorVersionV9, false, 0)
+		if _, err := NewAggregator(dir).Integrate(v9Refs[0].FromTxNum, v9Refs[0].ToTxNum, v9Refs); err != nil {
+			t.Fatalf("Integrate v9: %v", err)
+		}
+
+		aInstalled := make(chan struct{})
+		releaseA := make(chan struct{})
+		var paused atomic.Bool
+		prevHook := testAfterHistoryAccessorV12InstallHook
+		testAfterHistoryAccessorV12InstallHook = func(hookDir string) {
+			if paused.CompareAndSwap(false, true) {
+				close(aInstalled)
+				<-releaseA
+			}
+		}
+		t.Cleanup(func() { testAfterHistoryAccessorV12InstallHook = prevHook })
+
+		type upgradeOutcome struct {
+			res *HistoryAccessorV12UpgradeResult
+			err error
+		}
+		doneA := make(chan upgradeOutcome, 1)
+		go func() {
+			resA, errA := UpgradeHistoryAccessorsV12Context(ctx, dir, HistoryAccessorV12UpgradeOptions{
+				Workers:           1,
+				MinSavingsPercent: 1,
+			})
+			doneA <- upgradeOutcome{res: resA, err: errA}
+		}()
+
+		select {
+		case <-aInstalled:
+		case <-time.After(15 * time.Second):
+			t.Fatal("timed out waiting for caller A to install V12 destination files")
+		}
+
+		// Caller B runs concurrently against the same directory, reuses A's
+		// content-addressed files, publishes manifest.json, and deletes oldH/I/A.
+		resB, errB := UpgradeHistoryAccessorsV12Context(ctx, dir, HistoryAccessorV12UpgradeOptions{
+			Workers:           1,
+			MinSavingsPercent: 1,
+		})
+		if errB != nil {
+			close(releaseA)
+			t.Fatalf("caller B upgrade failed: %v", errB)
+		}
+		if resB.Upgraded != 1 || resB.Skipped != 0 {
+			close(releaseA)
+			t.Fatalf("unexpected caller B result: %+v", resB)
+		}
+		for _, oldRef := range v9Refs {
+			if _, err := os.Stat(filepath.Join(dir, oldRef.Path)); !os.IsNotExist(err) {
+				close(releaseA)
+				t.Fatalf("expected caller B to delete obsolete %q, stat err=%v", oldRef.Path, err)
+			}
+		}
+
+		// Resume caller A: it must hit errV12SourceChanged, skip cleanly, and
+		// MUST NOT delete any of B's active V12 trio files.
+		close(releaseA)
+		outA := <-doneA
+		if outA.err != nil {
+			t.Fatalf("caller A returned unexpected error: %v", outA.err)
+		}
+		if outA.res.Upgraded != 0 || outA.res.Skipped != 1 {
+			t.Fatalf("caller A result = %+v, want Upgraded=0 Skipped=1", outA.res)
+		}
+		assertV12TrioIntactAndReadable(t, ctx, dir, v9Changes, 100, 1999)
+	})
+
+	t.Run("cross-process-manifest-adoption-without-reuse-table", func(t *testing.T) {
+		dir := t.TempDir()
+		v9Refs, v9Changes := buildVersionedHistoryTrioFixture(t, dir, 100, 1999, stateDomainChangeBinaryAccessorVersionV9, false, 0)
+		if _, err := NewAggregator(dir).Integrate(v9Refs[0].FromTxNum, v9Refs[0].ToTxNum, v9Refs); err != nil {
+			t.Fatalf("Integrate v9: %v", err)
+		}
+		beforeFiles := collectHistorySegmentFiles(t, dir)
+
+		aInstalled := make(chan struct{})
+		releaseA := make(chan struct{})
+		var paused atomic.Bool
+		prevHook := testAfterHistoryAccessorV12InstallHook
+		testAfterHistoryAccessorV12InstallHook = func(hookDir string) {
+			if paused.CompareAndSwap(false, true) {
+				close(aInstalled)
+				<-releaseA
+			}
+		}
+		t.Cleanup(func() { testAfterHistoryAccessorV12InstallHook = prevHook })
+
+		type upgradeOutcome struct {
+			res *HistoryAccessorV12UpgradeResult
+			err error
+		}
+		doneA := make(chan upgradeOutcome, 1)
+		go func() {
+			resA, errA := UpgradeHistoryAccessorsV12Context(ctx, dir, HistoryAccessorV12UpgradeOptions{
+				Workers:           1,
+				MinSavingsPercent: 1,
+			})
+			doneA <- upgradeOutcome{res: resA, err: errA}
+		}()
+
+		select {
+		case <-aInstalled:
+		case <-time.After(15 * time.Second):
+			t.Fatal("timed out waiting for caller A to install V12 destination files")
+		}
+
+		// Simulate another OS process adopting A's exact newly installed files
+		// into manifest.json directly (without calling recordReusedOutputOwnership
+		// in this process's ownership map).
+		afterFiles := collectHistorySegmentFiles(t, dir)
+		var newSeg, newIdx, newKv string
+		for rel := range afterFiles {
+			if _, existed := beforeFiles[rel]; existed {
+				continue
+			}
+			switch {
+			case strings.HasSuffix(rel, ".seg"):
+				newSeg = rel
+			case strings.HasSuffix(rel, ".idx"):
+				newIdx = rel
+			case strings.HasSuffix(rel, ".kv"):
+				newKv = rel
+			}
+		}
+		if newSeg == "" || newIdx == "" || newKv == "" {
+			close(releaseA)
+			t.Fatalf("expected 3 newly installed files (.seg/.idx/.kv), got seg=%q idx=%q kv=%q", newSeg, newIdx, newKv)
+		}
+		newH, newI, newA := v9Refs[0], v9Refs[1], v9Refs[2]
+		newH.Path, newI.Path, newA.Path = newSeg, newIdx, newKv
+		var metaErr error
+		newA.Size, newA.Checksum, metaErr = stateDomainChangeBinaryFileMetadataContext(ctx, filepath.Join(dir, newA.Path))
+		if metaErr != nil {
+			close(releaseA)
+			t.Fatalf("hash newA: %v", metaErr)
+		}
+		if _, err := NewAggregator(dir).Integrate(newH.FromTxNum, newH.ToTxNum, []SegmentRef{newH, newI, newA}); err != nil {
+			close(releaseA)
+			t.Fatalf("external Integrate adopting newRefs: %v", err)
+		}
+
+		close(releaseA)
+		outA := <-doneA
+		if outA.err != nil {
+			t.Fatalf("caller A returned unexpected error: %v", outA.err)
+		}
+		if outA.res.Upgraded != 0 || outA.res.Skipped != 1 {
+			t.Fatalf("caller A result = %+v, want Upgraded=0 Skipped=1", outA.res)
+		}
+		assertV12TrioIntactAndReadable(t, ctx, dir, v9Changes, 100, 1999)
+	})
+
+	t.Run("non-adopting-source-change-reclaims-orphans", func(t *testing.T) {
+		dir := t.TempDir()
+		v9Refs, _ := buildVersionedHistoryTrioFixture(t, dir, 100, 1999, stateDomainChangeBinaryAccessorVersionV9, false, 0)
+		if _, err := NewAggregator(dir).Integrate(v9Refs[0].FromTxNum, v9Refs[0].ToTxNum, v9Refs); err != nil {
+			t.Fatalf("Integrate v9: %v", err)
+		}
+		beforeFiles := collectHistorySegmentFiles(t, dir)
+
+		aInstalled := make(chan struct{})
+		releaseA := make(chan struct{})
+		var paused atomic.Bool
+		prevHook := testAfterHistoryAccessorV12InstallHook
+		testAfterHistoryAccessorV12InstallHook = func(hookDir string) {
+			if paused.CompareAndSwap(false, true) {
+				close(aInstalled)
+				<-releaseA
+			}
+		}
+		t.Cleanup(func() { testAfterHistoryAccessorV12InstallHook = prevHook })
+
+		type upgradeOutcome struct {
+			res *HistoryAccessorV12UpgradeResult
+			err error
+		}
+		doneA := make(chan upgradeOutcome, 1)
+		go func() {
+			resA, errA := UpgradeHistoryAccessorsV12Context(ctx, dir, HistoryAccessorV12UpgradeOptions{
+				Workers:           1,
+				MinSavingsPercent: 1,
+			})
+			doneA <- upgradeOutcome{res: resA, err: errA}
+		}()
+
+		select {
+		case <-aInstalled:
+		case <-time.After(15 * time.Second):
+			t.Fatal("timed out waiting for caller A to install V12 destination files")
+		}
+
+		afterFiles := collectHistorySegmentFiles(t, dir)
+		var createdByA []string
+		for rel := range afterFiles {
+			if _, existed := beforeFiles[rel]; !existed {
+				createdByA = append(createdByA, rel)
+			}
+		}
+		if len(createdByA) != 3 {
+			close(releaseA)
+			t.Fatalf("expected 3 newly created files by A, got %v", createdByA)
+		}
+
+		// Replace [100, 1999] with a wider [100, 2499] trio so A's newly created
+		// files are genuinely unreferenced and must be reclaimed on rollback.
+		widerRefs, widerChanges := buildVersionedHistoryTrioFixture(t, dir, 100, 2499, stateDomainChangeBinaryAccessorVersionV12, false, 0)
+		if _, err := NewAggregator(dir).Integrate(widerRefs[0].FromTxNum, widerRefs[0].ToTxNum, widerRefs); err != nil {
+			close(releaseA)
+			t.Fatalf("Integrate wider replacement: %v", err)
+		}
+
+		close(releaseA)
+		outA := <-doneA
+		if outA.err != nil {
+			t.Fatalf("caller A returned unexpected error: %v", outA.err)
+		}
+		if outA.res.Upgraded != 0 || outA.res.Skipped != 1 {
+			t.Fatalf("caller A result = %+v, want Upgraded=0 Skipped=1", outA.res)
+		}
+		for _, orphan := range createdByA {
+			if _, err := os.Stat(filepath.Join(dir, orphan)); !os.IsNotExist(err) {
+				t.Fatalf("expected unreferenced rollback output %q to be reclaimed, stat err=%v", orphan, err)
+			}
+		}
+		assertV12TrioIntactAndReadable(t, ctx, dir, widerChanges, 100, 2499)
+	})
+}
+
+func TestUpgradeHistoryAccessorsV12_StagingBoundPublishAndRollbackNoDeadlock(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	v9Refs, v9Changes := buildVersionedHistoryTrioFixture(t, dir, 100, 1999, stateDomainChangeBinaryAccessorVersionV9, false, 0)
+	manifest := NewManifestForChain(100, 1999, v9Refs, ChainIdentity{
+		ChainID:     1,
+		NetworkID:   1,
+		GenesisHash: (common.Hash{1}).Hex(),
+	})
+	if err := PublishManifest(dir, manifest); err != nil {
+		t.Fatalf("PublishManifest: %v", err)
+	}
+
+	root := t.TempDir()
+	hot, err := rawdb.NewPebbleDB(filepath.Join(root, "hot"), 16, 16)
+	if err != nil {
+		t.Fatalf("NewPebbleDB: %v", err)
+	}
+	stage, err := rawdb.NewHistoryStagingPebbleDB(filepath.Join(root, "stage"), 16, 16, false)
+	if err != nil {
+		_ = hot.Close()
+		t.Fatalf("NewHistoryStagingPebbleDB: %v", err)
+	}
+	t.Cleanup(func() {
+		historyStagingRetention.Delete(historyStagingRetentionKey(dir))
+		_ = hot.Close()
+		_ = stage.Close()
+	})
+
+	identity := rawdb.HistoryStagingIdentity{
+		Version:     rawdb.HistoryStagingFormatVersion,
+		GenesisHash: common.Hash{1},
+		NetworkID:   1,
+		SourceID:    [32]byte{2},
+		TargetID:    [32]byte{3},
+	}
+	staging, err := rawdb.NewHistoryStagingManager(hot, stage, identity)
+	if err != nil {
+		t.Fatalf("NewHistoryStagingManager: %v", err)
+	}
+	if err := staging.Initialize(ctx); err != nil {
+		t.Fatalf("staging.Initialize: %v", err)
+	}
+	if err := staging.InitializeOfflineSourceRoutes(ctx, 1, 1, 1); err != nil {
+		t.Fatalf("InitializeOfflineSourceRoutes: %v", err)
+	}
+	if err := BindHistoryStagingColdRetention(dir, staging); err != nil {
+		t.Fatalf("BindHistoryStagingColdRetention: %v", err)
+	}
+	if releaseRead, err := AcquireHistoryStagingPublicationRead(ctx, dir); err != nil {
+		t.Fatalf("pre-test AcquireHistoryStagingPublicationRead: %v", err)
+	} else {
+		releaseRead()
+	}
+
+	// 1. Pre-rename rollback under an active staging binding: remove the newly
+	// installed .kv right before coordinated manifest publication so
+	// integrateWithPhysicalCheckCoordinatedAndSync fails pre-rename AFTER
+	// validate sets stagingBinding.ready=false. Must restore staging readiness,
+	// release bound.mu/bound.publication, and reclaim the remaining new .seg/.idx
+	// without deadlocking.
+	beforeFiles := collectHistorySegmentFiles(t, dir)
+	var createdByRollback []string
+	prevHook := testAfterHistoryAccessorV12InstallHook
+	testAfterHistoryAccessorV12InstallHook = func(hookDir string) {
+		_ = filepath.Walk(hookDir, func(path string, info os.FileInfo, walkErr error) error {
+			if walkErr != nil || info.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(hookDir, path)
+			if err != nil {
+				return nil
+			}
+			rel = filepath.ToSlash(rel)
+			if !strings.HasSuffix(rel, ".seg") && !strings.HasSuffix(rel, ".idx") && !strings.HasSuffix(rel, ".kv") {
+				return nil
+			}
+			if _, existed := beforeFiles[rel]; existed {
+				return nil
+			}
+			createdByRollback = append(createdByRollback, rel)
+			if strings.HasSuffix(rel, ".kv") {
+				_ = os.Remove(filepath.Join(hookDir, rel))
+			}
+			return nil
+		})
+	}
+	t.Cleanup(func() { testAfterHistoryAccessorV12InstallHook = prevHook })
+
+	rollbackDone := make(chan error, 1)
+	go func() {
+		_, upErr := UpgradeHistoryAccessorsV12Context(ctx, dir, HistoryAccessorV12UpgradeOptions{
+			Workers:           1,
+			MinSavingsPercent: 1,
+			RetainObsolete:    false,
+		})
+		rollbackDone <- upErr
+	}()
+	select {
+	case rollErr := <-rollbackDone:
+		if rollErr == nil {
+			t.Fatal("expected pre-rename physical verification error when new .kv was removed")
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("staging-bound V12 pre-rename rollback deadlocked")
+	}
+	testAfterHistoryAccessorV12InstallHook = prevHook
+
+	// Staging readiness must be restored after definitive pre-rename failure.
+	if releaseRead, err := AcquireHistoryStagingPublicationRead(ctx, dir); err != nil {
+		t.Fatalf("AcquireHistoryStagingPublicationRead after pre-rename rollback: %v", err)
+	} else {
+		releaseRead()
+	}
+	// All unreferenced rollback files (.seg/.idx/.kv) must be reclaimed cleanly.
+	if len(createdByRollback) != 3 {
+		t.Fatalf("expected 3 created files during rollback test, got %v", createdByRollback)
+	}
+	for _, rel := range createdByRollback {
+		if _, err := os.Stat(filepath.Join(dir, rel)); !os.IsNotExist(err) {
+			t.Fatalf("expected staging-bound rollback output %q to be reclaimed, stat err=%v", rel, err)
+		}
+	}
+	// Source V9 trio must remain completely untouched.
+	for _, oldRef := range v9Refs {
+		if _, err := os.Stat(filepath.Join(dir, oldRef.Path)); err != nil {
+			t.Fatalf("source V9 file %q damaged during rollback: %v", oldRef.Path, err)
+		}
+	}
+
+	// 2. Full staging-bound V12 publish with RetainObsolete=false must complete
+	// without deadlocking across staging cold rebind and lease-aware obsolete
+	// file deletion, keep staging publication read-ready, delete old V9 files,
+	// and preserve full V12 read parity.
+	type pubOutcome struct {
+		res *HistoryAccessorV12UpgradeResult
+		err error
+	}
+	pubDone := make(chan pubOutcome, 1)
+	go func() {
+		res, upErr := UpgradeHistoryAccessorsV12Context(ctx, dir, HistoryAccessorV12UpgradeOptions{
+			Workers:           1,
+			MinSavingsPercent: 1,
+			RetainObsolete:    false,
+		})
+		pubDone <- pubOutcome{res: res, err: upErr}
+	}()
+	var pubOut pubOutcome
+	select {
+	case pubOut = <-pubDone:
+	case <-time.After(15 * time.Second):
+		t.Fatal("staging-bound V12 publish + obsolete deletion deadlocked")
+	}
+	if pubOut.err != nil {
+		t.Fatalf("staging-bound V12 upgrade failed: %v", pubOut.err)
+	}
+	if pubOut.res.Upgraded != 1 || pubOut.res.Skipped != 0 {
+		t.Fatalf("unexpected staging-bound V12 upgrade result: %+v", pubOut.res)
+	}
+	if releaseRead, err := AcquireHistoryStagingPublicationRead(ctx, dir); err != nil {
+		t.Fatalf("AcquireHistoryStagingPublicationRead after V12 publish: %v", err)
+	} else {
+		releaseRead()
+	}
+	for _, oldRef := range v9Refs {
+		if _, err := os.Stat(filepath.Join(dir, oldRef.Path)); !os.IsNotExist(err) {
+			t.Fatalf("expected obsolete V9 file %q to be deleted after staging-bound publish, stat err=%v", oldRef.Path, err)
+		}
+	}
+	assertV12TrioIntactAndReadable(t, ctx, dir, v9Changes, 100, 1999)
 }

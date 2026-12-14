@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
@@ -95,27 +96,29 @@ func TestCrossDomainP2PPeerAndPbftRateLimiterIntegration(t *testing.T) {
 		t.Fatalf("probeP2PPbftLimiter() = (%v, %v), want (true, true)", handlesMsg, handlesCommit)
 	}
 
-	ps := &peerState{rl: p2p.NewRateLimiter()}
-	now := time.Now()
-	for i := 0; i < 200; i++ {
-		if !ps.allowPbftMessage(p2p.MsgPbftMsg, now) {
-			t.Fatalf("0x34 denied early at permit %d/200", i+1)
+	synctest.Test(t, func(t *testing.T) {
+		ps := &peerState{rl: p2p.NewRateLimiter()}
+		now := time.Now()
+		for i := 0; i < 200; i++ {
+			if !ps.allowPbftMessage(p2p.MsgPbftMsg, now) {
+				t.Fatalf("0x34 denied early at permit %d/200", i+1)
+			}
 		}
-	}
-	if ps.allowPbftMessage(p2p.MsgPbftMsg, now) {
-		t.Fatal("0x34 permit 201 unexpectedly allowed beyond p2p.RateLimiter 200 burst")
-	}
-	for i := 0; i < 320; i++ {
-		if !ps.allowPbftMessage(p2p.MsgPbftCommitMsg, now) {
-			t.Fatalf("0x14 denied early at permit %d/320", i+1)
+		if ps.allowPbftMessage(p2p.MsgPbftMsg, now) {
+			t.Fatal("0x34 permit 201 unexpectedly allowed beyond p2p.RateLimiter 200 burst")
 		}
-	}
-	if ps.allowPbftMessage(p2p.MsgPbftCommitMsg, now) {
-		t.Fatal("0x14 permit 321 unexpectedly allowed beyond p2p.RateLimiter 320 burst")
-	}
-	if ps.pbftRL.inited {
-		t.Fatal("fallback net pbftRL was initialized despite p2p.RateLimiter owning 0x34 & 0x14 (double-throttling risk)")
-	}
+		for i := 0; i < 320; i++ {
+			if !ps.allowPbftMessage(p2p.MsgPbftCommitMsg, now) {
+				t.Fatalf("0x14 denied early at permit %d/320", i+1)
+			}
+		}
+		if ps.allowPbftMessage(p2p.MsgPbftCommitMsg, now) {
+			t.Fatal("0x14 permit 321 unexpectedly allowed beyond p2p.RateLimiter 320 burst")
+		}
+		if ps.pbftRL.inited {
+			t.Fatal("fallback net pbftRL was initialized despite p2p.RateLimiter owning 0x34 & 0x14 (double-throttling risk)")
+		}
+	})
 }
 
 func TestPreparedMsgFanoutBroadcasterRelayAndPbft(t *testing.T) {
@@ -124,10 +127,12 @@ func TestPreparedMsgFanoutBroadcasterRelayAndPbft(t *testing.T) {
 		defer clean1()
 		pComp2, chComp2, clean2 := startCapturePeer(t, "comp2:1", true)
 		defer clean2()
-		pPlain, chPlain, clean3 := startCapturePeer(t, "plain:1", false)
+		pComp3, chComp3, clean3 := startCapturePeer(t, "comp3:1", true)
 		defer clean3()
-		pClosed, _, clean4 := startCapturePeer(t, "closed:1", true)
-		clean4() // already closed -> TrySendPrepared must return false & trigger rollback
+		pPlain, chPlain, clean4 := startCapturePeer(t, "plain:1", false)
+		defer clean4()
+		pClosed, _, clean5 := startCapturePeer(t, "closed:1", true)
+		clean5() // already closed -> TrySendPrepared must return false & trigger rollback
 
 		h1 := tcommon.Hash{0x11}
 		h2 := tcommon.Hash{0x22}
@@ -135,22 +140,25 @@ func TestPreparedMsgFanoutBroadcasterRelayAndPbft(t *testing.T) {
 		items := []spreadItem{
 			{hash: h1, invType: corepb.Inventory_TRX},
 			{hash: h2, invType: corepb.Inventory_TRX},
-			{hash: h3, invType: corepb.Inventory_TRX, origin: pComp2}, // pComp2 gets minus-one batch
+			{hash: h3, invType: corepb.Inventory_TRX, origin: pComp2}, // pComp2 & pComp3 both omit h3 and share minusOnePrepared[2]
 		}
 
 		var spreadMu sync.Mutex
 		spreadCount := make(map[*p2p.Peer]int)
 		rollbackCount := make(map[*p2p.Peer]int)
 
+		peers := []*p2p.Peer{pComp1, pComp2, pComp3, pPlain, pClosed}
 		bs := NewBroadcastService(func() []*p2p.Peer {
-			return []*p2p.Peer{pComp1, pComp2, pPlain, pClosed}
+			return peers
 		})
 		bs.flushType(
 			corepb.Inventory_TRX,
 			items,
-			[]*p2p.Peer{pComp1, pComp2, pPlain, pClosed},
+			peers,
 			nil,
-			nil,
+			func(peer *p2p.Peer, _ corepb.Inventory_InventoryType, hash tcommon.Hash) bool {
+				return peer == pComp3 && hash == h3
+			},
 			func(peer *p2p.Peer, _ corepb.Inventory_InventoryType, hashes []tcommon.Hash) {
 				spreadMu.Lock()
 				spreadCount[peer] += len(hashes)
@@ -166,25 +174,29 @@ func TestPreparedMsgFanoutBroadcasterRelayAndPbft(t *testing.T) {
 		fComp1 := waitCaptureFrame(t, chComp1, "pComp1")
 		fPlain := waitCaptureFrame(t, chPlain, "pPlain")
 		fComp2 := waitCaptureFrame(t, chComp2, "pComp2")
+		fComp3 := waitCaptureFrame(t, chComp3, "pComp3")
 
-		if fComp1.code != p2p.MsgInventory || fPlain.code != p2p.MsgInventory || fComp2.code != p2p.MsgInventory {
-			t.Fatalf("unexpected codes: comp1=0x%x plain=0x%x comp2=0x%x", fComp1.code, fPlain.code, fComp2.code)
+		if fComp1.code != p2p.MsgInventory || fPlain.code != p2p.MsgInventory || fComp2.code != p2p.MsgInventory || fComp3.code != p2p.MsgInventory {
+			t.Fatalf("unexpected codes: comp1=0x%x plain=0x%x comp2=0x%x comp3=0x%x", fComp1.code, fPlain.code, fComp2.code, fComp3.code)
 		}
 		if !bytes.Equal(fComp1.payload, fPlain.payload) {
 			t.Fatal("compressed and uncompressed peers received different Inventory payloads")
+		}
+		if !bytes.Equal(fComp2.payload, fComp3.payload) {
+			t.Fatal("peers sharing minus-one batch received different Inventory payloads")
 		}
 		var invFull, invMinusOne corepb.Inventory
 		if err := proto.Unmarshal(fComp1.payload, &invFull); err != nil {
 			t.Fatalf("unmarshal full inv: %v", err)
 		}
-		if len(invFull.Ids) != 3 {
-			t.Fatalf("full inv len=%d, want 3", len(invFull.Ids))
+		if len(invFull.Ids) != 3 || !bytes.Equal(invFull.Ids[0], h1[:]) || !bytes.Equal(invFull.Ids[1], h2[:]) || !bytes.Equal(invFull.Ids[2], h3[:]) {
+			t.Fatalf("full inv IDs = %x, want [%x %x %x]", invFull.Ids, h1, h2, h3)
 		}
 		if err := proto.Unmarshal(fComp2.payload, &invMinusOne); err != nil {
 			t.Fatalf("unmarshal minus-one inv: %v", err)
 		}
-		if len(invMinusOne.Ids) != 2 {
-			t.Fatalf("minus-one inv len=%d, want 2", len(invMinusOne.Ids))
+		if len(invMinusOne.Ids) != 2 || !bytes.Equal(invMinusOne.Ids[0], h1[:]) || !bytes.Equal(invMinusOne.Ids[1], h2[:]) {
+			t.Fatalf("minus-one inv IDs = %x, want [%x %x]", invMinusOne.Ids, h1, h2)
 		}
 
 		spreadMu.Lock()
@@ -197,6 +209,9 @@ func TestPreparedMsgFanoutBroadcasterRelayAndPbft(t *testing.T) {
 		}
 		if spreadCount[pComp2] != 2 || rollbackCount[pComp2] != 0 {
 			t.Fatalf("pComp2 spread=%d rollback=%d, want 2/0", spreadCount[pComp2], rollbackCount[pComp2])
+		}
+		if spreadCount[pComp3] != 2 || rollbackCount[pComp3] != 0 {
+			t.Fatalf("pComp3 spread=%d rollback=%d, want 2/0", spreadCount[pComp3], rollbackCount[pComp3])
 		}
 		if spreadCount[pClosed] != 3 || rollbackCount[pClosed] != 3 {
 			t.Fatalf("pClosed spread=%d rollback=%d, want 3/3 (drop must roll back)", spreadCount[pClosed], rollbackCount[pClosed])

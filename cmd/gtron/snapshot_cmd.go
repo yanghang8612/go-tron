@@ -17,6 +17,7 @@ import (
 
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/gofrs/flock"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core"
 	chainfreezer "github.com/tronprotocol/go-tron/core/freezer"
@@ -2185,6 +2186,26 @@ func snapshotUpgradeHistoryAccessorsV12Cmd(ctx *cli.Context) (retErr error) {
 				}
 				defer func() { retErr = errors.Join(retErr, db.Close()) }()
 			}
+		}
+		// Also serialize standalone offline snapshot-directory runs (including
+		// --snapshot.dir without a sibling chaindata/) against concurrent V12
+		// upgrades, reference migrations, and accessor adoptions.
+		if dirInfo, err := os.Stat(dir); err == nil && dirInfo.IsDir() {
+			lockPath := filepath.Join(dir, ".history-reference-migration.lock")
+			if lockInfo, statErr := os.Lstat(lockPath); statErr == nil && !lockInfo.Mode().IsRegular() {
+				return fmt.Errorf("offline V12 accessor upgrade refuses non-regular lock file %q", lockPath)
+			} else if statErr != nil && !os.IsNotExist(statErr) {
+				return fmt.Errorf("offline V12 accessor upgrade inspect lock file %q: %w", lockPath, statErr)
+			}
+			migLock := flock.New(lockPath)
+			locked, lockErr := migLock.TryLock()
+			if lockErr != nil {
+				return fmt.Errorf("offline V12 accessor upgrade acquire snapshot migration lock: %w", lockErr)
+			}
+			if !locked {
+				return errors.New("offline V12 accessor upgrade requires an exclusive snapshot migration lock (another snapshot migration or V12 upgrade is running)")
+			}
+			defer func() { retErr = errors.Join(retErr, migLock.Close()) }()
 		}
 	}
 	out := ctx.App.Writer
