@@ -347,7 +347,7 @@ func TestHandleChainInventoryOverflowAndSummaryTailReject(t *testing.T) {
 	b2, _ := bc.BlockIDByNumber(2)
 	b3, _ := bc.BlockIDByNumber(3)
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.syncPeer = pLoop
 	ps, _ := ss.addPeerStateLocked(pLoop)
 	ps.chainRequested = true
@@ -384,7 +384,7 @@ func TestHandleRawBlockCheckedErrorsInsteadOfSwallowing(t *testing.T) {
 	h.peers[peer.ID()] = &peerState{peer: peer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
 	h.mu.Unlock()
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.mu.Unlock()
 
 	// Valid top-level wire framing (passes precheckBlockRaw) but missing block_header -> BlockIDFromRaw fails.

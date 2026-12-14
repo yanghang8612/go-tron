@@ -25,14 +25,14 @@ func TestPeerDisconnectedAbortsSyncState(t *testing.T) {
 	peer := p2p.NewPeer(c1, "test-peer", false, nil)
 
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.syncPeer = peer
 	ss.mu.Unlock()
 
 	ss.PeerDisconnected(peer)
 
 	ss.mu.Lock()
-	syncing := ss.syncing
+	syncing := ss.syncing.Load()
 	syncPeer := ss.syncPeer
 	ss.mu.Unlock()
 
@@ -61,7 +61,7 @@ func TestPeerDisconnectedIgnoresNonSyncPeer(t *testing.T) {
 	otherPeer := p2p.NewPeer(d1, "other-peer", false, nil)
 
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.syncPeer = syncPeer
 	ss.mu.Unlock()
 
@@ -85,7 +85,7 @@ func TestFetchTimeoutAbortsSyncState(t *testing.T) {
 	peer := p2p.NewPeer(c1, "stalled-peer", false, nil)
 
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.syncPeer = peer
 	ss.armFetchTimer() // starts 50ms countdown
 	ss.mu.Unlock()

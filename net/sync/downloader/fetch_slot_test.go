@@ -390,3 +390,65 @@ func (a *recordingFetchSlotRefillApplier) DelayFetch(FetchSlotPlan) {
 func (a *recordingFetchSlotRefillApplier) SendFetch(FetchSlotPlan) {
 	a.slotCalls = append(a.slotCalls, FetchSlotSend)
 }
+
+func TestNET50_ApplyFetchSlotRefillOwnedTransfersOwnershipWithoutUnusedHashes(t *testing.T) {
+	now := time.Unix(200, 0)
+	batch := make([]types.BlockID, 100)
+	for i := range batch {
+		batch[i] = queueID(uint64(i + 1))
+	}
+	applier := &recordingFetchSlotRefillApplier{
+		batch: batch,
+		slotInput: FetchSlotInput{
+			Now:         now,
+			MinInterval: 150 * time.Millisecond,
+		},
+	}
+	got := ApplyFetchSlotRefillOwned(FetchSlotRefillInput{
+		Eligibility: FetchSlotEligibilityInput{PeerPresent: true},
+	}, applier)
+	if !got.Plan.Eligible || !got.SendFetch || got.SlotPlan.Request.Inflight != 100 {
+		t.Fatalf("owned refill result = %+v, want eligible send of 100", got)
+	}
+	if len(got.SlotPlan.Request.RequestedHashes) != 0 {
+		t.Fatalf("RequestedHashes len = %d, want 0 (unused on hot path)", len(got.SlotPlan.Request.RequestedHashes))
+	}
+	if &got.SlotPlan.Batch[0] != &batch[0] {
+		t.Fatal("ApplyFetchSlotRefillOwned copied batch instead of transferring ownership")
+	}
+	if len(got.SlotPlan.Request.Pending) != 100 || len(got.SlotPlan.Request.PendingIDs) != 100 {
+		t.Fatalf("pending maps = (%d, %d), want (100, 100)", len(got.SlotPlan.Request.Pending), len(got.SlotPlan.Request.PendingIDs))
+	}
+}
+
+func BenchmarkNET50_FetchSlotRefill100(b *testing.B) {
+	now := time.Unix(200, 0)
+	batch := make([]types.BlockID, 100)
+	for i := range batch {
+		batch[i] = queueID(uint64(i + 1))
+	}
+	applier := &recordingFetchSlotRefillApplier{
+		batch: batch,
+		slotInput: FetchSlotInput{
+			Now:         now,
+			MinInterval: 150 * time.Millisecond,
+		},
+	}
+	in := FetchSlotRefillInput{Eligibility: FetchSlotEligibilityInput{PeerPresent: true}}
+	b.Run("legacy_copying", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			applier.refillCalls = applier.refillCalls[:0]
+			applier.slotCalls = applier.slotCalls[:0]
+			_ = ApplyFetchSlotRefill(in, applier)
+		}
+	})
+	b.Run("owned_zero_copy", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			applier.refillCalls = applier.refillCalls[:0]
+			applier.slotCalls = applier.slotCalls[:0]
+			_ = ApplyFetchSlotRefillOwned(in, applier)
+		}
+	})
+}

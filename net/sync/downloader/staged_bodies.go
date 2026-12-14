@@ -187,6 +187,12 @@ func (r StagedBodyDrainRunResult) Failed() bool {
 	return r.Apply.Failed()
 }
 
+// FailureError returns the underlying error from local staged-body drain
+// preparation, or nil when preparation succeeded.
+func (r StagedBodyDrainRunResult) FailureError() error {
+	return r.Apply.FailureError()
+}
+
 // Valid reports whether the row can cap a local import drain.
 func (l StagedBodyReadyLimit) Valid() bool {
 	return l.Status == StagedBodyReadyLimitValid

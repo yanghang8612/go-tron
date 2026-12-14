@@ -1,7 +1,9 @@
 package downloader
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -1953,6 +1955,51 @@ func TestRepairSyncPipelineProgressOrderFromDBStopsOnReadError(t *testing.T) {
 	}
 }
 
+type failingStagedMetaGetDB struct {
+	ethdb.KeyValueStore
+	failErr error
+}
+
+func (d *failingStagedMetaGetDB) Get(key []byte) ([]byte, error) {
+	if bytes.HasPrefix(key, []byte("sync-staged-block-v1-")) {
+		return nil, d.failErr
+	}
+	return d.KeyValueStore.Get(key)
+}
+
+func (d *failingStagedMetaGetDB) Has(key []byte) (bool, error) {
+	if bytes.HasPrefix(key, []byte("sync-staged-block-v1-")) {
+		return true, nil
+	}
+	return d.KeyValueStore.Has(key)
+}
+
+func TestRepairSyncPipelineProgressOrderFromDBInterruptsOnTransientReadyMetadataReadError(t *testing.T) {
+	base := rawdb.NewMemoryDatabase()
+	blk8Hash := tcommon.Hash{0x08}
+	if err := rawdb.WriteStageProgressWithHash(base, rawdb.StageSyncBodies, 7, tcommon.Hash{0x07}); err != nil {
+		t.Fatalf("write bodies progress: %v", err)
+	}
+	if err := rawdb.WriteStageProgressWithHash(base, rawdb.StageSyncBodiesReady, 8, blk8Hash); err != nil {
+		t.Fatalf("write ready progress: %v", err)
+	}
+	if err := rawdb.WriteStageProgressWithHash(base, rawdb.StageSyncImport, 7, tcommon.Hash{0x07}); err != nil {
+		t.Fatalf("write import progress: %v", err)
+	}
+
+	fdb := &failingStagedMetaGetDB{KeyValueStore: base, failErr: errors.New("transient staged metadata read error")}
+	got := RepairSyncPipelineProgressOrderFromDB(fdb, SyncPipelineProgressOrderOptions{})
+	if !got.Interrupted || got.ErrorStage != rawdb.StageSyncBodiesReady || got.Complete || got.Deleted != 0 {
+		t.Fatalf("repair result = %+v, want Interrupted=true ErrorStage=StageSyncBodiesReady Deleted=0", got)
+	}
+	// Downstream stage progress rows MUST be preserved when metadata read fails transiently.
+	for _, stage := range []rawdb.StageID{rawdb.StageSyncBodies, rawdb.StageSyncBodiesReady, rawdb.StageSyncImport} {
+		if _, ok, err := rawdb.ReadStageProgressRow(base, stage); err != nil || !ok {
+			t.Fatalf("stage %s was destructively deleted on transient ready metadata read error: ok=%v err=%v", stage, ok, err)
+		}
+	}
+}
+
 func TestRepairSyncStageProgress(t *testing.T) {
 	stage := rawdb.StageSyncImport
 	canonical := map[uint64]tcommon.Hash{
@@ -3066,4 +3113,121 @@ func corruptOnlyStageProgressRow(db ethdb.KeyValueStore) error {
 		return err
 	}
 	return db.Put(key, []byte{0x01})
+}
+
+func TestNET54_FastObservationAndCursorMatchUnsortedAndTieBreak(t *testing.T) {
+	// 1. Unsorted phase tasks fallback in MatchCanonicalObservation.
+	h1, h2, h3 := tcommon.Hash{0x01}, tcommon.Hash{0x02}, tcommon.Hash{0x03}
+	phase := ImportStagePhasePlan{
+		Phase:          ImportStagePhaseExecution,
+		CanonicalStage: rawdb.StageExecution,
+		SyncStage:      rawdb.StageSyncExecution,
+		Tasks: []ImportStageTask{
+			ImportExecutionStageTask(30, h3),
+			ImportExecutionStageTask(10, h1),
+			ImportExecutionStageTask(20, h2),
+		},
+	}
+	if task, ok := phase.MatchCanonicalObservation(rawdb.StageExecution, 10, h1); !ok || task.BlockNum != 10 {
+		t.Fatalf("unsorted MatchCanonicalObservation(10) = (%+v, %v), want matched", task, ok)
+	}
+	if _, ok := phase.MatchCanonicalObservation(rawdb.StageExecution, 10, h2); ok {
+		t.Fatal("mismatched hash unexpectedly matched")
+	}
+
+	// 2. Sorted gapped tasks + duplicate-height mismatch tie-break parity.
+	stagePlan := NewImportBatchStagePlan([]ImportStageSchedule{
+		NewImportStageSchedule(10, h1),
+		NewImportStageSchedule(20, h2),
+	})
+	dup1 := tcommon.Hash{0xaa}
+	dup2 := tcommon.Hash{0xbb}
+	observed := map[rawdb.StageID][]StageProgressRow{
+		rawdb.StageSyncImport:    {{BlockNum: 10, Hash: h1}, {BlockNum: 20, Hash: h2}},
+		rawdb.StageSyncExecution: {{BlockNum: 10, Hash: h1}, {BlockNum: 20, Hash: dup1}, {BlockNum: 20, Hash: dup2}},
+	}
+	_, decisions, _ := planImportBatchStageRows(observed, stagePlan)
+	// Execution task #20 expects h2; mismatch row must report first max-height row (dup1), matching matchImportStageTask.
+	var foundMismatch bool
+	for _, d := range decisions {
+		if d.Stage == rawdb.StageSyncExecution && d.Task.BlockNum == 20 {
+			foundMismatch = true
+			if d.Status != ImportStageProgressMismatch || d.Row.BlockHash != dup1 {
+				t.Fatalf("mismatch decision = %+v, want Mismatch with first max-height hash %x", d, dup1)
+			}
+		}
+	}
+	if !foundMismatch {
+		t.Fatal("expected execution task #20 mismatch decision")
+	}
+
+	// 3. Full batch planner nonmonotonic task sequence [30, 10, 20] against
+	// ordered observations [10, 20, 30]: every task must match with Complete=true.
+	nonMonoPlan := NewImportBatchStagePlan([]ImportStageSchedule{
+		NewImportStageSchedule(30, h3),
+		NewImportStageSchedule(10, h1),
+		NewImportStageSchedule(20, h2),
+	})
+	collector := NewStageProgressCollector()
+	for _, stage := range []rawdb.StageID{rawdb.StageBodies, rawdb.StageExecution, rawdb.StageCommitment, rawdb.StageFinish} {
+		collector.Observe(stage, 10, h1)
+		collector.Observe(stage, 20, h2)
+		collector.Observe(stage, 30, h3)
+	}
+	gotNonMono := collector.PlanBatch(nonMonoPlan)
+	if !gotNonMono.Complete || len(gotNonMono.Progress) != 4 || len(gotNonMono.Completed) != 12 {
+		t.Fatalf("nonmonotonic [30,10,20] PlanBatch = complete:%v progress:%d completed:%d decisions:%+v, want complete with 4 progress rows and 12 completed tasks",
+			gotNonMono.Complete, len(gotNonMono.Progress), len(gotNonMono.Completed), gotNonMono.Decisions)
+	}
+}
+
+func BenchmarkNET54_StageProgressBatch100(b *testing.B) {
+	benchmarkNET54StageProgressBatch(b, 100)
+}
+
+func BenchmarkNET54_StageProgressBatchScaling(b *testing.B) {
+	for _, batchSize := range []int{10, 100, 500} {
+		b.Run(fmt.Sprintf("batch=%d", batchSize), func(b *testing.B) {
+			benchmarkNET54StageProgressBatch(b, batchSize)
+		})
+	}
+}
+
+func benchmarkNET54StageProgressBatch(b *testing.B, batchSize int) {
+	batch := BufferedBatch{
+		Buffered: make([]BufferedBlock, batchSize),
+		Blocks:   make([]*types.Block, batchSize),
+	}
+	for i := 0; i < batchSize; i++ {
+		blk := testBufferedBlock(int64(i + 1))
+		batch.Blocks[i] = blk
+		batch.Buffered[i] = BufferedBlock{Num: blk.Number(), Hash: blk.Hash()}
+	}
+	execution := PlanImportBatchExecution(batch)
+	phases := execution.PhaseSchedule()
+	stages := []rawdb.StageID{
+		rawdb.StageBodies,
+		rawdb.StageExecution,
+		rawdb.StageCommitment,
+		rawdb.StageFinish,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		collector := NewStageProgressCollector()
+		for _, stage := range stages {
+			for i := 0; i < batchSize; i++ {
+				obs, ok := phases.MatchPhaseObservation(stage, batch.Buffered[i].Num, batch.Buffered[i].Hash)
+				if !ok || !obs.Valid() {
+					b.Fatalf("observation failed for stage=%s block=%d", stage, i+1)
+				}
+				collector.ObservePlanned(obs)
+			}
+		}
+		plan := PlanImportedBatchProgressForExecution(batch, batchSize, execution, collector)
+		if !plan.OK || !plan.StagePlan.Complete || len(plan.Progress) != 4 {
+			b.Fatalf("unexpected plan: ok=%v complete=%v progress=%d", plan.OK, plan.StagePlan.Complete, len(plan.Progress))
+		}
+	}
 }

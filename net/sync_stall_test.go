@@ -66,7 +66,7 @@ func TestPartialBatchRearmsFetchTimer(t *testing.T) {
 	// Simulate: a batch of 2 blocks was requested. Set up the state the
 	// way fetchNextBatch would have left it.
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.syncPeer = peer
 	ss.inflight = 2
 	ss.pending = map[tcommon.Hash]uint64{
@@ -118,7 +118,7 @@ func TestUnrequestedSyncPeerBlockDoesNotPauseOrDrainBatch(t *testing.T) {
 	unrequested := stubBlock(99, tcommon.Hash{1, 2, 3})
 
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.syncPeer = peer
 	ss.inflight = 1
 	ss.pending = map[tcommon.Hash]uint64{requested.Hash(): requested.Number()}
@@ -203,7 +203,7 @@ func TestChainInventorySkipsKhaosDBOrphans(t *testing.T) {
 		}
 	}()
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.syncPeer = peer
 	psFuture, _ := ss.addPeerStateLocked(peer)
 	psFuture.chainRequested = true
@@ -276,7 +276,7 @@ func TestChainInventoryFetchesStaleFutureDiskBlocks(t *testing.T) {
 		}
 	}()
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.syncPeer = peer
 	psFuture, _ := ss.addPeerStateLocked(peer)
 	psFuture.chainRequested = true
@@ -354,7 +354,7 @@ func TestInsertFailurePausesSync(t *testing.T) {
 	block1 := stubBlock(1, bc.CurrentBlock().Hash())
 
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.syncPeer = peer
 	ss.inflight = 1
 	ss.fetchList = nil
@@ -526,7 +526,7 @@ func TestStagedBodyProgressFailurePausesBeforeDrain(t *testing.T) {
 	block2 := stubBlock(2, block1.Hash())
 
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.syncPeer = peer
 	ps, _ := ss.addPeerStateLocked(peer)
 	markPendingLocked(ss, ps, block2.ID())
@@ -889,6 +889,7 @@ func TestDishonestChainInventoryBelowAdvBlockDisconnectsAndFinishesWhenRemaining
 	if err := srv.AddPeer(badPeer.ID()); err == nil || !strings.Contains(err.Error(), "quarantined") {
 		t.Fatalf("expected dishonest adv peer to be quarantined, got err=%v", err)
 	}
+	ss.waitForFinish()
 	if ss.IsSyncing() {
 		t.Fatal("expected sync session to finish cleanly when only remaining peer is already done")
 	}

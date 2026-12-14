@@ -364,8 +364,18 @@ func TestFetchInvDataBatchingTrxCacheSyncLimitAndPbftCommit(t *testing.T) {
 	if err := bc.InsertBlockWithoutVerify(b1); err != nil {
 		t.Fatal(err)
 	}
+	b1Raw, err := proto.Marshal(&corepb.PBFTMessage_Raw{
+		MsgType:  corepb.PBFTMessage_COMMIT,
+		DataType: corepb.PBFTMessage_BLOCK,
+		ViewN:    1,
+		Epoch:    6000,
+		Data:     b1.Hash().Bytes(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := rawdb.WriteBlockSignData(bc.DB(), 1, &corepb.PBFTCommitResult{
-		Data:      []byte{0x01},
+		Data:      b1Raw,
 		Signature: [][]byte{{0x02}},
 	}); err != nil {
 		t.Fatal(err)
@@ -1676,7 +1686,7 @@ func TestCheckBlockStallBreaksSyncingLaggingFullOutboundDeadlock(t *testing.T) {
 
 	// Put sync into active syncing=true state.
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.mu.Unlock()
 
 	t0 := time.Now()
@@ -1814,11 +1824,11 @@ func TestCheckBlockStallNotStarvedByZeroBlockWatchdogSync(t *testing.T) {
 
 	// Simulate a 0-block watchdog sync probe at t0+30ms that finishes at t0+40ms without advancing head.
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.mu.Unlock()
 	h.checkBlockStall(t0.Add(35 * time.Millisecond))
 	ss.mu.Lock()
-	ss.syncing = false
+	ss.syncing.Store(false)
 	ss.mu.Unlock()
 	h.checkBlockStall(t0.Add(45 * time.Millisecond))
 
@@ -1857,7 +1867,7 @@ func TestHandleInventoryUpdatesPeerHeadWhileSyncingWithoutFetching(t *testing.T)
 	h.mu.Unlock()
 
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.mu.Unlock()
 
 	var blkID tcommon.Hash

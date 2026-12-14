@@ -49,7 +49,7 @@ func TestSync_BatchSummaryReportedOnInterval(t *testing.T) {
 	now := time.Now()
 	ss.stats.InitSession(now)
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.syncPeer = peer
 	ss.inflight = 1
 	ss.armFetchTimer()
@@ -512,9 +512,9 @@ func TestReportCalendarProgressEmitsDueWindows(t *testing.T) {
 	ss := &SyncService{
 		stats:        stats,
 		pause:        tsync.NewPauseGate(),
-		syncing:      true,
 		syncedTipNum: 90,
 	}
+	ss.syncing.Store(true)
 	ss.targetHeadNum.Store(100)
 	ss.reportCalendarProgress(boundary)
 
@@ -549,9 +549,9 @@ func TestReportCalendarProgressSuppressesWarmupETA(t *testing.T) {
 	ss := &SyncService{
 		stats:        stats,
 		pause:        tsync.NewPauseGate(),
-		syncing:      true,
 		syncedTipNum: 90,
 	}
+	ss.syncing.Store(true)
 	ss.targetHeadNum.Store(100)
 	ss.reportCalendarProgress(boundary)
 
@@ -814,13 +814,16 @@ func TestUnresponsiveSyncPeerDisconnectQuarantinesAndRateLimits(t *testing.T) {
 	defer e2.Close()
 	peer3 := p2p.NewPeer(e1, "198.51.100.33:18888", false, nil)
 	peer3.RecordDisconnectCause("local shutdown: PEER_QUITING")
-	ss.stopping.Store(true)
 	ss.lastPeerDisconnectSummary.Store(0)
 	ss.mu.Lock()
-	ss.initSessionLocked(time.Now())
+	if !ss.initSessionLocked(time.Now()) {
+		ss.mu.Unlock()
+		t.Fatal("initSessionLocked failed before teardown test")
+	}
 	ps3, _ := ss.addPeerStateLocked(peer3)
 	ps3.initialSyncRequested = true
 	ss.mu.Unlock()
+	ss.stopping.Store(true)
 	ss.peerDisconnectedWithEndpoint(peer3, nil)
 	if !strings.Contains(buf.String(), "quarantined=false") {
 		t.Fatalf("expected quarantined=false while stopping:\n%s", buf.String())
@@ -952,6 +955,12 @@ func TestStartSyncWithReasonAndFinishSyncLogsContext(t *testing.T) {
 	h.mu.Unlock()
 
 	ss.StartSyncWithReason(peer, "hello")
+	ss.mu.Lock()
+	if ps := ss.peers[peer.ID()]; ps != nil {
+		ps.chainRequested = false
+		ps.done = true
+	}
+	ss.mu.Unlock()
 	ss.finishSyncInternal(false)
 
 	out := buf.String()

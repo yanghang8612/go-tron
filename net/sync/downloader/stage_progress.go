@@ -572,6 +572,32 @@ func (s ImportBatchStagePhaseSchedule) PhasePlan(phase ImportStagePhase) (Import
 // MatchPhaseObservation returns the phase-owned stage task matching a
 // canonical insertion hook observation.
 func (s ImportBatchStagePhaseSchedule) MatchPhaseObservation(stage rawdb.StageID, blockNum uint64, blockHash tcommon.Hash) (ImportStageObservation, bool) {
+	switch stage {
+	case s.Body.CanonicalStage:
+		if s.HasBody {
+			if task, ok := s.Body.MatchCanonicalObservation(stage, blockNum, blockHash); ok {
+				return ImportStageObservation{Phase: s.Body, Task: task}, true
+			}
+		}
+	case s.Execution.CanonicalStage:
+		if s.HasExecution {
+			if task, ok := s.Execution.MatchCanonicalObservation(stage, blockNum, blockHash); ok {
+				return ImportStageObservation{Phase: s.Execution, Task: task}, true
+			}
+		}
+	case s.Commitment.CanonicalStage:
+		if s.HasCommitment {
+			if task, ok := s.Commitment.MatchCanonicalObservation(stage, blockNum, blockHash); ok {
+				return ImportStageObservation{Phase: s.Commitment, Task: task}, true
+			}
+		}
+	case s.Finish.CanonicalStage:
+		if s.HasFinish {
+			if task, ok := s.Finish.MatchCanonicalObservation(stage, blockNum, blockHash); ok {
+				return ImportStageObservation{Phase: s.Finish, Task: task}, true
+			}
+		}
+	}
 	for _, phase := range s.Phases {
 		task, ok := phase.MatchCanonicalObservation(stage, blockNum, blockHash)
 		if !ok {
@@ -770,8 +796,46 @@ func cloneImportStagePhasePlanList(source []ImportStagePhasePlan) []ImportStageP
 // MatchCanonicalObservation reports whether this phase owns a canonical stage
 // hook observation.
 func (p ImportStagePhasePlan) MatchCanonicalObservation(stage rawdb.StageID, blockNum uint64, blockHash tcommon.Hash) (ImportStageTask, bool) {
-	if p.CanonicalStage != stage {
+	if p.CanonicalStage != stage || len(p.Tasks) == 0 {
 		return ImportStageTask{}, false
+	}
+	// O(1) direct index fast path for the common contiguous ascending batch.
+	firstNum := p.Tasks[0].BlockNum
+	if blockNum >= firstNum {
+		offset := blockNum - firstNum
+		if offset < uint64(len(p.Tasks)) {
+			if task := p.Tasks[offset]; task.BlockNum == blockNum && task.BlockHash == blockHash {
+				return task, true
+			}
+		}
+	}
+	// O(log B) binary search for sorted non-contiguous tasks.
+	n := len(p.Tasks)
+	if n >= 4 && p.Tasks[0].BlockNum <= p.Tasks[n-1].BlockNum {
+		lo, hi := 0, n
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if p.Tasks[mid].BlockNum < blockNum {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		for i := lo; i < n && p.Tasks[i].BlockNum == blockNum; i++ {
+			if p.Tasks[i].BlockHash == blockHash {
+				return p.Tasks[i], true
+			}
+		}
+		sorted := true
+		for i := 1; i < n; i++ {
+			if p.Tasks[i].BlockNum < p.Tasks[i-1].BlockNum {
+				sorted = false
+				break
+			}
+		}
+		if sorted {
+			return ImportStageTask{}, false
+		}
 	}
 	for _, task := range p.Tasks {
 		if task.BlockNum == blockNum && task.BlockHash == blockHash {
@@ -1274,7 +1338,7 @@ func (c *StageProgressCollector) RowsForSchedule(schedule ImportStageSchedule) [
 // contiguous stage prefix: if a stage is missing, later observed rows are not
 // published for this batch.
 func PlanImportedBatchProgress(batch BufferedBatch, applied int, collector *StageProgressCollector) ImportedBatchProgressPlan {
-	return planImportedBatchProgress(batch, applied, ImportStageSchedule{}, false, collector)
+	return planImportedBatchProgress(batch, applied, ImportStageSchedule{}, false, collector, true)
 }
 
 // PlanImportedBatchProgressForExecution derives the DB-side progress plan for
@@ -1284,33 +1348,32 @@ func PlanImportedBatchProgress(batch BufferedBatch, applied int, collector *Stag
 func PlanImportedBatchProgressForExecution(batch BufferedBatch, applied int, execution ImportBatchExecutionPlan, collector *StageProgressCollector) ImportedBatchProgressPlan {
 	schedule, hasSchedule := execution.AppliedSchedule(applied)
 	if !hasSchedule {
-		plan := planImportedBatchProgress(batch, applied, ImportStageSchedule{}, true, collector)
+		plan := planImportedBatchProgress(batch, applied, ImportStageSchedule{}, true, collector, true)
 		if plan.OK {
 			plan.ExecutionDiagnostics = execution.Diagnostics
 		}
 		return plan
 	}
-	plan := planImportedBatchProgress(batch, applied, schedule, hasSchedule, collector)
+	appliedStagePlan, hasAppliedStagePlan := execution.AppliedStagePlan(applied)
+	plan := planImportedBatchProgress(batch, applied, schedule, hasSchedule, collector, !hasAppliedStagePlan)
 	if plan.OK {
 		plan.ExecutionDiagnostics = execution.Diagnostics
-		if appliedStagePlan, ok := execution.AppliedStagePlan(applied); ok {
+		if hasAppliedStagePlan {
 			plan.AppliedStagePlan = appliedStagePlan
-			if appliedStagePhases, ok := execution.AppliedPhaseSchedule(applied); ok {
-				plan.AppliedStagePhases = appliedStagePhases
-				plan.AppliedPhases = plan.AppliedStagePhases.PhasePlans()
-			}
+			appliedStagePhases := NewImportBatchStagePhaseSchedule(appliedStagePlan)
+			plan.AppliedStagePhases = appliedStagePhases
+			plan.AppliedPhases = appliedStagePhases.PhasePlans()
 			plan.AppliedDiagnostics = NewImportBatchExecutionPlanDiagnostics(appliedStagePlan.Schedules, appliedStagePlan)
 			plan.Stages = append([]ImportStageTask(nil), appliedStagePlan.Tasks...)
 			plan.StagePlan = collector.PlanBatch(appliedStagePlan)
 			plan.Progress = plan.StagePlan.Progress
 			plan.Decisions = plan.StagePlan.Decisions
 			plan.StageDiagnostics = plan.StagePlan.Diagnostics()
-			if cursor, ok := execution.AppliedPhaseCursor(applied, plan.StagePlan); ok {
-				plan.StagePhaseCursor = cursor
-				if resume, ok := cursor.RemainingCurrentPhasePlan(); ok {
-					plan.ResumePhasePlan = resume
-					plan.HasResumePhasePlan = true
-				}
+			cursor := PlanImportStagePhaseCursor(appliedStagePhases, plan.StagePlan)
+			plan.StagePhaseCursor = cursor
+			if resume, ok := cursor.RemainingCurrentPhasePlan(); ok {
+				plan.ResumePhasePlan = resume
+				plan.HasResumePhasePlan = true
 			}
 			plan = plan.withSteps()
 		}
@@ -1318,7 +1381,7 @@ func PlanImportedBatchProgressForExecution(batch BufferedBatch, applied int, exe
 	return plan
 }
 
-func planImportedBatchProgress(batch BufferedBatch, applied int, schedule ImportStageSchedule, hasSchedule bool, collector *StageProgressCollector) ImportedBatchProgressPlan {
+func planImportedBatchProgress(batch BufferedBatch, applied int, schedule ImportStageSchedule, hasSchedule bool, collector *StageProgressCollector, planSchedule bool) ImportedBatchProgressPlan {
 	summary := SummarizeAppliedBatch(batch, applied)
 	if !summary.OK {
 		return ImportedBatchProgressPlan{}
@@ -1341,6 +1404,9 @@ func planImportedBatchProgress(batch BufferedBatch, applied int, schedule Import
 		schedule = NewImportStageSchedule(summary.Last.Num, summary.Last.Hash)
 	}
 	plan.Schedule = schedule
+	if !planSchedule {
+		return plan
+	}
 	plan.Stages = plan.Schedule.Tasks
 	plan.StagePlan = collector.PlanSchedule(plan.Schedule)
 	plan.Progress = plan.StagePlan.Progress
@@ -1899,7 +1965,8 @@ func NewImportStagePlanner(collector *StageProgressCollector) ImportStagePlanner
 	if collector == nil {
 		return ImportStagePlanner{}
 	}
-	return newImportStagePlannerFromObserved(collector.snapshotRows())
+	// collector.snapshotRows already returns an owned deep clone of rows.
+	return ImportStagePlanner{observed: collector.snapshotRows()}
 }
 
 func newImportStagePlannerFromObserved(observed map[rawdb.StageID][]StageProgressRow) ImportStagePlanner {
@@ -2026,7 +2093,23 @@ func planImportBatchStageRows(observed map[rawdb.StageID][]StageProgressRow, sta
 			phaseRow      rawdb.StageProgress
 			havePhaseRow  bool
 		)
-		for _, task := range phase.Tasks {
+		stageRows := observed[phase.SyncStage]
+		ascending := true
+		var latestRow StageProgressRow
+		haveLatest := false
+		for i, r := range stageRows {
+			if i > 0 && r.BlockNum < stageRows[i-1].BlockNum {
+				ascending = false
+			}
+			if !haveLatest || r.BlockNum > latestRow.BlockNum {
+				latestRow = r
+				haveLatest = true
+			}
+		}
+		cursor := 0
+		monotonicTasks := true
+		var prevTaskNum uint64
+		for taskIdx, task := range phase.Tasks {
 			if blocked {
 				decision := ImportStageProgressDecision{
 					Task:   task,
@@ -2037,7 +2120,23 @@ func planImportBatchStageRows(observed map[rawdb.StageID][]StageProgressRow, sta
 				decisions = append(decisions, decision)
 				continue
 			}
-			row, status := matchImportStageTask(observed[task.SyncStage], task)
+			var (
+				row    rawdb.StageProgress
+				status ImportStageProgressStatus
+			)
+			if task.SyncStage == phase.SyncStage && ascending {
+				if monotonicTasks && taskIdx > 0 && task.BlockNum < prevTaskNum {
+					monotonicTasks = false
+				}
+				if monotonicTasks {
+					row, status, cursor = matchSortedImportStageTaskCursor(stageRows, cursor, task, latestRow, haveLatest)
+				} else {
+					row, status = matchSortedImportStageTaskBinary(stageRows, task, latestRow, haveLatest)
+				}
+				prevTaskNum = task.BlockNum
+			} else {
+				row, status = matchImportStageTask(observed[task.SyncStage], task)
+			}
 			if status != ImportStageProgressPlanned {
 				blocked = true
 				decision := ImportStageProgressDecision{
@@ -2070,6 +2169,62 @@ func planImportBatchStageRows(observed map[rawdb.StageID][]StageProgressRow, sta
 		phases = append(phases, phaseProgress)
 	}
 	return progress, decisions, phases
+}
+
+func matchSortedImportStageTaskCursor(rows []StageProgressRow, cursor int, task ImportStageTask, latest StageProgressRow, haveLatest bool) (rawdb.StageProgress, ImportStageProgressStatus, int) {
+	if !haveLatest {
+		return rawdb.StageProgress{}, ImportStageProgressMissing, cursor
+	}
+	for cursor < len(rows) && rows[cursor].BlockNum < task.BlockNum {
+		cursor++
+	}
+	for j := cursor; j < len(rows) && rows[j].BlockNum == task.BlockNum; j++ {
+		if rows[j].Hash == task.BlockHash {
+			return rawdb.StageProgress{
+				Stage:        task.SyncStage,
+				BlockNum:     rows[j].BlockNum,
+				BlockHash:    rows[j].Hash,
+				HasBlockHash: true,
+			}, ImportStageProgressPlanned, cursor
+		}
+	}
+	return rawdb.StageProgress{
+		Stage:        task.SyncStage,
+		BlockNum:     latest.BlockNum,
+		BlockHash:    latest.Hash,
+		HasBlockHash: true,
+	}, ImportStageProgressMismatch, cursor
+}
+
+func matchSortedImportStageTaskBinary(rows []StageProgressRow, task ImportStageTask, latest StageProgressRow, haveLatest bool) (rawdb.StageProgress, ImportStageProgressStatus) {
+	if !haveLatest {
+		return rawdb.StageProgress{}, ImportStageProgressMissing
+	}
+	lo, hi := 0, len(rows)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if rows[mid].BlockNum < task.BlockNum {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	for j := lo; j < len(rows) && rows[j].BlockNum == task.BlockNum; j++ {
+		if rows[j].Hash == task.BlockHash {
+			return rawdb.StageProgress{
+				Stage:        task.SyncStage,
+				BlockNum:     rows[j].BlockNum,
+				BlockHash:    rows[j].Hash,
+				HasBlockHash: true,
+			}, ImportStageProgressPlanned
+		}
+	}
+	return rawdb.StageProgress{
+		Stage:        task.SyncStage,
+		BlockNum:     latest.BlockNum,
+		BlockHash:    latest.Hash,
+		HasBlockHash: true,
+	}, ImportStageProgressMismatch
 }
 
 func newImportStagePhaseProgress(phase ImportStagePhasePlan) ImportStagePhaseProgress {
@@ -2514,7 +2669,13 @@ func RepairSyncPipelineProgressOrderFromDB(db ethdb.KeyValueStore, opts SyncPipe
 			continue
 		}
 		if issue.Downstream == rawdb.StageSyncBodiesReady && issue.Upstream == rawdb.StageSyncBodies {
-			if repair, ok := repairSyncBodiesProgressFromReady(db, rows[rawdb.StageSyncBodiesReady], issue); ok {
+			repair, ok, readErr := repairSyncBodiesProgressFromReady(db, rows[rawdb.StageSyncBodiesReady], issue)
+			if readErr != nil {
+				result.Interrupted = true
+				result.ErrorStage = rawdb.StageSyncBodiesReady
+				return result
+			}
+			if ok {
 				result.Repairs = append(result.Repairs, repair)
 				if repair.WriteError != nil {
 					result.Interrupted = true
@@ -2562,13 +2723,27 @@ func RepairSyncPipelineProgressOrderFromDB(db ethdb.KeyValueStore, opts SyncPipe
 	return result
 }
 
-func repairSyncBodiesProgressFromReady(db ethdb.KeyValueStore, ready rawdb.StageProgress, issue SyncPipelineProgressOrderIssue) (SyncPipelineProgressOrderRepair, bool) {
+func repairSyncBodiesProgressFromReady(db ethdb.KeyValueStore, ready rawdb.StageProgress, issue SyncPipelineProgressOrderIssue) (SyncPipelineProgressOrderRepair, bool, error) {
 	limit := ReadStagedBodyReadyDrainLimit(db, ready.BlockNum)
+	if limit.Status == StagedBodyReadyLimitProgressReadError {
+		err := limit.StageError
+		if err == nil {
+			err = fmt.Errorf("downloader: read sync bodies ready stage progress failed")
+		}
+		return SyncPipelineProgressOrderRepair{}, false, err
+	}
+	if limit.Status == StagedBodyReadyLimitReadError && !IsCorruptStagedBlockRowError(limit.ReadError) {
+		err := limit.ReadError
+		if err == nil {
+			err = fmt.Errorf("downloader: read staged block for sync bodies ready limit failed")
+		}
+		return SyncPipelineProgressOrderRepair{}, false, err
+	}
 	if !limit.Valid() {
-		return SyncPipelineProgressOrderRepair{}, false
+		return SyncPipelineProgressOrderRepair{}, false, nil
 	}
 	if limit.StageRow.BlockNum != ready.BlockNum || limit.StageRow.BlockHash != ready.BlockHash {
-		return SyncPipelineProgressOrderRepair{}, false
+		return SyncPipelineProgressOrderRepair{}, false, nil
 	}
 	repair := SyncPipelineProgressOrderRepair{
 		Stage:   rawdb.StageSyncBodies,
@@ -2579,7 +2754,7 @@ func repairSyncBodiesProgressFromReady(db ethdb.KeyValueStore, ready rawdb.Stage
 	if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageSyncBodies, limit.Limit, limit.StageRow.BlockHash); err != nil {
 		repair.WriteError = err
 	}
-	return repair, true
+	return repair, true, nil
 }
 
 func fullSyncPipelineStagesFrom(stage rawdb.StageID) []rawdb.StageID {

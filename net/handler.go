@@ -1,11 +1,14 @@
 package net
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -45,12 +48,108 @@ type advSpreadKey struct {
 	hash    tcommon.Hash
 }
 
+type pbftTokenBucket struct {
+	tokens   float64
+	rate     float64
+	lastTick time.Time
+}
+
+func (b *pbftTokenBucket) allow(now time.Time) bool {
+	elapsed := now.Sub(b.lastTick).Seconds()
+	if elapsed > 0 {
+		b.tokens += elapsed * b.rate
+		if b.tokens > b.rate {
+			b.tokens = b.rate
+		}
+		b.lastTick = now
+	}
+	if b.tokens < 1.0 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// peerPbftLimiter enforces the NET-02 PBFT per-peer token buckets
+// (MsgPbftMsg=200/s burst 200, MsgPbftCommitMsg=320/s burst 320) when the
+// underlying p2p.RateLimiter does not register those message codes yet.
+type peerPbftLimiter struct {
+	mu        sync.Mutex
+	inited    bool
+	msg       pbftTokenBucket
+	commitMsg pbftTokenBucket
+}
+
+func (l *peerPbftLimiter) allow(code byte, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.inited {
+		l.msg = pbftTokenBucket{tokens: pbftMsgRatePerSec, rate: pbftMsgRatePerSec, lastTick: now}
+		l.commitMsg = pbftTokenBucket{tokens: pbftCommitMsgRatePerSec, rate: pbftCommitMsgRatePerSec, lastTick: now}
+		l.inited = true
+	}
+	switch code {
+	case p2p.MsgPbftMsg:
+		return l.msg.allow(now)
+	case p2p.MsgPbftCommitMsg:
+		return l.commitMsg.allow(now)
+	default:
+		return true
+	}
+}
+
+var (
+	p2pPbftLimiterProbeOnce sync.Once
+	p2pHandlesPbftMsg       bool
+	p2pHandlesPbftCommitMsg bool
+)
+
+func probeP2PPbftLimiter() (handlesMsg, handlesCommit bool) {
+	p2pPbftLimiterProbeOnce.Do(func() {
+		const maxProbePermits = 4096
+		rl := p2p.NewRateLimiter()
+		for range maxProbePermits {
+			if !rl.Allow(p2p.MsgPbftMsg) {
+				p2pHandlesPbftMsg = true
+				break
+			}
+		}
+		for range maxProbePermits {
+			if !rl.Allow(p2p.MsgPbftCommitMsg) {
+				p2pHandlesPbftCommitMsg = true
+				break
+			}
+		}
+	})
+	return p2pHandlesPbftMsg, p2pHandlesPbftCommitMsg
+}
+
+func (ps *peerState) allowPbftMessage(code byte, now time.Time) bool {
+	if ps == nil {
+		return true
+	}
+	handlesMsg, handlesCommit := probeP2PPbftLimiter()
+	return ps.allowPbftMessageWithMode(code, now, handlesMsg, handlesCommit)
+}
+
+func (ps *peerState) allowPbftMessageWithMode(code byte, now time.Time, p2pOwnsMsg, p2pOwnsCommit bool) bool {
+	if ps == nil {
+		return true
+	}
+	useP2P := (code == p2p.MsgPbftMsg && p2pOwnsMsg) || (code == p2p.MsgPbftCommitMsg && p2pOwnsCommit)
+	if useP2P && ps.rl != nil {
+		return ps.rl.Allow(code)
+	}
+	return ps.pbftRL.allow(code, now)
+}
+
 // peerState tracks per-peer protocol state.
 type peerState struct {
 	peer                *p2p.Peer
 	connState           peerConnState
 	closing             atomic.Bool
 	rl                  *p2p.RateLimiter
+	pbftRL              peerPbftLimiter
 	advertisedFrom      *corepb.Endpoint
 	cacheConfirmed      bool
 	headBlockID         tcommon.Hash
@@ -67,6 +166,8 @@ type peerState struct {
 	hasLastSync         bool
 	lastRemoteSyncTip   uint64
 	lastSyncChainSentAt time.Time
+	syncTimeouts        int
+	syncCooldownUntil   time.Time
 	lastPbftEpochSent   int64
 	pbftEpochsSent      map[int64]struct{}
 
@@ -74,18 +175,23 @@ type peerState struct {
 	trxFetchWindow  trxFetchWindow
 
 	spreadMu        sync.Mutex
-	advSpreadBlockA map[tcommon.Hash]struct{}
-	advSpreadBlockB map[tcommon.Hash]struct{}
+	advSpreadBlockA map[tcommon.Hash]time.Time
+	advSpreadBlockB map[tcommon.Hash]time.Time
 	advSpreadTrxA   map[tcommon.Hash]struct{}
 	advSpreadTrxB   map[tcommon.Hash]struct{}
+
+	advBlockFetchMu     sync.Mutex
+	advBlockFetchTokens float64
+	advBlockFetchLast   time.Time
 
 	advRecvMu sync.Mutex
 	advRecvA  map[advSpreadKey]struct{}
 	advRecvB  map[advSpreadKey]struct{}
 
-	advBlockMu     sync.Mutex
-	advBlockOffers map[tcommon.Hash]time.Time
-	advBlockRecent []advBlockHeightSample
+	advBlockMu           sync.Mutex
+	advBlockOffers       map[tcommon.Hash]advBlockOffer
+	advBlockOfferNextGen uint64
+	advBlockRecent       []advBlockHeightSample
 
 	syncCacheMu     sync.Mutex
 	syncBlockCacheA map[tcommon.Hash]struct{}
@@ -98,15 +204,23 @@ type peerState struct {
 	recentSyncMu     sync.Mutex
 	recentSyncBlocks map[tcommon.Hash]time.Time
 
-	connectedAt     time.Time
-	lastBlockRecvAt atomic.Int64
-	advReqMu        sync.Mutex
-	advRequestedBlk map[tcommon.Hash]time.Time
-	advReqBlkOrder  []tcommon.Hash
-	advReqBlkHead   int
-	advRequested    map[tcommon.Hash]time.Time
-	advReqOrder     []tcommon.Hash
-	advReqHead      int
+	connectedAt              time.Time
+	lastBlockRecvAt          atomic.Int64
+	advOrderMu               sync.Mutex // leaf mutex strictly disjoint from advReqMu/advBlockMu/fetchBlockMu; serializes ingress token allocation with nonblocking peerTrySend + dispatchToken
+	advOrderClock            atomic.Uint64
+	testOnAdvOrderContention atomic.Pointer[func()]
+	advReqMu                 sync.Mutex
+	advReqNextSeq            uint64
+	advReqBlkSettled         uint64
+	advBlkSettledToken       map[tcommon.Hash]uint64
+	advRequestedBlk          map[tcommon.Hash]advReqEntry
+	advReqBlkOrder           []advReqOrderEntry
+	advReqBlkHead            int
+	advReqBlkMeta            advReqMeta
+	advRequested             map[tcommon.Hash]advReqEntry
+	advReqOrder              []advReqOrderEntry
+	advReqHead               int
+	advReqMeta               advReqMeta
 
 	blockLatencyMu  sync.Mutex
 	blockFetchAvgMs int64
@@ -122,6 +236,67 @@ type peerState struct {
 	lastTrxFetchWarnNanos     atomic.Int64
 }
 
+type advReqEntry struct {
+	sentAt             time.Time
+	seq                uint64
+	provisional        bool
+	completedWhileProv bool
+	consumedWhileProv  bool
+}
+
+type advReqOrderEntry struct {
+	hash tcommon.Hash
+	seq  uint64
+}
+
+// advReqMeta tracks earliest-expiry bounds for one adv-request map under
+// ps.advReqMu so full-live capacity refusals stay strictly O(1) without
+// scanning the map, even under out-of-order / non-monotonic timestamps.
+type advReqMeta struct {
+	minSentAt       time.Time
+	lastSentAt      time.Time
+	outOfOrder      bool
+	sweeps          uint64
+	orderTraversals uint64
+	orderCopies     uint64
+}
+
+type advBlockOffer struct {
+	offeredAt        time.Time
+	gen              uint64
+	consumed         bool
+	deferredByReqSeq uint64
+	settledAtOffer   uint64
+	ingressToken     uint64
+}
+
+type consumedAdvBlockOffer struct {
+	offeredAt time.Time
+	gen       uint64
+}
+
+func (m *advReqMeta) recordInsert(now time.Time) {
+	if m.minSentAt.IsZero() || now.Before(m.minSentAt) {
+		m.minSentAt = now
+	}
+	if !m.lastSentAt.IsZero() && now.Before(m.lastSentAt) {
+		m.outOfOrder = true
+	} else {
+		m.lastSentAt = now
+	}
+}
+
+func (m *advReqMeta) reset() {
+	m.minSentAt = time.Time{}
+	m.lastSentAt = time.Time{}
+	m.outOfOrder = false
+}
+
+type recentHedgedEntry struct {
+	peers     map[*p2p.Peer]struct{}
+	expiresAt time.Time
+}
+
 type advBlockHeightSample struct {
 	num uint64
 	at  time.Time
@@ -134,6 +309,10 @@ const (
 	maxTransactionSize             = 500 << 10
 	maxAdvBlockFutureMs            = 3000
 	maxSyncBlockFetchPerPeer       = 100
+	advSpreadBlockTTL              = time.Hour // matches java-tron PeerConnection.advInvSpread expireAfterWrite(1h)
+	advBlockFetchRate              = 20.0
+	advBlockFetchBurst             = 40.0
+	recentHedgedBlocksMax          = 256
 	maxTrxBatchBytes               = 1_000_000
 	advFetchingTTL                 = 10 * time.Second
 	advFetchingMaxSize             = 2000
@@ -144,6 +323,12 @@ const (
 	syncBlockCacheMaxSize          = 10_000 // java-tron #6966
 	syncBlockRangeWindow           = uint64(2 * maxChainInventorySize)
 	minSyncChainRequestInterval    = 400 * time.Millisecond // stay below java-tron's 3/s SYNC_BLOCK_CHAIN limiter
+	syncTimeoutCooldown1           = 30 * time.Second
+	syncTimeoutCooldown2           = 2 * time.Minute
+	syncTimeoutCooldownMax         = 10 * time.Minute
+	pbftMsgRatePerSec              = 200.0
+	pbftCommitMsgRatePerSec        = 320.0
+	syncTimeoutDisconnectThreshold = 2
 	liveTipHelloSyncGrace          = 15 * time.Second
 	inFlightNextBlockSyncGrace     = 1500 * time.Millisecond
 	laggingTimeoutQuarantineBlocks = 1000
@@ -177,18 +362,27 @@ type txWorkItem struct {
 }
 
 type inFlightNextBlock struct {
-	hash        tcommon.Hash
-	num         uint64
-	peer        *p2p.Peer
-	startedAt   time.Time
-	lastAttempt time.Time
-	attempts    int
-	triedPeers  map[string]struct{}
+	hash             tcommon.Hash
+	num              uint64
+	peer             *p2p.Peer
+	startedAt        time.Time
+	lastAttempt      time.Time
+	attempts         int
+	triedPeers       map[string]struct{}
+	provisionalPeers map[*p2p.Peer]struct{}
+	acceptedPeers    map[*p2p.Peer]struct{}
+	peerReqSeqs      map[*p2p.Peer]uint64
+	pendingSeqPeers  map[*p2p.Peer]struct{}
+	completed        bool
+	acquired         bool
+	cancelled        bool
+	exhausted        bool
 }
 
 type advFetchEntry struct {
 	expiresAt time.Time
 	peerID    string
+	peer      *p2p.Peer
 }
 
 // TronHandler implements p2p.Handler for the TRON protocol.
@@ -196,6 +390,10 @@ type TronHandler struct {
 	chain  *core.BlockChain
 	pool   *txpool.TxPool
 	server *p2p.Server
+
+	genesisMu  sync.RWMutex
+	genesisID  types.BlockID
+	hasGenesis bool
 
 	mu    sync.RWMutex
 	peers map[string]*peerState // peer id → state
@@ -217,17 +415,17 @@ type TronHandler struct {
 	// only — no consensus or witness state is mutated.
 	cheatDetector *dpos.CheatDetector
 
-	statusCheckInterval     time.Duration
-	appHandshakeTimeout     time.Duration
-	advRequestTimeout       time.Duration
-	lifecycleMu             sync.Mutex
-	stopped                 atomic.Bool
-	syncAckInFlight         atomic.Bool
-	statusCheckStarted      bool
-	txWorkersStarted        bool
-	stopOnce                sync.Once
-	wg                      sync.WaitGroup
-	quit                    chan struct{}
+	statusCheckInterval time.Duration
+	appHandshakeTimeout time.Duration
+	advRequestTimeout   time.Duration
+	lifecycleMu         sync.Mutex
+	stopped             atomic.Bool
+	syncAckInFlight     atomic.Bool
+	statusCheckStarted  bool
+	txWorkersStarted    bool
+	stopOnce            sync.Once
+	wg                  sync.WaitGroup
+	quit                chan struct{}
 
 	txWorkCh                chan txWorkItem
 	txWorkersActive         atomic.Bool
@@ -237,10 +435,29 @@ type TronHandler struct {
 
 	fetchBlockMu            sync.Mutex
 	inFlightBlock           *inFlightNextBlock
+	detachedInFlight        map[*inFlightNextBlock]struct{}
 	hedgedOriginPeers       map[tcommon.Hash][]*p2p.Peer
+	hedgedOriginSeqs        map[tcommon.Hash]map[*p2p.Peer][]uint64
+	insertingAdvBlocks      map[tcommon.Hash]struct{}
+	recentHedgedBlocks      map[tcommon.Hash]recentHedgedEntry
 	fetchBlockTimeout       time.Duration
 	fetchBlockCheckInterval time.Duration
 	hedgeSignal             chan struct{}
+
+	// Optional test hooks for deterministic concurrency testing.
+	testBeforeInsertAdvBlock              func(hash tcommon.Hash)
+	testBeforeSendSyncAck                 func()
+	testBeforeBlockOfferClaim             atomic.Pointer[func(tcommon.Hash)]
+	testBeforeRecordAdvBlockOffer         atomic.Pointer[func(tcommon.Hash)]
+	testAfterBlockReserveBeforeReq        atomic.Pointer[func(tcommon.Hash)]
+	testBeforeHedgeTrackRevalidate        atomic.Pointer[func(tcommon.Hash)]
+	testAfterHedgeClearBeforeOfferRestore atomic.Pointer[func(tcommon.Hash)]
+	testBeforeHedgeSend                   atomic.Pointer[func(tcommon.Hash)]
+	testAfterHedgeSendBeforeSettle        atomic.Pointer[func(tcommon.Hash)]
+	testAfterCompleteCollectBeforeClear   atomic.Pointer[func(tcommon.Hash)]
+	testAfterPeriodicSnapshot             func()
+	testPbftNow                           func() time.Time
+	testDisableGenesisCache               bool
 
 	stallMu             sync.Mutex
 	lastHeadNum         uint64
@@ -275,6 +492,9 @@ func NewTronHandler(chain *core.BlockChain, pool *txpool.TxPool, broadcaster *Br
 		advFetchingA:            make(map[tcommon.Hash]advFetchEntry),
 		advFetchingB:            make(map[tcommon.Hash]advFetchEntry),
 		hedgedOriginPeers:       make(map[tcommon.Hash][]*p2p.Peer),
+		hedgedOriginSeqs:        make(map[tcommon.Hash]map[*p2p.Peer][]uint64),
+		insertingAdvBlocks:      make(map[tcommon.Hash]struct{}),
+		recentHedgedBlocks:      make(map[tcommon.Hash]recentHedgedEntry),
 		quit:                    make(chan struct{}),
 		hedgeSignal:             make(chan struct{}, 1),
 		pbftHandler:             NewPbftHandler(chain, chain.DB(), nil, nil),
@@ -291,12 +511,50 @@ func NewTronHandler(chain *core.BlockChain, pool *txpool.TxPool, broadcaster *Br
 		statusHeartbeat:         gtronlog.Every(periodicStatusHeartbeat),
 		txQueueDropLimiter:      gtronlog.NewIntervalLimiter(10 * time.Second),
 	}
+	if chain != nil {
+		if gen := chain.GetBlockByNumber(0); gen != nil {
+			h.genesisID = gen.ID()
+			h.hasGenesis = true
+		}
+	}
 	h.pbftHandler.SetPeersFunc(h.HandshakedPeers)
 	if broadcaster != nil {
 		broadcaster.SetOnSpreadFunc(h.RecordAdvSpread)
+		broadcaster.SetOnSpreadRollbackFunc(h.UnrecordAdvSpread)
 		broadcaster.SetShouldSkipFunc(h.shouldSkipBroadcast)
+		broadcaster.SetFilterPeerBatchFunc(h.filterBroadcastBatchForPeer)
 	}
 	return h
+}
+
+func (h *TronHandler) genesisBlockID() (types.BlockID, bool) {
+	if h == nil {
+		return types.BlockID{}, false
+	}
+	if !h.testDisableGenesisCache {
+		h.genesisMu.RLock()
+		if h.hasGenesis {
+			id := h.genesisID
+			h.genesisMu.RUnlock()
+			return id, true
+		}
+		h.genesisMu.RUnlock()
+	}
+	if h.chain == nil {
+		return types.BlockID{}, false
+	}
+	gen := h.chain.GetBlockByNumber(0)
+	if gen == nil {
+		return types.BlockID{}, false
+	}
+	id := gen.ID()
+	if !h.testDisableGenesisCache {
+		h.genesisMu.Lock()
+		h.genesisID = id
+		h.hasGenesis = true
+		h.genesisMu.Unlock()
+	}
+	return id, true
 }
 
 func recordBoundedSpreadKey(mu *sync.Mutex, a, b *map[advSpreadKey]struct{}, hashes []tcommon.Hash, invType corepb.Inventory_InventoryType) {
@@ -373,33 +631,148 @@ func consumeBoundedSpreadHash(mu *sync.Mutex, a, b *map[tcommon.Hash]struct{}, h
 	return found
 }
 
+func recordBoundedSpreadTimedHash(mu *sync.Mutex, a, b *map[tcommon.Hash]time.Time, hashes []tcommon.Hash, now time.Time) {
+	mu.Lock()
+	defer mu.Unlock()
+	if *a == nil {
+		*a = make(map[tcommon.Hash]time.Time)
+		*b = make(map[tcommon.Hash]time.Time)
+	}
+	for _, h := range hashes {
+		if _, ok := (*a)[h]; ok {
+			(*a)[h] = now
+			continue
+		}
+		if len(*a) >= advSpreadMaxSize {
+			*b = *a
+			*a = make(map[tcommon.Hash]time.Time)
+		}
+		(*a)[h] = now
+	}
+}
+
+func hasBoundedSpreadTimedHashLocked(a, b map[tcommon.Hash]time.Time, h tcommon.Hash, now time.Time, ttl time.Duration) bool {
+	if ts, ok := a[h]; ok {
+		if ttl <= 0 || now.Sub(ts) <= ttl {
+			return true
+		}
+		delete(a, h)
+	}
+	if ts, ok := b[h]; ok {
+		if ttl <= 0 || now.Sub(ts) <= ttl {
+			return true
+		}
+		delete(b, h)
+	}
+	return false
+}
+
+func hasBoundedSpreadTimedHash(mu *sync.Mutex, a, b *map[tcommon.Hash]time.Time, h tcommon.Hash, now time.Time, ttl time.Duration) bool {
+	mu.Lock()
+	defer mu.Unlock()
+	return hasBoundedSpreadTimedHashLocked(*a, *b, h, now, ttl)
+}
+
+func consumeBoundedSpreadTimedHash(mu *sync.Mutex, a, b *map[tcommon.Hash]time.Time, h tcommon.Hash, now time.Time, ttl time.Duration) bool {
+	mu.Lock()
+	defer mu.Unlock()
+	found := false
+	if ts, ok := (*a)[h]; ok {
+		delete(*a, h)
+		if ttl <= 0 || now.Sub(ts) <= ttl {
+			found = true
+		}
+	}
+	if ts, ok := (*b)[h]; ok {
+		delete(*b, h)
+		if ttl <= 0 || now.Sub(ts) <= ttl {
+			found = true
+		}
+	}
+	return found
+}
+
+func (ps *peerState) allowAdvBlockFetch(now time.Time) bool {
+	if ps == nil {
+		return true
+	}
+	ps.advBlockFetchMu.Lock()
+	defer ps.advBlockFetchMu.Unlock()
+	if ps.advBlockFetchLast.IsZero() {
+		ps.advBlockFetchTokens = advBlockFetchBurst
+		ps.advBlockFetchLast = now
+	} else if dt := now.Sub(ps.advBlockFetchLast).Seconds(); dt > 0 {
+		ps.advBlockFetchTokens += dt * advBlockFetchRate
+		if ps.advBlockFetchTokens > advBlockFetchBurst {
+			ps.advBlockFetchTokens = advBlockFetchBurst
+		}
+		ps.advBlockFetchLast = now
+	}
+	if ps.advBlockFetchTokens < 1.0 {
+		return false
+	}
+	ps.advBlockFetchTokens--
+	return true
+}
+
 func (ps *peerState) recordAdvSpread(invType corepb.Inventory_InventoryType, hashes []tcommon.Hash) {
+	ps.recordAdvSpreadAt(invType, hashes, time.Now())
+}
+
+func (ps *peerState) recordAdvSpreadAt(invType corepb.Inventory_InventoryType, hashes []tcommon.Hash, now time.Time) {
 	if ps == nil || len(hashes) == 0 {
 		return
 	}
 	if invType == corepb.Inventory_BLOCK {
-		recordBoundedSpreadHash(&ps.spreadMu, &ps.advSpreadBlockA, &ps.advSpreadBlockB, hashes)
+		recordBoundedSpreadTimedHash(&ps.spreadMu, &ps.advSpreadBlockA, &ps.advSpreadBlockB, hashes, now)
 		return
 	}
 	recordBoundedSpreadHash(&ps.spreadMu, &ps.advSpreadTrxA, &ps.advSpreadTrxB, hashes)
 }
 
+func (ps *peerState) unrecordAdvSpread(invType corepb.Inventory_InventoryType, hashes []tcommon.Hash) {
+	if ps == nil || len(hashes) == 0 {
+		return
+	}
+	ps.spreadMu.Lock()
+	if invType == corepb.Inventory_BLOCK {
+		for _, h := range hashes {
+			delete(ps.advSpreadBlockA, h)
+			delete(ps.advSpreadBlockB, h)
+		}
+	} else {
+		for _, h := range hashes {
+			delete(ps.advSpreadTrxA, h)
+			delete(ps.advSpreadTrxB, h)
+		}
+	}
+	ps.spreadMu.Unlock()
+}
+
 func (ps *peerState) hasAdvSpread(invType corepb.Inventory_InventoryType, hash tcommon.Hash) bool {
+	return ps.hasAdvSpreadAt(invType, hash, time.Now())
+}
+
+func (ps *peerState) hasAdvSpreadAt(invType corepb.Inventory_InventoryType, hash tcommon.Hash, now time.Time) bool {
 	if ps == nil {
 		return false
 	}
 	if invType == corepb.Inventory_BLOCK {
-		return hasBoundedSpreadHash(&ps.spreadMu, &ps.advSpreadBlockA, &ps.advSpreadBlockB, hash)
+		return hasBoundedSpreadTimedHash(&ps.spreadMu, &ps.advSpreadBlockA, &ps.advSpreadBlockB, hash, now, advSpreadBlockTTL)
 	}
 	return hasBoundedSpreadHash(&ps.spreadMu, &ps.advSpreadTrxA, &ps.advSpreadTrxB, hash)
 }
 
 func (ps *peerState) consumeAdvSpread(invType corepb.Inventory_InventoryType, hash tcommon.Hash) bool {
+	return ps.consumeAdvSpreadAt(invType, hash, time.Now())
+}
+
+func (ps *peerState) consumeAdvSpreadAt(invType corepb.Inventory_InventoryType, hash tcommon.Hash, now time.Time) bool {
 	if ps == nil {
 		return false
 	}
 	if invType == corepb.Inventory_BLOCK {
-		return consumeBoundedSpreadHash(&ps.spreadMu, &ps.advSpreadBlockA, &ps.advSpreadBlockB, hash)
+		return consumeBoundedSpreadTimedHash(&ps.spreadMu, &ps.advSpreadBlockA, &ps.advSpreadBlockB, hash, now, advSpreadBlockTTL)
 	}
 	return consumeBoundedSpreadHash(&ps.spreadMu, &ps.advSpreadTrxA, &ps.advSpreadTrxB, hash)
 }
@@ -418,35 +791,164 @@ func (ps *peerState) hasAdvReceived(invType corepb.Inventory_InventoryType, hash
 	return hasBoundedSpreadKey(&ps.advRecvMu, &ps.advRecvA, &ps.advRecvB, advSpreadKey{invType: invType, hash: hash})
 }
 
+const advBlkSettledTokenMax = advBlockOffersMax * 4
+
+// nextAdvOrderToken allocates a monotonic ingress/ordering token serialized
+// against trySendAdvFetchOrdered via disjoint leaf advOrderMu (never nested
+// with advReqMu, advBlockMu, fetchBlockMu, advFetchingMu, or h.mu).
+func (ps *peerState) nextAdvOrderToken() uint64 {
+	if ps == nil {
+		return 0
+	}
+	if !ps.advOrderMu.TryLock() {
+		if hook := ps.testOnAdvOrderContention.Load(); hook != nil && *hook != nil {
+			(*hook)()
+		}
+		ps.advOrderMu.Lock()
+	}
+	tok := ps.advOrderClock.Add(1)
+	ps.advOrderMu.Unlock()
+	return tok
+}
+
+// trySendAdvFetchOrdered atomically executes nonblocking peerTrySend and, iff
+// accepted, allocates the dispatchToken under disjoint leaf advOrderMu so no
+// concurrent handleInventory ingress token can slip between send acceptance
+// and dispatchToken allocation. Caller must not hold any handler/peerState lock.
+func (ps *peerState) trySendAdvFetchOrdered(peer *p2p.Peer, data []byte) (bool, uint64) {
+	if ps == nil {
+		return peerTrySend(peer, p2p.MsgFetchInvData, data), 0
+	}
+	ps.advOrderMu.Lock()
+	sent := peerTrySend(peer, p2p.MsgFetchInvData, data)
+	var dispatchToken uint64
+	if sent {
+		dispatchToken = ps.advOrderClock.Add(1)
+	}
+	ps.advOrderMu.Unlock()
+	return sent, dispatchToken
+}
+
+func (ps *peerState) recordAdvBlkSettledTokenLocked(hash tcommon.Hash, token uint64) {
+	if token == 0 {
+		return
+	}
+	if ps.advBlkSettledToken == nil {
+		ps.advBlkSettledToken = make(map[tcommon.Hash]uint64)
+	}
+	if prev, ok := ps.advBlkSettledToken[hash]; ok {
+		if token > prev {
+			ps.advBlkSettledToken[hash] = token
+		}
+		return
+	}
+	if len(ps.advBlkSettledToken) >= advBlkSettledTokenMax {
+		var oldestKey tcommon.Hash
+		var oldestTok uint64
+		for k, tok := range ps.advBlkSettledToken {
+			if oldestTok == 0 || tok < oldestTok {
+				oldestKey = k
+				oldestTok = tok
+			}
+		}
+		if oldestTok != 0 {
+			delete(ps.advBlkSettledToken, oldestKey)
+		}
+	}
+	ps.advBlkSettledToken[hash] = token
+}
+
+// recordAdvBlockOffer records an advertised block offer from this peer using a
+// freshly allocated ingress ordering token.
 func (ps *peerState) recordAdvBlockOffer(hash tcommon.Hash, blockNum uint64, now time.Time) {
 	if ps == nil {
 		return
 	}
-	ps.advBlockMu.Lock()
-	defer ps.advBlockMu.Unlock()
-	if ps.advBlockOffers == nil {
-		ps.advBlockOffers = make(map[tcommon.Hash]time.Time)
+	ps.recordAdvBlockOfferAtToken(hash, blockNum, now, ps.nextAdvOrderToken())
+}
+
+// recordAdvBlockOfferAtToken records an advertised block offer captured at
+// ingressToken under canonical leaf lock order ps.advReqMu -> ps.advBlockMu.
+// If a provisional (pre-send) BLOCK request seq is live for hash, the offer is
+// installed consumed+deferred under that seq (with ingressToken preserved so
+// settleAdvRequestAcceptedAt un-consumes genuinely post-send offers whose
+// ingressToken > dispatchToken while keeping pre-send offers consumed).
+// If ingressToken preceded the latest settled fetch for hash (advBlkSettledToken),
+// the delayed pre-send offer is installed directly as consumed so it can never
+// authorize a duplicate fetch after ordinary request cleanup.
+func (ps *peerState) recordAdvBlockOfferAtToken(hash tcommon.Hash, blockNum uint64, now time.Time, ingressToken uint64) {
+	if ps == nil {
+		return
 	}
-	if len(ps.advBlockOffers) >= advBlockOffersMax {
+	if ingressToken == 0 {
+		ingressToken = ps.nextAdvOrderToken()
+	}
+	ps.advReqMu.Lock()
+	req, hasLiveReq := ps.advRequestedBlk[hash]
+	settledAtOffer := ps.advReqBlkSettled
+	settledTok, hasSettled := ps.advBlkSettledToken[hash]
+	preSettled := hasSettled && ingressToken <= settledTok
+	deferToSeq := uint64(0)
+	if !preSettled && hasLiveReq && req.provisional && req.seq != 0 {
+		deferToSeq = req.seq
+	}
+	ps.advBlockMu.Lock()
+	defer func() {
+		ps.advBlockMu.Unlock()
+		ps.advReqMu.Unlock()
+	}()
+	if ps.advBlockOffers == nil {
+		ps.advBlockOffers = make(map[tcommon.Hash]advBlockOffer)
+	}
+	if existing, exists := ps.advBlockOffers[hash]; exists && existing.ingressToken > ingressToken {
+		if blockNum > 0 {
+			ps.appendAdvBlockHeightLocked(blockNum, now)
+		}
+		return
+	}
+	if _, exists := ps.advBlockOffers[hash]; !exists && len(ps.advBlockOffers) >= advBlockOffersMax {
 		cutoff := now.Add(-advReceiveTimeout)
-		for k, ts := range ps.advBlockOffers {
-			if ts.Before(cutoff) {
+		for k, entry := range ps.advBlockOffers {
+			if entry.offeredAt.Before(cutoff) {
 				delete(ps.advBlockOffers, k)
 			}
 		}
 		if len(ps.advBlockOffers) >= advBlockOffersMax {
-			var oldestKey tcommon.Hash
-			var oldestAt time.Time
-			for k, ts := range ps.advBlockOffers {
-				if oldestAt.IsZero() || ts.Before(oldestAt) {
-					oldestKey = k
-					oldestAt = ts
+			var oldestConsumedKey tcommon.Hash
+			var oldestConsumedAt time.Time
+			var hasConsumed bool
+			var oldestLiveKey tcommon.Hash
+			var oldestLiveAt time.Time
+			for k, entry := range ps.advBlockOffers {
+				if entry.consumed {
+					if !hasConsumed || entry.offeredAt.Before(oldestConsumedAt) {
+						oldestConsumedKey = k
+						oldestConsumedAt = entry.offeredAt
+						hasConsumed = true
+					}
+					continue
+				}
+				if oldestLiveAt.IsZero() || entry.offeredAt.Before(oldestLiveAt) {
+					oldestLiveKey = k
+					oldestLiveAt = entry.offeredAt
 				}
 			}
-			delete(ps.advBlockOffers, oldestKey)
+			if hasConsumed {
+				delete(ps.advBlockOffers, oldestConsumedKey)
+			} else {
+				delete(ps.advBlockOffers, oldestLiveKey)
+			}
 		}
 	}
-	ps.advBlockOffers[hash] = now
+	ps.advBlockOfferNextGen++
+	ps.advBlockOffers[hash] = advBlockOffer{
+		offeredAt:        now,
+		gen:              ps.advBlockOfferNextGen,
+		consumed:         deferToSeq != 0 || preSettled,
+		deferredByReqSeq: deferToSeq,
+		settledAtOffer:   settledAtOffer,
+		ingressToken:     ingressToken,
+	}
 	if blockNum > 0 {
 		ps.appendAdvBlockHeightLocked(blockNum, now)
 	}
@@ -484,31 +986,299 @@ func (ps *peerState) hasFreshAdvBlockOffer(hash tcommon.Hash, now time.Time, max
 	}
 	ps.advBlockMu.Lock()
 	defer ps.advBlockMu.Unlock()
-	ts, ok := ps.advBlockOffers[hash]
+	entry, ok := ps.advBlockOffers[hash]
 	if !ok {
 		return false
 	}
-	if maxAge > 0 && now.Sub(ts) > maxAge {
+	if maxAge > 0 && now.Sub(entry.offeredAt) > maxAge {
 		delete(ps.advBlockOffers, hash)
 		return false
 	}
-	return true
+	return !entry.consumed
 }
 
-// consumeAdvBlockOffer removes hash from this peer's unconsumed adv block offers
+// consumeAdvBlockOffer marks hash consumed in this peer's adv block offers
 // so we never issue a second adv FETCH_INV_DATA for the same block to a peer that
 // already invalidated its advInvSpread entry on the first fetch.
 func (ps *peerState) consumeAdvBlockOffer(hash tcommon.Hash) bool {
+	_, _, ok := ps.consumeAdvBlockOfferAt(hash)
+	return ok
+}
+
+func (ps *peerState) consumeAdvBlockOfferAt(hash tcommon.Hash) (time.Time, uint64, bool) {
 	if ps == nil {
-		return false
+		return time.Time{}, 0, false
 	}
 	ps.advBlockMu.Lock()
-	_, ok := ps.advBlockOffers[hash]
-	if ok {
-		delete(ps.advBlockOffers, hash)
+	entry, ok := ps.advBlockOffers[hash]
+	if !ok || entry.consumed {
+		ps.advBlockMu.Unlock()
+		return time.Time{}, 0, false
+	}
+	entry.consumed = true
+	entry.deferredByReqSeq = 0
+	ps.advBlockOffers[hash] = entry
+	ps.advBlockMu.Unlock()
+	return entry.offeredAt, entry.gen, true
+}
+
+// consumeAdvBlockOfferIfNoLiveReq atomically verifies that this peer has no
+// live BLOCK request for hash and consumes its fresh adv block offer under
+// canonical leaf lock order ps.advReqMu -> ps.advBlockMu.
+// When a live BLOCK request already exists (whether provisional or accepted),
+// ps.advBlockOffers[hash] is left untouched so genuinely post-send fresh offers
+// survive for a later hedge after the earlier request completes, while
+// provisional-deferred offers stay bound to their provisional request seq.
+func (ps *peerState) consumeAdvBlockOfferIfNoLiveReq(hash tcommon.Hash) (time.Time, uint64, bool) {
+	if ps == nil {
+		return time.Time{}, 0, false
+	}
+	ps.advReqMu.Lock()
+	if _, hasLiveReq := ps.advRequestedBlk[hash]; hasLiveReq {
+		ps.advReqMu.Unlock()
+		return time.Time{}, 0, false
+	}
+	ps.advBlockMu.Lock()
+	entry, ok := ps.advBlockOffers[hash]
+	if !ok || entry.consumed {
+		ps.advBlockMu.Unlock()
+		ps.advReqMu.Unlock()
+		return time.Time{}, 0, false
+	}
+	entry.consumed = true
+	entry.deferredByReqSeq = 0
+	ps.advBlockOffers[hash] = entry
+	ps.advBlockMu.Unlock()
+	ps.advReqMu.Unlock()
+	return entry.offeredAt, entry.gen, true
+}
+
+// restoreAdvBlockOfferIfGen atomically un-consumes a previously consumed adv
+// block offer ONLY if no live BLOCK request currently exists for hash on this
+// peer AND the stored offer entry still matches the exact consumed generation.
+// If restoration is blocked solely by a live provisional BLOCK request req.seq,
+// records deferredByReqSeq so a failed dispatch of that exact request releases
+// this unused newer offer without resurrecting accepted or superseded claims.
+// Lock order: ps.advReqMu -> ps.advBlockMu (leaf).
+func (ps *peerState) restoreAdvBlockOfferIfGen(hash tcommon.Hash, offeredAt time.Time, offerGen uint64, now time.Time) {
+	if ps == nil || offerGen == 0 || offeredAt.IsZero() || now.Sub(offeredAt) > advReceiveTimeout {
+		return
+	}
+	ps.advReqMu.Lock()
+	req, hasLiveReq := ps.advRequestedBlk[hash]
+	ps.advBlockMu.Lock()
+	if entry, ok := ps.advBlockOffers[hash]; ok && entry.consumed && entry.gen == offerGen {
+		if !hasLiveReq {
+			entry.consumed = false
+			entry.deferredByReqSeq = 0
+			ps.advBlockOffers[hash] = entry
+		} else if req.provisional && req.seq != 0 {
+			entry.deferredByReqSeq = req.seq
+			ps.advBlockOffers[hash] = entry
+		}
 	}
 	ps.advBlockMu.Unlock()
-	return ok
+	ps.advReqMu.Unlock()
+}
+
+// restoreAdvBlockOfferForSeq restores a consumed adv block offer after a
+// provisional request reqSeq fails before being sent on the wire: under
+// ps.advReqMu -> ps.advBlockMu (leaf), un-consumes the offer iff no live BLOCK
+// request exists and the stored consumed offer matches either the exact
+// consumed offerGen or a newer unexpired offer deferred solely by reqSeq.
+func (ps *peerState) restoreAdvBlockOfferForSeq(hash tcommon.Hash, offeredAt time.Time, offerGen uint64, reqSeq uint64, now time.Time) {
+	if ps == nil || (offerGen == 0 && reqSeq == 0) {
+		return
+	}
+	ps.advReqMu.Lock()
+	_, hasLiveReq := ps.advRequestedBlk[hash]
+	ps.advBlockMu.Lock()
+	if !hasLiveReq {
+		if entry, ok := ps.advBlockOffers[hash]; ok && entry.consumed {
+			if offerGen != 0 && entry.gen == offerGen {
+				if !offeredAt.IsZero() && now.Sub(offeredAt) <= advReceiveTimeout {
+					entry.consumed = false
+					entry.deferredByReqSeq = 0
+					ps.advBlockOffers[hash] = entry
+				}
+			} else if reqSeq != 0 && entry.deferredByReqSeq == reqSeq {
+				if !entry.offeredAt.IsZero() && now.Sub(entry.offeredAt) <= advReceiveTimeout {
+					entry.consumed = false
+				}
+				entry.deferredByReqSeq = 0
+				ps.advBlockOffers[hash] = entry
+			}
+		}
+	}
+	ps.advBlockMu.Unlock()
+	ps.advReqMu.Unlock()
+}
+
+// clearDeferredAdvBlockOfferForSeq clears any deferred-offer marker bound to
+// reqSeq without restoring the offer (used when reqSeq aborts with
+// restoreOffer == false).
+func (ps *peerState) clearDeferredAdvBlockOfferForSeq(hash tcommon.Hash, reqSeq uint64) {
+	if ps == nil || reqSeq == 0 {
+		return
+	}
+	ps.advBlockMu.Lock()
+	if entry, ok := ps.advBlockOffers[hash]; ok && entry.deferredByReqSeq == reqSeq {
+		entry.deferredByReqSeq = 0
+		ps.advBlockOffers[hash] = entry
+	}
+	ps.advBlockMu.Unlock()
+}
+
+// settleAdvRequestAccepted transitions provisional BLOCK request reqSeq to
+// accepted using a freshly allocated dispatch token and current timestamp.
+func (ps *peerState) settleAdvRequestAccepted(hash tcommon.Hash, reqSeq uint64) {
+	if ps == nil || reqSeq == 0 {
+		return
+	}
+	ps.settleAdvRequestAcceptedAt(hash, reqSeq, ps.nextAdvOrderToken(), time.Now())
+}
+
+// settleAdvRequestAcceptedAt transitions provisional BLOCK request reqSeq to
+// accepted (provisional=false, starting response-timeout accounting at
+// acceptedAt) — or retires it immediately if completion already occurred while
+// dispatch was provisional (completedWhileProv) — records dispatchToken in
+// advBlkSettledToken[hash] so delayed pre-send INVs cannot install fresh offers,
+// and resolves any deferred-offer marker bound to reqSeq in one atomic
+// ps.advReqMu -> ps.advBlockMu critical section.
+// Deferred offers whose ingressToken > dispatchToken arrived strictly after
+// peerTrySend accepted the frame and are released as fresh; earlier pre-send
+// offers stay consumed.
+func (ps *peerState) settleAdvRequestAcceptedAt(hash tcommon.Hash, reqSeq uint64, dispatchToken uint64, acceptedAt time.Time) {
+	if ps == nil || reqSeq == 0 {
+		return
+	}
+	if dispatchToken == 0 {
+		dispatchToken = ps.nextAdvOrderToken()
+	}
+	if acceptedAt.IsZero() {
+		acceptedAt = time.Now()
+	}
+	ps.advReqMu.Lock()
+	if req, ok := ps.advRequestedBlk[hash]; ok && req.seq == reqSeq {
+		ps.advReqBlkSettled++
+		ps.recordAdvBlkSettledTokenLocked(hash, dispatchToken)
+		if req.completedWhileProv {
+			delete(ps.advRequestedBlk, hash)
+			trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
+		} else {
+			req.provisional = false
+			req.sentAt = acceptedAt
+			ps.advRequestedBlk[hash] = req
+			ps.advReqBlkOrder = append(ps.advReqBlkOrder, advReqOrderEntry{hash: hash, seq: req.seq})
+			ps.advReqBlkMeta.recordInsert(acceptedAt)
+		}
+	}
+	ps.advBlockMu.Lock()
+	if entry, ok := ps.advBlockOffers[hash]; ok && entry.deferredByReqSeq == reqSeq {
+		entry.deferredByReqSeq = 0
+		if entry.ingressToken > dispatchToken && !entry.offeredAt.IsZero() && acceptedAt.Sub(entry.offeredAt) <= advReceiveTimeout {
+			entry.consumed = false
+		}
+		ps.advBlockOffers[hash] = entry
+	}
+	ps.advBlockMu.Unlock()
+	ps.advReqMu.Unlock()
+}
+
+// settleAdvRequestFailed atomically retires a failed provisional BLOCK request
+// reqSeq and either restores its eligible consumed/deferred offer (when
+// restoreOffer is true and no other live BLOCK request exists) or clears any
+// deferred-offer marker bound to reqSeq, under ps.advReqMu -> ps.advBlockMu.
+func (ps *peerState) settleAdvRequestFailed(hash tcommon.Hash, offeredAt time.Time, offerGen uint64, reqSeq uint64, restoreOffer bool, now time.Time) {
+	if ps == nil || (offerGen == 0 && reqSeq == 0) {
+		return
+	}
+	ps.advReqMu.Lock()
+	if reqSeq != 0 {
+		if entry, ok := ps.advRequestedBlk[hash]; ok && entry.seq == reqSeq {
+			delete(ps.advRequestedBlk, hash)
+			trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
+		}
+	}
+	_, hasLiveReq := ps.advRequestedBlk[hash]
+	ps.advBlockMu.Lock()
+	if entry, ok := ps.advBlockOffers[hash]; ok {
+		if restoreOffer && !hasLiveReq && entry.consumed {
+			if offerGen != 0 && entry.gen == offerGen {
+				if !offeredAt.IsZero() && now.Sub(offeredAt) <= advReceiveTimeout {
+					entry.consumed = false
+					entry.deferredByReqSeq = 0
+					ps.advBlockOffers[hash] = entry
+				}
+			} else if reqSeq != 0 && entry.deferredByReqSeq == reqSeq {
+				if !entry.offeredAt.IsZero() && now.Sub(entry.offeredAt) <= advReceiveTimeout {
+					entry.consumed = false
+				}
+				entry.deferredByReqSeq = 0
+				ps.advBlockOffers[hash] = entry
+			}
+		} else if reqSeq != 0 && entry.deferredByReqSeq == reqSeq {
+			entry.deferredByReqSeq = 0
+			ps.advBlockOffers[hash] = entry
+		}
+	}
+	ps.advBlockMu.Unlock()
+	ps.advReqMu.Unlock()
+}
+
+// claimAdvBlockOfferAndRecordRequest atomically verifies per-peer BLOCK request
+// deduplication and live capacity, consumes the peer's fresh adv block offer,
+// and registers the BLOCK request under the canonical lock order
+// ps.advReqMu -> ps.advBlockMu (leaf).
+// Keeps the offer unconsumed when a live request already exists or capacity is
+// full, and closes any inter-lock window where a concurrent INV could restore a
+// fresh offer before the hedge request is registered.
+func (ps *peerState) claimAdvBlockOfferAndRecordRequest(hash tcommon.Hash, now time.Time) (time.Time, uint64, uint64, bool) {
+	if ps == nil {
+		return time.Time{}, 0, 0, false
+	}
+	ps.advReqMu.Lock()
+	defer ps.advReqMu.Unlock()
+
+	if ps.advRequestedBlk == nil {
+		ps.advRequestedBlk = make(map[tcommon.Hash]advReqEntry)
+	}
+	if _, exists := ps.advRequestedBlk[hash]; exists {
+		return time.Time{}, 0, 0, false
+	}
+	if len(ps.advRequestedBlk) >= advRequestedBlockMaxSize {
+		pruneExpiredAdvReqLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize, now)
+		if len(ps.advRequestedBlk) >= advRequestedBlockMaxSize {
+			// Never evict a live accepted request for a provisional attempt,
+			// and keep the peer's adv block offer unconsumed.
+			return time.Time{}, 0, 0, false
+		}
+	} else {
+		trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
+	}
+
+	ps.advBlockMu.Lock()
+	entry, hasOffer := ps.advBlockOffers[hash]
+	if !hasOffer || entry.consumed {
+		ps.advBlockMu.Unlock()
+		return time.Time{}, 0, 0, false
+	}
+	if now.Sub(entry.offeredAt) > advReceiveTimeout {
+		delete(ps.advBlockOffers, hash)
+		ps.advBlockMu.Unlock()
+		return time.Time{}, 0, 0, false
+	}
+	entry.consumed = true
+	entry.deferredByReqSeq = 0
+	ps.advBlockOffers[hash] = entry
+
+	ps.advReqNextSeq++
+	seq := ps.advReqNextSeq
+	// Provisional requests are excluded from response-timeout & expiration
+	// ordering until settleAdvRequestAcceptedAt transitions them to accepted.
+	ps.advRequestedBlk[hash] = advReqEntry{sentAt: now, seq: seq, provisional: true}
+	ps.advBlockMu.Unlock()
+	return entry.offeredAt, entry.gen, seq, true
 }
 
 // maxRecentAdvBlockNum returns the highest advertised/delivered block number from
@@ -701,6 +1471,17 @@ func (h *TronHandler) RecordAdvSpread(peer *p2p.Peer, invType corepb.Inventory_I
 	}
 }
 
+// UnrecordAdvSpread rolls back spread tracking when an outbound INV frame is
+// rejected by the peer's write queue or budget.
+func (h *TronHandler) UnrecordAdvSpread(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash) {
+	if h == nil || peer == nil || len(hashes) == 0 {
+		return
+	}
+	if ps := h.lookupPeerState(peer); ps != nil {
+		ps.unrecordAdvSpread(invType, hashes)
+	}
+}
+
 func (h *TronHandler) lookupPeerState(peer *p2p.Peer) *peerState {
 	if h == nil || peer == nil {
 		return nil
@@ -708,6 +1489,9 @@ func (h *TronHandler) lookupPeerState(peer *p2p.Peer) *peerState {
 	h.mu.RLock()
 	ps := h.peers[peer.ID()]
 	h.mu.RUnlock()
+	if ps == nil || ps.peer != peer {
+		return nil
+	}
 	return ps
 }
 
@@ -722,6 +1506,71 @@ func (h *TronHandler) shouldSkipBroadcast(peer *p2p.Peer, invType corepb.Invento
 		return true
 	}
 	return ps.hasAdvReceived(invType, hash) || ps.hasAdvSpread(invType, hash)
+}
+
+// filterBroadcastBatchForPeer amortizes peer lookup, advRecvMu, and spreadMu
+// to once per peer per flush instead of once per (item, peer) pair.
+func (h *TronHandler) filterBroadcastBatchForPeer(peer *p2p.Peer, invType corepb.Inventory_InventoryType, items []spreadItem, keepIdx []int) []int {
+	ps := h.lookupPeerState(peer)
+	if ps == nil {
+		for i := range items {
+			if peer != items[i].origin {
+				keepIdx = append(keepIdx, i)
+			}
+		}
+		return keepIdx
+	}
+	if invType == corepb.Inventory_TRX && (ps.isFastForwardRelay.Load() || ps.isRelayPeer.Load()) {
+		return keepIdx[:0]
+	}
+
+	ps.advRecvMu.Lock()
+	recvA := ps.advRecvA
+	recvB := ps.advRecvB
+	for i := range items {
+		if peer == items[i].origin {
+			continue
+		}
+		k := advSpreadKey{invType: invType, hash: items[i].hash}
+		if _, ok := recvA[k]; ok {
+			continue
+		}
+		if _, ok := recvB[k]; ok {
+			continue
+		}
+		keepIdx = append(keepIdx, i)
+	}
+	ps.advRecvMu.Unlock()
+
+	if len(keepIdx) == 0 {
+		return keepIdx
+	}
+
+	now := time.Now()
+	ps.spreadMu.Lock()
+	out := keepIdx[:0]
+	if invType == corepb.Inventory_BLOCK {
+		for _, idx := range keepIdx {
+			if !hasBoundedSpreadTimedHashLocked(ps.advSpreadBlockA, ps.advSpreadBlockB, items[idx].hash, now, advSpreadBlockTTL) {
+				out = append(out, idx)
+			}
+		}
+	} else {
+		spreadA := ps.advSpreadTrxA
+		spreadB := ps.advSpreadTrxB
+		for _, idx := range keepIdx {
+			hash := items[idx].hash
+			if _, ok := spreadA[hash]; ok {
+				continue
+			}
+			if _, ok := spreadB[hash]; ok {
+				continue
+			}
+			out = append(out, idx)
+		}
+	}
+	ps.spreadMu.Unlock()
+	return out
 }
 
 // CheatDetector returns the witness double-sign detector. Exposed for the
@@ -823,6 +1672,22 @@ func (h *TronHandler) UpdatePeerSyncServeState(peerID string, needSyncFromUs boo
 	h.mu.Unlock()
 }
 
+// UpdatePeerSyncServeStateForPeer updates served sync state only when peer is
+// still the active connection registered for peer.ID().
+func (h *TronHandler) UpdatePeerSyncServeStateForPeer(peer *p2p.Peer, needSyncFromUs bool, remainNum int64, lastSyncBlockNum uint64) {
+	if h == nil || peer == nil {
+		return
+	}
+	h.mu.Lock()
+	if ps := h.peers[peer.ID()]; ps != nil && ps.peer == peer {
+		ps.needSyncFromUs = needSyncFromUs
+		ps.remainNum.Store(remainNum)
+		ps.lastSyncBlockNum = lastSyncBlockNum
+		ps.hasLastSync = true
+	}
+	h.mu.Unlock()
+}
+
 // PeerLastSyncBlockNum returns the last CHAIN_INVENTORY end block number sent to peerID.
 func (h *TronHandler) PeerLastSyncBlockNum(peerID string) (uint64, bool) {
 	if h == nil || peerID == "" {
@@ -832,6 +1697,21 @@ func (h *TronHandler) PeerLastSyncBlockNum(peerID string) (uint64, bool) {
 	defer h.mu.RUnlock()
 	ps := h.peers[peerID]
 	if ps == nil || !ps.hasLastSync {
+		return 0, false
+	}
+	return ps.lastSyncBlockNum, true
+}
+
+// PeerLastSyncBlockNumForPeer returns the last CHAIN_INVENTORY end block number
+// sent to this exact peer instance.
+func (h *TronHandler) PeerLastSyncBlockNumForPeer(peer *p2p.Peer) (uint64, bool) {
+	if h == nil || peer == nil {
+		return 0, false
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	ps := h.peers[peer.ID()]
+	if ps == nil || ps.peer != peer || !ps.hasLastSync {
 		return 0, false
 	}
 	return ps.lastSyncBlockNum, true
@@ -995,7 +1875,7 @@ func (h *TronHandler) PeerHead(peer *p2p.Peer) uint64 {
 	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	if ps := h.peers[peer.ID()]; ps != nil {
+	if ps := h.peers[peer.ID()]; ps != nil && ps.peer == peer {
 		return ps.headNum
 	}
 	return 0
@@ -1009,7 +1889,7 @@ func (h *TronHandler) PeerLowestBlockNum(peer *p2p.Peer) uint64 {
 	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	if ps := h.peers[peer.ID()]; ps != nil {
+	if ps := h.peers[peer.ID()]; ps != nil && ps.peer == peer {
 		return ps.lowestBlockNum
 	}
 	return 0
@@ -1022,7 +1902,7 @@ func (h *TronHandler) syncPeerCanServe(peer *p2p.Peer, from uint64) (bool, uint6
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	ps := h.peers[peer.ID()]
-	if ps == nil {
+	if ps == nil || ps.peer != peer {
 		return false, 0, 0
 	}
 	return ps.canServeSyncFrom(from), ps.lowestBlockNum, ps.headNum
@@ -1038,18 +1918,27 @@ func (h *TronHandler) OnPeerConnected(peer *p2p.Peer) {
 	}
 	ps.lastBlockRecvAt.Store(now.UnixNano())
 	h.mu.Lock()
+	if old := h.peers[peer.ID()]; old != nil && old.peer != peer && old.peerSawUsBehind {
+		old.peerSawUsBehind = false
+		h.pendingSyncAckCount.Add(-1)
+	}
 	h.peers[peer.ID()] = ps
 	h.mu.Unlock()
 
 	// Send hello
 	hello := h.buildHello()
+	if hello == nil {
+		log.Warn("Skipping hello: genesis or head block unavailable", "peer", peer.ID())
+		peer.Close()
+		return
+	}
 	if h.relay != nil {
 		h.relay.FillHelloMessage(hello, peer)
 	}
 	data, err := proto.Marshal(hello)
 	if err != nil {
 		log.Error("Failed to marshal hello", "peer", peer.ID(), "err", err)
-		peer.Stop()
+		peer.Close()
 		return
 	}
 	peer.Send(p2p.MsgHello, data)
@@ -1059,22 +1948,29 @@ func (h *TronHandler) OnPeerConnected(peer *p2p.Peer) {
 func (h *TronHandler) OnPeerDisconnected(peer *p2p.Peer) {
 	var from *corepb.Endpoint
 	var peerID string
+	var hasReplacement bool
 	h.mu.Lock()
 	if peer != nil {
 		peerID = peer.ID()
-		if ps := h.peers[peerID]; ps != nil && ps.peer == peer {
-			from = ps.advertisedFrom
-			if ps.peerSawUsBehind {
-				ps.peerSawUsBehind = false
-				h.pendingSyncAckCount.Add(-1)
+		if ps := h.peers[peerID]; ps != nil {
+			if ps.peer == peer {
+				from = ps.advertisedFrom
+				if ps.peerSawUsBehind {
+					ps.peerSawUsBehind = false
+					h.pendingSyncAckCount.Add(-1)
+				}
+				delete(h.peers, peerID)
+			} else {
+				hasReplacement = true
 			}
-			delete(h.peers, peerID)
 		}
 	}
 	h.mu.Unlock()
-	if peerID != "" {
-		h.clearAdvFetchingForPeer(peerID)
-		h.failoverNextBlockFetchForPeer(peer)
+	if peer != nil {
+		h.detachDisconnectedPeerAndUpdateAdvFetching(peer, !hasReplacement)
+	}
+	if h.relay != nil {
+		h.relay.OnPeerDisconnected(peer)
 	}
 	// h.mu released before notifying syncService to avoid lock-order inversion
 	// (syncService.tryFindSyncPeer re-acquires h.mu via BestSyncCandidate).
@@ -1101,6 +1997,9 @@ func (h *TronHandler) quarantineDishonestSyncPeer(peer *p2p.Peer, from *corepb.E
 func (h *TronHandler) OnMessage(peer *p2p.Peer, code byte, payload []byte) {
 	h.mu.RLock()
 	ps := h.peers[peer.ID()]
+	if ps != nil && ps.peer != peer {
+		ps = nil
+	}
 	var state peerConnState
 	var closing bool
 	if ps != nil {
@@ -1135,7 +2034,7 @@ func (h *TronHandler) recordRemoteSyncTip(peer *p2p.Peer, tip uint64) {
 		return
 	}
 	h.mu.Lock()
-	if ps := h.peers[peer.ID()]; ps != nil && tip > ps.lastRemoteSyncTip {
+	if ps := h.peers[peer.ID()]; ps != nil && ps.peer == peer && tip > ps.lastRemoteSyncTip {
 		ps.lastRemoteSyncTip = tip
 	}
 	h.mu.Unlock()
@@ -1146,7 +2045,7 @@ func (h *TronHandler) recordSyncChainSent(peer *p2p.Peer, now time.Time) {
 		return
 	}
 	h.mu.Lock()
-	if ps := h.peers[peer.ID()]; ps != nil {
+	if ps := h.peers[peer.ID()]; ps != nil && ps.peer == peer {
 		ps.lastSyncChainSentAt = now
 	}
 	h.mu.Unlock()
@@ -1155,6 +2054,9 @@ func (h *TronHandler) recordSyncChainSent(peer *p2p.Peer, now time.Time) {
 func (ps *peerState) canSendFreshSyncChainLocked(localHead uint64, now time.Time) bool {
 	if ps == nil {
 		return true
+	}
+	if !ps.syncCooldownUntil.IsZero() && now.Before(ps.syncCooldownUntil) {
+		return false
 	}
 	if ps.lastRemoteSyncTip != 0 && localHead < ps.lastRemoteSyncTip {
 		return false
@@ -1165,6 +2067,53 @@ func (ps *peerState) canSendFreshSyncChainLocked(localHead uint64, now time.Time
 	return true
 }
 
+func syncTimeoutCooldownDuration(timeouts int) time.Duration {
+	switch {
+	case timeouts <= 1:
+		return syncTimeoutCooldown1
+	case timeouts == 2:
+		return syncTimeoutCooldown2
+	default:
+		return syncTimeoutCooldownMax
+	}
+}
+
+// recordSyncTimeout tracks consecutive sync timeouts on a peer connection,
+// sets an exponential cooldown (30s -> 2m -> 10m), and reports whether the
+// connection should be disconnected with TIME_OUT (immediately if
+// lastRemoteSyncTip > localHead prevents a legal fresh SYNC_BLOCK_CHAIN on the
+// same connection, or on repeated consecutive timeouts).
+func (h *TronHandler) recordSyncTimeout(peer *p2p.Peer, localHead uint64, now time.Time) (shouldDisconnect bool, timeouts int, cooldown time.Duration) {
+	if h == nil || peer == nil {
+		return false, 0, 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	ps := h.peers[peer.ID()]
+	if ps == nil || ps.peer != peer {
+		return false, 0, 0
+	}
+	ps.syncTimeouts++
+	timeouts = ps.syncTimeouts
+	cooldown = syncTimeoutCooldownDuration(timeouts)
+	ps.syncCooldownUntil = now.Add(cooldown)
+	mustRecycle := ps.lastRemoteSyncTip != 0 && localHead < ps.lastRemoteSyncTip
+	shouldDisconnect = mustRecycle || timeouts >= syncTimeoutDisconnectThreshold
+	return shouldDisconnect, timeouts, cooldown
+}
+
+func (h *TronHandler) resetSyncTimeout(peer *p2p.Peer) {
+	if h == nil || peer == nil {
+		return
+	}
+	h.mu.Lock()
+	if ps := h.peers[peer.ID()]; ps != nil && ps.peer == peer {
+		ps.syncTimeouts = 0
+		ps.syncCooldownUntil = time.Time{}
+	}
+	h.mu.Unlock()
+}
+
 func (h *TronHandler) canSendFreshSyncChain(peer *p2p.Peer, localHead uint64) bool {
 	if h == nil || peer == nil {
 		return false
@@ -1172,6 +2121,10 @@ func (h *TronHandler) canSendFreshSyncChain(peer *p2p.Peer, localHead uint64) bo
 	now := time.Now()
 	h.mu.RLock()
 	ps := h.peers[peer.ID()]
+	if ps != nil && ps.peer != peer {
+		h.mu.RUnlock()
+		return false
+	}
 	ok := ps.canSendFreshSyncChainLocked(localHead, now)
 	h.mu.RUnlock()
 	return ok
@@ -1183,7 +2136,7 @@ func (h *TronHandler) peerHelloHead(peer *p2p.Peer) uint64 {
 	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	if ps := h.peers[peer.ID()]; ps != nil {
+	if ps := h.peers[peer.ID()]; ps != nil && ps.peer == peer {
 		return ps.helloHeadNum
 	}
 	return 0
@@ -1195,7 +2148,7 @@ func (h *TronHandler) peerDeliveredHead(peer *p2p.Peer) uint64 {
 	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	if ps := h.peers[peer.ID()]; ps != nil {
+	if ps := h.peers[peer.ID()]; ps != nil && ps.peer == peer {
 		return ps.deliveredHeadNum
 	}
 	return 0
@@ -1205,9 +2158,7 @@ func (h *TronHandler) peerMaxRecentAdvBlockNum(peer *p2p.Peer, requestedAt time.
 	if h == nil || peer == nil {
 		return 0
 	}
-	h.mu.RLock()
-	ps := h.peers[peer.ID()]
-	h.mu.RUnlock()
+	ps := h.lookupPeerState(peer)
 	if ps == nil {
 		return 0
 	}
@@ -1220,7 +2171,7 @@ func (h *TronHandler) peerAdvertisedEndpoint(peer *p2p.Peer) *corepb.Endpoint {
 	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	if ps := h.peers[peer.ID()]; ps != nil {
+	if ps := h.peers[peer.ID()]; ps != nil && ps.peer == peer {
 		return ps.advertisedFrom
 	}
 	return nil
@@ -1230,15 +2181,20 @@ func (h *TronHandler) recordRemoteSyncFetched(peer *p2p.Peer, ids []types.BlockI
 	if h == nil || peer == nil || len(ids) == 0 {
 		return
 	}
-	h.mu.RLock()
-	ps := h.peers[peer.ID()]
-	h.mu.RUnlock()
-	if ps == nil {
+	hashes := make([]tcommon.Hash, len(ids))
+	for i, bid := range ids {
+		hashes[i] = bid.Hash
+	}
+	h.recordRemoteSyncFetchedHashes(peer, hashes)
+}
+
+func (h *TronHandler) recordRemoteSyncFetchedHashes(peer *p2p.Peer, hashes []tcommon.Hash) {
+	if h == nil || peer == nil || len(hashes) == 0 {
 		return
 	}
-	hashes := make([]tcommon.Hash, 0, len(ids))
-	for _, bid := range ids {
-		hashes = append(hashes, bid.Hash)
+	ps := h.lookupPeerState(peer)
+	if ps == nil {
+		return
 	}
 	ps.recordRemoteSyncFetched(hashes)
 }
@@ -1247,9 +2203,7 @@ func (h *TronHandler) hasRemoteSyncFetched(peer *p2p.Peer, hash tcommon.Hash) bo
 	if h == nil || peer == nil {
 		return false
 	}
-	h.mu.RLock()
-	ps := h.peers[peer.ID()]
-	h.mu.RUnlock()
+	ps := h.lookupPeerState(peer)
 	if ps == nil {
 		return false
 	}
@@ -1260,9 +2214,7 @@ func (h *TronHandler) recordRecentSyncBlocks(peer *p2p.Peer, hashes []tcommon.Ha
 	if h == nil || peer == nil || len(hashes) == 0 {
 		return
 	}
-	h.mu.RLock()
-	ps := h.peers[peer.ID()]
-	h.mu.RUnlock()
+	ps := h.lookupPeerState(peer)
 	if ps != nil {
 		ps.recordRecentSyncBlocks(hashes, time.Now())
 	}
@@ -1360,15 +2312,21 @@ func (h *TronHandler) enqueueIncomingTx(peer *p2p.Peer, tx *types.Transaction, b
 	if byteSize <= 0 {
 		byteSize = 256
 	}
-	if h.txQueueBytes.Load()+int64(byteSize) > maxTxQueueBytes {
-		h.logTxQueueDrop("byte budget full", tx.Hash())
-		return
+	sz := int64(byteSize)
+	for {
+		cur := h.txQueueBytes.Load()
+		if cur+sz > maxTxQueueBytes {
+			h.logTxQueueDrop("byte budget full", tx.Hash())
+			return
+		}
+		if h.txQueueBytes.CompareAndSwap(cur, cur+sz) {
+			break
+		}
 	}
-	h.txQueueBytes.Add(int64(byteSize))
 	select {
 	case h.txWorkCh <- txWorkItem{peer: peer, tx: tx, byteSize: byteSize}:
 	default:
-		h.txQueueBytes.Add(-int64(byteSize))
+		h.txQueueBytes.Add(-sz)
 		h.logTxQueueDrop("queue full", tx.Hash())
 	}
 }
@@ -1491,6 +2449,9 @@ func (h *TronHandler) checkPeerStatus(now time.Time) {
 		})
 	}
 	h.mu.RUnlock()
+	if h.testAfterPeriodicSnapshot != nil {
+		h.testAfterPeriodicSnapshot()
+	}
 
 	isKnownHash := func(hash tcommon.Hash) bool {
 		if h.chain != nil && h.chain.GetBlockByHash(hash) != nil {
@@ -1515,13 +2476,18 @@ func (h *TronHandler) checkPeerStatus(now time.Time) {
 	for _, item := range peers {
 		if item.connState == peerStateInit {
 			if !item.connectedAt.IsZero() && now.Sub(item.connectedAt) > handshakeTimeout {
+				if !h.markPeerBadIfInit(item.peer) {
+					continue
+				}
 				log.Debug("App hello timeout, disconnecting peer", "peer", item.peer.ID(), "since", gtronlog.Duration(now.Sub(item.connectedAt)))
-				h.markPeerBad(item.peer.ID())
 				h.disconnectPeer(item.peer, corepb.ReasonCode_TIME_OUT)
 			}
 			continue
 		}
 		if item.connState == peerStateHandshaked && item.ps.hasExpiredAdvRequestWithPrune(now, advTimeout, isKnownHash) {
+			if !h.isCurrentHandshakedPeer(item.peer) {
+				continue
+			}
 			log.Debug("Adv fetch request timeout, disconnecting peer", "peer", item.peer.ID())
 			h.disconnectPeer(item.peer, corepb.ReasonCode_TIME_OUT)
 		}
@@ -1866,23 +2832,92 @@ func (ps *peerState) hasAdvRequestForType(invType corepb.Inventory_InventoryType
 	return ok
 }
 
+func trimAdvReqOrderLocked(m map[tcommon.Hash]advReqEntry, order *[]advReqOrderEntry, head *int, meta *advReqMeta, maxSize int) {
+	if len(m) == 0 {
+		if cap(*order) > 2*maxSize {
+			*order = nil
+		} else {
+			clear(*order)
+			*order = (*order)[:0]
+		}
+		*head = 0
+		if meta != nil {
+			meta.reset()
+		}
+		return
+	}
+	ord := *order
+	h := *head
+	for h < len(ord) {
+		e := ord[h]
+		if live, ok := m[e.hash]; ok && live.seq == e.seq && !live.provisional {
+			break
+		}
+		ord[h] = advReqOrderEntry{}
+		h++
+	}
+	*head = h
+	if h > 0 && h >= len(ord)/2 {
+		n := copy(ord, ord[h:])
+		clear(ord[n:])
+		*order = ord[:n]
+		*head = 0
+		ord = *order
+		if meta != nil {
+			meta.orderCopies++
+		}
+	}
+	if len(ord) > 2*maxSize {
+		if meta != nil {
+			meta.orderTraversals++
+		}
+		dst := ord[:0]
+		for _, e := range ord[*head:] {
+			if live, ok := m[e.hash]; ok && live.seq == e.seq && !live.provisional {
+				dst = append(dst, e)
+			}
+		}
+		clear(ord[len(dst):])
+		if cap(dst) > 4*maxSize {
+			shrunk := make([]advReqOrderEntry, len(dst), maxSize)
+			copy(shrunk, dst)
+			*order = shrunk
+		} else {
+			*order = dst
+		}
+		*head = 0
+	}
+}
+
 func (ps *peerState) consumeAdvRequest(hash tcommon.Hash) (time.Time, bool) {
 	if ps == nil {
 		return time.Time{}, false
 	}
 	ps.advReqMu.Lock()
-	sentAt, ok := ps.advRequestedBlk[hash]
+	entry, ok := ps.advRequestedBlk[hash]
 	if ok {
-		delete(ps.advRequestedBlk, hash)
+		if entry.provisional {
+			if entry.consumedWhileProv {
+				ps.advReqMu.Unlock()
+				return time.Time{}, false
+			}
+			entry.consumedWhileProv = true
+			entry.completedWhileProv = true
+			ps.advRequestedBlk[hash] = entry
+		} else {
+			delete(ps.advRequestedBlk, hash)
+			trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
+		}
 		ps.advReqMu.Unlock()
-		return sentAt, true
+		return entry.sentAt, true
 	}
-	sentAt, ok = ps.advRequested[hash]
+	entry, ok = ps.advRequested[hash]
 	if ok {
 		delete(ps.advRequested, hash)
+		trimAdvReqOrderLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, &ps.advReqMeta, advRequestedMaxSize)
 	}
 	ps.advReqMu.Unlock()
-	return sentAt, ok
+	return entry.sentAt, ok
 }
 
 func (ps *peerState) consumeAdvBlockRequest(hash tcommon.Hash) (time.Time, bool) {
@@ -1890,26 +2925,203 @@ func (ps *peerState) consumeAdvBlockRequest(hash tcommon.Hash) (time.Time, bool)
 		return time.Time{}, false
 	}
 	ps.advReqMu.Lock()
-	sentAt, ok := ps.advRequestedBlk[hash]
+	entry, ok := ps.advRequestedBlk[hash]
 	if ok {
-		delete(ps.advRequestedBlk, hash)
+		if entry.provisional {
+			if entry.consumedWhileProv {
+				ps.advReqMu.Unlock()
+				return time.Time{}, false
+			}
+			entry.consumedWhileProv = true
+			entry.completedWhileProv = true
+			ps.advRequestedBlk[hash] = entry
+		} else {
+			delete(ps.advRequestedBlk, hash)
+			trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
+		}
 	}
 	ps.advReqMu.Unlock()
-	return sentAt, ok
+	return entry.sentAt, ok
 }
 
-func (h *TronHandler) failoverNextBlockFetchForPeer(peer *p2p.Peer) {
+func (h *TronHandler) survivingInFlightPeerLocked(fb *inFlightNextBlock, hash tcommon.Hash, exclude *p2p.Peer) *p2p.Peer {
+	if fb != nil {
+		for p := range fb.acceptedPeers {
+			if p != nil && p != exclude {
+				return p
+			}
+		}
+		for p := range fb.provisionalPeers {
+			if p != nil && p != exclude {
+				return p
+			}
+		}
+		if fb.peer != nil && fb.peer != exclude {
+			return fb.peer
+		}
+	}
+	for _, p := range h.hedgedOriginPeers[hash] {
+		if p != nil && p != exclude {
+			return p
+		}
+	}
+	return nil
+}
+
+func (h *TronHandler) isLiveInFlightPeerLocked(fb *inFlightNextBlock, hash tcommon.Hash, target *p2p.Peer) bool {
+	if target == nil {
+		return false
+	}
+	if fb != nil {
+		if _, ok := fb.acceptedPeers[target]; ok {
+			return true
+		}
+		if _, ok := fb.provisionalPeers[target]; ok {
+			return true
+		}
+		if fb.peer == target {
+			return true
+		}
+	}
+	for _, p := range h.hedgedOriginPeers[hash] {
+		if p == target {
+			return true
+		}
+	}
+	return false
+}
+
+// trackDetachedInFlightLocked keeps a detached tracker visible to peer
+// disconnect cleanup while any provisional send on it has not yet settled.
+// Caller must hold h.fetchBlockMu.
+func (h *TronHandler) trackDetachedInFlightLocked(fb *inFlightNextBlock) {
+	if fb == nil || len(fb.provisionalPeers) == 0 {
+		return
+	}
+	if h.detachedInFlight == nil {
+		h.detachedInFlight = make(map[*inFlightNextBlock]struct{})
+	}
+	h.detachedInFlight[fb] = struct{}{}
+}
+
+// pruneDetachedInFlightLocked removes a detached tracker once all of its
+// provisional sends have settled. Caller must hold h.fetchBlockMu.
+func (h *TronHandler) pruneDetachedInFlightLocked(fb *inFlightNextBlock) {
+	if fb == nil || len(h.detachedInFlight) == 0 {
+		return
+	}
+	if len(fb.provisionalPeers) == 0 {
+		delete(h.detachedInFlight, fb)
+	}
+}
+
+// detachDisconnectedPeerAndUpdateAdvFetching detaches peer from active hedged
+// fetch tracking and atomically transfers or clears its advFetching entries
+// under h.fetchBlockMu -> h.advFetchingMu (leaf) so concurrent rollbacks,
+// hedges, or mid-InsertBlock completions cannot race ownership updates.
+func (h *TronHandler) detachDisconnectedPeerAndUpdateAdvFetching(peer *p2p.Peer, allowPeerIDFallback bool) {
 	if h == nil || peer == nil {
 		return
 	}
+	var transfers map[tcommon.Hash]*p2p.Peer
+	var inserting map[tcommon.Hash]struct{}
+	recordTransfer := func(hash tcommon.Hash, alt *p2p.Peer) {
+		if alt == nil || alt == peer {
+			return
+		}
+		if transfers == nil {
+			transfers = make(map[tcommon.Hash]*p2p.Peer)
+		}
+		if _, exists := transfers[hash]; !exists {
+			transfers[hash] = alt
+		}
+	}
 	trigger := false
 	h.fetchBlockMu.Lock()
-	if h.inFlightBlock != nil && h.inFlightBlock.peer == peer {
-		// Force immediate hedged retry on the next peer instead of waiting out
-		// fetchBlockTimeout after the primary peer disconnects (#7106).
-		h.inFlightBlock.lastAttempt = time.Time{}
-		trigger = true
+	if len(h.insertingAdvBlocks) > 0 {
+		inserting = make(map[tcommon.Hash]struct{}, len(h.insertingAdvBlocks))
+		for hash := range h.insertingAdvBlocks {
+			inserting[hash] = struct{}{}
+		}
 	}
+	if fb := h.inFlightBlock; fb != nil {
+		_, wasProv := fb.provisionalPeers[peer]
+		_, wasAcc := fb.acceptedPeers[peer]
+		if fb.peer == peer || wasProv || wasAcc {
+			delete(fb.provisionalPeers, peer)
+			delete(fb.acceptedPeers, peer)
+			delete(fb.pendingSeqPeers, peer)
+			if wasProv {
+				// Provisional send had not settled yet; release its attempt slot
+				// idempotently so peerTrySend completion cannot double-decrement
+				// or re-admit a disconnected peer.
+				if fb.attempts > 0 {
+					fb.attempts--
+				}
+				if fb.attempts < maxHedgedBlockAttempts {
+					fb.exhausted = false
+				}
+				delete(fb.triedPeers, peer.ID())
+			}
+			if fb.peer == peer {
+				fb.peer = nil
+				// Force immediate hedged retry on the next peer instead of waiting out
+				// fetchBlockTimeout after the primary peer disconnects (#7106).
+				fb.lastAttempt = time.Time{}
+				trigger = true
+			}
+			if alt := h.survivingInFlightPeerLocked(fb, fb.hash, peer); alt != nil {
+				recordTransfer(fb.hash, alt)
+			} else if wasProv && (fb.attempts <= 0 || len(fb.triedPeers) == 0) {
+				h.inFlightBlock = nil
+				delete(h.hedgedOriginPeers, fb.hash)
+				delete(h.hedgedOriginSeqs, fb.hash)
+				trigger = false
+			}
+		}
+	}
+	for fb := range h.detachedInFlight {
+		_, wasProv := fb.provisionalPeers[peer]
+		_, wasAcc := fb.acceptedPeers[peer]
+		if fb.peer == peer || wasProv || wasAcc {
+			delete(fb.provisionalPeers, peer)
+			delete(fb.acceptedPeers, peer)
+			delete(fb.pendingSeqPeers, peer)
+			if fb.peer == peer {
+				fb.peer = nil
+			}
+			if alt := h.survivingInFlightPeerLocked(fb, fb.hash, peer); alt != nil {
+				recordTransfer(fb.hash, alt)
+			}
+		}
+		h.pruneDetachedInFlightLocked(fb)
+	}
+	for hash, peers := range h.hedgedOriginPeers {
+		found := false
+		filtered := peers[:0]
+		for _, p := range peers {
+			if p == peer {
+				found = true
+				continue
+			}
+			filtered = append(filtered, p)
+		}
+		if !found {
+			continue
+		}
+		if len(filtered) == 0 {
+			delete(h.hedgedOriginPeers, hash)
+			delete(h.hedgedOriginSeqs, hash)
+		} else {
+			h.hedgedOriginPeers[hash] = filtered
+			h.removeHedgedOriginPeerSeqLocked(hash, peer)
+			recordTransfer(hash, filtered[0])
+		}
+	}
+	for hash := range h.hedgedOriginSeqs {
+		h.removeHedgedOriginPeerSeqLocked(hash, peer)
+	}
+	h.clearOrTransferAdvFetchingForPeerInstance(peer, allowPeerIDFallback, transfers, inserting)
 	h.fetchBlockMu.Unlock()
 	if trigger {
 		select {
@@ -1919,29 +3131,39 @@ func (h *TronHandler) failoverNextBlockFetchForPeer(peer *p2p.Peer) {
 	}
 }
 
-func (h *TronHandler) trackNextBlockFetch(hash tcommon.Hash, blockNum uint64, peer *p2p.Peer, now time.Time) {
+func (h *TronHandler) failoverNextBlockFetchForPeer(peer *p2p.Peer) {
+	h.detachDisconnectedPeerAndUpdateAdvFetching(peer, false)
+}
+
+func (h *TronHandler) trackNextBlockFetch(hash tcommon.Hash, blockNum uint64, peer *p2p.Peer, now time.Time) *inFlightNextBlock {
 	if h == nil || peer == nil {
-		return
+		return nil
 	}
 	h.fetchBlockMu.Lock()
 	if h.inFlightBlock != nil {
-		h.fetchBlockMu.Unlock()
-		return
+		if !(h.inFlightBlock.hash == hash && h.survivingInFlightPeerLocked(h.inFlightBlock, hash, nil) == nil) {
+			h.fetchBlockMu.Unlock()
+			return nil
+		}
 	}
-	h.inFlightBlock = &inFlightNextBlock{
-		hash:        hash,
-		num:         blockNum,
-		peer:        peer,
-		startedAt:   now,
-		lastAttempt: now,
-		attempts:    1,
-		triedPeers:  map[string]struct{}{peer.ID(): {}},
+	fb := &inFlightNextBlock{
+		hash:             hash,
+		num:              blockNum,
+		peer:             peer,
+		startedAt:        now,
+		lastAttempt:      now,
+		attempts:         1,
+		triedPeers:       map[string]struct{}{peer.ID(): {}},
+		provisionalPeers: map[*p2p.Peer]struct{}{peer: {}},
+		acceptedPeers:    make(map[*p2p.Peer]struct{}),
 	}
+	h.inFlightBlock = fb
 	h.fetchBlockMu.Unlock()
 	select {
 	case h.hedgeSignal <- struct{}{}:
 	default:
 	}
+	return fb
 }
 
 func (h *TronHandler) hasActiveInFlightNextBlock(blockNum uint64, now time.Time) bool {
@@ -1955,25 +3177,252 @@ func (h *TronHandler) hasActiveInFlightNextBlock(blockNum uint64, now time.Time)
 	return active
 }
 
-func (h *TronHandler) completeNextBlockFetch(hash tcommon.Hash) {
+func (h *TronHandler) addHedgedOriginPeerLocked(hash tcommon.Hash, peer *p2p.Peer) bool {
+	if peer == nil {
+		return false
+	}
+	if h.hedgedOriginPeers == nil {
+		h.hedgedOriginPeers = make(map[tcommon.Hash][]*p2p.Peer)
+	}
+	if _, exists := h.hedgedOriginPeers[hash]; !exists && len(h.hedgedOriginPeers) >= 64 {
+		for k := range h.hedgedOriginPeers {
+			delete(h.hedgedOriginPeers, k)
+			delete(h.hedgedOriginSeqs, k)
+			break
+		}
+	}
+	before := len(h.hedgedOriginPeers[hash])
+	h.hedgedOriginPeers[hash] = appendUniquePeer(h.hedgedOriginPeers[hash], peer)
+	return len(h.hedgedOriginPeers[hash]) > before
+}
+
+func (h *TronHandler) recordHedgedOriginSeqLocked(hash tcommon.Hash, peer *p2p.Peer, seq uint64) {
+	if peer == nil || seq == 0 || len(h.hedgedOriginPeers[hash]) == 0 {
+		return
+	}
+	if h.hedgedOriginSeqs == nil {
+		h.hedgedOriginSeqs = make(map[tcommon.Hash]map[*p2p.Peer][]uint64)
+	}
+	seqMap := h.hedgedOriginSeqs[hash]
+	if seqMap == nil {
+		seqMap = make(map[*p2p.Peer][]uint64, 2)
+		h.hedgedOriginSeqs[hash] = seqMap
+	}
+	for _, existing := range seqMap[peer] {
+		if existing == seq {
+			return
+		}
+	}
+	seqMap[peer] = append(seqMap[peer], seq)
+}
+
+func (h *TronHandler) removeHedgedOriginPeerSeqLocked(hash tcommon.Hash, peer *p2p.Peer) {
+	if seqMap := h.hedgedOriginSeqs[hash]; seqMap != nil {
+		delete(seqMap, peer)
+		if len(seqMap) == 0 {
+			delete(h.hedgedOriginSeqs, hash)
+		}
+	}
+}
+
+func (h *TronHandler) stopInFlightNextBlock(hash tcommon.Hash) {
 	if h == nil {
 		return
 	}
-	var originPeers []*p2p.Peer
 	h.fetchBlockMu.Lock()
 	if h.inFlightBlock != nil && h.inFlightBlock.hash == hash {
-		if h.inFlightBlock.peer != nil {
-			originPeers = append(originPeers, h.inFlightBlock.peer)
+		fb := h.inFlightBlock
+		fb.completed = true
+		// Preserve the primary peer and exact per-peer reqSeqs in hedgedOriginPeers /
+		// hedgedOriginSeqs until completeNextBlockFetch finishes after InsertBlock so
+		// detached trackers never fall back to unguarded clearAdvRequest.
+		h.addHedgedOriginPeerLocked(hash, fb.peer)
+		for p, seq := range fb.peerReqSeqs {
+			h.addHedgedOriginPeerLocked(hash, p)
+			h.recordHedgedOriginSeqLocked(hash, p, seq)
 		}
 		h.inFlightBlock = nil
+		h.trackDetachedInFlightLocked(fb)
 	}
-	if peers, ok := h.hedgedOriginPeers[hash]; ok {
-		originPeers = append(originPeers, peers...)
-		delete(h.hedgedOriginPeers, hash)
+	for fb := range h.detachedInFlight {
+		if fb.hash == hash {
+			fb.completed = true
+			for p, seq := range fb.peerReqSeqs {
+				h.addHedgedOriginPeerLocked(hash, p)
+				h.recordHedgedOriginSeqLocked(hash, p, seq)
+			}
+		}
 	}
 	h.fetchBlockMu.Unlock()
-	for _, p := range originPeers {
-		h.clearPeerAdvRequest(p, hash)
+}
+
+func (h *TronHandler) tryBeginInsertingAdvBlock(hash tcommon.Hash) bool {
+	if h == nil {
+		return true
+	}
+	h.fetchBlockMu.Lock()
+	defer h.fetchBlockMu.Unlock()
+	if h.insertingAdvBlocks == nil {
+		h.insertingAdvBlocks = make(map[tcommon.Hash]struct{})
+	}
+	if _, active := h.insertingAdvBlocks[hash]; active {
+		return false
+	}
+	h.insertingAdvBlocks[hash] = struct{}{}
+	return true
+}
+
+func (h *TronHandler) endInsertingAdvBlock(hash tcommon.Hash) {
+	if h == nil {
+		return
+	}
+	h.fetchBlockMu.Lock()
+	delete(h.insertingAdvBlocks, hash)
+	h.fetchBlockMu.Unlock()
+}
+
+func (h *TronHandler) hasHedgedBlockEntitlement(peer *p2p.Peer, hash tcommon.Hash, now time.Time) bool {
+	if h == nil || peer == nil {
+		return false
+	}
+	h.fetchBlockMu.Lock()
+	defer h.fetchBlockMu.Unlock()
+	if h.inFlightBlock != nil && h.inFlightBlock.hash == hash && h.inFlightBlock.peer == peer {
+		return true
+	}
+	for _, p := range h.hedgedOriginPeers[hash] {
+		if p == peer {
+			return true
+		}
+	}
+	if entry, ok := h.recentHedgedBlocks[hash]; ok {
+		if now.Before(entry.expiresAt) {
+			if _, entitled := entry.peers[peer]; entitled {
+				delete(entry.peers, peer)
+				if len(entry.peers) == 0 {
+					delete(h.recentHedgedBlocks, hash)
+				}
+				return true
+			}
+		} else {
+			delete(h.recentHedgedBlocks, hash)
+		}
+	}
+	return false
+}
+
+func (h *TronHandler) completeNextBlockFetch(hash tcommon.Hash) {
+	h.completeNextBlockFetchWithAcquired(hash, true)
+}
+
+func (h *TronHandler) discardNextBlockFetch(hash tcommon.Hash) {
+	h.completeNextBlockFetchWithAcquired(hash, false)
+}
+
+func (h *TronHandler) completeNextBlockFetchWithAcquired(hash tcommon.Hash, acquired bool) {
+	if h == nil {
+		return
+	}
+	peerSet := make(map[*p2p.Peer]struct{})
+	peerSeqs := make(map[*p2p.Peer][]uint64)
+	pendingSeqSet := make(map[*p2p.Peer]struct{})
+	addPeer := func(p *p2p.Peer) {
+		if p != nil {
+			peerSet[p] = struct{}{}
+		}
+	}
+	collectTracker := func(fb *inFlightNextBlock) {
+		addPeer(fb.peer)
+		for p := range fb.acceptedPeers {
+			addPeer(p)
+		}
+		for p := range fb.provisionalPeers {
+			addPeer(p)
+		}
+		for p := range fb.pendingSeqPeers {
+			pendingSeqSet[p] = struct{}{}
+		}
+		for p, seq := range fb.peerReqSeqs {
+			addPeer(p)
+			if seq != 0 {
+				peerSeqs[p] = append(peerSeqs[p], seq)
+			}
+		}
+	}
+	now := time.Now()
+	h.fetchBlockMu.Lock()
+	if h.inFlightBlock != nil && h.inFlightBlock.hash == hash {
+		fb := h.inFlightBlock
+		fb.completed = true
+		if acquired {
+			fb.acquired = true
+		}
+		collectTracker(fb)
+		h.inFlightBlock = nil
+		h.trackDetachedInFlightLocked(fb)
+	}
+	for fb := range h.detachedInFlight {
+		if fb.hash == hash {
+			fb.completed = true
+			if acquired {
+				fb.acquired = true
+			}
+			collectTracker(fb)
+		}
+	}
+	if peers, ok := h.hedgedOriginPeers[hash]; ok {
+		for _, p := range peers {
+			addPeer(p)
+		}
+		delete(h.hedgedOriginPeers, hash)
+	}
+	if seqMap, ok := h.hedgedOriginSeqs[hash]; ok {
+		for p, seqs := range seqMap {
+			addPeer(p)
+			peerSeqs[p] = append(peerSeqs[p], seqs...)
+		}
+		delete(h.hedgedOriginSeqs, hash)
+	}
+	if len(peerSet) > 0 {
+		if h.recentHedgedBlocks == nil {
+			h.recentHedgedBlocks = make(map[tcommon.Hash]recentHedgedEntry)
+		}
+		if len(h.recentHedgedBlocks) >= recentHedgedBlocksMax {
+			for k, e := range h.recentHedgedBlocks {
+				if !now.Before(e.expiresAt) {
+					delete(h.recentHedgedBlocks, k)
+				}
+			}
+			if len(h.recentHedgedBlocks) >= recentHedgedBlocksMax {
+				for k := range h.recentHedgedBlocks {
+					delete(h.recentHedgedBlocks, k)
+					break
+				}
+			}
+		}
+		entitledPeers := make(map[*p2p.Peer]struct{}, len(peerSet))
+		for p := range peerSet {
+			entitledPeers[p] = struct{}{}
+		}
+		h.recentHedgedBlocks[hash] = recentHedgedEntry{
+			peers:     entitledPeers,
+			expiresAt: now.Add(advReceiveTimeout),
+		}
+	}
+	h.fetchBlockMu.Unlock()
+	if hook := h.testAfterCompleteCollectBeforeClear.Load(); hook != nil && *hook != nil {
+		(*hook)(hash)
+	}
+	for p := range peerSet {
+		if seqs := peerSeqs[p]; len(seqs) > 0 {
+			h.clearPeerAdvRequestForSeqs(p, hash, seqs)
+		} else if _, unbound := pendingSeqSet[p]; !unbound {
+			// Skip unguarded clearAdvRequest for peers still in pendingSeqSet:
+			// handleInventory will perform exact seq-matched cleanup once it
+			// binds reqSeq and observes fb.completed, preventing stale
+			// completion from touching a later request N+1.
+			h.clearPeerAdvRequest(p, hash)
+		}
 	}
 }
 
@@ -2004,13 +3453,37 @@ func (h *TronHandler) hedgeLoop() {
 	}
 }
 
+func appendUniquePeer(peers []*p2p.Peer, peer *p2p.Peer) []*p2p.Peer {
+	if peer == nil {
+		return peers
+	}
+	for _, existing := range peers {
+		if existing == peer {
+			return peers
+		}
+	}
+	return append(peers, peer)
+}
+
+func (h *TronHandler) pbftNowTime() time.Time {
+	if h != nil && h.testPbftNow != nil {
+		return h.testPbftNow()
+	}
+	return time.Now()
+}
+
 func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 	if h == nil {
 		return false
 	}
 	if h.syncService != nil && (h.syncService.IsSyncing() || h.syncService.IsPaused()) {
 		h.fetchBlockMu.Lock()
-		h.inFlightBlock = nil
+		if h.inFlightBlock != nil {
+			fb := h.inFlightBlock
+			fb.cancelled = true
+			h.inFlightBlock = nil
+			h.trackDetachedInFlightLocked(fb)
+		}
 		h.fetchBlockMu.Unlock()
 		return false
 	}
@@ -2020,7 +3493,7 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 	}
 	h.fetchBlockMu.Lock()
 	fb := h.inFlightBlock
-	if fb == nil {
+	if fb == nil || fb.completed || fb.cancelled || fb.exhausted {
 		h.fetchBlockMu.Unlock()
 		return false
 	}
@@ -2031,9 +3504,17 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 		return true
 	}
 	if fb.attempts >= maxHedgedBlockAttempts || now.Sub(fb.startedAt) >= maxHedgedBlockWindow {
-		h.inFlightBlock = nil
+		if now.Sub(fb.startedAt) >= maxHedgedBlockWindow || len(fb.provisionalPeers) == 0 {
+			fb.exhausted = true
+			h.inFlightBlock = nil
+			h.trackDetachedInFlightLocked(fb)
+			h.fetchBlockMu.Unlock()
+			return false
+		}
+		// Provisional send(s) are still settling at max attempts: keep watching
+		// without dispatching a 4th attempt so any failed provisional send re-opens a slot.
 		h.fetchBlockMu.Unlock()
-		return false
+		return true
 	}
 	tried := make(map[string]struct{}, len(fb.triedPeers))
 	for id := range fb.triedPeers {
@@ -2079,18 +3560,60 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 		// Keep watching briefly in case an alternate peer announces this block shortly.
 		return true
 	}
-	// Atomically consume the unconsumed adv offer so we can never send a second
-	// adv FETCH_INV_DATA for the same block to this peer (java-tron invalidates
-	// advInvSpread on the first fetch and disconnects with BAD_PROTOCOL on repeats).
-	if !bestPS.consumeAdvBlockOffer(hash) {
+	// Atomically consume the unconsumed adv offer and register the per-peer
+	// request under ps.advReqMu -> ps.advBlockMu BEFORE marshalling or mutating
+	// tracker state so duplicates, at-capacity peers, and concurrent INVs are
+	// serialized upfront (java-tron AdvService.java:357-370).
+	offeredAt, offerGen, reqSeq, ok := bestPS.claimAdvBlockOfferAndRecordRequest(hash, now)
+	if !ok {
 		return true
 	}
 
+	fetch := &corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{hash[:]}}
+	data, err := proto.Marshal(fetch)
+	if err != nil {
+		bestPS.settleAdvRequestFailed(hash, offeredAt, offerGen, reqSeq, true, now)
+		return true
+	}
+
+	if hook := h.testBeforeHedgeTrackRevalidate.Load(); hook != nil && *hook != nil {
+		(*hook)(hash)
+	}
+
 	keepWatching := false
+	var savedInFlight *inFlightNextBlock
+	var prevLastAttempt time.Time
 	h.fetchBlockMu.Lock()
-	if h.inFlightBlock == nil || h.inFlightBlock.hash != hash {
+	if _, inserting := h.insertingAdvBlocks[hash]; inserting || h.inFlightBlock != fb || h.inFlightBlock == nil || h.inFlightBlock.hash != hash || h.inFlightBlock.completed || h.inFlightBlock.cancelled || h.inFlightBlock.exhausted {
+		bestAlreadyClaimed := false
+		if h.inFlightBlock != nil && h.inFlightBlock.hash == hash {
+			if h.inFlightBlock.completed || h.inFlightBlock.peer == bestPeer {
+				bestAlreadyClaimed = true
+			} else if _, tried := h.inFlightBlock.triedPeers[bestPeer.ID()]; tried {
+				bestAlreadyClaimed = true
+			}
+		}
+		// Restore unused offer on pre-dispatch abort whenever we neither acquired
+		// nor are inserting the block and no replacement tracker claimed bestPeer
+		// (distinguishing future-block discard from actual block acquisition).
+		restore := !inserting && !fb.acquired && !bestAlreadyClaimed
 		h.fetchBlockMu.Unlock()
+		bestPS.clearAdvRequestIfSeq(corepb.Inventory_BLOCK, hash, reqSeq)
+		if hook := h.testAfterHedgeClearBeforeOfferRestore.Load(); hook != nil && *hook != nil {
+			(*hook)(hash)
+		}
+		if restore && !(h.chain != nil && (h.chain.GetBlockByHash(hash) != nil || h.chain.HasBlockInKhaosDB(hash))) {
+			bestPS.restoreAdvBlockOfferForSeq(hash, offeredAt, offerGen, reqSeq, now)
+		} else {
+			bestPS.clearDeferredAdvBlockOfferForSeq(hash, reqSeq)
+		}
 		return false
+	}
+	if h.inFlightBlock.attempts >= maxHedgedBlockAttempts {
+		keep := len(h.inFlightBlock.provisionalPeers) > 0
+		h.fetchBlockMu.Unlock()
+		bestPS.settleAdvRequestFailed(hash, offeredAt, offerGen, reqSeq, keep, now)
+		return keep
 	}
 	if h.hedgedOriginPeers == nil {
 		h.hedgedOriginPeers = make(map[tcommon.Hash][]*p2p.Peer)
@@ -2098,82 +3621,400 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 	if len(h.hedgedOriginPeers) >= 64 {
 		for k := range h.hedgedOriginPeers {
 			delete(h.hedgedOriginPeers, k)
+			delete(h.hedgedOriginSeqs, k)
 			break
 		}
 	}
-	if h.inFlightBlock.attempts == 1 && h.inFlightBlock.peer != nil {
-		h.hedgedOriginPeers[hash] = append(h.hedgedOriginPeers[hash], h.inFlightBlock.peer)
+	savedInFlight = h.inFlightBlock
+	prevLastAttempt = savedInFlight.lastAttempt
+	addedOrigin := false
+	if savedInFlight.attempts == 1 && savedInFlight.peer != nil {
+		before := len(h.hedgedOriginPeers[hash])
+		h.hedgedOriginPeers[hash] = appendUniquePeer(h.hedgedOriginPeers[hash], savedInFlight.peer)
+		addedOrigin = len(h.hedgedOriginPeers[hash]) > before
+		if originSeq := savedInFlight.peerReqSeqs[savedInFlight.peer]; originSeq != 0 {
+			h.recordHedgedOriginSeqLocked(hash, savedInFlight.peer, originSeq)
+		}
 	}
-	h.hedgedOriginPeers[hash] = append(h.hedgedOriginPeers[hash], bestPeer)
-	h.inFlightBlock.triedPeers[bestPeer.ID()] = struct{}{}
-	h.inFlightBlock.attempts++
-	h.inFlightBlock.lastAttempt = now
-	if h.inFlightBlock.attempts >= maxHedgedBlockAttempts {
-		h.inFlightBlock = nil
-	} else {
-		keepWatching = true
+	h.hedgedOriginPeers[hash] = appendUniquePeer(h.hedgedOriginPeers[hash], bestPeer)
+	h.recordHedgedOriginSeqLocked(hash, bestPeer, reqSeq)
+	if savedInFlight.provisionalPeers == nil {
+		savedInFlight.provisionalPeers = make(map[*p2p.Peer]struct{})
 	}
+	if savedInFlight.acceptedPeers == nil {
+		savedInFlight.acceptedPeers = make(map[*p2p.Peer]struct{})
+	}
+	if savedInFlight.peerReqSeqs == nil {
+		savedInFlight.peerReqSeqs = make(map[*p2p.Peer]uint64)
+	}
+	savedInFlight.provisionalPeers[bestPeer] = struct{}{}
+	savedInFlight.peerReqSeqs[bestPeer] = reqSeq
+	savedInFlight.triedPeers[bestPeer.ID()] = struct{}{}
+	savedInFlight.attempts++
+	savedInFlight.lastAttempt = now
+	// Lock order: h.fetchBlockMu -> h.advFetchingMu (leaf).
+	h.ensureAdvFetchingForPeerLocked(savedInFlight, hash, bestPeer, now)
 	h.fetchBlockMu.Unlock()
 
-	bestPS.recordAdvRequestForType(corepb.Inventory_BLOCK, hash, now)
-	fetch := &corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{hash[:]}}
-	if data, err := proto.Marshal(fetch); err == nil {
-		bestPeer.Send(p2p.MsgFetchInvData, data)
+	if hook := h.testBeforeHedgeSend.Load(); hook != nil && *hook != nil {
+		(*hook)(hash)
 	}
+	sent, dispatchToken := bestPS.trySendAdvFetchOrdered(bestPeer, data)
+	if !sent {
+		alreadyHave := h.chain != nil && (h.chain.GetBlockByHash(hash) != nil || h.chain.HasBlockInKhaosDB(hash))
+		h.fetchBlockMu.Lock()
+		_, inserting := h.insertingAdvBlocks[hash]
+		stillOwned := h.inFlightBlock == savedInFlight && !savedInFlight.completed && !savedInFlight.cancelled && !inserting && !alreadyHave
+		keepAfterRollback := false
+		clearedTracker := false
+		var survivingPeer *p2p.Peer
+		_, wasProv := savedInFlight.provisionalPeers[bestPeer]
+		delete(savedInFlight.provisionalPeers, bestPeer)
+		delete(savedInFlight.acceptedPeers, bestPeer)
+		delete(savedInFlight.peerReqSeqs, bestPeer)
+		h.pruneDetachedInFlightLocked(savedInFlight)
+		if peers := h.hedgedOriginPeers[hash]; len(peers) > 0 {
+			filtered := peers[:0]
+			for _, p := range peers {
+				if p != bestPeer {
+					filtered = append(filtered, p)
+				}
+			}
+			if len(filtered) == 0 {
+				delete(h.hedgedOriginPeers, hash)
+				delete(h.hedgedOriginSeqs, hash)
+			} else {
+				h.hedgedOriginPeers[hash] = filtered
+				h.removeHedgedOriginPeerSeqLocked(hash, bestPeer)
+			}
+		} else {
+			h.removeHedgedOriginPeerSeqLocked(hash, bestPeer)
+		}
+		if entry, ok := h.recentHedgedBlocks[hash]; ok {
+			delete(entry.peers, bestPeer)
+			if len(entry.peers) == 0 {
+				delete(h.recentHedgedBlocks, hash)
+			}
+		}
+		if stillOwned {
+			if wasProv {
+				if savedInFlight.attempts > 0 {
+					savedInFlight.attempts--
+				}
+				savedInFlight.lastAttempt = prevLastAttempt
+				savedInFlight.exhausted = false
+				delete(savedInFlight.triedPeers, bestPeer.ID())
+			}
+			survivingPeer = h.survivingInFlightPeerLocked(savedInFlight, hash, bestPeer)
+			if savedInFlight.attempts <= 0 || len(savedInFlight.triedPeers) == 0 || survivingPeer == nil {
+				// All live owners disappeared (rolled back or disconnected before
+				// this provisional send failed): clear the tracker and release
+				// bestPeer's advFetching reservation so no stale owner lingers.
+				h.inFlightBlock = nil
+				delete(h.hedgedOriginPeers, hash)
+				delete(h.hedgedOriginSeqs, hash)
+				clearedTracker = true
+			} else {
+				if addedOrigin && savedInFlight.attempts == 1 {
+					if peers := h.hedgedOriginPeers[hash]; len(peers) == 1 && peers[0] == savedInFlight.peer {
+						delete(h.hedgedOriginPeers, hash)
+						delete(h.hedgedOriginSeqs, hash)
+					}
+				}
+				keepAfterRollback = true
+			}
+		} else if h.inFlightBlock == savedInFlight && (savedInFlight.completed || inserting || alreadyHave) {
+			savedInFlight.completed = true
+			h.inFlightBlock = nil
+			h.trackDetachedInFlightLocked(savedInFlight)
+		} else if !savedInFlight.completed && !inserting && !alreadyHave {
+			survivingPeer = h.survivingInFlightPeerLocked(savedInFlight, hash, bestPeer)
+			if survivingPeer == nil {
+				clearedTracker = true
+			}
+		}
+		// Update advFetching atomically under h.fetchBlockMu -> h.advFetchingMu (leaf)
+		// so concurrent primary/hedge rollbacks cannot reorder transfer vs clear.
+		if clearedTracker {
+			h.clearAdvFetchingIfOwner(hash, bestPeer)
+		} else if survivingPeer != nil {
+			h.transferAdvFetchingOwner(hash, bestPeer, survivingPeer)
+		}
+		bestAlreadyClaimed := false
+		if h.inFlightBlock != nil && h.inFlightBlock != savedInFlight && h.inFlightBlock.hash == hash {
+			if h.inFlightBlock.completed || h.inFlightBlock.peer == bestPeer {
+				bestAlreadyClaimed = true
+			} else if _, tried := h.inFlightBlock.triedPeers[bestPeer.ID()]; tried {
+				bestAlreadyClaimed = true
+			}
+		}
+		// Restore unused offer when dispatch failed (0 fetches sent to bestPeer)
+		// and we neither acquired/possess nor are inserting the block and no
+		// replacement tracker claimed bestPeer (distinguishing future-block
+		// discard from actual block acquisition).
+		restoreOffer := !savedInFlight.acquired && !inserting && !alreadyHave && !bestAlreadyClaimed
+		h.fetchBlockMu.Unlock()
+		bestPS.settleAdvRequestFailed(hash, offeredAt, offerGen, reqSeq, restoreOffer, time.Now())
+		return keepAfterRollback
+	}
+	if hook := h.testAfterHedgeSendBeforeSettle.Load(); hook != nil && *hook != nil {
+		(*hook)(hash)
+	}
+	bestPS.settleAdvRequestAcceptedAt(hash, reqSeq, dispatchToken, time.Now())
+	// Promote this hedge from provisional to accepted and detach h.inFlightBlock
+	// ONLY when settled accepted attempts reach maxHedgedBlockAttempts so reverse
+	// settlement (hedges succeeding before a provisional primary fails) never
+	// prematurely detaches the tracker or loses an unused attempt.
+	h.fetchBlockMu.Lock()
+	_, wasProv := savedInFlight.provisionalPeers[bestPeer]
+	delete(savedInFlight.provisionalPeers, bestPeer)
+	if wasProv {
+		if savedInFlight.acceptedPeers == nil {
+			savedInFlight.acceptedPeers = make(map[*p2p.Peer]struct{})
+		}
+		savedInFlight.acceptedPeers[bestPeer] = struct{}{}
+	}
+	h.pruneDetachedInFlightLocked(savedInFlight)
+	if h.inFlightBlock == savedInFlight && !savedInFlight.completed && !savedInFlight.cancelled {
+		if len(savedInFlight.acceptedPeers) >= maxHedgedBlockAttempts {
+			savedInFlight.exhausted = true
+			h.inFlightBlock = nil
+			h.trackDetachedInFlightLocked(savedInFlight)
+			keepWatching = false
+		} else {
+			savedInFlight.exhausted = false
+			keepWatching = true
+		}
+	} else {
+		keepWatching = false
+	}
+	h.fetchBlockMu.Unlock()
 	return keepWatching
+}
+
+// pruneExpiredAdvReqLocked evicts only genuinely expired adv requests
+// (age >= advReceiveTimeout) without displacing live accepted requests.
+// Maintains meta.minSentAt as a lower bound on all live entries so full-live
+// capacity refusals return in O(1) without scanning the map, while still
+// handling out-of-order / non-monotonic timestamps cleanly.
+// Caller must hold ps.advReqMu.
+func pruneExpiredAdvReqLocked(m map[tcommon.Hash]advReqEntry, order *[]advReqOrderEntry, head *int, meta *advReqMeta, maxSize int, now time.Time) {
+	trimAdvReqOrderLocked(m, order, head, meta, maxSize)
+	for *head < len(*order) {
+		old := (*order)[*head]
+		live, ok := m[old.hash]
+		if !ok || live.seq != old.seq || live.provisional {
+			(*order)[*head] = advReqOrderEntry{}
+			*head++
+			continue
+		}
+		if now.Sub(live.sentAt) < advReceiveTimeout {
+			if meta != nil && !meta.outOfOrder {
+				meta.minSentAt = live.sentAt
+			}
+			break
+		}
+		delete(m, old.hash)
+		(*order)[*head] = advReqOrderEntry{}
+		*head++
+	}
+	if len(m) >= maxSize {
+		if meta != nil && !meta.minSentAt.IsZero() && now.Sub(meta.minSentAt) < advReceiveTimeout {
+			// Lower-bound invariant guarantees every live accepted entry in m satisfies
+			// sentAt >= meta.minSentAt, so zero entries can be expired: O(1) return.
+			trimAdvReqOrderLocked(m, order, head, meta, maxSize)
+			return
+		}
+		if meta != nil {
+			meta.sweeps++
+		}
+		var nextMin time.Time
+		nonProvCount := 0
+		for h, entry := range m {
+			if entry.provisional {
+				// Never evict an unsettled provisional dispatch on capacity pressure.
+				continue
+			}
+			if now.Sub(entry.sentAt) >= advReceiveTimeout {
+				delete(m, h)
+				continue
+			}
+			nonProvCount++
+			if nextMin.IsZero() || entry.sentAt.Before(nextMin) {
+				nextMin = entry.sentAt
+			}
+		}
+		if meta != nil {
+			meta.minSentAt = nextMin
+			if meta.outOfOrder && nonProvCount > 0 {
+				// Compact surviving sequence-valid accepted entries in *order (or rebuild
+				// from m if counts diverge) and restore chronological ordering
+				// once so even a surviving tail timestamp inversion cannot cause
+				// repeated full-map sweeps on subsequent head pops.
+				meta.orderTraversals++
+				ord := *order
+				dst := ord[:0]
+				ordered := true
+				var prevSent time.Time
+				for _, e := range ord[*head:] {
+					live, ok := m[e.hash]
+					if !ok || live.seq != e.seq || live.provisional {
+						continue
+					}
+					if len(dst) > 0 && live.sentAt.Before(prevSent) {
+						ordered = false
+					}
+					prevSent = live.sentAt
+					dst = append(dst, e)
+				}
+				if len(dst) != nonProvCount {
+					dst = dst[:0]
+					for h, entry := range m {
+						if entry.provisional {
+							continue
+						}
+						dst = append(dst, advReqOrderEntry{hash: h, seq: entry.seq})
+					}
+					ordered = false
+				}
+				if !ordered {
+					slices.SortFunc(dst, func(a, b advReqOrderEntry) int {
+						ea := m[a.hash]
+						eb := m[b.hash]
+						if c := ea.sentAt.Compare(eb.sentAt); c != 0 {
+							return c
+						}
+						return cmp.Compare(a.seq, b.seq)
+					})
+				}
+				if len(dst) < len(ord) {
+					clear(ord[len(dst):])
+				}
+				*order = dst
+				*head = 0
+				meta.outOfOrder = false
+				if len(dst) > 0 {
+					meta.minSentAt = m[dst[0].hash].sentAt
+					meta.lastSentAt = m[dst[len(dst)-1].hash].sentAt
+				}
+			}
+		}
+	}
+	trimAdvReqOrderLocked(m, order, head, meta, maxSize)
 }
 
 func (ps *peerState) recordAdvRequest(hash tcommon.Hash, now time.Time) {
 	ps.recordAdvRequestForType(corepb.Inventory_TRX, hash, now)
 }
 
-func (ps *peerState) recordAdvRequestForType(invType corepb.Inventory_InventoryType, hash tcommon.Hash, now time.Time) {
+func (ps *peerState) recordAdvRequestForType(invType corepb.Inventory_InventoryType, hash tcommon.Hash, now time.Time) (uint64, bool) {
+	return ps.recordAdvRequestForTypeWithProvisional(invType, hash, now, false)
+}
+
+func (ps *peerState) recordProvisionalAdvBlockRequest(hash tcommon.Hash, now time.Time) (uint64, bool) {
+	return ps.recordAdvRequestForTypeWithProvisional(corepb.Inventory_BLOCK, hash, now, true)
+}
+
+func (ps *peerState) recordAdvRequestForTypeWithProvisional(invType corepb.Inventory_InventoryType, hash tcommon.Hash, now time.Time, provisional bool) (uint64, bool) {
 	if ps == nil {
-		return
+		return 0, false
 	}
 	ps.advReqMu.Lock()
 	defer ps.advReqMu.Unlock()
 	if invType == corepb.Inventory_BLOCK {
 		if ps.advRequestedBlk == nil {
-			ps.advRequestedBlk = make(map[tcommon.Hash]time.Time)
+			ps.advRequestedBlk = make(map[tcommon.Hash]advReqEntry)
 		}
 		if _, exists := ps.advRequestedBlk[hash]; exists {
-			return
+			return 0, false
 		}
-		for len(ps.advRequestedBlk) >= advRequestedBlockMaxSize && ps.advReqBlkHead < len(ps.advReqBlkOrder) {
-			old := ps.advReqBlkOrder[ps.advReqBlkHead]
-			ps.advReqBlkOrder[ps.advReqBlkHead] = tcommon.Hash{}
-			ps.advReqBlkHead++
-			delete(ps.advRequestedBlk, old)
+		if len(ps.advRequestedBlk) >= advRequestedBlockMaxSize {
+			pruneExpiredAdvReqLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize, now)
+			if len(ps.advRequestedBlk) >= advRequestedBlockMaxSize {
+				// Never evict a live accepted request for a provisional attempt.
+				return 0, false
+			}
+		} else {
+			trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
 		}
-		if ps.advReqBlkHead > 0 && ps.advReqBlkHead >= len(ps.advReqBlkOrder)/2 {
-			copy(ps.advReqBlkOrder, ps.advReqBlkOrder[ps.advReqBlkHead:])
-			ps.advReqBlkOrder = ps.advReqBlkOrder[:len(ps.advReqBlkOrder)-ps.advReqBlkHead]
-			ps.advReqBlkHead = 0
+		ps.advReqNextSeq++
+		seq := ps.advReqNextSeq
+		ps.advRequestedBlk[hash] = advReqEntry{sentAt: now, seq: seq, provisional: provisional}
+		if !provisional {
+			ps.advReqBlkOrder = append(ps.advReqBlkOrder, advReqOrderEntry{hash: hash, seq: seq})
+			ps.advReqBlkMeta.recordInsert(now)
 		}
-		ps.advRequestedBlk[hash] = now
-		ps.advReqBlkOrder = append(ps.advReqBlkOrder, hash)
-		return
+		return seq, true
 	}
 	if ps.advRequested == nil {
-		ps.advRequested = make(map[tcommon.Hash]time.Time)
+		ps.advRequested = make(map[tcommon.Hash]advReqEntry)
 	}
 	if _, exists := ps.advRequested[hash]; exists {
+		return 0, false
+	}
+	if len(ps.advRequested) >= advRequestedMaxSize {
+		pruneExpiredAdvReqLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, &ps.advReqMeta, advRequestedMaxSize, now)
+		if len(ps.advRequested) >= advRequestedMaxSize {
+			// Never evict a live accepted request for a provisional attempt.
+			return 0, false
+		}
+	} else {
+		trimAdvReqOrderLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, &ps.advReqMeta, advRequestedMaxSize)
+	}
+	ps.advReqNextSeq++
+	seq := ps.advReqNextSeq
+	ps.advRequested[hash] = advReqEntry{sentAt: now, seq: seq}
+	ps.advReqOrder = append(ps.advReqOrder, advReqOrderEntry{hash: hash, seq: seq})
+	ps.advReqMeta.recordInsert(now)
+	return seq, true
+}
+
+func (ps *peerState) clearAdvRequestIfSeq(invType corepb.Inventory_InventoryType, hash tcommon.Hash, seq uint64) {
+	if ps == nil || seq == 0 {
 		return
 	}
-	for len(ps.advRequested) >= advRequestedMaxSize && ps.advReqHead < len(ps.advReqOrder) {
-		old := ps.advReqOrder[ps.advReqHead]
-		ps.advReqOrder[ps.advReqHead] = tcommon.Hash{}
-		ps.advReqHead++
-		delete(ps.advRequested, old)
+	ps.advReqMu.Lock()
+	if invType == corepb.Inventory_BLOCK {
+		if entry, ok := ps.advRequestedBlk[hash]; ok && entry.seq == seq {
+			delete(ps.advRequestedBlk, hash)
+			trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
+		}
+	} else {
+		if entry, ok := ps.advRequested[hash]; ok && entry.seq == seq {
+			delete(ps.advRequested, hash)
+			trimAdvReqOrderLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, &ps.advReqMeta, advRequestedMaxSize)
+		}
 	}
-	if ps.advReqHead > 0 && ps.advReqHead >= len(ps.advReqOrder)/2 {
-		copy(ps.advReqOrder, ps.advReqOrder[ps.advReqHead:])
-		ps.advReqOrder = ps.advReqOrder[:len(ps.advReqOrder)-ps.advReqHead]
-		ps.advReqHead = 0
+	ps.advReqMu.Unlock()
+}
+
+// clearAdvRequestForSeqs clears (if accepted) or marks completedWhileProv (if
+// provisional) the peer's BLOCK request for hash ONLY when its seq matches one
+// of seqs, ensuring a stale tracker completion never clears a newer request N+1.
+func (ps *peerState) clearAdvRequestForSeqs(hash tcommon.Hash, seqs []uint64) {
+	if ps == nil || len(seqs) == 0 {
+		return
 	}
-	ps.advRequested[hash] = now
-	ps.advReqOrder = append(ps.advReqOrder, hash)
+	ps.advReqMu.Lock()
+	if entry, ok := ps.advRequestedBlk[hash]; ok {
+		matched := false
+		for _, seq := range seqs {
+			if seq != 0 && entry.seq == seq {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			if entry.provisional {
+				entry.completedWhileProv = true
+				ps.advRequestedBlk[hash] = entry
+			} else {
+				delete(ps.advRequestedBlk, hash)
+				trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
+			}
+		}
+	}
+	ps.advReqMu.Unlock()
 }
 
 func (ps *peerState) clearAdvRequest(hash tcommon.Hash) {
@@ -2181,8 +4022,23 @@ func (ps *peerState) clearAdvRequest(hash tcommon.Hash) {
 		return
 	}
 	ps.advReqMu.Lock()
-	delete(ps.advRequestedBlk, hash)
-	delete(ps.advRequested, hash)
+	if entry, ok := ps.advRequestedBlk[hash]; ok {
+		if entry.provisional {
+			// Retain provisional ownership until peerTrySend settles (accepted
+			// settlement deletes via completedWhileProv; failed dispatch deletes
+			// via settleAdvRequestFailed/clearAdvRequestIfSeq) so intervening
+			// pre-send INVs stay bound to this provisional seq.
+			entry.completedWhileProv = true
+			ps.advRequestedBlk[hash] = entry
+		} else {
+			delete(ps.advRequestedBlk, hash)
+			trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
+		}
+	}
+	if _, ok := ps.advRequested[hash]; ok {
+		delete(ps.advRequested, hash)
+		trimAdvReqOrderLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, &ps.advReqMeta, advRequestedMaxSize)
+	}
 	ps.advReqMu.Unlock()
 }
 
@@ -2196,23 +4052,44 @@ func (ps *peerState) hasExpiredAdvRequestWithPrune(now time.Time, timeout time.D
 	}
 	ps.advReqMu.Lock()
 	defer ps.advReqMu.Unlock()
-	for hash, sentAt := range ps.advRequestedBlk {
-		if now.Sub(sentAt) > timeout {
+	prunedBlk := false
+	for hash, entry := range ps.advRequestedBlk {
+		if entry.provisional {
+			// Dispatch lifetime is separate from peer response lifetime: never
+			// disconnect a peer for response timeout while dispatch is unsettled.
+			continue
+		}
+		if now.Sub(entry.sentAt) > timeout {
 			if alreadyKnown != nil && alreadyKnown(hash) {
 				delete(ps.advRequestedBlk, hash)
+				prunedBlk = true
 				continue
+			}
+			if prunedBlk {
+				trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
 			}
 			return true
 		}
 	}
-	for hash, sentAt := range ps.advRequested {
-		if now.Sub(sentAt) > timeout {
+	if prunedBlk {
+		trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
+	}
+	prunedTrx := false
+	for hash, entry := range ps.advRequested {
+		if now.Sub(entry.sentAt) > timeout {
 			if alreadyKnown != nil && alreadyKnown(hash) {
 				delete(ps.advRequested, hash)
+				prunedTrx = true
 				continue
+			}
+			if prunedTrx {
+				trimAdvReqOrderLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, &ps.advReqMeta, advRequestedMaxSize)
 			}
 			return true
 		}
+	}
+	if prunedTrx {
+		trimAdvReqOrderLocked(ps.advRequested, &ps.advReqOrder, &ps.advReqHead, &ps.advReqMeta, advRequestedMaxSize)
 	}
 	return false
 }
@@ -2221,11 +4098,17 @@ func (h *TronHandler) clearPeerAdvRequest(peer *p2p.Peer, hash tcommon.Hash) {
 	if h == nil || peer == nil {
 		return
 	}
-	h.mu.RLock()
-	ps := h.peers[peer.ID()]
-	h.mu.RUnlock()
-	if ps != nil {
+	if ps := h.lookupPeerState(peer); ps != nil {
 		ps.clearAdvRequest(hash)
+	}
+}
+
+func (h *TronHandler) clearPeerAdvRequestForSeqs(peer *p2p.Peer, hash tcommon.Hash, seqs []uint64) {
+	if h == nil || peer == nil || len(seqs) == 0 {
+		return
+	}
+	if ps := h.lookupPeerState(peer); ps != nil {
+		ps.clearAdvRequestForSeqs(hash, seqs)
 	}
 }
 
@@ -2240,13 +4123,21 @@ func (h *TronHandler) Stop() {
 		close(h.quit)
 	})
 	h.lifecycleMu.Unlock()
+	if h.relay != nil {
+		h.relay.Stop()
+	}
 	h.wg.Wait()
 }
 
 func (h *TronHandler) buildHello() *corepb.HelloMessage {
+	if h == nil || h.chain == nil {
+		return nil
+	}
 	head := h.chain.CurrentBlock()
-	genesis := h.chain.GetBlockByNumber(0)
-	genesisID := genesis.ID()
+	genesisID, ok := h.genesisBlockID()
+	if head == nil || !ok {
+		return nil
+	}
 	headID := head.ID()
 	solidID := genesisID
 	if solidNum := h.chain.DynProps().LatestSolidifiedBlockNum(); solidNum > 0 {
@@ -2307,8 +4198,13 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 
 	h.mu.RLock()
 	psExisting := h.peers[peer.ID()]
-	alreadyHandshaked := psExisting != nil && psExisting.connState == peerStateHandshaked
+	replacedByNewer := psExisting != nil && psExisting.peer != peer
+	alreadyHandshaked := psExisting != nil && psExisting.peer == peer && psExisting.connState == peerStateHandshaked
 	h.mu.RUnlock()
+	if replacedByNewer {
+		peer.Close()
+		return
+	}
 	if alreadyHandshaked {
 		h.disconnectPeer(peer, corepb.ReasonCode_BAD_PROTOCOL)
 		return
@@ -2336,14 +4232,18 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 	}
 
 	// Validate genesis
-	genesis := h.chain.GetBlockByNumber(0)
-	genesisID := genesis.ID()
+	genesisID, hasGenesis := h.genesisBlockID()
+	if !hasGenesis {
+		log.Warn("Rejecting hello: local genesis block unavailable", "peer", peer.ID())
+		h.disconnectPeer(peer, corepb.ReasonCode_UNKNOWN)
+		return
+	}
 	if hello.GenesisBlockId == nil ||
 		hello.GenesisBlockId.Number != 0 ||
 		len(hello.GenesisBlockId.Hash) != tcommon.HashLength ||
 		tcommon.BytesToHash(hello.GenesisBlockId.Hash) != genesisID.Hash {
 		log.Warn("Genesis mismatch", "peer", peer.ID())
-		h.markPeerBad(peer.ID())
+		h.markPeerBadForPeer(peer)
 		h.disconnectPeer(peer, corepb.ReasonCode_INCOMPATIBLE_CHAIN)
 		return
 	}
@@ -2361,12 +4261,18 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 	}
 	if hello.Version != expectedVersion {
 		log.Warn("Version mismatch", "peer", peer.ID(), "peerVersion", hello.Version, "expected", expectedVersion)
-		h.markPeerBad(peer.ID())
+		h.markPeerBadForPeer(peer)
 		h.disconnectPeer(peer, corepb.ReasonCode_INCOMPATIBLE_VERSION)
 		return
 	}
 
-	localHead := h.chain.CurrentBlock().Number()
+	head := h.chain.CurrentBlock()
+	if head == nil {
+		log.Warn("Rejecting hello: local head block unavailable", "peer", peer.ID())
+		h.disconnectPeer(peer, corepb.ReasonCode_UNKNOWN)
+		return
+	}
+	localHead := head.Number()
 	var localSolid uint64
 	if dp := h.chain.DynProps(); dp != nil && dp.LatestSolidifiedBlockNum() > 0 {
 		localSolid = uint64(dp.LatestSolidifiedBlockNum())
@@ -2376,7 +4282,7 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 		if h.server != nil {
 			h.server.ForgetApplicationPeer(peer, hello.From)
 		}
-		h.markPeerBad(peer.ID())
+		h.markPeerBadForPeer(peer)
 		h.disconnectPeer(peer, corepb.ReasonCode_LIGHT_NODE_SYNC_FAIL)
 		return
 	}
@@ -2394,7 +4300,7 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 	if hello.SolidBlockId != nil && hello.SolidBlockId.Number > 0 && uint64(hello.SolidBlockId.Number) <= localSolid {
 		if solid, ok := h.chain.BlockIDByNumber(uint64(hello.SolidBlockId.Number)); ok &&
 			solid.Hash != tcommon.BytesToHash(hello.SolidBlockId.Hash) {
-			h.markPeerBad(peer.ID())
+			h.markPeerBadForPeer(peer)
 			h.disconnectPeer(peer, corepb.ReasonCode_FORKED)
 			return
 		}
@@ -2419,7 +4325,7 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 	// Mark handshaked
 	h.mu.Lock()
 	ps := h.peers[peer.ID()]
-	if ps == nil {
+	if ps == nil || ps.peer != peer {
 		h.mu.Unlock()
 		return
 	}
@@ -2492,7 +4398,7 @@ func (h *TronHandler) clearPeerSawUsBehind(peer *p2p.Peer) {
 		return
 	}
 	h.mu.Lock()
-	if ps := h.peers[peer.ID()]; ps != nil && ps.peerSawUsBehind {
+	if ps := h.peers[peer.ID()]; ps != nil && ps.peer == peer && ps.peerSawUsBehind {
 		ps.peerSawUsBehind = false
 		h.pendingSyncAckCount.Add(-1)
 	}
@@ -2500,8 +4406,8 @@ func (h *TronHandler) clearPeerSawUsBehind(peer *p2p.Peer) {
 }
 
 // TriggerPendingSyncAcks schedules SendPendingSyncAcks asynchronously under a
-// single-flight guard so block hooks never invoke network/sync locks while
-// holding chainmu or running on the async-commit worker.
+// single-flight guard and TronHandler's lifecycle WaitGroup so Stop() joins
+// any in-flight sync-ack probes before DB/network teardown.
 func (h *TronHandler) TriggerPendingSyncAcks() {
 	if h == nil || h.stopped.Load() || h.pendingSyncAckCount.Load() <= 0 {
 		return
@@ -2509,7 +4415,16 @@ func (h *TronHandler) TriggerPendingSyncAcks() {
 	if !h.syncAckInFlight.CompareAndSwap(false, true) {
 		return
 	}
+	h.lifecycleMu.Lock()
+	if h.stopped.Load() {
+		h.lifecycleMu.Unlock()
+		h.syncAckInFlight.Store(false)
+		return
+	}
+	h.wg.Add(1)
+	h.lifecycleMu.Unlock()
 	go func() {
+		defer h.wg.Done()
 		defer h.syncAckInFlight.Store(false)
 		h.SendPendingSyncAcks()
 	}()
@@ -2595,6 +4510,12 @@ func (h *TronHandler) SendPendingSyncAcks() {
 	h.mu.Unlock()
 
 	for _, t := range targets {
+		if h.testBeforeSendSyncAck != nil {
+			h.testBeforeSendSyncAck()
+		}
+		if h.stopped.Load() {
+			return
+		}
 		h.syncService.SendSyncChainProbe(t.peer, t.peerHeadID)
 	}
 }
@@ -2628,9 +4549,36 @@ func (h *TronHandler) shouldStartHelloSync(peer *p2p.Peer, peerHead, localHead u
 	return otherAdvPeers < 2
 }
 
-func (h *TronHandler) markPeerBad(peerID string) {
+func (h *TronHandler) markPeerBadIfInit(peer *p2p.Peer) bool {
+	if h == nil || peer == nil {
+		return false
+	}
 	h.mu.Lock()
-	if ps := h.peers[peerID]; ps != nil {
+	defer h.mu.Unlock()
+	ps := h.peers[peer.ID()]
+	if ps == nil || ps.peer != peer || ps.connState != peerStateInit {
+		return false
+	}
+	ps.connState = peerStateBad
+	return true
+}
+
+func (h *TronHandler) isCurrentHandshakedPeer(peer *p2p.Peer) bool {
+	if h == nil || peer == nil {
+		return false
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	ps := h.peers[peer.ID()]
+	return ps != nil && ps.peer == peer && ps.connState == peerStateHandshaked
+}
+
+func (h *TronHandler) markPeerBadForPeer(peer *p2p.Peer) {
+	if h == nil || peer == nil {
+		return
+	}
+	h.mu.Lock()
+	if ps := h.peers[peer.ID()]; ps != nil && ps.peer == peer {
 		ps.connState = peerStateBad
 	}
 	h.mu.Unlock()
@@ -2641,13 +4589,17 @@ func (h *TronHandler) markPeerBad(peerID string) {
 // pruned java-tron peer can advertise lowestBlockNum=0, then reject our valid
 // solid block as FORKED because its local database no longer contains it.
 func (h *TronHandler) confirmApplicationPeer(peer *p2p.Peer) {
-	if h.server == nil || peer == nil {
+	if h.server == nil || peer == nil || h.chain == nil {
 		return
 	}
-	localHead := h.chain.CurrentBlock().Number()
+	head := h.chain.CurrentBlock()
+	if head == nil {
+		return
+	}
+	localHead := head.Number()
 	h.mu.Lock()
 	ps := h.peers[peer.ID()]
-	if ps == nil || ps.cacheConfirmed || ps.headNum < localHead || !ps.canServeSyncFrom(localHead) {
+	if ps == nil || ps.peer != peer || ps.cacheConfirmed || ps.headNum < localHead || !ps.canServeSyncFrom(localHead) {
 		h.mu.Unlock()
 		return
 	}
@@ -2660,6 +4612,9 @@ func (h *TronHandler) confirmApplicationPeer(peer *p2p.Peer) {
 func (h *TronHandler) handleDisconnect(peer *p2p.Peer, payload []byte) {
 	h.mu.RLock()
 	ps := h.peers[peer.ID()]
+	if ps != nil && ps.peer != peer {
+		ps = nil
+	}
 	peersCount := len(h.peers)
 	var (
 		from        *corepb.Endpoint
@@ -2768,8 +4723,8 @@ func (h *TronHandler) disconnectPeer(peer *p2p.Peer, reason corepb.ReasonCode) {
 		if !ps.closing.CompareAndSwap(false, true) {
 			return
 		}
+		h.markPeerBadForPeer(peer)
 	}
-	h.markPeerBad(peer.ID())
 	peer.RecordDisconnectCause("local disconnect: " + reason.String())
 	msg := &corepb.DisconnectMessage{Reason: reason}
 	data, _ := proto.Marshal(msg)
@@ -2781,9 +4736,7 @@ func (h *TronHandler) disconnectPeer(peer *p2p.Peer, reason corepb.ReasonCode) {
 }
 
 func (h *TronHandler) handleProtocolMessage(peer *p2p.Peer, code byte, payload []byte) bool {
-	h.mu.RLock()
-	ps := h.peers[peer.ID()]
-	h.mu.RUnlock()
+	ps := h.lookupPeerState(peer)
 
 	switch code {
 	case p2p.MsgSyncBlockChain:
@@ -2821,9 +4774,19 @@ func (h *TronHandler) handleProtocolMessage(peer *p2p.Peer, code byte, payload [
 	case p2p.MsgInventory:
 		return h.handleInventory(peer, ps, payload)
 	case p2p.MsgPbftMsg:
+		now := h.pbftNowTime()
+		if ps != nil && !ps.allowPbftMessage(code, now) {
+			h.reportPeerRateLimited(ps, code, now)
+			return true
+		}
 		h.pbftHandler.HandlePbftMsg(peer, payload)
 		return true
 	case p2p.MsgPbftCommitMsg:
+		now := h.pbftNowTime()
+		if ps != nil && !ps.allowPbftMessage(code, now) {
+			h.reportPeerRateLimited(ps, code, now)
+			return true
+		}
 		h.pbftDataSync.HandleCommitMsg(peer, payload)
 		return true
 	default:
@@ -2885,6 +4848,19 @@ func (h *TronHandler) rejectBadProtocol(peer *p2p.Peer, code byte, err error) {
 	h.disconnectPeer(peer, corepb.ReasonCode_BAD_PROTOCOL)
 }
 
+func (h *TronHandler) readSyncBlockReusable(number uint64) (*types.Block, bool) {
+	if h == nil || h.chain == nil {
+		return nil, false
+	}
+	if current := h.chain.CurrentBlock(); current != nil && number > current.Number() {
+		return nil, false
+	}
+	if cdb := h.chain.ChainDB(); cdb != nil {
+		return rawdb.ReadBlockReusable(cdb, number), true
+	}
+	return h.chain.GetBlockByNumber(number), false
+}
+
 func (h *TronHandler) handleFetchInvData(peer *p2p.Peer, ps *peerState, payload []byte) bool {
 	inv, err := decodeInventory(payload)
 	if err == nil {
@@ -2900,11 +4876,28 @@ func (h *TronHandler) handleFetchInvData(peer *p2p.Peer, ps *peerState, payload 
 	}
 	switch inv.Type {
 	case corepb.Inventory_BLOCK:
+		if len(inv.Ids) > maxSyncBlockFetchPerPeer {
+			h.rejectBadProtocol(peer, p2p.MsgFetchInvData, fmt.Errorf("block fetch %d exceeds max %d", len(inv.Ids), maxSyncBlockFetchPerPeer))
+			return false
+		}
+		// Reject duplicate hashes within a single FETCH_INV_DATA(BLOCK) frame
+		// (matches java-tron FetchInvDataMsgHandler.java:164-167).
+		seenIDs := make(map[tcommon.Hash]struct{}, len(inv.Ids))
+		for _, id := range inv.Ids {
+			hash := tcommon.Hash(id)
+			if _, dup := seenIDs[hash]; dup {
+				h.rejectBadProtocol(peer, p2p.MsgFetchInvData, fmt.Errorf("duplicate block fetch hash %s", hash))
+				return false
+			}
+			seenIDs[hash] = struct{}{}
+		}
+
+		now := time.Now()
 		isAdv := false
 		if ps != nil {
 			isAdv = true
 			for _, id := range inv.Ids {
-				if !ps.hasAdvSpread(corepb.Inventory_BLOCK, tcommon.BytesToHash(id)) {
+				if !ps.hasAdvSpreadAt(corepb.Inventory_BLOCK, tcommon.BytesToHash(id), now) {
 					isAdv = false
 					break
 				}
@@ -2921,10 +4914,14 @@ func (h *TronHandler) handleFetchInvData(peer *p2p.Peer, ps *peerState, payload 
 			h.mu.RUnlock()
 		}
 
-		var syncBlocks []*types.Block
+		syncStreamServe := false
 		if isAdv {
+			if ps != nil && !ps.allowAdvBlockFetch(now) {
+				h.reportPeerRateLimited(ps, p2p.MsgFetchInvData, now)
+				return true
+			}
 			for _, id := range inv.Ids {
-				ps.consumeAdvSpread(corepb.Inventory_BLOCK, tcommon.BytesToHash(id))
+				ps.consumeAdvSpreadAt(corepb.Inventory_BLOCK, tcommon.BytesToHash(id), now)
 			}
 		} else if ps != nil {
 			if !needSync {
@@ -2932,19 +4929,16 @@ func (h *TronHandler) handleFetchInvData(peer *p2p.Peer, ps *peerState, payload 
 				return false
 			}
 			if ps.rl != nil && !ps.rl.Allow(p2p.MsgFetchInvData) {
-				h.reportPeerRateLimited(ps, p2p.MsgFetchInvData, time.Now())
+				h.reportPeerRateLimited(ps, p2p.MsgFetchInvData, now)
 				h.rejectBadProtocol(peer, p2p.MsgFetchInvData, fmt.Errorf("sync fetch_inv_data rate limit exceeded"))
-				return false
-			}
-			if len(inv.Ids) > maxSyncBlockFetchPerPeer {
-				h.rejectBadProtocol(peer, p2p.MsgFetchInvData, fmt.Errorf("sync block fetch %d exceeds max %d", len(inv.Ids), maxSyncBlockFetchPerPeer))
 				return false
 			}
 			if !hasLastSync {
 				h.rejectBadProtocol(peer, p2p.MsgFetchInvData, fmt.Errorf("sync block fetch before sync inventory"))
 				return false
 			}
-			syncBlocks = make([]*types.Block, 0, len(inv.Ids))
+			// Pass 1: validate height bounds and canonical hashes via lightweight
+			// BlockIDByNumber before mutating syncBlockCache or decoding bodies.
 			for _, id := range inv.Ids {
 				hash := tcommon.Hash(id)
 				blockNum := binary.BigEndian.Uint64(id[:8])
@@ -2956,34 +4950,51 @@ func (h *TronHandler) handleFetchInvData(peer *p2p.Peer, ps *peerState, payload 
 					h.rejectBadProtocol(peer, p2p.MsgFetchInvData, fmt.Errorf("sync block #%d exceeds max #%d", blockNum, lastSyncNum))
 					return false
 				}
-				// Verify the requested block is on our canonical chain BEFORE
-				// recording it in syncBlockCacheA/B so spoofed non-canonical
-				// probes cannot evict legitimate dedup entries (#6966).
-				blk := h.chain.GetBlockByNumber(blockNum)
-				if blk == nil || blk.Hash() != hash {
+				bid, ok := h.chain.BlockIDByNumber(blockNum)
+				if !ok || bid.Hash != hash {
 					h.disconnectPeer(peer, corepb.ReasonCode_SYNC_FAIL)
 					return false
 				}
+			}
+			for _, id := range inv.Ids {
+				hash := tcommon.Hash(id)
+				blockNum := binary.BigEndian.Uint64(id[:8])
 				if ps.markSyncBlockFetched(hash) {
 					h.rejectBadProtocol(peer, p2p.MsgFetchInvData, fmt.Errorf("duplicate sync block fetch #%d", blockNum))
 					return false
 				}
-				syncBlocks = append(syncBlocks, blk)
 			}
+			syncStreamServe = true
 		}
 
 		pbftAllowed := !isAdv && needSync && h.pbftHandler != nil && h.pbftHandler.allowPBFT()
-		if len(syncBlocks) > 0 {
-			for _, block := range syncBlocks {
+		if syncStreamServe {
+			// Pass 2: stream historical sync blocks one at a time using owned
+			// ReadBlockReusable + MarshalReusable to avoid peak 100-block memory
+			// retention and second full-block marshal allocations (NET-53).
+			for _, id := range inv.Ids {
 				if peer.IsClosed() || (ps != nil && ps.closing.Load()) {
+					return false
+				}
+				hash := tcommon.Hash(id)
+				blockNum := binary.BigEndian.Uint64(id[:8])
+				block, reusable := h.readSyncBlockReusable(blockNum)
+				if block == nil || block.Hash() != hash {
+					h.disconnectPeer(peer, corepb.ReasonCode_SYNC_FAIL)
 					return false
 				}
 				if pbftAllowed {
 					h.sendPbftCommitMessage(peer, ps, block)
 				}
-				data, err := proto.Marshal(block.Proto())
+				var data []byte
+				var err error
+				if reusable {
+					data, err = block.MarshalReusable()
+				} else {
+					data, err = proto.Marshal(block.Proto())
+				}
 				if err == nil {
-					peer.Send(p2p.MsgBlock, data)
+					peerTrySend(peer, p2p.MsgBlock, data)
 				}
 			}
 			return true
@@ -2998,25 +5009,34 @@ func (h *TronHandler) handleFetchInvData(peer *p2p.Peer, ps *peerState, payload 
 			// (preventing java-tron's 20s ADV_TIME_OUT disconnects).
 			hash := tcommon.Hash(id)
 			var block *types.Block
+			reusable := false
 			if h.broadcaster != nil {
 				block = h.broadcaster.GetCachedBlock(hash)
 			}
 			if block == nil {
-				block = h.chain.GetBlockByNumber(binary.BigEndian.Uint64(id[:8]))
+				block, reusable = h.readSyncBlockReusable(binary.BigEndian.Uint64(id[:8]))
 				if block == nil || block.Hash() != hash {
 					block = h.chain.GetBlockByHash(hash)
+					reusable = false
 				}
 			}
 			if block == nil {
 				block = h.chain.GetBlockFromKhaosDB(hash)
+				reusable = false
 			}
 			if block != nil {
 				if pbftAllowed {
 					h.sendPbftCommitMessage(peer, ps, block)
 				}
-				data, err := proto.Marshal(block.Proto())
+				var data []byte
+				var err error
+				if reusable {
+					data, err = block.MarshalReusable()
+				} else {
+					data, err = proto.Marshal(block.Proto())
+				}
 				if err == nil {
-					peer.Send(p2p.MsgBlock, data)
+					peerTrySend(peer, p2p.MsgBlock, data)
 				}
 			}
 		}
@@ -3100,55 +5120,74 @@ func (h *TronHandler) sendPbftCommitMessage(peer *p2p.Peer, ps *peerState, block
 	if db == nil {
 		return
 	}
+	blockNum := int64(block.Number())
+	blockHash := block.Hash()
 	var epoch int64
-	if commit := rawdb.ReadBlockSignData(db, int64(block.Number())); commit != nil {
+	if commit := rawdb.ReadBlockSignData(db, blockNum); commit != nil {
 		var raw corepb.PBFTMessage_Raw
-		if err := proto.Unmarshal(commit.GetData(), &raw); err == nil {
+		if err := proto.Unmarshal(commit.GetData(), &raw); err == nil &&
+			raw.GetDataType() == corepb.PBFTMessage_BLOCK &&
+			raw.GetViewN() == blockNum &&
+			bytes.Equal(raw.GetData(), blockHash[:]) {
 			epoch = raw.GetEpoch()
+			if data, err := proto.Marshal(commit); err == nil {
+				peerTrySend(peer, p2p.MsgPbftCommitMsg, data)
+			}
 		}
-		if data, err := proto.Marshal(commit); err == nil {
-			peer.Send(p2p.MsgPbftCommitMsg, data)
+	}
+	if epoch <= 0 {
+		if interval := h.chain.BufferedDPInt64("maintenance_time_interval"); interval > 0 {
+			epoch = (block.Timestamp()/interval + 1) * interval
 		}
-	} else if interval := h.chain.BufferedDPInt64("maintenance_time_interval"); interval > 0 {
-		epoch = (block.Timestamp()/interval + 1) * interval
 	}
 	if epoch <= 0 {
 		return
 	}
 	if ps != nil {
-		h.mu.Lock()
-		if epoch == ps.lastPbftEpochSent {
-			h.mu.Unlock()
+		h.mu.RLock()
+		alreadySent := epoch == ps.lastPbftEpochSent
+		if !alreadySent && ps.pbftEpochsSent != nil {
+			_, alreadySent = ps.pbftEpochsSent[epoch]
+		}
+		h.mu.RUnlock()
+		if alreadySent {
 			return
 		}
+	}
+	srl := rawdb.ReadSrSignData(db, epoch)
+	if srl == nil {
+		return
+	}
+	data, err := proto.Marshal(srl)
+	if err != nil {
+		return
+	}
+	if !peerTrySend(peer, p2p.MsgPbftCommitMsg, data) {
+		return
+	}
+	if ps != nil {
+		h.mu.Lock()
 		if ps.pbftEpochsSent == nil {
 			ps.pbftEpochsSent = make(map[int64]struct{})
 		}
-		if _, sent := ps.pbftEpochsSent[epoch]; sent {
-			h.mu.Unlock()
-			return
-		}
-		if len(ps.pbftEpochsSent) >= pbftEpochsSentMax {
-			var smallest int64
-			first := true
-			for k := range ps.pbftEpochsSent {
-				if first || k < smallest {
-					smallest = k
-					first = false
+		if _, sent := ps.pbftEpochsSent[epoch]; !sent {
+			if len(ps.pbftEpochsSent) >= pbftEpochsSentMax {
+				var smallest int64
+				first := true
+				for k := range ps.pbftEpochsSent {
+					if first || k < smallest {
+						smallest = k
+						first = false
+					}
+				}
+				if !first {
+					delete(ps.pbftEpochsSent, smallest)
 				}
 			}
-			if !first {
-				delete(ps.pbftEpochsSent, smallest)
-			}
+			ps.pbftEpochsSent[epoch] = struct{}{}
 		}
-		ps.pbftEpochsSent[epoch] = struct{}{}
 		ps.lastPbftEpochSent = epoch
 		h.mu.Unlock()
-	}
-	if srl := rawdb.ReadSrSignData(db, epoch); srl != nil {
-		if data, err := proto.Marshal(srl); err == nil {
-			peer.Send(p2p.MsgPbftCommitMsg, data)
-		}
 	}
 }
 
@@ -3195,34 +5234,32 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) bool {
 		h.resetLiveBlockImportWindow()
 		h.clearAdvFetching(block.Hash())
 		h.clearPeerAdvRequest(peer, block.Hash())
-		h.completeNextBlockFetch(block.Hash())
+		h.discardNextBlockFetch(block.Hash())
 		return true
 	}
 	if block.Timestamp()-time.Now().UnixMilli() >= maxAdvBlockFutureMs {
 		h.clearAdvFetching(block.Hash())
 		h.clearPeerAdvRequest(peer, block.Hash())
-		h.completeNextBlockFetch(block.Hash())
+		h.discardNextBlockFetch(block.Hash())
 		log.Debug("Drop future adv block", "number", block.Number(), "peer", peer.ID(), "ts", block.Timestamp())
 		return true
 	}
 
+	blockHash := block.Hash()
 	ps := h.lookupPeerState(peer)
-	sentAt, requested := ps.consumeAdvBlockRequest(block.Hash())
-	// Keep advFetching reserved across InsertBlock so slower peer INVs for this
-	// same block do not trigger redundant fetches or re-arm hedged retries while
-	// execution/commit is still in progress.
-	defer h.clearAdvFetching(block.Hash())
-	h.completeNextBlockFetch(block.Hash())
+	sentAt, requested := ps.consumeAdvBlockRequest(blockHash)
+	now := time.Now()
+	hedgedEntitled := !requested && h.hasHedgedBlockEntitlement(peer, blockHash, now)
 	relayBypass := ps != nil && (ps.isRelayPeer.Load() || ps.isFastForwardRelay.Load())
 	if relayBypass {
-		ps.recordAdvReceive(corepb.Inventory_BLOCK, block.Hash())
-		ps.recordAdvSpread(corepb.Inventory_BLOCK, []tcommon.Hash{block.Hash()})
+		ps.recordAdvReceive(corepb.Inventory_BLOCK, blockHash)
+		ps.recordAdvSpread(corepb.Inventory_BLOCK, []tcommon.Hash{blockHash})
 	}
-	if ps != nil && !requested && !relayBypass {
-		if ps.consumeRecentSyncBlock(block.Hash(), time.Now()) {
+	if ps != nil && !requested && !hedgedEntitled && !relayBypass {
+		if ps.consumeRecentSyncBlock(blockHash, now) {
 			return true
 		}
-		if h.chain.GetBlockByHash(block.Hash()) != nil || h.chain.HasBlockInKhaosDB(block.Hash()) {
+		if h.chain.GetBlockByHash(blockHash) != nil || h.chain.HasBlockInKhaosDB(blockHash) {
 			return true
 		}
 		h.rejectBadProtocol(peer, p2p.MsgBlock, fmt.Errorf("unsolicited adv block %d", block.Number()))
@@ -3273,7 +5310,7 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) bool {
 		}
 	}
 
-	now := time.Now()
+	now = time.Now()
 	if ps != nil {
 		ps.recordBlockActivity(now)
 		ps.recordAdvBlockHeight(block.Number(), now)
@@ -3283,12 +5320,36 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) bool {
 		h.mu.Lock()
 		if block.Number() > ps.headNum {
 			ps.headNum = block.Number()
-			ps.headBlockID = block.Hash()
+			ps.headBlockID = blockHash
 		}
 		if block.Number() > ps.deliveredHeadNum {
 			ps.deliveredHeadNum = block.Number()
 		}
 		h.mu.Unlock()
+	}
+
+	// Stop issuing further hedges immediately, while keeping other hedged peers'
+	// request entitlements intact until InsertBlock finishes so an honest second
+	// responder arriving mid-InsertBlock is accepted as a benign duplicate
+	// instead of disconnected with BAD_PROTOCOL (NET-13).
+	h.stopInFlightNextBlock(blockHash)
+	if !h.tryBeginInsertingAdvBlock(blockHash) {
+		return true
+	}
+	// Keep advFetching reserved across InsertBlock so slower peer INVs for this
+	// same block do not trigger redundant fetches or re-arm hedged retries while
+	// execution/commit is still in progress.
+	defer func() {
+		h.endInsertingAdvBlock(blockHash)
+		h.clearAdvFetching(blockHash)
+		h.completeNextBlockFetch(blockHash)
+	}()
+
+	if h.testBeforeInsertAdvBlock != nil {
+		h.testBeforeInsertAdvBlock(blockHash)
+	}
+	if h.chain.GetBlockByHash(blockHash) != nil || h.chain.HasBlockInKhaosDB(blockHash) {
+		return true
 	}
 
 	// Otherwise it's a new block broadcast — try to insert
@@ -3358,7 +5419,7 @@ func (h *TronHandler) handleTrxs(peer *p2p.Peer, payload []byte) bool {
 	if err := precheckTrxsRaw(payload); err != nil {
 		h.rejectBadProtocol(peer, p2p.MsgTrxs, err)
 		if peer != nil {
-			h.clearAdvFetchingForPeer(peer.ID())
+			h.clearAdvFetchingForPeerOwned(peer)
 		}
 		return false
 	}
@@ -3366,7 +5427,7 @@ func (h *TronHandler) handleTrxs(peer *p2p.Peer, payload []byte) bool {
 	if err := proto.Unmarshal(payload, &batch); err != nil {
 		h.rejectBadProtocol(peer, p2p.MsgTrxs, err)
 		if peer != nil {
-			h.clearAdvFetchingForPeer(peer.ID())
+			h.clearAdvFetchingForPeerOwned(peer)
 		}
 		return false
 	}
@@ -3377,7 +5438,7 @@ func (h *TronHandler) handleTrxs(peer *p2p.Peer, payload []byte) bool {
 	if err := checkProtoFilterTrxs(h.chain, payload, &batch); err != nil {
 		h.rejectBadProtocol(peer, p2p.MsgTrxs, err)
 		if peer != nil {
-			h.clearAdvFetchingForPeer(peer.ID())
+			h.clearAdvFetchingForPeerOwned(peer)
 		}
 		return false
 	}
@@ -3399,7 +5460,7 @@ func (h *TronHandler) handleTrxs(peer *p2p.Peer, payload []byte) bool {
 			}
 		}
 		if peer != nil {
-			h.clearAdvFetchingForPeer(peer.ID())
+			h.clearAdvFetchingForPeerOwned(peer)
 		}
 		h.rejectBadProtocol(peer, p2p.MsgTrxs, err)
 		return false
@@ -3454,6 +5515,11 @@ func (h *TronHandler) handleTrxs(peer *p2p.Peer, payload []byte) bool {
 }
 
 func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []byte) bool {
+	// Capture ingress ordering token at the earliest entry of handleInventory
+	// (before decode, rate-limiting, validation, and receive bookkeeping) so a
+	// delayed pre-send INV can always be ordered accurately against concurrent
+	// hedge dispatch acceptance.
+	ingressToken := ps.nextAdvOrderToken()
 	inv, err := decodeInventory(payload)
 	if err != nil {
 		h.rejectBadProtocol(peer, p2p.MsgInventory, err)
@@ -3544,14 +5610,18 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 			bestInvHash tcommon.Hash
 			sawNewBlock bool
 		)
+		recordOfferHook := h.testBeforeRecordAdvBlockOffer.Load()
 		for _, id := range inv.Ids {
 			hash := tcommon.BytesToHash(id)
 			ps.recordAdvReceive(inv.Type, hash)
 			if inv.Type == corepb.Inventory_BLOCK {
+				if recordOfferHook != nil && *recordOfferHook != nil {
+					(*recordOfferHook)(hash)
+				}
 				blockNum := binary.BigEndian.Uint64(id[:8])
 				plausible := maxPlausible == 0 || blockNum <= maxPlausible
 				if plausible {
-					ps.recordAdvBlockOffer(hash, blockNum, now)
+					ps.recordAdvBlockOfferAtToken(hash, blockNum, now, ingressToken)
 					if blockNum > curHeadNum {
 						sawNewBlock = true
 						if blockNum > bestInvNum {
@@ -3560,7 +5630,7 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 						}
 					}
 				} else {
-					ps.recordAdvBlockOffer(hash, 0, now)
+					ps.recordAdvBlockOfferAtToken(hash, 0, now, ingressToken)
 				}
 			}
 		}
@@ -3590,19 +5660,95 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 			return true
 		}
 	}
-	// Filter out items we already have or already reserved for fetch, request the rest.
-	var peerID string
-	if peer != nil {
-		peerID = peer.ID()
+	// Drop stale inventories for a disconnected/replaced peer rather than
+	// bypassing offer ownership or request deduplication.
+	if ps == nil {
+		return true
 	}
+	// Filter out items we already have or already reserved for fetch, request the rest.
 	var needed [][]byte
+	var consumedOffers map[tcommon.Hash]consumedAdvBlockOffer
+	var recordedReqSeqs map[tcommon.Hash]uint64
+	var trackedInFlight *inFlightNextBlock
 	switch inv.Type {
 	case corepb.Inventory_BLOCK:
+		var nextNum uint64
+		if h.chain != nil {
+			if cur := h.chain.CurrentBlock(); cur != nil {
+				nextNum = cur.Number() + 1
+			}
+		}
+		offerHook := h.testBeforeBlockOfferClaim.Load()
+		reserveHook := h.testAfterBlockReserveBeforeReq.Load()
 		for _, id := range inv.Ids {
 			hash := tcommon.BytesToHash(id)
-			if h.chain.GetBlockByHash(hash) == nil && !h.chain.HasBlockInKhaosDB(hash) && h.reserveAdvFetchForPeer(hash, peerID, now) {
-				needed = append(needed, id)
+			if h.chain.GetBlockByHash(hash) != nil || h.chain.HasBlockInKhaosDB(hash) {
+				continue
 			}
+			if offerHook != nil && *offerHook != nil {
+				(*offerHook)(hash)
+			}
+			// Atomically verify no live BLOCK request exists and claim this peer's
+			// single-use adv block offer under ps.advReqMu -> ps.advBlockMu FIRST
+			// so genuinely post-send fresh offers are not consumed while an accepted
+			// request is still live, and a concurrent checkHedgedBlockFetch cannot
+			// also claim the same offer (java-tron disconnects on duplicate fetch).
+			offeredAt, offerGen, hasOffer := ps.consumeAdvBlockOfferIfNoLiveReq(hash)
+			if !hasOffer {
+				continue
+			}
+			wantTrack := trackedInFlight == nil && nextNum > 0 && len(id) >= 8 && binary.BigEndian.Uint64(id[:8]) == nextNum
+			reserved, fb := h.claimAdvBlockFetchForPeer(hash, nextNum, wantTrack, peer, now)
+			if !reserved {
+				ps.restoreAdvBlockOfferIfGen(hash, offeredAt, offerGen, now)
+				continue
+			}
+			if reserveHook != nil && *reserveHook != nil {
+				(*reserveHook)(hash)
+			}
+			// Atomically check-and-put per-peer request tracking (matching Java
+			// AdvService.java:357-369 / PeerConnection.java:443-449): skip already-
+			// outstanding IDs so a failed retry can never erase an earlier request.
+			reqSeq, inserted := ps.recordProvisionalAdvBlockRequest(hash, now)
+			if !inserted {
+				if fb != nil {
+					h.rollbackPrimaryTrackedInFlight(fb, peer)
+				} else {
+					h.clearAdvFetchingIfOwner(hash, peer)
+				}
+				ps.restoreAdvBlockOfferIfGen(hash, offeredAt, offerGen, now)
+				continue
+			}
+			if fb != nil {
+				h.fetchBlockMu.Lock()
+				delete(fb.pendingSeqPeers, peer)
+				if fb.peerReqSeqs == nil {
+					fb.peerReqSeqs = make(map[*p2p.Peer]uint64, 1)
+				}
+				fb.peerReqSeqs[peer] = reqSeq
+				// Only attach to hedgedOriginSeqs when a live origin record
+				// exists (hedged or temporarily detached by stopInFlightNextBlock);
+				// never recreate an orphan entry after final completion deleted
+				// hedgedOriginPeers[hash].
+				if len(h.hedgedOriginPeers[hash]) > 0 {
+					h.recordHedgedOriginSeqLocked(hash, peer, reqSeq)
+				}
+				alreadyCompleted := fb.completed
+				h.fetchBlockMu.Unlock()
+				if alreadyCompleted {
+					ps.clearAdvRequestForSeqs(hash, []uint64{reqSeq})
+				}
+				trackedInFlight = fb
+			}
+			if consumedOffers == nil {
+				consumedOffers = make(map[tcommon.Hash]consumedAdvBlockOffer, len(inv.Ids))
+			}
+			consumedOffers[hash] = consumedAdvBlockOffer{offeredAt: offeredAt, gen: offerGen}
+			if recordedReqSeqs == nil {
+				recordedReqSeqs = make(map[tcommon.Hash]uint64, len(inv.Ids))
+			}
+			recordedReqSeqs[hash] = reqSeq
+			needed = append(needed, id)
 		}
 	case corepb.Inventory_TRX:
 		for _, id := range inv.Ids {
@@ -3612,38 +5758,177 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 			hash := tcommon.BytesToHash(id)
 			if h.pool != nil && !h.pool.IsKnown(hash) &&
 				(h.broadcaster == nil || h.broadcaster.GetCachedTx(hash) == nil) &&
-				h.reserveAdvFetchForPeer(hash, peerID, now) {
+				h.reserveAdvFetchForPeerInstance(hash, peer, now) {
+				reqSeq, inserted := ps.recordAdvRequestForType(corepb.Inventory_TRX, hash, now)
+				if !inserted {
+					h.clearAdvFetchingIfOwner(hash, peer)
+					continue
+				}
+				if recordedReqSeqs == nil {
+					recordedReqSeqs = make(map[tcommon.Hash]uint64, len(inv.Ids))
+				}
+				recordedReqSeqs[hash] = reqSeq
 				needed = append(needed, id)
 			}
 		}
 	}
 
 	if len(needed) > 0 {
-		if ps != nil {
+		rollbackBatch := func() {
+			if trackedInFlight != nil {
+				h.rollbackPrimaryTrackedInFlight(trackedInFlight, peer)
+			}
+			restoreAt := time.Now()
 			for _, id := range needed {
 				hash := tcommon.BytesToHash(id)
-				ps.recordAdvRequestForType(inv.Type, hash, now)
-				if inv.Type == corepb.Inventory_BLOCK {
-					ps.consumeAdvBlockOffer(hash)
+				if trackedInFlight == nil || hash != trackedInFlight.hash {
+					h.clearAdvFetchingIfOwner(hash, peer)
 				}
-			}
-		}
-		if inv.Type == corepb.Inventory_BLOCK && h.chain != nil {
-			if cur := h.chain.CurrentBlock(); cur != nil {
-				nextNum := cur.Number() + 1
-				for _, id := range needed {
-					if binary.BigEndian.Uint64(id[:8]) == nextNum {
-						h.trackNextBlockFetch(tcommon.BytesToHash(id), nextNum, peer, now)
-						break
-					}
+				reqSeq := recordedReqSeqs[hash]
+				if offer, ok := consumedOffers[hash]; ok {
+					alreadyHave := h.chain != nil && (h.chain.GetBlockByHash(hash) != nil || h.chain.HasBlockInKhaosDB(hash))
+					h.fetchBlockMu.Lock()
+					_, inserting := h.insertingAdvBlocks[hash]
+					trackedAcquired := trackedInFlight != nil && hash == trackedInFlight.hash && trackedInFlight.acquired
+					h.fetchBlockMu.Unlock()
+					ps.settleAdvRequestFailed(hash, offer.offeredAt, offer.gen, reqSeq, !alreadyHave && !inserting && !trackedAcquired, restoreAt)
+				} else {
+					ps.clearAdvRequestIfSeq(inv.Type, hash, reqSeq)
 				}
 			}
 		}
 		fetch := &corepb.Inventory{Type: inv.Type, Ids: needed}
-		data, _ := proto.Marshal(fetch)
-		peer.Send(p2p.MsgFetchInvData, data)
+		data, err := proto.Marshal(fetch)
+		if err != nil {
+			rollbackBatch()
+			return true
+		}
+		var (
+			sent          bool
+			dispatchToken uint64
+		)
+		if inv.Type == corepb.Inventory_BLOCK {
+			sent, dispatchToken = ps.trySendAdvFetchOrdered(peer, data)
+		} else {
+			sent = peerTrySend(peer, p2p.MsgFetchInvData, data)
+		}
+		if sent {
+			if inv.Type == corepb.Inventory_BLOCK {
+				acceptedAt := time.Now()
+				for hash, reqSeq := range recordedReqSeqs {
+					ps.settleAdvRequestAcceptedAt(hash, reqSeq, dispatchToken, acceptedAt)
+				}
+			}
+			if trackedInFlight != nil {
+				h.fetchBlockMu.Lock()
+				_, wasProv := trackedInFlight.provisionalPeers[peer]
+				delete(trackedInFlight.provisionalPeers, peer)
+				if wasProv {
+					if trackedInFlight.acceptedPeers == nil {
+						trackedInFlight.acceptedPeers = make(map[*p2p.Peer]struct{})
+					}
+					trackedInFlight.acceptedPeers[peer] = struct{}{}
+				}
+				h.pruneDetachedInFlightLocked(trackedInFlight)
+				if h.inFlightBlock == trackedInFlight && !trackedInFlight.completed && !trackedInFlight.cancelled && len(trackedInFlight.acceptedPeers) >= maxHedgedBlockAttempts {
+					trackedInFlight.exhausted = true
+					h.inFlightBlock = nil
+					h.trackDetachedInFlightLocked(trackedInFlight)
+				}
+				h.fetchBlockMu.Unlock()
+			}
+		} else {
+			rollbackBatch()
+		}
 	}
 	return true
+}
+
+func (h *TronHandler) rollbackPrimaryTrackedInFlight(trackedInFlight *inFlightNextBlock, peer *p2p.Peer) {
+	if h == nil || trackedInFlight == nil {
+		return
+	}
+	h.fetchBlockMu.Lock()
+	// Always prune failed primary peer from origin-suppression bookkeeping,
+	// even if delivery or sync cancellation already detached trackedInFlight.
+	_, wasProv := trackedInFlight.provisionalPeers[peer]
+	delete(trackedInFlight.provisionalPeers, peer)
+	delete(trackedInFlight.acceptedPeers, peer)
+	delete(trackedInFlight.peerReqSeqs, peer)
+	delete(trackedInFlight.pendingSeqPeers, peer)
+	if trackedInFlight.peer == peer {
+		trackedInFlight.peer = nil
+	}
+	h.pruneDetachedInFlightLocked(trackedInFlight)
+	_, inserting := h.insertingAdvBlocks[trackedInFlight.hash]
+	if peers := h.hedgedOriginPeers[trackedInFlight.hash]; len(peers) > 0 {
+		filtered := peers[:0]
+		for _, p := range peers {
+			if p != peer {
+				filtered = append(filtered, p)
+			}
+		}
+		if len(filtered) == 0 {
+			delete(h.hedgedOriginPeers, trackedInFlight.hash)
+			delete(h.hedgedOriginSeqs, trackedInFlight.hash)
+		} else {
+			h.hedgedOriginPeers[trackedInFlight.hash] = filtered
+			h.removeHedgedOriginPeerSeqLocked(trackedInFlight.hash, peer)
+		}
+	} else {
+		h.removeHedgedOriginPeerSeqLocked(trackedInFlight.hash, peer)
+	}
+	if entry, ok := h.recentHedgedBlocks[trackedInFlight.hash]; ok {
+		delete(entry.peers, peer)
+		if len(entry.peers) == 0 {
+			delete(h.recentHedgedBlocks, trackedInFlight.hash)
+		}
+	}
+	hedgeSurvives := false
+	keepReservation := false
+	var survivingPeer *p2p.Peer
+	if h.inFlightBlock == trackedInFlight && !trackedInFlight.completed && !trackedInFlight.cancelled {
+		if wasProv {
+			if trackedInFlight.attempts > 0 {
+				trackedInFlight.attempts--
+			}
+			if trackedInFlight.attempts < maxHedgedBlockAttempts {
+				trackedInFlight.exhausted = false
+			}
+			delete(trackedInFlight.triedPeers, peer.ID())
+		}
+		if trackedInFlight.peer == peer {
+			trackedInFlight.peer = nil
+		}
+		survivingPeer = h.survivingInFlightPeerLocked(trackedInFlight, trackedInFlight.hash, peer)
+		if trackedInFlight.attempts <= 0 || len(trackedInFlight.triedPeers) == 0 || survivingPeer == nil {
+			h.inFlightBlock = nil
+			delete(h.hedgedOriginPeers, trackedInFlight.hash)
+			delete(h.hedgedOriginSeqs, trackedInFlight.hash)
+		} else {
+			hedgeSurvives = true
+		}
+	} else if inserting || trackedInFlight.completed {
+		keepReservation = true
+		survivingPeer = h.survivingInFlightPeerLocked(trackedInFlight, trackedInFlight.hash, peer)
+	} else {
+		if trackedInFlight.peer == peer {
+			trackedInFlight.peer = nil
+		}
+		if alt := h.survivingInFlightPeerLocked(trackedInFlight, trackedInFlight.hash, peer); alt != nil {
+			hedgeSurvives = true
+			survivingPeer = alt
+		}
+	}
+	// Update advFetching atomically under h.fetchBlockMu -> h.advFetchingMu (leaf).
+	if hedgeSurvives || keepReservation {
+		if survivingPeer != nil {
+			h.transferAdvFetchingOwner(trackedInFlight.hash, peer, survivingPeer)
+		}
+	} else {
+		h.clearAdvFetchingIfOwner(trackedInFlight.hash, peer)
+	}
+	h.fetchBlockMu.Unlock()
 }
 
 func (h *TronHandler) reserveAdvFetch(hash tcommon.Hash, now time.Time) bool {
@@ -3651,6 +5936,76 @@ func (h *TronHandler) reserveAdvFetch(hash tcommon.Hash, now time.Time) bool {
 }
 
 func (h *TronHandler) reserveAdvFetchForPeer(hash tcommon.Hash, peerID string, now time.Time) bool {
+	return h.reserveAdvFetchInternal(hash, peerID, nil, now)
+}
+
+func (h *TronHandler) reserveAdvFetchForPeerInstance(hash tcommon.Hash, peer *p2p.Peer, now time.Time) bool {
+	var peerID string
+	if peer != nil {
+		peerID = peer.ID()
+	}
+	return h.reserveAdvFetchInternal(hash, peerID, peer, now)
+}
+
+// claimAdvBlockFetchForPeer atomically checks insertingAdvBlocks and active
+// live inFlightBlock ownership, reserves advFetching, and (when wantTrack is
+// true) installs provisional next-block tracking under h.fetchBlockMu -> h.advFetchingMu (leaf).
+func (h *TronHandler) claimAdvBlockFetchForPeer(hash tcommon.Hash, blockNum uint64, wantTrack bool, peer *p2p.Peer, now time.Time) (bool, *inFlightNextBlock) {
+	if h == nil {
+		return false, nil
+	}
+	h.fetchBlockMu.Lock()
+	if _, inserting := h.insertingAdvBlocks[hash]; inserting {
+		h.fetchBlockMu.Unlock()
+		return false, nil
+	}
+	if h.inFlightBlock != nil && h.inFlightBlock.hash == hash && !h.inFlightBlock.completed && !h.inFlightBlock.cancelled &&
+		h.survivingInFlightPeerLocked(h.inFlightBlock, hash, nil) != nil {
+		h.fetchBlockMu.Unlock()
+		return false, nil
+	}
+	if !h.reserveAdvFetchForPeerInstance(hash, peer, now) {
+		h.fetchBlockMu.Unlock()
+		return false, nil
+	}
+	var fb *inFlightNextBlock
+	if wantTrack && peer != nil {
+		if h.inFlightBlock == nil || (h.inFlightBlock.hash == hash && h.survivingInFlightPeerLocked(h.inFlightBlock, hash, nil) == nil) {
+			fb = &inFlightNextBlock{
+				hash:             hash,
+				num:              blockNum,
+				peer:             peer,
+				startedAt:        now,
+				lastAttempt:      now,
+				attempts:         1,
+				triedPeers:       map[string]struct{}{peer.ID(): {}},
+				provisionalPeers: map[*p2p.Peer]struct{}{peer: {}},
+				acceptedPeers:    make(map[*p2p.Peer]struct{}),
+				pendingSeqPeers:  map[*p2p.Peer]struct{}{peer: {}},
+			}
+			h.inFlightBlock = fb
+		}
+	}
+	h.fetchBlockMu.Unlock()
+	if fb != nil {
+		select {
+		case h.hedgeSignal <- struct{}{}:
+		default:
+		}
+	}
+	return true, fb
+}
+
+// reserveAdvBlockFetchForPeerInstance atomically checks insertingAdvBlocks
+// before reserving advFetching under h.fetchBlockMu -> h.advFetchingMu (leaf),
+// so long InsertBlock runs (exceeding advFetchingTTL or 2 map rotations) never
+// admit duplicate block fetches.
+func (h *TronHandler) reserveAdvBlockFetchForPeerInstance(hash tcommon.Hash, peer *p2p.Peer, now time.Time) bool {
+	reserved, _ := h.claimAdvBlockFetchForPeer(hash, 0, false, peer, now)
+	return reserved
+}
+
+func (h *TronHandler) reserveAdvFetchInternal(hash tcommon.Hash, peerID string, peer *p2p.Peer, now time.Time) bool {
 	h.advFetchingMu.Lock()
 	defer h.advFetchingMu.Unlock()
 	if h.advFetchingA == nil {
@@ -3667,7 +6022,7 @@ func (h *TronHandler) reserveAdvFetchForPeer(hash tcommon.Hash, peerID string, n
 		h.advFetchingB = h.advFetchingA
 		h.advFetchingA = make(map[tcommon.Hash]advFetchEntry)
 	}
-	h.advFetchingA[hash] = advFetchEntry{expiresAt: now.Add(advFetchingTTL), peerID: peerID}
+	h.advFetchingA[hash] = advFetchEntry{expiresAt: now.Add(advFetchingTTL), peerID: peerID, peer: peer}
 	return true
 }
 
@@ -3690,6 +6045,172 @@ func (h *TronHandler) clearAdvFetchingForPeer(peerID string) {
 	}
 	for hash, entry := range h.advFetchingB {
 		if entry.peerID == peerID {
+			delete(h.advFetchingB, hash)
+		}
+	}
+	h.advFetchingMu.Unlock()
+}
+
+func (h *TronHandler) clearAdvFetchingForPeerOwned(peer *p2p.Peer) {
+	if peer == nil {
+		return
+	}
+	peerID := peer.ID()
+	allowFallback := true
+	if peerID != "" {
+		h.mu.RLock()
+		if cur := h.peers[peerID]; cur != nil && cur.peer != peer {
+			allowFallback = false
+		}
+		h.mu.RUnlock()
+	}
+	// Atomically read surviving hedge/insert protection and update advFetching
+	// under h.fetchBlockMu -> h.advFetchingMu (leaf).
+	h.fetchBlockMu.Lock()
+	var transfers map[tcommon.Hash]*p2p.Peer
+	var inserting map[tcommon.Hash]struct{}
+	if len(h.insertingAdvBlocks) > 0 {
+		inserting = make(map[tcommon.Hash]struct{}, len(h.insertingAdvBlocks))
+		for hash := range h.insertingAdvBlocks {
+			inserting[hash] = struct{}{}
+		}
+	}
+	if fb := h.inFlightBlock; fb != nil {
+		if alt := h.survivingInFlightPeerLocked(fb, fb.hash, peer); alt != nil {
+			transfers = map[tcommon.Hash]*p2p.Peer{fb.hash: alt}
+		}
+	}
+	for hash, peers := range h.hedgedOriginPeers {
+		if _, exists := transfers[hash]; exists {
+			continue
+		}
+		for _, p := range peers {
+			if p != nil && p != peer {
+				if transfers == nil {
+					transfers = make(map[tcommon.Hash]*p2p.Peer)
+				}
+				transfers[hash] = p
+				break
+			}
+		}
+	}
+	h.clearOrTransferAdvFetchingForPeerInstance(peer, allowFallback, transfers, inserting)
+	h.fetchBlockMu.Unlock()
+}
+
+func (h *TronHandler) clearAdvFetchingIfOwner(hash tcommon.Hash, owner *p2p.Peer) {
+	if h == nil {
+		return
+	}
+	h.advFetchingMu.Lock()
+	if entry, ok := h.advFetchingA[hash]; ok && (owner == nil || entry.peer == owner || entry.peer == nil) {
+		delete(h.advFetchingA, hash)
+	}
+	if entry, ok := h.advFetchingB[hash]; ok && (owner == nil || entry.peer == owner || entry.peer == nil) {
+		delete(h.advFetchingB, hash)
+	}
+	h.advFetchingMu.Unlock()
+}
+
+// ensureAdvFetchingForPeerLocked ensures hash has a live advFetching owner
+// (rebinding if an existing unexpired entry points to a non-live/dead peer).
+// Caller holds h.fetchBlockMu; acquires leaf h.advFetchingMu.
+func (h *TronHandler) ensureAdvFetchingForPeerLocked(fb *inFlightNextBlock, hash tcommon.Hash, peer *p2p.Peer, now time.Time) {
+	if h == nil || peer == nil {
+		return
+	}
+	h.advFetchingMu.Lock()
+	if h.advFetchingA == nil {
+		h.advFetchingA = make(map[tcommon.Hash]advFetchEntry)
+		h.advFetchingB = make(map[tcommon.Hash]advFetchEntry)
+	}
+	if entry, ok := h.advFetchingA[hash]; ok && now.Before(entry.expiresAt) {
+		if !h.isLiveInFlightPeerLocked(fb, hash, entry.peer) {
+			entry.peer = peer
+			entry.peerID = peer.ID()
+			entry.expiresAt = now.Add(advFetchingTTL)
+			h.advFetchingA[hash] = entry
+		}
+		h.advFetchingMu.Unlock()
+		return
+	}
+	if entry, ok := h.advFetchingB[hash]; ok && now.Before(entry.expiresAt) {
+		if !h.isLiveInFlightPeerLocked(fb, hash, entry.peer) {
+			entry.peer = peer
+			entry.peerID = peer.ID()
+			entry.expiresAt = now.Add(advFetchingTTL)
+			h.advFetchingB[hash] = entry
+		}
+		h.advFetchingMu.Unlock()
+		return
+	}
+	if len(h.advFetchingA) >= advFetchingMaxSize {
+		h.advFetchingB = h.advFetchingA
+		h.advFetchingA = make(map[tcommon.Hash]advFetchEntry)
+	}
+	h.advFetchingA[hash] = advFetchEntry{expiresAt: now.Add(advFetchingTTL), peerID: peer.ID(), peer: peer}
+	h.advFetchingMu.Unlock()
+}
+
+func (h *TronHandler) transferAdvFetchingOwner(hash tcommon.Hash, fromPeer, toPeer *p2p.Peer) {
+	if h == nil || toPeer == nil {
+		return
+	}
+	h.advFetchingMu.Lock()
+	if entry, ok := h.advFetchingA[hash]; ok && (fromPeer == nil || entry.peer == fromPeer || entry.peer == nil) {
+		entry.peer = toPeer
+		entry.peerID = toPeer.ID()
+		h.advFetchingA[hash] = entry
+	}
+	if entry, ok := h.advFetchingB[hash]; ok && (fromPeer == nil || entry.peer == fromPeer || entry.peer == nil) {
+		entry.peer = toPeer
+		entry.peerID = toPeer.ID()
+		h.advFetchingB[hash] = entry
+	}
+	h.advFetchingMu.Unlock()
+}
+
+func (h *TronHandler) clearAdvFetchingForPeerInstance(peer *p2p.Peer, allowPeerIDFallback bool) {
+	h.clearOrTransferAdvFetchingForPeerInstance(peer, allowPeerIDFallback, nil, nil)
+}
+
+func (h *TronHandler) clearOrTransferAdvFetchingForPeerInstance(peer *p2p.Peer, allowPeerIDFallback bool, transfers map[tcommon.Hash]*p2p.Peer, inserting map[tcommon.Hash]struct{}) {
+	if peer == nil {
+		return
+	}
+	peerID := peer.ID()
+	h.advFetchingMu.Lock()
+	for hash, entry := range h.advFetchingA {
+		matches := (entry.peer != nil && entry.peer == peer) || (entry.peer == nil && allowPeerIDFallback && peerID != "" && entry.peerID == peerID)
+		if !matches {
+			continue
+		}
+		if alt := transfers[hash]; alt != nil && alt != peer {
+			entry.peer = alt
+			entry.peerID = alt.ID()
+			h.advFetchingA[hash] = entry
+		} else if _, isIns := inserting[hash]; isIns {
+			entry.peer = nil
+			entry.peerID = ""
+			h.advFetchingA[hash] = entry
+		} else {
+			delete(h.advFetchingA, hash)
+		}
+	}
+	for hash, entry := range h.advFetchingB {
+		matches := (entry.peer != nil && entry.peer == peer) || (entry.peer == nil && allowPeerIDFallback && peerID != "" && entry.peerID == peerID)
+		if !matches {
+			continue
+		}
+		if alt := transfers[hash]; alt != nil && alt != peer {
+			entry.peer = alt
+			entry.peerID = alt.ID()
+			h.advFetchingB[hash] = entry
+		} else if _, isIns := inserting[hash]; isIns {
+			entry.peer = nil
+			entry.peerID = ""
+			h.advFetchingB[hash] = entry
+		} else {
 			delete(h.advFetchingB, hash)
 		}
 	}

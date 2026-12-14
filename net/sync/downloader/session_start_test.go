@@ -1,9 +1,13 @@
 package downloader
 
 import (
+	"errors"
+	"fmt"
+	"io"
 	"reflect"
 	"testing"
 
+	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -997,6 +1001,7 @@ type recordingSessionStartupApplier struct {
 	restore         StagedBodyRestoreResult
 	orderRepair     SyncPipelineProgressOrderRepairResult
 	orderIssues     []SyncPipelineProgressOrderIssue
+	orderReadErrors []SyncPipelineProgressOrderReadError
 	readyRefresh    StagedBodyReadyProgressRefresh
 }
 
@@ -1045,7 +1050,54 @@ func (a *recordingSessionStartupApplier) RepairSyncPipelineProgressOrder() SyncP
 func (a *recordingSessionStartupApplier) CheckSyncPipelineProgressOrder() SyncPipelineProgressOrderCheckResult {
 	a.calls = append(a.calls, recordedSessionStartupCall{action: SessionStartupCheckSyncPipelineOrder})
 	return SyncPipelineProgressOrderCheckResult{
-		Issues: append([]SyncPipelineProgressOrderIssue(nil), a.orderIssues...),
+		Issues:     append([]SyncPipelineProgressOrderIssue(nil), a.orderIssues...),
+		ReadErrors: append([]SyncPipelineProgressOrderReadError(nil), a.orderReadErrors...),
+	}
+}
+
+func TestNET24_ApplySessionStartupPlanInterruptsOnAllUnresolvedFailures(t *testing.T) {
+	plan := PlanSessionStartup(SessionStartupInput{Head: 10, RestoreLimit: 10})
+	cases := []struct {
+		name    string
+		applier *recordingSessionStartupApplier
+		wantErr SessionStartupStepAction
+	}{
+		{
+			name: "prune error during restore settlement",
+			applier: &recordingSessionStartupApplier{
+				restore: StagedBodyRestoreResult{NeedPruneTail: true, PruneError: errors.New("prune I/O error")},
+			},
+			wantErr: SessionStartupRestoreStagedBodies,
+		},
+		{
+			name: "ready refresh error during restore settlement",
+			applier: &recordingSessionStartupApplier{
+				restore: StagedBodyRestoreResult{NeedPruneTail: true, ReadyRefreshError: errors.New("ready refresh I/O error")},
+			},
+			wantErr: SessionStartupRestoreStagedBodies,
+		},
+		{
+			name: "storage I/O ReadError even when NeedPruneTail is set",
+			applier: &recordingSessionStartupApplier{
+				restore: StagedBodyRestoreResult{NeedPruneTail: true, ReadError: errors.New("transient disk I/O error")},
+			},
+			wantErr: SessionStartupRestoreStagedBodies,
+		},
+		{
+			name: "final pipeline-order read error",
+			applier: &recordingSessionStartupApplier{
+				orderReadErrors: []SyncPipelineProgressOrderReadError{{Stage: rawdb.StageSyncBodies, Err: errors.New("stage read failed")}},
+			},
+			wantErr: SessionStartupCheckSyncPipelineOrder,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := ApplySessionStartupPlan(plan, tc.applier)
+			if !res.Interrupted || res.ErrorStep != tc.wantErr {
+				t.Fatalf("ApplySessionStartupPlan = (interrupted=%v step=%v), want (true, %v)", res.Interrupted, res.ErrorStep, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -1124,4 +1176,166 @@ func (a *startupRecoveryTestApplier) SetStagedBodyRestoreTargetHead(targetHead u
 
 func (a *startupRecoveryTestApplier) PruneStaleStagedBodyTail(from uint64, lastRestoredNum uint64, lastRestoredHash tcommon.Hash, haveLastRestored bool) {
 	PruneStaleStagedBodyTail(a.db, from, lastRestoredNum, lastRestoredHash, haveLastRestored, a.head+1, a.target)
+}
+
+func TestNET21_NET24_IsCorruptStagedBlockRowErrorAndDrainRestoreFailure(t *testing.T) {
+	// R2-11: Wrapped View-backend metadata decode errors must classify identically
+	// to direct Get decode errors, while transient I/O errors and joined corrupt+I/O
+	// errors must NOT be classified as pure row corruption.
+	directDecodeErr := errors.New("block raw header: missing block_header")
+	directNumErr := errors.New("block raw number: bad varint")
+	wrappedViewDecodeErr := fmt.Errorf("rawdb: read sync staged block metadata 7: %w", directDecodeErr)
+	wrappedKeyMismatchErr := fmt.Errorf("rawdb: read sync staged block metadata 7: %w", errors.New("rawdb: sync staged block key 7 contains block 9"))
+	wrappedIOErr := fmt.Errorf("rawdb: read sync staged block metadata 7: %w", errors.New("pebble: disk I/O failure"))
+	joinedCorruptAndIO := errors.Join(directDecodeErr, errors.New("disk I/O failure"))
+	wrappedJoinedMixed := fmt.Errorf("%w", errors.Join(directDecodeErr, io.ErrUnexpectedEOF))
+	prefixedJoinedMixed := fmt.Errorf("block raw header: %w", errors.Join(directDecodeErr, io.ErrUnexpectedEOF))
+	nestedMixed := fmt.Errorf("outer: %w", errors.Join(directDecodeErr, fmt.Errorf("inner: %w", errors.Join(directNumErr, io.ErrUnexpectedEOF))))
+	joinedBothCorrupt := errors.Join(directDecodeErr, directNumErr)
+
+	// Wide join exhausting the 64-node shared budget (70 corrupt siblings) must fail closed.
+	wideSiblings := make([]error, 70)
+	for i := range wideSiblings {
+		wideSiblings[i] = directDecodeErr
+	}
+	wideJoin := errors.Join(wideSiblings...)
+
+	// >64 nested wrappers around a corrupt error must fail closed at budget 0.
+	deepErr := directDecodeErr
+	for range 70 {
+		deepErr = fmt.Errorf("layer: %w", deepErr)
+	}
+	// Cyclic single-cause error (including non-comparable slice-backed error type)
+	// must fail closed without panicking or looping forever.
+	cyclic := &cyclicTestErr{msg: "block raw header: cyclic"}
+	cyclic.next = cyclic
+	nonComp := nonComparableErrSlice{errors.New("block raw header: slice"), io.ErrUnexpectedEOF}
+
+	if !IsCorruptStagedBlockRowError(directDecodeErr) {
+		t.Fatal("direct decode error not classified as corrupt")
+	}
+	if !IsCorruptStagedBlockRowError(wrappedViewDecodeErr) {
+		t.Fatal("wrapped View-backend decode error not classified as corrupt")
+	}
+	if !IsCorruptStagedBlockRowError(wrappedKeyMismatchErr) {
+		t.Fatal("wrapped View-backend key-mismatch error not classified as corrupt")
+	}
+	if !IsCorruptStagedBlockRowError(joinedBothCorrupt) {
+		t.Fatal("joined pure-corrupt errors not classified as corrupt")
+	}
+	if IsCorruptStagedBlockRowError(wrappedIOErr) {
+		t.Fatal("wrapped I/O error falsely classified as corrupt")
+	}
+	if IsCorruptStagedBlockRowError(joinedCorruptAndIO) {
+		t.Fatal("joined corrupt+I/O error falsely classified as pure corruption")
+	}
+	if IsCorruptStagedBlockRowError(wrappedJoinedMixed) {
+		t.Fatal("single-cause wrapper around mixed errors.Join(corrupt, io.ErrUnexpectedEOF) bypassed multi-cause check (R3-05)")
+	}
+	if IsCorruptStagedBlockRowError(prefixedJoinedMixed) {
+		t.Fatal("prefixed wrapper around mixed errors.Join(corrupt, io.ErrUnexpectedEOF) bypassed multi-cause check (R3-05)")
+	}
+	if IsCorruptStagedBlockRowError(nestedMixed) {
+		t.Fatal("nested wrapped mixed errors.Join falsely classified as pure corruption")
+	}
+	if IsCorruptStagedBlockRowError(wideJoin) {
+		t.Fatal("wide join (>64 siblings) did not fail closed at shared budget limit")
+	}
+	if IsCorruptStagedBlockRowError(deepErr) {
+		t.Fatal(">64-layer wrapped error did not fail closed at budget limit")
+	}
+	if IsCorruptStagedBlockRowError(cyclic) {
+		t.Fatal("cyclic error did not fail closed at budget limit")
+	}
+	if IsCorruptStagedBlockRowError(nonComp) {
+		t.Fatal("non-comparable mixed slice error falsely classified as pure corruption")
+	}
+
+	// Real rawdb.ReadSyncStagedBlockMetadata corrupt errors on both Get-only
+	// and View-capable backends must classify as corrupt (true).
+	corruptKey7 := append([]byte("sync-staged-block-v1-"), 0, 0, 0, 0, 0, 0, 0, 7)
+	getDB := ethrawdb.NewMemoryDatabase()
+	if err := getDB.Put(corruptKey7, []byte{0xff, 0xff, 0xff}); err != nil {
+		t.Fatalf("seed corrupt key on Get backend: %v", err)
+	}
+	if _, _, err := rawdb.ReadSyncStagedBlockMetadata(getDB, 7); err == nil || !IsCorruptStagedBlockRowError(err) {
+		t.Fatalf("real rawdb Get-backend corrupt error = %v, want non-nil classified as corrupt", err)
+	}
+	viewDB := &viewCapableTestDB{Database: getDB}
+	if _, _, err := rawdb.ReadSyncStagedBlockMetadata(viewDB, 7); err == nil || !IsCorruptStagedBlockRowError(err) {
+		t.Fatalf("real rawdb View-backend corrupt error = %v, want non-nil classified as corrupt", err)
+	}
+
+	// R2-12: ApplyStagedBodyDrainPlan stops before PopBufferedBatch and marks
+	// StagedBodyDrainApplyResult.Failed() on unresolved restore read errors.
+	popped := false
+	ioErr := errors.New("transient iterator error")
+	plan := PlanStagedBodyDrain(1, 8, StagedBodyReadyLimit{Status: StagedBodyReadyLimitMissing})
+	applyRes := ApplyStagedBodyDrainPlan(plan, testDrainPlanApplier{
+		restore: func(from uint64, limit int, prune bool) StagedBodyRestoreResult {
+			return StagedBodyRestoreResult{ReadError: ioErr}
+		},
+		pop: func(next uint64, limit int) BufferedBatch {
+			popped = true
+			return BufferedBatch{}
+		},
+	})
+	if popped {
+		t.Fatal("ApplyStagedBodyDrainPlan fell through to PopBufferedBatch after unresolved restore failure")
+	}
+	if !applyRes.Failed() || !errors.Is(applyRes.FailureError(), ioErr) {
+		t.Fatalf("drain apply result = %+v (err=%v), want Failed() with %v", applyRes, applyRes.FailureError(), ioErr)
+	}
+}
+
+type testDrainPlanApplier struct {
+	refresh func() StagedBodyReadyProgressRefresh
+	restore func(from uint64, limit int, prune bool) StagedBodyRestoreResult
+	pop     func(next uint64, limit int) BufferedBatch
+}
+
+func (a testDrainPlanApplier) RefreshSyncBodiesReady() StagedBodyReadyProgressRefresh {
+	if a.refresh != nil {
+		return a.refresh()
+	}
+	return StagedBodyReadyProgressRefresh{}
+}
+
+func (a testDrainPlanApplier) RestoreStagedBodies(from uint64, limit int, prune bool) StagedBodyRestoreResult {
+	if a.restore != nil {
+		return a.restore(from, limit, prune)
+	}
+	return StagedBodyRestoreResult{}
+}
+
+func (a testDrainPlanApplier) PopBufferedBatch(next uint64, limit int) BufferedBatch {
+	if a.pop != nil {
+		return a.pop(next, limit)
+	}
+	return BufferedBatch{}
+}
+
+type cyclicTestErr struct {
+	msg  string
+	next error
+}
+
+func (e *cyclicTestErr) Error() string { return e.msg }
+func (e *cyclicTestErr) Unwrap() error { return e.next }
+
+type nonComparableErrSlice []error
+
+func (e nonComparableErrSlice) Error() string   { return "block raw header: slice" }
+func (e nonComparableErrSlice) Unwrap() []error { return e }
+
+type viewCapableTestDB struct {
+	ethdb.Database
+}
+
+func (v *viewCapableTestDB) View(key []byte, fn func([]byte) error) error {
+	val, err := v.Database.Get(key)
+	if err != nil {
+		return err
+	}
+	return fn(val)
 }

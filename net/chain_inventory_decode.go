@@ -9,8 +9,9 @@ import (
 )
 
 type decodedChainInventoryID struct {
-	hash   tcommon.Hash
-	number int64
+	hash    tcommon.Hash
+	hashLen int
+	number  int64
 }
 
 var chainInventoryDecodeLayoutOK = verifyChainInventoryDecodeLayout()
@@ -61,6 +62,7 @@ func decodeChainInventoryID(data []byte) (decodedChainInventoryID, bool, bool) {
 		switch {
 		case number == 1 && wireType == protowire.BytesType:
 			value, _ := protowire.ConsumeBytes(fieldData[tagSize:])
+			id.hashLen = len(value)
 			id.hash = tcommon.BytesToHash(value)
 		case number == 2 && wireType == protowire.VarintType:
 			value, _ := protowire.ConsumeVarint(fieldData[tagSize:])
@@ -73,24 +75,31 @@ func decodeChainInventoryID(data []byte) (decodedChainInventoryID, bool, bool) {
 
 // decodeChainInventory collapses the generated decoder's pointer graph (one
 // child message and one owned hash slice per block id) into one contiguous
-// value slice. It completes the entire decode before HandleChainInventory
-// mutates sync state. Unknown fields and duplicate-field last-value semantics
-// match protobuf; malformed input is rejected.
+// value slice, bounded to maxChainInventorySize+1 IDs before allocating.
+// Unknown fields and duplicate-field last-value semantics match protobuf;
+// malformed or oversized inputs are rejected.
 func decodeChainInventory(payload []byte) ([]decodedChainInventoryID, int64, bool) {
+	return decodeChainInventoryLimit(payload, maxChainInventorySize+1)
+}
+
+func decodeChainInventoryLimit(payload []byte, maxIDs int) ([]decodedChainInventoryID, int64, bool) {
 	if !chainInventoryDecodeLayoutOK {
-		return decodeChainInventoryGenerated(payload)
+		return decodeChainInventoryGenerated(payload, maxIDs)
 	}
 	count := 0
 	for data := payload; len(data) != 0; {
 		number, wireType, _, fieldSize, ok, useGenerated := consumeChainInventoryField(data)
 		if !ok {
 			if useGenerated {
-				return decodeChainInventoryGenerated(payload)
+				return decodeChainInventoryGenerated(payload, maxIDs)
 			}
 			return nil, 0, false
 		}
 		if number == 1 && wireType == protowire.BytesType {
 			count++
+			if maxIDs > 0 && count > maxIDs {
+				return nil, 0, false
+			}
 		}
 		data = data[fieldSize:]
 	}
@@ -101,7 +110,7 @@ func decodeChainInventory(payload []byte) ([]decodedChainInventoryID, int64, boo
 		number, wireType, tagSize, fieldSize, ok, useGenerated := consumeChainInventoryField(data)
 		if !ok {
 			if useGenerated {
-				return decodeChainInventoryGenerated(payload)
+				return decodeChainInventoryGenerated(payload, maxIDs)
 			}
 			return nil, 0, false
 		}
@@ -112,7 +121,7 @@ func decodeChainInventory(payload []byte) ([]decodedChainInventoryID, int64, boo
 			id, valid, useGenerated := decodeChainInventoryID(value)
 			if !valid {
 				if useGenerated {
-					return decodeChainInventoryGenerated(payload)
+					return decodeChainInventoryGenerated(payload, maxIDs)
 				}
 				return nil, 0, false
 			}
@@ -126,16 +135,21 @@ func decodeChainInventory(payload []byte) ([]decodedChainInventoryID, int64, boo
 	return ids, remainNum, true
 }
 
-func decodeChainInventoryGenerated(payload []byte) ([]decodedChainInventoryID, int64, bool) {
+func decodeChainInventoryGenerated(payload []byte, maxIDs int) ([]decodedChainInventoryID, int64, bool) {
 	var inventory corepb.ChainInventory
 	if err := proto.Unmarshal(payload, &inventory); err != nil {
 		return nil, 0, false
 	}
+	if maxIDs > 0 && len(inventory.Ids) > maxIDs {
+		return nil, 0, false
+	}
 	ids := make([]decodedChainInventoryID, len(inventory.Ids))
 	for index, id := range inventory.Ids {
+		rawHash := id.GetHash()
 		ids[index] = decodedChainInventoryID{
-			hash:   tcommon.BytesToHash(id.GetHash()),
-			number: id.GetNumber(),
+			hash:    tcommon.BytesToHash(rawHash),
+			hashLen: len(rawHash),
+			number:  id.GetNumber(),
 		}
 	}
 	return ids, inventory.RemainNum, true

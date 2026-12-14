@@ -402,6 +402,10 @@ func (p *PbftProducer) OnMaintenance(block *types.Block, newWitnesses []tcommon.
 //
 // Java parallel: PbftMessageHandle.onPrePrepare's loop at line 128.
 func (p *PbftProducer) EmitPrepare(parent *corepb.PBFTMessage_Raw) {
+	p.emitPrepareForSlot(parent, "", 0, [32]byte{})
+}
+
+func (p *PbftProducer) emitPrepareForSlot(parent *corepb.PBFTMessage_Raw, no string, slotGen uint64, dataHash [32]byte) {
 	if p == nil || parent == nil {
 		return
 	}
@@ -410,12 +414,18 @@ func (p *PbftProducer) EmitPrepare(parent *corepb.PBFTMessage_Raw) {
 		return
 	}
 	for _, k := range keys {
+		p.mu.RLock()
+		h := p.handler
+		p.mu.RUnlock()
+		if slotGen != 0 && h != nil && !h.isSlotActive(no, slotGen, dataHash, true) {
+			return
+		}
 		payload, err := p.BuildPrepareMsgWith(parent, k)
 		if err != nil {
 			pbftLog.Warn("PBFT PREPARE build failed", "err", err)
 			continue
 		}
-		p.dispatch(payload)
+		p.dispatchForSlot(payload, no, slotGen, dataHash, true)
 	}
 }
 
@@ -425,6 +435,10 @@ func (p *PbftProducer) EmitPrepare(parent *corepb.PBFTMessage_Raw) {
 //
 // Java parallel: PbftMessageHandle.onPrepare's loop at line 173.
 func (p *PbftProducer) EmitCommit(parent *corepb.PBFTMessage_Raw) {
+	p.emitCommitForSlot(parent, "", 0)
+}
+
+func (p *PbftProducer) emitCommitForSlot(parent *corepb.PBFTMessage_Raw, no string, slotGen uint64) {
 	if p == nil || parent == nil {
 		return
 	}
@@ -433,26 +447,39 @@ func (p *PbftProducer) EmitCommit(parent *corepb.PBFTMessage_Raw) {
 		return
 	}
 	for _, k := range keys {
+		p.mu.RLock()
+		h := p.handler
+		p.mu.RUnlock()
+		if slotGen != 0 && h != nil && !h.isSlotActive(no, slotGen, [32]byte{}, false) {
+			return
+		}
 		payload, err := p.BuildCommitMsgWith(parent, k)
 		if err != nil {
 			pbftLog.Warn("PBFT COMMIT build failed", "err", err)
 			continue
 		}
-		p.dispatch(payload)
+		p.dispatchForSlot(payload, no, slotGen, [32]byte{}, false)
 	}
 }
 
 // dispatch broadcasts a self-built payload to peers and re-enters the
 // receive-side SM for self-counting via a wg-tracked handler task.
 func (p *PbftProducer) dispatch(payload []byte) {
+	p.dispatchForSlot(payload, "", 0, [32]byte{}, false)
+}
+
+func (p *PbftProducer) dispatchForSlot(payload []byte, no string, slotGen uint64, dataHash [32]byte, checkDataHash bool) {
 	p.mu.RLock()
 	bc := p.broadcast
 	h := p.handler
 	p.mu.RUnlock()
+	if slotGen != 0 && h != nil && !h.isSlotActive(no, slotGen, dataHash, checkDataHash) {
+		return
+	}
 	if bc != nil {
 		bc(payload)
 	}
 	if h != nil {
-		h.enqueueSelf(payload)
+		h.enqueueSelfForSlot(payload, no, slotGen, dataHash, checkDataHash)
 	}
 }

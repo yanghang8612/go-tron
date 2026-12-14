@@ -427,3 +427,93 @@ type recordingNextFetchBatchApplier struct {
 func (a *recordingNextFetchBatchApplier) ReplaceFetchList(ids []types.BlockID) {
 	a.remaining = append([]types.BlockID(nil), ids...)
 }
+
+func TestNET49_DrainNextFetchBatchPrefixStopsAtMaxAndPreservesDeferred(t *testing.T) {
+	// Overlapping window: 1 accepted, 2 deferred, 3 known/dropped, 4 accepted (reaches max=2),
+	// 5..10 untouched suffix that must NOT be classified during this refill.
+	candidates := make([]types.BlockID, 10)
+	for i := range candidates {
+		candidates[i] = queueID(uint64(i + 1))
+	}
+	var calls int
+	classify := func(bid types.BlockID) FetchCandidateFacts {
+		calls++
+		switch bid.Num {
+		case 2:
+			return FetchCandidateFacts{Deferred: true}
+		case 3:
+			return FetchCandidateFacts{KnownOrRequested: true}
+		default:
+			return FetchCandidateFacts{ReservedPath: true}
+		}
+	}
+	batch, remaining := DrainNextFetchBatchPrefix(candidates, 2, classify)
+	if calls != 4 {
+		t.Fatalf("classify calls = %d, want 4 (must stop once len(batch)==max)", calls)
+	}
+	if got, want := blockNums(batch), []uint64{1, 4}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("batch = %v, want %v", got, want)
+	}
+	if got, want := blockNums(remaining), []uint64{2, 5, 6, 7, 8, 9, 10}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("remaining = %v, want %v", got, want)
+	}
+
+	// Zero-deferred fast path preserves exact suffix without classifying beyond max.
+	clean := make([]types.BlockID, 200)
+	for i := range clean {
+		clean[i] = queueID(uint64(i + 1))
+	}
+	calls = 0
+	b1, rem1 := DrainNextFetchBatchPrefix(clean, 100, func(types.BlockID) FetchCandidateFacts {
+		calls++
+		return FetchCandidateFacts{ReservedPath: true}
+	})
+	if calls != 100 || len(b1) != 100 || len(rem1) != 100 || rem1[0].Num != 101 || rem1[99].Num != 200 {
+		t.Fatalf("zero-deferred drain calls=%d batch=%d rem=%d first=%d", calls, len(b1), len(rem1), rem1[0].Num)
+	}
+	// Draining final 100 returns nil remaining (releasing backing array).
+	b2, rem2 := DrainNextFetchBatchPrefix(rem1, 100, func(types.BlockID) FetchCandidateFacts {
+		return FetchCandidateFacts{ReservedPath: true}
+	})
+	if len(b2) != 100 || rem2 != nil {
+		t.Fatalf("final drain len(batch)=%d rem=%v, want 100 and nil", len(b2), rem2)
+	}
+}
+
+func BenchmarkNET49_Drain2000Window(b *testing.B) {
+	const windowSize = 2000
+	const batchSize = 100
+	seed := make([]types.BlockID, windowSize)
+	for i := range seed {
+		seed[i] = queueID(uint64(i + 1))
+	}
+	classify := func(bid types.BlockID) FetchCandidateFacts {
+		return FetchCandidateFacts{ReservedPath: true}
+	}
+	b.Run("legacy_full_scan", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			q := append([]types.BlockID(nil), seed...)
+			for len(q) > 0 {
+				var batch []types.BlockID
+				batch, q = DrainNextFetchBatch(q, batchSize, classify)
+				if len(batch) == 0 {
+					b.Fatal("empty batch")
+				}
+			}
+		}
+	})
+	b.Run("prefix_drain", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			q := append([]types.BlockID(nil), seed...)
+			for len(q) > 0 {
+				var batch []types.BlockID
+				batch, q = DrainNextFetchBatchPrefix(q, batchSize, classify)
+				if len(batch) == 0 {
+					b.Fatal("empty batch")
+				}
+			}
+		}
+	})
+}

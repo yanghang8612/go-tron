@@ -172,6 +172,32 @@ func PlanFetchSlot(in FetchSlotInput) FetchSlotPlan {
 	return plan.withSteps()
 }
 
+// PlanFetchSlotOwned is the ownership-transferring production form of
+// PlanFetchSlot. Callers transfer ownership of in.Batch instead of cloning it
+// and omit the unused RequestedHashes and diagnostic Steps slices.
+func PlanFetchSlotOwned(in FetchSlotInput) FetchSlotPlan {
+	action := PlanReadyPeerFetch(ReadyPeerFetchInput{
+		BatchLen:     len(in.Batch),
+		FetchWait:    in.FetchWait,
+		Done:         in.Done,
+		InventoryTip: in.InventoryTip,
+		CurrentHead:  in.CurrentHead,
+	})
+	plan := FetchSlotPlan{
+		Action: action.Action,
+		Batch:  in.Batch,
+		Wait:   action.Wait,
+	}
+	if action.Action != PeerFetchSend {
+		return plan
+	}
+	plan.Request = NewFetchRequestStateOwned(in.Batch)
+	if in.MinInterval > 0 {
+		plan.NextFetchAt = in.Now.Add(in.MinInterval)
+	}
+	return plan
+}
+
 func (p FetchSlotRefillPlan) withSteps() FetchSlotRefillPlan {
 	if !p.Eligible {
 		return p
@@ -234,6 +260,36 @@ func ApplyFetchSlotRefillPlan(plan FetchSlotRefillPlan, applier FetchSlotRefillP
 // refill plan from side-effect-free eligibility facts.
 func ApplyFetchSlotRefill(in FetchSlotRefillInput, applier FetchSlotRefillPlanApplier) FetchSlotRefillApplyResult {
 	return ApplyFetchSlotRefillPlan(PlanFetchSlotRefill(in), applier)
+}
+
+// ApplyFetchSlotRefillOwned executes the peer-local refill path without copying
+// the drained batch slice or allocating diagnostic step slices.
+func ApplyFetchSlotRefillOwned(in FetchSlotRefillInput, applier FetchSlotRefillPlanApplier) FetchSlotRefillApplyResult {
+	eligibility := PlanFetchSlotEligibility(in.Eligibility)
+	if !eligibility.Eligible || applier == nil {
+		return FetchSlotRefillApplyResult{}
+	}
+	applier.AssignRetry()
+	batch := applier.NextFetchBatch()
+	slotPlan := PlanFetchSlotOwned(applier.FetchSlotInput(batch))
+	result := FetchSlotRefillApplyResult{
+		Plan:     FetchSlotRefillPlan{Eligible: true},
+		Batch:    batch,
+		SlotPlan: slotPlan,
+	}
+	switch slotPlan.Action {
+	case PeerFetchWaitLocalHead:
+		applier.WaitLocalHead(slotPlan)
+	case PeerFetchRequestInventory:
+		applier.RequestInventory(slotPlan)
+		result.RequestInventory = true
+	case PeerFetchDelay:
+		applier.DelayFetch(slotPlan)
+	case PeerFetchSend:
+		applier.SendFetch(slotPlan)
+		result.SendFetch = true
+	}
+	return result
 }
 
 // ApplyFetchSlotPlan executes the downloader-owned peer fetch-slot schedule.

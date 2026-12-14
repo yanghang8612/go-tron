@@ -17,18 +17,16 @@ import (
 // java-tron parity). Keep the connection so the operator can diagnose
 // without losing peer state.
 //
-// PauseGate owns its own mutex. SyncService must acquire pause.mu only
-// while holding ss.mu, or not at all — never the reverse. In practice,
-// Enter is called outside ss.mu's critical section so the two locks
-// are never co-held, and Paused/Status are short read-only calls that
-// keep the gate's lock duration minimal.
+// Paused() is a lock-free atomic read so callers holding leaf locks such as
+// SyncService.stageDiskMu can observe sticky pause state without nesting
+// pause.mu. Enter and Status serialize on mu so atNum/atTime/err are always
+// published before paused transitions to true.
 type PauseGate struct {
-	mu           sync.Mutex
-	paused       bool
-	pausedAtomic atomic.Bool
-	atNum        uint64
-	atTime       time.Time
-	err          error
+	mu     sync.Mutex
+	paused atomic.Bool
+	atNum  uint64
+	atTime time.Time
+	err    error
 }
 
 // NewPauseGate returns an unpaused gate.
@@ -39,7 +37,7 @@ func NewPauseGate() *PauseGate {
 // Paused reports whether the gate is currently engaged without acquiring any
 // mutex, so it is safe to call from lock-sensitive or interruptible callbacks.
 func (p *PauseGate) Paused() bool {
-	return p.pausedAtomic.Load()
+	return p.paused.Load()
 }
 
 // Enter latches the pause. Idempotent — subsequent calls keep the
@@ -48,14 +46,13 @@ func (p *PauseGate) Paused() bool {
 func (p *PauseGate) Enter(blockNum uint64, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.paused {
+	if p.paused.Load() {
 		return
 	}
-	p.paused = true
-	p.pausedAtomic.Store(true)
 	p.atNum = blockNum
 	p.atTime = time.Now()
 	p.err = err
+	p.paused.Store(true)
 }
 
 // Status returns the gate state and (if paused) the block num, time,
@@ -63,7 +60,7 @@ func (p *PauseGate) Enter(blockNum uint64, err error) {
 func (p *PauseGate) Status() (paused bool, atNum uint64, at time.Time, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.paused, p.atNum, p.atTime, p.err
+	return p.paused.Load(), p.atNum, p.atTime, p.err
 }
 
 // PauseHint returns the operator-facing recovery hint for a sync pause cause.

@@ -1,6 +1,9 @@
 package downloader
 
 import (
+	"errors"
+	"strings"
+
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -13,18 +16,40 @@ type StagedBodyIterator func(start uint64, fn func(rawdb.SyncStagedBlockRow) (bo
 // StagedBodyRestoreResult reports the contiguous range recovered from the
 // persisted downloader body stage into the in-memory drain buffer.
 type StagedBodyRestoreResult struct {
-	Restored         int
-	RestoredBytes    int64
-	TargetHead       uint64
-	NextExpected     uint64
-	LastRestoredNum  uint64
-	LastRestoredHash tcommon.Hash
-	HaveLastRestored bool
-	NeedPruneTail    bool
-	PruneFrom        uint64
-	ReadError        error
-	InvalidRow       rawdb.SyncStagedBlockRow
-	InvalidError     error
+	Restored          int
+	RestoredBytes     int64
+	TargetHead        uint64
+	NextExpected      uint64
+	LastRestoredNum   uint64
+	LastRestoredHash  tcommon.Hash
+	HaveLastRestored  bool
+	NeedPruneTail     bool
+	PruneFrom         uint64
+	CorruptTailPruned bool
+	ReadError         error
+	PruneError        error
+	ReadyRefreshError error
+	InvalidRow        rawdb.SyncStagedBlockRow
+	InvalidError      error
+}
+
+// UnresolvedFailure reports whether restoring or settling staged bodies left an
+// unreconciled storage error that must prevent session activation. Repaired
+// corrupt-row decode errors that were scheduled for and pruned without error do
+// not count as unresolved.
+func (r StagedBodyRestoreResult) UnresolvedFailure(pruneAttempted bool) bool {
+	if r.PruneError != nil || r.ReadyRefreshError != nil {
+		return true
+	}
+	if r.ReadError != nil {
+		if !IsCorruptStagedBlockRowError(r.ReadError) {
+			return true
+		}
+		if (!pruneAttempted && !r.CorruptTailPruned) || !r.NeedPruneTail {
+			return true
+		}
+	}
+	return false
 }
 
 // StagedBodyRestoreSettlementStepAction names one side effect after restoring
@@ -73,8 +98,9 @@ type StagedBodyRestoreSettlementApplyResult struct {
 
 // RestoreStagedBodies restores a contiguous run of persisted downloader body
 // rows into buffer, honoring any already-buffered contiguous entries first. A
-// gap, path conflict, or read error asks the caller to prune the stale persisted
-// tail from PruneFrom; the caller decides whether startup repair is enabled.
+// gap, invalid row, or path conflict asks the caller to prune the stale
+// persisted tail from PruneFrom; a transient read error sets ReadError without
+// requesting destructive tail pruning.
 func RestoreStagedBodies(start uint64, limit int, targetHead uint64, buffer map[uint64]BufferedBlock, bufferedHashes map[tcommon.Hash]struct{}, path *BlockPath, iterate StagedBodyIterator) StagedBodyRestoreResult {
 	result := StagedBodyRestoreResult{
 		TargetHead:   targetHead,
@@ -129,14 +155,14 @@ func RestoreStagedBodies(start uint64, limit int, targetHead uint64, buffer map[
 		if row.Number < expected {
 			return true, nil
 		}
-		block, err := types.UnmarshalBlock(row.Raw)
+		gotID, err := types.BlockIDFromRaw(row.Raw)
 		if err != nil {
 			result.InvalidRow = row
 			result.InvalidError = err
 			requestPrune(row.Number)
 			return false, nil
 		}
-		if err := ValidateBufferedBlockMetadata(BufferedBlock{Raw: row.Raw, Hash: row.Hash, Num: row.Number}, block); err != nil {
+		if err := ValidateBufferedBlockIDMetadata(BufferedBlock{Raw: row.Raw, Hash: row.Hash, Num: row.Number}, gotID); err != nil {
 			result.InvalidRow = row
 			result.InvalidError = err
 			requestPrune(row.Number)
@@ -165,7 +191,9 @@ func RestoreStagedBodies(start uint64, limit int, targetHead uint64, buffer map[
 	})
 	if err != nil {
 		result.ReadError = err
-		requestPrune(expected)
+		if IsCorruptStagedBlockRowError(err) {
+			requestPrune(expected)
+		}
 		return result
 	}
 	if result.Restored < limit && consumeBuffered() {
@@ -174,17 +202,75 @@ func RestoreStagedBodies(start uint64, limit int, targetHead uint64, buffer map[
 	return result
 }
 
+// IsCorruptStagedBlockRowError distinguishes positively observed corrupt staged
+// row decode errors returned by rawdb.IterateSyncStagedBlocksFrom /
+// rawdb.ReadSyncStagedBlockMetadata (whether direct or wrapped by a View
+// backend) from transient storage/iterator I/O errors so only corrupt persisted
+// rows are pruned while transient I/O errors preserve valid staged rows.
+func IsCorruptStagedBlockRowError(err error) bool {
+	budget := 64
+	return isCorruptStagedBlockRowErrorBudget(err, &budget)
+}
+
+func isCorruptStagedBlockRowErrorBudget(err error, budget *int) bool {
+	if err == nil || *budget <= 0 {
+		return false
+	}
+	matchedPrefix := false
+	cur := err
+	for cur != nil {
+		if *budget <= 0 {
+			return false
+		}
+		*budget--
+		if multi, ok := cur.(interface{ Unwrap() []error }); ok {
+			errs := multi.Unwrap()
+			hasNonNil := false
+			for _, sub := range errs {
+				if sub == nil {
+					continue
+				}
+				hasNonNil = true
+				if !isCorruptStagedBlockRowErrorBudget(sub, budget) {
+					return false
+				}
+			}
+			return hasNonNil
+		}
+		if !matchedPrefix {
+			msg := cur.Error()
+			if strings.HasPrefix(msg, "rawdb: sync staged block key ") ||
+				strings.HasPrefix(msg, "block raw header") ||
+				strings.HasPrefix(msg, "block raw number") {
+				matchedPrefix = true
+			}
+		}
+		cur = errors.Unwrap(cur)
+	}
+	return matchedPrefix
+}
+
 // PlanStagedBodyRestoreSettlement returns the restore-settlement side effects
 // for one staged-body restore result.
 func PlanStagedBodyRestoreSettlement(restore StagedBodyRestoreResult, pruneStaleTail bool) StagedBodyRestoreSettlementPlan {
+	return PlanStagedBodyRestoreSettlementWithCorruptRepair(restore, pruneStaleTail, false)
+}
+
+// PlanStagedBodyRestoreSettlementWithCorruptRepair separates confirmed corrupt
+// staged-row repair (IsCorruptStagedBlockRowError / InvalidError) from
+// non-corrupt missing-height gap tail pruning so callers suppressing gap-only
+// tail pruning still repair confirmed corrupt rows inside the restore window.
+func PlanStagedBodyRestoreSettlementWithCorruptRepair(restore StagedBodyRestoreResult, pruneStaleTail bool, pruneCorruptTail bool) StagedBodyRestoreSettlementPlan {
+	corruptPrune := pruneCorruptTail && restore.NeedPruneTail &&
+		(IsCorruptStagedBlockRowError(restore.ReadError) || restore.InvalidError != nil)
 	plan := StagedBodyRestoreSettlementPlan{
 		Restore:        restore,
-		PruneStaleTail: pruneStaleTail,
+		PruneStaleTail: pruneStaleTail || corruptPrune,
 		Steps: []StagedBodyRestoreSettlementStep{
 			{Action: StagedBodyRestoreSetTargetHead, TargetHead: restore.TargetHead},
 		},
 	}
-	if pruneStaleTail && restore.NeedPruneTail {
+	if (pruneStaleTail && restore.NeedPruneTail) || corruptPrune {
 		plan.Steps = append(plan.Steps, StagedBodyRestoreSettlementStep{
 			Action:           StagedBodyRestorePruneStaleTail,
 			PruneFrom:        restore.PruneFrom,

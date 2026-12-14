@@ -1080,7 +1080,36 @@ type StagedBodyDrainApplyResult struct {
 
 // Failed reports whether the pre-import staged-body drain preparation failed.
 func (r StagedBodyDrainApplyResult) Failed() bool {
-	return r.HasReadyRefresh && r.ReadyRefresh.Failed()
+	return (r.HasReadyRefresh && r.ReadyRefresh.Failed()) ||
+		(r.HasStagedBodyRestore && r.StagedBodyRestore.UnresolvedFailure(false))
+}
+
+// FailureError returns the underlying error that caused staged-body drain
+// preparation to fail, or nil when preparation succeeded.
+func (r StagedBodyDrainApplyResult) FailureError() error {
+	if r.HasReadyRefresh && r.ReadyRefresh.Failed() {
+		if r.ReadyRefresh.Frontier.Error != nil {
+			return r.ReadyRefresh.Frontier.Error
+		}
+		if r.ReadyRefresh.WriteError != nil {
+			return r.ReadyRefresh.WriteError
+		}
+		if r.ReadyRefresh.DeleteError != nil {
+			return r.ReadyRefresh.DeleteError
+		}
+	}
+	if r.HasStagedBodyRestore && r.StagedBodyRestore.UnresolvedFailure(false) {
+		if r.StagedBodyRestore.ReadError != nil {
+			return r.StagedBodyRestore.ReadError
+		}
+		if r.StagedBodyRestore.PruneError != nil {
+			return r.StagedBodyRestore.PruneError
+		}
+		if r.StagedBodyRestore.ReadyRefreshError != nil {
+			return r.StagedBodyRestore.ReadyRefreshError
+		}
+	}
+	return nil
 }
 
 // StagedBodyDrainPlanApplier performs the persistence/runtime operations named
@@ -1154,6 +1183,9 @@ func ApplyStagedBodyDrainPlan(plan StagedBodyDrainPlan, applier StagedBodyDrainP
 			result.StagedBodyRestore = applier.RestoreStagedBodies(step.From, step.Limit, step.PruneStaleTail)
 			result.HasStagedBodyRestore = true
 			result.AppliedSteps = append(result.AppliedSteps, step.Action)
+			if result.StagedBodyRestore.UnresolvedFailure(step.PruneStaleTail) {
+				return result
+			}
 		case StagedBodyDrainPopBuffer:
 			result.Batch = applier.PopBufferedBatch(step.Next, step.Limit)
 			result.AppliedSteps = append(result.AppliedSteps, step.Action)
@@ -1344,19 +1376,24 @@ func ValidateBufferedBlockMetadata(buffered BufferedBlock, block *types.Block) e
 	if block == nil {
 		return errors.New("sync buffered block decoded to nil")
 	}
-	gotNum := block.Number()
-	gotHash := block.Hash()
+	return ValidateBufferedBlockIDMetadata(buffered, block.ID())
+}
+
+// ValidateBufferedBlockIDMetadata verifies that a lightweight BlockID decoded
+// from raw staged bytes matches the scheduled number/hash without unmarshaling
+// transaction bodies.
+func ValidateBufferedBlockIDMetadata(buffered BufferedBlock, got types.BlockID) error {
 	var zeroHash tcommon.Hash
-	numMismatch := buffered.Num != 0 && buffered.Num != gotNum
-	hashMismatch := buffered.Hash != zeroHash && buffered.Hash != gotHash
+	numMismatch := buffered.Num != 0 && buffered.Num != got.Num
+	hashMismatch := buffered.Hash != zeroHash && buffered.Hash != got.Hash
 	if !numMismatch && !hashMismatch {
 		return nil
 	}
 	return &BufferedBlockMetadataMismatchError{
 		ExpectedNum:  buffered.Num,
 		ExpectedHash: buffered.Hash,
-		GotNum:       gotNum,
-		GotHash:      gotHash,
+		GotNum:       got.Num,
+		GotHash:      got.Hash,
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/types"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
 
 func TestRestoreStagedBodiesConsumesBufferedThenRows(t *testing.T) {
@@ -138,7 +139,7 @@ func TestRestoreStagedBodiesStopsAtPathConflict(t *testing.T) {
 	}
 }
 
-func TestRestoreStagedBodiesReadErrorRequestsPruneAtExpected(t *testing.T) {
+func TestRestoreStagedBodiesReadErrorDoesNotPruneTail(t *testing.T) {
 	readErr := errors.New("read rows")
 	block2 := testBufferedBlock(2)
 	buffer := map[uint64]BufferedBlock{}
@@ -151,8 +152,8 @@ func TestRestoreStagedBodiesReadErrorRequestsPruneAtExpected(t *testing.T) {
 	if !errors.Is(got.ReadError, readErr) {
 		t.Fatalf("ReadError = %v, want %v", got.ReadError, readErr)
 	}
-	if !got.NeedPruneTail || got.PruneFrom != 3 || got.NextExpected != 3 {
-		t.Fatalf("result = %+v, want prune from expected 3", got)
+	if got.NeedPruneTail || got.PruneFrom != 0 || got.NextExpected != 3 {
+		t.Fatalf("result = %+v, want NeedPruneTail=false and NextExpected=3 on transient read error", got)
 	}
 	if got.Restored != 1 || got.LastRestoredNum != 2 {
 		t.Fatalf("result = %+v, want restored block2", got)
@@ -266,6 +267,59 @@ func TestPlanStagedBodyRestoreSettlement(t *testing.T) {
 	if len(cleanPlan.Steps) != 1 || cleanPlan.Steps[0].Action != StagedBodyRestoreSetTargetHead {
 		t.Fatalf("clean settlement plan = %+v, want only target update", cleanPlan)
 	}
+
+	// P3-3a.1b: Suppressing gap-only tail pruning (pruneStaleTail=false) with
+	// pruneCorruptTail=true preserves non-corrupt missing-height gaps while still
+	// pruning confirmed corrupt staged rows (IsCorruptStagedBlockRowError / InvalidError).
+	gapSuppressed := PlanStagedBodyRestoreSettlementWithCorruptRepair(restore, false, true)
+	if gapSuppressed.PruneStaleTail || len(gapSuppressed.Steps) != 1 || gapSuppressed.Steps[0].Action != StagedBodyRestoreSetTargetHead {
+		t.Fatalf("gap-suppressed plan = %+v, want no prune step on non-corrupt gap", gapSuppressed)
+	}
+	corruptRestore := restore
+	corruptRestore.ReadError = errors.New("rawdb: sync staged block key 7 contains block 8")
+	corruptPlan := PlanStagedBodyRestoreSettlementWithCorruptRepair(corruptRestore, false, true)
+	if !corruptPlan.PruneStaleTail || len(corruptPlan.Steps) != 2 || corruptPlan.Steps[1].Action != StagedBodyRestorePruneStaleTail {
+		t.Fatalf("corrupt-repair plan = %+v, want prune step for confirmed corrupt row", corruptPlan)
+	}
+	corruptRestore.CorruptTailPruned = true
+	if corruptRestore.UnresolvedFailure(false) {
+		t.Fatal("expected UnresolvedFailure(false)=false once CorruptTailPruned=true")
+	}
+	transientRestore := restore
+	transientRestore.ReadError = errors.New("pebble: transient read I/O error")
+	transientPlan := PlanStagedBodyRestoreSettlementWithCorruptRepair(transientRestore, false, true)
+	if transientPlan.PruneStaleTail || len(transientPlan.Steps) != 1 || !transientRestore.UnresolvedFailure(false) {
+		t.Fatalf("transient error plan = %+v, want non-destructive fail-closed", transientPlan)
+	}
+
+	// InvalidError-only (ReadError == nil) MUST schedule corrupt-row repair even
+	// when gap-only pruning is suppressed, while failed prune or failed Ready
+	// refresh MUST ALWAYS keep UnresolvedFailure==true (never permitting activation).
+	invalidOnlyRestore := restore
+	invalidOnlyRestore.ReadError = nil
+	invalidOnlyRestore.InvalidError = errors.New("buffered block id hash mismatch")
+	invalidOnlyPlan := PlanStagedBodyRestoreSettlementWithCorruptRepair(invalidOnlyRestore, false, true)
+	if !invalidOnlyPlan.PruneStaleTail || len(invalidOnlyPlan.Steps) != 2 || invalidOnlyPlan.Steps[1].Action != StagedBodyRestorePruneStaleTail {
+		t.Fatalf("invalid-only corrupt plan = %+v, want prune step for invalid decoded row", invalidOnlyPlan)
+	}
+	failedPrune := corruptRestore
+	failedPrune.CorruptTailPruned = false
+	failedPrune.PruneError = errors.New("pebble: prune write failed")
+	if !failedPrune.UnresolvedFailure(false) || !failedPrune.UnresolvedFailure(true) {
+		t.Fatalf("failed prune must remain unresolved regardless of pruneAttempted: %+v", failedPrune)
+	}
+	failedReady := corruptRestore
+	failedReady.CorruptTailPruned = false
+	failedReady.ReadyRefreshError = errors.New("pebble: ready progress write failed")
+	if !failedReady.UnresolvedFailure(false) || !failedReady.UnresolvedFailure(true) {
+		t.Fatalf("failed Ready refresh must remain unresolved regardless of pruneAttempted: %+v", failedReady)
+	}
+	unprunedCorrupt := restore
+	unprunedCorrupt.ReadError = errors.New("rawdb: sync staged block key 7 contains block 8")
+	unprunedCorrupt.CorruptTailPruned = false
+	if !unprunedCorrupt.UnresolvedFailure(false) {
+		t.Fatalf("unpruned corrupt row without pruneAttempted must remain unresolved: %+v", unprunedCorrupt)
+	}
 }
 
 func TestApplyStagedBodyRestoreSettlementPlan(t *testing.T) {
@@ -358,4 +412,98 @@ func stagedRestoreRow(t *testing.T, block *types.Block) rawdb.SyncStagedBlockRow
 		t.Fatalf("marshal block %d: %v", block.Number(), err)
 	}
 	return rawdb.SyncStagedBlockRow{Number: block.Number(), Hash: block.Hash(), Raw: raw}
+}
+
+func TestNET23_RestoreStagedBodiesTransientReadErrorPreservesSuffix(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	for n := int64(2); n <= 10; n++ {
+		if err := rawdb.WriteSyncStagedBlock(db, testBufferedBlock(n)); err != nil {
+			t.Fatalf("stage block %d: %v", n, err)
+		}
+	}
+	transientErr := errors.New("transient pebble iterator io error")
+	buffer := map[uint64]BufferedBlock{}
+	hashes := map[tcommon.Hash]struct{}{}
+	path := NewBlockPath()
+
+	got := RestoreStagedBodies(2, 10, 1, buffer, hashes, &path, func(start uint64, fn func(rawdb.SyncStagedBlockRow) (bool, error)) error {
+		seen := 0
+		err := rawdb.IterateSyncStagedBlocksFrom(db, start, func(row rawdb.SyncStagedBlockRow) (bool, error) {
+			seen++
+			if seen > 2 {
+				return false, transientErr
+			}
+			return fn(row)
+		})
+		return err
+	})
+	if !errors.Is(got.ReadError, transientErr) {
+		t.Fatalf("ReadError = %v, want %v", got.ReadError, transientErr)
+	}
+	if got.NeedPruneTail {
+		t.Fatalf("NeedPruneTail = true (PruneFrom=%d), want false on transient iterator error", got.PruneFrom)
+	}
+	if got.Restored != 2 || got.LastRestoredNum != 3 || got.NextExpected != 4 {
+		t.Fatalf("restore result = %+v, want restored blocks 2..3 and NextExpected=4", got)
+	}
+	plan := PlanStagedBodyRestoreSettlement(got, true)
+	for _, step := range plan.Steps {
+		if step.Action == StagedBodyRestorePruneStaleTail {
+			t.Fatalf("settlement plan unexpectedly scheduled tail prune on transient read error: %+v", plan)
+		}
+	}
+	// Verify blocks 4..10 remain completely intact in DB.
+	for n := uint64(4); n <= 10; n++ {
+		if _, ok, err := rawdb.ReadSyncStagedBlock(db, n); err != nil || !ok {
+			t.Fatalf("valid staged block %d missing after transient read error: ok=%v err=%v", n, ok, err)
+		}
+	}
+}
+
+func BenchmarkRestoreStagedBodies(b *testing.B) {
+	const numBlocks = 100
+	rows := make([]rawdb.SyncStagedBlockRow, 0, numBlocks)
+	for i := int64(1); i <= numBlocks; i++ {
+		txs := make([]*corepb.Transaction, 20)
+		for j := range txs {
+			txs[j] = &corepb.Transaction{
+				RawData: &corepb.TransactionRaw{
+					Timestamp:  i*3000 + int64(j),
+					Expiration: i*3000 + 60000,
+					Data:       make([]byte, 128),
+				},
+				Signature: [][]byte{make([]byte, 65)},
+			}
+		}
+		blk := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:    i,
+					Timestamp: i * 3000,
+				},
+			},
+			Transactions: txs,
+		})
+		raw, err := blk.Marshal()
+		if err != nil {
+			b.Fatalf("marshal block %d: %v", i, err)
+		}
+		rows = append(rows, rawdb.SyncStagedBlockRow{
+			Number: blk.Number(),
+			Hash:   blk.Hash(),
+			Raw:    raw,
+		})
+	}
+	iter := stagedRows(rows, nil)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		buffer := make(map[uint64]BufferedBlock, numBlocks)
+		hashes := make(map[tcommon.Hash]struct{}, numBlocks)
+		path := NewBlockPath()
+		res := RestoreStagedBodies(1, numBlocks, 0, buffer, hashes, &path, iter)
+		if res.Restored != numBlocks || res.InvalidError != nil || res.ReadError != nil {
+			b.Fatalf("unexpected restore result: %+v", res)
+		}
+	}
 }
