@@ -426,6 +426,7 @@ type pointReadCursor struct {
 	getCursor                              *pebble.GetCursor
 	iter                                   *pebble.Iterator
 	unbounded                              bool
+	purpose                                pointread.CursorPurpose
 	getSnapshot                            *pebble.Snapshot
 	prefix                                 []byte
 	getCalls, getHits, getErrors, getNanos uint64
@@ -598,6 +599,10 @@ func (s *keyValueSnapshot) Close() error {
 }
 
 func (s *pointReadSnapshot) NewCursor(prefix []byte) (pointread.Cursor, error) {
+	return s.NewCursorWithPurpose(prefix, pointread.CursorPurposeDefault)
+}
+
+func (s *pointReadSnapshot) NewCursorWithPurpose(prefix []byte, purpose pointread.CursorPurpose) (pointread.Cursor, error) {
 	if s == nil || s.snapshot == nil {
 		return nil, pebble.ErrClosed
 	}
@@ -611,6 +616,7 @@ func (s *pointReadSnapshot) NewCursor(prefix []byte) (pointread.Cursor, error) {
 		cursor.getSnapshot = s.snapshot
 		cursor.prefix = lower
 		cursor.unbounded = len(prefix) == 0
+		cursor.purpose = purpose
 		return cursor, nil
 	}
 	iter, err := s.snapshot.NewIter(&pebble.IterOptions{
@@ -623,6 +629,7 @@ func (s *pointReadSnapshot) NewCursor(prefix []byte) (pointread.Cursor, error) {
 	}
 	cursor.iter = iter
 	cursor.unbounded = len(prefix) == 0
+	cursor.purpose = purpose
 	return cursor, nil
 }
 
@@ -709,12 +716,15 @@ func (c *pointReadCursor) Close() error {
 			// positioning attempt cleared it. Join only fresh cleanup errors.
 			err = errors.Join(c.lastUnboundedError, err)
 			statePrefetchPointGetMetrics.observe(c)
+		} else if c.purpose == pointread.CursorPurposeTxIndex {
+			txIndexPointGetMetrics.observe(c)
 		} else {
 			commitmentPointGetMetrics.observe(c)
 		}
 		c.getCursor = nil
 		c.getSnapshot = nil
 		c.prefix = nil
+		c.purpose = pointread.CursorPurposeDefault
 		c.lastUnboundedError = nil
 		return err
 	}
@@ -723,11 +733,14 @@ func (c *pointReadCursor) Close() error {
 	}
 	if c.unbounded {
 		statePrefetchPointReadMetrics.observe(c.iter.Stats(), c.iter.Metrics())
+	} else if c.purpose == pointread.CursorPurposeTxIndex {
+		txIndexPointReadMetrics.observe(c.iter.Stats(), c.iter.Metrics())
 	} else {
 		commitmentPointReadMetrics.observe(c.iter.Stats(), c.iter.Metrics())
 	}
 	err := c.iter.Close()
 	c.iter = nil
+	c.purpose = pointread.CursorPurposeDefault
 	return err
 }
 

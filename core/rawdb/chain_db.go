@@ -69,6 +69,34 @@ func (db *ChainDB) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, error) {
 	return nil, pointread.ErrKeyValueSnapshotUnsupported
 }
 
+func (db *ChainDB) GetWithPresence(key []byte) ([]byte, bool, error) {
+	if db == nil || db.KeyValueStore == nil {
+		return nil, false, fmt.Errorf("rawdb: nil database during get with presence")
+	}
+	if reader, ok := db.KeyValueStore.(interface {
+		GetWithPresence([]byte) ([]byte, bool, error)
+	}); ok {
+		return reader.GetWithPresence(key)
+	}
+	return readPresentValue(db.KeyValueStore, key, "chain db")
+}
+
+// OpenPointReadSnapshotWithCapacity opens a short-lived MVCC point-read
+// snapshot on the underlying hot store when supported. Intentionally named so
+// ChainDB does not structurally satisfy pointread.Snapshotter when backed by
+// an unsupported in-memory store.
+func (db *ChainDB) OpenPointReadSnapshotWithCapacity(cursors int) (pointread.Snapshot, error) {
+	if db != nil {
+		if factory, ok := db.KeyValueStore.(pointread.CapacitySnapshotter); ok {
+			return factory.NewPointReadSnapshotWithCapacity(cursors)
+		}
+		if factory, ok := db.KeyValueStore.(pointread.Snapshotter); ok {
+			return factory.NewPointReadSnapshot()
+		}
+	}
+	return nil, pointread.ErrKeyValueSnapshotUnsupported
+}
+
 func (db *ChainDB) SupportsKeyValueSnapshots() bool {
 	return db != nil && pointread.SupportsKeyValueSnapshots(db.KeyValueStore)
 }

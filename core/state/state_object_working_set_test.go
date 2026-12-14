@@ -269,3 +269,36 @@ func TestRotateStateObjectWorkingSetBoundsHotContractStorage(t *testing.T) {
 		t.Fatal("bounding storage slots evicted the live account object")
 	}
 }
+
+func TestRotateStateObjectWorkingSetTouchedPtrsFastPathAndFallback(t *testing.T) {
+	sdb, err := New(tcommon.Hash{}, NewDatabase(ethrawdb.NewMemoryDatabase()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := testAddr(0xd2)
+	sdb.CreateAccount(addr, corepb.AccountType_Normal)
+	obj := sdb.stateObjects[addr]
+	if len(sdb.touchedStateObjectPtrs) != len(sdb.touchedStateObjects) {
+		t.Fatalf("touchedStateObjectPtrs len=%d != touchedStateObjects len=%d", len(sdb.touchedStateObjectPtrs), len(sdb.touchedStateObjects))
+	}
+	obj.dirty = false
+	obj.accountDirty = false
+	obj.created = false
+	sdb.rotateStateObjectWorkingSet()
+	if obj.cacheTouched {
+		t.Fatal("expected fast path to clear cacheTouched")
+	}
+	if len(sdb.touchedStateObjectPtrs) != 0 {
+		t.Fatalf("expected touchedStateObjectPtrs cleared after rotate, got %d", len(sdb.touchedStateObjectPtrs))
+	}
+
+	// Synthetic caller mutating touchedStateObjects directly without touchStateObject
+	// must fall back cleanly to map-based clearing.
+	obj.cacheTouched = true
+	sdb.touchedStateObjects = []tcommon.Address{addr}
+	sdb.touchedStateObjectPtrs = nil
+	sdb.rotateStateObjectWorkingSet()
+	if obj.cacheTouched {
+		t.Fatal("expected fallback path to clear cacheTouched")
+	}
+}

@@ -1482,3 +1482,75 @@ func recordingLatestKVKey(owner common.Address, generation uint64, domain kvdoma
 func latestStoreTestAddress(seed byte) common.Address {
 	return common.BytesToAddress(append([]byte{common.AddressPrefixMainnet}, bytes.Repeat([]byte{seed}, common.AccountIDLength)...))
 }
+
+func TestManagerNegativeManifestFastPathAndLiveVisibility(t *testing.T) {
+	dir := t.TempDir()
+	mgr, err := OpenManager(dir)
+	if err != nil {
+		t.Fatalf("OpenManager empty dir: %v", err)
+	}
+	if mgr.hasManifest.Load() {
+		t.Fatal("empty dir manager unexpectedly set hasManifest=true")
+	}
+	// First call stats disk and populates short negative ENOENT cache.
+	if got, err := mgr.currentManifest(); err != nil || got != nil {
+		t.Fatalf("currentManifest empty = (%v, %v), want (nil, nil)", got, err)
+	}
+	if mgr.absentCheckNanos.Load() == 0 {
+		t.Fatal("expected absentCheckNanos populated after ENOENT")
+	}
+	// Second immediate call hits negative fast path without error.
+	if got, err := mgr.currentManifest(); err != nil || got != nil {
+		t.Fatalf("currentManifest cached ENOENT = (%v, %v), want (nil, nil)", got, err)
+	}
+
+	// Publishing a manifest in-process must be IMMEDIATELY visible on the SAME
+	// live manager (zero TTL lag).
+	manifest := &Manifest{
+		Version:        ManifestVersion,
+		VisibleTxStart: 0,
+		VisibleTxEnd:   0,
+		Segments:       nil,
+	}
+	if err := PublishManifest(dir, manifest); err != nil {
+		t.Fatalf("PublishManifest: %v", err)
+	}
+	if got, err := mgr.currentManifest(); err != nil || got == nil {
+		t.Fatalf("same manager currentManifest after PublishManifest = (%v, %v), want non-nil", got, err)
+	}
+	if !mgr.hasManifest.Load() {
+		t.Fatal("expected hasManifest=true after manifest published")
+	}
+
+	// Removing manifest clears hasManifest and returns nil cleanly.
+	manifestBytes, err := os.ReadFile(filepath.Join(dir, ManifestFile))
+	if err != nil {
+		t.Fatalf("read manifest bytes: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, ManifestFile)); err != nil {
+		t.Fatalf("remove manifest: %v", err)
+	}
+	if got, err := mgr.currentManifest(); err != nil || got != nil {
+		t.Fatalf("currentManifest after remove = (%v, %v), want (nil, nil)", got, err)
+	}
+	if mgr.hasManifest.Load() {
+		t.Fatal("expected hasManifest=false after manifest removed")
+	}
+	// Populate absent cache again.
+	if got, err := mgr.currentManifest(); err != nil || got != nil {
+		t.Fatalf("currentManifest second ENOENT = (%v, %v), want (nil, nil)", got, err)
+	}
+
+	// Simulate an external snapshot installation followed by an independent
+	// disk-based pruner calling LoadProductionManifestReadOnly: the SAME live
+	// manager must observe the manifest immediately before any hot deletion.
+	if err := os.WriteFile(filepath.Join(dir, ManifestFile), manifestBytes, 0o600); err != nil {
+		t.Fatalf("write external manifest: %v", err)
+	}
+	if loaded, err := LoadProductionManifestReadOnly(dir); err != nil || loaded == nil {
+		t.Fatalf("LoadProductionManifestReadOnly = (%v, %v), want non-nil", loaded, err)
+	}
+	if got, err := mgr.currentManifest(); err != nil || got == nil {
+		t.Fatalf("same manager currentManifest after external install + pruner read = (%v, %v), want non-nil", got, err)
+	}
+}

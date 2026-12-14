@@ -27,6 +27,9 @@ EnvironmentFile=-/etc/gtron/snapshot.env
 # Go runtime
 Environment=GOMEMLIMIT=8GiB
 Environment=GOGC=100
+# Cap glibc malloc arenas so Pebble manual.New (C.calloc) does not fragment
+# across 8*vCPU 64 MiB arenas, keeping RSS bounded and preserving OS page cache.
+Environment=MALLOC_ARENA_MAX=2
 
 # Async commit pipeline
 Environment=GTRON_ASYNC_COMMIT_DEPTH=4

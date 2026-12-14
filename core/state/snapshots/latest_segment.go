@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
@@ -39,11 +41,24 @@ type LatestSegment struct {
 	Entries   []LatestEntry      `json:"entries"`
 }
 
+const manifestAbsentStatTTL = 250 * time.Millisecond
+
+var manifestMonotonicOrigin = time.Now()
+
+func manifestMonotonicNanos() int64 {
+	// Shift by +1 so zero remains the unset sentinel.
+	return int64(time.Since(manifestMonotonicOrigin)) + 1
+}
+
 type Manager struct {
 	dir                    string
+	manifestPath           string
 	mu                     sync.RWMutex
 	manifest               *Manifest
 	manifestInfo           os.FileInfo
+	hasManifest            atomic.Bool
+	absentCheckNanos       atomic.Int64
+	absentCheckEpoch       atomic.Uint64
 	pinned                 bool
 	cache                  map[string]*LatestSegment
 	chainVerificationCache *ChainFreezerVerificationCache
@@ -1226,14 +1241,17 @@ func OpenManagerWithChainVerificationCache(dir string, verificationCache *ChainF
 	if verificationCache == nil {
 		verificationCache = NewChainFreezerVerificationCache(dir)
 	}
-	return &Manager{
+	mgr := &Manager{
 		dir:                    dir,
+		manifestPath:           filepath.Join(dir, ManifestFile),
 		manifest:               manifestLookupView(manifest),
 		manifestInfo:           info,
 		cache:                  make(map[string]*LatestSegment),
 		chainVerificationCache: verificationCache,
 		txRangeBoundsCache:     newStateTxRangeBoundsCache(stateTxRangeBoundsCacheMaxEntries),
-	}, nil
+	}
+	mgr.hasManifest.Store(mgr.manifest != nil || mgr.manifestInfo != nil)
+	return mgr, nil
 }
 
 func OpenPinnedManager(dir string, manifest *Manifest) (*Manager, error) {
@@ -1652,17 +1670,43 @@ func (m *Manager) currentManifest() (*Manifest, error) {
 		m.mu.RUnlock()
 		return manifest, nil
 	}
-	path := filepath.Join(m.dir, ManifestFile)
+	epochBefore := manifestVisibilityEpoch.Load()
+	if !m.hasManifest.Load() {
+		if lastNanos := m.absentCheckNanos.Load(); lastNanos != 0 &&
+			m.absentCheckEpoch.Load() == epochBefore {
+			elapsed := manifestMonotonicNanos() - lastNanos
+			if elapsed >= 0 && elapsed < int64(manifestAbsentStatTTL) {
+				return nil, nil
+			}
+		}
+	}
+	path := m.manifestPath
+	if path == "" {
+		path = filepath.Join(m.dir, ManifestFile)
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			if !m.hasManifest.Load() {
+				if manifestVisibilityEpoch.Load() == epochBefore {
+					m.absentCheckEpoch.Store(epochBefore)
+					m.absentCheckNanos.Store(manifestMonotonicNanos())
+					if manifestVisibilityEpoch.Load() != epochBefore {
+						m.absentCheckNanos.Store(0)
+					}
+				}
+				return nil, nil
+			}
 			m.mu.Lock()
+			hadManifest := m.manifest != nil || m.manifestInfo != nil
 			m.setManifestLocked(nil, nil)
 			immCache := m.immutableReadCache
 			txBoundsCache := m.txRangeBoundsCache
 			m.mu.Unlock()
-			immCache.PruneToManifest(nil)
-			txBoundsCache.pruneToManifest(nil)
+			if hadManifest {
+				immCache.PruneToManifest(nil)
+				txBoundsCache.pruneToManifest(nil)
+			}
 			return nil, nil
 		}
 		return nil, err
@@ -1744,6 +1788,11 @@ func sameManifestFile(a, b os.FileInfo) bool {
 func (m *Manager) setManifestLocked(manifest *Manifest, info os.FileInfo) {
 	m.manifest = manifestLookupView(manifest)
 	m.manifestInfo = info
+	has := m.manifest != nil || m.manifestInfo != nil
+	m.hasManifest.Store(has)
+	if has {
+		m.absentCheckNanos.Store(0)
+	}
 	m.pruneInactiveLatestCacheLocked()
 }
 

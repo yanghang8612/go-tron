@@ -14,30 +14,63 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 )
 
+const maxPooledTransactionIndexBucketBytes = 256 << 10
+
+var transactionIndexBucketBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 4096)
+		return &b
+	},
+}
+
+func acquireTransactionIndexBucketBuf(size int) (*[]byte, []byte) {
+	if size > maxPooledTransactionIndexBucketBytes {
+		return nil, make([]byte, size)
+	}
+	bufPtr := transactionIndexBucketBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	if cap(buf) < size {
+		buf = make([]byte, size)
+		*bufPtr = buf
+	} else {
+		buf = buf[:size]
+	}
+	return bufPtr, buf
+}
+
+func releaseTransactionIndexBucketBuf(bufPtr *[]byte) {
+	if bufPtr == nil || cap(*bufPtr) > maxPooledTransactionIndexBucketBytes {
+		return
+	}
+	*bufPtr = (*bufPtr)[:0]
+	transactionIndexBucketBufPool.Put(bufPtr)
+}
+
 const (
-	transactionIndexMagic               = "gtxi0001"
-	transactionIndexVersionV2           = uint32(2)
-	transactionIndexVersionV3           = uint32(3)
-	transactionIndexVersion             = transactionIndexVersionV3
-	transactionIndexHeaderSize          = uint32(128)
-	transactionIndexBucketHeaderSize    = uint64(16)
-	transactionIndexV3BucketHeaderSize  = uint64(8)
-	transactionIndexDefaultPrefixBits   = uint32(20)
-	transactionIndexFingerprintBits     = uint32(64)
-	transactionIndexMinPrefixBits       = uint32(8)
-	transactionIndexMaxPrefixBits       = uint32(24)
-	transactionIndexAdaptiveMinBits     = uint32(12)
-	transactionIndexTargetBucketRows    = uint64(64)
-	transactionIndexMaxBucketRows       = uint64(1 << 20)
-	transactionIndexDirectoryEntryBytes = uint64(8)
+	transactionIndexMagic                = "gtxi0001"
+	transactionIndexVersionV2            = uint32(2)
+	transactionIndexVersionV3            = uint32(3)
+	transactionIndexVersion              = transactionIndexVersionV3
+	transactionIndexHeaderSize           = uint32(128)
+	transactionIndexBucketHeaderSize     = uint64(16)
+	transactionIndexV3BucketHeaderSize   = uint64(8)
+	transactionIndexDefaultPrefixBits    = uint32(20)
+	transactionIndexFingerprintBits      = uint32(64)
+	transactionIndexMinPrefixBits        = uint32(8)
+	transactionIndexMaxPrefixBits        = uint32(24)
+	transactionIndexAdaptiveMinBits      = uint32(12)
+	transactionIndexTargetBucketRows     = uint64(64)
+	transactionIndexMaxBucketRows        = uint64(1 << 20)
+	transactionIndexDirectoryEntryBytes  = uint64(8)
 	transactionIndexV3RawLocationOrdBits = uint32(31)
 	transactionIndexV3MaxPackedBlockBits = uint32(47)
 	transactionIndexV3MaxPackedOrdBits   = uint32(16)
-	transactionIndexV3RowsMask          = uint32((1 << 21) - 1)
-	transactionLocationMarker           = uint64(1) << 63
-	transactionLocationOrdinalBits      = uint64(16)
+	transactionIndexV3RowsMask           = uint32((1 << 21) - 1)
+	transactionLocationMarker            = uint64(1) << 63
+	transactionLocationOrdinalBits       = uint64(16)
 )
 
 var transactionIndexCRC = crc32.MakeTable(crc32.Castagnoli)
@@ -630,7 +663,10 @@ func (r *TransactionIndexRun) Candidates(hash [32]byte) ([]uint64, error) {
 	}
 	if r.version == transactionIndexVersionV3 {
 		prefix, suffix := transactionIndexV3PrefixSuffix(hash, r.prefixBits)
-		fpData, locData, rows, blockBits, ordBits, err := r.readEncodedV3Bucket(prefix)
+		bufPtr, fpData, locData, rows, blockBits, ordBits, err := r.readEncodedV3BucketPooled(prefix)
+		if bufPtr != nil {
+			defer releaseTransactionIndexBucketBuf(bufPtr)
+		}
 		if err != nil || rows == 0 {
 			return nil, err
 		}
@@ -656,7 +692,10 @@ func (r *TransactionIndexRun) Candidates(hash [32]byte) ([]uint64, error) {
 		return result, nil
 	}
 	prefix, fingerprint := transactionIndexPrefixFingerprint(hash, r.prefixBits)
-	fingerprints, locations, width, err := r.readEncodedBucket(prefix)
+	bufPtr, fingerprints, locations, width, err := r.readEncodedBucketPooled(prefix)
+	if bufPtr != nil {
+		defer releaseTransactionIndexBucketBuf(bufPtr)
+	}
 	if err != nil || len(fingerprints) == 0 {
 		return nil, err
 	}
@@ -755,17 +794,43 @@ func (r *TransactionIndexRun) readEncodedBucket(prefix uint32) ([]byte, []byte, 
 	return r.readEncodedBucketBounds(start, end)
 }
 
+func (r *TransactionIndexRun) readEncodedBucketPooled(prefix uint32) (*[]byte, []byte, []byte, int, error) {
+	start, end, err := r.bucketBounds(prefix)
+	if err != nil || start == end {
+		return nil, nil, nil, 0, err
+	}
+	return r.readEncodedBucketBoundsPooled(start, end)
+}
+
 func (r *TransactionIndexRun) readEncodedBucketBounds(start, end uint64) ([]byte, []byte, int, error) {
+	_, fp, loc, width, err := r.readEncodedBucketBoundsInto(start, end, false)
+	return fp, loc, width, err
+}
+
+func (r *TransactionIndexRun) readEncodedBucketBoundsPooled(start, end uint64) (*[]byte, []byte, []byte, int, error) {
+	return r.readEncodedBucketBoundsInto(start, end, true)
+}
+
+func (r *TransactionIndexRun) readEncodedBucketBoundsInto(start, end uint64, pooled bool) (*[]byte, []byte, []byte, int, error) {
 	span := end - start
 	if span < transactionIndexBucketHeaderSize {
-		return nil, nil, 0, errors.New("transaction index: invalid bucket span")
+		return nil, nil, nil, 0, errors.New("transaction index: invalid bucket span")
 	}
 	if span > transactionIndexBucketHeaderSize+transactionIndexMaxBucketRows*16 || span > uint64(^uint(0)>>1) {
-		return nil, nil, 0, errors.New("transaction index: bucket exceeds safety limit")
+		return nil, nil, nil, 0, errors.New("transaction index: bucket exceeds safety limit")
 	}
-	data := make([]byte, int(span))
+	var (
+		bufPtr *[]byte
+		data   []byte
+	)
+	if pooled {
+		bufPtr, data = acquireTransactionIndexBucketBuf(int(span))
+	} else {
+		data = make([]byte, int(span))
+	}
 	if _, err := r.file.ReadAt(data, int64(start)); err != nil {
-		return nil, nil, 0, err
+		releaseTransactionIndexBucketBuf(bufPtr)
+		return nil, nil, nil, 0, err
 	}
 	encodedCount := binary.BigEndian.Uint32(data[:4])
 	width := 8
@@ -775,31 +840,37 @@ func (r *TransactionIndexRun) readEncodedBucketBounds(start, end uint64) ([]byte
 		rows = uint64(encodedCount & ((1 << 28) - 1))
 	}
 	if width < 1 || width > 8 || rows == 0 || rows > transactionIndexMaxBucketRows || span-transactionIndexBucketHeaderSize != rows*uint64(8+width) {
-		return nil, nil, 0, errors.New("transaction index: invalid location width/span")
+		releaseTransactionIndexBucketBuf(bufPtr)
+		return nil, nil, nil, 0, errors.New("transaction index: invalid location width/span")
 	}
 	header := data[:transactionIndexBucketHeaderSize]
 	if crc32.Checksum(header[:12], transactionIndexCRC) != binary.BigEndian.Uint32(header[12:16]) {
-		return nil, nil, 0, errors.New("transaction index: bucket header checksum mismatch")
+		releaseTransactionIndexBucketBuf(bufPtr)
+		return nil, nil, nil, 0, errors.New("transaction index: bucket header checksum mismatch")
 	}
 	if (r.version == 1 && uint64(binary.BigEndian.Uint32(header[:4])) != rows) || (r.version == transactionIndexVersionV2 && uint64(binary.BigEndian.Uint32(header[:4])&((1<<28)-1)) != rows) {
-		return nil, nil, 0, errors.New("transaction index: bucket row count mismatch")
+		releaseTransactionIndexBucketBuf(bufPtr)
+		return nil, nil, nil, 0, errors.New("transaction index: bucket row count mismatch")
 	}
 	fingerprintData := data[transactionIndexBucketHeaderSize : transactionIndexBucketHeaderSize+rows*8]
 	locationData := data[transactionIndexBucketHeaderSize+rows*8:]
 	if crc32.Checksum(fingerprintData, transactionIndexCRC) != binary.BigEndian.Uint32(header[4:8]) {
-		return nil, nil, 0, errors.New("transaction index: fingerprint checksum mismatch")
+		releaseTransactionIndexBucketBuf(bufPtr)
+		return nil, nil, nil, 0, errors.New("transaction index: fingerprint checksum mismatch")
 	}
 	if crc32.Checksum(locationData, transactionIndexCRC) != binary.BigEndian.Uint32(header[8:12]) {
-		return nil, nil, 0, errors.New("transaction index: location checksum mismatch")
+		releaseTransactionIndexBucketBuf(bufPtr)
+		return nil, nil, nil, 0, errors.New("transaction index: location checksum mismatch")
 	}
 	for i := 1; i < int(rows); i++ {
 		previous := binary.BigEndian.Uint64(fingerprintData[(i-1)*8 : i*8])
 		current := binary.BigEndian.Uint64(fingerprintData[i*8 : (i+1)*8])
 		if current < previous {
-			return nil, nil, 0, errors.New("transaction index: unsorted fingerprints")
+			releaseTransactionIndexBucketBuf(bufPtr)
+			return nil, nil, nil, 0, errors.New("transaction index: unsorted fingerprints")
 		}
 	}
-	return fingerprintData, locationData, width, nil
+	return bufPtr, fingerprintData, locationData, width, nil
 }
 
 func (r *TransactionIndexRun) readEncodedV3Bucket(prefix uint32) ([]byte, []byte, int, uint32, uint32, error) {
@@ -810,31 +881,60 @@ func (r *TransactionIndexRun) readEncodedV3Bucket(prefix uint32) ([]byte, []byte
 	return r.readEncodedV3BucketBounds(start, end)
 }
 
+func (r *TransactionIndexRun) readEncodedV3BucketPooled(prefix uint32) (*[]byte, []byte, []byte, int, uint32, uint32, error) {
+	start, end, err := r.bucketBounds(prefix)
+	if err != nil || start == end {
+		return nil, nil, nil, 0, 0, 0, err
+	}
+	return r.readEncodedV3BucketBoundsPooled(start, end)
+}
+
 func (r *TransactionIndexRun) readEncodedV3BucketBounds(start, end uint64) ([]byte, []byte, int, uint32, uint32, error) {
+	_, fp, loc, rows, blockBits, ordBits, err := r.readEncodedV3BucketBoundsInto(start, end, false)
+	return fp, loc, rows, blockBits, ordBits, err
+}
+
+func (r *TransactionIndexRun) readEncodedV3BucketBoundsPooled(start, end uint64) (*[]byte, []byte, []byte, int, uint32, uint32, error) {
+	return r.readEncodedV3BucketBoundsInto(start, end, true)
+}
+
+func (r *TransactionIndexRun) readEncodedV3BucketBoundsInto(start, end uint64, pooled bool) (*[]byte, []byte, []byte, int, uint32, uint32, error) {
 	span := end - start
 	if span < transactionIndexV3BucketHeaderSize {
-		return nil, nil, 0, 0, 0, errors.New("transaction index: invalid bucket span")
+		return nil, nil, nil, 0, 0, 0, errors.New("transaction index: invalid bucket span")
 	}
 	if span > transactionIndexV3BucketHeaderSize+transactionIndexMaxBucketRows*15 || span > uint64(^uint(0)>>1) {
-		return nil, nil, 0, 0, 0, errors.New("transaction index: bucket exceeds safety limit")
+		return nil, nil, nil, 0, 0, 0, errors.New("transaction index: bucket exceeds safety limit")
 	}
-	data := make([]byte, int(span))
+	var (
+		bufPtr *[]byte
+		data   []byte
+	)
+	if pooled {
+		bufPtr, data = acquireTransactionIndexBucketBuf(int(span))
+	} else {
+		data = make([]byte, int(span))
+	}
 	if _, err := r.file.ReadAt(data, int64(start)); err != nil {
-		return nil, nil, 0, 0, 0, err
+		releaseTransactionIndexBucketBuf(bufPtr)
+		return nil, nil, nil, 0, 0, 0, err
 	}
 	if transactionIndexV3BucketCRC(data[0:4], data[8:]) != binary.BigEndian.Uint32(data[4:8]) {
-		return nil, nil, 0, 0, 0, errors.New("transaction index: bucket checksum mismatch")
+		releaseTransactionIndexBucketBuf(bufPtr)
+		return nil, nil, nil, 0, 0, 0, errors.New("transaction index: bucket checksum mismatch")
 	}
 	meta := binary.BigEndian.Uint32(data[0:4])
 	rows := uint64(meta & transactionIndexV3RowsMask)
 	ordBits := (meta >> 21) & 0x1F
 	blockBits := (meta >> 26) & 0x3F
 	if rows == 0 || rows > transactionIndexMaxBucketRows {
-		return nil, nil, 0, 0, 0, errors.New("transaction index: invalid bucket row count")
+		releaseTransactionIndexBucketBuf(bufPtr)
+		return nil, nil, nil, 0, 0, 0, errors.New("transaction index: invalid bucket row count")
 	}
 	rawLoc := ordBits == transactionIndexV3RawLocationOrdBits && blockBits == 0
 	if !rawLoc && (ordBits > transactionIndexV3MaxPackedOrdBits || blockBits > transactionIndexV3MaxPackedBlockBits) {
-		return nil, nil, 0, 0, 0, errors.New("transaction index: invalid location bit width")
+		releaseTransactionIndexBucketBuf(bufPtr)
+		return nil, nil, nil, 0, 0, 0, errors.New("transaction index: invalid location bit width")
 	}
 	fpBytes, fpOK := bitPackedBytes(rows, r.fingerprintBits)
 	var locBytes uint64
@@ -845,25 +945,29 @@ func (r *TransactionIndexRun) readEncodedV3BucketBounds(start, end uint64) ([]by
 		locBytes, locOK = bitPackedBytes(rows, blockBits+ordBits)
 	}
 	if !fpOK || !locOK || span-transactionIndexV3BucketHeaderSize != fpBytes+locBytes {
-		return nil, nil, 0, 0, 0, errors.New("transaction index: invalid location width/span")
+		releaseTransactionIndexBucketBuf(bufPtr)
+		return nil, nil, nil, 0, 0, 0, errors.New("transaction index: invalid location width/span")
 	}
 	fpData := data[transactionIndexV3BucketHeaderSize : transactionIndexV3BucketHeaderSize+fpBytes]
 	locData := data[transactionIndexV3BucketHeaderSize+fpBytes:]
 	if !checkTrailingZeroBits(fpData, rows*uint64(r.fingerprintBits)) {
-		return nil, nil, 0, 0, 0, errors.New("transaction index: nonzero fingerprint padding")
+		releaseTransactionIndexBucketBuf(bufPtr)
+		return nil, nil, nil, 0, 0, 0, errors.New("transaction index: nonzero fingerprint padding")
 	}
 	if !rawLoc && !checkTrailingZeroBits(locData, rows*uint64(blockBits+ordBits)) {
-		return nil, nil, 0, 0, 0, errors.New("transaction index: nonzero location padding")
+		releaseTransactionIndexBucketBuf(bufPtr)
+		return nil, nil, nil, 0, 0, 0, errors.New("transaction index: nonzero location padding")
 	}
 	var previous uint64
 	for i := 0; i < int(rows); i++ {
 		current := readBitPackedUint64(fpData, uint64(i)*uint64(r.fingerprintBits), r.fingerprintBits)
 		if i > 0 && current < previous {
-			return nil, nil, 0, 0, 0, errors.New("transaction index: unsorted fingerprints")
+			releaseTransactionIndexBucketBuf(bufPtr)
+			return nil, nil, nil, 0, 0, 0, errors.New("transaction index: unsorted fingerprints")
 		}
 		previous = current
 	}
-	return fpData, locData, int(rows), blockBits, ordBits, nil
+	return bufPtr, fpData, locData, int(rows), blockBits, ordBits, nil
 }
 
 func visitTransactionIndexEntries(iterate TransactionIndexIterator, prefixBits uint32, visit func(uint32, uint64, TransactionIndexEntry) error) error {

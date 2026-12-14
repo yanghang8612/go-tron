@@ -822,10 +822,28 @@ type chainIndexSinceReader interface {
 // appears at or after minBlock, skipping ancient tx-index runs and cold
 // chain-index segments strictly below minBlock.
 func ReadTransactionIndexSinceStrict(db *ChainDB, txHash []byte, minBlock uint64) (uint64, bool, error) {
+	return ReadTransactionIndexSinceStrictWithCursor(db, nil, txHash, minBlock)
+}
+
+// ReadTransactionIndexSinceStrictWithCursor matches ReadTransactionIndexSinceStrict
+// while allowing callers processing a batch of lookups to reuse a hot `tx-`
+// snapshot-scoped point-read cursor instead of creating a fresh DB iterator per
+// transaction.
+func ReadTransactionIndexSinceStrictWithCursor(db *ChainDB, txCursor pointread.Cursor, txHash []byte, minBlock uint64) (uint64, bool, error) {
 	if err := validateTransactionHashKey(txHash, "read transaction index"); err != nil {
 		return 0, false, err
 	}
-	if num, ok, err := readHotTransactionIndexStrict(db, txHash); err != nil || ok {
+	var (
+		num uint64
+		ok  bool
+		err error
+	)
+	if txCursor != nil {
+		num, _, _, ok, err = readHotTransactionLocationWithCursorStrict(txCursor, txHash)
+	} else {
+		num, ok, err = readHotTransactionIndexStrict(db, txHash)
+	}
+	if err != nil || ok {
 		return num, ok, err
 	}
 	var ancientCoverage uint64
@@ -1023,11 +1041,57 @@ func readHotTransactionIndexStrict(db ethdb.KeyValueReader, txHash []byte) (uint
 	return blockNum, ok, err
 }
 
+func decodeHotTransactionLocationStrict(txHash, data []byte) (uint64, int, bool, bool, error) {
+	if len(data) != 8 {
+		return 0, 0, false, true, fmt.Errorf("rawdb: transaction index %x has length %d, want 8", txHash, len(data))
+	}
+	location := binary.BigEndian.Uint64(data)
+	ordinal, hasOrdinal := transactionIndexLocationOrdinal(location)
+	return transactionIndexLocationBlock(location), ordinal, hasOrdinal, true, nil
+}
+
+func txKeyInto(buf []byte, txHash []byte) []byte {
+	need := len(txPrefix) + len(txHash)
+	if need <= len(buf) {
+		n := copy(buf, txPrefix)
+		copy(buf[n:], txHash)
+		return buf[:need]
+	}
+	return txKey(txHash)
+}
+
+func readHotTransactionLocationWithCursorStrict(txCursor pointread.Cursor, txHash []byte) (uint64, int, bool, bool, error) {
+	var keyBuf [64]byte
+	key := txKeyInto(keyBuf[:], txHash)
+	var (
+		raw    [8]byte
+		valLen int
+	)
+	exists, err := txCursor.View(key, func(data []byte) error {
+		valLen = len(data)
+		if valLen == len(raw) {
+			copy(raw[:], data)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, 0, false, false, err
+	}
+	if !exists {
+		return 0, 0, false, false, nil
+	}
+	if valLen != len(raw) {
+		return 0, 0, false, true, fmt.Errorf("rawdb: transaction index %x has length %d, want 8", txHash, valLen)
+	}
+	return decodeHotTransactionLocationStrict(txHash, raw[:])
+}
+
 func readHotTransactionLocationStrict(db ethdb.KeyValueReader, txHash []byte) (uint64, int, bool, bool, error) {
 	if db == nil {
 		return 0, 0, false, false, fmt.Errorf("rawdb: nil database during read transaction index")
 	}
-	key := txKey(txHash)
+	var keyBuf [64]byte
+	key := txKeyInto(keyBuf[:], txHash)
 	var (
 		data   []byte
 		exists bool
@@ -1052,12 +1116,7 @@ func readHotTransactionLocationStrict(db ethdb.KeyValueReader, txHash []byte) (u
 	if !exists {
 		return 0, 0, false, false, nil
 	}
-	if len(data) != 8 {
-		return 0, 0, false, true, fmt.Errorf("rawdb: transaction index %x has length %d, want 8", txHash, len(data))
-	}
-	location := binary.BigEndian.Uint64(data)
-	ordinal, hasOrdinal := transactionIndexLocationOrdinal(location)
-	return transactionIndexLocationBlock(location), ordinal, hasOrdinal, true, nil
+	return decodeHotTransactionLocationStrict(txHash, data)
 }
 
 // HasAnyTransactionInfo reports whether any legacy per-tx `ti-*` receipt row

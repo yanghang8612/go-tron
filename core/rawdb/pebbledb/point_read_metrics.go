@@ -30,6 +30,10 @@ var commitmentPointReadMetrics = newPointReadMetrics("")
 // separate so adding read-ahead cannot contaminate commitment comparisons.
 var statePrefetchPointReadMetrics = newPointReadMetricsWithPrefix("blockbuffer/state_prefetch/pebble/")
 
+// Transaction-index precheck cursors use the dedicated `tx-` prefix. Keep their
+// I/O separate from commitment parent metrics.
+var txIndexPointReadMetrics = newPointReadMetricsWithPrefix("blockbuffer/tx_index/pebble/")
+
 func newPointReadMetrics(namespace string) *pointReadMetrics {
 	return newPointReadMetricsWithPrefix(namespace + "blockbuffer/commitment_parent/pebble/")
 }

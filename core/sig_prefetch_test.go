@@ -14,6 +14,7 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/rawdb/pebbledb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -1215,5 +1216,69 @@ func TestPendingTxIndexOrderedPruneRemoveRewindAndOutOfOrder(t *testing.T) {
 	idx.PruneUpTo(300)
 	if !idx.ordered || len(idx.byBlock) != 0 || len(idx.txBlock) != 0 {
 		t.Fatalf("expected full drain to restore ordered=true, ordered=%v byBlock=%d txBlock=%d", idx.ordered, len(idx.byBlock), len(idx.txBlock))
+	}
+}
+
+func TestStartSignaturePrewarmWithPointReadCursor(t *testing.T) {
+	hot, err := pebbledb.New(t.TempDir(), 16, 64, "", false, pebbledb.Options{})
+	if err != nil {
+		t.Fatalf("open hot pebble: %v", err)
+	}
+	defer hot.Close()
+	hist, err := pebbledb.New(t.TempDir(), 16, 64, "", false, pebbledb.Options{})
+	if err != nil {
+		t.Fatalf("open history pebble: %v", err)
+	}
+	defer hist.Close()
+
+	cdb := rawdb.NewChainDB(rawdb.NewDirectHistoryStore(hot, hist), nil)
+	const txCount = 32
+	pbTxs := make([]*corepb.Transaction, txCount)
+	hashes := make([]tcommon.Hash, txCount)
+	for i := 0; i < txCount; i++ {
+		pbTxs[i] = &corepb.Transaction{
+			RawData: &corepb.TransactionRaw{Timestamp: int64(1000 + i)},
+		}
+		hashes[i] = types.NewTransactionFromPB(pbTxs[i]).Hash()
+	}
+	// Persist half in hot tx-index so cursor hits and misses are both exercised.
+	for i := 0; i < txCount; i += 2 {
+		if err := rawdb.WriteTransactionIndex(cdb, hashes[i][:], uint64(50+i)); err != nil {
+			t.Fatalf("WriteTransactionIndex: %v", err)
+		}
+	}
+	blk := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 500},
+		},
+		Transactions: pbTxs,
+	})
+
+	var pending pendingTxIndex
+	var closed atomic.Bool
+	run := startBlockSignaturePrewarmWithDupPrecheck([]*types.Block{blk}, nil, cdb, &pending, &closed)
+	if run == nil {
+		t.Fatal("expected non-nil SignaturePrewarmRun")
+	}
+	run.Wait()
+
+	slots, _ := run.txDupForBlock(blk, nil)
+	if len(slots) != txCount {
+		t.Fatalf("dup slots = %d, want %d", len(slots), txCount)
+	}
+	for i := range slots {
+		slot := &slots[i]
+		if slot.hash != hashes[i] {
+			t.Fatalf("slot[%d] hash mismatch", i)
+		}
+		if i%2 == 0 {
+			if slot.state.Load() != txDupPrecheckHit || slot.foundBlock != uint64(50+i) {
+				t.Fatalf("slot[%d] = (state=%d, block=%d), want (hit, %d)", i, slot.state.Load(), slot.foundBlock, 50+i)
+			}
+		} else {
+			if slot.state.Load() != txDupPrecheckMiss {
+				t.Fatalf("slot[%d] state = %d, want miss", i, slot.state.Load())
+			}
+		}
 	}
 }

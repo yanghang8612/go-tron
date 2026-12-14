@@ -112,7 +112,11 @@ func manifestCacheConfiguredBudget() (uint64, error) {
 }
 
 func loadManifestFile(dir string, production bool) (*Manifest, error) {
-	return loadManifestFileMode(dir, production, false, nil)
+	m, err := loadManifestFileMode(dir, production, false, nil)
+	if err == nil && m != nil {
+		manifestVisibilityEpoch.Add(1)
+	}
+	return m, err
 }
 
 // loadProductionManifestReadOnly may borrow the cache's immutable generation.
@@ -121,7 +125,11 @@ func loadManifestFile(dir string, production bool) (*Manifest, error) {
 // resident pointer, never its contents, so an older borrowed view stays valid.
 // Every load still authenticates all current file bytes, including cache hits.
 func loadProductionManifestReadOnly(dir string) (*Manifest, error) {
-	return loadManifestFileMode(dir, true, true, nil)
+	m, err := loadManifestFileMode(dir, true, true, nil)
+	if err == nil && m != nil {
+		manifestVisibilityEpoch.Add(1)
+	}
+	return m, err
 }
 
 // LoadProductionManifestReadOnly returns the cached immutable Manifest for a
