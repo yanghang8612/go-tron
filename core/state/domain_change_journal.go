@@ -834,6 +834,9 @@ func (s *StateDB) publishDomainChangesSince(publisher StateDomainChangePublisher
 	if s.copiedUnpublishedUnreplayable {
 		return fmt.Errorf("state domain change capture: cannot publish across unreplayable pre-copy disabled-capture or detached versioned-reader mutation")
 	}
+	if s.hasUnflushedAtomicScopeHeritage() {
+		return fmt.Errorf("state domain change capture: cannot publish history from copy derived from an unflushed, pending, or mutated standalone atomic commit scope")
+	}
 	if s.changeSet.invalidTxNumErr != nil {
 		return s.changeSet.invalidTxNumErr
 	}
@@ -2777,6 +2780,9 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 	}
 	if !forPreview && s.copiedUnpublishedUnreplayable {
 		return nil, fmt.Errorf("state domain change capture: cannot publish across unreplayable pre-copy disabled-capture or detached versioned-reader mutation")
+	}
+	if !forPreview && s.hasUnflushedAtomicScopeHeritage() {
+		return nil, fmt.Errorf("state domain change capture: cannot publish history from copy derived from an unflushed, pending, or mutated standalone atomic commit scope")
 	}
 	if !forPreview && s.changeSet.invalidTxNumErr != nil {
 		return nil, s.changeSet.invalidTxNumErr

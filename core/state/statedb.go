@@ -2820,6 +2820,35 @@ func (s *StateDB) SetAccountKVIndexStore(store interface {
 	s.accountKVIndexStore = store
 }
 
+// hasUnflushedAtomicScopeHeritage reports whether this copy originated from an
+// unflushed or pending standalone atomic commit scope, or currently borrows a
+// scope whose private buffer has pending, unflushed, or post-copy commits.
+func (s *StateDB) hasUnflushedAtomicScopeHeritage() bool {
+	if s == nil {
+		return false
+	}
+	if s.copiedFromUnflushedAtomicScope {
+		return true
+	}
+	if !s.borrowedAtomicBuffer {
+		return false
+	}
+	checkBorrowedScope := func(r *commitScopeLatestReader) bool {
+		return r != nil && r.atomicScope != nil && r.atomicScope != s.activeAtomicScope &&
+			(r.atomicScope.atomicPending || r.atomicScope.atomicUnflushed || r.atomicScope.commits != s.borrowedAtomicCommits)
+	}
+	if reader, ok := s.accountKVLatestReader.(*commitScopeLatestReader); ok && checkBorrowedScope(reader) {
+		return true
+	}
+	if iter, ok := s.accountKVLatestIterator.(*commitScopeLatestReader); ok && checkBorrowedScope(iter) {
+		return true
+	}
+	if flr, ok := s.flatLatestReader.(*commitScopeLatestReader); ok && checkBorrowedScope(flr) {
+		return true
+	}
+	return false
+}
+
 func (s *StateDB) clearLegacyStorageRowCache() {
 	if s == nil {
 		return
@@ -4036,10 +4065,11 @@ func (s *StateDB) setDomainChangeSetWriterRangeInternal(writer ethdb.KeyValueWri
 			s.domainCaptureReconstructPending = true
 			s.domainCaptureReconstructStartMark = cp.publishedMark
 		}
-	} else if !keepNoJournal && implicitInitErr == nil && (s.hasAnyCopiedUnpublishedHistory() || (hasSurvivingNoJournal && s.journal.length() > 0)) {
-		// R22-P1-03 / R26-P1-03: Unconsumed no-journal inputs coexisting with
-		// surviving journal entries OR inherited pre-copy unpublished history
-		// require reconstruction from mark 0 before commit.
+	} else if !keepNoJournal && implicitInitErr == nil && (s.hasAnyCopiedUnpublishedHistory() || ((hasSurvivingNoJournal || s.copiedFromTemporalCapture) && s.journal.length() > 0)) {
+		// R22-P1-03 / R26-P1-03 / R29-P2-01: Unconsumed no-journal inputs or
+		// pre-capture journal entries on a temporal-capture copy, OR inherited
+		// pre-copy unpublished history, require reconstruction from mark 0
+		// before commit.
 		s.domainCaptureReconstructPending = true
 		s.domainCaptureReconstructStartMark = 0
 	}
@@ -8915,7 +8945,7 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 	if !s.borrowedAtomicBuffer && s.activeAtomicScope != nil {
 		borrowedCommits = s.activeAtomicScope.commits
 	}
-	copiedUnflushedAtomic := s.copiedFromUnflushedAtomicScope ||
+	copiedUnflushedAtomic := s.hasUnflushedAtomicScopeHeritage() ||
 		(s.activeAtomicScope != nil && (s.activeAtomicScope.atomicPending || s.activeAtomicScope.atomicUnflushed))
 	cp := &StateDB{
 		db:                                 s.db,
@@ -10540,8 +10570,8 @@ func (s *StateDB) CommitWithStatsOptions(opts CommitOptions) (tcommon.Hash, Comm
 }
 
 func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope) (hashRet tcommon.Hash, statsRet CommitStats, retErr error) {
-	if s.copiedFromUnflushedAtomicScope {
-		return tcommon.Hash{}, CommitStats{}, errors.New("state commit blocked: copy was taken from an unflushed or pending standalone atomic commit scope; reopen StateDB from durable parent")
+	if s.hasUnflushedAtomicScopeHeritage() {
+		return tcommon.Hash{}, CommitStats{}, errors.New("state commit blocked: copy was taken from an unflushed, pending, or mutated standalone atomic commit scope; reopen StateDB from durable parent")
 	}
 	if s.borrowedAtomicBuffer {
 		return tcommon.Hash{}, CommitStats{}, errors.New("state commit blocked: copy borrows parent standalone commit scope buffer; install an independent index store before committing")

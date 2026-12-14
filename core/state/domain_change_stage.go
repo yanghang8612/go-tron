@@ -64,16 +64,17 @@ func (s *StateDB) BeginDomainChangeStageWithConfig(writer ethdb.KeyValueWriter, 
 	if s.copiedHasUnpublishedStage {
 		return nil, fmt.Errorf("state domain change stage: copy inherited buffered unpublished stage work whose per-transaction boundaries cannot be reconstructed; finish parent stage before copying")
 	}
-	// R22-P1-03 / R24-P1-01: Reject implicit stage creation when preserved
-	// unconsumed no-journal inputs coexist with surviving journal entries not
+	// R22-P1-03 / R24-P1-01 / R29-P2-01: Reject implicit stage creation when
+	// preserved unconsumed no-journal inputs or pre-capture journal entries on
+	// a temporal-capture copy coexist with surviving journal entries not
 	// covered by a matching checkpoint, or when unreplayable disabled-capture
 	// mutations precede surviving no-journal inputs (even on an empty journal).
-	if hasSurvivingNoJournal && s.journal.length() > 0 &&
+	if (hasSurvivingNoJournal || s.copiedFromTemporalCapture) && s.journal.length() > 0 &&
 		!(s.domainPublishCheckpoint.hasAcceptedState() &&
 			s.domainPublishCheckpoint.blockNum == txRange.BlockNum &&
 			s.domainPublishCheckpoint.blockHash == tcommon.Hash(txRange.BlockHash) &&
 			s.domainPublishCheckpoint.publishedMark == s.journal.length()) {
-		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage while unconsumed no-journal inputs coexist with surviving journal prefix (len=%d); use BeginDomainChangeStageFromMark", s.journal.length())
+		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage while unconsumed pre-capture journal prefix (len=%d) remains; use BeginDomainChangeStageFromMark", s.journal.length())
 	}
 	if hasSurvivingNoJournal || s.disabledCaptureUnreplayableNoJournal || s.copiedUnpublishedUnreplayable {
 		if err := s.checkReconstructionReplayableFromMark(0); err != nil {
@@ -197,6 +198,9 @@ func (s *DomainChangeStage) checkActive() error {
 	}
 	if s.state.copiedUnpublishedUnreplayable {
 		return fmt.Errorf("state domain change stage: invalidated by unreplayable pre-copy disabled-capture or detached versioned-reader mutation")
+	}
+	if s.state.hasUnflushedAtomicScopeHeritage() {
+		return fmt.Errorf("state domain change stage: invalidated by unflushed, pending, or mutated standalone atomic commit scope")
 	}
 	if s.state.changeSet.invalidTxNumErr != nil {
 		return s.state.changeSet.invalidTxNumErr
