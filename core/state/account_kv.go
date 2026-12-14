@@ -2837,6 +2837,9 @@ func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDoma
 			journalPos: s.journal.length(),
 			change:     kvChange{address: obj.address, mapKey: mk, hadEntry: dirty, prevEntry: prevDirty},
 		})
+		if s.transactionVersionedReader != nil {
+			s.localNoJournalFromVersioned = true
+		}
 	} else {
 		s.disabledCaptureUnreplayableNoJournal = true
 	}

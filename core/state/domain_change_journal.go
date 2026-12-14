@@ -831,6 +831,9 @@ func (s *StateDB) publishDomainChangesSince(publisher StateDomainChangePublisher
 	if s.changeSet.implicitInitErr != nil {
 		return s.changeSet.implicitInitErr
 	}
+	if s.copiedUnpublishedUnreplayable {
+		return fmt.Errorf("state domain change capture: cannot publish across unreplayable pre-copy disabled-capture or detached versioned-reader mutation")
+	}
 	if s.changeSet.invalidTxNumErr != nil {
 		return s.changeSet.invalidTxNumErr
 	}
@@ -2772,6 +2775,9 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 	if !forPreview && s.changeSet.implicitInitErr != nil {
 		return nil, s.changeSet.implicitInitErr
 	}
+	if !forPreview && s.copiedUnpublishedUnreplayable {
+		return nil, fmt.Errorf("state domain change capture: cannot publish across unreplayable pre-copy disabled-capture or detached versioned-reader mutation")
+	}
 	if !forPreview && s.changeSet.invalidTxNumErr != nil {
 		return nil, s.changeSet.invalidTxNumErr
 	}
@@ -3327,6 +3333,7 @@ func (s *StateDB) finishDomainChangeFlush() {
 		s.copiedUnpublishedNoJournalKVs = s.copiedUnpublishedNoJournalKVs[:0]
 	}
 	s.copiedUnpublishedFromVersioned = false
+	s.localNoJournalFromVersioned = false
 	if (s.domainCaptureReconstructPending || s.changeSet.reconstructPrefixPending) && s.changeSet.lastCollectedStartMark <= s.domainCaptureReconstructStartMark {
 		s.domainCaptureReconstructPending = false
 		s.domainCaptureReconstructStartMark = 0

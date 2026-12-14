@@ -147,6 +147,8 @@ type StateDB struct {
 	copiedUnpublishedNoJournalKVs                []kvFinalDomainTouch
 	copiedUnpublishedUnreplayable                bool
 	copiedUnpublishedFromVersioned               bool
+	localNoJournalFromVersioned                  bool
+	copiedFromTemporalCapture                    bool
 	copiedHasUnpublishedStage                    bool
 	domainStageRetainedCopiedUnpublishedJournal  []journalChange
 	domainStageRetainedCopiedUnpublishedAccounts []accountFinalDomainTouch
@@ -394,10 +396,12 @@ type StateDB struct {
 	// the chainmu critical path. With deferFold false (the default) the commit
 	// path is byte-identical to the synchronous one — the deferFold branch is
 	// simply not taken. See CapturedCommit.
-	deferFold            bool
-	capturedFold         *CapturedCommit
-	activeAtomicScope    *CommitScope
-	borrowedAtomicBuffer bool
+	deferFold                      bool
+	capturedFold                   *CapturedCommit
+	activeAtomicScope              *CommitScope
+	borrowedAtomicBuffer           bool
+	borrowedAtomicCommits          uint64
+	copiedFromUnflushedAtomicScope bool
 
 	// accountKVIndexStore is the physical latest-state index view. It defaults
 	// to the disk DB, but block application points it at blockbuffer so latest
@@ -2792,15 +2796,25 @@ func (s *StateDB) SetAccountKVIndexStore(store interface {
 		s.oldRewardVICache = nil
 		if s.borrowedAtomicBuffer {
 			s.borrowedAtomicBuffer = false
-			if reader, ok := s.accountKVLatestReader.(*commitScopeLatestReader); ok && reader != nil && reader.atomicScope != nil && reader.atomicScope != s.activeAtomicScope {
-				if s.accountKVLatestIterator == reader {
-					s.accountKVLatestIterator = nil
+			checkBorrowedScope := func(r *commitScopeLatestReader) bool {
+				if r == nil || r.atomicScope == nil || r.atomicScope == s.activeAtomicScope {
+					return false
 				}
-				if s.flatLatestReader == reader {
-					s.flatLatestReader = nil
+				if r.atomicScope.atomicPending || r.atomicScope.atomicUnflushed || r.atomicScope.commits != s.borrowedAtomicCommits {
+					s.copiedFromUnflushedAtomicScope = true
 				}
+				return true
+			}
+			if reader, ok := s.accountKVLatestReader.(*commitScopeLatestReader); ok && checkBorrowedScope(reader) {
 				s.accountKVLatestReader = nil
 			}
+			if iter, ok := s.accountKVLatestIterator.(*commitScopeLatestReader); ok && checkBorrowedScope(iter) {
+				s.accountKVLatestIterator = nil
+			}
+			if flr, ok := s.flatLatestReader.(*commitScopeLatestReader); ok && checkBorrowedScope(flr) {
+				s.flatLatestReader = nil
+			}
+			s.borrowedAtomicCommits = 0
 		}
 	}
 	s.accountKVIndexStore = store
@@ -3149,6 +3163,7 @@ func (s *StateDB) mustRecordReplayableTemporalHistory() bool {
 		s.domainCaptureHasUnpublishedStage ||
 		s.domainPublishCheckpoint.valid ||
 		s.copiedPublished != nil ||
+		s.copiedFromTemporalCapture ||
 		len(s.domainChangeNoJournalAccounts) > 0 ||
 		len(s.domainChangeNoJournalKVs) > 0 ||
 		len(s.domainStageRetainedNoJournalAccounts) > 0 ||
@@ -6328,6 +6343,9 @@ func (s *StateDB) AddAllowanceFinalReward(addr tcommon.Address, amount int64) {
 			prevDeleted:            obj.deleted,
 			prevSyntheticCandidate: prevSynthCand,
 		})
+		if s.transactionVersionedReader != nil {
+			s.localNoJournalFromVersioned = true
+		}
 	} else if amount != 0 {
 		s.disabledCaptureUnreplayableNoJournal = true
 	}
@@ -8572,7 +8590,10 @@ func (s *StateDB) scrubCopiedUnpublishedForVersionedUnbind() {
 	scrubJournalSlice(s.domainStageRetainedCopiedUnpublishedJournal)
 	scrubKVSlice(s.copiedUnpublishedNoJournalKVs)
 	scrubKVSlice(s.domainStageRetainedCopiedUnpublishedKVs)
+	scrubKVSlice(s.domainChangeNoJournalKVs)
+	scrubKVSlice(s.domainStageRetainedNoJournalKVs)
 	s.copiedUnpublishedFromVersioned = false
+	s.localNoJournalFromVersioned = false
 	s.copiedUnpublishedUnreplayable = true
 }
 
@@ -8868,7 +8889,7 @@ func (s *StateDB) snapshotCopiedUnpublishedHistory() ([]journalChange, []account
 		outKVs = nil
 	}
 	hasAny := len(outJournal) > 0 || len(outAccs) > 0 || len(outKVs) > 0
-	fromVersioned := hasAny && (s.copiedUnpublishedFromVersioned || s.transactionVersionedReader != nil)
+	fromVersioned := hasAny && (s.copiedUnpublishedFromVersioned || s.localNoJournalFromVersioned || s.transactionVersionedReader != nil)
 	return outJournal, outAccs, outKVs, unreplayable, fromVersioned
 }
 
@@ -8889,6 +8910,13 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 	}
 	copiedPub, snapshotWork := s.snapshotCopiedPublishedState()
 	copiedUnpubJournal, copiedUnpubAccs, copiedUnpubKVs, copiedUnpubBad, copiedUnpubFromVer := s.snapshotCopiedUnpublishedHistory()
+	borrowedAtomic := s.borrowedAtomicBuffer || s.activeAtomicScope != nil
+	borrowedCommits := s.borrowedAtomicCommits
+	if !s.borrowedAtomicBuffer && s.activeAtomicScope != nil {
+		borrowedCommits = s.activeAtomicScope.commits
+	}
+	copiedUnflushedAtomic := s.copiedFromUnflushedAtomicScope ||
+		(s.activeAtomicScope != nil && (s.activeAtomicScope.atomicPending || s.activeAtomicScope.atomicUnflushed))
 	cp := &StateDB{
 		db:                                 s.db,
 		dbErr:                              s.dbErr,
@@ -8936,14 +8964,21 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 		copiedUnpublishedNoJournalKVs:        copiedUnpubKVs,
 		copiedUnpublishedUnreplayable:        copiedUnpubBad,
 		copiedUnpublishedFromVersioned:       copiedUnpubFromVer,
+		copiedFromTemporalCapture:            s.copiedFromTemporalCapture || s.mustRecordReplayableTemporalHistory(),
 		copiedHasUnpublishedStage:            s.copiedHasUnpublishedStage || s.domainCaptureHasUnpublishedStage,
-		borrowedAtomicBuffer:                 s.borrowedAtomicBuffer || s.activeAtomicScope != nil,
+		borrowedAtomicBuffer:                 borrowedAtomic,
+		borrowedAtomicCommits:                borrowedCommits,
+		copiedFromUnflushedAtomicScope:       copiedUnflushedAtomic,
 		disabledCaptureUnreplayableNoJournal: s.disabledCaptureUnreplayableNoJournal,
 	}
 	// Clone commitScopeLatestReader per copy so concurrent shadow/speculative
 	// workers never race on the parent StateDB's stateObjects map (via r.state
 	// or r.generation) or on the non-atomic storagePendingResolved counter.
+	// R28-P1-03: Also redirect cp.flatLatestReader to the copy-owned reader so
+	// independent store rebinding cleanly detaches every borrowed scope reader.
+	var srcCSR *commitScopeLatestReader
 	if csr, ok := s.accountKVLatestReader.(*commitScopeLatestReader); ok && csr != nil {
+		srcCSR = csr
 		csrCopy := &commitScopeLatestReader{
 			atomicScope:                 csr.atomicScope,
 			writer:                      csr.writer,
@@ -8953,6 +8988,17 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 		cp.accountKVLatestReader = csrCopy
 		if s.accountKVLatestIterator == csr {
 			cp.accountKVLatestIterator = csrCopy
+		}
+		if s.flatLatestReader == csr {
+			cp.flatLatestReader = csrCopy
+		}
+	}
+	if flr, ok := s.flatLatestReader.(*commitScopeLatestReader); ok && flr != nil && flr != srcCSR {
+		cp.flatLatestReader = &commitScopeLatestReader{
+			atomicScope:                 flr.atomicScope,
+			writer:                      flr.writer,
+			state:                       cp,
+			disableStoragePendingMetric: true,
 		}
 	}
 	return cp
@@ -10494,6 +10540,9 @@ func (s *StateDB) CommitWithStatsOptions(opts CommitOptions) (tcommon.Hash, Comm
 }
 
 func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope) (hashRet tcommon.Hash, statsRet CommitStats, retErr error) {
+	if s.copiedFromUnflushedAtomicScope {
+		return tcommon.Hash{}, CommitStats{}, errors.New("state commit blocked: copy was taken from an unflushed or pending standalone atomic commit scope; reopen StateDB from durable parent")
+	}
 	if s.borrowedAtomicBuffer {
 		return tcommon.Hash{}, CommitStats{}, errors.New("state commit blocked: copy borrows parent standalone commit scope buffer; install an independent index store before committing")
 	}
@@ -10569,6 +10618,9 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	if s.changeSet.enabled {
 		if s.changeSet.implicitInitErr != nil {
 			return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: %w", s.changeSet.implicitInitErr)
+		}
+		if s.copiedUnpublishedUnreplayable {
+			return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: cannot commit temporal capture across unreplayable pre-copy disabled-capture or detached versioned-reader mutation")
 		}
 		if s.changeSet.invalidTxNumErr != nil {
 			return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: %w", s.changeSet.invalidTxNumErr)
@@ -11895,7 +11947,10 @@ func (s *StateDB) resetJournal() {
 	s.disabledCaptureUnreplayableNoJournal = false
 	s.copiedUnpublishedUnreplayable = false
 	s.copiedUnpublishedFromVersioned = false
+	s.localNoJournalFromVersioned = false
+	s.copiedFromTemporalCapture = false
 	s.copiedHasUnpublishedStage = false
+	s.copiedFromUnflushedAtomicScope = false
 	if len(s.copiedUnpublishedJournal) > 0 {
 		clear(s.copiedUnpublishedJournal)
 		s.copiedUnpublishedJournal = s.copiedUnpublishedJournal[:0]

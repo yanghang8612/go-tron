@@ -195,6 +195,9 @@ func (s *DomainChangeStage) checkActive() error {
 	if s.state.changeSet.implicitInitErr != nil {
 		return s.state.changeSet.implicitInitErr
 	}
+	if s.state.copiedUnpublishedUnreplayable {
+		return fmt.Errorf("state domain change stage: invalidated by unreplayable pre-copy disabled-capture or detached versioned-reader mutation")
+	}
 	if s.state.changeSet.invalidTxNumErr != nil {
 		return s.state.changeSet.invalidTxNumErr
 	}
