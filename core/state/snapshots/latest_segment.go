@@ -68,6 +68,10 @@ type Manager struct {
 	onTxRangeSegmentProbe  func(SegmentRef)
 	eventCanonicalVerifier func(uint64, common.Hash) (bool, error)
 	eventCanonicalScope    func() (eventCanonicalScopePolicy, error)
+	prewarmMu              sync.Mutex
+	prewarmClosed          bool
+	prewarmCancel          context.CancelFunc
+	prewarmDone            chan struct{}
 }
 
 // EnableImmutableReadCache attaches an opt-in, bounded, manifest-identity-bound
@@ -111,6 +115,7 @@ func (m *Manager) Close() error {
 	if m == nil || m.pinned {
 		return nil
 	}
+	m.stopEventLogVerificationPrewarm(true)
 	m.mu.Lock()
 	c := m.immutableReadCache
 	m.immutableReadCache = nil

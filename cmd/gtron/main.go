@@ -2381,6 +2381,7 @@ func gtron(ctx *cli.Context) error {
 		return err
 	}
 	startupComplete = true
+	stopEventLogPrewarm := stateSnapshotManager.StartEventLogVerificationPrewarm(context.Background())
 
 	nodeLog.Info("gtron started",
 		"chain", chainConfig.ChainID,
@@ -2398,6 +2399,9 @@ func gtron(ctx *cli.Context) error {
 
 	shutdownStart := time.Now()
 	nodeLog.Info("Shutting down")
+	// Signal event-log prewarm cancellation non-blockingly first so block
+	// production and network teardown are never delayed by a storage read.
+	stateSnapshotManager.BeginStopEventLogVerificationPrewarm()
 	// Stop block production and Master/Slave failover FIRST so the SR never
 	// signs an unbroadcast local block after P2P/broadcaster shutdown begins.
 	if prod != nil {
@@ -2419,6 +2423,7 @@ func gtron(ctx *cli.Context) error {
 	handler.Stop()
 	syncService.Stop()
 	stack.Stop()
+	stopEventLogPrewarm()
 	var shutdownHead uint64
 	if head := bc.CurrentBlock(); head != nil {
 		shutdownHead = head.Number()

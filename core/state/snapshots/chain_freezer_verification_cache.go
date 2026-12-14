@@ -23,12 +23,14 @@ const (
 	maxChainFreezerVerificationCacheBytes   = 512 << 20
 	maxChainFreezerVerificationCacheEntries = 1_000_000
 	chainFreezerVerificationMetricsPrefix   = "state/snapshot/chain_freezer/verification/"
+	maxEventLogCompanionHashWorkers         = 4
 )
 
 var (
 	chainFreezerVerificationCacheByteLimit int64 = maxChainFreezerVerificationCacheBytes
 	chainFreezerEventPersistDeferThreshold       = 1024
 	chainFreezerEventPersistInterval             = 5 * time.Minute
+	errEventLogPrewarmSkipped                    = errors.New("snapshots: event-log prewarm skipped")
 )
 
 type chainFreezerFileIdentity struct {
@@ -129,7 +131,7 @@ type ChainFreezerVerificationCache struct {
 	dir                string
 	verified           map[chainFreezerVerificationKey]struct{}
 	persistent         map[chainFreezerVerificationRecord]struct{}
-	eventVerified      map[eventLogVerificationKey]struct{}
+	eventVerified      map[eventLogVerificationKey][]verifiedSnapshotFileFingerprint
 	eventPersistent    map[string]eventLogVerificationRecord
 	eventFlights       map[eventLogVerificationKey]*eventLogVerificationFlight
 	dirty              bool
@@ -145,7 +147,7 @@ func newEmptyChainFreezerVerificationCache(dir string) *ChainFreezerVerification
 		dir:             strings.TrimSpace(dir),
 		verified:        make(map[chainFreezerVerificationKey]struct{}),
 		persistent:      make(map[chainFreezerVerificationRecord]struct{}),
-		eventVerified:   make(map[eventLogVerificationKey]struct{}),
+		eventVerified:   make(map[eventLogVerificationKey][]verifiedSnapshotFileFingerprint),
 		eventPersistent: make(map[string]eventLogVerificationRecord),
 		eventFlights:    make(map[eventLogVerificationKey]*eventLogVerificationFlight),
 		metrics: chainFreezerVerificationMetrics{
@@ -343,6 +345,16 @@ func (c *ChainFreezerVerificationCache) commit(active map[chainFreezerVerificati
 }
 
 func (c *ChainFreezerVerificationCache) verifyEventLogIndex(dir string, indexRef SegmentRef, eventRefs []SegmentRef) (resultKey eventLogVerificationKey, resultRoute chainFreezerVerificationRoute, resultErr error) {
+	return c.verifyEventLogIndexContext(context.Background(), dir, indexRef, eventRefs)
+}
+
+func (c *ChainFreezerVerificationCache) verifyEventLogIndexContext(ctx context.Context, dir string, indexRef SegmentRef, eventRefs []SegmentRef) (resultKey eventLogVerificationKey, resultRoute chainFreezerVerificationRoute, resultErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return eventLogVerificationKey{}, 0, err
+	}
 	if c == nil {
 		if err := verifyEventLogIndexSegmentAgainstEventLogs(dir, indexRef, eventRefs); err != nil {
 			return eventLogVerificationKey{}, 0, err
@@ -361,37 +373,75 @@ func (c *ChainFreezerVerificationCache) verifyEventLogIndex(dir string, indexRef
 		}
 		c.mu.Lock()
 		c.stats.EventFullVerified++
+		c.updateMetricsLocked()
 		c.mu.Unlock()
 		return eventLogVerificationKey{}, chainFreezerVerificationFull, nil
 	}
-	key, err := eventLogVerificationKeyFor(dir, record)
+	key, curFPs, allStrong, err := eventLogVerificationKeyAndFingerprintsFor(dir, record)
 	if err != nil {
 		return eventLogVerificationKey{}, 0, err
 	}
-	c.mu.Lock()
-	_, memoryHit := c.eventVerified[key]
-	if memoryHit {
-		c.stats.EventMemoryHits++
-		c.mu.Unlock()
-		return key, chainFreezerVerificationMemory, nil
-	}
-	if c.eventFlights == nil {
-		c.eventFlights = make(map[eventLogVerificationKey]*eventLogVerificationFlight)
-	}
-	if flight := c.eventFlights[key]; flight != nil {
-		c.mu.Unlock()
-		<-flight.done
-		if flight.err == nil {
-			c.mu.Lock()
-			c.stats.EventMemoryHits++
-			c.mu.Unlock()
-			return flight.key, chainFreezerVerificationMemory, nil
+
+	var flight *eventLogVerificationFlight
+	for {
+		if err := ctx.Err(); err != nil {
+			return eventLogVerificationKey{}, 0, err
 		}
-		return eventLogVerificationKey{}, 0, flight.err
+		c.mu.Lock()
+		if storedFPs, memoryHit := c.eventVerified[key]; memoryHit {
+			if allStrong && eventLogFingerprintsMatch(storedFPs, curFPs) {
+				c.stats.EventMemoryHits++
+				c.mu.Unlock()
+				return key, chainFreezerVerificationMemory, nil
+			}
+			delete(c.eventVerified, key)
+		}
+		if c.eventFlights == nil {
+			c.eventFlights = make(map[eventLogVerificationKey]*eventLogVerificationFlight)
+		}
+		if existing := c.eventFlights[key]; existing != nil {
+			c.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return eventLogVerificationKey{}, 0, ctx.Err()
+			case <-existing.done:
+			}
+			if existing.err == nil {
+				latestKey, latestFPs, latestStrong, fpErr := eventLogVerificationKeyAndFingerprintsFor(dir, record)
+				if fpErr == nil && latestKey == existing.key && latestStrong {
+					c.mu.Lock()
+					storedFPs, ok := c.eventVerified[existing.key]
+					if ok && eventLogFingerprintsMatch(storedFPs, latestFPs) {
+						c.stats.EventMemoryHits++
+						c.mu.Unlock()
+						return existing.key, chainFreezerVerificationMemory, nil
+					}
+					c.mu.Unlock()
+				}
+				// Re-verify if strong identity is unavailable or changed since flight completed.
+				key, curFPs, allStrong, err = eventLogVerificationKeyAndFingerprintsFor(dir, record)
+				if err != nil {
+					return eventLogVerificationKey{}, 0, err
+				}
+				continue
+			}
+			// If a peer flight (for example background prewarm on shutdown or
+			// retirement) was cancelled/skipped while our caller's context is
+			// still live, retry cleanly so a background task never poisons a live RPC.
+			if ctx.Err() == nil && (errors.Is(existing.err, context.Canceled) || errors.Is(existing.err, context.DeadlineExceeded) || errors.Is(existing.err, errEventLogPrewarmSkipped)) {
+				key, curFPs, allStrong, err = eventLogVerificationKeyAndFingerprintsFor(dir, record)
+				if err != nil {
+					return eventLogVerificationKey{}, 0, err
+				}
+				continue
+			}
+			return eventLogVerificationKey{}, 0, existing.err
+		}
+		flight = &eventLogVerificationFlight{done: make(chan struct{})}
+		c.eventFlights[key] = flight
+		c.mu.Unlock()
+		break
 	}
-	flight := &eventLogVerificationFlight{done: make(chan struct{})}
-	c.eventFlights[key] = flight
-	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
 		flight.key, flight.err = resultKey, resultErr
@@ -401,7 +451,7 @@ func (c *ChainFreezerVerificationCache) verifyEventLogIndex(dir string, indexRef
 	}()
 
 	c.mu.Lock()
-	persistentRecord, persistentHit := c.eventPersistent[key.recordKey]
+	_, persistentHit := c.eventPersistent[key.recordKey]
 	c.mu.Unlock()
 	if persistentHit {
 		// A persistent proof avoids rebuilding and semantically comparing the
@@ -410,30 +460,39 @@ func (c *ChainFreezerVerificationCache) verifyEventLogIndex(dir string, indexRef
 		// can preserve both, and V3 block/transaction dictionaries are read
 		// directly rather than protected by frame CRCs. Re-hash every companion
 		// before admitting the proof into this process's memory cache.
-		if err := verifyEventLogCompanionChecksums(dir, record); err != nil {
+		if err := verifyEventLogCompanionChecksumsContext(ctx, dir, record); err != nil {
 			return eventLogVerificationKey{}, 0, err
 		}
 	} else if err := verifyEventLogIndexSegmentAgainstEventLogs(dir, indexRef, eventRefs); err != nil {
 		return eventLogVerificationKey{}, 0, err
 	}
-	got, err := eventLogVerificationKeyFor(dir, record)
+	if err := ctx.Err(); err != nil {
+		return eventLogVerificationKey{}, 0, err
+	}
+	got, gotFPs, gotStrong, err := eventLogVerificationKeyAndFingerprintsFor(dir, record)
 	if err != nil {
 		return eventLogVerificationKey{}, 0, err
 	}
-	if got != key {
+	if got != key || (allStrong && (!gotStrong || !eventLogFingerprintsMatch(curFPs, gotFPs))) {
 		return eventLogVerificationKey{}, 0, fmt.Errorf("snapshots: event-log companion set %q changed while being verified", indexRef.Path)
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.eventVerified[key] = struct{}{}
+	if err := ctx.Err(); err != nil {
+		return eventLogVerificationKey{}, 0, err
+	}
+	if gotStrong {
+		c.eventVerified[key] = gotFPs
+	}
 	record.IdentityKey = key.identityKey
 	if persistentHit {
-		if persistentRecord.IdentityKey != record.IdentityKey {
+		if curPersistent, stillPersistent := c.eventPersistent[key.recordKey]; stillPersistent && curPersistent.IdentityKey != record.IdentityKey {
 			c.eventPersistent[key.recordKey] = record
 			c.dirty = true
 		}
 		c.stats.EventPersistentHits++
+		c.updateMetricsLocked()
 		return key, chainFreezerVerificationPersistent, nil
 	}
 	if len(c.eventPersistent) >= maxChainFreezerVerificationCacheEntries {
@@ -442,7 +501,119 @@ func (c *ChainFreezerVerificationCache) verifyEventLogIndex(dir string, indexRef
 	c.eventPersistent[key.recordKey] = record
 	c.dirty = true
 	c.stats.EventFullVerified++
+	c.updateMetricsLocked()
 	return key, chainFreezerVerificationFull, nil
+}
+
+// prewarmEventLogIndexContext performs gentle, page-cache-friendly SHA-256
+// content authentication for a companion set that already has a persistent
+// semantic proof, admitting it into the in-memory verified set so subsequent
+// eth_getLogs RPCs avoid first-touch hashing latency. It skips already-verified
+// entries, entries without a persistent proof, and entries currently in flight.
+func (c *ChainFreezerVerificationCache) prewarmEventLogIndexContext(ctx context.Context, dir string, indexRef SegmentRef, eventRefs []SegmentRef) (bytesHashed uint64, verified bool, resultErr error) {
+	if c == nil {
+		return 0, false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	record, err := eventLogVerificationRecordFor(indexRef, eventRefs)
+	if err != nil {
+		return 0, false, err
+	}
+	if err := validateEventLogVerificationRecord(record); err != nil {
+		return 0, false, nil
+	}
+	key, curFPs, allStrong, err := eventLogVerificationKeyAndFingerprintsFor(dir, record)
+	if err != nil {
+		return 0, false, err
+	}
+	if !allStrong {
+		// Without OS change-time/inode fingerprints we never cache in-memory
+		// proofs, so prewarming would do redundant I/O with no cache benefit.
+		return 0, false, nil
+	}
+
+	c.mu.Lock()
+	if storedFPs, memoryHit := c.eventVerified[key]; memoryHit && eventLogFingerprintsMatch(storedFPs, curFPs) {
+		c.mu.Unlock()
+		return 0, false, nil
+	}
+	if _, persistentHit := c.eventPersistent[key.recordKey]; !persistentHit {
+		c.mu.Unlock()
+		return 0, false, nil
+	}
+	if c.eventFlights == nil {
+		c.eventFlights = make(map[eventLogVerificationKey]*eventLogVerificationFlight)
+	}
+	if c.eventFlights[key] != nil {
+		c.mu.Unlock()
+		return 0, false, nil
+	}
+	flight := &eventLogVerificationFlight{done: make(chan struct{})}
+	c.eventFlights[key] = flight
+	c.mu.Unlock()
+
+	var (
+		resultKey eventLogVerificationKey
+		flightErr error
+	)
+	defer func() {
+		if flightErr == nil && resultErr != nil {
+			flightErr = resultErr
+		}
+		if flightErr == nil && resultKey == (eventLogVerificationKey{}) {
+			flightErr = errEventLogPrewarmSkipped
+		}
+		c.mu.Lock()
+		flight.key, flight.err = resultKey, flightErr
+		delete(c.eventFlights, key)
+		close(flight.done)
+		c.mu.Unlock()
+	}()
+
+	totalBytes := record.Index.Size
+	for _, ref := range record.Events {
+		totalBytes += ref.Size
+	}
+
+	if err := verifyEventLogCompanionChecksumsContextWithOpts(ctx, dir, record, true, 1); err != nil {
+		return totalBytes, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return totalBytes, false, err
+	}
+	got, gotFPs, gotStrong, err := eventLogVerificationKeyAndFingerprintsFor(dir, record)
+	if err != nil {
+		return totalBytes, false, err
+	}
+	if got != key || !gotStrong || !eventLogFingerprintsMatch(curFPs, gotFPs) {
+		return totalBytes, false, fmt.Errorf("snapshots: event-log companion set %q changed while being verified", indexRef.Path)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return totalBytes, false, err
+	}
+	curPersistent, stillPersistent := c.eventPersistent[key.recordKey]
+	if !stillPersistent {
+		flightErr = errEventLogPrewarmSkipped
+		return totalBytes, false, nil
+	}
+	c.eventVerified[key] = gotFPs
+	record.IdentityKey = key.identityKey
+	if curPersistent.IdentityKey != record.IdentityKey {
+		c.eventPersistent[key.recordKey] = record
+		c.dirty = true
+	}
+	c.stats.EventPersistentHits++
+	c.updateMetricsLocked()
+	resultKey = key
+	return totalBytes, true, nil
 }
 
 func (c *ChainFreezerVerificationCache) commitEventLogs(active map[eventLogVerificationKey]struct{}) error {
@@ -520,7 +691,7 @@ func (c *ChainFreezerVerificationCache) recordTrustedEventLogs(dir string, index
 	if err != nil {
 		return err
 	}
-	key, err := eventLogVerificationKeyFor(dir, record)
+	key, fps, allStrong, err := eventLogVerificationKeyAndFingerprintsFor(dir, record)
 	if err != nil {
 		return err
 	}
@@ -528,7 +699,9 @@ func (c *ChainFreezerVerificationCache) recordTrustedEventLogs(dir string, index
 	var warnErr error
 	c.mu.Lock()
 	record.IdentityKey = key.identityKey
-	c.eventVerified[key] = struct{}{}
+	if allStrong {
+		c.eventVerified[key] = fps
+	}
 	c.stats.EventTrustedRecorded++
 	previous, hadPrevious := c.eventPersistent[key.recordKey]
 	wasDirty := c.dirty
@@ -1010,26 +1183,56 @@ func eventLogVerificationRecordKey(record eventLogVerificationRecord) (string, e
 }
 
 func eventLogVerificationKeyFor(dir string, record eventLogVerificationRecord) (eventLogVerificationKey, error) {
+	key, _, _, err := eventLogVerificationKeyAndFingerprintsFor(dir, record)
+	return key, err
+}
+
+func eventLogVerificationKeyAndFingerprintsFor(dir string, record eventLogVerificationRecord) (eventLogVerificationKey, []verifiedSnapshotFileFingerprint, bool, error) {
 	record = normalizeEventLogVerificationRecord(record)
 	if err := validateEventLogVerificationRecord(record); err != nil {
-		return eventLogVerificationKey{}, err
+		return eventLogVerificationKey{}, nil, false, err
 	}
 	recordKey, err := eventLogVerificationRecordKey(record)
 	if err != nil {
-		return eventLogVerificationKey{}, err
+		return eventLogVerificationKey{}, nil, false, err
 	}
 	var identity strings.Builder
 	refs := make([]SegmentRef, 0, len(record.Events)+1)
 	refs = append(refs, record.Index)
 	refs = append(refs, record.Events...)
+	fps := make([]verifiedSnapshotFileFingerprint, 0, len(refs))
+	allStrong := true
 	for _, ref := range refs {
-		file, err := chainFreezerVerificationFileIdentity(dir, ref)
+		info, err := os.Lstat(filepath.Join(dir, ref.Path))
 		if err != nil {
-			return eventLogVerificationKey{}, err
+			return eventLogVerificationKey{}, nil, false, err
 		}
-		_, _ = fmt.Fprintf(&identity, "%d:%d;", file.size, file.modUnixNano)
+		if !info.Mode().IsRegular() {
+			return eventLogVerificationKey{}, nil, false, fmt.Errorf("snapshots: segment %q is not a regular file", ref.Path)
+		}
+		if uint64(info.Size()) != ref.Size {
+			return eventLogVerificationKey{}, nil, false, fmt.Errorf("snapshots: segment %q size %d, want %d", ref.Path, info.Size(), ref.Size)
+		}
+		fp := snapshotFileFingerprint(info)
+		if !fp.hasChangeTime {
+			allStrong = false
+		}
+		fps = append(fps, fp)
+		_, _ = fmt.Fprintf(&identity, "%d:%d;", info.Size(), info.ModTime().UnixNano())
 	}
-	return eventLogVerificationKey{recordKey: recordKey, identityKey: identity.String()}, nil
+	return eventLogVerificationKey{recordKey: recordKey, identityKey: identity.String()}, fps, allStrong, nil
+}
+
+func eventLogFingerprintsMatch(a, b []verifiedSnapshotFileFingerprint) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !a[i].same(b[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func verifyEventLogCompanionChecksums(dir string, record eventLogVerificationRecord) error {
@@ -1037,15 +1240,65 @@ func verifyEventLogCompanionChecksums(dir string, record eventLogVerificationRec
 }
 
 func verifyEventLogCompanionChecksumsContext(ctx context.Context, dir string, record eventLogVerificationRecord) error {
-	if err := checkSegmentFileMetadataContext(ctx, dir, record.Index, true); err != nil {
+	return verifyEventLogCompanionChecksumsContextWithOpts(ctx, dir, record, false, maxEventLogCompanionHashWorkers)
+}
+
+func verifyEventLogCompanionChecksumsContextWithOpts(ctx context.Context, dir string, record eventLogVerificationRecord, dropPageCache bool, maxWorkers int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	for _, ref := range record.Events {
-		if err := checkSegmentFileMetadataContext(ctx, dir, ref, true); err != nil {
-			return err
+	refs := make([]SegmentRef, 0, 1+len(record.Events))
+	refs = append(refs, record.Index)
+	refs = append(refs, record.Events...)
+	if maxWorkers <= 1 || len(refs) <= 1 {
+		for _, ref := range refs {
+			if err := checkSegmentFileMetadataContextWithOpts(ctx, dir, ref, true, dropPageCache); err != nil {
+				return err
+			}
 		}
+		return nil
 	}
-	return nil
+	workers := min(maxWorkers, len(refs))
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobs := make(chan SegmentRef, len(refs))
+	for _, ref := range refs {
+		jobs <- ref
+	}
+	close(jobs)
+
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ref := range jobs {
+				if workCtx.Err() != nil {
+					return
+				}
+				if err := checkSegmentFileMetadataContextWithOpts(workCtx, dir, ref, true, dropPageCache); err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 // verifyEventLogIndexReauthenticatedContext verifies one event-log-index and
@@ -1080,14 +1333,15 @@ func (c *ChainFreezerVerificationCache) verifyEventLogIndexReauthenticatedContex
 		c.mu.Unlock()
 		return chainFreezerVerificationFull, nil
 	}
-	key, err := eventLogVerificationKeyFor(dir, record)
+	key, curFPs, allStrong, err := eventLogVerificationKeyAndFingerprintsFor(dir, record)
 	if err != nil {
 		return 0, err
 	}
 
 	c.mu.Lock()
-	_, memoryHit := c.eventVerified[key]
-	persistentRecord, persistentHit := c.eventPersistent[key.recordKey]
+	storedFPs, ok := c.eventVerified[key]
+	memoryHit := ok && allStrong && eventLogFingerprintsMatch(storedFPs, curFPs)
+	_, persistentHit := c.eventPersistent[key.recordKey]
 	c.mu.Unlock()
 
 	if memoryHit || persistentHit {
@@ -1102,17 +1356,25 @@ func (c *ChainFreezerVerificationCache) verifyEventLogIndexReauthenticatedContex
 			return 0, err
 		}
 	}
-	got, err := eventLogVerificationKeyFor(dir, record)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	got, gotFPs, gotStrong, err := eventLogVerificationKeyAndFingerprintsFor(dir, record)
 	if err != nil {
 		return 0, err
 	}
-	if got != key {
+	if got != key || (allStrong && (!gotStrong || !eventLogFingerprintsMatch(curFPs, gotFPs))) {
 		return 0, fmt.Errorf("snapshots: event-log companion set %q changed while being verified", indexRef.Path)
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.eventVerified[key] = struct{}{}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if gotStrong {
+		c.eventVerified[key] = gotFPs
+	}
 	record.IdentityKey = key.identityKey
 	if memoryHit {
 		c.stats.EventMemoryHits++
@@ -1120,7 +1382,7 @@ func (c *ChainFreezerVerificationCache) verifyEventLogIndexReauthenticatedContex
 		return chainFreezerVerificationMemory, nil
 	}
 	if persistentHit {
-		if persistentRecord.IdentityKey != record.IdentityKey {
+		if curPersistent, stillPersistent := c.eventPersistent[key.recordKey]; stillPersistent && curPersistent.IdentityKey != record.IdentityKey {
 			c.eventPersistent[key.recordKey] = record
 			c.dirty = true
 		}

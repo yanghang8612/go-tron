@@ -523,14 +523,14 @@ type cbInflight struct {
 	shared bool
 }
 
-func (r *compressedBlockReader) attachSharedBlockCache(cache *compressedBlockSharedCache) {
+func (r *compressedBlockReader) attachSharedBlockCache(cache *compressedBlockSharedCache) bool {
 	if r == nil || cache == nil || r.cdc != nil {
-		return
+		return false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.sharedBlocks != nil {
-		return
+		return true
 	}
 	r.sharedID = nextCompressedBlockReaderID.Add(1)
 	r.sharedBlocks = cache
@@ -538,6 +538,7 @@ func (r *compressedBlockReader) attachSharedBlockCache(cache *compressedBlockSha
 	r.cache = nil
 	r.compressed = nil
 	r.columnScratch = nil
+	return true
 }
 
 // The owner may coalesce physical reads while preserving the same descriptor

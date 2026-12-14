@@ -17,10 +17,11 @@ import (
 )
 
 const (
-	// DefaultImmutableMetadataRoutingCacheBytes holds ~33k+ mainnet 1.5 KiB
-	// metadata-history-routing pages in RAM so deep-cold contract lookups avoid
-	// repeated openat/read/sha256 across thousands of tiny immutable files.
-	DefaultImmutableMetadataRoutingCacheBytes = 128 << 20
+	// DefaultImmutableMetadataRoutingCacheBytes bounds authenticated
+	// metadata-history-routing pages in RAM. Mainnet holds only a handful of
+	// tiny metadata routing files (< 1 MiB resident), so 24 MiB gives >35x
+	// headroom while freeing budget for hot .seg and EventLog reader caches.
+	DefaultImmutableMetadataRoutingCacheBytes = 24 << 20
 
 	// DefaultImmutableSystemRoutingCacheBytes bounds decoded small-system routing
 	// and authenticated broad system-history-routing objects in RAM.
@@ -49,21 +50,23 @@ const (
 
 	// DefaultImmutableSegmentCacheReaders bounds simultaneously open read-only
 	// .seg history segment descriptors retained across cold-history queries.
-	DefaultImmutableSegmentCacheReaders = 256
+	// Sized above mainnet's ~760 active history segments to eliminate FD churn
+	// under concurrent scattered historical queries.
+	DefaultImmutableSegmentCacheReaders = 1024
 
 	// DefaultImmutableSegmentCacheBytes bounds estimated RAM retained across
 	// cached .seg history segment readers and their bounded decompressed-block
-	// caches.
-	DefaultImmutableSegmentCacheBytes = 64 << 20
+	// caches (1024 compressed readers x 128 KiB descriptor/block-table charge).
+	DefaultImmutableSegmentCacheBytes = 128 << 20
 
 	// DefaultImmutableEventLogCacheReaders bounds simultaneously open read-only
 	// EventLog segment descriptors retained across cold eth_getLogs queries.
-	DefaultImmutableEventLogCacheReaders = 32
+	DefaultImmutableEventLogCacheReaders = 64
 
 	// DefaultImmutableEventLogCacheBytes bounds estimated Go heap retained
 	// across cached EventLog segment readers and their decoded topic/payload/row
 	// caches inside the coordinated snapshot heap cache budget.
-	DefaultImmutableEventLogCacheBytes = 64 << 20
+	DefaultImmutableEventLogCacheBytes = 104 << 20
 
 	immutableAccountRoutingMaxOpenFiles      = 256
 	immutableStorageRoutingMaxOpenFiles      = 512
@@ -2615,18 +2618,17 @@ func (c *ImmutableReadCache) acquireHistorySegmentReader(ctx context.Context, di
 		return opened, logicalSize, header, nil
 	}
 	underlying := hist.historySegmentReader
+	sharedAttached := false
 	if c.decodedBlocks != nil {
 		if cb, ok := underlying.(*compressedBlockReader); ok {
-			cb.attachSharedBlockCache(c.decodedBlocks)
+			sharedAttached = cb.attachSharedBlockCache(c.decodedBlocks)
 		}
 	}
 	charge := segmentReaderCharge(underlying)
-	if c.decodedBlocks != nil {
-		if _, ok := underlying.(*compressedBlockReader); ok {
-			// Decoded blocks are accounted in c.decodedBlocks; charge only
-			// descriptor + block-table metadata so all 256 FDs stay warm.
-			charge = 128 << 10
-		}
+	if sharedAttached {
+		// Decoded blocks are accounted in c.decodedBlocks; charge only
+		// descriptor + block-table metadata so all 1024 FDs stay warm.
+		charge = 128 << 10
 	}
 	if charge > c.cfg.SegmentMaxBytes {
 		return opened, logicalSize, header, nil

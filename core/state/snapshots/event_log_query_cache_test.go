@@ -92,24 +92,36 @@ func TestEventLogQueryReusesVerifiedCompanionsWithoutScanningNonCandidates(t *te
 		t.Fatalf("OpenManager after persisted proof: %v", err)
 	}
 
-	// An in-process memory hit must not reopen or audit a non-candidate event
-	// segment. Mode changes leave the cache key intact while making an attempted
-	// data read fail for the test process.
+	// An in-process memory hit must not reopen or re-hash a non-candidate event
+	// segment. Strong inode/ctime fingerprints reject mode/ctime mutations, so
+	// instrument segment opens and hash reads directly to verify non-candidates
+	// remain untouched.
 	nonCandidatePath := filepath.Join(dir, ref2.Path)
-	if err := os.Chmod(nonCandidatePath, 0); err != nil {
-		t.Fatalf("chmod non-candidate: %v", err)
+	origOpenHook := testOnOpenEventLogSegment
+	origHashHook := testDuringImmutableFileHashHook
+	defer func() {
+		testOnOpenEventLogSegment = origOpenHook
+		testDuringImmutableFileHashHook = origHashHook
+	}()
+	testOnOpenEventLogSegment = func(relPath string) {
+		if relPath == ref2.Path {
+			t.Errorf("cached query unexpectedly opened non-candidate event segment %q", relPath)
+		}
 	}
-	defer os.Chmod(nonCandidatePath, 0o600)
+	testDuringImmutableFileHashHook = func(physPath string) {
+		if filepath.Base(physPath) == filepath.Base(nonCandidatePath) {
+			t.Errorf("cached query unexpectedly re-hashed non-candidate event segment %q", physPath)
+		}
+	}
 	assertRows(collect(mgr))
+	testOnOpenEventLogSegment = origOpenHook
+	testDuringImmutableFileHashHook = origHashHook
 	second := mgr.chainVerificationCache.Stats()
 	if second.EventFullVerified != first.EventFullVerified {
 		t.Fatalf("cached query repeated full verification: before=%+v after=%+v", first, second)
 	}
 	if second.EventMemoryHits <= first.EventMemoryHits {
 		t.Fatalf("cached query did not hit memory proof: before=%+v after=%+v", first, second)
-	}
-	if err := os.Chmod(nonCandidatePath, 0o600); err != nil {
-		t.Fatalf("restore non-candidate mode: %v", err)
 	}
 	assertRows(collect(restarted))
 	if stats := restarted.chainVerificationCache.Stats(); stats.EventPersistentHits != 1 || stats.EventFullVerified != 0 {

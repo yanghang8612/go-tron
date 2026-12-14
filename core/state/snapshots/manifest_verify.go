@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
@@ -823,11 +824,22 @@ func verifyManifestSegmentRef(dir string, ref SegmentRef, opts VerifyManifestOpt
 	return checkSegmentFileMetadata(dir, ref, opts.RequireChecksums)
 }
 
+var segmentHashCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 256<<10)
+		return &buf
+	},
+}
+
 func checkSegmentFileMetadata(dir string, ref SegmentRef, requireChecksum bool) error {
 	return checkSegmentFileMetadataContext(context.Background(), dir, ref, requireChecksum)
 }
 
 func checkSegmentFileMetadataContext(ctx context.Context, dir string, ref SegmentRef, requireChecksum bool) error {
+	return checkSegmentFileMetadataContextWithOpts(ctx, dir, ref, requireChecksum, false)
+}
+
+func checkSegmentFileMetadataContextWithOpts(ctx context.Context, dir string, ref SegmentRef, requireChecksum bool, dropPageCache bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -838,7 +850,13 @@ func checkSegmentFileMetadataContext(ctx context.Context, dir string, ref Segmen
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	verifiedOK := false
+	defer func() {
+		if dropPageCache && verifiedOK {
+			adviseDontNeed(file)
+		}
+		_ = file.Close()
+	}()
 	preFP := snapshotFileFingerprint(stat)
 	if ref.Size != 0 && uint64(stat.Size()) != ref.Size {
 		return fmt.Errorf("snapshots: segment %q size %d, want %d", ref.Path, stat.Size(), ref.Size)
@@ -849,8 +867,13 @@ func checkSegmentFileMetadataContext(ctx context.Context, dir string, ref Segmen
 		}
 		return nil
 	}
+	if dropPageCache {
+		adviseSequentialRead(file)
+	}
+	bufPtr := segmentHashCopyBufPool.Get().(*[]byte)
+	defer segmentHashCopyBufPool.Put(bufPtr)
 	hash := sha256.New()
-	if _, err := io.Copy(hash, contextReader{ctx: ctx, r: file}); err != nil {
+	if _, err := io.CopyBuffer(hash, contextReader{ctx: ctx, r: file}, *bufPtr); err != nil {
 		return err
 	}
 	if hook := testDuringImmutableFileHashHook; hook != nil {
@@ -886,5 +909,6 @@ func checkSegmentFileMetadataContext(ctx context.Context, dir string, ref Segmen
 	if preFP.hasChangeTime && postFP.hasChangeTime && lFP.hasChangeTime {
 		recordVerifiedSnapshotFileFingerprint(canonRoot, normRel, uint64(postStat.Size()), got, lFP, true)
 	}
+	verifiedOK = true
 	return nil
 }

@@ -619,9 +619,14 @@ func verifyEventLogIndexSegmentAgainstEventLogs(dir string, indexRef SegmentRef,
 	return compareEventLogLookupIndexMaps(indexRef, "topic", expectedTopic, actualTopic)
 }
 
+var testOnOpenEventLogSegment func(relPath string)
+
 func OpenEventLogSegment(dir string, ref SegmentRef) (*EventLogSegment, error) {
 	if err := validateEventLogRef(ref); err != nil {
 		return nil, err
+	}
+	if hook := testOnOpenEventLogSegment; hook != nil {
+		hook(ref.Path)
 	}
 	file, err := os.Open(filepath.Join(dir, ref.Path))
 	if err != nil {
