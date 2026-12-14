@@ -3334,10 +3334,51 @@ func (r *Runner) recordVerifiedEventLogPrefix(block uint64, refs []SegmentRef) {
 	if r == nil || block == 0 {
 		return
 	}
+	copied := append([]SegmentRef(nil), refs...)
+	sortSegmentRefsAscending(copied)
 	r.verifiedEventLogPrefixMu.Lock()
 	r.verifiedEventLogPrefixBlock = block
-	r.verifiedEventLogPrefixRefs = append([]SegmentRef(nil), refs...)
+	r.verifiedEventLogPrefixRefs = copied
 	r.verifiedEventLogPrefixMu.Unlock()
+}
+
+func matchedVerifiedEventLogPrefix(manifest *Manifest, targetBlock, limit uint64, authRefs []SegmentRef) uint64 {
+	if manifest == nil || targetBlock == 0 || limit == 0 || len(authRefs) == 0 {
+		return 0
+	}
+	if limit > targetBlock {
+		limit = targetBlock
+	}
+	want := collectEventLogRefsUpTo(manifest, targetBlock)
+	if len(want) == 0 {
+		return 0
+	}
+	var matchedCount int
+	var maxMatchedTo uint64
+	for matchedCount < len(want) && matchedCount < len(authRefs) {
+		if want[matchedCount] != authRefs[matchedCount] {
+			break
+		}
+		if want[matchedCount].ToTxNum > maxMatchedTo {
+			maxMatchedTo = want[matchedCount].ToTxNum
+		}
+		matchedCount++
+	}
+	if matchedCount == 0 || maxMatchedTo == 0 {
+		return 0
+	}
+	matchedEnd := min(maxMatchedTo, limit)
+	// Never skip any unmatched, compacted-replacement, or overlapping segment
+	// whose range starts at or before matchedEnd. Because want is sorted
+	// ascending by FromTxNum, want[matchedCount].FromTxNum is the minimum start
+	// block across all remaining refs want[matchedCount:].
+	if matchedCount < len(want) && want[matchedCount].FromTxNum <= matchedEnd {
+		if want[matchedCount].FromTxNum <= 1 {
+			return 0
+		}
+		matchedEnd = want[matchedCount].FromTxNum - 1
+	}
+	return matchedEnd
 }
 
 func (r *Runner) matchesVerifiedEventLogPrefix(manifest *Manifest, prefixBlock uint64) bool {
@@ -3372,19 +3413,25 @@ func (r *Runner) verifiedEventLogPrefixStart(chainDB ethdb.KeyValueReader, manif
 	if r == nil || manifest == nil || targetBlock == 0 {
 		return 1, nil
 	}
-	prefix := hint
-	if prefix == 0 {
-		r.verifiedEventLogPrefixMu.Lock()
-		prefix = r.verifiedEventLogPrefixBlock
-		r.verifiedEventLogPrefixMu.Unlock()
+	r.verifiedEventLogPrefixMu.Lock()
+	authBlock := r.verifiedEventLogPrefixBlock
+	authRefs := r.verifiedEventLogPrefixRefs
+	r.verifiedEventLogPrefixMu.Unlock()
+	if authBlock == 0 || len(authRefs) == 0 {
+		return 1, nil
 	}
-	if prefix == 0 || prefix > targetBlock || !r.matchesVerifiedEventLogPrefix(manifest, prefix) {
+	limit := min(authBlock, targetBlock)
+	if hint > 0 && hint < limit {
+		limit = hint
+	}
+	matchedEnd := matchedVerifiedEventLogPrefix(manifest, targetBlock, limit, authRefs)
+	if matchedEnd == 0 {
 		return 1, nil
 	}
 	// Legacy unanchored payloads rely on revocable StageSnapshotBuild
 	// authority: always re-query legacyBoundary before reusing any cached
 	// prefix that includes unanchored payloads.
-	if legacyMax := maxUnanchoredEventLogEndUpTo(manifest, prefix); legacyMax > 0 {
+	if legacyMax := maxUnanchoredEventLogEndUpTo(manifest, matchedEnd); legacyMax > 0 {
 		if legacyBoundary == nil {
 			return 1, nil
 		}
@@ -3396,15 +3443,22 @@ func (r *Runner) verifiedEventLogPrefixStart(chainDB ethdb.KeyValueReader, manif
 			return 1, nil
 		}
 	}
+	// Bind cached-prefix reuse to canonical stage-hash continuity at authBlock:
+	// if StageSnapshotEventLogBuild was removed, rewound, replaced, or its
+	// canonical chain hash changed, discard the cached prefix and re-verify
+	// from block 1.
 	existing, exists, readErr := rawdb.ReadStageProgressRow(chainDB, rawdb.StageSnapshotEventLogBuild)
-	if readErr != nil || !exists || !existing.HasBlockHash || existing.BlockNum != prefix {
+	if readErr != nil || !exists || !existing.HasBlockHash || existing.BlockNum != authBlock {
 		return 1, nil
 	}
-	curHash, present, hashErr := canonicalEventSourceHash(r.chain, prefix)
+	curHash, present, hashErr := canonicalEventSourceHash(r.chain, authBlock)
 	if hashErr != nil || !present || curHash != existing.BlockHash {
 		return 1, nil
 	}
-	return prefix + 1, nil
+	if matchedEnd == ^uint64(0) {
+		return matchedEnd, nil
+	}
+	return matchedEnd + 1, nil
 }
 
 func (r *Runner) reconcileEventLogBuildStageWithHint(manifest *Manifest, skipIfStageMatches bool, verifiedPrefix uint64) error {
@@ -3446,11 +3500,15 @@ func (r *Runner) reconcileEventLogBuildStageWithHint(manifest *Manifest, skipIfS
 			return err
 		}
 		writtenBlock, liveAuth, err := writeEventLogBuildStageUpToMonotonicForDirValidatedObservedMode(chainDB, r.cfg.Dir, manifest, cap, true, func(live *Manifest, liveTarget uint64) (bool, error) {
-			liveFrom, lfErr := r.verifiedEventLogPrefixStart(chainDB, live, liveTarget, verifiedPrefix, policy.legacyStateBoundary)
+			livePolicy := eventCanonicalScopePolicy{
+				verify:              canonicalEventLogTerminalVerifier(r.chain, cap),
+				legacyStateBoundary: newLazyLegacyEventStateBoundary(r.chain, cap),
+			}
+			liveFrom, lfErr := r.verifiedEventLogPrefixStart(chainDB, live, liveTarget, verifiedPrefix, livePolicy.legacyStateBoundary)
 			if lfErr != nil {
 				return false, lfErr
 			}
-			return verifyManifestEventSourceRefsWithPolicy(live, liveFrom, liveTarget, policy)
+			return verifyManifestEventSourceRefsWithPolicy(live, liveFrom, liveTarget, livePolicy)
 		})
 		if err != nil {
 			return err

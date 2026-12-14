@@ -316,6 +316,7 @@ func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, b
 	var droppedPhysical []droppedPhysRef
 	seenDroppedPaths := make(map[string]struct{})
 	var dirsToSync map[string]os.FileInfo
+	var seenDirIDs snapshotFileIdentitySet
 
 	for _, ref := range prior.Retired {
 		if ref.NormalizedDataset() != SegmentDatasetStateDomainChange || !isHistoryCoverageFamilyRef(ref) {
@@ -383,8 +384,8 @@ func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, b
 			}
 			// Authenticate the physical containing directory (allowing documented
 			// external storage tier symlinks like state-snapshots/history ->
-			// /cold/gtron/history, while deduplicating equivalent directories via
-			// os.SameFile).
+			// /cold/gtron/history, while deduplicating equivalent directories in
+			// O(1) via snapshotFileIdentitySet).
 			physDir := filepath.Clean(filepath.Dir(physPath))
 			physSt, physStErr := os.Lstat(physDir)
 			if physStErr != nil || !physSt.IsDir() || physSt.Mode()&os.ModeSymlink != 0 {
@@ -394,11 +395,10 @@ func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, b
 				if _, seen := dirsToSync[d]; seen {
 					return
 				}
-				for _, existing := range dirsToSync {
-					if os.SameFile(existing, st) {
-						return
-					}
+				if seenDirIDs.contains(st) {
+					return
 				}
+				seenDirIDs.add(st)
 				dirsToSync[d] = st
 			}
 			addDirToSync(physDir, physSt)

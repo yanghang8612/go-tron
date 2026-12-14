@@ -507,7 +507,7 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 		syncDirFn = syncSnapshotOutputDirHook
 	}
 	syncDirSet := make(map[string]string, len(missingByPath))
-	var syncedDirInfos []os.FileInfo
+	var syncedDirIDs snapshotFileIdentitySet
 	for relPath := range missingByPath {
 		var containDir, canonContainDir string
 		if physPath := physPathByRel[relPath]; physPath != "" {
@@ -522,17 +522,10 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 		}
 		info := parentCache[containDir]
 		if info != nil {
-			dup := false
-			for _, prev := range syncedDirInfos {
-				if os.SameFile(prev, info) {
-					dup = true
-					break
-				}
-			}
-			if dup {
+			if syncedDirIDs.contains(info) {
 				continue
 			}
-			syncedDirInfos = append(syncedDirInfos, info)
+			syncedDirIDs.add(info)
 		}
 		syncDirSet[containDir] = canonContainDir
 	}

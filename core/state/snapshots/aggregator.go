@@ -2207,44 +2207,100 @@ func snapshotInstallProgressRows(db ethdb.KeyValueWriter, progress *Progress, ma
 	// not publish an execution/event stage beyond the authenticated restored
 	// HEAD, nor require canonical rows that have not been replayed yet.
 	eventManifest := manifest
+	var headCap uint64
+	var hasHeadCap bool
 	if reader, ok := db.(ethdb.KeyValueReader); ok {
 		head, present, err := rawdb.ReadStateCommitmentHead(reader)
 		if err != nil {
 			return nil, err
 		}
 		if present {
-			eventManifest = eventManifestAtBlock(manifest, head.BlockNum)
+			headCap = head.BlockNum
+			hasHeadCap = true
+			eventManifest = eventManifestAtBlock(manifest, headCap)
 		}
 	}
+	publishEventStage := true
 	if reader, ok := db.(ethdb.KeyValueReader); ok {
 		legacyStateCoupled := manifest.LatestStateTxNum > 0 && manifest.VisibleTxEnd > 0
-		policy := eventCanonicalScopePolicy{
-			verify: func(n uint64, expected common.Hash) (bool, error) {
-				got, present, err := snapshotStageBoundaryHash(reader, rawdb.StageSnapshotEventLogBuild, n)
-				if err != nil || !present {
-					return false, err
-				}
-				if got != expected {
-					return false, fmt.Errorf("snapshots: restored event source block %d hash does not match canonical", n)
-				}
-				return true, nil
-			},
+		verifyAnchored := func(n uint64, expected common.Hash) (bool, error) {
+			got, present, err := snapshotStageBoundaryHash(reader, rawdb.StageSnapshotEventLogBuild, n)
+			if err != nil || !present {
+				return false, err
+			}
+			if got != expected {
+				return false, fmt.Errorf("snapshots: restored event source block %d hash does not match canonical", n)
+			}
+			return true, nil
 		}
-		if legacyStateCoupled {
-			policy.legacyStateBoundary = func() (uint64, error) { return ^uint64(0), nil }
+		var legacyLoaded bool
+		var legacyBoundary uint64
+		var legacyErr error
+		getLegacyBoundary := func() (uint64, error) {
+			if !legacyLoaded {
+				legacyLoaded = true
+				b, err := readVerifiedLegacyEventStateBoundaryFromDB(reader)
+				if err != nil {
+					legacyErr = err
+				} else {
+					if hasHeadCap && b > headCap {
+						b = headCap
+					}
+					legacyBoundary = b
+				}
+			}
+			return legacyBoundary, legacyErr
 		}
-		if verified, err := verifyEventSourceRefsWithPolicy(eventLogRefs(eventManifest), 1, ^uint64(0), policy); err != nil {
+		refs := eventLogRefs(eventManifest)
+		if !legacyStateCoupled {
+			policy := eventCanonicalScopePolicy{verify: verifyAnchored}
+			if verified, err := verifyEventSourceRefsWithPolicy(refs, 1, ^uint64(0), policy); err != nil {
+				return nil, err
+			} else if !verified {
+				return nil, errors.New("snapshots: restored event source canonical boundary unavailable")
+			}
+		} else {
+			// Legacy state-coupled catalogs may contain unanchored V4 event
+			// payloads before a verified StageSnapshotBuild row exists on a
+			// fresh target. Always authenticate every anchored payload (failing
+			// closed on malformed hash, hash mismatch, or missing canonical
+			// boundary), and enforce verified StageSnapshotBuild authority
+			// (capped at the restored HEAD) for unanchored payloads—deferring
+			// StageSnapshotEventLogBuild advancement when no verified state-
+			// build boundary covers them yet.
+			for _, ref := range refs {
+				if ref.SourceBlockHash != "" {
+					hash, err := parseEventSourceBlockHash(ref.SourceBlockHash)
+					if err != nil {
+						return nil, err
+					}
+					ok, err := verifyAnchored(ref.ToTxNum, hash)
+					if err != nil {
+						return nil, err
+					}
+					if !ok {
+						return nil, errors.New("snapshots: restored event source canonical boundary unavailable")
+					}
+					continue
+				}
+				boundary, err := getLegacyBoundary()
+				if err != nil {
+					return nil, err
+				}
+				if boundary == 0 || ref.ToTxNum > boundary {
+					publishEventStage = false
+				}
+			}
+		}
+	}
+	if publishEventStage {
+		eventRow, ok, err := eventLogBuildStageProgress(db, eventManifest)
+		if err != nil {
 			return nil, err
-		} else if !verified {
-			return nil, errors.New("snapshots: restored event source canonical boundary unavailable")
 		}
-	}
-	eventRow, ok, err := eventLogBuildStageProgress(db, eventManifest)
-	if err != nil {
-		return nil, err
-	}
-	if ok {
-		rows = append(rows, eventRow)
+		if ok {
+			rows = append(rows, eventRow)
+		}
 	}
 	return rows, nil
 }

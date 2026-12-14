@@ -373,9 +373,10 @@ var (
 		}
 		return f.Sync()
 	}
-	testDisablePendingDeletedDirFD  atomic.Bool
-	testAfterDirSyncBeforeClearHook func(canonRoot, dir string)
-	testDuringPendingDirFDSyncHook  func(canonRoot, dir string)
+	testDisablePendingDeletedDirFD      atomic.Bool
+	testAfterDirSyncBeforeClearHook     func(canonRoot, dir string)
+	testDuringPendingDirFDSyncHook      func(canonRoot, dir string)
+	testBeforeRetryDirFailureRecordHook func(canonRoot, dir string)
 )
 
 var pendingDeletedDirSyncs struct {
@@ -530,6 +531,95 @@ func recordPendingDeletedDirSyncWithInfo(canonRoot string, dirInfos map[string]o
 			_ = closeExtra.Close()
 		}
 	}
+}
+
+func recordPendingDeletedDirSyncRetryIfGen(canonRoot string, dirInfos map[string]os.FileInfo, dir string, observedGen uint64, hadEntry bool) bool {
+	if canonRoot == "" || dir == "" || !hadEntry {
+		return false
+	}
+	clean := filepath.Clean(dir)
+	pendingDeletedDirSyncs.mu.Lock()
+	var entry *pendingDeletedDirEntry
+	if set := pendingDeletedDirSyncs.byDir[canonRoot]; set != nil {
+		entry = set[clean]
+	}
+	if entry == nil {
+		pendingDeletedDirSyncs.mu.Unlock()
+		return false
+	}
+	if entry.gen != observedGen {
+		// Another concurrent failure already superseded observedGen; do not
+		// overwrite or allocate anything, but report that dir is still pending.
+		pendingDeletedDirSyncs.mu.Unlock()
+		return true
+	}
+	needRootInfo := entry.rootInfo == nil
+	savedDirInfo := entry.dirInfo
+	needDirInfo := savedDirInfo == nil
+	existingHasFD := entry.fd != nil && !entry.fd.closed && entry.fd.file != nil
+	canOpenFD := !existingHasFD && pendingDeletedDirSyncs.openFDs < maxPendingDeletedDirFDs
+	if !needRootInfo && !needDirInfo && !canOpenFD {
+		pendingDeletedDirSyncs.mu.Unlock()
+		return true
+	}
+	pendingDeletedDirSyncs.mu.Unlock()
+
+	var rootInfo os.FileInfo
+	if needRootInfo {
+		rootInfo, _ = os.Lstat(canonRoot)
+	}
+	var wantInfo os.FileInfo
+	if needDirInfo || canOpenFD {
+		wantInfo = savedDirInfo
+		if wantInfo == nil && dirInfos != nil {
+			wantInfo = dirInfos[clean]
+		}
+		if wantInfo == nil {
+			if st, err := os.Lstat(clean); err == nil && st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
+				wantInfo = st
+			}
+		}
+	}
+	var openedFD *os.File
+	if canOpenFD {
+		openedFD, wantInfo = openPendingDeletedDirFD(clean, wantInfo)
+	}
+
+	var closeExtra *os.File
+	stillPending := false
+	pendingDeletedDirSyncs.mu.Lock()
+	if set := pendingDeletedDirSyncs.byDir[canonRoot]; set != nil {
+		if cur := set[clean]; cur != nil {
+			stillPending = true
+			if cur.gen == observedGen {
+				if cur.rootInfo == nil && rootInfo != nil {
+					cur.rootInfo = rootInfo
+				}
+				if cur.dirInfo == nil && wantInfo != nil {
+					cur.dirInfo = wantInfo
+				}
+				if openedFD != nil {
+					if cur.fd == nil && pendingDeletedDirSyncs.openFDs < maxPendingDeletedDirFDs {
+						cur.fd = &pendingDeletedDirFD{file: openedFD}
+						pendingDeletedDirSyncs.openFDs++
+					} else {
+						closeExtra = openedFD
+					}
+				}
+			} else if openedFD != nil {
+				closeExtra = openedFD
+			}
+		} else if openedFD != nil {
+			closeExtra = openedFD
+		}
+	} else if openedFD != nil {
+		closeExtra = openedFD
+	}
+	pendingDeletedDirSyncs.mu.Unlock()
+	if closeExtra != nil {
+		_ = closeExtra.Close()
+	}
+	return stillPending
 }
 
 func observePendingDeletedDirSyncGen(canonRoot, dir string) (uint64, bool) {
@@ -699,15 +789,20 @@ func flushDeletedDirsWithSyncTracking(canonRoot string, deletedDirs map[string]s
 	sort.Strings(dirs)
 	var firstErr error
 	recordFailure := func(d string, fromDeletedDirs bool, observedGen uint64, hadEntry bool, err error) {
-		// If this goroutine was ONLY retrying an existing pending entry that
-		// another concurrent flusher already cleared, do NOT re-insert a zombie
-		// pending obligation with no FD.
+		// If this goroutine was ONLY retrying an existing pending entry,
+		// check-and-update atomically under pendingDeletedDirSyncs.mu so a
+		// concurrently cleared entry can never be resurrected as a zombie
+		// obligation without an FD.
 		if !fromDeletedDirs {
-			if curGen, exists := observePendingDeletedDirSyncGen(canonRoot, d); !exists || (hadEntry && curGen != observedGen) {
+			if hook := testBeforeRetryDirFailureRecordHook; hook != nil {
+				hook(canonRoot, d)
+			}
+			if !recordPendingDeletedDirSyncRetryIfGen(canonRoot, dirInfos, d, observedGen, hadEntry) {
 				return
 			}
+		} else {
+			recordPendingDeletedDirSyncWithInfo(canonRoot, dirInfos, d)
 		}
-		recordPendingDeletedDirSyncWithInfo(canonRoot, dirInfos, d)
 		failed[d] = struct{}{}
 		if firstErr == nil {
 			firstErr = err
