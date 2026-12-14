@@ -146,6 +146,8 @@ type StateDB struct {
 	copiedUnpublishedNoJournalAccounts           []accountFinalDomainTouch
 	copiedUnpublishedNoJournalKVs                []kvFinalDomainTouch
 	copiedUnpublishedUnreplayable                bool
+	copiedUnpublishedFromVersioned               bool
+	copiedHasUnpublishedStage                    bool
 	domainStageRetainedCopiedUnpublishedJournal  []journalChange
 	domainStageRetainedCopiedUnpublishedAccounts []accountFinalDomainTouch
 	domainStageRetainedCopiedUnpublishedKVs      []kvFinalDomainTouch
@@ -392,9 +394,10 @@ type StateDB struct {
 	// the chainmu critical path. With deferFold false (the default) the commit
 	// path is byte-identical to the synchronous one — the deferFold branch is
 	// simply not taken. See CapturedCommit.
-	deferFold         bool
-	capturedFold      *CapturedCommit
-	activeAtomicScope *CommitScope
+	deferFold            bool
+	capturedFold         *CapturedCommit
+	activeAtomicScope    *CommitScope
+	borrowedAtomicBuffer bool
 
 	// accountKVIndexStore is the physical latest-state index view. It defaults
 	// to the disk DB, but block application points it at blockbuffer so latest
@@ -674,6 +677,7 @@ type CommitScope struct {
 	atomicCommitted    bool
 	atomicUnflushed    bool
 	atomicClosed       bool
+	borrowedAtomic     bool
 	atomicParent       rawdb.StateCommitmentHead
 	atomicParentErr    error
 	atomicFlushErr     error
@@ -722,6 +726,8 @@ func (s *StateDB) NewCommitScope() *CommitScope {
 		index = scope.atomicBuffer
 		s.accountKVIndexStore = index
 		s.activeAtomicScope = scope
+	} else if s.activeAtomicScope != nil || s.borrowedAtomicBuffer {
+		scope.borrowedAtomic = true
 	}
 	scope.history = NewDomainHistoryState(s, 0)
 	scope.commitment = &commitScopeCommitment{}
@@ -742,15 +748,17 @@ func (s *StateDB) NewCommitScope() *CommitScope {
 		Commitment:      scope.commitment,
 		UnindexedWrites: true,
 	})
-	if scope.atomicBuffer == nil {
-		s.setAccountKVLatestView(scope.latestReader, scope.latestReader)
-	} else {
-		// The private atomic writer changes transport only, not this StateDB's
-		// logical parent cut. Retain its owned decoded working-set cache.
-		s.accountKVLatestReader = scope.latestReader
-		s.accountKVLatestIterator = scope.latestReader
+	if !scope.borrowedAtomic {
+		if scope.atomicBuffer == nil {
+			s.setAccountKVLatestView(scope.latestReader, scope.latestReader)
+		} else {
+			// The private atomic writer changes transport only, not this StateDB's
+			// logical parent cut. Retain its owned decoded working-set cache.
+			s.accountKVLatestReader = scope.latestReader
+			s.accountKVLatestIterator = scope.latestReader
+		}
+		s.flatLatestReader = scope.latestReader
 	}
-	s.flatLatestReader = scope.latestReader
 	return scope
 }
 
@@ -890,6 +898,9 @@ func (scope *CommitScope) Abort() error {
 	if scope == nil {
 		return nil
 	}
+	if scope.atomicBuffer != nil && scope.atomicClosed {
+		return nil
+	}
 	err := scope.FlushLatestCommitted()
 	if scope.tx != nil {
 		if closeErr := scope.tx.Close(); err == nil {
@@ -902,6 +913,9 @@ func (scope *CommitScope) Abort() error {
 
 func (scope *CommitScope) Discard() {
 	if scope == nil {
+		return
+	}
+	if scope.atomicBuffer != nil && scope.atomicClosed {
 		return
 	}
 	if scope.tx != nil {
@@ -925,6 +939,11 @@ func (scope *CommitScope) discardWithCachePolicy(preserveAtomicCaches bool) {
 	if scope == nil {
 		return
 	}
+	// R27-P2-03: Idempotent atomic scope discard — a delayed Discard() on an
+	// already-closed scope must never touch a newer scope's active index store.
+	if scope.atomicBuffer != nil && scope.atomicClosed {
+		return
+	}
 	if scope.tx != nil {
 		scope.tx.Discard()
 	}
@@ -940,7 +959,10 @@ func (scope *CommitScope) discardWithCachePolicy(preserveAtomicCaches bool) {
 	if scope.latestReader != nil {
 		scope.latestReader.generation = nil
 	}
-	scope.detachLatestView(preserveAtomicCaches)
+	ownsActiveAtomic := scope.atomicBuffer == nil || (scope.state != nil && scope.state.activeAtomicScope == scope)
+	if ownsActiveAtomic {
+		scope.detachLatestView(preserveAtomicCaches)
+	}
 	if scope.atomicBuffer != nil {
 		// R22-P1-04: Any un-flushed or un-joined bare-store scope that already
 		// wrote external history must mark those history writers stale when
@@ -963,8 +985,8 @@ func (scope *CommitScope) discardWithCachePolicy(preserveAtomicCaches bool) {
 		scope.atomicCommitted = false
 		scope.atomicUnflushed = false
 		scope.atomicBuffer.Discard()
-		scope.state.accountKVIndexStore = scope.originalIndex
-		if scope.state.activeAtomicScope == scope {
+		if ownsActiveAtomic && scope.state != nil {
+			scope.state.accountKVIndexStore = scope.originalIndex
 			scope.state.activeAtomicScope = nil
 		}
 	}
@@ -2752,11 +2774,13 @@ func (s *StateDB) SetAccountKVIndexStore(store interface {
 	// invalidate affected cache rows; discarding here would defeat cross-block
 	// residency. Value wrappers are conservatively treated as new views, and
 	// must not reach interface equality because they may be non-comparable.
-	if reader, ok := s.accountKVLatestReader.(*commitScopeLatestReader); ok && reader.atomicScope != nil {
-		base := reader.atomicScope.atomicBase
-		typ := reflect.TypeOf(store)
-		if typ != nil && typ.Kind() == reflect.Pointer && reflect.TypeOf(base) == typ && base == store {
-			return
+	if s.activeAtomicScope != nil {
+		if reader, ok := s.accountKVLatestReader.(*commitScopeLatestReader); ok && reader.atomicScope != nil {
+			base := reader.atomicScope.atomicBase
+			typ := reflect.TypeOf(store)
+			if typ != nil && typ.Kind() == reflect.Pointer && reflect.TypeOf(base) == typ && base == store {
+				return
+			}
 		}
 	}
 	storeType := reflect.TypeOf(store)
@@ -2766,6 +2790,18 @@ func (s *StateDB) SetAccountKVIndexStore(store interface {
 		s.clearLegacyDelegationCache()
 		s.clearLegacyStorageRowCache()
 		s.oldRewardVICache = nil
+		if s.borrowedAtomicBuffer {
+			s.borrowedAtomicBuffer = false
+			if reader, ok := s.accountKVLatestReader.(*commitScopeLatestReader); ok && reader != nil && reader.atomicScope != nil && reader.atomicScope != s.activeAtomicScope {
+				if s.accountKVLatestIterator == reader {
+					s.accountKVLatestIterator = nil
+				}
+				if s.flatLatestReader == reader {
+					s.flatLatestReader = nil
+				}
+				s.accountKVLatestReader = nil
+			}
+		}
 	}
 	s.accountKVIndexStore = store
 }
@@ -3112,6 +3148,7 @@ func (s *StateDB) mustRecordReplayableTemporalHistory() bool {
 		s.domainCaptureReconstructPending ||
 		s.domainCaptureHasUnpublishedStage ||
 		s.domainPublishCheckpoint.valid ||
+		s.copiedPublished != nil ||
 		len(s.domainChangeNoJournalAccounts) > 0 ||
 		len(s.domainChangeNoJournalKVs) > 0 ||
 		len(s.domainStageRetainedNoJournalAccounts) > 0 ||
@@ -3883,7 +3920,13 @@ func (s *StateDB) setDomainChangeSetWriterRangeInternal(writer ethdb.KeyValueWri
 	var implicitInitErr error
 	var inheritCopiedPrefix bool
 	if !keepNoJournal && writer != nil {
-		if s.hasStalePublishedWriter(blockNum, writer) {
+		if s.copiedHasUnpublishedStage {
+			implicitInitErr = fmt.Errorf("state domain change capture: copy inherited buffered unpublished stage work whose per-transaction boundaries cannot be reconstructed; finish parent stage before copying")
+		}
+		if implicitInitErr == nil && s.copiedUnpublishedUnreplayable {
+			implicitInitErr = fmt.Errorf("state domain change capture: cannot reconstruct across unreplayable pre-copy disabled-capture or detached versioned-reader mutation")
+		}
+		if implicitInitErr == nil && s.hasStalePublishedWriter(blockNum, writer) {
 			implicitInitErr = fmt.Errorf("state domain change capture: cannot reuse writer containing stale published history for block %d; supply a fresh writer", blockNum)
 		}
 		if implicitInitErr == nil {
@@ -4062,6 +4105,9 @@ func (s *StateDB) beginDomainChangeJournalCaptureFromMarkInternal(writer ethdb.K
 	}
 	if startMark < 0 || startMark > s.journal.length() {
 		return fmt.Errorf("state domain change capture: invalid startMark %d for journal length %d", startMark, s.journal.length())
+	}
+	if s.copiedHasUnpublishedStage {
+		return fmt.Errorf("state domain change capture: copy inherited buffered unpublished stage work whose per-transaction boundaries cannot be reconstructed; finish parent stage before copying")
 	}
 	hasSurvivingNoJournal := len(s.domainChangeNoJournalAccounts) > 0 || len(s.domainChangeNoJournalKVs) > 0 ||
 		len(s.domainStageRetainedNoJournalAccounts) > 0 || len(s.domainStageRetainedNoJournalKVs) > 0 ||
@@ -8468,9 +8514,10 @@ func (s *StateDB) cloneKVChangeForHistoryCopy(e kvChange, probeDirtyPrev bool) k
 		historyPrevExists: e.historyPrevExists,
 		historyPrevVal:    bytes.Clone(e.historyPrevVal),
 	}
-	// R26-P2-02: Snapshot the durable before-image recorded on obj.kvDirty when
-	// !hadEntry so later post-copy writes/deletes never lose the exact prior state.
-	if probeDirtyPrev && !out.hasHistoryPrev && !out.hadEntry && s != nil {
+	// R26-P2-02 / R27-P1-02: Snapshot the durable before-image recorded on
+	// obj.kvDirty when !hadEntry ONLY while unbound from any speculative
+	// transactionVersionedReader (never freezing a speculative versioned value).
+	if probeDirtyPrev && !out.hasHistoryPrev && !out.hadEntry && s != nil && s.transactionVersionedReader == nil {
 		if obj := s.stateObjects[out.address]; obj != nil {
 			if cur, ok := obj.kvDirty[out.mapKey]; ok && cur.prevLoaded {
 				out.hasHistoryPrev = true
@@ -8480,6 +8527,53 @@ func (s *StateDB) cloneKVChangeForHistoryCopy(e kvChange, probeDirtyPrev bool) k
 		}
 	}
 	return out
+}
+
+func (s *StateDB) scrubCopiedUnpublishedForVersionedUnbind() {
+	if s == nil {
+		return
+	}
+	scrubJournalSlice := func(entries []journalChange) {
+		for i, entry := range entries {
+			switch e := entry.(type) {
+			case kvChange:
+				if e.hasHistoryPrev {
+					e.hasHistoryPrev = false
+					e.historyPrevExists = false
+					e.historyPrevVal = nil
+					entries[i] = e
+				}
+			case *kvChange:
+				if e != nil && e.hasHistoryPrev {
+					e.hasHistoryPrev = false
+					e.historyPrevExists = false
+					e.historyPrevVal = nil
+				}
+			case contractMetadataKVChange:
+				if e.hasHistoryPrev {
+					e.hasHistoryPrev = false
+					e.historyPrevExists = false
+					e.historyPrevVal = nil
+					entries[i] = e
+				}
+			}
+		}
+	}
+	scrubKVSlice := func(items []kvFinalDomainTouch) {
+		for i := range items {
+			if items[i].change.hasHistoryPrev {
+				items[i].change.hasHistoryPrev = false
+				items[i].change.historyPrevExists = false
+				items[i].change.historyPrevVal = nil
+			}
+		}
+	}
+	scrubJournalSlice(s.copiedUnpublishedJournal)
+	scrubJournalSlice(s.domainStageRetainedCopiedUnpublishedJournal)
+	scrubKVSlice(s.copiedUnpublishedNoJournalKVs)
+	scrubKVSlice(s.domainStageRetainedCopiedUnpublishedKVs)
+	s.copiedUnpublishedFromVersioned = false
+	s.copiedUnpublishedUnreplayable = true
 }
 
 func (s *StateDB) cloneJournalChangeForHistoryCopy(entry journalChange, probeDirtyPrev bool) (cloned journalChange, keep bool, unreplayable bool) {
@@ -8589,16 +8683,16 @@ func (s *StateDB) cloneJournalChangeForHistoryCopy(entry journalChange, probeDir
 	}
 }
 
-func (s *StateDB) snapshotCopiedUnpublishedHistory() ([]journalChange, []accountFinalDomainTouch, []kvFinalDomainTouch, bool) {
+func (s *StateDB) snapshotCopiedUnpublishedHistory() ([]journalChange, []accountFinalDomainTouch, []kvFinalDomainTouch, bool, bool) {
 	if s == nil {
-		return nil, nil, nil, false
+		return nil, nil, nil, false, false
 	}
 	unreplayable := s.copiedUnpublishedUnreplayable
 	if !s.mustRecordReplayableTemporalHistory() {
 		if s.hasDisabledCaptureUnreplayableMark {
 			unreplayable = true
 		}
-		return nil, nil, nil, unreplayable
+		return nil, nil, nil, unreplayable, false
 	}
 	pubMark := 0
 	if s.domainPublishCheckpoint.valid {
@@ -8635,7 +8729,7 @@ func (s *StateDB) snapshotCopiedUnpublishedHistory() ([]journalChange, []account
 	localAccCount := len(s.domainStageRetainedNoJournalAccounts) + len(s.domainChangeNoJournalAccounts)
 	localKVCount := len(s.domainStageRetainedNoJournalKVs) + len(s.domainChangeNoJournalKVs)
 	if parentJournalCount == 0 && priorJournalCount == 0 && priorAccCount == 0 && priorKVCount == 0 && localAccCount == 0 && localKVCount == 0 {
-		return nil, nil, nil, unreplayable
+		return nil, nil, nil, unreplayable, false
 	}
 
 	var outJournal []journalChange
@@ -8773,7 +8867,9 @@ func (s *StateDB) snapshotCopiedUnpublishedHistory() ([]journalChange, []account
 	if len(outKVs) == 0 {
 		outKVs = nil
 	}
-	return outJournal, outAccs, outKVs, unreplayable
+	hasAny := len(outJournal) > 0 || len(outAccs) > 0 || len(outKVs) > 0
+	fromVersioned := hasAny && (s.copiedUnpublishedFromVersioned || s.transactionVersionedReader != nil)
+	return outJournal, outAccs, outKVs, unreplayable, fromVersioned
 }
 
 func (s *StateDB) newCopyBase(accountHint int) *StateDB {
@@ -8792,7 +8888,7 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 		txFinalizeDirty[addr] = struct{}{}
 	}
 	copiedPub, snapshotWork := s.snapshotCopiedPublishedState()
-	copiedUnpubJournal, copiedUnpubAccs, copiedUnpubKVs, copiedUnpubBad := s.snapshotCopiedUnpublishedHistory()
+	copiedUnpubJournal, copiedUnpubAccs, copiedUnpubKVs, copiedUnpubBad, copiedUnpubFromVer := s.snapshotCopiedUnpublishedHistory()
 	cp := &StateDB{
 		db:                                 s.db,
 		dbErr:                              s.dbErr,
@@ -8839,6 +8935,9 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 		copiedUnpublishedNoJournalAccounts:   copiedUnpubAccs,
 		copiedUnpublishedNoJournalKVs:        copiedUnpubKVs,
 		copiedUnpublishedUnreplayable:        copiedUnpubBad,
+		copiedUnpublishedFromVersioned:       copiedUnpubFromVer,
+		copiedHasUnpublishedStage:            s.copiedHasUnpublishedStage || s.domainCaptureHasUnpublishedStage,
+		borrowedAtomicBuffer:                 s.borrowedAtomicBuffer || s.activeAtomicScope != nil,
 		disabledCaptureUnreplayableNoJournal: s.disabledCaptureUnreplayableNoJournal,
 	}
 	// Clone commitScopeLatestReader per copy so concurrent shadow/speculative
@@ -10395,8 +10494,20 @@ func (s *StateDB) CommitWithStatsOptions(opts CommitOptions) (tcommon.Hash, Comm
 }
 
 func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope) (hashRet tcommon.Hash, statsRet CommitStats, retErr error) {
+	if s.borrowedAtomicBuffer {
+		return tcommon.Hash{}, CommitStats{}, errors.New("state commit blocked: copy borrows parent standalone commit scope buffer; install an independent index store before committing")
+	}
+	if scope != nil && scope.borrowedAtomic {
+		return tcommon.Hash{}, CommitStats{}, errors.New("state commit blocked: commit scope was created over a borrowed standalone atomic buffer")
+	}
 	if s.activeAtomicScope != nil && scope != s.activeAtomicScope {
 		return tcommon.Hash{}, CommitStats{}, errors.New("state commit blocked: active standalone commit scope owns private index buffer; commit through that scope or close/discard it first")
+	}
+	if scope != nil && scope.atomicBuffer != nil {
+		buf, ok := s.accountKVIndexStore.(*blockbuffer.Buffer)
+		if s.activeAtomicScope != scope || !ok || buf != scope.atomicBuffer {
+			return tcommon.Hash{}, CommitStats{}, errors.New("state commit blocked: standalone commit scope does not own active index buffer")
+		}
 	}
 	if err := scope.checkAtomicParent(); err != nil {
 		return tcommon.Hash{}, CommitStats{}, err
@@ -10448,6 +10559,9 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	}
 	if s.domainCaptureHasUnpublishedStage {
 		return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: domain change stage still has unpublished buffered changes starting at journal mark %d; publish via FlushFinal/CollectFinal or reconstruct before commit", s.domainCaptureUnpublishedStageStartMark)
+	}
+	if s.copiedHasUnpublishedStage {
+		return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: copy inherited buffered unpublished stage work; resolve parent stage before committing")
 	}
 	if s.domainCapturePendingPackedTransfer {
 		return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: packed history prefix has not been transferred to the new writer yet; call FlushFinal or CollectFinal before commit")
@@ -11780,6 +11894,8 @@ func (s *StateDB) resetJournal() {
 	s.disabledCaptureUnreplayableMark = 0
 	s.disabledCaptureUnreplayableNoJournal = false
 	s.copiedUnpublishedUnreplayable = false
+	s.copiedUnpublishedFromVersioned = false
+	s.copiedHasUnpublishedStage = false
 	if len(s.copiedUnpublishedJournal) > 0 {
 		clear(s.copiedUnpublishedJournal)
 		s.copiedUnpublishedJournal = s.copiedUnpublishedJournal[:0]

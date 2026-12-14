@@ -61,6 +61,9 @@ func (s *StateDB) BeginDomainChangeStageWithConfig(writer ethdb.KeyValueWriter, 
 	if s.domainCaptureHasUnpublishedStage && hasSurvivingWork {
 		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage while unpublished buffered changes starting at mark %d remain un-flushed; publish existing stage or use BeginDomainChangeStageFromMark", s.domainCaptureUnpublishedStageStartMark)
 	}
+	if s.copiedHasUnpublishedStage {
+		return nil, fmt.Errorf("state domain change stage: copy inherited buffered unpublished stage work whose per-transaction boundaries cannot be reconstructed; finish parent stage before copying")
+	}
 	// R22-P1-03 / R24-P1-01: Reject implicit stage creation when preserved
 	// unconsumed no-journal inputs coexist with surviving journal entries not
 	// covered by a matching checkpoint, or when unreplayable disabled-capture

@@ -847,6 +847,9 @@ func (s *StateDB) publishDomainChangesSince(publisher StateDomainChangePublisher
 	if s.domainCaptureHasUnpublishedStage {
 		return fmt.Errorf("state domain change capture: cannot publish directly while an unpublished stage holds buffered history starting at journal mark %d; publish through the stage or reconstruct capture first", s.domainCaptureUnpublishedStageStartMark)
 	}
+	if s.copiedHasUnpublishedStage {
+		return fmt.Errorf("state domain change capture: cannot publish directly from copy carrying buffered unpublished stage work")
+	}
 	if s.domainCapturePendingPackedTransfer {
 		return fmt.Errorf("state domain change capture: cannot publish directly while a packed history prefix transfer is pending for block %d", s.changeSet.blockNum)
 	}
@@ -3323,6 +3326,7 @@ func (s *StateDB) finishDomainChangeFlush() {
 		clear(s.copiedUnpublishedNoJournalKVs)
 		s.copiedUnpublishedNoJournalKVs = s.copiedUnpublishedNoJournalKVs[:0]
 	}
+	s.copiedUnpublishedFromVersioned = false
 	if (s.domainCaptureReconstructPending || s.changeSet.reconstructPrefixPending) && s.changeSet.lastCollectedStartMark <= s.domainCaptureReconstructStartMark {
 		s.domainCaptureReconstructPending = false
 		s.domainCaptureReconstructStartMark = 0

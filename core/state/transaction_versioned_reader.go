@@ -334,6 +334,12 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 		if leavingVersioned && s.journal != nil {
 			s.scrubJournalForVersionedUnbind(rebasedGens, reader, txIndex)
 		}
+		// R27-P1-02: Scrub copied-unpublished speculative preimages and block
+		// authoritative history publication whenever a bound copy detaches/rebinds
+		// or generation rebasing invalidates inherited unpublished entries.
+		if leavingVersioned && (s.copiedUnpublishedFromVersioned || (len(rebasedGens) > 0 && s.hasAnyCopiedUnpublishedHistory())) {
+			s.scrubCopiedUnpublishedForVersionedUnbind()
+		}
 	}
 	wasBound := s.transactionVersionedReader != nil
 	s.transactionVersionedReader = reader

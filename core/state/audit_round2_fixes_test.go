@@ -38584,30 +38584,41 @@ func TestRound27_R26P102_CopyDuringUnpublishedStageDoesNotShadowRetainedKVBefore
 					t.Fatal("R26-P1-02: Copy imported unpublished FlushOrdinal physicalKV K=v1 into copiedPublished")
 				}
 			}
-
-			st2, err := cp.BeginDomainChangeStageWithConfig(wOrig, txRange2, rowCfg)
-			if err != nil {
-				t.Fatal(err)
+			if !cp.copiedHasUnpublishedStage {
+				t.Fatal("R27-P2-01/P2-04: mid-stage copy must latch copiedHasUnpublishedStage")
 			}
-			wantNext := "v1"
+			// Speculative read on mid-stage copy sees buffered v1 cleanly.
+			if got, ok, err := cp.GetAccountKV(addrA, kvdomains.AccountResourceAux, []byte("K")); err != nil || !ok || string(got) != "v1" {
+				t.Fatalf("speculative mid-stage GetAccountKV=(%q,%v,%v), want v1", got, ok, err)
+			}
 			if tc.extraV2 {
 				if err := cp.SetAccountKVFinal(addrA, kvdomains.AccountResourceAux, []byte("K"), []byte("v2")); err != nil {
 					t.Fatal(err)
 				}
-				wantNext = "v2"
 			}
-			if err := st2.FlushFinal(); err != nil {
+			// Authoritative capture/stage init and direct Commit MUST fail closed on mid-stage copy.
+			if _, err := cp.BeginDomainChangeStageWithConfig(wOrig, txRange2, rowCfg); err == nil {
+				t.Fatal("R27-P2-01: mid-stage copy unexpectedly allowed BeginDomainChangeStageWithConfig")
+			}
+			if err := cp.BeginDomainChangeJournalCaptureFromMark(wOrig, 2, b2Hash, 2, 5, 0); err == nil {
+				t.Fatal("R27-P2-01: mid-stage copy unexpectedly allowed BeginDomainChangeJournalCaptureFromMark")
+			}
+			if _, _, err := cp.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5}); err == nil {
+				t.Fatal("R27-P2-04: mid-stage copy unexpectedly allowed direct Commit without finishing parent stage")
+			}
+			// Finishing the parent stage st1 still commits and unwinds cleanly without corruption.
+			if err := st1.FlushFinal(); err != nil {
 				t.Fatal(err)
 			}
-			r2, _, err := cp.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5})
+			r2, _, err := s2.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if err := wOrig.Write(); err != nil {
 				t.Fatal(err)
 			}
-			if got, ok, err := rawdb.ReadStateKVLatest(disk, addrA, 0, kvdomains.AccountResourceAux, []byte("K")); err != nil || !ok || string(got) != wantNext {
-				t.Fatalf("latest K=(%q,%v,%v), want %q", got, ok, err, wantNext)
+			if got, ok, err := rawdb.ReadStateKVLatest(disk, addrA, 0, kvdomains.AccountResourceAux, []byte("K")); err != nil || !ok || string(got) != "v1" {
+				t.Fatalf("parent latest K=(%q,%v,%v), want v1", got, ok, err)
 			}
 			rows := readBlockDomainChangesForTest(t, disk, 2)
 			foundK := false
@@ -38836,7 +38847,7 @@ func TestRound27_R26P103_CopyPreservesUnpublishedParentJournalWithPendingNoJourn
 		}
 	})
 
-	t.Run("C_nested_copy_across_unpublished_stage_and_post_drain_revert_guard", func(t *testing.T) {
+	t.Run("C_nested_copy_preserves_unflushed_chain_and_post_drain_revert_guard", func(t *testing.T) {
 		disk := ethrawdb.NewMemoryDatabase()
 		db := NewDatabase(disk)
 		t.Cleanup(func() { _ = db.Close() })
@@ -38866,17 +38877,10 @@ func TestRound27_R26P103_CopyPreservesUnpublishedParentJournalWithPendingNoJourn
 		if err != nil {
 			t.Fatal(err)
 		}
-		// c1 buffers A (+50) and C (+30) in an unpublished stage via FlushOrdinal.
-		st1, err := c1.BeginDomainChangeStageWithConfig(disk.NewBatch(), txRange2, rowCfg)
-		if err != nil {
-			t.Fatal(err)
-		}
+		// c1 adds unflushed C (+30) before copying (no mid-stage FlushOrdinal).
 		c1.AddBalance(addrC, 30)
-		if err := st1.FlushOrdinal(0, 0); err != nil {
-			t.Fatal(err)
-		}
 
-		// Nested copy c2 from c1 while st1 is unpublished must retain BOTH A (+50) and C (+30).
+		// Nested copy c2 from c1 must retain BOTH A (+50) and C (+30).
 		c2, err := c1.Copy()
 		if err != nil {
 			t.Fatal(err)
@@ -39470,4 +39474,613 @@ func TestRound27_R26P204_SpeculativeFreshWriterCaptureCannotCommitIncompleteBloc
 			t.Fatalf("R26-P2-04 positive control: unwind=%s err=%v want=%s", uParent.Hex(), err, r1.Hex())
 		}
 	})
+}
+
+// Round-28 R27-P1-01: Mutations performed on a Copy() that carries a valid
+// copiedPublished prefix BEFORE capture initialization MUST record full
+// replayable journal/no-journal entries so a nested copy c2 := c1.Copy()
+// preserves them when continuing publication on W and unwinding to parent.
+func TestRound28_R27P101_NestedCopyPreservesPreCaptureMutationsAfterPublishedPrefix(t *testing.T) {
+	addrX := testAddr(0xc1)
+	addrA := testAddr(0xc2)
+	addrB := testAddr(0xc3)
+	b1Hash := tcommon.Hash{31: 1}
+	b2Hash := tcommon.Hash{31: 2}
+	txRange2 := &rawdb.StateTxRange{BlockNum: 2, BlockHash: b2Hash, BeginTxNum: 2, EndTxNum: 5}
+	rowCfg := DefaultStateDomainChangePublicationConfig()
+	rowCfg.WriteBlock = nil
+
+	disk := ethrawdb.NewMemoryDatabase()
+	db := NewDatabase(disk)
+	t.Cleanup(func() { _ = db.Close() })
+
+	s1, err := New(tcommon.Hash{}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1.CreateAccount(addrX, corepb.AccountType_Normal)
+	s1.AddBalance(addrX, 100)
+	s1.CreateAccount(addrA, corepb.AccountType_Normal)
+	s1.AddBalance(addrA, 100)
+	s1.CreateAccount(addrB, corepb.AccountType_Normal)
+	s1.AddBalance(addrB, 100)
+	r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Parent publishes X onto W over [2,5].
+	s2, err := New(r1, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wOrig := disk.NewBatch()
+	s2.BeginDomainChangeJournalCapture(wOrig, 2, b2Hash, 2, 5)
+	s2.AddBalance(addrX, 5)
+	if err := s2.FlushDomainChangesSince(0, 2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Copy c1 inherits valid copiedPublished prefix; mutate A (balance) and B (reward)
+	// BEFORE initializing capture on c1, then take nested copy c2.
+	c1, err := s2.Copy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1.AddBalance(addrA, 50)
+	c1.AddAllowanceFinalReward(addrB, 25)
+	if c1.disabledCaptureUnreplayableNoJournal {
+		t.Fatal("R27-P1-01: c1 with copiedPublished prefix wrongly marked no-journal reward unreplayable")
+	}
+
+	c2, err := c1.Copy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := c2.BeginDomainChangeStageWithConfig(wOrig, txRange2, rowCfg)
+	if err != nil {
+		t.Fatalf("R27-P1-01: nested copy stage init failed: %v", err)
+	}
+	if err := st.FlushFinal(); err != nil {
+		t.Fatal(err)
+	}
+	r2, _, err := c2.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wOrig.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if rebuilt, err := statedomains.RebuildMuHashCommitment(disk); err != nil || rebuilt != r2 {
+		t.Fatalf("R27-P1-01: MuHash=%s err=%v want=%s", rebuilt.Hex(), err, r2.Hex())
+	}
+	uParent, err := statedomains.UnwindMuHashCommitment(
+		disk,
+		statedomains.CommitmentIdentity{BlockNum: 2, BlockHash: b2Hash, ParentHash: b1Hash, TxNum: 5},
+		statedomains.CommitmentIdentity{BlockNum: 1, BlockHash: b1Hash, TxNum: 1},
+		r1,
+	)
+	if err != nil || uParent != r1 {
+		t.Fatalf("R27-P1-01: unwind=%s err=%v want=%s", uParent.Hex(), err, r1.Hex())
+	}
+	checkS, err := New(r1, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checkS.GetBalance(addrA) != 100 || checkS.GetAllowance(addrB) != 0 {
+		t.Fatalf("R27-P1-01: unwound state A.bal=%d B.allow=%d, want (100,0)", checkS.GetBalance(addrA), checkS.GetAllowance(addrB))
+	}
+}
+
+// Round-28 R27-P1-02: Copying unpublished mutations while bound to a
+// transactionVersionedReader must NEVER freeze speculative versioned preimages
+// as durable history; detaching the reader scrubs copied preimages and blocks
+// authoritative temporal history publication while keeping state-only commits working.
+func TestRound28_R27P102_BoundCopyDetachRejectsUnrebasedVersionedHistoryWhileAllowingStateCommit(t *testing.T) {
+	addrC := testAddr(0xc4)
+	addrA := testAddr(0xc5)
+	b1Hash := tcommon.Hash{31: 1}
+	b2Hash := tcommon.Hash{31: 2}
+	txRange2 := &rawdb.StateTxRange{BlockNum: 2, BlockHash: b2Hash, BeginTxNum: 2, EndTxNum: 5}
+	rowCfg := DefaultStateDomainChangePublicationConfig()
+	rowCfg.WriteBlock = nil
+	abiA := []byte(`{"entrys":[{"name":"durableA","type":"Function"}]}`)
+	abiV := []byte(`{"entrys":[{"name":"speculativeV","type":"Function"}]}`)
+	abiX := []byte(`{"entrys":[{"name":"boundWriteX","type":"Function"}]}`)
+	abiB := []byte(`{"entrys":[{"name":"postDetachB","type":"Function"}]}`)
+
+	t.Run("A_KV_speculative_preimage_not_frozen_and_detach_blocks_history_while_state_commit_works", func(t *testing.T) {
+		disk := ethrawdb.NewMemoryDatabase()
+		db := NewDatabase(disk)
+		t.Cleanup(func() { _ = db.Close() })
+
+		s1, err := New(tcommon.Hash{}, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1.CreateAccount(addrC, corepb.AccountType_Contract)
+		s1.SetContract(addrC, &contractpb.SmartContract{ContractAddress: addrC.Bytes(), Name: "R28VerContract"})
+		if err := s1.SetAccountKV(addrC, kvdomains.ContractABI, contractABIKVKey, abiA); err != nil {
+			t.Fatal(err)
+		}
+		r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		s2, err := New(r1, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2.BeginDomainChangeJournalCapture(disk.NewBatch(), 2, b2Hash, 2, 5)
+		verReader := testTransactionVersionedReader{
+			{Kind: TransactionAccessAccountKV, Address: addrC, KVDomain: kvdomains.ContractABI, LogicalKey: string(contractABIKVKey)}: {
+				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: abiV}},
+			},
+		}
+		s2.SetTransactionVersionedValueReader(verReader, 2)
+		if err := s2.SetAccountKV(addrC, kvdomains.ContractABI, contractABIKVKey, abiX); err != nil {
+			t.Fatal(err)
+		}
+
+		cp, err := s2.Copy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cp.copiedUnpublishedFromVersioned {
+			t.Fatal("R27-P1-02(A): bound copy did not latch copiedUnpublishedFromVersioned")
+		}
+		for _, entry := range cp.copiedUnpublishedJournal {
+			if kv, ok := entry.(kvChange); ok && kv.hasHistoryPrev {
+				t.Fatalf("R27-P1-02(A): bound copy froze speculative versioned preimage %q in copiedUnpublishedJournal", kv.historyPrevVal)
+			}
+		}
+
+		// Detach versioned reader on copy: must scrub and mark copiedUnpublishedUnreplayable.
+		cp.SetTransactionVersionedValueReader(nil, 0)
+		if !cp.copiedUnpublishedUnreplayable {
+			t.Fatal("R27-P1-02(A): detaching bound copy did not latch copiedUnpublishedUnreplayable")
+		}
+		if err := cp.SetAccountKV(addrC, kvdomains.ContractABI, contractABIKVKey, abiB); err != nil {
+			t.Fatal(err)
+		}
+
+		// All authoritative temporal capture paths MUST reject.
+		if _, err := cp.BeginDomainChangeStageWithConfig(disk.NewBatch(), txRange2, rowCfg); err == nil {
+			t.Fatal("R27-P1-02(A): BeginDomainChangeStageWithConfig accepted detached bound-copy unpublished history")
+		}
+		if err := cp.BeginDomainChangeJournalCaptureFromMark(disk.NewBatch(), 2, b2Hash, 2, 5, 0); err == nil {
+			t.Fatal("R27-P1-02(A): FromMark(0) accepted detached bound-copy unpublished history")
+		}
+		wImp := disk.NewBatch()
+		cp.BeginDomainChangeJournalCapture(wImp, 2, b2Hash, 2, 5)
+		if err := cp.FlushDomainChangesSince(0, 3); err == nil {
+			t.Fatal("R27-P1-02(A): implicit BeginDomainChangeJournalCapture + Flush bypassed unreplayable guard")
+		}
+		if _, _, err := cp.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5}); err == nil {
+			t.Fatal("R27-P1-02(A): Commit with enabled capture bypassed implicitInitErr")
+		}
+		cp.SetDomainChangeSetWriter(disk.NewBatch(), 2, b2Hash)
+		if _, _, err := cp.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5}); err == nil {
+			t.Fatal("R27-P1-02(A): compatibility SetDomainChangeSetWriter + Commit bypassed implicitInitErr")
+		}
+
+		// Plain state-only Commit (history capture disabled, matching TestRound16_R15P101) remains allowed.
+		cp.SetDomainChangeSetWriter(nil, 0, tcommon.Hash{})
+		r2, _, err := cp.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5})
+		if err != nil {
+			t.Fatalf("R27-P1-02(A): plain state-only commit after detach failed: %v", err)
+		}
+		if rebuilt, err := statedomains.RebuildMuHashCommitment(disk); err != nil || rebuilt != r2 {
+			t.Fatalf("R27-P1-02(A): MuHash=%s err=%v want=%s", rebuilt.Hex(), err, r2.Hex())
+		}
+		if got, ok, err := rawdb.ReadStateKVLatest(disk, addrC, 0, kvdomains.ContractABI, contractABIKVKey); err != nil || !ok || !bytes.Equal(got, abiB) {
+			t.Fatalf("R27-P1-02(A): committed ABI=(%q,%v,%v), want B", got, ok, err)
+		}
+	})
+
+	t.Run("B_nested_bound_copy_account_prevLatest_rejected_after_detach", func(t *testing.T) {
+		disk := ethrawdb.NewMemoryDatabase()
+		db := NewDatabase(disk)
+		t.Cleanup(func() { _ = db.Close() })
+
+		s1, err := New(tcommon.Hash{}, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1.CreateAccount(addrA, corepb.AccountType_Normal)
+		s1.AddBalance(addrA, 100)
+		r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		s2, err := New(r1, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2.BeginDomainChangeJournalCapture(disk.NewBatch(), 2, b2Hash, 2, 5)
+		specAcc := types.NewAccount(addrA, corepb.AccountType_Normal)
+		specAcc.SetBalance(999)
+		specCore, err := specAcc.MarshalStorageCoreV4(addrA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		specEnv := appendStateAccountV2Fields(nil, StateAccountVersion, specCore, EmptyKVRoot, 0, tcommon.Hash{})
+		verReader := testTransactionVersionedReader{
+			{Kind: TransactionAccessAccount, Address: addrA}: {
+				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: specEnv}},
+			},
+		}
+		s2.SetTransactionVersionedValueReader(verReader, 2)
+		s2.AddBalance(addrA, 1)
+
+		c1, err := s2.Copy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		c2, err := c1.Copy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !c2.copiedUnpublishedFromVersioned {
+			t.Fatal("R27-P1-02(B): nested bound copy lost copiedUnpublishedFromVersioned")
+		}
+		c2.SetTransactionVersionedValueReader(nil, 0)
+		if _, err := c2.BeginDomainChangeStageWithConfig(disk.NewBatch(), txRange2, rowCfg); err == nil {
+			t.Fatal("R27-P1-02(B): detached nested bound copy allowed authoritative stage capture")
+		}
+	})
+}
+
+// Round-28 R27-P2-01 + R27-P2-04: Copying an active unpublished DomainChangeStage
+// after FlushOrdinal MUST fail closed on BOTH authoritative temporal capture
+// (preventing multi-ordinal v0->v1->v2 / v0->v1->v0 collapse) AND direct Commit
+// without capture (preventing silently dropping buffered history).
+func TestRound28_R27P201_P204_MidStageCopyBlocksOrdinalCollapseAndDirectCommit(t *testing.T) {
+	addrA := testAddr(0xc6)
+	b1Hash := tcommon.Hash{31: 1}
+	b2Hash := tcommon.Hash{31: 2}
+	txRange2 := &rawdb.StateTxRange{BlockNum: 2, BlockHash: b2Hash, BeginTxNum: 2, EndTxNum: 5}
+	rowCfg := DefaultStateDomainChangePublicationConfig()
+	rowCfg.WriteBlock = nil
+
+	t.Run("A_multi_ordinal_FlushOrdinal_copy_blocks_capture_and_parent_preserves_tx_history", func(t *testing.T) {
+		disk := ethrawdb.NewMemoryDatabase()
+		db := NewDatabase(disk)
+		t.Cleanup(func() { _ = db.Close() })
+
+		s1, err := New(tcommon.Hash{}, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1.CreateAccount(addrA, corepb.AccountType_Normal)
+		if err := s1.SetAccountKV(addrA, kvdomains.AccountResourceAux, []byte("K"), []byte("v0")); err != nil {
+			t.Fatal(err)
+		}
+		r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		s2, err := New(r1, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wOrig := disk.NewBatch()
+		st, err := s2.BeginDomainChangeStageWithConfig(wOrig, txRange2, rowCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Tx ordinal 0 (txNum 2): v0 -> v1
+		m0 := st.JournalMark()
+		if err := s2.SetAccountKV(addrA, kvdomains.AccountResourceAux, []byte("K"), []byte("v1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.FlushOrdinal(m0, 0); err != nil {
+			t.Fatal(err)
+		}
+		// Tx ordinal 1 (txNum 3): v1 -> v0 (net-zero at block boundary!)
+		m1 := st.JournalMark()
+		if err := s2.SetAccountKV(addrA, kvdomains.AccountResourceAux, []byte("K"), []byte("v0")); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.FlushOrdinal(m1, 1); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, execCopy := range []bool{false, true} {
+			var c1 *StateDB
+			if execCopy {
+				c1, err = s2.CopyBlockExecutionBase()
+			} else {
+				c1, err = s2.Copy()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			c2, err := c1.Copy()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, cp := range []*StateDB{c1, c2} {
+				if _, err := cp.BeginDomainChangeStageWithConfig(disk.NewBatch(), txRange2, rowCfg); err == nil {
+					t.Fatal("R27-P2-01: mid-stage copy allowed BeginDomainChangeStageWithConfig")
+				}
+				if err := cp.BeginDomainChangeJournalCaptureFromMark(disk.NewBatch(), 2, b2Hash, 2, 5, 0); err == nil {
+					t.Fatal("R27-P2-01: mid-stage copy allowed BeginDomainChangeJournalCaptureFromMark")
+				}
+				cp.BeginDomainChangeJournalCapture(disk.NewBatch(), 2, b2Hash, 2, 5)
+				if err := cp.FlushDomainChangesSince(0, 4); err == nil {
+					t.Fatal("R27-P2-01: mid-stage copy allowed implicit BeginDomainChangeJournalCapture + Flush")
+				}
+			}
+		}
+
+		// Parent finishes stage cleanly and preserves both tx-level transitions (AsOfTxNum(2) == v1!).
+		if err := st.FlushFinal(); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s2.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5}); err != nil {
+			t.Fatal(err)
+		}
+		if err := wOrig.Write(); err != nil {
+			t.Fatal(err)
+		}
+		gotAt2, okAt2, err := s2.GetAccountKVAsOfTxNum(addrA, kvdomains.AccountResourceAux, []byte("K"), 2, 5)
+		if err != nil || !okAt2 || string(gotAt2) != "v1" {
+			t.Fatalf("R27-P2-01: parent GetAccountKVAsOfTxNum(2,5)=(%q,%v,%v), want v1", gotAt2, okAt2, err)
+		}
+	})
+
+	t.Run("B_direct_commit_without_capture_blocked_on_mid_stage_copy_only", func(t *testing.T) {
+		disk := ethrawdb.NewMemoryDatabase()
+		db := NewDatabase(disk)
+		t.Cleanup(func() { _ = db.Close() })
+
+		s1, err := New(tcommon.Hash{}, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1.CreateAccount(addrA, corepb.AccountType_Normal)
+		s1.AddBalance(addrA, 100)
+		r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		s2, err := New(r1, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := s2.BeginDomainChangeStageWithConfig(disk.NewBatch(), txRange2, rowCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2.AddBalance(addrA, 50)
+		if err := st.FlushOrdinal(0, 0); err != nil {
+			t.Fatal(err)
+		}
+
+		// Mid-stage copies (direct and nested, Copy and CopyBlockExecutionBase) MUST reject direct Commit.
+		cp, err := s2.Copy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cpExec, err := s2.CopyBlockExecutionBase()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cpNested, err := cp.Copy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []*StateDB{cp, cpExec, cpNested} {
+			if _, _, err := c.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 5}); err == nil {
+				t.Fatal("R27-P2-04: mid-stage copy committed directly without publishing buffered stage history")
+			}
+		}
+		// Durable HEAD must remain at block 1.
+		head, present, err := rawdb.ReadStateCommitmentHead(disk)
+		if err != nil || !present || head.BlockNum != 1 || head.Root != r1 {
+			t.Fatalf("R27-P2-04: durable head mutated to (%+v,%v,%v), want block 1", head, present, err)
+		}
+
+		// Positive control: ordinary history-disabled copy (no unpublished stage) still commits cleanly.
+		sPlain, err := New(r1, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sPlain.AddBalance(addrA, 5)
+		cpPlain, err := sPlain.Copy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := cpPlain.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 2}); err != nil {
+			t.Fatalf("R27-P2-04 positive control: ordinary history-disabled copy commit failed: %v", err)
+		}
+	})
+}
+
+// Round-28 R27-P2-02: Copies created while parent owns a private standalone
+// atomicBuffer MUST permit speculative reads while rejecting commits into the
+// borrowed private buffer (including across nested copies) until rebound to an
+// independent store.
+func TestRound28_R27P202_CopyOfAtomicScopeBlocksBorrowedBufferCommitUntilRebound(t *testing.T) {
+	addr := testAddr(0xc7)
+	b1Hash := tcommon.Hash{31: 1}
+	b2Hash := tcommon.Hash{31: 2}
+
+	disk := ethrawdb.NewMemoryDatabase()
+	db := NewDatabase(disk)
+	t.Cleanup(func() { _ = db.Close() })
+
+	s1, err := New(tcommon.Hash{}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1.CreateAccount(addr, corepb.AccountType_Normal)
+	s1.AddBalance(addr, 100)
+	r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s2, err := New(r1, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := s2.NewCommitScope()
+
+	cp, err := s2.Copy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpExec, err := s2.CopyBlockExecutionBase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpNested, err := cp.Copy()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Speculative reads work on all copies.
+	for _, c := range []*StateDB{cp, cpExec, cpNested} {
+		if !c.borrowedAtomicBuffer {
+			t.Fatal("R27-P2-02: copy of active atomic scope did not latch borrowedAtomicBuffer")
+		}
+		if got := c.GetBalance(addr); got != 100 {
+			t.Fatalf("R27-P2-02: speculative read balance=%d, want 100", got)
+		}
+		c.AddBalance(addr, 1)
+		if _, _, err := c.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 2}); err == nil {
+			t.Fatal("R27-P2-02: copy committed into parent's disposable private atomicBuffer")
+		}
+		cpScope := c.NewCommitScope()
+		if _, _, err := c.CommitWithStatsOptionsInScope(cpScope, CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 2}); err == nil {
+			t.Fatal("R27-P2-02: copy committed via secondary scope into borrowed private atomicBuffer")
+		}
+		cpScope.Discard()
+	}
+	// Re-passing the same borrowed buffer must NOT clear borrowedAtomicBuffer.
+	cp.SetAccountKVIndexStore(cp.accountKVIndexStore)
+	if !cp.borrowedAtomicBuffer {
+		t.Fatal("R27-P2-02: SetAccountKVIndexStore with same borrowed buffer cleared borrowedAtomicBuffer")
+	}
+
+	// Discarding parent's scope leaves durable block 1 intact.
+	scope.Discard()
+	head, present, err := rawdb.ReadStateCommitmentHead(disk)
+	if err != nil || !present || head.BlockNum != 1 || head.Root != r1 {
+		t.Fatalf("R27-P2-02: durable head=(%+v,%v,%v), want block 1", head, present, err)
+	}
+
+	// Rebinding cp to an independent store clears borrowedAtomicBuffer and commits cleanly.
+	cp.SetAccountKVIndexStore(disk)
+	if cp.borrowedAtomicBuffer {
+		t.Fatal("R27-P2-02: rebinding cp to independent store did not clear borrowedAtomicBuffer")
+	}
+	r2, _, err := cp.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 2})
+	if err != nil {
+		t.Fatalf("R27-P2-02: commit after rebinding to independent store failed: %v", err)
+	}
+	if rebuilt, err := statedomains.RebuildMuHashCommitment(disk); err != nil || rebuilt != r2 {
+		t.Fatalf("R27-P2-02: MuHash=%s err=%v want=%s", rebuilt.Hex(), err, r2.Hex())
+	}
+}
+
+// Round-28 R27-P2-03: Delayed Discard()/Abort() on an already-closed CommitScope
+// MUST be idempotent and never clobber a newer active scope's accountKVIndexStore
+// or latest view.
+func TestRound28_R27P203_DelayedDiscardOfClosedScopeDoesNotClobberNewerScope(t *testing.T) {
+	addr := testAddr(0xc8)
+	b1Hash := tcommon.Hash{31: 1}
+	b2Hash := tcommon.Hash{31: 2}
+
+	disk := ethrawdb.NewMemoryDatabase()
+	db := NewDatabase(disk)
+	t.Cleanup(func() { _ = db.Close() })
+
+	s1, err := New(tcommon.Hash{}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1.CreateAccount(addr, corepb.AccountType_Normal)
+	s1.AddBalance(addr, 100)
+	r1, _, err := s1.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s2, err := New(r1, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopeA := s2.NewCommitScope()
+	if err := scopeA.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	scopeB := s2.NewCommitScope()
+	defer scopeB.Discard()
+	// Delayed cleanup of already-closed scopeA MUST NOT touch scopeB.
+	scopeA.Discard()
+	if err := scopeA.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	if s2.activeAtomicScope != scopeB {
+		t.Fatal("R27-P2-03: delayed Discard of closed scopeA clobbered activeAtomicScope")
+	}
+	if buf, ok := s2.accountKVIndexStore.(*blockbuffer.Buffer); !ok || buf != scopeB.atomicBuffer {
+		t.Fatal("R27-P2-03: delayed Discard of closed scopeA clobbered scopeB's accountKVIndexStore")
+	}
+	if s2.accountKVLatestReader != scopeB.latestReader {
+		t.Fatal("R27-P2-03: delayed Discard of closed scopeA clobbered scopeB's latestReader")
+	}
+
+	// Secondary scope created while scopeB is active must remain permanently blocked even after scopeB closes.
+	borrowedScope := s2.NewCommitScope()
+	if s2.accountKVLatestReader != scopeB.latestReader {
+		t.Fatal("R27-P2-03: creating borrowed secondary scope clobbered scopeB's latestReader")
+	}
+
+	// Deferred commit into scopeB MUST stay isolated in scopeB.atomicBuffer (not flushed to disk yet).
+	s2.AddBalance(addr, 1)
+	r2, _, err := s2.CommitWithStatsOptionsInScope(scopeB, CommitOptions{
+		BlockNumber:       2,
+		BlockHash:         b2Hash,
+		ParentHash:        b1Hash,
+		CommitmentTxNum:   2,
+		FlushLatestDomain: func() error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("R27-P2-03: commit in scopeB failed after delayed scopeA.Discard(): %v", err)
+	}
+	headBefore, present, err := rawdb.ReadStateCommitmentHead(disk)
+	if err != nil || !present || headBefore.BlockNum != 1 || headBefore.Root != r1 {
+		t.Fatalf("R27-P2-03: scopeB commit leaked directly to disk before Close: head=(%+v,%v,%v)", headBefore, present, err)
+	}
+	if err := scopeB.Close(); err != nil {
+		t.Fatalf("R27-P2-03: scopeB.Close() failed: %v", err)
+	}
+	headAfter, present, err := rawdb.ReadStateCommitmentHead(disk)
+	if err != nil || !present || headAfter.BlockNum != 2 || headAfter.Root != r2 {
+		t.Fatalf("R27-P2-03: durable head after scopeB.Close()=(%+v,%v,%v), want block 2 root %s", headAfter, present, err, r2.Hex())
+	}
+	if rebuilt, err := statedomains.RebuildMuHashCommitment(disk); err != nil || rebuilt != r2 {
+		t.Fatalf("R27-P2-03: MuHash=%s err=%v want=%s", rebuilt.Hex(), err, r2.Hex())
+	}
+
+	// Borrowed scope created while scopeB was active must STILL fail after scopeB closes.
+	s2.AddBalance(addr, 2)
+	if _, _, err := s2.CommitWithStatsOptionsInScope(borrowedScope, CommitOptions{
+		BlockNumber:     3,
+		BlockHash:       tcommon.Hash{31: 3},
+		ParentHash:      b2Hash,
+		CommitmentTxNum: 3,
+	}); err == nil {
+		t.Fatal("R27-P2-03: dangling borrowed secondary scope succeeded after scopeB closed")
+	}
+	borrowedScope.Discard()
 }
