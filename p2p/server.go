@@ -52,7 +52,34 @@ const (
 	// responses sent to banned or over-limit sockets without reading any input.
 	maxPendingRejectWrites = 32
 	rejectWriteTimeout     = 2 * time.Second
+	// maxDialWorkers and maxDialQueueSize bound tracked async outbound dials so
+	// discovery/seed/cache/maintain reconnects never block UDP packet workers or
+	// spawn unbounded goroutines.
+	maxDialWorkers   = 32
+	maxDialQueueSize = 256
 )
+
+var (
+	// ErrServerRunning is returned by Start when the server is already starting or running.
+	ErrServerRunning = errors.New("p2p server already running")
+	// ErrServerStopped is returned by Start when the server has already been stopped.
+	ErrServerStopped = errors.New("p2p server already stopped")
+)
+
+type serverState int
+
+const (
+	serverInitial serverState = iota
+	serverStarting
+	serverRunning
+	serverStopped
+)
+
+type dialTask struct {
+	addr     string
+	autoDial bool
+	logLabel string
+}
 
 // errStatusProbeHandled is returned after answering an inbound STATUS (0xFC)
 // probe so the caller closes the short-lived TCP socket without an error log.
@@ -145,11 +172,13 @@ type ServerConfig struct {
 	// restart, before UDP discovery has to rebuild its in-memory routing table.
 	PeerCachePath string
 
-	// Libp2p handshake parameters. NodeID must be 64 bytes. If NetworkID or
-	// Version is 0, defaults are applied (NetworkID=1, Version=Libp2pProtocolVersion).
+	// Libp2p handshake parameters. NodeID must be 64 bytes. NetworkID is NOT
+	// defaulted when 0 (0 = private/custom chain; 11111 = Mainnet,
+	// 201910292 = Nile, 1 = Shasta). If Version is 0, it defaults to
+	// Libp2pProtocolVersion (1).
 	NodeID       []byte // 64-byte node identity
-	NetworkID    int32  // network discriminator; 1 = mainnet
-	Version      int32  // protocol version; defaults to Libp2pProtocolVersion
+	NetworkID    int32  // network discriminator (0 = private/custom, 11111 = Mainnet, 201910292 = Nile, 1 = Shasta)
+	Version      int32  // protocol version; defaults to Libp2pProtocolVersion (1)
 	ExternalIP   string // IPv4 ASCII string used in HelloMessage.from.address
 	ExternalIPv6 string // optional IPv6 ASCII string used in HelloMessage.from.addressIpv6
 	EnableIPv6   bool   // prefer IPv6 addresses when resolving dual-stack DNS entries
@@ -176,10 +205,23 @@ type Server struct {
 	peers         map[string]*Peer
 	peerNodeIDs   map[string]string // remote libp2p node ID hex -> peer ID
 	mu            sync.RWMutex
+	state         serverState
 	quit          chan struct{}
-	stopOnce      sync.Once
+	stopDone      chan struct{}
+	ctx           context.Context
+	cancel        context.CancelFunc
+	subsysMu      sync.Mutex     // serializes sub-component Start vs Stop
+	startWG       sync.WaitGroup // tracks Start bind-to-publish window so Stop never returns before ln closes
+	afterListen   func(net.Listener) // optional test hook invoked after Listen before publishing s.listener
 	wg            sync.WaitGroup
 	connWG        sync.WaitGroup // connection setup and OnPeerConnected; admission guarded by mu
+	peerWG        sync.WaitGroup // admitted peers through full exit including OnPeerDisconnected
+	dialMu        sync.Mutex
+	dialStopped   bool
+	dialQueue     []dialTask
+	dialPending   map[string]struct{}
+	dialWorkers   int
+	dialWG        sync.WaitGroup
 	inboundSem        chan struct{} // bounds concurrent ordinary inbound handshakes
 	trustedInboundSem chan struct{} // dedicated pending handshake reserve for trusted IPs
 	rejectWriteSem    chan struct{} // bounds write-only pre-handshake rejection goroutines
@@ -274,12 +316,17 @@ func NewServer(config ServerConfig, handler Handler) *Server {
 		}
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	srv := &Server{
 		config:              config,
 		handler:             handler,
 		peers:               make(map[string]*Peer),
 		peerNodeIDs:         make(map[string]string),
 		quit:                make(chan struct{}),
+		stopDone:            make(chan struct{}),
+		ctx:                 ctx,
+		cancel:              cancel,
+		dialPending:         make(map[string]struct{}),
 		inboundSem:          make(chan struct{}, maxConcurrentInboundHandshakes),
 		trustedInboundSem:   make(chan struct{}, maxTrustedInboundHandshakes),
 		rejectWriteSem:      make(chan struct{}, maxPendingRejectWrites),
@@ -369,24 +416,83 @@ func isIPv6HostPort(addr string) bool {
 	return parsed.Is6() && !parsed.Is4In6()
 }
 
+func (s *Server) isStopped() bool {
+	if s == nil {
+		return true
+	}
+	s.mu.RLock()
+	stopped := s.state == serverStopped
+	s.mu.RUnlock()
+	return stopped
+}
+
 // Start begins listening and dials seed nodes.
 func (s *Server) Start() error {
-	ln, err := net.Listen(s.tcpListenNetwork(), s.config.ListenAddr)
+	if s == nil {
+		return errors.New("nil p2p server")
+	}
+	s.mu.Lock()
+	switch s.state {
+	case serverStarting, serverRunning:
+		s.mu.Unlock()
+		return ErrServerRunning
+	case serverStopped:
+		s.mu.Unlock()
+		return ErrServerStopped
+	}
+	s.state = serverStarting
+	s.startWG.Add(1)
+	baseCtx := s.ctx
+	afterListen := s.afterListen
+	s.mu.Unlock()
+
+	startDone := false
+	finishStartBind := func() {
+		if !startDone {
+			startDone = true
+			s.startWG.Done()
+		}
+	}
+	defer finishStartBind()
+
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	var lc net.ListenConfig
+	ln, err := lc.Listen(baseCtx, s.tcpListenNetwork(), s.config.ListenAddr)
 	if err != nil {
+		s.mu.Lock()
+		if s.state == serverStarting {
+			s.state = serverInitial
+		}
+		s.mu.Unlock()
 		return err
 	}
-	s.listener = ln
+	if afterListen != nil {
+		afterListen(ln)
+	}
+
 	s.mu.Lock()
+	if s.state != serverStarting {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return ErrServerStopped
+	}
+	s.listener = ln
 	if s.config.Port == 0 {
 		if ta, ok := ln.Addr().(*net.TCPAddr); ok {
 			s.config.Port = int32(ta.Port)
 		}
 	}
+	s.state = serverRunning
+	s.wg.Add(2)
 	s.mu.Unlock()
+	// Listener and core loop WaitGroup counts are now published; release startWG
+	// so Stop() can proceed to close s.listener and join s.wg.
+	finishStartBind()
 	log.Info("P2P listening", "addr", ln.Addr().String())
 
-	s.wg.Add(2)
-	go s.acceptLoop()
+	go s.acceptLoop(ln)
 	go s.maintainLoop()
 
 	// Operator-supplied active peers and seeds are direct connectivity
@@ -403,26 +509,30 @@ func (s *Server) Start() error {
 				continue
 			}
 			dialed[addr] = struct{}{}
-			go func(addr string) {
-				if err := s.AddPeer(addr); err != nil {
-					log.Debug("Seed dial failed", "addr", addr, "err", err)
-				}
-			}(addr)
+			s.enqueueDial(addr, false, "Seed dial failed")
 		}
 	}
 
-	// Start discovery service if configured
-	if s.config.Discovery != nil {
-		s.config.Discovery.Start()
+	// Start discovery, detector, and DNS services under subsysMu so a concurrent
+	// Stop() never races with startup.
+	s.subsysMu.Lock()
+	stopped := s.isStopped()
+	if !stopped {
+		if s.config.Discovery != nil {
+			s.config.Discovery.Start()
+		}
+		if s.detector != nil {
+			s.detector.AddCandidates(s.cachedPeerSnapshot())
+			s.detector.AddCandidates(s.config.BootstrapNodes)
+			s.detector.Start()
+		}
+		if s.dnsClient != nil {
+			s.dnsClient.Start()
+		}
+	}
+	s.subsysMu.Unlock()
+	if !stopped && s.config.Discovery != nil && !s.isStopped() {
 		s.config.Discovery.AddBootstrap(s.peerCandidates())
-	}
-	if s.detector != nil {
-		s.detector.AddCandidates(s.cachedPeerSnapshot())
-		s.detector.AddCandidates(s.config.BootstrapNodes)
-		s.detector.Start()
-	}
-	if s.dnsClient != nil {
-		s.dnsClient.Start()
 	}
 
 	// The discovery table is intentionally in-memory, but a deployment restart
@@ -430,69 +540,98 @@ func (s *Server) Start() error {
 	// only the small durable success set immediately; the normal 10-second loop
 	// adds explicit seeds and static bootstraps without a startup dial storm.
 	for _, addr := range s.cachedPeerSnapshot() {
-		go func(addr string) {
-			if err := s.addPeer(addr, true); err != nil &&
-				!errors.Is(err, errDialThrottled) &&
-				!errors.Is(err, errAlreadyConnected) &&
-				!errors.Is(err, errApplicationPeerRejected) &&
-				!errors.Is(err, errPeerCapacity) {
-				log.Debug("Cached peer reconnect failed", "addr", addr, "err", err)
-			}
-		}(addr)
+		s.enqueueDial(addr, true, "Cached peer reconnect failed")
 	}
 
 	return nil
 }
 
-// Stop shuts down the server and disconnects all peers. Safe to call multiple times.
+// Stop shuts down the server and disconnects all peers. Safe to call multiple times
+// or concurrently; every caller waits until full teardown completes.
 func (s *Server) Stop() error {
-	var waitConnsGrace bool
-	s.stopOnce.Do(func() {
-		waitConnsGrace = true
-		s.mu.Lock()
-		close(s.quit)
-		s.mu.Unlock()
-		if s.listener != nil {
-			s.listener.Close()
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	if s.stopDone == nil {
+		s.stopDone = make(chan struct{})
+	}
+	stopDone := s.stopDone
+	first := s.state != serverStopped
+	s.state = serverStopped
+	if first {
+		if s.quit != nil {
+			close(s.quit)
 		}
-		// Stop DNS before detector and Discovery so onDNSNodes cannot call a stopped service.
-		if s.dnsClient != nil {
-			s.dnsClient.Stop()
-		}
-		if s.detector != nil {
-			s.detector.Stop()
-		}
-		if s.config.Discovery != nil {
-			s.config.Discovery.Stop()
-		}
-	})
-	if waitConnsGrace {
-		// Give almost-done handshakes (and in-flight pipe tests) a brief window to
-		// observe s.quit cleanly, then close stalled pre-handshake sockets so Stop
-		// never hangs for the full handshake timeout.
-		done := make(chan struct{})
-		go func() {
-			s.connWG.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(150 * time.Millisecond):
-			s.mu.Lock()
-			conns := make([]net.Conn, 0, len(s.handshakeConns))
-			for c := range s.handshakeConns {
-				conns = append(conns, c)
-			}
-			s.mu.Unlock()
-			for _, c := range conns {
-				_ = c.Close()
-			}
+		if s.cancel != nil {
+			s.cancel()
 		}
 	}
-	// Outbound reconnect goroutines are not owned by accept/maintainLoop.
-	// Join admitted handshakes and application callbacks before taking the peer
-	// snapshot, so none can access chain storage after Server.Stop returns.
+	s.mu.Unlock()
+	if !first {
+		<-stopDone
+		return nil
+	}
+	defer close(stopDone)
+
+	// Wait for any in-flight Start() bind/publish transition to either close its
+	// freshly bound listener or publish s.listener + s.wg before continuing.
+	s.startWG.Wait()
+
+	// Halt queued async dials immediately before closing listener and subsystems.
+	s.dialMu.Lock()
+	s.dialStopped = true
+	s.dialQueue = nil
+	s.dialPending = nil
+	s.dialMu.Unlock()
+
+	s.mu.RLock()
+	ln := s.listener
+	s.mu.RUnlock()
+	if ln != nil {
+		_ = ln.Close()
+	}
+
+	// Stop DNS before detector and Discovery so onDNSNodes cannot call a stopped service.
+	s.subsysMu.Lock()
+	if s.dnsClient != nil {
+		s.dnsClient.Stop()
+	}
+	if s.detector != nil {
+		s.detector.Stop()
+	}
+	if s.config.Discovery != nil {
+		s.config.Discovery.Stop()
+	}
+	s.subsysMu.Unlock()
+
+	// Give almost-done handshakes (and in-flight pipe tests) a brief window to
+	// observe s.quit cleanly, then close stalled pre-handshake sockets so Stop
+	// never hangs for the full handshake timeout.
+	done := make(chan struct{})
+	go func() {
+		s.connWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(150 * time.Millisecond):
+		s.mu.Lock()
+		conns := make([]net.Conn, 0, len(s.handshakeConns))
+		for c := range s.handshakeConns {
+			conns = append(conns, c)
+		}
+		s.mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}
+
+	// Join all admitted handshakes, application OnPeerConnected callbacks, and
+	// tracked outbound dials before taking the peer snapshot so none can access
+	// chain storage after Server.Stop returns.
 	s.connWG.Wait()
+	s.dialWG.Wait()
 
 	// Snapshot peers and clear map before stopping to avoid deadlock:
 	// p.Stop() waits for readLoop which calls removePeer which needs the lock.
@@ -522,6 +661,9 @@ func (s *Server) Stop() error {
 		p.Stop() // waits for read/write/keepalive goroutines after Close
 	}
 
+	// Wait for every admitted peer — including peers already removed from s.peers
+	// by removePeer(p) or duplicate-nodeID eviction — to finish OnPeerDisconnected.
+	s.peerWG.Wait()
 	s.wg.Wait()
 	log.Info("P2P server stopped")
 	return nil
@@ -529,10 +671,13 @@ func (s *Server) Stop() error {
 
 // ListenAddr returns the actual listen address (useful when port is 0).
 func (s *Server) ListenAddr() string {
-	if s.listener == nil {
+	s.mu.RLock()
+	ln := s.listener
+	s.mu.RUnlock()
+	if ln == nil {
 		return ""
 	}
-	return s.listener.Addr().String()
+	return ln.Addr().String()
 }
 
 // PeerCount returns the number of connected peers.
@@ -644,8 +789,26 @@ func (s *Server) addPeer(addr string, autoDial bool) error {
 	if s.dialLimiter != nil && !s.dialLimiter.Allow(addr) {
 		return errDialThrottled
 	}
-	conn, err := net.DialTimeout(s.tcpNetwork(), addr, s.config.DialTimeout)
+
+	s.dialMu.Lock()
+	if s.dialStopped {
+		s.dialMu.Unlock()
+		return net.ErrClosed
+	}
+	s.dialWG.Add(1)
+	s.dialMu.Unlock()
+	defer s.dialWG.Done()
+
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	dialer := &net.Dialer{Timeout: s.config.DialTimeout}
+	conn, err := dialer.DialContext(baseCtx, s.tcpNetwork(), addr)
 	if err != nil {
+		if baseCtx.Err() != nil {
+			return net.ErrClosed
+		}
 		return err
 	}
 	if err := s.addPeerConnWithAuto(conn, addr, false, autoDial); err != nil {
@@ -655,21 +818,139 @@ func (s *Server) addPeer(addr string, autoDial bool) error {
 	return nil
 }
 
-// AddDiscoveredPeer dials a candidate reported by UDP discovery. Repeated
-// pongs commonly rediscover an address inside the dial cooldown, so throttle
-// errors stay silent; other failures remain visible at debug level for peer
-// population diagnostics.
+// enqueueDial submits an outbound dial target to the server's bounded,
+// deduplicated async dial pool. Returns immediately so callers (such as UDP
+// discovery packet workers) never block on TCP connect or handshake I/O.
+func (s *Server) enqueueDial(addr string, autoDial bool, logLabel string) bool {
+	if s == nil || addr == "" {
+		return false
+	}
+	select {
+	case <-s.quit:
+		return false
+	default:
+	}
+	canon := canonicalPeerAddr(addr)
+	if canon == "" {
+		return false
+	}
+
+	s.dialMu.Lock()
+	if s.dialStopped {
+		s.dialMu.Unlock()
+		return false
+	}
+	if s.dialPending == nil {
+		s.dialPending = make(map[string]struct{})
+	}
+	if _, exists := s.dialPending[canon]; exists {
+		if !autoDial {
+			for i := range s.dialQueue {
+				if canonicalPeerAddr(s.dialQueue[i].addr) == canon {
+					s.dialQueue[i].autoDial = false
+					s.dialQueue[i].logLabel = logLabel
+					break
+				}
+			}
+		}
+		s.dialMu.Unlock()
+		return false
+	}
+	if len(s.dialQueue) >= maxDialQueueSize {
+		if autoDial {
+			s.dialMu.Unlock()
+			return false
+		}
+		// Explicit ActiveNodes/SeedNodes can evict the newest background discovery
+		// dial entry so operator-configured peers are never starved by a flood.
+		evictedIdx := -1
+		for i := len(s.dialQueue) - 1; i >= 0; i-- {
+			if s.dialQueue[i].autoDial {
+				evictedIdx = i
+				break
+			}
+		}
+		if evictedIdx < 0 {
+			s.dialMu.Unlock()
+			return false
+		}
+		evictedCanon := canonicalPeerAddr(s.dialQueue[evictedIdx].addr)
+		delete(s.dialPending, evictedCanon)
+		copy(s.dialQueue[evictedIdx:], s.dialQueue[evictedIdx+1:])
+		s.dialQueue[len(s.dialQueue)-1] = dialTask{}
+		s.dialQueue = s.dialQueue[:len(s.dialQueue)-1]
+	}
+
+	task := dialTask{addr: addr, autoDial: autoDial, logLabel: logLabel}
+	if !autoDial {
+		s.dialQueue = append(s.dialQueue, dialTask{})
+		copy(s.dialQueue[1:], s.dialQueue)
+		s.dialQueue[0] = task
+	} else {
+		s.dialQueue = append(s.dialQueue, task)
+	}
+	s.dialPending[canon] = struct{}{}
+	if s.dialWorkers < maxDialWorkers {
+		s.dialWorkers++
+		s.dialWG.Add(1)
+		go s.dialWorkerLoop()
+	}
+	s.dialMu.Unlock()
+	return true
+}
+
+func (s *Server) dialWorkerLoop() {
+	defer s.dialWG.Done()
+	for {
+		s.dialMu.Lock()
+		if s.dialStopped || len(s.dialQueue) == 0 {
+			s.dialWorkers--
+			s.dialMu.Unlock()
+			return
+		}
+		task := s.dialQueue[0]
+		copy(s.dialQueue, s.dialQueue[1:])
+		s.dialQueue[len(s.dialQueue)-1] = dialTask{}
+		s.dialQueue = s.dialQueue[:len(s.dialQueue)-1]
+		s.dialMu.Unlock()
+
+		err := s.addPeer(task.addr, task.autoDial)
+
+		canon := canonicalPeerAddr(task.addr)
+		s.dialMu.Lock()
+		if s.dialPending != nil {
+			delete(s.dialPending, canon)
+		}
+		s.dialMu.Unlock()
+
+		if err != nil &&
+			!errors.Is(err, errDialThrottled) &&
+			!errors.Is(err, errAlreadyConnected) &&
+			!errors.Is(err, errApplicationPeerRejected) &&
+			!errors.Is(err, errPeerCapacity) &&
+			!errors.Is(err, net.ErrClosed) &&
+			!errors.Is(err, context.Canceled) {
+			log.Debug(task.logLabel, "addr", task.addr, "err", err)
+		}
+	}
+}
+
+// AddDiscoveredPeer queues a candidate reported by UDP discovery onto the
+// server's bounded async dial pool. Never blocks UDP discovery packet workers
+// on TCP connect or handshake I/O.
 func (s *Server) AddDiscoveredPeer(addr string) {
+	if s == nil || addr == "" {
+		return
+	}
+	select {
+	case <-s.quit:
+		return
+	default:
+	}
 	if s.detector != nil {
 		s.detector.AddCandidates([]string{addr})
 	}
-	if err := s.addPeer(addr, true); err != nil &&
-		!errors.Is(err, errDialThrottled) &&
-		!errors.Is(err, errAlreadyConnected) &&
-		!errors.Is(err, errApplicationPeerRejected) &&
-		!errors.Is(err, errPeerCapacity) {
-		log.Debug("Discovery peer dial failed", "addr", addr, "err", err)
-	}
+	s.enqueueDial(addr, true, "Discovery peer dial failed")
 }
 
 // performLibp2pHandshake runs the libp2p handshake (or answers a STATUS probe on
@@ -856,11 +1137,11 @@ func (s *Server) performLibp2pHandshake(conn net.Conn, id string, inbound bool) 
 	return peerHello, nil
 }
 
-func (s *Server) acceptLoop() {
+func (s *Server) acceptLoop(ln net.Listener) {
 	defer s.wg.Done()
 	backoff := 50 * time.Millisecond
 	for {
-		conn, err := s.listener.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
 			select {
 			case <-s.quit:
@@ -1117,6 +1398,7 @@ func (s *Server) addPeerConnWithAuto(conn net.Conn, id string, inbound bool, aut
 		}
 	}
 	p := NewPeer(conn, id, inbound, s)
+	p.peerWG = &s.peerWG
 	if s.writeBudget != nil {
 		p.budget = s.writeBudget
 	}
@@ -1897,15 +2179,7 @@ func (s *Server) maintainPeers() {
 		if isExplicit && missingConfigured > 0 {
 			missingConfigured--
 		}
-		go func(a string, autoDial bool) {
-			if err := s.addPeer(a, autoDial); err != nil &&
-				!errors.Is(err, errDialThrottled) &&
-				!errors.Is(err, errAlreadyConnected) &&
-				!errors.Is(err, errApplicationPeerRejected) &&
-				!errors.Is(err, errPeerCapacity) {
-				log.Debug("Configured peer reconnect failed", "addr", a, "err", err)
-			}
-		}(addr, !isExplicit)
+		s.enqueueDial(addr, !isExplicit, "Configured peer reconnect failed")
 	}
 	// A failed asynchronous dial still consumed this round's tentative slot.
 	// Move the starting point past every candidate considered so a permanently

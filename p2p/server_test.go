@@ -900,7 +900,7 @@ func TestServerInboundPeerDeduplicatesSeedRedial(t *testing.T) {
 	}
 	srvB.listener = lnB
 	srvB.wg.Add(1)
-	go srvB.acceptLoop()
+	go srvB.acceptLoop(lnB)
 	defer srvB.Stop()
 
 	if err := srvA.AddPeer(lnB.Addr().String()); err != nil {

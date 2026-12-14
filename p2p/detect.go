@@ -81,6 +81,12 @@ func probeStatusCtx(
 		return nil, err
 	}
 	defer conn.Close()
+	// Abort post-connect STATUS WriteMsg/ReadMsgLimit immediately when ctx is
+	// cancelled (e.g. during Server.Stop) instead of waiting out the 2s deadline.
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	defer stopCancel()
 	_ = conn.SetDeadline(deadline)
 
 	req := BuildStatusMessageWithVersion(localEP, networkID, version, maxConn, curConn)
@@ -326,9 +332,13 @@ func (d *NodeDetector) ProbeOnce(now time.Time, maxBatch int) {
 	if len(due) > maxBatch {
 		due = due[:maxBatch]
 	}
-	addrs := make([]string, len(due))
+	type probeTarget struct {
+		addr string
+		orig *nodeDetectStat
+	}
+	targets := make([]probeTarget, len(due))
 	for i, st := range due {
-		addrs[i] = st.addr
+		targets[i] = probeTarget{addr: st.addr, orig: st}
 		st.lastProbed = now
 	}
 	baseCtx := d.ctx
@@ -337,24 +347,25 @@ func (d *NodeDetector) ProbeOnce(now time.Time, maxBatch int) {
 		baseCtx = context.Background()
 	}
 
-	if len(addrs) == 0 {
+	if len(targets) == 0 {
 		return
 	}
 
 	type outcome struct {
 		addr string
+		orig *nodeDetectStat
 		res  *StatusProbeResult
 		err  error
 	}
-	results := make(chan outcome, len(addrs))
+	results := make(chan outcome, len(targets))
 	var wg sync.WaitGroup
-	for _, addr := range addrs {
+	for _, t := range targets {
 		wg.Add(1)
-		go func(target string) {
+		go func(target probeTarget) {
 			defer wg.Done()
-			res, err := d.probe(baseCtx, target)
-			results <- outcome{addr: target, res: res, err: err}
-		}(addr)
+			res, err := d.probe(baseCtx, target.addr)
+			results <- outcome{addr: target.addr, orig: target.orig, res: res, err: err}
+		}(t)
 	}
 	wg.Wait()
 	close(results)
@@ -363,12 +374,13 @@ func (d *NodeDetector) ProbeOnce(now time.Time, maxBatch int) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for out := range results {
+		// Discard results for entries evicted or replaced while ProbeOnce was in flight
+		// so evicted candidates are never resurrected past detectorMaxNodes.
+		st := d.stats[out.addr]
+		if st != out.orig {
+			continue
+		}
 		if out.err == nil && out.res != nil && out.res.Status != nil {
-			st := d.stats[out.addr]
-			if st == nil {
-				st = &nodeDetectStat{addr: out.addr}
-				d.stats[out.addr] = st
-			}
 			st.lastProbed = doneAt
 			st.remain = out.res.RemainConnections
 			st.rtt = out.res.RTT

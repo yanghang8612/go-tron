@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"bufio"
 	"fmt"
 	"net"
 	"sync"
@@ -39,7 +40,7 @@ func (b *writeBudget) reserve(p *Peer, sz int64) (bool, *Peer) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closing[p] || p.closed.Load() {
+	if b.closing[p] || p.closed.Load() || p.goodbye.Load() || p.writerExited.Load() {
 		return false, nil
 	}
 	nextPeer := b.perPeer[p] + sz
@@ -52,7 +53,23 @@ func (b *writeBudget) reserve(p *Peer, sz int64) (bool, *Peer) {
 	}
 	b.perPeer[p] = nextPeer
 	b.total += sz
-	return true, b.selectVictimLocked()
+	victim := b.selectVictimLocked()
+	if victim == p {
+		// Self-eviction on global-budget exhaustion: roll back this frame's
+		// reservation atomically while keeping closing/evicting marked so
+		// TrySend/TrySendPrepared returns false instead of falsely reporting acceptance.
+		if prevPeer := nextPeer - sz; prevPeer <= 0 {
+			delete(b.perPeer, p)
+		} else {
+			b.perPeer[p] = prevPeer
+		}
+		b.total -= sz
+		if b.total < 0 {
+			b.total = 0
+		}
+		return false, p
+	}
+	return true, victim
 }
 
 func (b *writeBudget) release(p *Peer, sz int64) *Peer {
@@ -75,7 +92,8 @@ func (b *writeBudget) release(p *Peer, sz int64) *Peer {
 	}
 	if cur == 0 {
 		delete(b.perPeer, p)
-		delete(b.closing, p)
+		// Preserve b.closing[p] until terminal releasePeer(p) runs so draining
+		// an earlier write cannot reopen a peer already selected for eviction.
 		if b.evicting == p {
 			b.evicting = nil
 		}
@@ -86,11 +104,18 @@ func (b *writeBudget) release(p *Peer, sz int64) *Peer {
 }
 
 func (b *writeBudget) releasePeer(p *Peer) *Peer {
-	if b == nil || p == nil {
+	if p == nil {
+		return nil
+	}
+	if b == nil {
+		p.writerExited.Store(true)
 		return nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	// Linearize writerExited under b.mu so no concurrent reserve can ever
+	// succeed after releasePeer clears this peer's budget accounting.
+	p.writerExited.Store(true)
 	if cur := b.perPeer[p]; cur > 0 {
 		b.total -= cur
 		if b.total < 0 {
@@ -145,18 +170,29 @@ type Peer struct {
 	// remoteListenAddr is the peer's advertised host:port derived from the
 	// remote TCP IP and Hello.From.Port, used to avoid dialing seeds/candidates
 	// already connected inbound.
-	remoteListenAddr string
-	handler         Handler
-	writeCh         chan msgFrame
-	pbftWriteCh     chan msgFrame
-	ctrlWriteCh     chan msgFrame
-	writeQueueBytes atomic.Int64
-	budget          *writeBudget
-	writeMu         sync.Mutex
-	quit            chan struct{}
-	closed          atomic.Bool
-	disconnectCause atomic.Pointer[string]
-	wg              sync.WaitGroup
+	remoteListenAddr        string
+	handler                 Handler
+	writeCh                 chan msgFrame
+	pbftWriteCh             chan msgFrame
+	ctrlWriteCh             chan msgFrame
+	writeQueueBytes         atomic.Int64
+	budget                  *writeBudget
+	sendMu                  sync.Mutex // serializes enqueue publication + writeQueueBytes against terminal writer cleanup (lock order: sendMu -> budget.mu)
+	writeMu                 sync.Mutex
+	deadlineMu              sync.Mutex // serializes goodbye flag + goodbyeDone + conn.SetWriteDeadline + auto-cleanup close ownership
+	goodbye                 atomic.Bool
+	goodbyeDone             chan struct{}
+	started                 atomic.Bool
+	writerExited            atomic.Bool
+	quit                    chan struct{}
+	closed                  atomic.Bool
+	disconnectCause         atomic.Pointer[string]
+	wg                      sync.WaitGroup
+	peerWG                  *sync.WaitGroup // optional server-level WaitGroup tracking loops through OnPeerDisconnected
+	preDeadlineHook         func()          // optional test hook called under writeMu just before deadlineMu.Lock in writeLoop
+	afterReserveHook        func()          // optional test hook called under sendMu immediately after budget.reserve succeeds in enqueue
+	beforeWriterCleanupHook func()          // optional test hook called right before sendMu.Lock in finishWriterCleanup
+	onGoodbyeWaitHook       func()          // optional test hook called right before <-done in closeForAutoCleanup(true)
 
 	// lastSeenNanos holds the UnixNano timestamp of the most recent valid
 	// inbound post-handshake frame (or the handshake completion time if no
@@ -171,10 +207,10 @@ type Peer struct {
 	pingSentNanos atomic.Int64
 	waitForPong   atomic.Bool
 	// latencyMu guards cumulative moving average RTT state (libp2p Channel.updateAvgLatency).
-	latencyMu    sync.Mutex
+	latencyMu      sync.Mutex
 	totalLatencyMs int64
-	avgLatencyMs int64
-	latencyCount int64
+	avgLatencyMs   int64
+	latencyCount   int64
 	// compress toggles CompressMessage framing (UpgradeController.supportCompress).
 	// Defaults to true for backwards compatibility; SetCompress updates it from
 	// negotiated libp2p handshake versions.
@@ -206,11 +242,17 @@ const (
 	// inboundKeepAlivePingRate caps inbound KEEP_ALIVE_PING to 1/s per peer
 	// (matching libp2p 2.3.0 Channel.pingRateLimiter).
 	inboundKeepAlivePingRate = 1.0
+	// peerReadBufferSize is the persistent post-handshake bufio.Reader size per peer,
+	// avoiding 1-byte TCP Read syscalls for varint32 frame headers.
+	peerReadBufferSize = 8 << 10
+	// maxReusableFrameBodyCapacity bounds peer-local reusable read/write buffers.
+	maxReusableFrameBodyCapacity = 256 << 10
 )
 
 type msgFrame struct {
 	code        byte
 	payload     []byte
+	prepared    *PreparedMsg
 	queuedBytes int64
 }
 
@@ -335,32 +377,96 @@ func (p *Peer) DisconnectCause() string {
 
 // Start launches the read, write, and keepalive goroutines.
 func (p *Peer) Start() {
+	p.started.Store(true)
 	p.wg.Add(3)
+	if p.peerWG != nil {
+		p.peerWG.Add(3)
+	}
 	go p.readLoop()
 	go p.writeLoop()
 	go p.keepaliveLoop()
 }
 
+func (p *Peer) doneLoop() {
+	p.wg.Done()
+	if p.peerWG != nil {
+		p.peerWG.Done()
+	}
+}
+
 // Stop gracefully shuts down the peer and waits for goroutines to exit.
 func (p *Peer) Stop() {
-	if p.closed.CompareAndSwap(false, true) {
-		close(p.quit)
-		if p.conn != nil {
-			p.conn.Close()
-		}
+	if p == nil {
+		return
 	}
+	p.Close()
 	p.wg.Wait()
 }
 
-// Close closes the connection without waiting for goroutines.
+func (p *Peer) finishWriterCleanup() {
+	if p == nil {
+		return
+	}
+	if hook := p.beforeWriterCleanupHook; hook != nil {
+		hook()
+	}
+	p.sendMu.Lock()
+	p.writerExited.Store(true)
+	p.writeQueueBytes.Store(0)
+	victim := p.budget.releasePeer(p)
+	p.sendMu.Unlock()
+	if victim != nil {
+		p.evictForWriteBudget(victim)
+	}
+}
+
+// closeConnNow finalizes peer closure after the caller has won the p.closed CAS.
+// Must NOT be called while holding p.deadlineMu or p.writeMu.
+func (p *Peer) closeConnNow() {
+	close(p.quit)
+	if p.conn != nil {
+		p.conn.Close()
+	}
+	if !p.started.Load() {
+		p.finishWriterCleanup()
+	}
+}
+
+// closeForAutoCleanup atomically coordinates automatic loop teardown (readLoop
+// disconnect and writeLoop exit) with GoodbyeAndClose under p.deadlineMu so
+// automatic cleanup cannot close p.conn after goodbye has claimed ownership.
+func (p *Peer) closeForAutoCleanup(waitForGoodbye bool) {
+	if p == nil {
+		return
+	}
+	p.deadlineMu.Lock()
+	if p.goodbye.Load() {
+		done := p.goodbyeDone
+		p.deadlineMu.Unlock()
+		if waitForGoodbye && done != nil {
+			if hook := p.onGoodbyeWaitHook; hook != nil {
+				hook()
+			}
+			<-done
+		}
+		return
+	}
+	wonClose := p.closed.CompareAndSwap(false, true)
+	p.deadlineMu.Unlock()
+	if wonClose {
+		p.closeConnNow()
+	}
+}
+
+// Close closes the connection without waiting for goroutines or goodbye.
 // Safe to call from within readLoop or keepaliveLoop (unlike Stop which would
 // deadlock).
 func (p *Peer) Close() {
+	if p == nil {
+		return
+	}
 	if p.closed.CompareAndSwap(false, true) {
-		close(p.quit)
-		if p.conn != nil {
-			p.conn.Close()
-		}
+		p.closeConnNow()
 	}
 }
 
@@ -388,39 +494,58 @@ func (p *Peer) evictForWriteBudget(victim *Peer) {
 	go victim.Close()
 }
 
-func (p *Peer) enqueueFrame(ch chan msgFrame, code byte, payload []byte) bool {
-	if p == nil || p.closed.Load() {
+func (p *Peer) enqueue(ch chan msgFrame, frame msgFrame) bool {
+	if p == nil {
 		return false
 	}
-	sz := frameBudgetBytes(payload)
-	if ok, victim := p.budget.reserve(p, sz); !ok {
+	sz := frame.queuedBytes
+	p.sendMu.Lock()
+	if p.closed.Load() || p.goodbye.Load() || p.writerExited.Load() {
+		p.sendMu.Unlock()
+		return false
+	}
+	ok, victim := p.budget.reserve(p, sz)
+	if !ok {
+		p.sendMu.Unlock()
 		p.evictForWriteBudget(victim)
 		return false
-	} else if victim != nil {
-		p.evictForWriteBudget(victim)
+	}
+	if hook := p.afterReserveHook; hook != nil {
+		hook()
 	}
 	p.writeQueueBytes.Add(sz)
 	select {
-	case ch <- msgFrame{code: code, payload: payload, queuedBytes: sz}:
-		return true
-	case <-p.quit:
-		p.writeQueueBytes.Add(-sz)
-		if victim := p.budget.release(p, sz); victim != nil {
+	case ch <- frame:
+		p.sendMu.Unlock()
+		if victim != nil {
 			p.evictForWriteBudget(victim)
 		}
-		return false
+		return true
 	default:
 		p.writeQueueBytes.Add(-sz)
-		if victim := p.budget.release(p, sz); victim != nil {
+		relVictim := p.budget.release(p, sz)
+		p.sendMu.Unlock()
+		if victim != nil {
 			p.evictForWriteBudget(victim)
 		}
-		p.reportWriteDrop(code, time.Now())
+		if relVictim != nil {
+			p.evictForWriteBudget(relVictim)
+		}
+		p.reportWriteDrop(frame.code, time.Now())
 		return false
 	}
 }
 
+func (p *Peer) enqueueFrame(ch chan msgFrame, code byte, payload []byte) bool {
+	if p == nil || p.closed.Load() || p.goodbye.Load() || p.writerExited.Load() {
+		return false
+	}
+	sz := frameBudgetBytes(payload)
+	return p.enqueue(ch, msgFrame{code: code, payload: payload, queuedBytes: sz})
+}
+
 func (p *Peer) sendPbft(code byte, payload []byte) bool {
-	if p == nil || p.closed.Load() {
+	if p == nil || p.closed.Load() || p.goodbye.Load() {
 		return false
 	}
 	ch := p.pbftWriteCh
@@ -431,7 +556,7 @@ func (p *Peer) sendPbft(code byte, payload []byte) bool {
 }
 
 func (p *Peer) sendControl(code byte, payload []byte) bool {
-	if p == nil || p.closed.Load() {
+	if p == nil || p.closed.Load() || p.goodbye.Load() {
 		return false
 	}
 	ch := p.ctrlWriteCh
@@ -441,21 +566,65 @@ func (p *Peer) sendControl(code byte, payload []byte) bool {
 	return p.enqueueFrame(ch, code, payload)
 }
 
+func (p *Peer) channelForCode(code byte) chan msgFrame {
+	if isPriorityControlCode(code) {
+		if p.ctrlWriteCh != nil {
+			return p.ctrlWriteCh
+		}
+		return p.writeCh
+	}
+	if code == MsgPbftMsg {
+		if p.pbftWriteCh != nil {
+			return p.pbftWriteCh
+		}
+		return p.writeCh
+	}
+	return p.writeCh
+}
+
+func (p *Peer) enqueuePreparedFrame(ch chan msgFrame, msg *PreparedMsg) bool {
+	if p == nil || msg == nil || p.closed.Load() || p.goodbye.Load() || p.writerExited.Load() {
+		return false
+	}
+	return p.enqueue(ch, msgFrame{code: msg.code, prepared: msg, queuedBytes: msg.queuedBytes})
+}
+
+// TrySendPrepared queues a pre-prepared message for sending and reports whether
+// it was accepted. Per-peer queues, priority lanes, outbound byte budgets, and
+// traffic accounting remain independent across peers while transport wrapping
+// and Snappy compression run at most once per PreparedMsg.
+func (p *Peer) TrySendPrepared(msg *PreparedMsg) bool {
+	if p == nil || msg == nil || p.closed.Load() || p.goodbye.Load() {
+		return false
+	}
+	return p.enqueuePreparedFrame(p.channelForCode(msg.code), msg)
+}
+
+// SendPrepared queues a pre-prepared message for sending (non-blocking).
+func (p *Peer) SendPrepared(msg *PreparedMsg) {
+	_ = p.TrySendPrepared(msg)
+}
+
+// TrySend queues a message for sending and reports whether it was accepted.
+// Non-blocking; returns false if the peer is closed/closing, the frame queue is
+// full, or the pending outbound byte budget is exceeded.
+func (p *Peer) TrySend(code byte, payload []byte) bool {
+	if p == nil || p.closed.Load() || p.goodbye.Load() {
+		return false
+	}
+	if isPriorityControlCode(code) {
+		return p.sendControl(code, payload)
+	}
+	if code == MsgPbftMsg {
+		return p.sendPbft(code, payload)
+	}
+	return p.enqueueFrame(p.writeCh, code, payload)
+}
+
 // Send queues a message for sending. Non-blocking; drops if frame queue is full,
 // and closes slow peers that exceed the pending outbound byte budget.
 func (p *Peer) Send(code byte, payload []byte) {
-	if p == nil || p.closed.Load() {
-		return
-	}
-	if isPriorityControlCode(code) {
-		p.sendControl(code, payload)
-		return
-	}
-	if code == MsgPbftMsg {
-		p.sendPbft(code, payload)
-		return
-	}
-	p.enqueueFrame(p.writeCh, code, payload)
+	_ = p.TrySend(code, payload)
 }
 
 func (p *Peer) reportWriteDrop(code byte, now time.Time) {
@@ -483,7 +652,40 @@ func (p *Peer) reportWriteDrop(code byte, now time.Time) {
 // closes the peer. The write is best-effort (sent directly on the conn under
 // writeMu so concurrent writeLoop frames cannot interleave on the wire).
 func (p *Peer) GoodbyeAndClose(reason p2ppb.DisconnectReason) {
+	if p == nil {
+		return
+	}
 	p.RecordDisconnectCause("local shutdown: " + reason.String())
+	if p.conn == nil {
+		p.Close()
+		return
+	}
+
+	deadline := time.Now().Add(250 * time.Millisecond)
+	p.deadlineMu.Lock()
+	if p.closed.Load() && !p.goodbye.Load() {
+		p.deadlineMu.Unlock()
+		return
+	}
+	if p.goodbyeDone == nil {
+		p.goodbyeDone = make(chan struct{})
+	}
+	done := p.goodbyeDone
+	first := !p.goodbye.Swap(true)
+	if first && !p.closed.Load() {
+		// Set deadline atomically with p.goodbye under deadlineMu so a concurrent
+		// writeLoop cannot overwrite it to defaultWriteTimeout (10s).
+		_ = p.conn.SetWriteDeadline(deadline)
+	}
+	p.deadlineMu.Unlock()
+	if !first {
+		// Another caller is already writing goodbye and closing the socket; wait
+		// until it completes so we never close p.conn before the DISCONNECT frame.
+		<-done
+		return
+	}
+	defer close(done)
+
 	dm := BuildDisconnect(reason)
 	payload, err := EncodeDisconnect(dm)
 	var body []byte
@@ -492,49 +694,53 @@ func (p *Peer) GoodbyeAndClose(reason p2ppb.DisconnectReason) {
 	if err == nil && compressed {
 		body, wrapErr = WrapPostHandshake(MsgLibp2pDisconnect, payload)
 	}
-	if p.conn != nil {
-		// Set deadline before acquiring writeMu so a blocked writeLoop unblocks
-		// within 250ms instead of deadlocking shutdown.
-		_ = p.conn.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
-		p.writeMu.Lock()
-		if !p.closed.Load() && err == nil {
-			if compressed {
-				if wrapErr == nil {
-					if werr := WriteFrameBody(p.conn, body); werr == nil {
-						TCPTraffic.AddOut(varint32Size(uint32(len(body))) + len(body))
-					}
-				}
-			} else {
-				if werr := WriteMsg(p.conn, MsgLibp2pDisconnect, payload); werr == nil {
-					TCPTraffic.AddOut(varint32Size(uint32(1+len(payload))) + 1 + len(payload))
+
+	p.writeMu.Lock()
+	if !p.closed.Load() && err == nil {
+		_ = p.conn.SetWriteDeadline(deadline)
+		if compressed {
+			if wrapErr == nil {
+				if werr := WriteFrameBody(p.conn, body); werr == nil {
+					TCPTraffic.AddOut(varint32Size(uint32(len(body))) + len(body))
 				}
 			}
+		} else {
+			if werr := WriteMsg(p.conn, MsgLibp2pDisconnect, payload); werr == nil {
+				TCPTraffic.AddOut(varint32Size(uint32(1+len(payload))) + 1 + len(payload))
+			}
 		}
-		p.writeMu.Unlock()
 	}
+	p.writeMu.Unlock()
 	p.Close()
 }
 
 func (p *Peer) readLoop() {
-	defer p.wg.Done()
+	defer p.doneLoop()
 	defer p.disconnect()
+	if p.conn == nil {
+		p.RecordDisconnectCause("read: nil connection")
+		return
+	}
 	// The outer CompressMessage frame is consumed synchronously by
 	// UnwrapPostHandshake (or copied on the uncompressed path), which gives
 	// handlers independently owned bytes. Reuse ordinary frame storage across
 	// this peer's serial reads, without pinning near-MaxMessageSize buffers.
-	const maxReusableFrameBodyCapacity = 256 << 10
+	br := bufio.NewReaderSize(p.conn, peerReadBufferSize)
 	var frameBuf []byte
 	pingTokens := inboundKeepAlivePingRate
 	lastPingRefill := time.Now()
 	for {
-		if p.conn != nil {
-			if rt := time.Duration(p.readTimeoutNanos.Load()); rt > 0 {
-				_ = p.conn.SetReadDeadline(time.Now().Add(rt))
-			} else {
-				_ = p.conn.SetReadDeadline(time.Time{})
-			}
+		// Stop immediately if a prior handler or concurrent shutdown closed the
+		// peer, even if bufio.Reader still holds coalesced frames in memory.
+		if p.closed.Load() || p.goodbye.Load() {
+			return
 		}
-		body, wireLen, err := readFrameBodyLimit(p.conn, frameBuf, MaxMessageSize)
+		if rt := time.Duration(p.readTimeoutNanos.Load()); rt > 0 {
+			_ = p.conn.SetReadDeadline(time.Now().Add(rt))
+		} else {
+			_ = p.conn.SetReadDeadline(time.Time{})
+		}
+		body, wireLen, err := readFrameBodyLimit(br, frameBuf, MaxMessageSize)
 		if err != nil {
 			if wireLen > 0 {
 				TCPTraffic.AddIn(wireLen)
@@ -543,6 +749,9 @@ func (p *Peer) readLoop() {
 			return
 		}
 		TCPTraffic.AddIn(wireLen)
+		if p.closed.Load() || p.goodbye.Load() {
+			return
+		}
 		var code byte
 		var payload []byte
 		if p.compress.Load() {
@@ -624,26 +833,34 @@ func (p *Peer) readLoop() {
 			p.GoodbyeAndClose(p2ppb.DisconnectReason_DUP_HANDSHAKE)
 			return
 		default:
+			if p.closed.Load() || p.goodbye.Load() {
+				return
+			}
 			p.lastSeenNanos.Store(time.Now().UnixNano())
 			p.handler.OnMessage(p, code, payload)
 		}
-		if cap(body) <= maxReusableFrameBodyCapacity {
+		// Keep an existing reusable frameBuf intact even when an occasional
+		// > maxReusableFrameBodyCapacity frame allocates its own body slice.
+		if cap(body) <= maxReusableFrameBodyCapacity && cap(body) >= cap(frameBuf) {
 			frameBuf = body[:0]
-		} else {
-			frameBuf = nil
 		}
 	}
 }
 
 func (p *Peer) writeLoop() {
-	defer p.wg.Done()
+	defer p.doneLoop()
 	defer func() {
-		p.Close()
-		p.writeQueueBytes.Store(0)
-		if victim := p.budget.releasePeer(p); victim != nil {
-			p.evictForWriteBudget(victim)
-		}
+		// Coordinate automatic socket closure with GoodbyeAndClose under
+		// deadlineMu so writeLoop exit never closes p.conn underneath an active
+		// DISCONNECT write (and never waits on goodbyeDone).
+		p.closeForAutoCleanup(false)
+		p.finishWriterCleanup()
 	}()
+	if p.conn == nil {
+		p.RecordDisconnectCause("write: nil connection")
+		return
+	}
+	var writeBuf []byte
 	for {
 		var msg msgFrame
 		select {
@@ -671,7 +888,15 @@ func (p *Peer) writeLoop() {
 			}
 		}
 		if p.compress.Load() {
-			body, err := WrapPostHandshake(msg.code, msg.payload)
+			var wire []byte
+			var err error
+			var reusedWriteBuf bool
+			if msg.prepared != nil {
+				wire, err = msg.prepared.compressedWire()
+			} else {
+				wire, err = wrapPostHandshakeInto(writeBuf[:0], true, msg.code, msg.payload)
+				reusedWriteBuf = true
+			}
 			if err != nil {
 				releaseFrame()
 				p.RecordDisconnectCause("wrap: " + err.Error())
@@ -680,30 +905,58 @@ func (p *Peer) writeLoop() {
 				return
 			}
 			p.writeMu.Lock()
-			if p.conn != nil {
-				_ = p.conn.SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
+			if hook := p.preDeadlineHook; hook != nil {
+				hook()
 			}
-			writeErr := WriteFrameBody(p.conn, body)
+			p.deadlineMu.Lock()
+			if p.goodbye.Load() || p.closed.Load() {
+				p.deadlineMu.Unlock()
+				p.writeMu.Unlock()
+				releaseFrame()
+				return
+			}
+			_ = p.conn.SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
+			p.deadlineMu.Unlock()
+			writeErr := writeAll(p.conn, wire)
 			p.writeMu.Unlock()
+			wireLen := len(wire)
+			if reusedWriteBuf && cap(wire) <= maxReusableFrameBodyCapacity && cap(wire) >= cap(writeBuf) {
+				writeBuf = wire[:0]
+			}
 			releaseFrame()
 			if writeErr != nil {
 				p.RecordDisconnectCause("write: " + writeErr.Error())
 				return
 			}
-			TCPTraffic.AddOut(varint32Size(uint32(len(body))) + len(body))
+			TCPTraffic.AddOut(wireLen)
 		} else {
-			p.writeMu.Lock()
-			if p.conn != nil {
-				_ = p.conn.SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
+			code := msg.code
+			payload := msg.payload
+			if msg.prepared != nil {
+				code = msg.prepared.code
+				payload = msg.prepared.payload
 			}
-			writeErr := WriteMsg(p.conn, msg.code, msg.payload)
+			p.writeMu.Lock()
+			if hook := p.preDeadlineHook; hook != nil {
+				hook()
+			}
+			p.deadlineMu.Lock()
+			if p.goodbye.Load() || p.closed.Load() {
+				p.deadlineMu.Unlock()
+				p.writeMu.Unlock()
+				releaseFrame()
+				return
+			}
+			_ = p.conn.SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
+			p.deadlineMu.Unlock()
+			writeErr := WriteMsg(p.conn, code, payload)
 			p.writeMu.Unlock()
 			releaseFrame()
 			if writeErr != nil {
 				p.RecordDisconnectCause("write: " + writeErr.Error())
 				return
 			}
-			TCPTraffic.AddOut(varint32Size(uint32(1+len(msg.payload))) + 1 + len(msg.payload))
+			TCPTraffic.AddOut(varint32Size(uint32(1+len(payload))) + 1 + len(payload))
 		}
 		p.lastSendNanos.Store(time.Now().UnixNano())
 	}
@@ -713,7 +966,7 @@ func (p *Peer) writeLoop() {
 // pingIdleTimeout of silence, and closes with PING_TIMEOUT if no PONG arrives
 // within pingResponseTimeout (matching libp2p KeepAliveService).
 func (p *Peer) keepaliveLoop() {
-	defer p.wg.Done()
+	defer p.doneLoop()
 	tickDur := p.keepaliveTick
 	if tickDur <= 0 {
 		tickDur = defaultKeepaliveTick
@@ -765,12 +1018,10 @@ func (p *Peer) keepaliveLoop() {
 }
 
 func (p *Peer) disconnect() {
-	if p.closed.CompareAndSwap(false, true) {
-		close(p.quit)
-		if p.conn != nil {
-			p.conn.Close()
-		}
-	}
+	// Atomically coordinate closure ownership with GoodbyeAndClose under
+	// deadlineMu; if GoodbyeAndClose owns shutdown, wait for it to finish
+	// writing DISCONNECT and closing p.conn before invoking OnPeerDisconnected.
+	p.closeForAutoCleanup(true)
 	if p.handler != nil {
 		p.handler.OnPeerDisconnected(p)
 	}

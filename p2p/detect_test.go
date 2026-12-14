@@ -2,10 +2,12 @@ package p2p
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -148,5 +150,92 @@ func TestNodeDetectorEvictsFullNodesInsteadOfStarving(t *testing.T) {
 	det.mu.Unlock()
 	if !added || oldestEvicted || total != detectorMaxNodes {
 		t.Fatalf("expected full-node eviction: added=%v oldestEvicted=%v total=%d", added, oldestEvicted, total)
+	}
+}
+
+func TestNodeDetectorProbeOnceDoesNotResurrectEvictedCandidate(t *testing.T) {
+	probeStarted := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	var startedOnce sync.Once
+
+	evictedTarget := "198.51.1.1:18888"
+	det := NewNodeDetectorContext(func(_ context.Context, addr string) (*StatusProbeResult, error) {
+		if addr == evictedTarget {
+			startedOnce.Do(func() { close(probeStarted) })
+			<-releaseProbe
+		}
+		return &StatusProbeResult{
+			Status:            &p2ppb.StatusMessage{MaxConnections: 30, CurrentConnections: 5},
+			RTT:               10 * time.Millisecond,
+			RemainConnections: 25,
+		}, nil
+	})
+
+	// Fill stats to detectorMaxNodes with full (remain==0) entries; evictedTarget is oldest
+	// and stale enough to be picked first by ProbeOnce.
+	now := time.Now()
+	det.mu.Lock()
+	for i := 0; i < detectorMaxNodes; i++ {
+		addr := fmt.Sprintf("198.51.%d.%d:18888", (i/250)+1, (i%250)+1)
+		last := now.Add(-time.Second) // not due for refresh
+		if addr == evictedTarget {
+			last = now.Add(-2 * detectorMinRefresh) // due for refresh
+		}
+		det.stats[addr] = &nodeDetectStat{
+			addr:       addr,
+			lastProbed: last,
+			ok:         true,
+			remain:     0,
+		}
+	}
+	det.mu.Unlock()
+
+	probeDone := make(chan struct{})
+	go func() {
+		defer close(probeDone)
+		det.ProbeOnce(now, 1)
+	}()
+
+	select {
+	case <-probeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("probe for evictedTarget never started")
+	}
+
+	// While ProbeOnce is in flight, make evictedTarget the oldest full entry and
+	// evict it via AddCandidates, keeping len(det.stats) == detectorMaxNodes.
+	det.mu.Lock()
+	det.stats[evictedTarget].lastProbed = now.Add(-time.Hour)
+	det.mu.Unlock()
+	det.AddCandidates([]string{"203.0.113.99:18888"})
+
+	det.mu.Lock()
+	_, stillPresentBeforeFinish := det.stats[evictedTarget]
+	det.mu.Unlock()
+	if stillPresentBeforeFinish {
+		t.Fatal("expected AddCandidates to evict evictedTarget before probe finished")
+	}
+
+	close(releaseProbe)
+	select {
+	case <-probeDone:
+	case <-time.After(time.Second):
+		t.Fatal("ProbeOnce did not finish")
+	}
+
+	det.mu.Lock()
+	total := len(det.stats)
+	_, resurrected := det.stats[evictedTarget]
+	_, newPresent := det.stats["203.0.113.99:18888"]
+	det.mu.Unlock()
+
+	if total > detectorMaxNodes {
+		t.Fatalf("len(det.stats) = %d, exceeds detectorMaxNodes=%d", total, detectorMaxNodes)
+	}
+	if resurrected {
+		t.Fatalf("evicted candidate %s was resurrected by in-flight ProbeOnce", evictedTarget)
+	}
+	if !newPresent {
+		t.Fatal("replacement candidate missing from det.stats")
 	}
 }

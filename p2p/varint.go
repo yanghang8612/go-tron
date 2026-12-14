@@ -34,6 +34,27 @@ func readVarint32Into(r io.Reader, b []byte) (uint32, error) {
 }
 
 func readVarint32WithLen(r io.Reader, b []byte) (uint32, int, error) {
+	if br, ok := r.(io.ByteReader); ok {
+		var result uint64
+		for i := 0; i < 5; i++ {
+			c, err := br.ReadByte()
+			if err != nil {
+				return 0, i, err
+			}
+			result |= uint64(c&0x7F) << (7 * i)
+			if c&0x80 == 0 {
+				if result > 0xFFFFFFFF {
+					return 0, i + 1, fmt.Errorf("varint32 overflow")
+				}
+				return uint32(result), i + 1, nil
+			}
+		}
+		return 0, 5, fmt.Errorf("varint32 too long (>5 bytes)")
+	}
+	if len(b) == 0 {
+		var one [1]byte
+		b = one[:]
+	}
 	var result uint64
 	for i := 0; i < 5; i++ {
 		if _, err := io.ReadFull(r, b[:1]); err != nil {

@@ -2,6 +2,7 @@ package discover
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"strings"
@@ -51,9 +52,13 @@ func EncodeMessage(msgType byte, msg proto.Message) ([]byte, error) {
 }
 
 // DecodeMessage parses [type(1)][proto payload]. Returns (msgType, payload).
+// Enforces libp2p / java-tron's exclusive < MaxDiscoveryPacketSize (2048) limit.
 func DecodeMessage(data []byte) (byte, []byte, error) {
 	if len(data) < 2 {
 		return 0, nil, errors.New("discover: message too short")
+	}
+	if len(data) >= MaxDiscoveryPacketSize {
+		return 0, nil, fmt.Errorf("discover: message too large: %d bytes (max <%d)", len(data), MaxDiscoveryPacketSize)
 	}
 	return data[0], data[1:], nil
 }
