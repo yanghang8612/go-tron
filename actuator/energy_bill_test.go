@@ -1025,3 +1025,221 @@ func TestUseEnergyForBill_notOverDepleted_writes(t *testing.T) {
 		t.Errorf("latest_consume_time_for_energy = %d, want %d (not over-depleted → refreshes)", got, ctx.HeadSlot)
 	}
 }
+
+// TestPayEnergyBillModesAndAccountLimitViewParity verifies EXEC-15 across:
+// (a) pre-freeze mode, (b) legacy float-ratio mode, (c) fix-ratio mode with
+// caller & origin energy-left snapshots, and (d) zero-usage origin window recovery.
+func TestPayEnergyBillModesAndAccountLimitViewParity(t *testing.T) {
+	caller := tcommon.Address{0x41, 0x71, 0x01}
+	origin := tcommon.Address{0x41, 0x71, 0x02}
+	contractAddr := tcommon.Address{0x41, 0x71, 0x03}
+
+	buildTriggerCtx := func(t testing.TB, userPercent int64) *Context {
+		t.Helper()
+		sdb := setupStateDB(t)
+		dp := state.NewDynamicProperties()
+		dp.Set("energy_fee", 420)
+		dp.SetTotalEnergyWeight(1000)
+		dp.SetTotalEnergyCurrentLimit(1_000_000)
+		dp.Set("allow_blackhole_optimization", 1)
+
+		sdb.CreateAccount(caller, corepb.AccountType_Normal)
+		sdb.AddBalance(caller, 100_000_000)
+		sdb.GetAccount(caller).AddFrozenEnergy(100*params.TRXPrecision, 10_000_000) // limit 100_000
+
+		sdb.CreateAccount(origin, corepb.AccountType_Normal)
+		sdb.AddBalance(origin, 100_000_000)
+		sdb.GetAccount(origin).AddFrozenEnergy(200*params.TRXPrecision, 10_000_000) // limit 200_000
+		sdb.SetEnergyUsage(origin, 50_000)
+		sdb.SetLatestConsumeTimeForEnergy(origin, 100)
+
+		sdb.CreateAccount(contractAddr, corepb.AccountType_Contract)
+		sdb.SetContract(contractAddr, &contractpb.SmartContract{
+			OriginAddress:              origin.Bytes(),
+			ContractAddress:            contractAddr.Bytes(),
+			ConsumeUserResourcePercent: userPercent,
+			OriginEnergyLimit:          500_000,
+		})
+
+		tc := &contractpb.TriggerSmartContract{
+			OwnerAddress:    caller.Bytes(),
+			ContractAddress: contractAddr.Bytes(),
+		}
+		anyParam, _ := anypb.New(tc)
+		tx := types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_TriggerSmartContract,
+					Parameter: anyParam,
+				}},
+			},
+		})
+		return &Context{
+			State:         sdb,
+			DynProps:      dp,
+			Tx:            tx,
+			BlockNumber:   100,
+			BlockTime:     2000,
+			PrevBlockTime: 1997,
+			HeadSlot:      500,
+			HasHeadSlot:   true,
+		}
+	}
+
+	t.Run("pre_freeze_mode", func(t *testing.T) {
+		ctx := buildTriggerCtx(t, 50)
+		// Neither AllowTvmFreeze nor SupportUnfreezeDelay active; float-ratio limit.
+		ctx.HasEnergyLimitForkBlockNum = true
+		ctx.EnergyLimitForkBlockNum = 9999
+		lim := accountEnergyLimitWithFloatRatio(ctx, caller, 10_000_000, 0)
+		if lim <= 0 {
+			t.Fatalf("expected positive float-ratio energy limit, got %d", lim)
+		}
+		res := &Result{EnergyUsageTotal: 20_000, ContractRet: int32(corepb.Transaction_Result_SUCCESS)}
+		if err := PayEnergyBill(ctx, res); err != nil {
+			t.Fatalf("PayEnergyBill pre-freeze failed: %v", err)
+		}
+		if res.OriginEnergyUsage != 10_000 || res.EnergyUsed != 10_000 || res.EnergyFee != 0 {
+			t.Fatalf("pre-freeze bill mismatch: %+v", res)
+		}
+	})
+
+	t.Run("legacy_float_ratio_zero_stake_mode", func(t *testing.T) {
+		ctx := buildTriggerCtx(t, 50)
+		ctx.DynProps.SetAllowTvmFreeze(true)
+		ctx.HasEnergyLimitForkBlockNum = true
+		ctx.EnergyLimitForkBlockNum = 9999 // pre-ENERGY_LIMIT fork -> legacyVMReceiptEnergyLeftMode == true
+		res := &Result{EnergyUsageTotal: 10_000, ContractRet: int32(corepb.Transaction_Result_SUCCESS)}
+		if err := PayEnergyBill(ctx, res); err != nil {
+			t.Fatalf("PayEnergyBill legacy float-ratio failed: %v", err)
+		}
+		if res.OriginEnergyUsage != 0 || res.EnergyUsed != 0 || res.EnergyFee != 10_000*420 {
+			t.Fatalf("legacy float-ratio bill mismatch: %+v", res)
+		}
+		// Origin window must still be recovered by zero-usage call.
+		if got := ctx.State.GetLatestConsumeTimeForEnergy(origin); got != ctx.HeadSlot {
+			t.Fatalf("origin consume time = %d, want %d", got, ctx.HeadSlot)
+		}
+	})
+
+	t.Run("fix_ratio_with_snapshots", func(t *testing.T) {
+		ctx := buildTriggerCtx(t, 50)
+		ctx.DynProps.SetAllowTvmFreeze(true)
+		ctx.DynProps.SetUnfreezeDelayDays(14)
+		ctx.DynProps.SetAllowHardenResourceCalculation(true)
+		ctx.HasEnergyLimitForkBlockNum = true
+		ctx.EnergyLimitForkBlockNum = 0
+
+		res := &Result{EnergyUsageTotal: 60_000, ContractRet: int32(corepb.Transaction_Result_SUCCESS)}
+		lim := accountEnergyLimitWithFixRatio(ctx, caller, 50_000_000, 0, res)
+		if lim <= 0 || !res.HasCallerEnergyLeft || res.CallerEnergyLeft != 100_000 {
+			t.Fatalf("fix-ratio limit/snapshot mismatch: lim=%d has=%v left=%d", lim, res.HasCallerEnergyLeft, res.CallerEnergyLeft)
+		}
+		// Override snapshots with distinct known values to prove PayEnergyBill uses
+		// the snapshotted values directly without re-reading state.
+		res.CallerEnergyLeft = 12_000
+		res.HasCallerEnergyLeft = true
+		res.OriginEnergyLeft = 20_000
+		res.HasOriginEnergyLeft = true
+		if err := PayEnergyBill(ctx, res); err != nil {
+			t.Fatalf("PayEnergyBill fix-ratio failed: %v", err)
+		}
+		// Origin absorbs min(30_000, 20_000) = 20_000; caller gets 40_000 -> 12_000 stake + 28_000 fee.
+		if res.OriginEnergyUsage != 20_000 || res.EnergyUsed != 12_000 || res.EnergyFee != 28_000*420 {
+			t.Fatalf("fix-ratio snapshot bill mismatch: origin=%d used=%d fee=%d", res.OriginEnergyUsage, res.EnergyUsed, res.EnergyFee)
+		}
+	})
+
+	t.Run("zero_usage_origin_recovery", func(t *testing.T) {
+		ctx := buildTriggerCtx(t, 100) // consume_user_resource_percent == 100 -> origin pays 0
+		ctx.DynProps.SetAllowTvmFreeze(true)
+		ctx.DynProps.SetUnfreezeDelayDays(14)
+		ctx.HasEnergyLimitForkBlockNum = true
+		ctx.EnergyLimitForkBlockNum = 0
+
+		res := &Result{
+			EnergyUsageTotal:    10_000,
+			CallerEnergyLeft:    100_000,
+			HasCallerEnergyLeft: true,
+			ContractRet:         int32(corepb.Transaction_Result_SUCCESS),
+		}
+		if err := PayEnergyBill(ctx, res); err != nil {
+			t.Fatalf("PayEnergyBill zero-origin failed: %v", err)
+		}
+		if res.OriginEnergyUsage != 0 || res.EnergyUsed != 10_000 {
+			t.Fatalf("zero-origin bill mismatch: %+v", res)
+		}
+		if got := ctx.State.GetLatestConsumeTimeForEnergy(origin); got != ctx.HeadSlot {
+			t.Fatalf("origin window not recovered on zero-usage split: got %d, want %d", got, ctx.HeadSlot)
+		}
+	})
+}
+
+func BenchmarkPayEnergyBillEXEC15(b *testing.B) {
+	sdb := setupStateDB(b)
+	dp := state.NewDynamicProperties()
+	dp.Set("energy_fee", 420)
+	dp.SetTotalEnergyWeight(1000)
+	dp.SetTotalEnergyCurrentLimit(1_000_000)
+	dp.SetAllowTvmFreeze(true)
+	dp.SetUnfreezeDelayDays(14)
+	dp.SetAllowHardenResourceCalculation(true)
+	dp.Set("allow_cancel_all_unfreeze_v2", 1)
+	dp.Set("allow_blackhole_optimization", 1)
+
+	caller := tcommon.Address{0x41, 0x72, 0x01}
+	origin := tcommon.Address{0x41, 0x72, 0x02}
+	contractAddr := tcommon.Address{0x41, 0x72, 0x03}
+	sdb.CreateAccount(caller, corepb.AccountType_Normal)
+	sdb.AddBalance(caller, 100_000_000_000)
+	sdb.GetAccount(caller).AddFrozenEnergy(100*params.TRXPrecision, 10_000_000)
+	sdb.CreateAccount(origin, corepb.AccountType_Normal)
+	sdb.GetAccount(origin).AddFrozenEnergy(200*params.TRXPrecision, 10_000_000)
+	sdb.CreateAccount(contractAddr, corepb.AccountType_Contract)
+	sdb.SetContract(contractAddr, &contractpb.SmartContract{
+		OriginAddress:              origin.Bytes(),
+		ContractAddress:            contractAddr.Bytes(),
+		ConsumeUserResourcePercent: 50,
+		OriginEnergyLimit:          500_000,
+	})
+	tc := &contractpb.TriggerSmartContract{OwnerAddress: caller.Bytes(), ContractAddress: contractAddr.Bytes()}
+	anyParam, _ := anypb.New(tc)
+	tx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_TriggerSmartContract,
+				Parameter: anyParam,
+			}},
+		},
+	})
+	ctx := &Context{
+		State:                      sdb,
+		DynProps:                   dp,
+		Tx:                         tx,
+		BlockNumber:                100,
+		BlockTime:                  2000,
+		PrevBlockTime:              1997,
+		HeadSlot:                   500,
+		HasHeadSlot:                true,
+		HasEnergyLimitForkBlockNum: true,
+		EnergyLimitForkBlockNum:    0,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		snap := sdb.Snapshot()
+		res := &Result{
+			EnergyUsageTotal:    50_000,
+			CallerEnergyLeft:    100_000,
+			HasCallerEnergyLeft: true,
+			OriginEnergyLeft:    200_000,
+			HasOriginEnergyLeft: true,
+			ContractRet:         int32(corepb.Transaction_Result_SUCCESS),
+		}
+		if err := PayEnergyBill(ctx, res); err != nil {
+			b.Fatal(err)
+		}
+		sdb.RevertToSnapshot(snap)
+	}
+}

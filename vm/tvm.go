@@ -79,7 +79,11 @@ type TVM struct {
 	// spent outside the interpreter (precompiles and code deposit) is added at
 	// its charge site. It never participates in consensus or receipt building.
 	rawEnergyUsage uint64
-	pooled         bool
+	// contractStateSeq is incremented on every frame entry and ContractState
+	// mutation so leaf frames can safely reuse the ContractState loaded by
+	// updateContractEnergyFactor without a redundant StateDB read/unmarshal.
+	contractStateSeq uint64
+	pooled           bool
 }
 
 // tvmPool keeps the per-contract control plane (TVM + Interpreter) separate
@@ -141,6 +145,7 @@ func (tvm *TVM) rejectInternalTransactionsFrom(snapshot int) {
 }
 
 func (tvm *TVM) runContract(contract *Contract) ([]byte, error) {
+	tvm.contractStateSeq++
 	if !tvm.cfg.SkipInternalTransactions {
 		if contract.InternalTxHash.IsEmpty() {
 			contract.InternalTxHash = tvm.RootTxID
@@ -595,7 +600,7 @@ func (tvm *TVM) addBalanceLikeJava(addr tcommon.Address, value int64) error {
 // The caller checks its own balance first, matching Program.callToAddress's
 // early soft-failure path. Any account creation here is protected by the CALL
 // snapshot and is reverted by the caller on a later error.
-func (tvm *TVM) validateAndPrepareTRXEndowment(caller, addr tcommon.Address, value int64) error {
+func (tvm *TVM) validateAndPrepareTRXEndowment(caller, addr tcommon.Address, value int64, isPrecompile bool) error {
 	if caller == addr {
 		// Program.callToAddress catches the self-transfer validation failure as
 		// a BytecodeExecutionException before ALLOW_TVM_CONSTANTINOPLE. Only
@@ -606,7 +611,7 @@ func (tvm *TVM) validateAndPrepareTRXEndowment(caller, addr tcommon.Address, val
 		return ErrTransferFailed
 	}
 
-	if getPrecompile(addr, tvm.cfg, tvm.GenesisHash) != nil {
+	if isPrecompile {
 		return tvm.validatePrecompileEndowment(addr, value)
 	}
 
@@ -641,9 +646,6 @@ func (tvm *TVM) validateAndPrepareTRXEndowment(caller, addr tcommon.Address, val
 // handled separately by validateAndPrepareTRXEndowment, including the
 // Solidity059 account-creation gate.
 func (tvm *TVM) validatePrecompileEndowment(addr tcommon.Address, value int64) error {
-	if getPrecompile(addr, tvm.cfg, tvm.GenesisHash) == nil {
-		return nil
-	}
 	if !tvm.StateDB.AccountExists(addr) {
 		return ErrPrecompileTransferFailure
 	}
@@ -1002,6 +1004,7 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 	contract.TokenValue = tokenValue
 	contract.SetCode(contractAddr, code)
 
+	penaltySnap := tvm.EnergyPenaltyTotal
 	ret, err := tvm.runContract(contract)
 	// java-tron before ALLOW_MULTI_SIGN stored even an empty constructor return
 	// through DepositImpl.saveCode. Value(byte[], type) left Value.type nil for
@@ -1022,9 +1025,8 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 	}
 
 	if err != nil {
-		tvm.rejectInternalTransactionsFrom(internalTxSnap)
+		tvm.unwindFrameFailure(err, logSnap, internalTxSnap, internalTx != nil, penaltySnap)
 		tvm.restoreNewContractMark(contractAddr, wasNew)
-		tvm.RevertLogs(logSnap)
 		tvm.StateDB.RevertToSnapshot(snap)
 		// java Program.createContractImpl refunds the constructor's remaining
 		// energy only after handling its result. A REVERT continues to that
@@ -1197,13 +1199,14 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 	logSnap := tvm.LogSnapshot()
 	internalTxSnap := tvm.InternalTransactionSnapshot()
 
+	p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash)
 	if value > 0 {
 		if tvm.StateDB.GetBalance(caller) < value {
 			tvm.RevertLogs(logSnap)
 			tvm.StateDB.RevertToSnapshot(snap)
 			return nil, energy, ErrInsufficientBalance
 		}
-		if err := tvm.validateAndPrepareTRXEndowment(caller, addr, value); err != nil {
+		if err := tvm.validateAndPrepareTRXEndowment(caller, addr, value, p != nil); err != nil {
 			tvm.RevertLogs(logSnap)
 			tvm.StateDB.RevertToSnapshot(snap)
 			if errors.Is(err, ErrValidateForSmartContract) || errors.Is(err, ErrPrecompileTransferFailure) {
@@ -1219,7 +1222,7 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 	}
 
 	// Check for precompiled contract
-	if p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash); p != nil {
+	if p != nil {
 		ret, energyUsed, success, err := runPrecompile(tvm, CALL, p, caller, addr, input, energy)
 		if err != nil {
 			tvm.RevertLogs(logSnap)
@@ -1260,31 +1263,13 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 	contract.SetInput(input)
 	contract.reuseReturnBuffer = tvm.Depth > 0
 
+	penaltySnap := tvm.EnergyPenaltyTotal
 	ret, err := tvm.runContract(contract)
 
 	tvm.interpreter.returnData = ret
 
 	if err != nil {
-		tvm.rejectInternalTransactionsFrom(internalTxSnap)
-		if err == ErrJVMStackOverflow {
-			// Java accumulates internal transactions per ProgramResult and merges
-			// them only after a child call returns. StackOverflowError unwinds the
-			// JVM before those recursive child results can be merged, leaving only
-			// the current call visible to its parent. gtron stores them globally,
-			// so collapse the unmerged tail explicitly while preserving this
-			// frame's own internal transaction.
-			if tvm.Depth > 0 && len(tvm.InternalTransactions) > internalTxSnap+1 {
-				tvm.InternalTransactions = tvm.InternalTransactions[:internalTxSnap+1]
-			}
-			// RuntimeImpl retains logs already merged into the entry result before
-			// a JVM StackOverflowError. Nested frames still discard their own tail;
-			// the entry frame preserves the earlier sibling logs for the receipt.
-			if tvm.Depth > 0 {
-				tvm.RevertLogs(logSnap)
-			}
-		} else {
-			tvm.RevertLogs(logSnap)
-		}
+		tvm.unwindFrameFailure(err, logSnap, internalTxSnap, internalTx != nil, penaltySnap)
 		tvm.StateDB.RevertToSnapshot(snap)
 		if err == ErrExecutionReverted {
 			return ret, contract.Energy, err
@@ -1325,13 +1310,15 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 	logSnap := tvm.LogSnapshot()
 	internalTxSnap := tvm.InternalTransactionSnapshot()
 
+	p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash)
+	isPrecompile := p != nil
 	if value > 0 {
 		if tvm.StateDB.GetBalance(caller) < value {
 			tvm.RevertLogs(logSnap)
 			tvm.StateDB.RevertToSnapshot(snap)
 			return nil, energy, ErrInsufficientBalance
 		}
-		if err := tvm.validateAndPrepareTRXEndowment(caller, addr, value); err != nil {
+		if err := tvm.validateAndPrepareTRXEndowment(caller, addr, value, isPrecompile); err != nil {
 			tvm.RevertLogs(logSnap)
 			tvm.StateDB.RevertToSnapshot(snap)
 			if errors.Is(err, ErrValidateForSmartContract) || errors.Is(err, ErrPrecompileTransferFailure) {
@@ -1346,7 +1333,7 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 		tvm.StateDB.AddBalance(addr, value)
 	}
 	if tokenValue > 0 && tokenID > 0 {
-		if getPrecompile(addr, tvm.cfg, tvm.GenesisHash) == nil {
+		if !isPrecompile {
 			tvm.maybeCreateNormalAccountForValueTransfer(addr)
 		}
 		if tvm.StateDB.GetTRC10Balance(caller, tokenID) < tokenValue {
@@ -1378,7 +1365,7 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 			// → spend-all) instead of the swallowed ErrInsufficientBalance.
 			// Plain-contract/plain-address targets are pre-created above only
 			// after Solidity059. Legacy calls can therefore reach this branch.
-			if getPrecompile(addr, tvm.cfg, tvm.GenesisHash) != nil {
+			if isPrecompile {
 				tvm.RevertLogs(logSnap)
 				tvm.StateDB.RevertToSnapshot(snap)
 				return nil, 0, ErrPrecompileTransferFailure
@@ -1398,7 +1385,7 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 				reason: "Validate InternalTransfer error, no ToAccount. And not allowed to create account in smart contract.",
 			}
 		}
-		if getPrecompile(addr, tvm.cfg, tvm.GenesisHash) == nil && tvm.StateDB.GetTRC10Balance(addr, tokenID) > math.MaxInt64-tokenValue {
+		if !isPrecompile && tvm.StateDB.GetTRC10Balance(addr, tokenID) > math.MaxInt64-tokenValue {
 			tvm.RevertLogs(logSnap)
 			tvm.StateDB.RevertToSnapshot(snap)
 			if !tvm.cfg.Constantinople {
@@ -1414,7 +1401,7 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 	}
 
 	// Check for precompiled contract
-	if p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash); p != nil {
+	if p != nil {
 		ret, energyUsed, success, err := runPrecompile(tvm, CALLTOKEN, p, caller, addr, input, energy)
 		if err != nil {
 			tvm.RevertLogs(logSnap)
@@ -1465,13 +1452,13 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 	contract.TokenValue = tokenValue
 	contract.reuseReturnBuffer = tvm.Depth > 0
 
+	penaltySnap := tvm.EnergyPenaltyTotal
 	ret, err := tvm.runContract(contract)
 
 	tvm.interpreter.returnData = ret
 
 	if err != nil {
-		tvm.rejectInternalTransactionsFrom(internalTxSnap)
-		tvm.RevertLogs(logSnap)
+		tvm.unwindFrameFailure(err, logSnap, internalTxSnap, internalTx != nil, penaltySnap)
 		tvm.StateDB.RevertToSnapshot(snap)
 		// Transfer failures (e.g. "Cannot transfer TRX/TRC10 to yourself")
 		// must keep the remaining energy, exactly like ErrExecutionReverted and
@@ -1520,7 +1507,9 @@ func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy ui
 	logSnap := tvm.LogSnapshot()
 	defer func() {
 		if outErr != nil {
-			tvm.RevertLogs(logSnap)
+			if tvm.Depth > 0 || tvm.cfg.Osaka || !errors.Is(outErr, ErrPrecompileJVMOOM) {
+				tvm.RevertLogs(logSnap)
+			}
 			tvm.StateDB.RevertToSnapshot(snap)
 		}
 	}()
@@ -1566,6 +1555,7 @@ func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy ui
 	prevReadOnly := tvm.interpreter.readOnly
 	tvm.interpreter.readOnly = true
 
+	penaltySnap := tvm.EnergyPenaltyTotal
 	ret, err := tvm.runContract(contract)
 
 	tvm.interpreter.readOnly = prevReadOnly
@@ -1578,7 +1568,7 @@ func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy ui
 	// ErrTokenTransferFailed. The transfer-failure path is unreachable here, so
 	// there is no message energy to refund.
 	if err != nil && err != ErrExecutionReverted {
-		tvm.rejectInternalTransactionsFrom(internalTxSnap)
+		tvm.unwindFrameFailure(err, logSnap, internalTxSnap, internalTx != nil, penaltySnap)
 		if tvm.Depth == 0 {
 			return nil, 0, err
 		}
@@ -1606,7 +1596,7 @@ func (tvm *TVM) CallCode(caller, context, addr tcommon.Address, input []byte, en
 
 func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, input []byte, energy uint64, value int64, internalValue int64) (data []byte, leftover uint64, outErr error) {
 	if tracer := tvm.cfg.Tracer; tracer != nil {
-		tvm.captureFrameStart(tracer, op, caller, addr, false, input, energy, value)
+		tvm.captureFrameStart(tracer, op, context, addr, false, input, energy, internalValue)
 		defer func() { tvm.captureFrameEnd(tracer, data, energy-leftover, outErr) }()
 	}
 	if tvm.Depth > maxCallDepth {
@@ -1673,13 +1663,13 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 	contract.SetInput(input)
 	contract.reuseReturnBuffer = tvm.Depth > 0
 
+	penaltySnap := tvm.EnergyPenaltyTotal
 	ret, err := tvm.runContract(contract)
 
 	tvm.interpreter.returnData = ret
 
 	if err != nil {
-		tvm.rejectInternalTransactionsFrom(internalTxSnap)
-		tvm.RevertLogs(logSnap)
+		tvm.unwindFrameFailure(err, logSnap, internalTxSnap, internalTx != nil, penaltySnap)
 		tvm.StateDB.RevertToSnapshot(snap)
 		// A transfer failure here means the delegated code (running in the
 		// parent, non-readOnly context) issued a CALL/CALLTOKEN that moved
@@ -1709,4 +1699,45 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 		return nil, 0, childCallFailure(err)
 	}
 	return ret, contract.Energy, err
+}
+
+// unwindFrameFailure handles internal-transaction, dynamic-energy penalty, and
+// log rollback when a frame aborts with err.
+//
+// Java accumulates internal transactions, logs, and dynamic-energy penalties
+// per ProgramResult and merges them into the parent only after VM.play returns
+// normally (Program.java:1218-1226, ProgramResult.java:239-245). An escaping
+// java.lang.Error (ErrJVMStackOverflow / ErrPrecompileJVMOOM) unwinds past the
+// merge: nested frames discard unmerged child penalties, child internal
+// transactions (preserving this frame's own internal transaction), and child
+// logs. On the entry frame (Depth == 0), VMActuator.java:287-301,322-326 clears
+// entry-frame logs on an escaping Throwable only when Osaka is active (pre-Osaka
+// retains entry-frame logs while still reverting StateDB).
+func (tvm *TVM) unwindFrameFailure(err error, logSnap, internalTxSnap int, hadOwnInternalTx bool, penaltySnap uint64) {
+	tvm.rejectInternalTransactionsFrom(internalTxSnap)
+	switch {
+	case err == ErrJVMStackOverflow:
+		if tvm.Depth > 0 && hadOwnInternalTx && len(tvm.InternalTransactions) > internalTxSnap+1 {
+			tvm.InternalTransactions = tvm.InternalTransactions[:internalTxSnap+1]
+		}
+		if tvm.Depth > 0 {
+			tvm.RevertLogs(logSnap)
+		}
+	case errors.Is(err, ErrPrecompileJVMOOM):
+		if tvm.Depth > 0 {
+			tvm.EnergyPenaltyTotal = penaltySnap
+			keep := internalTxSnap
+			if hadOwnInternalTx {
+				keep++
+			}
+			if len(tvm.InternalTransactions) > keep {
+				tvm.InternalTransactions = tvm.InternalTransactions[:keep]
+			}
+			tvm.RevertLogs(logSnap)
+		} else if tvm.cfg.Osaka {
+			tvm.RevertLogs(logSnap)
+		}
+	default:
+		tvm.RevertLogs(logSnap)
+	}
 }

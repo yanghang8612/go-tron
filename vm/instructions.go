@@ -265,17 +265,24 @@ func opSHA3(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Me
 	if err != nil {
 		return nil, err
 	}
-	if memCost > 0 {
-		if !interpreter.useEnergy(contract, memCost) {
-			return nil, ErrOutOfEnergy
-		}
-	}
-	resizeMemory(memory, off, sz)
 	words := toWordSize(sz)
-	cost := EnergySHA3 + EnergySHA3Word*words
-	if !interpreter.useEnergy(contract, cost) {
+	hi, wordCost := bits.Mul64(EnergySHA3Word, words)
+	if hi != 0 {
 		return nil, ErrOutOfEnergy
 	}
+	baseCost, carry1 := bits.Add64(EnergySHA3, wordCost, 0)
+	totalCost, carry2 := bits.Add64(baseCost, memCost, 0)
+	if carry1 != 0 || carry2 != 0 {
+		return nil, ErrOutOfEnergy
+	}
+	// Charge memory expansion + SHA3 base + word cost in a single useEnergy call
+	// BEFORE resizing memory (matching opLog/opExtCodeCopy and java-tron VM.play)
+	// so OOE error fields, single-floor dynamic energy penalty, and rawEnergyUsage
+	// match java-tron bit-for-bit.
+	if !interpreter.useEnergy(contract, totalCost) {
+		return nil, ErrOutOfEnergy
+	}
+	resizeMemory(memory, off, sz)
 	// SHA3 is read-only: hash the expanded memory directly instead of copying
 	// the whole range into a temporary allocation first.
 	var hash tcommon.Hash

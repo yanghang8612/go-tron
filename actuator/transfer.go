@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 
+	"github.com/tronprotocol/go-tron/common"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
@@ -14,7 +15,27 @@ func (a *TransferActuator) getContract(ctx *Context) (*contractpb.TransferContra
 	return decodedContract[*contractpb.TransferContract](ctx, "TransferContract")
 }
 
+func validateTransferRecipient(ctx *Context, toAddr common.Address, toType corepb.AccountType, toExists bool) error {
+	if !toExists || toType != corepb.AccountType_Contract {
+		return nil
+	}
+	if ctx.DynProps.ForbidTransferToContract() {
+		return errors.New("cannot transfer TRX to a smart contract")
+	}
+	if ctx.DynProps.AllowTvmCompatibleEvm() {
+		meta, ok := ctx.State.ContractRuntime(toAddr)
+		if !ok {
+			return errors.New("contract account missing contract metadata")
+		}
+		if meta.Version == 1 {
+			return errors.New("cannot transfer TRX to a version 1 smart contract")
+		}
+	}
+	return nil
+}
+
 func (a *TransferActuator) Validate(ctx *Context) error {
+	ctx.transferPlan = transferPlan{}
 	tc, err := a.getContract(ctx)
 	if err != nil {
 		return err
@@ -38,19 +59,8 @@ func (a *TransferActuator) Validate(ctx *Context) error {
 	}
 	// Validation only needs the typed account-envelope discriminator.
 	toType, toExists := ctx.State.GetAccountType(toAddr)
-	if ctx.DynProps.ForbidTransferToContract() && toExists {
-		if toType == corepb.AccountType_Contract {
-			return errors.New("cannot transfer TRX to a smart contract")
-		}
-	}
-	if ctx.DynProps.AllowTvmCompatibleEvm() && toExists && toType == corepb.AccountType_Contract {
-		meta, ok := ctx.State.ContractRuntime(toAddr)
-		if !ok {
-			return errors.New("contract account missing contract metadata")
-		}
-		if meta.Version == 1 {
-			return errors.New("cannot transfer TRX to a version 1 smart contract")
-		}
+	if err := validateTransferRecipient(ctx, toAddr, toType, toExists); err != nil {
+		return err
 	}
 	fee := int64(0)
 	if !toExists {
@@ -65,35 +75,63 @@ func (a *TransferActuator) Validate(ctx *Context) error {
 	if toExists && ctx.State.GetBalance(toAddr) > math.MaxInt64-tc.Amount {
 		return errors.New("recipient balance overflows int64")
 	}
+	ctx.transferPlan = transferPlan{
+		valid:     true,
+		tx:        ctx.Tx,
+		ownerAddr: ownerAddr,
+		toAddr:    toAddr,
+		amount:    tc.Amount,
+	}
 	return nil
 }
 
 func (a *TransferActuator) Execute(ctx *Context) (*Result, error) {
-	tc, err := a.getContract(ctx)
-	if err != nil {
+	var (
+		ownerAddr common.Address
+		toAddr    common.Address
+		amount    int64
+	)
+	plan := ctx.transferPlan
+	ctx.transferPlan = transferPlan{}
+	if plan.valid && plan.tx != nil && plan.tx == ctx.Tx {
+		ownerAddr = plan.ownerAddr
+		toAddr = plan.toAddr
+		amount = plan.amount
+	} else {
+		tc, err := a.getContract(ctx)
+		if err != nil {
+			return nil, err
+		}
+		ownerAddr, err = checkedAddress(tc.OwnerAddress, "ownerAddress")
+		if err != nil {
+			return nil, err
+		}
+		toAddr, err = checkedAddress(tc.ToAddress, "toAddress")
+		if err != nil {
+			return nil, err
+		}
+		amount = tc.Amount
+	}
+	// Always validate live mutable preconditions before mutating state:
+	// JournalMark does not advance on coalesced balance updates or DynProps
+	// mutations, so recipient type/existence, contract-transfer policy,
+	// create-account fee, and overflow bounds must never be trusted from a
+	// Validate-time snapshot.
+	toType, recipientExists := ctx.State.GetAccountType(toAddr)
+	if err := validateTransferRecipient(ctx, toAddr, toType, recipientExists); err != nil {
 		return nil, err
 	}
-	ownerAddr, err := checkedAddress(tc.OwnerAddress, "ownerAddress")
-	if err != nil {
-		return nil, err
-	}
-	toAddr, err := checkedAddress(tc.ToAddress, "toAddress")
-	if err != nil {
-		return nil, err
-	}
-
 	fee := int64(0)
-	recipientExists := ctx.State.AccountExists(toAddr)
 	if !recipientExists {
 		fee = ctx.DynProps.CreateNewAccountFeeInSystemContract()
 	}
-	if fee > math.MaxInt64-tc.Amount {
+	if fee > math.MaxInt64-amount {
 		return nil, errors.New("transfer amount plus fee overflows int64")
 	}
-	if ctx.State.GetBalance(ownerAddr) < tc.Amount+fee {
+	if ctx.State.GetBalance(ownerAddr) < amount+fee {
 		return nil, errors.New("insufficient balance")
 	}
-	if recipientExists && ctx.State.GetBalance(toAddr) > math.MaxInt64-tc.Amount {
+	if recipientExists && ctx.State.GetBalance(toAddr) > math.MaxInt64-amount {
 		return nil, errors.New("recipient balance overflows int64")
 	}
 	if !recipientExists {
@@ -110,10 +148,10 @@ func (a *TransferActuator) Execute(ctx *Context) (*Result, error) {
 			return nil, err
 		}
 	}
-	if err := ctx.State.SubBalance(ownerAddr, tc.Amount); err != nil {
+	if err := ctx.State.SubBalance(ownerAddr, amount); err != nil {
 		return nil, err
 	}
-	ctx.State.AddBalance(toAddr, tc.Amount)
+	ctx.State.AddBalance(toAddr, amount)
 	result := ctx.newResult()
 	result.Fee = fee
 	result.ContractRet = 1

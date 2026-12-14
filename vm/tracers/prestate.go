@@ -56,7 +56,26 @@ var (
 	_ vm.StateAwareTracer      = (*prestateTracer)(nil)
 	_ vm.PreSStoreTracer       = (*prestateTracer)(nil)
 	_ vm.PreSelfDestructTracer = (*prestateTracer)(nil)
+	_ vm.StepTraceCapability   = (*prestateTracer)(nil)
 )
+
+func (t *prestateTracer) NeedsStepTrace() bool { return true }
+
+func (t *prestateTracer) NeedsOpStep(op vm.OpCode) bool {
+	switch op {
+	case vm.SLOAD, vm.SSTORE, vm.BALANCE, vm.EXTCODESIZE, vm.EXTCODECOPY, vm.EXTCODEHASH, vm.SELFDESTRUCT:
+		return true
+	default:
+		return false
+	}
+}
+
+func (t *prestateTracer) PreStackWords(op vm.OpCode) int {
+	if t.NeedsOpStep(op) {
+		return 2
+	}
+	return 0
+}
 
 func newPrestateTracerWithConfig(raw json.RawMessage) (*prestateTracer, error) {
 	var cfg prestateTracerConfig

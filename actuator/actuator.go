@@ -128,6 +128,20 @@ type Context struct {
 	validatedTriggerAddr        common.Address
 	validatedTriggerJournalMark int
 	validatedTriggerContract    state.ContractRuntimeMetadata
+
+	// Per-transaction single-use validated handoff for TransferActuator, keeping
+	// TransferActuator zero-sized (0 heap allocs in CreateActuator). Reuses only
+	// immutable tx-derived fields (ownerAddr, toAddr, amount) when tx matches;
+	// Execute always re-checks live mutable state (existence, fee, balances).
+	transferPlan transferPlan
+}
+
+type transferPlan struct {
+	valid     bool
+	tx        *types.Transaction
+	ownerAddr common.Address
+	toAddr    common.Address
+	amount    int64
 }
 
 // PassVersion reports whether SR software-fork `version` has activated as of

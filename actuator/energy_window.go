@@ -1,7 +1,9 @@
 package actuator
 
 import (
+	"math"
 	"math/big"
+	"math/bits"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/params"
@@ -25,10 +27,8 @@ func computeEnergyIncrease(rawWindow int64, optimized bool, lastUsage, usage, la
 
 	var averageLastUsage, averageUsage int64
 	if harden {
-		averageLastUsage = divideCeilBigInt(
-			new(big.Int).Mul(big.NewInt(lastUsage), big.NewInt(precision)), big.NewInt(oldWindowSize))
-		averageUsage = divideCeilBigInt(
-			new(big.Int).Mul(big.NewInt(usage), big.NewInt(precision)), big.NewInt(windowSize))
+		averageLastUsage = mulDivCeilInt64Exact(lastUsage, precision, oldWindowSize)
+		averageUsage = mulDivCeilInt64Exact(usage, precision, windowSize)
 	} else {
 		averageLastUsage = divideCeilInt(lastUsage*precision, oldWindowSize)
 		averageUsage = divideCeilInt(usage*precision, windowSize)
@@ -55,12 +55,11 @@ func computeEnergyIncrease(rawWindow int64, optimized bool, lastUsage, usage, la
 		remainWindowSize := oldWindowSizeV2 - (now-lastTime)*params.WindowSizePrecision
 		var nw int64
 		if harden {
-			bi := new(big.Int).Add(
-				new(big.Int).Mul(big.NewInt(remainUsage), big.NewInt(remainWindowSize)),
-				new(big.Int).Mul(new(big.Int).Mul(big.NewInt(usage), big.NewInt(windowSize)),
-					big.NewInt(params.WindowSizePrecision)),
+			nw = mulAddMulDivInt64Exact(
+				remainUsage, remainWindowSize,
+				usage, windowSize*params.WindowSizePrecision,
+				newUsage, true, "energy divideCeil",
 			)
-			nw = divideCeilBigInt(bi, big.NewInt(newUsage))
 		} else {
 			nw = divideCeilInt(
 				remainUsage*remainWindowSize+usage*windowSize*params.WindowSizePrecision, newUsage)
@@ -78,11 +77,11 @@ func computeEnergyIncrease(rawWindow int64, optimized bool, lastUsage, usage, la
 	remainWindowSize := oldWindowSize - (now - lastTime)
 	var nw int64
 	if harden {
-		bi := new(big.Int).Add(
-			new(big.Int).Mul(big.NewInt(remainUsage), big.NewInt(remainWindowSize)),
-			new(big.Int).Mul(big.NewInt(usage), big.NewInt(windowSize)),
+		nw = mulAddMulDivInt64Exact(
+			remainUsage, remainWindowSize,
+			usage, windowSize,
+			newUsage, false, "energy window size",
 		)
-		nw = common.BigInt64Exact(new(big.Int).Quo(bi, big.NewInt(newUsage)), "energy window size")
 	} else {
 		nw = (remainUsage*remainWindowSize + usage*windowSize) / newUsage
 	}
@@ -145,9 +144,7 @@ func divideCeilInt(num, den int64) int64 {
 // energyGetUsage1 mirrors java ResourceProcessor.getUsage(usage, windowSize).
 func energyGetUsage1(usage, windowSize int64, harden bool) int64 {
 	if harden {
-		return common.BigInt64Exact(new(big.Int).Quo(
-			new(big.Int).Mul(big.NewInt(usage), big.NewInt(windowSize)),
-			big.NewInt(resourcePrecisionForEnergy)), "energy usage")
+		return mulDivInt64Exact(usage, windowSize, resourcePrecisionForEnergy, "energy usage")
 	}
 	return usage * windowSize / resourcePrecisionForEnergy
 }
@@ -155,11 +152,79 @@ func energyGetUsage1(usage, windowSize int64, harden bool) int64 {
 // energyGetUsage2 mirrors java getUsage(oldUsage, oldWindowSize, newUsage, newWindowSize).
 func energyGetUsage2(oldUsage, oldWindowSize, newUsage, newWindowSize int64, harden bool) int64 {
 	if harden {
-		bi := new(big.Int).Add(
-			new(big.Int).Mul(big.NewInt(oldUsage), big.NewInt(oldWindowSize)),
-			new(big.Int).Mul(big.NewInt(newUsage), big.NewInt(newWindowSize)),
+		return mulAddMulDivInt64Exact(
+			oldUsage, oldWindowSize,
+			newUsage, newWindowSize,
+			resourcePrecisionForEnergy, false, "combined energy usage",
 		)
-		return common.BigInt64Exact(new(big.Int).Quo(bi, big.NewInt(resourcePrecisionForEnergy)), "combined energy usage")
 	}
 	return (oldUsage*oldWindowSize + newUsage*newWindowSize) / resourcePrecisionForEnergy
+}
+
+// mulDivInt64Exact computes exact trunc((a*b)/c) with zero heap allocations on
+// the common non-negative 128-bit fast path, falling back to big.Int +
+// common.BigInt64Exact on any edge case (negative operands, zero divisor,
+// overflow) so panic and arithmetic behavior match Java BigInteger bit-for-bit.
+func mulDivInt64Exact(a, b, c int64, op string) int64 {
+	if a >= 0 && b >= 0 && c > 0 {
+		hi, lo := bits.Mul64(uint64(a), uint64(b))
+		if hi < uint64(c) {
+			q, _ := bits.Div64(hi, lo, uint64(c))
+			if q <= math.MaxInt64 {
+				return int64(q)
+			}
+		}
+	}
+	n := new(big.Int).Mul(big.NewInt(a), big.NewInt(b))
+	n.Quo(n, big.NewInt(c))
+	return common.BigInt64Exact(n, op)
+}
+
+// mulDivCeilInt64Exact computes exact ceil((a*b)/c) matching divideCeilBigInt
+// with zero heap allocations on the non-negative 128-bit fast path.
+func mulDivCeilInt64Exact(a, b, c int64) int64 {
+	if a >= 0 && b >= 0 && c > 0 {
+		hi, lo := bits.Mul64(uint64(a), uint64(b))
+		if hi < uint64(c) {
+			q, rem := bits.Div64(hi, lo, uint64(c))
+			if rem > 0 {
+				if q < math.MaxInt64 {
+					return int64(q + 1)
+				}
+			} else if q <= math.MaxInt64 {
+				return int64(q)
+			}
+		}
+	}
+	return divideCeilBigInt(new(big.Int).Mul(big.NewInt(a), big.NewInt(b)), big.NewInt(c))
+}
+
+// mulAddMulDivInt64Exact computes exact (a*b + c*d) / den (with optional ceil
+// rounding) using 128-bit math/bits arithmetic on the common non-negative fast
+// path and falling back to big.Int + common.BigInt64Exact on any edge case.
+func mulAddMulDivInt64Exact(a, b, c, d, den int64, ceil bool, op string) int64 {
+	if a >= 0 && b >= 0 && c >= 0 && d >= 0 && den > 0 {
+		hi1, lo1 := bits.Mul64(uint64(a), uint64(b))
+		hi2, lo2 := bits.Mul64(uint64(c), uint64(d))
+		lo, carry := bits.Add64(lo1, lo2, 0)
+		hi, overflow := bits.Add64(hi1, hi2, carry)
+		if overflow == 0 && hi < uint64(den) {
+			q, rem := bits.Div64(hi, lo, uint64(den))
+			if ceil && rem > 0 {
+				if q < math.MaxInt64 {
+					return int64(q + 1)
+				}
+			} else if q <= math.MaxInt64 {
+				return int64(q)
+			}
+		}
+	}
+	bi := new(big.Int).Add(
+		new(big.Int).Mul(big.NewInt(a), big.NewInt(b)),
+		new(big.Int).Mul(big.NewInt(c), big.NewInt(d)),
+	)
+	if ceil {
+		return divideCeilBigInt(bi, big.NewInt(den))
+	}
+	return common.BigInt64Exact(new(big.Int).Quo(bi, big.NewInt(den)), op)
 }

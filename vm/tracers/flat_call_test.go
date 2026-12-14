@@ -1,11 +1,16 @@
 package tracers
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"testing"
 
+	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/state"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"github.com/tronprotocol/go-tron/vm"
 )
 
@@ -187,5 +192,109 @@ func TestFlatCallTracerParityErrorsAndValidation(t *testing.T) {
 		if got := tr.formatError(tc.err); got != tc.want {
 			t.Errorf("formatError(%v) = %q, want %q", tc.err, got, tc.want)
 		}
+	}
+}
+
+// TestFlatCallTracerDelegateCallAndCallCodeEndToEnd verifies EXEC-04:
+// User A --(value=100)--> Proxy P --(DELEGATECALL)--> Impl I reports From==P,
+// To==I, and Parity-style inherited Value=="0x64" while CALLCODE preserves
+// From==P, To==I, Value=="0x32" and canonical CALLER/CALLVALUE remain unchanged.
+func TestFlatCallTracerDelegateCallAndCallCodeEndToEnd(t *testing.T) {
+	runProxy := func(t *testing.T, op vm.OpCode, callCodeVal byte) ([]byte, []FlatCallFrame, tcommon.Address, tcommon.Address, tcommon.Address) {
+		t.Helper()
+		sdb, err := state.New(tcommon.Hash{}, state.NewDatabase(ethrawdb.NewMemoryDatabase()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dp := state.NewDynamicProperties()
+		userA := tcommon.Address{0x41, 0x0a}
+		proxyP := tcommon.Address{0x41, 0x0b}
+		implI := tcommon.Address{0x41, 0x0c}
+
+		sdb.CreateAccount(userA, corepb.AccountType_Normal)
+		sdb.AddBalance(userA, 10_000)
+		sdb.CreateAccount(proxyP, corepb.AccountType_Contract)
+		sdb.AddBalance(proxyP, 1_000)
+		sdb.SetContract(proxyP, &contractpb.SmartContract{ContractAddress: proxyP[:]})
+		sdb.CreateAccount(implI, corepb.AccountType_Contract)
+		sdb.SetContract(implI, &contractpb.SmartContract{ContractAddress: implI[:]})
+
+		implCode := []byte{
+			byte(vm.CALLER), byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
+			byte(vm.CALLVALUE), byte(vm.PUSH1), 0x20, byte(vm.MSTORE),
+			byte(vm.PUSH1), 0x40, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+		}
+		sdb.SetCode(implI, implCode)
+
+		var proxyCode []byte
+		if op == vm.DELEGATECALL {
+			proxyCode = append(proxyCode,
+				byte(vm.PUSH1), 0x40, byte(vm.PUSH1), 0x00,
+				byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00,
+				byte(vm.PUSH20),
+			)
+			proxyCode = append(proxyCode, implI[1:]...)
+			proxyCode = append(proxyCode,
+				byte(vm.PUSH3), 0x01, 0x86, 0xa0,
+				byte(vm.DELEGATECALL), byte(vm.POP),
+				byte(vm.PUSH1), 0x40, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+			)
+		} else {
+			proxyCode = append(proxyCode,
+				byte(vm.PUSH1), 0x40, byte(vm.PUSH1), 0x00,
+				byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00,
+				byte(vm.PUSH1), callCodeVal,
+				byte(vm.PUSH20),
+			)
+			proxyCode = append(proxyCode, implI[1:]...)
+			proxyCode = append(proxyCode,
+				byte(vm.PUSH3), 0x01, 0x86, 0xa0,
+				byte(vm.CALLCODE), byte(vm.POP),
+				byte(vm.PUSH1), 0x40, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+			)
+		}
+		sdb.SetCode(proxyP, proxyCode)
+
+		name := "flatCallTracer"
+		tr, err := New(&TraceConfig{Tracer: &name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := vm.NewTVMConfig(1, dp)
+		cfg.Tracer = tr
+		evm := vm.NewTVM(sdb, dp, userA, 1, 1000, tcommon.Address{}, 1, cfg)
+		ret, _, err := evm.Call(userA, proxyP, nil, 1_000_000, 100)
+		if err != nil {
+			t.Fatalf("proxy %v failed: %v", op, err)
+		}
+		raw, err := tr.GetResult()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ret, raw.([]FlatCallFrame), userA, proxyP, implI
+	}
+
+	ret, frames, userA, proxyP, implI := runProxy(t, vm.DELEGATECALL, 0)
+	if len(ret) != 64 || !bytes.Equal(ret[12:32], userA[1:]) || ret[63] != 100 {
+		t.Fatalf("DELEGATECALL canonical CALLER/CALLVALUE broken: %x", ret)
+	}
+	if len(frames) != 2 {
+		t.Fatalf("DELEGATECALL frame count = %d, want 2", len(frames))
+	}
+	dc := frames[1]
+	if dc.Action.CallType != "delegatecall" || dc.Action.From != addrHex(proxyP) || dc.Action.To != addrHex(implI) || dc.Action.Value != "0x64" {
+		t.Fatalf("flatCallTracer delegatecall frame mismatch: %+v", dc)
+	}
+
+	retCC, framesCC, _, proxyPCC, implICC := runProxy(t, vm.CALLCODE, 50)
+	if len(retCC) != 64 || !bytes.Equal(retCC[12:32], proxyPCC[1:]) || retCC[63] != 50 {
+		t.Fatalf("CALLCODE canonical CALLER/CALLVALUE broken: %x", retCC)
+	}
+	if len(framesCC) != 2 {
+		t.Fatalf("CALLCODE frame count = %d, want 2", len(framesCC))
+	}
+	cc := framesCC[1]
+	if cc.Action.CallType != "callcode" || cc.Action.From != addrHex(proxyPCC) || cc.Action.To != addrHex(implICC) || cc.Action.Value != "0x32" {
+		t.Fatalf("flatCallTracer callcode frame mismatch: %+v", cc)
 	}
 }

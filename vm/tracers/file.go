@@ -31,6 +31,12 @@ func NewFileLogger(path string) *FileLogger {
 	return &FileLogger{path: path}
 }
 
+var _ vm.StepTraceCapability = (*FileLogger)(nil)
+
+func (f *FileLogger) NeedsStepTrace() bool        { return true }
+func (f *FileLogger) NeedsOpStep(vm.OpCode) bool  { return true }
+func (f *FileLogger) PreStackWords(vm.OpCode) int { return 6 }
+
 // FileLoggerFromEnv returns a FileLogger writing to the path named by the
 // GTRON_TVM_TRACE env var, or nil when the var is unset/empty (the common,
 // zero-overhead production case).

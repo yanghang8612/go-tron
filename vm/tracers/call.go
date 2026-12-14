@@ -75,7 +75,15 @@ type callTracer struct {
 	depth       int
 }
 
-var _ vm.LogTracer = (*callTracer)(nil)
+var (
+	_ vm.LogTracer           = (*callTracer)(nil)
+	_ vm.StepTraceCapability = (*callTracer)(nil)
+	_ vm.StepTraceCapability = (*fourByteTracer)(nil)
+)
+
+func (t *callTracer) NeedsStepTrace() bool        { return false }
+func (t *callTracer) NeedsOpStep(vm.OpCode) bool  { return false }
+func (t *callTracer) PreStackWords(vm.OpCode) int { return 0 }
 
 func newCallTracer() *callTracer {
 	return &callTracer{callstack: make([]*CallFrame, 0, 8)}
@@ -243,6 +251,10 @@ func (t *fourByteTracer) CaptureEnter(typ vm.OpCode, _, _ tcommon.Address, input
 }
 
 func (t *fourByteTracer) CaptureExit(_ []byte, _ uint64, _ error) {}
+
+func (t *fourByteTracer) NeedsStepTrace() bool        { return false }
+func (t *fourByteTracer) NeedsOpStep(vm.OpCode) bool  { return false }
+func (t *fourByteTracer) PreStackWords(vm.OpCode) int { return 0 }
 
 func (t *fourByteTracer) CaptureState(_ uint64, _ vm.OpCode, _, _ uint64, _ *vm.ScopeContext, _ []byte, _ int, _ error) {
 }

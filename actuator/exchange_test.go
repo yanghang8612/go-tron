@@ -77,7 +77,7 @@ func makeExchangeTransactionTx(c *contractpb.ExchangeTransactionContract) *types
 
 // setupExchangeCtx creates a test context with an owner seeded with 3000 TRX + 1,000,000 TRC10.
 // 3000 TRX covers the 1024 TRX create fee + up to 1000 TRX token deposit.
-func setupExchangeCtx(t *testing.T, tx *types.Transaction) *Context {
+func setupExchangeCtx(t testing.TB, tx *types.Transaction) *Context {
 	t.Helper()
 	statedb := setupStateDB(t)
 	seedAccount(statedb, ownerExchAddr, 3_000_000_000)
@@ -516,5 +516,383 @@ func TestExchangeOperationRejectsNonNumericTokenIDAfterSameTokenName(t *testing.
 				t.Fatalf("expected non-numeric token id rejection, got %v", err)
 			}
 		})
+	}
+}
+
+// TestExchangeTransactionValidatedPlanParityAndFallback verifies EXEC-18:
+// Validate -> Execute matches standalone Execute identically across
+// (harden x strictMath) modes, and intervening pool mutations invalidate the
+// cached quote so Execute recomputes against live state.
+func TestExchangeTransactionValidatedPlanParityAndFallback(t *testing.T) {
+	for _, harden := range []bool{false, true} {
+		for _, strictMath := range []bool{false, true} {
+			name := "unhardened"
+			if harden {
+				name = "hardened"
+			}
+			if strictMath {
+				name += "_strictMath"
+			}
+			t.Run(name, func(t *testing.T) {
+				run := func(withValidate bool) (int64, int64, int64) {
+					c := &contractpb.ExchangeTransactionContract{
+						OwnerAddress: ownerExchAddr.Bytes(),
+						ExchangeId:   1,
+						TokenId:      []byte("_"),
+						Quant:        100_000_000,
+						Expected:     1,
+					}
+					ctx := setupExchangeCtx(t, makeExchangeTransactionTx(c))
+					ctx.DynProps.SetAllowHardenExchangeCalculation(harden)
+					ctx.DynProps.SetAllowStrictMath(strictMath)
+					ctx.State.WriteExchange(&corepb.Exchange{
+						ExchangeId:         1,
+						CreatorAddress:     ownerExchAddr.Bytes(),
+						FirstTokenId:       []byte("_"),
+						FirstTokenBalance:  1_000_000_000,
+						SecondTokenId:      []byte("1000001"),
+						SecondTokenBalance: 500_000,
+					})
+					act := &ExchangeTransactionActuator{}
+					if withValidate {
+						if err := act.Validate(ctx); err != nil {
+							t.Fatalf("Validate failed: %v", err)
+						}
+					}
+					res, err := act.Execute(ctx)
+					if err != nil {
+						t.Fatalf("Execute failed: %v", err)
+					}
+					ex := ctx.State.ReadExchange(1)
+					return res.ExchangeReceivedAmount, ex.FirstTokenBalance, ex.SecondTokenBalance
+				}
+
+				gotR, gotF, gotS := run(true)
+				wantR, wantF, wantS := run(false)
+				if gotR != wantR || gotF != wantF || gotS != wantS {
+					t.Fatalf("Validate+Execute != standalone Execute: got=(%d,%d,%d) want=(%d,%d,%d)",
+						gotR, gotF, gotS, wantR, wantF, wantS)
+				}
+			})
+		}
+	}
+
+	t.Run("stale_plan_fallback_on_pool_mutation", func(t *testing.T) {
+		c := &contractpb.ExchangeTransactionContract{
+			OwnerAddress: ownerExchAddr.Bytes(),
+			ExchangeId:   1,
+			TokenId:      []byte("_"),
+			Quant:        100_000_000,
+			Expected:     1,
+		}
+		ctx := setupExchangeCtx(t, makeExchangeTransactionTx(c))
+		ctx.DynProps.SetAllowHardenExchangeCalculation(true)
+		ctx.DynProps.SetAllowStrictMath(true)
+		ctx.State.WriteExchange(&corepb.Exchange{
+			ExchangeId:         1,
+			CreatorAddress:     ownerExchAddr.Bytes(),
+			FirstTokenId:       []byte("_"),
+			FirstTokenBalance:  1_000_000_000,
+			SecondTokenId:      []byte("1000001"),
+			SecondTokenBalance: 500_000,
+		})
+		act := &ExchangeTransactionActuator{}
+		if err := act.Validate(ctx); err != nil {
+			t.Fatalf("Validate failed: %v", err)
+		}
+		cachedQuote := act.validated.receive
+
+		// Mutate the pool before Execute -> must invalidate cached quote and recompute.
+		ctx.State.WriteExchange(&corepb.Exchange{
+			ExchangeId:         1,
+			CreatorAddress:     ownerExchAddr.Bytes(),
+			FirstTokenId:       []byte("_"),
+			FirstTokenBalance:  1_000_000_000,
+			SecondTokenId:      []byte("1000001"),
+			SecondTokenBalance: 1_000_000, // doubled buy-side pool
+		})
+		res, err := act.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute after mutation failed: %v", err)
+		}
+		if res.ExchangeReceivedAmount <= cachedQuote {
+			t.Fatalf("Execute reused stale quote %d instead of recomputing against doubled pool (got %d)",
+				cachedQuote, res.ExchangeReceivedAmount)
+		}
+	})
+
+	t.Run("snapshot_revert_replacement_reserves_equal_journal_mark", func(t *testing.T) {
+		c := &contractpb.ExchangeTransactionContract{
+			OwnerAddress: ownerExchAddr.Bytes(),
+			ExchangeId:   1,
+			TokenId:      []byte("_"),
+			Quant:        100_000_000,
+			Expected:     1,
+		}
+		ctx := setupExchangeCtx(t, makeExchangeTransactionTx(c))
+		ctx.DynProps.SetAllowHardenExchangeCalculation(true)
+		ctx.DynProps.SetAllowStrictMath(true)
+		ctx.State.WriteExchange(&corepb.Exchange{
+			ExchangeId:         1,
+			CreatorAddress:     ownerExchAddr.Bytes(),
+			FirstTokenId:       []byte("_"),
+			FirstTokenBalance:  1_000_000_000,
+			SecondTokenId:      []byte("1000001"),
+			SecondTokenBalance: 500_000,
+		})
+
+		// Advance journal by 1 after taking a snapshot, validate, revert to the
+		// snapshot, and perform a replacement exchange write so JournalMark()
+		// matches Validate-time exactly while live reserves differ.
+		snap := ctx.State.Snapshot()
+		ctx.State.CreateAccount(makeTestAddr(0x7e), corepb.AccountType_Normal)
+		act := &ExchangeTransactionActuator{}
+		if err := act.Validate(ctx); err != nil {
+			t.Fatalf("Validate failed: %v", err)
+		}
+		jmAtValidate := ctx.State.JournalMark()
+		cachedQuote := act.validated.receive
+
+		ctx.State.RevertToSnapshot(snap)
+		const replacementBuyReserve = int64(2_000_000)
+		ctx.State.WriteExchange(&corepb.Exchange{
+			ExchangeId:         1,
+			CreatorAddress:     ownerExchAddr.Bytes(),
+			FirstTokenId:       []byte("_"),
+			FirstTokenBalance:  1_000_000_000,
+			SecondTokenId:      []byte("1000001"),
+			SecondTokenBalance: replacementBuyReserve,
+		})
+		if ctx.State.JournalMark() != jmAtValidate {
+			t.Fatalf("fixture requires equal JournalMark after revert+replacement write: got %d want %d",
+				ctx.State.JournalMark(), jmAtValidate)
+		}
+
+		res, err := act.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute after revert+replacement failed: %v", err)
+		}
+		wantQuote, err := exchangeQuote(1_000_000_000, replacementBuyReserve, c.Quant, true, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.ExchangeReceivedAmount != wantQuote || res.ExchangeReceivedAmount <= cachedQuote {
+			t.Fatalf("Execute must recompute against replacement reserves: got=%d want=%d (stale=%d)",
+				res.ExchangeReceivedAmount, wantQuote, cachedQuote)
+		}
+		ex := ctx.State.ReadExchange(1)
+		if ex.FirstTokenBalance != 1_100_000_000 || ex.SecondTokenBalance != replacementBuyReserve-wantQuote {
+			t.Fatalf("persisted reserves corrupted by stale exchange copy: first=%d second=%d want=(1100000000,%d)",
+				ex.FirstTokenBalance, ex.SecondTokenBalance, replacementBuyReserve-wantQuote)
+		}
+	})
+
+	t.Run("fallback_closed_pool", func(t *testing.T) {
+		c := &contractpb.ExchangeTransactionContract{
+			OwnerAddress: ownerExchAddr.Bytes(),
+			ExchangeId:   1,
+			TokenId:      []byte("_"),
+			Quant:        100_000_000,
+			Expected:     1,
+		}
+		ctx := setupExchangeCtx(t, makeExchangeTransactionTx(c))
+		ctx.DynProps.SetAllowHardenExchangeCalculation(true)
+		ctx.State.WriteExchange(&corepb.Exchange{
+			ExchangeId:         1,
+			CreatorAddress:     ownerExchAddr.Bytes(),
+			FirstTokenId:       []byte("_"),
+			FirstTokenBalance:  1_000_000_000,
+			SecondTokenId:      []byte("1000001"),
+			SecondTokenBalance: 500_000,
+		})
+		act := &ExchangeTransactionActuator{}
+		if err := act.Validate(ctx); err != nil {
+			t.Fatalf("Validate failed: %v", err)
+		}
+		balBefore := ctx.State.GetBalance(ownerExchAddr)
+		// Close pool before Execute.
+		ctx.State.WriteExchange(&corepb.Exchange{
+			ExchangeId:         1,
+			CreatorAddress:     ownerExchAddr.Bytes(),
+			FirstTokenId:       []byte("_"),
+			FirstTokenBalance:  1_000_000_000,
+			SecondTokenId:      []byte("1000001"),
+			SecondTokenBalance: 0,
+		})
+		if _, err := act.Execute(ctx); err == nil || !strings.Contains(err.Error(), "closed") {
+			t.Fatalf("Execute on closed pool must fail, got err=%v", err)
+		}
+		if ctx.State.GetBalance(ownerExchAddr) != balBefore {
+			t.Fatalf("owner balance mutated on closed-pool rejection")
+		}
+	})
+
+	t.Run("fallback_removed_token", func(t *testing.T) {
+		c := &contractpb.ExchangeTransactionContract{
+			OwnerAddress: ownerExchAddr.Bytes(),
+			ExchangeId:   1,
+			TokenId:      []byte("_"),
+			Quant:        100_000_000,
+			Expected:     1,
+		}
+		ctx := setupExchangeCtx(t, makeExchangeTransactionTx(c))
+		ctx.DynProps.SetAllowHardenExchangeCalculation(true)
+		ctx.State.WriteExchange(&corepb.Exchange{
+			ExchangeId:         1,
+			CreatorAddress:     ownerExchAddr.Bytes(),
+			FirstTokenId:       []byte("_"),
+			FirstTokenBalance:  1_000_000_000,
+			SecondTokenId:      []byte("1000001"),
+			SecondTokenBalance: 500_000,
+		})
+		act := &ExchangeTransactionActuator{}
+		if err := act.Validate(ctx); err != nil {
+			t.Fatalf("Validate failed: %v", err)
+		}
+		balBefore := ctx.State.GetBalance(ownerExchAddr)
+		// Rewrite exchange so sell token "_" is no longer in the pool.
+		ctx.State.WriteExchange(&corepb.Exchange{
+			ExchangeId:         1,
+			CreatorAddress:     ownerExchAddr.Bytes(),
+			FirstTokenId:       []byte("1000002"),
+			FirstTokenBalance:  1_000_000_000,
+			SecondTokenId:      []byte("1000001"),
+			SecondTokenBalance: 500_000,
+		})
+		if _, err := act.Execute(ctx); err == nil || !strings.Contains(err.Error(), "token is not in exchange") {
+			t.Fatalf("Execute after token removal must fail, got err=%v", err)
+		}
+		if ctx.State.GetBalance(ownerExchAddr) != balBefore {
+			t.Fatalf("owner balance mutated on removed-token rejection")
+		}
+	})
+
+	t.Run("fallback_reversed_token_order", func(t *testing.T) {
+		c := &contractpb.ExchangeTransactionContract{
+			OwnerAddress: ownerExchAddr.Bytes(),
+			ExchangeId:   1,
+			TokenId:      []byte("_"),
+			Quant:        100_000_000,
+			Expected:     1,
+		}
+		ctx := setupExchangeCtx(t, makeExchangeTransactionTx(c))
+		ctx.DynProps.SetAllowHardenExchangeCalculation(true)
+		ctx.DynProps.SetAllowStrictMath(true)
+		ctx.State.WriteExchange(&corepb.Exchange{
+			ExchangeId:         1,
+			CreatorAddress:     ownerExchAddr.Bytes(),
+			FirstTokenId:       []byte("_"),
+			FirstTokenBalance:  1_000_000_000,
+			SecondTokenId:      []byte("1000001"),
+			SecondTokenBalance: 500_000,
+		})
+		act := &ExchangeTransactionActuator{}
+		if err := act.Validate(ctx); err != nil {
+			t.Fatalf("Validate failed: %v", err)
+		}
+		// Reverse token positions so sell token "_" is now SecondTokenId with new reserves.
+		ctx.State.WriteExchange(&corepb.Exchange{
+			ExchangeId:         1,
+			CreatorAddress:     ownerExchAddr.Bytes(),
+			FirstTokenId:       []byte("1000001"),
+			FirstTokenBalance:  800_000,
+			SecondTokenId:      []byte("_"),
+			SecondTokenBalance: 1_000_000_000,
+		})
+		res, err := act.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute on reversed pool failed: %v", err)
+		}
+		wantQuote, err := exchangeQuote(1_000_000_000, 800_000, c.Quant, true, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.ExchangeReceivedAmount != wantQuote {
+			t.Fatalf("reversed-pool receive=%d, want %d", res.ExchangeReceivedAmount, wantQuote)
+		}
+		ex := ctx.State.ReadExchange(1)
+		if ex.FirstTokenBalance != 800_000-wantQuote || ex.SecondTokenBalance != 1_100_000_000 {
+			t.Fatalf("reversed-pool reserves wrong: first=%d second=%d want=(%d,1100000000)",
+				ex.FirstTokenBalance, ex.SecondTokenBalance, 800_000-wantQuote)
+		}
+	})
+
+	t.Run("balance_limit_lowered_between_validate_and_execute", func(t *testing.T) {
+		c := &contractpb.ExchangeTransactionContract{
+			OwnerAddress: ownerExchAddr.Bytes(),
+			ExchangeId:   1,
+			TokenId:      []byte("_"),
+			Quant:        100_000_000,
+			Expected:     1,
+		}
+		ctx := setupExchangeCtx(t, makeExchangeTransactionTx(c))
+		ctx.DynProps.SetAllowHardenExchangeCalculation(true)
+		ctx.DynProps.SetAllowStrictMath(true)
+		ctx.State.WriteExchange(&corepb.Exchange{
+			ExchangeId:         1,
+			CreatorAddress:     ownerExchAddr.Bytes(),
+			FirstTokenId:       []byte("_"),
+			FirstTokenBalance:  1_000_000_000,
+			SecondTokenId:      []byte("1000001"),
+			SecondTokenBalance: 500_000,
+		})
+		act := &ExchangeTransactionActuator{}
+		if err := act.Validate(ctx); err != nil {
+			t.Fatalf("Validate failed: %v", err)
+		}
+		balBefore := ctx.State.GetBalance(ownerExchAddr)
+
+		// Lower ExchangeBalanceLimit below post-swap reserve (1_100_000_000) before Execute.
+		ctx.DynProps.Set("exchange_balance_limit", int64(1_050_000_000))
+		if _, err := act.Execute(ctx); err == nil || !strings.Contains(err.Error(), "token balance must less than") {
+			t.Fatalf("Execute must reject when live ExchangeBalanceLimit is lowered, got err=%v", err)
+		}
+		if ctx.State.GetBalance(ownerExchAddr) != balBefore {
+			t.Fatalf("owner balance mutated on balance-limit rejection")
+		}
+		ex := ctx.State.ReadExchange(1)
+		if ex.FirstTokenBalance != 1_000_000_000 || ex.SecondTokenBalance != 500_000 {
+			t.Fatalf("exchange reserves mutated on balance-limit rejection: first=%d second=%d",
+				ex.FirstTokenBalance, ex.SecondTokenBalance)
+		}
+	})
+}
+
+func BenchmarkExchangeTransactionHardenedEXEC18(b *testing.B) {
+	c := &contractpb.ExchangeTransactionContract{
+		OwnerAddress: ownerExchAddr.Bytes(),
+		ExchangeId:   1,
+		TokenId:      []byte("_"),
+		Quant:        100_000_000,
+		Expected:     1,
+	}
+	tx := makeExchangeTransactionTx(c)
+	if _, err := tx.DecodedContract(); err != nil {
+		b.Fatal(err)
+	}
+	ctx := setupExchangeCtx(b, tx)
+	ctx.DynProps.SetAllowHardenExchangeCalculation(true)
+	ctx.DynProps.SetAllowStrictMath(true)
+	ctx.State.WriteExchange(&corepb.Exchange{
+		ExchangeId:         1,
+		CreatorAddress:     ownerExchAddr.Bytes(),
+		FirstTokenId:       []byte("_"),
+		FirstTokenBalance:  1_000_000_000,
+		SecondTokenId:      []byte("1000001"),
+		SecondTokenBalance: 500_000,
+	})
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		snap := ctx.State.Snapshot()
+		act := &ExchangeTransactionActuator{}
+		if err := act.Validate(ctx); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := act.Execute(ctx); err != nil {
+			b.Fatal(err)
+		}
+		ctx.State.RevertToSnapshot(snap)
 	}
 }

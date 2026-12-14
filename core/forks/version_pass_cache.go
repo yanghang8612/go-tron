@@ -1,6 +1,9 @@
 package forks
 
-import "sync"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // VersionPassCache memoizes the set of SR software-fork versions already
 // observed to PASS (ceil-aligned HardForkTime gate + vote-rate quorum met) on
@@ -32,24 +35,83 @@ import "sync"
 // quorum transition to become visible at the exact same boundary as the
 // uncached implementation.
 //
-// All access happens on the serial block-execution thread (processBlock via
-// the actuator Context, switchFork, the applyBlockWithPlan error path); the
-// async commit worker never touches it. The mutex only guards against an
-// incidental diagnostic reader and mirrors proposalScanCache.
+// Real TRON protocol versions (versions.go) lie in [0, 64), so passed/pending
+// hits run lock-free via atomic 64-bit bitmasks with zero map allocation in
+// BlockScope(). Out-of-range synthetic test versions (v < 0 || v >= 64) fall
+// back lazily to mutex-guarded maps.
+// versionPassEpoch holds a single generation of memoized version bits (and
+// lazy overflow map for synthetic out-of-range versions). Swapping to a new
+// epoch on Reset guarantees that an in-flight Pass that read pre-reset state
+// publishes only into the abandoned epoch and can never pollute the new one.
+type versionPassEpoch struct {
+	mask atomic.Uint64
+
+	mu  sync.Mutex
+	ext map[int32]struct{}
+}
+
+func (e *versionPassEpoch) has(version int32) bool {
+	if uint32(version) < 64 {
+		return e.mask.Load()&(uint64(1)<<uint(version)) != 0
+	}
+	e.mu.Lock()
+	_, ok := e.ext[version]
+	e.mu.Unlock()
+	return ok
+}
+
+func (e *versionPassEpoch) set(version int32) {
+	if uint32(version) < 64 {
+		e.mask.Or(uint64(1) << uint(version))
+		return
+	}
+	e.mu.Lock()
+	if e.ext == nil {
+		e.ext = make(map[int32]struct{})
+	}
+	e.ext[version] = struct{}{}
+	e.mu.Unlock()
+}
+
+// versionPassScopeState pairs a BlockScope's root-passed epoch and its local
+// pending-false epoch in a single immutable generation object. Publishing both
+// pointers together via one atomic.Pointer ensures Pass() captures a consistent
+// (passed, pending) pair in a single atomic load and can never mix a pre-reset
+// passed epoch with a post-reset pending epoch.
+type versionPassScopeState struct {
+	passed  *versionPassEpoch
+	pending *versionPassEpoch
+}
+
 type VersionPassCache struct {
-	mu     sync.Mutex
-	passed map[int32]struct{}
+	// resetMu (used only on the root cache) serializes competing Reset() calls
+	// so root.epoch and a child scope's state.passed can never diverge. Pass()
+	// and IsPassed() never acquire resetMu.
+	resetMu sync.Mutex
+
+	// epoch holds the cross-block monotonic TRUE set on the root cache.
+	epoch atomic.Pointer[versionPassEpoch]
+	// state holds the atomic (passed, pending) generation pair on a BlockScope.
+	state atomic.Pointer[versionPassScopeState]
+
+	// inlineEpoch and inlineState provide initial backing storage without extra
+	// heap allocations in NewVersionPassCache() / BlockScope(); Reset() swaps
+	// in fresh heap structs so abandoned generations stay valid for in-flight
+	// Pass() calls.
+	inlineEpoch versionPassEpoch
+	inlineState versionPassScopeState
 
 	// parent is non-nil only for a block-scoped view. Cross-block TRUE results
 	// live in the root cache; pending contains FALSE results observed by this
 	// block only and is discarded with the view after processBlock returns.
-	parent  *VersionPassCache
-	pending map[int32]struct{}
+	parent *VersionPassCache
 }
 
 // NewVersionPassCache returns an empty cache ready for the block-execution path.
 func NewVersionPassCache() *VersionPassCache {
-	return &VersionPassCache{passed: make(map[int32]struct{})}
+	c := &VersionPassCache{}
+	c.epoch.Store(&c.inlineEpoch)
+	return c
 }
 
 // BlockScope returns an isolated per-block view of c. The view shares c's
@@ -61,10 +123,44 @@ func (c *VersionPassCache) BlockScope() *VersionPassCache {
 	if c == nil {
 		return nil
 	}
-	return &VersionPassCache{
-		parent:  c.root(),
-		pending: make(map[int32]struct{}),
+	root := c.root()
+	scope := &VersionPassCache{
+		parent: root,
 	}
+	// Bind the block scope atomically to the root epoch active at creation time
+	// paired with its fresh pending epoch so a pre-rewind scope holding an old
+	// store snapshot can never pollute a post-Reset root epoch.
+	scope.inlineState = versionPassScopeState{
+		passed:  root.loadEpoch(),
+		pending: &scope.inlineEpoch,
+	}
+	scope.state.Store(&scope.inlineState)
+	return scope
+}
+
+func (c *VersionPassCache) loadEpoch() *versionPassEpoch {
+	if ep := c.epoch.Load(); ep != nil {
+		return ep
+	}
+	ep := &versionPassEpoch{}
+	if c.epoch.CompareAndSwap(nil, ep) {
+		return ep
+	}
+	return c.epoch.Load()
+}
+
+func (c *VersionPassCache) loadScopeState(root *VersionPassCache) *versionPassScopeState {
+	if st := c.state.Load(); st != nil {
+		return st
+	}
+	st := &versionPassScopeState{
+		passed:  root.loadEpoch(),
+		pending: &versionPassEpoch{},
+	}
+	if c.state.CompareAndSwap(nil, st) {
+		return st
+	}
+	return c.state.Load()
 }
 
 // Pass is PassVersionFromStore(store, version, latestBlockTime,
@@ -78,32 +174,28 @@ func (c *VersionPassCache) Pass(store ForkStatsReader, version int32, latestBloc
 		return PassVersionFromStore(store, version, latestBlockTime, maintenanceIntervalMs, nile...)
 	}
 	root := c.root()
-	root.mu.Lock()
-	_, ok := root.passed[version]
-	root.mu.Unlock()
-	if ok {
+	var ep, pendingEp *versionPassEpoch
+	if c == root {
+		ep = root.loadEpoch()
+	} else {
+		// Single atomic load captures both passed and pending epochs from the
+		// same generation so a concurrent Reset() can never mix a pre-reset
+		// passed epoch with a post-reset pending epoch.
+		st := c.loadScopeState(root)
+		ep = st.passed
+		pendingEp = st.pending
+	}
+	if ep.has(version) {
 		return true
 	}
-	if c != root {
-		c.mu.Lock()
-		_, ok = c.pending[version]
-		c.mu.Unlock()
-		if ok {
-			return false
-		}
+	if pendingEp != nil && pendingEp.has(version) {
+		return false
 	}
 	passed := PassVersionFromStore(store, version, latestBlockTime, maintenanceIntervalMs, nile...)
 	if passed {
-		root.mu.Lock()
-		if root.passed == nil {
-			root.passed = make(map[int32]struct{})
-		}
-		root.passed[version] = struct{}{}
-		root.mu.Unlock()
-	} else if c != root {
-		c.mu.Lock()
-		c.pending[version] = struct{}{}
-		c.mu.Unlock()
+		ep.set(version)
+	} else if pendingEp != nil {
+		pendingEp.set(version)
 	}
 	return passed
 }
@@ -114,11 +206,7 @@ func (c *VersionPassCache) IsPassed(version int32) bool {
 	if c == nil {
 		return false
 	}
-	root := c.root()
-	root.mu.Lock()
-	defer root.mu.Unlock()
-	_, ok := root.passed[version]
-	return ok
+	return c.root().loadEpoch().has(version)
 }
 
 // Reset drops every memoized version. Called on reorg (switchFork) and failed
@@ -129,14 +217,16 @@ func (c *VersionPassCache) Reset() {
 		return
 	}
 	root := c.root()
-	root.mu.Lock()
-	root.passed = nil
-	root.mu.Unlock()
+	root.resetMu.Lock()
+	ep := &versionPassEpoch{}
+	root.epoch.Store(ep)
 	if c != root {
-		c.mu.Lock()
-		clear(c.pending)
-		c.mu.Unlock()
+		c.state.Store(&versionPassScopeState{
+			passed:  ep,
+			pending: &versionPassEpoch{},
+		})
 	}
+	root.resetMu.Unlock()
 }
 
 func (c *VersionPassCache) root() *VersionPassCache {

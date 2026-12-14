@@ -711,3 +711,74 @@ func TestTronAddrFromWord(t *testing.T) {
 		t.Fatalf("expected addr[20]=0x34, got 0x%02x", addr[20])
 	}
 }
+
+// TestGetPrecompileZeroAlloc verifies EXEC-20: getPrecompile returns immutable
+// pre-allocated singletons / lookup-table entries with 0 heap allocations.
+func TestGetPrecompileZeroAlloc(t *testing.T) {
+	cfg := TVMConfig{
+		Istanbul:      true,
+		Osaka:         true,
+		CpuTimeGuard:  true,
+		Solidity059:   true,
+		ShieldedToken: true,
+		Vote:          true,
+		StakingV2:     true,
+		Compatibility: true,
+		Blob:          true,
+		FnDsa512:      true,
+		MlDsa44:       true,
+	}
+	addrs := []tcommon.Address{
+		addrFromUint(0x01),
+		addrFromUint(0x05),
+		addrFromUint(0x06),
+		addrFromUint(0x07),
+		addrFromUint(0x08),
+		addrFromUint(0x09),
+		addrFromUint(0x0a),
+		addrFromUint(0x0100),
+		addrFromUint(0x020003),
+		addrFromUint(0x020009),
+		addrFromUint(0x02000a),
+		addrFromUint(0x01000001),
+		addrFromUint(0x0100000b),
+		addrFromUint(0x02000017),
+		addrFromUint(0x02000019),
+	}
+	for _, a := range addrs {
+		if p := getPrecompile(a, cfg, params.NileGenesisHash); p == nil {
+			t.Fatalf("expected active precompile at %s", a.Hex())
+		}
+	}
+	var sink PrecompiledContract
+	allocs := testing.AllocsPerRun(100, func() {
+		for _, a := range addrs {
+			sink = getPrecompile(a, cfg, params.NileGenesisHash)
+		}
+	})
+	if sink == nil {
+		t.Fatal("sink nil")
+	}
+	if allocs != 0 {
+		t.Fatalf("getPrecompile allocs = %.1f, want 0", allocs)
+	}
+}
+
+func BenchmarkGetPrecompileEXEC20(b *testing.B) {
+	cfg := TVMConfig{Istanbul: true, Osaka: true, CpuTimeGuard: true, FnDsa512: true, MlDsa44: true}
+	addrs := []tcommon.Address{
+		addrFromUint(0x05),
+		addrFromUint(0x06),
+		addrFromUint(0x07),
+		addrFromUint(0x08),
+		addrFromUint(0x02000017),
+		addrFromUint(0x02000019),
+	}
+	var sink PrecompiledContract
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		sink = getPrecompile(addrs[i%len(addrs)], cfg, tcommon.Hash{})
+	}
+	_ = sink
+}

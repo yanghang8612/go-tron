@@ -127,8 +127,15 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 	in.opBaseAccum = 0
 	in.opPenaltyCharged = 0
 	dynamicEnergy := in.tvmConfig.DynamicEnergy
+	var (
+		cachedCS *types.ContractState
+		entrySeq uint64
+	)
 	if dynamicEnergy {
-		in.factor = updateContractEnergyFactor(in.tvm, contract.Address)
+		in.factor, cachedCS = updateContractEnergyFactorWithState(in.tvm, contract.Address)
+		if in.tvm != nil {
+			entrySeq = in.tvm.contractStateSeq
+		}
 	}
 	// Code and the fork-resolved jump table are immutable for this execution
 	// frame. Keep both locally so the per-op dispatch path does not reload them
@@ -138,16 +145,18 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 	codeLen := uint64(len(code))
 	table := in.table
 	// Canonical sync runs without tracing or per-op wall-clock deadlines.
-	// Select the inline fast loop both before DynamicEnergy activates and on
-	// post-DynamicEnergy 1.0x frames (in.factor == DynamicEnergyFactorDecimal),
-	// where per-op penalties are provably zero and only frame-local raw energy
-	// accounting needs to be updated at slowPath/exit boundaries.
+	// Select the inline fast loop both before DynamicEnergy activates, on
+	// post-DynamicEnergy 1.0x frames (runBaseEnergy), and on penalized frames
+	// where in.factor > DynamicEnergyFactorDecimal (runDynamicEnergy).
 	deadline := in.tvmConfig.Deadline
 	checkDeadline := !deadline.IsZero()
 	traceDeadline := in.tvmConfig.TraceDeadline
 	checkTraceDeadline := tracer != nil && !traceDeadline.IsZero()
-	if tracer == nil && !checkDeadline && (!dynamicEnergy || in.factor == types.DynamicEnergyFactorDecimal) {
-		return in.runBaseEnergy(contract, mem, stack, code, codeLen, table, dynamicEnergy)
+	if tracer == nil && !checkDeadline {
+		if !dynamicEnergy || in.factor <= types.DynamicEnergyFactorDecimal {
+			return in.runBaseEnergy(contract, mem, stack, code, codeLen, table, dynamicEnergy, cachedCS, entrySeq)
+		}
+		return in.runDynamicEnergy(contract, mem, stack, code, codeLen, table, cachedCS, entrySeq)
 	}
 	// Mirror java-tron VMActuator.java:198-202 + VM.java:110-122: VM.play
 	// catches ordinary runtime failures and returns normally, then VMActuator
@@ -160,6 +169,37 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 		}
 		return err
 	}
+	var (
+		traceSteps      uint64
+		needsStep       bool
+		capTracer       StepTraceCapability
+		twoPhaseTracer  TwoPhaseStepTracer
+		preSStore       PreSStoreTracer
+		preSelfDestruct PreSelfDestructTracer
+		scratchStack    Stack
+		scratchScope    ScopeContext
+		smallStackBuf   [8]uint256.Int
+		largeStackBuf   []uint256.Int
+	)
+	if tracer != nil {
+		if ct, ok := tracer.(StepTraceCapability); ok {
+			capTracer = ct
+			needsStep = ct.NeedsStepTrace()
+		} else {
+			needsStep = true
+		}
+		if needsStep {
+			if tp, ok := tracer.(TwoPhaseStepTracer); ok {
+				twoPhaseTracer = tp
+			}
+		}
+		if ps, ok := tracer.(PreSStoreTracer); ok {
+			preSStore = ps
+		}
+		if psd, ok := tracer.(PreSelfDestructTracer); ok {
+			preSelfDestruct = psd
+		}
+	}
 	// Mirror java-tron Program.getCurrentOp() returning 0 (STOP) for empty
 	// bytecode (e.g. empty constructor initcode): VM.play runs STOP's
 	// checkCPUTimeLimit even when EnergyAdjustment is disabled.
@@ -168,11 +208,12 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 			return nil, ErrTraceTimeout
 		}
 		if checkDeadline && time.Now().After(deadline) {
-			return nil, cpuTimeoutError("CPU timeout for 'STOP' operation executing")
+			opErr := cpuTimeoutError("CPU timeout for 'STOP' operation executing")
+			in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, 0, STOP, contract.Energy, 0, mem, stack, contract, opErr)
+			return nil, opErr
 		}
 		return nil, nil
 	}
-	var traceSteps uint64
 	for {
 		if *pc >= codeLen {
 			break
@@ -199,15 +240,11 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 				pcStart := *pc
 				energyBefore := contract.Energy
 				opErr := newInvalidOpCodeError(op)
-				if tracer != nil {
-					in.traceState(tracer, pcStart, op, energyBefore, 0, mem, stack, contract, opErr)
-				}
+				in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, 0, mem, stack, contract, opErr)
 				return nil, txLastOpTimeout(op, opErr)
 			}
 			opErr := newInvalidOpCodeError(op)
-			if tracer != nil {
-				in.traceState(tracer, *pc, op, contract.Energy, 0, mem, stack, contract, opErr)
-			}
+			in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, *pc, op, contract.Energy, 0, mem, stack, contract, opErr)
 			return nil, txLastOpTimeout(op, opErr)
 		}
 		in.currentOp = op
@@ -227,24 +264,18 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 		stackLen := stack.len()
 		if stackLen < operation.minStack {
 			opErr := newStackUnderflowError(operation.minStack, stackLen)
-			if tracer != nil {
-				in.traceState(tracer, pcStart, op, energyBefore, 0, mem, stack, contract, opErr)
-			}
+			in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, 0, mem, stack, contract, opErr)
 			return nil, txLastOpTimeout(op, opErr)
 		}
 		if stackLen > operation.maxInputStack {
 			opErr := newStackOverflowError()
-			if tracer != nil {
-				in.traceState(tracer, pcStart, op, energyBefore, 0, mem, stack, contract, opErr)
-			}
+			in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, 0, mem, stack, contract, opErr)
 			return nil, txLastOpTimeout(op, opErr)
 		}
 
 		// Static mode check
 		if in.readOnly && operation.writes {
-			if tracer != nil {
-				in.traceState(tracer, pcStart, op, energyBefore, 0, mem, stack, contract, ErrWriteProtection)
-			}
+			in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, 0, mem, stack, contract, ErrWriteProtection)
 			return nil, txLastOpTimeout(op, ErrWriteProtection)
 		}
 
@@ -255,46 +286,85 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 			if !dynamicEnergy {
 				if !contract.UseEnergy(operation.energyCost) {
 					opErr := newOutOfEnergyError(op, contract, operation.energyCost, 0, false)
-					if tracer != nil {
-						in.traceState(tracer, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, opErr)
-					}
+					in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, opErr)
 					return nil, txLastOpTimeout(op, opErr)
 				}
 			} else if !in.useEnergy(contract, operation.energyCost) {
 				opErr := in.outOfEnergyError()
-				if tracer != nil {
-					in.traceState(tracer, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, opErr)
-				}
+				in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, opErr)
 				return nil, txLastOpTimeout(op, opErr)
 			}
 		}
 
 		if checkDeadline && time.Now().After(deadline) {
-			return nil, cpuTimeoutError("CPU timeout for '" + opNameForError(op) + "' operation executing")
+			opErr := cpuTimeoutError("CPU timeout for '" + opNameForError(op) + "' operation executing")
+			in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, opErr)
+			return nil, opErr
 		}
 
-		// Snapshot the PRE-execute operand stack: CaptureState is emitted AFTER
-		// the opcode runs (so the exact energy delta is known), but the trace must
-		// still show the operands the opcode consumed — exactly java-tron's
-		// pre-execute stack dump that makes a failing comparison's operands visible.
-		var preStack *Stack
+		// Snapshot the PRE-execute operand stack (or emit phase-1 of a two-phase
+		// nested-frame step) only when the active tracer observes this opcode.
+		var (
+			preStack   *Stack
+			wantStep   bool
+			useTwoStep bool
+			stepSlot   = -1
+		)
 		if tracer != nil {
-			preStack = &Stack{data: append([]uint256.Int(nil), stack.data...)}
-			if op == SSTORE && stack.len() >= 2 {
-				if ps, ok := tracer.(PreSStoreTracer); ok {
-					slot := tcommon.Hash(stack.back(0).Bytes32())
-					prev := tvmTraceStateReader{tvm: in.tvm}.GetStorageAt(contract.Address, slot)
-					ps.CapturePreSStore(contract.Address, slot, prev)
+			if preSStore != nil && op == SSTORE && stack.len() >= 2 {
+				slot := tcommon.Hash(stack.back(0).Bytes32())
+				prev := tvmTraceStateReader{tvm: in.tvm}.GetStorageAt(contract.Address, slot)
+				preSStore.CapturePreSStore(contract.Address, slot, prev)
+			} else if preSelfDestruct != nil && op == SELFDESTRUCT && stack.len() >= 1 {
+				beneficiary := uint256ToAddress(stack.back(0))
+				preSelfDestruct.CapturePreSelfDestruct(contract.Address, beneficiary)
+				oldSuicide := !in.tvmConfig.SelfdestructRestrict || in.tvm.isNewContract(contract.Address)
+				if oldSuicide && sameSelfDestructAddress(contract.Address, beneficiary, in.tvmConfig.EnergyAdjustment) && in.tvmConfig.TransferTrc10 {
+					if blackhole := in.tvm.blackholeAddress(); blackhole != (tcommon.Address{}) {
+						preSelfDestruct.CapturePreSelfDestruct(contract.Address, blackhole)
+					}
 				}
-			} else if op == SELFDESTRUCT && stack.len() >= 1 {
-				if psd, ok := tracer.(PreSelfDestructTracer); ok {
-					beneficiary := uint256ToAddress(stack.back(0))
-					psd.CapturePreSelfDestruct(contract.Address, beneficiary)
-					oldSuicide := !in.tvmConfig.SelfdestructRestrict || in.tvm.isNewContract(contract.Address)
-					if oldSuicide && sameSelfDestructAddress(contract.Address, beneficiary, in.tvmConfig.EnergyAdjustment) && in.tvmConfig.TransferTrc10 {
-						if blackhole := in.tvm.blackholeAddress(); blackhole != (tcommon.Address{}) {
-							psd.CapturePreSelfDestruct(contract.Address, blackhole)
+			}
+			wantStep = needsStep && (capTracer == nil || capTracer.NeedsOpStep(op))
+			if wantStep {
+				if twoPhaseTracer != nil && isNestedFrameOpcode(op) {
+					useTwoStep = true
+					if capTracer != nil {
+						scratchScope = ScopeContext{Memory: mem, Stack: stack, Contract: contract, tvm: in.tvm}
+						stepSlot = twoPhaseTracer.CaptureStepBegin(pcStart, op, energyBefore, &scratchScope, in.returnData, in.traceDepth())
+					} else {
+						preStack = &Stack{data: append([]uint256.Int(nil), stack.data...)}
+						stepSlot = twoPhaseTracer.CaptureStepBegin(pcStart, op, energyBefore, in.newScope(mem, preStack, contract), in.returnData, in.traceDepth())
+					}
+				} else if capTracer == nil {
+					preStack = &Stack{data: append([]uint256.Int(nil), stack.data...)}
+				} else {
+					preWords := capTracer.PreStackWords(op)
+					switch {
+					case preWords == 0:
+						preStack = nil
+					case preWords > 0 && preWords <= len(smallStackBuf):
+						n := len(stack.data)
+						if n > preWords {
+							copy(smallStackBuf[:preWords], stack.data[n-preWords:])
+							scratchStack.data = smallStackBuf[:preWords]
+						} else {
+							copy(smallStackBuf[:n], stack.data)
+							scratchStack.data = smallStackBuf[:n]
 						}
+						preStack = &scratchStack
+					case preWords > 0:
+						start := 0
+						if len(stack.data) > preWords {
+							start = len(stack.data) - preWords
+						}
+						largeStackBuf = append(largeStackBuf[:0], stack.data[start:]...)
+						scratchStack.data = largeStackBuf
+						preStack = &scratchStack
+					default:
+						largeStackBuf = append(largeStackBuf[:0], stack.data...)
+						scratchStack.data = largeStackBuf
+						preStack = &scratchStack
 					}
 				}
 			}
@@ -312,13 +382,48 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 			ret, err = operation.execute(pc, in, contract, mem, stack)
 		}
 
-		if tracer != nil {
-			in.traceState(tracer, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, preStack, contract, err)
+		// RPC trace cancellation (ErrTraceTimeout) is not a VM opcode fault;
+		// suppress CaptureFault across ancestor frames while still balancing
+		// CaptureStepEnd for two-phase tracers.
+		isFault := err != nil && !errors.Is(err, ErrTraceTimeout)
+		if wantStep {
+			cost := energyBefore - contract.Energy
+			if useTwoStep {
+				twoPhaseTracer.CaptureStepEnd(stepSlot, cost, err)
+				if isFault {
+					depth := in.traceDepth()
+					if capTracer != nil {
+						scratchScope = ScopeContext{Memory: mem, Stack: nil, Contract: contract, tvm: in.tvm}
+						tracer.CaptureFault(pcStart, op, energyBefore, cost, &scratchScope, depth, err)
+					} else {
+						tracer.CaptureFault(pcStart, op, energyBefore, cost, in.newScope(mem, preStack, contract), depth, err)
+					}
+				}
+			} else if capTracer != nil {
+				scratchScope = ScopeContext{Memory: mem, Stack: preStack, Contract: contract, tvm: in.tvm}
+				depth := in.traceDepth()
+				tracer.CaptureState(pcStart, op, energyBefore, cost, &scratchScope, in.returnData, depth, err)
+				if isFault {
+					tracer.CaptureFault(pcStart, op, energyBefore, cost, &scratchScope, depth, err)
+				}
+			} else {
+				in.traceState(tracer, pcStart, op, energyBefore, cost, mem, preStack, contract, err)
+			}
+		} else if tracer != nil && isFault {
+			// StepTraceCapability skipped CaptureState for this opcode, but
+			// CaptureFault must still fire unconditionally on aborting opcodes.
+			cost := energyBefore - contract.Energy
+			scratchScope = ScopeContext{Memory: mem, Stack: stack, Contract: contract, tvm: in.tvm}
+			tracer.CaptureFault(pcStart, op, energyBefore, cost, &scratchScope, in.traceDepth(), err)
 		}
 
 		if err != nil {
 			if dynamicEnergy {
-				recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+				if op == SELFDESTRUCT {
+					recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+				} else {
+					recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
+				}
 			}
 			if errors.Is(err, ErrOutOfEnergy) {
 				err = in.outOfEnergyError()
@@ -332,7 +437,11 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 				return nil, cpuTimeoutError("CPU timeout for '" + opNameForError(op) + "(TX_LAST_OP)' operation executing")
 			}
 			if dynamicEnergy {
-				recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+				if op == SELFDESTRUCT {
+					recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+				} else {
+					recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
+				}
 			}
 			if op == REVERT {
 				return ret, ErrExecutionReverted
@@ -347,7 +456,7 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 		return nil, cpuTimeoutError("CPU timeout for '" + opNameForError(in.currentOp) + "(TX_LAST_OP)' operation executing")
 	}
 	if dynamicEnergy {
-		recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+		recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
 	}
 	return nil, nil
 }
@@ -360,7 +469,7 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 // remaining energy, fixed-array stack pointer sp) so the loop avoids jump-table
 // loads, indirect function calls, slice-append capacity checks, and per-op
 // pointer chasing.
-func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Stack, code []byte, codeLen uint64, table *JumpTable, dynamicEnergy bool) ([]byte, error) {
+func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Stack, code []byte, codeLen uint64, table *JumpTable, dynamicEnergy bool, cachedCS *types.ContractState, entrySeq uint64) ([]byte, error) {
 	if codeLen == 0 {
 		return nil, nil
 	}
@@ -380,9 +489,9 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 	input := contract.Input
 	inputLen := uint64(len(input))
 	var (
-		op        OpCode
-		lastOp    OpCode
-		hasLastOp bool
+		op         OpCode
+		lastOp     OpCode
+		hasLastOp  bool
 		errMin     int
 		errCost    uint64
 		errJumpPC  int64
@@ -1251,7 +1360,7 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			stack.data = backing[:sp:stackLimit]
 			if dynamicEnergy {
 				in.rawEnergyUsed += inlineUsed
-				recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+				recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
 			}
 			return nil, nil
 		}
@@ -1278,10 +1387,12 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				in.opBaseAccum = 0
 			} else if hasLastOp {
 				in.currentOp = lastOp
+				in.energyErr = nil
 			}
 			return nil, newInvalidOpCodeError(op)
 		}
 		in.currentOp = op
+		in.energyErr = nil
 
 		if sp < operation.minStack {
 			return nil, newStackUnderflowError(operation.minStack, sp)
@@ -1300,17 +1411,16 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			} else if !contract.UseEnergy(operation.energyCost) {
 				return nil, newOutOfEnergyError(op, contract, operation.energyCost, 0, false)
 			}
-		} else {
-			// Dynamic-cost handlers populate energyErr through useEnergy. Clear a
-			// prior opcode's detail only for those handlers; fixed-cost opcodes
-			// never consult it.
-			in.energyErr = nil
 		}
 
 		ret, err := operation.execute(pc, in, contract, mem, stack)
 		if err != nil {
 			if dynamicEnergy {
-				recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+				if op == SELFDESTRUCT {
+					recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+				} else {
+					recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
+				}
 			}
 			if errors.Is(err, ErrOutOfEnergy) {
 				return nil, in.outOfEnergyError()
@@ -1319,7 +1429,11 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 		}
 		if op == RETURN || op == REVERT || op == SELFDESTRUCT {
 			if dynamicEnergy {
-				recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+				if op == SELFDESTRUCT {
+					recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+				} else {
+					recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
+				}
 			}
 			if op == REVERT {
 				return ret, ErrExecutionReverted
@@ -1343,7 +1457,7 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 	stack.data = backing[:sp:stackLimit]
 	if dynamicEnergy {
 		in.rawEnergyUsed += inlineUsed
-		recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+		recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
 	}
 	return nil, nil
 
@@ -1402,7 +1516,7 @@ errDynamicOOE:
 	if dynamicEnergy {
 		in.rawEnergyUsed += inlineUsed + errCost
 		in.rawEnergyUncharged += errCost
-		recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+		recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
 	}
 	in.energyErr = newOutOfEnergyError(op, contract, errCost, 0, false)
 	return nil, in.outOfEnergyError()
@@ -1417,8 +1531,1201 @@ errBadJump:
 	stack.data = backing[:sp:stackLimit]
 	if dynamicEnergy {
 		in.rawEnergyUsed += inlineUsed
-		recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+		recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
 	}
+	return nil, newInvalidJumpError(errJumpPC)
+}
+
+// runDynamicEnergy is Run's no-tracer, no-deadline inline fast execution loop
+// for penalized DynamicEnergy frames (in.factor > DynamicEnergyFactorDecimal).
+//
+// Precomputing scaled costs and penalties once at frame entry eliminates
+// per-opcode 64-bit divisions on all single-tier inline opcodes while keeping
+// exact single-floor dynamic-energy rounding, OOE rawEnergyUsed /
+// EnergyPenaltyTotal split, and ContractState feedback byte-for-byte identical
+// to the generic loop. Multi-part / memory-expanding opcodes drop to slowPath,
+// which runs in.useEnergy with incremental single-floor penalty accounting.
+func (in *Interpreter) runDynamicEnergy(contract *Contract, mem *Memory, stack *Stack, code []byte, codeLen uint64, table *JumpTable, cachedCS *types.ContractState, entrySeq uint64) ([]byte, error) {
+	if codeLen == 0 {
+		return nil, nil
+	}
+	pc := &stack.pc
+	pcVal := *pc
+	energy := contract.Energy
+	initialEnergy := energy
+	backing := stack.backing
+	sp := len(stack.data)
+	memBaseCost := uint64(0)
+	if in.tvmConfig.HigherLimitForMaxCpuTimeOfOneTx {
+		memBaseCost = EnergySpecial
+	}
+	shanghai := in.tvmConfig.Shanghai
+	constantinople := in.tvmConfig.Constantinople
+	jumpdests := contract.jumpdests
+	input := contract.Input
+	inputLen := uint64(len(input))
+
+	factor := in.factor
+	pen1 := applyDynamicEnergyPenalty(EnergyJumpDest, factor)
+	scaled1 := EnergyJumpDest + pen1
+	pen2 := applyDynamicEnergyPenalty(EnergyBase, factor)
+	scaled2 := EnergyBase + pen2
+	pen3 := applyDynamicEnergyPenalty(EnergyVeryLow, factor)
+	scaled3 := EnergyVeryLow + pen3
+	pen5 := applyDynamicEnergyPenalty(EnergyLow, factor)
+	scaled5 := EnergyLow + pen5
+	pen8 := applyDynamicEnergyPenalty(EnergyMid, factor)
+	scaled8 := EnergyMid + pen8
+	pen10 := applyDynamicEnergyPenalty(EnergyHigh, factor)
+	scaled10 := EnergyHigh + pen10
+	var penMem, scaledMem uint64
+	if memBaseCost > 0 {
+		penMem = applyDynamicEnergyPenalty(memBaseCost, factor)
+		scaledMem = memBaseCost + penMem
+	}
+
+	var (
+		op         OpCode
+		lastOp     OpCode
+		hasLastOp  bool
+		errMin     int
+		errCost    uint64
+		errPenalty uint64
+		errJumpPC  int64
+		inlineRaw  uint64
+		inlineUsed uint64
+	)
+
+	for pcVal < codeLen {
+		op = OpCode(code[pcVal])
+		switch op {
+		case PUSH0:
+			if !shanghai {
+				goto slowPath
+			}
+			if uint(sp) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < scaled2 {
+				errCost = EnergyBase
+				errPenalty = pen2
+				goto errOOE
+			}
+			energy -= scaled2
+			inlineRaw += EnergyBase
+			backing[sp] = uint256.Int{}
+			sp++
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case PUSH1:
+			if uint(sp) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			if pcVal+1 < codeLen {
+				backing[sp] = uint256.Int{uint64(code[pcVal+1])}
+			} else {
+				backing[sp] = uint256.Int{}
+			}
+			sp++
+			lastOp = op
+			hasLastOp = true
+			pcVal += 2
+			continue
+
+		case PUSH2:
+			if uint(sp) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			if pcVal+2 < codeLen {
+				backing[sp] = uint256.Int{uint64(code[pcVal+1])<<8 | uint64(code[pcVal+2])}
+			} else {
+				backing[sp].SetBytes(code[pcVal+1 : codeLen])
+			}
+			sp++
+			lastOp = op
+			hasLastOp = true
+			pcVal += 3
+			continue
+
+		case PUSH4:
+			if uint(sp) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			if pcVal+4 < codeLen {
+				backing[sp] = uint256.Int{uint64(binary.BigEndian.Uint32(code[pcVal+1 : pcVal+5]))}
+			} else {
+				backing[sp].SetBytes(code[pcVal+1 : codeLen])
+			}
+			sp++
+			lastOp = op
+			hasLastOp = true
+			pcVal += 5
+			continue
+
+		case PUSH3, PUSH5, PUSH6, PUSH7, PUSH8:
+			if uint(sp) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			size := uint64(op - PUSH0)
+			end := pcVal + 1 + size
+			if end > codeLen {
+				end = codeLen
+			}
+			var v uint64
+			for i := pcVal + 1; i < end; i++ {
+				v = (v << 8) | uint64(code[i])
+			}
+			backing[sp] = uint256.Int{v}
+			sp++
+			lastOp = op
+			hasLastOp = true
+			pcVal += size + 1
+			continue
+
+		case PUSH9, PUSH10, PUSH11, PUSH12, PUSH13, PUSH14, PUSH15, PUSH16,
+			PUSH17, PUSH18, PUSH19, PUSH20, PUSH21, PUSH22, PUSH23, PUSH24,
+			PUSH25, PUSH26, PUSH27, PUSH28, PUSH29, PUSH30, PUSH31, PUSH32:
+			if uint(sp) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			size := uint64(op - PUSH0)
+			end := pcVal + 1 + size
+			if end > codeLen {
+				end = codeLen
+			}
+			backing[sp].SetBytes(code[pcVal+1 : end])
+			sp++
+			lastOp = op
+			hasLastOp = true
+			pcVal += size + 1
+			continue
+
+		case DUP1, DUP2, DUP3, DUP4, DUP5, DUP6, DUP7, DUP8,
+			DUP9, DUP10, DUP11, DUP12, DUP13, DUP14, DUP15, DUP16:
+			n := int(op-DUP1) + 1
+			if sp < n {
+				errMin = n
+				goto errUnderflow
+			}
+			if uint(sp) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			backing[sp] = backing[sp-n]
+			sp++
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case SWAP1, SWAP2, SWAP3, SWAP4, SWAP5, SWAP6, SWAP7, SWAP8,
+			SWAP9, SWAP10, SWAP11, SWAP12, SWAP13, SWAP14, SWAP15, SWAP16:
+			n := int(op-SWAP1) + 1
+			if sp < n+1 {
+				errMin = n + 1
+				goto errUnderflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			top := sp - 1
+			backing[top], backing[top-n] = backing[top-n], backing[top]
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case JUMPDEST:
+			if energy < scaled1 {
+				errCost = EnergyJumpDest
+				errPenalty = pen1
+				goto errOOE
+			}
+			energy -= scaled1
+			inlineRaw += EnergyJumpDest
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case POP:
+			if sp < 1 {
+				errMin = 1
+				goto errUnderflow
+			}
+			if energy < scaled2 {
+				errCost = EnergyBase
+				errPenalty = pen2
+				goto errOOE
+			}
+			energy -= scaled2
+			inlineRaw += EnergyBase
+			sp--
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case ADD:
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			top := sp - 1
+			backing[top-1].Add(&backing[top], &backing[top-1])
+			sp = top
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case SUB:
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			top := sp - 1
+			backing[top-1].Sub(&backing[top], &backing[top-1])
+			sp = top
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case MUL:
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < scaled5 {
+				errCost = EnergyLow
+				errPenalty = pen5
+				goto errOOE
+			}
+			energy -= scaled5
+			inlineRaw += EnergyLow
+			top := sp - 1
+			backing[top-1].Mul(&backing[top], &backing[top-1])
+			sp = top
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case DIV:
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < scaled5 {
+				errCost = EnergyLow
+				errPenalty = pen5
+				goto errOOE
+			}
+			energy -= scaled5
+			inlineRaw += EnergyLow
+			top := sp - 1
+			y := &backing[top-1]
+			if y.IsZero() {
+				y.Clear()
+			} else {
+				y.Div(&backing[top], y)
+			}
+			sp = top
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case MOD:
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < scaled5 {
+				errCost = EnergyLow
+				errPenalty = pen5
+				goto errOOE
+			}
+			energy -= scaled5
+			inlineRaw += EnergyLow
+			top := sp - 1
+			y := &backing[top-1]
+			if y.IsZero() {
+				y.Clear()
+			} else {
+				y.Mod(&backing[top], y)
+			}
+			sp = top
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case AND:
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			top := sp - 1
+			backing[top-1].And(&backing[top], &backing[top-1])
+			sp = top
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case OR:
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			top := sp - 1
+			backing[top-1].Or(&backing[top], &backing[top-1])
+			sp = top
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case XOR:
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			top := sp - 1
+			backing[top-1].Xor(&backing[top], &backing[top-1])
+			sp = top
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case NOT:
+			if sp < 1 {
+				errMin = 1
+				goto errUnderflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			x := &backing[sp-1]
+			x.Not(x)
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case SHL:
+			if !constantinople {
+				goto slowPath
+			}
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			top := sp - 1
+			shift := &backing[top]
+			val := &backing[top-1]
+			if shift.LtUint64(256) {
+				val.Lsh(val, uint(shift.Uint64()))
+			} else {
+				val.Clear()
+			}
+			sp = top
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case SHR:
+			if !constantinople {
+				goto slowPath
+			}
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			top := sp - 1
+			shift := &backing[top]
+			val := &backing[top-1]
+			if shift.LtUint64(256) {
+				val.Rsh(val, uint(shift.Uint64()))
+			} else {
+				val.Clear()
+			}
+			sp = top
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case SAR:
+			if !constantinople {
+				goto slowPath
+			}
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			top := sp - 1
+			shift := &backing[top]
+			val := &backing[top-1]
+			if shift.GtUint64(255) {
+				if val.Sign() >= 0 {
+					val.Clear()
+				} else {
+					val.SetAllOne()
+				}
+			} else {
+				val.SRsh(val, uint(shift.Uint64()))
+			}
+			sp = top
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case ISZERO:
+			if sp < 1 {
+				errMin = 1
+				goto errUnderflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			x := &backing[sp-1]
+			if x.IsZero() {
+				x.SetOne()
+			} else {
+				x.Clear()
+			}
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case EQ:
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			top := sp - 1
+			y := &backing[top-1]
+			if backing[top].Eq(y) {
+				y.SetOne()
+			} else {
+				y.Clear()
+			}
+			sp = top
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case LT:
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			top := sp - 1
+			y := &backing[top-1]
+			if backing[top].Lt(y) {
+				y.SetOne()
+			} else {
+				y.Clear()
+			}
+			sp = top
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case GT:
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			top := sp - 1
+			y := &backing[top-1]
+			if backing[top].Gt(y) {
+				y.SetOne()
+			} else {
+				y.Clear()
+			}
+			sp = top
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case SLT:
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			top := sp - 1
+			y := &backing[top-1]
+			if backing[top].Slt(y) {
+				y.SetOne()
+			} else {
+				y.Clear()
+			}
+			sp = top
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case SGT:
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			top := sp - 1
+			y := &backing[top-1]
+			if backing[top].Sgt(y) {
+				y.SetOne()
+			} else {
+				y.Clear()
+			}
+			sp = top
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case JUMP:
+			if sp < 1 {
+				errMin = 1
+				goto errUnderflow
+			}
+			if energy < scaled8 {
+				errCost = EnergyMid
+				errPenalty = pen8
+				goto errOOE
+			}
+			energy -= scaled8
+			inlineRaw += EnergyMid
+			top := sp - 1
+			pos := &backing[top]
+			sp = top
+			if !pos.IsUint64() || pos.Uint64() > math.MaxInt32 {
+				errJumpPC = invalidJumpPCForError(pos)
+				goto errBadJump
+			}
+			dest := pos.Uint64()
+			if dest >= codeLen || !jumpdests.isSet(dest) {
+				errJumpPC = int64(int32(dest))
+				goto errBadJump
+			}
+			lastOp = op
+			hasLastOp = true
+			pcVal = dest
+			continue
+
+		case JUMPI:
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < scaled10 {
+				errCost = EnergyHigh
+				errPenalty = pen10
+				goto errOOE
+			}
+			energy -= scaled10
+			inlineRaw += EnergyHigh
+			top := sp - 1
+			pos := &backing[top]
+			cond := &backing[top-1]
+			sp = top - 1
+			if cond.IsZero() {
+				lastOp = op
+				hasLastOp = true
+				pcVal++
+				continue
+			}
+			if !pos.IsUint64() || pos.Uint64() > math.MaxInt32 {
+				errJumpPC = invalidJumpPCForError(pos)
+				goto errBadJump
+			}
+			dest := pos.Uint64()
+			if dest >= codeLen || !jumpdests.isSet(dest) {
+				errJumpPC = int64(int32(dest))
+				goto errBadJump
+			}
+			lastOp = op
+			hasLastOp = true
+			pcVal = dest
+			continue
+
+		case MLOAD:
+			if sp < 1 {
+				errMin = 1
+				goto errUnderflow
+			}
+			x := &backing[sp-1]
+			if x.IsUint64() {
+				off := x.Uint64()
+				if off <= tvmMemoryLimit-32 && off+32 <= uint64(len(mem.store)) {
+					if in.energyErr != nil {
+						in.energyErr = nil
+					}
+					if memBaseCost > 0 {
+						if energy < scaledMem {
+							errCost = memBaseCost
+							errPenalty = penMem
+							goto errDynamicOOE
+						}
+						energy -= scaledMem
+						inlineRaw += memBaseCost
+					}
+					x.SetBytes32(mem.store[off : off+32])
+					lastOp = op
+					hasLastOp = true
+					pcVal++
+					continue
+				}
+			}
+			goto slowPath
+
+		case MSTORE:
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			top := sp - 1
+			offWord := &backing[top]
+			if offWord.IsUint64() {
+				off := offWord.Uint64()
+				if off <= tvmMemoryLimit-32 && off+32 <= uint64(len(mem.store)) {
+					if in.energyErr != nil {
+						in.energyErr = nil
+					}
+					if memBaseCost > 0 {
+						if energy < scaledMem {
+							errCost = memBaseCost
+							errPenalty = penMem
+							goto errDynamicOOE
+						}
+						energy -= scaledMem
+						inlineRaw += memBaseCost
+					}
+					backing[top-1].PutUint256(mem.store[off : off+32])
+					sp = top - 1
+					lastOp = op
+					hasLastOp = true
+					pcVal++
+					continue
+				}
+			}
+			goto slowPath
+
+		case CALLDATALOAD:
+			if sp < 1 {
+				errMin = 1
+				goto errUnderflow
+			}
+			if energy < scaled3 {
+				errCost = EnergyVeryLow
+				errPenalty = pen3
+				goto errOOE
+			}
+			energy -= scaled3
+			inlineRaw += EnergyVeryLow
+			x := &backing[sp-1]
+			if x.IsUint64() {
+				off := x.Uint64()
+				if off <= inputLen && inputLen-off >= 32 {
+					x.SetBytes32(input[off : off+32])
+				} else if off < inputLen {
+					var data [32]byte
+					copy(data[:], input[off:])
+					x.SetBytes32(data[:])
+				} else {
+					x.Clear()
+				}
+			} else {
+				x.Clear()
+			}
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case CALLDATASIZE:
+			if uint(sp) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < scaled2 {
+				errCost = EnergyBase
+				errPenalty = pen2
+				goto errOOE
+			}
+			energy -= scaled2
+			inlineRaw += EnergyBase
+			backing[sp] = uint256.Int{inputLen}
+			sp++
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case CODESIZE:
+			if uint(sp) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < scaled2 {
+				errCost = EnergyBase
+				errPenalty = pen2
+				goto errOOE
+			}
+			energy -= scaled2
+			inlineRaw += EnergyBase
+			backing[sp] = uint256.Int{codeLen}
+			sp++
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case RETURNDATASIZE:
+			if uint(sp) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < scaled2 {
+				errCost = EnergyBase
+				errPenalty = pen2
+				goto errOOE
+			}
+			energy -= scaled2
+			inlineRaw += EnergyBase
+			backing[sp] = uint256.Int{uint64(len(in.returnData))}
+			sp++
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case PC:
+			if uint(sp) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < scaled2 {
+				errCost = EnergyBase
+				errPenalty = pen2
+				goto errOOE
+			}
+			energy -= scaled2
+			inlineRaw += EnergyBase
+			backing[sp] = uint256.Int{pcVal}
+			sp++
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case MSIZE:
+			if uint(sp) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < scaled2 {
+				errCost = EnergyBase
+				errPenalty = pen2
+				goto errOOE
+			}
+			energy -= scaled2
+			inlineRaw += EnergyBase
+			backing[sp] = uint256.Int{uint64(len(mem.store))}
+			sp++
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case GAS:
+			if uint(sp) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < scaled2 {
+				errCost = EnergyBase
+				errPenalty = pen2
+				goto errOOE
+			}
+			energy -= scaled2
+			inlineRaw += EnergyBase
+			backing[sp] = uint256.Int{energy}
+			sp++
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case CALLVALUE:
+			if uint(sp) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < scaled2 {
+				errCost = EnergyBase
+				errPenalty = pen2
+				goto errOOE
+			}
+			energy -= scaled2
+			inlineRaw += EnergyBase
+			backing[sp] = uint256.Int{uint64(contract.Value)}
+			sp++
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case CALLER:
+			if uint(sp) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < scaled2 {
+				errCost = EnergyBase
+				errPenalty = pen2
+				goto errOOE
+			}
+			energy -= scaled2
+			inlineRaw += EnergyBase
+			backing[sp] = addressToUint256(contract.Caller)
+			sp++
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case ADDRESS:
+			if uint(sp) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < scaled2 {
+				errCost = EnergyBase
+				errPenalty = pen2
+				goto errOOE
+			}
+			energy -= scaled2
+			inlineRaw += EnergyBase
+			backing[sp] = addressToUint256WithMode(contract.Address, in.tvmConfig.MultiSign)
+			sp++
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case STOP:
+			in.currentOp = STOP
+			in.energyErr = nil
+			contract.Energy = energy
+			inlineUsed = initialEnergy - energy
+			contract.EnergyUsed += inlineUsed
+			in.rawEnergyUsed += inlineRaw
+			in.tvm.EnergyPenaltyTotal += inlineUsed - inlineRaw
+			*pc = pcVal
+			stack.data = backing[:sp:stackLimit]
+			recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
+			return nil, nil
+		}
+
+	slowPath:
+		operation := &table[op]
+		contract.Energy = energy
+		inlineUsed = initialEnergy - energy
+		contract.EnergyUsed += inlineUsed
+		in.rawEnergyUsed += inlineRaw
+		in.tvm.EnergyPenaltyTotal += inlineUsed - inlineRaw
+		in.opBaseAccum = 0
+		in.opPenaltyCharged = 0
+		*pc = pcVal
+		stack.data = backing[:sp:stackLimit]
+		if operation.execute == nil {
+			if isForkGatedOpcode(op) {
+				in.currentOp = op
+				in.energyErr = nil
+				in.opBaseAccum = 0
+			} else if hasLastOp {
+				in.currentOp = lastOp
+				in.energyErr = nil
+			}
+			return nil, newInvalidOpCodeError(op)
+		}
+		in.currentOp = op
+		in.energyErr = nil
+
+		if sp < operation.minStack {
+			return nil, newStackUnderflowError(operation.minStack, sp)
+		}
+		if sp > operation.maxInputStack {
+			return nil, newStackOverflowError()
+		}
+		if in.readOnly && operation.writes {
+			return nil, ErrWriteProtection
+		}
+		if operation.energyCost > 0 {
+			if !in.useEnergy(contract, operation.energyCost) {
+				return nil, in.outOfEnergyError()
+			}
+		}
+
+		ret, err := operation.execute(pc, in, contract, mem, stack)
+		if err != nil {
+			if op == SELFDESTRUCT {
+				recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+			} else {
+				recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
+			}
+			if errors.Is(err, ErrOutOfEnergy) {
+				return nil, in.outOfEnergyError()
+			}
+			return nil, err
+		}
+		if op == RETURN || op == REVERT || op == SELFDESTRUCT {
+			if op == SELFDESTRUCT {
+				recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+			} else {
+				recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
+			}
+			if op == REVERT {
+				return ret, ErrExecutionReverted
+			}
+			return ret, nil
+		}
+		pcVal = *pc + 1
+		energy = contract.Energy
+		initialEnergy = energy
+		inlineRaw = 0
+		sp = len(stack.data)
+		hasLastOp = false
+	}
+	if hasLastOp {
+		in.currentOp = lastOp
+		in.energyErr = nil
+	}
+	contract.Energy = energy
+	inlineUsed = initialEnergy - energy
+	contract.EnergyUsed += inlineUsed
+	in.rawEnergyUsed += inlineRaw
+	in.tvm.EnergyPenaltyTotal += inlineUsed - inlineRaw
+	*pc = pcVal
+	stack.data = backing[:sp:stackLimit]
+	recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
+	return nil, nil
+
+errUnderflow:
+	in.currentOp = op
+	in.energyErr = nil
+	contract.Energy = energy
+	inlineUsed = initialEnergy - energy
+	contract.EnergyUsed += inlineUsed
+	in.rawEnergyUsed += inlineRaw
+	in.tvm.EnergyPenaltyTotal += inlineUsed - inlineRaw
+	*pc = pcVal
+	stack.data = backing[:sp:stackLimit]
+	return nil, newStackUnderflowError(errMin, sp)
+
+errOverflow:
+	in.currentOp = op
+	in.energyErr = nil
+	contract.Energy = energy
+	inlineUsed = initialEnergy - energy
+	contract.EnergyUsed += inlineUsed
+	in.rawEnergyUsed += inlineRaw
+	in.tvm.EnergyPenaltyTotal += inlineUsed - inlineRaw
+	*pc = pcVal
+	stack.data = backing[:sp:stackLimit]
+	return nil, newStackOverflowError()
+
+errOOE:
+	in.currentOp = op
+	contract.Energy = energy
+	inlineUsed = initialEnergy - energy
+	contract.EnergyUsed += inlineUsed
+	in.rawEnergyUsed += inlineRaw + errCost
+	in.rawEnergyUncharged += errCost
+	in.tvm.EnergyPenaltyTotal += inlineUsed - inlineRaw
+	*pc = pcVal
+	stack.data = backing[:sp:stackLimit]
+	{
+		opErr := newOutOfEnergyError(op, contract, errCost, errPenalty, true)
+		in.energyErr = opErr
+		return nil, opErr
+	}
+
+errDynamicOOE:
+	in.currentOp = op
+	contract.Energy = energy
+	inlineUsed = initialEnergy - energy
+	contract.EnergyUsed += inlineUsed
+	in.rawEnergyUsed += inlineRaw + errCost
+	in.rawEnergyUncharged += errCost
+	in.tvm.EnergyPenaltyTotal += inlineUsed - inlineRaw
+	*pc = pcVal
+	stack.data = backing[:sp:stackLimit]
+	recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
+	in.energyErr = newOutOfEnergyError(op, contract, errCost, errPenalty, true)
+	return nil, in.outOfEnergyError()
+
+errBadJump:
+	in.currentOp = op
+	in.energyErr = nil
+	contract.Energy = energy
+	inlineUsed = initialEnergy - energy
+	contract.EnergyUsed += inlineUsed
+	in.rawEnergyUsed += inlineRaw
+	in.tvm.EnergyPenaltyTotal += inlineUsed - inlineRaw
+	*pc = pcVal
+	stack.data = backing[:sp:stackLimit]
+	recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
 	return nil, newInvalidJumpError(errJumpPC)
 }
 

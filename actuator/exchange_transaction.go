@@ -5,14 +5,67 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/core/types"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
+
+type exchangeTransactionValidation struct {
+	ctx                *Context
+	state              *state.StateDB
+	tx                 *types.Transaction
+	contract           *contractpb.ExchangeTransactionContract
+	ownerAddr          common.Address
+	exchangeID         int64
+	firstTokenID       []byte
+	secondTokenID      []byte
+	firstTokenBalance  int64
+	secondTokenBalance int64
+	firstIsSell        bool
+	receive            int64
+	balanceLimit       int64
+	allowSameTokenName bool
+	allowStrictMath    bool
+	harden             bool
+}
+
+func (v *exchangeTransactionValidation) matchesCtx(ctx *Context) bool {
+	return v.ctx == ctx &&
+		ctx != nil &&
+		v.state == ctx.State &&
+		ctx.State != nil &&
+		v.tx != nil &&
+		v.tx == ctx.Tx &&
+		v.contract != nil &&
+		ctx.DynProps != nil &&
+		v.balanceLimit == ctx.DynProps.ExchangeBalanceLimit() &&
+		v.allowSameTokenName == ctx.DynProps.AllowSameTokenName() &&
+		v.allowStrictMath == ctx.DynProps.AllowStrictMath() &&
+		v.harden == ctx.DynProps.AllowHardenExchangeCalculation()
+}
+
+func (v *exchangeTransactionValidation) matchesExchange(ex *corepb.Exchange) bool {
+	return ex != nil &&
+		v.exchangeID == ex.ExchangeId &&
+		v.firstTokenBalance == ex.FirstTokenBalance &&
+		v.secondTokenBalance == ex.SecondTokenBalance &&
+		bytes.Equal(v.firstTokenID, ex.FirstTokenId) &&
+		bytes.Equal(v.secondTokenID, ex.SecondTokenId)
+}
+
+func (v *exchangeTransactionValidation) reset() {
+	*v = exchangeTransactionValidation{}
+}
 
 // ExchangeTransactionActuator handles ExchangeTransactionContract (type 44).
 // It executes a swap using the Bancor connector-weight formula implemented in
 // exchangeProcessor, mirroring java-tron's ExchangeTransactionActuator +
 // ExchangeProcessor.
-type ExchangeTransactionActuator struct{}
+type ExchangeTransactionActuator struct {
+	validated exchangeTransactionValidation
+}
 
 func (a *ExchangeTransactionActuator) getContract(ctx *Context) (*contractpb.ExchangeTransactionContract, error) {
 	return decodedContract[*contractpb.ExchangeTransactionContract](ctx, "ExchangeTransactionContract")
@@ -21,6 +74,7 @@ func (a *ExchangeTransactionActuator) getContract(ctx *Context) (*contractpb.Exc
 // Validate checks all preconditions for an ExchangeTransaction swap.
 // Mirrors ExchangeTransactionActuator.validate() in java-tron.
 func (a *ExchangeTransactionActuator) Validate(ctx *Context) error {
+	a.validated.reset()
 	c, err := a.getContract(ctx)
 	if err != nil {
 		return err
@@ -40,7 +94,8 @@ func (a *ExchangeTransactionActuator) Validate(ctx *Context) error {
 	if err := validateExchangeTokenID(ctx, c.TokenId, "token id"); err != nil {
 		return err
 	}
-	if !bytes.Equal(ex.FirstTokenId, c.TokenId) && !bytes.Equal(ex.SecondTokenId, c.TokenId) {
+	firstIsSell := bytes.Equal(ex.FirstTokenId, c.TokenId)
+	if !firstIsSell && !bytes.Equal(ex.SecondTokenId, c.TokenId) {
 		return errors.New("token is not in exchange")
 	}
 	// tokenQuant > 0 (java line 178-180).
@@ -58,7 +113,7 @@ func (a *ExchangeTransactionActuator) Validate(ctx *Context) error {
 
 	// Work out which side is the sell side and determine balances.
 	var sellBalance, buyBalance int64
-	if bytes.Equal(ex.FirstTokenId, c.TokenId) {
+	if firstIsSell {
 		sellBalance = ex.FirstTokenBalance
 		buyBalance = ex.SecondTokenBalance
 	} else {
@@ -68,6 +123,7 @@ func (a *ExchangeTransactionActuator) Validate(ctx *Context) error {
 
 	// Pool balance cap (java line 191-197).
 	balanceLimit := ctx.DynProps.ExchangeBalanceLimit()
+	allowStrictMath := ctx.DynProps.AllowStrictMath()
 	harden := ctx.DynProps.AllowHardenExchangeCalculation()
 	newSellBalance, err := exchangeAdd(sellBalance, c.Quant, harden)
 	if err != nil {
@@ -85,7 +141,7 @@ func (a *ExchangeTransactionActuator) Validate(ctx *Context) error {
 	// Bancor quote — note this uses a throwaway processor since Validate must
 	// not mutate any persisted state (java calls exchangeCapsule.transaction(..)
 	// which mutates a local copy that is discarded on return).
-	anotherTokenQuant, err := exchangeQuote(sellBalance, buyBalance, c.Quant, ctx.DynProps.AllowStrictMath(), harden)
+	anotherTokenQuant, err := exchangeQuote(sellBalance, buyBalance, c.Quant, allowStrictMath, harden)
 	if err != nil {
 		return err
 	}
@@ -97,54 +153,121 @@ func (a *ExchangeTransactionActuator) Validate(ctx *Context) error {
 	if anotherTokenQuant < c.Expected {
 		return errors.New("token required must greater than expected")
 	}
+	a.validated = exchangeTransactionValidation{
+		ctx:                ctx,
+		state:              ctx.State,
+		tx:                 ctx.Tx,
+		contract:           c,
+		ownerAddr:          ownerAddr,
+		exchangeID:         ex.ExchangeId,
+		firstTokenID:       ex.FirstTokenId,
+		secondTokenID:      ex.SecondTokenId,
+		firstTokenBalance:  ex.FirstTokenBalance,
+		secondTokenBalance: ex.SecondTokenBalance,
+		firstIsSell:        firstIsSell,
+		receive:            anotherTokenQuant,
+		balanceLimit:       balanceLimit,
+		allowSameTokenName: ctx.DynProps.AllowSameTokenName(),
+		allowStrictMath:    allowStrictMath,
+		harden:             harden,
+	}
 	return nil
 }
 
 // Execute performs the Bancor swap: sells Quant of TokenId, receives the other token.
 func (a *ExchangeTransactionActuator) Execute(ctx *Context) (*Result, error) {
-	c, err := a.getContract(ctx)
-	if err != nil {
-		return nil, err
+	plan := a.validated
+	a.validated.reset()
+
+	var (
+		c         *contractpb.ExchangeTransactionContract
+		ownerAddr common.Address
+		err       error
+	)
+	ctxMatch := plan.matchesCtx(ctx)
+	if ctxMatch {
+		c = plan.contract
+		ownerAddr = plan.ownerAddr
+	} else {
+		c, err = a.getContract(ctx)
+		if err != nil {
+			return nil, err
+		}
+		ownerAddr, err = checkedAddress(c.OwnerAddress, "ownerAddress")
+		if err != nil {
+			return nil, err
+		}
 	}
-	ownerAddr, err := checkedAddress(c.OwnerAddress, "ownerAddress")
-	if err != nil {
-		return nil, err
-	}
+
+	// Always reload live exchange state so snapshot reverts or replacement
+	// writes with equal journal lengths can never consume or overwrite stale reserves.
 	ex := readExchangeForCurrentFork(ctx, c.ExchangeId)
 	if ex == nil {
 		return nil, errors.New("exchange not found")
 	}
 
-	var sellBalance, buyBalance int64
-	var buyTokenId []byte
-	if bytes.Equal(ex.FirstTokenId, c.TokenId) {
-		sellBalance = ex.FirstTokenBalance
-		buyBalance = ex.SecondTokenBalance
-		buyTokenId = ex.SecondTokenId
-	} else {
-		sellBalance = ex.SecondTokenBalance
-		buyBalance = ex.FirstTokenBalance
-		buyTokenId = ex.FirstTokenId
-	}
-
-	// Fresh processor per execution — supply state is never shared.
 	harden := ctx.DynProps.AllowHardenExchangeCalculation()
-	receive, err := exchangeQuote(sellBalance, buyBalance, c.Quant, ctx.DynProps.AllowStrictMath(), harden)
-	if err != nil {
-		return nil, err
-	}
-	if receive < c.Expected {
-		return nil, errors.New("exchange transaction: receive amount below expected")
+	var (
+		buyTokenID  []byte
+		firstIsSell bool
+		receive     int64
+	)
+	if ctxMatch && plan.matchesExchange(ex) {
+		firstIsSell = plan.firstIsSell
+		if firstIsSell {
+			buyTokenID = ex.SecondTokenId
+		} else {
+			buyTokenID = ex.FirstTokenId
+		}
+		receive = plan.receive
+	} else {
+		if err := validateExchangeTokenID(ctx, c.TokenId, "token id"); err != nil {
+			return nil, err
+		}
+		firstIsSell = bytes.Equal(ex.FirstTokenId, c.TokenId)
+		if !firstIsSell && !bytes.Equal(ex.SecondTokenId, c.TokenId) {
+			return nil, errors.New("token is not in exchange")
+		}
+		if ex.FirstTokenBalance == 0 || ex.SecondTokenBalance == 0 {
+			return nil, errors.New("Token balance in exchange is equal with 0,the exchange has been closed")
+		}
+		var sellBalance, buyBalance int64
+		if firstIsSell {
+			sellBalance = ex.FirstTokenBalance
+			buyBalance = ex.SecondTokenBalance
+			buyTokenID = ex.SecondTokenId
+		} else {
+			sellBalance = ex.SecondTokenBalance
+			buyBalance = ex.FirstTokenBalance
+			buyTokenID = ex.FirstTokenId
+		}
+		newSellBalance, err := exchangeAdd(sellBalance, c.Quant, harden)
+		if err != nil {
+			return nil, err
+		}
+		balanceLimit := ctx.DynProps.ExchangeBalanceLimit()
+		if newSellBalance > balanceLimit {
+			return nil, fmt.Errorf("token balance must less than %d", balanceLimit)
+		}
+
+		// Fresh processor per execution — supply state is never shared.
+		receive, err = exchangeQuote(sellBalance, buyBalance, c.Quant, ctx.DynProps.AllowStrictMath(), harden)
+		if err != nil {
+			return nil, err
+		}
+		if receive < c.Expected {
+			return nil, errors.New("exchange transaction: receive amount below expected")
+		}
 	}
 
 	if err := deductToken(ctx, ownerAddr, c.TokenId, c.Quant); err != nil {
 		return nil, err
 	}
-	if err := transferToken(ctx, ownerAddr, buyTokenId, receive); err != nil {
+	if err := transferToken(ctx, ownerAddr, buyTokenID, receive); err != nil {
 		return nil, err
 	}
 
-	if bytes.Equal(ex.FirstTokenId, c.TokenId) {
+	if firstIsSell {
 		if ex.FirstTokenBalance, err = exchangeAdd(ex.FirstTokenBalance, c.Quant, harden); err != nil {
 			return nil, err
 		}

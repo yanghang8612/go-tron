@@ -1,6 +1,9 @@
 package vm
 
 import (
+	"errors"
+
+	"github.com/holiman/uint256"
 	tcommon "github.com/tronprotocol/go-tron/common"
 )
 
@@ -14,6 +17,7 @@ type ScopeContext struct {
 	Stack    *Stack
 	Contract *Contract
 
+	tvm     *TVM
 	storage func(tcommon.Hash) tcommon.Hash
 }
 
@@ -21,10 +25,16 @@ type ScopeContext struct {
 // or the zero hash when no storage reader is wired (e.g. a synthetic scope in a
 // unit test).
 func (s *ScopeContext) StorageAt(key tcommon.Hash) tcommon.Hash {
-	if s == nil || s.storage == nil {
+	if s == nil {
 		return tcommon.Hash{}
 	}
-	return s.storage(key)
+	if s.storage != nil {
+		return s.storage(key)
+	}
+	if s.tvm == nil || s.tvm.StateDB == nil || s.Contract == nil {
+		return tcommon.Hash{}
+	}
+	return tvmTraceStateReader{tvm: s.tvm}.GetStorageAt(s.Contract.Address, key)
 }
 
 // Tracer mirrors go-ethereum's vm.EVMLogger (the EIP-3155 hook set), adapted to
@@ -93,6 +103,49 @@ type PrecompileTracer interface {
 	MarkPrecompileFrame()
 }
 
+// TraceAllStackWords instructs the interpreter to copy the entire operand stack
+// into the pre-execute snapshot passed to CaptureState.
+const TraceAllStackWords = -1
+
+// StepTraceCapability is an optional extension interface allowing built-in or
+// performance-sensitive tracers to skip per-opcode CaptureState/pre-stack work
+// when they only observe frame hooks or a subset of opcodes.
+//
+// Tracers implementing StepTraceCapability guarantee they do not retain the
+// *ScopeContext or *Stack pointers after CaptureState/CaptureFault/CaptureStepBegin
+// returns, enabling frame-local scratch reuse without per-opcode heap allocations.
+// Tracers that do not implement this interface keep full per-opcode tracing with
+// freshly allocated ScopeContext and Stack snapshots.
+type StepTraceCapability interface {
+	// NeedsStepTrace reports whether the tracer observes any per-opcode steps.
+	NeedsStepTrace() bool
+	// NeedsOpStep reports whether CaptureState must be invoked for op.
+	NeedsOpStep(op OpCode) bool
+	// PreStackWords returns how many top-of-stack words CaptureState needs for
+	// op: 0 skips stack cloning, k > 0 copies at most the top k words, and
+	// TraceAllStackWords (-1) copies the full stack.
+	PreStackWords(op OpCode) int
+}
+
+// TwoPhaseStepTracer is an optional extension interface for step loggers (such
+// as StructLogger) that record opcodes in strict execution order across nested
+// CALL/CREATE frames. For nested-frame opcodes, the interpreter calls
+// CaptureStepBegin before entering the child frame and CaptureStepEnd once the
+// opcode returns with its final energy cost and error.
+type TwoPhaseStepTracer interface {
+	CaptureStepBegin(pc uint64, op OpCode, energy uint64, scope *ScopeContext, rData []byte, depth int) int
+	CaptureStepEnd(slot int, cost uint64, err error)
+}
+
+func isNestedFrameOpcode(op OpCode) bool {
+	switch op {
+	case CALL, CALLCODE, DELEGATECALL, STATICCALL, CALLTOKEN, CREATE, CREATE2:
+		return true
+	default:
+		return false
+	}
+}
+
 type tvmTraceStateReader struct {
 	tvm *TVM
 }
@@ -149,27 +202,74 @@ func (in *Interpreter) newScope(mem *Memory, stack *Stack, contract *Contract) *
 		Memory:   mem,
 		Stack:    stack,
 		Contract: contract,
-		storage: func(key tcommon.Hash) tcommon.Hash {
-			if in.tvm == nil || in.tvm.StateDB == nil {
-				return tcommon.Hash{}
-			}
-			if val, exists := in.tvm.lookupLegacyStorage(contract.Address, key); exists {
-				return val
-			}
-			if in.tvm.cfg.OptimizeStorage {
-				value, _ := in.tvm.StateDB.GetStateStrict(contract.Address, key)
-				return value
-			}
-			return in.tvm.StateDB.GetState(contract.Address, key)
-		},
+		tvm:      in.tvm,
 	}
 }
 
-// traceState is the single CaptureState callsite used by the Run loop, both for
-// the per-opcode step and for the pre-execute fault returns. It wires the live
-// return-data buffer and the current depth into the hook.
+// traceState is the CaptureState (+ CaptureFault on err != nil) callsite used
+// by the Run loop for single-phase steps and pre-execute fault returns. Normal
+// REVERT returns err == nil from opRevert and therefore does not fire
+// CaptureFault, matching go-ethereum EVMLogger semantics.
 func (in *Interpreter) traceState(tracer Tracer, pc uint64, op OpCode, gas, cost uint64, mem *Memory, stack *Stack, contract *Contract, err error) {
-	tracer.CaptureState(pc, op, gas, cost, in.newScope(mem, stack, contract), in.returnData, in.traceDepth(), err)
+	scope := in.newScope(mem, stack, contract)
+	depth := in.traceDepth()
+	tracer.CaptureState(pc, op, gas, cost, scope, in.returnData, depth, err)
+	if err != nil && !errors.Is(err, ErrTraceTimeout) {
+		tracer.CaptureFault(pc, op, gas, cost, scope, depth, err)
+	}
+}
+
+// tracePreExecuteFault dispatches pre-execute fault hooks (invalid opcode,
+// stack underflow/overflow, write protection, static out-of-energy, CPU timeout).
+//
+// CaptureFault always fires whenever tracer != nil (except on RPC-side
+// ErrTraceTimeout cancellation) regardless of NeedsStepTrace/NeedsOpStep, while
+// CaptureState honors the step capability filter. For non-capability tracers
+// (capTracer == nil), stack is cloned so retained *Stack pointers survive
+// defer releaseExecutionStack(stack) after Run returns; capability tracers
+// reuse the frame-local scratchScope.
+func (in *Interpreter) tracePreExecuteFault(
+	tracer Tracer,
+	capTracer StepTraceCapability,
+	needsStep bool,
+	scratchScope *ScopeContext,
+	pc uint64,
+	op OpCode,
+	gas, cost uint64,
+	mem *Memory,
+	stack *Stack,
+	contract *Contract,
+	err error,
+) {
+	if tracer == nil {
+		return
+	}
+	if capTracer != nil {
+		depth := in.traceDepth()
+		if needsStep && capTracer.NeedsOpStep(op) {
+			var stateStack *Stack
+			var view Stack
+			preWords := capTracer.PreStackWords(op)
+			switch {
+			case preWords == 0:
+				stateStack = nil
+			case preWords > 0 && len(stack.data) > preWords:
+				view.data = stack.data[len(stack.data)-preWords:]
+				stateStack = &view
+			default:
+				stateStack = stack
+			}
+			*scratchScope = ScopeContext{Memory: mem, Stack: stateStack, Contract: contract, tvm: in.tvm}
+			tracer.CaptureState(pc, op, gas, cost, scratchScope, in.returnData, depth, err)
+		}
+		if !errors.Is(err, ErrTraceTimeout) {
+			*scratchScope = ScopeContext{Memory: mem, Stack: stack, Contract: contract, tvm: in.tvm}
+			tracer.CaptureFault(pc, op, gas, cost, scratchScope, depth, err)
+		}
+		return
+	}
+	preStack := &Stack{data: append([]uint256.Int(nil), stack.data...)}
+	in.traceState(tracer, pc, op, gas, cost, mem, preStack, contract, err)
 }
 
 // captureFrameStart dispatches the outer-frame CaptureStart vs the nested-frame
