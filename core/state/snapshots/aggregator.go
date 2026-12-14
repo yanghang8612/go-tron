@@ -966,15 +966,50 @@ func sameEventLogRefsUpTo(a, b *Manifest, maxBlock uint64) bool {
 	return true
 }
 
+func readVerifiedLegacyEventStateBoundaryFromDB(reader ethdb.KeyValueReader) (uint64, error) {
+	if reader == nil {
+		return 0, nil
+	}
+	snapBlock, present, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(reader, rawdb.StageSnapshotBuild, func(n uint64) (common.Hash, bool, error) {
+		return readSnapshotCanonicalBlockHashStrict(reader, n)
+	})
+	if err != nil {
+		return 0, fmt.Errorf("snapshots: %w", err)
+	}
+	if !present || snapBlock == 0 {
+		return 0, nil
+	}
+	return snapBlock, nil
+}
+
 func verifyLiveEventSourceHashesFromDB(reader ethdb.KeyValueReader, live *Manifest, maxBlock uint64) (bool, error) {
+	return verifyLiveEventSourceHashesFromDBFrom(reader, live, 1, maxBlock)
+}
+
+func verifyLiveEventSourceHashesFromDBFrom(reader ethdb.KeyValueReader, live *Manifest, fromBlock, maxBlock uint64) (bool, error) {
 	if live == nil {
 		return false, nil
 	}
+	if fromBlock == 0 {
+		fromBlock = 1
+	}
+	// Always enforce revocable StageSnapshotBuild authority across every
+	// intersecting unanchored legacy payload in [1, maxBlock], even when an
+	// already-authenticated anchored prefix up to fromBlock-1 is reused.
+	if legacyMax := maxUnanchoredEventLogEndUpTo(live, maxBlock); legacyMax > 0 {
+		boundary, err := readVerifiedLegacyEventStateBoundaryFromDB(reader)
+		if err != nil {
+			return false, err
+		}
+		if boundary == 0 || legacyMax > boundary {
+			return false, nil
+		}
+	}
 	for i := range live.Segments {
 		ref := live.Segments[i]
-		// Authenticate EVERY payload intersecting [1, maxBlock], including
-		// wider payloads whose ToTxNum extends beyond maxBlock.
-		if ref.Kind != SegmentEventLog || ref.normalizedDataset() != SegmentDatasetEventLog || ref.FromTxNum > maxBlock {
+		// Authenticate EVERY anchored payload intersecting [fromBlock, maxBlock],
+		// including wider payloads whose ToTxNum extends beyond maxBlock.
+		if ref.Kind != SegmentEventLog || ref.normalizedDataset() != SegmentDatasetEventLog || ref.FromTxNum > maxBlock || ref.ToTxNum < fromBlock {
 			continue
 		}
 		if ref.SourceBlockHash == "" {
@@ -984,7 +1019,7 @@ func verifyLiveEventSourceHashesFromDB(reader ethdb.KeyValueReader, live *Manife
 		if err != nil {
 			return false, nil
 		}
-		gotHash, ok, err := rawdb.ReadBlockHashByNumberStrict(reader, ref.ToTxNum)
+		gotHash, ok, err := readSnapshotCanonicalBlockHashStrict(reader, ref.ToTxNum)
 		if err != nil {
 			return false, err
 		}
@@ -1076,6 +1111,20 @@ func writeEventLogBuildStageUpToMonotonicForDirValidatedObservedMode(db any, dir
 	if err != nil || !ok {
 		return 0, nil, err
 	}
+	// Short-circuit genuine no-op writes BEFORE source authentication so
+	// repeated reconciliations do not re-read historical terminal blocks under
+	// locks. Return (0, nil, nil) so callers never record an unauthenticated
+	// live manifest into their verified-prefix cache.
+	existing, exists, err := rawdb.ReadStageProgressRow(reader, row.Stage)
+	if err != nil {
+		return 0, nil, err
+	}
+	if exists && existing.BlockNum > row.BlockNum {
+		return 0, nil, nil
+	}
+	if exists && existing.BlockNum == row.BlockNum && existing.HasBlockHash == row.HasBlockHash && existing.BlockHash == row.BlockHash {
+		return 0, nil, nil
+	}
 	// Require source authentication on every event-stage advancement: skip only
 	// when the caller ALREADY authenticated manifest up to row.BlockNum AND the
 	// live manifest holds identical anchored refs with no revocable legacy refs.
@@ -1091,16 +1140,6 @@ func writeEventLogBuildStageUpToMonotonicForDirValidatedObservedMode(db any, dir
 		if verifyErr != nil || !verified {
 			return 0, nil, verifyErr
 		}
-	}
-	existing, exists, err := rawdb.ReadStageProgressRow(reader, row.Stage)
-	if err != nil {
-		return 0, nil, err
-	}
-	if exists && existing.BlockNum > row.BlockNum {
-		return row.BlockNum, liveManifest, nil
-	}
-	if exists && existing.BlockNum == row.BlockNum && existing.HasBlockHash == row.HasBlockHash && existing.BlockHash == row.BlockHash {
-		return row.BlockNum, liveManifest, nil
 	}
 	if dir != "" {
 		// Reconfirm snapshot root directory durability before persisting

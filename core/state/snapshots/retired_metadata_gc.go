@@ -51,6 +51,32 @@ type retiredMetadataSweepResult struct {
 	root            os.FileInfo
 	removedPaths    []string
 	requiredParents map[string]os.FileInfo
+	physPaths       map[string]string
+}
+
+func segmentRefMultisetsEqual(a, b []SegmentRef) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	counts := make(map[SegmentRef]int, len(a))
+	for _, r := range a {
+		counts[r]++
+	}
+	for _, r := range b {
+		n := counts[r]
+		if n <= 0 {
+			return false
+		}
+		if n == 1 {
+			delete(counts, r)
+		} else {
+			counts[r] = n - 1
+		}
+	}
+	return len(counts) == 0
 }
 
 type retiredMetadataSweepFS struct {
@@ -121,8 +147,9 @@ func (r *Runner) integrateWithRetiredMetadataSweepOptions(ctx context.Context, a
 			return reconciled, nil
 		}
 		// If reconciliation adopted a newer/divergent disk generation instead of
-		// sweep's detached manifest, do not advance the cursor or report removals.
-		if reconciled != sweepBase && (reconciled == nil || sweepBase == nil || len(reconciled.Retired) != len(sweepBase.Retired)) {
+		// sweep's detached manifest, verify exact retired multiset equality before
+		// committing removal counts or advancing the sweep cursor.
+		if reconciled != sweepBase && (reconciled == nil || sweepBase == nil || !segmentRefMultisetsEqual(reconciled.Retired, sweepBase.Retired)) {
 			sweep.Manifest = old
 			sweep.Next = r.retiredMetadataCursor
 			sweep.Removed = 0
@@ -158,6 +185,12 @@ func (r *Runner) integrateWithRetiredMetadataSweepOptions(ctx context.Context, a
 			for _, relPath := range sweep.removedPaths {
 				if activeDisk != nil {
 					if _, active := activeDisk[relPath]; active {
+						valid = false
+						break
+					}
+				}
+				if wantPhys := sweep.physPaths[relPath]; wantPhys != "" {
+					if _, _, postPhys, pErr := resolveValidatedSnapshotPath(canonRoot, relPath); pErr != nil || postPhys != wantPhys {
 						valid = false
 						break
 					}
@@ -235,6 +268,7 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 	}
 	missingByPath := make(map[string]bool, len(chunks))
 	parentsByPath := make(map[string][]string, len(chunks))
+	physPathByRel := make(map[string]string)
 	parentCache := make(map[string]os.FileInfo, len(chunks))
 	probeCount := 0
 	probeMissingWithParents := func(relPath string) (bool, []string, error) {
@@ -262,12 +296,15 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 		if !os.IsNotExist(err) {
 			return false, nil, nil
 		}
-		parents, ok := retiredMetadataParentsPresent(ctx, dir, relPath, fs.lstat, parentCache)
+		parents, physPath, ok := retiredMetadataParentsPresent(ctx, dir, canonRoot, relPath, fs.lstat, parentCache)
 		if err := ctx.Err(); err != nil {
 			return false, nil, err
 		}
 		if !ok {
 			return false, nil, nil
+		}
+		if physPath != "" {
+			physPathByRel[relPath] = physPath
 		}
 		return true, parents, nil
 	}
@@ -460,17 +497,43 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 			requiredParents[parent] = parentCache[parent]
 		}
 	}
-	// Persist unlinks in every containing directory BEFORE forgetting missing
-	// retired metadata so a crash cannot resurrect an un-synced nested entry
-	// after its retired tracking row has been dropped.
+	// Persist unlinks in every containing physical directory BEFORE forgetting
+	// missing retired metadata so a crash cannot resurrect an un-synced entry
+	// after its retired tracking row has been dropped. Documented external
+	// storage tier symlinks (e.g. history -> /cold/gtron/history) sync their
+	// authenticated physical target directory, deduplicated via os.SameFile.
 	syncDirFn := fs.syncDir
 	if syncDirFn == nil {
 		syncDirFn = syncSnapshotOutputDirHook
 	}
 	syncDirSet := make(map[string]string, len(missingByPath))
+	var syncedDirInfos []os.FileInfo
 	for relPath := range missingByPath {
-		containDir := filepath.Dir(filepath.Join(dir, filepath.FromSlash(relPath)))
-		canonContainDir := filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(relPath)))
+		var containDir, canonContainDir string
+		if physPath := physPathByRel[relPath]; physPath != "" {
+			containDir = filepath.Clean(filepath.Dir(physPath))
+			canonContainDir = containDir
+		} else {
+			containDir = filepath.Clean(filepath.Dir(filepath.Join(dir, filepath.FromSlash(relPath))))
+			canonContainDir = filepath.Clean(filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(relPath))))
+		}
+		if _, seen := syncDirSet[containDir]; seen {
+			continue
+		}
+		info := parentCache[containDir]
+		if info != nil {
+			dup := false
+			for _, prev := range syncedDirInfos {
+				if os.SameFile(prev, info) {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			syncedDirInfos = append(syncedDirInfos, info)
+		}
 		syncDirSet[containDir] = canonContainDir
 	}
 	syncDirs := make([]string, 0, len(syncDirSet))
@@ -483,17 +546,18 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 			return retiredMetadataSweepResult{Manifest: old, Next: cursor, Scanned: result.Scanned}, err
 		}
 		canonContainDir := syncDirSet[syncDir]
+		observedGen, hadPending := observePendingDeletedDirSyncGen(canonRoot, canonContainDir)
 		if err := syncDirFn(syncDir); err != nil {
 			recordPendingDeletedDirSyncWithInfo(canonRoot, map[string]os.FileInfo{canonContainDir: parentCache[syncDir]}, canonContainDir)
 			result.Next = cursor
 			result.Deferred = retiredMetadataDeferredSnapshotRoot
 			return result, nil
 		}
-		clearPendingDeletedDirSync(canonRoot, canonContainDir)
+		clearPendingDeletedDirSyncIfGen(canonRoot, canonContainDir, observedGen, hadPending)
 	}
-	// Detect a root replacement/unmount, parent replacement, candidate
-	// recreation during syncDir, or newly acquired pending pin before
-	// forgetting retired metadata.
+	// Detect a root replacement/unmount, parent replacement, tier symlink
+	// retargeting, candidate recreation during syncDir, or newly acquired
+	// pending pin before forgetting retired metadata.
 	finalRoot, err := fs.lstat(dir)
 	if err != nil || finalRoot == nil || !finalRoot.IsDir() || finalRoot.Mode()&os.ModeSymlink != 0 || !os.SameFile(rootInfo, finalRoot) {
 		result.Next = cursor
@@ -516,9 +580,21 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 		removedPaths = append(removedPaths, relPath)
 	}
 	sort.Strings(removedPaths)
+	var sweepPhysPaths map[string]string
 	for _, relPath := range removedPaths {
 		if err := ctx.Err(); err != nil {
 			return retiredMetadataSweepResult{Manifest: old, Next: cursor, Scanned: result.Scanned}, err
+		}
+		if wantPhys := physPathByRel[relPath]; wantPhys != "" {
+			if _, _, postPhys, pErr := resolveValidatedSnapshotPath(canonRoot, relPath); pErr != nil || postPhys != wantPhys {
+				result.Next = cursor
+				result.Deferred = retiredMetadataDeferredSnapshotRoot
+				return result, nil
+			}
+			if sweepPhysPaths == nil {
+				sweepPhysPaths = make(map[string]string)
+			}
+			sweepPhysPaths[relPath] = wantPhys
 		}
 		if hasCompetingPendingPin(canonRoot, relPath, nil, 0) {
 			result.Next = cursor
@@ -534,6 +610,7 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 	}
 	result.removedPaths = removedPaths
 	result.requiredParents = requiredParents
+	result.physPaths = sweepPhysPaths
 
 	remove := make(map[int]struct{}, plannedRemovals)
 	for _, chunk := range chunks {
@@ -658,35 +735,71 @@ func publishedRetiredMetadataLeasePresent(dir string, fs retiredMetadataSweepFS)
 	return false
 }
 
-func retiredMetadataParentsPresent(ctx context.Context, root, rel string, lstat func(string) (os.FileInfo, error), cache map[string]os.FileInfo) ([]string, bool) {
+func retiredMetadataParentsPresent(ctx context.Context, root, canonRoot, rel string, lstat func(string) (os.FileInfo, error), cache map[string]os.FileInfo) ([]string, string, bool) {
 	var checked []string
+	var resolvedPhysPath string
 	parent := filepath.Dir(filepath.FromSlash(rel))
 	for parent != "." && parent != string(filepath.Separator) {
 		if ctx.Err() != nil {
-			return nil, false
+			return nil, "", false
 		}
 		abs := filepath.Join(root, parent)
 		if info, ok := cache[abs]; ok {
 			if info == nil {
-				return nil, false
+				return nil, "", false
 			}
 			checked = append(checked, abs)
 			parent = filepath.Dir(parent)
 			continue
 		}
 		info, err := lstat(abs)
-		if err != nil || info == nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return nil, false
+		if err != nil || info == nil {
+			return nil, "", false
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			// Documented external storage tiers (e.g. state-snapshots/history ->
+			// /cold/gtron/history or state-snapshots/log -> /cold/gtron/log) are
+			// directory symlinks outside canonRoot. Authenticate via
+			// resolveValidatedSnapshotPath (which rejects intra-root symlink
+			// aliases, dangling symlinks, and non-directory targets) and bind
+			// the real physical containing directory instead of rejecting.
+			if resolvedPhysPath == "" {
+				_, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, rel)
+				if pathErr != nil {
+					return nil, "", false
+				}
+				resolvedPhysPath = physPath
+			}
+			physDir := filepath.Clean(filepath.Dir(resolvedPhysPath))
+			physInfo, cachedPhys := cache[physDir]
+			if !cachedPhys {
+				var pErr error
+				physInfo, pErr = lstat(physDir)
+				if pErr != nil || physInfo == nil || !physInfo.IsDir() || physInfo.Mode()&os.ModeSymlink != 0 {
+					return nil, "", false
+				}
+				cache[physDir] = physInfo
+			}
+			checked = append(checked, physDir)
+			next := filepath.Dir(parent)
+			if next == parent {
+				return nil, "", false
+			}
+			parent = next
+			continue
+		}
+		if !info.IsDir() {
+			return nil, "", false
 		}
 		cache[abs] = info
 		checked = append(checked, abs)
 		next := filepath.Dir(parent)
 		if next == parent {
-			return nil, false
+			return nil, "", false
 		}
 		parent = next
 	}
-	return checked, true
+	return checked, resolvedPhysPath, true
 }
 
 type retiredMetadataSweepChunk struct {

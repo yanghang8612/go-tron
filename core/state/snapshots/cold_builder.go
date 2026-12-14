@@ -2101,38 +2101,57 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 						return evErr
 					}
 					if hasEventRow {
-						// Always authenticate ALL supporting event refs covering
-						// [1..eventRow.BlockNum] on current (never assuming
-						// sameEventLogRefsUpTo(manifest, current) implies prior
-						// authentication when reconcileIntegrateBaseManifest may
-						// have adopted an unverified replacement prefix!).
-						var eventVerified bool
-						if r.cfg.EventLogIndependentFrontier {
-							evPolicy := eventCanonicalScopePolicy{
-								verify:              canonicalEventLogTerminalVerifier(r.chain, evSourceCap),
-								legacyStateBoundary: newLazyLegacyEventStateBoundary(r.chain, evSourceCap),
+						existingEv, hasExistingEv, readEvErr := rawdb.ReadStageProgressRow(chainDB, eventRow.Stage)
+						if readEvErr != nil {
+							return readEvErr
+						}
+						isNoOpEv := hasExistingEv && (existingEv.BlockNum > eventRow.BlockNum ||
+							(existingEv.BlockNum == eventRow.BlockNum && existingEv.HasBlockHash == eventRow.HasBlockHash && existingEv.BlockHash == eventRow.BlockHash))
+						if !isNoOpEv {
+							// Authenticate ALL supporting event refs covering
+							// [1..eventRow.BlockNum] on current, reusing a positively
+							// authenticated unchanged prefix bound to canonical stage
+							// hash and exact refs while always revalidating revocable
+							// legacy StageSnapshotBuild authority when unanchored refs
+							// are present.
+							var eventVerified bool
+							if r.cfg.EventLogIndependentFrontier {
+								evPolicy := eventCanonicalScopePolicy{
+									verify:              canonicalEventLogTerminalVerifier(r.chain, evSourceCap),
+									legacyStateBoundary: newLazyLegacyEventStateBoundary(r.chain, evSourceCap),
+								}
+								verifyFrom, vfErr := r.verifiedEventLogPrefixStart(chainDB, current, eventRow.BlockNum, 0, evPolicy.legacyStateBoundary)
+								if vfErr != nil {
+									return vfErr
+								}
+								eventVerified, evErr = verifyManifestEventSourceRefsWithPolicy(current, verifyFrom, eventRow.BlockNum, evPolicy)
+							} else {
+								verifyFrom, vfErr := r.verifiedEventLogPrefixStart(chainDB, current, eventRow.BlockNum, 0, func() (uint64, error) {
+									return readVerifiedLegacyEventStateBoundaryFromDB(chainDB)
+								})
+								if vfErr != nil {
+									return vfErr
+								}
+								eventVerified, evErr = verifyLiveEventSourceHashesFromDBFrom(chainDB, current, verifyFrom, eventRow.BlockNum)
 							}
-							eventVerified, evErr = verifyManifestEventSourceRefsWithPolicy(current, 1, eventRow.BlockNum, evPolicy)
-						} else {
-							eventVerified, evErr = verifyLiveEventSourceHashesFromDB(chainDB, current, eventRow.BlockNum)
-						}
-						if evErr != nil {
-							return evErr
-						}
-						if eventVerified {
-							sameEvRefs := sameEventLogRefsUpTo(manifest, current, eventRow.BlockNum)
-							// Sync root directory on ANY manifest replacement (even
-							// same-generation replacements with altered refs) before
-							// advancing the monotonic event-log build stage row.
-							if current.Generation != manifest.Generation || !sameEvRefs || !segmentRefSlicesEqual(current.Segments, manifest.Segments) {
-								if err := syncSnapshotOutputDirWithSync(r.cfg.Dir, filepath.Join(r.cfg.Dir, ManifestFile), nil); err != nil {
+							if evErr != nil {
+								return evErr
+							}
+							if eventVerified {
+								sameEvRefs := sameEventLogRefsUpTo(manifest, current, eventRow.BlockNum)
+								// Sync root directory on ANY manifest replacement (even
+								// same-generation replacements with altered refs) before
+								// advancing the monotonic event-log build stage row.
+								if current.Generation != manifest.Generation || !sameEvRefs || !segmentRefSlicesEqual(current.Segments, manifest.Segments) {
+									if err := syncSnapshotOutputDirWithSync(r.cfg.Dir, filepath.Join(r.cfg.Dir, ManifestFile), nil); err != nil {
+										return err
+									}
+								}
+								if err := writeEventLogBuildStageRowMonotonicLocked(chainDB, eventRow); err != nil {
 									return err
 								}
+								r.recordVerifiedEventLogPrefix(eventRow.BlockNum, collectEventLogRefsUpTo(current, eventRow.BlockNum))
 							}
-							if err := writeEventLogBuildStageRowMonotonicLocked(chainDB, eventRow); err != nil {
-								return err
-							}
-							r.recordVerifiedEventLogPrefix(eventRow.BlockNum, collectEventLogRefsUpTo(current, eventRow.BlockNum))
 						}
 					}
 				}
@@ -3168,7 +3187,7 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 		// if reconcileIntegrateBaseManifest adopted a replacement manifest with
 		// changed event refs in [1, preEventBlock], discard the prefix hint so
 		// the full supporting prefix is re-authenticated against canonical hashes.
-		if r.cfg.EventLogIndependentFrontier && preEventOK && preEventBlock > 0 && plan.event != nil && plan.event.from == preEventBlock+1 &&
+		if preEventOK && preEventBlock > 0 && plan.event != nil && plan.event.from == preEventBlock+1 &&
 			sameEventLogRefsUpTo(manifest, updated, preEventBlock) {
 			verifiedPrefix = preEventBlock
 		}
@@ -3349,6 +3368,45 @@ func (r *Runner) reconcileEventLogBuildStage(manifest *Manifest) error {
 	return r.reconcileEventLogBuildStageWithHint(manifest, false, 0)
 }
 
+func (r *Runner) verifiedEventLogPrefixStart(chainDB ethdb.KeyValueReader, manifest *Manifest, targetBlock, hint uint64, legacyBoundary func() (uint64, error)) (uint64, error) {
+	if r == nil || manifest == nil || targetBlock == 0 {
+		return 1, nil
+	}
+	prefix := hint
+	if prefix == 0 {
+		r.verifiedEventLogPrefixMu.Lock()
+		prefix = r.verifiedEventLogPrefixBlock
+		r.verifiedEventLogPrefixMu.Unlock()
+	}
+	if prefix == 0 || prefix > targetBlock || !r.matchesVerifiedEventLogPrefix(manifest, prefix) {
+		return 1, nil
+	}
+	// Legacy unanchored payloads rely on revocable StageSnapshotBuild
+	// authority: always re-query legacyBoundary before reusing any cached
+	// prefix that includes unanchored payloads.
+	if legacyMax := maxUnanchoredEventLogEndUpTo(manifest, prefix); legacyMax > 0 {
+		if legacyBoundary == nil {
+			return 1, nil
+		}
+		boundary, bErr := legacyBoundary()
+		if bErr != nil {
+			return 1, bErr
+		}
+		if boundary < legacyMax {
+			return 1, nil
+		}
+	}
+	existing, exists, readErr := rawdb.ReadStageProgressRow(chainDB, rawdb.StageSnapshotEventLogBuild)
+	if readErr != nil || !exists || !existing.HasBlockHash || existing.BlockNum != prefix {
+		return 1, nil
+	}
+	curHash, present, hashErr := canonicalEventSourceHash(r.chain, prefix)
+	if hashErr != nil || !present || curHash != existing.BlockHash {
+		return 1, nil
+	}
+	return prefix + 1, nil
+}
+
 func (r *Runner) reconcileEventLogBuildStageWithHint(manifest *Manifest, skipIfStageMatches bool, verifiedPrefix uint64) error {
 	if r == nil || !r.cfg.BuildEventLogs || manifest == nil {
 		return nil
@@ -3379,35 +3437,20 @@ func (r *Runner) reconcileEventLogBuildStageWithHint(manifest *Manifest, skipIfS
 			verify:              canonicalEventLogTerminalVerifier(r.chain, cap),
 			legacyStateBoundary: newLazyLegacyEventStateBoundary(r.chain, cap),
 		}
-		verifyFrom := uint64(1)
-		if verifiedPrefix > 0 && verifiedPrefix <= targetBlock && r.matchesVerifiedEventLogPrefix(manifest, verifiedPrefix) {
-			// Legacy unanchored payloads rely on revocable StageSnapshotBuild
-			// authority: always re-query policy.legacyStateBoundary() before
-			// reusing any cached prefix that includes unanchored payloads.
-			legacyOK := true
-			if legacyMax := maxUnanchoredEventLogEndUpTo(manifest, verifiedPrefix); legacyMax > 0 {
-				boundary, bErr := policy.legacyStateBoundary()
-				if bErr != nil {
-					return bErr
-				}
-				legacyOK = boundary >= legacyMax
-			}
-			if legacyOK {
-				existing, exists, readErr := rawdb.ReadStageProgressRow(chainDB, rawdb.StageSnapshotEventLogBuild)
-				if readErr == nil && exists && existing.HasBlockHash && existing.BlockNum == verifiedPrefix {
-					curHash, present, hashErr := canonicalEventSourceHash(r.chain, verifiedPrefix)
-					if hashErr == nil && present && curHash == existing.BlockHash {
-						verifyFrom = verifiedPrefix + 1
-					}
-				}
-			}
+		verifyFrom, err := r.verifiedEventLogPrefixStart(chainDB, manifest, targetBlock, verifiedPrefix, policy.legacyStateBoundary)
+		if err != nil {
+			return err
 		}
 		verified, err := verifyManifestEventSourceRefsWithPolicy(manifest, verifyFrom, targetBlock, policy)
 		if err != nil || !verified {
 			return err
 		}
 		writtenBlock, liveAuth, err := writeEventLogBuildStageUpToMonotonicForDirValidatedObservedMode(chainDB, r.cfg.Dir, manifest, cap, true, func(live *Manifest, liveTarget uint64) (bool, error) {
-			return verifyManifestEventSourceRefsWithPolicy(live, 1, liveTarget, policy)
+			liveFrom, lfErr := r.verifiedEventLogPrefixStart(chainDB, live, liveTarget, verifiedPrefix, policy.legacyStateBoundary)
+			if lfErr != nil {
+				return false, lfErr
+			}
+			return verifyManifestEventSourceRefsWithPolicy(live, liveFrom, liveTarget, policy)
 		})
 		if err != nil {
 			return err
@@ -3417,7 +3460,44 @@ func (r *Runner) reconcileEventLogBuildStageWithHint(manifest *Manifest, skipIfS
 		}
 		return nil
 	}
-	return writeEventLogBuildStageMonotonicForDir(chainDB, r.cfg.Dir, manifest)
+	if skipIfStageMatches {
+		row, ok, err := eventLogBuildStageProgress(chainDB, manifest)
+		if err == nil && ok {
+			existing, exists, readErr := rawdb.ReadStageProgressRow(chainDB, rawdb.StageSnapshotEventLogBuild)
+			if readErr == nil && exists && existing.BlockNum == row.BlockNum && existing.HasBlockHash && existing.BlockHash == row.BlockHash {
+				return nil
+			}
+		}
+	}
+	targetBlock, hasTarget := eventLogBuildBlockFromManifestUpTo(manifest, ^uint64(0))
+	if !hasTarget {
+		return nil
+	}
+	legacyBoundary := func() (uint64, error) {
+		return readVerifiedLegacyEventStateBoundaryFromDB(chainDB)
+	}
+	verifyFrom, err := r.verifiedEventLogPrefixStart(chainDB, manifest, targetBlock, verifiedPrefix, legacyBoundary)
+	if err != nil {
+		return err
+	}
+	verified, err := verifyLiveEventSourceHashesFromDBFrom(chainDB, manifest, verifyFrom, targetBlock)
+	if err != nil || !verified {
+		return err
+	}
+	writtenBlock, liveAuth, err := writeEventLogBuildStageUpToMonotonicForDirValidatedObservedMode(chainDB, r.cfg.Dir, manifest, ^uint64(0), true, func(live *Manifest, liveTarget uint64) (bool, error) {
+		liveFrom, lfErr := r.verifiedEventLogPrefixStart(chainDB, live, liveTarget, verifiedPrefix, legacyBoundary)
+		if lfErr != nil {
+			return false, lfErr
+		}
+		return verifyLiveEventSourceHashesFromDBFrom(chainDB, live, liveFrom, liveTarget)
+	})
+	if err != nil {
+		return err
+	}
+	if writtenBlock > 0 && liveAuth != nil {
+		r.recordVerifiedEventLogPrefix(writtenBlock, collectEventLogRefsUpTo(liveAuth, writtenBlock))
+	}
+	return nil
 }
 
 func nextColdSidecarManifestGap(refs []SegmentRef, fromBlock, toBlock, batchBlocks uint64) (coldSidecarBlockRange, bool) {

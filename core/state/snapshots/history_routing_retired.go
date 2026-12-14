@@ -102,11 +102,11 @@ type protectedRoutingLeaf struct {
 	info     os.FileInfo
 }
 
-func verifyProtectedRoutingLeaves(leaves []protectedRoutingLeaf) ([]os.FileInfo, bool) {
+func verifyProtectedRoutingLeaves(leaves []protectedRoutingLeaf) (*snapshotFileIdentitySet, bool) {
 	if len(leaves) == 0 {
 		return nil, true
 	}
-	freshInfos := make([]os.FileInfo, 0, len(leaves))
+	freshSet := &snapshotFileIdentitySet{}
 	for _, leaf := range leaves {
 		protectedManifestCacheLeafStats.Add(1)
 		curInfo, lErr := os.Lstat(leaf.physPath)
@@ -128,9 +128,9 @@ func verifyProtectedRoutingLeaves(leaves []protectedRoutingLeaf) ([]os.FileInfo,
 		if !snapshotFileIdentityMatches(leaf.fp, snapshotFileFingerprint(curInfo)) {
 			return nil, false
 		}
-		freshInfos = append(freshInfos, curInfo)
+		freshSet.add(curInfo)
 	}
-	return freshInfos, true
+	return freshSet, true
 }
 
 const historyRoutingRetiredScanLimit = 2048
@@ -326,6 +326,10 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 		result.Deferred = true
 		return result, e
 	}
+	protectedLeafIDs := &snapshotFileIdentitySet{}
+	for _, leaf := range protectedLeaves {
+		protectedLeafIDs.add(leaf.info)
+	}
 	if len(candidates) > 0 {
 		if err := syncSnapshotDir(canonRoot); err != nil {
 			result.Deferred = true
@@ -388,14 +392,9 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 		}
 		// Reject filesystem aliases (e.g. case-insensitive FS or hardlinks)
 		// matching any protected routing/same-basename leaf.
-		aliased := false
-		for _, leaf := range protectedLeaves {
-			if leaf.info != nil && os.SameFile(before, leaf.info) {
-				aliased = true
-				break
-			}
-		}
-		if aliased {
+		// Reject filesystem aliases (e.g. case-insensitive FS or hardlinks)
+		// matching any protected routing/same-basename leaf in O(1).
+		if protectedLeafIDs.contains(before) {
 			continue
 		}
 		f, e := os.Open(physPath)
@@ -442,7 +441,7 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 		currentParent, de := os.Lstat(filepath.Join(dir, "history"))
 		manifestInfoAfter, mie := os.Lstat(filepath.Join(canonRoot, ManifestFile))
 		dirsOK, bindErr := verifyProtectedDirBindings(canonRoot, protectedBindings)
-		freshLeafInfos, leavesOK := verifyProtectedRoutingLeaves(protectedLeaves)
+		freshLeafSet, leavesOK := verifyProtectedRoutingLeaves(protectedLeaves)
 		if re != nil || de != nil || mie != nil || bindErr != nil || !dirsOK || !leavesOK ||
 			!os.SameFile(root, currentRoot) || !os.SameFile(parent, currentParent) ||
 			!snapshotFileIdentityMatches(manifestBeforeFP, snapshotFileFingerprint(manifestInfoAfter)) {
@@ -453,10 +452,14 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 					loopErr = err
 					break
 				}
+				// Under exclusive retirement + publication admission, Phase 2 has
+				// already authenticated all protectedBindings and protectedLeaves
+				// as a batch; for subsequent candidates keep checks strictly O(1).
 				if i > 0 {
-					var leavesStillOK bool
-					freshLeafInfos, leavesStillOK = verifyProtectedRoutingLeaves(protectedLeaves)
-					if !leavesStillOK {
+					curRoot, rErr := os.Lstat(dir)
+					curManifest, mErr := os.Lstat(filepath.Join(canonRoot, ManifestFile))
+					if rErr != nil || mErr != nil || !os.SameFile(root, curRoot) ||
+						!snapshotFileIdentityMatches(manifestBeforeFP, snapshotFileFingerprint(curManifest)) {
 						result.Deferred = true
 						break
 					}
@@ -465,7 +468,7 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 				after, lErr := os.Lstat(r.physPath)
 				if curPathErr != nil || curPhys != r.physPath || lErr != nil ||
 					!snapshotFileIdentityMatches(r.beforeFP, snapshotFileFingerprint(after)) ||
-					fileInfoMatchesAny(after, freshLeafInfos) {
+					freshLeafSet.contains(after) {
 					result.Deferred = true
 					break
 				}
@@ -1071,7 +1074,7 @@ func attemptRemoveUnreferencedBuiltOutputsBatchWithStatus(dir string, manifest *
 		if phase2OK && !verifyProtectedManifestBatchStillValidLocked(canonRoot, batchSnap) {
 			phase2OK = false
 		}
-		protInfosByBase := make(map[string][]os.FileInfo, len(touchedBases))
+		protSetsByBase := make(map[string]*snapshotFileIdentitySet, len(touchedBases))
 		if phase2OK {
 			sharedDirCache := make(map[string]string, 16)
 			for baseKey := range touchedBases {
@@ -1083,7 +1086,14 @@ func attemptRemoveUnreferencedBuiltOutputsBatchWithStatus(dir string, manifest *
 						break
 					}
 					if len(infos) > 0 {
-						protInfosByBase[baseKey] = append(protInfosByBase[baseKey], infos...)
+						set := protSetsByBase[baseKey]
+						if set == nil {
+							set = &snapshotFileIdentitySet{}
+							protSetsByBase[baseKey] = set
+						}
+						for _, info := range infos {
+							set.add(info)
+						}
 					}
 				}
 				if pubBP := batchIndex.pubPathsByBase[baseKey]; len(pubBP) > 0 {
@@ -1094,7 +1104,14 @@ func attemptRemoveUnreferencedBuiltOutputsBatchWithStatus(dir string, manifest *
 						break
 					}
 					if len(infos) > 0 {
-						protInfosByBase[baseKey] = append(protInfosByBase[baseKey], infos...)
+						set := protSetsByBase[baseKey]
+						if set == nil {
+							set = &snapshotFileIdentitySet{}
+							protSetsByBase[baseKey] = set
+						}
+						for _, info := range infos {
+							set.add(info)
+						}
 					}
 				}
 			}
@@ -1105,9 +1122,9 @@ func attemptRemoveUnreferencedBuiltOutputsBatchWithStatus(dir string, manifest *
 			}
 			batchBlocked = true
 		} else {
-			// Phase 3: Tight per-candidate final identity + alias check + os.Remove.
+			// Phase 3: Tight per-candidate O(1) generation + identity + alias check + os.Remove.
 			for i, r := range ready {
-				if i > 0 && !verifyProtectedManifestBatchStillValidLocked(canonRoot, batchSnap) {
+				if i > 0 && !verifyProtectedManifestBatchFastLocked(canonRoot, batchSnap) {
 					for j := i; j < len(ready); j++ {
 						outcomes[ready[j].p.idx] = builtOutputReclaimRetry
 					}
@@ -1138,7 +1155,7 @@ func attemptRemoveUnreferencedBuiltOutputsBatchWithStatus(dir string, manifest *
 					outcomes[r.p.idx] = builtOutputReclaimRetry
 					continue
 				}
-				if fileInfoMatchesAny(finalInfo, protInfosByBase[r.baseKey]) {
+				if protSetsByBase[r.baseKey].contains(finalInfo) {
 					// Case-insensitive filesystem alias or hardlink to a protected file.
 					outcomes[r.p.idx] = builtOutputReclaimDone
 					continue
@@ -1411,6 +1428,10 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 	if ok, e := protectPublishedRoutingObjects(ctx, canonRoot, candidates, candBasenames, protectedPhys, protDirCache, &protectedBindings, &protectedLeaves, seenProtectedLeaves); e != nil || !ok {
 		return result, e
 	}
+	protectedLeafIDs := &snapshotFileIdentitySet{}
+	for _, leaf := range protectedLeaves {
+		protectedLeafIDs.add(leaf.info)
+	}
 	if len(candidates) > 0 {
 		if err := syncSnapshotDir(canonRoot); err != nil {
 			return result, err
@@ -1464,14 +1485,9 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 		if !before.Mode().IsRegular() || before.Size() < 8 || uint64(before.Size()) != ref.Size {
 			continue
 		}
-		aliased := false
-		for _, leaf := range protectedLeaves {
-			if leaf.info != nil && os.SameFile(before, leaf.info) {
-				aliased = true
-				break
-			}
-		}
-		if aliased {
+		// Reject filesystem aliases (e.g. case-insensitive FS or hardlinks)
+		// matching any protected routing/same-basename leaf in O(1).
+		if protectedLeafIDs.contains(before) {
 			continue
 		}
 		f, e := os.Open(physPath)
@@ -1515,7 +1531,7 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 		currentParent, de := os.Lstat(histDir)
 		manifestInfoAfter, mie := os.Lstat(filepath.Join(canonRoot, ManifestFile))
 		dirsOK, bindErr := verifyProtectedDirBindings(canonRoot, protectedBindings)
-		freshLeafInfos, leavesOK := verifyProtectedRoutingLeaves(protectedLeaves)
+		freshLeafSet, leavesOK := verifyProtectedRoutingLeaves(protectedLeaves)
 		if re == nil && de == nil && mie == nil && bindErr == nil && dirsOK && leavesOK &&
 			os.SameFile(root, currentRoot) && os.SameFile(parent, currentParent) &&
 			snapshotFileIdentityMatches(manifestBeforeFP, snapshotFileFingerprint(manifestInfoAfter)) {
@@ -1524,10 +1540,14 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 					loopErr = err
 					break
 				}
+				// Phase 2 already batch-authenticated all protectedBindings and
+				// protectedLeaves under exclusive retirement + publication locks;
+				// keep per-candidate checks O(1).
 				if i > 0 {
-					var leavesStillOK bool
-					freshLeafInfos, leavesStillOK = verifyProtectedRoutingLeaves(protectedLeaves)
-					if !leavesStillOK {
+					curRoot, rErr := os.Lstat(dir)
+					curManifest, mErr := os.Lstat(filepath.Join(canonRoot, ManifestFile))
+					if rErr != nil || mErr != nil || !os.SameFile(root, curRoot) ||
+						!snapshotFileIdentityMatches(manifestBeforeFP, snapshotFileFingerprint(curManifest)) {
 						break
 					}
 				}
@@ -1535,7 +1555,7 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 				after, lErr := os.Lstat(r.physPath)
 				if curPathErr != nil || curPhys != r.physPath || lErr != nil ||
 					!snapshotFileIdentityMatches(r.beforeFP, snapshotFileFingerprint(after)) ||
-					fileInfoMatchesAny(after, freshLeafInfos) {
+					freshLeafSet.contains(after) {
 					break
 				}
 				physDir := filepath.Clean(filepath.Dir(r.physPath))

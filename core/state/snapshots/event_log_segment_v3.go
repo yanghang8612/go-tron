@@ -332,34 +332,52 @@ func (r eventLogV3ChainReader) IterateEventLogs(fromBlock, toBlock uint64, filte
 }
 
 func BuildEventLogV4SegmentFromChain(chain *rawdb.ChainDB, dir, relPath string, fromBlock, toBlock uint64) (SegmentRef, error) {
-	return buildEventLogV4SegmentFromChainWithScope(chain, dir, relPath, fromBlock, toBlock, nil)
+	return buildEventLogVersionSegmentFromChainWithScope(chain, dir, relPath, fromBlock, toBlock, EventLogSegmentV4Version, nil)
 }
 
 func buildEventLogV4SegmentFromChainWithScope(chain *rawdb.ChainDB, dir, relPath string, fromBlock, toBlock uint64, ownerScope *pendingOutputScope) (SegmentRef, error) {
-	if chain == nil {
-		return SegmentRef{}, errors.New("snapshots: nil chain database")
-	}
-	return buildAnchoredEventLogFromChain(chain, toBlock, func() (SegmentRef, error) {
-		return buildEventLogVersionChainReplayWithScope(chain, dir, relPath, fromBlock, toBlock, EventLogSegmentV4Version, ownerScope)
-	})
+	return buildEventLogVersionSegmentFromChainWithScope(chain, dir, relPath, fromBlock, toBlock, EventLogSegmentV4Version, ownerScope)
 }
 
 func BuildEventLogV5SegmentFromChain(chain *rawdb.ChainDB, dir, relPath string, fromBlock, toBlock uint64) (SegmentRef, error) {
-	if chain == nil {
-		return SegmentRef{}, errors.New("snapshots: nil chain database")
-	}
-	return buildAnchoredEventLogFromChain(chain, toBlock, func() (SegmentRef, error) {
-		return buildEventLogV5ChainReplay(chain, dir, relPath, fromBlock, toBlock)
-	})
+	return buildEventLogVersionSegmentFromChainWithScope(chain, dir, relPath, fromBlock, toBlock, EventLogSegmentV5Version, nil)
 }
 
 func BuildEventLogV6SegmentFromChain(chain *rawdb.ChainDB, dir, relPath string, fromBlock, toBlock uint64) (SegmentRef, error) {
+	return buildEventLogVersionSegmentFromChainWithScope(chain, dir, relPath, fromBlock, toBlock, EventLogSegmentV6Version, nil)
+}
+
+// buildEventLogVersionSegmentFromChainWithScope owns a temporary
+// pendingOutputScope at the outer chain-builder boundary whenever ownerScope is
+// nil so newly created content-addressed segments remain pinned and slot-backed
+// through CheckEventLogSegment, DB snapshot close, AND final terminal source-hash
+// revalidation, reclaiming newly created outputs on every unsuccessful return.
+func buildEventLogVersionSegmentFromChainWithScope(chain *rawdb.ChainDB, dir, relPath string, fromBlock, toBlock uint64, version uint32, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	if chain == nil {
 		return SegmentRef{}, errors.New("snapshots: nil chain database")
 	}
-	return buildAnchoredEventLogFromChain(chain, toBlock, func() (SegmentRef, error) {
-		return buildEventLogV6ChainReplay(chain, dir, relPath, fromBlock, toBlock)
+	installScope := ownerScope
+	var tempScope *pendingOutputScope
+	succeeded := false
+	if installScope == nil {
+		tempScope = newPendingOutputScope(dir)
+		installScope = tempScope
+		defer func() {
+			if succeeded {
+				tempScope.Release()
+				return
+			}
+			reclaimUnreferencedBuiltOutputs(dir, nil, tempScope.ReleaseForCleanup()...)
+		}()
+	}
+	ref, err := buildAnchoredEventLogFromChain(chain, toBlock, func() (SegmentRef, error) {
+		return buildEventLogVersionChainReplayWithScope(chain, dir, relPath, fromBlock, toBlock, version, installScope)
 	})
+	if err != nil {
+		return SegmentRef{}, err
+	}
+	succeeded = true
+	return ref, nil
 }
 
 type EventLogV4PhysicalStats struct {

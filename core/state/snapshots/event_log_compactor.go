@@ -255,35 +255,78 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 	}
 	compacted = true
 	pending.Release()
+	beforeTotal := sel.sourceMainBytes + sel.sourceIdxBytes
+	afterTotal := v5Ref.Size + idxRef.Size
+	saved := signedByteSavings(beforeTotal, afterTotal)
+	buildCommittedResult := func(deletedFiles int, retiredTrimmed int, unlinkedMap map[string]SegmentRef, retryMap map[string]SegmentRef) EventLogCompactionResult {
+		var uPaths []string
+		var uSlice []SegmentRef
+		if len(unlinkedMap) > 0 {
+			uPaths = make([]string, 0, len(unlinkedMap))
+			for p := range unlinkedMap {
+				uPaths = append(uPaths, p)
+			}
+			sort.Strings(uPaths)
+			uSlice = make([]SegmentRef, 0, len(uPaths))
+			for _, p := range uPaths {
+				uSlice = append(uSlice, unlinkedMap[p])
+			}
+		}
+		var rSlice []SegmentRef
+		if len(retryMap) > 0 {
+			rKeys := make([]string, 0, len(retryMap))
+			for p := range retryMap {
+				rKeys = append(rKeys, p)
+			}
+			sort.Strings(rKeys)
+			rSlice = make([]SegmentRef, 0, len(rKeys))
+			for _, p := range rKeys {
+				rSlice = append(rSlice, retryMap[p])
+			}
+		}
+		return EventLogCompactionResult{
+			Compacted:                true,
+			FromBlock:                sel.fromBlock,
+			ToBlock:                  sel.toBlock,
+			SourceSegments:           len(sel.sources),
+			SourceIndexSegments:      len(sel.replacedIndexes),
+			SourceMainBytes:          sel.sourceMainBytes,
+			SourceIndexBytes:         sel.sourceIdxBytes,
+			NewMainBytes:             v5Ref.Size,
+			NewIndexBytes:            idxRef.Size,
+			BytesSaved:               saved,
+			DeletedFiles:             deletedFiles,
+			RetiredTrimmed:           retiredTrimmed,
+			UnlinkedPaths:            uPaths,
+			UnlinkedRefs:             uSlice,
+			RetryableRetiredTrimRefs: rSlice,
+			unlinkedRefs:             unlinkedMap,
+			retryableRetiredTrimRefs: retryMap,
+			Generation:               published.Generation,
+			Segments:                 publishRefs,
+		}
+	}
 	if cfg.VerificationCache != nil {
 		if err := cfg.VerificationCache.recordTrustedEventLogs(dir, idxRef, []SegmentRef{v5Ref}); err != nil {
-			return EventLogCompactionResult{}, fmt.Errorf("snapshots: record compacted event-log verification proof: %w", err)
+			return buildCommittedResult(0, pendingTrimmed, nil, retryableTrimRefs), fmt.Errorf("snapshots: record compacted event-log verification proof: %w", err)
 		}
 		cfg.VerificationCache.pruneEventLogIndexRecords(sel.replacedIndexes)
 	}
 
 	var deletedFiles int
 	retiredTrimmed := pendingTrimmed
-	var unlinkedPaths []string
-	var unlinkedRefsSlice []SegmentRef
 	var unlinkedRefs map[string]SegmentRef
 	if !cfg.RetainObsoleteSegments {
 		deletedRefs, derr := deleteObsoleteEventLogCompactionFiles(dir, sel.sources, sel.replacedIndexes, publishRefs)
-		if derr != nil {
-			return EventLogCompactionResult{}, derr
-		}
 		deletedFiles = len(deletedRefs)
+		if derr != nil {
+			// The compacted manifest is already published: return every
+			// successfully unlinked ref alongside prior retryable refs so
+			// callers never lose exact deletion proofs on partial cleanup/sync errors.
+			return buildCommittedResult(deletedFiles, retiredTrimmed, deletedRefs, retryableTrimRefs), derr
+		}
 		if deletedFiles > 0 {
 			if cfg.DeferRetiredTrim {
-				unlinkedPaths = make([]string, 0, len(deletedRefs))
-				for p := range deletedRefs {
-					unlinkedPaths = append(unlinkedPaths, p)
-				}
-				sort.Strings(unlinkedPaths)
-				unlinkedRefsSlice = make([]SegmentRef, 0, len(unlinkedPaths))
-				for _, p := range unlinkedPaths {
-					unlinkedRefsSlice = append(unlinkedRefsSlice, deletedRefs[p])
-				}
 				unlinkedRefs = deletedRefs
 			} else {
 				deletedPaths := make(map[string]struct{}, len(deletedRefs))
@@ -292,7 +335,19 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 				}
 				trimmedNow, retryNow, err := trimUnlinkedEventLogRetiredManifestWithRefsAndRetry(dir, deletedPaths, deletedRefs)
 				if err != nil {
-					return EventLogCompactionResult{}, err
+					// Immediate trim did not publish: preserve ALL unlinked
+					// deletedRefs plus retryNow and prior retryableTrimRefs for retry.
+					mergedRetry := make(map[string]SegmentRef, len(retryableTrimRefs)+len(retryNow)+len(deletedRefs))
+					for p, r := range retryableTrimRefs {
+						mergedRetry[p] = r
+					}
+					for p, r := range retryNow {
+						mergedRetry[p] = r
+					}
+					for p, r := range deletedRefs {
+						mergedRetry[p] = r
+					}
+					return buildCommittedResult(deletedFiles, retiredTrimmed, deletedRefs, mergedRetry), err
 				}
 				retiredTrimmed += trimmedNow
 				if len(retryNow) > 0 {
@@ -307,43 +362,7 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 		}
 	}
 
-	var retryableSlice []SegmentRef
-	if len(retryableTrimRefs) > 0 {
-		keys := make([]string, 0, len(retryableTrimRefs))
-		for p := range retryableTrimRefs {
-			keys = append(keys, p)
-		}
-		sort.Strings(keys)
-		retryableSlice = make([]SegmentRef, 0, len(keys))
-		for _, p := range keys {
-			retryableSlice = append(retryableSlice, retryableTrimRefs[p])
-		}
-	}
-
-	beforeTotal := sel.sourceMainBytes + sel.sourceIdxBytes
-	afterTotal := v5Ref.Size + idxRef.Size
-	saved := signedByteSavings(beforeTotal, afterTotal)
-	res := EventLogCompactionResult{
-		Compacted:                true,
-		FromBlock:                sel.fromBlock,
-		ToBlock:                  sel.toBlock,
-		SourceSegments:           len(sel.sources),
-		SourceIndexSegments:      len(sel.replacedIndexes),
-		SourceMainBytes:          sel.sourceMainBytes,
-		SourceIndexBytes:         sel.sourceIdxBytes,
-		NewMainBytes:             v5Ref.Size,
-		NewIndexBytes:            idxRef.Size,
-		BytesSaved:               saved,
-		DeletedFiles:             deletedFiles,
-		RetiredTrimmed:           retiredTrimmed,
-		UnlinkedPaths:            unlinkedPaths,
-		UnlinkedRefs:             unlinkedRefsSlice,
-		RetryableRetiredTrimRefs: retryableSlice,
-		unlinkedRefs:             unlinkedRefs,
-		retryableRetiredTrimRefs: retryableTrimRefs,
-		Generation:               published.Generation,
-		Segments:                 publishRefs,
-	}
+	res := buildCommittedResult(deletedFiles, retiredTrimmed, unlinkedRefs, retryableTrimRefs)
 	eventLogCompactionMergesCounter.Inc(1)
 	eventLogCompactionSourceSegsCounter.Inc(int64(res.SourceSegments))
 	eventLogCompactionBytesBeforeCounter.Inc(coldSnapshotUintGauge(beforeTotal))
@@ -982,23 +1001,52 @@ func (v *eventLogRetiredTrimVerifier) canTrim(ref SegmentRef) (ok bool, retryabl
 	} else if !os.IsNotExist(statErr) {
 		return false, true
 	}
-	// Confirm containing directories exist (not a missing/unmounted tree
-	// causing false ENOENT) and are durably synced before forgetting metadata.
+	// Confirm the authenticated physical containing directory exists (allowing
+	// documented external storage tier symlinks like state-snapshots/log ->
+	// /cold/gtron/log, while still rejecting missing/unmounted tiers) and sync
+	// it durably before forgetting retired metadata.
 	physDir := filepath.Clean(filepath.Dir(physPath))
-	logDir := filepath.Clean(filepath.Dir(filepath.Join(v.canonRoot, filepath.FromSlash(normRel))))
-	for _, d := range []string{physDir, logDir} {
-		dirInfo, dirErr := os.Lstat(d)
-		if dirErr != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
+	physDirInfo, physDirErr := os.Lstat(physDir)
+	if physDirErr != nil || !physDirInfo.IsDir() || physDirInfo.Mode()&os.ModeSymlink != 0 {
+		return false, true
+	}
+	dirsToCheck := []struct {
+		path string
+		info os.FileInfo
+	}{{path: physDir, info: physDirInfo}}
+	lexDir := filepath.Clean(filepath.Dir(filepath.Join(v.canonRoot, filepath.FromSlash(normRel))))
+	if lexDir != physDir {
+		lexInfo, lexErr := os.Lstat(lexDir)
+		if lexErr != nil {
 			return false, true
 		}
-		if _, synced := v.syncedDirs[d]; !synced {
-			if err := syncSnapshotOutputDirHook(d); err != nil {
-				recordPendingDeletedDirSyncWithInfo(v.canonRoot, map[string]os.FileInfo{d: dirInfo}, d)
+		if lexInfo.Mode()&os.ModeSymlink == 0 {
+			if !lexInfo.IsDir() {
 				return false, true
 			}
-			clearPendingDeletedDirSync(v.canonRoot, d)
+			if !os.SameFile(physDirInfo, lexInfo) {
+				dirsToCheck = append(dirsToCheck, struct {
+					path string
+					info os.FileInfo
+				}{path: lexDir, info: lexInfo})
+			}
+		}
+	}
+	for _, entry := range dirsToCheck {
+		d := entry.path
+		if _, synced := v.syncedDirs[d]; !synced {
+			observedGen, hadPending := observePendingDeletedDirSyncGen(v.canonRoot, d)
+			if err := syncSnapshotOutputDirHook(d); err != nil {
+				recordPendingDeletedDirSyncWithInfo(v.canonRoot, map[string]os.FileInfo{d: entry.info}, d)
+				return false, true
+			}
+			clearPendingDeletedDirSyncIfGen(v.canonRoot, d, observedGen, hadPending)
 			v.syncedDirs[d] = struct{}{}
 		}
+	}
+	// Reconfirm lexical-to-physical binding and file absence after directory sync.
+	if _, _, postPhys, postPathErr := resolveValidatedSnapshotPath(v.canonRoot, ref.Path); postPathErr != nil || postPhys != physPath {
+		return false, true
 	}
 	if _, postStatErr := os.Lstat(physPath); postStatErr == nil {
 		return false, false
@@ -1080,7 +1128,22 @@ func publishEventLogCompactionManifestWithPendingTrimRefs(dir string, sel eventL
 		}
 		retired = append(retired, ref)
 	}
-	retired = append(retired, newlyRetired...)
+	// Preserve carried-over current.Retired multiplicity intact (matching
+	// Aggregator.Integrate so bounded duplicate-row GC budgets are never
+	// silently bypassed by unrelated event compaction); deduplicate only
+	// newlyRetired rows against existing retired entries and themselves.
+	existingRetired := make(map[SegmentRef]struct{}, len(retired))
+	for _, ref := range retired {
+		existingRetired[ref] = struct{}{}
+	}
+	for _, ref := range newlyRetired {
+		if _, exists := existingRetired[ref]; exists {
+			continue
+		}
+		existingRetired[ref] = struct{}{}
+		retired = append(retired, ref)
+	}
+	sortSegments(retired)
 
 	next := &Manifest{
 		Version:                  CurrentManifestVersion,
@@ -1097,7 +1160,7 @@ func publishEventLogCompactionManifestWithPendingTrimRefs(dir string, sel eventL
 		Chain:                    cloneChainIdentity(current.Chain),
 		Progress:                 cloneProgress(current.Progress),
 		Segments:                 segments,
-		Retired:                  dedupeSegmentRefsInPlace(retired),
+		Retired:                  retired,
 	}
 	if err := publishManifestLockedWithGuard(dir, next, guard); err != nil {
 		return nil, 0, nil, err
@@ -1128,7 +1191,7 @@ func eventLogIndexRefsInRange(manifest *Manifest, fromBlock, toBlock uint64) []S
 }
 
 func deleteObsoleteEventLogCompactionFiles(dir string, sources, replacedIndexes, newRefs []SegmentRef) (map[string]SegmentRef, error) {
-	return deleteObsoleteEventLogCompactionFilesWithSync(dir, sources, replacedIndexes, newRefs, syncSnapshotDir)
+	return deleteObsoleteEventLogCompactionFilesWithSync(dir, sources, replacedIndexes, newRefs, syncSnapshotOutputDirHook)
 }
 
 func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replacedIndexes, newRefs []SegmentRef, syncDir func(string) error) (map[string]SegmentRef, error) {
@@ -1436,13 +1499,13 @@ func trimUnlinkedEventLogRetiredManifestWithRefsAndRetry(dir string, deletedPath
 	if trimmed == 0 {
 		return 0, retryable, nil
 	}
-	sort.Slice(keptRetired, func(i, j int) bool {
-		return keptRetired[i].Path < keptRetired[j].Path
-	})
+	sortSegments(keptRetired)
 	next := cloneManifest(current)
 	next.Generation = current.Generation + 1
 	next.PublishedUnix = time.Now().Unix()
-	next.Retired = dedupeSegmentRefsInPlace(keptRetired)
+	// Preserve carried-over Retired multiplicity intact when trimming only the
+	// positively verified event-log rows.
+	next.Retired = keptRetired
 	if err := publishManifestLockedWithGuard(dir, next, guard); err != nil {
 		return 0, retryable, err
 	}

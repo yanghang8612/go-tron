@@ -627,6 +627,33 @@ func (r *Runner) tryCompactEventLogs(ctx context.Context, busy bool) (EventLogCo
 	evCfg.pendingRetiredTrimRefs = r.compactionBudget.pendingEventLogRetiredTrimRefs
 	evRes, evErr := CompactEventLogsContext(ctx, r.cfg.Dir, evCfg)
 	if evErr != nil {
+		// If the compacted manifest was already published before cleanup/trim
+		// failed, preserve every returned unlinked/retryable ref so subsequent
+		// passes retry trimming them and never mark this generation idle.
+		if evRes.Compacted {
+			mergedRefs := make(map[string]SegmentRef, len(evRes.retryableRetiredTrimRefs)+len(evRes.unlinkedRefs))
+			for p, ref := range evRes.retryableRetiredTrimRefs {
+				mergedRefs[p] = ref
+			}
+			for p, ref := range evRes.unlinkedRefs {
+				mergedRefs[p] = ref
+			}
+			if len(mergedRefs) > 0 {
+				paths := make([]string, 0, len(mergedRefs))
+				for p := range mergedRefs {
+					paths = append(paths, p)
+				}
+				sort.Strings(paths)
+				r.compactionBudget.pendingEventLogRetiredTrim = paths
+				r.compactionBudget.pendingEventLogRetiredTrimRefs = mergedRefs
+			} else {
+				r.compactionBudget.pendingEventLogRetiredTrim = nil
+				r.compactionBudget.pendingEventLogRetiredTrimRefs = nil
+			}
+			r.compactionBudget.eventLogCompactIdleGen = 0
+			r.compactionBudget.nonEventCompactionTurns = 0
+			return evRes, true, evErr
+		}
 		return EventLogCompactionResult{}, false, evErr
 	}
 	if evRes.Compacted {
@@ -709,7 +736,10 @@ func (r *Runner) tryCompactEventLogs(ctx context.Context, busy bool) (EventLogCo
 		}
 		trimmed, retryable, err := trimUnlinkedEventLogRetiredManifestWithRefsAndRetry(r.cfg.Dir, pending, r.compactionBudget.pendingEventLogRetiredTrimRefs)
 		if err != nil {
-			return EventLogCompactionResult{}, false, err
+			// Preserve existing pendingEventLogRetiredTrimRefs and keep
+			// eventLogCompactIdleGen cleared so the next pass retries cleanly.
+			r.compactionBudget.eventLogCompactIdleGen = 0
+			return evRes, false, err
 		}
 		evRes.RetiredTrimmed += trimmed
 		if len(retryable) > 0 {

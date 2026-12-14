@@ -381,16 +381,38 @@ func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, b
 			if _, statErr := os.Lstat(physPath); !os.IsNotExist(statErr) {
 				return fmt.Errorf("snapshots: refusing uncoordinated publication that drops retired state-history segment %q while file is still present on disk", ref.Path)
 			}
-			for _, d := range []string{
-				filepath.Clean(filepath.Dir(physPath)),
-				filepath.Clean(filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(normRel)))),
-			} {
-				if _, seen := dirsToSync[d]; !seen {
-					st, stErr := os.Lstat(d)
-					if stErr != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
-						return fmt.Errorf("snapshots: inspect containing directory %q before dropping retired state-history segment %q: %w", d, ref.Path, stErr)
+			// Authenticate the physical containing directory (allowing documented
+			// external storage tier symlinks like state-snapshots/history ->
+			// /cold/gtron/history, while deduplicating equivalent directories via
+			// os.SameFile).
+			physDir := filepath.Clean(filepath.Dir(physPath))
+			physSt, physStErr := os.Lstat(physDir)
+			if physStErr != nil || !physSt.IsDir() || physSt.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("snapshots: inspect containing directory %q before dropping retired state-history segment %q: %w", physDir, ref.Path, physStErr)
+			}
+			addDirToSync := func(d string, st os.FileInfo) {
+				if _, seen := dirsToSync[d]; seen {
+					return
+				}
+				for _, existing := range dirsToSync {
+					if os.SameFile(existing, st) {
+						return
 					}
-					dirsToSync[d] = st
+				}
+				dirsToSync[d] = st
+			}
+			addDirToSync(physDir, physSt)
+			lexDir := filepath.Clean(filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(normRel))))
+			if lexDir != physDir {
+				lexSt, lexErr := os.Lstat(lexDir)
+				if lexErr != nil {
+					return fmt.Errorf("snapshots: inspect containing directory %q before dropping retired state-history segment %q: %w", lexDir, ref.Path, lexErr)
+				}
+				if lexSt.Mode()&os.ModeSymlink == 0 {
+					if !lexSt.IsDir() {
+						return fmt.Errorf("snapshots: containing directory %q before dropping retired state-history segment %q is not a directory", lexDir, ref.Path)
+					}
+					addDirToSync(lexDir, lexSt)
 				}
 			}
 			droppedPhysical = append(droppedPhysical, droppedPhysRef{relPath: ref.Path, physPath: physPath})
@@ -414,11 +436,12 @@ func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, b
 		}
 		sort.Strings(sortedDirs)
 		for _, d := range sortedDirs {
+			observedGen, hadPending := observePendingDeletedDirSyncGen(canonRoot, d)
 			if err := syncSnapshotOutputDirHook(d); err != nil {
 				recordPendingDeletedDirSyncWithInfo(canonRoot, dirsToSync, d)
 				return fmt.Errorf("snapshots: sync containing directory %q before dropping retired state-history segments: %w", d, err)
 			}
-			clearPendingDeletedDirSync(canonRoot, d)
+			clearPendingDeletedDirSyncIfGen(canonRoot, d, observedGen, hadPending)
 		}
 	}
 	// Post-sync final validation: re-verify every dropped path binding and

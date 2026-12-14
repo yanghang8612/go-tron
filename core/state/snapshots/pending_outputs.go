@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -343,12 +344,24 @@ var (
 // after the unlinked file starts returning ENOENT, including when the directory
 // is renamed or replaced while the snapshot root remains live.
 // Strict leaf lock: never held across filesystem I/O or any other mutex.
+//
+// Each recorded failure bumps a monotonic generation token so a concurrent
+// sync that began before a newer failure can NEVER clear the newer obligation.
+// Retained directory file descriptors are refcounted so concurrent clears defer
+// os.File.Close until every in-flight FD sync releases its lease.
+type pendingDeletedDirFD struct {
+	file   *os.File
+	refs   int
+	closed bool
+}
+
 type pendingDeletedDirEntry struct {
 	dir       string
 	parentDir string
 	rootInfo  os.FileInfo
 	dirInfo   os.FileInfo
-	fd        *os.File
+	fd        *pendingDeletedDirFD
+	gen       uint64
 }
 
 const maxPendingDeletedDirFDs = 32
@@ -360,12 +373,15 @@ var (
 		}
 		return f.Sync()
 	}
-	testDisablePendingDeletedDirFD atomic.Bool
+	testDisablePendingDeletedDirFD  atomic.Bool
+	testAfterDirSyncBeforeClearHook func(canonRoot, dir string)
+	testDuringPendingDirFDSyncHook  func(canonRoot, dir string)
 )
 
 var pendingDeletedDirSyncs struct {
 	mu      sync.Mutex
 	byDir   map[string]map[string]*pendingDeletedDirEntry
+	nextGen uint64
 	openFDs int
 }
 
@@ -392,16 +408,44 @@ func openPendingDeletedDirFD(dir string, expected os.FileInfo) (*os.File, os.Fil
 	return f, fInfo
 }
 
-func closePendingDeletedDirFDLocked(entry *pendingDeletedDirEntry) *os.File {
+func detachPendingDeletedDirFDLocked(entry *pendingDeletedDirEntry) *os.File {
 	if entry == nil || entry.fd == nil {
 		return nil
 	}
-	fd := entry.fd
+	holder := entry.fd
 	entry.fd = nil
-	if pendingDeletedDirSyncs.openFDs > 0 {
-		pendingDeletedDirSyncs.openFDs--
+	holder.closed = true
+	if holder.refs == 0 && holder.file != nil {
+		f := holder.file
+		holder.file = nil
+		if pendingDeletedDirSyncs.openFDs > 0 {
+			pendingDeletedDirSyncs.openFDs--
+		}
+		return f
 	}
-	return fd
+	return nil
+}
+
+func releasePendingDeletedDirFD(holder *pendingDeletedDirFD) {
+	if holder == nil {
+		return
+	}
+	var toClose *os.File
+	pendingDeletedDirSyncs.mu.Lock()
+	if holder.refs > 0 {
+		holder.refs--
+	}
+	if holder.closed && holder.refs == 0 && holder.file != nil {
+		toClose = holder.file
+		holder.file = nil
+		if pendingDeletedDirSyncs.openFDs > 0 {
+			pendingDeletedDirSyncs.openFDs--
+		}
+	}
+	pendingDeletedDirSyncs.mu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
+	}
 }
 
 func recordPendingDeletedDirSync(canonRoot string, dirs ...string) {
@@ -430,7 +474,7 @@ func recordPendingDeletedDirSyncWithInfo(canonRoot string, dirInfos map[string]o
 		pendingDeletedDirSyncs.mu.Lock()
 		existingHasFD := false
 		if set := pendingDeletedDirSyncs.byDir[canonRoot]; set != nil {
-			if existing := set[clean]; existing != nil && existing.fd != nil {
+			if existing := set[clean]; existing != nil && existing.fd != nil && !existing.fd.closed && existing.fd.file != nil {
 				existingHasFD = true
 			}
 		}
@@ -452,6 +496,8 @@ func recordPendingDeletedDirSyncWithInfo(canonRoot string, dirInfos map[string]o
 			set = make(map[string]*pendingDeletedDirEntry)
 			pendingDeletedDirSyncs.byDir[canonRoot] = set
 		}
+		pendingDeletedDirSyncs.nextGen++
+		gen := pendingDeletedDirSyncs.nextGen
 		entry := set[clean]
 		if entry == nil {
 			entry = &pendingDeletedDirEntry{
@@ -459,9 +505,11 @@ func recordPendingDeletedDirSyncWithInfo(canonRoot string, dirInfos map[string]o
 				parentDir: filepath.Dir(clean),
 				rootInfo:  rootInfo,
 				dirInfo:   wantInfo,
+				gen:       gen,
 			}
 			set[clean] = entry
 		} else {
+			entry.gen = gen
 			if entry.rootInfo == nil && rootInfo != nil {
 				entry.rootInfo = rootInfo
 			}
@@ -471,7 +519,7 @@ func recordPendingDeletedDirSyncWithInfo(canonRoot string, dirInfos map[string]o
 		}
 		if openedFD != nil {
 			if entry.fd == nil && pendingDeletedDirSyncs.openFDs < maxPendingDeletedDirFDs {
-				entry.fd = openedFD
+				entry.fd = &pendingDeletedDirFD{file: openedFD}
 				pendingDeletedDirSyncs.openFDs++
 			} else {
 				closeExtra = openedFD
@@ -484,6 +532,24 @@ func recordPendingDeletedDirSyncWithInfo(canonRoot string, dirInfos map[string]o
 	}
 }
 
+func observePendingDeletedDirSyncGen(canonRoot, dir string) (uint64, bool) {
+	if canonRoot == "" || dir == "" {
+		return 0, false
+	}
+	clean := filepath.Clean(dir)
+	pendingDeletedDirSyncs.mu.Lock()
+	var gen uint64
+	var ok bool
+	if set := pendingDeletedDirSyncs.byDir[canonRoot]; set != nil {
+		if entry := set[clean]; entry != nil {
+			gen = entry.gen
+			ok = true
+		}
+	}
+	pendingDeletedDirSyncs.mu.Unlock()
+	return gen, ok
+}
+
 func clearPendingDeletedDirSync(canonRoot, dir string) {
 	if canonRoot == "" || dir == "" {
 		return
@@ -493,7 +559,7 @@ func clearPendingDeletedDirSync(canonRoot, dir string) {
 	pendingDeletedDirSyncs.mu.Lock()
 	if set := pendingDeletedDirSyncs.byDir[canonRoot]; set != nil {
 		if entry := set[clean]; entry != nil {
-			toClose = closePendingDeletedDirFDLocked(entry)
+			toClose = detachPendingDeletedDirFDLocked(entry)
 		}
 		delete(set, clean)
 		if len(set) == 0 {
@@ -506,23 +572,57 @@ func clearPendingDeletedDirSync(canonRoot, dir string) {
 	}
 }
 
-func lookupPendingDeletedDirEntry(canonRoot, dir string) (rootInfo, dirInfo os.FileInfo, fd *os.File, parentDir string, ok bool) {
-	if canonRoot == "" || dir == "" {
-		return nil, nil, nil, "", false
+func clearPendingDeletedDirSyncIfGen(canonRoot, dir string, observedGen uint64, hadEntry bool) {
+	if canonRoot == "" || dir == "" || !hadEntry {
+		return
 	}
 	clean := filepath.Clean(dir)
+	var toClose *os.File
+	pendingDeletedDirSyncs.mu.Lock()
+	if set := pendingDeletedDirSyncs.byDir[canonRoot]; set != nil {
+		if entry := set[clean]; entry != nil && entry.gen == observedGen {
+			toClose = detachPendingDeletedDirFDLocked(entry)
+			delete(set, clean)
+			if len(set) == 0 {
+				delete(pendingDeletedDirSyncs.byDir, canonRoot)
+			}
+		}
+	}
+	pendingDeletedDirSyncs.mu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
+	}
+}
+
+func acquirePendingDeletedDirEntry(canonRoot, dir string) (rootInfo, dirInfo os.FileInfo, fd *os.File, parentDir string, gen uint64, ok bool, releaseFD func()) {
+	releaseFD = func() {}
+	if canonRoot == "" || dir == "" {
+		return nil, nil, nil, "", 0, false, releaseFD
+	}
+	clean := filepath.Clean(dir)
+	var holder *pendingDeletedDirFD
 	pendingDeletedDirSyncs.mu.Lock()
 	if set := pendingDeletedDirSyncs.byDir[canonRoot]; set != nil {
 		if entry := set[clean]; entry != nil {
 			rootInfo = entry.rootInfo
 			dirInfo = entry.dirInfo
-			fd = entry.fd
 			parentDir = entry.parentDir
+			gen = entry.gen
 			ok = true
+			if entry.fd != nil && !entry.fd.closed && entry.fd.file != nil {
+				holder = entry.fd
+				holder.refs++
+				fd = holder.file
+			}
 		}
 	}
 	pendingDeletedDirSyncs.mu.Unlock()
-	return rootInfo, dirInfo, fd, parentDir, ok
+	if holder != nil {
+		releaseFD = func() {
+			releasePendingDeletedDirFD(holder)
+		}
+	}
+	return rootInfo, dirInfo, fd, parentDir, gen, ok, releaseFD
 }
 
 func snapshotPendingDeletedDirSyncs(canonRoot string) []string {
@@ -559,11 +659,11 @@ func hasPendingDeletedDirSync(canonRoot, dir string) bool {
 // any previously failed pendingDeletedDirSyncs for canonRoot. Directories that
 // fail to sync remain recorded in pendingDeletedDirSyncs (with their original
 // directory identity and open descriptor when available) for retry, while
-// already-synced directories are cleared even if a later directory fails.
-// Returning ENOENT while canonRoot still exists NEVER silently drops the
-// durability obligation: it either durably syncs the retained original
-// directory descriptor plus parent directory, or fails closed and preserves
-// the pending obligation.
+// already-synced directories are cleared only for their observed generation so
+// concurrent newer failures are never discarded. Returning ENOENT while
+// canonRoot still exists NEVER silently drops the durability obligation: it
+// either durably syncs the refcounted retained original directory descriptor
+// plus parent directory, or fails closed and preserves the pending obligation.
 func flushDeletedDirsWithSync(canonRoot string, deletedDirs map[string]struct{}, syncDir func(string) error) error {
 	_, err := flushDeletedDirsWithSyncTracking(canonRoot, deletedDirs, nil, syncDir)
 	return err
@@ -577,10 +677,13 @@ func flushDeletedDirsWithSyncTracking(canonRoot string, deletedDirs map[string]s
 	if canonRoot == "" && len(deletedDirs) == 0 {
 		return failed, nil
 	}
+	deletedClean := make(map[string]struct{}, len(deletedDirs))
 	merged := make(map[string]struct{}, len(deletedDirs))
 	for d := range deletedDirs {
 		if d != "" {
-			merged[filepath.Clean(d)] = struct{}{}
+			clean := filepath.Clean(d)
+			deletedClean[clean] = struct{}{}
+			merged[clean] = struct{}{}
 		}
 	}
 	for _, d := range snapshotPendingDeletedDirSyncs(canonRoot) {
@@ -595,96 +698,124 @@ func flushDeletedDirsWithSyncTracking(canonRoot string, deletedDirs map[string]s
 	}
 	sort.Strings(dirs)
 	var firstErr error
-	recordFailure := func(d string, err error) {
+	recordFailure := func(d string, fromDeletedDirs bool, observedGen uint64, hadEntry bool, err error) {
+		// If this goroutine was ONLY retrying an existing pending entry that
+		// another concurrent flusher already cleared, do NOT re-insert a zombie
+		// pending obligation with no FD.
+		if !fromDeletedDirs {
+			if curGen, exists := observePendingDeletedDirSyncGen(canonRoot, d); !exists || (hadEntry && curGen != observedGen) {
+				return
+			}
+		}
 		recordPendingDeletedDirSyncWithInfo(canonRoot, dirInfos, d)
 		failed[d] = struct{}{}
 		if firstErr == nil {
 			firstErr = err
 		}
 	}
+	clearObserved := func(d string, observedGen uint64, hadEntry bool) {
+		if hook := testAfterDirSyncBeforeClearHook; hook != nil {
+			hook(canonRoot, d)
+		}
+		clearPendingDeletedDirSyncIfGen(canonRoot, d, observedGen, hadEntry)
+	}
 	for _, d := range dirs {
-		// Check whether canonRoot itself has been torn down (e.g. test temp dir removed).
-		if canonRoot != "" {
-			if _, rootErr := os.Lstat(canonRoot); os.IsNotExist(rootErr) {
-				clearPendingDeletedDirSync(canonRoot, d)
-				continue
+		_, fromDeletedDirs := deletedClean[d]
+		func() {
+			_, savedDirInfo, savedFD, savedParent, observedGen, hadEntry, releaseFD := acquirePendingDeletedDirEntry(canonRoot, d)
+			defer releaseFD()
+			if !fromDeletedDirs && !hadEntry {
+				// Another concurrent flusher already discharged this retry-only entry.
+				return
 			}
-		}
-		_, savedDirInfo, savedFD, savedParent, _ := lookupPendingDeletedDirEntry(canonRoot, d)
-		expectedDirInfo := savedDirInfo
-		if expectedDirInfo == nil && dirInfos != nil {
-			expectedDirInfo = dirInfos[d]
-		}
-		curInfo, statErr := os.Lstat(d)
-		dirReplaced := false
-		if statErr == nil && expectedDirInfo != nil && (!curInfo.IsDir() || curInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(expectedDirInfo, curInfo)) {
-			dirReplaced = true
-		}
-		if os.IsNotExist(statErr) || dirReplaced {
-			// Original directory was renamed, removed, or replaced at path d while
-			// canonRoot is still live. First check whether syncDir(d) reports an
-			// explicit non-ENOENT error (e.g. injected I/O failure).
-			if err := syncDir(d); err != nil && !os.IsNotExist(err) {
-				recordFailure(d, err)
-				continue
-			}
-			// We can only discharge the original directory's durability barrier by
-			// syncing its retained file descriptor AND syncing its parent directory.
-			if savedFD == nil {
-				var missErr error
-				if os.IsNotExist(statErr) {
-					missErr = fmt.Errorf("snapshots: pending deleted directory %q disappeared while snapshot root %q still exists: %w", d, canonRoot, statErr)
-				} else {
-					missErr = fmt.Errorf("snapshots: pending deleted directory %q changed identity without retained descriptor", d)
-				}
-				recordFailure(d, missErr)
-				continue
-			}
-			if fdErr := syncPendingDeletedDirFDHook(savedFD); fdErr != nil {
-				recordFailure(d, fmt.Errorf("snapshots: sync retained descriptor for renamed/missing directory %q: %w", d, fdErr))
-				continue
-			}
-			parent := savedParent
-			if parent == "" {
-				parent = filepath.Dir(d)
-			}
-			if parent != "" && parent != d {
-				if pErr := syncDir(parent); pErr != nil {
-					recordFailure(d, fmt.Errorf("snapshots: sync parent directory %q for renamed/missing directory %q: %w", parent, d, pErr))
-					continue
+			// Check whether canonRoot itself has been torn down (e.g. test temp dir removed).
+			if canonRoot != "" {
+				if _, rootErr := os.Lstat(canonRoot); os.IsNotExist(rootErr) {
+					clearObserved(d, observedGen, hadEntry)
+					return
 				}
 			}
-			clearPendingDeletedDirSync(canonRoot, d)
-			continue
-		}
-		if err := syncDir(d); err != nil {
-			if os.IsNotExist(err) {
-				// Directory disappeared right between Lstat and syncDir while canonRoot exists.
-				if canonRoot != "" {
-					if _, rootErr := os.Lstat(canonRoot); os.IsNotExist(rootErr) {
-						clearPendingDeletedDirSync(canonRoot, d)
-						continue
+			expectedDirInfo := savedDirInfo
+			if expectedDirInfo == nil && dirInfos != nil {
+				expectedDirInfo = dirInfos[d]
+			}
+			curInfo, statErr := os.Lstat(d)
+			dirReplaced := false
+			if statErr == nil && expectedDirInfo != nil && (!curInfo.IsDir() || curInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(expectedDirInfo, curInfo)) {
+				dirReplaced = true
+			}
+			if os.IsNotExist(statErr) || dirReplaced {
+				// Original directory was renamed, removed, or replaced at path d while
+				// canonRoot is still live. First check whether syncDir(d) reports an
+				// explicit non-ENOENT error (e.g. injected I/O failure).
+				if err := syncDir(d); err != nil && !os.IsNotExist(err) {
+					recordFailure(d, fromDeletedDirs, observedGen, hadEntry, err)
+					return
+				}
+				// We can only discharge the original directory's durability barrier by
+				// syncing its refcounted retained file descriptor AND its parent directory.
+				if savedFD == nil {
+					var missErr error
+					if os.IsNotExist(statErr) {
+						missErr = fmt.Errorf("snapshots: pending deleted directory %q disappeared while snapshot root %q still exists: %w", d, canonRoot, statErr)
+					} else {
+						missErr = fmt.Errorf("snapshots: pending deleted directory %q changed identity without retained descriptor", d)
+					}
+					recordFailure(d, fromDeletedDirs, observedGen, hadEntry, missErr)
+					return
+				}
+				if hook := testDuringPendingDirFDSyncHook; hook != nil {
+					hook(canonRoot, d)
+				}
+				if fdErr := syncPendingDeletedDirFDHook(savedFD); fdErr != nil {
+					recordFailure(d, fromDeletedDirs, observedGen, hadEntry, fmt.Errorf("snapshots: sync retained descriptor for renamed/missing directory %q: %w", d, fdErr))
+					return
+				}
+				parent := savedParent
+				if parent == "" {
+					parent = filepath.Dir(d)
+				}
+				if parent != "" && parent != d {
+					if pErr := syncDir(parent); pErr != nil {
+						recordFailure(d, fromDeletedDirs, observedGen, hadEntry, fmt.Errorf("snapshots: sync parent directory %q for renamed/missing directory %q: %w", parent, d, pErr))
+						return
 					}
 				}
-				if savedFD != nil {
-					if fdErr := syncPendingDeletedDirFDHook(savedFD); fdErr == nil {
-						parent := savedParent
-						if parent == "" {
-							parent = filepath.Dir(d)
-						}
-						if parent == "" || parent == d || syncDir(parent) == nil {
-							clearPendingDeletedDirSync(canonRoot, d)
-							continue
+				clearObserved(d, observedGen, hadEntry)
+				return
+			}
+			if err := syncDir(d); err != nil {
+				if os.IsNotExist(err) {
+					// Directory disappeared right between Lstat and syncDir while canonRoot exists.
+					if canonRoot != "" {
+						if _, rootErr := os.Lstat(canonRoot); os.IsNotExist(rootErr) {
+							clearObserved(d, observedGen, hadEntry)
+							return
 						}
 					}
+					if savedFD != nil {
+						if hook := testDuringPendingDirFDSyncHook; hook != nil {
+							hook(canonRoot, d)
+						}
+						if fdErr := syncPendingDeletedDirFDHook(savedFD); fdErr == nil {
+							parent := savedParent
+							if parent == "" {
+								parent = filepath.Dir(d)
+							}
+							if parent == "" || parent == d || syncDir(parent) == nil {
+								clearObserved(d, observedGen, hadEntry)
+								return
+							}
+						}
+					}
+					recordFailure(d, fromDeletedDirs, observedGen, hadEntry, fmt.Errorf("snapshots: pending deleted directory %q disappeared during sync: %w", d, err))
+					return
 				}
-				recordFailure(d, fmt.Errorf("snapshots: pending deleted directory %q disappeared during sync: %w", d, err))
-				continue
+				recordFailure(d, fromDeletedDirs, observedGen, hadEntry, err)
+				return
 			}
-			recordFailure(d, err)
-			continue
-		}
-		clearPendingDeletedDirSync(canonRoot, d)
+			clearObserved(d, observedGen, hadEntry)
+		}()
 	}
 	return failed, firstErr
 }
@@ -3037,13 +3168,109 @@ func verifyProtectedBasePathsWithCache(canonRoot string, basePaths []protectedMa
 	return infos, true, nil
 }
 
+var (
+	protectedManifestAliasComparisons atomic.Int64
+	protectedManifestPubStampProbes   atomic.Int64
+)
+
+type snapshotFileIDKey struct {
+	dev uint64
+	ino uint64
+}
+
+func snapshotFileID(info os.FileInfo) (snapshotFileIDKey, bool) {
+	if info == nil {
+		return snapshotFileIDKey{}, false
+	}
+	v := reflect.ValueOf(info.Sys())
+	if v.Kind() == reflect.Pointer && !v.IsNil() {
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return snapshotFileIDKey{}, false
+	}
+	devF := v.FieldByName("Dev")
+	inoF := v.FieldByName("Ino")
+	if !devF.IsValid() || !inoF.IsValid() {
+		return snapshotFileIDKey{}, false
+	}
+	var dev, ino uint64
+	switch {
+	case devF.CanUint():
+		dev = devF.Uint()
+	case devF.CanInt():
+		dev = uint64(devF.Int())
+	default:
+		return snapshotFileIDKey{}, false
+	}
+	switch {
+	case inoF.CanUint():
+		ino = inoF.Uint()
+	case inoF.CanInt():
+		ino = uint64(inoF.Int())
+	default:
+		return snapshotFileIDKey{}, false
+	}
+	if ino == 0 {
+		return snapshotFileIDKey{}, false
+	}
+	return snapshotFileIDKey{dev: dev, ino: ino}, true
+}
+
+// snapshotFileIdentitySet indexes os.FileInfo entries by OS (dev, ino) file
+// identity for O(1) alias / hardlink / case-insensitive checks with an
+// os.SameFile confirmation, falling back to linear os.SameFile only on
+// platforms or mock FileInfos that omit Dev/Ino fields.
+type snapshotFileIdentitySet struct {
+	byID     map[snapshotFileIDKey]os.FileInfo
+	fallback []os.FileInfo
+}
+
+func (s *snapshotFileIdentitySet) add(info os.FileInfo) {
+	if s == nil || info == nil {
+		return
+	}
+	if id, ok := snapshotFileID(info); ok {
+		if s.byID == nil {
+			s.byID = make(map[snapshotFileIDKey]os.FileInfo, 8)
+		}
+		s.byID[id] = info
+		return
+	}
+	s.fallback = append(s.fallback, info)
+}
+
+func (s *snapshotFileIdentitySet) contains(target os.FileInfo) bool {
+	if s == nil || target == nil {
+		return false
+	}
+	if id, ok := snapshotFileID(target); ok && len(s.byID) > 0 {
+		if existing, found := s.byID[id]; found {
+			protectedManifestAliasComparisons.Add(1)
+			if os.SameFile(target, existing) {
+				return true
+			}
+		}
+	}
+	for _, f := range s.fallback {
+		protectedManifestAliasComparisons.Add(1)
+		if os.SameFile(target, f) {
+			return true
+		}
+	}
+	return false
+}
+
 func fileInfoMatchesAny(target os.FileInfo, others []os.FileInfo) bool {
 	if target == nil || len(others) == 0 {
 		return false
 	}
 	for _, o := range others {
-		if o != nil && os.SameFile(target, o) {
-			return true
+		if o != nil {
+			protectedManifestAliasComparisons.Add(1)
+			if os.SameFile(target, o) {
+				return true
+			}
 		}
 	}
 	return false
@@ -3279,6 +3506,7 @@ func verifyProtectedManifestBatchStillValidLocked(canonRoot string, snap *protec
 			return false
 		}
 		for _, st := range snap.pubStamps {
+			protectedManifestPubStampProbes.Add(1)
 			info, err := os.Lstat(filepath.Join(pubRoot, st.name))
 			if err != nil || !info.Mode().IsRegular() {
 				invalidateProtectedManifestPathCacheLocked(canonRoot)
@@ -3317,6 +3545,7 @@ func verifyProtectedManifestBatchStillValidLocked(canonRoot string, snap *protec
 		return false
 	}
 	for _, st := range snap.pubStamps {
+		protectedManifestPubStampProbes.Add(1)
 		if !st.hasHash {
 			invalidateProtectedManifestPathCacheLocked(canonRoot)
 			return false
@@ -3326,6 +3555,71 @@ func verifyProtectedManifestBatchStillValidLocked(canonRoot string, snap *protec
 			invalidateProtectedManifestPathCacheLocked(canonRoot)
 			return false
 		}
+	}
+	return true
+}
+
+// verifyProtectedManifestBatchFastLocked performs a bounded O(1) check under
+// manifestPublicationMu for subsequent candidates (i > 0) after Phase 2 has
+// already run full verifyProtectedManifestBatchStillValidLocked. It validates
+// in-process write/publish epochs plus O(1) manifest.json and published-dir
+// metadata without re-stat'ing or re-hashing all P retained generations per
+// candidate (eliminating O(Q * P) work while failing closed on any change).
+func verifyProtectedManifestBatchFastLocked(canonRoot string, snap *protectedManifestBatchSnapshot) bool {
+	if snap == nil {
+		return false
+	}
+	if productionManifestWriteEpoch.Load() != snap.prodWriteEpoch || publishedManifestCacheEpoch.Load() != snap.pubEpoch {
+		invalidateProtectedManifestPathCacheLocked(canonRoot)
+		return false
+	}
+	manifestPath := filepath.Join(canonRoot, ManifestFile)
+	prodInfo, prodErr := os.Lstat(manifestPath)
+	if !snap.prodExists {
+		if !os.IsNotExist(prodErr) {
+			invalidateProtectedManifestPathCacheLocked(canonRoot)
+			return false
+		}
+	} else {
+		if prodErr != nil || !prodInfo.Mode().IsRegular() {
+			invalidateProtectedManifestPathCacheLocked(canonRoot)
+			return false
+		}
+		curProdFP := snapshotFileFingerprint(prodInfo)
+		if snap.prodFileFP.hasChangeTime && curProdFP.hasChangeTime {
+			if !snap.prodFileFP.same(curProdFP) {
+				invalidateProtectedManifestPathCacheLocked(canonRoot)
+				return false
+			}
+		} else if !snapshotFileIdentityMatches(snap.prodFileFP, curProdFP) {
+			invalidateProtectedManifestPathCacheLocked(canonRoot)
+			return false
+		}
+	}
+	pubRoot := filepath.Join(canonRoot, SnapshotPublishedDir)
+	pubDirInfo, pubDirErr := os.Lstat(pubRoot)
+	if !snap.pubDirExists {
+		if !os.IsNotExist(pubDirErr) {
+			invalidateProtectedManifestPathCacheLocked(canonRoot)
+			return false
+		}
+		return true
+	}
+	if pubDirErr != nil || !pubDirInfo.IsDir() || pubDirInfo.Mode()&os.ModeSymlink != 0 {
+		invalidateProtectedManifestPathCacheLocked(canonRoot)
+		return false
+	}
+	curPubDirFP := snapshotFileFingerprint(pubDirInfo)
+	if snap.pubDirFP.hasChangeTime && curPubDirFP.hasChangeTime {
+		if !snap.pubDirFP.sameDir(curPubDirFP) {
+			invalidateProtectedManifestPathCacheLocked(canonRoot)
+			return false
+		}
+		return true
+	}
+	if snap.pubDirFP.info == nil || !os.SameFile(snap.pubDirFP.info, pubDirInfo) || !curPubDirFP.modTime.Equal(snap.pubDirFP.modTime) {
+		invalidateProtectedManifestPathCacheLocked(canonRoot)
+		return false
 	}
 	return true
 }
