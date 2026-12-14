@@ -367,7 +367,7 @@ func TestArchiveBatchReorgConsistentAcrossAPIs(t *testing.T) {
 			if err != nil || balAfter != 900 {
 				t.Fatalf("batch GetBalanceAtContext(1) = (%d, %v), want (900, nil)", balAfter, err)
 			}
-			if _, err := b.EstimateGasAtContext(batchCtx, &witness, &contractAddr, nil, 0, 1); err != nil {
+			if _, err := b.EstimateGasAtContext(batchCtx, &witness, &contractAddr, nil, 1, 1); err != nil {
 				t.Fatalf("batch plain EstimateGasAtContext(1): %v", err)
 			}
 		})

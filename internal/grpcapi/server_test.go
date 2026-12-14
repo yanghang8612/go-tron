@@ -3,6 +3,8 @@ package grpcapi_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net"
 	"strings"
@@ -28,6 +30,7 @@ const bufSize = 1 << 20
 // testBackend is a minimal stub implementation of tronapi.Backend for grpcapi tests.
 type testBackend struct {
 	block                   *types.Block
+	blocksByNum             map[uint64]*types.Block
 	blocks                  []*types.Block // for range queries
 	blockNumCalls           int
 	lastNumQueried          uint64
@@ -42,9 +45,11 @@ type testBackend struct {
 	accountErr              error
 	accountAtErr            error
 	accountIDErr            error
+	onCtxCall               func(context.Context) error
 	accountIDAtErr          error
 	assetErr                error
 	assetByName             *contractpb.AssetIssueContract
+	assets                  []*contractpb.AssetIssueContract
 	marketErr               error
 	proposalErr             error
 	exchange                *corepb.Exchange
@@ -72,6 +77,21 @@ type testBackend struct {
 	lastAccountBalanceReq   *contractpb.AccountBalanceRequest
 	lastBlockBalanceTraceID *contractpb.BlockBalanceTrace_BlockIdentifier
 	rangeErr                error
+	broadcastErr            error
+	constantErr             error
+	estimateErr             error
+	estimateEnergy          int64
+	estimateCalls           int
+	pendingTxs              []*corepb.Transaction
+	accountResource         *tronapi.AccountResource
+	proposals               []*tronapi.ProposalInfo
+	lastDeployOpts          tronapi.DeployContractOptions
+	lastCallOpts            tronapi.ContractCallOptions
+	deployTx                *corepb.Transaction
+	triggerTx               *corepb.Transaction
+	triggerErr              error
+	lastConstantContract    common.Address
+	lastEstimateContract    common.Address
 }
 
 func (b *testBackend) CurrentBlock() *types.Block { return b.block }
@@ -80,6 +100,9 @@ func (b *testBackend) GetBlockByNumber(n uint64) (*types.Block, error) {
 	b.lastNumQueried = n
 	if b.blockErr != nil {
 		return nil, b.blockErr
+	}
+	if b.blocksByNum != nil {
+		return b.blocksByNum[n], nil
 	}
 	return b.block, nil
 }
@@ -95,7 +118,7 @@ func (b *testBackend) GetAccountAt(addr common.Address, blockNum uint64) (*types
 	}
 	return b.account, nil
 }
-func (b *testBackend) BroadcastTransaction(tx *types.Transaction) error { return nil }
+func (b *testBackend) BroadcastTransaction(tx *types.Transaction) error { return b.broadcastErr }
 func (b *testBackend) GetNodeInfo() *tronapi.NodeInfo                   { return &tronapi.NodeInfo{} }
 func (b *testBackend) PendingTransactionCount() int                     { return 0 }
 func (b *testBackend) GetContract(addr common.Address) (*contractpb.SmartContract, error) {
@@ -108,10 +131,42 @@ func (b *testBackend) GetContractAt(addr common.Address, blockNum uint64) (*cont
 	return b.contract, nil
 }
 func (b *testBackend) TriggerConstantContract(owner, contract common.Address, data []byte, energyLimit int64) (*tronapi.TriggerResult, error) {
+	if b.constantErr != nil {
+		return b.constantResult, b.constantErr
+	}
 	return b.constantResult, nil
 }
+func (b *testBackend) TriggerConstantContractWithOptions(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (*tronapi.TriggerResult, error) {
+	b.lastCallOpts = opts
+	b.lastConstantContract = contract
+	return b.TriggerConstantContract(owner, contract, data, opts.EnergyLimit)
+}
+func (b *testBackend) TriggerConstantContractWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (*tronapi.TriggerResult, error) {
+	if b.onCtxCall != nil {
+		if err := b.onCtxCall(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return b.TriggerConstantContractWithOptions(owner, contract, data, opts)
+}
 func (b *testBackend) TriggerConstantContractAt(owner, contract common.Address, data []byte, energyLimit int64, blockNum uint64) (*tronapi.TriggerResult, error) {
+	if b.constantErr != nil {
+		return b.constantResult, b.constantErr
+	}
 	return b.constantResult, nil
+}
+func (b *testBackend) TriggerConstantContractWithOptionsAt(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (*tronapi.TriggerResult, error) {
+	b.lastCallOpts = opts
+	return b.TriggerConstantContractAt(owner, contract, data, opts.EnergyLimit, blockNum)
+}
+func (b *testBackend) TriggerConstantContractWithOptionsAtContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (*tronapi.TriggerResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return b.TriggerConstantContractWithOptionsAt(owner, contract, data, opts, blockNum)
 }
 func (b *testBackend) GetTransactionByID(h common.Hash) (*corepb.Transaction, error) {
 	if b.txErr != nil {
@@ -140,11 +195,11 @@ func (b *testBackend) GetBlockByHash(h common.Hash) (*types.Block, error) {
 	if b.hashErr != nil {
 		return nil, b.hashErr
 	}
-	if b.block != nil && b.block.Hash() == h {
+	if b.block != nil && (b.block.Hash() == h || types.CanonicalJavaBlockHash(b.block) == h) {
 		return b.block, nil
 	}
 	for _, blk := range b.blocks {
-		if blk.Hash() == h {
+		if blk.Hash() == h || types.CanonicalJavaBlockHash(blk) == h {
 			return blk, nil
 		}
 	}
@@ -176,16 +231,71 @@ func (b *testBackend) BuildTransferTransaction(owner, to common.Address, amount 
 	return nil, nil
 }
 func (b *testBackend) BuildDeployContractTransaction(owner common.Address, abi string, bytecode []byte, feeLimit, callValue int64, name string, consumePercent, originEnergyLimit int64) (*corepb.Transaction, error) {
-	return nil, nil
+	if b.deployTx != nil {
+		return b.deployTx, nil
+	}
+	return &corepb.Transaction{RawData: &corepb.TransactionRaw{}}, nil
+}
+func (b *testBackend) BuildDeployContractTransactionWithOptions(owner common.Address, opts tronapi.DeployContractOptions) (*corepb.Transaction, error) {
+	b.lastDeployOpts = opts
+	return b.BuildDeployContractTransaction(owner, opts.ABIJSON, opts.Bytecode, opts.FeeLimit, opts.CallValue, opts.Name, opts.ConsumeUserResourcePercent, opts.OriginEnergyLimit)
 }
 func (b *testBackend) BuildTriggerContractTransaction(owner, contract common.Address, data []byte, feeLimit, callValue int64) (*corepb.Transaction, *tronapi.TriggerResult, error) {
-	return nil, nil, nil
+	return b.triggerTx, b.constantResult, b.triggerErr
+}
+func (b *testBackend) BuildTriggerContractTransactionWithOptions(owner, contract common.Address, data []byte, feeLimit int64, opts tronapi.ContractCallOptions) (*corepb.Transaction, *tronapi.TriggerResult, error) {
+	b.lastCallOpts = opts
+	return b.BuildTriggerContractTransaction(owner, contract, data, feeLimit, opts.CallValue)
+}
+func (b *testBackend) BuildTriggerContractTransactionWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte, feeLimit int64, opts tronapi.ContractCallOptions) (*corepb.Transaction, *tronapi.TriggerResult, error) {
+	if b.onCtxCall != nil {
+		if err := b.onCtxCall(ctx); err != nil {
+			return nil, nil, err
+		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	return b.BuildTriggerContractTransactionWithOptions(owner, contract, data, feeLimit, opts)
 }
 func (b *testBackend) EstimateEnergy(owner, contract common.Address, data []byte) (int64, error) {
-	return 0, nil
+	b.estimateCalls++
+	b.lastEstimateContract = contract
+	if b.estimateErr != nil {
+		return 0, b.estimateErr
+	}
+	return b.estimateEnergy, nil
+}
+func (b *testBackend) EstimateEnergyWithOptions(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (int64, error) {
+	b.lastCallOpts = opts
+	return b.EstimateEnergy(owner, contract, data)
+}
+func (b *testBackend) EstimateEnergyWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (int64, error) {
+	if b.onCtxCall != nil {
+		if err := b.onCtxCall(ctx); err != nil {
+			return 0, err
+		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	return b.EstimateEnergyWithOptions(owner, contract, data, opts)
 }
 func (b *testBackend) EstimateEnergyAt(owner, contract common.Address, data []byte, blockNum uint64) (int64, error) {
-	return 0, nil
+	if b.estimateErr != nil {
+		return 0, b.estimateErr
+	}
+	return b.estimateEnergy, nil
+}
+func (b *testBackend) EstimateEnergyWithOptionsAt(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (int64, error) {
+	b.lastCallOpts = opts
+	return b.EstimateEnergyAt(owner, contract, data, blockNum)
+}
+func (b *testBackend) EstimateEnergyWithOptionsAtContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (int64, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	return b.EstimateEnergyWithOptionsAt(owner, contract, data, opts, blockNum)
 }
 func (b *testBackend) GetAccountResourceAt(addr common.Address, blockNum uint64) (*tronapi.AccountResource, error) {
 	return nil, nil
@@ -194,7 +304,7 @@ func (b *testBackend) GetRewardAt(addr common.Address, blockNum uint64) (*tronap
 	return nil, nil
 }
 func (b *testBackend) GetAccountResource(addr common.Address) (*tronapi.AccountResource, error) {
-	return nil, nil
+	return b.accountResource, nil
 }
 func (b *testBackend) GetAccountBalanceTrace(req *contractpb.AccountBalanceRequest) (*contractpb.AccountBalanceResponse, error) {
 	b.lastAccountBalanceReq = req
@@ -241,7 +351,7 @@ func (b *testBackend) ListProposals() ([]*tronapi.ProposalInfo, error) {
 	if b.proposalErr != nil {
 		return nil, b.proposalErr
 	}
-	return nil, nil
+	return b.proposals, nil
 }
 func (b *testBackend) ListProposalsAt(blockNum uint64) ([]*tronapi.ProposalInfo, error) {
 	if b.proposalErr != nil {
@@ -295,8 +405,10 @@ func (b *testBackend) GetReward(addr common.Address) (*tronapi.RewardInfo, error
 func (b *testBackend) GetTransactionFromPending(txID string) (*corepb.Transaction, error) {
 	return nil, nil
 }
-func (b *testBackend) GetTransactionListFromPending() ([]*corepb.Transaction, error) { return nil, nil }
-func (b *testBackend) ListNodes() ([]*tronapi.PeerInfo, error)                       { return nil, nil }
+func (b *testBackend) GetTransactionListFromPending() ([]*corepb.Transaction, error) {
+	return b.pendingTxs, nil
+}
+func (b *testBackend) ListNodes() ([]*tronapi.PeerInfo, error) { return nil, nil }
 func (b *testBackend) GetAssetIssueByID(id int64) (*contractpb.AssetIssueContract, error) {
 	return nil, b.assetErr
 }
@@ -316,10 +428,16 @@ func (b *testBackend) GetAssetIssueByNameAt(name []byte, blockNum uint64) (*cont
 	return b.assetByName, nil
 }
 func (b *testBackend) GetAssetIssueList() ([]*contractpb.AssetIssueContract, error) {
-	return nil, b.assetErr
+	if b.assetErr != nil {
+		return nil, b.assetErr
+	}
+	return b.assets, nil
 }
 func (b *testBackend) GetAssetIssueListAt(blockNum uint64) ([]*contractpb.AssetIssueContract, error) {
-	return nil, b.assetErr
+	if b.assetErr != nil {
+		return nil, b.assetErr
+	}
+	return b.assets, nil
 }
 func (b *testBackend) GetAssetIssueListPaginated(offset, limit int) ([]*contractpb.AssetIssueContract, error) {
 	return nil, b.assetErr
@@ -449,7 +567,7 @@ func (b *testBackend) ListProposalsPaginated(offset, limit int) ([]*tronapi.Prop
 	if b.proposalErr != nil {
 		return nil, b.proposalErr
 	}
-	return nil, nil
+	return b.proposals, nil
 }
 func (b *testBackend) ListProposalsPaginatedAt(offset, limit int, blockNum uint64) ([]*tronapi.ProposalInfo, error) {
 	if b.proposalErr != nil {
@@ -565,9 +683,12 @@ func TestTriggerConstantContractCarriesEnergyPenalty(t *testing.T) {
 		EnergyUsed:    123,
 		EnergyPenalty: 17,
 	}})
+	var ownerAddr, contractAddr common.Address
+	ownerAddr[0], ownerAddr[20] = 0x41, 0x01
+	contractAddr[0], contractAddr[20] = 0x41, 0x02
 	resp, err := client.TriggerConstantContract(context.Background(), &contractpb.TriggerSmartContract{
-		OwnerAddress:    []byte{0x41, 0x01},
-		ContractAddress: []byte{0x41, 0x02},
+		OwnerAddress:    ownerAddr.Bytes(),
+		ContractAddress: contractAddr.Bytes(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -609,12 +730,19 @@ func TestGetBlockByNum_NotFound(t *testing.T) {
 	}
 }
 
-func TestGetBlockByNum_BackendErrorReturnsNotFound(t *testing.T) {
+type stubPrunedErr struct{ msg string }
+
+func (e *stubPrunedErr) Error() string       { return e.msg }
+func (e *stubPrunedErr) PrunedHistory() bool { return true }
+
+func TestGetBlockByNum_BackendErrorReturnsInternal(t *testing.T) {
+	// P2-R19-06: unexpected backend/storage errors must surface as codes.Internal,
+	// never masked as NotFound.
 	backendErr := errors.New("rawdb: block 1 decode: corrupt")
 	client := newTestClient(t, &testBackend{blockErr: backendErr})
 	_, err := client.GetBlockByNum(context.Background(), &apipb.NumberMessage{Num: 1})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound, got %v", err)
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("want Internal, got %v", err)
 	}
 }
 
@@ -865,12 +993,19 @@ func TestGetBlockByNum2_Found(t *testing.T) {
 func TestGetBlockLatestUsesCurrentBlock(t *testing.T) {
 	blk := makeBlock(8)
 	client := newTestClient(t, &testBackend{block: blk})
-	resp, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "latest", Detail: true})
+	resp, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "", Detail: true})
 	if err != nil {
-		t.Fatalf("GetBlock latest: %v", err)
+		t.Fatalf("GetBlock empty (head): %v", err)
 	}
 	if resp.GetBlockHeader().GetRawData().GetNumber() != 8 {
 		t.Fatalf("want block 8, got %d", resp.GetBlockHeader().GetRawData().GetNumber())
+	}
+	// P2-R17-07: "latest" and "earliest" are NOT valid block selectors in java-tron.
+	for _, badSel := range []string{"latest", "earliest"} {
+		_, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: badSel})
+		if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "id must be legal block hash.") {
+			t.Fatalf("GetBlock(%q) = %v, want InvalidArgument 'id must be legal block hash.'", badSel, err)
+		}
 	}
 }
 
@@ -907,30 +1042,232 @@ func TestGetBlockIDUsesHashLookup(t *testing.T) {
 }
 
 func TestGetBlockDetailFalseOmitsTransactionBody(t *testing.T) {
-	blk := types.NewBlockFromPB(&corepb.Block{
+	// §5.3 + P2-R18-07: distinct head (11) vs requested height (2), multi-tx ordering,
+	// exact raw bytes & independently computed SHA-256, signed hash-prefix bounds,
+	// missing numeric -> empty BlockExtention + OK, and Unicode decimal digit "２".
+	headBlk := types.NewBlockFromPB(&corepb.Block{
 		BlockHeader: &corepb.BlockHeader{
 			RawData: &corepb.BlockHeaderRaw{Number: 11},
 		},
 		Transactions: []*corepb.Transaction{{
-			RawData: &corepb.TransactionRaw{Timestamp: 99},
+			RawData: &corepb.TransactionRaw{Timestamp: 111},
 		}},
 	})
-	client := newTestClient(t, &testBackend{block: blk})
-	resp, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "11"})
+	blk2 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 2},
+		},
+		Transactions: []*corepb.Transaction{
+			{RawData: &corepb.TransactionRaw{Timestamp: 99}},
+			{RawData: &corepb.TransactionRaw{Timestamp: 100}},
+		},
+	})
+	backend := &testBackend{
+		block:       headBlk,
+		blocksByNum: map[uint64]*types.Block{2: blk2, 11: headBlk},
+	}
+	client := newTestClient(t, backend)
+
+	// Independently verify exact raw bytes ("7063") and SHA-256 for timestamp=99.
+	wantRaw99, _ := hex.DecodeString("7063")
+	wantHash99 := sha256.Sum256(wantRaw99)
+	if hex.EncodeToString(wantHash99[:]) != "d8463bd3ba4b10e5916f65fa7b0c1f9f91f67ca40cc25b48810fb2f5a3340488" {
+		t.Fatalf("unexpected SHA-256 for 7063: %x", wantHash99)
+	}
+	wantRaw100, _ := hex.DecodeString("7064")
+	wantHash100 := sha256.Sum256(wantRaw100)
+
+	// P2-R17-07: detail=false clears transactions (Wallet.java:4836-4840).
+	resp, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "2"})
 	if err != nil {
-		t.Fatalf("GetBlock detail=false: %v", err)
+		t.Fatalf("GetBlock(2, detail=false): %v", err)
 	}
-	txs := resp.GetTransactions()
-	if len(txs) != 1 {
-		t.Fatalf("transaction count = %d, want 1", len(txs))
+	if resp.GetBlockHeader().GetRawData().GetNumber() != 2 || backend.lastNumQueried != 2 {
+		t.Fatalf("GetBlock(2) returned num=%d queried=%d, want 2/2", resp.GetBlockHeader().GetRawData().GetNumber(), backend.lastNumQueried)
 	}
-	if txs[0].GetTransaction() != nil {
-		t.Fatal("detail=false returned full transaction body")
+	if len(resp.GetTransactions()) != 0 {
+		t.Fatalf("detail=false transaction count = %d, want 0", len(resp.GetTransactions()))
 	}
-	if len(txs[0].GetTxid()) != common.HashLength {
-		t.Fatalf("txid length = %d, want %d", len(txs[0].GetTxid()), common.HashLength)
+
+	assertMultiTxBlock2 := func(label string, ext *apipb.BlockExtention) {
+		t.Helper()
+		if ext.GetBlockHeader().GetRawData().GetNumber() != 2 {
+			t.Fatalf("%s block number = %d, want 2", label, ext.GetBlockHeader().GetRawData().GetNumber())
+		}
+		txs := ext.GetTransactions()
+		if len(txs) != 2 {
+			t.Fatalf("%s tx count = %d, want 2", label, len(txs))
+		}
+		wantRaws := [][]byte{wantRaw99, wantRaw100}
+		wantHashes := [][32]byte{wantHash99, wantHash100}
+		for i, txExt := range txs {
+			if txExt.GetResult() == nil || !txExt.GetResult().GetResult() || txExt.GetResult().GetCode() != apipb.Return_SUCCESS {
+				t.Fatalf("%s tx[%d] Result = %+v, want {true, SUCCESS}", label, i, txExt.GetResult())
+			}
+			gotRaw, mErr := proto.Marshal(txExt.GetTransaction().GetRawData())
+			if mErr != nil || !bytes.Equal(gotRaw, wantRaws[i]) {
+				t.Fatalf("%s tx[%d] raw bytes = (%x, %v), want %x", label, i, gotRaw, mErr, wantRaws[i])
+			}
+			if !bytes.Equal(txExt.GetTxid(), wantHashes[i][:]) {
+				t.Fatalf("%s tx[%d] txid = %x, want %x", label, i, txExt.GetTxid(), wantHashes[i][:])
+			}
+		}
+	}
+
+	// "+2" (distinct from head 11) and full-width Unicode digit "２" both resolve block 2.
+	respPlus2, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "+2", Detail: true})
+	if err != nil {
+		t.Fatalf("GetBlock(+2, detail=true): %v", err)
+	}
+	if backend.lastNumQueried != 2 {
+		t.Fatalf("GetBlock(+2) queried %d, want 2", backend.lastNumQueried)
+	}
+	assertMultiTxBlock2("GetBlock(+2, detail=true)", respPlus2)
+
+	respFW2, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "\uFF12", Detail: true})
+	if err != nil {
+		t.Fatalf("GetBlock(full-width 2, detail=true): %v", err)
+	}
+	if backend.lastNumQueried != 2 {
+		t.Fatalf("GetBlock(full-width 2) queried %d, want 2", backend.lastNumQueried)
+	}
+	assertMultiTxBlock2("GetBlock(full-width 2, detail=true)", respFW2)
+
+	now2, err := client.GetNowBlock2(context.Background(), &apipb.EmptyMessage{})
+	if err != nil || now2.GetBlockHeader().GetRawData().GetNumber() != 11 || len(now2.GetTransactions()) != 1 ||
+		now2.GetTransactions()[0].GetResult() == nil || !now2.GetTransactions()[0].GetResult().GetResult() ||
+		now2.GetTransactions()[0].GetResult().GetCode() != apipb.Return_SUCCESS {
+		t.Fatalf("GetNowBlock2 = (%+v, %v), want head block 11 with tx Result{true, SUCCESS}", now2, err)
+	}
+	byNum2, err := client.GetBlockByNum2(context.Background(), &apipb.NumberMessage{Num: 2})
+	if err != nil {
+		t.Fatalf("GetBlockByNum2(2): %v", err)
+	}
+	assertMultiTxBlock2("GetBlockByNum2(2)", byNum2)
+
+	// Negative numeric selector rejected with InvalidArgument.
+	if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "-1"}); status.Code(err) != codes.InvalidArgument ||
+		!strings.Contains(err.Error(), "num must be non-positive number.") {
+		t.Fatalf("GetBlock(-1) = %v, want InvalidArgument 'num must be non-positive number.'", err)
+	}
+
+	// P2-R18-07: Missing / above-head numeric block ("999", missing "5") returns empty BlockExtention + OK.
+	for _, missNum := range []string{"999", "5"} {
+		emptyResp, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: missNum, Detail: true})
+		if err != nil {
+			t.Fatalf("GetBlock(%q) err = %v, want nil (OK empty BlockExtention)", missNum, err)
+		}
+		if len(emptyResp.GetBlockid()) != 0 || emptyResp.GetBlockHeader() != nil || len(emptyResp.GetTransactions()) != 0 {
+			t.Fatalf("GetBlock(%q) = %+v, want empty BlockExtention{}", missNum, emptyResp)
+		}
+	}
+
+	// P2-R18-07: Signed 64-bit hash prefix bounds reject height > head (12) and signed negative (-1 = 64*'f')
+	// with InvalidArgument "id must be legal block hash." BEFORE touching hash storage.
+	prevHashCalls := backend.hashCalls
+	for _, badHash := range []string{
+		"000000000000000c" + strings.Repeat("a", 48),
+		strings.Repeat("f", 64),
+	} {
+		_, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: badHash, Detail: true})
+		if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "id must be legal block hash.") {
+			t.Fatalf("GetBlock(%q) = %v, want InvalidArgument 'id must be legal block hash.'", badHash, err)
+		}
+	}
+	if backend.hashCalls != prevHashCalls {
+		t.Fatalf("illegal block hash prefixes triggered %d backend hash lookups, want 0", backend.hashCalls-prevHashCalls)
+	}
+
+	// P2-R20-08: Typed NotFound() bool is authoritative — only NotFound()==true maps to empty OK,
+	// while pruned errors map to FailedPrecondition and untyped text like "block index segment not found"
+	// or explicit NotFound()==false MUST surface as codes.Internal!
+	backend.blockErr = &stubGRPCNotFoundErr{msg: "block 2 not found", notFound: true}
+	respMissNum, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "2", Detail: true})
+	if err != nil || respMissNum.GetBlockHeader() != nil || len(respMissNum.GetBlockid()) != 0 {
+		t.Fatalf("P2-R20-08 typed NotFound block num = (%+v, %v), want empty OK", respMissNum, err)
+	}
+	backend.blockErr = &stubPrunedErr{msg: "block 2 pruned"}
+	if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "2", Detail: true}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("P2-R20-08 pruned block num = %v, want FailedPrecondition", err)
+	}
+	for _, internalErr := range []error{
+		errors.New("rawdb: block 2 decode: corrupt"),
+		errors.New("block index segment not found"),
+		errors.New("block 2 not found"),
+		&stubGRPCNotFoundErr{msg: "block 2 not found", notFound: false},
+	} {
+		backend.blockErr = internalErr
+		if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "2", Detail: true}); status.Code(err) != codes.Internal {
+			t.Fatalf("P2-R20-08 GetBlock num(%v) = %v, want Internal", internalErr, err)
+		}
+		if _, err := client.GetBlockByNum(context.Background(), &apipb.NumberMessage{Num: 2}); status.Code(err) != codes.Internal {
+			t.Fatalf("P2-R20-08 GetBlockByNum(%v) = %v, want Internal", internalErr, err)
+		}
+	}
+	backend.blockErr = nil
+
+	legalHash := "0000000000000002" + strings.Repeat("b", 48)
+	backend.hashErr = &stubGRPCNotFoundErr{msg: "block not found", notFound: true}
+	respMissHash, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: legalHash, Detail: true})
+	if err != nil || respMissHash.GetBlockHeader() != nil || len(respMissHash.GetBlockid()) != 0 {
+		t.Fatalf("P2-R20-08 typed NotFound block hash = (%+v, %v), want empty OK", respMissHash, err)
+	}
+	backend.hashErr = &stubPrunedErr{msg: "block 2 pruned"}
+	if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: legalHash, Detail: true}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("P2-R20-08 pruned block hash = %v, want FailedPrecondition", err)
+	}
+	for _, internalErr := range []error{
+		errors.New("block body missing for indexed block 2 hash " + legalHash),
+		errors.New("block index segment not found"),
+		errors.New("block not found"),
+		&stubGRPCNotFoundErr{msg: "block not found", notFound: false},
+	} {
+		backend.hashErr = internalErr
+		if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: legalHash, Detail: true}); status.Code(err) != codes.Internal {
+			t.Fatalf("P2-R20-08 GetBlock hash(%v) = %v, want Internal", internalErr, err)
+		}
+		hashBytes, _ := hex.DecodeString(legalHash)
+		if _, err := client.GetBlockById(context.Background(), &apipb.BytesMessage{Value: hashBytes}); status.Code(err) != codes.Internal {
+			t.Fatalf("P2-R20-08 GetBlockById(%v) = %v, want Internal", internalErr, err)
+		}
+	}
+	backend.hashErr = nil
+
+	// P2-R20-01: BlockExtention normalizes non-canonical unknown-field transactions & emits Java-canonical Txid.
+	nonCanonTxBytes, _ := hex.DecodeString("0a087002f80101f00102")
+	var nonCanonPB corepb.Transaction
+	if err := proto.Unmarshal(nonCanonTxBytes, &nonCanonPB); err != nil {
+		t.Fatalf("unmarshal non-canon tx: %v", err)
+	}
+	ncBlk := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 11}},
+		Transactions: []*corepb.Transaction{&nonCanonPB},
+	})
+	backend.block = ncBlk
+	if backend.blocksByNum != nil {
+		backend.blocksByNum[11] = ncBlk
+	}
+	respNC, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "11", Detail: true})
+	if err != nil || len(respNC.GetTransactions()) != 1 {
+		t.Fatalf("P2-R20-01 GetBlock non-canon tx = (%+v, %v)", respNC, err)
+	}
+	const wantNCTxID = "957d1274e792606da4d0b4fae3cae18fadff6dc379e24532d9618c722d608103"
+	if gotID := hex.EncodeToString(respNC.GetTransactions()[0].GetTxid()); gotID != wantNCTxID {
+		t.Fatalf("P2-R20-01 gRPC BlockExtention Txid = %s, want %s", gotID, wantNCTxID)
+	}
+	gotNCRaw, _ := proto.Marshal(respNC.GetTransactions()[0].GetTransaction().GetRawData())
+	if hex.EncodeToString(gotNCRaw) != "7002f00102f80101" {
+		t.Fatalf("P2-R20-01 gRPC BlockExtention Transaction.RawData = %x, want 7002f00102f80101", gotNCRaw)
 	}
 }
+
+type stubGRPCNotFoundErr struct {
+	msg      string
+	notFound bool
+}
+
+func (e *stubGRPCNotFoundErr) Error() string  { return e.msg }
+func (e *stubGRPCNotFoundErr) NotFound() bool { return e.notFound }
 
 func TestGetBlockById_NotFound(t *testing.T) {
 	client := newTestClient(t, &testBackend{})
@@ -940,12 +1277,13 @@ func TestGetBlockById_NotFound(t *testing.T) {
 	}
 }
 
-func TestGetBlockById_BackendErrorReturnsNotFound(t *testing.T) {
+func TestGetBlockById_BackendErrorReturnsInternal(t *testing.T) {
+	// P2-R19-06: unexpected backend/storage errors must surface as codes.Internal.
 	backendErr := errors.New("rawdb: cold block index corrupt")
 	client := newTestClient(t, &testBackend{hashErr: backendErr})
 	_, err := client.GetBlockById(context.Background(), &apipb.BytesMessage{Value: make([]byte, 32)})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound, got %v", err)
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("want Internal, got %v", err)
 	}
 }
 
@@ -1012,30 +1350,46 @@ func TestGetBlockByLimitNextRejectsInvalidRangeBeforeBackend(t *testing.T) {
 	}
 }
 
-func TestGetBlockByLimitNextBackendErrorReturnsEmpty(t *testing.T) {
-	backend := &testBackend{rangeErr: errors.New("rawdb: block 2 decode: corrupt")}
-	client := newTestClient(t, backend)
+func TestGetBlockByLimitNextBackendErrorHandling(t *testing.T) {
+	// P2-R21-06: Only typed NotFound()==true returns empty OK; pruned maps to FailedPrecondition;
+	// storage corruption, untyped "not found" text, and NotFound()==false surface as codes.Internal.
+	for _, internalErr := range []error{
+		errors.New("rawdb: block 2 decode: corrupt"),
+		errors.New("block index segment not found"),
+		errors.New("block not found"),
+		&stubGRPCNotFoundErr{msg: "block 2 not found", notFound: false},
+	} {
+		backend := &testBackend{rangeErr: internalErr}
+		client := newTestClient(t, backend)
+		if _, err := client.GetBlockByLimitNext(context.Background(), &apipb.BlockLimit{StartNum: 1, EndNum: 3}); status.Code(err) != codes.Internal {
+			t.Fatalf("GetBlockByLimitNext(%v) = %v, want Internal", internalErr, err)
+		}
+		if _, err := client.GetBlockByLimitNext2(context.Background(), &apipb.BlockLimit{StartNum: 1, EndNum: 3}); status.Code(err) != codes.Internal {
+			t.Fatalf("GetBlockByLimitNext2(%v) = %v, want Internal", internalErr, err)
+		}
+		if backend.rangeCalls != 2 || backend.lastRangeStart != 1 || backend.lastRangeEnd != 3 {
+			t.Fatalf("range calls = %d [%d,%d), want 2 [1,3)", backend.rangeCalls, backend.lastRangeStart, backend.lastRangeEnd)
+		}
+	}
 
-	resp, err := client.GetBlockByLimitNext(context.Background(), &apipb.BlockLimit{StartNum: 1, EndNum: 3})
-	if err != nil {
-		t.Fatalf("GetBlockByLimitNext: %v", err)
+	prunedBackend := &testBackend{rangeErr: &stubPrunedErr{msg: "block 2 pruned"}}
+	prunedClient := newTestClient(t, prunedBackend)
+	if _, err := prunedClient.GetBlockByLimitNext(context.Background(), &apipb.BlockLimit{StartNum: 1, EndNum: 3}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("GetBlockByLimitNext(pruned) = %v, want FailedPrecondition", err)
 	}
-	if len(resp.GetBlock()) != 0 {
-		t.Fatalf("GetBlockByLimitNext returned %d blocks, want 0", len(resp.GetBlock()))
-	}
-	if backend.rangeCalls != 1 || backend.lastRangeStart != 1 || backend.lastRangeEnd != 3 {
-		t.Fatalf("range call = %d [%d,%d), want 1 [1,3)", backend.rangeCalls, backend.lastRangeStart, backend.lastRangeEnd)
+	if _, err := prunedClient.GetBlockByLimitNext2(context.Background(), &apipb.BlockLimit{StartNum: 1, EndNum: 3}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("GetBlockByLimitNext2(pruned) = %v, want FailedPrecondition", err)
 	}
 
-	resp2, err := client.GetBlockByLimitNext2(context.Background(), &apipb.BlockLimit{StartNum: 1, EndNum: 3})
-	if err != nil {
-		t.Fatalf("GetBlockByLimitNext2: %v", err)
+	notFoundBackend := &testBackend{rangeErr: &stubGRPCNotFoundErr{msg: "block 2 not found", notFound: true}}
+	notFoundClient := newTestClient(t, notFoundBackend)
+	resp, err := notFoundClient.GetBlockByLimitNext(context.Background(), &apipb.BlockLimit{StartNum: 1, EndNum: 3})
+	if err != nil || len(resp.GetBlock()) != 0 {
+		t.Fatalf("GetBlockByLimitNext(typed notFound) = (%+v, %v), want empty OK", resp, err)
 	}
-	if len(resp2.GetBlock()) != 0 {
-		t.Fatalf("GetBlockByLimitNext2 returned %d blocks, want 0", len(resp2.GetBlock()))
-	}
-	if backend.rangeCalls != 2 {
-		t.Fatalf("range calls = %d, want 2", backend.rangeCalls)
+	resp2, err := notFoundClient.GetBlockByLimitNext2(context.Background(), &apipb.BlockLimit{StartNum: 1, EndNum: 3})
+	if err != nil || len(resp2.GetBlock()) != 0 {
+		t.Fatalf("GetBlockByLimitNext2(typed notFound) = (%+v, %v), want empty OK", resp2, err)
 	}
 }
 
@@ -1051,27 +1405,46 @@ func TestGetBlockByLatestNum(t *testing.T) {
 	}
 }
 
-func TestGetBlockByLatestNumBackendErrorReturnsEmpty(t *testing.T) {
-	backend := &testBackend{block: makeBlock(10), rangeErr: errors.New("rawdb: block 10 decode: corrupt")}
-	client := newTestClient(t, backend)
+func TestGetBlockByLatestNumBackendErrorHandling(t *testing.T) {
+	// P2-R21-06: Only typed NotFound()==true returns empty OK; pruned maps to FailedPrecondition;
+	// storage corruption, untyped "not found" text, and NotFound()==false surface as codes.Internal.
+	for _, internalErr := range []error{
+		errors.New("rawdb: block 10 decode: corrupt"),
+		errors.New("block index segment not found"),
+		errors.New("block not found"),
+		&stubGRPCNotFoundErr{msg: "block 10 not found", notFound: false},
+	} {
+		backend := &testBackend{block: makeBlock(10), rangeErr: internalErr}
+		client := newTestClient(t, backend)
+		if _, err := client.GetBlockByLatestNum(context.Background(), &apipb.NumberMessage{Num: 1}); status.Code(err) != codes.Internal {
+			t.Fatalf("GetBlockByLatestNum(%v) = %v, want Internal", internalErr, err)
+		}
+		if _, err := client.GetBlockByLatestNum2(context.Background(), &apipb.NumberMessage{Num: 1}); status.Code(err) != codes.Internal {
+			t.Fatalf("GetBlockByLatestNum2(%v) = %v, want Internal", internalErr, err)
+		}
+		if backend.rangeCalls != 2 {
+			t.Fatalf("range calls = %d, want 2", backend.rangeCalls)
+		}
+	}
 
-	resp, err := client.GetBlockByLatestNum(context.Background(), &apipb.NumberMessage{Num: 1})
-	if err != nil {
-		t.Fatalf("GetBlockByLatestNum: %v", err)
+	prunedBackend := &testBackend{block: makeBlock(10), rangeErr: &stubPrunedErr{msg: "block 10 pruned"}}
+	prunedClient := newTestClient(t, prunedBackend)
+	if _, err := prunedClient.GetBlockByLatestNum(context.Background(), &apipb.NumberMessage{Num: 1}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("GetBlockByLatestNum(pruned) = %v, want FailedPrecondition", err)
 	}
-	if len(resp.GetBlock()) != 0 {
-		t.Fatalf("GetBlockByLatestNum returned %d blocks, want 0", len(resp.GetBlock()))
+	if _, err := prunedClient.GetBlockByLatestNum2(context.Background(), &apipb.NumberMessage{Num: 1}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("GetBlockByLatestNum2(pruned) = %v, want FailedPrecondition", err)
 	}
 
-	resp2, err := client.GetBlockByLatestNum2(context.Background(), &apipb.NumberMessage{Num: 1})
-	if err != nil {
-		t.Fatalf("GetBlockByLatestNum2: %v", err)
+	notFoundBackend := &testBackend{block: makeBlock(10), rangeErr: &stubGRPCNotFoundErr{msg: "block 10 not found", notFound: true}}
+	notFoundClient := newTestClient(t, notFoundBackend)
+	resp, err := notFoundClient.GetBlockByLatestNum(context.Background(), &apipb.NumberMessage{Num: 1})
+	if err != nil || len(resp.GetBlock()) != 0 {
+		t.Fatalf("GetBlockByLatestNum(typed notFound) = (%+v, %v), want empty OK", resp, err)
 	}
-	if len(resp2.GetBlock()) != 0 {
-		t.Fatalf("GetBlockByLatestNum2 returned %d blocks, want 0", len(resp2.GetBlock()))
-	}
-	if backend.rangeCalls != 2 {
-		t.Fatalf("range calls = %d, want 2", backend.rangeCalls)
+	resp2, err := notFoundClient.GetBlockByLatestNum2(context.Background(), &apipb.NumberMessage{Num: 1})
+	if err != nil || len(resp2.GetBlock()) != 0 {
+		t.Fatalf("GetBlockByLatestNum2(typed notFound) = (%+v, %v), want empty OK", resp2, err)
 	}
 }
 
@@ -1646,10 +2019,34 @@ func TestDeployContract_InvalidArgument(t *testing.T) {
 }
 
 func TestEstimateEnergy_InvalidArgument(t *testing.T) {
-	client := newTestClient(t, &testBackend{})
-	_, err := client.EstimateEnergy(context.Background(), &contractpb.TriggerSmartContract{})
-	if status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("want InvalidArgument, got %v", err)
+	backend := &testBackend{
+		estimateEnergy:       4242,
+		lastEstimateContract: common.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x11}, 20)...)),
+	}
+	client := newTestClient(t, backend)
+	// Transport-level empty TriggerSmartContract (P2-R12-09 / §5.3): reaches backend constant
+	// deployment (proving actual backend invocation via non-zero sentinel + call counter).
+	emptyResp, err := client.EstimateEnergy(context.Background(), &contractpb.TriggerSmartContract{})
+	if err != nil {
+		t.Fatalf("EstimateEnergy empty request returned transport error %v, want RPC response envelope", err)
+	}
+	if !emptyResp.GetResult().GetResult() || emptyResp.GetResult().GetCode() != apipb.Return_SUCCESS ||
+		emptyResp.GetEnergyRequired() != 4242 || backend.estimateCalls != 1 || backend.lastEstimateContract != (common.Address{}) {
+		t.Fatalf("EstimateEnergy empty request = (%+v, calls=%d, lastContract=%s), want SUCCESS + energy=4242 + 1 backend call with zero contract",
+			emptyResp, backend.estimateCalls, backend.lastEstimateContract.Hex())
+	}
+
+	// Malformed non-empty contract address is rejected with CONTRACT_VALIDATE_ERROR BEFORE backend.
+	resp, err := client.EstimateEnergy(context.Background(), &contractpb.TriggerSmartContract{
+		ContractAddress: []byte{0x01, 0x02},
+	})
+	if err != nil {
+		t.Fatalf("EstimateEnergy invalid contract address returned transport error %v, want CONTRACT_VALIDATE_ERROR envelope", err)
+	}
+	if resp.GetResult().GetResult() || resp.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR ||
+		string(resp.GetResult().GetMessage()) != "Contract validate error : Smart contract is not exist." ||
+		resp.GetEnergyRequired() != 0 || backend.estimateCalls != 1 {
+		t.Fatalf("EstimateEnergy invalid contract address = (%+v, calls=%d), want CONTRACT_VALIDATE_ERROR with 0 additional backend calls", resp, backend.estimateCalls)
 	}
 }
 
@@ -1685,7 +2082,10 @@ func TestGetAssetIssueByNameAndListByName(t *testing.T) {
 		Name:        []byte("TOKEN"),
 		TotalSupply: 99,
 	}
-	client := newTestClient(t, &testBackend{assetByName: asset})
+	client := newTestClient(t, &testBackend{
+		assetByName: asset,
+		assets:      []*contractpb.AssetIssueContract{asset},
+	})
 
 	byName, err := client.GetAssetIssueByName(context.Background(), &apipb.BytesMessage{Value: []byte("TOKEN")})
 	if err != nil {

@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -504,13 +507,27 @@ func TestWriteBlockListResetsAnyBudgetPerBlock(t *testing.T) {
 			}
 
 			// Verify every block in writeBlockList matches single-block writeBlock byte-for-byte
-			// and unpacks the last transaction's Any payload as an object.
+			// (modulo writeBlock's Java-compatible trailing LF) and unpacks the last transaction's Any payload as an object.
+			if gotCT := listRec.Header().Get("Content-Type"); gotCT != "application/json;charset=utf-8" {
+				t.Fatalf("%s (visible=%v): writeBlockList Content-Type = %q, want application/json;charset=utf-8", tc.name, visible, gotCT)
+			}
+			if !bytes.HasSuffix(listRec.Body.Bytes(), []byte("\n")) {
+				t.Fatalf("%s (visible=%v): writeBlockList missing trailing LF", tc.name, visible)
+			}
 			for i, blk := range blocks {
 				singleRec := httptest.NewRecorder()
 				opts.writeBlock(singleRec, blk.Proto())
-				if !bytes.Equal(parsed.Block[i], singleRec.Body.Bytes()) {
+				if gotCT := singleRec.Header().Get("Content-Type"); gotCT != "application/json;charset=utf-8" {
+					t.Fatalf("%s (visible=%v) block[%d]: writeBlock Content-Type = %q, want application/json;charset=utf-8", tc.name, visible, i, gotCT)
+				}
+				singleRaw := singleRec.Body.Bytes()
+				if !bytes.HasSuffix(singleRaw, []byte("\n")) {
+					t.Fatalf("%s (visible=%v) block[%d]: writeBlock missing trailing LF", tc.name, visible, i)
+				}
+				singleTrimmed := bytes.TrimSuffix(singleRaw, []byte("\n"))
+				if !bytes.Equal(parsed.Block[i], singleTrimmed) {
 					t.Fatalf("%s (visible=%v) block[%d]: writeBlockList output differs from single writeBlock (listLen=%d singleLen=%d)",
-						tc.name, visible, i, len(parsed.Block[i]), singleRec.Body.Len())
+						tc.name, visible, i, len(parsed.Block[i]), len(singleTrimmed))
 				}
 			}
 
@@ -567,5 +584,252 @@ func BenchmarkMarshalBlock216Tx_LegacyMap(b *testing.B) {
 		if err != nil || len(out) == 0 {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestTronJSONStream_ListHelpersGoldenEquivalence(t *testing.T) {
+	owner := make([]byte, 21)
+	owner[0] = 0x41
+	owner[20] = 0x11
+	txInfo := &corepb.TransactionInfo{
+		Id:              bytes.Repeat([]byte{0xaa}, 32),
+		Fee:             12345,
+		BlockNumber:     99,
+		BlockTimeStamp:  1700000000000,
+		ContractAddress: owner,
+		Receipt: &corepb.ResourceReceipt{
+			EnergyUsage:      500,
+			EnergyUsageTotal: 500,
+			Result:           corepb.Transaction_Result_SUCCESS,
+		},
+	}
+	asset := &contractpb.AssetIssueContract{
+		Id:           "1000001",
+		OwnerAddress: owner,
+		Name:         []byte("Gold"),
+		Abbr:         []byte("GLD"),
+		TotalSupply:  5000000,
+	}
+	exchange := &corepb.Exchange{
+		ExchangeId:         7,
+		CreatorAddress:     owner,
+		CreateTime:         1700000000000,
+		FirstTokenId:       []byte("_"),
+		FirstTokenBalance:  1000,
+		SecondTokenId:      []byte("1000001"),
+		SecondTokenBalance: 2000,
+	}
+
+	for _, visible := range []bool{false, true} {
+		for _, int64Str := range []bool{false, true} {
+			opts := tronJSON{visible: visible, int64AsString: int64Str}
+
+			// 1. writeMessageArray vs []map[string]any
+			rec := httptest.NewRecorder()
+			opts.writeMessageArray(rec, 1, func(i int) proto.Message { return txInfo })
+			wantArr, _ := json.Marshal([]map[string]any{opts.marshalMessage(txInfo.ProtoReflect())})
+			assertJSONSemanticEqual(t, fmt.Sprintf("txInfo visible=%v int64Str=%v", visible, int64Str), rec.Body.Bytes(), wantArr)
+
+			// 2. writeWrappedMessageArray for AssetIssueContract
+			rec = httptest.NewRecorder()
+			opts.writeWrappedMessageArray(rec, "assetIssue", 1, func(i int) proto.Message { return asset })
+			wantAssets, _ := json.Marshal(map[string]any{"assetIssue": []map[string]any{opts.marshalMessage(asset.ProtoReflect())}})
+			assertJSONSemanticEqual(t, fmt.Sprintf("assetIssue visible=%v int64Str=%v", visible, int64Str), rec.Body.Bytes(), wantAssets)
+
+			// 3. writeWrappedMessageArray for Exchange
+			rec = httptest.NewRecorder()
+			opts.writeWrappedMessageArray(rec, "exchanges", 1, func(i int) proto.Message { return exchange })
+			wantEx, _ := json.Marshal(map[string]any{"exchanges": []map[string]any{opts.marshalMessage(exchange.ProtoReflect())}})
+			assertJSONSemanticEqual(t, fmt.Sprintf("exchanges visible=%v int64Str=%v", visible, int64Str), rec.Body.Bytes(), wantEx)
+		}
+	}
+}
+
+func assertJSONSemanticEqual(t *testing.T, label string, got, want []byte) {
+	t.Helper()
+	var g, w any
+	if err := json.Unmarshal(got, &g); err != nil {
+		t.Fatalf("%s: unmarshal got %q: %v", label, got, err)
+	}
+	if err := json.Unmarshal(want, &w); err != nil {
+		t.Fatalf("%s: unmarshal want %q: %v", label, want, err)
+	}
+	gb, _ := json.Marshal(g)
+	wb, _ := json.Marshal(w)
+	if !bytes.Equal(gb, wb) {
+		t.Fatalf("%s mismatch:\ngot:  %s\nwant: %s", label, gb, wb)
+	}
+}
+
+// TestDecodeHTTPPostParams_TruncatedUTF8Replacement directly verifies (Codex §5.2)
+// that truncated trailing UTF-8 form values (%C3, %E2%82, %F0%9F%98) convert to an
+// explicit U+FFFD replacement character rather than being silently dropped, while a
+// terminal valueless incomplete-UTF-8 key (&%C3) is discarded.
+func TestDecodeHTTPPostParams_TruncatedUTF8Replacement(t *testing.T) {
+	ownerHex := "411111111111111111111111111111111111111111"
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{
+			raw:  "owner_address=" + ownerHex + "&other=%C3",
+			want: `{"owner_address":"` + ownerHex + `","other":"\uFFFD"}`,
+		},
+		{
+			raw:  "owner_address=" + ownerHex + "&other=%E2%82",
+			want: `{"owner_address":"` + ownerHex + `","other":"\uFFFD"}`,
+		},
+		{
+			raw:  "owner_address=" + ownerHex + "&other=%F0%9F%98",
+			want: `{"owner_address":"` + ownerHex + `","other":"\uFFFD"}`,
+		},
+		{
+			raw:  "owner_address=" + ownerHex + "&%C3",
+			want: `{"owner_address":"` + ownerHex + `"}`,
+		},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/wallet/unfreezeasset", nil)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		got, err := decodeHTTPPostParams(req, []byte(tc.raw))
+		if err != nil {
+			t.Fatalf("decodeHTTPPostParams(%q) unexpected err: %v", tc.raw, err)
+		}
+		var gotMap, wantMap map[string]string
+		if err := json.Unmarshal(got, &gotMap); err != nil {
+			t.Fatalf("unmarshal got %q: %v", got, err)
+		}
+		if err := json.Unmarshal([]byte(tc.want), &wantMap); err != nil {
+			t.Fatalf("unmarshal want %q: %v", tc.want, err)
+		}
+		if len(gotMap) != len(wantMap) {
+			t.Fatalf("decodeHTTPPostParams(%q) = %s, want %s", tc.raw, got, tc.want)
+		}
+		for k, wv := range wantMap {
+			if gv, ok := gotMap[k]; !ok || gv != wv {
+				t.Fatalf("decodeHTTPPostParams(%q)[%q] = (%q, ok=%v), want %q", tc.raw, k, gv, ok, wv)
+			}
+		}
+	}
+}
+
+func TestRound21_ISO2022JPAndJsonFormatUnescape(t *testing.T) {
+	// Direct verification of OpenJDK ISO2022_JP$Decoder currentState/previousState transitions (P2-R20-07).
+	for _, v := range []struct {
+		inHex   string
+		wantHex string
+	}{
+		{"0e211b2842410f", "efbda141"},
+		{"0e211b2842410f42", "efbda14142"},
+		{"0e211b244221410f41", "efbda1e3809c41"},
+		{"1b284a0e211b28425c7e0f5c", "efbda15c7ec2a5"},
+		{"1b2849210f21", "efbda121"},
+		{"0e210e220f41", "efbda1efbda2efbe81"},
+		{"0e211b2858410f42", "efbda1efbfbdefbe8142"},
+		{"0e211b0f41", "efbda1efbfbdefbe81"},
+		{"1b284a0e210f5c0f5c", "efbda1c2a5c2a5"},
+		{"1b24420e211b2842410f2141", "efbda141e3809c"},
+	} {
+		inBytes, _ := hex.DecodeString(v.inHex)
+		if got := hex.EncodeToString(decodeJavaISO2022JP(inBytes)); got != v.wantHex {
+			t.Fatalf("decodeJavaISO2022JP(%s) = %s, want %s", v.inHex, got, v.wantHex)
+		}
+	}
+
+	// Direct verification of JsonFormat.unescapeText (Gemini catch on P3-R20-02):
+	//   - lone surrogates become '?' on BYTES visible name fields ("hello\uD800world" -> "hello?world");
+	//   - reversed surrogates become "??";
+	//   - valid surrogate pair decodes to U+10000;
+	//   - unknown escape '\a' fails with "Invalid escape sequence: '\a'".
+	var tx1 corepb.Transaction
+	if err := mergeJavaJsonFormatMessage([]byte(`{"raw_data":{"auths":[{"account":{"name":"hello\uD800world"},"permission_name":"a\uDC00\uD800b"}]}}`), &tx1, true); err != nil {
+		t.Fatalf("lone surrogate on BYTES visible name fields failed: %v", err)
+	}
+	if got := string(tx1.GetRawData().GetAuths()[0].GetAccount().GetName()); got != "hello?world" {
+		t.Fatalf("AccountId.name = %q, want %q", got, "hello?world")
+	}
+	if got := string(tx1.GetRawData().GetAuths()[0].GetPermissionName()); got != "a??b" {
+		t.Fatalf("authority.permission_name = %q, want %q", got, "a??b")
+	}
+	var tx2 corepb.Transaction
+	if err := mergeJavaJsonFormatMessage([]byte(`{"raw_data":{"auths":[{"account":{"name":"hello\uD800\uDC00world"}}]}}`), &tx2, true); err != nil {
+		t.Fatalf("valid surrogate pair failed: %v", err)
+	}
+	if got := hex.EncodeToString(tx2.GetRawData().GetAuths()[0].GetAccount().GetName()); got != "68656c6c6ff0908080776f726c64" {
+		t.Fatalf("valid surrogate pair UTF-8 = %s, want 68656c6c6ff0908080776f726c64", got)
+	}
+	var txBad corepb.Transaction
+	errBad := mergeJavaJsonFormatMessage([]byte(`{"raw_data":{"auths":[{"account":{"name":"hello\aworld"}}]}}`), &txBad, true)
+	if errBad == nil || errBad.Error() != `1:42: Invalid escape sequence: '\a'` {
+		t.Fatalf("unknown escape \\a = %v, want `1:42: Invalid escape sequence: '\\a'`", errBad)
+	}
+}
+
+func buildLargeProposalMapJSON(nDistinct, nUpdates int) []byte {
+	var sb strings.Builder
+	sb.Grow(32 + (nDistinct+nUpdates)*28)
+	sb.WriteString(`{"parameters":[`)
+	idx := 0
+	for i := nDistinct; i >= 1; i-- {
+		if idx > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `{"key":%d,"value":%d}`, i, i*10)
+		idx++
+	}
+	for i := 1; i <= nUpdates; i++ {
+		if idx > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `{"key":%d,"value":%d}`, i, i*100+7)
+		idx++
+	}
+	sb.WriteString(`]}`)
+	return []byte(sb.String())
+}
+
+// P2-R21-07: O(1) indexed deduplication in mergeMapEntry preserves exact first-position,
+// last-value LinkedHashMap order across 10,000+ entries without quadratic scanning.
+func TestRound22_OrderedMapDeduplicationLinear(t *testing.T) {
+	const (
+		nDistinct = 10000
+		nUpdates  = 2000
+	)
+	raw := buildLargeProposalMapJSON(nDistinct, nUpdates)
+	var msg contractpb.ProposalCreateContract
+	ordered, err := mergeJavaJsonFormatMessageWithOrderedMaps(raw, &msg, false)
+	if err != nil {
+		t.Fatalf("mergeJavaJsonFormatMessageWithOrderedMaps: %v", err)
+	}
+	fd := msg.ProtoReflect().Descriptor().Fields().ByName("parameters")
+	entries := ordered[fd.FullName()]
+	if len(entries) != nDistinct {
+		t.Fatalf("ordered entry count = %d, want %d", len(entries), nDistinct)
+	}
+	for pos, e := range entries {
+		wantKey := int64(nDistinct - pos)
+		wantVal := wantKey * 10
+		if wantKey <= nUpdates {
+			wantVal = wantKey*100 + 7
+		}
+		if e.key.Int() != wantKey || e.val.Int() != wantVal {
+			t.Fatalf("entry[%d] = (%d, %d), want (%d, %d)", pos, e.key.Int(), e.val.Int(), wantKey, wantVal)
+		}
+	}
+}
+
+func BenchmarkMergeOrderedProposalMap(b *testing.B) {
+	for _, n := range []int{1000, 10000} {
+		raw := buildLargeProposalMapJSON(n, n/5)
+		b.Run(fmt.Sprintf("entries=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(raw)))
+			for b.Loop() {
+				var msg contractpb.ProposalCreateContract
+				ordered, err := mergeJavaJsonFormatMessageWithOrderedMaps(raw, &msg, false)
+				if err != nil || len(ordered) != 1 {
+					b.Fatalf("merge failed: err=%v len=%d", err, len(ordered))
+				}
+			}
+		})
 	}
 }

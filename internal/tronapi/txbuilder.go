@@ -49,7 +49,7 @@ func BuildTransaction(
 		}},
 	}
 
-	if feeLimit > 0 {
+	if feeLimit != 0 {
 		rawData.FeeLimit = feeLimit
 	}
 

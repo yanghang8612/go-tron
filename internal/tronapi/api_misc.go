@@ -1,11 +1,52 @@
 package tronapi
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/crypto"
 )
+
+func formatAddressStringForVisibility(s string, visible bool) string {
+	if !visible || s == "" {
+		return s
+	}
+	raw, err := hex.DecodeString(strings.TrimPrefix(strings.TrimPrefix(s, "0x"), "0X"))
+	if err != nil || len(raw) != common.AddressLength || raw[0] != common.AddressPrefixMainnet {
+		return s
+	}
+	return crypto.AddressToBase58(common.BytesToAddress(raw))
+}
+
+func formatProposalInfoForVisibility(p *ProposalInfo, visible bool) *ProposalInfo {
+	if p == nil || !visible {
+		return p
+	}
+	cp := *p
+	cp.ProposerAddress = formatAddressStringForVisibility(p.ProposerAddress, true)
+	if len(p.Approvals) > 0 {
+		cp.Approvals = make([]string, len(p.Approvals))
+		for i, a := range p.Approvals {
+			cp.Approvals[i] = formatAddressStringForVisibility(a, true)
+		}
+	}
+	return &cp
+}
+
+func formatProposalInfoListForVisibility(list []*ProposalInfo, visible bool) []*ProposalInfo {
+	if !visible || len(list) == 0 {
+		return list
+	}
+	out := make([]*ProposalInfo, len(list))
+	for i, p := range list {
+		out[i] = formatProposalInfoForVisibility(p, true)
+	}
+	return out
+}
 
 // getProposalById handles GET/POST /wallet/getproposalbyid
 func (api *API) getProposalById(w http.ResponseWriter, r *http.Request) {
@@ -13,13 +54,24 @@ func (api *API) getProposalById(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) handleGetProposalById(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	idStr := r.URL.Query().Get("id")
-	if idStr == "" {
+	idStr := ""
+	visible := false
+	if r != nil && r.URL != nil {
+		idStr = r.URL.Query().Get("id")
+		visible = strings.EqualFold(r.URL.Query().Get("visible"), "true")
+	}
+	if hasRequestBody(r) {
 		var body struct {
-			ID int64 `json:"id"`
+			ID      *int64 `json:"id"`
+			Visible bool   `json:"visible"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
-			idStr = strconv.FormatInt(body.ID, 10)
+			if idStr == "" && body.ID != nil {
+				idStr = strconv.FormatInt(*body.ID, 10)
+			}
+			if body.Visible {
+				visible = true
+			}
 		}
 	}
 	id, err := strconv.ParseInt(idStr, 10, 64)
@@ -51,7 +103,7 @@ func (api *API) handleGetProposalById(w http.ResponseWriter, r *http.Request, bo
 		w.Write([]byte("{}"))
 		return
 	}
-	data, _ := responseTronJSON(w).marshalInt64Fields(p)
+	data, _ := responseTronJSON(w).marshalInt64Fields(formatProposalInfoForVisibility(p, visible))
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(data)
 }
@@ -71,29 +123,22 @@ func (api *API) getPaginatedProposalList(w http.ResponseWriter, r *http.Request)
 }
 
 func (api *API) handleGetPaginatedProposalList(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	var body struct {
-		Offset int `json:"offset"`
-		Limit  int `json:"limit"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	offset, limit, visible, ok := parsePaginatedRequest(w, r)
+	if !ok {
 		return
-	}
-	if body.Limit <= 0 {
-		body.Limit = 20
 	}
 	var (
 		proposals []*ProposalInfo
 		err       error
 	)
 	if boundFn == nil {
-		proposals, err = api.backend.ListProposalsPaginated(body.Offset, body.Limit)
+		proposals, err = api.backend.ListProposalsPaginated(offset, limit)
 	} else {
 		blockNum, ok := resolveBound(w, boundFn)
 		if !ok {
 			return
 		}
-		proposals, err = api.backend.ListProposalsPaginatedAt(body.Offset, body.Limit, blockNum)
+		proposals, err = api.backend.ListProposalsPaginatedAt(offset, limit, blockNum)
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -102,7 +147,7 @@ func (api *API) handleGetPaginatedProposalList(w http.ResponseWriter, r *http.Re
 	if proposals == nil {
 		proposals = []*ProposalInfo{}
 	}
-	data, _ := responseTronJSON(w).marshalInt64Fields(map[string]interface{}{"proposal": proposals})
+	data, _ := responseTronJSON(w).marshalInt64Fields(map[string]interface{}{"proposals": formatProposalInfoListForVisibility(proposals, visible)})
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(data)
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -24,9 +25,172 @@ import (
 const (
 	tronEncoderMaxPooledBufCap     = 512 << 10 // 512 KiB
 	tronEncoderMaxPooledScratchCap = 64 << 10  // 64 KiB
+	tronEncoderFlushThreshold      = 64 << 10  // 64 KiB chunked flush for list/block streams
 	maxAnyUnpackDepth              = 8
 	maxAnyUnpacksPerMessage        = 16384
 )
+
+// isVisibleNameStringField mirrors java-tron HttpSelfFormatFieldName.isNameStringFormat
+// exhaustively for all bytes fields rendered as UTF-8 text when visible=true.
+func isVisibleNameStringField(fullName protoreflect.FullName) bool {
+	switch fullName {
+	case "protocol.Return.message",
+		"protocol.Address.host",
+		"protocol.Note.memo",
+		"protocol.AccountId.name",
+		"protocol.authority.permission_name",
+		"protocol.TransactionInfo.resMessage",
+		"protocol.Transaction.Contract.ContractName",
+		"protocol.Account.account_name",
+		"protocol.Account.asset_issued_name",
+		"protocol.Account.asset_issued_ID",
+		"protocol.Account.account_id",
+		"protocol.AccountUpdateContract.account_name",
+		"protocol.SetAccountIdContract.account_id",
+		"protocol.TransferAssetContract.asset_name",
+		"protocol.ParticipateAssetIssueContract.asset_name",
+		"protocol.WitnessCreateContract.url",
+		"protocol.WitnessUpdateContract.update_url",
+		"protocol.AssetIssueContract.name",
+		"protocol.AssetIssueContract.abbr",
+		"protocol.AssetIssueContract.description",
+		"protocol.AssetIssueContract.url",
+		"protocol.UpdateAssetContract.description",
+		"protocol.UpdateAssetContract.url",
+		"protocol.ExchangeCreateContract.first_token_id",
+		"protocol.ExchangeCreateContract.second_token_id",
+		"protocol.ExchangeInjectContract.token_id",
+		"protocol.ExchangeWithdrawContract.token_id",
+		"protocol.ExchangeTransactionContract.token_id",
+		"protocol.Exchange.first_token_id",
+		"protocol.Exchange.second_token_id",
+		"protocol.MarketSellAssetContract.sell_token_id",
+		"protocol.MarketSellAssetContract.buy_token_id",
+		"protocol.MarketOrder.sell_token_id",
+		"protocol.MarketOrder.buy_token_id",
+		"protocol.MarketOrderPair.sell_token_id",
+		"protocol.MarketOrderPair.buy_token_id",
+		"protocol.MarketPriceList.sell_token_id",
+		"protocol.MarketPriceList.buy_token_id":
+		return true
+	default:
+		return false
+	}
+}
+
+// isVisibleAddressField mirrors java-tron HttpSelfFormatFieldName.isAddressFormat
+// exhaustively for all bytes fields rendered as Base58Check when visible=true.
+func isVisibleAddressField(fullName protoreflect.FullName) bool {
+	switch fullName {
+	case "protocol.DelegatedResourceMessage.fromAddress",
+		"protocol.DelegatedResourceMessage.toAddress",
+		"protocol.TransactionSignWeight.approved_list",
+		"protocol.TransactionApprovedList.approved_list",
+		"protocol.PrivateParameters.transparent_from_address",
+		"protocol.PrivateParameters.transparent_to_address",
+		"protocol.PrivateParametersWithoutAsk.transparent_from_address",
+		"protocol.PrivateParametersWithoutAsk.transparent_to_address",
+		"protocol.PrivateShieldedTRC20Parameters.transparent_to_address",
+		"protocol.PrivateShieldedTRC20Parameters.shielded_TRC20_contract_address",
+		"protocol.PrivateShieldedTRC20ParametersWithoutAsk.transparent_to_address",
+		"protocol.PrivateShieldedTRC20ParametersWithoutAsk.shielded_TRC20_contract_address",
+		"protocol.IvkDecryptTRC20Parameters.shielded_TRC20_contract_address",
+		"protocol.OvkDecryptTRC20Parameters.shielded_TRC20_contract_address",
+		"protocol.NfTRC20Parameters.shielded_TRC20_contract_address",
+		"protocol.ShieldedTRC20TriggerContractParameters.transparent_to_address",
+		"protocol.DecryptNotesTRC20.NoteTx.transparent_to_address",
+		"protocol.AccountCreateContract.owner_address",
+		"protocol.AccountCreateContract.account_address",
+		"protocol.AccountUpdateContract.owner_address",
+		"protocol.SetAccountIdContract.owner_address",
+		"protocol.TransferContract.owner_address",
+		"protocol.TransferContract.to_address",
+		"protocol.CancelDeferredTransactionContract.ownerAddress",
+		"protocol.TransferAssetContract.owner_address",
+		"protocol.TransferAssetContract.to_address",
+		"protocol.VoteAssetContract.owner_address",
+		"protocol.VoteAssetContract.vote_address",
+		"protocol.VoteWitnessContract.Vote.vote_address",
+		"protocol.VoteWitnessContract.owner_address",
+		"protocol.UpdateSettingContract.owner_address",
+		"protocol.UpdateSettingContract.contract_address",
+		"protocol.UpdateEnergyLimitContract.owner_address",
+		"protocol.UpdateEnergyLimitContract.contract_address",
+		"protocol.ClearABIContract.owner_address",
+		"protocol.ClearABIContract.contract_address",
+		"protocol.WitnessCreateContract.owner_address",
+		"protocol.WitnessUpdateContract.owner_address",
+		"protocol.AssetIssueContract.owner_address",
+		"protocol.ParticipateAssetIssueContract.owner_address",
+		"protocol.ParticipateAssetIssueContract.to_address",
+		"protocol.FreezeBalanceContract.owner_address",
+		"protocol.FreezeBalanceContract.receiver_address",
+		"protocol.UnfreezeBalanceContract.owner_address",
+		"protocol.UnfreezeBalanceContract.receiver_address",
+		"protocol.UnfreezeAssetContract.owner_address",
+		"protocol.WithdrawBalanceContract.owner_address",
+		"protocol.UpdateAssetContract.owner_address",
+		"protocol.ProposalCreateContract.owner_address",
+		"protocol.ProposalApproveContract.owner_address",
+		"protocol.ProposalDeleteContract.owner_address",
+		"protocol.CreateSmartContract.owner_address",
+		"protocol.TriggerSmartContract.owner_address",
+		"protocol.TriggerSmartContract.contract_address",
+		"protocol.BuyStorageContract.owner_address",
+		"protocol.BuyStorageBytesContract.owner_address",
+		"protocol.SellStorageContract.owner_address",
+		"protocol.ExchangeCreateContract.owner_address",
+		"protocol.ExchangeInjectContract.owner_address",
+		"protocol.ExchangeWithdrawContract.owner_address",
+		"protocol.ExchangeTransactionContract.owner_address",
+		"protocol.AccountPermissionUpdateContract.owner_address",
+		"protocol.UpdateBrokerageContract.owner_address",
+		"protocol.ShieldedTransferContract.transparent_from_address",
+		"protocol.ShieldedTransferContract.transparent_to_address",
+		"protocol.FreezeBalanceV2Contract.owner_address",
+		"protocol.UnfreezeBalanceV2Contract.owner_address",
+		"protocol.WithdrawExpireUnfreezeContract.owner_address",
+		"protocol.DelegateResourceContract.owner_address",
+		"protocol.DelegateResourceContract.receiver_address",
+		"protocol.UnDelegateResourceContract.owner_address",
+		"protocol.UnDelegateResourceContract.receiver_address",
+		"protocol.CancelAllUnfreezeV2Contract.owner_address",
+		"protocol.CanDelegatedMaxSizeRequestMessage.owner_address",
+		"protocol.GetAvailableUnfreezeCountRequestMessage.owner_address",
+		"protocol.CanWithdrawUnfreezeAmountRequestMessage.owner_address",
+		"protocol.AccountId.address",
+		"protocol.Vote.vote_address",
+		"protocol.Proposal.proposer_address",
+		"protocol.Proposal.approvals",
+		"protocol.Exchange.creator_address",
+		"protocol.Account.address",
+		"protocol.Key.address",
+		"protocol.DelegatedResource.from",
+		"protocol.DelegatedResource.to",
+		"protocol.Witness.address",
+		"protocol.Votes.address",
+		"protocol.TransactionInfo.Log.address",
+		"protocol.TransactionInfo.contract_address",
+		"protocol.DeferredTransaction.senderAddress",
+		"protocol.DeferredTransaction.receiverAddress",
+		"protocol.BlockHeader.raw.witness_address",
+		"protocol.SmartContract.origin_address",
+		"protocol.SmartContract.contract_address",
+		"protocol.InternalTransaction.caller_address",
+		"protocol.InternalTransaction.transferTo_address",
+		"protocol.DelegatedResourceAccountIndex.account",
+		"protocol.DelegatedResourceAccountIndex.fromAccounts",
+		"protocol.DelegatedResourceAccountIndex.toAccounts",
+		"protocol.AccountIdentifier.address",
+		"protocol.TransactionBalanceTrace.Operation.address",
+		"protocol.MarketSellAssetContract.owner_address",
+		"protocol.MarketCancelOrderContract.owner_address",
+		"protocol.MarketOrder.owner_address":
+		return true
+	default:
+		return false
+	}
+}
 
 type tronFieldPlan struct {
 	fd            protoreflect.FieldDescriptor
@@ -39,7 +203,9 @@ type tronFieldPlan struct {
 	isAssetID     bool
 	isAccountName bool
 	isVisibleAddr bool
+	isLogAddr     bool
 	isBlockTxs    bool
+	emitEmptyList bool
 	mapKeyPlan    *tronFieldPlan
 	mapValPlan    *tronFieldPlan
 }
@@ -75,11 +241,13 @@ func buildFieldPlan(fd protoreflect.FieldDescriptor, isBlock bool) tronFieldPlan
 	}
 	if kind == protoreflect.BytesKind {
 		p.isAssetID = fullName == "protocol.Account.asset_issued_ID"
-		p.isAccountName = fullName == "protocol.Account.account_name"
-		p.isVisibleAddr = name == "address" || strings.HasSuffix(name, "_address") || name == "vote_address" || name == "approved_list"
+		p.isAccountName = isVisibleNameStringField(fullName)
+		p.isLogAddr = fullName == "protocol.TransactionInfo.Log.address"
+		p.isVisibleAddr = isVisibleAddressField(fullName)
 	} else if kind == protoreflect.MessageKind || kind == protoreflect.GroupKind {
 		p.isAny = fd.Message().FullName() == "google.protobuf.Any"
 		p.isBlockTxs = isBlock && p.isList && name == "transactions"
+		p.emitEmptyList = p.isList && fullName == "protocol.Transaction.raw.contract"
 	}
 	if p.isMap {
 		kp := buildFieldPlan(fd.MapKey(), false)
@@ -120,16 +288,11 @@ func getTronMsgPlan(md protoreflect.MessageDescriptor) *tronMsgPlan {
 }
 
 func resolveAnyMessageType(typeURL string) (protoreflect.MessageType, bool) {
-	name := protoreflect.FullName(typeURL)
-	for i := len(name) - 1; i >= 0; i-- {
-		if name[i] == '/' {
-			name = name[i+1:]
-			break
-		}
-	}
-	if name == "" {
+	slash := strings.LastIndexByte(typeURL, '/')
+	if slash < 0 || slash+1 >= len(typeURL) {
 		return nil, false
 	}
+	name := protoreflect.FullName(typeURL[slash+1:])
 	if v, ok := tronAnyTypeCache.Load(name); ok {
 		return v.(protoreflect.MessageType), true
 	}
@@ -150,6 +313,7 @@ type tronEncoder struct {
 	rawScratch []byte
 	anyDepth   int
 	anyUnpacks int
+	writeErr   error
 }
 
 var tronEncoderPool = sync.Pool{
@@ -168,10 +332,12 @@ func acquireTronEncoder(opts tronJSON) *tronEncoder {
 	enc.rawScratch = enc.rawScratch[:0]
 	enc.anyDepth = 0
 	enc.anyUnpacks = 0
+	enc.writeErr = nil
 	return enc
 }
 
 func releaseTronEncoder(enc *tronEncoder) {
+	enc.writeErr = nil
 	if cap(enc.buf) > tronEncoderMaxPooledBufCap {
 		enc.buf = make([]byte, 0, 4096)
 	} else {
@@ -192,13 +358,14 @@ type tronExtraField struct {
 }
 
 var (
-	keyBlockID    = []byte(`"blockID":`)
-	keyRawDataHex = []byte(`"raw_data_hex":`)
-	keyTxID       = []byte(`"txID":`)
-	keyTypeURL    = []byte(`"type_url":`)
-	keyValue      = []byte(`"value":`)
-	keyMapKey     = []byte(`{"key":`)
-	keyMapValue   = []byte(`,"value":`)
+	keyBlockID         = []byte(`"blockID":`)
+	keyContractAddress = []byte(`"contract_address":`)
+	keyRawDataHex      = []byte(`"raw_data_hex":`)
+	keyTxID            = []byte(`"txID":`)
+	keyTypeURL         = []byte(`"type_url":`)
+	keyValue           = []byte(`"value":`)
+	keyMapKey          = []byte(`{"key":`)
+	keyMapValue        = []byte(`,"value":`)
 )
 
 func (opts tronJSON) marshalStream(msg proto.Message) ([]byte, error) {
@@ -214,14 +381,15 @@ func (opts tronJSON) marshalStream(msg proto.Message) ([]byte, error) {
 }
 
 func (opts tronJSON) writeMessage(w http.ResponseWriter, msg proto.Message) {
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json;charset=utf-8")
 	if msg == nil {
-		_, _ = w.Write([]byte("{}"))
+		_, _ = w.Write([]byte("{}\n"))
 		return
 	}
 	enc := acquireTronEncoder(opts)
 	defer releaseTronEncoder(enc)
 	enc.appendMessage(msg.ProtoReflect(), nil, false)
+	enc.buf = append(enc.buf, '\n')
 	_, _ = w.Write(enc.buf)
 }
 
@@ -238,19 +406,100 @@ func (opts tronJSON) marshalBlockBytes(msg proto.Message) ([]byte, error) {
 }
 
 func (opts tronJSON) writeBlock(w http.ResponseWriter, msg proto.Message) {
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json;charset=utf-8")
 	if msg == nil {
-		_, _ = w.Write([]byte("{}"))
+		_, _ = w.Write([]byte("{}\n"))
 		return
 	}
 	enc := acquireTronEncoder(opts)
 	defer releaseTronEncoder(enc)
 	enc.appendBlock(msg)
+	enc.buf = append(enc.buf, '\n')
 	_, _ = w.Write(enc.buf)
 }
 
-func (opts tronJSON) writeBlockList(w http.ResponseWriter, blocks []*types.Block) {
+func (enc *tronEncoder) flush(w http.ResponseWriter) bool {
+	if enc.writeErr != nil {
+		enc.buf = enc.buf[:0]
+		return false
+	}
+	if len(enc.buf) == 0 {
+		return true
+	}
+	_, err := w.Write(enc.buf)
+	enc.buf = enc.buf[:0]
+	if err != nil {
+		enc.writeErr = err
+		return false
+	}
+	return true
+}
+
+func (enc *tronEncoder) flushIfNeeded(w http.ResponseWriter) bool {
+	if enc.writeErr != nil {
+		enc.buf = enc.buf[:0]
+		return false
+	}
+	if len(enc.buf) >= tronEncoderFlushThreshold {
+		return enc.flush(w)
+	}
+	return true
+}
+
+func (opts tronJSON) writeMessageArray(w http.ResponseWriter, count int, at func(int) proto.Message) {
 	w.Header().Set("Content-Type", "application/json")
+	enc := acquireTronEncoder(opts)
+	defer releaseTronEncoder(enc)
+	enc.buf = append(enc.buf, '[')
+	for i := 0; i < count; i++ {
+		if i > 0 {
+			enc.buf = append(enc.buf, ',')
+		}
+		msg := at(i)
+		if msg == nil {
+			enc.buf = append(enc.buf, "{}"...)
+		} else {
+			enc.anyUnpacks = 0
+			enc.anyDepth = 0
+			enc.appendMessage(msg.ProtoReflect(), nil, false)
+		}
+		if !enc.flushIfNeeded(w) {
+			return
+		}
+	}
+	enc.buf = append(enc.buf, ']')
+	enc.flush(w)
+}
+
+func (opts tronJSON) writeWrappedMessageArray(w http.ResponseWriter, key string, count int, at func(int) proto.Message) {
+	w.Header().Set("Content-Type", "application/json")
+	enc := acquireTronEncoder(opts)
+	defer releaseTronEncoder(enc)
+	enc.buf = append(enc.buf, '{')
+	enc.buf = appendJSONString(enc.buf, key)
+	enc.buf = append(enc.buf, ':', '[')
+	for i := 0; i < count; i++ {
+		if i > 0 {
+			enc.buf = append(enc.buf, ',')
+		}
+		msg := at(i)
+		if msg == nil {
+			enc.buf = append(enc.buf, "{}"...)
+		} else {
+			enc.anyUnpacks = 0
+			enc.anyDepth = 0
+			enc.appendMessage(msg.ProtoReflect(), nil, false)
+		}
+		if !enc.flushIfNeeded(w) {
+			return
+		}
+	}
+	enc.buf = append(enc.buf, ']', '}')
+	enc.flush(w)
+}
+
+func (opts tronJSON) writeBlockList(w http.ResponseWriter, blocks []*types.Block) {
+	w.Header().Set("Content-Type", "application/json;charset=utf-8")
 	enc := acquireTronEncoder(opts)
 	defer releaseTronEncoder(enc)
 	enc.buf = append(enc.buf, `{"block":[`...)
@@ -265,9 +514,12 @@ func (opts tronJSON) writeBlockList(w http.ResponseWriter, blocks []*types.Block
 			enc.anyDepth = 0
 			enc.appendBlock(b.Proto())
 		}
+		if !enc.flushIfNeeded(w) {
+			return
+		}
 	}
-	enc.buf = append(enc.buf, "]}"...)
-	_, _ = w.Write(enc.buf)
+	enc.buf = append(enc.buf, "]}\n"...)
+	enc.flush(w)
 }
 
 func (enc *tronEncoder) appendBlock(msg proto.Message) {
@@ -305,11 +557,21 @@ func (enc *tronEncoder) computeBlockID(pm protoreflect.Message, out *[32]byte) b
 		return false
 	}
 	rawMsg := headerMsg.Get(rawFD).Message()
-	rawBytes, err := (proto.MarshalOptions{}).MarshalAppend(enc.rawScratch[:0], rawMsg.Interface())
+	var (
+		rawBytes []byte
+		err      error
+	)
+	if hdrRaw, ok := rawMsg.Interface().(*corepb.BlockHeaderRaw); ok && types.ProtoHasUnknownFields(rawMsg) {
+		rawBytes, err = types.CanonicalJavaBlockHeaderRawBytes(hdrRaw)
+	} else {
+		rawBytes, err = (proto.MarshalOptions{}).MarshalAppend(enc.rawScratch[:0], rawMsg.Interface())
+		if err == nil {
+			enc.rawScratch = rawBytes[:0]
+		}
+	}
 	if err != nil {
 		return false
 	}
-	enc.rawScratch = rawBytes[:0]
 	numFD := rawMsg.Descriptor().Fields().ByName("number")
 	blockNum := rawMsg.Get(numFD).Int()
 	hash := sha256.Sum256(rawBytes)
@@ -324,27 +586,52 @@ func (enc *tronEncoder) appendBlockTransaction(txMsg protoreflect.Message) {
 	if rawFD == nil {
 		rawFD = txMsg.Descriptor().Fields().ByName("raw_data")
 	}
-	var extras [2]tronExtraField
+	var extras [3]tronExtraField
 	var extraSlice []tronExtraField
 	var hash [32]byte
+	var contractAddr common.Address
 	if rawFD != nil && txMsg.Has(rawFD) {
-		rawBytes, err := (proto.MarshalOptions{}).MarshalAppend(enc.rawScratch[:0], txMsg.Get(rawFD).Message().Interface())
+		rawReflect := txMsg.Get(rawFD).Message()
+		rawMsg := rawReflect.Interface()
+		var (
+			rawBytes []byte
+			err      error
+		)
+		if rawPB, ok := rawMsg.(*corepb.TransactionRaw); ok && types.ProtoHasUnknownFields(rawReflect) {
+			rawBytes, err = types.CanonicalJavaTransactionRawBytes(rawPB)
+		} else {
+			rawBytes, err = (proto.MarshalOptions{}).MarshalAppend(enc.rawScratch[:0], rawMsg)
+		}
 		if err == nil {
 			hash = sha256.Sum256(rawBytes)
 			// Preserve rawBytes slice while emitting extras inside appendMessage;
 			// nested messages inside a transaction never touch enc.rawScratch.
-			enc.rawScratch = rawBytes
-			extras[0] = tronExtraField{
+			if cap(rawBytes) <= tronEncoderMaxPooledScratchCap {
+				enc.rawScratch = rawBytes
+			}
+			idx := 0
+			if addr, ok := computeCreateSmartContractAddress(rawMsg, hash[:]); ok {
+				contractAddr = addr
+				extras[idx] = tronExtraField{
+					name:      "contract_address",
+					keyPrefix: keyContractAddress,
+					rawBytes:  contractAddr[:],
+				}
+				idx++
+			}
+			extras[idx] = tronExtraField{
 				name:      "raw_data_hex",
 				keyPrefix: keyRawDataHex,
 				rawBytes:  rawBytes,
 			}
-			extras[1] = tronExtraField{
+			idx++
+			extras[idx] = tronExtraField{
 				name:      "txID",
 				keyPrefix: keyTxID,
 				rawBytes:  hash[:],
 			}
-			extraSlice = extras[:2]
+			idx++
+			extraSlice = extras[:idx]
 		}
 	}
 	enc.appendMessage(txMsg, extraSlice, false)
@@ -372,6 +659,21 @@ func (enc *tronEncoder) appendMessage(msg protoreflect.Message, extraFields []tr
 	for i := range plan.fields {
 		fp := &plan.fields[i]
 		if !msg.Has(fp.fd) {
+			// Mirror java-tron Util.printTransactionToJSON (Util.java:302,343):
+			// explicitly include "contract":[] on Transaction.raw_data even when empty.
+			if !fp.emitEmptyList {
+				continue
+			}
+			for extraIdx < len(extraFields) && extraFields[extraIdx].name < fp.name {
+				emitExtra(extraFields[extraIdx])
+				extraIdx++
+			}
+			if !first {
+				enc.buf = append(enc.buf, ',')
+			}
+			first = false
+			enc.buf = append(enc.buf, fp.keyPrefix...)
+			enc.buf = append(enc.buf, '[', ']')
 			continue
 		}
 		for extraIdx < len(extraFields) && extraFields[extraIdx].name < fp.name {
@@ -395,6 +697,10 @@ func (enc *tronEncoder) appendMessage(msg protoreflect.Message, extraFields []tr
 func (enc *tronEncoder) appendValue(fp *tronFieldPlan, val protoreflect.Value, isBlockTxs bool) {
 	if fp.isList {
 		list := val.List()
+		if fp.emitEmptyList {
+			enc.appendTxContracts(list)
+			return
+		}
 		n := list.Len()
 		enc.buf = append(enc.buf, '[')
 		for i := 0; i < n; i++ {
@@ -415,6 +721,57 @@ func (enc *tronEncoder) appendValue(fp *tronFieldPlan, val protoreflect.Value, i
 		return
 	}
 	enc.appendSingular(fp, val)
+}
+
+func (enc *tronEncoder) appendTxContracts(list protoreflect.List) {
+	enc.buf = append(enc.buf, '[')
+	emitted := 0
+	for i := 0; i < list.Len(); i++ {
+		c, ok := list.Get(i).Message().Interface().(*corepb.Transaction_Contract)
+		if !ok || c == nil {
+			continue
+		}
+		typeURL, valueBytes, inner, hasClass, keep := prepareTxContractPresentation(c, enc.anyDepth, &enc.anyUnpacks)
+		if !keep {
+			continue
+		}
+		if emitted > 0 {
+			enc.buf = append(enc.buf, ',')
+		}
+		emitted++
+		enc.buf = append(enc.buf, '{')
+		if pid := c.GetPermissionId(); pid > 0 {
+			enc.buf = append(enc.buf, `"Permission_id":`...)
+			enc.buf = strconv.AppendInt(enc.buf, int64(pid), 10)
+			enc.buf = append(enc.buf, ',')
+		}
+		enc.buf = append(enc.buf, `"parameter":{`...)
+		enc.buf = append(enc.buf, keyTypeURL...)
+		enc.buf = appendJSONString(enc.buf, typeURL)
+		if inner != nil {
+			enc.buf = append(enc.buf, ',')
+			enc.buf = append(enc.buf, keyValue...)
+			enc.anyDepth++
+			if inner.ProtoReflect().Descriptor().FullName() == "protocol.ProposalCreateContract" {
+				if entries, ok := extractOrderedInt64MapEntries(valueBytes, 2); ok && len(entries) > 0 {
+					enc.appendOrderedProposalCreateMessage(inner.ProtoReflect(), entries)
+				} else {
+					enc.appendMessage(inner.ProtoReflect(), nil, false)
+				}
+			} else {
+				enc.appendMessage(inner.ProtoReflect(), nil, false)
+			}
+			enc.anyDepth--
+		} else if hasClass && len(valueBytes) > 0 {
+			enc.buf = append(enc.buf, ',')
+			enc.buf = append(enc.buf, keyValue...)
+			enc.buf = appendHexJSONString(enc.buf, valueBytes)
+		}
+		enc.buf = append(enc.buf, `},"type":`...)
+		enc.buf = appendJSONString(enc.buf, formatTxContractType(c.GetType()))
+		enc.buf = append(enc.buf, '}')
+	}
+	enc.buf = append(enc.buf, ']')
 }
 
 func (enc *tronEncoder) appendMap(fp *tronFieldPlan, m protoreflect.Map) {
@@ -463,16 +820,27 @@ func (enc *tronEncoder) appendSingular(fp *tronFieldPlan, val protoreflect.Value
 			return
 		}
 		if enc.opts.visible {
-			if fp.isAccountName {
+			if fp.isAccountName && utf8.Valid(b) {
 				enc.buf = appendJSONStringBytes(enc.buf, b)
 				return
 			}
-			if fp.isVisibleAddr && len(b) == 21 && b[0] == 0x41 {
-				b58 := crypto.AddressToBase58(common.BytesToAddress(b))
+			if fp.isLogAddr && len(b) > 0 && len(b) <= 20 {
+				var addr common.Address
+				addr[0] = common.AddressPrefixMainnet
+				copy(addr[common.AddressLength-len(b):], b)
+				b58 := crypto.AddressToBase58(addr)
 				enc.buf = append(enc.buf, '"')
 				enc.buf = append(enc.buf, b58...)
 				enc.buf = append(enc.buf, '"')
 				return
+			}
+			if fp.isVisibleAddr {
+				if b58, ok := encodeJavaBase58Check(b); ok {
+					enc.buf = append(enc.buf, '"')
+					enc.buf = append(enc.buf, b58...)
+					enc.buf = append(enc.buf, '"')
+					return
+				}
 			}
 		}
 		enc.buf = appendHexJSONString(enc.buf, b)
@@ -490,7 +858,7 @@ func (enc *tronEncoder) appendSingular(fp *tronFieldPlan, val protoreflect.Value
 			enc.buf = appendJSONString(enc.buf, string(ed.Name()))
 			return
 		}
-		enc.buf = strconv.AppendInt(enc.buf, int64(val.Enum()), 10)
+		enc.buf = appendJSONString(enc.buf, fmt.Sprintf("UNKNOWN_ENUM_VALUE_%s_%d", fp.fd.Enum().Name(), val.Enum()))
 
 	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
 		enc.buf = strconv.AppendInt(enc.buf, val.Int(), 10)
@@ -559,6 +927,14 @@ func (enc *tronEncoder) appendAny(msg protoreflect.Message) {
 				if err := proto.Unmarshal(valueBytes, inner); err == nil {
 					enc.anyDepth++
 					enc.anyUnpacks++
+					if inner.ProtoReflect().Descriptor().FullName() == "protocol.ProposalCreateContract" {
+						if entries, ok := extractOrderedInt64MapEntries(valueBytes, 2); ok && len(entries) > 0 {
+							enc.appendOrderedProposalCreateMessage(inner.ProtoReflect(), entries)
+							enc.anyDepth--
+							enc.buf = append(enc.buf, '}')
+							return
+						}
+					}
 					enc.appendMessage(inner.ProtoReflect(), nil, false)
 					enc.anyDepth--
 					enc.buf = append(enc.buf, '}')
@@ -567,6 +943,52 @@ func (enc *tronEncoder) appendAny(msg protoreflect.Message) {
 			}
 		}
 		enc.buf = appendHexJSONString(enc.buf, valueBytes)
+	}
+	enc.buf = append(enc.buf, '}')
+}
+
+func (enc *tronEncoder) appendOrderedProposalCreateMessage(msg protoreflect.Message, entries []orderedInt64MapEntry) {
+	plan := getTronMsgPlan(msg.Descriptor())
+	enc.buf = append(enc.buf, '{')
+	first := true
+	for i := range plan.fields {
+		fp := &plan.fields[i]
+		if !msg.Has(fp.fd) {
+			continue
+		}
+		if !first {
+			enc.buf = append(enc.buf, ',')
+		}
+		first = false
+		enc.buf = append(enc.buf, fp.keyPrefix...)
+		if fp.name == "parameters" {
+			enc.buf = append(enc.buf, '[')
+			for j, e := range entries {
+				if j > 0 {
+					enc.buf = append(enc.buf, ',')
+				}
+				enc.buf = append(enc.buf, keyMapKey...)
+				if enc.opts.int64AsString {
+					enc.buf = append(enc.buf, '"')
+					enc.buf = strconv.AppendInt(enc.buf, e.key, 10)
+					enc.buf = append(enc.buf, '"')
+				} else {
+					enc.buf = strconv.AppendInt(enc.buf, e.key, 10)
+				}
+				enc.buf = append(enc.buf, keyMapValue...)
+				if enc.opts.int64AsString {
+					enc.buf = append(enc.buf, '"')
+					enc.buf = strconv.AppendInt(enc.buf, e.value, 10)
+					enc.buf = append(enc.buf, '"')
+				} else {
+					enc.buf = strconv.AppendInt(enc.buf, e.value, 10)
+				}
+				enc.buf = append(enc.buf, '}')
+			}
+			enc.buf = append(enc.buf, ']')
+			continue
+		}
+		enc.appendValue(fp, msg.Get(fp.fd), false)
 	}
 	enc.buf = append(enc.buf, '}')
 }

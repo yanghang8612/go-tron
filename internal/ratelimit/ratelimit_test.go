@@ -77,27 +77,27 @@ func TestParseRuleSpec(t *testing.T) {
 
 func TestHTTPComponentName(t *testing.T) {
 	cases := map[string]string{
-		"/wallet/getaccount":                   "GetAccountServlet",
-		"/wallet/createtransaction":            "TransferServlet",
-		"/wallet/broadcasttransaction":         "BroadcastServlet",
-		"/wallet/getmemofee":                   "GetMemoFeePricesServlet",
-		"/wallet/getapprovedlist":              "GetTransactionApprovedListServlet",
-		"/wallet/getsignweight":                "GetTransactionSignWeightServlet",
-		"/wallet/candelegateresource":          "GetCanDelegatedMaxSizeServlet",
-		"/wallet/getcandelegatedmaxsize":       "GetCanDelegatedMaxSizeServlet",
-		"/wallet/getmarketordersfromaccount":   "GetMarketOrderByAccountServlet",
-		"/wallet/getblockbalancetrace":         "GetBlockBalanceServlet",
-		"/walletsolidity/getaccount":           "GetAccountOnSolidityServlet",
-		"/walletpbft/getaccount":               "GetAccountOnPBFTServlet",
-		"/walletsolidity/getnowblock":          "GetNowBlockOnSolidityServlet",
-		"/walletpbft/triggerconstantcontract":  "TriggerConstantContractOnPBFTServlet",
-		"/wallet/metrics":                      "MetricsServlet",
-		"//wallet//getaccount/":                "GetAccountServlet",
-		"/jsonrpc":                             "JsonRpcServlet",
-		"/":                                    "JsonRpcServlet",
-		"GetAccountServlet":                    "GetAccountServlet",
-		"GetAccountOnSolidityServlet":          "GetAccountOnSolidityServlet",
-		"/custom/unknown":                      "/custom/unknown",
+		"/wallet/getaccount":                  "GetAccountServlet",
+		"/wallet/createtransaction":           "TransferServlet",
+		"/wallet/broadcasttransaction":        "BroadcastServlet",
+		"/wallet/getmemofee":                  "GetMemoFeePricesServlet",
+		"/wallet/getapprovedlist":             "GetTransactionApprovedListServlet",
+		"/wallet/getsignweight":               "GetTransactionSignWeightServlet",
+		"/wallet/candelegateresource":         "GetCanDelegatedMaxSizeServlet",
+		"/wallet/getcandelegatedmaxsize":      "GetCanDelegatedMaxSizeServlet",
+		"/wallet/getmarketordersfromaccount":  "GetMarketOrderByAccountServlet",
+		"/wallet/getblockbalancetrace":        "GetBlockBalanceServlet",
+		"/walletsolidity/getaccount":          "GetAccountOnSolidityServlet",
+		"/walletpbft/getaccount":              "GetAccountOnPBFTServlet",
+		"/walletsolidity/getnowblock":         "GetNowBlockOnSolidityServlet",
+		"/walletpbft/triggerconstantcontract": "TriggerConstantContractOnPBFTServlet",
+		"/wallet/metrics":                     "MetricsServlet",
+		"//wallet//getaccount/":               "GetAccountServlet",
+		"/jsonrpc":                            "JsonRpcServlet",
+		"/":                                   "JsonRpcServlet",
+		"GetAccountServlet":                   "GetAccountServlet",
+		"GetAccountOnSolidityServlet":         "GetAccountOnSolidityServlet",
+		"/custom/unknown":                     "/custom/unknown",
 	}
 	for in, want := range cases {
 		if got := HTTPComponentName(in); got != want {
@@ -644,5 +644,104 @@ func TestNormalizeIPBucketFastPathsAndMiddlewareParity(t *testing.T) {
 	// /64 must share the Tier-2 IP bucket and hit RejectGlobalIP.
 	if _, tier, ok := mgr.AcquireHTTP(context.Background(), "/wallet/getaccount", "2001:db8:1:2::ffff"); ok || tier != RejectGlobalIP {
 		t.Fatalf("expected second request in same /64 to hit RejectGlobalIP, got ok=%v tier=%s", ok, tier)
+	}
+}
+
+func TestManager_FakeGRPCMethodsDoNotExhaustDynamicBuckets(t *testing.T) {
+	runCase := func(t *testing.T, registerExplicit bool) {
+		clk := newFakeClock()
+		cfg := DefaultConfig()
+		cfg.GlobalQPS = 100000
+		cfg.GlobalIPQPS = 100000
+		cfg.GlobalAPIQPS = 1 // 1 QPS per endpoint bucket
+		cfg.APINonBlocking = true
+		cfg.NowFunc = clk.Now
+
+		mgr, err := NewManager(cfg)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		if registerExplicit {
+			mgr.RegisterKnownGRPCMethods([]string{
+				"protocol.Wallet/GetNowBlock",
+				"/protocol.Wallet/GetAccount",
+			})
+		}
+
+		// Flood 600 arbitrary fake method names under known service prefix.
+		for i := 0; i < 600; i++ {
+			method := "/protocol.Wallet/Fake" + string(rune('A'+i%26)) + "_" + strings.Repeat("x", i%5) + string(rune('0'+(i/26)%10)) + string(rune('0'+(i/260)%10))
+			_, _, _ = mgr.AcquireGRPC(context.Background(), method, "10.0.0.1")
+		}
+		if got := mgr.RPCLimiterCount(); got != 0 {
+			t.Fatalf("fake gRPC methods grew rpcLimiters map: got %d, want 0", got)
+		}
+		if got := mgr.rpcLimiterCount.Load(); got != 0 {
+			t.Fatalf("fake gRPC methods incremented rpcLimiterCount: got %d, want 0", got)
+		}
+
+		// Advance 5ms so GlobalQPS (100k QPS, 10us) and GlobalIPQPS (100k QPS) refill,
+		// while unknownRPCLimiter (1 QPS, 1s) remains exhausted.
+		clk.Advance(5 * time.Millisecond)
+
+		// Exhausted unknownRPCLimiter must still reject fake methods at endpoint tier.
+		_, tierFake, okFake := mgr.AcquireGRPC(context.Background(), "/protocol.Wallet/FakeExtra", "10.0.0.2")
+		if okFake || tierFake != RejectEndpoint {
+			t.Fatalf("expected fake method to be rejected on exhausted unknownRPCLimiter, got ok=%v tier=%q", okFake, tierFake)
+		}
+
+		// Legitimate registered method must still allocate its own dedicated bucket
+		// and succeed immediately even though unknownRPCLimiter is exhausted!
+		if _, tier, ok := mgr.AcquireGRPC(context.Background(), "/protocol.Wallet/GetNowBlock", "10.0.0.3"); !ok || tier != RejectNone {
+			t.Fatalf("legitimate GetNowBlock must get dedicated bucket, got ok=%v tier=%q", ok, tier)
+		}
+		if got := mgr.RPCLimiterCount(); got != 1 {
+			t.Fatalf("RPCLimiterCount = %d, want 1 after GetNowBlock", got)
+		}
+		if got := mgr.rpcLimiterCount.Load(); got != 1 {
+			t.Fatalf("rpcLimiterCount = %d, want 1 after GetNowBlock", got)
+		}
+	}
+
+	t.Run("static-descriptors", func(t *testing.T) { runCase(t, false) })
+	t.Run("registered-allowlist", func(t *testing.T) { runCase(t, true) })
+}
+
+func TestManager_RegisterKnownGRPCMethodsConcurrentRace(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.GlobalQPS = 100000
+	cfg.GlobalIPQPS = 100000
+	cfg.GlobalAPIQPS = 10000
+	cfg.APINonBlocking = true
+	mgr, err := NewManager(cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			mgr.RegisterKnownGRPCMethods([]string{
+				"protocol.Wallet/GetNowBlock",
+				"protocol.Wallet/GetAccount",
+				"protocol.WalletSolidity/GetNowBlock",
+			})
+		}
+	}()
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				_, _, _ = mgr.AcquireGRPC(context.Background(), "/protocol.Wallet/FakeMethod", "10.0.0.1")
+				_, _, _ = mgr.AcquireGRPC(context.Background(), "/protocol.Wallet/GetNowBlock", "10.0.0.2")
+			}
+		}(g)
+	}
+	wg.Wait()
+	if got := mgr.RPCLimiterCount(); got > 1 {
+		t.Fatalf("unexpected rpcLimiterCount = %d, want <= 1", got)
 	}
 }

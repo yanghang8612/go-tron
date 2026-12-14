@@ -15,7 +15,7 @@ func TestTronAPIBoundHandlersUseArchiveBackends(t *testing.T) {
 	expectedArchive := map[string][]string{
 		"handleCanDelegateResource":                {"CanDelegateResource", "CanDelegateResourceAt"},
 		"handleGetCanDelegatedMaxSize":             {"CanDelegateResource", "CanDelegateResourceAt"},
-		"handleEstimateEnergy":                     {"EstimateEnergy", "EstimateEnergyAt"},
+		"handleEstimateEnergy":                     {"EstimateEnergyWithOptionsContext", "EstimateEnergyWithOptionsAtContext"},
 		"handleGetAvailableUnfreezeCount":          {"GetAvailableUnfreezeCount", "GetAvailableUnfreezeCountAt"},
 		"handleGetAccount":                         {"GetAccount", "GetAccountAt"},
 		"handleGetAccountById":                     {"GetAccountById", "GetAccountByIdAt"},
@@ -24,7 +24,7 @@ func TestTronAPIBoundHandlersUseArchiveBackends(t *testing.T) {
 		"handleGetAssetIssueByAccount":             {"GetAssetIssueByAccount", "GetAssetIssueByAccountAt"},
 		"handleGetAssetIssueByID":                  {"GetAssetIssueByID", "GetAssetIssueByIDAt"},
 		"handleGetAssetIssueByName":                {"GetAssetIssueByName", "GetAssetIssueByNameAt"},
-		"handleGetAssetIssueListByName":            {"GetAssetIssueByName", "GetAssetIssueByNameAt"},
+		"handleGetAssetIssueListByName":            {"GetAssetIssueList", "GetAssetIssueListAt"},
 		"handleGetAssetIssueList":                  {"GetAssetIssueList", "GetAssetIssueListAt"},
 		"handleGetBandwidthPrices":                 {"GetBandwidthPrices", "GetBandwidthPricesAt"},
 		"handleGetBrokerage":                       {"GetBrokerageInfo", "GetBrokerageInfoAt"},
@@ -53,7 +53,7 @@ func TestTronAPIBoundHandlersUseArchiveBackends(t *testing.T) {
 		"handleListExchanges":                      {"ListExchanges", "ListExchangesAt"},
 		"handleListProposals":                      {"ListProposals", "ListProposalsAt"},
 		"handleListWitnesses":                      {"ListWitnesses", "ListWitnessesAt"},
-		"handleTriggerConstantContract":            {"TriggerConstantContract", "TriggerConstantContractAt"},
+		"handleTriggerConstantContract":            {"TriggerConstantContractWithOptionsContext", "TriggerConstantContractWithOptionsAtContext"},
 	}
 	expectedBoundGate := map[string][]string{
 		"handleGetBlockAtBound":               {"CurrentBlock", "GetBlockByHash", "GetBlockByNumber"},

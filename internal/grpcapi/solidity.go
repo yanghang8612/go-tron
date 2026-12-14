@@ -1,13 +1,17 @@
 package grpcapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
-	"strconv"
-	"strings"
+	"errors"
+	"fmt"
+	"math"
+	"unicode"
 
 	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
 	apipb "github.com/tronprotocol/go-tron/proto/api"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -21,19 +25,31 @@ import (
 // archive/as-of path as the HTTP /walletsolidity endpoints.
 // Shielded and unimplemented-in-wallet methods return codes.Unimplemented via the
 // embedded stub.
+type pqCanDelegateAtBackend interface {
+	CanDelegateResourceWithPQAt(common.Address, int64, corepb.ResourceCode, corepb.PQScheme, uint64) (*tronapi.CanDelegateInfo, error)
+}
+
 type SolidityServer struct {
 	apipb.UnimplementedWalletSolidityServer
-	backend tronapi.Backend
+	backend          tronapi.Backend
+	pqCanDelegateAt  pqCanDelegateAtBackend
+	strictSolidified strictSolidifiedBlockBackend
 }
 
 // NewSolidityServer creates a WalletSolidity gRPC service adapter.
 func NewSolidityServer(backend tronapi.Backend) *SolidityServer {
-	return &SolidityServer{backend: backend}
+	pqAt, _ := backend.(pqCanDelegateAtBackend)
+	strictSolid, _ := backend.(strictSolidifiedBlockBackend)
+	return &SolidityServer{backend: backend, pqCanDelegateAt: pqAt, strictSolidified: strictSolid}
 }
 
-// solidNum returns the latest solidified block number.
-func (s *SolidityServer) solidNum() uint64 {
-	return s.backend.SolidifiedBlockNum()
+// solidNum returns the latest solidified block number, failing closed when the
+// backend reports a sticky commit or DP-read error.
+func (s *SolidityServer) solidNum() (uint64, error) {
+	if s.strictSolidified != nil {
+		return s.strictSolidified.SolidifiedBlockNumStrict()
+	}
+	return s.backend.SolidifiedBlockNum(), nil
 }
 
 // ── Block queries (solid-bounded) ──────────────────────────────────────────────
@@ -42,109 +58,171 @@ func (s *SolidityServer) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
-	idOrNum := strings.TrimSpace(in.GetIdOrNum())
-	if idOrNum == "" || strings.EqualFold(idOrNum, "latest") {
-		return s.getSolidBlockByNumber(s.solidNum(), in.GetDetail())
-	}
-	if strings.EqualFold(idOrNum, "earliest") {
-		return s.getSolidBlockByNumber(0, in.GetDetail())
+	idOrNum := in.GetIdOrNum()
+	if idOrNum == "" {
+		solidNum, err := s.solidNum()
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		return s.getSolidBlockByNumber(solidNum, solidNum, in.GetDetail())
 	}
 
-	if hash, hashBytes, ok, err := parseGRPCBlockID(idOrNum); ok || err != nil {
+	if num, ok := parseJavaBlockLong(idOrNum); ok {
+		if num < 0 {
+			return nil, status.Error(codes.InvalidArgument, "num must be non-positive number.")
+		}
+		solidNum, err := s.solidNum()
 		if err != nil {
-			return nil, status.Error(codes.InvalidArgument, "invalid block id")
+			return nil, status.Error(codes.Internal, err.Error())
 		}
-		num, ok := blockNumberFromGRPCBlockIDBytes(hashBytes)
-		if !ok {
-			return nil, status.Error(codes.InvalidArgument, "invalid block id")
-		}
-		if num > s.solidNum() {
-			return nil, status.Error(codes.NotFound, "block not yet solidified")
-		}
-		block, err := s.backend.GetBlockByHash(hash)
-		if err != nil {
-			return nil, grpcBlockLookupError(err, "block not found")
-		}
-		if block == nil {
-			return nil, status.Error(codes.NotFound, "block not found")
-		}
-		if block.Number() > s.solidNum() {
-			return nil, status.Error(codes.NotFound, "block not yet solidified")
-		}
-		return blockToExtentionWithDetail(block, in.GetDetail()), nil
+		return s.getSolidBlockByNumber(uint64(num), solidNum, in.GetDetail())
 	}
 
-	num, err := parseGRPCBlockNumber(idOrNum)
+	hash, hashBytes, ok, err := parseGRPCBlockID(idOrNum)
+	if !ok || err != nil {
+		return nil, status.Error(codes.InvalidArgument, "id must be legal block hash.")
+	}
+	solidNum, err := s.solidNum()
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, "invalid block number")
+		return nil, status.Error(codes.Internal, err.Error())
 	}
-	return s.getSolidBlockByNumber(num, in.GetDetail())
+	hashNum := int64(binary.BigEndian.Uint64(hashBytes[:8]))
+	if hashNum < 0 || uint64(hashNum) > solidNum {
+		return nil, status.Error(codes.InvalidArgument, "id must be legal block hash.")
+	}
+	block, err := s.backend.GetBlockByHash(hash)
+	if err != nil {
+		if isPrunedHistoryError(err) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+		if blockLookupNotFound(err) {
+			return &apipb.BlockExtention{}, nil
+		}
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if block == nil || block.Number() > solidNum {
+		return &apipb.BlockExtention{}, nil
+	}
+	return blockToExtentionWithDetail(block, in.GetDetail()), nil
 }
 
-func (s *SolidityServer) getSolidBlockByNumber(num uint64, detail bool) (*apipb.BlockExtention, error) {
-	if num > s.solidNum() {
-		return nil, status.Error(codes.NotFound, "block not yet solidified")
+func (s *SolidityServer) getSolidBlockByNumber(num, solidBound uint64, detail bool) (*apipb.BlockExtention, error) {
+	if num > solidBound {
+		return &apipb.BlockExtention{}, nil
 	}
 	block, err := s.backend.GetBlockByNumber(num)
 	if err != nil {
-		return nil, grpcBlockLookupError(err, "block not found")
+		if isPrunedHistoryError(err) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+		if blockLookupNotFound(err) {
+			return &apipb.BlockExtention{}, nil
+		}
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if block == nil {
-		return nil, status.Error(codes.NotFound, "block not found")
+		return &apipb.BlockExtention{}, nil
 	}
 	return blockToExtentionWithDetail(block, detail), nil
 }
 
-func parseGRPCBlockID(value string) (common.Hash, []byte, bool, error) {
-	raw := value
-	if strings.HasPrefix(raw, "0x") || strings.HasPrefix(raw, "0X") {
-		raw = raw[2:]
+func grpcJavaDecimalDigit(r rune) (int64, bool) {
+	if r >= '0' && r <= '9' {
+		return int64(r - '0'), true
 	}
-	if len(raw) != common.HashLength*2 {
+	if r > 0xFFFF || !unicode.IsDigit(r) {
+		return 0, false
+	}
+	ru := uint16(r)
+	for _, rng := range unicode.Digit.R16 {
+		if ru < rng.Lo {
+			break
+		}
+		if ru <= rng.Hi && rng.Stride == 1 {
+			return int64((ru - rng.Lo) % 10), true
+		}
+	}
+	return 0, false
+}
+
+// parseJavaBlockLong mirrors java-tron WalletUtil.isLong (Java Long.parseLong):
+// optional leading '+' or '-' followed by BMP Unicode decimal digits fitting in int64.
+func parseJavaBlockLong(value string) (int64, bool) {
+	if value == "" {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	if value[0] == '-' {
+		neg = true
+		i = 1
+	} else if value[0] == '+' {
+		i = 1
+	}
+	if i >= len(value) {
+		return 0, false
+	}
+	limit := int64(-math.MaxInt64)
+	if neg {
+		limit = math.MinInt64
+	}
+	multMin := limit / 10
+	var result int64
+	for _, r := range value[i:] {
+		d, ok := grpcJavaDecimalDigit(r)
+		if !ok {
+			return 0, false
+		}
+		if result < multMin {
+			return 0, false
+		}
+		result *= 10
+		if result < limit+d {
+			return 0, false
+		}
+		result -= d
+	}
+	if neg {
+		return result, true
+	}
+	return -result, true
+}
+
+func parseGRPCBlockID(value string) (common.Hash, []byte, bool, error) {
+	// Mirror java-tron Wallet.java:4811: id must be exact 64 hex chars (no 0x prefix).
+	if len(value) != common.HashLength*2 {
 		return common.Hash{}, nil, false, nil
 	}
-	hashBytes, err := hex.DecodeString(raw)
+	hashBytes, err := hex.DecodeString(value)
 	if err != nil {
 		return common.Hash{}, nil, true, err
 	}
 	return common.BytesToHash(hashBytes), hashBytes, true, nil
 }
 
-func parseGRPCBlockNumber(value string) (uint64, error) {
-	raw := value
-	base := 10
-	if strings.HasPrefix(raw, "0x") || strings.HasPrefix(raw, "0X") {
-		raw = raw[2:]
-		base = 16
-	}
-	if raw == "" {
-		return 0, strconv.ErrSyntax
-	}
-	return strconv.ParseUint(raw, base, 64)
-}
-
-func blockNumberFromGRPCBlockIDBytes(hashBytes []byte) (uint64, bool) {
-	if len(hashBytes) < 8 {
-		return 0, false
-	}
-	return binary.BigEndian.Uint64(hashBytes[:8]), true
-}
-
 func (s *SolidityServer) GetNowBlock(_ context.Context, _ *apipb.EmptyMessage) (*corepb.Block, error) {
 	// solidNum()==0 on a fresh chain → looks up genesis block (#0), matching
 	// java-tron's WalletSolidityApi which returns the solidified-DB head.
-	block, err := s.backend.GetBlockByNumber(s.solidNum())
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	block, err := s.backend.GetBlockByNumber(solidNum)
 	if err != nil {
 		return nil, grpcBlockLookupError(err, "solid block not found")
 	}
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "solid block not found")
 	}
-	return block.Proto(), nil
+	return types.NormalizeJavaBlockProto(block.Proto()), nil
 }
 
 func (s *SolidityServer) GetNowBlock2(_ context.Context, _ *apipb.EmptyMessage) (*apipb.BlockExtention, error) {
-	block, err := s.backend.GetBlockByNumber(s.solidNum())
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	block, err := s.backend.GetBlockByNumber(solidNum)
 	if err != nil {
 		return nil, grpcBlockLookupError(err, "solid block not found")
 	}
@@ -158,7 +236,14 @@ func (s *SolidityServer) GetBlockByNum(_ context.Context, in *apipb.NumberMessag
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
-	if uint64(in.Num) > s.solidNum() {
+	if in.Num < 0 {
+		return nil, status.Error(codes.InvalidArgument, "block number must be non-negative")
+	}
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if uint64(in.Num) > solidNum {
 		return nil, status.Error(codes.NotFound, "block not yet solidified")
 	}
 	block, err := s.backend.GetBlockByNumber(uint64(in.Num))
@@ -168,14 +253,21 @@ func (s *SolidityServer) GetBlockByNum(_ context.Context, in *apipb.NumberMessag
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "block not found")
 	}
-	return block.Proto(), nil
+	return types.NormalizeJavaBlockProto(block.Proto()), nil
 }
 
 func (s *SolidityServer) GetBlockByNum2(_ context.Context, in *apipb.NumberMessage) (*apipb.BlockExtention, error) {
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
-	if uint64(in.Num) > s.solidNum() {
+	if in.Num < 0 {
+		return nil, status.Error(codes.InvalidArgument, "block number must be non-negative")
+	}
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if uint64(in.Num) > solidNum {
 		return nil, status.Error(codes.NotFound, "block not yet solidified")
 	}
 	block, err := s.backend.GetBlockByNumber(uint64(in.Num))
@@ -192,7 +284,14 @@ func (s *SolidityServer) GetTransactionInfoByBlockNum(_ context.Context, in *api
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
-	if uint64(in.Num) > s.solidNum() {
+	if in.Num < 0 {
+		return nil, status.Error(codes.InvalidArgument, "block number must be non-negative")
+	}
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if uint64(in.Num) > solidNum {
 		return &apipb.TransactionInfoList{}, nil
 	}
 	infos, err := s.backend.GetTransactionInfoByBlockNum(uint64(in.Num))
@@ -209,7 +308,14 @@ func (s *SolidityServer) GetTransactionCountByBlockNum(_ context.Context, in *ap
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
-	if uint64(in.Num) > s.solidNum() {
+	if in.Num < 0 {
+		return nil, status.Error(codes.InvalidArgument, "block number must be non-negative")
+	}
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if uint64(in.Num) > solidNum {
 		return nil, status.Error(codes.NotFound, "block not yet solidified")
 	}
 	block, err := s.backend.GetBlockByNumber(uint64(in.Num))
@@ -228,8 +334,12 @@ func (s *SolidityServer) GetAccount(_ context.Context, in *corepb.Account) (*cor
 	if in == nil || len(in.Address) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "address required")
 	}
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 	addr := common.BytesToAddress(in.Address)
-	acc, err := s.backend.GetAccountAt(addr, s.solidNum())
+	acc, err := s.backend.GetAccountAt(addr, solidNum)
 	if err != nil {
 		if accountLookupNotFound(err) {
 			return &corepb.Account{}, nil
@@ -247,8 +357,12 @@ func (s *SolidityServer) GetAccountById(_ context.Context, in *corepb.Account) (
 		return &corepb.Account{}, nil
 	}
 	if len(in.Address) > 0 {
+		solidNum, err := s.solidNum()
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
 		addr := common.BytesToAddress(in.Address)
-		acc, err := s.backend.GetAccountAt(addr, s.solidNum())
+		acc, err := s.backend.GetAccountAt(addr, solidNum)
 		if err != nil {
 			if accountLookupNotFound(err) {
 				return &corepb.Account{}, nil
@@ -261,7 +375,11 @@ func (s *SolidityServer) GetAccountById(_ context.Context, in *corepb.Account) (
 		return tronapi.WireFormatAccount(acc.Proto()), nil
 	}
 	if len(in.AccountId) > 0 {
-		acc, err := s.backend.GetAccountByIdAt(in.AccountId, s.solidNum())
+		solidNum, err := s.solidNum()
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		acc, err := s.backend.GetAccountByIdAt(in.AccountId, solidNum)
 		if err != nil {
 			if accountLookupNotFound(err) {
 				return &corepb.Account{}, nil
@@ -279,7 +397,11 @@ func (s *SolidityServer) GetAccountById(_ context.Context, in *corepb.Account) (
 // ── Witness / asset queries ────────────────────────────────────────────────────
 
 func (s *SolidityServer) ListWitnesses(_ context.Context, _ *apipb.EmptyMessage) (*apipb.WitnessList, error) {
-	witnesses, err := s.backend.ListWitnessesAt(s.solidNum())
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	witnesses, err := s.backend.ListWitnessesAt(solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -293,7 +415,11 @@ func (s *SolidityServer) GetPaginatedNowWitnessList(_ context.Context, in *apipb
 	if in.Offset < 0 || in.Limit < 0 {
 		return nil, status.Error(codes.InvalidArgument, "offset and limit must be non-negative")
 	}
-	page, err := s.backend.GetPaginatedNowWitnessListAt(s.solidNum(), in.Offset, in.Limit)
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	page, err := s.backend.GetPaginatedNowWitnessListAt(solidNum, in.Offset, in.Limit)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -301,7 +427,11 @@ func (s *SolidityServer) GetPaginatedNowWitnessList(_ context.Context, in *apipb
 }
 
 func (s *SolidityServer) GetAssetIssueList(_ context.Context, _ *apipb.EmptyMessage) (*apipb.AssetIssueList, error) {
-	assets, err := s.backend.GetAssetIssueListAt(s.solidNum())
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	assets, err := s.backend.GetAssetIssueListAt(solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -309,10 +439,15 @@ func (s *SolidityServer) GetAssetIssueList(_ context.Context, _ *apipb.EmptyMess
 }
 
 func (s *SolidityServer) GetPaginatedAssetIssueList(_ context.Context, in *apipb.PaginatedMessage) (*apipb.AssetIssueList, error) {
-	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	offset, limit, err := parseGRPCPagination(in)
+	if err != nil {
+		return nil, err
 	}
-	assets, err := s.backend.GetAssetIssueListPaginatedAt(int(in.Offset), int(in.Limit), s.solidNum())
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	assets, err := s.backend.GetAssetIssueListPaginatedAt(offset, limit, solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -323,7 +458,11 @@ func (s *SolidityServer) GetAssetIssueByName(_ context.Context, in *apipb.BytesM
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "asset name required")
 	}
-	ac, err := s.backend.GetAssetIssueByNameAt(in.Value, s.solidNum())
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	ac, err := s.backend.GetAssetIssueByNameAt(in.Value, solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -337,14 +476,21 @@ func (s *SolidityServer) GetAssetIssueListByName(_ context.Context, in *apipb.By
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "asset name required")
 	}
-	ac, err := s.backend.GetAssetIssueByNameAt(in.Value, s.solidNum())
+	solidNum, err := s.solidNum()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	if ac == nil {
-		return &apipb.AssetIssueList{}, nil
+	all, err := s.backend.GetAssetIssueListAt(solidNum)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
 	}
-	return &apipb.AssetIssueList{AssetIssue: []*contractpb.AssetIssueContract{ac}}, nil
+	var matches []*contractpb.AssetIssueContract
+	for _, asset := range all {
+		if asset != nil && bytes.Equal(asset.GetName(), in.Value) {
+			matches = append(matches, asset)
+		}
+	}
+	return &apipb.AssetIssueList{AssetIssue: matches}, nil
 }
 
 func (s *SolidityServer) GetAssetIssueById(_ context.Context, in *apipb.BytesMessage) (*contractpb.AssetIssueContract, error) {
@@ -358,7 +504,11 @@ func (s *SolidityServer) GetAssetIssueById(_ context.Context, in *apipb.BytesMes
 		}
 		id = id*10 + int64(b-'0')
 	}
-	ac, err := s.backend.GetAssetIssueByIDAt(id, s.solidNum())
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	ac, err := s.backend.GetAssetIssueByIDAt(id, solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -374,9 +524,13 @@ func (s *SolidityServer) GetDelegatedResource(_ context.Context, in *apipb.Deleg
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 	from := common.BytesToAddress(in.FromAddress)
 	to := common.BytesToAddress(in.ToAddress)
-	infos, err := s.backend.GetDelegatedResourceAt(from, to, s.solidNum())
+	infos, err := s.backend.GetDelegatedResourceAt(from, to, solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -389,9 +543,13 @@ func (s *SolidityServer) GetDelegatedResourceV2(_ context.Context, in *apipb.Del
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 	from := common.BytesToAddress(in.FromAddress)
 	to := common.BytesToAddress(in.ToAddress)
-	infos, err := s.backend.GetDelegatedResourceV2At(from, to, s.solidNum())
+	infos, err := s.backend.GetDelegatedResourceV2At(from, to, solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -404,8 +562,12 @@ func (s *SolidityServer) GetDelegatedResourceAccountIndex(_ context.Context, in 
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "address required")
 	}
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 	addr := common.BytesToAddress(in.Value)
-	idx, err := s.backend.GetDelegatedResourceAccountIndexAt(addr, s.solidNum())
+	idx, err := s.backend.GetDelegatedResourceAccountIndexAt(addr, solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -419,8 +581,12 @@ func (s *SolidityServer) GetDelegatedResourceAccountIndexV2(_ context.Context, i
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "address required")
 	}
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 	addr := common.BytesToAddress(in.Value)
-	idx, err := s.backend.GetDelegatedResourceAccountIndexV2At(addr, s.solidNum())
+	idx, err := s.backend.GetDelegatedResourceAccountIndexV2At(addr, solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -438,23 +604,41 @@ func (s *SolidityServer) GetCanDelegatedMaxSize(_ context.Context, in *apipb.Can
 	if in == nil || len(in.OwnerAddress) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "owner address required")
 	}
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 	addr := common.BytesToAddress(in.OwnerAddress)
-	info, err := s.backend.CanDelegateResourceAt(addr, 0, corepb.ResourceCode(in.Type), s.solidNum())
+	resource := corepb.ResourceCode(in.Type)
+	var info *tronapi.CanDelegateInfo
+	if s.pqCanDelegateAt != nil && in.GetPqScheme() != corepb.PQScheme_UNKNOWN_PQ_SCHEME {
+		info, err = s.pqCanDelegateAt.CanDelegateResourceWithPQAt(addr, 0, resource, in.GetPqScheme(), solidNum)
+	} else {
+		info, err = s.backend.CanDelegateResourceAt(addr, 0, resource, solidNum)
+	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if info == nil {
 		return &apipb.CanDelegatedMaxSizeResponseMessage{}, nil
 	}
-	return &apipb.CanDelegatedMaxSizeResponseMessage{MaxSize: info.CanDelegateSize}, nil
+	maxSize := info.CanDelegateSize
+	if maxSize < 1_000_000 {
+		maxSize = 0
+	}
+	return &apipb.CanDelegatedMaxSizeResponseMessage{MaxSize: maxSize}, nil
 }
 
 func (s *SolidityServer) GetAvailableUnfreezeCount(_ context.Context, in *apipb.GetAvailableUnfreezeCountRequestMessage) (*apipb.GetAvailableUnfreezeCountResponseMessage, error) {
 	if in == nil || len(in.OwnerAddress) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "owner address required")
 	}
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 	addr := common.BytesToAddress(in.OwnerAddress)
-	info, err := s.backend.GetAvailableUnfreezeCountAt(addr, s.solidNum())
+	info, err := s.backend.GetAvailableUnfreezeCountAt(addr, solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -468,8 +652,12 @@ func (s *SolidityServer) GetCanWithdrawUnfreezeAmount(_ context.Context, in *api
 	if in == nil || len(in.OwnerAddress) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "owner address required")
 	}
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 	addr := common.BytesToAddress(in.OwnerAddress)
-	info, err := s.backend.GetCanWithdrawUnfreezeAmountAt(addr, in.Timestamp, s.solidNum())
+	info, err := s.backend.GetCanWithdrawUnfreezeAmountAt(addr, in.Timestamp, solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -482,7 +670,11 @@ func (s *SolidityServer) GetCanWithdrawUnfreezeAmount(_ context.Context, in *api
 // ── Exchange queries ───────────────────────────────────────────────────────────
 
 func (s *SolidityServer) ListExchanges(_ context.Context, _ *apipb.EmptyMessage) (*apipb.ExchangeList, error) {
-	exchanges, err := s.backend.ListExchangesAt(s.solidNum())
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	exchanges, err := s.backend.ListExchangesAt(solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -494,7 +686,11 @@ func (s *SolidityServer) GetExchangeById(_ context.Context, in *apipb.BytesMessa
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	exchange, err := s.backend.GetExchangeByIDAt(id, s.solidNum())
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	exchange, err := s.backend.GetExchangeByIDAt(id, solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -526,7 +722,7 @@ func (s *SolidityServer) GetTransactionById(_ context.Context, in *apipb.BytesMe
 	if tx == nil {
 		return nil, status.Error(codes.NotFound, "transaction not found")
 	}
-	return tx, nil
+	return types.NormalizeJavaTransactionProtoCopy(tx), nil
 }
 
 func (s *SolidityServer) GetTransactionInfoById(_ context.Context, in *apipb.BytesMessage) (*corepb.TransactionInfo, error) {
@@ -553,6 +749,10 @@ func (s *SolidityServer) GetTransactionInfoById(_ context.Context, in *apipb.Byt
 }
 
 func (s *SolidityServer) transactionWithinSolid(hash common.Hash) (bool, error) {
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return false, err
+	}
 	blockNum, ok, err := s.backend.GetTransactionBlockNumByID(hash)
 	if err != nil {
 		return false, err
@@ -560,7 +760,7 @@ func (s *SolidityServer) transactionWithinSolid(hash common.Hash) (bool, error) 
 	if !ok {
 		return false, nil
 	}
-	return blockNum <= s.solidNum(), nil
+	return blockNum <= solidNum, nil
 }
 
 // ── Reward / brokerage ────────────────────────────────────────────────────────
@@ -569,8 +769,12 @@ func (s *SolidityServer) GetRewardInfo(_ context.Context, in *apipb.BytesMessage
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "address required")
 	}
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 	addr := common.BytesToAddress(in.Value)
-	info, err := s.backend.GetRewardAt(addr, s.solidNum())
+	info, err := s.backend.GetRewardAt(addr, solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -584,8 +788,12 @@ func (s *SolidityServer) GetBrokerageInfo(_ context.Context, in *apipb.BytesMess
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "address required")
 	}
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 	addr := common.BytesToAddress(in.Value)
-	rate, err := s.backend.GetBrokerageInfoAt(addr, s.solidNum())
+	rate, err := s.backend.GetBrokerageInfoAt(addr, solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -594,41 +802,105 @@ func (s *SolidityServer) GetBrokerageInfo(_ context.Context, in *apipb.BytesMess
 
 // ── Contract execution ─────────────────────────────────────────────────────────
 
-func (s *SolidityServer) TriggerConstantContract(_ context.Context, in *contractpb.TriggerSmartContract) (*apipb.TransactionExtention, error) {
+func (s *SolidityServer) TriggerConstantContract(ctx context.Context, in *contractpb.TriggerSmartContract) (*apipb.TransactionExtention, error) {
 	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+		return &apipb.TransactionExtention{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
+				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("owner_address is required")),
+			},
+		}, nil
+	}
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return &apipb.TransactionExtention{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    apipb.Return_OTHER_ERROR,
+				Message: []byte(err.Error()),
+			},
+		}, nil
+	}
+	if len(in.ContractAddress) > 0 && !isValidRawTronAddress(in.ContractAddress) {
+		return &apipb.TransactionExtention{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
+				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("Smart contract is not exist.")),
+			},
+		}, nil
+	}
+	var origDeployTxID []byte
+	if len(in.GetContractAddress()) == 0 {
+		refExt, refErr := s.getSolidBlockByNumber(solidNum, solidNum, false)
+		if refErr != nil {
+			return &apipb.TransactionExtention{
+				Result: &apipb.Return{
+					Result:  false,
+					Code:    apipb.Return_OTHER_ERROR,
+					Message: []byte(refErr.Error()),
+				},
+			}, nil
+		}
+		if refExt == nil || refExt.GetBlockHeader().GetRawData() == nil {
+			return &apipb.TransactionExtention{
+				Result: &apipb.Return{
+					Result:  false,
+					Code:    apipb.Return_OTHER_ERROR,
+					Message: []byte(fmt.Sprintf("solidified block %d not found", solidNum)),
+				},
+			}, nil
+		}
+		raw := refExt.GetBlockHeader().GetRawData()
+		origDeployTxID = buildOriginalTriggerCapsuleTxIDFromRef(in, uint64(raw.GetNumber()), refExt.GetBlockid(), raw.GetTimestamp(), true)
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
-	result, err := s.backend.TriggerConstantContractAt(owner, contract, in.Data, 30_000_000, s.solidNum())
-	ext := &apipb.TransactionExtention{
-		Result: &apipb.Return{Result: err == nil},
-	}
-	if result != nil {
-		ext.ConstantResult = [][]byte{result.Result}
-		ext.EnergyUsed = result.EnergyUsed
-		ext.EnergyPenalty = result.EnergyPenalty
-	}
-	if err != nil {
-		ext.Result.Message = []byte(err.Error())
-	}
-	return ext, nil
+	result, err := s.backend.TriggerConstantContractWithOptionsAtContext(ctx, owner, contract, in.Data, triggerCallOptionsWithRawAddresses(in, 0), solidNum)
+	return buildTriggerConstantExtention(in, nil, origDeployTxID, result, err), nil
 }
 
-func (s *SolidityServer) EstimateEnergy(_ context.Context, in *contractpb.TriggerSmartContract) (*apipb.EstimateEnergyMessage, error) {
+func (s *SolidityServer) EstimateEnergy(ctx context.Context, in *contractpb.TriggerSmartContract) (*apipb.EstimateEnergyMessage, error) {
 	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+		return &apipb.EstimateEnergyMessage{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
+				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("owner_address is required")),
+			},
+		}, nil
+	}
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return &apipb.EstimateEnergyMessage{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    apipb.Return_OTHER_ERROR,
+				Message: []byte(err.Error()),
+			},
+		}, nil
+	}
+	if len(in.ContractAddress) > 0 && !isValidRawTronAddress(in.ContractAddress) {
+		return &apipb.EstimateEnergyMessage{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
+				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("Smart contract is not exist.")),
+			},
+		}, nil
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
-	energy, err := s.backend.EstimateEnergyAt(owner, contract, in.Data, s.solidNum())
+	energy, err := s.backend.EstimateEnergyWithOptionsAtContext(ctx, owner, contract, in.Data, triggerCallOptionsWithRawAddresses(in, 0), solidNum)
 	if err != nil {
+		code := constantCallErrorCode(err)
 		return &apipb.EstimateEnergyMessage{
-			Result: &apipb.Return{Result: false, Message: []byte(err.Error())},
+			Result: &apipb.Return{Result: false, Code: code, Message: formatGRPCEstimateEnergyErrorMessage(code, err)},
 		}, nil
 	}
 	return &apipb.EstimateEnergyMessage{
-		Result:         &apipb.Return{Result: true},
+		Result:         &apipb.Return{Result: true, Code: apipb.Return_SUCCESS},
 		EnergyRequired: energy,
 	}, nil
 }
@@ -639,7 +911,11 @@ func (s *SolidityServer) GetMarketOrderById(_ context.Context, in *apipb.BytesMe
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "order id required")
 	}
-	order, err := s.backend.GetMarketOrderByIDAt(in.Value, s.solidNum())
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	order, err := s.backend.GetMarketOrderByIDAt(in.Value, solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -653,8 +929,12 @@ func (s *SolidityServer) GetMarketOrderByAccount(_ context.Context, in *apipb.By
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "address required")
 	}
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 	addr := common.BytesToAddress(in.Value)
-	orders, err := s.backend.GetMarketOrdersByAccountAt(addr, s.solidNum())
+	orders, err := s.backend.GetMarketOrdersByAccountAt(addr, solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -665,7 +945,11 @@ func (s *SolidityServer) GetMarketPriceByPair(_ context.Context, in *corepb.Mark
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
-	pl, err := s.backend.GetMarketPriceByPairAt(in.SellTokenId, in.BuyTokenId, s.solidNum())
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	pl, err := s.backend.GetMarketPriceByPairAt(in.SellTokenId, in.BuyTokenId, solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -679,7 +963,11 @@ func (s *SolidityServer) GetMarketOrderListByPair(_ context.Context, in *corepb.
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
-	orders, err := s.backend.GetMarketOrderListByPairAt(in.SellTokenId, in.BuyTokenId, s.solidNum())
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	orders, err := s.backend.GetMarketOrderListByPairAt(in.SellTokenId, in.BuyTokenId, solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -687,7 +975,11 @@ func (s *SolidityServer) GetMarketOrderListByPair(_ context.Context, in *corepb.
 }
 
 func (s *SolidityServer) GetMarketPairList(_ context.Context, _ *apipb.EmptyMessage) (*corepb.MarketOrderPairList, error) {
-	pairs, err := s.backend.GetMarketPairListAt(s.solidNum())
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	pairs, err := s.backend.GetMarketPairListAt(solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -700,7 +992,11 @@ func (s *SolidityServer) GetMarketPairList(_ context.Context, _ *apipb.EmptyMess
 // ── Price history ──────────────────────────────────────────────────────────────
 
 func (s *SolidityServer) GetBandwidthPrices(_ context.Context, _ *apipb.EmptyMessage) (*apipb.PricesResponseMessage, error) {
-	prices, err := s.backend.GetBandwidthPricesAt(s.solidNum())
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	prices, err := s.backend.GetBandwidthPricesAt(solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -708,7 +1004,11 @@ func (s *SolidityServer) GetBandwidthPrices(_ context.Context, _ *apipb.EmptyMes
 }
 
 func (s *SolidityServer) GetEnergyPrices(_ context.Context, _ *apipb.EmptyMessage) (*apipb.PricesResponseMessage, error) {
-	prices, err := s.backend.GetEnergyPricesAt(s.solidNum())
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	prices, err := s.backend.GetEnergyPricesAt(solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -716,7 +1016,11 @@ func (s *SolidityServer) GetEnergyPrices(_ context.Context, _ *apipb.EmptyMessag
 }
 
 func (s *SolidityServer) GetBurnTrx(_ context.Context, _ *apipb.EmptyMessage) (*apipb.NumberMessage, error) {
-	burned, err := s.backend.GetBurnTrxAt(s.solidNum())
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	burned, err := s.backend.GetBurnTrxAt(solidNum)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}

@@ -2952,7 +2952,15 @@ func TestTronBackend_GetLogsRechecksColdEventLogRows(t *testing.T) {
 	block1, _ := testBackendLogBlock(1, nil)
 	block2, _ := testBackendLogBlock(2, nil)
 	block3, _ := testBackendLogBlock(3, nil)
+	if err := rawdb.WriteBlock(bc.ChainDB(), block1); err != nil {
+		t.Fatalf("write block1: %v", err)
+	}
+	if err := rawdb.WriteBlock(bc.ChainDB(), block2); err != nil {
+		t.Fatalf("write block2: %v", err)
+	}
 	bc.currentBlock.Store(block3)
+	tx1Hash := block1.Transactions()[0].Hash()
+	tx2Hash := block2.Transactions()[0].Hash()
 	bc.ChainDB().SetEventLogReader(fakeColdEventLogReader{
 		covered: true,
 		rows: []rawdb.EventLog{
@@ -2960,7 +2968,7 @@ func TestTronBackend_GetLogsRechecksColdEventLogRows(t *testing.T) {
 				BlockNum:  1,
 				TxIndex:   0,
 				LogIndex:  0,
-				TxHash:    tcommon.Hash{0xa1},
+				TxHash:    tx1Hash,
 				BlockHash: block1.Hash(),
 				Address:   tcommon.BytesToAddress(goodAddress),
 				Log: &corepb.TransactionInfo_Log{
@@ -2973,7 +2981,7 @@ func TestTronBackend_GetLogsRechecksColdEventLogRows(t *testing.T) {
 				BlockNum:  1,
 				TxIndex:   0,
 				LogIndex:  1,
-				TxHash:    tcommon.Hash{0xa2},
+				TxHash:    tx1Hash,
 				BlockHash: block1.Hash(),
 				Address:   tcommon.BytesToAddress(otherAddress),
 				Log: &corepb.TransactionInfo_Log{
@@ -2986,7 +2994,7 @@ func TestTronBackend_GetLogsRechecksColdEventLogRows(t *testing.T) {
 				BlockNum:  1,
 				TxIndex:   0,
 				LogIndex:  2,
-				TxHash:    tcommon.Hash{0xa3},
+				TxHash:    tx1Hash,
 				BlockHash: block1.Hash(),
 				Address:   tcommon.BytesToAddress(goodAddress),
 				Log: &corepb.TransactionInfo_Log{
@@ -2999,7 +3007,7 @@ func TestTronBackend_GetLogsRechecksColdEventLogRows(t *testing.T) {
 				BlockNum:  1,
 				TxIndex:   0,
 				LogIndex:  3,
-				TxHash:    tcommon.Hash{0xa5},
+				TxHash:    tx1Hash,
 				BlockHash: block1.Hash(),
 				Address:   tcommon.BytesToAddress(goodAddress),
 				Log: &corepb.TransactionInfo_Log{
@@ -3012,7 +3020,7 @@ func TestTronBackend_GetLogsRechecksColdEventLogRows(t *testing.T) {
 				BlockNum:  1,
 				TxIndex:   0,
 				LogIndex:  4,
-				TxHash:    tcommon.Hash{0xa6},
+				TxHash:    tx1Hash,
 				BlockHash: block1.Hash(),
 				Address:   tcommon.BytesToAddress(goodAddress),
 				Log: &corepb.TransactionInfo_Log{
@@ -3025,7 +3033,7 @@ func TestTronBackend_GetLogsRechecksColdEventLogRows(t *testing.T) {
 				BlockNum:  2,
 				TxIndex:   0,
 				LogIndex:  0,
-				TxHash:    tcommon.Hash{0xa4},
+				TxHash:    tx2Hash,
 				BlockHash: block2.Hash(),
 				Address:   tcommon.BytesToAddress(otherAddress),
 				Log: &corepb.TransactionInfo_Log{
@@ -3115,6 +3123,9 @@ func TestTronBackend_GetLogsUsesCoveredColdEventLogBoundary(t *testing.T) {
 	addr := bytes20(0x88)
 	topic := tcommon.Hash{0x88}
 	block1, _ := testBackendLogBlock(1, nil)
+	if err := rawdb.WriteBlock(bc.ChainDB(), block1); err != nil {
+		t.Fatalf("write block1: %v", err)
+	}
 	bc.currentBlock.Store(block1)
 	reader := &fakeCoveredColdEventLogReader{
 		covered: true,
@@ -3922,6 +3933,23 @@ func TestTronBackend_ArchiveCachesReuseAndReorgReset(t *testing.T) {
 	b, witness, recipient := archiveBackend(t)
 	bc := b.chain
 
+	// Seed a real deployed contract at genesis (direct TriggerConstantContractAt requires an
+	// existing SmartContract per Java Wallet.java:3327-3331, not a bare EOA/precompile address).
+	contractAddr := testCoreAddr(0xaa)
+	commitHeadStateForBackendTest(t, bc, func(sdb *state.StateDB) {
+		dp := state.LoadDynamicProperties(bc.buffer, sdb)
+		dp.SetAllowCreationOfContracts(true)
+		if err := dp.FlushRooted(sdb); err != nil {
+			t.Fatalf("FlushRooted: %v", err)
+		}
+		sdb.CreateAccount(contractAddr, corepb.AccountType_Contract)
+		sdb.SetContract(contractAddr, &contractpb.SmartContract{
+			OriginAddress:   witness[:],
+			ContractAddress: contractAddr[:],
+		})
+		sdb.SetCode(contractAddr, []byte{0x00}) // STOP
+	})
+
 	// Also ensure lazy init works cleanly on struct-literal construction.
 	litBackend := &TronBackend{chain: bc}
 
@@ -3950,7 +3978,7 @@ func TestTronBackend_ArchiveCachesReuseAndReorgReset(t *testing.T) {
 				t.Fatalf("round %d litBackend GetBalanceAt(recipient, %d) = %d, err=%v, want %d", round, h, gotLit, err, want[h])
 			}
 		}
-		res, err := litBackend.TriggerConstantContractAt(witness, recipient, nil, 1_000_000, 2)
+		res, err := litBackend.TriggerConstantContractAt(witness, contractAddr, nil, 1_000_000, 2)
 		if err != nil || res == nil {
 			t.Fatalf("round %d TriggerConstantContractAt: res=%+v err=%v", round, res, err)
 		}

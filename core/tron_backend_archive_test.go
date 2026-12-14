@@ -24,6 +24,7 @@ import (
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"github.com/tronprotocol/go-tron/vm"
 	"github.com/tronprotocol/go-tron/vm/tracers"
 )
 
@@ -714,6 +715,11 @@ func TestArchiveQuery_TriggerConstantContractAtUsesBlockStateRoot(t *testing.T) 
 			t.Fatalf("open state block %d: %v", blk.Number(), err)
 		}
 		statedb.SetDomainChangeSetWriter(bc.buffer, blk.Number(), blk.Hash())
+		dp := state.LoadDynamicProperties(bc.buffer, statedb)
+		dp.SetAllowCreationOfContracts(true)
+		if err := dp.FlushRooted(statedb); err != nil {
+			t.Fatalf("FlushRooted block %d: %v", blk.Number(), err)
+		}
 		statedb.CreateAccount(contractAddr, corepb.AccountType_Contract)
 		statedb.SetCode(contractAddr, code)
 		statedb.SetContract(contractAddr, &contractpb.SmartContract{
@@ -2586,6 +2592,11 @@ func TestArchiveQuery_CodeAndStorageUseColdStateDomainChangeSnapshots(t *testing
 		}
 	}
 	applyDomainBlock(2, blocks[2].Hash(), range2, func(s *state.StateDB) {
+		var oneBuf [8]byte
+		binary.BigEndian.PutUint64(oneBuf[:], 1)
+		if err := s.SetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte("allow_creation_of_contracts"), oneBuf[:]); err != nil {
+			t.Fatalf("set allow_creation_of_contracts: %v", err)
+		}
 		s.CreateAccount(contract, corepb.AccountType_Contract)
 		s.SetCode(contract, code2)
 		s.SetContract(contract, &contractpb.SmartContract{
@@ -2827,6 +2838,11 @@ func TestArchiveQuery_ContractRecreateStorageGenerationUsesColdStateDomainChange
 		}
 	}
 	applyDomainBlock(2, blocks[2].Hash(), range2, func(s *state.StateDB) {
+		var oneBuf [8]byte
+		binary.BigEndian.PutUint64(oneBuf[:], 1)
+		if err := s.SetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte("allow_creation_of_contracts"), oneBuf[:]); err != nil {
+			t.Fatalf("set allow_creation_of_contracts: %v", err)
+		}
 		s.CreateAccount(contract, corepb.AccountType_Contract)
 		s.SetCode(contract, codeA)
 		s.SetState(contract, slotA, storageA0)
@@ -3012,7 +3028,7 @@ func TestArchiveQuery_GatedOnHistoryEnabled(t *testing.T) {
 	if _, err := b.GetBalanceAt(recipient, head); err != nil {
 		t.Errorf("GetBalanceAt(recipient, head) with history disabled: %v", err)
 	}
-	if gas, err := b.EstimateGasAt(&witness, &recipient, nil, 0, head); err != nil || gas != 0 {
+	if gas, err := b.EstimateGasAt(&witness, &recipient, nil, 1, head); err != nil || gas != 0 {
 		t.Errorf("EstimateGasAt(recipient, empty data, head) = %d, err %v, want 0/nil", gas, err)
 	}
 	// A block past head must fail before the history-enabled gate; returning
@@ -3125,6 +3141,9 @@ func TestArchiveConstantCallUsesArchiveTimeoutBudgetAndRespectsContext(t *testin
 	if err := statedb.SetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte("max_cpu_time_of_one_tx"), cpuBuf[:]); err != nil {
 		t.Fatalf("set max_cpu_time_of_one_tx: %v", err)
 	}
+	if err := statedb.SetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte("allow_creation_of_contracts"), cpuBuf[:]); err != nil {
+		t.Fatalf("set allow_creation_of_contracts: %v", err)
+	}
 	root, err = commitArchiveFixture(t, bc, statedb)
 	if err != nil {
 		t.Fatalf("commit block 1: %v", err)
@@ -3152,8 +3171,8 @@ func TestArchiveConstantCallUsesArchiveTimeoutBudgetAndRespectsContext(t *testin
 	b.chain.DynProps().Set("max_cpu_time_of_one_tx", 1)
 
 	// Live call uses the 1ms live budget and times out.
-	if _, err := b.Call(&witness, &contractAddr, nil, 0); err == nil {
-		t.Fatal("expected live Call with 1ms MaxCpuTimeOfOneTx to time out, got nil error")
+	if _, err := b.Call(&witness, &contractAddr, nil, 0); !errors.Is(err, vm.ErrAlreadyTimeOut) {
+		t.Fatalf("expected live Call with 1ms MaxCpuTimeOfOneTx to time out with vm.ErrAlreadyTimeOut, got %v", err)
 	}
 
 	// Historical call uses the archive constant-call budget and succeeds.

@@ -1,6 +1,7 @@
 package tronapi_test
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
+	"github.com/tronprotocol/go-tron/crypto"
 	tronapi "github.com/tronprotocol/go-tron/internal/tronapi"
 	apipb "github.com/tronprotocol/go-tron/proto/api"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -129,7 +131,7 @@ func TestSolidityGetNowBlockNotFoundReturnsEmpty(t *testing.T) {
 }
 
 // TestSolidityGetBlockByNum_rejectsAboveSolid checks that requesting block #5
-// when solidNum=3 returns 404.
+// when solidNum=3 returns HTTP 200 {} (API-41).
 func TestSolidityGetBlockByNum_rejectsAboveSolid(t *testing.T) {
 	stub := &solidStubBackend{solidNum: 3, pbftNum: -1}
 	srv := newSolidTestServer(t, stub)
@@ -139,26 +141,33 @@ func TestSolidityGetBlockByNum_rejectsAboveSolid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 for block above solid, got %d", resp.StatusCode)
-	}
-}
-
-func TestSolidityGetBlockByNumBackendErrorReturnsEmpty(t *testing.T) {
-	stub := &solidStubBackend{
-		stubBackend: stubBackend{blockErr: errors.New("rawdb: block 2 decode: corrupt")},
-		solidNum:    3,
-		pbftNum:     -1,
-	}
-	srv := newSolidTestServer(t, stub)
-	defer srv.Close()
-
-	resp, err := http.Get(srv.URL + "/walletsolidity/getblockbynum?num=2")
-	if err != nil {
-		t.Fatalf("request failed: %v", err)
-	}
 	defer resp.Body.Close()
 	assertHTTPEmptyObject(t, resp)
+}
+
+func TestSolidityGetBlockByNumBackendErrorReturnsInternal(t *testing.T) {
+	// P2-R20-08: Unexpected storage errors (including untyped "not found" text) MUST return HTTP 500.
+	for _, backendErr := range []error{
+		errors.New("rawdb: block 2 decode: corrupt"),
+		errors.New("block index segment not found"),
+	} {
+		stub := &solidStubBackend{
+			stubBackend: stubBackend{blockErr: backendErr},
+			solidNum:    3,
+			pbftNum:     -1,
+		}
+		srv := newSolidTestServer(t, stub)
+		resp, err := http.Get(srv.URL + "/walletsolidity/getblockbynum?num=2")
+		if err != nil {
+			srv.Close()
+			t.Fatalf("request failed: %v", err)
+		}
+		resp.Body.Close()
+		srv.Close()
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("solidity getblockbynum(%v) status = %d, want 500", backendErr, resp.StatusCode)
+		}
+	}
 }
 
 func TestSolidityGetAccountBackendErrorReturnsInternal(t *testing.T) {
@@ -189,7 +198,7 @@ func TestSolidityGetAccountByIdBackendErrorReturnsInternal(t *testing.T) {
 	srv := newSolidTestServer(t, stub)
 	defer srv.Close()
 
-	resp, err := http.Post(srv.URL+"/walletsolidity/getaccountbyid", "application/json", strings.NewReader(`{"account_id":"user1234"}`))
+	resp, err := http.Post(srv.URL+"/walletsolidity/getaccountbyid", "application/json", strings.NewReader(`{"account_id":"user1234","visible":true}`))
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
@@ -463,7 +472,7 @@ func TestPbftBoundHandlerSurfacesLatestPbftError(t *testing.T) {
 }
 
 // TestPbftGetBlockByNum_rejectsAbovePbft checks that requesting block #10
-// when pbftNum=7 returns 404.
+// when pbftNum=7 returns HTTP 200 {} (API-41).
 func TestPbftGetBlockByNum_rejectsAbovePbft(t *testing.T) {
 	stub := &solidStubBackend{solidNum: 5, pbftNum: 7}
 	srv := newSolidTestServer(t, stub)
@@ -473,9 +482,8 @@ func TestPbftGetBlockByNum_rejectsAbovePbft(t *testing.T) {
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 for block above pbft, got %d", resp.StatusCode)
-	}
+	defer resp.Body.Close()
+	assertHTTPEmptyObject(t, resp)
 }
 
 func TestSolidityGetBlockByIDRejectsAboveSolidBeforeBackend(t *testing.T) {
@@ -491,9 +499,8 @@ func TestSolidityGetBlockByIDRejectsAboveSolidBeforeBackend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 for block id above solid, got %d", resp.StatusCode)
-	}
+	defer resp.Body.Close()
+	assertHTTPEmptyObject(t, resp)
 	if stub.hashCalls != 0 {
 		t.Fatalf("GetBlockByHash called %d times for unsolidified block id, want 0", stub.hashCalls)
 	}
@@ -512,9 +519,8 @@ func TestPbftGetBlockByIDRejectsAbovePbftBeforeBackend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 for block id above pbft, got %d", resp.StatusCode)
-	}
+	defer resp.Body.Close()
+	assertHTTPEmptyObject(t, resp)
 	if stub.hashCalls != 0 {
 		t.Fatalf("GetBlockByHash called %d times for unconfirmed block id, want 0", stub.hashCalls)
 	}
@@ -528,15 +534,39 @@ func TestSolidityGetBlockByLimitNextRejectsAboveSolidBeforeBackend(t *testing.T)
 	srv := newSolidTestServer(t, stub)
 	defer srv.Close()
 
+	// Overlapping range [4, 7) clamps to [4, 6) = blocks <= solidNum (API-41).
 	resp, err := http.Post(srv.URL+"/walletsolidity/getblockbylimitnext", "application/json", strings.NewReader(`{"startNum":4,"endNum":7}`))
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 for range above solid, got %d", resp.StatusCode)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for clamped range above solid, got %d", resp.StatusCode)
+	}
+	if stub.rangeCalls != 1 || stub.lastRangeStart != 4 || stub.lastRangeEnd != 6 {
+		t.Fatalf("GetBlocksByRange calls=%d range=[%d,%d), want 1 call [4,6)", stub.rangeCalls, stub.lastRangeStart, stub.lastRangeEnd)
+	}
+	// Fully above watermark [6, 9) returns HTTP 200 {"block":[]} without hitting backend.
+	stub.rangeCalls = 0
+	resp2, err := http.Post(srv.URL+"/walletsolidity/getblockbylimitnext", "application/json", strings.NewReader(`{"startNum":6,"endNum":9}`))
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for fully above-solid range, got %d", resp2.StatusCode)
+	}
+	var list struct {
+		Block []json.RawMessage `json:"block"`
+	}
+	if err := json.NewDecoder(resp2.Body).Decode(&list); err != nil {
+		t.Fatalf("decode empty list: %v", err)
+	}
+	if len(list.Block) != 0 {
+		t.Fatalf("expected empty block list, got %d", len(list.Block))
 	}
 	if stub.rangeCalls != 0 {
-		t.Fatalf("GetBlocksByRange called %d times for unsolidified range, want 0", stub.rangeCalls)
+		t.Fatalf("GetBlocksByRange called %d times for fully unsolidified range, want 0", stub.rangeCalls)
 	}
 }
 
@@ -548,19 +578,43 @@ func TestPbftGetBlockByLimitNextRejectsAbovePbftBeforeBackend(t *testing.T) {
 	srv := newSolidTestServer(t, stub)
 	defer srv.Close()
 
+	// Overlapping range [6, 9) clamps to [6, 8) = blocks <= pbftNum (API-41).
 	resp, err := http.Post(srv.URL+"/walletpbft/getblockbylimitnext", "application/json", strings.NewReader(`{"startNum":6,"endNum":9}`))
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 for range above pbft, got %d", resp.StatusCode)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for clamped range above pbft, got %d", resp.StatusCode)
+	}
+	if stub.rangeCalls != 1 || stub.lastRangeStart != 6 || stub.lastRangeEnd != 8 {
+		t.Fatalf("GetBlocksByRange calls=%d range=[%d,%d), want 1 call [6,8)", stub.rangeCalls, stub.lastRangeStart, stub.lastRangeEnd)
+	}
+	// Fully above watermark [8, 10) returns HTTP 200 {"block":[]} without hitting backend.
+	stub.rangeCalls = 0
+	resp2, err := http.Post(srv.URL+"/walletpbft/getblockbylimitnext", "application/json", strings.NewReader(`{"startNum":8,"endNum":10}`))
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for fully above-pbft range, got %d", resp2.StatusCode)
+	}
+	var list struct {
+		Block []json.RawMessage `json:"block"`
+	}
+	if err := json.NewDecoder(resp2.Body).Decode(&list); err != nil {
+		t.Fatalf("decode empty list: %v", err)
+	}
+	if len(list.Block) != 0 {
+		t.Fatalf("expected empty block list, got %d", len(list.Block))
 	}
 	if stub.rangeCalls != 0 {
-		t.Fatalf("GetBlocksByRange called %d times for unconfirmed range, want 0", stub.rangeCalls)
+		t.Fatalf("GetBlocksByRange called %d times for fully unconfirmed range, want 0", stub.rangeCalls)
 	}
 }
 
-func TestBoundGetBlockByLimitNextBackendErrorReturnsEmptyList(t *testing.T) {
+func TestBoundGetBlockByLimitNextBackendErrorReturnsInternal(t *testing.T) {
 	stub := &boundBlockStubBackend{
 		solidStubBackend: solidStubBackend{solidNum: 5, pbftNum: -1},
 		rangeErr:         errors.New("rawdb: block 4 decode: corrupt"),
@@ -573,17 +627,8 @@ func TestBoundGetBlockByLimitNextBackendErrorReturnsEmptyList(t *testing.T) {
 		t.Fatalf("request failed: %v", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 with empty block list, got %d", resp.StatusCode)
-	}
-	var body struct {
-		Block []json.RawMessage `json:"block"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	if len(body.Block) != 0 {
-		t.Fatalf("block list len = %d, want 0", len(body.Block))
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on storage error, got %d", resp.StatusCode)
 	}
 	if stub.rangeCalls != 1 || stub.lastRangeStart != 4 || stub.lastRangeEnd != 6 {
 		t.Fatalf("range call = %d [%d,%d), want 1 [4,6)", stub.rangeCalls, stub.lastRangeStart, stub.lastRangeEnd)
@@ -604,6 +649,7 @@ func TestBoundGetBlockByLimitNextRejectsInvalidRangeBeforeBackend(t *testing.T) 
 	}{
 		{name: "empty", body: `{"startNum":5,"endNum":5}`},
 		{name: "reversed", body: `{"startNum":6,"endNum":5}`},
+		{name: "exceeds limit 100", body: `{"startNum":0,"endNum":101}`},
 	}
 	for _, endpoint := range endpoints {
 		for _, r := range ranges {
@@ -620,9 +666,7 @@ func TestBoundGetBlockByLimitNextRejectsInvalidRangeBeforeBackend(t *testing.T) 
 					t.Fatalf("request failed: %v", err)
 				}
 				defer resp.Body.Close()
-				if resp.StatusCode != http.StatusBadRequest {
-					t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
-				}
+				assertHTTPEmptyObject(t, resp)
 				if stub.rangeCalls != 0 {
 					t.Fatalf("GetBlocksByRange called %d times for invalid range, want 0", stub.rangeCalls)
 				}
@@ -1031,6 +1075,17 @@ func (s *isolationStubBackend) TriggerConstantContract(owner, contract common.Ad
 	return &tronapi.TriggerResult{Result: []byte("live"), EnergyUsed: 1}, nil
 }
 
+func (s *isolationStubBackend) TriggerConstantContractWithOptions(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (*tronapi.TriggerResult, error) {
+	return s.TriggerConstantContract(owner, contract, data, opts.EnergyLimit)
+}
+
+func (s *isolationStubBackend) TriggerConstantContractWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (*tronapi.TriggerResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return s.TriggerConstantContractWithOptions(owner, contract, data, opts)
+}
+
 func (s *isolationStubBackend) TriggerConstantContractAt(owner, contract common.Address, data []byte, energyLimit int64, blockNum uint64) (*tronapi.TriggerResult, error) {
 	s.constantAtBlock = blockNum
 	if s.constantAtErr != nil {
@@ -1039,9 +1094,31 @@ func (s *isolationStubBackend) TriggerConstantContractAt(owner, contract common.
 	return &tronapi.TriggerResult{Result: []byte("bound"), EnergyUsed: 99, EnergyPenalty: 17}, nil
 }
 
+func (s *isolationStubBackend) TriggerConstantContractWithOptionsAt(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (*tronapi.TriggerResult, error) {
+	return s.TriggerConstantContractAt(owner, contract, data, opts.EnergyLimit, blockNum)
+}
+
+func (s *isolationStubBackend) TriggerConstantContractWithOptionsAtContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (*tronapi.TriggerResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return s.TriggerConstantContractWithOptionsAt(owner, contract, data, opts, blockNum)
+}
+
 func (s *isolationStubBackend) EstimateEnergy(owner, contract common.Address, data []byte) (int64, error) {
 	s.liveEstimateCalls++
 	return 1, nil
+}
+
+func (s *isolationStubBackend) EstimateEnergyWithOptions(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (int64, error) {
+	return s.EstimateEnergy(owner, contract, data)
+}
+
+func (s *isolationStubBackend) EstimateEnergyWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (int64, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	return s.EstimateEnergyWithOptions(owner, contract, data, opts)
 }
 
 func (s *isolationStubBackend) EstimateEnergyAt(owner, contract common.Address, data []byte, blockNum uint64) (int64, error) {
@@ -1050,6 +1127,17 @@ func (s *isolationStubBackend) EstimateEnergyAt(owner, contract common.Address, 
 		return 0, s.estimateAtErr
 	}
 	return 88, nil
+}
+
+func (s *isolationStubBackend) EstimateEnergyWithOptionsAt(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (int64, error) {
+	return s.EstimateEnergyAt(owner, contract, data, blockNum)
+}
+
+func (s *isolationStubBackend) EstimateEnergyWithOptionsAtContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (int64, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	return s.EstimateEnergyWithOptionsAt(owner, contract, data, opts, blockNum)
 }
 
 func (s *isolationStubBackend) GetAccountById(accountID []byte) (*types.Account, error) {
@@ -1284,7 +1372,11 @@ func (s *isolationStubBackend) GetAssetIssueListAt(blockNum uint64) ([]*contract
 	if s.assetAtErr != nil {
 		return nil, s.assetAtErr
 	}
-	return []*contractpb.AssetIssueContract{assetSentinel("bound-list", 11)}, nil
+	tok1 := assetSentinel("bound-tok-1", 50)
+	tok1.Name = []byte("TOKEN")
+	tok2 := assetSentinel("bound-tok-2", 60)
+	tok2.Name = []byte("TOKEN")
+	return []*contractpb.AssetIssueContract{assetSentinel("bound-list", 11), tok1, tok2}, nil
 }
 
 func (s *isolationStubBackend) GetAssetIssueListPaginated(offset, limit int) ([]*contractpb.AssetIssueContract, error) {
@@ -1682,7 +1774,7 @@ func TestSolidityAccountByIdUsesSolidBoundArchivePath(t *testing.T) {
 	srv := newSolidTestServer(t, stub)
 	defer srv.Close()
 
-	resp, err := http.Post(srv.URL+"/walletsolidity/getaccountbyid", "application/json", strings.NewReader(`{"account_id":"user1234"}`))
+	resp, err := http.Post(srv.URL+"/walletsolidity/getaccountbyid", "application/json", strings.NewReader(`{"account_id":"user1234","visible":true}`))
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
@@ -1692,9 +1784,9 @@ func TestSolidityAccountByIdUsesSolidBoundArchivePath(t *testing.T) {
 		t.Fatal(err)
 	}
 	addrField, _ := got["address"].(string)
-	if !strings.EqualFold(addrField, hex.EncodeToString(solidAddr.Bytes())) {
-		t.Fatalf("response address = %q; want solid sentinel %x (live would be %x)",
-			addrField, solidAddr.Bytes(), liveAddr.Bytes())
+	if addrField != crypto.AddressToBase58(solidAddr) {
+		t.Fatalf("response address = %q; want solid sentinel %s (live would be %s)",
+			addrField, crypto.AddressToBase58(solidAddr), crypto.AddressToBase58(liveAddr))
 	}
 	if stub.accountIDAtBlock != 42 {
 		t.Fatalf("GetAccountByIdAt block = %d; want solidNum=42", stub.accountIDAtBlock)
@@ -1715,7 +1807,7 @@ func TestPbftAccountByIdUsesPbftBoundArchivePath(t *testing.T) {
 	srv := newSolidTestServer(t, stub)
 	defer srv.Close()
 
-	resp, err := http.Post(srv.URL+"/walletpbft/getaccountbyid", "application/json", strings.NewReader(`{"account_id":"user1234"}`))
+	resp, err := http.Post(srv.URL+"/walletpbft/getaccountbyid", "application/json", strings.NewReader(`{"account_id":"7573657231323334"}`))
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
@@ -1841,7 +1933,7 @@ func TestSolidityAccountNetUsesSolidBoundArchivePath(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
 		t.Fatal(err)
 	}
-	if got["freeNetUsed"] != "9" || got["NetUsed"] != "99" {
+	if got["freeNetUsed"] != float64(9) || got["NetUsed"] != float64(99) {
 		t.Fatalf("getaccountnet = %+v, want bound sentinel freeNetUsed=9 NetUsed=99", got)
 	}
 	if stub.accountNetAtBlock != 42 {
@@ -1868,7 +1960,7 @@ func TestPbftAccountNetUsesPbftBoundArchivePath(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
 		t.Fatal(err)
 	}
-	if got["freeNetUsed"] != "9" || got["NetUsed"] != "99" {
+	if got["freeNetUsed"] != float64(9) || got["NetUsed"] != float64(99) {
 		t.Fatalf("getaccountnet = %+v, want bound sentinel freeNetUsed=9 NetUsed=99", got)
 	}
 	if stub.accountNetAtBlock != 13 {
@@ -2401,13 +2493,13 @@ func assertProposalRoutesUseBound(t *testing.T, prefix string, stub *isolationSt
 		t.Fatalf("getpaginatedproposallist status: %d", resp.StatusCode)
 	}
 	var page struct {
-		Proposal []tronapi.ProposalInfo `json:"proposal"`
+		Proposals []tronapi.ProposalInfo `json:"proposals"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
 		t.Fatal(err)
 	}
-	if len(page.Proposal) != 1 || page.Proposal[0].ProposalID != 43 || page.Proposal[0].State != "PAGED" {
-		t.Fatalf("proposal page = %+v, want bound sentinel", page.Proposal)
+	if len(page.Proposals) != 1 || page.Proposals[0].ProposalID != 43 || page.Proposals[0].State != "PAGED" {
+		t.Fatalf("proposal page = %+v, want bound sentinel", page.Proposals)
 	}
 	if stub.proposalPageAtBlock != wantBlock {
 		t.Fatalf("ListProposalsPaginatedAt block = %d, want %d", stub.proposalPageAtBlock, wantBlock)
@@ -2801,14 +2893,14 @@ func assertAssetRoutesUseBound(t *testing.T, prefix string, stub *isolationStubB
 	if err := json.NewDecoder(resp.Body).Decode(&listByName); err != nil {
 		t.Fatal(err)
 	}
-	if len(listByName.AssetIssue) != 1 || listByName.AssetIssue[0].ID != "bound-name" || listByName.AssetIssue[0].TotalSupply != 99 {
-		t.Fatalf("asset list by name = %+v, want bound name sentinel", listByName.AssetIssue)
+	if len(listByName.AssetIssue) != 2 || listByName.AssetIssue[0].ID != "bound-tok-1" || listByName.AssetIssue[1].ID != "bound-tok-2" {
+		t.Fatalf("asset list by name = %+v, want both bound TOKEN assets", listByName.AssetIssue)
 	}
-	if stub.assetNameAtBlock != wantBlock {
-		t.Fatalf("GetAssetIssueByNameAt block after list-by-name = %d, want %d", stub.assetNameAtBlock, wantBlock)
+	if stub.assetListAtBlock != wantBlock {
+		t.Fatalf("GetAssetIssueListAt block after list-by-name = %d, want %d", stub.assetListAtBlock, wantBlock)
 	}
-	if stub.liveAssetNameCalls != 0 {
-		t.Fatalf("live GetAssetIssueByName called %d times after list-by-name, want 0", stub.liveAssetNameCalls)
+	if stub.liveAssetListCalls != 0 {
+		t.Fatalf("live GetAssetIssueList called %d times after list-by-name, want 0", stub.liveAssetListCalls)
 	}
 
 	resp, err = http.Get(prefix + "/getassetissuelist")
@@ -2828,7 +2920,7 @@ func assertAssetRoutesUseBound(t *testing.T, prefix string, stub *isolationStubB
 	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
 		t.Fatal(err)
 	}
-	if len(list.AssetIssue) != 1 || list.AssetIssue[0].ID != "bound-list" || list.AssetIssue[0].TotalSupply != 11 {
+	if len(list.AssetIssue) != 3 || list.AssetIssue[0].ID != "bound-list" || list.AssetIssue[0].TotalSupply != 11 {
 		t.Fatalf("asset list = %+v, want bound sentinel", list.AssetIssue)
 	}
 	if stub.assetListAtBlock != wantBlock {

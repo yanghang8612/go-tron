@@ -3,6 +3,7 @@ package grpcapi
 import (
 	"context"
 
+	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
 	apipb "github.com/tronprotocol/go-tron/proto/api"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -30,11 +31,24 @@ func (d *DatabaseServer) GetBlockReference(_ context.Context, _ *apipb.EmptyMess
 	}
 	return &apipb.BlockReference{
 		BlockNum:  int64(block.Number()),
-		BlockHash: block.Hash().Bytes(),
+		BlockHash: types.CanonicalJavaBlockHash(block).Bytes(),
 	}, nil
 }
 
+type strictSolidifiedBlockBackend interface {
+	SolidifiedBlockNumStrict() (uint64, error)
+}
+
 func (d *DatabaseServer) GetDynamicProperties(_ context.Context, _ *apipb.EmptyMessage) (*corepb.DynamicProperties, error) {
+	if sb, ok := d.backend.(strictSolidifiedBlockBackend); ok {
+		n, err := sb.SolidifiedBlockNumStrict()
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		return &corepb.DynamicProperties{
+			LastSolidityBlockNum: int64(n),
+		}, nil
+	}
 	return &corepb.DynamicProperties{
 		LastSolidityBlockNum: int64(d.backend.SolidifiedBlockNum()),
 	}, nil
@@ -45,7 +59,7 @@ func (d *DatabaseServer) GetNowBlock(_ context.Context, _ *apipb.EmptyMessage) (
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "no current block")
 	}
-	return block.Proto(), nil
+	return types.NormalizeJavaBlockProto(block.Proto()), nil
 }
 
 func (d *DatabaseServer) GetBlockByNum(_ context.Context, in *apipb.NumberMessage) (*corepb.Block, error) {
@@ -62,5 +76,5 @@ func (d *DatabaseServer) GetBlockByNum(_ context.Context, in *apipb.NumberMessag
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "block not found")
 	}
-	return block.Proto(), nil
+	return types.NormalizeJavaBlockProto(block.Proto()), nil
 }

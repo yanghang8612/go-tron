@@ -1,9 +1,7 @@
 package tronapi
 
 import (
-	"encoding/json"
 	"net/http"
-	"strconv"
 
 	"github.com/tronprotocol/go-tron/common"
 )
@@ -155,8 +153,16 @@ func (api *API) getPbftTransactionCountByBlockNum(w http.ResponseWriter, r *http
 	api.handleGetTransactionCountByBlockNum(w, r, api.pbftBoundNum)
 }
 
-// solidBoundNum returns the solid block number as the upper bound.
+type strictSolidifiedBlockBackend interface {
+	SolidifiedBlockNumStrict() (uint64, error)
+}
+
+// solidBoundNum returns the solid block number as the upper bound, failing
+// closed when the backend reports a sticky commit or DP-read error.
 func (api *API) solidBoundNum() (uint64, error) {
+	if api.strictSolidified != nil {
+		return api.strictSolidified.SolidifiedBlockNumStrict()
+	}
 	return api.backend.SolidifiedBlockNum(), nil
 }
 
@@ -164,6 +170,11 @@ func (api *API) solidBoundNum() (uint64, error) {
 // block if PBFT has not been activated yet (ReadLatestPbftBlockNumStrict
 // returns -1/false/nil).
 func (api *API) pbftBoundNum() (uint64, error) {
+	if api.strictSolidified != nil {
+		if _, err := api.strictSolidified.SolidifiedBlockNumStrict(); err != nil {
+			return 0, err
+		}
+	}
 	n, err := api.backend.LatestPbftBlockNum()
 	if err != nil {
 		return 0, err
@@ -519,6 +530,7 @@ func (api *API) estimatePbftEnergy(w http.ResponseWriter, r *http.Request) {
 // --- Solid-block variants ---
 
 func (api *API) getSolidNowBlock(w http.ResponseWriter, r *http.Request) {
+	visible := parseRequestVisible(r)
 	boundNum, ok := resolveBound(w, api.solidBoundNum)
 	if !ok {
 		return
@@ -529,29 +541,23 @@ func (api *API) getSolidNowBlock(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusGone, err)
 			return
 		}
-		writeEmptyJSON(w)
+		if blockLookupNotFound(err) {
+			writeEmptyJSON(w)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
 	if block == nil {
 		writeEmptyJSON(w)
 		return
 	}
-	writeBlockJSON(w, block.Proto())
+	writeBlockJSONVisible(w, block.Proto(), visible)
 }
 
 func (api *API) getSolidBlockByNum(w http.ResponseWriter, r *http.Request) {
-	numStr := r.URL.Query().Get("num")
-	if numStr == "" {
-		var body struct {
-			Num int64 `json:"num"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
-			numStr = strconv.FormatInt(body.Num, 10)
-		}
-	}
-	num, err := strconv.ParseUint(numStr, 10, 64)
-	if err != nil {
-		http.Error(w, "invalid block number", http.StatusBadRequest)
+	num, visible, ok := api.parseBlockNumRequest(w, r)
+	if !ok {
 		return
 	}
 	boundNum, ok := resolveBound(w, api.solidBoundNum)
@@ -559,7 +565,7 @@ func (api *API) getSolidBlockByNum(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if num > boundNum {
-		http.Error(w, "block not yet solidified", http.StatusNotFound)
+		writeEmptyJSON(w)
 		return
 	}
 	block, err := api.backend.GetBlockByNumber(num)
@@ -568,14 +574,18 @@ func (api *API) getSolidBlockByNum(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusGone, err)
 			return
 		}
-		writeEmptyJSON(w)
+		if blockLookupNotFound(err) {
+			writeEmptyJSON(w)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
 	if block == nil {
 		writeEmptyJSON(w)
 		return
 	}
-	writeBlockJSON(w, block.Proto())
+	writeBlockJSONVisible(w, block.Proto(), visible)
 }
 
 func (api *API) getSolidBlockByID(w http.ResponseWriter, r *http.Request) {
@@ -599,18 +609,8 @@ func (api *API) getSolidTransactionReceiptByID(w http.ResponseWriter, r *http.Re
 }
 
 func (api *API) getSolidTxInfoByBlockNum(w http.ResponseWriter, r *http.Request) {
-	numStr := r.URL.Query().Get("num")
-	if numStr == "" {
-		var body struct {
-			Num int64 `json:"num"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
-			numStr = strconv.FormatInt(body.Num, 10)
-		}
-	}
-	num, err := strconv.ParseUint(numStr, 10, 64)
-	if err != nil {
-		http.Error(w, "invalid block number", http.StatusBadRequest)
+	num, visible, ok := api.parseBlockNumRequest(w, r)
+	if !ok {
 		return
 	}
 	boundNum, ok := resolveBound(w, api.solidBoundNum)
@@ -622,12 +622,13 @@ func (api *API) getSolidTxInfoByBlockNum(w http.ResponseWriter, r *http.Request)
 		w.Write([]byte("[]"))
 		return
 	}
-	api.writeTransactionInfoByBlockNum(w, num)
+	api.writeTransactionInfoByBlockNumVisible(w, num, visible)
 }
 
 // --- PBFT-block variants ---
 
 func (api *API) getPbftNowBlock(w http.ResponseWriter, r *http.Request) {
+	visible := parseRequestVisible(r)
 	boundNum, ok := resolveBound(w, api.pbftBoundNum)
 	if !ok {
 		return
@@ -638,29 +639,23 @@ func (api *API) getPbftNowBlock(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusGone, err)
 			return
 		}
-		writeEmptyJSON(w)
+		if blockLookupNotFound(err) {
+			writeEmptyJSON(w)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
 	if block == nil {
 		writeEmptyJSON(w)
 		return
 	}
-	writeBlockJSON(w, block.Proto())
+	writeBlockJSONVisible(w, block.Proto(), visible)
 }
 
 func (api *API) getPbftBlockByNum(w http.ResponseWriter, r *http.Request) {
-	numStr := r.URL.Query().Get("num")
-	if numStr == "" {
-		var body struct {
-			Num int64 `json:"num"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
-			numStr = strconv.FormatInt(body.Num, 10)
-		}
-	}
-	num, err := strconv.ParseUint(numStr, 10, 64)
-	if err != nil {
-		http.Error(w, "invalid block number", http.StatusBadRequest)
+	num, visible, ok := api.parseBlockNumRequest(w, r)
+	if !ok {
 		return
 	}
 	boundNum, ok := resolveBound(w, api.pbftBoundNum)
@@ -668,7 +663,7 @@ func (api *API) getPbftBlockByNum(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if num > boundNum {
-		http.Error(w, "block not yet pbft-confirmed", http.StatusNotFound)
+		writeEmptyJSON(w)
 		return
 	}
 	block, err := api.backend.GetBlockByNumber(num)
@@ -677,14 +672,18 @@ func (api *API) getPbftBlockByNum(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusGone, err)
 			return
 		}
-		writeEmptyJSON(w)
+		if blockLookupNotFound(err) {
+			writeEmptyJSON(w)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
 	if block == nil {
 		writeEmptyJSON(w)
 		return
 	}
-	writeBlockJSON(w, block.Proto())
+	writeBlockJSONVisible(w, block.Proto(), visible)
 }
 
 func (api *API) getPbftBlockByID(w http.ResponseWriter, r *http.Request) {
@@ -708,18 +707,8 @@ func (api *API) getPbftTransactionReceiptByID(w http.ResponseWriter, r *http.Req
 }
 
 func (api *API) getPbftTxInfoByBlockNum(w http.ResponseWriter, r *http.Request) {
-	numStr := r.URL.Query().Get("num")
-	if numStr == "" {
-		var body struct {
-			Num int64 `json:"num"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
-			numStr = strconv.FormatInt(body.Num, 10)
-		}
-	}
-	num, err := strconv.ParseUint(numStr, 10, 64)
-	if err != nil {
-		http.Error(w, "invalid block number", http.StatusBadRequest)
+	num, visible, ok := api.parseBlockNumRequest(w, r)
+	if !ok {
 		return
 	}
 	boundNum, ok := resolveBound(w, api.pbftBoundNum)
@@ -731,11 +720,11 @@ func (api *API) getPbftTxInfoByBlockNum(w http.ResponseWriter, r *http.Request) 
 		w.Write([]byte("[]"))
 		return
 	}
-	api.writeTransactionInfoByBlockNum(w, num)
+	api.writeTransactionInfoByBlockNumVisible(w, num, visible)
 }
 
-func (api *API) handleGetBlockByIDAtBound(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc, notReadyMessage string) {
-	hash, hashBytes, ok := parseBlockIDRequest(w, r)
+func (api *API) handleGetBlockByIDAtBound(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc, _ string) {
+	hash, hashBytes, visible, ok := parseBlockIDRequest(w, r)
 	if !ok {
 		return
 	}
@@ -749,52 +738,48 @@ func (api *API) handleGetBlockByIDAtBound(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if num > boundNum {
-		http.Error(w, notReadyMessage, http.StatusNotFound)
+		writeEmptyJSON(w)
 		return
 	}
-	api.writeBlockByHash(w, hash)
+	api.writeBlockByHashVisible(w, hash, visible)
 }
 
-func (api *API) handleGetBlockByLimitNextAtBound(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc, notReadyMessage string) {
-	var body struct {
-		StartNum int64 `json:"startNum"`
-		EndNum   int64 `json:"endNum"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+func (api *API) handleGetBlockByLimitNextAtBound(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc, _ string) {
+	rawStart, rawEnd, visible, ok := api.parseBlockRangeRequest(w, r)
+	if !ok {
 		return
 	}
-	if body.StartNum < 0 || body.EndNum < 0 {
-		http.Error(w, "invalid block range", http.StatusBadRequest)
-		return
-	}
-	if body.EndNum <= body.StartNum {
-		http.Error(w, "invalid block range", http.StatusBadRequest)
+	if rawStart < 0 {
+		writeBlockListJSONVisible(w, nil, visible)
 		return
 	}
 	boundNum, ok := resolveBound(w, boundFn)
 	if !ok {
 		return
 	}
-	if uint64(body.EndNum) > boundNum+1 {
-		http.Error(w, notReadyMessage, http.StatusNotFound)
+	startNum := uint64(rawStart)
+	if startNum > boundNum {
+		writeBlockListJSONVisible(w, nil, visible)
 		return
 	}
-	api.writeBlockRange(w, uint64(body.StartNum), uint64(body.EndNum))
+	endNum := uint64(rawEnd)
+	if boundNum < ^uint64(0) && endNum > boundNum+1 {
+		endNum = boundNum + 1
+	}
+	api.writeBlockRangeVisible(w, startNum, endNum, visible)
 }
 
 func (api *API) transactionWithinBound(w http.ResponseWriter, hash common.Hash, boundFn blockBoundFunc) bool {
-	blockNum, ok, err := api.backend.GetTransactionBlockNumByID(hash)
-	if err != nil || !ok {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte("{}"))
-		return false
-	}
 	boundNum, resolved := resolveBound(w, boundFn)
 	if !resolved {
 		return false
 	}
-	if blockNum > boundNum {
+	blockNum, ok, err := api.backend.GetTransactionBlockNumByID(hash)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return false
+	}
+	if !ok || blockNum > boundNum {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte("{}"))
 		return false
@@ -803,23 +788,23 @@ func (api *API) transactionWithinBound(w http.ResponseWriter, hash common.Hash, 
 }
 
 func (api *API) handleGetTransactionByIDAtBound(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	hash, ok := parseTransactionIDRequest(w, r)
+	hash, visible, ok := parseTransactionIDRequest(w, r)
 	if !ok {
 		return
 	}
 	if !api.transactionWithinBound(w, hash, boundFn) {
 		return
 	}
-	api.writeTransactionByID(w, hash)
+	api.writeTransactionByIDVisible(w, hash, visible)
 }
 
 func (api *API) handleGetTransactionInfoByIDAtBound(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	hash, ok := parseTransactionIDRequest(w, r)
+	hash, visible, ok := parseTransactionIDRequest(w, r)
 	if !ok {
 		return
 	}
 	if !api.transactionWithinBound(w, hash, boundFn) {
 		return
 	}
-	api.writeTransactionInfoByID(w, hash)
+	api.writeTransactionInfoByIDVisible(w, hash, visible)
 }
