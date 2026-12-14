@@ -961,3 +961,90 @@ func BenchmarkTracersEXEC05(b *testing.B) {
 		})
 	}
 }
+
+type recordingTraceStateReader struct {
+	inner        *state.StateDB
+	existsCalls  map[tcommon.Address]int
+	balanceCalls map[tcommon.Address]int
+	codeCalls    map[tcommon.Address]int
+}
+
+func (r *recordingTraceStateReader) AccountExists(addr tcommon.Address) bool {
+	r.existsCalls[addr]++
+	return r.inner.AccountExists(addr)
+}
+
+func (r *recordingTraceStateReader) GetBalance(addr tcommon.Address) int64 {
+	r.balanceCalls[addr]++
+	return r.inner.GetBalance(addr)
+}
+
+func (r *recordingTraceStateReader) GetCode(addr tcommon.Address) []byte {
+	r.codeCalls[addr]++
+	return r.inner.GetCode(addr)
+}
+
+func (r *recordingTraceStateReader) GetStorageAt(addr tcommon.Address, slot tcommon.Hash) tcommon.Hash {
+	return r.inner.GetState(addr, slot)
+}
+
+func TestPrestateTracerSkipsZeroAddressAndNonExistentBalanceCode(t *testing.T) {
+	sdb, err := state.New(tcommon.Hash{}, state.NewDatabase(ethrawdb.NewMemoryDatabase()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := tcommon.Address{0x41, 0xaa}
+	missing := tcommon.Address{0x41, 0xbb}
+	sdb.CreateAccount(target, corepb.AccountType_Contract)
+	sdb.AddBalance(target, 777)
+	sdb.SetCode(target, []byte{byte(vm.STOP)})
+
+	for _, diffMode := range []bool{false, true} {
+		rec := &recordingTraceStateReader{
+			inner:        sdb,
+			existsCalls:  make(map[tcommon.Address]int),
+			balanceCalls: make(map[tcommon.Address]int),
+			codeCalls:    make(map[tcommon.Address]int),
+		}
+		name := "prestateTracer"
+		cfgJSON := json.RawMessage(`{"diffMode":false}`)
+		if diffMode {
+			cfgJSON = json.RawMessage(`{"diffMode":true}`)
+		}
+		tr, err := tracers.New(&tracers.TraceConfig{
+			Tracer:       &name,
+			TracerConfig: cfgJSON,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr.(vm.StateAwareTracer).SetStateReader(rec)
+
+		// Simulate an omitted `from` (21 zero bytes) calling `target`, plus a
+		// sub-call touching a valid non-existent TRON address `missing`.
+		tr.CaptureStart(tcommon.Address{}, target, false, nil, 100_000, 0)
+		tr.CaptureEnter(vm.CALL, target, missing, nil, 50_000, 0)
+		tr.CaptureExit(nil, 100, nil)
+		tr.CaptureEnd(nil, 1000, nil)
+
+		zero := tcommon.Address{}
+		if rec.existsCalls[zero] != 0 || rec.balanceCalls[zero] != 0 || rec.codeCalls[zero] != 0 {
+			t.Fatalf("diffMode=%v: zero address must not query TraceStateReader, got exists=%d bal=%d code=%d",
+				diffMode, rec.existsCalls[zero], rec.balanceCalls[zero], rec.codeCalls[zero])
+		}
+		if rec.existsCalls[missing] == 0 {
+			t.Fatalf("diffMode=%v: expected AccountExists call for valid missing address", diffMode)
+		}
+		if rec.balanceCalls[missing] != 0 || rec.codeCalls[missing] != 0 {
+			t.Fatalf("diffMode=%v: non-existent account must skip GetBalance/GetCode, got bal=%d code=%d",
+				diffMode, rec.balanceCalls[missing], rec.codeCalls[missing])
+		}
+		if rec.existsCalls[target] == 0 || rec.balanceCalls[target] == 0 || rec.codeCalls[target] == 0 {
+			t.Fatalf("diffMode=%v: existing target must read balance and code, got exists=%d bal=%d code=%d",
+				diffMode, rec.existsCalls[target], rec.balanceCalls[target], rec.codeCalls[target])
+		}
+		if _, err := tr.GetResult(); err != nil {
+			t.Fatalf("diffMode=%v: GetResult: %v", diffMode, err)
+		}
+	}
+}

@@ -11217,18 +11217,11 @@ func (b *TronBackend) GetLogsContext(ctx context.Context, filter jsonrpc.LogFilt
 
 	var estBytes int64
 
-	// Fast path: entire requested range is covered by authenticated cold
-	// event-log segments (with event-log-index address/topic pruning).
-	if logs, ok, err := b.getLogsFromColdEventLogsContext(ctx, fromBlock, toBlock, filter, &estBytes); err != nil {
-		return nil, err
-	} else if ok {
-		return logs, nil
-	}
-
-	// Hybrid cold+hot path: when a range straddles the cold event-log frontier
-	// (e.g. fromBlock inside cold snapshots, toBlock in the recent hot window),
-	// serve the contiguous cold prefix via cold event-log segments and only scan
-	// the uncovered hot tail via section blooms + hot/freezer receipts.
+	// When a multi-block query straddles the cold event-log frontier (or starts
+	// at genesis block 0 with cold segments beginning at block 1), check prefix
+	// coverage in memory first so we skip a guaranteed-to-fail full-range cold
+	// attempt (and duplicate canonical-frontier verification) and split directly
+	// into the contiguous cold prefix + hot tail.
 	if toBlock > fromBlock {
 		coldStart := fromBlock
 		coldEnd, hasColdPrefix, err := b.chain.chaindb.CoveredEventLogPrefixEnd(fromBlock, toBlock)
@@ -11242,7 +11235,7 @@ func (b *TronBackend) GetLogsContext(ctx context.Context, filter jsonrpc.LogFilt
 				return nil, err
 			}
 		}
-		if hasColdPrefix && coldEnd >= coldStart {
+		if hasColdPrefix && coldEnd >= coldStart && (coldStart > fromBlock || coldEnd < toBlock) {
 			estBytes = 0
 			coldLogs, coldOK, err := b.getLogsFromColdEventLogsContext(ctx, coldStart, coldEnd, filter, &estBytes)
 			if err != nil {
@@ -11270,7 +11263,17 @@ func (b *TronBackend) GetLogsContext(ctx context.Context, filter jsonrpc.LogFilt
 				}
 				return combined, nil
 			}
+			estBytes = 0
+			return b.scanHotLogsRangeContext(ctx, fromBlock, toBlock, filter, &estBytes)
 		}
+	}
+
+	// Fast path: entire requested range is covered by authenticated cold
+	// event-log segments (with event-log-index address/topic pruning).
+	if logs, ok, err := b.getLogsFromColdEventLogsContext(ctx, fromBlock, toBlock, filter, &estBytes); err != nil {
+		return nil, err
+	} else if ok {
+		return logs, nil
 	}
 
 	estBytes = 0

@@ -539,3 +539,76 @@ func TestImmutableReadCacheCompressedAccessorFramedHeaderCacheHit(t *testing.T) 
 		}
 	}
 }
+
+func TestImmutableReadCacheAccountRoutingOpenFDCapCoversMainnetShards(t *testing.T) {
+	if immutableAccountRoutingMaxOpenFiles < 256 {
+		t.Fatalf("immutableAccountRoutingMaxOpenFiles = %d, want >= 256 to avoid mainnet shard FD churn", immutableAccountRoutingMaxOpenFiles)
+	}
+	dir, m, _ := routingFixture(t)
+	m = addAccountRoutingFixture(t, dir, m, 3)
+	var baseRef SegmentRef
+	for _, ref := range m.Segments {
+		if ref.Kind == SegmentAccountHistoryRouting {
+			baseRef = ref
+			break
+		}
+	}
+	if baseRef.Path == "" {
+		t.Fatal("missing account-history-routing fixture segment")
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, baseRef.Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const shardCount = 128
+	refs := make([]SegmentRef, shardCount)
+	for i := 0; i < shardCount; i++ {
+		ref := baseRef
+		ref.Path = filepath.Join("routing", "account-routing-shard-"+string(rune('a'+i/26))+string(rune('a'+i%26))+".idx")
+		full := filepath.Join(dir, ref.Path)
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		refs[i] = ref
+	}
+
+	cache := newImmutableReadCache(dir, DefaultImmutableReadCacheConfig())
+	defer func() { _ = cache.Close() }()
+
+	for _, ref := range refs {
+		r, err := cache.acquireAccountRouting(context.Background(), dir, ref)
+		if err != nil {
+			t.Fatalf("acquireAccountRouting(%s): %v", ref.Path, err)
+		}
+		if r == nil {
+			t.Fatalf("nil account routing lookup for %s", ref.Path)
+		}
+		if err := r.Close(); err != nil {
+			t.Fatalf("close account routing lookup(%s): %v", ref.Path, err)
+		}
+	}
+	before := cache.Stats()
+	if before.AccountOpenFDs != shardCount {
+		t.Fatalf("AccountOpenFDs = %d, want %d (no eviction churn)", before.AccountOpenFDs, shardCount)
+	}
+	for _, ref := range refs {
+		r, err := cache.acquireAccountRouting(context.Background(), dir, ref)
+		if err != nil {
+			t.Fatalf("second acquireAccountRouting(%s): %v", ref.Path, err)
+		}
+		if err := r.Close(); err != nil {
+			t.Fatalf("second close account routing lookup(%s): %v", ref.Path, err)
+		}
+	}
+	after := cache.Stats()
+	if after.AccountMisses != before.AccountMisses {
+		t.Fatalf("unexpected account routing cache misses on second pass: before=%d after=%d", before.AccountMisses, after.AccountMisses)
+	}
+	if after.AccountHits-before.AccountHits != shardCount {
+		t.Fatalf("account routing hits delta = %d, want %d", after.AccountHits-before.AccountHits, shardCount)
+	}
+}

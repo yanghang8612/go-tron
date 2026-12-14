@@ -112,11 +112,18 @@ func (t *prestateTracer) lookupAccount(addr tcommon.Address) *prestateSnapshot {
 	snap := &prestateSnapshot{
 		storage: make(map[tcommon.Hash]tcommon.Hash),
 	}
-	if t.reader != nil {
+	// An all-zero 21-byte address carries an invalid TRON network prefix (0x00)
+	// and only arises when a read-only call omits `from`. It never exists in
+	// canonical TRON state, whereas its 20-byte AccountID (00..00) collides with
+	// the active Blackhole account (0x41 00..00) in cold small-system routing,
+	// forcing a full-history scan across every cold segment to head.
+	if t.reader != nil && addr != (tcommon.Address{}) {
 		snap.exists = t.reader.AccountExists(addr)
-		snap.balance = t.reader.GetBalance(addr)
-		if code := t.reader.GetCode(addr); len(code) > 0 {
-			snap.code = bytesHex(code)
+		if snap.exists {
+			snap.balance = t.reader.GetBalance(addr)
+			if code := t.reader.GetCode(addr); len(code) > 0 {
+				snap.code = bytesHex(code)
+			}
 		}
 	}
 	t.pre[addr] = snap
@@ -252,11 +259,13 @@ func (t *prestateTracer) CaptureEnd(_ []byte, _ uint64, err error) {
 		postExists := false
 		var postBal int64
 		var postCode string
-		if t.reader != nil {
+		if t.reader != nil && addr != (tcommon.Address{}) {
 			postExists = t.reader.AccountExists(addr)
-			postBal = t.reader.GetBalance(addr)
-			if c := t.reader.GetCode(addr); len(c) > 0 {
-				postCode = bytesHex(c)
+			if postExists {
+				postBal = t.reader.GetBalance(addr)
+				if c := t.reader.GetCode(addr); len(c) > 0 {
+					postCode = bytesHex(c)
+				}
 			}
 		}
 		if t.deleted[addr] && !postExists {

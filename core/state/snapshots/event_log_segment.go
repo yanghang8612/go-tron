@@ -1484,6 +1484,14 @@ func (m *Manager) eventLogRefsForQuery(manifest *Manifest, fromBlock, toBlock ui
 
 func (m *Manager) coveredEventLogRefsForQuery(manifest *Manifest, fromBlock, toBlock uint64, filter EventLogFilter) ([]SegmentRef, bool, bool, error) {
 	refs := eventLogRefs(manifest)
+	// Reject uncovered ranges before opening index segments or falling back to
+	// CheckEventLogSegment. Without this fast-path check, a hybrid query
+	// straddling the cold event-log frontier fails verifyEventLogCompanionsForRange
+	// and runs full from-disk CheckEventLogSegment scans over every intersecting
+	// cold segment only to return covered=false at the end.
+	if !eventLogRangeCoveredByRefs(refs, fromBlock, toBlock) {
+		return nil, false, false, nil
+	}
 	plans, indexed, err := m.eventLogIndexQueryPlans(manifest, refs, fromBlock, toBlock, filter)
 	if err != nil {
 		return nil, false, false, err
@@ -1548,9 +1556,13 @@ func (m *Manager) eventLogIndexQueryPlans(manifest *Manifest, refs []SegmentRef,
 	if !eventLogFilterHasLookupKey(filter) {
 		return nil, false, nil
 	}
+	indexRefs := eventLogIndexRefs(manifest)
+	if !eventLogRangeCoveredByRefs(indexRefs, fromBlock, toBlock) {
+		return nil, false, nil
+	}
 	nextBlock := fromBlock
 	var plans []eventLogIndexQueryPlan
-	for _, indexRef := range eventLogIndexRefs(manifest) {
+	for _, indexRef := range indexRefs {
 		if indexRef.ToTxNum < nextBlock {
 			continue
 		}
@@ -1602,8 +1614,12 @@ func (m *Manager) eventLogIndexQueryPlans(manifest *Manifest, refs []SegmentRef,
 // the selected payload once instead of running CheckEventLogSegment and then
 // reopening the same segment for delivery on every request.
 func (m *Manager) verifyEventLogCompanionsForRange(manifest *Manifest, refs []SegmentRef, fromBlock, toBlock uint64) (bool, error) {
+	indexRefs := eventLogIndexRefs(manifest)
+	if !eventLogRangeCoveredByRefs(indexRefs, fromBlock, toBlock) {
+		return false, nil
+	}
 	next := fromBlock
-	for _, indexRef := range eventLogIndexRefs(manifest) {
+	for _, indexRef := range indexRefs {
 		if indexRef.ToTxNum < next {
 			continue
 		}
@@ -1763,6 +1779,9 @@ func (m *Manager) EventLogRangeCoveredForFilter(fromBlock, toBlock uint64, filte
 		return false, nil
 	}
 	refs := eventLogRefs(manifest)
+	if !eventLogRangeCoveredByRefs(refs, fromBlock, toBlock) {
+		return false, nil
+	}
 	_, indexed, err := m.eventLogIndexQueryPlans(manifest, refs, fromBlock, toBlock, filter)
 	if err != nil {
 		return false, err

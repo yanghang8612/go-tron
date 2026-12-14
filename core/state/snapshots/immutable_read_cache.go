@@ -65,7 +65,7 @@ const (
 	// caches inside the coordinated snapshot heap cache budget.
 	DefaultImmutableEventLogCacheBytes = 64 << 20
 
-	immutableAccountRoutingMaxOpenFiles      = 64
+	immutableAccountRoutingMaxOpenFiles      = 256
 	immutableStorageRoutingMaxOpenFiles      = 512
 	immutableAuxKVRoutingMaxOpenFiles        = 256
 	immutableAccountRoutingDirPageMin        = 64

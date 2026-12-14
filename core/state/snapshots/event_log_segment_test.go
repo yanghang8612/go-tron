@@ -2178,3 +2178,51 @@ func refreshEventLogSegmentMetadata(t *testing.T, dir string, ref SegmentRef) Se
 	ref.Checksum = checksum
 	return ref
 }
+
+func TestIterateCoveredEventLogsUncoveredTailSkipsCheckEventLogSegment(t *testing.T) {
+	dir := t.TempDir()
+	ref := SegmentRef{
+		Dataset:   SegmentDatasetEventLog,
+		Kind:      SegmentEventLog,
+		FromTxNum: 1,
+		ToTxNum:   2,
+		Path:      "log/event-log-1-2.seg",
+	}
+	indexRef := SegmentRef{
+		Dataset:   SegmentDatasetEventLog,
+		Kind:      SegmentEventLogIndex,
+		FromTxNum: 1,
+		ToTxNum:   2,
+		Path:      "log/event-log-index-1-2.idx",
+	}
+	// Publish a manifest covering only [1, 2] without creating the files on disk.
+	// Any query straddling [1, 3] must return covered=false, err=nil purely from
+	// manifest coverage without opening the index or running CheckEventLogSegment.
+	if err := PublishManifest(dir, NewManifest(0, 0, []SegmentRef{ref, indexRef})); err != nil {
+		t.Fatalf("PublishManifest: %v", err)
+	}
+	mgr, err := OpenManager(dir)
+	if err != nil {
+		t.Fatalf("OpenManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	filters := []EventLogFilter{
+		{},
+		{Addresses: []common.Address{{0x41, 0x01}}},
+		{Topics: [][]common.Hash{{{0xaa}}}},
+	}
+	for i, filter := range filters {
+		covered, err := mgr.IterateCoveredEventLogs(1, 3, filter, func(EventLog) (bool, error) {
+			t.Fatalf("case %d: unexpected callback on uncovered range", i)
+			return false, nil
+		})
+		if err != nil || covered {
+			t.Fatalf("case %d: IterateCoveredEventLogs(1, 3) = (%v, %v), want (false, nil)", i, covered, err)
+		}
+		covered, err = mgr.EventLogRangeCoveredForFilter(1, 3, filter)
+		if err != nil || covered {
+			t.Fatalf("case %d: EventLogRangeCoveredForFilter(1, 3) = (%v, %v), want (false, nil)", i, covered, err)
+		}
+	}
+}
