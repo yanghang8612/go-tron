@@ -609,7 +609,7 @@ func deleteStateKVPrefixByPointScan(db stateKVLatestStore, prefix []byte) error 
 	// own bounded writer and intentionally need not expose Batcher.
 	if batcher, ok := db.(ethdb.Batcher); ok {
 		batch := batcher.NewBatch()
-		defer batch.Reset()
+		defer batch.Close()
 		pending := 0
 		flush := func() error {
 			if pending == 0 {

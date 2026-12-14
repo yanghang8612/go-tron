@@ -1,6 +1,7 @@
 package freezer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,15 +14,21 @@ import (
 )
 
 const (
-	transactionIndexManifestVersion = uint32(1)
-	transactionIndexDirectoryName   = "tx-index"
-	transactionIndexRunsDirectory   = "runs"
-	transactionIndexManifestName    = "manifest.json"
+	transactionIndexManifestVersion   = uint32(1)
+	transactionIndexDirectoryName     = "tx-index"
+	transactionIndexRunsDirectory     = "runs"
+	transactionIndexManifestName      = "manifest.json"
+	transactionIndexExpiryPendingName = "expiry-pending.json"
 	// TransactionIndexCompactionLeafBlocks is the bounded online build unit.
 	// Larger fused runs start at the equivalent geometric compaction level so
 	// they do not merge prematurely with a single maintenance leaf.
 	TransactionIndexCompactionLeafBlocks = uint64(8_192)
 )
+
+type transactionIndexPendingExpiry struct {
+	Version        uint32 `json:"version"`
+	AuthorizedTail uint64 `json:"authorized_tail"`
+}
 
 type transactionIndexManifest struct {
 	Version   uint32                        `json:"version"`
@@ -114,11 +121,35 @@ func OpenTransactionIndexStore(ancientDir string) (*TransactionIndexStore, error
 // A run extending beyond the published coverage is an interrupted/future build
 // and is deliberately retained for recovery. Unknown names and non-regular
 // entries are also left untouched.
+var transactionIndexCleanupSyncDir = syncDir
+
 func cleanupUnreferencedTransactionIndexRuns(ancientDir string, selected *TransactionIndexStore) (transactionIndexOrphanCleanupResult, error) {
-	return cleanupUnreferencedTransactionIndexRunsContext(context.Background(), ancientDir, selected)
+	return cleanupUnreferencedTransactionIndexRunsWithFloor(context.Background(), ancientDir, selected, 0, false)
 }
 
 func cleanupUnreferencedTransactionIndexRunsContext(ctx context.Context, ancientDir string, selected *TransactionIndexStore) (transactionIndexOrphanCleanupResult, error) {
+	return cleanupUnreferencedTransactionIndexRunsWithFloor(ctx, ancientDir, selected, 0, false)
+}
+
+func cleanupUnreferencedTransactionIndexRunsWithSyncContext(ctx context.Context, ancientDir string, selected *TransactionIndexStore, forceSyncDir bool) (transactionIndexOrphanCleanupResult, error) {
+	return cleanupUnreferencedTransactionIndexRunsWithFloor(ctx, ancientDir, selected, 0, forceSyncDir)
+}
+
+// cleanupUnreferencedTransactionIndexRunsWithFloor removes ONLY unreferenced
+// regular .gtxi runs that are independently proven obsolete:
+//   - superseded by active runs in selected (len(selected.runs) > 0 &&
+//     start >= selected.Tail() && end <= selected.Coverage()), OR
+//   - expired at or below the explicitly authorized floor maxExpiredEnd
+//     (end <= maxExpiredEnd), OR
+//   - straddling an authorized expiry floor and active coverage
+//     (len(selected.runs) > 0 && maxExpiredEnd >= selected.Tail() &&
+//     end <= selected.Coverage(), e.g. a canceled compaction run whose prefix
+//     is authorized expired and whose suffix is covered by active runs).
+//
+// Any unreferenced run extending beyond selected.Coverage() or overlapping an
+// unauthorized tail gap (selected.Tail() > maxExpiredEnd) is preserved
+// (R25-P1-5, R27-P2-1, R28-P2-1).
+func cleanupUnreferencedTransactionIndexRunsWithFloor(ctx context.Context, ancientDir string, selected *TransactionIndexStore, maxExpiredEnd uint64, forceSyncDir bool) (transactionIndexOrphanCleanupResult, error) {
 	var result transactionIndexOrphanCleanupResult
 	if ctx == nil {
 		ctx = context.Background()
@@ -148,6 +179,10 @@ func cleanupUnreferencedTransactionIndexRunsContext(ctx context.Context, ancient
 		}
 		active[filepath.Base(run.Path())] = struct{}{}
 	}
+	selectedTail := selected.Tail()
+	selectedCov := selected.Coverage()
+	hasActiveRuns := len(selected.runs) > 0
+	manifestSynced := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -161,8 +196,19 @@ func cleanupUnreferencedTransactionIndexRunsContext(ctx context.Context, ancient
 			if _, ok := active[name]; ok {
 				continue
 			}
-			_, end, ok := parseTransactionIndexRunFilename(name)
-			if !ok || end > selected.Coverage() {
+			start, end, ok := parseTransactionIndexRunFilename(name)
+			if !ok || end > selectedCov {
+				continue
+			}
+			supersededByActive := hasActiveRuns && start >= selectedTail && end <= selectedCov
+			authorizedExpired := end <= maxExpiredEnd
+			// A canceled compaction can leave a merged unreferenced run that
+			// straddles selectedTail (e.g., [0,16) when active is [8,16) and
+			// expiry is authorized through 8). Every block in [start, selectedTail)
+			// is authorized expired (<= maxExpiredEnd) and every block in
+			// [selectedTail, end) is durably covered by active runs (R27-P2-1).
+			straddlingExpiredAndActive := hasActiveRuns && maxExpiredEnd >= selectedTail && end <= selectedCov
+			if !supersededByActive && !authorizedExpired && !straddlingExpiredAndActive {
 				continue
 			}
 			info, err := entry.Info()
@@ -171,6 +217,12 @@ func cleanupUnreferencedTransactionIndexRunsContext(ctx context.Context, ancient
 			}
 			if !info.Mode().IsRegular() {
 				continue
+			}
+			if !manifestSynced {
+				if err := syncPublishedTransactionIndexDirs(ancientDir, selected); err != nil {
+					return result, fmt.Errorf("transaction index orphan cleanup: %w", err)
+				}
+				manifestSynced = true
 			}
 			if err := os.Remove(filepath.Join(runsDir, name)); err != nil {
 				return result, fmt.Errorf("transaction index orphan cleanup: remove %q: %w", name, err)
@@ -187,12 +239,66 @@ func cleanupUnreferencedTransactionIndexRunsContext(ctx context.Context, ancient
 			return result, fmt.Errorf("transaction index orphan cleanup: read runs: %w", readErr)
 		}
 	}
-	if result.Files > 0 {
-		if err := syncDir(runsDir); err != nil {
+	if result.Files > 0 || forceSyncDir {
+		if err := transactionIndexCleanupSyncDir(runsDir); err != nil {
 			return result, fmt.Errorf("transaction index orphan cleanup: sync runs directory: %w", err)
 		}
 	}
 	return result, nil
+}
+
+// findUnexplainedAdvancedTransactionIndexRun reports whether any unreferenced
+// canonical .gtxi run on disk overlaps (v2Tail, selected.Tail()) when
+// selected.Tail() > v2Tail. Shared by startup validation and pending-expiry
+// marker retention so intentionally preserved future-build runs keep durable
+// authorization until superseded or expired (R25-P1-5, R28-P2-1).
+func findUnexplainedAdvancedTransactionIndexRun(ancientDir string, selected *TransactionIndexStore, v2Tail uint64) (name string, start, end uint64, found bool, err error) {
+	if selected == nil || selected.Tail() <= v2Tail {
+		return "", 0, 0, false, nil
+	}
+	runsDir := filepath.Join(ancientDir, transactionIndexDirectoryName, transactionIndexRunsDirectory)
+	entries, err := os.ReadDir(runsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", 0, 0, false, nil
+	}
+	if err != nil {
+		return "", 0, 0, false, fmt.Errorf("inspect transaction index runs for advanced tail %d (v2 tail %d): %w", selected.Tail(), v2Tail, err)
+	}
+	active := make(map[string]struct{}, len(selected.runs))
+	for _, run := range selected.runs {
+		active[filepath.Base(run.Path())] = struct{}{}
+	}
+	for _, entry := range entries {
+		n := entry.Name()
+		if _, ok := active[n]; ok {
+			continue
+		}
+		s, e, ok := parseTransactionIndexRunFilename(n)
+		if !ok {
+			continue
+		}
+		if e > v2Tail && s < selected.Tail() {
+			return n, s, e, true, nil
+		}
+	}
+	return "", 0, 0, false, nil
+}
+
+// checkUnexplainedAdvancedTransactionIndexTail rejects writable startup when
+// txIndex.Tail() exceeds the authoritative V2 tail while unreferenced .gtxi
+// runs still cover blocks in (v2Tail, txIndex.Tail()], preventing a tampered or
+// unexplained empty/advanced manifest from silently dropping retained lookup
+// coverage or triggering destructive orphan cleanup (R25-P1-5).
+func checkUnexplainedAdvancedTransactionIndexTail(ancientDir string, selected *TransactionIndexStore, v2Tail uint64) error {
+	name, start, end, found, err := findUnexplainedAdvancedTransactionIndexRun(ancientDir, selected, v2Tail)
+	if err != nil {
+		return err
+	}
+	if found {
+		return fmt.Errorf("transaction index tail %d exceeds ancient V2 tail %d while unreferenced run %s covers [%d,%d)",
+			selected.Tail(), v2Tail, name, start, end)
+	}
+	return nil
 }
 
 func validateSelectedTransactionIndexStore(ancientDir string, selected *TransactionIndexStore) error {
@@ -277,6 +383,9 @@ func PublishTransactionIndexRun(ancientDir string, result TransactionIndexBuildR
 	if err := verifyTransactionIndexBuildResult(ancientDir, result); err != nil {
 		return err
 	}
+	if err := v2ReconcileSyncDir(filepath.Dir(result.Path)); err != nil {
+		return fmt.Errorf("transaction index publish: sync runs directory: %w", err)
+	}
 	manifest, err := readTransactionIndexManifest(base)
 	if errors.Is(err, os.ErrNotExist) {
 		manifest = transactionIndexManifest{Version: transactionIndexManifestVersion}
@@ -354,7 +463,111 @@ func writeTransactionIndexManifest(base string, manifest transactionIndexManifes
 	if err := os.MkdirAll(base, 0755); err != nil {
 		return err
 	}
+	if err := v2ReconcileSyncDir(filepath.Dir(base)); err != nil {
+		return fmt.Errorf("transaction index manifest: sync ancient root directory: %w", err)
+	}
 	return reset(filepath.Join(base, transactionIndexManifestName), data)
+}
+
+func transactionIndexPendingExpiryPath(ancientDir string) string {
+	return filepath.Join(ancientDir, transactionIndexDirectoryName, transactionIndexExpiryPendingName)
+}
+
+// readTransactionIndexPendingExpiry loads the durable authorization marker
+// written ahead of an independent ExpireTransactionIndexTail call when its
+// authorized tail exceeds V2 tail (R26-P2-1). Non-regular files, corrupt JSON,
+// unsupported versions, or zero tails fail closed.
+func readTransactionIndexPendingExpiry(ancientDir string) (transactionIndexPendingExpiry, bool, error) {
+	path := transactionIndexPendingExpiryPath(ancientDir)
+	var marker transactionIndexPendingExpiry
+	_, exists, err := lstatRegularFile(path)
+	if err != nil {
+		return marker, false, fmt.Errorf("stat transaction index pending expiry marker: %w", err)
+	}
+	if !exists {
+		return marker, false, nil
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return marker, false, nil
+	}
+	if err != nil {
+		return marker, false, fmt.Errorf("read transaction index pending expiry marker: %w", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&marker); err != nil {
+		return marker, false, fmt.Errorf("decode transaction index pending expiry marker: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return marker, false, errors.New("decode transaction index pending expiry marker: unexpected trailing data")
+	}
+	if marker.Version != transactionIndexManifestVersion {
+		return marker, false, fmt.Errorf("transaction index pending expiry marker: unsupported version %d", marker.Version)
+	}
+	if marker.AuthorizedTail == 0 {
+		return marker, false, errors.New("transaction index pending expiry marker: authorized_tail must be non-zero")
+	}
+	return marker, true, nil
+}
+
+// writeTransactionIndexPendingExpiry durably persists an independent
+// transaction-index tail authorization before manifest mutation so a crash or
+// cleanup failure before obsolete run unlinking can reopen and complete
+// cleanup on writable restart without weakening unauthorized-tail detection
+// (R26-P2-1).
+func writeTransactionIndexPendingExpiry(ancientDir string, authorizedTail uint64) error {
+	if authorizedTail == 0 {
+		return nil
+	}
+	existing, hasExisting, err := readTransactionIndexPendingExpiry(ancientDir)
+	if err != nil {
+		return err
+	}
+	if hasExisting && existing.AuthorizedTail >= authorizedTail {
+		authorizedTail = existing.AuthorizedTail
+	}
+	base := filepath.Join(ancientDir, transactionIndexDirectoryName)
+	if err := os.MkdirAll(base, 0755); err != nil {
+		return err
+	}
+	if err := v2ReconcileSyncDir(filepath.Dir(base)); err != nil {
+		return fmt.Errorf("transaction index pending expiry: sync ancient root directory: %w", err)
+	}
+	data, err := json.Marshal(transactionIndexPendingExpiry{
+		Version:        transactionIndexManifestVersion,
+		AuthorizedTail: authorizedTail,
+	})
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	return reset(filepath.Join(base, transactionIndexExpiryPendingName), data)
+}
+
+func clearTransactionIndexPendingExpiry(ancientDir string, forceSyncDir bool) error {
+	path := transactionIndexPendingExpiryPath(ancientDir)
+	removed := false
+	if err := os.Remove(path); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove transaction index pending expiry marker: %w", err)
+		}
+	} else {
+		removed = true
+	}
+	if !removed && !forceSyncDir {
+		return nil
+	}
+	base := filepath.Join(ancientDir, transactionIndexDirectoryName)
+	if _, err := os.Stat(base); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("stat transaction index dir for pending expiry clear: %w", err)
+	}
+	if err := v2ReconcileSyncDir(base); err != nil {
+		return fmt.Errorf("sync transaction index dir after pending expiry clear: %w", err)
+	}
+	return nil
 }
 
 func readTransactionIndexManifest(base string) (transactionIndexManifest, error) {
@@ -442,29 +655,47 @@ func (s *TransactionIndexStore) CoversBlock(number uint64) bool {
 // was absent), TailBlock advances directly to targetTail so Coverage == targetTail.
 // A run that straddles targetTail is kept intact until targetTail reaches its EndBlock.
 func ExpireTransactionIndexTail(ancientDir string, targetTail uint64) (newTail uint64, removed int, err error) {
+	var changed bool
+	newTail, removed, changed, err = expireTransactionIndexTail(ancientDir, targetTail)
+	if err == nil && !changed && newTail > 0 {
+		// Retry after a post-rename directory sync failure sees targetTail <=
+		// manifest.TailBlock (changed == false). Complete the manifest and
+		// ancient-root directory sync barriers before reporting success.
+		base := filepath.Join(ancientDir, transactionIndexDirectoryName)
+		if syncErr := atomicRenameSyncDir(base); syncErr != nil {
+			return newTail, removed, syncErr
+		}
+		if syncErr := v2ReconcileSyncDir(filepath.Clean(ancientDir)); syncErr != nil {
+			return newTail, removed, syncErr
+		}
+	}
+	return newTail, removed, err
+}
+
+func expireTransactionIndexTail(ancientDir string, targetTail uint64) (newTail uint64, removed int, changed bool, err error) {
 	base := filepath.Join(ancientDir, transactionIndexDirectoryName)
 	manifest, err := readTransactionIndexManifest(base)
 	if errors.Is(err, os.ErrNotExist) {
 		if targetTail == 0 {
-			return 0, 0, nil
+			return 0, 0, false, nil
 		}
 		manifest = transactionIndexManifest{
 			Version:   transactionIndexManifestVersion,
 			TailBlock: targetTail,
 		}
 		if err := writeTransactionIndexManifest(base, manifest); err != nil {
-			return 0, 0, err
+			return 0, 0, false, err
 		}
-		return targetTail, 0, nil
+		return targetTail, 0, true, nil
 	}
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
 	if err := validateTransactionIndexManifest(manifest); err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
 	if targetTail <= manifest.TailBlock {
-		return manifest.TailBlock, 0, nil
+		return manifest.TailBlock, 0, false, nil
 	}
 	drop := 0
 	for drop < len(manifest.Runs) && manifest.Runs[drop].EndBlock <= targetTail {
@@ -477,14 +708,14 @@ func ExpireTransactionIndexTail(ancientDir string, targetTail uint64) (newTail u
 		newTail = targetTail
 	}
 	if newTail == manifest.TailBlock && drop == 0 {
-		return manifest.TailBlock, 0, nil
+		return manifest.TailBlock, 0, false, nil
 	}
 	manifest.TailBlock = newTail
 	manifest.Runs = remaining
 	if err := writeTransactionIndexManifest(base, manifest); err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
-	return newTail, drop, nil
+	return newTail, drop, true, nil
 }
 
 func (s *TransactionIndexStore) Candidates(hash [32]byte) ([]uint64, error) {

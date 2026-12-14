@@ -348,9 +348,14 @@ type Database struct {
 	levelFlushBytesGauge   []*metrics.Gauge // Gauges for cumulative flush bytes written per level
 	levelFlushTablesGauge  []*metrics.Gauge // Gauges for cumulative flush tables written per level
 
-	quitLock sync.RWMutex    // Mutex protecting the quit channel and the closed flag
-	quitChan chan chan error // Quit channel to stop the metrics collection before closing the database
-	closed   bool            // keep track of whether we're Closed
+	closeMu       sync.Mutex      // Serializes concurrent Close() calls across handle drain and quitLock shutdown
+	quitLock      sync.RWMutex    // Mutex protecting the quit channel and the closed flag
+	quitChan      chan chan error // Quit channel to stop the metrics collection before closing the database
+	closed        bool            // keep track of whether we're Closed
+	handleMu      sync.Mutex      // Protects handleClosed, activeHandles, and handleDone; never held across I/O
+	handleClosed  bool            // Set by Close before draining active iterators, views, and snapshots
+	activeHandles int             // Active long-lived handles (iterators, views, snapshots) awaiting Close/Release
+	handleDone    chan struct{}   // Closed when handleClosed && activeHandles == 0
 
 	log gtronlog.Module // Contextual module logger tracking the database name
 
@@ -385,15 +390,17 @@ type Database struct {
 // filter and point-lookup behaviour while avoiding one RWMutex reader-count
 // increment/decrement per key.
 type pointReadView struct {
-	db *Database
+	db     *Database
+	closed atomic.Bool
 }
 
 // pointReadSnapshot pins one Pebble sequence number for a short sorted-read
-// session. Holding quitLock's read side for its lifetime prevents Database.Close
-// from invalidating the snapshot while a commitment fold is in progress.
+// session. Holding a Phase-1 handle reference for its lifetime prevents
+// Database.Close from invalidating the snapshot while a commitment fold runs.
 type pointReadSnapshot struct {
 	db       *Database
 	snapshot *pebble.Snapshot
+	closed   atomic.Bool
 
 	// Commitment folds know their parallel reader count before opening the
 	// durable snapshot. Reserve their cursor wrappers in one allocation and,
@@ -416,10 +423,11 @@ type pointReadSnapshot struct {
 type keyValueSnapshot struct {
 	db       *Database
 	snapshot *pebble.Snapshot
+	closed   atomic.Bool
 }
 
 func (s *keyValueSnapshot) IsPinnedKeyValueView() bool {
-	return s != nil && s.snapshot != nil
+	return s != nil && !s.closed.Load() && s.snapshot != nil
 }
 
 type pointReadCursor struct {
@@ -442,20 +450,18 @@ var _ pointread.KeyValueSnapshotter = (*Database)(nil)
 var _ pointread.KeyValueSnapshot = (*keyValueSnapshot)(nil)
 var _ pointread.PrefixSeeker = (*keyValueSnapshot)(nil)
 
-// NewPointReadView acquires one read-side lifecycle lease. Close must be called
+// NewPointReadView acquires one handle lifecycle lease. Close must be called
 // before Database.Close can complete; normal reads, writes, flushes and
-// compactions remain concurrent because they use the same RWMutex read side.
+// compactions remain concurrent and cannot deadlock with Close while active.
 func (d *Database) NewPointReadView() (pointread.View, error) {
-	d.quitLock.RLock()
-	if d.closed {
-		d.quitLock.RUnlock()
+	if !d.acquireHandleRef() {
 		return nil, pebble.ErrClosed
 	}
 	return &pointReadView{db: d}, nil
 }
 
 func (v *pointReadView) Get(key []byte, fn func(value []byte) error) (err error) {
-	if v == nil || v.db == nil {
+	if v == nil || v.closed.Load() || v.db == nil {
 		return pebble.ErrClosed
 	}
 	dat, closer, err := v.db.db.Get(key)
@@ -471,11 +477,14 @@ func (v *pointReadView) Get(key []byte, fn func(value []byte) error) (err error)
 }
 
 func (v *pointReadView) Close() error {
-	if v == nil || v.db == nil {
+	if v == nil || !v.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	v.db.quitLock.RUnlock()
+	db := v.db
 	v.db = nil
+	if db != nil {
+		db.releaseHandleRef()
+	}
 	return nil
 }
 
@@ -494,15 +503,20 @@ func (d *Database) NewPointReadSnapshotWithCapacity(cursors int) (pointread.Snap
 }
 
 func (d *Database) newPointReadSnapshot(cursors int) (pointread.Snapshot, error) {
-	d.quitLock.RLock()
-	if d.closed {
-		d.quitLock.RUnlock()
+	if !d.acquireHandleRef() {
 		return nil, pebble.ErrClosed
 	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			d.releaseHandleRef()
+		}
+	}()
 	s := &pointReadSnapshot{db: d, snapshot: d.db.NewSnapshot()}
 	if cursors > 0 {
 		s.cursorCapacity = cursors
 	}
+	handedOff = true
 	return s, nil
 }
 
@@ -511,12 +525,18 @@ func (d *Database) newPointReadSnapshot(cursors int) (pointread.Snapshot, error)
 // topology so canonical imports can proceed without changing the query's head
 // baseline.
 func (d *Database) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, error) {
-	d.quitLock.RLock()
-	if d.closed {
-		d.quitLock.RUnlock()
+	if !d.acquireHandleRef() {
 		return nil, pebble.ErrClosed
 	}
-	return &keyValueSnapshot{db: d, snapshot: d.db.NewSnapshot()}, nil
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			d.releaseHandleRef()
+		}
+	}()
+	s := &keyValueSnapshot{db: d, snapshot: d.db.NewSnapshot()}
+	handedOff = true
+	return s, nil
 }
 
 func (s *keyValueSnapshot) Has(key []byte) (bool, error) {
@@ -587,14 +607,20 @@ func (s *keyValueSnapshot) SeekPrefix(prefix, start []byte) (key, value []byte, 
 }
 
 func (s *keyValueSnapshot) Close() error {
-	if s == nil || s.snapshot == nil {
+	if s == nil || !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	err := s.snapshot.Close()
+	snap := s.snapshot
+	db := s.db
 	s.snapshot = nil
-	s.db.quitLock.RUnlock()
 	s.db = nil
-	return err
+	if db != nil {
+		defer db.releaseHandleRef()
+	}
+	if snap == nil {
+		return nil
+	}
+	return snap.Close()
 }
 
 func (s *pointReadSnapshot) NewCursor(prefix []byte) (pointread.Cursor, error) {
@@ -661,16 +687,22 @@ func (s *pointReadSnapshot) reserveCursor(prefix []byte) (cursor *pointReadCurso
 }
 
 func (s *pointReadSnapshot) Close() error {
-	if s == nil || s.snapshot == nil {
+	if s == nil || !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	err := s.snapshot.Close()
+	snap := s.snapshot
+	db := s.db
 	s.snapshot = nil
 	s.reservedCursors = nil
 	s.reservedBounds = nil
-	s.db.quitLock.RUnlock()
 	s.db = nil
-	return err
+	if db != nil {
+		defer db.releaseHandleRef()
+	}
+	if snap == nil {
+		return nil
+	}
+	return snap.Close()
 }
 
 func (c *pointReadCursor) View(key []byte, fn func(value []byte) error) (bool, error) {
@@ -1149,6 +1181,32 @@ func New(file string, cache int, handles int, namespace string, readonly bool, t
 // Close stops the metrics collection, flushes any pending data to disk and closes
 // all io accesses to the underlying key-value store.
 func (d *Database) Close() error {
+	d.closeMu.Lock()
+	defer d.closeMu.Unlock()
+
+	// Phase 1: block new long-lived handles (iterators, views, snapshots) and
+	// wait for active handles to Close()/Release() BEFORE taking quitLock.Lock().
+	// Draining handles outside quitLock prevents writer-preferring RWMutex
+	// self-deadlocks when an active iterator or snapshot owner performs Get,
+	// Put, Stat, SyncKeyValue, or batch.Write while Close() is waiting.
+	d.handleMu.Lock()
+	if d.handleClosed {
+		d.handleMu.Unlock()
+		return nil
+	}
+	d.handleClosed = true
+	var handleWait chan struct{}
+	if d.activeHandles > 0 {
+		handleWait = make(chan struct{})
+		d.handleDone = handleWait
+	}
+	d.handleMu.Unlock()
+	if handleWait != nil {
+		<-handleWait
+	}
+
+	// Phase 2: drain all remaining short-lived DB operations before closing the
+	// underlying Pebble DB.
 	d.quitLock.Lock()
 	defer d.quitLock.Unlock()
 	// Allow double closing, simplifies things
@@ -1171,6 +1229,27 @@ func (d *Database) Close() error {
 	d.maintenanceWork.publish(nil, true)
 	releaseSpaceMetrics(d)
 	return err
+}
+
+func (d *Database) acquireHandleRef() bool {
+	d.handleMu.Lock()
+	if d.handleClosed {
+		d.handleMu.Unlock()
+		return false
+	}
+	d.activeHandles++
+	d.handleMu.Unlock()
+	return true
+}
+
+func (d *Database) releaseHandleRef() {
+	d.handleMu.Lock()
+	d.activeHandles--
+	if d.handleClosed && d.activeHandles == 0 && d.handleDone != nil {
+		close(d.handleDone)
+		d.handleDone = nil
+	}
+	d.handleMu.Unlock()
 }
 
 // Has retrieves if a key is present in the key-value store.
@@ -1240,12 +1319,15 @@ func (d *Database) GetWithPresence(key []byte) ([]byte, bool, error) {
 // mutate it. Blockbuffer uses this optional capability to copy a durable-base
 // miss directly into its immutable read cache instead of paying for the
 // intermediate defensive copy required by Get.
+//
+// Holding a Phase-1 handle reference instead of quitLock.RLock prevents
+// writer-preferring RWMutex deadlocks if fn invokes Stat/SyncKeyValue/Get while
+// Database.Close is waiting.
 func (d *Database) View(key []byte, fn func([]byte) error) (err error) {
-	d.quitLock.RLock()
-	defer d.quitLock.RUnlock()
-	if d.closed {
+	if !d.acquireHandleRef() {
 		return pebble.ErrClosed
 	}
+	defer d.releaseHandleRef()
 	dat, closer, err := d.db.Get(key)
 	if err != nil {
 		return err
@@ -1370,6 +1452,11 @@ func upperBoundInto(dst, prefix []byte) (limit []byte) {
 // Stat returns the internal metrics of Pebble in a text format. It's a developer
 // method to read everything there is to read, independent of Pebble version.
 func (d *Database) Stat() (string, error) {
+	d.quitLock.RLock()
+	defer d.quitLock.RUnlock()
+	if d.closed {
+		return "", pebble.ErrClosed
+	}
 	return d.db.Metrics().String(), nil
 }
 
@@ -1381,6 +1468,11 @@ func (d *Database) Stat() (string, error) {
 // is treated as a key after all keys in the data store. If both is nil then it
 // will compact entire data store.
 func (d *Database) Compact(start []byte, limit []byte) error {
+	d.quitLock.RLock()
+	defer d.quitLock.RUnlock()
+	if d.closed {
+		return pebble.ErrClosed
+	}
 	// There is no special flag to represent the end of key range
 	// in pebble(nil in leveldb). Use an ugly hack to construct a
 	// large key to represent it.
@@ -1403,12 +1495,20 @@ func (d *Database) Path() string {
 // SyncKeyValue flushes all pending writes in the write-ahead-log to disk,
 // ensuring data durability up to that point.
 func (d *Database) SyncKeyValue() error {
+	d.quitLock.RLock()
+	defer d.quitLock.RUnlock()
+	if d.closed {
+		return pebble.ErrClosed
+	}
 	// The entry (value=nil) is not written to the database; it is only
 	// added to the WAL. Writing this special log entry in sync mode
 	// automatically flushes all previous writes, ensuring database
 	// durability up to this point.
 	b := d.db.NewBatch()
-	b.LogData(nil, nil)
+	defer b.Close()
+	if err := b.LogData(nil, nil); err != nil {
+		return err
+	}
 	return d.db.Apply(b, pebble.Sync)
 }
 
@@ -1539,12 +1639,18 @@ func (d *Database) meter(refresh time.Duration, namespace string) {
 	errc <- nil
 }
 
+var (
+	errBatchPutValueFuncPanicked = errors.New("pebbledb: batch poisoned by PutValueFunc panic")
+	errBatchDeferredOpPanicked   = errors.New("pebbledb: batch poisoned by deferred write panic")
+)
+
 // batch is a write-only batch that commits changes to its host database
 // when Write is called. A batch cannot be used concurrently.
 type batch struct {
 	b               *pebble.Batch
 	db              *Database
 	size            int
+	poisonErr       error
 	pooledData      []byte
 	pooledDataClass int
 	pebbleData      []byte
@@ -1552,6 +1658,9 @@ type batch struct {
 
 // Put inserts the given value into the batch for later committing.
 func (b *batch) Put(key, value []byte) error {
+	if b.poisonErr != nil {
+		return b.poisonErr
+	}
 	if err := b.b.Set(key, value, nil); err != nil {
 		return err
 	}
@@ -1564,15 +1673,35 @@ func (b *batch) Put(key, value []byte) error {
 // structurally by rawdb's large composite-row writers, avoiding a full-sized
 // temporary payload followed by Batch.Set's copy. fill must initialize every
 // byte of value and must not retain the slice after returning.
+//
+// Because SetDeferred increments Pebble's record count before reserving space
+// in the batch arena, any invalid length, reservation panic, fill error,
+// finish error, or callback panic poisons this batch fail-closed until Reset().
 func (b *batch) PutValueFunc(key []byte, valueLen int, fill func([]byte) error) error {
+	if b.poisonErr != nil {
+		return b.poisonErr
+	}
+	if valueLen < 0 {
+		b.poisonErr = fmt.Errorf("pebbledb: batch poisoned by negative PutValueFunc valueLen %d", valueLen)
+		return b.poisonErr
+	}
+	completed := false
+	defer func() {
+		if !completed && b.poisonErr == nil {
+			b.poisonErr = errBatchPutValueFuncPanicked
+		}
+	}()
 	op := b.b.SetDeferred(len(key), valueLen)
 	copy(op.Key, key)
 	if err := fill(op.Value); err != nil {
-		return err
+		b.poisonErr = fmt.Errorf("pebbledb: batch poisoned by PutValueFunc: %w", err)
+		return b.poisonErr
 	}
 	if err := op.Finish(); err != nil {
-		return err
+		b.poisonErr = fmt.Errorf("pebbledb: batch poisoned by PutValueFunc finish: %w", err)
+		return b.poisonErr
 	}
+	completed = true
 	b.size += len(key) + valueLen
 	return nil
 }
@@ -1581,18 +1710,32 @@ func (b *batch) PutValueFunc(key []byte, valueLen int, fill func([]byte) error) 
 // It is discovered structurally by blockbuffer's layer flush path and avoids
 // allocating []byte(key) only to have Batch.Set copy it again.
 func (b *batch) PutString(key string, value []byte) error {
+	if b.poisonErr != nil {
+		return b.poisonErr
+	}
+	completed := false
+	defer func() {
+		if !completed && b.poisonErr == nil {
+			b.poisonErr = errBatchDeferredOpPanicked
+		}
+	}()
 	op := b.b.SetDeferred(len(key), len(value))
 	copy(op.Key, key)
 	copy(op.Value, value)
 	if err := op.Finish(); err != nil {
-		return err
+		b.poisonErr = fmt.Errorf("pebbledb: batch poisoned by PutString finish: %w", err)
+		return b.poisonErr
 	}
+	completed = true
 	b.size += len(key) + len(value)
 	return nil
 }
 
 // Delete inserts the key removal into the batch for later committing.
 func (b *batch) Delete(key []byte) error {
+	if b.poisonErr != nil {
+		return b.poisonErr
+	}
 	if err := b.b.Delete(key, nil); err != nil {
 		return err
 	}
@@ -1602,11 +1745,22 @@ func (b *batch) Delete(key []byte) error {
 
 // DeleteString is the delete counterpart of PutString.
 func (b *batch) DeleteString(key string) error {
+	if b.poisonErr != nil {
+		return b.poisonErr
+	}
+	completed := false
+	defer func() {
+		if !completed && b.poisonErr == nil {
+			b.poisonErr = errBatchDeferredOpPanicked
+		}
+	}()
 	op := b.b.DeleteDeferred(len(key))
 	copy(op.Key, key)
 	if err := op.Finish(); err != nil {
-		return err
+		b.poisonErr = fmt.Errorf("pebbledb: batch poisoned by DeleteString finish: %w", err)
+		return b.poisonErr
 	}
+	completed = true
 	b.size += len(key)
 	return nil
 }
@@ -1614,6 +1768,9 @@ func (b *batch) DeleteString(key string) error {
 // DeleteRange removes all keys in the range [start, end) from the batch for
 // later committing, inclusive on start, exclusive on end.
 func (b *batch) DeleteRange(start, end []byte) error {
+	if b.poisonErr != nil {
+		return b.poisonErr
+	}
 	// There is no special flag to represent the end of key range
 	// in pebble(nil in leveldb). Use an ugly hack to construct a
 	// large key to represent it.
@@ -1635,6 +1792,9 @@ func (b *batch) ValueSize() int {
 
 // Write flushes any accumulated data to disk.
 func (b *batch) Write() error {
+	if b.poisonErr != nil {
+		return b.poisonErr
+	}
 	b.db.quitLock.RLock()
 	defer b.db.quitLock.RUnlock()
 	if b.db.closed {
@@ -1675,10 +1835,14 @@ func (b *batch) Reset() {
 		}
 	}
 	b.size = 0
+	b.poisonErr = nil
 }
 
 // Replay replays the batch contents.
 func (b *batch) Replay(w ethdb.KeyValueWriter) error {
+	if b.poisonErr != nil {
+		return b.poisonErr
+	}
 	reader := b.b.Reader()
 	for {
 		kind, k, v, ok, err := reader.Next()
@@ -1713,6 +1877,7 @@ func (b *batch) Replay(w ethdb.KeyValueWriter) error {
 // Close closes the batch and releases all associated resources. After it is
 // closed, any subsequent operations on this batch are undefined.
 func (b *batch) Close() {
+	b.poisonErr = nil
 	data, class := b.pooledData, b.pooledDataClass
 	b.pooledData = nil
 	if b.pebbleData != nil {
@@ -1731,8 +1896,15 @@ func (b *batch) Close() {
 // pebbleIterator is a wrapper of underlying iterator in storage engine.
 // The purpose of this structure is to implement the missing APIs.
 //
+// When created from (*Database).NewIterator, db is non-nil and the iterator
+// holds an active-handle reference until Release() so Database.Close waits
+// for iter.Close() before closing Pebble without blocking re-entrant DB calls
+// inside an active iteration loop. Snapshot iterators leave db nil because the
+// owning snapshot already holds a handle reference.
+//
 // The pebble iterator is not thread-safe.
 type pebbleIterator struct {
+	db       *Database
 	iter     *pebble.Iterator
 	moved    bool
 	released bool
@@ -1743,12 +1915,37 @@ type pebbleIterator struct {
 // of database content with a particular key prefix, starting at a particular
 // initial key (or after, if it does not exist).
 func (d *Database) NewIterator(prefix []byte, start []byte) ethdb.Iterator {
-	iter, _ := d.db.NewIter(&pebble.IterOptions{
-		LowerBound: append(prefix, start...),
+	if !d.acquireHandleRef() {
+		return &pebbleIterator{err: pebble.ErrClosed, released: true}
+	}
+
+	var lower []byte
+	if n := len(prefix) + len(start); n > 0 {
+		lower = make([]byte, n)
+		copy(lower, prefix)
+		copy(lower[len(prefix):], start)
+	}
+	var iter *pebble.Iterator
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			if iter != nil {
+				_ = iter.Close()
+			}
+			d.releaseHandleRef()
+		}
+	}()
+	var err error
+	iter, err = d.db.NewIter(&pebble.IterOptions{
+		LowerBound: lower,
 		UpperBound: upperBound(prefix),
 	})
+	if err != nil {
+		return &pebbleIterator{err: err, released: true}
+	}
 	iter.First()
-	return &pebbleIterator{iter: iter, moved: true, released: false}
+	handedOff = true
+	return &pebbleIterator{db: d, iter: iter, moved: true, released: false}
 }
 
 // Next moves the iterator to the next key/value pair. It returns whether the
@@ -1802,12 +1999,19 @@ func (iter *pebbleIterator) Value() []byte {
 // Release releases associated resources. Release should always succeed and can
 // be called multiple times without causing error.
 func (iter *pebbleIterator) Release() {
-	if iter != nil && !iter.released && iter.iter != nil {
-		if iter.err == nil {
-			iter.err = iter.iter.Error()
-		}
-		_ = iter.iter.Close()
-		iter.iter = nil
+	if iter != nil && !iter.released {
 		iter.released = true
+		if iter.db != nil {
+			db := iter.db
+			iter.db = nil
+			defer db.releaseHandleRef()
+		}
+		if iter.iter != nil {
+			if iter.err == nil {
+				iter.err = iter.iter.Error()
+			}
+			_ = iter.iter.Close()
+			iter.iter = nil
+		}
 	}
 }

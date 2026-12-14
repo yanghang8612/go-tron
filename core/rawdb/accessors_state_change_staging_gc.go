@@ -73,6 +73,7 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 	next := bytes.Clone(after)
 	var deleted, deletedBytes uint64
 	var v4EpochsDropped, v4RangeDeletes uint64
+	var v4DeletedStartEpoch, v4DeletedEndEpoch uint64
 	var complete, bounded bool
 	budgetReached := func() bool {
 		return result.RowsScanned > 0 && (result.RowsScanned >= limits.MaxScannedRows || result.BytesScanned >= limits.MaxScannedBytes || deletedBytes >= limits.MaxDeleteBytes || time.Since(started) >= limits.MaxDuration)
@@ -263,12 +264,14 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 			// O(1) epoch DeleteRange starts at epoch 1 and covers [1, expiredEndEpoch).
 			expiredEndEpoch := stateChangePostingExpiredEndEpoch(through)
 			if !afterIsV4 && expiredEndEpoch > 1 {
-				dropped, didRange, dropErr := pruneStateChangePostingV4EpochRange(ctx, db, 1, expiredEndEpoch)
+				firstEpoch, endEpoch, dropped, didRange, dropErr := pruneStateChangePostingV4EpochRange(ctx, db, 1, expiredEndEpoch)
 				if dropErr != nil {
 					err = dropErr
 				} else if didRange {
 					v4EpochsDropped += dropped
 					v4RangeDeletes++
+					v4DeletedStartEpoch = firstEpoch
+					v4DeletedEndEpoch = endEpoch
 				}
 			}
 			if err == nil {
@@ -339,6 +342,11 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 		}
 	}
 	result.ScanDuration = time.Since(started)
+	// Phase 0 commits its O(1) expired v4 epoch DeleteRange directly before
+	// scanning/writing v4 frames; always report committed range-delete telemetry
+	// even if a subsequent scan, cancellation, or batch write fails.
+	result.V4EpochsDropped, result.V4RangeDeletes = v4EpochsDropped, v4RangeDeletes
+	result.V4DeletedStartEpoch, result.V4DeletedEndEpoch = v4DeletedStartEpoch, v4DeletedEndEpoch
 	if err != nil {
 		return result, err
 	}
@@ -355,6 +363,5 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 	}
 	result.NextCursor, result.Complete, result.StoppedByBudget = next, complete, bounded
 	result.RowsDeleted, result.BytesDeleted = deleted, deletedBytes
-	result.V4EpochsDropped, result.V4RangeDeletes = v4EpochsDropped, v4RangeDeletes
 	return result, nil
 }

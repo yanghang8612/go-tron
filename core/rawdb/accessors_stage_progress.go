@@ -576,7 +576,7 @@ func WriteStageProgressRows(db ethdb.KeyValueWriter, rows []StageProgress) error
 	var batch ethdb.Batch
 	if batcher, ok := db.(ethdb.Batcher); ok {
 		batch = batcher.NewBatch()
-		defer batch.Reset()
+		defer batch.Close()
 		writer = batch
 	}
 	for _, row := range rows {

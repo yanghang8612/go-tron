@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -70,12 +71,7 @@ func ReadBlockRawStrict(db ethdb.KeyValueReader, number uint64) ([]byte, bool, e
 		}
 	}
 	key := blockKey(number)
-	kv := db
-	if cdb != nil && cdb.KeyValueStore != nil {
-		kv = cdb.KeyValueStore
-	} else if view, ok := db.(*ChainDBReadView); ok && view != nil && view.reader != nil {
-		kv = view.reader
-	}
+	kv := unwrapFreezerPresenceReader(db, cdb)
 	if reader, ok := kv.(interface {
 		GetWithPresence([]byte) ([]byte, bool, error)
 	}); ok {
@@ -135,6 +131,16 @@ func ReadTransactionInfosRaw(db ethdb.KeyValueReader, number uint64) []byte {
 	return data
 }
 
+func unwrapFreezerPresenceReader(db ethdb.KeyValueReader, cdb *ChainDB) ethdb.KeyValueReader {
+	if cdb != nil && cdb.KeyValueStore != nil {
+		return cdb.KeyValueStore
+	}
+	if view, ok := db.(*ChainDBReadView); ok && view != nil && view.reader != nil {
+		return view.reader
+	}
+	return db
+}
+
 // ReadTransactionInfosRawStrict returns the raw per-block TransactionRet row
 // and preserves freezer/hot-KV read errors. A missing row is not an error:
 // old empty-block fixtures and pre-backfill data can legitimately lack tx-info
@@ -144,28 +150,133 @@ func ReadTransactionInfosRawStrict(db ethdb.KeyValueReader, number uint64) ([]by
 	if db == nil {
 		return nil, false, fmt.Errorf("rawdb: nil database during read transaction infos raw")
 	}
-	if cdb, ok := db.(*ChainDB); ok {
-		if cdb == nil {
+	var cdb *ChainDB
+	if chainDB, ok := db.(*ChainDB); ok {
+		if chainDB == nil {
 			return nil, false, fmt.Errorf("rawdb: nil database during read transaction infos raw")
 		}
+		cdb = chainDB
 		data, ok, err := readAncientStrict(cdb, ancientTxInfos, number)
 		if err != nil || ok {
 			return data, ok, err
 		}
 	}
 	key := txInfoBlockKey(number)
+	kv := unwrapFreezerPresenceReader(db, cdb)
+	if reader, ok := kv.(interface {
+		GetWithPresence([]byte) ([]byte, bool, error)
+	}); ok {
+		data, found, err := reader.GetWithPresence(key)
+		if err != nil || found {
+			return data, found, err
+		}
+		// Close the concurrent freeze TOCTOU window where a background pass
+		// publishes an ancient segment and deletes hot `tib-<num>` between our
+		// initial ancient miss and the hot lookup above.
+		if cdb != nil {
+			return readAncientStrict(cdb, ancientTxInfos, number)
+		}
+		return nil, false, nil
+	}
 	exists, err := db.Has(key)
 	if err != nil {
 		return nil, false, err
 	}
 	if !exists {
+		if cdb != nil {
+			return readAncientStrict(cdb, ancientTxInfos, number)
+		}
 		return nil, false, nil
 	}
 	data, err := db.Get(key)
 	if err != nil {
+		// Only retry ancient when Get itself reports a positively classified
+		// missing-key error (concurrent freeze between Has and Get); never mask
+		// an unclassified/genuine hot-KV I/O error even if the key also vanished.
+		if cdb != nil && isHotKeyNotFoundError(kv, err) {
+			if ancientData, ok, ancientErr := readAncientStrict(cdb, ancientTxInfos, number); ancientErr != nil || ok {
+				return ancientData, ok, ancientErr
+			}
+		}
 		return nil, false, err
 	}
 	return data, true, nil
+}
+
+const maxHotKeyNotFoundUnwrapSteps = 64
+
+func inspectSingleCauseErrorChain(err error, budget *int) (multi []error, hasMulti bool, leaf error, truncated bool) {
+	leaf = err
+	cur := err
+	for cur != nil {
+		if *budget <= 0 {
+			return nil, false, leaf, true
+		}
+		*budget--
+		if m, ok := cur.(interface{ Unwrap() []error }); ok {
+			return m.Unwrap(), true, leaf, false
+		}
+		leaf = cur
+		wrapped, ok := cur.(interface{ Unwrap() error })
+		if !ok {
+			return nil, false, leaf, false
+		}
+		next := wrapped.Unwrap()
+		if next == nil {
+			return nil, false, leaf, false
+		}
+		cur = next
+	}
+	return nil, false, leaf, false
+}
+
+func isGenericNotFoundMessage(msg string) bool {
+	return msg == "not found" || msg == "leveldb: not found" || msg == "pebble: not found"
+}
+
+func isHotKeyNotFoundError(kv ethdb.KeyValueReader, getErr error) bool {
+	budget := maxHotKeyNotFoundUnwrapSteps
+	return isHotKeyNotFoundErrorBounded(kv, getErr, &budget)
+}
+
+func isHotKeyNotFoundErrorBounded(kv ethdb.KeyValueReader, getErr error, budget *int) bool {
+	if getErr == nil || *budget <= 0 {
+		return false
+	}
+	// Reject multi-cause joined errors (e.g. errors.Join(pebble.ErrNotFound, ioErr),
+	// raw or wrapped) unless at least one non-nil cause is present and EVERY
+	// non-nil cause independently establishes key absence within the shared
+	// traversal budget.
+	errs, hasMulti, leaf, truncated := inspectSingleCauseErrorChain(getErr, budget)
+	if truncated {
+		return false
+	}
+	if hasMulti {
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isHotKeyNotFoundErrorBounded(kv, sub, budget) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	// Single-cause chain: pass the original unmodified getErr so wrapped
+	// sentinels like cockroachdb/errors-backed pebble.ErrNotFound keep their
+	// full sentinel identity for both kv.IsKeyNotFound and errors.Is.
+	if checker, ok := kv.(interface{ IsKeyNotFound(error) bool }); ok {
+		return checker.IsKeyNotFound(getErr)
+	}
+	if errors.Is(getErr, pebble.ErrNotFound) {
+		return true
+	}
+	if isGenericNotFoundMessage(getErr.Error()) {
+		return true
+	}
+	return leaf != nil && isGenericNotFoundMessage(leaf.Error())
 }
 
 // WriteTransactionInfosRaw stores a pre-marshalled `corepb.TransactionRet`
@@ -261,27 +372,46 @@ func ReadBlockStateRootRawStrict(db ethdb.KeyValueReader, hash common.Hash) ([]b
 	if db == nil {
 		return nil, false, fmt.Errorf("rawdb: nil database during read block state root")
 	}
-	if cdb, ok := db.(*ChainDB); ok && cdb == nil {
-		return nil, false, fmt.Errorf("rawdb: nil database during read block state root")
+	var cdb *ChainDB
+	if chainDB, ok := db.(*ChainDB); ok {
+		if chainDB == nil {
+			return nil, false, fmt.Errorf("rawdb: nil database during read block state root")
+		}
+		cdb = chainDB
 	}
 	key := blockStateRootKey(hash.Bytes())
-	exists, err := db.Has(key)
-	if err != nil {
-		return nil, false, err
-	}
-	if exists {
-		data, err := db.Get(key)
+	kv := unwrapFreezerPresenceReader(db, cdb)
+	if reader, ok := kv.(interface {
+		GetWithPresence([]byte) ([]byte, bool, error)
+	}); ok {
+		data, found, err := reader.GetWithPresence(key)
 		if err != nil {
 			return nil, false, err
 		}
-		if len(data) != common.HashLength {
-			return nil, true, fmt.Errorf("rawdb: block state root %x has length %d, want %d", hash.Bytes(), len(data), common.HashLength)
+		if found {
+			if len(data) != common.HashLength {
+				return nil, true, fmt.Errorf("rawdb: block state root %x has length %d, want %d", hash.Bytes(), len(data), common.HashLength)
+			}
+			return data, true, nil
 		}
-		return data, true, nil
+	} else {
+		exists, err := db.Has(key)
+		if err != nil {
+			return nil, false, err
+		}
+		if exists {
+			data, err := db.Get(key)
+			if err != nil {
+				return nil, false, err
+			}
+			if len(data) != common.HashLength {
+				return nil, true, fmt.Errorf("rawdb: block state root %x has length %d, want %d", hash.Bytes(), len(data), common.HashLength)
+			}
+			return data, true, nil
+		}
 	}
 
-	cdb, ok := db.(*ChainDB)
-	if !ok {
+	if cdb == nil {
 		return nil, false, nil
 	}
 	num, ok, err := ReadBlockNumberStrict(cdb, hash)
@@ -347,7 +477,7 @@ func DeleteFrozenBlockRange(db ethdb.KeyValueStore, lo, hi uint64) error {
 	}
 	if batcher, ok := db.(ethdb.Batcher); ok {
 		batch := batcher.NewBatch()
-		defer batch.Reset()
+		defer batch.Close()
 		if err := deleteFrozenBlockRows(batch, lo, hi); err != nil {
 			return err
 		}
@@ -373,6 +503,78 @@ func HasHotFrozenBlockRows(db ethdb.KeyValueReader, number uint64) (block, txInf
 		return false, false, err
 	}
 	return block, txInfos, nil
+}
+
+// HasHotBlockStateRoot probes only the canonical Pebble `bsr-<hash>` row for a
+// frozen block without consulting ancient fallbacks.
+func HasHotBlockStateRoot(db ethdb.KeyValueReader, hash common.Hash) (bool, error) {
+	if db == nil {
+		return false, errors.New("rawdb: nil database while probing hot block state root")
+	}
+	return db.Has(blockStateRootKey(hash.Bytes()))
+}
+
+// ReadHotBlockStateRootRaw reads only the canonical Pebble `bsr-<hash>` row
+// without consulting ancient fallbacks. Returns (nil, false, nil) when absent
+// and fails closed if a stored hot row is not exactly 32 bytes (R25-P1-8).
+func ReadHotBlockStateRootRaw(db ethdb.KeyValueReader, hash common.Hash) ([]byte, bool, error) {
+	if db == nil {
+		return nil, false, errors.New("rawdb: nil database while reading hot block state root")
+	}
+	raw, err := db.Get(blockStateRootKey(hash.Bytes()))
+	if err != nil {
+		if isHotKeyNotFoundError(db, err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if len(raw) != common.HashLength {
+		return nil, false, fmt.Errorf("rawdb: hot block state root %s has invalid length %d, want %d", hash.Hex(), len(raw), common.HashLength)
+	}
+	return raw, true, nil
+}
+
+// FirstHotFrozenBlockInRange returns the lowest block number in [lo, hi] that
+// still has a hot `b-<num>` or `tib-<num>` row in db using two single-step
+// iterator seeks (O(log N)), allowing crash-leftover reconciliation to avoid
+// re-verifying already-swept historical prefixes (R24-P2-6).
+func FirstHotFrozenBlockInRange(db ethdb.Iteratee, lo, hi uint64) (uint64, bool, error) {
+	if db == nil {
+		return 0, false, errors.New("rawdb: nil database while scanning frozen hot range")
+	}
+	if lo > hi {
+		return 0, false, nil
+	}
+	var startBuf [8]byte
+	binary.BigEndian.PutUint64(startBuf[:], lo)
+	var (
+		best  uint64
+		found bool
+	)
+	for _, prefix := range [][]byte{blockPrefix, txInfoBlockPrefix} {
+		wantLen := len(prefix) + 8
+		it := db.NewIterator(prefix, startBuf[:])
+		for it.Next() {
+			k := it.Key()
+			if len(k) != wantLen || !bytes.HasPrefix(k, prefix) {
+				continue
+			}
+			num := binary.BigEndian.Uint64(k[len(prefix):])
+			if num >= lo && num <= hi {
+				if !found || num < best {
+					best = num
+					found = true
+				}
+			}
+			break
+		}
+		err := it.Error()
+		it.Release()
+		if err != nil {
+			return 0, false, err
+		}
+	}
+	return best, found, nil
 }
 
 func deleteFrozenBlockRanges(db ethdb.KeyValueRangeDeleter, lo, hi uint64) error {
@@ -401,6 +603,15 @@ func deleteFrozenBlockRanges(db ethdb.KeyValueRangeDeleter, lo, hi uint64) error
 // canonical TRON BlockID), preserving ReadBlockNumberStrict's ancient fallback
 // while keeping any non-standard synthetic test hashes intact.
 func DeleteFrozenBlockRangeWithStateRoots(db ethdb.KeyValueStore, lo, hi uint64, blockHashes []common.Hash) error {
+	return DeleteFrozenBlockRangeWithSelectiveStateRoots(db, lo, hi, blockHashes, blockHashes)
+}
+
+// DeleteFrozenBlockRangeWithSelectiveStateRoots removes frozen number-keyed
+// block rows (`b-<num>`, `tib-<num>`) for [lo, hi], self-identifying
+// `bh-<hash>` rows for blockHashes, and ONLY the `bsr-<hash>` rows listed in
+// stateRootHashes so blocks whose ancient state_roots entry is an empty
+// placeholder preserve any valid hot `bsr-<hash>` copy (R25-P1-8).
+func DeleteFrozenBlockRangeWithSelectiveStateRoots(db ethdb.KeyValueStore, lo, hi uint64, blockHashes []common.Hash, stateRootHashes []common.Hash) error {
 	if db == nil {
 		return errors.New("rawdb: nil database while deleting frozen block range")
 	}
@@ -412,14 +623,16 @@ func DeleteFrozenBlockRangeWithStateRoots(db ethdb.KeyValueStore, lo, hi uint64,
 	}
 	if batcher, ok := db.(ethdb.Batcher); ok {
 		batch := batcher.NewBatch()
-		defer batch.Reset()
+		defer batch.Close()
 		if err := deleteFrozenBlockRows(batch, lo, hi); err != nil {
 			return err
 		}
-		for i, hash := range blockHashes {
+		for _, hash := range stateRootHashes {
 			if err := batch.Delete(blockStateRootKey(hash.Bytes())); err != nil {
 				return err
 			}
+		}
+		for i, hash := range blockHashes {
 			if binary.BigEndian.Uint64(hash[:8]) == lo+uint64(i) {
 				if err := batch.Delete(blockHashKey(hash.Bytes())); err != nil {
 					return err
@@ -431,10 +644,12 @@ func DeleteFrozenBlockRangeWithStateRoots(db ethdb.KeyValueStore, lo, hi uint64,
 	if err := DeleteFrozenBlockRange(db, lo, hi); err != nil {
 		return err
 	}
-	for i, hash := range blockHashes {
+	for _, hash := range stateRootHashes {
 		if err := db.Delete(blockStateRootKey(hash.Bytes())); err != nil {
 			return err
 		}
+	}
+	for i, hash := range blockHashes {
 		if binary.BigEndian.Uint64(hash[:8]) == lo+uint64(i) {
 			if err := db.Delete(blockHashKey(hash.Bytes())); err != nil {
 				return err
@@ -525,7 +740,7 @@ func DeleteFrozenBlockHashesInRange(db ethdb.KeyValueStore, lo, hi uint64) (dele
 	var pending int
 	if batcher, ok := db.(ethdb.Batcher); ok {
 		batch = batcher.NewBatch()
-		defer batch.Reset()
+		defer batch.Close()
 	}
 	flush := func() error {
 		if batch == nil || pending == 0 {
@@ -573,6 +788,36 @@ func DeleteFrozenBlockHashesInRange(db ethdb.KeyValueStore, lo, hi uint64) (dele
 	return deleted, false, nil
 }
 
+// HasAnyHotBlockStateRootInRange reports whether any hot `bsr-<hash>` row
+// exists in db whose TRON BlockID big-endian height prefix lies in [lo, hi]
+// using a single O(1) prefix seek. Used by rolling block expiry so preserved
+// placeholder-backed state roots are still cleaned before ancient expiry even
+// when StageChainFreezerStateRootPrune already passed hi, while healthy
+// already-pruned segments emit zero tombstones (R26-P2-5).
+func HasAnyHotBlockStateRootInRange(db ethdb.Iteratee, lo, hi uint64) (bool, error) {
+	if db == nil || lo > hi {
+		return false, nil
+	}
+	var loBuf [8]byte
+	binary.BigEndian.PutUint64(loBuf[:], lo)
+	it := db.NewIterator(blockStateRootPrefix, loBuf[:])
+	defer it.Release()
+	if !it.Next() {
+		return false, it.Error()
+	}
+	k := it.Key()
+	if err := it.Error(); err != nil {
+		return false, err
+	}
+	if hi == math.MaxUint64 {
+		return true, nil
+	}
+	var limitBuf [4 + 8]byte
+	copy(limitBuf[:], blockStateRootPrefix)
+	binary.BigEndian.PutUint64(limitBuf[len(blockStateRootPrefix):], hi+1)
+	return bytes.Compare(k, limitBuf[:len(blockStateRootPrefix)+8]) < 0, nil
+}
+
 // DeleteFrozenBlockStateRoots removes only hash-keyed state-root rows whose
 // ancient copies are already known durable. It is used to incrementally clean
 // bsr- rows left by freezer versions that predate the combined freezer delete
@@ -586,7 +831,7 @@ func DeleteFrozenBlockStateRoots(db ethdb.KeyValueStore, blockHashes []common.Ha
 	}
 	if batcher, ok := db.(ethdb.Batcher); ok {
 		batch := batcher.NewBatch()
-		defer batch.Reset()
+		defer batch.Close()
 		for _, hash := range blockHashes {
 			if err := batch.Delete(blockStateRootKey(hash.Bytes())); err != nil {
 				return err

@@ -548,6 +548,7 @@ func deleteCommitmentBranchesByPointScan(db commitmentBranchStore, prefix []byte
 func deleteCommitmentBranchKeys(db commitmentBranchStore, keys [][]byte) error {
 	if batcher, ok := db.(ethdb.Batcher); ok {
 		batch := batcher.NewBatch()
+		defer batch.Close()
 		for _, key := range keys {
 			if err := batch.Delete(key); err != nil {
 				return err

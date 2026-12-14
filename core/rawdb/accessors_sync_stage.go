@@ -194,7 +194,20 @@ func WriteSyncStagedBlockRawIDAndProgress(db ethdb.KeyValueStore, id types.Block
 			return result
 		}
 	}
-	return writeSyncStagedBlockDataAndProgress(db, result, append([]byte(nil), raw...))
+	return writeSyncStagedBlockDataAndProgress(db, result, raw)
+}
+
+func newHotSyncStageBatch(db ethdb.KeyValueStore, hotSize int) ethdb.Batch {
+	target := db
+	if cdb, ok := db.(*ChainDB); ok && cdb != nil && cdb.KeyValueStore != nil {
+		target = cdb.KeyValueStore
+	}
+	if splitter, ok := target.(interface {
+		NewSplitBatchWithSize(hotSize, historySize int) ethdb.Batch
+	}); ok {
+		return splitter.NewSplitBatchWithSize(hotSize, 0)
+	}
+	return db.NewBatchWithSize(hotSize)
 }
 
 func writeSyncStagedBlockDataAndProgress(db ethdb.KeyValueStore, result SyncStagedBlockWriteResult, data []byte) SyncStagedBlockWriteResult {
@@ -234,8 +247,8 @@ func writeSyncStagedBlockDataAndProgress(db ethdb.KeyValueStore, result SyncStag
 			return result
 		}
 	}
-	batch := db.NewBatchWithSize(len(data) + 8 + common.HashLength)
-	defer batch.Reset()
+	batch := newHotSyncStageBatch(db, len(data)+64+common.HashLength)
+	defer batch.Close()
 	if err := batch.Put(syncStagedBlockKey(result.Number), data); err != nil {
 		result.StageError = err
 		return result
@@ -376,7 +389,7 @@ func DeleteSyncStagedBlockBatch(db ethdb.KeyValueWriter, blocks []SyncStagedBloc
 	}
 	if batcher, ok := db.(ethdb.Batcher); ok {
 		batch := batcher.NewBatchWithSize(len(blocks) * 8)
-		defer batch.Reset()
+		defer batch.Close()
 		enqueued := make([]SyncStagedBlockDelete, 0, len(blocks))
 		for _, block := range blocks {
 			if err := batch.Delete(syncStagedBlockKey(block.Number)); err != nil {
@@ -481,7 +494,7 @@ func writeSyncImportProgressBatch(db interface {
 	}
 	if batcher, ok := db.(ethdb.Batcher); ok {
 		batch := batcher.NewBatchWithSize((len(deletes) + len(progress) + 1) * 8)
-		defer batch.Reset()
+		defer batch.Close()
 		enqueuedDeletes := make([]SyncStagedBlockDelete, 0, len(deletes))
 		for _, block := range deletes {
 			if err := batch.Delete(syncStagedBlockKey(block.Number)); err != nil {
@@ -945,7 +958,7 @@ func deleteSyncStagedBlockRange(db ethdb.KeyValueStore, start, end []byte, delet
 		return plan.Deleted, err
 	}
 	batch := db.NewBatchWithSize(len(start) + len(end))
-	defer batch.Reset()
+	defer batch.Close()
 	if err := plan.appendTo(batch); err != nil {
 		return 0, err
 	}
@@ -990,7 +1003,7 @@ func PruneSyncStagedBlocksFrom(db ethdb.KeyValueStore, blockNum uint64, lastRest
 		return result, nil
 	}
 	batch := db.NewBatchWithSize(len(plan.Start) + len(plan.End) + 8 + common.HashLength)
-	defer batch.Reset()
+	defer batch.Close()
 	if err := plan.appendTo(batch); err != nil {
 		return result, err
 	}
@@ -1042,7 +1055,7 @@ func ResetSyncStagedBodies(db ethdb.KeyValueStore) SyncStagedResetResult {
 		return result
 	}
 	batch := db.NewBatchWithSize(len(plan.Start) + len(plan.End) + 2*8)
-	defer batch.Reset()
+	defer batch.Close()
 	if err := plan.appendTo(batch); err != nil {
 		result.StagedDeleteError = err
 	}

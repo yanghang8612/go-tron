@@ -49,7 +49,7 @@ func (m *HistoryStagingManager) ClearCertifiedSourceRange(ctx context.Context, b
 		return ErrHistoryStagingResetting
 	}
 	batch := m.hot.NewBatch()
-	defer batch.Reset()
+	defer batch.Close()
 	var pending, work uint64
 	flush := func() error {
 		if pending == 0 {
@@ -139,7 +139,7 @@ func (m *HistoryStagingManager) ClearCertifiedSourceRange(ctx context.Context, b
 		return ErrHistoryStagingConflict
 	}
 	finish := m.hot.NewBatch()
-	defer finish.Reset()
+	defer finish.Close()
 	for block := from; block <= to; block++ {
 		if err := DeleteHistoryStagingBlockComplete(finish, route.Epoch, block); err != nil {
 			m.routeMu.Unlock()

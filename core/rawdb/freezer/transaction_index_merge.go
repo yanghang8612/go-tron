@@ -71,10 +71,10 @@ func CompactTransactionIndexBoundedContext(ctx context.Context, ancientDir strin
 }
 
 func compactTransactionIndexContext(ctx context.Context, ancientDir string, maxRows uint64) (transactionIndexMergeOutcome, bool, error) {
-	return compactTransactionIndexWithVersionsContext(ctx, ancientDir, maxRows, nil)
+	return compactTransactionIndexWithVersionsContext(ctx, ancientDir, maxRows, nil, nil)
 }
 
-func compactTransactionIndexWithVersionsContext(ctx context.Context, ancientDir string, maxRows uint64, knownVersions []uint32) (transactionIndexMergeOutcome, bool, error) {
+func compactTransactionIndexWithVersionsContext(ctx context.Context, ancientDir string, maxRows uint64, knownVersions []uint32, publishWrap func(func() error) error) (transactionIndexMergeOutcome, bool, error) {
 	var zero transactionIndexMergeOutcome
 	if ctx == nil {
 		ctx = context.Background()
@@ -145,7 +145,17 @@ func compactTransactionIndexWithVersionsContext(ctx context.Context, ancientDir 
 	if err != nil {
 		return zero, false, err
 	}
-	mergedDecl, err := publishTransactionIndexMergeContext(ctx, ancientDir, result, mergeAt, leftDecl, rightDecl)
+	var mergedDecl transactionIndexManifestRun
+	publish := func() error {
+		var pubErr error
+		mergedDecl, pubErr = publishTransactionIndexMergeContext(ctx, ancientDir, result, mergeAt, leftDecl, rightDecl)
+		return pubErr
+	}
+	if publishWrap != nil {
+		err = publishWrap(publish)
+	} else {
+		err = publish()
+	}
 	if err != nil {
 		return zero, false, err
 	}
@@ -418,25 +428,63 @@ func buildOrRecoverMergedTransactionIndexContext(ctx context.Context, path strin
 		ctx = context.Background()
 	}
 	prefixBits := mergedTransactionIndexPrefixBits(left, right)
+	expectedRows := left.Rows() + right.Rows()
+	needReplace := false
 	if run, err := OpenTransactionIndexRun(path); err == nil {
-		defer run.Close()
-		if run.StartBlock() != left.StartBlock() || run.EndBlock() != right.EndBlock() ||
-			run.PrefixBits() != prefixBits || run.Rows() != left.Rows()+right.Rows() {
-			return TransactionIndexBuildResult{}, fmt.Errorf("transaction index merge: existing run %q has incompatible metadata", path)
+		// Require the current output version (V3): V3 inputs retain only the top
+		// 64 hash bits, which cannot verify the 72-bit fingerprints stored in a
+		// legacy V2 run. Any unpublished legacy file is removed and rebuilt as V3.
+		canRecover := run.Version() == transactionIndexVersion &&
+			run.StartBlock() == left.StartBlock() &&
+			run.EndBlock() == right.EndBlock() &&
+			run.PrefixBits() == prefixBits &&
+			run.Rows() == expectedRows
+		if canRecover {
+			if err := run.VerifyContext(ctx); err != nil {
+				_ = run.Close()
+				if ctx.Err() != nil {
+					return TransactionIndexBuildResult{}, ctx.Err()
+				}
+				canRecover = false
+			}
 		}
-		if err := run.VerifyContext(ctx); err != nil {
-			return TransactionIndexBuildResult{}, fmt.Errorf("transaction index merge: verify existing run: %w", err)
+		if canRecover {
+			matchErr := verifyRecoveredTransactionIndexRunMatchesIterator(ctx, run, expectedRows, mergeTransactionIndexIterator(left, right), nil)
+			if matchErr == nil {
+				syncErr := v2ReconcileSyncDir(filepath.Dir(path))
+				res := TransactionIndexBuildResult{
+					Path:       path,
+					Rows:       run.Rows(),
+					StartBlock: run.StartBlock(),
+					EndBlock:   run.EndBlock(),
+					PrefixBits: run.PrefixBits(),
+					FileBytes:  run.Size(),
+				}
+				_ = run.Close()
+				if syncErr != nil {
+					return TransactionIndexBuildResult{}, fmt.Errorf("transaction index merge: sync recovered runs directory: %w", syncErr)
+				}
+				return res, nil
+			}
+			_ = run.Close()
+			if !errors.Is(matchErr, errRecoveredTransactionIndexMismatch) {
+				return TransactionIndexBuildResult{}, matchErr
+			}
+			needReplace = true
+		} else {
+			_ = run.Close()
+			needReplace = true
 		}
-		return TransactionIndexBuildResult{
-			Path:       path,
-			Rows:       run.Rows(),
-			StartBlock: run.StartBlock(),
-			EndBlock:   run.EndBlock(),
-			PrefixBits: run.PrefixBits(),
-			FileBytes:  run.Size(),
-		}, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return TransactionIndexBuildResult{}, err
+		if ctx.Err() != nil {
+			return TransactionIndexBuildResult{}, ctx.Err()
+		}
+		needReplace = true
+	}
+	if needReplace {
+		if err := removeUnpublishedTransactionIndexRun(path); err != nil {
+			return TransactionIndexBuildResult{}, err
+		}
 	}
 	return BuildTransactionIndexRun(path, TransactionIndexBuildOptions{
 		Context:    ctx,
@@ -560,6 +608,9 @@ func publishTransactionIndexMergeContext(ctx context.Context, ancientDir string,
 	base := filepath.Join(ancientDir, transactionIndexDirectoryName)
 	if err := verifyTransactionIndexBuildResultContext(ctx, ancientDir, result); err != nil {
 		return zero, err
+	}
+	if err := v2ReconcileSyncDir(filepath.Dir(result.Path)); err != nil {
+		return zero, fmt.Errorf("transaction index merge: sync runs directory: %w", err)
 	}
 	manifest, err := readTransactionIndexManifest(base)
 	if err != nil {

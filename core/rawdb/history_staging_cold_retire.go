@@ -77,7 +77,7 @@ func (m *HistoryStagingManager) RetireQuarantinedColdRefs(ctx context.Context, m
 		return 0, false, ErrHistoryStagingConflict
 	}
 	batch := m.hot.NewBatch()
-	defer batch.Reset()
+	defer batch.Close()
 	var deleted, scanned uint64
 	prefixes := [][]byte{historyStagingColdRefPrefix, historyStagingClaimColdRefPrefix}
 	for cursor.Phase < 2 && scanned < maxRows {

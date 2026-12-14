@@ -65,7 +65,7 @@ func (m *HistoryStagingManager) ClearQuarantinedTargetEpoch(ctx context.Context,
 	it := m.stage.NewIterator(prefix, cursor.After)
 	defer it.Release()
 	batch := m.stage.NewBatch()
-	defer batch.Reset()
+	defer batch.Close()
 	var rows, work uint64
 	for it.Next() {
 		if err := ctx.Err(); err != nil {

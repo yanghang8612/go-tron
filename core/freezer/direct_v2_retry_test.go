@@ -129,12 +129,26 @@ func TestDirectV2RetryDoesNotSchedulePrunedLegacySource(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, err := f.MigrateV2(rawdbfreezer.V2MigrationOptions{Tables: []string{rawdbAncientBlocks, rawdbAncientTxInfos, rawdbAncientStateRoots}, SegmentBlocks: 2, FrameBlocks: 1, MaxSegments: 1, Online: true}); err != nil {
+		if err := f.Sync(); err != nil {
 			t.Fatal(err)
 		}
+		// Valid reopenable pruned-source state: V2Coverage == 0 while V1Tail == 3.
 		if _, err := f.TruncateTail(3); err != nil {
 			t.Fatal(err)
 		}
+		dir, err := f.AncientDatadir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := rawdbfreezer.NewFreezer(dir, "", false, 2049, FreezerTableSet())
+		if err != nil {
+			t.Fatalf("reopen pruned legacy source freezer: %v", err)
+		}
+		t.Cleanup(func() { _ = reopened.Close() })
+		r.freezer = wrapFreezer(reopened)
 		r.Start()
 		defer r.Stop()
 		synctest.Wait()

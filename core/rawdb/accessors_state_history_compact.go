@@ -37,6 +37,76 @@ func StateHistoryPostingV4KeyspaceBounds() (postingV4Start, postingV4Limit []byt
 	return append([]byte(nil), stateChangePostingV4Prefix...), prefixUpperBound(stateChangePostingV4Prefix)
 }
 
+// StateHistoryPostingV4EpochRangeBounds returns the half-open key range
+// [epochStartKey, epochEndKey) for the v4 posting epoch range
+// [startEpoch, endEpochExclusive). When endEpochExclusive exceeds
+// stateChangePostingMaxEpoch, limit is capped at the v4 namespace upper bound.
+func StateHistoryPostingV4EpochRangeBounds(startEpoch, endEpochExclusive uint64) ([]byte, []byte, error) {
+	if startEpoch >= endEpochExclusive {
+		return nil, nil, fmt.Errorf("state history: v4 posting start epoch %d must be < end epoch %d", startEpoch, endEpochExclusive)
+	}
+	if startEpoch > stateChangePostingMaxEpoch {
+		return nil, nil, fmt.Errorf("state history: v4 posting start epoch %d exceeds max epoch %d", startEpoch, stateChangePostingMaxEpoch)
+	}
+	start := stateChangePostingV4EpochPrefix(startEpoch)
+	var limit []byte
+	if endEpochExclusive > stateChangePostingMaxEpoch {
+		limit = prefixUpperBound(stateChangePostingV4Prefix)
+	} else {
+		limit = stateChangePostingV4EpochPrefix(endEpochExclusive)
+	}
+	return start, limit, nil
+}
+
+// StateHistoryPostingV4EpochCompactSlice returns one bounded schema-backed
+// compaction slice covering exactly [startEpoch, endEpochExclusive).
+func StateHistoryPostingV4EpochCompactSlice(startEpoch, endEpochExclusive uint64) (PhysicalSpaceRange, error) {
+	start, limit, err := StateHistoryPostingV4EpochRangeBounds(startEpoch, endEpochExclusive)
+	if err != nil {
+		return PhysicalSpaceRange{}, err
+	}
+	return PhysicalSpaceRange{
+		Name:  "state_change_posting_v4",
+		Start: start,
+		End:   limit,
+	}, nil
+}
+
+// StateHistoryPostingV4EpochCompactSlices returns disjoint per-epoch compaction
+// slices covering [startEpoch, endEpochExclusive) strictly within the v4
+// posting keyspace so online compaction reclaims dropped epochs without
+// rewriting live retained epochs.
+func StateHistoryPostingV4EpochCompactSlices(startEpoch, endEpochExclusive uint64) ([]PhysicalSpaceRange, error) {
+	if startEpoch >= endEpochExclusive {
+		return nil, fmt.Errorf("state history: v4 posting start epoch %d must be < end epoch %d", startEpoch, endEpochExclusive)
+	}
+	if startEpoch > stateChangePostingMaxEpoch {
+		return nil, fmt.Errorf("state history: v4 posting start epoch %d exceeds max epoch %d", startEpoch, stateChangePostingMaxEpoch)
+	}
+	cappedEnd := endEpochExclusive
+	if cappedEnd > stateChangePostingMaxEpoch+1 {
+		cappedEnd = stateChangePostingMaxEpoch + 1
+	}
+	count := cappedEnd - startEpoch
+	const maxPerEpochSlices = 1024
+	if count > maxPerEpochSlices {
+		slice, err := StateHistoryPostingV4EpochCompactSlice(startEpoch, cappedEnd)
+		if err != nil {
+			return nil, err
+		}
+		return []PhysicalSpaceRange{slice}, nil
+	}
+	slices := make([]PhysicalSpaceRange, 0, int(count))
+	for epoch := startEpoch; epoch < cappedEnd; epoch++ {
+		slice, err := StateHistoryPostingV4EpochCompactSlice(epoch, epoch+1)
+		if err != nil {
+			return nil, err
+		}
+		slices = append(slices, slice)
+	}
+	return slices, nil
+}
+
 // IsValidStateHistoryPostingCompactRange reports whether [start, limit) is a
 // non-empty half-open key range strictly contained within the v3 posting, v4
 // posting, or key-directory keyspace.

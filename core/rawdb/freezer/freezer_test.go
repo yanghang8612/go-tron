@@ -608,33 +608,36 @@ func TestFreezerOpenRepairsTableCardinalityMismatch(t *testing.T) {
 			metrics.DefaultRegistry.Unregister(metricPrefix + suffix)
 		}
 	})
-	rawOnly := map[string]TableConfig{"raw": {NoSnappy: true}}
 	allTables := map[string]TableConfig{"raw": {NoSnappy: true}, "cmp": {NoSnappy: true}}
 
-	empty, err := NewFreezer(dir, namespace, false, 2049, allTables)
+	// Simulate same-family crash divergence: write 5 synced items to both
+	// tables of allTables, then rewind only cmp back to 0 before closing so
+	// raw=5 and cmp=0 while preserving durable v1-tables.json = ["cmp","raw"].
+	f, err := NewFreezer(dir, namespace, false, 2049, allTables)
 	if err != nil {
-		t.Fatalf("NewFreezer empty all-tables: %v", err)
-	}
-	if err := empty.Close(); err != nil {
-		t.Fatalf("close empty all-tables: %v", err)
-	}
-
-	f, err := NewFreezer(dir, namespace, false, 2049, rawOnly)
-	if err != nil {
-		t.Fatalf("NewFreezer raw-only: %v", err)
+		t.Fatalf("NewFreezer all-tables: %v", err)
 	}
 	if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
 		for i := uint64(0); i < 5; i++ {
 			if err := op.AppendRaw("raw", i, getChunk(32, int(i))); err != nil {
 				return err
 			}
+			if err := op.AppendRaw("cmp", i, getChunk(32, int(i))); err != nil {
+				return err
+			}
 		}
 		return nil
 	}); err != nil {
-		t.Fatalf("modify raw-only: %v", err)
+		t.Fatalf("modify all-tables: %v", err)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatalf("sync all-tables: %v", err)
+	}
+	if err := f.tables["cmp"].truncateHead(0); err != nil {
+		t.Fatalf("simulate lagging cmp table: %v", err)
 	}
 	if err := f.Close(); err != nil {
-		t.Fatalf("close raw-only: %v", err)
+		t.Fatalf("close diverged freezer: %v", err)
 	}
 
 	reopened, err := NewFreezer(dir, namespace, false, 2049, allTables)
@@ -722,33 +725,33 @@ func TestFreezerOpenRepairsTableCardinalityMismatch(t *testing.T) {
 func TestFreezerReadonlyRejectsTableCardinalityMismatch(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	rawOnly := map[string]TableConfig{"raw": {NoSnappy: true}}
 	allTables := map[string]TableConfig{"raw": {NoSnappy: true}, "cmp": {NoSnappy: true}}
 
-	empty, err := NewFreezer(dir, "", false, 2049, allTables)
+	f, err := NewFreezer(dir, "", false, 2049, allTables)
 	if err != nil {
-		t.Fatalf("NewFreezer empty all-tables: %v", err)
-	}
-	if err := empty.Close(); err != nil {
-		t.Fatalf("close empty all-tables: %v", err)
-	}
-
-	f, err := NewFreezer(dir, "", false, 2049, rawOnly)
-	if err != nil {
-		t.Fatalf("NewFreezer raw-only: %v", err)
+		t.Fatalf("NewFreezer all-tables: %v", err)
 	}
 	if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
 		for i := uint64(0); i < 3; i++ {
 			if err := op.AppendRaw("raw", i, getChunk(32, int(i))); err != nil {
 				return err
 			}
+			if err := op.AppendRaw("cmp", i, getChunk(32, int(i))); err != nil {
+				return err
+			}
 		}
 		return nil
 	}); err != nil {
-		t.Fatalf("modify raw-only: %v", err)
+		t.Fatalf("modify all-tables: %v", err)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatalf("sync all-tables: %v", err)
+	}
+	if err := f.tables["cmp"].truncateHead(0); err != nil {
+		t.Fatalf("simulate lagging cmp table: %v", err)
 	}
 	if err := f.Close(); err != nil {
-		t.Fatalf("close raw-only: %v", err)
+		t.Fatalf("close diverged freezer: %v", err)
 	}
 
 	if _, err := NewFreezer(dir, "", true, 2049, allTables); err == nil {

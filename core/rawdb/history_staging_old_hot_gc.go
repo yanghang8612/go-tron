@@ -75,7 +75,7 @@ func (m *HistoryStagingManager) RetireQuarantinedHotMetadata(ctx context.Context
 	}
 	prefixes := [][]byte{historyStagingBlockCompletePrefix, historyStagingColdBindingPrefix, historyStagingClaimPrefix, historyStagingRoutePrefix}
 	batch := m.hot.NewBatch()
-	defer batch.Reset()
+	defer batch.Close()
 	var scanned, work, deleted uint64
 	for cursor.Phase < 4 && scanned < maxRows {
 		prefix := prefixes[cursor.Phase]

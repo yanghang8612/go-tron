@@ -1691,39 +1691,10 @@ func ReadFirstStateDomainChangeByKeyBlockRangeContext(ctx context.Context, db St
 	latestKey, hasLatestKey := stateDomainChangeLatestKeyByKey(flatDomain, owner, generation, domain, key)
 
 	scanPostingRange := func(startBlock, endBlock uint64) (*StateDomainChange, bool, error) {
-		var skippedTxWindow bool
-		cur := startBlock
-		for cur <= endBlock {
-			blockNum, ok, err := firstStateDomainChangeBlockByKeyRangeContext(ctx, db, cur, endBlock, flatDomain, owner, generation, domain, key)
-			if err != nil {
-				return nil, skippedTxWindow, err
-			}
-			if !ok {
-				break
-			}
-			var first *StateDomainChange
-			if err := IterateStateDomainChangesContext(ctx, db, blockNum, func(change *StateDomainChange) (bool, error) {
-				if !stateDomainChangeMatchesKey(change, flatDomain, owner, generation, domain, key) {
-					return true, nil
-				}
-				if !stateDomainChangeInTxWindow(change, targetTxNum, headTxNum) {
-					skippedTxWindow = true
-					return true, nil
-				}
-				first = cloneStateDomainChange(change)
-				return false, nil
-			}); err != nil {
-				return nil, skippedTxWindow, err
-			}
-			if first != nil {
-				return first, skippedTxWindow, nil
-			}
-			if blockNum == ^uint64(0) {
-				break
-			}
-			cur = blockNum + 1
+		if !hasLatestKey || startBlock > endBlock {
+			return nil, false, nil
 		}
-		return nil, skippedTxWindow, nil
+		return firstStateDomainChangeInPostingRangeContext(ctx, db, latestKey, startBlock, endBlock, targetTxNum, headTxNum, flatDomain, owner, generation, domain, key)
 	}
 
 	if hasView && view.hotCache != nil && view.solidBlock > 0 && hasLatestKey && fromBlock <= indexedHead {
@@ -2013,6 +1984,59 @@ func stateHistoryUnboundedIndexedHead(db StateKVHistoryReader, targetTxNum uint6
 		return indexedHead, true, false, nextAfterSkipped, nil
 	}
 	return indexedHead, true, true, 0, nil
+}
+
+// firstStateDomainChangeInPostingRangeContext performs a single-pass posting
+// candidate lookup and changeset extraction under an already-acquired history
+// read view. Each candidate block is decoded once: the authoritative
+// reconstructed latest key rejects SHA-256 hash collisions, out-of-window
+// matches set skippedTxWindow (preserving solid-posting cache safety), and the
+// first match in (targetTxNum, headTxNum] is cloned and returned immediately.
+func firstStateDomainChangeInPostingRangeContext(
+	ctx context.Context,
+	db StateKVHistoryReader,
+	latestKey []byte,
+	startBlock, endBlock uint64,
+	targetTxNum, headTxNum uint64,
+	flatDomain StateFlatDomain,
+	owner common.Address,
+	generation uint64,
+	domain kvdomains.KVDomain,
+	key []byte,
+) (*StateDomainChange, bool, error) {
+	if len(latestKey) == 0 || startBlock > endBlock {
+		return nil, false, nil
+	}
+	var (
+		first           *StateDomainChange
+		skippedTxWindow bool
+		candidateBuf    = make([]byte, 0, len(latestKey)+16)
+	)
+	err := iterateStateChangePostingCandidatesContext(ctx, db, latestKey, startBlock, endBlock, func(blockNum uint64) (bool, error) {
+		if err := IterateStateDomainChangesContext(ctx, db, blockNum, func(change *StateDomainChange) (bool, error) {
+			var keyErr error
+			candidateBuf, keyErr = appendStateDomainChangeLatestKey(candidateBuf[:0], change)
+			if keyErr != nil {
+				return false, keyErr
+			}
+			if !bytes.Equal(candidateBuf, latestKey) || !stateDomainChangeMatchesKey(change, flatDomain, owner, generation, domain, key) {
+				return true, nil
+			}
+			if !stateDomainChangeInTxWindow(change, targetTxNum, headTxNum) {
+				skippedTxWindow = true
+				return true, nil
+			}
+			first = cloneStateDomainChange(change)
+			return false, nil
+		}); err != nil {
+			return false, err
+		}
+		return first == nil, nil
+	})
+	if err != nil {
+		return nil, skippedTxWindow, err
+	}
+	return first, skippedTxWindow, nil
 }
 
 func firstStateDomainChangeBlockByKeyRangeContext(ctx context.Context, db ethdb.Iteratee, fromBlock, toBlock uint64, flatDomain StateFlatDomain, owner common.Address, generation uint64, domain kvdomains.KVDomain, key []byte) (uint64, bool, error) {

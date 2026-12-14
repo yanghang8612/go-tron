@@ -15,3 +15,7 @@ package freezer
 func syncDir(name string) error {
 	return nil
 }
+
+func isReadOnlyFSErr(error) bool {
+	return false
+}

@@ -11,16 +11,19 @@
 package freezer
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 )
 
+var atomicRenameSyncDir = syncDir
+
 func atomicRename(src, dest string) error {
 	if err := os.Rename(src, dest); err != nil {
 		return err
 	}
-	return syncDir(filepath.Dir(src))
+	return atomicRenameSyncDir(filepath.Dir(src))
 }
 
 // copyFrom copies data from 'srcPath' at offset 'offset' into 'destPath'.
@@ -60,10 +63,13 @@ func copyFrom(srcPath, destPath string, offset uint64, before func(f *os.File) e
 		return err
 	}
 	// io.Copy uses 32K buffer internally.
-	_, err = io.Copy(f, src)
+	copied, err := io.Copy(f, src)
 	if err != nil {
 		src.Close()
 		return err
+	}
+	if copied > 0 {
+		v1IndexCopyBytesTotal.Add(uint64(copied))
 	}
 	// Rename the temporary file to the specified dest name.
 	// src may be same as dest, so needs to be closed before
@@ -85,10 +91,19 @@ func copyFrom(srcPath, destPath string, offset uint64, before func(f *os.File) e
 
 // reset atomically replaces the file at the given path with the provided content.
 func reset(path string, content []byte) error {
+	_, err := resetWithRenamed(path, content)
+	return err
+}
+
+// resetWithRenamed atomically replaces path with content and additionally
+// reports whether os.Rename succeeded before any subsequent directory-sync
+// error, so callers can distinguish pre-rename failures (disk untouched) from
+// post-rename durability uncertainty.
+func resetWithRenamed(path string, content []byte) (bool, error) {
 	// Create a temp file in the same dir where we want it to wind up
 	f, err := os.CreateTemp(filepath.Dir(path), "*")
 	if err != nil {
-		return err
+		return false, err
 	}
 	fname := f.Name()
 
@@ -103,18 +118,21 @@ func reset(path string, content []byte) error {
 	// Write the content into the temp file
 	_, err = f.Write(content)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Permanently persist the content into disk
 	if err := f.Sync(); err != nil {
-		return err
+		return false, err
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return false, err
 	}
 	f = nil
 
-	return atomicRename(fname, path)
+	if err := os.Rename(fname, path); err != nil {
+		return false, err
+	}
+	return true, atomicRenameSyncDir(filepath.Dir(fname))
 }
 
 // openFreezerFileForAppend opens a freezer table file and seeks to the end.
@@ -143,10 +161,23 @@ func openFreezerFileTruncated(filename string) (*os.File, error) {
 	return os.OpenFile(filename, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
 }
 
-// truncateFreezerFile resizes a freezer table file and seeks to the end.
+// truncateFreezerFile shortens a freezer table file to size and seeks to the
+// end. It never extends a shorter file with zero bytes.
 func truncateFreezerFile(file *os.File, size int64) error {
-	if err := file.Truncate(size); err != nil {
+	if size < 0 {
+		return fmt.Errorf("freezer file %s cannot truncate to negative size %d", file.Name(), size)
+	}
+	stat, err := file.Stat()
+	if err != nil {
 		return err
+	}
+	if size > stat.Size() {
+		return fmt.Errorf("freezer file %s cannot extend short file (%d bytes < target %d)", file.Name(), stat.Size(), size)
+	}
+	if size < stat.Size() {
+		if err := file.Truncate(size); err != nil {
+			return err
+		}
 	}
 	// Seek to end for append
 	if _, err := file.Seek(0, io.SeekEnd); err != nil {

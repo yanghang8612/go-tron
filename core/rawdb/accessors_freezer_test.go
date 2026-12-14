@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -1199,5 +1200,66 @@ func TestReadBlockRawStrictRetriesAncientAfterConcurrentHotDelete(t *testing.T) 
 	got, ok, err := ReadBlockRawStrict(cdb, 42)
 	if err != nil || !ok || !bytes.Equal(got, raw) {
 		t.Fatalf("ReadBlockRawStrict during concurrent freeze = len %d ok=%v err=%v, want len %d ok=true", len(got), ok, err, len(raw))
+	}
+}
+
+func TestHasAnyHotBlockStateRootInRange(t *testing.T) {
+	t.Parallel()
+	db := NewMemoryDatabase()
+
+	if has, err := HasAnyHotBlockStateRootInRange(nil, 1, 7); err != nil || has {
+		t.Fatalf("nil db = (%v, %v), want (false, nil)", has, err)
+	}
+	if has, err := HasAnyHotBlockStateRootInRange(db, 8, 7); err != nil || has {
+		t.Fatalf("lo>hi = (%v, %v), want (false, nil)", has, err)
+	}
+	if has, err := HasAnyHotBlockStateRootInRange(db, 1, 7); err != nil || has {
+		t.Fatalf("empty db = (%v, %v), want (false, nil)", has, err)
+	}
+
+	makeHash := func(num uint64, tag byte) common.Hash {
+		var h common.Hash
+		binary.BigEndian.PutUint64(h[:8], num)
+		h[31] = tag
+		return h
+	}
+	root := common.HexToHash("0x1111111111111111111111111111111111111111111111111111111111111111")
+	// Genesis #0 (below [1,7]) and block #16 (above [1,7]) must not match [1,7].
+	if err := WriteBlockStateRoot(db, makeHash(0, 1), root); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteBlockStateRoot(db, makeHash(16, 1), root); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := HasAnyHotBlockStateRootInRange(db, 1, 7); err != nil || has {
+		t.Fatalf("only #0 and #16 present: [1,7] = (%v, %v), want (false, nil)", has, err)
+	}
+	if has, err := HasAnyHotBlockStateRootInRange(db, 0, 0); err != nil || !has {
+		t.Fatalf("genesis boundary [0,0] = (%v, %v), want (true, nil)", has, err)
+	}
+	if has, err := HasAnyHotBlockStateRootInRange(db, 16, math.MaxUint64); err != nil || !has {
+		t.Fatalf("max boundary [16,MaxUint64] = (%v, %v), want (true, nil)", has, err)
+	}
+
+	// Add preserved placeholder root at block 3 inside [1,7].
+	h3 := makeHash(3, 0xaa)
+	if err := WriteBlockStateRoot(db, h3, root); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := HasAnyHotBlockStateRootInRange(db, 1, 7); err != nil || !has {
+		t.Fatalf("with block #3 present: [1,7] = (%v, %v), want (true, nil)", has, err)
+	}
+	if has, err := HasAnyHotBlockStateRootInRange(db, 3, 3); err != nil || !has {
+		t.Fatalf("exact [3,3] = (%v, %v), want (true, nil)", has, err)
+	}
+	if has, err := HasAnyHotBlockStateRootInRange(db, 4, 7); err != nil || has {
+		t.Fatalf("above #3 [4,7] = (%v, %v), want (false, nil)", has, err)
+	}
+	// Delete block 3 -> range returns false again while genesis #0 and #16 stay intact.
+	if err := DeleteFrozenBlockStateRoots(db, []common.Hash{h3}); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := HasAnyHotBlockStateRootInRange(db, 1, 7); err != nil || has {
+		t.Fatalf("after deleting #3: [1,7] = (%v, %v), want (false, nil)", has, err)
 	}
 }

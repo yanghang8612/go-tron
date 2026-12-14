@@ -92,7 +92,7 @@ func (m *HistoryStagingManager) CompleteResetIntent(ctx context.Context, intent 
 		return err
 	}
 	batch := m.hot.NewBatch()
-	defer batch.Reset()
+	defer batch.Close()
 	if err := writeHistoryStagingValue(batch, historyStagingResetIntentKey, intent); err != nil {
 		m.routeMu.Unlock()
 		return err
@@ -163,7 +163,7 @@ func (m *HistoryStagingManager) WriteReplaySourceRoutes(ctx context.Context, epo
 		return ErrHistoryStagingConflict
 	}
 	batch := m.hot.NewBatch()
-	defer batch.Reset()
+	defer batch.Close()
 	for bucket := fromBucket; bucket <= toBucket; bucket++ {
 		if route, present, err := m.ReadRoute(bucket); err != nil {
 			m.routeMu.Unlock()

@@ -77,7 +77,7 @@ func (m *HistoryStagingManager) AdoptClaim(ctx context.Context, claim HistorySta
 		route.ColdBindingEpoch = previous.ColdBindingEpoch
 	}
 	batch := m.hot.NewBatch()
-	defer batch.Reset()
+	defer batch.Close()
 	if err := writeHistoryStagingValue(batch, historyStagingBucketKey(historyStagingRoutePrefix, claim.Bucket), route); err != nil {
 		m.routeMu.Unlock()
 		return zero, err
@@ -139,7 +139,7 @@ func (m *HistoryStagingManager) ClearSource(ctx context.Context, claim HistorySt
 		return err
 	}
 	batch := m.hot.NewBatch()
-	defer batch.Reset()
+	defer batch.Close()
 	var pending, work uint64
 	flush := func() error {
 		if pending == 0 {
@@ -261,7 +261,7 @@ func (m *HistoryStagingManager) ClearSource(ctx context.Context, claim HistorySt
 	}
 	current.SourceCleared = true
 	finish := m.hot.NewBatch()
-	defer finish.Reset()
+	defer finish.Close()
 	if err := writeHistoryStagingValue(finish, historyStagingBucketKey(historyStagingRoutePrefix, claim.Bucket), current); err != nil {
 		m.routeMu.Unlock()
 		return err

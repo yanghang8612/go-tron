@@ -14,10 +14,15 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"time"
 
 	"github.com/golang/snappy"
 )
+
+var freezerBatchIndexWrite = func(f *os.File, b []byte) (int, error) {
+	return f.Write(b)
+}
 
 // ErrUnknownTable is returned if the user attempts to read from or write to
 // a table that is not tracked by the freezer. Exported so the parent rawdb
@@ -71,9 +76,18 @@ func (batch *freezerBatch) reset() {
 	}
 }
 
+func (batch *freezerBatch) setBeforeEagerCommit(fn func() error) {
+	for _, tb := range batch.tables {
+		tb.beforeEagerCommit = fn
+	}
+}
+
 // commit is called at the end of a write operation and
 // writes all remaining data to tables.
 func (batch *freezerBatch) commit() (item uint64, writeSize int64, err error) {
+	if len(batch.tables) == 0 {
+		return 0, 0, nil
+	}
 	// Check that count agrees on all batches.
 	item = uint64(math.MaxUint64)
 	for name, tb := range batch.tables {
@@ -97,11 +111,12 @@ func (batch *freezerBatch) commit() (item uint64, writeSize int64, err error) {
 type freezerTableBatch struct {
 	t *freezerTable
 
-	sb          *snappyBuffer
-	dataBuffer  []byte
-	indexBuffer []byte
-	curItem     uint64 // expected index of next append
-	totalBytes  int64  // counts written bytes since reset
+	sb                *snappyBuffer
+	dataBuffer        []byte
+	indexBuffer       []byte
+	curItem           uint64       // expected index of next append
+	totalBytes        int64        // counts written bytes since reset
+	beforeEagerCommit func() error // durable rollback marker hook invoked before eager disk flushes
 }
 
 // newBatch creates a new batch for the freezer table.
@@ -137,12 +152,43 @@ func (batch *freezerTableBatch) AppendRaw(item uint64, blob []byte) error {
 	return batch.appendItem(encItem)
 }
 
+var maxFreezerIndexEndOffset int64 = math.MaxUint32
+
+func checkFreezerIndexEndOffset(tableName string, itemOffset, itemSize int64) error {
+	limit := maxFreezerIndexEndOffset
+	if itemSize < 0 || itemOffset < 0 {
+		return fmt.Errorf("freezer table %s negative item bounds offset=%d size=%d", tableName, itemOffset, itemSize)
+	}
+	if itemSize > limit || itemOffset > limit-itemSize {
+		return fmt.Errorf("freezer table %s encoded end offset exceeds 32-bit index limit %d (offset=%d size=%d)", tableName, uint64(limit), itemOffset, itemSize)
+	}
+	return nil
+}
+
 func (batch *freezerTableBatch) appendItem(data []byte) error {
 	// Check if item fits into current data file.
 	itemSize := int64(len(data))
+	if err := checkFreezerIndexEndOffset(batch.t.name, 0, itemSize); err != nil {
+		return err
+	}
 	itemOffset := batch.t.headBytes + int64(len(batch.dataBuffer))
-	if itemOffset+itemSize > int64(batch.t.maxFileSize) {
-		// It doesn't fit, go to next file first.
+	if batch.curItem == batch.t.itemOffset.Load() && itemOffset > 0 {
+		// The compacted index is empty while the current head shard still
+		// holds hidden pre-prune bytes from an interrupted tail prune; sync
+		// the index directory and reset the head shard to offset 0 instead of
+		// stranding a dead shard via rollover.
+		if err := batch.t.resetEmptyHeadForAppend(); err != nil {
+			return err
+		}
+		itemOffset = batch.t.headBytes + int64(len(batch.dataBuffer))
+	}
+	if itemSize > 0 && itemOffset > 0 && (itemOffset+itemSize > int64(batch.t.maxFileSize) || itemOffset > maxFreezerIndexEndOffset-itemSize) {
+		// It doesn't fit in the non-empty head shard, go to next file first.
+		if (len(batch.dataBuffer) > 0 || len(batch.indexBuffer) > 0) && batch.beforeEagerCommit != nil {
+			if err := batch.beforeEagerCommit(); err != nil {
+				return err
+			}
+		}
 		if err := batch.commit(); err != nil {
 			return err
 		}
@@ -150,6 +196,9 @@ func (batch *freezerTableBatch) appendItem(data []byte) error {
 			return err
 		}
 		itemOffset = 0
+	}
+	if err := checkFreezerIndexEndOffset(batch.t.name, itemOffset, itemSize); err != nil {
+		return err
 	}
 
 	// Put data to buffer.
@@ -167,6 +216,11 @@ func (batch *freezerTableBatch) appendItem(data []byte) error {
 // maybeCommit writes the buffered data if the buffer is full enough.
 func (batch *freezerTableBatch) maybeCommit() error {
 	if len(batch.dataBuffer) > freezerBatchBufferLimit {
+		if batch.beforeEagerCommit != nil {
+			if err := batch.beforeEagerCommit(); err != nil {
+				return err
+			}
+		}
 		return batch.commit()
 	}
 	return nil
@@ -176,32 +230,51 @@ func (batch *freezerTableBatch) maybeCommit() error {
 // file isn't fsync'd after the file write, the recent write can be lost
 // after the power failure.
 func (batch *freezerTableBatch) commit() error {
-	_, err := batch.t.head.Write(batch.dataBuffer)
-	if err != nil {
-		return err
+	if len(batch.dataBuffer) == 0 && len(batch.indexBuffer) == 0 {
+		return nil
+	}
+	items := batch.curItem - batch.t.items.Load()
+	shouldPeriodicSync := batch.t.uncommitted+items > freezerTableFlushThreshold && time.Since(batch.t.lastSync) > 30*time.Second
+	if shouldPeriodicSync && batch.beforeEagerCommit != nil {
+		if err := batch.beforeEagerCommit(); err != nil {
+			return err
+		}
 	}
 	dataSize := int64(len(batch.dataBuffer))
-	batch.dataBuffer = batch.dataBuffer[:0]
-
-	_, err = batch.t.index.Write(batch.indexBuffer)
+	_, err := batch.t.head.Write(batch.dataBuffer)
 	if err != nil {
+		batch.dataBuffer = batch.dataBuffer[:0]
+		batch.indexBuffer = batch.indexBuffer[:0]
+		if restoreErr := batch.t.restoreWritePositions(); restoreErr != nil {
+			return errors.Join(err, restoreErr)
+		}
 		return err
 	}
+	batch.dataBuffer = batch.dataBuffer[:0]
+
 	indexSize := int64(len(batch.indexBuffer))
+	_, err = freezerBatchIndexWrite(batch.t.index, batch.indexBuffer)
+	if err != nil {
+		batch.indexBuffer = batch.indexBuffer[:0]
+		if restoreErr := batch.t.restoreWritePositions(); restoreErr != nil {
+			return errors.Join(err, restoreErr)
+		}
+		return err
+	}
 	batch.indexBuffer = batch.indexBuffer[:0]
 
 	// Update headBytes of table.
 	batch.t.headBytes += dataSize
-	items := batch.curItem - batch.t.items.Load()
 	batch.t.items.Store(batch.curItem)
 
 	// Update metrics.
 	batch.t.sizeGauge.Inc(dataSize + indexSize)
 	batch.t.writeMeter.Mark(dataSize + indexSize)
 
-	// Periodically sync the table.
+	// Periodically sync the table using the exact pre-write decision so
+	// crossing the 30s threshold mid-write can never sync without a marker.
 	batch.t.uncommitted += items
-	if batch.t.uncommitted > freezerTableFlushThreshold && time.Since(batch.t.lastSync) > 30*time.Second {
+	if shouldPeriodicSync {
 		batch.t.uncommitted = 0
 		batch.t.lastSync = time.Now()
 		return batch.t.Sync()

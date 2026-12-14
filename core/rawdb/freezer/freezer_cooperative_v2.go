@@ -9,7 +9,7 @@ import (
 // Due must be bounded and side-effect free. Yield runs only with all source,
 // preparation and frame compression work quiescent, with no visible partial
 // segment. It must honor ctx and must not call migration or Close on this store:
-// the build still exclusively owns v2Migrate. The caller must serialize all its
+// the build still exclusively owns v2BuildMu. The caller must serialize all its
 // gate-owning migration/index entrypoints before allowing this hook to yield.
 // Neither hook changes the immutable publication unit or publication ordering.
 type V2CooperativeYield struct {
