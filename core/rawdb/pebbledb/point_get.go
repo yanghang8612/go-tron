@@ -7,17 +7,26 @@ import (
 
 	"github.com/cockroachdb/pebble"
 	"github.com/ethereum/go-ethereum/metrics"
+	"github.com/tronprotocol/go-tron/core/pointread"
 )
 
 // Prefetch sorts keys ascending and retains up to 32 overlapping L0/L-level
 // tables across chains of point reads (canonical random storage retains 64).
 // Overflow backing remains lazy in Pebble and is allocated only on table five.
-func pointReadGetCursorOptions(unbounded bool) pebble.GetCursorOptions {
-	opts := pebble.GetCursorOptions{UseL6Filters: unbounded}
+func pointReadGetCursorOptions(unbounded bool, purpose pointread.CursorPurpose) pebble.GetCursorOptions {
 	if unbounded {
-		opts.MaxRetainedTables = 32
+		return pebble.GetCursorOptions{
+			UseL6Filters:      true,
+			MaxRetainedTables: 32,
+		}
 	}
-	return opts
+	if purpose == pointread.CursorPurposeTxIndex {
+		return pebble.GetCursorOptions{
+			UseL6Filters:      true,
+			MaxRetainedTables: 64,
+		}
+	}
+	return pebble.GetCursorOptions{}
 }
 
 // viewGet searches levels lazily and stops at the first MVCC-visible value.
@@ -40,7 +49,7 @@ func (c *pointReadCursor) viewGet(key []byte, fn func([]byte) error) (found bool
 	if c.getCursor == nil {
 		// Unbounded cursors currently serve state prefetch, whose key mix
 		// includes misses. Commitment prefixes keep the default L6 read policy.
-		c.getCursor, readErr = c.getSnapshot.NewGetCursorWithOptions(pointReadGetCursorOptions(c.unbounded))
+		c.getCursor, readErr = c.getSnapshot.NewGetCursorWithOptions(pointReadGetCursorOptions(c.unbounded, c.purpose))
 	}
 	if readErr == nil {
 		value, readErr = c.getCursor.Get(key)
@@ -87,6 +96,8 @@ func (c *pointReadCursor) closeGetCursor() error {
 	if c.unbounded {
 		statePrefetchGetCursorMetrics.observe(inner.Stats())
 		statePrefetchGetCursorInners.Inc(1)
+	} else if c.purpose == pointread.CursorPurposeTxIndex {
+		txIndexGetCursorMetrics.observe(inner.Stats())
 	} else {
 		commitmentGetCursorMetrics.observe(inner.Stats())
 	}
@@ -109,6 +120,7 @@ type pointGetMetrics struct {
 
 var commitmentPointGetMetrics = newPointGetMetrics("blockbuffer/commitment_parent/pebble/get/")
 var statePrefetchPointGetMetrics = newPointGetMetrics("blockbuffer/state_prefetch/pebble/get/")
+var txIndexPointGetMetrics = newPointGetMetrics("blockbuffer/tx_index/pebble/get/")
 
 func newPointGetMetrics(prefix string) *pointGetMetrics {
 	return &pointGetMetrics{
@@ -141,6 +153,7 @@ var (
 	// handle counts, not pinned-byte or block-cache capacity measurements.
 	statePrefetchGetCursorMetrics = newGetCursorMetrics("blockbuffer/state_prefetch/pebble/get_cursor/", "inner_retained_peak_sum")
 	statePrefetchGetCursorInners  = metrics.GetOrRegisterCounter("blockbuffer/state_prefetch/pebble/get_cursor/inner_cursors", nil)
+	txIndexGetCursorMetrics       = newGetCursorMetrics("blockbuffer/tx_index/pebble/get_cursor/", "retained_peak_sum")
 )
 
 func newGetCursorMetrics(prefix, peakName string) *getCursorMetrics {

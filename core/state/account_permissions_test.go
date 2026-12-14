@@ -884,9 +884,12 @@ func TestSetShortLivedReadViewSkipsCrossObjectCaches(t *testing.T) {
 	}
 
 	// Verify repeated point reads on the same account hit obj.accountPermissionPoint
-	// without issuing any further KV reads.
+	// without issuing any further KV reads. Swap only the underlying reader pointer
+	// rather than calling setAccountKVLatestView, which intentionally clears
+	// durable permission point caches when switching backing views.
 	counter := &countingGenerationBatchReader{}
-	view.setAccountKVLatestView(counter, nil)
+	view.accountKVLatestReader = counter
+	view.accountKVLatestIterator = nil
 	perm2, exists2, err := view.AccountPermissionOrMissing(customAddr, 0)
 	if err != nil || !exists2 || perm2 == nil || perm2.GetPermissionName() != "custom" {
 		t.Fatalf("cached custom lookup = perm:%v exists:%v err:%v", perm2, exists2, err)
@@ -944,5 +947,220 @@ func TestSetShortLivedReadViewSkipsCrossObjectCaches(t *testing.T) {
 	}
 	if cpObs.storageReadObserverSlots != nil {
 		t.Fatal("Copy() must reset storageReadObserverSlots to nil")
+	}
+}
+
+func TestCleanAccountDemotionPreservesDefaultPermissionMissOnly(t *testing.T) {
+	db := NewDatabase(ethrawdb.NewMemoryDatabase())
+	sdb, err := New(tcommon.Hash{}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultAddr := testAddr(0xe1)
+	customAddr := testAddr(0xe2)
+	sdb.CreateAccount(defaultAddr, corepb.AccountType_Normal)
+	sdb.CreateAccount(customAddr, corepb.AccountType_Normal)
+	customPerm := &corepb.Permission{
+		Type:           corepb.Permission_Owner,
+		Id:             0,
+		PermissionName: "custom-owner",
+		Threshold:      1,
+		Keys:           []*corepb.Key{{Address: customAddr.Bytes(), Weight: 1}},
+	}
+	if err := sdb.writeAccountPermissions(sdb.stateObjects[customAddr], customPerm, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Populate point caches on both clean objects.
+	permDef, exists, err := sdb.AccountPermissionOrMissing(defaultAddr, 0)
+	if err != nil || !exists || permDef != nil {
+		t.Fatalf("default AccountPermissionOrMissing = (%v, %v, %v)", permDef, exists, err)
+	}
+	permCust, exists, err := sdb.AccountPermissionOrMissing(customAddr, 0)
+	if err != nil || !exists || permCust == nil {
+		t.Fatalf("custom AccountPermissionOrMissing = (%v, %v, %v)", permCust, exists, err)
+	}
+
+	// Rotate four times to demote both objects to cleanAccountCache.
+	for i := 0; i < 5; i++ {
+		sdb.rotateStateObjectWorkingSet()
+	}
+	defCached := sdb.cleanAccountCache[defaultAddr]
+	if defCached == nil {
+		t.Fatal("expected defaultAddr in cleanAccountCache")
+	}
+	if !defCached.accountPermissionPointLoaded || defCached.accountPermissionPointID != 0 || defCached.accountPermissionPoint != nil {
+		t.Fatalf("default permission miss not preserved across demotion: loaded=%v id=%d perm=%v",
+			defCached.accountPermissionPointLoaded, defCached.accountPermissionPointID, defCached.accountPermissionPoint)
+	}
+	custCached := sdb.cleanAccountCache[customAddr]
+	if custCached == nil {
+		t.Fatal("expected customAddr in cleanAccountCache")
+	}
+	if custCached.accountPermissionPointLoaded || custCached.accountPermissionPoint != nil {
+		t.Fatalf("custom permission pointer must be cleared on demotion: loaded=%v perm=%v",
+			custCached.accountPermissionPointLoaded, custCached.accountPermissionPoint)
+	}
+
+	// Promote defaultAddr, then update its permission and verify invalidation.
+	if perm, exists, err := sdb.AccountPermissionOrMissing(defaultAddr, 0); err != nil || !exists || perm != nil {
+		t.Fatalf("re-promoted default AccountPermissionOrMissing = (%v, %v, %v)", perm, exists, err)
+	}
+	newOwner := &corepb.Permission{
+		Type:           corepb.Permission_Owner,
+		Id:             0,
+		PermissionName: "updated-owner",
+		Threshold:      1,
+		Keys:           []*corepb.Key{{Address: defaultAddr.Bytes(), Weight: 1}},
+	}
+	if err := sdb.writeAccountPermissions(sdb.stateObjects[defaultAddr], newOwner, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	gotPerm, exists, err := sdb.AccountPermissionOrMissing(defaultAddr, 0)
+	if err != nil || !exists || gotPerm == nil || gotPerm.GetPermissionName() != "updated-owner" {
+		t.Fatalf("post-update AccountPermissionOrMissing = (%v, %v, %v)", gotPerm, exists, err)
+	}
+}
+
+type staticVersionedKVReader struct {
+	key    TransactionAccessKey
+	value  TransactionWriteValue
+	writer int
+}
+
+func (r *staticVersionedKVReader) ReadTransactionVersionedValue(key TransactionAccessKey, txIndex int) (TransactionWriteValue, int, bool) {
+	if key == r.key && r.writer < txIndex {
+		return r.value, r.writer, true
+	}
+	return TransactionWriteValue{}, 0, false
+}
+
+func TestPromotedDefaultPermissionMissInvalidatedByVersionedReader(t *testing.T) {
+	db := NewDatabase(ethrawdb.NewMemoryDatabase())
+	sdb, err := New(tcommon.Hash{}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := testAddr(0xe3)
+	sdb.CreateAccount(addr, corepb.AccountType_Normal)
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	// Populate negative point cache on clean object, demote, then promote via GetBalance.
+	if perm, exists, err := sdb.AccountPermissionOrMissing(addr, 0); err != nil || !exists || perm != nil {
+		t.Fatalf("initial AccountPermissionOrMissing = (%v, %v, %v)", perm, exists, err)
+	}
+	for i := 0; i < 5; i++ {
+		sdb.rotateStateObjectWorkingSet()
+	}
+	_ = sdb.GetBalance(addr)
+
+	versionedOwner := &corepb.Permission{
+		Type:           corepb.Permission_Owner,
+		Id:             0,
+		PermissionName: "versioned-owner",
+		Threshold:      1,
+		Keys:           []*corepb.Key{{Address: addr.Bytes(), Weight: 1}},
+	}
+	encodedOwner, err := appendAccountPermission(nil, versionedOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vReader := &staticVersionedKVReader{
+		key: TransactionAccessKey{
+			Kind:       TransactionAccessAccountKV,
+			Address:    addr,
+			KVDomain:   kvdomains.AccountPermissionAux,
+			LogicalKey: string(accountOwnerPermissionKey),
+		},
+		value:  TransactionWriteValue{Exists: true, Value: encodedOwner},
+		writer: 1,
+	}
+
+	for _, tc := range []struct {
+		name        string
+		prepare     func(*StateDB)
+		copy        func(*StateDB) (*StateDB, error)
+		expectPoint bool
+	}{
+		{
+			name:        "Copy",
+			copy:        func(s *StateDB) (*StateDB, error) { return s.Copy() },
+			expectPoint: true,
+		},
+		{
+			name: "CopyBlockExecutionBaseDirtyBalance",
+			prepare: func(s *StateDB) {
+				// Make the promoted account dirty via an unrelated balance change so
+				// CopyBlockExecutionBase retains the object and its negative point cache.
+				s.AddBalance(addr, 1)
+			},
+			copy:        func(s *StateDB) (*StateDB, error) { return s.CopyBlockExecutionBase() },
+			expectPoint: true,
+		},
+		{
+			name: "CopyFullMaterializedPermissions",
+			prepare: func(s *StateDB) {
+				// Fully materialize permissions via GetAccount before copying.
+				_ = s.GetAccount(addr)
+			},
+			copy: func(s *StateDB) (*StateDB, error) { return s.Copy() },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, err := sdb.Copy()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.prepare != nil {
+				tc.prepare(base)
+			}
+			cp, err := tc.copy(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.expectPoint {
+				obj := cp.stateObjects[addr]
+				if obj == nil || !obj.accountPermissionPointLoaded || obj.accountPermissionPoint != nil {
+					t.Fatalf("%s did not retain negative permission point before versioned bind: obj=%v", tc.name, obj)
+				}
+			}
+			cp.SetTransactionVersionedValueReader(vReader, 2)
+			perm, exists, err := cp.AccountPermissionOrMissing(addr, 0)
+			if err != nil || !exists || perm == nil || perm.GetPermissionName() != "versioned-owner" {
+				t.Fatalf("%s AccountPermissionOrMissing = (%v, %v, %v), want versioned-owner", tc.name, perm, exists, err)
+			}
+		})
+	}
+
+	// Switching the underlying physical KV store via SetAccountKVIndexStore must
+	// also invalidate retained permission caches on active promoted objects.
+	otherKV := ethrawdb.NewMemoryDatabase()
+	otherDB := NewDatabase(otherKV)
+	otherSDB, err := New(tcommon.Hash{}, otherDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSDB.CreateAccount(addr, corepb.AccountType_Normal)
+	if err := otherSDB.writeAccountPermissions(otherSDB.stateObjects[addr], versionedOwner, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := otherSDB.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	rebound, err := sdb.Copy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj := rebound.stateObjects[addr]; obj == nil || !obj.accountPermissionPointLoaded {
+		t.Fatalf("expected promoted negative point cache before SetAccountKVIndexStore")
+	}
+	rebound.SetAccountKVIndexStore(otherKV)
+	perm, exists, err := rebound.AccountPermissionOrMissing(addr, 0)
+	if err != nil || !exists || perm == nil || perm.GetPermissionName() != "versioned-owner" {
+		t.Fatalf("post-SetAccountKVIndexStore AccountPermissionOrMissing = (%v, %v, %v), want versioned-owner", perm, exists, err)
 	}
 }

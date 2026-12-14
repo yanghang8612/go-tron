@@ -138,7 +138,8 @@ func TestStateDBCopyTopLevelFieldPolicy(t *testing.T) {
 		"kvDecodeScratch": "reset-scratch",
 		"delegKeyScratch": "reset-scratch",
 		"lastStateObject": "reset-cache", "touchedStateObjects": "reset-working-set",
-		"retainedStateObjects": "reset-working-set", "olderRetainedStateObjects": "reset-working-set",
+		"touchedStateObjectPtrs": "reset-working-set",
+		"retainedStateObjects":   "reset-working-set", "olderRetainedStateObjects": "reset-working-set",
 		"oldestRetainedStateObjects": "reset-working-set", "ancientRetainedStateObjects": "reset-working-set",
 		"stateObjectWorkingGeneration": "reset-working-set",
 		"storageObservability":         "reset-metrics", "oversizedStorageSamples": "reset-metrics",
@@ -243,6 +244,11 @@ func TestStateDBCopiesPreserveMaterializedSnapshotCaches(t *testing.T) {
 	addr := testAddr(0x35)
 	sdb.CreateAccount(addr, corepb.AccountType_Contract)
 	obj := sdb.getStateObject(addr)
+	// If a copy loses a loaded marker, these deliberately empty shared rows
+	// replace the source's exact in-memory snapshot on the first accessor call.
+	// Install the reader before populating durable permission/TRC10 point caches
+	// since changing the backing latest view intentionally invalidates them.
+	sdb.setAccountKVLatestView(&countingAccountKVLatestReader{}, nil)
 	obj.account.Proto().AccountResource = &corepb.Account_AccountResource{EnergyUsage: 77}
 	obj.accountMapsLoaded = true
 	obj.accountPermissionsLoaded = true
@@ -274,12 +280,6 @@ func TestStateDBCopiesPreserveMaterializedSnapshotCaches(t *testing.T) {
 	obj.storageKeyPrefix = [storageKeyPrefixBytes]byte{0x61}
 	obj.storageKeyLayoutCached = true
 	obj.storageKeyHashSlot = true
-
-	// If a copy loses a loaded marker, these deliberately empty shared rows
-	// replace the source's exact in-memory snapshot on the first accessor call.
-	// Install the reader before populating trc10Point since changing the backing
-	// latest view intentionally invalidates stale durable TRC10 point caches.
-	sdb.setAccountKVLatestView(&countingAccountKVLatestReader{}, nil)
 	obj.trc10PointDomain = kvdomains.AccountAssetV2
 	obj.trc10PointKey = "1000001"
 	obj.trc10PointValue = 123

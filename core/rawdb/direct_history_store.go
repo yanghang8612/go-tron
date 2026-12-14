@@ -905,17 +905,21 @@ func (d *DirectHistoryStore) NewPointReadSnapshotWithCapacity(capacity int) (_ p
 	handedOff = true
 	return &directHistoryPointSnapshot{db: d, hot: hot, history: history}, nil
 }
-func (s *directHistoryPointSnapshot) NewCursor(prefix []byte) (_ pointread.Cursor, err error) {
+func (s *directHistoryPointSnapshot) NewCursor(prefix []byte) (pointread.Cursor, error) {
+	return s.NewCursorWithPurpose(prefix, pointread.CursorPurposeDefault)
+}
+
+func (s *directHistoryPointSnapshot) NewCursorWithPurpose(prefix []byte, purpose pointread.CursorPurpose) (_ pointread.Cursor, err error) {
 	// Both engine snapshots were already pinned under the mutation lock. Omit
 	// only the cursor whose prefix range cannot contain a routed key.
 	if history, exclusive := directHistoryPrefixPartition(prefix); exclusive {
 		if history {
-			return s.history.NewCursor(prefix)
+			return pointread.NewCursorWithPurpose(s.history, prefix, purpose)
 		}
-		return s.hot.NewCursor(prefix)
+		return pointread.NewCursorWithPurpose(s.hot, prefix, purpose)
 	}
 
-	hot, err := s.hot.NewCursor(prefix)
+	hot, err := pointread.NewCursorWithPurpose(s.hot, prefix, purpose)
 	if err != nil {
 		return nil, err
 	}
@@ -925,7 +929,7 @@ func (s *directHistoryPointSnapshot) NewCursor(prefix []byte) (_ pointread.Curso
 			err = errors.Join(err, hot.Close())
 		}
 	}()
-	history, err := s.history.NewCursor(prefix)
+	history, err := pointread.NewCursorWithPurpose(s.history, prefix, purpose)
 	if err != nil {
 		return nil, err
 	}

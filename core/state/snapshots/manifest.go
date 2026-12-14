@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -218,6 +219,12 @@ func decodeProductionManifest(data []byte) (*Manifest, error) {
 func LoadProductionManifest(dir string) (*Manifest, error) {
 	return loadManifestFile(dir, true)
 }
+
+// manifestVisibilityEpoch advances whenever any in-process publisher writes a
+// manifest or any disk-based reader/pruner observes a non-nil manifest on disk.
+// Manager.currentManifest uses it to invalidate short-lived negative ENOENT
+// checks synchronously before any hot pruner can delete replaced rows.
+var manifestVisibilityEpoch atomic.Uint64
 
 // Serialize progress read-modify-publish against in-process publishers. The
 // public API still publishes the caller's complete generation, as before.
@@ -598,6 +605,7 @@ func writeManifestBytesWithSyncAndGuard(dir string, data []byte, syncDir func(st
 		return err
 	}
 	bumpProductionManifestWriteEpoch()
+	manifestVisibilityEpoch.Add(1)
 	// The manifest is the publication boundary for cold coverage. Persist the
 	// directory entry after the atomic rename before a caller may use that
 	// coverage to delete duplicate hot rows.

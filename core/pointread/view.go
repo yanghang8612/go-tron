@@ -14,6 +14,31 @@ import (
 // a moving view.
 var ErrKeyValueSnapshotUnsupported = errors.New("pointread: key/value snapshot unsupported")
 
+// CursorPurpose classifies a bounded point-read cursor for metric attribution
+// without coupling lower storage engines to schema key prefixes.
+type CursorPurpose uint8
+
+const (
+	CursorPurposeDefault CursorPurpose = iota
+	CursorPurposeTxIndex
+)
+
+// PurposeSnapshot is an optional Snapshot extension allowing callers to declare
+// a cursor's metric attribution category explicitly.
+type PurposeSnapshot interface {
+	Snapshot
+	NewCursorWithPurpose(prefix []byte, purpose CursorPurpose) (Cursor, error)
+}
+
+// NewCursorWithPurpose opens a cursor with explicit metric attribution when
+// supported by snap, falling back to snap.NewCursor(prefix).
+func NewCursorWithPurpose(snap Snapshot, prefix []byte, purpose CursorPurpose) (Cursor, error) {
+	if ps, ok := snap.(PurposeSnapshot); ok {
+		return ps.NewCursorWithPurpose(prefix, purpose)
+	}
+	return snap.NewCursor(prefix)
+}
+
 // PinnedKeyValueView explicitly identifies a coherent point/iterator view.
 // KeyValueSnapshot's structural methods alone cannot distinguish a live DB
 // (which also implements Get, NewIterator and Close) from a pinned snapshot.

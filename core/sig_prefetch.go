@@ -8,6 +8,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/metrics"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/pointread"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/types"
 )
@@ -281,6 +282,18 @@ func startBlockSignaturePrewarmWithDupPrecheck(blocks []*types.Block, engine hea
 
 	workers := signaturePrewarmWorkerCount(len(jobs))
 
+	// Pin one hot point-read snapshot AFTER capturing txDupGen so every worker
+	// can reuse a single Pebble GetCursor across all hot `tx-` lookups in this
+	// batch while guaranteeing visibility of every block pruned at <= txDupGen.
+	var txSnap pointread.Snapshot
+	var txPrefix []byte
+	if enableDupPrecheck && workers > 0 {
+		if snap, err := chaindb.OpenPointReadSnapshotWithCapacity(workers); err == nil {
+			txSnap = snap
+			txPrefix = rawdb.TransactionIndexPrefix()
+		}
+	}
+
 	run := &SignaturePrewarmRun{
 		started:     time.Now(),
 		jobs:        len(jobs),
@@ -293,17 +306,33 @@ func startBlockSignaturePrewarmWithDupPrecheck(blocks []*types.Block, engine hea
 	run.remaining.Store(int64(len(jobs)))
 	blockPreprocessRunsCounter.Inc(1)
 	var next atomic.Int64
+	var activeWorkers atomic.Int32
+	activeWorkers.Store(int32(workers))
 	n := int64(len(jobs))
 	for w := 0; w < workers; w++ {
 		run.wg.Add(1)
 		go func() {
 			defer run.wg.Done()
+			var txCursor pointread.Cursor
+			defer func() {
+				if txCursor != nil {
+					_ = txCursor.Close()
+				}
+				if activeWorkers.Add(-1) == 0 && txSnap != nil {
+					_ = txSnap.Close()
+				}
+			}()
+			if txSnap != nil {
+				if cur, err := pointread.NewCursorWithPurpose(txSnap, txPrefix, pointread.CursorPurposeTxIndex); err == nil {
+					txCursor = cur
+				}
+			}
 			for {
 				idx := next.Add(1) - 1
 				if idx >= n {
 					return
 				}
-				runSigJob(jobs[idx], engine, chaindb, closed)
+				runSigJob(jobs[idx], engine, chaindb, txCursor, closed)
 				if run.remaining.Add(-1) == 0 {
 					elapsed := time.Since(run.started).Nanoseconds()
 					run.wallNanos.Store(elapsed)
@@ -378,7 +407,7 @@ func signaturePrewarmWorkerCount(jobCount int) int {
 // runSigJob executes one immutable preprocessing job. Errors are intentionally
 // discarded here: the serial path consumes the same memo and returns them at
 // the original ordered validation boundary.
-func runSigJob(job signaturePrewarmJob, engine headerSignaturePrewarmer, chaindb *rawdb.ChainDB, closed *atomic.Bool) {
+func runSigJob(job signaturePrewarmJob, engine headerSignaturePrewarmer, chaindb *rawdb.ChainDB, txCursor pointread.Cursor, closed *atomic.Bool) {
 	if sigPrewarmJobHook != nil {
 		sigPrewarmJobHook()
 	}
@@ -401,7 +430,7 @@ func runSigJob(job signaturePrewarmJob, engine headerSignaturePrewarmer, chaindb
 		if job.blockNum > recentTxWindowBlocks {
 			minBlock = job.blockNum - recentTxWindowBlocks
 		}
-		num, found, err := rawdb.ReadTransactionIndexSinceStrict(chaindb, h[:], minBlock)
+		num, found, err := rawdb.ReadTransactionIndexSinceStrictWithCursor(chaindb, txCursor, h[:], minBlock)
 		job.dupSlot.hash = h
 		if err != nil {
 			job.dupSlot.state.Store(txDupPrecheckError)

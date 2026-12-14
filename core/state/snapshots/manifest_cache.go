@@ -133,7 +133,12 @@ func LoadProductionManifestReadOnly(dir string) (*Manifest, error) {
 	return loadProductionManifestReadOnly(dir)
 }
 
-func loadManifestFileMode(dir string, production, readOnly bool, evidence *manifestProgressEvidence) (*Manifest, error) {
+func loadManifestFileMode(dir string, production, readOnly bool, evidence *manifestProgressEvidence) (loaded *Manifest, err error) {
+	defer func() {
+		if err == nil && loaded != nil {
+			manifestVisibilityEpoch.Add(1)
+		}
+	}()
 	budget, err := manifestCacheConfiguredBudget()
 	if err != nil {
 		return nil, err

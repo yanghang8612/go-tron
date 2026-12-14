@@ -980,6 +980,12 @@ func blockStateRootKey(hash []byte) []byte {
 	return k
 }
 
+// TransactionIndexPrefix returns a copy of the hot `tx-` key prefix for
+// snapshot-scoped point-read cursors.
+func TransactionIndexPrefix() []byte {
+	return append([]byte(nil), txPrefix...)
+}
+
 func txKey(hash []byte) []byte {
 	k := make([]byte, len(txPrefix)+len(hash))
 	copy(k, txPrefix)

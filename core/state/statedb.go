@@ -202,6 +202,7 @@ type StateDB struct {
 	// letting a range-reused StateDB retain every account it has ever read. Slice
 	// backing alternates in steady state, so rotation itself does not allocate.
 	touchedStateObjects          []tcommon.Address
+	touchedStateObjectPtrs       []*stateObject
 	retainedStateObjects         []tcommon.Address
 	olderRetainedStateObjects    []tcommon.Address
 	oldestRetainedStateObjects   []tcommon.Address
@@ -2859,6 +2860,8 @@ func (s *StateDB) clearLegacyStorageRowCache() {
 			obj.codeReadOnly = nil
 			obj.codeReadOnlyHash = tcommon.Hash{}
 			clearTRC10PointCache(obj)
+			clearAccountPermissionCaches(obj)
+			obj.accountPermissionsLoaded = false
 		}
 	}
 	if len(s.contractRuntimeCache) > 0 {
@@ -2961,12 +2964,15 @@ func prepareCleanAccountForDemotion(obj *stateObject) bool {
 	obj.accountMapsLoaded = false
 	clearAccountPermissionProto(pb)
 	obj.accountPermissionsLoaded = false
-	// Clear per-object permission point cache on demotion so cleanAccountCache
-	// does not retain extra *corepb.Permission graphs; id 0/2 hits and misses
-	// are served in O(1) from the larger 2-generation defaultPermissionMissCache.
-	obj.accountPermissionPoint = nil
-	obj.accountPermissionPointID = 0
-	obj.accountPermissionPointLoaded = false
+	// Clear custom permission pointers on demotion so cleanAccountCache does
+	// not retain extra *corepb.Permission graphs, while preserving nil (default
+	// permission) point misses so promoted accounts avoid a permission-cache map
+	// probe on ValidateTxEnvelope.
+	if obj.accountPermissionPoint != nil {
+		obj.accountPermissionPoint = nil
+		obj.accountPermissionPointID = 0
+		obj.accountPermissionPointLoaded = false
+	}
 	clearAccountVotesProto(pb)
 	obj.accountVotesLoaded = false
 	clearAccountStakeV2Proto(pb)
@@ -11550,6 +11556,7 @@ func (s *StateDB) touchStateObject(obj *stateObject) {
 	obj.cacheTouched = true
 	obj.cacheGeneration = s.stateObjectWorkingGeneration
 	s.touchedStateObjects = append(s.touchedStateObjects, obj.address)
+	s.touchedStateObjectPtrs = append(s.touchedStateObjectPtrs, obj)
 }
 
 // touchRetainedStateObject records the first cross-block reuse before moving
@@ -11581,6 +11588,8 @@ func (s *StateDB) rotateStateObjectWorkingSet() {
 	oldest := s.olderRetainedStateObjects
 	previous := s.retainedStateObjects
 	current := s.touchedStateObjects
+	currentPtrs := s.touchedStateObjectPtrs
+	usePtrs := len(currentPtrs) == len(current)
 	expiredGeneration := uint64(0)
 	if s.stateObjectWorkingGeneration >= 4 {
 		expiredGeneration = s.stateObjectWorkingGeneration - 4
@@ -11595,6 +11604,9 @@ func (s *StateDB) rotateStateObjectWorkingSet() {
 			obj.cacheTouched = true
 			obj.cacheGeneration = s.stateObjectWorkingGeneration
 			current = append(current, addr)
+			if usePtrs {
+				currentPtrs = append(currentPtrs, obj)
+			}
 			continue
 		}
 		s.settleOversizedStorageSample(addr)
@@ -11608,18 +11620,40 @@ func (s *StateDB) rotateStateObjectWorkingSet() {
 		}
 		evictions++
 	}
-	for _, addr := range current {
-		if obj := s.stateObjects[addr]; obj != nil {
-			if !obj.dirty && len(obj.storage) > maxStateObjectCachedStorageSlots {
-				s.recordOversizedStorageRelease(obj)
-				obj.releaseStorage()
+	if usePtrs {
+		for _, obj := range currentPtrs {
+			if obj == nil {
+				continue
 			}
-			if !obj.dirty && len(obj.legacyStorageRows) > maxStateObjectCachedStorageSlots {
-				obj.trimLegacyStorageRows(maxStateObjectCachedStorageSlots)
+			if !obj.dirty && (len(obj.storage) > maxStateObjectCachedStorageSlots || len(obj.legacyStorageRows) > maxStateObjectCachedStorageSlots) {
+				if s.stateObjects[obj.address] == obj {
+					if len(obj.storage) > maxStateObjectCachedStorageSlots {
+						s.recordOversizedStorageRelease(obj)
+						obj.releaseStorage()
+					}
+					if len(obj.legacyStorageRows) > maxStateObjectCachedStorageSlots {
+						obj.trimLegacyStorageRows(maxStateObjectCachedStorageSlots)
+					}
+				}
 			}
 			obj.cacheTouched = false
 		}
+	} else {
+		for _, addr := range current {
+			if obj := s.stateObjects[addr]; obj != nil {
+				if !obj.dirty && len(obj.storage) > maxStateObjectCachedStorageSlots {
+					s.recordOversizedStorageRelease(obj)
+					obj.releaseStorage()
+				}
+				if !obj.dirty && len(obj.legacyStorageRows) > maxStateObjectCachedStorageSlots {
+					obj.trimLegacyStorageRows(maxStateObjectCachedStorageSlots)
+				}
+				obj.cacheTouched = false
+			}
+		}
 	}
+	clear(currentPtrs)
+	s.touchedStateObjectPtrs = currentPtrs[:0]
 	// Give every sampled key a full four-block window, then settle remaining
 	// keys. This also catches object replacements performed indirectly by journal
 	// replay without adding work to the hot RevertToSnapshot path.
