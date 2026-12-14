@@ -4155,4 +4155,7 @@ func TestSnapshotUpgradeHistoryAccessorsV12CommandAndFlag(t *testing.T) {
 	if _, err := runCLI("--snapshot.dir", uncleanDir, "--yes", "--json"); err != nil {
 		t.Fatalf("standalone upgrade --yes with unclean path failed after releasing migration lock: %v", err)
 	}
+	if _, err := runCLI("--snapshot.dir", symlinkDir, "--yes", "--json"); err != nil {
+		t.Fatalf("standalone upgrade --yes via symlink failed after releasing migration lock: %v", err)
+	}
 }

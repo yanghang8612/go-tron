@@ -2166,7 +2166,7 @@ func snapshotCompactEventLogsCmd(ctx *cli.Context) error {
 
 func snapshotUpgradeHistoryAccessorsV12Cmd(ctx *cli.Context) (retErr error) {
 	cfg := makeConfig(ctx)
-	dir := strings.TrimSpace(snapshotDir(ctx, cfg.DataDir))
+	dir := snapshotDir(ctx, cfg.DataDir)
 	if dir != "" {
 		dir = filepath.Clean(dir)
 	}
