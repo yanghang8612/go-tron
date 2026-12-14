@@ -19620,7 +19620,7 @@ func TestStorage11_12_Round17_ComprehensiveVerification(t *testing.T) {
 		}
 
 		// (b) Tampered compacted replacement segment OR overlapping historical
-		// segment MUST NOT be skipped by the cached prefix!
+		// segment MUST NOT be skipped by the cached anchored set!
 		badCompacted := cloneDecodedManifest(mFinal)
 		mutated := false
 		for i := range badCompacted.Segments {
@@ -19633,18 +19633,19 @@ func TestStorage11_12_Round17_ComprehensiveVerification(t *testing.T) {
 		if !mutated {
 			t.Fatal("expected settled compacted segment [5,6] in final manifest")
 		}
-		if vf, vfErr := runner.verifiedEventLogPrefixStart(db, badCompacted, totalBlocks+1, 0, nil); vfErr != nil || vf > 5 {
-			t.Fatalf("expected tampered segment [5,6] to force verifyFrom <= 5, got vf=%d err=%v", vf, vfErr)
+		authCache := runner.verifiedEventLogAuthCache(db, totalBlocks+1, 0)
+		if ok, err := verifyLiveEventSourceHashesFromDBWithCache(db, badCompacted, totalBlocks+1, authCache); err != nil || ok {
+			t.Fatalf("expected tampered segment [5,6] to be rejected despite auth cache, got ok=%v err=%v", ok, err)
 		}
-		// Overlapping rogue segment [3,4] inserted alongside intact [1,2],[3,4]..
+		// Overlapping rogue segment [3,3] inserted alongside intact [1,2],[3,4]..
 		overlapM := cloneDecodedManifest(mFinal)
 		overlapM.Segments = append(overlapM.Segments, SegmentRef{
 			Dataset: SegmentDatasetEventLog, Kind: SegmentEventLog,
 			FromTxNum: 3, ToTxNum: 3, Path: "log/rogue-overlap-3-3.seg",
 			SourceBlockHash: common.Hash{0xbe}.Hex(),
 		})
-		if vf, vfErr := runner.verifiedEventLogPrefixStart(db, overlapM, totalBlocks+1, 0, nil); vfErr != nil || vf > 3 {
-			t.Fatalf("expected overlapping rogue segment at block 3 to force verifyFrom <= 3, got vf=%d err=%v", vf, vfErr)
+		if ok, err := verifyLiveEventSourceHashesFromDBWithCache(db, overlapM, totalBlocks+1, authCache); err != nil || ok {
+			t.Fatalf("expected overlapping rogue segment at block 3 to be rejected despite auth cache, got ok=%v err=%v", ok, err)
 		}
 
 		// (c) Revoked legacy StageSnapshotBuild authority MUST still be enforced!
@@ -19655,21 +19656,19 @@ func TestStorage11_12_Round17_ComprehensiveVerification(t *testing.T) {
 			}
 		}
 		runner.recordVerifiedEventLogPrefix(totalBlocks+1, collectEventLogRefsUpTo(legacyM, totalBlocks+1))
-		// No StageSnapshotBuild in DB -> legacyBoundary returns 0 -> MUST reset to verifyFrom=1!
-		vfLegacy, vfErr := runner.verifiedEventLogPrefixStart(db, legacyM, totalBlocks+1, 0, func() (uint64, error) {
-			return readVerifiedLegacyEventStateBoundaryFromDB(db)
-		})
-		if vfErr != nil || vfLegacy != 1 {
-			t.Fatalf("expected revoked legacy authority to force verifyFrom=1, got vf=%d err=%v", vfLegacy, vfErr)
+		legacyCache := runner.verifiedEventLogAuthCache(db, totalBlocks+1, 0)
+		// No StageSnapshotBuild in DB -> legacy verification MUST reject!
+		if ok, err := verifyLiveEventSourceHashesFromDBWithCache(db, legacyM, totalBlocks+1, legacyCache); err != nil || ok {
+			t.Fatalf("expected revoked legacy authority to be rejected despite auth cache, got ok=%v err=%v", ok, err)
 		}
 
-		// (d) Tampered StageSnapshotEventLogBuild hash MUST discard cached prefix!
+		// (d) Tampered StageSnapshotEventLogBuild hash MUST discard cached anchored set!
 		runner.recordVerifiedEventLogPrefix(totalBlocks+1, collectEventLogRefsUpTo(mFinal, totalBlocks+1))
 		if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageSnapshotEventLogBuild, totalBlocks+1, common.Hash{0xaa}); err != nil {
 			t.Fatal(err)
 		}
-		if vf, vfErr := runner.verifiedEventLogPrefixStart(db, mFinal, totalBlocks+1, 0, nil); vfErr != nil || vf != 1 {
-			t.Fatalf("expected tampered StageSnapshotEventLogBuild hash to force verifyFrom=1, got vf=%d err=%v", vf, vfErr)
+		if tamperedCache := runner.verifiedEventLogAuthCache(db, totalBlocks+1, 0); len(tamperedCache.anchored) != 0 {
+			t.Fatalf("expected tampered StageSnapshotEventLogBuild hash to discard cached anchored set, got %d entries", len(tamperedCache.anchored))
 		}
 	})
 
@@ -19808,4 +19807,234 @@ func TestStorage11_12_Round17_ComprehensiveVerification(t *testing.T) {
 			t.Fatalf("expected O(1) directory dedup comparisons in retired_metadata_gc (<=%d, NOT %d), got %d", 2*wantSyncedDirs, D*(D-1)/2, sweepAliasDelta)
 		}
 	})
+}
+
+// TestStorage11_12_Round18_DescendingBacklogCompactionLinearAuth verifies
+// R17-P2-01 (#377): starting from a populated backlog of M=16 groups (32
+// single-block anchored event segments + indexes), repeatedly invoking
+// Runner.tryCompactEventLogs (with its persisted descending
+// eventLogCompactMaxToHint) interleaved with frontier advances must perform
+// strictly O(M) historical block reads (NOT M(M+1) quadratic reads) in both
+// state-coupled and independent-frontier modes, while still authenticating
+// compacted replacements, new tails, wider ToTxNum > authBlock refs, tampered
+// settled refs, overlapping rogue refs, revoked legacy StageSnapshotBuild, and
+// tampered StageSnapshotEventLogBuild hashes.
+func TestStorage11_12_Round18_DescendingBacklogCompactionLinearAuth(t *testing.T) {
+	ctx := context.Background()
+	const groups = 16
+	const backlogBlocks = groups * 2
+	const finalBlock = backlogBlocks + groups
+
+	for _, independent := range []bool{false, true} {
+		mode := "state_coupled"
+		if independent {
+			mode = "independent_frontier"
+		}
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			cache := NewChainFreezerVerificationCache(dir)
+			rawMem := rawdb.NewMemoryDatabase()
+			countStore := &r16CountingKVStore{KeyValueStore: rawMem}
+			db := rawdb.NewChainDB(countStore, nil)
+			defer db.Close()
+
+			hashes := make(map[uint64]common.Hash, finalBlock+4)
+			for b := uint64(1); b <= finalBlock+4; b++ {
+				hashes[b] = writeColdBuilderCanonicalBlock(t, db, b)
+			}
+			if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageFinish, finalBlock+4, hashes[finalBlock+4]); err != nil {
+				t.Fatal(err)
+			}
+			// Leave canonicalHashes == nil so EVERY canonical block lookup hits
+			// countStore.blockGets (including stage-hash continuity & Finish checks).
+			chain := &coldBuilderChain{db: db, solidified: finalBlock + 4}
+			runner := NewRunner(chain, Config{
+				Dir:                         dir,
+				Enabled:                     true,
+				BuildEventLogs:              true,
+				EventLogIndependentFrontier: independent,
+				CompactEventLogs:            true,
+				EventLogCompaction: EventLogCompactionConfig{
+					TargetBlocks:      2,
+					MaxSourceSegments: 2,
+					VerificationCache: cache,
+				},
+			})
+			addr := common.BytesToAddress(eventLogTestAddress(0xF8))
+
+			buildSingleBlockPair := func(b uint64) (SegmentRef, SegmentRef) {
+				t.Helper()
+				var txH common.Hash
+				binary.BigEndian.PutUint64(txH[24:], b*100)
+				rows := []EventLog{{
+					BlockNum: b, BlockHash: hashes[b], TxHash: txH, Address: addr,
+					Log: &corepb.TransactionInfo_Log{Address: eventLogV3PayloadAddress(addr), Data: []byte("r18-p201")},
+				}}
+				ev, idx := buildV4TestPairForCompactor(t, dir, b, b, hashes[b], rows)
+				if err := cache.recordTrustedEventLogs(dir, idx, []SegmentRef{ev}); err != nil {
+					t.Fatal(err)
+				}
+				return ev, idx
+			}
+
+			// Seed initial backlog [1..backlogBlocks] as single-block anchored pairs
+			// and authenticate once at block backlogBlocks.
+			initialRefs := make([]SegmentRef, 0, backlogBlocks*2)
+			for b := uint64(1); b <= backlogBlocks; b++ {
+				ev, idx := buildSingleBlockPair(b)
+				initialRefs = append(initialRefs, ev, idx)
+			}
+			mInit, err := NewAggregator(dir).Integrate(0, 0, initialRefs)
+			if err != nil {
+				t.Fatalf("Integrate initial backlog: %v", err)
+			}
+			if err := runner.reconcileEventLogBuildStage(mInit); err != nil {
+				t.Fatalf("initial reconcile backlog: %v", err)
+			}
+			if row, ok, err := rawdb.ReadStageProgressRow(db, rawdb.StageSnapshotEventLogBuild); err != nil || !ok || row.BlockNum != backlogBlocks {
+				t.Fatalf("initial StageSnapshotEventLogBuild = %+v ok=%v err=%v, want %d", row, ok, err, backlogBlocks)
+			}
+
+			// Alternate 1 descending Runner.tryCompactEventLogs call with 1 new
+			// frontier block advance across all `groups` backlog pairs!
+			countStore.blockGets.Store(0)
+			var lastM *Manifest
+			for g := uint64(0); g < groups; g++ {
+				wantFrom := (groups-1-g)*2 + 1
+				wantTo := wantFrom + 1
+				evRes, didWork, compErr := runner.tryCompactEventLogs(ctx, false)
+				if compErr != nil || !didWork || !evRes.Compacted {
+					t.Fatalf("tryCompactEventLogs round %d: didWork=%v res=%+v err=%v", g, didWork, evRes, compErr)
+				}
+				if evRes.FromBlock != wantFrom || evRes.ToBlock != wantTo {
+					t.Fatalf("expected descending compaction round %d to compact [%d,%d], got [%d,%d] (hint=%d)",
+						g, wantFrom, wantTo, evRes.FromBlock, evRes.ToBlock, runner.compactionBudget.eventLogCompactMaxToHint)
+				}
+				bNew := backlogBlocks + g + 1
+				ev, idx := buildSingleBlockPair(bNew)
+				m, err := NewAggregator(dir).Integrate(0, 0, []SegmentRef{ev, idx})
+				if err != nil {
+					t.Fatalf("Integrate frontier block %d: %v", bNew, err)
+				}
+				if err := runner.reconcileEventLogBuildStageWithHint(m, false, bNew-1); err != nil {
+					t.Fatalf("reconcile frontier block %d: %v", bNew, err)
+				}
+				lastM = m
+			}
+			descReads := countStore.blockGets.Load()
+			if row, ok, err := rawdb.ReadStageProgressRow(db, rawdb.StageSnapshotEventLogBuild); err != nil || !ok || row.BlockNum != finalBlock {
+				t.Fatalf("final StageSnapshotEventLogBuild = %+v ok=%v err=%v, want %d", row, ok, err, finalBlock)
+			}
+			// Per round with canonicalHashes==nil:
+			//   - StageSnapshotEventLogBuild continuity check (1 read)
+			//   - Compacted replacement terminal check (1 read)
+			//   - New frontier block terminal check (1 read)
+			//   - Frontier stage boundary hash lookup (1 read)
+			//   - Independent-frontier Finish stage verification (1 read)
+			// => <= 5-6 reads/round (~80-96 total for 16 groups), vs quadratic
+			// M(M+1) = 272 redundant payload terminal checks alone (~350+ total)!
+			maxLinearReads := int64(groups*7 + 8)
+			if descReads > maxLinearReads {
+				t.Fatalf("expected O(M) block reads across %d descending backlog compaction rounds (<=%d, NOT quadratic >=%d), got %d",
+					groups, maxLinearReads, groups*(groups+1)+groups*4, descReads)
+			}
+
+			// Security check 1: tampered settled ref in middle of manifest -> REJECTED!
+			authCache := runner.verifiedEventLogAuthCache(db, finalBlock, 0)
+			if len(authCache.anchored) == 0 {
+				t.Fatal("expected populated verifiedEventLogAuthCache after descending advances")
+			}
+			badSettled := cloneDecodedManifest(lastM)
+			for i := range badSettled.Segments {
+				if badSettled.Segments[i].Kind == SegmentEventLog && badSettled.Segments[i].FromTxNum == 15 && badSettled.Segments[i].ToTxNum == 16 {
+					badSettled.Segments[i].SourceBlockHash = common.Hash{0xd1}.Hex()
+				}
+			}
+			if independent {
+				pol := eventCanonicalScopePolicy{verify: canonicalEventLogTerminalVerifier(chain, finalBlock+4)}
+				if ok, err := verifyManifestEventSourceRefsWithPolicyAndCache(badSettled, 1, finalBlock, pol, authCache); err == nil && ok {
+					t.Fatal("independent verifier failed to reject tampered settled segment [15,16]")
+				}
+			} else {
+				if ok, err := verifyLiveEventSourceHashesFromDBWithCache(db, badSettled, finalBlock, authCache); err != nil || ok {
+					t.Fatalf("state-coupled verifier failed to reject tampered settled segment [15,16]: ok=%v err=%v", ok, err)
+				}
+			}
+
+			// Security check 2: overlapping rogue segment -> REJECTED!
+			rogueM := cloneDecodedManifest(lastM)
+			rogueM.Segments = append(rogueM.Segments, SegmentRef{
+				Dataset: SegmentDatasetEventLog, Kind: SegmentEventLog,
+				FromTxNum: 10, ToTxNum: 10, Path: "log/rogue-10-10.seg",
+				SourceBlockHash: common.Hash{0xd2}.Hex(),
+			})
+			if independent {
+				pol := eventCanonicalScopePolicy{verify: canonicalEventLogTerminalVerifier(chain, finalBlock+4)}
+				if ok, err := verifyManifestEventSourceRefsWithPolicyAndCache(rogueM, 1, finalBlock, pol, authCache); err == nil && ok {
+					t.Fatal("independent verifier failed to reject overlapping rogue segment")
+				}
+			} else {
+				if ok, err := verifyLiveEventSourceHashesFromDBWithCache(db, rogueM, finalBlock, authCache); err != nil || ok {
+					t.Fatalf("state-coupled verifier failed to reject overlapping rogue segment: ok=%v err=%v", ok, err)
+				}
+			}
+
+			// Security check 3: wider ref extending past authBlock (ToTxNum > authBlock)
+			// MUST NEVER be skipped even if previously passed to recordVerifiedEventLogPrefix!
+			widerRef := SegmentRef{
+				Dataset: SegmentDatasetEventLog, Kind: SegmentEventLog,
+				FromTxNum: finalBlock, ToTxNum: finalBlock + 2, Path: "log/wider.seg",
+				SourceBlockHash: common.Hash{0xd3}.Hex(), // deliberately non-canonical terminal hash!
+			}
+			runner.recordVerifiedEventLogPrefix(finalBlock, append(collectEventLogRefsUpTo(lastM, finalBlock), widerRef))
+			widerCache := runner.verifiedEventLogAuthCache(db, finalBlock, 0)
+			if widerCache.canSkipAnchored(widerRef) {
+				t.Fatal("wider ref with ToTxNum > authBlock must NEVER be skipped by verifiedEventLogAuthCache")
+			}
+			widerM := cloneDecodedManifest(lastM)
+			widerM.Segments = append(widerM.Segments, widerRef)
+			if independent {
+				pol := eventCanonicalScopePolicy{verify: canonicalEventLogTerminalVerifier(chain, finalBlock+4)}
+				if ok, err := verifyManifestEventSourceRefsWithPolicyAndCache(widerM, 1, finalBlock, pol, widerCache); err == nil && ok {
+					t.Fatal("independent verifier failed to reject wider ref with bad terminal hash")
+				}
+			} else {
+				if ok, err := verifyLiveEventSourceHashesFromDBWithCache(db, widerM, finalBlock, widerCache); err != nil || ok {
+					t.Fatalf("state-coupled verifier failed to reject wider ref with bad terminal hash: ok=%v err=%v", ok, err)
+				}
+			}
+
+			// Security check 4: revoked legacy StageSnapshotBuild -> unanchored ref REJECTED!
+			legacyM := cloneDecodedManifest(lastM)
+			for i := range legacyM.Segments {
+				if legacyM.Segments[i].Kind == SegmentEventLog && legacyM.Segments[i].FromTxNum == 1 && legacyM.Segments[i].ToTxNum == 2 {
+					legacyM.Segments[i].SourceBlockHash = ""
+				}
+			}
+			runner.recordVerifiedEventLogPrefix(finalBlock, collectEventLogRefsUpTo(legacyM, finalBlock))
+			legacyCache := runner.verifiedEventLogAuthCache(db, finalBlock, 0)
+			if independent {
+				pol := eventCanonicalScopePolicy{
+					verify:              canonicalEventLogTerminalVerifier(chain, finalBlock+4),
+					legacyStateBoundary: newLazyLegacyEventStateBoundary(chain, finalBlock+4),
+				}
+				if ok, err := verifyManifestEventSourceRefsWithPolicyAndCache(legacyM, 1, finalBlock, pol, legacyCache); err != nil || ok {
+					t.Fatalf("independent verifier failed to reject unanchored ref without StageSnapshotBuild: ok=%v err=%v", ok, err)
+				}
+			} else {
+				if ok, err := verifyLiveEventSourceHashesFromDBWithCache(db, legacyM, finalBlock, legacyCache); err != nil || ok {
+					t.Fatalf("state-coupled verifier failed to reject unanchored ref without StageSnapshotBuild: ok=%v err=%v", ok, err)
+				}
+			}
+
+			// Security check 5: tampered StageSnapshotEventLogBuild hash discards cache!
+			runner.recordVerifiedEventLogPrefix(finalBlock, collectEventLogRefsUpTo(lastM, finalBlock))
+			if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageSnapshotEventLogBuild, finalBlock, common.Hash{0xaa}); err != nil {
+				t.Fatal(err)
+			}
+			if emptyCache := runner.verifiedEventLogAuthCache(db, finalBlock, 0); len(emptyCache.anchored) != 0 {
+				t.Fatalf("expected tampered StageSnapshotEventLogBuild hash to discard cache, got %d entries", len(emptyCache.anchored))
+			}
+		})
+	}
 }

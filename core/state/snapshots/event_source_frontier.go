@@ -165,12 +165,19 @@ func verifyEventSourceRefsWithPolicy(refs []SegmentRef, from, to uint64, policy 
 // beyond to, authenticating their full terminal hash) directly on
 // manifest.Segments without cloning or filtering slices.
 func verifyManifestEventSourceRefsWithPolicy(manifest *Manifest, from, to uint64, policy eventCanonicalScopePolicy) (bool, error) {
+	return verifyManifestEventSourceRefsWithPolicyAndCache(manifest, from, to, policy, verifiedEventLogAuthCache{})
+}
+
+func verifyManifestEventSourceRefsWithPolicyAndCache(manifest *Manifest, from, to uint64, policy eventCanonicalScopePolicy, authCache verifiedEventLogAuthCache) (bool, error) {
 	if manifest == nil || to < from {
 		return true, nil
 	}
 	for i := range manifest.Segments {
 		ref := manifest.Segments[i]
 		if ref.Kind != SegmentEventLog || ref.normalizedDataset() != SegmentDatasetEventLog || ref.ToTxNum < from || ref.FromTxNum > to {
+			continue
+		}
+		if authCache.canSkipAnchored(ref) {
 			continue
 		}
 		ok, err := verifyEventSourceRefWithPolicy(ref, policy)

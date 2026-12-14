@@ -905,6 +905,32 @@ func writeEventLogBuildStageUpToMonotonicForDir(db any, dir string, manifest *Ma
 	return writeEventLogBuildStageUpToMonotonicForDirValidated(db, dir, manifest, maxBlock, nil)
 }
 
+func normalizeEventLogAuthRef(ref SegmentRef) SegmentRef {
+	return SegmentRef{
+		Dataset:         SegmentDatasetEventLog,
+		Kind:            SegmentEventLog,
+		FromTxNum:       ref.FromTxNum,
+		ToTxNum:         ref.ToTxNum,
+		Path:            ref.Path,
+		Size:            ref.Size,
+		Checksum:        ref.Checksum,
+		SourceBlockHash: ref.SourceBlockHash,
+	}
+}
+
+type verifiedEventLogAuthCache struct {
+	maxBlock uint64
+	anchored map[SegmentRef]struct{}
+}
+
+func (c verifiedEventLogAuthCache) canSkipAnchored(ref SegmentRef) bool {
+	if len(c.anchored) == 0 || ref.SourceBlockHash == "" || ref.ToTxNum == 0 || ref.ToTxNum > c.maxBlock {
+		return false
+	}
+	_, ok := c.anchored[normalizeEventLogAuthRef(ref)]
+	return ok
+}
+
 func collectEventLogRefsUpTo(m *Manifest, maxBlock uint64) []SegmentRef {
 	if m == nil {
 		return nil
@@ -916,16 +942,7 @@ func collectEventLogRefsUpTo(m *Manifest, maxBlock uint64) []SegmentRef {
 		// ref.ToTxNum > maxBlock (for example when an index clips the joint
 		// frontier below a wider payload's terminal block).
 		if ref.Kind == SegmentEventLog && ref.normalizedDataset() == SegmentDatasetEventLog && ref.FromTxNum <= maxBlock {
-			out = append(out, SegmentRef{
-				Dataset:         SegmentDatasetEventLog,
-				Kind:            SegmentEventLog,
-				FromTxNum:       ref.FromTxNum,
-				ToTxNum:         ref.ToTxNum,
-				Path:            ref.Path,
-				Size:            ref.Size,
-				Checksum:        ref.Checksum,
-				SourceBlockHash: ref.SourceBlockHash,
-			})
+			out = append(out, normalizeEventLogAuthRef(ref))
 		}
 	}
 	sortSegmentRefsAscending(out)
@@ -983,19 +1000,16 @@ func readVerifiedLegacyEventStateBoundaryFromDB(reader ethdb.KeyValueReader) (ui
 }
 
 func verifyLiveEventSourceHashesFromDB(reader ethdb.KeyValueReader, live *Manifest, maxBlock uint64) (bool, error) {
-	return verifyLiveEventSourceHashesFromDBFrom(reader, live, 1, maxBlock)
+	return verifyLiveEventSourceHashesFromDBWithCache(reader, live, maxBlock, verifiedEventLogAuthCache{})
 }
 
-func verifyLiveEventSourceHashesFromDBFrom(reader ethdb.KeyValueReader, live *Manifest, fromBlock, maxBlock uint64) (bool, error) {
+func verifyLiveEventSourceHashesFromDBWithCache(reader ethdb.KeyValueReader, live *Manifest, maxBlock uint64, authCache verifiedEventLogAuthCache) (bool, error) {
 	if live == nil {
 		return false, nil
 	}
-	if fromBlock == 0 {
-		fromBlock = 1
-	}
 	// Always enforce revocable StageSnapshotBuild authority across every
-	// intersecting unanchored legacy payload in [1, maxBlock], even when an
-	// already-authenticated anchored prefix up to fromBlock-1 is reused.
+	// intersecting unanchored legacy payload in [1, maxBlock], even when
+	// already-authenticated anchored refs are skipped via authCache.
 	if legacyMax := maxUnanchoredEventLogEndUpTo(live, maxBlock); legacyMax > 0 {
 		boundary, err := readVerifiedLegacyEventStateBoundaryFromDB(reader)
 		if err != nil {
@@ -1007,12 +1021,17 @@ func verifyLiveEventSourceHashesFromDBFrom(reader ethdb.KeyValueReader, live *Ma
 	}
 	for i := range live.Segments {
 		ref := live.Segments[i]
-		// Authenticate EVERY anchored payload intersecting [fromBlock, maxBlock],
-		// including wider payloads whose ToTxNum extends beyond maxBlock.
-		if ref.Kind != SegmentEventLog || ref.normalizedDataset() != SegmentDatasetEventLog || ref.FromTxNum > maxBlock || ref.ToTxNum < fromBlock {
+		// Authenticate EVERY anchored payload intersecting [1, maxBlock],
+		// including wider payloads whose ToTxNum extends beyond maxBlock,
+		// skipping only exact anchored refs already authenticated at or below
+		// authCache.maxBlock under verified canonical stage-hash continuity.
+		if ref.Kind != SegmentEventLog || ref.normalizedDataset() != SegmentDatasetEventLog || ref.FromTxNum > maxBlock || ref.ToTxNum < 1 {
 			continue
 		}
 		if ref.SourceBlockHash == "" {
+			continue
+		}
+		if authCache.canSkipAnchored(ref) {
 			continue
 		}
 		wantHash, err := parseEventSourceBlockHash(ref.SourceBlockHash)
