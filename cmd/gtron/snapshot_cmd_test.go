@@ -2654,6 +2654,7 @@ func TestSnapshotRestoreCmdRestartsWithColdChainIndexLookups(t *testing.T) {
 	}
 	dynProps := bc.DynProps()
 	dynProps.SetLatestSolidifiedBlockNum(int64(block1.Number()))
+	dynProps.Flush(db)
 	bc.SetDynPropsCacheForTest(dynProps)
 	rawdb.WriteLatestPbftBlockNum(db, int64(block1.Number()))
 
@@ -2801,13 +2802,12 @@ func TestSnapshotRestoreCmdRestartsWithColdChainIndexLookups(t *testing.T) {
 		}
 	}
 	for _, prefix := range []string{"/walletsolidity", "/walletpbft"} {
-		blockNumURL := fmt.Sprintf("%s%s/getblockbynum?num=%d", tronServer.URL, prefix, block1.Number())
-		blockJSON := postSnapshotTestJSON(t, blockNumURL, `{}`)
+		blockNumBody := fmt.Sprintf(`{"num":%d}`, block1.Number())
+		blockJSON := postSnapshotTestJSON(t, tronServer.URL+prefix+"/getblockbynum", blockNumBody)
 		if got := blockJSON["blockID"]; got == nil || got == "" {
 			t.Fatalf("%s/getblockbynum response missing blockID: %v", prefix, blockJSON)
 		}
-		txInfoURL := fmt.Sprintf("%s%s/gettransactioninfobyblocknum?num=%d", tronServer.URL, prefix, block1.Number())
-		infosJSON := postSnapshotTestJSONArray(t, txInfoURL, `{}`)
+		infosJSON := postSnapshotTestJSONArray(t, tronServer.URL+prefix+"/gettransactioninfobyblocknum", blockNumBody)
 		if len(infosJSON) != 1 {
 			t.Fatalf("%s/gettransactioninfobyblocknum len = %d, want 1: %v", prefix, len(infosJSON), infosJSON)
 		}

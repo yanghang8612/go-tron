@@ -76,6 +76,16 @@ func TestNoUnexpectedProductionRawFreezerReadReferences(t *testing.T) {
 		"core/blockchain_rewind.go": {
 			"ReadBlockRawStrict": {},
 		},
+		// Log/header fast-paths accept only *ChainDB (freezer-aware) and parse
+		// wire headers/tx hashes via ExtractBlockWire*Strict without full block decode.
+		"core/tron_backend.go": {
+			"ReadBlockRawStrict": {},
+		},
+		// Offline db-compare reads canonical block bodies strictly through *ChainDB
+		// to hash target/genesis block identities for checkpoint invalidation.
+		"internal/dbcompare/compare.go": {
+			"ReadBlockRawStrict": {},
+		},
 	})
 	if len(offenders) > 0 {
 		t.Fatalf("production code must route raw freezer reads through the freezer adapter boundary:\n%s", strings.Join(offenders, "\n"))
@@ -465,6 +475,16 @@ func TestProductionDerivedHotRowIteratorsStayOnSnapshotBoundaries(t *testing.T) 
 		"core/balance_trace_backfill.go": {
 			"collectReplayedBalanceTraceRows": {},
 		},
+		// Orphan rollback, crash-recovery cleanup, and incremental rewind walk
+		// hot atrace- rows directly to remove accounts touched without a
+		// non-zero balance operation (e.g. zero-balance self-destruction).
+		"core/blockchain.go": {
+			"deleteOrphanedBlockMetadataWithExcess": {},
+			"cleanupOrphanedMetadataAboveHead":      {},
+		},
+		"core/blockchain_rewind.go": {
+			"incrementalUnwindTo": {},
+		},
 		// Direct block-expiry hot cleanup iterates only existing hot btrace-
 		// rows in the expiring block range to delete their per-account at- rows
 		// before removing btrace-.
@@ -480,7 +500,8 @@ func TestProductionDerivedHotRowIteratorsStayOnSnapshotBoundaries(t *testing.T) 
 			"writeBalanceTraceSegmentFromDB":      {},
 		},
 		"core/state/snapshots/cold_builder.go": {
-			"balanceTracePass": {},
+			"balanceTracePass":          {},
+			"balanceTracePassWithScope": {},
 		},
 		"core/state/snapshots/section_bloom_prune.go": {
 			"verifyHotSectionBloomRowsCovered": {},
@@ -1328,11 +1349,13 @@ func TestProductionEventLogCoverageChecksStayOnAuditedBoundaries(t *testing.T) {
 		},
 		"core/state/snapshots/event_log_segment.go": {
 			"buildEventLogSegmentFromReaderWithOptions": {},
+			"buildEventLogSegmentFromReaderWithScope":   {},
 			"EventLogIndexedRangeCovered":               {},
 			"EventLogRangeCoveredForFilter":             {},
 		},
 		"core/state/snapshots/event_log_segment_v3.go": {
-			"buildEventLogCompactSegmentWithKeys": {},
+			"buildEventLogCompactSegmentWithKeys":         {},
+			"buildEventLogCompactSegmentWithKeysAndScope": {},
 		},
 	})
 	if len(offenders) > 0 {

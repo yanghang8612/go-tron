@@ -1151,6 +1151,28 @@ func TestBlockChainPruneStateChangePostingV4EpochsWithAdmission(t *testing.T) {
 	if res.V4RangeDeletes != 1 || res.V4EpochsDropped != 2 {
 		t.Fatalf("got V4RangeDeletes=%d V4EpochsDropped=%d, want 1/2", res.V4RangeDeletes, res.V4EpochsDropped)
 	}
+	if res.V4DeletedStartEpoch != 0 || res.V4DeletedEndEpoch != 2 {
+		t.Fatalf("got deleted epoch range [%d,%d), want [0,2)", res.V4DeletedStartEpoch, res.V4DeletedEndEpoch)
+	}
+	slices, err := rawdb.StateHistoryPostingV4EpochCompactSlices(res.V4DeletedStartEpoch, res.V4DeletedEndEpoch)
+	if err != nil {
+		t.Fatalf("StateHistoryPostingV4EpochCompactSlices: %v", err)
+	}
+	if len(slices) != 2 {
+		t.Fatalf("got %d per-epoch slices, want 2", len(slices))
+	}
+	ep2Start, _, err := rawdb.StateHistoryPostingV4EpochRangeBounds(2, 3)
+	if err != nil {
+		t.Fatalf("StateHistoryPostingV4EpochRangeBounds(2,3): %v", err)
+	}
+	for i, s := range slices {
+		if bytes.Compare(s.End, ep2Start) > 0 {
+			t.Fatalf("slice %d end %x overlaps retained epoch 2 start %x", i, s.End, ep2Start)
+		}
+		if _, err := f.bc.CompactStateHistoryPostingSlice(context.Background(), s.Start, s.End); err != nil {
+			t.Fatalf("CompactStateHistoryPostingSlice(%d): %v", i, err)
+		}
+	}
 	rows := postingPruneGuardRows(t, f.db)
 	if len(rows) != 1 {
 		t.Fatalf("surviving posting rows = %d, want 1 (block 150000 only)", len(rows))
@@ -1160,7 +1182,7 @@ func TestBlockChainPruneStateChangePostingV4EpochsWithAdmission(t *testing.T) {
 	res2, _, err := f.bc.PruneStateChangePostingV4EpochsWithAdmission(
 		context.Background(), prunedThrough, proofHeight, proofBlock.Hash(), admit,
 	)
-	if err != nil || res2.V4RangeDeletes != 0 || res2.V4EpochsDropped != 0 {
-		t.Fatalf("idempotent re-run = %+v err=%v, want 0/0/nil", res2, err)
+	if err != nil || res2.V4RangeDeletes != 0 || res2.V4EpochsDropped != 0 || res2.V4DeletedStartEpoch != 0 || res2.V4DeletedEndEpoch != 0 {
+		t.Fatalf("idempotent re-run = %+v err=%v, want 0/0/0/0/nil", res2, err)
 	}
 }

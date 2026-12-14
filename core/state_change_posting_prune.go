@@ -368,7 +368,7 @@ func (bc *BlockChain) pruneStateChangePostingChunkMode(ctx context.Context, prun
 	verifying = false
 	if mode == postingPruneModeV4Epochs {
 		writeStarted := time.Now()
-		dropped, didRange, err := rawdb.PruneStateChangePostingV4EpochsThrough(ctx, bc.db, prunedThrough)
+		firstEpoch, endEpoch, dropped, didRange, err := rawdb.PruneStateChangePostingV4EpochsThroughRange(ctx, bc.db, prunedThrough)
 		result.WriteDuration = time.Since(writeStarted)
 		if err != nil {
 			return result, canonicalAnchor, timing, err
@@ -376,6 +376,8 @@ func (bc *BlockChain) pruneStateChangePostingChunkMode(ctx context.Context, prun
 		if didRange {
 			result.V4EpochsDropped = dropped
 			result.V4RangeDeletes = 1
+			result.V4DeletedStartEpoch = firstEpoch
+			result.V4DeletedEndEpoch = endEpoch
 		}
 		return result, canonicalAnchor, timing, nil
 	}

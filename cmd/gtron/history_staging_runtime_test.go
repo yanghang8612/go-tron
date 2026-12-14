@@ -125,7 +125,15 @@ func TestHistoryStagingFreshIdentitySurvivesRestartWithoutMarker(t *testing.T) {
 		{ChainID: chain.ChainID, NetworkID: chain.NetworkID, GenesisHash: strings.Repeat("b", 64), ForkConfigHash: chain.ForkConfigHash},
 	} {
 		manifest.Chain = &wrong
-		if err := statesnapshots.PublishManifest(second.Paths.Cold, manifest); err != nil {
+		if err := statesnapshots.PublishManifest(second.Paths.Cold, manifest); err == nil ||
+			!strings.Contains(err.Error(), "conflicting chain identity") {
+			t.Fatalf("PublishManifest accepted conflicting staged chain identity %+v: %v", wrong, err)
+		}
+		raw, err := json.MarshalIndent(manifest, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(second.Paths.Cold, "manifest.json"), raw, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if err := bc.VerifyHistoryStagingRuntimeReady(context.Background()); err == nil ||

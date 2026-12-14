@@ -1456,9 +1456,7 @@ func gtron(ctx *cli.Context) error {
 		}
 	}
 	// Create transaction pool
-	pool := txpool.NewWithExchangePolicy(func() bool {
-		return bc.DynProps().AllowHardenExchangeCalculation()
-	})
+	pool := newProductionTxPool(bc)
 
 	// Create backend + API server
 	backend := core.NewTronBackend(bc, pool)
@@ -2577,6 +2575,24 @@ func verifyHistoryStagingConstructorIndex(hot ethdb.KeyValueReader, canonical *r
 		return errors.New("history staging requires canonical hash-bound StateHistoryIndex at or below head before constructor")
 	}
 	return nil
+}
+
+func newProductionTxPool(bc *core.BlockChain) *txpool.TxPool {
+	return txpool.NewWithExchangePolicy(func() bool {
+		if bc == nil {
+			return false
+		}
+		dp := bc.DynProps()
+		return dp != nil && dp.AllowHardenExchangeCalculation()
+	}, txpool.WithCanonicalHeadTimeFunc(func() int64 {
+		if bc == nil {
+			return 0
+		}
+		if head := bc.CurrentBlock(); head != nil {
+			return head.Timestamp()
+		}
+		return 0
+	}))
 }
 
 func shouldEnableAsyncCommit(ctx *cli.Context) bool {

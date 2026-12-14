@@ -822,10 +822,15 @@ func (h *PbftHandler) HandlePbftMsg(peer *p2p.Peer, payload []byte) {
 	h.dedup[dk] = now.Add(pbftDedupTTL)
 	h.mu.Unlock()
 
-	// Forward original bytes to all other handshaked peers.
+	// Forward original bytes to all other handshaked peers, preparing transport
+	// wrapping/compression at most once across the peer fanout.
+	var prepared *p2p.PreparedMsg
 	for _, p := range h.getPeers() {
 		if p != peer {
-			peerTrySend(p, p2p.MsgPbftMsg, payload)
+			if prepared == nil {
+				prepared = p2p.NewPreparedMsg(p2p.MsgPbftMsg, payload)
+			}
+			peerTrySendPrepared(p, prepared)
 		}
 	}
 

@@ -695,8 +695,9 @@ func (r *RelayService) BroadcastBlock(block *types.Block) {
 	if err != nil {
 		return
 	}
+	prepared := p2p.NewPreparedMsg(p2p.MsgBlock, payload)
 	for _, ps := range dest {
-		if peerTrySend(ps.peer, p2p.MsgBlock, payload) {
+		if peerTrySendPrepared(ps.peer, prepared) {
 			ps.recordAdvSpread(corepb.Inventory_BLOCK, []tcommon.Hash{blockHash})
 		}
 	}

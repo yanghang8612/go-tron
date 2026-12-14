@@ -160,8 +160,12 @@ func (p *PbftProducer) defaultBroadcast(payload []byte) {
 	} else if p.server != nil {
 		peers = p.server.Peers()
 	}
+	if len(peers) == 0 {
+		return
+	}
+	prepared := p2p.NewPreparedMsg(p2p.MsgPbftMsg, payload)
 	for _, peer := range peers {
-		peer.Send(p2p.MsgPbftMsg, payload)
+		peerTrySendPrepared(peer, prepared)
 	}
 }
 

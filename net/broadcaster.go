@@ -514,6 +514,28 @@ func sendInvWithSpread(
 	}
 }
 
+func sendPreparedInvWithSpread(
+	peer *p2p.Peer,
+	invType corepb.Inventory_InventoryType,
+	prepared *p2p.PreparedMsg,
+	hashes []tcommon.Hash,
+	onSpread func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash),
+	onSpreadRollback func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash),
+) {
+	if onSpread != nil && onSpreadRollback != nil {
+		onSpread(peer, invType, hashes)
+		if !peerTrySendPrepared(peer, prepared) {
+			onSpreadRollback(peer, invType, hashes)
+		}
+		return
+	}
+	if peerTrySendPrepared(peer, prepared) {
+		if onSpread != nil {
+			onSpread(peer, invType, hashes)
+		}
+	}
+}
+
 func (bs *BroadcastService) flushType(
 	invType corepb.Inventory_InventoryType,
 	items []spreadItem,
@@ -541,10 +563,10 @@ func (bs *BroadcastService) flushType(
 	}
 
 	var (
-		fullPayload      []byte
+		fullPrepared     *p2p.PreparedMsg
 		fullMarshaled    bool
 		fullMarshalOK    bool
-		minusOnePayloads map[int][]byte
+		minusOnePrepared map[int]*p2p.PreparedMsg
 		keepIdx          = make([]int, 0, n)
 		peerIDs          = make([][]byte, 0, n)
 		peerHashes       = make([]tcommon.Hash, 0, n)
@@ -574,14 +596,14 @@ func (bs *BroadcastService) flushType(
 				fullMarshaled = true
 				inv := corepb.Inventory{Type: invType, Ids: allIDs}
 				if data, err := proto.Marshal(&inv); err == nil {
-					fullPayload = data
+					fullPrepared = p2p.NewPreparedMsg(p2p.MsgInventory, data)
 					fullMarshalOK = true
 				}
 			}
 			if !fullMarshalOK {
 				continue
 			}
-			sendInvWithSpread(peer, invType, fullPayload, allHashes, onSpread, onSpreadRollback)
+			sendPreparedInvWithSpread(peer, invType, fullPrepared, allHashes, onSpread, onSpreadRollback)
 			continue
 		}
 
@@ -606,23 +628,31 @@ func (bs *BroadcastService) flushType(
 			}
 		}
 
-		var data []byte
-		if singleMissing && minusOnePayloads != nil {
-			data = minusOnePayloads[missingIdx]
-		}
-		if data == nil {
-			inv := corepb.Inventory{Type: invType, Ids: peerIDs}
-			marshaled, err := proto.Marshal(&inv)
-			if err != nil {
-				continue
+		if singleMissing {
+			var prepared *p2p.PreparedMsg
+			if minusOnePrepared != nil {
+				prepared = minusOnePrepared[missingIdx]
 			}
-			data = marshaled
-			if singleMissing {
-				if minusOnePayloads == nil {
-					minusOnePayloads = make(map[int][]byte, 4)
+			if prepared == nil {
+				inv := corepb.Inventory{Type: invType, Ids: peerIDs}
+				marshaled, err := proto.Marshal(&inv)
+				if err != nil {
+					continue
 				}
-				minusOnePayloads[missingIdx] = data
+				prepared = p2p.NewPreparedMsg(p2p.MsgInventory, marshaled)
+				if minusOnePrepared == nil {
+					minusOnePrepared = make(map[int]*p2p.PreparedMsg, 4)
+				}
+				minusOnePrepared[missingIdx] = prepared
 			}
+			sendPreparedInvWithSpread(peer, invType, prepared, peerHashes, onSpread, onSpreadRollback)
+			continue
+		}
+
+		inv := corepb.Inventory{Type: invType, Ids: peerIDs}
+		data, err := proto.Marshal(&inv)
+		if err != nil {
+			continue
 		}
 		sendInvWithSpread(peer, invType, data, peerHashes, onSpread, onSpreadRollback)
 	}
