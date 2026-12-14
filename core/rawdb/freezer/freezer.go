@@ -3019,8 +3019,12 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 			}
 		}
 		startupExpiredFloor := authorizedStartupFloor
-		if freezer.v2 != nil && freezer.v2.tail > startupExpiredFloor {
-			startupExpiredFloor = freezer.v2.tail
+		var startupV2Tail uint64
+		if freezer.v2 != nil {
+			startupV2Tail = freezer.v2.tail
+			if startupV2Tail > startupExpiredFloor {
+				startupExpiredFloor = startupV2Tail
+			}
 		}
 		cleanup, cleanupErr := cleanupUnreferencedTransactionIndexRunsWithFloor(context.Background(), cleanDir, freezer.txIndex, startupExpiredFloor, hasPendingTxExpiry)
 		if cleanupErr != nil {
@@ -3031,9 +3035,18 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 			freezerLog.Warn("Orphan tx-index cleanup failed", "db", datadir, "err", cleanupErr)
 		} else {
 			if hasPendingTxExpiry {
-				if clearErr := clearTransactionIndexPendingExpiry(cleanDir, true); clearErr != nil {
+				// Clear the durable expiry authorization marker ONLY once no
+				// intentionally retained unpublished run still overlaps
+				// (v2Tail, txIndex.Tail()) (R28-P2-1).
+				_, _, _, hasRetainedOverlap, checkErr := findUnexplainedAdvancedTransactionIndexRun(cleanDir, freezer.txIndex, startupV2Tail)
+				if checkErr != nil {
 					freezer.txIndexCleanupPending.Store(true)
-					freezerLog.Warn("Clear pending tx-index expiry marker failed", "db", datadir, "err", clearErr)
+					freezerLog.Warn("Inspect pending tx-index expiry runs failed", "db", datadir, "err", checkErr)
+				} else if !hasRetainedOverlap {
+					if clearErr := clearTransactionIndexPendingExpiry(cleanDir, true); clearErr != nil {
+						freezer.txIndexCleanupPending.Store(true)
+						freezerLog.Warn("Clear pending tx-index expiry marker failed", "db", datadir, "err", clearErr)
+					}
 				}
 			}
 			if cleanup.Files > 0 {
@@ -5101,12 +5114,13 @@ func (f *Freezer) recordDurableTxIndexCoverage(cov uint64) {
 }
 
 func (f *Freezer) cleanupTxIndexOrphansWithPending(ctx context.Context, selected *TransactionIndexStore, minFloor uint64, forceSync bool) (transactionIndexOrphanCleanupResult, error) {
-	floor := f.V2Tail()
+	v2Tail := f.V2Tail()
+	floor := v2Tail
 	if minFloor > floor {
 		floor = minFloor
 	}
 	hasPendingMarker := false
-	if forceSync || f.txIndexCleanupPending.Load() {
+	if forceSync || f.txIndexCleanupPending.Load() || (selected != nil && selected.Tail() > floor) {
 		pendingExp, hasPending, err := readTransactionIndexPendingExpiry(f.datadir)
 		if err != nil {
 			return transactionIndexOrphanCleanupResult{}, err
@@ -5126,8 +5140,18 @@ func (f *Freezer) cleanupTxIndexOrphansWithPending(ctx context.Context, selected
 		return cleanup, err
 	}
 	if hasPendingMarker {
-		if err := clearTransactionIndexPendingExpiry(f.datadir, true); err != nil {
-			return cleanup, err
+		// Retain the durable authorization marker whenever an intentionally
+		// preserved unpublished future-build run still overlaps (v2Tail, selected.Tail())
+		// so subsequent writable reopens remain authorized until the run is
+		// superseded or expired (R28-P2-1).
+		_, _, _, hasRetainedOverlap, checkErr := findUnexplainedAdvancedTransactionIndexRun(f.datadir, selected, v2Tail)
+		if checkErr != nil {
+			return cleanup, checkErr
+		}
+		if !hasRetainedOverlap {
+			if err := clearTransactionIndexPendingExpiry(f.datadir, true); err != nil {
+				return cleanup, err
+			}
 		}
 	}
 	return cleanup, nil

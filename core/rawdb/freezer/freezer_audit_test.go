@@ -20988,3 +20988,293 @@ func TestRound28_R27_P2_3_MixedV2PrefixHeaderCorruptionRejectedDuringV1SuffixVer
 		t.Fatalf("expected 0 V2 payload frames decoded on V1-only range, got %d", delta)
 	}
 }
+
+func TestRound29_R28_P2_1_InterruptedFutureBuildRetainsPendingAuthAcrossIndependentExpiry(t *testing.T) {
+	buildAuditTxIndexRun := func(t *testing.T, dir string, start, end uint64) TransactionIndexBuildResult {
+		t.Helper()
+		res, err := BuildTransactionIndexRun(TransactionIndexRunPath(dir, start, end), TransactionIndexBuildOptions{
+			PrefixBits: 8,
+			StartBlock: start,
+			EndBlock:   end,
+			Iterate: func(yield func(TransactionIndexEntry) error) error {
+				for num := start; num < end; num++ {
+					entries, err := auditTxEntries(num, nil)
+					if err != nil {
+						return err
+					}
+					for _, e := range entries {
+						if err := yield(e); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildTransactionIndexRun([%d,%d)): %v", start, end, err)
+		}
+		return res
+	}
+
+	t.Run("interruptedFusedBuild64ThenExpire32ReopensTwiceRejectsTamperAndCleansAfterBackfill", func(t *testing.T) {
+		// Exact extension of RT:148-197 (R28-P2-1):
+		//   1. Fused V2 [0,64) fails at BeforeTransactionIndexPublish, leaving V2 [0,64)
+		//      and unpublished runs/0..0-0..64.gtxi with no tx-index manifest.
+		//   2. Reopen #1 -> ExpireTransactionIndexTail(32) succeeds, preserves [0,64),
+		//      and retains expiry-pending.json(32).
+		//   3. Close -> Reopen #2 -> Close -> Reopen #3 all succeed cleanly.
+		//   4. Unauthorized manifest tamper to TailBlock=48 is rejected ("exceeds authorized tail 32").
+		//   5. Backfilling [32,64) + CompactTransactionIndexTailWithStatsContext cleans
+		//      obsolete [0,64) and removes expiry-pending.json(32); final reopen succeeds.
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatal(err)
+		}
+		auditSeedFreezerV1(t, f, 64)
+		injected := errors.New("injected tx-index publish failure")
+		if _, err := f.MigrateV2(V2MigrationOptions{
+			Tables:                        []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks:                 64,
+			FrameBlocks:                   8,
+			Online:                        true,
+			TransactionIndexPrefixBits:    8,
+			TransactionIndexEntries:       auditTxEntries,
+			BeforeTransactionIndexPublish: func() error { return injected },
+		}); !errors.Is(err, injected) {
+			_ = f.Close()
+			t.Fatalf("MigrateV2 err = %v, want %v", err, injected)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		unpublished64 := TransactionIndexRunPath(dir, 0, 64)
+		pendingPath := transactionIndexPendingExpiryPath(dir)
+		if _, err := os.Stat(unpublished64); err != nil {
+			t.Fatalf("precondition: expected unpublished run %s: %v", unpublished64, err)
+		}
+
+		// Reopen #1 and run independent ExpireTransactionIndexTail(32).
+		r1, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("reopen #1: %v", err)
+		}
+		if r1.V2Coverage() != 64 || r1.V2Tail() != 0 || r1.TransactionIndexCoverage() != 0 {
+			_ = r1.Close()
+			t.Fatalf("reopen #1 state: v2=[%d,%d) txCov=%d", r1.V2Tail(), r1.V2Coverage(), r1.TransactionIndexCoverage())
+		}
+		if gotTail, err := r1.ExpireTransactionIndexTail(32); err != nil || gotTail != 32 {
+			_ = r1.Close()
+			t.Fatalf("ExpireTransactionIndexTail(32) = (%d, %v), want (32, nil)", gotTail, err)
+		}
+		if _, err := os.Stat(unpublished64); err != nil {
+			_ = r1.Close()
+			t.Fatalf("unpublished [0,64) run must be preserved: %v", err)
+		}
+		if _, err := os.Stat(pendingPath); err != nil {
+			_ = r1.Close()
+			t.Fatalf("expiry-pending.json(32) must be retained while [0,64) overlaps (0,32): %v", err)
+		}
+		if err := r1.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reopen #2 and Reopen #3 must both succeed cleanly!
+		for attempt := 2; attempt <= 3; attempt++ {
+			rx, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+			if err != nil {
+				t.Fatalf("reopen #%d after ExpireTransactionIndexTail(32): %v", attempt, err)
+			}
+			if rx.V2Tail() != 0 || rx.TransactionIndexTail() != 32 || rx.TransactionIndexCoverage() != 32 {
+				_ = rx.Close()
+				t.Fatalf("reopen #%d bounds: v2Tail=%d tx=[%d,%d), want 0 / [32,32)",
+					attempt, rx.V2Tail(), rx.TransactionIndexTail(), rx.TransactionIndexCoverage())
+			}
+			if _, err := os.Stat(unpublished64); err != nil {
+				_ = rx.Close()
+				t.Fatalf("reopen #%d deleted preserved [0,64): %v", attempt, err)
+			}
+			if _, err := os.Stat(pendingPath); err != nil {
+				_ = rx.Close()
+				t.Fatalf("reopen #%d cleared retained expiry-pending.json(32): %v", attempt, err)
+			}
+			if err := rx.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Negative control: unauthorized tamper advancing empty manifest 32 -> 48
+		// while pending marker authorizes only 32 MUST fail closed!
+		manifestPath := filepath.Join(dir, transactionIndexDirectoryName, transactionIndexManifestName)
+		savedManifest, err := os.ReadFile(manifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if newTail, _, err := ExpireTransactionIndexTail(dir, 48); err != nil || newTail != 48 {
+			t.Fatalf("tamper ExpireTransactionIndexTail(48) = (%d, %v)", newTail, err)
+		}
+		if bad, err := NewFreezer(dir, "", false, 2049, auditTableConfigs()); err == nil || !strings.Contains(err.Error(), "exceeds authorized tail 32") {
+			if bad != nil {
+				_ = bad.Close()
+			}
+			t.Fatalf("reopen over tampered tail 48 > pending 32 err=%v, want exceeds authorized tail 32", err)
+		}
+		if err := os.WriteFile(manifestPath, savedManifest, 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Backfill [32,64) and run maintenance cleanup: obsolete [0,64) and
+		// expiry-pending.json(32) must now be cleaned automatically!
+		r4, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("reopen #4 after restoring manifest: %v", err)
+		}
+		buildRes := buildAuditTxIndexRun(t, dir, 32, 64)
+		if err := r4.PublishTransactionIndexRun(buildRes); err != nil {
+			_ = r4.Close()
+			t.Fatalf("PublishTransactionIndexRun([32,64)): %v", err)
+		}
+		stats, err := r4.CompactTransactionIndexTailWithStatsContext(context.Background())
+		if err != nil {
+			_ = r4.Close()
+			t.Fatalf("CompactTransactionIndexTailWithStatsContext after backfill: %v", err)
+		}
+		if stats.CleanedFiles == 0 {
+			_ = r4.Close()
+			t.Fatalf("expected obsolete [0,64) cleaned once [32,64) active, stats=%+v", stats)
+		}
+		if _, err := os.Stat(unpublished64); !errors.Is(err, os.ErrNotExist) {
+			_ = r4.Close()
+			t.Fatalf("obsolete [0,64) survived post-backfill cleanup: err=%v", err)
+		}
+		if _, err := os.Stat(pendingPath); !errors.Is(err, os.ErrNotExist) {
+			_ = r4.Close()
+			t.Fatalf("expiry-pending.json(32) survived post-backfill cleanup: err=%v", err)
+		}
+		if err := r4.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Final clean reopen with neither marker nor orphan.
+		r5, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("final clean reopen: %v", err)
+		}
+		defer r5.Close()
+		if r5.TransactionIndexTail() != 32 || r5.TransactionIndexCoverage() != 64 {
+			t.Fatalf("final bounds = [%d,%d), want [32,64)", r5.TransactionIndexTail(), r5.TransactionIndexCoverage())
+		}
+	})
+
+	t.Run("activeRuns0_8_16WithUnpublished0_32ThenExpire8ReopensAndCleansAfterBackfill", func(t *testing.T) {
+		// Active-manifest variant of R28-P2-1:
+		//   - V2 [0,32) with v2Tail=0, active tx-index runs [0,8) + [8,16), plus an
+		//     unpublished future-build run [0,32) on disk.
+		//   - ExpireTransactionIndexTail(8) deletes [0,8), preserves [0,32), retains
+		//     expiry-pending.json(8), and keeps active [8,16).
+		//   - Multiple writable reopens succeed cleanly; after publishing [16,32),
+		//     the next startup cleanup removes [0,32) and expiry-pending.json(8).
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatal(err)
+		}
+		auditSeedFreezerV1(t, f, 32)
+		if _, err := f.MigrateV2(V2MigrationOptions{
+			Tables:                  []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks:           8,
+			FrameBlocks:             4,
+			MaxSegments:             2,
+			Online:                  true,
+			TransactionIndexEntries: auditTxEntries,
+		}); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if _, err := f.MigrateV2(V2MigrationOptions{
+			Tables:        []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks: 16,
+			FrameBlocks:   4,
+			MaxSegments:   1,
+			Online:        true,
+		}); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+
+		// Plant an unpublished future-build run [0,32) extending past selectedCov=16.
+		unpublished32 := TransactionIndexRunPath(dir, 0, 32)
+		buildAuditTxIndexRun(t, dir, 0, 32)
+
+		pendingPath := transactionIndexPendingExpiryPath(dir)
+		if gotTail, err := f.ExpireTransactionIndexTail(8); err != nil || gotTail != 8 {
+			_ = f.Close()
+			t.Fatalf("ExpireTransactionIndexTail(8) = (%d, %v), want (8, nil)", gotTail, err)
+		}
+		if _, err := os.Stat(TransactionIndexRunPath(dir, 0, 8)); !errors.Is(err, os.ErrNotExist) {
+			_ = f.Close()
+			t.Fatalf("expired [0,8) run survived: err=%v", err)
+		}
+		if _, err := os.Stat(unpublished32); err != nil {
+			_ = f.Close()
+			t.Fatalf("unpublished [0,32) run must stay preserved: %v", err)
+		}
+		if _, err := os.Stat(pendingPath); err != nil {
+			_ = f.Close()
+			t.Fatalf("expiry-pending.json(8) must stay retained while [0,32) overlaps (0,8): %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reopen #1 and Reopen #2 must both succeed with [8,16) readable.
+		for attempt := 1; attempt <= 2; attempt++ {
+			rx, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+			if err != nil {
+				t.Fatalf("active-manifest reopen #%d: %v", attempt, err)
+			}
+			if rx.TransactionIndexTail() != 8 || rx.TransactionIndexCoverage() != 16 {
+				_ = rx.Close()
+				t.Fatalf("reopen #%d bounds = [%d,%d), want [8,16)", attempt, rx.TransactionIndexTail(), rx.TransactionIndexCoverage())
+			}
+			entries, err := auditTxEntries(10, nil)
+			if err != nil || len(entries) == 0 {
+				_ = rx.Close()
+				t.Fatalf("auditTxEntries(10): %v", err)
+			}
+			if cands, err := rx.TransactionIndexCandidates(entries[0].Hash); err != nil || len(cands) == 0 {
+				_ = rx.Close()
+				t.Fatalf("reopen #%d lookup block 10 = (%v, %v), want match", attempt, cands, err)
+			}
+			if attempt == 2 {
+				// Backfill [16,32) and close without compacting so next startup cleanup removes [0,32) + marker.
+				res := buildAuditTxIndexRun(t, dir, 16, 32)
+				if err := rx.PublishTransactionIndexRun(res); err != nil {
+					_ = rx.Close()
+					t.Fatal(err)
+				}
+			}
+			if err := rx.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Reopen #3: startup cleanup removes superseded straddling [0,32) and clears expiry-pending.json(8).
+		r3, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("reopen #3 post-backfill: %v", err)
+		}
+		defer r3.Close()
+		if r3.TransactionIndexTail() != 8 || r3.TransactionIndexCoverage() != 32 {
+			t.Fatalf("reopen #3 bounds = [%d,%d), want [8,32)", r3.TransactionIndexTail(), r3.TransactionIndexCoverage())
+		}
+		if _, err := os.Stat(unpublished32); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("obsolete [0,32) survived startup cleanup: err=%v", err)
+		}
+		if _, err := os.Stat(pendingPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expiry-pending.json(8) survived startup cleanup: err=%v", err)
+		}
+	})
+}
