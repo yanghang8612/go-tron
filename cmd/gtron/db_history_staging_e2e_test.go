@@ -114,19 +114,19 @@ type historyStagingE2EFixture struct {
 }
 
 func newHistoryStagingE2EFixture(t *testing.T) historyStagingE2EFixture {
-	return newHistoryStagingE2EFixtureWithHead(t, 3073)
+	return newHistoryStagingE2EFixtureWithHead(t, 3328)
 }
 
 func newHistoryStagingE2EFixtureWithHead(t *testing.T, head uint64) historyStagingE2EFixture {
 	t.Helper()
-	if head < 3073 {
-		t.Fatal("history staging fixture head must cover the repair and cold rows")
+	if head < 3328 {
+		t.Fatal("history staging fixture head must cover the repair, cold rows, and minimum 256-block history window")
 	}
 	root := t.TempDir()
 	datadir := filepath.Join(root, "datadir")
 	cold := stateSnapshotsDir(datadir)
 	config := filepath.Join(root, "history.toml")
-	if err := os.WriteFile(config, []byte("[history]\nmode = \"archive\"\nprune_window = 1\n"), 0o600); err != nil {
+	if err := os.WriteFile(config, []byte("[history]\nmode = \"archive\"\nprune_window = 256\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(chainDataDir(datadir), 0o700); err != nil {
@@ -331,7 +331,7 @@ func TestHistoryStagingCLIRealDualPebbleMigration(t *testing.T) {
 	}
 	verified, err := f.command(t, "inspect", "--verify-complete", "--plan-id", plan.PlanID)
 	if err != nil || verified.Phase != "inspect" || !verified.VerifiedComplete || !verified.Durable ||
-		verified.HistoryWindow != 1 || verified.PruneMode != "archive" {
+		verified.HistoryWindow != 256 || verified.PruneMode != "archive" {
 		t.Fatalf("verify complete: %+v %v", verified, err)
 	}
 	raw, err := f.commandRaw(t, "inspect", "--verify-complete", "--plan-id", plan.PlanID)
@@ -342,7 +342,7 @@ func TestHistoryStagingCLIRealDualPebbleMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	python := `import json,sys;sys.path.insert(0,sys.argv[1]);import history_staging_migrate as m;record=json.load(sys.stdin);latch={'job_id':sys.argv[2],'candidate_sha256':sys.argv[3],'source':sys.argv[4],'target':sys.argv[5]};m.validate_cli_record(latch,record);assert record['phase']=='inspect' and record['verified_complete'] is True and record['durable'] is True and record['prune_mode']=='archive' and record['history_window']==1`
+	python := `import json,sys;sys.path.insert(0,sys.argv[1]);import history_staging_migrate as m;record=json.load(sys.stdin);latch={'job_id':sys.argv[2],'candidate_sha256':sys.argv[3],'source':sys.argv[4],'target':sys.argv[5]};m.validate_cli_record(latch,record);assert record['phase']=='inspect' and record['verified_complete'] is True and record['durable'] is True and record['prune_mode']=='archive' and record['history_window']==256`
 	source, err := filepath.EvalSymlinks(chainDataDir(f.datadir))
 	if err != nil {
 		t.Fatal(err)
@@ -546,7 +546,7 @@ func TestHistoryStagingCLIParallelPlanMatchesSerialBytes(t *testing.T) {
 	defer runtime.GOMAXPROCS(previousProcs)
 	// Eight complete eligible buckets exercise eight real pinned Pebble views
 	// and cold provers, including mixed cold/hot and hot-only buckets.
-	f := newHistoryStagingE2EFixtureWithHead(t, 9217)
+	f := newHistoryStagingE2EFixtureWithHead(t, 9472)
 	serial, err := f.command(t, "migrate", "--max-buckets", "0", "--plan-workers", "1")
 	if err != nil || serial.PlanID == "" {
 		t.Fatalf("serial plan: %+v %v", serial, err)
@@ -795,12 +795,12 @@ func TestHistoryStagingCLIRejectsChangedHeadOrPlanBeforeSourceDelete(t *testing.
 				if err != nil {
 					t.Fatal(err)
 				}
-				hash, present, err := rawdb.ReadBlockHashByNumberStrict(hot, 3072)
+				hash, present, err := rawdb.ReadBlockHashByNumberStrict(hot, 3327)
 				if err != nil || !present {
 					hot.Close()
 					t.Fatal("missing solid block", err)
 				}
-				if err := rawdb.WriteStageProgressWithHash(hot, rawdb.StageFinish, 3072, hash); err != nil {
+				if err := rawdb.WriteStageProgressWithHash(hot, rawdb.StageFinish, 3327, hash); err != nil {
 					hot.Close()
 					t.Fatal(err)
 				}

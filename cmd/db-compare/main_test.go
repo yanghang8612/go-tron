@@ -5,6 +5,7 @@ import (
 	"os"
 	"testing"
 
+	statesnapshots "github.com/tronprotocol/go-tron/core/state/snapshots"
 	"github.com/tronprotocol/go-tron/internal/dbcompare"
 )
 
@@ -100,5 +101,80 @@ func TestLiveProgressWriterCoalescesAndFlushesLatestSnapshot(t *testing.T) {
 	}
 	if got.Progress == nil || got.Progress.Rows != 100 {
 		t.Fatalf("latest progress was not flushed: %+v", got.Progress)
+	}
+}
+
+func TestSplitStoreFilterFlagsAndValidateSelection(t *testing.T) {
+	stores, exclude := splitStoreFilterFlags(",", "")
+	if _, err := dbcompare.ValidateStoreSelection("", stores, exclude); err == nil {
+		t.Fatal("expected error for empty comma --stores")
+	}
+	stores, exclude = splitStoreFilterFlags("storage-row", "storage-row")
+	if _, err := dbcompare.ValidateStoreSelection("", stores, exclude); err == nil {
+		t.Fatal("expected error for contradictory --stores and --exclude-stores")
+	}
+	stores, exclude = splitStoreFilterFlags("", "")
+	if selected, err := dbcompare.ValidateStoreSelection("contract", stores, exclude); err != nil || len(selected) != 1 || selected[0] != "contract" {
+		t.Fatalf("valid --only-store contract = %v, %v", selected, err)
+	}
+}
+
+func TestBuildCLICheckpointFingerprint(t *testing.T) {
+	base := t.TempDir()
+	fp1 := buildCLICheckpointFingerprint(base+"/a/chaindata", "", "", "", base+"/java", "", nil)
+	fp2 := buildCLICheckpointFingerprint(base+"/a/./chaindata", "", "", "", base+"/java", "", nil)
+	fp3 := buildCLICheckpointFingerprint(base+"/b/chaindata", "", "", "", base+"/java", "", nil)
+	if fp1 != fp2 {
+		t.Fatalf("equivalent paths produced different fingerprints: %q vs %q", fp1, fp2)
+	}
+	if fp1 == fp3 {
+		t.Fatalf("distinct DB paths produced identical fingerprint: %q", fp1)
+	}
+
+	// Replacing a snapshot manifest with identical Version/SegmentCount/VisibleTxStart/End
+	// but different Generation, LatestStateTxNum, or segment metadata must change the fingerprint.
+	makeManifest := func() *statesnapshots.Manifest {
+		return &statesnapshots.Manifest{
+			Version:          statesnapshots.CurrentManifestVersion,
+			Generation:       1,
+			LatestStateTxNum: 500,
+			VisibleTxStart:   1,
+			VisibleTxEnd:     500,
+			Segments: []statesnapshots.SegmentRef{{
+				Kind:       statesnapshots.SegmentHistory,
+				FromTxNum:  1,
+				ToTxNum:    500,
+				Path:       "history/seg-1-500.seg",
+				Size:       4096,
+				Checksum:   "sha256:aaa",
+				LookupRoot: "0x111",
+			}},
+		}
+	}
+	baseManifest := makeManifest()
+	baseFP := buildCLICheckpointFingerprintWithManifest(base+"/a", "", "", base+"/snap", base+"/java", "", baseManifest)
+	sameFP := buildCLICheckpointFingerprintWithManifest(base+"/a", "", "", base+"/snap", base+"/java", "", makeManifest())
+	if baseFP != sameFP {
+		t.Fatalf("identical manifests produced different fingerprints: %q vs %q", baseFP, sameFP)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*statesnapshots.Manifest)
+	}{
+		{name: "generation", mutate: func(m *statesnapshots.Manifest) { m.Generation = 2 }},
+		{name: "latest-state-txnum", mutate: func(m *statesnapshots.Manifest) { m.LatestStateTxNum = 501 }},
+		{name: "segment-path", mutate: func(m *statesnapshots.Manifest) { m.Segments[0].Path = "history/seg-1-500-v2.seg" }},
+		{name: "segment-size", mutate: func(m *statesnapshots.Manifest) { m.Segments[0].Size = 8192 }},
+		{name: "segment-checksum", mutate: func(m *statesnapshots.Manifest) { m.Segments[0].Checksum = "sha256:bbb" }},
+		{name: "segment-lookup-root", mutate: func(m *statesnapshots.Manifest) { m.Segments[0].LookupRoot = "0x222" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mod := makeManifest()
+			tc.mutate(mod)
+			modFP := buildCLICheckpointFingerprintWithManifest(base+"/a", "", "", base+"/snap", base+"/java", "", mod)
+			if modFP == baseFP {
+				t.Fatalf("mutating manifest %s did not change checkpoint fingerprint: %q", tc.name, modFP)
+			}
+		})
 	}
 }

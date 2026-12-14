@@ -51,22 +51,7 @@ func logConfigHandler(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, gtronlog.CurrentConfig())
 		return
 	case http.MethodPost:
-		if r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != "" {
-			writeJSON(w, http.StatusForbidden, map[string]string{
-				"error": "runtime log mutation is forbidden via reverse proxy",
-			})
-			return
-		}
-		if !isLoopbackHostHeader(r.Host) {
-			writeJSON(w, http.StatusForbidden, map[string]string{
-				"error": "POST /debug/log requires loopback Host header",
-			})
-			return
-		}
-		if !hasLogMutationCSRFHeader(r) {
-			writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{
-				"error": "POST /debug/log requires Content-Type: application/json or X-Gtron-Debug header",
-			})
+		if !validateDebugMutationRequest(w, r, "/debug/log") {
 			return
 		}
 		override, err := parseLogOverrideRequest(r)
@@ -107,6 +92,37 @@ func logConfigHandler(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "GET, HEAD, POST")
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 	}
+}
+
+// validateDebugMutationRequest enforces the shared loopback-only, non-proxied,
+// POST + CSRF-header guard for all mutating /debug/* endpoints.
+func validateDebugMutationRequest(w http.ResponseWriter, r *http.Request, endpoint string) bool {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{
+			"error": fmt.Sprintf("mutating %s requires POST", endpoint),
+		})
+		return false
+	}
+	if r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != "" || r.Header.Get("Forwarded") != "" {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": fmt.Sprintf("runtime mutation on %s is forbidden via reverse proxy", endpoint),
+		})
+		return false
+	}
+	if !isLoopbackHostHeader(r.Host) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": fmt.Sprintf("POST %s requires loopback Host header", endpoint),
+		})
+		return false
+	}
+	if !hasLogMutationCSRFHeader(r) {
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{
+			"error": fmt.Sprintf("POST %s requires Content-Type: application/json or X-Gtron-Debug header", endpoint),
+		})
+		return false
+	}
+	return true
 }
 
 func isLoopbackHostHeader(hostHeader string) bool {

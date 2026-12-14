@@ -80,18 +80,37 @@ func NewServer(addr string) *Server {
 	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 
-	// Toggle block + mutex profilers via query: ?rate=N for block (nanoseconds
-	// between samples, 0 disables), ?fraction=N for mutex (1/N events sampled,
-	// 0 disables). Both default to off on a Go process; enabling them adds
+	// Toggle block + mutex profilers via loopback POST (with X-Gtron-Debug or
+	// Content-Type: application/json): ?rate=N for block (nanoseconds between
+	// samples, 0 disables), ?fraction=N for mutex (1/N events sampled, 0
+	// disables). Both default to off on a Go process; enabling them adds
 	// per-event overhead so we expose the toggle here rather than turning them
 	// on unconditionally at startup.
 	mux.HandleFunc("/debug/block", func(w http.ResponseWriter, r *http.Request) {
-		rate := parseIntDefault(r.URL.Query().Get("rate"), 0)
+		if !validateDebugMutationRequest(w, r, "/debug/block") {
+			return
+		}
+		rate, err := parseOptionalNonNegativeInt(r.URL.Query().Get("rate"), 0)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": fmt.Sprintf("invalid rate: %v", err),
+			})
+			return
+		}
 		runtime.SetBlockProfileRate(rate)
 		fmt.Fprintf(w, "block profile rate set to %d ns\n", rate)
 	})
 	mux.HandleFunc("/debug/mutex", func(w http.ResponseWriter, r *http.Request) {
-		frac := parseIntDefault(r.URL.Query().Get("fraction"), 0)
+		if !validateDebugMutationRequest(w, r, "/debug/mutex") {
+			return
+		}
+		frac, err := parseOptionalNonNegativeInt(r.URL.Query().Get("fraction"), 0)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": fmt.Sprintf("invalid fraction: %v", err),
+			})
+			return
+		}
 		runtime.SetMutexProfileFraction(frac)
 		fmt.Fprintf(w, "mutex profile fraction set to %d\n", frac)
 	})
@@ -112,8 +131,8 @@ func NewServer(addr string) *Server {
 	//   ?top=N            limit results (default 100; 0 = unlimited)
 	//   ?sort=activity|puts|deletes|bytes  (default activity)
 	//   ?domain=Name      filter to a single KVDomain (e.g. SystemDynamicProperty)
-	//   ?enabled=true|false  toggle tracker recording (POST/GET both honored)
-	//   ?reset=true       clear all tracked entries (no-op when false/absent)
+	//   ?enabled=true|false  toggle tracker recording (requires loopback POST + CSRF header)
+	//   ?reset=true       clear all tracked entries (requires loopback POST + CSRF header)
 	// Returns JSON: { enabled: bool, count: int, top: [ { domain, keyHex,
 	// puts, deletes, putBytes } ] }
 	mux.HandleFunc("/debug/state-hotspots", stateHotspotsHandler)
@@ -164,6 +183,21 @@ func parseIntDefault(s string, def int) int {
 	return n
 }
 
+func parseOptionalNonNegativeInt(s string, def int) (int, error) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil {
+		return 0, fmt.Errorf("expected integer, got %q", s)
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("must be non-negative, got %d", n)
+	}
+	return n, nil
+}
+
 // metricsHandler serves /debug/metrics as an operator-facing JSON snapshot of
 // the process-wide go-ethereum metrics registry. Repeat ?prefix= to select
 // multiple families from one registry snapshot without returning unrelated
@@ -211,20 +245,59 @@ func metricsHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // stateHotspotsHandler serves /debug/state-hotspots. Uses the process
-// singleton state.DefaultKVHotspotTracker.
+// singleton state.DefaultKVHotspotTracker. Read-only GET/HEAD queries return a
+// snapshot; mutating ?enabled= or ?reset= queries require a loopback POST with
+// CSRF header (matching /debug/log).
 func stateHotspotsHandler(w http.ResponseWriter, r *http.Request) {
 	tracker := state.DefaultKVHotspotTracker()
 	q := r.URL.Query()
+	wantsMutation := q.Has("enabled") || q.Has("reset")
 
-	if v := q.Get("enabled"); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			tracker.SetEnabled(b)
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, "":
+		if wantsMutation {
+			w.Header().Set("Allow", "POST")
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{
+				"error": "mutating /debug/state-hotspots (enabled/reset) requires POST",
+			})
+			return
 		}
-	}
-	if v := q.Get("reset"); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil && b {
+	case http.MethodPost:
+		if !validateDebugMutationRequest(w, r, "/debug/state-hotspots") {
+			return
+		}
+		var setEnabled *bool
+		var doReset bool
+		if q.Has("enabled") {
+			b, err := strconv.ParseBool(q.Get("enabled"))
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error": fmt.Sprintf("invalid enabled %q", q.Get("enabled")),
+				})
+				return
+			}
+			setEnabled = &b
+		}
+		if q.Has("reset") {
+			b, err := strconv.ParseBool(q.Get("reset"))
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error": fmt.Sprintf("invalid reset %q", q.Get("reset")),
+				})
+				return
+			}
+			doReset = b
+		}
+		if setEnabled != nil {
+			tracker.SetEnabled(*setEnabled)
+		}
+		if doReset {
 			tracker.Reset()
 		}
+	default:
+		w.Header().Set("Allow", "GET, HEAD, POST")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
 	}
 
 	top := parseIntDefault(q.Get("top"), 100)

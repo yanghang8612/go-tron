@@ -1005,3 +1005,71 @@ func TestApplyHistoryConfig_FineGrainedPruneDistances(t *testing.T) {
 			cfgOverride.EffectiveBlockPruneWindow(), cfgOverride.EffectiveHistoryPruneWindow())
 	}
 }
+
+func TestApplyHistoryConfig_ColdModesEnforceMinHistoryPruneWindow(t *testing.T) {
+	minWindow := historyMinBlocksStatePruneWindow
+	if domainStateReorgWindow > minWindow {
+		minWindow = domainStateReorgWindow
+	}
+
+	for _, mode := range []string{params.HistoryModeSnap, params.HistoryModeArchive} {
+		t.Run(mode+"/reject-cli-1", func(t *testing.T) {
+			ctx := makeHistoryFlagSet(t, []string{"--prune.mode", mode, "--prune.distance.history", "1"})
+			err := applyHistoryConfig(ctx, &params.ChainConfig{})
+			if err == nil || !strings.Contains(err.Error(), "minimum safe state retention window") {
+				t.Fatalf("mode %s with history=1: err=%v, want minimum safe state retention window error", mode, err)
+			}
+		})
+
+		t.Run(mode+"/reject-cli-below-min", func(t *testing.T) {
+			ctx := makeHistoryFlagSet(t, []string{"--prune.mode", mode, "--prune.distance.history", "255"})
+			err := applyHistoryConfig(ctx, &params.ChainConfig{})
+			if err == nil || !strings.Contains(err.Error(), "minimum safe state retention window") {
+				t.Fatalf("mode %s with history=255: err=%v, want minimum safe state retention window error", mode, err)
+			}
+		})
+
+		t.Run(mode+"/reject-toml-below-min", func(t *testing.T) {
+			tomlPath := filepath.Join(t.TempDir(), mode+".toml")
+			body := "[history]\nmode = \"" + mode + "\"\nprune_window = 1\n"
+			if err := os.WriteFile(tomlPath, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx := makeHistoryFlagSet(t, []string{"--config", tomlPath})
+			err := applyHistoryConfig(ctx, &params.ChainConfig{})
+			if err == nil || !strings.Contains(err.Error(), "minimum safe state retention window") {
+				t.Fatalf("TOML mode %s with prune_window=1: err=%v, want minimum safe state retention window error", mode, err)
+			}
+		})
+
+		t.Run(mode+"/accept-at-min", func(t *testing.T) {
+			ctx := makeHistoryFlagSet(t, []string{"--prune.mode", mode, "--prune.distance.history", "256"})
+			cfg := &params.ChainConfig{}
+			if err := applyHistoryConfig(ctx, cfg); err != nil {
+				t.Fatalf("mode %s with history=%d unexpectedly failed: %v", mode, minWindow, err)
+			}
+			if got := cfg.EffectiveHistoryPruneWindow(); got != 256 {
+				t.Fatalf("mode %s EffectiveHistoryPruneWindow() = %d, want 256", mode, got)
+			}
+			policy := domainStatePrunePolicy(cfg, domainStateReorgWindow)
+			if err := policy.Validate(); err != nil {
+				t.Fatalf("mode %s policy.Validate(): %v", mode, err)
+			}
+			if policy.ReorgWindow != domainStateReorgWindow {
+				t.Fatalf("mode %s policy.ReorgWindow = %d, want %d", mode, policy.ReorgWindow, domainStateReorgWindow)
+			}
+		})
+	}
+
+	// Preserve 0 in archive mode as default / legacy no-prune override.
+	t.Run("archive/accept-zero", func(t *testing.T) {
+		ctx := makeHistoryFlagSet(t, []string{"--prune.mode", "archive", "--prune.distance.history", "0"})
+		cfg := &params.ChainConfig{}
+		if err := applyHistoryConfig(ctx, cfg); err != nil {
+			t.Fatalf("archive mode with history=0 unexpectedly failed: %v", err)
+		}
+		if cfg.HistoryPruneWindow != 0 {
+			t.Fatalf("archive HistoryPruneWindow = %d, want 0", cfg.HistoryPruneWindow)
+		}
+	})
+}

@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -56,6 +59,11 @@ func main() {
 	}
 	if *storageMode != "bucket" && *storageMode != "full-index" {
 		fmt.Fprintf(os.Stderr, "unsupported --storage-mode %q (want bucket or full-index)\n", *storageMode)
+		os.Exit(2)
+	}
+	storesList, excludeList := splitStoreFilterFlags(*storesFlag, *excludeStores)
+	if _, err := dbcompare.ValidateStoreSelection(*onlyStore, storesList, excludeList); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid store selection: %v\n", err)
 		os.Exit(2)
 	}
 	gtronlog.SetupCLI()
@@ -192,21 +200,14 @@ func main() {
 		chainDB.SetChainIndexReader(snapMgr)
 	}
 
-	var storesList, excludeList []string
-	if strings.TrimSpace(*storesFlag) != "" {
-		storesList = strings.Split(*storesFlag, ",")
-	}
-	if strings.TrimSpace(*excludeStores) != "" {
-		excludeList = strings.Split(*excludeStores, ",")
-	}
-
 	writeInitialJSON("starting comparison")
 	progressJSON := newLiveProgressWriter(liveJSON)
 	progressDifferenceLimit := *liveDiffs
 
+	checkpointFP := buildCLICheckpointFingerprint(gtronDir, historyDir, ancientDir, snapDir, javaDir, *asOfOverlayDir, snapMgr)
 	report, err := dbcompare.Compare(gtron, java, dbcompare.Options{
 		Height: targetHeight, OnlyStore: *onlyStore, Stores: storesList, ExcludeStores: excludeList,
-		CheckpointDir: *checkpointDir, Network: *network, ChainDB: chainDB,
+		CheckpointDir: *checkpointDir, CheckpointFingerprint: checkpointFP, Network: *network, ChainDB: chainDB,
 		CodeColdHistory: codeCold, CodeColdTxNum: codeColdTxNum,
 		StorageMode: *storageMode, TmpDir: *tmpDir,
 		MaxDifferences: *maxDiffs, MaxDifferencesPerStore: *storeDiffs,
@@ -411,6 +412,56 @@ func liveReportSnapshot(report *dbcompare.Report, maxDifferences int) *dbcompare
 	}
 	snapshot.Differences = append([]dbcompare.Difference(nil), report.Differences[:limit]...)
 	return &snapshot
+}
+
+func splitStoreFilterFlags(storesFlag, excludeFlag string) (storesList, excludeList []string) {
+	if storesFlag != "" {
+		storesList = strings.Split(storesFlag, ",")
+	}
+	if excludeFlag != "" {
+		excludeList = strings.Split(excludeFlag, ",")
+	}
+	return storesList, excludeList
+}
+
+func canonicalCLIPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(p)
+}
+
+func buildCLICheckpointFingerprint(gtronDir, historyDir, ancientDir, snapDir, javaDir, overlayDir string, snapMgr *statesnapshots.Manager) string {
+	var manifest *statesnapshots.Manifest
+	if snapMgr != nil {
+		manifest = snapMgr.Manifest()
+	}
+	return buildCLICheckpointFingerprintWithManifest(gtronDir, historyDir, ancientDir, snapDir, javaDir, overlayDir, manifest)
+}
+
+func buildCLICheckpointFingerprintWithManifest(gtronDir, historyDir, ancientDir, snapDir, javaDir, overlayDir string, manifest *statesnapshots.Manifest) string {
+	parts := []string{
+		"gtron=" + canonicalCLIPath(gtronDir),
+		"history=" + canonicalCLIPath(historyDir),
+		"ancient=" + canonicalCLIPath(ancientDir),
+		"snap=" + canonicalCLIPath(snapDir),
+		"java=" + canonicalCLIPath(javaDir),
+		"overlay=" + canonicalCLIPath(overlayDir),
+	}
+	if manifest != nil {
+		if raw, err := json.Marshal(manifest); err == nil {
+			sum := sha256.Sum256(raw)
+			parts = append(parts, "manifest_sha256="+hex.EncodeToString(sum[:]))
+		} else {
+			parts = append(parts, fmt.Sprintf("manifest=v%d:g%d:%d:%d:%d:%d",
+				manifest.Version, manifest.Generation, manifest.LatestStateTxNum,
+				len(manifest.Segments), manifest.VisibleTxStart, manifest.VisibleTxEnd))
+		}
+	}
+	return strings.Join(parts, "|")
 }
 
 func fatal(action string, err error) {

@@ -121,16 +121,20 @@ func applyHistoryConfig(ctx *cli.Context, cfg *params.ChainConfig) error {
 		}
 	}
 	if cfg.HistoryPruneWindow > 0 {
+		minStateWindow := historyMinBlocksStatePruneWindow
+		if domainStateReorgWindow > minStateWindow {
+			minStateWindow = domainStateReorgWindow
+		}
 		switch {
 		case cfg.PrunesBlockHistory() && cfg.BlockPruneWindow == 0 && cfg.HistoryPruneWindow < params.HistoryMinimalDefaultPruneWindow:
 			return fmt.Errorf("invalid history prune_window %d for %s mode: minimum safe block-expiry window is %d blocks (TRON TAPOS/tx-dedup window)",
 				cfg.HistoryPruneWindow, mode, params.HistoryMinimalDefaultPruneWindow)
-		case cfg.PrunesBlockHistory() && cfg.BlockPruneWindow > 0 && cfg.HistoryPruneWindow < historyMinBlocksStatePruneWindow:
+		case cfg.PrunesBlockHistory() && cfg.BlockPruneWindow > 0 && cfg.HistoryPruneWindow < minStateWindow:
 			return fmt.Errorf("invalid --prune.distance.history %d for %s mode: minimum safe state retention window is %d blocks",
-				cfg.HistoryPruneWindow, mode, historyMinBlocksStatePruneWindow)
-		case mode == params.HistoryModeBlocks && cfg.HistoryPruneWindow < historyMinBlocksStatePruneWindow:
-			return fmt.Errorf("invalid history prune_window %d for %s mode: minimum safe state retention window is %d blocks",
-				cfg.HistoryPruneWindow, mode, historyMinBlocksStatePruneWindow)
+				cfg.HistoryPruneWindow, mode, minStateWindow)
+		case (mode == params.HistoryModeBlocks || mode == params.HistoryModeSnap || mode == params.HistoryModeArchive) && cfg.HistoryPruneWindow < minStateWindow:
+			return fmt.Errorf("invalid --prune.distance.history %d for %s mode: minimum safe state retention window is %d blocks",
+				cfg.HistoryPruneWindow, mode, minStateWindow)
 		}
 	}
 	return nil

@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/common/log"
 	chainfreezer "github.com/tronprotocol/go-tron/core/freezer"
@@ -51,11 +52,15 @@ func main() {
 	if _, err := os.Stat(dbPath); err != nil {
 		log.Crit("datadir not accessible", "path", dbPath, "err", err)
 	}
-	db, err := rawdb.NewPebbleDB(dbPath, 256, 500)
+	db, err := openBalanceTraceDB(dbPath)
 	if err != nil {
-		log.Crit("open pebble", "err", err)
+		log.Crit("open pebble read-only", "path", dbPath, "err", err)
 	}
-	defer db.Close()
+	defer func() {
+		if err := db.Close(); err != nil {
+			log.Warn("close pebble", "path", dbPath, "err", err)
+		}
+	}()
 	var ancient rawdb.AncientReader = rawdb.NoopAncient{}
 	ancientPath := filepath.Join(*datadir, "gtron", "ancient")
 	if info, err := os.Stat(ancientPath); err == nil && info.IsDir() {
@@ -63,7 +68,11 @@ func main() {
 		if err != nil {
 			log.Crit("open ancient", "path", ancientPath, "err", err)
 		}
-		defer fz.Close()
+		defer func() {
+			if err := fz.Close(); err != nil {
+				log.Warn("close ancient", "path", ancientPath, "err", err)
+			}
+		}()
 		ancient = rawdb.NewFreezerReader(fz)
 	}
 	snapshotPath := filepath.Join(*datadir, "gtron", "state-snapshots")
@@ -71,6 +80,11 @@ func main() {
 	if err != nil {
 		log.Crit("open state snapshots", "path", snapshotPath, "err", err)
 	}
+	defer func() {
+		if err := snapshotManager.Close(); err != nil {
+			log.Warn("close state snapshots", "path", snapshotPath, "err", err)
+		}
+	}()
 	ancient = rawdb.NewFallbackAncientReader(ancient, snapshotManager)
 	chaindb := rawdb.NewChainDB(db, ancient)
 	chaindb.SetChainIndexReader(snapshotManager)
@@ -168,6 +182,10 @@ func main() {
 	fmt.Printf("WitnessPayPerBlock=%d\n", dp.WitnessPayPerBlock())
 	fmt.Printf("ChangeDelegation=%v\n", dp.ChangeDelegation())
 	fmt.Printf("\n%d transactions touched %x in [%d..%d]\n", hits, target.Bytes(), *from, end)
+}
+
+func openBalanceTraceDB(dbPath string) (ethdb.KeyValueStore, error) {
+	return rawdb.NewPebbleDBReadOnly(dbPath, 256, 500)
 }
 
 func readBalanceTraceBlockNumber(chaindb *rawdb.ChainDB, hash tcommon.Hash) (uint64, bool, error) {

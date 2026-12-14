@@ -60,6 +60,7 @@ type Options struct {
 	Stores                 []string
 	ExcludeStores          []string
 	CheckpointDir          string
+	CheckpointFingerprint  string
 	Network                string // "", "auto", "mainnet", "nile"
 	ChainDB                *rawdb.ChainDB
 	CodeColdHistory        state.StateCodeColdHistoryAtOrBefore
@@ -370,6 +371,8 @@ type comparer struct {
 	differencesByStoreKind map[string]int
 	includeStores          map[string]struct{}
 	excludeStores          map[string]struct{}
+	checkpointBase         storeCheckpointMeta
+	checkpointDisabled     bool
 	isNile                 bool
 	energyLimitForkBlock   int64
 	hasEnergyLimitFork     bool
@@ -570,8 +573,12 @@ func Compare(gtron ethdb.KeyValueStore, java *JavaStores, opts Options) (*Report
 	if opts.MaxDifferences <= 0 {
 		opts.MaxDifferences = 100
 	}
+	includeStores, excludeStores, selectedStores, err := resolveStoreSelection(opts.OnlyStore, opts.Stores, opts.ExcludeStores)
+	if err != nil {
+		return nil, err
+	}
 	if opts.OnlyStore != "" {
-		opts.Stores = append(opts.Stores, opts.OnlyStore)
+		opts.Stores = append(append([]string(nil), opts.Stores...), opts.OnlyStore)
 	}
 	chainDB := opts.ChainDB
 	if chainDB == nil {
@@ -579,8 +586,8 @@ func Compare(gtron ethdb.KeyValueStore, java *JavaStores, opts Options) (*Report
 	}
 	c := &comparer{
 		opts:          opts,
-		includeStores: normalizeStoreSet(opts.Stores),
-		excludeStores: normalizeStoreSet(opts.ExcludeStores),
+		includeStores: includeStores,
+		excludeStores: excludeStores,
 		chain:         chainDB,
 		report: &Report{
 			Height:            opts.Height,
@@ -612,25 +619,32 @@ func Compare(gtron ethdb.KeyValueStore, java *JavaStores, opts Options) (*Report
 	if gtronHeadNum != opts.Height || javaHeadNum != opts.Height {
 		return nil, fmt.Errorf("height guard failed: requested=%d gtron_head=%d java_head=%d", opts.Height, gtronHeadNum, javaHeadNum)
 	}
+	var cacheable bool
+	c.checkpointBase, cacheable = c.buildCheckpointMetaBase(gtron, chainDB, java)
+	c.checkpointDisabled = !cacheable
 
 	// Fast path when only storage-row is selected (matches existing --only-store behavior).
-	if len(c.includeStores) == 1 {
-		if _, ok := c.includeStores["storage-row"]; ok {
-			if err := c.runStore("storage-row", func() error {
-				return c.compareStorageRows(gtron, java.Store("storage-row"), java.Store("contract"))
-			}); err != nil {
-				return nil, err
-			}
-			c.finalizeDifferenceSamples()
-			return c.report, nil
+	if len(selectedStores) == 1 && equalStoreName(selectedStores[0], "storage-row") {
+		if err := c.runStore("storage-row", func() error {
+			return c.compareStorageRows(gtron, java.Store("storage-row"), java.Store("contract"))
+		}); err != nil {
+			return nil, err
 		}
+		c.finalizeDifferenceSamples()
+		return c.report, nil
 	}
 
 	statedb, err := c.newStateDB(gtron)
 	if err != nil {
 		return nil, fmt.Errorf("open gtron head state: %w", err)
 	}
-	dp := state.LoadDynamicProperties(gtron, statedb)
+	dp, err := state.LoadDynamicPropertiesStrict(gtron, statedb)
+	if err != nil {
+		return nil, fmt.Errorf("load gtron dynamic properties: %w", err)
+	}
+	if err := statedb.Error(); err != nil {
+		return nil, fmt.Errorf("load gtron dynamic properties state: %w", err)
+	}
 	statedb.SetDynamicProperties(dp)
 
 	if err := c.runStore("block", func() error { return c.compareBlock(gtron, java) }); err != nil {
@@ -724,28 +738,249 @@ func (c *comparer) detectNetwork(chainDB *rawdb.ChainDB, java *JavaStores) {
 	}
 }
 
+func readKVStrict(store ethdb.KeyValueStore, key []byte) ([]byte, bool, error) {
+	if store == nil {
+		return nil, false, nil
+	}
+	has, err := store.Has(key)
+	if err != nil {
+		return nil, false, err
+	}
+	if !has {
+		return nil, false, nil
+	}
+	val, err := store.Get(key)
+	if err != nil {
+		return nil, false, err
+	}
+	return val, true, nil
+}
+
+func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *rawdb.ChainDB, java *JavaStores) (storeCheckpointMeta, bool) {
+	cacheable := true
+	meta := storeCheckpointMeta{
+		Version:                storeCheckpointVersion,
+		Height:                 c.opts.Height,
+		GtronHead:              c.report.GtronHead,
+		JavaHead:               c.report.JavaHead,
+		Network:                c.report.Network,
+		ReverseAccounts:        c.opts.ReverseAccounts,
+		ReverseStores:          c.opts.ReverseStores,
+		StorageMode:            normalizeStorageMode(c.opts.StorageMode),
+		CodeColdHistory:        c.opts.CodeColdHistory != nil,
+		CodeColdTxNum:          c.opts.CodeColdTxNum,
+		MaxDifferences:         c.opts.MaxDifferences,
+		MaxDifferencesPerStore: c.opts.MaxDifferencesPerStore,
+		CheckpointFingerprint:  c.opts.CheckpointFingerprint,
+	}
+	if c.opts.AsOfMeta != nil {
+		asOfCopy := *c.opts.AsOfMeta
+		meta.AsOf = &asOfCopy
+	}
+	var headHash tcommon.Hash
+	if gtron != nil {
+		h, ok, err := rawdb.ReadHeadBlockHashStrict(gtron)
+		if err != nil {
+			cacheable = false
+		} else if ok && h != (tcommon.Hash{}) {
+			headHash = h
+			meta.GtronHeadBlockHash = h.Hex()
+		}
+		if rawProp, ok, err := rawdb.ReadDynamicPropertyStrict(gtron, "latest_block_header_hash"); err != nil {
+			cacheable = false
+		} else if ok {
+			meta.GtronHeaderPropertyHash = "present:" + hex.EncodeToString(rawProp)
+		}
+	}
+	if chainDB != nil {
+		var stateRootTarget tcommon.Hash
+		if h, ok, err := chainDB.BlockHashByNumberStrict(c.opts.Height); err != nil {
+			cacheable = false
+		} else if ok && h != (tcommon.Hash{}) {
+			meta.GtronCanonicalTargetBlockHash = h.Hex()
+			stateRootTarget = h
+		} else {
+			stateRootTarget = headHash
+		}
+		if raw, ok, err := rawdb.ReadBlockRawStrict(chainDB, c.opts.Height); err != nil {
+			cacheable = false
+		} else if ok {
+			sum := sha256.Sum256(raw)
+			meta.GtronTargetBlockBodySHA256 = "present:" + hex.EncodeToString(sum[:])
+		}
+		if stateRootTarget != (tcommon.Hash{}) {
+			if root, ok, err := rawdb.ReadBlockStateRootStrict(chainDB, stateRootTarget); err != nil {
+				cacheable = false
+			} else if ok && root != (tcommon.Hash{}) {
+				meta.GtronStateRoot = root.Hex()
+			}
+		}
+		if g0, ok, err := chainDB.BlockHashByNumberStrict(0); err != nil {
+			cacheable = false
+		} else if ok && g0 != (tcommon.Hash{}) {
+			meta.GtronGenesisHash = g0.Hex()
+		}
+		if c.opts.Height > 0 {
+			if raw, ok, err := rawdb.ReadBlockRawStrict(chainDB, 0); err != nil {
+				cacheable = false
+			} else if ok {
+				sum := sha256.Sum256(raw)
+				meta.GtronGenesisBlockBodySHA256 = "present:" + hex.EncodeToString(sum[:])
+			}
+		}
+	}
+	if gtron != nil {
+		if head, ok, err := rawdb.ReadStateCommitmentHead(gtron); err != nil {
+			cacheable = false
+		} else if ok {
+			meta.GtronMuHashRoot = fmt.Sprintf("%d:%s:%s", head.BlockNum, head.BlockHash.Hex(), head.Root.Hex())
+		}
+	}
+	if java != nil {
+		meta.JavaRoot = java.Root
+		meta.JavaEngine = java.Engine
+		meta.JavaSplitBlockNum = java.SplitBlockNum
+		if discovered := java.Discovered(); len(discovered) > 0 {
+			sort.Strings(discovered)
+			meta.JavaDiscoveredStores = discovered
+		}
+		if len(java.WALRecoveredStores) > 0 {
+			meta.JavaWALRecoveredStores = make(map[string]int, len(java.WALRecoveredStores))
+			for k, v := range java.WALRecoveredStores {
+				meta.JavaWALRecoveredStores[k] = v
+			}
+		}
+		if java.BlockIndex != nil {
+			var num [8]byte
+			binary.BigEndian.PutUint64(num[:], c.opts.Height)
+			if id, present, err := readKVStrict(java.BlockIndex, num[:]); err != nil {
+				cacheable = false
+			} else if present {
+				meta.JavaBlockIndexTargetHash = "present:" + hex.EncodeToString(id)
+				if java.Block != nil {
+					if raw, bodyPresent, err := readKVStrict(java.Block, id); err != nil {
+						cacheable = false
+					} else if bodyPresent {
+						sum := sha256.Sum256(raw)
+						meta.JavaTargetBlockBodySHA256 = "present:" + hex.EncodeToString(sum[:])
+					}
+				}
+			}
+			var zero [8]byte
+			if id, present, err := readKVStrict(java.BlockIndex, zero[:]); err != nil {
+				cacheable = false
+			} else if present {
+				meta.JavaGenesisHash = "present:" + hex.EncodeToString(id)
+				if c.opts.Height > 0 && java.Block != nil {
+					if raw, bodyPresent, err := readKVStrict(java.Block, id); err != nil {
+						cacheable = false
+					} else if bodyPresent {
+						sum := sha256.Sum256(raw)
+						meta.JavaGenesisBlockBodySHA256 = "present:" + hex.EncodeToString(sum[:])
+					}
+				}
+			}
+		}
+		if java.Properties != nil {
+			type rawKV struct {
+				key []byte
+				val []byte
+			}
+			var headerProps []rawKV
+			it := java.Properties.NewIterator(nil, nil)
+			for it.Next() {
+				if normalizePropertyKey(it.Key()) == "latest_block_header_hash" {
+					headerProps = append(headerProps, rawKV{
+						key: append([]byte(nil), it.Key()...),
+						val: append([]byte(nil), it.Value()...),
+					})
+				}
+			}
+			if err := it.Error(); err != nil {
+				cacheable = false
+			}
+			it.Release()
+			if len(headerProps) > 0 {
+				sort.Slice(headerProps, func(i, j int) bool {
+					return bytes.Compare(headerProps[i].key, headerProps[j].key) < 0
+				})
+				h := sha256.New()
+				var lenBuf [8]byte
+				binary.BigEndian.PutUint64(lenBuf[:], uint64(len(headerProps)))
+				h.Write(lenBuf[:])
+				for _, kv := range headerProps {
+					binary.BigEndian.PutUint64(lenBuf[:], uint64(len(kv.key)))
+					h.Write(lenBuf[:])
+					h.Write(kv.key)
+					binary.BigEndian.PutUint64(lenBuf[:], uint64(len(kv.val)))
+					h.Write(lenBuf[:])
+					h.Write(kv.val)
+				}
+				meta.JavaHeaderPropertyHash = "present:" + hex.EncodeToString(h.Sum(nil))
+			}
+		}
+	}
+	return meta, cacheable
+}
+
+func (c *comparer) checkpointMetaForStore(name string) storeCheckpointMeta {
+	meta := c.checkpointBase
+	meta.Version = storeCheckpointVersion
+	meta.Store = strings.ToLower(strings.TrimSpace(name))
+	meta.Height = c.opts.Height
+	meta.GtronHead = c.report.GtronHead
+	meta.JavaHead = c.report.JavaHead
+	if meta.Network == "" {
+		meta.Network = c.report.Network
+	}
+	meta.ReverseAccounts = c.opts.ReverseAccounts
+	meta.ReverseStores = c.opts.ReverseStores
+	meta.StorageMode = normalizeStorageMode(c.opts.StorageMode)
+	meta.CodeColdHistory = c.opts.CodeColdHistory != nil
+	meta.CodeColdTxNum = c.opts.CodeColdTxNum
+	meta.MaxDifferences = c.opts.MaxDifferences
+	meta.MaxDifferencesPerStore = c.opts.MaxDifferencesPerStore
+	meta.CheckpointFingerprint = c.opts.CheckpointFingerprint
+	if c.opts.AsOfMeta != nil && meta.AsOf == nil {
+		asOfCopy := *c.opts.AsOfMeta
+		meta.AsOf = &asOfCopy
+	}
+	return meta
+}
+
 func (c *comparer) runStore(name string, fn func() error) error {
 	if !c.storeSelected(name) {
 		return nil
 	}
-	if cp, ok, err := loadStoreCheckpoint(c.opts.CheckpointDir, name, c.opts.Height, c.report.GtronHead, c.report.JavaHead); err != nil {
-		return err
-	} else if ok {
-		c.report.Stores = append(c.report.Stores, cp.Result)
-		for _, d := range cp.Differences {
-			c.addCategorizedDiff(d.Store, d.Key, d.Kind, d.Category, d.Detail)
+	// "properties" compares ~80 tiny keys (<0.2ms) including derived flat DB
+	// properties outside rooted state; always recompute it fresh rather than
+	// loading or saving a checkpoint.
+	checkpointsEnabled := c.opts.CheckpointDir != "" && !c.checkpointDisabled && !equalStoreName(name, "properties")
+	meta := c.checkpointMetaForStore(name)
+	if checkpointsEnabled {
+		if cp, ok, err := loadStoreCheckpoint(c.opts.CheckpointDir, name, meta); err != nil {
+			return err
+		} else if ok {
+			if !(cp.DifferencesTruncated && c.opts.MaxDifferencesPerStore <= 0 && len(c.report.Differences)+len(cp.Differences) < c.opts.MaxDifferences) {
+				for _, d := range cp.Differences {
+					c.addCategorizedDiff(d.Store, d.Key, d.Kind, d.Category, d.Detail)
+				}
+				// Emit skip progress BEFORE appending cp.Result to c.report.Stores so
+				// progressSnapshot includes cp.Result once (matching beginStore's absent-store skip).
+				c.emitProgress(ProgressEvent{
+					Phase: "skip", Store: name, Detail: "loaded from checkpoint", Result: cp.Result,
+				})
+				c.report.Stores = append(c.report.Stores, cp.Result)
+				return nil
+			}
 		}
-		c.emitProgress(ProgressEvent{
-			Phase: "skip", Store: name, Detail: "loaded from checkpoint", Result: cp.Result,
-		})
-		return nil
 	}
 	beforeStores := len(c.report.Stores)
 	beforeDiffs := len(c.report.Differences)
 	if err := fn(); err != nil {
 		return err
 	}
-	if c.opts.CheckpointDir != "" && len(c.report.Stores) == beforeStores+1 {
+	if checkpointsEnabled && len(c.report.Stores) == beforeStores+1 {
 		res := c.report.Stores[beforeStores]
 		var storeDiffs []Difference
 		for _, d := range c.report.Differences[beforeDiffs:] {
@@ -753,12 +988,20 @@ func (c *comparer) runStore(name string, fn func() error) error {
 				storeDiffs = append(storeDiffs, d)
 			}
 		}
+		fp, err := meta.fingerprint()
+		if err != nil {
+			return err
+		}
 		if err := saveStoreCheckpoint(c.opts.CheckpointDir, storeCheckpoint{
-			Height:      c.opts.Height,
-			GtronHead:   c.report.GtronHead,
-			JavaHead:    c.report.JavaHead,
-			Result:      res,
-			Differences: storeDiffs,
+			Version:              storeCheckpointVersion,
+			Fingerprint:          fp,
+			Meta:                 meta,
+			Height:               c.opts.Height,
+			GtronHead:            c.report.GtronHead,
+			JavaHead:             c.report.JavaHead,
+			Result:               res,
+			Differences:          storeDiffs,
+			DifferencesTruncated: res.Mismatches() > uint64(len(storeDiffs)),
 		}); err != nil {
 			return err
 		}
@@ -878,27 +1121,40 @@ func (c *comparer) compareBlock(gtron ethdb.KeyValueStore, java *JavaStores) err
 	if c.opts.Height > 0 {
 		// Also verify genesis block 0 when present in the Java lite snapshot.
 		var zero [8]byte
-		if has, err := java.BlockIndex.Has(zero[:]); err == nil && has {
+		has, err := java.BlockIndex.Has(zero[:])
+		if err != nil {
+			return fmt.Errorf("check java genesis block-index presence: %w", err)
+		}
+		if has {
 			heights = []uint64{0, c.opts.Height}
 		}
 	}
 	for _, height := range heights {
 		var num [8]byte
 		binary.BigEndian.PutUint64(num[:], height)
-		javaID, err := java.BlockIndex.Get(num[:])
+		javaID, ok, err := readKVStrict(java.BlockIndex, num[:])
 		if err != nil {
+			return fmt.Errorf("read java block-index %d: %w", height, err)
+		}
+		if !ok {
 			r.MissingJava++
 			c.addDiff("block", fmt.Sprint(height), "missing_java", "block-index row missing")
 			continue
 		}
-		javaRaw, err := java.Block.Get(javaID)
+		javaRaw, ok, err := readKVStrict(java.Block, javaID)
 		if err != nil {
+			return fmt.Errorf("read java block %d (%x): %w", height, javaID, err)
+		}
+		if !ok {
 			r.MissingJava++
 			c.addDiff("block", fmt.Sprint(height), "missing_java", "block row missing for block-index id "+hex.EncodeToString(javaID))
 			continue
 		}
-		gblock := rawdb.ReadBlock(chainDB, height)
-		if gblock == nil {
+		gblock, ok, err := rawdb.ReadBlockStrict(chainDB, height)
+		if err != nil {
+			return fmt.Errorf("read gtron canonical block %d: %w", height, err)
+		}
+		if !ok || gblock == nil {
 			r.MissingGtron++
 			c.addDiff("block", fmt.Sprint(height), "missing_gtron", "canonical block row missing")
 			continue
@@ -920,11 +1176,39 @@ func (c *comparer) compareBlock(gtron ethdb.KeyValueStore, java *JavaStores) err
 	return nil
 }
 
+type strictForkStatsStore struct {
+	sdb *state.StateDB
+	err error
+}
+
+func (s *strictForkStatsStore) ReadForkStats(version int32) []byte {
+	data, ok, err := s.sdb.GetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemForkVote, rawdb.ForkStatsStateKey(version))
+	if err != nil {
+		if s.err == nil {
+			s.err = fmt.Errorf("read gtron fork stats %d: %w", version, err)
+		}
+		return nil
+	}
+	if err := s.sdb.Error(); err != nil {
+		if s.err == nil {
+			s.err = fmt.Errorf("compare gtron properties state: %w", err)
+		}
+		return nil
+	}
+	if !ok {
+		return nil
+	}
+	return data
+}
+
+func (s *strictForkStatsStore) WriteForkStats(int32, []byte) {}
+
 func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.StateDB, dp *state.DynamicProperties, java ethdb.KeyValueStore) error {
 	r := StoreResult{Name: "properties", Scope: "state", Present: true}
 	defer c.trackStore(&r)()
 	javaKeys := make(map[string][]byte)
-	forkController := forks.NewForkControllerFromState(sdb, c.isNile)
+	forkStore := &strictForkStatsStore{sdb: sdb}
+	forkController := forks.NewForkControllerFromStore(forkStore, c.isNile)
 	if c.hasEnergyLimitFork {
 		forkController.SetEnergyLimitForkBlockNum(c.energyLimitForkBlock)
 	}
@@ -947,7 +1231,10 @@ func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.State
 				c.addDiff("properties", printableKey(it.Key()), "invalid_java", "invalid fork version property name")
 				continue
 			}
-			want = sdb.ReadForkStats(int32(version))
+			want = forkStore.ReadForkStats(int32(version))
+			if forkStore.err != nil {
+				return forkStore.err
+			}
 			if want == nil {
 				r.MissingGtron++
 				c.addDiff("properties", printableKey(it.Key()), "missing_gtron", "rooted fork-version bitmap not found")
@@ -961,6 +1248,9 @@ func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.State
 				continue
 			}
 			passed := forkController.PassAtBlock(int32(version), int64(c.opts.Height), dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
+			if forkStore.err != nil {
+				return forkStore.err
+			}
 			want = []byte(strconv.FormatBool(passed))
 		default:
 			if v, ok := dp.Get(name); ok {
@@ -1006,9 +1296,12 @@ func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.State
 		}); err != nil {
 		return err
 	}
-	rawdb.IterateDynamicProperties(gtron, func(name string, _ []byte) {
+	if err := rawdb.IterateDynamicPropertiesStrict(gtron, func(name string, _ []byte) error {
 		gtronKeys[name] = struct{}{}
-	})
+		return nil
+	}); err != nil {
+		return fmt.Errorf("iterate gtron dynamic properties: %w", err)
+	}
 	for name := range gtronKeys {
 		// block_hash_history_installed is a gtron-internal TIP-2935 installation
 		// sentinel; Java derives installation by checking contract/code presence
@@ -1021,6 +1314,9 @@ func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.State
 			r.MissingJava++
 			c.addDiff("properties", name, "missing_java", "persisted gtron property has no normalized java key")
 		}
+	}
+	if err := sdb.Error(); err != nil {
+		return fmt.Errorf("compare gtron properties state: %w", err)
 	}
 	return nil
 }

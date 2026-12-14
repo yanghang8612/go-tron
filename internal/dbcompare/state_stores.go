@@ -1348,7 +1348,7 @@ func indexJavaStorageRowOwners(index ethdb.KeyValueStore, contracts ethdb.KeyVal
 }
 
 func (c *comparer) compareStorageRows(gtron ethdb.KeyValueStore, java ethdb.KeyValueStore, contracts ethdb.KeyValueStore) error {
-	if strings.EqualFold(c.opts.StorageMode, "full-index") {
+	if normalizeStorageMode(c.opts.StorageMode) == "full-index" {
 		return c.compareStorageRowsFullIndex(gtron, java, contracts)
 	}
 	return c.compareStorageRowsBucketed(gtron, java, contracts)
