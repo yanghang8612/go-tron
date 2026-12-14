@@ -24,6 +24,11 @@ import (
 
 var coldSnapshotLog = gtronlog.NewModule("state/snapshots")
 
+// testBeforeColdPublicationHook is a test-only seam invoked immediately before
+// cold-builder manifest integration so tests can force verified-stat cache
+// misses and observe exact publication hashing and directory-sync counts.
+var testBeforeColdPublicationHook func(dir string)
+
 const (
 	defaultColdSnapshotInterval    = time.Minute
 	defaultColdSnapshotBatchBlocks = uint64(5_000)
@@ -713,13 +718,25 @@ type Runner struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	startOnce     sync.Once
-	stopOnce      sync.Once
-	prepareOnce   sync.Once
-	passMu        sync.Mutex
-	pendingLatest *preparedLatestCut
-	startErr      error
-	prepareErr    error
+	startOnce              sync.Once
+	stopOnce               sync.Once
+	prepareOnce            sync.Once
+	started                atomic.Bool
+	lifecycleMu            sync.Mutex // guards quit/done/started on zero-value Runner
+	passMu                 sync.Mutex
+	pendingLatestMu        sync.Mutex
+	pendingLatestCond      *sync.Cond
+	pendingLatest          *preparedLatestCut
+	pendingLatestStopped   bool
+	pendingLatestResetGen  uint64
+	pendingLatestDisposing int
+	startErr               error
+	prepareErr             error
+
+	verifiedEventLogPrefixMu    sync.Mutex
+	verifiedEventLogPrefixBlock uint64
+	verifiedEventLogPrefixRefs  []SegmentRef
+	verifiedEventLogAnchoredSet map[SegmentRef]struct{}
 
 	passesCompleted          atomic.Uint64
 	passErrors               atomic.Uint64
@@ -917,12 +934,21 @@ func (r *Runner) Start() error {
 		return nil
 	}
 	r.startOnce.Do(func() {
+		r.lifecycleMu.Lock()
 		if r.quit == nil {
 			r.quit = make(chan struct{})
 		}
 		if r.done == nil {
 			r.done = make(chan struct{})
 		}
+		alreadyStopped := r.isPendingLatestStopped()
+		r.started.Store(true)
+		if alreadyStopped {
+			close(r.done)
+			r.lifecycleMu.Unlock()
+			return
+		}
+		r.lifecycleMu.Unlock()
 		if err := r.Prepare(); err != nil {
 			close(r.done)
 			r.startErr = err
@@ -994,18 +1020,29 @@ func (r *Runner) Stop() error {
 	if r == nil {
 		return nil
 	}
+	// Latch shutdown before tearing down so a concurrent OnePass(Background)
+	// on a Prepare()-only runner cannot install a new prepared latest cut after
+	// Stop() returns.
+	r.markPendingLatestStopped()
 	r.CancelBusyHistoryObservation()
+	r.lifecycleMu.Lock()
+	quit := r.quit
+	done := r.done
+	started := r.started.Load()
+	cancel := r.cancel
+	r.lifecycleMu.Unlock()
 	r.stopOnce.Do(func() {
-		if r.cancel != nil {
-			r.cancel()
+		if cancel != nil {
+			cancel()
 		}
-		if r.quit != nil {
-			close(r.quit)
+		if quit != nil {
+			close(quit)
 		}
 	})
-	if r.done != nil {
-		<-r.done
+	if done != nil && started {
+		<-done
 	}
+	r.ClearPendingLatest()
 	coldSnapshotLog.Info("History cold snapshot builder stopped",
 		"dataset", r.cfg.HistoryDataset,
 		"passes", r.passesCompleted.Load(),
@@ -1237,7 +1274,7 @@ func (r *Runner) onePassWithMaintenanceContext(ctx context.Context, beforeMerge 
 			err = ctx.Err()
 		}
 	}
-	if r.pendingLatest == nil && r.cfg.DeferLatestBuildWhileSyncing && r.throughputCatchup() && r.historySyncBudgetActive() {
+	if !r.hasPendingLatest() && r.cfg.DeferLatestBuildWhileSyncing && r.throughputCatchup() && r.historySyncBudgetActive() {
 		result.LatestDeferred = true
 	} else if err == nil && !spaceDeferred && !r.historyLoad.hard {
 		phaseStart := time.Now()
@@ -1424,6 +1461,13 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		CutoffBlock:         cutoffBlock,
 		EligibleCutoffBlock: cutoffBlock,
 	}
+	// Defer failed-output cleanup BEFORE acquiring the history source view so
+	// cleanup executes AFTER both pending pins and any pinned history read lease
+	// held by historyDB have been released.
+	failedCleanup := &deferredFailedOutputCleanup{dir: r.cfg.Dir}
+	defer failedCleanup.Run()
+	ctx = withDeferredFailedOutputCleanup(ctx, failedCleanup)
+
 	historyDB := AggregatorDB(db)
 	if source, ok := r.chain.(historySourceViewSource); ok {
 		view, release, openErr := source.AcquireStateHistorySourceView(ctx)
@@ -1744,6 +1788,22 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		}
 		return nil
 	}
+	ctx, releasePending := withPendingOutputScope(ctx, r.cfg.Dir)
+	defer releasePending()
+	pendingScope := pendingOutputScopeFromContext(ctx)
+	publishedManifest := false
+	postRenameUncertain := false
+	// Atomically release pending pins and transfer reserved slots + ownership
+	// pins to failedCleanup before releasePending() runs (LIFO). Pre-existing
+	// identical files reused by this pass are excluded from ReleaseForCleanup().
+	defer func() {
+		if publishedManifest || postRenameUncertain {
+			return
+		}
+		if created := pendingScope.ReleaseForCleanup(); len(created) > 0 {
+			failedCleanup.AddCandidates(productionManifest, created...)
+		}
+	}()
 	buildHistory := func() ([]SegmentRef, error) {
 		relPath := historyCfg.HistoryPath(fromTxNum, toTxNum)
 		if historyCfg.Dataset == SegmentDatasetStateDomainChange && productionManifest != nil && productionManifest.HistoryStagingResetEpoch != 0 {
@@ -1759,13 +1819,22 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		if readOptions.enabled() {
 			return nil, errors.New("snapshots: enhanced history reader requires a context-aware bounded builder")
 		}
+		endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
+		defer endBuild()
+		var built []SegmentRef
+		var err error
 		if historyCfg.BuildHistoryBlockRange != nil {
-			return historyCfg.BuildHistoryBlockRange(historyDB, r.cfg.Dir, fromTxNum, toTxNum, startBlock, cutoffBlock, relPath)
+			built, err = historyCfg.BuildHistoryBlockRange(historyDB, r.cfg.Dir, fromTxNum, toTxNum, startBlock, cutoffBlock, relPath)
+		} else {
+			built, err = historyCfg.BuildHistory(historyDB, r.cfg.Dir, fromTxNum, toTxNum, relPath)
 		}
-		return historyCfg.BuildHistory(historyDB, r.cfg.Dir, fromTxNum, toTxNum, relPath)
+		if err == nil {
+			pendingScope.PinRefs(built...)
+		}
+		return built, err
 	}
 	buildEvents := func() ([]SegmentRef, error) {
-		return buildEventLogPairFromChain(chainDB, r.cfg.Dir, startBlock, cutoffBlock, EventLogBuildOptions{Version: r.cfg.EventLogVersion, ETL: r.cfg.ETL})
+		return buildEventLogPairFromChainWithScope(chainDB, r.cfg.Dir, startBlock, cutoffBlock, EventLogBuildOptions{Version: r.cfg.EventLogVersion, ETL: r.cfg.ETL}, pendingScope)
 	}
 	historyBuildStarted := time.Now()
 	if coldSnapshotLog.DebugEnabled() {
@@ -1870,7 +1939,15 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	if buildDerivedSidecars && r.cfg.BuildBalanceTraces {
 		buildProgress.SetPhase("balance-trace")
 		balanceTraceStarted := time.Now()
-		traceRefs, err := r.balanceTracePass(chainDB, db, startBlock, cutoffBlock)
+		traceRefs, err := func() ([]SegmentRef, error) {
+			endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
+			defer endBuild()
+			built, buildErr := r.balanceTracePassWithScope(chainDB, db, startBlock, cutoffBlock, pendingScope)
+			if buildErr == nil {
+				pendingScope.PinRefs(built...)
+			}
+			return built, buildErr
+		}()
 		if err != nil {
 			return result, err
 		}
@@ -1909,7 +1986,15 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	if buildDerivedSidecars && r.cfg.BuildSectionBlooms {
 		buildProgress.SetPhase("section-bloom")
 		sectionBloomStarted := time.Now()
-		sectionRefs, err := r.sectionBloomPassWithManifest(db, cutoffBlock, productionManifest)
+		sectionRefs, err := func() ([]SegmentRef, error) {
+			endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
+			defer endBuild()
+			built, buildErr := r.sectionBloomPassWithManifestScope(db, cutoffBlock, productionManifest, pendingScope)
+			if buildErr == nil {
+				pendingScope.PinRefs(built...)
+			}
+			return built, buildErr
+		}()
 		if err != nil {
 			return result, err
 		}
@@ -1927,14 +2012,37 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	buildProgress.SetPhase("publish")
 	publishStarted := time.Now()
 	metadataStarted = time.Now()
-	manifest, retiredSweep, err := r.integrateWithRetiredMetadataSweep(ctx, aggregator, fromTxNum, toTxNum, refs, productionManifest)
+	validate := func(current *Manifest) error {
+		if eventLogBuilt {
+			if err := validateEventLogRewriteTarget(current, startBlock, cutoffBlock); err != nil {
+				return err
+			}
+		}
+		if current != nil && historyCfg.Dataset == SegmentDatasetStateDomainChange && historyStagingColdRetentionActive(r.cfg.Dir) {
+			for _, existing := range current.Segments {
+				if isHistoryCoverageFamilyRef(existing) && existing.normalizedDataset() == SegmentDatasetStateDomainChange && segmentOverlapsAnyFamily(existing, refs) {
+					return fmt.Errorf("snapshots: cold history build [%d,%d] overlaps active staged segment %s [%d,%d]",
+						fromTxNum, toTxNum, existing.Kind, existing.FromTxNum, existing.ToTxNum)
+				}
+			}
+		}
+		return nil
+	}
+	if hook := testBeforeColdPublicationHook; hook != nil {
+		hook(r.cfg.Dir)
+	}
+	manifest, retiredSweep, err := r.integrateWithRetiredMetadataSweepValidated(ctx, aggregator, fromTxNum, toTxNum, refs, productionManifest, validate)
 	result.RetiredMetadataScanned = retiredSweep.Scanned
 	result.RetiredMetadataRemoved = retiredSweep.Removed
 	result.RetiredMetadataDeferred = retiredSweep.Deferred
 	result.HistoryMetadataDuration += coldSnapshotPhaseDuration(metadataStarted)
 	if err != nil {
+		if isManifestPostRenameSyncError(err) {
+			postRenameUncertain = true
+		}
 		return result, err
 	}
+	publishedManifest = true
 	if eventLogBuilt {
 		eventRefs := []SegmentRef{eventLogRef, eventLogIndexRef}
 		if err := requireBuiltSegmentsActive(manifest, eventRefs); err != nil {
@@ -1952,16 +2060,102 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		result.DerivedSidecarsPending = plan.pending()
 	}
 	if writer, ok := db.(ethdb.KeyValueWriter); ok {
-		stageProgress := newRawDBStageProgressStore(writer)
-		if err := writeSnapshotBuildStage(writer, rawdb.StageSnapshotBuild, cutoffBlock, snapshotBuildHash); err != nil {
-			return result, err
-		}
-		if eventLogBuilt {
-			if err := writeEventLogBuildStage(chainDB, manifest); err != nil {
-				return result, err
+		if err := func() error {
+			manifestProgressStageWriteMu.Lock()
+			defer manifestProgressStageWriteMu.Unlock()
+			manifestPublicationMu.Lock()
+			defer manifestPublicationMu.Unlock()
+			current, loadErr := loadProductionManifestReadOnly(r.cfg.Dir)
+			if loadErr != nil {
+				return loadErr
 			}
-		}
-		if err := writeManifestProgressStages(stageProgress, manifest.Progress); err != nil {
+			if current.HistoryStagingResetEpoch > manifest.HistoryStagingResetEpoch {
+				// Superseded by a newer history-staging reset epoch: skip
+				// writing cleared pre-reset history/build progress rows.
+				return nil
+			}
+			if current.HistoryStagingResetEpoch < manifest.HistoryStagingResetEpoch {
+				return fmt.Errorf("snapshots: on-disk history staging reset epoch %d regressed below committed epoch %d",
+					current.HistoryStagingResetEpoch, manifest.HistoryStagingResetEpoch)
+			}
+			if err := checkDBHistoryStagingResetEpoch(db, current); err != nil {
+				return err
+			}
+			liveVisibleEnd, visErr := coldSnapshotVisibleTxEndFromManifestFrom(current, r.cfg.HistoryDataset, manifestHistoryCoverageOrigin(manifest))
+			if visErr != nil {
+				return visErr
+			}
+			if liveVisibleEnd >= toTxNum {
+				if err := writeSnapshotBuildStageMonotonicLocked(writer, rawdb.StageSnapshotBuild, cutoffBlock, snapshotBuildHash); err != nil {
+					return err
+				}
+			}
+			if eventLogBuilt && chainDB != nil {
+				evSourceCap := ^uint64(0)
+				if r.cfg.EventLogIndependentFrontier {
+					if capNow, capErr := r.independentEventSourceCap(chainDB); capErr != nil {
+						return capErr
+					} else {
+						evSourceCap = capNow
+					}
+				}
+				if proposedEvBlock, ok := eventLogBuildBlockFromManifestUpTo(manifest, evSourceCap); ok {
+					eventRow, hasEventRow, evErr := eventLogBuildStageProgressClamped(chainDB, current, evSourceCap, proposedEvBlock)
+					if evErr != nil {
+						return evErr
+					}
+					if hasEventRow {
+						existingEv, hasExistingEv, readEvErr := rawdb.ReadStageProgressRow(chainDB, eventRow.Stage)
+						if readEvErr != nil {
+							return readEvErr
+						}
+						isNoOpEv := hasExistingEv && (existingEv.BlockNum > eventRow.BlockNum ||
+							(existingEv.BlockNum == eventRow.BlockNum && existingEv.HasBlockHash == eventRow.HasBlockHash && existingEv.BlockHash == eventRow.BlockHash))
+						if !isNoOpEv {
+							// Authenticate ALL supporting event refs covering
+							// [1..eventRow.BlockNum] on current, reusing exact
+							// previously authenticated anchored refs at or below
+							// the canonical stage-hash-bound authBlock (across
+							// both forward and descending backlog compaction)
+							// while always authenticating replacement/new/wider
+							// refs and revalidating revocable StageSnapshotBuild
+							// authority for every unanchored ref.
+							var eventVerified bool
+							authCache := r.verifiedEventLogAuthCache(chainDB, eventRow.BlockNum, 0)
+							if r.cfg.EventLogIndependentFrontier {
+								evPolicy := eventCanonicalScopePolicy{
+									verify:              canonicalEventLogTerminalVerifier(r.chain, evSourceCap),
+									legacyStateBoundary: newLazyLegacyEventStateBoundary(r.chain, evSourceCap),
+								}
+								eventVerified, evErr = verifyManifestEventSourceRefsWithPolicyAndCache(current, 1, eventRow.BlockNum, evPolicy, authCache)
+							} else {
+								eventVerified, evErr = verifyLiveEventSourceHashesFromDBWithCache(chainDB, current, eventRow.BlockNum, authCache)
+							}
+							if evErr != nil {
+								return evErr
+							}
+							if eventVerified {
+								sameEvRefs := sameEventLogRefsUpTo(manifest, current, eventRow.BlockNum)
+								// Sync root directory on ANY manifest replacement (even
+								// same-generation replacements with altered refs) before
+								// advancing the monotonic event-log build stage row.
+								if current.Generation != manifest.Generation || !sameEvRefs || !segmentRefSlicesEqual(current.Segments, manifest.Segments) {
+									if err := syncSnapshotOutputDirWithSync(r.cfg.Dir, filepath.Join(r.cfg.Dir, ManifestFile), nil); err != nil {
+										return err
+									}
+								}
+								if err := writeEventLogBuildStageRowMonotonicLocked(chainDB, eventRow); err != nil {
+									return err
+								}
+								r.recordVerifiedEventLogPrefix(eventRow.BlockNum, collectEventLogRefsUpTo(current, eventRow.BlockNum))
+							}
+						}
+					}
+				}
+			}
+			progressToWrite := clampProgressToManifestFrom(manifest.Progress, current, manifestHistoryCoverageOrigin(manifest))
+			return writeManifestProgressStagesLocked(writer, progressToWrite)
+		}(); err != nil {
 			return result, err
 		}
 	}
@@ -2471,9 +2665,65 @@ func (r *Runner) reconcileSnapshotBuildStageBlock(cfg DomainCfg, historyDB, stag
 		return 0, false, err
 	}
 	if writer, ok := stageDB.(ethdb.KeyValueWriter); ok {
-		if err := writeSnapshotBuildStage(writer, rawdb.StageSnapshotBuild, recovered, hash); err != nil {
-			return 0, false, err
+		reconciledBlock, reconciledOK, writeErr := func() (uint64, bool, error) {
+			manifestProgressStageWriteMu.Lock()
+			defer manifestProgressStageWriteMu.Unlock()
+			manifestPublicationMu.Lock()
+			defer manifestPublicationMu.Unlock()
+			current, loadErr := loadProductionManifestReadOnly(r.cfg.Dir)
+			if loadErr != nil && !os.IsNotExist(loadErr) {
+				return 0, false, loadErr
+			}
+			if manifest != nil && current != nil {
+				if current.HistoryStagingResetEpoch > manifest.HistoryStagingResetEpoch {
+					// Superseded by a newer history-staging reset epoch: skip
+					// writing a pre-reset SnapshotBuild boundary.
+					return 0, false, nil
+				}
+				if current.HistoryStagingResetEpoch < manifest.HistoryStagingResetEpoch {
+					return 0, false, fmt.Errorf("snapshots: on-disk history staging reset epoch %d regressed below pinned epoch %d",
+						current.HistoryStagingResetEpoch, manifest.HistoryStagingResetEpoch)
+				}
+			}
+			liveVisibleEnd, visErr := coldSnapshotVisibleTxEndFromManifestFrom(current, r.cfg.HistoryDataset, manifestHistoryCoverageOrigin(manifest))
+			if visErr != nil {
+				return 0, false, visErr
+			}
+			if liveVisibleEnd != visibleEnd {
+				if liveVisibleEnd > visibleEnd {
+					return r.verifiedSnapshotBuildStageBlock(stageDB)
+				}
+				return 0, false, nil
+			}
+			if err := checkDBHistoryStagingResetEpoch(stageDB, current); err != nil {
+				return 0, false, err
+			}
+			// Reconfirm manifest root directory durability before committing
+			// recovered SnapshotBuild stage progress so a crash cannot restore
+			// an older manifest while retaining a newer DB stage boundary.
+			if err := syncSnapshotOutputDirWithSync(r.cfg.Dir, filepath.Join(r.cfg.Dir, ManifestFile), nil); err != nil {
+				return 0, false, err
+			}
+			existing, exists, readErr := rawdb.ReadStageProgressRow(stageDB, rawdb.StageSnapshotBuild)
+			if readErr != nil {
+				return 0, false, readErr
+			}
+			// Under manifestProgressStageWriteMu -> manifestPublicationMu with
+			// liveVisibleEnd == visibleEnd, recovered is the exact live
+			// authoritative boundary; writing even when existing.BlockNum >
+			// recovered repairs an invalid/orphaned higher DB stage row.
+			if exists && existing.BlockNum == recovered && existing.HasBlockHash && existing.BlockHash == hash {
+				return recovered, true, nil
+			}
+			if err := writeSnapshotBuildStage(writer, rawdb.StageSnapshotBuild, recovered, hash); err != nil {
+				return 0, false, err
+			}
+			return recovered, true, nil
+		}()
+		if writeErr != nil {
+			return 0, false, writeErr
 		}
+		return reconciledBlock, reconciledOK, nil
 	}
 	return recovered, true, nil
 }
@@ -2494,6 +2744,10 @@ func (r *Runner) canonicalHashLookup(db AggregatorDB) func(uint64) (common.Hash,
 }
 
 func (r *Runner) balanceTracePass(chain *rawdb.ChainDB, db AggregatorDB, fromBlock, toBlock uint64) ([]SegmentRef, error) {
+	return r.balanceTracePassWithScope(chain, db, fromBlock, toBlock, nil)
+}
+
+func (r *Runner) balanceTracePassWithScope(chain *rawdb.ChainDB, db AggregatorDB, fromBlock, toBlock uint64, ownerScope *pendingOutputScope) ([]SegmentRef, error) {
 	if r == nil || !r.cfg.BuildBalanceTraces {
 		return nil, nil
 	}
@@ -2531,8 +2785,11 @@ func (r *Runner) balanceTracePass(chain *rawdb.ChainDB, db AggregatorDB, fromBlo
 	if coverage.MissingBlockBalanceTrace > 0 || coverage.MissingAccountTrace > 0 {
 		return nil, nil
 	}
-	ref, err := BuildBalanceTraceSegmentFromDBWithOptions(db, r.cfg.Dir, BalanceTraceSegmentPath(fromBlock, toBlock), fromBlock, toBlock, r.cfg.ETL)
+	ref, err := buildBalanceTraceSegmentFromDBWithScope(db, r.cfg.Dir, BalanceTraceSegmentPath(fromBlock, toBlock), fromBlock, toBlock, r.cfg.ETL, ownerScope)
 	if err != nil {
+		if ref.Path != "" {
+			return []SegmentRef{ref}, err
+		}
 		return nil, err
 	}
 	return []SegmentRef{ref}, nil
@@ -2547,6 +2804,10 @@ func (r *Runner) sectionBloomPass(db AggregatorDB, cutoffBlock uint64) ([]Segmen
 }
 
 func (r *Runner) sectionBloomPassWithManifest(db AggregatorDB, cutoffBlock uint64, manifest *Manifest) ([]SegmentRef, error) {
+	return r.sectionBloomPassWithManifestScope(db, cutoffBlock, manifest, nil)
+}
+
+func (r *Runner) sectionBloomPassWithManifestScope(db AggregatorDB, cutoffBlock uint64, manifest *Manifest, ownerScope *pendingOutputScope) ([]SegmentRef, error) {
 	if r == nil || !r.cfg.BuildSectionBlooms {
 		return nil, nil
 	}
@@ -2560,7 +2821,7 @@ func (r *Runner) sectionBloomPassWithManifest(db AggregatorDB, cutoffBlock uint6
 	if !ok {
 		return nil, nil
 	}
-	ref, err := BuildSectionBloomSegmentFromDBWithOptions(db, r.cfg.Dir, SectionBloomSegmentPath(next.from, next.to), next.from, next.to, r.cfg.ETL)
+	ref, err := buildSectionBloomSegmentFromDBWithScope(db, r.cfg.Dir, SectionBloomSegmentPath(next.from, next.to), next.from, next.to, r.cfg.ETL, ownerScope)
 	if err != nil {
 		return nil, err
 	}
@@ -2710,6 +2971,7 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 	if err != nil {
 		return false, err
 	}
+	baseManifest := manifest
 	if manifest == nil {
 		if !r.cfg.EventLogIndependentFrontier {
 			return false, nil
@@ -2807,9 +3069,28 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 			return syncCriticalEventLog, err
 		}
 	}
+	sidecarPending := newPendingOutputScope(r.cfg.Dir)
+	sidecarPublished := false
+	sidecarPostRenameUncertain := false
+	defer func() {
+		if sidecarPublished || sidecarPostRenameUncertain {
+			sidecarPending.Release()
+			return
+		}
+		created := sidecarPending.ReleaseForCleanup()
+		reclaimUnreferencedBuiltOutputs(r.cfg.Dir, baseManifest, created...)
+	}()
 	if plan.balance != nil {
 		phaseStarted := time.Now()
-		traceRefs, buildErr := r.balanceTracePass(chainDB, db, plan.balance.from, plan.balance.to)
+		traceRefs, buildErr := func() ([]SegmentRef, error) {
+			endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
+			defer endBuild()
+			built, err := r.balanceTracePassWithScope(chainDB, db, plan.balance.from, plan.balance.to, sidecarPending)
+			if err == nil {
+				sidecarPending.PinRefs(built...)
+			}
+			return built, err
+		}()
 		if buildErr != nil {
 			return syncCriticalEventLog, buildErr
 		}
@@ -2822,10 +3103,10 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 	var eventLogRef, eventLogIndexRef SegmentRef
 	if plan.event != nil {
 		phaseStarted := time.Now()
-		eventRefs, buildErr := buildEventLogPairFromChain(chainDB, r.cfg.Dir, plan.event.from, plan.event.to, EventLogBuildOptions{
+		eventRefs, buildErr := buildEventLogPairFromChainWithScope(chainDB, r.cfg.Dir, plan.event.from, plan.event.to, EventLogBuildOptions{
 			Version: r.cfg.EventLogVersion,
 			ETL:     r.cfg.ETL,
-		})
+		}, sidecarPending)
 		if buildErr != nil {
 			return syncCriticalEventLog, buildErr
 		}
@@ -2839,8 +3120,16 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 	}
 	if plan.section != nil {
 		phaseStarted := time.Now()
-		ref, buildErr := BuildSectionBloomSegmentFromDBWithOptions(db, r.cfg.Dir,
-			SectionBloomSegmentPath(plan.section.from, plan.section.to), plan.section.from, plan.section.to, r.cfg.ETL)
+		ref, buildErr := func() (SegmentRef, error) {
+			endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
+			defer endBuild()
+			built, err := buildSectionBloomSegmentFromDBWithScope(db, r.cfg.Dir,
+				SectionBloomSegmentPath(plan.section.from, plan.section.to), plan.section.from, plan.section.to, r.cfg.ETL, sidecarPending)
+			if err == nil {
+				sidecarPending.PinRefs(built)
+			}
+			return built, err
+		}()
 		if buildErr != nil {
 			return syncCriticalEventLog, buildErr
 		}
@@ -2868,10 +3157,20 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 		preEventBlock, preEventOK = eventLogBuildBlockFromManifest(manifest)
 	}
 	publishStarted := time.Now()
-	updated, err := NewAggregator(r.cfg.Dir).integrateWithManifest(manifest.VisibleTxStart, manifest.VisibleTxEnd, refs, manifest)
+	validate := func(current *Manifest) error {
+		if plan.event != nil {
+			return validateEventLogRewriteTarget(current, plan.event.from, plan.event.to)
+		}
+		return nil
+	}
+	updated, err := NewAggregator(r.cfg.Dir).integrateWithManifestValidated(manifest.VisibleTxStart, manifest.VisibleTxEnd, refs, baseManifest, validate)
 	if err != nil {
+		if isManifestPostRenameSyncError(err) {
+			sidecarPostRenameUncertain = true
+		}
 		return syncCriticalEventLog, err
 	}
+	sidecarPublished = true
 	if result.EventLogBuilt {
 		eventRefs := []SegmentRef{eventLogRef, eventLogIndexRef}
 		if err := requireBuiltSegmentsActive(updated, eventRefs); err != nil {
@@ -2881,7 +3180,12 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 			return syncCriticalEventLog, fmt.Errorf("snapshots: record trusted sidecar catch-up event-log range [%d,%d]: %w", plan.event.from, plan.event.to, err)
 		}
 		verifiedPrefix := uint64(0)
-		if r.cfg.EventLogIndependentFrontier && preEventOK && preEventBlock > 0 && plan.event != nil && plan.event.from == preEventBlock+1 {
+		// Bind prefix-verification reuse to exact unchanged supporting refs:
+		// if reconcileIntegrateBaseManifest adopted a replacement manifest with
+		// changed event refs in [1, preEventBlock], discard the prefix hint so
+		// the full supporting prefix is re-authenticated against canonical hashes.
+		if preEventOK && preEventBlock > 0 && plan.event != nil && plan.event.from == preEventBlock+1 &&
+			sameEventLogRefsUpTo(manifest, updated, preEventBlock) {
 			verifiedPrefix = preEventBlock
 		}
 		if err := r.reconcileEventLogBuildStageWithHint(updated, false, verifiedPrefix); err != nil {
@@ -3023,8 +3327,92 @@ func (r *Runner) derivedSidecarCatchupPlan(manifest *Manifest, publishedBlock ui
 	return plan, nil
 }
 
+func (r *Runner) recordVerifiedEventLogPrefix(block uint64, refs []SegmentRef) {
+	if r == nil || block == 0 {
+		return
+	}
+	copied := make([]SegmentRef, len(refs))
+	var anchored map[SegmentRef]struct{}
+	for i, ref := range refs {
+		norm := normalizeEventLogAuthRef(ref)
+		copied[i] = norm
+		if norm.SourceBlockHash != "" && norm.ToTxNum > 0 && norm.ToTxNum <= block {
+			if anchored == nil {
+				anchored = make(map[SegmentRef]struct{}, len(refs))
+			}
+			anchored[norm] = struct{}{}
+		}
+	}
+	sortSegmentRefsAscending(copied)
+	r.verifiedEventLogPrefixMu.Lock()
+	r.verifiedEventLogPrefixBlock = block
+	r.verifiedEventLogPrefixRefs = copied
+	r.verifiedEventLogAnchoredSet = anchored
+	r.verifiedEventLogPrefixMu.Unlock()
+}
+
+func (r *Runner) matchesVerifiedEventLogPrefix(manifest *Manifest, prefixBlock uint64) bool {
+	if r == nil || manifest == nil || prefixBlock == 0 {
+		return false
+	}
+	r.verifiedEventLogPrefixMu.Lock()
+	authBlock := r.verifiedEventLogPrefixBlock
+	authRefs := r.verifiedEventLogPrefixRefs
+	r.verifiedEventLogPrefixMu.Unlock()
+	if authBlock < prefixBlock || len(authRefs) == 0 {
+		return false
+	}
+	want := collectEventLogRefsUpTo(manifest, prefixBlock)
+	have := filterEventLogRefsUpTo(authRefs, prefixBlock)
+	if len(want) == 0 || len(want) != len(have) {
+		return false
+	}
+	for i := range want {
+		if want[i] != have[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *Runner) reconcileEventLogBuildStage(manifest *Manifest) error {
 	return r.reconcileEventLogBuildStageWithHint(manifest, false, 0)
+}
+
+func (r *Runner) verifiedEventLogAuthCache(chainDB ethdb.KeyValueReader, targetBlock, hint uint64) verifiedEventLogAuthCache {
+	if r == nil || r.chain == nil || chainDB == nil || targetBlock == 0 {
+		return verifiedEventLogAuthCache{}
+	}
+	r.verifiedEventLogPrefixMu.Lock()
+	authBlock := r.verifiedEventLogPrefixBlock
+	anchored := r.verifiedEventLogAnchoredSet
+	r.verifiedEventLogPrefixMu.Unlock()
+	if authBlock == 0 || len(anchored) == 0 {
+		return verifiedEventLogAuthCache{}
+	}
+	// Bind cached anchored-ref reuse to canonical stage-hash continuity at
+	// authBlock: if StageSnapshotEventLogBuild was removed, rewound, replaced,
+	// or its canonical chain hash changed, discard the cached set and
+	// authenticate every intersecting payload against canonical storage.
+	existing, exists, readErr := rawdb.ReadStageProgressRow(chainDB, rawdb.StageSnapshotEventLogBuild)
+	if readErr != nil || !exists || !existing.HasBlockHash || existing.BlockNum != authBlock {
+		return verifiedEventLogAuthCache{}
+	}
+	curHash, present, hashErr := canonicalEventSourceHash(r.chain, authBlock)
+	if hashErr != nil || !present || curHash != existing.BlockHash {
+		return verifiedEventLogAuthCache{}
+	}
+	maxSkip := min(authBlock, targetBlock)
+	if hint > 0 && hint < maxSkip {
+		maxSkip = hint
+	}
+	if maxSkip == 0 {
+		return verifiedEventLogAuthCache{}
+	}
+	return verifiedEventLogAuthCache{
+		maxBlock: maxSkip,
+		anchored: anchored,
+	}
 }
 
 func (r *Runner) reconcileEventLogBuildStageWithHint(manifest *Manifest, skipIfStageMatches bool, verifiedPrefix uint64) error {
@@ -3049,27 +3437,64 @@ func (r *Runner) reconcileEventLogBuildStageWithHint(manifest *Manifest, skipIfS
 				}
 			}
 		}
-		verifyFrom := uint64(1)
-		if verifiedPrefix > 0 && verifiedPrefix <= cap {
-			existing, exists, readErr := rawdb.ReadStageProgressRow(chainDB, rawdb.StageSnapshotEventLogBuild)
-			if readErr == nil && exists && existing.HasBlockHash && existing.BlockNum == verifiedPrefix {
-				curHash, present, hashErr := canonicalEventSourceHash(r.chain, verifiedPrefix)
-				if hashErr == nil && present && curHash == existing.BlockHash {
-					verifyFrom = verifiedPrefix + 1
-				}
-			}
+		targetBlock, hasTarget := eventLogBuildBlockFromManifestUpTo(manifest, cap)
+		if !hasTarget {
+			return nil
 		}
 		policy := eventCanonicalScopePolicy{
 			verify:              canonicalEventLogTerminalVerifier(r.chain, cap),
 			legacyStateBoundary: newLazyLegacyEventStateBoundary(r.chain, cap),
 		}
-		verified, err := verifyManifestEventSourceRefsWithPolicy(manifest, verifyFrom, cap, policy)
+		authCache := r.verifiedEventLogAuthCache(chainDB, targetBlock, verifiedPrefix)
+		verified, err := verifyManifestEventSourceRefsWithPolicyAndCache(manifest, 1, targetBlock, policy, authCache)
 		if err != nil || !verified {
 			return err
 		}
-		return writeEventLogBuildStageUpTo(chainDB, manifest, cap)
+		writtenBlock, liveAuth, err := writeEventLogBuildStageUpToMonotonicForDirValidatedObservedMode(chainDB, r.cfg.Dir, manifest, cap, true, func(live *Manifest, liveTarget uint64) (bool, error) {
+			livePolicy := eventCanonicalScopePolicy{
+				verify:              canonicalEventLogTerminalVerifier(r.chain, cap),
+				legacyStateBoundary: newLazyLegacyEventStateBoundary(r.chain, cap),
+			}
+			liveCache := r.verifiedEventLogAuthCache(chainDB, liveTarget, verifiedPrefix)
+			return verifyManifestEventSourceRefsWithPolicyAndCache(live, 1, liveTarget, livePolicy, liveCache)
+		})
+		if err != nil {
+			return err
+		}
+		if writtenBlock > 0 && liveAuth != nil {
+			r.recordVerifiedEventLogPrefix(writtenBlock, collectEventLogRefsUpTo(liveAuth, writtenBlock))
+		}
+		return nil
 	}
-	return writeEventLogBuildStage(chainDB, manifest)
+	if skipIfStageMatches {
+		row, ok, err := eventLogBuildStageProgress(chainDB, manifest)
+		if err == nil && ok {
+			existing, exists, readErr := rawdb.ReadStageProgressRow(chainDB, rawdb.StageSnapshotEventLogBuild)
+			if readErr == nil && exists && existing.BlockNum == row.BlockNum && existing.HasBlockHash && existing.BlockHash == row.BlockHash {
+				return nil
+			}
+		}
+	}
+	targetBlock, hasTarget := eventLogBuildBlockFromManifestUpTo(manifest, ^uint64(0))
+	if !hasTarget {
+		return nil
+	}
+	authCache := r.verifiedEventLogAuthCache(chainDB, targetBlock, verifiedPrefix)
+	verified, err := verifyLiveEventSourceHashesFromDBWithCache(chainDB, manifest, targetBlock, authCache)
+	if err != nil || !verified {
+		return err
+	}
+	writtenBlock, liveAuth, err := writeEventLogBuildStageUpToMonotonicForDirValidatedObservedMode(chainDB, r.cfg.Dir, manifest, ^uint64(0), true, func(live *Manifest, liveTarget uint64) (bool, error) {
+		liveCache := r.verifiedEventLogAuthCache(chainDB, liveTarget, verifiedPrefix)
+		return verifyLiveEventSourceHashesFromDBWithCache(chainDB, live, liveTarget, liveCache)
+	})
+	if err != nil {
+		return err
+	}
+	if writtenBlock > 0 && liveAuth != nil {
+		r.recordVerifiedEventLogPrefix(writtenBlock, collectEventLogRefsUpTo(liveAuth, writtenBlock))
+	}
+	return nil
 }
 
 func nextColdSidecarManifestGap(refs []SegmentRef, fromBlock, toBlock, batchBlocks uint64) (coldSidecarBlockRange, bool) {
@@ -3537,6 +3962,34 @@ func (r *Runner) latestBuildStageSeed() (block uint64, ok bool, hadStage bool, e
 	if !hasHash || hash != row.BlockHash {
 		return 0, false, true, nil
 	}
+	manifest, mErr := loadOptionalProductionManifest(r.cfg.Dir)
+	if mErr != nil {
+		return 0, false, true, mErr
+	}
+	if manifest == nil || manifest.LatestStateTxNum == 0 {
+		return 0, false, true, nil
+	}
+	txRange, hasRange, rangeErr := rawdb.ReadStateTxRange(db, row.BlockNum)
+	if rangeErr != nil {
+		return 0, false, true, rangeErr
+	}
+	if hasRange && (txRange == nil || txRange.BlockHash != row.BlockHash) {
+		hasRange = false
+		txRange = nil
+	}
+	if !hasRange {
+		txRange, hasRange, rangeErr = stateTxRangeForBlockInManifest(context.Background(), r.cfg.Dir, manifest, row.BlockNum)
+		if rangeErr != nil {
+			return 0, false, true, rangeErr
+		}
+		if hasRange && (txRange == nil || txRange.BlockHash != row.BlockHash) {
+			hasRange = false
+			txRange = nil
+		}
+	}
+	if !hasRange || txRange == nil || txRange.BlockHash != row.BlockHash || manifest.LatestStateTxNum < txRange.EndTxNum {
+		return 0, false, true, nil
+	}
 	return row.BlockNum, true, true, nil
 }
 
@@ -3822,10 +4275,18 @@ func (e *HistoryCoverageError) Gap() uint64 {
 }
 
 func coldSnapshotVisibleTxEndFromManifest(manifest *Manifest, dataset SegmentDataset) (uint64, error) {
+	return coldSnapshotVisibleTxEndFromManifestFrom(manifest, dataset, manifestHistoryCoverageOrigin(manifest))
+}
+
+func coldSnapshotVisibleTxEndFromManifestFrom(manifest *Manifest, dataset SegmentDataset, requiredStart uint64) (uint64, error) {
 	if manifest == nil {
 		return 0, nil
 	}
-	visibleEnd := ContiguousHistoryVisibleTxEnd(manifest, dataset, 1)
+	startTx := manifestHistoryCoverageOrigin(manifest)
+	if requiredStart > 0 && requiredStart < startTx {
+		startTx = requiredStart
+	}
+	visibleEnd := ContiguousHistoryVisibleTxEnd(manifest, dataset, startTx)
 	if manifest.Progress != nil && manifest.Progress.HistoryBuildTxNum > visibleEnd {
 		return 0, &HistoryCoverageError{
 			Progress:   manifest.Progress.HistoryBuildTxNum,
@@ -3882,8 +4343,289 @@ func stateDomainChangeHistorySegmentPath(fromTxNum, toTxNum uint64) string {
 }
 
 type preparedLatestCut struct {
-	head rawdb.StateCommitmentHead
-	refs []SegmentRef
+	dir                   string
+	head                  rawdb.StateCommitmentHead
+	refs                  []SegmentRef
+	pending               *pendingOutputScope
+	ctx                   context.Context
+	stopCtxWatch          func() bool
+	published             *Manifest
+	publishUncertain      bool
+	progressStagesWritten bool
+	inUse                 bool
+	clearWhenIdle         bool
+}
+
+var (
+	testBeforeSetPendingLatestHook          func(dir string)
+	testBeforeDisposePendingLatestHook      func(dir string)
+	testBeforeWaitPendingLatestDisposalHook func(dir string)
+)
+
+func disposePreparedLatestCut(cut *preparedLatestCut) {
+	if cut == nil {
+		return
+	}
+	if cut.stopCtxWatch != nil {
+		cut.stopCtxWatch()
+		cut.stopCtxWatch = nil
+	}
+	pending := cut.pending
+	cut.pending = nil
+	if cut.published == nil && !cut.publishUncertain && cut.dir != "" && pending != nil {
+		created := pending.ReleaseForCleanup()
+		reclaimUnreferencedBuiltOutputs(cut.dir, nil, created...)
+		return
+	}
+	if pending != nil {
+		pending.Release()
+	}
+}
+
+func (r *Runner) pendingLatestCondLocked() *sync.Cond {
+	if r.pendingLatestCond == nil {
+		r.pendingLatestCond = sync.NewCond(&r.pendingLatestMu)
+	}
+	return r.pendingLatestCond
+}
+
+func (r *Runner) waitPendingLatestDisposalsLocked() {
+	for r.pendingLatestDisposing > 0 {
+		if hook := testBeforeWaitPendingLatestDisposalHook; hook != nil {
+			hook(r.cfg.Dir)
+		}
+		r.pendingLatestCondLocked().Wait()
+	}
+}
+
+func (r *Runner) finishDisposePreparedLatestCut(cut *preparedLatestCut) {
+	if hook := testBeforeDisposePendingLatestHook; hook != nil {
+		hook(r.cfg.Dir)
+	}
+	defer func() {
+		r.pendingLatestMu.Lock()
+		r.pendingLatestDisposing--
+		if r.pendingLatestDisposing == 0 && r.pendingLatestCond != nil {
+			r.pendingLatestCond.Broadcast()
+		}
+		r.pendingLatestMu.Unlock()
+	}()
+	disposePreparedLatestCut(cut)
+}
+
+func (r *Runner) markPendingLatestStopped() {
+	if r == nil {
+		return
+	}
+	r.pendingLatestMu.Lock()
+	r.pendingLatestStopped = true
+	r.pendingLatestResetGen++
+	r.pendingLatestMu.Unlock()
+}
+
+func (r *Runner) isPendingLatestStopped() bool {
+	if r == nil {
+		return false
+	}
+	r.pendingLatestMu.Lock()
+	stopped := r.pendingLatestStopped
+	r.pendingLatestMu.Unlock()
+	return stopped
+}
+
+func (r *Runner) currentPendingLatestBuildGen() (uint64, bool) {
+	r.pendingLatestMu.Lock()
+	gen := r.pendingLatestResetGen
+	stopped := r.pendingLatestStopped
+	r.pendingLatestMu.Unlock()
+	return gen, stopped
+}
+
+// ClearPendingLatest releases any waiting prepared latest-snapshot cut and its
+// pending output reservations without waiting on a standalone Runner loop.
+func (r *Runner) ClearPendingLatest() {
+	if r == nil {
+		return
+	}
+	r.clearPendingLatest()
+}
+
+func (r *Runner) hasPendingLatest() bool {
+	if r == nil {
+		return false
+	}
+	r.pendingLatestMu.Lock()
+	present := r.pendingLatest != nil
+	r.pendingLatestMu.Unlock()
+	return present
+}
+
+func (r *Runner) clearPendingLatest() {
+	if r == nil {
+		return
+	}
+	r.pendingLatestMu.Lock()
+	r.pendingLatestResetGen++
+	cut := r.pendingLatest
+	var toDispose *preparedLatestCut
+	if cut != nil {
+		if cut.inUse {
+			cut.clearWhenIdle = true
+		} else {
+			r.pendingLatest = nil
+			r.pendingLatestDisposing++
+			toDispose = cut
+		}
+	}
+	r.pendingLatestMu.Unlock()
+	if toDispose != nil {
+		r.finishDisposePreparedLatestCut(toDispose)
+	}
+	r.pendingLatestMu.Lock()
+	r.waitPendingLatestDisposalsLocked()
+	r.pendingLatestMu.Unlock()
+}
+
+func (r *Runner) clearPendingLatestIf(target *preparedLatestCut) {
+	if r == nil || target == nil {
+		return
+	}
+	r.pendingLatestMu.Lock()
+	if r.pendingLatest != target {
+		r.pendingLatestMu.Unlock()
+		return
+	}
+	if target.inUse {
+		target.clearWhenIdle = true
+		r.pendingLatestMu.Unlock()
+		return
+	}
+	r.pendingLatest = nil
+	r.pendingLatestDisposing++
+	r.pendingLatestMu.Unlock()
+	r.finishDisposePreparedLatestCut(target)
+}
+
+func (r *Runner) clearCancelledPendingLatest() {
+	if r == nil {
+		return
+	}
+	r.pendingLatestMu.Lock()
+	cut := r.pendingLatest
+	var toDispose *preparedLatestCut
+	if cut != nil && (r.pendingLatestStopped || (cut.ctx != nil && cut.ctx.Err() != nil)) {
+		if cut.inUse {
+			cut.clearWhenIdle = true
+		} else {
+			r.pendingLatest = nil
+			r.pendingLatestDisposing++
+			toDispose = cut
+		}
+	}
+	r.pendingLatestMu.Unlock()
+	if toDispose != nil {
+		r.finishDisposePreparedLatestCut(toDispose)
+	}
+	r.pendingLatestMu.Lock()
+	r.waitPendingLatestDisposalsLocked()
+	r.pendingLatestMu.Unlock()
+}
+
+func (r *Runner) setPendingLatest(cut *preparedLatestCut, buildGen uint64) bool {
+	r.pendingLatestMu.Lock()
+	if r.pendingLatestStopped || r.pendingLatestResetGen != buildGen || (cut != nil && cut.ctx != nil && cut.ctx.Err() != nil) {
+		r.pendingLatestDisposing++
+		r.pendingLatestMu.Unlock()
+		r.finishDisposePreparedLatestCut(cut)
+		return false
+	}
+	prev := r.pendingLatest
+	r.pendingLatest = cut
+	if prev != nil && prev != cut {
+		r.pendingLatestDisposing++
+	}
+	r.pendingLatestMu.Unlock()
+	if prev != nil && prev != cut {
+		r.finishDisposePreparedLatestCut(prev)
+	}
+	return true
+}
+
+func (r *Runner) acquirePendingLatestForPublish() *preparedLatestCut {
+	r.pendingLatestMu.Lock()
+	if r.pendingLatestStopped {
+		r.pendingLatestMu.Unlock()
+		return nil
+	}
+	cut := r.pendingLatest
+	if cut != nil {
+		cut.inUse = true
+	}
+	r.pendingLatestMu.Unlock()
+	return cut
+}
+
+func (r *Runner) pendingLatestPublishState(cut *preparedLatestCut) (*Manifest, bool) {
+	r.pendingLatestMu.Lock()
+	defer r.pendingLatestMu.Unlock()
+	if cut == nil {
+		return nil, false
+	}
+	return cut.published, cut.progressStagesWritten
+}
+
+func (r *Runner) markPendingLatestPublished(cut *preparedLatestCut, manifest *Manifest) {
+	var pending *pendingOutputScope
+	r.pendingLatestMu.Lock()
+	if cut != nil {
+		cut.published = manifest
+		pending = cut.pending
+		cut.pending = nil
+	}
+	r.pendingLatestMu.Unlock()
+	if pending != nil {
+		pending.Release()
+	}
+}
+
+func (r *Runner) markPendingLatestPublishUncertain(cut *preparedLatestCut) {
+	var pending *pendingOutputScope
+	r.pendingLatestMu.Lock()
+	if cut != nil {
+		cut.publishUncertain = true
+		pending = cut.pending
+		cut.pending = nil
+	}
+	r.pendingLatestMu.Unlock()
+	if pending != nil {
+		pending.Release()
+	}
+}
+
+func (r *Runner) markPendingLatestProgressStagesWritten(cut *preparedLatestCut) {
+	r.pendingLatestMu.Lock()
+	if cut != nil {
+		cut.progressStagesWritten = true
+	}
+	r.pendingLatestMu.Unlock()
+}
+
+func (r *Runner) finishPendingLatestUse(cut *preparedLatestCut) {
+	if cut == nil {
+		return
+	}
+	var dispose *preparedLatestCut
+	r.pendingLatestMu.Lock()
+	cut.inUse = false
+	if r.pendingLatest == cut && (cut.clearWhenIdle || r.pendingLatestStopped || (cut.ctx != nil && cut.ctx.Err() != nil)) {
+		r.pendingLatest = nil
+		r.pendingLatestDisposing++
+		dispose = cut
+	}
+	r.pendingLatestMu.Unlock()
+	if dispose != nil {
+		r.finishDisposePreparedLatestCut(dispose)
+	}
 }
 
 func (r *Runner) latestPassWithStatusContext(ctx context.Context) (built bool, deferred bool, err error) {
@@ -3894,9 +4636,14 @@ func (r *Runner) latestPassWithStatusContext(ctx context.Context) (built bool, d
 		ctx = context.Background()
 	}
 	if err = ctx.Err(); err != nil {
+		r.clearPendingLatest()
 		return
 	}
-	if r.pendingLatest != nil {
+	buildGen, stopped := r.currentPendingLatestBuildGen()
+	if stopped {
+		return false, false, context.Canceled
+	}
+	if r.hasPendingLatest() {
 		return r.publishPreparedLatest(ctx)
 	}
 	if r.cfg.DeferLatestBuildWhileSyncing && r.syncActive() {
@@ -3927,25 +4674,63 @@ func (r *Runner) latestPassWithStatusContext(ctx context.Context) (built bool, d
 	}
 	// The bound is the actual pinned HEAD, never a solid tx label on newer rows.
 	agg := NewAggregator(r.cfg.Dir)
-	refs, err := agg.buildLatestSegmentsContext(ctx, view, AggregatorBuildOptions{FromTxNum: 1, ToTxNum: head.TxNum})
+	pending := newPendingOutputScope(r.cfg.Dir)
+	transferred := false
+	defer func() {
+		if !transferred {
+			created := pending.ReleaseForCleanup()
+			reclaimUnreferencedBuiltOutputs(r.cfg.Dir, nil, created...)
+		}
+	}()
+	buildCtx := withExistingPendingOutputScope(ctx, pending)
+	endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
+	defer endBuild()
+	refs, err := agg.buildLatestSegmentsContext(buildCtx, view, AggregatorBuildOptions{FromTxNum: 1, ToTxNum: head.TxNum})
+	if err == nil {
+		pending.PinRefs(refs...)
+	}
+	endBuild()
 	if err != nil {
 		return false, false, err
 	}
 	if err = ctx.Err(); err != nil {
 		return false, false, err
 	}
-	r.pendingLatest = &preparedLatestCut{head: head, refs: refs}
+	cut := &preparedLatestCut{
+		dir:     r.cfg.Dir,
+		head:    head,
+		refs:    refs,
+		pending: pending,
+		ctx:     ctx,
+	}
+	if ctx.Done() != nil {
+		cut.stopCtxWatch = context.AfterFunc(ctx, func() {
+			r.clearPendingLatestIf(cut)
+		})
+	}
+	if hook := testBeforeSetPendingLatestHook; hook != nil {
+		hook(r.cfg.Dir)
+	}
+	transferred = true
+	if !r.setPendingLatest(cut, buildGen) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, false, ctxErr
+		}
+		return false, false, context.Canceled
+	}
 	return r.publishPreparedLatest(ctx)
 }
 
 // Materialized immutable files retain the pinned cut after the source snapshot
 // closes. A waiting cut is rechecked without opening a newer snapshot or scan.
 func (r *Runner) publishPreparedLatest(ctx context.Context) (bool, bool, error) {
-	prepared := r.pendingLatest
+	prepared := r.acquirePendingLatestForPublish()
 	if prepared == nil {
 		return false, false, nil
 	}
+	defer r.finishPendingLatestUse(prepared)
 	if err := ctx.Err(); err != nil {
+		r.clearPendingLatestIf(prepared)
 		return false, false, err
 	}
 	head, refs := prepared.head, prepared.refs
@@ -3963,31 +4748,150 @@ func (r *Runner) publishPreparedLatest(ctx context.Context) (bool, bool, error) 
 		return false, false, err
 	}
 	if !present || hash != head.BlockHash {
-		r.pendingLatest = nil
+		r.clearPendingLatestIf(prepared)
 		return false, false, errors.New("snapshots: latest source cut is no longer canonical")
 	}
 	if len(refs) == 0 {
+		r.clearPendingLatestIf(prepared)
 		return false, false, errors.New("snapshots: latest source cut built no segments")
 	}
-	pagedCertified := false
-	if reader, ok := r.chain.DB().(ethdb.KeyValueReader); ok {
-		if certified, certErr := rawdb.ReadPagedDelegationLayout(reader); certErr == nil {
-			pagedCertified = certified
+	manifest, progressStagesWritten := r.pendingLatestPublishState(prepared)
+	if manifest == nil {
+		pagedCertified := false
+		if reader, ok := r.chain.DB().(ethdb.KeyValueReader); ok {
+			if certified, certErr := rawdb.ReadPagedDelegationLayout(reader); certErr == nil {
+				pagedCertified = certified
+			}
 		}
-	}
-	manifest, err := agg.integrateWithOptions(1, head.TxNum, refs, &pagedCertified)
-	if err != nil {
-		return false, false, err
+		manifest, err = agg.integrateWithOptionsPhysicalCheck(1, head.TxNum, refs, &pagedCertified)
+		if err != nil {
+			if isManifestPostRenameSyncError(err) {
+				r.markPendingLatestPublishUncertain(prepared)
+			} else if errors.Is(err, errPendingOutputPhysicalCheck) || errors.Is(err, errStaleLatestCut) {
+				// Terminal physical failure or stale latest cut: clear so the
+				// next pass can rebuild cleanly and reclaim abandoned outputs.
+				r.clearPendingLatestIf(prepared)
+			}
+			return false, false, err
+		}
+		// Manifest is now durably committed: release pending output pins
+		// immediately and retain manifest so any transient stage-write retry
+		// completes stage bookkeeping without re-integrating the manifest.
+		r.markPendingLatestPublished(prepared, manifest)
 	}
 	if writer, ok := r.chain.DB().(ethdb.KeyValueWriter); ok {
-		if err = WriteManifestProgressStages(writer, manifest.Progress); err != nil {
-			return false, false, err
+		superseded, wroteProgress, stageErr := func() (bool, bool, error) {
+			manifestProgressStageWriteMu.Lock()
+			defer manifestProgressStageWriteMu.Unlock()
+			manifestPublicationMu.Lock()
+			defer manifestPublicationMu.Unlock()
+			current, loadErr := loadProductionManifestReadOnly(r.cfg.Dir)
+			if loadErr != nil {
+				return false, progressStagesWritten, loadErr
+			}
+			if current.Generation < manifest.Generation {
+				return false, progressStagesWritten, fmt.Errorf("snapshots: production manifest generation %d regressed below committed latest generation %d", current.Generation, manifest.Generation)
+			}
+			if current.HistoryStagingResetEpoch != manifest.HistoryStagingResetEpoch || !preparedLatestCutMatchesManifest(current, manifest, refs) {
+				return true, progressStagesWritten, nil
+			}
+			if err := checkDBHistoryStagingResetEpoch(r.chain.DB(), current); err != nil {
+				return false, progressStagesWritten, err
+			}
+			wrote := progressStagesWritten
+			if !wrote {
+				progressToWrite := clampProgressToManifestFrom(manifest.Progress, current, manifestHistoryCoverageOrigin(manifest))
+				if err := writeManifestProgressStagesLocked(writer, progressToWrite); err != nil {
+					return false, false, err
+				}
+				wrote = true
+			}
+			if err := writeSnapshotBuildStageMonotonicLocked(writer, rawdb.StageSnapshotLatestBuild, head.BlockNum, head.BlockHash); err != nil {
+				return false, wrote, err
+			}
+			return false, wrote, nil
+		}()
+		if wroteProgress && !progressStagesWritten {
+			r.markPendingLatestProgressStagesWritten(prepared)
 		}
-		if err = writeSnapshotBuildStage(writer, rawdb.StageSnapshotLatestBuild, head.BlockNum, head.BlockHash); err != nil {
-			return false, false, err
+		if stageErr != nil {
+			return false, false, stageErr
+		}
+		if superseded {
+			r.clearPendingLatestIf(prepared)
+			return false, false, nil
+		}
+	} else {
+		superseded, loadErr := func() (bool, error) {
+			manifestPublicationMu.Lock()
+			defer manifestPublicationMu.Unlock()
+			current, err := loadProductionManifestReadOnly(r.cfg.Dir)
+			if err != nil {
+				return false, err
+			}
+			if current.Generation < manifest.Generation {
+				return false, fmt.Errorf("snapshots: production manifest generation %d regressed below committed latest generation %d", current.Generation, manifest.Generation)
+			}
+			if current.HistoryStagingResetEpoch != manifest.HistoryStagingResetEpoch || !preparedLatestCutMatchesManifest(current, manifest, refs) {
+				return true, nil
+			}
+			return false, nil
+		}()
+		if loadErr != nil {
+			return false, false, loadErr
+		}
+		if superseded {
+			r.clearPendingLatestIf(prepared)
+			return false, false, nil
 		}
 	}
-	r.lastLatestBuildBlock.Store(head.BlockNum)
-	r.pendingLatest = nil
+	r.advanceLastLatestBuildBlock(head.BlockNum)
+	r.clearPendingLatestIf(prepared)
 	return true, false, nil
+}
+
+func preparedLatestCutMatchesManifest(current, committed *Manifest, refs []SegmentRef) bool {
+	if current == nil || committed == nil {
+		return false
+	}
+	if current.LatestStateTxNum != committed.LatestStateTxNum {
+		return false
+	}
+	if committed.Progress != nil && current.Progress != nil && current.Progress.LatestBuildTxNum != committed.Progress.LatestBuildTxNum {
+		return false
+	}
+	active := make(map[string]SegmentRef, len(current.Segments))
+	for _, seg := range current.Segments {
+		active[seg.Path] = seg
+	}
+	for _, ref := range refs {
+		got, ok := active[ref.Path]
+		if !ok {
+			return false
+		}
+		if got.Kind != ref.Kind ||
+			got.normalizedDataset() != ref.normalizedDataset() ||
+			got.Domain != ref.Domain ||
+			got.FromTxNum != ref.FromTxNum ||
+			got.ToTxNum != ref.ToTxNum ||
+			got.Checksum != ref.Checksum {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Runner) advanceLastLatestBuildBlock(blockNum uint64) {
+	if r == nil {
+		return
+	}
+	for {
+		cur := r.lastLatestBuildBlock.Load()
+		if cur >= blockNum {
+			return
+		}
+		if r.lastLatestBuildBlock.CompareAndSwap(cur, blockNum) {
+			return
+		}
+	}
 }

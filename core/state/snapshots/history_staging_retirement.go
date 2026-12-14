@@ -11,50 +11,274 @@ import (
 	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
+// historyStagingTrioKey uniquely identifies a concrete 3-file state-history trio
+// by its three manifest-relative paths, independently of its content-addressed
+// ContentID (two distinct paths with identical bytes share a ContentID but must
+// remain separate concrete trios for presence checks and metadata retirement).
+type historyStagingTrioKey [3]string
+
+type historyStagingConcreteTrio struct {
+	key       historyStagingTrioKey
+	contentID [32]byte
+	refs      [3]SegmentRef
+	rowCount  int
+}
+
 // retiredHistoryStagingTrios derives immutable ContentIDs from complete
 // retired state-history trios. An incomplete/legacy trio has no deletion
 // authorization and remains on disk until it can be inspected explicitly.
 func retiredHistoryStagingTrios(manifest *Manifest) (map[string][32]byte, [][32]byte, error) {
-	byPath := make(map[string]SegmentRef, len(manifest.Retired))
-	for _, ref := range manifest.Retired {
-		if prior, exists := byPath[ref.Path]; exists && prior != ref {
-			return nil, nil, fmt.Errorf("snapshots: retired path %q has conflicting metadata", ref.Path)
-		}
-		byPath[ref.Path] = ref
+	return historyStagingTriosFromSlice(manifest.Retired)
+}
+
+func retiredHistoryStagingConcreteTrios(manifest *Manifest) (map[string]*historyStagingConcreteTrio, error) {
+	if manifest == nil {
+		return nil, nil
 	}
-	paths := make(map[string][32]byte)
-	unique := make(map[[32]byte]struct{})
-	cfg, ok := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
-	if !ok {
-		return nil, nil, errors.New("snapshots: missing state history domain registry")
+	return historyStagingConcreteTriosFromSlice(manifest.Retired)
+}
+
+func activeHistoryStagingTrios(manifest *Manifest) (map[string][32]byte, [][32]byte, error) {
+	if manifest == nil {
+		return nil, nil, nil
 	}
-	for _, history := range manifest.Retired {
-		if history.NormalizedDataset() != SegmentDatasetStateDomainChange || history.Kind != SegmentHistory {
-			continue
-		}
-		idx, hasIdx := byPath[cfg.HistoryIndexPathFor(history.Path)]
-		accessor, hasAccessor := byPath[cfg.HistoryAccessorPathFor(history.Path)]
-		if !hasIdx || !hasAccessor || idx.Kind != SegmentInverted || accessor.Kind != SegmentAccessor || idx.FromTxNum != history.FromTxNum || idx.ToTxNum != history.ToTxNum || accessor.FromTxNum != history.FromTxNum || accessor.ToTxNum != history.ToTxNum {
-			continue // incomplete retired trio remains physically protected
-		}
-		id, err := historyStagingTrioID([3]SegmentRef{history, idx, accessor})
-		if err != nil {
-			continue
-		} // missing checksum is not a GC proof
-		for _, ref := range []SegmentRef{history, idx, accessor} {
-			if prior, present := paths[ref.Path]; present && prior != id {
-				return nil, nil, fmt.Errorf("snapshots: retired path %q has conflicting content IDs", ref.Path)
-			}
-			paths[ref.Path] = id
-		}
-		unique[id] = struct{}{}
+	return historyStagingTriosFromSlice(manifest.Segments)
+}
+
+func historyStagingTriosFromSlice(refs []SegmentRef) (map[string][32]byte, [][32]byte, error) {
+	triosByPath, err := historyStagingConcreteTriosFromSlice(refs)
+	if err != nil {
+		return nil, nil, err
 	}
-	ids := make([][32]byte, 0, len(unique))
-	for id := range unique {
+	paths := make(map[string][32]byte, len(triosByPath))
+	seenIDs := make(map[[32]byte]struct{}, len(triosByPath)/3+1)
+	for path, trio := range triosByPath {
+		paths[path] = trio.contentID
+		seenIDs[trio.contentID] = struct{}{}
+	}
+	ids := make([][32]byte, 0, len(seenIDs))
+	for id := range seenIDs {
 		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool { return string(ids[i][:]) < string(ids[j][:]) })
 	return paths, ids, nil
+}
+
+func historyStagingConcreteTriosFromSlice(refs []SegmentRef) (map[string]*historyStagingConcreteTrio, error) {
+	byPath := make(map[string]SegmentRef, len(refs))
+	pathCounts := make(map[string]int, len(refs))
+	for _, ref := range refs {
+		if prior, exists := byPath[ref.Path]; exists && prior != ref {
+			return nil, fmt.Errorf("snapshots: path %q has conflicting metadata", ref.Path)
+		}
+		byPath[ref.Path] = ref
+		pathCounts[ref.Path]++
+	}
+	triosByPath := make(map[string]*historyStagingConcreteTrio)
+	cfg, ok := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
+	if !ok {
+		return nil, errors.New("snapshots: missing state history domain registry")
+	}
+	seenKeys := make(map[historyStagingTrioKey]struct{})
+	for _, history := range refs {
+		if history.NormalizedDataset() != SegmentDatasetStateDomainChange || history.Kind != SegmentHistory || !cfg.IsHistoryBinarySegmentPath(history.Path) {
+			continue
+		}
+		idx, hasIdx := byPath[cfg.HistoryIndexPathFor(history.Path)]
+		accessor, hasAccessor := byPath[cfg.HistoryAccessorPathFor(history.Path)]
+		if !hasIdx || !hasAccessor ||
+			idx.NormalizedDataset() != SegmentDatasetStateDomainChange ||
+			accessor.NormalizedDataset() != SegmentDatasetStateDomainChange ||
+			idx.Kind != SegmentInverted ||
+			accessor.Kind != SegmentAccessor ||
+			idx.FromTxNum != history.FromTxNum ||
+			idx.ToTxNum != history.ToTxNum ||
+			accessor.FromTxNum != history.FromTxNum ||
+			accessor.ToTxNum != history.ToTxNum ||
+			idx.effectiveAggregationSteps() != history.effectiveAggregationSteps() ||
+			accessor.effectiveAggregationSteps() != history.effectiveAggregationSteps() {
+			continue // incomplete or incompatible trio remains physically protected
+		}
+		key := historyStagingTrioKey{history.Path, idx.Path, accessor.Path}
+		if _, dup := seenKeys[key]; dup {
+			continue
+		}
+		trioRefs := [3]SegmentRef{history, idx, accessor}
+		id, err := historyStagingTrioID(trioRefs)
+		if err != nil {
+			continue
+		} // missing checksum is not a GC proof
+		seenKeys[key] = struct{}{}
+		trio := &historyStagingConcreteTrio{
+			key:       key,
+			contentID: id,
+			refs:      trioRefs,
+			rowCount:  pathCounts[history.Path] + pathCounts[idx.Path] + pathCounts[accessor.Path],
+		}
+		for _, ref := range trioRefs {
+			if prior, present := triosByPath[ref.Path]; present && prior.key != trio.key {
+				return nil, fmt.Errorf("snapshots: path %q belongs to conflicting concrete trios", ref.Path)
+			}
+			triosByPath[ref.Path] = trio
+		}
+	}
+	return triosByPath, nil
+}
+
+// validateRemoteManifestStagingCompatibility verifies BEFORE replacing
+// manifest.json in a staging-bound production directory that incoming does not
+// regress reset epoch or manifest generation, satisfies resetColdIsolated,
+// preserves or crash-recoverably retires every active local staging cold
+// binding (with verified rebind feasibility), and does not displace any
+// unreferenced-by-Retired local cold trio still pinned by staging.
+func validateRemoteManifestStagingCompatibility(ctx context.Context, dir string, prior, incoming *Manifest, binding *historyStagingRetentionBinding) error {
+	if incoming == nil {
+		return errors.New("snapshots: nil incoming remote manifest")
+	}
+	if prior != nil {
+		if prior.Chain != nil {
+			priorChain := *prior.Chain
+			normalizeChainIdentity(&priorChain)
+			if err := incoming.ValidateChainIdentity(priorChain); err != nil {
+				return fmt.Errorf("snapshots: remote manifest chain identity conflicts with local staged manifest: %w", err)
+			}
+		}
+		if incoming.HistoryStagingResetEpoch < prior.HistoryStagingResetEpoch {
+			return errors.New("snapshots: cold publication dropped durable history staging reset epoch")
+		}
+		if incoming.Generation < prior.Generation {
+			return fmt.Errorf("snapshots: remote manifest generation %d regresses below local staged generation %d", incoming.Generation, prior.Generation)
+		}
+	}
+	if binding == nil || binding.manager == nil {
+		return nil
+	}
+	isolated, err := binding.resetColdIsolated(incoming)
+	if err != nil {
+		return fmt.Errorf("snapshots: check remote manifest reset cold isolation: %w", err)
+	}
+	if !isolated {
+		return fmt.Errorf("snapshots: remote manifest reset epoch %d incompatible with local staging reset isolation", incoming.HistoryStagingResetEpoch)
+	}
+	if _, hasIntent, intentErr := binding.manager.ReadResetIntent(); intentErr != nil {
+		return fmt.Errorf("snapshots: read local staging reset intent before remote install: %w", intentErr)
+	} else if !hasIntent {
+		wantEpoch := uint64(0)
+		if prior != nil {
+			wantEpoch = prior.HistoryStagingResetEpoch
+		}
+		if incoming.HistoryStagingResetEpoch != wantEpoch {
+			return fmt.Errorf("snapshots: remote manifest reset epoch %d mismatches local staging epoch %d without reset intent", incoming.HistoryStagingResetEpoch, wantEpoch)
+		}
+	}
+	_, incomingActiveIDs, err := activeHistoryStagingTrios(incoming)
+	if err != nil {
+		return err
+	}
+	incomingActiveSet := make(map[[32]byte]struct{}, len(incomingActiveIDs))
+	for _, id := range incomingActiveIDs {
+		incomingActiveSet[id] = struct{}{}
+	}
+	_, incomingRetiredIDs, err := retiredHistoryStagingTrios(incoming)
+	if err != nil {
+		return err
+	}
+	incomingRetiredSet := make(map[[32]byte]struct{}, len(incomingRetiredIDs))
+	for _, id := range incomingRetiredIDs {
+		incomingRetiredSet[id] = struct{}{}
+	}
+
+	// Verify every active local staging cold binding against incoming BEFORE
+	// touching manifest.json. Any bound ContentID absent from BOTH
+	// incoming.Segments and incoming.Retired would be skipped by
+	// reconcileHistoryStagingColdDependencies (and crash recovery) and is
+	// therefore rejected fail-closed.
+	var after []byte
+	for {
+		routes, next, done, err := binding.manager.ScanRoutes(ctx, after, 256)
+		if err != nil {
+			return fmt.Errorf("snapshots: scan local staging routes before remote install: %w", err)
+		}
+		for _, route := range routes {
+			coldBinding, hasBinding, err := binding.manager.ReadColdBindingAt(route.Epoch, route.Bucket)
+			if err != nil {
+				return fmt.Errorf("snapshots: read local cold binding bucket %d before remote install: %w", route.Bucket, err)
+			}
+			if !hasBinding || len(coldBinding.Spans) == 0 {
+				continue
+			}
+			if coldBinding.ManifestEpoch > 0 && incoming.Generation < coldBinding.ManifestEpoch {
+				return fmt.Errorf("snapshots: remote manifest generation %d regresses below local cold binding manifest epoch %d (bucket %d)",
+					incoming.Generation, coldBinding.ManifestEpoch, route.Bucket)
+			}
+			needsRebind := false
+			for _, span := range coldBinding.Spans {
+				if _, active := incomingActiveSet[span.ContentID]; active {
+					continue
+				}
+				if _, retired := incomingRetiredSet[span.ContentID]; retired {
+					needsRebind = true
+					continue
+				}
+				return fmt.Errorf("snapshots: remote manifest omits active local staging cold binding %x (bucket %d)", span.ContentID, route.Bucket)
+			}
+			if needsRebind {
+				proof, err := binding.manager.ReadBucketBlockProofs(ctx, coldBinding.Bucket)
+				if err != nil {
+					return fmt.Errorf("snapshots: read bucket %d proofs for remote rebind check: %w", coldBinding.Bucket, err)
+				}
+				rebound, err := RebindHistoryStagingColdBinding(ctx, dir, incoming, coldBinding, proof)
+				if err != nil {
+					return fmt.Errorf("snapshots: remote manifest cannot rebind bucket %d cold binding: %w", coldBinding.Bucket, err)
+				}
+				if err := VerifyHistoryStagingColdBinding(ctx, dir, incoming, rebound, proof); err != nil {
+					return fmt.Errorf("snapshots: remote manifest rebind proof failed for bucket %d: %w", coldBinding.Bucket, err)
+				}
+			}
+		}
+		if done || len(next) == 0 {
+			break
+		}
+		after = next
+	}
+
+	// Also verify no displaced complete or incomplete active history trio from
+	// prior is orphaned without GC clearance or crash-recoverable Retired entry.
+	if prior != nil {
+		priorActiveByPath, priorActiveIDs, err := activeHistoryStagingTrios(prior)
+		if err != nil {
+			return err
+		}
+		for _, id := range priorActiveIDs {
+			if _, active := incomingActiveSet[id]; active {
+				continue
+			}
+			if _, retired := incomingRetiredSet[id]; retired {
+				continue
+			}
+			canGC, err := binding.manager.CanGCCold(id)
+			if err != nil {
+				return fmt.Errorf("snapshots: check local displaced trio %x GC eligibility: %w", id, err)
+			}
+			if !canGC {
+				return fmt.Errorf("snapshots: remote manifest displaces active bound local history trio %x without retiring it", id)
+			}
+		}
+		incomingActivePaths := make(map[string]struct{}, len(incoming.Segments))
+		for _, ref := range incoming.Segments {
+			incomingActivePaths[ref.Path] = struct{}{}
+		}
+		for _, ref := range prior.Segments {
+			if ref.NormalizedDataset() == SegmentDatasetStateDomainChange && ref.Kind == SegmentHistory {
+				if _, complete := priorActiveByPath[ref.Path]; !complete {
+					if _, stillActive := incomingActivePaths[ref.Path]; !stillActive {
+						return fmt.Errorf("snapshots: remote manifest displaces incomplete local staged history segment %q", ref.Path)
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // IsolateHistoryStagingResetColdTail durably removes every pre-reset state
@@ -63,6 +287,13 @@ func retiredHistoryStagingTrios(manifest *Manifest) (map[string][32]byte, [][32]
 // normal cold building may subsequently publish new-epoch trios. This is an
 // idempotent startup phase, before ordinary queries or maintenance start.
 func IsolateHistoryStagingResetColdTail(ctx context.Context, dir string, manager *rawdb.HistoryStagingManager, expectedChain ChainIdentity) error {
+	return isolateHistoryStagingResetColdTailWithSync(ctx, dir, manager, expectedChain, syncSnapshotDir)
+}
+
+func isolateHistoryStagingResetColdTailWithSync(ctx context.Context, dir string, manager *rawdb.HistoryStagingManager, expectedChain ChainIdentity, syncDir func(string) error) error {
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
+	}
 	if ctx == nil || dir == "" || manager == nil {
 		return errors.New("snapshots: missing reset cold isolation input")
 	}
@@ -95,28 +326,65 @@ func IsolateHistoryStagingResetColdTail(ctx context.Context, dir string, manager
 	defer releasePublication()
 	binding.mu.Lock()
 	defer binding.mu.Unlock()
+	// Serialize reset-epoch manifest load, construction, and publication with
+	// both shared progress stage writers and ordinary manifest publishers so
+	// concurrent additive publications cannot be overwritten and pre-reset
+	// runners observe the new epoch atomically.
+	// Canonical lock order: binding.publication -> binding.mu -> manifestProgressStageWriteMu -> manifestPublicationMu.
+	manifestProgressStageWriteMu.Lock()
+	defer manifestProgressStageWriteMu.Unlock()
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+
+	intent, present, err = manager.ReadResetIntent()
+	if err != nil {
+		return err
+	}
+	if !present {
+		return nil
+	}
+	if !intent.Complete {
+		return rawdb.ErrHistoryStagingResetting
+	}
+	epoch, err = manager.CurrentEpoch()
+	if err != nil || epoch != intent.NewEpoch {
+		return rawdb.ErrHistoryStagingConflict
+	}
+
 	manifest, err := LoadProductionManifest(dir)
 	if os.IsNotExist(err) {
 		manifest = nil
 	} else if err != nil {
-		binding.ready = false
+		binding.setReadyLocked(false)
 		return err
 	}
 	if manifest != nil {
 		if err := manifest.ValidateChainIdentity(expectedChain); err != nil {
-			binding.ready = false
+			binding.setReadyLocked(false)
 			return err
 		}
 	}
 	if manifest != nil && manifest.HistoryStagingResetEpoch > epoch {
-		binding.ready = false
+		binding.setReadyLocked(false)
 		return rawdb.ErrHistoryStagingConflict
 	}
 	if manifest != nil && manifest.HistoryStagingResetEpoch == epoch {
-		binding.ready = true
+		// A previous quarantine rename may have succeeded before directory fsync
+		// failed. Reconfirm manifest directory durability and cold binding
+		// coverage before restoring readiness.
+		if err := syncDir(dir); err != nil {
+			binding.setReadyLocked(false)
+			return err
+		}
+		ready, readyErr := binding.verifyReadyForManifest(ctx, manifest)
+		if readyErr != nil {
+			binding.setReadyLocked(false)
+			return readyErr
+		}
+		binding.setReadyLocked(ready)
 		return nil
 	}
-	binding.ready = false
+	binding.setReadyLocked(false)
 	if err := manager.VerifyReplayRouteCoverage(epoch, intent.TargetHeight); err != nil {
 		return err
 	}
@@ -149,10 +417,15 @@ func IsolateHistoryStagingResetColdTail(ctx context.Context, dir string, manager
 		next.Progress.HotPruneBlockNum = 0
 		next.Progress.StateChangeIndexPruneBlockNum = 0
 	}
-	if err := PublishManifest(dir, next); err != nil {
+	if err := publishManifestLockedWithSyncMode(dir, next, syncDir, true); err != nil {
 		return err
 	}
-	binding.ready = true
+	ready, readyErr := binding.verifyReadyForManifest(ctx, next)
+	if readyErr != nil {
+		binding.setReadyLocked(false)
+		return readyErr
+	}
+	binding.setReadyLocked(ready)
 	return nil
 }
 
@@ -250,6 +523,16 @@ func reconcileHistoryStagingColdDependencies(ctx context.Context, dir string, ma
 // ReconcileHistoryStagingColdDependencies may be used by startup repair and
 // tests. It shares the publication/GC gate registered by Bind.
 func ReconcileHistoryStagingColdDependencies(ctx context.Context, dir string) error {
+	return reconcileHistoryStagingColdDependenciesWithSync(ctx, dir, syncSnapshotDir)
+}
+
+// reconcileHistoryStagingColdDependenciesWithSync accepts an explicit directory
+// sync dependency so fault tests can verify post-rename durability recovery
+// without mutable global hooks.
+func reconcileHistoryStagingColdDependenciesWithSync(ctx context.Context, dir string, syncDir func(string) error) error {
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
+	}
 	binding, present := historyStagingRetentionFor(dir)
 	if !present {
 		return errors.New("snapshots: history staging manager not bound")
@@ -265,15 +548,24 @@ func ReconcileHistoryStagingColdDependencies(ctx context.Context, dir string) er
 	if err != nil {
 		return err
 	}
-	binding.ready = false
+	binding.setReadyLocked(false)
+	// A previous manifest rename may have succeeded before directory fsync
+	// failed. Confirm directory durability BEFORE rebinding hot dependencies
+	// and restoring readiness so retired-file pruning cannot unlink inputs ahead
+	// of a durable manifest.
+	if err := syncDir(dir); err != nil {
+		return err
+	}
 	if err := reconcileHistoryStagingColdDependencies(ctx, dir, manifest, binding.manager); err != nil {
 		return err
 	}
-	binding.ready, err = binding.resetColdIsolated(manifest)
+	ready, err := binding.verifyReadyForManifest(ctx, manifest)
 	if err != nil {
+		binding.setReadyLocked(false)
 		return err
 	}
-	if !binding.ready {
+	binding.setReadyLocked(ready)
+	if !ready {
 		return errors.New("snapshots: reset cold tail isolation pending")
 	}
 	return nil

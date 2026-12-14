@@ -48,6 +48,7 @@ type DomainCfg struct {
 	IterateHotCommitmentCheckpoints   HotCommitmentCheckpointIterator
 	DeleteHotCommitmentCheckpoint     HotCommitmentCheckpointDeleter
 	BuildHistory                      HistorySnapshotBuilder
+	BuildHistoryContext               HistorySnapshotBuilderContext
 	BuildHistoryBlockRange            HistorySnapshotBlockRangeBuilder
 	BuildHistoryBlockRangeContext     HistorySnapshotBlockRangeBuilderContext
 	OpenHistory                       HistorySnapshotOpener
@@ -159,6 +160,7 @@ type HotCommitmentCheckpointIterator func(db ethdb.Iteratee, fn func(*rawdb.Stat
 type HotCommitmentCheckpointDeleter func(db ethdb.KeyValueWriter, blockNum uint64) error
 
 type HistorySnapshotBuilder func(db AggregatorDB, dir string, fromTxNum, toTxNum uint64, relPath string) ([]SegmentRef, error)
+type HistorySnapshotBuilderContext func(ctx context.Context, db AggregatorDB, dir string, fromTxNum, toTxNum uint64, relPath string) ([]SegmentRef, error)
 
 type HistorySnapshotBlockRangeBuilder func(db AggregatorDB, dir string, fromTxNum, toTxNum, fromBlock, toBlock uint64, relPath string) ([]SegmentRef, error)
 
@@ -435,6 +437,9 @@ func buildDefaultDomainRegistry() DomainRegistry {
 			HasHistoryAccessor:      true,
 			BuildHistory: func(db AggregatorDB, dir string, fromTxNum, toTxNum uint64, relPath string) ([]SegmentRef, error) {
 				return BuildStateDomainChangeHistorySegmentsFromDB(db, dir, fromTxNum, toTxNum, relPath)
+			},
+			BuildHistoryContext: func(ctx context.Context, db AggregatorDB, dir string, fromTxNum, toTxNum uint64, relPath string) ([]SegmentRef, error) {
+				return buildStateDomainChangeHistorySegmentsFromDBContext(ctx, db, dir, fromTxNum, toTxNum, relPath, nil)
 			},
 			BuildHistoryBlockRange: func(db AggregatorDB, dir string, fromTxNum, toTxNum, fromBlock, toBlock uint64, relPath string) ([]SegmentRef, error) {
 				return BuildStateDomainChangeHistorySegmentsFromDBByBlockRange(db, dir, fromTxNum, toTxNum, fromBlock, toBlock, relPath)

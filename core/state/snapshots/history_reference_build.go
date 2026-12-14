@@ -260,10 +260,11 @@ func BuildStateHistoryReferenceTrioReadContext(ctx context.Context, view rawdb.S
 	if err := writeStateDomainChangeBinaryHeaderCount(index, rw.indexCount); err != nil {
 		return nil, stats, err
 	}
-	index, indexName, err = rewriteStateDomainChangeBinaryIndexV7Context(ctx, index, indexName)
+	rewritten, rewrittenName, err := rewriteStateDomainChangeBinaryIndexV7Context(ctx, index, indexName)
 	if err != nil {
 		return nil, stats, err
 	}
+	index, indexName = rewritten, rewrittenName
 	abs := filepath.Join(dir, relPath)
 	if err := os.MkdirAll(filepath.Dir(abs), 0755); err != nil {
 		return nil, stats, err
@@ -279,11 +280,30 @@ func BuildStateHistoryReferenceTrioReadContext(ctx context.Context, view rawdb.S
 		return nil, stats, err
 	}
 	stats.Container = container.Stats()
-	seg, err := publishStateDomainChangeBinaryFinal(dir, ref, name, size, checksum, true)
+
+	var seg, idx, accessor SegmentRef
+	localPending := newPendingOutputScope(dir)
+	endBuild := beginPendingSnapshotBuild(dir)
+	published := false
+	defer func() {
+		endBuild()
+		if published {
+			localPending.Release()
+			return
+		}
+		created := localPending.ReleaseForCleanup()
+		queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, nil, created...)
+	}()
+
+	localCtx := withExistingPendingOutputScope(ctx, localPending)
+	seg, err = publishStateDomainChangeBinaryFinalContext(localCtx, dir, ref, name, size, checksum, true)
+	localPending.PinRefs(seg)
 	if err != nil {
 		return nil, stats, err
 	}
-	idx, accessor, _, err := finalizeStateDomainChangeBinaryCompanionsV6Context(ctx, dir, seg, index, indexName, v6, stats.Rows)
+	idx, accessor, _, err = finalizeStateDomainChangeBinaryCompanionsV6Context(localCtx, dir, seg, index, indexName, v6, stats.Rows)
+	localPending.PinRefs(idx, accessor)
+	endBuild()
 	if err != nil {
 		return nil, stats, err
 	}
@@ -293,6 +313,8 @@ func BuildStateHistoryReferenceTrioReadContext(ctx context.Context, view rawdb.S
 	if err := ctx.Err(); err != nil {
 		return nil, stats, err
 	}
+	handoffPendingOutputsToContext(ctx, dir, localPending, seg, accessor, idx)
+	published = true
 	return []SegmentRef{seg, accessor, idx}, stats, nil
 }
 

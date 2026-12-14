@@ -1101,77 +1101,128 @@ func publishHistoryAccessorV12Built(ctx context.Context, dir string, built histo
 		}
 	}
 
-	// Acquire optional staging publication barrier before verifying active
-	// manifest state and publishing.
-	var stagingBinding *historyStagingRetentionBinding
-	if bound, present := historyStagingRetentionFor(dir); present {
-		releasePub, err := bound.publication.acquireWrite(ctx)
+	// Acquire optional staging publication barrier only around manifest
+	// verification, hard-link installation, and coordinated manifest publication.
+	// Release bound.mu and bound.publication BEFORE deleteObsoleteHistoryCompactionFiles
+	// so lease-aware obsolete cleanup (which acquires bound.mu) never self-deadlocks.
+	var (
+		errV12SourceChanged = errors.New("snapshots: V12 upgrade source trio changed")
+		newRefs             = []SegmentRef{newH, newI, newA}
+		manifestPublished   bool
+	)
+	if err := func() error {
+		var stagingBinding *historyStagingRetentionBinding
+		if bound, present := historyStagingRetentionFor(dir); present {
+			releasePub, err := bound.publication.acquireWrite(ctx)
+			if err != nil {
+				return err
+			}
+			defer releasePub()
+			bound.mu.Lock()
+			defer bound.mu.Unlock()
+			if !bound.ready {
+				return errors.New("snapshots: history staging cold dependencies not reconciled")
+			}
+			stagingBinding = bound
+		}
+
+		// Pre-check that the exact source trio is still active in manifest.json
+		// before creating destination hard links.
+		latestManifest, err := LoadProductionManifest(dir)
 		if err != nil {
-			return "", false, "", err
+			return err
 		}
-		defer releasePub()
-		bound.mu.Lock()
-		defer bound.mu.Unlock()
-		if !bound.ready {
-			return "", false, "", errors.New("snapshots: history staging cold dependencies not reconciled")
+		if !manifestHasExactActiveRefs(latestManifest, oldH, oldI, oldA) {
+			return errV12SourceChanged
 		}
-		stagingBinding = bound
-	}
 
-	// Re-verify that the exact source trio is still active in manifest.json so
-	// concurrent Stage-2 merges cannot be overwritten or raced.
-	latestManifest, err := LoadProductionManifest(dir)
-	if err != nil {
-		return "", false, "", err
-	}
-	if !manifestHasExactActiveRefs(latestManifest, oldH, oldI, oldA) {
-		return "", false, "source-changed", nil
-	}
-
-	installPairs := []struct {
-		src string
-		dst string
-		ref SegmentRef
-	}{
-		{filepath.Join(dir, oldH.Path), filepath.Join(dir, newH.Path), newH},
-		{filepath.Join(dir, oldI.Path), filepath.Join(dir, newI.Path), newI},
-		{built.tmpPath, filepath.Join(dir, newA.Path), newA},
-	}
-	for _, pair := range installPairs {
-		created, linkErr := installHistoryAccessorV12HardLink(ctx, pair.src, pair.dst, pair.ref)
-		if linkErr != nil {
+		installPairs := []struct {
+			src string
+			dst string
+			ref SegmentRef
+		}{
+			{filepath.Join(dir, oldH.Path), filepath.Join(dir, newH.Path), newH},
+			{filepath.Join(dir, oldI.Path), filepath.Join(dir, newI.Path), newI},
+			{built.tmpPath, filepath.Join(dir, newA.Path), newA},
+		}
+		for _, pair := range installPairs {
+			created, linkErr := installHistoryAccessorV12HardLink(ctx, pair.src, pair.dst, pair.ref)
+			if linkErr != nil {
+				cleanupCreated()
+				return linkErr
+			}
+			if created {
+				createdPaths = append(createdPaths, pair.dst)
+			}
+		}
+		if err := syncSnapshotDir(filepath.Dir(filepath.Join(dir, newA.Path))); err != nil {
 			cleanupCreated()
-			return "", false, "", linkErr
+			return err
 		}
-		if created {
-			createdPaths = append(createdPaths, pair.dst)
+		if err := contextError(ctx); err != nil {
+			cleanupCreated()
+			return err
 		}
-	}
-	if err := syncSnapshotDir(filepath.Dir(filepath.Join(dir, newA.Path))); err != nil {
-		cleanupCreated()
-		return "", false, "", err
-	}
-	if err := contextError(ctx); err != nil {
-		cleanupCreated()
-		return "", false, "", err
-	}
 
-	newRefs := []SegmentRef{newH, newI, newA}
-	mergedManifest, err := NewAggregator(dir).Integrate(newH.FromTxNum, newH.ToTxNum, newRefs)
-	if err != nil {
-		// Never unlink after an uncertain Integrate error because the manifest
-		// rename may have committed before directory sync returned.
+		prevStagingReady := false
+		_, err = NewAggregator(dir).integrateWithPhysicalCheckCoordinatedAndSync(
+			newH.FromTxNum,
+			newH.ToTxNum,
+			newRefs,
+			manifestPublishSyncDir,
+			stagingBinding != nil,
+			func(current *Manifest) error {
+				if stagingBinding == nil && historyStagingColdRetentionActive(dir) {
+					return errors.New("snapshots: history staging cold binding registered concurrently during V12 upgrade")
+				}
+				if !manifestHasExactActiveRefs(current, oldH, oldI, oldA) {
+					return errV12SourceChanged
+				}
+				if stagingBinding != nil {
+					prevStagingReady = stagingBinding.ready
+					stagingBinding.setReadyLocked(false)
+				}
+				return nil
+			},
+			func(mergedManifest *Manifest) error {
+				manifestPublished = true
+				if stagingBinding != nil {
+					if err := reconcileHistoryStagingColdDependencies(ctx, dir, mergedManifest, stagingBinding.manager); err != nil {
+						return fmt.Errorf("snapshots: V12 manifest published but staging cold rebind pending: %w", err)
+					}
+					ready, isoErr := stagingBinding.verifyReadyForManifest(ctx, mergedManifest)
+					if isoErr != nil || !ready {
+						stagingBinding.setReadyLocked(false)
+						if isoErr != nil {
+							return fmt.Errorf("snapshots: V12 manifest failed staging readiness verification: %w", isoErr)
+						}
+						return errors.New("snapshots: V12 manifest lost reset cold isolation")
+					}
+					stagingBinding.setReadyLocked(true)
+				}
+				return nil
+			},
+		)
+		if err != nil {
+			if stagingBinding != nil && prevStagingReady && !manifestPublished && !isManifestPostRenameSyncError(err) {
+				stagingBinding.setReadyLocked(prevStagingReady)
+			}
+			// Only unlink destination files on definitive pre-rename errors;
+			// never unlink after an uncertain post-rename sync error.
+			if !manifestPublished && !isManifestPostRenameSyncError(err) {
+				cleanupCreated()
+			}
+			return err
+		}
+		return nil
+	}(); err != nil {
+		if errors.Is(err, errV12SourceChanged) {
+			return "", false, "source-changed", nil
+		}
+		if manifestPublished {
+			return newA.Path, true, "", err
+		}
 		return "", false, "", err
-	}
-	if stagingBinding != nil {
-		stagingBinding.ready = false
-		if err := reconcileHistoryStagingColdDependencies(ctx, dir, mergedManifest, stagingBinding.manager); err != nil {
-			return newA.Path, true, "", fmt.Errorf("snapshots: V12 manifest published but staging cold rebind pending: %w", err)
-		}
-		stagingBinding.ready, err = stagingBinding.resetColdIsolated(mergedManifest)
-		if err != nil || !stagingBinding.ready {
-			return newA.Path, true, "", errors.New("snapshots: V12 manifest lost reset cold isolation")
-		}
 	}
 	if deleteObsolete {
 		if err := deleteObsoleteHistoryCompactionFiles(dir, []historyCompactionCandidate{built.entry.candidate}, newRefs); err != nil {

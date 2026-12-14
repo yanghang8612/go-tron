@@ -224,20 +224,253 @@ func LoadProductionManifest(dir string) (*Manifest, error) {
 var manifestPublicationMu sync.Mutex
 
 func PublishManifest(dir string, manifest *Manifest) error {
+	return publishManifestWithSync(dir, manifest, syncSnapshotDir)
+}
+
+func publishManifestWithSync(dir string, manifest *Manifest, syncDir func(string) error) error {
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
+	}
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
-	return publishManifestLocked(dir, manifest)
+	return publishManifestLockedWithSyncMode(dir, manifest, syncDir, false)
+}
+
+func publishManifestCoordinatedWithSync(dir string, manifest *Manifest, syncDir func(string) error) error {
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
+	}
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+	return publishManifestLockedWithSyncMode(dir, manifest, syncDir, true)
 }
 
 var manifestPublishSyncDir = syncSnapshotDir
 
 func publishManifestLocked(dir string, manifest *Manifest) error {
-	return publishManifestLockedWithSync(dir, manifest, manifestPublishSyncDir)
+	return publishManifestLockedWithSyncModeAndGuard(dir, manifest, manifestPublishSyncDir, false, nil)
+}
+
+func publishManifestLockedWithGuard(dir string, manifest *Manifest, guard *verifiedManifestPublicationGuard) error {
+	return publishManifestLockedWithSyncModeAndGuard(dir, manifest, manifestPublishSyncDir, false, guard)
 }
 
 func publishManifestLockedWithSync(dir string, manifest *Manifest, syncDir func(string) error) error {
+	return publishManifestLockedWithSyncModeAndGuard(dir, manifest, syncDir, false, nil)
+}
+
+// manifestDisplacesActiveStagedHistory reports whether publishing next over
+// prior removes, alters, or replaces any active state-domain-change history
+// segment (payload, inverted index, or key accessor) or changes
+// HistoryStagingResetEpoch. Any such transition in a staging-bound directory
+// MUST run through a coordinated staging publication that holds
+// bound.publication.acquireWrite -> bound.mu and reconciles cold dependencies.
+func manifestDisplacesActiveStagedHistory(prior, next *Manifest) bool {
+	if prior == nil || next == nil {
+		return false
+	}
+	if next.HistoryStagingResetEpoch != prior.HistoryStagingResetEpoch {
+		return true
+	}
+	var nextActive map[string]SegmentRef
+	for _, ref := range prior.Segments {
+		if ref.NormalizedDataset() != SegmentDatasetStateDomainChange || !isHistoryCoverageFamilyRef(ref) {
+			continue
+		}
+		if nextActive == nil {
+			nextActive = make(map[string]SegmentRef, len(next.Segments))
+			for _, candidate := range next.Segments {
+				if candidate.NormalizedDataset() == SegmentDatasetStateDomainChange && isHistoryCoverageFamilyRef(candidate) {
+					nextActive[candidate.Path] = candidate
+				}
+			}
+		}
+		got, ok := nextActive[ref.Path]
+		if !ok || got != ref {
+			return true
+		}
+	}
+	return false
+}
+
+// checkStagedPublicationRetiredRetention verifies that an uncoordinated
+// publication on a staging-bound directory does not drop any recovery-critical
+// retired state-domain-change history trio that is still needed for rebind or
+// whose physical file has not yet been pruned after GC clearance. GC
+// eligibility checks are coalesced per unique contentID and containing
+// directory syncs are coalesced per unique directory, followed by final
+// post-sync absence revalidation across all dropped paths.
+func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, binding *historyStagingRetentionBinding) error {
+	if prior == nil || next == nil || len(prior.Retired) == 0 {
+		return nil
+	}
+	var nextPresent map[string]SegmentRef
+	var nextRetiredOnly map[string]SegmentRef
+	var retiredTriosByPath map[string]*historyStagingConcreteTrio
+	var retiredLoaded bool
+	var droppedTrios map[historyStagingTrioKey]*historyStagingConcreteTrio
+	var canonRoot string
+	var canGCCache map[[32]byte]bool
+	type droppedPhysRef struct {
+		relPath  string
+		physPath string
+	}
+	var droppedPhysical []droppedPhysRef
+	seenDroppedPaths := make(map[string]struct{})
+	var dirsToSync map[string]os.FileInfo
+	var seenDirIDs snapshotFileIdentitySet
+
+	for _, ref := range prior.Retired {
+		if ref.NormalizedDataset() != SegmentDatasetStateDomainChange || !isHistoryCoverageFamilyRef(ref) {
+			continue
+		}
+		if nextPresent == nil {
+			nextPresent = make(map[string]SegmentRef, len(next.Retired)+len(next.Segments))
+			nextRetiredOnly = make(map[string]SegmentRef, len(next.Retired))
+			for _, candidate := range next.Segments {
+				if candidate.NormalizedDataset() == SegmentDatasetStateDomainChange && isHistoryCoverageFamilyRef(candidate) {
+					nextPresent[candidate.Path] = candidate
+				}
+			}
+			for _, candidate := range next.Retired {
+				if candidate.NormalizedDataset() == SegmentDatasetStateDomainChange && isHistoryCoverageFamilyRef(candidate) {
+					nextPresent[candidate.Path] = candidate
+					nextRetiredOnly[candidate.Path] = candidate
+				}
+			}
+		}
+		if got, ok := nextPresent[ref.Path]; ok && got == ref {
+			continue
+		}
+		if binding == nil || binding.manager == nil || !binding.readyAtomic.Load() {
+			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops recovery-critical retired state-history segment %q while staging reconciliation is pending", ref.Path)
+		}
+		if !retiredLoaded {
+			var err error
+			retiredTriosByPath, err = retiredHistoryStagingConcreteTrios(prior)
+			if err != nil {
+				return fmt.Errorf("snapshots: verify retired staged history trios before publication: %w", err)
+			}
+			retiredLoaded = true
+			canonRoot, err = resolveSnapshotRootStrict(dir)
+			if err != nil {
+				return fmt.Errorf("snapshots: resolve snapshot root before dropping retired state-history segment %q: %w", ref.Path, err)
+			}
+			canGCCache = make(map[[32]byte]bool, 16)
+			dirsToSync = make(map[string]os.FileInfo, 4)
+		}
+		trio, known := retiredTriosByPath[ref.Path]
+		if !known {
+			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops incomplete retired state-history segment %q", ref.Path)
+		}
+		canGC, cached := canGCCache[trio.contentID]
+		if !cached {
+			var err error
+			canGC, err = binding.manager.CanGCCold(trio.contentID)
+			if err != nil {
+				return fmt.Errorf("snapshots: verify staging GC eligibility for retired segment %q: %w", ref.Path, err)
+			}
+			canGCCache[trio.contentID] = canGC
+		}
+		if !canGC {
+			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops recovery-critical retired state-history segment %q still referenced by staging", ref.Path)
+		}
+		if _, checked := seenDroppedPaths[ref.Path]; !checked {
+			seenDroppedPaths[ref.Path] = struct{}{}
+			normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
+			if pathErr != nil {
+				return fmt.Errorf("snapshots: validate retired state-history segment %q before drop: %w", ref.Path, pathErr)
+			}
+			if _, statErr := os.Lstat(physPath); !os.IsNotExist(statErr) {
+				return fmt.Errorf("snapshots: refusing uncoordinated publication that drops retired state-history segment %q while file is still present on disk", ref.Path)
+			}
+			// Authenticate the physical containing directory (allowing documented
+			// external storage tier symlinks like state-snapshots/history ->
+			// /cold/gtron/history, while deduplicating equivalent directories in
+			// O(1) via snapshotFileIdentitySet).
+			physDir := filepath.Clean(filepath.Dir(physPath))
+			physSt, physStErr := os.Lstat(physDir)
+			if physStErr != nil || !physSt.IsDir() || physSt.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("snapshots: inspect containing directory %q before dropping retired state-history segment %q: %w", physDir, ref.Path, physStErr)
+			}
+			addDirToSync := func(d string, st os.FileInfo) {
+				if _, seen := dirsToSync[d]; seen {
+					return
+				}
+				if seenDirIDs.contains(st) {
+					return
+				}
+				seenDirIDs.add(st)
+				dirsToSync[d] = st
+			}
+			addDirToSync(physDir, physSt)
+			lexDir := filepath.Clean(filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(normRel))))
+			if lexDir != physDir {
+				lexSt, lexErr := os.Lstat(lexDir)
+				if lexErr != nil {
+					return fmt.Errorf("snapshots: inspect containing directory %q before dropping retired state-history segment %q: %w", lexDir, ref.Path, lexErr)
+				}
+				if lexSt.Mode()&os.ModeSymlink == 0 {
+					if !lexSt.IsDir() {
+						return fmt.Errorf("snapshots: containing directory %q before dropping retired state-history segment %q is not a directory", lexDir, ref.Path)
+					}
+					addDirToSync(lexDir, lexSt)
+				}
+			}
+			droppedPhysical = append(droppedPhysical, droppedPhysRef{relPath: ref.Path, physPath: physPath})
+		}
+		if droppedTrios == nil {
+			droppedTrios = make(map[historyStagingTrioKey]*historyStagingConcreteTrio)
+		}
+		droppedTrios[trio.key] = trio
+	}
+	for _, trio := range droppedTrios {
+		for _, leg := range trio.refs {
+			if _, orphaned := nextRetiredOnly[leg.Path]; orphaned {
+				return fmt.Errorf("snapshots: refusing uncoordinated publication that partially drops retired state-history trio leaving orphaned segment %q", leg.Path)
+			}
+		}
+	}
+	if len(dirsToSync) > 0 {
+		sortedDirs := make([]string, 0, len(dirsToSync))
+		for d := range dirsToSync {
+			sortedDirs = append(sortedDirs, d)
+		}
+		sort.Strings(sortedDirs)
+		for _, d := range sortedDirs {
+			observedGen, hadPending := observePendingDeletedDirSyncGen(canonRoot, d)
+			if err := syncSnapshotOutputDirHook(d); err != nil {
+				recordPendingDeletedDirSyncWithInfo(canonRoot, dirsToSync, d)
+				return fmt.Errorf("snapshots: sync containing directory %q before dropping retired state-history segments: %w", d, err)
+			}
+			clearPendingDeletedDirSyncIfGen(canonRoot, d, observedGen, hadPending)
+		}
+	}
+	// Post-sync final validation: re-verify every dropped path binding and
+	// confirm none of the unlinked files reappeared during directory sync.
+	for _, item := range droppedPhysical {
+		_, _, postPhys, pathErr := resolveValidatedSnapshotPath(canonRoot, item.relPath)
+		if pathErr != nil || postPhys != item.physPath {
+			return fmt.Errorf("snapshots: retired state-history segment %q changed physical binding during retention check", item.relPath)
+		}
+		if _, statErr := os.Lstat(item.physPath); !os.IsNotExist(statErr) {
+			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops retired state-history segment %q while file reappeared on disk", item.relPath)
+		}
+	}
+	return nil
+}
+
+func publishManifestLockedWithSyncMode(dir string, manifest *Manifest, syncDir func(string) error, coordinatedStaging bool) error {
+	return publishManifestLockedWithSyncModeAndGuard(dir, manifest, syncDir, coordinatedStaging, nil)
+}
+
+func publishManifestLockedWithSyncModeAndGuard(dir string, manifest *Manifest, syncDir func(string) error, coordinatedStaging bool, guard *verifiedManifestPublicationGuard) error {
 	if manifest == nil {
 		return errors.New("snapshots: nil manifest")
+	}
+	targetDir := dir
+	if guard != nil && guard.canonRoot != "" {
+		targetDir = guard.canonRoot
 	}
 	normalizeManifest(manifest)
 	if manifest.Version == 0 {
@@ -255,16 +488,37 @@ func publishManifestLockedWithSync(dir string, manifest *Manifest, syncDir func(
 	if err := manifest.validate(true); err != nil {
 		return err
 	}
-	if historyStagingColdRetentionActive(dir) {
-		prior, err := LoadProductionManifest(dir)
+	if binding, staged := historyStagingRetentionFor(targetDir); staged {
+		prior, err := LoadProductionManifest(targetDir)
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		if err == nil && manifest.HistoryStagingResetEpoch < prior.HistoryStagingResetEpoch {
-			return errors.New("snapshots: cold publication dropped durable history staging reset epoch")
+		if err == nil {
+			if manifest.HistoryStagingResetEpoch < prior.HistoryStagingResetEpoch {
+				return errors.New("snapshots: cold publication dropped durable history staging reset epoch")
+			}
+			if manifest.Generation < prior.Generation {
+				return fmt.Errorf("snapshots: refusing staged publication that regresses manifest generation %d below %d", manifest.Generation, prior.Generation)
+			}
+			if prior.Chain != nil {
+				if manifest.Chain == nil {
+					return errors.New("snapshots: refusing staged publication that drops manifest chain identity")
+				}
+				if err := manifest.ValidateChainIdentity(*prior.Chain); err != nil {
+					return fmt.Errorf("snapshots: refusing staged publication with conflicting chain identity: %w", err)
+				}
+			}
+			if !coordinatedStaging {
+				if manifestDisplacesActiveStagedHistory(prior, manifest) {
+					return errors.New("snapshots: refusing uncoordinated publication that displaces active staged state-history segments")
+				}
+				if err := checkStagedPublicationRetiredRetention(targetDir, prior, manifest, binding); err != nil {
+					return err
+				}
+			}
 		}
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		return err
 	}
 	// Every publication is reread for byte-identity cache checks. Compact JSON
@@ -273,7 +527,7 @@ func publishManifestLockedWithSync(dir string, manifest *Manifest, syncDir func(
 	if err != nil {
 		return err
 	}
-	if err := writeManifestBytesWithSync(dir, data, syncDir); err != nil {
+	if err := writeManifestBytesWithSyncAndGuard(dir, data, syncDir, guard); err != nil {
 		return err
 	}
 	rememberPublishedManifest(data, manifest)
@@ -282,11 +536,42 @@ func publishManifestLockedWithSync(dir string, manifest *Manifest, syncDir func(
 
 // Keep the durability boundary identical for complete and progress-only writes.
 func writeManifestBytes(dir string, data []byte) error {
-	return writeManifestBytesWithSync(dir, data, syncSnapshotDir)
+	return writeManifestBytesWithSyncAndGuard(dir, data, syncSnapshotDir, nil)
 }
 
+// manifestPostRenameSyncError wraps a directory-sync failure that happened
+// AFTER os.Rename already replaced manifest.json on disk. Because on-disk
+// publication durability is uncertain, callers MUST fail closed (keep staging
+// closed and retain newly written segment files). Any error not matching this
+// type is a definitive pre-rename failure where the prior manifest is intact.
+type manifestPostRenameSyncError struct {
+	err error
+}
+
+func (e *manifestPostRenameSyncError) Error() string { return e.err.Error() }
+func (e *manifestPostRenameSyncError) Unwrap() error { return e.err }
+
+func isManifestPostRenameSyncError(err error) bool {
+	var postRename *manifestPostRenameSyncError
+	return errors.As(err, &postRename)
+}
+
+var testWriteManifestPostRenameSyncHook func(string) error
+var testBeforeManifestRenameHook func(suppliedDir, targetDir string)
+
 func writeManifestBytesWithSync(dir string, data []byte, syncDir func(string) error) error {
-	tmp, err := os.CreateTemp(dir, ".manifest-*.tmp")
+	return writeManifestBytesWithSyncAndGuard(dir, data, syncDir, nil)
+}
+
+func writeManifestBytesWithSyncAndGuard(dir string, data []byte, syncDir func(string) error, guard *verifiedManifestPublicationGuard) error {
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
+	}
+	targetDir := dir
+	if guard != nil && guard.canonRoot != "" {
+		targetDir = guard.canonRoot
+	}
+	tmp, err := os.CreateTemp(targetDir, ".manifest-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -303,14 +588,25 @@ func writeManifestBytesWithSync(dir string, data []byte, syncDir func(string) er
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, filepath.Join(dir, ManifestFile)); err != nil {
+	if hook := testBeforeManifestRenameHook; hook != nil {
+		hook(dir, targetDir)
+	}
+	if err := guard.revalidate(); err != nil {
 		return err
 	}
+	if err := os.Rename(tmpName, filepath.Join(targetDir, ManifestFile)); err != nil {
+		return err
+	}
+	bumpProductionManifestWriteEpoch()
 	// The manifest is the publication boundary for cold coverage. Persist the
 	// directory entry after the atomic rename before a caller may use that
 	// coverage to delete duplicate hot rows.
-	if err := syncDir(dir); err != nil {
-		return err
+	if hook := testWriteManifestPostRenameSyncHook; hook != nil {
+		if err := hook(targetDir); err != nil {
+			return &manifestPostRenameSyncError{err: err}
+		}
+	} else if err := syncDir(targetDir); err != nil {
+		return &manifestPostRenameSyncError{err: err}
 	}
 	return nil
 }
@@ -474,6 +770,8 @@ func EnsureProductionManifestChainIdentity(dir string, identity ChainIdentity) (
 	if err := validateChainIdentity(&identity); err != nil {
 		return nil, fmt.Errorf("snapshots: invalid production manifest chain identity: %w", err)
 	}
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
 	manifest, err := LoadProductionManifest(dir)
 	if err != nil {
 		return nil, err
@@ -485,7 +783,7 @@ func EnsureProductionManifestChainIdentity(dir string, identity ChainIdentity) (
 		return manifest, nil
 	}
 	manifest.Chain = &identity
-	if err := PublishManifest(dir, manifest); err != nil {
+	if err := publishManifestLocked(dir, manifest); err != nil {
 		return nil, err
 	}
 	return manifest, nil

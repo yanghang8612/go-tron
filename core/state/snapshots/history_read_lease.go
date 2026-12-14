@@ -24,15 +24,22 @@ func (m *Manager) PinHistoryReadView() (*Manager, func(), error) {
 		return nil, nil, ErrHistoryReadLeaseBusy
 	}
 	release := sync.OnceFunc(historyReadLeaseGate.RUnlock)
+	transferred := false
+	defer func() {
+		if !transferred {
+			release()
+		}
+	}()
 	manifest, err := m.currentManifest()
 	if os.IsNotExist(err) {
+		transferred = true
 		return nil, release, nil
 	}
 	if err != nil {
-		release()
 		return nil, nil, err
 	}
 	if manifest == nil {
+		transferred = true
 		return nil, release, nil
 	}
 	// currentManifest is manager-owned, validated and immutable. Reuse its
@@ -40,14 +47,17 @@ func (m *Manager) PinHistoryReadView() (*Manager, func(), error) {
 	// OpenPinnedManager still detaches externally mutable input.
 	pinned := newPinnedManager(m.dir, manifest, m.chainVerificationCache)
 	txBoundsCache := m.getTxRangeBoundsCache()
-	m.mu.RLock()
-	pinned.coldRangeCache = m.coldRangeCache
-	pinned.immutableReadCache = m.immutableReadCache
-	pinned.txRangeBoundsCache = txBoundsCache
-	pinned.onTxRangeSegmentProbe = m.onTxRangeSegmentProbe
-	pinned.eventCanonicalVerifier = m.eventCanonicalVerifier
-	pinned.eventCanonicalScope = m.eventCanonicalScope
-	m.mu.RUnlock()
+	func() {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		pinned.coldRangeCache = m.coldRangeCache
+		pinned.immutableReadCache = m.immutableReadCache
+		pinned.txRangeBoundsCache = txBoundsCache
+		pinned.onTxRangeSegmentProbe = m.onTxRangeSegmentProbe
+		pinned.eventCanonicalVerifier = m.eventCanonicalVerifier
+		pinned.eventCanonicalScope = m.eventCanonicalScope
+	}()
+	transferred = true
 	return pinned, release, nil
 }
 

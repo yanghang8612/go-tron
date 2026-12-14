@@ -47,14 +47,27 @@ type snapshotCatalogSignedPayload struct {
 	Signer           string         `json:"signer"`
 }
 
+var testBeforePublishImmutableCatalogHook func(dir string, manifest *Manifest)
+var testAfterPublishImmutableManifestHook func(dir, manifestPath string)
+
 func PublishSignedSnapshotCatalog(dir string, privateKey ed25519.PrivateKey) (*SnapshotCatalog, error) {
 	if len(privateKey) != ed25519.PrivateKeySize {
 		return nil, fmt.Errorf("snapshots: ed25519 private key length %d, want %d", len(privateKey), ed25519.PrivateKeySize)
 	}
+	origDir := dir
+	canonRoot, err := resolveSnapshotRootStrict(dir)
+	if err != nil {
+		return nil, err
+	}
+	dir = canonRoot
 	if !historyReadLeaseGate.TryRLock() {
 		return nil, ErrHistoryReadLeaseBusy
 	}
 	defer historyReadLeaseGate.RUnlock()
+	pending := newPendingOutputScope(dir)
+	defer pending.Release()
+	endBuild := beginPendingSnapshotBuild(dir)
+	defer endBuild()
 	manifestData, err := os.ReadFile(filepath.Join(dir, ManifestFile))
 	if err != nil {
 		return nil, err
@@ -63,6 +76,8 @@ func PublishSignedSnapshotCatalog(dir string, privateKey ed25519.PrivateKey) (*S
 	if err != nil {
 		return nil, err
 	}
+	pending.PinRefs(manifest.Segments...)
+	endBuild()
 	if manifest.Chain == nil {
 		return nil, errors.New("snapshots: manifest has no chain identity")
 	}
@@ -76,9 +91,6 @@ func PublishSignedSnapshotCatalog(dir string, privateKey ed25519.PrivateKey) (*S
 	manifestChecksum := checksumBytes(manifestData)
 	manifestPath, err := publishedSnapshotManifestPath(manifest.Generation, manifestChecksum)
 	if err != nil {
-		return nil, err
-	}
-	if err := publishImmutableSnapshotManifest(dir, manifestPath, manifestData); err != nil {
 		return nil, err
 	}
 	catalog := &SnapshotCatalog{
@@ -97,7 +109,35 @@ func PublishSignedSnapshotCatalog(dir string, privateKey ed25519.PrivateKey) (*S
 		return nil, err
 	}
 	catalog.Signature = hex.EncodeToString(ed25519.Sign(privateKey, payload))
-	if err := writeSnapshotCatalog(dir, catalog); err != nil {
+	if hook := testBeforePublishImmutableCatalogHook; hook != nil {
+		hook(dir, manifest)
+	}
+	// Atomically verify physical segment files, install the immutable published
+	// manifest, and write snapshot-catalog.json under manifestPublicationMu so
+	// concurrent PrunePublishedSnapshotManifests cannot expire manifestPath
+	// before snapshot-catalog.json points to it.
+	err = func() error {
+		manifestPublicationMu.Lock()
+		defer manifestPublicationMu.Unlock()
+		guard, guardErr := verifyAndSyncPhysicalSegmentRefsWithGuard(origDir, manifest.Segments, nil)
+		if guardErr != nil {
+			return guardErr
+		}
+		if guard.canonRoot != dir {
+			return fmt.Errorf("%w: snapshot root %q retargeted before catalog publication (%q -> %q)", errPendingOutputPhysicalCheck, origDir, dir, guard.canonRoot)
+		}
+		if err := publishImmutableSnapshotManifestWithGuard(dir, manifestPath, manifestData, guard); err != nil {
+			return err
+		}
+		if hook := testAfterPublishImmutableManifestHook; hook != nil {
+			hook(dir, manifestPath)
+		}
+		if err := guard.revalidate(); err != nil {
+			return err
+		}
+		return writeSnapshotCatalogWithGuard(dir, catalog, guard)
+	}()
+	if err != nil {
 		return nil, err
 	}
 	return catalog, nil
@@ -273,16 +313,34 @@ func validateSnapshotCatalogManifestPath(path string) error {
 }
 
 func publishImmutableSnapshotManifest(dir, relPath string, data []byte) error {
-	abs := filepath.Join(dir, relPath)
+	return publishImmutableSnapshotManifestWithGuard(dir, relPath, data, nil)
+}
+
+func publishImmutableSnapshotManifestWithGuard(dir, relPath string, data []byte, guard *verifiedManifestPublicationGuard) error {
+	targetDir := dir
+	if guard != nil && guard.canonRoot != "" {
+		targetDir = guard.canonRoot
+	}
+	abs := filepath.Join(targetDir, relPath)
 	if existing, err := os.ReadFile(abs); err == nil {
 		if string(existing) != string(data) {
 			return fmt.Errorf("snapshots: immutable published manifest %q already contains different bytes", relPath)
 		}
-		return nil
+		// Re-sync the full published-manifest directory ancestry even on
+		// identical-bytes reuse so a retry after an earlier directory-sync
+		// failure establishes crash durability before catalog publication.
+		if err := syncSnapshotOutputDirWithSync(targetDir, abs, nil); err != nil {
+			return err
+		}
+		return guard.revalidate()
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	return writeSnapshotBytesAtomic(dir, relPath, data)
+	if err := writeSnapshotBytesAtomicWithGuard(dir, relPath, data, guard); err != nil {
+		return err
+	}
+	invalidatePublishedManifestPathCache()
+	return nil
 }
 
 func (c *SnapshotCatalog) ValidateChainIdentity(expected ChainIdentity) error {
@@ -361,6 +419,10 @@ func (c *SnapshotCatalog) signaturePayload() ([]byte, error) {
 }
 
 func writeSnapshotCatalog(dir string, catalog *SnapshotCatalog) error {
+	return writeSnapshotCatalogWithGuard(dir, catalog, nil)
+}
+
+func writeSnapshotCatalogWithGuard(dir string, catalog *SnapshotCatalog, guard *verifiedManifestPublicationGuard) error {
 	if catalog == nil {
 		return errors.New("snapshots: nil snapshot catalog")
 	}
@@ -368,14 +430,18 @@ func writeSnapshotCatalog(dir string, catalog *SnapshotCatalog) error {
 	if err := catalog.Validate(); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	targetDir := dir
+	if guard != nil && guard.canonRoot != "" {
+		targetDir = guard.canonRoot
+	}
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(catalog, "", "  ")
 	if err != nil {
 		return err
 	}
-	return writeSnapshotBytesAtomic(dir, SnapshotCatalogFile, data)
+	return writeSnapshotBytesAtomicWithGuard(dir, SnapshotCatalogFile, data, guard)
 }
 
 func checksumFile(path string) (string, error) {

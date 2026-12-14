@@ -15,6 +15,7 @@ import (
 	"sort"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/tronprotocol/go-tron/common"
@@ -103,6 +104,7 @@ const (
 type eventLogV3RowCacheSlot struct {
 	frameIndex uint64
 	rows       []eventLogV3Row
+	bytes      int
 	used       bool
 }
 
@@ -115,6 +117,7 @@ type eventLogV3RowInflight struct {
 type eventLogV3PayloadCacheSlot struct {
 	frameIndex uint64
 	data       []byte
+	bytes      int
 	used       bool
 }
 
@@ -129,6 +132,7 @@ type eventLogV3AddressCacheSlot struct {
 	slab       []byte
 	count      uint32
 	keySize    uint32
+	bytes      int
 	used       bool
 }
 
@@ -195,6 +199,7 @@ type eventLogV4TopicCacheSlot struct {
 	slab       []byte
 	count      uint32
 	keySize    uint32
+	bytes      int
 	used       bool
 }
 
@@ -327,30 +332,52 @@ func (r eventLogV3ChainReader) IterateEventLogs(fromBlock, toBlock uint64, filte
 }
 
 func BuildEventLogV4SegmentFromChain(chain *rawdb.ChainDB, dir, relPath string, fromBlock, toBlock uint64) (SegmentRef, error) {
-	if chain == nil {
-		return SegmentRef{}, errors.New("snapshots: nil chain database")
-	}
-	return buildAnchoredEventLogFromChain(chain, toBlock, func() (SegmentRef, error) {
-		return buildEventLogV4ChainReplay(chain, dir, relPath, fromBlock, toBlock)
-	})
+	return buildEventLogVersionSegmentFromChainWithScope(chain, dir, relPath, fromBlock, toBlock, EventLogSegmentV4Version, nil)
+}
+
+func buildEventLogV4SegmentFromChainWithScope(chain *rawdb.ChainDB, dir, relPath string, fromBlock, toBlock uint64, ownerScope *pendingOutputScope) (SegmentRef, error) {
+	return buildEventLogVersionSegmentFromChainWithScope(chain, dir, relPath, fromBlock, toBlock, EventLogSegmentV4Version, ownerScope)
 }
 
 func BuildEventLogV5SegmentFromChain(chain *rawdb.ChainDB, dir, relPath string, fromBlock, toBlock uint64) (SegmentRef, error) {
-	if chain == nil {
-		return SegmentRef{}, errors.New("snapshots: nil chain database")
-	}
-	return buildAnchoredEventLogFromChain(chain, toBlock, func() (SegmentRef, error) {
-		return buildEventLogV5ChainReplay(chain, dir, relPath, fromBlock, toBlock)
-	})
+	return buildEventLogVersionSegmentFromChainWithScope(chain, dir, relPath, fromBlock, toBlock, EventLogSegmentV5Version, nil)
 }
 
 func BuildEventLogV6SegmentFromChain(chain *rawdb.ChainDB, dir, relPath string, fromBlock, toBlock uint64) (SegmentRef, error) {
+	return buildEventLogVersionSegmentFromChainWithScope(chain, dir, relPath, fromBlock, toBlock, EventLogSegmentV6Version, nil)
+}
+
+// buildEventLogVersionSegmentFromChainWithScope owns a temporary
+// pendingOutputScope at the outer chain-builder boundary whenever ownerScope is
+// nil so newly created content-addressed segments remain pinned and slot-backed
+// through CheckEventLogSegment, DB snapshot close, AND final terminal source-hash
+// revalidation, reclaiming newly created outputs on every unsuccessful return.
+func buildEventLogVersionSegmentFromChainWithScope(chain *rawdb.ChainDB, dir, relPath string, fromBlock, toBlock uint64, version uint32, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	if chain == nil {
 		return SegmentRef{}, errors.New("snapshots: nil chain database")
 	}
-	return buildAnchoredEventLogFromChain(chain, toBlock, func() (SegmentRef, error) {
-		return buildEventLogV6ChainReplay(chain, dir, relPath, fromBlock, toBlock)
+	installScope := ownerScope
+	var tempScope *pendingOutputScope
+	succeeded := false
+	if installScope == nil {
+		tempScope = newPendingOutputScope(dir)
+		installScope = tempScope
+		defer func() {
+			if succeeded {
+				tempScope.Release()
+				return
+			}
+			reclaimUnreferencedBuiltOutputs(dir, nil, tempScope.ReleaseForCleanup()...)
+		}()
+	}
+	ref, err := buildAnchoredEventLogFromChain(chain, toBlock, func() (SegmentRef, error) {
+		return buildEventLogVersionChainReplayWithScope(chain, dir, relPath, fromBlock, toBlock, version, installScope)
 	})
+	if err != nil {
+		return SegmentRef{}, err
+	}
+	succeeded = true
+	return ref, nil
 }
 
 type EventLogV4PhysicalStats struct {
@@ -528,28 +555,51 @@ type eventLogLookupAny interface {
 }
 
 func buildEventLogV5PairFromReaderWorkers(reader rawdb.EventLogReader, dir string, fromBlock, toBlock uint64, workers int) (SegmentRef, SegmentRef, error) {
-	return buildEventLogCompactPairFromReaderWorkers(reader, dir, fromBlock, toBlock, EventLogSegmentV5Version, workers)
+	return buildEventLogCompactPairFromReaderWorkersWithScope(reader, dir, fromBlock, toBlock, EventLogSegmentV5Version, workers, nil)
 }
 
 func buildEventLogV6PairFromReaderWorkers(reader rawdb.EventLogReader, dir string, fromBlock, toBlock uint64, workers int) (SegmentRef, SegmentRef, error) {
-	return buildEventLogCompactPairFromReaderWorkers(reader, dir, fromBlock, toBlock, EventLogSegmentV6Version, workers)
+	return buildEventLogCompactPairFromReaderWorkersWithScope(reader, dir, fromBlock, toBlock, EventLogSegmentV6Version, workers, nil)
 }
 
 func buildEventLogCompactPairFromReaderWorkers(reader rawdb.EventLogReader, dir string, fromBlock, toBlock uint64, version uint32, workers int) (SegmentRef, SegmentRef, error) {
-	eventRef, addressKeys, topicKeys, err := buildEventLogCompactSegmentWithKeys(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, version, workers)
+	return buildEventLogCompactPairFromReaderWorkersWithScope(reader, dir, fromBlock, toBlock, version, workers, nil)
+}
+
+func buildEventLogCompactPairFromReaderWorkersWithScope(reader rawdb.EventLogReader, dir string, fromBlock, toBlock uint64, version uint32, workers int, ownerScope *pendingOutputScope) (SegmentRef, SegmentRef, error) {
+	var localScope *pendingOutputScope
+	installScope := ownerScope
+	if installScope == nil {
+		localScope = newPendingOutputScope(dir)
+		installScope = localScope
+	}
+	succeeded := false
+	defer func() {
+		if localScope == nil {
+			return
+		}
+		if succeeded {
+			localScope.Release()
+			return
+		}
+		created := localScope.ReleaseForCleanup()
+		reclaimUnreferencedBuiltOutputs(dir, nil, created...)
+	}()
+	eventRef, addressKeys, topicKeys, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, version, workers, installScope)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, err
 	}
-	indexRef, err := writeEventLogIndexV3Segment(dir, SegmentRef{
+	indexRef, err := writeEventLogIndexV3SegmentWithScope(dir, SegmentRef{
 		Dataset:   SegmentDatasetEventLog,
 		Kind:      SegmentEventLogIndex,
 		FromTxNum: fromBlock,
 		ToTxNum:   toBlock,
 		Path:      EventLogIndexSegmentPath(fromBlock, toBlock),
-	}, addressKeys, topicKeys)
+	}, addressKeys, topicKeys, installScope)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, err
 	}
+	succeeded = true
 	return eventRef, indexRef, nil
 }
 
@@ -575,22 +625,38 @@ func BuildEventLogV6SegmentFromReader(reader rawdb.EventLogReader, dir, relPath 
 }
 
 func buildEventLogVersionFromReader(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, version uint32) (SegmentRef, error) {
+	return buildEventLogVersionFromReaderWithScope(reader, dir, relPath, fromBlock, toBlock, version, nil)
+}
+
+func buildEventLogVersionFromReaderWithScope(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, version uint32, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	switch version {
 	case EventLogSegmentV6Version:
-		return BuildEventLogV6SegmentFromReader(reader, dir, relPath, fromBlock, toBlock)
+		ref, _, _, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, relPath, fromBlock, toBlock, EventLogSegmentV6Version, eventLogPayloadWorkers(), ownerScope)
+		return ref, err
 	case EventLogSegmentV5Version:
-		return BuildEventLogV5SegmentFromReader(reader, dir, relPath, fromBlock, toBlock)
+		ref, _, _, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, relPath, fromBlock, toBlock, EventLogSegmentV5Version, eventLogPayloadWorkers(), ownerScope)
+		return ref, err
 	default:
-		return BuildEventLogV4SegmentFromReader(reader, dir, relPath, fromBlock, toBlock)
+		ref, _, _, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, relPath, fromBlock, toBlock, EventLogSegmentV4Version, eventLogPayloadWorkers(), ownerScope)
+		return ref, err
 	}
 }
 
+func buildEventLogV4SegmentFromReaderWithScope(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, ownerScope *pendingOutputScope) (SegmentRef, error) {
+	ref, _, _, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, relPath, fromBlock, toBlock, EventLogSegmentV4Version, eventLogPayloadWorkers(), ownerScope)
+	return ref, err
+}
+
 func buildEventLogV4SegmentFromReaderWorkers(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, workers int) (SegmentRef, error) {
-	ref, _, _, err := buildEventLogCompactSegmentWithKeys(reader, dir, relPath, fromBlock, toBlock, EventLogSegmentV4Version, workers)
+	ref, _, _, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, relPath, fromBlock, toBlock, EventLogSegmentV4Version, workers, nil)
 	return ref, err
 }
 
 func buildEventLogCompactSegmentWithKeys(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, version uint32, workers int) (SegmentRef, []string, []string, error) {
+	return buildEventLogCompactSegmentWithKeysAndScope(reader, dir, relPath, fromBlock, toBlock, version, workers, nil)
+}
+
+func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, version uint32, workers int, ownerScope *pendingOutputScope) (SegmentRef, []string, []string, error) {
 	if !isEventLogCompactSegmentVersion(version) {
 		return SegmentRef{}, nil, nil, fmt.Errorf("snapshots: unsupported compact event-log version %d", version)
 	}
@@ -767,24 +833,50 @@ func buildEventLogCompactSegmentWithKeys(reader rawdb.EventLogReader, dir, relPa
 		return SegmentRef{}, nil, nil, err
 	}
 	finalTmp = nil
-	finalAbs := contentAddressedSnapshotPath(filepath.Join(dir, ref.Path), checksum)
-	if err := publishStateDomainChangeBinaryTemp(finalName, finalAbs); err != nil {
-		return SegmentRef{}, nil, nil, err
+	finalRel := filepath.ToSlash(contentAddressedSnapshotPath(ref.Path, checksum))
+	// Keep standalone construction under a temporary pendingOutputScope through
+	// CheckEventLogSegment so its abandoned-output slot reservation and
+	// ownership pin transfer atomically into cleanup on any post-install
+	// validation failure without opening a capacity or eviction gap.
+	var localScope *pendingOutputScope
+	installScope := ownerScope
+	if installScope == nil {
+		localScope = newPendingOutputScope(dir)
+		installScope = localScope
 	}
-	removeFinalTmp = false
-	if err := syncSnapshotDir(filepath.Dir(finalAbs)); err != nil {
-		return SegmentRef{}, nil, nil, err
+	validated := false
+	defer func() {
+		if localScope == nil {
+			return
+		}
+		if validated {
+			localScope.Release()
+			return
+		}
+		created := localScope.ReleaseForCleanup()
+		reclaimUnreferencedBuiltOutputs(dir, nil, created...)
+	}()
+	outcome, err := installImmutableSnapshotFile(dir, finalRel, finalName, size, checksum, installScope)
+	if outcome.SrcConsumed {
+		removeFinalTmp = false
 	}
-	rel, err := filepath.Rel(dir, finalAbs)
+	ref.Path, ref.Size, ref.Checksum = finalRel, size, checksum
 	if err != nil {
 		return SegmentRef{}, nil, nil, err
 	}
-	ref.Path, ref.Size, ref.Checksum = filepath.ToSlash(rel), size, checksum
+	if hook := testBeforeStandaloneEventLogCheckHook; hook != nil {
+		if hookErr := hook(dir, ref.Path); hookErr != nil {
+			return SegmentRef{}, nil, nil, hookErr
+		}
+	}
 	if err := CheckEventLogSegment(dir, ref); err != nil {
 		return SegmentRef{}, nil, nil, fmt.Errorf("snapshots: verify newly written V%d event log: %w", version, err)
 	}
+	validated = true
 	return ref, addressKeys, topicKeys, nil
 }
+
+var testBeforeStandaloneEventLogCheckHook func(dir, relPath string) error
 
 func scanEventLogV3Dictionaries(reader rawdb.EventLogReader, fromBlock, toBlock uint64) ([]eventLogV3Block, []common.Hash, map[string]uint64, map[string]uint64, uint64, error) {
 	var blocks []eventLogV3Block
@@ -1599,7 +1691,7 @@ func readEventLogV3FrameAt(file io.ReaderAt, dirOffset, index, count uint64) (ev
 	return eventLogV3Frame{firstRow: binary.BigEndian.Uint64(raw[0:8]), dataOff: binary.BigEndian.Uint64(raw[8:16]), dataLen: binary.BigEndian.Uint32(raw[16:20]), rowCount: binary.BigEndian.Uint32(raw[20:24]), checksum: binary.BigEndian.Uint32(raw[24:28]), rawLen: binary.BigEndian.Uint32(raw[28:32])}, nil
 }
 
-func (s *EventLogSegment) insertEventLogV3RowSlotLocked(frameIndex uint64, rows []eventLogV3Row) {
+func (s *EventLogSegment) insertEventLogV3RowSlotLocked(frameIndex uint64, rows []eventLogV3Row, slotBytes int) {
 	if s.v3.cacheRowIndex == nil {
 		s.v3.cacheRowIndex = make(map[uint64]int, eventLogV3RowCacheSlots)
 	}
@@ -1612,22 +1704,27 @@ func (s *EventLogSegment) insertEventLogV3RowSlotLocked(frameIndex uint64, rows 
 		s.v3.cacheRowSlots = append(s.v3.cacheRowSlots, eventLogV3RowCacheSlot{
 			frameIndex: frameIndex,
 			rows:       rows,
+			bytes:      slotBytes,
 			used:       true,
 		})
 		s.v3.cacheRowIndex[frameIndex] = slotIdx
+		s.cachedBytes.Add(int64(slotBytes))
 		return
 	}
 	for {
 		slot := &s.v3.cacheRowSlots[s.v3.cacheRowHand]
 		if !slot.used {
+			prevBytes := slot.bytes
 			delete(s.v3.cacheRowIndex, slot.frameIndex)
 			*slot = eventLogV3RowCacheSlot{
 				frameIndex: frameIndex,
 				rows:       rows,
+				bytes:      slotBytes,
 				used:       true,
 			}
 			s.v3.cacheRowIndex[frameIndex] = s.v3.cacheRowHand
 			s.v3.cacheRowHand = (s.v3.cacheRowHand + 1) % eventLogV3RowCacheSlots
+			s.cachedBytes.Add(int64(slotBytes - prevBytes))
 			return
 		}
 		slot.used = false
@@ -1635,60 +1732,61 @@ func (s *EventLogSegment) insertEventLogV3RowSlotLocked(frameIndex uint64, rows 
 	}
 }
 
-func (s *EventLogSegment) decodeEventLogV3RowFrameOffLock(frameIndex, frameRows uint64) ([]eventLogV3Row, error) {
+func (s *EventLogSegment) decodeEventLogV3RowFrameOffLock(frameIndex, frameRows uint64) ([]eventLogV3Row, int, error) {
 	frame, err := readEventLogV3FrameAt(s.file, s.v3.header.rowDirOffset, frameIndex, s.v3.rowFrameCount)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	expectedRows := uint32(frameRows)
 	if remaining := s.header.rowCount - frameIndex*frameRows; remaining < uint64(expectedRows) {
 		expectedRows = uint32(remaining)
 	}
 	if frame.firstRow != frameIndex*frameRows || frame.rowCount != expectedRows || frame.dataOff < s.v3.header.rowDataOffset {
-		return nil, fmt.Errorf("snapshots: V%d row frame %d metadata mismatch", s.v3.version, frameIndex)
+		return nil, 0, fmt.Errorf("snapshots: V%d row frame %d metadata mismatch", s.v3.version, frameIndex)
 	}
 	var raw []byte
 	if s.v3.version >= EventLogSegmentV5Version {
 		storedLen := frame.dataLen &^ eventLogV5FrameStoredRaw
 		isRaw := frame.dataLen&eventLogV5FrameStoredRaw != 0
 		if isRaw && storedLen != frame.rawLen {
-			return nil, fmt.Errorf("snapshots: V5 raw row frame %d length mismatch", frameIndex)
+			return nil, 0, fmt.Errorf("snapshots: V5 raw row frame %d length mismatch", frameIndex)
 		}
 		stored, err := readEventLogPayloadAt(s.file, frame.dataOff, uint64(storedLen), s.v3.header.rowDataOffset+s.v3.header.rowDataLength)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		raw = stored
 		if !isRaw {
 			_, dec, err := cbCodec()
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			raw, err = dec.DecodeAll(stored, make([]byte, 0, int(frame.rawLen)))
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 		}
 		if uint32(len(raw)) != frame.rawLen {
-			return nil, fmt.Errorf("snapshots: V5 row frame %d decoded length mismatch", frameIndex)
+			return nil, 0, fmt.Errorf("snapshots: V5 row frame %d decoded length mismatch", frameIndex)
 		}
 	} else {
 		if frame.rawLen != frame.dataLen {
-			return nil, fmt.Errorf("snapshots: V4 row frame %d metadata mismatch", frameIndex)
+			return nil, 0, fmt.Errorf("snapshots: V4 row frame %d metadata mismatch", frameIndex)
 		}
 		raw, err = readEventLogPayloadAt(s.file, frame.dataOff, uint64(frame.dataLen), s.v3.header.rowDataOffset+s.v3.header.rowDataLength)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	if crc32.ChecksumIEEE(raw) != frame.checksum {
-		return nil, fmt.Errorf("snapshots: V%d row frame %d checksum mismatch", s.v3.version, frameIndex)
+		return nil, 0, fmt.Errorf("snapshots: V%d row frame %d checksum mismatch", s.v3.version, frameIndex)
 	}
-	rows, err := decodeEventLogV3Rows(raw, int(frame.rowCount))
+	rows, topicSlabBytes, err := decodeEventLogV3Rows(raw, int(frame.rowCount))
 	if err != nil {
-		return nil, fmt.Errorf("snapshots: V%d row frame %d: %w", s.v3.version, frameIndex, err)
+		return nil, 0, fmt.Errorf("snapshots: V%d row frame %d: %w", s.v3.version, frameIndex, err)
 	}
-	return rows, nil
+	slotBytes := cap(rows)*int(unsafe.Sizeof(eventLogV3Row{})) + topicSlabBytes
+	return rows, slotBytes, nil
 }
 
 func (s *EventLogSegment) readEventLogV3Row(rowIndex uint64) (eventLogV3Row, error) {
@@ -1723,16 +1821,17 @@ func (s *EventLogSegment) readEventLogV3Row(rowIndex uint64) (eventLogV3Row, err
 	s.cacheMu.Unlock()
 
 	var (
-		rows     []eventLogV3Row
-		err      error
-		finished bool
+		rows      []eventLogV3Row
+		slotBytes int
+		err       error
+		finished  bool
 	)
 	func() {
 		defer func() {
 			s.cacheMu.Lock()
 			delete(s.v3.rowInflight, frameIndex)
 			if finished && err == nil {
-				s.insertEventLogV3RowSlotLocked(frameIndex, rows)
+				s.insertEventLogV3RowSlotLocked(frameIndex, rows, slotBytes)
 				call.rows = rows
 			} else if err != nil {
 				call.err = err
@@ -1742,7 +1841,7 @@ func (s *EventLogSegment) readEventLogV3Row(rowIndex uint64) (eventLogV3Row, err
 			close(call.done)
 			s.cacheMu.Unlock()
 		}()
-		rows, err = s.decodeEventLogV3RowFrameOffLock(frameIndex, frameRows)
+		rows, slotBytes, err = s.decodeEventLogV3RowFrameOffLock(frameIndex, frameRows)
 		finished = true
 	}()
 	if err != nil {
@@ -1826,12 +1925,14 @@ func (s *EventLogSegment) eventLogV4RowRange(fromBlock, toBlock uint64) (uint64,
 	return fromRow, toRow, nil
 }
 
-func decodeEventLogV3Rows(raw []byte, count int) ([]eventLogV3Row, error) {
+func decodeEventLogV3Rows(raw []byte, count int) ([]eventLogV3Row, int, error) {
 	rows := make([]eventLogV3Row, 0, count)
 	reader := bytes.NewReader(raw)
 	var (
-		prev      eventLogV3Row
-		topicSlab []uint64
+		prev           eventLogV3Row
+		topicSlab      []uint64
+		topicSlabBytes int
+		slabRetained   bool
 	)
 	if count > 0 {
 		topicSlab = make([]uint64, 0, min(count*4, 4096))
@@ -1841,22 +1942,27 @@ func decodeEventLogV3Rows(raw []byte, count int) ([]eventLogV3Row, error) {
 		for j := range values {
 			value, err := binary.ReadUvarint(reader)
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			values[j] = value
 		}
 		row := eventLogV3Row{blockID: values[0], txIndex: values[1], logIndex: values[2], txID: values[3], addressID: values[4], payloadFrame: values[5], payloadOffset: values[6], payloadLength: values[7]}
 		topicCount, err := binary.ReadUvarint(reader)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if topicCount > uint64(reader.Len()) || topicCount > uint64(math.MaxInt) {
-			return nil, errors.New("topic dictionary id count exceeds row frame")
+			return nil, 0, errors.New("topic dictionary id count exceeds row frame")
 		}
 		nTopics := int(topicCount)
 		if nTopics > 0 {
 			if cap(topicSlab)-len(topicSlab) < nTopics {
 				topicSlab = make([]uint64, 0, max(nTopics, 1024))
+				slabRetained = false
+			}
+			if !slabRetained {
+				topicSlabBytes += cap(topicSlab) * 8
+				slabRetained = true
 			}
 			start := len(topicSlab)
 			topicSlab = topicSlab[:start+nTopics]
@@ -1865,19 +1971,19 @@ func decodeEventLogV3Rows(raw []byte, count int) ([]eventLogV3Row, error) {
 		for j := range row.topicIDs {
 			encoded, err := binary.ReadUvarint(reader)
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			row.topicIDs[j] = encoded
 			if i > 0 && j < len(prev.topicIDs) {
 				delta := encoded >> 1
 				if encoded&1 != 0 {
 					if delta > prev.topicIDs[j] {
-						return nil, errors.New("topic dictionary id delta underflow")
+						return nil, 0, errors.New("topic dictionary id delta underflow")
 					}
 					row.topicIDs[j] = prev.topicIDs[j] - delta
 				} else {
 					if math.MaxUint64-prev.topicIDs[j] < delta {
-						return nil, errors.New("topic dictionary id delta overflow")
+						return nil, 0, errors.New("topic dictionary id delta overflow")
 					}
 					row.topicIDs[j] = prev.topicIDs[j] + delta
 				}
@@ -1896,15 +2002,15 @@ func decodeEventLogV3Rows(raw []byte, count int) ([]eventLogV3Row, error) {
 			}
 		}
 		if row.blockID < prev.blockID || row.txID < prev.txID || row.payloadFrame < prev.payloadFrame {
-			return nil, errors.New("dictionary id overflow")
+			return nil, 0, errors.New("dictionary id overflow")
 		}
 		rows = append(rows, row)
 		prev = row
 	}
 	if reader.Len() != 0 {
-		return nil, fmt.Errorf("%d trailing row bytes", reader.Len())
+		return nil, 0, fmt.Errorf("%d trailing row bytes", reader.Len())
 	}
-	return rows, nil
+	return rows, topicSlabBytes, nil
 }
 
 func (s *EventLogSegment) materializeEventLogV3(row eventLogV3Row) (EventLog, error) {
@@ -1919,27 +2025,33 @@ func (s *EventLogSegment) insertEventLogV3PayloadSlotLocked(frameIndex uint64, d
 		s.v3.cachePayloadSlots[slotIdx].used = true
 		return
 	}
+	slotBytes := cap(data)
 	if len(s.v3.cachePayloadSlots) < eventLogV3PayloadCacheSlots {
 		slotIdx := len(s.v3.cachePayloadSlots)
 		s.v3.cachePayloadSlots = append(s.v3.cachePayloadSlots, eventLogV3PayloadCacheSlot{
 			frameIndex: frameIndex,
 			data:       data,
+			bytes:      slotBytes,
 			used:       true,
 		})
 		s.v3.cachePayloadIndex[frameIndex] = slotIdx
+		s.cachedBytes.Add(int64(slotBytes))
 		return
 	}
 	for {
 		slot := &s.v3.cachePayloadSlots[s.v3.cachePayloadHand]
 		if !slot.used {
+			prevBytes := slot.bytes
 			delete(s.v3.cachePayloadIndex, slot.frameIndex)
 			*slot = eventLogV3PayloadCacheSlot{
 				frameIndex: frameIndex,
 				data:       data,
+				bytes:      slotBytes,
 				used:       true,
 			}
 			s.v3.cachePayloadIndex[frameIndex] = s.v3.cachePayloadHand
 			s.v3.cachePayloadHand = (s.v3.cachePayloadHand + 1) % eventLogV3PayloadCacheSlots
+			s.cachedBytes.Add(int64(slotBytes - prevBytes))
 			return
 		}
 		slot.used = false
@@ -2190,6 +2302,7 @@ func (s *EventLogSegment) insertEventLogV4TopicSlotLocked(blockIndex uint64, sla
 		s.v3.cacheTopicSlots[slotIdx].used = true
 		return slotIdx
 	}
+	slotBytes := cap(slab)
 	if len(s.v3.cacheTopicSlots) < eventLogV4TopicCacheBlocks {
 		slotIdx := len(s.v3.cacheTopicSlots)
 		s.v3.cacheTopicSlots = append(s.v3.cacheTopicSlots, eventLogV4TopicCacheSlot{
@@ -2197,25 +2310,30 @@ func (s *EventLogSegment) insertEventLogV4TopicSlotLocked(blockIndex uint64, sla
 			slab:       slab,
 			count:      count,
 			keySize:    keySize,
+			bytes:      slotBytes,
 			used:       true,
 		})
 		s.v3.cacheTopicIndex[blockIndex] = slotIdx
+		s.cachedBytes.Add(int64(slotBytes))
 		return slotIdx
 	}
 	for {
 		slot := &s.v3.cacheTopicSlots[s.v3.cacheTopicHand]
 		if !slot.used {
+			prevBytes := slot.bytes
 			delete(s.v3.cacheTopicIndex, slot.blockIndex)
 			*slot = eventLogV4TopicCacheSlot{
 				blockIndex: blockIndex,
 				slab:       slab,
 				count:      count,
 				keySize:    keySize,
+				bytes:      slotBytes,
 				used:       true,
 			}
 			slotIdx := s.v3.cacheTopicHand
 			s.v3.cacheTopicIndex[blockIndex] = slotIdx
 			s.v3.cacheTopicHand = (s.v3.cacheTopicHand + 1) % eventLogV4TopicCacheBlocks
+			s.cachedBytes.Add(int64(slotBytes - prevBytes))
 			return slotIdx
 		}
 		slot.used = false
@@ -2554,6 +2672,7 @@ func (s *EventLogSegment) insertEventLogV3AddressSlotLocked(blockIndex uint64, s
 		s.v3.cacheAddressSlots[slotIdx].used = true
 		return
 	}
+	slotBytes := cap(slab)
 	if len(s.v3.cacheAddressSlots) < eventLogV3AddressCacheSlots {
 		slotIdx := len(s.v3.cacheAddressSlots)
 		s.v3.cacheAddressSlots = append(s.v3.cacheAddressSlots, eventLogV3AddressCacheSlot{
@@ -2561,24 +2680,29 @@ func (s *EventLogSegment) insertEventLogV3AddressSlotLocked(blockIndex uint64, s
 			slab:       slab,
 			count:      count,
 			keySize:    keySize,
+			bytes:      slotBytes,
 			used:       true,
 		})
 		s.v3.cacheAddressIndex[blockIndex] = slotIdx
+		s.cachedBytes.Add(int64(slotBytes))
 		return
 	}
 	for {
 		slot := &s.v3.cacheAddressSlots[s.v3.cacheAddressHand]
 		if !slot.used {
+			prevBytes := slot.bytes
 			delete(s.v3.cacheAddressIndex, slot.blockIndex)
 			*slot = eventLogV3AddressCacheSlot{
 				blockIndex: blockIndex,
 				slab:       slab,
 				count:      count,
 				keySize:    keySize,
+				bytes:      slotBytes,
 				used:       true,
 			}
 			s.v3.cacheAddressIndex[blockIndex] = s.v3.cacheAddressHand
 			s.v3.cacheAddressHand = (s.v3.cacheAddressHand + 1) % eventLogV3AddressCacheSlots
+			s.cachedBytes.Add(int64(slotBytes - prevBytes))
 			return
 		}
 		slot.used = false
@@ -2917,31 +3041,38 @@ func (s *EventLogSegment) lookupEventLogV3CandidateRows(filter EventLogFilter) (
 }
 
 func (s *EventLogSegment) lookupEventLogV3CandidateRowsInRange(filter EventLogFilter, fromRow, toRow uint64) ([]uint64, bool, error) {
+	maxWindow := 0
+	if toRow > fromRow {
+		maxWindow = int(min(toRow-fromRow, uint64(math.MaxInt)))
+	}
 	var candidates []uint64
 	have := false
 	if len(filter.Addresses) > 0 {
-		var union []uint64
-		for _, address := range eventLogFilterLookupAddresses(filter.Addresses) {
+		addrs := eventLogFilterLookupAddresses(filter.Addresses)
+		acc := eventLogPostingUnionAccumulator{maxCap: maxWindow}
+		for _, address := range addrs {
 			rows, err := readEventLogV3LookupRowsInRange(s.file, s.v3.header.addressIndexOffset, s.v3.header.addressIndexLength, s.size, eventLogAddressLookupKeySize, eventLogAddressLookupKey(address), s.header.rowCount, fromRow, toRow)
 			if err != nil {
 				return nil, true, err
 			}
-			union = unionSortedUint64(union, rows)
+			acc.add(rows)
 		}
-		candidates, have = union, true
+		candidates, have = acc.finish(), true
 	}
 	for position, required := range filter.Topics {
 		if len(required) == 0 {
 			continue
 		}
-		var union []uint64
-		for _, topic := range required {
+		topics := eventLogFilterLookupTopics(required)
+		acc := eventLogPostingUnionAccumulator{maxCap: maxWindow}
+		for _, topic := range topics {
 			rows, err := readEventLogV3LookupRowsInRange(s.file, s.v3.header.topicIndexOffset, s.v3.header.topicIndexLength, s.size, eventLogTopicLookupKeySize, eventLogTopicLookupKey(uint64(position), topic), s.header.rowCount, fromRow, toRow)
 			if err != nil {
 				return nil, true, err
 			}
-			union = unionSortedUint64(union, rows)
+			acc.add(rows)
 		}
+		union := acc.finish()
 		if have {
 			candidates = intersectSortedUint64(candidates, union)
 		} else {
@@ -3244,10 +3375,7 @@ func readEventLogV3LookupV2RecordRowsInRange(file io.ReaderAt, offset, length ui
 	if crc32.ChecksumIEEE(raw) != record.checksum {
 		return nil, errors.New("snapshots: V4 compact lookup posting checksum mismatch")
 	}
-	capRows := uint64(0)
-	if fromRow < toRow {
-		capRows = min(record.postingCount, toRow-fromRow)
-	}
+	capRows := eventLogPostingRangeInitialCap(record.postingCount, maxRows, fromRow, toRow)
 	rows := make([]uint64, 0, capRows)
 	br := bytes.NewReader(raw)
 	var previous uint64
@@ -3273,7 +3401,41 @@ func readEventLogV3LookupV2RecordRowsInRange(file io.ReaderAt, offset, length ui
 	if br.Len() != 0 {
 		return nil, errors.New("snapshots: V4 compact lookup posting trailing bytes")
 	}
-	return rows, nil
+	return compactSparseUint64Slice(rows), nil
+}
+
+const (
+	// eventLogSparseRangeInitialCap bounds speculative preallocation during
+	// range-filtered posting decodes so sparse subrange queries do not allocate
+	// large backing arrays per alternative before knowing how many rows fall
+	// inside [fromRow, toRow).
+	eventLogSparseRangeInitialCap = 64
+	eventLogSparseCompactMinSlack = 32
+)
+
+func eventLogPostingRangeInitialCap(postingCount, maxRows, fromRow, toRow uint64) uint64 {
+	if fromRow >= toRow || postingCount == 0 {
+		return 0
+	}
+	capRows := min(postingCount, toRow-fromRow)
+	// Full-segment decodes keep every posting, so exact preallocation avoids
+	// slice growth copies. Proper subrange queries start bounded and grow on demand.
+	if (fromRow > 0 || toRow < maxRows) && capRows > eventLogSparseRangeInitialCap {
+		capRows = eventLogSparseRangeInitialCap
+	}
+	return capRows
+}
+
+// compactSparseUint64Slice trims disproportionately over-provisioned posting
+// slices before multi-key union merges retain them simultaneously in memory.
+func compactSparseUint64Slice(rows []uint64) []uint64 {
+	if len(rows) == 0 {
+		return nil
+	}
+	if cap(rows) > len(rows)*4 && cap(rows)-len(rows) >= eventLogSparseCompactMinSlack {
+		return append([]uint64(nil), rows...)
+	}
+	return rows
 }
 
 func readEventLogV3LookupCounts(file io.ReaderAt, offset, length, size uint64, keySize int) (uint64, uint64, error) {
@@ -4106,6 +4268,10 @@ func readEventLogV3LookupV2Keys(file io.ReaderAt, offset, length, size uint64, k
 }
 
 func writeFreshEventLogV4Index(dir string, eventRef SegmentRef, relPath string) (SegmentRef, error) {
+	return writeFreshEventLogV4IndexWithScope(dir, eventRef, relPath, nil)
+}
+
+func writeFreshEventLogV4IndexWithScope(dir string, eventRef SegmentRef, relPath string, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	seg, err := OpenEventLogSegment(dir, eventRef)
 	if err != nil {
 		return SegmentRef{}, err
@@ -4135,7 +4301,7 @@ func writeFreshEventLogV4Index(dir string, eventRef SegmentRef, relPath string) 
 		for i, k := range topicKeys {
 			topicStrings[i] = string(k)
 		}
-		return writeEventLogIndexV3Segment(dir, ref, addressStrings, topicStrings)
+		return writeEventLogIndexV3SegmentWithScope(dir, ref, addressStrings, topicStrings, ownerScope)
 	}
 	addressPostings := make(map[string][]uint64, len(addressKeys))
 	for _, key := range addressKeys {
@@ -4145,5 +4311,5 @@ func writeFreshEventLogV4Index(dir string, eventRef SegmentRef, relPath string) 
 	for _, key := range topicKeys {
 		topicPostings[string(key)] = []uint64{eventRef.FromTxNum}
 	}
-	return writeEventLogIndexSegment(dir, ref, addressPostings, topicPostings)
+	return writeEventLogIndexSegmentWithScope(dir, ref, addressPostings, topicPostings, ownerScope)
 }

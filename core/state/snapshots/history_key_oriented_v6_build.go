@@ -1030,7 +1030,7 @@ func (b *stateDomainChangeV6Build) buildAccessorContextVersion(ctx context.Conte
 	if err := output.Flush(); err != nil {
 		return SegmentRef{}, postingStats, err
 	}
-	result, err := finalizeStateDomainChangeHistoryFileWithMetadata(dir, ref, tmp, tmpName, metadata.Metadata(), false)
+	result, err := finalizeStateDomainChangeHistoryFileWithMetadataContext(ctx, dir, ref, tmp, tmpName, metadata.Metadata(), false)
 	return result, postingStats, err
 }
 

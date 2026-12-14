@@ -86,11 +86,15 @@ func (m *Manager) EventLogSourceBlockHash(from, to uint64) (common.Hash, bool, e
 }
 
 func buildAnchoredEventLogV4FromReader(reader rawdb.EventLogReader, dir, path string, from, to uint64) (SegmentRef, error) {
+	return buildAnchoredEventLogV4FromReaderWithScope(reader, dir, path, from, to, nil)
+}
+
+func buildAnchoredEventLogV4FromReaderWithScope(reader rawdb.EventLogReader, dir, path string, from, to uint64, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	anchor, err := requireEventLogReaderAnchor(reader, from, to)
 	if err != nil {
 		return SegmentRef{}, err
 	}
-	ref, err := BuildEventLogV4SegmentFromReader(reader, dir, path, from, to)
+	ref, err := buildEventLogV4SegmentFromReaderWithScope(reader, dir, path, from, to, ownerScope)
 	if err != nil {
 		return SegmentRef{}, err
 	}
@@ -117,6 +121,9 @@ func buildAnchoredEventLogFromChain(chain *rawdb.ChainDB, to uint64, build func(
 	if err != nil {
 		return SegmentRef{}, err
 	}
+	if hook := testBeforeAnchoredChainRecheckHook; hook != nil {
+		hook(to)
+	}
 	current, err := requireSnapshotStageBoundaryHash(chain, rawdb.StageSnapshotEventLogBuild, to)
 	if err != nil {
 		return SegmentRef{}, err
@@ -127,3 +134,7 @@ func buildAnchoredEventLogFromChain(chain *rawdb.ChainDB, to uint64, build func(
 	ref.SourceBlockHash = anchor.Hex()
 	return ref, nil
 }
+
+// testBeforeAnchoredChainRecheckHook is a test-only seam invoked between
+// building a chain event-log segment and rechecking its terminal source hash.
+var testBeforeAnchoredChainRecheckHook func(to uint64)

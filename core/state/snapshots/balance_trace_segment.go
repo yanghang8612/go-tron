@@ -66,6 +66,10 @@ func BuildBalanceTraceSegmentFromDB(db ethdb.Iteratee, dir, relPath string, from
 }
 
 func BuildBalanceTraceSegmentFromDBWithOptions(db ethdb.Iteratee, dir, relPath string, fromBlock, toBlock uint64, opts RestoreETLOptions) (SegmentRef, error) {
+	return buildBalanceTraceSegmentFromDBWithScope(db, dir, relPath, fromBlock, toBlock, opts, nil)
+}
+
+func buildBalanceTraceSegmentFromDBWithScope(db ethdb.Iteratee, dir, relPath string, fromBlock, toBlock uint64, opts RestoreETLOptions, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	if db == nil {
 		return SegmentRef{}, errors.New("snapshots: nil database")
 	}
@@ -105,7 +109,7 @@ func BuildBalanceTraceSegmentFromDBWithOptions(db ethdb.Iteratee, dir, relPath s
 	if err != nil {
 		return SegmentRef{}, err
 	}
-	return writeBalanceTraceSegmentFromDB(db, dir, ref, blockCount, accountCount, collector)
+	return writeBalanceTraceSegmentFromDB(db, dir, ref, blockCount, accountCount, collector, ownerScope)
 }
 
 func BuildBalanceTraceSegmentFromReader(reader rawdb.BalanceTraceReader, dir, relPath string, fromBlock, toBlock uint64) (SegmentRef, error) {
@@ -113,6 +117,10 @@ func BuildBalanceTraceSegmentFromReader(reader rawdb.BalanceTraceReader, dir, re
 }
 
 func BuildBalanceTraceSegmentFromReaderWithOptions(reader rawdb.BalanceTraceReader, dir, relPath string, fromBlock, toBlock uint64, opts RestoreETLOptions) (SegmentRef, error) {
+	return buildBalanceTraceSegmentFromReaderWithScope(reader, dir, relPath, fromBlock, toBlock, opts, nil)
+}
+
+func buildBalanceTraceSegmentFromReaderWithScope(reader rawdb.BalanceTraceReader, dir, relPath string, fromBlock, toBlock uint64, opts RestoreETLOptions, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	if reader == nil {
 		return SegmentRef{}, errors.New("snapshots: nil balance trace reader")
 	}
@@ -179,7 +187,11 @@ func BuildBalanceTraceSegmentFromReaderWithOptions(reader rawdb.BalanceTraceRead
 			break
 		}
 	}
-	return writeBalanceTraceSegmentFromReader(reader, dir, ref, blockCount, accountCount, collector)
+	return writeBalanceTraceSegmentFromReader(reader, dir, ref, blockCount, accountCount, collector, ownerScope)
+}
+
+var balanceTracePreRenameValidate = func(absPath string, ref SegmentRef) error {
+	return checkBalanceTraceSegmentFile(absPath, ref, true)
 }
 
 func CheckBalanceTraceSegment(dir string, ref SegmentRef) error {
@@ -189,7 +201,14 @@ func CheckBalanceTraceSegment(dir string, ref SegmentRef) error {
 	if err := checkSegmentFileMetadata(dir, ref, false); err != nil {
 		return err
 	}
-	file, err := os.Open(filepath.Join(dir, ref.Path))
+	return checkBalanceTraceSegmentFile(filepath.Join(dir, ref.Path), ref, false)
+}
+
+func checkBalanceTraceSegmentFile(absPath string, ref SegmentRef, requireSize bool) error {
+	if err := validateBalanceTraceRef(ref); err != nil {
+		return err
+	}
+	file, err := os.Open(absPath)
 	if err != nil {
 		return err
 	}
@@ -197,6 +216,12 @@ func CheckBalanceTraceSegment(dir string, ref SegmentRef) error {
 	stat, err := file.Stat()
 	if err != nil {
 		return err
+	}
+	if !stat.Mode().IsRegular() {
+		return fmt.Errorf("snapshots: balance trace segment %q is not a regular file", ref.Path)
+	}
+	if (requireSize || ref.Size != 0) && uint64(stat.Size()) != ref.Size {
+		return fmt.Errorf("snapshots: balance trace segment %q size %d, want %d", ref.Path, stat.Size(), ref.Size)
 	}
 	header, err := readBalanceTraceHeader(file)
 	if err != nil {
@@ -410,8 +435,8 @@ func collectBalanceTraceAccountRowsToETL(db ethdb.Iteratee, fromBlock, toBlock u
 	return accountCount, nil
 }
 
-func writeBalanceTraceSegmentFromDB(db ethdb.Iteratee, dir string, ref SegmentRef, blockCount, accountCount uint64, accountCollector *etl.Collector) (SegmentRef, error) {
-	return writeBalanceTraceSegment(dir, ref, blockCount, accountCount, accountCollector, func(fn func(uint64, []byte) error) error {
+func writeBalanceTraceSegmentFromDB(db ethdb.Iteratee, dir string, ref SegmentRef, blockCount, accountCount uint64, accountCollector *etl.Collector, ownerScope *pendingOutputScope) (SegmentRef, error) {
+	return writeBalanceTraceSegment(dir, ref, blockCount, accountCount, accountCollector, ownerScope, func(fn func(uint64, []byte) error) error {
 		return rawdb.IterateBlockBalanceTraceRows(db, int64(ref.FromTxNum), int64(ref.ToTxNum), func(blockNum int64, raw []byte) (bool, error) {
 			if blockNum < 0 {
 				return false, fmt.Errorf("snapshots: negative balance trace block %d", blockNum)
@@ -424,8 +449,8 @@ func writeBalanceTraceSegmentFromDB(db ethdb.Iteratee, dir string, ref SegmentRe
 	})
 }
 
-func writeBalanceTraceSegmentFromReader(reader rawdb.BalanceTraceReader, dir string, ref SegmentRef, blockCount, accountCount uint64, accountCollector *etl.Collector) (SegmentRef, error) {
-	return writeBalanceTraceSegment(dir, ref, blockCount, accountCount, accountCollector, func(fn func(uint64, []byte) error) error {
+func writeBalanceTraceSegmentFromReader(reader rawdb.BalanceTraceReader, dir string, ref SegmentRef, blockCount, accountCount uint64, accountCollector *etl.Collector, ownerScope *pendingOutputScope) (SegmentRef, error) {
+	return writeBalanceTraceSegment(dir, ref, blockCount, accountCount, accountCollector, ownerScope, func(fn func(uint64, []byte) error) error {
 		for blockNum := ref.FromTxNum; ; blockNum++ {
 			trace, ok, err := reader.BlockBalanceTrace(int64(blockNum))
 			if err != nil {
@@ -451,7 +476,7 @@ func writeBalanceTraceSegmentFromReader(reader rawdb.BalanceTraceReader, dir str
 	})
 }
 
-func writeBalanceTraceSegment(dir string, ref SegmentRef, blockCount, accountCount uint64, accountCollector *etl.Collector, iterateBlocks func(func(uint64, []byte) error) error) (SegmentRef, error) {
+func writeBalanceTraceSegment(dir string, ref SegmentRef, blockCount, accountCount uint64, accountCollector *etl.Collector, ownerScope *pendingOutputScope, iterateBlocks func(func(uint64, []byte) error) error) (SegmentRef, error) {
 	if accountCollector == nil {
 		return SegmentRef{}, errors.New("snapshots: nil balance trace account ETL collector")
 	}
@@ -569,18 +594,20 @@ func writeBalanceTraceSegment(dir string, ref SegmentRef, blockCount, accountCou
 	ref.Size = size
 	ref.Checksum = checksum
 	ref.Path = contentAddressedSnapshotPath(ref.Path, ref.Checksum)
-	finalAbs := filepath.Join(dir, ref.Path)
-	if err := os.MkdirAll(filepath.Dir(finalAbs), 0o755); err != nil {
-		return SegmentRef{}, err
-	}
-	if err := os.Rename(tmpName, finalAbs); err != nil {
-		return SegmentRef{}, err
-	}
-	if err := CheckBalanceTraceSegment(dir, ref); err != nil {
-		if removeErr := os.Remove(finalAbs); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			return SegmentRef{}, fmt.Errorf("snapshots: validate balance trace segment %q: %w (remove invalid file: %v)", ref.Path, err, removeErr)
-		}
+	// Validate the exclusively owned temporary file BEFORE renaming into the
+	// content-addressed destination so transient validation errors never remove
+	// or corrupt an already-active shared balance-trace file.
+	if err := balanceTracePreRenameValidate(tmpName, ref); err != nil {
 		return SegmentRef{}, fmt.Errorf("snapshots: validate balance trace segment %q: %w", ref.Path, err)
+	}
+	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, ownerScope); err != nil {
+		if outcome.Created {
+			if ownerScope == nil {
+				reclaimUnreferencedBuiltOutcome(dir, nil, ref, outcome)
+			}
+			return ref, err
+		}
+		return SegmentRef{}, err
 	}
 	return ref, nil
 }

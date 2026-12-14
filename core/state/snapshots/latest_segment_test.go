@@ -236,12 +236,20 @@ func TestManagerReloadsLatestSegmentWhenSamePathMetadataChanges(t *testing.T) {
 		t.Fatalf("legacy latest cache entries = %d, want 1 after first read", len(mgr.cache))
 	}
 
-	secondRef, err := WriteLatestSegment(dir, ref, []LatestEntry{{Key: key, Value: []byte("new")}})
+	// WriteLatestSegment refuses to overwrite a live manifest-referenced immutable
+	// file in place (P1-B). Stage the replacement bytes in an isolated directory
+	// and swap them into place to simulate an external same-path metadata change
+	// that Manager.currentManifest must detect and evict from mgr.cache.
+	stageDir := t.TempDir()
+	secondRef, err := WriteLatestSegment(stageDir, ref, []LatestEntry{{Key: key, Value: []byte("new")}})
 	if err != nil {
 		t.Fatalf("write second segment: %v", err)
 	}
 	if secondRef.Checksum == firstRef.Checksum {
 		t.Fatalf("test fixture did not change segment checksum: first size/checksum %d/%s second %d/%s", firstRef.Size, firstRef.Checksum, secondRef.Size, secondRef.Checksum)
+	}
+	if err := os.Rename(filepath.Join(stageDir, secondRef.Path), filepath.Join(dir, secondRef.Path)); err != nil {
+		t.Fatalf("replace staged same-path fixture: %v", err)
 	}
 	if err := PublishManifest(dir, NewManifest(1, 10, []SegmentRef{secondRef})); err != nil {
 		t.Fatalf("publish second manifest: %v", err)
@@ -302,9 +310,11 @@ func TestManagerConcurrentLatestReadsAndManifestReload(t *testing.T) {
 		ToTxNum:   10,
 		Path:      "latest/system-dp-1-10.json",
 	}
-	publish := func(value string) {
+	publish := func(version int, value string) {
 		t.Helper()
-		segRef, err := WriteLatestSegment(dir, ref, []LatestEntry{{Key: key, Value: []byte(value)}})
+		genRef := ref
+		genRef.Path = fmt.Sprintf("latest/system-dp-1-10-v%02d.json", version)
+		segRef, err := WriteLatestSegment(dir, genRef, []LatestEntry{{Key: key, Value: []byte(value)}})
 		if err != nil {
 			t.Fatalf("write segment %q: %v", value, err)
 		}
@@ -312,7 +322,7 @@ func TestManagerConcurrentLatestReadsAndManifestReload(t *testing.T) {
 			t.Fatalf("publish manifest %q: %v", value, err)
 		}
 	}
-	publish("value-00")
+	publish(0, "value-00")
 	mgr, err := OpenManager(dir)
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
@@ -350,7 +360,7 @@ func TestManagerConcurrentLatestReadsAndManifestReload(t *testing.T) {
 		}()
 	}
 	for i := 1; i <= 25; i++ {
-		publish(fmt.Sprintf("value-%02d", i))
+		publish(i, fmt.Sprintf("value-%02d", i))
 	}
 	wg.Wait()
 	close(errs)

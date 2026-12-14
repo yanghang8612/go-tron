@@ -1227,8 +1227,12 @@ func readEventLogLookupV5DescRowsInRange(file io.ReaderAt, sectionOffset uint64,
 				rem -= take
 			}
 		}
-		capRows := min(desc.count, toRow-fromRow)
-		return decodeEventLogLookupV5DeltaSliceInRange(raw, desc.count, maxRows, fromRow, toRow, make([]uint64, 0, capRows))
+		capRows := eventLogPostingRangeInitialCap(desc.count, maxRows, fromRow, toRow)
+		rows, err := decodeEventLogLookupV5DeltaSliceInRange(raw, desc.count, maxRows, fromRow, toRow, make([]uint64, 0, capRows))
+		if err != nil {
+			return nil, err
+		}
+		return compactSparseUint64Slice(rows), nil
 
 	case eventLogLookupV5TagBig:
 		if desc.count > maxRows {
@@ -1273,7 +1277,7 @@ func readEventLogLookupV5DescRowsInRange(file io.ReaderAt, sectionOffset uint64,
 				return nil, err
 			}
 		}
-		return rows, nil
+		return compactSparseUint64Slice(rows), nil
 
 	default:
 		return nil, errors.New("snapshots: V6 compact lookup unknown posting kind")

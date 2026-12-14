@@ -117,6 +117,10 @@ func BuildChainFreezerSegmentFromAncient(reader rawdb.AncientReader, dir, relPat
 type chainFreezerBuildObserver func(chainFreezerRow, validatedChainFreezerRow, uint64) error
 
 func buildChainFreezerSegmentFromAncient(reader rawdb.AncientReader, dir, relPath string, fromBlock, toBlock uint64, observe chainFreezerBuildObserver) (SegmentRef, error) {
+	return buildChainFreezerSegmentFromAncientWithScope(reader, dir, relPath, fromBlock, toBlock, observe, nil)
+}
+
+func buildChainFreezerSegmentFromAncientWithScope(reader rawdb.AncientReader, dir, relPath string, fromBlock, toBlock uint64, observe chainFreezerBuildObserver, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	if reader == nil {
 		return SegmentRef{}, errors.New("snapshots: nil ancient reader")
 	}
@@ -226,11 +230,11 @@ func buildChainFreezerSegmentFromAncient(reader rawdb.AncientReader, dir, relPat
 	ref.Size = logical.n
 	ref.Checksum = "sha256:" + hex.EncodeToString(hash.Sum(nil))
 	ref.Path = contentAddressedSnapshotPath(ref.Path, ref.Checksum)
-	finalAbs := filepath.Join(dir, ref.Path)
-	if err := os.MkdirAll(filepath.Dir(finalAbs), 0o755); err != nil {
-		return SegmentRef{}, err
-	}
-	if err := os.Rename(tmpName, finalAbs); err != nil {
+	outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, ownerScope)
+	if err != nil {
+		if ownerScope == nil && outcome.Created {
+			reclaimUnreferencedBuiltOutcome(dir, nil, ref, outcome)
+		}
 		return SegmentRef{}, err
 	}
 	return ref, nil

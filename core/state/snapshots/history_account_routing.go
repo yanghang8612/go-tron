@@ -830,7 +830,7 @@ func openAccountHistoryRouting(ctx context.Context, dir string, ref SegmentRef) 
 	if err = validateSegmentRef(ref); err != nil {
 		return nil, err
 	}
-	f, err := os.Open(filepath.Join(dir, ref.Path))
+	f, _, _, _, stat, err := openSnapshotRegularFileStrict(dir, ref.Path)
 	if err != nil {
 		return nil, err
 	}
@@ -839,10 +839,6 @@ func openAccountHistoryRouting(ctx context.Context, dir string, ref SegmentRef) 
 			f.Close()
 		}
 	}()
-	stat, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
 	if stat.Size() != int64(ref.Size) {
 		return nil, errAccountRoutingCorrupt
 	}
@@ -2161,10 +2157,11 @@ func buildAccountHistoryRoutingShard(
 	}
 	ref.Checksum = fmt.Sprintf("sha256:%x", hash.Sum(nil))
 	ref.Path = fmt.Sprintf("history/account-routing-%d-%d-%x.route", from, to, hash.Sum(nil))
-	if err = os.Rename(name, filepath.Join(dir, ref.Path)); err != nil {
-		return ref, false, err
-	}
-	if err = syncSnapshotDir(filepath.Join(dir, "history")); err != nil {
+	ownerScope := pendingOutputScopeFromContext(ctx)
+	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, name, ref.Size, ref.Checksum, ownerScope); err != nil {
+		if ownerScope == nil && outcome.Created {
+			queueOrReclaimUnreferencedBuiltOutcome(ctx, dir, nil, ref, outcome)
+		}
 		return ref, false, err
 	}
 	markVerifiedAccountRoutingV2(ref.LookupRoot)
@@ -2347,10 +2344,18 @@ func refreshAccountHistoryRoutingWithExpansionContext(ctx context.Context, dir s
 }
 
 func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir string, busy bool, permitExtra func() bool, limits accountRoutingRefreshLimits, policy accountRoutingShardPolicy) (bool, error) {
+	failedCleanup := &deferredFailedOutputCleanup{dir: dir}
+	defer failedCleanup.Run()
+	maybeDrainSaturatedAbandonedOutputs(dir)
+
 	if !historyReadLeaseGate.TryRLock() {
 		return false, nil
 	}
 	defer historyReadLeaseGate.RUnlock()
+	ctx = withDeferredFailedOutputCleanup(ctx, failedCleanup)
+	ctx, releasePending := withPendingOutputScope(ctx, dir)
+	pendingScope := pendingOutputScopeFromContext(ctx)
+	defer releasePending()
 	manifest, err := loadProductionManifestReadOnly(dir)
 	if os.IsNotExist(err) {
 		return false, nil
@@ -2456,6 +2461,10 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 		ref   SegmentRef
 		built bool
 	)
+	cleanupCreated := func() {
+		created := pendingScope.ReleaseForCleanup()
+		failedCleanup.AddCandidates(manifest, created...)
+	}
 	if canRunPriority1 {
 		// Keep busy sync conservative. When idle with production default limits,
 		// widen batch & dictionary budgets (0x02 storage blocks are skipped during
@@ -2484,6 +2493,7 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 		}
 		ref, built, err = buildAccountHistoryRoutingWithPolicy(ctx, dir, manifest, maxNew, budget, policy, !busy)
 		if err != nil {
+			cleanupCreated()
 			return false, err
 		}
 	}
@@ -2492,6 +2502,7 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 		// upgrade one legacy v1 shard to v2 per idle turn, newest-first.
 		ref, built, err = upgradeNewestAccountHistoryRoutingV1Shard(ctx, dir, manifest, shards)
 		if err != nil {
+			cleanupCreated()
 			return false, err
 		}
 	}
@@ -2499,11 +2510,15 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 		return false, nil
 	}
 	if err := contextError(ctx); err != nil {
-		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+		cleanupCreated()
 		return false, err
 	}
-	if _, err = NewAggregator(dir).Integrate(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
-		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+	if _, err = NewAggregator(dir).integrateWithPhysicalCheck(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
+		if !isManifestPostRenameSyncError(err) {
+			cleanupCreated()
+		} else {
+			releasePending()
+		}
 		return false, err
 	}
 	return true, nil

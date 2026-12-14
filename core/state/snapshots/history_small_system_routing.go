@@ -467,10 +467,11 @@ func buildSmallSystemHistoryRoutingWithBudget(ctx context.Context, dir string, m
 	if err := contextError(ctx); err != nil {
 		return SegmentRef{}, false, err
 	}
-	if err := os.Rename(name, filepath.Join(dir, ref.Path)); err != nil {
-		return SegmentRef{}, false, err
-	}
-	if err := syncSnapshotDir(filepath.Join(dir, "history")); err != nil {
+	ownerScope := pendingOutputScopeFromContext(ctx)
+	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, name, ref.Size, ref.Checksum, ownerScope); err != nil {
+		if ownerScope == nil && outcome.Created {
+			queueOrReclaimUnreferencedBuiltOutcome(ctx, dir, nil, ref, outcome)
+		}
 		return SegmentRef{}, false, err
 	}
 	return ref, true, nil
@@ -543,10 +544,15 @@ func refreshSmallSystemHistoryRoutingContext(ctx context.Context, dir string, bu
 }
 
 func refreshSmallSystemHistoryRoutingWithMinTipContext(ctx context.Context, dir string, busy bool, minTipSources int) (bool, error) {
+	failedCleanup := &deferredFailedOutputCleanup{dir: dir}
+	defer failedCleanup.Run()
+	maybeDrainSaturatedAbandonedOutputs(dir)
+
 	if !historyReadLeaseGate.TryRLock() {
 		return false, nil
 	}
 	defer historyReadLeaseGate.RUnlock()
+	ctx = withDeferredFailedOutputCleanup(ctx, failedCleanup)
 	manifest, err := loadProductionManifestReadOnly(dir)
 	if os.IsNotExist(err) {
 		return false, nil
@@ -614,6 +620,13 @@ func refreshSmallSystemHistoryRoutingWithMinTipContext(ctx context.Context, dir 
 	}
 	smallSystemRoutingRefreshCursor.Unlock()
 	next := start
+	ctx, releasePending := withPendingOutputScope(ctx, dir)
+	pendingScope := pendingOutputScopeFromContext(ctx)
+	defer releasePending()
+	cleanupCreated := func() {
+		created := pendingScope.ReleaseForCleanup()
+		failedCleanup.AddCandidates(manifest, created...)
+	}
 	work := smallSystemRoutingWorkLimit{bytes: smallSystemRoutingBusyMaxBytes, duration: smallSystemRoutingBusyMaxDuration}
 	if !busy {
 		work = smallSystemRoutingWorkLimit{bytes: smallSystemRoutingIdleMaxBytes, duration: smallSystemRoutingIdleMaxDuration}
@@ -624,15 +637,23 @@ func refreshSmallSystemHistoryRoutingWithMinTipContext(ctx context.Context, dir 
 		smallSystemRoutingRefreshCursor.dir, smallSystemRoutingRefreshCursor.start = dir, next
 		smallSystemRoutingRefreshCursor.Unlock()
 	}
-	if err != nil || !built {
+	if err != nil {
+		cleanupCreated()
 		return false, err
+	}
+	if !built {
+		return false, nil
 	}
 	if err := contextError(ctx); err != nil {
-		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+		cleanupCreated()
 		return false, err
 	}
-	if _, err = NewAggregator(dir).Integrate(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
-		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+	if _, err = NewAggregator(dir).integrateWithPhysicalCheck(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
+		if !isManifestPostRenameSyncError(err) {
+			cleanupCreated()
+		} else {
+			releasePending()
+		}
 		return false, err
 	}
 	return true, nil

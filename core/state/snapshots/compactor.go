@@ -123,6 +123,8 @@ const (
 	historyCompactionOutputStreaming
 )
 
+var testBeforeCompactionIntegrateHook func(dir string)
+
 // CompactHistoryDomain merges the frontmost continuous run of binary history
 // segments for a registered history domain and publishes the replacement refs.
 func CompactHistoryDomain(dir string, dataset SegmentDataset, cfg CompactionConfig) (HistoryCompactionResult, error) {
@@ -133,6 +135,17 @@ func CompactHistoryDomain(dir string, dataset SegmentDataset, cfg CompactionConf
 // Once integration starts, finish that atomic publication and its bookkeeping;
 // cancellation must never remove files already referenced by the manifest.
 func CompactHistoryDomainContext(ctx context.Context, dir string, dataset SegmentDataset, cfg CompactionConfig) (HistoryCompactionResult, error) {
+	return compactHistoryDomainContextWithOverride(ctx, dir, dataset, cfg, nil)
+}
+
+func compactHistoryDomainContextWithOverride(ctx context.Context, dir string, dataset SegmentDataset, cfg CompactionConfig, overrideCfg *DomainCfg) (HistoryCompactionResult, error) {
+	return compactHistoryDomainContextWithSync(ctx, dir, dataset, cfg, overrideCfg, syncSnapshotDir)
+}
+
+func compactHistoryDomainContextWithSync(ctx context.Context, dir string, dataset SegmentDataset, cfg CompactionConfig, overrideCfg *DomainCfg, syncDir func(string) error) (HistoryCompactionResult, error) {
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -149,7 +162,7 @@ func CompactHistoryDomainContext(ctx context.Context, dir string, dataset Segmen
 			// A prior G+1 publication may have survived while its hot binding
 			// Sync failed. Repair that transition before selecting or writing
 			// another merge; the published manifest is now the source of truth.
-			if err := ReconcileHistoryStagingColdDependencies(ctx, dir); err != nil {
+			if err := reconcileHistoryStagingColdDependenciesWithSync(ctx, dir, syncDir); err != nil {
 				return HistoryCompactionResult{}, err
 			}
 		}
@@ -174,7 +187,15 @@ func CompactHistoryDomainContext(ctx context.Context, dir string, dataset Segmen
 		}
 		return HistoryCompactionResult{}, err
 	}
-	historyCfg, ok := DefaultDomainRegistry().Dataset(dataset)
+	var (
+		historyCfg DomainCfg
+		ok         bool
+	)
+	if overrideCfg != nil {
+		historyCfg, ok = *overrideCfg, true
+	} else {
+		historyCfg, ok = DefaultDomainRegistry().Dataset(dataset)
+	}
 	if !ok || !historyCfg.HasHistory {
 		return HistoryCompactionResult{}, nil
 	}
@@ -316,6 +337,8 @@ func CompactHistoryDomainContext(ctx context.Context, dir string, dataset Segmen
 	}
 
 	outer.setPhase(historyCompactionOuterInner)
+	ctx, releasePending := withPendingOutputScope(ctx, dir)
+	defer releasePending()
 	var refs []SegmentRef
 	if historyCfg.CompactHistoryContext != nil {
 		refs, err = historyCfg.CompactHistoryContext(ctx, dir, historyCfg, selection)
@@ -323,7 +346,15 @@ func CompactHistoryDomainContext(ctx context.Context, dir string, dataset Segmen
 			return HistoryCompactionResult{}, err
 		}
 	} else if historyCfg.CompactHistory != nil {
-		refs, err = historyCfg.CompactHistory(dir, historyCfg, selection)
+		refs, err = func() ([]SegmentRef, error) {
+			endDirBuild := beginPendingSnapshotBuild(dir)
+			defer endDirBuild()
+			built, buildErr := historyCfg.CompactHistory(dir, historyCfg, selection)
+			if buildErr == nil {
+				pendingOutputScopeFromContext(ctx).PinRefs(built...)
+			}
+			return built, buildErr
+		}()
 		if err != nil {
 			return HistoryCompactionResult{}, err
 		}
@@ -341,64 +372,124 @@ func CompactHistoryDomainContext(ctx context.Context, dir string, dataset Segmen
 				changes = append(changes, cloneStateDomainChangeForSegment(change))
 			}
 		}
-		segRef, idxRef, accessorRef, err := historyCfg.WriteHistory(dir, SegmentRef{
-			Dataset:          historyCfg.Dataset,
-			Kind:             SegmentHistory,
-			FromTxNum:        selection.fromTxNum,
-			ToTxNum:          selection.toTxNum,
-			AggregationSteps: selection.aggregationSteps,
-			Path:             historyCfg.HistoryPath(selection.fromTxNum, selection.toTxNum),
-		}, changes)
+		refs, err = func() ([]SegmentRef, error) {
+			endDirBuild := beginPendingSnapshotBuild(dir)
+			defer endDirBuild()
+			segRef, idxRef, accessorRef, buildErr := historyCfg.WriteHistory(dir, SegmentRef{
+				Dataset:          historyCfg.Dataset,
+				Kind:             SegmentHistory,
+				FromTxNum:        selection.fromTxNum,
+				ToTxNum:          selection.toTxNum,
+				AggregationSteps: selection.aggregationSteps,
+				Path:             historyCfg.HistoryPath(selection.fromTxNum, selection.toTxNum),
+			}, changes)
+			if buildErr != nil {
+				return nil, buildErr
+			}
+			built := nonZeroSegmentRefs(segRef, accessorRef, idxRef)
+			pendingOutputScopeFromContext(ctx).PinRefs(built...)
+			return built, nil
+		}()
 		if err != nil {
 			return HistoryCompactionResult{}, err
 		}
-		refs = nonZeroSegmentRefs(segRef, accessorRef, idxRef)
 	}
 
 	if err := ctx.Err(); err != nil {
-		// The new immutable objects are not visible yet. Leave the original
-		// generation and all of its inputs intact for the next attempt.
-		for _, ref := range refs {
-			_ = os.Remove(filepath.Join(dir, ref.Path))
-		}
+		// Release only THIS build's pending pins before coordinated cleanup while
+		// atomically transferring reserved slots and ownership pins.
+		created := pendingOutputScopeFromContext(ctx).ReleaseForCleanup()
+		reclaimUnreferencedBuiltOutputs(dir, manifest, created...)
 		return HistoryCompactionResult{}, err
 	}
 	outer.setPhase(historyCompactionOuterIntegrate)
-	var stagingBinding *historyStagingRetentionBinding
-	if historyCfg.Dataset == SegmentDatasetStateDomainChange {
-		if bound, present := historyStagingRetentionFor(dir); present {
-			// Only the short publication/rebind phase excludes new snapshot
-			// captures. The expensive merge build above admits readers.
-			releasePublication, err := bound.publication.acquireWrite(ctx)
-			if err != nil {
-				return HistoryCompactionResult{}, err
+	manifestPublished := false
+	if err := func() error {
+		var stagingBinding *historyStagingRetentionBinding
+		if historyCfg.Dataset == SegmentDatasetStateDomainChange {
+			if bound, present := historyStagingRetentionFor(dir); present {
+				// Only the short publication/rebind phase excludes new snapshot
+				// captures. The expensive merge build above admits readers.
+				releasePublication, err := bound.publication.acquireWrite(ctx)
+				if err != nil {
+					return err
+				}
+				defer releasePublication()
+				bound.mu.Lock()
+				defer bound.mu.Unlock()
+				if !bound.ready {
+					return errors.New("snapshots: history staging cold dependencies not reconciled")
+				}
+				stagingBinding = bound
 			}
-			defer releasePublication()
-			bound.mu.Lock()
-			defer bound.mu.Unlock()
-			if !bound.ready {
-				return HistoryCompactionResult{}, errors.New("snapshots: history staging cold dependencies not reconciled")
-			}
-			stagingBinding = bound
 		}
-	}
-	mergedManifest, err := NewAggregator(dir).Integrate(selection.fromTxNum, selection.toTxNum, refs)
-	if err != nil {
+		if hook := testBeforeCompactionIntegrateHook; hook != nil {
+			hook(dir)
+		}
+		prevStagingReady := false
+		_, err := NewAggregator(dir).integrateWithPhysicalCheckCoordinatedAndSync(
+			selection.fromTxNum,
+			selection.toTxNum,
+			refs,
+			syncDir,
+			stagingBinding != nil,
+			func(current *Manifest) error {
+				// Reject if a first-time staging binding appeared after our
+				// pre-lock check so compaction never publishes unreconciled state.
+				if historyCfg.Dataset == SegmentDatasetStateDomainChange && stagingBinding == nil && historyStagingColdRetentionActive(dir) {
+					return errors.New("snapshots: history staging cold binding registered concurrently during compaction")
+				}
+				if err := validateHistoryCompactionTarget(manifest, current, historyCfg.Dataset, selection, refs); err != nil {
+					return err
+				}
+				// Mark staging cold dependencies unready while holding
+				// bound.mu -> manifestPublicationMu before manifest rename so
+				// uncertain post-rename failures (or panics) fail closed;
+				// definitive pre-rename failures restore prevStagingReady below.
+				if stagingBinding != nil {
+					prevStagingReady = stagingBinding.ready
+					stagingBinding.setReadyLocked(false)
+				}
+				return nil
+			},
+			func(mergedManifest *Manifest) error {
+				manifestPublished = true
+				// Drop only performance hints after publication, independently of GC/rebind.
+				if sharedCosts != nil {
+					sharedCosts.forgetRetired(selection.candidates)
+				}
+				if stagingBinding != nil {
+					if err := reconcileHistoryStagingColdDependencies(ctx, dir, mergedManifest, stagingBinding.manager); err != nil {
+						return fmt.Errorf("snapshots: merged manifest published but staging cold rebind pending: %w", err)
+					}
+					ready, isoErr := stagingBinding.verifyReadyForManifest(ctx, mergedManifest)
+					if isoErr != nil || !ready {
+						stagingBinding.setReadyLocked(false)
+						if isoErr != nil {
+							return fmt.Errorf("snapshots: merged manifest failed staging readiness verification: %w", isoErr)
+						}
+						return errors.New("snapshots: merged manifest lost reset cold isolation")
+					}
+					stagingBinding.setReadyLocked(true)
+				}
+				return nil
+			},
+		)
+		if err != nil {
+			if stagingBinding != nil && prevStagingReady && !manifestPublished && !isManifestPostRenameSyncError(err) {
+				stagingBinding.setReadyLocked(prevStagingReady)
+			}
+			return err
+		}
+		return nil
+	}(); err != nil {
+		if !manifestPublished && !isManifestPostRenameSyncError(err) {
+			created := pendingOutputScopeFromContext(ctx).ReleaseForCleanup()
+			reclaimUnreferencedBuiltOutputs(dir, manifest, created...)
+		} else {
+			releasePending()
+		}
 		return HistoryCompactionResult{}, err
-	}
-	// Drop only performance hints after publication, independently of GC/rebind.
-	if sharedCosts != nil {
-		sharedCosts.forgetRetired(selection.candidates)
-	}
-	if stagingBinding != nil {
-		stagingBinding.ready = false // publication is invisible until durable rebind
-		if err := reconcileHistoryStagingColdDependencies(ctx, dir, mergedManifest, stagingBinding.manager); err != nil {
-			return HistoryCompactionResult{}, fmt.Errorf("snapshots: merged manifest published but staging cold rebind pending: %w", err)
-		}
-		stagingBinding.ready, err = stagingBinding.resetColdIsolated(mergedManifest)
-		if err != nil || !stagingBinding.ready {
-			return HistoryCompactionResult{}, errors.New("snapshots: merged manifest lost reset cold isolation")
-		}
 	}
 
 	result := HistoryCompactionResult{
@@ -417,7 +508,7 @@ func CompactHistoryDomainContext(ctx context.Context, dir string, dataset Segmen
 	}
 	outer.setPhase(historyCompactionOuterCleanup)
 	if cfg.DeleteObsolete {
-		if err := deleteObsoleteHistoryCompactionFiles(dir, selection.candidates, refs); err != nil {
+		if err := deleteObsoleteHistoryCompactionFilesWithSync(dir, selection.candidates, refs, syncDir); err != nil {
 			return result, err
 		}
 	}
@@ -1089,75 +1180,362 @@ func historySegmentsAreContiguous(prev, next SegmentRef) bool {
 }
 
 func deleteObsoleteHistoryCompactionFiles(dir string, candidates []historyCompactionCandidate, newRefs []SegmentRef) error {
+	return deleteObsoleteHistoryCompactionFilesWithSync(dir, candidates, newRefs, syncSnapshotDir)
+}
+
+func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []historyCompactionCandidate, newRefs []SegmentRef, syncDir func(string) error) error {
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
+	}
 	binding, staging := historyStagingRetentionFor(dir)
-	if staging && !binding.ready {
-		return nil
+	if staging {
+		binding.mu.Lock()
+		defer binding.mu.Unlock()
+		if !binding.ready {
+			return nil
+		}
 	}
 	release, ok := tryHistoryRetirement()
 	if !ok {
 		return nil // retired metadata retains the files for a later GC pass
 	}
 	defer release()
-	keep := make(map[string]struct{}, len(newRefs))
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+	canonRoot, err := resolveSnapshotRootStrict(dir)
+	if err != nil {
+		return err
+	}
+	if !staging && historyStagingColdRetentionActive(canonRoot) {
+		return nil
+	}
+	rootInfo, rootErr := os.Lstat(canonRoot)
+	if rootErr != nil {
+		return rootErr
+	}
+	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("snapshots: snapshot root %q is not a physical directory", canonRoot)
+	}
+	manifestInfoBefore, me := os.Lstat(filepath.Join(canonRoot, ManifestFile))
+	if me != nil {
+		return me
+	}
+	manifestBeforeFP := snapshotFileFingerprint(manifestInfoBefore)
+	manifest, err := loadProductionManifestReadOnly(canonRoot)
+	if err != nil {
+		return err
+	}
+	// Capture candidate physical paths and original fingerprints BEFORE syncDir
+	// so a same-size replacement or external tier symlink redirect occurring
+	// during syncDir cannot be adopted as the deletion target.
+	type preSyncTarget struct {
+		normRel  string
+		physPath string
+		fp       verifiedSnapshotFileFingerprint
+		exists   bool
+	}
+	preSyncTargets := make(map[string]preSyncTarget, len(candidates)*3)
+	for _, candidate := range candidates {
+		for _, ref := range append([]SegmentRef{candidate.history}, candidate.companions...) {
+			if ref.Path == "" {
+				continue
+			}
+			if _, seen := preSyncTargets[ref.Path]; seen {
+				continue
+			}
+			normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
+			if pathErr != nil {
+				return fmt.Errorf("snapshots: validate obsolete segment %q before sync: %w", ref.Path, pathErr)
+			}
+			info, statErr := os.Lstat(physPath)
+			if os.IsNotExist(statErr) {
+				preSyncTargets[ref.Path] = preSyncTarget{normRel: normRel, physPath: physPath, exists: false}
+				continue
+			}
+			if statErr != nil {
+				return fmt.Errorf("snapshots: stat obsolete segment %q before sync: %w", ref.Path, statErr)
+			}
+			if !info.Mode().IsRegular() || (ref.Size > 0 && uint64(info.Size()) != ref.Size) {
+				preSyncTargets[ref.Path] = preSyncTarget{normRel: normRel, physPath: physPath, exists: false}
+				continue
+			}
+			preSyncTargets[ref.Path] = preSyncTarget{
+				normRel:  normRel,
+				physPath: physPath,
+				fp:       snapshotFileFingerprint(info),
+				exists:   true,
+			}
+		}
+	}
+
+	if err := syncDir(canonRoot); err != nil {
+		return err
+	}
+	if err := syncPublishedSnapshotManifestsDir(canonRoot); err != nil {
+		return fmt.Errorf("snapshots: sync published manifests before compaction cleanup: %w", err)
+	}
+	if curCanon, rErr := resolveSnapshotRootStrict(dir); rErr != nil || curCanon != canonRoot {
+		return nil
+	}
+	if curRoot, rErr := os.Lstat(canonRoot); rErr != nil || !curRoot.IsDir() || curRoot.Mode()&os.ModeSymlink != 0 || !os.SameFile(rootInfo, curRoot) {
+		return nil
+	}
+	if manifestInfoAfter, mErr := os.Lstat(filepath.Join(canonRoot, ManifestFile)); mErr != nil || !snapshotFileIdentityMatches(manifestBeforeFP, snapshotFileFingerprint(manifestInfoAfter)) {
+		return nil
+	}
+	if hasPendingSnapshotBuild(canonRoot) {
+		return nil
+	}
+	keep := make(map[string]struct{}, len(manifest.Segments)+len(newRefs))
+	keepPhys := make(map[string]struct{}, len(manifest.Segments)+len(newRefs))
+	keepByBase := make(map[string][]os.FileInfo, len(manifest.Segments)+len(newRefs))
+	keepDirCache := make(map[string]string, 8)
+	var allBindings []protectedManifestDirBinding
+	addKeep := func(ref SegmentRef) error {
+		if ref.Path == "" {
+			return nil
+		}
+		keep[ref.Path] = struct{}{}
+		phys, leafInfo, physErr := resolveRefPhysicalPathStrictCachedWithInfo(canonRoot, ref.Path, keepDirCache, &allBindings)
+		if physErr != nil {
+			return fmt.Errorf("snapshots: resolve active segment %q before compaction cleanup: %w", ref.Path, physErr)
+		}
+		keepPhys[phys] = struct{}{}
+		if leafInfo != nil {
+			base := protectedManifestBaseKey(ref.Path)
+			keepByBase[base] = append(keepByBase[base], leafInfo)
+		}
+		return nil
+	}
+	for _, ref := range manifest.Segments {
+		if err := addKeep(ref); err != nil {
+			return err
+		}
+	}
 	for _, ref := range newRefs {
-		if ref.Path != "" {
-			keep[ref.Path] = struct{}{}
+		if err := addKeep(ref); err != nil {
+			return err
 		}
 	}
 	// A published immutable manifest is an active downloader lease even after
 	// the live manifest has retired its input segments. Compaction may unlink
 	// only files that are absent from every retained catalog generation; the
 	// regular retired-file pass reclaims them after the lease grace expires.
-	published, err := LoadPublishedSnapshotManifests(dir)
+	published, err := LoadPublishedSnapshotManifests(canonRoot)
 	if err != nil {
 		return fmt.Errorf("snapshots: load published manifest leases before compaction cleanup: %w", err)
 	}
 	for _, generation := range published {
 		for _, ref := range generation.Manifest.Segments {
-			keep[ref.Path] = struct{}{}
+			if err := addKeep(ref); err != nil {
+				return err
+			}
 		}
 	}
 	var retiredIDs map[string][32]byte
+	var stateHistoryPhysIDs map[string][][32]byte
+	var stateHistoryPhysUnknown map[string]bool
 	if staging {
-		manifest, err := LoadProductionManifest(dir)
-		if err != nil {
-			return err
-		}
 		retiredIDs, _, err = retiredHistoryStagingTrios(manifest)
 		if err != nil {
 			return err
 		}
-	}
-	for _, candidate := range candidates {
-		for _, ref := range append([]SegmentRef{candidate.history}, candidate.companions...) {
-			if _, ok := keep[ref.Path]; ok {
-				continue
-			}
-			if staging && ref.NormalizedDataset() == SegmentDatasetStateDomainChange {
-				id, known := retiredIDs[ref.Path]
-				if !known {
-					continue
+		stateHistoryPhysIDs = make(map[string][][32]byte)
+		stateHistoryPhysUnknown = make(map[string]bool)
+		for _, ref := range manifest.Retired {
+			if ref.NormalizedDataset() == SegmentDatasetStateDomainChange && (ref.Kind == SegmentHistory || ref.Kind == SegmentInverted || ref.Kind == SegmentAccessor) {
+				phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, keepDirCache, &allBindings)
+				if physErr != nil {
+					return fmt.Errorf("snapshots: resolve retired staged segment %q before compaction cleanup: %w", ref.Path, physErr)
 				}
-				removed, err := binding.manager.WithColdGCLease(id, func() error {
-					if err := os.Remove(filepath.Join(dir, ref.Path)); err != nil && !os.IsNotExist(err) {
-						return err
+				if id, known := retiredIDs[ref.Path]; known {
+					dup := false
+					for _, existing := range stateHistoryPhysIDs[phys] {
+						if existing == id {
+							dup = true
+							break
+						}
 					}
-					return nil
-				})
-				if err != nil {
-					return fmt.Errorf("snapshots: remove obsolete segment %q: %w", ref.Path, err)
+					if !dup {
+						stateHistoryPhysIDs[phys] = append(stateHistoryPhysIDs[phys], id)
+					}
+				} else {
+					stateHistoryPhysUnknown[phys] = true
 				}
-				if !removed {
-					continue
-				}
-				continue
-			}
-			if err := os.Remove(filepath.Join(dir, ref.Path)); err != nil && !os.IsNotExist(err) {
-				return fmt.Errorf("snapshots: remove obsolete segment %q: %w", ref.Path, err)
 			}
 		}
 	}
-	return nil
+	deletedDirs := make(map[string]struct{})
+	deletedDirInfos := make(map[string]os.FileInfo)
+	recordDeletedDirs := func(normRel, physPath string) {
+		physDir := filepath.Clean(filepath.Dir(physPath))
+		logDir := filepath.Clean(filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(normRel))))
+		for _, d := range []string{physDir, logDir} {
+			deletedDirs[d] = struct{}{}
+			if _, ok := deletedDirInfos[d]; !ok {
+				if st, stErr := os.Lstat(d); stErr == nil && st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
+					deletedDirInfos[d] = st
+				}
+			}
+		}
+	}
+	verifyBeforeRemove := func(relPath, normRel, wantPhys string, wantFP verifiedSnapshotFileFingerprint) bool {
+		if hook := testAfterEvictBeforeRemoveHook; hook != nil {
+			hook(canonRoot, normRel, wantPhys)
+		}
+		if curCanon, rErr := resolveSnapshotRootStrict(dir); rErr != nil || curCanon != canonRoot {
+			return false
+		}
+		if curRoot, rErr := os.Lstat(canonRoot); rErr != nil || !curRoot.IsDir() || curRoot.Mode()&os.ModeSymlink != 0 || !os.SameFile(rootInfo, curRoot) {
+			return false
+		}
+		if curManifest, mErr := os.Lstat(filepath.Join(canonRoot, ManifestFile)); mErr != nil || !snapshotFileIdentityMatches(manifestBeforeFP, snapshotFileFingerprint(curManifest)) {
+			return false
+		}
+		dirsOK, dirErr := verifySnapshotDirBindings(canonRoot, allBindings)
+		if dirErr != nil || !dirsOK {
+			return false
+		}
+		_, _, curPhys, pathErr := resolveValidatedSnapshotPath(canonRoot, relPath)
+		if pathErr != nil || curPhys != wantPhys {
+			return false
+		}
+		curInfo, statErr := os.Lstat(wantPhys)
+		if statErr != nil || !curInfo.Mode().IsRegular() {
+			return false
+		}
+		if fileInfoMatchesAny(curInfo, keepByBase[protectedManifestBaseKey(normRel)]) {
+			return false
+		}
+		return snapshotFileIdentityMatches(wantFP, snapshotFileFingerprint(curInfo))
+	}
+	var loopErr error
+	for _, candidate := range candidates {
+		if loopErr != nil {
+			break
+		}
+		for _, ref := range append([]SegmentRef{candidate.history}, candidate.companions...) {
+			if ref.Path == "" {
+				continue
+			}
+			if _, ok := keep[ref.Path]; ok {
+				continue
+			}
+			pre, hasPre := preSyncTargets[ref.Path]
+			if !hasPre || !pre.exists {
+				continue
+			}
+			normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
+			if pathErr != nil {
+				loopErr = fmt.Errorf("snapshots: validate obsolete segment %q before remove: %w", ref.Path, pathErr)
+				break
+			}
+			if physPath != pre.physPath {
+				continue
+			}
+			if _, ok := keepPhys[physPath]; ok {
+				continue
+			}
+			afterSyncInfo, statErr := os.Lstat(physPath)
+			if os.IsNotExist(statErr) {
+				continue
+			}
+			if statErr != nil {
+				loopErr = fmt.Errorf("snapshots: stat obsolete segment %q before remove: %w", ref.Path, statErr)
+				break
+			}
+			if !afterSyncInfo.Mode().IsRegular() || (ref.Size > 0 && uint64(afterSyncInfo.Size()) != ref.Size) {
+				continue
+			}
+			if !snapshotFileIdentityMatches(pre.fp, snapshotFileFingerprint(afterSyncInfo)) {
+				continue
+			}
+			if fileInfoMatchesAny(afterSyncInfo, keepByBase[protectedManifestBaseKey(normRel)]) {
+				continue
+			}
+			beforeFP := pre.fp
+			if err := func() error {
+				endDelete, canDelete := beginPendingOutputDelete(canonRoot, normRel)
+				if !canDelete {
+					return nil
+				}
+				defer endDelete()
+				if staging && (ref.NormalizedDataset() == SegmentDatasetStateDomainChange || len(stateHistoryPhysIDs[physPath]) > 0 || stateHistoryPhysUnknown[physPath]) {
+					if stateHistoryPhysUnknown[physPath] {
+						return nil
+					}
+					ids := append([][32]byte(nil), stateHistoryPhysIDs[physPath]...)
+					if ref.NormalizedDataset() == SegmentDatasetStateDomainChange {
+						id, known := retiredIDs[ref.Path]
+						if !known {
+							return nil
+						}
+						dup := false
+						for _, existing := range ids {
+							if existing == id {
+								dup = true
+								break
+							}
+						}
+						if !dup {
+							ids = append(ids, id)
+						}
+					}
+					if len(ids) == 0 {
+						return nil
+					}
+					var unlinked bool
+					removed, err := withColdGCLeases(binding.manager, ids, func() error {
+						finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
+						defer finishEvict()
+						if !verifyBeforeRemove(ref.Path, normRel, physPath, beforeFP) {
+							return nil
+						}
+						recordDeletedDirs(normRel, physPath)
+						if err := os.Remove(physPath); err != nil {
+							if os.IsNotExist(err) {
+								return nil
+							}
+							return err
+						}
+						unlinked = true
+						return nil
+					})
+					if err != nil {
+						return fmt.Errorf("snapshots: remove obsolete segment %q: %w", ref.Path, err)
+					}
+					if removed && unlinked {
+						recordDeletedDirs(normRel, physPath)
+					}
+					return nil
+				}
+				finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
+				defer finishEvict()
+				if !verifyBeforeRemove(ref.Path, normRel, physPath, beforeFP) {
+					return nil
+				}
+				recordDeletedDirs(normRel, physPath)
+				if err := os.Remove(physPath); err != nil {
+					if os.IsNotExist(err) {
+						return nil
+					}
+					return fmt.Errorf("snapshots: remove obsolete segment %q: %w", ref.Path, err)
+				}
+				return nil
+			}(); err != nil {
+				loopErr = err
+				break
+			}
+		}
+	}
+	if _, syncErr := flushDeletedDirsWithSyncTracking(canonRoot, deletedDirs, deletedDirInfos, syncDir); syncErr != nil {
+		wrappedSync := fmt.Errorf("snapshots: sync compaction cleanup directory: %w", syncErr)
+		if loopErr != nil {
+			return errors.Join(loopErr, wrappedSync)
+		}
+		return wrappedSync
+	}
+	return loopErr
 }
 
 func nonZeroSegmentRefs(refs ...SegmentRef) []SegmentRef {
@@ -1168,4 +1546,84 @@ func nonZeroSegmentRefs(refs ...SegmentRef) []SegmentRef {
 		}
 	}
 	return out
+}
+
+func normalizedCompactionSegmentKey(ref SegmentRef) SegmentRef {
+	ref.Dataset = ref.normalizedDataset()
+	return ref
+}
+
+// validateHistoryCompactionTarget verifies under manifestPublicationMu that
+// every selected history trio is still active in current, the staging reset
+// epoch and chain identity have not drifted, and no concurrent wider or
+// overlapping replacement of the target kinds exists in [fromTxNum, toTxNum].
+func validateHistoryCompactionTarget(baseManifest, current *Manifest, dataset SegmentDataset, selection historyCompactionSelection, replacementRefs []SegmentRef) error {
+	if current == nil {
+		return errors.New("snapshots: history compaction target manifest disappeared before publication")
+	}
+	if baseManifest != nil {
+		if current.HistoryStagingResetEpoch != baseManifest.HistoryStagingResetEpoch {
+			return fmt.Errorf("snapshots: history compaction staging reset epoch changed concurrently (%d -> %d)", baseManifest.HistoryStagingResetEpoch, current.HistoryStagingResetEpoch)
+		}
+		if baseManifest.Chain != nil {
+			if current.Chain == nil {
+				return errors.New("snapshots: history compaction chain identity cleared concurrently")
+			}
+			want := *baseManifest.Chain
+			got := *current.Chain
+			normalizeChainIdentity(&want)
+			normalizeChainIdentity(&got)
+			if want != got {
+				return fmt.Errorf("snapshots: history compaction chain identity changed concurrently at generation %d", current.Generation)
+			}
+		}
+	}
+	activeSet := make(map[SegmentRef]struct{}, len(current.Segments))
+	for _, ref := range current.Segments {
+		activeSet[normalizedCompactionSegmentKey(ref)] = struct{}{}
+	}
+	selectedSet := make(map[SegmentRef]struct{}, len(selection.candidates)*3)
+	replacedKinds := map[SegmentKind]struct{}{SegmentHistory: {}}
+	for _, ref := range replacementRefs {
+		if ref.Kind != "" {
+			replacedKinds[ref.Kind] = struct{}{}
+		}
+	}
+	for _, candidate := range selection.candidates {
+		hKey := normalizedCompactionSegmentKey(candidate.history)
+		if _, ok := activeSet[hKey]; !ok {
+			return fmt.Errorf("snapshots: history compaction source %q [%d,%d] no longer active at manifest generation %d",
+				candidate.history.Path, candidate.history.FromTxNum, candidate.history.ToTxNum, current.Generation)
+		}
+		selectedSet[hKey] = struct{}{}
+		replacedKinds[hKey.Kind] = struct{}{}
+		for _, comp := range candidate.companions {
+			cKey := normalizedCompactionSegmentKey(comp)
+			if _, ok := activeSet[cKey]; !ok {
+				return fmt.Errorf("snapshots: history compaction companion %q [%d,%d] no longer active at manifest generation %d",
+					comp.Path, comp.FromTxNum, comp.ToTxNum, current.Generation)
+			}
+			selectedSet[cKey] = struct{}{}
+			replacedKinds[cKey.Kind] = struct{}{}
+		}
+	}
+	targetDataset := dataset
+	if targetDataset == "" {
+		targetDataset = SegmentDatasetStateDomainChange
+	}
+	for _, ref := range current.Segments {
+		if ref.normalizedDataset() != targetDataset {
+			continue
+		}
+		if _, isTargetKind := replacedKinds[ref.Kind]; !isTargetKind {
+			continue
+		}
+		if ref.FromTxNum <= selection.toTxNum && ref.ToTxNum >= selection.fromTxNum {
+			if _, selected := selectedSet[normalizedCompactionSegmentKey(ref)]; !selected {
+				return fmt.Errorf("snapshots: active history segment %q [%d,%d] overlaps compaction range [%d,%d] concurrently at manifest generation %d",
+					ref.Path, ref.FromTxNum, ref.ToTxNum, selection.fromTxNum, selection.toTxNum, current.Generation)
+			}
+		}
+	}
+	return nil
 }

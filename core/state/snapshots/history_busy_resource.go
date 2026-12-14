@@ -77,6 +77,7 @@ func (r *Runner) armHistoryObservation(result *PassResult, now time.Time, recove
 func (r *Runner) CancelBusyHistoryObservation() {
 	if r != nil {
 		r.busyHistoryObservationPending.Store(0)
+		r.clearCancelledPendingLatest()
 	}
 }
 

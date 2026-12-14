@@ -579,12 +579,30 @@ func compactStateDomainChangeReferenceHistoryProjectionContext(ctx context.Conte
 	if err != nil {
 		return nil, err
 	}
-	seg, err := publishStateDomainChangeBinaryFinal(dir, ref, output, size, checksum, true)
+	var seg, idx, accessor SegmentRef
+	localPending := newPendingOutputScope(dir)
+	endBuild := beginPendingSnapshotBuild(dir)
+	published := false
+	defer func() {
+		endBuild()
+		if published {
+			localPending.Release()
+			return
+		}
+		created := localPending.ReleaseForCleanup()
+		queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, nil, created...)
+	}()
+
+	localCtx := withExistingPendingOutputScope(ctx, localPending)
+	seg, err = publishStateDomainChangeBinaryFinalContext(localCtx, dir, ref, output, size, checksum, true)
+	localPending.PinRefs(seg)
 	if err != nil {
 		return nil, err
 	}
 	progress.setPhase(historyCompactionPhaseBuildAccessor)
-	idx, accessor, _, err := finalizeStateDomainChangeBinaryCompanionsV6Context(ctx, dir, seg, index, indexName, v6, total)
+	idx, accessor, _, err = finalizeStateDomainChangeBinaryCompanionsV6Context(localCtx, dir, seg, index, indexName, v6, total)
+	localPending.PinRefs(idx, accessor)
+	endBuild()
 	if err != nil {
 		return nil, err
 	}
@@ -594,5 +612,7 @@ func compactStateDomainChangeReferenceHistoryProjectionContext(ctx context.Conte
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
+	handoffPendingOutputsToContext(ctx, dir, localPending, seg, accessor, idx)
+	published = true
 	return []SegmentRef{seg, accessor, idx}, nil
 }

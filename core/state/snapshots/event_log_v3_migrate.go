@@ -4,7 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sync"
 )
+
+// testBeforeMigrateV4PublishHook is a test-only seam invoked after V4 migration
+// finishes building and verifying outputs and immediately before
+// integrateWithManifestValidated acquires manifestPublicationMu.
+var testBeforeMigrateV4PublishHook func(dir string)
 
 const (
 	eventLogV4MigrationMaxSourceSegments = 64
@@ -80,8 +86,20 @@ func MigrateEventLogsV4(dir string, opts EventLogV4MigrationOptions) (*EventLogV
 	if err != nil {
 		return nil, err
 	}
-	defer release()
-	v4Ref, err := buildAnchoredEventLogV4FromReader(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock)
+	releaseOnce := sync.OnceFunc(release)
+	pending := newPendingOutputScope(dir)
+	keepOutputs := false
+	defer func() {
+		if keepOutputs {
+			pending.Release()
+			releaseOnce()
+			return
+		}
+		created := pending.ReleaseForCleanup()
+		releaseOnce()
+		reclaimUnreferencedBuiltOutputs(dir, manifest, created...)
+	}()
+	v4Ref, err := buildAnchoredEventLogV4FromReaderWithScope(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, pending)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +110,7 @@ func MigrateEventLogsV4(dir string, opts EventLogV4MigrationOptions) (*EventLogV
 			return nil, fmt.Errorf("snapshots: cannot preserve crossing event-log-index: %w", err)
 		}
 	} else {
-		indexRef, err = writeFreshEventLogV4Index(dir, v4Ref, EventLogIndexSegmentPath(fromBlock, toBlock))
+		indexRef, err = writeFreshEventLogV4IndexWithScope(dir, v4Ref, EventLogIndexSegmentPath(fromBlock, toBlock), pending)
 		if err != nil {
 			return nil, err
 		}
@@ -129,17 +147,29 @@ func MigrateEventLogsV4(dir string, opts EventLogV4MigrationOptions) (*EventLogV
 	if err != nil {
 		return nil, err
 	}
+	// All new V4 outputs built, synced, and verified cleanly; from here on
+	// outputs are intentionally kept (both for dry-run !opts.Publish and for
+	// safe rerun after concurrent manifest change during publication).
+	keepOutputs = true
 	if !opts.Publish {
 		return result, nil
 	}
-	current, err := LoadProductionManifest(dir)
-	if err != nil {
-		return nil, err
+	if hook := testBeforeMigrateV4PublishHook; hook != nil {
+		hook(dir)
 	}
-	if current.Generation != manifest.Generation || !reflect.DeepEqual(current.Segments, manifest.Segments) {
-		return nil, fmt.Errorf("snapshots: production manifest changed during V4 build (started generation %d, now %d); immutable outputs were left unreferenced and the migration is safe to rerun", manifest.Generation, current.Generation)
-	}
-	published, err := NewAggregator(dir).integrateWithManifest(fromBlock, toBlock, publishRefs, current)
+	// Pass (0, 0) for state-history visibility so migration preserves the
+	// reconciled manifest's VisibleTxStart/VisibleTxEnd instead of fabricating
+	// state coverage on event-only manifests.
+	published, err := NewAggregator(dir).integrateWithManifestValidated(0, 0, publishRefs, manifest, func(current *Manifest) error {
+		if current == nil || current.Generation != manifest.Generation || !reflect.DeepEqual(current.Segments, manifest.Segments) {
+			curGen := uint64(0)
+			if current != nil {
+				curGen = current.Generation
+			}
+			return fmt.Errorf("snapshots: production manifest changed during V4 build (started generation %d, now %d); immutable outputs were left unreferenced and the migration is safe to rerun", manifest.Generation, curGen)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}

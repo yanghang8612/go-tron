@@ -76,21 +76,48 @@ type HTTPServerConfig struct {
 // mutable build files, temporary ETL files, or retired unleased segments.
 // net/http's ServeContent path provides exact HTTP Range support used by the
 // resumable bootstrap downloader.
+const defaultHTTPServerForceRefreshCooldown = time.Second
+
+type httpRegistryRefreshFlight struct {
+	done       chan struct{}
+	catalogMod fileModIdentity
+	publishMod fileModIdentity
+	registry   map[string]string
+	err        error
+}
+
 type HTTPServer struct {
 	cfg        HTTPServerConfig
 	httpServer *http.Server
 	listener   net.Listener
 
-	registryMu sync.Mutex
-	registry   map[string]string
-	catalogMod fileModIdentity
-	publishMod fileModIdentity
+	registryMu           sync.Mutex
+	registry             map[string]string
+	lastErr              error
+	catalogMod           fileModIdentity
+	publishMod           fileModIdentity
+	lastRefresh          time.Time
+	refreshFlight        *httpRegistryRefreshFlight
+	forceRefreshCooldown time.Duration
+	nowFn                func() time.Time
+	loadRegistryFn       func(dir string, hasCatalog bool) (map[string]string, error)
 }
 
 type fileModIdentity struct {
 	exists bool
 	size   int64
 	mtime  int64
+	info   os.FileInfo
+}
+
+func fileModIdentityEqual(a, b fileModIdentity) bool {
+	if a.exists != b.exists {
+		return false
+	}
+	if !a.exists {
+		return true
+	}
+	return a.size == b.size && a.mtime == b.mtime && os.SameFile(a.info, b.info)
 }
 
 func NewHTTPServer(cfg HTTPServerConfig) *HTTPServer {
@@ -189,9 +216,11 @@ func (s *HTTPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	checksum, ok := registry[rel]
 	if !ok {
-		// A catalog may have switched between the cheap metadata check and this
-		// lookup. Force one refresh before returning a stable 404.
-		registry, err = s.refreshRegistry(true)
+		// Re-check disk metadata immediately (serving newly published catalogs
+		// promptly when stat identity changed), while coalescing and rate-limiting
+		// forced disk+SHA-256 reloads when metadata is unchanged to prevent 404
+		// amplification storms.
+		registry, err = s.refreshRegistryOnMiss()
 		if err != nil {
 			http.Error(w, "snapshot publication unavailable", http.StatusServiceUnavailable)
 			return
@@ -224,28 +253,117 @@ func (s *HTTPServer) servePublishedFile(w http.ResponseWriter, r *http.Request, 
 	http.ServeFile(w, r, abs)
 }
 
+func (s *HTTPServer) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
+}
+
+func (s *HTTPServer) forceRefreshInterval() time.Duration {
+	if s.forceRefreshCooldown > 0 {
+		return s.forceRefreshCooldown
+	}
+	return defaultHTTPServerForceRefreshCooldown
+}
+
+func (s *HTTPServer) loadRegistry(hasCatalog bool) (map[string]string, error) {
+	if s.loadRegistryFn != nil {
+		return s.loadRegistryFn(s.cfg.Dir, hasCatalog)
+	}
+	return loadPublishedHTTPRegistry(s.cfg.Dir, hasCatalog)
+}
+
 func (s *HTTPServer) refreshRegistry(force bool) (map[string]string, error) {
-	s.registryMu.Lock()
-	defer s.registryMu.Unlock()
-	catalogMod, err := snapshotFileModIdentity(filepath.Join(s.cfg.Dir, SnapshotCatalogFile))
-	if err != nil {
-		return nil, err
+	return s.refreshRegistryMode(force, false)
+}
+
+func (s *HTTPServer) refreshRegistryOnMiss() (map[string]string, error) {
+	return s.refreshRegistryMode(false, true)
+}
+
+func (s *HTTPServer) refreshRegistryMode(force, onMiss bool) (map[string]string, error) {
+	for {
+		catalogMod, err := snapshotFileModIdentity(filepath.Join(s.cfg.Dir, SnapshotCatalogFile))
+		if err != nil {
+			return nil, err
+		}
+		publishMod, err := snapshotFileModIdentity(filepath.Join(s.cfg.Dir, SnapshotPublishedDir))
+		if err != nil {
+			return nil, err
+		}
+
+		s.registryMu.Lock()
+		hasState := s.registry != nil || s.lastErr != nil
+		unchanged := hasState && fileModIdentityEqual(catalogMod, s.catalogMod) && fileModIdentityEqual(publishMod, s.publishMod)
+		if unchanged && !force {
+			if s.lastErr != nil {
+				if !s.lastRefresh.IsZero() && s.now().Sub(s.lastRefresh) < s.forceRefreshInterval() {
+					cachedErr := s.lastErr
+					s.registryMu.Unlock()
+					return nil, cachedErr
+				}
+			} else if !onMiss || (!s.lastRefresh.IsZero() && s.now().Sub(s.lastRefresh) < s.forceRefreshInterval()) {
+				reg := s.registry
+				s.registryMu.Unlock()
+				return reg, nil
+			}
+		}
+		if flight := s.refreshFlight; flight != nil {
+			s.registryMu.Unlock()
+			<-flight.done
+			if !force && fileModIdentityEqual(catalogMod, flight.catalogMod) && fileModIdentityEqual(publishMod, flight.publishMod) {
+				if flight.err != nil {
+					return nil, flight.err
+				}
+				return flight.registry, nil
+			}
+			force = false
+			continue
+		}
+		flight := &httpRegistryRefreshFlight{
+			done:       make(chan struct{}),
+			catalogMod: catalogMod,
+			publishMod: publishMod,
+		}
+		s.refreshFlight = flight
+		s.registryMu.Unlock()
+
+		var (
+			registry map[string]string
+			loadErr  error
+			finished bool
+		)
+		func() {
+			defer func() {
+				s.registryMu.Lock()
+				if finished {
+					flight.registry = registry
+					flight.err = loadErr
+					if loadErr == nil {
+						s.registry = registry
+						s.lastErr = nil
+					} else {
+						s.registry = nil
+						s.lastErr = loadErr
+					}
+					s.catalogMod = catalogMod
+					s.publishMod = publishMod
+					s.lastRefresh = s.now()
+				} else {
+					flight.err = errors.New("snapshots: HTTP registry refresh panicked")
+				}
+				if s.refreshFlight == flight {
+					s.refreshFlight = nil
+				}
+				close(flight.done)
+				s.registryMu.Unlock()
+			}()
+			registry, loadErr = s.loadRegistry(catalogMod.exists)
+			finished = true
+		}()
+		return registry, loadErr
 	}
-	publishMod, err := snapshotFileModIdentity(filepath.Join(s.cfg.Dir, SnapshotPublishedDir))
-	if err != nil {
-		return nil, err
-	}
-	if !force && s.registry != nil && catalogMod == s.catalogMod && publishMod == s.publishMod {
-		return s.registry, nil
-	}
-	registry, err := loadPublishedHTTPRegistry(s.cfg.Dir, catalogMod.exists)
-	if err != nil {
-		return nil, err
-	}
-	s.registry = registry
-	s.catalogMod = catalogMod
-	s.publishMod = publishMod
-	return s.registry, nil
 }
 
 func loadPublishedHTTPRegistry(dir string, hasCatalog bool) (map[string]string, error) {
@@ -328,5 +446,5 @@ func snapshotFileModIdentity(path string) (fileModIdentity, error) {
 	if err != nil {
 		return fileModIdentity{}, err
 	}
-	return fileModIdentity{exists: true, size: info.Size(), mtime: info.ModTime().UnixNano()}, nil
+	return fileModIdentity{exists: true, size: info.Size(), mtime: info.ModTime().UnixNano(), info: info}, nil
 }

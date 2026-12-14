@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -85,6 +87,13 @@ func BuildStateDomainChangeHistorySegmentsFromDBByBlockRangeReadContext(ctx cont
 }
 
 func buildStateDomainChangeHistorySegmentsFromDB(db ethdb.Iteratee, dir string, fromTxNum, toTxNum uint64, relPath string, blockRange *stateDomainChangeHistoryBlockRange) ([]SegmentRef, error) {
+	return buildStateDomainChangeHistorySegmentsFromDBContext(context.Background(), db, dir, fromTxNum, toTxNum, relPath, blockRange)
+}
+
+func buildStateDomainChangeHistorySegmentsFromDBContext(ctx context.Context, db ethdb.Iteratee, dir string, fromTxNum, toTxNum uint64, relPath string, blockRange *stateDomainChangeHistoryBlockRange) ([]SegmentRef, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	historyView, releaseHistoryView, viewErr := rawdb.AcquireStateHistoryReadView(db)
 	if viewErr != nil {
 		return nil, viewErr
@@ -109,7 +118,7 @@ func buildStateDomainChangeHistorySegmentsFromDB(db ethdb.Iteratee, dir string, 
 		Path:      relPath,
 	}
 	if isStateDomainChangeBinarySegmentPath(relPath) {
-		result, err := buildStateDomainChangeHistoryBinarySegmentsFromDBRange(db, dir, ref, cfg, etl.Options{}, blockRange)
+		result, err := buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContext(ctx, db, dir, ref, cfg, etl.Options{}, blockRange)
 		if err != nil {
 			return nil, err
 		}
@@ -133,14 +142,31 @@ func buildStateDomainChangeHistorySegmentsFromDB(db ethdb.Iteratee, dir string, 
 	}); err != nil {
 		return nil, err
 	}
-	segRef, err := WriteStateDomainChangeSegment(dir, ref, changes, txRanges)
+	var localScope *pendingOutputScope
+	writeCtx := ctx
+	if pendingOutputScopeFromContext(ctx) == nil {
+		localScope = newPendingOutputScope(dir)
+		writeCtx = withExistingPendingOutputScope(ctx, localScope)
+	}
+	segRef, err := writeStateDomainChangeSegmentContext(writeCtx, dir, ref, changes, txRanges)
 	if err != nil {
+		if localScope != nil {
+			created := localScope.ReleaseForCleanup()
+			queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, nil, created...)
+		}
 		return nil, err
+	}
+	if localScope != nil {
+		localScope.Release()
 	}
 	return []SegmentRef{segRef}, nil
 }
 
 func WriteStateDomainChangeSegment(dir string, ref SegmentRef, changes []*rawdb.StateDomainChange, txRanges ...[]*rawdb.StateTxRange) (SegmentRef, error) {
+	return writeStateDomainChangeSegmentContext(context.Background(), dir, ref, changes, txRanges...)
+}
+
+func writeStateDomainChangeSegmentContext(ctx context.Context, dir string, ref SegmentRef, changes []*rawdb.StateDomainChange, txRanges ...[]*rawdb.StateTxRange) (SegmentRef, error) {
 	if ref.Kind == "" {
 		ref.Kind = SegmentHistory
 	}
@@ -191,13 +217,24 @@ func WriteStateDomainChangeSegment(dir string, ref SegmentRef, changes []*rawdb.
 	if err := tmp.Close(); err != nil {
 		return SegmentRef{}, err
 	}
-	if err := os.Rename(tmpName, abs); err != nil {
+	ownerScope := pendingOutputScopeFromContext(ctx)
+	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, ownerScope); err != nil {
+		if outcome.Created {
+			if ownerScope == nil {
+				queueOrReclaimUnreferencedBuiltOutcome(ctx, dir, nil, ref, outcome)
+			}
+			return ref, err
+		}
 		return SegmentRef{}, err
 	}
 	return ref, nil
 }
 
 func OpenStateDomainChangeSegment(dir string, ref SegmentRef) (*StateDomainChangeSegment, error) {
+	return openStateDomainChangeSegmentBound(dir, nil, ref, false)
+}
+
+func openStateDomainChangeSegmentBound(dir string, rootBinding *authenticatedSnapshotRootBinding, ref SegmentRef, requireChecksum bool) (*StateDomainChangeSegment, error) {
 	if ref.Dataset != SegmentDatasetStateDomainChange || ref.Kind != SegmentHistory {
 		return nil, fmt.Errorf("snapshots: segment %q is %s/%s, want state-domain-change/history", ref.Path, ref.Dataset, ref.Kind)
 	}
@@ -205,13 +242,14 @@ func OpenStateDomainChangeSegment(dir string, ref SegmentRef) (*StateDomainChang
 		return nil, err
 	}
 	if isStateDomainChangeBinarySegmentPath(ref.Path) {
-		changes, err := readStateDomainChangeBinarySegment(dir, ref)
+		changes, txRanges, err := readStateDomainChangeBinarySegmentAndTxRanges(dir, ref)
 		if err != nil {
 			return nil, err
 		}
-		txRanges, err := readStateDomainChangeBinaryTxRanges(dir, ref)
-		if err != nil {
-			return nil, err
+		if rootBinding != nil {
+			if err := rootBinding.verify(ref.Path); err != nil {
+				return nil, err
+			}
 		}
 		return &StateDomainChangeSegment{
 			Version:   StateDomainChangeSegmentVersion,
@@ -223,7 +261,26 @@ func OpenStateDomainChangeSegment(dir string, ref SegmentRef) (*StateDomainChang
 			Changes:   changes,
 		}, nil
 	}
-	data, err := os.ReadFile(filepath.Join(dir, ref.Path))
+	if requireChecksum && strings.TrimSpace(ref.Checksum) == "" {
+		return nil, fmt.Errorf("snapshots: segment %q missing required checksum", ref.Path)
+	}
+	var binding authenticatedSnapshotRootBinding
+	if rootBinding != nil {
+		binding = *rootBinding
+	} else {
+		var err error
+		binding, err = captureAuthenticatedSnapshotRootBinding(dir)
+		if err != nil {
+			return nil, err
+		}
+	}
+	f, normRel, physPath, preStat, err := openSnapshotRegularFileStrictBound(binding, ref.Path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	preFP := snapshotFileFingerprint(preStat)
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return nil, err
 	}
@@ -235,6 +292,15 @@ func OpenStateDomainChangeSegment(dir string, ref SegmentRef) (*StateDomainChang
 		if got := "sha256:" + hex.EncodeToString(sum[:]); got != ref.Checksum {
 			return nil, fmt.Errorf("snapshots: segment %q checksum %s, want %s", ref.Path, got, ref.Checksum)
 		}
+	}
+	if err := verifyAuthenticatedOpenFileUnchanged(f, preStat, preFP, ref.Path); err != nil {
+		return nil, err
+	}
+	if err := verifyAuthenticatedSnapshotPathStillBound(binding.canonRoot, normRel, physPath, preStat, ref.Path); err != nil {
+		return nil, err
+	}
+	if err := binding.verify(ref.Path); err != nil {
+		return nil, err
 	}
 	var seg StateDomainChangeSegment
 	if err := json.Unmarshal(data, &seg); err != nil {
@@ -452,6 +518,42 @@ type coldHistoryQueryEntry struct {
 	first             *rawdb.StateDomainChange
 	accountBound      uint64
 	accountBoundFound bool
+	storageHash       [storageRoutingKeyHashBytes]byte
+	storageHashValid  bool
+	auxKVHash         [hashedRoutingKeyHashBytes]byte
+	auxKVHashValid    bool
+}
+
+func (e *coldHistoryQueryEntry) storageKeyHash() [storageRoutingKeyHashBytes]byte {
+	if !e.storageHashValid {
+		e.storageHash = storageHistoryRoutingKeyHash(e.lookup)
+		e.storageHashValid = true
+	}
+	return e.storageHash
+}
+
+func (e *coldHistoryQueryEntry) storageKeyHashWith(h hash.Hash) [storageRoutingKeyHashBytes]byte {
+	if !e.storageHashValid {
+		e.storageHash = storageHistoryRoutingKeyHashWith(h, e.lookup)
+		e.storageHashValid = true
+	}
+	return e.storageHash
+}
+
+func (e *coldHistoryQueryEntry) auxKVKeyHash() [hashedRoutingKeyHashBytes]byte {
+	if !e.auxKVHashValid {
+		e.auxKVHash = auxKVHistoryRoutingKeyHash(e.lookup)
+		e.auxKVHashValid = true
+	}
+	return e.auxKVHash
+}
+
+func (e *coldHistoryQueryEntry) auxKVKeyHashWith(h hash.Hash) [hashedRoutingKeyHashBytes]byte {
+	if !e.auxKVHashValid {
+		e.auxKVHash = auxKVHistoryRoutingKeyHashWith(h, e.lookup)
+		e.auxKVHashValid = true
+	}
+	return e.auxKVHash
 }
 
 func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum, toTxNum uint64, queries []StateHistoryQuery) ([]*rawdb.StateDomainChange, error) {
@@ -939,9 +1041,13 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 		var seenStorage map[[storageRoutingKeyHashBytes]byte]struct{}
 		var seenAccount map[string]struct{}
 		var seenAuxKV map[[hashedRoutingKeyHashBytes]byte]struct{}
+		var routingHasher hash.Hash
 		for _, entry := range activeEntries {
 			if waveStorage != nil && storageRoutingQuery(entry.query) {
-				kh := storageHistoryRoutingKeyHash(entry.lookup)
+				if !entry.storageHashValid && routingHasher == nil {
+					routingHasher = sha256.New()
+				}
+				kh := entry.storageKeyHashWith(routingHasher)
 				if seenStorage == nil {
 					seenStorage = make(map[[storageRoutingKeyHashBytes]byte]struct{}, len(activeEntries))
 				}
@@ -961,7 +1067,10 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 				}
 			}
 			if waveAuxKV != nil && auxKVRoutingQuery(entry.query) {
-				kh := auxKVHistoryRoutingKeyHash(entry.lookup)
+				if !entry.auxKVHashValid && routingHasher == nil {
+					routingHasher = sha256.New()
+				}
+				kh := entry.auxKVKeyHashWith(routingHasher)
 				if seenAuxKV == nil {
 					seenAuxKV = make(map[[hashedRoutingKeyHashBytes]byte]struct{}, len(activeEntries))
 				}
@@ -1008,7 +1117,16 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 
 		planning := make([]historyCandidateQuery, len(activeEntries))
 		for i, entry := range activeEntries {
-			planning[i] = historyCandidateQuery{entry.query, entry.lookup, entry.accountBound, entry.accountBoundFound}
+			planning[i] = historyCandidateQuery{
+				query:            entry.query,
+				lookup:           entry.lookup,
+				accountBound:     entry.accountBound,
+				accountFound:     entry.accountBoundFound,
+				storageHash:      entry.storageHash,
+				storageHashValid: entry.storageHashValid,
+				auxKVHash:        entry.auxKVHash,
+				auxKVHashValid:   entry.auxKVHashValid,
+			}
 		}
 		planOpts := historyCandidatePlanOptions{
 			hasWindow:          hasWindow,
@@ -1115,7 +1233,7 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 				if storageRoutingQuery(entry.query) {
 					storageCovered := false
 					if storageRouting != nil && pairFound {
-						skip, sc, skipErr := storageRouting.canSkip(ctx, ref, pairID, fromTxNum, entry.lookup)
+						skip, sc, skipErr := storageRouting.canSkipHash(ctx, ref, pairID, fromTxNum, entry.storageKeyHash())
 						if skipErr != nil {
 							if err := flushIfUnresolved(func() bool { return entry.first == nil }, skipErr); err != nil {
 								return err
@@ -1146,7 +1264,7 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 					}
 				}
 				if auxKVRouting != nil && pairFound && auxKVRoutingQuery(entry.query) {
-					skip, auxCovered, skipErr := auxKVRouting.canSkip(ctx, ref, pairID, fromTxNum, entry.lookup)
+					skip, auxCovered, skipErr := auxKVRouting.canSkipHash(ctx, ref, pairID, fromTxNum, entry.auxKVKeyHash())
 					if skipErr != nil {
 						if err := flushIfUnresolved(func() bool { return entry.first == nil }, skipErr); err != nil {
 							return err
@@ -1320,6 +1438,10 @@ func (m *Manager) RestoreStateDomainHistory(db ethdb.KeyValueWriter, fromTxNum, 
 }
 
 func (m *Manager) RestoreStateDomainHistoryWithOptions(db ethdb.KeyValueWriter, fromTxNum, toTxNum uint64, opts RestoreETLOptions) (*RestoreStateDomainHistoryResult, error) {
+	return m.restoreStateDomainHistoryBoundWithOptions(context.Background(), db, fromTxNum, toTxNum, opts, false, nil)
+}
+
+func (m *Manager) restoreStateDomainHistoryBoundWithOptions(ctx context.Context, db ethdb.KeyValueWriter, fromTxNum, toTxNum uint64, opts RestoreETLOptions, requireChecksums bool, rootBinding *authenticatedSnapshotRootBinding) (*RestoreStateDomainHistoryResult, error) {
 	if m == nil {
 		return nil, errors.New("snapshots: nil manager")
 	}
@@ -1345,6 +1467,16 @@ func (m *Manager) RestoreStateDomainHistoryWithOptions(db ethdb.KeyValueWriter, 
 		return nil, errors.New("snapshots: missing state-domain hot history writers")
 	}
 
+	var binding authenticatedSnapshotRootBinding
+	if rootBinding != nil {
+		binding = *rootBinding
+	} else {
+		binding, err = captureAuthenticatedSnapshotRootBinding(m.dir)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	result := &RestoreStateDomainHistoryResult{
 		FromTxNum: fromTxNum,
 		ToTxNum:   toTxNum,
@@ -1357,7 +1489,7 @@ func (m *Manager) RestoreStateDomainHistoryWithOptions(db ethdb.KeyValueWriter, 
 	restoreWriter := ethdb.KeyValueWriter(collector)
 
 	txRanges := make(map[uint64]*rawdb.StateTxRange)
-	if err := m.IterateStateDomainChanges(fromTxNum, toTxNum, func(change *rawdb.StateDomainChange) (bool, error) {
+	onChange := func(change *rawdb.StateDomainChange) (bool, error) {
 		if err := cfg.WriteHotHistoryRow(restoreWriter, change); err != nil {
 			return false, err
 		}
@@ -1369,11 +1501,54 @@ func (m *Manager) RestoreStateDomainHistoryWithOptions(db ethdb.KeyValueWriter, 
 		}
 		result.ChangesRestored++
 		return true, nil
-	}); err != nil {
-		return nil, err
 	}
-	if err := m.restoreExplicitStateTxRanges(txRanges, manifest, fromTxNum, toTxNum); err != nil {
-		return nil, err
+	onTxRange := func(row *rawdb.StateTxRange) (bool, error) {
+		if row == nil || row.BeginTxNum < fromTxNum || row.EndTxNum > toTxNum {
+			return true, nil
+		}
+		return true, mergeStateTxRange(txRanges, cloneStateTxRangeForSegment(row))
+	}
+
+	// Authenticate and consume each history segment (records, explicit tx
+	// ranges, index, and V6/V7 accessor) ONCE on its open descriptors under a
+	// single operation-wide root binding before committing collector.Load(db).
+	for _, ref := range manifest.Segments {
+		if ref.Dataset != SegmentDatasetStateDomainChange || ref.Kind != SegmentHistory || ref.ToTxNum < fromTxNum || ref.FromTxNum > toTxNum {
+			continue
+		}
+		if isStateDomainChangeBinarySegmentPath(ref.Path) {
+			idxRef, hasIdx := cfg.HistoryIndexRef(manifest, ref)
+			if !hasIdx {
+				return nil, fmt.Errorf("snapshots: binary state-domain-change history %q missing required index %q", ref.Path, cfg.HistoryIndexPathFor(ref.Path))
+			}
+			accRef, hasAcc := cfg.HistoryAccessorRef(manifest, ref)
+			if err := restoreStateDomainChangeBinarySegmentAuthenticated(
+				ctx, binding, ref, idxRef, hasAcc, accRef, fromTxNum, toTxNum, requireChecksums, onChange, onTxRange,
+			); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		seg, err := openStateDomainChangeSegmentBound(m.dir, &binding, ref, requireChecksums)
+		if err != nil {
+			return nil, err
+		}
+		for _, change := range seg.Changes {
+			if change.TxNum >= fromTxNum && change.TxNum <= toTxNum {
+				cont, err := onChange(cloneStateDomainChangeForSegment(change))
+				if err != nil {
+					return nil, err
+				}
+				if !cont {
+					break
+				}
+			}
+		}
+		for _, row := range seg.TxRanges {
+			if _, err := onTxRange(row); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	blockNums := make([]uint64, 0, len(txRanges))
@@ -1387,6 +1562,9 @@ func (m *Manager) RestoreStateDomainHistoryWithOptions(db ethdb.KeyValueWriter, 
 			return nil, err
 		}
 		result.TxRangesRestored++
+	}
+	if err := binding.verify("state-domain history restore"); err != nil {
+		return nil, err
 	}
 	if _, err := collector.Load(db); err != nil {
 		return nil, fmt.Errorf("snapshots: load state-domain history restore ETL collector: %w", err)

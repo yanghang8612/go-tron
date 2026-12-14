@@ -578,22 +578,25 @@ func (s *hashedRoutingSet) shardForHistory(h SegmentRef) *hashedRoutingShardRead
 	return shard
 }
 
-func (s *hashedRoutingSet) canSkip(ctx context.Context, h SegmentRef, pairID [32]byte, fromTxNum uint64, key []byte) (skip bool, covered bool, err error) {
+func (s *hashedRoutingSet) coveredShardSource(h SegmentRef, pairID [32]byte) (*hashedRoutingShardReader, uint16, bool, error) {
 	shard := s.shardForHistory(h)
 	if shard == nil {
-		return false, false, nil
+		return nil, 0, false, nil
 	}
 	if shard.openErr != nil {
-		return false, true, shard.openErr
+		return nil, 0, true, shard.openErr
 	}
 	if shard.reader == nil {
-		return false, false, nil
+		return nil, 0, false, nil
 	}
 	srcIdx, ok := shard.reader.coveredSourceIndex(pairID)
 	if !ok {
-		return false, false, nil
+		return nil, 0, false, nil
 	}
-	keyHash := s.family.keyHash(key)
+	return shard, srcIdx, true, nil
+}
+
+func canSkipHashedShardSource(ctx context.Context, shard *hashedRoutingShardReader, h SegmentRef, srcIdx uint16, fromTxNum uint64, keyHash [hashedRoutingKeyHashBytes]byte) (skip bool, covered bool, err error) {
 	bound, mask, found, err := shard.lookupHash(ctx, keyHash)
 	if err != nil {
 		return false, true, err
@@ -603,6 +606,22 @@ func (s *hashedRoutingSet) canSkip(ctx context.Context, h SegmentRef, pairID [32
 		return true, true, nil
 	}
 	return false, true, nil
+}
+
+func (s *hashedRoutingSet) canSkip(ctx context.Context, h SegmentRef, pairID [32]byte, fromTxNum uint64, key []byte) (skip bool, covered bool, err error) {
+	shard, srcIdx, covered, err := s.coveredShardSource(h, pairID)
+	if err != nil || !covered {
+		return false, covered, err
+	}
+	return canSkipHashedShardSource(ctx, shard, h, srcIdx, fromTxNum, s.family.keyHash(key))
+}
+
+func (s *hashedRoutingSet) canSkipHash(ctx context.Context, h SegmentRef, pairID [32]byte, fromTxNum uint64, keyHash [hashedRoutingKeyHashBytes]byte) (skip bool, covered bool, err error) {
+	shard, srcIdx, covered, err := s.coveredShardSource(h, pairID)
+	if err != nil || !covered {
+		return false, covered, err
+	}
+	return canSkipHashedShardSource(ctx, shard, h, srcIdx, fromTxNum, keyHash)
 }
 
 // hashedShardScanCursor avoids repeated hashing, binary searches, and map
@@ -621,9 +640,13 @@ type hashedShardScanCursor struct {
 }
 
 func (s *hashedRoutingSet) newScanCursor(key []byte, sortedByTx bool) hashedShardScanCursor {
+	return s.newScanCursorWithHash(s.family.keyHash(key), sortedByTx)
+}
+
+func (s *hashedRoutingSet) newScanCursorWithHash(keyHash [hashedRoutingKeyHashBytes]byte, sortedByTx bool) hashedShardScanCursor {
 	return hashedShardScanCursor{
 		set:     s,
-		keyHash: s.family.keyHash(key),
+		keyHash: keyHash,
 		sorted:  sortedByTx,
 	}
 }
@@ -716,7 +739,7 @@ func (f *hashedRoutingFamily) open(ctx context.Context, dir string, ref SegmentR
 	if err = validateSegmentRef(ref); err != nil {
 		return nil, err
 	}
-	file, err := os.Open(filepath.Join(dir, ref.Path))
+	file, _, _, _, stat, err := openSnapshotRegularFileStrict(dir, ref.Path)
 	if err != nil {
 		return nil, err
 	}
@@ -725,10 +748,6 @@ func (f *hashedRoutingFamily) open(ctx context.Context, dir string, ref SegmentR
 			file.Close()
 		}
 	}()
-	stat, err := file.Stat()
-	if err != nil {
-		return nil, err
-	}
 	if stat.Size() != int64(ref.Size) {
 		return nil, f.corruptErr
 	}
@@ -2007,10 +2026,11 @@ func (f *hashedRoutingFamily) buildShard(
 	}
 	ref.Checksum = fmt.Sprintf("sha256:%x", fileHash.Sum(nil))
 	ref.Path = fmt.Sprintf("history/%s-%d-%d-%x.route", f.fileStem, from, to, fileHash.Sum(nil))
-	if err = os.Rename(name, filepath.Join(dir, ref.Path)); err != nil {
-		return ref, false, err
-	}
-	if err = syncSnapshotDir(filepath.Join(dir, "history")); err != nil {
+	ownerScope := pendingOutputScopeFromContext(ctx)
+	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, name, ref.Size, ref.Checksum, ownerScope); err != nil {
+		if ownerScope == nil && outcome.Created {
+			queueOrReclaimUnreferencedBuiltOutcome(ctx, dir, nil, ref, outcome)
+		}
 		return ref, false, err
 	}
 	return ref, true, nil
@@ -2120,10 +2140,15 @@ func (f *hashedRoutingFamily) checkContext(ctx context.Context, dir string, mani
 }
 
 func (f *hashedRoutingFamily) refreshContext(ctx context.Context, dir string, busy bool) (bool, error) {
+	failedCleanup := &deferredFailedOutputCleanup{dir: dir}
+	defer failedCleanup.Run()
+	maybeDrainSaturatedAbandonedOutputs(dir)
+
 	if !historyReadLeaseGate.TryRLock() {
 		return false, nil
 	}
 	defer historyReadLeaseGate.RUnlock()
+	ctx = withDeferredFailedOutputCleanup(ctx, failedCleanup)
 	manifest, err := loadProductionManifestReadOnly(dir)
 	if os.IsNotExist(err) {
 		return false, nil
@@ -2209,16 +2234,31 @@ func (f *hashedRoutingFamily) refreshContext(ctx context.Context, dir string, bu
 	if f.defaultPolicy != nil {
 		policy = f.defaultPolicy()
 	}
+	ctx, releasePending := withPendingOutputScope(ctx, dir)
+	pendingScope := pendingOutputScopeFromContext(ctx)
+	defer releasePending()
+	cleanupCreated := func() {
+		created := pendingScope.ReleaseForCleanup()
+		failedCleanup.AddCandidates(manifest, created...)
+	}
 	ref, built, err := f.buildWithPolicy(ctx, dir, manifest, maxNew, dictBudget, policy, !busy)
-	if err != nil || !built {
+	if err != nil {
+		cleanupCreated()
 		return false, err
+	}
+	if !built {
+		return false, nil
 	}
 	if err := contextError(ctx); err != nil {
-		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+		cleanupCreated()
 		return false, err
 	}
-	if _, err := NewAggregator(dir).Integrate(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
-		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+	if _, err := NewAggregator(dir).integrateWithPhysicalCheck(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
+		if !isManifestPostRenameSyncError(err) {
+			cleanupCreated()
+		} else {
+			releasePending()
+		}
 		return false, err
 	}
 	return true, nil

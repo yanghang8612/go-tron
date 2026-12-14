@@ -281,15 +281,11 @@ func readSystemHistoryRoutingBytes(ctx context.Context, dir string, ref SegmentR
 	if image, ok := scope.get(key); ok {
 		return image.data, image.digest, contextError(ctx)
 	}
-	f, err := os.Open(filepath.Join(dir, ref.Path))
+	f, _, _, _, stat, err := openSnapshotRegularFileStrict(dir, ref.Path)
 	if err != nil {
 		return nil, [32]byte{}, err
 	}
 	defer f.Close()
-	stat, err := f.Stat()
-	if err != nil {
-		return nil, [32]byte{}, err
-	}
 	if stat.Size() != int64(ref.Size) {
 		return nil, [32]byte{}, errors.New("snapshots: system history routing size mismatch")
 	}
@@ -919,10 +915,11 @@ func buildSystemHistoryRoutingCandidate(ctx context.Context, dir string, manifes
 	if err := contextError(ctx); err != nil {
 		return SegmentRef{}, false, err
 	}
-	if err := os.Rename(name, filepath.Join(dir, ref.Path)); err != nil {
-		return SegmentRef{}, false, err
-	}
-	if err := syncSnapshotDir(filepath.Join(dir, "history")); err != nil {
+	ownerScope := pendingOutputScopeFromContext(ctx)
+	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, name, ref.Size, ref.Checksum, ownerScope); err != nil {
+		if ownerScope == nil && outcome.Created {
+			queueOrReclaimUnreferencedBuiltOutcome(ctx, dir, nil, ref, outcome)
+		}
 		return SegmentRef{}, false, err
 	}
 	stats.selected = newSources

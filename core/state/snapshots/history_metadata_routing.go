@@ -603,15 +603,11 @@ func readMetadataHistoryRouting(ctx context.Context, dir string, ref SegmentRef)
 	if err := validateSegmentRef(ref); err != nil {
 		return nil, err
 	}
-	f, err := os.Open(filepath.Join(dir, ref.Path))
+	f, _, _, _, stat, err := openSnapshotRegularFileStrict(dir, ref.Path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	stat, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
 	if uint64(stat.Size()) != ref.Size {
 		return nil, errors.New("snapshots: metadata routing size mismatch")
 	}
@@ -796,13 +792,17 @@ func (r *metadataHistoryRoutingReader) prefetchRange(ctx context.Context, dir st
 					return
 				}
 				ref := missing[idx]
+				var openEpoch uint64
+				if r.immutableCache != nil {
+					openEpoch = r.immutableCache.currentEvictEpoch()
+				}
 				rows, err := readMetadataHistoryRouting(ctx, dir, ref)
 				if err != nil {
 					// Defer unreadable pages to demand order.
 					continue
 				}
 				if r.immutableCache != nil {
-					r.immutableCache.putMetadataRouting(ref, rows)
+					r.immutableCache.putMetadataRouting(ref, rows, openEpoch)
 				}
 				if scope != nil {
 					scope.putMetadataPage(historyRoutingReadKey{dir: dir, ref: ref}, rows)
@@ -832,14 +832,15 @@ func (r *metadataHistoryRoutingReader) loadPageRows(ctx context.Context, dir str
 		if err := contextError(ctx); err != nil {
 			return nil, err
 		}
-		if rows, ok := r.immutableCache.getMetadataRouting(ref); ok {
+		rows, openEpoch, ok := r.immutableCache.getMetadataRouting(ref)
+		if ok {
 			return rows, nil
 		}
 		rows, err := readMetadataHistoryRouting(ctx, dir, ref)
 		if err != nil {
 			return nil, err
 		}
-		r.immutableCache.putMetadataRouting(ref, rows)
+		r.immutableCache.putMetadataRouting(ref, rows, openEpoch)
 		return rows, nil
 	}
 	rows, ok := r.pages[ref.Path]
@@ -1585,11 +1586,21 @@ func writeMetadataHistoryRoutingShards(ctx context.Context, dir string, manifest
 		}
 		return bytes.Compare(entries[i].id[:], entries[j].id[:]) < 0
 	})
+	localCtx, releaseLocal := withPendingOutputScope(ctx, dir)
+	localScope := pendingOutputScopeFromContext(localCtx)
+	localReleased := false
+	releaseLocalOnce := func() {
+		if !localReleased {
+			localReleased = true
+			releaseLocal()
+		}
+	}
+	defer releaseLocalOnce()
 	var refs []SegmentRef
 	cleanup := func() {
-		for _, ref := range refs {
-			removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
-		}
+		created := localScope.ReleaseForCleanup()
+		localReleased = true
+		queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, manifest, created...)
 	}
 	for start := 0; start < len(entries); {
 		end := min(start+maxRowsPerShard, len(entries))
@@ -1613,7 +1624,7 @@ func writeMetadataHistoryRoutingShards(ctx context.Context, dir string, manifest
 			}
 			chunkRows[e.id] = e.filter
 		}
-		ref, built, err := writeMetadataHistoryRoutingPage(ctx, dir, chunkFrom, chunkTo, chunkRows)
+		ref, built, err := writeMetadataHistoryRoutingPage(localCtx, dir, chunkFrom, chunkTo, chunkRows)
 		if err != nil {
 			cleanup()
 			return nil, err
@@ -1623,6 +1634,7 @@ func writeMetadataHistoryRoutingShards(ctx context.Context, dir string, manifest
 		}
 		start = end
 	}
+	handoffPendingOutputsToContext(ctx, dir, localScope, refs...)
 	return refs, nil
 }
 
@@ -1672,10 +1684,11 @@ func writeMetadataHistoryRoutingPage(ctx context.Context, dir string, from, to u
 	if err = contextError(ctx); err != nil {
 		return SegmentRef{}, false, err
 	}
-	if err = os.Rename(name, filepath.Join(dir, ref.Path)); err != nil {
-		return SegmentRef{}, false, err
-	}
-	if err = syncSnapshotDir(filepath.Join(dir, "history")); err != nil {
+	ownerScope := pendingOutputScopeFromContext(ctx)
+	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, name, ref.Size, ref.Checksum, ownerScope); err != nil {
+		if ownerScope == nil && outcome.Created {
+			queueOrReclaimUnreferencedBuiltOutcome(ctx, dir, nil, ref, outcome)
+		}
 		return SegmentRef{}, false, err
 	}
 	return ref, true, nil
@@ -1784,21 +1797,33 @@ func coalesceMetadataHistoryRoutingContext(ctx context.Context, dir string, mani
 	}
 
 	started := time.Now()
+	localCtx, releaseLocal := withPendingOutputScope(ctx, dir)
+	localScope := pendingOutputScopeFromContext(localCtx)
+	localReleased := false
+	releaseLocalOnce := func() {
+		if !localReleased {
+			localReleased = true
+			releaseLocal()
+		}
+	}
+	defer releaseLocalOnce()
 	var builtRefs []SegmentRef
 	inspectedPages := 0
 	cachedIdx := -1
 	var cachedRows map[[32]byte]metadataSourceFilter
 	cleanupBuilt := func() {
-		for _, ref := range builtRefs {
-			removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
-		}
+		// Atomically release this coalescing pass's pins while preserving
+		// slot/ownership handles for coordinated cleanup of newly created shards.
+		created := localScope.ReleaseForCleanup()
+		localReleased = true
+		queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, manifest, created...)
 	}
 
 	for i := 0; i < len(pageIndices) && len(builtRefs) < maxShards && inspectedPages < maxInputPages; {
 		if inspectedPages >= 2 && maxDuration > 0 && time.Since(started) >= maxDuration {
 			break
 		}
-		if err := contextError(ctx); err != nil {
+		if err := contextError(localCtx); err != nil {
 			cleanupBuilt()
 			return nil, false, err
 		}
@@ -1838,7 +1863,7 @@ func coalesceMetadataHistoryRoutingContext(ctx context.Context, dir string, mani
 				cachedRows = nil
 			} else {
 				var err error
-				pageRows, err = readMetadataHistoryRouting(ctx, dir, ref)
+				pageRows, err = readMetadataHistoryRouting(localCtx, dir, ref)
 				if err != nil {
 					cleanupBuilt()
 					return nil, false, err
@@ -1882,7 +1907,7 @@ func coalesceMetadataHistoryRoutingContext(ctx context.Context, dir string, mani
 			}
 			continue
 		}
-		shardRef, ok, err := writeMetadataHistoryRoutingPage(ctx, dir, groupFrom, groupTo, merged)
+		shardRef, ok, err := writeMetadataHistoryRoutingPage(localCtx, dir, groupFrom, groupTo, merged)
 		if err != nil {
 			cleanupBuilt()
 			return nil, false, err
@@ -1895,14 +1920,26 @@ func coalesceMetadataHistoryRoutingContext(ctx context.Context, dir string, mani
 	if len(builtRefs) == 0 {
 		return nil, false, nil
 	}
+	// Hand off pins and creation provenance to any caller-owned
+	// pendingOutputScope BEFORE defer releases localCtx's scope so protection
+	// overlaps with zero gap.
+	handoffPendingOutputsToContext(ctx, dir, localScope, builtRefs...)
 	return builtRefs, true, nil
 }
 
 func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy bool) (bool, error) {
+	// Defer failed-output reclamation BEFORE taking historyReadLeaseGate.TryRLock
+	// so cleanup executes AFTER both pending pins and our own shared read lease
+	// have been released (avoiding self-blocking tryHistoryRetirement).
+	failedCleanup := &deferredFailedOutputCleanup{dir: dir}
+	defer failedCleanup.Run()
+	maybeDrainSaturatedAbandonedOutputs(dir)
+
 	if !historyReadLeaseGate.TryRLock() {
 		return false, nil
 	}
 	defer historyReadLeaseGate.RUnlock()
+	ctx = withDeferredFailedOutputCleanup(ctx, failedCleanup)
 	m, err := loadProductionManifestReadOnly(dir)
 	if os.IsNotExist(err) {
 		return false, nil
@@ -1934,26 +1971,37 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 		return false, nil
 	}
 	runCoalesce := func() (bool, error) {
+		cctx, releaseCoalesce := withPendingOutputScope(ctx, dir)
+		coalesceScope := pendingOutputScopeFromContext(cctx)
+		defer releaseCoalesce()
+		cleanupCreated := func() {
+			created := coalesceScope.ReleaseForCleanup()
+			failedCleanup.AddCandidates(m, created...)
+		}
 		coalesced, ok, err := coalesceMetadataHistoryRoutingContext(
-			ctx,
+			cctx,
 			dir,
 			m,
 			metadataRoutingCoalesceMaxShardsPerPass,
 			metadataRoutingCoalesceMaxInputPagesPerPass,
 			metadataRoutingCoalesceMaxDuration,
 		)
-		if err != nil || !ok {
+		if err != nil {
+			cleanupCreated()
 			return false, err
 		}
-		if err := contextError(ctx); err != nil {
-			for _, ref := range coalesced {
-				removeUnreferencedBuiltRoutingFile(dir, m, ref)
-			}
+		if !ok {
+			return false, nil
+		}
+		if err := contextError(cctx); err != nil {
+			cleanupCreated()
 			return false, err
 		}
-		if _, err := NewAggregator(dir).Integrate(m.VisibleTxStart, m.VisibleTxEnd, coalesced); err != nil {
-			for _, ref := range coalesced {
-				removeUnreferencedBuiltRoutingFile(dir, m, ref)
+		if _, err := NewAggregator(dir).integrateWithPhysicalCheck(m.VisibleTxStart, m.VisibleTxEnd, coalesced); err != nil {
+			if !isManifestPostRenameSyncError(err) {
+				cleanupCreated()
+			} else {
+				releaseCoalesce()
 			}
 			return false, err
 		}
@@ -2009,6 +2057,13 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 		work = smallSystemRoutingWorkLimit{bytes: metadataRoutingIdleMaxBytes, duration: metadataRoutingIdleMaxDuration}
 		minTailRows = 0
 	}
+	ctx, releasePending := withPendingOutputScope(ctx, dir)
+	pendingScope := pendingOutputScopeFromContext(ctx)
+	defer releasePending()
+	cleanupCreated := func() {
+		created := pendingScope.ReleaseForCleanup()
+		failedCleanup.AddCandidates(m, created...)
+	}
 	refs, built, tailMode, err := buildMetadataHistoryRoutingPagesWithCursors(ctx, dir, m, maxNew, start, &next, tailStart, &tailNext, work, minTailRows, !busy, false)
 	if err == nil {
 		metadataRoutingRefreshCursor.Lock()
@@ -2033,6 +2088,7 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 		metadataRoutingRefreshCursor.Unlock()
 	}
 	if err != nil {
+		cleanupCreated()
 		return false, err
 	}
 	if !built {
@@ -2042,14 +2098,14 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 		return false, nil
 	}
 	if err := contextError(ctx); err != nil {
-		for _, ref := range refs {
-			removeUnreferencedBuiltRoutingFile(dir, m, ref)
-		}
+		cleanupCreated()
 		return false, err
 	}
-	if _, err = NewAggregator(dir).Integrate(m.VisibleTxStart, m.VisibleTxEnd, refs); err != nil {
-		for _, ref := range refs {
-			removeUnreferencedBuiltRoutingFile(dir, m, ref)
+	if _, err = NewAggregator(dir).integrateWithPhysicalCheck(m.VisibleTxStart, m.VisibleTxEnd, refs); err != nil {
+		if !isManifestPostRenameSyncError(err) {
+			cleanupCreated()
+		} else {
+			releasePending()
 		}
 		return false, err
 	}

@@ -60,6 +60,10 @@ func BuildSectionBloomSegmentFromDB(db ethdb.Iteratee, dir, relPath string, from
 }
 
 func BuildSectionBloomSegmentFromDBWithOptions(db ethdb.Iteratee, dir, relPath string, fromBlock, toBlock uint64, opts RestoreETLOptions) (SegmentRef, error) {
+	return buildSectionBloomSegmentFromDBWithScope(db, dir, relPath, fromBlock, toBlock, opts, nil)
+}
+
+func buildSectionBloomSegmentFromDBWithScope(db ethdb.Iteratee, dir, relPath string, fromBlock, toBlock uint64, opts RestoreETLOptions, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	if db == nil {
 		return SegmentRef{}, errors.New("snapshots: nil database")
 	}
@@ -91,7 +95,7 @@ func BuildSectionBloomSegmentFromDBWithOptions(db ethdb.Iteratee, dir, relPath s
 	if err != nil {
 		return SegmentRef{}, err
 	}
-	return writeSectionBloomSegmentFromETL(dir, ref, collector, rowCount)
+	return writeSectionBloomSegmentFromETLWithScope(dir, ref, collector, rowCount, ownerScope)
 }
 
 func BuildSectionBloomSegmentFromReader(reader rawdb.SectionBloomReader, dir, relPath string, fromBlock, toBlock uint64) (SegmentRef, error) {
@@ -99,6 +103,10 @@ func BuildSectionBloomSegmentFromReader(reader rawdb.SectionBloomReader, dir, re
 }
 
 func BuildSectionBloomSegmentFromReaderWithOptions(reader rawdb.SectionBloomReader, dir, relPath string, fromBlock, toBlock uint64, opts RestoreETLOptions) (SegmentRef, error) {
+	return buildSectionBloomSegmentFromReaderWithScope(reader, dir, relPath, fromBlock, toBlock, opts, nil)
+}
+
+func buildSectionBloomSegmentFromReaderWithScope(reader rawdb.SectionBloomReader, dir, relPath string, fromBlock, toBlock uint64, opts RestoreETLOptions, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	if reader == nil {
 		return SegmentRef{}, errors.New("snapshots: nil section bloom reader")
 	}
@@ -130,7 +138,7 @@ func BuildSectionBloomSegmentFromReaderWithOptions(reader rawdb.SectionBloomRead
 	if err != nil {
 		return SegmentRef{}, err
 	}
-	return writeSectionBloomSegmentFromETL(dir, ref, collector, rowCount)
+	return writeSectionBloomSegmentFromETLWithScope(dir, ref, collector, rowCount, ownerScope)
 }
 
 func CheckSectionBloomSegment(dir string, ref SegmentRef) error {
@@ -470,10 +478,15 @@ func putSectionBloomRowToETL(collector *etl.Collector, section, bitIndex uint64,
 }
 
 func writeSectionBloomSegmentFromETL(dir string, ref SegmentRef, collector *etl.Collector, rowCount uint64) (SegmentRef, error) {
+	return writeSectionBloomSegmentFromETLWithScope(dir, ref, collector, rowCount, nil)
+}
+
+func writeSectionBloomSegmentFromETLWithScope(dir string, ref SegmentRef, collector *etl.Collector, rowCount uint64, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	writer, err := newSectionBloomSegmentETLWriter(dir, ref, rowCount)
 	if err != nil {
 		return SegmentRef{}, err
 	}
+	writer.ownerScope = ownerScope
 	finalized := false
 	defer func() {
 		if !finalized {
@@ -494,6 +507,7 @@ func writeSectionBloomSegmentFromETL(dir string, ref SegmentRef, collector *etl.
 type sectionBloomSegmentETLWriter struct {
 	dir           string
 	ref           SegmentRef
+	ownerScope    *pendingOutputScope
 	tmp           *os.File
 	tmpName       string
 	header        sectionBloomHeader
@@ -612,14 +626,16 @@ func (w *sectionBloomSegmentETLWriter) finalize() (SegmentRef, error) {
 	ref.Size = size
 	ref.Checksum = checksum
 	ref.Path = contentAddressedSnapshotPath(ref.Path, ref.Checksum)
-	finalAbs := filepath.Join(w.dir, ref.Path)
-	if err := os.MkdirAll(filepath.Dir(finalAbs), 0o755); err != nil {
+	outcome, err := installImmutableSnapshotFile(w.dir, ref.Path, w.tmpName, ref.Size, ref.Checksum, w.ownerScope)
+	if outcome.SrcConsumed {
+		w.tmpName = ""
+	}
+	if err != nil {
+		if w.ownerScope == nil && outcome.Created {
+			reclaimUnreferencedBuiltOutcome(w.dir, nil, ref, outcome)
+		}
 		return SegmentRef{}, err
 	}
-	if err := os.Rename(w.tmpName, finalAbs); err != nil {
-		return SegmentRef{}, err
-	}
-	w.tmpName = ""
 	return ref, nil
 }
 

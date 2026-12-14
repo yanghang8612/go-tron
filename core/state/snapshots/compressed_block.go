@@ -517,9 +517,10 @@ type compressedBlockReader struct {
 }
 
 type cbInflight struct {
-	done chan struct{}
-	blk  []byte
-	err  error
+	done   chan struct{}
+	blk    []byte
+	err    error
+	shared bool
 }
 
 func (r *compressedBlockReader) attachSharedBlockCache(cache *compressedBlockSharedCache) {
@@ -880,8 +881,15 @@ func (r *compressedBlockReader) readCompressedBlock(i int) ([]byte, uint64, erro
 
 func (r *compressedBlockReader) decodeBlock(i int, comp []byte, expectedLen uint64) ([]byte, error) {
 	var decoded []byte
-	if len(r.cache) >= r.cacheLimit {
-		decoded = r.cache[len(r.cache)-1].bytes[:0]
+	if r.cacheLimit > 0 && len(r.cache) >= r.cacheLimit {
+		tailIdx := len(r.cache) - 1
+		if uint64(cap(r.cache[tailIdx].bytes)) >= expectedLen {
+			decoded = r.cache[tailIdx].bytes[:0]
+			// Pop recycled storage before mutating it so a decode or length
+			// error cannot leave corrupted bytes under the former block index.
+			r.cache[tailIdx] = cbCacheEntry{}
+			r.cache = r.cache[:tailIdx]
+		}
 	}
 	if uint64(cap(decoded)) < expectedLen {
 		decoded = make([]byte, 0, int(expectedLen))
@@ -901,11 +909,13 @@ func (r *compressedBlockReader) decodeBlock(i int, comp []byte, expectedLen uint
 	if uint64(len(dst)) != expectedLen {
 		return nil, fmt.Errorf("snapshots: compressed-block entry %d decoded to %d bytes, want %d", i, len(dst), expectedLen)
 	}
-	if len(r.cache) < r.cacheLimit {
-		r.cache = append(r.cache, cbCacheEntry{})
+	if r.cacheLimit > 0 {
+		if len(r.cache) < r.cacheLimit {
+			r.cache = append(r.cache, cbCacheEntry{})
+		}
+		copy(r.cache[1:], r.cache[:len(r.cache)-1]) // shift down, evicting the tail
+		r.cache[0] = cbCacheEntry{idx: i, bytes: dst}
 	}
-	copy(r.cache[1:], r.cache[:len(r.cache)-1]) // shift down, evicting the tail
-	r.cache[0] = cbCacheEntry{idx: i, bytes: dst}
 	return dst, nil
 }
 
@@ -923,6 +933,7 @@ func (r *compressedBlockReader) getBlockShared(i int) ([]byte, error) {
 		return blk, nil
 	}
 	if call := r.inflight[i]; call != nil {
+		call.shared = true
 		r.mu.Unlock()
 		<-call.done
 		return call.blk, call.err
@@ -934,17 +945,30 @@ func (r *compressedBlockReader) getBlockShared(i int) ([]byte, error) {
 	r.inflight[i] = call
 	r.mu.Unlock()
 
-	blk, err := r.readAndDecodeBlockConcurrent(i)
+	var (
+		blk       []byte
+		err       error
+		completed bool
+	)
+	defer func() {
+		r.mu.Lock()
+		if completed {
+			call.blk = blk
+			call.err = err
+		} else {
+			call.blk = nil
+			call.err = errors.New("snapshots: decode panicked")
+		}
+		delete(r.inflight, i)
+		r.mu.Unlock()
+		close(call.done)
+	}()
+
+	blk, err = r.readAndDecodeBlockConcurrent(i)
 	if err == nil {
 		r.sharedBlocks.put(r.sharedID, i, blk)
 	}
-
-	r.mu.Lock()
-	call.blk = blk
-	call.err = err
-	delete(r.inflight, i)
-	r.mu.Unlock()
-	close(call.done)
+	completed = true
 	return blk, err
 }
 

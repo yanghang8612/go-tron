@@ -235,29 +235,38 @@ func buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(ctx 
 	if err := writeStateDomainChangeBinaryHeaderCount(indexTmp, recordWriter.indexWritten); err != nil {
 		return result, err
 	}
-	indexTmp, indexTmpName, err = rewriteStateDomainChangeBinaryIndexV7Context(ctx, indexTmp, indexTmpName)
+	rewritten, rewrittenName, err := rewriteStateDomainChangeBinaryIndexV7Context(ctx, indexTmp, indexTmpName)
 	if err != nil {
 		return result, err
 	}
+	indexTmp, indexTmpName = rewritten, rewrittenName
 
 	var segmentRef, indexRef, accessorRef SegmentRef
+	localPending := newPendingOutputScope(dir)
+	endBuild := beginPendingSnapshotBuild(dir)
 	published := false
 	defer func() {
+		endBuild()
 		if published {
+			localPending.Release()
 			return
 		}
-		for _, output := range []SegmentRef{segmentRef, indexRef, accessorRef} {
-			if output.Path != "" {
-				_ = os.Remove(filepath.Join(dir, output.Path))
-			}
-		}
+		// Release only THIS build's pending pin before coordinated ownership-aware
+		// cleanup, reclaiming ONLY newly created outputs (preserving any
+		// pre-existing identical reused files).
+		created := localPending.ReleaseForCleanup()
+		queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, nil, created...)
 	}()
 
-	segmentRef, err = segmentTmp.FinalizeContext(ctx, ref, true)
+	localCtx := withExistingPendingOutputScope(ctx, localPending)
+	segmentRef, err = segmentTmp.FinalizeContext(localCtx, ref, true)
+	localPending.PinRefs(segmentRef)
 	if err != nil {
 		return result, err
 	}
-	indexRef, accessorRef, result.accessorETL, err = finalizeStateDomainChangeBinaryCompanionsV6Context(ctx, dir, segmentRef, indexTmp, indexTmpName, v6Build, recordCount)
+	indexRef, accessorRef, result.accessorETL, err = finalizeStateDomainChangeBinaryCompanionsV6Context(localCtx, dir, segmentRef, indexTmp, indexTmpName, v6Build, recordCount)
+	localPending.PinRefs(indexRef, accessorRef)
+	endBuild()
 	if err != nil {
 		return result, err
 	}
@@ -271,6 +280,9 @@ func buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(ctx 
 	if err := validateBuiltStateDomainChangeBinaryFiles(dir, segmentRef, indexRef, accessorRef, recordWriter.segmentOff, recordWriter.indexWritten, recordCount, txRangeCount); err != nil {
 		return result, err
 	}
+	// Hand off pending pins and creation provenance to parent context scope
+	// (if any) BEFORE releasing localPending so protection overlaps with zero gap.
+	handoffPendingOutputsToContext(ctx, dir, localPending, segmentRef, accessorRef, indexRef)
 	published = true
 	result.refs = []SegmentRef{segmentRef, accessorRef, indexRef}
 	return result, nil
@@ -1869,9 +1881,9 @@ func (c *stateDomainChangeBinaryAccessorV4Collectors) build(ctx context.Context,
 		accessorRef.Checksum = "sha256:" + hex.EncodeToString(metadata.checksum[:])
 		return accessorRef, metadata, exactStats, nil
 	}
-	resultRef, err := finalizeStateDomainChangeHistoryFileWithMetadata(dir, accessorRef, accessorTmp, accessorTmpName, metadata, false)
+	resultRef, err := finalizeStateDomainChangeHistoryFileWithMetadataContext(ctx, dir, accessorRef, accessorTmp, accessorTmpName, metadata, false)
 	if err != nil {
-		return SegmentRef{}, snapshotFileMetadata{}, etl.Stats{}, err
+		return resultRef, snapshotFileMetadata{}, etl.Stats{}, err
 	}
 	return resultRef, metadata, exactStats, nil
 }
@@ -1923,9 +1935,16 @@ func finalizeStateDomainChangeBinaryCompanionsV6(dir string, historyRef SegmentR
 	return finalizeStateDomainChangeBinaryCompanionsV6Context(context.Background(), dir, historyRef, indexTmp, indexTmpName, build, recordCount)
 }
 
+var testAfterHistorySegmentFinalizeHook func(dir string, historyRef SegmentRef) error
+
 func finalizeStateDomainChangeBinaryCompanionsV6Context(ctx context.Context, dir string, historyRef SegmentRef, indexTmp *os.File, indexTmpName string, build *stateDomainChangeV6Build, recordCount uint64) (indexRef, accessorRef SegmentRef, accessorStats etl.Stats, err error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if hook := testAfterHistorySegmentFinalizeHook; hook != nil {
+		if err := hook(dir, historyRef); err != nil {
+			return SegmentRef{}, SegmentRef{}, etl.Stats{}, err
+		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

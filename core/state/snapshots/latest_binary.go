@@ -168,6 +168,15 @@ var CompressLatestSegments = true
 type latestEntryIterator func(func(LatestEntry) error) error
 
 func writeLatestBinarySegment(path string, seg *LatestSegment) (string, uint64, string, error) {
+	dir := filepath.Dir(path)
+	rel, size, checksum, err := writeLatestBinarySegmentInDir(dir, filepath.Base(path), seg)
+	if err != nil {
+		return "", 0, "", err
+	}
+	return filepath.Join(dir, rel), size, checksum, nil
+}
+
+func writeLatestBinarySegmentInDir(dir, relPath string, seg *LatestSegment) (string, uint64, string, error) {
 	if seg == nil {
 		return "", 0, "", errors.New("snapshots: nil latest segment")
 	}
@@ -187,11 +196,11 @@ func writeLatestBinarySegment(path string, seg *LatestSegment) (string, uint64, 
 		return "", 0, "", err
 	}
 	size, checksum := latestBinaryMetadata(data)
-	path = contentAddressedSnapshotPath(path, checksum)
-	if err := writeLatestBinaryFile(path, data); err != nil {
+	finalRel := filepath.ToSlash(contentAddressedSnapshotPath(relPath, checksum))
+	if err := writeLatestBinaryFileInDir(dir, finalRel, data, nil); err != nil {
 		return "", 0, "", err
 	}
-	return path, size, checksum, nil
+	return finalRel, size, checksum, nil
 }
 
 func writeLatestBinarySegmentAndAccessor(dir string, ref SegmentRef, iter latestEntryIterator) (SegmentRef, SegmentRef, SegmentRef, error) {
@@ -362,9 +371,13 @@ func writeLatestBinarySegmentWithCompanionsContext(ctx context.Context, dir stri
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
 
-	size, checksum, checksumBytes, err := latestBinaryFileMetadataContext(ctx, tmpName)
+	size, checksum, checksumBytes, srcFP, srcFPStable, err := latestBinaryFileMetadataWithFingerprintContext(ctx, tmpName)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
+	}
+	var srcAuth *verifiedSnapshotFileFingerprint
+	if srcFPStable {
+		srcAuth = &srcFP
 	}
 	// The rename is the first durable publication point. Honor shutdown before
 	// crossing it so canceled builds leave only deferred-cleaned temp files.
@@ -372,9 +385,6 @@ func writeLatestBinarySegmentWithCompanionsContext(ctx context.Context, dir stri
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
 	finalAbs := contentAddressedSnapshotPath(abs, checksum)
-	if err := os.Rename(tmpName, finalAbs); err != nil {
-		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
-	}
 	rel, err := filepath.Rel(dir, finalAbs)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
@@ -384,24 +394,141 @@ func writeLatestBinarySegmentWithCompanionsContext(ctx context.Context, dir stri
 	segRef.Size = size
 	segRef.Rows = count
 	segRef.Checksum = checksum
+	// When invoked without an enclosing pendingOutputScope, own a local scope
+	// so partial companion failures (e.g. .seg created then .kvi/.bt fails)
+	// reclaim only newly created files while preserving pre-existing reused ones.
+	var localPending *pendingOutputScope
+	installCtx := ctx
+	if pendingOutputScopeFromContext(ctx) == nil {
+		localPending = newPendingOutputScope(dir)
+		installCtx = withExistingPendingOutputScope(ctx, localPending)
+	}
+	succeeded := false
+	defer func() {
+		if localPending == nil {
+			return
+		}
+		if succeeded {
+			localPending.Release()
+			return
+		}
+		created := localPending.ReleaseForCleanup()
+		queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, nil, created...)
+	}()
+	if outcome, err := installImmutableSnapshotFileWithAuth(dir, segRef.Path, tmpName, size, checksum, pendingOutputScopeFromContext(installCtx), "", srcAuth); err != nil {
+		if outcome.Created {
+			return segRef, SegmentRef{}, SegmentRef{}, err
+		}
+		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
+	}
 
 	var accessorRef SegmentRef
 	if writeAccessor {
-		accessorRef, err = writeLatestBinaryAccessorFromOffsetsFileContext(ctx, dir, segRef, checksumBytes, offsetsName, count)
+		accessorRef, err = writeLatestBinaryAccessorFromOffsetsFileContext(installCtx, dir, segRef, checksumBytes, offsetsName, count)
 		if err != nil {
-			return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
+			return segRef, accessorRef, SegmentRef{}, err
 		}
 	}
-	btreeRef, err := writeLatestBinaryBTreeFromTempFilesContext(ctx, dir, segRef, checksumBytes, btreePayloadName, btreeOffsetsName, btreeCount)
+	btreeRef, err := writeLatestBinaryBTreeFromTempFilesContext(installCtx, dir, segRef, checksumBytes, btreePayloadName, btreeOffsetsName, btreeCount)
 	if err != nil {
-		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
+		return segRef, accessorRef, btreeRef, err
 	}
+	succeeded = true
 	return segRef, accessorRef, btreeRef, nil
 }
 
-func readLatestBinarySegment(path string, ref SegmentRef) (*LatestSegment, error) {
-	data, err := os.ReadFile(path)
+// testAfterLatestBinaryAuthHook is a test-only seam invoked right after
+// openAuthenticatedLatestBinaryFileContext authenticates a binary latest file
+// and before semantic checking or restoration consumes that open descriptor.
+var testAfterLatestBinaryAuthHook func(physPath string)
+
+func openAuthenticatedLatestBinaryFileBoundContext(ctx context.Context, binding authenticatedSnapshotRootBinding, ref SegmentRef) (*os.File, os.FileInfo, string, string, verifiedSnapshotFileFingerprint, error) {
+	if err := contextError(ctx); err != nil {
+		return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	f, normRel, physPath, preStat, err := openSnapshotRegularFileStrictBound(binding, ref.Path)
 	if err != nil {
+		return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	if ref.Size != 0 && uint64(preStat.Size()) != ref.Size {
+		_ = f.Close()
+		return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: segment %q size %d, want %d", ref.Path, preStat.Size(), ref.Size)
+	}
+	preFP := snapshotFileFingerprint(preStat)
+	if ref.Checksum != "" {
+		h := sha256.New()
+		if _, err := io.Copy(h, contextReader{ctx: ctx, r: f}); err != nil {
+			_ = f.Close()
+			return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+		}
+		if hook := testDuringImmutableFileHashHook; hook != nil {
+			hook(physPath)
+		}
+		if got := "sha256:" + hex.EncodeToString(h.Sum(nil)); !strings.EqualFold(got, ref.Checksum) {
+			_ = f.Close()
+			return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: segment %q checksum %s, want %s", ref.Path, got, ref.Checksum)
+		}
+		if err := verifyAuthenticatedOpenFileUnchanged(f, preStat, preFP, ref.Path); err != nil {
+			_ = f.Close()
+			return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+		}
+		if err := binding.verify(ref.Path); err != nil {
+			_ = f.Close()
+			return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+		}
+		if err := verifyAuthenticatedSnapshotPathStillBound(binding.canonRoot, normRel, physPath, preStat, ref.Path); err != nil {
+			_ = f.Close()
+			return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			_ = f.Close()
+			return nil, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+		}
+	}
+	if hook := testAfterLatestBinaryAuthHook; hook != nil {
+		hook(physPath)
+	}
+	return f, preStat, normRel, physPath, preFP, nil
+}
+
+func openAuthenticatedLatestBinaryFileContext(ctx context.Context, dir string, ref SegmentRef) (*os.File, os.FileInfo, string, string, string, verifiedSnapshotFileFingerprint, error) {
+	binding, err := captureAuthenticatedSnapshotRootBinding(dir)
+	if err != nil {
+		return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	f, preStat, normRel, physPath, preFP, err := openAuthenticatedLatestBinaryFileBoundContext(ctx, binding, ref)
+	if err != nil {
+		return nil, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	return f, preStat, binding.canonRoot, normRel, physPath, preFP, nil
+}
+
+func readLatestBinarySegment(path string, ref SegmentRef) (*LatestSegment, error) {
+	lstatPre, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !lstatPre.Mode().IsRegular() {
+		return nil, fmt.Errorf("snapshots: refusing non-regular latest binary segment %q", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	preStat, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !preStat.Mode().IsRegular() || !os.SameFile(lstatPre, preStat) {
+		return nil, fmt.Errorf("snapshots: latest binary segment %q changed identity while opening", path)
+	}
+	preFP := snapshotFileFingerprint(preStat)
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyAuthenticatedOpenFileUnchanged(f, preStat, preFP, path); err != nil {
 		return nil, err
 	}
 	if err := verifyLatestBinaryRef(path, ref, data); err != nil {
@@ -421,20 +548,30 @@ func readLatestBinarySegment(path string, ref SegmentRef) (*LatestSegment, error
 }
 
 func restoreLatestBinarySegmentToStore(dir string, ref SegmentRef, store latestHotStore) error {
+	binding, err := captureAuthenticatedSnapshotRootBinding(dir)
+	if err != nil {
+		return err
+	}
+	return restoreLatestBinarySegmentToStoreBound(binding, ref, store)
+}
+
+func restoreLatestBinarySegmentToStoreBound(binding authenticatedSnapshotRootBinding, ref SegmentRef, store latestHotStore) error {
 	if store == nil {
 		return errors.New("snapshots: nil latest hot store")
 	}
-	path := filepath.Join(dir, ref.Path)
-	if err := verifyLatestBinaryFileRef(path, ref); err != nil {
-		return err
-	}
-	file, header, err := openLatestBinaryReader(path, ref)
+	// Open strictly and authenticate checksum ONCE, then stream restoration
+	// directly from that exact open descriptor without reopening ref.Path.
+	file, stat, normRel, physPath, fp, err := openAuthenticatedLatestBinaryFileBoundContext(context.Background(), binding, ref)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
+	header, err := openLatestBinaryReaderFromFile(file, stat, physPath, ref)
+	if err != nil {
+		return err
+	}
 	if header.kind != SegmentLatest {
-		return fmt.Errorf("snapshots: latest binary segment %q kind %q, want %q", path, header.kind, SegmentLatest)
+		return fmt.Errorf("snapshots: latest binary segment %q kind %q, want %q", physPath, header.kind, SegmentLatest)
 	}
 	var prev []byte
 	for i := uint64(0); i < header.count; i++ {
@@ -454,7 +591,13 @@ func restoreLatestBinarySegmentToStore(dir string, ref SegmentRef, store latestH
 		}
 		prev = key
 	}
-	return nil
+	if err := verifyAuthenticatedOpenFileUnchanged(file, stat, fp, ref.Path); err != nil {
+		return err
+	}
+	if err := verifyAuthenticatedSnapshotPathStillBound(binding.canonRoot, normRel, physPath, stat, ref.Path); err != nil {
+		return err
+	}
+	return binding.verify(ref.Path)
 }
 
 func checkLatestBinarySegment(dir string, ref SegmentRef) error {
@@ -462,64 +605,93 @@ func checkLatestBinarySegment(dir string, ref SegmentRef) error {
 }
 
 func checkLatestBinarySegmentContext(ctx context.Context, dir string, ref SegmentRef) error {
-	if err := contextError(ctx); err != nil {
-		return err
-	}
-	path := filepath.Join(dir, ref.Path)
-	if err := verifyLatestBinaryFileRefContext(ctx, path, ref); err != nil {
-		return err
-	}
-	file, header, err := openLatestBinaryReader(path, ref)
+	file, _, _, _, _, _, _, err := checkAndOpenAuthenticatedLatestBinarySegmentContext(ctx, dir, ref)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
-	stat, err := file.Stat()
+	_ = file.Close()
+	return nil
+}
+
+func checkAndOpenAuthenticatedLatestBinarySegmentContext(ctx context.Context, dir string, ref SegmentRef) (*os.File, latestBinaryHeader, os.FileInfo, string, string, string, verifiedSnapshotFileFingerprint, error) {
+	binding, err := captureAuthenticatedSnapshotRootBinding(dir)
 	if err != nil {
-		return err
+		return nil, latestBinaryHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	file, header, stat, normRel, path, fp, err := checkAndOpenAuthenticatedLatestBinarySegmentBoundContext(ctx, binding, ref)
+	if err != nil {
+		return nil, latestBinaryHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	return file, header, stat, binding.canonRoot, normRel, path, fp, nil
+}
+
+func checkAndOpenAuthenticatedLatestBinarySegmentBoundContext(ctx context.Context, binding authenticatedSnapshotRootBinding, ref SegmentRef) (*os.File, latestBinaryHeader, os.FileInfo, string, string, verifiedSnapshotFileFingerprint, error) {
+	file, stat, normRel, path, fp, err := openAuthenticatedLatestBinaryFileBoundContext(ctx, binding, ref)
+	if err != nil {
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	closeOnErr := true
+	defer func() {
+		if closeOnErr {
+			_ = file.Close()
+		}
+	}()
+	header, err := openLatestBinaryReaderFromFile(file, stat, path, ref)
+	if err != nil {
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
 	if header.kind != SegmentLatest {
-		return fmt.Errorf("snapshots: latest binary segment %q kind %q, want %q", path, header.kind, SegmentLatest)
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary segment %q kind %q, want %q", path, header.kind, SegmentLatest)
 	}
 	if (header.dataset == SegmentDatasetCommitmentRoot || header.dataset == SegmentDatasetCommitmentHead || header.dataset == SegmentDatasetExecutionCheckpoint) && header.count != 1 {
-		return fmt.Errorf("snapshots: commitment root segment entries = %d, want 1", header.count)
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: commitment root segment entries = %d, want 1", header.count)
 	}
 	var prev []byte
 	for i := uint64(0); i < header.count; i++ {
 		if err := contextError(ctx); err != nil {
-			return err
+			return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 		}
 		key, valueLen, err := readLatestBinaryEntryKey(file, header.fileSize, header.compressedValues)
 		if err != nil {
-			return fmt.Errorf("snapshots: decode latest binary key %d: %w", i, err)
+			return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: decode latest binary key %d: %w", i, err)
 		}
 		if len(prev) > 0 && bytes.Compare(prev, key) >= 0 {
-			return errors.New("snapshots: latest binary entries are not strictly sorted")
+			return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, errors.New("snapshots: latest binary entries are not strictly sorted")
 		}
 		value, err := readLatestBinaryValueBytes(file, valueLen, header.fileSize)
 		if err != nil {
-			return fmt.Errorf("snapshots: decode latest binary value %d: %w", i, err)
+			return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: decode latest binary value %d: %w", i, err)
 		}
 		if err := validateLatestEntry(header.dataset, LatestEntry{Key: key, Value: value}); err != nil {
-			return err
+			return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 		}
 		prev = key
 	}
 	pos, err := file.Seek(0, io.SeekCurrent)
 	if err != nil {
-		return err
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
 	if pos < 0 {
-		return fmt.Errorf("snapshots: latest binary segment %q negative offset %d", path, pos)
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary segment %q negative offset %d", path, pos)
 	}
 	size := uint64(stat.Size())
 	if uint64(pos) > size {
-		return fmt.Errorf("snapshots: latest binary segment %q read offset %d beyond size %d", path, pos, size)
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary segment %q read offset %d beyond size %d", path, pos, size)
 	}
 	if uint64(pos) != size {
-		return fmt.Errorf("snapshots: latest binary segment %q has %d trailing bytes", path, size-uint64(pos))
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary segment %q has %d trailing bytes", path, size-uint64(pos))
 	}
-	return nil
+	if err := verifyAuthenticatedOpenFileUnchanged(file, stat, fp, ref.Path); err != nil {
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	if err := verifyAuthenticatedSnapshotPathStillBound(binding.canonRoot, normRel, path, stat, ref.Path); err != nil {
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	if err := binding.verify(ref.Path); err != nil {
+		return nil, latestBinaryHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	closeOnErr = false
+	return file, header, stat, normRel, path, fp, nil
 }
 
 func checkLatestBinaryAccessor(dir string, ref SegmentRef) error {
@@ -527,53 +699,82 @@ func checkLatestBinaryAccessor(dir string, ref SegmentRef) error {
 }
 
 func checkLatestBinaryAccessorContext(ctx context.Context, dir string, ref SegmentRef) error {
-	if err := contextError(ctx); err != nil {
-		return err
-	}
-	path := filepath.Join(dir, ref.Path)
-	if err := verifyLatestBinaryFileRefContext(ctx, path, ref); err != nil {
-		return err
-	}
-	file, header, err := openLatestBinaryAccessorReader(dir, ref)
+	file, _, _, _, _, _, _, err := checkAndOpenAuthenticatedLatestBinaryAccessorContext(ctx, dir, ref)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
-	stat, err := file.Stat()
+	_ = file.Close()
+	return nil
+}
+
+func checkAndOpenAuthenticatedLatestBinaryAccessorContext(ctx context.Context, dir string, ref SegmentRef) (*os.File, latestBinaryAccessorHeader, os.FileInfo, string, string, string, verifiedSnapshotFileFingerprint, error) {
+	binding, err := captureAuthenticatedSnapshotRootBinding(dir)
 	if err != nil {
-		return err
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	file, header, stat, normRel, path, fp, err := checkAndOpenAuthenticatedLatestBinaryAccessorBoundContext(ctx, binding, ref)
+	if err != nil {
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	return file, header, stat, binding.canonRoot, normRel, path, fp, nil
+}
+
+func checkAndOpenAuthenticatedLatestBinaryAccessorBoundContext(ctx context.Context, binding authenticatedSnapshotRootBinding, ref SegmentRef) (*os.File, latestBinaryAccessorHeader, os.FileInfo, string, string, verifiedSnapshotFileFingerprint, error) {
+	file, stat, normRel, path, fp, err := openAuthenticatedLatestBinaryFileBoundContext(ctx, binding, ref)
+	if err != nil {
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	closeOnErr := true
+	defer func() {
+		if closeOnErr {
+			_ = file.Close()
+		}
+	}()
+	header, err := openLatestBinaryAccessorReaderFromFile(file, stat, ref)
+	if err != nil {
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 	}
 	if header.kind != SegmentAccessor {
-		return fmt.Errorf("snapshots: latest binary accessor %q kind %q, want %q", path, header.kind, SegmentAccessor)
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary accessor %q kind %q, want %q", path, header.kind, SegmentAccessor)
 	}
 	if header.segmentSize < latestBinaryHeaderSize {
-		return fmt.Errorf("snapshots: latest binary accessor %q segment size %d below header size", path, header.segmentSize)
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary accessor %q segment size %d below header size", path, header.segmentSize)
 	}
 	if header.count > (^uint64(0)-uint64(latestBinaryAccessorHeaderSize))/8 {
-		return fmt.Errorf("snapshots: latest binary accessor %q count %d overflows payload size", path, header.count)
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary accessor %q count %d overflows payload size", path, header.count)
 	}
 	expectedSize := uint64(latestBinaryAccessorHeaderSize) + header.count*8
 	if uint64(stat.Size()) != expectedSize {
-		return fmt.Errorf("snapshots: latest binary accessor %q size %d, want %d from count", path, stat.Size(), expectedSize)
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary accessor %q size %d, want %d from count", path, stat.Size(), expectedSize)
 	}
 	var prev uint64
 	for i := uint64(0); i < header.count; i++ {
 		if err := contextError(ctx); err != nil {
-			return err
+			return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
 		}
 		offset, err := readLatestBinaryAccessorOffsetAt(file, i)
 		if err != nil {
-			return fmt.Errorf("snapshots: decode latest binary accessor offset %d: %w", i, err)
+			return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: decode latest binary accessor offset %d: %w", i, err)
 		}
 		if offset < latestBinaryHeaderSize || offset >= header.segmentSize {
-			return fmt.Errorf("snapshots: latest binary accessor offset %d out of bounds: %d", i, offset)
+			return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, fmt.Errorf("snapshots: latest binary accessor offset %d out of bounds: %d", i, offset)
 		}
 		if i > 0 && offset <= prev {
-			return errors.New("snapshots: latest binary accessor offsets are not strictly increasing")
+			return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, errors.New("snapshots: latest binary accessor offsets are not strictly increasing")
 		}
 		prev = offset
 	}
-	return nil
+	if err := verifyAuthenticatedOpenFileUnchanged(file, stat, fp, ref.Path); err != nil {
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	if err := verifyAuthenticatedSnapshotPathStillBound(binding.canonRoot, normRel, path, stat, ref.Path); err != nil {
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	if err := binding.verify(ref.Path); err != nil {
+		return nil, latestBinaryAccessorHeader{}, nil, "", "", verifiedSnapshotFileFingerprint{}, err
+	}
+	closeOnErr = false
+	return file, header, stat, normRel, path, fp, nil
 }
 
 func readLatestBinaryValue(path string, ref SegmentRef, key []byte) ([]byte, bool, error) {
@@ -938,6 +1139,13 @@ func iterateLatestBinaryPrefixByBTreeFile(dir, path string, ref SegmentRef, btre
 }
 
 func openLatestBinaryReader(path string, ref SegmentRef) (*os.File, latestBinaryHeader, error) {
+	lstatInfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, latestBinaryHeader{}, err
+	}
+	if !lstatInfo.Mode().IsRegular() {
+		return nil, latestBinaryHeader{}, fmt.Errorf("snapshots: refusing non-regular latest binary segment %q", path)
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, latestBinaryHeader{}, err
@@ -947,24 +1155,34 @@ func openLatestBinaryReader(path string, ref SegmentRef) (*os.File, latestBinary
 		_ = file.Close()
 		return nil, latestBinaryHeader{}, err
 	}
-	fileSize := uint64(stat.Size())
-	if ref.Size != 0 {
-		if fileSize != ref.Size {
-			_ = file.Close()
-			return nil, latestBinaryHeader{}, fmt.Errorf("snapshots: segment %q size %d, want %d", path, stat.Size(), ref.Size)
-		}
+	if !stat.Mode().IsRegular() || !os.SameFile(lstatInfo, stat) {
+		_ = file.Close()
+		return nil, latestBinaryHeader{}, fmt.Errorf("snapshots: latest binary segment %q changed identity while opening", path)
 	}
-	header, err := readLatestBinaryHeader(file, fileSize)
+	header, err := openLatestBinaryReaderFromFile(file, stat, path, ref)
 	if err != nil {
 		_ = file.Close()
 		return nil, latestBinaryHeader{}, err
 	}
+	return file, header, nil
+}
+
+func openLatestBinaryReaderFromFile(file *os.File, stat os.FileInfo, path string, ref SegmentRef) (latestBinaryHeader, error) {
+	fileSize := uint64(stat.Size())
+	if ref.Size != 0 {
+		if fileSize != ref.Size {
+			return latestBinaryHeader{}, fmt.Errorf("snapshots: segment %q size %d, want %d", path, stat.Size(), ref.Size)
+		}
+	}
+	header, err := readLatestBinaryHeader(file, fileSize)
+	if err != nil {
+		return latestBinaryHeader{}, err
+	}
 	header.fileSize = fileSize
 	if err := validateLatestBinaryHeaderRefMetadata(path, ref, header); err != nil {
-		_ = file.Close()
-		return nil, latestBinaryHeader{}, err
+		return latestBinaryHeader{}, err
 	}
-	return file, header, nil
+	return header, nil
 }
 
 func isLatestBinarySegmentPath(path string) bool {
@@ -1032,7 +1250,7 @@ func writeLatestBinaryAccessorForSegment(dir string, ref SegmentRef) (SegmentRef
 	size, checksumText := latestBinaryMetadata(data)
 	accessorRef.Size = size
 	accessorRef.Checksum = checksumText
-	if err := writeLatestBinaryFile(filepath.Join(dir, accessorRef.Path), data); err != nil {
+	if err := writeLatestBinaryFileInDir(dir, accessorRef.Path, data, nil); err != nil {
 		return SegmentRef{}, err
 	}
 	return accessorRef, nil
@@ -1111,16 +1329,23 @@ func writeLatestBinaryAccessorFromOffsetsFileContext(ctx context.Context, dir st
 	if err := tmp.Close(); err != nil {
 		return SegmentRef{}, err
 	}
-	size, checksum, _, err := latestBinaryFileMetadataContext(ctx, tmpName)
+	size, checksum, _, srcFP, srcFPStable, err := latestBinaryFileMetadataWithFingerprintContext(ctx, tmpName)
 	if err != nil {
 		return SegmentRef{}, err
+	}
+	var srcAuth *verifiedSnapshotFileFingerprint
+	if srcFPStable {
+		srcAuth = &srcFP
 	}
 	accessorRef.Size = size
 	accessorRef.Checksum = checksum
 	if err := contextError(ctx); err != nil {
 		return SegmentRef{}, err
 	}
-	if err := os.Rename(tmpName, abs); err != nil {
+	if outcome, err := installImmutableSnapshotFileWithAuth(dir, accessorRef.Path, tmpName, size, checksum, pendingOutputScopeFromContext(ctx), "", srcAuth); err != nil {
+		if outcome.Created {
+			return accessorRef, err
+		}
 		return SegmentRef{}, err
 	}
 	return accessorRef, nil
@@ -1248,16 +1473,23 @@ func writeLatestBinaryBTreeFromTempFilesContext(ctx context.Context, dir string,
 	if err := tmp.Close(); err != nil {
 		return SegmentRef{}, err
 	}
-	size, checksum, _, err := latestBinaryFileMetadataContext(ctx, tmpName)
+	size, checksum, _, srcFP, srcFPStable, err := latestBinaryFileMetadataWithFingerprintContext(ctx, tmpName)
 	if err != nil {
 		return SegmentRef{}, err
+	}
+	var srcAuth *verifiedSnapshotFileFingerprint
+	if srcFPStable {
+		srcAuth = &srcFP
 	}
 	btreeRef.Size = size
 	btreeRef.Checksum = checksum
 	if err := contextError(ctx); err != nil {
 		return SegmentRef{}, err
 	}
-	if err := os.Rename(tmpName, abs); err != nil {
+	if outcome, err := installImmutableSnapshotFileWithAuth(dir, btreeRef.Path, tmpName, size, checksum, pendingOutputScopeFromContext(ctx), "", srcAuth); err != nil {
+		if outcome.Created {
+			return btreeRef, err
+		}
 		return SegmentRef{}, err
 	}
 	return btreeRef, nil
@@ -1523,94 +1755,95 @@ func openLatestBinaryAccessorReader(dir string, ref SegmentRef) (*os.File, lates
 	if ref.Kind != SegmentAccessor {
 		return nil, latestBinaryAccessorHeader{}, fmt.Errorf("snapshots: latest binary accessor %q kind %q, want %q", ref.Path, ref.Kind, SegmentAccessor)
 	}
-	file, err := os.Open(filepath.Join(dir, ref.Path))
+	file, _, _, _, stat, err := openSnapshotRegularFileStrict(dir, ref.Path)
 	if err != nil {
 		return nil, latestBinaryAccessorHeader{}, err
 	}
-	stat, err := file.Stat()
+	header, err := openLatestBinaryAccessorReaderFromFile(file, stat, ref)
 	if err != nil {
 		_ = file.Close()
 		return nil, latestBinaryAccessorHeader{}, err
+	}
+	return file, header, nil
+}
+
+func openLatestBinaryAccessorReaderFromFile(file *os.File, stat os.FileInfo, ref SegmentRef) (latestBinaryAccessorHeader, error) {
+	if ref.Kind != SegmentAccessor {
+		return latestBinaryAccessorHeader{}, fmt.Errorf("snapshots: latest binary accessor %q kind %q, want %q", ref.Path, ref.Kind, SegmentAccessor)
 	}
 	fileSize := uint64(stat.Size())
 	if ref.Size != 0 {
 		if fileSize != ref.Size {
-			_ = file.Close()
-			return nil, latestBinaryAccessorHeader{}, fmt.Errorf("snapshots: accessor %q size %d, want %d", ref.Path, stat.Size(), ref.Size)
+			return latestBinaryAccessorHeader{}, fmt.Errorf("snapshots: accessor %q size %d, want %d", ref.Path, stat.Size(), ref.Size)
 		}
 	}
 	header, err := readLatestBinaryAccessorHeader(file, fileSize)
 	if err != nil {
-		_ = file.Close()
-		return nil, latestBinaryAccessorHeader{}, err
+		return latestBinaryAccessorHeader{}, err
 	}
 	header.fileSize = fileSize
 	if ref.Dataset != "" && header.dataset != ref.normalizedDataset() {
-		_ = file.Close()
-		return nil, latestBinaryAccessorHeader{}, fmt.Errorf("snapshots: latest binary accessor %q dataset %q, want %q", ref.Path, header.dataset, ref.normalizedDataset())
+		return latestBinaryAccessorHeader{}, fmt.Errorf("snapshots: latest binary accessor %q dataset %q, want %q", ref.Path, header.dataset, ref.normalizedDataset())
 	}
 	if header.domain != ref.Domain {
-		_ = file.Close()
-		return nil, latestBinaryAccessorHeader{}, fmt.Errorf("snapshots: latest binary accessor %q domain %#04x, want %#04x", ref.Path, uint16(header.domain), uint16(ref.Domain))
+		return latestBinaryAccessorHeader{}, fmt.Errorf("snapshots: latest binary accessor %q domain %#04x, want %#04x", ref.Path, uint16(header.domain), uint16(ref.Domain))
 	}
 	if header.fromTxNum != ref.FromTxNum || header.toTxNum != ref.ToTxNum {
-		_ = file.Close()
-		return nil, latestBinaryAccessorHeader{}, fmt.Errorf("snapshots: latest binary accessor %q range [%d,%d], want [%d,%d]", ref.Path, header.fromTxNum, header.toTxNum, ref.FromTxNum, ref.ToTxNum)
+		return latestBinaryAccessorHeader{}, fmt.Errorf("snapshots: latest binary accessor %q range [%d,%d], want [%d,%d]", ref.Path, header.fromTxNum, header.toTxNum, ref.FromTxNum, ref.ToTxNum)
 	}
 	if ref.Size != 0 && ref.Size != latestBinaryAccessorHeaderSize+header.count*8 {
-		_ = file.Close()
-		return nil, latestBinaryAccessorHeader{}, fmt.Errorf("snapshots: latest binary accessor %q size %d, want %d from count", ref.Path, ref.Size, latestBinaryAccessorHeaderSize+header.count*8)
+		return latestBinaryAccessorHeader{}, fmt.Errorf("snapshots: latest binary accessor %q size %d, want %d from count", ref.Path, ref.Size, latestBinaryAccessorHeaderSize+header.count*8)
 	}
-	return file, header, nil
+	return header, nil
 }
 
 func openLatestBinaryBTreeReader(dir string, ref SegmentRef) (*os.File, latestBinaryBTreeHeader, error) {
 	if ref.Kind != SegmentBTree {
 		return nil, latestBinaryBTreeHeader{}, fmt.Errorf("snapshots: latest binary btree %q kind %q, want %q", ref.Path, ref.Kind, SegmentBTree)
 	}
-	file, err := os.Open(filepath.Join(dir, ref.Path))
+	file, _, _, _, stat, err := openSnapshotRegularFileStrict(dir, ref.Path)
 	if err != nil {
 		return nil, latestBinaryBTreeHeader{}, err
 	}
-	stat, err := file.Stat()
+	header, err := openLatestBinaryBTreeReaderFromFile(file, stat, ref)
 	if err != nil {
 		_ = file.Close()
 		return nil, latestBinaryBTreeHeader{}, err
+	}
+	return file, header, nil
+}
+
+func openLatestBinaryBTreeReaderFromFile(file *os.File, stat os.FileInfo, ref SegmentRef) (latestBinaryBTreeHeader, error) {
+	if ref.Kind != SegmentBTree {
+		return latestBinaryBTreeHeader{}, fmt.Errorf("snapshots: latest binary btree %q kind %q, want %q", ref.Path, ref.Kind, SegmentBTree)
 	}
 	fileSize := uint64(stat.Size())
 	if ref.Size != 0 {
 		if fileSize != ref.Size {
-			_ = file.Close()
-			return nil, latestBinaryBTreeHeader{}, fmt.Errorf("snapshots: latest binary btree %q size %d, want %d", ref.Path, stat.Size(), ref.Size)
+			return latestBinaryBTreeHeader{}, fmt.Errorf("snapshots: latest binary btree %q size %d, want %d", ref.Path, stat.Size(), ref.Size)
 		}
 	}
 	header, err := readLatestBinaryBTreeHeader(file, fileSize)
 	if err != nil {
-		_ = file.Close()
-		return nil, latestBinaryBTreeHeader{}, err
+		return latestBinaryBTreeHeader{}, err
 	}
 	header.fileSize = fileSize
 	if ref.Dataset != "" && header.dataset != ref.normalizedDataset() {
-		_ = file.Close()
-		return nil, latestBinaryBTreeHeader{}, fmt.Errorf("snapshots: latest binary btree %q dataset %q, want %q", ref.Path, header.dataset, ref.normalizedDataset())
+		return latestBinaryBTreeHeader{}, fmt.Errorf("snapshots: latest binary btree %q dataset %q, want %q", ref.Path, header.dataset, ref.normalizedDataset())
 	}
 	if header.domain != ref.Domain {
-		_ = file.Close()
-		return nil, latestBinaryBTreeHeader{}, fmt.Errorf("snapshots: latest binary btree %q domain %#04x, want %#04x", ref.Path, uint16(header.domain), uint16(ref.Domain))
+		return latestBinaryBTreeHeader{}, fmt.Errorf("snapshots: latest binary btree %q domain %#04x, want %#04x", ref.Path, uint16(header.domain), uint16(ref.Domain))
 	}
 	if header.fromTxNum != ref.FromTxNum || header.toTxNum != ref.ToTxNum {
-		_ = file.Close()
-		return nil, latestBinaryBTreeHeader{}, fmt.Errorf("snapshots: latest binary btree %q range [%d,%d], want [%d,%d]", ref.Path, header.fromTxNum, header.toTxNum, ref.FromTxNum, ref.ToTxNum)
+		return latestBinaryBTreeHeader{}, fmt.Errorf("snapshots: latest binary btree %q range [%d,%d], want [%d,%d]", ref.Path, header.fromTxNum, header.toTxNum, ref.FromTxNum, ref.ToTxNum)
 	}
 	if header.blockSize == 0 {
-		_ = file.Close()
-		return nil, latestBinaryBTreeHeader{}, fmt.Errorf("snapshots: latest binary btree %q has zero block size", ref.Path)
+		return latestBinaryBTreeHeader{}, fmt.Errorf("snapshots: latest binary btree %q has zero block size", ref.Path)
 	}
 	if ref.Size != 0 && ref.Size < latestBinaryBTreeHeaderSize+header.count*8 {
-		_ = file.Close()
-		return nil, latestBinaryBTreeHeader{}, fmt.Errorf("snapshots: latest binary btree %q size %d below offset table size", ref.Path, ref.Size)
+		return latestBinaryBTreeHeader{}, fmt.Errorf("snapshots: latest binary btree %q size %d below offset table size", ref.Path, ref.Size)
 	}
-	return file, header, nil
+	return header, nil
 }
 
 func readLatestBinaryAccessorHeader(r io.Reader, fileSize uint64) (latestBinaryAccessorHeader, error) {
@@ -2575,27 +2808,62 @@ func latestBinaryFileMetadata(path string) (uint64, string, [sha256.Size]byte, e
 }
 
 func latestBinaryFileMetadataContext(ctx context.Context, path string) (uint64, string, [sha256.Size]byte, error) {
+	size, checksum, sum, _, _, err := latestBinaryFileMetadataWithFingerprintContext(ctx, path)
+	return size, checksum, sum, err
+}
+
+func latestBinaryFileMetadataWithFingerprintContext(ctx context.Context, path string) (uint64, string, [sha256.Size]byte, verifiedSnapshotFileFingerprint, bool, error) {
 	var checksum [sha256.Size]byte
+	lstatPre, err := os.Lstat(path)
+	if err != nil {
+		return 0, "", checksum, verifiedSnapshotFileFingerprint{}, false, err
+	}
+	if !lstatPre.Mode().IsRegular() {
+		return 0, "", checksum, verifiedSnapshotFileFingerprint{}, false, fmt.Errorf("snapshots: %q is not a regular file", path)
+	}
 	file, err := os.Open(path)
 	if err != nil {
-		return 0, "", checksum, err
+		return 0, "", checksum, verifiedSnapshotFileFingerprint{}, false, err
 	}
 	defer file.Close()
+	preStat, err := file.Stat()
+	if err != nil {
+		return 0, "", checksum, verifiedSnapshotFileFingerprint{}, false, err
+	}
+	if !preStat.Mode().IsRegular() || !os.SameFile(lstatPre, preStat) {
+		return 0, "", checksum, verifiedSnapshotFileFingerprint{}, false, fmt.Errorf("snapshots: file %q changed identity before hashing", path)
+	}
+	preFP := snapshotFileFingerprint(preStat)
 	hash := sha256.New()
 	size, err := io.Copy(hash, contextReader{ctx: ctx, r: file})
 	if err != nil {
-		return 0, "", checksum, err
+		return 0, "", checksum, verifiedSnapshotFileFingerprint{}, false, err
+	}
+	if hook := testDuringImmutableFileHashHook; hook != nil {
+		hook(path)
 	}
 	sum := hash.Sum(nil)
 	copy(checksum[:], sum)
-	return uint64(size), "sha256:" + hex.EncodeToString(sum), checksum, nil
+	postStat, postErr := file.Stat()
+	lstatPost, lErr := os.Lstat(path)
+	if postErr != nil || lErr != nil {
+		return 0, "", checksum, verifiedSnapshotFileFingerprint{}, false, fmt.Errorf("snapshots: file %q changed or disappeared during hashing: %w", path, errors.Join(postErr, lErr))
+	}
+	postFP := snapshotFileFingerprint(postStat)
+	lFP := snapshotFileFingerprint(lstatPost)
+	if !snapshotFileIdentityMatches(preFP, postFP) || !snapshotFileIdentityMatches(postFP, lFP) {
+		return 0, "", checksum, verifiedSnapshotFileFingerprint{}, false, fmt.Errorf("snapshots: file %q changed identity during hashing", path)
+	}
+	stable := preFP.hasChangeTime && postFP.hasChangeTime && lFP.hasChangeTime
+	return uint64(size), "sha256:" + hex.EncodeToString(sum), checksum, lFP, stable, nil
 }
 
-func writeLatestBinaryFile(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+func writeLatestBinaryFileInDir(dir, relPath string, data []byte, ownerScope *pendingOutputScope) error {
+	abs := filepath.Join(dir, relPath)
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(abs), "."+filepath.Base(abs)+".*.tmp")
 	if err != nil {
 		return err
 	}
@@ -2612,7 +2880,19 @@ func writeLatestBinaryFile(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, path)
+	size, checksum := latestBinaryMetadata(data)
+	outcome, err := installImmutableSnapshotFile(dir, relPath, tmpName, size, checksum, ownerScope)
+	if err != nil {
+		if outcome.Created && ownerScope == nil {
+			reclaimUnreferencedBuiltOutcome(dir, nil, SegmentRef{Path: relPath, Size: size, Checksum: checksum}, outcome)
+		}
+		return err
+	}
+	return nil
+}
+
+func writeLatestBinaryFile(path string, data []byte) error {
+	return writeLatestBinaryFileInDir(filepath.Dir(path), filepath.Base(path), data, nil)
 }
 
 func latestBinaryDatasetCode(dataset SegmentDataset) (uint16, error) {

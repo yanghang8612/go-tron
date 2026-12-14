@@ -227,7 +227,7 @@ func adoptionNext(m *Manifest, pairs []accessorAdoptionPair, reverse bool) (*Man
 	return next, nil
 }
 
-func adoptionWriteNew(path string, data []byte) error {
+func adoptionWriteNew(rootDir, path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".accessor-adopt-*.tmp")
 	if err != nil {
 		return err
@@ -246,7 +246,7 @@ func adoptionWriteNew(path string, data []byte) error {
 	if err = os.Link(f.Name(), path); err != nil {
 		return err
 	}
-	return syncSnapshotDir(filepath.Dir(path))
+	return syncSnapshotOutputDirWithSync(rootDir, path, nil)
 }
 
 func adoptionWriteJournal(dir string, j *accessorAdoptionJournal) error {
@@ -294,8 +294,14 @@ func adoptionInstall(ctx context.Context, sourceDir, targetDir string, source, t
 	}
 	path := filepath.Join(targetDir, target.Path)
 	if _, err = os.Lstat(path); err == nil {
-		_, err = adoptionRead(ctx, targetDir, target)
-		return err
+		if _, err = adoptionRead(ctx, targetDir, target); err != nil {
+			return err
+		}
+		// Re-sync the nested directory ancestry up to targetDir even when an
+		// identical file already exists so a retry following an earlier
+		// post-install directory-sync failure establishes crash durability
+		// before publishing the new manifest.
+		return syncSnapshotOutputDirWithSync(targetDir, path, nil)
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -303,9 +309,9 @@ func adoptionInstall(ctx context.Context, sourceDir, targetDir string, source, t
 		if err = os.Link(filepath.Join(sourceDir, source.Path), path); err != nil {
 			return err
 		}
-		return syncSnapshotDir(filepath.Dir(path))
+		return syncSnapshotOutputDirWithSync(targetDir, path, nil)
 	}
-	return adoptionWriteNew(path, b)
+	return adoptionWriteNew(targetDir, path, b)
 }
 
 func adoptionPublish(ctx context.Context, dir, before string, next *Manifest) error {
@@ -450,9 +456,16 @@ func AdoptHistoryAccessorsV11Context(ctx context.Context, dir string, opts Histo
 			}
 			r.AlreadyApplied, r.Trios, r.TuplesVerified = true, len(j.Pairs), j.TuplesVerified
 			r.AfterGeneration, r.AfterManifestSHA = m.Generation, checksumBytes(data)
-			if opts.Apply && j.Status != "published" {
-				j.Status = "published"
-				err = adoptionWriteJournal(receipt, &j)
+			if opts.Apply {
+				// Reconfirm snapshot root directory durability before marking
+				// the journal published following an earlier uncertain rename.
+				if err = syncSnapshotOutputDirWithSync(dir, filepath.Join(dir, ManifestFile), nil); err != nil {
+					return r, err
+				}
+				if j.Status != "published" {
+					j.Status = "published"
+					err = adoptionWriteJournal(receipt, &j)
+				}
 			}
 			return r, err
 		}
@@ -556,10 +569,10 @@ func AdoptHistoryAccessorsV11Context(ctx context.Context, dir string, opts Histo
 	}
 	j.Version, j.Status, j.CandidateDir = 1, "prepared", opts.CandidateDir
 	j.BeforeManifestSHA, j.AfterManifestSHA, j.TuplesVerified = checksumBytes(data), checksumBytes(nextData), r.TuplesVerified
-	if err = adoptionWriteNew(filepath.Join(receipt, "before-manifest.json"), data); err != nil {
+	if err = adoptionWriteNew(receipt, filepath.Join(receipt, "before-manifest.json"), data); err != nil {
 		return r, err
 	}
-	if err = adoptionWriteNew(filepath.Join(receipt, "after-manifest.json"), nextData); err != nil {
+	if err = adoptionWriteNew(receipt, filepath.Join(receipt, "after-manifest.json"), nextData); err != nil {
 		return r, err
 	}
 	if err = adoptionWriteJournal(receipt, &j); err != nil {
@@ -669,9 +682,16 @@ func rollbackAdoptedAccessors(ctx context.Context, dir, receipt string, m *Manif
 	if adoptionPairsActive(m, j.Pairs, true) {
 		r.RolledBack, r.AlreadyApplied, r.Trios = true, true, len(j.Pairs)
 		r.AfterGeneration, r.AfterManifestSHA = m.Generation, r.BeforeManifestSHA
-		if apply && j.Status != "rolled-back" {
-			j.Status = "rolled-back"
-			return r, adoptionWriteJournal(receipt, j)
+		if apply {
+			// Reconfirm snapshot root directory durability before transitioning
+			// the rollback journal following an earlier uncertain rename.
+			if err := syncSnapshotOutputDirWithSync(dir, filepath.Join(dir, ManifestFile), nil); err != nil {
+				return r, err
+			}
+			if j.Status != "rolled-back" {
+				j.Status = "rolled-back"
+				return r, adoptionWriteJournal(receipt, j)
+			}
 		}
 		return r, nil
 	}

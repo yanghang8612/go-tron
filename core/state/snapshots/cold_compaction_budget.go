@@ -41,27 +41,28 @@ const (
 // Protected by Runner.passMu. A merge recovery belongs to optional compaction,
 // independently of the deadline for publishing and pruning new cold history.
 type historyCompactionBudgetState struct {
-	notBefore                   time.Time
-	pending                     bool
-	pendingAt                   time.Time
-	inputCosts                  *historyCompactionCostCache
-	outerMetrics                *historyCompactionOuterMetrics
-	routingRetiredCursor        retiredMetadataSweepCursor
-	systemRouting               systemRoutingRefreshState
-	preferMetadata              bool
-	heavyRoutingTurn            int
-	lightRoutingSinceHeavy      int
-	nonEventCompactionTurns     int
-	routingCompactionTurns      int
-	heavyRoutingCompactionTurns int
-	eventLogCompactHintBlk      uint64
-	eventLogCompactMaxToHint    uint64
-	eventLogCompactIdleGen      uint64
-	eventLogCompactLastBusy     bool
-	historyCompactIdleGen       uint64
-	accessorV12UpgradeIdleGen   uint64
-	accessorV12Skipped          map[string]struct{}
-	pendingEventLogRetiredTrim  []string
+	notBefore                      time.Time
+	pending                        bool
+	pendingAt                      time.Time
+	inputCosts                     *historyCompactionCostCache
+	outerMetrics                   *historyCompactionOuterMetrics
+	routingRetiredCursor           retiredMetadataSweepCursor
+	systemRouting                  systemRoutingRefreshState
+	preferMetadata                 bool
+	heavyRoutingTurn               int
+	lightRoutingSinceHeavy         int
+	nonEventCompactionTurns        int
+	routingCompactionTurns         int
+	heavyRoutingCompactionTurns    int
+	eventLogCompactHintBlk         uint64
+	eventLogCompactMaxToHint       uint64
+	eventLogCompactIdleGen         uint64
+	eventLogCompactLastBusy        bool
+	historyCompactIdleGen          uint64
+	accessorV12UpgradeIdleGen      uint64
+	accessorV12Skipped             map[string]struct{}
+	pendingEventLogRetiredTrim     []string
+	pendingEventLogRetiredTrimRefs map[string]SegmentRef
 }
 
 // Consume one priority opportunity, never a history admission deadline. Without
@@ -562,7 +563,7 @@ func (r *Runner) tryCompactEventLogs(ctx context.Context, busy bool) (EventLogCo
 		return EventLogCompactionResult{}, false, nil
 	}
 	r.syncEventLogCompactionMode(busy)
-	if r.compactionBudget.eventLogCompactIdleGen != 0 {
+	if r.compactionBudget.eventLogCompactIdleGen != 0 && len(r.compactionBudget.pendingEventLogRetiredTrimRefs) == 0 {
 		manifest, err := loadProductionManifestReadOnly(r.cfg.Dir)
 		if err == nil && manifest.Generation == r.compactionBudget.eventLogCompactIdleGen {
 			r.compactionBudget.nonEventCompactionTurns = 0
@@ -572,12 +573,61 @@ func (r *Runner) tryCompactEventLogs(ctx context.Context, busy bool) (EventLogCo
 	evCfg := r.effectiveEventLogCompactionConfig(busy)
 	evCfg.DeferRetiredTrim = !busy
 	evCfg.PendingRetiredTrim = r.compactionBudget.pendingEventLogRetiredTrim
+	evCfg.pendingRetiredTrimRefs = r.compactionBudget.pendingEventLogRetiredTrimRefs
 	evRes, evErr := CompactEventLogsContext(ctx, r.cfg.Dir, evCfg)
 	if evErr != nil {
+		// If the compacted manifest was already published before cleanup/trim
+		// failed, preserve every returned unlinked/retryable ref so subsequent
+		// passes retry trimming them and never mark this generation idle.
+		if evRes.Compacted {
+			mergedRefs := make(map[string]SegmentRef, len(evRes.retryableRetiredTrimRefs)+len(evRes.unlinkedRefs))
+			for p, ref := range evRes.retryableRetiredTrimRefs {
+				mergedRefs[p] = ref
+			}
+			for p, ref := range evRes.unlinkedRefs {
+				mergedRefs[p] = ref
+			}
+			if len(mergedRefs) > 0 {
+				paths := make([]string, 0, len(mergedRefs))
+				for p := range mergedRefs {
+					paths = append(paths, p)
+				}
+				sort.Strings(paths)
+				r.compactionBudget.pendingEventLogRetiredTrim = paths
+				r.compactionBudget.pendingEventLogRetiredTrimRefs = mergedRefs
+			} else {
+				r.compactionBudget.pendingEventLogRetiredTrim = nil
+				r.compactionBudget.pendingEventLogRetiredTrimRefs = nil
+			}
+			r.compactionBudget.eventLogCompactIdleGen = 0
+			r.compactionBudget.nonEventCompactionTurns = 0
+			return evRes, true, evErr
+		}
 		return EventLogCompactionResult{}, false, evErr
 	}
 	if evRes.Compacted {
-		r.compactionBudget.pendingEventLogRetiredTrim = evRes.UnlinkedPaths
+		// Merge any retryable retired trims from prior generations with newly
+		// unlinked refs from this compaction so retryable sync failures are
+		// never silently overwritten or lost.
+		mergedRefs := make(map[string]SegmentRef, len(evRes.retryableRetiredTrimRefs)+len(evRes.unlinkedRefs))
+		for p, ref := range evRes.retryableRetiredTrimRefs {
+			mergedRefs[p] = ref
+		}
+		for p, ref := range evRes.unlinkedRefs {
+			mergedRefs[p] = ref
+		}
+		if len(mergedRefs) > 0 {
+			paths := make([]string, 0, len(mergedRefs))
+			for p := range mergedRefs {
+				paths = append(paths, p)
+			}
+			sort.Strings(paths)
+			r.compactionBudget.pendingEventLogRetiredTrim = paths
+			r.compactionBudget.pendingEventLogRetiredTrimRefs = mergedRefs
+		} else {
+			r.compactionBudget.pendingEventLogRetiredTrim = nil
+			r.compactionBudget.pendingEventLogRetiredTrimRefs = nil
+		}
 		r.compactionBudget.eventLogCompactIdleGen = 0
 		r.compactionBudget.nonEventCompactionTurns = 0
 		resolved := evCfg.withDefaults()
@@ -621,22 +671,47 @@ func (r *Runner) tryCompactEventLogs(ctx context.Context, busy bool) (EventLogCo
 		coldSnapshotLog.Info("Compacted event-log segments", fields...)
 		return evRes, true, nil
 	}
-	if len(r.compactionBudget.pendingEventLogRetiredTrim) > 0 {
-		pending := make(map[string]struct{}, len(r.compactionBudget.pendingEventLogRetiredTrim))
+	if len(r.compactionBudget.pendingEventLogRetiredTrim) > 0 || len(r.compactionBudget.pendingEventLogRetiredTrimRefs) > 0 {
+		pending := make(map[string]struct{}, len(r.compactionBudget.pendingEventLogRetiredTrim)+len(r.compactionBudget.pendingEventLogRetiredTrimRefs))
 		for _, p := range r.compactionBudget.pendingEventLogRetiredTrim {
 			if p != "" {
 				pending[p] = struct{}{}
 			}
 		}
-		if _, err := trimUnlinkedEventLogRetiredManifest(r.cfg.Dir, pending); err != nil {
-			return EventLogCompactionResult{}, false, err
+		for p := range r.compactionBudget.pendingEventLogRetiredTrimRefs {
+			if p != "" {
+				pending[p] = struct{}{}
+			}
+		}
+		trimmed, retryable, err := trimUnlinkedEventLogRetiredManifestWithRefsAndRetry(r.cfg.Dir, pending, r.compactionBudget.pendingEventLogRetiredTrimRefs)
+		if err != nil {
+			// Preserve existing pendingEventLogRetiredTrimRefs and keep
+			// eventLogCompactIdleGen cleared so the next pass retries cleanly.
+			r.compactionBudget.eventLogCompactIdleGen = 0
+			return evRes, false, err
+		}
+		evRes.RetiredTrimmed += trimmed
+		if len(retryable) > 0 {
+			// Preserve retryable failures (e.g. dir-sync errors) and keep the
+			// generation non-idle so subsequent passes retry trimming.
+			paths := make([]string, 0, len(retryable))
+			for p := range retryable {
+				paths = append(paths, p)
+			}
+			sort.Strings(paths)
+			r.compactionBudget.pendingEventLogRetiredTrim = paths
+			r.compactionBudget.pendingEventLogRetiredTrimRefs = retryable
+			r.compactionBudget.eventLogCompactIdleGen = 0
+			r.compactionBudget.nonEventCompactionTurns = 0
+			return evRes, false, nil
 		}
 		r.compactionBudget.pendingEventLogRetiredTrim = nil
+		r.compactionBudget.pendingEventLogRetiredTrimRefs = nil
 		if m, err := loadProductionManifestReadOnly(r.cfg.Dir); err == nil {
 			evRes.Generation = m.Generation
 		}
 	}
-	if evRes.Generation > 0 {
+	if evRes.Generation > 0 && len(r.compactionBudget.pendingEventLogRetiredTrimRefs) == 0 {
 		r.compactionBudget.eventLogCompactIdleGen = evRes.Generation
 		r.compactionBudget.eventLogCompactMaxToHint = 0
 	}
