@@ -2,7 +2,6 @@ package snapshots
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -135,16 +134,14 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
 		return nil, fmt.Errorf("snapshots: snapshot root %q is not a physical directory", canonRoot)
 	}
-	// Read manifest.json ONCE into a single immutable byte snapshot and derive
+	// Read manifest.json ONCE into a single immutable snapshot and derive
 	// the digest, inspected manifest, and staging retirement identities from
 	// that exact snapshot (eliminating multi-read A -> B -> A mismatch).
-	rawManifest, err := os.ReadFile(filepath.Join(canonRoot, ManifestFile))
+	snapshotManifest, manifestDigest, _, err := readManifestSnapshotStrict(canonRoot)
 	if err != nil {
-		return nil, err
-	}
-	manifestDigest := sha256.Sum256(rawManifest)
-	snapshotManifest, err := decodeProductionManifest(rawManifest)
-	if err != nil {
+		if errors.Is(err, errManifestSnapshotChanged) {
+			return &PruneRetiredSegmentFilesResult{DeferredForReaders: true}, nil
+		}
 		return nil, err
 	}
 
@@ -166,11 +163,28 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 		}
 		return result, nil
 	}
+	// Phase 1 (outside historyReadLeaseGate & manifestPublicationMu, and AFTER
+	// verifyActive finishes so any temporary verification scratch dirs under
+	// canonRoot have already been cleaned up): build strictly-validated
+	// protection maps and capture fresh manifest, published-lease, and
+	// parent-directory fingerprints for O(P + D) Phase 2 authentication.
+	prot, stale, err := prepareRetirementProtection(canonRoot, retirementPrepareOptions{
+		includeStagedRetired: staging,
+		wantPathsByBase:      true,
+		operation:            "retired prune",
+	})
+	if err != nil {
+		return result, err
+	}
+	if stale || prot.batchSnap.prodRawDigest != manifestDigest {
+		result.DeferredForReaders = true
+		return result, nil
+	}
 
-	// Reacquire binding.mu (when staged) BEFORE historyRetirement ->
+	// Phase 2: Reacquire binding.mu (when staged) BEFORE historyRetirement ->
 	// manifestPublicationMu (strictly preserving acyclic lock ordering),
-	// revalidate readiness, manifest identity, durability, pending output
-	// reservations, and physical path protection maps, then perform unlinks.
+	// revalidate readiness, durability, pending output reservations, and
+	// authenticate Phase 1 protection in O(P + D) syscalls, then perform unlinks.
 	if staging {
 		binding.mu.Lock()
 		defer binding.mu.Unlock()
@@ -191,18 +205,16 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 		result.DeferredForStaging = true
 		return result, nil
 	}
-	currentRawManifest, err := os.ReadFile(filepath.Join(canonRoot, ManifestFile))
-	if err != nil || sha256.Sum256(currentRawManifest) != manifestDigest {
+	if curCanon, rErr := resolveSnapshotRootStrict(dir); rErr != nil || curCanon != canonRoot {
 		result.DeferredForReaders = true
 		return result, nil
 	}
-	liveManifest, err := decodeProductionManifest(currentRawManifest)
-	if err != nil {
+	if curRoot, rErr := os.Lstat(canonRoot); rErr != nil || !curRoot.IsDir() || curRoot.Mode()&os.ModeSymlink != 0 || !os.SameFile(rootInfo, curRoot) {
 		result.DeferredForReaders = true
 		return result, nil
 	}
 	// Confirm the authoritative on-disk manifest is durably synced BEFORE
-	// building physical-path protection maps and unlinking any retired inputs,
+	// authenticating Phase 1 protection maps and unlinking any retired inputs,
 	// covering both staged and non-staged dirs after a prior post-rename syncDir failure.
 	if err := syncDir(canonRoot); err != nil {
 		return result, err
@@ -214,90 +226,38 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 		result.DeferredForReaders = true
 		return result, nil
 	}
-	var allBindings []protectedManifestDirBinding
-	allDirCache := make(map[string]string, 8)
-	liveActive := make(map[string]struct{}, len(liveManifest.Segments))
-	liveActivePhys := make(map[string]struct{}, len(liveManifest.Segments))
-	liveActiveByBase := make(map[string][]os.FileInfo, len(liveManifest.Segments))
-	liveActivePathsByBase := make(map[string][]protectedManifestBasePath, len(liveManifest.Segments))
-	for _, ref := range liveManifest.Segments {
-		if ref.Path == "" {
-			continue
+	if valid, needFallback := verifyRetirementProtectionValidLocked(canonRoot, prot); !valid {
+		if !needFallback {
+			result.DeferredForReaders = true
+			return result, nil
 		}
-		liveActive[ref.Path] = struct{}{}
-		phys, leafInfo, physErr := resolveRefPhysicalPathStrictCachedWithInfo(canonRoot, ref.Path, allDirCache, &allBindings)
-		if physErr != nil {
-			return result, fmt.Errorf("snapshots: resolve active segment %q before retired prune: %w", ref.Path, physErr)
+		fallbackProt, fallbackStale, fallbackErr := prepareRetirementProtection(canonRoot, retirementPrepareOptions{
+			includeStagedRetired: staging,
+			wantPathsByBase:      true,
+			operation:            "retired prune",
+		})
+		if fallbackErr != nil {
+			return result, fallbackErr
 		}
-		liveActivePhys[phys] = struct{}{}
-		base := protectedManifestBaseKey(ref.Path)
-		liveActivePathsByBase[base] = append(liveActivePathsByBase[base], protectedManifestBasePath{relPath: ref.Path, physPath: phys})
-		if leafInfo != nil {
-			liveActiveByBase[base] = append(liveActiveByBase[base], leafInfo)
+		if fallbackStale || fallbackProt.batchSnap.prodRawDigest != manifestDigest {
+			result.DeferredForReaders = true
+			return result, nil
 		}
+		prot = fallbackProt
 	}
-	publishedActive := make(map[string]struct{})
-	publishedActivePhys := make(map[string]struct{})
-	publishedActiveByBase := make(map[string][]os.FileInfo)
-	publishedActivePathsByBase := make(map[string][]protectedManifestBasePath)
-	published, err := LoadPublishedSnapshotManifests(canonRoot)
-	if err != nil {
-		return result, fmt.Errorf("snapshots: recheck published manifest leases before retired prune: %w", err)
-	}
-	for _, generation := range published {
-		for _, ref := range generation.Manifest.Segments {
-			if ref.Path == "" {
-				continue
-			}
-			publishedActive[ref.Path] = struct{}{}
-			phys, leafInfo, physErr := resolveRefPhysicalPathStrictCachedWithInfo(canonRoot, ref.Path, allDirCache, &allBindings)
-			if physErr != nil {
-				return result, fmt.Errorf("snapshots: resolve published segment %q before retired prune: %w", ref.Path, physErr)
-			}
-			publishedActivePhys[phys] = struct{}{}
-			base := protectedManifestBaseKey(ref.Path)
-			publishedActivePathsByBase[base] = append(publishedActivePathsByBase[base], protectedManifestBasePath{relPath: ref.Path, physPath: phys})
-			if leafInfo != nil {
-				publishedActiveByBase[base] = append(publishedActiveByBase[base], leafInfo)
-			}
-		}
-	}
-	var retiredIDs map[string][32]byte
-	var stateHistoryPaths map[string]struct{}
-	var stateHistoryPhysIDs map[string][][32]byte
-	var stateHistoryPhysUnknown map[string]bool
-	if staging {
-		retiredIDs, _, err = retiredHistoryStagingTrios(liveManifest)
-		if err != nil {
-			return result, err
-		}
-		stateHistoryPaths = make(map[string]struct{})
-		stateHistoryPhysIDs = make(map[string][][32]byte)
-		stateHistoryPhysUnknown = make(map[string]bool)
-		for _, ref := range liveManifest.Retired {
-			if ref.NormalizedDataset() == SegmentDatasetStateDomainChange && (ref.Kind == SegmentHistory || ref.Kind == SegmentInverted || ref.Kind == SegmentAccessor) {
-				stateHistoryPaths[ref.Path] = struct{}{}
-				phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, allDirCache, &allBindings)
-				if physErr != nil {
-					return result, fmt.Errorf("snapshots: resolve retired staged segment %q: %w", ref.Path, physErr)
-				}
-				if id, known := retiredIDs[ref.Path]; known {
-					dup := false
-					for _, existing := range stateHistoryPhysIDs[phys] {
-						if existing == id {
-							dup = true
-							break
-						}
-					}
-					if !dup {
-						stateHistoryPhysIDs[phys] = append(stateHistoryPhysIDs[phys], id)
-					}
-				} else {
-					stateHistoryPhysUnknown[phys] = true
-				}
-			}
-		}
-	}
+	allBindings := prot.allBindings
+	liveActive := prot.liveActive
+	liveActivePhys := prot.liveActivePhys
+	liveActiveByBase := prot.liveActiveByBase
+	liveActivePathsByBase := prot.liveActivePathsByBase
+	publishedActive := prot.publishedActive
+	publishedActivePhys := prot.publishedActivePhys
+	publishedActiveByBase := prot.publishedActiveByBase
+	publishedActivePathsByBase := prot.publishedActivePathsByBase
+	retiredIDs := prot.retiredIDs
+	stateHistoryPaths := prot.stateHistoryPaths
+	stateHistoryPhysIDs := prot.stateHistoryPhysIDs
+	stateHistoryPhysUnknown := prot.stateHistoryPhysUnknown
 
 	deletedDirs := make(map[string]struct{})
 	deletedDirInfos := make(map[string]os.FileInfo)
@@ -685,11 +645,12 @@ func inspectRetiredSegmentFilesFromManifest(ctx context.Context, dir string, man
 	// sync into an O(number of active history records) maintenance loop. Keep
 	// the strict preflight immediately before returning deletion candidates.
 	if len(result.PresentFiles) > 0 {
-		verifyManifest := manifestLookupView(manifest)
 		var err error
 		if verifyActive != nil {
+			verifyManifest := manifestLookupView(cloneManifest(manifest))
 			err = verifyActive(ctx, dir, verifyManifest)
 		} else {
+			verifyManifest := manifestLookupView(manifest)
 			_, err = VerifyLoadedManifestFiles(dir, verifyManifest, VerifyManifestOptions{Context: ctx})
 		}
 		if err != nil {

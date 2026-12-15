@@ -9498,7 +9498,7 @@ func (b *TronBackend) historyReaderAt() (*state.PersistentHistoryReader, uint64,
 const (
 	historyReadLeaseRetryInitial = 15 * time.Millisecond
 	historyReadLeaseRetryMaxStep = 100 * time.Millisecond
-	historyReadLeaseRetryBudget  = 2 * time.Second
+	historyReadLeaseRetryBudget  = 5 * time.Second
 )
 
 func retryHistoryReadLeaseBusy(ctx context.Context, budget time.Duration, fn func() error) error {
@@ -9508,6 +9508,9 @@ func retryHistoryReadLeaseBusy(ctx context.Context, budget time.Duration, fn fun
 	deadline := time.Now().Add(budget)
 	delay := historyReadLeaseRetryInitial
 	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		err := fn()
 		if err == nil || !errors.Is(err, snapshots.ErrHistoryReadLeaseBusy) {
 			return err
@@ -11285,46 +11288,106 @@ func (b *TronBackend) scanHotLogsRange(fromBlock, toBlock uint64, filter jsonrpc
 	return b.scanHotLogsRangeContext(context.Background(), fromBlock, toBlock, filter, &estBytes)
 }
 
+const (
+	hotLogRangeRetryBudget   = 1500 * time.Millisecond
+	maxHotLogRangeReorgTries = 3
+)
+
 func (b *TronBackend) scanHotLogsRangeContext(ctx context.Context, fromBlock, toBlock uint64, filter jsonrpc.LogFilter, estBytes *int64) ([]*jsonrpc.RPCLog, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	bloomMatcher := newSectionBloomLogMatcher(b.chain.chaindb, filter)
 	recentGroups := buildLogFilterBloomGroups(filter)
-	var solidified uint64
-	if head := b.chain.CurrentBlock(); head != nil {
-		solidified = b.fastSolidifiedBlockNum(head.Number())
+	retryDeadline := time.Now().Add(hotLogRangeRetryBudget)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(retryDeadline) {
+		retryDeadline = ctxDeadline
 	}
-	blockNums := make([]uint64, 0, toBlock-fromBlock+1)
-	for num := fromBlock; num <= toBlock; num++ {
-		if (num-fromBlock)&255 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
+
+	var baseBytes int64
+	if estBytes != nil {
+		baseBytes = *estBytes
+	}
+
+	for reorgAttempt := 0; reorgAttempt < maxHotLogRangeReorgTries; reorgAttempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		sectionKnown := false
-		if bloomMatcher != nil {
-			mayContain, known, err := bloomMatcher.mayContainKnown(num)
-			if err != nil {
-				bloomMatcher = nil
-			} else if known {
-				sectionKnown = true
-				if !mayContain {
+		// Capture starting epochs and solidified watermark together under a
+		// brief archiveSnapshotMu.RLock() so a range scan can never start
+		// mid-switchFork() and observe a provisional solidified height that is
+		// subsequently rolled back without another reorgEpoch increment.
+		if err := lockRWMutexReadContext(ctx, &b.chain.archiveSnapshotMu); err != nil {
+			return nil, err
+		}
+		reorgEpochBefore := b.chain.reorgEpoch.Load()
+		solidReorgEpochBefore := b.chain.solidifiedReorgEpoch.Load()
+		var solidified uint64
+		if head := b.chain.CurrentBlock(); head != nil {
+			solidified = b.fastSolidifiedBlockNum(head.Number())
+		}
+		b.chain.archiveSnapshotMu.RUnlock()
+		bloomMatcher := newSectionBloomLogMatcher(b.chain.chaindb, filter)
+		blockNums := make([]uint64, 0, toBlock-fromBlock+1)
+		for num := fromBlock; num <= toBlock; num++ {
+			if (num-fromBlock)&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			sectionKnown := false
+			if bloomMatcher != nil {
+				mayContain, known, err := bloomMatcher.mayContainKnown(num)
+				if err != nil {
+					bloomMatcher = nil
+				} else if known {
+					sectionKnown = true
+					if !mayContain {
+						continue
+					}
+				}
+			}
+			if !sectionKnown && len(recentGroups) > 0 && num <= solidified {
+				if mayContain, known := b.recentLogBloom.mayContainSolidified(num, recentGroups); known && !mayContain {
 					continue
 				}
 			}
+			blockNums = append(blockNums, num)
 		}
-		if !sectionKnown && len(recentGroups) > 0 && num <= solidified {
-			if mayContain, known := b.recentLogBloom.mayContainSolidified(num, recentGroups); known && !mayContain {
+
+		attemptEstBytes := baseBytes
+		logs, err := scanLogBlocksContext(ctx, blockNums, logScanWorkerCount(len(blockNums)), filter.MaxResponseBytes, &attemptEstBytes, func(scanCtx context.Context, blockNum uint64) ([]*jsonrpc.RPCLog, error) {
+			return b.scanHotLogsAtBlockWithDeadlineContext(scanCtx, blockNum, solidified, recentGroups, filter, retryDeadline)
+		})
+		// Never mask caller cancellation or deadline expiration behind a
+		// concurrent reorg retry/error.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		// Detect canonical fork switches spanning multiple unsolidified blocks
+		// so block-local retries never assemble a mixed-branch log range. Normal
+		// canonical head advancement does not increment reorgEpoch.
+		reorgChanged := b.chain.reorgEpoch.Load() != reorgEpochBefore
+		solidReorgChanged := b.chain.solidifiedReorgEpoch.Load() != solidReorgEpochBefore
+		affectedByReorg := (toBlock > solidified && reorgChanged) || solidReorgChanged
+		if affectedByReorg {
+			if reorgAttempt+1 < maxHotLogRangeReorgTries && time.Until(retryDeadline) > 0 {
+				runtime.Gosched()
 				continue
 			}
+			return nil, fmt.Errorf("concurrent canonical reorg during hot log range scan [%d,%d]", fromBlock, toBlock)
 		}
-		blockNums = append(blockNums, num)
+		if err != nil {
+			return nil, err
+		}
+		if estBytes != nil {
+			*estBytes = attemptEstBytes
+		}
+		return logs, nil
 	}
-
-	return scanLogBlocksContext(ctx, blockNums, logScanWorkerCount(len(blockNums)), filter.MaxResponseBytes, estBytes, func(scanCtx context.Context, blockNum uint64) ([]*jsonrpc.RPCLog, error) {
-		return b.scanHotLogsAtBlockContext(scanCtx, blockNum, solidified, recentGroups, filter)
-	})
+	return nil, fmt.Errorf("concurrent canonical reorg during hot log range scan [%d,%d]", fromBlock, toBlock)
 }
 
 const (
@@ -11443,12 +11506,17 @@ func scanLogBlocksContext(
 		}
 		close(jobs)
 
+		var firstErrIdx atomic.Int64
+		firstErrIdx.Store(math.MaxInt64)
 		var wg sync.WaitGroup
 		for worker := 0; worker < workers; worker++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				for index := range jobs {
+					if int64(index) > firstErrIdx.Load() {
+						continue
+					}
 					if err := subCtx.Err(); err != nil {
 						errs[index] = err
 						continue
@@ -11456,6 +11524,12 @@ func scanLogBlocksContext(
 					logs, err := scan(subCtx, blockNums[index])
 					results[index], errs[index] = logs, err
 					if err != nil {
+						for {
+							cur := firstErrIdx.Load()
+							if int64(index) >= cur || firstErrIdx.CompareAndSwap(cur, int64(index)) {
+								break
+							}
+						}
 						if errors.Is(err, jsonrpc.ErrResponseTooLarge) {
 							sizeExceeded.Store(true)
 							cancel()
@@ -11507,6 +11581,10 @@ func scanLogBlocksContext(
 }
 
 func (b *TronBackend) scanHotLogsAtBlockContext(ctx context.Context, num uint64, solidified uint64, recentGroups [][][3]uint64, filter jsonrpc.LogFilter) ([]*jsonrpc.RPCLog, error) {
+	return b.scanHotLogsAtBlockWithDeadlineContext(ctx, num, solidified, recentGroups, filter, time.Time{})
+}
+
+func (b *TronBackend) scanHotLogsAtBlockWithDeadlineContext(ctx context.Context, num uint64, solidified uint64, recentGroups [][][3]uint64, filter jsonrpc.LogFilter, retryDeadline time.Time) ([]*jsonrpc.RPCLog, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -11521,7 +11599,7 @@ func (b *TronBackend) scanHotLogsAtBlockContext(ctx context.Context, num uint64,
 			}
 		}
 	}
-	return scanHotLogsAtBlockWithBloomSeq(ctx, db, num, filter, &b.recentLogBloom, num <= solidified, b.chain.HeadStateSeq)
+	return scanHotLogsAtBlockWithBloomSeqDeadline(ctx, db, num, filter, &b.recentLogBloom, num <= solidified, b.chain.HeadStateSeq, retryDeadline)
 }
 
 func scanHotLogsAtBlock(db *rawdb.ChainDB, num uint64, filter jsonrpc.LogFilter) ([]*jsonrpc.RPCLog, error) {
@@ -11561,7 +11639,60 @@ func checkHotLogCanonicalIdentity(ctx context.Context, db *rawdb.ChainDB, num ui
 	return afterHash, true, afterNum == num && afterHash == bh && afterTs == ts, nil
 }
 
+var errHotLogRetryBudgetExhausted = errors.New("hot log consistency retry budget exhausted")
+
+const hotLogConsistencyMaxAttempts = 12
+
+// hotLogConsistencyRetryDelay returns the bounded backoff duration before
+// retry attempt+1: 0 (Gosched), 2, 4, 8, 16, 32, 64, 100, 100, 100, 100ms
+// (526ms cumulative across hotLogConsistencyMaxAttempts = 12).
+func hotLogConsistencyRetryDelay(attempt int) time.Duration {
+	if attempt <= 0 {
+		return 0
+	}
+	delay := time.Duration(1<<min(attempt, 7)) * time.Millisecond
+	if delay > 100*time.Millisecond {
+		delay = 100 * time.Millisecond
+	}
+	return delay
+}
+
+func waitHotLogConsistencyRetry(ctx context.Context, attempt int, retryDeadline time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !retryDeadline.IsZero() && time.Until(retryDeadline) <= 0 {
+		return errHotLogRetryBudgetExhausted
+	}
+	delay := hotLogConsistencyRetryDelay(attempt)
+	if delay == 0 {
+		runtime.Gosched()
+		return ctx.Err()
+	}
+	if !retryDeadline.IsZero() {
+		remaining := time.Until(retryDeadline)
+		if remaining <= 0 {
+			return errHotLogRetryBudgetExhausted
+		}
+		if delay > remaining {
+			delay = remaining
+		}
+	}
+	timer := time.NewTimer(delay)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func scanHotLogsAtBlockWithBloomSeq(ctx context.Context, db *rawdb.ChainDB, num uint64, filter jsonrpc.LogFilter, bloom *recentLogBloomCache, solidified bool, headSeq func() uint64) ([]*jsonrpc.RPCLog, error) {
+	return scanHotLogsAtBlockWithBloomSeqDeadline(ctx, db, num, filter, bloom, solidified, headSeq, time.Time{})
+}
+
+func scanHotLogsAtBlockWithBloomSeqDeadline(ctx context.Context, db *rawdb.ChainDB, num uint64, filter jsonrpc.LogFilter, bloom *recentLogBloomCache, solidified bool, headSeq func() uint64, retryDeadline time.Time) ([]*jsonrpc.RPCLog, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -11570,7 +11701,11 @@ func scanHotLogsAtBlockWithBloomSeq(ctx context.Context, db *rawdb.ChainDB, num 
 	if solidified {
 		seqFn = nil
 	}
-	const maxConsistentAttempts = 6
+	// Live mainnet InsertBlock holds headStateSeq odd for tens to hundreds of
+	// milliseconds; use a bounded context-aware backoff (526ms cumulative across
+	// 12 attempts, further bounded by any shared range retryDeadline) rather than
+	// pure runtime.Gosched() spinning that exhausts in microseconds.
+	const maxConsistentAttempts = hotLogConsistencyMaxAttempts
 	var (
 		blockTimestamp int64
 		blockHash      tcommon.Hash
@@ -11585,8 +11720,16 @@ func scanHotLogsAtBlockWithBloomSeq(ctx context.Context, db *rawdb.ChainDB, num 
 		if seqFn != nil {
 			seq1 = seqFn()
 			if seq1&1 != 0 && attempt+1 < maxConsistentAttempts {
-				runtime.Gosched()
-				continue
+				if waitErr := waitHotLogConsistencyRetry(ctx, attempt, retryDeadline); waitErr != nil {
+					if !errors.Is(waitErr, errHotLogRetryBudgetExhausted) {
+						return nil, waitErr
+					}
+					// Shared range retry budget expired: fall through to one final
+					// canonical check so missing/reorged pinned hashes return (nil, nil)
+					// while still-canonical unstable blocks fail closed.
+				} else {
+					continue
+				}
 			}
 		}
 		rawBlock, hasBlock, err := rawdb.ReadBlockRawStrict(db, num)
@@ -11630,8 +11773,11 @@ func scanHotLogsAtBlockWithBloomSeq(ctx context.Context, db *rawdb.ChainDB, num 
 			}
 			if checkSeqUnstable() || !matches {
 				if attempt+1 < maxConsistentAttempts {
-					runtime.Gosched()
-					continue
+					if waitErr := waitHotLogConsistencyRetry(ctx, attempt, retryDeadline); waitErr == nil {
+						continue
+					} else if !errors.Is(waitErr, errHotLogRetryBudgetExhausted) {
+						return nil, waitErr
+					}
 				}
 				return nil, fmt.Errorf("concurrent canonical block change at height %d during log scan", num)
 			}
@@ -11650,8 +11796,11 @@ func scanHotLogsAtBlockWithBloomSeq(ctx context.Context, db *rawdb.ChainDB, num 
 			}
 			if checkSeqUnstable() || !matches {
 				if attempt+1 < maxConsistentAttempts {
-					runtime.Gosched()
-					continue
+					if waitErr := waitHotLogConsistencyRetry(ctx, attempt, retryDeadline); waitErr == nil {
+						continue
+					} else if !errors.Is(waitErr, errHotLogRetryBudgetExhausted) {
+						return nil, waitErr
+					}
 				}
 				return nil, fmt.Errorf("concurrent canonical block change at height %d during log scan", num)
 			}
@@ -11693,8 +11842,11 @@ func scanHotLogsAtBlockWithBloomSeq(ctx context.Context, db *rawdb.ChainDB, num 
 				return nil, nil
 			}
 			if attempt+1 < maxConsistentAttempts {
-				runtime.Gosched()
-				continue
+				if waitErr := waitHotLogConsistencyRetry(ctx, attempt, retryDeadline); waitErr == nil {
+					continue
+				} else if !errors.Is(waitErr, errHotLogRetryBudgetExhausted) {
+					return nil, waitErr
+				}
 			}
 			return nil, fmt.Errorf("concurrent canonical block change at height %d during log scan", num)
 		}

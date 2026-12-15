@@ -1198,13 +1198,13 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 	if syncDir == nil {
 		syncDir = syncSnapshotDir
 	}
-	release, ok := tryHistoryRetirement()
+	// Fast non-blocking probe: avoid Phase 1 full-catalog strict leaf validation
+	// when a reader already holds a history read lease.
+	probeRelease, ok := tryHistoryRetirement()
 	if !ok {
 		return nil, nil
 	}
-	defer release()
-	manifestPublicationMu.Lock()
-	defer manifestPublicationMu.Unlock()
+	probeRelease()
 
 	canonRoot, err := resolveSnapshotRootStrict(dir)
 	if err != nil {
@@ -1217,14 +1217,38 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
 		return nil, fmt.Errorf("snapshots: snapshot root %q is not a physical directory", canonRoot)
 	}
-	manifestInfoBefore, me := os.Lstat(filepath.Join(canonRoot, ManifestFile))
-	if me != nil {
-		return nil, me
+	if hasPendingSnapshotBuild(canonRoot) {
+		return nil, nil
 	}
-	manifestBeforeFP := snapshotFileFingerprint(manifestInfoBefore)
-	manifest, err := loadProductionManifestReadOnly(canonRoot)
+	// Phase 1 (outside historyReadLeaseGate & manifestPublicationMu):
+	// Strictly validate every active, new, and published segment leaf (preserving
+	// R11-P1-03 fail-closed active leaf symlink rejection) and capture parent-dir
+	// metadata for O(P + D) Phase 2 authentication.
+	prot, stale, err := prepareRetirementProtection(canonRoot, retirementPrepareOptions{
+		extraActive: newRefs,
+		operation:   "event-log cleanup",
+	})
 	if err != nil {
 		return nil, err
+	}
+	if stale {
+		return nil, nil
+	}
+
+	// Phase 2: acquire exclusive gate + publication lock, sync durability,
+	// authenticate Phase 1 protection in O(P + D) syscalls, then unlink.
+	release, ok := tryHistoryRetirement()
+	if !ok {
+		return nil, nil
+	}
+	defer release()
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+	if curCanon, rErr := resolveSnapshotRootStrict(dir); rErr != nil || curCanon != canonRoot {
+		return nil, nil
+	}
+	if curRoot, rErr := os.Lstat(canonRoot); rErr != nil || !curRoot.IsDir() || curRoot.Mode()&os.ModeSymlink != 0 || !os.SameFile(rootInfo, curRoot) {
+		return nil, nil
 	}
 	// Capture candidate physical paths and original fingerprints BEFORE syncDir
 	// so a same-size replacement or external tier redirect occurring during
@@ -1280,54 +1304,27 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 	if curRoot, rErr := os.Lstat(canonRoot); rErr != nil || !curRoot.IsDir() || curRoot.Mode()&os.ModeSymlink != 0 || !os.SameFile(rootInfo, curRoot) {
 		return nil, nil
 	}
-	if manifestInfoAfter, mErr := os.Lstat(filepath.Join(canonRoot, ManifestFile)); mErr != nil || !snapshotFileIdentityMatches(manifestBeforeFP, snapshotFileFingerprint(manifestInfoAfter)) {
-		return nil, nil
-	}
 	if hasPendingSnapshotBuild(canonRoot) {
 		return nil, nil
 	}
-	keep := make(map[string]struct{}, len(manifest.Segments)+len(newRefs))
-	keepPhys := make(map[string]struct{}, len(manifest.Segments)+len(newRefs))
-	keepByBase := make(map[string][]os.FileInfo, len(manifest.Segments)+len(newRefs))
-	keepDirCache := make(map[string]string, 8)
-	var allBindings []protectedManifestDirBinding
-	addKeep := func(ref SegmentRef) error {
-		if ref.Path == "" {
-			return nil
+	if valid, needFallback := verifyRetirementProtectionValidLocked(canonRoot, prot); !valid {
+		if !needFallback {
+			return nil, nil
 		}
-		keep[ref.Path] = struct{}{}
-		phys, leafInfo, physErr := resolveRefPhysicalPathStrictCachedWithInfo(canonRoot, ref.Path, keepDirCache, &allBindings)
-		if physErr != nil {
-			return fmt.Errorf("snapshots: resolve active segment %q before event-log cleanup: %w", ref.Path, physErr)
+		fallbackProt, fallbackStale, fallbackErr := prepareRetirementProtection(canonRoot, retirementPrepareOptions{
+			extraActive: newRefs,
+			operation:   "event-log cleanup",
+		})
+		if fallbackErr != nil {
+			return nil, fallbackErr
 		}
-		keepPhys[phys] = struct{}{}
-		if leafInfo != nil {
-			base := protectedManifestBaseKey(ref.Path)
-			keepByBase[base] = append(keepByBase[base], leafInfo)
+		if fallbackStale || fallbackProt.batchSnap.prodRawDigest != prot.batchSnap.prodRawDigest {
+			return nil, nil
 		}
-		return nil
+		prot = fallbackProt
 	}
-	for _, ref := range manifest.Segments {
-		if err := addKeep(ref); err != nil {
-			return nil, err
-		}
-	}
-	for _, ref := range newRefs {
-		if err := addKeep(ref); err != nil {
-			return nil, err
-		}
-	}
-	published, err := LoadPublishedSnapshotManifests(canonRoot)
-	if err != nil {
-		return nil, fmt.Errorf("snapshots: load published manifest leases before event-log cleanup: %w", err)
-	}
-	for _, generation := range published {
-		for _, ref := range generation.Manifest.Segments {
-			if err := addKeep(ref); err != nil {
-				return nil, err
-			}
-		}
-	}
+	manifestBeforeFP := prot.batchSnap.prodFileFP
+	allBindings := prot.allBindings
 
 	deleted := make(map[string]SegmentRef, len(allObsRefs))
 	deletedDirs := make(map[string]struct{})
@@ -1349,7 +1346,7 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 		if ref.Path == "" {
 			continue
 		}
-		if _, protected := keep[ref.Path]; protected {
+		if prot.isProtectedPath(ref.Path) {
 			continue
 		}
 		pre, hasPre := preSyncTargets[ref.Path]
@@ -1364,7 +1361,7 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 		if physPath != pre.physPath {
 			continue
 		}
-		if _, protected := keepPhys[physPath]; protected {
+		if prot.isProtectedPhys(physPath) {
 			continue
 		}
 		afterSyncInfo, statErr := os.Lstat(physPath)
@@ -1381,7 +1378,7 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 		if !snapshotFileIdentityMatches(pre.fp, snapshotFileFingerprint(afterSyncInfo)) {
 			continue
 		}
-		if fileInfoMatchesAny(afterSyncInfo, keepByBase[protectedManifestBaseKey(normRel)]) {
+		if prot.matchesProtectedBase(protectedManifestBaseKey(normRel), afterSyncInfo) {
 			continue
 		}
 		beforeFP := pre.fp
@@ -1410,7 +1407,7 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 			curInfo, curStatErr := os.Lstat(physPath)
 			if bindErr != nil || !dirsOK || curErr != nil || curPhys != physPath || curStatErr != nil ||
 				!curInfo.Mode().IsRegular() ||
-				fileInfoMatchesAny(curInfo, keepByBase[protectedManifestBaseKey(normRel)]) ||
+				prot.matchesProtectedBase(protectedManifestBaseKey(normRel), curInfo) ||
 				!snapshotFileIdentityMatches(beforeFP, snapshotFileFingerprint(curInfo)) {
 				return nil
 			}

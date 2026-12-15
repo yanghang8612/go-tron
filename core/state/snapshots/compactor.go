@@ -1188,20 +1188,17 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 		syncDir = syncSnapshotDir
 	}
 	binding, staging := historyStagingRetentionFor(dir)
-	if staging {
-		binding.mu.Lock()
-		defer binding.mu.Unlock()
-		if !binding.ready {
-			return nil
-		}
+	if staging && !binding.isReady() {
+		return nil
 	}
-	release, ok := tryHistoryRetirement()
+	// Fast non-blocking probe: avoid Phase 1 full-catalog strict leaf validation
+	// when a reader already holds a history read lease.
+	probeRelease, ok := tryHistoryRetirement()
 	if !ok {
 		return nil // retired metadata retains the files for a later GC pass
 	}
-	defer release()
-	manifestPublicationMu.Lock()
-	defer manifestPublicationMu.Unlock()
+	probeRelease()
+
 	canonRoot, err := resolveSnapshotRootStrict(dir)
 	if err != nil {
 		return err
@@ -1216,14 +1213,50 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("snapshots: snapshot root %q is not a physical directory", canonRoot)
 	}
-	manifestInfoBefore, me := os.Lstat(filepath.Join(canonRoot, ManifestFile))
-	if me != nil {
-		return me
+	if hasPendingSnapshotBuild(canonRoot) {
+		return nil
 	}
-	manifestBeforeFP := snapshotFileFingerprint(manifestInfoBefore)
-	manifest, err := loadProductionManifestReadOnly(canonRoot)
+	// Phase 1 (outside historyReadLeaseGate & manifestPublicationMu):
+	// Perform strict full-catalog leaf validation (preserving R11-P1-03 active
+	// leaf symlink rejection across all active, new, published, and staged refs)
+	// and record parent-directory metadata for O(P + D) Phase 2 authentication.
+	prot, stale, err := prepareRetirementProtection(canonRoot, retirementPrepareOptions{
+		extraActive:          newRefs,
+		includeStagedRetired: staging,
+		operation:            "compaction cleanup",
+	})
 	if err != nil {
 		return err
+	}
+	if stale {
+		return nil
+	}
+
+	// Phase 2: acquire locks in established acyclic order (binding.mu ->
+	// historyReadLeaseGate -> manifestPublicationMu), sync durability, and
+	// authenticate Phase 1 protection in O(P + D) syscalls.
+	if staging {
+		binding.mu.Lock()
+		defer binding.mu.Unlock()
+		if !binding.ready {
+			return nil
+		}
+	}
+	release, ok := tryHistoryRetirement()
+	if !ok {
+		return nil // retired metadata retains the files for a later GC pass
+	}
+	defer release()
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+	if !staging && historyStagingColdRetentionActive(canonRoot) {
+		return nil
+	}
+	if curCanon, rErr := resolveSnapshotRootStrict(dir); rErr != nil || curCanon != canonRoot {
+		return nil
+	}
+	if curRoot, rErr := os.Lstat(canonRoot); rErr != nil || !curRoot.IsDir() || curRoot.Mode()&os.ModeSymlink != 0 || !os.SameFile(rootInfo, curRoot) {
+		return nil
 	}
 	// Capture candidate physical paths and original fingerprints BEFORE syncDir
 	// so a same-size replacement or external tier symlink redirect occurring
@@ -1280,91 +1313,31 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 	if curRoot, rErr := os.Lstat(canonRoot); rErr != nil || !curRoot.IsDir() || curRoot.Mode()&os.ModeSymlink != 0 || !os.SameFile(rootInfo, curRoot) {
 		return nil
 	}
-	if manifestInfoAfter, mErr := os.Lstat(filepath.Join(canonRoot, ManifestFile)); mErr != nil || !snapshotFileIdentityMatches(manifestBeforeFP, snapshotFileFingerprint(manifestInfoAfter)) {
-		return nil
-	}
 	if hasPendingSnapshotBuild(canonRoot) {
 		return nil
 	}
-	keep := make(map[string]struct{}, len(manifest.Segments)+len(newRefs))
-	keepPhys := make(map[string]struct{}, len(manifest.Segments)+len(newRefs))
-	keepByBase := make(map[string][]os.FileInfo, len(manifest.Segments)+len(newRefs))
-	keepDirCache := make(map[string]string, 8)
-	var allBindings []protectedManifestDirBinding
-	addKeep := func(ref SegmentRef) error {
-		if ref.Path == "" {
+	if valid, needFallback := verifyRetirementProtectionValidLocked(canonRoot, prot); !valid {
+		if !needFallback {
 			return nil
 		}
-		keep[ref.Path] = struct{}{}
-		phys, leafInfo, physErr := resolveRefPhysicalPathStrictCachedWithInfo(canonRoot, ref.Path, keepDirCache, &allBindings)
-		if physErr != nil {
-			return fmt.Errorf("snapshots: resolve active segment %q before compaction cleanup: %w", ref.Path, physErr)
+		fallbackProt, fallbackStale, fallbackErr := prepareRetirementProtection(canonRoot, retirementPrepareOptions{
+			extraActive:          newRefs,
+			includeStagedRetired: staging,
+			operation:            "compaction cleanup",
+		})
+		if fallbackErr != nil {
+			return fallbackErr
 		}
-		keepPhys[phys] = struct{}{}
-		if leafInfo != nil {
-			base := protectedManifestBaseKey(ref.Path)
-			keepByBase[base] = append(keepByBase[base], leafInfo)
+		if fallbackStale || fallbackProt.batchSnap.prodRawDigest != prot.batchSnap.prodRawDigest {
+			return nil
 		}
-		return nil
+		prot = fallbackProt
 	}
-	for _, ref := range manifest.Segments {
-		if err := addKeep(ref); err != nil {
-			return err
-		}
-	}
-	for _, ref := range newRefs {
-		if err := addKeep(ref); err != nil {
-			return err
-		}
-	}
-	// A published immutable manifest is an active downloader lease even after
-	// the live manifest has retired its input segments. Compaction may unlink
-	// only files that are absent from every retained catalog generation; the
-	// regular retired-file pass reclaims them after the lease grace expires.
-	published, err := LoadPublishedSnapshotManifests(canonRoot)
-	if err != nil {
-		return fmt.Errorf("snapshots: load published manifest leases before compaction cleanup: %w", err)
-	}
-	for _, generation := range published {
-		for _, ref := range generation.Manifest.Segments {
-			if err := addKeep(ref); err != nil {
-				return err
-			}
-		}
-	}
-	var retiredIDs map[string][32]byte
-	var stateHistoryPhysIDs map[string][][32]byte
-	var stateHistoryPhysUnknown map[string]bool
-	if staging {
-		retiredIDs, _, err = retiredHistoryStagingTrios(manifest)
-		if err != nil {
-			return err
-		}
-		stateHistoryPhysIDs = make(map[string][][32]byte)
-		stateHistoryPhysUnknown = make(map[string]bool)
-		for _, ref := range manifest.Retired {
-			if ref.NormalizedDataset() == SegmentDatasetStateDomainChange && (ref.Kind == SegmentHistory || ref.Kind == SegmentInverted || ref.Kind == SegmentAccessor) {
-				phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, keepDirCache, &allBindings)
-				if physErr != nil {
-					return fmt.Errorf("snapshots: resolve retired staged segment %q before compaction cleanup: %w", ref.Path, physErr)
-				}
-				if id, known := retiredIDs[ref.Path]; known {
-					dup := false
-					for _, existing := range stateHistoryPhysIDs[phys] {
-						if existing == id {
-							dup = true
-							break
-						}
-					}
-					if !dup {
-						stateHistoryPhysIDs[phys] = append(stateHistoryPhysIDs[phys], id)
-					}
-				} else {
-					stateHistoryPhysUnknown[phys] = true
-				}
-			}
-		}
-	}
+	manifestBeforeFP := prot.batchSnap.prodFileFP
+	allBindings := prot.allBindings
+	retiredIDs := prot.retiredIDs
+	stateHistoryPhysIDs := prot.stateHistoryPhysIDs
+	stateHistoryPhysUnknown := prot.stateHistoryPhysUnknown
 	deletedDirs := make(map[string]struct{})
 	deletedDirInfos := make(map[string]os.FileInfo)
 	recordDeletedDirs := func(normRel, physPath string) {
@@ -1404,7 +1377,7 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 		if statErr != nil || !curInfo.Mode().IsRegular() {
 			return false
 		}
-		if fileInfoMatchesAny(curInfo, keepByBase[protectedManifestBaseKey(normRel)]) {
+		if prot.matchesProtectedBase(protectedManifestBaseKey(normRel), curInfo) {
 			return false
 		}
 		return snapshotFileIdentityMatches(wantFP, snapshotFileFingerprint(curInfo))
@@ -1418,7 +1391,7 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 			if ref.Path == "" {
 				continue
 			}
-			if _, ok := keep[ref.Path]; ok {
+			if prot.isProtectedPath(ref.Path) {
 				continue
 			}
 			pre, hasPre := preSyncTargets[ref.Path]
@@ -1433,7 +1406,7 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 			if physPath != pre.physPath {
 				continue
 			}
-			if _, ok := keepPhys[physPath]; ok {
+			if prot.isProtectedPhys(physPath) {
 				continue
 			}
 			afterSyncInfo, statErr := os.Lstat(physPath)
@@ -1450,7 +1423,7 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 			if !snapshotFileIdentityMatches(pre.fp, snapshotFileFingerprint(afterSyncInfo)) {
 				continue
 			}
-			if fileInfoMatchesAny(afterSyncInfo, keepByBase[protectedManifestBaseKey(normRel)]) {
+			if prot.matchesProtectedBase(protectedManifestBaseKey(normRel), afterSyncInfo) {
 				continue
 			}
 			beforeFP := pre.fp
