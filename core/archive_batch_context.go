@@ -309,13 +309,22 @@ func (readOnlySnapshotKVStore) Compact([]byte, []byte) error     { return errRea
 func (readOnlySnapshotKVStore) Close() error                     { return nil }
 
 func (b *TronBackend) newPinnedChainView(snapshot *blockbuffer.ReadSnapshot, coldHistory state.StateDomainChangeColdHistory) *rawdb.ChainDB {
-	var anc rawdb.AncientReader
-	if b != nil && b.chain != nil && b.chain.chaindb != nil {
-		anc = b.chain.chaindb.AncientReader
+	var base *rawdb.ChainDB
+	if b != nil && b.chain != nil {
+		base = b.chain.chaindb
 	}
-	view := rawdb.NewChainDB(readOnlySnapshotKVStore{snapshot}, anc)
+	view := base.CloneWithKeyValueStore(readOnlySnapshotKVStore{snapshot})
 	if ci, ok := coldHistory.(rawdb.ChainIndexReader); ok && ci != nil {
 		view.SetChainIndexReader(ci)
+	}
+	if bt, ok := coldHistory.(rawdb.BalanceTraceReader); ok && bt != nil {
+		view.SetBalanceTraceReader(bt)
+	}
+	if sb, ok := coldHistory.(rawdb.SectionBloomReader); ok && sb != nil {
+		view.SetSectionBloomReader(sb)
+	}
+	if el, ok := coldHistory.(rawdb.EventLogReader); ok && el != nil {
+		view.SetEventLogReader(el)
 	}
 	return view
 }

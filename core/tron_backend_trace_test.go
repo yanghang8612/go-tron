@@ -12,8 +12,12 @@ import (
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	chainfreezer "github.com/tronprotocol/go-tron/core/freezer"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
+	"github.com/tronprotocol/go-tron/core/rawdb/pebbledb"
 	"github.com/tronprotocol/go-tron/core/state"
+	statesnapshots "github.com/tronprotocol/go-tron/core/state/snapshots"
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/internal/jsonrpc"
@@ -1360,5 +1364,267 @@ func TestTraceTransaction_AsOfTxNum_OriginEnergyOneSlotAndNonVMError(t *testing.
 	}
 	if len(blockTraces) != 3 || blockTraces[firstTrigIdx].Error != "" || blockTraces[secondTrigIdx].Error != "" {
 		t.Fatalf("unexpected TraceBlockContext(2) results: %+v", blockTraces)
+	}
+}
+
+// TestTraceTransaction_AsOfTxNum_AncientExternalLogsPinnedView verifies that
+// pinned snapshot archive views (used on Pebble-backed nodes) attach cold
+// EventLogReader sidecars so intra-block AsOf(txNum) tracing hits on Ancient V2
+// blocks whose receipts externalize event logs into cold segments instead of
+// silently falling back to full-prefix block replay.
+func TestTraceTransaction_AsOfTxNum_AncientExternalLogsPinnedView(t *testing.T) {
+	diskdb, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
+	if err != nil {
+		t.Fatalf("pebbledb.New: %v", err)
+	}
+	defer diskdb.Close()
+
+	fz, err := rawdbfreezer.NewFreezer(t.TempDir(), "", false, 2049, chainfreezer.FreezerTableSet())
+	if err != nil {
+		t.Fatalf("NewFreezer: %v", err)
+	}
+	defer fz.Close()
+
+	sdb := state.NewDatabase(rawdb.WrapKeyValueStore(diskdb))
+	cfg := *params.MainnetChainConfig
+	cfg.HistoryEnabled = true
+
+	caller := testProcessorAddr(1)
+	origin := testProcessorAddr(2)
+	recipient := testProcessorAddr(3)
+	witness := testProcessorAddr(0x0b)
+	contractAddr := testProcessorAddr(0x89)
+
+	genesis := &params.Genesis{
+		Config:    &cfg,
+		Timestamp: 0,
+		Accounts: []params.GenesisAccount{
+			{Address: caller, Balance: 100_000_000_000},
+			{Address: origin, Balance: 100_000_000_000},
+			{Address: recipient, Balance: 1_000_000},
+			{Address: witness, Balance: 1_000_000},
+		},
+		DynamicProperties: map[string]int64{
+			"allow_creation_of_contracts": 1,
+			"witness_pay_per_block":       16_000_000,
+			"next_maintenance_time":       1<<62 - 1,
+		},
+	}
+	_, genesisHash, err := SetupGenesisBlock(diskdb, genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := rawdb.ReadGenesisStateRoot(diskdb)
+	statedb, err := state.New(root, sdb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statedb.CreateAccount(contractAddr, corepb.AccountType_Contract)
+	statedb.SetContract(contractAddr, &contractpb.SmartContract{
+		OriginAddress:              origin.Bytes(),
+		ContractAddress:            contractAddr.Bytes(),
+		ConsumeUserResourcePercent: 100,
+	})
+	// Increment slot 0, emit a 256-byte LOG1 event (large enough to guarantee
+	// Ancient V2 external log splitting), and return the incremented slot value.
+	code := []byte{
+		byte(vm.PUSH1), 0x00, byte(vm.SLOAD),
+		byte(vm.PUSH1), 0x01, byte(vm.ADD),
+		byte(vm.DUP1),
+		byte(vm.PUSH1), 0x00, byte(vm.SSTORE),
+		byte(vm.DUP1),
+		byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
+		byte(vm.DUP1),
+		byte(vm.PUSH1), 0xe0, byte(vm.MSTORE),
+		byte(vm.PUSH1), 0xaa, // topic0
+		byte(vm.PUSH2), 0x01, 0x00, // size = 256 bytes
+		byte(vm.PUSH1), 0x00, // offset = 0
+		byte(vm.LOG1),
+		byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+	}
+	statedb.SetCode(contractAddr, code)
+	newRoot, err := commitGenesisFixture(t, diskdb, statedb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawdb.WriteGenesisStateRoot(diskdb, newRoot)
+	rawdb.WriteBlockStateRoot(diskdb, genesisHash, newRoot)
+
+	bc, err := NewBlockChainWithAncient(diskdb, sdb, &cfg, rawdb.NewFreezerReader(fz))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { bc.Close() })
+
+	res1, err := BuildBlock(bc, txpool.New(), witness, 3000)
+	if err != nil {
+		t.Fatalf("BuildBlock(1): %v", err)
+	}
+	if err := bc.InsertBlock(res1.Block); err != nil {
+		t.Fatalf("InsertBlock(1): %v", err)
+	}
+
+	pool2 := txpool.New()
+	txTrigA := makeTestTriggerTx(1, contractAddr, []byte{0x01})
+	txTrigA.Proto().RawData.Timestamp = 10
+	txTrigA.Proto().RawData.FeeLimit = 100_000_000
+	txTrigB := makeTestTriggerTx(1, contractAddr, []byte{0x02})
+	txTrigB.Proto().RawData.Timestamp = 20
+	txTrigB.Proto().RawData.FeeLimit = 100_000_000
+	txXfer := makeTestTransferTx(1, 3, 1_000)
+	txXfer.Proto().RawData.Timestamp = 30
+	for _, tx := range []*types.Transaction{txTrigA, txTrigB, txXfer} {
+		if err := pool2.Add(tx); err != nil {
+			t.Fatalf("pool2.Add: %v", err)
+		}
+	}
+	res2, err := BuildBlock(bc, pool2, witness, 6000)
+	if err != nil {
+		t.Fatalf("BuildBlock(2): %v", err)
+	}
+	blk2 := res2.Block
+	if err := bc.InsertBlock(blk2); err != nil {
+		t.Fatalf("InsertBlock(2): %v", err)
+	}
+	res3, err := BuildBlock(bc, txpool.New(), witness, 9000)
+	if err != nil {
+		t.Fatalf("BuildBlock(3): %v", err)
+	}
+	if err := bc.InsertBlock(res3.Block); err != nil {
+		t.Fatalf("InsertBlock(3): %v", err)
+	}
+
+	var trigIndices []int
+	xferIdx := -1
+	for i, tx := range blk2.Transactions() {
+		switch tx.ContractType() {
+		case corepb.Transaction_Contract_TriggerSmartContract:
+			trigIndices = append(trigIndices, i)
+		case corepb.Transaction_Contract_TransferContract:
+			xferIdx = i
+		}
+	}
+	if len(trigIndices) != 2 || xferIdx <= 0 {
+		t.Fatalf("unexpected tx ordering in block 2: trigIndices=%v xferIdx=%d", trigIndices, xferIdx)
+	}
+	secondTrigIdx := trigIndices[1]
+	secondTrigHash := blk2.Transactions()[secondTrigIdx].Hash()
+	xferHash := blk2.Transactions()[xferIdx].Hash()
+
+	// Build a real V4 cold event-log segment for block 2, then freeze blocks 0..2
+	// into Ancient V2 with externalized receipt logs and delete hot tib-2.
+	snapDir := t.TempDir()
+	if _, err := statesnapshots.NewAggregator(snapDir).BuildEventLogsWithBuildOptions(
+		bc.ChainDB(), 2, 2,
+		statesnapshots.EventLogBuildOptions{Version: statesnapshots.EventLogSegmentV4Version},
+	); err != nil {
+		t.Fatalf("BuildEventLogsWithBuildOptions: %v", err)
+	}
+	if _, err := fz.ModifyAncients(func(op rawdb.AncientWriteOp) error {
+		for _, blk := range []*types.Block{bc.GetBlockByNumber(0), res1.Block, blk2} {
+			blockRaw := rawdb.ReadBlockRaw(diskdb, blk.Number())
+			if err := op.AppendRaw(rawdb.AncientBlocksTable, blk.Number(), blockRaw); err != nil {
+				return err
+			}
+			txInfosRaw := rawdb.ReadTransactionInfosRaw(diskdb, blk.Number())
+			if blk.Number() == 2 {
+				compacted, cerr := rawdb.CompactAncientV2RecordWithExternalLogs(rawdb.AncientTxInfosTable, blk.Number(), txInfosRaw, blockRaw)
+				if cerr != nil {
+					return cerr
+				}
+				if len(compacted) >= len(txInfosRaw) {
+					t.Fatalf("expected block 2 ancient receipts to externalize logs (raw=%d compacted=%d)", len(txInfosRaw), len(compacted))
+				}
+				txInfosRaw = compacted
+			}
+			if err := op.AppendRaw(rawdb.AncientTxInfosTable, blk.Number(), txInfosRaw); err != nil {
+				return err
+			}
+			if err := op.AppendRaw(rawdb.AncientStateRootsTable, blk.Number(), rawdb.ReadBlockStateRootRaw(diskdb, blk.Hash())); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ModifyAncients: %v", err)
+	}
+	if err := fz.Sync(); err != nil {
+		t.Fatalf("fz.Sync: %v", err)
+	}
+	if err := rawdb.DeleteTransactionInfosByBlock(diskdb, 2); err != nil {
+		t.Fatalf("DeleteTransactionInfosByBlock(2): %v", err)
+	}
+
+	mgr, err := statesnapshots.OpenManager(snapDir)
+	if err != nil {
+		t.Fatalf("OpenManager: %v", err)
+	}
+	bc.ChainDB().SetEventLogReader(mgr)
+
+	b := &TronBackend{chain: bc}
+	flatName := "flatCallTracer"
+
+	assertAsOfHit := func(label string) {
+		t.Helper()
+		hitsBefore := traceTxAsOfJumpHitsCounter.Snapshot().Count()
+		fallbacksBefore := traceTxAsOfJumpFallbacksCounter.Snapshot().Count()
+		res, err := b.TraceTransactionContext(context.Background(), secondTrigHash, &tracers.TraceConfig{Tracer: &flatName})
+		if err != nil {
+			t.Fatalf("%s: TraceTransactionContext(second trigger): %v", label, err)
+		}
+		if traceTxAsOfJumpHitsCounter.Snapshot().Count() != hitsBefore+1 {
+			t.Fatalf("%s: expected AsOf(txNum) hit on Ancient V2 external-log block (hits %d -> %d, fallbacks %d -> %d)",
+				label, hitsBefore, traceTxAsOfJumpHitsCounter.Snapshot().Count(),
+				fallbacksBefore, traceTxAsOfJumpFallbacksCounter.Snapshot().Count())
+		}
+		if traceTxAsOfJumpFallbacksCounter.Snapshot().Count() != fallbacksBefore {
+			t.Fatalf("%s: unexpected fallback on Ancient V2 external-log block (%d -> %d)",
+				label, fallbacksBefore, traceTxAsOfJumpFallbacksCounter.Snapshot().Count())
+		}
+		frames, ok := res.([]tracers.FlatCallFrame)
+		if !ok || len(frames) != 1 || frames[0].Result == nil || frames[0].Result.Output != "0x0000000000000000000000000000000000000000000000000000000000000002" {
+			t.Fatalf("%s: unexpected flatCallTracer output: %#v", label, res)
+		}
+
+		hitsBefore = traceTxAsOfJumpHitsCounter.Snapshot().Count()
+		fallbacksBefore = traceTxAsOfJumpFallbacksCounter.Snapshot().Count()
+		if _, err := b.TraceTransactionContext(context.Background(), xferHash, &tracers.TraceConfig{Tracer: &flatName}); err == nil {
+			t.Fatalf("%s: expected flatCallTracer error on non-VM TransferContract", label)
+		}
+		if traceTxAsOfJumpHitsCounter.Snapshot().Count() != hitsBefore+1 || traceTxAsOfJumpFallbacksCounter.Snapshot().Count() != fallbacksBefore {
+			t.Fatalf("%s: TransferContract expected AsOf(txNum) hit without fallback (hits %d -> %d, fallbacks %d -> %d)",
+				label, hitsBefore, traceTxAsOfJumpHitsCounter.Snapshot().Count(),
+				fallbacksBefore, traceTxAsOfJumpFallbacksCounter.Snapshot().Count())
+		}
+	}
+
+	// (A) Production mainnet wiring: pinned snapshots.Manager via SetStateColdHistory.
+	b.SetStateColdHistory(mgr)
+	assertAsOfHit("pinned snapshots.Manager")
+
+	// (B) Inherited wiring: stateColdHistory == nil while ChainDB has EventLogReader.
+	b.SetStateColdHistory(nil)
+	assertAsOfHit("inherited ChainDB EventLogReader")
+
+	// (C) Negative control: pinned cold manager with no manifest (typed-nil pin)
+	// must stay manifest-isolated without panicking and still produce the exact
+	// trace via fail-closed prefix replay.
+	emptyMgr, err := statesnapshots.OpenManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenManager(empty): %v", err)
+	}
+	b.SetStateColdHistory(emptyMgr)
+	hitsBefore := traceTxAsOfJumpHitsCounter.Snapshot().Count()
+	res, err := b.TraceTransactionContext(context.Background(), secondTrigHash, &tracers.TraceConfig{Tracer: &flatName})
+	if err != nil {
+		t.Fatalf("empty pinned manager TraceTransactionContext: %v", err)
+	}
+	if traceTxAsOfJumpHitsCounter.Snapshot().Count() != hitsBefore {
+		t.Fatalf("empty pinned manager unexpectedly bypassed manifest isolation (hits %d -> %d)",
+			hitsBefore, traceTxAsOfJumpHitsCounter.Snapshot().Count())
+	}
+	frames, ok := res.([]tracers.FlatCallFrame)
+	if !ok || len(frames) != 1 || frames[0].Result == nil || frames[0].Result.Output != "0x0000000000000000000000000000000000000000000000000000000000000002" {
+		t.Fatalf("empty pinned manager fallback output = %#v", res)
 	}
 }

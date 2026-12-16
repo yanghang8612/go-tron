@@ -3874,7 +3874,7 @@ func (b *TronBackend) tryTraceTransactionAsOfTxNum(
 	if chainView == nil {
 		chainView = b.chain.chaindb
 	}
-	canonicalInfos, hasInfos, err := rawdb.ReadTransactionInfosByBlockStrict(chainView, block.Number())
+	canonicalInfos, hasInfos, err := rawdb.ReadTransactionInfosForBlockStrict(chainView, block)
 	if err != nil || !hasInfos || len(canonicalInfos) != len(txs) {
 		return nil, false, nil
 	}

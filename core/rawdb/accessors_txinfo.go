@@ -519,6 +519,24 @@ func ReadTransactionInfosByBlockStrict(db *ChainDB, blockNum uint64) ([]*corepb.
 	return readTransactionInfosByBlockStrict(db, blockNum, nil)
 }
 
+// ReadTransactionInfosForBlockStrict retrieves the per-block TransactionRet row
+// for a canonical block the caller already holds. On a pinned view, the known
+// block is reused during externalized V2 event-log hydration so the reader does
+// not re-read raw block bytes or re-extract wire identity; live views retain
+// the independent body read.
+func ReadTransactionInfosForBlockStrict(db *ChainDB, block *types.Block) ([]*corepb.TransactionInfo, bool, error) {
+	if block == nil {
+		return nil, false, fmt.Errorf("rawdb: nil block during read transaction infos")
+	}
+	var reuse *types.Block
+	if db != nil {
+		if pinned, ok := db.KeyValueStore.(pointread.PinnedKeyValueView); ok && pinned.IsPinnedKeyValueView() {
+			reuse = block
+		}
+	}
+	return readTransactionInfosByBlockStrict(db, block.Number(), reuse)
+}
+
 // ReadBlockAndTransactionInfosStrict authenticates the body before decoding
 // receipts. Only a pinned view permits reusing that internally read block for
 // external logs; live views retain the independent hydration body read.

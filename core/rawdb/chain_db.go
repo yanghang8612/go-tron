@@ -283,6 +283,23 @@ func NewChainDB(kv ethdb.KeyValueStore, anc AncientReader) *ChainDB {
 	}
 }
 
+// CloneWithKeyValueStore returns a ChainDB backed by kv that inherits the
+// receiver's ancient store and cold lookup sidecars (chainIndex, balanceTrace,
+// sectionBloom, eventLog). The clone gets an isolated ancientTxInfos cache so
+// callers that rebind sidecars (for example to a manifest-pinned snapshot
+// manager) cannot cross-contaminate cached receipt hydrations.
+func (db *ChainDB) CloneWithKeyValueStore(kv ethdb.KeyValueStore) *ChainDB {
+	if db == nil {
+		return NewChainDB(kv, nil)
+	}
+	view := NewChainDB(kv, db.AncientReader)
+	view.chainIndex = db.chainIndex
+	view.balanceTrace = db.balanceTrace
+	view.sectionBloom = db.sectionBloom
+	view.eventLog = db.eventLog
+	return view
+}
+
 // SetChainIndexReader attaches a cold hash lookup sidecar. Passing nil disables
 // the sidecar and leaves all reads on the hot KV/freezer paths.
 func (db *ChainDB) SetChainIndexReader(reader ChainIndexReader) {

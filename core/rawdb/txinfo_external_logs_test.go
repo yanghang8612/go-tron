@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
@@ -154,5 +155,110 @@ func TestExternalizeTransactionInfoLogsLeavesLoglessRowsUnwrapped(t *testing.T) 
 	got, removed, err := ExternalizeTransactionInfoLogs(encoded)
 	if err != nil || removed != 0 || !bytes.Equal(got, encoded) {
 		t.Fatalf("logless externalization len=%d removed=%d err=%v", len(got), removed, err)
+	}
+}
+
+type pinnedKVStoreWrapper struct {
+	ethdb.KeyValueStore
+}
+
+func (pinnedKVStoreWrapper) IsPinnedKeyValueView() bool { return true }
+
+func TestChainDBCloneWithKeyValueStoreInheritsSidecarsAndIsolatesCache(t *testing.T) {
+	block, txHashes := testChainDBEventLogBlockWithTransactions(13, 1)
+	log0 := &corepb.TransactionInfo_Log{Address: []byte{0x61}, Data: bytes.Repeat([]byte{0xab}, 256)}
+	encoded, err := marshalTransactionInfosByBlock(13, []*corepb.TransactionInfo{{
+		Id:          txHashes[0][:],
+		BlockNumber: 13,
+		Fee:         99,
+		Log:         []*corepb.TransactionInfo_Log{log0},
+	}}, block.Timestamp())
+	if err != nil {
+		t.Fatal(err)
+	}
+	external, removed, err := ExternalizeTransactionInfoLogs(encoded)
+	if err != nil || removed == 0 {
+		t.Fatalf("externalize removed=%d err=%v", removed, err)
+	}
+
+	db := NewMemoryDatabase()
+	if err := WriteBlock(db, block); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteTransactionInfosRaw(db, 13, external); err != nil {
+		t.Fatal(err)
+	}
+	parent := NewChainDB(db, NoopAncient{})
+	parentEv := &recordingCoveredEventLogReader{
+		covered: true,
+		rows: []EventLog{
+			{BlockNum: 13, TxIndex: 0, LogIndex: 0, TxHash: txHashes[0], BlockHash: block.Hash(), Address: testChainDBEventLogAddress(0x61), Log: proto.Clone(log0).(*corepb.TransactionInfo_Log)},
+		},
+	}
+	parent.SetEventLogReader(parentEv)
+
+	// Clone inherits eventLog and can hydrate externalized receipts.
+	clone := parent.CloneWithKeyValueStore(pinnedKVStoreWrapper{db})
+	got, ok, err := ReadTransactionInfosForBlockStrict(clone, block)
+	if err != nil || !ok || len(got) != 1 || got[0].Fee != 99 || len(got[0].Log) != 1 || !proto.Equal(got[0].Log[0], log0) {
+		t.Fatalf("clone ReadTransactionInfosForBlockStrict = %+v/%v/%v", got, ok, err)
+	}
+
+	// Rebinding sidecars on the clone must not mutate the parent ChainDB.
+	clone.SetEventLogReader(nil)
+	if _, _, err := ReadTransactionInfosForBlockStrict(clone, block); err == nil || !strings.Contains(err.Error(), "require cold event-log coverage") {
+		t.Fatalf("clone after SetEventLogReader(nil) err = %v, want missing cold event-log coverage", err)
+	}
+	gotParent, ok, err := ReadTransactionInfosByBlockStrict(parent, 13)
+	if err != nil || !ok || len(gotParent) != 1 || !proto.Equal(gotParent[0].Log[0], log0) {
+		t.Fatalf("parent ReadTransactionInfosByBlockStrict after clone rebind = %+v/%v/%v", gotParent, ok, err)
+	}
+}
+
+func TestReadTransactionInfosForBlockStrictReusesPinnedBlockIdentity(t *testing.T) {
+	block, txHashes := testChainDBEventLogBlockWithTransactions(14, 1)
+	log0 := &corepb.TransactionInfo_Log{Address: []byte{0x71}, Data: bytes.Repeat([]byte{0xcd}, 256)}
+	encoded, err := marshalTransactionInfosByBlock(14, []*corepb.TransactionInfo{{
+		Id:          txHashes[0][:],
+		BlockNumber: 14,
+		Fee:         55,
+		Log:         []*corepb.TransactionInfo_Log{log0},
+	}}, block.Timestamp())
+	if err != nil {
+		t.Fatal(err)
+	}
+	external, removed, err := ExternalizeTransactionInfoLogs(encoded)
+	if err != nil || removed == 0 {
+		t.Fatalf("externalize removed=%d err=%v", removed, err)
+	}
+
+	// Intentionally omit block 14 from KV: a pinned view with the already-loaded
+	// block must hydrate external logs without re-reading raw block bytes, while
+	// an unpinned view must retain the independent block read and fail.
+	db := NewMemoryDatabase()
+	if err := WriteTransactionInfosRaw(db, 14, external); err != nil {
+		t.Fatal(err)
+	}
+	ev := &recordingCoveredEventLogReader{
+		covered: true,
+		rows: []EventLog{
+			{BlockNum: 14, TxIndex: 0, LogIndex: 0, TxHash: txHashes[0], BlockHash: block.Hash(), Address: testChainDBEventLogAddress(0x71), Log: proto.Clone(log0).(*corepb.TransactionInfo_Log)},
+		},
+	}
+
+	pinnedCDB := NewChainDB(pinnedKVStoreWrapper{db}, NoopAncient{})
+	pinnedCDB.SetEventLogReader(ev)
+	got, ok, err := ReadTransactionInfosForBlockStrict(pinnedCDB, block)
+	if err != nil || !ok || len(got) != 1 || got[0].Fee != 55 || len(got[0].Log) != 1 || !proto.Equal(got[0].Log[0], log0) {
+		t.Fatalf("pinned ReadTransactionInfosForBlockStrict = %+v/%v/%v", got, ok, err)
+	}
+	if _, _, err := ReadTransactionInfosForBlockStrict(pinnedCDB, nil); err == nil {
+		t.Fatal("ReadTransactionInfosForBlockStrict(nil) = nil, want error")
+	}
+
+	unpinnedCDB := NewChainDB(db, NoopAncient{})
+	unpinnedCDB.SetEventLogReader(ev)
+	if _, _, err := ReadTransactionInfosForBlockStrict(unpinnedCDB, block); err == nil || !strings.Contains(err.Error(), "missing for external transaction logs") {
+		t.Fatalf("unpinned ReadTransactionInfosForBlockStrict err = %v, want missing block error", err)
 	}
 }
