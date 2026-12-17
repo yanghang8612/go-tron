@@ -1,6 +1,9 @@
 package pebbledb
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cockroachdb/pebble"
@@ -154,5 +157,63 @@ func TestL4ToL6ZstdCompressionRoundTrip(t *testing.T) {
 		if len(got) != len(val) || got[0] != 1 || got[1] != byte(i) {
 			t.Fatalf("Get(%d) value mismatch: len=%d head=%x", i, len(got), got[:2])
 		}
+	}
+}
+
+func readPebbleOptionsFile(t *testing.T, dir string) string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(dir, "OPTIONS-*"))
+	if err != nil {
+		t.Fatalf("glob OPTIONS-*: %v", err)
+	}
+	if len(matches) == 0 {
+		t.Fatalf("no OPTIONS-* file in %s", dir)
+	}
+	raw, err := os.ReadFile(matches[len(matches)-1])
+	if err != nil {
+		t.Fatalf("read %s: %v", matches[len(matches)-1], err)
+	}
+	return string(raw)
+}
+
+func TestL0CompactionFileThresholdDefaultOverrideAndValidation(t *testing.T) {
+	if got := DefaultOptions().L0CompactionFileThreshold; got != 128 {
+		t.Fatalf("DefaultOptions().L0CompactionFileThreshold = %d, want 128", got)
+	}
+
+	// Zero value backfills to DefaultOptions().L0CompactionFileThreshold (128).
+	defaultDir := t.TempDir()
+	db, err := New(defaultDir, 16, 32, "l0-files-default/", false, Options{})
+	if err != nil {
+		t.Fatalf("New with zero options: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close default db: %v", err)
+	}
+	if optsText := readPebbleOptionsFile(t, defaultDir); !strings.Contains(optsText, "l0_compaction_file_threshold=128") {
+		t.Fatalf("OPTIONS file missing l0_compaction_file_threshold=128:\n%s", optsText)
+	}
+
+	// Explicit positive override is propagated to Pebble.
+	customDir := t.TempDir()
+	customOpts := DefaultOptions()
+	customOpts.L0CompactionFileThreshold = 256
+	dbCustom, err := New(customDir, 16, 32, "l0-files-custom/", false, customOpts)
+	if err != nil {
+		t.Fatalf("New with custom L0CompactionFileThreshold: %v", err)
+	}
+	if err := dbCustom.Close(); err != nil {
+		t.Fatalf("Close custom db: %v", err)
+	}
+	if optsText := readPebbleOptionsFile(t, customDir); !strings.Contains(optsText, "l0_compaction_file_threshold=256") {
+		t.Fatalf("OPTIONS file missing l0_compaction_file_threshold=256:\n%s", optsText)
+	}
+
+	// Negative threshold is rejected cleanly.
+	negOpts := DefaultOptions()
+	negOpts.L0CompactionFileThreshold = -1
+	if negDB, err := New(t.TempDir(), 16, 32, "l0-files-neg/", false, negOpts); err == nil {
+		_ = negDB.Close()
+		t.Fatal("expected error for negative L0CompactionFileThreshold")
 	}
 }

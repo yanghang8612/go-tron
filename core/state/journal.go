@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	journalSlabChunkSize   = 64
-	journalSlabMaxRetained = 8
+	journalSlabChunkSize   = 128
+	journalSlabMaxRetained = 16
 )
 
 // journalSlab bump-allocates stable pointers to journal entries inside a

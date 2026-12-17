@@ -781,47 +781,17 @@ func (s *StateDB) clearPendingDomainChangeFlushState() {
 	s.changeSet.pendingCollectEndSeq = 0
 	s.changeSet.pendingCollectTxNum = 0
 	s.changeSet.hasPendingCollectTxNum = false
-	if len(s.changeSet.pendingProcessedDirtySynth) > 0 {
-		clear(s.changeSet.pendingProcessedDirtySynth)
-		s.changeSet.pendingProcessedDirtySynth = s.changeSet.pendingProcessedDirtySynth[:0]
-	}
-	if len(s.changeSet.pendingFlushedPhysicalKV) > 0 {
-		clear(s.changeSet.pendingFlushedPhysicalKV)
-		s.changeSet.pendingFlushedPhysicalKV = s.changeSet.pendingFlushedPhysicalKV[:0]
-	}
-	if len(s.changeSet.pendingFlushedSlots) > 0 {
-		clear(s.changeSet.pendingFlushedSlots)
-		s.changeSet.pendingFlushedSlots = s.changeSet.pendingFlushedSlots[:0]
-	}
-	if len(s.changeSet.pendingFlushedGenerations) > 0 {
-		clear(s.changeSet.pendingFlushedGenerations)
-		s.changeSet.pendingFlushedGenerations = s.changeSet.pendingFlushedGenerations[:0]
-	}
-	if len(s.changeSet.pendingFlushedGenMap) > 0 {
-		clear(s.changeSet.pendingFlushedGenMap)
-	}
-	if len(s.changeSet.pendingResetClears) > 0 {
-		clear(s.changeSet.pendingResetClears)
-		s.changeSet.pendingResetClears = s.changeSet.pendingResetClears[:0]
-	}
-	if len(s.changeSet.pendingSyntheticOwners) > 0 {
-		clear(s.changeSet.pendingSyntheticOwners)
-		s.changeSet.pendingSyntheticOwners = s.changeSet.pendingSyntheticOwners[:0]
-	}
-	if len(s.changeSet.pendingSyntheticOwnerMap) > 0 {
-		clear(s.changeSet.pendingSyntheticOwnerMap)
-	}
-	if len(s.changeSet.pendingLiveOwners) > 0 {
-		clear(s.changeSet.pendingLiveOwners)
-		s.changeSet.pendingLiveOwners = s.changeSet.pendingLiveOwners[:0]
-	}
-	if len(s.changeSet.pendingLiveOwnerMap) > 0 {
-		clear(s.changeSet.pendingLiveOwnerMap)
-	}
-	if len(s.changeSet.pendingSinglePassAccountHashes) > 0 {
-		clear(s.changeSet.pendingSinglePassAccountHashes)
-		s.changeSet.pendingSinglePassAccountHashes = s.changeSet.pendingSinglePassAccountHashes[:0]
-	}
+	s.changeSet.pendingProcessedDirtySynth = resetSliceForReuse(s.changeSet.pendingProcessedDirtySynth, domainChangeReuseMaxSliceCap)
+	s.changeSet.pendingFlushedPhysicalKV = resetSliceForReuse(s.changeSet.pendingFlushedPhysicalKV, domainChangeReuseMaxSliceCap)
+	s.changeSet.pendingFlushedSlots = resetSliceForReuse(s.changeSet.pendingFlushedSlots, domainChangeReuseMaxSliceCap)
+	s.changeSet.pendingFlushedGenerations = resetSliceForReuse(s.changeSet.pendingFlushedGenerations, domainChangeReuseMaxSliceCap)
+	s.changeSet.pendingFlushedGenMap = resetMapForReuse(s.changeSet.pendingFlushedGenMap, domainChangeReuseMaxMapEntries)
+	s.changeSet.pendingResetClears = resetSliceForReuse(s.changeSet.pendingResetClears, domainChangeReuseMaxSliceCap)
+	s.changeSet.pendingSyntheticOwners = resetSliceForReuse(s.changeSet.pendingSyntheticOwners, domainChangeReuseMaxSliceCap)
+	s.changeSet.pendingSyntheticOwnerMap = resetMapForReuse(s.changeSet.pendingSyntheticOwnerMap, domainChangeReuseMaxMapEntries)
+	s.changeSet.pendingLiveOwners = resetSliceForReuse(s.changeSet.pendingLiveOwners, domainChangeReuseMaxSliceCap)
+	s.changeSet.pendingLiveOwnerMap = resetMapForReuse(s.changeSet.pendingLiveOwnerMap, domainChangeReuseMaxMapEntries)
+	s.changeSet.pendingSinglePassAccountHashes = resetSliceForReuse(s.changeSet.pendingSinglePassAccountHashes, domainChangeReuseMaxSliceCap)
 }
 
 func (s *StateDB) FlushDomainChangesSince(mark int, txNum uint64) error {
@@ -1276,6 +1246,9 @@ func (s *StateDB) applyCurrentPendingToOverlay(ov *domainChangeCollectedOverlay,
 		}
 	}
 	if len(s.changeSet.pendingProcessedDirtySynth) > 0 && len(s.changeSet.dirtySyntheticOwners) > 0 {
+		if len(s.changeSet.dirtySyntheticOwners) > domainChangeReuseMaxMapEntries {
+			s.changeSet.oversizedMaps = true
+		}
 		// R14-P2-07: Retire a candidate only if its current dirty revision
 		// still matches the revision examined by this collection so a re-dirty
 		// event occurring before promotion is never lost.
@@ -2479,6 +2452,9 @@ func (s *StateDB) forEachEffectiveFlushedStorageSlotInAddrGen(ov *domainChangeCo
 }
 
 func (s *StateDB) purgeFlushedKVAddrGen(ag flushedAddrGenKey, preserveContractRuntimeState bool) {
+	if len(s.changeSet.flushedPhysicalKV) > domainChangeReuseMaxMapEntries || len(s.changeSet.flushedKVByAddrGen) > domainChangeReuseMaxMapEntries {
+		s.changeSet.oversizedMaps = true
+	}
 	if keys := s.changeSet.flushedKVByAddrGen[ag]; len(keys) > 0 {
 		if !preserveContractRuntimeState {
 			for _, fk := range keys {
@@ -2520,6 +2496,11 @@ func (s *StateDB) purgeFlushedKVAddrGen(ag flushedAddrGenKey, preserveContractRu
 }
 
 func (s *StateDB) purgeFlushedStorageSlotsAddrGen(ag flushedAddrGenKey) {
+	if len(s.changeSet.flushedStorageSlots) > domainChangeReuseMaxMapEntries ||
+		len(s.changeSet.flushedStorageSlotsByAddrGen) > domainChangeReuseMaxMapEntries ||
+		len(s.changeSet.flushedStorageSlotsByAGCap) > domainChangeReuseMaxMapEntries {
+		s.changeSet.oversizedMaps = true
+	}
 	if slots := s.changeSet.flushedStorageSlotsByAddrGen[ag]; len(slots) > 0 {
 		for sk := range slots {
 			s.changeSet.flushedSlotSecondaryVisits++
@@ -2542,6 +2523,9 @@ func (s *StateDB) purgeFlushedAddrGenIndexes(ag flushedAddrGenKey, preserveContr
 }
 
 func (s *StateDB) markFlushedSyntheticOwnerDeleted(addr tcommon.Address) {
+	if len(s.changeSet.flushedSyntheticOwners) > domainChangeReuseMaxMapEntries {
+		s.changeSet.oversizedMaps = true
+	}
 	delete(s.changeSet.flushedSyntheticOwners, addr)
 	if s.changeSet.flushedSyntheticOwnersDel == nil {
 		s.changeSet.flushedSyntheticOwnersDel = make(map[tcommon.Address]struct{}, 2)
@@ -2558,6 +2542,9 @@ func (s *StateDB) markFlushedSyntheticOwnerDeleted(addr tcommon.Address) {
 
 func (s *StateDB) setFlushedSyntheticOwner(addr tcommon.Address, st flushedSyntheticOwnerState) {
 	if _, wasDel := s.changeSet.flushedSyntheticOwnersDel[addr]; wasDel {
+		if len(s.changeSet.flushedSyntheticOwnersDel) > domainChangeReuseMaxMapEntries {
+			s.changeSet.oversizedMaps = true
+		}
 		delete(s.changeSet.flushedSyntheticOwnersDel, addr)
 		if s.copiedPublished != nil {
 			if cg, ok := s.copiedPublished.gens[addr]; ok && cg.hasSynthetic && s.changeSet.flushedCopiedSynthRemoved > 0 {
@@ -2607,7 +2594,7 @@ func (s *StateDB) deleteFlushedStorageSlot(sk flushedStorageSlotKey) {
 					}
 					if rowKey, ok := s.copiedPublished.storageSlots[csk]; ok {
 						if s.changeSet.flushedStorageSlots == nil {
-							s.changeSet.flushedStorageSlots = make(map[flushedStorageSlotKey]tcommon.Hash, len(copiedSlots))
+							s.changeSet.flushedStorageSlots = make(map[flushedStorageSlotKey]tcommon.Hash, min(len(copiedSlots), domainChangeReuseMaxMapEntries))
 						}
 						if s.changeSet.flushedStorageSlotsByAddrGen == nil {
 							s.changeSet.flushedStorageSlotsByAddrGen = make(map[flushedAddrGenKey]map[flushedStorageSlotKey]struct{}, 4)
@@ -2633,6 +2620,11 @@ func (s *StateDB) deleteFlushedStorageSlot(sk flushedStorageSlotKey) {
 				}
 			}
 		}
+	}
+	if len(s.changeSet.flushedStorageSlots) > domainChangeReuseMaxMapEntries ||
+		len(s.changeSet.flushedStorageSlotsByAddrGen) > domainChangeReuseMaxMapEntries ||
+		len(s.changeSet.flushedStorageSlotsByAGCap) > domainChangeReuseMaxMapEntries {
+		s.changeSet.oversizedMaps = true
 	}
 	delete(s.changeSet.flushedStorageSlots, sk)
 	if slots := s.changeSet.flushedStorageSlotsByAddrGen[ag]; len(slots) > 0 {
@@ -2708,7 +2700,7 @@ func (s *StateDB) foldCollectedOverlayIntoFlushed(ov *domainChangeCollectedOverl
 	}
 	if len(ov.storageSlots) > 0 {
 		if s.changeSet.flushedStorageSlots == nil {
-			s.changeSet.flushedStorageSlots = make(map[flushedStorageSlotKey]tcommon.Hash, len(ov.storageSlots))
+			s.changeSet.flushedStorageSlots = make(map[flushedStorageSlotKey]tcommon.Hash, min(len(ov.storageSlots), domainChangeReuseMaxMapEntries))
 		}
 		if s.changeSet.flushedStorageSlotsByAddrGen == nil {
 			s.changeSet.flushedStorageSlotsByAddrGen = make(map[flushedAddrGenKey]map[flushedStorageSlotKey]struct{}, 4)
@@ -2733,7 +2725,7 @@ func (s *StateDB) foldCollectedOverlayIntoFlushed(ov *domainChangeCollectedOverl
 	}
 	if len(ov.kvGenerations) > 0 {
 		if s.changeSet.flushedKVGenerations == nil {
-			s.changeSet.flushedKVGenerations = make(map[tcommon.Address]flushedKVGenState, len(ov.kvGenerations))
+			s.changeSet.flushedKVGenerations = make(map[tcommon.Address]flushedKVGenState, min(len(ov.kvGenerations), domainChangeReuseMaxMapEntries))
 		}
 		for addr, st := range ov.kvGenerations {
 			if existing, ok := s.changeSet.flushedKVGenerations[addr]; ok {
@@ -2759,6 +2751,7 @@ func (s *StateDB) foldCollectedOverlayIntoFlushed(ov *domainChangeCollectedOverl
 	for addr, lo := range ov.liveOwners {
 		s.setFlushedLiveOwner(addr, lo)
 	}
+	s.changeSet.noteMapOversized()
 }
 
 type accountFinalDomainTouch struct {
@@ -3187,12 +3180,11 @@ func (s *StateDB) finishDomainChangeFlush() {
 		for _, item := range s.changeSet.pendingResetClears {
 			s.purgeFlushedAddrGenIndexes(flushedAddrGenKey{addr: item.addr, gen: item.gen}, item.preserveContractRuntimeState)
 		}
-		clear(s.changeSet.pendingResetClears)
-		s.changeSet.pendingResetClears = s.changeSet.pendingResetClears[:0]
+		s.changeSet.pendingResetClears = resetSliceForReuse(s.changeSet.pendingResetClears, domainChangeReuseMaxSliceCap)
 	}
 	if len(s.changeSet.pendingFlushedPhysicalKV) > 0 {
 		if s.changeSet.flushedPhysicalKV == nil {
-			s.changeSet.flushedPhysicalKV = make(map[flushedPhysicalKVKey]flushedPhysicalKVState, len(s.changeSet.pendingFlushedPhysicalKV))
+			s.changeSet.flushedPhysicalKV = make(map[flushedPhysicalKVKey]flushedPhysicalKVState, min(len(s.changeSet.pendingFlushedPhysicalKV), domainChangeReuseMaxMapEntries))
 		}
 		if s.changeSet.flushedKVByAddrGen == nil {
 			s.changeSet.flushedKVByAddrGen = make(map[flushedAddrGenKey][]flushedPhysicalKVKey, 4)
@@ -3224,12 +3216,11 @@ func (s *StateDB) finishDomainChangeFlush() {
 				s.changeSet.flushedKVByAddrGen[ag] = append(s.changeSet.flushedKVByAddrGen[ag], item.key)
 			}
 		}
-		clear(s.changeSet.pendingFlushedPhysicalKV)
-		s.changeSet.pendingFlushedPhysicalKV = s.changeSet.pendingFlushedPhysicalKV[:0]
+		s.changeSet.pendingFlushedPhysicalKV = resetSliceForReuse(s.changeSet.pendingFlushedPhysicalKV, domainChangeReuseMaxSliceCap)
 	}
 	if len(s.changeSet.pendingFlushedSlots) > 0 {
 		if s.changeSet.flushedStorageSlots == nil {
-			s.changeSet.flushedStorageSlots = make(map[flushedStorageSlotKey]tcommon.Hash, len(s.changeSet.pendingFlushedSlots))
+			s.changeSet.flushedStorageSlots = make(map[flushedStorageSlotKey]tcommon.Hash, min(len(s.changeSet.pendingFlushedSlots), domainChangeReuseMaxMapEntries))
 		}
 		if s.changeSet.flushedStorageSlotsByAddrGen == nil {
 			s.changeSet.flushedStorageSlotsByAddrGen = make(map[flushedAddrGenKey]map[flushedStorageSlotKey]struct{}, 4)
@@ -3255,12 +3246,11 @@ func (s *StateDB) finishDomainChangeFlush() {
 				s.changeSet.flushedStorageSlots[item.key] = item.rowKey
 			}
 		}
-		clear(s.changeSet.pendingFlushedSlots)
-		s.changeSet.pendingFlushedSlots = s.changeSet.pendingFlushedSlots[:0]
+		s.changeSet.pendingFlushedSlots = resetSliceForReuse(s.changeSet.pendingFlushedSlots, domainChangeReuseMaxSliceCap)
 	}
 	if len(s.changeSet.pendingFlushedGenerations) > 0 {
 		if s.changeSet.flushedKVGenerations == nil {
-			s.changeSet.flushedKVGenerations = make(map[tcommon.Address]flushedKVGenState, len(s.changeSet.pendingFlushedGenerations))
+			s.changeSet.flushedKVGenerations = make(map[tcommon.Address]flushedKVGenState, min(len(s.changeSet.pendingFlushedGenerations), domainChangeReuseMaxMapEntries))
 		}
 		for _, item := range s.changeSet.pendingFlushedGenerations {
 			if st, ok := s.changeSet.flushedKVGenerations[item.addr]; ok {
@@ -3276,11 +3266,8 @@ func (s *StateDB) finishDomainChangeFlush() {
 				}
 			}
 		}
-		clear(s.changeSet.pendingFlushedGenerations)
-		s.changeSet.pendingFlushedGenerations = s.changeSet.pendingFlushedGenerations[:0]
-		if len(s.changeSet.pendingFlushedGenMap) > 0 {
-			clear(s.changeSet.pendingFlushedGenMap)
-		}
+		s.changeSet.pendingFlushedGenerations = resetSliceForReuse(s.changeSet.pendingFlushedGenerations, domainChangeReuseMaxSliceCap)
+		s.changeSet.pendingFlushedGenMap = resetMapForReuse(s.changeSet.pendingFlushedGenMap, domainChangeReuseMaxMapEntries)
 	}
 	if len(s.changeSet.pendingSyntheticOwners) > 0 {
 		for _, item := range s.changeSet.pendingSyntheticOwners {
@@ -3306,32 +3293,26 @@ func (s *StateDB) finishDomainChangeFlush() {
 				s.setFlushedLiveOwner(item.addr, flushedLiveOwnerState{live: true, gen: item.state.gen})
 			}
 		}
-		clear(s.changeSet.pendingSyntheticOwners)
-		s.changeSet.pendingSyntheticOwners = s.changeSet.pendingSyntheticOwners[:0]
-		if len(s.changeSet.pendingSyntheticOwnerMap) > 0 {
-			clear(s.changeSet.pendingSyntheticOwnerMap)
-		}
+		s.changeSet.pendingSyntheticOwners = resetSliceForReuse(s.changeSet.pendingSyntheticOwners, domainChangeReuseMaxSliceCap)
+		s.changeSet.pendingSyntheticOwnerMap = resetMapForReuse(s.changeSet.pendingSyntheticOwnerMap, domainChangeReuseMaxMapEntries)
 	}
 	if len(s.changeSet.pendingLiveOwners) > 0 {
 		for _, item := range s.changeSet.pendingLiveOwners {
 			s.setFlushedLiveOwner(item.addr, item.state)
 		}
-		clear(s.changeSet.pendingLiveOwners)
-		s.changeSet.pendingLiveOwners = s.changeSet.pendingLiveOwners[:0]
-		if len(s.changeSet.pendingLiveOwnerMap) > 0 {
-			clear(s.changeSet.pendingLiveOwnerMap)
-		}
+		s.changeSet.pendingLiveOwners = resetSliceForReuse(s.changeSet.pendingLiveOwners, domainChangeReuseMaxSliceCap)
+		s.changeSet.pendingLiveOwnerMap = resetMapForReuse(s.changeSet.pendingLiveOwnerMap, domainChangeReuseMaxMapEntries)
 	}
 	if len(s.changeSet.pendingSinglePassAccountHashes) > 0 {
 		if s.changeSet.flushedSinglePassAccountHashes == nil {
-			s.changeSet.flushedSinglePassAccountHashes = make(map[tcommon.Address]singlePassAccountHashState, len(s.changeSet.pendingSinglePassAccountHashes)*2)
+			s.changeSet.flushedSinglePassAccountHashes = make(map[tcommon.Address]singlePassAccountHashState, min(len(s.changeSet.pendingSinglePassAccountHashes)*2, domainChangeReuseMaxMapEntries))
 		}
 		for _, item := range s.changeSet.pendingSinglePassAccountHashes {
 			s.changeSet.flushedSinglePassAccountHashes[item.addr] = item.state
 		}
-		clear(s.changeSet.pendingSinglePassAccountHashes)
-		s.changeSet.pendingSinglePassAccountHashes = s.changeSet.pendingSinglePassAccountHashes[:0]
+		s.changeSet.pendingSinglePassAccountHashes = resetSliceForReuse(s.changeSet.pendingSinglePassAccountHashes, domainChangeReuseMaxSliceCap)
 	}
+	s.changeSet.noteMapOversized()
 	if len(s.changeSet.pendingProcessedDirtySynth) > 0 && len(s.changeSet.dirtySyntheticOwners) > 0 {
 		for _, item := range s.changeSet.pendingProcessedDirtySynth {
 			if curRev, present := s.changeSet.dirtySyntheticOwners[item.addr]; present && curRev == item.rev {
@@ -3340,11 +3321,10 @@ func (s *StateDB) finishDomainChangeFlush() {
 		}
 	}
 	if len(s.changeSet.dirtySyntheticOwners) > 0 && !s.hasEffectiveFlushedSyntheticOwners(s.changeSet.collectedOverlay) {
-		clear(s.changeSet.dirtySyntheticOwners)
+		s.changeSet.dirtySyntheticOwners = resetMapForReuse(s.changeSet.dirtySyntheticOwners, domainChangeReuseMaxMapEntries)
 	}
 	if len(s.changeSet.pendingProcessedDirtySynth) > 0 {
-		clear(s.changeSet.pendingProcessedDirtySynth)
-		s.changeSet.pendingProcessedDirtySynth = s.changeSet.pendingProcessedDirtySynth[:0]
+		s.changeSet.pendingProcessedDirtySynth = resetSliceForReuse(s.changeSet.pendingProcessedDirtySynth, domainChangeReuseMaxSliceCap)
 	}
 	if len(s.domainChangeNoJournalAccounts) > 0 {
 		clear(s.domainChangeNoJournalAccounts)

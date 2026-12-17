@@ -2632,6 +2632,98 @@ type domainChangeSetCapture struct {
 	flushedSinglePassAccountHashes map[tcommon.Address]singlePassAccountHashState
 	pendingSinglePassAccountHashes []pendingSinglePassAccountHash
 	lastCollectedStartMark         int
+	oversizedMaps                  bool
+}
+
+const (
+	domainChangeReuseMaxMapEntries = 4096
+	domainChangeReuseMaxSliceCap   = 1024
+)
+
+func resetMapForReuse[K comparable, V any](m map[K]V, maxEntries int) map[K]V {
+	if m == nil || len(m) > maxEntries {
+		return nil
+	}
+	if len(m) > 0 {
+		clear(m)
+	}
+	return m
+}
+
+func resetSliceForReuse[T any](s []T, maxCap int) []T {
+	if cap(s) == 0 || cap(s) > maxCap {
+		return nil
+	}
+	if len(s) > 0 {
+		clear(s)
+	}
+	return s[:0]
+}
+
+func (c *domainChangeSetCapture) noteMapOversized() {
+	if c.oversizedMaps {
+		return
+	}
+	if len(c.flushedPhysicalKV) > domainChangeReuseMaxMapEntries ||
+		len(c.flushedKVByAddrGen) > domainChangeReuseMaxMapEntries ||
+		len(c.flushedKVCleared) > domainChangeReuseMaxMapEntries ||
+		len(c.flushedStorageSlots) > domainChangeReuseMaxMapEntries ||
+		len(c.flushedStorageSlotsDel) > domainChangeReuseMaxMapEntries ||
+		len(c.flushedStorageSlotsByAddrGen) > domainChangeReuseMaxMapEntries ||
+		len(c.flushedStorageSlotsByAGCap) > domainChangeReuseMaxMapEntries ||
+		len(c.flushedStorageSlotsCleared) > domainChangeReuseMaxMapEntries ||
+		len(c.flushedKVGenerations) > domainChangeReuseMaxMapEntries ||
+		len(c.flushedSyntheticOwners) > domainChangeReuseMaxMapEntries ||
+		len(c.flushedSyntheticOwnersDel) > domainChangeReuseMaxMapEntries ||
+		len(c.flushedLiveOwners) > domainChangeReuseMaxMapEntries ||
+		len(c.dirtySyntheticOwners) > domainChangeReuseMaxMapEntries ||
+		len(c.pendingFlushedGenMap) > domainChangeReuseMaxMapEntries ||
+		len(c.pendingSyntheticOwnerMap) > domainChangeReuseMaxMapEntries ||
+		len(c.pendingLiveOwnerMap) > domainChangeReuseMaxMapEntries ||
+		len(c.flushedSinglePassAccountHashes) > domainChangeReuseMaxMapEntries {
+		c.oversizedMaps = true
+	}
+}
+
+// resetForReuse returns a freshly zeroed domainChangeSetCapture while
+// preserving bounded, cleared map and slice backing storage across blocks on
+// the reused-StateDB sync path. Oversized structures from outlier blocks
+// (including maps that exceeded the retention cap earlier in the block and
+// later shrank via deletion/purge) are dropped so they cannot pin heap memory.
+func (c *domainChangeSetCapture) resetForReuse() domainChangeSetCapture {
+	if c.oversizedMaps {
+		return domainChangeSetCapture{
+			scratch: c.scratch,
+		}
+	}
+	return domainChangeSetCapture{
+		scratch:                        c.scratch,
+		flushedPhysicalKV:              resetMapForReuse(c.flushedPhysicalKV, domainChangeReuseMaxMapEntries),
+		flushedKVByAddrGen:             resetMapForReuse(c.flushedKVByAddrGen, domainChangeReuseMaxMapEntries),
+		flushedKVCleared:               resetMapForReuse(c.flushedKVCleared, domainChangeReuseMaxMapEntries),
+		flushedStorageSlots:            resetMapForReuse(c.flushedStorageSlots, domainChangeReuseMaxMapEntries),
+		flushedStorageSlotsDel:         resetMapForReuse(c.flushedStorageSlotsDel, domainChangeReuseMaxMapEntries),
+		flushedStorageSlotsByAddrGen:   resetMapForReuse(c.flushedStorageSlotsByAddrGen, domainChangeReuseMaxMapEntries),
+		flushedStorageSlotsByAGCap:     resetMapForReuse(c.flushedStorageSlotsByAGCap, domainChangeReuseMaxMapEntries),
+		flushedStorageSlotsCleared:     resetMapForReuse(c.flushedStorageSlotsCleared, domainChangeReuseMaxMapEntries),
+		flushedKVGenerations:           resetMapForReuse(c.flushedKVGenerations, domainChangeReuseMaxMapEntries),
+		flushedSyntheticOwners:         resetMapForReuse(c.flushedSyntheticOwners, domainChangeReuseMaxMapEntries),
+		flushedSyntheticOwnersDel:      resetMapForReuse(c.flushedSyntheticOwnersDel, domainChangeReuseMaxMapEntries),
+		flushedLiveOwners:              resetMapForReuse(c.flushedLiveOwners, domainChangeReuseMaxMapEntries),
+		dirtySyntheticOwners:           resetMapForReuse(c.dirtySyntheticOwners, domainChangeReuseMaxMapEntries),
+		pendingFlushedPhysicalKV:       resetSliceForReuse(c.pendingFlushedPhysicalKV, domainChangeReuseMaxSliceCap),
+		pendingFlushedSlots:            resetSliceForReuse(c.pendingFlushedSlots, domainChangeReuseMaxSliceCap),
+		pendingFlushedGenerations:      resetSliceForReuse(c.pendingFlushedGenerations, domainChangeReuseMaxSliceCap),
+		pendingFlushedGenMap:           resetMapForReuse(c.pendingFlushedGenMap, domainChangeReuseMaxMapEntries),
+		pendingResetClears:             resetSliceForReuse(c.pendingResetClears, domainChangeReuseMaxSliceCap),
+		pendingSyntheticOwners:         resetSliceForReuse(c.pendingSyntheticOwners, domainChangeReuseMaxSliceCap),
+		pendingSyntheticOwnerMap:       resetMapForReuse(c.pendingSyntheticOwnerMap, domainChangeReuseMaxMapEntries),
+		pendingLiveOwners:              resetSliceForReuse(c.pendingLiveOwners, domainChangeReuseMaxSliceCap),
+		pendingLiveOwnerMap:            resetMapForReuse(c.pendingLiveOwnerMap, domainChangeReuseMaxMapEntries),
+		pendingProcessedDirtySynth:     resetSliceForReuse(c.pendingProcessedDirtySynth, domainChangeReuseMaxSliceCap),
+		flushedSinglePassAccountHashes: resetMapForReuse(c.flushedSinglePassAccountHashes, domainChangeReuseMaxMapEntries),
+		pendingSinglePassAccountHashes: resetSliceForReuse(c.pendingSinglePassAccountHashes, domainChangeReuseMaxSliceCap),
+	}
 }
 
 func isSyntheticOwnerAccountCandidate(obj *stateObject) bool {
@@ -2703,6 +2795,9 @@ func (s *StateDB) markFlushedSyntheticOwnerDirty(addr tcommon.Address) {
 	}
 	s.changeSet.dirtySyntheticRev++
 	s.changeSet.dirtySyntheticOwners[addr] = s.changeSet.dirtySyntheticRev
+	if len(s.changeSet.dirtySyntheticOwners) > domainChangeReuseMaxMapEntries {
+		s.changeSet.oversizedMaps = true
+	}
 }
 
 func (c *domainChangeSetCapture) ensureArena() *domainChangeBlockArena {
@@ -3864,6 +3959,7 @@ func (s *StateDB) restoreFlushedFromPublishedBaseline(b *domainPublishedBaseline
 			}
 		}
 	}
+	s.changeSet.noteMapOversized()
 }
 
 func (s *StateDB) restoreAndRetainNoJournalTouchesFromMark(startMark int) {
@@ -4019,13 +4115,6 @@ func (s *StateDB) validateCopiedPublishedPrefixForInit(writer ethdb.KeyValueWrit
 }
 
 func (s *StateDB) setDomainChangeSetWriterRangeInternal(writer ethdb.KeyValueWriter, blockNum uint64, blockHash tcommon.Hash, beginTxNum, endTxNum uint64, keepNoJournal bool) {
-	scratch := s.changeSet.scratch
-	singlePassHashes := s.changeSet.flushedSinglePassAccountHashes
-	if len(singlePassHashes) > 4096 {
-		singlePassHashes = nil
-	} else if len(singlePassHashes) > 0 {
-		clear(singlePassHashes)
-	}
 	s.captureEpoch++
 	s.domainCaptureActiveStage = nil
 	s.domainCaptureActiveStageRev = 0
@@ -4128,15 +4217,14 @@ func (s *StateDB) setDomainChangeSetWriterRangeInternal(writer ethdb.KeyValueWri
 		if s.domainCaptureSinglePassActive || s.domainPublishCheckpoint.singlePassOnly {
 			nilWriterErr = fmt.Errorf("state domain change capture: cannot disable capture writer while single-pass commit stage is active; commit or reset StateDB first")
 		}
-		s.changeSet = domainChangeSetCapture{
-			scratch:                  scratch,
-			implicitInitErr:          nilWriterErr,
-			revertedPastAccepted:     s.domainCaptureRevertedPastAccepted,
-			revertedAcceptedMark:     s.domainCaptureRevertedAcceptedMark,
-			revertedToMark:           s.domainCaptureRevertedToMark,
-			reconstructPrefixPending: s.domainCaptureReconstructPending,
-			reconstructStartMark:     s.domainCaptureReconstructStartMark,
-		}
+		reused := s.changeSet.resetForReuse()
+		reused.implicitInitErr = nilWriterErr
+		reused.revertedPastAccepted = s.domainCaptureRevertedPastAccepted
+		reused.revertedAcceptedMark = s.domainCaptureRevertedAcceptedMark
+		reused.revertedToMark = s.domainCaptureRevertedToMark
+		reused.reconstructPrefixPending = s.domainCaptureReconstructPending
+		reused.reconstructStartMark = s.domainCaptureReconstructStartMark
+		s.changeSet = reused
 		return
 	}
 	// R19-P2-01 / R20-P2-04 / R21-P1-01 / R21-P2-03 / R21-P2-05 / R22-P1-03:
@@ -4193,26 +4281,24 @@ func (s *StateDB) setDomainChangeSetWriterRangeInternal(writer ethdb.KeyValueWri
 			implicitInitErr = err
 		}
 	}
-	s.changeSet = domainChangeSetCapture{
-		writer:                         writer,
-		blockNum:                       blockNum,
-		blockHash:                      blockHash,
-		beginTxNum:                     beginTxNum,
-		endTxNum:                       endTxNum,
-		txNum:                          endTxNum,
-		journalMark:                    s.journal.length(),
-		revertedPastAccepted:           s.domainCaptureRevertedPastAccepted,
-		revertedAcceptedMark:           s.domainCaptureRevertedAcceptedMark,
-		revertedToMark:                 s.domainCaptureRevertedToMark,
-		reconstructPrefixPending:       s.domainCaptureReconstructPending,
-		reconstructStartMark:           s.domainCaptureReconstructStartMark,
-		captureAtCommit:                true,
-		enabled:                        true,
-		implicitInitErr:                implicitInitErr,
-		scratch:                        scratch,
-		arena:                          acquireDomainChangeBlockArena(),
-		flushedSinglePassAccountHashes: singlePassHashes,
-	}
+	reused := s.changeSet.resetForReuse()
+	reused.writer = writer
+	reused.blockNum = blockNum
+	reused.blockHash = blockHash
+	reused.beginTxNum = beginTxNum
+	reused.endTxNum = endTxNum
+	reused.txNum = endTxNum
+	reused.journalMark = s.journal.length()
+	reused.revertedPastAccepted = s.domainCaptureRevertedPastAccepted
+	reused.revertedAcceptedMark = s.domainCaptureRevertedAcceptedMark
+	reused.revertedToMark = s.domainCaptureRevertedToMark
+	reused.reconstructPrefixPending = s.domainCaptureReconstructPending
+	reused.reconstructStartMark = s.domainCaptureReconstructStartMark
+	reused.captureAtCommit = true
+	reused.enabled = true
+	reused.implicitInitErr = implicitInitErr
+	reused.arena = acquireDomainChangeBlockArena()
+	s.changeSet = reused
 	if implicitSameBlockCP {
 		cp := s.domainPublishCheckpoint
 		s.changeSet.flushedJournalMark = cp.publishedMark
@@ -10927,7 +11013,7 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 			s.captureEpoch++
 			s.domainCaptureActiveStage = nil
 			s.domainCaptureActiveStageRev = 0
-			s.changeSet = domainChangeSetCapture{scratch: s.changeSet.scratch}
+			s.changeSet = s.changeSet.resetForReuse()
 		}()
 	}
 	preCommitPreimageLen := len(s.storagePreimages)

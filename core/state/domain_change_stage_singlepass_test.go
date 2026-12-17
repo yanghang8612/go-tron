@@ -912,3 +912,184 @@ func BenchmarkDomainChangeStageCollectFinal(b *testing.B) {
 		})
 	}
 }
+
+func TestDomainChangeSetCaptureReuseAndCapBounds(t *testing.T) {
+	db := ethrawdb.NewMemoryDatabase()
+	sdb, err := New(tcommon.Hash{}, NewDatabase(db))
+	if err != nil {
+		t.Fatal(err)
+	}
+	addrA := testSinglePassAddr(1)
+	addrB := testSinglePassAddr(2)
+	sdb.CreateAccount(addrA, corepb.AccountType_Normal)
+	sdb.CreateAccount(addrB, corepb.AccountType_Normal)
+	sdb.AddBalance(addrA, 1_000_000)
+	sdb.AddBalance(addrB, 1_000_000)
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultStateDomainChangePublicationConfig()
+	cfg.SinglePassCommit = true
+
+	// Block 2: populate flushedPhysicalKV, flushedLiveOwners, flushedSinglePassAccountHashes.
+	txRange2 := &rawdb.StateTxRange{BlockNum: 2, BlockHash: tcommon.HexToHash("0x02"), BeginTxNum: 1, EndTxNum: 10}
+	stage2, err := sdb.BeginDomainChangeStageWithConfig(db, txRange2, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sdb.SubBalance(addrA, 50); err != nil {
+		t.Fatal(err)
+	}
+	sdb.AddBalance(addrB, 50)
+	if err := sdb.SetAccountKV(addrA, kvdomains.AccountAssetV2, []byte("1000001"), []byte{1, 2, 3, 4}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, release2, ok, err := stage2.CollectFinal()
+	if err != nil || !ok {
+		t.Fatalf("block 2 CollectFinal: ok=%v err=%v", ok, err)
+	}
+	if release2 != nil {
+		release2()
+	}
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// After Commit, maps are retained and cleared for reuse, and retained
+	// slice backing arrays hold zeroed entries (no pinned pointers/slices).
+	if sdb.changeSet.flushedPhysicalKV == nil || len(sdb.changeSet.flushedPhysicalKV) != 0 {
+		t.Fatalf("post-commit flushedPhysicalKV = %v (len=%d), want non-nil empty", sdb.changeSet.flushedPhysicalKV != nil, len(sdb.changeSet.flushedPhysicalKV))
+	}
+	if sdb.changeSet.flushedLiveOwners == nil || len(sdb.changeSet.flushedLiveOwners) != 0 {
+		t.Fatalf("post-commit flushedLiveOwners = %v (len=%d), want non-nil empty", sdb.changeSet.flushedLiveOwners != nil, len(sdb.changeSet.flushedLiveOwners))
+	}
+	if sdb.changeSet.flushedSinglePassAccountHashes == nil || len(sdb.changeSet.flushedSinglePassAccountHashes) != 0 {
+		t.Fatalf("post-commit flushedSinglePassAccountHashes = %v (len=%d), want non-nil empty", sdb.changeSet.flushedSinglePassAccountHashes != nil, len(sdb.changeSet.flushedSinglePassAccountHashes))
+	}
+	if cap(sdb.changeSet.pendingFlushedPhysicalKV) == 0 {
+		t.Fatal("expected positive retained pendingFlushedPhysicalKV cap after Commit")
+	}
+	for i, entry := range sdb.changeSet.pendingFlushedPhysicalKV[:cap(sdb.changeSet.pendingFlushedPhysicalKV)] {
+		if entry.prevVal != nil || entry.nextVal != nil || entry.key.key != "" {
+			t.Fatalf("retained pendingFlushedPhysicalKV[%d] was not cleared: %+v", i, entry)
+		}
+	}
+
+	// Both Copy() and CopyBlockExecutionBase() must never alias parent's retained changeSet maps.
+	cp, err := sdb.Copy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp.changeSet.flushedPhysicalKV != nil || cp.changeSet.flushedLiveOwners != nil || cp.changeSet.flushedSinglePassAccountHashes != nil {
+		t.Fatal("Copy() unexpectedly inherited parent's retained changeSet maps")
+	}
+	cpExec, err := sdb.CopyBlockExecutionBase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cpExec.changeSet.flushedPhysicalKV != nil || cpExec.changeSet.flushedLiveOwners != nil || cpExec.changeSet.flushedSinglePassAccountHashes != nil {
+		t.Fatal("CopyBlockExecutionBase() unexpectedly inherited parent's retained changeSet maps")
+	}
+
+	// Block 3: reuse retained maps with the same owner and physical key;
+	// verify clean before-image capture without cross-block leakage.
+	txRange3 := &rawdb.StateTxRange{BlockNum: 3, BlockHash: tcommon.HexToHash("0x03"), BeginTxNum: 11, EndTxNum: 20}
+	stage3, err := sdb.BeginDomainChangeStageWithConfig(db, txRange3, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sdb.SetAccountKV(addrA, kvdomains.AccountAssetV2, []byte("1000001"), []byte{9, 8, 7, 6}); err != nil {
+		t.Fatal(err)
+	}
+	changes3, _, release3, ok, err := stage3.CollectFinal()
+	if err != nil || !ok {
+		t.Fatalf("block 3 CollectFinal: ok=%v err=%v", ok, err)
+	}
+	foundKV3 := false
+	for _, ch := range changes3 {
+		if ch.FlatDomain == rawdb.StateFlatDomainKVLatest && ch.Owner == addrA && ch.Domain == kvdomains.AccountAssetV2 && string(ch.Key) == "1000001" {
+			foundKV3 = true
+			if !ch.PrevExists || string(ch.Prev) != string([]byte{1, 2, 3, 4}) || !ch.NextExists || string(ch.Next) != string([]byte{9, 8, 7, 6}) {
+				t.Fatalf("block 3 KV change mismatch: prev=(%v,%x) next=(%v,%x)", ch.PrevExists, ch.Prev, ch.NextExists, ch.Next)
+			}
+		}
+	}
+	if release3 != nil {
+		release3()
+	}
+	if !foundKV3 {
+		t.Fatal("block 3 KV change missing on reused capture maps")
+	}
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deletion-driven shrinkage (F2): grow flushedPhysicalKV past the retention
+	// cap in an ordinal flush, then purge all entries via ResetAccountKV so
+	// len(flushedPhysicalKV) shrinks below the cap before Commit. Commit must
+	// still release the oversized map instead of retaining its backing tables.
+	txRange4 := &rawdb.StateTxRange{BlockNum: 4, BlockHash: tcommon.HexToHash("0x04"), BeginTxNum: 21, EndTxNum: 30}
+	defaultCfg := DefaultStateDomainChangePublicationConfig()
+	stage4, err := sdb.BeginDomainChangeStageWithConfig(db, txRange4, defaultCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m0 := stage4.JournalMark()
+	for i := 0; i < domainChangeReuseMaxMapEntries+5; i++ {
+		var k [4]byte
+		binary.BigEndian.PutUint32(k[:], uint32(i))
+		if err := sdb.SetAccountKV(addrA, kvdomains.AccountAssetV2, k[:], []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := stage4.FlushOrdinal(m0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(sdb.changeSet.flushedPhysicalKV) <= domainChangeReuseMaxMapEntries {
+		t.Fatalf("expected flushedPhysicalKV > %d before purge, got %d", domainChangeReuseMaxMapEntries, len(sdb.changeSet.flushedPhysicalKV))
+	}
+	m1 := stage4.JournalMark()
+	if err := sdb.ResetAccountKV(addrA); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage4.FlushOrdinal(m1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(sdb.changeSet.flushedPhysicalKV) != 0 {
+		t.Fatalf("expected flushedPhysicalKV to shrink to 0 after ResetAccountKV, got %d", len(sdb.changeSet.flushedPhysicalKV))
+	}
+	if !sdb.changeSet.oversizedMaps {
+		t.Fatal("expected oversizedMaps to be latched before deletion-driven shrinkage")
+	}
+	if err := stage4.FlushFinal(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if sdb.changeSet.flushedPhysicalKV != nil {
+		t.Fatal("expected oversized flushedPhysicalKV map to be released after deletion-driven shrinkage and Commit")
+	}
+
+	// Direct unit check: oversized maps/slices are dropped by resetForReuse.
+	big := domainChangeSetCapture{
+		flushedLiveOwners:        make(map[tcommon.Address]flushedLiveOwnerState, domainChangeReuseMaxMapEntries+5),
+		pendingFlushedPhysicalKV: make([]pendingFlushedPhysicalKV, 0, domainChangeReuseMaxSliceCap+1),
+		flushedKVGenerations:     make(map[tcommon.Address]flushedKVGenState, 4),
+	}
+	for i := 0; i < domainChangeReuseMaxMapEntries+5; i++ {
+		big.flushedLiveOwners[testSinglePassAddr(i)] = flushedLiveOwnerState{live: true}
+	}
+	big.flushedKVGenerations[addrA] = flushedKVGenState{curExists: true, curGen: 1}
+	reused := big.resetForReuse()
+	if reused.flushedLiveOwners != nil {
+		t.Fatal("expected oversized flushedLiveOwners map to be dropped")
+	}
+	if reused.pendingFlushedPhysicalKV != nil {
+		t.Fatal("expected oversized pendingFlushedPhysicalKV slice to be dropped")
+	}
+	if reused.flushedKVGenerations == nil || len(reused.flushedKVGenerations) != 0 {
+		t.Fatal("expected bounded flushedKVGenerations map to be retained and cleared")
+	}
+}

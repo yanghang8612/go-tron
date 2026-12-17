@@ -420,6 +420,7 @@ func (p *StateReadAhead) blockAlreadyPassed(blockNumber uint64) bool {
 
 func (p *StateReadAhead) worker() {
 	defer p.workersWG.Done()
+	var scratch stateReadAheadWorkerScratch
 	for job := range p.work {
 		p.releaseBytes(job.bytes)
 		if job.epoch != p.epoch.Load() || p.blockAlreadyPassed(job.block.Number()) {
@@ -428,7 +429,7 @@ func (p *StateReadAhead) worker() {
 			p.pendingWG.Done()
 			continue
 		}
-		if p.warmBlock(job) {
+		if p.warmBlockWithScratch(job, &scratch) {
 			if job.epoch != p.epoch.Load() {
 				p.stale.Add(1)
 				stateReadAheadStaleCounter.Inc(1)
@@ -462,7 +463,111 @@ type stateReadAheadTarget struct {
 	needsBandwidthV1   bool
 	needsBandwidthV2   bool
 	needsEnergyV2      bool
-	permissions        []int32
+	permMask           uint8
+	permInlineLen      uint8
+	permInline         [4]int32
+	extraPermissions   []int32
+}
+
+func (t *stateReadAheadTarget) addPermission(id int32) {
+	if id >= 0 && id < 8 {
+		bit := uint8(1) << uint(id)
+		if t.permMask&bit != 0 {
+			return
+		}
+		t.permMask |= bit
+	} else {
+		for i := uint8(0); i < t.permInlineLen; i++ {
+			if t.permInline[i] == id {
+				return
+			}
+		}
+		for _, existing := range t.extraPermissions {
+			if existing == id {
+				return
+			}
+		}
+	}
+	if int(t.permInlineLen) < len(t.permInline) {
+		t.permInline[t.permInlineLen] = id
+		t.permInlineLen++
+		return
+	}
+	t.extraPermissions = append(t.extraPermissions, id)
+}
+
+func (t *stateReadAheadTarget) hasPermissions() bool {
+	return t.permInlineLen > 0
+}
+
+func (t *stateReadAheadTarget) forEachPermission(fn func(int32)) {
+	for i := uint8(0); i < t.permInlineLen; i++ {
+		fn(t.permInline[i])
+	}
+	for _, id := range t.extraPermissions {
+		fn(id)
+	}
+}
+
+const (
+	stateReadAheadScratchMaxMapEntries = 4096
+	stateReadAheadScratchMaxSliceCap   = 2048
+)
+
+// stateReadAheadWorkerScratch holds per-worker reusable collections for
+// StateReadAhead.warmBlockWithScratch. Each worker goroutine owns a private
+// instance, eliminating per-block map/slice allocations without locking.
+type stateReadAheadWorkerScratch struct {
+	index             map[tcommon.Address]int
+	targets           []stateReadAheadTarget
+	assetTransfers    []stateReadAheadTransferAsset
+	vmTokens          []stateReadAheadVMToken
+	delegations       []stateReadAheadDelegation
+	legacyDelegations []stateReadAheadDelegation
+	rewardOwners      []stateReadAheadRewardOwner
+	storageTriggers   []stateReadAheadStorageTrigger
+	voteTargets       []tcommon.Address
+	voteTargetSeen    map[tcommon.Address]struct{}
+
+	assetAccounts    map[tcommon.Address]struct{}
+	byID             map[int]int
+	generations      map[tcommon.Address]uint64
+	metaIDs          map[int]tcommon.Address
+	assetMetaIDs     map[int]int64
+	seenDelegations  map[[tcommon.AddressLength * 2]byte]struct{}
+	seenPairs        map[[tcommon.AddressLength * 2]byte]struct{}
+	seenAccounts     map[tcommon.Address]struct{}
+	seenReward       map[tcommon.Address]bool
+	seenPendingVotes map[tcommon.Address]struct{}
+	seenKV           map[stateReadAheadKVTarget]struct{}
+}
+
+func (s *stateReadAheadWorkerScratch) resetTargets() {
+	s.index = resetMapForReuse(s.index, stateReadAheadScratchMaxMapEntries)
+	s.targets = resetSliceForReuse(s.targets, stateReadAheadScratchMaxSliceCap)
+	s.assetTransfers = resetSliceForReuse(s.assetTransfers, stateReadAheadScratchMaxSliceCap)
+	s.vmTokens = resetSliceForReuse(s.vmTokens, stateReadAheadScratchMaxSliceCap)
+	s.delegations = resetSliceForReuse(s.delegations, stateReadAheadScratchMaxSliceCap)
+	s.legacyDelegations = resetSliceForReuse(s.legacyDelegations, stateReadAheadScratchMaxSliceCap)
+	s.rewardOwners = resetSliceForReuse(s.rewardOwners, stateReadAheadScratchMaxSliceCap)
+	s.storageTriggers = resetSliceForReuse(s.storageTriggers, stateReadAheadScratchMaxSliceCap)
+	s.voteTargets = resetSliceForReuse(s.voteTargets, stateReadAheadScratchMaxSliceCap)
+	s.voteTargetSeen = resetMapForReuse(s.voteTargetSeen, stateReadAheadScratchMaxMapEntries)
+}
+
+func (s *stateReadAheadWorkerScratch) reset() {
+	s.resetTargets()
+	s.assetAccounts = resetMapForReuse(s.assetAccounts, stateReadAheadScratchMaxMapEntries)
+	s.byID = resetMapForReuse(s.byID, stateReadAheadScratchMaxMapEntries)
+	s.generations = resetMapForReuse(s.generations, stateReadAheadScratchMaxMapEntries)
+	s.metaIDs = resetMapForReuse(s.metaIDs, stateReadAheadScratchMaxMapEntries)
+	s.assetMetaIDs = resetMapForReuse(s.assetMetaIDs, stateReadAheadScratchMaxMapEntries)
+	s.seenDelegations = resetMapForReuse(s.seenDelegations, stateReadAheadScratchMaxMapEntries)
+	s.seenPairs = resetMapForReuse(s.seenPairs, stateReadAheadScratchMaxMapEntries)
+	s.seenAccounts = resetMapForReuse(s.seenAccounts, stateReadAheadScratchMaxMapEntries)
+	s.seenReward = resetMapForReuse(s.seenReward, stateReadAheadScratchMaxMapEntries)
+	s.seenPendingVotes = resetMapForReuse(s.seenPendingVotes, stateReadAheadScratchMaxMapEntries)
+	s.seenKV = resetMapForReuse(s.seenKV, stateReadAheadScratchMaxMapEntries)
 }
 
 type stateReadAheadRewardOwner struct {
@@ -516,7 +621,17 @@ type stateReadAheadStorageTrigger struct {
 }
 
 func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
-	plan := stateReadAheadTargets(job.block)
+	var scratch stateReadAheadWorkerScratch
+	return p.warmBlockWithScratch(job, &scratch)
+}
+
+func (p *StateReadAhead) warmBlockWithScratch(job stateReadAheadJob, scratch *stateReadAheadWorkerScratch) bool {
+	if scratch == nil {
+		scratch = &stateReadAheadWorkerScratch{}
+	}
+	defer scratch.reset()
+
+	plan := stateReadAheadTargetsInto(scratch, job.block)
 	layoutCacheEpoch := p.layoutCache.currentEpoch()
 	assetFreeNetEpoch := p.assetFreeNet.currentEpoch()
 	allowStakeV2 := p.allowStakeV2 == nil || p.allowStakeV2()
@@ -527,9 +642,13 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 	legacyDelegations := plan.legacyDelegations
 	rewardOwners := plan.rewardOwners
 	storageTriggers := plan.storageTriggers
-	assetAccountsCap := min(len(assetTransfers)*2+len(vmTokens)*2+1, maxStateReadAheadPlanRows)
-	assetAccounts := make(map[tcommon.Address]struct{}, assetAccountsCap)
+	var assetAccounts map[tcommon.Address]struct{}
 	if len(assetTransfers) > 0 || len(vmTokens) > 0 {
+		if scratch.assetAccounts == nil {
+			assetAccountsCap := min(len(assetTransfers)*2+len(vmTokens)*2+1, stateReadAheadScratchMaxMapEntries)
+			scratch.assetAccounts = make(map[tcommon.Address]struct{}, assetAccountsCap)
+		}
+		assetAccounts = scratch.assetAccounts
 		assetAccounts[tcommon.SystemAccountAddress] = struct{}{}
 		for _, transfer := range assetTransfers {
 			assetAccounts[transfer.owner] = struct{}{}
@@ -549,14 +668,20 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 	// generation, but canonical access still reopens the current envelope.
 	accounts := rawdb.AcquireStatePrefetchPlan(maxStateReadAheadPlanRows)
 	defer accounts.Release()
-	targetMapCap := min(len(targets), maxStateReadAheadPlanRows)
-	byID := make(map[int]stateReadAheadTarget, targetMapCap)
-	for _, target := range targets {
-		if id := accounts.AddAccount(target.address); id >= 0 {
-			byID[id] = target
+	targetMapCap := min(len(targets), stateReadAheadScratchMaxMapEntries)
+	if scratch.byID == nil {
+		scratch.byID = make(map[int]int, targetMapCap)
+	}
+	byID := scratch.byID
+	for idx := range targets {
+		if id := accounts.AddAccount(targets[idx].address); id >= 0 {
+			byID[id] = idx
 		}
 	}
-	generations := make(map[tcommon.Address]uint64, targetMapCap)
+	if scratch.generations == nil {
+		scratch.generations = make(map[tcommon.Address]uint64, targetMapCap)
+	}
+	generations := scratch.generations
 	rows := rawdb.AcquireStatePrefetchPlan(maxStateReadAheadPlanRows)
 	defer rows.Release()
 	var metaIDs map[int]tcommon.Address
@@ -567,7 +692,11 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 			return stale
 		}
 		p.recordRow(ok, err)
-		target := byID[id]
+		targetIdx, hasTarget := byID[id]
+		if !hasTarget {
+			return nil
+		}
+		target := &targets[targetIdx]
 		if err != nil {
 			return nil
 		}
@@ -580,7 +709,7 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 		_, assetAccount := assetAccounts[target.address]
 		isDelegationSystem := delegationSystem && target.address == tcommon.SystemAccountAddress
 		isRewardSystem := rewardSystem && target.address == tcommon.SystemAccountAddress
-		if !target.contract && !target.owner && !target.delegationReceiver && !target.rewardVotes && len(target.permissions) == 0 && !assetAccount && !isDelegationSystem && !isRewardSystem {
+		if !target.contract && !target.owner && !target.delegationReceiver && !target.rewardVotes && !target.hasPermissions() && !assetAccount && !isDelegationSystem && !isRewardSystem {
 			return nil
 		}
 		envelope, err := splitStateAccountV3(encoded)
@@ -590,7 +719,7 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 		}
 		generation := envelope.accountKVGeneration
 		generations[target.address] = generation
-		for _, permission := range target.permissions {
+		target.forEachPermission(func(permission int32) {
 			var key []byte
 			switch permission {
 			case 0:
@@ -599,12 +728,12 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 				key = accountWitnessPermissionKey
 			default:
 				if permission < 2 {
-					continue
+					return
 				}
 				key = accountActivePermissionKey(permission)
 			}
 			rows.AddKV(target.address, generation, kvdomains.AccountPermissionAux, key)
-		}
+		})
 		if target.owner || target.delegationReceiver {
 			rows.AddKV(target.address, generation, kvdomains.AccountResourceAux, accountResourceKey)
 			if target.needsBandwidthV1 {
@@ -620,7 +749,10 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 		if target.contract {
 			if metaID := rows.AddKV(target.address, generation, kvdomains.ContractMetadata, contractMetaKVKey); metaID >= 0 {
 				if metaIDs == nil {
-					metaIDs = make(map[int]tcommon.Address, 4)
+					if scratch.metaIDs == nil {
+						scratch.metaIDs = make(map[int]tcommon.Address, 4)
+					}
+					metaIDs = scratch.metaIDs
 				}
 				metaIDs[metaID] = target.address
 			}
@@ -636,7 +768,10 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 		p.recordError()
 	}
 	if sysGen, ok := generations[tcommon.SystemAccountAddress]; ok && len(delegations) > 0 {
-		seenDelegations := make(map[[tcommon.AddressLength * 2]byte]struct{}, len(delegations))
+		if scratch.seenDelegations == nil {
+			scratch.seenDelegations = make(map[[tcommon.AddressLength * 2]byte]struct{}, min(len(delegations), stateReadAheadScratchMaxMapEntries))
+		}
+		seenDelegations := scratch.seenDelegations
 		var delegKeyBuf [64]byte
 		for _, d := range delegations {
 			var pair [tcommon.AddressLength * 2]byte
@@ -653,8 +788,14 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 		}
 	}
 	if sysGen, ok := generations[tcommon.SystemAccountAddress]; ok && len(legacyDelegations) > 0 {
-		seenPairs := make(map[[tcommon.AddressLength * 2]byte]struct{}, min(len(legacyDelegations), maxStateReadAheadPlanRows))
-		seenAccounts := make(map[tcommon.Address]struct{}, min(len(legacyDelegations)*2, maxStateReadAheadPlanRows))
+		if scratch.seenPairs == nil {
+			scratch.seenPairs = make(map[[tcommon.AddressLength * 2]byte]struct{}, min(len(legacyDelegations), stateReadAheadScratchMaxMapEntries))
+		}
+		if scratch.seenAccounts == nil {
+			scratch.seenAccounts = make(map[tcommon.Address]struct{}, min(len(legacyDelegations)*2, stateReadAheadScratchMaxMapEntries))
+		}
+		seenPairs := scratch.seenPairs
+		seenAccounts := scratch.seenAccounts
 		for _, d := range legacyDelegations {
 			var pair [tcommon.AddressLength * 2]byte
 			copy(pair[:tcommon.AddressLength], d.owner[:])
@@ -674,8 +815,14 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 		}
 	}
 	if sysGen, ok := generations[tcommon.SystemAccountAddress]; ok && len(rewardOwners) > 0 {
-		seenReward := make(map[tcommon.Address]bool, min(len(rewardOwners), maxStateReadAheadPlanRows))
-		seenPendingVotes := make(map[tcommon.Address]struct{})
+		if scratch.seenReward == nil {
+			scratch.seenReward = make(map[tcommon.Address]bool, min(len(rewardOwners), stateReadAheadScratchMaxMapEntries))
+		}
+		if scratch.seenPendingVotes == nil {
+			scratch.seenPendingVotes = make(map[tcommon.Address]struct{}, 4)
+		}
+		seenReward := scratch.seenReward
+		seenPendingVotes := scratch.seenPendingVotes
 		for _, ro := range rewardOwners {
 			if _, exists := seenReward[ro.owner]; !exists {
 				rows.AddKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemReward, rawdb.BeginCycleStateKey(ro.owner[:]))
@@ -714,120 +861,129 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 	// literal pre-fork name or a post-fork V2 ID, so retain both balance forms;
 	// putting all V2 balances first ensures a dense modern block does not spend
 	// its bounded asset-row budget on less useful ancillary or legacy rows.
-	seenCapacity := len(assetTransfers)*8 + len(vmTokens)*3
-	if seenCapacity > maxTransferAssetPrefetchRows {
-		seenCapacity = maxTransferAssetPrefetchRows
-	}
-	seenKV := make(map[stateReadAheadKVTarget]struct{}, seenCapacity)
-	var cappedAttempts uint64
-	var legacyRows, v2Rows, balanceRows, planFullRows uint64
-	prefetchKV := func(address tcommon.Address, domain kvdomains.KVDomain, key []byte, v2, balance bool) int {
-		generation, ok := generations[address]
-		if !ok {
-			return -1
-		}
-		target := stateReadAheadKVTarget{address: address, generation: generation, domain: domain, key: string(key)}
-		if _, exists := seenKV[target]; exists {
-			return -1
-		}
-		if len(seenKV) >= maxTransferAssetPrefetchRows {
-			// Rejected hints are not retained; repeated rejected keys count
-			// again. This keeps the tracking set bounded at the asset-row limit.
-			cappedAttempts++
-			return -1
-		}
-		seenKV[target] = struct{}{}
-		id := rows.AddKV(address, generation, domain, key)
-		if id < 0 {
-			planFullRows++
-			return -1
-		}
-		if v2 {
-			v2Rows++
-		} else {
-			legacyRows++
-		}
-		if balance {
-			balanceRows++
-		}
-		return id
-	}
-	skipLegacyAsset := p.skipLegacyAssetPrefetch != nil && p.skipLegacyAssetPrefetch()
-	for _, transfer := range assetTransfers {
-		tokenID, err := strconv.ParseInt(string(transfer.assetName), 10, 64)
-		if err != nil {
-			continue
-		}
-		tokenKey := []byte(strconv.FormatInt(tokenID, 10))
-		prefetchKV(transfer.owner, kvdomains.AccountAssetV2, tokenKey, true, true)
-		prefetchKV(transfer.to, kvdomains.AccountAssetV2, tokenKey, true, true)
-	}
-	for _, vt := range vmTokens {
-		tokenKey := []byte(strconv.FormatInt(vt.tokenID, 10))
-		prefetchKV(vt.owner, kvdomains.AccountAssetV2, tokenKey, true, true)
-		if vt.hasContract {
-			prefetchKV(vt.contract, kvdomains.AccountAssetV2, tokenKey, true, true)
-		}
-		prefetchKV(tcommon.SystemAccountAddress, kvdomains.SystemAsset, assetIDKey(assetV2Tag, vt.tokenID), true, false)
-	}
-	if !skipLegacyAsset {
-		for _, transfer := range assetTransfers {
-			prefetchKV(transfer.owner, kvdomains.AccountAsset, transfer.assetName, false, true)
-			prefetchKV(transfer.to, kvdomains.AccountAsset, transfer.assetName, false, true)
-		}
-	}
-	for _, transfer := range assetTransfers {
-		if !skipLegacyAsset {
-			legacyMeta := assetBytesKey(assetLegacyTag, transfer.assetName)
-			prefetchKV(tcommon.SystemAccountAddress, kvdomains.SystemAsset, legacyMeta, false, false)
-			prefetchKV(tcommon.SystemAccountAddress, kvdomains.SystemAsset, assetBandwidthKey(legacyMeta), false, false)
-			prefetchKV(transfer.owner, kvdomains.AccountFreeAssetNetUsage, transfer.assetName, false, false)
-			prefetchKV(transfer.owner, kvdomains.AccountAssetOperationTime, transfer.assetName, false, false)
-		}
-
-		tokenID, err := strconv.ParseInt(string(transfer.assetName), 10, 64)
-		if err != nil {
-			continue
-		}
-		v2Meta := assetIDKey(assetV2Tag, tokenID)
-		if id := prefetchKV(tcommon.SystemAccountAddress, kvdomains.SystemAsset, v2Meta, true, false); id >= 0 && !plan.hasUpdateAsset && p.assetFreeNet != nil && !p.assetFreeNet.has(tokenID) {
-			if assetMetaIDs == nil {
-				assetMetaIDs = make(map[int]int64, 4)
+	if len(assetTransfers) > 0 || len(vmTokens) > 0 {
+		if scratch.seenKV == nil {
+			seenCapacity := len(assetTransfers)*8 + len(vmTokens)*3
+			if seenCapacity > maxTransferAssetPrefetchRows {
+				seenCapacity = maxTransferAssetPrefetchRows
 			}
-			assetMetaIDs[id] = tokenID
+			scratch.seenKV = make(map[stateReadAheadKVTarget]struct{}, seenCapacity)
 		}
-		prefetchKV(tcommon.SystemAccountAddress, kvdomains.SystemAsset, assetBandwidthKey(v2Meta), true, false)
-		// core/bandwidth.go:useAssetAccountNet returns early before reading
-		// AccountFreeAssetNetUsageV2 / AccountAssetOperationTimeV2 whenever
-		// PublicFreeAssetNetLimit <= 0. Skip both per-sender rows for tokens
-		// already observed to have no public free-net budget.
-		if plan.hasUpdateAsset || p.assetFreeNet == nil || !p.assetFreeNet.knownNoPublicFreeNet(tokenID) {
-			tokenKey := []byte(strconv.FormatInt(tokenID, 10))
-			prefetchKV(transfer.owner, kvdomains.AccountFreeAssetNetUsageV2, tokenKey, true, false)
-			prefetchKV(transfer.owner, kvdomains.AccountAssetOperationTimeV2, tokenKey, true, false)
+		seenKV := scratch.seenKV
+		var cappedAttempts uint64
+		var legacyRows, v2Rows, balanceRows, planFullRows uint64
+		var numBuf [24]byte
+		prefetchKV := func(address tcommon.Address, domain kvdomains.KVDomain, key []byte, v2, balance bool) int {
+			generation, ok := generations[address]
+			if !ok {
+				return -1
+			}
+			target := stateReadAheadKVTarget{address: address, generation: generation, domain: domain, key: string(key)}
+			if _, exists := seenKV[target]; exists {
+				return -1
+			}
+			if len(seenKV) >= maxTransferAssetPrefetchRows {
+				// Rejected hints are not retained; repeated rejected keys count
+				// again. This keeps the tracking set bounded at the asset-row limit.
+				cappedAttempts++
+				return -1
+			}
+			seenKV[target] = struct{}{}
+			id := rows.AddKV(address, generation, domain, key)
+			if id < 0 {
+				planFullRows++
+				return -1
+			}
+			if v2 {
+				v2Rows++
+			} else {
+				legacyRows++
+			}
+			if balance {
+				balanceRows++
+			}
+			return id
 		}
-	}
-	if cappedAttempts > 0 {
-		p.assetCapBlocks.Add(1)
-		p.assetCappedAttempts.Add(cappedAttempts)
-		stateReadAheadAssetCapBlocksCounter.Inc(1)
-		stateReadAheadAssetCappedCounter.Inc(int64(cappedAttempts))
-	}
-	if legacyRows > 0 {
-		p.assetLegacyRows.Add(legacyRows)
-		stateReadAheadAssetLegacyCounter.Inc(int64(legacyRows))
-	}
-	if v2Rows > 0 {
-		p.assetV2Rows.Add(v2Rows)
-		stateReadAheadAssetV2Counter.Inc(int64(v2Rows))
-	}
-	if balanceRows > 0 {
-		p.assetBalanceRows.Add(balanceRows)
-		stateReadAheadAssetBalanceCounter.Inc(int64(balanceRows))
-	}
-	if planFullRows > 0 {
-		p.assetPlanFullRows.Add(planFullRows)
-		stateReadAheadAssetPlanFullCounter.Inc(int64(planFullRows))
+		skipLegacyAsset := p.skipLegacyAssetPrefetch != nil && p.skipLegacyAssetPrefetch()
+		for _, transfer := range assetTransfers {
+			tokenID, err := strconv.ParseInt(string(transfer.assetName), 10, 64)
+			if err != nil {
+				continue
+			}
+			tokenKey := strconv.AppendInt(numBuf[:0], tokenID, 10)
+			prefetchKV(transfer.owner, kvdomains.AccountAssetV2, tokenKey, true, true)
+			prefetchKV(transfer.to, kvdomains.AccountAssetV2, tokenKey, true, true)
+		}
+		for _, vt := range vmTokens {
+			tokenKey := strconv.AppendInt(numBuf[:0], vt.tokenID, 10)
+			prefetchKV(vt.owner, kvdomains.AccountAssetV2, tokenKey, true, true)
+			if vt.hasContract {
+				prefetchKV(vt.contract, kvdomains.AccountAssetV2, tokenKey, true, true)
+			}
+			prefetchKV(tcommon.SystemAccountAddress, kvdomains.SystemAsset, assetIDKey(assetV2Tag, vt.tokenID), true, false)
+		}
+		if !skipLegacyAsset {
+			for _, transfer := range assetTransfers {
+				prefetchKV(transfer.owner, kvdomains.AccountAsset, transfer.assetName, false, true)
+				prefetchKV(transfer.to, kvdomains.AccountAsset, transfer.assetName, false, true)
+			}
+		}
+		for _, transfer := range assetTransfers {
+			if !skipLegacyAsset {
+				legacyMeta := assetBytesKey(assetLegacyTag, transfer.assetName)
+				prefetchKV(tcommon.SystemAccountAddress, kvdomains.SystemAsset, legacyMeta, false, false)
+				prefetchKV(tcommon.SystemAccountAddress, kvdomains.SystemAsset, assetBandwidthKey(legacyMeta), false, false)
+				prefetchKV(transfer.owner, kvdomains.AccountFreeAssetNetUsage, transfer.assetName, false, false)
+				prefetchKV(transfer.owner, kvdomains.AccountAssetOperationTime, transfer.assetName, false, false)
+			}
+
+			tokenID, err := strconv.ParseInt(string(transfer.assetName), 10, 64)
+			if err != nil {
+				continue
+			}
+			v2Meta := assetIDKey(assetV2Tag, tokenID)
+			if id := prefetchKV(tcommon.SystemAccountAddress, kvdomains.SystemAsset, v2Meta, true, false); id >= 0 && !plan.hasUpdateAsset && p.assetFreeNet != nil && !p.assetFreeNet.has(tokenID) {
+				if assetMetaIDs == nil {
+					if scratch.assetMetaIDs == nil {
+						scratch.assetMetaIDs = make(map[int]int64, 4)
+					}
+					assetMetaIDs = scratch.assetMetaIDs
+				}
+				assetMetaIDs[id] = tokenID
+			}
+			prefetchKV(tcommon.SystemAccountAddress, kvdomains.SystemAsset, assetBandwidthKey(v2Meta), true, false)
+			// core/bandwidth.go:useAssetAccountNet returns early before reading
+			// AccountFreeAssetNetUsageV2 / AccountAssetOperationTimeV2 whenever
+			// PublicFreeAssetNetLimit <= 0. Skip both per-sender rows for tokens
+			// already observed to have no public free-net budget.
+			if plan.hasUpdateAsset || p.assetFreeNet == nil || !p.assetFreeNet.knownNoPublicFreeNet(tokenID) {
+				tokenKey := strconv.AppendInt(numBuf[:0], tokenID, 10)
+				prefetchKV(transfer.owner, kvdomains.AccountFreeAssetNetUsageV2, tokenKey, true, false)
+				prefetchKV(transfer.owner, kvdomains.AccountAssetOperationTimeV2, tokenKey, true, false)
+			}
+		}
+		if cappedAttempts > 0 {
+			p.assetCapBlocks.Add(1)
+			p.assetCappedAttempts.Add(cappedAttempts)
+			stateReadAheadAssetCapBlocksCounter.Inc(1)
+			stateReadAheadAssetCappedCounter.Inc(int64(cappedAttempts))
+		}
+		if legacyRows > 0 {
+			p.assetLegacyRows.Add(legacyRows)
+			stateReadAheadAssetLegacyCounter.Inc(int64(legacyRows))
+		}
+		if v2Rows > 0 {
+			p.assetV2Rows.Add(v2Rows)
+			stateReadAheadAssetV2Counter.Inc(int64(v2Rows))
+		}
+		if balanceRows > 0 {
+			p.assetBalanceRows.Add(balanceRows)
+			stateReadAheadAssetBalanceCounter.Inc(int64(balanceRows))
+		}
+		if planFullRows > 0 {
+			p.assetPlanFullRows.Add(planFullRows)
+			stateReadAheadAssetPlanFullCounter.Inc(int64(planFullRows))
+		}
 	}
 	err = rows.Execute(p.db, func(id int, value []byte, present bool, err error) error {
 		if job.epoch != p.epoch.Load() || p.blockAlreadyPassed(job.block.Number()) {
@@ -1006,24 +1162,44 @@ func (p *StateReadAhead) recordError() {
 }
 
 func stateReadAheadTargets(block *types.Block) stateReadAheadPlanTargets {
+	var scratch stateReadAheadWorkerScratch
+	return stateReadAheadTargetsInto(&scratch, block)
+}
+
+func stateReadAheadTargetsInto(scratch *stateReadAheadWorkerScratch, block *types.Block) stateReadAheadPlanTargets {
 	if block == nil {
 		return stateReadAheadPlanTargets{}
 	}
-	return stateReadAheadTargetsForTxs(block.WitnessAddress(), block.Transactions())
+	return stateReadAheadTargetsForTxsInto(scratch, block.WitnessAddress(), block.Transactions())
 }
 
 func stateReadAheadTargetsForTxs(witness tcommon.Address, transactions []*types.Transaction) stateReadAheadPlanTargets {
-	index := make(map[tcommon.Address]int)
-	targets := make([]stateReadAheadTarget, 0, len(transactions)*2+1)
-	assetTransfers := make([]stateReadAheadTransferAsset, 0)
-	var vmTokens []stateReadAheadVMToken
-	delegations := make([]stateReadAheadDelegation, 0)
-	var legacyDelegations []stateReadAheadDelegation
-	var rewardOwners []stateReadAheadRewardOwner
-	var storageTriggers []stateReadAheadStorageTrigger
+	var scratch stateReadAheadWorkerScratch
+	return stateReadAheadTargetsForTxsInto(&scratch, witness, transactions)
+}
+
+func stateReadAheadTargetsForTxsInto(scratch *stateReadAheadWorkerScratch, witness tcommon.Address, transactions []*types.Transaction) stateReadAheadPlanTargets {
+	if scratch == nil {
+		scratch = &stateReadAheadWorkerScratch{}
+	}
+	scratch.resetTargets()
+	if scratch.index == nil {
+		scratch.index = make(map[tcommon.Address]int, min(len(transactions)*2+1, stateReadAheadScratchMaxMapEntries))
+	}
+	index := scratch.index
+	if cap(scratch.targets) == 0 {
+		scratch.targets = make([]stateReadAheadTarget, 0, min(len(transactions)*2+1, stateReadAheadScratchMaxSliceCap))
+	}
+	targets := scratch.targets[:0]
+	assetTransfers := scratch.assetTransfers[:0]
+	vmTokens := scratch.vmTokens[:0]
+	delegations := scratch.delegations[:0]
+	legacyDelegations := scratch.legacyDelegations[:0]
+	rewardOwners := scratch.rewardOwners[:0]
+	storageTriggers := scratch.storageTriggers[:0]
 	var hasUpdateAsset bool
-	var voteTargets []tcommon.Address
-	var voteTargetSeen map[tcommon.Address]struct{}
+	voteTargets := scratch.voteTargets[:0]
+	voteTargetSeen := scratch.voteTargetSeen
 	add := func(raw []byte, contract bool) int {
 		if len(raw) != tcommon.AddressLength {
 			return -1
@@ -1051,6 +1227,7 @@ func stateReadAheadTargetsForTxs(witness tcommon.Address, transactions []*types.
 		}
 		if voteTargetSeen == nil {
 			voteTargetSeen = make(map[tcommon.Address]struct{}, 16)
+			scratch.voteTargetSeen = voteTargetSeen
 		}
 		if _, seen := voteTargetSeen[address]; seen {
 			return
@@ -1099,7 +1276,7 @@ func stateReadAheadTargetsForTxs(witness tcommon.Address, transactions []*types.
 	}
 
 	if i := add(witness[:], false); i >= 0 {
-		targets[i].permissions = append(targets[i].permissions, 1)
+		targets[i].addPermission(1)
 	}
 	recordDelegation := func(ownerRaw, receiverRaw []byte, resource corepb.ResourceCode) {
 		if len(ownerRaw) != tcommon.AddressLength || len(receiverRaw) != tcommon.AddressLength {
@@ -1143,17 +1320,7 @@ func stateReadAheadTargetsForTxs(witness tcommon.Address, transactions []*types.
 				targets[ownerIdx].owner = true
 				targets[ownerIdx].needsBandwidthV1 = true
 				targets[ownerIdx].needsBandwidthV2 = true
-				permission := tx.Contract().GetPermissionId()
-				seen := false
-				for _, id := range targets[ownerIdx].permissions {
-					if id == permission {
-						seen = true
-						break
-					}
-				}
-				if !seen {
-					targets[ownerIdx].permissions = append(targets[ownerIdx].permissions, permission)
-				}
+				targets[ownerIdx].addPermission(tx.Contract().GetPermissionId())
 			}
 		}
 		if value, ok := message.(interface{ GetToAddress() []byte }); ok {
@@ -1283,6 +1450,14 @@ func stateReadAheadTargetsForTxs(witness tcommon.Address, transactions []*types.
 	for _, voteTarget := range voteTargets {
 		add(voteTarget[:], false)
 	}
+	scratch.targets = targets
+	scratch.assetTransfers = assetTransfers
+	scratch.vmTokens = vmTokens
+	scratch.delegations = delegations
+	scratch.legacyDelegations = legacyDelegations
+	scratch.rewardOwners = rewardOwners
+	scratch.storageTriggers = storageTriggers
+	scratch.voteTargets = voteTargets
 	return stateReadAheadPlanTargets{
 		targets:           targets,
 		assetTransfers:    assetTransfers,

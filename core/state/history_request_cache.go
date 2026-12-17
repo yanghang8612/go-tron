@@ -284,11 +284,11 @@ func (r *PersistentHistoryReader) prefetchFirstWithLimit(target, head uint64, qu
 		call *historyFirstInflight
 	}
 	var (
-		shared      = r.sharedFirstMemo
-		waitList    []sharedWaitEntry
-		claimed     []sharedClaimEntry
-		batchDone   chan struct{}
-		sharedHits  []struct {
+		shared     = r.sharedFirstMemo
+		waitList   []sharedWaitEntry
+		claimed    []sharedClaimEntry
+		batchDone  chan struct{}
+		sharedHits []struct {
 			q  snapshots.StateHistoryQuery
 			ch *rawdb.StateDomainChange
 		}
@@ -867,7 +867,7 @@ func (r *PersistentHistoryReader) PrefetchBlockTraceAt(parentBlock uint64, block
 			}
 		}
 		if _, needsPerm := permUpdateOwners[t.address]; needsPerm {
-			for _, perm := range t.permissions {
+			t.forEachPermission(func(perm int32) {
 				switch perm {
 				case 0:
 					addKV(t.address, gen, kvdomains.AccountPermissionAux, accountOwnerPermissionKey)
@@ -878,7 +878,7 @@ func (r *PersistentHistoryReader) PrefetchBlockTraceAt(parentBlock uint64, block
 						addKV(t.address, gen, kvdomains.AccountPermissionAux, accountActivePermissionKey(perm))
 					}
 				}
-			}
+			})
 		}
 	}
 

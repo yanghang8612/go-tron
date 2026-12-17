@@ -19,6 +19,7 @@ package cache // import "github.com/cockroachdb/pebble/internal/cache"
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -720,18 +721,51 @@ func New(size int64) *Cache {
 	// infrequently accessed blocks.
 	//
 	// Experimentally, we've observed contention contributing to tail latencies
-	// at 2 shards per processor. For now we use 4 shards per processor,
-	// recognizing this may not be final word.
-	m := 4 * runtime.GOMAXPROCS(0)
+	// at 2 shards per processor. Small caches (< 256 MiB) use 4 shards per
+	// processor (clamped to 4 when shards would fall below 4 MiB); large caches
+	// (>= 256 MiB) scale up to 16 shards per processor with a >= 16 MiB floor.
+	return newShards(size, cacheShardCount(size, runtime.GOMAXPROCS(0)))
+}
 
+// cacheShardCount chooses the number of independent Clock-Pro cache shards.
+//
+// Small caches (< 256 MiB) intentionally preserve upstream Pebble's exact
+// 4*GOMAXPROCS policy (clamped to 4 when shards would fall below 4 MiB) so
+// small-cache tests and defaults remain unchanged. Large caches (>= 256 MiB)
+// switch to a monotonic large-cache policy capped at 16*GOMAXPROCS with a
+// strict >= 16 MiB per-shard floor (min(16*procs, size/16MiB)), eliminating
+// processor-count discontinuities at 256 MiB and reducing per-shard RWMutex
+// contention on production sync caches.
+func cacheShardCount(size int64, procs int) int {
+	if procs < 1 {
+		procs = 1
+	}
+	if procs > math.MaxInt/16 {
+		procs = math.MaxInt / 16
+	}
+
+	const (
+		largeCacheMinSize      = 256 << 20 // 256 MiB
+		largeCacheMinShardSize = 16 << 20  // 16 MiB
+	)
+	if size >= largeCacheMinSize {
+		target := int64(procs) * 16
+		maxBySize := size / largeCacheMinShardSize
+		if maxBySize > target {
+			maxBySize = target
+		}
+		return int(maxBySize)
+	}
+
+	m := 4 * procs
 	// In tests we can use large CPU machines with small cache sizes and have
 	// many caches in existence at a time. If sharding into m shards would
 	// produce too small shards, constrain the number of shards to 4.
 	const minimumShardSize = 4 << 20 // 4 MiB
-	if m > 4 && int(size)/m < minimumShardSize {
+	if m > 4 && size/int64(m) < minimumShardSize {
 		m = 4
 	}
-	return newShards(size, m)
+	return m
 }
 
 func newShards(size int64, shards int) *Cache {

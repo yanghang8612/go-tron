@@ -232,8 +232,19 @@ type Options struct {
 	// compaction debt; we trade that for fewer background compactions.
 	L0CompactionThreshold int
 
-	// L0StopWritesThreshold is the number of L0 files at which Pebble starts
-	// stalling foreground writes. Default: 64 (Pebble upstream is 12).
+	// L0CompactionFileThreshold is the compaction scheduling threshold for
+	// non-compacting L0 files (it increases compaction priority rather than
+	// enforcing a hard cap on L0 file count). Default: 128 (Pebble upstream
+	// is 500). Non-overlapping sequential flushes otherwise accumulate hundreds
+	// of L0 SSTs while keeping L0 read amplification low, overflowing
+	// GetCursor's 64-table retention budget and thrashing table iterator
+	// opens/evictions.
+	L0CompactionFileThreshold int
+
+	// L0StopWritesThreshold is the maximum L0 read amplification at which
+	// Pebble starts stalling foreground writes. Read amplification is the
+	// maximum number of overlapping L0 files at any point key. Default: 64
+	// (Pebble upstream is 12).
 	L0StopWritesThreshold int
 
 	// DisableAutomaticCompactions is for offline maintenance only. Flushes and
@@ -255,11 +266,12 @@ type Options struct {
 // (see go-tron's CPU-profile-driven retune of go-ethereum's Pebble defaults).
 func DefaultOptions() Options {
 	return Options{
-		MemTableSizeBytes:     256 * 1024 * 1024,
-		TargetFileSizeBytes:   8 * 1024 * 1024,
-		LBaseMaxBytes:         1024 * 1024 * 1024,
-		L0CompactionThreshold: 8,
-		L0StopWritesThreshold: 64,
+		MemTableSizeBytes:         256 * 1024 * 1024,
+		TargetFileSizeBytes:       8 * 1024 * 1024,
+		LBaseMaxBytes:             1024 * 1024 * 1024,
+		L0CompactionThreshold:     8,
+		L0CompactionFileThreshold: 128,
+		L0StopWritesThreshold:     64,
 	}
 }
 
@@ -970,6 +982,12 @@ func New(file string, cache int, handles int, namespace string, readonly bool, t
 	if tune.L0CompactionThreshold == 0 {
 		tune.L0CompactionThreshold = defaults.L0CompactionThreshold
 	}
+	if tune.L0CompactionFileThreshold == 0 {
+		tune.L0CompactionFileThreshold = defaults.L0CompactionFileThreshold
+	}
+	if tune.L0CompactionFileThreshold < 0 {
+		return nil, fmt.Errorf("invalid l0 compaction file threshold %d", tune.L0CompactionFileThreshold)
+	}
 	if tune.L0StopWritesThreshold == 0 {
 		tune.L0StopWritesThreshold = defaults.L0StopWritesThreshold
 	}
@@ -985,6 +1003,7 @@ func New(file string, cache int, handles int, namespace string, readonly bool, t
 		"targetFile", gtronlog.Bytes(uint64(tune.TargetFileSizeBytes)),
 		"lbaseMax", gtronlog.Bytes(uint64(tune.LBaseMaxBytes)),
 		"l0Compact", tune.L0CompactionThreshold,
+		"l0CompactFiles", tune.L0CompactionFileThreshold,
 		"l0Stop", tune.L0StopWritesThreshold,
 	}
 	if pointMode == "get" {
@@ -1043,6 +1062,12 @@ func New(file string, cache int, handles int, namespace string, readonly bool, t
 	if tune.MemTableStopWritesThreshold > 0 {
 		memTableStopWritesThreshold = tune.MemTableStopWritesThreshold
 	}
+	// pebble.Open takes its own reference on Cache and releases it in DB.Close.
+	// Release the creator reference once Open returns (on both success and error)
+	// so closing the DB frees all shard allocations.
+	blockCache := pebble.NewCache(int64(cache) << 20)
+	defer blockCache.Unref()
+
 	opt := &pebble.Options{
 		Comparer: exactPointComparer,
 		FS:       newPhysicalReadFS(vfs.Default, namespace),
@@ -1051,7 +1076,7 @@ func New(file string, cache int, handles int, namespace string, readonly bool, t
 		// flushable batches) against this budget; recycled memtables retain
 		// reservations. These reduce the actual block cache target. Configured
 		// capacity is not a dedicated read-only budget.
-		Cache:        pebble.NewCache(int64(cache * 1024 * 1024)),
+		Cache:        blockCache,
 		MaxOpenFiles: handles,
 
 		// The size of memory table(as well as the write buffer).
@@ -1114,6 +1139,11 @@ func New(file string, cache int, handles int, namespace string, readonly bool, t
 		// Under sustained sync write load that pegs background compaction CPU;
 		// we let the caller pick, defaulting to Pebble upstream's 4.
 		L0CompactionThreshold: tune.L0CompactionThreshold,
+
+		// go-tron deviation: lower the L0 file-count compaction trigger from
+		// Pebble's default of 500 to keep non-overlapping L0 flushes bounded near
+		// GetCursor's table retention cap.
+		L0CompactionFileThreshold: tune.L0CompactionFileThreshold,
 
 		// go-tron deviation: explicitly raise the write-stall trigger above
 		// Pebble's default of 12 so that transient L0 bursts don't throttle

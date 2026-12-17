@@ -523,3 +523,361 @@ func TestSlotLearnerEvictsColdEntriesAndRetainsHotAtHighHeights(t *testing.T) {
 		t.Fatalf("learned count after eviction = %d, want %d", l.learnedCountFast(), wantCount)
 	}
 }
+
+func TestStateReadAheadTargetPermissionBitmaskAndScratchReuse(t *testing.T) {
+	// Verify exact first-seen deduplicated ordering across inline [4]int32 and
+	// overflow extraPermissions, including IDs in [0..7], >=8, and negative IDs.
+	for _, tc := range []struct {
+		name string
+		in   []int32
+		want []int32
+	}{
+		{name: "descending_mask_order", in: []int32{7, 2, 7}, want: []int32{7, 2}},
+		{name: "high_then_low", in: []int32{9, 2, 0, 2, 9}, want: []int32{9, 2, 0}},
+		{name: "witness_then_owner", in: []int32{1, 0, 1}, want: []int32{1, 0}},
+		{name: "inline_and_overflow_with_negatives", in: []int32{9, 2, 0, 7, 1, 8, -1, 0, 8, -1, 3}, want: []int32{9, 2, 0, 7, 1, 8, -1, 3}},
+	} {
+		var target stateReadAheadTarget
+		if target.hasPermissions() {
+			t.Fatalf("%s: zero target unexpectedly has permissions", tc.name)
+		}
+		for _, id := range tc.in {
+			target.addPermission(id)
+		}
+		if !target.hasPermissions() {
+			t.Fatalf("%s: expected target.hasPermissions() == true", tc.name)
+		}
+		var got []int32
+		target.forEachPermission(func(id int32) {
+			got = append(got, id)
+		})
+		if len(got) != len(tc.want) {
+			t.Fatalf("%s: permissions = %v, want %v", tc.name, got, tc.want)
+		}
+		for i := range tc.want {
+			if got[i] != tc.want[i] {
+				t.Fatalf("%s: permissions[%d] = %d, want %d (full=%v)", tc.name, i, got[i], tc.want[i], got)
+			}
+		}
+	}
+
+	// Verify warmBlockWithScratch reuses scratch cleanly across distinct blocks,
+	// clears backing-array pointers (no pinned protobuf slices), handles
+	// asset-free / VM-token-only / stale / duplicate-heavy blocks, and drops
+	// oversized structures.
+	disk := rawdb.NewMemoryDatabase()
+	witness := readAheadAddress(0x90)
+	owner1 := readAheadAddress(0x91)
+	to1 := readAheadAddress(0x92)
+	owner2 := readAheadAddress(0x93)
+	to2 := readAheadAddress(0x94)
+	contract := readAheadAddress(0x95)
+	for _, addr := range []tcommon.Address{witness, owner1, to1, owner2, to2, contract, tcommon.SystemAccountAddress} {
+		encoded, err := (&StateAccountV3{Version: StateAccountVersion}).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStateAccountLatest(disk, addr, encoded); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := NewStateReadAhead(disk, StateReadAheadConfig{Workers: 1, QueueBlocks: 4, QueueBytes: 1 << 20})
+	var scratch stateReadAheadWorkerScratch
+
+	// 1. Asset-free block must skip initializing assetAccounts and seenKV.
+	transferAny, err := anypb.New(&contractpb.TransferContract{
+		OwnerAddress: owner1.Bytes(),
+		ToAddress:    to1.Bytes(),
+		Amount:       100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetFreeBlock := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 9, WitnessAddress: witness.Bytes()},
+		},
+		Transactions: []*corepb.Transaction{{
+			RawData: &corepb.TransactionRaw{
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_TransferContract,
+					Parameter: transferAny,
+				}},
+			},
+		}},
+	})
+	if !p.warmBlockWithScratch(stateReadAheadJob{block: assetFreeBlock}, &scratch) {
+		t.Fatal("warmBlockWithScratch(assetFreeBlock) returned false")
+	}
+	if scratch.assetAccounts != nil || scratch.seenKV != nil {
+		t.Fatal("asset-free block unexpectedly allocated assetAccounts or seenKV")
+	}
+
+	// 2. VM-token-only block initializes and clears assetAccounts / seenKV.
+	vmTokenAny, err := anypb.New(&contractpb.TriggerSmartContract{
+		OwnerAddress:    owner1.Bytes(),
+		ContractAddress: contract.Bytes(),
+		CallTokenValue:  50,
+		TokenId:         1002000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vmTokenBlock := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 10, WitnessAddress: witness.Bytes()},
+		},
+		Transactions: []*corepb.Transaction{{
+			RawData: &corepb.TransactionRaw{
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_TriggerSmartContract,
+					Parameter: vmTokenAny,
+				}},
+			},
+		}},
+	})
+	if !p.warmBlockWithScratch(stateReadAheadJob{block: vmTokenBlock}, &scratch) {
+		t.Fatal("warmBlockWithScratch(vmTokenBlock) returned false")
+	}
+	if scratch.assetAccounts == nil || len(scratch.assetAccounts) != 0 || scratch.seenKV == nil || len(scratch.seenKV) != 0 {
+		t.Fatal("VM-token-only block did not retain cleared assetAccounts/seenKV")
+	}
+
+	// 3. Asset transfer & permission-overflow blocks: verify backing array
+	// pointers (including assetName and extraPermissions) are zeroed on return.
+	b1 := makeTransferAssetTestBlock(t, 11, owner1, to1, witness, 1002000, false)
+	b2 := makeTransferAssetTestBlock(t, 12, owner2, to2, witness, 1002001, false)
+	if !p.warmBlockWithScratch(stateReadAheadJob{block: b1}, &scratch) {
+		t.Fatal("warmBlockWithScratch(b1) returned false")
+	}
+	if cap(scratch.assetTransfers) == 0 || cap(scratch.targets) == 0 {
+		t.Fatalf("expected positive retained scratch caps after b1, got assets=%d targets=%d", cap(scratch.assetTransfers), cap(scratch.targets))
+	}
+	for i, tr := range scratch.assetTransfers[:cap(scratch.assetTransfers)] {
+		if tr.assetName != nil {
+			t.Fatalf("retained assetTransfers[%d].assetName pointer after warmBlockWithScratch", i)
+		}
+	}
+	// Populate extraPermissions on owner1 (>4 distinct permission IDs) so the
+	// backing-array clearing check exercises non-nil extraPermissions slices.
+	var permOverflowTxs []*corepb.Transaction
+	for _, permID := range []int32{0, 2, 3, 4, 8} {
+		permOverflowTxs = append(permOverflowTxs, &corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Contract: []*corepb.Transaction_Contract{{
+					Type:         corepb.Transaction_Contract_TransferContract,
+					Parameter:    transferAny,
+					PermissionId: permID,
+				}},
+			},
+		})
+	}
+	permOverflowBlock := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 12, WitnessAddress: witness.Bytes()},
+		},
+		Transactions: permOverflowTxs,
+	})
+	planPerm := stateReadAheadTargetsInto(&scratch, permOverflowBlock)
+	foundOverflow := false
+	for _, tgt := range planPerm.targets {
+		if tgt.address == owner1 && len(tgt.extraPermissions) == 1 && tgt.extraPermissions[0] == 8 {
+			foundOverflow = true
+		}
+	}
+	if !foundOverflow {
+		t.Fatal("expected owner1 to populate extraPermissions=[8] before warmBlockWithScratch reset")
+	}
+	if !p.warmBlockWithScratch(stateReadAheadJob{block: permOverflowBlock}, &scratch) {
+		t.Fatal("warmBlockWithScratch(permOverflowBlock) returned false")
+	}
+	if cap(scratch.targets) == 0 {
+		t.Fatal("expected positive retained scratch.targets cap after permOverflowBlock")
+	}
+	for i, tgt := range scratch.targets[:cap(scratch.targets)] {
+		if tgt.extraPermissions != nil || tgt.permInlineLen != 0 || tgt.permMask != 0 {
+			t.Fatalf("retained targets[%d] data after warmBlockWithScratch: %+v", i, tgt)
+		}
+	}
+	if !p.warmBlockWithScratch(stateReadAheadJob{block: b2}, &scratch) {
+		t.Fatal("warmBlockWithScratch(b2) returned false")
+	}
+	if len(scratch.targets) != 0 || len(scratch.index) != 0 {
+		t.Fatalf("scratch not cleared after b2: targets=%d index=%d", len(scratch.targets), len(scratch.index))
+	}
+
+	// 4. Stale epoch early return still runs defer scratch.reset() cleanly.
+	if p.warmBlockWithScratch(stateReadAheadJob{block: b1, epoch: 999}, &scratch) {
+		t.Fatal("expected stale epoch warmBlockWithScratch to return false")
+	}
+	if len(scratch.targets) != 0 || len(scratch.index) != 0 || len(scratch.assetTransfers) != 0 {
+		t.Fatal("stale warmBlockWithScratch did not clear scratch")
+	}
+
+	// 5. Duplicate-heavy 3000-tx block (F3): inspect plan BEFORE reset() so an
+	// uncapped initial allocation hint (e.g. 6001) would fail immediately.
+	dupTxs := make([]*corepb.Transaction, 3000)
+	for i := range dupTxs {
+		dupTxs[i] = &corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_TransferContract,
+					Parameter: transferAny,
+				}},
+			},
+		}
+	}
+	dupBlock := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 13, WitnessAddress: witness.Bytes()},
+		},
+		Transactions: dupTxs,
+	})
+	var dupScratch stateReadAheadWorkerScratch
+	dupPlan := stateReadAheadTargetsInto(&dupScratch, dupBlock)
+	if len(dupPlan.targets) != 3 {
+		t.Fatalf("duplicate-heavy targets len = %d, want 3", len(dupPlan.targets))
+	}
+	if cap(dupPlan.targets) != stateReadAheadScratchMaxSliceCap {
+		t.Fatalf("duplicate-heavy targets cap = %d, want %d", cap(dupPlan.targets), stateReadAheadScratchMaxSliceCap)
+	}
+	dupScratch.reset()
+	if cap(dupScratch.targets) != stateReadAheadScratchMaxSliceCap || len(dupScratch.targets) != 0 {
+		t.Fatalf("expected clamped dupScratch.targets retained (cap=%d len=%d)", cap(dupScratch.targets), len(dupScratch.targets))
+	}
+	if dupScratch.index == nil || len(dupScratch.index) != 0 {
+		t.Fatal("expected bounded duplicate-heavy scratch.index to be retained and cleared")
+	}
+
+	// 6. Oversized scratch maps/slices must be released by reset().
+	for i := 0; i < stateReadAheadScratchMaxMapEntries+5; i++ {
+		var a tcommon.Address
+		a[0] = 0x41
+		a[18] = byte(i >> 8)
+		a[19] = byte(i)
+		scratch.index[a] = i
+	}
+	scratch.targets = make([]stateReadAheadTarget, 0, stateReadAheadScratchMaxSliceCap+1)
+	scratch.reset()
+	if scratch.index != nil {
+		t.Fatal("expected oversized scratch.index map to be dropped")
+	}
+	if scratch.targets != nil {
+		t.Fatal("expected oversized scratch.targets slice to be dropped")
+	}
+}
+
+func BenchmarkStateReadAheadWarmBlock(b *testing.B) {
+	disk := rawdb.NewMemoryDatabase()
+	witness := readAheadAddress(0x01)
+	const numAccounts = 256
+	addrs := make([]tcommon.Address, numAccounts)
+	for i := 0; i < numAccounts; i++ {
+		var a tcommon.Address
+		a[0] = 0x41
+		a[18] = byte(i >> 8)
+		a[19] = byte(i)
+		addrs[i] = a
+		encoded, err := (&StateAccountV3{Version: StateAccountVersion}).Encode()
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := rawdb.WriteStateAccountLatest(disk, a, encoded); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for _, sys := range []tcommon.Address{witness, tcommon.SystemAccountAddress} {
+		encoded, err := (&StateAccountV3{Version: StateAccountVersion}).Encode()
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := rawdb.WriteStateAccountLatest(disk, sys, encoded); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	// Build a realistic ~300 tx block: 40% TriggerSmartContract, 35% Transfer, 15% DelegateResource, 10% TransferAsset.
+	txs := make([]*corepb.Transaction, 0, 300)
+	for i := 0; i < 300; i++ {
+		from := addrs[i%numAccounts]
+		to := addrs[(i+7)%numAccounts]
+		var (
+			cType corepb.Transaction_Contract_ContractType
+			param *anypb.Any
+			err   error
+		)
+		switch {
+		case i%10 < 4:
+			cType = corepb.Transaction_Contract_TriggerSmartContract
+			param, err = anypb.New(&contractpb.TriggerSmartContract{
+				OwnerAddress:    from.Bytes(),
+				ContractAddress: addrs[(i%12)+1].Bytes(),
+				Data:            []byte{0xa9, 0x05, 0x9c, 0xbb},
+			})
+		case i%10 < 7 || i%20 == 7:
+			cType = corepb.Transaction_Contract_TransferContract
+			param, err = anypb.New(&contractpb.TransferContract{
+				OwnerAddress: from.Bytes(),
+				ToAddress:    to.Bytes(),
+				Amount:       1000,
+			})
+		case i%10 < 9:
+			cType = corepb.Transaction_Contract_DelegateResourceContract
+			param, err = anypb.New(&contractpb.DelegateResourceContract{
+				OwnerAddress:    from.Bytes(),
+				ReceiverAddress: to.Bytes(),
+				Resource:        corepb.ResourceCode_ENERGY,
+				Balance:         1000,
+			})
+		default:
+			cType = corepb.Transaction_Contract_TransferAssetContract
+			param, err = anypb.New(&contractpb.TransferAssetContract{
+				AssetName:    []byte("1002000"),
+				OwnerAddress: from.Bytes(),
+				ToAddress:    to.Bytes(),
+				Amount:       100,
+			})
+		}
+		if err != nil {
+			b.Fatal(err)
+		}
+		txs = append(txs, &corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      cType,
+					Parameter: param,
+				}},
+			},
+		})
+	}
+	blk := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         53_000_000,
+				WitnessAddress: witness.Bytes(),
+			},
+		},
+		Transactions: txs,
+	})
+	p := NewStateReadAhead(disk, StateReadAheadConfig{Workers: 1, QueueBlocks: 8, QueueBytes: 1 << 20})
+
+	b.Run("FreshScratchPerBlock", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if !p.warmBlock(stateReadAheadJob{block: blk}) {
+				b.Fatal("warmBlock returned false")
+			}
+		}
+	})
+	b.Run("ReusedWorkerScratch", func(b *testing.B) {
+		var scratch stateReadAheadWorkerScratch
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if !p.warmBlockWithScratch(stateReadAheadJob{block: blk}, &scratch) {
+				b.Fatal("warmBlockWithScratch returned false")
+			}
+		}
+	})
+}
