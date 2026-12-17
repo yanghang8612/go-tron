@@ -4159,3 +4159,63 @@ func TestSnapshotUpgradeHistoryAccessorsV12CommandAndFlag(t *testing.T) {
 		t.Fatalf("standalone upgrade --yes via symlink failed after releasing migration lock: %v", err)
 	}
 }
+
+func TestRuntimeSnapshotLatestBuildBlocksFlagAndDefaults(t *testing.T) {
+	// 1. Root app must expose --snapshot.latest-build-blocks.
+	found := false
+	for _, fl := range app.Flags {
+		uf, ok := fl.(*cli.Uint64Flag)
+		if ok && uf.Name == snapshotLatestBuildBlocksFlag.Name {
+			found = true
+			if uf.Value != 0 {
+				t.Fatalf("--%s default = %d, want 0", uf.Name, uf.Value)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("root app missing --%s flag", snapshotLatestBuildBlocksFlag.Name)
+	}
+
+	eval := func(t *testing.T, catalogSigning bool, envVal *string, args ...string) uint64 {
+		t.Helper()
+		if envVal != nil {
+			t.Setenv("GTRON_SNAPSHOT_LATEST_BUILD_BLOCKS", *envVal)
+		} else {
+			t.Setenv("GTRON_SNAPSHOT_LATEST_BUILD_BLOCKS", "")
+		}
+		var got uint64
+		flagCopy := *snapshotLatestBuildBlocksFlag
+		testApp := &cli.App{
+			Flags: []cli.Flag{&flagCopy},
+			Action: func(c *cli.Context) error {
+				got = runtimeSnapshotLatestBuildBlocks(c, catalogSigning)
+				return nil
+			},
+		}
+		if err := testApp.Run(append([]string{"gtron"}, args...)); err != nil {
+			t.Fatalf("run testApp(%v): %v", args, err)
+		}
+		return got
+	}
+
+	strPtr := func(s string) *string { return &s }
+
+	if got := eval(t, false, nil); got != 0 {
+		t.Fatalf("non-signing default = %d, want 0", got)
+	}
+	if got := eval(t, true, nil); got != statesnapshots.DefaultLatestBuildBlocks {
+		t.Fatalf("catalog-signing default = %d, want %d", got, statesnapshots.DefaultLatestBuildBlocks)
+	}
+	if got := eval(t, false, nil, "--snapshot.latest-build-blocks", "12345"); got != 12345 {
+		t.Fatalf("explicit CLI override on non-signing = %d, want 12345", got)
+	}
+	if got := eval(t, true, nil, "--snapshot.latest-build-blocks", "0"); got != 0 {
+		t.Fatalf("explicit CLI disable (0) on signing = %d, want 0", got)
+	}
+	if got := eval(t, false, strPtr("7777")); got != 7777 {
+		t.Fatalf("explicit env override on non-signing = %d, want 7777", got)
+	}
+	if got := eval(t, true, strPtr("0")); got != 0 {
+		t.Fatalf("explicit env disable (0) on signing = %d, want 0", got)
+	}
+}

@@ -813,6 +813,7 @@ var app = &cli.App{
 		snapshotEventLogVersionFlag,
 		snapshotCompactEventLogsFlag,
 		snapshotUpgradeHistoryAccessorsV12Flag,
+		snapshotLatestBuildBlocksFlag,
 		snapshotCatalogSigningKeyFileRuntimeFlag,
 		snapshotServeFlag,
 		snapshotServeAddrFlag,
@@ -1975,8 +1976,11 @@ func gtron(ctx *cli.Context) error {
 				CatalogChain:                snapshotCatalogChain,
 				// LatestBuildBlocks controls how often latest-dataset snapshots
 				// (accounts, KV, commitment-branch, etc.) are rebuilt; all latest
-				// datasets share this single coarse cadence. Operators may tune it.
-				LatestBuildBlocks:            statesnapshots.DefaultLatestBuildBlocks,
+				// datasets share this single coarse cadence. Ordinary non-seeding
+				// nodes disable periodic full-keyspace latest builds by default
+				// unless snapshot catalog signing is enabled or the operator sets
+				// --snapshot.latest-build-blocks explicitly.
+				LatestBuildBlocks:            runtimeSnapshotLatestBuildBlocks(ctx, snapshotCatalogSigningEnabled),
 				DeferLatestBuildWhileSyncing: true,
 				// Periodic sync-time rotation is disabled until immutable-base point
 				// reads and full-base rewrite amortization meet the replay release gate.

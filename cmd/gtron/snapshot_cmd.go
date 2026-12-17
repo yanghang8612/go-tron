@@ -202,6 +202,11 @@ var (
 		Value:   false,
 		EnvVars: []string{"GTRON_SNAPSHOT_UPGRADE_HISTORY_ACCESSORS_V12"},
 	}
+	snapshotLatestBuildBlocksFlag = &cli.Uint64Flag{
+		Name:    "snapshot.latest-build-blocks",
+		Usage:   "Minimum solidified blocks between full-keyspace latest-state snapshot builds (0 disables unless --snapshot.catalog-signing-key-file is set, which defaults to 40000)",
+		EnvVars: []string{"GTRON_SNAPSHOT_LATEST_BUILD_BLOCKS"},
+	}
 	snapshotHistoryV12WorkersFlag = &cli.IntFlag{
 		Name:  "workers",
 		Usage: "Parallel worker goroutines for V9/V10 -> V12 accessor transcoding (0 = min(4, GOMAXPROCS))",
@@ -2434,6 +2439,24 @@ func runtimeSnapshotCatalogSigningKey(ctx *cli.Context) (ed25519.PrivateKey, boo
 		return nil, false, err
 	}
 	return key, true, nil
+}
+
+// runtimeSnapshotLatestBuildBlocks selects the periodic full-keyspace latest
+// state snapshot cadence for a running node.
+//   - An explicit --snapshot.latest-build-blocks / GTRON_SNAPSHOT_LATEST_BUILD_BLOCKS
+//     value always wins (including 0 to disable).
+//   - When unset, nodes with snapshot catalog signing enabled default to
+//     DefaultLatestBuildBlocks (40,000 blocks) so hosted/signed generations stay
+//     fresh, while ordinary non-publishing nodes disable periodic latest builds
+//     to avoid unnecessary full-state scans and duplicate latest segments.
+func runtimeSnapshotLatestBuildBlocks(ctx *cli.Context, catalogSigningEnabled bool) uint64 {
+	if ctx != nil && ctx.IsSet(snapshotLatestBuildBlocksFlag.Name) {
+		return ctx.Uint64(snapshotLatestBuildBlocksFlag.Name)
+	}
+	if catalogSigningEnabled {
+		return statesnapshots.DefaultLatestBuildBlocks
+	}
+	return 0
 }
 
 func readSnapshotCatalogSigningKeyFile(path string) (string, error) {

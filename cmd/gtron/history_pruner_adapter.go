@@ -59,6 +59,20 @@ func (a *prunerChainSource) AcquireStateHistorySourceView(ctx context.Context) (
 	return a.chain.AcquireStateHistorySourceView(ctx)
 }
 
+// SnapshotLifecycle embeds *prunerChainSource via domainPrunerChainSource and
+// forwards coherent latest-state snapshot pinning through this method. Without
+// it, periodic latest-state builds fail with "coherent latest source/HEAD pin
+// unavailable" once solidified blocks cross LatestBuildBlocks.
+func (a *prunerChainSource) AcquireStateLatestSnapshot(ctx context.Context) (pointread.KeyValueSnapshot, rawdb.StateCommitmentHead, error) {
+	if a == nil || a.chain == nil {
+		return nil, rawdb.StateCommitmentHead{}, errors.New("latest snapshots: unavailable chain")
+	}
+	if ctx == nil {
+		return nil, rawdb.StateCommitmentHead{}, errors.New("latest snapshots: nil context")
+	}
+	return a.chain.AcquireStateLatestSnapshot(ctx)
+}
+
 func (a *prunerChainSource) EventLogDB() *rawdb.ChainDB {
 	if a == nil || a.chain == nil {
 		return nil
@@ -195,6 +209,13 @@ func (a *domainPrunerChainSource) WithStateDomainChangePruneGuard(ctx context.Co
 		return false, errors.New("state domain change prune: unavailable chain adapter")
 	}
 	return a.chain.WithStateDomainChangePruneGuard(ctx, through, proofHead, proofHash, work)
+}
+
+func (a *domainPrunerChainSource) AcquireStateLatestSnapshot(ctx context.Context) (pointread.KeyValueSnapshot, rawdb.StateCommitmentHead, error) {
+	if a == nil || a.prunerChainSource == nil {
+		return nil, rawdb.StateCommitmentHead{}, errors.New("latest snapshots: unavailable chain")
+	}
+	return a.prunerChainSource.AcquireStateLatestSnapshot(ctx)
 }
 
 func (a *stateSnapshotChainSource) AcquireStateLatestSnapshot(ctx context.Context) (pointread.KeyValueSnapshot, rawdb.StateCommitmentHead, error) {
