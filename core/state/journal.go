@@ -229,6 +229,7 @@ func (e accountChange) revert(stateObjects map[tcommon.Address]*stateObject, _ m
 		if e.hasPrevDirty {
 			obj.dirty = e.prevDirty
 			obj.accountDirty = e.prevAccountDirty
+			obj.codeDirty = e.prevCodeDirty
 			obj.localAccountFields = e.prevLocalAccountFields
 		} else {
 			obj.dirty = true
@@ -874,6 +875,18 @@ func journalEntryTouchesShielded(entry journalChange) bool {
 	return false
 }
 
+// stateObjectIsCleanCommittedTombstone reports whether obj is an unmutated,
+// already-committed deletion tombstone retained by finalizeAccountCommitPlan as
+// a negative cache and accountKVGeneration floor (no current-block dirty flags
+// and confirmed absent at block start).
+func stateObjectIsCleanCommittedTombstone(obj *stateObject) bool {
+	return obj != nil && obj.deleted &&
+		!obj.accountDirty && !obj.created && !obj.selfDestructed &&
+		!obj.codeDirty && !obj.contractMetaDirty && !obj.accountKVGenerationDirty &&
+		len(obj.kvDirty) == 0 && len(obj.dirtyStorage) == 0 &&
+		obj.blockStartLatestLoaded && !obj.blockStartLatestExists
+}
+
 func stateObjectHasLocalState(obj *stateObject) bool {
 	if obj == nil {
 		return false
@@ -1221,7 +1234,11 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 				if obj.dirtySet == nil {
 					obj.dirtySet = s.dirtyObjects
 				}
-				if stateObjectHasLocalState(obj) || obj.dirty {
+				if stateObjectIsCleanCommittedTombstone(obj) {
+					obj.dirty = false
+					delete(s.dirtyObjects, addr)
+					delete(s.dirtyContractMeta, addr)
+				} else if stateObjectHasLocalState(obj) || obj.dirty {
 					// R19-P2-03(A): Ensure obj.dirty stays true whenever any
 					// surviving local mutation (e.g. SetAccountKVFinal) remains
 					// after an account entry restores obj.dirty=false so

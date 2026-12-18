@@ -10720,6 +10720,7 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 		s.settleOversizedStorageSample(obj.address)
 		obj.releaseKVDirty()
 		obj.deleted = true
+		obj.created = false
 		obj.selfDestructed = false
 		obj.code = nil
 		obj.codeHash = tcommon.Hash{}

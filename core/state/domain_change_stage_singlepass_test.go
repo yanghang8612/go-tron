@@ -1093,3 +1093,231 @@ func TestDomainChangeSetCaptureReuseAndCapBounds(t *testing.T) {
 		t.Fatal("expected bounded flushedKVGenerations map to be retained and cleared")
 	}
 }
+
+func TestDomainChangeStageSinglePassRevertedCreateOverCommittedTombstone(t *testing.T) {
+	runCase := func(t *testing.T, name string, preExist, withSetCode, singlePass bool) (tcommon.Hash, map[string][]byte, tcommon.Hash, map[string][]byte) {
+		t.Helper()
+		db := ethrawdb.NewMemoryDatabase()
+		sdb, err := New(tcommon.Hash{}, NewDatabase(db))
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := tcommon.BytesToAddress(tcommon.FromHex("41dc99d0a9811e313334a74ec8398a5214516a018a"))
+
+		if preExist {
+			sdb.CreateAccount(addr, corepb.AccountType_Contract)
+			sdb.SetCode(addr, []byte{0x60, 0x00, 0x60, 0x00, 0xf3})
+			sdb.FinalizeTransaction()
+			if _, err := sdb.Commit(); err != nil {
+				t.Fatalf("%s block 0 commit: %v", name, err)
+			}
+		} else {
+			sdb.CreateAccount(addr, corepb.AccountType_Contract)
+			sdb.SetCode(addr, []byte{0x60, 0x00, 0x60, 0x00, 0xf3})
+		}
+
+		// Delete/self-destruct and commit on the reused StateDB (mirrors #64,182,526).
+		sdb.SelfDestruct(addr)
+		sdb.FinalizeTransaction()
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatalf("%s block 1 commit: %v", name, err)
+		}
+		objAfterB1 := sdb.stateObjects[addr]
+		if objAfterB1 == nil {
+			t.Fatalf("%s after block 1 commit: expected cached committed tombstone in stateObjects", name)
+		}
+		if !objAfterB1.deleted || objAfterB1.created || objAfterB1.dirty || objAfterB1.codeDirty || objAfterB1.accountKVGeneration != 0 {
+			t.Fatalf("%s after block 1 commit: expected clean tombstone (deleted=true created=false dirty=false codeDirty=false gen=0), got deleted=%v created=%v dirty=%v codeDirty=%v gen=%d",
+				name, objAfterB1.deleted, objAfterB1.created, objAfterB1.dirty, objAfterB1.codeDirty, objAfterB1.accountKVGeneration)
+		}
+
+		// Next block on same reused StateDB: reverted inner CREATE2 over cached tombstone (mirrors #64,182,527).
+		txRange := &rawdb.StateTxRange{
+			BlockNum:   64182527,
+			BlockHash:  tcommon.HexToHash("0x64182527"),
+			BeginTxNum: 100,
+			EndTxNum:   101,
+		}
+		cfg := DefaultStateDomainChangePublicationConfig()
+		cfg.SinglePassCommit = singlePass
+		stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, cfg)
+		if err != nil {
+			t.Fatalf("%s begin stage: %v", name, err)
+		}
+		m0 := stage.JournalMark()
+		snap := sdb.Snapshot()
+		sdb.CreateAccount(addr, corepb.AccountType_Contract)
+		if withSetCode {
+			sdb.SetCode(addr, []byte{0x60, 0x01})
+		}
+		sdb.RevertToSnapshot(snap)
+		if _, inDirty := sdb.dirtyObjects[addr]; inDirty {
+			t.Fatalf("%s after revert: clean tombstone leaked into dirtyObjects", name)
+		}
+		objAfterRevert := sdb.stateObjects[addr]
+		if objAfterRevert == nil || !objAfterRevert.deleted || objAfterRevert.dirty || objAfterRevert.codeDirty || objAfterRevert.created || objAfterRevert.accountKVGeneration != 0 {
+			t.Fatalf("%s after revert: expected retained clean tombstone (deleted=true dirty=false codeDirty=false created=false gen=0), got %+v", name, objAfterRevert)
+		}
+		sdb.FinalizeTransaction()
+		if err := stage.FlushOrdinal(m0, 0); err != nil {
+			t.Fatalf("%s flush ordinal: %v", name, err)
+		}
+		if err := stage.FlushFinal(); err != nil {
+			t.Fatalf("%s flush final: %v", name, err)
+		}
+		root, err := sdb.Commit()
+		if err != nil {
+			t.Fatalf("%s block 2 commit: %v", name, err)
+		}
+		if sdb.AccountExists(addr) {
+			t.Fatalf("%s after block 2 commit: account unexpectedly exists", name)
+		}
+		snap2 := snapshotMemoryDB(t, db)
+
+		// Subsequent real recreate in block 3 must still advance KV generation past 0.
+		txRange3 := &rawdb.StateTxRange{
+			BlockNum:   64182528,
+			BlockHash:  tcommon.HexToHash("0x64182528"),
+			BeginTxNum: 102,
+			EndTxNum:   103,
+		}
+		stage3, err := sdb.BeginDomainChangeStageWithConfig(db, txRange3, cfg)
+		if err != nil {
+			t.Fatalf("%s begin stage 3: %v", name, err)
+		}
+		m3 := stage3.JournalMark()
+		sdb.CreateAccount(addr, corepb.AccountType_Contract)
+		sdb.SetCode(addr, []byte{0x60, 0x02})
+		if obj := sdb.stateObjects[addr]; obj == nil || obj.accountKVGeneration != 1 {
+			var gen uint64
+			if obj != nil {
+				gen = obj.accountKVGeneration
+			}
+			t.Fatalf("%s block 3 recreate: expected accountKVGeneration=1, got %d", name, gen)
+		}
+		sdb.FinalizeTransaction()
+		if err := stage3.FlushOrdinal(m3, 0); err != nil {
+			t.Fatalf("%s block 3 flush ordinal: %v", name, err)
+		}
+		if err := stage3.FlushFinal(); err != nil {
+			t.Fatalf("%s block 3 flush final: %v", name, err)
+		}
+		root3, err := sdb.Commit()
+		if err != nil {
+			t.Fatalf("%s block 3 commit: %v", name, err)
+		}
+		if root3 == (tcommon.Hash{}) && root != (tcommon.Hash{}) {
+			t.Fatalf("%s unexpected empty root3", name)
+		}
+		return root, snap2, root3, snapshotMemoryDB(t, db)
+	}
+
+	compareDB := func(t *testing.T, label string, gotRoot, wantRoot tcommon.Hash, gotDB, wantDB map[string][]byte) {
+		t.Helper()
+		if gotRoot != wantRoot {
+			t.Fatalf("%s root mismatch: single=%s default=%s", label, gotRoot.Hex(), wantRoot.Hex())
+		}
+		if len(gotDB) != len(wantDB) {
+			t.Fatalf("%s db key count mismatch: single=%d default=%d", label, len(gotDB), len(wantDB))
+		}
+		for k, v := range gotDB {
+			if !bytes.Equal(v, wantDB[k]) {
+				t.Fatalf("%s db value mismatch for key %x", label, []byte(k))
+			}
+		}
+	}
+
+	for _, preExist := range []bool{false, true} {
+		for _, withSetCode := range []bool{false, true} {
+			name := "fresh"
+			if preExist {
+				name = "preexist"
+			}
+			if withSetCode {
+				name += "_setcode"
+			} else {
+				name += "_nocode"
+			}
+			t.Run(name, func(t *testing.T) {
+				r2S, db2S, r3S, db3S := runCase(t, name+"/single", preExist, withSetCode, true)
+				r2D, db2D, r3D, db3D := runCase(t, name+"/default", preExist, withSetCode, false)
+				compareDB(t, "block2", r2S, r2D, db2S, db2D)
+				compareDB(t, "block3", r3S, r3D, db3S, db3D)
+			})
+		}
+	}
+
+	// Same-block DeleteAccount followed by reverted CreateAccount must preserve the uncommitted deletion.
+	for _, preExist := range []bool{false, true} {
+		name := "same_block_delete_fresh"
+		if preExist {
+			name = "same_block_delete_preexist"
+		}
+		t.Run(name, func(t *testing.T) {
+			db := ethrawdb.NewMemoryDatabase()
+			sdb, err := New(tcommon.Hash{}, NewDatabase(db))
+			if err != nil {
+				t.Fatal(err)
+			}
+			addr := testSinglePassAddr(77)
+			if preExist {
+				sdb.CreateAccount(addr, corepb.AccountType_Contract)
+				sdb.SetCode(addr, []byte{0x60, 0xaa})
+				if _, err := sdb.Commit(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			txRange := &rawdb.StateTxRange{
+				BlockNum:   10,
+				BlockHash:  tcommon.HexToHash("0x10"),
+				BeginTxNum: 50,
+				EndTxNum:   52,
+			}
+			cfg := DefaultStateDomainChangePublicationConfig()
+			cfg.SinglePassCommit = true
+			stage, err := sdb.BeginDomainChangeStageWithConfig(db, txRange, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m0 := stage.JournalMark()
+			if !preExist {
+				sdb.CreateAccount(addr, corepb.AccountType_Contract)
+				sdb.SetCode(addr, []byte{0x60, 0xaa})
+			}
+			sdb.DeleteAccount(addr)
+			sdb.FinalizeTransaction()
+			if err := stage.FlushOrdinal(m0, 0); err != nil {
+				t.Fatal(err)
+			}
+
+			m1 := stage.JournalMark()
+			snap := sdb.Snapshot()
+			sdb.CreateAccount(addr, corepb.AccountType_Contract)
+			sdb.SetCode(addr, []byte{0x60, 0xbb})
+			sdb.RevertToSnapshot(snap)
+			sdb.FinalizeTransaction()
+			if err := stage.FlushOrdinal(m1, 1); err != nil {
+				t.Fatal(err)
+			}
+			if err := stage.FlushFinal(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sdb.Commit(); err != nil {
+				t.Fatalf("commit failed: %v", err)
+			}
+			if sdb.AccountExists(addr) {
+				t.Fatal("expected deleted account to stay absent after commit")
+			}
+			reopened, err := New(tcommon.Hash{}, NewDatabase(db))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reopened.AccountExists(addr) {
+				t.Fatal("expected deleted account to stay absent after reopening StateDB")
+			}
+			if gen, ok, err := rawdb.ReadStateKVGeneration(db, addr); err != nil || !ok || gen != 0 {
+				t.Fatalf("persisted generation after delete = (%d, %v, %v), want (0, true, nil)", gen, ok, err)
+			}
+		})
+	}
+}
