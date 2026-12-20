@@ -266,6 +266,14 @@ type Config struct {
 	// UpgradeHistoryAccessorsV12 enables lowest-priority idle background
 	// upgrades of existing V9/V10 state-domain-change accessors to V12.
 	UpgradeHistoryAccessorsV12 bool
+	// OmitV12HistoryIndex omits redundant .idx companions on newly built V11/V12
+	// state-domain-change segments (setting SelfIndexed=true on the accessor) and
+	// enables lowest-priority idle background pruning of existing V12 .idx files.
+	OmitV12HistoryIndex bool
+	// CompactRoutingV2 emits compact Merkle columnar Zstd routing shards
+	// (GTSTRT02 / GTAUXR02 / GTACRT03) and enables lowest-priority idle upgrades
+	// of existing uncompressed routing shards without rescanning .kv files.
+	CompactRoutingV2 bool
 	// EventLogVersion selects the main event-log writer. Zero/2 retains the
 	// legacy V2 writer; 4 writes topic-deduplicated dictionary/framed segments;
 	// 5 writes compressed row/lookup segments with V3 filter indexes.
@@ -1814,7 +1822,8 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 			relPath = filepath.Join(fmt.Sprintf("history-staging-epoch-%d", productionManifest.HistoryStagingResetEpoch), relPath)
 		}
 		if historyCfg.BuildHistoryBlockRangeContext != nil {
-			return historyCfg.BuildHistoryBlockRangeContext(ctx, historyDB, r.cfg.Dir, fromTxNum, toTxNum, startBlock, cutoffBlock, relPath, readOptions)
+			buildCtx := withOmitV12HistoryIndex(ctx, r.cfg.OmitV12HistoryIndex)
+			return historyCfg.BuildHistoryBlockRangeContext(buildCtx, historyDB, r.cfg.Dir, fromTxNum, toTxNum, startBlock, cutoffBlock, relPath, readOptions)
 		}
 		if readOptions.enabled() {
 			return nil, errors.New("snapshots: enhanced history reader requires a context-aware bounded builder")
@@ -3690,7 +3699,7 @@ func (r *Runner) recordPass(result PassResult, start time.Time, passErr error) {
 		r.segmentsCompacted.Add(uint64(result.Compaction.SegmentsMerged))
 		r.compactionMerges.Add(uint64(result.Compaction.MergePasses))
 	}
-	if result.HistoryNeedsCatchup() && !result.Compaction.Merged && !result.Compaction.RoutingBuilt && !result.Compaction.EventLogsCompacted && !result.Compaction.AccessorsUpgradedV12 {
+	if result.HistoryNeedsCatchup() && !result.Compaction.Merged && !result.Compaction.RoutingBuilt && !result.Compaction.EventLogsCompacted && !result.Compaction.AccessorsUpgradedV12 && !result.Compaction.V12IndexesPruned && !result.Compaction.RoutingUpgradedV2 {
 		r.compactionCatchupDefers.Add(1)
 	}
 	if result.DerivedSidecarsDeferred {

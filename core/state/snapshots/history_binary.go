@@ -696,6 +696,9 @@ func compactStateDomainChangeBinaryHistoryRunContext(ctx context.Context, dir st
 	if err != nil {
 		return nil, err
 	}
+	if idxRef.Path == "" {
+		return []SegmentRef{segRef, accessorRef}, nil
+	}
 	return []SegmentRef{segRef, accessorRef, idxRef}, nil
 }
 
@@ -760,16 +763,22 @@ func validateAndReadStateDomainChangeBinaryCompactionSource(ctx context.Context,
 		}
 	}()
 
-	index, indexHeader, err := openStateDomainChangeBinaryIndexReaderContext(ctx, dir, indexRef)
-	if err != nil {
-		return source, err
-	}
-	if err := index.Close(); err != nil {
-		return source, err
-	}
-	if indexHeader.fromTxNum != segmentHeader.fromTxNum || indexHeader.toTxNum != segmentHeader.toTxNum {
-		return source, fmt.Errorf("snapshots: state-domain-change binary index %q range [%d,%d], want segment range [%d,%d]",
-			indexRef.Path, indexHeader.fromTxNum, indexHeader.toTxNum, segmentHeader.fromTxNum, segmentHeader.toTxNum)
+	if indexRef.Path != "" {
+		index, indexHeader, err := openStateDomainChangeBinaryIndexReaderContext(ctx, dir, indexRef)
+		if err != nil {
+			return source, err
+		}
+		if err := index.Close(); err != nil {
+			return source, err
+		}
+		if indexHeader.fromTxNum != segmentHeader.fromTxNum || indexHeader.toTxNum != segmentHeader.toTxNum {
+			return source, fmt.Errorf("snapshots: state-domain-change binary index %q range [%d,%d], want segment range [%d,%d]",
+				indexRef.Path, indexHeader.fromTxNum, indexHeader.toTxNum, segmentHeader.fromTxNum, segmentHeader.toTxNum)
+		}
+	} else {
+		if !accessorRef.SelfIndexed || !isHistoryTxAccessor(accessorHeader.version) || !isHistoryOffsetAccessor(accessorHeader.version) {
+			return source, fmt.Errorf("snapshots: state-domain-change history %q missing required index companion for accessor version %d", historyRef.Path, accessorHeader.version)
+		}
 	}
 	if accessorHeader.fromTxNum != segmentHeader.fromTxNum || accessorHeader.toTxNum != segmentHeader.toTxNum {
 		return source, fmt.Errorf("snapshots: state-domain-change binary accessor %q range [%d,%d], want segment range [%d,%d]",
@@ -1196,8 +1205,13 @@ func writeCompactedStateDomainChangeBinaryFiles(ctx context.Context, dir string,
 	}
 	progress.setPhase(historyCompactionPhaseBuildAccessor)
 	idxRef, accessorRef, _, err = finalizeStateDomainChangeBinaryCompanionsV6Context(localCtx, dir, segRef, indexTmp, indexTmpName, v6Build, totalRecords)
-	outputs = append(outputs, idxRef, accessorRef)
-	localPending.PinRefs(idxRef, accessorRef)
+	if idxRef.Path != "" {
+		outputs = append(outputs, idxRef, accessorRef)
+		localPending.PinRefs(idxRef, accessorRef)
+	} else {
+		outputs = append(outputs, accessorRef)
+		localPending.PinRefs(accessorRef)
+	}
 	endBuild()
 	if err != nil {
 		return segRef, idxRef, accessorRef, err
@@ -1691,7 +1705,13 @@ func verifyStateDomainChangeBinaryCompanionsAgainstSegment(dir string, historyRe
 }
 
 func verifyStateDomainChangeBinaryCompanionChecksumsContext(ctx context.Context, dir string, historyRef, indexRef, accessorRef SegmentRef) error {
-	for _, ref := range []SegmentRef{historyRef, indexRef, accessorRef} {
+	refs := []SegmentRef{historyRef, accessorRef}
+	if indexRef.Path != "" {
+		refs = append(refs, indexRef)
+	} else if !accessorRef.SelfIndexed {
+		return fmt.Errorf("snapshots: state-domain-change history %q missing required index companion", historyRef.Path)
+	}
+	for _, ref := range refs {
 		if strings.TrimSpace(ref.Checksum) == "" {
 			return fmt.Errorf("snapshots: segment %q has no checksum for cached semantic verification", ref.Path)
 		}
@@ -1699,8 +1719,10 @@ func verifyStateDomainChangeBinaryCompanionChecksumsContext(ctx context.Context,
 	if err := checkStateDomainChangeBinarySegmentChecksumContext(ctx, dir, historyRef); err != nil {
 		return err
 	}
-	if err := checkStateDomainChangeBinaryIndexChecksumContext(ctx, dir, indexRef); err != nil {
-		return err
+	if indexRef.Path != "" {
+		if err := checkStateDomainChangeBinaryIndexChecksumContext(ctx, dir, indexRef); err != nil {
+			return err
+		}
 	}
 	return checkStateDomainChangeBinaryAccessorChecksumContext(ctx, dir, accessorRef)
 }
@@ -1796,11 +1818,16 @@ func verifyStateDomainChangeBinaryCompanionsAgainstSegmentContext(ctx context.Co
 	if err := validateSegment(historyRef, historyRef.FromTxNum, historyRef.ToTxNum); err != nil {
 		return err
 	}
-	if indexRef.Dataset != SegmentDatasetStateDomainChange || indexRef.Kind != SegmentInverted {
-		return fmt.Errorf("snapshots: state-domain-change binary index %q is %s/%s, want state-domain-change/inverted", indexRef.Path, indexRef.Dataset, indexRef.Kind)
-	}
-	if err := validateSegment(indexRef, indexRef.FromTxNum, indexRef.ToTxNum); err != nil {
-		return err
+	hasIndexRef := indexRef.Path != ""
+	if hasIndexRef {
+		if indexRef.Dataset != SegmentDatasetStateDomainChange || indexRef.Kind != SegmentInverted {
+			return fmt.Errorf("snapshots: state-domain-change binary index %q is %s/%s, want state-domain-change/inverted", indexRef.Path, indexRef.Dataset, indexRef.Kind)
+		}
+		if err := validateSegment(indexRef, indexRef.FromTxNum, indexRef.ToTxNum); err != nil {
+			return err
+		}
+	} else if !accessorRef.SelfIndexed {
+		return fmt.Errorf("snapshots: state-domain-change binary history %q missing required index companion", historyRef.Path)
 	}
 	if accessorRef.Dataset != SegmentDatasetStateDomainChange || accessorRef.Kind != SegmentAccessor {
 		return fmt.Errorf("snapshots: state-domain-change binary accessor %q is %s/%s, want state-domain-change/accessor", accessorRef.Path, accessorRef.Dataset, accessorRef.Kind)
@@ -1827,15 +1854,26 @@ func verifyStateDomainChangeBinaryCompanionsAgainstSegmentContext(ctx context.Co
 	}
 	defer segment.Close()
 
-	idxRaw, idxStat, idxNormRel, idxPhys, idxFP, err := openAuthenticatedHistoryBinaryFileBoundContext(ctx, rootBinding, indexRef, false)
-	if err != nil {
-		return err
+	var (
+		idxRaw      *os.File
+		idxStat     os.FileInfo
+		idxNormRel  string
+		idxPhys     string
+		idxFP       verifiedSnapshotFileFingerprint
+		indexFile   historySegmentReader
+		indexHeader stateDomainChangeBinaryHeader
+	)
+	if hasIndexRef {
+		idxRaw, idxStat, idxNormRel, idxPhys, idxFP, err = openAuthenticatedHistoryBinaryFileBoundContext(ctx, rootBinding, indexRef, false)
+		if err != nil {
+			return err
+		}
+		indexFile, indexHeader, err = openStateDomainChangeBinaryIndexFromFileContext(ctx, indexRef, idxRaw, idxStat)
+		if err != nil {
+			return err
+		}
+		defer indexFile.Close()
 	}
-	indexFile, indexHeader, err := openStateDomainChangeBinaryIndexFromFileContext(ctx, indexRef, idxRaw, idxStat)
-	if err != nil {
-		return err
-	}
-	defer indexFile.Close()
 
 	accRaw, accStat, accNormRel, accPhys, accFP, err := openAuthenticatedHistoryBinaryFileBoundContext(ctx, rootBinding, accessorRef, true)
 	if err != nil {
@@ -1846,6 +1884,12 @@ func verifyStateDomainChangeBinaryCompanionsAgainstSegmentContext(ctx context.Co
 		return err
 	}
 	defer accessorFile.Close()
+
+	if !hasIndexRef {
+		if segmentHeader.version != stateDomainChangeBinaryVersionV6 || !isHistoryTxAccessor(accessorHeader.version) || !isHistoryOffsetAccessor(accessorHeader.version) {
+			return fmt.Errorf("snapshots: self-indexed state-domain-change history %q requires V6 history + V11/V12 accessor (got history v%d, accessor v%d)", historyRef.Path, segmentHeader.version, accessorHeader.version)
+		}
+	}
 
 	if segmentHeader.version == stateDomainChangeBinaryVersionV6 {
 		if !isStateDomainChangeKeyAccessor(accessorHeader.version) {
@@ -1867,10 +1911,13 @@ func verifyStateDomainChangeBinaryCompanionsAgainstSegmentContext(ctx context.Co
 		return fmt.Errorf("snapshots: state-domain-change binary segment %q count %d exceeds verifier capacity", historyRef.Path, segmentHeader.count)
 	}
 
-	indexReader := contextReaderAt{ctx: ctx, r: indexFile}
-	if indexHeader.fromTxNum != segmentHeader.fromTxNum || indexHeader.toTxNum != segmentHeader.toTxNum {
-		return fmt.Errorf("snapshots: state-domain-change binary index %q range [%d,%d], want segment range [%d,%d]",
-			indexRef.Path, indexHeader.fromTxNum, indexHeader.toTxNum, segmentHeader.fromTxNum, segmentHeader.toTxNum)
+	var indexReader io.ReaderAt
+	if hasIndexRef {
+		indexReader = contextReaderAt{ctx: ctx, r: indexFile}
+		if indexHeader.fromTxNum != segmentHeader.fromTxNum || indexHeader.toTxNum != segmentHeader.toTxNum {
+			return fmt.Errorf("snapshots: state-domain-change binary index %q range [%d,%d], want segment range [%d,%d]",
+				indexRef.Path, indexHeader.fromTxNum, indexHeader.toTxNum, segmentHeader.fromTxNum, segmentHeader.toTxNum)
+		}
 	}
 
 	accessorReader := contextReaderAt{ctx: ctx, r: accessorFile}
@@ -1968,11 +2015,13 @@ func verifyStateDomainChangeBinaryCompanionsAgainstSegmentContext(ctx context.Co
 	if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, segNormRel, segPhys, segStat, historyRef.Path); err != nil {
 		return err
 	}
-	if err := verifyAuthenticatedOpenFileUnchanged(idxRaw, idxStat, idxFP, indexRef.Path); err != nil {
-		return err
-	}
-	if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, idxNormRel, idxPhys, idxStat, indexRef.Path); err != nil {
-		return err
+	if idxRaw != nil {
+		if err := verifyAuthenticatedOpenFileUnchanged(idxRaw, idxStat, idxFP, indexRef.Path); err != nil {
+			return err
+		}
+		if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, idxNormRel, idxPhys, idxStat, indexRef.Path); err != nil {
+			return err
+		}
 	}
 	if err := verifyAuthenticatedOpenFileUnchanged(accRaw, accStat, accFP, accessorRef.Path); err != nil {
 		return err
@@ -2031,36 +2080,30 @@ func verifyStateDomainChangeBinaryV7CoverageSequentialWithBuffer(ctx context.Con
 	started, lastProgress := time.Now(), time.Now()
 	expectedRecordIndex, expectedOffset := uint64(0), recordOffset
 	var previousTxNum uint64
+	var hasPrevTx bool
 	var payload []byte
 	var change rawdb.StateDomainChange
-	for i := uint64(0); i < indexCount; i++ {
-		if err := maintenance.WorkCheckpoint(ctx, 0); err != nil {
-			return err
+	verifyRun := func(entryTx, entryOffset, entryRecordIndex, entryCount uint64, label string) error {
+		if entryTx < historyRef.FromTxNum || entryTx > historyRef.ToTxNum {
+			return fmt.Errorf("snapshots: state-domain-change binary %s tx %d outside range [%d,%d]", label, entryTx, historyRef.FromTxNum, historyRef.ToTxNum)
 		}
-		entry, err := readStateDomainChangeBinaryIndexEntryAt(index, i)
-		if err != nil {
-			return err
+		if hasPrevTx && entryTx <= previousTxNum {
+			return fmt.Errorf("snapshots: state-domain-change binary %s entries are not sorted", label)
 		}
-		if entry.txNum < indexRef.FromTxNum || entry.txNum > indexRef.ToTxNum {
-			return fmt.Errorf("snapshots: state-domain-change binary index %q tx %d outside range [%d,%d]", indexRef.Path, entry.txNum, indexRef.FromTxNum, indexRef.ToTxNum)
+		previousTxNum, hasPrevTx = entryTx, true
+		if entryRecordIndex != expectedRecordIndex || entryOffset != expectedOffset {
+			return fmt.Errorf("snapshots: state-domain-change binary %s entry for tx %d is not contiguous", label, entryTx)
 		}
-		if i > 0 && entry.txNum <= previousTxNum {
-			return fmt.Errorf("snapshots: state-domain-change binary index %q entries are not sorted", indexRef.Path)
+		if entryOffset < recordOffset || entryOffset >= segmentSize || entryCount == 0 || entryRecordIndex >= segmentHeader.count || entryCount > segmentHeader.count-entryRecordIndex {
+			return fmt.Errorf("snapshots: state-domain-change binary %s entry for tx %d is outside segment %q", label, entryTx, historyRef.Path)
 		}
-		previousTxNum = entry.txNum
-		if entry.recordIndex != expectedRecordIndex || entry.offset != expectedOffset {
-			return fmt.Errorf("snapshots: state-domain-change binary index %q entry %d is not contiguous", indexRef.Path, i)
-		}
-		if entry.offset < recordOffset || entry.offset >= segmentSize || entry.count == 0 || entry.recordIndex >= segmentHeader.count || entry.count > segmentHeader.count-entry.recordIndex {
-			return fmt.Errorf("snapshots: state-domain-change binary index %q entry %d is outside segment %q", indexRef.Path, i, historyRef.Path)
-		}
-		offset := entry.offset
+		offset := entryOffset
 		var previousSeq uint64
-		for j := uint64(0); j < entry.count; j++ {
+		for j := uint64(0); j < entryCount; j++ {
 			if err := maintenance.WorkCheckpoint(ctx, 0); err != nil {
 				return err
 			}
-			recordIndex := entry.recordIndex + j
+			recordIndex := entryRecordIndex + j
 			var keyID uint32
 			var next uint64
 			payload, keyID, next, err = readStateDomainChangeBinaryRecordV6FrameRawInto(segment, offset, segmentSize, payload, &change)
@@ -2076,8 +2119,8 @@ func verifyStateDomainChangeBinaryV7CoverageSequentialWithBuffer(ctx context.Con
 					return errors.New("snapshots: V11 shared transaction/history mismatch")
 				}
 			}
-			if change.TxNum != entry.txNum {
-				return fmt.Errorf("snapshots: state-domain-change binary index %q tx %d read segment tx %d", indexRef.Path, entry.txNum, change.TxNum)
+			if change.TxNum != entryTx {
+				return fmt.Errorf("snapshots: state-domain-change binary %s tx %d read segment tx %d", label, entryTx, change.TxNum)
 			}
 			row, err := txRanges.txRangeForTxNum(change.TxNum)
 			if err != nil {
@@ -2117,11 +2160,45 @@ func verifyStateDomainChangeBinaryV7CoverageSequentialWithBuffer(ctx context.Con
 				lastProgress = time.Now()
 			}
 		}
-		expectedRecordIndex += entry.count
+		expectedRecordIndex += entryCount
 		expectedOffset = offset
+		return nil
+	}
+	if index != nil {
+		for i := uint64(0); i < indexCount; i++ {
+			if err := maintenance.WorkCheckpoint(ctx, 0); err != nil {
+				return err
+			}
+			entry, err := readStateDomainChangeBinaryIndexEntryAt(index, i)
+			if err != nil {
+				return err
+			}
+			if err := verifyRun(entry.txNum, entry.offset, entry.recordIndex, entry.count, fmt.Sprintf("index %q", indexRef.Path)); err != nil {
+				return err
+			}
+		}
+	} else {
+		if accessorHeader.txRuns == nil || locator == nil {
+			return fmt.Errorf("snapshots: self-indexed verification for %q requires GTTRUN11 + GTOFFS09", historyRef.Path)
+		}
+		if err := accessorHeader.txRuns.IterateRange(historyRef.FromTxNum, historyRef.ToTxNum, func(run historyTxRun) (bool, error) {
+			if err := maintenance.WorkCheckpoint(ctx, 0); err != nil {
+				return false, err
+			}
+			off, err := locator.Offset(run.first)
+			if err != nil {
+				return false, err
+			}
+			if err := verifyRun(run.tx, off, uint64(run.first), uint64(run.count), fmt.Sprintf("txRuns(%q)", historyRef.Path)); err != nil {
+				return false, err
+			}
+			return true, nil
+		}); err != nil {
+			return err
+		}
 	}
 	if expectedRecordIndex != segmentHeader.count {
-		return fmt.Errorf("snapshots: state-domain-change binary index %q missing segment record %d", indexRef.Path, expectedRecordIndex)
+		return fmt.Errorf("snapshots: state-domain-change binary history %q missing record %d", historyRef.Path, expectedRecordIndex)
 	}
 	if expectedOffset != segmentSize {
 		return fmt.Errorf("snapshots: state-domain-change binary segment %q has %d trailing bytes", historyRef.Path, segmentSize-expectedOffset)
@@ -2613,11 +2690,16 @@ func restoreStateDomainChangeBinarySegmentAuthenticated(
 	if err := validateSegment(ref, ref.FromTxNum, ref.ToTxNum); err != nil {
 		return err
 	}
-	if indexRef.Dataset != SegmentDatasetStateDomainChange || indexRef.Kind != SegmentInverted {
-		return fmt.Errorf("snapshots: state-domain-change binary index %q is %s/%s, want state-domain-change/inverted", indexRef.Path, indexRef.Dataset, indexRef.Kind)
-	}
-	if err := validateSegment(indexRef, indexRef.FromTxNum, indexRef.ToTxNum); err != nil {
-		return err
+	hasIndexRef := indexRef.Path != ""
+	if hasIndexRef {
+		if indexRef.Dataset != SegmentDatasetStateDomainChange || indexRef.Kind != SegmentInverted {
+			return fmt.Errorf("snapshots: state-domain-change binary index %q is %s/%s, want state-domain-change/inverted", indexRef.Path, indexRef.Dataset, indexRef.Kind)
+		}
+		if err := validateSegment(indexRef, indexRef.FromTxNum, indexRef.ToTxNum); err != nil {
+			return err
+		}
+	} else if !hasAccessorRef || !accessorRef.SelfIndexed {
+		return fmt.Errorf("snapshots: state-domain-change binary history %q missing required index companion", ref.Path)
 	}
 
 	segRaw, segStat, segNormRel, segPhys, segFP, err := openAuthenticatedHistoryBinaryFileBoundContext(ctx, rootBinding, ref, requireChecksums)
@@ -2630,17 +2712,28 @@ func restoreStateDomainChangeBinarySegmentAuthenticated(
 	}
 	defer segment.Close()
 
-	idxRaw, idxStat, idxNormRel, idxPhys, idxFP, err := openAuthenticatedHistoryBinaryFileBoundContext(ctx, rootBinding, indexRef, requireChecksums)
-	if err != nil {
-		return err
-	}
-	indexFile, indexHeader, err := openStateDomainChangeBinaryIndexFromFileContext(ctx, indexRef, idxRaw, idxStat)
-	if err != nil {
-		return err
-	}
-	defer indexFile.Close()
-	if indexHeader.fromTxNum != ref.FromTxNum || indexHeader.toTxNum != ref.ToTxNum {
-		return fmt.Errorf("snapshots: state-domain-change binary index %q range [%d,%d], want [%d,%d]", indexRef.Path, indexHeader.fromTxNum, indexHeader.toTxNum, ref.FromTxNum, ref.ToTxNum)
+	var (
+		idxRaw      *os.File
+		idxStat     os.FileInfo
+		idxNormRel  string
+		idxPhys     string
+		idxFP       verifiedSnapshotFileFingerprint
+		indexFile   historySegmentReader
+		indexHeader stateDomainChangeBinaryHeader
+	)
+	if hasIndexRef {
+		idxRaw, idxStat, idxNormRel, idxPhys, idxFP, err = openAuthenticatedHistoryBinaryFileBoundContext(ctx, rootBinding, indexRef, requireChecksums)
+		if err != nil {
+			return err
+		}
+		indexFile, indexHeader, err = openStateDomainChangeBinaryIndexFromFileContext(ctx, indexRef, idxRaw, idxStat)
+		if err != nil {
+			return err
+		}
+		defer indexFile.Close()
+		if indexHeader.fromTxNum != ref.FromTxNum || indexHeader.toTxNum != ref.ToTxNum {
+			return fmt.Errorf("snapshots: state-domain-change binary index %q range [%d,%d], want [%d,%d]", indexRef.Path, indexHeader.fromTxNum, indexHeader.toTxNum, ref.FromTxNum, ref.ToTxNum)
+		}
 	}
 
 	var accRaw *os.File
@@ -2648,7 +2741,9 @@ func restoreStateDomainChangeBinarySegmentAuthenticated(
 	var accNormRel, accPhys string
 	var accFP verifiedSnapshotFileFingerprint
 	var accReader historySegmentReader
-	if segmentHeader.version == stateDomainChangeBinaryVersionV6 {
+	var accHeader stateDomainChangeBinaryHeader
+	var accSize uint64
+	if segmentHeader.version == stateDomainChangeBinaryVersionV6 || !hasIndexRef {
 		if !hasAccessorRef {
 			accessorRef = SegmentRef{
 				Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor,
@@ -2661,8 +2756,6 @@ func restoreStateDomainChangeBinarySegmentAuthenticated(
 		if accErr != nil {
 			return accErr
 		}
-		var accHeader stateDomainChangeBinaryHeader
-		var accSize uint64
 		accReader, accHeader, accSize, accErr = openStateDomainChangeBinaryAccessorFromFileContext(ctx, accessorRef, accRaw, accStat, cbCacheBlocks)
 		if accErr != nil {
 			return accErr
@@ -2679,41 +2772,80 @@ func restoreStateDomainChangeBinarySegmentAuthenticated(
 	}
 
 	if onChange != nil {
-		start, ok, err := stateDomainChangeBinaryIndexLowerBound(indexFile, indexHeader.count, fromTxNum)
-		if err != nil {
-			return err
-		}
-		if ok {
-			stop := false
-			for i := start; i < indexHeader.count && !stop; i++ {
-				entry, err := readStateDomainChangeBinaryIndexEntryAt(indexFile, i)
-				if err != nil {
-					return err
-				}
-				if entry.txNum > toTxNum {
-					break
-				}
-				offset := entry.offset
-				for j := uint64(0); j < entry.count; j++ {
-					change, nextOffset, err := readStateDomainChangeBinaryRecordAtBoundedIndex(segment, offset, segmentSize, entry.recordIndex+j)
+		if hasIndexRef {
+			start, ok, err := stateDomainChangeBinaryIndexLowerBound(indexFile, indexHeader.count, fromTxNum)
+			if err != nil {
+				return err
+			}
+			if ok {
+				stop := false
+				for i := start; i < indexHeader.count && !stop; i++ {
+					entry, err := readStateDomainChangeBinaryIndexEntryAt(indexFile, i)
 					if err != nil {
 						return err
 					}
-					if change.TxNum != entry.txNum {
-						return fmt.Errorf("snapshots: state-domain-change binary index entry for tx %d read record tx %d", entry.txNum, change.TxNum)
+					if entry.txNum > toTxNum {
+						break
 					}
-					if change.TxNum >= fromTxNum && change.TxNum <= toTxNum {
-						cont, err := onChange(cloneStateDomainChangeForSegment(change))
+					offset := entry.offset
+					for j := uint64(0); j < entry.count; j++ {
+						change, nextOffset, err := readStateDomainChangeBinaryRecordAtBoundedIndex(segment, offset, segmentSize, entry.recordIndex+j)
 						if err != nil {
 							return err
 						}
-						if !cont {
-							stop = true
-							break
+						if change.TxNum != entry.txNum {
+							return fmt.Errorf("snapshots: state-domain-change binary index entry for tx %d read record tx %d", entry.txNum, change.TxNum)
+						}
+						if change.TxNum >= fromTxNum && change.TxNum <= toTxNum {
+							cont, err := onChange(cloneStateDomainChangeForSegment(change))
+							if err != nil {
+								return err
+							}
+							if !cont {
+								stop = true
+								break
+							}
+						}
+						offset = nextOffset
+					}
+				}
+			}
+		} else {
+			if segmentHeader.version != stateDomainChangeBinaryVersionV6 || !isHistoryTxAccessor(accHeader.version) || !isHistoryOffsetAccessor(accHeader.version) {
+				return fmt.Errorf("snapshots: self-indexed restore of %q requires V6 history + V11/V12 accessor", ref.Path)
+			}
+			v7Header, err := decodeStateDomainChangeBinaryAccessorV7Header(accReader, accSize)
+			if err != nil {
+				return err
+			}
+			if v7Header.txRuns == nil {
+				return fmt.Errorf("snapshots: self-indexed accessor %q missing GTTRUN11 table", accessorRef.Path)
+			}
+			locator := newHistoryAccessorOffsetResolver(accReader, v7Header)
+			if err := v7Header.txRuns.IterateRange(fromTxNum, toTxNum, func(run historyTxRun) (bool, error) {
+				offset, err := locator.Offset(run.first)
+				if err != nil {
+					return false, err
+				}
+				for j := uint64(0); j < uint64(run.count); j++ {
+					change, nextOffset, err := readStateDomainChangeBinaryRecordAtBoundedIndex(segment, offset, segmentSize, uint64(run.first)+j)
+					if err != nil {
+						return false, err
+					}
+					if change.TxNum != run.tx {
+						return false, fmt.Errorf("snapshots: state-domain-change binary txRun entry for tx %d read record tx %d", run.tx, change.TxNum)
+					}
+					if change.TxNum >= fromTxNum && change.TxNum <= toTxNum {
+						cont, err := onChange(cloneStateDomainChangeForSegment(change))
+						if err != nil || !cont {
+							return cont, err
 						}
 					}
 					offset = nextOffset
 				}
+				return true, nil
+			}); err != nil {
+				return err
 			}
 		}
 	}
@@ -2733,11 +2865,13 @@ func restoreStateDomainChangeBinarySegmentAuthenticated(
 	if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, segNormRel, segPhys, segStat, ref.Path); err != nil {
 		return err
 	}
-	if err := verifyAuthenticatedOpenFileUnchanged(idxRaw, idxStat, idxFP, indexRef.Path); err != nil {
-		return err
-	}
-	if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, idxNormRel, idxPhys, idxStat, indexRef.Path); err != nil {
-		return err
+	if idxRaw != nil {
+		if err := verifyAuthenticatedOpenFileUnchanged(idxRaw, idxStat, idxFP, indexRef.Path); err != nil {
+			return err
+		}
+		if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, idxNormRel, idxPhys, idxStat, indexRef.Path); err != nil {
+			return err
+		}
 	}
 	if accRaw != nil {
 		if err := verifyAuthenticatedOpenFileUnchanged(accRaw, accStat, accFP, accessorRef.Path); err != nil {
@@ -3277,6 +3411,75 @@ func iterateStateDomainChangeBinarySegmentTxRangeByIndexFile(dir string, ref Seg
 	return nil
 }
 
+func iterateStateDomainChangeBinarySegmentTxRangeByAccessorFile(dir string, ref SegmentRef, accessorRef SegmentRef, fromTxNum, toTxNum uint64, fn func(*rawdb.StateDomainChange) (bool, error)) error {
+	if toTxNum < fromTxNum {
+		return fmt.Errorf("snapshots: state-domain-change range [%d,%d] is inverted", fromTxNum, toTxNum)
+	}
+	if ref.Dataset != SegmentDatasetStateDomainChange || ref.Kind != SegmentHistory {
+		return fmt.Errorf("snapshots: state-domain-change binary segment %q is %s/%s, want state-domain-change/history", ref.Path, ref.Dataset, ref.Kind)
+	}
+	if err := validateSegment(ref, ref.FromTxNum, ref.ToTxNum); err != nil {
+		return err
+	}
+	if accessorRef.Dataset != SegmentDatasetStateDomainChange || accessorRef.Kind != SegmentAccessor {
+		return fmt.Errorf("snapshots: state-domain-change binary accessor %q is %s/%s, want state-domain-change/accessor", accessorRef.Path, accessorRef.Dataset, accessorRef.Kind)
+	}
+	if err := validateSegment(accessorRef, accessorRef.FromTxNum, accessorRef.ToTxNum); err != nil {
+		return err
+	}
+	segmentFile, segmentSize, segmentHeader, err := openHistorySegmentForRead(dir, ref)
+	if err != nil {
+		return err
+	}
+	defer segmentFile.Close()
+	if segmentHeader.version != stateDomainChangeBinaryVersionV6 {
+		return fmt.Errorf("snapshots: self-indexed iteration for %q requires V6 history, got v%d", ref.Path, segmentHeader.version)
+	}
+
+	accFile, accHeader, accSize, err := openStateDomainChangeBinaryAccessorReader(dir, accessorRef)
+	if err != nil {
+		return err
+	}
+	defer accFile.Close()
+	if !isHistoryTxAccessor(accHeader.version) || !isHistoryOffsetAccessor(accHeader.version) {
+		return fmt.Errorf("snapshots: self-indexed iteration for %q requires V11/V12 accessor, got v%d", accessorRef.Path, accHeader.version)
+	}
+	if accHeader.fromTxNum != ref.FromTxNum || accHeader.toTxNum != ref.ToTxNum {
+		return fmt.Errorf("snapshots: state-domain-change binary accessor %q range [%d,%d], want [%d,%d]", accessorRef.Path, accHeader.fromTxNum, accHeader.toTxNum, ref.FromTxNum, ref.ToTxNum)
+	}
+	v7Header, err := decodeStateDomainChangeBinaryAccessorV7Header(accFile, accSize)
+	if err != nil {
+		return err
+	}
+	if v7Header.txRuns == nil {
+		return fmt.Errorf("snapshots: self-indexed accessor %q missing GTTRUN11 table", accessorRef.Path)
+	}
+	locator := newHistoryAccessorOffsetResolver(accFile, v7Header)
+	return v7Header.txRuns.IterateRange(fromTxNum, toTxNum, func(run historyTxRun) (bool, error) {
+		offset, err := locator.Offset(run.first)
+		if err != nil {
+			return false, err
+		}
+		for j := uint64(0); j < uint64(run.count); j++ {
+			change, nextOffset, err := readStateDomainChangeBinaryRecordAtBoundedIndex(segmentFile, offset, segmentSize, uint64(run.first)+j)
+			if err != nil {
+				return false, err
+			}
+			if change.TxNum != run.tx {
+				return false, fmt.Errorf("snapshots: state-domain-change binary txRun entry for tx %d read record tx %d", run.tx, change.TxNum)
+			}
+			if change.TxNum >= fromTxNum && change.TxNum <= toTxNum {
+				cont, err := fn(change)
+				if err != nil || !cont {
+					return cont, err
+				}
+			}
+			offset = nextOffset
+		}
+		return true, nil
+	})
+}
+
 func readStateDomainChangeBinaryTxRangeForBlockByIndexFile(dir string, ref SegmentRef, indexRef SegmentRef, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
 	return readStateDomainChangeBinaryTxRangeForBlockByIndexFileContext(context.Background(), dir, ref, indexRef, blockNum)
 }
@@ -3347,6 +3550,12 @@ func probeStateDomainChangeBinaryTxRangeForBlockContext(ctx context.Context, dir
 		return bounds, row, found, err
 	}
 
+	if indexRef.Path == "" {
+		if segmentHeader.version >= stateDomainChangeBinaryVersionV2 {
+			return stateTxRangeSegmentBounds{}, nil, false, nil
+		}
+		return stateTxRangeSegmentBounds{}, nil, false, fmt.Errorf("snapshots: state-domain-change binary segment %q missing required index", ref.Path)
+	}
 	indexFile, indexHeader, err := openStateDomainChangeBinaryIndexReaderContext(ctx, dir, indexRef)
 	if err != nil {
 		return stateTxRangeSegmentBounds{}, nil, false, err
@@ -3675,6 +3884,12 @@ func readStateDomainChangeBinaryTxRangeForTxNumByIndexFileContext(ctx context.Co
 	}
 	if count > 0 {
 		return findStateDomainChangeBinaryTxRangeForTxNumOptional(segmentFile, segmentSize, ref, segmentHeader, txNum)
+	}
+	if indexRef.Path == "" {
+		if segmentHeader.version >= stateDomainChangeBinaryVersionV2 {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("snapshots: state-domain-change binary segment %q missing required index", ref.Path)
 	}
 	indexFile, indexHeader, err := openStateDomainChangeBinaryIndexReaderContext(ctx, dir, indexRef)
 	if err != nil {

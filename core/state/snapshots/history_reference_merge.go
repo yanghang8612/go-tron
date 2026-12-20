@@ -601,7 +601,11 @@ func compactStateDomainChangeReferenceHistoryProjectionContext(ctx context.Conte
 	}
 	progress.setPhase(historyCompactionPhaseBuildAccessor)
 	idx, accessor, _, err = finalizeStateDomainChangeBinaryCompanionsV6Context(localCtx, dir, seg, index, indexName, v6, total)
-	localPending.PinRefs(idx, accessor)
+	if idx.Path != "" {
+		localPending.PinRefs(idx, accessor)
+	} else {
+		localPending.PinRefs(accessor)
+	}
 	endBuild()
 	if err != nil {
 		return nil, err
@@ -612,7 +616,12 @@ func compactStateDomainChangeReferenceHistoryProjectionContext(ctx context.Conte
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	handoffPendingOutputsToContext(ctx, dir, localPending, seg, accessor, idx)
+	if idx.Path != "" {
+		handoffPendingOutputsToContext(ctx, dir, localPending, seg, accessor, idx)
+		published = true
+		return []SegmentRef{seg, accessor, idx}, nil
+	}
+	handoffPendingOutputsToContext(ctx, dir, localPending, seg, accessor)
 	published = true
-	return []SegmentRef{seg, accessor, idx}, nil
+	return []SegmentRef{seg, accessor}, nil
 }

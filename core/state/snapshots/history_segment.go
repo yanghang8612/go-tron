@@ -1517,11 +1517,11 @@ func (m *Manager) restoreStateDomainHistoryBoundWithOptions(ctx context.Context,
 			continue
 		}
 		if isStateDomainChangeBinarySegmentPath(ref.Path) {
+			accRef, hasAcc := cfg.HistoryAccessorRef(manifest, ref)
 			idxRef, hasIdx := cfg.HistoryIndexRef(manifest, ref)
-			if !hasIdx {
+			if !hasIdx && !(hasAcc && accRef.SelfIndexed) {
 				return nil, fmt.Errorf("snapshots: binary state-domain-change history %q missing required index %q", ref.Path, cfg.HistoryIndexPathFor(ref.Path))
 			}
-			accRef, hasAcc := cfg.HistoryAccessorRef(manifest, ref)
 			if err := restoreStateDomainChangeBinarySegmentAuthenticated(
 				ctx, binding, ref, idxRef, hasAcc, accRef, fromTxNum, toTxNum, requireChecksums, onChange, onTxRange,
 			); err != nil {
@@ -1664,6 +1664,9 @@ func iterateStateDomainChangeHistoryRange(dir string, manifest *Manifest, ref Se
 	if isStateDomainChangeBinarySegmentPath(ref.Path) {
 		if idxRef, ok := cfg.HistoryIndexRef(manifest, ref); ok {
 			return iterateStateDomainChangeBinarySegmentTxRangeByIndexFile(dir, ref, idxRef, fromTxNum, toTxNum, fn)
+		}
+		if accRef, ok := cfg.HistoryAccessorRef(manifest, ref); ok && accRef.SelfIndexed {
+			return iterateStateDomainChangeBinarySegmentTxRangeByAccessorFile(dir, ref, accRef, fromTxNum, toTxNum, fn)
 		}
 		return fmt.Errorf("snapshots: binary state-domain-change history %q missing required index %q", ref.Path, cfg.HistoryIndexPathFor(ref.Path))
 	}

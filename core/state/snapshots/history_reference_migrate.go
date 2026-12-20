@@ -588,7 +588,7 @@ func historyReferenceMigrationPrepare(m *Manifest, checksum string, old, newRefs
 		}
 		next.Segments = append(next.Segments, ref)
 	}
-	if matched != 3 {
+	if matched != len(old) {
 		return nil, nil, errors.New("snapshots: migration requires exactly the complete active source trio")
 	}
 	next.Segments = append(next.Segments, newRefs...)
@@ -630,13 +630,17 @@ func historyReferenceMigrationValidateJournal(j *historyReferenceMigrationJourna
 	if err := historyReferenceMigrationValidateTrio(j.New); err != nil {
 		return err
 	}
-	old := make(map[SegmentKind]SegmentRef, 3)
+	if len(j.Old) != len(j.New) {
+		return errors.New("snapshots: migration changes trio arity")
+	}
+	old := make(map[SegmentKind]SegmentRef, len(j.Old))
 	for _, ref := range j.Old {
 		old[ref.Kind] = ref
 	}
 	for _, ref := range j.New {
-		prior := old[ref.Kind]
-		if prior.FromTxNum != ref.FromTxNum || prior.ToTxNum != ref.ToTxNum || prior.AggregationSteps != ref.AggregationSteps || prior.Domain != ref.Domain ||
+		prior, ok := old[ref.Kind]
+		if !ok || prior.FromTxNum != ref.FromTxNum || prior.ToTxNum != ref.ToTxNum || prior.AggregationSteps != ref.AggregationSteps || prior.Domain != ref.Domain ||
+			prior.SelfIndexed != ref.SelfIndexed ||
 			(ref.Kind != SegmentHistory && (prior.Size != ref.Size || prior.Checksum != ref.Checksum)) ||
 			(ref.Kind == SegmentHistory && prior.Path == ref.Path) {
 			return errors.New("snapshots: migration changes trio coverage or companion content")
@@ -646,10 +650,10 @@ func historyReferenceMigrationValidateJournal(j *historyReferenceMigrationJourna
 }
 
 func historyReferenceMigrationValidateTrio(refs []SegmentRef) error {
-	if len(refs) != 3 {
-		return errors.New("snapshots: reference migration requires exactly three refs")
+	if len(refs) != 2 && len(refs) != 3 {
+		return errors.New("snapshots: reference migration requires a complete history trio or self-indexed pair")
 	}
-	byKind := make(map[SegmentKind]SegmentRef, 3)
+	byKind := make(map[SegmentKind]SegmentRef, len(refs))
 	for _, ref := range refs {
 		if ref.Dataset != SegmentDatasetStateDomainChange || ref.Size == 0 || !historyReferenceMigrationSHA(ref.Checksum) || len(ref.Path) > 4096 {
 			return errors.New("snapshots: incomplete migration ref identity")
@@ -666,10 +670,20 @@ func historyReferenceMigrationValidateTrio(refs []SegmentRef) error {
 	i, iOK := byKind[SegmentInverted]
 	a, aOK := byKind[SegmentAccessor]
 	cfg, ok := DefaultDomainRegistry().ConfigForRef(h)
-	if !hOK || !iOK || !aOK || !ok || !cfg.IsHistoryBinarySegmentPath(h.Path) || i.Path != cfg.HistoryIndexPathFor(h.Path) || a.Path != cfg.HistoryAccessorPathFor(h.Path) ||
-		i.FromTxNum != h.FromTxNum || a.FromTxNum != h.FromTxNum || i.ToTxNum != h.ToTxNum || a.ToTxNum != h.ToTxNum ||
-		i.AggregationSteps != h.AggregationSteps || a.AggregationSteps != h.AggregationSteps {
+	if !hOK || !aOK || !ok || !cfg.IsHistoryBinarySegmentPath(h.Path) ||
+		a.Path != cfg.HistoryAccessorPathFor(h.Path) ||
+		a.FromTxNum != h.FromTxNum || a.ToTxNum != h.ToTxNum ||
+		a.AggregationSteps != h.AggregationSteps {
 		return errors.New("snapshots: migration companion coverage differs")
+	}
+	if iOK {
+		if len(refs) != 3 || i.Path != cfg.HistoryIndexPathFor(h.Path) ||
+			i.FromTxNum != h.FromTxNum || i.ToTxNum != h.ToTxNum ||
+			i.AggregationSteps != h.AggregationSteps {
+			return errors.New("snapshots: migration companion coverage differs")
+		}
+	} else if len(refs) != 2 || !a.SelfIndexed {
+		return errors.New("snapshots: migration missing index companion for non-self-indexed accessor")
 	}
 	_, err := historyReferenceMigrationBytes(refs)
 	return err
@@ -684,7 +698,7 @@ func historyReferenceMigrationSHA(s string) bool {
 }
 
 func historyReferenceMigrationSameTrio(a, b []SegmentRef) bool {
-	if len(a) != 3 || len(b) != 3 {
+	if (len(a) != 2 && len(a) != 3) || len(a) != len(b) {
 		return false
 	}
 	for _, ref := range a {

@@ -4219,3 +4219,91 @@ func TestRuntimeSnapshotLatestBuildBlocksFlagAndDefaults(t *testing.T) {
 		t.Fatalf("explicit env disable (0) on signing = %d, want 0", got)
 	}
 }
+
+func TestStageA_CLILockingRestoreAndPebbleHistoryStore(t *testing.T) {
+	runCmd := func(args ...string) (string, error) {
+		var buf bytes.Buffer
+		testApp := &cli.App{
+			Name:      "gtron",
+			Writer:    &buf,
+			ErrWriter: &buf,
+			Commands:  []*cli.Command{snapshotCommand(), dbCommand()},
+		}
+		err := testApp.Run(append([]string{"gtron"}, args...))
+		return buf.String(), err
+	}
+
+	snapDir := filepath.Join(t.TempDir(), "custom-snapshots")
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := statesnapshots.NewAggregator(snapDir).Integrate(0, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the shared snapshot migration lock; mutating compact-event-logs,
+	// prune-v12-indexes, restore-v12-indexes, and upgrade-routing-v2 must all fail,
+	// while dry-runs succeed.
+	migLock := flock.New(filepath.Join(snapDir, ".history-reference-migration.lock"))
+	locked, err := migLock.TryLock()
+	if err != nil || !locked {
+		t.Fatalf("TryLock: locked=%v err=%v", locked, err)
+	}
+	defer func() { _ = migLock.Close() }()
+
+	if _, err := runCmd("snapshot", "compact-event-logs", "--snapshot.dir", snapDir, "--dry-run"); err != nil {
+		t.Fatalf("compact-event-logs --dry-run failed while lock held: %v", err)
+	}
+	if _, err := runCmd("snapshot", "compact-event-logs", "--snapshot.dir", snapDir); err == nil {
+		t.Fatal("mutating compact-event-logs bypassed .history-reference-migration.lock")
+	}
+	if _, err := runCmd("snapshot", "restore-v12-indexes", "--snapshot.dir", snapDir, "--json"); err != nil {
+		t.Fatalf("restore-v12-indexes dry-run failed while lock held: %v", err)
+	}
+	if _, err := runCmd("snapshot", "restore-v12-indexes", "--snapshot.dir", snapDir, "--yes"); err == nil {
+		t.Fatal("restore-v12-indexes --yes bypassed .history-reference-migration.lock")
+	}
+
+	if err := migLock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCmd("snapshot", "compact-event-logs", "--snapshot.dir", snapDir); err != nil {
+		t.Fatalf("compact-event-logs failed after releasing lock: %v", err)
+	}
+	out, err := runCmd("snapshot", "restore-v12-indexes", "--snapshot.dir", snapDir, "--yes", "--json")
+	if err != nil {
+		t.Fatalf("restore-v12-indexes --yes failed after releasing lock: %v", err)
+	}
+	var restoreRes statesnapshots.HistoryV12IndexRestoreResult
+	if err := json.Unmarshal([]byte(out), &restoreRes); err != nil {
+		t.Fatalf("unmarshal restore-v12-indexes JSON %q: %v", out, err)
+	}
+	if restoreRes.DryRun || restoreRes.TotalSegments != 0 {
+		t.Fatalf("unexpected restore-v12-indexes result: %+v", restoreRes)
+	}
+
+	// Custom --snapshot.dir paired with explicit --datadir must still lock chaindata.
+	dataDir := t.TempDir()
+	chainPath := chainDataDir(dataDir)
+	db, err := rawdb.NewPebbleDB(chainPath, 16, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCmd("snapshot", "prune-v12-indexes", "--datadir", dataDir, "--snapshot.dir", snapDir, "--yes"); err == nil {
+		_ = db.Close()
+		t.Fatal("prune-v12-indexes --yes with --datadir + custom --snapshot.dir bypassed chaindata lock")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// db compact-l6 --db.target history --history.store <missing> must fail cleanly
+	// without creating an empty database.
+	missingHist := filepath.Join(t.TempDir(), "absent-history-db")
+	if _, err := runCmd("db", "compact-l6", "--datadir", dataDir, "--db.target", "history", "--history.store", missingHist); err == nil {
+		t.Fatal("db compact-l6 succeeded on absent --history.store path")
+	}
+	if _, statErr := os.Stat(missingHist); !os.IsNotExist(statErr) {
+		t.Fatalf("db compact-l6 unexpectedly created absent history directory %q (statErr=%v)", missingHist, statErr)
+	}
+}

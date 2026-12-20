@@ -201,6 +201,15 @@ type WriterOptions struct {
 	// The default value (DefaultCompression) uses snappy compression.
 	Compression Compression
 
+	// ZstdBetterCompression selects Zstd SpeedBetterCompression (~level 6-7)
+	// when Compression == ZstdCompression while keeping the on-disk Zstd block
+	// format and OPTIONS serialization 100% unchanged.
+	ZstdBetterCompression bool
+
+	// RecordBlockSizeProperty records the configured BlockSize in SSTable
+	// UserProperties ("gtron.block_size").
+	RecordBlockSizeProperty bool
+
 	// FilterPolicy defines a filter algorithm (such as a Bloom filter) that can
 	// reduce disk reads for Get calls.
 	//

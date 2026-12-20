@@ -54,6 +54,7 @@ var sharedStorageRoutingMetadata = hashedRoutingMetadataCache{
 var storageHistoryRoutingFamily = hashedRoutingFamily{
 	kind:              SegmentStorageHistoryRouting,
 	magic:             storageRoutingMagic,
+	compactMagic:      storageRoutingMagicV2,
 	keyDomainSepBytes: storageRoutingKeyDomainSepBytes,
 	fileStem:          "storage-routing",
 	corruptErr:        errStorageRoutingCorrupt,
@@ -240,7 +241,7 @@ func buildStorageHistoryRoutingShard(
 	dictBudget uint64,
 	workers int,
 ) (SegmentRef, bool, error) {
-	return storageHistoryRoutingFamily.buildShard(ctx, dir, sources, windowMin, windowMax, maxNew, old, dictBudget, workers)
+	return storageHistoryRoutingFamily.buildShard(ctx, dir, sources, windowMin, windowMax, maxNew, old, dictBudget, workers, hashedRoutingShardMaxSources)
 }
 
 func CheckStorageHistoryRouting(dir string, ref SegmentRef) error {

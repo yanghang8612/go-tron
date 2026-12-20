@@ -611,8 +611,8 @@ func normalizedEventLogBuildVersion(version uint32) (uint32, error) {
 	if version == 0 {
 		version = EventLogSegmentVersion
 	}
-	if version != EventLogSegmentVersion && version != EventLogSegmentV4Version && version != EventLogSegmentV5Version && version != EventLogSegmentV6Version {
-		return 0, fmt.Errorf("snapshots: event-log build version %d is unsupported; use 2, 4, 5, or 6", version)
+	if version != EventLogSegmentVersion && version != EventLogSegmentV4Version && version != EventLogSegmentV5Version && version != EventLogSegmentV6Version && version != EventLogSegmentV7Version {
+		return 0, fmt.Errorf("snapshots: event-log build version %d is unsupported; use 2, 4, 5, 6, or 7", version)
 	}
 	return version, nil
 }
@@ -657,8 +657,8 @@ func buildEventLogPairFromChainWithScope(chain *rawdb.ChainDB, dir string, fromB
 	if err != nil {
 		return nil, err
 	}
-	if version == EventLogSegmentV6Version {
-		ref, indexRef, err := buildEventLogCompactPairChainReplayWithScope(chain, dir, fromBlock, toBlock, EventLogSegmentV6Version, pending)
+	if version == EventLogSegmentV6Version || version == EventLogSegmentV7Version {
+		ref, indexRef, err := buildEventLogCompactPairChainReplayWithScope(chain, dir, fromBlock, toBlock, version, pending)
 		if err != nil {
 			return nil, err
 		}
@@ -732,8 +732,8 @@ func buildEventLogPairFromReaderWithScope(reader rawdb.EventLogReader, dir strin
 		endDirBuild()
 		return built, nil
 	}
-	if version == EventLogSegmentV6Version {
-		ref, indexRef, err := buildEventLogCompactPairFromReaderWorkersWithScope(reader, dir, fromBlock, toBlock, EventLogSegmentV6Version, eventLogPayloadWorkers(), pending)
+	if version == EventLogSegmentV6Version || version == EventLogSegmentV7Version {
+		ref, indexRef, err := buildEventLogCompactPairFromReaderWorkersWithScope(reader, dir, fromBlock, toBlock, version, eventLogPayloadWorkers(), pending)
 		if err != nil {
 			return nil, err
 		}
@@ -1538,7 +1538,15 @@ func validateEventLogCoveragePreserved(old *Manifest, refs []SegmentRef) error {
 				covering = append(covering, cand)
 			}
 		}
-		sortSegments(covering)
+		sort.Slice(covering, func(i, j int) bool {
+			if covering[i].FromTxNum != covering[j].FromTxNum {
+				return covering[i].FromTxNum < covering[j].FromTxNum
+			}
+			if covering[i].ToTxNum != covering[j].ToTxNum {
+				return covering[i].ToTxNum < covering[j].ToTxNum
+			}
+			return covering[i].Path < covering[j].Path
+		})
 		coveredEnd := uint64(0)
 		started := false
 		for _, cand := range covering {
@@ -1607,15 +1615,25 @@ func validateHistoryCoveragePreserved(old *Manifest, refs []SegmentRef) error {
 		}
 		var covering []SegmentRef
 		for _, cand := range refs {
+			kindMatches := cand.Kind == ref.Kind ||
+				(ref.Kind == SegmentInverted && cand.Kind == SegmentAccessor && cand.SelfIndexed && !IsLatestAccessorRef(cand))
 			if cand.normalizedDataset() == ref.normalizedDataset() &&
 				cand.Domain == ref.Domain &&
-				cand.Kind == ref.Kind &&
+				kindMatches &&
 				cand.FromTxNum <= ref.ToTxNum &&
 				ref.FromTxNum <= cand.ToTxNum {
 				covering = append(covering, cand)
 			}
 		}
-		sortSegments(covering)
+		sort.Slice(covering, func(i, j int) bool {
+			if covering[i].FromTxNum != covering[j].FromTxNum {
+				return covering[i].FromTxNum < covering[j].FromTxNum
+			}
+			if covering[i].ToTxNum != covering[j].ToTxNum {
+				return covering[i].ToTxNum < covering[j].ToTxNum
+			}
+			return covering[i].Path < covering[j].Path
+		})
 		coveredEnd := uint64(0)
 		started := false
 		for _, cand := range covering {
@@ -2648,7 +2666,8 @@ func segmentOverlapsAnyFamily(ref SegmentRef, refs []SegmentRef) bool {
 		}
 		if ref.Kind != candidate.Kind &&
 			!(IsLatestAccessorRef(ref) && (candidate.Kind == SegmentLatest || candidate.Kind == SegmentBTree)) &&
-			!(IsLatestAccessorRef(candidate) && (ref.Kind == SegmentLatest || ref.Kind == SegmentBTree)) {
+			!(IsLatestAccessorRef(candidate) && (ref.Kind == SegmentLatest || ref.Kind == SegmentBTree)) &&
+			!(ref.Kind == SegmentInverted && candidate.Kind == SegmentAccessor && candidate.SelfIndexed && !IsLatestAccessorRef(candidate)) {
 			continue
 		}
 		if (ref.Kind == SegmentSmallSystemHistoryRouting || ref.Kind == SegmentSystemHistoryRouting) && candidate.Kind == ref.Kind {

@@ -674,23 +674,30 @@ func beginEvictImmutableReadCachesForPath(dir, relPath string) func() {
 
 func newImmutableReadCache(dir string, cfg ImmutableReadCacheConfig) *ImmutableReadCache {
 	norm := normalizeImmutableReadCacheConfig(cfg)
-	leafCap := 1
+	var accLeafPages, storLeafPages, auxLeafPages *accountRoutingPageLRU
 	dirCap := 1
 	if norm.AccountRoutingPageBytes > 0 {
-		leafCap = max(immutableAccountRoutingLeafPageMin, norm.AccountRoutingPageBytes/accountRoutingPageBytes)
+		leafCap := max(immutableAccountRoutingLeafPageMin, norm.AccountRoutingPageBytes/accountRoutingPageBytes)
 		dirCap = min(immutableAccountRoutingDirPageMax, max(immutableAccountRoutingDirPageMin, leafCap/8))
+		accLeafPages = newAccountRoutingPageLRUBytes(max(immutableAccountRoutingLeafPageMin*accountRoutingPageBytes, norm.AccountRoutingPageBytes))
+	} else {
+		accLeafPages = newAccountRoutingPageLRU(1)
 	}
-	storLeafCap := 1
 	storDirCap := 1
 	if norm.StorageRoutingPageBytes > 0 {
-		storLeafCap = max(immutableAccountRoutingLeafPageMin, norm.StorageRoutingPageBytes/storageRoutingPageBytes)
+		storLeafCap := max(immutableAccountRoutingLeafPageMin, norm.StorageRoutingPageBytes/storageRoutingPageBytes)
 		storDirCap = min(immutableStorageRoutingDirPageMax, max(immutableAccountRoutingDirPageMin, storLeafCap/2))
+		storLeafPages = newAccountRoutingPageLRUBytes(max(immutableAccountRoutingLeafPageMin*storageRoutingPageBytes, norm.StorageRoutingPageBytes))
+	} else {
+		storLeafPages = newAccountRoutingPageLRU(1)
 	}
-	auxLeafCap := 1
 	auxDirCap := 1
 	if norm.AuxKVRoutingPageBytes > 0 {
-		auxLeafCap = max(immutableAccountRoutingLeafPageMin, norm.AuxKVRoutingPageBytes/hashedRoutingPageBytes)
+		auxLeafCap := max(immutableAccountRoutingLeafPageMin, norm.AuxKVRoutingPageBytes/hashedRoutingPageBytes)
 		auxDirCap = min(immutableAuxKVRoutingDirPageMax, max(immutableAccountRoutingDirPageMin, auxLeafCap/2))
+		auxLeafPages = newAccountRoutingPageLRUBytes(max(immutableAccountRoutingLeafPageMin*hashedRoutingPageBytes, norm.AuxKVRoutingPageBytes))
+	} else {
+		auxLeafPages = newAccountRoutingPageLRU(1)
 	}
 	c := &ImmutableReadCache{
 		dir:           normalizeImmutableReadCacheDir(dir),
@@ -706,17 +713,17 @@ func newImmutableReadCache(dir string, cfg ImmutableReadCacheConfig) *ImmutableR
 		accLRU:        list.New(),
 		accByPath:     make(map[string]map[immutableAccountRoutingKey]struct{}),
 		accDirPages:   newAccountRoutingPageLRU(dirCap),
-		accLeafPages:  newAccountRoutingPageLRU(leafCap),
+		accLeafPages:  accLeafPages,
 		storEntries:   make(map[immutableAccountRoutingKey]*list.Element),
 		storLRU:       list.New(),
 		storByPath:    make(map[string]map[immutableAccountRoutingKey]struct{}),
 		storDirPages:  newAccountRoutingPageLRU(storDirCap),
-		storLeafPages: newAccountRoutingPageLRU(storLeafCap),
+		storLeafPages: storLeafPages,
 		auxEntries:    make(map[immutableAccountRoutingKey]*list.Element),
 		auxLRU:        list.New(),
 		auxByPath:     make(map[string]map[immutableAccountRoutingKey]struct{}),
 		auxDirPages:   newAccountRoutingPageLRU(auxDirCap),
-		auxLeafPages:  newAccountRoutingPageLRU(auxLeafCap),
+		auxLeafPages:  auxLeafPages,
 		kvEntries:     make(map[immutableAccessorKey]*list.Element),
 		kvLRU:         list.New(),
 		kvByPath:      make(map[string]map[immutableAccessorKey]struct{}),
@@ -1770,12 +1777,15 @@ type accountRoutingPageLRUEntry struct {
 	key      immutableAccountPageKey
 	physPath string
 	raw      []byte
+	bytes    int
 }
 
 type accountRoutingPageLRU struct {
-	cap   int
-	order *list.List
-	items map[immutableAccountPageKey]*list.Element
+	cap       int
+	maxBytes  int
+	usedBytes int
+	order     *list.List
+	items     map[immutableAccountPageKey]*list.Element
 }
 
 func newAccountRoutingPageLRU(cap int) *accountRoutingPageLRU {
@@ -1787,6 +1797,24 @@ func newAccountRoutingPageLRU(cap int) *accountRoutingPageLRU {
 		order: list.New(),
 		items: make(map[immutableAccountPageKey]*list.Element, min(cap, 256)),
 	}
+}
+
+func newAccountRoutingPageLRUBytes(maxBytes int) *accountRoutingPageLRU {
+	if maxBytes < 1 {
+		maxBytes = 1
+	}
+	return &accountRoutingPageLRU{
+		maxBytes: maxBytes,
+		order:    list.New(),
+		items:    make(map[immutableAccountPageKey]*list.Element, 256),
+	}
+}
+
+func routingPageChargeBytes(raw []byte) int {
+	if c := cap(raw); c > 0 {
+		return c
+	}
+	return len(raw)
 }
 
 func (l *accountRoutingPageLRU) get(key immutableAccountPageKey) ([]byte, bool) {
@@ -1803,18 +1831,34 @@ func (l *accountRoutingPageLRU) put(key immutableAccountPageKey, physPath string
 		l.order.MoveToFront(elem)
 		return
 	}
-	if l.order.Len() >= l.cap {
+	charge := routingPageChargeBytes(raw)
+	if l.maxBytes > 0 {
+		if charge > l.maxBytes {
+			return
+		}
+		for l.usedBytes+charge > l.maxBytes && l.order.Len() > 0 {
+			back := l.order.Back()
+			evicted := back.Value.(*accountRoutingPageLRUEntry)
+			l.order.Remove(back)
+			delete(l.items, evicted.key)
+			l.usedBytes -= evicted.bytes
+		}
+	} else if l.order.Len() >= l.cap {
 		back := l.order.Back()
+		evicted := back.Value.(*accountRoutingPageLRUEntry)
 		l.order.Remove(back)
-		delete(l.items, back.Value.(*accountRoutingPageLRUEntry).key)
+		delete(l.items, evicted.key)
+		l.usedBytes -= evicted.bytes
 	}
-	elem := l.order.PushFront(&accountRoutingPageLRUEntry{key: key, physPath: physPath, raw: raw})
+	elem := l.order.PushFront(&accountRoutingPageLRUEntry{key: key, physPath: physPath, raw: raw, bytes: charge})
 	l.items[key] = elem
+	l.usedBytes += charge
 }
 
 func (l *accountRoutingPageLRU) reset() {
 	l.order.Init()
 	clear(l.items)
+	l.usedBytes = 0
 }
 
 func (l *accountRoutingPageLRU) evictPath(relPath, physPath string) {
@@ -1827,6 +1871,7 @@ func (l *accountRoutingPageLRU) evictPath(relPath, physPath string) {
 		if entry.key.shard.path == relPath || (physPath != "" && entry.physPath == physPath) {
 			l.order.Remove(elem)
 			delete(l.items, entry.key)
+			l.usedBytes -= entry.bytes
 		}
 		elem = next
 	}
@@ -1846,6 +1891,7 @@ func (l *accountRoutingPageLRU) retainShards(active map[immutableAccountRoutingK
 		if _, ok := active[entry.key.shard]; !ok {
 			l.order.Remove(elem)
 			delete(l.items, entry.key)
+			l.usedBytes -= entry.bytes
 		}
 		elem = next
 	}
@@ -1900,6 +1946,18 @@ func (r *cachedAccountRouting) directory(ctx context.Context, index uint64) ([]b
 		return page, nil
 	}
 	r.parent.statsAccPageMisses.Add(1)
+	if cm := r.metadata.compact; cm != nil {
+		page := make([]byte, compactRoutingDirPageBytes)
+		off := cm.header.dirOffset() + index*compactRoutingDirPageBytes
+		if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
+			return nil, err
+		}
+		if err := validateCompactRoutingDirectoryPage(cm, index, page, errAccountRoutingCorrupt); err != nil {
+			return nil, err
+		}
+		r.parent.putRoutingPageIfLive(&r.retired, r.physPath, &r.parent.accPageMu, r.parent.accDirPages, pageKey, page)
+		return page, nil
+	}
 	page := make([]byte, accountRoutingPageBytes)
 	off := h.metadataBytes() + index*accountRoutingPageBytes
 	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
@@ -1944,6 +2002,27 @@ func (r *cachedAccountRouting) pageWithDir(ctx context.Context, index uint64, di
 		return page, nil
 	}
 	r.parent.statsAccPageMisses.Add(1)
+	if cm := r.metadata.compact; cm != nil {
+		if len(dir) != compactRoutingDirPageBytes {
+			var err error
+			dir, err = r.directory(ctx, index/compactRoutingDirEntries)
+			if err != nil {
+				return nil, err
+			}
+		}
+		entry := parseCompactRoutingDirEntry(dir, int(index%compactRoutingDirEntries))
+		stored := make([]byte, entry.compLen)
+		off := cm.header.dataOffset() + entry.dataRelOff
+		if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(stored, int64(off)); err != nil {
+			return nil, err
+		}
+		raw, err := decodeAndValidateCompactRoutingDataPage(cm, dir, index, stored, errAccountRoutingCorrupt)
+		if err != nil {
+			return nil, err
+		}
+		r.parent.putRoutingPageIfLive(&r.retired, r.physPath, &r.parent.accPageMu, r.parent.accLeafPages, pageKey, raw)
+		return raw, nil
+	}
 	if len(dir) != accountRoutingPageBytes {
 		var err error
 		dir, err = r.directory(ctx, index/accountRoutingDirectoryEntries)
@@ -2181,6 +2260,18 @@ func (r *cachedHashedRouting) directory(ctx context.Context, index uint64) ([]by
 		return page, nil
 	}
 	r.pageMisses.Add(1)
+	if cm := r.metadata.compact; cm != nil {
+		page := make([]byte, compactRoutingDirPageBytes)
+		off := cm.header.dirOffset() + index*compactRoutingDirPageBytes
+		if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
+			return nil, err
+		}
+		if err := validateCompactRoutingDirectoryPage(cm, index, page, r.family.corruptErr); err != nil {
+			return nil, err
+		}
+		r.parent.putRoutingPageIfLive(&r.retired, r.physPath, r.pageMu, r.dirPages, pageKey, page)
+		return page, nil
+	}
 	page := make([]byte, hashedRoutingPageBytes)
 	off := h.metadataBytes() + index*hashedRoutingPageBytes
 	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
@@ -2211,6 +2302,27 @@ func (r *cachedHashedRouting) pageWithDir(ctx context.Context, index uint64, dir
 		return page, nil
 	}
 	r.pageMisses.Add(1)
+	if cm := r.metadata.compact; cm != nil {
+		if len(dir) != compactRoutingDirPageBytes {
+			var err error
+			dir, err = r.directory(ctx, index/compactRoutingDirEntries)
+			if err != nil {
+				return nil, err
+			}
+		}
+		entry := parseCompactRoutingDirEntry(dir, int(index%compactRoutingDirEntries))
+		stored := make([]byte, entry.compLen)
+		off := cm.header.dataOffset() + entry.dataRelOff
+		if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(stored, int64(off)); err != nil {
+			return nil, err
+		}
+		raw, err := decodeAndValidateCompactRoutingDataPage(cm, dir, index, stored, r.family.corruptErr)
+		if err != nil {
+			return nil, err
+		}
+		r.parent.putRoutingPageIfLive(&r.retired, r.physPath, r.pageMu, r.leafPages, pageKey, raw)
+		return raw, nil
+	}
 	if len(dir) != hashedRoutingPageBytes {
 		var err error
 		dir, err = r.directory(ctx, index/hashedRoutingDirectoryEntries)

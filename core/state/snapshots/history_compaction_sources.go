@@ -121,13 +121,13 @@ func readHistoryCompactionSource(ctx context.Context, dir string, candidate hist
 	if err := contextError(ctx); err != nil {
 		return source, err
 	}
-	idxRef, ok := historyCompactionCompanion(candidate, SegmentInverted)
-	if !ok {
-		return source, fmt.Errorf("snapshots: state-domain-change history %q missing index companion", candidate.history.Path)
-	}
 	accessorRef, ok := historyCompactionCompanion(candidate, SegmentAccessor)
 	if !ok {
 		return source, fmt.Errorf("snapshots: state-domain-change history %q missing accessor companion", candidate.history.Path)
+	}
+	idxRef, hasIdx := historyCompactionCompanion(candidate, SegmentInverted)
+	if !hasIdx && !accessorRef.SelfIndexed {
+		return source, fmt.Errorf("snapshots: state-domain-change history %q missing index companion", candidate.history.Path)
 	}
 	// Authenticate canonical history bytes and companion invariants in a single
 	// pass without reopening the segment or walking derived V6..V12 postings

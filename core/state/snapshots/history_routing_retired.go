@@ -180,6 +180,20 @@ func historyRoutingRetiredObject(ref SegmentRef) bool {
 // work; at most sixteen files are unlinked. Missing rows remain in Retired for
 // the existing bounded metadata sweep. No manifest/frontier/commitment changes.
 func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor retiredMetadataSweepCursor) (result historyRoutingRetiredResult, err error) {
+	return pruneRetiredHistoryRoutingCandidatesContext(ctx, dir, cursor, nil)
+}
+
+// pruneSpecificRetiredHistoryRoutingContext runs the exact same protected
+// retirement validation and unlink pipeline targeting only the explicitly
+// provided newly retired routing refs, bypassing the 2048-entry cursor window.
+func pruneSpecificRetiredHistoryRoutingContext(ctx context.Context, dir string, targetRefs ...SegmentRef) (result historyRoutingRetiredResult, err error) {
+	if len(targetRefs) == 0 {
+		return result, nil
+	}
+	return pruneRetiredHistoryRoutingCandidatesContext(ctx, dir, retiredMetadataSweepCursor{}, targetRefs)
+}
+
+func pruneRetiredHistoryRoutingCandidatesContext(ctx context.Context, dir string, cursor retiredMetadataSweepCursor, targetRefs []SegmentRef) (result historyRoutingRetiredResult, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -230,13 +244,31 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 	if err != nil {
 		return result, err
 	}
-	chunks, next := retiredMetadataSweepChunks(manifest.Retired, cursor, historyRoutingRetiredScanLimit)
+	var next retiredMetadataSweepCursor
 	candidates := make(map[string]SegmentRef)
-	for _, chunk := range chunks {
-		result.Scanned += chunk.end - chunk.start
-		for _, ref := range manifest.Retired[chunk.start:chunk.end] {
+	if len(targetRefs) > 0 {
+		wanted := make(map[string]SegmentRef, len(targetRefs))
+		for _, ref := range targetRefs {
 			if historyRoutingRetiredObject(ref) {
+				wanted[ref.Path] = ref
+			}
+		}
+		for _, ref := range manifest.Retired {
+			if want, ok := wanted[ref.Path]; ok && want == ref {
 				candidates[ref.Path] = ref
+				result.Scanned++
+			}
+		}
+		next = cursor
+	} else {
+		chunks, cursorNext := retiredMetadataSweepChunks(manifest.Retired, cursor, historyRoutingRetiredScanLimit)
+		next = cursorNext
+		for _, chunk := range chunks {
+			result.Scanned += chunk.end - chunk.start
+			for _, ref := range manifest.Retired[chunk.start:chunk.end] {
+				if historyRoutingRetiredObject(ref) {
+					candidates[ref.Path] = ref
+				}
 			}
 		}
 	}
@@ -1211,11 +1243,11 @@ func historyRoutingMagicMatches(kind SegmentKind, magic []byte) bool {
 	case SegmentSmallSystemHistoryRouting:
 		return bytes.Equal(magic, smallSystemHistoryRoutingMagic[:])
 	case SegmentAccountHistoryRouting:
-		return bytes.Equal(magic, accountRoutingMagic[:]) || bytes.Equal(magic, accountRoutingMagicV2[:])
+		return bytes.Equal(magic, accountRoutingMagic[:]) || bytes.Equal(magic, accountRoutingMagicV2[:]) || bytes.Equal(magic, accountRoutingMagicV3[:])
 	case SegmentStorageHistoryRouting:
-		return bytes.Equal(magic, storageRoutingMagic[:])
+		return bytes.Equal(magic, storageRoutingMagic[:]) || bytes.Equal(magic, storageRoutingMagicV2[:])
 	case SegmentAuxiliaryKVHistoryRouting:
-		return bytes.Equal(magic, auxKVRoutingMagic[:])
+		return bytes.Equal(magic, auxKVRoutingMagic[:]) || bytes.Equal(magic, auxKVRoutingMagicV2[:])
 	case SegmentSystemHistoryRouting:
 		return bytes.Equal(magic, systemHistoryRoutingMagic[:])
 	default:

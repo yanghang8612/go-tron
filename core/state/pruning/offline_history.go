@@ -536,15 +536,19 @@ func offlineHistoryCoverageRefs(manifest *snapshots.Manifest, from, to uint64) (
 		if ref.ToTxNum < from || ref.FromTxNum > to {
 			continue
 		}
-		index, ok := cfg.HistoryIndexRef(manifest, ref)
-		if !ok {
-			return nil, errors.New("pruning: offline history missing index companion")
-		}
 		accessor, ok := cfg.HistoryAccessorRef(manifest, ref)
 		if !ok {
 			return nil, errors.New("pruning: offline history missing accessor companion")
 		}
-		refs = append(refs, ref, index, accessor)
+		index, hasIdx := cfg.HistoryIndexRef(manifest, ref)
+		if !hasIdx && !accessor.SelfIndexed {
+			return nil, errors.New("pruning: offline history missing index companion")
+		}
+		if hasIdx {
+			refs = append(refs, ref, index, accessor)
+		} else {
+			refs = append(refs, ref, accessor)
+		}
 	}
 	if len(refs) == 0 {
 		return nil, errors.New("pruning: offline history has no verified range candidates")

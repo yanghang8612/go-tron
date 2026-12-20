@@ -327,13 +327,13 @@ func activeBinaryHistoryCount(manifest *Manifest, cfg DomainCfg) int {
 }
 
 func historyCandidateUsesCurrentV7(dir string, candidate historyCompactionCandidate) (bool, error) {
-	indexRef, ok := historyCompactionCompanion(candidate, SegmentInverted)
-	if !ok {
-		return false, errors.New("missing transaction index companion")
-	}
 	accessorRef, ok := historyCompactionCompanion(candidate, SegmentAccessor)
 	if !ok {
 		return false, errors.New("missing key accessor companion")
+	}
+	indexRef, hasIndex := historyCompactionCompanion(candidate, SegmentInverted)
+	if !hasIndex && !accessorRef.SelfIndexed {
+		return false, errors.New("missing transaction index companion")
 	}
 	history, historyHeader, _, err := openStateDomainChangeBinarySegmentReader(dir, candidate.history)
 	if err != nil {
@@ -346,18 +346,23 @@ func historyCandidateUsesCurrentV7(dir string, candidate historyCompactionCandid
 	if err != nil {
 		return false, err
 	}
-	index, indexHeader, err := openStateDomainChangeBinaryIndexReader(dir, indexRef)
-	if err != nil {
-		return false, err
-	}
-	if err := index.Close(); err != nil {
-		return false, err
-	}
 	accessor, accessorHeader, _, err := openStateDomainChangeBinaryAccessorReader(dir, accessorRef)
 	if err != nil {
 		return false, err
 	}
 	if err := accessor.Close(); err != nil {
+		return false, err
+	}
+	if !hasIndex {
+		return currentCompression &&
+			historyHeader.version == stateDomainChangeBinaryVersionV6 &&
+			isHistoryTxAccessor(accessorHeader.version), nil
+	}
+	index, indexHeader, err := openStateDomainChangeBinaryIndexReader(dir, indexRef)
+	if err != nil {
+		return false, err
+	}
+	if err := index.Close(); err != nil {
 		return false, err
 	}
 	return currentCompression &&

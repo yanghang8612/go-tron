@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/core/maintenance"
@@ -265,7 +266,11 @@ func buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(ctx 
 		return result, err
 	}
 	indexRef, accessorRef, result.accessorETL, err = finalizeStateDomainChangeBinaryCompanionsV6Context(localCtx, dir, segmentRef, indexTmp, indexTmpName, v6Build, recordCount)
-	localPending.PinRefs(indexRef, accessorRef)
+	if indexRef.Path != "" {
+		localPending.PinRefs(indexRef, accessorRef)
+	} else {
+		localPending.PinRefs(accessorRef)
+	}
 	endBuild()
 	if err != nil {
 		return result, err
@@ -282,9 +287,15 @@ func buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(ctx 
 	}
 	// Hand off pending pins and creation provenance to parent context scope
 	// (if any) BEFORE releasing localPending so protection overlaps with zero gap.
-	handoffPendingOutputsToContext(ctx, dir, localPending, segmentRef, accessorRef, indexRef)
-	published = true
-	result.refs = []SegmentRef{segmentRef, accessorRef, indexRef}
+	if indexRef.Path != "" {
+		handoffPendingOutputsToContext(ctx, dir, localPending, segmentRef, accessorRef, indexRef)
+		published = true
+		result.refs = []SegmentRef{segmentRef, accessorRef, indexRef}
+	} else {
+		handoffPendingOutputsToContext(ctx, dir, localPending, segmentRef, accessorRef)
+		published = true
+		result.refs = []SegmentRef{segmentRef, accessorRef}
+	}
 	return result, nil
 }
 
@@ -292,15 +303,19 @@ func validateBuiltStateDomainChangeBinaryFiles(dir string, segmentRef, indexRef,
 	if err := validateTrustedBuiltHistorySegment(dir, segmentRef, logicalEnd, recordCount, txRangeCount); err != nil {
 		return fmt.Errorf("snapshots: state-domain-change history segment self-check: %w", err)
 	}
-	index, indexHeader, err := openStateDomainChangeBinaryIndexReader(dir, indexRef)
-	if err != nil {
-		return fmt.Errorf("snapshots: state-domain-change history index self-check: %w", err)
-	}
-	if err := index.Close(); err != nil {
-		return fmt.Errorf("snapshots: close state-domain-change history index self-check: %w", err)
-	}
-	if indexHeader.count != indexCount {
-		return fmt.Errorf("snapshots: state-domain-change history index count %d, want %d", indexHeader.count, indexCount)
+	if indexRef.Path != "" {
+		index, indexHeader, err := openStateDomainChangeBinaryIndexReader(dir, indexRef)
+		if err != nil {
+			return fmt.Errorf("snapshots: state-domain-change history index self-check: %w", err)
+		}
+		if err := index.Close(); err != nil {
+			return fmt.Errorf("snapshots: close state-domain-change history index self-check: %w", err)
+		}
+		if indexHeader.count != indexCount {
+			return fmt.Errorf("snapshots: state-domain-change history index count %d, want %d", indexHeader.count, indexCount)
+		}
+	} else if !accessorRef.SelfIndexed {
+		return errors.New("snapshots: state-domain-change history self-check missing required index")
 	}
 	accessor, accessorHeader, accessorSize, err := openStateDomainChangeBinaryAccessorReader(dir, accessorRef)
 	if err != nil {
@@ -310,9 +325,22 @@ func validateBuiltStateDomainChangeBinaryFiles(dir string, segmentRef, indexRef,
 		_ = accessor.Close()
 		return fmt.Errorf("snapshots: state-domain-change history accessor count %d, want %d", accessorHeader.count, recordCount)
 	}
+	if indexRef.Path == "" && (!isHistoryTxAccessor(accessorHeader.version) || !isHistoryOffsetAccessor(accessorHeader.version)) {
+		_ = accessor.Close()
+		return fmt.Errorf("snapshots: self-indexed history accessor version %d lacks GTTRUN11/GTOFFS09", accessorHeader.version)
+	}
 	if isStateDomainChangeKeyAccessor(accessorHeader.version) {
 		var v6Header stateDomainChangeBinaryAccessorV6Header
 		v6Header, err = decodeStateDomainChangeBinaryAccessorKeyHeader(accessor, accessorSize)
+		if err == nil && indexRef.Path == "" {
+			if v6Header.txRuns == nil || v6Header.txRuns.runCount != indexCount {
+				gotRuns := uint64(0)
+				if v6Header.txRuns != nil {
+					gotRuns = v6Header.txRuns.runCount
+				}
+				err = fmt.Errorf("snapshots: self-indexed accessor tx-run count %d, want %d", gotRuns, indexCount)
+			}
+		}
 		if err == nil {
 			var history historySegmentReader
 			history, _, _, err = openHistorySegmentForRead(dir, segmentRef)
@@ -1937,6 +1965,37 @@ func finalizeStateDomainChangeBinaryCompanionsV6(dir string, historyRef SegmentR
 
 var testAfterHistorySegmentFinalizeHook func(dir string, historyRef SegmentRef) error
 
+var omitV12HistoryIndex atomic.Bool
+
+type omitV12HistoryIndexCtxKey struct{}
+
+func withOmitV12HistoryIndex(ctx context.Context, omit bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, omitV12HistoryIndexCtxKey{}, omit)
+}
+
+func omitV12HistoryIndexForContext(ctx context.Context) bool {
+	if ctx != nil {
+		if v, ok := ctx.Value(omitV12HistoryIndexCtxKey{}).(bool); ok {
+			return v
+		}
+	}
+	return OmitV12HistoryIndex()
+}
+
+// SetOmitV12HistoryIndex controls whether newly built/compacted V11/V12
+// self-indexed state-history segments omit the redundant .idx companion file.
+func SetOmitV12HistoryIndex(omit bool) {
+	omitV12HistoryIndex.Store(omit)
+}
+
+// OmitV12HistoryIndex reports whether V11/V12 self-indexed segments omit .idx.
+func OmitV12HistoryIndex() bool {
+	return omitV12HistoryIndex.Load()
+}
+
 func finalizeStateDomainChangeBinaryCompanionsV6Context(ctx context.Context, dir string, historyRef SegmentRef, indexTmp *os.File, indexTmpName string, build *stateDomainChangeV6Build, recordCount uint64) (indexRef, accessorRef SegmentRef, accessorStats etl.Stats, err error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1948,8 +2007,28 @@ func finalizeStateDomainChangeBinaryCompanionsV6Context(ctx context.Context, dir
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	indexRef = SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentInverted, FromTxNum: historyRef.FromTxNum, ToTxNum: historyRef.ToTxNum, AggregationSteps: historyRef.AggregationSteps, Path: stateDomainChangeBinaryIndexPath(historyRef.Path)}
 	accessorRef = SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor, FromTxNum: historyRef.FromTxNum, ToTxNum: historyRef.ToTxNum, AggregationSteps: historyRef.AggregationSteps, Path: stateDomainChangeBinaryAccessorPath(historyRef.Path)}
+	if omitV12HistoryIndexForContext(ctx) {
+		accessorRef, accessorStats, err = build.BuildAccessorContext(ctx, dir, accessorRef, recordCount)
+		if err != nil {
+			return SegmentRef{}, accessorRef, accessorStats, err
+		}
+		if selfIndexed, checkErr := isBuiltAccessorSelfIndexed(dir, accessorRef); checkErr == nil && selfIndexed {
+			accessorRef.SelfIndexed = true
+			if indexTmp != nil {
+				_ = indexTmp.Close()
+			}
+			if indexTmpName != "" {
+				_ = os.Remove(indexTmpName)
+			}
+			return SegmentRef{}, accessorRef, accessorStats, nil
+		}
+		// Accessor fell back to pre-V11 (e.g. >16 MiB txRuns directory); emit .idx.
+		indexRef = SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentInverted, FromTxNum: historyRef.FromTxNum, ToTxNum: historyRef.ToTxNum, AggregationSteps: historyRef.AggregationSteps, Path: stateDomainChangeBinaryIndexPath(historyRef.Path)}
+		indexRef, err = finalizeStateDomainChangeHistoryFileContext(ctx, dir, indexRef, indexTmp, indexTmpName, false)
+		return indexRef, accessorRef, accessorStats, err
+	}
+	indexRef = SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentInverted, FromTxNum: historyRef.FromTxNum, ToTxNum: historyRef.ToTxNum, AggregationSteps: historyRef.AggregationSteps, Path: stateDomainChangeBinaryIndexPath(historyRef.Path)}
 	var indexErr, accessorErr error
 	var workers sync.WaitGroup
 	workers.Add(2)
@@ -1976,6 +2055,22 @@ func finalizeStateDomainChangeBinaryCompanionsV6Context(ctx context.Context, dir
 		}
 	}
 	return indexRef, accessorRef, accessorStats, errors.Join(indexErr, accessorErr)
+}
+
+func isBuiltAccessorSelfIndexed(dir string, accessorRef SegmentRef) (bool, error) {
+	acc, hdr, size, err := openStateDomainChangeBinaryAccessorReader(dir, accessorRef)
+	if err != nil {
+		return false, err
+	}
+	defer acc.Close()
+	if !isHistoryTxAccessor(hdr.version) || !isHistoryOffsetAccessor(hdr.version) {
+		return false, nil
+	}
+	v7, err := decodeStateDomainChangeBinaryAccessorV7Header(acc, size)
+	if err != nil {
+		return false, err
+	}
+	return v7.txRuns != nil, nil
 }
 
 // stateDomainChangeBinaryAccessorETLSortKey preserves the binary accessor's

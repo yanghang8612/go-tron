@@ -226,6 +226,13 @@ func historyStagingMakeCertificate(id [32]byte, refs [3]SegmentRef, states [3]hi
 	}
 	out.ID, out.Refs = id, refs
 	for i := range states {
+		if historyStagingSlotOmitted(refs, i) {
+			if !states[i].omitted {
+				return historyStagingReceiptCertificate{}, false
+			}
+			out.Files[i] = historyStagingDiskFingerprint{}
+			continue
+		}
 		file, ok := historyStagingDiskState(states[i])
 		if !ok {
 			return historyStagingReceiptCertificate{}, false

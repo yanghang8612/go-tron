@@ -66,10 +66,14 @@ func VerifyLegacyStateDomainHistoryBoundariesContext(ctx context.Context, db eth
 		}
 		index, haveIndex := byPath[cfg.HistoryIndexPathFor(ref.Path)]
 		accessor, haveAccessor := byPath[cfg.HistoryAccessorPathFor(ref.Path)]
-		if !haveIndex || !haveAccessor {
+		if !haveAccessor || (!haveIndex && !accessor.SelfIndexed) {
 			return fmt.Errorf("snapshots: legacy history %q lacks a complete trio", ref.Path)
 		}
-		for _, part := range []SegmentRef{ref, index, accessor} {
+		parts := []SegmentRef{ref, accessor}
+		if haveIndex {
+			parts = append(parts, index)
+		}
+		for _, part := range parts {
 			if strings.TrimSpace(part.Checksum) == "" {
 				return fmt.Errorf("snapshots: legacy history proof requires checksum for %q", part.Path)
 			}
@@ -133,18 +137,34 @@ func legacyStateDomainHistoryTrioBoundary(ctx context.Context, dir string, histo
 		last.BlockNum-first.BlockNum == math.MaxUint64 || count != last.BlockNum-first.BlockNum+1 {
 		return nil, nil, fmt.Errorf("snapshots: legacy history %q endpoints do not cover its declared range", historyRef.Path)
 	}
-	index, indexHeader, err := openStateDomainChangeBinaryIndexReader(dir, indexRef)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer index.Close()
-	accessor, accessorHeader, _, err := openStateDomainChangeBinaryAccessorReader(dir, accessorRef)
+	accessor, accessorHeader, accessorSize, err := openStateDomainChangeBinaryAccessorReader(dir, accessorRef)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer accessor.Close()
-	if indexHeader.count > header.count || accessorHeader.count != header.count {
+	if accessorHeader.count != header.count {
 		return nil, nil, fmt.Errorf("snapshots: legacy history %q companion record counts mismatch", historyRef.Path)
+	}
+	if indexRef.Path != "" {
+		index, indexHeader, err := openStateDomainChangeBinaryIndexReader(dir, indexRef)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer index.Close()
+		if indexHeader.count > header.count {
+			return nil, nil, fmt.Errorf("snapshots: legacy history %q companion record counts mismatch", historyRef.Path)
+		}
+	} else {
+		if !accessorRef.SelfIndexed || !isHistoryTxAccessor(accessorHeader.version) {
+			return nil, nil, fmt.Errorf("snapshots: legacy self-indexed history %q requires V11/V12 accessor", historyRef.Path)
+		}
+		keyHeader, err := decodeStateDomainChangeBinaryAccessorKeyHeader(accessor, accessorSize)
+		if err != nil {
+			return nil, nil, err
+		}
+		if keyHeader.offsetDirectory == 0 || keyHeader.txRuns == nil || keyHeader.txRuns.recordCount != header.count || keyHeader.txRuns.runCount > header.count {
+			return nil, nil, fmt.Errorf("snapshots: legacy self-indexed history %q GTTRUN11/GTOFFS09 metadata mismatch", historyRef.Path)
+		}
 	}
 	return first, last, ctx.Err()
 }

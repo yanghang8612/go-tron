@@ -254,7 +254,7 @@ func TestHistoryCostCacheRejectsMutationDuringObservation(t *testing.T) {
 
 func TestHistoryCostHintsRawFieldEncodingAndOwnership(t *testing.T) {
 	// An explicit schema inventory fails if production adds an unencoded field.
-	expected := []string{"Rows", "Dataset", "Domain", "Kind", "FromTxNum", "ToTxNum", "AggregationSteps", "Path", "Size", "Checksum", "SourceBlockHash", "LookupRoot"}
+	expected := []string{"Rows", "Dataset", "Domain", "Kind", "FromTxNum", "ToTxNum", "AggregationSteps", "Path", "Size", "Checksum", "SourceBlockHash", "LookupRoot", "SelfIndexed"}
 	typ := reflect.TypeOf(SegmentRef{})
 	if typ.NumField() != len(expected) {
 		t.Fatal("SegmentRef schema changed; update canonical hint encoding")
@@ -280,6 +280,8 @@ func TestHistoryCostHintsRawFieldEncodingAndOwnership(t *testing.T) {
 				v.SetString(v.String() + "x")
 			case reflect.Uint16, reflect.Uint64:
 				v.SetUint(v.Uint() + 1)
+			case reflect.Bool:
+				v.SetBool(!v.Bool())
 			default:
 				t.Fatalf("unhandled field %s type %s", n, v.Type())
 			}

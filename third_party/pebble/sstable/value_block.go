@@ -390,6 +390,7 @@ type valueBlockWriter struct {
 	blockSize, blockSizeThreshold int
 	// Configured compression.
 	compression Compression
+	zstdBetter  bool
 	// checksummer with configured checksum type.
 	checksummer checksummer
 	// Block finished callback.
@@ -460,6 +461,7 @@ func newValueBlockWriter(
 	blockSize int,
 	blockSizeThreshold int,
 	compression Compression,
+	zstdBetter bool,
 	checksumType ChecksumType,
 	// compressedSize should exclude the block trailer.
 	blockFinishedFunc func(compressedSize int),
@@ -469,6 +471,7 @@ func newValueBlockWriter(
 		blockSize:          blockSize,
 		blockSizeThreshold: blockSizeThreshold,
 		compression:        compression,
+		zstdBetter:         zstdBetter,
 		checksummer: checksummer{
 			checksumType: checksumType,
 		},
@@ -555,7 +558,7 @@ func (w *valueBlockWriter) compressAndFlush() {
 	b := w.buf
 	if w.compression != NoCompression {
 		blockType, w.compressedBuf.b =
-			compressBlock(w.compression, w.buf.b, w.compressedBuf.b[:cap(w.compressedBuf.b)])
+			compressBlockWithLevel(w.compression, w.zstdBetter, w.buf.b, w.compressedBuf.b[:cap(w.compressedBuf.b)])
 		if len(w.compressedBuf.b) < len(w.buf.b)-len(w.buf.b)/8 {
 			b = w.compressedBuf
 		} else {

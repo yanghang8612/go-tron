@@ -220,6 +220,9 @@ func appendSegmentRefJSON(buf []byte, seg *SegmentRef) []byte {
 		buf = append(buf, `,"lookupRoot":`...)
 		buf = appendJSONString(buf, seg.LookupRoot)
 	}
+	if seg.SelfIndexed {
+		buf = append(buf, `,"selfIndexed":true`...)
+	}
 	buf = append(buf, '}')
 	return buf
 }
@@ -426,6 +429,9 @@ func estimateSegmentRefJSONSize(seg *SegmentRef) int {
 	}
 	if seg.LookupRoot != "" {
 		size += len(`,"lookupRoot":`) + 2 + len(seg.LookupRoot)
+	}
+	if seg.SelfIndexed {
+		size += len(`,"selfIndexed":true`)
 	}
 	return size
 }

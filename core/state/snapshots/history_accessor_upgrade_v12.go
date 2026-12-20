@@ -134,7 +134,7 @@ func collectHistoryAccessorV12Candidates(dir string, manifest *Manifest, skip ma
 		}
 		idxRef, okIdx := historyCompactionCompanion(c, SegmentInverted)
 		accRef, okAcc := historyCompactionCompanion(c, SegmentAccessor)
-		if !okIdx || !okAcc {
+		if !okAcc || (!okIdx && !accRef.SelfIndexed) {
 			other++
 			continue
 		}
@@ -150,6 +150,10 @@ func collectHistoryAccessorV12Candidates(dir string, manifest *Manifest, skip ma
 		case stateDomainChangeBinaryAccessorVersionV12:
 			alreadyV12++
 		case stateDomainChangeBinaryAccessorVersionV9:
+			if !okIdx {
+				other++
+				continue
+			}
 			if _, ignored := skip[accRef.Path]; ignored {
 				other++
 				continue
@@ -157,6 +161,10 @@ func collectHistoryAccessorV12Candidates(dir string, manifest *Manifest, skip ma
 			eligibleV9++
 			eligible = append(eligible, historyAccessorV12Candidate{candidate: c, index: idxRef, accessor: accRef, version: ver})
 		case stateDomainChangeBinaryAccessorVersionV10:
+			if !okIdx {
+				other++
+				continue
+			}
 			if _, ignored := skip[accRef.Path]; ignored {
 				other++
 				continue
@@ -247,6 +255,13 @@ func UpgradeHistoryAccessorsV12Context(ctx context.Context, dir string, opts His
 		res.BytesAfter = res.BytesBefore
 		res.ElapsedSeconds = time.Since(started).Seconds()
 		return res, nil
+	}
+	if pending, jErr := hasPendingHistoryMigrationJournal(dir); jErr != nil {
+		res.ElapsedSeconds = time.Since(started).Seconds()
+		return res, jErr
+	} else if pending {
+		res.ElapsedSeconds = time.Since(started).Seconds()
+		return res, errPendingHistoryMigrationJournal
 	}
 
 	workList := eligible
@@ -1312,6 +1327,11 @@ func publishHistoryAccessorV12Built(ctx context.Context, dir string, built histo
 			manifestPublishSyncDir,
 			stagingBinding != nil,
 			func(current *Manifest) error {
+				if pending, jErr := hasPendingHistoryMigrationJournal(dir); jErr != nil {
+					return jErr
+				} else if pending {
+					return errPendingHistoryMigrationJournal
+				}
 				if stagingBinding == nil && historyStagingColdRetentionActive(dir) {
 					return errors.New("snapshots: history staging cold binding registered concurrently during V12 upgrade")
 				}

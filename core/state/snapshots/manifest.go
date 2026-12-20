@@ -144,6 +144,9 @@ type SegmentRef struct {
 	// LookupRoot authenticates the small metadata tree of a paged auxiliary
 	// index. It is independent of the canonical MuHash state commitment.
 	LookupRoot string `json:"lookupRoot,omitempty"`
+	// SelfIndexed marks a V11/V12 state-history accessor (.kv) whose embedded
+	// GTTRUN11 + GTOFFS09 tables replace the redundant companion .idx file.
+	SelfIndexed bool `json:"selfIndexed,omitempty"`
 }
 
 // effectiveAggregationSteps returns the number of base cold-build steps
@@ -898,6 +901,9 @@ func validateHistoryBinaryCompanionTriples(manifest *Manifest, byPath map[string
 	}
 	for i := range manifest.Segments {
 		ref := &manifest.Segments[i]
+		if ref.SelfIndexed && ref.Kind != SegmentAccessor {
+			return fmt.Errorf("snapshots: non-accessor %s %s %q cannot set selfIndexed", ref.normalizedDataset(), ref.Kind, ref.Path)
+		}
 		if ref.Kind != SegmentHistory {
 			continue
 		}
@@ -905,19 +911,24 @@ func validateHistoryBinaryCompanionTriples(manifest *Manifest, byPath map[string
 		if !ok || !cfg.IsHistoryBinarySegmentPath(ref.Path) {
 			continue
 		}
-		if cfg.HasHistoryInvertedIndex {
-			idxRef, ok := companion(cfg, *ref, SegmentInverted, cfg.HistoryIndexPathFor(ref.Path))
-			if !ok {
-				return fmt.Errorf("snapshots: binary %s history %q missing required index %q", cfg.Dataset, ref.Path, cfg.HistoryIndexPathFor(ref.Path))
-			}
-			historyByCompanion[idxRef.Path] = struct{}{}
-		}
+		var accessorRef *SegmentRef
+		var hasAccessor bool
 		if cfg.HasHistoryAccessor {
-			accessorRef, ok := companion(cfg, *ref, SegmentAccessor, cfg.HistoryAccessorPathFor(ref.Path))
-			if !ok {
+			accessorRef, hasAccessor = companion(cfg, *ref, SegmentAccessor, cfg.HistoryAccessorPathFor(ref.Path))
+			if !hasAccessor {
 				return fmt.Errorf("snapshots: binary %s history %q missing required accessor %q", cfg.Dataset, ref.Path, cfg.HistoryAccessorPathFor(ref.Path))
 			}
 			historyByCompanion[accessorRef.Path] = struct{}{}
+		}
+		if cfg.HasHistoryInvertedIndex {
+			idxRef, ok := companion(cfg, *ref, SegmentInverted, cfg.HistoryIndexPathFor(ref.Path))
+			if !ok {
+				if !(hasAccessor && accessorRef.SelfIndexed) {
+					return fmt.Errorf("snapshots: binary %s history %q missing required index %q", cfg.Dataset, ref.Path, cfg.HistoryIndexPathFor(ref.Path))
+				}
+			} else {
+				historyByCompanion[idxRef.Path] = struct{}{}
+			}
 		}
 	}
 	for i := range manifest.Segments {

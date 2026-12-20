@@ -24,6 +24,16 @@ type historyStagingConcreteTrio struct {
 	rowCount  int
 }
 
+func (t *historyStagingConcreteTrio) physicalWidth() int {
+	if t == nil {
+		return 0
+	}
+	if historyStagingOmittedIndex(t.refs) {
+		return 2
+	}
+	return 3
+}
+
 // retiredHistoryStagingTrios derives immutable ContentIDs from complete
 // retired state-history trios. An incomplete/legacy trio has no deletion
 // authorization and remains on disk until it can be inspected explicitly.
@@ -86,18 +96,24 @@ func historyStagingConcreteTriosFromSlice(refs []SegmentRef) (map[string]*histor
 		}
 		idx, hasIdx := byPath[cfg.HistoryIndexPathFor(history.Path)]
 		accessor, hasAccessor := byPath[cfg.HistoryAccessorPathFor(history.Path)]
-		if !hasIdx || !hasAccessor ||
-			idx.NormalizedDataset() != SegmentDatasetStateDomainChange ||
+		if !hasAccessor ||
 			accessor.NormalizedDataset() != SegmentDatasetStateDomainChange ||
-			idx.Kind != SegmentInverted ||
 			accessor.Kind != SegmentAccessor ||
-			idx.FromTxNum != history.FromTxNum ||
-			idx.ToTxNum != history.ToTxNum ||
 			accessor.FromTxNum != history.FromTxNum ||
 			accessor.ToTxNum != history.ToTxNum ||
-			idx.effectiveAggregationSteps() != history.effectiveAggregationSteps() ||
 			accessor.effectiveAggregationSteps() != history.effectiveAggregationSteps() {
 			continue // incomplete or incompatible trio remains physically protected
+		}
+		if hasIdx {
+			if idx.NormalizedDataset() != SegmentDatasetStateDomainChange ||
+				idx.Kind != SegmentInverted ||
+				idx.FromTxNum != history.FromTxNum ||
+				idx.ToTxNum != history.ToTxNum ||
+				idx.effectiveAggregationSteps() != history.effectiveAggregationSteps() {
+				continue
+			}
+		} else if !accessor.SelfIndexed {
+			continue // non-self-indexed history requires index companion
 		}
 		key := historyStagingTrioKey{history.Path, idx.Path, accessor.Path}
 		if _, dup := seenKeys[key]; dup {
@@ -109,13 +125,20 @@ func historyStagingConcreteTriosFromSlice(refs []SegmentRef) (map[string]*histor
 			continue
 		} // missing checksum is not a GC proof
 		seenKeys[key] = struct{}{}
+		rowCount := pathCounts[history.Path] + pathCounts[accessor.Path]
+		if hasIdx {
+			rowCount += pathCounts[idx.Path]
+		}
 		trio := &historyStagingConcreteTrio{
 			key:       key,
 			contentID: id,
 			refs:      trioRefs,
-			rowCount:  pathCounts[history.Path] + pathCounts[idx.Path] + pathCounts[accessor.Path],
+			rowCount:  rowCount,
 		}
 		for _, ref := range trioRefs {
+			if ref.Path == "" {
+				continue
+			}
 			if prior, present := triosByPath[ref.Path]; present && prior.key != trio.key {
 				return nil, fmt.Errorf("snapshots: path %q belongs to conflicting concrete trios", ref.Path)
 			}

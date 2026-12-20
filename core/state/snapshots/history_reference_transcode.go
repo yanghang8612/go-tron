@@ -236,9 +236,15 @@ func ReencodeHistoryReferenceTrioContext(ctx context.Context, dir string, refs [
 		return nil, stats, errors.New("snapshots: reference target aliases source")
 	}
 	newIndex, newAccessor := index, accessor
-	newIndex.Path, newAccessor.Path = cfg.HistoryIndexPathFor(newHistory.Path), cfg.HistoryAccessorPathFor(newHistory.Path)
-	// Copy just the two companions, never the original database or virtual data.
+	if index.Path != "" {
+		newIndex.Path = cfg.HistoryIndexPathFor(newHistory.Path)
+	}
+	newAccessor.Path = cfg.HistoryAccessorPathFor(newHistory.Path)
+	// Copy only the present companions, never the original database or virtual data.
 	for _, pair := range [][2]SegmentRef{{index, newIndex}, {accessor, newAccessor}} {
+		if pair[0].Path == "" {
+			continue
+		}
 		tmp := filepath.Join(w.dir, filepath.Base(pair[1].Path))
 		if err = historyReferenceCopyCompanion(ctx, filepath.Join(dir, pair[0].Path), tmp, pair[0]); err != nil {
 			return nil, stats, err
@@ -268,13 +274,13 @@ func ReencodeHistoryReferenceTrioContext(ctx context.Context, dir string, refs [
 	return result, w.Stats(), nil
 }
 
-// The work estimate uses the same exact trio identities as conversion so a
+// The work estimate uses the same exact trio/pair identities as conversion so a
 // duplicate or unrelated small companion cannot understate required disk space.
 func historyReferenceTranscodeIdentity(refs []SegmentRef) (SegmentRef, SegmentRef, SegmentRef, DomainCfg, error) {
-	if len(refs) != 3 {
-		return SegmentRef{}, SegmentRef{}, SegmentRef{}, DomainCfg{}, errors.New("snapshots: reference transcode requires exactly one history trio")
+	if len(refs) != 2 && len(refs) != 3 {
+		return SegmentRef{}, SegmentRef{}, SegmentRef{}, DomainCfg{}, errors.New("snapshots: reference transcode requires exactly one history trio or self-indexed pair")
 	}
-	byKind := make(map[SegmentKind]SegmentRef, 3)
+	byKind := make(map[SegmentKind]SegmentRef, len(refs))
 	for _, ref := range refs {
 		if ref.Dataset != SegmentDatasetStateDomainChange || ref.Size == 0 || ref.Checksum == "" {
 			return SegmentRef{}, SegmentRef{}, SegmentRef{}, DomainCfg{}, errors.New("snapshots: reference transcode requires complete source identities")
@@ -291,12 +297,23 @@ func historyReferenceTranscodeIdentity(refs []SegmentRef) (SegmentRef, SegmentRe
 	index, haveIndex := byKind[SegmentInverted]
 	accessor, haveAccessor := byKind[SegmentAccessor]
 	cfg, ok := DefaultDomainRegistry().ConfigForRef(history)
-	if !haveHistory || !haveIndex || !haveAccessor || !ok || !cfg.IsHistoryBinarySegmentPath(history.Path) ||
-		index.Path != cfg.HistoryIndexPathFor(history.Path) || accessor.Path != cfg.HistoryAccessorPathFor(history.Path) ||
-		index.FromTxNum != history.FromTxNum || accessor.FromTxNum != history.FromTxNum ||
-		index.ToTxNum != history.ToTxNum || accessor.ToTxNum != history.ToTxNum ||
-		index.effectiveAggregationSteps() != history.effectiveAggregationSteps() || accessor.effectiveAggregationSteps() != history.effectiveAggregationSteps() {
+	if !haveHistory || !haveAccessor || !ok || !cfg.IsHistoryBinarySegmentPath(history.Path) ||
+		accessor.Path != cfg.HistoryAccessorPathFor(history.Path) ||
+		accessor.FromTxNum != history.FromTxNum ||
+		accessor.ToTxNum != history.ToTxNum ||
+		accessor.effectiveAggregationSteps() != history.effectiveAggregationSteps() {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, DomainCfg{}, errors.New("snapshots: reference transcode companion identity differs")
+	}
+	if haveIndex {
+		if len(refs) != 3 ||
+			index.Path != cfg.HistoryIndexPathFor(history.Path) ||
+			index.FromTxNum != history.FromTxNum ||
+			index.ToTxNum != history.ToTxNum ||
+			index.effectiveAggregationSteps() != history.effectiveAggregationSteps() {
+			return SegmentRef{}, SegmentRef{}, SegmentRef{}, DomainCfg{}, errors.New("snapshots: reference transcode companion identity differs")
+		}
+	} else if len(refs) != 2 || !accessor.SelfIndexed {
+		return SegmentRef{}, SegmentRef{}, SegmentRef{}, DomainCfg{}, errors.New("snapshots: reference transcode missing index companion for non-self-indexed accessor")
 	}
 	return history, index, accessor, cfg, nil
 }

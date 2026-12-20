@@ -302,7 +302,11 @@ func BuildStateHistoryReferenceTrioReadContext(ctx context.Context, view rawdb.S
 		return nil, stats, err
 	}
 	idx, accessor, _, err = finalizeStateDomainChangeBinaryCompanionsV6Context(localCtx, dir, seg, index, indexName, v6, stats.Rows)
-	localPending.PinRefs(idx, accessor)
+	if idx.Path != "" {
+		localPending.PinRefs(idx, accessor)
+	} else {
+		localPending.PinRefs(accessor)
+	}
 	endBuild()
 	if err != nil {
 		return nil, stats, err
@@ -313,9 +317,14 @@ func BuildStateHistoryReferenceTrioReadContext(ctx context.Context, view rawdb.S
 	if err := ctx.Err(); err != nil {
 		return nil, stats, err
 	}
-	handoffPendingOutputsToContext(ctx, dir, localPending, seg, accessor, idx)
+	if idx.Path != "" {
+		handoffPendingOutputsToContext(ctx, dir, localPending, seg, accessor, idx)
+		published = true
+		return []SegmentRef{seg, accessor, idx}, stats, nil
+	}
+	handoffPendingOutputsToContext(ctx, dir, localPending, seg, accessor)
 	published = true
-	return []SegmentRef{seg, accessor, idx}, stats, nil
+	return []SegmentRef{seg, accessor}, stats, nil
 }
 
 func writeHistoryReferenceSpoolRow(w io.Writer, row *rawdb.StateDomainChange, prev uint64, spans []historyReferenceValueSpan, remaining uint64) (uint64, error) {

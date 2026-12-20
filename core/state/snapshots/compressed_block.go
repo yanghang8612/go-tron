@@ -101,10 +101,13 @@ func releaseStateDomainChangeHistoryEncodedChunk(encoded *[]byte, chunkSize int)
 // safe for concurrent use; the decoder is built with concurrency 0 so DecodeAll
 // stays single-allocation per call and goroutine-safe.
 var (
-	cbEnc     *zstd.Encoder
-	cbDec     *zstd.Decoder
-	cbInit    sync.Once
-	cbInitErr error
+	cbEnc           *zstd.Encoder
+	cbDec           *zstd.Decoder
+	cbInit          sync.Once
+	cbInitErr       error
+	cbBetterEnc     *zstd.Encoder
+	cbBetterInit    sync.Once
+	cbBetterInitErr error
 )
 
 func cbCodec() (*zstd.Encoder, *zstd.Decoder, error) {
@@ -116,6 +119,23 @@ func cbCodec() (*zstd.Encoder, *zstd.Decoder, error) {
 		cbDec, cbInitErr = zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecodeAllCapLimit(true))
 	})
 	return cbEnc, cbDec, cbInitErr
+}
+
+// cbBetterCodec returns a lazily initialized Zstd SpeedBetterCompression encoder
+// paired with the shared bounded decoder for cold segments/sidecars where higher
+// compression ratio pays off on immutable files.
+func cbBetterCodec() (*zstd.Encoder, *zstd.Decoder, error) {
+	_, dec, err := cbCodec()
+	if err != nil {
+		return nil, nil, err
+	}
+	cbBetterInit.Do(func() {
+		cbBetterEnc, cbBetterInitErr = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBetterCompression))
+	})
+	if cbBetterInitErr != nil {
+		return nil, nil, cbBetterInitErr
+	}
+	return cbBetterEnc, dec, nil
 }
 
 type cbBlock struct {

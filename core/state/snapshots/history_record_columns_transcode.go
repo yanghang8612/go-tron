@@ -130,9 +130,14 @@ func ReencodeHistoryRecordColumnsTrioContext(ctx context.Context, dir string, re
 	nextHistory.Path = contentAddressedSnapshotPath(history.Path, nextHistory.Checksum)
 	nextHistory.Size = meta.size
 	nextIndex, nextAccessor := index, accessor
-	nextIndex.Path = cfg.HistoryIndexPathFor(nextHistory.Path)
+	if index.Path != "" {
+		nextIndex.Path = cfg.HistoryIndexPathFor(nextHistory.Path)
+	}
 	nextAccessor.Path = cfg.HistoryAccessorPathFor(nextHistory.Path)
 	for _, pair := range [][2]SegmentRef{{index, nextIndex}, {accessor, nextAccessor}} {
+		if pair[0].Path == "" {
+			continue
+		}
 		f, e := os.CreateTemp(dir, ".record-columns-companion-*")
 		if e != nil {
 			return nil, stats, e

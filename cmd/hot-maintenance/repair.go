@@ -236,8 +236,12 @@ func runRepairTargetColdInternal(args []string, phaseHook func(string) error) (r
 			return err
 		}
 	}
-	if len(plan.SourceRefs)%3 != 0 || len(plan.SourceRefs)/3 > int(*maxSourceTrios) {
-		return fmt.Errorf("repair: %d old trios exceed --max-source-trios=%d", len(plan.SourceRefs)/3, *maxSourceTrios)
+	sourceGroups, err := groupRepairHistoryRefs(plan.SourceRefs)
+	if err != nil {
+		return err
+	}
+	if len(sourceGroups) > int(*maxSourceTrios) {
+		return fmt.Errorf("repair: %d old trios exceed --max-source-trios=%d", len(sourceGroups), *maxSourceTrios)
 	}
 	report.Plan = plan
 	report.ResumeProofSerial = journalPresent

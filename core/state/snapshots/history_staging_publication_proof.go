@@ -68,7 +68,10 @@ func (c *HistoryStagingPhysicalFactCollector) RecheckColdBindingPublication(ctx 
 		if id, err := historyStagingTrioID(fact.Refs); err != nil || id != span.ContentID {
 			return zero, fmt.Errorf("%w: fact_content_id bucket=%d content=%x", rawdb.ErrHistoryStagingConflict, binding.Bucket, span.ContentID)
 		}
-		for _, ref := range fact.Refs {
+		for i, ref := range fact.Refs {
+			if historyStagingSlotOmitted(fact.Refs, i) {
+				continue
+			}
 			if actual, ok := original[ref.Path]; !ok || actual != ref {
 				return zero, fmt.Errorf("%w: proved_ref_changed bucket=%d path=%s proved_generation=%d current_generation=%d present=%t", rawdb.ErrHistoryStagingConflict, binding.Bucket, ref.Path, proved.Generation, current.Generation, ok)
 			}

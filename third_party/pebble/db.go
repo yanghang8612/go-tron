@@ -1766,7 +1766,7 @@ func (d *DB) Compact(start, end []byte, parallelize bool) error {
 
 	for level := 0; level < maxLevelWithFiles; {
 		if err := d.manualCompact(
-			iStart.UserKey, iEnd.UserKey, level, parallelize); err != nil {
+			iStart.UserKey, iEnd.UserKey, level, parallelize, false); err != nil {
 			return err
 		}
 		level++
@@ -1779,10 +1779,36 @@ func (d *DB) Compact(start, end []byte, parallelize bool) error {
 	return nil
 }
 
-func (d *DB) manualCompact(start, end []byte, level int, parallelize bool) error {
+// RewriteBottomLevel forces an in-place rewrite compaction (L6 -> L6) over all
+// bottommost-level SSTables overlapping [start, end] inclusive, rewriting them
+// with the current level-6 block size and compression settings without touching
+// upper levels or non-overlapping L6 tables.
+func (d *DB) RewriteBottomLevel(start, end []byte) error {
+	return d.RewriteBottomLevelRange(start, end, false)
+}
+
+// RewriteBottomLevelRange forces an in-place rewrite compaction (L6 -> L6) over
+// bottommost-level SSTables overlapping [start, end] (or [start, end) when
+// endExclusive is true), preserving exclusive range-deletion/range-key sentinel
+// boundaries without dragging in an adjacent table starting at end.
+func (d *DB) RewriteBottomLevelRange(start, end []byte, endExclusive bool) error {
+	if err := d.closed.Load(); err != nil {
+		panic(err)
+	}
+	if d.opts.ReadOnly {
+		return ErrReadOnly
+	}
+	if cmp := d.cmp(start, end); cmp > 0 || (cmp == 0 && endExclusive) {
+		return errors.Errorf("RewriteBottomLevelRange invalid bounds start %s end %s exclusive=%v",
+			d.opts.Comparer.FormatKey(start), d.opts.Comparer.FormatKey(end), endExclusive)
+	}
+	return d.manualCompact(start, end, numLevels-1, false, endExclusive)
+}
+
+func (d *DB) manualCompact(start, end []byte, level int, parallelize bool, endExclusive bool) error {
 	d.mu.Lock()
 	curr := d.mu.versions.currentVersion()
-	files := curr.Overlaps(level, d.cmp, start, end, false)
+	files := curr.Overlaps(level, d.cmp, start, end, endExclusive)
 	if files.Empty() {
 		d.mu.Unlock()
 		return nil
@@ -1793,10 +1819,11 @@ func (d *DB) manualCompact(start, end []byte, level int, parallelize bool) error
 		compactions = append(compactions, d.splitManualCompaction(start, end, level)...)
 	} else {
 		compactions = append(compactions, &manualCompaction{
-			level: level,
-			done:  make(chan error, 1),
-			start: start,
-			end:   end,
+			level:        level,
+			done:         make(chan error, 1),
+			start:        start,
+			end:          end,
+			endExclusive: endExclusive,
 		})
 	}
 	d.mu.compact.manual = append(d.mu.compact.manual, compactions...)

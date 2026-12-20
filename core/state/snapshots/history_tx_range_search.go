@@ -402,9 +402,12 @@ func stateTxRangeForBlockLinearContext(ctx context.Context, dir string, manifest
 		}
 		cfg, ok := registry.ConfigForRef(ref)
 		if ok && cfg.IsHistoryBinarySegmentPath(ref.Path) {
-			idxRef, ok := cfg.HistoryIndexRef(manifest, ref)
-			if !ok {
-				return nil, false, fmt.Errorf("snapshots: binary state-domain-change history %q missing required index %q", ref.Path, cfg.HistoryIndexPathFor(ref.Path))
+			idxRef, hasIdx := cfg.HistoryIndexRef(manifest, ref)
+			if !hasIdx {
+				accRef, hasAcc := cfg.HistoryAccessorRef(manifest, ref)
+				if !hasAcc || !accRef.SelfIndexed {
+					return nil, false, fmt.Errorf("snapshots: binary state-domain-change history %q missing required index %q", ref.Path, cfg.HistoryIndexPathFor(ref.Path))
+				}
 			}
 			row, ok, err := readStateDomainChangeBinaryTxRangeForBlockByIndexFileContext(ctx, dir, ref, idxRef, blockNum)
 			if err != nil {
@@ -441,9 +444,12 @@ func stateTxRangeForBlockLinearContext(ctx context.Context, dir string, manifest
 func probeStateTxRangeSegmentContext(ctx context.Context, dir string, manifest *Manifest, registry DomainRegistry, ref SegmentRef, blockNum uint64) (stateTxRangeSegmentBounds, *rawdb.StateTxRange, error) {
 	cfg, ok := registry.ConfigForRef(ref)
 	if ok && cfg.IsHistoryBinarySegmentPath(ref.Path) {
-		idxRef, ok := cfg.HistoryIndexRef(manifest, ref)
-		if !ok {
-			return stateTxRangeSegmentBounds{}, nil, fmt.Errorf("snapshots: binary state-domain-change history %q missing required index %q", ref.Path, cfg.HistoryIndexPathFor(ref.Path))
+		idxRef, hasIdx := cfg.HistoryIndexRef(manifest, ref)
+		if !hasIdx {
+			accRef, hasAcc := cfg.HistoryAccessorRef(manifest, ref)
+			if !hasAcc || !accRef.SelfIndexed {
+				return stateTxRangeSegmentBounds{}, nil, fmt.Errorf("snapshots: binary state-domain-change history %q missing required index %q", ref.Path, cfg.HistoryIndexPathFor(ref.Path))
+			}
 		}
 		bounds, row, found, err := probeStateDomainChangeBinaryTxRangeForBlockContext(ctx, dir, ref, idxRef, blockNum)
 		if err != nil {
@@ -465,9 +471,12 @@ func probeStateTxRangeSegmentContext(ctx context.Context, dir string, manifest *
 func readStateTxRangeInSegmentContext(ctx context.Context, dir string, manifest *Manifest, registry DomainRegistry, ref SegmentRef, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
 	cfg, ok := registry.ConfigForRef(ref)
 	if ok && cfg.IsHistoryBinarySegmentPath(ref.Path) {
-		idxRef, ok := cfg.HistoryIndexRef(manifest, ref)
-		if !ok {
-			return nil, false, fmt.Errorf("snapshots: binary state-domain-change history %q missing required index %q", ref.Path, cfg.HistoryIndexPathFor(ref.Path))
+		idxRef, hasIdx := cfg.HistoryIndexRef(manifest, ref)
+		if !hasIdx {
+			accRef, hasAcc := cfg.HistoryAccessorRef(manifest, ref)
+			if !hasAcc || !accRef.SelfIndexed {
+				return nil, false, fmt.Errorf("snapshots: binary state-domain-change history %q missing required index %q", ref.Path, cfg.HistoryIndexPathFor(ref.Path))
+			}
 		}
 		return readStateDomainChangeBinaryTxRangeForBlockByIndexFileContext(ctx, dir, ref, idxRef, blockNum)
 	}
@@ -725,9 +734,12 @@ func iterateStateTxRangesInSegmentByBlockRangeContext(ctx context.Context, dir s
 	}
 	cfg, ok := registry.ConfigForRef(ref)
 	if ok && cfg.IsHistoryBinarySegmentPath(ref.Path) {
-		idxRef, ok := cfg.HistoryIndexRef(manifest, ref)
-		if !ok {
-			return stateTxRangeSegmentBounds{}, false, fmt.Errorf("snapshots: binary state-domain-change history %q missing required index %q", ref.Path, cfg.HistoryIndexPathFor(ref.Path))
+		idxRef, hasIdx := cfg.HistoryIndexRef(manifest, ref)
+		if !hasIdx {
+			accRef, hasAcc := cfg.HistoryAccessorRef(manifest, ref)
+			if !hasAcc || !accRef.SelfIndexed {
+				return stateTxRangeSegmentBounds{}, false, fmt.Errorf("snapshots: binary state-domain-change history %q missing required index %q", ref.Path, cfg.HistoryIndexPathFor(ref.Path))
+			}
 		}
 		return iterateStateDomainChangeBinaryTxRangesByBlockRangeContext(ctx, dir, ref, idxRef, fromBlock, toBlock, visit)
 	}
@@ -807,9 +819,12 @@ func stateTxRangeForTxNumInManifest(ctx context.Context, dir string, manifest *M
 	readRef := func(ref SegmentRef) (*rawdb.StateTxRange, bool, error) {
 		cfg, ok := registry.ConfigForRef(ref)
 		if ok && cfg.IsHistoryBinarySegmentPath(ref.Path) {
-			idxRef, ok := cfg.HistoryIndexRef(manifest, ref)
-			if !ok {
-				return nil, false, fmt.Errorf("snapshots: binary state-domain-change history %q missing required index %q", ref.Path, cfg.HistoryIndexPathFor(ref.Path))
+			idxRef, hasIdx := cfg.HistoryIndexRef(manifest, ref)
+			if !hasIdx {
+				accRef, hasAcc := cfg.HistoryAccessorRef(manifest, ref)
+				if !hasAcc || !accRef.SelfIndexed {
+					return nil, false, fmt.Errorf("snapshots: binary state-domain-change history %q missing required index %q", ref.Path, cfg.HistoryIndexPathFor(ref.Path))
+				}
 			}
 			row, found, err := readStateDomainChangeBinaryTxRangeForTxNumByIndexFileContext(ctx, dir, ref, idxRef, txNum)
 			if err != nil || !found {

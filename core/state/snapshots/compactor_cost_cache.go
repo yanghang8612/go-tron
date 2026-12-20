@@ -92,7 +92,7 @@ func (c *historyCompactionCostCache) bind(ctx context.Context, dir string, epoch
 // Canonical slots remove companion-order dependence, not raw ref identity.
 func historyCompactionCacheRefs(candidate historyCompactionCandidate) (historyCompactionInputRefs, bool) {
 	var refs historyCompactionInputRefs
-	if candidate.history.Dataset != SegmentDatasetStateDomainChange || candidate.history.Kind != SegmentHistory || len(candidate.companions) != 2 {
+	if candidate.history.Dataset != SegmentDatasetStateDomainChange || candidate.history.Kind != SegmentHistory || (len(candidate.companions) != 1 && len(candidate.companions) != 2) {
 		return refs, false
 	}
 	refs[0] = candidate.history
@@ -115,10 +115,13 @@ func historyCompactionCacheRefs(candidate historyCompactionCandidate) (historyCo
 			return refs, false
 		}
 	}
-	if !inverted || !accessor {
+	if !accessor || (!inverted && !refs[2].SelfIndexed) {
 		return refs, false
 	}
-	for _, ref := range refs {
+	for i, ref := range refs {
+		if i == 1 && !inverted {
+			continue
+		}
 		if ref.Size == 0 || ref.Checksum == "" {
 			return refs, false
 		}
@@ -138,7 +141,7 @@ func historyCompactionCacheKey(candidate historyCompactionCandidate) (historyCom
 // The field-inventory test deliberately fails when SegmentRef gains a field.
 func digestHistoryCompactionRefs(refs historyCompactionInputRefs) historyCompactionCostKey {
 	h := sha256.New()
-	_, _ = h.Write([]byte("go-tron/history-compaction-cost-hint/v4\x00"))
+	_, _ = h.Write([]byte("go-tron/history-compaction-cost-hint/v5\x00"))
 	var number [8]byte
 	writeNumber := func(n uint64) { binary.LittleEndian.PutUint64(number[:], n); _, _ = h.Write(number[:]) }
 	for _, ref := range refs {
@@ -154,6 +157,11 @@ func digestHistoryCompactionRefs(refs historyCompactionInputRefs) historyCompact
 		writeHistoryCostHintString(h, ref.Checksum, number[:])
 		writeHistoryCostHintString(h, ref.SourceBlockHash, number[:])
 		writeHistoryCostHintString(h, ref.LookupRoot, number[:])
+		if ref.SelfIndexed {
+			writeNumber(1)
+		} else {
+			writeNumber(0)
+		}
 	}
 	var key historyCompactionCostKey
 	h.Sum(key[:0])
@@ -171,6 +179,9 @@ func statHistoryCompactionInputs(ctx context.Context, dir string, refs historyCo
 func statHistoryCompactionInputsWith(ctx context.Context, dir string, refs historyCompactionInputRefs, stat func(string) (os.FileInfo, error)) ([3]os.FileInfo, error) {
 	var files [3]os.FileInfo
 	for i, ref := range refs {
+		if i == 1 && ref.Path == "" && refs[2].SelfIndexed {
+			continue
+		}
 		if err := contextError(ctx); err != nil {
 			return files, err
 		}
@@ -187,6 +198,9 @@ func statHistoryCompactionInputsWith(ctx context.Context, dir string, refs histo
 }
 func sameHistoryCompactionFiles(a, b [3]os.FileInfo) bool {
 	for i := range a {
+		if i == 1 && a[i] == nil && b[i] == nil {
+			continue
+		}
 		if a[i] == nil || b[i] == nil || !os.SameFile(a[i], b[i]) || a[i].Size() != b[i].Size() || a[i].Mode() != b[i].Mode() || !a[i].ModTime().Equal(b[i].ModTime()) {
 			return false
 		}

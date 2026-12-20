@@ -186,7 +186,7 @@ var (
 	}
 	snapshotEventLogVersionFlag = &cli.UintFlag{
 		Name:    "snapshot.event-log.version",
-		Usage:   "Main event-log snapshot writer version: 2 (legacy), 4 (topic-deduplicated dictionary + framed Zstd), 5 (compressed row/lookup + bloom sidecar), or 6 (unified 32B topic dictionary + Zstd-framed/chunked postings + bloom sidecar)",
+		Usage:   "Main event-log snapshot writer version: 2 (legacy), 4 (topic-deduplicated dictionary + framed Zstd), 5 (compressed row/lookup + bloom sidecar), 6 (unified 32B topic dictionary + Zstd-framed/chunked postings + bloom sidecar), or 7 (columnar 2048-row frames + 128 KiB compact-word Zstd-Better payloads + unified topic lookup)",
 		Value:   statesnapshots.EventLogSegmentV6Version,
 		EnvVars: []string{"GTRON_SNAPSHOT_EVENT_LOG_VERSION"},
 	}
@@ -201,6 +201,26 @@ var (
 		Usage:   "Enable lowest-priority idle background upgrades of existing V9/V10 state-domain-change accessors to V12",
 		Value:   false,
 		EnvVars: []string{"GTRON_SNAPSHOT_UPGRADE_HISTORY_ACCESSORS_V12"},
+	}
+	snapshotOmitV12IndexFlag = &cli.BoolFlag{
+		Name:    "snapshot.omit-v12-index",
+		Usage:   "Omit redundant .idx companions on newly built V11/V12 self-indexed state-domain-change segments and enable lowest-priority idle pruning of existing V12 .idx files",
+		Value:   false,
+		EnvVars: []string{"GTRON_SNAPSHOT_OMIT_V12_INDEX"},
+	}
+	snapshotCompactRoutingV2Flag = &cli.BoolFlag{
+		Name:    "snapshot.compact-routing-v2",
+		Usage:   "Emit compact Merkle columnar Zstd routing shards (GTSTRT02/GTAUXR02/GTACRT03) and enable lowest-priority idle upgrades of legacy uncompressed routing shards",
+		Value:   false,
+		EnvVars: []string{"GTRON_SNAPSHOT_COMPACT_ROUTING_V2"},
+	}
+	snapshotRoutingV2MaxShardsFlag = &cli.Uint64Flag{
+		Name:  "max-shards",
+		Usage: "Maximum eligible legacy routing shards to upgrade in this run (0 = all)",
+	}
+	snapshotRoutingV2KindsFlag = &cli.StringFlag{
+		Name:  "kinds",
+		Usage: "Optional comma-separated routing kinds to upgrade: storage, aux-kv, account (empty = all)",
 	}
 	snapshotLatestBuildBlocksFlag = &cli.Uint64Flag{
 		Name:    "snapshot.latest-build-blocks",
@@ -612,6 +632,7 @@ func snapshotCommand() *cli.Command {
 				Flags: []cli.Flag{
 					dataDirFlag,
 					snapshotDirFlag,
+					snapshotEventLogVersionFlag,
 					snapshotEventLogCompactTargetBlocksFlag,
 					snapshotEventLogCompactMaxSourcesFlag,
 					snapshotEventLogCompactMaxSourceMiBFlag,
@@ -637,6 +658,49 @@ func snapshotCommand() *cli.Command {
 					snapshotHistoryMigrateJSONFlag,
 				},
 				Action: snapshotUpgradeHistoryAccessorsV12Cmd,
+			},
+			{
+				Name:        "prune-v12-indexes",
+				Usage:       "Prune redundant .idx companions from active self-indexed V11/V12 state-domain-change segments",
+				Description: "Default is a read-only dry-run inventory. --yes verifies V6 history + V11/V12 GTTRUN11 + GTOFFS09 + .idx header consistency, hard-links unchanged .seg/.kv under a content-addressed stem with SelfIndexed=true, atomically publishes manifest.json, and reclaims redundant .idx files. Stop gtron before running with --yes.",
+				Flags: []cli.Flag{
+					dataDirFlag,
+					snapshotDirFlag,
+					snapshotHistoryMigrateYesFlag,
+					snapshotHistoryV12MaxSegmentsFlag,
+					snapshotEventLogCompactRetainFlag,
+					snapshotHistoryMigrateJSONFlag,
+				},
+				Action: snapshotPruneV12IndexesCmd,
+			},
+			{
+				Name:        "restore-v12-indexes",
+				Usage:       "Reconstruct canonical V7 .idx companions for self-indexed V11/V12 state-domain-change pairs (for binary rollback)",
+				Description: "Default is a read-only dry-run inventory. --yes reconstructs canonical V7 .idx files directly from GTTRUN11 + GTOFFS09 in each self-indexed V11/V12 accessor without decompressing .seg payloads, verifies full companion consistency, hard-links .seg/.kv with SelfIndexed=false, and atomically publishes complete trios so older binaries can open manifest.json cleanly. Stop gtron before running with --yes.",
+				Flags: []cli.Flag{
+					dataDirFlag,
+					snapshotDirFlag,
+					snapshotHistoryMigrateYesFlag,
+					snapshotHistoryV12MaxSegmentsFlag,
+					snapshotEventLogCompactRetainFlag,
+					snapshotHistoryMigrateJSONFlag,
+				},
+				Action: snapshotRestoreV12IndexesCmd,
+			},
+			{
+				Name:        "upgrade-routing-v2",
+				Usage:       "Stream existing uncompressed routing shards (GTSTRT01/GTAUXR01/GTACRT01/02) into compact Merkle columnar Zstd shards (GTSTRT02/GTAUXR02/GTACRT03)",
+				Description: "Default is a read-only dry-run inventory. --yes streams legacy routing shards directly into compact V2/V3 without rescanning .kv accessors, atomically updates manifest.json, and reclaims replaced .route files. Stop gtron before running with --yes.",
+				Flags: []cli.Flag{
+					dataDirFlag,
+					snapshotDirFlag,
+					snapshotHistoryMigrateYesFlag,
+					snapshotRoutingV2MaxShardsFlag,
+					snapshotRoutingV2KindsFlag,
+					snapshotEventLogCompactRetainFlag,
+					snapshotHistoryMigrateJSONFlag,
+				},
+				Action: snapshotUpgradeRoutingV2Cmd,
 			},
 			{
 				Name:  "prune-chain-lookups",
@@ -2124,17 +2188,33 @@ func contextOrBackground(ctx *cli.Context) context.Context {
 	return context.Background()
 }
 
-func snapshotCompactEventLogsCmd(ctx *cli.Context) error {
+func snapshotCompactEventLogsCmd(ctx *cli.Context) (retErr error) {
 	cfg := makeConfig(ctx)
 	dir := snapshotDir(ctx, cfg.DataDir)
 	maxPasses := ctx.Int("max-passes")
 	maxSourceMiB := ctx.Uint64("max-source-mib")
+	targetVersion := uint32(ctx.Uint("snapshot.event-log.version"))
+	if targetVersion == 0 {
+		targetVersion = statesnapshots.EventLogSegmentV6Version
+	}
+	if targetVersion != statesnapshots.EventLogSegmentV6Version && targetVersion != statesnapshots.EventLogSegmentV7Version {
+		return fmt.Errorf("--snapshot.event-log.version for compaction must be 6 or 7, got %d", targetVersion)
+	}
 	compCfg := statesnapshots.EventLogCompactionConfig{
 		TargetBlocks:           ctx.Uint64("target-blocks"),
+		TargetVersion:          targetVersion,
 		MaxSourceSegments:      ctx.Int("max-source-segments"),
 		MaxSourceMainBytes:     maxSourceMiB << 20,
 		RetainObsoleteSegments: ctx.Bool("retain-obsolete"),
 		DryRun:                 ctx.Bool("dry-run"),
+	}
+	if !compCfg.DryRun {
+		resolvedDir, unlock, err := acquireOfflineSnapshotMigrationLocks(ctx, dir, "offline event-log compaction")
+		if err != nil {
+			return err
+		}
+		dir = resolvedDir
+		defer func() { retErr = errors.Join(retErr, unlock()) }()
 	}
 	var results []statesnapshots.EventLogCompactionResult
 	for pass := 0; maxPasses <= 0 || pass < maxPasses; pass++ {
@@ -2143,7 +2223,16 @@ func snapshotCompactEventLogsCmd(ctx *cli.Context) error {
 			return err
 		}
 		if !res.Compacted && !res.DryRun {
-			break
+			if compCfg.MinFromBlockHint > 0 {
+				compCfg.MinFromBlockHint = 0
+				res, err = statesnapshots.CompactEventLogsContext(contextOrBackground(ctx), dir, compCfg)
+				if err != nil {
+					return err
+				}
+			}
+			if !res.Compacted {
+				break
+			}
 		}
 		results = append(results, res)
 		if res.DryRun {
@@ -2177,66 +2266,12 @@ func snapshotUpgradeHistoryAccessorsV12Cmd(ctx *cli.Context) (retErr error) {
 	}
 	dryRun := !ctx.Bool("yes")
 	if !dryRun {
-		if dir == "" {
-			return errors.New("offline V12 accessor upgrade requires a non-empty snapshot directory")
-		}
-		cleanDir := dir
-		dirInfo, err := os.Stat(cleanDir)
+		resolvedDir, unlock, err := acquireOfflineSnapshotMigrationLocks(ctx, dir, "offline V12 accessor upgrade")
 		if err != nil {
-			return fmt.Errorf("offline V12 accessor upgrade inspect snapshot directory %q: %w", cleanDir, err)
+			return err
 		}
-		if !dirInfo.IsDir() {
-			return fmt.Errorf("offline V12 accessor upgrade snapshot path %q is not a directory", cleanDir)
-		}
-		resolvedDir, err := filepath.EvalSymlinks(cleanDir)
-		if err != nil {
-			return fmt.Errorf("offline V12 accessor upgrade resolve snapshot directory %q: %w", cleanDir, err)
-		}
-		resolvedDir = filepath.Clean(resolvedDir)
 		dir = resolvedDir
-
-		var chainPath string
-		switch {
-		case strings.TrimSpace(ctx.String("snapshot.dir")) != "":
-			if filepath.Base(cleanDir) == "state-snapshots" {
-				chainPath = filepath.Join(filepath.Dir(cleanDir), "chaindata")
-			} else if filepath.Base(resolvedDir) == "state-snapshots" {
-				chainPath = filepath.Join(filepath.Dir(resolvedDir), "chaindata")
-			}
-		case ctx.IsSet("datadir"):
-			chainPath = chainDataDir(cfg.DataDir)
-		}
-		if chainPath != "" {
-			if info, err := os.Stat(chainPath); err == nil {
-				if info.IsDir() {
-					db, err := rawdb.NewPebbleDBReadOnly(chainPath, 64, 128)
-					if err != nil {
-						return fmt.Errorf("offline V12 accessor upgrade requires an exclusive database lock (stop gtron first): %w", err)
-					}
-					defer func() { retErr = errors.Join(retErr, db.Close()) }()
-				}
-			} else if !os.IsNotExist(err) {
-				return fmt.Errorf("offline V12 accessor upgrade inspect chaindata %q: %w", chainPath, err)
-			}
-		}
-		// Unconditionally serialize offline snapshot-directory runs (including
-		// standalone --snapshot.dir without a sibling chaindata/) against
-		// concurrent V12 upgrades, reference migrations, and accessor adoptions.
-		lockPath := filepath.Join(dir, ".history-reference-migration.lock")
-		if lockInfo, statErr := os.Lstat(lockPath); statErr == nil && !lockInfo.Mode().IsRegular() {
-			return fmt.Errorf("offline V12 accessor upgrade refuses non-regular lock file %q", lockPath)
-		} else if statErr != nil && !os.IsNotExist(statErr) {
-			return fmt.Errorf("offline V12 accessor upgrade inspect lock file %q: %w", lockPath, statErr)
-		}
-		migLock := flock.New(lockPath)
-		locked, lockErr := migLock.TryLock()
-		if lockErr != nil {
-			return fmt.Errorf("offline V12 accessor upgrade acquire snapshot migration lock: %w", lockErr)
-		}
-		if !locked {
-			return errors.New("offline V12 accessor upgrade requires an exclusive snapshot migration lock (another snapshot migration or V12 upgrade is running)")
-		}
-		defer func() { retErr = errors.Join(retErr, migLock.Close()) }()
+		defer func() { retErr = errors.Join(retErr, unlock()) }()
 	}
 	out := ctx.App.Writer
 	if out == nil {
@@ -2288,10 +2323,304 @@ func snapshotUpgradeHistoryAccessorsV12Cmd(ctx *cli.Context) (retErr error) {
 	return nil
 }
 
+func acquireOfflineSnapshotMigrationLocks(ctx *cli.Context, dir, opName string) (resolvedDir string, unlock func() error, err error) {
+	if dir == "" {
+		return "", nil, fmt.Errorf("%s requires a non-empty snapshot directory", opName)
+	}
+	cleanDir := filepath.Clean(dir)
+	dirInfo, err := os.Stat(cleanDir)
+	if err != nil {
+		return "", nil, fmt.Errorf("%s inspect snapshot directory %q: %w", opName, cleanDir, err)
+	}
+	if !dirInfo.IsDir() {
+		return "", nil, fmt.Errorf("%s snapshot path %q is not a directory", opName, cleanDir)
+	}
+	resolvedDir, err = filepath.EvalSymlinks(cleanDir)
+	if err != nil {
+		return "", nil, fmt.Errorf("%s resolve snapshot directory %q: %w", opName, cleanDir, err)
+	}
+	resolvedDir = filepath.Clean(resolvedDir)
+
+	var closers []func() error
+	release := func() error {
+		var joined error
+		for i := len(closers) - 1; i >= 0; i-- {
+			joined = errors.Join(joined, closers[i]())
+		}
+		return joined
+	}
+
+	var chainCandidates []string
+	if strings.TrimSpace(ctx.String("snapshot.dir")) == "" {
+		// Datadir-backed operation (including default --datadir): always lock resolved chaindata.
+		chainCandidates = append(chainCandidates, chainDataDir(makeConfig(ctx).DataDir))
+	} else {
+		if ctx.IsSet("datadir") {
+			chainCandidates = append(chainCandidates, chainDataDir(makeConfig(ctx).DataDir))
+		}
+		if filepath.Base(cleanDir) == "state-snapshots" {
+			chainCandidates = append(chainCandidates, filepath.Join(filepath.Dir(cleanDir), "chaindata"))
+		}
+		if filepath.Base(resolvedDir) == "state-snapshots" {
+			chainCandidates = append(chainCandidates, filepath.Join(filepath.Dir(resolvedDir), "chaindata"))
+		}
+	}
+	seenChain := make(map[string]struct{}, len(chainCandidates))
+	for _, chainPath := range chainCandidates {
+		if chainPath == "" {
+			continue
+		}
+		key := filepath.Clean(chainPath)
+		if resolvedChain, symErr := filepath.EvalSymlinks(key); symErr == nil {
+			key = filepath.Clean(resolvedChain)
+		}
+		if _, dup := seenChain[key]; dup {
+			continue
+		}
+		seenChain[key] = struct{}{}
+		if info, statErr := os.Stat(chainPath); statErr == nil {
+			if info.IsDir() {
+				db, dbErr := rawdb.NewPebbleDBReadOnly(chainPath, 64, 128)
+				if dbErr != nil {
+					_ = release()
+					return "", nil, fmt.Errorf("%s requires an exclusive database lock (stop gtron first): %w", opName, dbErr)
+				}
+				closers = append(closers, db.Close)
+			}
+		} else if !os.IsNotExist(statErr) {
+			_ = release()
+			return "", nil, fmt.Errorf("%s inspect chaindata %q: %w", opName, chainPath, statErr)
+		}
+	}
+
+	lockPath := filepath.Join(resolvedDir, ".history-reference-migration.lock")
+	if lockInfo, statErr := os.Lstat(lockPath); statErr == nil && !lockInfo.Mode().IsRegular() {
+		_ = release()
+		return "", nil, fmt.Errorf("%s refuses non-regular lock file %q", opName, lockPath)
+	} else if statErr != nil && !os.IsNotExist(statErr) {
+		_ = release()
+		return "", nil, fmt.Errorf("%s inspect lock file %q: %w", opName, lockPath, statErr)
+	}
+	migLock := flock.New(lockPath)
+	locked, lockErr := migLock.TryLock()
+	if lockErr != nil {
+		_ = release()
+		return "", nil, fmt.Errorf("%s acquire snapshot migration lock: %w", opName, lockErr)
+	}
+	if !locked {
+		_ = release()
+		return "", nil, fmt.Errorf("%s requires an exclusive snapshot migration lock (another gtron node or snapshot migration/upgrade is running)", opName)
+	}
+	closers = append(closers, migLock.Close)
+	return resolvedDir, release, nil
+}
+
+func snapshotPruneV12IndexesCmd(ctx *cli.Context) (retErr error) {
+	cfg := makeConfig(ctx)
+	dir := snapshotDir(ctx, cfg.DataDir)
+	if dir != "" {
+		dir = filepath.Clean(dir)
+	}
+	dryRun := !ctx.Bool("yes")
+	if !dryRun {
+		resolvedDir, unlock, err := acquireOfflineSnapshotMigrationLocks(ctx, dir, "offline V12 index prune")
+		if err != nil {
+			return err
+		}
+		dir = resolvedDir
+		defer func() { retErr = errors.Join(retErr, unlock()) }()
+	}
+	out := ctx.App.Writer
+	if out == nil {
+		out = os.Stdout
+	}
+	errOut := ctx.App.ErrWriter
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	result, err := statesnapshots.PruneV12IndexesContext(contextOrBackground(ctx), dir, statesnapshots.HistoryV12IndexPruneOptions{
+		DryRun:         dryRun,
+		MaxSegments:    ctx.Uint64("max-segments"),
+		RetainObsolete: ctx.Bool("retain-obsolete"),
+		OnProgress: func(p statesnapshots.HistoryV12IndexPruneProgress) {
+			if p.SkipReason != "" {
+				fmt.Fprintf(errOut, "history V12 index prune %d/%d skipped (%s) range=[%d,%d] idx=%s elapsed=%s\n",
+					p.Completed, p.TotalEligible, p.SkipReason, p.FromTxNum, p.ToTxNum, formatIEC(p.IndexBytes), p.Elapsed.Round(time.Millisecond))
+				return
+			}
+			fmt.Fprintf(errOut, "history V12 index prune %d/%d pruned=%d range=[%d,%d] freed=%s reclaimable=%s elapsed=%s\n",
+				p.Completed, p.TotalEligible, p.Pruned, p.FromTxNum, p.ToTxNum, formatIEC(p.IndexBytesFreed), formatIEC(p.IndexBytes), p.Elapsed.Round(time.Millisecond))
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if ctx.Bool("json") {
+		encoder := json.NewEncoder(out)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(result)
+	}
+	if result.DryRun {
+		fmt.Fprintf(out, "History V12 index prune plan (dry-run; pass --yes with gtron stopped to apply): segments=%d alreadySelfIndexed=%d eligibleV12=%d other=%d reclaimableIdx=%s\n",
+			result.TotalSegments, result.AlreadySelfIndexed, result.EligibleV12, result.OtherSegments, formatIEC(result.IndexBytesReclaimable))
+		return nil
+	}
+	fmt.Fprintf(out, "History V12 index prune finished: segments=%d pruned=%d skipped=%d deferred=%d remaining=%d freed=%s reclaimable=%s elapsed=%s\n",
+		result.TotalSegments, result.Pruned, result.Skipped, result.Deferred, result.RemainingEligible,
+		formatIEC(result.IndexBytesFreed), formatIEC(result.IndexBytesReclaimable), time.Duration(result.ElapsedSeconds*float64(time.Second)).Round(time.Millisecond))
+	return nil
+}
+
+func snapshotRestoreV12IndexesCmd(ctx *cli.Context) (retErr error) {
+	cfg := makeConfig(ctx)
+	dir := snapshotDir(ctx, cfg.DataDir)
+	if dir != "" {
+		dir = filepath.Clean(dir)
+	}
+	dryRun := !ctx.Bool("yes")
+	if !dryRun {
+		resolvedDir, unlock, err := acquireOfflineSnapshotMigrationLocks(ctx, dir, "offline V12 index restore")
+		if err != nil {
+			return err
+		}
+		dir = resolvedDir
+		defer func() { retErr = errors.Join(retErr, unlock()) }()
+	}
+	out := ctx.App.Writer
+	if out == nil {
+		out = os.Stdout
+	}
+	errOut := ctx.App.ErrWriter
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	result, err := statesnapshots.RestoreV12IndexesContext(contextOrBackground(ctx), dir, statesnapshots.HistoryV12IndexRestoreOptions{
+		DryRun:         dryRun,
+		MaxSegments:    ctx.Uint64("max-segments"),
+		RetainObsolete: ctx.Bool("retain-obsolete"),
+		OnProgress: func(p statesnapshots.HistoryV12IndexRestoreProgress) {
+			if p.SkipReason != "" {
+				fmt.Fprintf(errOut, "history V12 index restore %d/%d skipped (%s) range=[%d,%d] elapsed=%s\n",
+					p.Completed, p.TotalEligible, p.SkipReason, p.FromTxNum, p.ToTxNum, p.Elapsed.Round(time.Millisecond))
+				return
+			}
+			fmt.Fprintf(errOut, "history V12 index restore %d/%d restored=%d range=[%d,%d] idx=%s elapsed=%s\n",
+				p.Completed, p.TotalEligible, p.Restored, p.FromTxNum, p.ToTxNum, formatIEC(p.IndexBytes), p.Elapsed.Round(time.Millisecond))
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if ctx.Bool("json") {
+		encoder := json.NewEncoder(out)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(result)
+	}
+	if result.DryRun {
+		fmt.Fprintf(out, "History V12 index restore plan (dry-run; pass --yes with gtron stopped to apply): segments=%d alreadyIndexed=%d eligibleSelfIndexed=%d other=%d\n",
+			result.TotalSegments, result.AlreadyIndexed, result.EligibleSelfIndexed, result.OtherSegments)
+		return nil
+	}
+	fmt.Fprintf(out, "History V12 index restore finished: segments=%d restored=%d skipped=%d deferred=%d remaining=%d idxWritten=%s elapsed=%s\n",
+		result.TotalSegments, result.Restored, result.Skipped, result.Deferred, result.RemainingEligible,
+		formatIEC(result.IndexBytesWritten), time.Duration(result.ElapsedSeconds*float64(time.Second)).Round(time.Millisecond))
+	return nil
+}
+
+func parseRoutingUpgradeKinds(raw string) ([]statesnapshots.SegmentKind, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var kinds []statesnapshots.SegmentKind
+	for _, part := range strings.Split(raw, ",") {
+		switch strings.ToLower(strings.TrimSpace(part)) {
+		case "":
+			continue
+		case "storage", string(statesnapshots.SegmentStorageHistoryRouting):
+			kinds = append(kinds, statesnapshots.SegmentStorageHistoryRouting)
+		case "aux-kv", "aux", string(statesnapshots.SegmentAuxiliaryKVHistoryRouting):
+			kinds = append(kinds, statesnapshots.SegmentAuxiliaryKVHistoryRouting)
+		case "account", string(statesnapshots.SegmentAccountHistoryRouting):
+			kinds = append(kinds, statesnapshots.SegmentAccountHistoryRouting)
+		default:
+			return nil, fmt.Errorf("unsupported --kinds value %q (want storage, aux-kv, account)", part)
+		}
+	}
+	return kinds, nil
+}
+
+func snapshotUpgradeRoutingV2Cmd(ctx *cli.Context) (retErr error) {
+	cfg := makeConfig(ctx)
+	dir := snapshotDir(ctx, cfg.DataDir)
+	if dir != "" {
+		dir = filepath.Clean(dir)
+	}
+	kinds, err := parseRoutingUpgradeKinds(ctx.String("kinds"))
+	if err != nil {
+		return err
+	}
+	dryRun := !ctx.Bool("yes")
+	if !dryRun {
+		resolvedDir, unlock, err := acquireOfflineSnapshotMigrationLocks(ctx, dir, "offline routing V2 upgrade")
+		if err != nil {
+			return err
+		}
+		dir = resolvedDir
+		defer func() { retErr = errors.Join(retErr, unlock()) }()
+	}
+	out := ctx.App.Writer
+	if out == nil {
+		out = os.Stdout
+	}
+	errOut := ctx.App.ErrWriter
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	result, err := statesnapshots.UpgradeRoutingV2Context(contextOrBackground(ctx), dir, statesnapshots.RoutingV2UpgradeOptions{
+		DryRun:         dryRun,
+		MaxShards:      ctx.Uint64("max-shards"),
+		Kinds:          kinds,
+		RetainObsolete: ctx.Bool("retain-obsolete"),
+		OnProgress: func(p statesnapshots.RoutingV2UpgradeProgress) {
+			if p.SkipReason != "" {
+				fmt.Fprintf(errOut, "routing V2 upgrade %d/%d skipped (%s) kind=%s range=[%d,%d] size=%s elapsed=%s\n",
+					p.Completed, p.TotalEligible, p.SkipReason, p.Kind, p.FromTxNum, p.ToTxNum, formatIEC(p.BytesBefore), p.Elapsed.Round(time.Millisecond))
+				return
+			}
+			fmt.Fprintf(errOut, "routing V2 upgrade %d/%d upgraded=%d kind=%s range=[%d,%d] size=%s->%s elapsed=%s\n",
+				p.Completed, p.TotalEligible, p.Upgraded, p.Kind, p.FromTxNum, p.ToTxNum,
+				formatIEC(p.BytesBefore), formatIEC(p.BytesAfter), p.Elapsed.Round(time.Millisecond))
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if ctx.Bool("json") {
+		encoder := json.NewEncoder(out)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(result)
+	}
+	if result.DryRun {
+		fmt.Fprintf(out, "History routing V2 upgrade plan (dry-run; pass --yes with gtron stopped to apply): shards=%d alreadyCompact=%d eligible=%d eligibleBytes=%s\n",
+			result.TotalShards, result.AlreadyCompact, result.EligibleShards, formatIEC(result.BytesBefore))
+		return nil
+	}
+	saved := uint64(0)
+	if result.BytesSaved > 0 {
+		saved = uint64(result.BytesSaved)
+	}
+	fmt.Fprintf(out, "History routing V2 upgrade finished: shards=%d upgraded=%d skipped=%d remaining=%d before=%s after=%s saved=%s elapsed=%s\n",
+		result.TotalShards, result.Upgraded, result.Skipped, result.RemainingEligible,
+		formatIEC(result.BytesBefore), formatIEC(result.BytesAfter), formatIEC(saved),
+		time.Duration(result.ElapsedSeconds*float64(time.Second)).Round(time.Millisecond))
+	return nil
+}
+
 func snapshotEventLogBuildVersion(ctx *cli.Context) (uint32, error) {
 	version := uint32(ctx.Uint("snapshot.event-log.version"))
-	if version != statesnapshots.EventLogSegmentVersion && version != statesnapshots.EventLogSegmentV4Version && version != statesnapshots.EventLogSegmentV5Version && version != statesnapshots.EventLogSegmentV6Version {
-		return 0, fmt.Errorf("--snapshot.event-log.version must be 2, 4, 5, or 6, got %d", version)
+	if version != statesnapshots.EventLogSegmentVersion && version != statesnapshots.EventLogSegmentV4Version && version != statesnapshots.EventLogSegmentV5Version && version != statesnapshots.EventLogSegmentV6Version && version != statesnapshots.EventLogSegmentV7Version {
+		return 0, fmt.Errorf("--snapshot.event-log.version must be 2, 4, 5, 6, or 7, got %d", version)
 	}
 	return version, nil
 }
@@ -2353,13 +2682,64 @@ func snapshotBootstrapPreflightRestoreTarget(ctx *cli.Context) error {
 	return ensureSnapshotRestoreEmptyFreezer(ancientReader)
 }
 
+func acquireRuntimeSnapshotWriterLock(dir string) (*flock.Flock, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("create state snapshot directory %q: %w", dir, err)
+	}
+	resolvedSnapDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve state snapshot directory %q: %w", dir, err)
+	}
+	lockPath := filepath.Join(filepath.Clean(resolvedSnapDir), ".history-reference-migration.lock")
+	if lockInfo, statErr := os.Lstat(lockPath); statErr == nil && !lockInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing non-regular snapshot writer lock file %q", lockPath)
+	} else if statErr != nil && !os.IsNotExist(statErr) {
+		return nil, fmt.Errorf("inspect snapshot writer lock file %q: %w", lockPath, statErr)
+	}
+	snapLock := flock.New(lockPath)
+	locked, lockErr := snapLock.TryLock()
+	if lockErr != nil {
+		_ = snapLock.Close()
+		return nil, fmt.Errorf("acquire snapshot writer lock %q: %w", lockPath, lockErr)
+	}
+	if !locked {
+		_ = snapLock.Close()
+		return nil, fmt.Errorf("snapshot directory %q is locked by another gtron node or offline snapshot migration/upgrade", resolvedSnapDir)
+	}
+	return snapLock, nil
+}
+
 func resetSnapshotFetchDir(dir string) error {
 	clean := filepath.Clean(strings.TrimSpace(dir))
 	if clean == "" || clean == "." || clean == string(filepath.Separator) {
 		return fmt.Errorf("refusing to reset unsafe snapshot directory %q", dir)
 	}
-	if err := os.RemoveAll(clean); err != nil {
-		return fmt.Errorf("reset snapshot directory %s: %w", clean, err)
+	info, err := os.Lstat(clean)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect snapshot directory %s: %w", clean, err)
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		if err := os.RemoveAll(clean); err != nil {
+			return fmt.Errorf("reset snapshot directory %s: %w", clean, err)
+		}
+		return nil
+	}
+	entries, err := os.ReadDir(clean)
+	if err != nil {
+		return fmt.Errorf("read snapshot directory %s: %w", clean, err)
+	}
+	for _, entry := range entries {
+		// Preserve the shared snapshot writer lock inode when resetting so an
+		// active runtime/bootstrap flock cannot be unlinked and bypassed.
+		if entry.Name() == ".history-reference-migration.lock" {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(clean, entry.Name())); err != nil {
+			return fmt.Errorf("reset snapshot entry %s: %w", filepath.Join(clean, entry.Name()), err)
+		}
 	}
 	return nil
 }

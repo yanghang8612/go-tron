@@ -32,14 +32,32 @@ func eventLogPayloadWorkers() int {
 }
 
 func newEventLogV3PayloadWriter(file *os.File, workers int) *eventLogV3PayloadWriter {
+	return newEventLogV3PayloadWriterWithOptions(file, workers, eventLogV3PayloadTarget, false)
+}
+
+func newEventLogV3PayloadWriterWithOptions(file *os.File, workers, target int, betterZstd bool) *eventLogV3PayloadWriter {
+	if target <= 0 {
+		target = eventLogV3PayloadTarget
+	}
 	return &eventLogV3PayloadWriter{
-		file: file, buf: make([]byte, 0, eventLogV3PayloadTarget),
-		workers: min(eventLogPayloadMaxWorkers, max(1, workers)),
+		file: file, buf: make([]byte, 0, target),
+		target:     target,
+		betterZstd: betterZstd,
+		workers:    min(eventLogPayloadMaxWorkers, max(1, workers)),
 	}
 }
 
 func (w *eventLogV3PayloadWriter) startPipeline() error {
-	enc, _, err := cbCodec()
+	var enc interface {
+		MaxEncodedSize(int) int
+		EncodeAll([]byte, []byte) []byte
+	}
+	var err error
+	if w.betterZstd {
+		enc, _, err = cbBetterCodec()
+	} else {
+		enc, _, err = cbCodec()
+	}
 	if err != nil {
 		return err
 	}
@@ -71,7 +89,11 @@ func (w *eventLogV3PayloadWriter) flushCompressed(firstRow uint64) error {
 			return err
 		}
 		if cap(w.buf) > historychunk.MaxSize {
-			w.buf = make([]byte, 0, eventLogV3PayloadTarget)
+			t := w.target
+			if t <= 0 {
+				t = eventLogV3PayloadTarget
+			}
+			w.buf = make([]byte, 0, t)
 		}
 		return nil
 	}

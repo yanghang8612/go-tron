@@ -11,6 +11,7 @@ import (
 	"math"
 	"runtime"
 	"sort"
+	"strconv"
 	"sync"
 
 	"github.com/cespare/xxhash/v2"
@@ -129,6 +130,8 @@ type Writer struct {
 	split                   Split
 	formatKey               base.FormatKey
 	compression             Compression
+	zstdBetter              bool
+	recordBlockSizeProperty bool
 	separator               Separator
 	successor               Successor
 	tableFormat             TableFormat
@@ -647,8 +650,8 @@ func (d *dataBlockBuf) finish() {
 	d.uncompressed = d.dataBlock.finish()
 }
 
-func (d *dataBlockBuf) compressAndChecksum(c Compression) {
-	d.compressed = compressAndChecksum(d.uncompressed, c, &d.blockBuf)
+func (d *dataBlockBuf) compressAndChecksum(c Compression, zstdBetter bool) {
+	d.compressed = compressAndChecksumWithLevel(d.uncompressed, c, zstdBetter, &d.blockBuf)
 }
 
 func (d *dataBlockBuf) shouldFlush(
@@ -1398,7 +1401,7 @@ func (w *Writer) flush(key InternalKey) error {
 		return err
 	}
 	w.dataBlockBuf.finish()
-	w.dataBlockBuf.compressAndChecksum(w.compression)
+	w.dataBlockBuf.compressAndChecksum(w.compression, w.zstdBetter)
 	// Since dataBlockEstimates.addInflightDataBlock was never called, the
 	// inflightSize is set to 0.
 	w.coordination.sizeEstimate.dataBlockCompressed(len(w.dataBlockBuf.compressed), 0)
@@ -1752,9 +1755,13 @@ func (w *Writer) writeTwoLevelIndex() (BlockHandle, error) {
 }
 
 func compressAndChecksum(b []byte, compression Compression, blockBuf *blockBuf) []byte {
+	return compressAndChecksumWithLevel(b, compression, false, blockBuf)
+}
+
+func compressAndChecksumWithLevel(b []byte, compression Compression, zstdBetter bool, blockBuf *blockBuf) []byte {
 	// Compress the buffer, discarding the result if the improvement isn't at
 	// least 12.5%.
-	blockType, compressed := compressBlock(compression, b, blockBuf.compressedBuf)
+	blockType, compressed := compressBlockWithLevel(compression, zstdBetter, b, blockBuf.compressedBuf)
 	if blockType != noCompressionBlockType && cap(compressed) > cap(blockBuf.compressedBuf) {
 		blockBuf.compressedBuf = compressed[:cap(compressed)]
 	}
@@ -1820,7 +1827,7 @@ func (w *Writer) Write(blockWithTrailer []byte) (n int, err error) {
 func (w *Writer) writeBlock(
 	b []byte, compression Compression, blockBuf *blockBuf,
 ) (BlockHandle, error) {
-	b = compressAndChecksum(b, compression, blockBuf)
+	b = compressAndChecksumWithLevel(b, compression, w.zstdBetter, blockBuf)
 	return w.writeCompressedBlock(b, blockBuf.tmp[:])
 }
 
@@ -2038,6 +2045,9 @@ func (w *Writer) Close() (err error) {
 
 	{
 		userProps := make(map[string]string)
+		if w.recordBlockSizeProperty && w.blockSize > 0 {
+			userProps["gtron.block_size"] = strconv.Itoa(w.blockSize)
+		}
 		for i := range w.propCollectors {
 			if err := w.propCollectors[i].Finish(userProps); err != nil {
 				return err
@@ -2211,6 +2221,8 @@ func NewWriter(writable objstorage.Writable, o WriterOptions, extraOpts ...Write
 		split:                   o.Comparer.Split,
 		formatKey:               o.Comparer.FormatKey,
 		compression:             o.Compression,
+		zstdBetter:              o.ZstdBetterCompression,
+		recordBlockSizeProperty: o.RecordBlockSizeProperty,
 		separator:               o.Comparer.Separator,
 		successor:               o.Comparer.Successor,
 		tableFormat:             o.TableFormat,
@@ -2238,7 +2250,7 @@ func NewWriter(writable objstorage.Writable, o WriterOptions, extraOpts ...Write
 		w.shortAttributeExtractor = o.ShortAttributeExtractor
 		w.requiredInPlaceValueBound = o.RequiredInPlaceValueBound
 		w.valueBlockWriter = newValueBlockWriter(
-			w.blockSize, w.blockSizeThreshold, w.compression, w.checksumType, func(compressedSize int) {
+			w.blockSize, w.blockSizeThreshold, w.compression, w.zstdBetter, w.checksumType, func(compressedSize int) {
 				w.coordination.sizeEstimate.dataBlockCompressed(compressedSize, 0)
 			})
 	}

@@ -564,6 +564,77 @@ func (t *historyTxTable) Bounds(from, to uint64) (uint64, uint64, error) {
 	b, err := t.bound(to, true)
 	return a, b, err
 }
+
+// IterateRange streams every chronological transaction run with tx in [fromTx, toTx].
+// It works seamlessly on both inline (<=256 KiB) and sparse (>256 KiB) GTTRUN11 directories.
+func (t *historyTxTable) IterateRange(fromTx, toTx uint64, fn func(historyTxRun) (bool, error)) error {
+	if t == nil {
+		return errors.New("snapshots: missing transaction table")
+	}
+	if fromTx > toTx {
+		return errors.New("snapshots: inverted transaction range")
+	}
+	total := t.pageCount()
+	if total == 0 || toTx < t.from || fromTx > t.to {
+		return nil
+	}
+	startPage := uint64(0)
+	if len(t.pages) > 0 {
+		i := sort.Search(len(t.pages), func(i int) bool { return t.pages[i].firstTx > fromTx }) - 1
+		if i > 0 {
+			startPage = uint64(i)
+		}
+	} else if len(t.sparse) > 0 {
+		sb := sort.Search(len(t.sparse), func(i int) bool { return t.sparse[i].firstTx > fromTx }) - 1
+		if sb >= 0 {
+			blockStart := uint64(t.sparse[sb].page)
+			count := min(historyTxSparseStride, total-blockStart)
+			var dirBuf [historyTxSparseStride * historyTxEntrySize]byte
+			rawDir := dirBuf[:count*historyTxEntrySize]
+			if _, err := t.r.ReadAt(rawDir, int64(t.prefix+t.dataLen+blockStart*historyTxEntrySize)); err != nil {
+				return err
+			}
+			local := sort.Search(int(count), func(i int) bool {
+				return binary.BigEndian.Uint64(rawDir[i*32:i*32+8]) > fromTx
+			}) - 1
+			if local > 0 {
+				startPage = blockStart + uint64(local)
+			} else {
+				startPage = blockStart
+			}
+		}
+	}
+	for pageIdx := startPage; pageIdx < total; pageIdx++ {
+		runs, err := t.page(int(pageIdx))
+		if err != nil {
+			return err
+		}
+		if len(runs) == 0 {
+			continue
+		}
+		if runs[0].tx > toTx {
+			return nil
+		}
+		startRun := 0
+		if pageIdx == startPage && runs[0].tx < fromTx {
+			startRun = sort.Search(len(runs), func(j int) bool { return runs[j].tx >= fromTx })
+		}
+		for j := startRun; j < len(runs); j++ {
+			r := runs[j]
+			if r.tx > toTx {
+				return nil
+			}
+			if r.tx < fromTx {
+				continue
+			}
+			cont, err := fn(r)
+			if err != nil || !cont {
+				return err
+			}
+		}
+	}
+	return nil
+}
 func (t *historyTxTable) Check() error {
 	if len(t.pages) > 0 {
 		for i := range t.pages {

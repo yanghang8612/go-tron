@@ -71,6 +71,14 @@ type HistoryCompactionResult struct {
 	// V9/V10 state-domain-change accessor directly to V12.
 	AccessorsUpgradedV12 bool
 	AccessorUpgradeV12   HistoryAccessorV12UpgradeResult
+	// V12IndexesPruned reports that an idle/gated pass pruned redundant .idx
+	// companions from V11/V12 self-indexed state-domain-change segments.
+	V12IndexesPruned bool
+	V12IndexPrune    HistoryV12IndexPruneResult
+	// RoutingUpgradedV2 reports that an idle/gated pass upgraded a legacy
+	// uncompressed routing shard directly to compact V2/V3.
+	RoutingUpgradedV2 bool
+	RoutingUpgradeV2  RoutingV2UpgradeResult
 	// MergePasses is one for CompactHistoryDomain. Runner summaries may drain
 	// multiple ready ranges and aggregate every emitted output for work metrics.
 	MergePasses       int
@@ -1144,19 +1152,24 @@ func historyCompactionCandidates(manifest *Manifest, cfg DomainCfg) []historyCom
 			continue
 		}
 		var companions []SegmentRef
-		if cfg.HasHistoryInvertedIndex {
-			idxRef, ok := cfg.HistoryIndexRef(manifest, ref)
-			if !ok {
-				continue
-			}
-			companions = append(companions, idxRef)
-		}
+		var accessorRef SegmentRef
+		var hasAccessor bool
 		if cfg.HasHistoryAccessor {
-			accessorRef, ok := cfg.HistoryAccessorRef(manifest, ref)
-			if !ok {
+			accessorRef, hasAccessor = cfg.HistoryAccessorRef(manifest, ref)
+			if !hasAccessor {
 				continue
 			}
 			companions = append(companions, accessorRef)
+		}
+		if cfg.HasHistoryInvertedIndex {
+			idxRef, ok := cfg.HistoryIndexRef(manifest, ref)
+			if !ok {
+				if !(hasAccessor && accessorRef.SelfIndexed) {
+					continue
+				}
+			} else {
+				companions = append(companions, idxRef)
+			}
 		}
 		out = append(out, historyCompactionCandidate{
 			history:    ref,
@@ -1180,41 +1193,52 @@ func historySegmentsAreContiguous(prev, next SegmentRef) bool {
 }
 
 func deleteObsoleteHistoryCompactionFiles(dir string, candidates []historyCompactionCandidate, newRefs []SegmentRef) error {
-	return deleteObsoleteHistoryCompactionFilesWithSync(dir, candidates, newRefs, syncSnapshotDir)
+	_, err := deleteObsoleteHistoryCompactionFilesWithSyncAndReport(dir, candidates, newRefs, syncSnapshotDir)
+	return err
+}
+
+func deleteObsoleteHistoryCompactionFilesTracked(dir string, candidates []historyCompactionCandidate, newRefs []SegmentRef) (map[string]uint64, error) {
+	return deleteObsoleteHistoryCompactionFilesWithSyncAndReport(dir, candidates, newRefs, syncSnapshotDir)
 }
 
 func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []historyCompactionCandidate, newRefs []SegmentRef, syncDir func(string) error) error {
+	_, err := deleteObsoleteHistoryCompactionFilesWithSyncAndReport(dir, candidates, newRefs, syncDir)
+	return err
+}
+
+func deleteObsoleteHistoryCompactionFilesWithSyncAndReport(dir string, candidates []historyCompactionCandidate, newRefs []SegmentRef, syncDir func(string) error) (map[string]uint64, error) {
 	if syncDir == nil {
 		syncDir = syncSnapshotDir
 	}
+	unlinkedBytes := make(map[string]uint64)
 	binding, staging := historyStagingRetentionFor(dir)
 	if staging && !binding.isReady() {
-		return nil
+		return unlinkedBytes, nil
 	}
 	// Fast non-blocking probe: avoid Phase 1 full-catalog strict leaf validation
 	// when a reader already holds a history read lease.
 	probeRelease, ok := tryHistoryRetirement()
 	if !ok {
-		return nil // retired metadata retains the files for a later GC pass
+		return unlinkedBytes, nil // retired metadata retains the files for a later GC pass
 	}
 	probeRelease()
 
 	canonRoot, err := resolveSnapshotRootStrict(dir)
 	if err != nil {
-		return err
+		return unlinkedBytes, err
 	}
 	if !staging && historyStagingColdRetentionActive(canonRoot) {
-		return nil
+		return unlinkedBytes, nil
 	}
 	rootInfo, rootErr := os.Lstat(canonRoot)
 	if rootErr != nil {
-		return rootErr
+		return unlinkedBytes, rootErr
 	}
 	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("snapshots: snapshot root %q is not a physical directory", canonRoot)
+		return unlinkedBytes, fmt.Errorf("snapshots: snapshot root %q is not a physical directory", canonRoot)
 	}
 	if hasPendingSnapshotBuild(canonRoot) {
-		return nil
+		return unlinkedBytes, nil
 	}
 	// Phase 1 (outside historyReadLeaseGate & manifestPublicationMu):
 	// Perform strict full-catalog leaf validation (preserving R11-P1-03 active
@@ -1226,10 +1250,10 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 		operation:            "compaction cleanup",
 	})
 	if err != nil {
-		return err
+		return unlinkedBytes, err
 	}
 	if stale {
-		return nil
+		return unlinkedBytes, nil
 	}
 
 	// Phase 2: acquire locks in established acyclic order (binding.mu ->
@@ -1239,24 +1263,24 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 		binding.mu.Lock()
 		defer binding.mu.Unlock()
 		if !binding.ready {
-			return nil
+			return unlinkedBytes, nil
 		}
 	}
 	release, ok := tryHistoryRetirement()
 	if !ok {
-		return nil // retired metadata retains the files for a later GC pass
+		return unlinkedBytes, nil // retired metadata retains the files for a later GC pass
 	}
 	defer release()
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
 	if !staging && historyStagingColdRetentionActive(canonRoot) {
-		return nil
+		return unlinkedBytes, nil
 	}
 	if curCanon, rErr := resolveSnapshotRootStrict(dir); rErr != nil || curCanon != canonRoot {
-		return nil
+		return unlinkedBytes, nil
 	}
 	if curRoot, rErr := os.Lstat(canonRoot); rErr != nil || !curRoot.IsDir() || curRoot.Mode()&os.ModeSymlink != 0 || !os.SameFile(rootInfo, curRoot) {
-		return nil
+		return unlinkedBytes, nil
 	}
 	// Capture candidate physical paths and original fingerprints BEFORE syncDir
 	// so a same-size replacement or external tier symlink redirect occurring
@@ -1278,7 +1302,7 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 			}
 			normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
 			if pathErr != nil {
-				return fmt.Errorf("snapshots: validate obsolete segment %q before sync: %w", ref.Path, pathErr)
+				return unlinkedBytes, fmt.Errorf("snapshots: validate obsolete segment %q before sync: %w", ref.Path, pathErr)
 			}
 			info, statErr := os.Lstat(physPath)
 			if os.IsNotExist(statErr) {
@@ -1286,7 +1310,7 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 				continue
 			}
 			if statErr != nil {
-				return fmt.Errorf("snapshots: stat obsolete segment %q before sync: %w", ref.Path, statErr)
+				return unlinkedBytes, fmt.Errorf("snapshots: stat obsolete segment %q before sync: %w", ref.Path, statErr)
 			}
 			if !info.Mode().IsRegular() || (ref.Size > 0 && uint64(info.Size()) != ref.Size) {
 				preSyncTargets[ref.Path] = preSyncTarget{normRel: normRel, physPath: physPath, exists: false}
@@ -1302,23 +1326,23 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 	}
 
 	if err := syncDir(canonRoot); err != nil {
-		return err
+		return unlinkedBytes, err
 	}
 	if err := syncPublishedSnapshotManifestsDir(canonRoot); err != nil {
-		return fmt.Errorf("snapshots: sync published manifests before compaction cleanup: %w", err)
+		return unlinkedBytes, fmt.Errorf("snapshots: sync published manifests before compaction cleanup: %w", err)
 	}
 	if curCanon, rErr := resolveSnapshotRootStrict(dir); rErr != nil || curCanon != canonRoot {
-		return nil
+		return unlinkedBytes, nil
 	}
 	if curRoot, rErr := os.Lstat(canonRoot); rErr != nil || !curRoot.IsDir() || curRoot.Mode()&os.ModeSymlink != 0 || !os.SameFile(rootInfo, curRoot) {
-		return nil
+		return unlinkedBytes, nil
 	}
 	if hasPendingSnapshotBuild(canonRoot) {
-		return nil
+		return unlinkedBytes, nil
 	}
 	if valid, needFallback := verifyRetirementProtectionValidLocked(canonRoot, prot); !valid {
 		if !needFallback {
-			return nil
+			return unlinkedBytes, nil
 		}
 		fallbackProt, fallbackStale, fallbackErr := prepareRetirementProtection(canonRoot, retirementPrepareOptions{
 			extraActive:          newRefs,
@@ -1326,10 +1350,10 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 			operation:            "compaction cleanup",
 		})
 		if fallbackErr != nil {
-			return fallbackErr
+			return unlinkedBytes, fallbackErr
 		}
 		if fallbackStale || fallbackProt.batchSnap.prodRawDigest != prot.batchSnap.prodRawDigest {
-			return nil
+			return unlinkedBytes, nil
 		}
 		prot = fallbackProt
 	}
@@ -1479,6 +1503,7 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 					}
 					if removed && unlinked {
 						recordDeletedDirs(normRel, physPath)
+						unlinkedBytes[ref.Path] = uint64(afterSyncInfo.Size())
 					}
 					return nil
 				}
@@ -1494,6 +1519,7 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 					}
 					return fmt.Errorf("snapshots: remove obsolete segment %q: %w", ref.Path, err)
 				}
+				unlinkedBytes[ref.Path] = uint64(afterSyncInfo.Size())
 				return nil
 			}(); err != nil {
 				loopErr = err
@@ -1504,11 +1530,11 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 	if _, syncErr := flushDeletedDirsWithSyncTracking(canonRoot, deletedDirs, deletedDirInfos, syncDir); syncErr != nil {
 		wrappedSync := fmt.Errorf("snapshots: sync compaction cleanup directory: %w", syncErr)
 		if loopErr != nil {
-			return errors.Join(loopErr, wrappedSync)
+			return unlinkedBytes, errors.Join(loopErr, wrappedSync)
 		}
-		return wrappedSync
+		return unlinkedBytes, wrappedSync
 	}
-	return loopErr
+	return unlinkedBytes, loopErr
 }
 
 func nonZeroSegmentRefs(refs ...SegmentRef) []SegmentRef {

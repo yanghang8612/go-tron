@@ -644,13 +644,13 @@ func verifyManifestStateDomainHistorySidecarsContext(ctx context.Context, dir st
 		if !ok || ref.Kind != SegmentHistory || !cfg.IsHistoryBinarySegmentPath(ref.Path) {
 			continue
 		}
-		idxRef, ok := cfg.HistoryIndexRef(manifest, ref)
-		if !ok {
-			return fmt.Errorf("snapshots: binary %s history %q missing required index %q", cfg.Dataset, ref.Path, cfg.HistoryIndexPathFor(ref.Path))
-		}
 		accessorRef, ok := cfg.HistoryAccessorRef(manifest, ref)
 		if !ok {
 			return fmt.Errorf("snapshots: binary %s history %q missing required accessor %q", cfg.Dataset, ref.Path, cfg.HistoryAccessorPathFor(ref.Path))
+		}
+		idxRef, hasIdx := cfg.HistoryIndexRef(manifest, ref)
+		if !hasIdx && !accessorRef.SelfIndexed {
+			return fmt.Errorf("snapshots: binary %s history %q missing required index %q", cfg.Dataset, ref.Path, cfg.HistoryIndexPathFor(ref.Path))
 		}
 		if verifier != nil {
 			if err := verifier(ctx, dir, manifest, ref); err != nil {

@@ -171,16 +171,63 @@ func repairCopyBoundary(ctx context.Context, e repairExecution, boundary *snapsh
 	return refs, nil
 }
 
+func groupRepairHistoryRefs(refs []snapshots.SegmentRef) ([][]snapshots.SegmentRef, error) {
+	if len(refs) == 0 {
+		return nil, errors.New("repair: empty history refs")
+	}
+	byRange := make(map[[2]uint64][]snapshots.SegmentRef)
+	var order [][2]uint64
+	for _, ref := range refs {
+		k := [2]uint64{ref.FromTxNum, ref.ToTxNum}
+		if _, seen := byRange[k]; !seen {
+			order = append(order, k)
+		}
+		byRange[k] = append(byRange[k], ref)
+	}
+	groups := make([][]snapshots.SegmentRef, 0, len(order))
+	for _, k := range order {
+		grp := byRange[k]
+		var hasHistory, hasIndex, hasAccessor, selfIndexed bool
+		for _, ref := range grp {
+			switch ref.Kind {
+			case snapshots.SegmentHistory:
+				if hasHistory {
+					return nil, errors.New("repair: duplicate history segment in group")
+				}
+				hasHistory = true
+			case snapshots.SegmentInverted:
+				if hasIndex {
+					return nil, errors.New("repair: duplicate inverted index in group")
+				}
+				hasIndex = true
+			case snapshots.SegmentAccessor:
+				if hasAccessor {
+					return nil, errors.New("repair: duplicate accessor in group")
+				}
+				hasAccessor = true
+				selfIndexed = ref.SelfIndexed
+			default:
+				return nil, fmt.Errorf("repair: unexpected segment kind %q in history group", ref.Kind)
+			}
+		}
+		if !hasHistory || !hasAccessor || (!hasIndex && !selfIndexed) {
+			return nil, errors.New("repair: incomplete history trio or self-indexed pair")
+		}
+		groups = append(groups, grp)
+	}
+	return groups, nil
+}
+
 func repairVerifyNewRefs(ctx context.Context, dir string, manifest *snapshots.Manifest, refs []snapshots.SegmentRef, workers int) error {
-	if len(refs) == 0 || len(refs)%3 != 0 {
+	groups, err := groupRepairHistoryRefs(refs)
+	if err != nil {
 		return errors.New("repair: incomplete replacement trios")
 	}
 	if manifest == nil {
 		return errors.New("repair: replacement manifest missing")
 	}
-	_, err := repairParallelOrdered(ctx, workers, len(refs)/3, func(workCtx context.Context, index int) (struct{}, error) {
-		trio := refs[index*3 : (index+1)*3]
-		return struct{}{}, snapshots.AuthenticateOfflineHistoryRepairTrios(workCtx, dir, trio)
+	_, err = repairParallelOrdered(ctx, workers, len(groups), func(workCtx context.Context, index int) (struct{}, error) {
+		return struct{}{}, snapshots.AuthenticateOfflineHistoryRepairTrios(workCtx, dir, groups[index])
 	})
 	if err != nil {
 		return fmt.Errorf("repair: replacement trio authentication: %w", err)

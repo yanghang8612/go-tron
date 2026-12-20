@@ -630,6 +630,9 @@ func buildEventLogVersionFromReader(reader rawdb.EventLogReader, dir, relPath st
 
 func buildEventLogVersionFromReaderWithScope(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, version uint32, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	switch version {
+	case EventLogSegmentV7Version:
+		ref, _, _, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, relPath, fromBlock, toBlock, EventLogSegmentV7Version, eventLogPayloadWorkers(), ownerScope)
+		return ref, err
 	case EventLogSegmentV6Version:
 		ref, _, _, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, relPath, fromBlock, toBlock, EventLogSegmentV6Version, eventLogPayloadWorkers(), ownerScope)
 		return ref, err
@@ -708,7 +711,7 @@ func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, di
 	sort.Strings(topicKeys)
 	var topicIDs map[string]uint64
 	var topicValueKeys []string
-	if version == EventLogSegmentV6Version {
+	if version >= EventLogSegmentV6Version {
 		seenHashes := make(map[string]struct{}, len(topicKeys))
 		topicValueKeys = make([]string, 0, len(topicKeys))
 		for _, key := range topicKeys {
@@ -746,7 +749,12 @@ func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, di
 	defer func() { _ = payloadData.Close(); _ = os.Remove(payloadName) }()
 
 	rowFrameRows := uint64(eventLogV3RowFrameRows)
-	if version >= EventLogSegmentV5Version {
+	payloadTarget := uint64(eventLogV3PayloadTarget)
+	switch {
+	case version == EventLogSegmentV7Version:
+		rowFrameRows = eventLogV7RowFrameRows
+		payloadTarget = eventLogV7PayloadTarget
+	case version >= EventLogSegmentV5Version:
 		rowFrameRows = eventLogV5RowFrameRows
 	}
 	rowFrames, payloadFrames, addressPostings, topicPostings, err := writeEventLogV3FramesWithVersion(reader, fromBlock, toBlock, rowCount, version, rowFrameRows, blockIDs, txHashes, addressIDs, topicIDs, addresses, topics, rowData, payloadData, workers)
@@ -755,7 +763,7 @@ func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, di
 	}
 	var addressLookup, topicLookup eventLogLookupAny
 	switch version {
-	case EventLogSegmentV6Version:
+	case EventLogSegmentV6Version, EventLogSegmentV7Version:
 		addressLookup, err = buildEventLogLookupV5(leafDir, "event-log-v6-address", eventLogAddressLookupKeySize, addressPostings)
 		if err != nil {
 			return SegmentRef{}, nil, nil, err
@@ -802,7 +810,7 @@ func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, di
 	if err != nil {
 		return SegmentRef{}, nil, nil, err
 	}
-	h := eventLogV3Header{fromBlock: fromBlock, toBlock: toBlock, rowCount: rowCount, rowFrameRows: rowFrameRows, payloadTarget: eventLogV3PayloadTarget}
+	h := eventLogV3Header{fromBlock: fromBlock, toBlock: toBlock, rowCount: rowCount, rowFrameRows: rowFrameRows, payloadTarget: payloadTarget}
 	h.blockDictOffset, h.blockDictLength = eventLogV3HeaderSize, blockDictLength
 	h.txDictOffset, h.txDictLength = h.blockDictOffset+h.blockDictLength, txDictLength
 	h.rowDirOffset, h.rowDirLength = h.txDictOffset+h.txDictLength, rowDirLength
@@ -937,21 +945,27 @@ func validateEventLogV3SourceRow(row EventLog, fromBlock, toBlock uint64) error 
 }
 
 type eventLogV3PayloadWriter struct {
-	file     *os.File
-	buf      []byte
-	frames   []eventLogV3Frame
-	rows     uint32
-	workers  int
-	pipeline *cdcCompressionPipeline
-	pending  []eventLogPayloadPending
-	encode   cdcEncodeFunc
+	file       *os.File
+	buf        []byte
+	target     int
+	betterZstd bool
+	frames     []eventLogV3Frame
+	rows       uint32
+	workers    int
+	pipeline   *cdcCompressionPipeline
+	pending    []eventLogPayloadPending
+	encode     cdcEncodeFunc
 }
 
 func (w *eventLogV3PayloadWriter) add(firstRow uint64, raw []byte) (frame, offset uint64, err error) {
 	if uint64(len(raw)) > math.MaxUint32 {
 		return 0, 0, fmt.Errorf("snapshots: V4 protobuf payload length %d exceeds uint32 frame limit", len(raw))
 	}
-	if w.rows > 0 && len(w.buf)+len(raw) > eventLogV3PayloadTarget {
+	target := w.target
+	if target <= 0 {
+		target = eventLogV3PayloadTarget
+	}
+	if w.rows > 0 && len(w.buf)+len(raw) > target {
 		if err := w.flush(firstRow - uint64(w.rows)); err != nil {
 			return 0, 0, err
 		}
@@ -970,7 +984,15 @@ func (w *eventLogV3PayloadWriter) flush(firstRow uint64) error {
 }
 
 func (w *eventLogV3PayloadWriter) flushSerial(firstRow uint64) error {
-	enc, _, err := cbCodec()
+	var enc interface {
+		EncodeAll([]byte, []byte) []byte
+	}
+	var err error
+	if w.betterZstd {
+		enc, _, err = cbBetterCodec()
+	} else {
+		enc, _, err = cbCodec()
+	}
 	if err != nil {
 		return err
 	}
@@ -995,7 +1017,13 @@ func writeEventLogV3FramesWithVersion(reader rawdb.EventLogReader, fromBlock, to
 	var rowFrames []eventLogV3Frame
 	rowBuf := make([]eventLogV3Row, 0, int(rowFrameRows))
 	var topicArena []uint64
-	payload := newEventLogV3PayloadWriter(payloadData, workers)
+	payloadTarget := eventLogV3PayloadTarget
+	betterZstd := false
+	if version == EventLogSegmentV7Version {
+		payloadTarget = eventLogV7PayloadTarget
+		betterZstd = true
+	}
+	payload := newEventLogV3PayloadWriterWithOptions(payloadData, workers, payloadTarget, betterZstd)
 	defer payload.close()
 	addressPostings := make(map[string][]uint64, len(addressCounts))
 	topicPostings := make(map[string][]uint64, len(topicCounts))
@@ -1010,12 +1038,29 @@ func writeEventLogV3FramesWithVersion(reader rawdb.EventLogReader, fromBlock, to
 		if len(rowBuf) == 0 {
 			return nil
 		}
-		raw := encodeEventLogV3Rows(rowBuf)
+		var raw []byte
+		if version == EventLogSegmentV7Version {
+			var encErr error
+			raw, encErr = encodeEventLogV7Rows(rowBuf)
+			if encErr != nil {
+				return encErr
+			}
+		} else {
+			raw = encodeEventLogV3Rows(rowBuf)
+		}
 		if version >= EventLogSegmentV5Version {
 			if len(raw) >= int(eventLogV5FrameStoredRaw) {
 				return errors.New("snapshots: V5 row frame exceeds uint32 length limit")
 			}
-			enc, _, err := cbCodec()
+			var enc interface {
+				EncodeAll([]byte, []byte) []byte
+			}
+			var err error
+			if version == EventLogSegmentV7Version {
+				enc, _, err = cbBetterCodec()
+			} else {
+				enc, _, err = cbCodec()
+			}
 			if err != nil {
 				return err
 			}
@@ -1069,11 +1114,17 @@ func writeEventLogV3FramesWithVersion(reader rawdb.EventLogReader, fromBlock, to
 		if !ok {
 			return false, fmt.Errorf("snapshots: missing V3 address dictionary entry %x", row.Address)
 		}
-		// The payload projection keeps data and unknown fields. Copying address,
-		// topics and data through proto.Clone only to discard the dictionaries
-		// wastes allocation and CPU for every log. Marshal does not mutate them.
-		logCopy := eventLogPayloadProjection(row.Log)
-		raw, err := proto.Marshal(logCopy)
+		var raw []byte
+		var err error
+		if version == EventLogSegmentV7Version {
+			raw, err = encodeEventLogV7Payload(row.Log)
+		} else {
+			// The payload projection keeps data and unknown fields. Copying address,
+			// topics and data through proto.Clone only to discard the dictionaries
+			// wastes allocation and CPU for every log. Marshal does not mutate them.
+			logCopy := eventLogPayloadProjection(row.Log)
+			raw, err = proto.Marshal(logCopy)
+		}
 		if err != nil {
 			return false, err
 		}
@@ -1104,7 +1155,7 @@ func writeEventLogV3FramesWithVersion(reader rawdb.EventLogReader, fromBlock, to
 			copy(topic[:], rawTopic)
 			key := string(eventLogTopicLookupKey(uint64(position), topic))
 			dictKey := key
-			if version == EventLogSegmentV6Version {
+			if version >= EventLogSegmentV6Version {
 				dictKey = string(topic[:])
 			}
 			topicID, ok := topicIDs[dictKey]
@@ -1502,6 +1553,8 @@ func writeEventLogV3LookupV2(w *os.File, sectionOffset uint64, b *eventLogV3Look
 func writeEventLogV3HeaderWithVersion(w io.Writer, version uint32, h eventLogV3Header) error {
 	var raw [eventLogV3HeaderSize]byte
 	switch version {
+	case EventLogSegmentV7Version:
+		copy(raw[:8], eventLogMagicV7[:])
 	case EventLogSegmentV6Version:
 		copy(raw[:8], eventLogMagicV6[:])
 	case EventLogSegmentV5Version:
@@ -1534,10 +1587,15 @@ func validateEventLogV3Header(ref SegmentRef, version uint32, h eventLogV3Header
 		return fmt.Errorf("snapshots: V%d event log %q range [%d,%d], want [%d,%d]", version, ref.Path, h.fromBlock, h.toBlock, ref.FromTxNum, ref.ToTxNum)
 	}
 	wantFrameRows := uint64(eventLogV3RowFrameRows)
-	if version >= EventLogSegmentV5Version {
+	wantPayloadTarget := uint64(eventLogV3PayloadTarget)
+	switch {
+	case version == EventLogSegmentV7Version:
+		wantFrameRows = eventLogV7RowFrameRows
+		wantPayloadTarget = eventLogV7PayloadTarget
+	case version >= EventLogSegmentV5Version:
 		wantFrameRows = eventLogV5RowFrameRows
 	}
-	if h.toBlock < h.fromBlock || h.rowFrameRows != wantFrameRows || h.payloadTarget != eventLogV3PayloadTarget {
+	if h.toBlock < h.fromBlock || h.rowFrameRows != wantFrameRows || h.payloadTarget != wantPayloadTarget {
 		return fmt.Errorf("snapshots: V%d event log %q has unsupported framing", version, ref.Path)
 	}
 	sections := [][2]uint64{{h.blockDictOffset, h.blockDictLength}, {h.txDictOffset, h.txDictLength}, {h.rowDirOffset, h.rowDirLength}, {h.rowDataOffset, h.rowDataLength}, {h.payloadDirOffset, h.payloadDirLength}, {h.payloadDataOffset, h.payloadDataLength}, {h.addressIndexOffset, h.addressIndexLength}, {h.topicIndexOffset, h.topicIndexLength}}
@@ -1603,7 +1661,7 @@ func openEventLogV3Reader(file io.ReaderAt, version uint32, h eventLogV3Header, 
 	}
 	wantLookupFormat := eventLogLookupV3Format
 	switch version {
-	case EventLogSegmentV6Version:
+	case EventLogSegmentV6Version, EventLogSegmentV7Version:
 		wantLookupFormat = eventLogLookupV5Format
 	case EventLogSegmentV5Version:
 		wantLookupFormat = eventLogLookupV4Format
@@ -1781,7 +1839,15 @@ func (s *EventLogSegment) decodeEventLogV3RowFrameOffLock(frameIndex, frameRows 
 	if crc32.ChecksumIEEE(raw) != frame.checksum {
 		return nil, 0, fmt.Errorf("snapshots: V%d row frame %d checksum mismatch", s.v3.version, frameIndex)
 	}
-	rows, topicSlabBytes, err := decodeEventLogV3Rows(raw, int(frame.rowCount))
+	var (
+		rows           []eventLogV3Row
+		topicSlabBytes int
+	)
+	if s.v3.version == EventLogSegmentV7Version {
+		rows, topicSlabBytes, err = decodeEventLogV7Rows(raw, int(frame.rowCount))
+	} else {
+		rows, topicSlabBytes, err = decodeEventLogV3Rows(raw, int(frame.rowCount))
+	}
 	if err != nil {
 		return nil, 0, fmt.Errorf("snapshots: V%d row frame %d: %w", s.v3.version, frameIndex, err)
 	}
@@ -2210,8 +2276,14 @@ func (s *EventLogSegment) materializeEventLogV3WithTopics(row eventLogV3Row, res
 		return EventLog{}, errors.New("snapshots: V4 payload slice outside frame")
 	}
 	var log corepb.TransactionInfo_Log
-	if err := proto.Unmarshal(decoded[row.payloadOffset:end], &log); err != nil {
-		return EventLog{}, err
+	if s.v3.version == EventLogSegmentV7Version {
+		if err := decodeEventLogV7Payload(decoded[row.payloadOffset:end], &log); err != nil {
+			return EventLog{}, err
+		}
+	} else {
+		if err := proto.Unmarshal(decoded[row.payloadOffset:end], &log); err != nil {
+			return EventLog{}, err
+		}
 	}
 	log.Address = eventLogV3PayloadAddress(address)
 	if len(log.Topics) != 0 {
@@ -3538,7 +3610,7 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 	var topicPositions []uint64
 	var topicCounts4 [][4]uint64
 	var topicExtraCounts map[eventLogV6UnifiedTopicPosKey]uint64
-	if reader.version == EventLogSegmentV6Version {
+	if reader.version >= EventLogSegmentV6Version {
 		topicCounts4 = make([][4]uint64, int(reader.topicCount))
 	} else {
 		topicCounts = make([]uint64, int(reader.topicCount))
@@ -3582,7 +3654,7 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 			if topicID >= reader.topicCount {
 				return fmt.Errorf("snapshots: V4 event log %q row %d topic dictionary id outside bounds", ref.Path, i)
 			}
-			if reader.version == EventLogSegmentV6Version {
+			if reader.version >= EventLogSegmentV6Version {
 				if position < 4 {
 					if topicCounts4[topicID][position] == math.MaxUint64 {
 						return errors.New("snapshots: V6 topic posting count overflow")
@@ -3634,7 +3706,7 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 	var expectedUnifiedTopics *eventLogV6ExpectedUnifiedTopics
 	var unifiedTopicCursors4 [][4]uint64
 	var unifiedTopicExtraCursors map[eventLogV6UnifiedTopicPosKey]uint64
-	if reader.version == EventLogSegmentV6Version {
+	if reader.version >= EventLogSegmentV6Version {
 		expectedUnifiedTopics, err = allocateEventLogV6UnifiedTopics(topicCounts4, topicExtraCounts)
 		if err != nil {
 			return err
@@ -3671,7 +3743,7 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 		}
 		expectedAddress.rows[addressCursor] = i
 		addressCounts[row.addressID]++
-		if reader.version == EventLogSegmentV6Version {
+		if reader.version >= EventLogSegmentV6Version {
 			for position, topicID := range row.topicIDs {
 				if topicID >= expectedUnifiedTopics.keyCount {
 					return errors.New("snapshots: V6 topic dictionary changed between validation passes")
@@ -3711,7 +3783,7 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 	if !expectedAddress.filled(addressCounts) {
 		return errors.New("snapshots: V4 posting counts changed between validation passes")
 	}
-	if reader.version == EventLogSegmentV6Version {
+	if reader.version >= EventLogSegmentV6Version {
 		for id := range unifiedTopicCursors4 {
 			if unifiedTopicCursors4[id] != expectedUnifiedTopics.ends4[id] {
 				return errors.New("snapshots: V6 topic posting counts changed between validation passes")
@@ -3728,12 +3800,12 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 	postingFillDuration := time.Since(postingFillStarted)
 	lookupStarted := time.Now()
 	switch reader.version {
-	case EventLogSegmentV6Version:
+	case EventLogSegmentV6Version, EventLogSegmentV7Version:
 		if err := checkEventLogLookupV5AddressPostings(file, header.v3.addressIndexOffset, header.v3.addressIndexLength, size, header.rowCount, expectedAddress); err != nil {
-			return fmt.Errorf("snapshots: V6 event log %q: %w", ref.Path, err)
+			return fmt.Errorf("snapshots: V%d event log %q: %w", reader.version, ref.Path, err)
 		}
 		if err := checkEventLogLookupV5UnifiedTopicPostings(file, header.v3.topicIndexOffset, header.v3.topicIndexLength, size, header.rowCount, expectedUnifiedTopics); err != nil {
-			return fmt.Errorf("snapshots: V6 event log %q: %w", ref.Path, err)
+			return fmt.Errorf("snapshots: V%d event log %q: %w", reader.version, ref.Path, err)
 		}
 	case EventLogSegmentV5Version:
 		if err := checkEventLogLookupV4Postings(file, header.v3.addressIndexOffset, header.v3.addressIndexLength, size, eventLogAddressLookupKeySize, header.rowCount, "address", expectedAddress, nil); err != nil {
@@ -3849,8 +3921,14 @@ func (v *eventLogV4PayloadVerifier) verify(rowIndex uint64, row eventLogV3Row) e
 		return errors.New("snapshots: V4 payload slice outside frame")
 	}
 	var log corepb.TransactionInfo_Log
-	if err := proto.Unmarshal(v.decoded[row.payloadOffset:end], &log); err != nil {
-		return err
+	if v.reader.version == EventLogSegmentV7Version {
+		if err := decodeEventLogV7Payload(v.decoded[row.payloadOffset:end], &log); err != nil {
+			return err
+		}
+	} else {
+		if err := proto.Unmarshal(v.decoded[row.payloadOffset:end], &log); err != nil {
+			return err
+		}
 	}
 	if len(log.GetAddress()) != 0 || len(log.GetTopics()) != 0 {
 		return errors.New("snapshots: V4 stripped payload contains address or topics")

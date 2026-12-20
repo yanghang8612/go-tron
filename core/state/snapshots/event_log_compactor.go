@@ -39,6 +39,7 @@ var (
 // into 65k-block V5 main segments + V3 split-block bloom filter sidecars.
 type EventLogCompactionConfig struct {
 	TargetBlocks           uint64
+	TargetVersion          uint32
 	MaxSourceSegments      int
 	MaxSourceMainBytes     uint64
 	MinV5MergeSegments     int
@@ -89,6 +90,9 @@ func (c EventLogCompactionConfig) withDefaults() EventLogCompactionConfig {
 	}
 	if c.MinV5MergeSegments <= 0 {
 		c.MinV5MergeSegments = defaultEventLogCompactionMinV5MergeSegments
+	}
+	if c.TargetVersion == 0 {
+		c.TargetVersion = EventLogSegmentV6Version
 	}
 	return c
 }
@@ -158,6 +162,16 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 		return EventLogCompactionResult{}, errors.New("snapshots: event-log compaction directory is empty")
 	}
 	cfg = cfg.withDefaults()
+	if cfg.TargetVersion != EventLogSegmentV6Version && cfg.TargetVersion != EventLogSegmentV7Version {
+		return EventLogCompactionResult{}, fmt.Errorf("snapshots: unsupported event-log compaction target version %d (want 6 or 7)", cfg.TargetVersion)
+	}
+	if !cfg.DryRun {
+		if pending, jErr := hasPendingHistoryMigrationJournal(dir); jErr != nil {
+			return EventLogCompactionResult{}, jErr
+		} else if pending {
+			return EventLogCompactionResult{}, errPendingHistoryMigrationJournal
+		}
+	}
 	started := time.Now()
 
 	manifest, err := loadProductionManifestReadOnly(dir)
@@ -216,7 +230,7 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 	}()
 	endBuild := beginPendingSnapshotBuild(dir)
 	defer endBuild()
-	v5Ref, idxRef, err := buildAnchoredEventLogCompactPairWithScope(reader, dir, sel.fromBlock, sel.toBlock, sel.sources, EventLogSegmentV6Version, pending)
+	v5Ref, idxRef, err := buildAnchoredEventLogCompactPairWithScope(reader, dir, sel.fromBlock, sel.toBlock, sel.sources, cfg.TargetVersion, pending)
 	if err == nil {
 		pending.PinRefs(v5Ref, idxRef)
 	}
@@ -310,7 +324,15 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 		if err := cfg.VerificationCache.recordTrustedEventLogs(dir, idxRef, []SegmentRef{v5Ref}); err != nil {
 			return buildCommittedResult(0, pendingTrimmed, nil, retryableTrimRefs), fmt.Errorf("snapshots: record compacted event-log verification proof: %w", err)
 		}
-		cfg.VerificationCache.pruneEventLogIndexRecords(sel.replacedIndexes)
+		var obsoleteIndexes []SegmentRef
+		for _, oldIdx := range sel.replacedIndexes {
+			if oldIdx.Path != idxRef.Path {
+				obsoleteIndexes = append(obsoleteIndexes, oldIdx)
+			}
+		}
+		if len(obsoleteIndexes) > 0 {
+			cfg.VerificationCache.pruneEventLogIndexRecords(obsoleteIndexes)
+		}
 	}
 
 	var deletedFiles int
@@ -462,9 +484,15 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 		return v, nil
 	}
 
+	targetVer := cfg.TargetVersion
+	if targetVer == 0 {
+		targetVer = EventLogSegmentV6Version
+	}
+	pairSpanCap := min(cfg.TargetBlocks*2, defaultEventLogCompactionMaxSpan)
+
 	isSettled := func(i int) (bool, error) {
 		ver, err := mainVersion(i)
-		if err != nil || ver < EventLogSegmentV5Version {
+		if err != nil || ver < targetVer {
 			return false, err
 		}
 		overlapping := eventLogRefsForIndex(idxRefs, refs[i])
@@ -482,33 +510,40 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 		return span >= cfg.TargetBlocks || refs[i].Size >= cfg.MaxSourceMainBytes/2, nil
 	}
 
-	isSegmentLegacy := func(i int) (bool, error) {
+	// segmentUpgradeTier classifies segments for PreferLegacy prioritization:
+	//   2 = strictly legacy (< V5 main or missing/non-V3 index), highest priority
+	//   1 = older compact format (< targetVer, e.g. V5->V6 or V5/V6->V7)
+	//   0 = already at targetVer with valid V3 index
+	segmentUpgradeTier := func(i int) (int, error) {
 		ver, err := mainVersion(i)
 		if err != nil {
-			return false, err
+			return 0, err
 		}
 		if ver < EventLogSegmentV5Version {
-			return true, nil
+			return 2, nil
 		}
 		overlapping := eventLogRefsForIndex(idxRefs, refs[i])
 		if len(overlapping) == 0 || !eventLogRangeCoveredByRefs(overlapping, refs[i].FromTxNum, refs[i].ToTxNum) {
-			return true, nil
+			return 2, nil
 		}
 		for _, idx := range overlapping {
 			iVer, err := idxVersion(idx)
 			if err != nil {
-				return false, err
+				return 0, err
 			}
 			if iVer != EventLogIndexV3Version {
-				return true, nil
+				return 2, nil
 			}
 		}
-		return false, nil
+		if ver < targetVer {
+			return 1, nil
+		}
+		return 0, nil
 	}
 
-	finalizeSelection := func(start, end int, requireLegacy bool) (eventLogCompactionSelection, bool, error) {
+	finalizeSelection := func(start, end int, minTier int) (eventLogCompactionSelection, bool, error) {
 		var sumBytes uint64
-		hasLegacy := false
+		maxTier := 0
 		for i := start; i <= end; i++ {
 			sumBytes += refs[i].Size
 			ver, err := mainVersion(i)
@@ -516,7 +551,9 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 				return eventLogCompactionSelection{}, false, err
 			}
 			if ver < EventLogSegmentV5Version {
-				hasLegacy = true
+				maxTier = 2
+			} else if ver < targetVer && maxTier < 1 {
+				maxTier = 1
 			}
 		}
 		fromBlock, toBlock := refs[start].FromTxNum, refs[end].ToTxNum
@@ -527,16 +564,17 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 				return eventLogCompactionSelection{}, false, err
 			}
 			if iVer != EventLogIndexV3Version {
-				hasLegacy = true
+				maxTier = 2
 				break
 			}
 		}
 		if len(overlapping) == 0 || !eventLogRangeCoveredByRefs(overlapping, fromBlock, toBlock) {
-			hasLegacy = true
+			maxTier = 2
 		}
-		if requireLegacy && !hasLegacy {
+		if maxTier < minTier {
 			return eventLogCompactionSelection{}, false, nil
 		}
+		hasLegacy := maxTier > 0
 
 		count := end - start + 1
 		if !hasLegacy {
@@ -566,7 +604,7 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 	}
 
 	if cfg.NewestFirst {
-		selectNewestFirst := func(highIdx, lowIdx int, legacyOnly bool) (eventLogCompactionSelection, bool, error) {
+		selectNewestFirst := func(highIdx, lowIdx int, minTier int) (eventLogCompactionSelection, bool, error) {
 			for end := highIdx; end >= lowIdx; end-- {
 				settled, err := isSettled(end)
 				if err != nil {
@@ -575,14 +613,12 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 				if settled || crossesEndingIndexBoundary(idxRefs, refs[end].ToTxNum) {
 					continue
 				}
-				if legacyOnly {
-					leg, err := isSegmentLegacy(end)
-					if err != nil {
-						return eventLogCompactionSelection{}, false, err
-					}
-					if !leg {
-						continue
-					}
+				endTier, err := segmentUpgradeTier(end)
+				if err != nil {
+					return eventLogCompactionSelection{}, false, err
+				}
+				if minTier > 0 && endTier < minTier {
+					continue
 				}
 				start := end
 				sumBytes := refs[end].Size
@@ -606,14 +642,29 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 					if prevSettled {
 						break
 					}
-					if refs[end].ToTxNum-refs[prev].FromTxNum >= cfg.TargetBlocks {
-						break
+					spanMinusOne := refs[end].ToTxNum - refs[prev].FromTxNum
+					if spanMinusOne >= cfg.TargetBlocks {
+						// Pairwise deadlock escape: ONLY for two already-current
+						// (tier-0) unsettled segments whose combined span exceeds
+						// TargetBlocks (e.g. 38k + 38k > 65k). Legacy/upgrade
+						// segments can already compact individually at count==1
+						// and must respect TargetBlocks around crossing indexes.
+						prevTier, err := segmentUpgradeTier(prev)
+						if err != nil {
+							return eventLogCompactionSelection{}, false, err
+						}
+						if start != end || endTier != 0 || prevTier != 0 || spanMinusOne >= pairSpanCap {
+							break
+						}
 					}
-					if refs[prev].Size > cfg.MaxSourceMainBytes-sumBytes {
+					if sumBytes >= cfg.MaxSourceMainBytes || refs[prev].Size > cfg.MaxSourceMainBytes-sumBytes {
 						break
 					}
 					start = prev
 					sumBytes += refs[prev].Size
+					if spanMinusOne >= cfg.TargetBlocks {
+						break
+					}
 				}
 				for start <= end {
 					fromBlock := refs[start].FromTxNum
@@ -632,7 +683,7 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 				if start > end {
 					continue
 				}
-				if sel, ok, err := finalizeSelection(start, end, legacyOnly); err != nil || ok {
+				if sel, ok, err := finalizeSelection(start, end, minTier); err != nil || ok {
 					return sel, ok, err
 				}
 			}
@@ -646,23 +697,26 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 			})
 			endLimit = pos - 1
 		}
-		runNewestFirstPass := func(legacyOnly bool) (eventLogCompactionSelection, bool, error) {
+		runNewestFirstPass := func(minTier int) (eventLogCompactionSelection, bool, error) {
 			if endLimit >= 0 {
-				if sel, ok, err := selectNewestFirst(endLimit, 0, legacyOnly); err != nil || ok {
+				if sel, ok, err := selectNewestFirst(endLimit, 0, minTier); err != nil || ok {
 					return sel, ok, err
 				}
 			}
 			if endLimit < len(refs)-1 {
-				return selectNewestFirst(len(refs)-1, endLimit+1, legacyOnly)
+				return selectNewestFirst(len(refs)-1, endLimit+1, minTier)
 			}
 			return eventLogCompactionSelection{}, false, nil
 		}
 		if cfg.PreferLegacy {
-			if sel, ok, err := runNewestFirstPass(true); err != nil || ok {
+			if sel, ok, err := runNewestFirstPass(2); err != nil || ok {
+				return sel, ok, err
+			}
+			if sel, ok, err := runNewestFirstPass(1); err != nil || ok {
 				return sel, ok, err
 			}
 		}
-		return runNewestFirstPass(false)
+		return runNewestFirstPass(0)
 	}
 
 	startIdx := 0
@@ -672,7 +726,7 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 		})
 	}
 
-	selectAscending := func(legacyOnly bool) (eventLogCompactionSelection, bool, error) {
+	selectAscending := func(minTier int) (eventLogCompactionSelection, bool, error) {
 		for start := startIdx; start < len(refs); start++ {
 			settled, err := isSettled(start)
 			if err != nil {
@@ -685,14 +739,12 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 			if crossesStartingIndexBoundary(idxRefs, refs[start].FromTxNum) {
 				continue
 			}
-			if legacyOnly {
-				leg, err := isSegmentLegacy(start)
-				if err != nil {
-					return eventLogCompactionSelection{}, false, err
-				}
-				if !leg {
-					continue
-				}
+			startTier, err := segmentUpgradeTier(start)
+			if err != nil {
+				return eventLogCompactionSelection{}, false, err
+			}
+			if minTier > 0 && startTier < minTier {
+				continue
 			}
 			end := start
 			sumBytes := refs[start].Size
@@ -720,14 +772,24 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 				if nextSettled {
 					break
 				}
-				if refs[next].ToTxNum-refs[start].FromTxNum >= cfg.TargetBlocks {
-					break
+				spanMinusOne := refs[next].ToTxNum - refs[start].FromTxNum
+				if spanMinusOne >= cfg.TargetBlocks {
+					nextTier, err := segmentUpgradeTier(next)
+					if err != nil {
+						return eventLogCompactionSelection{}, false, err
+					}
+					if end != start || startTier != 0 || nextTier != 0 || spanMinusOne >= pairSpanCap {
+						break
+					}
 				}
-				if refs[next].Size > cfg.MaxSourceMainBytes-sumBytes {
+				if sumBytes >= cfg.MaxSourceMainBytes || refs[next].Size > cfg.MaxSourceMainBytes-sumBytes {
 					break
 				}
 				end = next
 				sumBytes += refs[next].Size
+				if spanMinusOne >= cfg.TargetBlocks {
+					break
+				}
 			}
 
 			// Trim end if any overlapping index extends past refs[end].ToTxNum.
@@ -748,18 +810,21 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 			if end < start {
 				continue
 			}
-			if sel, ok, err := finalizeSelection(start, end, legacyOnly); err != nil || ok {
+			if sel, ok, err := finalizeSelection(start, end, minTier); err != nil || ok {
 				return sel, ok, err
 			}
 		}
 		return eventLogCompactionSelection{}, false, nil
 	}
 	if cfg.PreferLegacy {
-		if sel, ok, err := selectAscending(true); err != nil || ok {
+		if sel, ok, err := selectAscending(2); err != nil || ok {
+			return sel, ok, err
+		}
+		if sel, ok, err := selectAscending(1); err != nil || ok {
 			return sel, ok, err
 		}
 	}
-	return selectAscending(false)
+	return selectAscending(0)
 }
 
 func crossesStartingIndexBoundary(idxRefs []SegmentRef, fromBlock uint64) bool {
@@ -809,6 +874,8 @@ func eventLogSegmentVersionFast(dir string, ref SegmentRef) (uint32, error) {
 		return EventLogSegmentV5Version, nil
 	case eventLogMagicV6:
 		return EventLogSegmentV6Version, nil
+	case eventLogMagicV7:
+		return EventLogSegmentV7Version, nil
 	default:
 		return 0, fmt.Errorf("snapshots: event log %q has invalid magic", ref.Path)
 	}
@@ -1065,6 +1132,11 @@ func publishEventLogCompactionManifestWithPendingTrimRefs(dir string, sel eventL
 		return nil, 0, nil, err
 	}
 	canonRoot := guard.canonRoot
+	if pending, jErr := hasPendingHistoryMigrationJournal(canonRoot); jErr != nil {
+		return nil, 0, nil, jErr
+	} else if pending {
+		return nil, 0, nil, errPendingHistoryMigrationJournal
+	}
 	current, err := loadProductionManifestReadOnly(canonRoot)
 	if err != nil {
 		return nil, 0, nil, err
@@ -1463,6 +1535,11 @@ func trimUnlinkedEventLogRetiredManifestWithRefsAndRetry(dir string, deletedPath
 		return 0, nil, err
 	}
 	canonRoot := guard.canonRoot
+	if pending, jErr := hasPendingHistoryMigrationJournal(canonRoot); jErr != nil {
+		return 0, nil, jErr
+	} else if pending {
+		return 0, nil, errPendingHistoryMigrationJournal
+	}
 	current, err := loadProductionManifestReadOnly(canonRoot)
 	if err != nil {
 		return 0, nil, err

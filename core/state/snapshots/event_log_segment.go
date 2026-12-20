@@ -29,6 +29,7 @@ const (
 	EventLogSegmentV4Version = 4
 	EventLogSegmentV5Version = 5
 	EventLogSegmentV6Version = 6
+	EventLogSegmentV7Version = 7
 	EventLogIndexVersion     = 2
 
 	eventLogHeaderV1Size    = 8 + 8 + 8 + 8 + 8 + 8
@@ -53,11 +54,12 @@ var (
 	eventLogMagicV4    = [8]byte{'g', 't', 'e', 'v', 'l', 'g', '4', '\n'}
 	eventLogMagicV5    = [8]byte{'g', 't', 'e', 'v', 'l', 'g', '5', '\n'}
 	eventLogMagicV6    = [8]byte{'g', 't', 'e', 'v', 'l', 'g', '6', '\n'}
+	eventLogMagicV7    = [8]byte{'g', 't', 'e', 'v', 'l', 'g', '7', '\n'}
 	eventLogIndexMagic = [8]byte{'g', 't', 'e', 'v', 'l', 'x', '2', '\n'}
 )
 
 func isEventLogCompactSegmentVersion(version uint32) bool {
-	return version == EventLogSegmentV4Version || version == EventLogSegmentV5Version || version == EventLogSegmentV6Version
+	return version == EventLogSegmentV4Version || version == EventLogSegmentV5Version || version == EventLogSegmentV6Version || version == EventLogSegmentV7Version
 }
 
 type EventLogSegment struct {
@@ -4056,7 +4058,7 @@ func readEventLogHeader(r io.Reader) (eventLogHeader, error) {
 		}, nil
 	case eventLogMagicV3:
 		return eventLogHeader{}, errors.New("snapshots: event log V3 is unsupported by the fresh-genesis V4 reader")
-	case eventLogMagicV4, eventLogMagicV5, eventLogMagicV6:
+	case eventLogMagicV4, eventLogMagicV5, eventLogMagicV6, eventLogMagicV7:
 		v3, err := readEventLogV3HeaderRest(r)
 		if err != nil {
 			return eventLogHeader{}, err
@@ -4067,6 +4069,8 @@ func readEventLogHeader(r io.Reader) (eventLogHeader, error) {
 			version = EventLogSegmentV5Version
 		case eventLogMagicV6:
 			version = EventLogSegmentV6Version
+		case eventLogMagicV7:
+			version = EventLogSegmentV7Version
 		}
 		return eventLogHeader{
 			version:    version,

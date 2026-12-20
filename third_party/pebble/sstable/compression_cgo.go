@@ -14,9 +14,11 @@ import (
 )
 
 var (
-	zstdCodecOnce sync.Once
-	zstdEnc       *zstd.Encoder
-	zstdDec       *zstd.Decoder
+	zstdCodecOnce  sync.Once
+	zstdEnc        *zstd.Encoder
+	zstdDec        *zstd.Decoder
+	zstdBetterOnce sync.Once
+	zstdBetterEnc  *zstd.Encoder
 )
 
 func sharedZstdCodec() (*zstd.Encoder, *zstd.Decoder) {
@@ -32,6 +34,17 @@ func sharedZstdCodec() (*zstd.Encoder, *zstd.Decoder) {
 		}
 	})
 	return zstdEnc, zstdDec
+}
+
+func sharedZstdBetterEncoder() *zstd.Encoder {
+	zstdBetterOnce.Do(func() {
+		var err error
+		zstdBetterEnc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBetterCompression))
+		if err != nil {
+			panic(err)
+		}
+	})
+	return zstdBetterEnc
 }
 
 // decodeZstd decompresses b with the Zstandard algorithm.
@@ -50,4 +63,10 @@ func decodeZstd(decodedBuf, b []byte) ([]byte, error) {
 func encodeZstd(compressedBuf []byte, varIntLen int, b []byte) []byte {
 	enc, _ := sharedZstdCodec()
 	return enc.EncodeAll(b, compressedBuf[:varIntLen])
+}
+
+// encodeZstdBetter compresses b with Zstandard at SpeedBetterCompression (~level 6-7),
+// emitting the standard wire-compatible Zstd block format.
+func encodeZstdBetter(compressedBuf []byte, varIntLen int, b []byte) []byte {
+	return sharedZstdBetterEncoder().EncodeAll(b, compressedBuf[:varIntLen])
 }

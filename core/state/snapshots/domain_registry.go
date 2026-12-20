@@ -806,13 +806,13 @@ func VerifyHistorySegmentCompanionChecksumsContext(ctx context.Context, dir stri
 	if !ok || cfg.Dataset != SegmentDatasetStateDomainChange || !cfg.HasHistory || ref.Kind != SegmentHistory || !cfg.IsHistoryBinarySegmentPath(ref.Path) {
 		return fmt.Errorf("snapshots: segment %q has no checksum-only state-domain history verifier", ref.Path)
 	}
-	indexRef, ok := cfg.HistoryIndexRef(manifest, ref)
-	if !ok {
-		return fmt.Errorf("snapshots: binary %s history %q missing required index %q", cfg.Dataset, ref.Path, cfg.HistoryIndexPathFor(ref.Path))
-	}
 	accessorRef, ok := cfg.HistoryAccessorRef(manifest, ref)
 	if !ok {
 		return fmt.Errorf("snapshots: binary %s history %q missing required accessor %q", cfg.Dataset, ref.Path, cfg.HistoryAccessorPathFor(ref.Path))
+	}
+	indexRef, hasIdx := cfg.HistoryIndexRef(manifest, ref)
+	if !hasIdx && !accessorRef.SelfIndexed {
+		return fmt.Errorf("snapshots: binary %s history %q missing required index %q", cfg.Dataset, ref.Path, cfg.HistoryIndexPathFor(ref.Path))
 	}
 	return verifyStateDomainChangeBinaryCompanionChecksumsContext(ctx, dir, ref, indexRef, accessorRef)
 }
@@ -846,22 +846,25 @@ func VerifyHistorySegmentWithCompanionsContext(ctx context.Context, dir string, 
 	}
 	var idxRef SegmentRef
 	var accessorRef SegmentRef
+	var hasAccessor bool
 	var companionRefs []SegmentRef
+	if cfg.HasHistoryAccessor {
+		accessorRef, hasAccessor = cfg.HistoryAccessorRef(manifest, ref)
+		if !hasAccessor {
+			return fmt.Errorf("snapshots: binary %s history %q missing required accessor %q", cfg.Dataset, ref.Path, cfg.HistoryAccessorPathFor(ref.Path))
+		}
+		companionRefs = append(companionRefs, accessorRef)
+	}
 	if cfg.HasHistoryInvertedIndex {
 		var ok bool
 		idxRef, ok = cfg.HistoryIndexRef(manifest, ref)
 		if !ok {
-			return fmt.Errorf("snapshots: binary %s history %q missing required index %q", cfg.Dataset, ref.Path, cfg.HistoryIndexPathFor(ref.Path))
+			if !(hasAccessor && accessorRef.SelfIndexed) {
+				return fmt.Errorf("snapshots: binary %s history %q missing required index %q", cfg.Dataset, ref.Path, cfg.HistoryIndexPathFor(ref.Path))
+			}
+		} else {
+			companionRefs = append(companionRefs, idxRef)
 		}
-		companionRefs = append(companionRefs, idxRef)
-	}
-	if cfg.HasHistoryAccessor {
-		var ok bool
-		accessorRef, ok = cfg.HistoryAccessorRef(manifest, ref)
-		if !ok {
-			return fmt.Errorf("snapshots: binary %s history %q missing required accessor %q", cfg.Dataset, ref.Path, cfg.HistoryAccessorPathFor(ref.Path))
-		}
-		companionRefs = append(companionRefs, accessorRef)
 	}
 	if cfg.Dataset == SegmentDatasetStateDomainChange {
 		if !cfg.HasHistoryInvertedIndex || !cfg.HasHistoryAccessor {

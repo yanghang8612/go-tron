@@ -700,6 +700,9 @@ func validateSnapshotHistoryVerificationRecord(record snapshotHistoryVerificatio
 	}
 	for _, item := range refs {
 		ref := item.ref
+		if item.kind == snapshots.SegmentInverted && ref.Path == "" && record.Accessor.SelfIndexed {
+			continue
+		}
 		if ref.NormalizedDataset() != snapshots.SegmentDatasetStateDomainChange || ref.Kind != item.kind {
 			return fmt.Errorf("%s %q is %s/%s", item.name, ref.Path, ref.NormalizedDataset(), ref.Kind)
 		}
@@ -739,6 +742,18 @@ func snapshotHistoryVerificationRecordForView(manifest *snapshots.Manifest, hist
 	if !ok || !cfg.IsHistoryBinarySegmentPath(history.Path) {
 		return normalizeSnapshotHistoryVerificationRecord(record), bytes, nil
 	}
+	var hasAccessor bool
+	if cfg.HasHistoryAccessor {
+		if companions != nil {
+			record.Accessor, hasAccessor = companions.HistoryAccessorRef(cfg, history)
+		} else {
+			record.Accessor, hasAccessor = cfg.HistoryAccessorRef(manifest, history)
+		}
+		if !hasAccessor {
+			return snapshotHistoryVerificationRecord{}, 0, errors.New("missing history accessor companion")
+		}
+		bytes = addSaturatingUint64(bytes, record.Accessor.Size)
+	}
 	if cfg.HasHistoryInvertedIndex {
 		var found bool
 		if companions != nil {
@@ -747,21 +762,12 @@ func snapshotHistoryVerificationRecordForView(manifest *snapshots.Manifest, hist
 			record.Index, found = cfg.HistoryIndexRef(manifest, history)
 		}
 		if !found {
-			return snapshotHistoryVerificationRecord{}, 0, errors.New("missing history index companion")
-		}
-		bytes = addSaturatingUint64(bytes, record.Index.Size)
-	}
-	if cfg.HasHistoryAccessor {
-		var found bool
-		if companions != nil {
-			record.Accessor, found = companions.HistoryAccessorRef(cfg, history)
+			if !(hasAccessor && record.Accessor.SelfIndexed) {
+				return snapshotHistoryVerificationRecord{}, 0, errors.New("missing history index companion")
+			}
 		} else {
-			record.Accessor, found = cfg.HistoryAccessorRef(manifest, history)
+			bytes = addSaturatingUint64(bytes, record.Index.Size)
 		}
-		if !found {
-			return snapshotHistoryVerificationRecord{}, 0, errors.New("missing history accessor companion")
-		}
-		bytes = addSaturatingUint64(bytes, record.Accessor.Size)
 	}
 	return normalizeSnapshotHistoryVerificationRecord(record), bytes, nil
 }
@@ -789,6 +795,20 @@ func snapshotHistoryVerificationKeyForView(dir string, manifest *snapshots.Manif
 	if !ok || !cfg.IsHistoryBinarySegmentPath(history.Path) {
 		return key, nil
 	}
+	var hasAccessor bool
+	if cfg.HasHistoryAccessor {
+		if companions != nil {
+			key.accessor, hasAccessor = companions.HistoryAccessorRef(cfg, history)
+		} else {
+			key.accessor, hasAccessor = cfg.HistoryAccessorRef(manifest, history)
+		}
+		if !hasAccessor {
+			return snapshotHistoryVerificationKey{}, errors.New("missing history accessor companion")
+		}
+		if key.accessorFile, err = snapshotVerificationFileIdentity(dir, key.accessor); err != nil {
+			return snapshotHistoryVerificationKey{}, fmt.Errorf("history accessor %q: %w", key.accessor.Path, err)
+		}
+	}
 	if cfg.HasHistoryInvertedIndex {
 		var found bool
 		if companions != nil {
@@ -797,24 +817,13 @@ func snapshotHistoryVerificationKeyForView(dir string, manifest *snapshots.Manif
 			key.index, found = cfg.HistoryIndexRef(manifest, history)
 		}
 		if !found {
-			return snapshotHistoryVerificationKey{}, errors.New("missing history index companion")
-		}
-		if key.indexFile, err = snapshotVerificationFileIdentity(dir, key.index); err != nil {
-			return snapshotHistoryVerificationKey{}, fmt.Errorf("history index %q: %w", key.index.Path, err)
-		}
-	}
-	if cfg.HasHistoryAccessor {
-		var found bool
-		if companions != nil {
-			key.accessor, found = companions.HistoryAccessorRef(cfg, history)
+			if !(hasAccessor && key.accessor.SelfIndexed) {
+				return snapshotHistoryVerificationKey{}, errors.New("missing history index companion")
+			}
 		} else {
-			key.accessor, found = cfg.HistoryAccessorRef(manifest, history)
-		}
-		if !found {
-			return snapshotHistoryVerificationKey{}, errors.New("missing history accessor companion")
-		}
-		if key.accessorFile, err = snapshotVerificationFileIdentity(dir, key.accessor); err != nil {
-			return snapshotHistoryVerificationKey{}, fmt.Errorf("history accessor %q: %w", key.accessor.Path, err)
+			if key.indexFile, err = snapshotVerificationFileIdentity(dir, key.index); err != nil {
+				return snapshotHistoryVerificationKey{}, fmt.Errorf("history index %q: %w", key.index.Path, err)
+			}
 		}
 	}
 	return key, nil

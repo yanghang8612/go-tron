@@ -255,6 +255,10 @@ type Options struct {
 	// Offline maintenance should use 1. Zero preserves the normal default.
 	MaxConcurrentCompactions int
 
+	// ErrorIfNotExists refuses to create a new empty database when opening a
+	// writable store (e.g. offline maintenance targeting an existing DB).
+	ErrorIfNotExists bool
+
 	// DiskSpaceRanges enables optional serial SST range estimates. Empty
 	// disables the worker. Estimates use metadata/index blocks, not value
 	// scans; there is no hard per-call IO/time bound. Read-only opens ignore
@@ -275,7 +279,10 @@ func DefaultOptions() Options {
 	}
 }
 
-const defaultMinZstdLevel = 5
+const (
+	defaultMinZstdLevel        = 5
+	defaultZstdLevelBlockBytes = 16 << 10 // 16 KiB Zstd window for L5/L6 cold SSTables
+)
 
 func levelOptions(baseTarget int64) []pebble.LevelOptions {
 	return levelOptionsWithMinZstdLevel(baseTarget, defaultMinZstdLevel)
@@ -288,10 +295,16 @@ func levelOptionsWithMinZstdLevel(baseTarget int64, minZstdLevel int) []pebble.L
 	levels := make([]pebble.LevelOptions, 7)
 	for i := range levels {
 		levels[i].TargetFileSize = baseTarget << i
+		levels[i].RecordBlockSizeProperty = true
 		if i < minZstdLevel {
 			levels[i].Compression = pebble.NoCompression
 		} else {
 			levels[i].Compression = pebble.ZstdCompression
+			levels[i].BlockSize = defaultZstdLevelBlockBytes
+			levels[i].IndexBlockSize = defaultZstdLevelBlockBytes
+			if i == len(levels)-1 {
+				levels[i].ZstdBetterCompression = true
+			}
 		}
 		if i < len(levels)-1 {
 			levels[i].FilterPolicy = bloom.FilterPolicy(10)
@@ -1150,7 +1163,7 @@ func New(file string, cache int, handles int, namespace string, readonly bool, t
 		// option for the state-prefetch reader; ordinary Get ignores them.
 		Levels:           levelOptionsWithMinZstdLevel(tune.TargetFileSizeBytes, tune.MinZstdLevel),
 		ReadOnly:         readonly,
-		ErrorIfNotExists: readonly,
+		ErrorIfNotExists: readonly || tune.ErrorIfNotExists,
 		EventListener: &pebble.EventListener{
 			CompactionBegin: db.onCompactionBegin,
 			CompactionEnd:   db.onCompactionEnd,
@@ -1209,6 +1222,14 @@ func New(file string, cache int, handles int, namespace string, readonly bool, t
 	opt.DisableAutomaticCompactions = tune.DisableAutomaticCompactions
 	if tune.MaxConcurrentCompactions > 0 {
 		opt.MaxConcurrentCompactions = func() int { return tune.MaxConcurrentCompactions }
+	}
+
+	if opt.ErrorIfNotExists {
+		if info, statErr := os.Stat(file); statErr != nil {
+			return nil, statErr
+		} else if !info.IsDir() {
+			return nil, fmt.Errorf("pebbledb: %q is not a directory", file)
+		}
 	}
 
 	// Open the db and recover any potential corruptions

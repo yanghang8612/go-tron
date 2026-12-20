@@ -35,6 +35,7 @@ var sharedAuxKVRoutingMetadata = hashedRoutingMetadataCache{
 var auxKVHistoryRoutingFamily = hashedRoutingFamily{
 	kind:              SegmentAuxiliaryKVHistoryRouting,
 	magic:             auxKVRoutingMagic,
+	compactMagic:      auxKVRoutingMagicV2,
 	keyDomainSepBytes: auxKVRoutingKeyDomainSepBytes,
 	fileStem:          "aux-kv-routing",
 	corruptErr:        errAuxKVRoutingCorrupt,
@@ -565,7 +566,7 @@ func buildAuxKVHistoryRoutingShard(
 	dictBudget uint64,
 	workers int,
 ) (SegmentRef, bool, error) {
-	return auxKVHistoryRoutingFamily.buildShard(ctx, dir, sources, windowMin, windowMax, maxNew, old, dictBudget, workers)
+	return auxKVHistoryRoutingFamily.buildShard(ctx, dir, sources, windowMin, windowMax, maxNew, old, dictBudget, workers, hashedRoutingShardMaxSources)
 }
 
 func CheckAuxKVHistoryRouting(dir string, ref SegmentRef) error {

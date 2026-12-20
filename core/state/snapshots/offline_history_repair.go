@@ -52,8 +52,8 @@ func PlanOfflineHistoryRepairBoundaryBlockSlices(ctx context.Context, dir string
 	}
 	trio := [3]SegmentRef{h, idx, acc}
 	var states [3]historyStagingFileState
-	for i, ref := range trio {
-		states[i], err = historyStagingFileFingerprint(dir, ref)
+	for i := range trio {
+		states[i], err = historyStagingFileFingerprintSlot(dir, trio, i)
 		if err != nil {
 			return nil, err
 		}
@@ -135,15 +135,20 @@ func PlanOfflineHistoryRepair(manifest *Manifest, fromTx, toTx uint64) (*Offline
 		if i > 0 && (histories[i-1].ToTxNum == math.MaxUint64 || h.FromTxNum != histories[i-1].ToTxNum+1) {
 			return nil, errors.New("snapshots: repair sources are not contiguous")
 		}
-		idx, ok := cfg.HistoryIndexRef(manifest, h)
-		if !ok {
-			return nil, errors.New("snapshots: repair source index missing")
-		}
 		acc, ok := cfg.HistoryAccessorRef(manifest, h)
 		if !ok {
 			return nil, errors.New("snapshots: repair source accessor missing")
 		}
-		trio := []SegmentRef{h, idx, acc}
+		idx, hasIdx := cfg.HistoryIndexRef(manifest, h)
+		if !hasIdx && !acc.SelfIndexed {
+			return nil, errors.New("snapshots: repair source index missing")
+		}
+		var trio []SegmentRef
+		if hasIdx {
+			trio = []SegmentRef{h, idx, acc}
+		} else {
+			trio = []SegmentRef{h, acc}
+		}
 		if _, _, _, _, err := historyReferenceTranscodeIdentity(trio); err != nil {
 			return nil, err
 		}
@@ -172,7 +177,7 @@ func PrepareOfflineHistoryRepairManifest(manifest *Manifest, plan *OfflineHistor
 	if !reflect.DeepEqual(expected, plan) {
 		return nil, errors.New("snapshots: offline repair plan differs from current manifest")
 	}
-	if len(replacements) == 0 || len(replacements)%3 != 0 {
+	if len(replacements) == 0 {
 		return nil, errors.New("snapshots: incomplete repair replacement trios")
 	}
 	byRange := make(map[[2]uint64][]SegmentRef)
@@ -185,9 +190,6 @@ func PrepareOfflineHistoryRepairManifest(manifest *Manifest, plan *OfflineHistor
 	}
 	var intervals [][2]uint64
 	for k, trio := range byRange {
-		if len(trio) != 3 {
-			return nil, errors.New("snapshots: incomplete repair replacement trio")
-		}
 		if _, _, _, _, err := historyReferenceTranscodeIdentity(trio); err != nil {
 			return nil, err
 		}
@@ -258,14 +260,18 @@ func CopyStateHistoryReferenceTrioRangeContext(ctx context.Context, dir string, 
 	if fromTx < h.FromTxNum || toTx > h.ToTxNum || toTx < fromTx || !isStateDomainChangeBinarySegmentPath(relPath) {
 		return nil, errors.New("snapshots: invalid offline cold copy range or path")
 	}
-	if relPath == h.Path || cfg.HistoryIndexPathFor(relPath) == idx.Path || cfg.HistoryAccessorPathFor(relPath) == acc.Path {
+	if relPath == h.Path || (idx.Path != "" && cfg.HistoryIndexPathFor(relPath) == idx.Path) || cfg.HistoryAccessorPathFor(relPath) == acc.Path {
 		return nil, errors.New("snapshots: offline copy would overwrite its source")
 	}
-	selection := historyCompactionSelection{fromTxNum: h.FromTxNum, toTxNum: h.ToTxNum, aggregationSteps: 1, candidates: []historyCompactionCandidate{{history: h, companions: []SegmentRef{idx, acc}}}}
+	companions := []SegmentRef{acc}
+	if idx.Path != "" {
+		companions = []SegmentRef{idx, acc}
+	}
+	selection := historyCompactionSelection{fromTxNum: h.FromTxNum, toTxNum: h.ToTxNum, aggregationSteps: 1, candidates: []historyCompactionCandidate{{history: h, companions: companions}}}
 	trio := [3]SegmentRef{h, idx, acc}
 	var states [3]historyStagingFileState
-	for i, ref := range trio {
-		states[i], err = historyStagingFileFingerprint(dir, ref)
+	for i := range trio {
+		states[i], err = historyStagingFileFingerprintSlot(dir, trio, i)
 		if err != nil {
 			return nil, err
 		}
@@ -296,8 +302,8 @@ func CopyStateHistoryReferenceTrioRangeContext(ctx context.Context, dir string, 
 	}
 	newTrio := [3]SegmentRef{nh, ni, na}
 	var newStates [3]historyStagingFileState
-	for i, ref := range newTrio {
-		newStates[i], err = historyStagingFileFingerprint(dir, ref)
+	for i := range newTrio {
+		newStates[i], err = historyStagingFileFingerprintSlot(dir, newTrio, i)
 		if err != nil {
 			return nil, err
 		}
@@ -326,7 +332,7 @@ func CopyStateHistoryReferenceTrioRangeContext(ctx context.Context, dir string, 
 // Use the ordinary cold prover's strong fingerprint cache, so publication
 // authentication can reuse this one complete trio audit without another SHA.
 func offlineHistoryRepairAuthenticatedSource(ctx context.Context, dir string, trio [3]SegmentRef) (source stateDomainChangeBinaryCompactionSource, err error) {
-	p, err := NewHistoryStagingColdProver(dir, NewManifest(trio[0].FromTxNum, trio[0].ToTxNum, trio[:]))
+	p, err := NewHistoryStagingColdProver(dir, NewManifest(trio[0].FromTxNum, trio[0].ToTxNum, historyStagingNonEmptyRefs(trio)))
 	if err != nil {
 		return source, err
 	}

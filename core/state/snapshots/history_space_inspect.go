@@ -576,7 +576,7 @@ func historySpaceTrios(manifest *Manifest) ([]historySpaceTrio, error) {
 				trio.inverted = companion
 			}
 		}
-		if trio.accessor.Path == "" || trio.inverted.Path == "" {
+		if trio.accessor.Path == "" || (trio.inverted.Path == "" && !trio.accessor.SelfIndexed) {
 			return nil, fmt.Errorf("snapshots: history %s has incomplete accessor/index companions", trio.history.Path)
 		}
 		out = append(out, trio)
@@ -626,12 +626,14 @@ func selectHistorySpaceTrios(trios []historySpaceTrio, limit uint64) []historySp
 
 func inspectHistorySpaceHeaders(dir string, trio historySpaceTrio) (historySpaceHeaders, error) {
 	var out historySpaceHeaders
-	index, indexHeader, err := openStateDomainChangeBinaryIndexReader(dir, trio.inverted)
-	if err != nil {
-		return out, err
+	if trio.inverted.Path != "" {
+		index, indexHeader, err := openStateDomainChangeBinaryIndexReader(dir, trio.inverted)
+		if err != nil {
+			return out, err
+		}
+		out.indexEntries = indexHeader.count
+		_ = index.Close()
 	}
-	out.indexEntries = indexHeader.count
-	_ = index.Close()
 
 	accessorPath := filepath.Join(dir, trio.accessor.Path)
 	accessor, err := os.Open(accessorPath)
@@ -654,6 +656,9 @@ func inspectHistorySpaceHeaders(dir string, trio historySpaceTrio) (historySpace
 			return out, err
 		}
 		out.records, out.keys = h.recordCount, h.keyCount
+		if trio.inverted.Path == "" && h.txRuns != nil {
+			out.indexEntries = h.txRuns.runCount
+		}
 		out.accessorPosting = h.postingLen
 		if uint64(stat.Size()) < h.postingLen {
 			return out, errors.New("snapshots: key-oriented accessor posting section exceeds file size")
@@ -725,13 +730,15 @@ func inspectHistorySpaceTrio(ctx context.Context, dir string, trio historySpaceT
 		HistoryLogical:    headers.historyLogical,
 		HistoryBlocks:     headers.historyBlocks,
 	}
-	indexEntries, indexBytes, err := sampleHistorySpaceIndex(ctx, dir, trio.inverted, headers.indexEntries, opts.SampleIndexEntries)
-	if err != nil {
-		return stats, err
+	if trio.inverted.Path != "" {
+		indexEntries, indexBytes, err := sampleHistorySpaceIndex(ctx, dir, trio.inverted, headers.indexEntries, opts.SampleIndexEntries)
+		if err != nil {
+			return stats, err
+		}
+		stats.SampledIndex = indexEntries
+		totals.indexEntries += indexEntries
+		totals.indexVariableBytes += indexBytes
 	}
-	stats.SampledIndex = indexEntries
-	totals.indexEntries += indexEntries
-	totals.indexVariableBytes += indexBytes
 
 	keys, postings, accessorBytes, err := sampleHistorySpaceAccessor(ctx, dir, trio.accessor, opts.SampleAccessorBlocks)
 	if err != nil {
@@ -776,7 +783,7 @@ func inspectHistorySpaceTrio(ctx context.Context, dir string, trio historySpaceT
 }
 
 func sampleHistorySpaceValues(ctx context.Context, dir string, trio historySpaceTrio, headers historySpaceHeaders, opts HistorySpaceInspectOptions, accumulator *historySpaceValueAccumulator) error {
-	if accumulator == nil || headers.records == 0 || headers.indexEntries == 0 {
+	if accumulator == nil || headers.records == 0 || headers.indexEntries == 0 || trio.inverted.Path == "" {
 		return nil
 	}
 	reader, logicalSize, header, err := openHistorySegmentForReadWithCacheLimit(dir, trio.history, 2)

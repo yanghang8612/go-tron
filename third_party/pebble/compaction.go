@@ -1648,13 +1648,14 @@ func (c *compaction) String() string {
 type manualCompaction struct {
 	// Count of the retries either due to too many concurrent compactions, or a
 	// concurrent compaction to overlapping levels.
-	retries     int
-	level       int
-	outputLevel int
-	done        chan error
-	start       []byte
-	end         []byte
-	split       bool
+	retries      int
+	level        int
+	outputLevel  int
+	done         chan error
+	start        []byte
+	end          []byte
+	endExclusive bool
+	split        bool
 }
 
 type readCompaction struct {

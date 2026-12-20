@@ -52,10 +52,13 @@ func (p *historyStagingReceiptAuthenticator) authenticate(ctx context.Context, r
 		return errors.New("snapshots: receipt trio ContentID mismatch")
 	}
 	var states [3]historyStagingFileState
-	for i, ref := range refs {
-		states[i], err = historyStagingFileFingerprint(p.dir, ref)
+	for i := range refs {
+		states[i], err = historyStagingFileFingerprintSlot(p.dir, refs, i)
 		if err != nil {
 			return err
+		}
+		if historyStagingSlotOmitted(refs, i) {
+			continue
 		}
 		if p.taskVerified != nil && !states[i].hasChangeTime {
 			return errors.New("snapshots: offline receipt audit requires strong file change timestamps")

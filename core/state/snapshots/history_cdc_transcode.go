@@ -154,8 +154,14 @@ func reencodeHistoryCDC(ctx context.Context, dir string, refs []SegmentRef, minS
 	if newH.Path == h.Path {
 		return nil, errors.New("snapshots: CDC output aliases source")
 	}
-	newI.Path, newA.Path = cfg.HistoryIndexPathFor(newH.Path), cfg.HistoryAccessorPathFor(newH.Path)
+	if i.Path != "" {
+		newI.Path = cfg.HistoryIndexPathFor(newH.Path)
+	}
+	newA.Path = cfg.HistoryAccessorPathFor(newH.Path)
 	for _, pair := range [][2]SegmentRef{{i, newI}, {a, newA}} {
+		if pair[0].Path == "" {
+			continue
+		}
 		tmp := filepath.Join(scratch, filepath.Base(pair[1].Path))
 		if err = historyReferenceCopyCompanion(ctx, filepath.Join(dir, pair[0].Path), tmp, pair[0]); err != nil {
 			return nil, err
@@ -171,6 +177,9 @@ func reencodeHistoryCDC(ctx context.Context, dir string, refs []SegmentRef, minS
 	// names once per parent before the caller may publish its journal.
 	installedDirs := make(map[string]bool, 3)
 	for _, ref := range []SegmentRef{newH, newI, newA} {
+		if ref.Path == "" {
+			continue
+		}
 		parent := filepath.Dir(filepath.Join(dir, ref.Path))
 		if !installedDirs[parent] {
 			if err = syncSnapshotDir(parent); err != nil {

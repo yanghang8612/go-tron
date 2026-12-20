@@ -357,38 +357,39 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 			if _, seen := stagedEvaluatedTrios[trio.key]; seen {
 				continue
 			}
+			width := trio.physicalWidth()
 			trioRows := trio.rowCount
-			if trioRows < 3 {
-				trioRows = 3
+			if trioRows < width {
+				trioRows = width
 			}
-			// Hard removal budget & atomic trio policy:
-			// - When trioRows <= limit, the trio drops atomically only if it fits
+			// Hard removal budget & atomic trio/pair policy:
+			// - When trioRows <= limit, the group drops atomically only if it fits
 			//   within the remaining removal and leaf-probe budgets.
-			// - When trioRows > limit and trioRows > 3 (identical duplicate rows
-			//   exist across the trio's legs), shed at most min(trioRows-3,
+			// - When trioRows > limit and trioRows > width (identical duplicate rows
+			//   exist across the group's legs), shed at most min(trioRows-width,
 			//   limit-plannedRemovals) redundant duplicate copies while keeping
-			//   at least one complete copy of all 3 legs intact in Retired so the
-			//   next sweep removes the final 3-row trio atomically.
-			// - When trioRows == 3 and limit < 3, defer cleanly without bisecting
-			//   the 3-file trio or exceeding limit.
+			//   at least one complete copy of all physical legs intact in Retired so the
+			//   next sweep removes the final group atomically.
+			// - When trioRows == width and limit < width, defer cleanly without bisecting
+			//   the group or exceeding limit.
 			fullDrop := trioRows <= limit
 			shedBudget := 0
 			if fullDrop {
-				if plannedRemovals+trioRows > limit || probeCount+3 > probeLimit {
+				if plannedRemovals+trioRows > limit || probeCount+width > probeLimit {
 					noteDeferred(chunk.key)
 					continue
 				}
 			} else {
-				if trioRows <= 3 {
+				if trioRows <= width {
 					noteDeferred(chunk.key)
 					continue
 				}
 				remainingBudget := limit - plannedRemovals
-				if remainingBudget <= 0 || probeCount+3 > probeLimit {
+				if remainingBudget <= 0 || probeCount+width > probeLimit {
 					noteDeferred(chunk.key)
 					continue
 				}
-				shedBudget = min(trioRows-3, remainingBudget)
+				shedBudget = min(trioRows-width, remainingBudget)
 			}
 			stagedEvaluatedTrios[trio.key] = true
 			canGC, cached := canGCColdCache[trio.contentID]
@@ -406,6 +407,9 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 			var legParents [3][]string
 			allAbsent := true
 			for idx, leg := range trio.refs {
+				if historyStagingSlotOmitted(trio.refs, idx) {
+					continue
+				}
 				absent, parents, checkErr := probeMissingWithParents(leg.Path)
 				if checkErr != nil {
 					return retiredMetadataSweepResult{Manifest: old, Next: cursor, Scanned: result.Scanned}, checkErr
@@ -428,6 +432,9 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 				noteDeferred(chunk.key)
 			}
 			for idx, leg := range trio.refs {
+				if historyStagingSlotOmitted(trio.refs, idx) {
+					continue
+				}
 				missingByPath[leg.Path] = true
 				parentsByPath[leg.Path] = legParents[idx]
 				stagedPathToTrio[leg.Path] = trio.key
@@ -476,7 +483,10 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 					delete(stagedEligibleTrios, trioKey)
 					delete(stagedShedDuplicateBudget, trioKey)
 					if trio != nil {
-						for _, leg := range trio.refs {
+						for idx, leg := range trio.refs {
+							if historyStagingSlotOmitted(trio.refs, idx) {
+								continue
+							}
 							delete(missingByPath, leg.Path)
 							delete(parentsByPath, leg.Path)
 						}

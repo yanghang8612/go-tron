@@ -33,6 +33,7 @@ const (
 	accountRoutingBucketSources           = 32 // 64 bits * 32 = 2048 sources
 	accountRoutingVersionV1               = uint8(1)
 	accountRoutingVersionV2               = uint8(2)
+	accountRoutingVersionV3               = uint8(3)
 	accountRoutingMaxRows                 = uint64(1 << 30)
 	accountRoutingMaxMetadataBytes        = 16 << 20
 	accountRoutingMaxFileBytes            = uint64(64 << 30)
@@ -99,43 +100,57 @@ type accountRoutingMetadata struct {
 	header  accountRoutingHeader
 	raw     []byte
 	covered map[[32]byte]uint16
+	compact *compactRoutingMetadata
 }
 
 func (m *accountRoutingMetadata) sourceID(i uint32) [32]byte {
+	if m.compact != nil {
+		return m.compact.sources[i]
+	}
 	var id [32]byte
 	off := accountRoutingHeaderBytes + uint64(i)*32
 	copy(id[:], m.raw[off:off+32])
 	return id
 }
 
-// verifiedAccountRoutingV2Cache caches verified v2 shard LookupRoot digests so
-// idle v1->v2 upgrade scans cost zero syscalls once shards are upgraded.
+// verifiedAccountRoutingV2Cache caches verified v2/v3 shard LookupRoot digests
+// and exact versions so idle upgrade scans cost zero syscalls once upgraded.
 var verifiedAccountRoutingV2Cache struct {
 	sync.Mutex
-	entries map[string]struct{}
+	entries map[string]uint8
 	order   []string
 }
 
 func isVerifiedAccountRoutingV2(lookupRoot string) bool {
-	if lookupRoot == "" {
-		return false
-	}
-	verifiedAccountRoutingV2Cache.Lock()
-	_, ok := verifiedAccountRoutingV2Cache.entries[lookupRoot]
-	verifiedAccountRoutingV2Cache.Unlock()
+	_, ok := verifiedAccountRoutingVersion(lookupRoot)
 	return ok
 }
 
-func markVerifiedAccountRoutingV2(lookupRoot string) {
+func verifiedAccountRoutingVersion(lookupRoot string) (uint8, bool) {
 	if lookupRoot == "" {
+		return 0, false
+	}
+	verifiedAccountRoutingV2Cache.Lock()
+	ver, ok := verifiedAccountRoutingV2Cache.entries[lookupRoot]
+	verifiedAccountRoutingV2Cache.Unlock()
+	return ver, ok
+}
+
+func markVerifiedAccountRoutingV2(lookupRoot string) {
+	markVerifiedAccountRoutingVersion(lookupRoot, accountRoutingVersionV2)
+}
+
+func markVerifiedAccountRoutingVersion(lookupRoot string, ver uint8) {
+	if lookupRoot == "" || ver < accountRoutingVersionV2 {
 		return
 	}
 	verifiedAccountRoutingV2Cache.Lock()
 	defer verifiedAccountRoutingV2Cache.Unlock()
 	if verifiedAccountRoutingV2Cache.entries == nil {
-		verifiedAccountRoutingV2Cache.entries = make(map[string]struct{})
+		verifiedAccountRoutingV2Cache.entries = make(map[string]uint8)
 	}
 	if _, exists := verifiedAccountRoutingV2Cache.entries[lookupRoot]; exists {
+		verifiedAccountRoutingV2Cache.entries[lookupRoot] = ver
 		return
 	}
 	for len(verifiedAccountRoutingV2Cache.order) >= accountRoutingV2VersionCacheEntries {
@@ -143,7 +158,7 @@ func markVerifiedAccountRoutingV2(lookupRoot string) {
 		verifiedAccountRoutingV2Cache.order = verifiedAccountRoutingV2Cache.order[1:]
 		delete(verifiedAccountRoutingV2Cache.entries, oldest)
 	}
-	verifiedAccountRoutingV2Cache.entries[lookupRoot] = struct{}{}
+	verifiedAccountRoutingV2Cache.entries[lookupRoot] = ver
 	verifiedAccountRoutingV2Cache.order = append(verifiedAccountRoutingV2Cache.order, lookupRoot)
 }
 
@@ -160,15 +175,15 @@ func accountRoutingShardVersion(ctx context.Context, dir string, ref SegmentRef)
 	if err := contextError(ctx); err != nil {
 		return 0, err
 	}
-	if isVerifiedAccountRoutingV2(ref.LookupRoot) {
-		return accountRoutingVersionV2, nil
+	if ver, ok := verifiedAccountRoutingVersion(ref.LookupRoot); ok {
+		return ver, nil
 	}
 	if digestHex, ok := snapshotChecksumDigest(ref.LookupRoot); ok && len(digestHex) == 64 {
 		if digest, ok := decodeHex32(digestHex); ok {
 			if meta := getSharedAccountRoutingMetadata(digest); meta != nil {
-				if meta.header.version == accountRoutingVersionV2 {
-					markVerifiedAccountRoutingV2(ref.LookupRoot)
-					return accountRoutingVersionV2, nil
+				if meta.header.version >= accountRoutingVersionV2 {
+					markVerifiedAccountRoutingVersion(ref.LookupRoot, meta.header.version)
+					return meta.header.version, nil
 				}
 				return accountRoutingVersionV1, nil
 			}
@@ -191,8 +206,11 @@ func accountRoutingShardVersion(ctx context.Context, dir string, ref SegmentRef)
 		return 0, closeErr
 	}
 	switch {
+	case bytes.Equal(magic[:], accountRoutingMagicV3[:]):
+		markVerifiedAccountRoutingVersion(ref.LookupRoot, accountRoutingVersionV3)
+		return accountRoutingVersionV3, nil
 	case bytes.Equal(magic[:], accountRoutingMagicV2[:]):
-		markVerifiedAccountRoutingV2(ref.LookupRoot)
+		markVerifiedAccountRoutingVersion(ref.LookupRoot, accountRoutingVersionV2)
 		return accountRoutingVersionV2, nil
 	case bytes.Equal(magic[:], accountRoutingMagic[:]):
 		return accountRoutingVersionV1, nil
@@ -847,6 +865,47 @@ func openAccountHistoryRouting(ctx context.Context, dir string, ref SegmentRef) 
 	if _, err = r.ReadAt(header[:], 0); err != nil {
 		return nil, err
 	}
+	if bytes.Equal(header[:8], accountRoutingMagicV3[:]) {
+		ch, err := decodeCompactRoutingHeader(header[:], accountRoutingMagicV3, ref, errAccountRoutingCorrupt)
+		if err != nil {
+			return nil, err
+		}
+		raw := make([]byte, ch.metadataBytes())
+		if _, err = r.ReadAt(raw, 0); err != nil {
+			return nil, err
+		}
+		digest := sha256.Sum256(raw)
+		if fmt.Sprintf("sha256:%x", digest) != ref.LookupRoot {
+			return nil, errAccountRoutingCorrupt
+		}
+		if err = contextError(ctx); err != nil {
+			return nil, err
+		}
+		meta := getSharedAccountRoutingMetadata(digest)
+		if meta == nil {
+			cm, err := decodeCompactRoutingMetadata(raw, ch, errAccountRoutingCorrupt)
+			if err != nil {
+				return nil, err
+			}
+			meta = &accountRoutingMetadata{
+				header: accountRoutingHeader{
+					version:     accountRoutingVersionV3,
+					sources:     ch.sources,
+					rows:        ch.rows,
+					pages:       ch.pages,
+					directories: ch.directories,
+					from:        ch.from,
+					to:          ch.to,
+				},
+				raw:     raw,
+				covered: cm.sourceIndex,
+				compact: cm,
+			}
+			putSharedAccountRoutingMetadata(digest, meta, len(raw)+len(meta.covered)*128)
+		}
+		markVerifiedAccountRoutingVersion(ref.LookupRoot, accountRoutingVersionV3)
+		return &accountHistoryRoutingReader{file: f, metadata: meta}, nil
+	}
 	h, err := decodeAccountRoutingHeader(header[:], ref)
 	if err != nil {
 		return nil, err
@@ -985,6 +1044,18 @@ func (r *accountHistoryRoutingReader) directory(ctx context.Context, index uint6
 	if page := findAccountRoutingPage(r.directories, index); page != nil {
 		return page, nil
 	}
+	if cm := r.metadata.compact; cm != nil {
+		page := make([]byte, compactRoutingDirPageBytes)
+		off := cm.header.dirOffset() + index*compactRoutingDirPageBytes
+		if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
+			return nil, err
+		}
+		if err := validateCompactRoutingDirectoryPage(cm, index, page, errAccountRoutingCorrupt); err != nil {
+			return nil, err
+		}
+		cacheAccountRoutingPage(&r.directories, index, page)
+		return page, nil
+	}
 	page := make([]byte, accountRoutingPageBytes)
 	off := h.metadataBytes() + index*accountRoutingPageBytes
 	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
@@ -1083,6 +1154,27 @@ func (r *accountHistoryRoutingReader) pageWithDir(ctx context.Context, index uin
 	if page := findAccountRoutingPage(r.pages, index); page != nil {
 		return page, nil
 	}
+	if cm := r.metadata.compact; cm != nil {
+		if len(dir) != compactRoutingDirPageBytes {
+			var err error
+			dir, err = r.directory(ctx, index/compactRoutingDirEntries)
+			if err != nil {
+				return nil, err
+			}
+		}
+		entry := parseCompactRoutingDirEntry(dir, int(index%compactRoutingDirEntries))
+		stored := make([]byte, entry.compLen)
+		off := cm.header.dataOffset() + entry.dataRelOff
+		if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(stored, int64(off)); err != nil {
+			return nil, err
+		}
+		raw, err := decodeAndValidateCompactRoutingDataPage(cm, dir, index, stored, errAccountRoutingCorrupt)
+		if err != nil {
+			return nil, err
+		}
+		cacheAccountRoutingPage(&r.pages, index, raw)
+		return raw, nil
+	}
 	if len(dir) != accountRoutingPageBytes {
 		var err error
 		dir, err = r.directory(ctx, index/accountRoutingDirectoryEntries)
@@ -1114,6 +1206,9 @@ func lookupAccountRoutingInMetaAndPagesWithDir(
 	}
 	if err := contextError(ctx); err != nil {
 		return 0, 0, false, err
+	}
+	if cm := meta.compact; cm != nil {
+		return lookupCompactRoutingInMetaAndPagesWithDir(ctx, cm, getDir, getPageWithDir, accountRoutingKeyHashV3(key), errAccountRoutingCorrupt)
 	}
 	h := meta.header
 	if h.rows == 0 {
@@ -1170,8 +1265,40 @@ func (r *accountHistoryRoutingReader) lookup(ctx context.Context, key []byte) (u
 }
 
 type accountRoutingIterator struct {
-	reader *accountHistoryRoutingReader
-	row    uint64
+	reader      *accountHistoryRoutingReader
+	row         uint64
+	compactPage uint64
+	compactInit bool
+	compactRows compactRoutingPageRows
+}
+
+func (i *accountRoutingIterator) nextCompact(ctx context.Context) (keyHash, bound, mask uint64, ok bool, err error) {
+	cm := i.reader.metadata.compact
+	if cm == nil {
+		return 0, 0, 0, false, errAccountRoutingCorrupt
+	}
+	if i.row >= cm.header.rows {
+		return 0, 0, 0, false, nil
+	}
+	pageIdx := i.row / compactRoutingPageRecords
+	within := int(i.row % compactRoutingPageRecords)
+	if !i.compactInit || pageIdx != i.compactPage {
+		raw, err := i.reader.page(ctx, pageIdx)
+		if err != nil {
+			return 0, 0, 0, false, err
+		}
+		n := int(min(uint64(compactRoutingPageRecords), cm.header.rows-pageIdx*compactRoutingPageRecords))
+		if err := decodeCompactRoutingRawPageAll(cm, raw, n, &i.compactRows); err != nil {
+			return 0, 0, 0, false, errAccountRoutingCorrupt
+		}
+		i.compactPage = pageIdx
+		i.compactInit = true
+	}
+	keyHash = i.compactRows.hashes[within]
+	bound = cm.sourceToTx[i.compactRows.srcIdxs[within]]
+	mask = i.compactRows.masks[within]
+	i.row++
+	return keyHash, bound, mask, true, nil
 }
 
 func (i *accountRoutingIterator) next(ctx context.Context) (key [21]byte, bound, mask uint64, ok bool, err error) {
@@ -1598,7 +1725,7 @@ func buildAccountHistoryRoutingWithPolicy(
 			return ref, false, err
 		}
 		sealed := accountRoutingShardSealed(lastShard, len(lastOld.metadata.covered), policy) ||
-			lastOld.metadata.header.version != accountRoutingVersionV2
+			lastOld.metadata.header.version < accountRoutingVersionV2
 		if !sealed {
 			maxAdd := maxNew
 			if policy.maxSources > 0 {
@@ -1770,7 +1897,7 @@ func buildAccountHistoryRoutingShard(
 	// rebuild cleanly as v2 from the active window sources.
 	appendOnly := false
 	oldN := 0
-	if old != nil && old.metadata != nil && old.metadata.header.version == accountRoutingVersionV2 {
+	if old != nil && old.metadata != nil && old.metadata.header.version >= accountRoutingVersionV2 {
 		oldN = int(old.metadata.header.sources)
 		if oldN > 0 && len(windowSources) >= oldN {
 			prefixMatch := true
@@ -1812,9 +1939,21 @@ func buildAccountHistoryRoutingShard(
 	if dedupFlushLimit < 1 {
 		dedupFlushLimit = accountRoutingDedupFlushEntries
 	}
+	useCompact := compactRoutingV2EnabledForContext(ctx) || (appendOnly && old.metadata.compact != nil)
 	dedup := make(map[[accountRoutingKeyBytes]byte]accountRoutingDedupValue)
 	flushDedupLocked := func() error {
 		for k, v := range dedup {
+			if useCompact {
+				kh := accountRoutingKeyHashV3(k[:])
+				if err := collector.PutEncoded(compactRoutingETLRecordBytes, 0, func(out, _ []byte) {
+					binary.BigEndian.PutUint64(out[0:8], kh)
+					binary.BigEndian.PutUint64(out[8:16], v.bound)
+					binary.BigEndian.PutUint64(out[16:24], v.mask)
+				}); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := collector.PutEncoded(accountRoutingRecordBytesV2, 0, func(out, _ []byte) {
 				copy(out[:accountRoutingKeyBytes], k[:])
 				binary.BigEndian.PutUint64(out[accountRoutingKeyBytes:accountRoutingKeyBytes+8], v.bound)
@@ -1869,13 +2008,20 @@ func buildAccountHistoryRoutingShard(
 	}
 
 	var ids [][32]byte
+	var sourceToTx []uint64
 	var mergeOld *accountHistoryRoutingReader
 	from, to := ^uint64(0), uint64(0)
 	scanWindow := windowSources
 	if appendOnly {
 		ids = make([][32]byte, oldN, min(len(windowSources), accountRoutingShardMaxSources))
+		sourceToTx = make([]uint64, oldN, min(len(windowSources), accountRoutingShardMaxSources))
 		for i := 0; i < oldN; i++ {
 			ids[i] = old.metadata.sourceID(uint32(i))
+			if old.metadata.compact != nil {
+				sourceToTx[i] = old.metadata.compact.sourceToTx[i]
+			} else {
+				sourceToTx[i] = windowSources[i].history.ToTxNum
+			}
 		}
 		mergeOld = old
 		from = old.metadata.header.from
@@ -1937,6 +2083,7 @@ func buildAccountHistoryRoutingShard(
 				budget.remaining = 0
 			}
 			ids = append(ids, s.pairID)
+			sourceToTx = append(sourceToTx, s.history.ToTxNum)
 			from = min(from, s.history.FromTxNum)
 			to = max(to, s.history.ToTxNum)
 			added++
@@ -2063,6 +2210,7 @@ func buildAccountHistoryRoutingShard(
 		}
 		for _, item := range toScan {
 			ids = append(ids, item.source.pairID)
+			sourceToTx = append(sourceToTx, item.source.history.ToTxNum)
 			from = min(from, item.source.history.FromTxNum)
 			to = max(to, item.source.history.ToTxNum)
 			added++
@@ -2088,6 +2236,60 @@ func buildAccountHistoryRoutingShard(
 		return ref, false, err
 	}
 	defer func() { directory.Close(); os.Remove(directory.Name()) }()
+	if useCompact {
+		// If extending an older V2 shard into compact V3, stream old 21B keys
+		// into the hash-sorted ETL collector so old + new sort together cleanly.
+		var compactOld compactRoutingRowIterator
+		if mergeOld != nil {
+			if mergeOld.metadata.compact != nil {
+				compactOld = &accountRoutingIterator{reader: mergeOld}
+			} else {
+				oldIt := &accountRoutingIterator{reader: mergeOld}
+				for {
+					k, b, m, ok, itErr := oldIt.next(ctx)
+					if itErr != nil {
+						return ref, false, itErr
+					}
+					if !ok {
+						break
+					}
+					kh := accountRoutingKeyHashV3(k[:])
+					if err := collector.PutEncoded(compactRoutingETLRecordBytes, 0, func(out, _ []byte) {
+						binary.BigEndian.PutUint64(out[0:8], kh)
+						binary.BigEndian.PutUint64(out[8:16], b)
+						binary.BigEndian.PutUint64(out[16:24], m)
+					}); err != nil {
+						return ref, false, err
+					}
+				}
+			}
+		}
+		pw := newCompactRoutingPageWriter(uint32(len(ids)), bufio.NewWriterSize(data, 1<<20), bufio.NewWriterSize(directory, 64<<10), errAccountRoutingCorrupt)
+		cw := &compactRoutingCollapsingWriter{pw: pw, resolver: newCompactRoutingBoundResolver(sourceToTx)}
+		merge := &compactRoutingHashMerge{
+			ctx:        ctx,
+			corruptErr: errAccountRoutingCorrupt,
+			old:        compactOld,
+			emit: func(keyHash, bound, mask uint64) error {
+				return cw.put(keyHash, min(bound, to), mask)
+			},
+		}
+		if _, err = loadHistoryETLContext(ctx, collector, merge); err != nil {
+			return ref, false, err
+		}
+		if err = merge.finish(); err != nil {
+			return ref, false, err
+		}
+		if err = cw.finish(); err != nil {
+			return ref, false, err
+		}
+		ref, err = finalizeCompactRoutingFile(ctx, dir, SegmentAccountHistoryRouting, "account-routing", accountRoutingMagicV3, ids, sourceToTx, from, to, pw, directory, data, errAccountRoutingCorrupt)
+		if err != nil {
+			return SegmentRef{}, false, err
+		}
+		markVerifiedAccountRoutingVersion(ref.LookupRoot, accountRoutingVersionV3)
+		return ref, true, nil
+	}
 	w := &accountRoutingPageWriter{data: bufio.NewWriterSize(data, 1<<20), directories: bufio.NewWriterSize(directory, 64<<10), maxTx: to}
 	merge := &accountRoutingMerge{ctx: ctx, emit: w.put}
 	if mergeOld != nil {
@@ -2192,7 +2394,8 @@ func checkAccountHistoryRoutingContext(ctx context.Context, dir string, manifest
 	defer collector.Close()
 	manifest = manifestLookupView(manifest)
 	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
-	isV2 := r.metadata.header.version == accountRoutingVersionV2
+	isV2 := r.metadata.header.version >= accountRoutingVersionV2
+	isCompact := r.metadata.compact != nil
 	checkHistory := func(history SegmentRef) error {
 		accessor, ok := cfg.HistoryAccessorRef(manifest, history)
 		if !ok {
@@ -2216,6 +2419,14 @@ func checkAccountHistoryRoutingContext(ctx context.Context, dir string, manifest
 		return iterateHistoryRoutingSourceKeys(ctx, dir, history, accessor, func(key []byte) error {
 			if !accountRoutingKey(key) {
 				return nil
+			}
+			if isCompact {
+				kh := accountRoutingKeyHashV3(key)
+				return collector.PutEncoded(compactRoutingETLRecordBytes, 0, func(out, _ []byte) {
+					binary.BigEndian.PutUint64(out[0:8], kh)
+					binary.BigEndian.PutUint64(out[8:16], history.ToTxNum)
+					binary.BigEndian.PutUint64(out[16:24], bit)
+				})
 			}
 			return collector.PutEncoded(accountRoutingRecordBytesV2, 0, func(out, _ []byte) {
 				copy(out[:accountRoutingKeyBytes], key)
@@ -2241,6 +2452,37 @@ func checkAccountHistoryRoutingContext(ctx context.Context, dir string, manifest
 		}
 	}
 	it := &accountRoutingIterator{reader: r}
+	if isCompact {
+		var curHash, curBound, curMask uint64
+		var present bool
+		advance := func() error { var e error; curHash, curBound, curMask, present, e = it.nextCompact(ctx); return e }
+		if err := advance(); err != nil {
+			return err
+		}
+		checker := &compactRoutingHashMerge{ctx: ctx, corruptErr: errAccountRoutingCorrupt, emit: func(keyHash, wantBound, wantMask uint64) error {
+			for present && curHash < keyHash {
+				if err := advance(); err != nil {
+					return err
+				}
+			}
+			if !present || curHash != keyHash || curBound < wantBound || (curMask&wantMask) != wantMask {
+				return errors.New("snapshots: account history routing omitted or underestimated a covered key")
+			}
+			return nil
+		}}
+		if _, err := loadHistoryETLContext(ctx, collector, checker); err != nil {
+			return err
+		}
+		if err := checker.finish(); err != nil {
+			return err
+		}
+		for present {
+			if err := advance(); err != nil {
+				return err
+			}
+		}
+		return contextError(ctx)
+	}
 	var current [21]byte
 	var bound, mask uint64
 	var present bool
@@ -2299,7 +2541,7 @@ func upgradeNewestAccountHistoryRoutingV1Shard(ctx context.Context, dir string, 
 		if err != nil {
 			return SegmentRef{}, false, err
 		}
-		if ver == accountRoutingVersionV2 {
+		if ver >= accountRoutingVersionV2 {
 			continue
 		}
 		if !sourcesLoaded {

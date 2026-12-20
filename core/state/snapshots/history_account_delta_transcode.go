@@ -167,11 +167,16 @@ func ReencodeHistoryAccountDeltaTrioContext(ctx context.Context, dir string, ref
 	newHistory.Size = meta.size
 	newHistory.Checksum = "sha256:" + hex.EncodeToString(meta.checksum[:])
 	newIndex, newAccessor := index, accessor
-	newIndex.Path = cfg.HistoryIndexPathFor(newHistory.Path)
+	if index.Path != "" {
+		newIndex.Path = cfg.HistoryIndexPathFor(newHistory.Path)
+	}
 	newAccessor.Path = cfg.HistoryAccessorPathFor(newHistory.Path)
 	// Companions are immutable copies with complete source checksums. No inode
 	// used by the baseline is opened writable or replaced.
 	for _, pair := range [][2]SegmentRef{{index, newIndex}, {accessor, newAccessor}} {
+		if pair[0].Path == "" {
+			continue
+		}
 		f, e := os.CreateTemp(dir, ".account-delta-companion-*")
 		if e != nil {
 			return nil, stats, e

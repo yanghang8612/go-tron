@@ -20,6 +20,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	gethmetrics "github.com/ethereum/go-ethereum/metrics"
+	"github.com/gofrs/flock"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
@@ -813,6 +814,8 @@ var app = &cli.App{
 		snapshotEventLogVersionFlag,
 		snapshotCompactEventLogsFlag,
 		snapshotUpgradeHistoryAccessorsV12Flag,
+		snapshotOmitV12IndexFlag,
+		snapshotCompactRoutingV2Flag,
 		snapshotLatestBuildBlocksFlag,
 		snapshotCatalogSigningKeyFileRuntimeFlag,
 		snapshotServeFlag,
@@ -1129,23 +1132,43 @@ func gtron(ctx *cli.Context) error {
 			"witnesses", len(genesis.Witnesses),
 			"accounts", len(genesis.Accounts))
 	}
+	stateSnapshotDir := snapshotDir(ctx, cfg.DataDir)
+	var snapshotWriterLock *flock.Flock
+	releaseSnapshotWriterLock := func() {
+		if snapshotWriterLock != nil {
+			_ = snapshotWriterLock.Close()
+			snapshotWriterLock = nil
+		}
+	}
+	if stateSnapshotDir != "" {
+		snapLock, lockErr := acquireRuntimeSnapshotWriterLock(stateSnapshotDir)
+		if lockErr != nil {
+			return lockErr
+		}
+		snapshotWriterLock = snapLock
+	}
 	if err := bootstrapRuntimeSnapshot(ctx); err != nil {
+		releaseSnapshotWriterLock()
 		return err
 	}
 
 	latestCacheBytes, err := stateLatestCacheSizeBytes(ctx.Int(stateLatestCacheFlag.Name))
 	if err != nil {
+		releaseSnapshotWriterLock()
 		return err
 	}
 	cacheMiB, handles, tune, err := makePebbleConfig(ctx)
 	if err != nil {
+		releaseSnapshotWriterLock()
 		return err
 	}
 	db, historyPath, err := openDirectHistoryRuntime(ctx, cfg.DataDir, dbPath, cacheMiB, handles, tune)
 	if err != nil {
+		releaseSnapshotWriterLock()
 		return err
 	}
 	if err := ensurePagedDelegationLayout(db); err != nil {
+		releaseSnapshotWriterLock()
 		return errors.Join(err, db.Close())
 	}
 	nodeLog.Debug("History writes use independent database", "dir", historyPath)
@@ -1161,6 +1184,13 @@ func gtron(ctx *cli.Context) error {
 					nodeLog.Error("State snapshots close failed", "err", err)
 				}
 				stateSnapshotManager = nil
+			}
+			if snapshotWriterLock != nil {
+				if err := snapshotWriterLock.Close(); err != nil {
+					storesCloseErr = errors.Join(storesCloseErr, err)
+					nodeLog.Error("State snapshots lock close failed", "err", err)
+				}
+				snapshotWriterLock = nil
 			}
 			if ancientStore != nil {
 				if err := closeRuntimeStore("ancient database", ancientStore.Close); err != nil {
@@ -1187,7 +1217,6 @@ func gtron(ctx *cli.Context) error {
 		}
 		ancientReader = rawdb.NewFreezerReader(ancientStore)
 	}
-	stateSnapshotDir := snapshotDir(ctx, cfg.DataDir)
 	eventLogVersion, err := snapshotEventLogBuildVersion(ctx)
 	if err != nil {
 		closeStores()
@@ -1936,6 +1965,8 @@ func gtron(ctx *cli.Context) error {
 		// Keep it offline; the separately fenced bounded posting worker remains
 		// controlled by postingPrune below.
 		var fullIndexPrune statepruning.StateChangeIndexPruneFunc
+		statesnapshots.SetOmitV12HistoryIndex(ctx.Bool(snapshotOmitV12IndexFlag.Name))
+		statesnapshots.SetCompactRoutingV2Enabled(ctx.Bool(snapshotCompactRoutingV2Flag.Name))
 		steadyMinBlocks, steadyMinTxNums := steadyColdHistoryMinBatch(prunePolicy.HistoryWindow)
 		domainLifecycle = statepruning.NewSnapshotLifecycle(newDomainPrunerChainSource(bc, syncService), statepruning.SnapshotLifecycleConfig{
 			ReadersOnly: historyReadersOnly,
@@ -1970,6 +2001,8 @@ func gtron(ctx *cli.Context) error {
 				BuildEventLogs:              buildEventLogSnapshots,
 				CompactEventLogs:            buildEventLogSnapshots && ctx.Bool(snapshotCompactEventLogsFlag.Name),
 				UpgradeHistoryAccessorsV12:  ctx.Bool(snapshotUpgradeHistoryAccessorsV12Flag.Name),
+				OmitV12HistoryIndex:         ctx.Bool(snapshotOmitV12IndexFlag.Name),
+				CompactRoutingV2:            ctx.Bool(snapshotCompactRoutingV2Flag.Name),
 				EventLogVersion:             eventLogVersion,
 				ColdChainVerificationCache:  chainFreezerVerificationCache,
 				CatalogSigningKey:           snapshotCatalogSigningKey,

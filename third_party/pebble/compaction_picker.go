@@ -1857,6 +1857,30 @@ func pickL0(env compactionEnv, opts *Options, vers *version, baseLevel int) (pc 
 func pickManualCompaction(
 	vers *version, opts *Options, env compactionEnv, baseLevel int, manual *manualCompaction,
 ) (pc *pickedCompaction, retryLater bool) {
+	if manual.level == numLevels-1 {
+		outputLevel := numLevels - 1
+		if conflictsWithInProgress(manual, outputLevel, env.inProgressCompactions, opts.Comparer.Compare) {
+			return nil, true
+		}
+		files := vers.Overlaps(manual.level, opts.Comparer.Compare, manual.start, manual.end, manual.endExclusive)
+		if files.Empty() {
+			return nil, false
+		}
+		inputs, isCompacting := expandToAtomicUnit(opts.Comparer.Compare, files, false)
+		if isCompacting {
+			return nil, true
+		}
+		pc = newPickedCompaction(opts, vers, manual.level, manual.level, baseLevel)
+		pc.outputLevel.level = manual.level
+		pc.kind = compactionKindRewrite
+		pc.startLevel.files = inputs
+		pc.smallest, pc.largest = manifest.KeyRange(pc.cmp, pc.startLevel.files.Iter())
+		manual.outputLevel = pc.outputLevel.level
+		if inputRangeAlreadyCompacting(env, pc) {
+			return nil, true
+		}
+		return pc, false
+	}
 	outputLevel := manual.level + 1
 	if manual.level == 0 {
 		outputLevel = baseLevel

@@ -39,6 +39,7 @@ func TestStateDomainHistoryRecordReadersUseCompressedOpeners(t *testing.T) {
 		"iterateStateDomainChangeBinarySegmentByAccessorKeysFileWithCache": {"acquireHistorySegmentReader", "openHistorySegmentForReadContext"},
 		"iterateStateDomainChangeBinarySegmentByAccessorPrefixFile":        {"openHistorySegmentForRead", "openStateDomainChangeBinaryAccessorReader"},
 		"iterateStateDomainChangeBinarySegmentByOpenAccessorKey":           nil,
+		"iterateStateDomainChangeBinarySegmentTxRangeByAccessorFile":       {"openHistorySegmentForRead", "openStateDomainChangeBinaryAccessorReader"},
 		"iterateStateDomainChangeBinarySegmentTxRangeByIndexFile":          {"openHistorySegmentForRead"},
 		"iterateStateDomainChangeBinaryTxRangesFromOpenIndex":              nil,
 		"readStateDomainChangeBinaryIndexBlockBounds":                      nil,

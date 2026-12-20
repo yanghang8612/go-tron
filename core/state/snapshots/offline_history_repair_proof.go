@@ -29,14 +29,55 @@ func VerifyHistoryStagingTargetColdRange(ctx context.Context, target rawdb.State
 	return verifyHistoryStagingSourceColdMask(ctx, target, dir, manifest, blocks, needed)
 }
 
+func historyStagingNonEmptyRefs(trio [3]SegmentRef) []SegmentRef {
+	if historyStagingOmittedIndex(trio) {
+		return []SegmentRef{trio[0], trio[2]}
+	}
+	return []SegmentRef{trio[0], trio[1], trio[2]}
+}
+
+func groupOfflineHistoryRepairRefs(refs []SegmentRef) ([][3]SegmentRef, error) {
+	if len(refs) == 0 {
+		return nil, errors.New("snapshots: empty offline history repair refs")
+	}
+	byRange := make(map[[2]uint64][]SegmentRef)
+	var ranges [][2]uint64
+	for _, ref := range refs {
+		k := [2]uint64{ref.FromTxNum, ref.ToTxNum}
+		if _, seen := byRange[k]; !seen {
+			ranges = append(ranges, k)
+		}
+		byRange[k] = append(byRange[k], ref)
+	}
+	sort.Slice(ranges, func(i, j int) bool {
+		if ranges[i][0] != ranges[j][0] {
+			return ranges[i][0] < ranges[j][0]
+		}
+		return ranges[i][1] < ranges[j][1]
+	})
+	groups := make([][3]SegmentRef, 0, len(ranges))
+	for _, k := range ranges {
+		h, idx, acc, _, err := historyReferenceTranscodeIdentity(byRange[k])
+		if err != nil {
+			return nil, err
+		}
+		groups = append(groups, [3]SegmentRef{h, idx, acc})
+	}
+	return groups, nil
+}
+
 // VerifyOfflineHistoryRepairBoundaryCopies re-proves a resumed advisory
 // journal's boundary copies from the retained old files. Physical checksums
 // alone cannot establish that a candidate copied the same logical rows/Prev
 // and canonical table. This reads existing files only; ordinary successful
 // CopyStateHistoryReferenceTrioRangeContext already performed this comparison.
 func VerifyOfflineHistoryRepairBoundaryCopies(ctx context.Context, dir string, plan *OfflineHistoryRepairPlan, newRefs []SegmentRef) error {
-	if ctx == nil || plan == nil || len(newRefs) == 0 || len(newRefs)%3 != 0 {
+	if ctx == nil || plan == nil || len(newRefs) == 0 {
 		return errors.New("snapshots: invalid offline repair boundary verification")
+	}
+	newGroups, err := groupOfflineHistoryRepairRefs(newRefs)
+	if err != nil {
+		return err
 	}
 	for _, boundary := range []*OfflineHistoryRepairSlice{plan.Left, plan.Right} {
 		if boundary == nil {
@@ -50,13 +91,10 @@ func VerifyOfflineHistoryRepairBoundaryCopies(ctx context.Context, dir string, p
 			return errors.New("snapshots: invalid original repair boundary interval")
 		}
 		var selected []SegmentRef
-		for i := 0; i < len(newRefs); i += 3 {
-			h, _, _, _, err := historyReferenceTranscodeIdentity(newRefs[i : i+3])
-			if err != nil {
-				return err
-			}
+		for _, grp := range newGroups {
+			h := grp[0]
 			if h.FromTxNum <= boundary.ToTxNum && h.ToTxNum >= boundary.FromTxNum {
-				selected = append(selected, newRefs[i:i+3]...)
+				selected = append(selected, historyStagingNonEmptyRefs(grp)...)
 			}
 		}
 		newSources, newCheck, err := offlineHistoryRepairReadSources(ctx, dir, selected)
@@ -94,8 +132,9 @@ func VerifyOfflineHistoryRepairBoundaryCopies(ctx context.Context, dir string, p
 }
 
 func offlineHistoryRepairReadSources(ctx context.Context, dir string, refs []SegmentRef) ([]stateDomainChangeBinaryCompactionSource, func() error, error) {
-	if len(refs) == 0 || len(refs)%3 != 0 {
-		return nil, nil, errors.New("snapshots: boundary verification requires complete trios")
+	groups, err := groupOfflineHistoryRepairRefs(refs)
+	if err != nil {
+		return nil, nil, err
 	}
 	type captured struct {
 		refs   [3]SegmentRef
@@ -103,14 +142,10 @@ func offlineHistoryRepairReadSources(ctx context.Context, dir string, refs []Seg
 	}
 	var sources []stateDomainChangeBinaryCompactionSource
 	var files []captured
-	for i := 0; i < len(refs); i += 3 {
-		h, idx, acc, _, err := historyReferenceTranscodeIdentity(refs[i : i+3])
-		if err != nil {
-			return nil, nil, err
-		}
-		f := captured{refs: [3]SegmentRef{h, idx, acc}}
-		for j, ref := range f.refs {
-			f.states[j], err = historyStagingFileFingerprint(dir, ref)
+	for _, grp := range groups {
+		f := captured{refs: grp}
+		for j := range f.refs {
+			f.states[j], err = historyStagingFileFingerprintSlot(dir, f.refs, j)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -145,15 +180,15 @@ func offlineHistoryRepairReadSources(ctx context.Context, dir string, refs []Seg
 // staging binding still participate in the caller's final RecheckAll. This
 // authenticates file/companion consistency, not TARGET semantic equivalence.
 func AuthenticateOfflineHistoryRepairTrios(ctx context.Context, dir string, refs []SegmentRef) error {
-	if ctx == nil || len(refs) == 0 || len(refs)%3 != 0 {
+	if ctx == nil || len(refs) == 0 {
 		return errors.New("snapshots: offline repair authentication needs complete trios")
 	}
-	for i := 0; i < len(refs); i += 3 {
-		h, idx, acc, _, err := historyReferenceTranscodeIdentity(refs[i : i+3])
-		if err != nil {
-			return err
-		}
-		if _, err := offlineHistoryRepairAuthenticatedSource(ctx, dir, [3]SegmentRef{h, idx, acc}); err != nil {
+	groups, err := groupOfflineHistoryRepairRefs(refs)
+	if err != nil {
+		return err
+	}
+	for _, grp := range groups {
+		if _, err := offlineHistoryRepairAuthenticatedSource(ctx, dir, grp); err != nil {
 			return err
 		}
 	}
@@ -167,10 +202,14 @@ func AuthenticateOfflineHistoryRepairTrios(ctx context.Context, dir string, refs
 // durable subrange receipt is proved against the candidate before RebindCold
 // publishes its bounded, synced metadata batch.
 func OfflineRebindHistoryStagingRepair(ctx context.Context, dir string, manager *rawdb.HistoryStagingManager, candidate *Manifest, oldRefs []SegmentRef, verifyGuard func() error) error {
-	if ctx == nil || manager == nil || candidate == nil || verifyGuard == nil || len(oldRefs) == 0 || len(oldRefs)%3 != 0 {
+	if ctx == nil || manager == nil || candidate == nil || verifyGuard == nil || len(oldRefs) == 0 {
 		return errors.New("snapshots: invalid offline repair rebind input")
 	}
 	if err := candidate.ValidateProduction(); err != nil {
+		return err
+	}
+	oldGroups, err := groupOfflineHistoryRepairRefs(oldRefs)
+	if err != nil {
 		return err
 	}
 	retired := make(map[string]SegmentRef, len(candidate.Retired))
@@ -183,18 +222,14 @@ func OfflineRebindHistoryStagingRepair(ctx context.Context, dir string, manager 
 	}
 	var ids [][32]byte
 	seen := make(map[[32]byte]bool)
-	oldRanges := make(map[[2]uint64]bool, len(oldRefs)/3)
-	for i := 0; i < len(oldRefs); i += 3 {
-		h, idx, acc, _, err := historyReferenceTranscodeIdentity(oldRefs[i : i+3])
-		if err != nil {
-			return err
-		}
-		for _, ref := range []SegmentRef{h, idx, acc} {
+	oldRanges := make(map[[2]uint64]bool, len(oldGroups))
+	for _, grp := range oldGroups {
+		for _, ref := range historyStagingNonEmptyRefs(grp) {
 			if retired[ref.Path] != ref || active[ref.Path] {
 				return fmt.Errorf("snapshots: offline repair source %q is not exclusively retained", ref.Path)
 			}
 		}
-		id, err := historyStagingTrioID([3]SegmentRef{h, idx, acc})
+		id, err := historyStagingTrioID(grp)
 		if err != nil {
 			return err
 		}
@@ -203,7 +238,7 @@ func OfflineRebindHistoryStagingRepair(ctx context.Context, dir string, manager 
 		}
 		seen[id] = true
 		ids = append(ids, id)
-		oldRanges[[2]uint64{h.FromTxNum, h.ToTxNum}] = true
+		oldRanges[[2]uint64{grp[0].FromTxNum, grp[0].ToTxNum}] = true
 	}
 	// A byte-identical boundary copy can have a different active path but the
 	// same ContentID: that ID includes the exact range and three checksums, not
@@ -217,7 +252,7 @@ func OfflineRebindHistoryStagingRepair(ctx context.Context, dir string, manager 
 		}
 		idx, foundIndex := cfg.HistoryIndexRef(candidate, h)
 		acc, foundAccessor := cfg.HistoryAccessorRef(candidate, h)
-		if !foundIndex || !foundAccessor {
+		if !foundAccessor || (!foundIndex && !acc.SelfIndexed) {
 			return errors.New("snapshots: offline repair active trio incomplete")
 		}
 		trio := [3]SegmentRef{h, idx, acc}
@@ -262,7 +297,7 @@ func OfflineRebindHistoryStagingRepair(ctx context.Context, dir string, manager 
 			// the old durable semantic binding continues to authorize only its
 			// original coverage. The shared collector protects these facts
 			// through the final manifest/route handoff.
-			if err := AuthenticateOfflineHistoryRepairTrios(proofCtx, dir, trio[:]); err != nil {
+			if err := AuthenticateOfflineHistoryRepairTrios(proofCtx, dir, historyStagingNonEmptyRefs(trio)); err != nil {
 				return fmt.Errorf("snapshots: retained offline repair ContentID %x: %w", id, err)
 			}
 			if err := check(); err != nil {

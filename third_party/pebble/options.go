@@ -433,6 +433,18 @@ type LevelOptions struct {
 
 	// The target file size for the level.
 	TargetFileSize int64
+
+	// ZstdBetterCompression selects Zstd SpeedBetterCompression (~level 6-7)
+	// for SSTables written at this level when Compression == ZstdCompression.
+	// In-memory writer knob only; OPTIONS serialization remains "ZSTD" so older
+	// readers and rollbacks remain 100% compatible.
+	ZstdBetterCompression bool
+
+	// RecordBlockSizeProperty records the configured target data-block size in
+	// SSTable UserProperties ("gtron.block_size") so offline maintenance tools
+	// can distinguish already-upgraded 16 KiB SSTables from legacy 4 KiB ones
+	// even when large values reduce average raw KV bytes per block.
+	RecordBlockSizeProperty bool
 }
 
 // EnsureDefaults ensures that the default values for all of the options have
@@ -1770,6 +1782,8 @@ func (o *Options) MakeWriterOptions(level int, format sstable.TableFormat) sstab
 	writerOpts.BlockSize = levelOpts.BlockSize
 	writerOpts.BlockSizeThreshold = levelOpts.BlockSizeThreshold
 	writerOpts.Compression = levelOpts.Compression
+	writerOpts.ZstdBetterCompression = levelOpts.ZstdBetterCompression
+	writerOpts.RecordBlockSizeProperty = levelOpts.RecordBlockSizeProperty
 	writerOpts.FilterPolicy = levelOpts.FilterPolicy
 	writerOpts.FilterType = levelOpts.FilterType
 	writerOpts.IndexBlockSize = levelOpts.IndexBlockSize

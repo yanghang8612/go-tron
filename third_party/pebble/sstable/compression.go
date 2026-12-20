@@ -79,6 +79,14 @@ func decompressBlock(blockType blockType, b []byte) (*cache.Value, error) {
 func compressBlock(
 	compression Compression, b []byte, compressedBuf []byte,
 ) (blockType blockType, compressed []byte) {
+	return compressBlockWithLevel(compression, false, b, compressedBuf)
+}
+
+// compressBlockWithLevel compresses an SST block, optionally using Zstd
+// SpeedBetterCompression when compression == ZstdCompression and zstdBetter is true.
+func compressBlockWithLevel(
+	compression Compression, zstdBetter bool, b []byte, compressedBuf []byte,
+) (blockType blockType, compressed []byte) {
 	switch compression {
 	case SnappyCompression:
 		return snappyCompressionBlockType, snappy.Encode(compressedBuf, b)
@@ -92,6 +100,9 @@ func compressBlock(
 	varIntLen := binary.PutUvarint(compressedBuf, uint64(len(b)))
 	switch compression {
 	case ZstdCompression:
+		if zstdBetter {
+			return zstdCompressionBlockType, encodeZstdBetter(compressedBuf, varIntLen, b)
+		}
 		return zstdCompressionBlockType, encodeZstd(compressedBuf, varIntLen, b)
 	default:
 		return noCompressionBlockType, b

@@ -80,6 +80,8 @@ func dbCommand() *cli.Command {
 		Usage: "Database maintenance utilities",
 		Subcommands: []*cli.Command{
 			dbInspectCommand(),
+			dbInspectPebbleCompressionCommand(),
+			dbCompactL6Command(),
 			dbMoveHistoryCommand(),
 			dbDirectHistoryCapabilityCommand(),
 			dbInspectHistoryCommand(),

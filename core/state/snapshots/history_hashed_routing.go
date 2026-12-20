@@ -66,6 +66,7 @@ func historyRoutingWaveSize(waveIdx int) int {
 type hashedRoutingFamily struct {
 	kind              SegmentKind
 	magic             [8]byte
+	compactMagic      [8]byte
 	keyDomainSepBytes []byte
 	fileStem          string // e.g. "storage-routing", "aux-kv-routing"
 	corruptErr        error
@@ -111,6 +112,7 @@ type hashedRoutingMetadata struct {
 	raw         []byte
 	sources     [][32]byte
 	sourceIndex map[[32]byte]uint16
+	compact     *compactRoutingMetadata
 }
 
 func (m *hashedRoutingMetadata) rootEntry(i uint64) []byte {
@@ -756,6 +758,51 @@ func (f *hashedRoutingFamily) open(ctx context.Context, dir string, ref SegmentR
 	if _, err = r.ReadAt(header[:], 0); err != nil {
 		return nil, err
 	}
+	if f.compactMagic != ([8]byte{}) && bytes.Equal(header[:8], f.compactMagic[:]) {
+		ch, err := decodeCompactRoutingHeader(header[:], f.compactMagic, ref, f.corruptErr)
+		if err != nil {
+			return nil, err
+		}
+		raw := make([]byte, ch.metadataBytes())
+		if _, err = r.ReadAt(raw, 0); err != nil {
+			return nil, err
+		}
+		digest := sha256.Sum256(raw)
+		if fmt.Sprintf("sha256:%x", digest) != ref.LookupRoot {
+			return nil, f.corruptErr
+		}
+		if err = contextError(ctx); err != nil {
+			return nil, err
+		}
+		var meta *hashedRoutingMetadata
+		if f.metadataCache != nil {
+			meta = f.metadataCache.get(digest)
+		}
+		if meta == nil {
+			cm, err := decodeCompactRoutingMetadata(raw, ch, f.corruptErr)
+			if err != nil {
+				return nil, err
+			}
+			meta = &hashedRoutingMetadata{
+				header: hashedRoutingHeader{
+					sources:     ch.sources,
+					rows:        ch.rows,
+					pages:       ch.pages,
+					directories: ch.directories,
+					from:        ch.from,
+					to:          ch.to,
+				},
+				raw:         raw,
+				sources:     cm.sources,
+				sourceIndex: cm.sourceIndex,
+				compact:     cm,
+			}
+			if f.metadataCache != nil {
+				f.metadataCache.put(digest, meta, len(raw)+len(meta.sourceIndex)*128)
+			}
+		}
+		return &hashedRoutingReader{family: f, file: file, metadata: meta}, nil
+	}
 	h, err := f.decodeHeader(header[:], ref)
 	if err != nil {
 		return nil, err
@@ -942,6 +989,18 @@ func (r *hashedRoutingReader) directory(ctx context.Context, index uint64) ([]by
 	if page := findAccountRoutingPage(r.directories, index); page != nil {
 		return page, nil
 	}
+	if cm := r.metadata.compact; cm != nil {
+		page := make([]byte, compactRoutingDirPageBytes)
+		off := cm.header.dirOffset() + index*compactRoutingDirPageBytes
+		if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
+			return nil, err
+		}
+		if err := validateCompactRoutingDirectoryPage(cm, index, page, r.family.corruptErr); err != nil {
+			return nil, err
+		}
+		cacheAccountRoutingPage(&r.directories, index, page)
+		return page, nil
+	}
 	page := make([]byte, hashedRoutingPageBytes)
 	off := h.metadataBytes() + index*hashedRoutingPageBytes
 	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
@@ -968,6 +1027,27 @@ func (r *hashedRoutingReader) pageWithDir(ctx context.Context, index uint64, dir
 	}
 	if page := findAccountRoutingPage(r.pages, index); page != nil {
 		return page, nil
+	}
+	if cm := r.metadata.compact; cm != nil {
+		if len(dir) != compactRoutingDirPageBytes {
+			var err error
+			dir, err = r.directory(ctx, index/compactRoutingDirEntries)
+			if err != nil {
+				return nil, err
+			}
+		}
+		entry := parseCompactRoutingDirEntry(dir, int(index%compactRoutingDirEntries))
+		stored := make([]byte, entry.compLen)
+		off := cm.header.dataOffset() + entry.dataRelOff
+		if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(stored, int64(off)); err != nil {
+			return nil, err
+		}
+		raw, err := decodeAndValidateCompactRoutingDataPage(cm, dir, index, stored, r.family.corruptErr)
+		if err != nil {
+			return nil, err
+		}
+		cacheAccountRoutingPage(&r.pages, index, raw)
+		return raw, nil
 	}
 	if len(dir) != hashedRoutingPageBytes {
 		var err error
@@ -998,6 +1078,9 @@ func lookupHashedRoutingInMetaAndPagesWithDir(
 ) (uint64, uint64, bool, error) {
 	if err := contextError(ctx); err != nil {
 		return 0, 0, false, err
+	}
+	if cm := meta.compact; cm != nil {
+		return lookupCompactRoutingInMetaAndPagesWithDir(ctx, cm, getDir, getPageWithDir, hashedRoutingKeyHash64(keyHash), corruptErr)
 	}
 	h := meta.header
 	if h.rows == 0 {
@@ -1045,13 +1128,37 @@ func (r *hashedRoutingReader) lookup(ctx context.Context, keyHash [hashedRouting
 }
 
 type hashedRoutingIterator struct {
-	reader *hashedRoutingReader
-	row    uint64
+	reader      *hashedRoutingReader
+	row         uint64
+	compactPage uint64
+	compactInit bool
+	compactRows compactRoutingPageRows
 }
 
 func (i *hashedRoutingIterator) next(ctx context.Context) (key [hashedRoutingKeyHashBytes]byte, bound, mask uint64, ok bool, err error) {
 	if i.row >= i.reader.metadata.header.rows {
 		return key, 0, 0, false, nil
+	}
+	if cm := i.reader.metadata.compact; cm != nil {
+		pageIdx := i.row / compactRoutingPageRecords
+		within := int(i.row % compactRoutingPageRecords)
+		if !i.compactInit || pageIdx != i.compactPage {
+			raw, err := i.reader.page(ctx, pageIdx)
+			if err != nil {
+				return key, 0, 0, false, err
+			}
+			n := int(min(uint64(compactRoutingPageRecords), cm.header.rows-pageIdx*compactRoutingPageRecords))
+			if err := decodeCompactRoutingRawPageAll(cm, raw, n, &i.compactRows); err != nil {
+				return key, 0, 0, false, i.reader.family.corruptErr
+			}
+			i.compactPage = pageIdx
+			i.compactInit = true
+		}
+		binary.BigEndian.PutUint64(key[:8], i.compactRows.hashes[within])
+		bound = cm.sourceToTx[i.compactRows.srcIdxs[within]]
+		mask = i.compactRows.masks[within]
+		i.row++
+		return key, bound, mask, true, nil
 	}
 	page, err := i.reader.page(ctx, i.row/hashedRoutingPageRecords)
 	if err != nil {
@@ -1381,15 +1488,19 @@ func (f *hashedRoutingFamily) buildWithPolicy(
 		workers = hashedRoutingIdleWorkers
 	}
 
+	// Cap fresh/tail/gap shard admission so idle builds (dictBudget=128M) do not
+	// overshoot targetRows by 4-5x on high-cardinality families like aux-kv.
+	freshBudget := hashedRoutingBuildAdmissionBudget(dictBudget, policy)
+
 	// Priority 1 (bootstrap): when no shards exist yet, build the rightmost
 	// admissible suffix touching the live frontier tip cleanly.
 	if len(shards) == 0 {
 		maxAdd := min(maxNew, policy.maxSources)
-		chunkStart, ok, err := selectHashedRoutingSuffixStart(ctx, dir, sources, maxAdd, dictBudget)
+		chunkStart, ok, err := selectHashedRoutingSuffixStart(ctx, dir, sources, maxAdd, freshBudget)
 		if err != nil || !ok {
 			return ref, false, err
 		}
-		return f.buildShard(ctx, dir, sources, sources[chunkStart].history.FromTxNum, ^uint64(0), maxAdd, nil, dictBudget, workers)
+		return f.buildShard(ctx, dir, sources, sources[chunkStart].history.FromTxNum, ^uint64(0), maxAdd, nil, freshBudget, workers, policy.maxSources)
 	}
 
 	// Collect actual Priority 2 gaps (only intervals containing >= 1 uncovered
@@ -1451,7 +1562,7 @@ func (f *hashedRoutingFamily) buildWithPolicy(
 				sealed = true
 				_ = lastOld.Close()
 			} else {
-				ref, built, err := f.buildShard(ctx, dir, sources, lastShard.FromTxNum, ^uint64(0), min(maxNew, room), lastOld, dictBudget, workers)
+				ref, built, err := f.buildShard(ctx, dir, sources, lastShard.FromTxNum, ^uint64(0), min(maxNew, policy.maxSources), lastOld, freshBudget, workers, policy.maxSources)
 				_ = lastOld.Close()
 				if err != nil || built {
 					return ref, built, err
@@ -1461,7 +1572,7 @@ func (f *hashedRoutingFamily) buildWithPolicy(
 			_ = lastOld.Close()
 		}
 		if sealed && lastShard.ToTxNum < ^uint64(0) {
-			ref, built, err := f.buildShard(ctx, dir, sources, lastShard.ToTxNum+1, ^uint64(0), min(maxNew, policy.maxSources), nil, dictBudget, workers)
+			ref, built, err := f.buildShard(ctx, dir, sources, lastShard.ToTxNum+1, ^uint64(0), min(maxNew, policy.maxSources), nil, freshBudget, workers, policy.maxSources)
 			if err != nil || built {
 				return ref, built, err
 			}
@@ -1501,7 +1612,7 @@ func (f *hashedRoutingFamily) buildWithPolicy(
 			if !sealed {
 				room := policy.maxSources - len(leftOld.metadata.sources)
 				if room > 0 {
-					ref, built, err := f.buildShard(ctx, dir, sources, leftShard.FromTxNum, gap.gapMax, min(maxNew, room), leftOld, dictBudget, workers)
+					ref, built, err := f.buildShard(ctx, dir, sources, leftShard.FromTxNum, gap.gapMax, min(maxNew, policy.maxSources), leftOld, freshBudget, workers, policy.maxSources)
 					_ = leftOld.Close()
 					if err != nil || built {
 						return ref, built, err
@@ -1517,14 +1628,14 @@ func (f *hashedRoutingFamily) buildWithPolicy(
 		// right edge so the built shard's ToTxNum touches gap.gapMax cleanly
 		// with zero newly created holes on the right.
 		maxAdd := min(maxNew, policy.maxSources)
-		chunkStart, ok, err := selectHashedRoutingSuffixStart(ctx, dir, gapSources, maxAdd, dictBudget)
+		chunkStart, ok, err := selectHashedRoutingSuffixStart(ctx, dir, gapSources, maxAdd, freshBudget)
 		if err != nil {
 			return ref, false, err
 		}
 		if !ok {
 			continue
 		}
-		ref, built, err := f.buildShard(ctx, dir, sources, gapSources[chunkStart].history.FromTxNum, gap.gapMax, maxAdd, nil, dictBudget, workers)
+		ref, built, err := f.buildShard(ctx, dir, sources, gapSources[chunkStart].history.FromTxNum, gap.gapMax, maxAdd, nil, freshBudget, workers, policy.maxSources)
 		if err != nil || built {
 			return ref, built, err
 		}
@@ -1574,7 +1685,7 @@ func (f *hashedRoutingFamily) buildWithPolicy(
 			if allowSealedRewrite && dictBudget >= hashedRoutingIdleDictionaryKeys {
 				rebuildBudget = ^uint64(0)
 			}
-			ref, built, err := f.buildShard(ctx, dir, sources, shard.FromTxNum, shard.ToTxNum, min(maxNew, policy.maxSources), old, rebuildBudget, workers)
+			ref, built, err := f.buildShard(ctx, dir, sources, shard.FromTxNum, shard.ToTxNum, min(maxNew, policy.maxSources), old, rebuildBudget, workers, policy.maxSources)
 			_ = old.Close()
 			if err != nil || built {
 				return ref, built, err
@@ -1598,6 +1709,7 @@ func (f *hashedRoutingFamily) buildShard(
 	old *hashedRoutingReader,
 	dictBudget uint64,
 	workers int,
+	maxShardSources int,
 ) (ref SegmentRef, built bool, err error) {
 	if err := contextError(ctx); err != nil {
 		return ref, false, err
@@ -1605,6 +1717,11 @@ func (f *hashedRoutingFamily) buildShard(
 	if maxNew < 1 {
 		return ref, false, nil
 	}
+	if maxShardSources <= 0 || maxShardSources > hashedRoutingShardMaxSources {
+		maxShardSources = hashedRoutingShardMaxSources
+	}
+	origMaxNew := maxNew
+	origDictBudget := dictBudget
 	var windowSources []accountRoutingHistorySource
 	for _, s := range sources {
 		if s.history.FromTxNum >= windowMin && s.history.ToTxNum <= windowMax {
@@ -1620,7 +1737,7 @@ func (f *hashedRoutingFamily) buildShard(
 	// bucketMask bits remain strictly invariant). If compaction replaced any old
 	// source inside this shard, rebuild cleanly from the active window sources.
 	appendOnly := false
-	if old != nil && len(old.metadata.sources) < hashedRoutingShardMaxSources {
+	if old != nil && len(old.metadata.sources) < maxShardSources {
 		activeInWindow := make(map[[32]byte]struct{}, len(windowSources))
 		for _, s := range windowSources {
 			activeInWindow[s.pairID] = struct{}{}
@@ -1634,11 +1751,33 @@ func (f *hashedRoutingFamily) buildShard(
 		}
 		appendOnly = allSurvive
 	}
+	if appendOnly {
+		room := maxShardSources - len(old.metadata.sources)
+		if room < 1 {
+			return ref, false, nil
+		}
+		if maxNew > room {
+			maxNew = room
+		}
+		dictBudget = hashedRoutingAppendAdmissionBudget(dictBudget, old.metadata.header.rows)
+	}
 	// When rebuilding an existing shard from scratch after compaction, do not
-	// replace it with a truncated prefix if maxNew cannot cover the shard.
+	// replace it with a truncated prefix if maxNew cannot cover the old shard's
+	// original boundary [old.from, old.to]. Once the overlapping replacement
+	// window covers >= old.to, any subsequent tail sources beyond old.to may be
+	// deferred to a later pass without stalling the unsealed shard.
 	if old != nil && !appendOnly {
-		targetSources := min(len(windowSources), hashedRoutingShardMaxSources)
-		if maxNew < targetSources {
+		minCoverSources := len(windowSources)
+		for idx, s := range windowSources {
+			if s.history.ToTxNum >= old.metadata.header.to {
+				minCoverSources = idx + 1
+				break
+			}
+		}
+		if minCoverSources > maxShardSources {
+			minCoverSources = maxShardSources
+		}
+		if maxNew < minCoverSources {
 			return ref, false, nil
 		}
 	}
@@ -1714,10 +1853,23 @@ func (f *hashedRoutingFamily) buildShard(
 	}
 
 	var ids [][32]byte
+	var sourceToTx []uint64
 	var mergeOld *hashedRoutingReader
 	from, to := ^uint64(0), uint64(0)
 	if appendOnly {
 		ids = append([][32]byte(nil), old.metadata.sources...)
+		if old.metadata.compact != nil {
+			sourceToTx = append([]uint64(nil), old.metadata.compact.sourceToTx...)
+		} else {
+			toTxByID := make(map[[32]byte]uint64, len(windowSources))
+			for _, s := range windowSources {
+				toTxByID[s.pairID] = s.history.ToTxNum
+			}
+			sourceToTx = make([]uint64, len(ids))
+			for i, id := range ids {
+				sourceToTx[i] = toTxByID[id]
+			}
+		}
 		mergeOld = old
 		from = old.metadata.header.from
 		to = old.metadata.header.to
@@ -1777,11 +1929,12 @@ func (f *hashedRoutingFamily) buildShard(
 				remainingBudget = 0
 			}
 			ids = append(ids, id)
+			sourceToTx = append(sourceToTx, history.ToTxNum)
 			from = min(from, history.FromTxNum)
 			to = max(to, history.ToTxNum)
 			added++
 		}
-		if old != nil && !appendOnly && budgetTruncated {
+		if old != nil && !appendOnly && budgetTruncated && (added == 0 || to < old.metadata.header.to) {
 			return ref, false, nil
 		}
 	} else {
@@ -1834,7 +1987,7 @@ func (f *hashedRoutingFamily) buildShard(
 			bit := uint64(1) << uint(srcIdx/hashedRoutingBucketSources)
 			toScan = append(toScan, scanItem{source: s, bit: bit})
 		}
-		if old != nil && !appendOnly && budgetTruncated {
+		if old != nil && !appendOnly && budgetTruncated && (len(toScan) == 0 || toScan[len(toScan)-1].source.history.ToTxNum < old.metadata.header.to) {
 			return ref, false, nil
 		}
 		if len(toScan) == 0 {
@@ -1901,7 +2054,7 @@ func (f *hashedRoutingFamily) buildShard(
 			}
 			if budgetSkipped.Load() {
 				_ = collector.Close()
-				return f.buildShard(ctx, dir, sources, windowMin, windowMax, maxNew, old, dictBudget, 1)
+				return f.buildShard(ctx, dir, sources, windowMin, windowMax, origMaxNew, old, origDictBudget, 1, maxShardSources)
 			}
 			if err := contextError(ctx); err != nil {
 				return ref, false, err
@@ -1909,6 +2062,7 @@ func (f *hashedRoutingFamily) buildShard(
 		}
 		for _, item := range toScan {
 			ids = append(ids, item.source.pairID)
+			sourceToTx = append(sourceToTx, item.source.history.ToTxNum)
 			from = min(from, item.source.history.FromTxNum)
 			to = max(to, item.source.history.ToTxNum)
 			added++
@@ -1935,6 +2089,36 @@ func (f *hashedRoutingFamily) buildShard(
 		return ref, false, err
 	}
 	defer func() { directory.Close(); os.Remove(directory.Name()) }()
+
+	useCompact := f.compactMagic != ([8]byte{}) && (compactRoutingV2EnabledForContext(ctx) || (mergeOld != nil && mergeOld.metadata.compact != nil))
+	if useCompact {
+		pw := newCompactRoutingPageWriter(uint32(len(ids)), bufio.NewWriterSize(data, 1<<20), bufio.NewWriterSize(directory, 64<<10), f.corruptErr)
+		cw := &compactRoutingCollapsingWriter{pw: pw, resolver: newCompactRoutingBoundResolver(sourceToTx)}
+		merge := &hashedRoutingMerge{
+			ctx:        ctx,
+			corruptErr: f.corruptErr,
+			emit: func(key [hashedRoutingKeyHashBytes]byte, bound, mask uint64) error {
+				return cw.put(hashedRoutingKeyHash64(key), min(bound, to), mask)
+			},
+		}
+		if mergeOld != nil {
+			merge.old = &hashedRoutingIterator{reader: mergeOld}
+		}
+		if _, err = loadHistoryETLContext(ctx, collector, merge); err != nil {
+			return ref, false, err
+		}
+		if err = merge.finish(); err != nil {
+			return ref, false, err
+		}
+		if err = cw.finish(); err != nil {
+			return ref, false, err
+		}
+		ref, err = finalizeCompactRoutingFile(ctx, dir, f.kind, f.fileStem, f.compactMagic, ids, sourceToTx, from, to, pw, directory, data, f.corruptErr)
+		if err != nil {
+			return SegmentRef{}, false, err
+		}
+		return ref, true, nil
+	}
 
 	w := &hashedRoutingPageWriter{
 		corruptErr:  f.corruptErr,
@@ -2113,6 +2297,55 @@ func (f *hashedRoutingFamily) checkContext(ctx context.Context, dir string, mani
 	}
 	if err := advance(); err != nil {
 		return err
+	}
+	if r.metadata.compact != nil {
+		var haveWant bool
+		var wantHash, wantBoundAcc, wantMaskAcc uint64
+		verifyWant := func() error {
+			if !haveWant {
+				return nil
+			}
+			for present && hashedRoutingKeyHash64(current) < wantHash {
+				if err := advance(); err != nil {
+					return err
+				}
+			}
+			if !present || hashedRoutingKeyHash64(current) != wantHash || bound < wantBoundAcc || (mask&wantMaskAcc) != wantMaskAcc {
+				return f.corruptErr
+			}
+			haveWant = false
+			return nil
+		}
+		checker := &hashedRoutingMerge{ctx: ctx, corruptErr: f.corruptErr, emit: func(key [hashedRoutingKeyHashBytes]byte, wantBound, wantMask uint64) error {
+			kh := hashedRoutingKeyHash64(key)
+			if haveWant && kh == wantHash {
+				if wantBound > wantBoundAcc {
+					wantBoundAcc = wantBound
+				}
+				wantMaskAcc |= wantMask
+				return nil
+			}
+			if err := verifyWant(); err != nil {
+				return err
+			}
+			haveWant, wantHash, wantBoundAcc, wantMaskAcc = true, kh, wantBound, wantMask
+			return nil
+		}}
+		if _, err := loadHistoryETLContext(ctx, collector, checker); err != nil {
+			return err
+		}
+		if err := checker.finish(); err != nil {
+			return err
+		}
+		if err := verifyWant(); err != nil {
+			return err
+		}
+		for present {
+			if err := advance(); err != nil {
+				return err
+			}
+		}
+		return contextError(ctx)
 	}
 	checker := &hashedRoutingMerge{ctx: ctx, corruptErr: f.corruptErr, emit: func(key [hashedRoutingKeyHashBytes]byte, wantBound, wantMask uint64) error {
 		for present && bytes.Compare(current[:], key[:]) < 0 {
