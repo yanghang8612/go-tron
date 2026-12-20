@@ -165,8 +165,8 @@ func TestStateReadAheadWarmsTransferAssetPointReads(t *testing.T) {
 	defer prefetcher.Close()
 
 	readsAfterWarmup := base.gets.Load()
-	if readsAfterWarmup != 15 {
-		t.Fatalf("durable warmup reads = %d, want 4 accounts + 6 asset rows + 5 permission/resource rows", readsAfterWarmup)
+	if readsAfterWarmup != 14 {
+		t.Fatalf("durable warmup reads = %d, want 4 accounts + 6 asset rows + 4 permission/bandwidth rows", readsAfterWarmup)
 	}
 	for _, row := range rows {
 		if _, ok, err := rawdb.ReadStateKVLatestNoCopy(buffer, row.address, generation, row.domain, row.key); err != nil || !ok {
@@ -177,7 +177,7 @@ func TestStateReadAheadWarmsTransferAssetPointReads(t *testing.T) {
 		t.Fatalf("canonical TransferAsset reads reached durable base after warmup: before=%d after=%d", readsAfterWarmup, got)
 	}
 	stats := prefetcher.Stats()
-	if stats.Rows != 15 || stats.Present != 10 || stats.Missing != 5 || stats.Errors != 0 {
+	if stats.Rows != 14 || stats.Present != 10 || stats.Missing != 4 || stats.Errors != 0 {
 		t.Fatalf("stats = %+v", stats)
 	}
 }

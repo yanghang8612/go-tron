@@ -460,6 +460,7 @@ type stateReadAheadTarget struct {
 	delegationReceiver bool
 	rewardVotes        bool
 	mayCreate          bool
+	needsResourceAux   bool
 	needsBandwidthV1   bool
 	needsBandwidthV2   bool
 	needsEnergyV2      bool
@@ -735,7 +736,9 @@ func (p *StateReadAhead) warmBlockWithScratch(job stateReadAheadJob, scratch *st
 			rows.AddKV(target.address, generation, kvdomains.AccountPermissionAux, key)
 		})
 		if target.owner || target.delegationReceiver {
-			rows.AddKV(target.address, generation, kvdomains.AccountResourceAux, accountResourceKey)
+			if target.needsResourceAux || target.delegationReceiver {
+				rows.AddKV(target.address, generation, kvdomains.AccountResourceAux, accountResourceKey)
+			}
 			if target.needsBandwidthV1 {
 				rows.AddKV(target.address, generation, kvdomains.AccountFrozenBandwidthAux, accountFrozenBandwidthKey(0))
 			}
@@ -1288,6 +1291,7 @@ func stateReadAheadTargetsForTxsInto(scratch *stateReadAheadWorkerScratch, witne
 			return
 		}
 		if oi := add(owner[:], false); oi >= 0 {
+			targets[oi].needsResourceAux = true
 			switch resource {
 			case corepb.ResourceCode_ENERGY:
 				targets[oi].needsEnergyV2 = true
@@ -1356,6 +1360,7 @@ func stateReadAheadTargetsForTxsInto(scratch *stateReadAheadWorkerScratch, witne
 			}
 		case *contractpb.CreateSmartContract:
 			if ownerIdx >= 0 {
+				targets[ownerIdx].needsResourceAux = true
 				targets[ownerIdx].needsEnergyV2 = true
 			}
 			if c.CallTokenValue > 0 && c.TokenId > 0 && len(c.OwnerAddress) == tcommon.AddressLength {
@@ -1367,6 +1372,7 @@ func stateReadAheadTargetsForTxsInto(scratch *stateReadAheadWorkerScratch, witne
 			}
 		case *contractpb.TriggerSmartContract:
 			if ownerIdx >= 0 {
+				targets[ownerIdx].needsResourceAux = true
 				targets[ownerIdx].needsEnergyV2 = true
 			}
 			if len(c.ContractAddress) == tcommon.AddressLength {
@@ -1396,10 +1402,16 @@ func stateReadAheadTargetsForTxsInto(scratch *stateReadAheadWorkerScratch, witne
 				}
 			}
 		case *contractpb.FreezeBalanceContract:
+			if ownerIdx >= 0 {
+				targets[ownerIdx].needsResourceAux = true
+			}
 			if len(c.ReceiverAddress) > 0 {
 				recordLegacyDelegation(c.GetOwnerAddress(), c.GetReceiverAddress(), c.GetResource())
 			}
 		case *contractpb.UnfreezeBalanceContract:
+			if ownerIdx >= 0 {
+				targets[ownerIdx].needsResourceAux = true
+			}
 			addRewardOwner(c.GetOwnerAddress(), true, false)
 			if len(c.ReceiverAddress) > 0 {
 				recordLegacyDelegation(c.GetOwnerAddress(), c.GetReceiverAddress(), c.GetResource())
@@ -1409,8 +1421,14 @@ func stateReadAheadTargetsForTxsInto(scratch *stateReadAheadWorkerScratch, witne
 		case *contractpb.UnDelegateResourceContract:
 			recordDelegation(c.GetOwnerAddress(), c.GetReceiverAddress(), c.GetResource())
 		case *contractpb.WithdrawBalanceContract:
+			if ownerIdx >= 0 {
+				targets[ownerIdx].needsResourceAux = true
+			}
 			addRewardOwner(c.GetOwnerAddress(), true, false)
 		case *contractpb.VoteWitnessContract:
+			if ownerIdx >= 0 {
+				targets[ownerIdx].needsResourceAux = true
+			}
 			addRewardOwner(c.GetOwnerAddress(), true, true)
 			for i, vote := range c.Votes {
 				if i >= params.MaxVoteNumber {
@@ -1421,14 +1439,24 @@ func stateReadAheadTargetsForTxsInto(scratch *stateReadAheadWorkerScratch, witne
 				}
 			}
 		case *contractpb.FreezeBalanceV2Contract:
-			if ownerIdx >= 0 && c.GetResource() == corepb.ResourceCode_ENERGY {
-				targets[ownerIdx].needsEnergyV2 = true
+			if ownerIdx >= 0 {
+				targets[ownerIdx].needsResourceAux = true
+				if c.GetResource() == corepb.ResourceCode_ENERGY {
+					targets[ownerIdx].needsEnergyV2 = true
+				}
 			}
 		case *contractpb.UnfreezeBalanceV2Contract:
-			if ownerIdx >= 0 && c.GetResource() == corepb.ResourceCode_ENERGY {
-				targets[ownerIdx].needsEnergyV2 = true
+			if ownerIdx >= 0 {
+				targets[ownerIdx].needsResourceAux = true
+				if c.GetResource() == corepb.ResourceCode_ENERGY {
+					targets[ownerIdx].needsEnergyV2 = true
+				}
 			}
 			addRewardOwner(c.GetOwnerAddress(), true, false)
+		case *contractpb.WithdrawExpireUnfreezeContract, *contractpb.CancelAllUnfreezeV2Contract:
+			if ownerIdx >= 0 {
+				targets[ownerIdx].needsResourceAux = true
+			}
 		case *contractpb.UpdateAssetContract:
 			hasUpdateAsset = true
 		case *contractpb.TransferAssetContract:

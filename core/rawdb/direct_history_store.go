@@ -966,6 +966,36 @@ func (c *directHistoryCursor) View(key []byte, fn func([]byte) error) (bool, err
 	}
 	return c.hot.View(key, fn)
 }
+
+func (c *directHistoryCursor) GetPrefixedHash8(prefix []byte, hash [32]byte) (val [8]byte, valLen int, found bool, err error) {
+	target := c.hot
+	if IsDirectHistoryKey(prefix) {
+		target = c.history
+	}
+	if fast, ok := target.(pointread.PrefixedHashCursor); ok {
+		return fast.GetPrefixedHash8(prefix, hash)
+	}
+	var keyBuf [64]byte
+	var key []byte
+	need := len(prefix) + len(hash)
+	if need <= len(keyBuf) {
+		n := copy(keyBuf[:], prefix)
+		copy(keyBuf[n:], hash[:])
+		key = keyBuf[:need]
+	} else {
+		key = make([]byte, need)
+		n := copy(key, prefix)
+		copy(key[n:], hash[:])
+	}
+	found, err = target.View(key, func(data []byte) error {
+		valLen = len(data)
+		if valLen == len(val) {
+			copy(val[:], data)
+		}
+		return nil
+	})
+	return val, valLen, found, err
+}
 func (c *directHistoryCursor) Close() (err error) {
 	if c == nil || !c.closed.CompareAndSwap(false, true) {
 		return nil

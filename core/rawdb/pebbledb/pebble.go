@@ -449,6 +449,7 @@ type pointReadCursor struct {
 	purpose                                pointread.CursorPurpose
 	getSnapshot                            *pebble.Snapshot
 	prefix                                 []byte
+	keyScratch                             [64]byte
 	getCalls, getHits, getErrors, getNanos uint64
 	lastUnboundedError                     error
 }
@@ -459,6 +460,7 @@ var _ pointread.Snapshotter = (*Database)(nil)
 var _ pointread.CapacitySnapshotter = (*Database)(nil)
 var _ pointread.Snapshot = (*pointReadSnapshot)(nil)
 var _ pointread.Cursor = (*pointReadCursor)(nil)
+var _ pointread.PrefixedHashCursor = (*pointReadCursor)(nil)
 var _ pointread.KeyValueSnapshotter = (*Database)(nil)
 var _ pointread.KeyValueSnapshot = (*keyValueSnapshot)(nil)
 var _ pointread.PrefixSeeker = (*keyValueSnapshot)(nil)
@@ -747,6 +749,47 @@ func (c *pointReadCursor) View(key []byte, fn func(value []byte) error) (bool, e
 		return false, nil
 	}
 	return true, fn(c.iter.Value())
+}
+
+func (c *pointReadCursor) GetPrefixedHash8(prefix []byte, hash [32]byte) (val [8]byte, valLen int, found bool, err error) {
+	if c == nil {
+		return val, 0, false, pebble.ErrClosed
+	}
+	var key []byte
+	need := len(prefix) + len(hash)
+	if need <= len(c.keyScratch) {
+		n := copy(c.keyScratch[:], prefix)
+		copy(c.keyScratch[n:], hash[:])
+		key = c.keyScratch[:need]
+	} else {
+		key = make([]byte, need)
+		n := copy(key, prefix)
+		copy(key[n:], hash[:])
+	}
+	if c.getSnapshot != nil {
+		if c.unbounded {
+			c.lastUnboundedError = nil
+		}
+		return c.getInto8(key)
+	}
+	if c.iter == nil {
+		return val, 0, false, pebble.ErrClosed
+	}
+	if !bytes.HasPrefix(key, c.prefix) {
+		return val, 0, false, nil
+	}
+	if !c.iter.SeekPrefixGE(key) {
+		return val, 0, false, c.iter.Error()
+	}
+	if !bytes.Equal(c.iter.Key(), key) {
+		return val, 0, false, nil
+	}
+	data := c.iter.Value()
+	valLen = len(data)
+	if valLen == len(val) {
+		copy(val[:], data)
+	}
+	return val, valLen, true, nil
 }
 
 func (c *pointReadCursor) Close() error {

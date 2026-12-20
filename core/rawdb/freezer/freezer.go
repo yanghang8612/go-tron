@@ -147,6 +147,7 @@ type Freezer struct {
 	readonly                      bool
 	tables                        map[string]*freezerTable // Data tables for storing everything
 	v2                            *v2Store                 // Immutable Zstd segment prefix, if present
+	txIndexMu                     sync.RWMutex             // Guards txIndex independently from v2Mu block appends (lock order: v2Mu -> txIndexMu)
 	txIndex                       *TransactionIndexStore   // Immutable transaction hash -> location runs
 	v2Tail                        atomic.Uint64            // Monotonic logical V2 tail preserved across Close()
 	v2DurableCoverage             atomic.Uint64            // Monotonic high-water durable V2 coverage published on disk
@@ -3089,8 +3090,10 @@ func (f *Freezer) Close() error {
 		unregisterOpenWritableFreezer(f)
 		oldV2 := f.v2
 		f.v2 = nil
+		f.txIndexMu.Lock()
 		oldTxIndex := f.txIndex
 		f.txIndex = nil
+		f.txIndexMu.Unlock()
 		f.v2Mu.Unlock()
 		if oldV2 != nil {
 			if err := oldV2.Close(); err != nil {
@@ -3132,8 +3135,8 @@ func (f *Freezer) TransactionIndexCandidates(hash [32]byte) ([]uint64, error) {
 	if err := f.checkRecoveryErr(); err != nil {
 		return nil, err
 	}
-	f.v2Mu.RLock()
-	defer f.v2Mu.RUnlock()
+	f.txIndexMu.RLock()
+	defer f.txIndexMu.RUnlock()
 	if f.txIndex == nil {
 		return nil, nil
 	}
@@ -3149,8 +3152,8 @@ func (f *Freezer) TransactionIndexCandidatesSince(hash [32]byte, minBlock uint64
 	if err := f.checkRecoveryErr(); err != nil {
 		return nil, err
 	}
-	f.v2Mu.RLock()
-	defer f.v2Mu.RUnlock()
+	f.txIndexMu.RLock()
+	defer f.txIndexMu.RUnlock()
 	if f.txIndex == nil {
 		return nil, nil
 	}
@@ -3161,8 +3164,8 @@ func (f *Freezer) TransactionIndexCoverage() uint64 {
 	if f == nil {
 		return 0
 	}
-	f.v2Mu.RLock()
-	defer f.v2Mu.RUnlock()
+	f.txIndexMu.RLock()
+	defer f.txIndexMu.RUnlock()
 	if f.txIndex == nil {
 		return 0
 	}
@@ -3173,8 +3176,8 @@ func (f *Freezer) TransactionIndexTail() uint64 {
 	if f == nil {
 		return 0
 	}
-	f.v2Mu.RLock()
-	defer f.v2Mu.RUnlock()
+	f.txIndexMu.RLock()
+	defer f.txIndexMu.RUnlock()
 	if f.txIndex == nil {
 		return 0
 	}
@@ -3250,7 +3253,9 @@ func (f *Freezer) PublishTransactionIndexRun(result TransactionIndexBuildResult)
 	// under its write lock makes the coverage and run list visible together;
 	// existing run handles and directories retain their original ownership.
 	f.v2Mu.Lock()
+	f.txIndexMu.Lock()
 	if f.txIndex != current {
+		f.txIndexMu.Unlock()
 		f.v2Mu.Unlock()
 		_ = run.Close()
 		return errors.New("transaction index publish: live store changed during installation")
@@ -3258,6 +3263,7 @@ func (f *Freezer) PublishTransactionIndexRun(result TransactionIndexBuildResult)
 	current.runs = append(current.runs, run)
 	current.manifestRuns = append(current.manifestRuns, transactionIndexManifestRunForResult(result))
 	current.coverage = result.EndBlock
+	f.txIndexMu.Unlock()
 	f.v2Mu.Unlock()
 	return nil
 }
@@ -3442,6 +3448,7 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 		if mergedRun, openErr := OpenTransactionIndexRun(outcome.result.Path); openErr == nil {
 			var oldLeft, oldRight *TransactionIndexRun
 			f.v2Mu.Lock()
+			f.txIndexMu.Lock()
 			if f.txIndex == current && outcome.mergeAt >= 0 && outcome.mergeAt+1 < len(current.runs) &&
 				len(current.runs) == len(current.manifestRuns) &&
 				current.manifestRuns[outcome.mergeAt] == outcome.left &&
@@ -3459,6 +3466,7 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 				current.manifestRuns = newManifest
 				swapped = true
 			}
+			f.txIndexMu.Unlock()
 			f.v2Mu.Unlock()
 			if swapped {
 				_ = oldLeft.Close()
@@ -3511,8 +3519,10 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 
 func (f *Freezer) replaceTransactionIndexStore(store *TransactionIndexStore) {
 	f.v2Mu.Lock()
+	f.txIndexMu.Lock()
 	old := f.txIndex
 	f.txIndex = store
+	f.txIndexMu.Unlock()
 	f.v2Mu.Unlock()
 	if old != nil {
 		_ = old.Close()

@@ -22,15 +22,16 @@ const recentTxWindowBlocks uint64 = 65536
 // and cold transaction indexes, it gives BlockChain an exact validateDup view
 // matching java-tron Manager.validateDup.
 type pendingTxIndex struct {
-	mu         sync.RWMutex
-	txBlock    map[tcommon.Hash]uint64
-	byBlock    map[uint64][]tcommon.Hash
-	blockOrder []uint64
-	orderHead  int
-	minBlock   uint64
-	maxBlock   uint64
-	ordered    bool
-	pruneGen   atomic.Uint64
+	mu            sync.RWMutex
+	txBlock       map[tcommon.Hash]uint64
+	byBlock       map[uint64][]tcommon.Hash
+	blockOrder    []uint64
+	orderHead     int
+	minBlock      uint64
+	maxBlock      uint64
+	ordered       bool
+	peakTxEntries int
+	pruneGen      atomic.Uint64
 }
 
 // PruneGeneration returns a monotonically increasing counter bumped whenever
@@ -107,6 +108,9 @@ func (idx *pendingTxIndex) AddBlock(blockNum uint64, txs []*types.Transaction) {
 		if prev, exists := idx.txBlock[h]; !exists || blockNum < prev {
 			idx.txBlock[h] = blockNum
 		}
+	}
+	if n := len(idx.txBlock); n > idx.peakTxEntries {
+		idx.peakTxEntries = n
 	}
 	if blockNum > recentTxWindowBlocks {
 		if idx.pruneUpToLocked(blockNum - recentTxWindowBlocks) {
@@ -198,7 +202,42 @@ func (idx *pendingTxIndex) RemoveBlock(blockNum uint64) {
 			}
 		}
 	}
+	idx.maybeShrinkMapsLocked()
 	idx.pruneGen.Add(1)
+}
+
+const (
+	pendingTxIndexResetEmptyPeakThreshold = 4096
+	pendingTxIndexShrinkPeakThreshold     = 65536
+)
+
+// maybeShrinkMapsLocked releases Go map bucket arrays that grew during a
+// StageTxLookup backlog burst. Go's delete() never shrinks map backing storage,
+// which otherwise pins hundreds of MiB of empty buckets in live heap.
+func (idx *pendingTxIndex) maybeShrinkMapsLocked() {
+	if len(idx.byBlock) == 0 {
+		if idx.peakTxEntries >= pendingTxIndexResetEmptyPeakThreshold {
+			idx.txBlock = nil
+			idx.byBlock = nil
+			idx.blockOrder = nil
+			idx.orderHead = 0
+			idx.peakTxEntries = 0
+		}
+		return
+	}
+	if idx.peakTxEntries >= pendingTxIndexShrinkPeakThreshold && len(idx.txBlock)*4 < idx.peakTxEntries {
+		shrunkTx := make(map[tcommon.Hash]uint64, len(idx.txBlock))
+		for h, b := range idx.txBlock {
+			shrunkTx[h] = b
+		}
+		shrunkByBlock := make(map[uint64][]tcommon.Hash, len(idx.byBlock))
+		for b, hs := range idx.byBlock {
+			shrunkByBlock[b] = hs
+		}
+		idx.txBlock = shrunkTx
+		idx.byBlock = shrunkByBlock
+		idx.peakTxEntries = len(idx.txBlock)
+	}
 }
 
 func (idx *pendingTxIndex) resetOrderLocked() {
@@ -262,6 +301,9 @@ func (idx *pendingTxIndex) pruneUpToLocked(blockNum uint64) bool {
 		} else {
 			idx.advanceOrderHeadLocked()
 		}
+		if removed {
+			idx.maybeShrinkMapsLocked()
+		}
 		return removed
 	}
 	removed := false
@@ -279,6 +321,9 @@ func (idx *pendingTxIndex) pruneUpToLocked(blockNum uint64) bool {
 	}
 	if len(idx.byBlock) == 0 {
 		idx.resetOrderLocked()
+	}
+	if removed {
+		idx.maybeShrinkMapsLocked()
 	}
 	return removed
 }
@@ -334,6 +379,7 @@ func (idx *pendingTxIndex) RewindAfter(lca uint64) {
 			idx.resetOrderLocked()
 		}
 	}
+	idx.maybeShrinkMapsLocked()
 	// Always bump pruneGen on rewind even when pendingTxIndex was already empty
 	// (e.g. after non-deferred commits drained it), because the caller may have
 	// deleted orphaned durable tx-index rows from chaindb that an in-flight
@@ -354,6 +400,7 @@ func (idx *pendingTxIndex) Reset() {
 	idx.minBlock = 0
 	idx.maxBlock = 0
 	idx.ordered = true
+	idx.peakTxEntries = 0
 	idx.pruneGen.Add(1)
 }
 

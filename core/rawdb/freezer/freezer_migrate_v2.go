@@ -1023,8 +1023,10 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 			f.v2 = newStore
 			f.v2Tail.Store(newStore.tail)
 			if newIndex != nil {
+				f.txIndexMu.Lock()
 				oldIndex = f.txIndex
 				f.txIndex = newIndex
+				f.txIndexMu.Unlock()
 			}
 			f.v2PendingTailAdvance = false
 			f.v2PendingTailAdvanceFrom = 0
@@ -1572,8 +1574,10 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 	if err := f.withRecoveryCheckReadLock(false, func() error {
 		f.recordDurableV2Coverage(newStore.coverage)
 		f.v2Mu.Lock()
+		f.txIndexMu.Lock()
 		oldStore, oldIndex = f.v2, f.txIndex
 		f.v2, f.txIndex = newStore, newIndex
+		f.txIndexMu.Unlock()
 		f.v2Tail.Store(newStore.tail)
 		f.v2PendingTailAdvance = false
 		f.v2PendingTailAdvanceFrom = 0
@@ -1695,8 +1699,10 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 
 	f.recordDurableV2Coverage(expectedEnd)
 	f.v2Mu.Lock()
+	f.txIndexMu.Lock()
 	oldStore, oldIndex := f.v2, f.txIndex
 	f.v2, f.txIndex = newStore, newIndex
+	f.txIndexMu.Unlock()
 	// Publish head strictly before v2Tail so lock-free readers never observe
 	// V2Tail() > Ancients().
 	f.head.Store(expectedEnd)
@@ -1884,12 +1890,16 @@ func (f *Freezer) installV2ManifestStateIncremental(
 			err = store.installManifestReaders(manifest, readers)
 		}
 		if err == nil {
-			if appendRun != nil {
-				appendTarget.runs = append(appendTarget.runs, appendRun)
-				appendTarget.manifestRuns = append(appendTarget.manifestRuns, appendDecl)
-				appendTarget.coverage = appendDecl.EndBlock
-			} else if replaceIndex != nil {
-				oldIndex, f.txIndex = f.txIndex, replaceIndex
+			if appendRun != nil || replaceIndex != nil {
+				f.txIndexMu.Lock()
+				if appendRun != nil {
+					appendTarget.runs = append(appendTarget.runs, appendRun)
+					appendTarget.manifestRuns = append(appendTarget.manifestRuns, appendDecl)
+					appendTarget.coverage = appendDecl.EndBlock
+				} else if replaceIndex != nil {
+					oldIndex, f.txIndex = f.txIndex, replaceIndex
+				}
+				f.txIndexMu.Unlock()
 			}
 			if direct {
 				f.head.Store(logicalHead)

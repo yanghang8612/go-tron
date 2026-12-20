@@ -11,7 +11,7 @@ import (
 
 // Exercise the actual production factories rather than duplicating their options.
 func TestStorageCursorRetentionRoleIsolation(t *testing.T) {
-	engine, err := pebble.Open(t.TempDir(), &pebble.Options{DisableAutomaticCompactions: true, L0StopWritesThreshold: 64})
+	engine, err := pebble.Open(t.TempDir(), &pebble.Options{DisableAutomaticCompactions: true, L0StopWritesThreshold: 128})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,8 +72,8 @@ func TestStorageCursorRetentionRoleIsolation(t *testing.T) {
 		t.Fatal(e)
 	}
 
-	// Flush past 32 overlapping L0 tables; unbounded prefetch retains 32 before falling back.
-	for i := 20; i < 36; i++ {
+	// Flush past 64 overlapping L0 tables; unbounded prefetch retains 64 before falling back.
+	for i := 20; i < 68; i++ {
 		for _, k := range []string{"a", "z"} {
 			if err = engine.Set([]byte(k), []byte(fmt.Sprint(i)), pebble.NoSync); err != nil {
 				t.Fatal(err)
@@ -95,7 +95,7 @@ func TestStorageCursorRetentionRoleIsolation(t *testing.T) {
 		t.Fatalf("unbounded role missing: %v %v", found, e)
 	}
 	stats2 := r2.(*pointReadCursor).getCursor.Stats()
-	if stats2.MaxRetained != 32 || stats2.TableFallbackAllLeased == 0 {
+	if stats2.MaxRetained != 64 || stats2.TableFallbackAllLeased == 0 {
 		t.Fatalf("unbounded prefetch retention %+v", stats2)
 	}
 	if e = r2.Close(); e != nil {
@@ -109,14 +109,14 @@ func TestStorageCursorRetentionRoleIsolation(t *testing.T) {
 func TestPrefetchRetentionRecoveryKeepsSixteenAndSnapshot(t *testing.T) {
 	fs := &pointGetFailFS{FS: vfs.NewMem()}
 	cache := pebble.NewCache(0)
-	p, e := pebble.Open("recovery-retention", &pebble.Options{FS: fs, Cache: cache, Comparer: exactPointComparer, DisableAutomaticCompactions: true, L0StopWritesThreshold: 64})
+	p, e := pebble.Open("recovery-retention", &pebble.Options{FS: fs, Cache: cache, Comparer: exactPointComparer, DisableAutomaticCompactions: true, L0StopWritesThreshold: 128})
 	cache.Unref()
 	if e != nil {
 		t.Fatal(e)
 	}
 	d := &Database{db: p, boundedPointGet: true}
 	defer d.Close()
-	for i := 0; i < 36; i++ {
+	for i := 0; i < 68; i++ {
 		for _, key := range []string{"a", "z"} {
 			if e = p.Set([]byte(key), []byte(fmt.Sprint(i)), pebble.NoSync); e != nil {
 				t.Fatal(e)
@@ -153,7 +153,7 @@ func TestPrefetchRetentionRecoveryKeepsSixteenAndSnapshot(t *testing.T) {
 		t.Fatalf("pinned missing retry: %t/%v", ok, e)
 	}
 	stats := r.(*pointReadCursor).getCursor.Stats()
-	if stats.MaxRetained != 32 || stats.TableFallbackAllLeased == 0 {
+	if stats.MaxRetained != 64 || stats.TableFallbackAllLeased == 0 {
 		t.Fatalf("recreated prefetch policy: %+v", stats)
 	}
 }

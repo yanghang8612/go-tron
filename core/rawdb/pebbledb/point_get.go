@@ -10,14 +10,15 @@ import (
 	"github.com/tronprotocol/go-tron/core/pointread"
 )
 
-// Prefetch sorts keys ascending and retains up to 32 overlapping L0/L-level
-// tables across chains of point reads (canonical random storage retains 64).
-// Overflow backing remains lazy in Pebble and is allocated only on table five.
+// Prefetch sorts keys ascending and retains up to 64 overlapping L0/L-level
+// tables across chains of point reads (matching canonical random storage and
+// tx-index cursors). Overflow backing remains lazy in Pebble and is allocated
+// only on table five.
 func pointReadGetCursorOptions(unbounded bool, purpose pointread.CursorPurpose) pebble.GetCursorOptions {
 	if unbounded {
 		return pebble.GetCursorOptions{
 			UseL6Filters:      true,
-			MaxRetainedTables: 32,
+			MaxRetainedTables: 64,
 		}
 	}
 	if purpose == pointread.CursorPurposeTxIndex {
@@ -81,6 +82,46 @@ func (c *pointReadCursor) viewGet(key []byte, fn func([]byte) error) (found bool
 		}
 	}()
 	return true, fn(value)
+}
+
+func (c *pointReadCursor) getInto8(key []byte) (val [8]byte, valLen int, found bool, err error) {
+	if !bytes.HasPrefix(key, c.prefix) {
+		return val, 0, false, nil
+	}
+	started := time.Now()
+	var value []byte
+	var readErr error
+	if c.getCursor == nil {
+		c.getCursor, readErr = c.getSnapshot.NewGetCursorWithOptions(pointReadGetCursorOptions(c.unbounded, c.purpose))
+	}
+	if readErr == nil {
+		value, readErr = c.getCursor.Get(key)
+	}
+	c.getNanos += uint64(time.Since(started))
+	c.getCalls++
+	if readErr == pebble.ErrNotFound {
+		return val, 0, false, nil
+	}
+	if readErr != nil {
+		c.getErrors++
+		if c.unbounded {
+			readErr = c.discardUnboundedGet(readErr)
+		}
+		return val, 0, false, readErr
+	}
+	c.getHits++
+	valLen = len(value)
+	if valLen == len(val) {
+		copy(val[:], value)
+	}
+	if closeErr := c.getCursor.ReleaseValue(); closeErr != nil {
+		c.getErrors++
+		if c.unbounded {
+			closeErr = c.discardUnboundedGet(closeErr)
+		}
+		return val, valLen, true, closeErr
+	}
+	return val, valLen, true, nil
 }
 
 // closeGetCursor detaches and publishes each inner cursor exactly once. An

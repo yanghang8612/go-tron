@@ -119,3 +119,56 @@ func TestChainDBGetWithPresenceAndTxIndexCursor(t *testing.T) {
 		t.Fatalf("commitment_parent seek_calls mutated by tx-index cursor: %d -> %d", commitSeekBefore, got)
 	}
 }
+
+func TestReadTransactionIndexSinceStrictWithCursorZeroAllocs(t *testing.T) {
+	t.Setenv("GTRON_PEBBLE_BOUNDED_POINT_READ", "get")
+	db, err := NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatalf("NewPebbleDB: %v", err)
+	}
+	defer db.Close()
+
+	hitHash := common.Hash{0xaa, 0xbb, 0xcc, 1}
+	missHash := common.Hash{0xdd, 0xee, 0xff, 2}
+	cdb := NewChainDB(db, nil)
+	if err := WriteTransactionLocation(cdb, hitHash[:], 88_000_001, 17); err != nil {
+		t.Fatalf("WriteTransactionLocation: %v", err)
+	}
+	snap, err := cdb.OpenPointReadSnapshotWithCapacity(1)
+	if err != nil {
+		t.Fatalf("OpenPointReadSnapshotWithCapacity: %v", err)
+	}
+	defer snap.Close()
+	cur, err := pointread.NewCursorWithPurpose(snap, txPrefix, pointread.CursorPurposeTxIndex)
+	if err != nil {
+		t.Fatalf("NewCursorWithPurpose: %v", err)
+	}
+	defer cur.Close()
+
+	// Warm cursor lazily before counting per-lookup allocations.
+	if num, ok, err := ReadTransactionIndexSinceStrictWithCursor(cdb, cur, hitHash[:], 10); err != nil || !ok || num != 88_000_001 {
+		t.Fatalf("warm hit = (%d, %v, %v), want (88000001, true, nil)", num, ok, err)
+	}
+	if num, ok, err := ReadTransactionIndexSinceStrictWithCursor(cdb, cur, missHash[:], 10); err != nil || ok || num != 0 {
+		t.Fatalf("warm miss = (%d, %v, %v), want (0, false, nil)", num, ok, err)
+	}
+
+	missAllocs := testing.AllocsPerRun(200, func() {
+		num, ok, err := ReadTransactionIndexSinceStrictWithCursor(cdb, cur, missHash[:], 10)
+		if err != nil || ok || num != 0 {
+			t.Fatalf("miss = (%d, %v, %v)", num, ok, err)
+		}
+	})
+	if missAllocs != 0 {
+		t.Fatalf("cursor miss allocs/op = %.2f, want 0", missAllocs)
+	}
+	hitAllocs := testing.AllocsPerRun(200, func() {
+		num, ok, err := ReadTransactionIndexSinceStrictWithCursor(cdb, cur, hitHash[:], 10)
+		if err != nil || !ok || num != 88_000_001 {
+			t.Fatalf("hit = (%d, %v, %v)", num, ok, err)
+		}
+	})
+	if hitAllocs != 0 {
+		t.Fatalf("cursor hit allocs/op = %.2f, want 0", hitAllocs)
+	}
+}

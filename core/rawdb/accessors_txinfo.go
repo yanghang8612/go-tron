@@ -1079,6 +1079,27 @@ func txKeyInto(buf []byte, txHash []byte) []byte {
 }
 
 func readHotTransactionLocationWithCursorStrict(txCursor pointread.Cursor, txHash []byte) (uint64, int, bool, bool, error) {
+	if len(txHash) == common.HashLength {
+		if fast, ok := txCursor.(pointread.PrefixedHashCursor); ok {
+			var hash [32]byte
+			copy(hash[:], txHash)
+			raw, valLen, exists, err := fast.GetPrefixedHash8(txPrefix, hash)
+			if err != nil {
+				return 0, 0, false, false, err
+			}
+			if !exists {
+				return 0, 0, false, false, nil
+			}
+			if valLen != len(raw) {
+				return 0, 0, false, true, fmt.Errorf("rawdb: transaction index %x has length %d, want 8", txHash, valLen)
+			}
+			return decodeHotTransactionLocationStrict(txHash, raw[:])
+		}
+	}
+	return readHotTransactionLocationWithCursorViewFallback(txCursor, txHash)
+}
+
+func readHotTransactionLocationWithCursorViewFallback(txCursor pointread.Cursor, txHash []byte) (uint64, int, bool, bool, error) {
 	var keyBuf [64]byte
 	key := txKeyInto(keyBuf[:], txHash)
 	var (

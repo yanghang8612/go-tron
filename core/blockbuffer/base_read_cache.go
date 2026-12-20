@@ -15,12 +15,12 @@ import (
 // rather than hashing every key twice (once here and once again in the Go map).
 const baseReadCacheShardCount = layerShardCount
 
-// baseReadCacheEntryOverhead is a conservative charge for the map entry, queue
-// token, slice/string headers, and allocator bookkeeping. The byte budget is an
-// operational bound rather than an exact heap accounting value, so charging the
-// payload plus this overhead is preferable to silently retaining substantially
-// more memory than configured.
-const baseReadCacheEntryOverhead = 64
+// baseReadCacheEntryOverhead accounts for the real per-entry Go heap footprint
+// beyond key/value payload bytes: 80-byte slab entry struct + ~56-byte Go map
+// slot/bucket overhead + CLOCK queue token and allocator size-class rounding.
+// Charging 64 bytes severely undercounted small/absent state-prefetch entries,
+// letting a 512 MiB configured cache retain ~1 GiB of live Go heap.
+const baseReadCacheEntryOverhead = 160
 
 // Allocate stable entry metadata in modest slabs. Maps, CLOCK queues and the
 // free list still hold ordinary *baseReadCacheEntry pointers, but one heap

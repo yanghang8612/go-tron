@@ -93,6 +93,14 @@ type Cursor interface {
 	Close() error
 }
 
+// PrefixedHashCursor is an optional Cursor extension for zero-allocation point
+// lookups of (prefix || hash) returning up to 8 bytes by value without escaping
+// per-call key buffers or callbacks across the interface boundary.
+type PrefixedHashCursor interface {
+	Cursor
+	GetPrefixedHash8(prefix []byte, hash [32]byte) (val [8]byte, valLen int, found bool, err error)
+}
+
 // Snapshot is a stable point-in-time view of a durable key-value store.
 // NewCursor restricts the cursor to keys beginning with prefix.
 type Snapshot interface {

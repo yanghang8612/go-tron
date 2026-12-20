@@ -7,6 +7,9 @@ import (
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/types"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 func TestStateReadAheadPlanWarmsOwnerRowsInCurrentGeneration(t *testing.T) {
@@ -65,5 +68,75 @@ func TestStateReadAheadPlanWarmsOwnerRowsInCurrentGeneration(t *testing.T) {
 		if err != nil || ok || value != nil {
 			t.Fatalf("generation 12 reused old row: %q/%v/%v", value, ok, err)
 		}
+	}
+}
+
+func TestStateReadAheadSkipsAccountResourceAuxForPureTransferContract(t *testing.T) {
+	disk := rawdb.NewMemoryDatabase()
+	owner, to, witness := readAheadAddress(0x61), readAheadAddress(0x62), readAheadAddress(0x63)
+	for _, addr := range []byte{0x61, 0x62, 0x63} {
+		encoded, err := (&StateAccountV3{Version: StateAccountVersion, AccountKVGeneration: 5}).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStateAccountLatest(disk, readAheadAddress(addr), encoded); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seed AccountResourceAux for owner (exists on disk as with any account that previously ran TRC20).
+	if err := rawdb.WriteStateKVLatest(disk, owner, 5, kvdomains.AccountResourceAux, accountResourceKey, []byte("res-row")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateKVLatest(disk, owner, 5, kvdomains.AccountFrozenV2Aux, accountFrozenV2Key(corepb.ResourceCode_BANDWIDTH), []byte("bw-v2")); err != nil {
+		t.Fatal(err)
+	}
+
+	param, err := anypb.New(&contractpb.TransferContract{
+		OwnerAddress: owner[:],
+		ToAddress:    to[:],
+		Amount:       1_000_000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         72_850_000,
+				WitnessAddress: witness[:],
+			},
+		},
+		Transactions: []*corepb.Transaction{{
+			RawData: &corepb.TransactionRaw{
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_TransferContract,
+					Parameter: param,
+				}},
+			},
+		}},
+	})
+
+	base := &readAheadCountingReader{KeyValueReader: disk}
+	buffer := blockbuffer.New(base)
+	buffer.SetBaseReadCacheSize(1 << 20)
+	p := NewStateReadAhead(buffer, StateReadAheadConfig{Workers: 1})
+	defer p.Close()
+	p.EnqueueBlock(block, 1)
+	p.Wait()
+
+	before := base.gets.Load()
+	// Bandwidth V2 row MUST already be warmed in baseReadCache (0 extra durable reads).
+	if v, ok, err := rawdb.ReadStateKVLatestNoCopy(buffer, owner, 5, kvdomains.AccountFrozenV2Aux, accountFrozenV2Key(corepb.ResourceCode_BANDWIDTH)); err != nil || !ok || string(v) != "bw-v2" {
+		t.Fatalf("bandwidth V2 row = %q/%v/%v", v, ok, err)
+	}
+	if got := base.gets.Load(); got != before {
+		t.Fatalf("bandwidth V2 row was not prefetched: base gets %d -> %d", before, got)
+	}
+	// AccountResourceAux MUST NOT have been prefetched for pure TransferContract, so reading it hits durable base once.
+	if v, ok, err := rawdb.ReadStateKVLatestNoCopy(buffer, owner, 5, kvdomains.AccountResourceAux, accountResourceKey); err != nil || !ok || string(v) != "res-row" {
+		t.Fatalf("resource row = %q/%v/%v", v, ok, err)
+	}
+	if got := base.gets.Load(); got != before+1 {
+		t.Fatalf("expected AccountResourceAux to be skipped by TransferContract read-ahead (base gets %d -> %d, want +1)", before, got)
 	}
 }
