@@ -166,6 +166,11 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 					prevGen := obj.accountKVGeneration
 					deferGen := obj.created || obj.accountKVGenerationDirty || hasSpecOrigin
 					s.reloadDurableDeletedObjectForUnbind(addr, obj, deferGen)
+					if stateObjectIsCleanCommittedTombstone(obj) {
+						obj.dirty = false
+						delete(s.dirtyObjects, addr)
+						delete(s.dirtyContractMeta, addr)
+					}
 					explicitBumped := false
 					if deferGen {
 						if rb, bumped := s.reconcileGenerationForUnbind(addr, obj, ensurePostMarkBoundaries(), false); bumped {
@@ -1966,6 +1971,12 @@ func (s *StateDB) readTransactionVersionedValue(key TransactionAccessKey) (Trans
 func (s *StateDB) hydrateTransactionVersionedAccount(addr tcommon.Address, obj *stateObject) *stateObject {
 	if s == nil || s.transactionVersionedReader == nil {
 		return obj
+	}
+	if stateObjectIsCleanCommittedTombstone(obj) {
+		// Clean committed tombstones are negative-cache entries from prior
+		// blocks, not uncommitted current-block deletions; let a live account
+		// supplied by the versioned reader replace them cleanly.
+		obj = nil
 	}
 	fullWriter := -1
 	fullValue, fullW, hasFull := s.readTransactionVersionedValue(TransactionAccessKey{

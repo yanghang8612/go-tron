@@ -4970,9 +4970,13 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 		if prevDirty == nil {
 			prevDirty = make(map[string]kvEntry)
 		}
+		prevRoot := EmptyKVRoot
+		if prevObj != nil {
+			prevRoot = prevObj.accountKVRoot
+		}
 		s.journal.append(kvResetChange{
 			address:                    addr,
-			prevRoot:                   EmptyKVRoot,
+			prevRoot:                   prevRoot,
 			prevGeneration:             nextGeneration - 1,
 			prevGenerationExists:       true,
 			prevGenerationDirty:        prevGenerationDirty,
@@ -5022,7 +5026,7 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 // GetBalance returns the TRX balance of the account.
 func (s *StateDB) GetBalance(addr tcommon.Address) int64 {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldBalance)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0
 	}
 	return obj.account.Balance()
@@ -5064,7 +5068,7 @@ func (s *StateDB) AddSettlementBalance(addr tcommon.Address, amount int64) {
 // SubBalance subtracts amount from the account's balance.
 func (s *StateDB) SubBalance(addr tcommon.Address, amount int64) error {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldBalance)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return ErrInsufficientBalance
 	}
 	if obj.account.Balance() < amount {
@@ -5448,7 +5452,7 @@ func (s *StateDB) UnfreezeV1Energy(addr tcommon.Address, blockTimeMs int64) int6
 
 func (s *StateDB) GetDelegatedFrozenV1Bandwidth(addr tcommon.Address) int64 {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0
 	}
 	return obj.account.DelegatedFrozenBandwidth()
@@ -5456,7 +5460,7 @@ func (s *StateDB) GetDelegatedFrozenV1Bandwidth(addr tcommon.Address) int64 {
 
 func (s *StateDB) GetDelegatedFrozenV1Energy(addr tcommon.Address) int64 {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0
 	}
 	if err := s.materializeAccountResource(obj); err != nil {
@@ -5903,19 +5907,12 @@ func (s *StateDB) RevertToSnapshot(id int) {
 			s.balanceTrace = snap.recorder
 			s.balanceTrace.revert(snap)
 		}
+		clear(s.balanceTraceSnapshots[id:])
 		s.balanceTraceSnapshots = s.balanceTraceSnapshots[:id]
 	}
 }
 
-// FinalizeTransaction mirrors java-tron's rootRepository.commit() boundary for
-// storage-row existence. java-tron keeps a zero StorageRow visible inside the
-// executing transaction, then commit() deletes it before the next transaction.
-// StateDB commits only once per block, so keep the zero value cached for the
-// eventual disk delete but make later SSTORE cost checks see the row as absent.
-func (s *StateDB) FinalizeTransaction() {
-	s.storageOverlayEpoch++
-	s.storageTxEpoch++
-	s.txFinalizeEpoch++
+func (s *StateDB) finalizeTxZeroStorageSlots() {
 	for _, item := range s.txZeroStorageSlots {
 		// Re-resolve the live object by address: a reverted create/recreate may
 		// have replaced or removed the object since it was recorded, so the
@@ -5945,6 +5942,18 @@ func (s *StateDB) FinalizeTransaction() {
 			s.txZeroStorageSlots = s.txZeroStorageSlots[:0]
 		}
 	}
+}
+
+// FinalizeTransaction mirrors java-tron's rootRepository.commit() boundary for
+// storage-row existence. java-tron keeps a zero StorageRow visible inside the
+// executing transaction, then commit() deletes it before the next transaction.
+// StateDB commits only once per block, so keep the zero value cached for the
+// eventual disk delete but make later SSTORE cost checks see the row as absent.
+func (s *StateDB) FinalizeTransaction() {
+	s.storageOverlayEpoch++
+	s.storageTxEpoch++
+	s.txFinalizeEpoch++
+	s.finalizeTxZeroStorageSlots()
 	for addr := range s.txFinalizeDirty {
 		obj := s.stateObjects[addr]
 		if obj != nil && obj.selfDestructed && !obj.deleted {
@@ -6119,7 +6128,7 @@ func (s *StateDB) ClearAcquiredDelegatedResource(addr tcommon.Address) {
 // IsWitness returns whether the account is marked as a witness.
 func (s *StateDB) IsWitness(addr tcommon.Address) bool {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return false
 	}
 	return obj.account.IsWitness()
@@ -6128,7 +6137,7 @@ func (s *StateDB) IsWitness(addr tcommon.Address) bool {
 // SetIsWitness sets the witness flag on an account.
 func (s *StateDB) SetIsWitness(addr tcommon.Address, isWitness bool) {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	s.journalAccountWithMask(addr, obj, localAccFieldIsWitness)
@@ -6473,7 +6482,7 @@ func (s *StateDB) GetAllTronPower(addr tcommon.Address) int64 {
 // when the field is still uninitialized (== 0). No-op otherwise.
 func (s *StateDB) InitializeOldTronPowerIfNeeded(addr tcommon.Address) {
 	obj := s.getStateObject(addr)
-	if obj == nil || !obj.account.OldTronPowerIsNotInitialized() {
+	if obj == nil || obj.deleted || !obj.account.OldTronPowerIsNotInitialized() {
 		return
 	}
 	value, err := s.legacyTronPower(obj)
@@ -6492,7 +6501,7 @@ func (s *StateDB) InitializeOldTronPowerIfNeeded(addr tcommon.Address) {
 // legacy snapshot. No-op if already invalid.
 func (s *StateDB) InvalidateOldTronPower(addr tcommon.Address) {
 	obj := s.getStateObject(addr)
-	if obj == nil || obj.account.OldTronPowerIsInvalid() {
+	if obj == nil || obj.deleted || obj.account.OldTronPowerIsInvalid() {
 		return
 	}
 	s.journalAccountWithMask(addr, obj, localAccFieldOldTronPower)
@@ -6552,7 +6561,7 @@ func (s *StateDB) StandbyWitnessVersion() uint64 { return s.standbyWitnessVersio
 // GetAllowance returns the witness reward allowance.
 func (s *StateDB) GetAllowance(addr tcommon.Address) int64 {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldAllowance)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0
 	}
 	return obj.account.Allowance()
@@ -6561,7 +6570,7 @@ func (s *StateDB) GetAllowance(addr tcommon.Address) int64 {
 // SetAllowance sets the witness reward allowance.
 func (s *StateDB) SetAllowance(addr tcommon.Address, allowance int64) {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldAllowance)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldAllowance)
@@ -6573,7 +6582,7 @@ func (s *StateDB) SetAllowance(addr tcommon.Address, allowance int64) {
 // AddAllowance adds amount to the witness reward allowance.
 func (s *StateDB) AddAllowance(addr tcommon.Address, amount int64) {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldAllowance)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldAllowance)
@@ -6588,7 +6597,7 @@ func (s *StateDB) AddAllowance(addr tcommon.Address, amount int64) {
 // writes through the domain-change no-journal path.
 func (s *StateDB) AddAllowanceFinalReward(addr tcommon.Address, amount int64) {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	if s.mustRecordReplayableTemporalHistory() {
@@ -6651,7 +6660,7 @@ func (s *StateDB) encodeAccountLatestIntoJournalArena(obj *stateObject) ([]byte,
 // GetLatestWithdrawTime returns the latest withdraw timestamp.
 func (s *StateDB) GetLatestWithdrawTime(addr tcommon.Address) int64 {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldLatestWithdrawTime)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0
 	}
 	return obj.account.LatestWithdrawTime()
@@ -6660,7 +6669,7 @@ func (s *StateDB) GetLatestWithdrawTime(addr tcommon.Address) int64 {
 // SetLatestWithdrawTime sets the latest withdraw timestamp.
 func (s *StateDB) SetLatestWithdrawTime(addr tcommon.Address, t int64) {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldLatestWithdrawTime)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldLatestWithdrawTime)
@@ -6673,7 +6682,7 @@ func (s *StateDB) SetLatestWithdrawTime(addr tcommon.Address, t int64) {
 // java AccountCapsule.setOldTronPower; used by the suicide vote-cancel path.
 func (s *StateDB) SetOldTronPower(addr tcommon.Address, v int64) {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	s.journalAccountWithMask(addr, obj, localAccFieldOldTronPower)
@@ -6684,7 +6693,7 @@ func (s *StateDB) SetOldTronPower(addr tcommon.Address, v int64) {
 // GetNetUsage returns the net (bandwidth) usage for an account.
 func (s *StateDB) GetNetUsage(addr tcommon.Address) int64 {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldNetUsage)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0
 	}
 	return obj.account.NetUsage()
@@ -6693,7 +6702,7 @@ func (s *StateDB) GetNetUsage(addr tcommon.Address) int64 {
 // SetNetUsage sets the net (bandwidth) usage for an account.
 func (s *StateDB) SetNetUsage(addr tcommon.Address, usage int64) {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldNetUsage)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldNetUsage)
@@ -6708,7 +6717,7 @@ func (s *StateDB) SetNetUsage(addr tcommon.Address, usage int64) {
 // GetLatestOperationTime returns the latest account operation timestamp.
 func (s *StateDB) GetLatestOperationTime(addr tcommon.Address) int64 {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldLatestOperationTime)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0
 	}
 	return obj.account.LatestOperationTime()
@@ -6717,7 +6726,7 @@ func (s *StateDB) GetLatestOperationTime(addr tcommon.Address) int64 {
 // SetLatestOperationTime sets the latest account operation timestamp.
 func (s *StateDB) SetLatestOperationTime(addr tcommon.Address, t int64) {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldLatestOperationTime)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldLatestOperationTime)
@@ -6732,7 +6741,7 @@ func (s *StateDB) SetLatestOperationTime(addr tcommon.Address, t int64) {
 // GetLatestConsumeTime returns the latest consume time for an account.
 func (s *StateDB) GetLatestConsumeTime(addr tcommon.Address) int64 {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldLatestConsumeTime)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0
 	}
 	return obj.account.LatestConsumeTime()
@@ -6741,7 +6750,7 @@ func (s *StateDB) GetLatestConsumeTime(addr tcommon.Address) int64 {
 // SetLatestConsumeTime sets the latest consume time for an account.
 func (s *StateDB) SetLatestConsumeTime(addr tcommon.Address, t int64) {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldLatestConsumeTime)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldLatestConsumeTime)
@@ -6756,7 +6765,7 @@ func (s *StateDB) SetLatestConsumeTime(addr tcommon.Address, t int64) {
 // GetFreeNetUsage returns the free net (bandwidth) usage for an account.
 func (s *StateDB) GetFreeNetUsage(addr tcommon.Address) int64 {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldFreeNetUsage)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0
 	}
 	return obj.account.FreeNetUsage()
@@ -6765,7 +6774,7 @@ func (s *StateDB) GetFreeNetUsage(addr tcommon.Address) int64 {
 // SetFreeNetUsage sets the free net (bandwidth) usage for an account.
 func (s *StateDB) SetFreeNetUsage(addr tcommon.Address, usage int64) {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldFreeNetUsage)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldFreeNetUsage)
@@ -6780,7 +6789,7 @@ func (s *StateDB) SetFreeNetUsage(addr tcommon.Address, usage int64) {
 // GetLatestConsumeFreeTime returns the latest consume free time for an account.
 func (s *StateDB) GetLatestConsumeFreeTime(addr tcommon.Address) int64 {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldLatestConsumeFreeTime)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0
 	}
 	return obj.account.LatestConsumeFreeTime()
@@ -6789,7 +6798,7 @@ func (s *StateDB) GetLatestConsumeFreeTime(addr tcommon.Address) int64 {
 // SetLatestConsumeFreeTime sets the latest consume free time for an account.
 func (s *StateDB) SetLatestConsumeFreeTime(addr tcommon.Address, t int64) {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldLatestConsumeFreeTime)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldLatestConsumeFreeTime)
@@ -6807,7 +6816,7 @@ func (s *StateDB) GetFreeAssetNetUsage(addr tcommon.Address, key string) int64 {
 
 func (s *StateDB) SetFreeAssetNetUsage(addr tcommon.Address, key string, usage int64) {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	_ = s.setAccountAuxValue(addr, kvdomains.AccountFreeAssetNetUsage, ownedStringBytes(key), usage)
@@ -6815,7 +6824,7 @@ func (s *StateDB) SetFreeAssetNetUsage(addr tcommon.Address, key string, usage i
 
 func (s *StateDB) GetFreeAssetNetUsageV2(addr tcommon.Address, key string) int64 {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0
 	}
 	return s.trc10Balance(addr, kvdomains.AccountFreeAssetNetUsageV2, ownedStringBytes(key))
@@ -6823,7 +6832,7 @@ func (s *StateDB) GetFreeAssetNetUsageV2(addr tcommon.Address, key string) int64
 
 func (s *StateDB) SetFreeAssetNetUsageV2(addr tcommon.Address, key string, usage int64) {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	_ = s.setAccountAuxValue(addr, kvdomains.AccountFreeAssetNetUsageV2, ownedStringBytes(key), usage)
@@ -6831,7 +6840,7 @@ func (s *StateDB) SetFreeAssetNetUsageV2(addr tcommon.Address, key string, usage
 
 func (s *StateDB) GetLatestAssetOperationTime(addr tcommon.Address, key string) int64 {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0
 	}
 	return s.trc10Balance(addr, kvdomains.AccountAssetOperationTime, ownedStringBytes(key))
@@ -6839,7 +6848,7 @@ func (s *StateDB) GetLatestAssetOperationTime(addr tcommon.Address, key string) 
 
 func (s *StateDB) SetLatestAssetOperationTime(addr tcommon.Address, key string, t int64) {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	_ = s.setAccountAuxValue(addr, kvdomains.AccountAssetOperationTime, ownedStringBytes(key), t)
@@ -6847,7 +6856,7 @@ func (s *StateDB) SetLatestAssetOperationTime(addr tcommon.Address, key string, 
 
 func (s *StateDB) GetLatestAssetOperationTimeV2(addr tcommon.Address, key string) int64 {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0
 	}
 	return s.trc10Balance(addr, kvdomains.AccountAssetOperationTimeV2, ownedStringBytes(key))
@@ -6855,7 +6864,7 @@ func (s *StateDB) GetLatestAssetOperationTimeV2(addr tcommon.Address, key string
 
 func (s *StateDB) SetLatestAssetOperationTimeV2(addr tcommon.Address, key string, t int64) {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	_ = s.setAccountAuxValue(addr, kvdomains.AccountAssetOperationTimeV2, ownedStringBytes(key), t)
@@ -6864,7 +6873,7 @@ func (s *StateDB) SetLatestAssetOperationTimeV2(addr tcommon.Address, key string
 // GetEnergyUsage returns the energy usage for an account.
 func (s *StateDB) GetEnergyUsage(addr tcommon.Address) int64 {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0
 	}
 	if err := s.materializeAccountResource(obj); err != nil {
@@ -6876,7 +6885,7 @@ func (s *StateDB) GetEnergyUsage(addr tcommon.Address) int64 {
 // SetEnergyUsage sets the energy usage for an account.
 func (s *StateDB) SetEnergyUsage(addr tcommon.Address, usage int64) {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	_ = s.mutateAccountResource(obj, func(_ *corepb.Account_AccountResource) {
@@ -6887,7 +6896,7 @@ func (s *StateDB) SetEnergyUsage(addr tcommon.Address, usage int64) {
 // GetLatestConsumeTimeForEnergy returns the latest energy consume time for an account.
 func (s *StateDB) GetLatestConsumeTimeForEnergy(addr tcommon.Address) int64 {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0
 	}
 	if err := s.materializeAccountResource(obj); err != nil {
@@ -6899,7 +6908,7 @@ func (s *StateDB) GetLatestConsumeTimeForEnergy(addr tcommon.Address) int64 {
 // SetLatestConsumeTimeForEnergy sets the latest energy consume time for an account.
 func (s *StateDB) SetLatestConsumeTimeForEnergy(addr tcommon.Address, t int64) {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	_ = s.mutateAccountResource(obj, func(_ *corepb.Account_AccountResource) {
@@ -6924,7 +6933,7 @@ func (s *StateDB) SetEnergyUsageWindowAndLatestConsumeTime(addr tcommon.Address,
 
 func (s *StateDB) setEnergySettlement(addr tcommon.Address, usage, t, rawWindow int64, optimized, updateWindow bool) {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	if err := s.materializeAccountResource(obj); err != nil {
@@ -6952,7 +6961,7 @@ func (s *StateDB) setEnergySettlement(addr tcommon.Address, usage, t, rawWindow 
 // setNewWindowSize / setNewWindowSizeV2 persistence.
 func (s *StateDB) SetEnergyWindow(addr tcommon.Address, raw int64, optimized bool) {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	_ = s.mutateAccountResource(obj, func(_ *corepb.Account_AccountResource) {
@@ -6965,7 +6974,7 @@ func (s *StateDB) SetEnergyWindow(addr tcommon.Address, raw int64, optimized boo
 // setNewWindowSize / setNewWindowSizeV2 persistence for BANDWIDTH.
 func (s *StateDB) SetNetWindow(addr tcommon.Address, raw int64, optimized bool) {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldNetWindow)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldNetWindow)
@@ -6981,7 +6990,7 @@ func (s *StateDB) SetNetWindow(addr tcommon.Address, raw int64, optimized bool) 
 // promoting the read to a full Account dependency.
 func (s *StateDB) GetNetWindow(addr tcommon.Address) (raw int64, optimized bool) {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldNetWindow)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0, false
 	}
 	return obj.account.RawNetWindowSize(), obj.account.NetWindowOptimized()
@@ -10840,6 +10849,10 @@ func (s *StateDB) CommitWithStatsOptions(opts CommitOptions) (tcommon.Hash, Comm
 }
 
 func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope) (hashRet tcommon.Hash, statsRet CommitStats, retErr error) {
+	// deferFold is SINGLE-SHOT: consume it unconditionally at commit entry so an
+	// early commit error can never leak deferred-fold mode into a later retry.
+	deferFold := s.deferFold
+	s.deferFold = false
 	if s.hasUnflushedAtomicScopeHeritage() {
 		return tcommon.Hash{}, CommitStats{}, errors.New("state commit blocked: copy was taken from an unflushed, pending, or mutated standalone atomic commit scope; reopen StateDB from durable parent")
 	}
@@ -10866,7 +10879,7 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	}
 	if scope == nil {
 		if _, layered := s.accountKVIndex().(*blockbuffer.Buffer); !layered {
-			if s.deferFold {
+			if deferFold {
 				return tcommon.Hash{}, CommitStats{}, errors.New("standalone deferred fold requires an explicit commit scope")
 			}
 			outerHistoryEnabled := s.changeSet.enabled
@@ -11178,6 +11191,10 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 		for _, plan := range plans {
 			s.finalizeAccountCommitPlan(plan)
 		}
+		// Finalize any present-zero storage slots if Commit ran without an
+		// intervening FinalizeTransaction call so cached slot.exists matches
+		// the deleted physical row on disk.
+		s.finalizeTxZeroStorageSlots()
 		// Every dirty object has now been finalized (obj.dirty cleared); drop the
 		// per-block dirty-address set in one shot, mirroring dirtyWitnesses /
 		// txFinalizeDirty. clear() (not reassignment) keeps every cached object's
@@ -11188,6 +11205,7 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 			clear(s.dirtyContractMeta)
 		}
 		s.needStorageOptReconcile = false
+		s.needContractMetaReconcile = false
 		s.systemRewardCycleDataDirty = false
 		mark(&stats.Finalize)
 	}
@@ -11205,7 +11223,7 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 		stats.CommitmentUpdates = len(touchBatch.updates)
 	}
 	preMaterialized := flushedLatest && sameLatestStore(accountKVLatestWriter.index, accountKVIndex)
-	if s.deferFold {
+	if deferFold {
 		finalizePlans()
 		// Async commit: capture the fold inputs and hand the fold to the commit
 		// worker. Reset the journal/snapshots now (the fold reads neither, so
@@ -11264,7 +11282,6 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 				})
 			}
 		}
-		s.deferFold = false
 		s.resetJournal()
 		s.releaseUnusedLoadedAccountProtos()
 		s.rotateStateObjectWorkingSet()
@@ -11493,7 +11510,7 @@ func (s *StateDB) TakeCapturedFold() *CapturedCommit {
 // SetAccountName sets the account name.
 func (s *StateDB) SetAccountName(addr tcommon.Address, name string) {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	s.journalAccountWithMask(addr, obj, localAccFieldAccountName)
@@ -11504,7 +11521,7 @@ func (s *StateDB) SetAccountName(addr tcommon.Address, name string) {
 // GetAccountName returns the account name.
 func (s *StateDB) GetAccountName(addr tcommon.Address) string {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return ""
 	}
 	return obj.account.AccountName()
@@ -11513,7 +11530,7 @@ func (s *StateDB) GetAccountName(addr tcommon.Address) string {
 // SetAccountId sets the account ID.
 func (s *StateDB) SetAccountId(addr tcommon.Address, id string) {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	s.journalAccountWithMask(addr, obj, localAccFieldAccountId)
@@ -11524,7 +11541,7 @@ func (s *StateDB) SetAccountId(addr tcommon.Address, id string) {
 // GetAccountId returns the account ID.
 func (s *StateDB) GetAccountId(addr tcommon.Address) string {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return ""
 	}
 	return obj.account.AccountId()
@@ -11533,7 +11550,7 @@ func (s *StateDB) GetAccountId(addr tcommon.Address) string {
 // SetPermissions sets all permissions on the account.
 func (s *StateDB) SetPermissions(addr tcommon.Address, owner, witness *corepb.Permission, actives []*corepb.Permission) {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	_ = s.writeAccountPermissions(obj, owner, witness, actives)
@@ -11597,7 +11614,7 @@ func (s *StateDB) ApplyWitnessPermissions(addr tcommon.Address, dp *DynamicPrope
 // GetDelegatedFrozenV2 returns the delegated (outgoing) frozen balance for a resource type.
 func (s *StateDB) GetDelegatedFrozenV2(addr tcommon.Address, resourceType corepb.ResourceCode) int64 {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0
 	}
 	if resourceType == corepb.ResourceCode_BANDWIDTH {
@@ -11612,7 +11629,7 @@ func (s *StateDB) GetDelegatedFrozenV2(addr tcommon.Address, resourceType corepb
 // AddDelegatedFrozenV2 adds to the delegated (outgoing) frozen balance for a resource.
 func (s *StateDB) AddDelegatedFrozenV2(addr tcommon.Address, resourceType corepb.ResourceCode, amount int64) {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	if resourceType == corepb.ResourceCode_BANDWIDTH {
@@ -11633,7 +11650,7 @@ func (s *StateDB) AddDelegatedFrozenV2(addr tcommon.Address, resourceType corepb
 // is reset, in which case Java deliberately persists a negative aggregate.
 func (s *StateDB) SubDelegatedFrozenV2(addr tcommon.Address, resourceType corepb.ResourceCode, amount int64) {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	if resourceType == corepb.ResourceCode_BANDWIDTH {
@@ -11650,7 +11667,7 @@ func (s *StateDB) SubDelegatedFrozenV2(addr tcommon.Address, resourceType corepb
 // AddAcquiredDelegatedFrozenV2 adds to the acquired (incoming) delegated frozen balance.
 func (s *StateDB) AddAcquiredDelegatedFrozenV2(addr tcommon.Address, resourceType corepb.ResourceCode, amount int64) {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	if resourceType == corepb.ResourceCode_BANDWIDTH {
@@ -11667,7 +11684,7 @@ func (s *StateDB) AddAcquiredDelegatedFrozenV2(addr tcommon.Address, resourceTyp
 // SubAcquiredDelegatedFrozenV2 subtracts from the acquired (incoming) delegated frozen balance.
 func (s *StateDB) SubAcquiredDelegatedFrozenV2(addr tcommon.Address, resourceType corepb.ResourceCode, amount int64) {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	if resourceType == corepb.ResourceCode_BANDWIDTH {
@@ -11692,7 +11709,7 @@ func (s *StateDB) SubAcquiredDelegatedFrozenV2(addr tcommon.Address, resourceTyp
 // ClearUnfrozenV2 removes all pending unfreeze entries.
 func (s *StateDB) ClearUnfrozenV2(addr tcommon.Address) {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	_ = s.clearAccountUnfrozenV2(obj)
@@ -12327,6 +12344,7 @@ func (s *StateDB) resetJournal() {
 	}
 	s.clearStageRetainedNoJournalTouches()
 	s.snapshots = s.snapshots[:0]
+	clear(s.balanceTraceSnapshots)
 	s.balanceTraceSnapshots = s.balanceTraceSnapshots[:0]
 	clear(s.accountJournalPos)
 	s.resetStoragePreimages()

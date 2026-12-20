@@ -975,7 +975,7 @@ func journalEntryAddress(entry journalChange) (tcommon.Address, bool) {
 
 func (j *journal) revertForState(s *StateDB, to int) bool {
 	revertedShielded := false
-	checkShielded := s.shieldedBest.valid
+	checkShielded := s.shieldedBest.valid || s.shieldedBest.currentMatches
 	hasVersioned := s.transactionVersionedReader != nil
 	type noJournalKVKey struct {
 		addr   tcommon.Address
@@ -1245,6 +1245,12 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 					// dirtyAccountCommitPlans and CopyBlockExecutionBase see it.
 					obj.dirty = true
 					s.dirtyObjects[addr] = struct{}{}
+				}
+				if obj.selfDestructed && !obj.deleted {
+					if s.txFinalizeDirty == nil {
+						s.txFinalizeDirty = make(map[tcommon.Address]struct{}, 2)
+					}
+					s.txFinalizeDirty[addr] = struct{}{}
 				}
 				if obj.contractMetaDirty && !obj.deleted && !obj.selfDestructed {
 					if revertedMetaAddrs == nil {

@@ -3019,7 +3019,7 @@ func (s *StateDB) DeleteAccountKV(owner tcommon.Address, domain kvdomains.KVDoma
 		return s.recordStateError("delete rooted account kv", fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain)))
 	}
 	obj := s.getStateObject(owner)
-	if obj == nil {
+	if obj == nil || stateObjectIsCleanCommittedTombstone(obj) {
 		return nil
 	}
 	return s.deleteAccountKVForObjectWithPrev(obj, domain, key, nil, false, false)
