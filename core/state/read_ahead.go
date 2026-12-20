@@ -736,7 +736,7 @@ func (p *StateReadAhead) warmBlockWithScratch(job stateReadAheadJob, scratch *st
 			rows.AddKV(target.address, generation, kvdomains.AccountPermissionAux, key)
 		})
 		if target.owner || target.delegationReceiver {
-			if target.needsResourceAux || target.delegationReceiver {
+			if target.needsResourceAux {
 				rows.AddKV(target.address, generation, kvdomains.AccountResourceAux, accountResourceKey)
 			}
 			if target.needsBandwidthV1 {
@@ -1272,6 +1272,7 @@ func stateReadAheadTargetsForTxsInto(scratch *stateReadAheadWorkerScratch, witne
 		if resource == corepb.ResourceCode_ENERGY {
 			if ri := add(receiver[:], false); ri >= 0 {
 				targets[ri].delegationReceiver = true
+				targets[ri].needsResourceAux = true
 			}
 		}
 		legacyDelegations = append(legacyDelegations, stateReadAheadDelegation{owner: owner, receiver: receiver})
@@ -1291,9 +1292,9 @@ func stateReadAheadTargetsForTxsInto(scratch *stateReadAheadWorkerScratch, witne
 			return
 		}
 		if oi := add(owner[:], false); oi >= 0 {
-			targets[oi].needsResourceAux = true
 			switch resource {
 			case corepb.ResourceCode_ENERGY:
+				targets[oi].needsResourceAux = true
 				targets[oi].needsEnergyV2 = true
 			default:
 				targets[oi].needsBandwidthV2 = true
@@ -1303,6 +1304,7 @@ func stateReadAheadTargetsForTxsInto(scratch *stateReadAheadWorkerScratch, witne
 			targets[ri].delegationReceiver = true
 			switch resource {
 			case corepb.ResourceCode_ENERGY:
+				targets[ri].needsResourceAux = true
 				targets[ri].needsEnergyV2 = true
 			default:
 				targets[ri].needsBandwidthV1 = true

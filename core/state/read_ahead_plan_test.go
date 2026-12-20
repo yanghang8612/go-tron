@@ -3,6 +3,7 @@ package state
 import (
 	"testing"
 
+	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
@@ -138,5 +139,74 @@ func TestStateReadAheadSkipsAccountResourceAuxForPureTransferContract(t *testing
 	}
 	if got := base.gets.Load(); got != before+1 {
 		t.Fatalf("expected AccountResourceAux to be skipped by TransferContract read-ahead (base gets %d -> %d, want +1)", before, got)
+	}
+}
+
+func TestStateReadAheadSkipsAccountResourceAuxForBandwidthDelegation(t *testing.T) {
+	disk := rawdb.NewMemoryDatabase()
+	owner, recv, witness := readAheadAddress(0x71), readAheadAddress(0x72), readAheadAddress(0x73)
+	for _, addr := range []tcommon.Address{owner, recv, witness, tcommon.SystemAccountAddress} {
+		encoded, err := (&StateAccountV3{Version: StateAccountVersion, AccountKVGeneration: 3}).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStateAccountLatest(disk, addr, encoded); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, addr := range []tcommon.Address{owner, recv} {
+		if err := rawdb.WriteStateKVLatest(disk, addr, 3, kvdomains.AccountResourceAux, accountResourceKey, []byte("res")); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStateKVLatest(disk, addr, 3, kvdomains.AccountFrozenV2Aux, accountFrozenV2Key(corepb.ResourceCode_BANDWIDTH), []byte("bw")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	param, err := anypb.New(&contractpb.DelegateResourceContract{
+		OwnerAddress:    owner[:],
+		ReceiverAddress: recv[:],
+		Resource:        corepb.ResourceCode_BANDWIDTH,
+		Balance:         1_000_000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 72_860_000, WitnessAddress: witness[:]},
+		},
+		Transactions: []*corepb.Transaction{{
+			RawData: &corepb.TransactionRaw{
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_DelegateResourceContract,
+					Parameter: param,
+				}},
+			},
+		}},
+	})
+	base := &readAheadCountingReader{KeyValueReader: disk}
+	buffer := blockbuffer.New(base)
+	buffer.SetBaseReadCacheSize(1 << 20)
+	p := NewStateReadAhead(buffer, StateReadAheadConfig{Workers: 1})
+	defer p.Close()
+	p.EnqueueBlock(block, 1)
+	p.Wait()
+
+	before := base.gets.Load()
+	for _, addr := range []tcommon.Address{owner, recv} {
+		if v, ok, err := rawdb.ReadStateKVLatestNoCopy(buffer, addr, 3, kvdomains.AccountFrozenV2Aux, accountFrozenV2Key(corepb.ResourceCode_BANDWIDTH)); err != nil || !ok || string(v) != "bw" {
+			t.Fatalf("bw row %s = %q/%v/%v", addr.Hex(), v, ok, err)
+		}
+	}
+	if got := base.gets.Load(); got != before {
+		t.Fatalf("bandwidth V2 rows not prefetched: %d -> %d", before, got)
+	}
+	for _, addr := range []tcommon.Address{owner, recv} {
+		if v, ok, err := rawdb.ReadStateKVLatestNoCopy(buffer, addr, 3, kvdomains.AccountResourceAux, accountResourceKey); err != nil || !ok || string(v) != "res" {
+			t.Fatalf("res row %s = %q/%v/%v", addr.Hex(), v, ok, err)
+		}
+	}
+	if got := base.gets.Load(); got != before+2 {
+		t.Fatalf("expected AccountResourceAux skipped for BANDWIDTH delegation owner & receiver (gets %d -> %d, want +2)", before, got)
 	}
 }

@@ -479,9 +479,9 @@ const (
 	// *corepb.Permission allocations (~288B each post-AllowMultiSign), total live
 	// heap across both banks stays ~38-45 MiB under GOMEMLIMIT=8GiB at #50M-#88M+.
 	maxDefaultPermissionMissCacheEntries = 57344
-	// 7/8 of 16,384 SwissTable slots (~28.6k hot+warm clean stateObjects ≈ ~35-40 MiB
-	// live heap, covering ~150-300 blocks without inflating Copy / ExecutionCopy).
-	maxCleanAccountCacheEntries    = 14336
+	// 7/8 of 32,768 SwissTable slots (~57.3k hot+warm clean stateObjects ≈ ~70-80 MiB
+	// live heap, covering ~40-80 dense 70M-89M+ blocks without inflating Copy / ExecutionCopy).
+	maxCleanAccountCacheEntries    = 28672
 	maxCleanAccountBlockStartBytes = 512
 	maxCachedPermissionValueBytes  = 1024
 	maxAssetCacheEntries           = 1024
@@ -4723,11 +4723,30 @@ func (s *StateDB) AccountResourceReference(addr tcommon.Address) *types.Account 
 	return obj.account
 }
 
+// AccountResourceUsageReference returns the live account with only the fields
+// required to recover/fold per-resource usage for resource. BANDWIDTH usage
+// lives entirely in the compact account envelope, avoiding an AccountResourceAux
+// lookup on BANDWIDTH undelegations and self-destruct merges.
+func (s *StateDB) AccountResourceUsageReference(addr tcommon.Address, resource corepb.ResourceCode) *types.Account {
+	s.recordAccountFieldRead(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObjectForField(addr, TransactionAccountFieldFrozenResource)
+	if obj == nil || obj.deleted {
+		return nil
+	}
+	if resource != corepb.ResourceCode_BANDWIDTH {
+		if err := s.materializeAccountResource(obj); err != nil {
+			return nil
+		}
+	}
+	return obj.account
+}
+
 // AccountDelegationResourceReference is the read-only resource projection used
 // by delegation's balance/usage calculations. BANDWIDTH uses the canonical
-// index-0 point lookup (matching accountFrozenBandwidthForLimit): valid
-// java-tron state enforces MAX_FROZEN_NUMBER == 1, avoiding full KV prefix scans
-// on every DelegateResource/UnDelegateResource transaction. V2 balances remain
+// index-0 point lookup (matching accountFrozenBandwidthForLimit) and skips
+// AccountResourceAux (which stores Energy-only fields): valid java-tron state
+// enforces MAX_FROZEN_NUMBER == 1, avoiding full KV prefix scans on every
+// DelegateResource/UnDelegateResource transaction. V2 balances remain
 // point-addressable via GetFrozenV2Amount.
 func (s *StateDB) AccountDelegationResourceReference(addr tcommon.Address, resource corepb.ResourceCode) *types.Account {
 	s.recordAccountFieldRead(addr, TransactionAccountFieldExistence)
@@ -4743,8 +4762,10 @@ func (s *StateDB) AccountDelegationResourceReference(addr tcommon.Address, resou
 	if _, _, err := s.accountFrozenV2Amount(obj, resource); err != nil {
 		return nil
 	}
-	if err := s.materializeAccountResource(obj); err != nil {
-		return nil
+	if resource != corepb.ResourceCode_BANDWIDTH {
+		if err := s.materializeAccountResource(obj); err != nil {
+			return nil
+		}
 	}
 	return obj.account
 }
@@ -7256,6 +7277,10 @@ func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tco
 	slot, cached := obj.storage[key]
 	if cached {
 		if s.transactionVersionedReader == nil {
+			if !slot.hot {
+				slot.hot = true
+				obj.storage[key] = slot
+			}
 			s.storageObservability.objectCacheHits++
 			return slot.value, slot.exists
 		}
@@ -11932,8 +11957,7 @@ func (s *StateDB) rotateStateObjectWorkingSet() {
 			if !obj.dirty && (len(obj.storage) > maxStateObjectCachedStorageSlots || len(obj.legacyStorageRows) > maxStateObjectCachedStorageSlots) {
 				if s.stateObjects[obj.address] == obj {
 					if len(obj.storage) > maxStateObjectCachedStorageSlots {
-						s.recordOversizedStorageRelease(obj)
-						obj.releaseStorage()
+						s.trimAndRecordOversizedStorage(obj)
 					}
 					if len(obj.legacyStorageRows) > maxStateObjectCachedStorageSlots {
 						obj.trimLegacyStorageRows(maxStateObjectCachedStorageSlots)
@@ -11946,8 +11970,7 @@ func (s *StateDB) rotateStateObjectWorkingSet() {
 		for _, addr := range current {
 			if obj := s.stateObjects[addr]; obj != nil {
 				if !obj.dirty && len(obj.storage) > maxStateObjectCachedStorageSlots {
-					s.recordOversizedStorageRelease(obj)
-					obj.releaseStorage()
+					s.trimAndRecordOversizedStorage(obj)
 				}
 				if !obj.dirty && len(obj.legacyStorageRows) > maxStateObjectCachedStorageSlots {
 					obj.trimLegacyStorageRows(maxStateObjectCachedStorageSlots)

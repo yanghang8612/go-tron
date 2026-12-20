@@ -353,7 +353,6 @@ func TestDemandResourceProjectionDependenciesAndErrors(t *testing.T) {
 				{Kind: TransactionAccessAccountField, Address: addr, AccountField: TransactionAccountFieldFrozenResource},
 				{Kind: TransactionAccessAccountKVGeneration, Address: addr},
 				{Kind: TransactionAccessAccountKV, Address: addr, KVDomain: kvdomains.AccountFrozenV2Aux, LogicalKey: string(accountFrozenV2Key(resource))},
-				{Kind: TransactionAccessAccountKV, Address: addr, KVDomain: kvdomains.AccountResourceAux, LogicalKey: string(accountResourceKey)},
 			}
 			if resource == corepb.ResourceCode_BANDWIDTH {
 				expectedKeys = append(expectedKeys, TransactionAccessKey{
@@ -361,6 +360,13 @@ func TestDemandResourceProjectionDependenciesAndErrors(t *testing.T) {
 					Address:    addr,
 					KVDomain:   kvdomains.AccountFrozenBandwidthAux,
 					LogicalKey: string(accountFrozenBandwidthKey(0)),
+				})
+			} else {
+				expectedKeys = append(expectedKeys, TransactionAccessKey{
+					Kind:       TransactionAccessAccountKV,
+					Address:    addr,
+					KVDomain:   kvdomains.AccountResourceAux,
+					LogicalKey: string(accountResourceKey),
 				})
 			}
 			for _, key := range expectedKeys {
@@ -374,7 +380,7 @@ func TestDemandResourceProjectionDependenciesAndErrors(t *testing.T) {
 			for key := range hot {
 				if key.Kind == TransactionAccessAccountKV &&
 					key.KVDomain != kvdomains.AccountFrozenV2Aux &&
-					key.KVDomain != kvdomains.AccountResourceAux &&
+					!(resource != corepb.ResourceCode_BANDWIDTH && key.KVDomain == kvdomains.AccountResourceAux) &&
 					!(resource == corepb.ResourceCode_BANDWIDTH && key.KVDomain == kvdomains.AccountFrozenBandwidthAux) {
 					t.Fatalf("unrelated point domain %+v", key)
 				}
@@ -385,12 +391,17 @@ func TestDemandResourceProjectionDependenciesAndErrors(t *testing.T) {
 			}
 		})
 	}
-	// Relevant row errors retain V1 -> requested V2 -> resource precedence.
+	// Relevant row errors retain V1 -> requested V2 precedence for BANDWIDTH
+	// and requested V2 -> resource precedence for ENERGY.
 	for _, first := range []kvdomains.KVDomain{kvdomains.AccountFrozenBandwidthAux, kvdomains.AccountFrozenV2Aux, kvdomains.AccountResourceAux} {
 		t.Run(fmt.Sprintf("domain_%d", first), func(t *testing.T) {
 			s := newTestStateDB(t)
 			addr := testAddr(0xe6)
 			s.CreateAccount(addr, corepb.AccountType_Normal)
+			resource := corepb.ResourceCode_BANDWIDTH
+			if first == kvdomains.AccountResourceAux {
+				resource = corepb.ResourceCode_ENERGY
+			}
 			domains := []kvdomains.KVDomain{kvdomains.AccountFrozenBandwidthAux, kvdomains.AccountFrozenV2Aux, kvdomains.AccountResourceAux}
 			active := false
 			for _, domain := range domains {
@@ -404,7 +415,7 @@ func TestDemandResourceProjectionDependenciesAndErrors(t *testing.T) {
 				if domain == kvdomains.AccountFrozenBandwidthAux {
 					key = accountFrozenBandwidthKey(0)
 				} else if domain == kvdomains.AccountFrozenV2Aux {
-					key = accountFrozenV2Key(corepb.ResourceCode_BANDWIDTH)
+					key = accountFrozenV2Key(resource)
 				}
 				if err := s.SetAccountKV(addr, domain, key, []byte{0xff}); err != nil {
 					t.Fatal(err)
@@ -418,7 +429,7 @@ func TestDemandResourceProjectionDependenciesAndErrors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if s.AccountDelegationResourceReference(addr, corepb.ResourceCode_BANDWIDTH) != nil || s.Error() == nil {
+			if s.AccountDelegationResourceReference(addr, resource) != nil || s.Error() == nil {
 				t.Fatal("corruption accepted")
 			}
 			want := map[kvdomains.KVDomain]string{kvdomains.AccountFrozenBandwidthAux: "frozen bandwidth", kvdomains.AccountFrozenV2Aux: "frozen-v2", kvdomains.AccountResourceAux: "account resource"}[first]

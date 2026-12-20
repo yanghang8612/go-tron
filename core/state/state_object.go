@@ -116,6 +116,8 @@ type storageSlot struct {
 	// unknown), 1..31 means the durable legacy row stored the exact big-endian
 	// suffix value[32-physicalNonZeroLen:]. Fits in existing struct padding.
 	physicalNonZeroLen uint8
+	// Second-chance CLOCK bit for trimStorage (fits in existing struct padding).
+	hot bool
 }
 
 // Bitmask tracking which Account protobuf fields were modified locally on a
@@ -564,6 +566,61 @@ func (s *stateObject) releaseStorage() {
 	if highWater <= maxPooledStorageEntries {
 		storageMapPool.Put(storage)
 	}
+}
+
+// trimStorage enforces the per-contract logical storage cache ceiling with a
+// 1-bit second-chance sweep mirroring trimLegacyStorageRows so hot contract
+// slots (e.g. USDT post-Proposal-108) survive oversized single-hit waves.
+// Evicted keys are optionally sampled into sampleDst for storage observability.
+func (s *stateObject) trimStorage(limit int, sampleDst []tcommon.Hash) (evicted int64, sampled int) {
+	storage := s.storage
+	if len(storage) <= limit {
+		return 0, 0
+	}
+	for k, slot := range storage {
+		if !slot.hot {
+			delete(storage, k)
+			evicted++
+			if sampled < len(sampleDst) {
+				sampleDst[sampled] = k
+				sampled++
+			}
+			continue
+		}
+		slot.hot = false
+		storage[k] = slot
+	}
+	if len(storage) == 0 {
+		s.releaseStorage()
+		return evicted, sampled
+	}
+	keepCap := limit / 2
+	if len(storage) > keepCap {
+		for k := range storage {
+			delete(storage, k)
+			evicted++
+			if sampled < len(sampleDst) {
+				sampleDst[sampled] = k
+				sampled++
+			}
+			if len(storage) <= keepCap {
+				break
+			}
+		}
+	}
+	if len(storage) == 0 {
+		s.releaseStorage()
+		return evicted, sampled
+	}
+	if s.storageHighWater > limit*2 {
+		compact := make(map[tcommon.Hash]storageSlot, len(storage))
+		for k, slot := range storage {
+			compact[k] = slot
+		}
+		s.storage = compact
+		s.storageHighWater = len(compact)
+	}
+	return evicted, sampled
 }
 
 func (s *stateObject) ensureLegacyStorageRows() {
@@ -1041,6 +1098,10 @@ func (s *stateObject) getStorageWithExist(key tcommon.Hash) (tcommon.Hash, bool,
 	if !cached {
 		return tcommon.Hash{}, false, false
 	}
+	if !slot.hot {
+		slot.hot = true
+		s.storage[key] = slot
+	}
 	return slot.value, slot.exists, true
 }
 
@@ -1059,7 +1120,11 @@ func (s *stateObject) setStorage(key, value tcommon.Hash, exists bool) {
 // second dirtyStorage lookup on every SSTORE; setStorage retains the defensive
 // origin setup used by direct stateObject helpers and tests.
 func (s *stateObject) setStorageValue(key, value tcommon.Hash, exists bool) {
-	s.cacheStorageSlot(key, storageSlot{value: value, exists: exists})
+	hot := false
+	if prev, ok := s.storage[key]; ok {
+		hot = prev.hot
+	}
+	s.cacheStorageSlot(key, storageSlot{value: value, exists: exists, hot: hot})
 	s.markDirty()
 }
 

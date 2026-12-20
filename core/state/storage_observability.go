@@ -120,25 +120,54 @@ func (s *StateDB) flushStorageObservability() {
 	s.storageObservability = storageObservabilityBatch{}
 }
 
-// recordOversizedStorageRelease records the threshold-driven cache discard and
-// installs an exact sample of at most 128 keys. Map iteration gives a cheap,
-// non-prefix-biased subset without allocating an intermediate key slice.
+// recordOversizedStorageRelease records an explicit full-map discard sample
+// without mutating obj.storage (used by direct observability contract-bound tests).
 func (s *StateDB) recordOversizedStorageRelease(obj *stateObject) {
 	if s == nil || obj == nil || len(obj.storage) <= maxStateObjectCachedStorageSlots {
 		return
 	}
-	slots := int64(len(obj.storage))
+	var sampleKeys [oversizedStorageSampleKeyLimit]tcommon.Hash
+	sampled := 0
+	for key := range obj.storage {
+		sampleKeys[sampled] = key
+		sampled++
+		if sampled == oversizedStorageSampleKeyLimit {
+			break
+		}
+	}
+	s.recordOversizedStorageEviction(obj, int64(len(obj.storage)), sampleKeys[:sampled])
+}
+
+// trimAndRecordOversizedStorage trims an oversized per-contract logical storage
+// cache with 1-bit second-chance eviction, records the evicted count, and
+// installs an exact sample of at most 128 evicted keys for reload tracking.
+func (s *StateDB) trimAndRecordOversizedStorage(obj *stateObject) {
+	if s == nil || obj == nil || len(obj.storage) <= maxStateObjectCachedStorageSlots {
+		return
+	}
+	var sampleKeys [oversizedStorageSampleKeyLimit]tcommon.Hash
+	slots, sampled := obj.trimStorage(maxStateObjectCachedStorageSlots, sampleKeys[:])
+	if slots == 0 {
+		return
+	}
+	s.recordOversizedStorageEviction(obj, slots, sampleKeys[:sampled])
+}
+
+func (s *StateDB) recordOversizedStorageEviction(obj *stateObject, slots int64, sampledKeys []tcommon.Hash) {
 	s.storageObservability.oversizedReleases++
 	s.storageObservability.oversizedReleasedSlots += slots
 	if slots > s.storageObservability.oversizedReleaseMax {
 		s.storageObservability.oversizedReleaseMax = slots
 	}
 
-	// A second oversized release supersedes the old observation for this
-	// account. Settle its remaining exact keys before installing the new sample.
+	// A second oversized trim supersedes the old observation for this account.
+	// Settle its remaining exact keys before installing the new sample.
 	s.settleOversizedStorageSample(obj.address)
 	if len(s.oversizedStorageSamples) >= oversizedStorageSampleContractLimit {
 		s.storageObservability.oversizedSampleSkipped++
+		return
+	}
+	if len(sampledKeys) == 0 {
 		return
 	}
 	if s.oversizedStorageSamples == nil {
@@ -148,16 +177,8 @@ func (s *StateDB) recordOversizedStorageRelease(obj *stateObject) {
 	sample.object = obj
 	sample.accountGeneration = obj.accountKVGeneration
 	sample.releaseGeneration = s.stateObjectWorkingGeneration
-	for key := range obj.storage {
-		sample.keys[sample.keyCount] = key
-		sample.keyCount++
-		if int(sample.keyCount) == oversizedStorageSampleKeyLimit {
-			break
-		}
-	}
-	if sample.keyCount == 0 {
-		return
-	}
+	copy(sample.keys[:len(sampledKeys)], sampledKeys)
+	sample.keyCount = uint8(len(sampledKeys))
 	slices.SortFunc(sample.keys[:sample.keyCount], func(a, b tcommon.Hash) int {
 		return bytes.Compare(a[:], b[:])
 	})

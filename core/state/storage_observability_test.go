@@ -197,6 +197,62 @@ func TestOversizedStorageExactSampleReloadAgesAndExpiry(t *testing.T) {
 	}
 }
 
+func TestTrimStoragePreservesHotSlotsAndCompactsPostSpike(t *testing.T) {
+	sdb, _, addr := stateWithStorageReader(t)
+	obj := sdb.stateObjects[addr]
+	obj.dirty = false
+	obj.accountDirty = false
+	obj.ensureStorage()
+
+	hotKeys := make([]tcommon.Hash, 16)
+	for i := range hotKeys {
+		binary.BigEndian.PutUint64(hotKeys[i][24:], uint64(1000+i))
+		obj.cacheStorageSlot(hotKeys[i], storageSlot{value: tcommon.Hash{byte(i + 1)}, exists: true})
+		// Second access marks the slot hot (same path as SLOAD cache hit).
+		if _, _, ok := obj.getStorageWithExist(hotKeys[i]); !ok {
+			t.Fatalf("hot key %d missing", i)
+		}
+	}
+	// Overflow with cold single-hit slots.
+	for i := 0; i < maxStateObjectCachedStorageSlots+32; i++ {
+		var k tcommon.Hash
+		binary.BigEndian.PutUint64(k[24:], uint64(100_000+i))
+		obj.cacheStorageSlot(k, storageSlot{value: tcommon.Hash{0xaa}, exists: true})
+	}
+
+	sdb.rotateStateObjectWorkingSet()
+	if len(obj.storage) != len(hotKeys) {
+		t.Fatalf("post-trim len = %d, want %d hot survivors", len(obj.storage), len(hotKeys))
+	}
+	for i, k := range hotKeys {
+		slot, ok := obj.storage[k]
+		if !ok || slot.hot {
+			t.Fatalf("hot key %d: ok=%v hot=%v, want ok=true hot=false (demoted)", i, ok, slot.hot)
+		}
+	}
+	if got := sdb.storageObservability.oversizedReleasedSlots; got != int64(maxStateObjectCachedStorageSlots+32) {
+		t.Fatalf("oversizedReleasedSlots = %d, want %d cold evictions", got, maxStateObjectCachedStorageSlots+32)
+	}
+
+	// All-hot spike (> 2*limit) must cap survivors at limit/2 and compact highWater.
+	spikeCount := maxStateObjectCachedStorageSlots*2 + 64
+	for i := 0; i < spikeCount; i++ {
+		var k tcommon.Hash
+		binary.BigEndian.PutUint64(k[24:], uint64(200_000+i))
+		obj.cacheStorageSlot(k, storageSlot{value: tcommon.Hash{0xbb}, exists: true, hot: true})
+	}
+	if obj.storageHighWater <= maxStateObjectCachedStorageSlots*2 {
+		t.Fatalf("expected storageHighWater > %d before compaction, got %d", maxStateObjectCachedStorageSlots*2, obj.storageHighWater)
+	}
+	obj.trimStorage(maxStateObjectCachedStorageSlots, nil)
+	if len(obj.storage) > maxStateObjectCachedStorageSlots/2 {
+		t.Fatalf("post-spike len = %d > %d", len(obj.storage), maxStateObjectCachedStorageSlots/2)
+	}
+	if obj.storageHighWater != len(obj.storage) {
+		t.Fatalf("expected compacted storageHighWater=%d, got %d", len(obj.storage), obj.storageHighWater)
+	}
+}
+
 func TestOversizedStorageSampleContractAndMemoryBounds(t *testing.T) {
 	sdb := newTestStateDB(t)
 	sharedStorage := make(map[tcommon.Hash]storageSlot, maxStateObjectCachedStorageSlots+1)

@@ -109,7 +109,7 @@ func TransferUsageFromReceiver(statedb *state.StateDB, dp *state.DynamicProperti
 // callers must only invoke it when transferUsage > 0 (the selfdestruct-inheritor
 // merge calls it with the owner's full recovered usage, also > 0).
 func FoldUsageIntoOwner(statedb *state.StateDB, dp *state.DynamicProperties, owner tcommon.Address, resource corepb.ResourceCode, transferUsage, recvRawWindow int64, recvOptimized bool, now int64) {
-	acct := statedb.AccountResourceReference(owner)
+	acct := statedb.AccountResourceUsageReference(owner, resource)
 	if acct == nil {
 		return
 	}
@@ -140,7 +140,7 @@ func FoldUsageIntoOwner(statedb *state.StateDB, dp *state.DynamicProperties, own
 // the fold on `owner.getUsage() > 0` after the recovery, so callers that later
 // clearOwnerFreezeV2 still see the owner's consume time advanced to now.
 func MergeUsageToInheritor(statedb *state.StateDB, dp *state.DynamicProperties, owner, inheritor tcommon.Address, resource corepb.ResourceCode, now int64) {
-	acct := statedb.AccountResourceReference(owner)
+	acct := statedb.AccountResourceUsageReference(owner, resource)
 	if acct == nil {
 		return
 	}
