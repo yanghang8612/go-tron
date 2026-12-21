@@ -134,6 +134,31 @@ type Context struct {
 	// immutable tx-derived fields (ownerAddr, toAddr, amount) when tx matches;
 	// Execute always re-checks live mutable state (existence, fee, balances).
 	transferPlan transferPlan
+
+	// Per-transaction single-use validated handoff for DelegateResourceActuator
+	// and UnDelegateResourceActuator. Strictly gated on (tx, state, owner,
+	// receiver, journalMark) and cleared immediately on consumption so it can
+	// never leak across transactions or survive intermediate state mutations.
+	delegationPlan delegationPlan
+}
+
+type delegationPlan struct {
+	valid              bool
+	tx                 *types.Transaction
+	state              *state.StateDB
+	journalMark        int
+	ownerAddr          common.Address
+	receiverAddr       common.Address
+	unlockedLoaded     bool
+	unlocked           *rawdb.DelegatedResource
+	unlockedPrev       []byte
+	unlockedPrevExists bool
+	unlockedPrevLoaded bool
+	lockedLoaded       bool
+	locked             *rawdb.DelegatedResource
+	lockedPrev         []byte
+	lockedPrevExists   bool
+	lockedPrevLoaded   bool
 }
 
 type transferPlan struct {

@@ -327,3 +327,51 @@ func TestStateDBCopyPreservesLazyStateMaps(t *testing.T) {
 		t.Fatal("Copy eagerly allocated empty state maps")
 	}
 }
+
+func TestStateObjectKVDirtyPoolIsolatesSystemAndOversizedMaps(t *testing.T) {
+	// Drain both pools so pointer identity checks observe only this test's maps.
+	for kvDirtyMapPool.Get() != nil {
+	}
+	for largeKVDirtyMapPool.Get() != nil {
+	}
+
+	sysObj := &stateObject{address: tcommon.SystemAccountAddress}
+	for i := range 32 {
+		sysObj.stageKV(kvdomains.SystemDelegation, []byte{byte(i), byte(i >> 8)}, []byte{1})
+	}
+	sysPtr := reflect.ValueOf(sysObj.kvDirty).Pointer()
+	sysObj.releaseKVDirty()
+
+	normalAddr := tcommon.Address{0x41, 0x99}
+	normalObj := &stateObject{address: normalAddr}
+	normalObj.stageKV(kvdomains.AccountResourceAux, []byte{0}, []byte{1})
+	if reflect.ValueOf(normalObj.kvDirty).Pointer() == sysPtr {
+		t.Fatal("normal account inherited SystemAccountAddress's large kvDirty map")
+	}
+	normalObj.releaseKVDirty()
+
+	// Oversized normal-account map (> maxPooledKVDirtyEntries) must not pollute kvDirtyMapPool.
+	bigNormal := &stateObject{address: normalAddr}
+	for i := range maxPooledKVDirtyEntries + 4 {
+		bigNormal.stageKV(kvdomains.AccountResourceAux, []byte{byte(i)}, []byte{1})
+	}
+	bigNormalPtr := reflect.ValueOf(bigNormal.kvDirty).Pointer()
+	bigNormal.releaseKVDirty()
+
+	for kvDirtyMapPool.Get() != nil {
+		// Check directly via ensureKVDirty below.
+	}
+	bigNormal.stageKV(kvdomains.AccountResourceAux, []byte{0}, []byte{1})
+	for i := 1; i <= maxPooledKVDirtyEntries+4; i++ {
+		bigNormal.stageKV(kvdomains.AccountResourceAux, []byte{byte(i)}, []byte{1})
+	}
+	bigNormalPtr = reflect.ValueOf(bigNormal.kvDirty).Pointer()
+	bigNormal.releaseKVDirty()
+
+	nextNormal := &stateObject{address: normalAddr}
+	nextNormal.stageKV(kvdomains.AccountResourceAux, []byte{0}, []byte{1})
+	if reflect.ValueOf(nextNormal.kvDirty).Pointer() == bigNormalPtr {
+		t.Fatal("oversized normal kvDirty map polluted kvDirtyMapPool")
+	}
+	nextNormal.releaseKVDirty()
+}

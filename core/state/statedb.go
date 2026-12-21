@@ -190,6 +190,7 @@ type StateDB struct {
 	storageRowValScratch    [tcommon.HashLength]byte
 	kvDecodeScratch         [tcommon.HashLength]byte
 	delegKeyScratch         [64]byte
+	delegValScratch         [384]byte
 
 	// lastStateObject is a single-entry lookup cache for the account map. TVM
 	// execution commonly performs long runs of SLOAD/SSTORE and account queries

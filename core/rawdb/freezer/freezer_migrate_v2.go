@@ -1935,6 +1935,20 @@ func verifyV2SegmentWithCheckpoint(ctx context.Context, path, kind string, start
 	store.segments[kind] = []*v2SegmentReader{reader}
 	store.decoder = decoder
 	defer store.Close()
+	frameDecoder := store.decoder
+	if len(reader.dictionary) != 0 {
+		dictDec, err := store.acquireDictDecoder(reader)
+		if err != nil {
+			return fmt.Errorf("create ancient V2 dict decoder for %s: %w", path, err)
+		}
+		defer dictDec.unref()
+		frameDecoder = dictDec.decoder
+	}
+	var (
+		compressedBuf []byte
+		decodedBuf    []byte
+		recordsBuf    []v2RecordBounds
+	)
 	for frameIndex, frame := range reader.frames {
 		if checkpoint != nil && frameIndex%32 == 0 {
 			if err := checkpoint(); err != nil {
@@ -1944,10 +1958,21 @@ func verifyV2SegmentWithCheckpoint(ctx context.Context, path, kind string, start
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		decoded, err := store.readFrame(reader, frameIndex)
+		if err := validateV2FrameLimits(reader.path, frame); err != nil {
+			return fmt.Errorf("verify ancient V2 %s frame %d: %w", kind, frameIndex, err)
+		}
+		need := int(frame.compressedLen)
+		if cap(compressedBuf) < need {
+			compressedBuf = make([]byte, need)
+		} else {
+			compressedBuf = compressedBuf[:need]
+		}
+		decoded, err := decodeV2FrameInto(reader, frameIndex, frameDecoder, compressedBuf, decodedBuf, recordsBuf)
 		if err != nil {
 			return fmt.Errorf("verify ancient V2 %s frame %d: %w", kind, frameIndex, err)
 		}
+		decodedBuf = decoded.data
+		recordsBuf = decoded.records
 		if len(decoded.records) != int(frame.records) {
 			return fmt.Errorf("verify ancient V2 %s frame %d: record count %d, want %d", kind, frameIndex, len(decoded.records), frame.records)
 		}

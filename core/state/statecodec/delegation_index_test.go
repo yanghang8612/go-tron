@@ -340,3 +340,48 @@ func BenchmarkDelegationIndexCodec(b *testing.B) {
 		})
 	}
 }
+
+func TestAppendDelegationIndexEntryMatchesMarshal(t *testing.T) {
+	addr21 := bytes.Repeat([]byte{0x41}, 21)
+	cases := []struct {
+		name      string
+		account   []byte
+		timestamp int64
+	}{
+		{"empty_zero", nil, 0},
+		{"addr_zero_ts", addr21, 0},
+		{"addr_pos_ts", addr21, 1797816000000},
+		{"addr_neg_ts", addr21, -1},
+		{"addr_min_ts", addr21, math.MinInt64},
+		{"addr_max_ts", addr21, math.MaxInt64},
+	}
+	var scratch [64]byte
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := &corepb.DelegatedResourceAccountIndex{
+				Account:   tc.account,
+				Timestamp: tc.timestamp,
+			}
+			want, err := MarshalDelegationIndex(msg)
+			if err != nil {
+				t.Fatalf("MarshalDelegationIndex: %v", err)
+			}
+			got := AppendDelegationIndexEntry(scratch[:0], tc.account, tc.timestamp)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("AppendDelegationIndexEntry mismatch:\ngot  %x\nwant %x", got, want)
+			}
+		})
+	}
+	var buf [64]byte
+	var total int
+	allocs := testing.AllocsPerRun(100, func() {
+		got := AppendDelegationIndexEntry(buf[:0], addr21, 1797816000000)
+		total += len(got)
+	})
+	if total == 0 {
+		t.Fatal("unexpected zero total")
+	}
+	if allocs != 0 {
+		t.Fatalf("AppendDelegationIndexEntry allocs/op = %v, want 0", allocs)
+	}
+}

@@ -437,10 +437,28 @@ func (w *accountKVLatestBatch) DomainApplyEncodedOwnedMutations(mutations []stat
 		}
 	}
 	keyArena := make([]byte, 0, totalKeyBytes)
+	var (
+		lastOwner    tcommon.Address
+		lastGen      uint64
+		hasLastOwner bool
+	)
+	resolveGen := func(owner tcommon.Address) (uint64, error) {
+		if hasLastOwner && owner == lastOwner {
+			return lastGen, nil
+		}
+		gen, err := w.resolveGeneration(owner)
+		if err != nil {
+			return 0, err
+		}
+		lastOwner = owner
+		lastGen = gen
+		hasLastOwner = true
+		return gen, nil
+	}
 	for _, mutation := range mutations {
 		switch mutation.Kind {
 		case statedomains.MutationPut:
-			generation, err := w.resolveGeneration(mutation.Owner)
+			generation, err := resolveGen(mutation.Owner)
 			if err != nil {
 				return err
 			}
@@ -476,7 +494,14 @@ func (w *accountKVLatestBatch) DomainApplyEncodedOwnedMutations(mutations []stat
 				return err
 			}
 		case statedomains.MutationDel:
-			if err := w.DomainDelOwned(mutation.Owner, mutation.Domain, mutation.Key); err != nil {
+			generation, err := resolveGen(mutation.Owner)
+			if err != nil {
+				return err
+			}
+			if err := w.writeDomainChange(mutation.Owner, generation, mutation.Domain, mutation.Key, false, nil); err != nil {
+				return err
+			}
+			if err := w.deleteOwned(mutation.Owner, generation, mutation.Domain, mutation.Key); err != nil {
 				return err
 			}
 		case statedomains.MutationDelPrefix:

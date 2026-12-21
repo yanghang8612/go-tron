@@ -4090,8 +4090,9 @@ func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratc
 		explicitlyHandledAddrs map[tcommon.Address]struct{}
 		synthDisappearCands    map[tcommon.Address]struct{}
 	)
+	hasFlushedSynth := s.hasEffectiveFlushedSyntheticOwners(ov)
 	recordSynthCandidate := func(addr tcommon.Address) {
-		if !s.hasEffectiveFlushedSyntheticOwners(ov) {
+		if !hasFlushedSynth {
 			return
 		}
 		if _, isFlushed := s.effectiveFlushedSyntheticOwner(ov, addr); !isFlushed {
@@ -4227,8 +4228,7 @@ func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratc
 		deletedGenClears []pendingFlushedGenClear
 		deletedGenSeen   map[flushedAddrGenKey]struct{}
 	)
-	recordDeletedAccountGen := func(addr tcommon.Address) {
-		obj := s.stateObjects[addr]
+	recordDeletedAccountGen := func(addr tcommon.Address, obj *stateObject) {
 		if obj == nil || (!obj.deleted && !obj.selfDestructed) {
 			return
 		}
@@ -4259,14 +4259,15 @@ func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratc
 		})
 	}
 
-	recordEmittedAccountSyntheticState := func(addr tcommon.Address, change *rawdb.StateDomainChange) {
+	recordEmittedAccountSyntheticState := func(addr tcommon.Address, obj *stateObject, change *rawdb.StateDomainChange, liveGen uint64, hasLiveGen bool) {
 		if change != nil && change.FlatDomain == rawdb.StateFlatDomainAccountLatest {
 			if change.NextExists {
-				var liveGen uint64
-				if fields, err := splitStateAccountV3(change.Next); err == nil {
-					liveGen = fields.accountKVGeneration
-				} else if obj := s.stateObjects[addr]; obj != nil {
-					liveGen = obj.accountKVGeneration
+				if !hasLiveGen {
+					if fields, err := splitStateAccountV3(change.Next); err == nil {
+						liveGen = fields.accountKVGeneration
+					} else if obj != nil {
+						liveGen = obj.accountKVGeneration
+					}
 				}
 				s.recordPendingLiveOwner(pendingLiveOwnerUpdate{
 					addr:  addr,
@@ -4279,44 +4280,48 @@ func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratc
 				})
 			}
 		}
-		if _, isSynth := syntheticAccountAddrs[addr]; isSynth {
-			if change != nil && change.NextExists {
-				st := flushedSyntheticOwnerState{
-					envelope: bytes.Clone(change.Next),
+		if len(syntheticAccountAddrs) > 0 {
+			if _, isSynth := syntheticAccountAddrs[addr]; isSynth {
+				if change != nil && change.NextExists {
+					st := flushedSyntheticOwnerState{
+						envelope: bytes.Clone(change.Next),
+					}
+					if obj != nil {
+						st.gen = obj.accountKVGeneration
+					}
+					if gp, ok := syntheticGenPrev[addr]; ok {
+						st.hasGen = true
+						st.prevGen = gp.prev
+						st.prevGenExists = gp.prevExist
+					}
+					s.recordPendingSyntheticOwner(pendingSyntheticOwnerUpdate{
+						addr:  addr,
+						state: st,
+					})
 				}
-				if obj := s.stateObjects[addr]; obj != nil {
-					st.gen = obj.accountKVGeneration
+				return
+			}
+		}
+		if hasFlushedSynth {
+			if prevSynth, wasFlushedSynth := s.effectiveFlushedSyntheticOwner(ov, addr); wasFlushedSynth {
+				if explicitlyHandledAddrs == nil {
+					explicitlyHandledAddrs = make(map[tcommon.Address]struct{}, 2)
 				}
-				if gp, ok := syntheticGenPrev[addr]; ok {
-					st.hasGen = true
-					st.prevGen = gp.prev
-					st.prevGenExists = gp.prevExist
+				explicitlyHandledAddrs[addr] = struct{}{}
+				// R13-P1-04: If an explicit replacement accountChange superseded a
+				// published synthetic owner at an earlier generation (for instance,
+				// after non-material wrapper eviction removed the wrapper before
+				// CreateAccount without recording hiddenObjectDisplaceChange or
+				// kvResetChange), schedule the displaced synthetic generation for
+				// deduplicated physical KV inverse emission and secondary-index cleanup.
+				if obj == nil || obj.accountKVGeneration != prevSynth.gen {
+					addScratchResetPrevGen(scratch, flushedAddrGenKey{addr: addr, gen: prevSynth.gen})
 				}
 				s.recordPendingSyntheticOwner(pendingSyntheticOwnerUpdate{
-					addr:  addr,
-					state: st,
+					addr:   addr,
+					remove: true,
 				})
 			}
-			return
-		}
-		if prevSynth, wasFlushedSynth := s.effectiveFlushedSyntheticOwner(ov, addr); wasFlushedSynth {
-			if explicitlyHandledAddrs == nil {
-				explicitlyHandledAddrs = make(map[tcommon.Address]struct{}, 2)
-			}
-			explicitlyHandledAddrs[addr] = struct{}{}
-			// R13-P1-04: If an explicit replacement accountChange superseded a
-			// published synthetic owner at an earlier generation (for instance,
-			// after non-material wrapper eviction removed the wrapper before
-			// CreateAccount without recording hiddenObjectDisplaceChange or
-			// kvResetChange), schedule the displaced synthetic generation for
-			// deduplicated physical KV inverse emission and secondary-index cleanup.
-			if obj := s.stateObjects[addr]; obj == nil || obj.accountKVGeneration != prevSynth.gen {
-				addScratchResetPrevGen(scratch, flushedAddrGenKey{addr: addr, gen: prevSynth.gen})
-			}
-			s.recordPendingSyntheticOwner(pendingSyntheticOwnerUpdate{
-				addr:   addr,
-				remove: true,
-			})
 		}
 	}
 
@@ -4326,12 +4331,13 @@ func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratc
 		}
 		for i := range scratch.accountList {
 			addr := scratch.accountList[i].addr
-			recordDeletedAccountGen(addr)
-			change, err := s.accountJournalDomainChange(scratch.accountList[i])
+			liveObj := s.stateObjects[addr]
+			recordDeletedAccountGen(addr, liveObj)
+			change, liveGen, hasLiveGen, err := s.accountJournalDomainChange(scratch.accountList[i])
 			if err != nil {
 				return nil, err
 			}
-			recordEmittedAccountSyntheticState(addr, change)
+			recordEmittedAccountSyntheticState(addr, liveObj, change, liveGen, hasLiveGen)
 			if change != nil {
 				dst = append(dst, s.prepareJournalDomainChange(change))
 			}
@@ -4343,12 +4349,13 @@ func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratc
 			slices.SortFunc(scratch.accountKeys, func(a, b tcommon.Address) int { return bytes.Compare(a[:], b[:]) })
 		}
 		for _, addr := range scratch.accountKeys {
-			recordDeletedAccountGen(addr)
-			change, err := s.accountJournalDomainChange(scratch.accounts[addr])
+			liveObj := s.stateObjects[addr]
+			recordDeletedAccountGen(addr, liveObj)
+			change, liveGen, hasLiveGen, err := s.accountJournalDomainChange(scratch.accounts[addr])
 			if err != nil {
 				return nil, err
 			}
-			recordEmittedAccountSyntheticState(addr, change)
+			recordEmittedAccountSyntheticState(addr, liveObj, change, liveGen, hasLiveGen)
 			if change != nil {
 				dst = append(dst, s.prepareJournalDomainChange(change))
 			}
@@ -4358,7 +4365,7 @@ func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratc
 		slices.SortFunc(scratch.generationKeys, func(a, b tcommon.Address) int { return bytes.Compare(a[:], b[:]) })
 	}
 	for _, addr := range scratch.generationKeys {
-		recordDeletedAccountGen(addr)
+		recordDeletedAccountGen(addr, s.stateObjects[addr])
 		change, err := s.generationJournalDomainChange(ov, scratch.generations[addr])
 		if err != nil {
 			return nil, err
@@ -5039,7 +5046,7 @@ func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratc
 	return dst, nil
 }
 
-func (s *StateDB) accountJournalDomainChange(touch accountDomainJournalTouch) (*rawdb.StateDomainChange, error) {
+func (s *StateDB) accountJournalDomainChange(touch accountDomainJournalTouch) (*rawdb.StateDomainChange, uint64, bool, error) {
 	obj := touch.obj
 	if obj == nil {
 		obj = s.stateObjects[touch.addr]
@@ -5047,7 +5054,7 @@ func (s *StateDB) accountJournalDomainChange(touch accountDomainJournalTouch) (*
 	arena := s.changeSet.ensureArena()
 	next, nextExist, rewindStart, rewindable, err := arena.appendAccountLatest(obj, true)
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	if s.domainCaptureSinglePassActive && !s.changeSet.inPreview {
 		s.changeSet.pendingSinglePassAccountHashes = append(s.changeSet.pendingSinglePassAccountHashes, pendingSinglePassAccountHash{
@@ -5057,7 +5064,7 @@ func (s *StateDB) accountJournalDomainChange(touch accountDomainJournalTouch) (*
 	}
 	if touch.prevExist == nextExist && (!nextExist || bytes.Equal(touch.prev, next)) {
 		arena.rewindByteSlab(rewindStart, rewindable)
-		return nil, nil
+		return nil, 0, false, nil
 	}
 	prev := arena.copyBytes(touch.prev)
 	change := arena.allocChange()
@@ -5069,7 +5076,10 @@ func (s *StateDB) accountJournalDomainChange(touch accountDomainJournalTouch) (*
 		NextExists: nextExist,
 		Next:       next,
 	}
-	return change, nil
+	if nextExist && obj != nil {
+		return change, obj.accountKVGeneration, true, nil
+	}
+	return change, 0, false, nil
 }
 
 func (s *StateDB) generationJournalDomainChange(ov *domainChangeCollectedOverlay, touch generationDomainJournalTouch) (*rawdb.StateDomainChange, error) {

@@ -277,13 +277,19 @@ func (s *StateDB) setAccountFrozenV2Amount(obj *stateObject, resource corepb.Res
 	if err != nil {
 		return err
 	}
-	var ordinal uint32
+	var (
+		ordinal   uint32
+		prevBuf   [accountFrozenV2ValueLength]byte
+		prevSlice []byte
+	)
 	if exists {
 		row, err := decodeAccountFrozenV2Row(key, value)
 		if err != nil {
 			return err
 		}
 		ordinal = row.ordinal
+		copy(prevBuf[:], value)
+		prevSlice = prevBuf[:]
 	} else {
 		rows, err := s.accountFrozenV2Rows(obj)
 		if err != nil {
@@ -297,7 +303,80 @@ func (s *StateDB) setAccountFrozenV2Amount(obj *stateObject, resource corepb.Res
 			ordinal = last + 1
 		}
 	}
-	if err := s.SetAccountKV(obj.address, kvdomains.AccountFrozenV2Aux, key, encodeAccountFrozenV2Value(ordinal, amount)); err != nil {
+	nextBuf := s.accountRowMarshalScratch[:accountFrozenV2ValueLength]
+	binary.BigEndian.PutUint32(nextBuf[:4], ordinal)
+	binary.BigEndian.PutUint64(nextBuf[4:], uint64(amount))
+	if err := s.setAccountKVForObjectWithPrev(obj, kvdomains.AccountFrozenV2Aux, key, nextBuf, true, prevSlice, exists, s.transactionVersionedReader == nil); err != nil {
+		return err
+	}
+	s.invalidateAccountStakeV2(obj)
+	if s.transactionVersionedReader == nil {
+		cacheAccountFrozenV2Point(obj, resource, amount, true)
+	}
+	return nil
+}
+
+func (s *StateDB) mutateAccountFrozenV2(obj *stateObject, resource corepb.ResourceCode, delta int64, reduce bool) (err error) {
+	if obj == nil || obj.account == nil {
+		return nil
+	}
+	key := accountFrozenV2Key(resource)
+	if reduce && s.transactionVersionedReader == nil {
+		if _, exists, loaded := cachedAccountFrozenV2Point(obj, resource); loaded && !exists {
+			s.recordAccountKVRead(obj.address, kvdomains.AccountFrozenV2Aux, key)
+			return nil
+		}
+	}
+	value, exists, err := s.getAccountKVForDecodingFromObject(obj, obj.address, kvdomains.AccountFrozenV2Aux, key)
+	if err != nil {
+		return s.recordStateError(fmt.Sprintf("read account frozen-v2 %s resource=%s", obj.address.Hex(), resource), err)
+	}
+	if reduce && !exists {
+		if s.transactionVersionedReader == nil {
+			cacheAccountFrozenV2Point(obj, resource, 0, false)
+		}
+		return nil
+	}
+	var (
+		ordinal   uint32
+		amount    int64
+		prevBuf   [accountFrozenV2ValueLength]byte
+		prevSlice []byte
+	)
+	if exists {
+		row, decErr := decodeAccountFrozenV2Row(key, value)
+		if decErr != nil {
+			return s.recordStateError(fmt.Sprintf("read account frozen-v2 %s resource=%s", obj.address.Hex(), resource), decErr)
+		}
+		ordinal = row.ordinal
+		amount = row.amount
+		copy(prevBuf[:], value)
+		prevSlice = prevBuf[:]
+	} else {
+		rows, rowErr := s.accountFrozenV2Rows(obj)
+		if rowErr != nil {
+			return rowErr
+		}
+		if len(rows) > 0 {
+			last := rows[len(rows)-1].ordinal
+			if last == math.MaxUint32 {
+				return fmt.Errorf("account frozen-v2 ordinal overflow")
+			}
+			ordinal = last + 1
+		}
+	}
+	if reduce {
+		amount -= delta
+		if amount < 0 {
+			amount = 0
+		}
+	} else {
+		amount += delta
+	}
+	nextBuf := s.accountRowMarshalScratch[:accountFrozenV2ValueLength]
+	binary.BigEndian.PutUint32(nextBuf[:4], ordinal)
+	binary.BigEndian.PutUint64(nextBuf[4:], uint64(amount))
+	if err := s.setAccountKVForObjectWithPrev(obj, kvdomains.AccountFrozenV2Aux, key, nextBuf, true, prevSlice, exists, s.transactionVersionedReader == nil); err != nil {
 		return err
 	}
 	s.invalidateAccountStakeV2(obj)
@@ -308,23 +387,11 @@ func (s *StateDB) setAccountFrozenV2Amount(obj *stateObject, resource corepb.Res
 }
 
 func (s *StateDB) addAccountFrozenV2(obj *stateObject, resource corepb.ResourceCode, delta int64) error {
-	amount, _, err := s.accountFrozenV2Amount(obj, resource)
-	if err != nil {
-		return err
-	}
-	return s.setAccountFrozenV2Amount(obj, resource, amount+delta)
+	return s.mutateAccountFrozenV2(obj, resource, delta, false)
 }
 
 func (s *StateDB) reduceAccountFrozenV2(obj *stateObject, resource corepb.ResourceCode, delta int64) error {
-	amount, exists, err := s.accountFrozenV2Amount(obj, resource)
-	if err != nil || !exists {
-		return err
-	}
-	amount -= delta
-	if amount < 0 {
-		amount = 0
-	}
-	return s.setAccountFrozenV2Amount(obj, resource, amount)
+	return s.mutateAccountFrozenV2(obj, resource, delta, true)
 }
 
 func (s *StateDB) clearAccountFrozenV2(obj *stateObject) error {

@@ -60,6 +60,32 @@ func MarshalDelegationIndex(msg *corepb.DelegatedResourceAccountIndex) ([]byte, 
 	return out, nil
 }
 
+// AppendDelegationIndexEntry appends the native statecodec encoding of a
+// single-account DelegatedResourceAccountIndex{Account: account, Timestamp: timestamp}
+// with empty FromAccounts/ToAccounts and no unknown fields, byte-identical to
+// MarshalDelegationIndex without reflection or intermediate protobuf allocation.
+func AppendDelegationIndexEntry(dst []byte, account []byte, timestamp int64) []byte {
+	fieldCount := byte(0)
+	if len(account) != 0 {
+		fieldCount++
+	}
+	if timestamp != 0 {
+		fieldCount++
+	}
+	dst = append(dst, magic[:]...)
+	dst = append(dst, fieldCount)
+	if len(account) != 0 {
+		dst = append(dst, 1, byte(protoreflect.BytesKind))
+		dst = binary.AppendUvarint(dst, uint64(len(account)))
+		dst = append(dst, account...)
+	}
+	if timestamp != 0 {
+		dst = append(dst, 4, byte(protoreflect.Int64Kind), 8)
+		dst = binary.BigEndian.AppendUint64(dst, uint64(timestamp))
+	}
+	return append(dst, 0)
+}
+
 func delegationUvarintSize(n int) int {
 	return (bits.Len64(uint64(n)|1) + 6) / 7
 }

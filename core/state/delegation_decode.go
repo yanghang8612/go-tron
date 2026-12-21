@@ -121,7 +121,13 @@ func encodeCanonicalDelegatedResource(dr *rawdb.DelegatedResource) []byte {
 	if dr == nil {
 		return []byte("null")
 	}
-	buf := make([]byte, 0, 320)
+	return appendCanonicalDelegatedResource(make([]byte, 0, 320), dr)
+}
+
+func appendCanonicalDelegatedResource(buf []byte, dr *rawdb.DelegatedResource) []byte {
+	if dr == nil {
+		return append(buf, "null"...)
+	}
 	buf = append(buf, `{"from":[`...)
 	buf = appendDelegatedResourceAddress(buf, dr.From)
 	buf = append(buf, `],"to":[`...)

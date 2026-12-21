@@ -50,8 +50,39 @@ func (s *StateDB) writeSystemDelegation(key, value []byte) error {
 	return s.SetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemDelegation, key, value)
 }
 
+func (s *StateDB) writeSystemDelegationWithPrev(key, value, prevValue []byte, prevExists, prevLoaded bool) error {
+	if !prevLoaded || s.transactionVersionedReader != nil {
+		return s.SetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemDelegation, key, value)
+	}
+	if err := s.Error(); err != nil {
+		return err
+	}
+	obj := s.getOrCreateAccountForField(tcommon.SystemAccountAddress, TransactionAccountFieldExistence)
+	if obj == nil {
+		if err := s.Error(); err != nil {
+			return err
+		}
+		return fmt.Errorf("account kv: create account %s failed", tcommon.SystemAccountAddress.Hex())
+	}
+	return s.setAccountKVForObjectWithPrev(obj, kvdomains.SystemDelegation, key, value, true, prevValue, prevExists, true)
+}
+
 func (s *StateDB) deleteSystemDelegation(key []byte) error {
 	return s.DeleteAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemDelegation, key)
+}
+
+func (s *StateDB) deleteSystemDelegationWithPrev(key, prevValue []byte, prevExists, prevLoaded bool) error {
+	if !prevLoaded || s.transactionVersionedReader != nil {
+		return s.DeleteAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemDelegation, key)
+	}
+	if err := s.Error(); err != nil {
+		return err
+	}
+	obj := s.getStateObject(tcommon.SystemAccountAddress)
+	if obj == nil || stateObjectIsCleanCommittedTombstone(obj) {
+		return nil
+	}
+	return s.deleteAccountKVForObjectWithPrev(obj, kvdomains.SystemDelegation, key, prevValue, prevExists, true)
 }
 
 func (s *StateDB) ReadDelegatedResource(from, to tcommon.Address) *rawdb.DelegatedResource {
@@ -126,6 +157,37 @@ func (s *StateDB) ReadDelegatedResourceV2(from, to tcommon.Address, locked bool)
 	return s.readDelegatedResourceByKey(rawdb.AppendDelegatedResourceV2StateKey(s.delegKeyScratch[:0], from, to, locked))
 }
 
+// ReadDelegatedResourceV2WithPrev decodes a V2 delegation row and also returns
+// an owned copy of its exact stored bytes when present so the same transaction
+// can pass the pre-image directly to WriteDelegatedResourceV2WithPrev or
+// DeleteDelegatedResourceV2WithPrev without a second KV lookup.
+func (s *StateDB) ReadDelegatedResourceV2WithPrev(from, to tcommon.Address, locked bool) (dr *rawdb.DelegatedResource, prev []byte, prevExists, prevLoaded bool) {
+	key := rawdb.AppendDelegatedResourceV2StateKey(s.delegKeyScratch[:0], from, to, locked)
+	data, ok, err := s.readSystemDelegationForDecodingWithError(key)
+	if err != nil {
+		s.recordStateError(fmt.Sprintf("read system delegation key=%x", key), err)
+		return nil, nil, false, false
+	}
+	if !ok {
+		return nil, nil, false, s.transactionVersionedReader == nil
+	}
+	if len(data) == 0 {
+		s.recordStateError(fmt.Sprintf("decode delegated resource key=%x", key), fmt.Errorf("empty value"))
+		return nil, nil, false, false
+	}
+	dr, err = decodeDelegatedResource(data)
+	if err != nil {
+		s.recordStateError(fmt.Sprintf("decode delegated resource key=%x", key), err)
+		return nil, nil, false, false
+	}
+	if s.transactionVersionedReader == nil {
+		prev = bytes.Clone(data)
+		prevExists = true
+		prevLoaded = true
+	}
+	return dr, prev, prevExists, prevLoaded
+}
+
 func (s *StateDB) ReadDelegatedResourceV2Strict(from, to tcommon.Address, locked bool) (*rawdb.DelegatedResource, bool, error) {
 	return s.readDelegatedResourceByKeyStrict(rawdb.AppendDelegatedResourceV2StateKey(s.delegKeyScratch[:0], from, to, locked), fmt.Sprintf("delegated resource v2 locked=%v", locked))
 }
@@ -167,8 +229,13 @@ func (s *StateDB) WriteDelegatedResourceV2(from, to tcommon.Address, locked bool
 	return s.writeDelegatedResourceByKey(rawdb.AppendDelegatedResourceV2StateKey(s.delegKeyScratch[:0], from, to, locked), dr)
 }
 
+func (s *StateDB) WriteDelegatedResourceV2WithPrev(from, to tcommon.Address, locked bool, dr *rawdb.DelegatedResource, prev []byte, prevExists, prevLoaded bool) error {
+	val := appendCanonicalDelegatedResource(s.delegValScratch[:0], dr)
+	return s.writeSystemDelegationWithPrev(rawdb.AppendDelegatedResourceV2StateKey(s.delegKeyScratch[:0], from, to, locked), val, prev, prevExists, prevLoaded)
+}
+
 func (s *StateDB) writeDelegatedResourceByKey(key []byte, dr *rawdb.DelegatedResource) error {
-	return s.writeSystemDelegation(key, encodeCanonicalDelegatedResource(dr))
+	return s.writeSystemDelegation(key, appendCanonicalDelegatedResource(s.delegValScratch[:0], dr))
 }
 
 func (s *StateDB) DeleteDelegatedResourceLegacy(from, to tcommon.Address) error {
@@ -177,6 +244,10 @@ func (s *StateDB) DeleteDelegatedResourceLegacy(from, to tcommon.Address) error 
 
 func (s *StateDB) DeleteDelegatedResourceV2(from, to tcommon.Address, locked bool) error {
 	return s.deleteSystemDelegation(rawdb.AppendDelegatedResourceV2StateKey(s.delegKeyScratch[:0], from, to, locked))
+}
+
+func (s *StateDB) DeleteDelegatedResourceV2WithPrev(from, to tcommon.Address, locked bool, prev []byte, prevExists, prevLoaded bool) error {
+	return s.deleteSystemDelegationWithPrev(rawdb.AppendDelegatedResourceV2StateKey(s.delegKeyScratch[:0], from, to, locked), prev, prevExists, prevLoaded)
 }
 
 func (s *StateDB) UnlockExpiredDelegatedResource(from, to tcommon.Address, now int64) error {
@@ -188,15 +259,72 @@ func (s *StateDB) UnlockExpiredDelegatedResource(from, to tcommon.Address, now i
 // the unlocked row and returns the resulting rows (along with whether unlocked was
 // already loaded) so callers do not issue duplicate V2 reads.
 func (s *StateDB) UnlockExpiredDelegatedResourceResult(from, to tcommon.Address, now int64) (unlocked, locked *rawdb.DelegatedResource, unlockedLoaded bool, err error) {
-	lockResource := s.ReadDelegatedResourceV2(from, to, true)
+	unlocked, _, _, _, locked, unlockedLoaded, err = s.UnlockExpiredDelegatedResourceWithPreloaded(from, to, now, nil, nil, false, false, false, nil, nil, false, false, false)
+	return unlocked, locked, unlockedLoaded, err
+}
+
+// UnlockExpiredDelegatedResourceWithPreloaded behaves identically to
+// UnlockExpiredDelegatedResourceResult while optionally reusing preloaded
+// unlocked/locked rows from the same transaction's Validate step. It also
+// returns the unlocked row's pre-image metadata when known so the caller can
+// write or delete the unlocked row without a redundant KV read.
+func (s *StateDB) UnlockExpiredDelegatedResourceWithPreloaded(
+	from, to tcommon.Address,
+	now int64,
+	preUnlocked *rawdb.DelegatedResource,
+	preUnlockedPrev []byte,
+	preUnlockedPrevExists, preUnlockedPrevLoaded, preUnlockedLoaded bool,
+	preLocked *rawdb.DelegatedResource,
+	preLockedPrev []byte,
+	preLockedPrevExists, preLockedPrevLoaded, preLockedLoaded bool,
+) (unlocked *rawdb.DelegatedResource, unlockedPrev []byte, unlockedPrevExists, unlockedPrevLoaded bool, locked *rawdb.DelegatedResource, unlockedLoaded bool, err error) {
+	var (
+		lockResource   *rawdb.DelegatedResource
+		lockPrev       []byte
+		lockPrevExists bool
+		lockPrevLoaded bool
+	)
+	if preLockedLoaded && s.transactionVersionedReader == nil {
+		if s.transactionAccess != nil {
+			s.recordAccountKVRead(tcommon.SystemAccountAddress, kvdomains.SystemDelegation, rawdb.AppendDelegatedResourceV2StateKey(s.delegKeyScratch[:0], from, to, true))
+		}
+		lockResource = preLocked
+		lockPrev = preLockedPrev
+		lockPrevExists = preLockedPrevExists
+		lockPrevLoaded = preLockedPrevLoaded
+	} else {
+		lockResource, lockPrev, lockPrevExists, lockPrevLoaded = s.ReadDelegatedResourceV2WithPrev(from, to, true)
+	}
 	if lockResource == nil {
-		return nil, nil, false, nil
+		if preUnlockedLoaded && s.transactionVersionedReader == nil {
+			return preUnlocked, preUnlockedPrev, preUnlockedPrevExists, preUnlockedPrevLoaded, nil, true, nil
+		}
+		return nil, nil, false, false, nil, false, nil
 	}
 	if lockResource.ExpireTimeForEnergy >= now && lockResource.ExpireTimeForBandwidth >= now {
-		return nil, lockResource, false, nil
+		if preUnlockedLoaded && s.transactionVersionedReader == nil {
+			return preUnlocked, preUnlockedPrev, preUnlockedPrevExists, preUnlockedPrevLoaded, lockResource, true, nil
+		}
+		return nil, nil, false, false, lockResource, false, nil
 	}
 
-	unlockResource := s.ReadDelegatedResourceV2(from, to, false)
+	var (
+		unlockResource   *rawdb.DelegatedResource
+		unlockPrev       []byte
+		unlockPrevExists bool
+		unlockPrevLoaded bool
+	)
+	if preUnlockedLoaded && s.transactionVersionedReader == nil {
+		if s.transactionAccess != nil {
+			s.recordAccountKVRead(tcommon.SystemAccountAddress, kvdomains.SystemDelegation, rawdb.AppendDelegatedResourceV2StateKey(s.delegKeyScratch[:0], from, to, false))
+		}
+		unlockResource = preUnlocked
+		unlockPrev = preUnlockedPrev
+		unlockPrevExists = preUnlockedPrevExists
+		unlockPrevLoaded = preUnlockedPrevLoaded
+	} else {
+		unlockResource, unlockPrev, unlockPrevExists, unlockPrevLoaded = s.ReadDelegatedResourceV2WithPrev(from, to, false)
+	}
 	if unlockResource == nil {
 		unlockResource = &rawdb.DelegatedResource{From: from, To: to}
 	}
@@ -211,20 +339,22 @@ func (s *StateDB) UnlockExpiredDelegatedResourceResult(from, to tcommon.Address,
 		lockResource.ExpireTimeForBandwidth = 0
 	}
 	if lockResource.FrozenBalanceForBandwidth == 0 && lockResource.FrozenBalanceForEnergy == 0 {
-		if err := s.DeleteDelegatedResourceV2(from, to, true); err != nil {
-			return nil, nil, true, err
+		if err := s.DeleteDelegatedResourceV2WithPrev(from, to, true, lockPrev, lockPrevExists, lockPrevLoaded); err != nil {
+			return nil, nil, false, false, nil, true, err
 		}
 		locked = nil
 	} else {
-		if err := s.WriteDelegatedResourceV2(from, to, true, lockResource); err != nil {
-			return nil, nil, true, err
+		if err := s.WriteDelegatedResourceV2WithPrev(from, to, true, lockResource, lockPrev, lockPrevExists, lockPrevLoaded); err != nil {
+			return nil, nil, false, false, nil, true, err
 		}
 		locked = lockResource
 	}
-	if err := s.WriteDelegatedResourceV2(from, to, false, unlockResource); err != nil {
-		return nil, locked, true, err
+	if err := s.WriteDelegatedResourceV2WithPrev(from, to, false, unlockResource, unlockPrev, unlockPrevExists, unlockPrevLoaded); err != nil {
+		return nil, nil, false, false, locked, true, err
 	}
-	return unlockResource, locked, true, nil
+	// unlocked row is now dirty in obj.kvDirty; subsequent writes/deletes in the
+	// same tx inherit prev from kvDirty without re-reading storage.
+	return unlockResource, nil, false, false, locked, true, nil
 }
 
 func (s *StateDB) WriteDelegationIndex(from tcommon.Address, receivers []tcommon.Address) error {
@@ -401,24 +531,12 @@ func (s *StateDB) WriteDrAccountIndexDelegate(v2 bool, from, to []byte, timestam
 		fromDir, toDir = rawdb.DrAccIdxV2From, rawdb.DrAccIdxV2To
 	}
 
-	fromPayload, err := statecodec.MarshalDelegationIndex(&corepb.DelegatedResourceAccountIndex{
-		Account:   to,
-		Timestamp: timestamp,
-	})
-	if err != nil {
-		return fmt.Errorf("dr account index: marshal from: %w", err)
-	}
+	fromPayload := statecodec.AppendDelegationIndexEntry(s.accountRowMarshalScratch[:0], to, timestamp)
 	if err := s.writeSystemDelegation(rawdb.AppendDrAccountIndexStateKey(s.delegKeyScratch[:0], fromDir, from, to), fromPayload); err != nil {
 		return err
 	}
 
-	toPayload, err := statecodec.MarshalDelegationIndex(&corepb.DelegatedResourceAccountIndex{
-		Account:   from,
-		Timestamp: timestamp,
-	})
-	if err != nil {
-		return fmt.Errorf("dr account index: marshal to: %w", err)
-	}
+	toPayload := statecodec.AppendDelegationIndexEntry(s.accountRowMarshalScratch[:0], from, timestamp)
 	return s.writeSystemDelegation(rawdb.AppendDrAccountIndexStateKey(s.delegKeyScratch[:0], toDir, to, from), toPayload)
 }
 

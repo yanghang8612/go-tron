@@ -1242,6 +1242,13 @@ func (s *v2Store) loadFrame(segment *v2SegmentReader, frameIndex int) (*v2Decode
 // every dictionary referenced by its immutable segment prefix. The caller owns
 // compressed and must size it to the frame's compressed length.
 func decodeV2Frame(segment *v2SegmentReader, frameIndex int, decoder *zstd.Decoder, compressed []byte) (*v2DecodedFrame, error) {
+	return decodeV2FrameInto(segment, frameIndex, decoder, compressed, nil, nil)
+}
+
+// decodeV2FrameInto decodes one checksummed frame, optionally reusing
+// caller-owned decodedBuf and recordsBuf backing storage when the caller does
+// not retain slices across frames (e.g. sequential integrity verification).
+func decodeV2FrameInto(segment *v2SegmentReader, frameIndex int, decoder *zstd.Decoder, compressed, decodedBuf []byte, recordsBuf []v2RecordBounds) (*v2DecodedFrame, error) {
 	if segment == nil || decoder == nil || frameIndex < 0 || frameIndex >= len(segment.frames) {
 		return nil, errOutOfBounds
 	}
@@ -1255,7 +1262,12 @@ func decodeV2Frame(segment *v2SegmentReader, frameIndex int, decoder *zstd.Decod
 	if crc32.Checksum(compressed, v2CRC) != frame.checksum {
 		return nil, fmt.Errorf("ancient V2 checksum mismatch in %s frame %d", segment.path, frameIndex)
 	}
-	decoded, err := decoder.DecodeAll(compressed, make([]byte, 0, int(frame.uncompressedLen)))
+	if cap(decodedBuf) < int(frame.uncompressedLen) {
+		decodedBuf = make([]byte, 0, int(frame.uncompressedLen))
+	} else {
+		decodedBuf = decodedBuf[:0]
+	}
+	decoded, err := decoder.DecodeAll(compressed, decodedBuf)
 	if err != nil {
 		return nil, err
 	}
@@ -1265,7 +1277,12 @@ func decodeV2Frame(segment *v2SegmentReader, frameIndex int, decoder *zstd.Decod
 	if frame.records == 0 || frame.records > v2MaxFrameRecords || uint64(frame.records) > uint64(len(decoded)) {
 		return nil, fmt.Errorf("ancient V2 frame record count %d invalid for decoded length %d in %s frame %d", frame.records, len(decoded), segment.path, frameIndex)
 	}
-	records := make([]v2RecordBounds, 0, frame.records)
+	if cap(recordsBuf) < int(frame.records) {
+		recordsBuf = make([]v2RecordBounds, 0, frame.records)
+	} else {
+		recordsBuf = recordsBuf[:0]
+	}
+	records := recordsBuf
 	remaining := decoded
 	consumedBytes := 0
 	for record := uint32(0); record < frame.records; record++ {
@@ -2051,7 +2068,11 @@ func verifyV2ReaderRangeIntegrity(
 	if closeDecoder {
 		defer decoder.Close()
 	}
-	var buf []byte
+	var (
+		buf        []byte
+		decodedBuf []byte
+		recordsBuf []v2RecordBounds
+	)
 	for i := firstFrame; i <= lastFrame; i++ {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -2069,7 +2090,19 @@ func verifyV2ReaderRangeIntegrity(
 			buf = buf[:need]
 		}
 		v2PersistentVerifyFrameCount.Add(1)
-		decoded, err := decodeV2Frame(reader, i, decoder, buf)
+		var (
+			decoded *v2DecodedFrame
+			err     error
+		)
+		if inspectRow == nil {
+			decoded, err = decodeV2FrameInto(reader, i, decoder, buf, decodedBuf, recordsBuf)
+			if err == nil {
+				decodedBuf = decoded.data
+				recordsBuf = decoded.records
+			}
+		} else {
+			decoded, err = decodeV2Frame(reader, i, decoder, buf)
+		}
 		if err != nil {
 			return err
 		}

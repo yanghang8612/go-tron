@@ -138,6 +138,7 @@ func TestStateDBCopyTopLevelFieldPolicy(t *testing.T) {
 		"storageRowKeyScratch": "reset-scratch", "storageOptRowKeyScratch": "reset-scratch", "storageRowValScratch": "reset-scratch",
 		"kvDecodeScratch": "reset-scratch",
 		"delegKeyScratch": "reset-scratch",
+		"delegValScratch": "reset-scratch",
 		"lastStateObject": "reset-cache", "touchedStateObjects": "reset-working-set",
 		"touchedStateObjectPtrs": "reset-working-set",
 		"retainedStateObjects":   "reset-working-set", "olderRetainedStateObjects": "reset-working-set",

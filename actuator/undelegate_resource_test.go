@@ -271,3 +271,46 @@ func TestUnDelegateResource_DeleteUnlockedKeepsLockedIndex(t *testing.T) {
 		t.Fatal("receiver delegation index should remain while locked bucket exists")
 	}
 }
+
+func TestUnDelegateResource_ValidatedPlanInvalidatesOnIntermediateMutation(t *testing.T) {
+	owner := tcommon.Address{0x41, 0x05}
+	receiver := tcommon.Address{0x41, 0x06}
+	c := &contractpb.UnDelegateResourceContract{
+		OwnerAddress:    owner[:],
+		ReceiverAddress: receiver[:],
+		Resource:        corepb.ResourceCode_BANDWIDTH,
+		Balance:         1_000_000,
+	}
+	ctx := newTestContext(t, corepb.Transaction_Contract_UnDelegateResourceContract, c, 0)
+	ctx.DynProps.SetAllowDelegateResource(true)
+	ctx.DynProps.SetUnfreezeDelayDays(14)
+	ctx.PrevBlockTime = 1000
+	ctx.State.CreateAccount(owner, corepb.AccountType_Normal)
+	ctx.State.CreateAccount(receiver, corepb.AccountType_Normal)
+	ctx.State.AddDelegatedFrozenV2(owner, corepb.ResourceCode_BANDWIDTH, 2_000_000)
+	ctx.State.AddAcquiredDelegatedFrozenV2(receiver, corepb.ResourceCode_BANDWIDTH, 2_000_000)
+	if err := ctx.State.WriteDelegatedResourceV2(owner, receiver, false, &rawdb.DelegatedResource{
+		From: owner, To: receiver, FrozenBalanceForBandwidth: 1_500_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	act := &UnDelegateResourceActuator{}
+	if err := act.Validate(ctx); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	// Mutate the delegation row between Validate and Execute; JournalMark changes,
+	// so Execute must invalidate the preloaded plan and observe the updated row.
+	if err := ctx.State.WriteDelegatedResourceV2(owner, receiver, false, &rawdb.DelegatedResource{
+		From: owner, To: receiver, FrozenBalanceForBandwidth: 2_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := act.Execute(ctx); err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	unlocked := ctx.State.ReadDelegatedResourceV2(owner, receiver, false)
+	if unlocked == nil || unlocked.FrozenBalanceForBandwidth != 1_000_000 {
+		t.Fatalf("expected Execute to observe intermediate mutation (1_000_000 remaining), got %+v", unlocked)
+	}
+}

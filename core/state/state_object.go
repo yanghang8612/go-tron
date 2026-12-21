@@ -17,12 +17,21 @@ import (
 //
 // A transaction can grow a map and then journal-revert most of its entries, so
 // len at finalization is not a safe retained-size bound. stateObject tracks the
-// high-water mark and drops unusually large maps instead of letting sync.Pool
-// keep their bucket arrays alive. A 1024-entry ceiling covers normal hot
-// contracts while bounding one pooled map to a modest working-set object.
-const maxPooledKVDirtyEntries = 1024
+// high-water mark and drops oversized maps instead of letting sync.Pool keep
+// large bucket arrays alive. Keeping the common pool capped at a single
+// SwissTable group (<= 8 entries) prevents SystemAccountAddress's large
+// delegation batches from handing 512–1024-bucket maps to ordinary accounts
+// that only dirty 1–2 KV rows (which otherwise dominate mapIterStart/mapclear).
+// SystemAccountAddress uses its own largeKVDirtyMapPool.
+const (
+	maxPooledKVDirtyEntries      = 8
+	maxLargePooledKVDirtyEntries = 1024
+)
 
-var kvDirtyMapPool sync.Pool
+var (
+	kvDirtyMapPool      sync.Pool
+	largeKVDirtyMapPool sync.Pool
+)
 
 // dirtyStorageMapPool reuses the per-account first-write origin table across
 // commit intervals. Keys and values contain no pointers, and commit planning
@@ -1003,6 +1012,14 @@ func (s *stateObject) releaseDirtyStorage() {
 
 func (s *stateObject) ensureKVDirty() {
 	if s.kvDirty == nil {
+		if s.address == tcommon.SystemAccountAddress {
+			if pooled := largeKVDirtyMapPool.Get(); pooled != nil {
+				s.kvDirty = pooled.(map[string]kvEntry)
+			} else {
+				s.kvDirty = make(map[string]kvEntry, 64)
+			}
+			return
+		}
 		if pooled := kvDirtyMapPool.Get(); pooled != nil {
 			s.kvDirty = pooled.(map[string]kvEntry)
 		} else {
@@ -1063,6 +1080,12 @@ func (s *stateObject) releaseKVDirty() {
 		highWater = len(dirty)
 	}
 	clear(dirty)
+	if s.address == tcommon.SystemAccountAddress {
+		if highWater <= maxLargePooledKVDirtyEntries {
+			largeKVDirtyMapPool.Put(dirty)
+		}
+		return
+	}
 	if highWater <= maxPooledKVDirtyEntries {
 		kvDirtyMapPool.Put(dirty)
 	}

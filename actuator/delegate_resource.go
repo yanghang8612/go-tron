@@ -98,7 +98,8 @@ func (a *DelegateResourceActuator) Validate(ctx *Context) error {
 		if lockPeriod < 0 || lockPeriod > maxLock {
 			return fmt.Errorf("the lock period of delegate resource cannot be less than 0 and cannot exceed %d!", maxLock)
 		}
-		if dr := ctx.State.ReadDelegatedResourceV2(ownerAddr, receiverAddr, true); dr != nil {
+		dr, lockPrev, lockPrevExists, lockPrevLoaded := ctx.State.ReadDelegatedResourceV2WithPrev(ownerAddr, receiverAddr, true)
+		if dr != nil {
 			var existingExpire int64
 			switch c.Resource {
 			case corepb.ResourceCode_BANDWIDTH:
@@ -110,6 +111,19 @@ func (a *DelegateResourceActuator) Validate(ctx *Context) error {
 			if lockPeriod*params.BlockProducedInterval < remain {
 				return fmt.Errorf("the lock period for %s this time cannot be less than the remaining time[%dms] of the last lock period for %s!", c.Resource, remain, c.Resource)
 			}
+		}
+		ctx.delegationPlan = delegationPlan{
+			valid:            true,
+			tx:               ctx.Tx,
+			state:            ctx.State,
+			journalMark:      ctx.State.JournalMark(),
+			ownerAddr:        ownerAddr,
+			receiverAddr:     receiverAddr,
+			lockedLoaded:     true,
+			locked:           dr,
+			lockedPrev:       lockPrev,
+			lockedPrevExists: lockPrevExists,
+			lockedPrevLoaded: lockPrevLoaded,
 		}
 	}
 	return nil
@@ -129,6 +143,17 @@ func (a *DelegateResourceActuator) Execute(ctx *Context) (*Result, error) {
 		return nil, err
 	}
 
+	var pre delegationPlan
+	if p := ctx.delegationPlan; p.valid &&
+		p.tx == ctx.Tx &&
+		p.state == ctx.State &&
+		p.ownerAddr == ownerAddr &&
+		p.receiverAddr == receiverAddr &&
+		p.journalMark == ctx.State.JournalMark() {
+		pre = p
+	}
+	ctx.delegationPlan = delegationPlan{}
+
 	// NOTE: java DelegateResourceActuator.execute does NOT recover/persist the
 	// owner's net/energy usage — updateUsageForDelegated runs only in validate()
 	// on a throwaway capsule that is never put back (and the VM native-contract
@@ -145,19 +170,36 @@ func (a *DelegateResourceActuator) Execute(ctx *Context) (*Result, error) {
 	// Track incoming delegation on receiver
 	ctx.State.AddAcquiredDelegatedFrozenV2(receiverAddr, c.Resource, c.Balance)
 
-	unlockRes, lockRes, unlockLoaded, err := ctx.State.UnlockExpiredDelegatedResourceResult(ownerAddr, receiverAddr, ctx.PrevBlockTime)
+	unlockRes, unlockPrev, unlockPrevExists, unlockPrevLoaded, lockRes, unlockLoaded, err := ctx.State.UnlockExpiredDelegatedResourceWithPreloaded(
+		ownerAddr, receiverAddr, ctx.PrevBlockTime,
+		nil, nil, false, false, false,
+		pre.locked, pre.lockedPrev, pre.lockedPrevExists, pre.lockedPrevLoaded, pre.lockedLoaded,
+	)
 	if err != nil {
 		return nil, err
 	}
 
 	locked := c.Lock
-	var dr *rawdb.DelegatedResource
+	var (
+		dr         *rawdb.DelegatedResource
+		prev       []byte
+		prevExists bool
+		prevLoaded bool
+	)
 	if locked {
 		dr = lockRes
+		if pre.lockedLoaded {
+			prev = pre.lockedPrev
+			prevExists = pre.lockedPrevExists
+			prevLoaded = pre.lockedPrevLoaded
+		}
 	} else if unlockLoaded {
 		dr = unlockRes
+		prev = unlockPrev
+		prevExists = unlockPrevExists
+		prevLoaded = unlockPrevLoaded
 	} else {
-		dr = ctx.State.ReadDelegatedResourceV2(ownerAddr, receiverAddr, false)
+		dr, prev, prevExists, prevLoaded = ctx.State.ReadDelegatedResourceV2WithPrev(ownerAddr, receiverAddr, false)
 	}
 	if dr == nil {
 		dr = &rawdb.DelegatedResource{From: ownerAddr, To: receiverAddr}
@@ -182,7 +224,7 @@ func (a *DelegateResourceActuator) Execute(ctx *Context) (*Result, error) {
 			dr.ExpireTimeForEnergy = expireTime
 		}
 	}
-	if err := ctx.State.WriteDelegatedResourceV2(ownerAddr, receiverAddr, locked, dr); err != nil {
+	if err := ctx.State.WriteDelegatedResourceV2WithPrev(ownerAddr, receiverAddr, locked, dr, prev, prevExists, prevLoaded); err != nil {
 		return nil, err
 	}
 

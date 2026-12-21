@@ -43,8 +43,8 @@ func (a *UnDelegateResourceActuator) Validate(ctx *Context) error {
 	if c.Balance <= 0 {
 		return errors.New("undelegate balance must be positive")
 	}
-	unlockResource := ctx.State.ReadDelegatedResourceV2(ownerAddr, receiverAddr, false)
-	lockResource := ctx.State.ReadDelegatedResourceV2(ownerAddr, receiverAddr, true)
+	unlockResource, unlockPrev, unlockPrevExists, unlockPrevLoaded := ctx.State.ReadDelegatedResourceV2WithPrev(ownerAddr, receiverAddr, false)
+	lockResource, lockPrev, lockPrevExists, lockPrevLoaded := ctx.State.ReadDelegatedResourceV2WithPrev(ownerAddr, receiverAddr, true)
 	if unlockResource == nil && lockResource == nil {
 		return errors.New("no delegation record found")
 	}
@@ -74,6 +74,24 @@ func (a *UnDelegateResourceActuator) Validate(ctx *Context) error {
 	default:
 		return errors.New("invalid resource type")
 	}
+	ctx.delegationPlan = delegationPlan{
+		valid:              true,
+		tx:                 ctx.Tx,
+		state:              ctx.State,
+		journalMark:        ctx.State.JournalMark(),
+		ownerAddr:          ownerAddr,
+		receiverAddr:       receiverAddr,
+		unlockedLoaded:     true,
+		unlocked:           unlockResource,
+		unlockedPrev:       unlockPrev,
+		unlockedPrevExists: unlockPrevExists,
+		unlockedPrevLoaded: unlockPrevLoaded,
+		lockedLoaded:       true,
+		locked:             lockResource,
+		lockedPrev:         lockPrev,
+		lockedPrevExists:   lockPrevExists,
+		lockedPrevLoaded:   lockPrevLoaded,
+	}
 	return nil
 }
 
@@ -90,6 +108,17 @@ func (a *UnDelegateResourceActuator) Execute(ctx *Context) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	var pre delegationPlan
+	if p := ctx.delegationPlan; p.valid &&
+		p.tx == ctx.Tx &&
+		p.state == ctx.State &&
+		p.ownerAddr == ownerAddr &&
+		p.receiverAddr == receiverAddr &&
+		p.journalMark == ctx.State.JournalMark() {
+		pre = p
+	}
+	ctx.delegationPlan = delegationPlan{}
 
 	// Mirrors java-tron UnDelegateResourceActuator.execute:
 	// Before mutating balances, recover the receiver's current usage and
@@ -119,14 +148,19 @@ func (a *UnDelegateResourceActuator) Execute(ctx *Context) (*Result, error) {
 		delegation.FoldUsageIntoOwner(ctx.State, ctx.DynProps, ownerAddr, c.Resource, transferUsage, recvRawWindow, recvOptimized, resourceTime)
 	}
 
-	// Update delegation record
-	unlockRes, lockRes, unlockLoaded, err := ctx.State.UnlockExpiredDelegatedResourceResult(ownerAddr, receiverAddr, ctx.PrevBlockTime)
+	// Update delegation record. None of the account/resource updates above touch
+	// kvdomains.SystemDelegation, so the Validate-captured V2 rows remain exact.
+	unlockRes, unlockPrev, unlockPrevExists, unlockPrevLoaded, lockRes, unlockLoaded, err := ctx.State.UnlockExpiredDelegatedResourceWithPreloaded(
+		ownerAddr, receiverAddr, ctx.PrevBlockTime,
+		pre.unlocked, pre.unlockedPrev, pre.unlockedPrevExists, pre.unlockedPrevLoaded, pre.unlockedLoaded,
+		pre.locked, pre.lockedPrev, pre.lockedPrevExists, pre.lockedPrevLoaded, pre.lockedLoaded,
+	)
 	if err != nil {
 		return nil, err
 	}
 	dr := unlockRes
 	if !unlockLoaded {
-		dr = ctx.State.ReadDelegatedResourceV2(ownerAddr, receiverAddr, false)
+		dr, unlockPrev, unlockPrevExists, unlockPrevLoaded = ctx.State.ReadDelegatedResourceV2WithPrev(ownerAddr, receiverAddr, false)
 	}
 	if dr == nil {
 		return nil, errors.New("unlocked delegation record not found")
@@ -138,7 +172,7 @@ func (a *UnDelegateResourceActuator) Execute(ctx *Context) (*Result, error) {
 	}
 
 	if dr.FrozenBalanceForBandwidth <= 0 && dr.FrozenBalanceForEnergy <= 0 {
-		if err := ctx.State.DeleteDelegatedResourceV2(ownerAddr, receiverAddr, false); err != nil {
+		if err := ctx.State.DeleteDelegatedResourceV2WithPrev(ownerAddr, receiverAddr, false, unlockPrev, unlockPrevExists, unlockPrevLoaded); err != nil {
 			return nil, err
 		}
 		if lockRes == nil {
@@ -146,7 +180,7 @@ func (a *UnDelegateResourceActuator) Execute(ctx *Context) (*Result, error) {
 				return nil, err
 			}
 		}
-	} else if err := ctx.State.WriteDelegatedResourceV2(ownerAddr, receiverAddr, false, dr); err != nil {
+	} else if err := ctx.State.WriteDelegatedResourceV2WithPrev(ownerAddr, receiverAddr, false, dr, unlockPrev, unlockPrevExists, unlockPrevLoaded); err != nil {
 		return nil, err
 	}
 
