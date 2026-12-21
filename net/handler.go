@@ -162,6 +162,7 @@ type peerState struct {
 	needSyncFromUs      bool
 	peerSawUsBehind     bool
 	lastSyncAckAt       time.Time
+	syncAckAttempts     int
 	lastSyncBlockNum    uint64
 	hasLastSync         bool
 	lastRemoteSyncTip   uint64
@@ -348,10 +349,15 @@ const (
 	fetchBlockCheckIntervalDefault = 50 * time.Millisecond
 	maxHedgedBlockAttempts         = 3
 	maxHedgedBlockWindow           = 2 * time.Second
-	blockStallThresholdDefault     = 60 * time.Second
-	stallEvictIntervalDefault      = 30 * time.Second
-	stallRetentionRatio            = 0.8
-	liveImportReportInterval       = 15 * time.Second
+	blockStallThresholdDefault       = 60 * time.Second
+	stallEvictIntervalDefault        = 30 * time.Second
+	stallRetentionRatio              = 0.8
+	silentOutboundMinAgeDefault      = 5 * time.Minute
+	silentOutboundQuietDefault       = 5 * time.Minute
+	silentOutboundRotateIntervalDef  = 2 * time.Minute
+	silentOutboundLagBlocksDefault   = uint64(100)
+	silentOutboundMinAckGrace        = 3
+	liveImportReportInterval         = 15 * time.Second
 	periodicStatusHeartbeat        = 5 * time.Minute
 )
 
@@ -459,13 +465,18 @@ type TronHandler struct {
 	testPbftNow                           func() time.Time
 	testDisableGenesisCache               bool
 
-	stallMu             sync.Mutex
-	lastHeadNum         uint64
-	lastHeadChangeAt    time.Time
-	lastStallEvictAt    time.Time
-	wasPausedOrBlocked  bool
-	blockStallThreshold time.Duration
-	stallEvictInterval  time.Duration
+	stallMu                      sync.Mutex
+	lastHeadNum                  uint64
+	lastHeadChangeAt             time.Time
+	lastStallEvictAt             time.Time
+	lastSilentRotateAt           time.Time
+	wasPausedOrBlocked           bool
+	blockStallThreshold          time.Duration
+	stallEvictInterval           time.Duration
+	silentOutboundMinAge         time.Duration
+	silentOutboundQuietThreshold time.Duration
+	silentOutboundRotateInterval time.Duration
+	silentOutboundLagBlocks      uint64
 
 	liveImportMu       sync.Mutex
 	liveImportInterval time.Duration
@@ -2493,6 +2504,10 @@ func (h *TronHandler) checkPeerStatus(now time.Time) {
 		}
 	}
 	h.checkBlockStall(now)
+	h.rotateSilentOutboundPeers(now)
+	if h.pendingSyncAckCount.Load() > 0 && (h.syncService == nil || !h.syncService.IsSyncing()) {
+		h.TriggerPendingSyncAcks()
+	}
 	h.maybeLogPeriodicStatus(now)
 }
 
@@ -2595,6 +2610,9 @@ func (h *TronHandler) recordLiveBlockImported(block *types.Block, insertElapsed 
 	}
 	if wallElapsed < interval {
 		h.liveImportMu.Unlock()
+		if h.pendingSyncAckCount.Load() > 0 && (h.syncService == nil || !h.syncService.IsSyncing()) {
+			h.TriggerPendingSyncAcks()
+		}
 		return
 	}
 	blocks := h.liveImportBlocks
@@ -2622,6 +2640,131 @@ func (h *TronHandler) recordLiveBlockImported(block *types.Block, insertElapsed 
 	fields = gtronlog.AppendMemStats(fields)
 	fields = append(fields, "exec", gtronlog.Duration(execElapsed), "elapsed", gtronlog.Duration(wallElapsed))
 	chainLog.Info("Imported blocks", fields...)
+	if h.pendingSyncAckCount.Load() > 0 && (h.syncService == nil || !h.syncService.IsSyncing()) {
+		h.TriggerPendingSyncAcks()
+	}
+}
+
+func (h *TronHandler) rotateSilentOutboundPeers(now time.Time) {
+	if h == nil || h.chain == nil || h.server == nil {
+		return
+	}
+	curBlock := h.chain.CurrentBlock()
+	if curBlock == nil {
+		return
+	}
+	headNum := curBlock.Number()
+	if headNum == 0 {
+		return
+	}
+	if h.syncService != nil && (h.syncService.IsSyncing() || h.syncService.IsPaused() || h.syncService.StallRecoveryBlocked()) {
+		return
+	}
+
+	minAge := h.silentOutboundMinAge
+	if minAge <= 0 {
+		minAge = silentOutboundMinAgeDefault
+	}
+	quietThreshold := h.silentOutboundQuietThreshold
+	if quietThreshold <= 0 {
+		quietThreshold = silentOutboundQuietDefault
+	}
+	rotateInterval := h.silentOutboundRotateInterval
+	if rotateInterval <= 0 {
+		rotateInterval = silentOutboundRotateIntervalDef
+	}
+	lagBlocks := h.silentOutboundLagBlocks
+	if lagBlocks == 0 {
+		lagBlocks = silentOutboundLagBlocksDefault
+	}
+
+	h.stallMu.Lock()
+	if !h.lastSilentRotateAt.IsZero() && now.Sub(h.lastSilentRotateAt) < rotateInterval {
+		h.stallMu.Unlock()
+		return
+	}
+	h.stallMu.Unlock()
+
+	type silentCandidate struct {
+		ps         *peerState
+		peerHead   uint64
+		age        time.Duration
+		lastActive time.Time
+		from       *corepb.Endpoint
+	}
+	h.mu.RLock()
+	outboundCount := 0
+	var candidates []silentCandidate
+	for _, ps := range h.peers {
+		if ps == nil || ps.peer == nil || ps.connState != peerStateHandshaked || ps.peer.Inbound() {
+			continue
+		}
+		outboundCount++
+		if h.server.IsTrustedPeer(ps.peer) {
+			continue
+		}
+		if ps.connectedAt.IsZero() {
+			continue
+		}
+		age := now.Sub(ps.connectedAt)
+		if age < minAge {
+			continue
+		}
+		lastActive := ps.effectiveBlockActivityAt()
+		if !lastActive.IsZero() && now.Sub(lastActive) < quietThreshold {
+			continue
+		}
+		if headNum <= lagBlocks || ps.headNum >= headNum-lagBlocks {
+			continue
+		}
+		// Give newly synced tip peers a chance to clear java-tron's
+		// needSyncFromUs via SendPendingSyncAcks before rotating them.
+		if ps.peerSawUsBehind && ps.syncAckAttempts < silentOutboundMinAckGrace {
+			continue
+		}
+		candidates = append(candidates, silentCandidate{
+			ps:         ps,
+			peerHead:   ps.headNum,
+			age:        age,
+			lastActive: lastActive,
+			from:       ps.advertisedFrom,
+		})
+	}
+	h.mu.RUnlock()
+
+	minActive := h.server.MinActiveConnections()
+	if minActive < 1 {
+		minActive = 1
+	}
+	if outboundCount <= minActive || len(candidates) == 0 {
+		return
+	}
+
+	victim := candidates[0]
+	for _, cand := range candidates[1:] {
+		if cand.lastActive.Before(victim.lastActive) ||
+			(cand.lastActive.Equal(victim.lastActive) && cand.peerHead < victim.peerHead) {
+			victim = cand
+		}
+	}
+
+	h.stallMu.Lock()
+	if !h.lastSilentRotateAt.IsZero() && now.Sub(h.lastSilentRotateAt) < rotateInterval {
+		h.stallMu.Unlock()
+		return
+	}
+	h.lastSilentRotateAt = now
+	h.stallMu.Unlock()
+
+	log.Info("Rotating silent lagging outbound peer",
+		"peer", victim.ps.peer.ID(),
+		"head", headNum,
+		"peerHead", victim.peerHead,
+		"age", gtronlog.Duration(victim.age),
+		"lastBlockAgo", gtronlog.Duration(now.Sub(victim.lastActive)),
+		"outboundPeers", outboundCount)
+	h.server.ForgetApplicationPeer(victim.ps.peer, victim.from)
+	h.disconnectPeer(victim.ps.peer, corepb.ReasonCode_TIME_OUT)
 }
 
 func (h *TronHandler) checkBlockStall(now time.Time) {
@@ -4393,6 +4536,19 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 	}
 }
 
+func (h *TronHandler) markPeerSawUsBehind(peer *p2p.Peer) {
+	if h == nil || peer == nil {
+		return
+	}
+	h.mu.Lock()
+	if ps := h.peers[peer.ID()]; ps != nil && ps.peer == peer && !ps.peerSawUsBehind {
+		ps.peerSawUsBehind = true
+		ps.syncAckAttempts = 0
+		h.pendingSyncAckCount.Add(1)
+	}
+	h.mu.Unlock()
+}
+
 func (h *TronHandler) clearPeerSawUsBehind(peer *p2p.Peer) {
 	if h == nil || peer == nil {
 		return
@@ -4400,9 +4556,21 @@ func (h *TronHandler) clearPeerSawUsBehind(peer *p2p.Peer) {
 	h.mu.Lock()
 	if ps := h.peers[peer.ID()]; ps != nil && ps.peer == peer && ps.peerSawUsBehind {
 		ps.peerSawUsBehind = false
+		ps.syncAckAttempts = 0
 		h.pendingSyncAckCount.Add(-1)
 	}
 	h.mu.Unlock()
+}
+
+func syncAckRetryInterval(attempts int) time.Duration {
+	switch {
+	case attempts < 2:
+		return 2 * time.Second
+	case attempts < 4:
+		return 10 * time.Second
+	default:
+		return 60 * time.Second
+	}
 }
 
 // TriggerPendingSyncAcks schedules SendPendingSyncAcks asynchronously under a
@@ -4466,13 +4634,19 @@ func (h *TronHandler) SendPendingSyncAcks() {
 		if !ps.canSendFreshSyncChainLocked(localHead, now) {
 			continue
 		}
-		if !ps.lastSyncAckAt.IsZero() && now.Sub(ps.lastSyncAckAt) < 3*time.Second {
+		if !ps.lastSyncAckAt.IsZero() && now.Sub(ps.lastSyncAckAt) < syncAckRetryInterval(ps.syncAckAttempts) {
 			continue
+		}
+		anchorNum := ps.headNum
+		anchorHash := ps.headBlockID
+		if ps.lastRemoteSyncTip > anchorNum {
+			anchorNum = ps.lastRemoteSyncTip
+			anchorHash = tcommon.Hash{}
 		}
 		candidates = append(candidates, ackCandidate{
 			peer:       ps.peer,
 			peerID:     id,
-			peerHeadID: types.BlockID{Num: ps.headNum, Hash: ps.headBlockID},
+			peerHeadID: types.BlockID{Num: anchorNum, Hash: anchorHash},
 		})
 	}
 	h.mu.RUnlock()
@@ -4501,10 +4675,11 @@ func (h *TronHandler) SendPendingSyncAcks() {
 		if localHead < ps.headNum || !ps.canSendFreshSyncChainLocked(localHead, now) {
 			continue
 		}
-		if !ps.lastSyncAckAt.IsZero() && now.Sub(ps.lastSyncAckAt) < 3*time.Second {
+		if !ps.lastSyncAckAt.IsZero() && now.Sub(ps.lastSyncAckAt) < syncAckRetryInterval(ps.syncAckAttempts) {
 			continue
 		}
 		ps.lastSyncAckAt = now
+		ps.syncAckAttempts++
 		targets = append(targets, c)
 	}
 	h.mu.Unlock()

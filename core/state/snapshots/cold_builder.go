@@ -3605,6 +3605,8 @@ func nextEventLogCatchupRange(manifest *Manifest, toBlock, batchBlocks uint64) (
 	return boundedColdSidecarRange(start, end, batchBlocks)
 }
 
+const sectionBloomCatchupMaxSections = uint64(256) // 524,288 blocks per catch-up segment
+
 func nextSectionBloomCatchupRange(manifest *Manifest, cutoffBlock uint64) (coldSidecarBlockRange, bool, error) {
 	if cutoffBlock < rawdb.SectionBloomBlockPerSection-1 {
 		return coldSidecarBlockRange{}, false, nil
@@ -3620,9 +3622,19 @@ func nextSectionBloomCatchupRange(manifest *Manifest, cutoffBlock uint64) (coldS
 			break
 		}
 		if !covered[section] {
+			endSection := section
+			endToBlock := toBlock
+			for endSection+1 <= maxSection && endSection-section+1 < sectionBloomCatchupMaxSections {
+				nextTo := sectionBloomSectionEndBlock(endSection + 1)
+				if nextTo > cutoffBlock || covered[endSection+1] {
+					break
+				}
+				endSection++
+				endToBlock = nextTo
+			}
 			return coldSidecarBlockRange{
 				from: section * rawdb.SectionBloomBlockPerSection,
-				to:   toBlock,
+				to:   endToBlock,
 			}, true, nil
 		}
 	}
@@ -3699,7 +3711,7 @@ func (r *Runner) recordPass(result PassResult, start time.Time, passErr error) {
 		r.segmentsCompacted.Add(uint64(result.Compaction.SegmentsMerged))
 		r.compactionMerges.Add(uint64(result.Compaction.MergePasses))
 	}
-	if result.HistoryNeedsCatchup() && !result.Compaction.Merged && !result.Compaction.RoutingBuilt && !result.Compaction.EventLogsCompacted && !result.Compaction.AccessorsUpgradedV12 && !result.Compaction.V12IndexesPruned && !result.Compaction.RoutingUpgradedV2 {
+	if result.HistoryNeedsCatchup() && !result.Compaction.Merged && !result.Compaction.RoutingBuilt && !result.Compaction.EventLogsCompacted && !result.Compaction.SectionBloomsCompacted && !result.Compaction.AccessorsUpgradedV12 && !result.Compaction.V12IndexesPruned && !result.Compaction.RoutingUpgradedV2 {
 		r.compactionCatchupDefers.Add(1)
 	}
 	if result.DerivedSidecarsDeferred {

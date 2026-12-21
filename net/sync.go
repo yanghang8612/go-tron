@@ -3026,11 +3026,17 @@ func (ss *SyncService) SendSyncChainProbe(peer *p2p.Peer, peerHeadID types.Block
 	}
 	solid := ss.solidBlockNum()
 	if peerHeadID.Num > 0 && solid > peerHeadID.Num {
-		localID, ok := ss.chain.BlockIDByNumber(peerHeadID.Num)
-		if !ok || (peerHeadID.Hash != (tcommon.Hash{}) && localID.Hash != peerHeadID.Hash) {
+		low := peerHeadID.Num
+		if ss.handler != nil {
+			if peerLowest := ss.handler.PeerLowestBlockNum(peer); peerLowest > low {
+				low = peerLowest
+			}
+		}
+		localID, ok := ss.chain.BlockIDByNumber(low)
+		if !ok || (low == peerHeadID.Num && peerHeadID.Hash != (tcommon.Hash{}) && localID.Hash != peerHeadID.Hash) {
 			return
 		}
-		ss.sendSyncChainProbeWithSummary(peer, syncdl.BuildChainSummaryFrom(ss.chain, peerHeadID.Num))
+		ss.sendSyncChainProbeWithSummary(peer, syncdl.BuildChainSummaryFrom(ss.chain, low))
 		return
 	}
 	ss.sendSyncChainProbeWithSummary(peer, ss.BuildChainSummaryForPeer(peer))
@@ -3191,9 +3197,16 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 		ss.handler.recordRemoteSyncTip(peer, maxInvNum)
 	}
 	// When java-tron replies with a 1-ID CHAIN_INVENTORY and RemainNum == 0,
-	// it just cleared peer.needSyncFromUs = false on its side.
-	if ss.handler != nil && peer != nil && len(rawIDs) == 1 && remainNum == 0 {
-		ss.handler.clearPeerSawUsBehind(peer)
+	// it just cleared peer.needSyncFromUs = false on its side. Conversely, any
+	// multi-ID or non-zero-remain reply means java-tron set/kept
+	// peer.needSyncFromUs = true, so track peerSawUsBehind symmetrically until
+	// a caught-up 1-ID reply clears it.
+	if ss.handler != nil && peer != nil {
+		if len(rawIDs) == 1 && remainNum == 0 {
+			ss.handler.clearPeerSawUsBehind(peer)
+		} else if len(rawIDs) > 1 || remainNum > 0 {
+			ss.handler.markPeerSawUsBehind(peer)
+		}
 	}
 
 	// Drop any ids we already hold. java-tron tracks every block id it has

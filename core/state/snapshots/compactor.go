@@ -67,6 +67,10 @@ type HistoryCompactionResult struct {
 	// event-log pairs into V6+V3 segments.
 	EventLogsCompacted bool
 	EventLogCompaction EventLogCompactionResult
+	// SectionBloomsCompacted reports that an idle/gated pass merged fragmented
+	// small section-bloom segments into wider multi-section V1 segments.
+	SectionBloomsCompacted bool
+	SectionBloomCompaction SectionBloomCompactionResult
 	// AccessorsUpgradedV12 reports that an idle/gated pass upgraded a legacy
 	// V9/V10 state-domain-change accessor directly to V12.
 	AccessorsUpgradedV12 bool

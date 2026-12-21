@@ -59,6 +59,7 @@ type historyCompactionBudgetState struct {
 	eventLogCompactMaxToHint       uint64
 	eventLogCompactIdleGen         uint64
 	eventLogCompactLastBusy        bool
+	sectionBloomCompactIdleGen     uint64
 	historyCompactIdleGen          uint64
 	accessorV12UpgradeIdleGen      uint64
 	accessorV12Skipped             map[string]struct{}
@@ -467,6 +468,9 @@ func (r *Runner) hasPotentialIdleCompaction(now time.Time) (bool, error) {
 	if r.hasPotentialEventLogCompaction(manifest, false) {
 		return true, nil
 	}
+	if r.hasPotentialSectionBloomCompaction(manifest, false) {
+		return true, nil
+	}
 	if r.hasPotentialHistoryAccessorV12Upgrade(manifest, false) {
 		return true, nil
 	}
@@ -693,6 +697,69 @@ func (r *Runner) tryCompactEventLogs(ctx context.Context, busy bool) (EventLogCo
 	}
 	r.compactionBudget.nonEventCompactionTurns = 0
 	return evRes, false, nil
+}
+
+func (r *Runner) hasPotentialSectionBloomCompaction(manifest *Manifest, busy bool) bool {
+	if busy || !r.cfg.BuildSectionBlooms || manifest == nil {
+		return false
+	}
+	if r.compactionBudget.sectionBloomCompactIdleGen != 0 && r.compactionBudget.sectionBloomCompactIdleGen == manifest.Generation {
+		return false
+	}
+	if _, ok := selectSectionBloomCompactionRun(manifest, SectionBloomCompactionConfig{
+		MinSourceSegments: idleSectionBloomCompactionMinSources,
+	}); ok {
+		return true
+	}
+	r.compactionBudget.sectionBloomCompactIdleGen = manifest.Generation
+	return false
+}
+
+func (r *Runner) tryCompactSectionBlooms(ctx context.Context, busy bool) (SectionBloomCompactionResult, bool, error) {
+	if busy || !r.cfg.BuildSectionBlooms {
+		return SectionBloomCompactionResult{}, false, nil
+	}
+	manifest, err := loadProductionManifestReadOnly(r.cfg.Dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return SectionBloomCompactionResult{}, false, nil
+		}
+		return SectionBloomCompactionResult{}, false, err
+	}
+	if r.compactionBudget.sectionBloomCompactIdleGen != 0 && r.compactionBudget.sectionBloomCompactIdleGen == manifest.Generation {
+		return SectionBloomCompactionResult{}, false, nil
+	}
+	res, err := CompactSectionBloomsContext(ctx, r.cfg.Dir, SectionBloomCompactionConfig{
+		MinSourceSegments:      idleSectionBloomCompactionMinSources,
+		ETL:                    r.cfg.ETL,
+		RetainObsoleteSegments: r.cfg.RetainObsoleteSegments,
+	})
+	if err != nil {
+		if errors.Is(err, errPendingHistoryMigrationJournal) {
+			return SectionBloomCompactionResult{}, false, nil
+		}
+		return SectionBloomCompactionResult{}, false, err
+	}
+	if res.Compacted {
+		r.compactionBudget.sectionBloomCompactIdleGen = 0
+		r.compactionBudget.nonEventCompactionTurns++
+		coldSnapshotLog.Info("Compacted section-bloom segments",
+			"from", res.FromBlock,
+			"to", res.ToBlock,
+			"sources", res.SourceSegments,
+			"before", gtronlog.Bytes(res.SourceBytes),
+			"after", gtronlog.Bytes(res.NewBytes),
+			"rows", res.Rows,
+			"deletedFiles", res.DeletedFiles,
+			"retiredTrimmed", res.RetiredTrimmed,
+			"elapsed", res.ElapsedDuration.Round(time.Millisecond),
+		)
+		return res, true, nil
+	}
+	if res.Generation > 0 {
+		r.compactionBudget.sectionBloomCompactIdleGen = res.Generation
+	}
+	return res, false, nil
 }
 
 func (r *Runner) hasPotentialHistoryAccessorV12Upgrade(manifest *Manifest, busy bool) bool {
@@ -1127,7 +1194,7 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 			r.compactionBudget.notBefore = historyRecoveryDeadline(time.Now(), total.Recovery)
 			total.RetryAfter = total.Recovery
 			total.RetryDeadline = r.compactionBudget.notBefore
-		} else if !busy && err == nil && (total.Merged || total.RoutingBuilt || total.EventLogsCompacted || total.AccessorsUpgradedV12 || total.V12IndexesPruned || total.RoutingUpgradedV2) &&
+		} else if !busy && err == nil && (total.Merged || total.RoutingBuilt || total.EventLogsCompacted || total.SectionBloomsCompacted || total.AccessorsUpgradedV12 || total.V12IndexesPruned || total.RoutingUpgradedV2) &&
 			r.throughputCatchup() && r.cfg.CatchupHeavyWorkCooldown > 0 {
 			// In idle drain with MaxCompactionPasses=1 (or after one bounded
 			// event-log/routing turn), schedule the next bounded compaction
@@ -1376,39 +1443,49 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 					total.EventLogCompaction = evRes
 				}
 				if !total.EventLogsCompacted && !busy {
-					v12Res, upgraded, v12Err := r.tryUpgradeHistoryAccessorV12(ctx, busy)
-					if v12Err != nil {
-						return total, v12Err
+					sbRes, sbCompacted, sbErr := r.tryCompactSectionBlooms(ctx, busy)
+					if sbErr != nil {
+						return total, sbErr
 					}
-					if upgraded {
+					if sbCompacted {
 						total.Dataset = r.cfg.HistoryDataset
-						total.AccessorsUpgradedV12 = true
-						total.AccessorUpgradeV12 = v12Res
+						total.SectionBloomsCompacted = true
+						total.SectionBloomCompaction = sbRes
 					} else {
-						pruneRes, pruned, pruneErr := r.tryPruneHistoryV12Indexes(ctx, busy)
-						if pruneErr != nil {
-							return total, pruneErr
+						v12Res, upgraded, v12Err := r.tryUpgradeHistoryAccessorV12(ctx, busy)
+						if v12Err != nil {
+							return total, v12Err
 						}
-						if pruned {
+						if upgraded {
 							total.Dataset = r.cfg.HistoryDataset
-							total.V12IndexesPruned = true
-							total.V12IndexPrune = pruneRes
+							total.AccessorsUpgradedV12 = true
+							total.AccessorUpgradeV12 = v12Res
 						} else {
-							routeRes, routeUpgraded, routeErr := r.tryUpgradeRoutingV2(ctx, busy)
-							if routeErr != nil {
-								return total, routeErr
+							pruneRes, pruned, pruneErr := r.tryPruneHistoryV12Indexes(ctx, busy)
+							if pruneErr != nil {
+								return total, pruneErr
 							}
-							if routeUpgraded {
+							if pruned {
 								total.Dataset = r.cfg.HistoryDataset
-								total.RoutingUpgradedV2 = true
-								total.RoutingUpgradeV2 = routeRes
+								total.V12IndexesPruned = true
+								total.V12IndexPrune = pruneRes
+							} else {
+								routeRes, routeUpgraded, routeErr := r.tryUpgradeRoutingV2(ctx, busy)
+								if routeErr != nil {
+									return total, routeErr
+								}
+								if routeUpgraded {
+									total.Dataset = r.cfg.HistoryDataset
+									total.RoutingUpgradedV2 = true
+									total.RoutingUpgradeV2 = routeRes
+								}
 							}
 						}
 					}
 				}
 			}
 			if !total.Merged {
-				if total.EventLogsCompacted || total.AccessorsUpgradedV12 || total.V12IndexesPruned || total.RoutingUpgradedV2 {
+				if total.EventLogsCompacted || total.SectionBloomsCompacted || total.AccessorsUpgradedV12 || total.V12IndexesPruned || total.RoutingUpgradedV2 {
 					total.DeferReason = ""
 					return total, nil
 				}
