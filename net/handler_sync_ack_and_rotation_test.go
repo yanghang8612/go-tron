@@ -347,3 +347,87 @@ func TestRotateSilentOutboundPeers(t *testing.T) {
 	// Sanity check unused helper formatting import.
 	_ = fmt.Sprintf("%d", len(h.peers))
 }
+
+func TestHandleInventoryUpdatesHeadAndActivityForCanonicalTipBlock(t *testing.T) {
+	bc := makeTestChain(t)
+	for i := int64(1); i <= 20; i++ {
+		if err := bc.InsertBlockWithoutVerify(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
+			t.Fatalf("insert block %d: %v", i, err)
+		}
+	}
+	h := NewTronHandler(bc, nil, nil)
+	ss := NewSyncService(bc, h)
+	h.SetSyncService(ss)
+	defer ss.Stop()
+	defer h.Stop()
+
+	c1, c2 := stdnet.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	peer := p2p.NewPeer(c1, "198.51.100.60:18888", false, h)
+	peer.Start()
+	defer peer.Stop()
+
+	oldAct := time.Now().Add(-10 * time.Minute)
+	ps := &peerState{
+		peer:        peer,
+		connState:   peerStateHandshaked,
+		rl:          p2p.NewRateLimiter(),
+		headNum:     5,
+		connectedAt: oldAct,
+	}
+	ps.recordBlockActivity(oldAct)
+	h.mu.Lock()
+	h.peers[peer.ID()] = ps
+	h.mu.Unlock()
+
+	sendBlockInv := func(hash tcommon.Hash) {
+		payload, err := proto.Marshal(&corepb.Inventory{
+			Type: corepb.Inventory_BLOCK,
+			Ids:  [][]byte{hash[:]},
+		})
+		if err != nil {
+			t.Fatalf("marshal Inventory: %v", err)
+		}
+		if !h.handleInventory(peer, ps, payload) {
+			t.Fatal("handleInventory returned false")
+		}
+	}
+
+	// 1. Fake hash at curHeadNum=20 must NOT advance headNum or block activity.
+	var fakeHash tcommon.Hash
+	fakeHash[7] = 20 // big-endian block num 20, wrong hash bytes
+	fakeHash[31] = 0xfe
+	sendBlockInv(fakeHash)
+	h.mu.RLock()
+	gotHead := ps.headNum
+	h.mu.RUnlock()
+	if gotHead != 5 || !ps.effectiveBlockActivityAt().Equal(oldAct) {
+		t.Fatalf("fake hash mutated state: head=%d act=%v, want head=5 oldAct", gotHead, ps.effectiveBlockActivityAt())
+	}
+
+	// 2. Old lagging canonical block (num=5 == peerHead, lag=15 > 8) must NOT refresh activity.
+	bid5, ok := bc.BlockIDByNumber(5)
+	if !ok {
+		t.Fatal("missing block 5")
+	}
+	sendBlockInv(bid5.Hash)
+	if !ps.effectiveBlockActivityAt().Equal(oldAct) {
+		t.Fatalf("replayed lagging block refreshed activity: got %v, want oldAct", ps.effectiveBlockActivityAt())
+	}
+
+	// 3. Verified canonical tip block (num=20 == curHeadNum) announced slightly
+	// after a faster peer imported it MUST advance headNum and refresh block activity.
+	bid20, ok := bc.BlockIDByNumber(20)
+	if !ok {
+		t.Fatal("missing block 20")
+	}
+	sendBlockInv(bid20.Hash)
+	h.mu.RLock()
+	gotHead = ps.headNum
+	gotHash := ps.headBlockID
+	h.mu.RUnlock()
+	if gotHead != 20 || gotHash != bid20.Hash || !ps.effectiveBlockActivityAt().After(oldAct) {
+		t.Fatalf("canonical tip INV failed to update peer state: head=%d hash=%x act=%v", gotHead, gotHash, ps.effectiveBlockActivityAt())
+	}
+}

@@ -1230,6 +1230,23 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 			return total, nil
 		}
 	}
+	// Compact fragmented small section-bloom files before heavy routing or
+	// history merges: merging thousands of 48B section-bloom segments takes
+	// under a second per batch and shrinks manifest.json dramatically, speeding
+	// up every subsequent routing/history/A1/A2 publication. Once compacted,
+	// sectionBloomCompactIdleGen makes this check O(1) until new fragmentation.
+	if !busy {
+		sbRes, sbCompacted, sbErr := r.tryCompactSectionBlooms(ctx, busy)
+		if sbErr != nil {
+			return total, sbErr
+		}
+		if sbCompacted {
+			total.Dataset = r.cfg.HistoryDataset
+			total.SectionBloomsCompacted = true
+			total.SectionBloomCompaction = sbRes
+			return total, nil
+		}
+	}
 	// The small singleton routing index removes cross-segment negative reads
 	// without rewriting canonical rows or enlarging streaming merge budgets.
 	// During busy catch-up, also yield after each lightweight routing turn so
@@ -1443,42 +1460,32 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 					total.EventLogCompaction = evRes
 				}
 				if !total.EventLogsCompacted && !busy {
-					sbRes, sbCompacted, sbErr := r.tryCompactSectionBlooms(ctx, busy)
-					if sbErr != nil {
-						return total, sbErr
+					v12Res, upgraded, v12Err := r.tryUpgradeHistoryAccessorV12(ctx, busy)
+					if v12Err != nil {
+						return total, v12Err
 					}
-					if sbCompacted {
+					if upgraded {
 						total.Dataset = r.cfg.HistoryDataset
-						total.SectionBloomsCompacted = true
-						total.SectionBloomCompaction = sbRes
+						total.AccessorsUpgradedV12 = true
+						total.AccessorUpgradeV12 = v12Res
 					} else {
-						v12Res, upgraded, v12Err := r.tryUpgradeHistoryAccessorV12(ctx, busy)
-						if v12Err != nil {
-							return total, v12Err
+						pruneRes, pruned, pruneErr := r.tryPruneHistoryV12Indexes(ctx, busy)
+						if pruneErr != nil {
+							return total, pruneErr
 						}
-						if upgraded {
+						if pruned {
 							total.Dataset = r.cfg.HistoryDataset
-							total.AccessorsUpgradedV12 = true
-							total.AccessorUpgradeV12 = v12Res
+							total.V12IndexesPruned = true
+							total.V12IndexPrune = pruneRes
 						} else {
-							pruneRes, pruned, pruneErr := r.tryPruneHistoryV12Indexes(ctx, busy)
-							if pruneErr != nil {
-								return total, pruneErr
+							routeRes, routeUpgraded, routeErr := r.tryUpgradeRoutingV2(ctx, busy)
+							if routeErr != nil {
+								return total, routeErr
 							}
-							if pruned {
+							if routeUpgraded {
 								total.Dataset = r.cfg.HistoryDataset
-								total.V12IndexesPruned = true
-								total.V12IndexPrune = pruneRes
-							} else {
-								routeRes, routeUpgraded, routeErr := r.tryUpgradeRoutingV2(ctx, busy)
-								if routeErr != nil {
-									return total, routeErr
-								}
-								if routeUpgraded {
-									total.Dataset = r.cfg.HistoryDataset
-									total.RoutingUpgradedV2 = true
-									total.RoutingUpgradeV2 = routeRes
-								}
+								total.RoutingUpgradedV2 = true
+								total.RoutingUpgradeV2 = routeRes
 							}
 						}
 					}

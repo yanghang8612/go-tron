@@ -5740,23 +5740,40 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 				if projected := h.syncService.maxPlausibleSyncTarget(now); projected > 0 && projected < maxPlausible {
 					maxPlausible = projected
 				}
+				h.mu.RLock()
+				peerHead := ps.headNum
+				h.mu.RUnlock()
 				var bestInvNum uint64
 				var bestInvHash tcommon.Hash
+				var sawCanonicalRecent bool
 				for _, id := range inv.Ids {
 					blockNum := binary.BigEndian.Uint64(id[:8])
-					if blockNum > curHeadNum && (maxPlausible == 0 || blockNum <= maxPlausible) && blockNum > bestInvNum {
-						bestInvNum = blockNum
-						bestInvHash = tcommon.BytesToHash(id)
+					hash := tcommon.BytesToHash(id)
+					if blockNum > curHeadNum && (maxPlausible == 0 || blockNum <= maxPlausible) {
+						if blockNum > bestInvNum {
+							bestInvNum = blockNum
+							bestInvHash = hash
+						}
+					} else if blockNum > 0 && blockNum <= curHeadNum &&
+						(blockNum > peerHead || curHeadNum-blockNum <= 8) &&
+						h.chain.GetBlockByHash(hash) != nil {
+						sawCanonicalRecent = true
+						if blockNum > bestInvNum {
+							bestInvNum = blockNum
+							bestInvHash = hash
+						}
 					}
 				}
-				if bestInvNum > 0 {
+				if bestInvNum > 0 || sawCanonicalRecent {
 					ps.recordBlockActivity(now)
-					h.mu.Lock()
-					if bestInvNum > ps.headNum {
-						ps.headNum = bestInvNum
-						ps.headBlockID = bestInvHash
+					if bestInvNum > 0 {
+						h.mu.Lock()
+						if bestInvNum > ps.headNum {
+							ps.headNum = bestInvNum
+							ps.headBlockID = bestInvHash
+						}
+						h.mu.Unlock()
 					}
-					h.mu.Unlock()
 				}
 			}
 		}
@@ -5784,7 +5801,13 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 			bestInvNum  uint64
 			bestInvHash tcommon.Hash
 			sawNewBlock bool
+			peerHead    uint64
 		)
+		if inv.Type == corepb.Inventory_BLOCK {
+			h.mu.RLock()
+			peerHead = ps.headNum
+			h.mu.RUnlock()
+		}
 		recordOfferHook := h.testBeforeRecordAdvBlockOffer.Load()
 		for _, id := range inv.Ids {
 			hash := tcommon.BytesToHash(id)
@@ -5798,6 +5821,18 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 				if plausible {
 					ps.recordAdvBlockOfferAtToken(hash, blockNum, now, ingressToken)
 					if blockNum > curHeadNum {
+						sawNewBlock = true
+						if blockNum > bestInvNum {
+							bestInvNum = blockNum
+							bestInvHash = hash
+						}
+					} else if blockNum > 0 && h.chain != nil &&
+						(blockNum > peerHead || curHeadNum-blockNum <= 8) &&
+						h.chain.GetBlockByHash(hash) != nil {
+						// Healthy tip peers announcing a canonical block right
+						// after a faster peer imported it (blockNum <= curHeadNum)
+						// still prove live tip progress; keep headNum and block
+						// activity fresh so silent-peer rotation never evicts them.
 						sawNewBlock = true
 						if blockNum > bestInvNum {
 							bestInvNum = blockNum
