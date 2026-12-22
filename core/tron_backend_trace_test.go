@@ -1555,9 +1555,10 @@ func TestTraceTransaction_AsOfTxNum_AncientExternalLogsPinnedView(t *testing.T) 
 		t.Fatalf("DeleteTransactionInfosByBlock(2): %v", err)
 	}
 
-	mgr, err := statesnapshots.OpenManager(snapDir)
+	verifyCache := statesnapshots.NewChainFreezerVerificationCache(snapDir)
+	mgr, err := statesnapshots.OpenManagerWithChainVerificationCache(snapDir, verifyCache)
 	if err != nil {
-		t.Fatalf("OpenManager: %v", err)
+		t.Fatalf("OpenManagerWithChainVerificationCache: %v", err)
 	}
 	bc.ChainDB().SetEventLogReader(mgr)
 
@@ -1599,8 +1600,34 @@ func TestTraceTransaction_AsOfTxNum_AncientExternalLogsPinnedView(t *testing.T) 
 	}
 
 	// (A) Production mainnet wiring: pinned snapshots.Manager via SetStateColdHistory.
+	// The first trace authenticates the event-log companion once; subsequent pinned
+	// traces must reuse the shared strong-fingerprint memory proof instead of
+	// re-hashing the companion files from disk on every RPC.
 	b.SetStateColdHistory(mgr)
+	statsBefore := verifyCache.Stats()
 	assertAsOfHit("pinned snapshots.Manager")
+	statsAfter := verifyCache.Stats()
+	if statsAfter.EventFullVerified != statsBefore.EventFullVerified+1 || statsAfter.EventPersistentHits != statsBefore.EventPersistentHits || statsAfter.EventMemoryHits <= statsBefore.EventMemoryHits {
+		t.Fatalf("pinned AsOf(txNum) tracing did not reuse shared event-log verification cache: before=%+v after=%+v",
+			statsBefore, statsAfter)
+	}
+
+	// (A2) Post-restart persistent proof: first pinned trace authenticates the
+	// persistent companion checksums once; second pinned trace must hit memory.
+	restartedCache := statesnapshots.NewChainFreezerVerificationCache(snapDir)
+	restartedMgr, err := statesnapshots.OpenManagerWithChainVerificationCache(snapDir, restartedCache)
+	if err != nil {
+		t.Fatalf("OpenManagerWithChainVerificationCache(restarted): %v", err)
+	}
+	b.SetStateColdHistory(restartedMgr)
+	rBefore := restartedCache.Stats()
+	assertAsOfHit("restarted pinned snapshots.Manager")
+	rAfter := restartedCache.Stats()
+	if rAfter.EventPersistentHits != rBefore.EventPersistentHits+1 || rAfter.EventFullVerified != rBefore.EventFullVerified || rAfter.EventMemoryHits <= rBefore.EventMemoryHits {
+		t.Fatalf("restarted pinned AsOf(txNum) tracing re-hashed on second trace: before=%+v after=%+v",
+			rBefore, rAfter)
+	}
+	b.SetStateColdHistory(mgr)
 
 	// (B) Inherited wiring: stateColdHistory == nil while ChainDB has EventLogReader.
 	b.SetStateColdHistory(nil)

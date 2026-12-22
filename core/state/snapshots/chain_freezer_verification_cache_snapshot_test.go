@@ -1,6 +1,7 @@
 package snapshots
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -42,14 +43,15 @@ func pinnedVerificationFixture(t *testing.T) (string, *Manager, SegmentRef, Segm
 	return dir, manager, ref, index
 }
 
-func TestPinnedVerificationSnapshotRehashesBeforeMemoryReuse(t *testing.T) {
+func TestPinnedVerificationReusesStrongMemoryProofAndFallsBackOnStandalone(t *testing.T) {
 	dir, manager, _, _ := pinnedVerificationFixture(t)
 	parent := manager.chainVerificationCache
-	if !parent.dirty {
-		t.Fatal("fixture must have a completed proof pending persistence")
+	if err := parent.Flush(); err != nil {
+		t.Fatal(err)
 	}
-	// Pinning must use the parent's authenticated records rather than decoding
-	// the sidecar again. A standalone pinned manager keeps its old fallback.
+	// Pinning must share the parent's thread-safe verification cache rather than
+	// re-parsing the sidecar or cloning persistent maps per RPC. A standalone
+	// pinned manager keeps its independent disk-load fallback.
 	if err := os.WriteFile(filepath.Join(dir, chainFreezerVerificationCacheFile), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -59,9 +61,10 @@ func TestPinnedVerificationSnapshotRehashesBeforeMemoryReuse(t *testing.T) {
 	}
 	defer release()
 	cache := pinned.chainVerificationCache
-	if cache == parent || cache.LoadError() != nil || cache.dirty || !parent.dirty || len(cache.eventVerified) != 0 || len(cache.eventFlights) != 0 {
-		t.Fatalf("pin inherited transient state: stats=%+v dirty=%t", cache.Stats(), cache.dirty)
+	if cache != parent {
+		t.Fatalf("pin did not share healthy parent verification cache")
 	}
+	before := cache.Stats()
 	for i := 0; i < 2; i++ {
 		rows := 0
 		covered, err := pinned.IterateCoveredEventLogs(1, 1, EventLogFilter{}, func(EventLog) (bool, error) { rows++; return true, nil })
@@ -69,13 +72,41 @@ func TestPinnedVerificationSnapshotRehashesBeforeMemoryReuse(t *testing.T) {
 			t.Fatalf("query %d: covered=%t rows=%d err=%v", i, covered, rows, err)
 		}
 		stats := cache.Stats()
-		if stats.EventPersistentHits != 1 || stats.EventMemoryHits != uint64(i) || stats.EventFullVerified != 0 {
-			t.Fatalf("query %d verification route: %+v", i, stats)
+		if stats.EventPersistentHits != before.EventPersistentHits || stats.EventMemoryHits != before.EventMemoryHits+uint64(i+1) || stats.EventFullVerified != before.EventFullVerified {
+			t.Fatalf("query %d did not reuse strong memory proof: before=%+v got=%+v", i, before, stats)
 		}
+	}
+	// Global gauge must reflect memory hits and must not be clobbered by
+	// detached snapshots or standalone pinned managers.
+	wantMemHits := int64(cache.Stats().EventMemoryHits)
+	if got := parent.metrics.eventMemoryHits.Snapshot().Value(); got != wantMemHits {
+		t.Fatalf("eventMemoryHits gauge=%d, want %d", got, wantMemHits)
+	}
+	_ = parent.snapshotPersistent(dir)
+	if got := parent.metrics.eventMemoryHits.Snapshot().Value(); got != wantMemHits {
+		t.Fatalf("snapshotPersistent clobbered eventMemoryHits gauge: got=%d want=%d", got, wantMemHits)
 	}
 	standalone, err := OpenPinnedManager(dir, manager.Manifest())
 	if err != nil || standalone.chainVerificationCache.LoadError() == nil {
 		t.Fatalf("standalone pin did not retain disk-load fallback: %v", err)
+	}
+	if got := parent.metrics.eventMemoryHits.Snapshot().Value(); got != wantMemHits {
+		t.Fatalf("OpenPinnedManager clobbered eventMemoryHits gauge: got=%d want=%d", got, wantMemHits)
+	}
+
+	// Without strong ctime fingerprints, even a shared cache must fail closed
+	// and re-hash before serving.
+	testForceNoChangeTime.Store(true)
+	t.Cleanup(func() { testForceNoChangeTime.Store(false) })
+	beforeNoCT := cache.Stats()
+	rows := 0
+	covered, err := pinned.IterateCoveredEventLogs(1, 1, EventLogFilter{}, func(EventLog) (bool, error) { rows++; return true, nil })
+	if err != nil || !covered || rows != 1 {
+		t.Fatalf("no-ctime query: covered=%t rows=%d err=%v", covered, rows, err)
+	}
+	afterNoCT := cache.Stats()
+	if afterNoCT.EventMemoryHits != beforeNoCT.EventMemoryHits || afterNoCT.EventPersistentHits != beforeNoCT.EventPersistentHits+1 {
+		t.Fatalf("no-ctime query did not fail closed to re-hash: before=%+v after=%+v", beforeNoCT, afterNoCT)
 	}
 }
 
@@ -164,6 +195,9 @@ func TestPinnedVerificationSnapshotChainProofRoutes(t *testing.T) {
 	if err := os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := verifiedChainFreezerSnapshotHeadWithCache(dir, built.Manifest, parent); err == nil {
+		t.Fatal("shared chain verification cache accepted same-size/same-mtime corruption")
+	}
 	if _, err := verifiedChainFreezerSnapshotHeadWithCache(dir, built.Manifest, parent.snapshotPersistent(dir)); err == nil {
 		t.Fatal("chain snapshot accepted same-size/same-mtime corruption")
 	}
@@ -241,6 +275,86 @@ func TestVerificationSnapshotConcurrentVerificationAndPersistence(t *testing.T) 
 	close(errors)
 	for err := range errors {
 		t.Error(err)
+	}
+}
+
+func TestPinnedVerificationSharedConcurrentWithPrewarmAndPrune(t *testing.T) {
+	dir, manager, ref, index := pinnedVerificationFixture(t)
+	parent := manager.chainVerificationCache
+	if err := parent.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// (1) Concurrent pinned reads + prewarm + persistPending on the shared cache
+	// must be race-free and reuse memory proofs.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for worker := 0; worker < 4; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 16; i++ {
+				pinned, release, err := manager.PinHistoryReadView()
+				if err != nil {
+					errs <- err
+					return
+				}
+				rows := 0
+				covered, qErr := pinned.IterateCoveredEventLogs(1, 1, EventLogFilter{}, func(EventLog) (bool, error) {
+					rows++
+					return true, nil
+				})
+				release()
+				if qErr != nil || !covered || rows != 1 {
+					errs <- fmt.Errorf("worker %d iter %d: covered=%t rows=%d err=%v", worker, i, covered, rows, qErr)
+					return
+				}
+				if worker == 0 && i%4 == 0 {
+					if _, _, pErr := parent.prewarmEventLogIndexContext(context.Background(), dir, index, []SegmentRef{ref}); pErr != nil {
+						errs <- pErr
+						return
+					}
+				}
+				if worker == 1 && i%4 == 0 {
+					if fErr := parent.persistPending(); fErr != nil {
+						errs <- fErr
+						return
+					}
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if stats := parent.Stats(); stats.EventMemoryHits == 0 {
+		t.Fatalf("expected shared pinned reads to hit memory cache, stats=%+v", stats)
+	}
+
+	// (2) Pinned read holding an older manifest after compaction prunes the
+	// replaced index record must still succeed without repopulating retired
+	// entries into the live cache.
+	stalePin, releaseStale, err := manager.PinHistoryReadView()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseStale()
+	parent.pruneEventLogIndexRecords([]SegmentRef{index})
+	if stats := parent.Stats(); stats.EventEntries != 0 {
+		t.Fatalf("after prune EventEntries=%d, want 0", stats.EventEntries)
+	}
+	rows := 0
+	covered, err := stalePin.IterateCoveredEventLogs(1, 1, EventLogFilter{}, func(EventLog) (bool, error) {
+		rows++
+		return true, nil
+	})
+	if err != nil || !covered || rows != 1 {
+		t.Fatalf("stale pinned read after prune failed: covered=%t rows=%d err=%v", covered, rows, err)
+	}
+	if stats := parent.Stats(); stats.EventEntries != 0 || len(parent.eventVerified) != 0 {
+		t.Fatalf("stale pinned read repopulated retired entry into live cache: stats=%+v memVerified=%d", stats, len(parent.eventVerified))
 	}
 }
 

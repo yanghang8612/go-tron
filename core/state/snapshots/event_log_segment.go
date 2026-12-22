@@ -1582,7 +1582,7 @@ func (m *Manager) eventLogIndexQueryPlans(manifest *Manifest, refs []SegmentRef,
 			continue
 		}
 		companions := eventLogRefsForIndex(refs, indexRef)
-		if _, _, err := m.chainVerificationCache.verifyEventLogIndex(m.dir, indexRef, companions); err != nil {
+		if _, _, err := m.chainVerificationCache.verifyEventLogIndexForView(m.dir, indexRef, companions, m.pinned); err != nil {
 			return nil, false, err
 		}
 		m.chainVerificationCache.persistPendingAdvisory()
@@ -1634,7 +1634,7 @@ func (m *Manager) verifyEventLogCompanionsForRange(manifest *Manifest, refs []Se
 			return false, nil
 		}
 		companions := eventLogRefsForIndex(refs, indexRef)
-		if _, _, err := m.chainVerificationCache.verifyEventLogIndex(m.dir, indexRef, companions); err != nil {
+		if _, _, err := m.chainVerificationCache.verifyEventLogIndexForView(m.dir, indexRef, companions, m.pinned); err != nil {
 			return false, err
 		}
 		m.chainVerificationCache.persistPendingAdvisory()
@@ -1751,7 +1751,7 @@ func (m *Manager) EventLogIndexedRangeCovered(fromBlock, toBlock uint64) (bool, 
 			return false, nil
 		}
 		companions := eventLogRefsForIndex(refs, indexRef)
-		if _, _, err := m.chainVerificationCache.verifyEventLogIndex(m.dir, indexRef, companions); err != nil {
+		if _, _, err := m.chainVerificationCache.verifyEventLogIndexForView(m.dir, indexRef, companions, m.pinned); err != nil {
 			return false, err
 		}
 		m.chainVerificationCache.persistPendingAdvisory()

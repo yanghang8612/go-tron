@@ -1331,13 +1331,19 @@ func openPinnedManager(dir string, manifest *Manifest, parentCache *ChainFreezer
 // newPinnedManager accepts only manager-owned immutable metadata. Public
 // OpenPinnedManager validates/detaches first; PinHistoryReadView already has
 // a validated current generation and holds the file-retention lease.
+//
+// When parentCache is healthy for dir, the pinned view shares it directly
+// (just like coldRangeCache and immutableReadCache) so pinned event-log reads
+// reuse strong-fingerprint (dev+ino+size+mode+mtime+ctime) in-memory proofs
+// instead of cloning persistent maps and re-hashing companions from disk on
+// every RPC.
 func newPinnedManager(dir string, manifest *Manifest, parentCache *ChainFreezerVerificationCache) *Manager {
 	return &Manager{
 		dir:                    dir,
 		manifest:               manifest,
 		pinned:                 true,
 		cache:                  make(map[string]*LatestSegment),
-		chainVerificationCache: parentCache.snapshotPersistent(dir),
+		chainVerificationCache: parentCache.forPinnedView(dir),
 		txRangeBoundsCache:     newStateTxRangeBoundsCache(stateTxRangeBoundsCacheMaxEntries),
 	}
 }
