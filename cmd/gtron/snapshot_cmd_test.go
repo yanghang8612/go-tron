@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -4305,5 +4307,249 @@ func TestStageA_CLILockingRestoreAndPebbleHistoryStore(t *testing.T) {
 	}
 	if _, statErr := os.Stat(missingHist); !os.IsNotExist(statErr) {
 		t.Fatalf("db compact-l6 unexpectedly created absent history directory %q (statErr=%v)", missingHist, statErr)
+	}
+}
+
+func TestStageB_CLIUpgradeHistoryV7StagingGuardAndStandaloneRetention(t *testing.T) {
+	runCmd := func(args ...string) (string, error) {
+		var buf bytes.Buffer
+		testApp := &cli.App{
+			Name:      "gtron",
+			Writer:    &buf,
+			ErrWriter: &buf,
+			Commands:  []*cli.Command{snapshotCommand()},
+		}
+		err := testApp.Run(append([]string{"gtron"}, args...))
+		return buf.String(), err
+	}
+
+	seedV6History := func(t *testing.T, snapDir string) []string {
+		t.Helper()
+		db := rawdb.NewMemoryDatabase()
+		defer db.Close()
+		cfg, _ := statesnapshots.DefaultDomainRegistry().Dataset(statesnapshots.SegmentDatasetStateDomainChange)
+		var rows []*rawdb.StateDomainChange
+		tx := uint64(10)
+		for blk := uint64(1); blk <= 60; blk++ {
+			var bhash common.Hash
+			binary.BigEndian.PutUint64(bhash[24:], blk)
+			bhash[0] = 0x51
+			beginTx := tx
+			var blkRows []*rawdb.StateDomainChange
+			for k := 0; k < 8; k++ {
+				if k > 0 && k%2 == 0 {
+					tx++
+				}
+				var owner common.Address
+				owner[0] = 0x41
+				owner[19] = byte((blk*8 + uint64(k)) % 20)
+				var slot [32]byte
+				slot[31] = byte(k)
+				val := bytes.Repeat([]byte{byte(blk)}, 32)
+				c := &rawdb.StateDomainChange{
+					BlockNum:   blk,
+					BlockHash:  bhash,
+					TxNum:      tx,
+					Seq:        uint64(k + 1),
+					FlatDomain: rawdb.StateFlatDomainKVLatest,
+					Owner:      owner,
+					Generation: 1,
+					Domain:     kvdomains.ContractStorage,
+					Key:        slot[:],
+					PrevExists: true,
+					Prev:       val,
+				}
+				blkRows = append(blkRows, c)
+				rows = append(rows, c)
+			}
+			endTx := tx
+			if err := rawdb.WriteStateTxRange(db, blk, bhash, beginTx, endTx); err != nil {
+				t.Fatal(err)
+			}
+			if err := rawdb.WriteStateDomainChangeBlockRows(db, blkRows); err != nil {
+				t.Fatal(err)
+			}
+			tx = endTx + 1
+		}
+		refs, err := statesnapshots.BuildStateDomainChangeHistorySegmentsFromDB(db, snapDir, 10, tx-1, cfg.HistoryPath(10, tx-1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := statesnapshots.NewAggregator(snapDir).Integrate(10, tx-1, refs); err != nil {
+			t.Fatal(err)
+		}
+		var paths []string
+		for _, r := range refs {
+			paths = append(paths, r.Path)
+		}
+		return paths
+	}
+
+	// 1. NEW-01: Datadir with persisted durable history staging identity MUST
+	//    be rejected fail-closed by offline `upgrade-history-v7 --yes` without
+	//    mutating manifest.json or unlinking any original files.
+	dataDir := t.TempDir()
+	chainPath := chainDataDir(dataDir)
+	snapDir := stateSnapshotsDir(dataDir)
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origPaths := seedV6History(t, snapDir)
+
+	hotDB, err := rawdb.NewPebbleDB(chainPath, 16, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stageDB, err := rawdb.NewHistoryStagingPebbleDB(filepath.Join(t.TempDir(), "stage"), 16, 16, false)
+	if err != nil {
+		_ = hotDB.Close()
+		t.Fatal(err)
+	}
+	mgr, err := rawdb.NewHistoryStagingManager(hotDB, stageDB, rawdb.HistoryStagingIdentity{
+		Version: 1, GenesisHash: common.Hash{1}, NetworkID: 1, SourceID: [32]byte{2}, TargetID: [32]byte{3},
+	})
+	if err != nil {
+		_ = stageDB.Close()
+		_ = hotDB.Close()
+		t.Fatal(err)
+	}
+	if err := mgr.Initialize(context.Background()); err != nil {
+		_ = stageDB.Close()
+		_ = hotDB.Close()
+		t.Fatal(err)
+	}
+	_ = stageDB.Close()
+	if err := hotDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry-run still succeeds read-only; --yes MUST fail closed!
+	if _, err := runCmd("snapshot", "upgrade-history-v7", "--datadir", dataDir, "--json"); err != nil {
+		t.Fatalf("NEW-01: dry-run failed on staged datadir: %v", err)
+	}
+	if _, err := runCmd("snapshot", "upgrade-history-v7", "--datadir", dataDir, "--yes"); err == nil || !strings.Contains(err.Error(), "staged history inventory") {
+		t.Fatalf("NEW-01: expected offline upgrade-history-v7 --yes to refuse staged history inventory, got err=%v", err)
+	}
+	for _, rel := range origPaths {
+		if _, statErr := os.Stat(filepath.Join(snapDir, rel)); statErr != nil {
+			t.Fatalf("NEW-01: original pinned file %q was disturbed after rejected offline upgrade: %v", rel, statErr)
+		}
+	}
+
+	// 2. NEW-01: Standalone --snapshot.dir without verifiable chaindata MUST
+	//    force --retain-obsolete so replaced originals survive on disk.
+	standaloneDir := filepath.Join(t.TempDir(), "isolated-snaps")
+	if err := os.MkdirAll(standaloneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	standaloneOrig := seedV6History(t, standaloneDir)
+	out, err := runCmd("snapshot", "upgrade-history-v7", "--snapshot.dir", standaloneDir, "--yes", "--min-savings-percent", "1")
+	if err != nil {
+		t.Fatalf("NEW-01: standalone --snapshot.dir upgrade failed: %v\noutput=%s", err, out)
+	}
+	if !strings.Contains(out, "forcing --retain-obsolete") {
+		t.Fatalf("NEW-01: expected standalone upgrade warning about --retain-obsolete, got output=%s", out)
+	}
+	for _, rel := range standaloneOrig {
+		if _, statErr := os.Stat(filepath.Join(standaloneDir, rel)); statErr != nil {
+			t.Fatalf("NEW-01: standalone upgrade unexpectedly deleted original file %q: %v", rel, statErr)
+		}
+	}
+
+	// 3. NEW-01 (Pass 3): Passing an UNRELATED non-staged --datadir together
+	//    with a custom --snapshot.dir (not <datadir>/state-snapshots) MUST NOT
+	//    set chainVerified=true and MUST force --retain-obsolete so originals
+	//    in the custom snapshot directory survive untouched on disk.
+	unrelatedDataDir := t.TempDir()
+	unrelatedChainPath := chainDataDir(unrelatedDataDir)
+	unrelatedDB, err := rawdb.NewPebbleDB(unrelatedChainPath, 16, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unrelatedDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	customSnapDir := filepath.Join(t.TempDir(), "custom-snaps")
+	if err := os.MkdirAll(customSnapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	customOrig := seedV6History(t, customSnapDir)
+	outUnrelated, err := runCmd("snapshot", "upgrade-history-v7",
+		"--datadir", unrelatedDataDir,
+		"--snapshot.dir", customSnapDir,
+		"--yes", "--min-savings-percent", "1")
+	if err != nil {
+		t.Fatalf("NEW-01: unrelated --datadir + custom --snapshot.dir upgrade failed: %v\noutput=%s", err, outUnrelated)
+	}
+	if !strings.Contains(outUnrelated, "forcing --retain-obsolete") {
+		t.Fatalf("NEW-01: unrelated --datadir spoofed chainVerified! expected --retain-obsolete warning, got output=%s", outUnrelated)
+	}
+	for _, rel := range customOrig {
+		if _, statErr := os.Stat(filepath.Join(customSnapDir, rel)); statErr != nil {
+			t.Fatalf("NEW-01: unrelated --datadir upgrade unexpectedly deleted original file %q: %v", rel, statErr)
+		}
+	}
+
+	// 4. NEW-01 (Pass 4): Even with a canonical non-staged sibling chaindata,
+	//    offline `upgrade-history-v7 --yes` MUST retain replaced originals in
+	//    manifest.Retired because an external staged node can mount this
+	//    directory via --history.staging.cold at epoch 0.
+	nonStagedDataDir := t.TempDir()
+	nonStagedChain := chainDataDir(nonStagedDataDir)
+	nonStagedSnap := stateSnapshotsDir(nonStagedDataDir)
+	if err := os.MkdirAll(nonStagedSnap, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nonStagedDB, err := rawdb.NewPebbleDB(nonStagedChain, 16, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nonStagedDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	nonStagedOrig := seedV6History(t, nonStagedSnap)
+	outNonStaged, err := runCmd("snapshot", "upgrade-history-v7",
+		"--datadir", nonStagedDataDir,
+		"--yes", "--min-savings-percent", "1")
+	if err != nil {
+		t.Fatalf("NEW-01: non-staged sibling upgrade failed: %v\noutput=%s", err, outNonStaged)
+	}
+	if !strings.Contains(outNonStaged, "forcing --retain-obsolete") {
+		t.Fatalf("NEW-01: expected unconditional --retain-obsolete notice on offline upgrade, got output=%s", outNonStaged)
+	}
+	for _, rel := range nonStagedOrig {
+		if _, statErr := os.Stat(filepath.Join(nonStagedSnap, rel)); statErr != nil {
+			t.Fatalf("NEW-01: offline upgrade with non-staged sibling deleted original file %q: %v", rel, statErr)
+		}
+	}
+
+	// 5. NEW-01 (Pass 4): Snapshot directory whose manifest records
+	//    HistoryStagingResetEpoch != 0 MUST fail closed on offline --yes even
+	//    when paired with a non-staged sibling chaindata.
+	resetEpochDataDir := t.TempDir()
+	resetEpochChain := chainDataDir(resetEpochDataDir)
+	resetEpochSnap := stateSnapshotsDir(resetEpochDataDir)
+	if err := os.MkdirAll(resetEpochSnap, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resetEpochDB, err := rawdb.NewPebbleDB(resetEpochChain, 16, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resetEpochDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	seedV6History(t, resetEpochSnap)
+	resetManifest, err := statesnapshots.LoadProductionManifest(resetEpochSnap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resetManifest.HistoryStagingResetEpoch = 2
+	resetManifest.Generation++
+	if err := statesnapshots.PublishManifest(resetEpochSnap, resetManifest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCmd("snapshot", "upgrade-history-v7", "--datadir", resetEpochDataDir, "--yes"); err == nil || !strings.Contains(err.Error(), "historyStagingResetEpoch=2") {
+		t.Fatalf("NEW-01: expected offline upgrade to refuse HistoryStagingResetEpoch != 0, got err=%v", err)
 	}
 }

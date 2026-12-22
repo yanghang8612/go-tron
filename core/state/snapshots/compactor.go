@@ -83,6 +83,10 @@ type HistoryCompactionResult struct {
 	// uncompressed routing shard directly to compact V2/V3.
 	RoutingUpgradedV2 bool
 	RoutingUpgradeV2  RoutingV2UpgradeResult
+	// HistoryUpgradedV7 reports that an idle/gated pass transcoded a V6
+	// history segment into key-clustered V7+V13.
+	HistoryUpgradedV7 bool
+	HistoryUpgradeV7  HistoryV7UpgradeResult
 	// MergePasses is one for CompactHistoryDomain. Runner summaries may drain
 	// multiple ready ranges and aggregate every emitted output for work metrics.
 	MergePasses       int
@@ -328,7 +332,24 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 		}
 		defer release()
 	}
-	if !cfg.BusyLeafOnly && (cfg.MaxInputBytes > 0 || cfg.MaxInputLogicalBytes > 0 || cfg.MaxInputRecords > 0 || cfg.MaxSources > 0) &&
+	revalidateCfg := cfg
+	if !cfg.BusyLeafOnly && cfg.ReferenceContainer && selection.outputMode == historyCompactionOutputStreaming &&
+		dataset == SegmentDatasetStateDomainChange {
+		// KC-09: Idle reference-mode runs that switch to streaming output
+		// (e.g. mixed R1+V7) must still pass physical-cost revalidation against
+		// ordinary idle streaming caps (4 GiB / 128M records / 64 sources) so
+		// zero/unknown manifest Sizes can never bypass admission limits.
+		if revalidateCfg.MaxInputBytes == 0 {
+			revalidateCfg.MaxInputBytes = idleHistoryCompactionMaxInputBytes
+		}
+		if revalidateCfg.MaxInputRecords == 0 {
+			revalidateCfg.MaxInputRecords = idleHistoryCompactionMaxInputRecords
+		}
+		if revalidateCfg.MaxSources == 0 {
+			revalidateCfg.MaxSources = idleHistoryCompactionMaxSources
+		}
+	}
+	if !revalidateCfg.BusyLeafOnly && (revalidateCfg.MaxInputBytes > 0 || revalidateCfg.MaxInputLogicalBytes > 0 || revalidateCfg.MaxInputRecords > 0 || revalidateCfg.MaxSources > 0) &&
 		selection.inputBytes == 0 && selection.inputLogicalBytes == 0 && selection.inputRecords == 0 {
 		outer.setPhase(historyCompactionOuterRevalidate)
 		for _, candidate := range selection.candidates {
@@ -343,7 +364,7 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 			selection.inputLogicalBytes += cost.logicalBytes
 			selection.inputRecords += cost.records
 		}
-		if !historyCompactionWithinBudget(cfg, selection.inputBytes, selection.inputLogicalBytes, selection.inputRecords, uint64(len(selection.candidates))) {
+		if !historyCompactionWithinBudget(revalidateCfg, selection.inputBytes, selection.inputLogicalBytes, selection.inputRecords, uint64(len(selection.candidates))) {
 			return HistoryCompactionResult{Dataset: historyCfg.Dataset, Deferred: true, DeferReason: "input-budget", InputBytes: selection.inputBytes, InputLogicalBytes: selection.inputLogicalBytes, InputRecords: selection.inputRecords, InputSources: uint64(len(selection.candidates))}, nil
 		}
 	}

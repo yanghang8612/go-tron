@@ -594,6 +594,7 @@ type HistoryV12IndexRestoreResult struct {
 	TotalSegments       int     `json:"totalSegments"`
 	AlreadyIndexed      int     `json:"alreadyIndexed"`
 	EligibleSelfIndexed int     `json:"eligibleSelfIndexed"`
+	ClusteredV7Segments int     `json:"clusteredV7Segments,omitempty"`
 	OtherSegments       int     `json:"otherSegments"`
 	Restored            int     `json:"restored"`
 	Skipped             int     `json:"skipped"`
@@ -608,10 +609,10 @@ type historyV12IndexRestoreCandidate struct {
 	accessor  SegmentRef
 }
 
-func collectHistoryV12IndexRestoreCandidates(manifest *Manifest) (eligible []historyV12IndexRestoreCandidate, alreadyIndexed, other, total int, err error) {
+func collectHistoryV12IndexRestoreCandidates(dir string, manifest *Manifest) (eligible []historyV12IndexRestoreCandidate, alreadyIndexed, clusteredV7, other, total int, err error) {
 	cfg, ok := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 	if !ok {
-		return nil, 0, 0, 0, errors.New("snapshots: state-domain-change dataset unavailable")
+		return nil, 0, 0, 0, 0, errors.New("snapshots: state-domain-change dataset unavailable")
 	}
 	candidates := historyCompactionCandidates(manifest, cfg)
 	sort.Slice(candidates, func(i, j int) bool {
@@ -636,12 +637,35 @@ func collectHistoryV12IndexRestoreCandidates(manifest *Manifest) (eligible []his
 			other++
 			continue
 		}
+		segMagic, okMagic, magicErr := probeHistorySegmentMagic(dir, c.history)
+		if magicErr != nil {
+			return nil, 0, 0, 0, 0, fmt.Errorf("snapshots: probe history %q: %w", c.history.Path, magicErr)
+		}
+		if !okMagic {
+			other++
+			continue
+		}
+		if segMagic == historyKeyClusteredSegmentMagic {
+			// KC-07: Key-clustered V7+V13 segments have no GTTRUN11/GTOFFS09
+			// tables and require full reverse transcoding for legacy binary
+			// rollback; report them separately from generic other segments.
+			clusteredV7++
+			continue
+		}
+		accVer, isRawKV, kvErr := probeHistoryAccessorV12Version(dir, accRef)
+		if kvErr != nil {
+			return nil, 0, 0, 0, 0, fmt.Errorf("snapshots: probe accessor %q: %w", accRef.Path, kvErr)
+		}
+		if !isRawKV || !isHistoryTxAccessor(accVer) {
+			other++
+			continue
+		}
 		eligible = append(eligible, historyV12IndexRestoreCandidate{
 			candidate: c,
 			accessor:  accRef,
 		})
 	}
-	return eligible, alreadyIndexed, other, total, nil
+	return eligible, alreadyIndexed, clusteredV7, other, total, nil
 }
 
 // RestoreV12IndexesContext reconstructs canonical V7 .idx companions directly
@@ -663,7 +687,7 @@ func RestoreV12IndexesContext(ctx context.Context, dir string, opts HistoryV12In
 	if err != nil {
 		return nil, err
 	}
-	eligible, alreadyIndexed, other, total, err := collectHistoryV12IndexRestoreCandidates(manifest)
+	eligible, alreadyIndexed, clusteredV7, other, total, err := collectHistoryV12IndexRestoreCandidates(dir, manifest)
 	if err != nil {
 		return nil, err
 	}
@@ -674,6 +698,7 @@ func RestoreV12IndexesContext(ctx context.Context, dir string, opts HistoryV12In
 		TotalSegments:       total,
 		AlreadyIndexed:      alreadyIndexed,
 		EligibleSelfIndexed: len(eligible),
+		ClusteredV7Segments: clusteredV7,
 		OtherSegments:       other,
 		RemainingEligible:   len(eligible),
 	}

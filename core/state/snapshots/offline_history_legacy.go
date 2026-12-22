@@ -155,15 +155,19 @@ func legacyStateDomainHistoryTrioBoundary(ctx context.Context, dir string, histo
 			return nil, nil, fmt.Errorf("snapshots: legacy history %q companion record counts mismatch", historyRef.Path)
 		}
 	} else {
-		if !accessorRef.SelfIndexed || !isHistoryTxAccessor(accessorHeader.version) {
-			return nil, nil, fmt.Errorf("snapshots: legacy self-indexed history %q requires V11/V12 accessor", historyRef.Path)
+		if !accessorRef.SelfIndexed || !isHistorySelfIndexedFormat(header.version, accessorHeader.version) {
+			return nil, nil, fmt.Errorf("snapshots: legacy self-indexed history %q requires V6+V11/V12 or V7+V13", historyRef.Path)
 		}
 		keyHeader, err := decodeStateDomainChangeBinaryAccessorKeyHeader(accessor, accessorSize)
 		if err != nil {
 			return nil, nil, err
 		}
-		if keyHeader.offsetDirectory == 0 || keyHeader.txRuns == nil || keyHeader.txRuns.recordCount != header.count || keyHeader.txRuns.runCount > header.count {
-			return nil, nil, fmt.Errorf("snapshots: legacy self-indexed history %q GTTRUN11/GTOFFS09 metadata mismatch", historyRef.Path)
+		if header.version == stateDomainChangeBinaryVersionV6 {
+			if keyHeader.offsetDirectory == 0 || keyHeader.txRuns == nil || keyHeader.txRuns.recordCount != header.count || keyHeader.txRuns.runCount > header.count {
+				return nil, nil, fmt.Errorf("snapshots: legacy self-indexed history %q GTTRUN11/GTOFFS09 metadata mismatch", historyRef.Path)
+			}
+		} else if keyHeader.recordCount != header.count {
+			return nil, nil, fmt.Errorf("snapshots: legacy self-indexed V7 history %q V13 metadata mismatch", historyRef.Path)
 		}
 	}
 	return first, last, ctx.Err()

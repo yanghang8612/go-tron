@@ -19,11 +19,11 @@ func isStateDomainChangeFramedAccessor(version uint32) bool {
 	return version == stateDomainChangeBinaryVersionV7 || isHistoryInlineAccessor(version)
 }
 func isStateDomainChangeKeyAccessor(version uint32) bool {
-	return version == stateDomainChangeBinaryVersionV6 || isStateDomainChangeFramedAccessor(version)
+	return version == stateDomainChangeBinaryVersionV6 || isStateDomainChangeFramedAccessor(version) || isHistoryKeyClusteredAccessor(version)
 }
 func stateDomainChangeAccessorHeaderCRC(raw []byte, version uint32) uint32 {
 	sum := crc32.ChecksumIEEE(raw[:112])
-	if isHistoryInlineAccessor(version) {
+	if historyAccessorSupportsSparse(version) {
 		sum = crc32.Update(sum, crc32.IEEETable, raw[116:120])
 	}
 	return sum
@@ -132,14 +132,18 @@ type historyAccessorSparseGroup struct {
 }
 
 func encodeHistoryAccessorSparseDirectory(blocks []stateDomainChangeBinaryAccessorV6Block) []byte {
-	if uint64(len(blocks)) <= historyAccessorSparseStride {
+	return encodeHistoryAccessorSparseDirectoryWithParams(blocks, historyAccessorSparseStride, historyAccessorDirectoryReadLimit)
+}
+
+func encodeHistoryAccessorSparseDirectoryWithParams(blocks []stateDomainChangeBinaryAccessorV6Block, stride, readLimit uint64) []byte {
+	if uint64(len(blocks)) <= stride {
 		return nil
 	}
 	raw := make([]byte, 4)
-	binary.BigEndian.PutUint32(raw, uint32(ceilDiv(uint64(len(blocks)), historyAccessorSparseStride)))
+	binary.BigEndian.PutUint32(raw, uint32(ceilDiv(uint64(len(blocks)), stride)))
 	off := uint64(stateDomainChangeBinaryAccessorV7HeaderSize) + uint64(len(blocks))*8
-	for start := 0; start < len(blocks); start += int(historyAccessorSparseStride) {
-		end := min(start+int(historyAccessorSparseStride), len(blocks))
+	for start := 0; start < len(blocks); start += int(stride) {
+		end := min(start+int(stride), len(blocks))
 		var length uint64
 		for _, b := range blocks[start:end] {
 			length += 2 + uint64(len(b.firstKey)) + stateDomainChangeBinaryAccessorV6BlockTail
@@ -153,7 +157,7 @@ func encodeHistoryAccessorSparseDirectory(blocks []stateDomainChangeBinaryAccess
 		raw = binary.BigEndian.AppendUint64(raw, off)
 		raw = binary.BigEndian.AppendUint32(raw, uint32(length))
 		off += length
-		if uint64(len(raw)+4) > historyAccessorDirectoryReadLimit {
+		if uint64(len(raw)+4) > readLimit {
 			return nil
 		}
 	}
@@ -163,7 +167,9 @@ func readHistoryAccessorSparseDirectory(r io.ReaderAt, h stateDomainChangeBinary
 	if h.sparseLen == 0 {
 		return nil, nil
 	}
-	if !isHistoryInlineAccessor(h.version) || h.sparseLen < 8 || h.sparseLen > historyAccessorDirectoryReadLimit || h.sparseLen > h.blockDirLen {
+	stride := h.sparseStride()
+	readLimit := h.sparseReadLimit()
+	if !historyAccessorSupportsSparse(h.version) || h.sparseLen < 8 || h.sparseLen > readLimit || h.sparseLen > h.blockDirLen {
 		return nil, errors.New("snapshots: invalid V8 sparse directory length")
 	}
 	end := h.headerSize + h.blockDirLen - h.sparseLen
@@ -175,7 +181,7 @@ func readHistoryAccessorSparseDirectory(r io.ReaderAt, h stateDomainChangeBinary
 		return nil, errors.New("snapshots: V8 sparse directory checksum mismatch")
 	}
 	count := uint64(binary.BigEndian.Uint32(raw))
-	if count != ceilDiv(h.blockCount, historyAccessorSparseStride) || count > uint64(len(raw)-8)/15 {
+	if count != ceilDiv(h.blockCount, stride) || count > uint64(len(raw)-8)/15 {
 		return nil, errors.New("snapshots: V8 sparse directory count mismatch")
 	}
 	pos := 4
@@ -198,7 +204,7 @@ func readHistoryAccessorSparseDirectory(r io.ReaderAt, h stateDomainChangeBinary
 		if off != next || off > end || length == 0 || length > end-off || i > 0 && bytes.Compare(groups[i-1].key, key) >= 0 {
 			return nil, errors.New("snapshots: invalid V8 sparse directory coverage/order")
 		}
-		groups = append(groups, historyAccessorSparseGroup{key, off, length, i * historyAccessorSparseStride})
+		groups = append(groups, historyAccessorSparseGroup{key, off, length, i * stride})
 		next = off + length
 	}
 	if pos != len(raw)-4 || next != end {
@@ -207,6 +213,10 @@ func readHistoryAccessorSparseDirectory(r io.ReaderAt, h stateDomainChangeBinary
 	return groups, nil
 }
 func decodeHistoryAccessorDirectoryEntry(raw []byte) (stateDomainChangeBinaryAccessorV6Block, error) {
+	return decodeHistoryAccessorDirectoryEntryWithMaxKeys(raw, stateDomainChangeBinaryAccessorV6BlockKeys)
+}
+
+func decodeHistoryAccessorDirectoryEntryWithMaxKeys(raw []byte, maxKeys uint32) (stateDomainChangeBinaryAccessorV6Block, error) {
 	var block stateDomainChangeBinaryAccessorV6Block
 	if len(raw) < 2+stateDomainChangeBinaryAccessorV6BlockTail {
 		return block, io.ErrUnexpectedEOF
@@ -224,20 +234,21 @@ func decodeHistoryAccessorDirectoryEntry(raw []byte) (stateDomainChangeBinaryAcc
 	// The entry owns an immutable group buffer; retain its key view instead of
 	// allocating a separate copy for every entry in the selected group.
 	block = stateDomainChangeBinaryAccessorV6Block{firstKey: key, dataOff: binary.BigEndian.Uint64(tail), dataLen: binary.BigEndian.Uint32(tail[8:]), rawLen: binary.BigEndian.Uint32(tail[12:]), checksum: binary.BigEndian.Uint32(tail[16:]), keyCount: binary.BigEndian.Uint32(tail[20:])}
-	if block.keyCount == 0 || block.keyCount > stateDomainChangeBinaryAccessorV6BlockKeys {
+	if block.keyCount == 0 || block.keyCount > maxKeys {
 		return block, errors.New("snapshots: invalid accessor directory key count")
 	}
 	return block, nil
 }
 func readHistoryAccessorDirectoryGroup(r io.ReaderAt, h stateDomainChangeBinaryAccessorV6Header, g historyAccessorSparseGroup) ([]stateDomainChangeBinaryAccessorV6Block, error) {
-	if g.length > historyAccessorDirectoryReadLimit {
+	if g.length > h.sparseReadLimit() {
 		return nil, errors.New("snapshots: accessor directory group exceeds read budget")
 	}
 	raw := make([]byte, g.length)
 	if _, err := r.ReadAt(raw, int64(g.offset)); err != nil {
 		return nil, err
 	}
-	count := min(historyAccessorSparseStride, h.blockCount-g.index)
+	count := min(h.sparseStride(), h.blockCount-g.index)
+	maxKeys := h.effectiveBlockKeys()
 	blocks := make([]stateDomainChangeBinaryAccessorV6Block, 0, count)
 	pos := 0
 	for i := uint64(0); i < count; i++ {
@@ -248,9 +259,15 @@ func readHistoryAccessorDirectoryGroup(r io.ReaderAt, h stateDomainChangeBinaryA
 		if n > len(raw)-pos {
 			return nil, io.ErrUnexpectedEOF
 		}
-		b, e := decodeHistoryAccessorDirectoryEntry(raw[pos : pos+n])
+		b, e := decodeHistoryAccessorDirectoryEntryWithMaxKeys(raw[pos:pos+n], maxKeys)
 		if e != nil {
 			return nil, e
+		}
+		if isHistoryKeyClusteredAccessor(h.version) {
+			base := (g.index + i) * uint64(maxKeys)
+			if base >= h.keyCount || uint64(b.keyCount) != min(uint64(maxKeys), h.keyCount-base) {
+				return nil, errors.New("snapshots: inconsistent V13 dictionary group block key count")
+			}
 		}
 		pos += n
 		if i == 0 && !bytes.Equal(g.key, b.firstKey) || i > 0 && bytes.Compare(blocks[i-1].firstKey, b.firstKey) >= 0 {
@@ -288,7 +305,7 @@ func (s *historyAccessorKeySearch) find(key []byte) (stateDomainChangeBinaryAcce
 	if h.blockCount == 0 {
 		return zero, 0, false, nil
 	}
-	if h.blockCount <= historyAccessorSparseStride && h.blockDirLen <= historyAccessorDirectoryReadLimit {
+	if h.blockCount <= h.sparseStride() && h.blockDirLen <= h.sparseReadLimit() {
 		if !s.smallLoaded {
 			blocks, err := readSmallHistoryAccessorDirectory(r, h)
 			if err != nil {
@@ -317,7 +334,7 @@ func (s *historyAccessorKeySearch) find(key []byte) (stateDomainChangeBinaryAcce
 			return zero, 0, false, nil
 		}
 		g := groups[at]
-		if g.length <= historyAccessorDirectoryReadLimit {
+		if g.length <= h.sparseReadLimit() {
 			if !s.groupLoaded || s.groupIndex != g.index {
 				blocks, e := readHistoryAccessorDirectoryGroup(r, h, g)
 				if e != nil {
@@ -358,10 +375,11 @@ func verifyHistoryAccessorSparseDirectory(r io.ReaderAt, h stateDomainChangeBina
 	if err != nil {
 		return err
 	}
+	stride := h.sparseStride()
 	off := h.headerSize + h.blockCount*8
 	for i, b := range blocks {
-		if len(groups) > 0 && uint64(i)%historyAccessorSparseStride == 0 {
-			g := groups[uint64(i)/historyAccessorSparseStride]
+		if len(groups) > 0 && uint64(i)%stride == 0 {
+			g := groups[uint64(i)/stride]
 			if g.offset != off || !bytes.Equal(g.key, b.firstKey) {
 				return errors.New("snapshots: sparse directory differs from authoritative keys")
 			}
@@ -373,13 +391,14 @@ func verifyHistoryAccessorSparseDirectory(r io.ReaderAt, h stateDomainChangeBina
 
 func readSmallHistoryAccessorDirectory(r io.ReaderAt, h stateDomainChangeBinaryAccessorV6Header) ([]stateDomainChangeBinaryAccessorV6Block, error) {
 	size := h.blockDirLen - h.sparseLen
-	if size > historyAccessorDirectoryReadLimit || size < h.blockCount*8 {
+	if size > h.sparseReadLimit() || size < h.blockCount*8 {
 		return nil, errors.New("snapshots: invalid small directory bounds")
 	}
 	raw := make([]byte, size)
 	if _, err := r.ReadAt(raw, int64(h.headerSize)); err != nil {
 		return nil, err
 	}
+	maxKeys := h.effectiveBlockKeys()
 	blocks := make([]stateDomainChangeBinaryAccessorV6Block, 0, h.blockCount)
 	next := h.blockCount * 8
 	for i := uint64(0); i < h.blockCount; i++ {
@@ -391,9 +410,15 @@ func readSmallHistoryAccessorDirectory(r io.ReaderAt, h stateDomainChangeBinaryA
 		if off < h.headerSize || off-h.headerSize != next || end <= off || end > h.headerSize+size {
 			return nil, errors.New("snapshots: invalid small directory offsets")
 		}
-		b, err := decodeHistoryAccessorDirectoryEntry(raw[off-h.headerSize : end-h.headerSize])
+		b, err := decodeHistoryAccessorDirectoryEntryWithMaxKeys(raw[off-h.headerSize:end-h.headerSize], maxKeys)
 		if err != nil {
 			return nil, err
+		}
+		if isHistoryKeyClusteredAccessor(h.version) {
+			base := i * uint64(maxKeys)
+			if base >= h.keyCount || uint64(b.keyCount) != min(uint64(maxKeys), h.keyCount-base) {
+				return nil, errors.New("snapshots: inconsistent V13 small dictionary block key count")
+			}
 		}
 		if i > 0 && bytes.Compare(blocks[i-1].firstKey, b.firstKey) >= 0 {
 			return nil, errors.New("snapshots: small directory is not sorted")

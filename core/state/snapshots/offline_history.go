@@ -36,6 +36,13 @@ func InspectStateDomainHistoryVerificationContext(ctx context.Context, dir strin
 		if err != nil {
 			return 0, err
 		}
+		var kcRawPayload, kcTotalKeyBytes uint64
+		if kc := unwrapHistoryKeyClusteredSegmentReader(segment); kc != nil {
+			if kc.logicalSize > kc.payloadStart {
+				kcRawPayload = kc.logicalSize - kc.payloadStart
+			}
+			kcTotalKeyBytes = kc.totalKeyBytes
+		}
 		if err := segment.Close(); err != nil {
 			return 0, err
 		}
@@ -50,10 +57,11 @@ func InspectStateDomainHistoryVerificationContext(ctx context.Context, dir strin
 		if err := accessor.Close(); err != nil {
 			return 0, err
 		}
-		if header.version != stateDomainChangeBinaryVersionV6 ||
+		if (header.version != stateDomainChangeBinaryVersionV6 && header.version != stateDomainChangeBinaryVersionV7) ||
 			(!isStateDomainChangeKeyAccessor(accessorHeader.version)) ||
+			(header.version == stateDomainChangeBinaryVersionV7) != isHistoryKeyClusteredAccessor(accessorHeader.version) ||
 			header.count != accessorHeader.count || header.fromTxNum != accessorHeader.fromTxNum || header.toTxNum != accessorHeader.toTxNum {
-			return 0, errors.New("snapshots: offline verification requires matching V6 history and V6/V7/V8 accessor headers")
+			return 0, errors.New("snapshots: offline verification requires matching V6/V7 history and key-oriented accessor headers")
 		}
 		needed := uint64(1 << 20)
 		if isStateDomainChangeFramedAccessor(accessorHeader.version) {
@@ -61,6 +69,45 @@ func InspectStateDomainHistoryVerificationContext(ctx context.Context, dir strin
 				return 0, errors.New("snapshots: offline verification scratch overflows")
 			}
 			needed += header.count * 51
+		} else if isHistoryKeyClusteredAccessor(accessorHeader.version) {
+			// NEW-02: Offline history runs VerifyLoadedManifestFiles then
+			// compareOfflineHistoryToHot sequentially on opts.ETL.TempDir.
+			// Reserve the peak of:
+			//  1. V7+V13 companion ordinal verification spill (33B/record * 2x
+			//     multi-pass merge = 66B/record when above the inline cap), and
+			//  2. V7 chronological iteration spill during hot/cold comparison:
+			//     each ETL entry writes 17B framing + 16B key + 3B val prefix
+			//     + len(key) + len(prev); across all records single-pass bytes
+			//     are bounded by 36*count + kcTotalKeyBytes + kcRawPayload,
+			//     doubled (2x) to cover multi-pass intermediate merge files
+			//     coexisting with their input runs (etl/collector.go:523-530,760-785).
+			var verifyScratch uint64
+			if header.count > historyKeyClusteredCompanionInlineOrdinalLimit {
+				if header.count > (math.MaxUint64-needed)/66 {
+					return 0, errors.New("snapshots: offline verification scratch overflows")
+				}
+				verifyScratch = header.count * 66
+			}
+			var chronoScratch uint64
+			if header.count > 0 {
+				if header.count > math.MaxUint64/36 {
+					return 0, errors.New("snapshots: offline verification scratch overflows")
+				}
+				fixedBytes := header.count * 36
+				if kcTotalKeyBytes > math.MaxUint64-fixedBytes {
+					return 0, errors.New("snapshots: offline verification scratch overflows")
+				}
+				singlePass := fixedBytes + kcTotalKeyBytes
+				if kcRawPayload > math.MaxUint64-singlePass {
+					return 0, errors.New("snapshots: offline verification scratch overflows")
+				}
+				singlePass += kcRawPayload
+				if singlePass > (math.MaxUint64-needed)/2 {
+					return 0, errors.New("snapshots: offline verification scratch overflows")
+				}
+				chronoScratch = singlePass * 2
+			}
+			needed += max(verifyScratch, chronoScratch)
 		}
 		if needed > math.MaxUint64-total {
 			return 0, errors.New("snapshots: offline verification scratch overflows")

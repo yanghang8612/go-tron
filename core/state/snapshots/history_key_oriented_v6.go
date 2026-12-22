@@ -53,6 +53,9 @@ func cachedV6DictionaryEntry(r io.ReaderAt) *cachedAccessorReader {
 }
 
 func readStateDomainChangeBinaryV6DictionaryCommitment(r io.ReaderAt) ([sha256.Size]byte, error) {
+	if kc := unwrapHistoryKeyClusteredSegmentReader(r); kc != nil {
+		return kc.dictDigest, nil
+	}
 	entry := cachedV6DictionaryEntry(r)
 	if entry != nil {
 		if cached := entry.v6DictDigest.Load(); cached != nil {
@@ -94,6 +97,7 @@ type stateDomainChangeBinaryAccessorV6Block struct {
 
 type stateDomainChangeBinaryAccessorV6Header struct {
 	version                                        uint32
+	blockKeys                                      uint32
 	headerSize                                     uint64
 	fromTxNum, toTxNum                             uint64
 	recordCount, keyCount, blockCount              uint64
@@ -112,6 +116,10 @@ type stateDomainChangeBinaryAccessorV6Record struct {
 	postings      uint32
 	inline        bool
 	inlinePosting stateDomainChangeBinaryAccessorV6Posting
+	firstSegPage  uint32
+	segPageSpan   uint32
+	minTxNum      uint64
+	maxTxNum      uint64
 }
 
 func stateDomainChangeBinaryAccessorV6Keys(entries []stateDomainChangeBinaryAccessorEntry) ([]stateDomainChangeBinaryAccessorV6Key, []uint32, error) {
@@ -364,8 +372,15 @@ func stateDomainChangeBinaryAccessorV6ReadBlockDirectoryEntry(r io.ReaderAt, h s
 		dataLen: binary.BigEndian.Uint32(tail[8:12]), rawLen: binary.BigEndian.Uint32(tail[12:16]),
 		checksum: binary.BigEndian.Uint32(tail[16:20]), keyCount: binary.BigEndian.Uint32(tail[20:24]),
 	}
-	if block.keyCount == 0 || block.keyCount > stateDomainChangeBinaryAccessorV6BlockKeys {
+	maxKeys := h.effectiveBlockKeys()
+	if block.keyCount == 0 || block.keyCount > maxKeys {
 		return stateDomainChangeBinaryAccessorV6Block{}, errors.New("snapshots: invalid V6 accessor key block count")
+	}
+	if isHistoryKeyClusteredAccessor(h.version) {
+		base := index * uint64(maxKeys)
+		if base >= h.keyCount || uint64(block.keyCount) != min(uint64(maxKeys), h.keyCount-base) {
+			return stateDomainChangeBinaryAccessorV6Block{}, errors.New("snapshots: inconsistent V13 dictionary block key count")
+		}
 	}
 	return block, nil
 }
@@ -392,28 +407,25 @@ func stateDomainChangeBinaryAccessorV6ReadBlock(r io.ReaderAt, fileSize uint64, 
 }
 
 func stateDomainChangeBinaryAccessorV6ReadBlockWithOwnerCache(r io.ReaderAt, fileSize uint64, h stateDomainChangeBinaryAccessorV6Header, block stateDomainChangeBinaryAccessorV6Block, firstKeyID uint32, ownerCache *historyOwnerPageCache) ([]stateDomainChangeBinaryAccessorV6Record, error) {
-	if block.keyCount == 0 || block.keyCount > stateDomainChangeBinaryAccessorV6BlockKeys {
+	if block.keyCount == 0 || block.keyCount > h.effectiveBlockKeys() {
 		return nil, errors.New("snapshots: invalid accessor key block count")
 	}
 	keyStart := h.headerSize + h.blockDirLen
 	postingStart := keyStart + h.keyDataLen
 	storedLen := uint64(block.dataLen &^ stateDomainChangeBinaryAccessorV6StoredRaw)
-	fileEnd := postingStart + h.postingLen
-	if isHistoryOffsetAccessor(h.version) {
-		fileEnd = h.offsetDirectory + ceilDiv(h.recordCount, historyOffsetPageRows)*historyOffsetEntrySize + historyOffsetFooterSize
-		if h.owners != nil {
-			fileEnd = h.owners.fileSize
-		}
-	}
-	if h.txRuns != nil {
-		fileEnd = h.txRuns.endOffset()
-	}
+	fileEnd := historyAccessorFileEnd(h)
 	if block.dataOff < keyStart || block.dataOff > postingStart || storedLen > postingStart-block.dataOff || fileEnd != fileSize {
 		return nil, errors.New("snapshots: V6 accessor key block outside key data")
 	}
-	maxRaw := uint64(block.keyCount)*(math.MaxUint16+5*binary.MaxVarintLen64+binary.MaxVarintLen32) + 1
-	if uint64(block.rawLen) > h.keyDataLen || uint64(block.rawLen) > maxRaw {
-		return nil, errors.New("snapshots: V6 accessor key block decoded length is excessive")
+	if isHistoryKeyClusteredAccessor(h.version) {
+		if block.rawLen == 0 || uint64(block.rawLen) > historyAccessorV13MaxRawBlockBytes {
+			return nil, errors.New("snapshots: V13 accessor key block decoded length is excessive")
+		}
+	} else {
+		maxRaw := uint64(block.keyCount)*(math.MaxUint16+5*binary.MaxVarintLen64+binary.MaxVarintLen32) + 1
+		if uint64(block.rawLen) > h.keyDataLen || uint64(block.rawLen) > maxRaw {
+			return nil, errors.New("snapshots: V6 accessor key block decoded length is excessive")
+		}
 	}
 	stored := make([]byte, storedLen)
 	if _, err := r.ReadAt(stored, int64(block.dataOff)); err != nil {
@@ -432,6 +444,9 @@ func stateDomainChangeBinaryAccessorV6ReadBlockWithOwnerCache(r io.ReaderAt, fil
 	}
 	if len(decoded) != int(block.rawLen) || crc32.ChecksumIEEE(decoded) != block.checksum {
 		return nil, errors.New("snapshots: V6 accessor key block checksum mismatch")
+	}
+	if isHistoryKeyClusteredAccessor(h.version) {
+		return decodeStateDomainChangeBinaryAccessorV13Block(decoded, h, block, firstKeyID)
 	}
 	compactOwners := false
 	if h.owners != nil {
@@ -578,16 +593,17 @@ func stateDomainChangeBinaryAccessorV6KeyByID(r io.ReaderAt, fileSize uint64, ke
 	if uint64(keyID) >= h.keyCount {
 		return nil, errors.New("snapshots: V6 accessor key id outside dictionary")
 	}
-	blockIndex := uint64(keyID / stateDomainChangeBinaryAccessorV6BlockKeys)
+	blockKeys := h.effectiveBlockKeys()
+	blockIndex := uint64(keyID / blockKeys)
 	block, err := stateDomainChangeBinaryAccessorV6ReadBlockDirectoryEntry(r, h, blockIndex)
 	if err != nil {
 		return nil, err
 	}
-	records, err := stateDomainChangeBinaryAccessorV6ReadBlock(r, fileSize, h, block, uint32(blockIndex*stateDomainChangeBinaryAccessorV6BlockKeys))
+	records, err := stateDomainChangeBinaryAccessorV6ReadBlock(r, fileSize, h, block, uint32(blockIndex*uint64(blockKeys)))
 	if err != nil {
 		return nil, err
 	}
-	return records[int(keyID%stateDomainChangeBinaryAccessorV6BlockKeys)].key, nil
+	return records[int(keyID%blockKeys)].key, nil
 }
 
 func stateDomainChangeBinaryAccessorV6PostingAt(r io.ReaderAt, h stateDomainChangeBinaryAccessorV6Header, record stateDomainChangeBinaryAccessorV6Record, index uint32) (stateDomainChangeBinaryAccessorV6Posting, error) {
@@ -767,9 +783,10 @@ func iterateStateDomainChangeBinaryAccessorV6Keys(r io.ReaderAt, fileSize uint64
 	if h.owners != nil {
 		ownerCache = newHistoryOwnerPageCache()
 	}
+	blockKeys := uint64(h.effectiveBlockKeys())
 	var seen uint64
 	for blockIndex, block := range blocks {
-		records, err := stateDomainChangeBinaryAccessorV6ReadBlockWithOwnerCache(reader, fileSize, h, block, uint32(blockIndex*stateDomainChangeBinaryAccessorV6BlockKeys), ownerCache)
+		records, err := stateDomainChangeBinaryAccessorV6ReadBlockWithOwnerCache(reader, fileSize, h, block, uint32(uint64(blockIndex)*blockKeys), ownerCache)
 		if err != nil {
 			return h, err
 		}

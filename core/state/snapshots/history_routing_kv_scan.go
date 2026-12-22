@@ -353,11 +353,18 @@ func readHistoryAccessorBlockDirectoryChunk(
 	if _, err := r.ReadAt(raw, int64(baseOff)); err != nil {
 		return nil, pos, err
 	}
+	maxKeys := h.effectiveBlockKeys()
 	blocks := blocksOut[:0]
 	for i := uint64(0); i < effectiveCount; i++ {
-		blk, err := decodeHistoryAccessorDirectoryEntry(raw[offs[i]-baseOff : offs[i+1]-baseOff])
+		blk, err := decodeHistoryAccessorDirectoryEntryWithMaxKeys(raw[offs[i]-baseOff:offs[i+1]-baseOff], maxKeys)
 		if err != nil {
 			return nil, pos, err
+		}
+		if isHistoryKeyClusteredAccessor(h.version) {
+			base := (pos + i) * uint64(maxKeys)
+			if base >= h.keyCount || uint64(blk.keyCount) != min(uint64(maxKeys), h.keyCount-base) {
+				return nil, pos, errors.New("snapshots: inconsistent V13 directory chunk block key count")
+			}
 		}
 		if i > 0 && bytes.Compare(blocks[i-1].firstKey, blk.firstKey) >= 0 {
 			return nil, pos, errors.New("snapshots: V6 accessor block keys not sorted")
@@ -489,7 +496,7 @@ func iterateHistoryRoutingDictionaryKeysForRanges(
 				}
 				blockIdx := pos + uint64(i)
 				records, err := stateDomainChangeBinaryAccessorV6ReadBlock(
-					win, size, h, blk, uint32(blockIdx*stateDomainChangeBinaryAccessorV6BlockKeys),
+					win, size, h, blk, uint32(blockIdx*uint64(h.effectiveBlockKeys())),
 				)
 				if err != nil {
 					return err

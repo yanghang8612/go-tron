@@ -190,6 +190,49 @@ func scanReferenceMergeSourceProjection(ctx context.Context, dir string, source 
 	if !ok {
 		return errors.New("snapshots: missing contextual reference merge reader")
 	}
+	if header.version == stateDomainChangeBinaryVersionV7 {
+		kc := unwrapHistoryKeyClusteredSegmentReader(reader)
+		if kc == nil {
+			return errors.New("snapshots: V7 reference projection missing key-clustered reader")
+		}
+		accReader, accHeader, accSize, accErr := openStateDomainChangeBinaryAccessorReaderContext(ctx, dir, source.accessor)
+		if accErr != nil {
+			return accErr
+		}
+		defer func() { err = errors.Join(err, accReader.Close()) }()
+		if !isHistoryKeyClusteredAccessor(accHeader.version) {
+			return errors.New("snapshots: V7 reference projection requires V13 accessor")
+		}
+		projFrom, projTo := header.fromTxNum, header.toTxNum
+		if projection != nil {
+			projFrom, projTo = projection.FromTxNum, projection.ToTxNum
+		}
+		var prevTx uint64
+		var havePrev bool
+		return kc.IterateChronological(ctx, "", contextReaderAt{ctx: ctx, r: accReader}, accSize, projFrom, projTo, true, contextual, func(row *rawdb.StateDomainChange, _ uint32) (bool, error) {
+			if havePrev && row.TxNum < prevTx {
+				return false, errStateDomainChangeHistoryRecordsNotOrdered
+			}
+			prevTx, havePrev = row.TxNum, true
+			var spans []historyReferenceValueSpan
+			for off := 0; off < len(row.Prev); {
+				if len(spans) >= historyReferenceMaxSpans {
+					return false, errHistoryReferenceBudget
+				}
+				end := min(len(row.Prev), off+historyReferenceMaxChunk)
+				id, storeErr := dst.StoreChunk(row.Prev[off:end])
+				if storeErr != nil {
+					return false, storeErr
+				}
+				spans = append(spans, historyReferenceValueSpan{id, 0, uint32(end - off)})
+				off = end
+			}
+			if emitErr := emit(row, uint64(len(row.Prev)), spans); emitErr != nil {
+				return false, emitErr
+			}
+			return true, nil
+		})
+	}
 	var r *historyReferenceReader
 	var mapping []uint32
 	var directV6Projection bool

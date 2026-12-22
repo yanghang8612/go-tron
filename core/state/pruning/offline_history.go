@@ -373,10 +373,13 @@ func offlineHistoryPassContext(ctx context.Context, db ethdb.KeyValueStore, opts
 	}
 	if _, err := snapshots.VerifyLoadedManifestFiles(opts.SnapshotDir, verifyManifest, snapshots.VerifyManifestOptions{
 		Context: ctx, ExpectedChain: &opts.ExpectedChain, RequireRegistered: true, RequireChecksums: true,
+		ETL: snapshots.RestoreETLOptions{TempDir: opts.ETL.TempDir, BufferLimit: opts.ETL.BufferLimit},
 	}); err != nil {
 		return result, err
 	}
-	result.ComparedRecords, err = compareOfflineHistoryToHot(ctx, db, opts.SnapshotDir, verifyManifest, plan)
+	result.ComparedRecords, err = compareOfflineHistoryToHot(ctx, db, opts.SnapshotDir, verifyManifest, plan, snapshots.RestoreETLOptions{
+		TempDir: opts.ETL.TempDir, BufferLimit: opts.ETL.BufferLimit,
+	})
 	if err != nil {
 		return result, err
 	}

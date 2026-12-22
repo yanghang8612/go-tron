@@ -170,7 +170,9 @@ func selectBudgetedHistoryCompactionLeaves(ctx context.Context, candidates []his
 		}
 		if readReference != nil && selection.outputMode != historyCompactionOutputStreaming {
 			budget := estimateHistoryReferenceCompactionBudget([]historyReferenceCompactionInputBudget{reference})
-			if budget.HasReference && budget.Deferred {
+			if budget.HasKeyClustered {
+				selection.outputMode = historyCompactionOutputStreaming
+			} else if budget.HasReference && budget.Deferred {
 				referenceReason = budget.Reason
 				selection.outputMode = historyCompactionOutputStreaming
 			} else {
@@ -207,6 +209,34 @@ func selectBudgetedHistoryCompactionLeaves(ctx context.Context, candidates []his
 // [large, small, small, large] still considers the middle pair. All bound terms
 // are non-negative, so extending a rejected prefix cannot make it fit. Headers
 // are cached by the caller; retries never rescan payloads or rewrite a source.
+func historyKeyClusteredStreamingRunWithinBudget(cands []historyCompactionCandidate, inputs []historyReferenceCompactionInputBudget) bool {
+	if len(cands) == 0 || len(cands) != len(inputs) {
+		return false
+	}
+	if uint64(len(cands)) > idleHistoryCompactionMaxSources {
+		return false
+	}
+	var physBytes, records uint64
+	for i, in := range inputs {
+		if in.Overflow {
+			return false
+		}
+		// Prefer actual on-disk PhysicalBytes measured during admission so
+		// zero-valued unknown manifest Sizes can never bypass the 4 GiB cap.
+		sz := in.PhysicalBytes
+		if sz == 0 {
+			sz = historyCandidateBytes(cands[i])
+		}
+		if sz > math.MaxUint64-physBytes || in.Records > math.MaxUint64-records {
+			return false
+		}
+		physBytes += sz
+		records += in.Records
+	}
+	return physBytes <= idleHistoryCompactionMaxInputBytes &&
+		records <= idleHistoryCompactionMaxInputRecords
+}
+
 func selectReferenceBudgetedHistoryCompactionRun(ctx context.Context, candidates []historyCompactionCandidate, minSteps, maxSteps uint64, read historyReferenceCompactionBudgetRead) (historyCompactionSelection, bool, error) {
 	if err := contextError(ctx); err != nil {
 		return historyCompactionSelection{}, false, err
@@ -227,23 +257,36 @@ func selectReferenceBudgetedHistoryCompactionRun(ctx context.Context, candidates
 		inputs = append(inputs, input)
 	}
 	budget := estimateHistoryReferenceCompactionBudget(inputs)
-	if !budget.HasReference || !budget.Deferred {
-		return original, true, nil
+	if !budget.Deferred && (!budget.HasReference || budget.HasKeyClustered) {
+		if budget.HasKeyClustered {
+			if historyKeyClusteredStreamingRunWithinBudget(original.candidates, inputs) {
+				original.outputMode = historyCompactionOutputStreaming
+				return original, true, nil
+			}
+			budget.Deferred = true
+			budget.Reason = "streaming-fallback-budget"
+		} else {
+			return original, true, nil
+		}
 	}
 	reason := budget.Reason
 	if maxSteps == 0 {
 		maxSteps = defaultCompactionMaxSteps
 	}
 	for start := 0; start < len(candidates); start++ {
-		inputs = inputs[:0]
+		// Scan the maximal contiguous run within maxSteps first so a following
+		// V7 candidate is visible even if an earlier R1 prefix alone would
+		// exceed R1-only container bounds (KC-09).
+		runInputs := make([]historyReferenceCompactionInputBudget, 0, 8)
 		var steps uint64
-		end := start
-		for ; end < len(candidates); end++ {
+		runEnd := start
+		hasClustered := false
+		for ; runEnd < len(candidates); runEnd++ {
 			if err := contextError(ctx); err != nil {
 				return historyCompactionSelection{}, false, err
 			}
-			candidate := candidates[end]
-			if end > start && !historySegmentsAreContiguous(candidates[end-1].history, candidate.history) {
+			candidate := candidates[runEnd]
+			if runEnd > start && !historySegmentsAreContiguous(candidates[runEnd-1].history, candidate.history) {
 				break
 			}
 			nextSteps := candidate.history.effectiveAggregationSteps()
@@ -254,17 +297,65 @@ func selectReferenceBudgetedHistoryCompactionRun(ctx context.Context, candidates
 			if err != nil {
 				return historyCompactionSelection{}, false, err
 			}
-			proposed := append(inputs, input)
-			budget := estimateHistoryReferenceCompactionBudget(proposed)
-			if budget.HasReference && budget.Deferred {
-				reason = budget.Reason
-				break
-			}
-			inputs = proposed
+			runInputs = append(runInputs, input)
+			hasClustered = hasClustered || input.HasKeyClustered
 			steps += nextSteps
 		}
-		if selection, ok := selectHistoryCompactionCandidatesRunAtLeast(candidates[start:end], minSteps, maxSteps); ok {
-			return selection, true, nil
+		// 1. If the contiguous run contains a V7 candidate, find the longest
+		//    prefix that actually includes at least one V7 and fits the
+		//    ordinary idle streaming caps (4 GiB / 128M records / 64 sources).
+		if hasClustered {
+			clusteredEnd := start
+			for i := 0; i < len(runInputs); i++ {
+				propInputs := runInputs[:i+1]
+				propCands := candidates[start : start+i+1]
+				if !historyKeyClusteredStreamingRunWithinBudget(propCands, propInputs) {
+					reason = "streaming-fallback-budget"
+					break
+				}
+				b := estimateHistoryReferenceCompactionBudget(propInputs)
+				if b.HasKeyClustered {
+					if b.Deferred {
+						reason = b.Reason
+						break
+					}
+					clusteredEnd = start + i + 1
+				}
+			}
+			if clusteredEnd > start {
+				if selection, ok := selectHistoryCompactionCandidatesRunAtLeast(candidates[start:clusteredEnd], minSteps, maxSteps); ok {
+					off := 0
+					for off < len(runInputs) && candidates[start+off].history.FromTxNum != selection.candidates[0].history.FromTxNum {
+						off++
+					}
+					if off+len(selection.candidates) <= len(runInputs) {
+						selInputs := runInputs[off : off+len(selection.candidates)]
+						selBudget := estimateHistoryReferenceCompactionBudget(selInputs)
+						if selBudget.HasKeyClustered && !selBudget.Deferred && historyKeyClusteredStreamingRunWithinBudget(selection.candidates, selInputs) {
+							selection.outputMode = historyCompactionOutputStreaming
+							return selection, true, nil
+						}
+					}
+				}
+			}
+		}
+		// 2. Fall back to the longest non-clustered prefix fitting R1 bounds.
+		refEnd := start
+		for i := 0; i < len(runInputs); i++ {
+			b := estimateHistoryReferenceCompactionBudget(runInputs[:i+1])
+			if b.HasKeyClustered {
+				break
+			}
+			if b.HasReference && b.Deferred {
+				reason = b.Reason
+				break
+			}
+			refEnd = start + i + 1
+		}
+		if refEnd > start {
+			if selection, ok := selectHistoryCompactionCandidatesRunAtLeast(candidates[start:refEnd], minSteps, maxSteps); ok {
+				return selection, true, nil
+			}
 		}
 	}
 	return historyCompactionSelection{referenceDeferReason: reason}, false, nil
@@ -299,6 +390,9 @@ func readHistoryCompactionLogicalBytes(ctx context.Context, dir string, ref Segm
 	}
 	if magic == stateDomainChangeBinarySegmentMagic {
 		return size, nil
+	}
+	if magic == historyKeyClusteredSegmentMagic {
+		return readHistoryKeyClusteredLogicalBytes(reader, size)
 	}
 	if string(magic[:]) == historyReferenceMagic {
 		var header [historyReferenceHeaderSize]byte

@@ -1523,7 +1523,7 @@ func (m *Manager) restoreStateDomainHistoryBoundWithOptions(ctx context.Context,
 				return nil, fmt.Errorf("snapshots: binary state-domain-change history %q missing required index %q", ref.Path, cfg.HistoryIndexPathFor(ref.Path))
 			}
 			if err := restoreStateDomainChangeBinarySegmentAuthenticated(
-				ctx, binding, ref, idxRef, hasAcc, accRef, fromTxNum, toTxNum, requireChecksums, onChange, onTxRange,
+				withHistoryChronoETLOptions(ctx, opts), binding, ref, idxRef, hasAcc, accRef, fromTxNum, toTxNum, requireChecksums, onChange, onTxRange,
 			); err != nil {
 				return nil, err
 			}
@@ -1656,7 +1656,29 @@ func readStateDomainChangeHistoryRange(dir string, manifest *Manifest, ref Segme
 	return changes, err
 }
 
+// IterateStateDomainHistoryRangeWithOptionsContext streams state-domain history
+// records in chronological tx order over [fromTxNum, toTxNum] while honoring
+// cancellation and RestoreETLOptions (notably TempDir for read-only snapshot
+// directories when iterating key-clustered V7 segments).
+func IterateStateDomainHistoryRangeWithOptionsContext(ctx context.Context, dir string, manifest *Manifest, ref SegmentRef, fromTxNum, toTxNum uint64, opts RestoreETLOptions, fn func(*rawdb.StateDomainChange) (bool, error)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := contextError(ctx); err != nil {
+		return err
+	}
+	ctx = withHistoryChronoETLOptions(ctx, opts)
+	return iterateStateDomainChangeHistoryRangeContext(ctx, dir, manifest, ref, fromTxNum, toTxNum, fn)
+}
+
 func iterateStateDomainChangeHistoryRange(dir string, manifest *Manifest, ref SegmentRef, fromTxNum, toTxNum uint64, fn func(*rawdb.StateDomainChange) (bool, error)) error {
+	return iterateStateDomainChangeHistoryRangeContext(context.Background(), dir, manifest, ref, fromTxNum, toTxNum, fn)
+}
+
+func iterateStateDomainChangeHistoryRangeContext(ctx context.Context, dir string, manifest *Manifest, ref SegmentRef, fromTxNum, toTxNum uint64, fn func(*rawdb.StateDomainChange) (bool, error)) error {
+	if err := contextError(ctx); err != nil {
+		return err
+	}
 	cfg, ok := DefaultDomainRegistry().ConfigForRef(ref)
 	if !ok {
 		return fmt.Errorf("snapshots: no history config registered for %s", ref.normalizedDataset())
@@ -1666,7 +1688,7 @@ func iterateStateDomainChangeHistoryRange(dir string, manifest *Manifest, ref Se
 			return iterateStateDomainChangeBinarySegmentTxRangeByIndexFile(dir, ref, idxRef, fromTxNum, toTxNum, fn)
 		}
 		if accRef, ok := cfg.HistoryAccessorRef(manifest, ref); ok && accRef.SelfIndexed {
-			return iterateStateDomainChangeBinarySegmentTxRangeByAccessorFile(dir, ref, accRef, fromTxNum, toTxNum, fn)
+			return iterateStateDomainChangeBinarySegmentTxRangeByAccessorFileContext(ctx, dir, ref, accRef, fromTxNum, toTxNum, fn)
 		}
 		return fmt.Errorf("snapshots: binary state-domain-change history %q missing required index %q", ref.Path, cfg.HistoryIndexPathFor(ref.Path))
 	}
@@ -1675,6 +1697,9 @@ func iterateStateDomainChangeHistoryRange(dir string, manifest *Manifest, ref Se
 		return err
 	}
 	for _, change := range seg.Changes {
+		if err := contextError(ctx); err != nil {
+			return err
+		}
 		if change.TxNum >= fromTxNum && change.TxNum <= toTxNum {
 			cont, err := fn(change)
 			if err != nil || !cont {

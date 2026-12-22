@@ -307,7 +307,7 @@ func withAuthenticatedMetadataRoutingDictionary(ctx context.Context, dir string,
 	if err != nil {
 		return err
 	}
-	if header.version != stateDomainChangeBinaryVersionV6 {
+	if header.version != stateDomainChangeBinaryVersionV6 && header.version != stateDomainChangeBinaryVersionV7 {
 		segment.Close()
 		return errSystemHistoryRoutingBudget
 	}
@@ -340,17 +340,7 @@ func iterateMetadataRoutingDictionaryKeys(ctx context.Context, r io.ReaderAt, si
 	}
 	keyStart := h.headerSize + h.blockDirLen
 	postingStart := keyStart + h.keyDataLen
-	fileEnd := postingStart + h.postingLen
-	if isHistoryOffsetAccessor(h.version) {
-		fileEnd = h.offsetDirectory + ceilDiv(h.recordCount, historyOffsetPageRows)*historyOffsetEntrySize + historyOffsetFooterSize
-		if h.owners != nil {
-			fileEnd = h.owners.fileSize
-		}
-	}
-	if h.txRuns != nil {
-		fileEnd = h.txRuns.endOffset()
-	}
-	if fileEnd != size {
+	if historyAccessorFileEnd(h) != size {
 		return errors.New("snapshots: V6 accessor key block outside key data")
 	}
 
@@ -369,10 +359,10 @@ func iterateMetadataRoutingDictionaryKeys(ctx context.Context, r io.ReaderAt, si
 			return search.small[index], nil
 		}
 		if search.sparseLoaded && len(search.groups) > 0 {
-			gi := index / historyAccessorSparseStride
+			gi := index / h.sparseStride()
 			if gi < uint64(len(search.groups)) {
 				g := search.groups[gi]
-				if g.length <= historyAccessorDirectoryReadLimit {
+				if g.length <= h.sparseReadLimit() {
 					if !search.groupLoaded || search.groupIndex != g.index {
 						blocks, e := readHistoryAccessorDirectoryGroup(r, h, g)
 						if e != nil {
@@ -438,16 +428,22 @@ func scanMetadataRoutingKeyBlock(
 	matchedCompact *[]stateDomainChangeBinaryAccessorV6Record,
 	visit func([]byte) error,
 ) error {
-	if block.keyCount == 0 || block.keyCount > stateDomainChangeBinaryAccessorV6BlockKeys {
+	if block.keyCount == 0 || block.keyCount > h.effectiveBlockKeys() {
 		return errors.New("snapshots: invalid accessor key block count")
 	}
 	storedLen := uint64(block.dataLen &^ stateDomainChangeBinaryAccessorV6StoredRaw)
 	if block.dataOff < keyStart || block.dataOff > postingStart || storedLen > postingStart-block.dataOff {
 		return errors.New("snapshots: V6 accessor key block outside key data")
 	}
-	maxRaw := uint64(block.keyCount)*(math.MaxUint16+5*binary.MaxVarintLen64+binary.MaxVarintLen32) + 1
-	if uint64(block.rawLen) > h.keyDataLen || uint64(block.rawLen) > maxRaw {
-		return errors.New("snapshots: V6 accessor key block decoded length is excessive")
+	if isHistoryKeyClusteredAccessor(h.version) {
+		if block.rawLen == 0 || uint64(block.rawLen) > historyAccessorV13MaxRawBlockBytes {
+			return errors.New("snapshots: V13 accessor key block decoded length is excessive")
+		}
+	} else {
+		maxRaw := uint64(block.keyCount)*(math.MaxUint16+5*binary.MaxVarintLen64+binary.MaxVarintLen32) + 1
+		if uint64(block.rawLen) > h.keyDataLen || uint64(block.rawLen) > maxRaw {
+			return errors.New("snapshots: V6 accessor key block decoded length is excessive")
+		}
 	}
 	if cap(*storedBuf) < int(storedLen) {
 		*storedBuf = make([]byte, storedLen)
@@ -474,6 +470,17 @@ func scanMetadataRoutingKeyBlock(
 	}
 	if len(decoded) != int(block.rawLen) || crc32.ChecksumIEEE(decoded) != block.checksum {
 		return errors.New("snapshots: V6 accessor key block checksum mismatch")
+	}
+	if isHistoryKeyClusteredAccessor(h.version) {
+		return decodeHistoryAccessorV13KeysOnly(decoded, block, prevKey, curKey, func(key []byte) error {
+			if metadataRoutingKey(key) {
+				if err := contextError(ctx); err != nil {
+					return err
+				}
+				return visit(append([]byte(nil), key...))
+			}
+			return nil
+		})
 	}
 	compactOwners := false
 	if h.owners != nil {

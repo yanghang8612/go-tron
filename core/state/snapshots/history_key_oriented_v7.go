@@ -133,6 +133,8 @@ func decodeStateDomainChangeBinaryAccessorKeyHeader(r io.ReaderAt, fileSize uint
 		return decodeStateDomainChangeBinaryAccessorV6Header(r, fileSize)
 	case stateDomainChangeBinaryVersionV7, stateDomainChangeBinaryAccessorVersionV8, stateDomainChangeBinaryAccessorVersionV9, stateDomainChangeBinaryAccessorVersionV10, stateDomainChangeBinaryAccessorVersionV11, stateDomainChangeBinaryAccessorVersionV12:
 		return decodeStateDomainChangeBinaryAccessorV7Header(r, fileSize)
+	case stateDomainChangeBinaryAccessorVersionV13:
+		return decodeStateDomainChangeBinaryAccessorV13Header(r, fileSize)
 	default:
 		return stateDomainChangeBinaryAccessorV6Header{}, errors.New("snapshots: unsupported key-oriented accessor version")
 	}

@@ -214,6 +214,12 @@ var (
 		Value:   false,
 		EnvVars: []string{"GTRON_SNAPSHOT_COMPACT_ROUTING_V2"},
 	}
+	snapshotUpgradeHistoryV7Flag = &cli.BoolFlag{
+		Name:    "snapshot.upgrade-history-v7",
+		Usage:   "Enable lowest-priority idle background transcoding of chronological V6 state-domain-change segments into key-clustered self-indexed V7+V13 pairs",
+		Value:   false,
+		EnvVars: []string{"GTRON_SNAPSHOT_UPGRADE_HISTORY_V7"},
+	}
 	snapshotRoutingV2MaxShardsFlag = &cli.Uint64Flag{
 		Name:  "max-shards",
 		Usage: "Maximum eligible legacy routing shards to upgrade in this run (0 = all)",
@@ -676,7 +682,7 @@ func snapshotCommand() *cli.Command {
 			{
 				Name:        "restore-v12-indexes",
 				Usage:       "Reconstruct canonical V7 .idx companions for self-indexed V11/V12 state-domain-change pairs (for binary rollback)",
-				Description: "Default is a read-only dry-run inventory. --yes reconstructs canonical V7 .idx files directly from GTTRUN11 + GTOFFS09 in each self-indexed V11/V12 accessor without decompressing .seg payloads, verifies full companion consistency, hard-links .seg/.kv with SelfIndexed=false, and atomically publishes complete trios so older binaries can open manifest.json cleanly. Stop gtron before running with --yes.",
+				Description: "Default is a read-only dry-run inventory. --yes reconstructs canonical V7 .idx files directly from GTTRUN11 + GTOFFS09 in each self-indexed V11/V12 accessor without decompressing .seg payloads, verifies full companion consistency, hard-links .seg/.kv with SelfIndexed=false, and atomically publishes complete trios so older binaries can open manifest.json cleanly. Key-clustered V7+V13 segments are excluded and reported separately (rolling back to a pre-V7 binary requires full reverse transcoding of those pairs). Stop gtron before running with --yes.",
 				Flags: []cli.Flag{
 					dataDirFlag,
 					snapshotDirFlag,
@@ -701,6 +707,23 @@ func snapshotCommand() *cli.Command {
 					snapshotHistoryMigrateJSONFlag,
 				},
 				Action: snapshotUpgradeRoutingV2Cmd,
+			},
+			{
+				Name:        "upgrade-history-v7",
+				Usage:       "Transcode chronological V6 state-domain-change history segments into key-clustered self-indexed V7 (.seg gtkcseg1) + V13 (.kv) pairs",
+				Description: "Default is a read-only dry-run inventory sorted largest-first. --yes transcodes V6 segments via bounded ETL, verifies bit-exact StateTxRange SHA-256 + 128-bit record multiset + V7<->V13 companion parity before atomic manifest publication, and always retains replaced files in manifest.Retired so any external staged node can reconcile safely (online gtron GC reclaims them). Stop gtron before running with --yes.",
+				Flags: []cli.Flag{
+					dataDirFlag,
+					snapshotDirFlag,
+					snapshotHistoryMigrateYesFlag,
+					snapshotHistoryV12WorkersFlag,
+					snapshotHistoryV12MaxSegmentsFlag,
+					snapshotHistoryV12MinSavingsFlag,
+					snapshotETLBufferMiBFlag,
+					snapshotEventLogCompactRetainFlag,
+					snapshotHistoryMigrateJSONFlag,
+				},
+				Action: snapshotUpgradeHistoryV7Cmd,
 			},
 			{
 				Name:  "prune-chain-lookups",
@@ -2323,21 +2346,106 @@ func snapshotUpgradeHistoryAccessorsV12Cmd(ctx *cli.Context) (retErr error) {
 	return nil
 }
 
+func snapshotUpgradeHistoryV7Cmd(ctx *cli.Context) (retErr error) {
+	cfg := makeConfig(ctx)
+	dir := snapshotDir(ctx, cfg.DataDir)
+	if dir != "" {
+		dir = filepath.Clean(dir)
+	}
+	dryRun := !ctx.Bool("yes")
+	retainObsolete := ctx.Bool("retain-obsolete")
+	out := ctx.App.Writer
+	if out == nil {
+		out = os.Stdout
+	}
+	errOut := ctx.App.ErrWriter
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	if !dryRun {
+		resolvedDir, _, unlock, err := acquireOfflineSnapshotMigrationLocksChecked(ctx, dir, "offline V7 key-clustered history upgrade")
+		if err != nil {
+			return err
+		}
+		dir = resolvedDir
+		defer func() { retErr = errors.Join(retErr, unlock()) }()
+		if !retainObsolete {
+			// NEW-01: Offline CLI cannot rule out an external staged node mounting
+			// this snapshot directory via --history.staging.cold at epoch 0. Always
+			// retain replaced files in manifest.Retired; online gtron GC safely
+			// reclaims them after verifying staging bindings.
+			retainObsolete = true
+			fmt.Fprintf(errOut, "NOTE: offline V7 upgrade forcing --retain-obsolete for %q to preserve replaced files in manifest.Retired against potential external staging references\n", dir)
+		}
+	}
+	etlBufBytes := 0
+	if mib := ctx.Int(snapshotETLBufferMiBFlag.Name); mib > 0 {
+		etlBufBytes = mib << 20
+	}
+	result, err := statesnapshots.UpgradeHistoryV7Context(contextOrBackground(ctx), dir, statesnapshots.HistoryV7UpgradeOptions{
+		DryRun:            dryRun,
+		Workers:           ctx.Int("workers"),
+		MaxSegments:       ctx.Uint64("max-segments"),
+		MinSavingsPercent: ctx.Uint64("min-savings-percent"),
+		ETLBufferLimit:    etlBufBytes,
+		RetainObsolete:    retainObsolete,
+		OnProgress: func(p statesnapshots.HistoryV7UpgradeProgress) {
+			if p.SkipReason != "" {
+				fmt.Fprintf(errOut, "history V7 upgrade %d/%d skipped (%s) range=[%d,%d] size=%s elapsed=%s\n",
+					p.Completed, p.TotalEligible, p.SkipReason, p.FromTxNum, p.ToTxNum,
+					formatIEC(p.BytesBefore), p.Elapsed.Round(time.Millisecond))
+				return
+			}
+			fmt.Fprintf(errOut, "history V7 upgrade %d/%d upgraded=%d range=[%d,%d] size=%s->%s elapsed=%s\n",
+				p.Completed, p.TotalEligible, p.Upgraded, p.FromTxNum, p.ToTxNum,
+				formatIEC(p.BytesBefore), formatIEC(p.BytesAfter), p.Elapsed.Round(time.Millisecond))
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if ctx.Bool("json") {
+		encoder := json.NewEncoder(out)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(result)
+	}
+	if result.DryRun {
+		fmt.Fprintf(out, "History V7 key-clustered upgrade plan (dry-run; pass --yes with gtron stopped to apply): segments=%d alreadyV7=%d eligibleV6=%d other=%d eligibleBytes=%s (seg=%s acc=%s idx=%s)\n",
+			result.TotalSegments, result.AlreadyV7, result.EligibleV6, result.OtherSegments,
+			formatIEC(result.BytesBefore), formatIEC(result.SegBytesBefore), formatIEC(result.AccBytesBefore), formatIEC(result.IdxBytesBefore))
+		return nil
+	}
+	savedStr := formatIEC(0)
+	if result.BytesSaved > 0 {
+		savedStr = formatIEC(uint64(result.BytesSaved))
+	}
+	fmt.Fprintf(out, "History V7 key-clustered upgrade finished: segments=%d upgraded=%d skipped=%d deferred=%d remaining=%d before=%s after=%s saved=%s elapsed=%s\n",
+		result.TotalSegments, result.Upgraded, result.Skipped, result.Deferred, result.RemainingEligible,
+		formatIEC(result.BytesBefore), formatIEC(result.BytesAfter), savedStr,
+		time.Duration(result.ElapsedSeconds*float64(time.Second)).Round(time.Millisecond))
+	return nil
+}
+
 func acquireOfflineSnapshotMigrationLocks(ctx *cli.Context, dir, opName string) (resolvedDir string, unlock func() error, err error) {
+	resolvedDir, _, unlock, err = acquireOfflineSnapshotMigrationLocksChecked(ctx, dir, opName)
+	return resolvedDir, unlock, err
+}
+
+func acquireOfflineSnapshotMigrationLocksChecked(ctx *cli.Context, dir, opName string) (resolvedDir string, chainVerified bool, unlock func() error, err error) {
 	if dir == "" {
-		return "", nil, fmt.Errorf("%s requires a non-empty snapshot directory", opName)
+		return "", false, nil, fmt.Errorf("%s requires a non-empty snapshot directory", opName)
 	}
 	cleanDir := filepath.Clean(dir)
 	dirInfo, err := os.Stat(cleanDir)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s inspect snapshot directory %q: %w", opName, cleanDir, err)
+		return "", false, nil, fmt.Errorf("%s inspect snapshot directory %q: %w", opName, cleanDir, err)
 	}
 	if !dirInfo.IsDir() {
-		return "", nil, fmt.Errorf("%s snapshot path %q is not a directory", opName, cleanDir)
+		return "", false, nil, fmt.Errorf("%s snapshot path %q is not a directory", opName, cleanDir)
 	}
 	resolvedDir, err = filepath.EvalSymlinks(cleanDir)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s resolve snapshot directory %q: %w", opName, cleanDir, err)
+		return "", false, nil, fmt.Errorf("%s resolve snapshot directory %q: %w", opName, cleanDir, err)
 	}
 	resolvedDir = filepath.Clean(resolvedDir)
 
@@ -2348,6 +2456,18 @@ func acquireOfflineSnapshotMigrationLocks(ctx *cli.Context, dir, opName string) 
 			joined = errors.Join(joined, closers[i]())
 		}
 		return joined
+	}
+
+	evalOrClean := func(p string) string {
+		p = filepath.Clean(p)
+		if sym, symErr := filepath.EvalSymlinks(p); symErr == nil {
+			return filepath.Clean(sym)
+		}
+		return p
+	}
+	var owningChainKey string
+	if filepath.Base(resolvedDir) == "state-snapshots" {
+		owningChainKey = evalOrClean(filepath.Join(filepath.Dir(resolvedDir), "chaindata"))
 	}
 
 	var chainCandidates []string
@@ -2370,10 +2490,7 @@ func acquireOfflineSnapshotMigrationLocks(ctx *cli.Context, dir, opName string) 
 		if chainPath == "" {
 			continue
 		}
-		key := filepath.Clean(chainPath)
-		if resolvedChain, symErr := filepath.EvalSymlinks(key); symErr == nil {
-			key = filepath.Clean(resolvedChain)
-		}
+		key := evalOrClean(chainPath)
 		if _, dup := seenChain[key]; dup {
 			continue
 		}
@@ -2383,36 +2500,61 @@ func acquireOfflineSnapshotMigrationLocks(ctx *cli.Context, dir, opName string) 
 				db, dbErr := rawdb.NewPebbleDBReadOnly(chainPath, 64, 128)
 				if dbErr != nil {
 					_ = release()
-					return "", nil, fmt.Errorf("%s requires an exclusive database lock (stop gtron first): %w", opName, dbErr)
+					return "", false, nil, fmt.Errorf("%s requires an exclusive database lock (stop gtron first): %w", opName, dbErr)
 				}
 				closers = append(closers, db.Close)
+				// NEW-01: Refuse offline snapshot mutation when durable history
+				// staging metadata is present in chaindata. Offline commands do
+				// not register a HistoryStagingManager, so mutating/deleting
+				// segments here could violate durable staging cold retention.
+				if _, staged, stErr := rawdb.ReadHistoryStagingIdentity(db); stErr != nil {
+					_ = release()
+					return "", false, nil, fmt.Errorf("%s inspect history staging identity in %q: %w", opName, chainPath, stErr)
+				} else if staged {
+					_ = release()
+					return "", false, nil, fmt.Errorf("%s refuses offline mutation of staged history inventory in %q (run online or complete staging migration first)", opName, chainPath)
+				}
+				// Only mark chainVerified when the verified non-staged chaindata
+				// directory is the canonical sibling owning resolvedDir. An
+				// unrelated --datadir paired with a custom --snapshot.dir cannot
+				// authorize obsolete-file deletion for that custom directory.
+				if owningChainKey != "" && key == owningChainKey {
+					chainVerified = true
+				}
 			}
 		} else if !os.IsNotExist(statErr) {
 			_ = release()
-			return "", nil, fmt.Errorf("%s inspect chaindata %q: %w", opName, chainPath, statErr)
+			return "", false, nil, fmt.Errorf("%s inspect chaindata %q: %w", opName, chainPath, statErr)
 		}
 	}
 
 	lockPath := filepath.Join(resolvedDir, ".history-reference-migration.lock")
 	if lockInfo, statErr := os.Lstat(lockPath); statErr == nil && !lockInfo.Mode().IsRegular() {
 		_ = release()
-		return "", nil, fmt.Errorf("%s refuses non-regular lock file %q", opName, lockPath)
+		return "", false, nil, fmt.Errorf("%s refuses non-regular lock file %q", opName, lockPath)
 	} else if statErr != nil && !os.IsNotExist(statErr) {
 		_ = release()
-		return "", nil, fmt.Errorf("%s inspect lock file %q: %w", opName, lockPath, statErr)
+		return "", false, nil, fmt.Errorf("%s inspect lock file %q: %w", opName, lockPath, statErr)
 	}
 	migLock := flock.New(lockPath)
 	locked, lockErr := migLock.TryLock()
 	if lockErr != nil {
 		_ = release()
-		return "", nil, fmt.Errorf("%s acquire snapshot migration lock: %w", opName, lockErr)
+		return "", false, nil, fmt.Errorf("%s acquire snapshot migration lock: %w", opName, lockErr)
 	}
 	if !locked {
 		_ = release()
-		return "", nil, fmt.Errorf("%s requires an exclusive snapshot migration lock (another gtron node or snapshot migration/upgrade is running)", opName)
+		return "", false, nil, fmt.Errorf("%s requires an exclusive snapshot migration lock (another gtron node or snapshot migration/upgrade is running)", opName)
 	}
 	closers = append(closers, migLock.Close)
-	return resolvedDir, release, nil
+	// NEW-01: Refuse offline mutation whenever manifest.json records an active
+	// history staging reset epoch, even if the local chaindata is absent or
+	// belongs to a non-staged sibling node.
+	if m, mErr := statesnapshots.LoadProductionManifest(resolvedDir); mErr == nil && m != nil && m.HistoryStagingResetEpoch != 0 {
+		_ = release()
+		return "", false, nil, fmt.Errorf("%s refuses offline mutation of staged snapshot directory %q (historyStagingResetEpoch=%d; run online)", opName, resolvedDir, m.HistoryStagingResetEpoch)
+	}
+	return resolvedDir, chainVerified, release, nil
 }
 
 func snapshotPruneV12IndexesCmd(ctx *cli.Context) (retErr error) {
@@ -2517,13 +2659,21 @@ func snapshotRestoreV12IndexesCmd(ctx *cli.Context) (retErr error) {
 		return encoder.Encode(result)
 	}
 	if result.DryRun {
-		fmt.Fprintf(out, "History V12 index restore plan (dry-run; pass --yes with gtron stopped to apply): segments=%d alreadyIndexed=%d eligibleSelfIndexed=%d other=%d\n",
-			result.TotalSegments, result.AlreadyIndexed, result.EligibleSelfIndexed, result.OtherSegments)
+		fmt.Fprintf(out, "History V12 index restore plan (dry-run; pass --yes with gtron stopped to apply): segments=%d alreadyIndexed=%d eligibleSelfIndexed=%d clusteredV7=%d other=%d\n",
+			result.TotalSegments, result.AlreadyIndexed, result.EligibleSelfIndexed, result.ClusteredV7Segments, result.OtherSegments)
+		if result.ClusteredV7Segments > 0 {
+			fmt.Fprintf(out, "WARNING: %d key-clustered V7+V13 segments cannot be rolled back via restore-v12-indexes; rolling back to a pre-V7 binary requires full reverse transcoding of those pairs.\n",
+				result.ClusteredV7Segments)
+		}
 		return nil
 	}
-	fmt.Fprintf(out, "History V12 index restore finished: segments=%d restored=%d skipped=%d deferred=%d remaining=%d idxWritten=%s elapsed=%s\n",
+	fmt.Fprintf(out, "History V12 index restore finished: segments=%d restored=%d skipped=%d deferred=%d remaining=%d clusteredV7=%d idxWritten=%s elapsed=%s\n",
 		result.TotalSegments, result.Restored, result.Skipped, result.Deferred, result.RemainingEligible,
-		formatIEC(result.IndexBytesWritten), time.Duration(result.ElapsedSeconds*float64(time.Second)).Round(time.Millisecond))
+		result.ClusteredV7Segments, formatIEC(result.IndexBytesWritten), time.Duration(result.ElapsedSeconds*float64(time.Second)).Round(time.Millisecond))
+	if result.ClusteredV7Segments > 0 {
+		fmt.Fprintf(out, "WARNING: %d key-clustered V7+V13 segments remain and require a V7-capable binary (full reverse transcoding is required before rolling back to a pre-V7 binary).\n",
+			result.ClusteredV7Segments)
+	}
 	return nil
 }
 

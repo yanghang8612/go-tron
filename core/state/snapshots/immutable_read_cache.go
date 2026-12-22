@@ -2658,13 +2658,17 @@ func detachHistorySegmentReaderContext(r historySegmentReader) {
 		}
 	case *historyReferenceReader:
 		v.detachContext()
+	case *historyKeyClusteredSegmentReader:
+		v.detachContext()
 	}
 }
 
 func segmentReaderCharge(r historySegmentReader) int {
-	switch r.(type) {
+	switch v := r.(type) {
 	case *compressedBlockReader, *historyReferenceReader:
 		return immutableSegmentCompressedChargeBytes
+	case *historyKeyClusteredSegmentReader:
+		return v.metadataChargeBytes()
 	default:
 		return immutableSegmentUncompressedChargeBytes
 	}
@@ -2734,13 +2738,21 @@ func (c *ImmutableReadCache) acquireHistorySegmentReader(ctx context.Context, di
 	if c.decodedBlocks != nil {
 		if cb, ok := underlying.(*compressedBlockReader); ok {
 			sharedAttached = cb.attachSharedBlockCache(c.decodedBlocks)
+		} else if kc, ok := underlying.(*historyKeyClusteredSegmentReader); ok {
+			sharedAttached = kc.attachSharedBlockCache(c.decodedBlocks)
 		}
 	}
 	charge := segmentReaderCharge(underlying)
 	if sharedAttached {
-		// Decoded blocks are accounted in c.decodedBlocks; charge only
-		// descriptor + block-table metadata so all 1024 FDs stay warm.
-		charge = 128 << 10
+		if kc, ok := underlying.(*historyKeyClusteredSegmentReader); ok {
+			// V7 retains a per-reader page directory proportional to page count;
+			// charge its true directory + descriptor footprint.
+			charge = kc.metadataChargeBytes()
+		} else {
+			// Decoded blocks are accounted in c.decodedBlocks; charge only
+			// descriptor + block-table metadata so all 1024 FDs stay warm.
+			charge = 128 << 10
+		}
 	}
 	if charge > c.cfg.SegmentMaxBytes {
 		return opened, logicalSize, header, nil

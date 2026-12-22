@@ -15,9 +15,11 @@ import (
 // Keeping one value per immutable ref lets selectors cache cheap source reads
 // while considering several groups and continue beyond an oversized boundary.
 type historyReferenceCompactionInputBudget struct {
-	HasReference bool
-	Records      uint64
-	LogicalBytes uint64
+	HasReference    bool
+	HasKeyClustered bool
+	PhysicalBytes   uint64
+	Records         uint64
+	LogicalBytes    uint64
 	// Chunks/Spans bound imported Prev data, before new record literals. Old
 	// compressed inner versions are deliberately unknown: include one possible
 	// per-record split for the owning legacy branch as well as V6 conversion.
@@ -34,6 +36,7 @@ type historyReferenceCompactionInputBudget struct {
 
 type historyReferenceCompactionBudget struct {
 	HasReference       bool
+	HasKeyClustered    bool
 	Deferred           bool
 	Reason             string
 	Sources            uint64
@@ -67,6 +70,7 @@ func estimateHistoryReferenceCompactionBudget(inputs []historyReferenceCompactio
 	var overflow bool
 	for _, in := range inputs {
 		r.HasReference = r.HasReference || in.HasReference
+		r.HasKeyClustered = r.HasKeyClustered || in.HasKeyClustered
 		overflow = overflow || in.Overflow
 		r.Records = historyReferenceCompactionBudgetAdd(r.Records, in.Records, &overflow)
 		r.InputLogicalBytes = historyReferenceCompactionBudgetAdd(r.InputLogicalBytes, in.LogicalBytes, &overflow)
@@ -79,6 +83,22 @@ func estimateHistoryReferenceCompactionBudget(inputs []historyReferenceCompactio
 				r.Deferred, r.Reason = true, "reference-source-conversion-bound"
 			}
 		}
+	}
+	// KC-09: Any selection containing a key-clustered V7 input routes to the
+	// streaming key-clustered V7+V13 writer rather than an R1 container. Bypass
+	// R1-only chunk/span/conversion ceilings while keeping shared overflow,
+	// source-count, and uint32 record-count limits.
+	if r.HasKeyClustered {
+		r.Deferred, r.Reason = false, ""
+		switch {
+		case overflow:
+			r.Deferred, r.Reason = true, "reference-estimate-overflow"
+		case r.Sources == 0 || r.Sources > historyReferenceMergeMaxSources:
+			r.Deferred, r.Reason = true, "reference-source-count"
+		case r.Records > math.MaxUint32:
+			r.Deferred, r.Reason = true, "reference-record-count"
+		}
+		return r
 	}
 	// Unlike the hot block builder, merge patches only the fixed 76-byte header
 	// and tx-count. The complete tx-range table is sequential literal output;
@@ -183,6 +203,28 @@ func readHistoryReferenceCompactionInputBudget(ctx context.Context, dir string, 
 		return out, errors.New("snapshots: reference admission history physical size/type differs")
 	}
 	size := uint64(info.Size())
+	physBytes := size
+	if accSize := uint64(aInfo.Size()); accSize > math.MaxUint64-physBytes {
+		out.Overflow = true
+		physBytes = math.MaxUint64
+	} else {
+		physBytes += accSize
+	}
+	if idxRef, hasIdx := historyCompactionCompanion(candidate, SegmentInverted); hasIdx {
+		idxSize := idxRef.Size
+		if idxSize == 0 {
+			if idxInfo, idxErr := os.Stat(filepath.Join(dir, idxRef.Path)); idxErr == nil && idxInfo.Mode().IsRegular() && idxInfo.Size() > 0 {
+				idxSize = uint64(idxInfo.Size())
+			}
+		}
+		if idxSize > math.MaxUint64-physBytes {
+			out.Overflow = true
+			physBytes = math.MaxUint64
+		} else {
+			physBytes += idxSize
+		}
+	}
+	out.PhysicalBytes = physBytes
 	reader := contextReaderAt{ctx: ctx, r: f}
 	var magic [8]byte
 	if _, err = reader.ReadAt(magic[:], 0); err != nil {
@@ -204,6 +246,13 @@ func readHistoryReferenceCompactionInputBudget(ctx context.Context, dir string, 
 		// Imported chunks can contain bytes outside tiny selected intervals;
 		// logical size is not an upper bound on the owned raw chunk payload.
 		out.RawUpper = historyReferenceCompactionBudgetMul(h.chunks, historyReferenceMaxChunk, &out.Overflow)
+		return out, contextError(ctx)
+	case magic == historyKeyClusteredSegmentMagic:
+		out.HasKeyClustered = true
+		out.LogicalBytes, err = readHistoryKeyClusteredLogicalBytes(reader, size)
+		if err != nil {
+			return out, err
+		}
 		return out, contextError(ctx)
 	case magic == stateDomainChangeBinarySegmentMagic:
 		h, e := readStateDomainChangeBinaryHeaderAt(reader, stateDomainChangeBinarySegmentMagic)

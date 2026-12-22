@@ -48,6 +48,88 @@ func retiredHistoryStagingConcreteTrios(manifest *Manifest) (map[string]*history
 	return historyStagingConcreteTriosFromSlice(manifest.Retired)
 }
 
+type historyStagingRetiredRange struct {
+	contentID   [32]byte
+	fromTx      uint64
+	toTx        uint64
+	prefixMaxTo uint64
+}
+
+type historyStagingRetiredIndex struct {
+	entries []historyStagingRetiredRange
+}
+
+func buildHistoryStagingRetiredIndex(manifest *Manifest) (*historyStagingRetiredIndex, error) {
+	trios, err := retiredHistoryStagingConcreteTrios(manifest)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[[32]byte][2]uint64, len(trios)/3+1)
+	for _, trio := range trios {
+		if trio == nil {
+			continue
+		}
+		h := trio.refs[0]
+		if existing, ok := byID[trio.contentID]; ok {
+			if h.FromTxNum < existing[0] {
+				existing[0] = h.FromTxNum
+			}
+			if h.ToTxNum > existing[1] {
+				existing[1] = h.ToTxNum
+			}
+			byID[trio.contentID] = existing
+		} else {
+			byID[trio.contentID] = [2]uint64{h.FromTxNum, h.ToTxNum}
+		}
+	}
+	entries := make([]historyStagingRetiredRange, 0, len(byID))
+	for cid, rng := range byID {
+		entries = append(entries, historyStagingRetiredRange{
+			contentID: cid,
+			fromTx:    rng[0],
+			toTx:      rng[1],
+		})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].fromTx != entries[j].fromTx {
+			return entries[i].fromTx < entries[j].fromTx
+		}
+		return string(entries[i].contentID[:]) < string(entries[j].contentID[:])
+	})
+	var maxTo uint64
+	for i := range entries {
+		if entries[i].toTx > maxTo {
+			maxTo = entries[i].toTx
+		}
+		entries[i].prefixMaxTo = maxTo
+	}
+	return &historyStagingRetiredIndex{entries: entries}, nil
+}
+
+// overlapping returns all retired ContentIDs whose [fromTx, toTx] overlaps
+// [minTx, maxTx], sorted in ascending fromTx order, in O(log N + K) time.
+func (idx *historyStagingRetiredIndex) overlapping(minTx, maxTx uint64) [][32]byte {
+	if idx == nil || len(idx.entries) == 0 || maxTx < minTx {
+		return nil
+	}
+	upper := sort.Search(len(idx.entries), func(i int) bool {
+		return idx.entries[i].fromTx > maxTx
+	})
+	var matches [][32]byte
+	for i := upper - 1; i >= 0; i-- {
+		if idx.entries[i].prefixMaxTo < minTx {
+			break
+		}
+		if idx.entries[i].toTx >= minTx {
+			matches = append(matches, idx.entries[i].contentID)
+		}
+	}
+	for l, r := 0, len(matches)-1; l < r; l, r = l+1, r-1 {
+		matches[l], matches[r] = matches[r], matches[l]
+	}
+	return matches
+}
+
 func activeHistoryStagingTrios(manifest *Manifest) (map[string][32]byte, [][32]byte, error) {
 	if manifest == nil {
 		return nil, nil, nil
@@ -491,6 +573,10 @@ func reconcileHistoryStagingColdDependencies(ctx context.Context, dir string, ma
 	if err != nil {
 		return err
 	}
+	retiredIndex, err := buildHistoryStagingRetiredIndex(manifest)
+	if err != nil {
+		return err
+	}
 	// Keep at most one bucket's tx-range proofs resident. A manifest may have
 	// millions of historical blocks; caching every retired binding here would
 	// grow without bound during startup reconciliation.
@@ -508,6 +594,17 @@ func reconcileHistoryStagingColdDependencies(ctx context.Context, dir string, ma
 		cachedBucket, cachedBlocks, cached = bucket, found, true
 		return found, nil
 	}
+	prover, err := NewHistoryStagingColdProver(dir, manifest)
+	if err != nil {
+		return err
+	}
+	defer prover.Close()
+	prover.EnableReaderReuse()
+	if precomputed := historyStagingV7PrecomputedCacheFromContext(ctx); precomputed != nil && precomputed.dir == dir {
+		prover.v7Cache = precomputed
+	} else {
+		prover.v7Cache = newHistoryStagingV7PrecomputedCache(dir)
+	}
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -518,14 +615,17 @@ func reconcileHistoryStagingColdDependencies(ctx context.Context, dir string, ma
 				if err != nil {
 					return rawdb.HistoryStagingColdBinding{}, err
 				}
-				return RebindHistoryStagingColdBinding(proofCtx, dir, manifest, old, proof)
+				if err := prover.ensureV7PrecomputedForBucket(proofCtx, manager, retiredIndex, old, proof); err != nil {
+					return rawdb.HistoryStagingColdBinding{}, err
+				}
+				return rebindHistoryStagingColdBinding(proofCtx, prover, old, proof)
 			},
 			func(old, new rawdb.HistoryStagingColdBinding) error {
 				proof, err := blocks(old.Bucket)
 				if err != nil {
 					return err
 				}
-				return VerifyHistoryStagingColdBinding(proofCtx, dir, manifest, new, proof)
+				return prover.VerifyBinding(proofCtx, new, proof)
 			})
 		if err != nil {
 			return fmt.Errorf("snapshots: rebind retired cold ContentID %x: %w", id, err)

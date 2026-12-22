@@ -953,7 +953,7 @@ func sampleHistorySpaceAccessor(ctx context.Context, dir string, ref SegmentRef,
 		if err != nil {
 			return keys, postings, candidateBytes, err
 		}
-		records, err := stateDomainChangeBinaryAccessorV6ReadBlock(file, uint64(stat.Size()), h, block, uint32(blockIndex*stateDomainChangeBinaryAccessorV6BlockKeys))
+		records, err := stateDomainChangeBinaryAccessorV6ReadBlock(file, uint64(stat.Size()), h, block, uint32(blockIndex*uint64(h.effectiveBlockKeys())))
 		if err != nil {
 			return keys, postings, candidateBytes, err
 		}
@@ -974,6 +974,9 @@ func estimateHistorySpacePostingKey(file io.ReaderAt, h stateDomainChangeBinaryA
 	count := uint64(record.postings)
 	if count == 0 {
 		return 0, errors.New("snapshots: key-oriented accessor key has zero postings")
+	}
+	if isHistoryKeyClusteredAccessor(h.version) {
+		return 0, nil
 	}
 	if isStateDomainChangeFramedAccessor(h.version) {
 		return stateDomainChangeBinaryAccessorV7PostingListLength(file, h, record)

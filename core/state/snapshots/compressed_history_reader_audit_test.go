@@ -39,7 +39,7 @@ func TestStateDomainHistoryRecordReadersUseCompressedOpeners(t *testing.T) {
 		"iterateStateDomainChangeBinarySegmentByAccessorKeysFileWithCache": {"acquireHistorySegmentReader", "openHistorySegmentForReadContext"},
 		"iterateStateDomainChangeBinarySegmentByAccessorPrefixFile":        {"openHistorySegmentForRead", "openStateDomainChangeBinaryAccessorReader"},
 		"iterateStateDomainChangeBinarySegmentByOpenAccessorKey":           nil,
-		"iterateStateDomainChangeBinarySegmentTxRangeByAccessorFile":       {"openHistorySegmentForRead", "openStateDomainChangeBinaryAccessorReader"},
+		"iterateStateDomainChangeBinarySegmentTxRangeByAccessorFileContext": {"openHistorySegmentForRead", "openStateDomainChangeBinaryAccessorReader"},
 		"iterateStateDomainChangeBinarySegmentTxRangeByIndexFile":          {"openHistorySegmentForRead"},
 		"iterateStateDomainChangeBinaryTxRangesFromOpenIndex":              nil,
 		"readStateDomainChangeBinaryIndexBlockBounds":                      nil,
@@ -55,6 +55,9 @@ func TestStateDomainHistoryRecordReadersUseCompressedOpeners(t *testing.T) {
 		"validateHistorySegmentReadable":                                   {"openHistorySegmentForSequentialRead"},
 		"validateStateDomainChangeBinaryAccessorEntryAgainstSegment":       nil,
 		"verifyStateDomainChangeBinaryIndexCoverageWithVisitor":            nil,
+
+		// history_key_clustered_compaction.go
+		"collectNonV7SourceForKeyClusteredCompaction": {"openStateDomainChangeBinarySegmentSequentialReader"},
 
 		// history_key_oriented_v6.go
 		"iterateStateDomainChangeBinarySegmentByAccessorV6Record": nil,

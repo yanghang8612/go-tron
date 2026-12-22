@@ -28,6 +28,7 @@ type VerifyManifestOptions struct {
 	CheckRetired               bool
 	RequireRegistered          bool
 	RequireChecksums           bool
+	ETL                        RestoreETLOptions
 }
 
 type StateDomainHistoryVerifier func(context.Context, string, *Manifest, SegmentRef) error
@@ -476,6 +477,9 @@ func VerifyLoadedManifestFiles(dir string, manifest *Manifest, opts VerifyManife
 	ctx := opts.Context
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if opts.ETL.TempDir != "" || opts.ETL.BufferLimit > 0 {
+		ctx = withHistoryChronoETLOptions(ctx, opts.ETL)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

@@ -342,15 +342,18 @@ func historyCandidateUsesCurrentV7(dir string, candidate historyCompactionCandid
 	if err := history.Close(); err != nil {
 		return false, err
 	}
-	currentCompression, err := historyUsesCurrentCompression(filepath.Join(dir, candidate.history.Path))
-	if err != nil {
-		return false, err
-	}
 	accessor, accessorHeader, _, err := openStateDomainChangeBinaryAccessorReader(dir, accessorRef)
 	if err != nil {
 		return false, err
 	}
 	if err := accessor.Close(); err != nil {
+		return false, err
+	}
+	if !hasIndex && historyHeader.version == stateDomainChangeBinaryVersionV7 && isHistoryKeyClusteredAccessor(accessorHeader.version) {
+		return true, nil
+	}
+	currentCompression, err := historyUsesCurrentCompression(filepath.Join(dir, candidate.history.Path))
+	if err != nil {
 		return false, err
 	}
 	if !hasIndex {

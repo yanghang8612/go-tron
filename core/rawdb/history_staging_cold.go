@@ -141,6 +141,87 @@ func (m *HistoryStagingManager) CertifyColdRange(ctx context.Context, binding Hi
 	return nil
 }
 
+// ListColdBindingBucketsForContentID returns up to maxBuckets current-epoch
+// cold bindings referencing contentID, strictly after afterBucket when non-nil,
+// in ascending bucket order. done is true when no further current-epoch refs
+// exist for contentID. Read-only; takes no staging publication locks.
+func (m *HistoryStagingManager) ListColdBindingBucketsForContentID(ctx context.Context, contentID [32]byte, afterBucket *uint64, maxBuckets int) ([]HistoryStagingColdBinding, bool, error) {
+	if m == nil || ctx == nil || contentID == ([32]byte{}) {
+		return nil, false, errors.New("rawdb: invalid cold binding list request")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if maxBuckets <= 0 {
+		maxBuckets = 128
+	}
+	currentEpoch, err := m.CurrentEpoch()
+	if err != nil {
+		return nil, false, err
+	}
+	prefix := append(bytes.Clone(historyStagingColdRefPrefix), contentID[:]...)
+	var start []byte
+	if afterBucket == nil {
+		start = make([]byte, 8)
+		binary.BigEndian.PutUint64(start, currentEpoch)
+	} else {
+		if *afterBucket == ^uint64(0) {
+			return nil, true, nil
+		}
+		start = make([]byte, 16)
+		binary.BigEndian.PutUint64(start[0:8], currentEpoch)
+		binary.BigEndian.PutUint64(start[8:16], *afterBucket+1)
+	}
+	it := m.hot.NewIterator(prefix, start)
+	bindings := make([]HistoryStagingColdBinding, 0, min(maxBuckets, 128))
+	more := false
+	for it.Next() {
+		if err := ctx.Err(); err != nil {
+			it.Release()
+			return nil, false, err
+		}
+		key := it.Key()
+		if len(key) != len(prefix)+16 || !bytes.HasPrefix(key, prefix) || len(it.Value()) != 1 || it.Value()[0] != 1 {
+			it.Release()
+			return nil, false, ErrHistoryStagingConflict
+		}
+		refEpoch := binary.BigEndian.Uint64(key[len(prefix):])
+		if refEpoch != currentEpoch {
+			break
+		}
+		if len(bindings) >= maxBuckets {
+			more = true
+			break
+		}
+		bucket := binary.BigEndian.Uint64(key[len(prefix)+8:])
+		binding, present, readErr := m.ReadColdBindingAt(refEpoch, bucket)
+		if readErr != nil {
+			it.Release()
+			return nil, false, readErr
+		}
+		if !present || binding.Epoch != currentEpoch {
+			continue
+		}
+		hasRef := false
+		for _, span := range binding.Spans {
+			if span.ContentID == contentID {
+				hasRef = true
+				break
+			}
+		}
+		if !hasRef {
+			continue
+		}
+		bindings = append(bindings, binding)
+	}
+	if err := it.Error(); err != nil {
+		it.Release()
+		return nil, false, err
+	}
+	it.Release()
+	return bindings, !more, nil
+}
+
 // RebindCold walks only reverse references to the replaced file content ID.
 // The caller's verify callback must certify the replacement manifest and
 // semantic equivalence for EVERY affected subrange. Each route batch is

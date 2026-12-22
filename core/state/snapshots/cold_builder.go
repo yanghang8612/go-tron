@@ -274,6 +274,10 @@ type Config struct {
 	// (GTSTRT02 / GTAUXR02 / GTACRT03) and enables lowest-priority idle upgrades
 	// of existing uncompressed routing shards without rescanning .kv files.
 	CompactRoutingV2 bool
+	// UpgradeHistoryV7 enables lowest-priority idle background transcoding of
+	// existing chronological V6 state-domain-change segments into key-clustered
+	// self-indexed V7 (.seg gtkcseg1) + V13 (.kv gtsdckv1 v13) pairs.
+	UpgradeHistoryV7 bool
 	// EventLogVersion selects the main event-log writer. Zero/2 retains the
 	// legacy V2 writer; 4 writes topic-deduplicated dictionary/framed segments;
 	// 5 writes compressed row/lookup segments with V3 filter indexes.

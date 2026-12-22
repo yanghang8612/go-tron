@@ -35,7 +35,7 @@ func iterateSmallSystemRoutingDictionaryKeys(ctx context.Context, r io.ReaderAt,
 		if err != nil {
 			return nil, err
 		}
-		rows, err := stateDomainChangeBinaryAccessorV6ReadBlock(r, size, h, b, uint32(index*stateDomainChangeBinaryAccessorV6BlockKeys))
+		rows, err := stateDomainChangeBinaryAccessorV6ReadBlock(r, size, h, b, uint32(index*uint64(h.effectiveBlockKeys())))
 		if err != nil {
 			return nil, err
 		}

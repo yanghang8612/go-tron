@@ -20,7 +20,7 @@ import (
 // each transaction instead, without skipping a different row in the same tx.
 // Only one cold record is borrowed at a time. Every exit cancels and joins the
 // producer, so its readers never outlive the caller's exclusive file ownership.
-func compareOfflineHistoryToHot(ctx context.Context, db ethdb.Iteratee, dir string, manifest *snapshots.Manifest, plan OfflineHistoryPlan) (uint64, error) {
+func compareOfflineHistoryToHot(ctx context.Context, db ethdb.Iteratee, dir string, manifest *snapshots.Manifest, plan OfflineHistoryPlan, etlOpts snapshots.RestoreETLOptions) (uint64, error) {
 	if err := snapshots.VerifyOfflineHistoryBlockRangesContext(ctx, dir, manifest.Segments, plan.rows); err != nil {
 		return 0, err
 	}
@@ -40,7 +40,7 @@ func compareOfflineHistoryToHot(ctx context.Context, db ethdb.Iteratee, dir stri
 			if ref.ToTxNum < plan.FromTxNum || ref.FromTxNum > plan.ToTxNum {
 				continue
 			}
-			runErr = cfg.IterateHistoryRange(dir, manifest, ref, plan.FromTxNum, plan.ToTxNum, func(row *rawdb.StateDomainChange) (bool, error) {
+			runErr = snapshots.IterateStateDomainHistoryRangeWithOptionsContext(workCtx, dir, manifest, ref, plan.FromTxNum, plan.ToTxNum, etlOpts, func(row *rawdb.StateDomainChange) (bool, error) {
 				select {
 				case <-workCtx.Done():
 					return false, workCtx.Err()

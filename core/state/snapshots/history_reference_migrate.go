@@ -59,6 +59,7 @@ type HistoryReferenceMigrationResult struct {
 	DeletedSourceBytes uint64  `json:"deletedSourceBytes"`
 	ElapsedSeconds     float64 `json:"elapsedSeconds"`
 	SkippedNoGain      uint64  `json:"skippedNoGain,omitempty"`
+	SkippedClusteredV7 uint64  `json:"skippedClusteredV7,omitempty"`
 }
 
 // The journal is deliberately bounded to six refs and two complete manifest
@@ -162,6 +163,17 @@ func MigrateHistoryReferenceContext(ctx context.Context, dir string, opts Histor
 		// Recovery precedes candidate filtering: a previously completed V2 -> CDC
 		// conversion still owns its accounting even when this run selects R1 only.
 		journalSource := journal != nil && m.checksum == journal.BeforeManifestSHA && historyReferenceMigrationSameTrio(refs, journal.Old)
+		if !journalSource {
+			if segMagic, okMagic, probeErr := probeHistorySegmentMagic(dir, candidate.history); probeErr != nil {
+				return result, probeErr
+			} else if okMagic && segMagic == historyKeyClusteredSegmentMagic {
+				// NEW-05: Key-clustered V7+V13 pairs are unsupported targets for
+				// legacy R1/CDC migrations; skip them cleanly so remaining
+				// eligible chronological trios can still migrate.
+				result.SkippedClusteredV7++
+				continue
+			}
+		}
 		if opts.cdc != nil && opts.cdc.R1Only && !journalSource {
 			reference, e := historyReferenceMigrationIsCurrent(dir, candidate.history)
 			if e != nil {

@@ -353,8 +353,8 @@ func offlineHistoryRepairAuthenticatedSource(ctx context.Context, dir string, tr
 	if err != nil {
 		return source, err
 	}
-	if header.version != stateDomainChangeBinaryVersionV6 {
-		return source, errors.New("snapshots: offline cold copy requires V6 logical records")
+	if header.version != stateDomainChangeBinaryVersionV6 && header.version != stateDomainChangeBinaryVersionV7 {
+		return source, errors.New("snapshots: offline cold copy requires V6 or V7 logical records")
 	}
 	return stateDomainChangeBinaryCompactionSource{history: trio[0], accessor: trio[2], segmentHeader: header, segmentSize: size, txRangeCount: count, recordOffset: offset}, nil
 }
@@ -440,8 +440,44 @@ func offlineHistoryRepairRangeDigest(ctx context.Context, dir string, sources []
 				return err
 			}
 			defer func() { err = errors.Join(err, reader.Close()) }()
+			if header.version == stateDomainChangeBinaryVersionV7 {
+				kc := unwrapHistoryKeyClusteredSegmentReader(reader)
+				if kc == nil {
+					return errors.New("snapshots: offline cold copy V7 missing key-clustered reader")
+				}
+				accReader, accHeader, accSize, accErr := openStateDomainChangeBinaryAccessorReaderContext(ctx, dir, source.accessor)
+				if accErr != nil {
+					return accErr
+				}
+				defer func() { err = errors.Join(err, accReader.Close()) }()
+				if !isHistoryKeyClusteredAccessor(accHeader.version) {
+					return errors.New("snapshots: offline cold copy V7 requires V13 accessor")
+				}
+				histReader, _ := reader.(*stateDomainChangeHistoryReader)
+				return kc.IterateChronological(ctx, dir, contextReaderAt{ctx: ctx, r: accReader}, accSize, fromTx, toTx, true, histReader, func(row *rawdb.StateDomainChange, _ uint32) (bool, error) {
+					if have && row.TxNum < previousTx {
+						return false, errStateDomainChangeHistoryRecordsNotOrdered
+					}
+					if !have || row.TxNum != previousTx {
+						ordinal = 0
+					} else {
+						ordinal++
+					}
+					previousTx, have = row.TxNum, true
+					digest, e := historyStagingRecordDigestStream(row, ordinal, uint64(len(row.Prev)), func(dst io.Writer) error {
+						_, e := (contextWriter{ctx: ctx, w: dst}).Write(row.Prev)
+						return e
+					})
+					if e != nil {
+						return false, e
+					}
+					hash.Write(digest[:])
+					rows++
+					return true, nil
+				})
+			}
 			if header.version != stateDomainChangeBinaryVersionV6 {
-				return errors.New("snapshots: offline cold copy requires V6 logical records")
+				return errors.New("snapshots: offline cold copy requires V6 or V7 logical records")
 			}
 			contextual, ok := reader.(*stateDomainChangeHistoryReader)
 			if !ok {

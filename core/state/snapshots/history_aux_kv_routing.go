@@ -190,17 +190,7 @@ func iterateAuxKVRoutingDictionaryKeys(
 	}
 	keyStart := h.headerSize + h.blockDirLen
 	postingStart := keyStart + h.keyDataLen
-	fileEnd := postingStart + h.postingLen
-	if isHistoryOffsetAccessor(h.version) {
-		fileEnd = h.offsetDirectory + ceilDiv(h.recordCount, historyOffsetPageRows)*historyOffsetEntrySize + historyOffsetFooterSize
-		if h.owners != nil {
-			fileEnd = h.owners.fileSize
-		}
-	}
-	if h.txRuns != nil {
-		fileEnd = h.txRuns.endOffset()
-	}
-	if fileEnd != size {
+	if historyAccessorFileEnd(h) != size {
 		return errors.New("snapshots: V6 accessor key block outside key data")
 	}
 
@@ -314,16 +304,22 @@ func scanAuxKVRoutingKeyBlock(
 	matchedCompact *[]stateDomainChangeBinaryAccessorV6Record,
 	visit func([]byte) error,
 ) error {
-	if block.keyCount == 0 || block.keyCount > stateDomainChangeBinaryAccessorV6BlockKeys {
+	if block.keyCount == 0 || block.keyCount > h.effectiveBlockKeys() {
 		return errors.New("snapshots: invalid accessor key block count")
 	}
 	storedLen := uint64(block.dataLen &^ stateDomainChangeBinaryAccessorV6StoredRaw)
 	if block.dataOff < keyStart || block.dataOff > postingStart || storedLen > postingStart-block.dataOff {
 		return errors.New("snapshots: V6 accessor key block outside key data")
 	}
-	maxRaw := uint64(block.keyCount)*(math.MaxUint16+5*binary.MaxVarintLen64+binary.MaxVarintLen32) + 1
-	if uint64(block.rawLen) > h.keyDataLen || uint64(block.rawLen) > maxRaw {
-		return errors.New("snapshots: V6 accessor key block decoded length is excessive")
+	if isHistoryKeyClusteredAccessor(h.version) {
+		if block.rawLen == 0 || uint64(block.rawLen) > historyAccessorV13MaxRawBlockBytes {
+			return errors.New("snapshots: V13 accessor key block decoded length is excessive")
+		}
+	} else {
+		maxRaw := uint64(block.keyCount)*(math.MaxUint16+5*binary.MaxVarintLen64+binary.MaxVarintLen32) + 1
+		if uint64(block.rawLen) > h.keyDataLen || uint64(block.rawLen) > maxRaw {
+			return errors.New("snapshots: V6 accessor key block decoded length is excessive")
+		}
 	}
 	if cap(*storedBuf) < int(storedLen) {
 		*storedBuf = make([]byte, storedLen)
@@ -350,6 +346,17 @@ func scanAuxKVRoutingKeyBlock(
 	}
 	if len(decoded) != int(block.rawLen) || crc32.ChecksumIEEE(decoded) != block.checksum {
 		return errors.New("snapshots: V6 accessor key block checksum mismatch")
+	}
+	if isHistoryKeyClusteredAccessor(h.version) {
+		return decodeHistoryAccessorV13KeysOnly(decoded, block, prevKey, curKey, func(key []byte) error {
+			if auxKVRoutingKey(key) {
+				if err := contextError(ctx); err != nil {
+					return err
+				}
+				return visit(key)
+			}
+			return nil
+		})
 	}
 	compactOwners := false
 	if h.owners != nil {
