@@ -45,6 +45,7 @@ var (
 	stateChangeBlockPackCompressedCounter       = metrics.NewRegisteredCounter("state/history/changeset/block_pack/compressed_blocks", nil)
 	stateChangeBlockPackRawCounter              = metrics.NewRegisteredCounter("state/history/changeset/block_pack/raw_blocks", nil)
 	stateChangeBlockRawBufferPool               = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+	stateChangeBlockCompressBufferPool          = sync.Pool{New: func() any { return new([]byte) }}
 	stateChangeBlockDecodeBufferPool            = sync.Pool{New: func() any { return new([]byte) }}
 	stateChangeBlockRowsPool                    = sync.Pool{New: func() any { return new([]persistedStateDomainChange) }}
 )
@@ -543,17 +544,37 @@ func encodeStateDomainChangeBlockStorage(raw []byte) ([]byte, bool) {
 		return raw, false
 	}
 	headerLen := len(stateDomainChangeBlockEnvelopeMagic) + 1
-	buf := make([]byte, headerLen+maxEncoded)
+	needed := headerLen + maxEncoded
+	bufPtr := stateChangeBlockCompressBufferPool.Get().(*[]byte)
+	buf := *bufPtr
+	if cap(buf) < needed {
+		buf = make([]byte, needed)
+	} else {
+		buf = buf[:needed]
+	}
 	encoded := snappy.Encode(buf[headerLen:], raw)
 	storedLen := headerLen + len(encoded)
 	// Hot compression must buy at least 12.5%. Smaller wins do not justify
 	// paying decompression on unwind, cold build, and history index rebuild.
 	if storedLen*8 >= len(raw)*7 {
+		if cap(buf) <= stateDomainChangeBlockPooledBufferMax {
+			*bufPtr = buf[:0]
+			stateChangeBlockCompressBufferPool.Put(bufPtr)
+		}
 		return raw, false
 	}
-	copy(buf, stateDomainChangeBlockEnvelopeMagic[:])
-	buf[len(stateDomainChangeBlockEnvelopeMagic)] = stateDomainChangeBlockSnappyVersion
-	return buf[:storedLen], true
+	// Copy into a tight buffer matching exact storedLen so WriteStateDomainChangeBlock
+	// can transfer zero-copy ownership via PutOwnedValue without pinning the
+	// oversized Snappy MaxEncodedLen scratch buffer.
+	out := make([]byte, storedLen)
+	copy(out, stateDomainChangeBlockEnvelopeMagic[:])
+	out[len(stateDomainChangeBlockEnvelopeMagic)] = stateDomainChangeBlockSnappyVersion
+	copy(out[headerLen:], encoded)
+	if cap(buf) <= stateDomainChangeBlockPooledBufferMax {
+		*bufPtr = buf[:0]
+		stateChangeBlockCompressBufferPool.Put(bufPtr)
+	}
+	return out, true
 }
 
 func decodeStateDomainChangeBlockStorage(data []byte) ([]byte, error) {

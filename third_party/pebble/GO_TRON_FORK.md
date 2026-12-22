@@ -82,9 +82,8 @@ stage-read CPU hotspot; the microbenchmark does not predict online TPS.
 ## October 23: bounded canonical storage retention
 
 Default snapshot cursors retain four point/range-deletion iterator pairs.
-`GetCursorOptions.MaxRetainedTables` optionally selects 4, 8, 16, 32 or 64 (zero
-means four); the canonical storage adapter opts into 64 (and unbounded prefetch
-point-get cursors opt into 32). Commitment cursors retain their existing default
+`GetCursorOptions.MaxRetainedTables` optionally selects 4, 8, 16, 32, 64 or 128 (zero
+means four); the canonical storage, unbounded prefetch, and tx-index adapters opt into 128. Commitment cursors retain their existing default
 and L6 filter policies. Fixed
 overflow backing is allocated once only when a compatible miss needs a fifth
 retained table. Neither the first four inline slots nor the overflow array moves. Slots own their filter backing. Leases still last through

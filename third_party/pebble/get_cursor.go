@@ -15,7 +15,7 @@ import (
 
 const (
 	getCursorTableLimit    = 4
-	getCursorMaxTableLimit = 64
+	getCursorMaxTableLimit = 128
 )
 
 // GetCursorStats counts cursor-local table iterator construction and reuse.
@@ -34,7 +34,7 @@ type GetCursorStats struct {
 // Close every cursor before closing its Snapshot or DB. Like an Iterator, a
 // cursor pins a readState (including memtables and obsolete SSTs) for its short
 // lifetime. By default at most four point/range-deletion iterator pairs are retained.
-// An explicit immutable option can retain at most 64 pairs. This
+// An explicit immutable option can retain at most 128 pairs. This
 // bounds table handles, not their variable-size blocks or zombie bytes.
 // An operation error poisons subsequent Get calls. The failing operation
 // cleans up all table resources and joins their errors with the operation error.
@@ -59,9 +59,9 @@ type GetCursor struct {
 	extendedTables []getCursorTable
 	tableLimit     int
 	// leasedMask tracks slots leased by the active Get (bits 0..3 = inline
-	// tables, bits 4..63 = extendedTables[0..59]) so ReleaseValue clears only
-	// leased slots instead of scanning all 64 slots on every memtable hit.
-	leasedMask   uint64
+	// tables, bits 4..127 = extendedTables[0..123]) so ReleaseValue clears only
+	// leased slots instead of scanning all 128 slots on every memtable hit.
+	leasedMask   [2]uint64
 	retained     uint64
 	stats        GetCursorStats
 	useL6Filters bool
@@ -100,7 +100,7 @@ type GetCursorOptions struct {
 	// fall back to ordinary lookup. Range deletions remain independently read.
 	UseL6Filters bool
 	// MaxRetainedTables bounds retained point/range-deletion pairs. Zero uses
-	// the default four inline slots. Supported explicit bounds are 4, 8, 16, 32, 64.
+	// the default four inline slots. Supported explicit bounds are 4, 8, 16, 32, 64, 128.
 	// Overflow storage is allocated only when all four inline slots are occupied
 	// and a compatible lookup needs another retained table, never at scope creation.
 	MaxRetainedTables int
@@ -126,9 +126,9 @@ func (s *Snapshot) NewGetCursorWithOptions(opts GetCursorOptions) (*GetCursor, e
 		limit = getCursorTableLimit
 	}
 	switch limit {
-	case getCursorTableLimit, 8, 16, 32, getCursorMaxTableLimit:
+	case getCursorTableLimit, 8, 16, 32, 64, getCursorMaxTableLimit:
 	default:
-		return nil, errors.New("pebble: GetCursor MaxRetainedTables must be 0, 4, 8, 16, 32 or 64")
+		return nil, errors.New("pebble: GetCursor MaxRetainedTables must be 0, 4, 8, 16, 32, 64 or 128")
 	}
 	c := &GetCursor{db: s.db, seqNum: s.seqNum, readState: s.db.loadReadState(), useL6Filters: opts.UseL6Filters, tableLimit: limit}
 	c.tableIters = c.newIters
@@ -196,15 +196,17 @@ func (c *GetCursor) ReleaseValue() error {
 	// all borrowed state except the existing bounded key buffer. Do not access
 	// the allocation after Close: another independent cursor may already own it.
 	c.iter = nil
-	for m := c.leasedMask; m != 0; m &= m - 1 {
-		idx := bits.TrailingZeros64(m)
-		if idx < getCursorTableLimit {
-			c.tables[idx].leased = false
-		} else {
-			c.extendedTables[idx-getCursorTableLimit].leased = false
+	for wordIdx := range c.leasedMask {
+		for m := c.leasedMask[wordIdx]; m != 0; m &= m - 1 {
+			idx := wordIdx*64 + bits.TrailingZeros64(m)
+			if idx < getCursorTableLimit {
+				c.tables[idx].leased = false
+			} else {
+				c.extendedTables[idx-getCursorTableLimit].leased = false
+			}
 		}
+		c.leasedMask[wordIdx] = 0
 	}
-	c.leasedMask = 0
 	if err != nil {
 		// Do all cleanup in the failing operation, so a speculative read error
 		// cannot reappear later as an unrelated session-close error.
@@ -291,7 +293,7 @@ func (c *GetCursor) closeTables() error {
 	for i := range c.extendedTables {
 		err = errors.Join(err, c.closeTable(&c.extendedTables[i]))
 	}
-	c.leasedMask = 0
+	c.leasedMask = [2]uint64{}
 	c.retained = 0
 	return err
 }
@@ -319,7 +321,7 @@ func (c *GetCursor) newIters(ctx context.Context, file *manifest.FileMetadata,
 			c.clock++
 			t.lastUsed = c.clock
 			t.leased = true
-			c.leasedMask |= uint64(1) << uint(slotIdx)
+			c.leasedMask[slotIdx>>6] |= uint64(1) << uint(slotIdx&63)
 			c.stats.TableReuses++
 			var rd keyspan.FragmentIterator
 			if t.rangeDel.FragmentIterator != nil {
@@ -378,7 +380,7 @@ func (c *GetCursor) newIters(ctx context.Context, file *manifest.FileMetadata,
 	c.clock++
 	*slot = getCursorTable{file: file, level: opts.level, lastUsed: c.clock, leased: true,
 		point: getCursorPointIter{point}, rangeDel: getCursorRangeDelIter{rd}, filtersBuf: slot.filtersBuf}
-	c.leasedMask |= uint64(1) << uint(slotIdx)
+	c.leasedMask[slotIdx>>6] |= uint64(1) << uint(slotIdx&63)
 	c.retained++
 	if c.retained > c.stats.MaxRetained {
 		c.stats.MaxRetained = c.retained

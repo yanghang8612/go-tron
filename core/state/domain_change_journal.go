@@ -3192,7 +3192,7 @@ func (s *StateDB) finishDomainChangeFlush() {
 		for _, item := range s.changeSet.pendingFlushedPhysicalKV {
 			if st, ok := s.changeSet.flushedPhysicalKV[item.key]; ok {
 				st.curExists = item.nextExists
-				st.curVal = bytes.Clone(item.nextVal)
+				st.curVal = s.changeSet.copyFlushedVal(item.nextVal)
 				s.changeSet.flushedPhysicalKV[item.key] = st
 			} else {
 				origExists := item.prevExists
@@ -3208,9 +3208,9 @@ func (s *StateDB) finishDomainChangeFlush() {
 				}
 				s.changeSet.flushedPhysicalKV[item.key] = flushedPhysicalKVState{
 					origExists: origExists,
-					origVal:    bytes.Clone(origVal),
+					origVal:    s.changeSet.copyFlushedVal(origVal),
 					curExists:  item.nextExists,
-					curVal:     bytes.Clone(item.nextVal),
+					curVal:     s.changeSet.copyFlushedVal(item.nextVal),
 				}
 				ag := flushedAddrGenKey{addr: item.key.addr, gen: item.key.gen}
 				s.changeSet.flushedKVByAddrGen[ag] = append(s.changeSet.flushedKVByAddrGen[ag], item.key)

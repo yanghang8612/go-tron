@@ -1092,6 +1092,36 @@ func TestDomainChangeSetCaptureReuseAndCapBounds(t *testing.T) {
 	if reused.flushedKVGenerations == nil || len(reused.flushedKVGenerations) != 0 {
 		t.Fatal("expected bounded flushedKVGenerations map to be retained and cleared")
 	}
+
+	// Verify flushedValSlab copies isolate values, retain bounded slabs, and
+	// drop oversized slabs across resetForReuse.
+	var slabCap domainChangeSetCapture
+	a := slabCap.copyFlushedVal([]byte("alpha"))
+	b := slabCap.copyFlushedVal([]byte("beta"))
+	if string(a) != "alpha" || string(b) != "beta" || cap(a) != len(a) || cap(b) != len(b) {
+		t.Fatalf("copyFlushedVal mismatch: a=%q(cap=%d) b=%q(cap=%d)", a, cap(a), b, cap(b))
+	}
+	if got := slabCap.copyFlushedVal(nil); got != nil {
+		t.Fatalf("copyFlushedVal(nil) = %v, want nil", got)
+	}
+	if got := slabCap.copyFlushedVal([]byte{}); got == nil || len(got) != 0 {
+		t.Fatalf("copyFlushedVal(empty) = %#v, want non-nil empty", got)
+	}
+	reusedSlab := slabCap.resetForReuse()
+	if cap(reusedSlab.flushedValSlab) < flushedValSlabInitCap || len(reusedSlab.flushedValSlab) != 0 || reusedSlab.flushedValSlabs != nil {
+		t.Fatalf("expected bounded flushedValSlab to be retained and reset: len=%d cap=%d slabs=%d", len(reusedSlab.flushedValSlab), cap(reusedSlab.flushedValSlab), len(reusedSlab.flushedValSlabs))
+	}
+	huge := make([]byte, flushedValSlabMaxRetainCap+128)
+	_ = reusedSlab.copyFlushedVal(huge)
+	afterHuge := reusedSlab.resetForReuse()
+	if cap(afterHuge.flushedValSlab) > flushedValSlabMaxRetainCap {
+		t.Fatalf("expected oversized flushedValSlab to be dropped, got cap=%d", cap(afterHuge.flushedValSlab))
+	}
+	var onlyHuge domainChangeSetCapture
+	_ = onlyHuge.copyFlushedVal(huge)
+	if dropped := onlyHuge.resetForReuse(); dropped.flushedValSlab != nil {
+		t.Fatalf("expected sole oversized flushedValSlab to be nil, got cap=%d", cap(dropped.flushedValSlab))
+	}
 }
 
 func TestDomainChangeStageSinglePassRevertedCreateOverCommittedTombstone(t *testing.T) {

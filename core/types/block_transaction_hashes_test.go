@@ -165,6 +165,12 @@ func TestIterateBlockTransactionHashesCanonicalAndFallback(t *testing.T) {
 	legacyTx := append(bytes.Clone(canonicalTx), hashWireBytes(6, []byte{0xff})...)
 	mapResult := hashWireBytes(1, append(bytes.Clone(canonicalTx), hashWireBytes(5, hashWireBytes(28,
 		append(hashWireBytes(1, []byte("ENERGY")), hashWireVarint(2, 4)...)))...))
+	resultTrailingUnknown := hashWireBytes(1, append(bytes.Clone(canonicalTx), hashWireBytes(5,
+		append(append(hashWireVarint(3, 1), hashWireVarint(1001, 42)...), hashWireBytes(1002, []byte{0xde, 0xad, 0xbe, 0xef})...))...))
+	resultUnknownBeforeKnown := hashWireBytes(1, append(bytes.Clone(canonicalTx), hashWireBytes(5,
+		append(hashWireVarint(1001, 42), hashWireVarint(3, 1)...))...))
+	resultUnknownGroup := hashWireBytes(1, append(bytes.Clone(canonicalTx), hashWireBytes(5,
+		append(hashWireVarint(3, 1), unknownGroup...))...))
 	for _, tc := range []struct {
 		name string
 		wire []byte
@@ -177,6 +183,9 @@ func TestIterateBlockTransactionHashesCanonicalAndFallback(t *testing.T) {
 		{"empty-repeated-bytes", hashWireBytes(1, hashWireBytes(2, nil)), true},
 		{"negative-int64", hashWireBlock(hashWireVarint(14, ^uint64(0))), true},
 		{"negative-int32", hashWireBlock(negativePermission), true},
+		{"result-trailing-unknown", resultTrailingUnknown, true},
+		{"result-unknown-before-known", resultUnknownBeforeKnown, false},
+		{"result-unknown-group", resultUnknownGroup, false},
 		{"truncated-int32", hashWireBlock(truncatedPermission), false},
 		{"reordered-raw", hashWireBlock(append(hashWireVarint(14, 3), hashWireBytes(1, []byte{1, 2})...)), false},
 		{"duplicate-scalar", hashWireBlock(append(bytes.Clone(canonicalRaw), hashWireVarint(14, 4)...)), false},
@@ -208,6 +217,7 @@ func TestIterateBlockTransactionHashesValidatesCompleteBlock(t *testing.T) {
 		"trailing-tag":         append(bytes.Clone(valid), 0x80),
 		"trailing-transaction": append(bytes.Clone(valid), hashWireBytes(1, []byte{0x0a, 0x04, 0x01})...),
 		"malformed-result":     hashWireBytes(1, append(hashWireBytes(1, nil), hashWireBytes(5, []byte{0x80})...)),
+		"malformed-result-unk": hashWireBytes(1, append(hashWireBytes(1, nil), hashWireBytes(5, append(hashWireVarint(3, 1), protowire.AppendTag(nil, 1002, protowire.BytesType)...))...)),
 		"malformed-header":     append(bytes.Clone(valid), hashWireBytes(2, []byte{0x0a, 0x01, 0xff})...),
 		"invalid-utf8":         hashWireBlock(hashWireBytes(11, hashWireBytes(2, hashWireBytes(1, []byte{0xff})))),
 	} {

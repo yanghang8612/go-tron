@@ -10,7 +10,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/pointread"
 )
 
-// Prefetch sorts keys ascending and retains up to 64 overlapping L0/L-level
+// Prefetch sorts keys ascending and retains up to 128 overlapping L0/L-level
 // tables across chains of point reads (matching canonical random storage and
 // tx-index cursors). Overflow backing remains lazy in Pebble and is allocated
 // only on table five.
@@ -18,13 +18,13 @@ func pointReadGetCursorOptions(unbounded bool, purpose pointread.CursorPurpose) 
 	if unbounded {
 		return pebble.GetCursorOptions{
 			UseL6Filters:      true,
-			MaxRetainedTables: 64,
+			MaxRetainedTables: 128,
 		}
 	}
 	if purpose == pointread.CursorPurposeTxIndex {
 		return pebble.GetCursorOptions{
 			UseL6Filters:      true,
-			MaxRetainedTables: 64,
+			MaxRetainedTables: 128,
 		}
 	}
 	return pebble.GetCursorOptions{}

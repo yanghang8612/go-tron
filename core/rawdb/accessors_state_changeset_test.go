@@ -363,6 +363,18 @@ func TestStateDomainChangeBlockCompressionGate(t *testing.T) {
 	if got, compressed := encodeStateDomainChangeBlockStorage(incompressible); compressed || !bytes.Equal(got, incompressible) {
 		t.Fatalf("incompressible state domain change block was retained: compressed=%v bytes=%d", compressed, len(got))
 	}
+	compressible := bytes.Repeat([]byte("tron-state-domain-change-block-"), 2048)
+	got, compressed := encodeStateDomainChangeBlockStorage(compressible)
+	if !compressed {
+		t.Fatal("compressible state domain change block was not compressed")
+	}
+	if cap(got) != len(got) {
+		t.Fatalf("compressed block buffer not tight: len=%d cap=%d", len(got), cap(got))
+	}
+	decoded, err := decodeStateDomainChangeBlockStorage(got)
+	if err != nil || !bytes.Equal(decoded, compressible) {
+		t.Fatalf("compressed block roundtrip mismatch: err=%v equal=%v", err, bytes.Equal(decoded, compressible))
+	}
 }
 
 type discardStateDomainChangeWriter struct{}

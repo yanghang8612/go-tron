@@ -2576,6 +2576,8 @@ type domainChangeSetCapture struct {
 	attemptedCommitWrite           bool
 	scratch                        *domainChangeCollectScratch
 	arena                          *domainChangeBlockArena
+	flushedValSlab                 []byte
+	flushedValSlabs                [][]byte
 	flushedPhysicalKV              map[flushedPhysicalKVKey]flushedPhysicalKVState
 	flushedKVByAddrGen             map[flushedAddrGenKey][]flushedPhysicalKVKey
 	flushedKVCleared               map[flushedAddrGenKey]bool
@@ -2639,7 +2641,39 @@ type domainChangeSetCapture struct {
 const (
 	domainChangeReuseMaxMapEntries = 4096
 	domainChangeReuseMaxSliceCap   = 1024
+	flushedValSlabInitCap          = 32 << 10
+	flushedValSlabMaxRetainCap     = 256 << 10
 )
+
+// copyFlushedVal copies src into a capture-owned byte slab whose lifetime
+// matches flushedPhysicalKV (released/reused strictly at resetForReuse). Unlike
+// domainChangeBlockArena, it is never detached or recycled by FlushFinal /
+// async commit, and eliminates per-row bytes.Clone heap allocations.
+func (c *domainChangeSetCapture) copyFlushedVal(src []byte) []byte {
+	if src == nil {
+		return nil
+	}
+	if len(src) == 0 {
+		return []byte{}
+	}
+	n := len(src)
+	if n > cap(c.flushedValSlab)-len(c.flushedValSlab) {
+		if c.flushedValSlab != nil {
+			c.flushedValSlabs = append(c.flushedValSlabs, c.flushedValSlab)
+		}
+		nextCap := flushedValSlabInitCap
+		if prevCap := cap(c.flushedValSlab); prevCap > 0 {
+			nextCap = min(prevCap*2, flushedValSlabMaxRetainCap)
+		}
+		if n > nextCap {
+			nextCap = n
+		}
+		c.flushedValSlab = make([]byte, 0, nextCap)
+	}
+	start := len(c.flushedValSlab)
+	c.flushedValSlab = append(c.flushedValSlab, src...)
+	return c.flushedValSlab[start : start+n : start+n]
+}
 
 func resetMapForReuse[K comparable, V any](m map[K]V, maxEntries int) map[K]V {
 	if m == nil || len(m) > maxEntries {
@@ -2697,8 +2731,15 @@ func (c *domainChangeSetCapture) resetForReuse() domainChangeSetCapture {
 			scratch: c.scratch,
 		}
 	}
+	var reusedValSlab []byte
+	if cap(c.flushedValSlab) > 0 && cap(c.flushedValSlab) <= flushedValSlabMaxRetainCap {
+		reusedValSlab = c.flushedValSlab[:0]
+	} else if len(c.flushedValSlabs) > 0 && cap(c.flushedValSlabs[0]) <= flushedValSlabMaxRetainCap {
+		reusedValSlab = c.flushedValSlabs[0][:0]
+	}
 	return domainChangeSetCapture{
 		scratch:                        c.scratch,
+		flushedValSlab:                 reusedValSlab,
 		flushedPhysicalKV:              resetMapForReuse(c.flushedPhysicalKV, domainChangeReuseMaxMapEntries),
 		flushedKVByAddrGen:             resetMapForReuse(c.flushedKVByAddrGen, domainChangeReuseMaxMapEntries),
 		flushedKVCleared:               resetMapForReuse(c.flushedKVCleared, domainChangeReuseMaxMapEntries),

@@ -24,20 +24,29 @@ type transactionHashWireField struct {
 }
 
 type transactionHashWireMessage struct {
-	fields [32]transactionHashWireField
+	fields               [32]transactionHashWireField
+	knownFieldMask       uint64
+	allowTrailingUnknown bool
 }
 
-var transactionHashBlockWire = buildTransactionHashWireMessage((&corepb.Block{}).ProtoReflect().Descriptor(), 0)
+var (
+	transactionResultDescriptorName = (&corepb.Transaction_Result{}).ProtoReflect().Descriptor().FullName()
+	transactionHashBlockWire        = buildTransactionHashWireMessage((&corepb.Block{}).ProtoReflect().Descriptor(), 0)
+)
 
 func buildTransactionHashWireMessage(descriptor protoreflect.MessageDescriptor, depth int) *transactionHashWireMessage {
 	if depth >= transactionHashWireMaxDepth || descriptor.Syntax() != protoreflect.Proto3 || descriptor.ExtensionRanges().Len() != 0 {
 		return nil
 	}
 	message := new(transactionHashWireMessage)
+	message.allowTrailingUnknown = descriptor.FullName() == transactionResultDescriptorName
 	fields := descriptor.Fields()
 	for i := 0; i < fields.Len(); i++ {
 		field := fields.Get(i)
 		number := int(field.Number())
+		if number > 0 && number < 64 {
+			message.knownFieldMask |= uint64(1) << uint(number)
+		}
 		if number >= len(message.fields) || field.IsMap() || field.IsPacked() || field.ContainingOneof() != nil || field.HasOptionalKeyword() {
 			continue
 		}
@@ -58,11 +67,15 @@ func buildTransactionHashWireMessage(descriptor protoreflect.MessageDescriptor, 
 }
 
 // canonical recognizes a strict subset whose typed decode followed by marshal
-// is byte-for-byte unchanged. Unknown fields, unsupported types, duplicate
-// singular fields, explicit defaults, nonminimal lengths/varints and reordered
-// fields all fall back. Any.Value remains opaque bytes, as in proto.Marshal.
-// Validate the complete block, including header/results/PQ envelopes, before
-// yielding any hash: a malformed trailing field must not cause partial output.
+// is byte-for-byte unchanged. Unsupported types, duplicate singular fields,
+// explicit defaults, nonminimal lengths/varints and reordered fields all fall
+// back. Unknown fields fall back everywhere except trailing non-group unknown
+// fields inside Transaction.Result (which never participate in Block.Hash or
+// Transaction.Hash, while protobuf-go preserves them verbatim after known
+// fields so round-trip bytes stay identical). Any.Value remains opaque bytes,
+// as in proto.Marshal. Validate the complete block, including header/results/PQ
+// envelopes, before yielding any hash: a malformed trailing field must not
+// cause partial output.
 func (message *transactionHashWireMessage) canonical(ctx context.Context, data []byte, depth int) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -71,9 +84,42 @@ func (message *transactionHashWireMessage) canonical(ctx context.Context, data [
 		return false, nil
 	}
 	var previous protowire.Number
+	seenUnknown := false
 	for len(data) != 0 {
 		number, wireType, tagLen := protowire.ConsumeTag(data)
-		if tagLen < 0 || number <= 0 || int64(number) >= int64(len(message.fields)) || tagLen != protowire.SizeTag(number) || number < previous {
+		if tagLen < 0 || number <= 0 || tagLen != protowire.SizeTag(number) {
+			return false, nil
+		}
+		isKnown := number < 64 && (message.knownFieldMask&(uint64(1)<<uint(number))) != 0
+		if !isKnown {
+			if !message.allowTrailingUnknown {
+				return false, nil
+			}
+			// Non-hashed Transaction.Result trailing unknown fields (for
+			// example mainnet fields 1001/1002) round-trip verbatim in
+			// protobuf-go as long as no known field follows them.
+			valData := data[tagLen:]
+			var valLen int
+			switch wireType {
+			case protowire.VarintType:
+				_, valLen = protowire.ConsumeVarint(valData)
+			case protowire.Fixed32Type:
+				_, valLen = protowire.ConsumeFixed32(valData)
+			case protowire.Fixed64Type:
+				_, valLen = protowire.ConsumeFixed64(valData)
+			case protowire.BytesType:
+				_, valLen = protowire.ConsumeBytes(valData)
+			default:
+				return false, nil
+			}
+			if valLen < 0 {
+				return false, nil
+			}
+			seenUnknown = true
+			data = valData[valLen:]
+			continue
+		}
+		if seenUnknown || int64(number) >= int64(len(message.fields)) || number < previous {
 			return false, nil
 		}
 		field := &message.fields[number]

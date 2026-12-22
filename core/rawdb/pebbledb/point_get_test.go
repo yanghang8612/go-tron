@@ -321,10 +321,10 @@ func TestPointReadGetCursorOptions(t *testing.T) {
 	if got := pointReadGetCursorOptions(false, pointread.CursorPurposeDefault); got.UseL6Filters || got.MaxRetainedTables != 0 {
 		t.Fatalf("default bounded opts = %+v, want {UseL6Filters:false MaxRetainedTables:0}", got)
 	}
-	if got := pointReadGetCursorOptions(true, pointread.CursorPurposeDefault); !got.UseL6Filters || got.MaxRetainedTables != 64 {
-		t.Fatalf("unbounded prefetch opts = %+v, want {UseL6Filters:true MaxRetainedTables:64}", got)
+	if got := pointReadGetCursorOptions(true, pointread.CursorPurposeDefault); !got.UseL6Filters || got.MaxRetainedTables != 128 {
+		t.Fatalf("unbounded prefetch opts = %+v, want {UseL6Filters:true MaxRetainedTables:128}", got)
 	}
-	if got := pointReadGetCursorOptions(false, pointread.CursorPurposeTxIndex); !got.UseL6Filters || got.MaxRetainedTables != 64 {
-		t.Fatalf("tx-index opts = %+v, want {UseL6Filters:true MaxRetainedTables:64}", got)
+	if got := pointReadGetCursorOptions(false, pointread.CursorPurposeTxIndex); !got.UseL6Filters || got.MaxRetainedTables != 128 {
+		t.Fatalf("tx-index opts = %+v, want {UseL6Filters:true MaxRetainedTables:128}", got)
 	}
 }
