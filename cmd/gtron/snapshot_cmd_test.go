@@ -4562,3 +4562,1078 @@ func TestStageB_CLIUpgradeHistoryV7StagingGuardAndStandaloneRetention(t *testing
 		t.Fatalf("NEW-01: expected offline upgrade to refuse HistoryStagingResetEpoch != 0, got err=%v", err)
 	}
 }
+
+func TestStageD_EventLogV8CLIAndTxHashResolver(t *testing.T) {
+	// 1. --snapshot.event-log.version accepts 8 while keeping default V6.
+	verDefault, err := snapshotEventLogBuildVersion(makeSnapshotRestoreTestContext(t, nil))
+	if err != nil || verDefault != statesnapshots.EventLogSegmentV6Version {
+		t.Fatalf("default event-log version = %d/%v, want V6", verDefault, err)
+	}
+	ver7, err := snapshotEventLogBuildVersion(makeSnapshotRestoreTestContext(t, []string{"--snapshot.event-log.version", "7"}))
+	if err != nil || ver7 != statesnapshots.EventLogSegmentV7Version {
+		t.Fatalf("event-log version 7 = %d/%v, want V7", ver7, err)
+	}
+	ver8, err := snapshotEventLogBuildVersion(makeSnapshotRestoreTestContext(t, []string{"--snapshot.event-log.version", "8"}))
+	if err != nil || ver8 != statesnapshots.EventLogSegmentV8Version {
+		t.Fatalf("event-log version 8 = %d/%v, want V8", ver8, err)
+	}
+
+	// 2. Seed blocks spanning >2 freezer frames (blocks 1..150, crossing 64-block
+	//    frame boundaries 0, 1, 2) with event logs, build V6 and V7 segments,
+	//    upgrade via `gtron snapshot upgrade-event-logs-v8`, and verify
+	//    end-to-end Manager read hydration via NewChainDBEventLogTxHashResolver!
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "datadir")
+	snapDir := filepath.Join(root, "snapshots")
+	seedCtx := makeSnapshotRestoreTestContext(t, []string{
+		"--datadir", dataDir,
+		"--snapshot.dir", snapDir,
+		"--dev",
+		"--witness.key", snapshotTestWitnessKey,
+	})
+	db, err := openPebbleDB(seedCtx, chainDataDir(dataDir))
+	if err != nil {
+		t.Fatalf("openPebbleDB: %v", err)
+	}
+	chainDB := rawdb.NewChainDB(db, nil)
+
+	addr := []byte{0x41, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02, 0x03, 0x04, 0x05}
+	topic := common.Hash{0x42}
+	wantTxHashes := make(map[uint64]map[uint64]common.Hash)
+	wantBlockHashes := make(map[uint64]common.Hash)
+
+	const totalBlocks = uint64(150)
+	for height := uint64(1); height <= totalBlocks; height++ {
+		blk, txHash, _ := snapshotCmdBlockWithTx(t, height)
+		if err := rawdb.WriteBlock(db, blk); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		wantBlockHashes[height] = blk.Hash()
+		wantTxHashes[height] = map[uint64]common.Hash{0: txHash}
+		if err := rawdb.WriteTransactionInfosByBlock(db, height, []*corepb.TransactionInfo{{
+			Id:          txHash[:],
+			BlockNumber: int64(height),
+			Log: []*corepb.TransactionInfo_Log{{
+				Address: addr,
+				Topics:  [][]byte{topic[:]},
+				Data:    []byte{byte(height)},
+			}},
+		}}); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+	}
+
+	// Build 3 segments: [1,50] V6, [51,100] V7, [101,150] V7.
+	agg := statesnapshots.NewAggregator(snapDir)
+	if _, err := agg.BuildEventLogsWithBuildOptions(chainDB, 1, 50, statesnapshots.EventLogBuildOptions{Version: statesnapshots.EventLogSegmentV6Version}); err != nil {
+		_ = db.Close()
+		t.Fatalf("build V6 [1,50]: %v", err)
+	}
+	if _, err := agg.BuildEventLogsWithBuildOptions(chainDB, 51, 100, statesnapshots.EventLogBuildOptions{Version: statesnapshots.EventLogSegmentV7Version}); err != nil {
+		_ = db.Close()
+		t.Fatalf("build V7 [51,100]: %v", err)
+	}
+	if _, err := agg.BuildEventLogsWithBuildOptions(chainDB, 101, 150, statesnapshots.EventLogBuildOptions{Version: statesnapshots.EventLogSegmentV7Version}); err != nil {
+		_ = db.Close()
+		t.Fatalf("build V7 [101,150]: %v", err)
+	}
+	// Close Pebble before invoking offline CLI commands (which acquire exclusive read-only DB lock).
+	if err := db.Close(); err != nil {
+		t.Fatalf("close seed db: %v", err)
+	}
+
+	runCLI := func(args ...string) (string, error) {
+		var buf bytes.Buffer
+		app := cli.NewApp()
+		app.Writer = &buf
+		app.ErrWriter = &buf
+		app.Commands = []*cli.Command{snapshotCommand()}
+		err := app.Run(append([]string{"gtron"}, args...))
+		return buf.String(), err
+	}
+
+	// P2-D07: Negative --max-segments MUST fail closed immediately.
+	if _, err := runCLI("snapshot", "upgrade-event-logs-v8", "--snapshot.dir", snapDir, "--max-segments", "-1"); err == nil {
+		t.Fatal("expected error for negative --max-segments")
+	}
+
+	// P1-3: Destructive --yes on a detached --snapshot.dir without --datadir/chaindata
+	// MUST fail closed unless --retain-obsolete is specified!
+	if _, err := runCLI("snapshot", "upgrade-event-logs-v8", "--snapshot.dir", snapDir, "--yes"); err == nil || !strings.Contains(err.Error(), "TxHashResolver") {
+		t.Fatalf("detached destructive upgrade = %v, want TxHashResolver fail-closed error", err)
+	}
+
+	// Dry-run by default (and with --dry-run --yes).
+	dryOut, err := runCLI("snapshot", "upgrade-event-logs-v8", "--snapshot.dir", snapDir, "--json")
+	if err != nil {
+		t.Fatalf("upgrade-event-logs-v8 dry-run: %v\n%s", err, dryOut)
+	}
+	var dryRes statesnapshots.EventLogV8UpgradeResult
+	if err := json.Unmarshal([]byte(dryOut), &dryRes); err != nil {
+		t.Fatalf("decode dry-run JSON: %v\nraw=%s", err, dryOut)
+	}
+	if !dryRes.DryRun || dryRes.TotalSegments != 3 || dryRes.EligibleSegments != 3 || dryRes.Upgraded != 0 {
+		t.Fatalf("unexpected dry-run result: %+v", dryRes)
+	}
+
+	dryExplicitOut, err := runCLI("snapshot", "upgrade-event-logs-v8", "--snapshot.dir", snapDir, "--yes", "--dry-run", "--json")
+	if err != nil {
+		t.Fatalf("upgrade-event-logs-v8 --yes --dry-run: %v", err)
+	}
+	var dryExplicit statesnapshots.EventLogV8UpgradeResult
+	if err := json.Unmarshal([]byte(dryExplicitOut), &dryExplicit); err != nil {
+		t.Fatalf("decode explicit dry-run JSON: %v", err)
+	}
+	if !dryExplicit.DryRun || dryExplicit.Upgraded != 0 {
+		t.Fatalf("--dry-run must override --yes: %+v", dryExplicit)
+	}
+
+	// Partial apply (--max-segments 1 --retain-obsolete --yes --json) works even on detached snapshot dir.
+	partOut, err := runCLI("snapshot", "upgrade-event-logs-v8", "--snapshot.dir", snapDir, "--workers", "2", "--max-segments", "1", "--retain-obsolete", "--yes", "--json")
+	if err != nil {
+		t.Fatalf("upgrade-event-logs-v8 partial: %v\n%s", err, partOut)
+	}
+	// Strip any progress stderr lines written to combined buf before JSON starts.
+	jsonStart := strings.Index(partOut, "{")
+	if jsonStart < 0 {
+		t.Fatalf("no JSON in partial output: %s", partOut)
+	}
+	var partRes statesnapshots.EventLogV8UpgradeResult
+	if err := json.Unmarshal([]byte(partOut[jsonStart:]), &partRes); err != nil {
+		t.Fatalf("decode partial JSON: %v\nraw=%s", err, partOut)
+	}
+	if partRes.DryRun || partRes.Upgraded != 1 || partRes.RemainingEligible != 2 || partRes.DeletedFiles != 0 {
+		t.Fatalf("unexpected partial result: %+v", partRes)
+	}
+
+	// Full destructive apply WITH --datadir so CLI opens read-only Pebble+Freezer,
+	// verifies block-body anchor recoverability, upgrades remaining 2 segments,
+	// AND cleans up both the 2 newly replaced files and the 1 retained retired file!
+	fullOut, err := runCLI("snapshot", "upgrade-event-logs-v8", "--datadir", dataDir, "--snapshot.dir", snapDir, "--workers", "4", "--yes", "--json")
+	if err != nil {
+		t.Fatalf("upgrade-event-logs-v8 full: %v\n%s", err, fullOut)
+	}
+	jsonStart = strings.Index(fullOut, "{")
+	if jsonStart < 0 {
+		t.Fatalf("no JSON in full output: %s", fullOut)
+	}
+	var fullRes statesnapshots.EventLogV8UpgradeResult
+	if err := json.Unmarshal([]byte(fullOut[jsonStart:]), &fullRes); err != nil {
+		t.Fatalf("decode full JSON: %v\nraw=%s", err, fullOut)
+	}
+	if fullRes.DryRun || fullRes.Upgraded != 2 || fullRes.RemainingEligible != 0 || fullRes.DeletedFiles != 3 || fullRes.RetiredTrimmed != 3 {
+		t.Fatalf("unexpected full result: %+v", fullRes)
+	}
+
+	// 3. Reopen read-only DB and test NewChainDBEventLogTxHashResolver directly
+	//    (inline single-frame, parallel multi-frame across frames 0/1/2,
+	//    fail-closed wrong BlockHash, missing block, and bad txIndex).
+	roDB, err := rawdb.NewPebbleDBReadOnly(chainDataDir(dataDir), 16, 64)
+	if err != nil {
+		t.Fatalf("reopen read-only db: %v", err)
+	}
+	defer roDB.Close()
+	roChainDB := rawdb.NewChainDB(roDB, nil)
+	resolver := statesnapshots.NewChainDBEventLogTxHashResolver(roChainDB)
+
+	// Single-frame inline resolution (blocks 1 and 5 in frame 0).
+	singleGot, err := resolver.ResolveBlockTxHashes(context.Background(), []statesnapshots.EventLogBlockTxHashRequest{
+		{BlockNum: 1, BlockHash: wantBlockHashes[1], TxIndices: []uint64{0}},
+		{BlockNum: 5, BlockHash: wantBlockHashes[5], TxIndices: []uint64{0}},
+	})
+	if err != nil {
+		t.Fatalf("single-frame resolve: %v", err)
+	}
+	if singleGot[1][0] != wantTxHashes[1][0] || singleGot[5][0] != wantTxHashes[5][0] {
+		t.Fatalf("single-frame hash mismatch: got=%v", singleGot)
+	}
+
+	// Multi-frame parallel resolution (frames 0, 1, 2: blocks 2, 65, 130, 150).
+	multiGot, err := resolver.ResolveBlockTxHashes(context.Background(), []statesnapshots.EventLogBlockTxHashRequest{
+		{BlockNum: 2, BlockHash: wantBlockHashes[2], TxIndices: []uint64{0}},
+		{BlockNum: 65, BlockHash: wantBlockHashes[65], TxIndices: []uint64{0}},
+		{BlockNum: 130, BlockHash: wantBlockHashes[130], TxIndices: []uint64{0}},
+		{BlockNum: 150, BlockHash: wantBlockHashes[150], TxIndices: []uint64{0}},
+	})
+	if err != nil {
+		t.Fatalf("multi-frame resolve: %v", err)
+	}
+	for _, b := range []uint64{2, 65, 130, 150} {
+		if multiGot[b][0] != wantTxHashes[b][0] {
+			t.Fatalf("block %d hash = %x, want %x", b, multiGot[b][0], wantTxHashes[b][0])
+		}
+	}
+
+	// Fail closed on zero BlockHash, wrong BlockHash, missing block, and out-of-range txIndex.
+	if _, err := resolver.ResolveBlockTxHashes(context.Background(), []statesnapshots.EventLogBlockTxHashRequest{
+		{BlockNum: 1, BlockHash: common.Hash{}, TxIndices: []uint64{0}},
+	}); err == nil || !strings.Contains(err.Error(), "zero expected block hash") {
+		t.Fatalf("expected zero expected block hash error, got %v", err)
+	}
+	badBH := wantBlockHashes[1]
+	badBH[31] ^= 0xff
+	if _, err := resolver.ResolveBlockTxHashes(context.Background(), []statesnapshots.EventLogBlockTxHashRequest{
+		{BlockNum: 1, BlockHash: badBH, TxIndices: []uint64{0}},
+	}); err == nil || !strings.Contains(err.Error(), "block hash mismatch") {
+		t.Fatalf("expected block hash mismatch error, got %v", err)
+	}
+	if _, err := resolver.ResolveBlockTxHashes(context.Background(), []statesnapshots.EventLogBlockTxHashRequest{
+		{BlockNum: 9999, BlockHash: common.Hash{0x99}, TxIndices: []uint64{0}},
+	}); err == nil {
+		t.Fatal("expected error for missing block 9999")
+	}
+	if _, err := resolver.ResolveBlockTxHashes(context.Background(), []statesnapshots.EventLogBlockTxHashRequest{
+		{BlockNum: 1, BlockHash: wantBlockHashes[1], TxIndices: []uint64{5}},
+	}); err == nil {
+		t.Fatal("expected error for out-of-range txIndex 5")
+	}
+
+	// 4. End-to-end Manager read over the upgraded V8 segments!
+	mgr, err := statesnapshots.OpenManager(snapDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	// Without resolver -> fails closed!
+	if err := mgr.IterateEventLogs(1, totalBlocks, statesnapshots.EventLogFilter{}, func(statesnapshots.EventLog) (bool, error) { return true, nil }); err == nil {
+		t.Fatal("expected V8 Manager read without resolver to fail closed")
+	}
+
+	// With resolver -> returns all 150 logs with exact canonical txHashes!
+	mgr.SetEventLogTxHashResolver(resolver)
+	gotCount := uint64(0)
+	covered, err := mgr.IterateCoveredEventLogs(1, totalBlocks, statesnapshots.EventLogFilter{
+		Topics: [][]common.Hash{{topic}},
+	}, func(row statesnapshots.EventLog) (bool, error) {
+		gotCount++
+		if row.BlockNum != gotCount {
+			return false, fmt.Errorf("unexpected block %d want %d", row.BlockNum, gotCount)
+		}
+		if row.TxHash != wantTxHashes[row.BlockNum][row.TxIndex] {
+			return false, fmt.Errorf("block %d txHash = %x, want %x", row.BlockNum, row.TxHash, wantTxHashes[row.BlockNum][row.TxIndex])
+		}
+		return true, nil
+	})
+	if err != nil || !covered || gotCount != totalBlocks {
+		t.Fatalf("end-to-end V8 Manager read: covered=%v count=%d err=%v", covered, gotCount, err)
+	}
+}
+
+func TestSnapshotUpgradeEventLogsV8SymlinkedChaindataUsesLogicalAncient(t *testing.T) {
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "datadir")
+	gtronDir := filepath.Join(dataDir, "gtron")
+	externalDir := filepath.Join(root, "external")
+	realChaindata := filepath.Join(externalDir, "chaindata")
+	decoyAncient := filepath.Join(externalDir, "ancient")
+	logicalAncient := ancientDataDir(dataDir)
+	snapDir := stateSnapshotsDir(dataDir)
+
+	if err := os.MkdirAll(gtronDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(externalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create real Pebble chaindata at external/chaindata with NO block bodies
+	// (simulating blocks already frozen and pruned from hot Pebble!), and point
+	// <datadir>/gtron/chaindata as a symlink -> external/chaindata.
+	seedCtx := makeSnapshotRestoreTestContext(t, []string{
+		"--datadir", dataDir,
+		"--dev",
+		"--witness.key", snapshotTestWitnessKey,
+	})
+	extDB, err := openPebbleDB(seedCtx, realChaindata)
+	if err != nil {
+		t.Fatalf("open external PebbleDB: %v", err)
+	}
+	if err := extDB.Close(); err != nil {
+		t.Fatalf("close external PebbleDB: %v", err)
+	}
+	if err := os.Symlink(realChaindata, chainDataDir(dataDir)); err != nil {
+		t.Fatalf("symlink chaindata: %v", err)
+	}
+
+	// Put an EMPTY decoy ancient freezer next to the symlink target
+	// (external/ancient) so following the symlink would fail to find blocks!
+	decoyFz := openSnapshotCmdFreezer(t, decoyAncient)
+	if err := decoyFz.Close(); err != nil {
+		t.Fatalf("close decoy freezer: %v", err)
+	}
+
+	// Populate the REAL frozen blocks [0..20] ONLY in logical <datadir>/gtron/ancient!
+	addr := []byte{0x41, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34}
+	topic := common.Hash{0x77}
+	memSource := rawdb.NewMemoryChainDB()
+	var freezerRows []snapshotCmdFreezerRow
+	genesisBlock := snapshotCmdBlock(0)
+	freezerRows = append(freezerRows, snapshotCmdFreezerRow{block: genesisBlock})
+	wantTxHashes := make(map[uint64]common.Hash)
+	for h := uint64(1); h <= 20; h++ {
+		blk, txHash, _ := snapshotCmdBlockWithTx(t, h)
+		wantTxHashes[h] = txHash
+		freezerRows = append(freezerRows, snapshotCmdFreezerRow{block: blk})
+		if err := rawdb.WriteBlock(memSource, blk); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteTransactionInfosByBlock(memSource, h, []*corepb.TransactionInfo{{
+			Id:          txHash[:],
+			BlockNumber: int64(h),
+			Log: []*corepb.TransactionInfo_Log{{
+				Address: addr,
+				Topics:  [][]byte{topic[:]},
+				Data:    []byte{byte(h)},
+			}},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realFz := openSnapshotCmdFreezer(t, logicalAncient)
+	appendSnapshotCmdFreezerRows(t, realFz, freezerRows)
+	if err := realFz.Close(); err != nil {
+		t.Fatalf("close logical ancient freezer: %v", err)
+	}
+
+	// Build two V7 segments [1,10] and [11,20] in <datadir>/gtron/state-snapshots.
+	agg := statesnapshots.NewAggregator(snapDir)
+	if _, err := agg.BuildEventLogsWithBuildOptions(memSource, 1, 10, statesnapshots.EventLogBuildOptions{Version: statesnapshots.EventLogSegmentV7Version}); err != nil {
+		t.Fatalf("build V7 [1,10]: %v", err)
+	}
+	if _, err := agg.BuildEventLogsWithBuildOptions(memSource, 11, 20, statesnapshots.EventLogBuildOptions{Version: statesnapshots.EventLogSegmentV7Version}); err != nil {
+		t.Fatalf("build V7 [11,20]: %v", err)
+	}
+
+	runCLI := func(args ...string) (string, error) {
+		var buf bytes.Buffer
+		app := cli.NewApp()
+		app.Writer = &buf
+		app.ErrWriter = &buf
+		app.Commands = []*cli.Command{snapshotCommand()}
+		err := app.Run(append([]string{"gtron"}, args...))
+		return buf.String(), err
+	}
+
+	// P2-04: Destructive upgrade-event-logs-v8 with symlinked chaindata MUST
+	// open logical <datadir>/gtron/ancient (not external/ancient), verify 100%
+	// recoverability of all 20 frozen blocks, upgrade both segments, and delete
+	// obsolete V7 files!
+	upOut, err := runCLI("snapshot", "upgrade-event-logs-v8", "--datadir", dataDir, "--workers", "2", "--yes", "--json")
+	if err != nil {
+		t.Fatalf("upgrade-event-logs-v8 with symlinked chaindata: %v\n%s", err, upOut)
+	}
+	jsonStart := strings.Index(upOut, "{")
+	if jsonStart < 0 {
+		t.Fatalf("missing JSON in output: %s", upOut)
+	}
+	var upRes statesnapshots.EventLogV8UpgradeResult
+	if err := json.Unmarshal([]byte(upOut[jsonStart:]), &upRes); err != nil {
+		t.Fatalf("decode JSON: %v\n%s", err, upOut)
+	}
+	if upRes.Upgraded != 2 || upRes.DeletedFiles != 2 || upRes.RetiredTrimmed != 2 {
+		t.Fatalf("unexpected symlinked upgrade result: %+v", upRes)
+	}
+
+	// P1-01 CLI + P2-04: compact-event-logs --snapshot.event-log.version 8
+	// fails closed destructively on a detached snapshot dir without chaindata,
+	// and succeeds with --datadir using symlinked chaindata + logical ancient!
+	detachedSnapDir := filepath.Join(root, "detached-snapshots")
+	aggDetached := statesnapshots.NewAggregator(detachedSnapDir)
+	if _, err := aggDetached.BuildEventLogsWithBuildOptions(memSource, 1, 10, statesnapshots.EventLogBuildOptions{Version: statesnapshots.EventLogSegmentV6Version}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aggDetached.BuildEventLogsWithBuildOptions(memSource, 11, 20, statesnapshots.EventLogBuildOptions{Version: statesnapshots.EventLogSegmentV7Version}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLI("snapshot", "compact-event-logs", "--snapshot.dir", detachedSnapDir, "--snapshot.event-log.version", "8", "--target-blocks", "64"); err == nil || !strings.Contains(err.Error(), "TxHashResolver") {
+		t.Fatalf("detached destructive compact-event-logs V8 = %v, want TxHashResolver error", err)
+	}
+	if _, err := runCLI("snapshot", "compact-event-logs", "--datadir", dataDir, "--snapshot.dir", detachedSnapDir, "--snapshot.event-log.version", "8", "--target-blocks", "64"); err != nil {
+		t.Fatalf("datadir-backed compact-event-logs V8 with symlinked chaindata + logical ancient: %v", err)
+	}
+	// Verify compacted V8 segment reads back bit-exact via logical ancient!
+	roKV, err := rawdb.NewPebbleDBReadOnly(chainDataDir(dataDir), 16, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer roKV.Close()
+	roAncient, closeAncient, err := openReadOnlyAncientReaderAtPath(logicalAncient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeAncient()
+	mgr, err := statesnapshots.OpenManager(detachedSnapDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(rawdb.NewChainDB(roKV, roAncient)))
+	var gotBlocks uint64
+	if covered, err := mgr.IterateCoveredEventLogs(1, 20, statesnapshots.EventLogFilter{}, func(row statesnapshots.EventLog) (bool, error) {
+		gotBlocks++
+		if row.TxHash != wantTxHashes[row.BlockNum] {
+			return false, fmt.Errorf("block %d txHash mismatch: got %x want %x", row.BlockNum, row.TxHash, wantTxHashes[row.BlockNum])
+		}
+		return true, nil
+	}); err != nil || !covered || gotBlocks != 20 {
+		t.Fatalf("read compacted V8 via logical ancient: covered=%v count=%d err=%v", covered, gotBlocks, err)
+	}
+}
+
+func TestSnapshotPass3EventLogV8LockAndColdRebuildRegressions(t *testing.T) {
+	runCLI := func(args ...string) (string, error) {
+		var buf bytes.Buffer
+		app := cli.NewApp()
+		app.Writer = &buf
+		app.ErrWriter = &buf
+		app.Commands = []*cli.Command{snapshotCommand()}
+		err := app.Run(append([]string{"gtron"}, args...))
+		return buf.String(), err
+	}
+
+	addr := []byte{0x41, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x42, 0x43, 0x44}
+	topic := common.Hash{0x88}
+
+	seedNode := func(t *testing.T, dataDir string, blocks uint64, freezeOnly bool) (map[uint64]common.Hash, *rawdb.ChainDB) {
+		t.Helper()
+		seedCtx := makeSnapshotRestoreTestContext(t, []string{
+			"--datadir", dataDir,
+			"--dev",
+			"--witness.key", snapshotTestWitnessKey,
+		})
+		db, err := openPebbleDB(seedCtx, chainDataDir(dataDir))
+		if err != nil {
+			t.Fatalf("openPebbleDB: %v", err)
+		}
+		memSource := rawdb.NewMemoryChainDB()
+		var fzRows []snapshotCmdFreezerRow
+		fzRows = append(fzRows, snapshotCmdFreezerRow{block: snapshotCmdBlock(0)})
+		wantTxHashes := make(map[uint64]common.Hash)
+		for h := uint64(1); h <= blocks; h++ {
+			blk, txHash, _ := snapshotCmdBlockWithTx(t, h)
+			wantTxHashes[h] = txHash
+			fzRows = append(fzRows, snapshotCmdFreezerRow{block: blk})
+			if err := rawdb.WriteBlock(memSource, blk); err != nil {
+				_ = db.Close()
+				t.Fatal(err)
+			}
+			if !freezeOnly {
+				if err := rawdb.WriteBlock(db, blk); err != nil {
+					_ = db.Close()
+					t.Fatal(err)
+				}
+			}
+			if err := rawdb.WriteTransactionInfosByBlock(memSource, h, []*corepb.TransactionInfo{{
+				Id:          txHash[:],
+				BlockNumber: int64(h),
+				Log: []*corepb.TransactionInfo_Log{{
+					Address: addr,
+					Topics:  [][]byte{topic[:]},
+					Data:    []byte{byte(h)},
+				}},
+			}}); err != nil {
+				_ = db.Close()
+				t.Fatal(err)
+			}
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("close seeded db: %v", err)
+		}
+		if freezeOnly {
+			fz := openSnapshotCmdFreezer(t, ancientDataDir(dataDir))
+			appendSnapshotCmdFreezerRows(t, fz, fzRows)
+			if err := fz.Close(); err != nil {
+				t.Fatalf("close seeded freezer: %v", err)
+			}
+		}
+		return wantTxHashes, memSource
+	}
+
+	t.Run("Item1a_P0_SymlinkedStateSnapshotsLocksOwningNodeAChaindata", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodeADir := filepath.Join(root, "nodeA")
+		nodeBDir := filepath.Join(root, "nodeB")
+		_, memSrc := seedNode(t, nodeADir, 10, false)
+		if _, err := statesnapshots.NewAggregator(stateSnapshotsDir(nodeADir)).BuildEventLogsWithBuildOptions(memSrc, 1, 10, statesnapshots.EventLogBuildOptions{
+			Version: statesnapshots.EventLogSegmentV7Version,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// nodeB has its own chaindata, but its gtron/state-snapshots symlinks to nodeA's!
+		seedNode(t, nodeBDir, 10, false)
+		if err := os.MkdirAll(filepath.Dir(stateSnapshotsDir(nodeBDir)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(stateSnapshotsDir(nodeADir), stateSnapshotsDir(nodeBDir)); err != nil {
+			t.Fatalf("symlink state-snapshots: %v", err)
+		}
+
+		// 1) While live Node A holds nodeA/gtron/chaindata/LOCK, running with
+		//    ONLY --datadir nodeB (no --snapshot.dir) MUST fail closed!
+		liveA, err := openPebbleDB(makeSnapshotRestoreTestContext(t, []string{"--datadir", nodeADir}), chainDataDir(nodeADir))
+		if err != nil {
+			t.Fatalf("open live nodeA db: %v", err)
+		}
+		if _, err := runCLI("snapshot", "upgrade-event-logs-v8", "--datadir", nodeBDir, "--yes"); err == nil || !strings.Contains(err.Error(), "exclusive database lock") {
+			_ = liveA.Close()
+			t.Fatalf("symlinked state-snapshots bypassed live nodeA Pebble lock: err=%v", err)
+		}
+
+		// 2) Write HistoryStagingIdentity into nodeA's chaindata and close liveA:
+		//    running with ONLY --datadir nodeB MUST STILL detect nodeA's staged
+		//    history identity and refuse offline mutation!
+		stageDB, err := openPebbleDB(makeSnapshotRestoreTestContext(t, []string{"--datadir", nodeADir}), filepath.Join(root, "nodeA-stage"))
+		if err != nil {
+			_ = liveA.Close()
+			t.Fatalf("open stage db: %v", err)
+		}
+		stagingMgr, err := rawdb.NewHistoryStagingManager(liveA, stageDB, rawdb.HistoryStagingIdentity{
+			Version:     rawdb.HistoryStagingFormatVersion,
+			GenesisHash: common.Hash{0x01},
+			NetworkID:   1,
+			SourceID:    [32]byte{0x02},
+			TargetID:    [32]byte{0x03},
+		})
+		if err != nil {
+			_ = stageDB.Close()
+			_ = liveA.Close()
+			t.Fatalf("create staging manager for nodeA: %v", err)
+		}
+		if err := stagingMgr.Initialize(context.Background()); err != nil {
+			_ = stageDB.Close()
+			_ = liveA.Close()
+			t.Fatalf("initialize staging identity in nodeA: %v", err)
+		}
+		if err := stageDB.Close(); err != nil {
+			_ = liveA.Close()
+			t.Fatal(err)
+		}
+		if err := liveA.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runCLI("snapshot", "upgrade-event-logs-v8", "--datadir", nodeBDir, "--yes"); err == nil || !strings.Contains(err.Error(), "staged history inventory") {
+			t.Fatalf("symlinked state-snapshots bypassed nodeA staging identity check: err=%v", err)
+		}
+	})
+
+	t.Run("Item1b_P1_RelativeDatadirAndAbsoluteSymlinkSnapshotDirNoSelfDeadlock", func(t *testing.T) {
+		root := t.TempDir()
+		nodeDir := filepath.Join(root, "relnode")
+		_, memSrc := seedNode(t, nodeDir, 10, false)
+		if _, err := statesnapshots.NewAggregator(stateSnapshotsDir(nodeDir)).BuildEventLogsWithBuildOptions(memSrc, 1, 10, statesnapshots.EventLogBuildOptions{
+			Version: statesnapshots.EventLogSegmentV7Version,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		absSnapTarget, err := filepath.Abs(stateSnapshotsDir(nodeDir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapLink := filepath.Join(root, "snap-link")
+		if err := os.Symlink(absSnapTarget, snapLink); err != nil {
+			t.Fatal(err)
+		}
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(root); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chdir(origWD) }()
+
+		out, err := runCLI("snapshot", "upgrade-event-logs-v8", "--datadir", "./relnode", "--snapshot.dir", "./snap-link", "--yes", "--json")
+		if err != nil {
+			t.Fatalf("relative --datadir + absolute symlink --snapshot.dir failed (self-deadlock?): %v\n%s", err, out)
+		}
+		jsonStart := strings.Index(out, "{")
+		if jsonStart < 0 {
+			t.Fatalf("missing JSON in output: %s", out)
+		}
+		var upRes statesnapshots.EventLogV8UpgradeResult
+		if err := json.Unmarshal([]byte(out[jsonStart:]), &upRes); err != nil {
+			t.Fatalf("decode JSON: %v\n%s", err, out)
+		}
+		if upRes.Upgraded != 1 || upRes.DeletedFiles != 1 {
+			t.Fatalf("unexpected upgrade result: %+v", upRes)
+		}
+	})
+
+	t.Run("Item1c_P2_AliasDirSymlinkingChaindataAndSnapshotsFallsBackToResolvedAncient", func(t *testing.T) {
+		root := t.TempDir()
+		realDir := filepath.Join(root, "real")
+		aliasDir := filepath.Join(root, "alias")
+		// Freeze blocks ONLY into real/gtron/ancient (empty Pebble in real/gtron/chaindata).
+		_, memSrc := seedNode(t, realDir, 10, true)
+		if _, err := statesnapshots.NewAggregator(stateSnapshotsDir(realDir)).BuildEventLogsWithBuildOptions(memSrc, 1, 10, statesnapshots.EventLogBuildOptions{
+			Version: statesnapshots.EventLogSegmentV7Version,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Alias dir symlinks BOTH chaindata and state-snapshots, with NO alias/gtron/ancient!
+		aliasGtron := filepath.Join(aliasDir, "gtron")
+		if err := os.MkdirAll(aliasGtron, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(chainDataDir(realDir), chainDataDir(aliasDir)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(stateSnapshotsDir(realDir), stateSnapshotsDir(aliasDir)); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := runCLI("snapshot", "upgrade-event-logs-v8", "--datadir", aliasDir, "--yes", "--json")
+		if err != nil {
+			t.Fatalf("alias dir fallback to resolved ancient failed: %v\n%s", err, out)
+		}
+		jsonStart := strings.Index(out, "{")
+		if jsonStart < 0 {
+			t.Fatalf("missing JSON in output: %s", out)
+		}
+		var upRes statesnapshots.EventLogV8UpgradeResult
+		if err := json.Unmarshal([]byte(out[jsonStart:]), &upRes); err != nil {
+			t.Fatalf("decode JSON: %v\n%s", err, out)
+		}
+		if upRes.Upgraded != 1 || upRes.DeletedFiles != 1 {
+			t.Fatalf("unexpected alias upgrade result: %+v", upRes)
+		}
+	})
+
+	t.Run("Item2_P1_06_And_P2_09_ColdRebuildEventLogsAndDerivedIndexes", func(t *testing.T) {
+		root := t.TempDir()
+		dataDir := filepath.Join(root, "datadir")
+		snapDir := filepath.Join(root, "snapshot")
+		toBlock := uint64(rawdb.SectionBloomBlockPerSection - 1)
+
+		// Build a full cold derived snapshot set (balance traces, section blooms,
+		// and V7 event logs) over [0, toBlock], with blocks stored in dataDir's Pebble.
+		memSrc := rawdb.NewMemoryChainDB()
+		seedCtx := makeSnapshotRestoreTestContext(t, []string{
+			"--datadir", dataDir,
+			"--dev",
+			"--witness.key", snapshotTestWitnessKey,
+		})
+		db, err := openPebbleDB(seedCtx, chainDataDir(dataDir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		block1, tx1Hash, _ := snapshotCmdBlockWithTx(t, 1)
+		for b := uint64(0); b <= toBlock; b++ {
+			blk := snapshotCmdBlock(b)
+			if b == 1 {
+				blk = block1
+			}
+			if err := rawdb.WriteBlock(memSrc, blk); err != nil {
+				_ = db.Close()
+				t.Fatal(err)
+			}
+			if err := rawdb.WriteBlock(db, blk); err != nil {
+				_ = db.Close()
+				t.Fatal(err)
+			}
+			if err := rawdb.WriteBlockBalanceTrace(memSrc, int64(b), &contractpb.BlockBalanceTrace{
+				BlockIdentifier: &contractpb.BlockBalanceTrace_BlockIdentifier{Number: int64(b)},
+				Timestamp:       int64(1000 + b),
+			}); err != nil {
+				_ = db.Close()
+				t.Fatal(err)
+			}
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteTransactionInfosByBlock(memSrc, 1, []*corepb.TransactionInfo{{
+			Id:          tx1Hash[:],
+			BlockNumber: 1,
+			Log: []*corepb.TransactionInfo_Log{{
+				Address: addr,
+				Topics:  [][]byte{topic[:]},
+				Data:    []byte{0x99},
+			}},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		bloomRow := snapshotCmdSectionBloomEncodedBit(t, 17)
+		if err := rawdb.WriteSectionBloom(memSrc, 0, 7, bloomRow); err != nil {
+			t.Fatal(err)
+		}
+
+		agg := statesnapshots.NewAggregator(snapDir)
+		if _, err := agg.BuildDerivedIndexes(memSrc, 0, toBlock, statesnapshots.AggregatorBuildDerivedOptions{
+			BalanceTraces:   true,
+			SectionBlooms:   true,
+			EventLogs:       true,
+			EventLogVersion: statesnapshots.EventLogSegmentV7Version,
+		}); err != nil {
+			t.Fatalf("seed derived snapshots: %v", err)
+		}
+		mSeed, err := statesnapshots.LoadProductionManifest(snapDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// P1-06: build-event-logs --from-cold --snapshot.event-log.version 8
+		// WITHOUT chaindata (empty detached datadir) MUST fail closed!
+		emptyDataDir := filepath.Join(root, "empty-datadir")
+		ctxDetachedV8 := makeSnapshotRestoreTestContext(t, []string{
+			"--datadir", emptyDataDir,
+			"--snapshot.dir", snapDir,
+			"--snapshot.from-block", "0",
+			"--snapshot.to-block", fmt.Sprintf("%d", toBlock),
+			"--snapshot.from-cold",
+			"--snapshot.event-log.version", "8",
+			"--dev",
+			"--witness.key", snapshotTestWitnessKey,
+		})
+		if err := snapshotBuildEventLogsCmd(ctxDetachedV8); err == nil || !strings.Contains(err.Error(), "TxHashResolver") {
+			t.Fatalf("P1-06 detached build-event-logs --from-cold V8 err = %v, want TxHashResolver error", err)
+		}
+		// With valid --datadir (complete chaindata), build-event-logs --from-cold V8 SUCCEEDS!
+		ctxBackedV8 := makeSnapshotRestoreTestContext(t, []string{
+			"--datadir", dataDir,
+			"--snapshot.dir", snapDir,
+			"--snapshot.from-block", "0",
+			"--snapshot.to-block", fmt.Sprintf("%d", toBlock),
+			"--snapshot.from-cold",
+			"--snapshot.event-log.version", "8",
+			"--dev",
+			"--witness.key", snapshotTestWitnessKey,
+		})
+		if err := snapshotBuildEventLogsCmd(ctxBackedV8); err != nil {
+			t.Fatalf("P1-06 datadir-backed build-event-logs --from-cold V8: %v", err)
+		}
+		mAfterV8, err := statesnapshots.LoadProductionManifest(snapDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mAfterV8.Generation <= mSeed.Generation {
+			t.Fatalf("expected generation bump after V8 cold build: before=%d after=%d", mSeed.Generation, mAfterV8.Generation)
+		}
+
+		// P2-09: Now active event-log segment is V8!
+		// Running build-derived-indexes --from-cold (default V6 writer) WITHOUT
+		// chaindata MUST fail closed BEFORE publishing balance traces or section
+		// blooms (manifest generation MUST stay unchanged)!
+		ctxDerivedNoDB := makeSnapshotRestoreTestContext(t, []string{
+			"--datadir", emptyDataDir,
+			"--snapshot.dir", snapDir,
+			"--snapshot.from-block", "0",
+			"--snapshot.to-block", fmt.Sprintf("%d", toBlock),
+			"--snapshot.from-cold",
+			"--dev",
+			"--witness.key", snapshotTestWitnessKey,
+		})
+		if err := snapshotBuildDerivedIndexesCmd(ctxDerivedNoDB); err == nil || !strings.Contains(err.Error(), "requires a txHash resolver") {
+			t.Fatalf("P2-09 detached build-derived-indexes --from-cold on V8 err = %v, want requires a txHash resolver", err)
+		}
+		mStillV8, err := statesnapshots.LoadProductionManifest(snapDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mStillV8.Generation != mAfterV8.Generation {
+			t.Fatalf("P2-09: manifest mutated (balance traces/section blooms published!) despite V8 preflight failure: before=%d after=%d", mAfterV8.Generation, mStillV8.Generation)
+		}
+
+		// P2-09: With complete --datadir chaindata, build-derived-indexes --from-cold
+		// SUCCEEDS and rematerializes V6 event logs + balance traces + section blooms!
+		ctxDerivedBacked := makeSnapshotRestoreTestContext(t, []string{
+			"--datadir", dataDir,
+			"--snapshot.dir", snapDir,
+			"--snapshot.from-block", "0",
+			"--snapshot.to-block", fmt.Sprintf("%d", toBlock),
+			"--snapshot.from-cold",
+			"--dev",
+			"--witness.key", snapshotTestWitnessKey,
+		})
+		if err := snapshotBuildDerivedIndexesCmd(ctxDerivedBacked); err != nil {
+			t.Fatalf("P2-09 datadir-backed build-derived-indexes --from-cold on V8: %v", err)
+		}
+		// Verify rematerialized V6 event log is readable WITHOUT a resolver and preserves tx1Hash!
+		mgr, err := statesnapshots.OpenManager(snapDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+		var rows []rawdb.EventLog
+		if err := mgr.IterateEventLogs(1, 1, rawdb.EventLogFilter{}, func(row rawdb.EventLog) (bool, error) {
+			rows = append(rows, row)
+			return true, nil
+		}); err != nil {
+			t.Fatalf("read rematerialized V6 event log without resolver: %v", err)
+		}
+		if len(rows) != 1 || rows[0].TxHash != tx1Hash {
+			t.Fatalf("rematerialized V6 rows = %+v, want tx1Hash=%x", rows, tx1Hash)
+		}
+	})
+}
+
+func TestSnapshotPass4EventLogV8Regressions(t *testing.T) {
+	runCLI := func(args ...string) (string, error) {
+		var buf bytes.Buffer
+		app := cli.NewApp()
+		app.Writer = &buf
+		app.ErrWriter = &buf
+		app.Commands = []*cli.Command{snapshotCommand()}
+		err := app.Run(append([]string{"gtron"}, args...))
+		return buf.String(), err
+	}
+
+	addr := []byte{0x41, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62, 0x63, 0x64}
+	topic := common.Hash{0xaa}
+
+	t.Run("P1_04_ColdRebuildReaderLockedToCanonicalResolvedDirThroughChainIdentity", func(t *testing.T) {
+		root := t.TempDir()
+		snapA := filepath.Join(root, "snapA")
+		snapB := filepath.Join(root, "snapB")
+		snapLink := filepath.Join(root, "snap-link")
+		toBlock := uint64(rawdb.SectionBloomBlockPerSection - 1)
+
+		if err := os.MkdirAll(snapB, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Seed snapA with valid derived indexes over [0, toBlock], leaving snapB EMPTY!
+		memSrc := rawdb.NewMemoryChainDB()
+		block1, tx1Hash, _ := snapshotCmdBlockWithTx(t, 1)
+		for b := uint64(0); b <= toBlock; b++ {
+			blk := snapshotCmdBlock(b)
+			if b == 1 {
+				blk = block1
+			}
+			if err := rawdb.WriteBlock(memSrc, blk); err != nil {
+				t.Fatal(err)
+			}
+			if err := rawdb.WriteBlockBalanceTrace(memSrc, int64(b), &contractpb.BlockBalanceTrace{
+				BlockIdentifier: &contractpb.BlockBalanceTrace_BlockIdentifier{Number: int64(b)},
+				Timestamp:       int64(2000 + b),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := rawdb.WriteTransactionInfosByBlock(memSrc, 1, []*corepb.TransactionInfo{{
+			Id:          tx1Hash[:],
+			BlockNumber: 1,
+			Log: []*corepb.TransactionInfo_Log{{
+				Address: addr,
+				Topics:  [][]byte{topic[:]},
+				Data:    []byte{0xaa},
+			}},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteSectionBloom(memSrc, 0, 9, snapshotCmdSectionBloomEncodedBit(t, 19)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := statesnapshots.NewAggregator(snapA).BuildDerivedIndexes(memSrc, 0, toBlock, statesnapshots.AggregatorBuildDerivedOptions{
+			BalanceTraces:   true,
+			SectionBlooms:   true,
+			EventLogs:       true,
+			EventLogVersion: statesnapshots.EventLogSegmentV7Version,
+		}); err != nil {
+			t.Fatalf("seed snapA: %v", err)
+		}
+		if err := os.Symlink(snapA, snapLink); err != nil {
+			t.Fatal(err)
+		}
+
+		// Retarget snapLink -> snapB AFTER snapA's migration lock is acquired
+		// and BEFORE opening the operational Manager! The command MUST:
+		//   1. Hold snapA/.history-reference-migration.lock
+		//   2. Read and publish strictly within canonical snapA (never escaping to empty snapB)
+		//   3. Write chain identity into snapA (not snapB) while locked!
+		prevHook := testAfterColdRebuildLockHook
+		defer func() { testAfterColdRebuildLockHook = prevHook }()
+
+		for _, tc := range []struct {
+			name string
+			run  func(ctx *cli.Context) error
+		}{
+			{name: "build-event-logs", run: snapshotBuildEventLogsCmd},
+			{name: "build-derived-indexes", run: snapshotBuildDerivedIndexesCmd},
+		} {
+			// Reset snapLink -> snapA before each subcase.
+			_ = os.Remove(snapLink)
+			if err := os.Symlink(snapA, snapLink); err != nil {
+				t.Fatal(err)
+			}
+			hookFired := false
+			lockObservedHeld := false
+			testAfterColdRebuildLockHook = func(suppliedDir, resolvedDir string) {
+				hookFired = true
+				probe := flock.New(filepath.Join(resolvedDir, ".history-reference-migration.lock"))
+				locked, lErr := probe.TryLock()
+				if lErr == nil && !locked {
+					lockObservedHeld = true
+				} else if locked {
+					_ = probe.Unlock()
+				}
+				_ = os.Remove(snapLink)
+				_ = os.Symlink(snapB, snapLink)
+			}
+			ctx := makeSnapshotRestoreTestContext(t, []string{
+				"--datadir", filepath.Join(root, "empty-datadir"),
+				"--snapshot.dir", snapLink,
+				"--snapshot.from-block", "0",
+				"--snapshot.to-block", fmt.Sprintf("%d", toBlock),
+				"--snapshot.from-cold",
+				"--dev",
+				"--witness.key", snapshotTestWitnessKey,
+			})
+			if err := tc.run(ctx); err != nil {
+				t.Fatalf("P1-04 %s escaped locked snapA after symlink retarget: %v", tc.name, err)
+			}
+			if !hookFired || !lockObservedHeld {
+				t.Fatalf("P1-04 %s hookFired=%v lockObservedHeld=%v, want both true", tc.name, hookFired, lockObservedHeld)
+			}
+			// snapB MUST remain completely untouched (no manifest.json)!
+			if _, statErr := os.Stat(filepath.Join(snapB, statesnapshots.ManifestFile)); !os.IsNotExist(statErr) {
+				t.Fatalf("P1-04 %s erroneously wrote into retargeted snapB: statErr=%v", tc.name, statErr)
+			}
+			// snapA MUST have chain identity populated!
+			mA, err := statesnapshots.LoadProductionManifest(snapA)
+			if err != nil || mA.Chain == nil {
+				t.Fatalf("P1-04 %s snapA manifest/chain missing: m=%+v err=%v", tc.name, mA, err)
+			}
+		}
+	})
+
+	t.Run("P2_04_OfflineResolverUsesChainFreezerSnapshotsViaFallbackAncientReader", func(t *testing.T) {
+		root := t.TempDir()
+		dataDir := filepath.Join(root, "datadir")
+		snapDir := stateSnapshotsDir(dataDir)
+
+		// 1) Create empty hot Pebble chaindata (NO block bodies!) and empty local
+		//    ancient freezer (NO block bodies!).
+		seedCtx := makeSnapshotRestoreTestContext(t, []string{
+			"--datadir", dataDir,
+			"--dev",
+			"--witness.key", snapshotTestWitnessKey,
+		})
+		db, err := openPebbleDB(seedCtx, chainDataDir(dataDir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		emptyLocalFz := openSnapshotCmdFreezer(t, ancientDataDir(dataDir))
+		if err := emptyLocalFz.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// 2) Populate blocks [0..10] in a temporary source freezer, export them
+		//    into a chain-freezer snapshot segment inside snapDir, then remove
+		//    the temp source freezer so blocks exist ONLY in snapDir's
+		//    chain-freezer snapshot!
+		memSrc := rawdb.NewMemoryChainDB()
+		tmpFzDir := filepath.Join(root, "tmp-src-ancient")
+		tmpFz := openSnapshotCmdFreezer(t, tmpFzDir)
+		var fzRows []snapshotCmdFreezerRow
+		genesisBlk := snapshotCmdBlock(0)
+		fzRows = append(fzRows, snapshotCmdFreezerRow{block: genesisBlk, txInfosRaw: snapshotCmdTxInfoRawForBlock(t, genesisBlk)})
+		wantTxHashes := make(map[uint64]common.Hash)
+		for h := uint64(1); h <= 10; h++ {
+			blk, txHash, _ := snapshotCmdBlockWithTx(t, h)
+			wantTxHashes[h] = txHash
+			fzRows = append(fzRows, snapshotCmdFreezerRow{block: blk, txInfosRaw: snapshotCmdTxInfoRawForBlock(t, blk)})
+			if err := rawdb.WriteBlock(memSrc, blk); err != nil {
+				_ = tmpFz.Close()
+				t.Fatal(err)
+			}
+			if err := rawdb.WriteTransactionInfosByBlock(memSrc, h, []*corepb.TransactionInfo{{
+				Id:          txHash[:],
+				BlockNumber: int64(h),
+				Log: []*corepb.TransactionInfo_Log{{
+					Address: addr,
+					Topics:  [][]byte{topic[:]},
+					Data:    []byte{byte(h)},
+				}},
+			}}); err != nil {
+				_ = tmpFz.Close()
+				t.Fatal(err)
+			}
+		}
+		appendSnapshotCmdFreezerRows(t, tmpFz, fzRows)
+
+		freezerRef, err := statesnapshots.BuildChainFreezerSegmentFromAncient(rawdb.NewFreezerReader(tmpFz), snapDir, "", 0, 10)
+		if err != nil {
+			_ = tmpFz.Close()
+			t.Fatalf("BuildChainFreezerSegmentFromAncient: %v", err)
+		}
+		freezerIdxRef, err := statesnapshots.BuildChainIndexSegmentFromChainFreezerSegment(snapDir, freezerRef, "")
+		if err != nil {
+			_ = tmpFz.Close()
+			t.Fatalf("BuildChainIndexSegmentFromChainFreezerSegment: %v", err)
+		}
+		if err := tmpFz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(tmpFzDir); err != nil {
+			t.Fatal(err)
+		}
+
+		// Publish the chain-freezer snapshot into snapDir, then build a V7
+		// event-log segment [1..10] into snapDir alongside it!
+		if err := statesnapshots.PublishManifest(snapDir, statesnapshots.NewManifest(1, 1, []statesnapshots.SegmentRef{freezerRef, freezerIdxRef})); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := statesnapshots.NewAggregator(snapDir).BuildEventLogsWithBuildOptions(memSrc, 1, 10, statesnapshots.EventLogBuildOptions{
+			Version: statesnapshots.EventLogSegmentV7Version,
+		}); err != nil {
+			t.Fatalf("build V7 event logs alongside chain-freezer snapshot: %v", err)
+		}
+
+		// 3) Offline destructive V8 upgrade MUST resolve blocks [1..10] from
+		//    snapDir's chain-freezer snapshot via NewFallbackAncientReader!
+		upOut, err := runCLI("snapshot", "upgrade-event-logs-v8", "--datadir", dataDir, "--yes", "--json")
+		if err != nil {
+			t.Fatalf("P2-04 upgrade-event-logs-v8 with chain-freezer snapshot fallback failed: %v\n%s", err, upOut)
+		}
+		jsonStart := strings.Index(upOut, "{")
+		if jsonStart < 0 {
+			t.Fatalf("missing JSON in output: %s", upOut)
+		}
+		var upRes statesnapshots.EventLogV8UpgradeResult
+		if err := json.Unmarshal([]byte(upOut[jsonStart:]), &upRes); err != nil {
+			t.Fatalf("decode JSON: %v\n%s", err, upOut)
+		}
+		if upRes.Upgraded != 1 || upRes.DeletedFiles != 1 {
+			t.Fatalf("P2-04 unexpected upgrade result: %+v", upRes)
+		}
+
+		// 4) Offline cold V8 -> V6 rebuild MUST ALSO hydrate V8 from snapDir's
+		//    chain-freezer snapshot and restore exact canonical txHashes!
+		ctxRebuildV6 := makeSnapshotRestoreTestContext(t, []string{
+			"--datadir", dataDir,
+			"--snapshot.from-block", "1",
+			"--snapshot.to-block", "10",
+			"--snapshot.from-cold",
+			"--snapshot.event-log.version", "6",
+			"--dev",
+			"--witness.key", snapshotTestWitnessKey,
+		})
+		if err := snapshotBuildEventLogsCmd(ctxRebuildV6); err != nil {
+			t.Fatalf("P2-04 build-event-logs --from-cold V8->V6 with chain-freezer fallback failed: %v", err)
+		}
+		mgr, err := statesnapshots.OpenManager(snapDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+		var gotCount uint64
+		if err := mgr.IterateEventLogs(1, 10, statesnapshots.EventLogFilter{}, func(row statesnapshots.EventLog) (bool, error) {
+			gotCount++
+			if row.TxHash != wantTxHashes[row.BlockNum] {
+				return false, fmt.Errorf("block %d txHash mismatch: got %x want %x", row.BlockNum, row.TxHash, wantTxHashes[row.BlockNum])
+			}
+			return true, nil
+		}); err != nil || gotCount != 10 {
+			t.Fatalf("P2-04 read rebuilt V6 without resolver: count=%d err=%v", gotCount, err)
+		}
+	})
+}

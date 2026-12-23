@@ -56,6 +56,7 @@ func (m *Manager) PinHistoryReadView() (*Manager, func(), error) {
 		pinned.onTxRangeSegmentProbe = m.onTxRangeSegmentProbe
 		pinned.eventCanonicalVerifier = m.eventCanonicalVerifier
 		pinned.eventCanonicalScope = m.eventCanonicalScope
+		pinned.eventLogTxHashResolver = m.eventLogTxHashResolver
 	}()
 	transferred = true
 	return pinned, release, nil

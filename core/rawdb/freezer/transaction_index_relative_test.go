@@ -21,7 +21,7 @@ func TestRelativeTransactionIndexWidthsAndFallback(t *testing.T) {
 		start := uint64(90_000_000)
 		var hashes [][32]byte
 		var locations []uint64
-		res, err := BuildTransactionIndexRun(path, TransactionIndexBuildOptions{StartBlock: start, EndBlock: start + 8192, PrefixBits: 8, Iterate: func(yield func(TransactionIndexEntry) error) error {
+		res, err := buildTransactionIndexRunWithVersion(path, TransactionIndexBuildOptions{StartBlock: start, EndBlock: start + 8192, PrefixBits: 8, Iterate: func(yield func(TransactionIndexEntry) error) error {
 			for i := uint64(0); i < 100; i++ {
 				h := syntheticTransactionIndexHash(7, i<<8, i, 8)
 				loc := transactionLocationMarker | ((start + i*80) << 16) | 65535
@@ -35,7 +35,7 @@ func TestRelativeTransactionIndexWidthsAndFallback(t *testing.T) {
 				}
 			}
 			return nil
-		}})
+		}}, transactionIndexVersionV3)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -153,7 +153,19 @@ func TestRelativeTransactionIndexPinnedCorpus(t *testing.T) {
 			if e != nil || f != nil || !bytes.Equal(b, d) {
 				t.Fatal("bucket differs", ref.File, prefix, e, f)
 			}
-			if source.version < transactionIndexVersionV3 && candidate.version == transactionIndexVersionV3 {
+			if source.version < transactionIndexVersionV4 && candidate.version == transactionIndexVersionV4 {
+				if len(a) != len(c) {
+					t.Fatal("fingerprint length differs", ref.File, prefix, len(a), len(c))
+				}
+				mask := ^((uint64(1) << (16 + source.prefixBits)) - 1)
+				for i := 0; i < len(a); i += 8 {
+					gotSrc := binary.BigEndian.Uint64(a[i:i+8]) & mask
+					gotCand := binary.BigEndian.Uint64(c[i:i+8])
+					if gotSrc != gotCand {
+						t.Fatal("masked v4 fingerprint differs", ref.File, prefix, i/8, gotSrc, gotCand)
+					}
+				}
+			} else if source.version < transactionIndexVersionV3 && candidate.version == transactionIndexVersionV3 {
 				if len(a) != len(c) {
 					t.Fatal("fingerprint length differs", ref.File, prefix, len(a), len(c))
 				}

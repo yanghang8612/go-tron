@@ -50,27 +50,29 @@ func releaseTransactionIndexBucketBuf(bufPtr *[]byte) {
 }
 
 const (
-	transactionIndexMagic                = "gtxi0001"
-	transactionIndexVersionV2            = uint32(2)
-	transactionIndexVersionV3            = uint32(3)
-	transactionIndexVersion              = transactionIndexVersionV3
-	transactionIndexHeaderSize           = uint32(128)
-	transactionIndexBucketHeaderSize     = uint64(16)
-	transactionIndexV3BucketHeaderSize   = uint64(8)
-	transactionIndexDefaultPrefixBits    = uint32(20)
-	transactionIndexFingerprintBits      = uint32(64)
-	transactionIndexMinPrefixBits        = uint32(8)
-	transactionIndexMaxPrefixBits        = uint32(24)
-	transactionIndexAdaptiveMinBits      = uint32(12)
-	transactionIndexTargetBucketRows     = uint64(64)
-	transactionIndexMaxBucketRows        = uint64(1 << 20)
-	transactionIndexDirectoryEntryBytes  = uint64(8)
-	transactionIndexV3RawLocationOrdBits = uint32(31)
-	transactionIndexV3MaxPackedBlockBits = uint32(47)
-	transactionIndexV3MaxPackedOrdBits   = uint32(16)
-	transactionIndexV3RowsMask           = uint32((1 << 21) - 1)
-	transactionLocationMarker            = uint64(1) << 63
-	transactionLocationOrdinalBits       = uint64(16)
+	transactionIndexMagic                  = "gtxi0001"
+	transactionIndexVersionV2              = uint32(2)
+	transactionIndexVersionV3              = uint32(3)
+	transactionIndexVersionV4              = uint32(4)
+	transactionIndexVersion                = transactionIndexVersionV4
+	transactionIndexHeaderSize             = uint32(128)
+	transactionIndexBucketHeaderSize       = uint64(16)
+	transactionIndexV3BucketHeaderSize     = uint64(8)
+	transactionIndexDefaultPrefixBits      = uint32(20)
+	transactionIndexFingerprintBits        = uint32(64)
+	transactionIndexV4TotalFingerprintBits = uint32(48)
+	transactionIndexMinPrefixBits          = uint32(8)
+	transactionIndexMaxPrefixBits          = uint32(24)
+	transactionIndexAdaptiveMinBits        = uint32(12)
+	transactionIndexTargetBucketRows       = uint64(64)
+	transactionIndexMaxBucketRows          = uint64(1 << 20)
+	transactionIndexDirectoryEntryBytes    = uint64(8)
+	transactionIndexV3RawLocationOrdBits   = uint32(31)
+	transactionIndexV3MaxPackedBlockBits   = uint32(47)
+	transactionIndexV3MaxPackedOrdBits     = uint32(16)
+	transactionIndexV3RowsMask             = uint32((1 << 21) - 1)
+	transactionLocationMarker              = uint64(1) << 63
+	transactionLocationOrdinalBits         = uint64(16)
 )
 
 var transactionIndexCRC = crc32.MakeTable(crc32.Castagnoli)
@@ -181,7 +183,7 @@ func BuildTransactionIndexRun(path string, opts TransactionIndexBuildOptions) (T
 
 func buildTransactionIndexRunWithVersion(path string, opts TransactionIndexBuildOptions, version uint32) (TransactionIndexBuildResult, error) {
 	var result TransactionIndexBuildResult
-	if version != transactionIndexVersionV2 && version != transactionIndexVersionV3 {
+	if version != transactionIndexVersionV2 && version != transactionIndexVersionV3 && version != transactionIndexVersionV4 {
 		return result, fmt.Errorf("transaction index: unsupported build version %d", version)
 	}
 	if opts.Context == nil {
@@ -204,7 +206,9 @@ func buildTransactionIndexRunWithVersion(path string, opts TransactionIndexBuild
 		return result, fmt.Errorf("transaction index: prefix bits %d outside [%d,%d]", prefixBits, transactionIndexMinPrefixBits, transactionIndexMaxPrefixBits)
 	}
 	fingerprintBits := transactionIndexFingerprintBits
-	if version == transactionIndexVersionV3 {
+	if version == transactionIndexVersionV4 {
+		fingerprintBits = transactionIndexV4TotalFingerprintBits - prefixBits
+	} else if version == transactionIndexVersionV3 {
 		fingerprintBits = uint32(64) - prefixBits
 	}
 	if _, err := os.Stat(path); err == nil {
@@ -260,7 +264,13 @@ func buildTransactionIndexRunWithVersion(path string, opts TransactionIndexBuild
 			directory[nextDirectory] = cursor
 			nextDirectory++
 		}
-		if version == transactionIndexVersionV3 {
+		if version == transactionIndexVersionV4 {
+			var err error
+			bucketData, err = encodeV4Bucket(bucketData, fingerprints, locations, opts.StartBlock, fingerprintBits)
+			if err != nil {
+				return err
+			}
+		} else if version == transactionIndexVersionV3 {
 			rawLoc := false
 			var maxRelBlock, maxOrdinal uint64
 			for _, loc := range locations {
@@ -495,7 +505,7 @@ func OpenTransactionIndexRun(path string) (*TransactionIndexRun, error) {
 		return fail(fmt.Errorf("transaction index header: %w", err))
 	}
 	version := binary.BigEndian.Uint32(header[8:12])
-	if string(header[:8]) != transactionIndexMagic || (version != 1 && version != transactionIndexVersionV2 && version != transactionIndexVersionV3) {
+	if string(header[:8]) != transactionIndexMagic || (version != 1 && version != transactionIndexVersionV2 && version != transactionIndexVersionV3 && version != transactionIndexVersionV4) {
 		return fail(errors.New("transaction index: unsupported magic or version"))
 	}
 	if binary.BigEndian.Uint32(header[12:16]) != transactionIndexHeaderSize {
@@ -516,7 +526,11 @@ func OpenTransactionIndexRun(path string) (*TransactionIndexRun, error) {
 	if prefixBits < transactionIndexMinPrefixBits || prefixBits > transactionIndexMaxPrefixBits {
 		return fail(errors.New("transaction index: unsupported directory or fingerprint width"))
 	}
-	if version == transactionIndexVersionV3 {
+	if version == transactionIndexVersionV4 {
+		if fpBits != transactionIndexV4TotalFingerprintBits-prefixBits {
+			return fail(errors.New("transaction index: unsupported directory or fingerprint width"))
+		}
+	} else if version == transactionIndexVersionV3 {
 		if fpBits != uint32(64)-prefixBits {
 			return fail(errors.New("transaction index: unsupported directory or fingerprint width"))
 		}
@@ -668,7 +682,7 @@ func (r *TransactionIndexRun) bucketBounds(prefix uint32) (uint64, uint64, error
 }
 
 func (r *TransactionIndexRun) bucketHeaderSize() uint64 {
-	if r.version == transactionIndexVersionV3 {
+	if r.version == transactionIndexVersionV3 || r.version == transactionIndexVersionV4 {
 		return transactionIndexV3BucketHeaderSize
 	}
 	return transactionIndexBucketHeaderSize
@@ -684,6 +698,25 @@ func (r *TransactionIndexRun) CoversBlock(number uint64) bool {
 func (r *TransactionIndexRun) Candidates(hash [32]byte) ([]uint64, error) {
 	if r == nil || r.file == nil {
 		return nil, errors.New("transaction index: closed reader")
+	}
+	if r.version == transactionIndexVersionV4 {
+		prefix, suffix := transactionIndexV4PrefixSuffix(hash, r.prefixBits)
+		bufPtr, locData, first, last, blockBits, ordBits, err := r.searchEncodedV4BucketPooled(prefix, suffix)
+		if bufPtr != nil {
+			defer releaseTransactionIndexBucketBuf(bufPtr)
+		}
+		if err != nil || first >= last {
+			return nil, err
+		}
+		result := make([]uint64, last-first)
+		for i := range result {
+			location, err := r.decodeV3Location(locData, first+i, blockBits, ordBits)
+			if err != nil {
+				return nil, err
+			}
+			result[i] = location
+		}
+		return result, nil
 	}
 	if r.version == transactionIndexVersionV3 {
 		prefix, suffix := transactionIndexV3PrefixSuffix(hash, r.prefixBits)
@@ -1054,7 +1087,9 @@ func visitTransactionIndexEntriesWithVersion(iterate TransactionIndexIterator, p
 		seen = true
 		var prefix uint32
 		var fingerprint uint64
-		if version == transactionIndexVersionV3 {
+		if version == transactionIndexVersionV4 {
+			prefix, fingerprint = transactionIndexV4PrefixSuffix(entry.Hash, prefixBits)
+		} else if version == transactionIndexVersionV3 {
 			prefix, fingerprint = transactionIndexV3PrefixSuffix(entry.Hash, prefixBits)
 		} else {
 			prefix, fingerprint = transactionIndexPrefixFingerprint(entry.Hash, prefixBits)
@@ -1175,6 +1210,24 @@ func (r *TransactionIndexRun) readBucket(prefix uint32) ([]byte, []byte, error) 
 }
 
 func (r *TransactionIndexRun) readBucketBounds(start, end uint64) ([]byte, []byte, error) {
+	if r.version == transactionIndexVersionV4 {
+		suffixes, locData, blockBits, ordBits, err := r.readEncodedV4BucketBounds(start, end)
+		if err != nil || len(suffixes) == 0 {
+			return nil, nil, err
+		}
+		rows := len(suffixes)
+		fps := make([]byte, rows*8)
+		locations := make([]byte, rows*8)
+		for i, suffix := range suffixes {
+			binary.BigEndian.PutUint64(fps[i*8:], (suffix<<16)<<r.prefixBits)
+			location, err := r.decodeV3Location(locData, i, blockBits, ordBits)
+			if err != nil {
+				return nil, nil, err
+			}
+			binary.BigEndian.PutUint64(locations[i*8:], location)
+		}
+		return fps, locations, nil
+	}
 	if r.version == transactionIndexVersionV3 {
 		fpData, locData, rows, blockBits, ordBits, err := r.readEncodedV3BucketBounds(start, end)
 		if err != nil || rows == 0 {

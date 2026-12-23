@@ -266,6 +266,12 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 	if canonErr != nil {
 		canonRoot = filepath.Clean(dir)
 	}
+	unverifiedRetained, urErr := loadEventLogV8UnverifiedRetained(canonRoot)
+	if urErr != nil {
+		result.Deferred = retiredMetadataDeferredSnapshotRoot
+		result.Next = cursor
+		return result, nil
+	}
 	missingByPath := make(map[string]bool, len(chunks))
 	parentsByPath := make(map[string][]string, len(chunks))
 	physPathByRel := make(map[string]string)
@@ -274,6 +280,11 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 	probeMissingWithParents := func(relPath string) (bool, []string, error) {
 		if relPath == "" {
 			return false, nil, nil
+		}
+		if len(unverifiedRetained) > 0 {
+			if _, protected := unverifiedRetained[filepath.ToSlash(filepath.Clean(relPath))]; protected {
+				return false, nil, nil
+			}
 		}
 		if missingByPath[relPath] {
 			return true, parentsByPath[relPath], nil

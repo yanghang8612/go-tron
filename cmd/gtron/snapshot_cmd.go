@@ -186,7 +186,7 @@ var (
 	}
 	snapshotEventLogVersionFlag = &cli.UintFlag{
 		Name:    "snapshot.event-log.version",
-		Usage:   "Main event-log snapshot writer version: 2 (legacy), 4 (topic-deduplicated dictionary + framed Zstd), 5 (compressed row/lookup + bloom sidecar), 6 (unified 32B topic dictionary + Zstd-framed/chunked postings + bloom sidecar), or 7 (columnar 2048-row frames + 128 KiB compact-word Zstd-Better payloads + unified topic lookup)",
+		Usage:   "Main event-log snapshot writer version: 2 (legacy), 4 (topic-deduplicated dictionary + framed Zstd), 5 (compressed row/lookup + bloom sidecar), 6 (unified 32B topic dictionary + Zstd-framed/chunked postings + bloom sidecar), 7 (columnar 2048-row frames + 128 KiB compact-word Zstd-Better payloads + unified topic lookup), or 8 (txDict-free V7; resolves txHash on read from ancient/v2/bodies)",
 		Value:   statesnapshots.EventLogSegmentV6Version,
 		EnvVars: []string{"GTRON_SNAPSHOT_EVENT_LOG_VERSION"},
 	}
@@ -245,6 +245,15 @@ var (
 		Name:  "min-savings-percent",
 		Usage: "Minimum required accessor byte reduction percentage before publishing V12",
 		Value: 1,
+	}
+	snapshotEventLogV8WorkersFlag = &cli.IntFlag{
+		Name:  "workers",
+		Usage: "Parallel worker goroutines for V8 event-log upgrades (default 4, max 16)",
+		Value: 4,
+	}
+	snapshotEventLogV8MaxSegmentsFlag = &cli.IntFlag{
+		Name:  "max-segments",
+		Usage: "Maximum eligible <V8 event-log segments to upgrade in this run (0 = all)",
 	}
 	snapshotEventLogCompactTargetBlocksFlag = &cli.Uint64Flag{
 		Name:  "target-blocks",
@@ -648,6 +657,22 @@ func snapshotCommand() *cli.Command {
 					snapshotHistoryMigrateJSONFlag,
 				},
 				Action: snapshotCompactEventLogsCmd,
+			},
+			{
+				Name:        "upgrade-event-logs-v8",
+				Usage:       "Upgrade active <V8 event-log segments into txDict-free V8 segments in parallel batches",
+				Description: "Default is a read-only dry-run inventory (or when --dry-run is set). Pass --yes with gtron stopped to fast-transcode V6/V7 segments (and upgrade older V2/V4/V5 segments) to txDict-free V8 in bounded parallel batches, verify every output, atomically update manifest.json, and unlink obsolete replaced files unless --retain-obsolete is set.",
+				Flags: []cli.Flag{
+					dataDirFlag,
+					snapshotDirFlag,
+					snapshotEventLogV8WorkersFlag,
+					snapshotEventLogV8MaxSegmentsFlag,
+					snapshotEventLogCompactRetainFlag,
+					snapshotEventLogCompactDryRunFlag,
+					snapshotHistoryMigrateYesFlag,
+					snapshotHistoryMigrateJSONFlag,
+				},
+				Action: snapshotUpgradeEventLogsV8Cmd,
 			},
 			{
 				Name:        "upgrade-history-accessors-v12",
@@ -1505,7 +1530,43 @@ func snapshotBuildSectionBloomsCmd(ctx *cli.Context) error {
 	return nil
 }
 
-func snapshotBuildEventLogsCmd(ctx *cli.Context) error {
+var testAfterColdRebuildLockHook func(suppliedDir, resolvedDir string)
+
+// openOfflineEventLogTxHashResolver builds a read-only EventLogTxHashResolver
+// backed by lockedKV, the resolved local ancient/ freezer, and any chain-freezer
+// snapshots registered in resolvedDir (matching cmd/gtron/main.go via
+// rawdb.NewFallbackAncientReader).
+func openOfflineEventLogTxHashResolver(lockedKV ethdb.KeyValueStore, lockedChainPath, resolvedDir, opName string) (statesnapshots.EventLogTxHashResolver, func() error, error) {
+	if lockedKV == nil {
+		return nil, func() error { return nil }, nil
+	}
+	ancientPath := resolveOfflineAncientPath(lockedChainPath, resolvedDir)
+	ancientReader, closeAncient, err := openReadOnlyAncientReaderAtPath(ancientPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s open ancient freezer %q: %w", opName, ancientPath, err)
+	}
+	var snapMgr *statesnapshots.Manager
+	if resolvedDir != "" {
+		snapMgr, err = statesnapshots.OpenManager(resolvedDir)
+		if err != nil {
+			closeAncient()
+			return nil, nil, fmt.Errorf("%s open snapshot chain-freezer fallback %q: %w", opName, resolvedDir, err)
+		}
+		ancientReader = rawdb.NewFallbackAncientReader(ancientReader, snapMgr)
+	}
+	chainDB := rawdb.NewChainDB(lockedKV, ancientReader)
+	cleanup := func() error {
+		var closeErr error
+		if snapMgr != nil {
+			closeErr = snapMgr.Close()
+		}
+		closeAncient()
+		return closeErr
+	}
+	return statesnapshots.NewChainDBEventLogTxHashResolver(chainDB), cleanup, nil
+}
+
+func snapshotBuildEventLogsCmd(ctx *cli.Context) (retErr error) {
 	cfg := makeConfig(ctx)
 	if !ctx.IsSet("snapshot.to-block") {
 		return errors.New("snapshot event log build requires --snapshot.to-block")
@@ -1534,18 +1595,48 @@ func snapshotBuildEventLogsCmd(ctx *cli.Context) error {
 	}
 	var result *statesnapshots.AggregatorBuildResult
 	if ctx.Bool("snapshot.from-cold") {
-		mgr, err := statesnapshots.OpenManager(dir)
+		if _, statErr := os.Stat(dir); os.IsNotExist(statErr) {
+			return fmt.Errorf("snapshot cold event-log build requires verified cold coverage over [%d,%d]", fromBlock, toBlock)
+		}
+		resolvedDir, _, lockedKV, lockedChainPath, unlock, err := acquireOfflineSnapshotMigrationLocksWithChainDB(ctx, dir, "offline cold event-log rebuild")
 		if err != nil {
 			return err
 		}
+		defer func() { retErr = errors.Join(retErr, unlock()) }()
+		if hook := testAfterColdRebuildLockHook; hook != nil {
+			hook(dir, resolvedDir)
+		}
+		// P1-04: Open reader Manager and Aggregator strictly against canonical
+		// locked resolvedDir AFTER acquiring migration locks, holding locks all
+		// the way through ensureSnapshotManifestChainIdentity.
+		mgr, err := statesnapshots.OpenManager(resolvedDir)
+		if err != nil {
+			return err
+		}
+		defer mgr.Close()
 		if err := requireSnapshotColdCoverage("event-log", fromBlock, toBlock, mgr.EventLogRangeCovered); err != nil {
 			return err
 		}
-		result, err = statesnapshots.NewAggregator(dir).BuildEventLogsFromReaderWithBuildOptions(mgr, fromBlock, toBlock, statesnapshots.EventLogBuildOptions{Version: eventLogVersion, ETL: etlOpts})
+		txHashResolver, closeResolver, err := openOfflineEventLogTxHashResolver(lockedKV, lockedChainPath, resolvedDir, "offline cold event-log rebuild")
 		if err != nil {
 			return err
 		}
-		if err := ensureSnapshotManifestChainIdentity(dir, identity); err != nil {
+		defer func() { retErr = errors.Join(retErr, closeResolver()) }()
+		if txHashResolver != nil {
+			mgr.SetEventLogTxHashResolver(txHashResolver)
+		}
+		if err := statesnapshots.PreflightColdEventLogRebuild(resolvedDir, fromBlock, toBlock, eventLogVersion, txHashResolver); err != nil {
+			return err
+		}
+		result, err = statesnapshots.NewAggregator(resolvedDir).BuildEventLogsFromReaderWithBuildOptions(mgr, fromBlock, toBlock, statesnapshots.EventLogBuildOptions{
+			Version:        eventLogVersion,
+			ETL:            etlOpts,
+			TxHashResolver: txHashResolver,
+		})
+		if err != nil {
+			return err
+		}
+		if err := ensureSnapshotManifestChainIdentity(resolvedDir, identity); err != nil {
 			return err
 		}
 		printSnapshotBuildResult("Event log snapshot built", fromBlock, toBlock, result)
@@ -1590,7 +1681,7 @@ func snapshotBuildEventLogsCmd(ctx *cli.Context) error {
 	return nil
 }
 
-func snapshotBuildDerivedIndexesCmd(ctx *cli.Context) error {
+func snapshotBuildDerivedIndexesCmd(ctx *cli.Context) (retErr error) {
 	cfg := makeConfig(ctx)
 	if !ctx.IsSet("snapshot.to-block") {
 		return errors.New("snapshot derived index build requires --snapshot.to-block")
@@ -1618,11 +1709,24 @@ func snapshotBuildDerivedIndexesCmd(ctx *cli.Context) error {
 		return err
 	}
 	if ctx.Bool("snapshot.from-cold") {
-		result, err := snapshotBuildDerivedIndexesFromCold(dir, fromBlock, toBlock, eventLogVersion, etlOpts)
+		if _, statErr := os.Stat(dir); os.IsNotExist(statErr) {
+			return fmt.Errorf("snapshot cold balance-trace build requires verified cold coverage over [%d,%d]", fromBlock, toBlock)
+		}
+		resolvedDir, _, lockedKV, lockedChainPath, unlock, err := acquireOfflineSnapshotMigrationLocksWithChainDB(ctx, dir, "offline cold derived index rebuild")
 		if err != nil {
 			return err
 		}
-		if err := ensureSnapshotManifestChainIdentity(dir, identity); err != nil {
+		// P1-04: Hold offline migration locks all the way through
+		// ensureSnapshotManifestChainIdentity on canonical resolvedDir.
+		defer func() { retErr = errors.Join(retErr, unlock()) }()
+		if hook := testAfterColdRebuildLockHook; hook != nil {
+			hook(dir, resolvedDir)
+		}
+		result, err := snapshotBuildDerivedIndexesFromCold(resolvedDir, lockedKV, lockedChainPath, fromBlock, toBlock, eventLogVersion, etlOpts)
+		if err != nil {
+			return err
+		}
+		if err := ensureSnapshotManifestChainIdentity(resolvedDir, identity); err != nil {
 			return err
 		}
 		printSnapshotBuildResult("Derived snapshot indexes built", fromBlock, toBlock, result)
@@ -1691,11 +1795,12 @@ func snapshotBuildDerivedIndexesCmd(ctx *cli.Context) error {
 	return nil
 }
 
-func snapshotBuildDerivedIndexesFromCold(dir string, fromBlock, toBlock uint64, eventLogVersion uint32, etlOpts statesnapshots.RestoreETLOptions) (*statesnapshots.AggregatorBuildResult, error) {
-	mgr, err := statesnapshots.OpenManager(dir)
+func snapshotBuildDerivedIndexesFromCold(resolvedDir string, lockedKV ethdb.KeyValueStore, lockedChainPath string, fromBlock, toBlock uint64, eventLogVersion uint32, etlOpts statesnapshots.RestoreETLOptions) (res *statesnapshots.AggregatorBuildResult, retErr error) {
+	mgr, err := statesnapshots.OpenManager(resolvedDir)
 	if err != nil {
 		return nil, err
 	}
+	defer mgr.Close()
 	if err := requireSnapshotColdCoverage("balance-trace", fromBlock, toBlock, mgr.BalanceTraceRangeCovered); err != nil {
 		return nil, err
 	}
@@ -1706,17 +1811,37 @@ func snapshotBuildDerivedIndexesFromCold(dir string, fromBlock, toBlock uint64, 
 		return nil, err
 	}
 
-	aggregator := statesnapshots.NewAggregator(dir)
+	txHashResolver, closeResolver, err := openOfflineEventLogTxHashResolver(lockedKV, lockedChainPath, resolvedDir, "offline cold derived index rebuild")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { retErr = errors.Join(retErr, closeResolver()) }()
+	if txHashResolver != nil {
+		mgr.SetEventLogTxHashResolver(txHashResolver)
+	}
+	// Preflight V8 rebuild/replacement preconditions BEFORE building or
+	// publishing ANY derived dataset (balance traces, section blooms, event logs).
+	if err := statesnapshots.PreflightColdEventLogRebuild(resolvedDir, fromBlock, toBlock, eventLogVersion, txHashResolver); err != nil {
+		return nil, err
+	}
+
+	aggregator := statesnapshots.NewAggregator(resolvedDir)
 	combined := &statesnapshots.AggregatorBuildResult{}
+	// Build event logs FIRST so missing block bodies for V8 hydration or pre-V8
+	// recoverability fail closed BEFORE publishing balance traces or section blooms.
 	for _, build := range []func() (*statesnapshots.AggregatorBuildResult, error){
+		func() (*statesnapshots.AggregatorBuildResult, error) {
+			return aggregator.BuildEventLogsFromReaderWithBuildOptions(mgr, fromBlock, toBlock, statesnapshots.EventLogBuildOptions{
+				Version:        eventLogVersion,
+				ETL:            etlOpts,
+				TxHashResolver: txHashResolver,
+			})
+		},
 		func() (*statesnapshots.AggregatorBuildResult, error) {
 			return aggregator.BuildBalanceTracesFromReaderWithOptions(mgr, fromBlock, toBlock, etlOpts)
 		},
 		func() (*statesnapshots.AggregatorBuildResult, error) {
 			return aggregator.BuildSectionBloomsFromReaderWithOptions(mgr, fromBlock, toBlock, etlOpts)
-		},
-		func() (*statesnapshots.AggregatorBuildResult, error) {
-			return aggregator.BuildEventLogsFromReaderWithBuildOptions(mgr, fromBlock, toBlock, statesnapshots.EventLogBuildOptions{Version: eventLogVersion, ETL: etlOpts})
 		},
 	} {
 		result, err := build()
@@ -2220,8 +2345,8 @@ func snapshotCompactEventLogsCmd(ctx *cli.Context) (retErr error) {
 	if targetVersion == 0 {
 		targetVersion = statesnapshots.EventLogSegmentV6Version
 	}
-	if targetVersion != statesnapshots.EventLogSegmentV6Version && targetVersion != statesnapshots.EventLogSegmentV7Version {
-		return fmt.Errorf("--snapshot.event-log.version for compaction must be 6 or 7, got %d", targetVersion)
+	if targetVersion != statesnapshots.EventLogSegmentV6Version && targetVersion != statesnapshots.EventLogSegmentV7Version && targetVersion != statesnapshots.EventLogSegmentV8Version {
+		return fmt.Errorf("--snapshot.event-log.version for compaction must be 6, 7, or 8, got %d", targetVersion)
 	}
 	compCfg := statesnapshots.EventLogCompactionConfig{
 		TargetBlocks:           ctx.Uint64("target-blocks"),
@@ -2232,12 +2357,20 @@ func snapshotCompactEventLogsCmd(ctx *cli.Context) (retErr error) {
 		DryRun:                 ctx.Bool("dry-run"),
 	}
 	if !compCfg.DryRun {
-		resolvedDir, unlock, err := acquireOfflineSnapshotMigrationLocks(ctx, dir, "offline event-log compaction")
+		resolvedDir, _, lockedKV, lockedChainPath, unlock, err := acquireOfflineSnapshotMigrationLocksWithChainDB(ctx, dir, "offline event-log compaction")
 		if err != nil {
 			return err
 		}
 		dir = resolvedDir
 		defer func() { retErr = errors.Join(retErr, unlock()) }()
+		if targetVersion == statesnapshots.EventLogSegmentV8Version && !compCfg.RetainObsoleteSegments && lockedKV != nil {
+			resolver, closeResolver, err := openOfflineEventLogTxHashResolver(lockedKV, lockedChainPath, resolvedDir, "offline event-log compaction")
+			if err != nil {
+				return err
+			}
+			defer func() { retErr = errors.Join(retErr, closeResolver()) }()
+			compCfg.TxHashResolver = resolver
+		}
 	}
 	var results []statesnapshots.EventLogCompactionResult
 	for pass := 0; maxPasses <= 0 || pass < maxPasses; pass++ {
@@ -2278,6 +2411,80 @@ func snapshotCompactEventLogsCmd(ctx *cli.Context) (retErr error) {
 	}
 	fmt.Printf("Event-log compaction finished: batches=%d before=%s after=%s deletedFiles=%d retiredTrimmed=%d\n",
 		len(results), formatIEC(totalBefore), formatIEC(totalAfter), deletedFiles, retiredTrimmed)
+	return nil
+}
+
+func snapshotUpgradeEventLogsV8Cmd(ctx *cli.Context) (retErr error) {
+	cfg := makeConfig(ctx)
+	dir := snapshotDir(ctx, cfg.DataDir)
+	if dir != "" {
+		dir = filepath.Clean(dir)
+	}
+	maxSegments := ctx.Int("max-segments")
+	if maxSegments < 0 {
+		return fmt.Errorf("--max-segments must be >= 0, got %d", maxSegments)
+	}
+	dryRun := ctx.Bool("dry-run") || !ctx.Bool("yes")
+	retainObsolete := ctx.Bool("retain-obsolete")
+	out := ctx.App.Writer
+	if out == nil {
+		out = os.Stdout
+	}
+	errOut := ctx.App.ErrWriter
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	var txHashResolver statesnapshots.EventLogTxHashResolver
+	if !dryRun {
+		resolvedDir, _, lockedKV, lockedChainPath, unlock, err := acquireOfflineSnapshotMigrationLocksWithChainDB(ctx, dir, "offline V8 event-log upgrade")
+		if err != nil {
+			return err
+		}
+		dir = resolvedDir
+		defer func() { retErr = errors.Join(retErr, unlock()) }()
+		if !retainObsolete && lockedKV != nil {
+			resolver, closeResolver, err := openOfflineEventLogTxHashResolver(lockedKV, lockedChainPath, resolvedDir, "offline V8 event-log upgrade")
+			if err != nil {
+				return err
+			}
+			defer func() { retErr = errors.Join(retErr, closeResolver()) }()
+			txHashResolver = resolver
+		}
+	}
+	result, err := statesnapshots.UpgradeEventLogsV8Context(contextOrBackground(ctx), dir, statesnapshots.EventLogV8UpgradeOptions{
+		Workers:        ctx.Int("workers"),
+		DryRun:         dryRun,
+		MaxSegments:    maxSegments,
+		RetainObsolete: retainObsolete,
+		TxHashResolver: txHashResolver,
+		Progress: func(p statesnapshots.EventLogV8UpgradeProgress) {
+			fmt.Fprintf(errOut, "event-log V8 upgrade %d/%d upgraded=%d range=[%d,%d] v%d->v8 size=%s->%s elapsed=%s\n",
+				p.Completed, p.TotalEligible, p.Upgraded, p.FromBlock, p.ToBlock, p.SourceVersion,
+				formatIEC(p.BytesBefore), formatIEC(p.BytesAfter), p.Elapsed.Round(time.Millisecond))
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if ctx.Bool("json") {
+		encoder := json.NewEncoder(out)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(result)
+	}
+	if result.DryRun {
+		fmt.Fprintf(out, "Event-log V8 upgrade plan (dry-run; pass --yes with gtron stopped to apply): segments=%d alreadyV8=%d eligible=%d eligibleBytes=%s\n",
+			result.TotalSegments, result.AlreadyV8, result.EligibleSegments, formatIEC(result.BytesBefore))
+		return nil
+	}
+	savedStr := formatIEC(0)
+	if result.BytesSaved > 0 {
+		savedStr = formatIEC(uint64(result.BytesSaved))
+	}
+	fmt.Fprintf(out, "Event-log V8 upgrade finished: segments=%d upgraded=%d remaining=%d batches=%d before=%s after=%s saved=%s deletedFiles=%d retiredTrimmed=%d elapsed=%s\n",
+		result.TotalSegments, result.Upgraded, result.RemainingEligible, result.BatchesPublished,
+		formatIEC(result.BytesBefore), formatIEC(result.BytesAfter), savedStr,
+		result.DeletedFiles, result.RetiredTrimmed,
+		time.Duration(result.ElapsedSeconds*float64(time.Second)).Round(time.Millisecond))
 	return nil
 }
 
@@ -2432,22 +2639,71 @@ func acquireOfflineSnapshotMigrationLocks(ctx *cli.Context, dir, opName string) 
 }
 
 func acquireOfflineSnapshotMigrationLocksChecked(ctx *cli.Context, dir, opName string) (resolvedDir string, chainVerified bool, unlock func() error, err error) {
-	if dir == "" {
-		return "", false, nil, fmt.Errorf("%s requires a non-empty snapshot directory", opName)
+	resolvedDir, chainVerified, _, _, unlock, err = acquireOfflineSnapshotMigrationLocksWithChainDB(ctx, dir, opName)
+	return resolvedDir, chainVerified, unlock, err
+}
+
+func absCleanPath(p string) string {
+	p = filepath.Clean(p)
+	if abs, err := filepath.Abs(p); err == nil {
+		p = filepath.Clean(abs)
 	}
-	cleanDir := filepath.Clean(dir)
+	return p
+}
+
+func evalAbsCleanPath(p string) string {
+	p = absCleanPath(p)
+	if sym, err := filepath.EvalSymlinks(p); err == nil {
+		return absCleanPath(sym)
+	}
+	return p
+}
+
+// resolveOfflineAncientPath prefers the logical sibling ancient/ directory
+// next to lockedChainPath (matching cmd/gtron/config.go even when chaindata is
+// a symlink), and falls back to the symlink-resolved chaindata/snapshot
+// sibling ancient/ directory ONLY when the logical ancient/ does not exist.
+func resolveOfflineAncientPath(lockedChainPath, resolvedDir string) string {
+	logicalChain := absCleanPath(lockedChainPath)
+	logicalAncient := filepath.Join(filepath.Dir(logicalChain), "ancient")
+	if info, err := os.Stat(logicalAncient); err == nil && info.IsDir() {
+		return logicalAncient
+	} else if err != nil && !os.IsNotExist(err) {
+		return logicalAncient
+	}
+	resolvedChain := evalAbsCleanPath(logicalChain)
+	if resolvedChain != logicalChain {
+		resolvedChainAncient := filepath.Join(filepath.Dir(resolvedChain), "ancient")
+		if info, err := os.Stat(resolvedChainAncient); err == nil && info.IsDir() {
+			return resolvedChainAncient
+		}
+	}
+	if resolvedDir != "" && filepath.Base(resolvedDir) == "state-snapshots" {
+		resolvedSnapAncient := filepath.Join(filepath.Dir(resolvedDir), "ancient")
+		if info, err := os.Stat(resolvedSnapAncient); err == nil && info.IsDir() {
+			return resolvedSnapAncient
+		}
+	}
+	return logicalAncient
+}
+
+func acquireOfflineSnapshotMigrationLocksWithChainDB(ctx *cli.Context, dir, opName string) (resolvedDir string, chainVerified bool, lockedChainKV ethdb.KeyValueStore, lockedChainPath string, unlock func() error, err error) {
+	if dir == "" {
+		return "", false, nil, "", nil, fmt.Errorf("%s requires a non-empty snapshot directory", opName)
+	}
+	cleanDir := absCleanPath(dir)
 	dirInfo, err := os.Stat(cleanDir)
 	if err != nil {
-		return "", false, nil, fmt.Errorf("%s inspect snapshot directory %q: %w", opName, cleanDir, err)
+		return "", false, nil, "", nil, fmt.Errorf("%s inspect snapshot directory %q: %w", opName, cleanDir, err)
 	}
 	if !dirInfo.IsDir() {
-		return "", false, nil, fmt.Errorf("%s snapshot path %q is not a directory", opName, cleanDir)
+		return "", false, nil, "", nil, fmt.Errorf("%s snapshot path %q is not a directory", opName, cleanDir)
 	}
 	resolvedDir, err = filepath.EvalSymlinks(cleanDir)
 	if err != nil {
-		return "", false, nil, fmt.Errorf("%s resolve snapshot directory %q: %w", opName, cleanDir, err)
+		return "", false, nil, "", nil, fmt.Errorf("%s resolve snapshot directory %q: %w", opName, cleanDir, err)
 	}
-	resolvedDir = filepath.Clean(resolvedDir)
+	resolvedDir = absCleanPath(resolvedDir)
 
 	var closers []func() error
 	release := func() error {
@@ -2458,21 +2714,14 @@ func acquireOfflineSnapshotMigrationLocksChecked(ctx *cli.Context, dir, opName s
 		return joined
 	}
 
-	evalOrClean := func(p string) string {
-		p = filepath.Clean(p)
-		if sym, symErr := filepath.EvalSymlinks(p); symErr == nil {
-			return filepath.Clean(sym)
-		}
-		return p
-	}
 	var owningChainKey string
 	if filepath.Base(resolvedDir) == "state-snapshots" {
-		owningChainKey = evalOrClean(filepath.Join(filepath.Dir(resolvedDir), "chaindata"))
+		owningChainKey = evalAbsCleanPath(filepath.Join(filepath.Dir(resolvedDir), "chaindata"))
 	}
 
 	var chainCandidates []string
 	if strings.TrimSpace(ctx.String("snapshot.dir")) == "" {
-		// Datadir-backed operation (including default --datadir): always lock resolved chaindata.
+		// Datadir-backed operation (including default --datadir): always lock datadir's chaindata.
 		chainCandidates = append(chainCandidates, chainDataDir(makeConfig(ctx).DataDir))
 	} else {
 		if ctx.IsSet("datadir") {
@@ -2481,26 +2730,31 @@ func acquireOfflineSnapshotMigrationLocksChecked(ctx *cli.Context, dir, opName s
 		if filepath.Base(cleanDir) == "state-snapshots" {
 			chainCandidates = append(chainCandidates, filepath.Join(filepath.Dir(cleanDir), "chaindata"))
 		}
-		if filepath.Base(resolvedDir) == "state-snapshots" {
-			chainCandidates = append(chainCandidates, filepath.Join(filepath.Dir(resolvedDir), "chaindata"))
-		}
+	}
+	// Always lock the resolved snapshot directory's owning sibling chaindata
+	// whenever resolvedDir is a state-snapshots directory — even when
+	// --snapshot.dir is unset and <datadir>/gtron/state-snapshots is a symlink
+	// pointing into another node's datadir.
+	if filepath.Base(resolvedDir) == "state-snapshots" {
+		chainCandidates = append(chainCandidates, filepath.Join(filepath.Dir(resolvedDir), "chaindata"))
 	}
 	seenChain := make(map[string]struct{}, len(chainCandidates))
 	for _, chainPath := range chainCandidates {
 		if chainPath == "" {
 			continue
 		}
-		key := evalOrClean(chainPath)
+		logicalChainPath := absCleanPath(chainPath)
+		key := evalAbsCleanPath(logicalChainPath)
 		if _, dup := seenChain[key]; dup {
 			continue
 		}
 		seenChain[key] = struct{}{}
-		if info, statErr := os.Stat(chainPath); statErr == nil {
+		if info, statErr := os.Stat(logicalChainPath); statErr == nil {
 			if info.IsDir() {
-				db, dbErr := rawdb.NewPebbleDBReadOnly(chainPath, 64, 128)
+				db, dbErr := rawdb.NewPebbleDBReadOnly(logicalChainPath, 64, 128)
 				if dbErr != nil {
 					_ = release()
-					return "", false, nil, fmt.Errorf("%s requires an exclusive database lock (stop gtron first): %w", opName, dbErr)
+					return "", false, nil, "", nil, fmt.Errorf("%s requires an exclusive database lock (stop gtron first): %w", opName, dbErr)
 				}
 				closers = append(closers, db.Close)
 				// NEW-01: Refuse offline snapshot mutation when durable history
@@ -2509,42 +2763,48 @@ func acquireOfflineSnapshotMigrationLocksChecked(ctx *cli.Context, dir, opName s
 				// segments here could violate durable staging cold retention.
 				if _, staged, stErr := rawdb.ReadHistoryStagingIdentity(db); stErr != nil {
 					_ = release()
-					return "", false, nil, fmt.Errorf("%s inspect history staging identity in %q: %w", opName, chainPath, stErr)
+					return "", false, nil, "", nil, fmt.Errorf("%s inspect history staging identity in %q: %w", opName, logicalChainPath, stErr)
 				} else if staged {
 					_ = release()
-					return "", false, nil, fmt.Errorf("%s refuses offline mutation of staged history inventory in %q (run online or complete staging migration first)", opName, chainPath)
+					return "", false, nil, "", nil, fmt.Errorf("%s refuses offline mutation of staged history inventory in %q (run online or complete staging migration first)", opName, logicalChainPath)
 				}
-				// Only mark chainVerified when the verified non-staged chaindata
-				// directory is the canonical sibling owning resolvedDir. An
-				// unrelated --datadir paired with a custom --snapshot.dir cannot
-				// authorize obsolete-file deletion for that custom directory.
+				// Prefer the canonical owning sibling chaindata when present;
+				// otherwise keep the first locked chaindata (e.g. explicit --datadir).
+				// Preserve the logical (non-symlink-resolved) chainPath so sibling
+				// ancient/ discovery matches cmd/gtron/config.go even when chaindata
+				// itself is a symlink to another volume.
 				if owningChainKey != "" && key == owningChainKey {
 					chainVerified = true
+					lockedChainKV = db
+					lockedChainPath = logicalChainPath
+				} else if lockedChainKV == nil {
+					lockedChainKV = db
+					lockedChainPath = logicalChainPath
 				}
 			}
 		} else if !os.IsNotExist(statErr) {
 			_ = release()
-			return "", false, nil, fmt.Errorf("%s inspect chaindata %q: %w", opName, chainPath, statErr)
+			return "", false, nil, "", nil, fmt.Errorf("%s inspect chaindata %q: %w", opName, logicalChainPath, statErr)
 		}
 	}
 
 	lockPath := filepath.Join(resolvedDir, ".history-reference-migration.lock")
 	if lockInfo, statErr := os.Lstat(lockPath); statErr == nil && !lockInfo.Mode().IsRegular() {
 		_ = release()
-		return "", false, nil, fmt.Errorf("%s refuses non-regular lock file %q", opName, lockPath)
+		return "", false, nil, "", nil, fmt.Errorf("%s refuses non-regular lock file %q", opName, lockPath)
 	} else if statErr != nil && !os.IsNotExist(statErr) {
 		_ = release()
-		return "", false, nil, fmt.Errorf("%s inspect lock file %q: %w", opName, lockPath, statErr)
+		return "", false, nil, "", nil, fmt.Errorf("%s inspect lock file %q: %w", opName, lockPath, statErr)
 	}
 	migLock := flock.New(lockPath)
 	locked, lockErr := migLock.TryLock()
 	if lockErr != nil {
 		_ = release()
-		return "", false, nil, fmt.Errorf("%s acquire snapshot migration lock: %w", opName, lockErr)
+		return "", false, nil, "", nil, fmt.Errorf("%s acquire snapshot migration lock: %w", opName, lockErr)
 	}
 	if !locked {
 		_ = release()
-		return "", false, nil, fmt.Errorf("%s requires an exclusive snapshot migration lock (another gtron node or snapshot migration/upgrade is running)", opName)
+		return "", false, nil, "", nil, fmt.Errorf("%s requires an exclusive snapshot migration lock (another gtron node or snapshot migration/upgrade is running)", opName)
 	}
 	closers = append(closers, migLock.Close)
 	// NEW-01: Refuse offline mutation whenever manifest.json records an active
@@ -2552,9 +2812,9 @@ func acquireOfflineSnapshotMigrationLocksChecked(ctx *cli.Context, dir, opName s
 	// belongs to a non-staged sibling node.
 	if m, mErr := statesnapshots.LoadProductionManifest(resolvedDir); mErr == nil && m != nil && m.HistoryStagingResetEpoch != 0 {
 		_ = release()
-		return "", false, nil, fmt.Errorf("%s refuses offline mutation of staged snapshot directory %q (historyStagingResetEpoch=%d; run online)", opName, resolvedDir, m.HistoryStagingResetEpoch)
+		return "", false, nil, "", nil, fmt.Errorf("%s refuses offline mutation of staged snapshot directory %q (historyStagingResetEpoch=%d; run online)", opName, resolvedDir, m.HistoryStagingResetEpoch)
 	}
-	return resolvedDir, chainVerified, release, nil
+	return resolvedDir, chainVerified, lockedChainKV, lockedChainPath, release, nil
 }
 
 func snapshotPruneV12IndexesCmd(ctx *cli.Context) (retErr error) {
@@ -2769,8 +3029,8 @@ func snapshotUpgradeRoutingV2Cmd(ctx *cli.Context) (retErr error) {
 
 func snapshotEventLogBuildVersion(ctx *cli.Context) (uint32, error) {
 	version := uint32(ctx.Uint("snapshot.event-log.version"))
-	if version != statesnapshots.EventLogSegmentVersion && version != statesnapshots.EventLogSegmentV4Version && version != statesnapshots.EventLogSegmentV5Version && version != statesnapshots.EventLogSegmentV6Version && version != statesnapshots.EventLogSegmentV7Version {
-		return 0, fmt.Errorf("--snapshot.event-log.version must be 2, 4, 5, 6, or 7, got %d", version)
+	if version != statesnapshots.EventLogSegmentVersion && version != statesnapshots.EventLogSegmentV4Version && version != statesnapshots.EventLogSegmentV5Version && version != statesnapshots.EventLogSegmentV6Version && version != statesnapshots.EventLogSegmentV7Version && version != statesnapshots.EventLogSegmentV8Version {
+		return 0, fmt.Errorf("--snapshot.event-log.version must be 2, 4, 5, 6, 7, or 8, got %d", version)
 	}
 	return version, nil
 }
@@ -3172,7 +3432,10 @@ func ensureSnapshotRestoreEmptyFreezer(reader rawdb.AncientReader) error {
 }
 
 func openSnapshotPruneAncientReader(dataDir string) (rawdb.AncientReader, func(), error) {
-	ancientPath := ancientDataDir(dataDir)
+	return openReadOnlyAncientReaderAtPath(ancientDataDir(dataDir))
+}
+
+func openReadOnlyAncientReaderAtPath(ancientPath string) (rawdb.AncientReader, func(), error) {
 	if info, err := os.Stat(ancientPath); err != nil {
 		if os.IsNotExist(err) {
 			return rawdb.NoopAncient{}, func() {}, nil

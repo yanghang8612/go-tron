@@ -700,6 +700,11 @@ func attachRewardTraceColdReaders(chaindb *rawdb.ChainDB, reader rewardTraceCold
 	chaindb.SetChainIndexReader(reader)
 	chaindb.SetBalanceTraceReader(reader)
 	chaindb.SetSectionBloomReader(reader)
+	if setter, ok := reader.(interface {
+		SetEventLogTxHashResolver(statesnapshots.EventLogTxHashResolver)
+	}); ok {
+		setter.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(chaindb))
+	}
 	chaindb.SetEventLogReader(reader)
 }
 

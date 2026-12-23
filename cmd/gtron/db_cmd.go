@@ -99,6 +99,7 @@ func dbCommand() *cli.Command {
 			dbMigrateAncientV2Command(),
 			dbCompactAncientTxInfoV2Command(),
 			dbMigrateTxIndexCommand(),
+			dbUpgradeTxIndexV4Command(),
 			dbDropBalanceTracesCommand(),
 			dbCompactStateHistoryCommand(),
 			dbReclaimEmptyHistoryCommand(),
@@ -1252,6 +1253,7 @@ func openSnapshotPruneChainDB(db ethdb.KeyValueStore, dataDir, stateSnapshotDir 
 	chainDB.SetChainIndexReader(snapshotManager)
 	chainDB.SetBalanceTraceReader(snapshotManager)
 	chainDB.SetSectionBloomReader(snapshotManager)
+	snapshotManager.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(chainDB))
 	chainDB.SetEventLogReader(snapshotManager)
 	return chainDB, closeAncient, nil
 }

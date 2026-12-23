@@ -18,6 +18,7 @@ type PruneRetiredSegmentFilesResult struct {
 	FilesMissing          int
 	FilesSkippedActive    int
 	FilesSkippedPublished int
+	FilesSkippedRetained  int
 	BytesDeleted          uint64
 	DeletedPaths          []string
 }
@@ -35,6 +36,7 @@ type RetiredSegmentFileInspection struct {
 	FilesMissing          int
 	FilesSkippedActive    int
 	FilesSkippedPublished int
+	FilesSkippedRetained  int
 	BytesPresent          uint64
 	PresentFiles          []RetiredSegmentFile
 }
@@ -154,6 +156,7 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 		FilesMissing:          inspection.FilesMissing,
 		FilesSkippedActive:    inspection.FilesSkippedActive,
 		FilesSkippedPublished: inspection.FilesSkippedPublished,
+		FilesSkippedRetained:  inspection.FilesSkippedRetained,
 	}
 	if len(inspection.PresentFiles) == 0 {
 		// Retry any previously failed nested-directory fsyncs even when all
@@ -258,6 +261,10 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	stateHistoryPaths := prot.stateHistoryPaths
 	stateHistoryPhysIDs := prot.stateHistoryPhysIDs
 	stateHistoryPhysUnknown := prot.stateHistoryPhysUnknown
+	phase2UnverifiedRetainedSnap, retainedErr := loadEventLogV8UnverifiedRetainedSnapshot(canonRoot)
+	if retainedErr != nil {
+		return result, fmt.Errorf("snapshots: load event-log V8 unverified-retained protection before retired prune: %w", retainedErr)
+	}
 
 	deletedDirs := make(map[string]struct{})
 	deletedDirInfos := make(map[string]os.FileInfo)
@@ -319,6 +326,9 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 				return false, false
 			}
 		}
+		if protected, rErr := phase2UnverifiedRetainedSnap.protectsFresh(canonRoot, relPath, wantPhys, curInfo); rErr != nil || protected {
+			return false, false
+		}
 		return true, false
 	}
 
@@ -353,6 +363,13 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 		}
 		if _, protected := publishedActivePhys[physPath]; protected {
 			result.FilesSkippedPublished++
+			continue
+		}
+		if protected, rErr := phase2UnverifiedRetainedSnap.protectsFresh(canonRoot, file.Path, physPath, file.fp.info); rErr != nil {
+			loopErr = fmt.Errorf("snapshots: check event-log V8 unverified-retained protection before remove: %w", rErr)
+			break
+		} else if protected {
+			result.FilesSkippedRetained++
 			continue
 		}
 		baseKey := protectedManifestBaseKey(normRel)
@@ -528,6 +545,11 @@ func inspectRetiredSegmentFilesFromManifest(ctx context.Context, dir string, man
 	if err != nil {
 		return nil, err
 	}
+	unverifiedRetained, err := loadEventLogV8UnverifiedRetainedProtection(canonRoot)
+	if err != nil {
+		return nil, fmt.Errorf("snapshots: load event-log V8 unverified-retained protection before %s: %w", operation, err)
+	}
+	skippedRetainedPaths := make(map[string]struct{})
 
 	active := make(map[string]struct{}, len(manifest.Segments))
 	activePhys := make(map[string]struct{}, len(manifest.Segments))
@@ -629,6 +651,11 @@ func inspectRetiredSegmentFilesFromManifest(ctx context.Context, dir string, man
 			result.FilesSkippedPublished++
 			continue
 		}
+		if unverifiedRetained.protects(ref.Path, physPath, stat) {
+			result.FilesSkippedRetained++
+			skippedRetainedPaths[ref.Path] = struct{}{}
+			continue
+		}
 		result.FilesPresent++
 		size := uint64(stat.Size())
 		result.BytesPresent += size
@@ -647,7 +674,18 @@ func inspectRetiredSegmentFilesFromManifest(ctx context.Context, dir string, man
 	if len(result.PresentFiles) > 0 {
 		var err error
 		if verifyActive != nil {
-			verifyManifest := manifestLookupView(cloneManifest(manifest))
+			cloned := cloneManifest(manifest)
+			if len(skippedRetainedPaths) > 0 || !unverifiedRetained.empty() {
+				filtered := make([]SegmentRef, 0, len(cloned.Retired))
+				for _, r := range cloned.Retired {
+					if _, skipped := skippedRetainedPaths[r.Path]; skipped || unverifiedRetained.protects(r.Path, "", nil) {
+						continue
+					}
+					filtered = append(filtered, r)
+				}
+				cloned.Retired = filtered
+			}
+			verifyManifest := manifestLookupView(cloned)
 			err = verifyActive(ctx, dir, verifyManifest)
 		} else {
 			verifyManifest := manifestLookupView(manifest)

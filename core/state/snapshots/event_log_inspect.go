@@ -258,6 +258,9 @@ type eventLogCandidateAccumulator struct {
 	prevLog                uint64
 	prevPayloadLen         uint64
 	lastTxHash             common.Hash
+	lastTxBlock            uint64
+	lastTxIndex            uint64
+	lastTxOmitted          bool
 	haveTxHash             bool
 	currentTxID            uint64
 	txDictionaryEntries    uint64
@@ -360,10 +363,25 @@ func (a *eventLogCandidateAccumulator) startSegment(segment uint64) {
 }
 
 func (a *eventLogCandidateAccumulator) add(rowIndex uint64, entry eventLogIndexEntry, log *corepb.TransactionInfo_Log) error {
-	if !a.haveTxHash || entry.txHash != a.lastTxHash {
+	return a.addWithOmittedTxHash(rowIndex, entry, log, false)
+}
+
+func (a *eventLogCandidateAccumulator) addWithOmittedTxHash(rowIndex uint64, entry eventLogIndexEntry, log *corepb.TransactionInfo_Log, omittedTxHash bool) error {
+	newTx := !a.haveTxHash || a.lastTxOmitted != omittedTxHash
+	if !newTx {
+		if omittedTxHash {
+			newTx = entry.blockNum != a.lastTxBlock || entry.txIndex != a.lastTxIndex
+		} else {
+			newTx = entry.txHash != a.lastTxHash
+		}
+	}
+	if newTx {
 		a.currentTxID = a.txDictionaryEntries
 		a.txDictionaryEntries++
 		a.lastTxHash = entry.txHash
+		a.lastTxBlock = entry.blockNum
+		a.lastTxIndex = entry.txIndex
+		a.lastTxOmitted = omittedTxHash
 		a.haveTxHash = true
 	}
 	txID := a.currentTxID
@@ -756,6 +774,9 @@ func inspectEventLogV3Space(ctx context.Context, seg *EventLogSegment, acc *even
 	}
 	stats.Duplicates.Rows = h.rowCount
 	segmentAddresses := make(map[common.Address]struct{})
+	isV8 := seg.header.version == EventLogSegmentV8Version
+	var prevV8TxBlock, prevV8TxIndex uint64
+	haveV8Tx := false
 	for i := uint64(0); i < h.rowCount; i++ {
 		if i&4095 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -766,7 +787,12 @@ func inspectEventLogV3Space(ctx context.Context, seg *EventLogSegment, acc *even
 		if err != nil {
 			return EventLogSegmentSpaceStats{}, payloadDist, topicDist, err
 		}
-		row, err := seg.materializeEventLogV3(encoded)
+		var row EventLog
+		if isV8 {
+			row, err = seg.materializeEventLogV3WithOptions(encoded, nil, common.Hash{}, true)
+		} else {
+			row, err = seg.materializeEventLogV3(encoded)
+		}
 		if err != nil {
 			return EventLogSegmentSpaceStats{}, payloadDist, topicDist, err
 		}
@@ -787,17 +813,26 @@ func inspectEventLogV3Space(ctx context.Context, seg *EventLogSegment, acc *even
 			*previousBlockHash = row.BlockHash
 			*haveBlockHash = true
 		}
-		if row.TxHash == (common.Hash{}) {
-			stats.Duplicates.ZeroTxHashes++
-		}
-		if !*haveTxHash || row.TxHash != *previousTxHash {
-			stats.Duplicates.DistinctTxHashes++
-			*previousTxHash = row.TxHash
-			*haveTxHash = true
+		if isV8 {
+			if !haveV8Tx || row.BlockNum != prevV8TxBlock || row.TxIndex != prevV8TxIndex {
+				stats.Duplicates.DistinctTxHashes++
+				prevV8TxBlock = row.BlockNum
+				prevV8TxIndex = row.TxIndex
+				haveV8Tx = true
+			}
+		} else {
+			if row.TxHash == (common.Hash{}) {
+				stats.Duplicates.ZeroTxHashes++
+			}
+			if !*haveTxHash || row.TxHash != *previousTxHash {
+				stats.Duplicates.DistinctTxHashes++
+				*previousTxHash = row.TxHash
+				*haveTxHash = true
+			}
 		}
 		distinctAddresses[row.Address] = struct{}{}
 		segmentAddresses[row.Address] = struct{}{}
-		if err := acc.add(*globalRow, entry, row.Log); err != nil {
+		if err := acc.addWithOmittedTxHash(*globalRow, entry, row.Log, isV8); err != nil {
 			return EventLogSegmentSpaceStats{}, payloadDist, topicDist, err
 		}
 		*globalRow++

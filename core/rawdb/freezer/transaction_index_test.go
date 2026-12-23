@@ -105,7 +105,7 @@ func TestTransactionIndexRunRoundTrip(t *testing.T) {
 		}
 	}
 	missing := entries[100].Hash
-	missing[7] ^= 0x01
+	missing[5] ^= 0x01
 	locations, err := run.Candidates(missing)
 	if err != nil {
 		t.Fatal(err)

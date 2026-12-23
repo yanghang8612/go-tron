@@ -74,7 +74,7 @@ func auditSeedFreezerV1(t *testing.T, f *Freezer, count uint64) {
 
 func auditTxEntries(number uint64, _ []byte) ([]TransactionIndexEntry, error) {
 	var h [32]byte
-	binary.BigEndian.PutUint64(h[:8], number+1)
+	binary.BigEndian.PutUint64(h[:8], (number+1)<<16)
 	binary.BigEndian.PutUint64(h[8:16], number*31+7)
 	return []TransactionIndexEntry{{Hash: h, Location: number}}, nil
 }
@@ -6806,9 +6806,9 @@ func TestStandaloneCompactTransactionIndexRebuildsLegacyV2UnpublishedMergeRun(t 
 				h[2] = 0x56
 				h[3] = 0x78
 				h[4] = 0x9a
-				h[5] = 0xbc
+				h[5] = byte(n)
 				h[6] = 0xde
-				h[7] = byte(n)
+				h[7] = byte(n + 0x10)
 				h[8] = 0x7b
 				h[9] = 0xa5
 				h[31] = byte(n + 1)
@@ -6890,8 +6890,8 @@ func TestStandaloneCompactTransactionIndexRebuildsLegacyV2UnpublishedMergeRun(t 
 			if len(store.runs) != 1 {
 				t.Fatalf("merged run count=%d, want 1", len(store.runs))
 			}
-			if store.runs[0].Version() != transactionIndexVersionV3 {
-				t.Fatalf("merged run version=%d, want V3 (%d)", store.runs[0].Version(), transactionIndexVersionV3)
+			if store.runs[0].Version() != transactionIndexVersion {
+				t.Fatalf("merged run version=%d, want V%d (%d)", store.runs[0].Version(), transactionIndexVersion, transactionIndexVersion)
 			}
 			for n := uint64(0); n < 16; n++ {
 				wantLoc := transactionLocationMarker | n<<transactionLocationOrdinalBits

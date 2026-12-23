@@ -1,6 +1,7 @@
 package snapshots
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -265,6 +266,10 @@ func publishManifestLockedWithGuard(dir string, manifest *Manifest, guard *verif
 	return publishManifestLockedWithSyncModeAndGuard(dir, manifest, manifestPublishSyncDir, false, guard)
 }
 
+func publishManifestLockedWithGuardAndDigest(dir string, manifest *Manifest, guard *verifiedManifestPublicationGuard) ([32]byte, error) {
+	return publishManifestLockedWithSyncModeGuardAndDigest(dir, manifest, manifestPublishSyncDir, false, guard)
+}
+
 func publishManifestLockedWithSync(dir string, manifest *Manifest, syncDir func(string) error) error {
 	return publishManifestLockedWithSyncModeAndGuard(dir, manifest, syncDir, false, nil)
 }
@@ -475,8 +480,14 @@ func publishManifestLockedWithSyncMode(dir string, manifest *Manifest, syncDir f
 }
 
 func publishManifestLockedWithSyncModeAndGuard(dir string, manifest *Manifest, syncDir func(string) error, coordinatedStaging bool, guard *verifiedManifestPublicationGuard) error {
+	_, err := publishManifestLockedWithSyncModeGuardAndDigest(dir, manifest, syncDir, coordinatedStaging, guard)
+	return err
+}
+
+func publishManifestLockedWithSyncModeGuardAndDigest(dir string, manifest *Manifest, syncDir func(string) error, coordinatedStaging bool, guard *verifiedManifestPublicationGuard) ([32]byte, error) {
+	var zeroDigest [32]byte
 	if manifest == nil {
-		return errors.New("snapshots: nil manifest")
+		return zeroDigest, errors.New("snapshots: nil manifest")
 	}
 	targetDir := dir
 	if guard != nil && guard.canonRoot != "" {
@@ -496,52 +507,52 @@ func publishManifestLockedWithSyncModeAndGuard(dir string, manifest *Manifest, s
 	sortSegments(manifest.Segments)
 	sortSegments(manifest.Retired)
 	if err := manifest.validate(true); err != nil {
-		return err
+		return zeroDigest, err
 	}
 	if binding, staged := historyStagingRetentionFor(targetDir); staged {
 		prior, err := LoadProductionManifest(targetDir)
 		if err != nil && !os.IsNotExist(err) {
-			return err
+			return zeroDigest, err
 		}
 		if err == nil {
 			if manifest.HistoryStagingResetEpoch < prior.HistoryStagingResetEpoch {
-				return errors.New("snapshots: cold publication dropped durable history staging reset epoch")
+				return zeroDigest, errors.New("snapshots: cold publication dropped durable history staging reset epoch")
 			}
 			if manifest.Generation < prior.Generation {
-				return fmt.Errorf("snapshots: refusing staged publication that regresses manifest generation %d below %d", manifest.Generation, prior.Generation)
+				return zeroDigest, fmt.Errorf("snapshots: refusing staged publication that regresses manifest generation %d below %d", manifest.Generation, prior.Generation)
 			}
 			if prior.Chain != nil {
 				if manifest.Chain == nil {
-					return errors.New("snapshots: refusing staged publication that drops manifest chain identity")
+					return zeroDigest, errors.New("snapshots: refusing staged publication that drops manifest chain identity")
 				}
 				if err := manifest.ValidateChainIdentity(*prior.Chain); err != nil {
-					return fmt.Errorf("snapshots: refusing staged publication with conflicting chain identity: %w", err)
+					return zeroDigest, fmt.Errorf("snapshots: refusing staged publication with conflicting chain identity: %w", err)
 				}
 			}
 			if !coordinatedStaging {
 				if manifestDisplacesActiveStagedHistory(prior, manifest) {
-					return errors.New("snapshots: refusing uncoordinated publication that displaces active staged state-history segments")
+					return zeroDigest, errors.New("snapshots: refusing uncoordinated publication that displaces active staged state-history segments")
 				}
 				if err := checkStagedPublicationRetiredRetention(targetDir, prior, manifest, binding); err != nil {
-					return err
+					return zeroDigest, err
 				}
 			}
 		}
 	}
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
-		return err
+		return zeroDigest, err
 	}
 	// Every publication is reread for byte-identity cache checks. Compact JSON
 	// reduces both that input and serialization work without changing its schema.
 	data, err := marshalManifestJSON(manifest)
 	if err != nil {
-		return err
+		return zeroDigest, err
 	}
 	if err := writeManifestBytesWithSyncAndGuard(dir, data, syncDir, guard); err != nil {
-		return err
+		return zeroDigest, err
 	}
 	rememberPublishedManifest(data, manifest)
-	return nil
+	return sha256.Sum256(data), nil
 }
 
 // Keep the durability boundary identical for complete and progress-only writes.

@@ -1443,6 +1443,7 @@ func gtron(ctx *cli.Context) error {
 	bc.ChainDB().SetBalanceTraceReader(stateSnapshotManager)
 	bc.ChainDB().SetSectionBloomReader(stateSnapshotManager)
 	stateSnapshotManager.SetEventLogCanonicalSource(newStateSnapshotChainSource(bc))
+	stateSnapshotManager.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 	bc.ChainDB().SetEventLogReader(stateSnapshotManager)
 	if manifest := stateSnapshotManager.Manifest(); manifest != nil {
 		nodeLog.Info("State snapshots loaded",
@@ -2006,6 +2007,7 @@ func gtron(ctx *cli.Context) error {
 				CompactRoutingV2:            ctx.Bool(snapshotCompactRoutingV2Flag.Name),
 				UpgradeHistoryV7:            ctx.Bool(snapshotUpgradeHistoryV7Flag.Name),
 				EventLogVersion:             eventLogVersion,
+				EventLogTxHashResolver:      statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()),
 				ColdChainVerificationCache:  chainFreezerVerificationCache,
 				CatalogSigningKey:           snapshotCatalogSigningKey,
 				CatalogChain:                snapshotCatalogChain,

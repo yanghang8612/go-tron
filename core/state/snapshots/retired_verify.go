@@ -3,6 +3,8 @@ package snapshots
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"runtime"
 	"sort"
 	"sync"
@@ -47,6 +49,70 @@ func mergeSegmentTxRanges(refs []SegmentRef) ([]mergedTxRange, bool) {
 	return merged, true
 }
 
+type mergedTxRangeSet struct {
+	ranges []mergedTxRange
+}
+
+func newMergedTxRangeSet(refs []SegmentRef) (mergedTxRangeSet, bool) {
+	merged, ok := mergeSegmentTxRanges(refs)
+	if !ok {
+		return mergedTxRangeSet{}, false
+	}
+	return mergedTxRangeSet{ranges: merged}, true
+}
+
+func (s mergedTxRangeSet) empty() bool {
+	return len(s.ranges) == 0
+}
+
+func (s mergedTxRangeSet) coversRef(ref SegmentRef) bool {
+	if ref.ToTxNum < ref.FromTxNum || len(s.ranges) == 0 {
+		return false
+	}
+	idx := sort.Search(len(s.ranges), func(i int) bool {
+		return s.ranges[i].from > ref.FromTxNum
+	}) - 1
+	return idx >= 0 && s.ranges[idx].to >= ref.ToTxNum
+}
+
+func (s mergedTxRangeSet) coversAll(refs []SegmentRef) bool {
+	if len(refs) == 0 {
+		return true
+	}
+	if len(s.ranges) == 0 {
+		return false
+	}
+	for _, ref := range refs {
+		if !s.coversRef(ref) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s mergedTxRangeSet) overlapsRef(ref SegmentRef) bool {
+	if ref.ToTxNum < ref.FromTxNum || len(s.ranges) == 0 {
+		return false
+	}
+	idx := sort.Search(len(s.ranges), func(i int) bool {
+		return s.ranges[i].to >= ref.FromTxNum
+	})
+	return idx < len(s.ranges) && s.ranges[idx].from <= ref.ToTxNum
+}
+
+func (s mergedTxRangeSet) filterOverlapping(candidates []SegmentRef) []SegmentRef {
+	if len(candidates) == 0 || len(s.ranges) == 0 {
+		return nil
+	}
+	out := make([]SegmentRef, 0, min(len(candidates), len(s.ranges)*2))
+	for _, ref := range candidates {
+		if s.overlapsRef(ref) {
+			out = append(out, ref)
+		}
+	}
+	return out
+}
+
 // TxRangesCoverAll reports whether every segment in retired has its
 // [FromTxNum, ToTxNum] interval completely covered by the union of intervals
 // in active. Adjacent intervals ([a,b] and [b+1,c]) coalesce as continuous
@@ -55,22 +121,11 @@ func TxRangesCoverAll(retired, active []SegmentRef) bool {
 	if len(retired) == 0 {
 		return true
 	}
-	merged, ok := mergeSegmentTxRanges(active)
-	if !ok || len(merged) == 0 {
+	set, ok := newMergedTxRangeSet(active)
+	if !ok || set.empty() {
 		return false
 	}
-	for _, ref := range retired {
-		if ref.ToTxNum < ref.FromTxNum {
-			return false
-		}
-		idx := sort.Search(len(merged), func(i int) bool {
-			return merged[i].from > ref.FromTxNum
-		}) - 1
-		if idx < 0 || merged[idx].to < ref.ToTxNum {
-			return false
-		}
-	}
-	return true
+	return set.coversAll(retired)
 }
 
 // FilterOverlappingRefs returns every segment in candidates whose
@@ -80,23 +135,11 @@ func FilterOverlappingRefs(candidates, targets []SegmentRef) []SegmentRef {
 	if len(candidates) == 0 || len(targets) == 0 {
 		return nil
 	}
-	merged, ok := mergeSegmentTxRanges(targets)
-	if !ok || len(merged) == 0 {
+	set, ok := newMergedTxRangeSet(targets)
+	if !ok || set.empty() {
 		return nil
 	}
-	out := make([]SegmentRef, 0, min(len(candidates), len(merged)*2))
-	for _, ref := range candidates {
-		if ref.ToTxNum < ref.FromTxNum {
-			continue
-		}
-		idx := sort.Search(len(merged), func(i int) bool {
-			return merged[i].to >= ref.FromTxNum
-		})
-		if idx < len(merged) && merged[idx].from <= ref.ToTxNum {
-			out = append(out, ref)
-		}
-	}
-	return out
+	return set.filterOverlapping(candidates)
 }
 
 // VerifyActiveEventLogsForRetiredContext authenticates the active event-log
@@ -113,6 +156,17 @@ func VerifyActiveEventLogsForRetiredContext(
 	retiredEventRefs []SegmentRef,
 	cache *ChainFreezerVerificationCache,
 ) error {
+	return verifyActiveEventLogsForRetiredInternal(ctx, dir, manifest, retiredEventRefs, cache, false)
+}
+
+func verifyActiveEventLogsForRetiredInternal(
+	ctx context.Context,
+	dir string,
+	manifest *Manifest,
+	retiredEventRefs []SegmentRef,
+	cache *ChainFreezerVerificationCache,
+	allowMarkedUnverified bool,
+) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -121,6 +175,34 @@ func VerifyActiveEventLogsForRetiredContext(
 	}
 	if manifest == nil || len(retiredEventRefs) == 0 {
 		return nil
+	}
+	if !allowMarkedUnverified {
+		canonRoot, err := resolveSnapshotRootStrict(dir)
+		if err != nil {
+			return err
+		}
+		prot, err := loadEventLogV8UnverifiedRetainedProtection(canonRoot)
+		if err != nil {
+			return fmt.Errorf("snapshots: load event-log V8 unverified-retained protection before retired verification: %w", err)
+		}
+		if !prot.empty() {
+			for _, ref := range retiredEventRefs {
+				if ref.Path == "" {
+					continue
+				}
+				var physPath string
+				var st os.FileInfo
+				if _, _, p, pErr := resolveValidatedSnapshotPath(canonRoot, ref.Path); pErr == nil {
+					physPath = p
+					if info, sErr := os.Lstat(p); sErr == nil {
+						st = info
+					}
+				}
+				if prot.protects(ref.Path, physPath, st) {
+					return fmt.Errorf("snapshots: retired event-log segment %q is protected by %s pending txHash recoverability verification", ref.Path, eventLogV8UnverifiedRetainedFile)
+				}
+			}
+		}
 	}
 	started := time.Now()
 	manifest = manifestLookupView(manifest)
@@ -151,9 +233,11 @@ func VerifyActiveEventLogsForRetiredContext(
 		}
 	}
 
-	scoped := TxRangesCoverAll(retiredEventRefs, activeEvents)
+	activeEventRangeSet, activeEventsOK := newMergedTxRangeSet(activeEvents)
+	scoped := activeEventsOK && activeEventRangeSet.coversAll(retiredEventRefs)
 	if scoped && (len(retiredIndexes) > 0 || len(activeIndexes) > 0) {
-		scoped = TxRangesCoverAll(retiredEventRefs, activeIndexes)
+		activeIndexRangeSet, activeIndexesOK := newMergedTxRangeSet(activeIndexes)
+		scoped = activeIndexesOK && activeIndexRangeSet.coversAll(retiredEventRefs)
 	}
 	// Preserve safety if retired event refs exist without active event coverage.
 	if len(retiredEvents) > 0 && len(activeEvents) == 0 {
@@ -163,8 +247,14 @@ func VerifyActiveEventLogsForRetiredContext(
 	targetIndexes := activeIndexes
 	targetEvents := activeEvents
 	if scoped {
-		targetIndexes = FilterOverlappingRefs(activeIndexes, retiredEventRefs)
-		targetEvents = FilterOverlappingRefs(activeEvents, retiredEventRefs)
+		retiredRangeSet, retiredOK := newMergedTxRangeSet(retiredEventRefs)
+		if retiredOK {
+			targetIndexes = retiredRangeSet.filterOverlapping(activeIndexes)
+			targetEvents = retiredRangeSet.filterOverlapping(activeEvents)
+		} else {
+			targetIndexes = nil
+			targetEvents = nil
+		}
 	}
 
 	type indexJob struct {

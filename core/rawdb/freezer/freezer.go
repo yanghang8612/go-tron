@@ -3054,6 +3054,16 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 				freezerLog.Info("Cleaned orphan tx-index runs", "db", datadir, "files", cleanup.Files, "size", gtronlog.Bytes(cleanup.Bytes))
 			}
 		}
+		if freezer.txIndex != nil {
+			if selErr := validateSelectedTransactionIndexStore(cleanDir, freezer.txIndex); selErr != nil {
+				freezerLog.Warn("Skip orphan tx-index v4 upgrade temp cleanup: manifest validation failed", "db", datadir, "err", selErr)
+			} else if tmpCleanupErr := cleanupTransactionIndexV4UpgradeTemps(
+				filepath.Join(cleanDir, transactionIndexDirectoryName, transactionIndexRunsDirectory),
+				protectedTransactionIndexStoreRunNames(freezer.txIndex),
+			); tmpCleanupErr != nil {
+				freezerLog.Warn("Orphan tx-index v4 upgrade temp cleanup failed", "db", datadir, "err", tmpCleanupErr)
+			}
+		}
 	}
 
 	// Create the write batch.

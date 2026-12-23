@@ -253,7 +253,7 @@ func selectTransactionIndexMergePairForLimit(
 		return bestInv, true, nil
 	}
 
-	// Priority 2c: upgrade stranded legacy V1/V2 runs to V3 even when levels
+	// Priority 2c: upgrade stranded legacy V1/V2/V3 runs to V4 even when levels
 	// happen to be strictly decreasing. Prefer pairs where both runs are legacy
 	// (upgrading two files in one merge) before single-legacy pairs, choosing
 	// the smallest combined row count in each tier.
@@ -273,8 +273,8 @@ func selectTransactionIndexMergePairForLimit(
 			if err != nil {
 				return -1, false, err
 			}
-			leftLegacy := leftVer > 0 && leftVer < transactionIndexVersionV3
-			rightLegacy := rightVer > 0 && rightVer < transactionIndexVersionV3
+			leftLegacy := leftVer > 0 && leftVer < transactionIndexVersion
+			rightLegacy := rightVer > 0 && rightVer < transactionIndexVersion
 			if leftLegacy && rightLegacy {
 				if bestBothLegacy < 0 || transactionIndexPairSmaller(runs, i, bestBothLegacy) {
 					bestBothLegacy = i
@@ -377,7 +377,7 @@ func readTransactionIndexRunVersion(path string) (uint32, error) {
 		return 0, errors.New("transaction index: unsupported magic or version")
 	}
 	version := binary.BigEndian.Uint32(header[8:12])
-	if version != 1 && version != transactionIndexVersionV2 && version != transactionIndexVersionV3 {
+	if version != 1 && version != transactionIndexVersionV2 && version != transactionIndexVersionV3 && version != transactionIndexVersionV4 {
 		return 0, errors.New("transaction index: unsupported magic or version")
 	}
 	return version, nil
@@ -431,9 +431,10 @@ func buildOrRecoverMergedTransactionIndexContext(ctx context.Context, path strin
 	expectedRows := left.Rows() + right.Rows()
 	needReplace := false
 	if run, err := OpenTransactionIndexRun(path); err == nil {
-		// Require the current output version (V3): V3 inputs retain only the top
-		// 64 hash bits, which cannot verify the 72-bit fingerprints stored in a
-		// legacy V2 run. Any unpublished legacy file is removed and rebuilt as V3.
+		// Require the current output version (V4): V4 inputs retain only the top
+		// 48 hash bits, which cannot verify higher-precision fingerprints stored
+		// in a legacy V1/V2/V3 run. Any unpublished legacy file is removed and
+		// rebuilt as V4.
 		canRecover := run.Version() == transactionIndexVersion &&
 			run.StartBlock() == left.StartBlock() &&
 			run.EndBlock() == right.EndBlock() &&

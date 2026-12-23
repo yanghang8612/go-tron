@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -280,8 +281,13 @@ type Config struct {
 	UpgradeHistoryV7 bool
 	// EventLogVersion selects the main event-log writer. Zero/2 retains the
 	// legacy V2 writer; 4 writes topic-deduplicated dictionary/framed segments;
-	// 5 writes compressed row/lookup segments with V3 filter indexes.
+	// 5 writes compressed row/lookup segments with V3 filter indexes; 8 writes
+	// txDict-free V8 segments hydrated via EventLogTxHashResolver.
 	EventLogVersion uint32
+	// EventLogTxHashResolver resolves canonical transaction hashes from local
+	// chain block bodies when background event-log compaction upgrades pre-V8
+	// segments into txDict-free V8 segments.
+	EventLogTxHashResolver EventLogTxHashResolver
 	// ColdChainVerificationCache carries the exact locally built event-log and
 	// index pair into the chain-freezer lifecycle's semantic-proof cache. Only
 	// outputs active in the newly published manifest are recorded; a restart
@@ -1779,6 +1785,11 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	var refs []SegmentRef
 	buildDerivedSidecars, buildEventLogs := false, false
 	var chainDB *rawdb.ChainDB
+	var displacedEventAll []SegmentRef
+	var displacedEventProofs []*preV8MergeSourceProof
+	defer func() {
+		closePreV8MergeSourceProofs(displacedEventProofs)
+	}()
 	planDerived := func(syncActive bool) (derived, events bool) {
 		derived = !(r.cfg.DeferDerivedSidecarsWhileSyncing && syncActive && r.derivedSidecarsConfigured())
 		// The independent cursor owns event coverage. Rebuilding a shorter
@@ -1796,7 +1807,21 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		if (derived && r.cfg.BuildBalanceTraces) || events {
 			var err error
 			chainDB, err = r.derivedIndexChainDB()
-			return err
+			if err != nil {
+				return err
+			}
+		}
+		if events {
+			closePreV8MergeSourceProofs(displacedEventProofs)
+			displacedEventProofs = nil
+			var prepErr error
+			displacedEventAll, _, displacedEventProofs, prepErr = prepareDisplacedEventLogVerification(
+				ctx, r.cfg.Dir, productionManifest, startBlock, cutoffBlock,
+				r.cfg.EventLogVersion, r.eventLogTxHashResolverForChain(chainDB),
+			)
+			if prepErr != nil {
+				return prepErr
+			}
 		}
 		return nil
 	}
@@ -2017,6 +2042,11 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		}
 		result.SectionBloomDuration = coldSnapshotPhaseDuration(sectionBloomStarted)
 	}
+	if eventLogBuilt && len(displacedEventProofs) > 0 {
+		if err := verifyPreV8MergeSourcesAfterBuild(ctx, displacedEventProofs); err != nil {
+			return result, err
+		}
+	}
 	// Existing builders finish their bounded work before returning cancellation.
 	// Never publish after observing parent cancellation, even if both files exist.
 	if err := ctx.Err(); err != nil {
@@ -2029,6 +2059,10 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		if eventLogBuilt {
 			if err := validateEventLogRewriteTarget(current, startBlock, cutoffBlock); err != nil {
 				return err
+			}
+			curDisplaced := eventLogRefsInRange(current, startBlock, cutoffBlock)
+			if !slices.Equal(curDisplaced, displacedEventAll) {
+				return fmt.Errorf("snapshots: active event-log refs in [%d,%d] changed concurrently before publication", startBlock, cutoffBlock)
 			}
 		}
 		if current != nil && historyCfg.Dataset == SegmentDatasetStateDomainChange && historyStagingColdRetentionActive(r.cfg.Dir) {
@@ -2905,6 +2939,16 @@ type eventLogChainSource interface {
 	EventLogDB() *rawdb.ChainDB
 }
 
+func (r *Runner) eventLogTxHashResolverForChain(chainDB *rawdb.ChainDB) EventLogTxHashResolver {
+	if r != nil && r.cfg.EventLogTxHashResolver != nil {
+		return r.cfg.EventLogTxHashResolver
+	}
+	if chainDB != nil {
+		return NewChainDBEventLogTxHashResolver(chainDB)
+	}
+	return nil
+}
+
 func (r *Runner) derivedIndexChainDB() (*rawdb.ChainDB, error) {
 	if r == nil || r.chain == nil {
 		return nil, errors.New("snapshots: nil derived index chain source")
@@ -3114,14 +3158,32 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 		result.BalanceTraceDuration = coldSnapshotPhaseDuration(phaseStarted)
 	}
 	var eventLogRef, eventLogIndexRef SegmentRef
+	var displacedEventAll, displacedEventPreV8 []SegmentRef
+	var displacedEventProofs []*preV8MergeSourceProof
+	defer func() {
+		closePreV8MergeSourceProofs(displacedEventProofs)
+	}()
 	if plan.event != nil {
 		phaseStarted := time.Now()
+		var prepErr error
+		displacedEventAll, displacedEventPreV8, displacedEventProofs, prepErr = prepareDisplacedEventLogVerification(
+			context.Background(), r.cfg.Dir, baseManifest, plan.event.from, plan.event.to,
+			r.cfg.EventLogVersion, r.eventLogTxHashResolverForChain(chainDB),
+		)
+		if prepErr != nil {
+			return syncCriticalEventLog, prepErr
+		}
 		eventRefs, buildErr := buildEventLogPairFromChainWithScope(chainDB, r.cfg.Dir, plan.event.from, plan.event.to, EventLogBuildOptions{
 			Version: r.cfg.EventLogVersion,
 			ETL:     r.cfg.ETL,
 		}, sidecarPending)
 		if buildErr != nil {
 			return syncCriticalEventLog, buildErr
+		}
+		if len(displacedEventProofs) > 0 {
+			if postErr := verifyPreV8MergeSourcesAfterBuild(context.Background(), displacedEventProofs); postErr != nil {
+				return syncCriticalEventLog, postErr
+			}
 		}
 		eventLogRef, eventLogIndexRef, buildErr = eventLogBuildCompanions(eventRefs)
 		if buildErr != nil {
@@ -3172,13 +3234,35 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 	publishStarted := time.Now()
 	validate := func(current *Manifest) error {
 		if plan.event != nil {
-			return validateEventLogRewriteTarget(current, plan.event.from, plan.event.to)
+			if err := validateEventLogRewriteTarget(current, plan.event.from, plan.event.to); err != nil {
+				return err
+			}
+			curDisplaced := eventLogRefsInRange(current, plan.event.from, plan.event.to)
+			if !slices.Equal(curDisplaced, displacedEventAll) {
+				return fmt.Errorf("snapshots: active event-log refs in [%d,%d] changed concurrently before publication", plan.event.from, plan.event.to)
+			}
 		}
 		return nil
 	}
-	updated, err := NewAggregator(r.cfg.Dir).integrateWithManifestValidated(manifest.VisibleTxStart, manifest.VisibleTxEnd, refs, baseManifest, validate)
+	var clearAfterPublish func(canonRoot string, _ *Manifest) error
+	if plan.event != nil && len(displacedEventPreV8) > 0 {
+		stalePaths := make([]string, 0, len(displacedEventPreV8))
+		for _, ref := range displacedEventPreV8 {
+			if ref.Path != "" {
+				stalePaths = append(stalePaths, ref.Path)
+			}
+		}
+		if len(stalePaths) > 0 {
+			clearAfterPublish = func(canonRoot string, _ *Manifest) error {
+				return removeEventLogV8UnverifiedRetained(canonRoot, stalePaths)
+			}
+		}
+	}
+	updated, err := NewAggregator(r.cfg.Dir).integrateWithManifestValidatedAndAfterPublish(manifest.VisibleTxStart, manifest.VisibleTxEnd, refs, baseManifest, validate, clearAfterPublish)
 	if err != nil {
-		if isManifestPostRenameSyncError(err) {
+		if updated != nil {
+			sidecarPublished = true
+		} else if isManifestPostRenameSyncError(err) {
 			sidecarPostRenameUncertain = true
 		}
 		return syncCriticalEventLog, err

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/metrics"
@@ -21,8 +22,9 @@ const (
 	defaultEventLogCompactionMaxSourceSegments  = 128
 	defaultEventLogCompactionMaxSourceMainBytes = uint64(256 << 20)
 	defaultEventLogCompactionMinV5MergeSegments = 16
-	defaultEventLogCompactionMaxSpan            = uint64(320_000)
-	eventLogCompactionMetricsPrefix             = defaultColdSnapshotMetrics + "event_log_compaction/"
+	defaultEventLogCompactionMaxSpan         = uint64(320_000)
+	eventLogCompactionMetricsPrefix          = defaultColdSnapshotMetrics + "event_log_compaction/"
+	maxEventLogGuardActiveBindingsPerRetired = 16
 )
 
 var (
@@ -33,7 +35,33 @@ var (
 	eventLogCompactionBytesSavedCounter   = metrics.NewRegisteredCounter(eventLogCompactionMetricsPrefix+"bytes_saved", nil)
 	eventLogCompactionDeletedFilesCounter = metrics.NewRegisteredCounter(eventLogCompactionMetricsPrefix+"deleted_files", nil)
 	eventLogCompactionLastDurationGauge   = metrics.NewRegisteredGauge(eventLogCompactionMetricsPrefix+"last_duration_ns", nil)
+
+	testEventLogCleanupGuardActiveChecks    atomic.Int64
+	testEventLogCleanupGuardManifestReads   atomic.Int64
+	testBeforeEventLogCompactionCleanupHook func(dir string, published []SegmentRef, sources []SegmentRef)
 )
+
+type eventLogMarkerAction int
+
+const (
+	eventLogMarkerActionNone eventLogMarkerAction = iota
+	eventLogMarkerActionAddPending
+	eventLogMarkerActionClearReplaced
+)
+
+// eventLogCleanupGuard enforces lock-bound manifest generation + digest,
+// per-file O(1) active V8 replacement identity bindings, exact verified
+// retired source identity bindings, and (for reconciliation) lock-bound
+// pending->verified_for_removal marker promotion inside
+// deleteObsoleteEventLogCompactionFilesWithGuard.
+type eventLogCleanupGuard struct {
+	expectedGen                uint64
+	expectedDigest             [32]byte
+	activeByRetired            map[string][]verifiedActiveV8Binding
+	verifiedSources            map[string]verifiedActiveV8Binding
+	promotePendingMarkers      map[string]struct{}
+	requireVerifiedMainSources bool
+}
 
 // EventLogCompactionConfig controls bounded compaction of cold event-log pairs
 // into 65k-block V5 main segments + V3 split-block bloom filter sidecars.
@@ -46,6 +74,9 @@ type EventLogCompactionConfig struct {
 	RetainObsoleteSegments bool
 	DryRun                 bool
 	VerificationCache      *ChainFreezerVerificationCache
+	// TxHashResolver is optionally attached to the pinned rewrite reader when
+	// reading txDict-free V8 segments (for example, explicit V8 -> V6/V7 rebuilds).
+	TxHashResolver EventLogTxHashResolver
 	// MinFromBlockHint lets a long-lived runner skip already-settled V5+V3 prefixes
 	// without reopening their file headers on every pass. When empty or nothing
 	// is found after the hint, callers only probe the prefix if needed.
@@ -162,8 +193,15 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 		return EventLogCompactionResult{}, errors.New("snapshots: event-log compaction directory is empty")
 	}
 	cfg = cfg.withDefaults()
-	if cfg.TargetVersion != EventLogSegmentV6Version && cfg.TargetVersion != EventLogSegmentV7Version {
-		return EventLogCompactionResult{}, fmt.Errorf("snapshots: unsupported event-log compaction target version %d (want 6 or 7)", cfg.TargetVersion)
+	if cfg.TargetVersion != EventLogSegmentV6Version && cfg.TargetVersion != EventLogSegmentV7Version && cfg.TargetVersion != EventLogSegmentV8Version {
+		return EventLogCompactionResult{}, fmt.Errorf("snapshots: unsupported event-log compaction target version %d (want 6, 7, or 8)", cfg.TargetVersion)
+	}
+	// P2-03: Validate PendingRetiredTrim and PendingRetiredTrimRefs paths BEFORE
+	// building or publishing so non-canonical paths (e.g. "log/./a.seg") fail
+	// immediately without advancing manifest generation or entering retry lists.
+	pendingTrimPaths, pendingTrimRefMap, err := resolvePendingRetiredTrimInput(cfg.PendingRetiredTrim, cfg.PendingRetiredTrimRefs, cfg.pendingRetiredTrimRefs)
+	if err != nil {
+		return EventLogCompactionResult{}, err
 	}
 	if !cfg.DryRun {
 		if pending, jErr := hasPendingHistoryMigrationJournal(dir); jErr != nil {
@@ -202,7 +240,32 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 		return EventLogCompactionResult{}, err
 	}
 
+	var probedSourceVersions map[string]uint32
+	if cfg.TargetVersion == EventLogSegmentV8Version {
+		probedSourceVersions = make(map[string]uint32, len(sel.sources))
+		hasProbedPreV8 := false
+		for _, src := range sel.sources {
+			srcVer, verErr := eventLogSegmentVersionFast(dir, src)
+			if verErr != nil {
+				return EventLogCompactionResult{}, fmt.Errorf("snapshots: probe event-log compaction source %q: %w", src.Path, verErr)
+			}
+			probedSourceVersions[src.Path] = srcVer
+			if srcVer < EventLogSegmentV8Version {
+				hasProbedPreV8 = true
+			}
+		}
+		if hasProbedPreV8 && !cfg.RetainObsoleteSegments && cfg.TxHashResolver == nil {
+			return EventLogCompactionResult{}, errEventLogV8DestructiveRequiresResolver
+		}
+		if hook := testAfterEventLogCompactionProbeHook; hook != nil {
+			hook(dir, sel.sources)
+		}
+	}
+
 	pinned := newPinnedManager(dir, manifestLookupView(manifest), cfg.VerificationCache)
+	if cfg.TxHashResolver != nil {
+		pinned.SetEventLogTxHashResolver(cfg.TxHashResolver)
+	}
 	reader, release, err := pinEventLogRewriteReader(pinned)
 	if err != nil {
 		return EventLogCompactionResult{}, err
@@ -230,7 +293,7 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 	}()
 	endBuild := beginPendingSnapshotBuild(dir)
 	defer endBuild()
-	v5Ref, idxRef, err := buildAnchoredEventLogCompactPairWithScope(reader, dir, sel.fromBlock, sel.toBlock, sel.sources, cfg.TargetVersion, pending)
+	v5Ref, idxRef, verifiedSourceBindings, err := buildAnchoredEventLogCompactPairContextWithProofPolicyAndScope(ctx, reader, dir, sel.fromBlock, sel.toBlock, sel.sources, cfg.TargetVersion, cfg.TxHashResolver, !cfg.RetainObsoleteSegments, pending)
 	if err == nil {
 		pending.PinRefs(v5Ref, idxRef)
 	}
@@ -238,6 +301,28 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 	releaseReader()
 	if err != nil {
 		return EventLogCompactionResult{}, err
+	}
+
+	// P1-02: Derive pre-V8 classification, resolver enforcement, and pending
+	// marker membership STRICTLY from authenticated open-fd proof versions
+	// (never trusting pre-checksum version probes alone).
+	var preV8Sources []SegmentRef
+	if cfg.TargetVersion == EventLogSegmentV8Version {
+		for _, src := range sel.sources {
+			b, ok := verifiedSourceBindings[src.Path]
+			if !ok || b.version == 0 {
+				return EventLogCompactionResult{}, fmt.Errorf("snapshots: missing authenticated source proof version for %q", src.Path)
+			}
+			if probedVer, hadProbe := probedSourceVersions[src.Path]; hadProbe && probedVer != b.version {
+				return EventLogCompactionResult{}, fmt.Errorf("snapshots: event-log compaction source %q version changed from probed %d to authenticated %d", src.Path, probedVer, b.version)
+			}
+			if b.version < EventLogSegmentV8Version {
+				preV8Sources = append(preV8Sources, src)
+			}
+		}
+		if len(preV8Sources) > 0 && !cfg.RetainObsoleteSegments && cfg.TxHashResolver == nil {
+			return EventLogCompactionResult{}, errEventLogV8DestructiveRequiresResolver
+		}
 	}
 	var maxSourceSteps uint64
 	for _, s := range sel.sources {
@@ -258,21 +343,33 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 		return EventLogCompactionResult{}, err
 	}
 
-	pendingTrimPaths, pendingTrimRefMap := resolvePendingRetiredTrimInput(cfg.PendingRetiredTrim, cfg.PendingRetiredTrimRefs, cfg.pendingRetiredTrimRefs)
-	publishRefs := []SegmentRef{v5Ref, idxRef}
-	published, pendingTrimmed, retryableTrimRefs, err := publishEventLogCompactionManifestWithPendingTrimRefs(dir, sel, publishRefs, pendingTrimPaths, pendingTrimRefMap)
-	if err != nil {
-		if isManifestPostRenameSyncError(err) {
-			postRenameUncertain = true
+	markerAction := eventLogMarkerActionNone
+	var markerRefs []SegmentRef
+	if cfg.TargetVersion == EventLogSegmentV8Version && len(preV8Sources) > 0 {
+		if cfg.RetainObsoleteSegments && cfg.TxHashResolver == nil {
+			markerAction = eventLogMarkerActionAddPending
+			markerRefs = preV8Sources
+		} else if cfg.RetainObsoleteSegments && cfg.TxHashResolver != nil {
+			// Retained + verified 100% recoverability: clear stale pending entries
+			// atomically inside manifestPublicationMu right after rename.
+			markerAction = eventLogMarkerActionClearReplaced
+			markerRefs = preV8Sources
 		}
-		return EventLogCompactionResult{}, err
+		// P1-03a: For destructive V8 compactions (!cfg.RetainObsoleteSegments),
+		// route all pending -> verified_for_removal promotions through guarded
+		// cleanup (deleteObsoleteEventLogCompactionFilesWithGuard).
+	} else if cfg.TargetVersion < EventLogSegmentV8Version {
+		// Replaced by <V8 segment (which retains txDict): clear stale marker
+		// entries atomically inside manifestPublicationMu right after rename.
+		markerAction = eventLogMarkerActionClearReplaced
+		markerRefs = sel.sources
 	}
-	compacted = true
-	pending.Release()
+
+	publishRefs := []SegmentRef{v5Ref, idxRef}
 	beforeTotal := sel.sourceMainBytes + sel.sourceIdxBytes
 	afterTotal := v5Ref.Size + idxRef.Size
 	saved := signedByteSavings(beforeTotal, afterTotal)
-	buildCommittedResult := func(deletedFiles int, retiredTrimmed int, unlinkedMap map[string]SegmentRef, retryMap map[string]SegmentRef) EventLogCompactionResult {
+	buildCommittedResult := func(gen uint64, deletedFiles int, retiredTrimmed int, unlinkedMap map[string]SegmentRef, retryMap map[string]SegmentRef) EventLogCompactionResult {
 		var uPaths []string
 		var uSlice []SegmentRef
 		if len(unlinkedMap) > 0 {
@@ -316,13 +413,45 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 			RetryableRetiredTrimRefs: rSlice,
 			unlinkedRefs:             unlinkedMap,
 			retryableRetiredTrimRefs: retryMap,
-			Generation:               published.Generation,
+			Generation:               gen,
 			Segments:                 publishRefs,
 		}
 	}
+	published, publishedDigest, publishedBindings, pendingTrimmed, retryableTrimRefs, err := publishEventLogCompactionManifestWithPendingTrimRefsAndOptions(dir, sel, publishRefs, pendingTrimPaths, pendingTrimRefMap, markerAction, markerRefs)
+	if err != nil {
+		if published != nil {
+			// P2-01b: Manifest publication succeeded (published != nil), so
+			// newly published active files and committed counters are preserved
+			// and obsolete sources are NOT unlinked on post-publication error.
+			compacted = true
+			pending.Release()
+			return buildCommittedResult(published.Generation, 0, pendingTrimmed, nil, retryableTrimRefs), err
+		}
+		if isManifestPostRenameSyncError(err) {
+			postRenameUncertain = true
+			uncertainRes := EventLogCompactionResult{
+				retryableRetiredTrimRefs: retryableTrimRefs,
+			}
+			if len(retryableTrimRefs) > 0 {
+				rKeys := make([]string, 0, len(retryableTrimRefs))
+				for p := range retryableTrimRefs {
+					rKeys = append(rKeys, p)
+				}
+				sort.Strings(rKeys)
+				uncertainRes.RetryableRetiredTrimRefs = make([]SegmentRef, 0, len(rKeys))
+				for _, p := range rKeys {
+					uncertainRes.RetryableRetiredTrimRefs = append(uncertainRes.RetryableRetiredTrimRefs, retryableTrimRefs[p])
+				}
+			}
+			return uncertainRes, err
+		}
+		return EventLogCompactionResult{}, err
+	}
+	compacted = true
+	pending.Release()
 	if cfg.VerificationCache != nil {
 		if err := cfg.VerificationCache.recordTrustedEventLogs(dir, idxRef, []SegmentRef{v5Ref}); err != nil {
-			return buildCommittedResult(0, pendingTrimmed, nil, retryableTrimRefs), fmt.Errorf("snapshots: record compacted event-log verification proof: %w", err)
+			return buildCommittedResult(published.Generation, 0, pendingTrimmed, nil, retryableTrimRefs), fmt.Errorf("snapshots: record compacted event-log verification proof: %w", err)
 		}
 		var obsoleteIndexes []SegmentRef
 		for _, oldIdx := range sel.replacedIndexes {
@@ -337,15 +466,62 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 
 	var deletedFiles int
 	retiredTrimmed := pendingTrimmed
+	publishedGen := published.Generation
 	var unlinkedRefs map[string]SegmentRef
 	if !cfg.RetainObsoleteSegments {
-		deletedRefs, derr := deleteObsoleteEventLogCompactionFiles(dir, sel.sources, sel.replacedIndexes, publishRefs)
+		if hook := testBeforeEventLogCompactionCleanupHook; hook != nil {
+			hook(dir, publishRefs, sel.sources)
+		}
+		// P1-01 + P1-02: Guard EVERY destructive compaction target (V6, V7, and
+		// V8) with published (expectedGen, expectedDigest) AND published active
+		// replacement bindings so same-size replacement corruption or concurrent
+		// reactivation / pending V8 marking aborts before unlinking old sources.
+		var replacementBindings []verifiedActiveV8Binding
+		if b, ok := publishedBindings[v5Ref.Path]; ok {
+			replacementBindings = append(replacementBindings, b)
+		}
+		if b, ok := publishedBindings[idxRef.Path]; ok && idxRef.Path != v5Ref.Path {
+			replacementBindings = append(replacementBindings, b)
+		}
+		activeByRetired := make(map[string][]verifiedActiveV8Binding, len(sel.sources)+len(sel.replacedIndexes))
+		if len(replacementBindings) > 0 {
+			for _, src := range sel.sources {
+				if src.Path != "" {
+					activeByRetired[src.Path] = replacementBindings
+				}
+			}
+			for _, oldIdx := range sel.replacedIndexes {
+				if oldIdx.Path != "" {
+					activeByRetired[oldIdx.Path] = replacementBindings
+				}
+			}
+		}
+		cleanupGuard := &eventLogCleanupGuard{
+			expectedGen:     published.Generation,
+			expectedDigest:  publishedDigest,
+			activeByRetired: activeByRetired,
+		}
+		if cfg.TargetVersion == EventLogSegmentV8Version {
+			var promotePending map[string]struct{}
+			if len(preV8Sources) > 0 {
+				promotePending = make(map[string]struct{}, len(preV8Sources))
+				for _, src := range preV8Sources {
+					if src.Path != "" {
+						promotePending[src.Path] = struct{}{}
+					}
+				}
+			}
+			cleanupGuard.verifiedSources = verifiedSourceBindings
+			cleanupGuard.promotePendingMarkers = promotePending
+			cleanupGuard.requireVerifiedMainSources = true
+		}
+		deletedRefs, derr := deleteObsoleteEventLogCompactionFilesWithGuard(dir, sel.sources, sel.replacedIndexes, publishRefs, syncSnapshotOutputDirHook, cleanupGuard)
 		deletedFiles = len(deletedRefs)
 		if derr != nil {
 			// The compacted manifest is already published: return every
 			// successfully unlinked ref alongside prior retryable refs so
 			// callers never lose exact deletion proofs on partial cleanup/sync errors.
-			return buildCommittedResult(deletedFiles, retiredTrimmed, deletedRefs, retryableTrimRefs), derr
+			return buildCommittedResult(publishedGen, deletedFiles, retiredTrimmed, deletedRefs, retryableTrimRefs), derr
 		}
 		if deletedFiles > 0 {
 			if cfg.DeferRetiredTrim {
@@ -355,10 +531,16 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 				for p := range deletedRefs {
 					deletedPaths[p] = struct{}{}
 				}
-				trimmedNow, retryNow, err := trimUnlinkedEventLogRetiredManifestWithRefsAndRetry(dir, deletedPaths, deletedRefs)
+				clearMarker := cfg.TargetVersion == EventLogSegmentV8Version && len(preV8Sources) > 0
+				trimmedManifest, trimmedNow, retryNow, err := trimUnlinkedEventLogRetiredManifestCore(dir, false, 0, deletedPaths, deletedRefs, clearMarker)
+				if trimmedManifest != nil {
+					publishedGen = trimmedManifest.Generation
+				}
+				retiredTrimmed += trimmedNow
 				if err != nil {
-					// Immediate trim did not publish: preserve ALL unlinked
-					// deletedRefs plus retryNow and prior retryableTrimRefs for retry.
+					// Preserve ALL unlinked deletedRefs plus retryNow and prior
+					// retryableTrimRefs for retry (including when trimmedManifest
+					// committed and only post-trim marker clearing failed).
 					mergedRetry := make(map[string]SegmentRef, len(retryableTrimRefs)+len(retryNow)+len(deletedRefs))
 					for p, r := range retryableTrimRefs {
 						mergedRetry[p] = r
@@ -369,9 +551,8 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 					for p, r := range deletedRefs {
 						mergedRetry[p] = r
 					}
-					return buildCommittedResult(deletedFiles, retiredTrimmed, deletedRefs, mergedRetry), err
+					return buildCommittedResult(publishedGen, deletedFiles, retiredTrimmed, deletedRefs, mergedRetry), err
 				}
-				retiredTrimmed += trimmedNow
 				if len(retryNow) > 0 {
 					if retryableTrimRefs == nil {
 						retryableTrimRefs = make(map[string]SegmentRef, len(retryNow))
@@ -384,7 +565,7 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 		}
 	}
 
-	res := buildCommittedResult(deletedFiles, retiredTrimmed, unlinkedRefs, retryableTrimRefs)
+	res := buildCommittedResult(publishedGen, deletedFiles, retiredTrimmed, unlinkedRefs, retryableTrimRefs)
 	eventLogCompactionMergesCounter.Inc(1)
 	eventLogCompactionSourceSegsCounter.Inc(int64(res.SourceSegments))
 	eventLogCompactionBytesBeforeCounter.Inc(coldSnapshotUintGauge(beforeTotal))
@@ -412,6 +593,29 @@ func buildAnchoredEventLogCompactPair(reader rawdbEventLogReaderWithAnchor, dir 
 }
 
 func buildAnchoredEventLogCompactPairWithScope(reader rawdbEventLogReaderWithAnchor, dir string, fromBlock, toBlock uint64, sources []SegmentRef, version uint32, ownerScope *pendingOutputScope) (SegmentRef, SegmentRef, error) {
+	return buildAnchoredEventLogCompactPairContextWithScope(context.Background(), reader, dir, fromBlock, toBlock, sources, version, ownerScope)
+}
+
+func buildAnchoredEventLogCompactPairContextWithScope(ctx context.Context, reader rawdbEventLogReaderWithAnchor, dir string, fromBlock, toBlock uint64, sources []SegmentRef, version uint32, ownerScope *pendingOutputScope) (SegmentRef, SegmentRef, error) {
+	return buildAnchoredEventLogCompactPairContextWithResolverAndScope(ctx, reader, dir, fromBlock, toBlock, sources, version, nil, ownerScope)
+}
+
+func buildAnchoredEventLogCompactPairContextWithResolverAndScope(ctx context.Context, reader rawdbEventLogReaderWithAnchor, dir string, fromBlock, toBlock uint64, sources []SegmentRef, version uint32, txHashResolver EventLogTxHashResolver, ownerScope *pendingOutputScope) (SegmentRef, SegmentRef, error) {
+	evRef, idxRef, _, err := buildAnchoredEventLogCompactPairContextWithProofAndScope(ctx, reader, dir, fromBlock, toBlock, sources, version, txHashResolver, ownerScope)
+	return evRef, idxRef, err
+}
+
+func buildAnchoredEventLogCompactPairContextWithProofAndScope(ctx context.Context, reader rawdbEventLogReaderWithAnchor, dir string, fromBlock, toBlock uint64, sources []SegmentRef, version uint32, txHashResolver EventLogTxHashResolver, ownerScope *pendingOutputScope) (SegmentRef, SegmentRef, map[string]verifiedActiveV8Binding, error) {
+	return buildAnchoredEventLogCompactPairContextWithProofPolicyAndScope(ctx, reader, dir, fromBlock, toBlock, sources, version, txHashResolver, false, ownerScope)
+}
+
+func buildAnchoredEventLogCompactPairContextWithProofPolicyAndScope(ctx context.Context, reader rawdbEventLogReaderWithAnchor, dir string, fromBlock, toBlock uint64, sources []SegmentRef, version uint32, txHashResolver EventLogTxHashResolver, requireResolverForPreV8 bool, ownerScope *pendingOutputScope) (SegmentRef, SegmentRef, map[string]verifiedActiveV8Binding, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return SegmentRef{}, SegmentRef{}, nil, err
+	}
 	requireAnchor := false
 	for _, ref := range sources {
 		if ref.SourceBlockHash != "" {
@@ -424,24 +628,71 @@ func buildAnchoredEventLogCompactPairWithScope(reader rawdbEventLogReaderWithAnc
 		var err error
 		anchor, err = requireEventLogReaderAnchor(reader, fromBlock, toBlock)
 		if err != nil {
-			return SegmentRef{}, SegmentRef{}, err
+			return SegmentRef{}, SegmentRef{}, nil, err
 		}
 	}
-	evRef, idxRef, err := buildEventLogCompactPairFromReaderWorkersWithScope(reader, dir, fromBlock, toBlock, version, eventLogPayloadWorkers(), ownerScope)
+	var (
+		evRef           SegmentRef
+		idxRef          SegmentRef
+		verifiedSources map[string]verifiedActiveV8Binding
+		err             error
+	)
+	useFastV8Transcode := false
+	if version == EventLogSegmentV8Version && len(sources) == 1 && sources[0].FromTxNum == fromBlock && sources[0].ToTxNum == toBlock {
+		if srcVer, verErr := eventLogSegmentVersionFast(dir, sources[0]); verErr == nil && (srcVer == EventLogSegmentV6Version || srcVer == EventLogSegmentV7Version) {
+			useFastV8Transcode = true
+		}
+	}
+	if useFastV8Transcode {
+		var srcBinding verifiedActiveV8Binding
+		evRef, idxRef, srcBinding, err = transcodeEventLogSegmentToV8PairWithProofPolicyAndScope(ctx, dir, sources[0], ownerScope, txHashResolver, requireResolverForPreV8)
+		if err == nil {
+			verifiedSources = map[string]verifiedActiveV8Binding{sources[0].Path: srcBinding}
+		}
+	} else {
+		var mergeProofs []*preV8MergeSourceProof
+		if version == EventLogSegmentV8Version && len(sources) > 0 {
+			// P1-01b + P1-02: Authenticate open-fd SHA-256, header version, and
+			// identity bindings for EVERY main source participating in V8
+			// compaction (both pre-V8 and existing V8 inputs), enforcing
+			// requireResolverForPreV8 and running 100% block-body txHash
+			// recoverability verification on every authenticated pre-V8 input.
+			mergeProofs, err = verifyEventLogSourcesBeforeV8Build(ctx, dir, sources, txHashResolver, requireResolverForPreV8)
+			if err != nil {
+				return SegmentRef{}, SegmentRef{}, nil, err
+			}
+			defer closePreV8MergeSourceProofs(mergeProofs)
+			verifiedSources = make(map[string]verifiedActiveV8Binding, len(mergeProofs))
+			for _, p := range mergeProofs {
+				verifiedSources[p.checksum.ref.Path] = p.checksum.binding()
+			}
+			if binder, ok := reader.(eventLogVerifiedSourceBinder); ok {
+				binder.setVerifiedEventLogSourceBindings(verifiedSources)
+				defer binder.setVerifiedEventLogSourceBindings(nil)
+			}
+			if hook := testAfterVerifyV8MergeSourcesBeforeBuildHook; hook != nil {
+				hook(dir, sources)
+			}
+		}
+		evRef, idxRef, err = buildEventLogCompactPairFromReaderWorkersWithScope(reader, dir, fromBlock, toBlock, version, eventLogPayloadWorkers(), ownerScope)
+		if err == nil && len(mergeProofs) > 0 {
+			err = verifyPreV8MergeSourcesAfterBuild(ctx, mergeProofs)
+		}
+	}
 	if err != nil {
-		return SegmentRef{}, SegmentRef{}, err
+		return SegmentRef{}, SegmentRef{}, nil, err
 	}
 	if requireAnchor {
 		current, err := requireEventLogReaderAnchor(reader, fromBlock, toBlock)
 		if err != nil {
-			return SegmentRef{}, SegmentRef{}, err
+			return SegmentRef{}, SegmentRef{}, nil, err
 		}
 		if current != anchor {
-			return SegmentRef{}, SegmentRef{}, fmt.Errorf("snapshots: event-log compaction terminal source changed at block %d", toBlock)
+			return SegmentRef{}, SegmentRef{}, nil, fmt.Errorf("snapshots: event-log compaction terminal source changed at block %d", toBlock)
 		}
 		evRef.SourceBlockHash = anchor.Hex()
 	}
-	return evRef, idxRef, nil
+	return evRef, idxRef, verifiedSources, nil
 }
 
 type rawdbEventLogReaderWithAnchor interface {
@@ -492,8 +743,16 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 
 	isSettled := func(i int) (bool, error) {
 		ver, err := mainVersion(i)
-		if err != nil || ver < targetVer {
+		if err != nil {
 			return false, err
+		}
+		// Never select a higher-version segment (e.g., txDict-free V8) for
+		// automatic downgrade or merge into a lower TargetVersion (e.g., V6/V7).
+		if ver > targetVer {
+			return true, nil
+		}
+		if ver < targetVer {
+			return false, nil
 		}
 		overlapping := eventLogRefsForIndex(idxRefs, refs[i])
 		if len(overlapping) != 1 || overlapping[0].FromTxNum != refs[i].FromTxNum || overlapping[0].ToTxNum != refs[i].ToTxNum {
@@ -513,11 +772,14 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 	// segmentUpgradeTier classifies segments for PreferLegacy prioritization:
 	//   2 = strictly legacy (< V5 main or missing/non-V3 index), highest priority
 	//   1 = older compact format (< targetVer, e.g. V5->V6 or V5/V6->V7)
-	//   0 = already at targetVer with valid V3 index
+	//   0 = already at targetVer (or newer) with valid V3 index
 	segmentUpgradeTier := func(i int) (int, error) {
 		ver, err := mainVersion(i)
 		if err != nil {
 			return 0, err
+		}
+		if ver > targetVer {
+			return 0, nil
 		}
 		if ver < EventLogSegmentV5Version {
 			return 2, nil
@@ -549,6 +811,9 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 			ver, err := mainVersion(i)
 			if err != nil {
 				return eventLogCompactionSelection{}, false, err
+			}
+			if ver > targetVer {
+				return eventLogCompactionSelection{}, false, nil
 			}
 			if ver < EventLogSegmentV5Version {
 				maxTier = 2
@@ -876,6 +1141,8 @@ func eventLogSegmentVersionFast(dir string, ref SegmentRef) (uint32, error) {
 		return EventLogSegmentV6Version, nil
 	case eventLogMagicV7:
 		return EventLogSegmentV7Version, nil
+	case eventLogMagicV8:
+		return EventLogSegmentV8Version, nil
 	default:
 		return 0, fmt.Errorf("snapshots: event log %q has invalid magic", ref.Path)
 	}
@@ -912,14 +1179,15 @@ func publishEventLogCompactionManifestWithPendingTrim(dir string, sel eventLogCo
 }
 
 type eventLogRetiredTrimVerifier struct {
-	canonRoot      string
-	allowTrim      bool
-	activePaths    map[string]struct{}
-	activePhys     map[string]struct{}
-	publishedPaths map[string]struct{}
-	publishedPhys  map[string]struct{}
-	expectedRefs   map[string]SegmentRef
-	syncedDirs     map[string]struct{}
+	canonRoot         string
+	allowTrim         bool
+	activePaths       map[string]struct{}
+	activePhys        map[string]struct{}
+	publishedPaths    map[string]struct{}
+	publishedPhys     map[string]struct{}
+	expectedRefs      map[string]SegmentRef
+	syncedDirs        map[string]struct{}
+	pendingMarkerSnap *eventLogV8UnverifiedRetainedSnapshot
 }
 
 // newEventLogRetiredTrimVerifier builds fail-closed protection sets under
@@ -988,29 +1256,51 @@ func newEventLogRetiredTrimVerifier(canonRoot string, activeSegments []SegmentRe
 			v.publishedPhys[phys] = struct{}{}
 		}
 	}
+	// P2-04: Load current pending unverified-retained marker snapshot under
+	// manifestPublicationMu so neither piggyback nor standalone deferred trims
+	// can ever drop a manifest.Retired ref protected by a pending marker.
+	pendingSnap, snapErr := loadEventLogV8UnverifiedRetainedSnapshot(canonRoot)
+	if snapErr != nil {
+		v.allowTrim = false
+		return v
+	}
+	v.pendingMarkerSnap = pendingSnap
 	return v
 }
 
-func resolvePendingRetiredTrimInput(paths []string, refsSlice []SegmentRef, refsMap map[string]SegmentRef) ([]string, map[string]SegmentRef) {
+func resolvePendingRetiredTrimInput(paths []string, refsSlice []SegmentRef, refsMap map[string]SegmentRef) ([]string, map[string]SegmentRef, error) {
 	merged := make(map[string]SegmentRef, len(refsSlice)+len(refsMap))
 	for p, r := range refsMap {
-		if p != "" && r.Path == p {
-			merged[p] = r
+		normKey, err := validateEventLogV8MarkerRelPath(p)
+		if err != nil {
+			return nil, nil, fmt.Errorf("snapshots: invalid pending retired trim map key %q: %w", p, err)
 		}
+		normRef, err := validateEventLogV8MarkerRelPath(r.Path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("snapshots: invalid pending retired trim ref path %q: %w", r.Path, err)
+		}
+		if normKey != normRef {
+			return nil, nil, fmt.Errorf("snapshots: mismatched pending retired trim key %q and ref path %q", p, r.Path)
+		}
+		merged[normKey] = r
 	}
 	for _, r := range refsSlice {
-		if r.Path != "" {
-			merged[r.Path] = r
+		normRef, err := validateEventLogV8MarkerRelPath(r.Path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("snapshots: invalid pending retired trim ref path %q: %w", r.Path, err)
 		}
+		merged[normRef] = r
 	}
 	if len(paths) == 0 && len(merged) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	pathSet := make(map[string]struct{}, len(paths)+len(merged))
 	for _, p := range paths {
-		if p != "" {
-			pathSet[p] = struct{}{}
+		normPath, err := validateEventLogV8MarkerRelPath(p)
+		if err != nil {
+			return nil, nil, fmt.Errorf("snapshots: invalid pending retired trim path %q: %w", p, err)
 		}
+		pathSet[normPath] = struct{}{}
 	}
 	for p := range merged {
 		pathSet[p] = struct{}{}
@@ -1020,7 +1310,7 @@ func resolvePendingRetiredTrimInput(paths []string, refsSlice []SegmentRef, refs
 		outPaths = append(outPaths, p)
 	}
 	sort.Strings(outPaths)
-	return outPaths, merged
+	return outPaths, merged, nil
 }
 
 func (v *eventLogRetiredTrimVerifier) canTrim(ref SegmentRef) (ok bool, retryable bool) {
@@ -1060,6 +1350,15 @@ func (v *eventLogRetiredTrimVerifier) canTrim(ref SegmentRef) (ok bool, retryabl
 	}
 	if isPendingSnapshotOutput(v.canonRoot, normRel) {
 		return false, true
+	}
+	if v.pendingMarkerSnap != nil {
+		isPending, pErr := v.pendingMarkerSnap.protectsPendingFresh(v.canonRoot, normRel, physPath, nil)
+		if pErr != nil {
+			return false, true
+		}
+		if isPending {
+			return false, false
+		}
 	}
 	// Confirm the file is currently absent on disk (a recreated file that was
 	// subsequently retired again MUST keep its retired metadata).
@@ -1124,27 +1423,33 @@ func (v *eventLogRetiredTrimVerifier) canTrim(ref SegmentRef) (ok bool, retryabl
 }
 
 func publishEventLogCompactionManifestWithPendingTrimRefs(dir string, sel eventLogCompactionSelection, publishRefs []SegmentRef, pendingRetiredTrim []string, pendingRetiredTrimRefs map[string]SegmentRef) (*Manifest, int, map[string]SegmentRef, error) {
+	m, _, _, trimmed, retryable, err := publishEventLogCompactionManifestWithPendingTrimRefsAndOptions(dir, sel, publishRefs, pendingRetiredTrim, pendingRetiredTrimRefs, eventLogMarkerActionNone, nil)
+	return m, trimmed, retryable, err
+}
+
+func publishEventLogCompactionManifestWithPendingTrimRefsAndOptions(dir string, sel eventLogCompactionSelection, publishRefs []SegmentRef, pendingRetiredTrim []string, pendingRetiredTrimRefs map[string]SegmentRef, markerAction eventLogMarkerAction, markerRefs []SegmentRef) (*Manifest, [32]byte, map[string]verifiedActiveV8Binding, int, map[string]SegmentRef, error) {
+	var zeroDigest [32]byte
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
 
 	guard, err := verifyAndSyncPhysicalSegmentRefsWithGuard(dir, publishRefs, nil)
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, zeroDigest, nil, 0, nil, err
 	}
 	canonRoot := guard.canonRoot
 	if pending, jErr := hasPendingHistoryMigrationJournal(canonRoot); jErr != nil {
-		return nil, 0, nil, jErr
+		return nil, zeroDigest, nil, 0, nil, jErr
 	} else if pending {
-		return nil, 0, nil, errPendingHistoryMigrationJournal
+		return nil, zeroDigest, nil, 0, nil, errPendingHistoryMigrationJournal
 	}
 	current, err := loadProductionManifestReadOnly(canonRoot)
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, zeroDigest, nil, 0, nil, err
 	}
 	currentEvents := eventLogRefsInRange(current, sel.fromBlock, sel.toBlock)
 	currentIndexes := eventLogIndexRefsInRange(current, sel.fromBlock, sel.toBlock)
 	if !reflect.DeepEqual(currentEvents, sel.sources) || !reflect.DeepEqual(currentIndexes, sel.replacedIndexes) {
-		return nil, 0, nil, fmt.Errorf("snapshots: event-log refs in [%d,%d] changed concurrently at manifest generation %d", sel.fromBlock, sel.toBlock, current.Generation)
+		return nil, zeroDigest, nil, 0, nil, fmt.Errorf("snapshots: event-log refs in [%d,%d] changed concurrently at manifest generation %d", sel.fromBlock, sel.toBlock, current.Generation)
 	}
 
 	replacedSet := make(map[string]struct{}, len(sel.sources)+len(sel.replacedIndexes))
@@ -1234,10 +1539,114 @@ func publishEventLogCompactionManifestWithPendingTrimRefs(dir string, sel eventL
 		Segments:                 segments,
 		Retired:                  retired,
 	}
-	if err := publishManifestLockedWithGuard(dir, next, guard); err != nil {
-		return nil, 0, nil, err
+	// Single-transaction ownership under manifestPublicationMu ->
+	// eventLogV8UnverifiedRetainedMu (strictly acyclic leaf lock).
+	var addedUnverifiedRetained []string
+	if markerAction == eventLogMarkerActionAddPending && len(markerRefs) > 0 {
+		addedUnverifiedRetained, err = addEventLogV8UnverifiedRetained(canonRoot, markerRefs)
+		if err != nil {
+			return nil, zeroDigest, nil, 0, nil, err
+		}
 	}
-	return next, pendingTrimmed, retryable, nil
+	publishedDigest, err := publishManifestLockedWithGuardAndDigest(dir, next, guard)
+	if err != nil {
+		if isManifestPostRenameSyncError(err) {
+			// P2-01a: The renamed manifest is already visible on disk with
+			// uncertain sync durability. Preserve all supplied pending-trim
+			// references in retryable so deferred trim / marker cleanup is
+			// never dropped.
+			var postRenameRetry map[string]SegmentRef
+			if len(pendingRetiredTrimRefs) > 0 {
+				postRenameRetry = make(map[string]SegmentRef, len(pendingRetiredTrimRefs))
+				for p, ref := range pendingRetiredTrimRefs {
+					postRenameRetry[p] = ref
+				}
+			}
+			return nil, zeroDigest, nil, 0, postRenameRetry, err
+		}
+		if len(addedUnverifiedRetained) > 0 {
+			rollbackEventLogV8UnverifiedRetainedIfNotRetired(canonRoot, addedUnverifiedRetained, current.Retired)
+		}
+		return nil, zeroDigest, nil, 0, nil, err
+	}
+	publishedBindings := activeV8BindingsFromPublicationGuard(publishRefs, guard)
+	// Perform post-rename marker cleanups WHILE STILL HOLDING
+	// manifestPublicationMu so no concurrent publisher's marker can be clobbered.
+	needActionUpdate := len(markerRefs) > 0 && markerAction == eventLogMarkerActionClearReplaced
+	var piggybackClearPaths []string
+	if len(pendingTrimSet) > 0 {
+		var clearErr error
+		piggybackClearPaths, clearErr = unreferencedMarkerClearPaths(next, pendingTrimSet, retryable)
+		if clearErr != nil {
+			for p, ref := range pendingRetiredTrimRefs {
+				if _, vErr := validateEventLogV8MarkerRelPath(p); vErr != nil {
+					continue
+				}
+				if _, vErr := validateEventLogV8MarkerRelPath(ref.Path); vErr != nil {
+					continue
+				}
+				if retryable == nil {
+					retryable = make(map[string]SegmentRef)
+				}
+				retryable[p] = ref
+			}
+			return next, publishedDigest, publishedBindings, pendingTrimmed, retryable, clearErr
+		}
+	}
+	// P2-01a: On ANY post-publication error before piggyback marker clearing
+	// succeeds, preserve all outstanding piggyback refs in retryable so the
+	// caller retries clearing their verified_for_removal markers on the next pass.
+	preserveOutstandingPiggybackRetry := func() {
+		if len(piggybackClearPaths) == 0 || len(pendingRetiredTrimRefs) == 0 {
+			return
+		}
+		normIndex := make(map[string]string, len(pendingRetiredTrimRefs))
+		for rawKey := range pendingRetiredTrimRefs {
+			normIndex[filepath.ToSlash(filepath.Clean(rawKey))] = rawKey
+		}
+		for _, p := range piggybackClearPaths {
+			if ref, ok := pendingRetiredTrimRefs[p]; ok {
+				if retryable == nil {
+					retryable = make(map[string]SegmentRef)
+				}
+				retryable[p] = ref
+			} else if rawKey, ok := normIndex[p]; ok {
+				if retryable == nil {
+					retryable = make(map[string]SegmentRef)
+				}
+				retryable[rawKey] = pendingRetiredTrimRefs[rawKey]
+			}
+		}
+	}
+	if needActionUpdate || len(piggybackClearPaths) > 0 {
+		if hook := testBeforePostRenameEventLogMarkerUpdateHook; hook != nil {
+			if hErr := hook(canonRoot); hErr != nil {
+				preserveOutstandingPiggybackRetry()
+				return next, publishedDigest, publishedBindings, pendingTrimmed, retryable, hErr
+			}
+		}
+	}
+	if needActionUpdate {
+		markerPaths := make([]string, 0, len(markerRefs))
+		for _, r := range markerRefs {
+			if r.Path != "" {
+				markerPaths = append(markerPaths, r.Path)
+			}
+		}
+		if mErr := removeEventLogV8UnverifiedRetained(canonRoot, markerPaths); mErr != nil {
+			preserveOutstandingPiggybackRetry()
+			return next, publishedDigest, publishedBindings, pendingTrimmed, retryable, mErr
+		}
+	}
+	// P2-01a: Clear verified_for_removal markers for piggyback-trimmed retired
+	// event-log paths that are no longer referenced by next.Segments or next.Retired.
+	if len(piggybackClearPaths) > 0 {
+		if mErr := removeEventLogV8UnverifiedRetainedIfState(canonRoot, piggybackClearPaths, eventLogV8RetainedStateVerifiedForRemoval); mErr != nil {
+			preserveOutstandingPiggybackRetry()
+			return next, publishedDigest, publishedBindings, pendingTrimmed, retryable, mErr
+		}
+	}
+	return next, publishedDigest, publishedBindings, pendingTrimmed, retryable, nil
 }
 
 func eventLogRefsInRange(manifest *Manifest, fromBlock, toBlock uint64) []SegmentRef {
@@ -1267,6 +1676,10 @@ func deleteObsoleteEventLogCompactionFiles(dir string, sources, replacedIndexes,
 }
 
 func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replacedIndexes, newRefs []SegmentRef, syncDir func(string) error) (map[string]SegmentRef, error) {
+	return deleteObsoleteEventLogCompactionFilesWithGuard(dir, sources, replacedIndexes, newRefs, syncDir, nil)
+}
+
+func deleteObsoleteEventLogCompactionFilesWithGuard(dir string, sources, replacedIndexes, newRefs []SegmentRef, syncDir func(string) error, cleanupGuard *eventLogCleanupGuard) (map[string]SegmentRef, error) {
 	if syncDir == nil {
 		syncDir = syncSnapshotDir
 	}
@@ -1397,6 +1810,177 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 	}
 	manifestBeforeFP := prot.batchSnap.prodFileFP
 	allBindings := prot.allBindings
+	var lockedManifestFP verifiedSnapshotFileFingerprint
+	var lockedRetiredNorms map[string]struct{}
+	collectRetiredNorms := func(m *Manifest) map[string]struct{} {
+		if m == nil || len(m.Retired) == 0 {
+			return nil
+		}
+		out := make(map[string]struct{}, len(m.Retired))
+		for _, r := range m.Retired {
+			if r.Path != "" {
+				out[filepath.ToSlash(filepath.Clean(r.Path))] = struct{}{}
+			}
+		}
+		return out
+	}
+	if cleanupGuard != nil {
+		testEventLogCleanupGuardManifestReads.Add(1)
+		curSnap, curDigest, curMFP, loadErr := readManifestSnapshotStrict(canonRoot)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		if curSnap.Generation != cleanupGuard.expectedGen || curDigest != cleanupGuard.expectedDigest {
+			return nil, fmt.Errorf("snapshots: event-log cleanup manifest changed concurrently before unlink (gen=%d want=%d)", curSnap.Generation, cleanupGuard.expectedGen)
+		}
+		lockedManifestFP = curMFP
+		manifestBeforeFP = curMFP
+		lockedRetiredNorms = collectRetiredNorms(curSnap)
+	}
+
+	// P1-03a + P2-05: Pre-check all promotable retired sources and their unique
+	// active V8 replacement bindings ONCE under historyReadLeaseGate +
+	// manifestPublicationMu, then perform ONE SINGLE atomic batch marker
+	// promotion (O(N), not O(N^2) JSON rewrites!). Any post-promotion mismatch
+	// detected before os.Remove aborts and demotes un-deleted promoted entries
+	// back to "pending" before releasing manifestPublicationMu.
+	var actuallyPromoted []string
+	var loopErr error
+	if cleanupGuard != nil && len(cleanupGuard.promotePendingMarkers) > 0 {
+		batchToPromote := make([]string, 0, len(cleanupGuard.promotePendingMarkers))
+		batchToPromoteSet := make(map[string]struct{}, len(cleanupGuard.promotePendingMarkers))
+		checkedActivePhys := make(map[string]struct{})
+		for _, ref := range allObsRefs {
+			if ref.Path == "" || prot.isProtectedPath(ref.Path) {
+				continue
+			}
+			// P2-05: Bound per-candidate active-binding fan-out under the
+			// exclusive cleanup lock to O(1) (<= 16). Defer oversized fan-out
+			// candidates cleanly without promotion or unlink.
+			if len(cleanupGuard.activeByRetired[ref.Path]) > maxEventLogGuardActiveBindingsPerRetired {
+				continue
+			}
+			normRel := filepath.ToSlash(filepath.Clean(ref.Path))
+			if _, shouldPromote := cleanupGuard.promotePendingMarkers[normRel]; !shouldPromote {
+				continue
+			}
+			if _, dup := batchToPromoteSet[normRel]; dup {
+				continue
+			}
+			if _, stillRetired := lockedRetiredNorms[normRel]; !stillRetired {
+				return nil, fmt.Errorf("snapshots: retired event-log source %q is no longer retired before marker promotion", ref.Path)
+			}
+			wantSrc, hasVerified := cleanupGuard.verifiedSources[ref.Path]
+			if !hasVerified {
+				return nil, fmt.Errorf("snapshots: missing verified source binding for event-log segment %q before marker promotion", ref.Path)
+			}
+			pre, hasPre := preSyncTargets[ref.Path]
+			if !hasPre || !pre.exists {
+				if _, stErr := os.Lstat(pre.physPath); stErr == nil {
+					return nil, fmt.Errorf("snapshots: retired event-log source %q changed identity before marker promotion", ref.Path)
+				}
+				continue
+			}
+			_, _, curPhys, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
+			if pathErr != nil {
+				return nil, fmt.Errorf("snapshots: validate obsolete event-log file %q before marker promotion: %w", ref.Path, pathErr)
+			}
+			if curPhys != pre.physPath || curPhys != wantSrc.physPath {
+				return nil, fmt.Errorf("snapshots: retired event-log source %q changed path before marker promotion", ref.Path)
+			}
+			if prot.isProtectedPhys(curPhys) {
+				continue
+			}
+			st, stErr := os.Lstat(curPhys)
+			if os.IsNotExist(stErr) {
+				continue
+			}
+			if stErr != nil {
+				return nil, fmt.Errorf("snapshots: stat obsolete event-log file %q before marker promotion: %w", ref.Path, stErr)
+			}
+			if !st.Mode().IsRegular() || (ref.Size > 0 && uint64(st.Size()) != ref.Size) ||
+				!os.SameFile(wantSrc.stat, st) ||
+				!snapshotFileIdentityMatches(wantSrc.fp, snapshotFileFingerprint(st)) ||
+				!snapshotFileIdentityMatches(pre.fp, snapshotFileFingerprint(st)) {
+				return nil, fmt.Errorf("snapshots: retired event-log source %q changed identity before marker promotion", ref.Path)
+			}
+			if prot.matchesProtectedBase(protectedManifestBaseKey(normRel), st) {
+				continue
+			}
+			for _, b := range cleanupGuard.activeByRetired[ref.Path] {
+				if _, seen := checkedActivePhys[b.physPath]; seen {
+					continue
+				}
+				_, _, curActPhys, actPathErr := resolveValidatedSnapshotPath(canonRoot, b.ref.Path)
+				if actPathErr != nil || curActPhys != b.physPath {
+					return nil, fmt.Errorf("snapshots: active V8 replacement %q changed path before marker promotion", b.ref.Path)
+				}
+				curActStat, actStatErr := os.Lstat(curActPhys)
+				if actStatErr != nil || !curActStat.Mode().IsRegular() || !os.SameFile(b.stat, curActStat) || !snapshotFileIdentityMatches(b.fp, snapshotFileFingerprint(curActStat)) {
+					return nil, fmt.Errorf("snapshots: active V8 replacement %q changed identity before marker promotion", b.ref.Path)
+				}
+				checkedActivePhys[b.physPath] = struct{}{}
+			}
+			batchToPromoteSet[normRel] = struct{}{}
+			batchToPromote = append(batchToPromote, normRel)
+		}
+		if len(batchToPromote) > 0 {
+			var promErr error
+			actuallyPromoted, promErr = markEventLogV8RetainedVerifiedForRemovalWithDelta(canonRoot, batchToPromote)
+			if promErr != nil {
+				// P1-03a: If promotion failed after os.Rename (e.g., directory
+				// sync error), demote every transitioned entry back to pending
+				// under manifestPublicationMu before aborting.
+				if len(actuallyPromoted) > 0 {
+					if demoteErr := demoteEventLogV8RetainedToPending(canonRoot, actuallyPromoted); demoteErr != nil {
+						promErr = errors.Join(promErr, demoteErr)
+					}
+				}
+				return nil, promErr
+			}
+			if hook := testAfterBatchMarkerPromoteBeforeUnlinkHook; hook != nil {
+				hook(canonRoot, append([]string(nil), actuallyPromoted...))
+			}
+			// Immediately revalidate manifest.json after batch marker sync/rename.
+			curMStat, mErr := os.Lstat(filepath.Join(canonRoot, ManifestFile))
+			if mErr != nil || !curMStat.Mode().IsRegular() || !snapshotFileIdentityMatches(lockedManifestFP, snapshotFileFingerprint(curMStat)) {
+				testEventLogCleanupGuardManifestReads.Add(1)
+				curSnap, curDigest, curMFP, loadErr := readManifestSnapshotStrict(canonRoot)
+				if loadErr != nil {
+					loopErr = fmt.Errorf("snapshots: event-log cleanup manifest changed concurrently after marker promotion: %w", loadErr)
+				} else if curSnap.Generation != cleanupGuard.expectedGen || curDigest != cleanupGuard.expectedDigest {
+					loopErr = fmt.Errorf("snapshots: event-log cleanup manifest changed concurrently after marker promotion (gen=%d want=%d)", curSnap.Generation, cleanupGuard.expectedGen)
+				} else {
+					lockedManifestFP = curMFP
+					manifestBeforeFP = curMFP
+					lockedRetiredNorms = collectRetiredNorms(curSnap)
+				}
+			}
+		}
+	}
+
+	// P1-01: Load event-log-v8-unverified-retained.json protection snapshot
+	// under manifestPublicationMu (strictly acyclic leaf lock) AFTER any batch
+	// promotion, and refuse to unlink ANY file matching a "pending" marker by
+	// relPath, resolved physPath, OR os.SameFile inode identity.
+	var pendingMarkerSnap *eventLogV8UnverifiedRetainedSnapshot
+	if loopErr == nil {
+		var mErr error
+		pendingMarkerSnap, mErr = loadEventLogV8UnverifiedRetainedSnapshot(canonRoot)
+		if mErr != nil {
+			loopErr = mErr
+		}
+	}
+	checkPendingMarkerUnlinkBlocked := func(normRel, physPath string, curInfo os.FileInfo, rawPath string) error {
+		isPending, pErr := pendingMarkerSnap.protectsPendingFresh(canonRoot, normRel, physPath, curInfo)
+		if pErr != nil {
+			return pErr
+		}
+		if isPending {
+			return fmt.Errorf("snapshots: refusing to unlink obsolete event-log file %q protected by pending %s marker", rawPath, eventLogV8UnverifiedRetainedFile)
+		}
+		return nil
+	}
 
 	deleted := make(map[string]SegmentRef, len(allObsRefs))
 	deletedDirs := make(map[string]struct{})
@@ -1413,16 +1997,36 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 			}
 		}
 	}
-	var loopErr error
 	for _, ref := range allObsRefs {
+		if loopErr != nil {
+			break
+		}
 		if ref.Path == "" {
 			continue
 		}
 		if prot.isProtectedPath(ref.Path) {
 			continue
 		}
+		if cleanupGuard != nil && len(cleanupGuard.activeByRetired[ref.Path]) > maxEventLogGuardActiveBindingsPerRetired {
+			continue
+		}
+		if cleanupGuard != nil && cleanupGuard.requireVerifiedMainSources && ref.Kind == SegmentEventLog && ref.normalizedDataset() == SegmentDatasetEventLog {
+			if _, ok := cleanupGuard.verifiedSources[ref.Path]; !ok {
+				loopErr = fmt.Errorf("snapshots: missing verified source binding for event-log segment %q before unlink", ref.Path)
+				break
+			}
+		}
 		pre, hasPre := preSyncTargets[ref.Path]
 		if !hasPre || !pre.exists {
+			if cleanupGuard != nil {
+				if _, mustMatch := cleanupGuard.verifiedSources[ref.Path]; mustMatch {
+					// If the file disappeared vs changed size/type, distinguish ENOENT cleanly.
+					if _, stErr := os.Lstat(pre.physPath); stErr == nil {
+						loopErr = fmt.Errorf("snapshots: retired event-log source %q changed identity after verification", ref.Path)
+						break
+					}
+				}
+			}
 			continue
 		}
 		normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
@@ -1431,6 +2035,12 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 			break
 		}
 		if physPath != pre.physPath {
+			if cleanupGuard != nil {
+				if _, mustMatch := cleanupGuard.verifiedSources[ref.Path]; mustMatch {
+					loopErr = fmt.Errorf("snapshots: retired event-log source %q changed path after verification", ref.Path)
+					break
+				}
+			}
 			continue
 		}
 		if prot.isProtectedPhys(physPath) {
@@ -1445,10 +2055,30 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 			break
 		}
 		if !afterSyncInfo.Mode().IsRegular() || (ref.Size > 0 && uint64(afterSyncInfo.Size()) != ref.Size) {
+			if cleanupGuard != nil {
+				if _, mustMatch := cleanupGuard.verifiedSources[ref.Path]; mustMatch {
+					loopErr = fmt.Errorf("snapshots: retired event-log source %q changed identity after verification", ref.Path)
+					break
+				}
+			}
 			continue
 		}
 		if !snapshotFileIdentityMatches(pre.fp, snapshotFileFingerprint(afterSyncInfo)) {
+			if cleanupGuard != nil {
+				if _, mustMatch := cleanupGuard.verifiedSources[ref.Path]; mustMatch {
+					loopErr = fmt.Errorf("snapshots: retired event-log source %q changed identity after verification", ref.Path)
+					break
+				}
+			}
 			continue
+		}
+		if cleanupGuard != nil {
+			if wantSrc, mustMatch := cleanupGuard.verifiedSources[ref.Path]; mustMatch {
+				if physPath != wantSrc.physPath || !os.SameFile(wantSrc.stat, afterSyncInfo) || !snapshotFileIdentityMatches(wantSrc.fp, snapshotFileFingerprint(afterSyncInfo)) {
+					loopErr = fmt.Errorf("snapshots: retired event-log source %q changed identity after verification", ref.Path)
+					break
+				}
+			}
 		}
 		if prot.matchesProtectedBase(protectedManifestBaseKey(normRel), afterSyncInfo) {
 			continue
@@ -1465,6 +2095,40 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 			if hook := testAfterEvictBeforeRemoveHook; hook != nil {
 				hook(canonRoot, normRel, physPath)
 			}
+			if cleanupGuard != nil {
+				// P2-05: O(1) per-file manifest stat check (re-read only on change).
+				curMStat, mErr := os.Lstat(filepath.Join(canonRoot, ManifestFile))
+				if mErr != nil || !curMStat.Mode().IsRegular() || !snapshotFileIdentityMatches(lockedManifestFP, snapshotFileFingerprint(curMStat)) {
+					testEventLogCleanupGuardManifestReads.Add(1)
+					curSnap, curDigest, curMFP, loadErr := readManifestSnapshotStrict(canonRoot)
+					if loadErr != nil {
+						return fmt.Errorf("snapshots: event-log cleanup manifest changed concurrently before unlink: %w", loadErr)
+					}
+					if curSnap.Generation != cleanupGuard.expectedGen || curDigest != cleanupGuard.expectedDigest {
+						return fmt.Errorf("snapshots: event-log cleanup manifest changed concurrently before unlink (gen=%d want=%d)", curSnap.Generation, cleanupGuard.expectedGen)
+					}
+					lockedManifestFP = curMFP
+					manifestBeforeFP = curMFP
+					lockedRetiredNorms = collectRetiredNorms(curSnap)
+				}
+				// P1-01 + P1-02 + P2-05: O(1) check of ONLY the overlapping
+				// active replacement binding(s) for THIS retired file.
+				repLabel := "active event-log replacement"
+				if cleanupGuard.requireVerifiedMainSources {
+					repLabel = "active V8 replacement"
+				}
+				for _, b := range cleanupGuard.activeByRetired[ref.Path] {
+					testEventLogCleanupGuardActiveChecks.Add(1)
+					_, _, curActPhys, actPathErr := resolveValidatedSnapshotPath(canonRoot, b.ref.Path)
+					if actPathErr != nil || curActPhys != b.physPath {
+						return fmt.Errorf("snapshots: %s %q changed path before retired cleanup", repLabel, b.ref.Path)
+					}
+					curActStat, actStatErr := os.Lstat(curActPhys)
+					if actStatErr != nil || !curActStat.Mode().IsRegular() || !os.SameFile(b.stat, curActStat) || !snapshotFileIdentityMatches(b.fp, snapshotFileFingerprint(curActStat)) {
+						return fmt.Errorf("snapshots: %s %q changed identity before retired cleanup", repLabel, b.ref.Path)
+					}
+				}
+			}
 			if curCanon, rErr := resolveSnapshotRootStrict(dir); rErr != nil || curCanon != canonRoot {
 				return nil
 			}
@@ -1477,11 +2141,22 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 			dirsOK, bindErr := verifySnapshotDirBindings(canonRoot, allBindings)
 			_, _, curPhys, curErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
 			curInfo, curStatErr := os.Lstat(physPath)
+			if cleanupGuard != nil {
+				if wantSrc, mustMatch := cleanupGuard.verifiedSources[ref.Path]; mustMatch {
+					if curErr != nil || curPhys != wantSrc.physPath || curStatErr != nil || !curInfo.Mode().IsRegular() ||
+						!os.SameFile(wantSrc.stat, curInfo) || !snapshotFileIdentityMatches(wantSrc.fp, snapshotFileFingerprint(curInfo)) {
+						return fmt.Errorf("snapshots: retired event-log source %q changed identity before unlink", ref.Path)
+					}
+				}
+			}
 			if bindErr != nil || !dirsOK || curErr != nil || curPhys != physPath || curStatErr != nil ||
 				!curInfo.Mode().IsRegular() ||
 				prot.matchesProtectedBase(protectedManifestBaseKey(normRel), curInfo) ||
 				!snapshotFileIdentityMatches(beforeFP, snapshotFileFingerprint(curInfo)) {
 				return nil
+			}
+			if pendingErr := checkPendingMarkerUnlinkBlocked(normRel, curPhys, curInfo, ref.Path); pendingErr != nil {
+				return pendingErr
 			}
 			recordDeletedDirs(normRel, physPath)
 			if err := os.Remove(physPath); err != nil {
@@ -1495,6 +2170,30 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 		}(); err != nil {
 			loopErr = err
 			break
+		}
+	}
+	// Roll back batch-promoted marker entries for any source that was NOT
+	// unlinked (for example, when post-promotion revalidation aborted cleanup)
+	// while still holding historyReadLeaseGate + manifestPublicationMu.
+	if len(actuallyPromoted) > 0 {
+		deletedNorms := make(map[string]struct{}, len(deleted))
+		for p := range deleted {
+			deletedNorms[filepath.ToSlash(filepath.Clean(p))] = struct{}{}
+		}
+		var toDemote []string
+		for _, normRel := range actuallyPromoted {
+			if _, wasDeleted := deletedNorms[normRel]; !wasDeleted {
+				toDemote = append(toDemote, normRel)
+			}
+		}
+		if len(toDemote) > 0 {
+			if demoteErr := demoteEventLogV8RetainedToPending(canonRoot, toDemote); demoteErr != nil {
+				if loopErr != nil {
+					loopErr = errors.Join(loopErr, demoteErr)
+				} else {
+					loopErr = demoteErr
+				}
+			}
 		}
 	}
 	if _, syncErr := flushDeletedDirsWithSyncTracking(canonRoot, deletedDirs, deletedDirInfos, syncDir); syncErr != nil {
@@ -1520,29 +2219,58 @@ func trimUnlinkedEventLogRetiredManifestWithRefs(dir string, deletedPaths map[st
 }
 
 func trimUnlinkedEventLogRetiredManifestWithRefsAndRetry(dir string, deletedPaths map[string]struct{}, deletedRefs map[string]SegmentRef) (int, map[string]SegmentRef, error) {
+	_, trimmed, retryable, err := trimUnlinkedEventLogRetiredManifestCore(dir, false, 0, deletedPaths, deletedRefs, false)
+	return trimmed, retryable, err
+}
+
+func trimUnlinkedEventLogRetiredManifestExpectedGen(dir string, expectedGen uint64, deletedPaths map[string]struct{}, deletedRefs map[string]SegmentRef) (*Manifest, int, map[string]SegmentRef, error) {
+	return trimUnlinkedEventLogRetiredManifestCore(dir, true, expectedGen, deletedPaths, deletedRefs, false)
+}
+
+func trimUnlinkedEventLogRetiredManifestExpectedGenWithMarkerClear(dir string, expectedGen uint64, deletedPaths map[string]struct{}, deletedRefs map[string]SegmentRef) (*Manifest, int, map[string]SegmentRef, error) {
+	return trimUnlinkedEventLogRetiredManifestCore(dir, true, expectedGen, deletedPaths, deletedRefs, true)
+}
+
+func trimUnlinkedEventLogRetiredManifestCore(dir string, checkExpectedGen bool, expectedGen uint64, deletedPaths map[string]struct{}, deletedRefs map[string]SegmentRef, clearVerifiedRetainedMarker bool) (*Manifest, int, map[string]SegmentRef, error) {
 	if len(deletedPaths) == 0 && len(deletedRefs) == 0 {
-		return 0, nil, nil
+		return nil, 0, nil, nil
+	}
+	for p := range deletedPaths {
+		if _, err := validateEventLogV8MarkerRelPath(p); err != nil {
+			return nil, 0, nil, fmt.Errorf("snapshots: invalid retired trim path %q: %w", p, err)
+		}
+	}
+	for p, r := range deletedRefs {
+		if _, err := validateEventLogV8MarkerRelPath(p); err != nil {
+			return nil, 0, nil, fmt.Errorf("snapshots: invalid retired trim ref key %q: %w", p, err)
+		}
+		if _, err := validateEventLogV8MarkerRelPath(r.Path); err != nil {
+			return nil, 0, nil, fmt.Errorf("snapshots: invalid retired trim ref path %q: %w", r.Path, err)
+		}
 	}
 	if len(deletedRefs) == 0 {
 		// Fail closed without positively matched deletion identities.
-		return 0, nil, nil
+		return nil, 0, nil, nil
 	}
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
 
 	guard, err := captureManifestRootBindingGuard(dir)
 	if err != nil {
-		return 0, nil, err
+		return nil, 0, nil, err
 	}
 	canonRoot := guard.canonRoot
 	if pending, jErr := hasPendingHistoryMigrationJournal(canonRoot); jErr != nil {
-		return 0, nil, jErr
+		return nil, 0, nil, jErr
 	} else if pending {
-		return 0, nil, errPendingHistoryMigrationJournal
+		return nil, 0, nil, errPendingHistoryMigrationJournal
 	}
 	current, err := loadProductionManifestReadOnly(canonRoot)
 	if err != nil {
-		return 0, nil, err
+		return nil, 0, nil, err
+	}
+	if checkExpectedGen && current.Generation != expectedGen {
+		return nil, 0, nil, fmt.Errorf("snapshots: event-log retired trim manifest generation changed concurrently from %d to %d", expectedGen, current.Generation)
 	}
 	trimVerifier := newEventLogRetiredTrimVerifier(canonRoot, current.Segments, deletedRefs)
 	keptRetired := make([]SegmentRef, 0, len(current.Retired))
@@ -1570,8 +2298,36 @@ func trimUnlinkedEventLogRetiredManifestWithRefsAndRetry(dir string, deletedPath
 		}
 		keptRetired = append(keptRetired, ref)
 	}
+	candidatePaths := deletedPaths
+	if len(candidatePaths) == 0 {
+		candidatePaths = make(map[string]struct{}, len(deletedRefs))
+		for p := range deletedRefs {
+			if p != "" {
+				candidatePaths[p] = struct{}{}
+			}
+		}
+	}
+	clearTrimmedMarkersLocked := func(postManifest *Manifest) error {
+		clearPaths, clearErr := unreferencedMarkerClearPaths(postManifest, candidatePaths, retryable)
+		if clearErr != nil {
+			return clearErr
+		}
+		if len(clearPaths) == 0 {
+			return nil
+		}
+		if clearVerifiedRetainedMarker {
+			return removeEventLogV8UnverifiedRetained(canonRoot, clearPaths)
+		}
+		// P2-01a: Standalone deferred trims also clear verified_for_removal
+		// markers for unreferenced trimmed paths inside manifestPublicationMu
+		// without ever touching pending entries.
+		return removeEventLogV8UnverifiedRetainedIfState(canonRoot, clearPaths, eventLogV8RetainedStateVerifiedForRemoval)
+	}
 	if trimmed == 0 {
-		return 0, retryable, nil
+		if markerErr := clearTrimmedMarkersLocked(current); markerErr != nil {
+			return current, 0, retryable, markerErr
+		}
+		return current, 0, retryable, nil
 	}
 	sortSegments(keptRetired)
 	next := cloneManifest(current)
@@ -1581,7 +2337,17 @@ func trimUnlinkedEventLogRetiredManifestWithRefsAndRetry(dir string, deletedPath
 	// positively verified event-log rows.
 	next.Retired = keptRetired
 	if err := publishManifestLockedWithGuard(dir, next, guard); err != nil {
-		return 0, retryable, err
+		return nil, 0, retryable, err
 	}
-	return trimmed, retryable, nil
+	if hook := testBeforePostTrimEventLogMarkerClearHook; hook != nil {
+		if hErr := hook(canonRoot); hErr != nil {
+			return next, trimmed, retryable, hErr
+		}
+	}
+	// P1-03 + P2-01a: Clear marker entries WHILE STILL HOLDING
+	// manifestPublicationMu against the exact authoritative post-trim manifest.
+	if markerErr := clearTrimmedMarkersLocked(next); markerErr != nil {
+		return next, trimmed, retryable, markerErr
+	}
+	return next, trimmed, retryable, nil
 }

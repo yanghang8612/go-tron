@@ -90,6 +90,7 @@ func main() {
 	chaindb.SetChainIndexReader(snapshotManager)
 	chaindb.SetBalanceTraceReader(snapshotManager)
 	chaindb.SetSectionBloomReader(snapshotManager)
+	snapshotManager.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(chaindb))
 	chaindb.SetEventLogReader(snapshotManager)
 
 	headHash, hasHead, err := rawdb.ReadHeadBlockHashStrict(db)

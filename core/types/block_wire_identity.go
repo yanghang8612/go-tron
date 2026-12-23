@@ -792,3 +792,296 @@ func IterateBlockWireIdentity(ctx context.Context, data []byte, yield func(int, 
 	}
 	return number, blockHash, nil
 }
+
+// ExtractSelectedTxHashes returns canonical transaction hashes for the
+// requested 0-based transaction ordinals in a raw protobuf Block wire payload.
+// It uses a fast wire-only scan that hashes only requested tx.raw_data slices
+// while validating top-level Block wire framing to EOF and falling back to
+// ExtractBlockWireIdentity on any non-canonical/malformed wire structure so
+// 100% parity with java-tron is guaranteed.
+// Returns an error if any requested txIndex >= block transaction count.
+func ExtractSelectedTxHashes(ctx context.Context, data []byte, txIndices []uint64) (map[uint64]common.Hash, error) {
+	_, _, hashes, err := ExtractSelectedTxHashesWithHeader(ctx, data, txIndices)
+	return hashes, err
+}
+
+// ExtractSelectedTxHashesWithHeader returns the block's number, canonical
+// BlockID hash, and canonical transaction hashes for the requested 0-based
+// transaction ordinals in a raw protobuf Block wire payload.
+// It validates the complete top-level Block wire stream to EOF (including
+// BlockHeader canonical verification and trailing-byte rejection), falling back
+// to ExtractBlockWireIdentity on any non-canonical/malformed wire structure so
+// 100% parity with ExtractBlockWireIdentity and java-tron is guaranteed.
+// Returns an error if any requested txIndex >= block transaction count.
+func ExtractSelectedTxHashesWithHeader(ctx context.Context, data []byte, txIndices []uint64) (uint64, common.Hash, map[uint64]common.Hash, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, common.Hash{}, nil, err
+	}
+
+	var wantedSet map[uint64]struct{}
+	wantCount := len(txIndices)
+	var singleIdx uint64
+	if wantCount == 1 {
+		singleIdx = txIndices[0]
+	} else if wantCount > 1 {
+		wantedSet = make(map[uint64]struct{}, wantCount)
+		for _, idx := range txIndices {
+			wantedSet[idx] = struct{}{}
+		}
+		wantCount = len(wantedSet)
+		if wantCount == 1 {
+			singleIdx = txIndices[0]
+			wantedSet = nil
+		}
+	}
+
+	var txWireSchema, hdrWireSchema *transactionHashWireMessage
+	if blockDecodeReserveLayoutOK && transactionHashBlockWire != nil {
+		txWireSchema = transactionHashBlockWire.fields[1].message
+		hdrWireSchema = transactionHashBlockWire.fields[2].message
+	}
+	if txWireSchema == nil || hdrWireSchema == nil {
+		return extractSelectedTxHashesWithHeaderFallback(ctx, data, singleIdx, wantedSet, wantCount)
+	}
+
+	out := make(map[uint64]common.Hash, wantCount)
+	rest := data
+	var txIdx uint64
+	var headerBytes []byte
+	seenHeader := false
+
+	for len(rest) > 0 {
+		field, wireType, tagLen := protowire.ConsumeTag(rest)
+		if tagLen < 0 || field <= 0 || tagLen != protowire.SizeTag(field) {
+			return extractSelectedTxHashesWithHeaderFallback(ctx, data, singleIdx, wantedSet, wantCount)
+		}
+		valBytes := rest[tagLen:]
+		switch field {
+		case 1:
+			if wireType != protowire.BytesType || seenHeader {
+				return extractSelectedTxHashesWithHeaderFallback(ctx, data, singleIdx, wantedSet, wantCount)
+			}
+			txBytes, n := protowire.ConsumeBytes(valBytes)
+			if n < 0 || n != protowire.SizeBytes(len(txBytes)) {
+				return extractSelectedTxHashesWithHeaderFallback(ctx, data, singleIdx, wantedSet, wantCount)
+			}
+			if err := ctx.Err(); err != nil {
+				return 0, common.Hash{}, nil, err
+			}
+			txCanonical, err := txWireSchema.canonical(ctx, txBytes, 1)
+			if err != nil {
+				return 0, common.Hash{}, nil, err
+			}
+			if !txCanonical {
+				return extractSelectedTxHashesWithHeaderFallback(ctx, data, singleIdx, wantedSet, wantCount)
+			}
+			wanted := false
+			if wantCount > 0 {
+				if wantedSet == nil {
+					wanted = txIdx == singleIdx
+				} else {
+					_, wanted = wantedSet[txIdx]
+				}
+			}
+			if wanted {
+				hash, err := transactionHashFromCanonicalWire(txBytes)
+				if err != nil {
+					return extractSelectedTxHashesWithHeaderFallback(ctx, data, singleIdx, wantedSet, wantCount)
+				}
+				out[txIdx] = hash
+			}
+			txIdx++
+			rest = valBytes[n:]
+		case 2:
+			if wireType != protowire.BytesType || seenHeader {
+				return extractSelectedTxHashesWithHeaderFallback(ctx, data, singleIdx, wantedSet, wantCount)
+			}
+			hdrBytes, n := protowire.ConsumeBytes(valBytes)
+			if n < 0 || n != protowire.SizeBytes(len(hdrBytes)) {
+				return extractSelectedTxHashesWithHeaderFallback(ctx, data, singleIdx, wantedSet, wantCount)
+			}
+			if err := ctx.Err(); err != nil {
+				return 0, common.Hash{}, nil, err
+			}
+			hdrCanonical, err := hdrWireSchema.canonical(ctx, hdrBytes, 1)
+			if err != nil {
+				return 0, common.Hash{}, nil, err
+			}
+			if !hdrCanonical {
+				return extractSelectedTxHashesWithHeaderFallback(ctx, data, singleIdx, wantedSet, wantCount)
+			}
+			headerBytes = hdrBytes
+			seenHeader = true
+			rest = valBytes[n:]
+		default:
+			return extractSelectedTxHashesWithHeaderFallback(ctx, data, singleIdx, wantedSet, wantCount)
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return 0, common.Hash{}, nil, err
+	}
+	if len(data) > 0 && !seenHeader {
+		return extractSelectedTxHashesWithHeaderFallback(ctx, data, singleIdx, wantedSet, wantCount)
+	}
+	if len(out) < wantCount {
+		missing := singleIdx
+		if wantedSet != nil {
+			first := true
+			for idx := range wantedSet {
+				if _, ok := out[idx]; !ok && (first || idx < missing) {
+					missing = idx
+					first = false
+				}
+			}
+		}
+		return 0, common.Hash{}, nil, fmt.Errorf("types: requested txIndex %d out of range (block has %d transactions)", missing, txIdx)
+	}
+	var blockNum uint64
+	var blockHash common.Hash
+	if seenHeader {
+		var err error
+		blockNum, blockHash, err = parseCanonicalBlockHeaderBytes(headerBytes)
+		if err != nil {
+			return extractSelectedTxHashesWithHeaderFallback(ctx, data, singleIdx, wantedSet, wantCount)
+		}
+	}
+	return blockNum, blockHash, out, nil
+}
+
+func extractSelectedTxHashesWithHeaderFallback(ctx context.Context, data []byte, singleIdx uint64, wantedSet map[uint64]struct{}, wantCount int) (uint64, common.Hash, map[uint64]common.Hash, error) {
+	isWanted := func(idx uint64) bool {
+		if wantCount == 0 {
+			return false
+		}
+		if wantedSet == nil {
+			return idx == singleIdx
+		}
+		_, ok := wantedSet[idx]
+		return ok
+	}
+	missingIndex := func(out map[uint64]common.Hash) uint64 {
+		if wantedSet == nil {
+			return singleIdx
+		}
+		var missing uint64
+		first := true
+		for idx := range wantedSet {
+			if _, ok := out[idx]; !ok && (first || idx < missing) {
+				missing = idx
+				first = false
+			}
+		}
+		return missing
+	}
+
+	ctx, canonical, err := canonicalBlockWire(ctx, data)
+	if err != nil {
+		return 0, common.Hash{}, nil, err
+	}
+	out := make(map[uint64]common.Hash, wantCount)
+	if canonical {
+		var (
+			headerBytes []byte
+			hasHeader   bool
+			txIdx       uint64
+		)
+		rest := data
+		for len(rest) > 0 {
+			field, wireType, n := protowire.ConsumeTag(rest)
+			if n < 0 {
+				return 0, common.Hash{}, nil, protowire.ParseError(n)
+			}
+			rest = rest[n:]
+			if wireType == protowire.BytesType && (field == 1 || field == 2) {
+				value, m := protowire.ConsumeBytes(rest)
+				if m < 0 {
+					return 0, common.Hash{}, nil, protowire.ParseError(m)
+				}
+				rest = rest[m:]
+				if field == 1 {
+					if err := ctx.Err(); err != nil {
+						return 0, common.Hash{}, nil, err
+					}
+					if isWanted(txIdx) {
+						hash, err := transactionHashFromCanonicalWire(value)
+						if err != nil {
+							return 0, common.Hash{}, nil, err
+						}
+						out[txIdx] = hash
+					}
+					txIdx++
+				} else {
+					headerBytes = value
+					hasHeader = true
+				}
+				continue
+			}
+			m := protowire.ConsumeFieldValue(field, wireType, rest)
+			if m < 0 {
+				return 0, common.Hash{}, nil, protowire.ParseError(m)
+			}
+			rest = rest[m:]
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, common.Hash{}, nil, err
+		}
+		if len(out) < wantCount {
+			return 0, common.Hash{}, nil, fmt.Errorf("types: requested txIndex %d out of range (block has %d transactions)", missingIndex(out), txIdx)
+		}
+		var blockNum uint64
+		var blockHash common.Hash
+		if hasHeader {
+			blockNum, blockHash, err = parseCanonicalBlockHeaderBytes(headerBytes)
+			if err != nil {
+				return 0, common.Hash{}, nil, err
+			}
+		}
+		return blockNum, blockHash, out, nil
+	}
+
+	block, err := UnmarshalBlockBorrowed(data)
+	if err != nil {
+		return 0, common.Hash{}, nil, err
+	}
+	if testAfterFallbackDecode != nil {
+		testAfterFallbackDecode()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, common.Hash{}, nil, err
+	}
+	txs := block.Transactions()
+	for i, tx := range txs {
+		if !isWanted(uint64(i)) {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, common.Hash{}, nil, err
+		}
+		if tx == nil {
+			out[uint64(i)] = common.Hash{}
+		} else {
+			out[uint64(i)] = CanonicalJavaTransactionHash(tx)
+		}
+		if testOnFallbackTxHash != nil {
+			testOnFallbackTxHash(i)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, common.Hash{}, nil, err
+	}
+	if len(out) < wantCount {
+		return 0, common.Hash{}, nil, fmt.Errorf("types: requested txIndex %d out of range (block has %d transactions)", missingIndex(out), len(txs))
+	}
+	blockHash := CanonicalJavaBlockHash(block)
+	if testAfterFinalHeaderHash != nil {
+		testAfterFinalHeaderHash()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, common.Hash{}, nil, err
+	}
+	return block.Number(), blockHash, out, nil
+}

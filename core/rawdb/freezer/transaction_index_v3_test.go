@@ -96,12 +96,12 @@ func TestTransactionIndexV3BitPackEdgesAndFallback(t *testing.T) {
 			entries[1].Location = transactionLocationMarker | ((start + 123456) << transactionLocationOrdinalBits) | 512
 			entries[2].Location = transactionLocationMarker | ((end - 1) << transactionLocationOrdinalBits) | 65535
 		}
-		res, err := BuildTransactionIndexRun(path, TransactionIndexBuildOptions{
+		res, err := buildTransactionIndexRunWithVersion(path, TransactionIndexBuildOptions{
 			PrefixBits: 8,
 			StartBlock: start,
 			EndBlock:   end,
 			Iterate:    transactionIndexTestIterator(entries[:]),
-		})
+		}, transactionIndexVersionV3)
 		if err != nil {
 			t.Fatalf("raw=%t build: %v", useRaw, err)
 		}
@@ -216,9 +216,9 @@ func TestTransactionIndexV2CompatibilityAndMixedMerges(t *testing.T) {
 	}
 	beforeStore.Close()
 
-	// Merge 1: V2+V3 (rightmost pair C+D) -> V3, prefixBits scales 8 -> 9 (20k rows).
-	// Merge 2: V2+V2 (pair A+B) -> V3, prefixBits scales 8 -> 9 (20k rows).
-	// Merge 3: V3+V3 -> V3, prefixBits scales 9 -> 10 (40k rows).
+	// Merge 1: V2+V3 (rightmost pair C+D) -> V4, prefixBits scales 8 -> 9 (20k rows).
+	// Merge 2: V2+V2 (pair A+B) -> V4, prefixBits scales 8 -> 9 (20k rows).
+	// Merge 3: V4+V4 -> V4, prefixBits scales 9 -> 10 (40k rows).
 	merges := 0
 	for {
 		_, _, merged, err := CompactTransactionIndexTail(dir)
@@ -239,8 +239,8 @@ func TestTransactionIndexV2CompatibilityAndMixedMerges(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	if len(store.runs) != 1 || store.runs[0].Version() != transactionIndexVersionV3 {
-		t.Fatalf("final runs=%d version=%d", len(store.runs), store.runs[0].Version())
+	if len(store.runs) != 1 || store.runs[0].Version() != transactionIndexVersion {
+		t.Fatalf("final runs=%d version=%d, want 1/%d", len(store.runs), store.runs[0].Version(), transactionIndexVersion)
 	}
 	if got := store.runs[0].PrefixBits(); got != 10 {
 		t.Fatalf("scaled prefixBits=%d, want 10 for 40k rows", got)
@@ -423,7 +423,7 @@ func TestFreezerBoundedTransactionIndexCompactionAndIncrementalSwap(t *testing.T
 	if f.txIndex.runs[0] != untouched0 || f.txIndex.runs[1] != untouched1 {
 		t.Fatal("incremental merge swap unexpectedly reopened untouched runs")
 	}
-	if f.txIndex.runs[2].Version() != transactionIndexVersionV3 || f.txIndex.runs[2].StartBlock() != 200 || f.txIndex.runs[2].EndBlock() != 400 {
+	if f.txIndex.runs[2].Version() != transactionIndexVersion || f.txIndex.runs[2].StartBlock() != 200 || f.txIndex.runs[2].EndBlock() != 400 {
 		t.Fatalf("merged run unexpected: v=%d [%d,%d)", f.txIndex.runs[2].Version(), f.txIndex.runs[2].StartBlock(), f.txIndex.runs[2].EndBlock())
 	}
 

@@ -3,6 +3,7 @@ package snapshots
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -30,6 +31,7 @@ const (
 	EventLogSegmentV5Version = 5
 	EventLogSegmentV6Version = 6
 	EventLogSegmentV7Version = 7
+	EventLogSegmentV8Version = 8
 	EventLogIndexVersion     = 2
 
 	eventLogHeaderV1Size    = 8 + 8 + 8 + 8 + 8 + 8
@@ -55,11 +57,12 @@ var (
 	eventLogMagicV5    = [8]byte{'g', 't', 'e', 'v', 'l', 'g', '5', '\n'}
 	eventLogMagicV6    = [8]byte{'g', 't', 'e', 'v', 'l', 'g', '6', '\n'}
 	eventLogMagicV7    = [8]byte{'g', 't', 'e', 'v', 'l', 'g', '7', '\n'}
+	eventLogMagicV8    = [8]byte{'g', 't', 'e', 'v', 'l', 'g', '8', '\n'}
 	eventLogIndexMagic = [8]byte{'g', 't', 'e', 'v', 'l', 'x', '2', '\n'}
 )
 
 func isEventLogCompactSegmentVersion(version uint32) bool {
-	return version == EventLogSegmentV4Version || version == EventLogSegmentV5Version || version == EventLogSegmentV6Version || version == EventLogSegmentV7Version
+	return version == EventLogSegmentV4Version || version == EventLogSegmentV5Version || version == EventLogSegmentV6Version || version == EventLogSegmentV7Version || version == EventLogSegmentV8Version
 }
 
 type EventLogSegment struct {
@@ -634,25 +637,41 @@ func OpenEventLogSegment(dir string, ref SegmentRef) (*EventLogSegment, error) {
 	if err != nil {
 		return nil, err
 	}
-	header, err := readEventLogHeader(file)
-	if err != nil {
-		_ = file.Close()
-		return nil, err
-	}
 	stat, err := file.Stat()
 	if err != nil {
 		_ = file.Close()
 		return nil, err
 	}
-	if err := validateEventLogHeader(ref, header, uint64(stat.Size())); err != nil {
+	segment, err := openEventLogSegmentFromFile(file, ref, uint64(stat.Size()))
+	if err != nil {
 		_ = file.Close()
 		return nil, err
 	}
-	segment := &EventLogSegment{ref: ref, file: file, header: header, size: uint64(stat.Size())}
+	return segment, nil
+}
+
+// openEventLogSegmentFromFile parses and validates an event-log segment header
+// and V3+ compact reader tables directly from an already-open *os.File without
+// reopening by path. Callers authenticating the file descriptor BEFORE parsing
+// headers use this so no unauthenticated bytes are ever parsed.
+func openEventLogSegmentFromFile(file *os.File, ref SegmentRef, size uint64) (*EventLogSegment, error) {
+	if file == nil {
+		return nil, errors.New("snapshots: nil event-log segment file")
+	}
+	if err := validateEventLogRef(ref); err != nil {
+		return nil, err
+	}
+	header, err := readEventLogHeader(file)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateEventLogHeader(ref, header, size); err != nil {
+		return nil, err
+	}
+	segment := &EventLogSegment{ref: ref, file: file, header: header, size: size}
 	if isEventLogCompactSegmentVersion(header.version) {
 		segment.v3, err = openEventLogV3Reader(file, header.version, *header.v3, segment.size)
 		if err != nil {
-			_ = file.Close()
 			return nil, err
 		}
 	}
@@ -855,9 +874,29 @@ func (s *EventLogIndexLookupStats) add(other EventLogIndexLookupStats) {
 	s.AveragePostingsPerKeyMilli = eventLogAveragePostingsPerKeyMilli(s.Keys, s.Postings)
 }
 
-func (s *EventLogSegment) IterateLogs(fromBlock, toBlock uint64, filter EventLogFilter, fn func(EventLog) (bool, error)) (err error) {
+func (s *EventLogSegment) IterateLogs(fromBlock, toBlock uint64, filter EventLogFilter, fn func(EventLog) (bool, error)) error {
+	return s.iterateLogsWithOptions(context.Background(), fromBlock, toBlock, filter, nil, false, fn)
+}
+
+// IterateLogsWithResolver iterates matching event logs in [fromBlock, toBlock],
+// resolving transaction hashes via resolver when reading txDict-free V8 segments.
+func (s *EventLogSegment) IterateLogsWithResolver(ctx context.Context, fromBlock, toBlock uint64, filter EventLogFilter, resolver EventLogTxHashResolver, fn func(EventLog) (bool, error)) error {
+	return s.iterateLogsWithOptions(ctx, fromBlock, toBlock, filter, resolver, false, fn)
+}
+
+func (s *EventLogSegment) iterateLogsWithOptions(ctx context.Context, fromBlock, toBlock uint64, filter EventLogFilter, resolver EventLogTxHashResolver, allowOmittedTxHash bool, fn func(EventLog) (bool, error)) error {
+	return s.iterateLogsModeWithOptions(ctx, fromBlock, toBlock, filter, resolver, allowOmittedTxHash, true, fn)
+}
+
+func (s *EventLogSegment) iterateLogsModeWithOptions(ctx context.Context, fromBlock, toBlock uint64, filter EventLogFilter, resolver EventLogTxHashResolver, allowOmittedTxHash, useLookup bool, fn func(EventLog) (bool, error)) (err error) {
 	if s == nil {
 		return errors.New("snapshots: nil event log segment")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := s.beginRead(); err != nil {
 		return err
@@ -875,13 +914,22 @@ func (s *EventLogSegment) IterateLogs(fromBlock, toBlock uint64, filter EventLog
 	if toBlock < fromBlock {
 		return nil
 	}
-	if used, err := s.iterateLogsByLookupIndexes(fromBlock, toBlock, filter, fn); err != nil || used {
-		return err
+	if s.header.version == EventLogSegmentV8Version && !allowOmittedTxHash && resolver == nil {
+		return errEventLogV8RequiresResolver
 	}
-	return s.iterateLogsFullScan(fromBlock, toBlock, filter, fn)
+	if useLookup {
+		if used, err := s.iterateLogsByLookupIndexesWithOptions(ctx, fromBlock, toBlock, filter, resolver, allowOmittedTxHash, fn); err != nil || used {
+			return err
+		}
+	}
+	return s.iterateLogsFullScanBody(ctx, fromBlock, toBlock, filter, resolver, allowOmittedTxHash, fn)
 }
 
 func (s *EventLogSegment) iterateLogsFullScan(fromBlock, toBlock uint64, filter EventLogFilter, fn func(EventLog) (bool, error)) error {
+	return s.iterateLogsModeWithOptions(context.Background(), fromBlock, toBlock, filter, nil, false, false, fn)
+}
+
+func (s *EventLogSegment) iterateLogsFullScanBody(ctx context.Context, fromBlock, toBlock uint64, filter EventLogFilter, resolver EventLogTxHashResolver, allowOmittedTxHash bool, fn func(EventLog) (bool, error)) error {
 	if s == nil || s.file == nil {
 		return errors.New("snapshots: nil event log segment")
 	}
@@ -892,6 +940,9 @@ func (s *EventLogSegment) iterateLogsFullScan(fromBlock, toBlock uint64, filter 
 	toBlock = min(toBlock, s.header.toBlock)
 	if toBlock < fromBlock {
 		return nil
+	}
+	if s.header.version == EventLogSegmentV8Version {
+		return s.iterateEventLogV8FullScan(ctx, fromBlock, toBlock, filter, resolver, allowOmittedTxHash, fn)
 	}
 	if isEventLogCompactSegmentVersion(s.header.version) {
 		return s.iterateEventLogV3FullScan(fromBlock, toBlock, filter, fn)
@@ -1035,6 +1086,13 @@ func (s *EventLogIndexSegment) candidateSegmentStartsV3(filter EventLogFilter) (
 }
 
 func (s *EventLogSegment) iterateLogsByLookupIndexes(fromBlock, toBlock uint64, filter EventLogFilter, fn func(EventLog) (bool, error)) (bool, error) {
+	return s.iterateLogsByLookupIndexesWithOptions(context.Background(), fromBlock, toBlock, filter, nil, false, fn)
+}
+
+func (s *EventLogSegment) iterateLogsByLookupIndexesWithOptions(ctx context.Context, fromBlock, toBlock uint64, filter EventLogFilter, resolver EventLogTxHashResolver, allowOmittedTxHash bool, fn func(EventLog) (bool, error)) (bool, error) {
+	if s.header.version == EventLogSegmentV8Version {
+		return s.iterateEventLogV8ByLookup(ctx, fromBlock, toBlock, filter, resolver, allowOmittedTxHash, fn)
+	}
 	if isEventLogCompactSegmentVersion(s.header.version) {
 		return s.iterateEventLogV3ByLookup(fromBlock, toBlock, filter, fn)
 	}
@@ -1283,6 +1341,16 @@ func (m *Manager) openCachedEventLogSegment(ref SegmentRef) (*EventLogSegment, f
 }
 
 func (m *Manager) iterateEventLogRefs(refs []SegmentRef, fromBlock, toBlock uint64, filter EventLogFilter, useLookup bool, fn func(EventLog) (bool, error)) error {
+	return m.iterateEventLogRefsWithOptions(context.Background(), refs, fromBlock, toBlock, filter, useLookup, m.getEventLogTxHashResolver(), false, fn)
+}
+
+func (m *Manager) iterateEventLogRefsWithOptions(ctx context.Context, refs []SegmentRef, fromBlock, toBlock uint64, filter EventLogFilter, useLookup bool, resolver EventLogTxHashResolver, allowOmittedTxHash bool, fn func(EventLog) (bool, error)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	type segmentSpan struct {
 		ref      SegmentRef
 		iterFrom uint64
@@ -1308,6 +1376,7 @@ func (m *Manager) iterateEventLogRefs(refs []SegmentRef, fromBlock, toBlock uint
 	if len(spans) == 0 {
 		return nil
 	}
+	verifiedBindings := m.getVerifiedEventLogSourceBindings()
 
 	// Single-segment fast path: stream directly into fn without channel overhead.
 	if len(spans) == 1 {
@@ -1322,11 +1391,21 @@ func (m *Manager) iterateEventLogRefs(refs []SegmentRef, fromBlock, toBlock uint
 				_ = release()
 			}
 		}()
-		iterate := seg.IterateLogs
-		if !useLookup {
-			iterate = seg.iterateLogsFullScan
+		var wantBinding verifiedActiveV8Binding
+		if len(verifiedBindings) > 0 {
+			var ok bool
+			wantBinding, ok = verifiedBindings[span.ref.Path]
+			if !ok {
+				return fmt.Errorf("snapshots: event-log merge reader encountered unverified source %q", span.ref.Path)
+			}
+			if err := verifyOpenEventLogSegmentMatchesBinding(seg, wantBinding); err != nil {
+				return err
+			}
 		}
-		err = iterate(span.iterFrom, span.iterTo, filter, fn)
+		err = seg.iterateLogsModeWithOptions(ctx, span.iterFrom, span.iterTo, filter, resolver, allowOmittedTxHash, useLookup, fn)
+		if err == nil && len(verifiedBindings) > 0 {
+			err = verifyOpenEventLogSegmentMatchesBinding(seg, wantBinding)
+		}
 		released = true
 		relErr := release()
 		if err != nil {
@@ -1350,9 +1429,15 @@ func (m *Manager) iterateEventLogRefs(refs []SegmentRef, fromBlock, toBlock uint
 	}
 	close(jobs)
 
+	workCtx, cancelWork := context.WithCancel(ctx)
 	stopCh := make(chan struct{})
 	var stopOnce sync.Once
-	signalStop := func() { stopOnce.Do(func() { close(stopCh) }) }
+	signalStop := func() {
+		stopOnce.Do(func() {
+			cancelWork()
+			close(stopCh)
+		})
+	}
 
 	var wg sync.WaitGroup
 	defer func() {
@@ -1379,9 +1464,18 @@ func (m *Manager) iterateEventLogRefs(refs []SegmentRef, fromBlock, toBlock uint
 				_ = release()
 			}
 		}()
-		iterate := seg.IterateLogs
-		if !useLookup {
-			iterate = seg.iterateLogsFullScan
+		var wantBinding verifiedActiveV8Binding
+		if len(verifiedBindings) > 0 {
+			var ok bool
+			wantBinding, ok = verifiedBindings[span.ref.Path]
+			if !ok {
+				segErrs[idx] = fmt.Errorf("snapshots: event-log merge reader encountered unverified source %q", span.ref.Path)
+				return
+			}
+			if bindErr := verifyOpenEventLogSegmentMatchesBinding(seg, wantBinding); bindErr != nil {
+				segErrs[idx] = bindErr
+				return
+			}
 		}
 		batch := make([]EventLog, 0, eventLogParallelChunkSize)
 		flushBatch := func() bool {
@@ -1397,7 +1491,7 @@ func (m *Manager) iterateEventLogRefs(refs []SegmentRef, fromBlock, toBlock uint
 				return false
 			}
 		}
-		iterErr := iterate(span.iterFrom, span.iterTo, filter, func(row EventLog) (bool, error) {
+		iterErr := seg.iterateLogsModeWithOptions(workCtx, span.iterFrom, span.iterTo, filter, resolver, allowOmittedTxHash, useLookup, func(row EventLog) (bool, error) {
 			select {
 			case <-stopCh:
 				return false, nil
@@ -1411,6 +1505,9 @@ func (m *Manager) iterateEventLogRefs(refs []SegmentRef, fromBlock, toBlock uint
 			}
 			return true, nil
 		})
+		if iterErr == nil && len(verifiedBindings) > 0 {
+			iterErr = verifyOpenEventLogSegmentMatchesBinding(seg, wantBinding)
+		}
 		if iterErr == nil {
 			flushBatch()
 		}
@@ -4058,7 +4155,7 @@ func readEventLogHeader(r io.Reader) (eventLogHeader, error) {
 		}, nil
 	case eventLogMagicV3:
 		return eventLogHeader{}, errors.New("snapshots: event log V3 is unsupported by the fresh-genesis V4 reader")
-	case eventLogMagicV4, eventLogMagicV5, eventLogMagicV6, eventLogMagicV7:
+	case eventLogMagicV4, eventLogMagicV5, eventLogMagicV6, eventLogMagicV7, eventLogMagicV8:
 		v3, err := readEventLogV3HeaderRest(r)
 		if err != nil {
 			return eventLogHeader{}, err
@@ -4071,6 +4168,8 @@ func readEventLogHeader(r io.Reader) (eventLogHeader, error) {
 			version = EventLogSegmentV6Version
 		case eventLogMagicV7:
 			version = EventLogSegmentV7Version
+		case eventLogMagicV8:
+			version = EventLogSegmentV8Version
 		}
 		return eventLogHeader{
 			version:    version,

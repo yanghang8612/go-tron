@@ -24,7 +24,7 @@ func TestCompactTransactionIndexTailGeometricMerge(t *testing.T) {
 		entries := make([]TransactionIndexEntry, 0, 10)
 		for block := start; block < end; block++ {
 			var hash [32]byte
-			binary.BigEndian.PutUint64(hash[:8], block*17+1)
+			binary.BigEndian.PutUint64(hash[:8], (block*17+1)<<16)
 			binary.BigEndian.PutUint64(hash[24:], block+1000)
 			entries = append(entries, TransactionIndexEntry{Hash: hash, Location: block})
 			expected = append(expected, expectedEntry{hash: hash, location: block})
@@ -80,7 +80,7 @@ func TestCompactTransactionIndexTailRepairsDeferredBacklog(t *testing.T) {
 	for segment := uint64(0); segment < 4; segment++ {
 		start, end := segment*10, segment*10+10
 		var hash [32]byte
-		binary.BigEndian.PutUint64(hash[:8], segment+1)
+		binary.BigEndian.PutUint64(hash[:8], (segment+1)<<16)
 		result, err := BuildTransactionIndexRun(TransactionIndexRunPath(dir, start, end), TransactionIndexBuildOptions{
 			PrefixBits: 8,
 			StartBlock: start,
@@ -314,7 +314,7 @@ func TestCompactTransactionIndexTailMergesDifferentPrefixWidths(t *testing.T) {
 		var runEntries []TransactionIndexEntry
 		for i := 0; i < 32; i++ {
 			var hash [32]byte
-			binary.BigEndian.PutUint64(hash[:8], uint64(segment*10_000+i*17+1))
+			binary.BigEndian.PutUint64(hash[:8], uint64(segment*10_000+i*17+1)<<16)
 			binary.BigEndian.PutUint64(hash[8:16], uint64(i)*0x9e3779b97f4a7c15)
 			entry := TransactionIndexEntry{Hash: hash, Location: start + uint64(i%10)}
 			runEntries = append(runEntries, entry)
@@ -625,7 +625,7 @@ func TestCompactTransactionIndexDrainsMismatchedLevelsAndLegacyV2Runs(t *testing
 			t.Fatal(err)
 		}
 		defer store.Close()
-		if len(store.runs) != 1 || store.runs[0].Version() != transactionIndexVersionV3 || !store.manifestRuns[0].CompactionLevelSet {
+		if len(store.runs) != 1 || store.runs[0].Version() != transactionIndexVersion || !store.manifestRuns[0].CompactionLevelSet {
 			t.Fatalf("final store runs=%d v=%d levelSet=%t", len(store.runs), store.runs[0].Version(), store.manifestRuns[0].CompactionLevelSet)
 		}
 		if err := store.runs[0].Verify(); err != nil {
@@ -700,8 +700,8 @@ func TestCompactTransactionIndexDrainsMismatchedLevelsAndLegacyV2Runs(t *testing
 			t.Fatal(err)
 		}
 		defer store.Close()
-		if len(store.runs) != 1 || store.runs[0].Version() != transactionIndexVersionV3 || !store.manifestRuns[0].CompactionLevelSet {
-			t.Fatalf("healed legacy boundary runs=%d v=%d levelSet=%t, want 1/3/true", len(store.runs), store.runs[0].Version(), store.manifestRuns[0].CompactionLevelSet)
+		if len(store.runs) != 1 || store.runs[0].Version() != transactionIndexVersion || !store.manifestRuns[0].CompactionLevelSet {
+			t.Fatalf("healed legacy boundary runs=%d v=%d levelSet=%t, want 1/%d/true", len(store.runs), store.runs[0].Version(), store.manifestRuns[0].CompactionLevelSet, transactionIndexVersion)
 		}
 		for _, entry := range all {
 			locs, err := store.Candidates(entry.Hash)
@@ -751,43 +751,47 @@ func TestCompactTransactionIndexDrainsMismatchedLevelsAndLegacyV2Runs(t *testing
 			return dir, all
 		}
 
-		// Healthy V3 descending pyramid must NOT trigger spurious merges.
-		v3Dir, _ := buildDescending(t, transactionIndexVersionV3)
-		if _, _, merged, err := CompactTransactionIndexTail(v3Dir); err != nil || merged {
-			t.Fatalf("healthy V3 pyramid merged=%t err=%v, want false/nil", merged, err)
+		// Healthy V4 descending pyramid must NOT trigger spurious merges.
+		v4Dir, _ := buildDescending(t, transactionIndexVersionV4)
+		if _, _, merged, err := CompactTransactionIndexTail(v4Dir); err != nil || merged {
+			t.Fatalf("healthy V4 pyramid merged=%t err=%v, want false/nil", merged, err)
 		}
 
-		// Descending V2 pyramid must upgrade every V2 run into V3.
-		v2Dir, v2Entries := buildDescending(t, transactionIndexVersionV2)
-		merges := 0
-		for {
-			_, _, merged, err := CompactTransactionIndexTail(v2Dir)
+		// Descending V2 and V3 pyramids must upgrade every legacy run into V4.
+		for _, legacyVer := range []uint32{transactionIndexVersionV2, transactionIndexVersionV3} {
+			legacyDir, legacyEntries := buildDescending(t, legacyVer)
+			merges := 0
+			for {
+				_, _, merged, err := CompactTransactionIndexTail(legacyDir)
+				if err != nil {
+					t.Fatalf("V%d upgrade merge %d: %v", legacyVer, merges, err)
+				}
+				if !merged {
+					break
+				}
+				merges++
+			}
+			if merges == 0 {
+				t.Fatalf("expected V%d descending pyramid to upgrade into V4", legacyVer)
+			}
+			store, err := OpenTransactionIndexStore(legacyDir)
 			if err != nil {
-				t.Fatalf("V2 upgrade merge %d: %v", merges, err)
+				t.Fatal(err)
 			}
-			if !merged {
-				break
+			for i, run := range store.runs {
+				if run.Version() != transactionIndexVersion {
+					store.Close()
+					t.Fatalf("run %d remained V%d after compaction from V%d, want V%d", i, run.Version(), legacyVer, transactionIndexVersion)
+				}
 			}
-			merges++
-		}
-		if merges == 0 {
-			t.Fatal("expected V2 descending pyramid to upgrade into V3")
-		}
-		store, err := OpenTransactionIndexStore(v2Dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer store.Close()
-		for i, run := range store.runs {
-			if run.Version() != transactionIndexVersionV3 {
-				t.Fatalf("run %d remained V%d after compaction, want V3", i, run.Version())
+			for _, entry := range legacyEntries {
+				locs, err := store.Candidates(entry.Hash)
+				if err != nil || len(locs) == 0 || locs[0] != entry.Location {
+					store.Close()
+					t.Fatalf("lookup %x = %v err=%v, want %d", entry.Hash[:8], locs, err, entry.Location)
+				}
 			}
-		}
-		for _, entry := range v2Entries {
-			locs, err := store.Candidates(entry.Hash)
-			if err != nil || len(locs) == 0 || locs[0] != entry.Location {
-				t.Fatalf("lookup %x = %v err=%v, want %d", entry.Hash[:8], locs, err, entry.Location)
-			}
+			store.Close()
 		}
 	})
 
@@ -820,7 +824,7 @@ func TestCompactTransactionIndexDrainsMismatchedLevelsAndLegacyV2Runs(t *testing
 				CompactionLevel:    8,
 				CompactionLevelSet: true,
 			})
-			versions = append(versions, transactionIndexVersionV3)
+			versions = append(versions, transactionIndexVersion)
 			start = end
 		}
 		mergeAt, ok, err := selectTransactionIndexMergePairWithVersions(
@@ -893,8 +897,8 @@ func TestCompactTransactionIndexDrainsMismatchedLevelsAndLegacyV2Runs(t *testing
 			t.Fatalf("fragmented store converged to %d runs, want O(log N) <= 4", len(f.txIndex.runs))
 		}
 		for i, run := range f.txIndex.runs {
-			if run.Version() != transactionIndexVersionV3 {
-				t.Fatalf("converged run %d has version V%d, want V3", i, run.Version())
+			if run.Version() != transactionIndexVersion {
+				t.Fatalf("converged run %d has version V%d, want V%d", i, run.Version(), transactionIndexVersion)
 			}
 			if !f.txIndex.manifestRuns[i].CompactionLevelSet {
 				t.Fatalf("converged run %d did not normalize CompactionLevelSet", i)

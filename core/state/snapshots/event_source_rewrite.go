@@ -3,10 +3,116 @@ package snapshots
 import (
 	"errors"
 	"fmt"
+	"reflect"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 )
+
+// snapshotEventLogManagerRebinder is an explicit non-promoted opt-in contract
+// (NOT implemented by *Manager) for wrapper types that wish to participate in
+// cold event-log rewrites while preserving custom method overrides (such as
+// EventLogSourceBlockHash) and delegating snapshot reads strictly to a private
+// pinned *Manager.
+type snapshotEventLogManagerRebinder interface {
+	snapshotEventLogRebindSource() *Manager
+	rebindSnapshotEventLogManager(pinned *Manager) (rawdb.EventLogReader, error)
+}
+
+var snapshotManagerPtrType = reflect.TypeOf((*Manager)(nil))
+var snapshotManagerStructType = reflect.TypeOf(Manager{})
+
+// typeEmbedsSnapshotManager reports whether t (or a struct pointed to by t)
+// anonymously embeds *Manager or Manager directly or transitively.
+func typeEmbedsSnapshotManager(t reflect.Type) bool {
+	if t == nil {
+		return false
+	}
+	if t == snapshotManagerPtrType || t == snapshotManagerStructType {
+		return true
+	}
+	if t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct {
+		return false
+	}
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if f.Anonymous && typeEmbedsSnapshotManager(f.Type) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasNilEmbeddedManagerChain walks anonymous/embedded struct fields via reflect
+// without invoking any method so nested nil embeddings (e.g. &Outer{} where
+// type Inner struct { *Manager }; type Outer struct { *Inner }) fail cleanly
+// instead of panicking on promoted method dereference.
+func hasNilEmbeddedManagerChain(v reflect.Value) bool {
+	if !v.IsValid() {
+		return true
+	}
+	if v.Kind() == reflect.Ptr {
+		if v.IsNil() {
+			return typeEmbedsSnapshotManager(v.Type())
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return false
+	}
+	t := v.Type()
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.Anonymous || !typeEmbedsSnapshotManager(f.Type) {
+			continue
+		}
+		fv := v.Field(i)
+		if fv.Kind() == reflect.Ptr {
+			if fv.IsNil() {
+				return true
+			}
+			if hasNilEmbeddedManagerChain(fv) {
+				return true
+			}
+		} else if fv.Kind() == reflect.Struct {
+			if hasNilEmbeddedManagerChain(fv) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// unwrapSnapshotEventLogManager safely inspects reader for a concrete *Manager
+// or an explicit non-promoted snapshotEventLogManagerRebinder, guarding against
+// both typed-nil pointers and nested nil embedded *Manager chains without ever
+// invoking promoted methods.
+func unwrapSnapshotEventLogManager(reader rawdb.EventLogReader) (mgr *Manager, isDirect bool, isRebinder bool, err error) {
+	if reader == nil {
+		return nil, false, false, nil
+	}
+	rv := reflect.ValueOf(reader)
+	if rv.Kind() == reflect.Ptr && rv.IsNil() {
+		return nil, false, false, errors.New("snapshots: nil event-log rewrite reader")
+	}
+	if direct, ok := reader.(*Manager); ok {
+		return direct, true, false, nil
+	}
+	if hasNilEmbeddedManagerChain(rv) {
+		return nil, false, false, errors.New("snapshots: nil embedded event-log rewrite manager")
+	}
+	if rebinder, ok := reader.(snapshotEventLogManagerRebinder); ok {
+		inner := rebinder.snapshotEventLogRebindSource()
+		if inner == nil {
+			return nil, false, true, errors.New("snapshots: nil wrapped event-log rewrite manager")
+		}
+		return inner, false, true, nil
+	}
+	return nil, false, false, nil
+}
 
 // EventLogSourceBlockHash is a rewrite capability, separate from row iteration.
 // A log-free terminal block has no row from which its hash could be inferred.
@@ -31,18 +137,44 @@ func requireEventLogReaderAnchor(reader rawdb.EventLogReader, from, to uint64) (
 }
 
 func pinEventLogRewriteReader(reader rawdb.EventLogReader) (rawdb.EventLogReader, func(), error) {
-	if manager, ok := reader.(*Manager); ok {
-		pinned, release, err := manager.PinHistoryReadView()
-		if err != nil {
-			return nil, nil, err
-		}
-		if pinned == nil {
-			release()
-			return nil, nil, errors.New("snapshots: event rewrite source manifest is missing")
-		}
-		return pinned, release, nil
+	pinnedReader, _, release, err := pinEventLogRewriteReaderWithManager(reader)
+	return pinnedReader, release, err
+}
+
+func pinEventLogRewriteReaderWithManager(reader rawdb.EventLogReader) (rawdb.EventLogReader, *Manager, func(), error) {
+	manager, isDirect, isRebinder, err := unwrapSnapshotEventLogManager(reader)
+	if err != nil {
+		return nil, nil, nil, err
 	}
-	return reader, func() {}, nil
+	if manager == nil {
+		return reader, nil, func() {}, nil
+	}
+	pinned, release, err := manager.PinHistoryReadView()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if pinned == nil {
+		release()
+		return nil, nil, nil, errors.New("snapshots: event rewrite source manifest is missing")
+	}
+	if isDirect {
+		return pinned, pinned, release, nil
+	}
+	if isRebinder {
+		rebinder := reader.(snapshotEventLogManagerRebinder)
+		rebound, rErr := rebinder.rebindSnapshotEventLogManager(pinned)
+		if rErr != nil {
+			release()
+			return nil, nil, nil, rErr
+		}
+		reboundMgr, _, _, uErr := unwrapSnapshotEventLogManager(rebound)
+		if uErr != nil || rebound == nil || reboundMgr != pinned {
+			release()
+			return nil, nil, nil, errors.New("snapshots: rebound event-log manager wrapper did not bind to the private pinned manager")
+		}
+		return rebound, pinned, release, nil
+	}
+	return pinned, pinned, release, nil
 }
 
 // EventLogSourceBlockHash authenticates complete source-file coverage and

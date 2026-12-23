@@ -441,7 +441,11 @@ func InspectEventLogV4Physical(dir string, ref SegmentRef) (EventLogV4PhysicalSt
 	if err != nil {
 		return EventLogV4PhysicalStats{}, err
 	}
-	out.MaxPointReadBytes = eventLogV3FrameDirEntry + out.MaxRowFrameReadBytes + (8 + common.HashLength) + common.HashLength + addressDictionaryRead + eventLogV3FrameDirEntry + out.MaxPayloadFrameRead
+	txDictRead := uint64(common.HashLength)
+	if seg.header.version == EventLogSegmentV8Version {
+		txDictRead = 0
+	}
+	out.MaxPointReadBytes = eventLogV3FrameDirEntry + out.MaxRowFrameReadBytes + (8 + common.HashLength) + txDictRead + addressDictionaryRead + eventLogV3FrameDirEntry + out.MaxPayloadFrameRead
 	out.MaxAddressLookupRead, err = maxEventLogV3LookupRead(seg.file, h.addressIndexOffset, h.addressIndexLength, seg.size, eventLogAddressLookupKeySize)
 	if err != nil {
 		return EventLogV4PhysicalStats{}, err
@@ -630,6 +634,9 @@ func buildEventLogVersionFromReader(reader rawdb.EventLogReader, dir, relPath st
 
 func buildEventLogVersionFromReaderWithScope(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, version uint32, ownerScope *pendingOutputScope) (SegmentRef, error) {
 	switch version {
+	case EventLogSegmentV8Version:
+		ref, _, _, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, relPath, fromBlock, toBlock, EventLogSegmentV8Version, eventLogPayloadWorkers(), ownerScope)
+		return ref, err
 	case EventLogSegmentV7Version:
 		ref, _, _, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, relPath, fromBlock, toBlock, EventLogSegmentV7Version, eventLogPayloadWorkers(), ownerScope)
 		return ref, err
@@ -687,7 +694,7 @@ func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, di
 		return SegmentRef{}, nil, nil, err
 	}
 
-	blocks, txHashes, addresses, topics, rowCount, err := scanEventLogV3Dictionaries(reader, fromBlock, toBlock)
+	blocks, txHashes, addresses, topics, rowCount, err := scanEventLogV3DictionariesWithVersion(reader, fromBlock, toBlock, version)
 	if err != nil {
 		return SegmentRef{}, nil, nil, err
 	}
@@ -751,19 +758,19 @@ func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, di
 	rowFrameRows := uint64(eventLogV3RowFrameRows)
 	payloadTarget := uint64(eventLogV3PayloadTarget)
 	switch {
-	case version == EventLogSegmentV7Version:
+	case version == EventLogSegmentV7Version || version == EventLogSegmentV8Version:
 		rowFrameRows = eventLogV7RowFrameRows
 		payloadTarget = eventLogV7PayloadTarget
 	case version >= EventLogSegmentV5Version:
 		rowFrameRows = eventLogV5RowFrameRows
 	}
-	rowFrames, payloadFrames, addressPostings, topicPostings, err := writeEventLogV3FramesWithVersion(reader, fromBlock, toBlock, rowCount, version, rowFrameRows, blockIDs, txHashes, addressIDs, topicIDs, addresses, topics, rowData, payloadData, workers)
+	rowFrames, payloadFrames, addressPostings, topicPostings, err := writeEventLogV3FramesWithVersion(reader, fromBlock, toBlock, rowCount, version, rowFrameRows, blocks, blockIDs, txHashes, addressIDs, topicIDs, addresses, topics, rowData, payloadData, workers)
 	if err != nil {
 		return SegmentRef{}, nil, nil, err
 	}
 	var addressLookup, topicLookup eventLogLookupAny
 	switch version {
-	case EventLogSegmentV6Version, EventLogSegmentV7Version:
+	case EventLogSegmentV6Version, EventLogSegmentV7Version, EventLogSegmentV8Version:
 		addressLookup, err = buildEventLogLookupV5(leafDir, "event-log-v6-address", eventLogAddressLookupKeySize, addressPostings)
 		if err != nil {
 			return SegmentRef{}, nil, nil, err
@@ -887,6 +894,10 @@ func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, di
 var testBeforeStandaloneEventLogCheckHook func(dir, relPath string) error
 
 func scanEventLogV3Dictionaries(reader rawdb.EventLogReader, fromBlock, toBlock uint64) ([]eventLogV3Block, []common.Hash, map[string]uint64, map[string]uint64, uint64, error) {
+	return scanEventLogV3DictionariesWithVersion(reader, fromBlock, toBlock, EventLogSegmentV4Version)
+}
+
+func scanEventLogV3DictionariesWithVersion(reader rawdb.EventLogReader, fromBlock, toBlock uint64, version uint32) ([]eventLogV3Block, []common.Hash, map[string]uint64, map[string]uint64, uint64, error) {
 	var blocks []eventLogV3Block
 	var txHashes []common.Hash
 	addresses := make(map[string]uint64)
@@ -895,12 +906,15 @@ func scanEventLogV3Dictionaries(reader rawdb.EventLogReader, fromBlock, toBlock 
 	var prev EventLog
 	havePrev := false
 	blockSeen := make(map[uint64]common.Hash)
-	err := reader.IterateEventLogs(fromBlock, toBlock, EventLogFilter{}, func(row EventLog) (bool, error) {
+	err := iterateEventLogBuildSource(reader, fromBlock, toBlock, version == EventLogSegmentV8Version, func(row EventLog) (bool, error) {
 		if err := validateEventLogV3SourceRow(row, fromBlock, toBlock); err != nil {
 			return false, err
 		}
 		if havePrev && compareEventLogEntries(eventLogIndexEntry{blockNum: prev.BlockNum, txIndex: prev.TxIndex, logIndex: prev.LogIndex}, eventLogIndexEntry{blockNum: row.BlockNum, txIndex: row.TxIndex, logIndex: row.LogIndex}) >= 0 {
 			return false, fmt.Errorf("snapshots: V4 source rows are not strictly ordered at block=%d tx=%d log=%d", row.BlockNum, row.TxIndex, row.LogIndex)
+		}
+		if version == EventLogSegmentV8Version && row.BlockHash == (common.Hash{}) {
+			return false, fmt.Errorf("snapshots: V8 source block %d has zero block hash", row.BlockNum)
 		}
 		if hash, ok := blockSeen[row.BlockNum]; ok {
 			if hash != row.BlockHash {
@@ -910,7 +924,7 @@ func scanEventLogV3Dictionaries(reader rawdb.EventLogReader, fromBlock, toBlock 
 			blockSeen[row.BlockNum] = row.BlockHash
 			blocks = append(blocks, eventLogV3Block{number: row.BlockNum, hash: row.BlockHash})
 		}
-		if !havePrev || prev.TxHash != row.TxHash {
+		if version != EventLogSegmentV8Version && (!havePrev || prev.TxHash != row.TxHash) {
 			txHashes = append(txHashes, row.TxHash)
 		}
 		addresses[string(row.Address[:])]++
@@ -1013,13 +1027,13 @@ func (w *eventLogV3PayloadWriter) flushSerial(firstRow uint64) error {
 	return nil
 }
 
-func writeEventLogV3FramesWithVersion(reader rawdb.EventLogReader, fromBlock, toBlock, wantRows uint64, version uint32, rowFrameRows uint64, blockIDs map[uint64]uint64, txHashes []common.Hash, addressIDs, topicIDs, addressCounts, topicCounts map[string]uint64, rowData, payloadData *os.File, workers int) ([]eventLogV3Frame, []eventLogV3Frame, map[string][]uint64, map[string][]uint64, error) {
+func writeEventLogV3FramesWithVersion(reader rawdb.EventLogReader, fromBlock, toBlock, wantRows uint64, version uint32, rowFrameRows uint64, blocks []eventLogV3Block, blockIDs map[uint64]uint64, txHashes []common.Hash, addressIDs, topicIDs, addressCounts, topicCounts map[string]uint64, rowData, payloadData *os.File, workers int) ([]eventLogV3Frame, []eventLogV3Frame, map[string][]uint64, map[string][]uint64, error) {
 	var rowFrames []eventLogV3Frame
 	rowBuf := make([]eventLogV3Row, 0, int(rowFrameRows))
 	var topicArena []uint64
 	payloadTarget := eventLogV3PayloadTarget
 	betterZstd := false
-	if version == EventLogSegmentV7Version {
+	if version == EventLogSegmentV7Version || version == EventLogSegmentV8Version {
 		payloadTarget = eventLogV7PayloadTarget
 		betterZstd = true
 	}
@@ -1039,13 +1053,20 @@ func writeEventLogV3FramesWithVersion(reader rawdb.EventLogReader, fromBlock, to
 			return nil
 		}
 		var raw []byte
-		if version == EventLogSegmentV7Version {
+		switch version {
+		case EventLogSegmentV8Version:
+			var encErr error
+			raw, encErr = encodeEventLogV8Rows(rowBuf)
+			if encErr != nil {
+				return encErr
+			}
+		case EventLogSegmentV7Version:
 			var encErr error
 			raw, encErr = encodeEventLogV7Rows(rowBuf)
 			if encErr != nil {
 				return encErr
 			}
-		} else {
+		default:
 			raw = encodeEventLogV3Rows(rowBuf)
 		}
 		if version >= EventLogSegmentV5Version {
@@ -1056,7 +1077,7 @@ func writeEventLogV3FramesWithVersion(reader rawdb.EventLogReader, fromBlock, to
 				EncodeAll([]byte, []byte) []byte
 			}
 			var err error
-			if version == EventLogSegmentV7Version {
+			if version == EventLogSegmentV7Version || version == EventLogSegmentV8Version {
 				enc, _, err = cbBetterCodec()
 			} else {
 				enc, _, err = cbCodec()
@@ -1093,7 +1114,7 @@ func writeEventLogV3FramesWithVersion(reader rawdb.EventLogReader, fromBlock, to
 		topicArena = topicArena[:0]
 		return nil
 	}
-	err := reader.IterateEventLogs(fromBlock, toBlock, EventLogFilter{}, func(row EventLog) (bool, error) {
+	err := iterateEventLogBuildSource(reader, fromBlock, toBlock, version == EventLogSegmentV8Version, func(row EventLog) (bool, error) {
 		if err := validateEventLogV3SourceRow(row, fromBlock, toBlock); err != nil {
 			return false, err
 		}
@@ -1101,14 +1122,21 @@ func writeEventLogV3FramesWithVersion(reader rawdb.EventLogReader, fromBlock, to
 		if !ok {
 			return false, fmt.Errorf("snapshots: missing V3 block dictionary entry %d", row.BlockNum)
 		}
-		if !haveTx || previousTx != row.TxHash {
-			if haveTx {
-				txID++
+		if blockID >= uint64(len(blocks)) || blocks[blockID].hash != row.BlockHash {
+			return false, fmt.Errorf("snapshots: V%d block dictionary changed at row %d (block=%d)", version, rowIndex, row.BlockNum)
+		}
+		rowTxID := uint64(0)
+		if version != EventLogSegmentV8Version {
+			if !haveTx || previousTx != row.TxHash {
+				if haveTx {
+					txID++
+				}
+				if txID >= uint64(len(txHashes)) || txHashes[txID] != row.TxHash {
+					return false, fmt.Errorf("snapshots: V4 transaction dictionary changed at row %d", rowIndex)
+				}
+				previousTx, haveTx = row.TxHash, true
 			}
-			if txID >= uint64(len(txHashes)) || txHashes[txID] != row.TxHash {
-				return false, fmt.Errorf("snapshots: V4 transaction dictionary changed at row %d", rowIndex)
-			}
-			previousTx, haveTx = row.TxHash, true
+			rowTxID = txID
 		}
 		addressID, ok := addressIDs[string(row.Address[:])]
 		if !ok {
@@ -1116,7 +1144,7 @@ func writeEventLogV3FramesWithVersion(reader rawdb.EventLogReader, fromBlock, to
 		}
 		var raw []byte
 		var err error
-		if version == EventLogSegmentV7Version {
+		if version == EventLogSegmentV7Version || version == EventLogSegmentV8Version {
 			raw, err = encodeEventLogV7Payload(row.Log)
 		} else {
 			// The payload projection keeps data and unknown fields. Copying address,
@@ -1173,7 +1201,7 @@ func writeEventLogV3FramesWithVersion(reader rawdb.EventLogReader, fromBlock, to
 			}
 			topicPostings[key] = append(topicRows, rowIndex)
 		}
-		rowBuf = append(rowBuf, eventLogV3Row{blockID: blockID, txIndex: row.TxIndex, logIndex: row.LogIndex, txID: txID, addressID: addressID, payloadFrame: frame, payloadOffset: offset, payloadLength: uint64(len(raw)), topicIDs: topicArena[topicStart:len(topicArena)]})
+		rowBuf = append(rowBuf, eventLogV3Row{blockID: blockID, txIndex: row.TxIndex, logIndex: row.LogIndex, txID: rowTxID, addressID: addressID, payloadFrame: frame, payloadOffset: offset, payloadLength: uint64(len(raw)), topicIDs: topicArena[topicStart:len(topicArena)]})
 		rowIndex++
 		if uint64(len(rowBuf)) == rowFrameRows {
 			if err := flushRows(); err != nil {
@@ -1188,7 +1216,7 @@ func writeEventLogV3FramesWithVersion(reader rawdb.EventLogReader, fromBlock, to
 	if rowIndex != wantRows {
 		return nil, nil, nil, nil, fmt.Errorf("snapshots: V4 source changed between passes: got %d rows, want %d", rowIndex, wantRows)
 	}
-	if (haveTx && txID+1 != uint64(len(txHashes))) || (!haveTx && len(txHashes) != 0) {
+	if version != EventLogSegmentV8Version && ((haveTx && txID+1 != uint64(len(txHashes))) || (!haveTx && len(txHashes) != 0)) {
 		return nil, nil, nil, nil, errors.New("snapshots: V4 transaction dictionary changed between passes")
 	}
 	if err := flushRows(); err != nil {
@@ -1553,6 +1581,8 @@ func writeEventLogV3LookupV2(w *os.File, sectionOffset uint64, b *eventLogV3Look
 func writeEventLogV3HeaderWithVersion(w io.Writer, version uint32, h eventLogV3Header) error {
 	var raw [eventLogV3HeaderSize]byte
 	switch version {
+	case EventLogSegmentV8Version:
+		copy(raw[:8], eventLogMagicV8[:])
 	case EventLogSegmentV7Version:
 		copy(raw[:8], eventLogMagicV7[:])
 	case EventLogSegmentV6Version:
@@ -1589,7 +1619,7 @@ func validateEventLogV3Header(ref SegmentRef, version uint32, h eventLogV3Header
 	wantFrameRows := uint64(eventLogV3RowFrameRows)
 	wantPayloadTarget := uint64(eventLogV3PayloadTarget)
 	switch {
-	case version == EventLogSegmentV7Version:
+	case version == EventLogSegmentV7Version || version == EventLogSegmentV8Version:
 		wantFrameRows = eventLogV7RowFrameRows
 		wantPayloadTarget = eventLogV7PayloadTarget
 	case version >= EventLogSegmentV5Version:
@@ -1597,6 +1627,9 @@ func validateEventLogV3Header(ref SegmentRef, version uint32, h eventLogV3Header
 	}
 	if h.toBlock < h.fromBlock || h.rowFrameRows != wantFrameRows || h.payloadTarget != wantPayloadTarget {
 		return fmt.Errorf("snapshots: V%d event log %q has unsupported framing", version, ref.Path)
+	}
+	if version == EventLogSegmentV8Version && h.txDictLength != 8 {
+		return fmt.Errorf("snapshots: V8 event log %q txDictLength %d, want 8", ref.Path, h.txDictLength)
 	}
 	sections := [][2]uint64{{h.blockDictOffset, h.blockDictLength}, {h.txDictOffset, h.txDictLength}, {h.rowDirOffset, h.rowDirLength}, {h.rowDataOffset, h.rowDataLength}, {h.payloadDirOffset, h.payloadDirLength}, {h.payloadDataOffset, h.payloadDataLength}, {h.addressIndexOffset, h.addressIndexLength}, {h.topicIndexOffset, h.topicIndexLength}}
 	next := uint64(eventLogV3HeaderSize)
@@ -1630,6 +1663,9 @@ func openEventLogV3Reader(file io.ReaderAt, version uint32, h eventLogV3Header, 
 	if err != nil {
 		return nil, err
 	}
+	if version == EventLogSegmentV8Version && (h.txDictLength != 8 || txCount != 0) {
+		return nil, fmt.Errorf("snapshots: V8 event log requires empty transaction dictionary (len=%d count=%d)", h.txDictLength, txCount)
+	}
 	txBytes, overflow := checkedMul(txCount, common.HashLength)
 	txLength, addOverflow := checkedAdd(8, txBytes)
 	if overflow || addOverflow || h.txDictLength != txLength {
@@ -1661,7 +1697,7 @@ func openEventLogV3Reader(file io.ReaderAt, version uint32, h eventLogV3Header, 
 	}
 	wantLookupFormat := eventLogLookupV3Format
 	switch version {
-	case EventLogSegmentV6Version, EventLogSegmentV7Version:
+	case EventLogSegmentV6Version, EventLogSegmentV7Version, EventLogSegmentV8Version:
 		wantLookupFormat = eventLogLookupV5Format
 	case EventLogSegmentV5Version:
 		wantLookupFormat = eventLogLookupV4Format
@@ -1843,9 +1879,12 @@ func (s *EventLogSegment) decodeEventLogV3RowFrameOffLock(frameIndex, frameRows 
 		rows           []eventLogV3Row
 		topicSlabBytes int
 	)
-	if s.v3.version == EventLogSegmentV7Version {
+	switch s.v3.version {
+	case EventLogSegmentV8Version:
+		rows, topicSlabBytes, err = decodeEventLogV8Rows(raw, int(frame.rowCount))
+	case EventLogSegmentV7Version:
 		rows, topicSlabBytes, err = decodeEventLogV7Rows(raw, int(frame.rowCount))
-	} else {
+	default:
 		rows, topicSlabBytes, err = decodeEventLogV3Rows(raw, int(frame.rowCount))
 	}
 	if err != nil {
@@ -2251,8 +2290,31 @@ func (s *EventLogSegment) readEventLogV3TxHash(txID uint64) (common.Hash, error)
 }
 
 func (s *EventLogSegment) materializeEventLogV3WithTopics(row eventLogV3Row, resolvedTopics map[uint64][]byte) (EventLog, error) {
-	if row.blockID >= s.v3.blockCount || row.txID >= s.v3.txCount || row.addressID >= s.v3.addressCount || row.payloadFrame >= s.v3.payloadFrames {
+	return s.materializeEventLogV3WithOptions(row, resolvedTopics, common.Hash{}, false)
+}
+
+func (s *EventLogSegment) materializeEventLogV3WithOptions(row eventLogV3Row, resolvedTopics map[uint64][]byte, overrideTxHash common.Hash, useOverrideTxHash bool) (EventLog, error) {
+	if row.blockID >= s.v3.blockCount || row.addressID >= s.v3.addressCount || row.payloadFrame >= s.v3.payloadFrames {
 		return EventLog{}, errors.New("snapshots: V4 row dictionary id outside bounds")
+	}
+	var txHash common.Hash
+	if useOverrideTxHash {
+		if s.v3.version == EventLogSegmentV8Version && row.txID != 0 {
+			return EventLog{}, errors.New("snapshots: V8 row has non-zero txID")
+		}
+		txHash = overrideTxHash
+	} else {
+		if s.v3.version == EventLogSegmentV8Version {
+			return EventLog{}, errEventLogV8RequiresResolver
+		}
+		if row.txID >= s.v3.txCount {
+			return EventLog{}, errors.New("snapshots: V4 row dictionary id outside bounds")
+		}
+		var err error
+		txHash, err = s.readEventLogV3TxHash(row.txID)
+		if err != nil {
+			return EventLog{}, err
+		}
 	}
 	addressRaw, err := s.readEventLogV3Address(row.addressID)
 	if err != nil {
@@ -2260,10 +2322,6 @@ func (s *EventLogSegment) materializeEventLogV3WithTopics(row eventLogV3Row, res
 	}
 	address := common.BytesToAddress(addressRaw)
 	blockNum, blockHash, err := s.readEventLogV3Block(row.blockID)
-	if err != nil {
-		return EventLog{}, err
-	}
-	txHash, err := s.readEventLogV3TxHash(row.txID)
 	if err != nil {
 		return EventLog{}, err
 	}
@@ -2276,7 +2334,7 @@ func (s *EventLogSegment) materializeEventLogV3WithTopics(row eventLogV3Row, res
 		return EventLog{}, errors.New("snapshots: V4 payload slice outside frame")
 	}
 	var log corepb.TransactionInfo_Log
-	if s.v3.version == EventLogSegmentV7Version {
+	if s.v3.version == EventLogSegmentV7Version || s.v3.version == EventLogSegmentV8Version {
 		if err := decodeEventLogV7Payload(decoded[row.payloadOffset:end], &log); err != nil {
 			return EventLog{}, err
 		}
@@ -3628,8 +3686,12 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 		if err != nil {
 			return err
 		}
-		if row.blockID >= reader.blockCount || row.txID >= reader.txCount || row.addressID >= reader.addressCount || row.payloadFrame >= reader.payloadFrames {
-			return fmt.Errorf("snapshots: V4 event log %q row %d dictionary id outside bounds", ref.Path, i)
+		if row.blockID >= reader.blockCount ||
+			(reader.version == EventLogSegmentV8Version && row.txID != 0) ||
+			(reader.version != EventLogSegmentV8Version && row.txID >= reader.txCount) ||
+			row.addressID >= reader.addressCount ||
+			row.payloadFrame >= reader.payloadFrames {
+			return fmt.Errorf("snapshots: V%d event log %q row %d dictionary id outside bounds", reader.version, ref.Path, i)
 		}
 		entry := eventLogIndexEntry{blockNum: blockNumbers[row.blockID], txIndex: row.txIndex, logIndex: row.logIndex}
 		if havePrevious && compareEventLogEntries(previous, entry) >= 0 {
@@ -3692,6 +3754,10 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 	if header.rowCount == 0 {
 		if reader.blockCount != 0 || reader.txCount != 0 || reader.addressCount != 0 || reader.topicCount != 0 {
 			return errors.New("snapshots: V4 empty event-log segment has non-empty dictionaries")
+		}
+	} else if reader.version == EventLogSegmentV8Version {
+		if previousRow.blockID+1 != reader.blockCount || reader.txCount != 0 {
+			return errors.New("snapshots: V8 row dictionary ids do not cover block dictionary")
 		}
 	} else if previousRow.blockID+1 != reader.blockCount || previousRow.txID+1 != reader.txCount {
 		return errors.New("snapshots: V4 row dictionary ids do not cover block/transaction dictionaries")
@@ -3800,7 +3866,7 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 	postingFillDuration := time.Since(postingFillStarted)
 	lookupStarted := time.Now()
 	switch reader.version {
-	case EventLogSegmentV6Version, EventLogSegmentV7Version:
+	case EventLogSegmentV6Version, EventLogSegmentV7Version, EventLogSegmentV8Version:
 		if err := checkEventLogLookupV5AddressPostings(file, header.v3.addressIndexOffset, header.v3.addressIndexLength, size, header.rowCount, expectedAddress); err != nil {
 			return fmt.Errorf("snapshots: V%d event log %q: %w", reader.version, ref.Path, err)
 		}
@@ -3850,6 +3916,7 @@ func readEventLogV4BlockNumbers(file io.ReaderAt, reader *eventLogV3Reader, ref 
 	}
 	numbers := make([]uint64, int(reader.blockCount))
 	entrySize := 8 + common.HashLength
+	var zeroHash common.Hash
 	for i := range numbers {
 		numbers[i] = binary.BigEndian.Uint64(raw[i*entrySize : i*entrySize+8])
 		if numbers[i] < ref.FromTxNum || numbers[i] > ref.ToTxNum {
@@ -3857,6 +3924,9 @@ func readEventLogV4BlockNumbers(file io.ReaderAt, reader *eventLogV3Reader, ref 
 		}
 		if i > 0 && numbers[i] <= numbers[i-1] {
 			return nil, errors.New("snapshots: V4 block dictionary is not strictly ordered")
+		}
+		if reader.version == EventLogSegmentV8Version && bytes.Equal(raw[i*entrySize+8:(i+1)*entrySize], zeroHash[:]) {
+			return nil, fmt.Errorf("snapshots: V8 block dictionary entry %d (block %d) has zero block hash", i, numbers[i])
 		}
 	}
 	return numbers, nil
@@ -3921,7 +3991,7 @@ func (v *eventLogV4PayloadVerifier) verify(rowIndex uint64, row eventLogV3Row) e
 		return errors.New("snapshots: V4 payload slice outside frame")
 	}
 	var log corepb.TransactionInfo_Log
-	if v.reader.version == EventLogSegmentV7Version {
+	if v.reader.version == EventLogSegmentV7Version || v.reader.version == EventLogSegmentV8Version {
 		if err := decodeEventLogV7Payload(v.decoded[row.payloadOffset:end], &log); err != nil {
 			return err
 		}

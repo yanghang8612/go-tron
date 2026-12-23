@@ -1075,16 +1075,17 @@ func verifyRecoveredTransactionIndexRunMatchesIterator(
 		ctx = context.Background()
 	}
 	var (
-		hasBucket bool
-		curPrefix uint32
-		curIdx    int
-		curRows   int
-		fpData    []byte
-		locData   []byte
-		width     int
-		blockBits uint32
-		ordBits   uint32
-		matched   uint64
+		hasBucket  bool
+		curPrefix  uint32
+		curIdx     int
+		curRows    int
+		fpData     []byte
+		v4Suffixes []uint64
+		locData    []byte
+		width      int
+		blockBits  uint32
+		ordBits    uint32
+		matched    uint64
 	)
 	loadBucket := func(prefix uint32) error {
 		if hasBucket {
@@ -1093,7 +1094,12 @@ func verifyRecoveredTransactionIndexRunMatchesIterator(
 			}
 		}
 		var err error
-		if run.version == transactionIndexVersionV3 {
+		if run.version == transactionIndexVersionV4 {
+			v4Suffixes, locData, blockBits, ordBits, err = run.readEncodedV4Bucket(prefix)
+			if err == nil {
+				curRows = len(v4Suffixes)
+			}
+		} else if run.version == transactionIndexVersionV3 {
 			fpData, locData, curRows, blockBits, ordBits, err = run.readEncodedV3Bucket(prefix)
 		} else {
 			fpData, locData, width, err = run.readEncodedBucket(prefix)
@@ -1120,7 +1126,9 @@ func verifyRecoveredTransactionIndexRunMatchesIterator(
 			prefix uint32
 			wantFP uint64
 		)
-		if run.version == transactionIndexVersionV3 {
+		if run.version == transactionIndexVersionV4 {
+			prefix, wantFP = transactionIndexV4PrefixSuffix(entry.Hash, run.prefixBits)
+		} else if run.version == transactionIndexVersionV3 {
 			prefix, wantFP = transactionIndexV3PrefixSuffix(entry.Hash, run.prefixBits)
 		} else {
 			prefix, wantFP = transactionIndexPrefixFingerprint(entry.Hash, run.prefixBits)
@@ -1138,7 +1146,10 @@ func verifyRecoveredTransactionIndexRunMatchesIterator(
 			gotLoc uint64
 			locErr error
 		)
-		if run.version == transactionIndexVersionV3 {
+		if run.version == transactionIndexVersionV4 {
+			gotFP = v4Suffixes[curIdx]
+			gotLoc, locErr = run.decodeV3Location(locData, curIdx, blockBits, ordBits)
+		} else if run.version == transactionIndexVersionV3 {
 			gotFP = readBitPackedUint64(fpData, uint64(curIdx)*uint64(run.fingerprintBits), run.fingerprintBits)
 			gotLoc, locErr = run.decodeV3Location(locData, curIdx, blockBits, ordBits)
 		} else {

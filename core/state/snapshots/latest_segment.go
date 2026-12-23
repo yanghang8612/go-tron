@@ -67,8 +67,10 @@ type Manager struct {
 	txRangeBoundsCache     *stateTxRangeBoundsCache
 	onTxRangeSegmentProbe  func(SegmentRef)
 	eventCanonicalVerifier func(uint64, common.Hash) (bool, error)
-	eventCanonicalScope    func() (eventCanonicalScopePolicy, error)
-	prewarmMu              sync.Mutex
+	eventCanonicalScope     func() (eventCanonicalScopePolicy, error)
+	eventLogTxHashResolver  EventLogTxHashResolver
+	eventLogVerifiedSources map[string]verifiedActiveV8Binding
+	prewarmMu               sync.Mutex
 	prewarmClosed          bool
 	prewarmCancel          context.CancelFunc
 	prewarmDone            chan struct{}

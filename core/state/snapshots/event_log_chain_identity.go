@@ -2,11 +2,16 @@ package snapshots
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"sort"
+	"sync"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
 
@@ -107,4 +112,203 @@ func (r eventLogV3ChainReader) readBlock(number uint64) (eventLogChainIdentity, 
 		r.identities.put(number, identity)
 	}
 	return identity, infos, nil
+}
+
+const (
+	eventLogTxHashFreezerFrameBlocks = 64
+	eventLogTxHashMaxWorkers         = 8
+)
+
+type chainDBEventLogTxHashResolver struct {
+	chain *rawdb.ChainDB
+}
+
+// NewChainDBEventLogTxHashResolver returns a freezer-aware EventLogTxHashResolver
+// backed by chain. It groups requested blocks by 64-block ancient freezer frames,
+// parses only requested transaction hashes plus the canonical BlockHeader via
+// types.ExtractSelectedTxHashesWithHeader, and strictly verifies both block
+// number and expected BlockHash before trusting any returned hash.
+func NewChainDBEventLogTxHashResolver(chain *rawdb.ChainDB) EventLogTxHashResolver {
+	return &chainDBEventLogTxHashResolver{chain: chain}
+}
+
+type chainDBTxHashFrameReq struct {
+	blockNum  uint64
+	blockHash common.Hash
+	txIndices []uint64
+}
+
+type chainDBTxHashBlockRes struct {
+	blockNum uint64
+	hashes   map[uint64]common.Hash
+}
+
+func (r *chainDBEventLogTxHashResolver) ResolveBlockTxHashes(ctx context.Context, requests []EventLogBlockTxHashRequest) (map[uint64]map[uint64]common.Hash, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(requests) == 0 {
+		return map[uint64]map[uint64]common.Hash{}, nil
+	}
+	if r == nil || r.chain == nil {
+		return nil, errors.New("snapshots: event-log txHash resolver has nil chain database")
+	}
+
+	// Merge and validate requests per blockNum so duplicate block entries never
+	// double-read, zero expected blockHashes are rejected whenever txIndices
+	// are requested, and conflicting expected blockHashes fail closed immediately.
+	byBlock := make(map[uint64]*chainDBTxHashFrameReq, len(requests))
+	for _, req := range requests {
+		if len(req.TxIndices) > 0 && req.BlockHash == (common.Hash{}) {
+			return nil, fmt.Errorf("snapshots: event-log txHash resolver requires non-zero expected block hash for block %d", req.BlockNum)
+		}
+		existing, ok := byBlock[req.BlockNum]
+		if !ok {
+			copied := append([]uint64(nil), req.TxIndices...)
+			byBlock[req.BlockNum] = &chainDBTxHashFrameReq{
+				blockNum:  req.BlockNum,
+				blockHash: req.BlockHash,
+				txIndices: copied,
+			}
+			continue
+		}
+		if existing.blockHash != req.BlockHash {
+			return nil, fmt.Errorf("snapshots: conflicting expected block hashes for block %d (%x vs %x)", req.BlockNum, existing.blockHash, req.BlockHash)
+		}
+		existing.txIndices = append(existing.txIndices, req.TxIndices...)
+	}
+
+	frameMap := make(map[uint64][]*chainDBTxHashFrameReq, len(byBlock))
+	for blockNum, req := range byBlock {
+		frameID := blockNum / eventLogTxHashFreezerFrameBlocks
+		frameMap[frameID] = append(frameMap[frameID], req)
+	}
+	frameIDs := make([]uint64, 0, len(frameMap))
+	for frameID, reqs := range frameMap {
+		if len(reqs) > 1 {
+			sort.Slice(reqs, func(i, j int) bool { return reqs[i].blockNum < reqs[j].blockNum })
+			frameMap[frameID] = reqs
+		}
+		frameIDs = append(frameIDs, frameID)
+	}
+	if len(frameIDs) > 1 {
+		sort.Slice(frameIDs, func(i, j int) bool { return frameIDs[i] < frameIDs[j] })
+	}
+
+	resolveBlock := func(callCtx context.Context, req *chainDBTxHashFrameReq) (map[uint64]common.Hash, error) {
+		if err := callCtx.Err(); err != nil {
+			return nil, err
+		}
+		if len(req.txIndices) == 0 {
+			return map[uint64]common.Hash{}, nil
+		}
+		if req.blockHash == (common.Hash{}) {
+			return nil, fmt.Errorf("snapshots: event-log txHash resolver requires non-zero expected block hash for block %d", req.blockNum)
+		}
+		raw, ok, err := rawdb.ReadBlockRawStrict(r.chain, req.blockNum)
+		if err != nil {
+			return nil, fmt.Errorf("snapshots: event-log txHash resolver read raw block %d: %w", req.blockNum, err)
+		}
+		if !ok || len(raw) == 0 {
+			return nil, fmt.Errorf("snapshots: event-log txHash resolver missing raw block %d", req.blockNum)
+		}
+		gotNum, gotHash, hashes, err := types.ExtractSelectedTxHashesWithHeader(callCtx, raw, req.txIndices)
+		if err != nil {
+			return nil, fmt.Errorf("snapshots: event-log txHash resolver extract tx hashes for block %d: %w", req.blockNum, err)
+		}
+		if gotNum != req.blockNum {
+			return nil, fmt.Errorf("snapshots: event-log txHash resolver block number mismatch at %d: raw block header reports %d", req.blockNum, gotNum)
+		}
+		if gotHash == (common.Hash{}) {
+			return nil, fmt.Errorf("snapshots: event-log txHash resolver missing block header hash at block %d", req.blockNum)
+		}
+		if gotHash != req.blockHash {
+			return nil, fmt.Errorf("snapshots: event-log txHash resolver block hash mismatch at block %d: got %x want %x", req.blockNum, gotHash, req.blockHash)
+		}
+		return hashes, nil
+	}
+
+	// Single-frame fast path: resolve inline with zero goroutine overhead.
+	if len(frameIDs) == 1 {
+		reqs := frameMap[frameIDs[0]]
+		out := make(map[uint64]map[uint64]common.Hash, len(reqs))
+		for _, req := range reqs {
+			hashes, err := resolveBlock(ctx, req)
+			if err != nil {
+				return nil, err
+			}
+			out[req.blockNum] = hashes
+		}
+		return out, nil
+	}
+
+	// Multi-frame bounded parallel pool: each worker owns whole 64-block frames.
+	workers := min(eventLogTxHashMaxWorkers, len(frameIDs))
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	groupResults := make([][]chainDBTxHashBlockRes, len(frameIDs))
+	jobs := make(chan int, len(frameIDs))
+	for i := range frameIDs {
+		jobs <- i
+	}
+	close(jobs)
+
+	var firstErr error
+	var errOnce sync.Once
+	setErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errOnce.Do(func() {
+			firstErr = err
+			cancel()
+		})
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if err := workCtx.Err(); err != nil {
+					return
+				}
+				reqs := frameMap[frameIDs[idx]]
+				resSlice := make([]chainDBTxHashBlockRes, 0, len(reqs))
+				for _, req := range reqs {
+					hashes, err := resolveBlock(workCtx, req)
+					if err != nil {
+						setErr(err)
+						return
+					}
+					resSlice = append(resSlice, chainDBTxHashBlockRes{
+						blockNum: req.blockNum,
+						hashes:   hashes,
+					})
+				}
+				groupResults[idx] = resSlice
+			}
+		}()
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make(map[uint64]map[uint64]common.Hash, len(byBlock))
+	for _, resSlice := range groupResults {
+		for _, res := range resSlice {
+			out[res.blockNum] = res.hashes
+		}
+	}
+	return out, nil
 }

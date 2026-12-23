@@ -696,4 +696,350 @@ func BenchmarkExtractBlockWireIdentity(b *testing.B) {
 			binary.LittleEndian.PutUint64(benchmarkBlockHash[:8], num)
 		}
 	})
+	b.Run("selected-2-of-200", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(wire)))
+		indices := []uint64{3, 199}
+		for b.Loop() {
+			got, err := ExtractSelectedTxHashes(context.Background(), wire, indices)
+			if err != nil {
+				b.Fatal(err)
+			}
+			benchmarkBlockHash = got[3]
+			benchmarkBlockHash = got[199]
+		}
+	})
+}
+
+func TestExtractSelectedTxHashesParityAndEdgeCases(t *testing.T) {
+	headerWithNum := func(num uint64) []byte {
+		raw := append(hashWireVarint(1, 1700000000), hashWireVarint(7, num)...)
+		return hashWireBytes(2, hashWireBytes(1, raw))
+	}
+
+	t.Run("empty_block", func(t *testing.T) {
+		emptyWire := headerWithNum(10)
+		got, err := ExtractSelectedTxHashes(context.Background(), emptyWire, nil)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("empty request on empty block = (%v, %v), want empty/nil", got, err)
+		}
+		if _, err := ExtractSelectedTxHashes(context.Background(), emptyWire, []uint64{0}); err == nil {
+			t.Fatal("expected out-of-range error on empty block for txIndex 0")
+		}
+		if _, err := ExtractSelectedTxHashes(context.Background(), nil, []uint64{0}); err == nil {
+			t.Fatal("expected out-of-range error on nil block for txIndex 0")
+		}
+	})
+
+	t.Run("canonical_multi_tx_parity_and_dedup", func(t *testing.T) {
+		block := blockDecodeReserveTestBlock(32)
+		block.Proto().BlockHeader.RawData.ProtoReflect().SetUnknown(nil)
+		wire, err := block.Marshal()
+		if err != nil {
+			t.Fatalf("marshal block: %v", err)
+		}
+		_, _, allHashes, err := ExtractBlockWireIdentity(context.Background(), wire, nil)
+		if err != nil {
+			t.Fatalf("ExtractBlockWireIdentity: %v", err)
+		}
+		if len(allHashes) != 32 {
+			t.Fatalf("tx count = %d, want 32", len(allHashes))
+		}
+
+		cases := [][]uint64{
+			{0},
+			{15},
+			{31},
+			{31, 0, 15, 0, 31, 7}, // unsorted + duplicates
+			{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31},
+		}
+		for _, indices := range cases {
+			got, err := ExtractSelectedTxHashes(context.Background(), wire, indices)
+			if err != nil {
+				t.Fatalf("ExtractSelectedTxHashes(%v): %v", indices, err)
+			}
+			seen := make(map[uint64]struct{}, len(indices))
+			for _, idx := range indices {
+				seen[idx] = struct{}{}
+				h, ok := got[idx]
+				if !ok {
+					t.Fatalf("missing txIndex %d in result", idx)
+				}
+				if h != allHashes[idx] {
+					t.Fatalf("txIndex %d hash = %x, want %x", idx, h, allHashes[idx])
+				}
+			}
+			if len(got) != len(seen) {
+				t.Fatalf("result len = %d, want %d", len(got), len(seen))
+			}
+		}
+
+		// Out-of-range indices MUST fail closed (never silently omitted).
+		if _, err := ExtractSelectedTxHashes(context.Background(), wire, []uint64{32}); err == nil {
+			t.Fatal("expected out-of-range error for txIndex 32")
+		}
+		if _, err := ExtractSelectedTxHashes(context.Background(), wire, []uint64{0, 5, 99}); err == nil {
+			t.Fatal("expected out-of-range error for mixed valid + invalid txIndex 99")
+		}
+	})
+
+	t.Run("non_canonical_fallbacks_and_absent_or_duplicate_raw_data", func(t *testing.T) {
+		canonTx0 := hashWireBytes(1, append(hashWireBytes(1, []byte{1, 2}), hashWireVarint(14, 10)...))
+		// Reordered unknown fields in raw_data (Corretto-17 golden vector).
+		unkTx1, _ := hex.DecodeString("0a087002f80101f00102")
+		// Duplicate field 1 (raw_data) occurrences in one Transaction (must merge via fallback!).
+		dupRawTx2 := append(hashWireBytes(1, hashWireBytes(1, []byte{0xaa, 0xbb})), hashWireBytes(1, hashWireVarint(14, 77))...)
+		// Absent raw_data (must hash to SHA-256("") == emptySHA256Hash).
+		absentRawTx3, _ := hex.DecodeString("2a10e201050a015a1001e201050a01411002")
+		// Non-minimal varint in raw_data.
+		nonMinTx4, _ := hex.DecodeString("0a03708200")
+
+		var mixedBlock []byte
+		for _, txBytes := range [][]byte{canonTx0, unkTx1, dupRawTx2, absentRawTx3, nonMinTx4} {
+			mixedBlock = append(mixedBlock, hashWireBytes(1, txBytes)...)
+		}
+		mixedBlock = append(mixedBlock, headerWithNum(999)...)
+
+		// Also construct header-before-txs variant and top-level unknown-field variant.
+		headerFirstBlock := append(headerWithNum(1000), hashWireBytes(1, canonTx0)...)
+		headerFirstBlock = append(headerFirstBlock, hashWireBytes(1, unkTx1)...)
+
+		topLevelUnknownBlock := append(protowire.AppendVarint(protowire.AppendTag(nil, 31, protowire.VarintType), 9), mixedBlock...)
+
+		// Pre-PQ legacy transaction block.
+		legacyTx := append(hashWireBytes(1, append(hashWireBytes(1, []byte{9, 8}), hashWireVarint(14, 5)...)), hashWireBytes(6, []byte{0xff})...)
+		legacyBlock := rawBlockWithTransaction(t, legacyTx, 10_476_461, 8)
+
+		for _, tc := range []struct {
+			name    string
+			wire    []byte
+			subsets [][]uint64
+		}{
+			{
+				name: "mixed_non_canonical",
+				wire: mixedBlock,
+				subsets: [][]uint64{
+					{0},
+					{1},
+					{2},
+					{3},
+					{4},
+					{0, 2, 4},
+					{0, 1, 2, 3, 4},
+				},
+			},
+			{
+				name:    "header_before_txs",
+				wire:    headerFirstBlock,
+				subsets: [][]uint64{{0}, {1}, {1, 0}},
+			},
+			{
+				name:    "top_level_unknown",
+				wire:    topLevelUnknownBlock,
+				subsets: [][]uint64{{0}, {2, 3}, {0, 1, 2, 3, 4}},
+			},
+			{
+				name:    "pre_pq_legacy",
+				wire:    legacyBlock,
+				subsets: [][]uint64{{0}},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, wantHashes, err := ExtractBlockWireIdentity(context.Background(), tc.wire, nil)
+				if err != nil {
+					t.Fatalf("ExtractBlockWireIdentity: %v", err)
+				}
+				for _, subset := range tc.subsets {
+					got, err := ExtractSelectedTxHashes(context.Background(), tc.wire, subset)
+					if err != nil {
+						t.Fatalf("ExtractSelectedTxHashes(%v): %v", subset, err)
+					}
+					for _, idx := range subset {
+						if got[idx] != wantHashes[idx] {
+							t.Fatalf("subset=%v idx=%d got=%x want=%x", subset, idx, got[idx], wantHashes[idx])
+						}
+					}
+				}
+				// Verify out-of-range error on fallback path too.
+				if _, err := ExtractSelectedTxHashes(context.Background(), tc.wire, []uint64{uint64(len(wantHashes))}); err == nil {
+					t.Fatalf("expected out-of-range error for idx=%d", len(wantHashes))
+				}
+			})
+		}
+
+		// Verify duplicate raw_data specifically differs from naive last-field-only hash!
+		gotDup, err := ExtractSelectedTxHashes(context.Background(), mixedBlock, []uint64{2})
+		if err != nil {
+			t.Fatalf("dup raw_data extract: %v", err)
+		}
+		naiveLastOnly := common.Hash(sha256.Sum256(hashWireVarint(14, 77)))
+		if gotDup[2] == naiveLastOnly {
+			t.Fatalf("duplicate raw_data was NOT merged via fallback (got naive last-only hash %x)", gotDup[2])
+		}
+	})
+
+	t.Run("malformed_and_canceled", func(t *testing.T) {
+		malformed := []byte{0x0a, 0xff}
+		if _, err := ExtractSelectedTxHashes(context.Background(), malformed, []uint64{0}); err == nil {
+			t.Fatal("expected error on malformed block bytes")
+		}
+		block := blockDecodeReserveTestBlock(4)
+		wire, err := block.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := ExtractSelectedTxHashes(ctx, wire, []uint64{0}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled ctx err = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("header_parity_and_full_eof_validation", func(t *testing.T) {
+		block := blockDecodeReserveTestBlock(8)
+		block.Proto().BlockHeader.RawData.ProtoReflect().SetUnknown(nil)
+		wire, err := block.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantNum, wantHash, wantTxs, err := ExtractBlockWireIdentity(context.Background(), wire, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotNum, gotHash, gotTxs, err := ExtractSelectedTxHashesWithHeader(context.Background(), wire, []uint64{0, 5})
+		if err != nil {
+			t.Fatalf("ExtractSelectedTxHashesWithHeader: %v", err)
+		}
+		if gotNum != wantNum || gotHash != wantHash || gotTxs[0] != wantTxs[0] || gotTxs[5] != wantTxs[5] {
+			t.Fatalf("header/tx mismatch: got=(%d,%x,%v) want=(%d,%x)", gotNum, gotHash, gotTxs, wantNum, wantHash)
+		}
+
+		// Trailing malformed bytes AFTER tx[0] and AFTER BlockHeader MUST fail closed
+		// even when only tx[0] is requested (no early exit before EOF!).
+		withTrailingGarbage := append(bytes.Clone(wire), 0x0a, 0x7f, 0x01)
+		if _, _, _, err := ExtractSelectedTxHashesWithHeader(context.Background(), withTrailingGarbage, []uint64{0}); err == nil {
+			t.Fatal("expected error for trailing malformed bytes after wanted tx[0]")
+		}
+		if _, err := ExtractSelectedTxHashes(context.Background(), withTrailingGarbage, []uint64{0}); err == nil {
+			t.Fatal("ExtractSelectedTxHashes expected error for trailing malformed bytes")
+		}
+
+		// Duplicate BlockHeader falls back cleanly to ExtractBlockWireIdentity.
+		dupHdrWire := append(bytes.Clone(wire), headerWithNum(9999)...)
+		wantDupNum, wantDupHash, wantDupTxs, err := ExtractBlockWireIdentity(context.Background(), dupHdrWire, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotDupNum, gotDupHash, gotDupTxs, err := ExtractSelectedTxHashesWithHeader(context.Background(), dupHdrWire, []uint64{0})
+		if err != nil || gotDupNum != wantDupNum || gotDupHash != wantDupHash || gotDupTxs[0] != wantDupTxs[0] {
+			t.Fatalf("duplicate header parity mismatch: got=(%d,%x,%v,%v) want=(%d,%x,%x)", gotDupNum, gotDupHash, gotDupTxs, err, wantDupNum, wantDupHash, wantDupTxs[0])
+		}
+
+		// Missing BlockHeader (tx-only wire) falls back to exact ExtractBlockWireIdentity parity.
+		txOnlyWire := hashWireBlock(hashWireVarint(14, 42))
+		wantNoHdrNum, wantNoHdrHash, wantNoHdrTxs, err := ExtractBlockWireIdentity(context.Background(), txOnlyWire, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotNoHdrNum, gotNoHdrHash, gotNoHdrTxs, err := ExtractSelectedTxHashesWithHeader(context.Background(), txOnlyWire, []uint64{0})
+		if err != nil || gotNoHdrNum != wantNoHdrNum || gotNoHdrHash != wantNoHdrHash || gotNoHdrTxs[0] != wantNoHdrTxs[0] {
+			t.Fatalf("missing header parity mismatch: got=(%d,%x,%v,%v) want=(%d,%x,%x)", gotNoHdrNum, gotNoHdrHash, gotNoHdrTxs, err, wantNoHdrNum, wantNoHdrHash, wantNoHdrTxs[0])
+		}
+
+		// Non-canonical BlockHeader with out-of-order + nonminimal unknown fields.
+		nonMinHdrBytes, _ := hex.DecodeString("0a093805f80101f0018200")
+		nonCanonHdrBlock := append(hashWireBlock(hashWireVarint(14, 7)), hashWireBytes(2, nonMinHdrBytes)...)
+		wantNCNum, wantNCHash, wantNCTxs, err := ExtractBlockWireIdentity(context.Background(), nonCanonHdrBlock, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotNCNum, gotNCHash, gotNCTxs, err := ExtractSelectedTxHashesWithHeader(context.Background(), nonCanonHdrBlock, []uint64{0})
+		if err != nil || gotNCNum != wantNCNum || gotNCHash != wantNCHash || gotNCTxs[0] != wantNCTxs[0] {
+			t.Fatalf("non-canonical header parity mismatch: got=(%d,%x,%v,%v) want=(%d,%x,%x)", gotNCNum, gotNCHash, gotNCTxs, err, wantNCNum, wantNCHash, wantNCTxs[0])
+		}
+
+		// P2-03: Valid tx 0 + tx 1 with valid outer length but malformed nested
+		// Transaction wire payload MUST fail closed even when requesting ONLY tx 0!
+		validTx0 := hashWireBytes(1, append(hashWireBytes(1, []byte{1, 2}), hashWireVarint(14, 11)...))
+		malformedNestedTx1 := []byte{0x0a, 0xff} // truncated length-delimited raw_data inside valid outer tx bytes
+		blockWithBadTx1 := append(hashWireBytes(1, validTx0), hashWireBytes(1, malformedNestedTx1)...)
+		blockWithBadTx1 = append(blockWithBadTx1, headerWithNum(555)...)
+		if _, _, _, err := ExtractBlockWireIdentity(context.Background(), blockWithBadTx1, nil); err == nil {
+			t.Fatal("sanity check: ExtractBlockWireIdentity must reject malformed nested tx 1")
+		}
+		if _, _, _, err := ExtractSelectedTxHashesWithHeader(context.Background(), blockWithBadTx1, []uint64{0}); err == nil {
+			t.Fatal("P2-03: ExtractSelectedTxHashesWithHeader accepted malformed nested tx 1 when requesting tx 0")
+		}
+		if _, err := ExtractSelectedTxHashes(context.Background(), blockWithBadTx1, []uint64{0}); err == nil {
+			t.Fatal("P2-03: ExtractSelectedTxHashes accepted malformed nested tx 1 when requesting tx 0")
+		}
+	})
+
+	t.Run("fallback_selective_hashing_only_requested_ordinals", func(t *testing.T) {
+		// Construct a 5-tx header-before-txs block whose payload also triggers
+		// the non-canonical UnmarshalBlockBorrowed fallback, and verify:
+		// 1. 100% parity with ExtractBlockWireIdentity.
+		// 2. Fallback ONLY calls CanonicalJavaTransactionHash for requested ordinals!
+		nonMinTx := func(ts uint64) []byte {
+			// Non-minimal varint in field 14 (timestamp) forces fallback decode.
+			raw := protowire.AppendTag(nil, 14, protowire.VarintType)
+			raw = append(raw, byte(ts&0x7f)|0x80, byte((ts>>7)&0x7f)|0x80, 0x00)
+			return hashWireBytes(1, raw)
+		}
+		headerBeforeTxs := headerWithNum(12345)
+		for i := uint64(0); i < 5; i++ {
+			headerBeforeTxs = append(headerBeforeTxs, hashWireBytes(1, nonMinTx(10+i))...)
+		}
+		wantNum, wantHash, wantTxs, err := ExtractBlockWireIdentity(context.Background(), headerBeforeTxs, nil)
+		if err != nil {
+			t.Fatalf("ExtractBlockWireIdentity: %v", err)
+		}
+
+		var hashedOrdinals []int
+		prevHook := testOnFallbackTxHash
+		testOnFallbackTxHash = func(i int) {
+			hashedOrdinals = append(hashedOrdinals, i)
+		}
+		defer func() { testOnFallbackTxHash = prevHook }()
+
+		gotNum, gotHash, gotTxs, err := ExtractSelectedTxHashesWithHeader(context.Background(), headerBeforeTxs, []uint64{1, 3})
+		if err != nil {
+			t.Fatalf("ExtractSelectedTxHashesWithHeader: %v", err)
+		}
+		if gotNum != wantNum || gotHash != wantHash {
+			t.Fatalf("header mismatch: got=(%d,%x) want=(%d,%x)", gotNum, gotHash, wantNum, wantHash)
+		}
+		if len(gotTxs) != 2 || gotTxs[1] != wantTxs[1] || gotTxs[3] != wantTxs[3] {
+			t.Fatalf("tx hashes mismatch: got=%v want[1]=%x want[3]=%x", gotTxs, wantTxs[1], wantTxs[3])
+		}
+		if len(hashedOrdinals) != 2 || hashedOrdinals[0] != 1 || hashedOrdinals[1] != 3 {
+			t.Fatalf("fallback hashed ordinals = %v, want ONLY [1 3]", hashedOrdinals)
+		}
+
+		// Also verify header-before-txs with canonical inner txs matches parity!
+		canonHeaderFirst := headerWithNum(12346)
+		for i := uint64(0); i < 5; i++ {
+			txBytes := hashWireBytes(1, append(hashWireBytes(1, []byte{byte(i + 1)}), hashWireVarint(14, 100+i)...))
+			canonHeaderFirst = append(canonHeaderFirst, hashWireBytes(1, txBytes)...)
+		}
+		wantCNum, wantCHash, wantCTxs, err := ExtractBlockWireIdentity(context.Background(), canonHeaderFirst, nil)
+		if err != nil {
+			t.Fatalf("ExtractBlockWireIdentity(canonHeaderFirst): %v", err)
+		}
+		hashedOrdinals = nil
+		gotCNum, gotCHash, gotCTxs, err := ExtractSelectedTxHashesWithHeader(context.Background(), canonHeaderFirst, []uint64{2, 4})
+		if err != nil {
+			t.Fatalf("ExtractSelectedTxHashesWithHeader(canonHeaderFirst): %v", err)
+		}
+		if gotCNum != wantCNum || gotCHash != wantCHash || len(gotCTxs) != 2 || gotCTxs[2] != wantCTxs[2] || gotCTxs[4] != wantCTxs[4] {
+			t.Fatalf("canonHeaderFirst mismatch: got=(%d,%x,%v) want=(%d,%x)", gotCNum, gotCHash, gotCTxs, wantCNum, wantCHash)
+		}
+		if len(hashedOrdinals) != 2 || hashedOrdinals[0] != 2 || hashedOrdinals[1] != 4 {
+			// If canonicalBlockWire treated header-before-txs as canonical, 0 fallback hashes is also valid;
+			// if it fell back, ONLY [2, 4] may be hashed!
+			if len(hashedOrdinals) != 0 {
+				t.Fatalf("canonHeaderFirst fallback hashed ordinals = %v, want [] or [2 4]", hashedOrdinals)
+			}
+		}
+	})
 }
