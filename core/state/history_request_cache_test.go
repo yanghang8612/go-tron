@@ -282,7 +282,7 @@ func TestHistoryRequestMemoBoundsRetainedRowsAndPayload(t *testing.T) {
 func TestHistoryExecutionPrefetchUsesHistoricalGenerationAndRetriesFaults(t *testing.T) {
 	caller, contract := testAddr(0x74), testAddr(0x75)
 	envelope := func(gen uint64) []byte {
-		return encodeStateAccountV2Fields(StateAccountVersion, []byte{1}, EmptyKVRoot, gen, common.Hash{})
+		return encodeStateAccountV3Fields(StateAccountVersion, []byte{1}, EmptyKVRoot, gen, common.Hash{})
 	}
 	cold := &historyMemoCold{rows: []*rawdb.StateDomainChange{{BlockNum: 2, TxNum: 2, FlatDomain: rawdb.StateFlatDomainAccountLatest, Owner: contract, PrevExists: true, Prev: envelope(7)}}}
 	r := newHistoryMemoReader(t, cold, true)
@@ -368,7 +368,7 @@ func TestHistoryExecutionPrefetchRangeHintDoesNotProveAbsence(t *testing.T) {
 
 func TestHistoryExecutionPrefetchOnlyTargetsTVMExecutionDPKeys(t *testing.T) {
 	caller, contract := testAddr(0x74), testAddr(0x75)
-	envelope := encodeStateAccountV2Fields(StateAccountVersion, []byte{1}, EmptyKVRoot, 0, common.Hash{})
+	envelope := encodeStateAccountV3Fields(StateAccountVersion, []byte{1}, EmptyKVRoot, 0, common.Hash{})
 	cold := &historyMemoCold{}
 	r := newHistoryMemoReader(t, cold, true)
 	r.latest = &recordingHotStateLatestReader{account: map[common.Address][]byte{

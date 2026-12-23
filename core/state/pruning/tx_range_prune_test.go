@@ -63,7 +63,7 @@ func TestWorkerSnapPrunesLegacyColdCoveredTxRangeDebtInChunks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		nextVal, err := (&state.StateAccountV2{
+		nextVal, err := (&state.StateAccountV3{
 			Version:       state.StateAccountVersion,
 			AccountProto:  accProto,
 			AccountKVRoot: state.EmptyKVRoot,

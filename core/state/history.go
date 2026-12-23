@@ -577,7 +577,7 @@ func (r *PersistentHistoryReader) AccountAtDomains(addr tcommon.Address, blockNu
 	if err != nil || !exists {
 		return nil, err
 	}
-	envelope, err := DecodeStateAccountV2(data)
+	envelope, err := DecodeStateAccountV3(data)
 	if err != nil {
 		return nil, err
 	}
@@ -619,7 +619,7 @@ func (r *PersistentHistoryReader) BalanceAt(addr tcommon.Address, blockNum uint6
 	if err != nil || !exists {
 		return 0, err
 	}
-	envelope, err := DecodeStateAccountV2(data)
+	envelope, err := DecodeStateAccountV3(data)
 	if err != nil {
 		return 0, err
 	}
@@ -880,7 +880,7 @@ func (r *PersistentHistoryReader) accountAndCodeFromStateDomain(addr tcommon.Add
 	if !ok {
 		return accountCacheEntry{}, true, nil
 	}
-	envelope, err := DecodeStateAccountV2(data)
+	envelope, err := DecodeStateAccountV3(data)
 	if err != nil {
 		return accountCacheEntry{}, false, err
 	}
@@ -916,7 +916,7 @@ func (r *PersistentHistoryReader) codeFromStateDomain(addr tcommon.Address, bloc
 	if !exists {
 		return nil, true, nil
 	}
-	envelope, err := DecodeStateAccountV2(data)
+	envelope, err := DecodeStateAccountV3(data)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1045,7 +1045,7 @@ func (r *PersistentHistoryReader) storageFromStateDomain(addr tcommon.Address, s
 	if !accountExists {
 		return tcommon.Hash{}, true, nil
 	}
-	envelope, err := DecodeStateAccountV2(accountData)
+	envelope, err := DecodeStateAccountV3(accountData)
 	if err != nil {
 		return tcommon.Hash{}, false, err
 	}
@@ -2746,10 +2746,10 @@ func readStorageRowsWithMetadata(addr tcommon.Address, slot tcommon.Hash, contex
 	return decodeStorageValueHash(context, raw)
 }
 
-func readFlatAccountLatestEnvelope(db ethdb.KeyValueReader, addr tcommon.Address) (*StateAccountV2, bool, error) {
+func readFlatAccountLatestEnvelope(db ethdb.KeyValueReader, addr tcommon.Address) (*StateAccountV3, bool, error) {
 	return readFlatAccountLatestEnvelopeWithReader(defaultHotLatest(db), addr)
 }
 
-func readFlatAccountLatestEnvelopeWithReader(latest hotStateLatestReader, addr tcommon.Address) (*StateAccountV2, bool, error) {
+func readFlatAccountLatestEnvelopeWithReader(latest hotStateLatestReader, addr tcommon.Address) (*StateAccountV3, bool, error) {
 	return decodeHotAccountEnvelope(latest, addr)
 }

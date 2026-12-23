@@ -19,7 +19,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func mustReadStateAccountEnvelope(t *testing.T, sdb *StateDB, addr tcommon.Address) *StateAccountV2 {
+func mustReadStateAccountEnvelope(t *testing.T, sdb *StateDB, addr tcommon.Address) *StateAccountV3 {
 	t.Helper()
 	data, ok, err := rawdb.ReadStateAccountLatest(sdb.db.DiskDB(), addr)
 	if err != nil {
@@ -28,7 +28,7 @@ func mustReadStateAccountEnvelope(t *testing.T, sdb *StateDB, addr tcommon.Addre
 	if !ok {
 		t.Fatalf("account latest row missing for %s", addr.Hex())
 	}
-	env, err := DecodeStateAccountV2(data)
+	env, err := DecodeStateAccountV3(data)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -76,7 +76,7 @@ func TestStateAccountV5RoundTripAndExactSavings(t *testing.T) {
 					if err != nil || readHash != tc.hash || allocs != 0 {
 						t.Fatalf("hash=%x err=%v allocs=%v", readHash, err, allocs)
 					}
-					old := encodeStateAccountV2Fields(4, tc.core, root, generation, tc.hash)
+					old := encodeStateAccountV3Fields(4, tc.core, root, generation, tc.hash)
 					if root == EmptyKVRoot && len(tc.code) < 32 && len(old)-len(got) < 64 {
 						t.Fatalf("saved only %d, want >=64", len(old)-len(got))
 					}
@@ -160,7 +160,7 @@ func TestStateAccountV5PreparedWriterMatchesOrdinaryBothRoots(t *testing.T) {
 			if flatRoot {
 				root = EmptyKVRoot
 			}
-			want := appendStateAccountV2Fields(nil, 5, core, root, obj.accountKVGeneration, hash)
+			want := appendStateAccountV3Fields(nil, 5, core, root, obj.accountKVGeneration, hash)
 			for _, cached := range []bool{false, true} {
 				obj.accountProto = nil
 				if cached {
@@ -208,13 +208,13 @@ func BenchmarkStateAccountV5Envelope(b *testing.B) {
 			b.Run(name+"/decode", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					stateAccountV2DecodeSink, _ = DecodeStateAccountV3(encoded)
+					stateAccountV3DecodeSink, _ = DecodeStateAccountV3(encoded)
 				}
 			})
 			b.Run(name+"/hash", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					stateAccountV2CodeHashSink, _ = DecodeStateAccountCodeHash(encoded)
+					stateAccountV3CodeHashSink, _ = DecodeStateAccountCodeHash(encoded)
 				}
 			})
 		}
@@ -260,15 +260,15 @@ func BenchmarkStateAccountV5PreparedCommit(b *testing.B) {
 					if err != nil {
 						b.Fatal(err)
 					}
-					size := stateAccountV2EncodedSizeFromProtoSize(4, coreSize, 0)
-					out := appendStateAccountV2StorageCorePrefix(make([]byte, 0, size), 4, coreSize, 0)
+					size := stateAccountV3EncodedSizeFromProtoSize(4, coreSize, 0)
+					out := appendStateAccountV3StorageCorePrefix(make([]byte, 0, size), 4, coreSize, 0)
 					start := len(out)
 					out, err = account.AppendStorageCoreV4(out)
 					if err != nil || len(out)-start != coreSize {
 						b.Fatal(err)
 					}
 					end := len(out)
-					out = appendStateAccountV2StorageCoreTrailer(out, EmptyKVRoot, 0, codeHash)
+					out = appendStateAccountV3StorageCoreTrailer(out, EmptyKVRoot, 0, codeHash)
 					obj.accountProto = out[start:end:end]
 					stateAccountV5BytesSink = out
 				}

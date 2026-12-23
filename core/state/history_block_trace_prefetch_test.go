@@ -40,7 +40,7 @@ func TestPrefetchBlockTraceAtBatchesAccountsAndDelegations(t *testing.T) {
 	lateSender := testAddr(0x16)
 
 	encodeEnv := func(gen uint64) []byte {
-		return encodeStateAccountV2Fields(StateAccountVersion, []byte{1}, EmptyKVRoot, gen, common.Hash{})
+		return encodeStateAccountV3Fields(StateAccountVersion, []byte{1}, EmptyKVRoot, gen, common.Hash{})
 	}
 
 	sysGen := uint64(1)

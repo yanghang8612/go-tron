@@ -2760,7 +2760,7 @@ func writeAccountLatestEnvelope(t *testing.T, db ethdb.KeyValueWriter, owner com
 
 func accountLatestEnvelopeBytes(t testing.TB, codeHash common.Hash) []byte {
 	t.Helper()
-	data, err := (&statepkg.StateAccountV2{
+	data, err := (&statepkg.StateAccountV3{
 		Version:  statepkg.StateAccountVersion,
 		CodeHash: codeHash,
 	}).Encode()

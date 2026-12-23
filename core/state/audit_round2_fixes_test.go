@@ -2857,7 +2857,7 @@ func TestVersionedSparseUnfrozenV2ResetStorageAndDirtyHydratedUnbindRebind(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
-		env777 := appendStateAccountV2Fields(nil, StateAccountVersion, core777, EmptyKVRoot, 0, tcommon.Hash{})
+		env777 := appendStateAccountV3Fields(nil, StateAccountVersion, core777, EmptyKVRoot, 0, tcommon.Hash{})
 		reader2 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env777}},
@@ -3960,7 +3960,7 @@ func TestVersionedReaderUnbindRebindRetainedLocalScalarCodeStorageAndRevertedKV(
 		if err != nil {
 			t.Fatal(err)
 		}
-		env2 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, hash2)
+		env2 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, hash2)
 		reader1 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env2}},
@@ -4073,7 +4073,7 @@ func TestVersionedReaderUnbindRebindRetainedLocalScalarCodeStorageAndRevertedKV(
 		if err != nil {
 			t.Fatal(err)
 		}
-		env := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		env := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		reader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env}},
@@ -5219,7 +5219,7 @@ func TestVersionedReaderPartialSettersRevertedCodeNetZeroKVAndJournalScrub(t *te
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		env2 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, hash2)
+		env2 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, hash2)
 		reader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env2}},
@@ -5257,7 +5257,7 @@ func TestVersionedReaderPartialSettersRevertedCodeNetZeroKVAndJournalScrub(t *te
 		acc := types.NewAccount(addr, corepb.AccountType_Normal)
 		acc.SetBalance(50)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		env := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		env := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		reader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env}},
@@ -6620,7 +6620,7 @@ func TestRound7_R6P205_AccountScalarCodeJournalRebaseOnUnbindRevertAndHistory(t 
 		accSpec := types.NewAccount(addr, corepb.AccountType_Contract)
 		accSpec.SetBalance(999)
 		coreSpec, _ := accSpec.MarshalStorageCoreV4(addr)
-		env2 := appendStateAccountV2Fields(nil, StateAccountVersion, coreSpec, EmptyKVRoot, 0, hash2)
+		env2 := appendStateAccountV3Fields(nil, StateAccountVersion, coreSpec, EmptyKVRoot, 0, hash2)
 		reader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env2}},
@@ -6727,7 +6727,7 @@ func TestRound7_R6P206_TombstoneEvictionDirectRebindAndUnbindRevert(t *testing.T
 		}
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		env := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		env := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		makeReader := func() testTransactionVersionedReader {
 			return testTransactionVersionedReader{
 				{Kind: TransactionAccessAccount, Address: addr}: {
@@ -6776,7 +6776,7 @@ func TestRound7_R6P206_TombstoneEvictionDirectRebindAndUnbindRevert(t *testing.T
 		}
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		env := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		env := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		reader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env}},
@@ -8892,7 +8892,7 @@ func TestRound8_R7P204_RestoredAndUnboundLocalKVStorageCommitWithPersistentOwner
 
 			acc := types.NewAccount(addr, corepb.AccountType_Contract)
 			coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-			env := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+			env := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 			reader := testTransactionVersionedReader{
 				{Kind: TransactionAccessAccount, Address: addr}: {
 					{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env}},
@@ -8992,7 +8992,7 @@ func TestRound8_R7P204_RestoredAndUnboundLocalKVStorageCommitWithPersistentOwner
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		env := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		env := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		reader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env}},
@@ -9043,7 +9043,7 @@ func TestRound8_R7P205_KVOnlyDirectRebindNoReadAndRollbackTombstoneEviction(t *t
 				}
 				acc := types.NewAccount(addr, corepb.AccountType_Contract)
 				coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-				env := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+				env := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 				makeReader := func() testTransactionVersionedReader {
 					return testTransactionVersionedReader{
 						{Kind: TransactionAccessAccount, Address: addr}: {
@@ -9098,7 +9098,7 @@ func TestRound8_R7P205_KVOnlyDirectRebindNoReadAndRollbackTombstoneEviction(t *t
 		}
 		acc := types.NewAccount(addr, corepb.AccountType_Normal)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		env := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		env := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		reader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env}},
@@ -9152,7 +9152,7 @@ func TestRound8_R7P207_CodeOnlyLocalAccountHistoryAcrossRebind(t *testing.T) {
 	accSpec := types.NewAccount(addr, corepb.AccountType_Contract)
 	accSpec.SetBalance(999)
 	coreSpec, _ := accSpec.MarshalStorageCoreV4(addr)
-	envSpec := appendStateAccountV2Fields(nil, StateAccountVersion, coreSpec, EmptyKVRoot, 0, tcommon.Hash{})
+	envSpec := appendStateAccountV3Fields(nil, StateAccountVersion, coreSpec, EmptyKVRoot, 0, tcommon.Hash{})
 	reader := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {
 			{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envSpec}},
@@ -9980,7 +9980,7 @@ func TestRound9_R8P104_MetadataOnlySyntheticOwnerAndNilSetContract(t *testing.T)
 
 			acc := types.NewAccount(addr, corepb.AccountType_Contract)
 			coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-			env := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 2, tcommon.Hash{})
+			env := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 2, tcommon.Hash{})
 			reader := testTransactionVersionedReader{
 				{Kind: TransactionAccessAccount, Address: addr}: {
 					{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env}},
@@ -10046,7 +10046,7 @@ func TestRound9_R8P104_MetadataOnlySyntheticOwnerAndNilSetContract(t *testing.T)
 		}
 		acc := types.NewAccount(addr, corepb.AccountType_Normal)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		env := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		env := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		reader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env}},
@@ -10194,7 +10194,7 @@ func TestRound9_R8P201_ResetRollbackAndFlushedSyntheticReset(t *testing.T) {
 		disk, db, r2 := setupDeletedGen1(t, addr)
 		acc := types.NewAccount(addr, corepb.AccountType_Normal)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		env2 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 2, tcommon.Hash{})
+		env2 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 2, tcommon.Hash{})
 		reader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env2}},
@@ -10253,8 +10253,8 @@ func TestRound9_R8P201_ResetRollbackAndFlushedSyntheticReset(t *testing.T) {
 		disk, db, r2 := setupDeletedGen1(t, addr)
 		acc := types.NewAccount(addr, corepb.AccountType_Normal)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		env2 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 2, tcommon.Hash{})
-		env7 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 7, tcommon.Hash{})
+		env2 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 2, tcommon.Hash{})
+		env7 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 7, tcommon.Hash{})
 		rGen2 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env2}},
@@ -10373,7 +10373,7 @@ func TestRound9_R8P202_SyntheticOwnerSubsequentRebindImplicitGenAndDisappearance
 		}
 		acc := types.NewAccount(addr, corepb.AccountType_Normal)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		env := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		env := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		reader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env}},
@@ -10481,7 +10481,7 @@ func TestRound9_R8P202_SyntheticOwnerSubsequentRebindImplicitGenAndDisappearance
 
 		acc := types.NewAccount(addr, corepb.AccountType_Normal)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		env := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 5, tcommon.Hash{})
+		env := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 5, tcommon.Hash{})
 		reader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env}},
@@ -10601,7 +10601,7 @@ func TestRound9_R8P202_SyntheticOwnerSubsequentRebindImplicitGenAndDisappearance
 
 			acc := types.NewAccount(addr, corepb.AccountType_Normal)
 			coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-			env := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 2, tcommon.Hash{})
+			env := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 2, tcommon.Hash{})
 			reader := testTransactionVersionedReader{
 				{Kind: TransactionAccessAccount, Address: addr}: {
 					{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env}},
@@ -10946,7 +10946,7 @@ func TestRound9_R8P204_DeleteRollbackAfterUnbindRestoresDurableGeneration(t *tes
 		}
 		acc := types.NewAccount(addr, corepb.AccountType_Normal)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		env7 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 7, tcommon.Hash{})
+		env7 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 7, tcommon.Hash{})
 		reader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env7}},
@@ -11500,7 +11500,7 @@ func TestRound9_R8P301_NonQuadraticOverlayClearSyntheticAndRollback(t *testing.T
 		const nKeys = 200
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		env := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		env := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		reader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env}},
@@ -11893,7 +11893,7 @@ func TestRound10_R9P102_UnpublishedSyntheticOwnerResetAndSetCodeEmitExactPrev(t 
 	makeLiveGen2Reader := func(addr tcommon.Address) testTransactionVersionedReader {
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		env := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 2, tcommon.Hash{})
+		env := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 2, tcommon.Hash{})
 		var gen2Buf [8]byte
 		binary.BigEndian.PutUint64(gen2Buf[:], 2)
 		return testTransactionVersionedReader{
@@ -12092,7 +12092,7 @@ func TestRound10_R9P104_ResetRollbackRestoresTypedSetContractAndReconcilesPhysic
 
 	acc := types.NewAccount(addr, corepb.AccountType_Contract)
 	coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-	env := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+	env := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 	reader := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {
 			{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env}},
@@ -12200,7 +12200,7 @@ func TestRound10_R9P201_LowerSpeculativeGenExplicitResetAllocatesFreshNamespace(
 	// Reader supplies lower generation 0.
 	acc0 := types.NewAccount(addr, corepb.AccountType_Contract)
 	core0, _ := acc0.MarshalStorageCoreV4(addr)
-	env0 := appendStateAccountV2Fields(nil, StateAccountVersion, core0, EmptyKVRoot, 0, tcommon.Hash{})
+	env0 := appendStateAccountV3Fields(nil, StateAccountVersion, core0, EmptyKVRoot, 0, tcommon.Hash{})
 	var gen0Buf [8]byte
 	readerGen0 := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {
@@ -12364,7 +12364,7 @@ func TestRound10_R9P204_DirectCommitSyntheticDisappearanceEvictsRetainedWrapper(
 
 	acc := types.NewAccount(addr, corepb.AccountType_Normal)
 	coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-	env := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+	env := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 	reader := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {
 			{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env}},
@@ -12967,7 +12967,7 @@ func TestRound10_R9P301_IndexedFlushedKVEvictionAndResetScaling(t *testing.T) {
 		owners[i] = addr
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		env := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		env := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		reader[TransactionAccessKey{Kind: TransactionAccessAccount, Address: addr}] = []testTransactionVersion{
 			{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env}},
 		}
@@ -13419,7 +13419,7 @@ func TestRound11_R10P103_DirectRebindRecomputesDurableAbsentGenerationOnFinalDet
 	// with NO intervening account read -> Unbind -> Flush -> Commit -> Reopen.
 	acc := types.NewAccount(addr, corepb.AccountType_Contract)
 	coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-	envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+	envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 	r1Live := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {
 			{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}},
@@ -13643,7 +13643,7 @@ func TestRound11_R10P201_CopiedPendingResetAndCreateRebaseOnDetach(t *testing.T)
 			// Speculative reader reports lower generation 0.
 			acc := types.NewAccount(addr, corepb.AccountType_Contract)
 			coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-			envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+			envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 			reader := testTransactionVersionedReader{
 				{Kind: TransactionAccessAccount, Address: addr}: {
 					{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}},
@@ -13879,7 +13879,7 @@ func TestRound11_R10P203_FinalRewardOnUnpublishedSyntheticOwnerUsesAbsentPrevLat
 	// AddAllowanceFinalReward(addr, 1) BEFORE first flush!
 	acc := types.NewAccount(addr, corepb.AccountType_Contract)
 	coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-	envGen2 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 2, tcommon.Hash{})
+	envGen2 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 2, tcommon.Hash{})
 	reader := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {
 			{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen2}},
@@ -13918,7 +13918,7 @@ func TestRound11_R10P203_FinalRewardOnUnpublishedSyntheticOwnerUsesAbsentPrevLat
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantEnv := appendStateAccountV2Fields(nil, StateAccountVersion, wantCore, EmptyKVRoot, 2, tcommon.Hash{})
+			wantEnv := appendStateAccountV3Fields(nil, StateAccountVersion, wantCore, EmptyKVRoot, 2, tcommon.Hash{})
 			if !bytes.Equal(ch.Next, wantEnv) {
 				t.Fatalf("AccountLatest next bytes=%x, want exact envelope %x", ch.Next, wantEnv)
 			}
@@ -14589,7 +14589,7 @@ func TestRound11_R10P208_FreshWriteSetCreateRejectedWhenKVGenerationCounterExist
 	if err != nil {
 		t.Fatal(err)
 	}
-	freshEnv := appendStateAccountV2Fields(nil, StateAccountVersion, freshCore, EmptyKVRoot, 0, tcommon.Hash{})
+	freshEnv := appendStateAccountV3Fields(nil, StateAccountVersion, freshCore, EmptyKVRoot, 0, tcommon.Hash{})
 	writes := TransactionWriteSet{
 		{Kind: TransactionAccessAccount, Address: addr}: {Exists: true, Value: freshEnv},
 	}
@@ -14603,7 +14603,7 @@ func TestRound11_R10P208_FreshWriteSetCreateRejectedWhenKVGenerationCounterExist
 	if err != nil {
 		t.Fatal(err)
 	}
-	brandNewEnv := appendStateAccountV2Fields(nil, StateAccountVersion, brandNewCore, EmptyKVRoot, 0, tcommon.Hash{})
+	brandNewEnv := appendStateAccountV3Fields(nil, StateAccountVersion, brandNewCore, EmptyKVRoot, 0, tcommon.Hash{})
 	brandNewWrites := TransactionWriteSet{
 		{Kind: TransactionAccessAccount, Address: brandNewAddr}: {Exists: true, Value: brandNewEnv},
 	}
@@ -14780,7 +14780,7 @@ func TestRound11_R10P208_FreshWriteSetCreateRejectedWhenKVGenerationCounterExist
 		if err != nil {
 			t.Fatal(err)
 		}
-		liveFreshEnv := appendStateAccountV2Fields(nil, StateAccountVersion, liveFreshCore, EmptyKVRoot, 0, tcommon.Hash{})
+		liveFreshEnv := appendStateAccountV3Fields(nil, StateAccountVersion, liveFreshCore, EmptyKVRoot, 0, tcommon.Hash{})
 		liveFreshWrites := TransactionWriteSet{
 			{Kind: TransactionAccessAccount, Address: liveAddr}: {Exists: true, Value: liveFreshEnv},
 		}
@@ -15340,7 +15340,7 @@ func TestRound11_R10P301_P302_P303_NonQuadraticSecondarySlotsV0AliasesBatchDelet
 			} else {
 				acc := types.NewAccount(addr, corepb.AccountType_Contract)
 				coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-				envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+				envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 				reader[TransactionAccessKey{Kind: TransactionAccessAccount, Address: addr}] = []testTransactionVersion{
 					{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}},
 				}
@@ -15669,7 +15669,7 @@ func TestRound12_R11P102_CopiedSpeculativeProvenanceSurvivesNestedRecreation(t *
 					if inheritedKind == "copied_reset" {
 						acc := types.NewAccount(addr, corepb.AccountType_Contract)
 						coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-						envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+						envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 						reader := testTransactionVersionedReader{
 							{Kind: TransactionAccessAccount, Address: addr}: {
 								{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}},
@@ -15812,7 +15812,7 @@ func TestRound12_R11P103_DirectRebindComputesEffectiveDurableAbsentNamespace(t *
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+		envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 		r1Reader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}},
@@ -15890,7 +15890,7 @@ func TestRound12_R11P103_DirectRebindComputesEffectiveDurableAbsentNamespace(t *
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+		envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 		r1Reader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}},
@@ -16013,7 +16013,7 @@ func TestRound12_R11P104_HiddenReplacementPreservesPublishedSyntheticAccountHist
 
 			acc := types.NewAccount(addr, corepb.AccountType_Contract)
 			coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-			envLive := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, wantTx1Gen, tcommon.Hash{})
+			envLive := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, wantTx1Gen, tcommon.Hash{})
 			liveReader := testTransactionVersionedReader{
 				{Kind: TransactionAccessAccount, Address: addr}: {
 					{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envLive}},
@@ -16078,7 +16078,7 @@ func TestRound12_R11P104_HiddenReplacementPreservesPublishedSyntheticAccountHist
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantReplEnv := appendStateAccountV2Fields(nil, StateAccountVersion, wantReplCore, EmptyKVRoot, wantTx2Gen, tcommon.Hash{})
+			wantReplEnv := appendStateAccountV3Fields(nil, StateAccountVersion, wantReplCore, EmptyKVRoot, wantTx2Gen, tcommon.Hash{})
 			var tx2AccNext []byte
 			sawAcc, sawGen, sawQInv := false, false, false
 			for _, ch := range spy2.changes {
@@ -16366,7 +16366,7 @@ func TestRound12_R11P203_ImplicitGenerationCorrectionReconcilesStoragePreimages(
 
 				acc := types.NewAccount(addr, corepb.AccountType_Contract)
 				coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-				envSpec := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, specGen, tcommon.Hash{})
+				envSpec := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, specGen, tcommon.Hash{})
 				reader := testTransactionVersionedReader{
 					{Kind: TransactionAccessAccount, Address: addr}: {
 						{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envSpec}},
@@ -16427,7 +16427,7 @@ func TestRound12_R11P203_ImplicitGenerationCorrectionReconcilesStoragePreimages(
 
 		accImp := types.NewAccount(addrImplicit, corepb.AccountType_Contract)
 		coreImp, _ := accImp.MarshalStorageCoreV4(addrImplicit)
-		envImpGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreImp, EmptyKVRoot, 0, tcommon.Hash{})
+		envImpGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreImp, EmptyKVRoot, 0, tcommon.Hash{})
 		reader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addrImplicit}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envImpGen0}},
@@ -16885,7 +16885,7 @@ func TestRound12_R11P206_FailedDurableAccountReadDoesNotHydrateFromVersionedRead
 	liveAcc := types.NewAccount(addr, corepb.AccountType_Normal)
 	liveAcc.SetBalance(1234)
 	coreBytes, _ := liveAcc.MarshalStorageCoreV4(addr)
-	liveEnv := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+	liveEnv := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 	liveReader := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {
 			{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: liveEnv}},
@@ -16982,7 +16982,7 @@ func TestRound12_R11P206_FailedDurableAccountReadDoesNotHydrateFromVersionedRead
 		if !types.IsAccountStorageCoreV4(wrongCore) {
 			t.Fatal("expected valid GTRC V4 storage core encoding")
 		}
-		wrongEnv := appendStateAccountV2Fields(nil, StateAccountVersion, wrongCore, EmptyKVRoot, 0, tcommon.Hash{})
+		wrongEnv := appendStateAccountV3Fields(nil, StateAccountVersion, wrongCore, EmptyKVRoot, 0, tcommon.Hash{})
 		badDisk := ethrawdb.NewMemoryDatabase()
 		badDB := NewDatabase(badDisk)
 		t.Cleanup(func() { _ = badDB.Close() })
@@ -17056,7 +17056,7 @@ func TestRound12_R11P206_FailedDurableAccountReadDoesNotHydrateFromVersionedRead
 		accAOverride := types.NewAccount(addrA, corepb.AccountType_Contract)
 		accAOverride.SetBalance(999)
 		coreAOverride, _ := accAOverride.MarshalStorageCoreV4(addrA)
-		envAOverride := appendStateAccountV2Fields(nil, StateAccountVersion, coreAOverride, EmptyKVRoot, 4, tcommon.Hash{})
+		envAOverride := appendStateAccountV3Fields(nil, StateAccountVersion, coreAOverride, EmptyKVRoot, 4, tcommon.Hash{})
 		rOverride := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addrA}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envAOverride}},
@@ -17225,7 +17225,7 @@ func TestRound12_R11P301_DirtyPhysIndexRollbackAndSyntheticZeroFinalizeCleanup(t
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		liveReader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}},
@@ -17329,7 +17329,7 @@ func TestRound12_R11P302_LinearUnbindPreimageBatchDiscardAndIndependentCollectio
 		for _, addr := range owners {
 			acc := types.NewAccount(addr, corepb.AccountType_Contract)
 			coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-			envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+			envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 			reader[TransactionAccessKey{Kind: TransactionAccessAccount, Address: addr}] = []testTransactionVersion{
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}},
 			}
@@ -17702,7 +17702,7 @@ func TestRound13_R12P101_TerminalDeleteAndSelfDestructOfFlushedSyntheticOwner(t 
 				// at wantTx1Gen with Q=W via live-reader bind -> KV write -> detach, then real-flush.
 				synthAcc := types.NewAccount(addr, corepb.AccountType_Contract)
 				synthCore, _ := synthAcc.MarshalStorageCoreV4(addr)
-				synthEnvLive := appendStateAccountV2Fields(nil, StateAccountVersion, synthCore, EmptyKVRoot, wantTx1Gen, tcommon.Hash{})
+				synthEnvLive := appendStateAccountV3Fields(nil, StateAccountVersion, synthCore, EmptyKVRoot, wantTx1Gen, tcommon.Hash{})
 				liveReaderTx1 := testTransactionVersionedReader{
 					{Kind: TransactionAccessAccount, Address: addr}: {
 						{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: synthEnvLive}},
@@ -17872,7 +17872,7 @@ func TestRound13_R12P102_RepeatedRebindUntouchedDeletionOnlyWrapperEvictedOnEmpt
 		acc := types.NewAccount(addr, corepb.AccountType_Normal)
 		acc.SetBalance(bal)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		return appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		return appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 	}
 
 	t.Run("evicted_on_empty_R3_and_allows_clean_write_commit", func(t *testing.T) {
@@ -18150,7 +18150,7 @@ func TestRound13_R12P202_SameOwnerPreimageIncarnationBoundaries(t *testing.T) {
 	makeLiveEnv := func(addr tcommon.Address, gen uint64) []byte {
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		return appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, gen, tcommon.Hash{})
+		return appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, gen, tcommon.Hash{})
 	}
 	findPreimageGen := func(s *StateDB, owner tcommon.Address, slot tcommon.Hash) (uint64, bool) {
 		for _, p := range s.storagePreimages {
@@ -18727,7 +18727,7 @@ func TestRound13_R12P204_IndependentSyntheticAccountHistoryAndCoalescingBoundary
 		// Tx1: Independently collect TRUE synthetic owner (!created, !accountDirty) at gen 0 with Q=W.
 		synthAcc := types.NewAccount(addr, corepb.AccountType_Contract)
 		synthCore, _ := synthAcc.MarshalStorageCoreV4(addr)
-		synthEnvLive := appendStateAccountV2Fields(nil, StateAccountVersion, synthCore, EmptyKVRoot, 0, tcommon.Hash{})
+		synthEnvLive := appendStateAccountV3Fields(nil, StateAccountVersion, synthCore, EmptyKVRoot, 0, tcommon.Hash{})
 		liveReader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: synthEnvLive}},
@@ -18777,7 +18777,7 @@ func TestRound13_R12P204_IndependentSyntheticAccountHistoryAndCoalescingBoundary
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantEnv := appendStateAccountV2Fields(nil, StateAccountVersion, wantCore, EmptyKVRoot, 0, tcommon.Hash{})
+		wantEnv := appendStateAccountV3Fields(nil, StateAccountVersion, wantCore, EmptyKVRoot, 0, tcommon.Hash{})
 		sawAcc := false
 		for _, ch := range ch2 {
 			if ch.Owner == addr && ch.FlatDomain == rawdb.StateFlatDomainAccountLatest {
@@ -19229,7 +19229,7 @@ func TestRound13_R12P301_MixedIndependentCollectAndRealFlushPurgesSyntheticIndex
 	// at gen 0 with storage + KV via live-reader bind -> write -> detach.
 	synthAcc := types.NewAccount(addr, corepb.AccountType_Contract)
 	synthCore, _ := synthAcc.MarshalStorageCoreV4(addr)
-	synthEnvLive := appendStateAccountV2Fields(nil, StateAccountVersion, synthCore, EmptyKVRoot, 0, tcommon.Hash{})
+	synthEnvLive := appendStateAccountV3Fields(nil, StateAccountVersion, synthCore, EmptyKVRoot, 0, tcommon.Hash{})
 	liveReader := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {
 			{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: synthEnvLive}},
@@ -19383,7 +19383,7 @@ func TestRound13_R12P302_LinearPendingSyntheticOwnerDirtyLookup(t *testing.T) {
 		owners[i] = addr
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envLive := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		envLive := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		liveReader[TransactionAccessKey{Kind: TransactionAccessAccount, Address: addr}] = []testTransactionVersion{
 			{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envLive}},
 		}
@@ -19517,7 +19517,7 @@ func TestRound14_R13P101_CopiesPreservePublishedSyntheticGenerationOccupancy(t *
 					// Materialize and genuinely flush synthetic owner at wantGen with Q=W.
 					acc := types.NewAccount(addr, corepb.AccountType_Contract)
 					coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-					envLive := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, wantGen, tcommon.Hash{})
+					envLive := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, wantGen, tcommon.Hash{})
 					liveReader := testTransactionVersionedReader{
 						{Kind: TransactionAccessAccount, Address: addr}: {
 							{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envLive}},
@@ -19608,7 +19608,7 @@ func TestRound14_R13P101_CopiesPreservePublishedSyntheticGenerationOccupancy(t *
 		m1 := src.DomainChangeJournalMark()
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		env0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		env0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		src.SetTransactionVersionedValueReader(testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env0}}},
 		}, 2)
@@ -19655,7 +19655,7 @@ func TestRound14_R13P102_RollbackUnderEmptyR3RestoresEffectiveDurableAbsentGener
 	makeEnv := func(addr tcommon.Address, gen uint64) []byte {
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		return appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, gen, tcommon.Hash{})
+		return appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, gen, tcommon.Hash{})
 	}
 	seedDeletedGen0 := func(t *testing.T, addr tcommon.Address) (*Database, ethdb.Database, tcommon.Hash) {
 		t.Helper()
@@ -19799,7 +19799,7 @@ func TestRound14_R13P103_FinalDetachClearsCopiedResetCheckpointProvenance(t *tes
 
 	acc := types.NewAccount(addr, corepb.AccountType_Contract)
 	coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-	envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+	envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 	r1Reader := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}}},
 	}
@@ -19894,7 +19894,7 @@ func TestRound14_R13P104_ReplacementAfterNonMaterialEvictionEmitsDisplacedSynthe
 
 	acc := types.NewAccount(addr, corepb.AccountType_Contract)
 	coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-	envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+	envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 	liveReader := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 	}
@@ -19956,7 +19956,7 @@ func TestRound14_R13P104_ReplacementAfterNonMaterialEvictionEmitsDisplacedSynthe
 	wantAcc := types.NewAccount(addr, corepb.AccountType_Contract)
 	wantAcc.SetBalance(500)
 	wantCore, _ := wantAcc.MarshalStorageCoreV4(addr)
-	wantEnv := appendStateAccountV2Fields(nil, StateAccountVersion, wantCore, EmptyKVRoot, 1, tcommon.Hash{})
+	wantEnv := appendStateAccountV3Fields(nil, StateAccountVersion, wantCore, EmptyKVRoot, 1, tcommon.Hash{})
 
 	sawAcc, sawGen, sawQInv := false, false, false
 	for _, ch := range spy2.changes {
@@ -20033,7 +20033,7 @@ func TestRound14_R13P201_NonMaterialPlaceholderDoesNotCorruptBufferedPreimages(t
 	makeEnv := func(addr tcommon.Address, gen uint64) []byte {
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		return appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, gen, tcommon.Hash{})
+		return appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, gen, tcommon.Hash{})
 	}
 	for _, tc := range []struct {
 		name         string
@@ -20295,7 +20295,7 @@ func TestRound14_R13P203_ReadOnlyBindAfterPreviewPreservesPreBindingSyntheticAcc
 
 	acc := types.NewAccount(addr, corepb.AccountType_Contract)
 	coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-	env0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+	env0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 	liveReader := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env0}}},
 	}
@@ -20347,7 +20347,7 @@ func TestRound14_R13P203_ReadOnlyBindAfterPreviewPreservesPreBindingSyntheticAcc
 	wantAcc := types.NewAccount(addr, corepb.AccountType_Normal)
 	wantAcc.SetBalance(1)
 	wantCore, _ := wantAcc.MarshalStorageCoreV4(addr)
-	wantEnv := appendStateAccountV2Fields(nil, StateAccountVersion, wantCore, EmptyKVRoot, 0, tcommon.Hash{})
+	wantEnv := appendStateAccountV3Fields(nil, StateAccountVersion, wantCore, EmptyKVRoot, 0, tcommon.Hash{})
 	sawAcc := false
 	for _, ch := range spy2.changes {
 		if ch.Owner != addr {
@@ -20643,7 +20643,7 @@ func TestRound14_R13P206_RollbackHydrationRespectsStickyErrorAndMalformedOverrid
 		overrideAcc := types.NewAccount(addrA, corepb.AccountType_Normal)
 		overrideAcc.SetBalance(999)
 		overrideCore, _ := overrideAcc.MarshalStorageCoreV4(addrA)
-		overrideEnv := appendStateAccountV2Fields(nil, StateAccountVersion, overrideCore, EmptyKVRoot, 0, tcommon.Hash{})
+		overrideEnv := appendStateAccountV3Fields(nil, StateAccountVersion, overrideCore, EmptyKVRoot, 0, tcommon.Hash{})
 		s.SetTransactionVersionedValueReader(testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addrA}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: overrideEnv}}},
 		}, 2)
@@ -20730,7 +20730,7 @@ func TestRound14_R13P207_UnacceptedPreviewWatermarkCannotSuppressSpeculativeRese
 
 	acc := types.NewAccount(addr, corepb.AccountType_Contract)
 	coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-	envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+	envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 	r1Reader := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}}},
 	}
@@ -20800,7 +20800,7 @@ func TestRound14_R13P301_SequentialIndependentSyntheticDisappearancesAreLinear(t
 		owners[i] = addr
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		env0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		env0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		liveReader[TransactionAccessKey{Kind: TransactionAccessAccount, Address: addr}] = []testTransactionVersion{
 			{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env0}},
 		}
@@ -20895,7 +20895,7 @@ func TestRound15_R14P101_RebasedReplacementSameKeyRewriteEmitsFreshGen1AndOldInv
 
 			acc := types.NewAccount(addr, corepb.AccountType_Contract)
 			coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-			envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+			envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 			liveReader := testTransactionVersionedReader{
 				{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 			}
@@ -21055,7 +21055,7 @@ func TestRound15_R14P102_CopiedExplicitLiveOwnerPreservesGenOnRollbackAndEmptyRe
 
 	acc := types.NewAccount(addr, corepb.AccountType_Contract)
 	coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-	envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+	envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 	liveReader := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}}},
 	}
@@ -21179,7 +21179,7 @@ func TestRound15_R14P103_UnboundReplacementAfterEvictionPreservesSynthEnvelopeAn
 
 	acc := types.NewAccount(addr, corepb.AccountType_Contract)
 	coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-	envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+	envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 	liveReader := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 	}
@@ -21333,8 +21333,8 @@ func TestRound15_R14P104_DeferredFoldCommitClearsCopiedPublishedGensOnReuse(t *t
 
 	acc := types.NewAccount(addr, corepb.AccountType_Contract)
 	coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-	envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
-	envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+	envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+	envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 	liveGen0 := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 	}
@@ -21443,7 +21443,7 @@ func TestRound15_R14P105_CaptureInitAfterSpeculativeResetStillRebasesOnDetach(t 
 
 			acc := types.NewAccount(addr, corepb.AccountType_Contract)
 			coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-			envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+			envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 			r1Spec := testTransactionVersionedReader{
 				{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}}},
 			}
@@ -21511,7 +21511,7 @@ func TestRound15_R14P201_PendingSyntheticDisappearanceOnCopyResolvesChronologica
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+		envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 		liveReader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}}},
 		}
@@ -21573,7 +21573,7 @@ func TestRound15_R14P201_PendingSyntheticDisappearanceOnCopyResolvesChronologica
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		liveReader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 		}
@@ -21617,7 +21617,7 @@ func TestRound15_R14P201_PendingSyntheticDisappearanceOnCopyResolvesChronologica
 		freshAcc := types.NewAccount(addr, corepb.AccountType_Normal)
 		freshAcc.SetBalance(42)
 		freshCore, _ := freshAcc.MarshalStorageCoreV4(addr)
-		freshEnv := appendStateAccountV2Fields(nil, StateAccountVersion, freshCore, EmptyKVRoot, 0, tcommon.Hash{})
+		freshEnv := appendStateAccountV3Fields(nil, StateAccountVersion, freshCore, EmptyKVRoot, 0, tcommon.Hash{})
 		ws := TransactionWriteSet{
 			{Kind: TransactionAccessAccount, Address: addr}: {Exists: true, Value: freshEnv},
 		}
@@ -21653,7 +21653,7 @@ func TestRound15_R14P202_FreshCaptureOnCopyRecognizesInheritedSyntheticOwner(t *
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		liveReader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 		}
@@ -21733,7 +21733,7 @@ func TestRound15_R14P202_FreshCaptureOnCopyRecognizesInheritedSyntheticOwner(t *
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+		envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 		liveReader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}}},
 		}
@@ -21875,7 +21875,7 @@ func TestRound15_R14P203_TerminalDeleteDetachRevertPreservesMaterialPreimageGene
 
 			acc := types.NewAccount(addr, corepb.AccountType_Contract)
 			coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-			envR1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, tc.r1Gen, tcommon.Hash{})
+			envR1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, tc.r1Gen, tcommon.Hash{})
 
 			reader1 := testTransactionVersionedReader{
 				{Kind: TransactionAccessAccount, Address: addr}:          {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envR1}}},
@@ -21895,7 +21895,7 @@ func TestRound15_R14P203_TerminalDeleteDetachRevertPreservesMaterialPreimageGene
 			snapS := s2.Snapshot()
 			s2.DeleteAccount(addr)
 			if tc.directRebind {
-				envR2 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 5, tcommon.Hash{})
+				envR2 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 5, tcommon.Hash{})
 				reader2 := testTransactionVersionedReader{
 					{Kind: TransactionAccessAccount, Address: addr}:          {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envR2}}},
 					{Kind: TransactionAccessContractMetadata, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: metaProto}}},
@@ -22204,7 +22204,7 @@ func TestRound15_R14P206_DiscardedSyntheticPreviewDoesNotFabricateAccountBeforeI
 
 			acc := types.NewAccount(addr, corepb.AccountType_Contract)
 			coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-			envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+			envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 			liveReader := testTransactionVersionedReader{
 				{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 			}
@@ -22233,7 +22233,7 @@ func TestRound15_R14P206_DiscardedSyntheticPreviewDoesNotFabricateAccountBeforeI
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantSynthEnv := appendStateAccountV2Fields(nil, StateAccountVersion, wantSynthCore, EmptyKVRoot, 0, tcommon.Hash{})
+			wantSynthEnv := appendStateAccountV3Fields(nil, StateAccountVersion, wantSynthCore, EmptyKVRoot, 0, tcommon.Hash{})
 			chPrev, err := s2.collectDomainChangesSince(m0, 2)
 			if err != nil {
 				t.Fatal(err)
@@ -22353,7 +22353,7 @@ func TestRound15_R14P206_DiscardedSyntheticPreviewDoesNotFabricateAccountBeforeI
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		liveReader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 		}
@@ -22430,7 +22430,7 @@ func TestRound15_R14P207_OverlayPromotionRetainsReDirtiedSyntheticCandidate(t *t
 
 	accA := types.NewAccount(addrA, corepb.AccountType_Contract)
 	coreA, _ := accA.MarshalStorageCoreV4(addrA)
-	envA0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreA, EmptyKVRoot, 0, tcommon.Hash{})
+	envA0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreA, EmptyKVRoot, 0, tcommon.Hash{})
 	liveA := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addrA}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envA0}}},
 	}
@@ -22869,7 +22869,7 @@ func TestRound16_R15P101_CopyActiveVersionedViewPreservesPublishedOwnership(t *t
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+		envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 		liveGen1 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}}},
 		}
@@ -22905,7 +22905,7 @@ func TestRound16_R15P101_CopyActiveVersionedViewPreservesPublishedOwnership(t *t
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen7 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 7, tcommon.Hash{})
+		envGen7 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 7, tcommon.Hash{})
 		readerGen7 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen7}}},
 		}
@@ -22983,7 +22983,7 @@ func TestRound16_R15P101_CopyActiveVersionedViewPreservesPublishedOwnership(t *t
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+		envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 		liveGen1 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}}},
 		}
@@ -23079,7 +23079,7 @@ func TestRound16_R15P102_AcceptedSyntheticDisappearanceSupersedesInheritedGen(t 
 
 	acc := types.NewAccount(addr, corepb.AccountType_Contract)
 	coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-	envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+	envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 	liveGen1 := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}}},
 	}
@@ -23205,7 +23205,7 @@ func TestRound16_R15P102_AcceptedSyntheticDisappearanceSupersedesInheritedGen(t 
 		}
 		acc0 := types.NewAccount(addr0, corepb.AccountType_Contract)
 		core0, _ := acc0.MarshalStorageCoreV4(addr0)
-		env0 := appendStateAccountV2Fields(nil, StateAccountVersion, core0, EmptyKVRoot, 0, tcommon.Hash{})
+		env0 := appendStateAccountV3Fields(nil, StateAccountVersion, core0, EmptyKVRoot, 0, tcommon.Hash{})
 		live0 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr0}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env0}}},
 		}
@@ -23240,7 +23240,7 @@ func TestRound16_R15P102_AcceptedSyntheticDisappearanceSupersedesInheritedGen(t 
 		wsAcc := types.NewAccount(addr0, corepb.AccountType_Normal)
 		wsAcc.SetBalance(77)
 		wsCore, _ := wsAcc.MarshalStorageCoreV4(addr0)
-		wsEnv0 := appendStateAccountV2Fields(nil, StateAccountVersion, wsCore, EmptyKVRoot, 0, tcommon.Hash{})
+		wsEnv0 := appendStateAccountV3Fields(nil, StateAccountVersion, wsCore, EmptyKVRoot, 0, tcommon.Hash{})
 		cp0WS, err := cp0.Copy()
 		if err != nil {
 			t.Fatal(err)
@@ -23298,7 +23298,7 @@ func TestRound16_R15P103_DiscardedSyntheticPreviewDoesNotContaminateResetOrDelet
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+		envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 		liveGen1 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}}},
 		}
@@ -23408,7 +23408,7 @@ func TestRound16_R15P103_DiscardedSyntheticPreviewDoesNotContaminateResetOrDelet
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+		envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 		liveGen1 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}}},
 		}
@@ -23450,7 +23450,7 @@ func TestRound16_R15P103_DiscardedSyntheticPreviewDoesNotContaminateResetOrDelet
 				if encErr != nil {
 					t.Fatal(encErr)
 				}
-				wantSynthEnv := appendStateAccountV2Fields(nil, StateAccountVersion, wantSynthCore, EmptyKVRoot, 1, tcommon.Hash{})
+				wantSynthEnv := appendStateAccountV3Fields(nil, StateAccountVersion, wantSynthCore, EmptyKVRoot, 1, tcommon.Hash{})
 				if !bytes.Equal(ch.Next, wantSynthEnv) {
 					t.Fatalf("discarded preview AccountLatest canonical envelope mismatch:\ngot =%x\nwant=%x", ch.Next, wantSynthEnv)
 				}
@@ -23520,7 +23520,7 @@ func TestRound16_R15P103_DiscardedSyntheticPreviewDoesNotContaminateResetOrDelet
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+		envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 		liveGen1 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}}},
 		}
@@ -23607,7 +23607,7 @@ func TestRound16_R15P103_DiscardedSyntheticPreviewDoesNotContaminateResetOrDelet
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+		envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 		liveGen1 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}}},
 		}
@@ -23717,7 +23717,7 @@ func TestRound16_R15P104_ProvisionalDisappearanceDoesNotHideAcceptedOwnerFromUnb
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		liveReader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 		}
@@ -23943,7 +23943,7 @@ func TestRound16_R15P201_CopiedPhysicalKVAndStorageSlotHistorySurvivesPromotionA
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		liveReader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 		}
@@ -24231,7 +24231,7 @@ func TestRound16_R15P202_VersionedMutationOnCopiedExplicitOwnerPreservesAccountB
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+		envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 		liveGen1 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}}},
 		}
@@ -24723,7 +24723,7 @@ func TestRound16_R15P301_NonRevertedTerminalDeletionDoesNotPersistOrphanPreimage
 
 			accDel := types.NewAccount(addrDel, corepb.AccountType_Contract)
 			coreDel, _ := accDel.MarshalStorageCoreV4(addrDel)
-			envGen3 := appendStateAccountV2Fields(nil, StateAccountVersion, coreDel, EmptyKVRoot, 3, tcommon.Hash{})
+			envGen3 := appendStateAccountV3Fields(nil, StateAccountVersion, coreDel, EmptyKVRoot, 3, tcommon.Hash{})
 			readerGen3 := testTransactionVersionedReader{
 				{Kind: TransactionAccessAccount, Address: addrDel}:          {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen3}}},
 				{Kind: TransactionAccessContractMetadata, Address: addrDel}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: metaDelProto}}},
@@ -24834,7 +24834,7 @@ func TestRound16_R15P302_CopiedPublishedStateOperationsAreLinearAndConstantTime(
 			addrs[i] = a
 			acc := types.NewAccount(a, corepb.AccountType_Contract)
 			coreBytes, _ := acc.MarshalStorageCoreV4(a)
-			env0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+			env0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 			reader[TransactionAccessKey{Kind: TransactionAccessAccount, Address: a}] = []testTransactionVersion{
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env0}},
 			}
@@ -25290,7 +25290,7 @@ func TestRound16_R15P303_ManualAcceptanceOfEarlierPreviewRetiresRestoredDirtySyn
 
 		accA := types.NewAccount(addrA, corepb.AccountType_Contract)
 		coreA, _ := accA.MarshalStorageCoreV4(addrA)
-		envA0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreA, EmptyKVRoot, 0, tcommon.Hash{})
+		envA0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreA, EmptyKVRoot, 0, tcommon.Hash{})
 		liveA := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addrA}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envA0}}},
 		}
@@ -25407,7 +25407,7 @@ func TestRound17_R16P101_NestedCopyAfterAcceptedDisappearanceDoesNotPromoteDelet
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+		envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 		liveGen1 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}}},
 		}
@@ -25550,7 +25550,7 @@ func TestRound17_R16P102_SameCopyReinstallPromoteAndContinuationParity(t *testin
 
 	acc := types.NewAccount(addr, corepb.AccountType_Contract)
 	coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-	envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+	envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 	liveGen1 := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}}},
 	}
@@ -25687,7 +25687,7 @@ func TestRound17_R16P103_AcceptedResetRollbackReconstructionPreservesImmutableCo
 
 	acc := types.NewAccount(addr, corepb.AccountType_Contract)
 	coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-	envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+	envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 	liveGen0 := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 	}
@@ -25862,7 +25862,7 @@ func TestRound17_R16P104_MixedIndependentPublishAndRealFlushAcceptedOccupancy(t 
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		liveGen0 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 		}
@@ -26020,7 +26020,7 @@ func TestRound17_R16P104_MixedIndependentPublishAndRealFlushAcceptedOccupancy(t 
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		liveGen0 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 		}
@@ -26069,7 +26069,7 @@ func TestRound17_R16P104_MixedIndependentPublishAndRealFlushAcceptedOccupancy(t 
 		freshAcc := types.NewAccount(addr, corepb.AccountType_Normal)
 		freshAcc.SetBalance(42)
 		freshCore, _ := freshAcc.MarshalStorageCoreV4(addr)
-		freshEnv := appendStateAccountV2Fields(nil, StateAccountVersion, freshCore, EmptyKVRoot, 0, tcommon.Hash{})
+		freshEnv := appendStateAccountV3Fields(nil, StateAccountVersion, freshCore, EmptyKVRoot, 0, tcommon.Hash{})
 		if err := s2.ApplyTransactionWriteSet(TransactionWriteSet{
 			{Kind: TransactionAccessAccount, Address: addr}: {Exists: true, Value: freshEnv},
 		}, nil, nil); err != nil {
@@ -26107,7 +26107,7 @@ func TestRound17_R16P201_BoundReplacementAfterDisappearancePreviewPreservesAccou
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		liveGen0 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 		}
@@ -26618,7 +26618,7 @@ func TestRound17_R16P301_EqualGenerationTerminalDeleteSuppressesOrphanPreimage(t
 
 					acc := types.NewAccount(addr, corepb.AccountType_Contract)
 					coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-					envR := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, tc.readerGen, tcommon.Hash{})
+					envR := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, tc.readerGen, tcommon.Hash{})
 					reader := testTransactionVersionedReader{
 						{Kind: TransactionAccessAccount, Address: addr}:          {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envR}}},
 						{Kind: TransactionAccessContractMetadata, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: metaProto}}},
@@ -26733,7 +26733,7 @@ func TestRound17_R16P302_RollbackOnlyPreimageBoundToDeletionIdentity(t *testing.
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen3 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 3, tcommon.Hash{})
+		envGen3 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 3, tcommon.Hash{})
 		reader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}:          {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen3}}},
 			{Kind: TransactionAccessContractMetadata, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: metaProto}}},
@@ -26989,7 +26989,7 @@ func TestRound18_R17P101_InvalidatedAcceptedGenerationDoesNotContaminatePreRecon
 		freshAcc := types.NewAccount(addr, corepb.AccountType_Normal)
 		freshAcc.SetBalance(77)
 		freshCore, _ := freshAcc.MarshalStorageCoreV4(addr)
-		freshEnv := appendStateAccountV2Fields(nil, StateAccountVersion, freshCore, EmptyKVRoot, 0, tcommon.Hash{})
+		freshEnv := appendStateAccountV3Fields(nil, StateAccountVersion, freshCore, EmptyKVRoot, 0, tcommon.Hash{})
 		if err := s2.ApplyTransactionWriteSet(TransactionWriteSet{
 			{Kind: TransactionAccessAccount, Address: addr}: {Exists: true, Value: freshEnv},
 		}, nil, nil); err != nil {
@@ -27042,7 +27042,7 @@ func TestRound18_R17P102_IndependentlyPublishedOverlayOwnerSurvivesDisappearance
 
 				acc := types.NewAccount(addr, corepb.AccountType_Contract)
 				coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-				envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+				envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 				liveGen0 := testTransactionVersionedReader{
 					{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 				}
@@ -27157,7 +27157,7 @@ func TestRound18_R17P102_IndependentlyPublishedOverlayOwnerSurvivesDisappearance
 				// occupies gen 0 until the disappearance is genuinely accepted!
 				freshAcc := types.NewAccount(addr, corepb.AccountType_Normal)
 				freshCore, _ := freshAcc.MarshalStorageCoreV4(addr)
-				freshEnv := appendStateAccountV2Fields(nil, StateAccountVersion, freshCore, EmptyKVRoot, 0, tcommon.Hash{})
+				freshEnv := appendStateAccountV3Fields(nil, StateAccountVersion, freshCore, EmptyKVRoot, 0, tcommon.Hash{})
 				if err := s2.ApplyTransactionWriteSet(TransactionWriteSet{
 					{Kind: TransactionAccessAccount, Address: addr}: {Exists: true, Value: freshEnv},
 				}, nil, nil); err == nil {
@@ -27203,7 +27203,7 @@ func TestRound18_R17P102_IndependentlyPublishedOverlayOwnerSurvivesDisappearance
 						if encErr != nil {
 							t.Fatal(encErr)
 						}
-						wantReplEnv := appendStateAccountV2Fields(nil, StateAccountVersion, wantReplCore, EmptyKVRoot, 1, tcommon.Hash{})
+						wantReplEnv := appendStateAccountV3Fields(nil, StateAccountVersion, wantReplCore, EmptyKVRoot, 1, tcommon.Hash{})
 						if !bytes.Equal(ch.Next, wantReplEnv) {
 							t.Fatalf("replacement AccountLatest canonical envelope mismatch:\ngot =%x\nwant=%x", ch.Next, wantReplEnv)
 						}
@@ -27282,7 +27282,7 @@ func TestRound18_R17P201_FoldedUnboundSyntheticDisappearanceEvictsNonMaterialWra
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		liveGen0 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 		}
@@ -27337,7 +27337,7 @@ func TestRound18_R17P201_FoldedUnboundSyntheticDisappearanceEvictsNonMaterialWra
 		freshAcc := types.NewAccount(addr, corepb.AccountType_Normal)
 		freshAcc.SetBalance(99)
 		freshCore, _ := freshAcc.MarshalStorageCoreV4(addr)
-		freshEnv := appendStateAccountV2Fields(nil, StateAccountVersion, freshCore, EmptyKVRoot, 0, tcommon.Hash{})
+		freshEnv := appendStateAccountV3Fields(nil, StateAccountVersion, freshCore, EmptyKVRoot, 0, tcommon.Hash{})
 		if err := s2.ApplyTransactionWriteSet(TransactionWriteSet{
 			{Kind: TransactionAccessAccount, Address: addr}: {Exists: true, Value: freshEnv},
 		}, nil, nil); err != nil {
@@ -27780,7 +27780,7 @@ func TestRound18_R17P203_ReconstructionCannotSkipUnpublishedBufferedStagePrefix(
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		liveGen0 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 		}
@@ -27839,7 +27839,7 @@ func TestRound18_R17P203_ReconstructionCannotSkipUnpublishedBufferedStagePrefix(
 		if encErr != nil {
 			t.Fatal(encErr)
 		}
-		wantSynthEnv := appendStateAccountV2Fields(nil, StateAccountVersion, wantSynthCore, EmptyKVRoot, 0, tcommon.Hash{})
+		wantSynthEnv := appendStateAccountV3Fields(nil, StateAccountVersion, wantSynthCore, EmptyKVRoot, 0, tcommon.Hash{})
 		var b2Changes []*rawdb.StateDomainChange
 		if err := rawdb.IterateStateDomainChangesByTxRange(disk, 2, 5, func(ch *rawdb.StateDomainChange) (bool, error) {
 			cp := *ch
@@ -28235,7 +28235,7 @@ func TestRound18_R17P301_PromotedExplicitOwnerTerminalDeleteRollbackKeepsPreimag
 				// so transaction_versioned_reader.go V:188-201 is directly exercised!
 				acc := types.NewAccount(addr, corepb.AccountType_Contract)
 				coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-				envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+				envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 				readerGen1 := testTransactionVersionedReader{
 					{Kind: TransactionAccessAccount, Address: addr}:          {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}}},
 					{Kind: TransactionAccessContractMetadata, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: metaProto}}},
@@ -28410,7 +28410,7 @@ func TestRound18_R17P302_SameBindingRecreateAndCrossRebindDeletePreimageClassifi
 
 				acc := types.NewAccount(addr, corepb.AccountType_Contract)
 				coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-				envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+				envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 				reader0 := testTransactionVersionedReader{
 					{Kind: TransactionAccessAccount, Address: addr}:          {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 					{Kind: TransactionAccessContractMetadata, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: metaProto}}},
@@ -28521,7 +28521,7 @@ func TestRound18_R17P302_SameBindingRecreateAndCrossRebindDeletePreimageClassifi
 
 				acc := types.NewAccount(addr, corepb.AccountType_Contract)
 				coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-				envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+				envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 				readerR1 := testTransactionVersionedReader{
 					{Kind: TransactionAccessAccount, Address: addr}:          {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 					{Kind: TransactionAccessContractMetadata, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: metaProto}}},
@@ -28853,7 +28853,7 @@ func TestRound19_R18P202_CopyBeforeFoldOmitsUnboundDisappearedNonMaterialWrapper
 
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+		envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 		liveGen0 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 		}
@@ -28894,7 +28894,7 @@ func TestRound19_R18P202_CopyBeforeFoldOmitsUnboundDisappearedNonMaterialWrapper
 		freshAcc := types.NewAccount(addr, corepb.AccountType_Normal)
 		freshAcc.SetBalance(77)
 		freshCore, _ := freshAcc.MarshalStorageCoreV4(addr)
-		freshEnv := appendStateAccountV2Fields(nil, StateAccountVersion, freshCore, EmptyKVRoot, 0, tcommon.Hash{})
+		freshEnv := appendStateAccountV3Fields(nil, StateAccountVersion, freshCore, EmptyKVRoot, 0, tcommon.Hash{})
 
 		for _, execCopy := range []bool{false, true} {
 			var (
@@ -29528,7 +29528,7 @@ func TestRound19_R18P302_SecondDeleteAndResetDeletePreserveExplicitGen1PreimageO
 
 				acc := types.NewAccount(addr, corepb.AccountType_Contract)
 				coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-				envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+				envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 				reader0 := testTransactionVersionedReader{
 					{Kind: TransactionAccessAccount, Address: addr}:          {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}}},
 					{Kind: TransactionAccessContractMetadata, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: metaProto}}},
@@ -29637,7 +29637,7 @@ func TestRound20_R19P101_SurvivingCheckpointOccupancyHonoredBeforeReconstruction
 	if err != nil {
 		t.Fatal(err)
 	}
-	envA0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreA, EmptyKVRoot, 0, tcommon.Hash{})
+	envA0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreA, EmptyKVRoot, 0, tcommon.Hash{})
 	liveA0 := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addrA}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envA0}}},
 	}
@@ -29730,7 +29730,7 @@ func TestRound20_R19P101_SurvivingCheckpointOccupancyHonoredBeforeReconstruction
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantSynthEnv := appendStateAccountV2Fields(nil, StateAccountVersion, wantSynthCore, EmptyKVRoot, 0, tcommon.Hash{})
+	wantSynthEnv := appendStateAccountV3Fields(nil, StateAccountVersion, wantSynthCore, EmptyKVRoot, 0, tcommon.Hash{})
 	var sawTx3Acc, sawTx3Gen, sawTx3Q bool
 	if err := rawdb.IterateStateDomainChangesByTxRange(disk, 2, 6, func(ch *rawdb.StateDomainChange) (bool, error) {
 		if ch.Owner == addrA && ch.TxNum == 3 {
@@ -29764,7 +29764,7 @@ func TestRound20_R19P101_SurvivingCheckpointOccupancyHonoredBeforeReconstruction
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantReplEnv := appendStateAccountV2Fields(nil, StateAccountVersion, wantReplCore, EmptyKVRoot, 1, tcommon.Hash{})
+	wantReplEnv := appendStateAccountV3Fields(nil, StateAccountVersion, wantReplCore, EmptyKVRoot, 1, tcommon.Hash{})
 	if gotLatest, okLatest, err := rawdb.ReadStateAccountLatest(disk, addrA); err != nil || !okLatest || !bytes.Equal(gotLatest, wantReplEnv) {
 		t.Fatalf("latest AccountLatest mismatch: ok=%v err=%v\ngot =%x\nwant=%x", okLatest, err, gotLatest, wantReplEnv)
 	}
@@ -31172,7 +31172,7 @@ func TestRound20_R19P302_PreSessionCreateWithSpeculativeGen7OverrideKeepsPreimag
 				if err != nil {
 					t.Fatal(err)
 				}
-				envGen7 := appendStateAccountV2Fields(nil, StateAccountVersion, core7, EmptyKVRoot, 7, tcommon.Keccak256([]byte{0x60}))
+				envGen7 := appendStateAccountV3Fields(nil, StateAccountVersion, core7, EmptyKVRoot, 7, tcommon.Keccak256([]byte{0x60}))
 				readerR1 := testTransactionVersionedReader{
 					{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen7}}},
 				}
@@ -32128,7 +32128,7 @@ func TestRound21_R20P104_EvictedSyntheticOwnerWithoutRecreateEmitsDisappearanceA
 	if err != nil {
 		t.Fatal(err)
 	}
-	envA0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreA, EmptyKVRoot, 0, tcommon.Hash{})
+	envA0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreA, EmptyKVRoot, 0, tcommon.Hash{})
 	liveA0 := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addrA}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envA0}}},
 	}
@@ -32203,7 +32203,7 @@ func TestRound21_R20P104_EvictedSyntheticOwnerWithoutRecreateEmitsDisappearanceA
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantSynthEnv := appendStateAccountV2Fields(nil, StateAccountVersion, wantSynthCore, EmptyKVRoot, 0, tcommon.Hash{})
+	wantSynthEnv := appendStateAccountV3Fields(nil, StateAccountVersion, wantSynthCore, EmptyKVRoot, 0, tcommon.Hash{})
 
 	var totalRows int
 	var sawTx2Acc, sawTx2Q, sawTx3Acc, sawTx3Q bool
@@ -32547,7 +32547,7 @@ func TestRound21_R20P202_NilWriterPreservesPreCheckpointNoJournalAndPostCheckpoi
 		if err != nil {
 			t.Fatal(err)
 		}
-		envA0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreA, EmptyKVRoot, 0, tcommon.Hash{})
+		envA0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreA, EmptyKVRoot, 0, tcommon.Hash{})
 		liveA0 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addrA}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envA0}}},
 		}
@@ -32681,7 +32681,7 @@ func TestRound21_R20P203_RevertedSetCodeOnAbsentSyntheticAccountRestoresAbsentRe
 			if err != nil {
 				t.Fatal(err)
 			}
-			envA0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreA, EmptyKVRoot, 0, tcommon.Hash{})
+			envA0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreA, EmptyKVRoot, 0, tcommon.Hash{})
 			liveA0 := testTransactionVersionedReader{
 				{Kind: TransactionAccessAccount, Address: addrA}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envA0}}},
 			}
@@ -32690,7 +32690,7 @@ func TestRound21_R20P203_RevertedSetCodeOnAbsentSyntheticAccountRestoresAbsentRe
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantSynthEnv := appendStateAccountV2Fields(nil, StateAccountVersion, wantSynthCore, EmptyKVRoot, 0, tcommon.Hash{})
+			wantSynthEnv := appendStateAccountV3Fields(nil, StateAccountVersion, wantSynthCore, EmptyKVRoot, 0, tcommon.Hash{})
 
 			s2, err := New(r1, db)
 			if err != nil {
@@ -35044,7 +35044,7 @@ func TestRound22_R21P303D_NilObjStorageOverlayClearAndTwoSuccessiveSetCodeUndo(t
 		if err != nil {
 			t.Fatal(err)
 		}
-		envA0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreA, EmptyKVRoot, 0, tcommon.Hash{})
+		envA0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreA, EmptyKVRoot, 0, tcommon.Hash{})
 		liveA0 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addrA}:          {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envA0}}},
 			{Kind: TransactionAccessContractMetadata, Address: addrA}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: metaBytes}}},
@@ -35119,7 +35119,7 @@ func TestRound22_R21P303D_NilObjStorageOverlayClearAndTwoSuccessiveSetCodeUndo(t
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantSynthEnv := appendStateAccountV2Fields(nil, StateAccountVersion, wantSynthCore, EmptyKVRoot, 0, tcommon.Hash{})
+		wantSynthEnv := appendStateAccountV3Fields(nil, StateAccountVersion, wantSynthCore, EmptyKVRoot, 0, tcommon.Hash{})
 		var totalRows int
 		var sawTx2Acc, sawTx2Slot, sawTx3Acc, sawTx3Slot bool
 		if err := rawdb.IterateStateDomainChangesByTxRange(disk, 2, 6, func(ch *rawdb.StateDomainChange) (bool, error) {
@@ -35200,7 +35200,7 @@ func TestRound22_R21P303D_NilObjStorageOverlayClearAndTwoSuccessiveSetCodeUndo(t
 		if err != nil {
 			t.Fatal(err)
 		}
-		envA0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreA, EmptyKVRoot, 0, tcommon.Hash{})
+		envA0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreA, EmptyKVRoot, 0, tcommon.Hash{})
 		liveA0 := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addrA}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envA0}}},
 		}
@@ -37654,7 +37654,7 @@ func TestRound26_R25P101_FailedSyncCommitUndoPreservesKVDirtyLiveCountForSynthet
 	if err != nil {
 		t.Fatal(err)
 	}
-	env0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+	env0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 	liveReader := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: env0}}},
 	}
@@ -39706,7 +39706,7 @@ func TestRound28_R27P102_BoundCopyDetachRejectsUnrebasedVersionedHistoryWhileAll
 		if err != nil {
 			t.Fatal(err)
 		}
-		specEnv := appendStateAccountV2Fields(nil, StateAccountVersion, specCore, EmptyKVRoot, 0, tcommon.Hash{})
+		specEnv := appendStateAccountV3Fields(nil, StateAccountVersion, specCore, EmptyKVRoot, 0, tcommon.Hash{})
 		verReader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addrA}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: specEnv}},
@@ -40123,7 +40123,7 @@ func TestRound29_R28P101_PreDetachCaptureInitBlockedAfterBoundCopyDetach(t *test
 		if err != nil {
 			t.Fatal(err)
 		}
-		specEnv := appendStateAccountV2Fields(nil, StateAccountVersion, specCore, EmptyKVRoot, 0, tcommon.Hash{})
+		specEnv := appendStateAccountV3Fields(nil, StateAccountVersion, specCore, EmptyKVRoot, 0, tcommon.Hash{})
 		verReader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addrA}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: specEnv}},
@@ -40249,7 +40249,7 @@ func TestRound29_R28P102_LocalNoJournalWritesWhileBoundBlockedAcrossDetachAndNes
 		if err != nil {
 			t.Fatal(err)
 		}
-		specEnv := appendStateAccountV2Fields(nil, StateAccountVersion, specCore, EmptyKVRoot, 0, tcommon.Hash{})
+		specEnv := appendStateAccountV3Fields(nil, StateAccountVersion, specCore, EmptyKVRoot, 0, tcommon.Hash{})
 		verReader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addrA}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: specEnv}},

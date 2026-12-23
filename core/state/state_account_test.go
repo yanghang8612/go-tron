@@ -12,30 +12,30 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 )
 
-type stateAccountV2Reference StateAccountV2
+type stateAccountV3Reference StateAccountV3
 
-var stateAccountV2DecodeSink *StateAccountV2
-var stateAccountV2DecodeIntoSink StateAccountV2
-var stateAccountV2CodeHashSink tcommon.Hash
+var stateAccountV3DecodeSink *StateAccountV3
+var stateAccountV3DecodeIntoSink StateAccountV3
+var stateAccountV3CodeHashSink tcommon.Hash
 
-func decodeStateAccountV2Reference(data []byte) (*StateAccountV2, error) {
-	v := new(stateAccountV2Reference)
+func decodeStateAccountV3Reference(data []byte) (*StateAccountV3, error) {
+	v := new(stateAccountV3Reference)
 	if err := rlp.DecodeBytes(data, v); err != nil {
 		return nil, err
 	}
 	if v.Version != StateAccountVersion {
 		return nil, fmt.Errorf("unsupported version")
 	}
-	return (*StateAccountV2)(v), nil
+	return (*StateAccountV3)(v), nil
 }
 
-func TestStateAccountV2EncodeMatchesGenericRLP(t *testing.T) {
-	var nilValue *StateAccountV2
+func TestStateAccountV3EncodeMatchesGenericRLP(t *testing.T) {
+	var nilValue *StateAccountV3
 	gotNil, err := nilValue.Encode()
 	if err != nil {
 		t.Fatalf("nil direct encode: %v", err)
 	}
-	wantNil, err := rlp.EncodeToBytes((*stateAccountV2Reference)(nil))
+	wantNil, err := rlp.EncodeToBytes((*stateAccountV3Reference)(nil))
 	if err != nil {
 		t.Fatalf("nil reference encode: %v", err)
 	}
@@ -62,7 +62,7 @@ func TestStateAccountV2EncodeMatchesGenericRLP(t *testing.T) {
 			accountRoot[j] = byte(i + j)
 			codeHash[j] = byte(0xff - i - j)
 		}
-		value := &StateAccountV2{
+		value := &StateAccountV3{
 			Version:             integers[i%len(integers)],
 			AccountProto:        accountProto,
 			AccountKVRoot:       accountRoot,
@@ -73,7 +73,7 @@ func TestStateAccountV2EncodeMatchesGenericRLP(t *testing.T) {
 		if err != nil {
 			t.Fatalf("case %d direct encode: %v", i, err)
 		}
-		want, err := rlp.EncodeToBytes((*stateAccountV2Reference)(value))
+		want, err := rlp.EncodeToBytes((*stateAccountV3Reference)(value))
 		if err != nil {
 			t.Fatalf("case %d reference encode: %v", i, err)
 		}
@@ -86,24 +86,24 @@ func TestStateAccountV2EncodeMatchesGenericRLP(t *testing.T) {
 	}
 }
 
-func TestAppendStateAccountV2FieldsUsesCallerArena(t *testing.T) {
+func TestAppendStateAccountV3FieldsUsesCallerArena(t *testing.T) {
 	rootA := tcommon.Hash{0x11, 0x22}
 	codeA := tcommon.Hash{0x33, 0x44}
 	rootB := tcommon.Hash{0x55, 0x66}
 	codeB := tcommon.Hash{0x77, 0x88}
 	protoA := bytes.Repeat([]byte{0x91}, 73)
 	protoB := bytes.Repeat([]byte{0xa2}, 257)
-	wantA := encodeStateAccountV2Fields(StateAccountVersion, protoA, rootA, 7, codeA)
-	wantB := encodeStateAccountV2Fields(StateAccountVersion, protoB, rootB, math.MaxUint64, codeB)
+	wantA := encodeStateAccountV3Fields(StateAccountVersion, protoA, rootA, 7, codeA)
+	wantB := encodeStateAccountV3Fields(StateAccountVersion, protoB, rootB, math.MaxUint64, codeB)
 	prefix := []byte{0xde, 0xad, 0xbe, 0xef}
 	arena := make([]byte, len(prefix), len(prefix)+len(wantA)+len(wantB))
 	copy(arena, prefix)
 
 	startA := len(arena)
-	arena = appendStateAccountV2Fields(arena, StateAccountVersion, protoA, rootA, 7, codeA)
+	arena = appendStateAccountV3Fields(arena, StateAccountVersion, protoA, rootA, 7, codeA)
 	gotA := arena[startA:len(arena):len(arena)]
 	startB := len(arena)
-	arena = appendStateAccountV2Fields(arena, StateAccountVersion, protoB, rootB, math.MaxUint64, codeB)
+	arena = appendStateAccountV3Fields(arena, StateAccountVersion, protoB, rootB, math.MaxUint64, codeB)
 	gotB := arena[startB:len(arena):len(arena)]
 
 	if !bytes.Equal(arena[:len(prefix)], prefix) {
@@ -118,16 +118,16 @@ func TestAppendStateAccountV2FieldsUsesCallerArena(t *testing.T) {
 	if len(arena) != cap(arena) {
 		t.Fatalf("arena len/cap = %d/%d, want exact sizing", len(arena), cap(arena))
 	}
-	if _, err := DecodeStateAccountV2(gotA); err != nil {
+	if _, err := DecodeStateAccountV3(gotA); err != nil {
 		t.Fatalf("decode first arena value: %v", err)
 	}
-	if _, err := DecodeStateAccountV2(gotB); err != nil {
+	if _, err := DecodeStateAccountV3(gotB); err != nil {
 		t.Fatalf("decode second arena value: %v", err)
 	}
 }
 
-func TestStateAccountV2RoundTrip(t *testing.T) {
-	in := &StateAccountV2{
+func TestStateAccountV3RoundTrip(t *testing.T) {
+	in := &StateAccountV3{
 		Version:             StateAccountVersion,
 		AccountProto:        []byte{0x0a, 0x15, 0x41, 0x01, 0x02},
 		AccountKVRoot:       tcommon.BytesToHash([]byte{0xde, 0xad, 0xbe, 0xef}),
@@ -138,7 +138,7 @@ func TestStateAccountV2RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	out, err := DecodeStateAccountV2(enc)
+	out, err := DecodeStateAccountV3(enc)
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
@@ -153,7 +153,7 @@ func TestStateAccountV2RoundTrip(t *testing.T) {
 
 func TestDecodeStateAccountCodeHashAllocatesNothing(t *testing.T) {
 	want := tcommon.Hash{0x33, 0x44}
-	encoded, err := (&StateAccountV2{
+	encoded, err := (&StateAccountV3{
 		Version:             StateAccountVersion,
 		AccountProto:        bytes.Repeat([]byte{0x5a}, 512),
 		AccountKVRoot:       tcommon.Hash{0x11, 0x22},
@@ -175,7 +175,7 @@ func TestDecodeStateAccountCodeHashAllocatesNothing(t *testing.T) {
 	}
 }
 
-func TestStateAccountV2DirectDecodeMatchesGenericRLP(t *testing.T) {
+func TestStateAccountV3DirectDecodeMatchesGenericRLP(t *testing.T) {
 	var accountRoot, codeHash tcommon.Hash
 	for i := range accountRoot {
 		accountRoot[i] = byte(i)
@@ -195,7 +195,7 @@ func TestStateAccountV2DirectDecodeMatchesGenericRLP(t *testing.T) {
 	integers := []uint64{0, 1, 0x7f, 0x80, 0xff, 0x100, math.MaxUint64}
 	var validEncodings [][]byte
 	for i, accountProto := range protos {
-		value := &StateAccountV2{
+		value := &StateAccountV3{
 			Version:             StateAccountVersion,
 			AccountProto:        accountProto,
 			AccountKVRoot:       accountRoot,
@@ -207,8 +207,8 @@ func TestStateAccountV2DirectDecodeMatchesGenericRLP(t *testing.T) {
 			t.Fatal(err)
 		}
 		validEncodings = append(validEncodings, encoded)
-		got, gotErr := DecodeStateAccountV2(encoded)
-		want, wantErr := decodeStateAccountV2Reference(encoded)
+		got, gotErr := DecodeStateAccountV3(encoded)
+		want, wantErr := decodeStateAccountV3Reference(encoded)
 		if gotErr != nil || wantErr != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("valid case %d mismatch: got=(%+v,%v) want=(%+v,%v)", i, got, gotErr, want, wantErr)
 		}
@@ -235,8 +235,8 @@ func TestStateAccountV2DirectDecodeMatchesGenericRLP(t *testing.T) {
 		}
 	}
 	for i, encoded := range malformed {
-		got, gotErr := DecodeStateAccountV2(encoded)
-		want, wantErr := decodeStateAccountV2Reference(encoded)
+		got, gotErr := DecodeStateAccountV3(encoded)
+		want, wantErr := decodeStateAccountV3Reference(encoded)
 		if (gotErr == nil) != (wantErr == nil) {
 			t.Fatalf("corpus case %d acceptance mismatch for %x: got=%v want=%v", i, encoded, gotErr, wantErr)
 		}
@@ -253,8 +253,8 @@ func TestStateAccountV2DirectDecodeMatchesGenericRLP(t *testing.T) {
 	}
 }
 
-func BenchmarkStateAccountV2Decode(b *testing.B) {
-	value := &StateAccountV2{
+func BenchmarkStateAccountV3Decode(b *testing.B) {
+	value := &StateAccountV3{
 		Version:             StateAccountVersion,
 		AccountProto:        bytes.Repeat([]byte{0x5a}, 512),
 		AccountKVRoot:       tcommon.Hash{0x11, 0x22},
@@ -268,7 +268,7 @@ func BenchmarkStateAccountV2Decode(b *testing.B) {
 	b.Run("direct", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			stateAccountV2DecodeSink, err = DecodeStateAccountV2(encoded)
+			stateAccountV3DecodeSink, err = DecodeStateAccountV3(encoded)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -277,7 +277,7 @@ func BenchmarkStateAccountV2Decode(b *testing.B) {
 	b.Run("caller-owned", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			err = decodeStateAccountV3Into(encoded, &stateAccountV2DecodeIntoSink)
+			err = decodeStateAccountV3Into(encoded, &stateAccountV3DecodeIntoSink)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -286,7 +286,7 @@ func BenchmarkStateAccountV2Decode(b *testing.B) {
 	b.Run("code-hash", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			stateAccountV2CodeHashSink, err = DecodeStateAccountCodeHash(encoded)
+			stateAccountV3CodeHashSink, err = DecodeStateAccountCodeHash(encoded)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -295,7 +295,7 @@ func BenchmarkStateAccountV2Decode(b *testing.B) {
 	b.Run("generic-reference", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			stateAccountV2DecodeSink, err = decodeStateAccountV2Reference(encoded)
+			stateAccountV3DecodeSink, err = decodeStateAccountV3Reference(encoded)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -303,8 +303,8 @@ func BenchmarkStateAccountV2Decode(b *testing.B) {
 	})
 }
 
-func TestStateAccountV2Deterministic(t *testing.T) {
-	v := &StateAccountV2{Version: StateAccountVersion, AccountProto: []byte{1, 2, 3}}
+func TestStateAccountV3Deterministic(t *testing.T) {
+	v := &StateAccountV3{Version: StateAccountVersion, AccountProto: []byte{1, 2, 3}}
 	a, _ := v.Encode()
 	b, _ := v.Encode()
 	if !bytes.Equal(a, b) {
@@ -312,10 +312,10 @@ func TestStateAccountV2Deterministic(t *testing.T) {
 	}
 }
 
-func TestStateAccountV2RejectsWrongVersion(t *testing.T) {
-	v := &StateAccountV2{Version: 99, AccountProto: []byte{1}}
+func TestStateAccountV3RejectsWrongVersion(t *testing.T) {
+	v := &StateAccountV3{Version: 99, AccountProto: []byte{1}}
 	enc, _ := v.Encode()
-	if _, err := DecodeStateAccountV2(enc); err == nil {
+	if _, err := DecodeStateAccountV3(enc); err == nil {
 		t.Fatal("decode must reject unknown version")
 	}
 }

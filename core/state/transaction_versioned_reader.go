@@ -945,7 +945,7 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 	encodeAccountLatestEnvelope := func(accProto []byte, gen uint64, codeHash tcommon.Hash) []byte {
 		size := stateAccountV5EncodedSize(accProto, EmptyKVRoot, gen, codeHash)
 		buf := make([]byte, 0, size)
-		buf = appendStateAccountV2Fields(buf, StateAccountVersion, accProto, EmptyKVRoot, gen, codeHash)
+		buf = appendStateAccountV3Fields(buf, StateAccountVersion, accProto, EmptyKVRoot, gen, codeHash)
 		return buf[:len(buf):len(buf)]
 	}
 	collectedWatermark := s.effectiveCollectedWatermark()

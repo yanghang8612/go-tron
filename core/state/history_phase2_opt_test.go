@@ -293,7 +293,7 @@ func TestPrefetchExecutionWithOptionsSubContractsAndSkipSystemDP(t *testing.T) {
 	impl := testAddr(0x88)
 	underlying := testAddr(0x89)
 	encodeEnv := func(gen uint64) []byte {
-		return encodeStateAccountV2Fields(StateAccountVersion, []byte{1}, EmptyKVRoot, gen, common.Hash{})
+		return encodeStateAccountV3Fields(StateAccountVersion, []byte{1}, EmptyKVRoot, gen, common.Hash{})
 	}
 	cold := &historyMemoCold{
 		rows: []*rawdb.StateDomainChange{
@@ -354,7 +354,7 @@ func TestPrefetchBlockTraceAtSkipsUnnecessaryPermissionsAndFastPathRuntimeState(
 	permUpdater := testAddr(0x95)
 
 	encodeEnv := func(gen uint64) []byte {
-		return encodeStateAccountV2Fields(StateAccountVersion, []byte{1}, EmptyKVRoot, gen, common.Hash{})
+		return encodeStateAccountV3Fields(StateAccountVersion, []byte{1}, EmptyKVRoot, gen, common.Hash{})
 	}
 	cold := &historyMemoCold{
 		rows: []*rawdb.StateDomainChange{

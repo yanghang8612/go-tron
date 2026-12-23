@@ -54,7 +54,7 @@ func (r *PersistentHistoryReader) contractMetadataAt(addr tcommon.Address, block
 	if !accountExists {
 		return r.AccountKVAt(addr, kvdomains.ContractMetadata, contractMetaKVKey, blockNum)
 	}
-	envelope, err := DecodeStateAccountV2(accountData)
+	envelope, err := DecodeStateAccountV3(accountData)
 	if err != nil {
 		return nil, false, fmt.Errorf("decode contract account at block %d: %w", blockNum, err)
 	}

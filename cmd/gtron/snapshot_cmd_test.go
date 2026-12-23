@@ -3126,7 +3126,7 @@ func snapshotCmdAccountEnvelopeWithGeneration(t *testing.T, addr common.Address,
 	if err != nil {
 		t.Fatalf("marshal account: %v", err)
 	}
-	envelope := &corestate.StateAccountV2{
+	envelope := &corestate.StateAccountV3{
 		Version:             corestate.StateAccountVersion,
 		AccountProto:        accountRaw,
 		AccountKVRoot:       corestate.EmptyKVRoot,

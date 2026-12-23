@@ -120,7 +120,7 @@ func TestCompareCodeFallsBackToColdCodeDomain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env, err := (&state.StateAccountV2{
+	env, err := (&state.StateAccountV3{
 		Version:       state.StateAccountVersion,
 		AccountProto:  storageCore,
 		AccountKVRoot: state.EmptyKVRoot,
@@ -276,7 +276,7 @@ func TestAsOfOverlayRewindsFlatStateAndReusesMeta(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		env, err := (&state.StateAccountV2{Version: state.StateAccountVersion, AccountProto: coreBytes, AccountKVRoot: state.EmptyKVRoot}).Encode()
+		env, err := (&state.StateAccountV3{Version: state.StateAccountVersion, AccountProto: coreBytes, AccountKVRoot: state.EmptyKVRoot}).Encode()
 		if err != nil {
 			t.Fatal(err)
 		}

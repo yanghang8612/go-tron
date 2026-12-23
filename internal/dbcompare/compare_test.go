@@ -815,7 +815,7 @@ func writeGtronAccount(t *testing.T, db ethdb.KeyValueWriter, account *corepb.Ac
 	if err != nil {
 		t.Fatal(err)
 	}
-	envelope, err := (&state.StateAccountV2{
+	envelope, err := (&state.StateAccountV3{
 		Version:       state.StateAccountVersion,
 		AccountProto:  storageCore,
 		AccountKVRoot: state.EmptyKVRoot,

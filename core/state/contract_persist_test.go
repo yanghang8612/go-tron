@@ -96,7 +96,7 @@ func TestContractCodePersistence(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("account latest: ok=%v err=%v", ok, err)
 	}
-	envelope, err := DecodeStateAccountV2(raw)
+	envelope, err := DecodeStateAccountV3(raw)
 	if err != nil {
 		t.Fatal(err)
 	}

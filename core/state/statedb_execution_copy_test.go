@@ -726,7 +726,7 @@ func TestStateDBCopiesPreservePendingSpeculativeResetProvenance(t *testing.T) {
 	// Speculative reader reports lower generation 0.
 	acc := types.NewAccount(addr, corepb.AccountType_Contract)
 	coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-	envGen0 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
+	envGen0 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 0, tcommon.Hash{})
 	reader := testTransactionVersionedReader{
 		{Kind: TransactionAccessAccount, Address: addr}: {
 			{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen0}},
@@ -858,7 +858,7 @@ func TestStateDBCopiesPreserveProvenanceAcrossNestedRecreation(t *testing.T) {
 				// Speculative reader reports lower generation 1.
 				acc := types.NewAccount(addr, corepb.AccountType_Contract)
 				coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-				envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+				envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 				reader := testTransactionVersionedReader{
 					{Kind: TransactionAccessAccount, Address: addr}: {
 						{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}},
@@ -956,7 +956,7 @@ func TestStateDBCopiesPreserveMultiplePreCopySpeculativeTransitions(t *testing.T
 		}
 		acc := types.NewAccount(addr, corepb.AccountType_Contract)
 		coreBytes, _ := acc.MarshalStorageCoreV4(addr)
-		envGen1 := appendStateAccountV2Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
+		envGen1 := appendStateAccountV3Fields(nil, StateAccountVersion, coreBytes, EmptyKVRoot, 1, tcommon.Hash{})
 		reader := testTransactionVersionedReader{
 			{Kind: TransactionAccessAccount, Address: addr}: {
 				{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: envGen1}},

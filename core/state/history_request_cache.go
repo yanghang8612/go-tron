@@ -604,7 +604,7 @@ func (r *PersistentHistoryReader) PrefetchExecutionWithOptionsAt(block uint64, c
 		if !exists {
 			continue
 		}
-		envelope, err := DecodeStateAccountV2(raw)
+		envelope, err := DecodeStateAccountV3(raw)
 		if err != nil {
 			continue
 		}
@@ -738,7 +738,7 @@ func (r *PersistentHistoryReader) PrefetchBlockTraceAt(parentBlock uint64, block
 	}
 
 	if sysRaw, sysExists, err := r.readStateAccountLatestAsOf(common.SystemAccountAddress, parentBlock, r.headNum); err == nil && sysExists {
-		if sysEnv, err := DecodeStateAccountV2(sysRaw); err == nil {
+		if sysEnv, err := DecodeStateAccountV3(sysRaw); err == nil {
 			sysGen := sysEnv.AccountKVGeneration
 			for _, key := range tvmExecutionDPKeys {
 				if !isDerivedDPKey(key) {
@@ -829,7 +829,7 @@ func (r *PersistentHistoryReader) PrefetchBlockTraceAt(parentBlock uint64, block
 		if err != nil || !exists {
 			continue
 		}
-		env, err := DecodeStateAccountV2(raw)
+		env, err := DecodeStateAccountV3(raw)
 		if err != nil {
 			continue
 		}

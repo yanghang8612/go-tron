@@ -81,7 +81,7 @@ func TestJournalAccountLatestEnvelopeContainsSameAccountProto(t *testing.T) {
 		t.Fatalf("journal entries = %d, want 1", len(sdb.journal.entries))
 	}
 	change := requireAccountChangeEntry(t, sdb.journal.entries[0])
-	envelope, err := DecodeStateAccountV2(change.prevLatest)
+	envelope, err := DecodeStateAccountV3(change.prevLatest)
 	if err != nil {
 		t.Fatalf("decode previous account latest: %v", err)
 	}
@@ -438,7 +438,7 @@ func TestAccountScalarJournalHistoryEnabledKeepsFullPreimage(t *testing.T) {
 	if !bytes.Equal(change.prev, original) {
 		t.Fatal("history-enabled scalar write did not retain exact Account pre-image")
 	}
-	envelope, err := DecodeStateAccountV2(change.prevLatest)
+	envelope, err := DecodeStateAccountV3(change.prevLatest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -877,7 +877,7 @@ func TestAddAllowanceFinalRewardDomainChangeParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v4Envelope := encodeStateAccountV2Fields(stateAccountVersionV4, v4Core, EmptyKVRoot, v4Obj.accountKVGeneration, v4Obj.codeHash)
+	v4Envelope := encodeStateAccountV3Fields(stateAccountVersionV4, v4Core, EmptyKVRoot, v4Obj.accountKVGeneration, v4Obj.codeHash)
 	if isCanonicalFlatStateAccountV5(v4Envelope) {
 		t.Fatal("V4 envelope misclassified as canonical V5")
 	}

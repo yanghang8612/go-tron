@@ -212,7 +212,7 @@ func (r coldFallbackStateLatestReader) Code(hash tcommon.Hash) ([]byte, bool, er
 	return r.hot.Code(hash)
 }
 
-func decodeHotAccountEnvelope(latest hotStateLatestReader, addr tcommon.Address) (*StateAccountV2, bool, error) {
+func decodeHotAccountEnvelope(latest hotStateLatestReader, addr tcommon.Address) (*StateAccountV3, bool, error) {
 	if latest == nil {
 		return nil, false, errors.New("history latest reader: nil latest reader")
 	}
@@ -220,7 +220,7 @@ func decodeHotAccountEnvelope(latest hotStateLatestReader, addr tcommon.Address)
 	if err != nil || !ok {
 		return nil, false, err
 	}
-	envelope, err := DecodeStateAccountV2(data)
+	envelope, err := DecodeStateAccountV3(data)
 	if err != nil {
 		return nil, false, err
 	}

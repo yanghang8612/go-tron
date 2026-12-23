@@ -6716,7 +6716,7 @@ func (s *StateDB) encodeAccountLatestIntoJournalArena(obj *stateObject) ([]byte,
 	}
 	size := stateAccountV5EncodedSize(core, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
 	buf := s.journalLatestArena.alloc(size)
-	out := appendStateAccountV2Fields(buf[:0], StateAccountVersion, core, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
+	out := appendStateAccountV3Fields(buf[:0], StateAccountVersion, core, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
 	return out[:len(out):len(out)], true
 }
 
@@ -10571,7 +10571,7 @@ func appendAccountLatestObjectFromProto(dst []byte, obj *stateObject, accBytes [
 	if flatRoot {
 		accountKVRoot = EmptyKVRoot
 	}
-	return appendStateAccountV2Fields(dst, StateAccountVersion, accBytes, accountKVRoot, obj.accountKVGeneration, obj.codeHash)
+	return appendStateAccountV3Fields(dst, StateAccountVersion, accBytes, accountKVRoot, obj.accountKVGeneration, obj.codeHash)
 }
 
 // appendAccountLatestObjectPrepared encodes an uncached storage-core directly
@@ -12138,7 +12138,7 @@ func (s *StateDB) journalAccountPreimageWithMask(addr tcommon.Address, obj *stat
 		if err == nil && !obj.deleted && !obj.selfDestructed && !unpublishedSynth {
 			size := stateAccountV5EncodedSize(prev, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
 			buf := s.journalLatestArena.alloc(size)
-			prevLatest = appendStateAccountV2Fields(buf[:0], StateAccountVersion, prev, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
+			prevLatest = appendStateAccountV3Fields(buf[:0], StateAccountVersion, prev, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
 			prevLatest = prevLatest[:len(prevLatest):len(prevLatest)]
 		}
 		obj.invalidateAccountProto()

@@ -224,12 +224,12 @@ func (a *domainChangeBlockArena) appendAccountLatest(obj *stateObject, flatRoot 
 	size := stateAccountV5EncodedSize(accBytes, accountKVRoot, obj.accountKVGeneration, obj.codeHash)
 	if size > 2048 {
 		buf := make([]byte, 0, size)
-		buf = appendStateAccountV2Fields(buf, StateAccountVersion, accBytes, accountKVRoot, obj.accountKVGeneration, obj.codeHash)
+		buf = appendStateAccountV3Fields(buf, StateAccountVersion, accBytes, accountKVRoot, obj.accountKVGeneration, obj.codeHash)
 		return buf[:len(buf):len(buf)], true, 0, false, nil
 	}
 	a.ensureByteSpace(size)
 	start := len(a.byteSlab)
-	a.byteSlab = appendStateAccountV2Fields(a.byteSlab, StateAccountVersion, accBytes, accountKVRoot, obj.accountKVGeneration, obj.codeHash)
+	a.byteSlab = appendStateAccountV3Fields(a.byteSlab, StateAccountVersion, accBytes, accountKVRoot, obj.accountKVGeneration, obj.codeHash)
 	end := len(a.byteSlab)
 	return a.byteSlab[start:end:end], true, start, true, nil
 }

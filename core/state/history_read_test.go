@@ -466,7 +466,7 @@ func TestPersistentHistoryReaderLiveAccountSurfacesCorruptEnvelope(t *testing.T)
 func TestPersistentHistoryReaderLiveAccountSurfacesCorruptAccountProto(t *testing.T) {
 	db := ethrawdb.NewMemoryDatabase()
 	addr := testAddr(0x92)
-	envelope := &StateAccountV2{
+	envelope := &StateAccountV3{
 		Version:       StateAccountVersion,
 		AccountProto:  []byte{0x80},
 		AccountKVRoot: EmptyKVRoot,

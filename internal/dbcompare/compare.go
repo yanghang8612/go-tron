@@ -1953,7 +1953,7 @@ func compareContractJob(gtron ethdb.KeyValueStore, job contractComparisonJob) co
 	// TIP-2935 BlockHashHistory, or post-proposal-102 empty-code contracts) from cached
 	// Keccak256(code). When gtron already persisted CodeHash in ContractMetadata, or when
 	// Java itself left CodeHash empty, compare them directly without overwriting. Only
-	// project from StateAccountV2.CodeHash when Java has a non-empty CodeHash and gtron
+	// project from StateAccountV3.CodeHash when Java has a non-empty CodeHash and gtron
 	// has not materialized inline CodeHash (contracts synced before cacheContractCodeHash).
 	if len(got.CodeHash) == 0 && len(want.CodeHash) > 0 {
 		codeHash, accountOK, err := state.ReadCommittedAccountCodeHash(gtron, addr)
@@ -2288,7 +2288,7 @@ func (c *comparer) compareCode(gtron ethdb.KeyValueStore, java ethdb.KeyValueSto
 		if tcommon.IsSystemAccount(owner) {
 			return true, nil
 		}
-		env, err := state.DecodeStateAccountV2(value)
+		env, err := state.DecodeStateAccountV3(value)
 		if err != nil {
 			return false, err
 		}

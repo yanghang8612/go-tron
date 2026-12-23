@@ -1314,7 +1314,7 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 							if fields, err := splitStateAccountV3(item.prevLatest); err == nil {
 								size := stateAccountV5EncodedSize(fields.accountProto, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
 								buf := s.journalLatestArena.alloc(size)
-								out := appendStateAccountV2Fields(buf[:0], StateAccountVersion, fields.accountProto, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
+								out := appendStateAccountV3Fields(buf[:0], StateAccountVersion, fields.accountProto, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
 								item.prevLatest = out[:len(out):len(out)]
 							}
 						}

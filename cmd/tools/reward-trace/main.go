@@ -484,7 +484,7 @@ func main() {
 		voters, contractVoters := 0, 0
 		var total int64
 		err := stateDB.IterateAccountLatest(nil, func(owner tcommon.Address, value []byte) (bool, error) {
-			env, derr := state.DecodeStateAccountV2(value)
+			env, derr := state.DecodeStateAccountV3(value)
 			if derr != nil {
 				return true, nil
 			}
@@ -517,7 +517,7 @@ func main() {
 	if *tallyAudit {
 		sum := make(map[tcommon.Address]int64)
 		err := stateDB.IterateAccountLatest(nil, func(owner tcommon.Address, value []byte) (bool, error) {
-			env, derr := state.DecodeStateAccountV2(value)
+			env, derr := state.DecodeStateAccountV3(value)
 			if derr != nil {
 				return true, nil
 			}

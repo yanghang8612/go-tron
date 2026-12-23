@@ -36,13 +36,13 @@ func ReadCommittedContractMetadataBytes(db ethdb.KeyValueReader, addr tcommon.Ad
 // ReadCommittedAccountCodeHash reads the code-hash edge stored in the flat
 // account envelope without hydrating a StateDB. Contract metadata comparison
 // uses this because java-tron keeps code_hash in SmartContract while go-tron
-// keeps it in StateAccountV2 and stores bytecode by hash.
+// keeps it in StateAccountV3 and stores bytecode by hash.
 func ReadCommittedAccountCodeHash(db ethdb.KeyValueReader, addr tcommon.Address) (tcommon.Hash, bool, error) {
 	raw, ok, err := rawdb.ReadStateAccountLatest(db, addr)
 	if err != nil || !ok {
 		return tcommon.Hash{}, ok, err
 	}
-	envelope, err := DecodeStateAccountV2(raw)
+	envelope, err := DecodeStateAccountV3(raw)
 	if err != nil {
 		return tcommon.Hash{}, true, err
 	}

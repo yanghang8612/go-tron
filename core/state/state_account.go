@@ -37,10 +37,6 @@ type StateAccountV3 struct {
 	CodeHash            tcommon.Hash
 }
 
-// StateAccountV2 remains a source-compatibility alias while callers are moved
-// to the v3 name. It does not imply v2 disk compatibility.
-type StateAccountV2 = StateAccountV3
-
 // Encode serializes the fixed envelope schema directly into one exact-sized
 // RLP allocation rather than using reflection for every dirty account.
 func (v *StateAccountV3) Encode() ([]byte, error) {
@@ -48,14 +44,14 @@ func (v *StateAccountV3) Encode() ([]byte, error) {
 		// RLP's default nil encoding for a pointer-to-struct is an empty list.
 		return []byte{0xc0}, nil
 	}
-	return encodeStateAccountV2Fields(v.Version, v.AccountProto, v.AccountKVRoot, v.AccountKVGeneration, v.CodeHash), nil
+	return encodeStateAccountV3Fields(v.Version, v.AccountProto, v.AccountKVRoot, v.AccountKVGeneration, v.CodeHash), nil
 }
 
-func encodeStateAccountV2Fields(version uint64, accountProto []byte, accountKVRoot tcommon.Hash, accountKVGeneration uint64, codeHash tcommon.Hash) []byte {
-	return appendStateAccountV2Fields(nil, version, accountProto, accountKVRoot, accountKVGeneration, codeHash)
+func encodeStateAccountV3Fields(version uint64, accountProto []byte, accountKVRoot tcommon.Hash, accountKVGeneration uint64, codeHash tcommon.Hash) []byte {
+	return appendStateAccountV3Fields(nil, version, accountProto, accountKVRoot, accountKVGeneration, codeHash)
 }
 
-func stateAccountV2ContentSize(version uint64, accountProto []byte, accountKVGeneration uint64) int {
+func stateAccountV3ContentSize(version uint64, accountProto []byte, accountKVGeneration uint64) int {
 	return rlp.IntSize(version) +
 		rlpBytesSize(accountProto) +
 		1 + tcommon.HashLength +
@@ -63,20 +59,20 @@ func stateAccountV2ContentSize(version uint64, accountProto []byte, accountKVGen
 		1 + tcommon.HashLength
 }
 
-func stateAccountV2EncodedSize(version uint64, accountProto []byte, accountKVGeneration uint64) int {
-	return int(rlp.ListSize(uint64(stateAccountV2ContentSize(version, accountProto, accountKVGeneration))))
+func stateAccountV3EncodedSize(version uint64, accountProto []byte, accountKVGeneration uint64) int {
+	return int(rlp.ListSize(uint64(stateAccountV3ContentSize(version, accountProto, accountKVGeneration))))
 }
 
-// stateAccountV2EncodedSizeFromProtoSize is the allocation-free size path used
+// stateAccountV3EncodedSizeFromProtoSize is the allocation-free size path used
 // before a storage-core protobuf is appended directly into its final envelope.
 // A one-byte RLP string depends on the byte value itself; callers handle that
 // degenerate protobuf size through the ordinary byte-slice path.
-func stateAccountV2EncodedSizeFromProtoSize(version uint64, accountProtoSize int, accountKVGeneration uint64) int {
-	contentSize := stateAccountV2ContentSizeFromProtoSize(version, accountProtoSize, accountKVGeneration)
+func stateAccountV3EncodedSizeFromProtoSize(version uint64, accountProtoSize int, accountKVGeneration uint64) int {
+	contentSize := stateAccountV3ContentSizeFromProtoSize(version, accountProtoSize, accountKVGeneration)
 	return int(rlp.ListSize(uint64(contentSize)))
 }
 
-func stateAccountV2ContentSizeFromProtoSize(version uint64, accountProtoSize int, accountKVGeneration uint64) int {
+func stateAccountV3ContentSizeFromProtoSize(version uint64, accountProtoSize int, accountKVGeneration uint64) int {
 	return rlp.IntSize(version) +
 		rlpBytesSizeFromNonUnitLength(accountProtoSize) +
 		1 + tcommon.HashLength +
@@ -91,11 +87,11 @@ func rlpBytesSizeFromNonUnitLength(size int) int {
 	return 1 + encodedSizeLen(size) + size
 }
 
-// appendStateAccountV2StorageCorePrefix appends the envelope through the RLP
+// appendStateAccountV3StorageCorePrefix appends the envelope through the RLP
 // byte-string header for an account protobuf of accountProtoSize. The caller
 // appends exactly that many protobuf bytes and then the trailer below.
-func appendStateAccountV2StorageCorePrefix(dst []byte, version uint64, accountProtoSize int, accountKVGeneration uint64) []byte {
-	contentSize := stateAccountV2ContentSizeFromProtoSize(version, accountProtoSize, accountKVGeneration)
+func appendStateAccountV3StorageCorePrefix(dst []byte, version uint64, accountProtoSize int, accountKVGeneration uint64) []byte {
+	contentSize := stateAccountV3ContentSizeFromProtoSize(version, accountProtoSize, accountKVGeneration)
 	encodedSize := int(rlp.ListSize(uint64(contentSize)))
 	if cap(dst)-len(dst) < encodedSize {
 		grown := make([]byte, len(dst), len(dst)+encodedSize)
@@ -107,7 +103,7 @@ func appendStateAccountV2StorageCorePrefix(dst []byte, version uint64, accountPr
 	return appendRLPSize(dst, 0x80, 0xb7, accountProtoSize)
 }
 
-func appendStateAccountV2StorageCoreTrailer(dst []byte, accountKVRoot tcommon.Hash, accountKVGeneration uint64, codeHash tcommon.Hash) []byte {
+func appendStateAccountV3StorageCoreTrailer(dst []byte, accountKVRoot tcommon.Hash, accountKVGeneration uint64, codeHash tcommon.Hash) []byte {
 	dst = append(dst, 0x80+tcommon.HashLength)
 	dst = append(dst, accountKVRoot[:]...)
 	dst = rlp.AppendUint64(dst, accountKVGeneration)
@@ -115,11 +111,11 @@ func appendStateAccountV2StorageCoreTrailer(dst []byte, accountKVRoot tcommon.Ha
 	return append(dst, codeHash[:]...)
 }
 
-func appendStateAccountV2Fields(dst []byte, version uint64, accountProto []byte, accountKVRoot tcommon.Hash, accountKVGeneration uint64, codeHash tcommon.Hash) []byte {
+func appendStateAccountV3Fields(dst []byte, version uint64, accountProto []byte, accountKVRoot tcommon.Hash, accountKVGeneration uint64, codeHash tcommon.Hash) []byte {
 	if version == StateAccountVersion {
 		return appendStateAccountV5Fields(dst, accountProto, accountKVRoot, accountKVGeneration, codeHash)
 	}
-	contentSize := stateAccountV2ContentSize(version, accountProto, accountKVGeneration)
+	contentSize := stateAccountV3ContentSize(version, accountProto, accountKVGeneration)
 	encodedSize := int(rlp.ListSize(uint64(contentSize)))
 	if cap(dst)-len(dst) < encodedSize {
 		grown := make([]byte, len(dst), len(dst)+encodedSize)
@@ -129,7 +125,7 @@ func appendStateAccountV2Fields(dst []byte, version uint64, accountProto []byte,
 	dst = appendRLPSize(dst, 0xc0, 0xf7, contentSize)
 	dst = rlp.AppendUint64(dst, version)
 	dst = appendRLPBytes(dst, accountProto)
-	return appendStateAccountV2StorageCoreTrailer(dst, accountKVRoot, accountKVGeneration, codeHash)
+	return appendStateAccountV3StorageCoreTrailer(dst, accountKVRoot, accountKVGeneration, codeHash)
 }
 
 func rlpBytesSize(value []byte) int {
@@ -280,9 +276,4 @@ func decodeStateAccountV3Into(data []byte, dst *StateAccountV3) error {
 	copy(dst.AccountKVRoot[:], fields.accountKVRoot)
 	copy(dst.CodeHash[:], fields.codeHash)
 	return nil
-}
-
-// DecodeStateAccountV2 is the source-compatible name for the strict v3 reader.
-func DecodeStateAccountV2(data []byte) (*StateAccountV2, error) {
-	return DecodeStateAccountV3(data)
 }

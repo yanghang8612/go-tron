@@ -419,40 +419,11 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 	targetHash := targetBlock.Hash()
 
 	if existing, ok, err := ReadAsOfOverlayMeta(cfg.OverlayDB); err == nil && ok && existing.Complete &&
+		existing.Version == 2 &&
 		existing.TargetHeight == cfg.TargetHeight &&
 		existing.TargetBlockHash == targetHash.Hex() &&
 		existing.BaseHeadHeight == baseHeadNum &&
 		existing.BaseHeadHash == baseHeadHash.Hex() {
-		if existing.Version < 2 {
-			revertedView := NewOverlayKV(cfg.OverlayDB, cfg.BaseChainData)
-			revertedState, err := state.New(tcommon.Hash{}, state.NewDatabase(rawdb.WrapKeyValueStore(revertedView)))
-			if err != nil {
-				return nil, fmt.Errorf("as-of overlay: open reverted state for v2 upgrade: %w", err)
-			}
-			dp := state.LoadDynamicProperties(revertedView, revertedState)
-			patchBatch := cfg.OverlayDB.NewBatch()
-			w := overlayDirectWriter{batch: patchBatch}
-			if err := reconstructHistoryBlockHashAtHeight(w, revertedView, cfg.ChainDB, dp, cfg.TargetHeight, logf); err != nil {
-				patchBatch.Close()
-				return nil, fmt.Errorf("as-of overlay: upgrade v1->v2 TIP-2935 slots: %w", err)
-			}
-			if err := patchBatch.Write(); err != nil {
-				patchBatch.Close()
-				return nil, fmt.Errorf("as-of overlay: write v2 upgrade batch: %w", err)
-			}
-			patchBatch.Close()
-			existing.Version = 2
-			rawMeta, err := json.Marshal(existing)
-			if err != nil {
-				return nil, err
-			}
-			if err := cfg.OverlayDB.Put(overlayMetaKey, rawMeta); err != nil {
-				return nil, fmt.Errorf("as-of overlay: persist v2 meta sentinel: %w", err)
-			}
-			if err := cfg.OverlayDB.SyncKeyValue(); err != nil {
-				return nil, fmt.Errorf("as-of overlay: sync v2 overlay: %w", err)
-			}
-		}
 		logf("reusing completed as-of overlay v%d target=%d base_head=%d keys=%d", existing.Version, existing.TargetHeight, existing.BaseHeadHeight, existing.OverlayKeys)
 		return existing, nil
 	}

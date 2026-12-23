@@ -107,7 +107,7 @@ func TestLoadedAccountProtoReusedThenBoundedAtCommit(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("read source envelope: ok=%v err=%v", ok, err)
 	}
-	envelope, err := DecodeStateAccountV2(raw)
+	envelope, err := DecodeStateAccountV3(raw)
 	if err != nil {
 		t.Fatalf("decode source envelope: %v", err)
 	}

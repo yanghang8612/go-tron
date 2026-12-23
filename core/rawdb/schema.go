@@ -532,7 +532,7 @@ var (
 
 	// stateKVLatestPrefix is the Erigon-style physical latest-state table for
 	// generic account KV. CommitmentDomain folds these rows into the internal
-	// full-state root; StateAccountV2 only carries the current generation and
+	// full-state root; StateAccountV3 only carries the current generation and
 	// the retained EmptyKVRoot compatibility field. The table is prefix-iterable
 	// for domain iteration and prefix deletion.
 	//
@@ -544,11 +544,11 @@ var (
 
 	// stateAccountLatestPrefix is the Erigon-style flat account latest
 	// domain. Values are opaque to rawdb; state.StateDB stores its internal
-	// StateAccountV2 envelope here so account reads no longer require
+	// StateAccountV3 envelope here so account reads no longer require
 	// resolving the account MPT in latest-mode sync.
 	//
 	// Key:   state-account-latest-v1- || owner AccountID20
-	// Value: state.StateAccountV2 RLP bytes
+	// Value: state.StateAccountV3 RLP bytes
 	stateAccountLatestPrefix = []byte("state-account-latest-v1-")
 
 	// stateCodePrefix is the content-addressed TVM bytecode domain.

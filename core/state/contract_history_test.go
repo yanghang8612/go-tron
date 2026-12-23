@@ -418,7 +418,7 @@ func TestContractAtUsesHistoricalAccountKVGeneration(t *testing.T) {
 
 func mustContractHistoryAccountEnvelope(t *testing.T, generation uint64) []byte {
 	t.Helper()
-	envelope := &StateAccountV2{
+	envelope := &StateAccountV3{
 		Version:             StateAccountVersion,
 		AccountKVRoot:       EmptyKVRoot,
 		AccountKVGeneration: generation,

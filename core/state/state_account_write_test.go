@@ -32,7 +32,7 @@ func TestAppendAccountLatestObjectPreparedOwnsProtoInFinalArena(t *testing.T) {
 	if err != nil || !exists {
 		t.Fatalf("append: exists=%v err=%v", exists, err)
 	}
-	want := appendStateAccountV2Fields(nil, StateAccountVersion, wantProto, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
+	want := appendStateAccountV3Fields(nil, StateAccountVersion, wantProto, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
 	if !bytes.Equal(got, want) {
 		t.Fatalf("prepared envelope = %x, want %x", got, want)
 	}
@@ -61,7 +61,7 @@ func TestAppendAccountLatestObjectPreparedMinimumV4Core(t *testing.T) {
 	if err != nil || !exists {
 		t.Fatalf("append fallback: exists=%v err=%v", exists, err)
 	}
-	want := appendStateAccountV2Fields(nil, StateAccountVersion, wantProto, EmptyKVRoot, 0, obj.codeHash)
+	want := appendStateAccountV3Fields(nil, StateAccountVersion, wantProto, EmptyKVRoot, 0, obj.codeHash)
 	if !bytes.Equal(got, want) {
 		t.Fatalf("one-byte envelope = %x, want %x", got, want)
 	}
@@ -84,9 +84,9 @@ func TestCommitWritesV2Envelope(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("account latest: ok=%v err=%v", ok, err)
 	}
-	v, err := DecodeStateAccountV2(raw)
+	v, err := DecodeStateAccountV3(raw)
 	if err != nil {
-		t.Fatalf("account latest value is not a StateAccountV2 envelope: %v", err)
+		t.Fatalf("account latest value is not a StateAccountV3 envelope: %v", err)
 	}
 	if v.Version != StateAccountVersion {
 		t.Fatalf("version = %d", v.Version)
