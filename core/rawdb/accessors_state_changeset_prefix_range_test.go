@@ -229,3 +229,105 @@ func TestReadFirstStateDomainChangesByPrefixAndDomainsStopsAtEarliestBlock(t *te
 		t.Fatalf("decoded blocks with skipKey = %v, want only block 11 (1x)", spySkip.iterBlocks)
 	}
 }
+
+func TestReadFirstStateDomainChangesByPrefixDeduplicatesSharedBlocksAndUsesSolidPostingCache(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	owner := common.Address{0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	other := common.Address{0x41, 0x99}
+
+	// Pack 10 keys for owner + 20 noise rows for other into block 5 (plus block 6).
+	writePackedBlock := func(b uint64, startTx uint64) uint64 {
+		tx := startTx
+		changes := make([]*StateDomainChange, 0, 30)
+		for i := 0; i < 20; i++ {
+			changes = append(changes, &StateDomainChange{
+				BlockNum: b, TxNum: tx, Seq: uint64(len(changes) + 1),
+				FlatDomain: StateFlatDomainKVLatest, Owner: other, Generation: 0,
+				Domain: kvdomains.ContractStorage, Key: []byte{byte(i)}, PrevExists: true, Prev: []byte{byte(b)},
+			})
+			tx++
+		}
+		for i := 0; i < 10; i++ {
+			changes = append(changes, &StateDomainChange{
+				BlockNum: b, TxNum: tx, Seq: uint64(len(changes) + 1),
+				FlatDomain: StateFlatDomainKVLatest, Owner: owner, Generation: 0,
+				Domain: kvdomains.SystemDelegation, Key: []byte{'d', '/', byte('a' + i)}, PrevExists: true, Prev: []byte{byte(b), byte(i)},
+			})
+			tx++
+		}
+		if err := WriteStateDomainChangeBlockRows(db, changes); err != nil {
+			t.Fatalf("WriteStateDomainChangeBlockRows(%d): %v", b, err)
+		}
+		for _, ch := range changes {
+			if err := WriteStateDomainChangePostingIndex(db, ch); err != nil {
+				t.Fatalf("WriteStateDomainChangePostingIndex(%d): %v", b, err)
+			}
+		}
+		if err := WriteStateTxRange(db, b, common.Hash{byte(b)}, startTx, tx-1); err != nil {
+			t.Fatalf("WriteStateTxRange(%d): %v", b, err)
+		}
+		return tx
+	}
+
+	nextTx := writePackedBlock(5, 100)
+	endTx6 := writePackedBlock(6, nextTx) - 1
+
+	// Add a seq>0 repair row on block 5 overriding key d/a (seq=21).
+	repair := &StateDomainChange{
+		BlockNum: 5, TxNum: 120, Seq: 21,
+		FlatDomain: StateFlatDomainKVLatest, Owner: owner, Generation: 0,
+		Domain: kvdomains.SystemDelegation, Key: []byte("d/a"), PrevExists: true, Prev: []byte("repaired"),
+	}
+	if err := WriteStateDomainChangeRow(db, repair); err != nil {
+		t.Fatalf("WriteStateDomainChangeRow(repair): %v", err)
+	}
+
+	// All 10 keys share block 5: block 5 MUST be decoded ONCE (not 10x), and block 6 NEVER decoded!
+	spy := &blockChangeDecodeSpyDB{Database: db}
+	got, err := ReadFirstStateDomainChangesByPrefixBlockRangeContext(
+		context.Background(), spy, 4, 6, 99, endTx6, owner, 0, kvdomains.SystemDelegation, []byte("d/"), nil,
+	)
+	if err != nil {
+		t.Fatalf("ReadFirstStateDomainChangesByPrefixBlockRangeContext: %v", err)
+	}
+	if len(got) != 10 {
+		t.Fatalf("got %d keys, want 10", len(got))
+	}
+	if !bytes.Equal(got["d/a"].Prev, []byte("repaired")) {
+		t.Fatalf("d/a prev = %q, want repaired", got["d/a"].Prev)
+	}
+	if spy.iterBlocks[5] != 1 || spy.iterBlocks[6] != 0 {
+		t.Fatalf("decoded blocks = %v, want block 5 decoded 1x and block 6 decoded 0x", spy.iterBlocks)
+	}
+
+	// With solidPosting hot cache: 2nd identical query MUST decode 0 blocks!
+	hotCache := NewStateHistoryHotTailCache()
+	spy2 := &blockChangeDecodeSpyDB{Database: db}
+	pinned := &pinnedTestHistoryView{StateKVHistoryReader: spy2}
+	view := WithStateHistoryQueryTailCacheWithHotCache(context.Background(), pinned, hotCache, 6)
+	got1, err := ReadFirstStateDomainChangesByPrefixBlockRangeContext(
+		context.Background(), view, 4, 6, 99, endTx6, owner, 0, kvdomains.SystemDelegation, []byte("d/"), nil,
+	)
+	if err != nil || len(got1) != 10 {
+		t.Fatalf("hotCache pass 1: len=%d err=%v", len(got1), err)
+	}
+	if spy2.iterBlocks[5] != 1 {
+		t.Fatalf("hotCache pass 1 decoded block 5 %d times, want 1", spy2.iterBlocks[5])
+	}
+	spy2.iterBlocks = make(map[uint64]int)
+	got2, err := ReadFirstStateDomainChangesByPrefixBlockRangeContext(
+		context.Background(), view, 4, 6, 99, endTx6, owner, 0, kvdomains.SystemDelegation, []byte("d/"), nil,
+	)
+	if err != nil || len(got2) != 10 || !bytes.Equal(got2["d/a"].Prev, []byte("repaired")) {
+		t.Fatalf("hotCache pass 2: len=%d err=%v", len(got2), err)
+	}
+	if len(spy2.iterBlocks) != 0 {
+		t.Fatalf("hotCache pass 2 decoded blocks %v, want 0 (100%% solidPosting hit)", spy2.iterBlocks)
+	}
+}
+
+type pinnedTestHistoryView struct {
+	StateKVHistoryReader
+}
+
+func (*pinnedTestHistoryView) IsPinnedKeyValueView() bool { return true }

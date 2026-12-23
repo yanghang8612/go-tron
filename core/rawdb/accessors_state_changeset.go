@@ -2032,9 +2032,11 @@ func firstStateDomainChangeInPostingRangeContext(
 		first           *StateDomainChange
 		skippedTxWindow bool
 		candidateBuf    = make([]byte, 0, len(latestKey)+16)
+		scratch         StateDomainChange
+		seq0Buf         []byte
 	)
 	err := iterateStateChangePostingCandidatesContext(ctx, db, latestKey, startBlock, endBlock, func(blockNum uint64) (bool, error) {
-		if err := IterateStateDomainChangesContext(ctx, db, blockNum, func(change *StateDomainChange) (bool, error) {
+		if err := iterateStateDomainChangesForOwnerInBlockContext(ctx, db, blockNum, owner, &scratch, &seq0Buf, func(change *StateDomainChange) (bool, error) {
 			var keyErr error
 			candidateBuf, keyErr = appendStateDomainChangeLatestKey(candidateBuf[:0], change)
 			if keyErr != nil {
@@ -2649,6 +2651,17 @@ func ReadFirstStateDomainChangesByPrefixBlockRangeContext(
 		headerLen := len(StateKVLatestCommitmentKey(owner, generation, domain, nil))
 		latestPrefix := StateKVLatestCommitmentKey(owner, generation, domain, prefix)
 		directoryPrefix := append(append([]byte(nil), stateChangeKeyDirectoryPrefix...), latestPrefix...)
+		batch := make([]indexedStateKVEntry, 0, 64)
+		flushBatch := func() error {
+			if len(batch) == 0 {
+				return nil
+			}
+			err := readFirstIndexedStateKVEntriesBatch(ctx, db, fromBlock, indexedHead, targetTxNum, headTxNum, owner, generation, batch, func(_ indexedStateKVEntry, hit *StateDomainChange) {
+				recordOwned(hit)
+			})
+			batch = batch[:0]
+			return err
+		}
 		it := db.NewIterator(directoryPrefix, nil)
 		for it.Next() {
 			if err := ctx.Err(); err != nil {
@@ -2667,24 +2680,25 @@ func ReadFirstStateDomainChangesByPrefixBlockRangeContext(
 			if skipKey != nil && skipKey(logicalKey) {
 				continue
 			}
-			latestKeyCopy := append([]byte(nil), latestKey...)
-			logicalKeyCopy := append([]byte(nil), logicalKey...)
-			found, _, err := firstStateDomainChangeInPostingRangeContext(
-				ctx, db, latestKeyCopy, fromBlock, indexedHead, targetTxNum, headTxNum,
-				StateFlatDomainKVLatest, owner, generation, domain, logicalKeyCopy,
-			)
-			if err != nil {
-				it.Release()
-				return nil, err
-			}
-			if found != nil {
-				recordOwned(found)
+			batch = append(batch, indexedStateKVEntry{
+				domain:    domain,
+				rawKey:    append([]byte(nil), logicalKey...),
+				latestKey: append([]byte(nil), latestKey...),
+			})
+			if len(batch) >= indexedPrefixBatchLimit {
+				if err := flushBatch(); err != nil {
+					it.Release()
+					return nil, err
+				}
 			}
 		}
 		iterErr := it.Error()
 		it.Release()
 		if iterErr != nil {
 			return nil, iterErr
+		}
+		if err := flushBatch(); err != nil {
+			return nil, err
 		}
 	}
 
@@ -2811,7 +2825,23 @@ func ReadFirstStateDomainChangesByDomainsBlockRangeContext(
 	}
 
 	if fromBlock <= indexedHead {
+		batch := make([]indexedStateKVEntry, 0, 64)
+		flushBatch := func() error {
+			if len(batch) == 0 {
+				return nil
+			}
+			err := readFirstIndexedStateKVEntriesBatch(ctx, db, fromBlock, indexedHead, targetTxNum, headTxNum, owner, generation, batch, func(_ indexedStateKVEntry, hit *StateDomainChange) {
+				record(hit, false)
+			})
+			batch = batch[:0]
+			return err
+		}
+		seenDomain := make(map[kvdomains.KVDomain]struct{}, len(domains))
 		for _, domain := range domains {
+			if _, dup := seenDomain[domain]; dup {
+				continue
+			}
+			seenDomain[domain] = struct{}{}
 			headerPrefix := StateKVLatestCommitmentKey(owner, generation, domain, nil)
 			headerLen := len(headerPrefix)
 			directoryPrefix := append(append([]byte(nil), stateChangeKeyDirectoryPrefix...), headerPrefix...)
@@ -2833,18 +2863,16 @@ func ReadFirstStateDomainChangesByDomainsBlockRangeContext(
 				if skipKey != nil && skipKey(domain, logicalKey) {
 					continue
 				}
-				latestKeyCopy := append([]byte(nil), latestKey...)
-				logicalKeyCopy := append([]byte(nil), logicalKey...)
-				found, _, err := firstStateDomainChangeInPostingRangeContext(
-					ctx, db, latestKeyCopy, fromBlock, indexedHead, targetTxNum, headTxNum,
-					StateFlatDomainKVLatest, owner, generation, domain, logicalKeyCopy,
-				)
-				if err != nil {
-					it.Release()
-					return nil, err
-				}
-				if found != nil {
-					record(found, false)
+				batch = append(batch, indexedStateKVEntry{
+					domain:    domain,
+					rawKey:    append([]byte(nil), logicalKey...),
+					latestKey: append([]byte(nil), latestKey...),
+				})
+				if len(batch) >= indexedPrefixBatchLimit {
+					if err := flushBatch(); err != nil {
+						it.Release()
+						return nil, err
+					}
 				}
 			}
 			iterErr := it.Error()
@@ -2852,6 +2880,9 @@ func ReadFirstStateDomainChangesByDomainsBlockRangeContext(
 			if iterErr != nil {
 				return nil, iterErr
 			}
+		}
+		if err := flushBatch(); err != nil {
+			return nil, err
 		}
 	}
 
