@@ -2,6 +2,7 @@ package snapshots
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"strings"
@@ -48,29 +49,31 @@ func eventLogV4BuildRegressionRows() []EventLog {
 
 func TestEventLogV4BuildPostingAndTopicStorageMatchesBaseline(t *testing.T) {
 	rows := eventLogV4BuildRegressionRows()
+	resolver := newTestEventLogTxHashResolver(rows)
+	var baseRef, baseIndex SegmentRef
 	for _, workers := range []int{1, 4} {
 		dir := t.TempDir()
-		ref, err := buildEventLogV4SegmentFromReaderWorkers(eventLogRowsReader{rows: rows}, dir, "", 1, 9, workers)
+		ref, index, err := buildEventLogV8PairFromReaderWorkers(eventLogRowsReader{rows: rows}, dir, 1, 9, workers)
 		if err != nil {
 			t.Fatal(err)
 		}
-		index, err := writeFreshEventLogV4Index(dir, ref, "")
-		if err != nil {
+		if workers == 1 {
+			baseRef, baseIndex = ref, index
+		} else if ref.Size != baseRef.Size || ref.Checksum != baseRef.Checksum || index.Size != baseIndex.Size || index.Checksum != baseIndex.Checksum {
+			t.Fatalf("workers=%d output diverged: ref=%+v base=%+v index=%+v baseIndex=%+v", workers, ref, baseRef, index, baseIndex)
+		}
+		if err := CheckEventLogSegment(dir, ref); err != nil {
 			t.Fatal(err)
 		}
-		// Main bytes retain the original V4 baseline; index uses adaptive key-block compression.
-		if ref.Size != 11284 || ref.Checksum != "sha256:2d965be82d67c946b76561eb98d01be9c722f402cb3011fd4b135887ebc9cdc9" {
-			t.Fatalf("workers=%d main output changed: %+v", workers, ref)
-		}
-		if index.Size != 842 || index.Checksum != "sha256:d193f6b96c778988e9f56c5b712b172cb0d9b04df14775d748c3f23e8c2e47dd" {
-			t.Fatalf("workers=%d index output changed: %+v", workers, index)
+		if err := CheckEventLogIndexSegment(dir, index); err != nil {
+			t.Fatal(err)
 		}
 		seg, err := OpenEventLogSegment(dir, ref)
 		if err != nil {
 			t.Fatal(err)
 		}
 		seen := 0
-		if err := seg.IterateLogs(1, 9, EventLogFilter{}, func(got EventLog) (bool, error) {
+		if err := seg.IterateLogsWithResolver(context.Background(), 1, 9, EventLogFilter{}, resolver, func(got EventLog) (bool, error) {
 			want := rows[seen]
 			if got.BlockNum != want.BlockNum || got.TxIndex != want.TxIndex || got.LogIndex != want.LogIndex || got.TxHash != want.TxHash || got.BlockHash != want.BlockHash || got.Address != want.Address || !proto.Equal(got.Log, want.Log) {
 				t.Fatalf("row %d differs", seen)
@@ -93,7 +96,7 @@ func TestEventLogV4BuildPostingAndTopicStorageMatchesBaseline(t *testing.T) {
 		if wantFiltered == 0 {
 			t.Fatal("filter fixture has no matching rows")
 		}
-		if err := seg.IterateLogs(1, 9, filter, func(EventLog) (bool, error) { gotFiltered++; return true, nil }); err != nil {
+		if err := seg.IterateLogsWithResolver(context.Background(), 1, 9, filter, resolver, func(EventLog) (bool, error) { gotFiltered++; return true, nil }); err != nil {
 			t.Fatal(err)
 		}
 		if gotFiltered != wantFiltered {
@@ -141,7 +144,7 @@ func TestEventLogV4BuildRetainsSecondPassSourceChecks(t *testing.T) {
 		change     func([]EventLog) []EventLog
 	}{
 		{name: "fewer rows", want: "source changed between passes", change: func(rows []EventLog) []EventLog { return rows[:1] }},
-		{name: "missing dictionary", want: "missing V4 topic dictionary entry", change: func(rows []EventLog) []EventLog {
+		{name: "missing dictionary", want: "missing V8 topic dictionary entry", change: func(rows []EventLog) []EventLog {
 			changed := append([]EventLog(nil), rows...)
 			copyLog := proto.Clone(rows[1].Log).(*corepb.TransactionInfo_Log)
 			copyLog.Topics[0] = bytes.Repeat([]byte{0xee}, common.HashLength)
@@ -151,7 +154,7 @@ func TestEventLogV4BuildRetainsSecondPassSourceChecks(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := &eventLogV4SecondPassReader{rows: rows, change: tc.change}
-			_, err := buildEventLogV4SegmentFromReaderWorkers(reader, t.TempDir(), "", 1, 9, 1)
+			_, _, err := buildEventLogV8PairFromReaderWorkers(reader, t.TempDir(), 1, 9, 1)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got %v, want %q", err, tc.want)
 			}
@@ -159,7 +162,7 @@ func TestEventLogV4BuildRetainsSecondPassSourceChecks(t *testing.T) {
 	}
 	boom := errors.New("injected second-pass source error")
 	reader := &eventLogV4SecondPassReader{rows: rows, fail: boom}
-	_, err := buildEventLogV4SegmentFromReaderWorkers(reader, t.TempDir(), "", 1, 9, 1)
+	_, _, err := buildEventLogV8PairFromReaderWorkers(reader, t.TempDir(), 1, 9, 1)
 	if !errors.Is(err, boom) {
 		t.Fatalf("got %v, want source error", err)
 	}
@@ -167,6 +170,7 @@ func TestEventLogV4BuildRetainsSecondPassSourceChecks(t *testing.T) {
 
 func TestEventLogV4BuildSecondPassKeyOmissionMatchesBaseline(t *testing.T) {
 	rows := eventLogV4BuildRegressionRows()[:2]
+	dir := t.TempDir()
 	reader := &eventLogV4SecondPassReader{rows: rows, change: func(rows []EventLog) []EventLog {
 		changed := append([]EventLog(nil), rows...)
 		changed[1].Address = rows[0].Address
@@ -176,12 +180,9 @@ func TestEventLogV4BuildSecondPassKeyOmissionMatchesBaseline(t *testing.T) {
 		changed[1].Log = copyLog
 		return changed
 	}}
-	ref, err := buildEventLogV4SegmentFromReaderWorkers(reader, t.TempDir(), "", 1, 9, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// HEAD writer omitted the address/topic keys that disappeared in pass two.
-	if ref.Size != 609 || ref.Checksum != "sha256:48a6d0ca785c5d28dfaaac585b953e6526494bb5a64e87241c8926d95200aee9" {
-		t.Fatalf("second-pass key omission changed output: %+v", ref)
+	// V8 Lookup V5 fails closed if pass-two drops topics seen in pass-one.
+	_, _, err := buildEventLogV8PairFromReaderWorkers(reader, dir, 1, 9, 1)
+	if err == nil || !strings.Contains(err.Error(), "has no postings") {
+		t.Fatalf("second-pass key omission err = %v, want fail-closed missing-postings error", err)
 	}
 }

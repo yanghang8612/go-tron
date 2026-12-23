@@ -52,7 +52,7 @@ func BenchmarkColdEventDecode(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				ref, err := BuildEventLogV4SegmentFromChain(chain, filepath.Join(root, fmt.Sprint(i)), "", 1, 64)
+				ref, err := BuildEventLogSegmentFromChain(chain, filepath.Join(root, fmt.Sprint(i)), "", 1, 64)
 				if err != nil {
 					b.Fatal(err)
 				}

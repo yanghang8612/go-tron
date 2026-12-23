@@ -275,14 +275,8 @@ type Config struct {
 	// existing chronological V6 state-domain-change segments into key-clustered
 	// self-indexed V7 (.seg gtkcseg1) + V13 (.kv gtsdckv1 v13) pairs.
 	UpgradeHistoryV7 bool
-	// EventLogVersion selects the main event-log writer. Zero/2 retains the
-	// legacy V2 writer; 4 writes topic-deduplicated dictionary/framed segments;
-	// 5 writes compressed row/lookup segments with V3 filter indexes; 8 writes
-	// txDict-free V8 segments hydrated via EventLogTxHashResolver.
-	EventLogVersion uint32
 	// EventLogTxHashResolver resolves canonical transaction hashes from local
-	// chain block bodies when background event-log compaction upgrades pre-V8
-	// segments into txDict-free V8 segments.
+	// chain block bodies when reading txDict-free V8 event-log segments.
 	EventLogTxHashResolver EventLogTxHashResolver
 	// ColdChainVerificationCache carries the exact locally built event-log and
 	// index pair into the chain-freezer lifecycle's semantic-proof cache. Only
@@ -1782,9 +1776,9 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	buildDerivedSidecars, buildEventLogs := false, false
 	var chainDB *rawdb.ChainDB
 	var displacedEventAll []SegmentRef
-	var displacedEventProofs []*preV8MergeSourceProof
+	var displacedEventProofs []*eventLogMergeSourceProof
 	defer func() {
-		closePreV8MergeSourceProofs(displacedEventProofs)
+		closeEventLogMergeSourceProofs(displacedEventProofs)
 	}()
 	planDerived := func(syncActive bool) (derived, events bool) {
 		derived = !(r.cfg.DeferDerivedSidecarsWhileSyncing && syncActive && r.derivedSidecarsConfigured())
@@ -1808,15 +1802,15 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 			}
 		}
 		if events {
-			closePreV8MergeSourceProofs(displacedEventProofs)
+			closeEventLogMergeSourceProofs(displacedEventProofs)
 			displacedEventProofs = nil
-			var prepErr error
-			displacedEventAll, _, displacedEventProofs, prepErr = prepareDisplacedEventLogVerification(
-				ctx, r.cfg.Dir, productionManifest, startBlock, cutoffBlock,
-				r.cfg.EventLogVersion, r.eventLogTxHashResolverForChain(chainDB),
-			)
-			if prepErr != nil {
-				return prepErr
+			displacedEventAll = eventLogRefsInRange(productionManifest, startBlock, cutoffBlock)
+			if len(displacedEventAll) > 0 {
+				var prepErr error
+				displacedEventProofs, prepErr = verifyEventLogSourcesBeforeV8Build(ctx, r.cfg.Dir, displacedEventAll)
+				if prepErr != nil {
+					return prepErr
+				}
 			}
 		}
 		return nil
@@ -1868,7 +1862,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		return built, err
 	}
 	buildEvents := func() ([]SegmentRef, error) {
-		return buildEventLogPairFromChainWithScope(chainDB, r.cfg.Dir, startBlock, cutoffBlock, EventLogBuildOptions{Version: r.cfg.EventLogVersion, ETL: r.cfg.ETL}, pendingScope)
+		return buildEventLogPairFromChainWithScope(chainDB, r.cfg.Dir, startBlock, cutoffBlock, EventLogBuildOptions{ETL: r.cfg.ETL}, pendingScope)
 	}
 	historyBuildStarted := time.Now()
 	if coldSnapshotLog.DebugEnabled() {
@@ -2039,7 +2033,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		result.SectionBloomDuration = coldSnapshotPhaseDuration(sectionBloomStarted)
 	}
 	if eventLogBuilt && len(displacedEventProofs) > 0 {
-		if err := verifyPreV8MergeSourcesAfterBuild(ctx, displacedEventProofs); err != nil {
+		if err := verifyEventLogMergeSourcesAfterBuild(ctx, displacedEventProofs); err != nil {
 			return result, err
 		}
 	}
@@ -3154,30 +3148,29 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 		result.BalanceTraceDuration = coldSnapshotPhaseDuration(phaseStarted)
 	}
 	var eventLogRef, eventLogIndexRef SegmentRef
-	var displacedEventAll, displacedEventPreV8 []SegmentRef
-	var displacedEventProofs []*preV8MergeSourceProof
+	var displacedEventAll []SegmentRef
+	var displacedEventProofs []*eventLogMergeSourceProof
 	defer func() {
-		closePreV8MergeSourceProofs(displacedEventProofs)
+		closeEventLogMergeSourceProofs(displacedEventProofs)
 	}()
 	if plan.event != nil {
 		phaseStarted := time.Now()
-		var prepErr error
-		displacedEventAll, displacedEventPreV8, displacedEventProofs, prepErr = prepareDisplacedEventLogVerification(
-			context.Background(), r.cfg.Dir, baseManifest, plan.event.from, plan.event.to,
-			r.cfg.EventLogVersion, r.eventLogTxHashResolverForChain(chainDB),
-		)
-		if prepErr != nil {
-			return syncCriticalEventLog, prepErr
+		displacedEventAll = eventLogRefsInRange(baseManifest, plan.event.from, plan.event.to)
+		if len(displacedEventAll) > 0 {
+			var prepErr error
+			displacedEventProofs, prepErr = verifyEventLogSourcesBeforeV8Build(context.Background(), r.cfg.Dir, displacedEventAll)
+			if prepErr != nil {
+				return syncCriticalEventLog, prepErr
+			}
 		}
 		eventRefs, buildErr := buildEventLogPairFromChainWithScope(chainDB, r.cfg.Dir, plan.event.from, plan.event.to, EventLogBuildOptions{
-			Version: r.cfg.EventLogVersion,
-			ETL:     r.cfg.ETL,
+			ETL: r.cfg.ETL,
 		}, sidecarPending)
 		if buildErr != nil {
 			return syncCriticalEventLog, buildErr
 		}
 		if len(displacedEventProofs) > 0 {
-			if postErr := verifyPreV8MergeSourcesAfterBuild(context.Background(), displacedEventProofs); postErr != nil {
+			if postErr := verifyEventLogMergeSourcesAfterBuild(context.Background(), displacedEventProofs); postErr != nil {
 				return syncCriticalEventLog, postErr
 			}
 		}
@@ -3240,21 +3233,7 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 		}
 		return nil
 	}
-	var clearAfterPublish func(canonRoot string, _ *Manifest) error
-	if plan.event != nil && len(displacedEventPreV8) > 0 {
-		stalePaths := make([]string, 0, len(displacedEventPreV8))
-		for _, ref := range displacedEventPreV8 {
-			if ref.Path != "" {
-				stalePaths = append(stalePaths, ref.Path)
-			}
-		}
-		if len(stalePaths) > 0 {
-			clearAfterPublish = func(canonRoot string, _ *Manifest) error {
-				return removeEventLogV8UnverifiedRetained(canonRoot, stalePaths)
-			}
-		}
-	}
-	updated, err := NewAggregator(r.cfg.Dir).integrateWithManifestValidatedAndAfterPublish(manifest.VisibleTxStart, manifest.VisibleTxEnd, refs, baseManifest, validate, clearAfterPublish)
+	updated, err := NewAggregator(r.cfg.Dir).integrateWithManifestValidatedAndAfterPublish(manifest.VisibleTxStart, manifest.VisibleTxEnd, refs, baseManifest, validate, nil)
 	if err != nil {
 		if updated != nil {
 			sidecarPublished = true

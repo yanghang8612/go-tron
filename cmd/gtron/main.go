@@ -771,7 +771,6 @@ var app = &cli.App{
 		snapshotETLTempDirFlag,
 		snapshotETLBufferMiBFlag,
 		snapshotETLBatchMiBFlag,
-		snapshotEventLogVersionFlag,
 		snapshotCompactEventLogsFlag,
 		snapshotLatestBuildBlocksFlag,
 		snapshotCatalogSigningKeyFileRuntimeFlag,
@@ -1149,12 +1148,6 @@ func gtron(ctx *cli.Context) error {
 		}
 		ancientReader = rawdb.NewFreezerReader(ancientStore)
 	}
-	eventLogVersion, err := snapshotEventLogBuildVersion(ctx)
-	if err != nil {
-		closeStores()
-		return err
-	}
-	nodeLog.Debug("Event-log snapshot writer configured", "version", eventLogVersion)
 	if snapshotETL.TempDir == "" {
 		stats, cleanupErr := rawdbetl.CleanupStaleCollectors(filepath.Join(stateSnapshotDir, "etl"))
 		if cleanupErr != nil {
@@ -1332,8 +1325,7 @@ func gtron(ctx *cli.Context) error {
 		"saveInternalTx", cfg.SaveInternalTx,
 		"saveFeaturedInternalTx", cfg.SaveFeaturedInternalTx,
 		"saveCancelAllUnfreezeV2Details", cfg.SaveCancelAllUnfreezeV2Details,
-		"speculativeVMRequested", parallelVMRequested,
-		"eventLogVersion", eventLogVersion)
+		"speculativeVMRequested", parallelVMRequested)
 	// Create DPoS engine and wire it into the chain for header verification
 	// in applyBlock (signature recovery, scheduled-witness match, post-fork
 	// timestamp alignment). Without SetEngine, applyBlock skips verification —
@@ -1892,8 +1884,7 @@ func gtron(ctx *cli.Context) error {
 				UpgradeHistoryAccessorsV12: true,
 				OmitV12HistoryIndex:        true,
 				UpgradeHistoryV7:           true,
-				EventLogVersion:            eventLogVersion,
-				EventLogTxHashResolver:      statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()),
+				EventLogTxHashResolver:     statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()),
 				ColdChainVerificationCache:  chainFreezerVerificationCache,
 				CatalogSigningKey:           snapshotCatalogSigningKey,
 				CatalogChain:                snapshotCatalogChain,

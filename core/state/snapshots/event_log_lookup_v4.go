@@ -14,7 +14,6 @@ import (
 )
 
 const (
-	eventLogLookupV3Format = 3
 	eventLogLookupV4Format = 4
 
 	eventLogLookupV4HeaderSize = 64
@@ -99,14 +98,14 @@ func detectEventLogCompactLookupFormat(file io.ReaderAt, offset, length, size ui
 		return 0, err
 	}
 	switch magic {
-	case eventLogV3LookupV2Magic:
-		return eventLogLookupV3Format, nil
 	case eventLogLookupV4Magic:
 		return eventLogLookupV4Format, nil
 	case eventLogLookupV5Magic:
 		return eventLogLookupV5Format, nil
+	case eventLogV3LookupV2Magic:
+		return 0, errors.New("snapshots: legacy event-log lookup V3 (gtevli3) is unsupported in v1.0; upgrade using tag archive/pre-v1-legacy-cleanup")
 	default:
-		return 0, errors.New("snapshots: unsupported V3 lookup format; compact lookup magic required")
+		return 0, errors.New("snapshots: unsupported event-log lookup format; compact lookup magic (gtevli4/gtevli5) required")
 	}
 }
 

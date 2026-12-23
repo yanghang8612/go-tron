@@ -70,7 +70,7 @@ func TestDirectV2EventFrontierUnblocksWithoutStateHistory(t *testing.T) {
 	dir := t.TempDir()
 	coldSource := independentArchiveColdSource{db: db}
 	cold := snapshots.NewRunner(coldSource, snapshots.Config{Dir: dir, Enabled: true, HistoryWindow: 100,
-		BuildEventLogs: true, EventLogVersion: snapshots.EventLogSegmentV4Version,
+		BuildEventLogs: true,
 		BuildEventLogsWhileSyncing: true, DeferDerivedSidecarsWhileSyncing: true, DeferLatestBuildWhileSyncing: true,
 		EventLogIndependentFrontier: true, SyncEventLogCatchupBlocks: 4,
 		SyncEventLogTargetBlock: makeSyncEventLogTargetBlock(f, 4, nil),
@@ -81,6 +81,7 @@ func TestDirectV2EventFrontierUnblocksWithoutStateHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	manager.SetEventLogCanonicalSource(coldSource)
+	manager.SetEventLogTxHashResolver(snapshots.NewChainDBEventLogTxHashResolver(db))
 	db.SetEventLogReader(manager)
 	freezer := chainfreezer.New(independentArchiveSource{db: db}, newFreezerStore(f), chainfreezer.Config{
 		Enabled: true, MarginBlocks: 1, V2Enabled: true, DirectV2: true, V2SegmentBlocks: 4, V2FrameBlocks: 2, ExternalizeV2ReceiptLogs: true,
@@ -109,13 +110,16 @@ func TestDirectV2EventFrontierUnblocksWithoutStateHistory(t *testing.T) {
 			}
 		}
 	}
-	for _, rewrite := range []string{"migrate", "from-reader"} {
-		if rewrite == "migrate" {
-			if _, err := snapshots.MigrateEventLogsV4(dir, snapshots.EventLogV4MigrationOptions{FromBlock: 1, Merge: 2, Publish: true}); err != nil {
-				t.Fatal(err)
+	for _, rewrite := range []string{"compact", "from-reader"} {
+		if rewrite == "compact" {
+			if res, err := snapshots.CompactEventLogs(dir, snapshots.EventLogCompactionConfig{
+				TargetBlocks:       65_536,
+				MinV5MergeSegments: 2,
+			}); err != nil || !res.Compacted {
+				t.Fatalf("CompactEventLogs: %+v %v", res, err)
 			}
 		} else {
-			if _, err := snapshots.NewAggregator(dir).BuildEventLogsFromReaderWithBuildOptions(manager, 1, 7, snapshots.EventLogBuildOptions{Version: snapshots.EventLogSegmentV4Version}); err != nil {
+			if _, err := snapshots.NewAggregator(dir).BuildEventLogsFromReaderWithBuildOptions(manager, 1, 7, snapshots.EventLogBuildOptions{}); err != nil {
 				t.Fatal(err)
 			}
 		}

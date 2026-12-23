@@ -51,7 +51,7 @@ func newBusyResourceEquivalenceRunner(t *testing.T, ready bool, txs int, blockLi
 		CatchupBuildMinInterval: time.Minute, CatchupUnthrottledLagBlocks: 1, CatchupHeavyWorkCooldown: 3 * time.Second,
 		HeavyWorkGate:    maintenance.NewHeavyWorkGate(),
 		HistoryLoadProbe: func() maintenance.StoragePressure { return healthyHistoryLoad(time.Now()) },
-		BuildEventLogs:   true, EventLogVersion: EventLogSegmentV4Version,
+		BuildEventLogs:   true,
 		DeferDerivedSidecarsWhileSyncing: true, BuildEventLogsWhileSyncing: true,
 		DeferLatestBuildWhileSyncing: true,
 	})
@@ -94,6 +94,9 @@ func readBusyResourceColdOutput(t *testing.T, r *Runner, result PassResult, txs 
 	mgr, err := OpenManager(r.cfg.Dir)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if chainDB, ok := r.chain.DB().(*rawdb.ChainDB); ok {
+		mgr.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(chainDB))
 	}
 	if err := mgr.IterateStateDomainChanges(1, uint64(busyResourceEquivalenceBlocks*txs), func(change *rawdb.StateDomainChange) (bool, error) {
 		copy := *change

@@ -197,6 +197,9 @@ func TestHistoryMiddleBatchIndependentEventFullDrain(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if chainDB, ok := r.chain.DB().(*rawdb.ChainDB); ok {
+				manager.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(chainDB))
+			}
 			covered, err := manager.EventLogIndexedRangeCovered(1, 4)
 			if err != nil || !covered {
 				t.Fatal("full event coverage remained", covered, err)

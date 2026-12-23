@@ -695,6 +695,7 @@ func TestSnapshotLifecycleBuildsEventLogsBeforePruningHotRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(snapshots.NewChainDBEventLogTxHashResolver(db))
 	covered, err := mgr.EventLogRangeCovered(1, 1)
 	if err != nil || !covered {
 		t.Fatalf("EventLogRangeCovered = %v/%v, want true/nil", covered, err)
@@ -866,6 +867,7 @@ func TestSnapshotLifecycleDefersDerivedBuildsUntilNearTip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(snapshots.NewChainDBEventLogTxHashResolver(db))
 	covered, err := mgr.EventLogRangeCovered(1, 1)
 	if err != nil || !covered {
 		t.Fatalf("EventLogRangeCovered after near-tip build = %v/%v, want true/nil", covered, err)
@@ -1402,7 +1404,6 @@ func TestSnapshotLifecyclePureEventLogPassBootstrapsThenDefersPrune(t *testing.T
 			DeferHistoryBuildWhileSyncing:    true,
 			MaxDeferredHistoryBlocks:         100,
 			BuildEventLogs:                   true,
-			EventLogVersion:                  snapshots.EventLogSegmentV4Version,
 			DeferDerivedSidecarsWhileSyncing: true,
 			DeferLatestBuildWhileSyncing:     true,
 			BuildEventLogsWhileSyncing:       true,

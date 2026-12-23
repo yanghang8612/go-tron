@@ -604,6 +604,11 @@ func BenchmarkVerifiedIndexedEventLogHeadCache(b *testing.B) {
 }
 
 func buildEventLogVerificationFixture(t testing.TB, blocks, logsPerBlock uint64) (string, *Manifest) {
+	dir, manifest, _ := buildEventLogVerificationFixtureWithDB(t, blocks, logsPerBlock)
+	return dir, manifest
+}
+
+func buildEventLogVerificationFixtureWithDB(t testing.TB, blocks, logsPerBlock uint64) (string, *Manifest, *rawdb.ChainDB) {
 	t.Helper()
 	db := rawdb.NewMemoryChainDB()
 	for blockNum := uint64(1); blockNum <= blocks; blockNum++ {
@@ -631,7 +636,7 @@ func buildEventLogVerificationFixture(t testing.TB, blocks, logsPerBlock uint64)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return dir, built.Manifest
+	return dir, built.Manifest, db
 }
 
 func BenchmarkVerifyChainFreezerSnapshotCompanions(b *testing.B) {
@@ -769,7 +774,6 @@ func TestBuildChainFreezerSnapshotPassBuildsIndexedEventLogs(t *testing.T) {
 		Dir:               snapshotDir,
 		BatchBlocks:       2,
 		BuildEventLogs:    true,
-		EventLogVersion:   EventLogSegmentV4Version,
 		VerificationCache: cache,
 	})
 	if err != nil {
@@ -792,8 +796,8 @@ func TestBuildChainFreezerSnapshotPassBuildsIndexedEventLogs(t *testing.T) {
 	}
 	version := segment.header.version
 	_ = segment.Close()
-	if version != EventLogSegmentV4Version {
-		t.Fatalf("event-log version = %d, want V3", version)
+	if version != EventLogSegmentV8Version {
+		t.Fatalf("event-log version = %d, want V8", version)
 	}
 	stats := cache.Stats()
 	if stats.TrustedRecorded != 1 || stats.EventTrustedRecorded != 1 || stats.FullVerified != 0 || stats.EventFullVerified != 0 || stats.Entries != 1 || stats.EventEntries != 1 {
@@ -803,6 +807,7 @@ func TestBuildChainFreezerSnapshotPassBuildsIndexedEventLogs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(chain))
 	if covered, err := mgr.EventLogIndexedRangeCovered(1, 1); err != nil || !covered {
 		t.Fatalf("EventLogIndexedRangeCovered(1,1) = %v/%v, want true/nil", covered, err)
 	}

@@ -92,7 +92,7 @@ func BenchmarkColdEventReplay(b *testing.B) {
 			b.SetBytes(blocks * txs * int64(payload))
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				ref, err := BuildEventLogV4SegmentFromChain(chain, filepath.Join(root, fmt.Sprint(i)), "", 1, blocks)
+				ref, err := BuildEventLogSegmentFromChain(chain, filepath.Join(root, fmt.Sprint(i)), "", 1, blocks)
 				if err != nil {
 					b.Fatal(err)
 				}

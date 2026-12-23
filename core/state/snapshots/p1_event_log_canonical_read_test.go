@@ -22,6 +22,7 @@ func TestChainDBIterateAuthenticatedEventLogsAvoidsPerBlockAncientReadsWithLiveM
 		t.Fatal(err)
 	}
 	mgr.SetEventLogCanonicalSource(counted)
+	mgr.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(baseChain.db.(*rawdb.ChainDB)))
 
 	// Attach a ChainDB whose hot block bodies for [1..3] are missing/corrupt so any
 	// per-block ReadBlockHashByNumberStrict for blocks 1..3 would fail loudly.

@@ -446,9 +446,6 @@ func (r *Runner) syncEventLogCompactionMode(busy bool) {
 
 func (r *Runner) effectiveEventLogCompactionConfig(busy bool) EventLogCompactionConfig {
 	evCfg := r.cfg.EventLogCompaction.withDefaults()
-	if r.cfg.EventLogCompaction.TargetVersion == 0 && (r.cfg.EventLogVersion == EventLogSegmentV6Version || r.cfg.EventLogVersion == EventLogSegmentV7Version || r.cfg.EventLogVersion == EventLogSegmentV8Version) {
-		evCfg.TargetVersion = r.cfg.EventLogVersion
-	}
 	evCfg.RetainObsoleteSegments = r.cfg.RetainObsoleteSegments
 	if evCfg.VerificationCache == nil {
 		evCfg.VerificationCache = r.cfg.ColdChainVerificationCache
@@ -457,7 +454,6 @@ func (r *Runner) effectiveEventLogCompactionConfig(busy bool) EventLogCompaction
 		evCfg.TxHashResolver = r.cfg.EventLogTxHashResolver
 	}
 	evCfg.NewestFirst = true
-	evCfg.PreferLegacy = true
 	if evCfg.MinFromBlockHint == 0 {
 		evCfg.MinFromBlockHint = r.compactionBudget.eventLogCompactHintBlk
 	}

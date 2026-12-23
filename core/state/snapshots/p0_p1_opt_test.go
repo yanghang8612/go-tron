@@ -158,6 +158,7 @@ func TestImmutableReadCacheEventLogSegmentReuseAndParallelMultiSegment(t *testin
 	}
 	defer mgr.Close()
 	mgr.SetEventLogCanonicalSource(baseChain)
+	mgr.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(baseChain.db.(*rawdb.ChainDB)))
 	cache := mgr.EnableImmutableReadCache(DefaultImmutableReadCacheConfig())
 
 	// Concurrent multi-segment iteration exercises both parallel segment workers

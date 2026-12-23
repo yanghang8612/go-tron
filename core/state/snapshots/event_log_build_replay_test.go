@@ -36,7 +36,7 @@ func TestEventLogBuildReplayEquivalentAndBounded(t *testing.T) {
 		charge += uint64(proto.Size(row.Log)) + 512 + uint64(len(row.Log.Topics))*48
 	}
 	baseline := t.TempDir()
-	want, err := buildEventLogV4SegmentFromReaderWorkers(eventLogRowsReader{rows: rows}, baseline, "", 1, 32, 1)
+	want, _, err := buildEventLogV8PairFromReaderWorkers(eventLogRowsReader{rows: rows}, baseline, 1, 32, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestEventLogBuildReplayEquivalentAndBounded(t *testing.T) {
 			root := t.TempDir()
 			source := &replayCountingReader{EventLogReader: eventLogRowsReader{rows: rows}}
 			replay := &eventLogBuildReplay{EventLogReader: source, limit: limit}
-			got, err := buildEventLogV4SegmentFromReaderWorkers(replay, root, "", 1, 32, 1)
+			got, _, err := buildEventLogV8PairFromReaderWorkers(replay, root, 1, 32, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -123,7 +123,7 @@ func TestEventLogBuildReplayFallbackRetainsSecondPassErrors(t *testing.T) {
 	sentinel := errors.New("second pass failed")
 	source := &eventLogV4SecondPassReader{rows: eventLogV4BuildBenchRows(32, 32, 1, false), fail: sentinel}
 	r := &eventLogBuildReplay{EventLogReader: source, limit: 1}
-	ref, err := buildEventLogV4SegmentFromReaderWorkers(r, t.TempDir(), "", 1, 1, 1)
+	ref, _, err := buildEventLogV8PairFromReaderWorkers(r, t.TempDir(), 1, 1, 1)
 	if !errors.Is(err, sentinel) || ref.Checksum != "" || source.passes != 2 || len(r.rows) != 0 {
 		t.Fatalf("fallback lost error/cache release: %+v %v", ref, err)
 	}
@@ -174,7 +174,7 @@ func TestEventLogChainReplaySnapshotAndClose(t *testing.T) {
 	defer db.Close()
 	seedParallelHistoryEvent(t, db, 8, 4, 2, 128)
 	baseline := t.TempDir()
-	want, err := BuildEventLogV4SegmentFromReader(eventLogV3ChainReader{chain: rawdb.NewChainDB(db, nil), identities: newEventLogChainIdentityCache()}, baseline, "", 1, 8)
+	want, err := BuildEventLogSegmentFromReader(eventLogV3ChainReader{chain: rawdb.NewChainDB(db, nil), identities: newEventLogChainIdentityCache()}, baseline, "", 1, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestEventLogChainReplaySnapshotAndClose(t *testing.T) {
 				}
 			}()
 			root := t.TempDir()
-			ref, err := BuildEventLogV4SegmentFromChain(rawdb.NewChainDB(source, nil), root, "", 1, 8)
+			ref, err := BuildEventLogSegmentFromChain(rawdb.NewChainDB(source, nil), root, "", 1, 8)
 			if mode == "open-error" || mode == "close-error" {
 				if !errors.Is(err, sentinel) || ref.Checksum != "" {
 					t.Fatalf("failed snapshot returned valid ref: %+v %v", ref, err)
@@ -244,7 +244,7 @@ func TestEventLogChainReplayRetainsExternalReceiptRouting(t *testing.T) {
 	seedParallelHistoryEvent(t, db, 4, 8, 2, 256)
 	chain := rawdb.NewChainDB(db, nil)
 	rows := collectEventIdentityRows(t, eventLogV3ChainReader{chain: chain}, 1, 4, EventLogFilter{})
-	baseline, err := BuildEventLogV4SegmentFromChain(chain, t.TempDir(), "", 1, 4)
+	baseline, err := BuildEventLogSegmentFromChain(chain, t.TempDir(), "", 1, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,12 +262,12 @@ func TestEventLogChainReplayRetainsExternalReceiptRouting(t *testing.T) {
 		}
 	}
 	chain.SetEventLogReader(replayRangeReader{eventLogRowsReader{rows: rows}})
-	got, err := BuildEventLogV4SegmentFromChain(chain, t.TempDir(), "", 1, 4)
+	got, err := BuildEventLogSegmentFromChain(chain, t.TempDir(), "", 1, 4)
 	if err != nil || got.Checksum != baseline.Checksum || got.Size != baseline.Size {
 		t.Fatalf("external logs lost through snapshot chain: %+v %v", got, err)
 	}
 	chain.SetEventLogReader(nil)
-	if ref, err := BuildEventLogV4SegmentFromChain(chain, t.TempDir(), "", 1, 4); err == nil || ref.Checksum != "" {
+	if ref, err := BuildEventLogSegmentFromChain(chain, t.TempDir(), "", 1, 4); err == nil || ref.Checksum != "" {
 		t.Fatal("missing external coverage accepted")
 	}
 }
@@ -286,7 +286,7 @@ func (r replayFailReader) IterateEventLogs(from, to uint64, filter EventLogFilte
 func TestEventLogBuildReplaySourceFailure(t *testing.T) {
 	sentinel := errors.New("source scan failed after rows")
 	r := &eventLogBuildReplay{EventLogReader: replayFailReader{eventLogRowsReader{rows: eventLogV4BuildBenchRows(32, 128, 1, false)}, sentinel}, limit: 1}
-	ref, err := buildEventLogV4SegmentFromReaderWorkers(r, t.TempDir(), "", 1, 1, 1)
+	ref, _, err := buildEventLogV8PairFromReaderWorkers(r, t.TempDir(), 1, 1, 1)
 	if !errors.Is(err, sentinel) || ref.Checksum != "" || r.passes != 1 {
 		t.Fatalf("source failure: %+v %v", ref, err)
 	}
@@ -313,7 +313,7 @@ func TestEventLogBuildReplayOverflowKeepsSameSnapshot(t *testing.T) {
 	defer db.Close()
 	seedParallelHistoryEvent(t, db, 4, 8, 2, 256)
 	chain := rawdb.NewChainDB(db, nil)
-	want, err := BuildEventLogV4SegmentFromChain(chain, t.TempDir(), "", 1, 4)
+	want, err := BuildEventLogSegmentFromChain(chain, t.TempDir(), "", 1, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +335,7 @@ func TestEventLogBuildReplayOverflowKeepsSameSnapshot(t *testing.T) {
 		}
 	}}
 	cache := &eventLogBuildReplay{EventLogReader: source, limit: 1}
-	ref, err := BuildEventLogV4SegmentFromReader(cache, t.TempDir(), "", 1, 4)
+	ref, err := BuildEventLogSegmentFromReader(cache, t.TempDir(), "", 1, 4)
 	if err != nil || ref.Checksum != want.Checksum || !cache.overflow || source.passes != 2 || len(cache.rows) != 0 {
 		t.Fatalf("overflow moved source view: %+v %v", ref, err)
 	}

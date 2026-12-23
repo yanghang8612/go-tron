@@ -103,11 +103,7 @@ func TestEventChainIdentityCachePreservesCompleteBuildAndQueries(t *testing.T) {
 			if enabled {
 				reader.identities = newEventLogChainIdentityCache()
 			}
-			ref, err := buildEventLogV4SegmentFromReaderWorkers(reader, dir, "", 1, blocks, 1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			index, err := writeFreshEventLogV4Index(dir, ref, "")
+			ref, index, err := buildEventLogV8PairFromReaderWorkers(reader, dir, 1, blocks, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -137,6 +133,7 @@ func TestEventChainIdentityCachePreservesCompleteBuildAndQueries(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			manager.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(db))
 			assertEventIdentityRows(t, wantRows, collectEventIdentityRows(t, manager, 1, blocks, EventLogFilter{}))
 			filters := []EventLogFilter{{}, {Addresses: []common.Address{{0xff}}}}
 			for i := 0; i < 16; i++ {
@@ -172,11 +169,7 @@ func TestEventChainIdentityCacheBuildsFromAncientWithoutHotRows(t *testing.T) {
 				wanted[i] = collectEventIdentityRows(t, baseline, 1, blocks, filter)
 			}
 			baselineDir := t.TempDir()
-			wantRef, err := buildEventLogV4SegmentFromReaderWorkers(baseline, baselineDir, "", 1, blocks, 1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			wantIndex, err := writeFreshEventLogV4Index(baselineDir, wantRef, "")
+			wantRef, wantIndex, err := buildEventLogV8PairFromReaderWorkers(baseline, baselineDir, 1, blocks, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -222,18 +215,14 @@ func TestEventChainIdentityCacheBuildsFromAncientWithoutHotRows(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer pinnedHot.Close()
-			replayRef, err := BuildEventLogV4SegmentFromChain(rawdb.NewChainDB(pinnedHot, rawdb.NewFreezerReader(store)), t.TempDir(), "", 1, blocks)
+			replayRef, err := BuildEventLogSegmentFromChain(rawdb.NewChainDB(pinnedHot, rawdb.NewFreezerReader(store)), t.TempDir(), "", 1, blocks)
 			if err != nil || replayRef.Checksum != wantRef.Checksum || replayRef.Size != wantRef.Size {
 				t.Fatalf("pinned ancient replay: %+v %v", replayRef, err)
 			}
 			chain := rawdb.NewChainDB(hot.KeyValueStore, rawdb.NewFreezerReader(store))
 			reader := &eventIdentityMutatingReader{eventLogV3ChainReader: eventLogV3ChainReader{chain: chain, identities: newEventLogChainIdentityCache()}, mutate: func() {}}
 			dir := t.TempDir()
-			ref, err := buildEventLogV4SegmentFromReaderWorkers(reader, dir, "", 1, blocks, 4)
-			if err != nil {
-				t.Fatal(err)
-			}
-			index, err := writeFreshEventLogV4Index(dir, ref, "")
+			ref, index, err := buildEventLogV8PairFromReaderWorkers(reader, dir, 1, blocks, 4)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -250,6 +239,7 @@ func TestEventChainIdentityCacheBuildsFromAncientWithoutHotRows(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			manager.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(chain))
 			for i, filter := range filters {
 				assertEventIdentityRows(t, wanted[i], collectEventIdentityRows(t, manager, 1, blocks, filter))
 			}
@@ -342,7 +332,7 @@ func TestEventChainIdentityCacheRejectsSecondPassSourceDamage(t *testing.T) {
 				}
 			}
 			dir := t.TempDir()
-			if _, err := buildEventLogV4SegmentFromReaderWorkers(reader, dir, "", 1, 2, 1); err == nil {
+			if _, _, err := buildEventLogV8PairFromReaderWorkers(reader, dir, 1, 2, 1); err == nil {
 				t.Fatal("damaged second-pass source was published")
 			}
 			if reader.passes != 2 {
@@ -465,11 +455,7 @@ func BenchmarkEventChainIdentityCacheFullBuild(b *testing.B) {
 					reader.identities = newEventLogChainIdentityCache()
 				}
 				dir := filepath.Join(root, fmt.Sprintf("run-%d", i))
-				ref, err := buildEventLogV4SegmentFromReaderWorkers(reader, dir, "", 1, blocks, 1)
-				if err != nil {
-					b.Fatal(err)
-				}
-				index, err := writeFreshEventLogV4Index(dir, ref, "")
+				ref, index, err := buildEventLogV8PairFromReaderWorkers(reader, dir, 1, blocks, 1)
 				if err != nil {
 					b.Fatal(err)
 				}

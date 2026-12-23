@@ -41,7 +41,7 @@ func historyEventBudgetFixture(t *testing.T) (*Runner, *coldBuilderChain, []byte
 	cfg := Config{
 		Dir: dir, Enabled: true, HistoryWindow: 1, BatchBlocks: 4,
 		DeferLatestBuildWhileSyncing: true, DeferDerivedSidecarsWhileSyncing: true,
-		BuildEventLogs: true, EventLogVersion: EventLogSegmentV4Version,
+		BuildEventLogs: true,
 		MetricsNamespace: namespace + "bootstrap/",
 	}
 	bootstrap := NewRunner(chain, cfg)
@@ -70,6 +70,9 @@ func assertHistoryEventBudgetQuery(t *testing.T, runner *Runner, address []byte,
 	manager, err := OpenManager(runner.cfg.Dir)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if chainDB, ok := runner.chain.DB().(*rawdb.ChainDB); ok {
+		manager.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(chainDB))
 	}
 	covered, err := manager.EventLogIndexedRangeCovered(1, 1)
 	if err != nil || !covered {

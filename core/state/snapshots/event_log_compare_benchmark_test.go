@@ -2,6 +2,7 @@ package snapshots
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"testing"
 	"time"
@@ -29,7 +30,7 @@ func TestEventLogComparisonFixture(t *testing.T) {
 		}})
 	}
 	started := time.Now()
-	mainRef, err := BuildEventLogV4SegmentFromReader(eventLogRowsReader{rows: rows}, dir, "", 1, 1)
+	mainRef, err := BuildEventLogSegmentFromReader(eventLogRowsReader{rows: rows}, dir, "", 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,30 +39,27 @@ func TestEventLogComparisonFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	build := time.Since(started)
-	physical, err := InspectEventLogV4Physical(dir, mainRef)
-	if err != nil {
-		t.Fatal(err)
-	}
 	seg, err := OpenEventLogSegment(dir, mainRef)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer seg.Close()
+	resolver := newTestEventLogTxHashResolver(rows)
 	var wanted common.Hash
 	binary.BigEndian.PutUint64(wanted[24:], 3073)
 	filtered := EventLogFilter{Topics: [][]common.Hash{{wanted}}}
 	bench := func(filter EventLogFilter) testing.BenchmarkResult {
 		return testing.Benchmark(func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
-				if err := seg.IterateLogs(1, 1, filter, func(EventLog) (bool, error) { return true, nil }); err != nil {
+				if err := seg.IterateLogsWithResolver(context.Background(), 1, 1, filter, resolver, func(EventLog) (bool, error) { return true, nil }); err != nil {
 					b.Fatal(err)
 				}
 			}
 		})
 	}
 	full, filteredResult := bench(EventLogFilter{}), bench(filtered)
-	t.Logf("FORMAT=V4/V2 main=%d sidecar=%d total=%d build_ns=%d payload_compressed=%d topic_lookup=%d full_ns=%d full_B=%d full_allocs=%d filtered_ns=%d filtered_B=%d filtered_allocs=%d",
-		mainRef.Size, indexRef.Size, mainRef.Size+indexRef.Size, build.Nanoseconds(), physical.PayloadCompressedBytes, physical.TopicLookupBytes,
+	t.Logf("FORMAT=V8/V3 main=%d sidecar=%d total=%d build_ns=%d full_ns=%d full_B=%d full_allocs=%d filtered_ns=%d filtered_B=%d filtered_allocs=%d",
+		mainRef.Size, indexRef.Size, mainRef.Size+indexRef.Size, build.Nanoseconds(),
 		full.NsPerOp(), full.AllocedBytesPerOp(), full.AllocsPerOp(), filteredResult.NsPerOp(), filteredResult.AllocedBytesPerOp(), filteredResult.AllocsPerOp())
 }
 
@@ -83,7 +81,7 @@ func BenchmarkCheckEventLogV4Segment(b *testing.B) {
 			Address: eventLogV3PayloadAddress(address), Topics: topics, Data: bytes.Repeat([]byte{byte(i)}, 128),
 		}})
 	}
-	ref, err := BuildEventLogV4SegmentFromReader(eventLogRowsReader{rows: rows}, dir, "", 1, 1)
+	ref, err := BuildEventLogSegmentFromReader(eventLogRowsReader{rows: rows}, dir, "", 1, 1)
 	if err != nil {
 		b.Fatal(err)
 	}

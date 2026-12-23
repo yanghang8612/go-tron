@@ -2,6 +2,7 @@ package snapshots
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"sync"
@@ -42,9 +43,9 @@ func TestEventLogV5ConcurrentScanMultiSlotCacheAndSingleflight(t *testing.T) {
 		})
 	}
 
-	ref, err := BuildEventLogV5SegmentFromReader(eventLogRowsReader{rows: rows}, dir, "log/concurrent-v5.seg", 100, 100+(numRows-1)/12)
+	ref, err := BuildEventLogSegmentFromReader(eventLogRowsReader{rows: rows}, dir, "log/concurrent-v8.seg", 100, 100+(numRows-1)/12)
 	if err != nil {
-		t.Fatalf("BuildEventLogV5SegmentFromReader: %v", err)
+		t.Fatalf("BuildEventLogSegmentFromReader: %v", err)
 	}
 	seg, err := OpenEventLogSegment(dir, ref)
 	if err != nil {
@@ -52,8 +53,15 @@ func TestEventLogV5ConcurrentScanMultiSlotCacheAndSingleflight(t *testing.T) {
 	}
 	defer seg.Close()
 
+	resolver := newTestEventLogTxHashResolver(rows)
 	// Reference serial full scan.
-	wantAll := collectAllEventLogsFromSegment(t, dir, ref, 100, 100+(numRows-1)/12, EventLogFilter{})
+	var wantAll []EventLog
+	if err := seg.IterateLogsWithResolver(context.Background(), 100, 100+(numRows-1)/12, EventLogFilter{}, resolver, func(ev EventLog) (bool, error) {
+		wantAll = append(wantAll, ev)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("serial scan: %v", err)
+	}
 	if len(wantAll) != numRows {
 		t.Fatalf("serial scan count = %d, want %d", len(wantAll), numRows)
 	}
@@ -71,7 +79,7 @@ func TestEventLogV5ConcurrentScanMultiSlotCacheAndSingleflight(t *testing.T) {
 			from := uint64(100 + (w%4)*40)
 			to := from + 79
 			var got []EventLog
-			err := seg.IterateLogs(from, to, EventLogFilter{}, func(ev EventLog) (bool, error) {
+			err := seg.IterateLogsWithResolver(context.Background(), from, to, EventLogFilter{}, resolver, func(ev EventLog) (bool, error) {
 				got = append(got, ev)
 				return true, nil
 			})

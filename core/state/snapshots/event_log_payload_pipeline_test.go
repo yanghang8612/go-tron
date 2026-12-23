@@ -58,15 +58,12 @@ func TestEventPayloadProjectionMatchesCloneAndPreservesSource(t *testing.T) {
 
 func TestEventPayloadWorkersPreserveCompleteSegmentAndQueries(t *testing.T) {
 	rows := eventPayloadPipelineFixture(1024, 4096)
+	resolver := newTestEventLogTxHashResolver(rows)
 	var want, wantIndex SegmentRef
 	for _, workers := range []int{1, 2, 4, 8} {
 		t.Run(fmt.Sprintf("workers_%d", workers), func(t *testing.T) {
 			dir := t.TempDir()
-			ref, err := buildEventLogV4SegmentFromReaderWorkers(eventLogRowsReader{rows: rows}, dir, "", 1, 32, workers)
-			if err != nil {
-				t.Fatal(err)
-			}
-			index, err := writeFreshEventLogV4Index(dir, ref, "")
+			ref, index, err := buildEventLogV8PairFromReaderWorkers(eventLogRowsReader{rows: rows}, dir, 1, 32, workers)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -81,7 +78,7 @@ func TestEventPayloadWorkersPreserveCompleteSegmentAndQueries(t *testing.T) {
 			}
 			defer seg.Close()
 			seen := 0
-			if err := seg.IterateLogs(1, 32, EventLogFilter{}, func(got EventLog) (bool, error) {
+			if err := seg.IterateLogsWithResolver(context.Background(), 1, 32, EventLogFilter{}, resolver, func(got EventLog) (bool, error) {
 				want := rows[seen]
 				if got.BlockNum != want.BlockNum || got.TxIndex != want.TxIndex || got.LogIndex != want.LogIndex || got.TxHash != want.TxHash || got.BlockHash != want.BlockHash || got.Address != want.Address || !proto.Equal(got.Log, want.Log) {
 					t.Fatalf("row %d semantics differ", seen)
@@ -96,7 +93,7 @@ func TestEventPayloadWorkersPreserveCompleteSegmentAndQueries(t *testing.T) {
 			}
 			filter := EventLogFilter{Addresses: []common.Address{rows[7].Address}, Topics: [][]common.Hash{{common.BytesToHash(rows[7].Log.Topics[0])}}}
 			seen = 0
-			if err := seg.IterateLogs(1, 32, filter, func(got EventLog) (bool, error) {
+			if err := seg.IterateLogsWithResolver(context.Background(), 1, 32, filter, resolver, func(got EventLog) (bool, error) {
 				if got.Address != rows[7].Address || !bytes.Equal(got.Log.Topics[0], rows[7].Log.Topics[0]) {
 					t.Fatal("filtered query false match")
 				}
@@ -278,11 +275,7 @@ func BenchmarkEventPayloadCompleteBuild(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(4096 * 4096)
 			for i := 0; i < b.N; i++ {
-				ref, err := buildEventLogV4SegmentFromReaderWorkers(eventLogRowsReader{rows: rows}, dir, "", 1, 128, workers)
-				if err != nil {
-					b.Fatal(err)
-				}
-				index, err := writeFreshEventLogV4Index(dir, ref, "")
+				ref, index, err := buildEventLogV8PairFromReaderWorkers(eventLogRowsReader{rows: rows}, dir, 1, 128, workers)
 				if err != nil {
 					b.Fatal(err)
 				}

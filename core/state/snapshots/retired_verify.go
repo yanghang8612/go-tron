@@ -3,8 +3,6 @@ package snapshots
 import (
 	"context"
 	"errors"
-	"fmt"
-	"os"
 	"runtime"
 	"sort"
 	"sync"
@@ -176,34 +174,7 @@ func verifyActiveEventLogsForRetiredInternal(
 	if manifest == nil || len(retiredEventRefs) == 0 {
 		return nil
 	}
-	if !allowMarkedUnverified {
-		canonRoot, err := resolveSnapshotRootStrict(dir)
-		if err != nil {
-			return err
-		}
-		prot, err := loadEventLogV8UnverifiedRetainedProtection(canonRoot)
-		if err != nil {
-			return fmt.Errorf("snapshots: load event-log V8 unverified-retained protection before retired verification: %w", err)
-		}
-		if !prot.empty() {
-			for _, ref := range retiredEventRefs {
-				if ref.Path == "" {
-					continue
-				}
-				var physPath string
-				var st os.FileInfo
-				if _, _, p, pErr := resolveValidatedSnapshotPath(canonRoot, ref.Path); pErr == nil {
-					physPath = p
-					if info, sErr := os.Lstat(p); sErr == nil {
-						st = info
-					}
-				}
-				if prot.protects(ref.Path, physPath, st) {
-					return fmt.Errorf("snapshots: retired event-log segment %q is protected by %s pending txHash recoverability verification", ref.Path, eventLogV8UnverifiedRetainedFile)
-				}
-			}
-		}
-	}
+	_ = allowMarkedUnverified
 	started := time.Now()
 	manifest = manifestLookupView(manifest)
 

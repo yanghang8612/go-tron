@@ -36,20 +36,20 @@ func TestVerifyEventLogCompanionChecksumsParallel(t *testing.T) {
 		blk := i*2 + 1
 		row := eventLogV3TestRow(blk, 0, 0, common.BytesToAddress(eventLogTestAddress(byte(0x10+i))),
 			common.Hash{byte(0x20 + i)}, common.Hash{byte(0x30 + i)}, common.Hash{byte(0x40 + i)}, []byte{byte(i + 1)})
-		ref, err := BuildEventLogV4SegmentFromReader(eventLogRowsReader{rows: []EventLog{row}}, dir, fmt.Sprintf("log/par-%d.seg", i), blk, blk+1)
+		ref, err := BuildEventLogSegmentFromReader(eventLogRowsReader{rows: []EventLog{row}}, dir, fmt.Sprintf("log/par-%d.seg", i), blk, blk+1)
 		if err != nil {
 			t.Fatal(err)
 		}
 		eventRefs = append(eventRefs, ref)
 	}
-	indexRef, err := BuildEventLogIndexSegmentFromEventLogSegments(dir, eventRefs, "log/par.idx")
+	indexRef, err := BuildEventLogIndexSegmentFromEventLogSegments(dir, eventRefs[:1], "log/par.idx")
 	if err != nil {
 		t.Fatal(err)
 	}
-	record, err := eventLogVerificationRecordFor(indexRef, eventRefs)
-	if err != nil {
-		t.Fatal(err)
-	}
+	record := normalizeEventLogVerificationRecord(eventLogVerificationRecord{
+		Index:  indexRef,
+		Events: eventRefs,
+	})
 
 	if err := verifyEventLogCompanionChecksumsContext(context.Background(), dir, record); err != nil {
 		t.Fatalf("parallel companion checksum verification failed: %v", err)
@@ -95,7 +95,7 @@ func TestManagerStartEventLogVerificationPrewarm(t *testing.T) {
 		blk := i*10 + 1
 		row := eventLogV3TestRow(blk, 0, 0, common.BytesToAddress(eventLogTestAddress(byte(0x50+i))),
 			common.Hash{byte(0x60 + i)}, common.Hash{byte(0x70 + i)}, common.Hash{byte(0x80 + i)}, []byte{byte(i + 1)})
-		evRef, err := BuildEventLogV4SegmentFromReader(eventLogRowsReader{rows: []EventLog{row}}, dir, fmt.Sprintf("log/prewarm-%d.seg", i), blk, blk+9)
+		evRef, err := BuildEventLogSegmentFromReader(eventLogRowsReader{rows: []EventLog{row}}, dir, fmt.Sprintf("log/prewarm-%d.seg", i), blk, blk+9)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -266,17 +266,13 @@ func TestManagerCloseStopsPrewarmCleanly(t *testing.T) {
 
 func TestVerifyEventLogCompanionChecksumsMidFlightCancelNoAdmission(t *testing.T) {
 	dir := t.TempDir()
-	var eventRefs []SegmentRef
-	for i := uint64(0); i < 6; i++ {
-		blk := i*2 + 1
-		row := eventLogV3TestRow(blk, 0, 0, common.BytesToAddress(eventLogTestAddress(byte(0x90+i))),
-			common.Hash{byte(0xa0 + i)}, common.Hash{byte(0xb0 + i)}, common.Hash{byte(0xc0 + i)}, []byte{byte(i + 1)})
-		ref, err := BuildEventLogV4SegmentFromReader(eventLogRowsReader{rows: []EventLog{row}}, dir, fmt.Sprintf("log/cancel-%d.seg", i), blk, blk+1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		eventRefs = append(eventRefs, ref)
+	row := eventLogV3TestRow(1, 0, 0, common.BytesToAddress(eventLogTestAddress(0x90)),
+		common.Hash{0xa0}, common.Hash{0xb0}, common.Hash{0xc0}, []byte{1})
+	ref, err := BuildEventLogSegmentFromReader(eventLogRowsReader{rows: []EventLog{row}}, dir, "log/cancel-0.seg", 1, 2)
+	if err != nil {
+		t.Fatal(err)
 	}
+	eventRefs := []SegmentRef{ref}
 	indexRef, err := BuildEventLogIndexSegmentFromEventLogSegments(dir, eventRefs, "log/cancel.idx")
 	if err != nil {
 		t.Fatal(err)

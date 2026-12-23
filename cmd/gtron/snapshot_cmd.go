@@ -157,13 +157,6 @@ var (
 		Name:  "json",
 		Usage: "Write the migration summary as JSON",
 	}
-	snapshotEventLogVersionFlag = &cli.UintFlag{
-		Name:    "snapshot.event-log.version",
-		Usage:   "Event-log snapshot writer version (default 8: txDict-free columnar format resolving txHash from ancient/v2/bodies)",
-		Value:   statesnapshots.EventLogSegmentV8Version,
-		EnvVars: []string{"GTRON_SNAPSHOT_EVENT_LOG_VERSION"},
-		Hidden:  true,
-	}
 	snapshotLatestBuildBlocksFlag = &cli.Uint64Flag{
 		Name:    "snapshot.latest-build-blocks",
 		Usage:   "Minimum solidified blocks between full-keyspace latest-state snapshot builds (0 disables unless --snapshot.catalog-signing-key-file is set, which defaults to 40000)",
@@ -182,50 +175,9 @@ var (
 		Usage: "Minimum required accessor byte reduction percentage before publishing V12",
 		Value: 1,
 	}
-	snapshotEventLogV8WorkersFlag = &cli.IntFlag{
-		Name:  "workers",
-		Usage: "Parallel worker goroutines for V8 event-log upgrades (default 4, max 16)",
-		Value: 4,
-	}
-	snapshotEventLogV8MaxSegmentsFlag = &cli.IntFlag{
-		Name:  "max-segments",
-		Usage: "Maximum eligible <V8 event-log segments to upgrade in this run (0 = all)",
-	}
-	snapshotEventLogCompactTargetBlocksFlag = &cli.Uint64Flag{
-		Name:  "target-blocks",
-		Usage: "Target maximum block span per compacted event-log segment",
-		Value: 65_536,
-	}
-	snapshotEventLogCompactMaxSourcesFlag = &cli.IntFlag{
-		Name:  "max-source-segments",
-		Usage: "Maximum source segments merged in a single batch",
-		Value: 128,
-	}
-	snapshotEventLogCompactMaxSourceMiBFlag = &cli.Uint64Flag{
-		Name:  "max-source-mib",
-		Usage: "Soft cap on total source main segment bytes (MiB) per compaction batch",
-		Value: 256,
-	}
-	snapshotEventLogCompactMaxPassesFlag = &cli.IntFlag{
-		Name:  "max-passes",
-		Usage: "Maximum compaction batches to run (0 = drain until settled)",
-	}
-	snapshotEventLogCompactDryRunFlag = &cli.BoolFlag{
-		Name:  "dry-run",
-		Usage: "Plan the next event-log compaction batches without writing or publishing changes",
-	}
 	snapshotEventLogCompactRetainFlag = &cli.BoolFlag{
 		Name:  "retain-obsolete",
-		Usage: "Keep replaced event-log files on disk instead of deleting retired obsolete files",
-	}
-	snapshotEventLogV4MergeFlag = &cli.Uint64Flag{
-		Name:  "snapshot.event-log.merge",
-		Usage: "Number of consecutive active event-log segments to merge when --snapshot.to-block is omitted",
-		Value: 8,
-	}
-	snapshotEventLogV4PublishFlag = &cli.BoolFlag{
-		Name:  "publish",
-		Usage: "Atomically publish the verified V4 segment pair into manifest.json (otherwise build and verify only)",
+		Usage: "Keep replaced files on disk instead of deleting retired obsolete files",
 	}
 )
 
@@ -485,7 +437,6 @@ func snapshotCommand() *cli.Command {
 					snapshotETLTempDirFlag,
 					snapshotETLBufferMiBFlag,
 					snapshotETLBatchMiBFlag,
-					snapshotEventLogVersionFlag,
 				},
 				Action: snapshotBuildEventLogsCmd,
 			},
@@ -513,7 +464,6 @@ func snapshotCommand() *cli.Command {
 					snapshotETLTempDirFlag,
 					snapshotETLBufferMiBFlag,
 					snapshotETLBatchMiBFlag,
-					snapshotEventLogVersionFlag,
 				},
 				Action: snapshotBuildDerivedIndexesCmd,
 			},
@@ -538,53 +488,6 @@ func snapshotCommand() *cli.Command {
 					snapshotHistoryMigrateJSONFlag,
 				},
 				Action: snapshotMigrateHistoryV7Cmd,
-			},
-			{
-				Name:  "migrate-event-logs-v4",
-				Usage: "Rewrite consecutive active event-log segments as a compact V4 main segment without opening chaindata",
-				Flags: []cli.Flag{
-					dataDirFlag,
-					snapshotDirFlag,
-					snapshotFromBlockFlag,
-					snapshotToBlockFlag,
-					snapshotEventLogV4MergeFlag,
-					snapshotEventLogV4PublishFlag,
-				},
-				Action: snapshotMigrateEventLogsV4Cmd,
-			},
-			{
-				Name:        "compact-event-logs",
-				Usage:       "Compact legacy or small event-log segments into 65k-block V6+V3 pairs",
-				Description: "Merges consecutive event-log segments into compressed V6 main segments + V3 bloom filter indexes, verifies outputs, atomically updates manifest.json, and reclaims obsolete retired files.",
-				Flags: []cli.Flag{
-					dataDirFlag,
-					snapshotDirFlag,
-					snapshotEventLogVersionFlag,
-					snapshotEventLogCompactTargetBlocksFlag,
-					snapshotEventLogCompactMaxSourcesFlag,
-					snapshotEventLogCompactMaxSourceMiBFlag,
-					snapshotEventLogCompactMaxPassesFlag,
-					snapshotEventLogCompactDryRunFlag,
-					snapshotEventLogCompactRetainFlag,
-					snapshotHistoryMigrateJSONFlag,
-				},
-				Action: snapshotCompactEventLogsCmd,
-			},
-			{
-				Name:        "upgrade-event-logs-v8",
-				Usage:       "Upgrade active <V8 event-log segments into txDict-free V8 segments in parallel batches",
-				Description: "Default is a read-only dry-run inventory (or when --dry-run is set). Pass --yes with gtron stopped to fast-transcode V6/V7 segments (and upgrade older V2/V4/V5 segments) to txDict-free V8 in bounded parallel batches, verify every output, atomically update manifest.json, and unlink obsolete replaced files unless --retain-obsolete is set.",
-				Flags: []cli.Flag{
-					dataDirFlag,
-					snapshotDirFlag,
-					snapshotEventLogV8WorkersFlag,
-					snapshotEventLogV8MaxSegmentsFlag,
-					snapshotEventLogCompactRetainFlag,
-					snapshotEventLogCompactDryRunFlag,
-					snapshotHistoryMigrateYesFlag,
-					snapshotHistoryMigrateJSONFlag,
-				},
-				Action: snapshotUpgradeEventLogsV8Cmd,
 			},
 			{
 				Name:        "upgrade-history-accessors-v12",
@@ -1486,10 +1389,6 @@ func snapshotBuildEventLogsCmd(ctx *cli.Context) (retErr error) {
 	if err != nil {
 		return err
 	}
-	eventLogVersion, err := snapshotEventLogBuildVersion(ctx)
-	if err != nil {
-		return err
-	}
 	var result *statesnapshots.AggregatorBuildResult
 	if ctx.Bool("snapshot.from-cold") {
 		if _, statErr := os.Stat(dir); os.IsNotExist(statErr) {
@@ -1503,9 +1402,6 @@ func snapshotBuildEventLogsCmd(ctx *cli.Context) (retErr error) {
 		if hook := testAfterColdRebuildLockHook; hook != nil {
 			hook(dir, resolvedDir)
 		}
-		// P1-04: Open reader Manager and Aggregator strictly against canonical
-		// locked resolvedDir AFTER acquiring migration locks, holding locks all
-		// the way through ensureSnapshotManifestChainIdentity.
 		mgr, err := statesnapshots.OpenManager(resolvedDir)
 		if err != nil {
 			return err
@@ -1522,11 +1418,7 @@ func snapshotBuildEventLogsCmd(ctx *cli.Context) (retErr error) {
 		if txHashResolver != nil {
 			mgr.SetEventLogTxHashResolver(txHashResolver)
 		}
-		if err := statesnapshots.PreflightColdEventLogRebuild(resolvedDir, fromBlock, toBlock, eventLogVersion, txHashResolver); err != nil {
-			return err
-		}
 		result, err = statesnapshots.NewAggregator(resolvedDir).BuildEventLogsFromReaderWithBuildOptions(mgr, fromBlock, toBlock, statesnapshots.EventLogBuildOptions{
-			Version:        eventLogVersion,
 			ETL:            etlOpts,
 			TxHashResolver: txHashResolver,
 		})
@@ -1551,7 +1443,7 @@ func snapshotBuildEventLogsCmd(ctx *cli.Context) (retErr error) {
 	}
 	defer closeAncient()
 
-	result, err = statesnapshots.NewAggregator(dir).BuildEventLogsWithBuildOptions(rawdb.NewChainDB(db, ancientReader), fromBlock, toBlock, statesnapshots.EventLogBuildOptions{Version: eventLogVersion, ETL: etlOpts})
+	result, err = statesnapshots.NewAggregator(dir).BuildEventLogsWithBuildOptions(rawdb.NewChainDB(db, ancientReader), fromBlock, toBlock, statesnapshots.EventLogBuildOptions{ETL: etlOpts})
 	if err != nil {
 		return err
 	}
@@ -1601,10 +1493,6 @@ func snapshotBuildDerivedIndexesCmd(ctx *cli.Context) (retErr error) {
 	if err != nil {
 		return err
 	}
-	eventLogVersion, err := snapshotEventLogBuildVersion(ctx)
-	if err != nil {
-		return err
-	}
 	if ctx.Bool("snapshot.from-cold") {
 		if _, statErr := os.Stat(dir); os.IsNotExist(statErr) {
 			return fmt.Errorf("snapshot cold balance-trace build requires verified cold coverage over [%d,%d]", fromBlock, toBlock)
@@ -1613,13 +1501,11 @@ func snapshotBuildDerivedIndexesCmd(ctx *cli.Context) (retErr error) {
 		if err != nil {
 			return err
 		}
-		// P1-04: Hold offline migration locks all the way through
-		// ensureSnapshotManifestChainIdentity on canonical resolvedDir.
 		defer func() { retErr = errors.Join(retErr, unlock()) }()
 		if hook := testAfterColdRebuildLockHook; hook != nil {
 			hook(dir, resolvedDir)
 		}
-		result, err := snapshotBuildDerivedIndexesFromCold(resolvedDir, lockedKV, lockedChainPath, fromBlock, toBlock, eventLogVersion, etlOpts)
+		result, err := snapshotBuildDerivedIndexesFromCold(resolvedDir, lockedKV, lockedChainPath, fromBlock, toBlock, etlOpts)
 		if err != nil {
 			return err
 		}
@@ -1660,11 +1546,10 @@ func snapshotBuildDerivedIndexesCmd(ctx *cli.Context) (retErr error) {
 	}
 
 	result, err := statesnapshots.NewAggregator(dir).BuildDerivedIndexes(chainDB, fromBlock, toBlock, statesnapshots.AggregatorBuildDerivedOptions{
-		BalanceTraces:   true,
-		SectionBlooms:   true,
-		EventLogs:       true,
-		EventLogVersion: eventLogVersion,
-		ETL:             etlOpts,
+		BalanceTraces: true,
+		SectionBlooms: true,
+		EventLogs:     true,
+		ETL:           etlOpts,
 	})
 	if err != nil {
 		return err
@@ -1692,7 +1577,7 @@ func snapshotBuildDerivedIndexesCmd(ctx *cli.Context) (retErr error) {
 	return nil
 }
 
-func snapshotBuildDerivedIndexesFromCold(resolvedDir string, lockedKV ethdb.KeyValueStore, lockedChainPath string, fromBlock, toBlock uint64, eventLogVersion uint32, etlOpts statesnapshots.RestoreETLOptions) (res *statesnapshots.AggregatorBuildResult, retErr error) {
+func snapshotBuildDerivedIndexesFromCold(resolvedDir string, lockedKV ethdb.KeyValueStore, lockedChainPath string, fromBlock, toBlock uint64, etlOpts statesnapshots.RestoreETLOptions) (res *statesnapshots.AggregatorBuildResult, retErr error) {
 	mgr, err := statesnapshots.OpenManager(resolvedDir)
 	if err != nil {
 		return nil, err
@@ -1716,20 +1601,12 @@ func snapshotBuildDerivedIndexesFromCold(resolvedDir string, lockedKV ethdb.KeyV
 	if txHashResolver != nil {
 		mgr.SetEventLogTxHashResolver(txHashResolver)
 	}
-	// Preflight V8 rebuild/replacement preconditions BEFORE building or
-	// publishing ANY derived dataset (balance traces, section blooms, event logs).
-	if err := statesnapshots.PreflightColdEventLogRebuild(resolvedDir, fromBlock, toBlock, eventLogVersion, txHashResolver); err != nil {
-		return nil, err
-	}
 
 	aggregator := statesnapshots.NewAggregator(resolvedDir)
 	combined := &statesnapshots.AggregatorBuildResult{}
-	// Build event logs FIRST so missing block bodies for V8 hydration or pre-V8
-	// recoverability fail closed BEFORE publishing balance traces or section blooms.
 	for _, build := range []func() (*statesnapshots.AggregatorBuildResult, error){
 		func() (*statesnapshots.AggregatorBuildResult, error) {
 			return aggregator.BuildEventLogsFromReaderWithBuildOptions(mgr, fromBlock, toBlock, statesnapshots.EventLogBuildOptions{
-				Version:        eventLogVersion,
 				ETL:            etlOpts,
 				TxHashResolver: txHashResolver,
 			})
@@ -2129,26 +2006,6 @@ func snapshotMigrateHistoryV7Cmd(ctx *cli.Context) error {
 	return nil
 }
 
-func snapshotMigrateEventLogsV4Cmd(ctx *cli.Context) error {
-	if !ctx.IsSet("snapshot.from-block") {
-		return errors.New("snapshot V4 migration requires --snapshot.from-block at an active event-log segment boundary")
-	}
-	cfg := makeConfig(ctx)
-	result, err := statesnapshots.MigrateEventLogsV4(snapshotDir(ctx, cfg.DataDir), statesnapshots.EventLogV4MigrationOptions{
-		FromBlock:  ctx.Uint64("snapshot.from-block"),
-		ToBlock:    ctx.Uint64("snapshot.to-block"),
-		ToBlockSet: ctx.IsSet("snapshot.to-block"),
-		Merge:      ctx.Uint64("snapshot.event-log.merge"),
-		Publish:    ctx.Bool("publish"),
-	})
-	if err != nil {
-		return err
-	}
-	encoder := json.NewEncoder(os.Stdout)
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(result)
-}
-
 // Full-source/state/digest/census verification is mandatory in the restore
 // implementation. Do not repeat the same primitive's full scan in a callback.
 func snapshotRestoreVerificationOptions(db ethdb.KeyValueStore) statesnapshots.RestoreVerifiedSnapshotOptions {
@@ -2180,158 +2037,6 @@ func contextOrBackground(ctx *cli.Context) context.Context {
 		return ctx.Context
 	}
 	return context.Background()
-}
-
-func snapshotCompactEventLogsCmd(ctx *cli.Context) (retErr error) {
-	cfg := makeConfig(ctx)
-	dir := snapshotDir(ctx, cfg.DataDir)
-	maxPasses := ctx.Int("max-passes")
-	maxSourceMiB := ctx.Uint64("max-source-mib")
-	targetVersion := uint32(ctx.Uint("snapshot.event-log.version"))
-	if targetVersion == 0 {
-		targetVersion = statesnapshots.EventLogSegmentV6Version
-	}
-	if targetVersion != statesnapshots.EventLogSegmentV6Version && targetVersion != statesnapshots.EventLogSegmentV7Version && targetVersion != statesnapshots.EventLogSegmentV8Version {
-		return fmt.Errorf("--snapshot.event-log.version for compaction must be 6, 7, or 8, got %d", targetVersion)
-	}
-	compCfg := statesnapshots.EventLogCompactionConfig{
-		TargetBlocks:           ctx.Uint64("target-blocks"),
-		TargetVersion:          targetVersion,
-		MaxSourceSegments:      ctx.Int("max-source-segments"),
-		MaxSourceMainBytes:     maxSourceMiB << 20,
-		RetainObsoleteSegments: ctx.Bool("retain-obsolete"),
-		DryRun:                 ctx.Bool("dry-run"),
-	}
-	if !compCfg.DryRun {
-		resolvedDir, _, lockedKV, lockedChainPath, unlock, err := acquireOfflineSnapshotMigrationLocksWithChainDB(ctx, dir, "offline event-log compaction")
-		if err != nil {
-			return err
-		}
-		dir = resolvedDir
-		defer func() { retErr = errors.Join(retErr, unlock()) }()
-		if targetVersion == statesnapshots.EventLogSegmentV8Version && !compCfg.RetainObsoleteSegments && lockedKV != nil {
-			resolver, closeResolver, err := openOfflineEventLogTxHashResolver(lockedKV, lockedChainPath, resolvedDir, "offline event-log compaction")
-			if err != nil {
-				return err
-			}
-			defer func() { retErr = errors.Join(retErr, closeResolver()) }()
-			compCfg.TxHashResolver = resolver
-		}
-	}
-	var results []statesnapshots.EventLogCompactionResult
-	for pass := 0; maxPasses <= 0 || pass < maxPasses; pass++ {
-		res, err := statesnapshots.CompactEventLogsContext(contextOrBackground(ctx), dir, compCfg)
-		if err != nil {
-			return err
-		}
-		if !res.Compacted && !res.DryRun {
-			if compCfg.MinFromBlockHint > 0 {
-				compCfg.MinFromBlockHint = 0
-				res, err = statesnapshots.CompactEventLogsContext(contextOrBackground(ctx), dir, compCfg)
-				if err != nil {
-					return err
-				}
-			}
-			if !res.Compacted {
-				break
-			}
-		}
-		results = append(results, res)
-		if res.DryRun {
-			break
-		}
-		compCfg.MinFromBlockHint = res.FromBlock
-	}
-	if ctx.Bool("json") {
-		encoder := json.NewEncoder(os.Stdout)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(results)
-	}
-	var totalBefore, totalAfter uint64
-	var deletedFiles, retiredTrimmed int
-	for _, r := range results {
-		totalBefore += r.SourceMainBytes + r.SourceIndexBytes
-		totalAfter += r.NewMainBytes + r.NewIndexBytes
-		deletedFiles += r.DeletedFiles
-		retiredTrimmed += r.RetiredTrimmed
-	}
-	fmt.Printf("Event-log compaction finished: batches=%d before=%s after=%s deletedFiles=%d retiredTrimmed=%d\n",
-		len(results), formatIEC(totalBefore), formatIEC(totalAfter), deletedFiles, retiredTrimmed)
-	return nil
-}
-
-func snapshotUpgradeEventLogsV8Cmd(ctx *cli.Context) (retErr error) {
-	cfg := makeConfig(ctx)
-	dir := snapshotDir(ctx, cfg.DataDir)
-	if dir != "" {
-		dir = filepath.Clean(dir)
-	}
-	maxSegments := ctx.Int("max-segments")
-	if maxSegments < 0 {
-		return fmt.Errorf("--max-segments must be >= 0, got %d", maxSegments)
-	}
-	dryRun := ctx.Bool("dry-run") || !ctx.Bool("yes")
-	retainObsolete := ctx.Bool("retain-obsolete")
-	out := ctx.App.Writer
-	if out == nil {
-		out = os.Stdout
-	}
-	errOut := ctx.App.ErrWriter
-	if errOut == nil {
-		errOut = os.Stderr
-	}
-	var txHashResolver statesnapshots.EventLogTxHashResolver
-	if !dryRun {
-		resolvedDir, _, lockedKV, lockedChainPath, unlock, err := acquireOfflineSnapshotMigrationLocksWithChainDB(ctx, dir, "offline V8 event-log upgrade")
-		if err != nil {
-			return err
-		}
-		dir = resolvedDir
-		defer func() { retErr = errors.Join(retErr, unlock()) }()
-		if !retainObsolete && lockedKV != nil {
-			resolver, closeResolver, err := openOfflineEventLogTxHashResolver(lockedKV, lockedChainPath, resolvedDir, "offline V8 event-log upgrade")
-			if err != nil {
-				return err
-			}
-			defer func() { retErr = errors.Join(retErr, closeResolver()) }()
-			txHashResolver = resolver
-		}
-	}
-	result, err := statesnapshots.UpgradeEventLogsV8Context(contextOrBackground(ctx), dir, statesnapshots.EventLogV8UpgradeOptions{
-		Workers:        ctx.Int("workers"),
-		DryRun:         dryRun,
-		MaxSegments:    maxSegments,
-		RetainObsolete: retainObsolete,
-		TxHashResolver: txHashResolver,
-		Progress: func(p statesnapshots.EventLogV8UpgradeProgress) {
-			fmt.Fprintf(errOut, "event-log V8 upgrade %d/%d upgraded=%d range=[%d,%d] v%d->v8 size=%s->%s elapsed=%s\n",
-				p.Completed, p.TotalEligible, p.Upgraded, p.FromBlock, p.ToBlock, p.SourceVersion,
-				formatIEC(p.BytesBefore), formatIEC(p.BytesAfter), p.Elapsed.Round(time.Millisecond))
-		},
-	})
-	if err != nil {
-		return err
-	}
-	if ctx.Bool("json") {
-		encoder := json.NewEncoder(out)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(result)
-	}
-	if result.DryRun {
-		fmt.Fprintf(out, "Event-log V8 upgrade plan (dry-run; pass --yes with gtron stopped to apply): segments=%d alreadyV8=%d eligible=%d eligibleBytes=%s\n",
-			result.TotalSegments, result.AlreadyV8, result.EligibleSegments, formatIEC(result.BytesBefore))
-		return nil
-	}
-	savedStr := formatIEC(0)
-	if result.BytesSaved > 0 {
-		savedStr = formatIEC(uint64(result.BytesSaved))
-	}
-	fmt.Fprintf(out, "Event-log V8 upgrade finished: segments=%d upgraded=%d remaining=%d batches=%d before=%s after=%s saved=%s deletedFiles=%d retiredTrimmed=%d elapsed=%s\n",
-		result.TotalSegments, result.Upgraded, result.RemainingEligible, result.BatchesPublished,
-		formatIEC(result.BytesBefore), formatIEC(result.BytesAfter), savedStr,
-		result.DeletedFiles, result.RetiredTrimmed,
-		time.Duration(result.ElapsedSeconds*float64(time.Second)).Round(time.Millisecond))
-	return nil
 }
 
 func snapshotUpgradeHistoryAccessorsV12Cmd(ctx *cli.Context) (retErr error) {
@@ -2781,14 +2486,6 @@ func snapshotRestoreV12IndexesCmd(ctx *cli.Context) (retErr error) {
 			result.ClusteredV7Segments)
 	}
 	return nil
-}
-
-func snapshotEventLogBuildVersion(ctx *cli.Context) (uint32, error) {
-	version := uint32(ctx.Uint("snapshot.event-log.version"))
-	if version != statesnapshots.EventLogSegmentVersion && version != statesnapshots.EventLogSegmentV4Version && version != statesnapshots.EventLogSegmentV5Version && version != statesnapshots.EventLogSegmentV6Version && version != statesnapshots.EventLogSegmentV7Version && version != statesnapshots.EventLogSegmentV8Version {
-		return 0, fmt.Errorf("--snapshot.event-log.version must be 2, 4, 5, 6, 7, or 8, got %d", version)
-	}
-	return version, nil
 }
 
 func snapshotDir(ctx *cli.Context, dataDir string) string {

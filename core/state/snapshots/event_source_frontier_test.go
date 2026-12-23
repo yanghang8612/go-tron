@@ -36,7 +36,7 @@ func independentEventFixture(t *testing.T) (*Runner, *coldBuilderChain) {
 	}
 	chain := &coldBuilderChain{db: db, solidified: 4, syncRemaining: 1000, syncRemainingOK: true}
 	r := NewRunner(chain, Config{Dir: t.TempDir(), Enabled: true, HistoryWindow: 100,
-		BuildEventLogs: true, EventLogVersion: EventLogSegmentV4Version,
+		BuildEventLogs: true,
 		DeferDerivedSidecarsWhileSyncing: true, DeferLatestBuildWhileSyncing: true,
 		BuildEventLogsWhileSyncing: true, EventLogIndependentFrontier: true,
 		SyncEventLogCatchupBlocks: 2, SyncEventLogTargetBlock: func() (uint64, bool, bool) { return 3, true, false },
@@ -66,6 +66,7 @@ func TestIndependentEventFrontierLeadsStateAndHandsOff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	manager.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(chain.db.(*rawdb.ChainDB)))
 	var seen uint64
 	if err := manager.IterateEventLogs(1, 3, EventLogFilter{}, func(row EventLog) (bool, error) {
 		seen++
@@ -204,6 +205,7 @@ func TestIndependentEventFutureFilesRequireCanonicalCompleteCut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	manager.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(chain.db.(*rawdb.ChainDB)))
 	manager.SetEventLogCanonicalVerifier(NewCanonicalEventLogVerifier(chain))
 	// Even a request for the known prefix must not trust an incomplete whole
 	// ref: a filtered empty candidate set is not proof that future logs are absent.
@@ -359,6 +361,7 @@ func TestIndependentEventHistoryBatchPreservesPreparedSuffix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	manager.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(chain.db.(*rawdb.ChainDB)))
 	manager.SetEventLogCanonicalVerifier(NewCanonicalEventLogVerifier(chain))
 	if covered, err := manager.EventLogIndexedRangeCovered(1, 3); err != nil || !covered {
 		t.Fatal("prepared suffix became unavailable", covered, err)
@@ -367,7 +370,7 @@ func TestIndependentEventHistoryBatchPreservesPreparedSuffix(t *testing.T) {
 
 func TestIndependentEventRepairBeyondDemandRequiresOfflineRebuild(t *testing.T) {
 	r, chain := independentEventFixture(t)
-	built, err := NewAggregator(r.cfg.Dir).BuildEventLogsWithBuildOptions(chain.db.(*rawdb.ChainDB), 1, 4, EventLogBuildOptions{Version: EventLogSegmentV4Version})
+	built, err := NewAggregator(r.cfg.Dir).BuildEventLogsWithBuildOptions(chain.db.(*rawdb.ChainDB), 1, 4, EventLogBuildOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,7 +418,7 @@ func TestIndependentEventRepairBeyondDemandRequiresOfflineRebuild(t *testing.T) 
 func TestIndependentEventLegacyV4UnanchoredCompatAndBoundary(t *testing.T) {
 	r, chain := independentEventFixture(t)
 	db := chain.db.(*rawdb.ChainDB)
-	built, err := NewAggregator(r.cfg.Dir).BuildEventLogsWithBuildOptions(db, 1, 2, EventLogBuildOptions{Version: EventLogSegmentV4Version})
+	built, err := NewAggregator(r.cfg.Dir).BuildEventLogsWithBuildOptions(db, 1, 2, EventLogBuildOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -451,6 +454,7 @@ func TestIndependentEventLegacyV4UnanchoredCompatAndBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mgr.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(db))
 	mgr.SetEventLogCanonicalSource(chain)
 	if covered, err := mgr.EventLogIndexedRangeCovered(1, 4); err != nil || !covered {
 		t.Fatalf("mixed legacy+anchored coverage = %v/%v, want true/nil", covered, err)

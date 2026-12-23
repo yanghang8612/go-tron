@@ -1233,3 +1233,34 @@ func uvarintLen(value uint64) int {
 	var scratch [binary.MaxVarintLen64]byte
 	return binary.PutUvarint(scratch[:], value)
 }
+
+func checkedCandidateSavings(current, candidate uint64) int64 {
+	if current == 0 {
+		return 0
+	}
+	if candidate <= current {
+		return int64(milliRatio(current-candidate, current))
+	}
+	over := candidate - current
+	ratio := milliRatio(over, current)
+	if ratio > uint64(math.MaxInt64) {
+		return math.MinInt64
+	}
+	return -int64(ratio)
+}
+
+func milliRatio(value, total uint64) uint64 {
+	if total == 0 {
+		return 0
+	}
+	whole := value / total
+	if whole > math.MaxUint64/1000 {
+		return math.MaxUint64
+	}
+	base := whole * 1000
+	remainder := value % total
+	if remainder > math.MaxUint64/1000 {
+		return math.MaxUint64
+	}
+	return base + remainder*1000/total
+}

@@ -34,7 +34,7 @@ func BenchmarkEventLogV4CompleteBuild(b *testing.B) {
 			b.SetBytes(int64(tc.n * tc.dataBytes))
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, err := buildEventLogV4SegmentFromReaderWorkers(reader, dir, "", 1, toBlock, 1); err != nil {
+				if _, _, err := buildEventLogV8PairFromReaderWorkers(reader, dir, 1, toBlock, 1); err != nil {
 					b.Fatal(err)
 				}
 			}

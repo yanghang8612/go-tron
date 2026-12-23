@@ -17,7 +17,7 @@ func pinnedVerificationFixture(t *testing.T) (string, *Manager, SegmentRef, Segm
 	dir := t.TempDir()
 	row := eventLogV3TestRow(1, 0, 0, common.BytesToAddress(eventLogTestAddress(0x73)),
 		common.Hash{0x31}, common.Hash{0x41}, common.Hash{0xe3}, []byte{0x33})
-	ref, err := BuildEventLogV4SegmentFromReader(eventLogRowsReader{rows: []EventLog{row}}, dir, "log/pinned-proof.seg", 1, 1)
+	ref, err := BuildEventLogSegmentFromReader(eventLogRowsReader{rows: []EventLog{row}}, dir, "log/pinned-proof.seg", 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

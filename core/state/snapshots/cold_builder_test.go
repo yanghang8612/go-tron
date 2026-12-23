@@ -1205,7 +1205,6 @@ func TestColdBuilderDecouplesAndRestartsDerivedSidecarCatchup(t *testing.T) {
 		BatchBlocks:                      1,
 		DeferDerivedSidecarsWhileSyncing: true,
 		BuildEventLogs:                   true,
-		EventLogVersion:                  EventLogSegmentV4Version,
 	}
 	runner := NewRunner(chain, cfg)
 	for pass := uint64(1); pass <= 2; pass++ {
@@ -1314,7 +1313,6 @@ func TestColdBuilderKeepsRequiredEventLogCoverageMovingDuringSync(t *testing.T) 
 		DeferHistoryBuildWhileSyncing:    false,
 		DeferDerivedSidecarsWhileSyncing: true,
 		BuildEventLogs:                   true,
-		EventLogVersion:                  EventLogSegmentV4Version,
 	}
 
 	// Establish a restart-safe history/event-log gap using the normal sync-time
@@ -2778,6 +2776,7 @@ func TestColdBuilderBuildsEventLogsWithHistorySegment(t *testing.T) {
 	if err != nil || !covered {
 		t.Fatalf("EventLogIndexedRangeCovered = %v/%v, want true/nil", covered, err)
 	}
+	mgr.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(db))
 	var rows []EventLog
 	if err := mgr.IterateEventLogs(1, 1, EventLogFilter{
 		Addresses: []common.Address{common.BytesToAddress(addr)},
@@ -2821,7 +2820,6 @@ func TestColdBuilderCatchupKeepsEventLogIndexesSegmentLocal(t *testing.T) {
 		HistoryWindow:   1,
 		BatchBlocks:     1,
 		BuildEventLogs:  true,
-		EventLogVersion: EventLogSegmentV4Version,
 	}
 	for pass := uint64(1); pass <= 2; pass++ {
 		// Recreate the lifecycle on every pass to exercise manifest/stage resume
@@ -2855,8 +2853,8 @@ func TestColdBuilderCatchupKeepsEventLogIndexesSegmentLocal(t *testing.T) {
 		}
 		version := segment.header.version
 		_ = segment.Close()
-		if version != EventLogSegmentV4Version {
-			t.Fatalf("event-log %s version = %d, want V3", ref.Path, version)
+		if version != EventLogSegmentV8Version {
+			t.Fatalf("event-log %s version = %d, want V8", ref.Path, version)
 		}
 	}
 	if _, err := VerifyManifestFiles(dir, VerifyManifestOptions{RequireRegistered: true, RequireChecksums: true}); err != nil {
@@ -2866,6 +2864,7 @@ func TestColdBuilderCatchupKeepsEventLogIndexesSegmentLocal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(rawdb.NewChainDB(db, nil)))
 	var rows []EventLog
 	if err := mgr.IterateEventLogs(1, 2, EventLogFilter{
 		Addresses: []common.Address{common.BytesToAddress(address)},

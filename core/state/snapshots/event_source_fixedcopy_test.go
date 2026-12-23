@@ -117,7 +117,7 @@ func TestIndependentEventFixedCopy(t *testing.T) {
 		"method_limit": "Actual same-source event build and full requested-range coverage; existing prefix files/ancient are not captured, so this is not complete lifecycle throughput or equal-work speedup.",
 	}
 	started, cpu := time.Now(), eventPerfCPU()
-	built, err := NewAggregator(out).BuildEventLogsWithBuildOptions(chainDB, from, to, EventLogBuildOptions{Version: EventLogSegmentV4Version})
+	built, err := NewAggregator(out).BuildEventLogsWithBuildOptions(chainDB, from, to, EventLogBuildOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,6 +129,7 @@ func TestIndependentEventFixedCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	manager.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(chainDB))
 	manager.SetEventLogCanonicalSource(chain)
 	covered, err := manager.EventLogIndexedRangeCovered(from, to)
 	if err != nil || !covered {

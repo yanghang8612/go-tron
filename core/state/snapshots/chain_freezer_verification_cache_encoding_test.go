@@ -209,7 +209,7 @@ func TestRecordTrustedEventLogsAdvisoryPersistFailureDoesNotFailOrPoison(t *test
 	dir := t.TempDir()
 	row := eventLogV3TestRow(1, 0, 0, common.BytesToAddress(eventLogTestAddress(0x74)),
 		common.Hash{0x32}, common.Hash{0x42}, common.Hash{0xe4}, []byte{0x34})
-	ref, err := BuildEventLogV4SegmentFromReader(eventLogRowsReader{rows: []EventLog{row}}, dir, "log/advisory-proof.seg", 1, 1)
+	ref, err := BuildEventLogSegmentFromReader(eventLogRowsReader{rows: []EventLog{row}}, dir, "log/advisory-proof.seg", 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +274,7 @@ func TestRecordTrustedEventLogsDefersPersistAboveThresholdAndFlushes(t *testing.
 	buildPair := func(blockNum uint64, segName, idxName string) (SegmentRef, SegmentRef) {
 		row := eventLogV3TestRow(blockNum, 0, 0, common.BytesToAddress(eventLogTestAddress(byte(0x80+blockNum))),
 			common.Hash{byte(0x10 + blockNum)}, common.Hash{byte(0x20 + blockNum)}, common.Hash{byte(0x30 + blockNum)}, []byte{byte(blockNum)})
-		seg, err := BuildEventLogV4SegmentFromReader(eventLogRowsReader{rows: []EventLog{row}}, dir, segName, blockNum, blockNum)
+		seg, err := BuildEventLogSegmentFromReader(eventLogRowsReader{rows: []EventLog{row}}, dir, segName, blockNum, blockNum)
 		if err != nil {
 			t.Fatal(err)
 		}

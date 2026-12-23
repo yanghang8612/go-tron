@@ -49,17 +49,22 @@ func TestEventLogQueryReusesVerifiedCompanionsWithoutScanningNonCandidates(t *te
 	if err != nil {
 		t.Fatalf("BuildEventLogSegmentFromChain 2: %v", err)
 	}
-	indexRef, err := BuildEventLogIndexSegmentFromEventLogSegments(dir, []SegmentRef{ref1, ref2}, "log/event-log-query-cache.idx")
+	indexRef1, err := BuildEventLogIndexSegmentFromEventLogSegments(dir, []SegmentRef{ref1}, "log/event-log-query-cache-1.idx")
 	if err != nil {
-		t.Fatalf("BuildEventLogIndexSegmentFromEventLogSegments: %v", err)
+		t.Fatalf("BuildEventLogIndexSegmentFromEventLogSegments 1: %v", err)
 	}
-	if err := PublishManifest(dir, NewManifest(0, 0, []SegmentRef{ref1, ref2, indexRef})); err != nil {
+	indexRef2, err := BuildEventLogIndexSegmentFromEventLogSegments(dir, []SegmentRef{ref2}, "log/event-log-query-cache-2.idx")
+	if err != nil {
+		t.Fatalf("BuildEventLogIndexSegmentFromEventLogSegments 2: %v", err)
+	}
+	if err := PublishManifest(dir, NewManifest(0, 0, []SegmentRef{ref1, indexRef1, ref2, indexRef2})); err != nil {
 		t.Fatalf("PublishManifest: %v", err)
 	}
 	mgr, err := OpenManager(dir)
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(db))
 	filter := EventLogFilter{
 		Addresses: []common.Address{common.BytesToAddress(matchAddress)},
 		Topics:    [][]common.Hash{{matchTopic}},
@@ -84,13 +89,14 @@ func TestEventLogQueryReusesVerifiedCompanionsWithoutScanningNonCandidates(t *te
 
 	assertRows(collect(mgr))
 	first := mgr.chainVerificationCache.Stats()
-	if first.EventFullVerified != 1 || first.EventMemoryHits != 0 {
-		t.Fatalf("first query verification stats = %+v, want one full proof", first)
+	if first.EventFullVerified != 2 || first.EventMemoryHits != 0 {
+		t.Fatalf("first query verification stats = %+v, want two full proofs", first)
 	}
 	restarted, err := OpenManager(dir)
 	if err != nil {
 		t.Fatalf("OpenManager after persisted proof: %v", err)
 	}
+	restarted.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(db))
 
 	// An in-process memory hit must not reopen or re-hash a non-candidate event
 	// segment. Strong inode/ctime fingerprints reject mode/ctime mutations, so
@@ -124,8 +130,8 @@ func TestEventLogQueryReusesVerifiedCompanionsWithoutScanningNonCandidates(t *te
 		t.Fatalf("cached query did not hit memory proof: before=%+v after=%+v", first, second)
 	}
 	assertRows(collect(restarted))
-	if stats := restarted.chainVerificationCache.Stats(); stats.EventPersistentHits != 1 || stats.EventFullVerified != 0 {
-		t.Fatalf("restart proof stats=%+v, want one identity-bound persistent hit", stats)
+	if stats := restarted.chainVerificationCache.Stats(); stats.EventPersistentHits != 2 || stats.EventFullVerified != 0 {
+		t.Fatalf("restart proof stats=%+v, want two identity-bound persistent hits", stats)
 	}
 }
 
@@ -163,7 +169,7 @@ func TestEventLogPersistentProofRehashesSameIdentityCompanion(t *testing.T) {
 		common.BytesToAddress(eventLogTestAddress(0x73)),
 		common.Hash{0x31}, common.Hash{0x41}, common.Hash{0xe3}, []byte{0x33},
 	)
-	ref, err := BuildEventLogV4SegmentFromReader(eventLogRowsReader{rows: []EventLog{row}}, dir, "log/event-log-same-identity.seg", 1, 1)
+	ref, err := BuildEventLogSegmentFromReader(eventLogRowsReader{rows: []EventLog{row}}, dir, "log/event-log-same-identity.seg", 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,6 +184,7 @@ func TestEventLogPersistentProofRehashesSameIdentityCompanion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mgr.SetEventLogTxHashResolver(newTestEventLogTxHashResolver([]EventLog{row}))
 	if _, err := mgr.IterateCoveredEventLogs(1, 1, EventLogFilter{}, func(EventLog) (bool, error) { return true, nil }); err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +210,7 @@ func TestEventLogPersistentProofRehashesSameIdentityCompanion(t *testing.T) {
 		_ = file.Close()
 		t.Fatal("fixture is not V3")
 	}
-	offset := int64(header.v3.txDictOffset + 8)
+	offset := int64(header.v3.blockDictOffset + 8)
 	var one [1]byte
 	if _, err := file.ReadAt(one[:], offset); err != nil {
 		_ = file.Close()
@@ -236,6 +243,7 @@ func TestEventLogPersistentProofRehashesSameIdentityCompanion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	restarted.SetEventLogTxHashResolver(newTestEventLogTxHashResolver([]EventLog{row}))
 	_, err = restarted.IterateCoveredEventLogs(1, 1, EventLogFilter{}, func(EventLog) (bool, error) { return true, nil })
 	if err == nil {
 		t.Fatal("persistent proof accepted same-size/same-mtime companion corruption")
@@ -243,7 +251,7 @@ func TestEventLogPersistentProofRehashesSameIdentityCompanion(t *testing.T) {
 }
 
 func TestEventLogQueryCachePersistenceFailureIsAdvisory(t *testing.T) {
-	dir, _ := buildEventLogVerificationFixture(t, 2, 1)
+	dir, _, db := buildEventLogVerificationFixtureWithDB(t, 2, 1)
 	if err := os.Remove(filepath.Join(dir, chainFreezerVerificationCacheFile)); err != nil && !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
@@ -251,6 +259,7 @@ func TestEventLogQueryCachePersistenceFailureIsAdvisory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mgr.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(db))
 	badCacheDir := filepath.Join(dir, "not-a-directory")
 	if err := os.WriteFile(badCacheDir, []byte("block cache writes"), 0o600); err != nil {
 		t.Fatal(err)
@@ -279,7 +288,7 @@ func TestEventLogQueryCachePersistenceFailureIsAdvisory(t *testing.T) {
 }
 
 func TestUnfilteredEventLogQueryReusesCompanionProof(t *testing.T) {
-	dir, _ := buildEventLogVerificationFixture(t, 2, 1)
+	dir, _, db := buildEventLogVerificationFixtureWithDB(t, 2, 1)
 	if err := os.Remove(filepath.Join(dir, chainFreezerVerificationCacheFile)); err != nil && !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
@@ -287,6 +296,7 @@ func TestUnfilteredEventLogQueryReusesCompanionProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mgr.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(db))
 	query := func() {
 		t.Helper()
 		var rows []EventLog

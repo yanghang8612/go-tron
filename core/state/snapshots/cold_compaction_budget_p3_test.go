@@ -365,6 +365,7 @@ func TestCompactionBudgetP3BusyEventLogFairShareStaysOne(t *testing.T) {
 		CompactMaxSteps:    4,
 		BuildEventLogs:     true,
 		CompactEventLogs:   true,
+		EventLogCompaction: EventLogCompactionConfig{MinV5MergeSegments: 2},
 		HeavyWorkGate:      maintenance.NewHeavyWorkGate(),
 		MetricsNamespace:   "test/" + strings.ReplaceAll(t.Name(), "/", "_") + "/",
 	})

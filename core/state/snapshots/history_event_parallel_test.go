@@ -74,7 +74,7 @@ func parallelHistoryEventRunner(chain ChainSource, dir string, blocks, txs int) 
 		Dir: dir, Enabled: true, HistoryWindow: 1, BatchBlocks: uint64(blocks) * 4,
 		BatchTxNums: uint64(blocks*txs) * 4, MetricsNamespace: dir,
 		HistoryCatchupMode: HistoryCatchupThroughput,
-		BuildEventLogs:     true, EventLogVersion: EventLogSegmentV4Version,
+		BuildEventLogs:     true,
 		DeferDerivedSidecarsWhileSyncing: true, BuildEventLogsWhileSyncing: true,
 		HeavyWorkGate:             maintenance.NewHeavyWorkGate(),
 		HistoryLoadProbe:          func() maintenance.StoragePressure { return healthyHistoryLoad(time.Now()) },
@@ -104,7 +104,6 @@ func TestParallelHistoryEventAdmission(t *testing.T) {
 		{"high latency", func(r *Runner) { r.historyLoad.sample.DeviceAwait = 3 * time.Millisecond }},
 		{"soft pressure", func(r *Runner) { r.historyLoad.level = 1 }},
 		{"hard pressure", func(r *Runner) { r.historyLoad.sample.WriteStalled = true }},
-		{"legacy event", func(r *Runner) { r.cfg.EventLogVersion = EventLogSegmentVersion }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := parallelHistoryEventRunner(&coldBuilderChain{syncRemainingOK: true, syncRemaining: 1000}, t.TempDir(), 8, 4)
@@ -403,6 +402,7 @@ func TestParallelHistoryEventSameFilesAndQueries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		mgr.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(rawdb.NewChainDB(db, nil)))
 		var changes []*rawdb.StateDomainChange
 		if err := mgr.IterateStateDomainChanges(1, 128, func(change *rawdb.StateDomainChange) (bool, error) {
 			copy := *change

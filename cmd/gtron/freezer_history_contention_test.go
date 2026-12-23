@@ -85,7 +85,7 @@ func TestSyncEventLogTargetDeferredNotifiesActualDirectV2Job(t *testing.T) {
 			}
 			dir := t.TempDir()
 			coldChain := contentionColdChain{db: db}
-			cfg := snapshots.Config{Dir: dir, Enabled: true, HistoryWindow: 1, BatchBlocks: 64, BuildEventLogs: true, EventLogVersion: snapshots.EventLogSegmentV4Version, DeferDerivedSidecarsWhileSyncing: !caughtUp, MetricsNamespace: "test/target-notify/bootstrap/"}
+			cfg := snapshots.Config{Dir: dir, Enabled: true, HistoryWindow: 1, BatchBlocks: 64, BuildEventLogs: true, DeferDerivedSidecarsWhileSyncing: !caughtUp, MetricsNamespace: "test/target-notify/bootstrap/"}
 			bootstrap := snapshots.NewRunner(coldChain, cfg)
 			built, err := bootstrap.OnePass()
 			if err != nil || !built.Built || built.EventLogBuilt != caughtUp {

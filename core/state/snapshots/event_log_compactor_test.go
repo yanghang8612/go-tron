@@ -19,15 +19,11 @@ import (
 
 func buildV4TestPairForCompactor(t *testing.T, dir string, fromBlock, toBlock uint64, anchor common.Hash, rows []EventLog) (SegmentRef, SegmentRef) {
 	t.Helper()
-	evRef, err := BuildEventLogV4SegmentFromReader(eventLogRowsReader{rows: rows}, dir, "", fromBlock, toBlock)
+	evRef, idxRef, err := buildEventLogV8PairFromReaderWorkers(eventLogRowsReader{rows: rows}, dir, fromBlock, toBlock, 1)
 	if err != nil {
-		t.Fatalf("BuildEventLogV4SegmentFromReader [%d,%d]: %v", fromBlock, toBlock, err)
+		t.Fatalf("buildEventLogV8PairFromReaderWorkers [%d,%d]: %v", fromBlock, toBlock, err)
 	}
 	evRef.SourceBlockHash = anchor.Hex()
-	idxRef, err := writeFreshEventLogV4Index(dir, evRef, "")
-	if err != nil {
-		t.Fatalf("writeFreshEventLogV4Index [%d,%d]: %v", fromBlock, toBlock, err)
-	}
 	return evRef, idxRef
 }
 
@@ -80,8 +76,9 @@ func TestEventLogCompactorMergesV4PairsToV5AndCleansUp(t *testing.T) {
 	}
 
 	res, err := CompactEventLogs(dir, EventLogCompactionConfig{
-		TargetBlocks:      65_536,
-		VerificationCache: cache,
+		TargetBlocks:       65_536,
+		MinV5MergeSegments: 2,
+		VerificationCache:  cache,
 	})
 	if err != nil {
 		t.Fatalf("CompactEventLogs: %v", err)
@@ -132,6 +129,7 @@ func TestEventLogCompactorMergesV4PairsToV5AndCleansUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mgr.SetEventLogTxHashResolver(newTestEventLogTxHashResolver(allRows))
 	var got []EventLog
 	if err := mgr.IterateEventLogs(1, 100, EventLogFilter{
 		Addresses: []common.Address{addrA},
@@ -186,7 +184,7 @@ func TestEventLogCompactorPreservesPublishedCatalogLeases(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := CompactEventLogs(dir, EventLogCompactionConfig{})
+	res, err := CompactEventLogs(dir, EventLogCompactionConfig{MinV5MergeSegments: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,43 +198,6 @@ func TestEventLogCompactorPreservesPublishedCatalogLeases(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, oldRef.Path)); err != nil {
 			t.Fatalf("leased file %q should remain on disk: %v", oldRef.Path, err)
 		}
-	}
-}
-
-func TestEventLogCompactorCrossingLegacyIndexSafety(t *testing.T) {
-	dir := t.TempDir()
-	addr := common.BytesToAddress(eventLogTestAddress(0x74))
-	ev1, _ := buildV4TestPairForCompactor(t, dir, 1, 5, common.Hash{1}, []EventLog{
-		eventLogV3TestRow(1, 0, 0, addr, common.Hash{1}, common.Hash{11}, common.Hash{21}, []byte("a")),
-	})
-	ev2, _ := buildV4TestPairForCompactor(t, dir, 6, 10, common.Hash{2}, []EventLog{
-		eventLogV3TestRow(6, 0, 0, addr, common.Hash{2}, common.Hash{12}, common.Hash{22}, []byte("b")),
-	})
-	// Single multi-segment V2 index spanning both segments [1,10]
-	combinedIdx, err := BuildEventLogIndexSegmentFromEventLogSegments(dir, []SegmentRef{ev1, ev2}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := NewAggregator(dir).Integrate(0, 0, []SegmentRef{ev1, ev2, combinedIdx}); err != nil {
-		t.Fatal(err)
-	}
-
-	// Trying with TargetBlocks: 5 can't merge ev1+ev2 without exceeding TargetBlocks, so must skip cleanly rather than breaking combinedIdx.
-	resSmall, err := CompactEventLogs(dir, EventLogCompactionConfig{TargetBlocks: 5})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resSmall.Compacted {
-		t.Fatalf("should not break crossing index [1,10] with target 5: %+v", resSmall)
-	}
-
-	// With TargetBlocks >= 10, both ev1+ev2 and combinedIdx fit in one batch and merge cleanly!
-	resFit, err := CompactEventLogs(dir, EventLogCompactionConfig{TargetBlocks: 16})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !resFit.Compacted || resFit.FromBlock != 1 || resFit.ToBlock != 10 {
-		t.Fatalf("expected clean merge over [1,10], got %+v", resFit)
 	}
 }
 
@@ -254,12 +215,13 @@ func TestColdBuilderCompactsEventLogsAfterHistory(t *testing.T) {
 	}
 
 	runner := NewRunner(nil, Config{
-		Dir:              dir,
-		Enabled:          true,
-		BuildEventLogs:   true,
-		CompactEventLogs: true,
-		HeavyWorkGate:    maintenance.NewHeavyWorkGate(),
-		MetricsNamespace: "test/eventlog-compaction/",
+		Dir:                dir,
+		Enabled:            true,
+		BuildEventLogs:     true,
+		CompactEventLogs:   true,
+		EventLogCompaction: EventLogCompactionConfig{MinV5MergeSegments: 2},
+		HeavyWorkGate:      maintenance.NewHeavyWorkGate(),
+		MetricsNamespace:   "test/eventlog-compaction/",
 	})
 	res, err := runner.compactHistory(context.Background(), false)
 	if err != nil {
@@ -291,7 +253,7 @@ func TestEventLogCompactorConcurrentManifestSafety(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sel, ok, err := selectEventLogCompactionRun(dir, manifest, EventLogCompactionConfig{}.withDefaults())
+	sel, ok, err := selectEventLogCompactionRun(dir, manifest, EventLogCompactionConfig{MinV5MergeSegments: 2}.withDefaults())
 	if err != nil || !ok {
 		t.Fatalf("selectEventLogCompactionRun: ok=%v err=%v", ok, err)
 	}
@@ -299,7 +261,7 @@ func TestEventLogCompactorConcurrentManifestSafety(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v5Ref, idxRef, err := buildAnchoredEventLogV5Pair(pinned, dir, sel.fromBlock, sel.toBlock, sel.sources)
+	v8Ref, idxRef, _, err := buildAnchoredEventLogCompactPairContextWithProofAndScope(context.Background(), pinned, dir, sel.fromBlock, sel.toBlock, sel.sources, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +273,7 @@ func TestEventLogCompactorConcurrentManifestSafety(t *testing.T) {
 	if _, err := NewAggregator(dir).Integrate(0, 0, []SegmentRef{ev3, idx3}); err != nil {
 		t.Fatal(err)
 	}
-	published, err := publishEventLogCompactionManifest(dir, sel, []SegmentRef{v5Ref, idxRef})
+	published, err := publishEventLogCompactionManifest(dir, sel, []SegmentRef{v8Ref, idxRef})
 	if err != nil {
 		t.Fatalf("expected concurrent publish in disjoint range [11,15] to succeed: %v", err)
 	}
@@ -320,7 +282,7 @@ func TestEventLogCompactorConcurrentManifestSafety(t *testing.T) {
 	}
 
 	// 2. Concurrent change inside selected range MUST fail closed without mutating manifest.
-	if _, err := publishEventLogCompactionManifest(dir, sel, []SegmentRef{v5Ref, idxRef}); err == nil || !strings.Contains(err.Error(), "changed concurrently") {
+	if _, err := publishEventLogCompactionManifest(dir, sel, []SegmentRef{v8Ref, idxRef}); err == nil || !strings.Contains(err.Error(), "changed concurrently") {
 		t.Fatalf("expected fail-closed error when range already mutated concurrently, got %v", err)
 	}
 }
@@ -354,6 +316,7 @@ func TestColdBuilderEventLogCompactionDoesNotStarveBehindRoutingAndHistory(t *te
 		CompactMaxSteps:    4,
 		BuildEventLogs:     true,
 		CompactEventLogs:   true,
+		EventLogCompaction: EventLogCompactionConfig{MinV5MergeSegments: 2},
 		HeavyWorkGate:      maintenance.NewHeavyWorkGate(),
 		MetricsNamespace:   "test/" + strings.ReplaceAll(t.Name(), "/", "_") + "/",
 	})
@@ -468,6 +431,7 @@ func TestColdBuilderEventLogCompactionSoftLoadArmsPendingAndBusyCap(t *testing.T
 		CompactMaxSteps:    1, // < 2 to prove small CompactMaxSteps still reports event-log readiness
 		BuildEventLogs:     true,
 		CompactEventLogs:   true,
+		EventLogCompaction: EventLogCompactionConfig{MinV5MergeSegments: 2},
 		HeavyWorkGate:      maintenance.NewHeavyWorkGate(),
 		HistoryLoadProbe:   probe,
 		MetricsNamespace:   "test/" + strings.ReplaceAll(t.Name(), "/", "_") + "/",
@@ -475,8 +439,8 @@ func TestColdBuilderEventLogCompactionSoftLoadArmsPendingAndBusyCap(t *testing.T
 	t.Cleanup(runner.cancel)
 
 	evCfg := runner.effectiveEventLogCompactionConfig(true)
-	if !evCfg.NewestFirst || !evCfg.PreferLegacy {
-		t.Fatalf("effectiveEventLogCompactionConfig = {NewestFirst:%v PreferLegacy:%v}, want both true", evCfg.NewestFirst, evCfg.PreferLegacy)
+	if !evCfg.NewestFirst {
+		t.Fatalf("effectiveEventLogCompactionConfig.NewestFirst = %v, want true", evCfg.NewestFirst)
 	}
 	if got := evCfg.MaxSourceMainBytes; got != busyEventLogCompactionMaxSourceMainBytes {
 		t.Fatalf("busy MaxSourceMainBytes = %d, want %d", got, busyEventLogCompactionMaxSourceMainBytes)
@@ -593,6 +557,7 @@ func TestColdBuilderHistoryMergeDoesNotStarveBehindHeavyRouting(t *testing.T) {
 		CompactMaxSteps:    busyHistoryCompactionSources,
 		BuildEventLogs:     true,
 		CompactEventLogs:   true,
+		EventLogCompaction: EventLogCompactionConfig{MinV5MergeSegments: 2},
 		HeavyWorkGate:      maintenance.NewHeavyWorkGate(),
 		MetricsNamespace:   "test/" + strings.ReplaceAll(t.Name(), "/", "_") + "/",
 	})
@@ -677,8 +642,9 @@ func TestEventLogCompactorNewestFirstPrioritizesHighBlocksAndDrainsAll(t *testin
 
 	// Pass 1: NewestFirst picks highest-block batch [31..60] first.
 	pass1, err := CompactEventLogs(dir, EventLogCompactionConfig{
-		TargetBlocks: 30,
-		NewestFirst:  true,
+		TargetBlocks:       30,
+		MinV5MergeSegments: 2,
+		NewestFirst:        true,
 	})
 	if err != nil {
 		t.Fatalf("pass 1: %v", err)
@@ -689,9 +655,10 @@ func TestEventLogCompactorNewestFirstPrioritizesHighBlocksAndDrainsAll(t *testin
 
 	// Pass 2: MaxToBlockHint=30 sweeps downward cleanly to [1..30].
 	pass2, err := CompactEventLogs(dir, EventLogCompactionConfig{
-		TargetBlocks:   30,
-		NewestFirst:    true,
-		MaxToBlockHint: pass1.FromBlock - 1,
+		TargetBlocks:       30,
+		MinV5MergeSegments: 2,
+		NewestFirst:        true,
+		MaxToBlockHint:     pass1.FromBlock - 1,
 	})
 	if err != nil {
 		t.Fatalf("pass 2: %v", err)
@@ -702,8 +669,9 @@ func TestEventLogCompactorNewestFirstPrioritizesHighBlocksAndDrainsAll(t *testin
 
 	// Pass 3: Nothing remains even with empty hint.
 	pass3, err := CompactEventLogs(dir, EventLogCompactionConfig{
-		TargetBlocks: 30,
-		NewestFirst:  true,
+		TargetBlocks:       30,
+		MinV5MergeSegments: 2,
+		NewestFirst:        true,
 	})
 	if err != nil {
 		t.Fatalf("pass 3: %v", err)
@@ -716,115 +684,7 @@ func TestEventLogCompactorNewestFirstPrioritizesHighBlocksAndDrainsAll(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got []EventLog
-	if err := mgr.IterateEventLogs(1, 60, EventLogFilter{
-		Topics: [][]common.Hash{{topicShared}},
-	}, func(row EventLog) (bool, error) {
-		got = append(got, row)
-		return true, nil
-	}); err != nil {
-		t.Fatalf("IterateEventLogs: %v", err)
-	}
-	if len(got) != len(allRows) {
-		t.Fatalf("IterateEventLogs got %d rows, want %d", len(got), len(allRows))
-	}
-}
-
-func TestEventLogCompactorNewestFirstPreferLegacySkipsV5TailAndFallsBack(t *testing.T) {
-	dir := t.TempDir()
-	addr := common.BytesToAddress(eventLogTestAddress(0x89))
-	topicShared := common.Hash{0xcc}
-
-	var allRows []EventLog
-	var initialRefs []SegmentRef
-	for seg := uint64(0); seg < 6; seg++ {
-		from := seg*10 + 1
-		to := from + 9
-		var segRows []EventLog
-		for b := from; b <= to; b++ {
-			var txHash, blkHash, uniqTopic common.Hash
-			binary.BigEndian.PutUint64(txHash[24:], b*10)
-			binary.BigEndian.PutUint64(blkHash[24:], b)
-			binary.BigEndian.PutUint64(uniqTopic[24:], b)
-			row := EventLog{
-				BlockNum: b, TxIndex: 0, LogIndex: 0, TxHash: txHash, BlockHash: blkHash, Address: addr,
-				Log: &corepb.TransactionInfo_Log{
-					Address: eventLogV3PayloadAddress(addr),
-					Topics:  [][]byte{topicShared[:], uniqTopic[:]},
-					Data:    []byte("prefer-legacy-payload"),
-				},
-			}
-			segRows = append(segRows, row)
-			allRows = append(allRows, row)
-		}
-		if seg < 4 {
-			evRef, idxRef := buildV4TestPairForCompactor(t, dir, from, to, common.Hash{byte(seg + 1)}, segRows)
-			initialRefs = append(initialRefs, evRef, idxRef)
-		} else {
-			evRef, idxRef, err := buildEventLogV5PairFromReaderWorkers(eventLogRowsReader{rows: segRows}, dir, from, to, 1)
-			if err != nil {
-				t.Fatalf("buildEventLogV5PairFromReaderWorkers [%d,%d]: %v", from, to, err)
-			}
-			evRef.SourceBlockHash = common.Hash{byte(seg + 1)}.Hex()
-			initialRefs = append(initialRefs, evRef, idxRef)
-		}
-	}
-	if err := PublishManifest(dir, NewManifest(1, 1, initialRefs)); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg := EventLogCompactionConfig{
-		TargetBlocks:       20,
-		MinV5MergeSegments: 2,
-		NewestFirst:        true,
-		PreferLegacy:       true,
-	}
-
-	// Pass 1: skips already-V5+V3 tail [41..60] and compacts highest legacy run [21..40].
-	pass1, err := CompactEventLogs(dir, cfg)
-	if err != nil {
-		t.Fatalf("pass 1: %v", err)
-	}
-	if !pass1.Compacted || pass1.FromBlock != 21 || pass1.ToBlock != 40 || pass1.SourceSegments != 2 {
-		t.Fatalf("pass 1 got [%d,%d] sources=%d compacted=%t, want [21,40]/2", pass1.FromBlock, pass1.ToBlock, pass1.SourceSegments, pass1.Compacted)
-	}
-
-	// Pass 2: MaxToBlockHint sweeps downward to remaining legacy run [1..20].
-	cfg2 := cfg
-	cfg2.MaxToBlockHint = pass1.FromBlock - 1
-	pass2, err := CompactEventLogs(dir, cfg2)
-	if err != nil {
-		t.Fatalf("pass 2: %v", err)
-	}
-	if !pass2.Compacted || pass2.FromBlock != 1 || pass2.ToBlock != 20 || pass2.SourceSegments != 2 {
-		t.Fatalf("pass 2 got [%d,%d] sources=%d compacted=%t, want [1,20]/2", pass2.FromBlock, pass2.ToBlock, pass2.SourceSegments, pass2.Compacted)
-	}
-
-	// Pass 3: no legacy runs remain, so PreferLegacy falls back to V5+V3 tail [41..60]
-	// (even starting from a stale MaxToBlockHint=1 wrap-around).
-	cfg3 := cfg
-	cfg3.MaxToBlockHint = 1
-	pass3, err := CompactEventLogs(dir, cfg3)
-	if err != nil {
-		t.Fatalf("pass 3: %v", err)
-	}
-	if !pass3.Compacted || pass3.FromBlock != 41 || pass3.ToBlock != 60 || pass3.SourceSegments != 2 {
-		t.Fatalf("pass 3 got [%d,%d] sources=%d compacted=%t, want [41,60]/2", pass3.FromBlock, pass3.ToBlock, pass3.SourceSegments, pass3.Compacted)
-	}
-
-	// Pass 4: everything is settled.
-	pass4, err := CompactEventLogs(dir, cfg)
-	if err != nil {
-		t.Fatalf("pass 4: %v", err)
-	}
-	if pass4.Compacted {
-		t.Fatalf("pass 4 unexpectedly compacted: %+v", pass4)
-	}
-
-	mgr, err := OpenManager(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mgr.SetEventLogTxHashResolver(newTestEventLogTxHashResolver(allRows))
 	var got []EventLog
 	if err := mgr.IterateEventLogs(1, 60, EventLogFilter{
 		Topics: [][]common.Hash{{topicShared}},
@@ -854,6 +714,7 @@ func TestColdBuilderHistoryMergeDoesNotStarveBehindLightweightRouting(t *testing
 		CompactMaxSteps:    busyHistoryCompactionSources,
 		BuildEventLogs:     true,
 		CompactEventLogs:   true,
+		EventLogCompaction: EventLogCompactionConfig{MinV5MergeSegments: 2},
 		HeavyWorkGate:      maintenance.NewHeavyWorkGate(),
 		MetricsNamespace:   "test/" + strings.ReplaceAll(t.Name(), "/", "_") + "/",
 	})
@@ -946,9 +807,9 @@ func TestEventLogCompactorSplitsAcrossAnchoredUnanchoredBoundary(t *testing.T) {
 			}
 
 			cfg := EventLogCompactionConfig{
-				TargetBlocks: 65_536,
-				NewestFirst:  newestFirst,
-				PreferLegacy: true,
+				TargetBlocks:       65_536,
+				MinV5MergeSegments: 2,
+				NewestFirst:        newestFirst,
 			}
 
 			pass1, err := CompactEventLogs(dir, cfg)
@@ -1003,6 +864,7 @@ func TestEventLogCompactorSplitsAcrossAnchoredUnanchoredBoundary(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			mgr.SetEventLogTxHashResolver(newTestEventLogTxHashResolver(allRows))
 			var got []EventLog
 			if err := mgr.IterateEventLogs(1, 40, EventLogFilter{
 				Topics: [][]common.Hash{{topicShared}},

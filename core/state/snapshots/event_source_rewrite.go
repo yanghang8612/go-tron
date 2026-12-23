@@ -217,30 +217,6 @@ func (m *Manager) EventLogSourceBlockHash(from, to uint64) (common.Hash, bool, e
 	return terminal, verified && terminal != (common.Hash{}), err
 }
 
-func buildAnchoredEventLogV4FromReader(reader rawdb.EventLogReader, dir, path string, from, to uint64) (SegmentRef, error) {
-	return buildAnchoredEventLogV4FromReaderWithScope(reader, dir, path, from, to, nil)
-}
-
-func buildAnchoredEventLogV4FromReaderWithScope(reader rawdb.EventLogReader, dir, path string, from, to uint64, ownerScope *pendingOutputScope) (SegmentRef, error) {
-	anchor, err := requireEventLogReaderAnchor(reader, from, to)
-	if err != nil {
-		return SegmentRef{}, err
-	}
-	ref, err := buildEventLogV4SegmentFromReaderWithScope(reader, dir, path, from, to, ownerScope)
-	if err != nil {
-		return SegmentRef{}, err
-	}
-	current, err := requireEventLogReaderAnchor(reader, from, to)
-	if err != nil {
-		return SegmentRef{}, err
-	}
-	if current != anchor {
-		return SegmentRef{}, fmt.Errorf("snapshots: event-log rewrite terminal source changed at block %d", to)
-	}
-	ref.SourceBlockHash = anchor.Hex()
-	return ref, nil
-}
-
 func buildAnchoredEventLogFromChain(chain *rawdb.ChainDB, to uint64, build func() (SegmentRef, error)) (SegmentRef, error) {
 	if chain == nil {
 		return SegmentRef{}, errors.New("snapshots: nil event source chain")

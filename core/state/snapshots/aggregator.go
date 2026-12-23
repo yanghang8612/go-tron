@@ -38,15 +38,13 @@ type AggregatorBuildChainFreezerOptions struct {
 }
 
 type AggregatorBuildDerivedOptions struct {
-	BalanceTraces   bool
-	SectionBlooms   bool
-	EventLogs       bool
-	EventLogVersion uint32
-	ETL             RestoreETLOptions
+	BalanceTraces bool
+	SectionBlooms bool
+	EventLogs     bool
+	ETL           RestoreETLOptions
 }
 
 type EventLogBuildOptions struct {
-	Version        uint32
 	ETL            RestoreETLOptions
 	TxHashResolver EventLogTxHashResolver
 }
@@ -479,90 +477,7 @@ func (a *Aggregator) BuildEventLogs(chain *rawdb.ChainDB, fromBlock, toBlock uin
 }
 
 func (a *Aggregator) BuildEventLogsWithOptions(chain *rawdb.ChainDB, fromBlock, toBlock uint64, opts RestoreETLOptions) (*AggregatorBuildResult, error) {
-	return a.BuildEventLogsWithBuildOptions(chain, fromBlock, toBlock, EventLogBuildOptions{Version: EventLogSegmentVersion, ETL: opts})
-}
-
-func collectDisplacedEventLogSources(dir string, manifest *Manifest, fromBlock, toBlock uint64) (all []SegmentRef, preV8 []SegmentRef, hasV8 bool, err error) {
-	all, preV8, _, hasV8, err = collectDisplacedEventLogSourcesWithVersions(dir, manifest, fromBlock, toBlock)
-	return all, preV8, hasV8, err
-}
-
-func collectDisplacedEventLogSourcesWithVersions(dir string, manifest *Manifest, fromBlock, toBlock uint64) (all []SegmentRef, preV8 []SegmentRef, probedVersions map[string]uint32, hasV8 bool, err error) {
-	if manifest == nil {
-		return nil, nil, nil, false, nil
-	}
-	all = eventLogRefsInRange(manifest, fromBlock, toBlock)
-	if len(all) > 0 {
-		probedVersions = make(map[string]uint32, len(all))
-	}
-	for _, ref := range all {
-		ver, verErr := eventLogSegmentVersionFast(dir, ref)
-		if verErr != nil {
-			return nil, nil, nil, false, fmt.Errorf("snapshots: probe displaced event-log segment %q: %w", ref.Path, verErr)
-		}
-		probedVersions[ref.Path] = ver
-		if ver == EventLogSegmentV8Version {
-			hasV8 = true
-		} else {
-			preV8 = append(preV8, ref)
-		}
-	}
-	return all, preV8, probedVersions, hasV8, nil
-}
-
-func authenticatedPreV8RefsFromProofs(proofs []*preV8MergeSourceProof, probedVersions map[string]uint32) ([]SegmentRef, error) {
-	var out []SegmentRef
-	for _, p := range proofs {
-		if p == nil || p.checksum == nil || p.checksum.version == 0 {
-			return nil, errors.New("snapshots: missing authenticated displaced event-log source version")
-		}
-		if probedVer, ok := probedVersions[p.checksum.ref.Path]; ok && probedVer != p.checksum.version {
-			return nil, fmt.Errorf("snapshots: displaced event-log segment %q version changed from probed %d to authenticated %d", p.checksum.ref.Path, probedVer, p.checksum.version)
-		}
-		if p.checksum.version < EventLogSegmentV8Version {
-			out = append(out, p.checksum.ref)
-		}
-	}
-	return out, nil
-}
-
-// PreflightColdEventLogRebuild validates cold event-log rebuild preconditions
-// BEFORE any derived dataset (balance traces, section blooms, or event logs)
-// is built or published:
-//   - Rebuilding active V8 event-log segments into a <V8 target requires a
-//     non-nil EventLogTxHashResolver.
-//   - Replacing active pre-V8 event-log segments with V8 requires a non-nil
-//     EventLogTxHashResolver (full recoverability is then verified before
-//     manifest publication).
-func PreflightColdEventLogRebuild(dir string, fromBlock, toBlock uint64, targetVersion uint32, resolver EventLogTxHashResolver) error {
-	if dir == "" {
-		return errors.New("snapshots: empty directory for cold event-log preflight")
-	}
-	if toBlock < fromBlock {
-		return fmt.Errorf("snapshots: event log block range [%d,%d] is inverted", fromBlock, toBlock)
-	}
-	version, err := normalizedEventLogBuildVersion(targetVersion)
-	if err != nil {
-		return err
-	}
-	manifest, err := loadOptionalProductionManifest(dir)
-	if err != nil {
-		return err
-	}
-	if err := validateEventLogRewriteTarget(manifest, fromBlock, toBlock); err != nil {
-		return err
-	}
-	_, preV8, hasV8, err := collectDisplacedEventLogSources(dir, manifest, fromBlock, toBlock)
-	if err != nil {
-		return err
-	}
-	if version < EventLogSegmentV8Version && hasV8 && resolver == nil {
-		return errEventLogV8RequiresResolver
-	}
-	if version == EventLogSegmentV8Version && len(preV8) > 0 && resolver == nil {
-		return errEventLogV8DestructiveRequiresResolver
-	}
-	return nil
+	return a.BuildEventLogsWithBuildOptions(chain, fromBlock, toBlock, EventLogBuildOptions{ETL: opts})
 }
 
 func (a *Aggregator) BuildEventLogsWithBuildOptions(chain *rawdb.ChainDB, fromBlock, toBlock uint64, opts EventLogBuildOptions) (*AggregatorBuildResult, error) {
@@ -575,10 +490,6 @@ func (a *Aggregator) BuildEventLogsWithBuildOptions(chain *rawdb.ChainDB, fromBl
 	if toBlock < fromBlock {
 		return nil, fmt.Errorf("snapshots: event log block range [%d,%d] is inverted", fromBlock, toBlock)
 	}
-	version, err := normalizedEventLogBuildVersion(opts.Version)
-	if err != nil {
-		return nil, err
-	}
 	initialOld, err := loadOptionalProductionManifest(a.dir)
 	if err != nil {
 		return nil, err
@@ -586,25 +497,14 @@ func (a *Aggregator) BuildEventLogsWithBuildOptions(chain *rawdb.ChainDB, fromBl
 	if err := validateEventLogRewriteTarget(initialOld, fromBlock, toBlock); err != nil {
 		return nil, err
 	}
-	displacedAll, displacedPreV8, probedVersions, _, err := collectDisplacedEventLogSourcesWithVersions(a.dir, initialOld, fromBlock, toBlock)
-	if err != nil {
-		return nil, err
-	}
-	var mergeProofs []*preV8MergeSourceProof
-	if version == EventLogSegmentV8Version && len(displacedAll) > 0 {
-		resolver := opts.TxHashResolver
-		if resolver == nil {
-			resolver = NewChainDBEventLogTxHashResolver(chain)
-		}
-		mergeProofs, err = verifyEventLogSourcesBeforeV8Build(context.Background(), a.dir, displacedAll, resolver, true)
+	displacedAll := eventLogRefsInRange(initialOld, fromBlock, toBlock)
+	var mergeProofs []*eventLogMergeSourceProof
+	if len(displacedAll) > 0 {
+		mergeProofs, err = verifyEventLogSourcesBeforeV8Build(context.Background(), a.dir, displacedAll)
 		if err != nil {
 			return nil, err
 		}
-		defer closePreV8MergeSourceProofs(mergeProofs)
-		displacedPreV8, err = authenticatedPreV8RefsFromProofs(mergeProofs, probedVersions)
-		if err != nil {
-			return nil, err
-		}
+		defer closeEventLogMergeSourceProofs(mergeProofs)
 	}
 	pending := newPendingOutputScope(a.dir)
 	published := false
@@ -622,25 +522,8 @@ func (a *Aggregator) BuildEventLogsWithBuildOptions(chain *rawdb.ChainDB, fromBl
 		return nil, err
 	}
 	if len(mergeProofs) > 0 {
-		if err := verifyPreV8MergeSourcesAfterBuild(context.Background(), mergeProofs); err != nil {
+		if err := verifyEventLogMergeSourcesAfterBuild(context.Background(), mergeProofs); err != nil {
 			return nil, err
-		}
-	}
-	var clearAfterPublish func(canonRoot string, _ *Manifest) error
-	if len(displacedPreV8) > 0 {
-		stalePaths := make([]string, 0, len(displacedPreV8))
-		for _, r := range displacedPreV8 {
-			if r.Path != "" {
-				stalePaths = append(stalePaths, r.Path)
-			}
-		}
-		clearAfterPublish = func(canonRoot string, _ *Manifest) error {
-			if hook := testBeforePostRenameEventLogMarkerUpdateHook; hook != nil {
-				if err := hook(canonRoot); err != nil {
-					return err
-				}
-			}
-			return removeEventLogV8UnverifiedRetained(canonRoot, stalePaths)
 		}
 	}
 	manifest, err := a.integrateWithManifestValidatedAndAfterPublish(0, 0, refs, initialOld, func(current *Manifest) error {
@@ -652,7 +535,7 @@ func (a *Aggregator) BuildEventLogsWithBuildOptions(chain *rawdb.ChainDB, fromBl
 			return fmt.Errorf("snapshots: active event-log refs in [%d,%d] changed concurrently before publication", fromBlock, toBlock)
 		}
 		return nil
-	}, clearAfterPublish)
+	}, nil)
 	if err != nil {
 		if manifest != nil {
 			published = true
@@ -675,16 +558,12 @@ func (a *Aggregator) BuildEventLogsFromReader(reader rawdb.EventLogReader, fromB
 }
 
 func (a *Aggregator) BuildEventLogsFromReaderWithOptions(reader rawdb.EventLogReader, fromBlock, toBlock uint64, opts RestoreETLOptions) (*AggregatorBuildResult, error) {
-	return a.BuildEventLogsFromReaderWithBuildOptions(reader, fromBlock, toBlock, EventLogBuildOptions{Version: EventLogSegmentVersion, ETL: opts})
+	return a.BuildEventLogsFromReaderWithBuildOptions(reader, fromBlock, toBlock, EventLogBuildOptions{ETL: opts})
 }
 
 func (a *Aggregator) BuildEventLogsFromReaderWithBuildOptions(reader rawdb.EventLogReader, fromBlock, toBlock uint64, opts EventLogBuildOptions) (*AggregatorBuildResult, error) {
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
-	}
-	version, err := normalizedEventLogBuildVersion(opts.Version)
-	if err != nil {
-		return nil, err
 	}
 	initialOld, err := loadOptionalProductionManifest(a.dir)
 	if err != nil {
@@ -697,62 +576,24 @@ func (a *Aggregator) BuildEventLogsFromReaderWithBuildOptions(reader rawdb.Event
 	if err != nil {
 		return nil, err
 	}
-	resolver := opts.TxHashResolver
-	if resolver == nil && underlyingMgr != nil {
-		resolver = underlyingMgr.getEventLogTxHashResolver()
-	}
-	displacedAll, displacedPreV8, probedVersions, hasV8, err := collectDisplacedEventLogSourcesWithVersions(a.dir, initialOld, fromBlock, toBlock)
-	if err != nil {
-		return nil, err
-	}
+	displacedAll := eventLogRefsInRange(initialOld, fromBlock, toBlock)
 	if len(displacedAll) > 0 {
 		if hook := testAfterCollectDisplacedEventLogSourcesHook; hook != nil {
 			hook(a.dir, displacedAll)
 		}
 	}
-	if version < EventLogSegmentV8Version && len(displacedAll) > 0 && resolver == nil {
-		if hasV8 {
-			return nil, errEventLogV8RequiresResolver
-		}
-		// P2-03: Authenticate each displaced active segment's SHA-256 and
-		// header version (< V8) before permitting a resolver-free rebuild so a
-		// V8 segment presenting fake legacy magic during initial probing cannot
-		// bypass the V8 resolver requirement.
-		for _, ref := range displacedAll {
-			proof, authErr := verifyEventLogSourceBeforeConsume(context.Background(), a.dir, ref, nil)
-			if authErr != nil {
-				return nil, authErr
-			}
-			authVer := proof.version
-			proof.close()
-			if probedVer, ok := probedVersions[ref.Path]; ok && probedVer != authVer {
-				return nil, fmt.Errorf("snapshots: displaced event-log segment %q version changed from probed %d to authenticated %d", ref.Path, probedVer, authVer)
-			}
-			if authVer >= EventLogSegmentV8Version {
-				return nil, errEventLogV8RequiresResolver
-			}
-		}
-	}
-	var mergeProofs []*preV8MergeSourceProof
-	if version == EventLogSegmentV8Version && len(displacedAll) > 0 {
-		mergeProofs, err = verifyEventLogSourcesBeforeV8Build(context.Background(), a.dir, displacedAll, resolver, true)
+	var mergeProofs []*eventLogMergeSourceProof
+	if len(displacedAll) > 0 {
+		mergeProofs, err = verifyEventLogSourcesBeforeV8Build(context.Background(), a.dir, displacedAll)
 		if err != nil {
 			return nil, err
 		}
-		defer closePreV8MergeSourceProofs(mergeProofs)
-		displacedPreV8, err = authenticatedPreV8RefsFromProofs(mergeProofs, probedVersions)
-		if err != nil {
-			return nil, err
-		}
+		defer closeEventLogMergeSourceProofs(mergeProofs)
 	}
 	reader, pinnedMgr, release, err := pinEventLogRewriteReaderWithManager(reader)
 	if err != nil {
 		return nil, err
 	}
-	// P2-03 + P1-01b + P2-01: Whenever reader is backed by a Manager (directly
-	// or via an opt-in snapshotEventLogManagerRebinder wrapper), always apply
-	// explicit opts.TxHashResolver and bind verified source FDs on the private
-	// pinned manager when reading from a.dir's own segments.
 	if pinnedMgr != nil {
 		if opts.TxHashResolver != nil {
 			pinnedMgr.SetEventLogTxHashResolver(opts.TxHashResolver)
@@ -789,8 +630,6 @@ func (a *Aggregator) BuildEventLogsFromReaderWithBuildOptions(reader rawdb.Event
 	pending := newPendingOutputScope(a.dir)
 	published := false
 	postRenameUncertain := false
-	// Release pending pins while atomically preserving slot/ownership handles,
-	// release the pinned rewrite reader lease, then run coordinated unlink.
 	defer func() {
 		if published || postRenameUncertain {
 			pending.Release()
@@ -806,43 +645,20 @@ func (a *Aggregator) BuildEventLogsFromReaderWithBuildOptions(reader rawdb.Event
 		return nil, err
 	}
 	if len(mergeProofs) > 0 {
-		if err := verifyPreV8MergeSourcesAfterBuild(context.Background(), mergeProofs); err != nil {
+		if err := verifyEventLogMergeSourcesAfterBuild(context.Background(), mergeProofs); err != nil {
 			return nil, err
 		}
 	}
-	var clearAfterPublish func(canonRoot string, _ *Manifest) error
-	if len(displacedPreV8) > 0 {
-		stalePaths := make([]string, 0, len(displacedPreV8))
-		for _, r := range displacedPreV8 {
-			if r.Path != "" {
-				stalePaths = append(stalePaths, r.Path)
-			}
-		}
-		clearAfterPublish = func(canonRoot string, _ *Manifest) error {
-			if hook := testBeforePostRenameEventLogMarkerUpdateHook; hook != nil {
-				if err := hook(canonRoot); err != nil {
-					return err
-				}
-			}
-			return removeEventLogV8UnverifiedRetained(canonRoot, stalePaths)
-		}
-	}
-	// Preserve initialOld as the reconciliation baseline through construction so
-	// concurrent generation rollbacks, reset-epoch transitions, or chain-identity
-	// conflicts fail closed under manifestPublicationMu. Passing visibleStart=0,
-	// visibleEnd=0 adopts the reconciled base manifest's VisibleTxStart/End.
 	manifest, err := a.integrateWithManifestValidatedAndAfterPublish(0, 0, refs, initialOld, func(current *Manifest) error {
 		if err := validateEventLogRewriteTarget(current, fromBlock, toBlock); err != nil {
 			return err
 		}
-		// P2-02: Enforce displaced event-log ref equality for EVERY target
-		// version so concurrent V7->V8 upgrades cannot bypass downgrade checks.
 		curDisplaced := eventLogRefsInRange(current, fromBlock, toBlock)
 		if !slices.Equal(curDisplaced, displacedAll) {
 			return fmt.Errorf("snapshots: active event-log refs in [%d,%d] changed concurrently before publication", fromBlock, toBlock)
 		}
 		return nil
-	}, clearAfterPublish)
+	}, nil)
 	if err != nil {
 		if manifest != nil {
 			published = true
@@ -876,16 +692,6 @@ func validateEventLogRewriteTarget(manifest *Manifest, from, to uint64) error {
 	return nil
 }
 
-func normalizedEventLogBuildVersion(version uint32) (uint32, error) {
-	if version == 0 {
-		version = EventLogSegmentVersion
-	}
-	if version != EventLogSegmentVersion && version != EventLogSegmentV4Version && version != EventLogSegmentV5Version && version != EventLogSegmentV6Version && version != EventLogSegmentV7Version && version != EventLogSegmentV8Version {
-		return 0, fmt.Errorf("snapshots: event-log build version %d is unsupported; use 2, 4, 5, 6, 7, or 8", version)
-	}
-	return version, nil
-}
-
 func buildEventLogPairFromChain(chain *rawdb.ChainDB, dir string, fromBlock, toBlock uint64, opts EventLogBuildOptions) (refs []SegmentRef, buildErr error) {
 	return buildEventLogPairFromChainWithScope(chain, dir, fromBlock, toBlock, opts, nil)
 }
@@ -917,49 +723,14 @@ func buildEventLogPairFromChainWithScope(chain *rawdb.ChainDB, dir string, fromB
 	}()
 	endDirBuild := beginPendingSnapshotBuild(dir)
 	defer endDirBuild()
-	pinAndReturn := func(built []SegmentRef) ([]SegmentRef, error) {
-		pending.PinRefs(built...)
-		endDirBuild()
-		return built, nil
-	}
-	version, err := normalizedEventLogBuildVersion(opts.Version)
+	ref, indexRef, err := buildEventLogCompactPairChainReplayWithScope(chain, dir, fromBlock, toBlock, pending)
 	if err != nil {
 		return nil, err
 	}
-	if version == EventLogSegmentV6Version || version == EventLogSegmentV7Version || version == EventLogSegmentV8Version {
-		ref, indexRef, err := buildEventLogCompactPairChainReplayWithScope(chain, dir, fromBlock, toBlock, version, pending)
-		if err != nil {
-			return nil, err
-		}
-		return pinAndReturn([]SegmentRef{ref, indexRef})
-	}
-	if version == EventLogSegmentV5Version {
-		ref, indexRef, err := buildEventLogCompactPairChainReplayWithScope(chain, dir, fromBlock, toBlock, EventLogSegmentV5Version, pending)
-		if err != nil {
-			return nil, err
-		}
-		return pinAndReturn([]SegmentRef{ref, indexRef})
-	}
-	if version == EventLogSegmentV4Version {
-		ref, err := buildEventLogV4SegmentFromChainWithScope(chain, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, pending)
-		if err != nil {
-			return nil, err
-		}
-		indexRef, err := writeFreshEventLogV4IndexWithScope(dir, ref, EventLogIndexSegmentPath(fromBlock, toBlock), pending)
-		if err != nil {
-			return nil, err
-		}
-		return pinAndReturn([]SegmentRef{ref, indexRef})
-	}
-	build, err := buildEventLogSegmentFromChainWithScope(chain, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts.ETL, pending)
-	if err != nil {
-		return nil, err
-	}
-	indexRef, err := writeFreshEventLogIndexSegmentWithScope(dir, build, EventLogIndexSegmentPath(fromBlock, toBlock), pending)
-	if err != nil {
-		return nil, err
-	}
-	return pinAndReturn([]SegmentRef{build.Ref, indexRef})
+	built := []SegmentRef{ref, indexRef}
+	pending.PinRefs(built...)
+	endDirBuild()
+	return built, nil
 }
 
 func buildEventLogPairFromReader(reader rawdb.EventLogReader, dir string, fromBlock, toBlock uint64, opts EventLogBuildOptions) (refs []SegmentRef, buildErr error) {
@@ -967,10 +738,6 @@ func buildEventLogPairFromReader(reader rawdb.EventLogReader, dir string, fromBl
 }
 
 func buildEventLogPairFromReaderWithScope(reader rawdb.EventLogReader, dir string, fromBlock, toBlock uint64, opts EventLogBuildOptions, pending *pendingOutputScope) (refs []SegmentRef, buildErr error) {
-	version, err := normalizedEventLogBuildVersion(opts.Version)
-	if err != nil {
-		return nil, err
-	}
 	anchor, err := requireEventLogReaderAnchor(reader, fromBlock, toBlock)
 	if err != nil {
 		return nil, err
@@ -996,45 +763,14 @@ func buildEventLogPairFromReaderWithScope(reader rawdb.EventLogReader, dir strin
 	}()
 	endDirBuild := beginPendingSnapshotBuild(dir)
 	defer endDirBuild()
-	pinAndReturn := func(built []SegmentRef) ([]SegmentRef, error) {
-		pending.PinRefs(built...)
-		endDirBuild()
-		return built, nil
-	}
-	if version == EventLogSegmentV6Version || version == EventLogSegmentV7Version || version == EventLogSegmentV8Version {
-		ref, indexRef, err := buildEventLogCompactPairFromReaderWorkersWithScope(reader, dir, fromBlock, toBlock, version, eventLogPayloadWorkers(), pending)
-		if err != nil {
-			return nil, err
-		}
-		return pinAndReturn([]SegmentRef{ref, indexRef})
-	}
-	if version == EventLogSegmentV5Version {
-		ref, indexRef, err := buildEventLogCompactPairFromReaderWorkersWithScope(reader, dir, fromBlock, toBlock, EventLogSegmentV5Version, eventLogPayloadWorkers(), pending)
-		if err != nil {
-			return nil, err
-		}
-		return pinAndReturn([]SegmentRef{ref, indexRef})
-	}
-	if version == EventLogSegmentV4Version {
-		ref, err := buildEventLogVersionFromReaderWithScope(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, EventLogSegmentV4Version, pending)
-		if err != nil {
-			return nil, err
-		}
-		indexRef, err := writeFreshEventLogV4IndexWithScope(dir, ref, EventLogIndexSegmentPath(fromBlock, toBlock), pending)
-		if err != nil {
-			return nil, err
-		}
-		return pinAndReturn([]SegmentRef{ref, indexRef})
-	}
-	build, err := buildEventLogSegmentFromReaderWithScope(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts.ETL, pending)
+	ref, indexRef, err := buildEventLogCompactPairFromReaderWorkersWithScope(reader, dir, fromBlock, toBlock, eventLogPayloadWorkers(), pending)
 	if err != nil {
 		return nil, err
 	}
-	indexRef, err := writeFreshEventLogIndexSegmentWithScope(dir, build, EventLogIndexSegmentPath(fromBlock, toBlock), pending)
-	if err != nil {
-		return nil, err
-	}
-	return pinAndReturn([]SegmentRef{build.Ref, indexRef})
+	built := []SegmentRef{ref, indexRef}
+	pending.PinRefs(built...)
+	endDirBuild()
+	return built, nil
 }
 
 func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uint64, opts AggregatorBuildDerivedOptions) (*AggregatorBuildResult, error) {
@@ -1063,34 +799,20 @@ func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uin
 		return nil, err
 	}
 	var (
-		displacedAll   []SegmentRef
-		displacedPreV8 []SegmentRef
-		evVersion      uint32
-		mergeProofs    []*preV8MergeSourceProof
+		displacedAll []SegmentRef
+		mergeProofs  []*eventLogMergeSourceProof
 	)
 	if opts.EventLogs {
 		if err := validateEventLogRewriteTarget(initialOld, fromBlock, toBlock); err != nil {
 			return nil, err
 		}
-		evVersion, err = normalizedEventLogBuildVersion(opts.EventLogVersion)
-		if err != nil {
-			return nil, err
-		}
-		var probedVersions map[string]uint32
-		displacedAll, displacedPreV8, probedVersions, _, err = collectDisplacedEventLogSourcesWithVersions(a.dir, initialOld, fromBlock, toBlock)
-		if err != nil {
-			return nil, err
-		}
-		if evVersion == EventLogSegmentV8Version && len(displacedAll) > 0 {
-			mergeProofs, err = verifyEventLogSourcesBeforeV8Build(context.Background(), a.dir, displacedAll, NewChainDBEventLogTxHashResolver(chain), true)
+		displacedAll = eventLogRefsInRange(initialOld, fromBlock, toBlock)
+		if len(displacedAll) > 0 {
+			mergeProofs, err = verifyEventLogSourcesBeforeV8Build(context.Background(), a.dir, displacedAll)
 			if err != nil {
 				return nil, err
 			}
-			defer closePreV8MergeSourceProofs(mergeProofs)
-			displacedPreV8, err = authenticatedPreV8RefsFromProofs(mergeProofs, probedVersions)
-			if err != nil {
-				return nil, err
-			}
+			defer closeEventLogMergeSourceProofs(mergeProofs)
 		}
 	}
 
@@ -1137,12 +859,12 @@ func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uin
 		refs = append(refs, ref)
 	}
 	if opts.EventLogs {
-		eventRefs, err := buildEventLogPairFromChainWithScope(chain, a.dir, fromBlock, toBlock, EventLogBuildOptions{Version: opts.EventLogVersion, ETL: opts.ETL}, pending)
+		eventRefs, err := buildEventLogPairFromChainWithScope(chain, a.dir, fromBlock, toBlock, EventLogBuildOptions{ETL: opts.ETL}, pending)
 		if err != nil {
 			return nil, err
 		}
 		if len(mergeProofs) > 0 {
-			if err := verifyPreV8MergeSourcesAfterBuild(context.Background(), mergeProofs); err != nil {
+			if err := verifyEventLogMergeSourcesAfterBuild(context.Background(), mergeProofs); err != nil {
 				return nil, err
 			}
 		}
@@ -1150,23 +872,6 @@ func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uin
 	}
 	sortSegments(refs)
 
-	var clearAfterPublish func(canonRoot string, _ *Manifest) error
-	if opts.EventLogs && len(displacedPreV8) > 0 {
-		stalePaths := make([]string, 0, len(displacedPreV8))
-		for _, r := range displacedPreV8 {
-			if r.Path != "" {
-				stalePaths = append(stalePaths, r.Path)
-			}
-		}
-		clearAfterPublish = func(canonRoot string, _ *Manifest) error {
-			if hook := testBeforePostRenameEventLogMarkerUpdateHook; hook != nil {
-				if err := hook(canonRoot); err != nil {
-					return err
-				}
-			}
-			return removeEventLogV8UnverifiedRetained(canonRoot, stalePaths)
-		}
-	}
 	manifest, err := a.integrateWithManifestValidatedAndAfterPublish(0, 0, refs, initialOld, func(current *Manifest) error {
 		if opts.EventLogs {
 			if err := validateEventLogRewriteTarget(current, fromBlock, toBlock); err != nil {
@@ -1178,7 +883,7 @@ func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uin
 			}
 		}
 		return nil
-	}, clearAfterPublish)
+	}, nil)
 	if err != nil {
 		if manifest != nil {
 			published = true
