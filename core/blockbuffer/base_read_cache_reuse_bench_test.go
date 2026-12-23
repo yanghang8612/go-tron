@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
 // Identical cache policy stays active in both variants. These measure observer
@@ -22,7 +21,7 @@ func BenchmarkBaseReadCacheReuseObserver(b *testing.B) {
 				if operation == "probation_flush_cycle" || operation == "stats_live" || operation == "other_eviction_live" {
 					trunk = -1
 				}
-				cache := newBaseReadCacheWithTrunk(4<<20, trunk, rawdb.CommitmentBranchKeyPrefix)
+				cache := newBaseReadCacheWithTrunk(4<<20, trunk, testCacheAdmissionPrefix)
 				keys := make([][]byte, 4096)
 				strings := make([]string, len(keys))
 				for i := range keys {

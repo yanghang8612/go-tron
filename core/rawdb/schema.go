@@ -94,7 +94,6 @@ func DirectHistoryRanges() []PhysicalSpaceRange {
 		{"state_tx_range", stateTxRangePrefix},
 		{"state_history_chunk", stateHistorySharedChunkPrefix},
 		{"state_history_chunk_bucket", stateHistorySharedBucketPrefix},
-		{"state_change_posting", stateChangePostingPrefix},
 		{"state_change_posting_v4", stateChangePostingV4Prefix},
 		{"state_change_directory", stateChangeKeyDirectoryPrefix},
 		{"state_change_owner_spans", stateChangeOwnerSpansPrefix},
@@ -117,7 +116,6 @@ func IsDirectHistoryKey(key []byte) bool {
 		bytes.HasPrefix(key, stateTxRangePrefix) ||
 		bytes.HasPrefix(key, stateHistorySharedChunkPrefix) ||
 		bytes.HasPrefix(key, stateHistorySharedBucketPrefix) ||
-		bytes.HasPrefix(key, stateChangePostingPrefix) ||
 		bytes.HasPrefix(key, stateChangePostingV4Prefix) ||
 		bytes.HasPrefix(key, stateChangeKeyDirectoryPrefix) ||
 		bytes.HasPrefix(key, stateChangeOwnerSpansPrefix) ||
@@ -131,7 +129,7 @@ func IsDirectHistoryKey(key []byte) bool {
 func directHistoryPrefixPartition(prefix []byte) (history, exclusive bool) {
 	for _, family := range [...][]byte{
 		stateChangeSetPrefix, stateTxRangePrefix, stateHistorySharedChunkPrefix,
-		stateHistorySharedBucketPrefix, stateChangePostingPrefix, stateChangePostingV4Prefix, stateChangeKeyDirectoryPrefix, stateChangeOwnerSpansPrefix, stateHistoryIndexMetaPrefix,
+		stateHistorySharedBucketPrefix, stateChangePostingV4Prefix, stateChangeKeyDirectoryPrefix, stateChangeOwnerSpansPrefix, stateHistoryIndexMetaPrefix,
 	} {
 		if bytes.HasPrefix(prefix, family) {
 			return true, true
@@ -151,7 +149,6 @@ func isDirectHistoryKeyString(key string) bool {
 		strings.HasPrefix(key, string(stateTxRangePrefix)) ||
 		strings.HasPrefix(key, string(stateHistorySharedChunkPrefix)) ||
 		strings.HasPrefix(key, string(stateHistorySharedBucketPrefix)) ||
-		strings.HasPrefix(key, string(stateChangePostingPrefix)) ||
 		strings.HasPrefix(key, string(stateChangePostingV4Prefix)) ||
 		strings.HasPrefix(key, string(stateChangeKeyDirectoryPrefix)) ||
 		strings.HasPrefix(key, string(stateChangeOwnerSpansPrefix)) ||
@@ -245,7 +242,6 @@ func HotMaintenanceRanges() []PhysicalSpaceRange {
 		{"state_changeset", stateChangeSetPrefix},
 		{"state_history_chunk", stateHistorySharedChunkPrefix},
 		{"state_history_chunk_bucket", stateHistorySharedBucketPrefix},
-		{"state_change_posting", stateChangePostingPrefix},
 		{"state_change_posting_v4", stateChangePostingV4Prefix},
 		{"state_change_directory", stateChangeKeyDirectoryPrefix},
 		{"state_change_owner_spans", stateChangeOwnerSpansPrefix},
@@ -253,8 +249,6 @@ func HotMaintenanceRanges() []PhysicalSpaceRange {
 		{"state_kv_generation", stateKVGenerationPrefix},
 		{"state_account_latest", stateAccountLatestPrefix},
 		{"state_storage_preimage", stateStoragePreimagePrefix},
-		{"commitment_branch", stateCommitmentBranchPrefix},
-		{"commitment_branch_delta", stateCommitmentBranchDeltaPrefix},
 		{"commitment_domain", stateCommitmentDomainPrefix},
 		{"commitment_head", stateMuHashCommitmentHeadKey},
 		{"transaction_info", txInfoPrefix},
@@ -304,10 +298,6 @@ func ClassifyPhysicalKeyString(key string) PhysicalKeyFamily {
 	switch {
 	case key == string(stateGenesisRecipeKey), key == string(stateMuHashCommitmentHeadKey),
 		key == string(stateCommitmentRestoreMarkerKey), key == string(stateCommitmentUnwindCleanupKey),
-		strings.HasPrefix(key, CommitmentBranchKeyPrefix),
-		strings.HasPrefix(key, CommitmentBranchDeltaKeyPrefix),
-		key == CommitmentBranchBaseKey,
-		key == CommitmentBranchRotationKey,
 		strings.HasPrefix(key, "state-commitment-domain-v1-"):
 		return PhysicalKeyFamilyCommitment
 	case strings.HasPrefix(key, "state-account-latest-v1-"):
@@ -324,8 +314,7 @@ func ClassifyPhysicalKeyString(key string) PhysicalKeyFamily {
 		return PhysicalKeyFamilyStateTxRange
 	case strings.HasPrefix(key, "state-changeset-v2-"):
 		return PhysicalKeyFamilyStateChangeSet
-	case strings.HasPrefix(key, "state-change-posting-v3-"),
-		strings.HasPrefix(key, "state-change-posting-v4-"),
+	case strings.HasPrefix(key, "state-change-posting-v4-"),
 		strings.HasPrefix(key, "state-change-keys-v3-"),
 		strings.HasPrefix(key, string(stateChangeOwnerSpansPrefix)),
 		strings.HasPrefix(key, string(stateHistoryIndexMetaPrefix)):
@@ -349,16 +338,9 @@ func ClassifyPhysicalKeyString(key string) PhysicalKeyFamily {
 	}
 }
 
-// Commitment branch prefixes are exported for blockbuffer's physical-family
-// classifier and parent cache. The legacy v1 keyspace remains the default until
-// a hash-bound base marker activates a generation-specific hot delta.
 const (
-	CommitmentBranchKeyPrefix      = "state-commitment-branch-v1-"
-	CommitmentBranchDeltaKeyPrefix = "state-commitment-branch-delta-v1-"
-	CommitmentBranchBaseKey        = "state-commitment-branch-base-v1"
-	CommitmentBranchRotationKey    = "state-commitment-branch-rotation-v1"
-	stageProgressPrefixString      = "stage-progress-v1-"
-	cycleRewardPendingKeyString    = "cycle-reward-pending-v1"
+	stageProgressPrefixString   = "stage-progress-v1-"
+	cycleRewardPendingKeyString = "cycle-reward-pending-v1"
 )
 
 var (
@@ -559,8 +541,6 @@ var (
 	// Value: canonical tag 1 bytes or tag 2 compact 32-byte word. Logical keys
 	// remain exact, including both halves of Java's storage row identity.
 	stateKVLatestPrefix = []byte("kv3-")
-	// Used only to reject residual incompatible state before initialization.
-	legacyStateKVLatestPrefix = []byte("state-kv-latest-v2-")
 
 	// stateAccountLatestPrefix is the Erigon-style flat account latest
 	// domain. Values are opaque to rawdb; state.StateDB stores its internal
@@ -642,21 +622,11 @@ var (
 	stateHistoryIndexMetaPrefix        = []byte("state-history-index-meta-v1-")
 	stateHistoryIndexSkippedThroughKey = []byte("state-history-index-meta-v1-skipped-through")
 
-	// stateChangePostingPrefix is the compact exact-key history index (v3). The
-	// SHA-256 digest narrows a lookup to candidate blocks; readers must still
-	// compare the original latest key reconstructed from the authoritative
-	// changeset before reporting a match.
-	//
-	// Key:   state-change-posting-v3- || sha256(latest_row_key) || firstBlock u64
-	// Value: version byte || count uvarint || ascending block deltas uvarint
-	stateChangePostingPrefix = []byte("state-change-posting-v3-")
-
 	// stateChangePostingV4Prefix is the epoch-prefixed exact-key history index.
 	// Grouping posting frames by big-endian epoch (blockNum / 65536) allows
 	// wholly expired epochs to be dropped in O(1) via a single DeleteRange
 	// instead of scanning and tombstoning the full SHA-256 keyspace. Frames
-	// never cross an epoch boundary. Legacy v3 rows remain readable and
-	// drainable seamlessly alongside v4.
+	// never cross an epoch boundary.
 	//
 	// Key:   state-change-posting-v4- || epoch u64 BE || sha256(latest_row_key) || firstBlock u64 BE
 	// Value: version byte || count uvarint || ascending block deltas uvarint
@@ -678,30 +648,7 @@ var (
 	stateCommitmentDomainPrefix = []byte("state-commitment-domain-v1-")
 
 	// stateMuHashCommitmentHeadKey is the sole current complete accumulator.
-	// Fresh-genesis MuHash databases never recover it from legacy branches.
 	stateMuHashCommitmentHeadKey = []byte("state-muhash3072-head-v1")
-
-	// stateCommitmentBranchPrefix stores prefix-keyed branch node rows for the
-	// Erigon-style staged commitment engine. Each row maps a hex-trie prefix
-	// (variable length) to an encoded BranchData value. This is a dedicated
-	// top-level keyspace, kept separate from the legacy incremental engine's
-	// "tree/node/" rows under stateCommitmentDomainPrefix so that retiring the
-	// legacy engine is a single-prefix sweep.
-	//
-	// Key:   state-commitment-branch-v1- || hex-trie prefix bytes
-	// Value: BranchData.Encode() bytes
-	stateCommitmentBranchPrefix      = []byte(CommitmentBranchKeyPrefix)
-	stateCommitmentBranchDeltaPrefix = []byte(CommitmentBranchDeltaKeyPrefix)
-	stateCommitmentBranchBaseKey     = []byte(CommitmentBranchBaseKey)
-	stateCommitmentBranchRotationKey = []byte(CommitmentBranchRotationKey)
-
-	// stateCommitmentEngineStateKey is the singleton row that persists the
-	// rewindable staged-engine state (opaque bytes; the engine defines the
-	// structure when wired in a later task).
-	//
-	// Key:   state-commitment-engine-state-v1 (no suffix — one row)
-	// Value: opaque bytes
-	stateCommitmentEngineStateKey = []byte("state-commitment-engine-state-v1")
 
 	// stateKVGenerationPrefix stores the latest physical generation observed
 	// for an account. It lets a later recreate pick generation+1 without
@@ -760,14 +707,6 @@ var (
 	// Key:   btrace- || blockNum big-endian int64
 	// Value: proto-encoded contract.BlockBalanceTrace.
 	balanceTracePrefix = []byte("btrace-")
-
-	// checkPointV2Prefix (cpv2-) maps to java-tron's CheckPointV2Store
-	// (db path "check-point-v2"). A crash-recovery WAL: before committing
-	// a batch of chainbase writes, java-tron writes the same rows here
-	// with sync=true so they can be replayed on restart. In go-tron,
-	// Pebble's native WAL provides equivalent crash safety; this prefix
-	// is dormant (never written) and exists solely for schema completeness.
-	checkPointV2Prefix = []byte("cpv2-")
 
 	// rewardViPrefix (rvi-) maps to java-tron's RewardViStore (db name
 	// "reward-vi"). Caches per-(cycle,witness) cumulative VI values for
@@ -1514,7 +1453,3 @@ func VotesIndexPageStateKey(page uint64) []byte {
 func VotesIndexMemberStateKey(owner common.Address) []byte {
 	return append(VotesIndexMemberStatePrefix(), owner[:]...)
 }
-
-// LegacyVotesIndexStateKey is reserved for isolated predecessor comparisons.
-// Production enumeration uses the rooted v3 count/pages/membership accessors.
-func LegacyVotesIndexStateKey() []byte { return []byte("VotesIndex") }

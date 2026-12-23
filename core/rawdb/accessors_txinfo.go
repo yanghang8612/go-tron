@@ -1158,42 +1158,12 @@ func readHotTransactionLocationStrict(db ethdb.KeyValueReader, txHash []byte) (u
 	return decodeHotTransactionLocationStrict(txHash, data)
 }
 
-// HasAnyTransactionInfo reports whether any legacy per-tx `ti-*` receipt row
-// exists in db using a single prefix seek. Modern nodes store receipts per block
-// under `tib-*` / ancient V2, so expiry passes can skip millions of futile
-// `ti-*` tombstones when no legacy rows are present.
-func HasAnyTransactionInfo(db ethdb.Iteratee) (bool, error) {
-	if db == nil {
-		return false, nil
-	}
-	it := db.NewIterator(txInfoPrefix, nil)
-	defer it.Release()
-	has := it.Next()
-	return has, it.Error()
-}
-
 // DeleteTransactionInfo removes the per-tx TransactionInfo row for txID.
 func DeleteTransactionInfo(db ethdb.KeyValueWriter, txID []byte) error {
 	if err := validateTransactionHashKey(txID, "delete transaction info"); err != nil {
 		return err
 	}
 	return db.Delete(txInfoKey(txID))
-}
-
-// DeleteTransactionInfoInto removes the per-tx TransactionInfo row for txID
-// using a caller-owned scratch key buffer of length >= len("ti-")+32 to avoid
-// per-transaction heap allocations in bulk expiry loops.
-func DeleteTransactionInfoInto(db ethdb.KeyValueWriter, keyBuf, txID []byte) error {
-	if err := validateTransactionHashKey(txID, "delete transaction info"); err != nil {
-		return err
-	}
-	need := len(txInfoPrefix) + common.HashLength
-	if len(keyBuf) < need {
-		return db.Delete(txInfoKey(txID))
-	}
-	copy(keyBuf, txInfoPrefix)
-	copy(keyBuf[len(txInfoPrefix):need], txID)
-	return db.Delete(keyBuf[:need])
 }
 
 // DeleteTransactionInfosByBlock removes the per-block TransactionRet row for blockNum.

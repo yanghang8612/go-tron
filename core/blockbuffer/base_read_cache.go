@@ -6,8 +6,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
-
-	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
 // baseReadCacheShardCount matches the overlay layer sharding. Both caches serve
@@ -422,23 +420,8 @@ func (c *baseReadCache) isCommitmentWindowKey(key []byte) bool {
 	return ok && c.trunkDepth >= 0 && depth > c.trunkDepth
 }
 
-// commitmentKeyDepthBytes recognizes both the complete legacy branch table and
-// generation-qualified hot deltas when the cache is configured for the staged
-// commitment family. The eight generation bytes are schema, not trie depth.
 func (c *baseReadCache) commitmentKeyDepthBytes(key []byte) (int, bool) {
 	if c == nil || c.flushAdmissionPrefix == "" {
-		return 0, false
-	}
-	if c.flushAdmissionPrefix == rawdb.CommitmentBranchKeyPrefix {
-		legacy := []byte(rawdb.CommitmentBranchKeyPrefix)
-		if bytes.HasPrefix(key, legacy) {
-			return len(key) - len(legacy), true
-		}
-		delta := []byte(rawdb.CommitmentBranchDeltaKeyPrefix)
-		schemaLen := len(delta) + 8
-		if len(key) >= schemaLen && bytes.HasPrefix(key, delta) {
-			return len(key) - schemaLen, true
-		}
 		return 0, false
 	}
 	prefix := []byte(c.flushAdmissionPrefix)
@@ -450,16 +433,6 @@ func (c *baseReadCache) commitmentKeyDepthBytes(key []byte) (int, bool) {
 
 func (c *baseReadCache) commitmentKeyDepthString(key string) (int, bool) {
 	if c == nil || c.flushAdmissionPrefix == "" {
-		return 0, false
-	}
-	if c.flushAdmissionPrefix == rawdb.CommitmentBranchKeyPrefix {
-		if strings.HasPrefix(key, rawdb.CommitmentBranchKeyPrefix) {
-			return len(key) - len(rawdb.CommitmentBranchKeyPrefix), true
-		}
-		schemaLen := len(rawdb.CommitmentBranchDeltaKeyPrefix) + 8
-		if len(key) >= schemaLen && strings.HasPrefix(key, rawdb.CommitmentBranchDeltaKeyPrefix) {
-			return len(key) - schemaLen, true
-		}
 		return 0, false
 	}
 	if !strings.HasPrefix(key, c.flushAdmissionPrefix) {
@@ -1725,7 +1698,7 @@ func (s *baseReadCacheShard) evictOne(other bool) bool {
 				s.nonCommitmentUsed -= entry.charge
 				s.nonCommitmentEntries--
 			}
-			if entry.hasUnusedPrefetch() && isCommitmentBranchCacheKey(entry.key) {
+			if entry.hasUnusedPrefetch() && !entry.nonCommitment {
 				commitmentParentPrefetchUnusedCapacityEvictedCounter.Inc(1)
 				commitmentParentPrefetchUnusedCapacityEvictedBytes.Inc(int64(entry.charge))
 			}
@@ -1734,14 +1707,6 @@ func (s *baseReadCacheShard) evictOne(other bool) bool {
 		return true
 	}
 	return false
-}
-
-func isCommitmentBranchCacheKey(key string) bool {
-	if strings.HasPrefix(key, rawdb.CommitmentBranchKeyPrefix) {
-		return true
-	}
-	return len(key) >= len(rawdb.CommitmentBranchDeltaKeyPrefix)+8 &&
-		strings.HasPrefix(key, rawdb.CommitmentBranchDeltaKeyPrefix)
 }
 
 func (s *baseReadCacheShard) compactConsumedPrefix(other bool) {

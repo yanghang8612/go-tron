@@ -368,6 +368,7 @@ func TestPostingPruneWorkerIdleSliceCompactionAndCancellation(t *testing.T) {
 		w := NewPostingPruneWorker(cfg)
 		t.Cleanup(func() { _ = w.Stop() })
 		runPostingWorkerTestChunk(t, w) // finish sweep -> compactPending = true
+		w.compactSlices = rawdb.StateHistoryPostingCompactSlices()[:8]
 
 		err := w.runChunk(ctx)
 		if !errors.Is(err, context.Canceled) {
@@ -617,7 +618,7 @@ func TestPostingPruneWorkerCompactionSkipsLegacyV3SlicesWhenNoV3Deleted(t *testi
 		}
 	})
 
-	t.Run("v3-only-sweep-schedules-only-legacy-v3-slices", func(t *testing.T) {
+	t.Run("v4-point-delete-sweep-schedules-v4-slice", func(t *testing.T) {
 		cfg := postingWorkerTestConfig(t, func() PostingPruneBoundary { return postingWorkerTestBoundary(100, 1) },
 			func(context.Context, PostingPruneBoundary, common.Hash, []byte, rawdb.StateChangePostingPruneLimits) (PostingPruneChunkOutcome, error) {
 				return PostingPruneChunkOutcome{
@@ -640,11 +641,11 @@ func TestPostingPruneWorkerCompactionSkipsLegacyV3SlicesWhenNoV3Deleted(t *testi
 		runPostingWorkerTestChunk(t, w)
 		runPostingWorkerTestChunk(t, w)
 		if !w.compactPending {
-			t.Fatal("expected compactPending=true after v3 deletes")
+			t.Fatal("expected compactPending=true after v4 point deletes")
 		}
 		v3, v4, dir := countByFamily(w.compactSlices)
-		if v3 != 256 || v4 != 0 || dir != 0 {
-			t.Fatalf("v3-only sweep scheduled wrong families: v3=%d v4=%d dir=%d (want v3=256 v4=0 dir=0)", v3, v4, dir)
+		if v3 != 0 || v4 != 1 || dir != 0 {
+			t.Fatalf("v4-point-delete sweep scheduled wrong families: v3=%d v4=%d dir=%d (want v3=0 v4=1 dir=0)", v3, v4, dir)
 		}
 	})
 }

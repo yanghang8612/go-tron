@@ -65,7 +65,6 @@ var inspectSingletons = []inspectKeyspace{
 	{name: "history-prune-mode", pattern: "=history-prune-mode-v1", key: historyPruneModeKey},
 	{name: "execution-safety-incident", pattern: "=execution-safety-incident-v1", key: executionSafetyIncidentKey},
 	{name: "execution-safety-qualified", pattern: "=execution-safety-qualified-v1", key: executionSafetyQualifiedKey},
-	{name: "legacy-state-schema-version", pattern: "=state-schema-version", key: []byte("state-schema-version")},
 	{name: "genesis-state-root", pattern: "=genesis-state-root", key: genesisStateRootKey},
 	{name: "witness-schedule", pattern: "=ws", key: witnessScheduleKey},
 	{name: "shuffled-witnesses", pattern: "=ws-shuffled", key: shuffledWitnessesKey},
@@ -75,9 +74,6 @@ var inspectSingletons = []inspectKeyspace{
 	{name: "incremental-merkle-last-tree", pattern: "=imt-LAST_TREE", key: incrMerkleLastTreeKey},
 	{name: "incremental-merkle-current-tree", pattern: "=imt-CURRENT_TREE", key: incrMerkleCurrentTreeKey},
 	{name: "cycle-reward-pending", pattern: "=cycle-reward-pending-v1", key: cycleRewardPendingKey},
-	{name: "state-commitment-engine-state", pattern: "=state-commitment-engine-state-v1", key: stateCommitmentEngineStateKey},
-	{name: "state-commitment-branch-base", pattern: "=state-commitment-branch-base-v1", key: stateCommitmentBranchBaseKey},
-	{name: "state-commitment-branch-rotation", pattern: "=state-commitment-branch-rotation-v1", key: stateCommitmentBranchRotationKey},
 	{name: "history-staging-identity", pattern: "=history-staging-identity-v1", key: historyStagingIdentityKey},
 	{name: "history-staging-epoch", pattern: "=history-staging-epoch-v1", key: historyStagingEpochKey},
 	{name: "history-staging-reset-intent", pattern: "=history-staging-reset-intent-v1", key: historyStagingResetIntentKey},
@@ -86,13 +82,9 @@ var inspectSingletons = []inspectKeyspace{
 }
 
 var inspectPrefixes = []inspectKeyspace{
-	{name: "state-commitment-branch", pattern: "state-commitment-branch-v1-*", prefix: stateCommitmentBranchPrefix},
-	{name: "state-commitment-branch-delta", pattern: "state-commitment-branch-delta-v1-*", prefix: stateCommitmentBranchDeltaPrefix},
 	{name: "state-commitment-domain", pattern: "state-commitment-domain-v1-*", prefix: stateCommitmentDomainPrefix},
 	{name: "state-account-latest", pattern: "state-account-latest-v1-*", prefix: stateAccountLatestPrefix},
-	{name: "legacy-state-account-latest-v2", pattern: "state-account-latest-v2-*", prefix: []byte("state-account-latest-v2-")},
 	{name: "state-kv-generation", pattern: "state-kv-generation-v2-*", prefix: stateKVGenerationPrefix},
-	{name: "state-change-posting", pattern: "state-change-posting-v3-*", prefix: stateChangePostingPrefix},
 	{name: "state-change-posting-v4", pattern: "state-change-posting-v4-*", prefix: stateChangePostingV4Prefix},
 	{name: "state-change-key-directory", pattern: "state-change-keys-v3-*", prefix: stateChangeKeyDirectoryPrefix},
 	{name: "state-changeset", pattern: "state-changeset-v2-*", prefix: stateChangeSetPrefix},
@@ -121,7 +113,6 @@ var inspectPrefixes = []inspectKeyspace{
 	{name: "block-number-hash", pattern: "bnh-*", prefix: blockNumberHashPrefix},
 	{name: "block-state-root", pattern: "bsr-*", prefix: blockStateRootPrefix},
 	{name: "balance-trace", pattern: "btrace-*", prefix: balanceTracePrefix},
-	{name: "checkpoint-v2", pattern: "cpv2-*", prefix: checkPointV2Prefix},
 	{name: "delegated-resource-account-index", pattern: "drax-*", prefix: drAccIdxPrefix},
 	{name: "delegated-resource-account-index-page", pattern: "drap-*", prefix: drAccIdxPagePrefix},
 	{name: "transaction-info-by-block", pattern: "tib-*", prefix: txInfoBlockPrefix},
@@ -240,9 +231,6 @@ func inspectKeyspaceFor(key []byte) inspectKeyspace {
 		if bytes.HasPrefix(key, space.prefix) {
 			return space
 		}
-	}
-	if len(key) == 32 {
-		return inspectKeyspace{name: "legacy-trie-node", pattern: "<32-byte hash>"}
 	}
 	return inspectKeyspace{name: "unclassified", pattern: "<unknown>"}
 }

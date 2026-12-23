@@ -169,23 +169,6 @@ type persistedStateDomainChangeBlock struct {
 	Rows     []persistedStateDomainChange
 }
 
-// legacyPersistedStateDomainChange is the previous-image-only layout emitted
-// before block context was hoisted out of each row. It is read-only transition
-// support for a node that restarts on the preceding test database.
-type legacyPersistedStateDomainChange struct {
-	BlockNum   uint64
-	BlockHash  common.Hash
-	TxNum      uint64
-	Seq        uint64
-	FlatDomain StateFlatDomain
-	Owner      common.Address
-	Generation uint64
-	Domain     kvdomains.KVDomain
-	Key        []byte
-	PrevExists bool
-	Prev       []byte
-}
-
 type StateKVHistoryReader interface {
 	ethdb.KeyValueReader
 	ethdb.Iteratee
@@ -680,44 +663,21 @@ func encodePersistedStateDomainChange(change *StateDomainChange) ([]byte, error)
 
 func decodePersistedStateDomainChange(data []byte, blockNum, seq uint64) (*StateDomainChange, error) {
 	var row persistedStateDomainChange
-	if err := rlp.DecodeBytes(data, &row); err == nil {
-		return &StateDomainChange{
-			BlockNum:   blockNum,
-			TxNum:      row.TxNum,
-			Seq:        seq,
-			FlatDomain: row.FlatDomain,
-			Owner:      row.Owner,
-			Generation: row.Generation,
-			Domain:     row.Domain,
-			Key:        append([]byte(nil), row.Key...),
-			PrevExists: row.PrevExists,
-			Prev:       append([]byte(nil), row.Prev...),
-		}, nil
-	}
-	var prior legacyPersistedStateDomainChange
-	if err := rlp.DecodeBytes(data, &prior); err == nil {
-		return &StateDomainChange{
-			BlockNum:   prior.BlockNum,
-			BlockHash:  prior.BlockHash,
-			TxNum:      prior.TxNum,
-			Seq:        prior.Seq,
-			FlatDomain: prior.FlatDomain,
-			Owner:      prior.Owner,
-			Generation: prior.Generation,
-			Domain:     prior.Domain,
-			Key:        append([]byte(nil), prior.Key...),
-			PrevExists: prior.PrevExists,
-			Prev:       append([]byte(nil), prior.Prev...),
-		}, nil
-	}
-	// Read-only transition for the currently running test database. Fresh rows
-	// never take this path; once the node is reset, the legacy decoder can be
-	// deleted without another format migration.
-	var legacy StateDomainChange
-	if err := rlp.DecodeBytes(data, &legacy); err != nil {
+	if err := rlp.DecodeBytes(data, &row); err != nil {
 		return nil, err
 	}
-	return cloneStateDomainChange(&legacy), nil
+	return &StateDomainChange{
+		BlockNum:   blockNum,
+		TxNum:      row.TxNum,
+		Seq:        seq,
+		FlatDomain: row.FlatDomain,
+		Owner:      row.Owner,
+		Generation: row.Generation,
+		Domain:     row.Domain,
+		Key:        append([]byte(nil), row.Key...),
+		PrevExists: row.PrevExists,
+		Prev:       append([]byte(nil), row.Prev...),
+	}, nil
 }
 
 func decodePersistedStateDomainChangeBlock(data []byte, blockNum uint64, readers ...ethdb.KeyValueReader) ([]*StateDomainChange, error) {

@@ -115,7 +115,6 @@ func TestLookupRootedStateKeyRuntimeDerivedAndHistoryStayFlat(t *testing.T) {
 		{name: "balance trace", key: balanceTraceKey(12)},
 		{name: "section bloom", key: sectionBloomKey(3, 42)},
 		{name: "tree block index", key: treeBlockIndexKey(12)},
-		{name: "checkpoint v2", key: append(append([]byte{}, checkPointV2Prefix...), []byte("row")...)},
 	}
 
 	for _, tt := range tests {

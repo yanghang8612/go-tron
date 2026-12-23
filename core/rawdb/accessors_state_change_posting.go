@@ -105,24 +105,6 @@ func (d *stateChangePostingDeduper) Seen(hash [sha256.Size]byte) bool {
 	return false
 }
 
-func stateChangePostingKey(hash [sha256.Size]byte, firstBlock uint64) []byte {
-	key := make([]byte, 0, len(stateChangePostingPrefix)+sha256.Size+8)
-	return appendStateChangePostingKey(key, hash, firstBlock)
-}
-
-func appendStateChangePostingKey(dst []byte, hash [sha256.Size]byte, firstBlock uint64) []byte {
-	dst = append(dst, stateChangePostingPrefix...)
-	dst = append(dst, hash[:]...)
-	return binary.BigEndian.AppendUint64(dst, firstBlock)
-}
-
-func stateChangePostingHashPrefix(hash [sha256.Size]byte) []byte {
-	key := make([]byte, len(stateChangePostingPrefix)+sha256.Size)
-	copy(key, stateChangePostingPrefix)
-	copy(key[len(stateChangePostingPrefix):], hash[:])
-	return key
-}
-
 func stateChangePostingV4Key(hash [sha256.Size]byte, firstBlock uint64) []byte {
 	key := make([]byte, 0, len(stateChangePostingV4Prefix)+8+sha256.Size+8)
 	return appendStateChangePostingV4Key(key, hash, firstBlock)
@@ -149,19 +131,13 @@ func stateChangePostingV4EpochHashPrefix(epoch uint64, hash [sha256.Size]byte) [
 }
 
 func isStateChangePostingKeyPrefix(prefix []byte) bool {
-	return bytes.HasPrefix(prefix, stateChangePostingPrefix) || bytes.HasPrefix(prefix, stateChangePostingV4Prefix)
+	return bytes.HasPrefix(prefix, stateChangePostingV4Prefix)
 }
 
-// parseStateChangePostingKey validates either a legacy v3 or epoch-prefixed v4
-// physical posting key and extracts its fields. For v4 keys, the leading epoch
-// must match StateChangePostingEpoch(firstBlock).
+// parseStateChangePostingKey validates an epoch-prefixed v4 physical posting
+// key and extracts its fields. The leading epoch must match
+// StateChangePostingEpoch(firstBlock).
 func parseStateChangePostingKey(key []byte) (isV4 bool, epoch uint64, hash [sha256.Size]byte, firstBlock uint64, ok bool) {
-	v3Len := len(stateChangePostingPrefix) + sha256.Size + 8
-	if len(key) == v3Len && bytes.HasPrefix(key, stateChangePostingPrefix) {
-		copy(hash[:], key[len(stateChangePostingPrefix):len(stateChangePostingPrefix)+sha256.Size])
-		firstBlock = binary.BigEndian.Uint64(key[len(key)-8:])
-		return false, StateChangePostingEpoch(firstBlock), hash, firstBlock, true
-	}
 	v4Len := len(stateChangePostingV4Prefix) + 8 + sha256.Size + 8
 	if len(key) == v4Len && bytes.HasPrefix(key, stateChangePostingV4Prefix) {
 		off := len(stateChangePostingV4Prefix)
@@ -286,28 +262,11 @@ func deleteLiveStateChangePostingWithScratch(db StateKVLatestStore, latestKey []
 }
 
 // deleteLiveStateChangePostingByHash lets a block-level prune plan deduplicate
-// repeated latest keys before point reads and reuse one physical-key buffer.
-// It checks v4 first and falls back to legacy v3 only when absent in v4 so
-// steady-state v4 blocks perform a single point lookup while upgraded databases
-// still clean legacy v3 unindexed blocks seamlessly.
+// deleteLiveStateChangePostingByHash removes the singleton v4 posting row at
+// (hash, blockNum) if present.
 func deleteLiveStateChangePostingByHash(db StateKVLatestStore, hash [sha256.Size]byte, blockNum uint64, keyScratch []byte) ([]byte, error) {
 	key := appendStateChangePostingV4Key(keyScratch[:0], hash, blockNum)
 	value, exists, err := readLiveStateChangePosting(db, key, blockNum)
-	if err != nil {
-		return key, err
-	}
-	if exists {
-		singleton, err := isSingletonStateChangePosting(blockNum, value)
-		if err != nil {
-			return key, err
-		}
-		if singleton {
-			return key, db.Delete(key)
-		}
-		return key, nil
-	}
-	key = appendStateChangePostingKey(key[:0], hash, blockNum)
-	value, exists, err = readLiveStateChangePosting(db, key, blockNum)
 	if err != nil || !exists {
 		return key, err
 	}
@@ -502,136 +461,6 @@ func (m *postingFrameMerger) siftDown(i int) {
 		}
 		m.extra[i], m.extra[smallest] = m.extra[smallest], m.extra[i]
 		i = smallest
-	}
-}
-
-// stateChangePostingV3Cursor lazily yields strictly ascending candidate blocks
-// in [fromBlock, toBlock] from legacy v3 posting rows for hash, merging
-// overlapping frames with a bounded lookahead horizon.
-type stateChangePostingV3Cursor struct {
-	ctx             context.Context
-	prefix          []byte
-	fromBlock       uint64
-	toBlock         uint64
-	it              ethdb.Iterator
-	merger          postingFrameMerger
-	hasPeek         bool
-	peekFirst       uint64
-	hasLastLoaded   bool
-	lastLoadedFirst uint64
-	hasYielded      bool
-	lastYielded     uint64
-	itDone          bool
-}
-
-func newStateChangePostingV3Cursor(ctx context.Context, db ethdb.Iteratee, hash [sha256.Size]byte, fromBlock, toBlock uint64) *stateChangePostingV3Cursor {
-	prefix := stateChangePostingHashPrefix(hash)
-	return &stateChangePostingV3Cursor{
-		ctx:       ctx,
-		prefix:    prefix,
-		fromBlock: fromBlock,
-		toBlock:   toBlock,
-		it:        db.NewIterator(prefix, nil),
-	}
-}
-
-func (c *stateChangePostingV3Cursor) Close() {
-	c.hasPeek = false
-	if c.it != nil {
-		c.it.Release()
-		c.it = nil
-	}
-}
-
-func (c *stateChangePostingV3Cursor) peekNextKey() (uint64, bool, error) {
-	if c.hasPeek {
-		return c.peekFirst, true, nil
-	}
-	if c.itDone || c.it == nil {
-		return 0, false, nil
-	}
-	for {
-		if err := c.ctx.Err(); err != nil {
-			return 0, false, err
-		}
-		if !c.it.Next() {
-			c.itDone = true
-			if err := c.ctx.Err(); err != nil {
-				return 0, false, err
-			}
-			return 0, false, c.it.Error()
-		}
-		if err := c.ctx.Err(); err != nil {
-			return 0, false, err
-		}
-		key := c.it.Key()
-		if len(key) != len(c.prefix)+8 || !bytes.HasPrefix(key, c.prefix) {
-			continue
-		}
-		first := binary.BigEndian.Uint64(key[len(c.prefix):])
-		if first > c.toBlock {
-			c.itDone = true
-			return 0, false, nil
-		}
-		c.hasPeek = true
-		c.peekFirst = first
-		return first, true, nil
-	}
-}
-
-func (c *stateChangePostingV3Cursor) loadPeeked() error {
-	first := c.peekFirst
-	c.hasPeek = false
-	c.merger.spillInlineToHeap()
-	blocks, err := decodeStateChangePostingInto(first, c.it.Value(), c.merger.scratch[:0])
-	if err != nil {
-		return err
-	}
-	c.hasLastLoaded = true
-	c.lastLoadedFirst = first
-	c.merger.addDecoded(blocks, c.fromBlock, c.toBlock)
-	return nil
-}
-
-func (c *stateChangePostingV3Cursor) Next() (uint64, bool, error) {
-	for {
-		if c.merger.empty() {
-			_, ok, err := c.peekNextKey()
-			if err != nil {
-				return 0, false, err
-			}
-			if !ok {
-				return 0, false, nil
-			}
-			if err := c.loadPeeked(); err != nil {
-				return 0, false, err
-			}
-			continue
-		}
-		minB, _ := c.merger.peekMin()
-		if c.hasYielded && minB <= c.lastYielded {
-			c.merger.popMin()
-			continue
-		}
-		if !c.hasLastLoaded || minB > c.lastLoadedFirst {
-			nextFirst, ok, err := c.peekNextKey()
-			if err != nil {
-				return 0, false, err
-			}
-			if ok && nextFirst < minB {
-				if err := c.loadPeeked(); err != nil {
-					return 0, false, err
-				}
-				continue
-			}
-		}
-		b := c.merger.popMin()
-		if c.hasYielded && b == c.lastYielded {
-			continue
-		}
-		c.hasYielded = true
-		c.lastYielded = b
-		return b, true, nil
 	}
 }
 
@@ -877,12 +706,9 @@ func (c *stateChangePostingV4Cursor) Next() (uint64, bool, error) {
 }
 
 // iterateStateChangePostingCandidatesContext is the cancellable form used by
-// archive RPC reads. It merges legacy v3 and epoch-prefixed v4 hash candidates
-// in strictly increasing block order; every candidate must subsequently be
-// checked against the original latest key reconstructed from its authoritative
-// changeset. Posting frames can outlive their pruned authoritative changesets,
-// so a canceled request must stop while skipping stale candidates rather than
-// only after a matching callback is reached.
+// archive RPC reads. It yields epoch-prefixed v4 hash candidates in strictly
+// increasing block order; every candidate must subsequently be checked against
+// the original latest key reconstructed from its authoritative changeset.
 func iterateStateChangePostingCandidatesContext(ctx context.Context, db ethdb.Iteratee, latestKey []byte, fromBlock, toBlock uint64, fn func(uint64) (bool, error)) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -894,44 +720,19 @@ func iterateStateChangePostingCandidatesContext(ctx context.Context, db ethdb.It
 		return nil
 	}
 	hash := stateChangePostingHash(latestKey)
-	v3 := newStateChangePostingV3Cursor(ctx, db, hash, fromBlock, toBlock)
-	defer v3.Close()
 	v4 := newStateChangePostingV4Cursor(ctx, db, hash, fromBlock, toBlock)
 	defer v4.Close()
 
-	b3, ok3, err := v3.Next()
-	if err != nil {
-		return err
-	}
-	b4, ok4, err := v4.Next()
-	if err != nil {
-		return err
-	}
 	var lastBlock uint64
 	hasLast := false
-	for ok3 || ok4 {
-		var (
-			blockNum  uint64
-			advanceV3 bool
-			advanceV4 bool
-		)
-		switch {
-		case ok3 && (!ok4 || b3 < b4):
-			blockNum = b3
-			advanceV3 = true
-		case ok4 && (!ok3 || b4 < b3):
-			blockNum = b4
-			advanceV4 = true
-		default:
-			blockNum = b3
-			advanceV3 = true
-			advanceV4 = true
+	for {
+		blockNum, ok, err := v4.Next()
+		if err != nil {
+			return err
 		}
-		// A steady-state ETL pass or v3->v4 upgrade can pack canonical blocks
-		// that already carry earlier inline singleton posting rows. Skip
-		// duplicates and enforce strictly increasing candidate order. Invoke
-		// fn before advancing cursors so first-match callers do not eagerly
-		// open subsequent V4 epoch iterators after returning cont=false.
+		if !ok {
+			break
+		}
 		if !hasLast || blockNum > lastBlock {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -940,18 +741,6 @@ func iterateStateChangePostingCandidatesContext(ctx context.Context, db ethdb.It
 			lastBlock = blockNum
 			cont, err := fn(blockNum)
 			if err != nil || !cont {
-				return err
-			}
-		}
-		if advanceV3 {
-			b3, ok3, err = v3.Next()
-			if err != nil {
-				return err
-			}
-		}
-		if advanceV4 {
-			b4, ok4, err = v4.Next()
-			if err != nil {
 				return err
 			}
 		}
@@ -1276,15 +1065,8 @@ func pruneStateChangePostingV4EpochRange(ctx context.Context, db ethdb.KeyValueS
 }
 
 // hasStateChangePostingForHash checks whether hash has at least one live
-// posting row in either legacy v3 or epoch-prefixed v4.
+// epoch-prefixed v4 posting row.
 func hasStateChangePostingForHash(db ethdb.Iteratee, hash [sha256.Size]byte) (bool, error) {
-	it := db.NewIterator(stateChangePostingHashPrefix(hash), nil)
-	found := it.Next()
-	err := it.Error()
-	it.Release()
-	if err != nil || found {
-		return found, err
-	}
 	return hasStateChangePostingV4ForHash(db, hash)
 }
 
@@ -1553,9 +1335,6 @@ func pruneStaleStateChangePostingIndex(ctx context.Context, db ethdb.KeyValueSto
 		}
 		return postingIt.Error()
 	}
-	if err := scanPostingPrefix(stateChangePostingPrefix, nil, false); err != nil {
-		return result, err
-	}
 	var v4Start []byte
 	if hasPruneWatermark && expiredEndEpoch > 0 && expiredEndEpoch <= stateChangePostingMaxEpoch {
 		var buf [8]byte
@@ -1808,9 +1587,6 @@ func TruncateStateChangePostingsAbove(db ethdb.KeyValueStore, keepThrough uint64
 			if err := truncatePrefix(hash, stateChangePostingV4EpochHashPrefix(epoch, hash), true, epoch); err != nil {
 				return err
 			}
-		}
-		if err := truncatePrefix(hash, stateChangePostingHashPrefix(hash), false, 0); err != nil {
-			return err
 		}
 		if err := flushBatch(false); err != nil {
 			return err

@@ -72,7 +72,7 @@ func TestCompactSourceExcludesForeignTrieHash(t *testing.T) {
 	defer db.Close()
 	hashKey := append(bytes.Clone(stateKVLatestPrefix), make([]byte, common.HashLength-len(stateKVLatestPrefix))...)
 	db.Put(hashKey, []byte("trie node"))
-	if ClassifyPhysicalKeyString(string(hashKey)) != PhysicalKeyFamilyOther || inspectKeyspaceFor(hashKey).name != "legacy-trie-node" {
+	if ClassifyPhysicalKeyString(string(hashKey)) != PhysicalKeyFamilyOther || inspectKeyspaceFor(hashKey).name != "unclassified" {
 		t.Fatal("foreign hash misclassified as latest KV")
 	}
 	if err := InitializeStateCommitment(db); err != nil {

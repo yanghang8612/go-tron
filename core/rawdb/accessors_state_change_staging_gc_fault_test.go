@@ -109,7 +109,7 @@ func TestStagingDirectoryGCFailuresRetainCursorAndAllowRetry(t *testing.T) {
 				// The pinned query must reject an invalid posting rather than
 				// mistaking it for a valid reason to retain the directory.
 				hash := stateChangePostingHash([]byte("b"))
-				if err := base.Put(stateChangePostingKey(hash, 1024), []byte{0}); err != nil {
+				if err := base.Put(stateChangePostingV4Key(hash, 1024), []byte{0}); err != nil {
 					t.Fatal(err)
 				}
 				view = &stagingGCSeekFault{StagingIndexReadView: stagingGCPinnedView(t, base)}
@@ -212,7 +212,7 @@ func TestStagingIndexGCPinnedPebbleViewRetainsPreDeleteRows(t *testing.T) {
 	}
 	assertPostingChunkExists(t, db, directory, false)
 	assertPostingChunkExists(t, old.(ethdb.KeyValueReader), directory, true)
-	key, _, present, err := old.SeekPrefix(stateChangePostingPrefix, nil)
+	key, _, present, err := old.SeekPrefix(stateChangePostingV4Prefix, nil)
 	if err != nil || !present || !bytes.Equal(key, posting) {
 		t.Fatalf("old pinned posting seek key=%x present=%v err=%v", key, present, err)
 	}

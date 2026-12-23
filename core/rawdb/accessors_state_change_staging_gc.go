@@ -3,7 +3,6 @@ package rawdb
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"time"
 
@@ -83,17 +82,13 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 		usedRangeDelete := false
 		if limits.AllowEmptyPostingRangeDelete {
 			if deleter, ok := db.(ethdb.KeyValueRangeDeleter); ok {
-				_, _, hasV3, probeErr := view.SeekPrefix(stateChangePostingPrefix, nil)
-				var hasV4 bool
-				if probeErr == nil && !hasV3 {
-					_, _, hasV4, probeErr = view.SeekPrefix(stateChangePostingV4Prefix, nil)
-				}
+				_, _, hasV4, probeErr := view.SeekPrefix(stateChangePostingV4Prefix, nil)
 				if probeErr != nil {
 					err = probeErr
 					usedRangeDelete = true
-				} else if !hasV3 && !hasV4 {
-					// Both v3 and v4 posting keyspaces are empty across durable
-					// storage and all overlays, so every directory key is an orphan.
+				} else if !hasV4 {
+					// v4 posting keyspace is empty across durable storage and
+					// all overlays, so every directory key is an orphan.
 					probe := db.NewIterator(prefix, nil)
 					hasDir := probe.Next()
 					itErr := probe.Error()
@@ -167,30 +162,14 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 					if limits.LiveFilter != nil {
 						remove = !limits.LiveFilter.MayContainHash(hash)
 					} else {
-						postingPrefix := stateChangePostingHashPrefix(hash)
-						postingKey, postingValue, present, seekErr := view.SeekPrefix(postingPrefix, nil)
-						if seekErr != nil {
-							return seekErr
+						v4Key, v4Val, v4Present, v4Err := hasStateChangePostingV4InPrefixSeeker(view, hash)
+						if v4Err != nil {
+							return v4Err
 						}
-						if present {
-							result.BytesScanned += uint64(len(postingKey)) + uint64(len(postingValue))
-							if len(postingKey) != len(postingPrefix)+8 || !bytes.HasPrefix(postingKey, postingPrefix) || len(postingValue) > maxStateChangePostingEncodedBytes {
-								return errors.New("rawdb: malformed protected staging posting")
-							}
-							if _, _, err := stateChangePostingLastBlock(binary.BigEndian.Uint64(postingKey[len(postingPrefix):]), postingValue); err != nil {
-								return err
-							}
-						} else {
-							v4Key, v4Val, v4Present, v4Err := hasStateChangePostingV4InPrefixSeeker(view, hash)
-							if v4Err != nil {
-								return v4Err
-							}
-							if v4Present {
-								result.BytesScanned += uint64(len(v4Key)) + uint64(len(v4Val))
-								present = true
-							}
+						if v4Present {
+							result.BytesScanned += uint64(len(v4Key)) + uint64(len(v4Val))
 						}
-						remove = !present
+						remove = !v4Present
 					}
 					if remove {
 						if err := batch.Delete(key); err != nil {
@@ -205,14 +184,27 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 			}()
 		}
 	} else {
-		v3Done := afterIsV4
-		if !afterIsV4 {
+		// Staging GC retains bucket 0 (blocks 0..1023, inside epoch 0), so
+		// O(1) epoch DeleteRange starts at epoch 1 and covers [1, expiredEndEpoch).
+		expiredEndEpoch := stateChangePostingExpiredEndEpoch(through)
+		if !afterIsV4 && expiredEndEpoch > 1 {
+			firstEpoch, endEpoch, dropped, didRange, dropErr := pruneStateChangePostingV4EpochRange(ctx, db, 1, expiredEndEpoch)
+			if dropErr != nil {
+				err = dropErr
+			} else if didRange {
+				v4EpochsDropped += dropped
+				v4RangeDeletes++
+				v4DeletedStartEpoch = firstEpoch
+				v4DeletedEndEpoch = endEpoch
+			}
+		}
+		if err == nil {
 			err = func() error {
 				var start []byte
-				if len(after) != 0 {
-					start = after[len(stateChangePostingPrefix):]
+				if afterIsV4 {
+					start = after[len(stateChangePostingV4Prefix):]
 				}
-				it := db.NewIterator(stateChangePostingPrefix, start)
+				it := db.NewIterator(stateChangePostingV4Prefix, start)
 				defer it.Release()
 				for {
 					if err := ctx.Err(); err != nil {
@@ -223,7 +215,7 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 						return nil
 					}
 					if !it.Next() {
-						v3Done = true
+						complete = true
 						return it.Error()
 					}
 					key, value := it.Key(), it.Value()
@@ -233,9 +225,18 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 					result.RowsScanned++
 					cost := uint64(len(key)) + uint64(len(value))
 					result.BytesScanned += cost
-					isV4, _, hash, first, valid := parseStateChangePostingKey(key)
-					if !valid || isV4 || bytes.Compare(key, after) <= 0 {
+					isV4, epoch, hash, first, valid := parseStateChangePostingKey(key)
+					if !valid || !isV4 || bytes.Compare(key, after) <= 0 {
 						return errors.New("rawdb: malformed staging index GC key")
+					}
+					if epoch > expiredEndEpoch {
+						if limits.LiveFilter == nil {
+							complete = true
+							return nil
+						}
+						limits.LiveFilter.AddHash(hash)
+						next = append(next[:0], key...)
+						continue
 					}
 					if len(value) > maxStateChangePostingEncodedBytes {
 						return errors.New("rawdb: oversized staging posting")
@@ -243,6 +244,9 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 					last, _, err := stateChangePostingLastBlock(first, value)
 					if err != nil {
 						return err
+					}
+					if StateChangePostingEpoch(last) != epoch {
+						return errors.New("rawdb: malformed staging index GC key")
 					}
 					remove := first >= StateHistoryChunkBucketBlocks && last <= through
 					if !remove && limits.LiveFilter != nil {
@@ -258,87 +262,6 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 					next = append(next[:0], key...)
 				}
 			}()
-		}
-		if err == nil && !bounded && v3Done {
-			// Staging GC retains bucket 0 (blocks 0..1023, inside epoch 0), so
-			// O(1) epoch DeleteRange starts at epoch 1 and covers [1, expiredEndEpoch).
-			expiredEndEpoch := stateChangePostingExpiredEndEpoch(through)
-			if !afterIsV4 && expiredEndEpoch > 1 {
-				firstEpoch, endEpoch, dropped, didRange, dropErr := pruneStateChangePostingV4EpochRange(ctx, db, 1, expiredEndEpoch)
-				if dropErr != nil {
-					err = dropErr
-				} else if didRange {
-					v4EpochsDropped += dropped
-					v4RangeDeletes++
-					v4DeletedStartEpoch = firstEpoch
-					v4DeletedEndEpoch = endEpoch
-				}
-			}
-			if err == nil {
-				err = func() error {
-					var start []byte
-					if afterIsV4 {
-						start = after[len(stateChangePostingV4Prefix):]
-					}
-					it := db.NewIterator(stateChangePostingV4Prefix, start)
-					defer it.Release()
-					for {
-						if err := ctx.Err(); err != nil {
-							return err
-						}
-						if budgetReached() {
-							bounded = true
-							return nil
-						}
-						if !it.Next() {
-							complete = true
-							return it.Error()
-						}
-						key, value := it.Key(), it.Value()
-						if bytes.Equal(key, after) {
-							continue
-						}
-						result.RowsScanned++
-						cost := uint64(len(key)) + uint64(len(value))
-						result.BytesScanned += cost
-						isV4, epoch, hash, first, valid := parseStateChangePostingKey(key)
-						if !valid || !isV4 || bytes.Compare(key, after) <= 0 {
-							return errors.New("rawdb: malformed staging index GC key")
-						}
-						if epoch > expiredEndEpoch {
-							if limits.LiveFilter == nil {
-								complete = true
-								return nil
-							}
-							limits.LiveFilter.AddHash(hash)
-							next = append(next[:0], key...)
-							continue
-						}
-						if len(value) > maxStateChangePostingEncodedBytes {
-							return errors.New("rawdb: oversized staging posting")
-						}
-						last, _, err := stateChangePostingLastBlock(first, value)
-						if err != nil {
-							return err
-						}
-						if StateChangePostingEpoch(last) != epoch {
-							return errors.New("rawdb: malformed staging index GC key")
-						}
-						remove := first >= StateHistoryChunkBucketBlocks && last <= through
-						if !remove && limits.LiveFilter != nil {
-							limits.LiveFilter.AddHash(hash)
-						}
-						if remove {
-							if err := batch.Delete(key); err != nil {
-								return err
-							}
-							deleted++
-							deletedBytes += cost
-						}
-						next = append(next[:0], key...)
-					}
-				}()
-			}
 		}
 	}
 	result.ScanDuration = time.Since(started)

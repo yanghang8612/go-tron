@@ -94,9 +94,6 @@ func plantMultiTxBlock(t testing.TB, chain *fakeChain, n uint64, txsPerBlock int
 		if err := rawdb.WriteTransactionIndex(chain.db, th[:], n); err != nil {
 			t.Fatalf("write tx index %d: %v", n, err)
 		}
-		if err := rawdb.WriteTransactionInfo(chain.db, th[:], &corepb.TransactionInfo{Id: th[:], BlockNumber: int64(n)}); err != nil {
-			t.Fatalf("write legacy ti %d: %v", n, err)
-		}
 	}
 	return hash, txHashes
 }

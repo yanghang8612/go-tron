@@ -64,8 +64,7 @@ const (
 )
 
 const (
-	postingCompactFamilyV3 uint8 = 1 << iota
-	postingCompactFamilyV4
+	postingCompactFamilyV4 uint8 = 1 << iota
 	postingCompactFamilyDirectory
 )
 
@@ -128,8 +127,7 @@ type PostingPruneWorker struct {
 	liveFilter                 *rawdb.StateChangeLivePostingFilter
 	unregisterLiveFilter       func()
 	liveFilterReady            bool
-	sweepV3DeletedRows         uint64
-	sweepV3DeletedBytes        uint64
+	sweepV4PointDeletedRows    uint64
 	sweepDirectoryDeletedRows  uint64
 	sweepDirectoryDeletedBytes uint64
 	sweepDirectoryRangeDeletes uint64
@@ -387,10 +385,6 @@ func postingCompactSlicesForFamiliesWithV4(families uint8, v4Slices []rawdb.Phys
 	out := make([]rawdb.PhysicalSpaceRange, 0, len(all)+len(v4Slices))
 	for _, s := range all {
 		switch s.Name {
-		case "state_change_posting":
-			if families&postingCompactFamilyV3 != 0 {
-				out = append(out, s)
-			}
 		case "state_change_posting_v4":
 			if families&postingCompactFamilyV4 != 0 {
 				if !v4FullFallback && len(v4Slices) > 0 {
@@ -535,8 +529,7 @@ func (w *PostingPruneWorker) clearSweep() {
 	w.pendingHintJump = false
 	w.wrapped = false
 	w.directoryPhase = false
-	w.sweepV3DeletedRows = 0
-	w.sweepV3DeletedBytes = 0
+	w.sweepV4PointDeletedRows = 0
 	w.sweepDirectoryDeletedRows = 0
 	w.sweepDirectoryDeletedBytes = 0
 	w.sweepDirectoryRangeDeletes = 0
@@ -559,10 +552,7 @@ func (w *PostingPruneWorker) enterDirectoryPhase() {
 
 func (w *PostingPruneWorker) finishSweep() {
 	var families uint8
-	if w.sweepV3DeletedRows > 0 || w.sweepV3DeletedBytes > 0 {
-		families |= postingCompactFamilyV3
-	}
-	if w.sweepV4RangeDeletes > 0 {
+	if w.sweepV4RangeDeletes > 0 || w.sweepV4PointDeletedRows > 0 {
 		families |= postingCompactFamilyV4
 	}
 	if w.sweepDirectoryDeletedRows > 0 || w.sweepDirectoryDeletedBytes > 0 || w.sweepDirectoryRangeDeletes > 0 {
@@ -615,7 +605,7 @@ func (w *PostingPruneWorker) runCompactSlice(ctx context.Context) error {
 	if len(w.compactSlices) == 0 {
 		families := w.compactFamilies
 		if families == 0 {
-			families = postingCompactFamilyV3 | postingCompactFamilyV4 | postingCompactFamilyDirectory
+			families = postingCompactFamilyV4 | postingCompactFamilyDirectory
 		}
 		w.compactSlices = postingCompactSlicesForFamilies(families)
 		w.compactSlicesOwned = true
@@ -717,8 +707,7 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 		w.startCursor = nil
 		w.pendingHintJump = false
 		w.cursor = nil
-		w.sweepV3DeletedRows = 0
-		w.sweepV3DeletedBytes = 0
+		w.sweepV4PointDeletedRows = 0
 		w.sweepDirectoryDeletedRows = 0
 		w.sweepDirectoryDeletedBytes = 0
 		w.sweepDirectoryRangeDeletes = 0
@@ -882,8 +871,7 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 	if w.pendingHintJump {
 		w.pendingHintJump = false
 		w.anchor = out.Anchor
-		w.sweepV3DeletedRows += out.Result.RowsDeleted
-		w.sweepV3DeletedBytes += out.Result.BytesDeleted
+		w.sweepV4PointDeletedRows += out.Result.RowsDeleted
 		w.sweepV4RangeDeletes += out.Result.V4RangeDeletes
 		w.recordSweepV4Result(out.Result, rawdb.StateChangePostingExpiredEndEpoch(w.target.PrunedThrough))
 		w.add("chunks", 1)
@@ -920,8 +908,7 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 	}
 	w.anchor = out.Anchor
 	w.cursor = append(w.cursor[:0], out.Result.NextCursor...)
-	w.sweepV3DeletedRows += out.Result.RowsDeleted
-	w.sweepV3DeletedBytes += out.Result.BytesDeleted
+	w.sweepV4PointDeletedRows += out.Result.RowsDeleted
 	w.sweepV4RangeDeletes += out.Result.V4RangeDeletes
 	w.recordSweepV4Result(out.Result, rawdb.StateChangePostingExpiredEndEpoch(w.target.PrunedThrough))
 	w.add("chunks", 1)

@@ -14,7 +14,7 @@ func TestStateChangePostingCleanupScansWholeFramesAndDirectories(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Put(stateChangePostingKey(hash, 1024), encoded); err != nil {
+	if err := db.Put(stateChangePostingV4Key(hash, 1024), encoded); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Put(stateChangeKeyDirectoryKey(latest), nil); err != nil {
@@ -40,7 +40,7 @@ func TestStateChangePostingCleanupScansWholeFramesAndDirectories(t *testing.T) {
 	}); err != nil || dirs != 1 {
 		t.Fatalf("directory scan rows=%d error=%v", dirs, err)
 	}
-	if err := db.Put(stateChangePostingKey(hash, 2048), []byte{1, 2, 0}); err != nil {
+	if err := db.Put(stateChangePostingV4Key(hash, 2048), []byte{1, 2, 0}); err != nil {
 		t.Fatal(err)
 	}
 	if err := ScanStateChangePostingFrames(context.Background(), db, func(StateChangePostingFrameCursor) error { return nil }); err == nil {
@@ -54,7 +54,7 @@ func TestStateChangeCleanupPageResumesAfterDeletedCursor(t *testing.T) {
 	var keys [][]byte
 	for i := byte(1); i <= 3; i++ {
 		hash := [32]byte{i}
-		key := stateChangePostingKey(hash, 1024)
+		key := stateChangePostingV4Key(hash, 1024)
 		encoded, err := encodeStateChangePosting([]uint64{1024})
 		if err != nil {
 			t.Fatal(err)

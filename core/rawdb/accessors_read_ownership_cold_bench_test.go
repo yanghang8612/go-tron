@@ -143,7 +143,7 @@ func TestStateHistoryOwnedColdBuildEquivalent(t *testing.T) {
 							}
 							files = append(files, data)
 						}
-						if failAt == 0 && (buildErr != nil || len(refs) != 3) {
+						if failAt == 0 && (buildErr != nil || len(refs) != 2) {
 							t.Fatalf("complete builder: %d %v", len(refs), buildErr)
 						}
 						if failAt > 0 && !errors.Is(buildErr, errOwnedColdReadFixture) {

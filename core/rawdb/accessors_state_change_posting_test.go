@@ -72,11 +72,11 @@ func TestStateChangePostingScratchParityAndQueryBounds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := db.Put(stateChangePostingKey(hash, blocks[0]), encoded); err != nil {
+		if err := db.Put(stateChangePostingV4Key(hash, blocks[0]), encoded); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := db.Put(stateChangePostingKey(hash, 200), []byte("bad beyond upper bound")); err != nil {
+	if err := db.Put(stateChangePostingV4Key(hash, 200), []byte("bad beyond upper bound")); err != nil {
 		t.Fatal(err)
 	}
 	var got []uint64
@@ -248,7 +248,7 @@ func TestStateChangePostingHashCandidateRequiresOriginalKeyMatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Put(stateChangePostingKey(stateChangePostingHash(targetLatest), 7), value); err != nil {
+	if err := db.Put(stateChangePostingV4Key(stateChangePostingHash(targetLatest), 7), value); err != nil {
 		t.Fatal(err)
 	}
 	if got := collectPostingTestBlocks(t, db, owner, []byte("target")); len(got) != 0 {
@@ -344,8 +344,8 @@ func TestPruneStaleStateChangePostingIndexThroughUsesLiveHashDirectory(t *testin
 	if stats.PostingRowsScanned != 2 || stats.PostingRowsDeleted != 1 || stats.DirectoryRowsScanned != 2 || stats.DirectoryRowsDeleted != 1 {
 		t.Fatalf("watermark prune stats = %+v", stats)
 	}
-	if countingDB.iterators != 3 {
-		t.Fatalf("watermark prune iterators = %d, want v3 posting + v4 posting + directory", countingDB.iterators)
+	if countingDB.iterators != 2 {
+		t.Fatalf("watermark prune iterators = %d, want v4 posting + directory", countingDB.iterators)
 	}
 	if !slices.Contains(phases, "postings-complete") || !slices.Contains(phases, "directory-complete") {
 		t.Fatalf("progress phases = %v", phases)
@@ -474,7 +474,7 @@ func TestIterateStateChangePostingOverlappingFramesV3V4AndMixed(t *testing.T) {
 		if v4 {
 			key = stateChangePostingV4Key(hash, blocks[0])
 		} else {
-			key = stateChangePostingKey(hash, blocks[0])
+			key = stateChangePostingV4Key(hash, blocks[0])
 		}
 		if err := db.Put(key, enc); err != nil {
 			t.Fatal(err)
@@ -593,7 +593,7 @@ func TestIterateStateChangePostingMultiFrameChainsDuplicatesAndCorruptTail(t *te
 				if isV4 {
 					key = stateChangePostingV4Key(hash, blocks[0])
 				} else {
-					key = stateChangePostingKey(hash, blocks[0])
+					key = stateChangePostingV4Key(hash, blocks[0])
 				}
 				if err := db.Put(key, enc); err != nil {
 					t.Fatal(err)
@@ -613,7 +613,7 @@ func TestIterateStateChangePostingMultiFrameChainsDuplicatesAndCorruptTail(t *te
 			if isV4 {
 				corruptKey = stateChangePostingV4Key(hash, 300)
 			} else {
-				corruptKey = stateChangePostingKey(hash, 300)
+				corruptKey = stateChangePostingV4Key(hash, 300)
 			}
 			if err := db.Put(corruptKey, []byte("corrupt-beyond-upper-bound")); err != nil {
 				t.Fatal(err)
@@ -669,29 +669,9 @@ func TestStateChangePostingDisjointFramesStayOnZeroAllocFastPath(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := db.Put(stateChangePostingKey(hash, blocks[0]), enc); err != nil {
-			t.Fatal(err)
-		}
 		if err := db.Put(stateChangePostingV4Key(hash, blocks[0]), enc); err != nil {
 			t.Fatal(err)
 		}
-	}
-
-	v3 := newStateChangePostingV3Cursor(context.Background(), db, hash, 1, 1000)
-	defer v3.Close()
-	var count3 int
-	for {
-		_, ok, err := v3.Next()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !ok {
-			break
-		}
-		count3++
-	}
-	if count3 != 50 || v3.merger.extra != nil {
-		t.Fatalf("v3 disjoint fast path: count=%d extra=%v", count3, v3.merger.extra)
 	}
 
 	v4 := newStateChangePostingV4Cursor(context.Background(), db, hash, 1, 1000)

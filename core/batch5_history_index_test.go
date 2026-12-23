@@ -82,9 +82,9 @@ func TestAdvanceStateHistoryIndexStageExpiredOnlyMinimalAndTransition(t *testing
 	}
 
 	// Zero posting or directory rows were written during fast-forward.
-	v3Prefix, _, dirPrefix, _ := rawdb.StateHistoryPostingKeyspaceBounds()
+	dirPrefix, _ := rawdb.StateHistoryPostingKeyspaceBounds()
 	v4Prefix, _ := rawdb.StateHistoryPostingV4KeyspaceBounds()
-	for name, prefix := range map[string][]byte{"v3": v3Prefix, "v4": v4Prefix, "dir": dirPrefix} {
+	for name, prefix := range map[string][]byte{"v4": v4Prefix, "dir": dirPrefix} {
 		it := diskdb.NewIterator(prefix, nil)
 		has := it.Next()
 		it.Release()
@@ -233,7 +233,7 @@ func TestEmptyPostingDirectoryDeleteRangeFastPath(t *testing.T) {
 	}
 
 	// Seed orphaned directory rows while both v3 and v4 postings are empty.
-	_, _, dirPrefix, _ := rawdb.StateHistoryPostingKeyspaceBounds()
+	dirPrefix, _ := rawdb.StateHistoryPostingKeyspaceBounds()
 	for i := byte(0); i < 20; i++ {
 		k := append(append([]byte(nil), dirPrefix...), 'k', i)
 		if err := pdb.Put(k, nil); err != nil {

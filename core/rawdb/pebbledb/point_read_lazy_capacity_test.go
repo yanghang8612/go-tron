@@ -39,9 +39,8 @@ func TestPointReadSnapshotUnusedCapacityHoldsLease(t *testing.T) {
 }
 
 func TestPointReadSnapshotCapacityIsLazyAndPinned(t *testing.T) {
-	for _, mode := range []string{"get", "iterator"} {
+	for _, mode := range []string{"get"} {
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv("GTRON_PEBBLE_BOUNDED_POINT_READ", mode)
 			db, err := New(t.TempDir(), 16, 16, "test/lazy-snapshot/", false, Options{})
 			if err != nil {
 				t.Fatal(err)

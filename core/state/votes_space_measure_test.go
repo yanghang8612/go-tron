@@ -87,7 +87,7 @@ func TestVotesIndexSpaceMeasurement(t *testing.T) {
 					t.Fatal("enumeration", err)
 				}
 			} else {
-				raw, _, err := s.SystemKVGet(kvdomains.WitnessVoteState, rawdb.LegacyVotesIndexStateKey())
+				raw, _, err := s.SystemKVGet(kvdomains.WitnessVoteState, []byte("VotesIndex"))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -147,7 +147,7 @@ func TestVotesIndexSpaceMeasurement(t *testing.T) {
 // Exact predecessor append algorithm: read/decode the complete list, linear
 // duplicate check, append, then write the complete list through normal state KV.
 func appendLegacyVotesIndexForMeasurement(s *StateDB, addr tcommon.Address) error {
-	raw, present, err := s.SystemKVGet(kvdomains.WitnessVoteState, rawdb.LegacyVotesIndexStateKey())
+	raw, present, err := s.SystemKVGet(kvdomains.WitnessVoteState, []byte("VotesIndex"))
 	if err != nil {
 		return err
 	}
@@ -163,5 +163,5 @@ func appendLegacyVotesIndexForMeasurement(s *StateDB, addr tcommon.Address) erro
 			return nil
 		}
 	}
-	return s.SystemKVPut(kvdomains.WitnessVoteState, rawdb.LegacyVotesIndexStateKey(), encodeAddressList(append(existing, addr)))
+	return s.SystemKVPut(kvdomains.WitnessVoteState, []byte("VotesIndex"), encodeAddressList(append(existing, addr)))
 }

@@ -83,11 +83,9 @@ type StateChangePostingPruneChunkResult struct {
 const maxStateChangePostingEncodedBytes = 1 + binary.MaxVarintLen64*int(StateChangePostingFrameRows)
 
 // PruneStaleStateChangePostingChunkContext removes only complete immutable
-// posting frames whose final block is <= prunedThrough across both legacy v3
-// and epoch-prefixed v4 keyspaces (ordered v3 < v4). Wholly expired v4 epochs
-// are dropped in O(1) via DeleteRange before scanning legacy v3 (so a long v3
-// traversal cannot delay reclaiming expired v4 epochs), while remaining active
-// v4 epochs skip frame decoding and only feed LiveFilter (or terminate
+// epoch-prefixed v4 posting frames whose final block is <= prunedThrough.
+// Wholly expired v4 epochs are dropped in O(1) via DeleteRange, while remaining
+// active v4 epochs skip frame decoding and only feed LiveFilter (or terminate
 // immediately when LiveFilter is nil).
 //
 // The caller must supply one fixed, durable inclusive authoritative-hot-prune
@@ -108,22 +106,20 @@ func PruneStaleStateChangePostingChunkContext(ctx context.Context, db ethdb.KeyV
 	if limits.MaxScannedRows == 0 || limits.MaxScannedBytes == 0 || limits.MaxDeleteBytes == 0 || limits.MaxDuration <= 0 {
 		return result, errors.New("rawdb: posting prune chunk limits must all be positive")
 	}
-	var resumeIsV4 bool
+	var hasResume bool
 	if len(resumeKeyExclusive) != 0 {
-		var ok bool
-		resumeIsV4, _, _, _, ok = parseStateChangePostingKey(resumeKeyExclusive)
-		if !ok {
+		if _, _, _, _, ok := parseStateChangePostingKey(resumeKeyExclusive); !ok {
 			return result, errors.New("rawdb: invalid posting prune exclusive cursor")
 		}
+		hasResume = true
 	}
 	var (
 		hasStop   bool
-		stopIsV4  bool
 		stopEpoch uint64
 	)
 	if len(limits.StopKeyInclusive) != 0 {
 		var ok bool
-		stopIsV4, stopEpoch, _, _, ok = parseStateChangePostingKey(limits.StopKeyInclusive)
+		_, stopEpoch, _, _, ok = parseStateChangePostingKey(limits.StopKeyInclusive)
 		if !ok {
 			return result, errors.New("rawdb: invalid posting prune inclusive stop key")
 		}
@@ -143,7 +139,7 @@ func PruneStaleStateChangePostingChunkContext(ctx context.Context, db ethdb.KeyV
 	var complete, stoppedByBudget bool
 	batch := db.NewBatch()
 	defer batch.Close()
-	if len(resumeKeyExclusive) != 0 && hasStop && bytes.Compare(resumeKeyExclusive, limits.StopKeyInclusive) >= 0 {
+	if hasResume && hasStop && bytes.Compare(resumeKeyExclusive, limits.StopKeyInclusive) >= 0 {
 		complete = true
 	} else {
 		expiredEndEpoch := stateChangePostingExpiredEndEpoch(prunedThrough)
@@ -151,12 +147,11 @@ func PruneStaleStateChangePostingChunkContext(ctx context.Context, db ethdb.KeyV
 			return result.RowsScanned > 0 && (result.RowsScanned >= limits.MaxScannedRows || result.BytesScanned >= limits.MaxScannedBytes || deletedBytes >= limits.MaxDeleteBytes || time.Since(started) >= limits.MaxDuration)
 		}
 
-		// Phase 0: Drop wholly expired v4 epochs in O(1) via DeleteRange before
-		// scanning legacy v3. Every v4 frame stays strictly within one epoch, so
+		// Phase 0: Drop wholly expired v4 epochs in O(1) via DeleteRange at the
+		// start of a sweep. Every v4 frame stays strictly within one epoch, so
 		// rows in [0, dropEnd) are guaranteed <= prunedThrough and never feed
-		// LiveFilter. Respect StopKeyInclusive: skip when stop lies in v3
-		// (wrap-around leg), and cap at stopEpoch when stop lies in v4.
-		if !resumeIsV4 && expiredEndEpoch > 0 && (!hasStop || stopIsV4) {
+		// LiveFilter.
+		if !hasResume && expiredEndEpoch > 0 {
 			dropEnd := expiredEndEpoch
 			if hasStop && stopEpoch < dropEnd {
 				dropEnd = stopEpoch
@@ -174,15 +169,23 @@ func PruneStaleStateChangePostingChunkContext(ctx context.Context, db ethdb.KeyV
 			}
 		}
 
-		// Phase 1: Legacy v3 postings (skipped automatically once cursor is in v4).
-		v3Done := resumeIsV4
-		if err == nil && !resumeIsV4 {
+		// Phase 1: Scan remaining v4 postings starting from resumeKeyExclusive
+		// or expiredEndEpoch.
+		if err == nil && !complete && !stoppedByBudget {
 			err = func() error {
 				var start []byte
-				if len(resumeKeyExclusive) > 0 {
-					start = resumeKeyExclusive[len(stateChangePostingPrefix):]
+				if hasResume {
+					start = resumeKeyExclusive[len(stateChangePostingV4Prefix):]
+				} else if expiredEndEpoch > 0 && (!hasStop || stopEpoch >= expiredEndEpoch) {
+					if expiredEndEpoch > stateChangePostingMaxEpoch {
+						complete = true
+						return nil
+					}
+					var epochBuf [8]byte
+					binary.BigEndian.PutUint64(epochBuf[:], expiredEndEpoch)
+					start = epochBuf[:]
 				}
-				it := db.NewIterator(stateChangePostingPrefix, start)
+				it := db.NewIterator(stateChangePostingV4Prefix, start)
 				defer it.Release()
 				for {
 					if err := ctx.Err(); err != nil {
@@ -193,26 +196,38 @@ func PruneStaleStateChangePostingChunkContext(ctx context.Context, db ethdb.KeyV
 						return nil
 					}
 					if !it.Next() {
-						v3Done = true
+						complete = true
 						return it.Error()
 					}
 					if err := ctx.Err(); err != nil {
 						return err
 					}
 					key := it.Key()
-					// NewIterator seeks inclusively. A surviving mixed/live cursor row
-					// must not be counted again, while a deleted cursor resumes at the
-					// next greater row without assuming the old row still exists.
 					if bytes.Equal(key, resumeKeyExclusive) {
 						continue
 					}
-					isV4, _, hash, first, valid := parseStateChangePostingKey(key)
-					if !valid || isV4 || bytes.Compare(key, resumeKeyExclusive) <= 0 {
-						return fmt.Errorf("rawdb: malformed or unordered posting prune key length %d", len(key))
+					isV4, epoch, hash, first, valid := parseStateChangePostingKey(key)
+					if !valid || !isV4 || bytes.Compare(key, resumeKeyExclusive) <= 0 {
+						return fmt.Errorf("rawdb: malformed or unordered v4 posting prune key length %d", len(key))
 					}
 					if hasStop && bytes.Compare(key, limits.StopKeyInclusive) > 0 {
 						complete = true
 						return nil
+					}
+					// Epochs strictly above expiredEndEpoch contain only blocks
+					// strictly > prunedThrough: zero rows can be expired.
+					if epoch > expiredEndEpoch {
+						if limits.LiveFilter == nil {
+							complete = true
+							return nil
+						}
+						value := it.Value()
+						rowBytes := uint64(len(key)) + uint64(len(value))
+						result.RowsScanned++
+						result.BytesScanned += rowBytes
+						limits.LiveFilter.AddHash(hash)
+						nextCursor = append(nextCursor[:0], key...)
+						continue
 					}
 					value := it.Value()
 					rowBytes := uint64(len(key)) + uint64(len(value))
@@ -224,6 +239,9 @@ func PruneStaleStateChangePostingChunkContext(ctx context.Context, db ethdb.KeyV
 					last, _, err := stateChangePostingLastBlock(first, value)
 					if err != nil {
 						return err
+					}
+					if StateChangePostingEpoch(last) != epoch {
+						return fmt.Errorf("rawdb: v4 posting frame block %d crosses epoch %d", last, epoch)
 					}
 					if last <= prunedThrough {
 						if err := batch.Delete(key); err != nil {
@@ -237,100 +255,6 @@ func PruneStaleStateChangePostingChunkContext(ctx context.Context, db ethdb.KeyV
 					nextCursor = append(nextCursor[:0], key...)
 				}
 			}()
-		}
-
-		// Phase 2: Epoch-prefixed v4 postings (entered when v3 exhausted or cursor already in v4).
-		if err == nil && !complete && !stoppedByBudget && v3Done {
-			if hasStop && !stopIsV4 {
-				// StopKeyInclusive lies in v3; reaching the end of v3 completes the range.
-				complete = true
-			} else {
-				// Wholly expired v4 epochs [0, dropEnd) were already dropped in Phase 0
-				// when entering from before v4; seek directly to expiredEndEpoch.
-				err = func() error {
-					var start []byte
-					if resumeIsV4 {
-						start = resumeKeyExclusive[len(stateChangePostingV4Prefix):]
-					} else if expiredEndEpoch > 0 && (!hasStop || stopEpoch >= expiredEndEpoch) {
-						if expiredEndEpoch > stateChangePostingMaxEpoch {
-							complete = true
-							return nil
-						}
-						var epochBuf [8]byte
-						binary.BigEndian.PutUint64(epochBuf[:], expiredEndEpoch)
-						start = epochBuf[:]
-					}
-					it := db.NewIterator(stateChangePostingV4Prefix, start)
-					defer it.Release()
-					for {
-						if err := ctx.Err(); err != nil {
-							return err
-						}
-						if budgetReached() {
-							stoppedByBudget = true
-							return nil
-						}
-						if !it.Next() {
-							complete = true
-							return it.Error()
-						}
-						if err := ctx.Err(); err != nil {
-							return err
-						}
-						key := it.Key()
-						if bytes.Equal(key, resumeKeyExclusive) {
-							continue
-						}
-						isV4, epoch, hash, first, valid := parseStateChangePostingKey(key)
-						if !valid || !isV4 || bytes.Compare(key, resumeKeyExclusive) <= 0 {
-							return fmt.Errorf("rawdb: malformed or unordered v4 posting prune key length %d", len(key))
-						}
-						if hasStop && bytes.Compare(key, limits.StopKeyInclusive) > 0 {
-							complete = true
-							return nil
-						}
-						// Epochs strictly above expiredEndEpoch contain only blocks
-						// strictly > prunedThrough: zero rows can be expired.
-						if epoch > expiredEndEpoch {
-							if limits.LiveFilter == nil {
-								complete = true
-								return nil
-							}
-							value := it.Value()
-							rowBytes := uint64(len(key)) + uint64(len(value))
-							result.RowsScanned++
-							result.BytesScanned += rowBytes
-							limits.LiveFilter.AddHash(hash)
-							nextCursor = append(nextCursor[:0], key...)
-							continue
-						}
-						value := it.Value()
-						rowBytes := uint64(len(key)) + uint64(len(value))
-						result.RowsScanned++
-						result.BytesScanned += rowBytes
-						if len(value) > maxStateChangePostingEncodedBytes {
-							return fmt.Errorf("rawdb: oversized state change posting value %d", len(value))
-						}
-						last, _, err := stateChangePostingLastBlock(first, value)
-						if err != nil {
-							return err
-						}
-						if StateChangePostingEpoch(last) != epoch {
-							return fmt.Errorf("rawdb: v4 posting frame block %d crosses epoch %d", last, epoch)
-						}
-						if last <= prunedThrough {
-							if err := batch.Delete(key); err != nil {
-								return err
-							}
-							deletedRows++
-							deletedBytes += rowBytes
-						} else if limits.LiveFilter != nil {
-							limits.LiveFilter.AddHash(hash)
-						}
-						nextCursor = append(nextCursor[:0], key...)
-					}
-				}()
-			}
 		}
 	}
 	if err != nil {

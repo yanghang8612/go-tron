@@ -58,7 +58,6 @@
 package pebbledb
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -402,7 +401,6 @@ type Database struct {
 	writeDelayTime             atomic.Int64 // Total time spent in write stalls
 
 	writeOptions       *pebble.WriteOptions
-	boundedPointGet    bool
 	pressureThresholds storagePressureThresholds
 	engineSpace        *engineSpaceMetrics
 	diskSpace          *diskSpaceObserver
@@ -457,7 +455,6 @@ func (s *keyValueSnapshot) IsPinnedKeyValueView() bool {
 
 type pointReadCursor struct {
 	getCursor                              *pebble.GetCursor
-	iter                                   *pebble.Iterator
 	unbounded                              bool
 	purpose                                pointread.CursorPurpose
 	getSnapshot                            *pebble.Snapshot
@@ -659,28 +656,13 @@ func (s *pointReadSnapshot) NewCursorWithPurpose(prefix []byte, purpose pointrea
 	if s == nil || s.snapshot == nil {
 		return nil, pebble.ErrClosed
 	}
-	cursor, lower, upper := s.reserveCursor(prefix)
+	cursor, lower, _ := s.reserveCursor(prefix)
 	if cursor == nil {
 		cursor = new(pointReadCursor)
 		lower = append([]byte(nil), prefix...)
-		upper = upperBound(lower)
 	}
-	if s.db.boundedPointGet {
-		cursor.getSnapshot = s.snapshot
-		cursor.prefix = lower
-		cursor.unbounded = len(prefix) == 0
-		cursor.purpose = purpose
-		return cursor, nil
-	}
-	iter, err := s.snapshot.NewIter(&pebble.IterOptions{
-		LowerBound: lower,
-		UpperBound: upper,
-		KeyTypes:   pebble.IterKeyTypePointsOnly,
-	})
-	if err != nil {
-		return nil, err
-	}
-	cursor.iter = iter
+	cursor.getSnapshot = s.snapshot
+	cursor.prefix = lower
 	cursor.unbounded = len(prefix) == 0
 	cursor.purpose = purpose
 	return cursor, nil
@@ -740,32 +722,19 @@ func (s *pointReadSnapshot) Close() error {
 }
 
 func (c *pointReadCursor) View(key []byte, fn func(value []byte) error) (bool, error) {
-	if c != nil && c.getSnapshot != nil {
-		if c.unbounded {
-			// SeekPrefixGE clears the previous seek error before a new attempt.
-			// Preserve that contract while retrying through a fresh Get cursor
-			// at the same snapshot sequence after an engine failure.
-			c.lastUnboundedError = nil
-		}
-		return c.viewGet(key, fn)
-	}
-	if c == nil || c.iter == nil {
+	if c == nil || c.getSnapshot == nil {
 		return false, pebble.ErrClosed
 	}
-	// Unlike the earlier SeekGE experiment, SeekPrefixGE applies the table's
-	// full-key Bloom filters. The comparer Split function returns len(key), so a
-	// successful seek can only yield this exact physical key.
-	if !c.iter.SeekPrefixGE(key) {
-		return false, c.iter.Error()
+	if c.unbounded {
+		// Preserve retry contract through a fresh Get cursor at the same
+		// snapshot sequence after an engine failure.
+		c.lastUnboundedError = nil
 	}
-	if !bytes.Equal(c.iter.Key(), key) {
-		return false, nil
-	}
-	return true, fn(c.iter.Value())
+	return c.viewGet(key, fn)
 }
 
 func (c *pointReadCursor) GetPrefixedHash8(prefix []byte, hash [32]byte) (val [8]byte, valLen int, found bool, err error) {
-	if c == nil {
+	if c == nil || c.getSnapshot == nil {
 		return val, 0, false, pebble.ErrClosed
 	}
 	var key []byte
@@ -779,68 +748,33 @@ func (c *pointReadCursor) GetPrefixedHash8(prefix []byte, hash [32]byte) (val [8
 		n := copy(key, prefix)
 		copy(key[n:], hash[:])
 	}
-	if c.getSnapshot != nil {
-		if c.unbounded {
-			c.lastUnboundedError = nil
-		}
-		return c.getInto8(key)
+	if c.unbounded {
+		c.lastUnboundedError = nil
 	}
-	if c.iter == nil {
-		return val, 0, false, pebble.ErrClosed
-	}
-	if !bytes.HasPrefix(key, c.prefix) {
-		return val, 0, false, nil
-	}
-	if !c.iter.SeekPrefixGE(key) {
-		return val, 0, false, c.iter.Error()
-	}
-	if !bytes.Equal(c.iter.Key(), key) {
-		return val, 0, false, nil
-	}
-	data := c.iter.Value()
-	valLen = len(data)
-	if valLen == len(val) {
-		copy(val[:], data)
-	}
-	return val, valLen, true, nil
+	return c.getInto8(key)
 }
 
 func (c *pointReadCursor) Close() error {
-	if c != nil && c.getSnapshot != nil {
-		err := c.closeGetCursor()
-		if err != nil {
-			c.getErrors++
-		}
-		if c.unbounded {
-			// An iterator Close repeats its last seek error unless a later
-			// positioning attempt cleared it. Join only fresh cleanup errors.
-			err = errors.Join(c.lastUnboundedError, err)
-			statePrefetchPointGetMetrics.observe(c)
-		} else if c.purpose == pointread.CursorPurposeTxIndex {
-			txIndexPointGetMetrics.observe(c)
-		} else {
-			commitmentPointGetMetrics.observe(c)
-		}
-		c.getCursor = nil
-		c.getSnapshot = nil
-		c.prefix = nil
-		c.purpose = pointread.CursorPurposeDefault
-		c.lastUnboundedError = nil
-		return err
-	}
-	if c == nil || c.iter == nil {
+	if c == nil || c.getSnapshot == nil {
 		return nil
 	}
-	if c.unbounded {
-		statePrefetchPointReadMetrics.observe(c.iter.Stats(), c.iter.Metrics())
-	} else if c.purpose == pointread.CursorPurposeTxIndex {
-		txIndexPointReadMetrics.observe(c.iter.Stats(), c.iter.Metrics())
-	} else {
-		commitmentPointReadMetrics.observe(c.iter.Stats(), c.iter.Metrics())
+	err := c.closeGetCursor()
+	if err != nil {
+		c.getErrors++
 	}
-	err := c.iter.Close()
-	c.iter = nil
+	if c.unbounded {
+		err = errors.Join(c.lastUnboundedError, err)
+		statePrefetchPointGetMetrics.observe(c)
+	} else if c.purpose == pointread.CursorPurposeTxIndex {
+		txIndexPointGetMetrics.observe(c)
+	} else {
+		commitmentPointGetMetrics.observe(c)
+	}
+	c.getCursor = nil
+	c.getSnapshot = nil
+	c.prefix = nil
 	c.purpose = pointread.CursorPurposeDefault
+	c.lastUnboundedError = nil
 	return err
 }
 
@@ -1006,13 +940,6 @@ func New(file string, cache int, handles int, namespace string, readonly bool, t
 	if tune.MaxConcurrentCompactions < 0 {
 		return nil, fmt.Errorf("invalid max concurrent compactions %d", tune.MaxConcurrentCompactions)
 	}
-	pointMode := os.Getenv("GTRON_PEBBLE_BOUNDED_POINT_READ")
-	if pointMode == "" {
-		pointMode = "get"
-	}
-	if pointMode != "iterator" && pointMode != "get" {
-		return nil, fmt.Errorf("invalid GTRON_PEBBLE_BOUNDED_POINT_READ %q (want iterator or get)", pointMode)
-	}
 	// Ensure we have some minimal caching and file guarantees
 	if cache < minCache {
 		cache = minCache
@@ -1064,9 +991,7 @@ func New(file string, cache int, handles int, namespace string, readonly bool, t
 		"l0Compact", tune.L0CompactionThreshold,
 		"l0CompactFiles", tune.L0CompactionFileThreshold,
 		"l0Stop", tune.L0StopWritesThreshold,
-	}
-	if pointMode == "get" {
-		openFields = append(openFields, "pointRead", "snapshot-get")
+		"pointRead", "snapshot-get",
 	}
 	logger.Info("Database opened", openFields...)
 
@@ -1100,7 +1025,6 @@ func New(file string, cache int, handles int, namespace string, readonly bool, t
 		memTableSize = maxMemTableSize - 1
 	}
 	db := &Database{
-		boundedPointGet:  pointMode == "get",
 		fn:               file,
 		log:              logger,
 		quitChan:         make(chan chan error),

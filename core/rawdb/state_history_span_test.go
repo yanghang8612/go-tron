@@ -206,22 +206,17 @@ func TestStateHistorySpanRLPBoundariesAndOwnershipOracle(t *testing.T) {
 }
 
 func TestStateHistorySpanRepairAndLegacyOracle(t *testing.T) {
-	for _, mode := range []string{"shared", "raw", "snappy", "standalone", "legacy"} {
+	for _, mode := range []string{"shared", "raw", "snappy", "standalone"} {
 		t.Run(mode, func(t *testing.T) {
 			rows := []*StateDomainChange{borrowedStateDomainChangeTestRow(1, 3, 10), borrowedStateDomainChangeTestRow(1, 4, 11), borrowedStateDomainChangeTestRow(1, 5, 12)}
 			rows[0].Prev = bytes.Repeat([]byte{7}, 180<<10)
 			db, _ := spanTestDB(t, rows, mode)
-			if mode == "standalone" || mode == "legacy" {
+			if mode == "standalone" {
 				row := borrowedStateDomainChangeTestRow(1, 0, 10)
 				row.BlockHash = common.Hash{1}
 				row.NextExists = true
 				row.Next = []byte("transient")
-				var encoded []byte
-				if mode == "legacy" {
-					encoded, _ = rlp.EncodeToBytes(row)
-				} else {
-					encoded, _ = encodePersistedStateDomainChange(row)
-				}
+				encoded, _ := encodePersistedStateDomainChange(row)
 				if err := db.Put(stateChangeSetKey(1, 0), encoded); err != nil {
 					t.Fatal(err)
 				}

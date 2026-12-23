@@ -83,12 +83,9 @@ var resetMutablePrefixes = [][]byte{
 	stageProgressPrefix,
 	syncStagedBlockPrefix,
 	stateTxRangePrefix,
-	stateChangePostingPrefix,
 	stateChangePostingV4Prefix,
 	stateChangeKeyDirectoryPrefix,
 	stateHistoryIndexMetaPrefix,
-	stateCommitmentBranchPrefix,
-	stateCommitmentBranchDeltaPrefix,
 	stateCommitmentDomainPrefix,
 	stateKVGenerationPrefix,
 	sectionBloomPrefix,
@@ -98,7 +95,6 @@ var resetMutablePrefixes = [][]byte{
 	rewardViPrefix,
 	taposPrefix,
 	drAccIdxPrefix,
-	checkPointV2Prefix,
 }
 
 func resetMutableHistoryReferences(db ethdb.KeyValueStore) error {
@@ -134,8 +130,6 @@ var resetMutableSingletons = [][]byte{
 	genesisWitnessesKey,
 	noteCommitmentCountKey,
 	latestPbftBlockNumKey,
-	stateCommitmentBranchBaseKey,
-	stateCommitmentBranchRotationKey,
 }
 
 func deletePrefix(db ethdb.KeyValueStore, prefix []byte) error {

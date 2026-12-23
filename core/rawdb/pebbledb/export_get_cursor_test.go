@@ -39,7 +39,7 @@ func NewFaultGetCursorTestDB(t *testing.T, keys, values [][]byte, injected ...er
 			t.Fatal(err)
 		}
 	}
-	d := &Database{db: p, boundedPointGet: true}
+	d := &Database{db: p}
 	t.Cleanup(func() {
 		fs.fail.Store(false)
 		if err := d.Close(); err != nil {

@@ -95,8 +95,8 @@ func (m *physicalReadCallerBuckets) record(role physicalReadCallerRole, n int, e
 var physicalReadColdBuilderMarkers = [...]struct{ function, closurePrefix string }{
 	{"github.com/tronprotocol/go-tron/core/state/snapshots.buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution", "github.com/tronprotocol/go-tron/core/state/snapshots.buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution.func"},
 	{"github.com/tronprotocol/go-tron/core/state/snapshots.BuildStateDomainChangeHistorySegmentFromDB", "github.com/tronprotocol/go-tron/core/state/snapshots.BuildStateDomainChangeHistorySegmentFromDB.func"},
-	{"github.com/tronprotocol/go-tron/core/state/snapshots.BuildEventLogV4SegmentFromReader", "github.com/tronprotocol/go-tron/core/state/snapshots.BuildEventLogV4SegmentFromReader.func"},
-	{"github.com/tronprotocol/go-tron/core/state/snapshots.BuildEventLogV4SegmentFromChain", "github.com/tronprotocol/go-tron/core/state/snapshots.BuildEventLogV4SegmentFromChain.func"},
+	{"github.com/tronprotocol/go-tron/core/state/snapshots.BuildEventLogSegmentFromReader", "github.com/tronprotocol/go-tron/core/state/snapshots.BuildEventLogSegmentFromReader.func"},
+	{"github.com/tronprotocol/go-tron/core/state/snapshots.BuildEventLogSegmentFromChain", "github.com/tronprotocol/go-tron/core/state/snapshots.BuildEventLogSegmentFromChain.func"},
 }
 
 type physicalReadCallerClassifier struct {

@@ -399,10 +399,9 @@ func (bc *BlockChain) pruneStateChangePostingChunkMode(ctx context.Context, prun
 			return result, anchor, timing, snapErr
 		}
 		defer view.Close()
-		postingPrefix, _, dirPrefix, _ := rawdb.StateHistoryPostingKeyspaceBounds()
+		dirPrefix, _ := rawdb.StateHistoryPostingKeyspaceBounds()
 		v4Prefix, _ := rawdb.StateHistoryPostingV4KeyspaceBounds()
 		if limits.LiveFilter != nil {
-			view.VisitOverlayKeysWithPrefix(postingPrefix, limits.LiveFilter.AddPostingKey)
 			view.VisitOverlayKeysWithPrefix(v4Prefix, limits.LiveFilter.AddPostingKey)
 		}
 		hasOverlayDir := false
@@ -423,9 +422,7 @@ func (bc *BlockChain) pruneStateChangePostingChunkMode(ctx context.Context, prun
 	if limits.LiveFilter != nil && len(cursor) == 0 {
 		bc.WaitForCommitSettled()
 		if bc.buffer != nil {
-			postingPrefix, _, _, _ := rawdb.StateHistoryPostingKeyspaceBounds()
 			v4Prefix, _ := rawdb.StateHistoryPostingV4KeyspaceBounds()
-			bc.buffer.VisitOverlayKeysWithPrefix(postingPrefix, limits.LiveFilter.AddPostingKey)
 			bc.buffer.VisitOverlayKeysWithPrefix(v4Prefix, limits.LiveFilter.AddPostingKey)
 		}
 	}

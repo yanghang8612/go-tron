@@ -11,7 +11,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/pointread"
 )
 
-func unboundedFaultFixture(t *testing.T, get bool) (*Database, *pebble.DB, pointread.Snapshot, pointread.Cursor, *pointGetFailFS) {
+func unboundedFaultFixture(t *testing.T) (*Database, *pebble.DB, pointread.Snapshot, pointread.Cursor, *pointGetFailFS) {
 	t.Helper()
 	fs := &pointGetFailFS{FS: vfs.NewMem(), readErr: errors.Join(pebble.ErrNotFound, errPointGetIO)}
 	cache := pebble.NewCache(0)
@@ -39,7 +39,7 @@ func unboundedFaultFixture(t *testing.T, get bool) (*Database, *pebble.DB, point
 			t.Fatal(err)
 		}
 	}
-	d := &Database{db: p, boundedPointGet: get}
+	d := &Database{db: p}
 	s, err := d.NewPointReadSnapshot()
 	if err != nil {
 		t.Fatal(err)
@@ -55,14 +55,9 @@ func unboundedFaultFixture(t *testing.T, get bool) (*Database, *pebble.DB, point
 // The old iterator and new Get strategy must agree on last-error Close and on
 // clearing that error at the next positioning attempt, including a miss.
 func TestUnboundedGetReadFailureRetryAndClose(t *testing.T) {
-	for _, get := range []bool{false, true} {
-		for _, next := range []string{"close", "miss", "old-value"} {
-			name := "iterator/"
-			if get {
-				name = "get/"
-			}
-			t.Run(name+next, func(t *testing.T) {
-				_, p, _, c, fs := unboundedFaultFixture(t, get)
+	for _, next := range []string{"close", "miss", "old-value"} {
+		t.Run("get/"+next, func(t *testing.T) {
+			_, p, _, c, fs := unboundedFaultFixture(t)
 				fs.fail.Store(true)
 				called := false
 				found, err := c.View([]byte("a"), func([]byte) error { called = true; return nil })
@@ -107,17 +102,15 @@ func TestUnboundedGetReadFailureRetryAndClose(t *testing.T) {
 					t.Fatalf("double Close repeated error: %v", err)
 				}
 			})
-		}
 	}
 }
 
 func TestUnboundedGetCallbackAndMetrics(t *testing.T) {
-	_, _, _, c, fs := unboundedFaultFixture(t, true)
+	_, _, _, c, fs := unboundedFaultFixture(t)
 	wrapper := c.(*pointReadCursor)
 	logical := statePrefetchPointGetMetrics.cursors.Snapshot().Count()
 	inners := statePrefetchGetCursorInners.Snapshot().Count()
 	bounded := commitmentPointGetMetrics.cursors.Snapshot().Count()
-	legacyIterator := statePrefetchPointReadMetrics.cursors.Snapshot().Count()
 	fs.fail.Store(true)
 	if _, err := c.View([]byte("a"), func([]byte) error { t.Fatal("failed callback"); return nil }); !errors.Is(err, errPointGetIO) {
 		t.Fatal(err)
@@ -172,9 +165,6 @@ func TestUnboundedGetCallbackAndMetrics(t *testing.T) {
 	if commitmentPointGetMetrics.cursors.Snapshot().Count() != bounded {
 		t.Fatal("state prefetch published commitment counters")
 	}
-	if statePrefetchPointReadMetrics.cursors.Snapshot().Count() != legacyIterator {
-		t.Fatal("Get published synthetic iterator samples")
-	}
 }
 
 type unboundedMergeCloser struct {
@@ -226,7 +216,7 @@ func TestUnboundedGetReleaseErrorPreservesCallbackAndRetry(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			d := &Database{db: p, boundedPointGet: true}
+			d := &Database{db: p}
 			defer d.Close()
 			if err := p.Set([]byte("key"), []byte("base"), pebble.NoSync); err != nil {
 				t.Fatal(err)

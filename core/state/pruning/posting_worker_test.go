@@ -675,10 +675,21 @@ func TestPostingPruneWorkerStartValidationAndStopBeforeStart(t *testing.T) {
 }
 
 func makeWorkerTestPostingCursor(ordinal byte, block uint64) []byte {
-	key := make([]byte, len("state-change-posting-v3-")+32+8)
-	copy(key, "state-change-posting-v3-")
-	key[len("state-change-posting-v3-")] = ordinal
-	key[len(key)-1] = byte(block)
+	const prefix = "state-change-posting-v4-"
+	key := make([]byte, len(prefix)+8+32+8)
+	copy(key, prefix)
+	off := len(prefix)
+	epoch := rawdb.StateChangePostingEpoch(block)
+	for i := 7; i >= 0; i-- {
+		key[off+i] = byte(epoch)
+		epoch >>= 8
+	}
+	key[off+8] = ordinal
+	b := block
+	for i := 7; i >= 0; i-- {
+		key[len(key)-8+i] = byte(b)
+		b >>= 8
+	}
 	return key
 }
 

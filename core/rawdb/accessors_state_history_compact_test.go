@@ -55,13 +55,14 @@ func TestStateHistoryKeyspaceBounds(t *testing.T) {
 }
 
 func TestStateHistoryPostingKeyspaceBounds(t *testing.T) {
-	postingStart, postingLimit, directoryStart, directoryLimit := StateHistoryPostingKeyspaceBounds()
+	directoryStart, directoryLimit := StateHistoryPostingKeyspaceBounds()
+	postingV4Start, postingV4Limit := StateHistoryPostingV4KeyspaceBounds()
 	for _, tc := range []struct {
 		name         string
 		prefix       []byte
 		start, limit []byte
 	}{
-		{name: "posting", prefix: stateChangePostingPrefix, start: postingStart, limit: postingLimit},
+		{name: "posting_v4", prefix: stateChangePostingV4Prefix, start: postingV4Start, limit: postingV4Limit},
 		{name: "directory", prefix: stateChangeKeyDirectoryPrefix, start: directoryStart, limit: directoryLimit},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

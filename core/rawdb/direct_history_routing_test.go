@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"math/rand"
-	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -24,7 +22,7 @@ func TestDirectHistoryByteRoutingMatchesString(t *testing.T) {
 		}
 		keys = append(keys, r.Start, r.End, append(bytes.Clone(r.Start), 0), append(bytes.Clone(r.Start), 0xff), append(bytes.Clone(r.Start), 'x'))
 	}
-	keys = append(keys, stateAccountLatestPrefix, stateKVLatestPrefix, []byte(CommitmentBranchKeyPrefix), []byte{0xff}, nil)
+	keys = append(keys, stateAccountLatestPrefix, stateKVLatestPrefix, stateCommitmentDomainPrefix, []byte{0xff}, nil)
 	rng := rand.New(rand.NewSource(14))
 	for i := 0; i < 1000; i++ {
 		key := make([]byte, rng.Intn(160))
@@ -48,7 +46,7 @@ func BenchmarkDirectHistoryByteRouting(b *testing.B) {
 		key  []byte
 	}{
 		{"storage", StateKVLatestCommitmentKey(common.Address{}, 0, kvdomains.ContractStorage, make([]byte, 32))},
-		{"branch", append(bytes.Clone([]byte(CommitmentBranchKeyPrefix)), make([]byte, 64)...)},
+		{"domain", append(bytes.Clone(stateCommitmentDomainPrefix), make([]byte, 64)...)},
 		{"history", append(bytes.Clone(stateChangeKeyDirectoryPrefix), make([]byte, 64)...)},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
@@ -96,7 +94,7 @@ func TestDirectHistoryCursorPrefixPartition(t *testing.T) {
 	}{
 		{"empty", nil, 1, 1}, {"partial", []byte("state-"), 1, 1}, {"stage", stageProgressPrefix, 1, 1},
 		{"singleton", singleton, 1, 1}, {"singleton_extension", append(bytes.Clone(singleton), 0), 1, 0},
-		{"storage", stateKVLatestPrefix, 1, 0}, {"branch", []byte(CommitmentBranchKeyPrefix), 1, 0}, {"ff", []byte{0xff}, 1, 0},
+		{"storage", stateKVLatestPrefix, 1, 0}, {"domain", stateCommitmentDomainPrefix, 1, 0}, {"ff", []byte{0xff}, 1, 0},
 	}
 	for _, r := range DirectHistoryRanges()[:len(DirectHistoryRanges())-1] {
 		tests = append(tests, struct {
@@ -181,20 +179,11 @@ func TestDirectHistorySingleCursorPinnedRouting(t *testing.T) {
 			t.Fatalf("pinned read=%v/%v", found, err)
 		}
 		outsideFound, outsideErr := cursor.View([]byte("outside-prefix"), func([]byte) error { t.Error("out-of-prefix callback"); return nil })
-		if outsideFound {
-			t.Fatal("out-of-prefix key found")
-		} else if os.Getenv("GTRON_PEBBLE_BOUNDED_POINT_READ") == "get" {
-			if outsideErr != nil {
-				t.Fatalf("get outside prefix: %v", outsideErr)
-			}
-		} else if outsideErr == nil || !strings.Contains(outsideErr.Error(), "SeekPrefixGE supplied") {
-			// The existing iterator backend rejects this lower-bound violation;
-			// routing must preserve that error rather than normalizing it to a miss.
-			t.Fatalf("iterator outside prefix error=%v", outsideErr)
+		if outsideFound || outsideErr != nil {
+			t.Fatalf("get outside prefix: found=%v err=%v", outsideFound, outsideErr)
 		}
-		if err := cursor.Close(); !errors.Is(err, outsideErr) {
-			// Iterator.Close preserves the same bounds error after a rejected seek.
-			t.Fatalf("cursor close=%v, want preserved bounds error %v", err, outsideErr)
+		if err := cursor.Close(); err != nil {
+			t.Fatalf("cursor close=%v", err)
 		}
 	}
 }

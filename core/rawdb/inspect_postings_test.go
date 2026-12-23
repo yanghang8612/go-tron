@@ -28,8 +28,8 @@ func TestPostingCensusMatchesActualWholeFrameDeletion(t *testing.T) {
 			if err := db.Put(directory, nil); err != nil {
 				t.Fatal(err)
 			}
-			for _, key := range [][]byte{{0}, []byte("zz-after-postings"), bytes.Clone(stateChangePostingPrefix)} {
-				if bytes.Equal(key, stateChangePostingPrefix) {
+			for _, key := range [][]byte{{0}, []byte("zz-after-postings"), bytes.Clone(stateChangePostingV4Prefix)} {
+				if bytes.Equal(key, stateChangePostingV4Prefix) {
 					// This exact prefix would be a malformed posting; use the
 					// immediately preceding key to exercise the first scan range.
 					key[len(key)-1]--
@@ -167,7 +167,7 @@ func TestPostingCensusMultipleCutoffsAndFullValidation(t *testing.T) {
 	keyHash[0] = 3
 	bad := append([]byte{1}, binary.AppendUvarint(nil, 2)...)
 	bad = append(bad, 0)
-	if err := db.Put(stateChangePostingKey(keyHash, 100), bad); err != nil {
+	if err := db.Put(stateChangePostingV4Key(keyHash, 100), bad); err != nil {
 		t.Fatal(err)
 	}
 	r, err = InspectStateChangePostings(context.Background(), db, []uint64{2}, nil)

@@ -27,7 +27,7 @@ func putPostingChunkFrame(t *testing.T, db ethdb.KeyValueWriter, ordinal byte, b
 	t.Helper()
 	var hash [sha256.Size]byte
 	hash[0] = ordinal
-	key := stateChangePostingKey(hash, blocks[0])
+	key := stateChangePostingV4Key(hash, blocks[0])
 	value, err := encodeStateChangePosting(blocks)
 	if err != nil {
 		t.Fatal(err)
@@ -74,7 +74,7 @@ func TestPruneStateChangePostingChunkWholeFramesAndExclusiveResume(t *testing.T)
 	if err != nil || string(value) != "directory marker" {
 		t.Fatalf("directory changed: %q, %v", value, err)
 	}
-	if db.iterators != 4 || db.releases != 4 || db.writes != 3 || db.pointReads != 0 {
+	if db.iterators != 3 || db.releases != 3 || db.writes != 3 || db.pointReads != 0 {
 		t.Fatalf("resource work = %+v", db)
 	}
 }
@@ -199,7 +199,7 @@ func TestPruneStateChangePostingChunkRejectsMalformedAndInvalidCursor(t *testing
 	store := ethrawdb.NewMemoryDatabase()
 	t.Cleanup(func() { _ = store.Close() })
 	db := &postingChunkTestDB{KeyValueStore: store}
-	for _, cursor := range [][]byte{{1}, stateChangeKeyDirectoryKey([]byte("wrong family")), append(stateChangePostingKey([sha256.Size]byte{}, 1), 0)} {
+	for _, cursor := range [][]byte{{1}, stateChangeKeyDirectoryKey([]byte("wrong family")), append(stateChangePostingV4Key([sha256.Size]byte{}, 1), 0)} {
 		if got, err := PruneStaleStateChangePostingChunkContext(context.Background(), db, 1, cursor, postingChunkTestLimits()); err == nil || !bytes.Equal(got.NextCursor, cursor) || db.iterators != 0 {
 			t.Fatalf("invalid cursor = %+v, %v, iterators=%d", got, err, db.iterators)
 		}
@@ -279,7 +279,7 @@ func TestPruneStateChangePostingChunkPebblePreservesReadsAcrossCompaction(t *tes
 		if err != nil {
 			t.Fatal(err)
 		}
-		key := stateChangePostingKey(stateChangePostingHash(latest), blocks[0])
+		key := stateChangePostingV4Key(stateChangePostingHash(latest), blocks[0])
 		postingKeys[frame.logical] = key
 		if err := db.Put(key, value); err != nil {
 			t.Fatal(err)
@@ -386,7 +386,7 @@ func (db *postingChunkTestDB) Has(key []byte) (bool, error) {
 }
 
 func (db *postingChunkTestDB) NewIterator(prefix, start []byte) ethdb.Iterator {
-	if !bytes.Equal(prefix, stateChangePostingPrefix) && !bytes.Equal(prefix, stateChangePostingV4Prefix) {
+	if !bytes.Equal(prefix, stateChangePostingV4Prefix) && !bytes.Equal(prefix, stateChangePostingV4Prefix) {
 		panic(fmt.Sprintf("unexpected non-posting iterator %x", prefix))
 	}
 	db.iterators++

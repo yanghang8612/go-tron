@@ -280,7 +280,7 @@ func TestPointGetPropagatesStorageError(t *testing.T) {
 	if err := pdb.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	db := &Database{db: pdb, boundedPointGet: true}
+	db := &Database{db: pdb}
 	s, err := db.NewPointReadSnapshot()
 	if err != nil {
 		t.Fatal(err)
@@ -304,16 +304,6 @@ func TestPointGetPropagatesStorageError(t *testing.T) {
 	found, err := c.View([]byte("p/key"), func([]byte) error { t.Fatal("callback after I/O error"); return nil })
 	if found || !errors.Is(err, errPointGetIO) {
 		t.Fatalf("I/O result: %v %v", found, err)
-	}
-}
-
-func TestPointGetRejectsUnknownModeBeforeOpen(t *testing.T) {
-	t.Setenv("GTRON_PEBBLE_BOUNDED_POINT_READ", "typo")
-	if db, err := New(t.TempDir(), 16, 16, "test/point-get-mode/", false, Options{}); err == nil {
-		if err := db.Close(); err != nil {
-			t.Error(err)
-		}
-		t.Fatal("accepted unknown mode")
 	}
 }
 

@@ -1071,7 +1071,7 @@ func TestFlushLayersRecordsPhysicalFamilyMetricsAfterCoalescing(t *testing.T) {
 	sequenceBefore := flushPhysicalFamilySampleSequence.Swap(0)
 	defer flushPhysicalFamilySampleSequence.Store(sequenceBefore)
 	owner := new(Buffer)
-	commitmentKey := rawdb.CommitmentBranchKeyPrefix + "branch"
+	commitmentKey := "state-commitment-domain-v1-branch"
 	accountKey := "state-account-latest-v1-owner"
 	blockKey := "b-height"
 	first := newLayer(bufHash(1), 1)

@@ -75,7 +75,7 @@ func TestUnboundedGetFreshCleanupErrorAndRetry(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			d := &Database{db: p, boundedPointGet: true}
+			d := &Database{db: p}
 			defer d.Close()
 			value := bytes.Repeat([]byte{0x73}, 8192)
 			for i := 0; i < 512; i++ {

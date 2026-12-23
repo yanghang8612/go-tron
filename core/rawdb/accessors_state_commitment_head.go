@@ -521,25 +521,8 @@ func DeleteStateCommitmentUnwindCleanup(db ethdb.KeyValueWriter) error {
 	return db.Delete(stateCommitmentUnwindCleanupKey)
 }
 
-// CheckEmptyStateCommitmentSources rejects residual fresh or legacy state
-// before genesis/restore publication. Raw 32-byte trie hashes are not KV rows.
+// CheckEmptyStateCommitmentSources rejects residual latest-domain state
+// before genesis/restore publication.
 func CheckEmptyStateCommitmentSources(db ethdb.Iteratee) error {
-	legacy := db.NewIterator(legacyStateKVLatestPrefix, nil)
-	has := false
-	for legacy.Next() {
-		if len(legacy.Key()) != 32 {
-			has = true
-			break
-		}
-	}
-	err := legacy.Error()
-	legacy.Release()
-	err = errors.Join(err, legacy.Error())
-	if err != nil {
-		return err
-	}
-	if has {
-		return ErrStateCommitmentHead
-	}
 	return IterateLatestDomainCommitmentSources(db, func([]byte, []byte) (bool, error) { return false, ErrStateCommitmentHead })
 }

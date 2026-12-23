@@ -207,7 +207,7 @@ func Oct31OpenPipelineImage(t testing.TB, image string, cacheKiB int, warm bool,
 			}
 		}
 	}
-	d := &Oct31PipelineStore{&Database{db: p, boundedPointGet: true, writeOptions: pebble.NoSync}, counts}
+	d := &Oct31PipelineStore{&Database{db: p, writeOptions: pebble.NoSync}, counts}
 	if d.writeOptions == nil || d.writeOptions.GetSync() {
 		t.Fatal("test writer does not match production NoSync default")
 	}

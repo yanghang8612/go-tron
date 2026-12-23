@@ -2,14 +2,11 @@ package blockbuffer
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"unsafe"
-
-	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
 var baseReadCacheEntryBenchmarkSink *baseReadCacheEntry
@@ -104,12 +101,12 @@ func TestBaseReadCacheEntryBatchReusesEveryRecycledSlot(t *testing.T) {
 }
 
 func TestBaseReadCacheRecordsDurablePublishRacesBySource(t *testing.T) {
-	c := newBaseReadCache(1<<20, rawdb.CommitmentBranchKeyPrefix)
+	c := newBaseReadCache(1<<20, testCacheAdmissionPrefix)
 	totalBefore := commitmentParentDurablePublishRaceCounter.Snapshot().Count()
 	prefetchBefore := commitmentParentPrefetchPublishRaceCounter.Snapshot().Count()
 	foregroundBefore := commitmentParentForegroundPublishRaceCounter.Snapshot().Count()
 
-	prefetchKey := []byte(rawdb.CommitmentBranchKeyPrefix + "prefetch-race")
+	prefetchKey := []byte(testCacheAdmissionPrefix + "prefetch-race")
 	_, _, firstPrefetchEpoch := c.getForPrefetchWithEpoch(prefetchKey)
 	_, _, secondPrefetchEpoch := c.getForPrefetchWithEpoch(prefetchKey)
 	if _, stored := c.prefetchIfEpoch(prefetchKey, []byte("value"), firstPrefetchEpoch); !stored {
@@ -119,7 +116,7 @@ func TestBaseReadCacheRecordsDurablePublishRacesBySource(t *testing.T) {
 		t.Fatal("racing prefetch publication did not reuse the resident value")
 	}
 
-	foregroundKey := []byte(rawdb.CommitmentBranchKeyPrefix + "foreground-race")
+	foregroundKey := []byte(testCacheAdmissionPrefix + "foreground-race")
 	_, _, prefetchEpoch := c.getForPrefetchWithEpoch(foregroundKey)
 	_, _, foregroundEpoch := c.getWithEpoch(foregroundKey)
 	if _, stored := c.prefetchIfEpoch(foregroundKey, []byte("value"), prefetchEpoch); !stored {
@@ -155,7 +152,7 @@ func TestBaseReadCacheRecordsUnusedPrefetchCapacityEviction(t *testing.T) {
 		limit:   1 << 20,
 		entries: make(map[string]*baseReadCacheEntry),
 	}
-	entry := shard.acquireEntryString(rawdb.CommitmentBranchKeyPrefix+"prefetched", []byte("value"), false, 1)
+	entry := shard.acquireEntryString(testCacheAdmissionPrefix+"prefetched", []byte("value"), false, 1)
 	entry.references.Store(baseReadCachePrefetchedReference)
 	shard.entries[entry.key] = entry
 	shard.queue = append(shard.queue, entry)
@@ -205,8 +202,8 @@ func storeBaseReadCacheEntry(t *testing.T, c *baseReadCache, key, value []byte, 
 }
 
 func TestBaseReadCacheOccupancyStatsTrackResidentClasses(t *testing.T) {
-	prefix := []byte(rawdb.CommitmentBranchKeyPrefix)
-	c := newBaseReadCacheWithTrunk(1<<20, baseReadCacheTrunkDepth, rawdb.CommitmentBranchKeyPrefix)
+	prefix := []byte(testCacheAdmissionPrefix)
+	c := newBaseReadCacheWithTrunk(1<<20, baseReadCacheTrunkDepth, testCacheAdmissionPrefix)
 	value := []byte("branch-value")
 	trunkKey := append(append([]byte(nil), prefix...), bytes.Repeat([]byte{1}, 4)...)
 	windowKey := append(append([]byte(nil), prefix...), bytes.Repeat([]byte{2}, 5)...)
@@ -286,7 +283,7 @@ func TestBaseReadCacheOccupancyStatsTrackResidentClasses(t *testing.T) {
 }
 
 func TestBaseReadCacheMetricsSnapshotNeverWaitsForBusyShard(t *testing.T) {
-	c := newBaseReadCacheWithTrunk(1<<20, baseReadCacheTrunkDepth, rawdb.CommitmentBranchKeyPrefix)
+	c := newBaseReadCacheWithTrunk(1<<20, baseReadCacheTrunkDepth, testCacheAdmissionPrefix)
 	s := &c.shards[0]
 	s.mu.Lock()
 	if _, ok := c.tryStats(); ok {
@@ -307,7 +304,7 @@ func TestBaseReadCacheMetricsSnapshotNeverWaitsForBusyShard(t *testing.T) {
 
 func TestBaseReadCacheReconfigurationPublishesCurrentOwner(t *testing.T) {
 	buf := New(nil)
-	buf.SetBaseReadCacheSizeWithTrunk(1<<20, baseReadCacheTrunkDepth, rawdb.CommitmentBranchKeyPrefix)
+	buf.SetBaseReadCacheSizeWithTrunk(1<<20, baseReadCacheTrunkDepth, testCacheAdmissionPrefix)
 	if got := baseReadCacheCapacityGauge.Snapshot().Value(); got != 1<<20 {
 		t.Fatalf("configured capacity gauge = %d, want %d", got, 1<<20)
 	}
@@ -323,8 +320,8 @@ func TestBaseReadCacheReconfigurationPublishesCurrentOwner(t *testing.T) {
 }
 
 func TestBaseReadCacheWindowFlushRefreshUpdatesRetainedBytes(t *testing.T) {
-	prefix := []byte(rawdb.CommitmentBranchKeyPrefix)
-	c := newBaseReadCacheWithTrunk(1<<20, baseReadCacheTrunkDepth, rawdb.CommitmentBranchKeyPrefix)
+	prefix := []byte(testCacheAdmissionPrefix)
+	c := newBaseReadCacheWithTrunk(1<<20, baseReadCacheTrunkDepth, testCacheAdmissionPrefix)
 	key := append(append([]byte(nil), prefix...), bytes.Repeat([]byte{4}, 5)...)
 	entry := storeBaseReadCacheEntry(t, c, key, []byte("small"), false)
 	s := &c.shards[baseReadCacheShardIndex(key)]
@@ -424,44 +421,6 @@ func TestBaseReadCache_CommitmentTrunkAdmitsOnceAndSurvivesTailChurn(t *testing.
 	c.del(trunkKey)
 	if s.trunkUsed != 0 || s.entries[string(trunkKey)] != nil {
 		t.Fatalf("deleted trunk retained accounting=%d entry=%p", s.trunkUsed, s.entries[string(trunkKey)])
-	}
-}
-
-func TestBaseReadCache_CommitmentDeltaGenerationIsSchemaNotDepth(t *testing.T) {
-	c := newBaseReadCacheWithTrunk(1<<20, 4, rawdb.CommitmentBranchKeyPrefix)
-	deltaSchema := make([]byte, len(rawdb.CommitmentBranchDeltaKeyPrefix)+8)
-	copy(deltaSchema, rawdb.CommitmentBranchDeltaKeyPrefix)
-	binary.BigEndian.PutUint64(deltaSchema[len(rawdb.CommitmentBranchDeltaKeyPrefix):], 17)
-
-	for _, test := range []struct {
-		name  string
-		key   []byte
-		depth int
-		trunk bool
-	}{
-		{name: "legacy root", key: []byte(rawdb.CommitmentBranchKeyPrefix), depth: 0, trunk: true},
-		{name: "legacy depth four", key: append([]byte(rawdb.CommitmentBranchKeyPrefix), 1, 2, 3, 4), depth: 4, trunk: true},
-		{name: "delta root", key: append([]byte(nil), deltaSchema...), depth: 0, trunk: true},
-		{name: "delta depth four", key: append(append([]byte(nil), deltaSchema...), 1, 2, 3, 4), depth: 4, trunk: true},
-		{name: "delta depth five", key: append(append([]byte(nil), deltaSchema...), 1, 2, 3, 4, 5), depth: 5, trunk: false},
-	} {
-		depth, ok := c.commitmentKeyDepthBytes(test.key)
-		if !ok || depth != test.depth {
-			t.Fatalf("%s byte depth = %d ok=%v, want %d,true", test.name, depth, ok, test.depth)
-		}
-		stringDepth, stringOK := c.commitmentKeyDepthString(string(test.key))
-		if !stringOK || stringDepth != test.depth {
-			t.Fatalf("%s string depth = %d ok=%v, want %d,true", test.name, stringDepth, stringOK, test.depth)
-		}
-		if got := c.isCommitmentTrunkKey(test.key); got != test.trunk {
-			t.Fatalf("%s trunk = %v, want %v", test.name, got, test.trunk)
-		}
-		if c.isOtherKeyBytes(test.key) || c.isOtherKeyString(string(test.key)) {
-			t.Fatalf("%s classified as non-commitment", test.name)
-		}
-	}
-	if _, ok := c.commitmentKeyDepthBytes([]byte(rawdb.CommitmentBranchBaseKey)); ok {
-		t.Fatal("base marker classified as branch row")
 	}
 }
 

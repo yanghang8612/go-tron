@@ -80,12 +80,12 @@ func TestStateChangeLivePostingFilterNoFalseNegativesAndSizing(t *testing.T) {
 	// AddPostingKey validates exact physical posting key format.
 	small := NewStateChangeLivePostingFilter(4096)
 	small.AddPostingKey([]byte("wrong-prefix"))
-	small.AddPostingKey(append(bytes.Clone(stateChangePostingPrefix), []byte("short")...))
+	small.AddPostingKey(append(bytes.Clone(stateChangePostingV4Prefix), []byte("short")...))
 	if small.Entries() != 0 {
 		t.Fatalf("malformed posting keys incremented entries to %d", small.Entries())
 	}
 	wantHash := testPostingDigest(999_999)
-	small.AddPostingKey(stateChangePostingKey(wantHash, 12345))
+	small.AddPostingKey(stateChangePostingV4Key(wantHash, 12345))
 	if !small.MayContainHash(wantHash) || small.Entries() != 1 {
 		t.Fatalf("valid posting key not recorded: present=%v entries=%d", small.MayContainHash(wantHash), small.Entries())
 	}
@@ -336,49 +336,31 @@ func TestStagingIndexGCDirectoryZeroSeekPrefixWithLiveFilterAndFallback(t *testi
 
 func TestStateHistoryPostingCompactSlicesPartitionAndValidation(t *testing.T) {
 	slices := StateHistoryPostingCompactSlices()
-	const wantCount = 256 + 1 + 256*3 + 4
+	const wantCount = 1 + 256*3 + 4
 	if len(slices) != wantCount {
 		t.Fatalf("slice count = %d, want %d", len(slices), wantCount)
 	}
-	postingStart, postingLimit, dirStart, dirLimit := StateHistoryPostingKeyspaceBounds()
+	dirStart, dirLimit := StateHistoryPostingKeyspaceBounds()
 	v4Start, v4Limit := StateHistoryPostingV4KeyspaceBounds()
 
-	if !bytes.Equal(slices[0].Start, postingStart) {
-		t.Fatalf("first posting slice start = %q, want %q", slices[0].Start, postingStart)
+	if !bytes.Equal(slices[0].Start, v4Start) || !bytes.Equal(slices[0].End, v4Limit) {
+		t.Fatalf("v4 posting slice = [%q,%q), want [%q,%q)", slices[0].Start, slices[0].End, v4Start, v4Limit)
 	}
-	if !bytes.Equal(slices[255].End, postingLimit) {
-		t.Fatalf("last posting slice end = %q, want %q", slices[255].End, postingLimit)
-	}
-	for i := 0; i < 256; i++ {
-		if bytes.Compare(slices[i].Start, slices[i].End) >= 0 {
-			t.Fatalf("posting slice %d not increasing", i)
-		}
-		if i > 0 && !bytes.Equal(slices[i-1].End, slices[i].Start) {
-			t.Fatalf("posting slice gap between %d and %d", i-1, i)
-		}
-		if !IsValidStateHistoryPostingCompactRange(slices[i].Start, slices[i].End) {
-			t.Fatalf("posting slice %d failed range validation", i)
-		}
-	}
-
-	if !bytes.Equal(slices[256].Start, v4Start) || !bytes.Equal(slices[256].End, v4Limit) {
-		t.Fatalf("v4 posting slice = [%q,%q), want [%q,%q)", slices[256].Start, slices[256].End, v4Start, v4Limit)
-	}
-	if !IsValidStateHistoryPostingCompactRange(slices[256].Start, slices[256].End) {
+	if !IsValidStateHistoryPostingCompactRange(slices[0].Start, slices[0].End) {
 		t.Fatalf("v4 posting slice failed range validation")
 	}
 
-	if !bytes.Equal(slices[257].Start, dirStart) {
-		t.Fatalf("first directory slice start = %q, want %q", slices[257].Start, dirStart)
+	if !bytes.Equal(slices[1].Start, dirStart) {
+		t.Fatalf("first directory slice start = %q, want %q", slices[1].Start, dirStart)
 	}
 	if !bytes.Equal(slices[len(slices)-1].End, dirLimit) {
 		t.Fatalf("last directory slice end = %q, want %q", slices[len(slices)-1].End, dirLimit)
 	}
-	for i := 257; i < len(slices); i++ {
+	for i := 1; i < len(slices); i++ {
 		if bytes.Compare(slices[i].Start, slices[i].End) >= 0 {
 			t.Fatalf("directory slice %d not increasing: %x >= %x", i, slices[i].Start, slices[i].End)
 		}
-		if i > 257 && !bytes.Equal(slices[i-1].End, slices[i].Start) {
+		if i > 1 && !bytes.Equal(slices[i-1].End, slices[i].Start) {
 			t.Fatalf("directory slice gap between %d and %d", i-1, i)
 		}
 		if !IsValidStateHistoryPostingCompactRange(slices[i].Start, slices[i].End) {
@@ -389,12 +371,12 @@ func TestStateHistoryPostingCompactSlicesPartitionAndValidation(t *testing.T) {
 	// Reject ranges outside posting/directory keyspace.
 	changeStart, changeLimit := StateHistoryKeyspaceBounds()
 	for _, bad := range [][2][]byte{
-		{nil, postingLimit},
-		{postingStart, nil},
-		{postingLimit, postingStart},
-		{postingStart, postingStart},
+		{nil, v4Limit},
+		{v4Start, nil},
+		{v4Limit, v4Start},
+		{v4Start, v4Start},
 		{changeStart, changeLimit},
-		{postingStart, dirLimit},
+		{v4Start, dirLimit},
 		{[]byte("a"), []byte("z")},
 	} {
 		if IsValidStateHistoryPostingCompactRange(bad[0], bad[1]) {

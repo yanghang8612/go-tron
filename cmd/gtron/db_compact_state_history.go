@@ -3,9 +3,12 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"sync"
 	"time"
 
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	statesnapshots "github.com/tronprotocol/go-tron/core/state/snapshots"
 	"github.com/urfave/cli/v2"
@@ -124,11 +127,8 @@ func dbCompactStateHistoryCmd(ctx *cli.Context) error {
 	if err := compactKeyRangeWithHeartbeat(db, "state-changeset-v2-*", changeSetStart, changeSetLimit, ctx.Duration("progress"), errWriter); err != nil {
 		return fmt.Errorf("compact state changesets: %w", err)
 	}
-	postingStart, postingLimit, directoryStart, directoryLimit := rawdb.StateHistoryPostingKeyspaceBounds()
+	directoryStart, directoryLimit := rawdb.StateHistoryPostingKeyspaceBounds()
 	postingV4Start, postingV4Limit := rawdb.StateHistoryPostingV4KeyspaceBounds()
-	if err := compactKeyRangeWithHeartbeat(db, "state-change-posting-v3-*", postingStart, postingLimit, ctx.Duration("progress"), errWriter); err != nil {
-		return fmt.Errorf("compact state change postings: %w", err)
-	}
 	if err := compactKeyRangeWithHeartbeat(db, "state-change-posting-v4-*", postingV4Start, postingV4Limit, ctx.Duration("progress"), errWriter); err != nil {
 		return fmt.Errorf("compact state change v4 postings: %w", err)
 	}
@@ -217,4 +217,35 @@ func stateHistoryPruneProgressReporter(interval time.Duration, writer interface{
 		lastPhase = progress.Phase
 		lastReport = now
 	}
+}
+
+func compactKeyRangeWithHeartbeat(db ethdb.KeyValueStore, name string, start, limit []byte, interval time.Duration, writer io.Writer) error {
+	started := time.Now()
+	fmt.Fprintf(writer, "Compacting %s; this may take hours...\n", name)
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+	if interval > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					fmt.Fprintf(writer, "compacting %s elapsed=%s\n", name, time.Since(started).Round(time.Second))
+				case <-done:
+					return
+				}
+			}
+		}()
+	}
+	err := db.Compact(start, limit)
+	close(done)
+	wg.Wait()
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(writer, "Compacted %s in %s.\n", name, time.Since(started).Round(time.Millisecond))
+	return nil
 }

@@ -45,7 +45,7 @@ func openDirectHistoryRuntime(ctx *cli.Context, datadir, hotPath string, cache, 
 		_, hasHead, readErr := rawdb.ReadHeadBlockHashStrict(hot)
 		if readErr != nil || hasHead {
 			hot.Close()
-			return nil, "", errors.Join(errors.New("existing database needs one offline db move-history conversion before startup"), readErr)
+			return nil, "", errors.Join(errors.New("existing single-DB layout requires pre-v1.0 migration (archive/pre-v1-legacy-cleanup) or clean resync before startup"), readErr)
 		}
 	}
 	history, err := rawdb.NewDirectHistoryPebbleDB(path, historyCache, max(32, handles/8), false)

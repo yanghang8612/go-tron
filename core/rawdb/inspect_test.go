@@ -18,12 +18,10 @@ func TestInspectDatabaseGroupsCurrentAndLegacyRows(t *testing.T) {
 		{txInfoBlockKey(7), bytes.Repeat([]byte{0xbb}, 50)},
 		{syncStagedBlockKey(9), bytes.Repeat([]byte{0xcc}, 25)},
 		{append(append([]byte{}, stateAccountLatestPrefix...), bytes.Repeat([]byte{0x33}, 20)...), []byte("account")},
-		{append([]byte("state-account-latest-v2-"), bytes.Repeat([]byte{0x44}, 20)...), []byte("legacy-account")},
 		{historyPruneModeKey, []byte("full")},
 		{executionSafetyIncidentKey, bytes.Repeat([]byte{0x01}, executionSafetyIncidentEncodedSize)},
 		{executionSafetyQualifiedKey, []byte{executionSafetyQualificationVersion}},
 		{incrMerkleLastTreeKey, []byte("tree")},
-		{bytes.Repeat([]byte{0x22}, 32), []byte("legacy-trie")},
 		{[]byte("mystery-key"), []byte("unknown")},
 		{stateHistoryChunkBucketPrefix(3), []byte("chunk")},
 		{stateHistoryChunkBucketKey(3), []byte("bucket")},
@@ -31,9 +29,6 @@ func TestInspectDatabaseGroupsCurrentAndLegacyRows(t *testing.T) {
 		{historyStagingBucketKey(historyStagingRoutePrefix, 3), []byte("route")},
 		{historyStagingReceiptKey(1, 3), []byte("receipt")},
 		{historyStagingPayloadKey(1, []byte("state-changeset-v2-example")), []byte("payload")},
-		{stateCommitmentBranchBaseKey, []byte("base")},
-		{stateCommitmentBranchRotationKey, []byte("rotation")},
-		{append(append([]byte{}, stateCommitmentBranchDeltaPrefix...), 1), []byte("delta")},
 	}
 	var wantKeyBytes, wantValueBytes uint64
 	for _, row := range rows {
@@ -59,12 +54,10 @@ func TestInspectDatabaseGroupsCurrentAndLegacyRows(t *testing.T) {
 		"transaction-info-by-block",
 		"sync-staged-block",
 		"state-account-latest",
-		"legacy-state-account-latest-v2",
 		"history-prune-mode",
 		"execution-safety-incident",
 		"execution-safety-qualified",
 		"incremental-merkle-last-tree",
-		"legacy-trie-node",
 		"unclassified",
 		"state-history-shared-chunk",
 		"state-history-shared-bucket",
@@ -72,9 +65,6 @@ func TestInspectDatabaseGroupsCurrentAndLegacyRows(t *testing.T) {
 		"history-staging-route",
 		"history-staging-receipt",
 		"history-staging-payload",
-		"state-commitment-branch-base",
-		"state-commitment-branch-rotation",
-		"state-commitment-branch-delta",
 	} {
 		if stat := findInspectionKeyspace(t, report, name); stat.Rows != 1 {
 			t.Errorf("%s rows = %d, want 1", name, stat.Rows)
@@ -102,7 +92,7 @@ func TestInspectDatabaseSchemaBoundedHistoryRange(t *testing.T) {
 		{stateHistoryChunkBucketPrefix(3), []byte("chunk")},
 		{stateHistoryChunkBucketKey(3), []byte("bucket")},
 		{historyStagingIdentityKey, []byte("identity")},
-		{stateChangePostingKey([32]byte{1}, 3), []byte("outside")},
+		{stateChangePostingV4Key([32]byte{1}, 3), []byte("outside")},
 	} {
 		if err := db.Put(row.key, row.value); err != nil {
 			t.Fatal(err)

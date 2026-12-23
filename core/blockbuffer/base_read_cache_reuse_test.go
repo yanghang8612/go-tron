@@ -2,7 +2,6 @@ package blockbuffer
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"reflect"
@@ -10,17 +9,10 @@ import (
 	"sync"
 	"testing"
 	"unsafe"
-
-	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
-func reuseObserverKey(depth int, delta bool, id uint32) []byte {
-	prefix := []byte(rawdb.CommitmentBranchKeyPrefix)
-	if delta {
-		prefix = make([]byte, len(rawdb.CommitmentBranchDeltaKeyPrefix)+8)
-		copy(prefix, rawdb.CommitmentBranchDeltaKeyPrefix)
-		binary.BigEndian.PutUint64(prefix[len(prefix)-8:], 23)
-	}
+func reuseObserverKey(depth int, _ bool, id uint32) []byte {
+	prefix := []byte(testCacheAdmissionPrefix)
 	key := append(prefix, make([]byte, depth)...)
 	for nibble := 0; nibble < depth; nibble++ {
 		key[len(key)-1-nibble] = byte(id>>(4*nibble)) & 15
@@ -140,7 +132,7 @@ func TestBaseReadCacheReuseObserverCohortsAndSources(t *testing.T) {
 						if cohort == baseReadCacheReuseWindowFlush {
 							trunk = 4
 						}
-						cache := newBaseReadCacheWithTrunk(4<<20, trunk, rawdb.CommitmentBranchKeyPrefix)
+						cache := newBaseReadCacheWithTrunk(4<<20, trunk, testCacheAdmissionPrefix)
 						key := sampledReuseObserverKey(t, depth, delta, nil)
 						entry := enrollReuseObserverKey(t, cache, key, cohort)
 						if source&1 != 0 {
@@ -180,7 +172,7 @@ func TestBaseReadCacheReuseObserverCensorPaths(t *testing.T) {
 	t.Setenv("GTRON_BASE_CACHE_REUSE_OBSERVER", "1")
 	for _, reason := range []int{baseReadCacheReuseDeleted, baseReadCacheReuseOversized, baseReadCacheReuseCleared, baseReadCacheReuseReplaced} {
 		t.Run(fmt.Sprint(reason), func(t *testing.T) {
-			cache := newBaseReadCache(4<<20, rawdb.CommitmentBranchKeyPrefix)
+			cache := newBaseReadCache(4<<20, testCacheAdmissionPrefix)
 			key := sampledReuseObserverKey(t, 7, true, nil)
 			entry := enrollReuseObserverKey(t, cache, key, baseReadCacheReuseFlushAdmission)
 			shard := &cache.shards[baseReadCacheShardIndex(key)]
@@ -221,7 +213,7 @@ func TestBaseReadCacheReuseObserverCensorPaths(t *testing.T) {
 
 func TestBaseReadCacheReuseObserverCompleteKeyCollision(t *testing.T) {
 	t.Setenv("GTRON_BASE_CACHE_REUSE_OBSERVER", "1")
-	cache := newBaseReadCache(4<<20, rawdb.CommitmentBranchKeyPrefix)
+	cache := newBaseReadCache(4<<20, testCacheAdmissionPrefix)
 	first := sampledReuseObserverKey(t, 7, true, nil)
 	index, _ := baseReadCacheReuseIndex(string(first))
 	shardID := baseReadCacheShardIndex(first)
@@ -243,12 +235,11 @@ func TestBaseReadCacheReuseObserverCompleteKeyCollision(t *testing.T) {
 	if assertReuseConservation(t, cache).cohorts[1][baseReadCacheReuseFlushAdmission] != got {
 		t.Fatal("retirement confused a colliding physical key with the sample")
 	}
-	// Inline comparison also includes all eight generation bytes. A different
-	// physical generation of the same path must not match this live record.
+	// Inline comparison checks full physical key equality.
 	otherGeneration := bytes.Clone(second)
-	otherGeneration[len(rawdb.CommitmentBranchDeltaKeyPrefix)+7]++
+	otherGeneration[len(otherGeneration)-1] ^= 0x01
 	if shard.reuse.slots[index].matches(string(otherGeneration)) {
-		t.Fatal("generation bytes were omitted from full physical key equality")
+		t.Fatal("trailing bytes were omitted from full physical key equality")
 	}
 	cache.del(second)
 	assertReuseConservation(t, cache)
@@ -256,7 +247,7 @@ func TestBaseReadCacheReuseObserverCompleteKeyCollision(t *testing.T) {
 
 func TestBaseReadCacheReuseObserverSamplingAndLiveCharge(t *testing.T) {
 	t.Setenv("GTRON_BASE_CACHE_REUSE_OBSERVER", "1")
-	cache := newBaseReadCache(4<<20, rawdb.CommitmentBranchKeyPrefix)
+	cache := newBaseReadCache(4<<20, testCacheAdmissionPrefix)
 	seen := make(map[uint32]struct{})
 	sampled := 0
 	for id := uint32(0); id < 1<<16; id++ {
@@ -351,9 +342,9 @@ func snapshotReusePolicy(cache *baseReadCache) reusePolicyState {
 
 func TestBaseReadCacheReuseObserverTransparentTrace(t *testing.T) {
 	t.Setenv("GTRON_BASE_CACHE_REUSE_OBSERVER", "0")
-	off := newBaseReadCacheWithTrunk(256<<10, 4, rawdb.CommitmentBranchKeyPrefix)
+	off := newBaseReadCacheWithTrunk(256<<10, 4, testCacheAdmissionPrefix)
 	t.Setenv("GTRON_BASE_CACHE_REUSE_OBSERVER", "1")
-	on := newBaseReadCacheWithTrunk(256<<10, 4, rawdb.CommitmentBranchKeyPrefix)
+	on := newBaseReadCacheWithTrunk(256<<10, 4, testCacheAdmissionPrefix)
 	const keys = 8192
 	physicalKeys := make([][]byte, keys)
 	values := make([][]byte, keys)
@@ -454,7 +445,7 @@ func TestBaseReadCacheReuseObserverTransparentTrace(t *testing.T) {
 
 func TestBaseReadCacheReuseObserverConcurrentSourcesClearAndPublish(t *testing.T) {
 	t.Setenv("GTRON_BASE_CACHE_REUSE_OBSERVER", "1")
-	cache := newBaseReadCache(4<<20, rawdb.CommitmentBranchKeyPrefix)
+	cache := newBaseReadCache(4<<20, testCacheAdmissionPrefix)
 	key := sampledReuseObserverKey(t, 6, false, nil)
 	enrollReuseObserverKey(t, cache, key, baseReadCacheReuseFlushAdmission)
 	var workers sync.WaitGroup
@@ -501,7 +492,7 @@ func TestBaseReadCacheReuseObserverConcurrentSourcesClearAndPublish(t *testing.T
 func TestBaseReadCacheReuseObserverPriorReferencesExcluded(t *testing.T) {
 	t.Setenv("GTRON_BASE_CACHE_REUSE_OBSERVER", "1")
 	for _, sources := range []uint32{1, 2, 3} {
-		cache := newBaseReadCacheWithTrunk(4<<20, 4, rawdb.CommitmentBranchKeyPrefix)
+		cache := newBaseReadCacheWithTrunk(4<<20, 4, testCacheAdmissionPrefix)
 		key := sampledReuseObserverKey(t, 7, true, nil)
 		_, _, epoch := cache.getWithEpoch(key)
 		cache.storeIfEpoch(key, []byte("old"), epoch)
@@ -525,8 +516,8 @@ func TestBaseReadCacheReuseObserverPriorReferencesExcluded(t *testing.T) {
 
 func TestBaseReadCacheReuseObserverConcurrentOwnerPublication(t *testing.T) {
 	t.Setenv("GTRON_BASE_CACHE_REUSE_OBSERVER", "1")
-	first := newBaseReadCache(4<<20, rawdb.CommitmentBranchKeyPrefix)
-	second := newBaseReadCache(4<<20, rawdb.CommitmentBranchKeyPrefix)
+	first := newBaseReadCache(4<<20, testCacheAdmissionPrefix)
+	second := newBaseReadCache(4<<20, testCacheAdmissionPrefix)
 	key := sampledReuseObserverKey(t, 6, false, nil)
 	enrollReuseObserverKey(t, first, key, baseReadCacheReuseFlushAdmission)
 	first.clear()

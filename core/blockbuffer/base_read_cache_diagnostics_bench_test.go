@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
 // The same benchmark runs with the production files overlaid from HEAD. All
@@ -13,11 +12,11 @@ import (
 func BenchmarkCommitmentDeepCacheDiagnostics(b *testing.B) {
 	for _, kind := range []string{"get", "snapshot_view", "prefetch_probe", "flush_window", "probation_miss", "epoch_rejected"} {
 		b.Run(kind, func(b *testing.B) {
-			cache := newBaseReadCacheWithTrunk(1<<20, 4, rawdb.CommitmentBranchKeyPrefix)
+			cache := newBaseReadCacheWithTrunk(1<<20, 4, testCacheAdmissionPrefix)
 			if kind == "probation_miss" || kind == "epoch_rejected" {
-				cache = newBaseReadCache(1<<20, rawdb.CommitmentBranchKeyPrefix)
+				cache = newBaseReadCache(1<<20, testCacheAdmissionPrefix)
 			}
-			key := append([]byte(rawdb.CommitmentBranchKeyPrefix), bytes.Repeat([]byte{3}, 6)...)
+			key := append([]byte(testCacheAdmissionPrefix), bytes.Repeat([]byte{3}, 6)...)
 			keyString := string(key)
 			value := []byte("immutable benchmark branch")
 			consume := func([]byte, bool) error { return nil }

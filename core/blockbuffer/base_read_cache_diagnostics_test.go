@@ -2,21 +2,15 @@ package blockbuffer
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"sync"
 	"testing"
-
-	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
-func cacheDiagnosticKey(depth int, delta bool) (prefix, path, key []byte) {
-	prefix = []byte(rawdb.CommitmentBranchKeyPrefix)
-	if delta {
-		prefix = make([]byte, len(rawdb.CommitmentBranchDeltaKeyPrefix)+8)
-		copy(prefix, rawdb.CommitmentBranchDeltaKeyPrefix)
-		binary.BigEndian.PutUint64(prefix[len(prefix)-8:], 987)
-	}
+const testCacheAdmissionPrefix = "state-commitment-branch-v1-"
+
+func cacheDiagnosticKey(depth int, _ bool) (prefix, path, key []byte) {
+	prefix = []byte(testCacheAdmissionPrefix)
 	path = bytes.Repeat([]byte{3}, depth)
 	key = append(bytes.Clone(prefix), path...)
 	return prefix, path, key
@@ -25,7 +19,7 @@ func cacheDiagnosticKey(depth int, delta bool) (prefix, path, key []byte) {
 func TestBaseReadCacheDiagnosticReferenceCreditAndOutcomes(t *testing.T) {
 	for sources := uint32(0); sources < baseReadCacheDiagnosticSources; sources++ {
 		t.Run(baseReadCacheDiagnosticSourceNames[sources], func(t *testing.T) {
-			c := newBaseReadCacheWithTrunk(1<<20, 4, rawdb.CommitmentBranchKeyPrefix)
+			c := newBaseReadCacheWithTrunk(1<<20, 4, testCacheAdmissionPrefix)
 			_, _, key := cacheDiagnosticKey(6, false)
 			_, _, epoch := c.getWithEpoch(key)
 			if !c.storeIfEpoch(key, []byte("value"), epoch) {
@@ -159,7 +153,7 @@ func TestBaseReadCacheDiagnosticReferencePaths(t *testing.T) {
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			c := newBaseReadCacheWithTrunk(1<<20, 4, rawdb.CommitmentBranchKeyPrefix)
+			c := newBaseReadCacheWithTrunk(1<<20, 4, testCacheAdmissionPrefix)
 			_, _, key := cacheDiagnosticKey(7, true)
 			_, _, epoch := c.getWithEpoch(key)
 			if !c.storeIfEpoch(key, []byte("value"), epoch) {
@@ -178,7 +172,7 @@ func TestBaseReadCacheDiagnosticAdmissionAndLifecycle(t *testing.T) {
 	for _, delta := range []bool{false, true} {
 		for _, depth := range []int{5, 6, 7, 8} {
 			t.Run(fmt.Sprintf("depth_%d/delta_%v", depth, delta), func(t *testing.T) {
-				c := newBaseReadCache(1<<20, rawdb.CommitmentBranchKeyPrefix)
+				c := newBaseReadCache(1<<20, testCacheAdmissionPrefix)
 				_, _, key := cacheDiagnosticKey(depth, delta)
 				_, _, epoch := c.getWithEpoch(key)
 				if c.storeIfEpoch(key, []byte("value"), epoch) || !c.storeIfEpoch(key, []byte("value"), epoch) {
@@ -238,7 +232,7 @@ func TestBaseReadCacheDiagnosticAdmissionAndLifecycle(t *testing.T) {
 
 func TestBaseReadCacheDiagnosticWindowRejections(t *testing.T) {
 	for _, capacity := range []bool{false, true} {
-		c := newBaseReadCacheWithTrunk(1<<20, 4, rawdb.CommitmentBranchKeyPrefix)
+		c := newBaseReadCacheWithTrunk(1<<20, 4, testCacheAdmissionPrefix)
 		_, _, key := cacheDiagnosticKey(6, false)
 		s := &c.shards[baseReadCacheShardIndex(key)]
 		reason := baseReadCacheDiagnosticWindowBypassed
@@ -259,7 +253,7 @@ func TestBaseReadCacheDiagnosticWindowRejections(t *testing.T) {
 }
 
 func TestBaseReadCacheDiagnosticPublicationSkipsBusyPublisher(t *testing.T) {
-	c := newBaseReadCache(1<<20, rawdb.CommitmentBranchKeyPrefix)
+	c := newBaseReadCache(1<<20, testCacheAdmissionPrefix)
 	c.publishMetrics()
 	c.metricsPublishMu.Lock()
 	c.shards[0].diagnostics[0].reasons[baseReadCacheDiagnosticEpochRejected] = 2

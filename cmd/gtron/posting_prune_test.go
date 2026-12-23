@@ -132,8 +132,8 @@ func TestRuntimeDirectoryPruneUnsupportedAndCursorHintFile(t *testing.T) {
 	if got := loadPostingPruneCursorHint(hintPath); got != nil {
 		t.Fatalf("corrupt hint returned %x", got)
 	}
-	valid := make([]byte, len("state-change-posting-v3-")+32+8)
-	copy(valid, "state-change-posting-v3-")
+	valid := make([]byte, len("state-change-posting-v4-")+8+32+8)
+	copy(valid, "state-change-posting-v4-")
 	valid[len(valid)-1] = 7
 	savePostingPruneCursorHint(hintPath, valid)
 	if got := loadPostingPruneCursorHint(hintPath); !bytes.Equal(got, valid) {

@@ -95,7 +95,7 @@ func TestSLOADFixedLifecycleEvidence(t *testing.T) {
 				t.Fatal("fixture seed HEAD mismatch")
 			}
 			buf := blockbuffer.New(counted)
-			buf.SetBaseReadCacheSizeWithTrunk(cacheBytes, 5, rawdb.CommitmentBranchKeyPrefix)
+			buf.SetBaseReadCacheSizeWithTrunk(cacheBytes, 5, "test-commitment-branch-")
 			s.SetAccountKVIndexStore(buf)
 			scope := s.NewCommitScope()
 			defer scope.Discard()

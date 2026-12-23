@@ -65,17 +65,6 @@ func TestPredecessorDirectHistoryRoutingAndSnapshot(t *testing.T) {
 	}
 }
 
-func TestCompactRejectsResidualLegacyKV(t *testing.T) {
-	db := NewMemoryDatabase()
-	defer db.Close()
-	if err := db.Put(append([]byte("state-kv-latest-v2-"), make([]byte, 40)...), []byte{1}); err != nil {
-		t.Fatal(err)
-	}
-	if err := InitializeStateCommitment(db); err == nil {
-		t.Fatal("legacy-only database silently initialized")
-	}
-}
-
 type nativePredecessorProbe struct {
 	ethdb.KeyValueStore
 	seeks int

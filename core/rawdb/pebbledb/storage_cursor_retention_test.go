@@ -29,7 +29,7 @@ func TestStorageCursorRetentionRoleIsolation(t *testing.T) {
 	if got := engine.Metrics().Levels[0].Sublevels; got != 20 {
 		t.Fatalf("actual L0=%d", got)
 	}
-	db := &Database{db: engine, boundedPointGet: true}
+	db := &Database{db: engine}
 	snap, err := db.NewKeyValueSnapshot()
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +114,7 @@ func TestPrefetchRetentionRecoveryKeepsSixteenAndSnapshot(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	d := &Database{db: p, boundedPointGet: true}
+	d := &Database{db: p}
 	defer d.Close()
 	for i := 0; i < 132; i++ {
 		for _, key := range []string{"a", "z"} {
@@ -177,7 +177,7 @@ func TestStorageCursorRetainsUpTo64Tables(t *testing.T) {
 	if got := engine.Metrics().Levels[0].Sublevels; got != 48 {
 		t.Fatalf("actual L0=%d", got)
 	}
-	db := &Database{db: engine, boundedPointGet: true}
+	db := &Database{db: engine}
 	snap, err := db.NewKeyValueSnapshot()
 	if err != nil {
 		t.Fatal(err)
@@ -232,7 +232,7 @@ func TestStorageCursorRetains128AndEvictsAt129WithReleaseReuseAndErrorCleanup(t 
 	if got := engine.Metrics().Levels[0].Sublevels; got != 128 {
 		t.Fatalf("actual L0=%d, want 128", got)
 	}
-	db := &Database{db: engine, boundedPointGet: true}
+	db := &Database{db: engine}
 
 	// 1. At exactly 128 overlapping tables: zero evictions, full 128-table
 	// retention, and a second probe reuses all 128 retained iterators cleanly.

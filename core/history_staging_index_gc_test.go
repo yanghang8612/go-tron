@@ -107,23 +107,21 @@ func stagingGCWrite(t *testing.T, db ethdb.KeyValueWriter, owner byte, height ui
 }
 func stagingGCCount(t *testing.T, db ethdb.Iteratee, directory bool) int {
 	t.Helper()
-	p, _, d, _ := rawdb.StateHistoryPostingKeyspaceBounds()
+	d, _ := rawdb.StateHistoryPostingKeyspaceBounds()
 	v4, _ := rawdb.StateHistoryPostingV4KeyspaceBounds()
-	prefixes := [][]byte{p, v4}
+	prefix := v4
 	if directory {
-		prefixes = [][]byte{d}
+		prefix = d
 	}
 	n := 0
-	for _, prefix := range prefixes {
-		it := db.NewIterator(prefix, nil)
-		for it.Next() {
-			n++
-		}
-		err := it.Error()
-		it.Release()
-		if err != nil {
-			t.Fatal(err)
-		}
+	it := db.NewIterator(prefix, nil)
+	for it.Next() {
+		n++
+	}
+	err := it.Error()
+	it.Release()
+	if err != nil {
+		t.Fatal(err)
 	}
 	return n
 }
@@ -499,13 +497,13 @@ func TestHistoryStagingIndexGCRejectsIncompleteColdAuthority(t *testing.T) {
 
 func stagingGCUnrelatedRows(t *testing.T, db ethdb.KeyValueStore) map[string]string {
 	t.Helper()
-	posting, _, directory, _ := rawdb.StateHistoryPostingKeyspaceBounds()
+	directory, _ := rawdb.StateHistoryPostingKeyspaceBounds()
 	postingV4, _ := rawdb.StateHistoryPostingV4KeyspaceBounds()
 	it := db.NewIterator(nil, nil)
 	defer it.Release()
 	rows := make(map[string]string)
 	for it.Next() {
-		if !bytes.HasPrefix(it.Key(), posting) && !bytes.HasPrefix(it.Key(), postingV4) && !bytes.HasPrefix(it.Key(), directory) {
+		if !bytes.HasPrefix(it.Key(), postingV4) && !bytes.HasPrefix(it.Key(), directory) {
 			rows[string(it.Key())] = string(it.Value())
 		}
 	}

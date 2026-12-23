@@ -2063,174 +2063,6 @@ func TestStaleExpiryStageMarkerBelowAuthoritativeFreezerTailRepairsCleanly(t *te
 	}
 }
 
-func TestRetainedExpiryDeletesLegacyTxInfoWhenTxIndexPruneAlreadyAdvanced(t *testing.T) {
-	fz := newFreezer(t)
-	fc := newFakeChain()
-	t.Cleanup(func() { _ = fc.db.Close() })
-
-	orderLog := &expiryOrderLog{}
-	syncFail := errors.New("injected legacy ti-* SyncKeyValue failure")
-	ordDB := &orderingExpiryDB{
-		KeyValueStore: fc.db,
-		log:           orderLog,
-		failSyncAfter: 1,
-		syncErr:       syncFail,
-	}
-	fc.db = ordDB
-	store := &retainedOrderingExpiryStore{Freezer: fz, log: orderLog}
-
-	hashes := make(map[uint64]common.Hash)
-	txHashes := make(map[uint64][][32]byte)
-	for n := uint64(0); n < 10; n++ {
-		h, ths := plantMultiTxBlock(t, fc, n, 2)
-		hashes[n] = h
-		txHashes[n] = ths
-	}
-	// Plant legacy per-tx ti-* rows for blocks 1..3, remove tx-* rows, and
-	// advance StageFreezerTxIndexPrune to 4 so needTx == false while ti-* still exists.
-	for n := uint64(1); n < 4; n++ {
-		for _, th := range txHashes[n] {
-			if err := rawdb.WriteTransactionInfo(fc.db, th[:], &corepb.TransactionInfo{
-				Id:          th[:],
-				BlockNumber: int64(n),
-			}); err != nil {
-				t.Fatalf("WriteTransactionInfo(%d): %v", n, err)
-			}
-			if err := rawdb.DeleteTransactionIndex(fc.db, th[:]); err != nil {
-				t.Fatalf("DeleteTransactionIndex(%d): %v", n, err)
-			}
-		}
-	}
-	if hasLegacy, err := rawdb.HasAnyTransactionInfo(fc.db); err != nil || !hasLegacy {
-		t.Fatalf("expected legacy ti-* rows present: has=%v err=%v", hasLegacy, err)
-	}
-	if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageFreezerTxIndexPrune, 4, hashes[4]); err != nil {
-		t.Fatal(err)
-	}
-	if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageChainFreezerStateRootPrune, 3, hashes[3]); err != nil {
-		t.Fatal(err)
-	}
-	if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageChainFreezerBlockHashPrune, 3, hashes[3]); err != nil {
-		t.Fatal(err)
-	}
-	if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageTxLookup, 9, hashes[9]); err != nil {
-		t.Fatal(err)
-	}
-	if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageStateHistoryIndex, 9, hashes[9]); err != nil {
-		t.Fatal(err)
-	}
-	fc.setSolidified(9)
-
-	// Publish retained V2 [0,4) + fused tx-index so txIndexCoverage == 4.
-	if _, err := fz.MigrateV2(rawdbfreezer.V2MigrationOptions{
-		Tables:                  []string{rawdbAncientBlocks, rawdbAncientTxInfos, rawdbAncientStateRoots},
-		SegmentBlocks:           4,
-		FrameBlocks:             2,
-		Online:                  true,
-		SourceHead:              4,
-		TransactionIndexEntries: rawdb.AncientTransactionIndexEntries,
-		Source: func(kind string, number uint64) ([]byte, error) {
-			switch kind {
-			case rawdbAncientBlocks:
-				return fc.blockRaw[number], nil
-			case rawdbAncientTxInfos:
-				return fc.txInfosRaw[number], nil
-			default:
-				return fc.stateRootRaw[number], nil
-			}
-		},
-	}); err != nil {
-		t.Fatalf("seed retained V2 [0,4): %v", err)
-	}
-	if err := rawdb.DeleteFrozenBlockRange(fc.db, 1, 3); err != nil {
-		t.Fatal(err)
-	}
-
-	ordDB.derivedSeen.Store(false)
-	ordDB.postDelSyncs.Store(0)
-	orderLog.mu.Lock()
-	orderLog.events = nil
-	orderLog.mu.Unlock()
-
-	r := New(fc, store, Config{
-		Enabled:                 true,
-		MarginBlocks:            1,
-		BatchBlocks:             16,
-		V2Enabled:               true,
-		DirectV2:                true,
-		V2SegmentBlocks:         4,
-		V2FrameBlocks:           2,
-		TransactionIndexEnabled: true,
-		BlockExpiryWindow:       4, // solid=9 -> expireTarget=5 -> alignedTarget=4
-		Interval:                time.Hour,
-		SyncActive:              func() bool { return false },
-	})
-
-	// Pass 1: legacy ti-* deletion runs even though StageFreezerTxIndexPrune=4
-	// (needTx=false), and SyncKeyValue failure MUST block ExpireV2Tail(4)!
-	if _, err := r.OnePass(); !errors.Is(err, syncFail) {
-		t.Fatalf("Pass 1 OnePass() err=%v, want %v", err, syncFail)
-	}
-	if store.expireV2Calls.Load() != 0 || fz.V2Tail() != 0 {
-		t.Fatalf("ExpireV2Tail ran despite legacy ti-* SyncKeyValue failure: calls=%d v2Tail=%d",
-			store.expireV2Calls.Load(), fz.V2Tail())
-	}
-
-	// Re-plant one legacy ti-* row and clear SyncKeyValue failure: Pass 2 must
-	// delete all legacy ti-* rows and sync strictly BEFORE ExpireV2Tail(4).
-	if err := rawdb.WriteTransactionInfo(fc.db, txHashes[1][0][:], &corepb.TransactionInfo{
-		Id:          txHashes[1][0][:],
-		BlockNumber: 1,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	ordDB.failSyncAfter = 0
-	ordDB.derivedSeen.Store(false)
-	ordDB.postDelSyncs.Store(0)
-	orderLog.mu.Lock()
-	orderLog.events = nil
-	orderLog.mu.Unlock()
-
-	if _, err := r.OnePass(); err != nil {
-		t.Fatalf("Pass 2 OnePass(): %v", err)
-	}
-	if fz.V2Tail() != 4 {
-		t.Fatalf("post-Pass-2 V2Tail=%d, want 4", fz.V2Tail())
-	}
-	hot := rawdb.NewChainDB(fc.db, nil)
-	for n := uint64(1); n < 4; n++ {
-		for _, th := range txHashes[n] {
-			if _, ok, err := rawdb.ReadTransactionInfoStrict(hot, th[:]); err != nil || ok {
-				t.Fatalf("legacy ti-* row survived retained expiry for block %d tx %x: ok=%v err=%v", n, th, ok, err)
-			}
-		}
-	}
-	events := orderLog.snapshot()
-	expireIdx, lastDel, syncAfterDel := -1, -1, -1
-	for i, ev := range events {
-		if ev == "expire-v2-tail" {
-			expireIdx = i
-			break
-		}
-	}
-	if expireIdx >= 0 {
-		for i := 0; i < expireIdx; i++ {
-			if events[i] == "derived-delete" {
-				lastDel = i
-			}
-		}
-		for i := lastDel + 1; i < expireIdx; i++ {
-			if events[i] == "sync" {
-				syncAfterDel = i
-				break
-			}
-		}
-	}
-	if expireIdx < 0 || lastDel < 0 || syncAfterDel <= lastDel {
-		t.Fatalf("invalid legacy ti-* expiry ordering (need derived-delete < sync < expire-v2-tail): %v", events)
-	}
-}
-
 func TestRetainedExpirySyncsDerivedHotDeletionsBeforeAncientTailAdvance(t *testing.T) {
 	t.Run("retainedV2SyncsDerivedDeletionsBeforeExpireV2Tail", func(t *testing.T) {
 		fz := newFreezer(t)
@@ -2876,9 +2708,6 @@ func TestRound18_RunnerExpiryFencedDuringUnresolvedDirectV2Publication(t *testin
 					if num, ok, err := rawdb.ReadTransactionIndexStrict(hot, th[:]); err != nil || !ok || num != n {
 						t.Fatalf("hot tx-* for block %d deleted before resolving pending V2 manifest: num=%d ok=%v err=%v", n, num, ok, err)
 					}
-					if hasTI, err := rawdb.HasHotTransactionInfo(fc.db, th[:]); err != nil || !hasTI {
-						t.Fatalf("legacy hot ti-* for block %d deleted before resolving pending V2 manifest: has=%v err=%v", n, hasTI, err)
-					}
 				}
 			}
 
@@ -3299,9 +3128,6 @@ func TestRound19_RunnerRetainedV1ExpiryFencedDuringUnresolvedV2Publication(t *te
 				for _, th := range txHashes[n] {
 					if num, ok, err := rawdb.ReadTransactionIndexStrict(hot, th[:]); err != nil || !ok || num != n {
 						t.Fatalf("hot tx-* for block %d deleted by fenced V1 expiry", n)
-					}
-					if hasTI, err := rawdb.HasHotTransactionInfo(fc.db, th[:]); err != nil || !hasTI {
-						t.Fatalf("legacy ti-* for block %d deleted by fenced V1 expiry: has=%v err=%v", n, hasTI, err)
 					}
 				}
 			}
@@ -3791,9 +3617,6 @@ func TestRound20_RunnerAdapterCapabilityMatrixAndV1NonPrunablePreflight(t *testi
 						if num, ok, err := rawdb.ReadTransactionIndexStrict(hot, th[:]); err != nil || !ok || num != n {
 							t.Fatalf("blind adapter (%s) deleted tx-* for block %d", mode, n)
 						}
-						if hasTI, err := rawdb.HasHotTransactionInfo(fc.db, th[:]); err != nil || !hasTI {
-							t.Fatalf("blind adapter (%s) deleted legacy ti-* for block %d", mode, n)
-						}
 					}
 				}
 				if fz.V2Tail() != 0 {
@@ -3880,9 +3703,6 @@ func TestRound20_RunnerAdapterCapabilityMatrixAndV1NonPrunablePreflight(t *testi
 			for _, th := range txHashes[n] {
 				if num, ok, err := rawdb.ReadTransactionIndexStrict(hot, th[:]); err != nil || !ok || num != n {
 					t.Fatalf("non-prunable V1 preflight deleted tx-* %d", n)
-				}
-				if hasTI, err := rawdb.HasHotTransactionInfo(fc.db, th[:]); err != nil || !hasTI {
-					t.Fatalf("non-prunable V1 preflight deleted legacy ti-* %d", n)
 				}
 			}
 		}
@@ -4125,9 +3945,6 @@ func TestRound21_OpaqueAdapterV1NonPrunableFailClosedAndV2CoverageOnlyRouting(t 
 			for _, th := range txHashes[n] {
 				if num, ok, err := rawdb.ReadTransactionIndexStrict(hot, th[:]); err != nil || !ok || num != n {
 					t.Fatalf("opaqueAdapter non-prunable V1 deleted tx-* %d", n)
-				}
-				if hasTI, err := rawdb.HasHotTransactionInfo(fc.db, th[:]); err != nil || !hasTI {
-					t.Fatalf("opaqueAdapter non-prunable V1 deleted ti-* %d", n)
 				}
 			}
 		}
@@ -4390,9 +4207,6 @@ func TestRound21_BoolAndDirAdapterFailsClosedOnSameBoundsManifestRewriteConflict
 		for _, th := range txHashes[n] {
 			if num, ok, err := rawdb.ReadTransactionIndexStrict(hot, th[:]); err != nil || !ok || num != n {
 				t.Fatalf("boolAndDirAdapter deleted tx-* for block %d", n)
-			}
-			if hasTI, err := rawdb.HasHotTransactionInfo(fc.db, th[:]); err != nil || !hasTI {
-				t.Fatalf("boolAndDirAdapter deleted ti-* for block %d", n)
 			}
 		}
 	}
@@ -4950,9 +4764,6 @@ func TestRound22_DirectoryOnlyAndReadOnlyAdaptersFailClosedBeforeHotCleanup(t *t
 				if num, ok, err := rawdb.ReadTransactionIndexStrict(hot, th[:]); err != nil || !ok || num != n {
 					t.Fatalf("directory-only opaqueAdapter deleted tx-* for block %d", n)
 				}
-				if hasTI, err := rawdb.HasHotTransactionInfo(fc.db, th[:]); err != nil || !hasTI {
-					t.Fatalf("directory-only opaqueAdapter deleted ti-* for block %d", n)
-				}
 			}
 		}
 	})
@@ -5051,9 +4862,6 @@ func TestRound22_DirectoryOnlyAndReadOnlyAdaptersFailClosedBeforeHotCleanup(t *t
 					for _, th := range txHashes[n] {
 						if num, ok, err := rawdb.ReadTransactionIndexStrict(hot, th[:]); err != nil || !ok || num != n {
 							t.Fatalf("read-only freezer (%s) deleted tx-* for block %d", mode, n)
-						}
-						if hasTI, err := rawdb.HasHotTransactionInfo(fc.db, th[:]); err != nil || !hasTI {
-							t.Fatalf("read-only freezer (%s) deleted ti-* for block %d", mode, n)
 						}
 					}
 				}
@@ -5770,9 +5578,6 @@ func TestRound23_BooleanOnlyReadOnlyAdapterFailsClosedBeforeHotCleanup(t *testin
 					if num, ok, err := rawdb.ReadTransactionIndexStrict(hot, th[:]); err != nil || !ok || num != n {
 						t.Fatalf("bool-only read-only (%s) deleted tx-* for block %d", name, n)
 					}
-					if hasTI, err := rawdb.HasHotTransactionInfo(fc.db, th[:]); err != nil || !hasTI {
-						t.Fatalf("bool-only read-only (%s) deleted ti-* for block %d", name, n)
-					}
 				}
 			}
 		})
@@ -5891,9 +5696,6 @@ func TestRound23_RewriteIdentityFalseNegativeAndCrashRestartRecovery(t *testing.
 			for _, th := range txHashes[n] {
 				if num, ok, err := rawdb.ReadTransactionIndexStrict(hot, th[:]); err != nil || !ok || num != n {
 					t.Fatalf("deleted tx-* for block %d", n)
-				}
-				if hasTI, err := rawdb.HasHotTransactionInfo(fc.db, th[:]); err != nil || !hasTI {
-					t.Fatalf("deleted ti-* for block %d", n)
 				}
 			}
 		}
@@ -6620,9 +6422,6 @@ func TestRound24_ConcurrentSameBoundsRewriteAndExpirySerializedByLease(t *testin
 			for _, th := range txHashes[n] {
 				if num, ok, err := rawdb.ReadTransactionIndexStrict(hot, th[:]); err != nil || !ok || num != n {
 					t.Fatalf("rejected concurrent expiry deleted tx-* for block %d", n)
-				}
-				if hasTI, err := rawdb.HasHotTransactionInfo(fc.db, th[:]); err != nil || !hasTI {
-					t.Fatalf("rejected concurrent expiry deleted ti-* for block %d", n)
 				}
 			}
 		}

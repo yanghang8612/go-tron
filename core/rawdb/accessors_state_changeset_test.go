@@ -645,17 +645,6 @@ func TestWriteStateDomainChangeSamplesEncodingComponents(t *testing.T) {
 	if len(encoded) >= len(legacyEncoded) {
 		t.Fatalf("previous-only row = %d bytes, want smaller than legacy %d", len(encoded), len(legacyEncoded))
 	}
-	priorEncoded, err := rlp.EncodeToBytes(&legacyPersistedStateDomainChange{
-		BlockNum: change.BlockNum, BlockHash: change.BlockHash, TxNum: change.TxNum, Seq: change.Seq,
-		FlatDomain: change.FlatDomain, Owner: change.Owner, Generation: change.Generation,
-		Domain: change.Domain, Key: change.Key, PrevExists: change.PrevExists, Prev: change.Prev,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(encoded) >= len(priorEncoded) {
-		t.Fatalf("context-hoisted row = %d bytes, want smaller than prior previous-only row %d", len(encoded), len(priorEncoded))
-	}
 	fixed := len(encoded) - len(change.Key) - len(change.Prev)
 	checks := []struct {
 		name   string
@@ -678,48 +667,6 @@ func TestWriteStateDomainChangeSamplesEncodingComponents(t *testing.T) {
 		if got := check.after - check.before; got != check.want {
 			t.Errorf("%s delta = %d, want %d", check.name, got, check.want)
 		}
-	}
-}
-
-func TestReadStateDomainChangeAcceptsLegacyNextImageRow(t *testing.T) {
-	db := ethrawdb.NewMemoryDatabase()
-	legacy := &StateDomainChange{
-		BlockNum: 12, BlockHash: common.Hash{0x12}, TxNum: 20, Seq: 2,
-		FlatDomain: StateFlatDomainKVLatest, Owner: common.Address{0x41, 0x12},
-		Generation: 3, Domain: kvdomains.ContractStorage, Key: []byte("slot"),
-		PrevExists: true, Prev: []byte("before"), NextExists: true, Next: []byte("after"),
-	}
-	encoded, err := rlp.EncodeToBytes(legacy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Put(stateChangeSetKey(legacy.BlockNum, legacy.Seq), encoded); err != nil {
-		t.Fatal(err)
-	}
-	got, ok, err := ReadStateDomainChange(db, legacy.BlockNum, legacy.Seq)
-	if err != nil || !ok || !bytes.Equal(got.Prev, legacy.Prev) || !bytes.Equal(got.Next, legacy.Next) {
-		t.Fatalf("legacy row = %+v/%v/%v", got, ok, err)
-	}
-}
-
-func TestReadStateDomainChangeAcceptsLegacyPreviousOnlyRow(t *testing.T) {
-	db := ethrawdb.NewMemoryDatabase()
-	legacy := &legacyPersistedStateDomainChange{
-		BlockNum: 13, BlockHash: common.Hash{0x13}, TxNum: 21, Seq: 3,
-		FlatDomain: StateFlatDomainKVLatest, Owner: common.Address{0x41, 0x13},
-		Generation: 4, Domain: kvdomains.ContractStorage, Key: []byte("slot"),
-		PrevExists: true, Prev: []byte("before"),
-	}
-	encoded, err := rlp.EncodeToBytes(legacy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Put(stateChangeSetKey(legacy.BlockNum, legacy.Seq), encoded); err != nil {
-		t.Fatal(err)
-	}
-	got, ok, err := ReadStateDomainChange(db, legacy.BlockNum, legacy.Seq)
-	if err != nil || !ok || got.BlockHash != legacy.BlockHash || !bytes.Equal(got.Prev, legacy.Prev) {
-		t.Fatalf("legacy previous-only row = %+v/%v/%v", got, ok, err)
 	}
 }
 
@@ -1030,9 +977,9 @@ func TestReadFirstStateDomainChangeByKeyBlockRangeUsesPostingIterator(t *testing
 	if change == nil || change.BlockNum != 100 {
 		t.Fatalf("first change = %+v, want block 100", change)
 	}
-	// Dual-read opens 1 legacy v3 + 1 direct single-epoch v4 posting iterator = 2.
-	if db.seekCalls != 0 || db.inverseIteratorCalls != 2 {
-		t.Fatalf("seek calls = %d posting iterator calls = %d, want 0/2", db.seekCalls, db.inverseIteratorCalls)
+	// Direct single-epoch v4 posting iterator = 1.
+	if db.seekCalls != 0 || db.inverseIteratorCalls != 1 {
+		t.Fatalf("seek calls = %d posting iterator calls = %d, want 0/1", db.seekCalls, db.inverseIteratorCalls)
 	}
 }
 
@@ -1079,9 +1026,9 @@ func TestReadFirstStateDomainChangeByKeyBlockRangeUsesPostingForStagedIndex(t *t
 	if change == nil || change.BlockNum != 100 || !bytes.Equal(change.Prev, []byte("before")) {
 		t.Fatalf("first change = %+v, want durable block 100", change)
 	}
-	// Dual-read opens 1 legacy v3 + 1 direct single-epoch v4 posting iterator = 2.
-	if db.durableSeekCalls != 0 || db.seekCalls != 0 || db.inverseIteratorCalls != 2 {
-		t.Fatalf("durable/logical/posting iterator calls = %d/%d/%d, want 0/0/2", db.durableSeekCalls, db.seekCalls, db.inverseIteratorCalls)
+	// Direct single-epoch v4 posting iterator = 1.
+	if db.durableSeekCalls != 0 || db.seekCalls != 0 || db.inverseIteratorCalls != 1 {
+		t.Fatalf("durable/logical/posting iterator calls = %d/%d/%d, want 0/0/1", db.durableSeekCalls, db.seekCalls, db.inverseIteratorCalls)
 	}
 }
 
@@ -1790,7 +1737,7 @@ func TestDeleteStateDomainChangeBlocksHandlesPackedRepairLegacyAndSparseSelectio
 	}
 	for _, change := range append(append(packedOne, repair), legacyThree) {
 		hash := stateChangePostingHash(mustStateDomainChangeLatestKey(t, change))
-		for _, postingKey := range [][]byte{stateChangePostingKey(hash, change.BlockNum), stateChangePostingV4Key(hash, change.BlockNum)} {
+		for _, postingKey := range [][]byte{stateChangePostingV4Key(hash, change.BlockNum)} {
 			if has, err := db.Has(postingKey); err != nil || has {
 				t.Fatalf("deleted posting %x present=%v err=%v", postingKey, has, err)
 			}

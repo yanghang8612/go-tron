@@ -31,7 +31,7 @@ func openPebbleDB(ctx *cli.Context, path string) (ethdb.KeyValueStore, error) {
 			if err != nil {
 				return nil, err
 			}
-			return nil, fmt.Errorf("history conversion is incomplete; continue db move-history first")
+			return nil, fmt.Errorf("history layout conversion is incomplete; use a pre-v1.0 binary (archive/pre-v1-legacy-cleanup) to finish migrating or resync cleanly")
 		}
 		return hot, nil
 	}

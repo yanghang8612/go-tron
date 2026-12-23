@@ -136,7 +136,7 @@ func TestStagingIndexGCDirectoryExactPresenceAndSeekFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Put(stateChangePostingKey(hash, 4096), value); err != nil {
+	if err := db.Put(stateChangePostingV4Key(hash, 4096), value); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err := db.(pointread.KeyValueSnapshotter).NewKeyValueSnapshot()
@@ -169,9 +169,9 @@ func TestStagingIndexGCDirectoryExactPresenceAndSeekFailure(t *testing.T) {
 	}
 	assertPostingChunkExists(t, db, stateChangeKeyDirectoryKey(orphan), false)
 	assertPostingChunkExists(t, db, stateChangeKeyDirectoryKey(live), true)
-	// 1 failed seek + 1 v3 hit (live) + 1 v3 miss & 1 v4 miss (orphan) = 4 seeks.
-	if view.seeks != 4 {
-		t.Fatalf("seeks=%d want=4 including failed seek and v4 fallback probe", view.seeks)
+	// 1 failed seek + v4 epoch/hash seeks for live & orphan = 5 seeks.
+	if view.seeks != 5 {
+		t.Fatalf("seeks=%d want=5 including failed seek and v4 epoch probes", view.seeks)
 	}
 }
 

@@ -125,19 +125,16 @@ func (f postingPruneGuardFixture) prune(ctx context.Context, anchor common.Hash,
 
 func postingPruneGuardRows(t *testing.T, db ethdb.Iteratee) [][]byte {
 	t.Helper()
-	v3Prefix, _, _, _ := rawdb.StateHistoryPostingKeyspaceBounds()
 	v4Prefix, _ := rawdb.StateHistoryPostingV4KeyspaceBounds()
 	var rows [][]byte
-	for _, prefix := range [][]byte{v3Prefix, v4Prefix} {
-		it := db.NewIterator(prefix, nil)
-		for it.Next() {
-			rows = append(rows, bytes.Clone(it.Key()))
-		}
-		err := it.Error()
-		it.Release()
-		if err != nil {
-			t.Fatal(err)
-		}
+	it := db.NewIterator(v4Prefix, nil)
+	for it.Next() {
+		rows = append(rows, bytes.Clone(it.Key()))
+	}
+	err := it.Error()
+	it.Release()
+	if err != nil {
+		t.Fatal(err)
 	}
 	return rows
 }
@@ -753,7 +750,7 @@ func TestCompactStateHistoryPostingSliceKeyspaceGuardAndNoChainMu(t *testing.T) 
 	// Seed a directory-only key and flush history SSTs so the directory slice is
 	// non-empty while trailing posting-v3/v4 slices lie past Largest.UserKey and
 	// real Pebble EstimateDiskUsage returns 0 for them.
-	_, _, dirStart, dirLimit := rawdb.StateHistoryPostingKeyspaceBounds()
+	dirStart, dirLimit := rawdb.StateHistoryPostingKeyspaceBounds()
 	dirKey := append(bytes.Clone(dirStart), []byte("compact-slice-dir-key")...)
 	if err := bc.db.Put(dirKey, []byte{1}); err != nil {
 		t.Fatal(err)

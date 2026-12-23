@@ -409,7 +409,7 @@ func TestMuHashCanonicalWritesNoRetiredBranches(t *testing.T) {
 	if sourceCalls == 0 || headPuts == 0 {
 		t.Fatal("production source/HEAD instrumentation did not observe work")
 	}
-	for _, prefix := range []string{rawdb.CommitmentBranchKeyPrefix, rawdb.CommitmentBranchDeltaKeyPrefix, rawdb.CommitmentBranchBaseKey, rawdb.CommitmentBranchRotationKey} {
+	for _, prefix := range []string{"state-commitment-branch-v1-", "state-commitment-branch-delta-v1-", "state-commitment-branch-base-v1", "state-commitment-branch-rotation-v1", "state-commitment-engine-state-v1"} {
 		it := disk.NewIterator([]byte(prefix), nil)
 		has := it.Next()
 		err := it.Error()
@@ -417,9 +417,6 @@ func TestMuHashCanonicalWritesNoRetiredBranches(t *testing.T) {
 		if err != nil || has {
 			t.Fatalf("retired branch family %s contains output err=%v", prefix, err)
 		}
-	}
-	if _, present, err := rawdb.ReadCommitmentEngineState(disk); err != nil || present {
-		t.Fatal("retired engine-state output")
 	}
 	h, ok, err := rawdb.ReadStateCommitmentHead(disk)
 	if err != nil || !ok || physicalMuHashRoot(t, disk) != h.Root {
