@@ -21,7 +21,7 @@ func cdcMigrationCLIFixture(t *testing.T) (string, string, []snapshots.SegmentRe
 func cdcMigrationCLIFixtureMode(t *testing.T, reference bool) (string, string, []snapshots.SegmentRef) {
 	t.Helper()
 	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "2")
-	source, _, _ := coldBenchmarkFixture(t, false)
+	source := historyMigrationSourceFixture(t)
 	db, err := rawdb.NewPebbleDBReadOnly(chainDataDir(source), 16, 16)
 	if err != nil {
 		t.Fatal(err)

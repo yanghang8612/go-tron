@@ -142,36 +142,6 @@ var (
 		Usage:   "Snapshot ETL output batch size in MiB (0 = default)",
 		EnvVars: []string{"GTRON_SNAPSHOT_ETL_BATCH"},
 	}
-	snapshotEventLogSampleSegmentsFlag = &cli.Uint64Flag{
-		Name:  "snapshot.event-log.sample-segments",
-		Usage: "Evenly sample this many whole active event-log segments (0 = scan all)",
-		Value: 16,
-	}
-	snapshotHistorySampleSegmentsFlag = &cli.Uint64Flag{
-		Name:  "snapshot.history.sample-segments",
-		Usage: "Sample this many active state history/accessor/index trios",
-		Value: 8,
-	}
-	snapshotHistorySampleIndexEntriesFlag = &cli.Uint64Flag{
-		Name:  "snapshot.history.sample-index-entries",
-		Usage: "Maximum transaction index entries sampled per selected history segment",
-		Value: 32 * 1024,
-	}
-	snapshotHistorySampleAccessorBlocksFlag = &cli.Uint64Flag{
-		Name:  "snapshot.history.sample-accessor-blocks",
-		Usage: "Maximum key-oriented accessor blocks sampled per selected history segment",
-		Value: 64,
-	}
-	snapshotHistorySampleMiBFlag = &cli.Uint64Flag{
-		Name:  "snapshot.history.sample-mib",
-		Usage: "Approximate uncompressed history MiB recompressed per selected segment and candidate frame size",
-		Value: 8,
-	}
-	snapshotHistoryProgressFlag = &cli.DurationFlag{
-		Name:  "progress",
-		Usage: "History-space benchmark progress reporting interval (0 disables)",
-		Value: 30 * time.Second,
-	}
 	snapshotHistoryMigrateYesFlag = &cli.BoolFlag{
 		Name:  "yes",
 		Usage: "Confirm the offline rewrite and atomic publication of active history trios",
@@ -589,30 +559,6 @@ func snapshotCommand() *cli.Command {
 					snapshotDirFlag,
 				},
 				Action: snapshotEventLogIndexStatsCmd,
-			},
-			{
-				Name:  "event-log-space-benchmark",
-				Usage: "Inspect active event-log physical layout and simulate space candidates without opening chaindata",
-				Flags: []cli.Flag{
-					dataDirFlag,
-					snapshotDirFlag,
-					snapshotEventLogSampleSegmentsFlag,
-				},
-				Action: snapshotEventLogSpaceBenchmarkCmd,
-			},
-			{
-				Name:  "history-space-benchmark",
-				Usage: "Inspect active state history/accessor/index layout and simulate compact formats without opening chaindata",
-				Flags: []cli.Flag{
-					dataDirFlag,
-					snapshotDirFlag,
-					snapshotHistorySampleSegmentsFlag,
-					snapshotHistorySampleIndexEntriesFlag,
-					snapshotHistorySampleAccessorBlocksFlag,
-					snapshotHistorySampleMiBFlag,
-					snapshotHistoryProgressFlag,
-				},
-				Action: snapshotHistorySpaceBenchmarkCmd,
 			},
 			{
 				Name:        "migrate-history-v7",
@@ -2187,57 +2133,6 @@ func snapshotEventLogIndexStatsCmd(ctx *cli.Context) error {
 		)
 	}
 	return nil
-}
-
-func snapshotEventLogSpaceBenchmarkCmd(ctx *cli.Context) error {
-	cfg := makeConfig(ctx)
-	dir := snapshotDir(ctx, cfg.DataDir)
-	inspection, err := statesnapshots.InspectEventLogSpace(dir, statesnapshots.EventLogSpaceInspectOptions{
-		SampleSegments: ctx.Uint64("snapshot.event-log.sample-segments"),
-		Context:        contextOrBackground(ctx),
-	})
-	if err != nil {
-		return err
-	}
-	encoder := json.NewEncoder(os.Stdout)
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(inspection)
-}
-
-func snapshotHistorySpaceBenchmarkCmd(ctx *cli.Context) error {
-	const mib = uint64(1 << 20)
-	sampleMiB := ctx.Uint64("snapshot.history.sample-mib")
-	if sampleMiB > ^uint64(0)/mib {
-		return errors.New("--snapshot.history.sample-mib is too large")
-	}
-	progressInterval := ctx.Duration("progress")
-	if progressInterval < 0 {
-		return errors.New("--progress must not be negative")
-	}
-	cfg := makeConfig(ctx)
-	inspection, err := statesnapshots.InspectHistorySpace(snapshotDir(ctx, cfg.DataDir), statesnapshots.HistorySpaceInspectOptions{
-		SampleSegments:       ctx.Uint64("snapshot.history.sample-segments"),
-		SampleIndexEntries:   ctx.Uint64("snapshot.history.sample-index-entries"),
-		SampleAccessorBlocks: ctx.Uint64("snapshot.history.sample-accessor-blocks"),
-		SampleHistoryBytes:   sampleMiB * mib,
-		ProgressInterval:     progressInterval,
-		Progress: func(progress statesnapshots.HistorySpaceInspectProgress) {
-			fmt.Fprintf(os.Stderr, "history-space benchmark phase=%s trios=%d/%d elapsed=%s path=%s\n",
-				progress.Phase,
-				progress.CompletedTrios,
-				progress.TotalTrios,
-				progress.Elapsed.Round(time.Millisecond),
-				progress.HistoryPath,
-			)
-		},
-		Context: contextOrBackground(ctx),
-	})
-	if err != nil {
-		return err
-	}
-	encoder := json.NewEncoder(os.Stdout)
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(inspection)
 }
 
 func snapshotMigrateHistoryV7Cmd(ctx *cli.Context) error {

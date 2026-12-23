@@ -30,14 +30,17 @@ func (b *wsTestBackend) injectBlock(block *types.Block) {
 	}
 }
 
-// newWSTestServer creates an httptest.Server backed by a NewAPI handler.
+// newWSTestServer creates an httptest.Server backed by a NewServer handler.
 // The returned backend can inject blocks.
 func newWSTestServer(t *testing.T) (*httptest.Server, *wsTestBackend) {
 	t.Helper()
 	backend := &wsTestBackend{}
-	api := jsonrpc.NewAPI(backend)
-	srv := httptest.NewServer(api)
-	t.Cleanup(srv.Close)
+	rpcSrv := jsonrpc.NewServer(backend, 0)
+	srv := httptest.NewServer(rpcSrv.Handler())
+	t.Cleanup(func() {
+		srv.Close()
+		_ = rpcSrv.Stop()
+	})
 	return srv, backend
 }
 

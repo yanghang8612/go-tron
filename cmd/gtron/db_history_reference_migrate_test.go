@@ -17,7 +17,7 @@ import (
 
 func referenceMigrationCLIFixture(t *testing.T) (string, string, []snapshots.SegmentRef) {
 	t.Helper()
-	source, _, _ := coldBenchmarkFixture(t, false)
+	source := historyMigrationSourceFixture(t)
 	db, err := rawdb.NewPebbleDBReadOnly(chainDataDir(source), 16, 16)
 	if err != nil {
 		t.Fatal(err)

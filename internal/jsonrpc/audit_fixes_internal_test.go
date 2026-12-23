@@ -182,7 +182,7 @@ func TestFilterManagerBoundsAndCaps(t *testing.T) {
 		t.Fatalf("fAddr logs len = %d, want 2", len(chAddr.([]*RPCLog)))
 	}
 
-	// Verify EthAPI.GetFilterChanges and legacy API.ethGetFilterChanges surface -32005 on overflow.
+	// Verify EthAPI.GetFilterChanges surfaces -32005 on overflow.
 	ethAPI := NewEthAPI(backend, fm)
 	fEth, err := fm.NewBlockFilter()
 	if err != nil {
@@ -195,19 +195,6 @@ func TestFilterManagerBoundsAndCaps(t *testing.T) {
 		t.Fatal("EthAPI.GetFilterChanges expected overflow error")
 	} else if coded, ok := err.(interface{ ErrorCode() int }); !ok || coded.ErrorCode() != codeRateLimited {
 		t.Fatalf("EthAPI.GetFilterChanges overflow code = %T %v, want %d", err, err, codeRateLimited)
-	}
-
-	legacyAPI := &API{backend: backend, filters: fm}
-	fLegacy, err := fm.NewBlockFilter()
-	if err != nil {
-		t.Fatalf("NewBlockFilter(legacy): %v", err)
-	}
-	fm.publish(FilterBlockEvent{Block: block99})
-	fm.publish(FilterBlockEvent{Block: block100})
-	fm.publish(FilterBlockEvent{Block: block101})
-	rawParams, _ := json.Marshal([]string{fLegacy})
-	if resp := legacyAPI.dispatch(rpcRequest{JSONRPC: "2.0", Method: "eth_getFilterChanges", Params: rawParams, ID: json.RawMessage("1")}); resp.Error == nil || resp.Error.Code != codeRateLimited {
-		t.Fatalf("legacy API eth_getFilterChanges overflow resp = %+v, want error code %d", resp, codeRateLimited)
 	}
 }
 

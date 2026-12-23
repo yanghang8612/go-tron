@@ -110,14 +110,12 @@ func TestParityJSONRPCMethods_ServerAndLegacy(t *testing.T) {
 
 	srv := jsonrpc.NewServer(be, 0)
 	defer srv.Stop()
-	legacy := jsonrpc.NewAPI(be)
 
 	for _, tc := range []struct {
 		name    string
 		handler http.Handler
 	}{
 		{"rpc.Server", srv.Handler()},
-		{"legacy.API", legacy},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// eth_protocolVersion -> 0x27 (39)

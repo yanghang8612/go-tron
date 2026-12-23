@@ -318,8 +318,9 @@ func (s *stubBackend) UnsubscribeBlocks(_ chan<- *types.Block) {}
 
 func newTestServer(t *testing.T, backend jsonrpc.Backend) *httptest.Server {
 	t.Helper()
-	api := jsonrpc.NewAPI(backend)
-	return httptest.NewServer(api)
+	srv := jsonrpc.NewServer(backend, 0)
+	t.Cleanup(func() { _ = srv.Stop() })
+	return httptest.NewServer(srv.Handler())
 }
 
 func rpcCall(t *testing.T, srv *httptest.Server, method string, params interface{}) map[string]interface{} {

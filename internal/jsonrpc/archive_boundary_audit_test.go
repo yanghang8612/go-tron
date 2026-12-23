@@ -38,33 +38,6 @@ func TestEthAPIBlockTagMethodsUseArchiveBackends(t *testing.T) {
 	}
 }
 
-func TestLegacyJSONRPCHistoricalHandlersUseArchiveBackends(t *testing.T) {
-	file := parseJSONRPCSource(t, "api.go")
-	expected := map[string][]string{
-		"ethCall":         {"Call", "CallAt"},
-		"ethEstimateGas":  {"EstimateGas", "EstimateGasAt"},
-		"ethGetBalance":   {"GetBalance", "GetBalanceAt"},
-		"ethGetCode":      {"GetCode", "GetCodeAt"},
-		"ethGetStorageAt": {"GetStorageAt", "GetStorageAtBlock"},
-	}
-
-	actual := make(map[string][]string)
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Body == nil || !isJSONRPCReceiverMethod(fn, "*API") {
-			continue
-		}
-		if _, ok := expected[fn.Name.Name]; !ok {
-			continue
-		}
-		actual[fn.Name.Name] = archiveBackendCalls(fn.Body)
-	}
-
-	if diff := compareArchiveBackendCalls(expected, actual); diff != "" {
-		t.Fatalf("legacy JSON-RPC archive routing changed; audit live/archive backend calls and update this test:\n%s", diff)
-	}
-}
-
 func TestJSONRPCArchiveBackendMethodsAreOnlyDirectlyCalled(t *testing.T) {
 	var offenders []string
 	for _, sourceFile := range []string{"api.go", "ethapi.go"} {

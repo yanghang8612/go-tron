@@ -391,11 +391,6 @@ func unpackAny(typeURL string, value []byte) (proto.Message, error) {
 
 // --- Block / Transaction helpers ---
 
-// MarshalBlock converts a Block proto to JSON, adding blockID and txID fields.
-func MarshalBlock(msg proto.Message) ([]byte, error) {
-	return (tronJSON{}).marshalBlockBytes(msg)
-}
-
 // MarshalTransactionMap converts a Transaction proto to a TRON HTTP JSON map
 // (with txID, raw_data, raw_data_hex, and optional Base58 visible encoding).
 func MarshalTransactionMap(tx proto.Message, visible bool) map[string]any {
@@ -655,17 +650,6 @@ func encodeOrderedProposalCreateContract(owner common.Address, params []orderedI
 		out = protowire.AppendBytes(out, eb)
 	}
 	return out
-}
-
-// MarshalBroadcastResult creates a java-tron compatible broadcast response.
-// Mirrors BroadcastServlet.java:58-61 (JsonFormat.printToString(Return, visible)
-// + txid): proto3 omits default result=false on failure and default code=SUCCESS
-// / empty message on success.
-func MarshalBroadcastResult(success bool, txID string, errMsg string) ([]byte, error) {
-	if success {
-		return marshalBroadcastResultVisible(true, txID, "", "", false)
-	}
-	return marshalBroadcastResultVisible(false, txID, "OTHER_ERROR", errMsg, false)
 }
 
 func marshalBroadcastResultVisible(success bool, txID string, code string, errMsg string, visible bool) ([]byte, error) {
