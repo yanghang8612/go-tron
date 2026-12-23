@@ -15,6 +15,11 @@ import (
 	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
+// DefaultStateChangeIndexPruneIntervalBlocks aligns derived-index sweeps with
+// HistoryColdDefaultPruneWindow (65,536 blocks, ~2.3 days) so hot posting and
+// directory debt drains regularly without excessive live-tip churn.
+const DefaultStateChangeIndexPruneIntervalBlocks uint64 = 65_536
+
 // PostingPruneBoundary is a process-local permission from a successful cold-
 // covered hot prune. The proof is captured before pruning, not rebound to the
 // current chain when a later posting chunk happens to run.

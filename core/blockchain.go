@@ -1315,38 +1315,22 @@ func (bc *BlockChain) insertBlocksLocked(blocks []*types.Block, hooks ...StagePr
 	if len(hooks) > 0 {
 		hook = hooks[0]
 	}
-	return bc.insertBlocksLockedModeWithOptions(blocks, false, hook, false)
+	return bc.insertBlocksLockedWithOptions(blocks, hook, false)
 }
 
-// insertBlocksLockedMode is insertBlocksLocked plus the offline stored-replay
-// policy. Stored replay rebuilds mutable state from canonical bodies that
-// ResetMutableState deliberately preserved, so it can skip staging and
-// durably rewriting those bodies. Callers must hold bc.chainmu.
-func (bc *BlockChain) insertBlocksLockedMode(blocks []*types.Block, storedReplay bool) (err error) {
-	return bc.insertBlocksLockedModeWithOptions(blocks, storedReplay, nil, false)
-}
-
-func (bc *BlockChain) insertBlocksLockedSyncMode(blocks []*types.Block, storedReplay bool) (err error) {
-	return bc.insertBlocksLockedInternal(blocks, storedReplay, nil, false, nil, true)
+func (bc *BlockChain) insertBlocksLockedSync(blocks []*types.Block) (err error) {
+	return bc.insertBlocksLockedInternal(blocks, nil, false, nil, true)
 }
 
 func (bc *BlockChain) insertBlocksLockedWithOptions(blocks []*types.Block, hook StageProgressHook, deferTransactionLookup bool) (err error) {
-	return bc.insertBlocksLockedInternal(blocks, false, hook, deferTransactionLookup, nil, false)
-}
-
-func (bc *BlockChain) insertBlocksLockedModeWithOptions(blocks []*types.Block, storedReplay bool, hook StageProgressHook, deferTransactionLookup bool) (err error) {
-	return bc.insertBlocksLockedInternal(blocks, storedReplay, hook, deferTransactionLookup, nil, false)
+	return bc.insertBlocksLockedInternal(blocks, hook, deferTransactionLookup, nil, false)
 }
 
 func (bc *BlockChain) insertBlocksLockedWithOptionsPrewarmed(blocks []*types.Block, hook StageProgressHook, deferTransactionLookup bool, prewarm *SignaturePrewarmRun) (err error) {
-	return bc.insertBlocksLockedInternal(blocks, false, hook, deferTransactionLookup, prewarm, false)
+	return bc.insertBlocksLockedInternal(blocks, hook, deferTransactionLookup, prewarm, false)
 }
 
-func (bc *BlockChain) insertBlocksLockedInternal(blocks []*types.Block, storedReplay bool, hook StageProgressHook, deferTransactionLookup bool, prewarm *SignaturePrewarmRun, forceSync bool) (err error) {
-	// The Erigon-aligned layout supports one fresh canonical format. Historical
-	// replay therefore follows the normal writer path instead of branching into
-	// the retired freezer-v2/immutable-index compatibility path.
-	_ = storedReplay
+func (bc *BlockChain) insertBlocksLockedInternal(blocks []*types.Block, hook StageProgressHook, deferTransactionLookup bool, prewarm *SignaturePrewarmRun, forceSync bool) (err error) {
 	if deferTransactionLookup && bc.config != nil && bc.config.HistoryEnabled {
 		if err := bc.ensureStateHistoryIndexStageLocked(); err != nil {
 			return err

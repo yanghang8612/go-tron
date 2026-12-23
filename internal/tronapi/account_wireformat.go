@@ -47,7 +47,3 @@ func slotToMilliseconds(v int64) int64 {
 	}
 	return v
 }
-
-func wireSortFrozenV2(acc *corepb.Account) *corepb.Account {
-	return WireFormatAccount(acc)
-}

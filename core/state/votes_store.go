@@ -21,8 +21,8 @@ import (
 // folds the old/new deltas into the witness vote counts, then clears the whole
 // store. The following logical rows live in the domain:
 //
-//   - votesStoreKey(voter): one versioned native corepb.Votes-shaped record per
-//     voter. Legacy flat/rooted protobuf bytes remain read-compatible.
+//   - votesStoreKey(voter): one versioned native statecodec corepb.Votes-shaped
+//     record per voter.
 //   - count, bounded ordered pages, and membership rows for this epoch.
 //
 // All index rows use the same journal/history/MuHash lifecycle as vote records.

@@ -48,15 +48,9 @@ func stateDomainHistoryConfig() (snapshots.DomainCfg, error) {
 //
 // blockNum >= currentHead short-circuits to a live read.
 //
-// Implementations:
+// Implementation:
 //
-//   - LiveStateHistoryReader (this file) — no-op fallback for nodes built
-//     with HistoryEnabled=false. It IGNORES blockNum and returns the LIVE
-//     state. Kept for internal callers that explicitly want best-effort live
-//     reads; production archive RPCs return an explicit error when temporal
-//     history is unavailable.
-//
-//   - PersistentHistoryReader — the archive-mode implementation. Rolls flat
+//   - PersistentHistoryReader — the archive/snap implementation. Rolls flat
 //     latest-domain rows back with StateDomainChange history until the state
 //     matches end-of-blockNum.
 //
@@ -106,81 +100,8 @@ type LiveContractStateReader interface {
 	GetStateStrict(addr tcommon.Address, slot tcommon.Hash) (tcommon.Hash, error)
 }
 
-// LiveStateHistoryReader is the no-op fallback. It IGNORES blockNum and
-// returns the live state for every query. Used by RPC handlers on nodes
-// that explicitly choose best-effort current-state answers instead of strict
-// archive semantics.
-//
-// Backed by a LiveAccountReader (for accounts) plus optional live contract
-// reads. Without a live contract reader, CodeAt degrades to nil because the
-// content-addressed code domain is keyed by hash, not by address.
-type LiveStateHistoryReader struct {
-	db   ethdb.KeyValueReader
-	live LiveAccountReader
-}
-
-// NewLiveStateHistoryReader wraps a (disk KV reader, live-account reader)
-// pair as a HistoryReader that returns live state for any block. `db` serves
-// storage from flat latest account-KV when no live contract reader exists;
-// `live` resolves accounts and contract code via the current StateDB view.
-//
-// `live` may be nil — in that case `AccountAt` returns nil (degraded
-// "no account exists" semantics) but storage reads continue to function.
-// Contract code returns nil without a live contract reader. This is the same
-// nil tolerance as PersistentHistoryReader so
-// the two readers share an interface contract.
-//
-// Parameter order is (db, live) to match NewPersistentHistoryReader and
-// keep call sites consistent across both reader types.
-func NewLiveStateHistoryReader(db ethdb.KeyValueReader, live LiveAccountReader) *LiveStateHistoryReader {
-	return &LiveStateHistoryReader{db: db, live: live}
-}
-
-// AccountAt returns the live account at addr; blockNum is ignored.
-func (r *LiveStateHistoryReader) AccountAt(addr tcommon.Address, _ uint64) (*types.Account, error) {
-	if r.live == nil {
-		return nil, nil
-	}
-	return r.live.GetAccount(addr), nil
-}
-
-// StorageAt returns the live storage slot value for (addr, slot);
-// blockNum is ignored. Slot values are stored as raw bytes with leading
-// zeros trimmed by the contract writer — we right-align into a Hash.
-func (r *LiveStateHistoryReader) StorageAt(addr tcommon.Address, slot tcommon.Hash, _ uint64) (tcommon.Hash, error) {
-	if live, ok := r.live.(LiveContractStateReader); ok {
-		return live.GetStateStrict(addr, slot)
-	}
-	if live, ok := r.live.(LiveContractReader); ok {
-		return live.GetState(addr, slot), nil
-	}
-	return readFlatStorageLatest(r.db, addr, slot)
-}
-
-// CodeAt returns the live contract bytecode at addr; blockNum is ignored.
-func (r *LiveStateHistoryReader) CodeAt(addr tcommon.Address, _ uint64) ([]byte, error) {
-	if live, ok := r.live.(LiveContractCodeReader); ok {
-		code, err := live.GetCodeStrict(addr)
-		if err != nil || len(code) == 0 {
-			return nil, err
-		}
-		return append([]byte(nil), code...), nil
-	}
-	if live, ok := r.live.(LiveContractReader); ok {
-		code := live.GetCode(addr)
-		if len(code) == 0 {
-			return nil, nil
-		}
-		return append([]byte(nil), code...), nil
-	}
-	return nil, nil
-}
-
-// Compile-time interface checks.
-var (
-	_ HistoryReader = (*LiveStateHistoryReader)(nil)
-	_ HistoryReader = (*PersistentHistoryReader)(nil)
-)
+// Compile-time interface check.
+var _ HistoryReader = (*PersistentHistoryReader)(nil)
 
 // PersistentHistoryReader reconstructs historical state from flat temporal
 // StateDomainChange rows. It rolls physical latest-domain values back from the

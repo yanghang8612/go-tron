@@ -42,7 +42,7 @@ var (
 )
 
 // Semantic returns the semantic version string without a leading "v"
-// (e.g. "0.9.0-rc.1" or "1.0.0").
+// (e.g. "0.9.0-rc.2" or "1.0.0").
 func Semantic() string {
 	v := fmt.Sprintf("%d.%d.%d", VersionMajor, VersionMinor, VersionPatch)
 	if VersionMeta != "" {
@@ -62,7 +62,7 @@ func ShortCommit() string {
 }
 
 // WithCommit returns the semantic version suffixed with the short git commit
-// when available (e.g. "0.9.0-rc.1" or "0.9.0-rc.1-b26c7dbd").
+// when available (e.g. "0.9.0-rc.2" or "0.9.0-rc.2-b26c7dbd").
 func WithCommit() string {
 	v := Semantic()
 	if c := ShortCommit(); c != "" {
@@ -72,8 +72,8 @@ func WithCommit() string {
 }
 
 // ClientCodeVersion returns a java-tron-distinguishable client version tag for
-// HTTP/gRPC NodeInfo and operator diagnostics (e.g. "go-tron/v0.9.0-rc.1" or
-// "go-tron/v0.9.0-rc.1-b26c7dbd").
+// HTTP/gRPC NodeInfo and operator diagnostics (e.g. "go-tron/v0.9.0-rc.2" or
+// "go-tron/v0.9.0-rc.2-b26c7dbd").
 func ClientCodeVersion() string {
 	return fmt.Sprintf("%s/v%s", ClientName, WithCommit())
 }
@@ -81,7 +81,7 @@ func ClientCodeVersion() string {
 // Web3ClientVersion returns the standard 4-segment JSON-RPC web3_clientVersion
 // string following the go-ethereum / Erigon / java-tron convention:
 //
-//	go-tron/v0.9.0-rc.1[-<commit>]/<goos>-<goarch>/<goVersion>
+//	go-tron/v0.9.0-rc.2[-<commit>]/<goos>-<goarch>/<goVersion>
 //
 // This unambiguously distinguishes go-tron from java-tron ("TRON/v4.8.x/...").
 func Web3ClientVersion() string {

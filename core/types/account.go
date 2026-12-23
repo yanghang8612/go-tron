@@ -777,35 +777,6 @@ func (a *Account) Marshal() ([]byte, error) {
 	return data, nil
 }
 
-// MarshalStorageCore serializes the v3 account-latest core without the split
-// TRC10 maps, Owner/Witness/Active permissions, votes, Stake V1/V2 fields,
-// frozen supply, and AccountResource persisted in account-local KV domains.
-func (a *Account) MarshalStorageCore() ([]byte, error) {
-	data, err := marshalAccountStorageCore(a.pb, int(a.marshalSizeHint.Load()))
-	if err != nil {
-		return nil, err
-	}
-	return data, nil
-}
-
-// StorageCoreSize returns the exact protobuf size of MarshalStorageCore
-// without allocating its encoded byte slice.
-func (a *Account) StorageCoreSize() int {
-	if a == nil || a.pb == nil {
-		return 0
-	}
-	return accountStorageCoreSize(a.pb)
-}
-
-// AppendStorageCore appends the deterministic v3 account-latest protobuf core
-// directly to dst. It is byte-identical to MarshalStorageCore.
-func (a *Account) AppendStorageCore(dst []byte) ([]byte, error) {
-	if a == nil || a.pb == nil {
-		return dst, nil
-	}
-	return appendAccountStorageCore(dst, a.pb)
-}
-
 func UnmarshalAccount(data []byte, owner ...common.Address) (*Account, error) {
 	if IsAccountStorageCoreV4(data) {
 		return UnmarshalAccountStorageCoreV4(data, owner...)

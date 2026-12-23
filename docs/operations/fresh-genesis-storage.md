@@ -18,14 +18,17 @@ snapshot layouts.
   covered by an authenticated event-log segment. Reads reconstruct and verify
   block hash, transaction hash, transaction ordinal, global log ordinal, log
   count, address and topic widths before returning the public protobuf.
-- Event logs use the `gtevlg4` main segment and `gtevlx2` external lookup
-  sidecar. Topics are dictionary IDs in the payload, and lookup keys/postings
-  use front coding plus delta varints.
-- State history V7 uses 128 KiB seekable Zstandard pages with key-oriented
-  history/accessor/posting files.
+- Event logs use the `gtevlg8` main segment (txDict-free, hydrating `txHash`
+  on demand from `ancient/v2/bodies`) with `gtevlx3` split-block Bloom external
+  index sidecars and `gtevli5` unified 32-byte topic lookup dictionaries.
+- State history uses key-clustered `gtkcseg1` (V7) segments paired with
+  self-indexed `gtsdckv1` (V13) accessors (zero standalone `.idx` files) and
+  Compact Routing V2 (`GTSTRT02` / `GTAUXR02` / `GTACRT03`).
+- Ancient `tx-index` uses V4 (`gtxi0001` v4, 48-bit Elias-Fano sorted suffix
+  compression).
 
-Event-log V3/V1 data is intentionally rejected. Do not deploy this profile on
-an existing snapshot directory. Stop the node, move or remove the exact data
+Legacy event-log V3/V1 data is rejected. Do not deploy this profile on an
+incompatible snapshot directory. Stop the node, move or remove the exact data
 directory, and sync from genesis.
 
 ## Retention and publication ordering

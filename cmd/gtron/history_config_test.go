@@ -395,31 +395,6 @@ func TestShouldEnableDomainStatePruner(t *testing.T) {
 	}
 }
 
-func TestShouldEnableChainFreezerSnapshotBuilder(t *testing.T) {
-	for _, tc := range []struct {
-		name             string
-		mode             string
-		ancientAvailable bool
-		freezerEnabled   bool
-		want             bool
-	}{
-		{name: "minimal uses direct block expiry without cold chain snapshots", mode: params.HistoryModeMinimal, ancientAvailable: true, freezerEnabled: true},
-		{name: "minimal without ancient", mode: params.HistoryModeMinimal, freezerEnabled: true},
-		{name: "minimal freezer disabled", mode: params.HistoryModeMinimal, ancientAvailable: true},
-		{name: "full uses direct block expiry without cold chain snapshots", mode: params.HistoryModeFull, ancientAvailable: true, freezerEnabled: true},
-		{name: "snap retains local ancient", mode: params.HistoryModeSnap, ancientAvailable: true, freezerEnabled: true},
-		{name: "blocks retains local ancient", mode: params.HistoryModeBlocks, ancientAvailable: true, freezerEnabled: true},
-		{name: "archive retains local ancient", mode: params.HistoryModeArchive, ancientAvailable: true, freezerEnabled: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := &params.ChainConfig{HistoryMode: tc.mode}
-			if got := shouldEnableChainFreezerSnapshotBuilder(cfg, tc.ancientAvailable, tc.freezerEnabled); got != tc.want {
-				t.Fatalf("shouldEnableChainFreezerSnapshotBuilder(%q, ancient=%v, freezer=%v) = %v, want %v", tc.mode, tc.ancientAvailable, tc.freezerEnabled, got, tc.want)
-			}
-		})
-	}
-}
-
 func TestShouldDeferColdSnapshotHistoryWhileSyncing(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -547,23 +522,6 @@ func TestShouldEnableChainLookupPruner(t *testing.T) {
 	}
 }
 
-func TestShouldEnableChainFreezerTailPruner(t *testing.T) {
-	for _, mode := range []string{
-		params.HistoryModeFull,
-		params.HistoryModeBlocks,
-		params.HistoryModeMinimal,
-		params.HistoryModeSnap,
-		params.HistoryModeArchive,
-	} {
-		t.Run(mode, func(t *testing.T) {
-			cfg := &params.ChainConfig{HistoryMode: mode, HistoryEnabled: true}
-			if got := shouldEnableChainFreezerTailPruner(cfg); got {
-				t.Fatalf("shouldEnableChainFreezerTailPruner(%q) = true, want false (replaced by BlockExpiryWindow)", mode)
-			}
-		})
-	}
-}
-
 func TestBlockExpiryWindowByMode(t *testing.T) {
 	tests := []struct {
 		name string
@@ -603,22 +561,6 @@ func TestDisableStateHistoryIndexExpiryGuard(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := disableStateHistoryIndexExpiryGuard(tt.cfg); got != tt.want {
 				t.Fatalf("disableStateHistoryIndexExpiryGuard = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestValidateAncientV2PruneMode(t *testing.T) {
-	for _, mode := range []string{
-		params.HistoryModeArchive,
-		params.HistoryModeFull,
-		params.HistoryModeBlocks,
-		params.HistoryModeMinimal,
-		params.HistoryModeSnap,
-	} {
-		t.Run(mode, func(t *testing.T) {
-			if err := validateAncientV2PruneMode(&params.ChainConfig{HistoryMode: mode}, 65_536); err != nil {
-				t.Fatalf("validateAncientV2PruneMode(%q): %v", mode, err)
 			}
 		})
 	}

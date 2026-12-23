@@ -103,7 +103,7 @@ func TestAccountStorageCoreV4RejectsPresentDefaultValuesAndEnumAlias(t *testing.
 func TestAccountStorageCoreV4SparseOverheadIsBounded(t *testing.T) {
 	pb := &corepb.Account{Address: bytes.Repeat([]byte{0x41}, 21), Balance: 1_000_000}
 	account := NewAccountFromPB(pb)
-	legacy, err := account.MarshalStorageCore()
+	pbBytes, err := account.Marshal()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,8 +113,8 @@ func TestAccountStorageCoreV4SparseOverheadIsBounded(t *testing.T) {
 	}
 	// Magic/version/bitmap intentionally cost nine bytes. The sparse codec must
 	// not regress to a fixed-width record for ordinary accounts.
-	if len(native) > len(legacy)+10 {
-		t.Fatalf("sparse native size = %d, legacy protobuf = %d", len(native), len(legacy))
+	if len(native) > len(pbBytes)+10 {
+		t.Fatalf("sparse native size = %d, protobuf = %d", len(native), len(pbBytes))
 	}
 }
 

@@ -84,8 +84,8 @@ flowchart TB
     subgraph Storage["Four-Tier Hot / Cold Storage (datadir)"]
         Hot["1. chaindata/ (Hot Pebble: latest state, MuHash HEAD, recent blocks)"]
         Hist["2. history/ (Hot History Pebble: changesets, postings, tx-range)"]
-        Cold["3. state-snapshots/ (Immutable Cold State, Routing Indexes, Event-Log V6)"]
-        Anc["4. ancient/ (Freezer V2: Zstd-dict 65,536-block bodies, receipts, tx-index)"]
+        Cold["3. state-snapshots/ (Immutable Cold History V7+V13, Compact Routing V2, Event-Log V8)"]
+        Anc["4. ancient/ (Freezer V2: Zstd-dict 65,536-block bodies, receipts, tx-index V4)"]
     end
 
     State --> Hot
@@ -160,7 +160,6 @@ docker run -d --name gtron-mainnet \
   --datadir /data \
   --prune.mode snap \
   --sync.async-commit \
-  --exec.parallel-transfers \
   --db.cache 12288 \
   --db.handles 8192
 ```
@@ -224,7 +223,6 @@ GOMEMLIMIT=8GiB ./build/bin/gtron \
   --datadir /var/lib/gtron/mainnet \
   --prune.mode snap \
   --sync.async-commit \
-  --exec.parallel-transfers \
   --db.cache 12288 \
   --db.handles 8192 \
   --metrics --metrics.addr 127.0.0.1 --metrics.port 6071
@@ -354,7 +352,6 @@ gtron snapshot sync --datadir <dir> --snapshot.fetch.mode snap        # Selectiv
 gtron snapshot build-latest --datadir <dir>                           # Build certified latest-state snapshot segments offline
 gtron snapshot verify --datadir <dir>       # Cryptographically verify local snapshot integrity
 gtron snapshot publish-catalog --datadir <dir>
-gtron snapshot compact-event-logs --datadir <dir>
 
 # Safe offline rewind (uses inverse deltas; never drops to genesis when guarded)
 gtron --datadir <dir> \

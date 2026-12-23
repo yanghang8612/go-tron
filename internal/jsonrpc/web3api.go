@@ -7,8 +7,7 @@ import (
 )
 
 // Web3API implements the "web3" JSON-RPC namespace on the reflection-based
-// internal/rpc framework. It is the migration target for the hand-rolled
-// web3_* arms of api.go's dispatch switch (jsonrpc-reflection Slice 3).
+// internal/rpc framework.
 //
 // The framework maps method names by reflection: an exported method M on a
 // service registered under name "web3" is invoked as web3_<m>, where <m> is M

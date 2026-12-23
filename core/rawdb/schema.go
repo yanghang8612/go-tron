@@ -1114,18 +1114,6 @@ func contractStateKey(addr []byte) []byte {
 	return append(append([]byte{}, contractStatePrefix...), addr...)
 }
 
-// accountAssetKey builds an account-asset lookup key. Mirrors java-tron's
-// AccountAssetStore key layout: owner address (21B) concatenated with the
-// asset's tokenID, big-endian 8-byte. Value is the int64 balance.
-func accountAssetKey(owner []byte, tokenID int64) []byte {
-	k := make([]byte, 0, len(accountAssetPrefix)+len(owner)+8)
-	k = append(k, accountAssetPrefix...)
-	k = append(k, owner...)
-	var tb [8]byte
-	binary.BigEndian.PutUint64(tb[:], uint64(tokenID))
-	return append(k, tb[:]...)
-}
-
 // accountTraceKey builds an account-trace key: prefix || owner (21B) ||
 // (blockNum XOR Long.MAX_VALUE) big-endian 8B. The XOR inverts numeric
 // ordering so a lexicographic iterator walks newest-first, matching

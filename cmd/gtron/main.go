@@ -559,10 +559,6 @@ var (
 		Usage: "Pebble read cache size in MiB",
 		Value: 256,
 	}
-	historyStagingFlag = &cli.BoolFlag{
-		Name:  "history.staging",
-		Usage: "Initialize a fresh chain with separate history staging; migrated nodes auto-enable from the reader marker",
-	}
 	dbHandlesFlag = &cli.IntFlag{
 		Name:  "db.handles",
 		Usage: "Maximum number of Pebble files to keep open",
@@ -1323,12 +1319,6 @@ func gtron(ctx *cli.Context) error {
 	freezerCfg.ExternalizeV2ReceiptLogs = chainConfig.EffectiveHistoryMode() == params.HistoryModeSnap && chainConfig.HistoryEnabled
 	freezerCfg.BlockExpiryWindow = blockExpiryWindow(chainConfig)
 	freezerCfg.DisableStateHistoryIndexExpiryGuard = disableStateHistoryIndexExpiryGuard(chainConfig)
-	if ancientStore != nil {
-		if err := validateAncientV2PruneMode(chainConfig, ancientStore.V2Coverage()); err != nil {
-			closeStores()
-			return err
-		}
-	}
 	snapshotCatalogSigningKey, snapshotCatalogSigningEnabled, err := runtimeSnapshotCatalogSigningKey(ctx)
 	if err != nil {
 		closeStores()
@@ -1890,18 +1880,6 @@ func gtron(ctx *cli.Context) error {
 		return !historyResources.enginePressure().HardLimitReached(time.Now())
 	})
 	var domainLifecycle *statepruning.SnapshotLifecycle
-	var chainFreezerSnapshotBuild statepruning.ChainFreezerBuildFunc
-	if shouldEnableChainFreezerSnapshotBuilder(chainConfig, ancientStore != nil, freezerCfg.Enabled) {
-		chainFreezerSnapshotBuild = func() (statesnapshots.ChainFreezerSnapshotPassResult, error) {
-			return statesnapshots.BuildChainFreezerSnapshotPass(ancientStore, bc.ChainDB(), statesnapshots.ChainFreezerSnapshotConfig{
-				Dir:               stateSnapshotDir,
-				BuildEventLogs:    true,
-				EventLogVersion:   eventLogVersion,
-				HeavyWorkGate:     heavyWorkGate,
-				VerificationCache: chainFreezerVerificationCache,
-			})
-		}
-	}
 	if shouldEnableDomainStatePruner(chainConfig) {
 		prunePolicy := domainStatePrunePolicy(chainConfig, domainStateReorgWindow)
 		maxDeferredHistoryBlocks := maxDeferredColdHistoryBlocks(prunePolicy.HistoryWindow)
@@ -2044,7 +2022,6 @@ func gtron(ctx *cli.Context) error {
 				MaxSyncLag:                      domainStatePrunerMaxSyncLag(chainConfig, prunePolicy),
 				DeferStateCodePruneWhileSyncing: prunePolicy.Mode == statepruning.ModeSnap,
 			},
-			ChainFreezerBuild:     chainFreezerSnapshotBuild,
 			ChainLookupPrune:      chainLookupPrune,
 			SectionBloomPrune:     sectionBloomPrune,
 			BalanceTracePrune:     balanceTracePrune,
@@ -2114,7 +2091,6 @@ func gtron(ctx *cli.Context) error {
 			"dir", stateSnapshotDir)
 		nodeLog.Debug("State lifecycle policy details",
 			"readerFirstHold", historyReadersOnly,
-			"chainFreezerBuild", chainFreezerSnapshotBuild != nil,
 			"chainLookupPrune", chainLookupPrune != nil,
 			"sectionBloomPrune", sectionBloomPrune != nil,
 			"balanceTracePrune", balanceTracePrune != nil,
@@ -2190,27 +2166,6 @@ func gtron(ctx *cli.Context) error {
 		}))
 		nodeLog.Debug("Retired snapshot segment prune enabled",
 			"mode", chainConfig.EffectiveHistoryMode(),
-			"dir", stateSnapshotDir)
-	}
-	if ancientStore != nil && shouldEnableChainFreezerTailPruner(chainConfig) {
-		retainBlocks := statesnapshots.EffectiveChainFreezerTailRetainBlocks(chainConfig.EffectiveHistoryPruneWindow())
-		chainFreezerTailLifecycle := statesnapshots.NewChainFreezerTailPruneLifecycle(bc.ChainDB(), ancientStore, stateSnapshotManager, statesnapshots.ChainFreezerTailPruneLifecycleConfig{
-			RetainBlocks:  retainBlocks,
-			HeavyWorkGate: heavyWorkGate,
-			HeadBlock: func() uint64 {
-				if head := bc.CurrentBlock(); head != nil {
-					return head.Number()
-				}
-				return 0
-			},
-		})
-		stack.RegisterLifecycle(chainFreezerTailLifecycle)
-		if domainLifecycle != nil {
-			domainLifecycle.AddPassCompleteHook(chainFreezerTailLifecycle.RequestPass)
-		}
-		nodeLog.Debug("Chain freezer tail prune enabled",
-			"mode", chainConfig.EffectiveHistoryMode(),
-			"retainBlocks", retainBlocks,
 			"dir", stateSnapshotDir)
 	}
 

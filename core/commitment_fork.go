@@ -164,7 +164,7 @@ func (bc *BlockChain) replayForkLCALocked(target *types.Block, expectedRoot [32]
 			}
 			blocks = append(blocks, b)
 		}
-		if err = bc.insertBlocksLockedSyncMode(blocks, true); err != nil {
+		if err = bc.insertBlocksLockedSync(blocks); err != nil {
 			return err
 		}
 		start = end + 1

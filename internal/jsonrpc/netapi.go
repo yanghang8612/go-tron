@@ -3,13 +3,9 @@ package jsonrpc
 import "fmt"
 
 // NetAPI implements the "net" JSON-RPC namespace on the reflection-based
-// internal/rpc framework. It is the migration target for the net_* arms of
-// api.go's dispatch switch (jsonrpc-reflection). Method names map by the
-// framework's reflection rule (first letter lowered): Version -> net_version,
-// Listening -> net_listening, PeerCount -> net_peerCount.
-//
-// Each method mirrors the legacy handler in api.go byte-for-byte so the cutover
-// is zero-diff against the frozen jsonrpc-corpus.
+// internal/rpc framework. Method names map by the framework's reflection rule
+// (first letter lowered): Version -> net_version, Listening -> net_listening,
+// PeerCount -> net_peerCount.
 type NetAPI struct {
 	backend Backend
 }

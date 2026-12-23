@@ -201,7 +201,7 @@ func (bc *BlockChain) insertStoredBlocks(blocks []*types.Block) error {
 	if bc.closed.Load() {
 		return ErrBlockChainClosed
 	}
-	return bc.insertBlocksLockedMode(blocks, true)
+	return bc.insertBlocksLocked(blocks)
 }
 
 // RestartSyncFromHeight rewinds the local materialized state to height and

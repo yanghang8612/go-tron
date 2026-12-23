@@ -11,7 +11,7 @@ Production operator runbooks, storage lifecycle guides, and observability refere
 - [history-staging-operations.md](operations/history-staging-operations.md) & [history-staging-apply-upgrade.md](operations/history-staging-apply-upgrade.md) — Dedicated history staging store setup and controlled upgrades.
 - [sync-stall-runbook.md](operations/sync-stall-runbook.md) — Diagnosing and recovering from P2P or import sync stalls.
 - [etl-collector.md](operations/etl-collector.md) — External-sort ETL collector architecture and tuning.
-- [compact-state-format-v2.md](operations/compact-state-format-v2.md), [event-log-v3.md](operations/event-log-v3.md), & [erigon-storage-benchmark.md](operations/erigon-storage-benchmark.md) — Compact storage encoding formats and storage benchmarks.
+- [compact-state-format-v2.md](operations/compact-state-format-v2.md) & [erigon-storage-benchmark.md](operations/erigon-storage-benchmark.md) — Compact storage encoding formats and storage benchmarks.
 
 ## Protocol Compatibility & Audits (`docs/compatibility/`)
 

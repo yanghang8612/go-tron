@@ -150,20 +150,13 @@ func parseCallValue(s string) (int64, error) {
 }
 
 // EthAPI implements the "eth" JSON-RPC namespace on the reflection-based
-// internal/rpc framework. It is the migration target for the eth_* arms of
-// api.go's dispatch switch (jsonrpc-reflection).
-//
-// Covered so far: the no-parameter methods, param-bearing account readers,
-// eth_call/estimateGas, block/tx/receipt readers, eth_getLogs, and filter
-// methods, all of which migrate zero-diff against the frozen jsonrpc-corpus
-// except where the legacy double-hex-hash bug was intentionally corrected.
+// internal/rpc framework (chain/account queries, eth_call/estimateGas,
+// block/tx/receipt readers, eth_getLogs, and filters).
 //
 // Method names map by the framework's reflection rule (first letter lowered):
 // ChainId -> eth_chainId, GetBalance -> eth_getBalance, etc. Param-bearing
-// methods take string arguments and parse them exactly as the legacy handlers
-// did (common.FromHex etc.), with a trailing *string block tag that the
-// framework leaves nil when the caller omits it — mirroring the legacy
-// resolveBlockArg "default to latest" behavior.
+// methods take string arguments (parsed via common.FromHex etc.), with a
+// trailing *string block tag that defaults to latest when omitted.
 type EthAPI struct {
 	backend          Backend
 	miningInfo       MiningInfoBackend

@@ -216,28 +216,6 @@ func disableStateHistoryIndexExpiryGuard(cfg *params.ChainConfig) bool {
 	return cfg != nil && !cfg.HistoryEnabled
 }
 
-// shouldEnableChainFreezerTailPruner returns false now that Erigon 3.5-aligned
-// full and minimal modes expire historical blocks directly via the chain
-// freezer's BlockExpiryWindow without requiring cold chain-freezer snapshots.
-func shouldEnableChainFreezerTailPruner(cfg *params.ChainConfig) bool {
-	return false
-}
-
-// validateAncientV2PruneMode validates local Ancient V2 compatibility with the
-// configured prune mode. Both full and minimal modes natively expire V2
-// segments (and skip V2 compression for already-expired catch-up ranges).
-func validateAncientV2PruneMode(cfg *params.ChainConfig, coverage uint64) error {
-	return nil
-}
-
-// shouldEnableChainFreezerSnapshotBuilder returns false because no runtime
-// mode needs duplicate cold chain-freezer snapshots: blocks/snap/archive retain
-// complete local ancient history, while full and minimal permanently expire
-// blocks outside their rolling window via BlockExpiryWindow.
-func shouldEnableChainFreezerSnapshotBuilder(cfg *params.ChainConfig, ancientAvailable, freezerEnabled bool) bool {
-	return false
-}
-
 // shouldDeferColdSnapshotHistoryWhileSyncing lets cold-backed modes accumulate
 // a bounded hot-history backlog while deep sync owns the foreground. The cold
 // builder's MaxDeferredHistoryBlocks high-water mark forces accelerated passes
