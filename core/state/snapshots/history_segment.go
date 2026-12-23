@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1387,6 +1388,267 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 	return ctx.Err()
 }
 
+func historyChangeEarlier(a, b *rawdb.StateDomainChange) bool {
+	if a.TxNum != b.TxNum {
+		return a.TxNum < b.TxNum
+	}
+	if a.BlockNum != b.BlockNum {
+		return a.BlockNum < b.BlockNum
+	}
+	return a.Seq < b.Seq
+}
+
+func (m *Manager) orderedHistoryRefs(manifest *Manifest, fromTxNum, toTxNum uint64) []SegmentRef {
+	if table := manifestHistorySources(manifest); table != nil && table.sortedByTx {
+		lo, hi := table.txWindow(manifest, fromTxNum, toTxNum)
+		if lo >= hi {
+			return nil
+		}
+		refs := make([]SegmentRef, 0, hi-lo)
+		for i := lo; i < hi; i++ {
+			refs = append(refs, manifest.Segments[table.sources[i].row])
+		}
+		return refs
+	}
+	var refs []SegmentRef
+	for _, ref := range manifest.Segments {
+		if ref.Dataset != SegmentDatasetStateDomainChange || ref.Kind != SegmentHistory || ref.ToTxNum < fromTxNum || ref.FromTxNum > toTxNum {
+			continue
+		}
+		refs = append(refs, ref)
+	}
+	sort.Slice(refs, func(i, j int) bool {
+		if refs[i].FromTxNum != refs[j].FromTxNum {
+			return refs[i].FromTxNum < refs[j].FromTxNum
+		}
+		return refs[i].ToTxNum < refs[j].ToTxNum
+	})
+	return refs
+}
+
+// CoveredStateDomainChangeTxRange reports the highest txNum <= toTxNum such
+// that cold SegmentHistory segments contiguously cover [fromTxNum, coveredThrough]
+// with no gaps. Returns ok=false if the range has a gap at fromTxNum or no
+// cold history segments overlap.
+func (m *Manager) CoveredStateDomainChangeTxRange(fromTxNum, toTxNum uint64) (uint64, bool, error) {
+	if m == nil {
+		return 0, false, nil
+	}
+	if toTxNum < fromTxNum {
+		return 0, false, fmt.Errorf("snapshots: state-domain-change range [%d,%d] is inverted", fromTxNum, toTxNum)
+	}
+	manifest, err := m.currentManifest()
+	if err != nil || manifest == nil {
+		return 0, false, err
+	}
+	refs := m.orderedHistoryRefs(manifest, fromTxNum, toTxNum)
+	if len(refs) == 0 || refs[0].FromTxNum > fromTxNum {
+		return 0, false, nil
+	}
+	covered := refs[0].ToTxNum
+	for _, ref := range refs[1:] {
+		if covered >= toTxNum {
+			break
+		}
+		if covered != ^uint64(0) && ref.FromTxNum > covered+1 {
+			break
+		}
+		if ref.ToTxNum > covered {
+			covered = ref.ToTxNum
+		}
+	}
+	if covered > toTxNum {
+		covered = toTxNum
+	}
+	return covered, true, nil
+}
+
+// FindFirstStateDomainChangesByPrefix returns the earliest cold mutation in
+// [fromTxNum, toTxNum] for every distinct logical key under
+// (owner, generation, domain, logicalPrefix). Segments are walked in ascending
+// txNum order using ImmutableReadCache, opening .seg files lazily and skipping
+// any key already resolved by an earlier segment (existing.TxNum < ref.FromTxNum).
+func (m *Manager) FindFirstStateDomainChangesByPrefix(
+	ctx context.Context,
+	fromTxNum, toTxNum uint64,
+	owner common.Address,
+	generation uint64,
+	domain kvdomains.KVDomain,
+	logicalPrefix []byte,
+) (map[string]*rawdb.StateDomainChange, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		return nil, nil
+	}
+	if toTxNum < fromTxNum {
+		return nil, fmt.Errorf("snapshots: state-domain-change range [%d,%d] is inverted", fromTxNum, toTxNum)
+	}
+	if !kvdomains.IsRegistered(domain) {
+		return nil, fmt.Errorf("snapshots: unknown history KV domain %d", domain)
+	}
+	manifest, err := m.currentManifest()
+	if err != nil || manifest == nil {
+		return nil, err
+	}
+	refs := m.orderedHistoryRefs(manifest, fromTxNum, toTxNum)
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	const accessorKVHeaderLen = 1 + common.AccountIDLength + 8 + 2
+	lookupPrefix := stateDomainChangeBinaryAccessorLookupPrefix(owner, generation, domain, logicalPrefix)
+	var earliest map[string]*rawdb.StateDomainChange
+
+	immCache := m.getImmutableReadCache()
+	for _, ref := range refs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		segFrom := ref.FromTxNum
+		skipKey := func(accessorKey []byte) bool {
+			if earliest == nil || len(accessorKey) < accessorKVHeaderLen {
+				return false
+			}
+			existing, ok := earliest[string(accessorKey[accessorKVHeaderLen:])]
+			return ok && existing.TxNum < segFrom
+		}
+		if err := iterateStateDomainChangeHistoryByPrefixContext(
+			ctx, m.dir, immCache, manifest, ref, lookupPrefix, nil, fromTxNum, toTxNum, true, skipKey,
+			func(change *rawdb.StateDomainChange) (bool, error) {
+				if !stateDomainChangeMatchesAccessorPrefix(change, owner, generation, domain, logicalPrefix) {
+					return true, nil
+				}
+				if earliest == nil {
+					earliest = make(map[string]*rawdb.StateDomainChange)
+				}
+				k := string(change.Key)
+				if existing, ok := earliest[k]; ok && !historyChangeEarlier(change, existing) {
+					return false, nil
+				}
+				earliest[k] = cloneStateDomainChangeForSegment(change)
+				return false, nil
+			},
+		); err != nil {
+			return nil, err
+		}
+	}
+	return earliest, nil
+}
+
+// FindFirstStateDomainChangesByDomains returns the earliest cold mutation in
+// [fromTxNum, toTxNum] for every distinct logical key across a set of KV
+// domains for a fixed (owner, generation) in a single cached pass per segment.
+func (m *Manager) FindFirstStateDomainChangesByDomains(
+	ctx context.Context,
+	fromTxNum, toTxNum uint64,
+	owner common.Address,
+	generation uint64,
+	domains []kvdomains.KVDomain,
+) (map[kvdomains.KVDomain]map[string]*rawdb.StateDomainChange, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if m == nil || len(domains) == 0 {
+		return nil, nil
+	}
+	if toTxNum < fromTxNum {
+		return nil, fmt.Errorf("snapshots: state-domain-change range [%d,%d] is inverted", fromTxNum, toTxNum)
+	}
+	wantDomain := make(map[kvdomains.KVDomain]struct{}, len(domains))
+	for _, d := range domains {
+		if !kvdomains.IsRegistered(d) {
+			return nil, fmt.Errorf("snapshots: unknown history KV domain %d", d)
+		}
+		wantDomain[d] = struct{}{}
+	}
+	manifest, err := m.currentManifest()
+	if err != nil || manifest == nil {
+		return nil, err
+	}
+	refs := m.orderedHistoryRefs(manifest, fromTxNum, toTxNum)
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	const (
+		accessorDomainOffset = 1 + common.AccountIDLength + 8
+		accessorKVHeaderLen  = accessorDomainOffset + 2
+	)
+	lookupPrefix := stateDomainChangeBinaryAccessorDomainsPrefix(owner, generation, domains)
+	var cachedLegacyPrefixes [][]byte
+	legacyPrefixes := func() [][]byte {
+		if cachedLegacyPrefixes == nil {
+			cachedLegacyPrefixes = make([][]byte, 0, len(wantDomain))
+			for d := range wantDomain {
+				cachedLegacyPrefixes = append(cachedLegacyPrefixes, stateDomainChangeBinaryAccessorLookupPrefix(owner, generation, d, nil))
+			}
+		}
+		return cachedLegacyPrefixes
+	}
+	var earliest map[kvdomains.KVDomain]map[string]*rawdb.StateDomainChange
+
+	immCache := m.getImmutableReadCache()
+	for _, ref := range refs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		segFrom := ref.FromTxNum
+		skipKey := func(accessorKey []byte) bool {
+			if len(accessorKey) < accessorKVHeaderLen {
+				return false
+			}
+			d := kvdomains.KVDomain(binary.BigEndian.Uint16(accessorKey[accessorDomainOffset:accessorKVHeaderLen]))
+			if _, ok := wantDomain[d]; !ok {
+				return true
+			}
+			if earliest == nil {
+				return false
+			}
+			byKey := earliest[d]
+			if byKey == nil {
+				return false
+			}
+			existing, ok := byKey[string(accessorKey[accessorKVHeaderLen:])]
+			return ok && existing.TxNum < segFrom
+		}
+		if err := iterateStateDomainChangeHistoryByPrefixContext(
+			ctx, m.dir, immCache, manifest, ref, lookupPrefix, legacyPrefixes, fromTxNum, toTxNum, true, skipKey,
+			func(change *rawdb.StateDomainChange) (bool, error) {
+				if change == nil || change.FlatDomain != rawdb.StateFlatDomainKVLatest ||
+					change.Owner != owner || change.Generation != generation {
+					return true, nil
+				}
+				if _, ok := wantDomain[change.Domain]; !ok {
+					return true, nil
+				}
+				if earliest == nil {
+					earliest = make(map[kvdomains.KVDomain]map[string]*rawdb.StateDomainChange, len(wantDomain))
+				}
+				byKey := earliest[change.Domain]
+				if byKey == nil {
+					byKey = make(map[string]*rawdb.StateDomainChange)
+					earliest[change.Domain] = byKey
+				}
+				k := string(change.Key)
+				if existing, ok := byKey[k]; ok && !historyChangeEarlier(change, existing) {
+					return false, nil
+				}
+				byKey[k] = cloneStateDomainChangeForSegment(change)
+				return false, nil
+			},
+		); err != nil {
+			return nil, err
+		}
+	}
+	return earliest, nil
+}
+
 func (m *Manager) IterateStateDomainChangesByPrefix(fromTxNum, toTxNum uint64, owner common.Address, generation uint64, domain kvdomains.KVDomain, logicalPrefix []byte, fn func(*rawdb.StateDomainChange) (bool, error)) error {
 	if m == nil {
 		return nil
@@ -1405,12 +1667,10 @@ func (m *Manager) IterateStateDomainChangesByPrefix(fromTxNum, toTxNum uint64, o
 	match := func(change *rawdb.StateDomainChange) bool {
 		return stateDomainChangeMatchesAccessorPrefix(change, owner, generation, domain, logicalPrefix)
 	}
-	for _, ref := range manifest.Segments {
-		if ref.Dataset != SegmentDatasetStateDomainChange || ref.Kind != SegmentHistory || ref.ToTxNum < fromTxNum || ref.FromTxNum > toTxNum {
-			continue
-		}
+	immCache := m.getImmutableReadCache()
+	for _, ref := range m.orderedHistoryRefs(manifest, fromTxNum, toTxNum) {
 		stop := false
-		if err := iterateStateDomainChangeHistoryByPrefix(m.dir, manifest, ref, lookupPrefix, fromTxNum, toTxNum, func(change *rawdb.StateDomainChange) (bool, error) {
+		if err := iterateStateDomainChangeHistoryByPrefixContext(context.Background(), m.dir, immCache, manifest, ref, lookupPrefix, nil, fromTxNum, toTxNum, false, nil, func(change *rawdb.StateDomainChange) (bool, error) {
 			if !match(change) {
 				return true, nil
 			}
@@ -1734,17 +1994,45 @@ func iterateStateDomainChangeHistoryByKey(dir string, manifest *Manifest, ref Se
 }
 
 func iterateStateDomainChangeHistoryByPrefix(dir string, manifest *Manifest, ref SegmentRef, lookupPrefix []byte, fromTxNum, toTxNum uint64, fn func(*rawdb.StateDomainChange) (bool, error)) error {
+	return iterateStateDomainChangeHistoryByPrefixContext(context.Background(), dir, nil, manifest, ref, lookupPrefix, nil, fromTxNum, toTxNum, false, nil, fn)
+}
+
+func iterateStateDomainChangeHistoryByPrefixContext(
+	ctx context.Context,
+	dir string,
+	cache *ImmutableReadCache,
+	manifest *Manifest,
+	ref SegmentRef,
+	lookupPrefix []byte,
+	legacyDomainPrefixes func() [][]byte,
+	fromTxNum, toTxNum uint64,
+	firstOnlyPerKey bool,
+	skipAccessorKey func([]byte) bool,
+	fn func(*rawdb.StateDomainChange) (bool, error),
+) error {
 	cfg, ok := DefaultDomainRegistry().ConfigForRef(ref)
 	if !ok {
 		return fmt.Errorf("snapshots: no history config registered for %s", ref.normalizedDataset())
 	}
 	if isStateDomainChangeBinarySegmentPath(ref.Path) {
 		if accessorRef, ok := cfg.HistoryAccessorRef(manifest, ref); ok {
-			return iterateStateDomainChangeBinarySegmentByAccessorPrefixFile(dir, ref, accessorRef, lookupPrefix, fromTxNum, toTxNum, fn)
+			return iterateStateDomainChangeBinarySegmentByAccessorPrefixFileContext(
+				ctx, dir, cache, ref, accessorRef, lookupPrefix, legacyDomainPrefixes, fromTxNum, toTxNum, firstOnlyPerKey, skipAccessorKey, fn,
+			)
 		}
 		return fmt.Errorf("snapshots: binary state-domain-change history %q missing required accessor %q", ref.Path, cfg.HistoryAccessorPathFor(ref.Path))
 	}
-	return iterateStateDomainChangeHistoryRange(dir, manifest, ref, fromTxNum, toTxNum, fn)
+	emit := fn
+	if firstOnlyPerKey {
+		emit = func(change *rawdb.StateDomainChange) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			_, err := fn(change)
+			return err == nil, err
+		}
+	}
+	return iterateStateDomainChangeHistoryRange(dir, manifest, ref, fromTxNum, toTxNum, emit)
 }
 
 func stateDomainChangeMatchesAccessorLookup(change *rawdb.StateDomainChange, flatDomain rawdb.StateFlatDomain, owner common.Address, generation uint64, domain kvdomains.KVDomain, logicalKey []byte) bool {

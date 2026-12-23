@@ -1977,19 +1977,65 @@ func iterateHistoryKeyClusteredByAccessorPrefix(
 	fromTxNum, toTxNum uint64,
 	fn func(*rawdb.StateDomainChange) (bool, error),
 ) error {
+	return iterateHistoryKeyClusteredByAccessorPrefixLazyContext(
+		ctx,
+		func() (io.ReaderAt, uint64, error) { return segment, 0, nil },
+		accessor,
+		accessorSize,
+		lookupPrefix,
+		fromTxNum,
+		toTxNum,
+		false,
+		nil,
+		fn,
+	)
+}
+
+func iterateHistoryKeyClusteredByAccessorPrefixLazyContext(
+	ctx context.Context,
+	openSegment func() (io.ReaderAt, uint64, error),
+	accessor io.ReaderAt,
+	accessorSize uint64,
+	lookupPrefix []byte,
+	fromTxNum, toTxNum uint64,
+	firstOnlyPerKey bool,
+	skipAccessorKey func([]byte) bool,
+	fn func(*rawdb.StateDomainChange) (bool, error),
+) error {
+	if err := contextError(ctx); err != nil {
+		return err
+	}
 	h, err := decodeStateDomainChangeBinaryAccessorV13Header(accessor, accessorSize)
 	if err != nil {
 		return err
 	}
-	histReader, _ := segment.(*stateDomainChangeHistoryReader)
-	kc := unwrapHistoryKeyClusteredSegmentReader(segment)
-	if kc == nil {
-		return errors.New("snapshots: V13 accessor requires key-clustered V7 segment")
+	if h.keyCount == 0 || h.recordCount == 0 || toTxNum < h.fromTxNum || fromTxNum > h.toTxNum {
+		return nil
 	}
-	if kc.dictDigest != h.dictionaryDigest || kc.keyCount != h.keyCount || kc.header.count != h.recordCount {
-		return errors.New("snapshots: V7/V13 dictionary commitment or count mismatch")
-	}
-	if h.keyCount == 0 || toTxNum < h.fromTxNum || fromTxNum > h.toTxNum {
+
+	hydrateMinTx := coldHydrateMinTxNum(ctx)
+	hydrateBlock := hydrateMinTx == 0 || h.toTxNum >= hydrateMinTx
+
+	var (
+		kc         *historyKeyClusteredSegmentReader
+		histReader *stateDomainChangeHistoryReader
+	)
+	ensureSegment := func() error {
+		if kc != nil {
+			return nil
+		}
+		seg, _, err := openSegment()
+		if err != nil {
+			return err
+		}
+		histReader, _ = seg.(*stateDomainChangeHistoryReader)
+		kc = unwrapHistoryKeyClusteredSegmentReader(seg)
+		if kc == nil {
+			return errors.New("snapshots: V13 accessor requires key-clustered V7 segment")
+		}
+		if kc.dictDigest != h.dictionaryDigest || kc.keyCount != h.keyCount || kc.header.count != h.recordCount {
+			return errors.New("snapshots: V7/V13 dictionary commitment or count mismatch")
+		}
 		return nil
 	}
 
@@ -2020,16 +2066,28 @@ func iterateHistoryKeyClusteredByAccessorPrefix(
 			if rec.maxTxNum < fromTxNum || rec.minTxNum > toTxNum {
 				continue
 			}
+			if skipAccessorKey != nil && skipAccessorKey(rec.key) {
+				continue
+			}
+			if err := ensureSegment(); err != nil {
+				return err
+			}
 			stopped := false
-			if err := kc.LookupKeyRecords(ctx, rec.key, rec.keyID, rec.firstSegPage, rec.segPageSpan, fromTxNum, toTxNum, true, histReader, func(change *rawdb.StateDomainChange) (bool, error) {
+			if err := kc.LookupKeyRecords(ctx, rec.key, rec.keyID, rec.firstSegPage, rec.segPageSpan, fromTxNum, toTxNum, hydrateBlock, histReader, func(change *rawdb.StateDomainChange) (bool, error) {
+				if err := contextError(ctx); err != nil {
+					return false, err
+				}
 				cont, err := fn(change)
 				if err != nil {
 					return false, err
 				}
 				if !cont {
-					stopped = true
+					if !firstOnlyPerKey {
+						stopped = true
+					}
+					return false, nil
 				}
-				return cont, nil
+				return true, nil
 			}); err != nil {
 				return err
 			}
@@ -2038,7 +2096,7 @@ func iterateHistoryKeyClusteredByAccessorPrefix(
 			}
 		}
 	}
-	return nil
+	return contextError(ctx)
 }
 
 // --- Structural Validation & Lockstep Companion Verification ---

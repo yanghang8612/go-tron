@@ -2546,6 +2546,341 @@ func IterateStateDomainChangesByDomainsBlockRange(db StateKVHistoryReader, targe
 	return nil
 }
 
+func stateDomainChangeEarlier(a, b *StateDomainChange) bool {
+	if a.BlockNum != b.BlockNum {
+		return a.BlockNum < b.BlockNum
+	}
+	if a.Seq != b.Seq {
+		return a.Seq < b.Seq
+	}
+	return a.TxNum < b.TxNum
+}
+
+// ReadFirstStateDomainChangesByPrefixBlockRangeContext returns the earliest
+// hot KV-latest StateDomainChange in (targetBlock, headBlock] and
+// (targetTxNum, headTxNum] for every distinct logical key under
+// (owner, generation, domain, prefix). For each directory key, posting
+// verification and block decoding stop on the very first matching block instead
+// of decoding every subsequent block where the key changed. Keys for which
+// skipKey returns true (e.g. already resolved by cold history strictly before
+// the hot window) skip posting/block reads entirely.
+func ReadFirstStateDomainChangesByPrefixBlockRangeContext(
+	ctx context.Context,
+	db StateKVHistoryReader,
+	targetBlock, headBlock, targetTxNum, headTxNum uint64,
+	owner common.Address,
+	generation uint64,
+	domain kvdomains.KVDomain,
+	prefix []byte,
+	skipKey func([]byte) bool,
+) (map[string]*StateDomainChange, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if targetBlock >= headBlock || targetTxNum >= headTxNum {
+		return nil, nil
+	}
+	historyView, releaseHistoryView, viewErr := AcquireStateHistoryReadView(db)
+	if viewErr != nil {
+		return nil, viewErr
+	}
+	defer func() { _ = releaseHistoryView() }()
+	db = historyView
+
+	fromBlock := targetBlock + 1
+	toBlock := headBlock
+	indexedHead, staged, forceDirect, err := stateHistoryQueryIndexedHead(db, fromBlock, toBlock)
+	if err != nil {
+		return nil, err
+	}
+	if !staged {
+		indexedHead = toBlock
+	}
+
+	var first map[string]*StateDomainChange
+	record := func(change *StateDomainChange) {
+		if change == nil {
+			return
+		}
+		if first == nil {
+			first = make(map[string]*StateDomainChange)
+		}
+		k := string(change.Key)
+		if existing, ok := first[k]; ok && !stateDomainChangeEarlier(change, existing) {
+			return
+		}
+		first[k] = cloneStateDomainChange(change)
+	}
+	recordOwned := func(change *StateDomainChange) {
+		if change == nil {
+			return
+		}
+		if first == nil {
+			first = make(map[string]*StateDomainChange)
+		}
+		k := string(change.Key)
+		if existing, ok := first[k]; ok && !stateDomainChangeEarlier(change, existing) {
+			return
+		}
+		first[k] = change
+	}
+
+	if staged && (forceDirect || preferDirectStateHistoryWindow(db, targetBlock, headBlock)) {
+		if err := iterateFirstStateHistoryTail(ctx, db, fromBlock, toBlock, targetTxNum, headTxNum, owner, func(change *StateDomainChange) (bool, error) {
+			if !stateDomainChangeInTxWindow(change, targetTxNum, headTxNum) ||
+				!stateDomainChangeMatchesKVLatestPrefix(change, owner, generation, domain, prefix) {
+				return true, nil
+			}
+			if skipKey != nil && skipKey(change.Key) {
+				return true, nil
+			}
+			record(change)
+			return true, nil
+		}); err != nil {
+			return nil, err
+		}
+		return first, nil
+	}
+
+	if fromBlock <= indexedHead {
+		headerLen := len(StateKVLatestCommitmentKey(owner, generation, domain, nil))
+		latestPrefix := StateKVLatestCommitmentKey(owner, generation, domain, prefix)
+		directoryPrefix := append(append([]byte(nil), stateChangeKeyDirectoryPrefix...), latestPrefix...)
+		it := db.NewIterator(directoryPrefix, nil)
+		for it.Next() {
+			if err := ctx.Err(); err != nil {
+				it.Release()
+				return nil, err
+			}
+			physical := it.Key()
+			if !bytes.HasPrefix(physical, directoryPrefix) {
+				continue
+			}
+			latestKey := physical[len(stateChangeKeyDirectoryPrefix):]
+			if len(latestKey) < headerLen {
+				continue
+			}
+			logicalKey := latestKey[headerLen:]
+			if skipKey != nil && skipKey(logicalKey) {
+				continue
+			}
+			latestKeyCopy := append([]byte(nil), latestKey...)
+			logicalKeyCopy := append([]byte(nil), logicalKey...)
+			found, _, err := firstStateDomainChangeInPostingRangeContext(
+				ctx, db, latestKeyCopy, fromBlock, indexedHead, targetTxNum, headTxNum,
+				StateFlatDomainKVLatest, owner, generation, domain, logicalKeyCopy,
+			)
+			if err != nil {
+				it.Release()
+				return nil, err
+			}
+			if found != nil {
+				recordOwned(found)
+			}
+		}
+		iterErr := it.Error()
+		it.Release()
+		if iterErr != nil {
+			return nil, iterErr
+		}
+	}
+
+	if staged {
+		directFrom := fromBlock
+		if indexedHead >= directFrom {
+			if indexedHead == ^uint64(0) {
+				return first, nil
+			}
+			directFrom = indexedHead + 1
+		}
+		if directFrom <= toBlock {
+			if err := iterateFirstStateHistoryTail(ctx, db, directFrom, toBlock, targetTxNum, headTxNum, owner, func(change *StateDomainChange) (bool, error) {
+				if !stateDomainChangeInTxWindow(change, targetTxNum, headTxNum) ||
+					!stateDomainChangeMatchesKVLatestPrefix(change, owner, generation, domain, prefix) {
+					return true, nil
+				}
+				if skipKey != nil && skipKey(change.Key) {
+					return true, nil
+				}
+				record(change)
+				return true, nil
+			}); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return first, nil
+}
+
+// ReadFirstStateDomainChangesByDomainsBlockRangeContext is the multi-domain
+// counterpart of ReadFirstStateDomainChangesByPrefixBlockRangeContext for a
+// fixed (owner, generation). It stops after the first matching hot block per
+// directory key and scans any unindexed tail at most once across all domains.
+func ReadFirstStateDomainChangesByDomainsBlockRangeContext(
+	ctx context.Context,
+	db StateKVHistoryReader,
+	targetBlock, headBlock, targetTxNum, headTxNum uint64,
+	owner common.Address,
+	generation uint64,
+	domains []kvdomains.KVDomain,
+	skipKey func(kvdomains.KVDomain, []byte) bool,
+) (map[kvdomains.KVDomain]map[string]*StateDomainChange, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if targetBlock >= headBlock || targetTxNum >= headTxNum || len(domains) == 0 {
+		return nil, nil
+	}
+	historyView, releaseHistoryView, viewErr := AcquireStateHistoryReadView(db)
+	if viewErr != nil {
+		return nil, viewErr
+	}
+	defer func() { _ = releaseHistoryView() }()
+	db = historyView
+
+	domainMatches := func(d kvdomains.KVDomain) bool {
+		for _, want := range domains {
+			if d == want {
+				return true
+			}
+		}
+		return false
+	}
+	matchesChange := func(change *StateDomainChange) bool {
+		return change != nil &&
+			change.FlatDomain == StateFlatDomainKVLatest &&
+			change.Owner == owner &&
+			change.Generation == generation &&
+			domainMatches(change.Domain)
+	}
+
+	var first map[kvdomains.KVDomain]map[string]*StateDomainChange
+	record := func(change *StateDomainChange, clone bool) {
+		if change == nil {
+			return
+		}
+		if first == nil {
+			first = make(map[kvdomains.KVDomain]map[string]*StateDomainChange, len(domains))
+		}
+		byKey := first[change.Domain]
+		if byKey == nil {
+			byKey = make(map[string]*StateDomainChange)
+			first[change.Domain] = byKey
+		}
+		k := string(change.Key)
+		if existing, ok := byKey[k]; ok && !stateDomainChangeEarlier(change, existing) {
+			return
+		}
+		if clone {
+			byKey[k] = cloneStateDomainChange(change)
+		} else {
+			byKey[k] = change
+		}
+	}
+
+	fromBlock := targetBlock + 1
+	toBlock := headBlock
+	indexedHead, staged, forceDirect, err := stateHistoryQueryIndexedHead(db, fromBlock, toBlock)
+	if err != nil {
+		return nil, err
+	}
+	if !staged {
+		indexedHead = toBlock
+	}
+
+	if staged && (forceDirect || preferDirectStateHistoryWindow(db, targetBlock, headBlock)) {
+		if err := iterateFirstStateHistoryTail(ctx, db, fromBlock, toBlock, targetTxNum, headTxNum, owner, func(change *StateDomainChange) (bool, error) {
+			if !stateDomainChangeInTxWindow(change, targetTxNum, headTxNum) || !matchesChange(change) {
+				return true, nil
+			}
+			if skipKey != nil && skipKey(change.Domain, change.Key) {
+				return true, nil
+			}
+			record(change, true)
+			return true, nil
+		}); err != nil {
+			return nil, err
+		}
+		return first, nil
+	}
+
+	if fromBlock <= indexedHead {
+		for _, domain := range domains {
+			headerPrefix := StateKVLatestCommitmentKey(owner, generation, domain, nil)
+			headerLen := len(headerPrefix)
+			directoryPrefix := append(append([]byte(nil), stateChangeKeyDirectoryPrefix...), headerPrefix...)
+			it := db.NewIterator(directoryPrefix, nil)
+			for it.Next() {
+				if err := ctx.Err(); err != nil {
+					it.Release()
+					return nil, err
+				}
+				physical := it.Key()
+				if !bytes.HasPrefix(physical, directoryPrefix) {
+					continue
+				}
+				latestKey := physical[len(stateChangeKeyDirectoryPrefix):]
+				if len(latestKey) < headerLen {
+					continue
+				}
+				logicalKey := latestKey[headerLen:]
+				if skipKey != nil && skipKey(domain, logicalKey) {
+					continue
+				}
+				latestKeyCopy := append([]byte(nil), latestKey...)
+				logicalKeyCopy := append([]byte(nil), logicalKey...)
+				found, _, err := firstStateDomainChangeInPostingRangeContext(
+					ctx, db, latestKeyCopy, fromBlock, indexedHead, targetTxNum, headTxNum,
+					StateFlatDomainKVLatest, owner, generation, domain, logicalKeyCopy,
+				)
+				if err != nil {
+					it.Release()
+					return nil, err
+				}
+				if found != nil {
+					record(found, false)
+				}
+			}
+			iterErr := it.Error()
+			it.Release()
+			if iterErr != nil {
+				return nil, iterErr
+			}
+		}
+	}
+
+	if staged {
+		directFrom := fromBlock
+		if indexedHead >= directFrom {
+			if indexedHead == ^uint64(0) {
+				return first, nil
+			}
+			directFrom = indexedHead + 1
+		}
+		if directFrom <= toBlock {
+			if err := iterateFirstStateHistoryTail(ctx, db, directFrom, toBlock, targetTxNum, headTxNum, owner, func(change *StateDomainChange) (bool, error) {
+				if !stateDomainChangeInTxWindow(change, targetTxNum, headTxNum) || !matchesChange(change) {
+					return true, nil
+				}
+				if skipKey != nil && skipKey(change.Domain, change.Key) {
+					return true, nil
+				}
+				record(change, true)
+				return true, nil
+			}); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return first, nil
+}
+
 // IterateStateDomainChangeBlocksByPrefix walks posting/directory candidate
 // blocks matching one logical KV-latest prefix. Like the exact-key block
 // enumerators, it reads only materialized posting/directory rows and omits

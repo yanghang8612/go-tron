@@ -4227,6 +4227,30 @@ func iterateStateDomainChangeBinarySegmentByOpenAccessorKey(segmentFile io.Reade
 }
 
 func iterateStateDomainChangeBinarySegmentByAccessorPrefixFile(dir string, ref SegmentRef, accessorRef SegmentRef, lookupPrefix []byte, fromTxNum, toTxNum uint64, fn func(*rawdb.StateDomainChange) (bool, error)) error {
+	return iterateStateDomainChangeBinarySegmentByAccessorPrefixFileContext(
+		context.Background(), dir, nil, ref, accessorRef, lookupPrefix, nil, fromTxNum, toTxNum, false, nil, fn,
+	)
+}
+
+func iterateStateDomainChangeBinarySegmentByAccessorPrefixFileContext(
+	ctx context.Context,
+	dir string,
+	cache *ImmutableReadCache,
+	ref SegmentRef,
+	accessorRef SegmentRef,
+	lookupPrefix []byte,
+	legacyDomainPrefixes func() [][]byte,
+	fromTxNum, toTxNum uint64,
+	firstOnlyPerKey bool,
+	skipAccessorKey func([]byte) bool,
+	fn func(*rawdb.StateDomainChange) (bool, error),
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if toTxNum < fromTxNum {
 		return fmt.Errorf("snapshots: state-domain-change range [%d,%d] is inverted", fromTxNum, toTxNum)
 	}
@@ -4239,13 +4263,18 @@ func iterateStateDomainChangeBinarySegmentByAccessorPrefixFile(dir string, ref S
 	if err := validateSegment(ref, ref.FromTxNum, ref.ToTxNum); err != nil {
 		return err
 	}
-	segmentFile, segmentSize, _, err := openHistorySegmentForRead(dir, ref)
-	if err != nil {
-		return err
-	}
-	defer segmentFile.Close()
 
-	accessorFile, accessorHeader, accessorSize, err := openStateDomainChangeBinaryAccessorReader(dir, accessorRef)
+	var (
+		accessorFile   historySegmentReader
+		accessorHeader stateDomainChangeBinaryHeader
+		accessorSize   uint64
+		err            error
+	)
+	if cache != nil {
+		accessorFile, accessorHeader, accessorSize, err = cache.acquireAccessorReader(ctx, dir, accessorRef)
+	} else {
+		accessorFile, accessorHeader, accessorSize, err = openStateDomainChangeBinaryAccessorReaderContext(ctx, dir, accessorRef)
+	}
 	if err != nil {
 		return err
 	}
@@ -4258,43 +4287,120 @@ func iterateStateDomainChangeBinarySegmentByAccessorPrefixFile(dir string, ref S
 	if accessorHeader.fromTxNum != ref.FromTxNum || accessorHeader.toTxNum != ref.ToTxNum {
 		return fmt.Errorf("snapshots: state-domain-change binary accessor %q range [%d,%d], want [%d,%d]", accessorRef.Path, accessorHeader.fromTxNum, accessorHeader.toTxNum, ref.FromTxNum, ref.ToTxNum)
 	}
-	if accessorHeader.version == stateDomainChangeBinaryVersionV3 {
-		return iterateStateDomainChangeBinarySegmentByAccessorV3Prefix(segmentFile, segmentSize, accessorFile, accessorSize, accessorHeader, lookupPrefix, fromTxNum, toTxNum, fn)
-	}
-	if accessorHeader.version == stateDomainChangeBinaryVersionV4 {
-		return iterateStateDomainChangeBinarySegmentByAccessorV4Prefix(segmentFile, segmentSize, accessorFile, accessorSize, accessorHeader, lookupPrefix, fromTxNum, toTxNum, fn)
-	}
-	if accessorHeader.version == stateDomainChangeBinaryVersionV5 {
-		return iterateStateDomainChangeBinarySegmentByAccessorV5Prefix(segmentFile, segmentSize, accessorFile, accessorSize, accessorHeader, lookupPrefix, fromTxNum, toTxNum, fn)
-	}
-	if accessorHeader.version == stateDomainChangeBinaryVersionV6 {
-		if history, ok := segmentFile.(*stateDomainChangeHistoryReader); ok {
-			if err := history.attachV6Accessor(accessorFile, accessorSize); err != nil {
-				return err
-			}
-			accessorOwned = false
+
+	var (
+		segmentFile historySegmentReader
+		segmentSize uint64
+		segOpened   bool
+	)
+	defer func() {
+		if segmentFile != nil {
+			_ = segmentFile.Close()
 		}
-		return iterateStateDomainChangeBinarySegmentByAccessorV6Prefix(segmentFile, segmentSize, accessorFile, accessorSize, lookupPrefix, fromTxNum, toTxNum, fn)
-	}
-	if isStateDomainChangeFramedAccessor(accessorHeader.version) {
-		if history, ok := segmentFile.(*stateDomainChangeHistoryReader); ok {
-			if err := history.attachV6Accessor(accessorFile, accessorSize); err != nil {
-				return err
-			}
-			accessorOwned = false
+	}()
+	openSegment := func() (io.ReaderAt, uint64, error) {
+		if segOpened {
+			return segmentFile, segmentSize, nil
 		}
-		return iterateStateDomainChangeBinarySegmentByAccessorV7Prefix(segmentFile, segmentSize, accessorFile, accessorSize, lookupPrefix, fromTxNum, toTxNum, fn)
-	}
-	if isHistoryKeyClusteredAccessor(accessorHeader.version) {
-		return iterateHistoryKeyClusteredByAccessorPrefix(context.Background(), segmentFile, accessorFile, accessorSize, lookupPrefix, fromTxNum, toTxNum, fn)
+		var (
+			sf  historySegmentReader
+			ss  uint64
+			err error
+		)
+		if cache != nil {
+			sf, ss, _, err = cache.acquireHistorySegmentReader(ctx, dir, ref)
+		} else {
+			sf, ss, _, err = openHistorySegmentForReadContext(ctx, dir, ref, cbCacheBlocks, false)
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		if isStateDomainChangeKeyAccessor(accessorHeader.version) && !isHistoryKeyClusteredAccessor(accessorHeader.version) {
+			if history, ok := sf.(*stateDomainChangeHistoryReader); ok {
+				if err := history.attachV6Accessor(accessorFile, accessorSize); err != nil {
+					_ = sf.Close()
+					return nil, 0, err
+				}
+				accessorOwned = false
+			}
+		}
+		segmentFile = sf
+		segmentSize = ss
+		segOpened = true
+		return segmentFile, segmentSize, nil
 	}
 
-	start, ok, err := stateDomainChangeBinaryAccessorLowerBound(accessorFile, accessorSize, accessorHeader.count, lookupPrefix)
+	accessorReader := contextReaderAt{ctx: ctx, r: accessorFile}
+	if isHistoryKeyClusteredAccessor(accessorHeader.version) {
+		return iterateHistoryKeyClusteredByAccessorPrefixLazyContext(
+			ctx, openSegment, accessorReader, accessorSize, lookupPrefix, fromTxNum, toTxNum, firstOnlyPerKey, skipAccessorKey, fn,
+		)
+	}
+
+	seg, segSize, err := openSegment()
+	if err != nil {
+		return err
+	}
+	// Non-V13 prefix iterators treat a false callback return as stopping the
+	// entire segment rather than advancing to the next key. When firstOnlyPerKey
+	// is requested, continue across all keys in the segment so the caller's
+	// earliest-per-key reducer never drops subsequent keys.
+	emit := fn
+	if firstOnlyPerKey {
+		emit = func(change *rawdb.StateDomainChange) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			_, err := fn(change)
+			return err == nil, err
+		}
+	}
+
+	// V3/V4/V5 accessors require a full 31-byte (flatDomain+owner+gen+domain)
+	// prefix. When a multi-domain caller supplies a shorter 29/30-byte prefix,
+	// fan out over the caller's per-domain 31-byte prefixes for V3-V5 only.
+	if accessorHeader.version == stateDomainChangeBinaryVersionV3 ||
+		accessorHeader.version == stateDomainChangeBinaryVersionV4 ||
+		accessorHeader.version == stateDomainChangeBinaryVersionV5 {
+		prefixes := [][]byte{lookupPrefix}
+		if len(lookupPrefix) < 1+common.AccountIDLength+8+2 && legacyDomainPrefixes != nil {
+			prefixes = legacyDomainPrefixes()
+		}
+		for _, pfx := range prefixes {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var iterErr error
+			switch accessorHeader.version {
+			case stateDomainChangeBinaryVersionV3:
+				iterErr = iterateStateDomainChangeBinarySegmentByAccessorV3Prefix(seg, segSize, accessorReader, accessorSize, accessorHeader, pfx, fromTxNum, toTxNum, emit)
+			case stateDomainChangeBinaryVersionV4:
+				iterErr = iterateStateDomainChangeBinarySegmentByAccessorV4Prefix(seg, segSize, accessorReader, accessorSize, accessorHeader, pfx, fromTxNum, toTxNum, emit)
+			case stateDomainChangeBinaryVersionV5:
+				iterErr = iterateStateDomainChangeBinarySegmentByAccessorV5Prefix(seg, segSize, accessorReader, accessorSize, accessorHeader, pfx, fromTxNum, toTxNum, emit)
+			}
+			if iterErr != nil {
+				return iterErr
+			}
+		}
+		return nil
+	}
+	if accessorHeader.version == stateDomainChangeBinaryVersionV6 {
+		return iterateStateDomainChangeBinarySegmentByAccessorV6Prefix(seg, segSize, accessorReader, accessorSize, lookupPrefix, fromTxNum, toTxNum, emit)
+	}
+	if isStateDomainChangeFramedAccessor(accessorHeader.version) {
+		return iterateStateDomainChangeBinarySegmentByAccessorV7Prefix(seg, segSize, accessorReader, accessorSize, lookupPrefix, fromTxNum, toTxNum, emit)
+	}
+
+	start, ok, err := stateDomainChangeBinaryAccessorLowerBound(accessorReader, accessorSize, accessorHeader.count, lookupPrefix)
 	if err != nil || !ok {
 		return err
 	}
 	for i := uint64(start); i < accessorHeader.count; i++ {
-		entry, err := readStateDomainChangeBinaryAccessorEntryAtBounded(accessorFile, i, accessorSize)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entry, err := readStateDomainChangeBinaryAccessorEntryAtBounded(accessorReader, i, accessorSize)
 		if err != nil {
 			return err
 		}
@@ -4304,7 +4410,10 @@ func iterateStateDomainChangeBinarySegmentByAccessorPrefixFile(dir string, ref S
 		if entry.txNum < fromTxNum || entry.txNum > toTxNum {
 			continue
 		}
-		change, _, err := readStateDomainChangeBinaryRecordAtBoundedIndex(segmentFile, entry.offset, segmentSize, entry.recordIndex)
+		if skipAccessorKey != nil && skipAccessorKey(entry.key) {
+			continue
+		}
+		change, _, err := readStateDomainChangeBinaryRecordAtBoundedIndex(seg, entry.offset, segSize, entry.recordIndex)
 		if err != nil {
 			return err
 		}
@@ -4314,7 +4423,7 @@ func iterateStateDomainChangeBinarySegmentByAccessorPrefixFile(dir string, ref S
 		if !bytes.HasPrefix(stateDomainChangeBinaryAccessorKey(change), lookupPrefix) {
 			return fmt.Errorf("snapshots: state-domain-change accessor prefix mismatch at offset %d", entry.offset)
 		}
-		cont, err := fn(change)
+		cont, err := emit(change)
 		if err != nil || !cont {
 			return err
 		}
@@ -5967,6 +6076,35 @@ func stateDomainChangeBinaryAccessorKey(change *rawdb.StateDomainChange) []byte 
 
 func stateDomainChangeBinaryAccessorLookupPrefix(owner common.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte) []byte {
 	return stateDomainChangeBinaryAccessorLookupKey(rawdb.StateFlatDomainKVLatest, owner, generation, domain, prefix)
+}
+
+func stateDomainChangeBinaryAccessorDomainsPrefix(owner common.Address, generation uint64, domains []kvdomains.KVDomain) []byte {
+	if len(domains) == 1 {
+		return stateDomainChangeBinaryAccessorLookupPrefix(owner, generation, domains[0], nil)
+	}
+	id := owner.AccountID()
+	out := make([]byte, 0, 1+len(id)+8+1)
+	out = append(out, byte(rawdb.StateFlatDomainKVLatest))
+	out = append(out, id[:]...)
+	var genBuf [8]byte
+	binary.BigEndian.PutUint64(genBuf[:], generation)
+	out = append(out, genBuf[:]...)
+	if len(domains) > 1 {
+		hi := byte(domains[0] >> 8)
+		sameHi := true
+		for _, d := range domains[1:] {
+			if byte(d>>8) != hi {
+				sameHi = false
+				break
+			}
+		}
+		if sameHi {
+			// All account-local split domains share high byte 0x02; including
+			// it skips ContractStorage (0x0100) and Witness* (0x03xx) entirely.
+			out = append(out, hi)
+		}
+	}
+	return out
 }
 
 func stateDomainChangeBinaryAccessorLookupKey(flatDomain rawdb.StateFlatDomain, owner common.Address, generation uint64, domain kvdomains.KVDomain, key []byte) []byte {

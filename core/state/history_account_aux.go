@@ -22,6 +22,60 @@ type StateKVColdBoundary interface {
 	IterateKVLatestPrefix(domain kvdomains.KVDomain, owner tcommon.Address, generation uint64, logicalPrefix []byte, txNum uint64, fn func(logicalKey, value []byte) (bool, error)) error
 }
 
+func accountSplitFixedKeys(domain kvdomains.KVDomain) [][]byte {
+	switch domain {
+	case kvdomains.AccountResourceAux:
+		return [][]byte{accountResourceKey}
+	case kvdomains.AccountTronPowerAux:
+		return [][]byte{accountTronPowerKey}
+	case kvdomains.AccountFrozenV2Aux:
+		return [][]byte{
+			accountFrozenV2BandwidthKey,
+			accountFrozenV2EnergyKey,
+			accountFrozenV2TronPowerKey,
+		}
+	default:
+		return nil
+	}
+}
+
+// readAccountSplitFixedKVAsOf resolves one fixed-key split account aux row at
+// targetTxNum. If no mutation occurred in (targetTxNum, headTxNum] and the row
+// is absent from head latest (e.g. hot latest was pruned while a cold latest
+// snapshot covers targetTxNum but not headTxNum), it falls back to the cold
+// latest snapshot at targetTxNum.
+func (r *PersistentHistoryReader) readAccountSplitFixedKVAsOf(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, key []byte, targetTxNum, headTxNum uint64) ([]byte, bool, error) {
+	if targetTxNum < headTxNum {
+		change, err := r.firstStateDomainChangeByKey(targetTxNum, headTxNum, rawdb.StateFlatDomainKVLatest, owner, generation, domain, key)
+		if err != nil {
+			return nil, false, err
+		}
+		if change != nil {
+			value, exists := previousStateDomainValue(change)
+			return value, exists, nil
+		}
+	}
+	value, exists, err := r.latestAtTxNum(headTxNum).KVLatest(owner, generation, domain, key)
+	if err != nil {
+		return nil, false, err
+	}
+	if exists {
+		return append([]byte(nil), value...), true, nil
+	}
+	if targetTxNum != headTxNum {
+		if coldLatest, ok := r.coldHistory.(coldStateLatestReader); ok {
+			coldVal, coldExists, err := coldLatest.GetKVLatest(domain, owner, generation, key, targetTxNum)
+			if err != nil {
+				return nil, false, err
+			}
+			if coldExists {
+				return append([]byte(nil), coldVal...), true, nil
+			}
+		}
+	}
+	return nil, false, nil
+}
+
 func (r *PersistentHistoryReader) materializeHistoricalAccountAux(pb *corepb.Account, owner tcommon.Address, generation, blockNum uint64) error {
 	return r.materializeHistoricalAccountAuxDomains(pb, owner, generation, blockNum, accountSplitDomains[:])
 }
@@ -48,13 +102,158 @@ func (r *PersistentHistoryReader) materializeHistoricalAccountAuxDomains(pb *cor
 		return err
 	}
 	_, hasColdAsOf := r.coldHistory.(StateKVColdAsOf)
+	firstCold, hasColdFirstPrefix := r.coldHistory.(StateDomainChangeColdFirstPrefixHistory)
+
+	// Fast path for production cold Manager (StateDomainChangeColdFirstPrefixHistory)
+	// and bounded hot-only Pebble:
+	// 1. Fixed/singleton domains (AccountResourceAux, AccountTronPowerAux,
+	//    AccountFrozenV2Aux) resolve via routed point lookups (auxKVHistoryRoutingSet
+	//    + HistoryColdRangeCache + ImmutableReadCache) with zero prefix scans.
+	// 2. Variable-key domains seed from latest at headTxNum and apply the earliest
+	//    change per (domain, key) from a single cached cold multi-domain pass plus
+	//    a frontier-clamped, earliest-per-key hot pass — eliminating both redundant
+	//    segment opens and per-key follow-up readStateKVAsOf calls.
+	useFastPath := !hasColdAsOf && (hasColdFirstPrefix || (r.coldHistory == nil && r.hotHistoryBounded && r.db != nil))
+	var fastVarEntries map[kvdomains.KVDomain]map[string][]byte
+	if useFastPath {
+		varDomains := make([]kvdomains.KVDomain, 0, len(domains))
+		for _, d := range domains {
+			if len(accountSplitFixedKeys(d)) == 0 {
+				varDomains = append(varDomains, d)
+			}
+		}
+		if len(varDomains) > 0 {
+			fastVarEntries = make(map[kvdomains.KVDomain]map[string][]byte, len(varDomains))
+			for _, d := range varDomains {
+				entries := make(map[string][]byte)
+				if err := r.readStateKVLatestPrefixInto(owner, generation, d, nil, headTxNum, entries); err != nil {
+					return err
+				}
+				fastVarEntries[d] = entries
+			}
+			if targetTxNum < headTxNum {
+				var earliest map[kvdomains.KVDomain]map[string]*rawdb.StateDomainChange
+				recordEarliest := func(change *rawdb.StateDomainChange, clone bool) {
+					if change == nil || change.TxNum <= targetTxNum || change.TxNum > headTxNum ||
+						change.FlatDomain != rawdb.StateFlatDomainKVLatest ||
+						change.Owner != owner || change.Generation != generation {
+						return
+					}
+					if _, wanted := fastVarEntries[change.Domain]; !wanted {
+						return
+					}
+					if earliest == nil {
+						earliest = make(map[kvdomains.KVDomain]map[string]*rawdb.StateDomainChange, len(varDomains))
+					}
+					byKey := earliest[change.Domain]
+					if byKey == nil {
+						byKey = make(map[string]*rawdb.StateDomainChange)
+						earliest[change.Domain] = byKey
+					}
+					k := string(change.Key)
+					if existing, ok := byKey[k]; ok && !stateDomainChangeLess(change, existing) {
+						return
+					}
+					if clone {
+						byKey[k] = cloneHistoryDomainChange(change)
+					} else {
+						byKey[k] = change
+					}
+				}
+				if hasColdFirstPrefix && targetTxNum != ^uint64(0) {
+					coldFirst, err := firstCold.FindFirstStateDomainChangesByDomains(r.coldHistoryContext(), targetTxNum+1, headTxNum, owner, generation, varDomains)
+					if err != nil {
+						return err
+					}
+					for _, byKey := range coldFirst {
+						for _, ch := range byKey {
+							recordEarliest(ch, false)
+						}
+					}
+				}
+				if r.db != nil {
+					if r.hotHistoryBounded {
+						hotFrom, hotTo, hotMinTx, needHot, err := r.hotHistoryRangeAfterCold(targetTxNum, headTxNum)
+						if err != nil {
+							return err
+						}
+						if needHot {
+							hotFirst, err := rawdb.ReadFirstStateDomainChangesByDomainsBlockRangeContext(
+								r.ctx, r.db, hotFrom, hotTo, targetTxNum, headTxNum, owner, generation, varDomains,
+								func(d kvdomains.KVDomain, key []byte) bool {
+									if hotMinTx == 0 || earliest == nil {
+										return false
+									}
+									byKey := earliest[d]
+									if byKey == nil {
+										return false
+									}
+									cur, ok := byKey[string(key)]
+									return ok && cur.TxNum < hotMinTx
+								},
+							)
+							if err != nil {
+								return err
+							}
+							for _, byKey := range hotFirst {
+								for _, ch := range byKey {
+									recordEarliest(ch, false)
+								}
+							}
+						}
+					} else {
+						for _, d := range varDomains {
+							if err := r.iterateHotStateDomainChangesByPrefix(targetTxNum, headTxNum, owner, generation, d, nil, func(ch *rawdb.StateDomainChange) (bool, error) {
+								recordEarliest(ch, true)
+								return true, nil
+							}); err != nil {
+								return err
+							}
+						}
+					}
+				}
+				for d, byKey := range earliest {
+					entries := fastVarEntries[d]
+					for k, ch := range byKey {
+						if ch.PrevExists {
+							entries[k] = append([]byte(nil), ch.Prev...)
+						} else {
+							delete(entries, k)
+						}
+					}
+				}
+				// Preserve unchanged cold-only values when hot latest was pruned
+				// and a cold latest snapshot covers targetTxNum but not headTxNum.
+				if boundary, ok := r.coldHistory.(StateKVColdBoundary); ok {
+					for _, d := range varDomains {
+						entries := fastVarEntries[d]
+						changed := earliest[d]
+						if err := boundary.IterateKVLatestPrefix(d, owner, generation, nil, targetTxNum, func(key, val []byte) (bool, error) {
+							k := string(key)
+							if _, exists := entries[k]; exists {
+								return true, nil
+							}
+							if _, wasChanged := changed[k]; wasChanged {
+								return true, nil
+							}
+							entries[k] = append([]byte(nil), val...)
+							return true, nil
+						}); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+	}
+
 	var (
 		candidates         map[kvdomains.KVDomain]map[string]struct{}
 		changedKeys        map[kvdomains.KVDomain]map[string]struct{}
 		targetBoundaryVals map[kvdomains.KVDomain]map[string][]byte
 		headBoundaryVals   map[kvdomains.KVDomain]map[string][]byte
 	)
-	useCandidatePath := (r.coldHistory != nil && !hasColdAsOf) || (r.coldHistory == nil && r.hotHistoryBounded && r.db != nil)
+	useCandidatePath := !useFastPath && r.coldHistory != nil && !hasColdAsOf
 	if useCandidatePath {
 		candidates = make(map[kvdomains.KVDomain]map[string]struct{}, len(domains))
 		changedKeys = make(map[kvdomains.KVDomain]map[string]struct{}, len(domains))
@@ -181,6 +380,30 @@ func (r *PersistentHistoryReader) materializeHistoricalAccountAuxDomains(pb *cor
 		}
 		if cold, ok := r.coldHistory.(StateKVColdAsOf); ok {
 			return cold.IterateKVAsOfPrefix(domain, owner, generation, nil, targetTxNum, load)
+		}
+		if useFastPath {
+			if fixedKeys := accountSplitFixedKeys(domain); len(fixedKeys) > 0 {
+				for _, fk := range fixedKeys {
+					value, exists, err := r.readAccountSplitFixedKVAsOf(owner, generation, domain, fk, targetTxNum, headTxNum)
+					if err != nil {
+						return err
+					}
+					if exists {
+						cont, err := load(fk, value)
+						if err != nil || !cont {
+							return err
+						}
+					}
+				}
+				return nil
+			}
+			for key, value := range fastVarEntries[domain] {
+				cont, err := load([]byte(key), value)
+				if err != nil || !cont {
+					return err
+				}
+			}
+			return nil
 		}
 		if useCandidatePath {
 			for key := range candidates[domain] {
