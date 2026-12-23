@@ -45,7 +45,6 @@ import (
 	"github.com/tronprotocol/go-tron/internal/ratelimit"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
 	tnet "github.com/tronprotocol/go-tron/net"
-	tsync "github.com/tronprotocol/go-tron/net/sync"
 	"github.com/tronprotocol/go-tron/node"
 	"github.com/tronprotocol/go-tron/p2p"
 	"github.com/tronprotocol/go-tron/p2p/discover"
@@ -506,51 +505,28 @@ var (
 		Name:  "prune.distance.history",
 		Usage: "Fine-grained hot state history retention distance in blocks (0 = mode default; minimum 256 blocks in finite state modes, 65,536 when also governing block expiry)",
 	}
-	prunePostingFlag = &cli.BoolFlag{
-		Name:  "prune.posting",
-		Usage: "Enable bounded background pruning of stale state-change posting and directory rows (default true when history is enabled)",
-		Value: true,
-	}
-	pruneHistoryRangeFlag = &cli.BoolFlag{
-		Name:  "prune.history-range",
-		Usage: "Enable Pebble DeleteRange batching for hot state history pruning (default true when history is enabled)",
-		Value: true,
-	}
-	pruneHistoryRangeQueueFlag = &cli.BoolFlag{
-		Name:  "prune.history-range-queue",
-		Usage: "Allow bounded queued chain-lock acquisition during hot history range pruning",
-		Value: false,
-	}
-	historyEnabledFlag = &cli.BoolFlag{
-		Name:  "history.enabled",
-		Usage: "Turn on flat temporal state capture. Explicit prune modes imply it.",
-	}
 	snapshotCatalogSigningKeyFileRuntimeFlag = &cli.StringFlag{
 		Name:    "snapshot.catalog-signing-key-file",
 		Usage:   "File with the Ed25519 key used to sign each newly published runtime cold snapshot catalog (snap/archive modes)",
 		EnvVars: []string{"GTRON_SNAPSHOT_CATALOG_SIGNING_KEY_FILE"},
 	}
-	stateTrieCacheFlag = &cli.IntFlag{
-		Name:  "state.trie.cache",
-		Usage: "Hash-trie clean-node cache size in MiB (-1 auto from --db.cache, 0 disables)",
-		Value: -1,
-	}
 	stateCodeCacheFlag = &cli.IntFlag{
-		Name:  "state.code.cache",
-		Usage: "Immutable contract bytecode cache size in MiB (0 disables)",
-		Value: state.DefaultStateCodeCacheSizeBytes / (1024 * 1024),
+		Name:   "state.code.cache",
+		Usage:  "Immutable contract bytecode cache size in MiB (0 disables)",
+		Value:  state.DefaultStateCodeCacheSizeBytes / (1024 * 1024),
+		Hidden: true,
 	}
 	stateStoragePreimagesFlag = &cli.BoolFlag{
 		Name:  "state.storage-preimages",
 		Usage: "Persist reverse mappings from physical ContractStorage row keys to original 32-byte TVM storage slots (sp1- prefix)",
 	}
 	stateStoragePreimagesCacheFlag = &cli.IntFlag{
-		Name:  "state.storage-preimages.cache",
-		Usage: "Dedup cache size in MiB for --state.storage-preimages (0 disables cross-block dedup)",
-		Value: state.DefaultStoragePreimageCacheSizeBytes / (1024 * 1024),
+		Name:   "state.storage-preimages.cache",
+		Usage:  "Dedup cache size in MiB for --state.storage-preimages (0 disables cross-block dedup)",
+		Value:  state.DefaultStoragePreimageCacheSizeBytes / (1024 * 1024),
+		Hidden: true,
 	}
-	stateLatestCacheFlag = &cli.IntFlag{Name: "state.latest.cache", Usage: "Flat latest state/SLOAD read cache size in MiB (0 disables)", Value: 128}
-	configFileFlag       = &cli.StringFlag{
+	configFileFlag = &cli.StringFlag{
 		Name:  "config",
 		Usage: "Path to a TOML config file (currently understood: [history])",
 	}
@@ -565,56 +541,57 @@ var (
 		Value: 500,
 	}
 	dbMemtableFlag = &cli.Uint64Flag{
-		Name:  "db.memtable",
-		Usage: "Pebble memtable size in MiB",
-		Value: 256,
+		Name:   "db.memtable",
+		Usage:  "Pebble memtable size in MiB",
+		Value:  256,
+		Hidden: true,
 	}
 	dbTargetFileSizeFlag = &cli.Uint64Flag{
-		Name:  "db.target-file-size",
-		Usage: "Pebble L0 target SST size in MiB (doubles per level)",
-		Value: 8,
+		Name:   "db.target-file-size",
+		Usage:  "Pebble L0 target SST size in MiB (doubles per level)",
+		Value:  8,
+		Hidden: true,
 	}
 	dbLBaseMaxSizeFlag = &cli.Uint64Flag{
-		Name:  "db.lbase-max-size",
-		Usage: "Pebble dynamic base-level maximum size in MiB",
-		Value: 1024,
+		Name:   "db.lbase-max-size",
+		Usage:  "Pebble dynamic base-level maximum size in MiB",
+		Value:  1024,
+		Hidden: true,
 	}
 	dbL0CompactionFlag = &cli.IntFlag{
-		Name:  "db.l0.compact",
-		Usage: "Pebble L0 compaction threshold",
-		Value: 8,
+		Name:   "db.l0.compact",
+		Usage:  "Pebble L0 compaction threshold",
+		Value:  8,
+		Hidden: true,
 	}
 	dbL0StopFlag = &cli.IntFlag{
-		Name:  "db.l0.stop",
-		Usage: "Pebble L0 stop-writes threshold",
-		Value: 64,
+		Name:   "db.l0.stop",
+		Usage:  "Pebble L0 stop-writes threshold",
+		Value:  64,
+		Hidden: true,
 	}
 	freezerDisableFlag = &cli.BoolFlag{
-		Name:  "freezer.disable",
-		Usage: "Disable background freezing; existing ancient data remains readable",
+		Name:   "freezer.disable",
+		Usage:  "Disable background freezing; existing ancient data remains readable",
+		Hidden: true,
 	}
 	freezerIntervalFlag = &cli.DurationFlag{
-		Name:  "freezer.interval",
-		Usage: "Interval between chain freezer passes",
-		Value: defaultFreezerInterval(),
+		Name:   "freezer.interval",
+		Usage:  "Interval between chain freezer passes",
+		Value:  defaultFreezerInterval(),
+		Hidden: true,
 	}
 	freezerMarginFlag = &cli.Uint64Flag{
-		Name:  "freezer.margin",
-		Usage: "Blocks to keep hot below the solidified line",
-		Value: defaultFreezerMargin(),
+		Name:   "freezer.margin",
+		Usage:  "Blocks to keep hot below the solidified line",
+		Value:  defaultFreezerMargin(),
+		Hidden: true,
 	}
 	freezerBatchFlag = &cli.Uint64Flag{
-		Name:  "freezer.batch",
-		Usage: "Maximum blocks frozen per freezer pass",
-		Value: defaultFreezerBatch(),
-	}
-	freezerTxIndexDisableFlag = &cli.BoolFlag{
-		Name:  "freezer.tx-index.disable",
-		Usage: "Disable automatic archival of V2-covered transaction indexes",
-	}
-	freezerDirectV2DisableFlag = &cli.BoolFlag{
-		Name:  "freezer.direct-v2.disable",
-		Usage: "Disable direct Ancient V2 publication; an existing direct-only layout pauses instead of falling back to V1",
+		Name:   "freezer.batch",
+		Usage:  "Maximum blocks frozen per freezer pass",
+		Value:  defaultFreezerBatch(),
+		Hidden: true,
 	}
 	syncRestartFromFlag = &cli.Uint64Flag{
 		Name:  "sync.restart-from",
@@ -628,30 +605,23 @@ var (
 		Name:  "sync.restart-only",
 		Usage: "Offline: complete sync.restart-from, close the databases and exit before starting listeners",
 	}
-	syncImportBatchFlag = &cli.IntFlag{
-		Name:    "sync.import-batch",
-		Usage:   "Maximum staged block bodies imported per local sync pass (1-1024; wire fetch batch stays 100)",
-		Value:   tsync.MaxImportBatch,
-		EnvVars: []string{"GTRON_SYNC_IMPORT_BATCH"},
-	}
 	syncETLTempDirFlag = &cli.StringFlag{
 		Name:    "sync.etl.tempdir",
 		Usage:   "Parent directory for sorted TxLookup ETL run files during bulk sync",
 		EnvVars: []string{"GTRON_SYNC_ETL_TEMPDIR"},
+		Hidden:  true,
 	}
 	syncETLBufferMiBFlag = &cli.Uint64Flag{
 		Name:    "sync.etl.buffer",
 		Usage:   "TxLookup ETL memory buffer in MiB during bulk sync (0 = default)",
 		EnvVars: []string{"GTRON_SYNC_ETL_BUFFER"},
+		Hidden:  true,
 	}
 	syncETLBatchMiBFlag = &cli.Uint64Flag{
 		Name:    "sync.etl.batch",
 		Usage:   "TxLookup ETL output batch size in MiB during bulk sync (0 = default)",
 		EnvVars: []string{"GTRON_SYNC_ETL_BATCH"},
-	}
-	syncAsyncCommitFlag = &cli.BoolFlag{
-		Name:  "sync.async-commit",
-		Usage: "Pipeline staged-sync state commits",
+		Hidden:  true,
 	}
 	execParallelTransfersFlag = &cli.BoolFlag{
 		Name:    "exec.parallel-transfers",
@@ -777,9 +747,6 @@ var app = &cli.App{
 		pruneModeFlag,
 		pruneDistanceBlocksFlag,
 		pruneDistanceHistoryFlag,
-		prunePostingFlag,
-		pruneHistoryRangeFlag,
-		pruneHistoryRangeQueueFlag,
 		historyEnabledFlag,
 		historyBlockDedupFlag,
 		historyCrossBlockDedupFlag,
@@ -788,9 +755,6 @@ var app = &cli.App{
 		historyReferenceContainerFlag,
 		historySharedReadWorkersFlag,
 		historySharedChunkCacheFlag,
-		historyBacklogAdmissionFlag,
-		historyBacklogHighFlag,
-		historyBacklogLowFlag,
 		historyPressureHotFlag,
 		historyPressureFreeFlag,
 		historyBuildMinFreeFlag,
@@ -809,10 +773,6 @@ var app = &cli.App{
 		snapshotETLBatchMiBFlag,
 		snapshotEventLogVersionFlag,
 		snapshotCompactEventLogsFlag,
-		snapshotUpgradeHistoryAccessorsV12Flag,
-		snapshotOmitV12IndexFlag,
-		snapshotCompactRoutingV2Flag,
-		snapshotUpgradeHistoryV7Flag,
 		snapshotLatestBuildBlocksFlag,
 		snapshotCatalogSigningKeyFileRuntimeFlag,
 		snapshotServeFlag,
@@ -838,8 +798,6 @@ var app = &cli.App{
 		freezerIntervalFlag,
 		freezerMarginFlag,
 		freezerBatchFlag,
-		freezerTxIndexDisableFlag,
-		freezerDirectV2DisableFlag,
 		syncRestartFromFlag,
 		syncRestartRequireIncrementalFlag,
 		syncRestartOnlyFlag,
@@ -985,24 +943,6 @@ func gtron(ctx *cli.Context) error {
 			return fmt.Errorf("--%s requires --%s", name, syncRestartFromFlag.Name)
 		}
 	}
-	postingPruneEnv, postingPruneEnvSet := os.LookupEnv("GTRON_POSTING_PRUNE")
-	if postingPruneEnvSet && postingPruneEnv != "" {
-		if _, err := postingPruneEnabled(postingPruneEnv); err != nil {
-			return err
-		}
-	}
-	historyRangePruneEnv, historyRangePruneEnvSet := os.LookupEnv("GTRON_HISTORY_RANGE_PRUNE")
-	if historyRangePruneEnvSet && historyRangePruneEnv != "" {
-		if _, err := historyRangePruneEnabled(historyRangePruneEnv); err != nil {
-			return err
-		}
-	}
-	historyRangeQueueEnv, historyRangeQueueEnvSet := os.LookupEnv("GTRON_HISTORY_RANGE_QUEUE")
-	if historyRangeQueueEnvSet && historyRangeQueueEnv != "" {
-		if _, err := historyRangeQueueEnabled(historyRangeQueueEnv, true); err != nil {
-			return err
-		}
-	}
 	if err := validateStoredReplayOptions(ctx); err != nil {
 		return err
 	}
@@ -1077,12 +1017,7 @@ func gtron(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	historyBacklog, err := runtimeHistoryBacklogOptions(ctx)
-	if err != nil {
-		return err
-	}
-	historyReadersOnly, err := runtimeHistoryReadersOnly()
-	if err != nil {
+	if err := validateAndWarnDeprecatedFlags(ctx, nodeLog); err != nil {
 		return err
 	}
 	rawdb.SetStateHistoryBlockDedup(ctx.Bool(historyBlockDedupFlag.Name))
@@ -1284,29 +1219,9 @@ func gtron(ctx *cli.Context) error {
 		return err
 	}
 	domainPrunerActive := shouldEnableDomainStatePruner(chainConfig)
-	postingPrune, postingPruneExplicit, err := resolvePostingPruneOption(ctx, postingPruneEnv, postingPruneEnvSet, domainPrunerActive)
-	if err != nil {
-		closeStores()
-		return err
-	}
-	historyRangePrune, historyRangePruneExplicit, err := resolveHistoryRangePruneOption(ctx, historyRangePruneEnv, historyRangePruneEnvSet, domainPrunerActive)
-	if err != nil {
-		closeStores()
-		return err
-	}
-	historyRangeQueue, _, err := resolveHistoryRangeQueueOption(ctx, historyRangeQueueEnv, historyRangeQueueEnvSet, historyRangePrune)
-	if err != nil {
-		closeStores()
-		return err
-	}
-	if postingPrune && postingPruneExplicit && !domainPrunerActive {
-		closeStores()
-		return errors.New("--prune.posting / GTRON_POSTING_PRUNE requires history enabled")
-	}
-	if historyRangePrune && historyRangePruneExplicit && !domainPrunerActive {
-		closeStores()
-		return errors.New("--prune.history-range / GTRON_HISTORY_RANGE_PRUNE requires history enabled")
-	}
+	postingPrune := domainPrunerActive
+	historyRangePrune := domainPrunerActive
+	historyRangeQueue := domainPrunerActive
 	if err := ensureHistoryPruneModeLocked(db, chainConfig.EffectiveHistoryMode()); err != nil {
 		closeStores()
 		return err
@@ -1756,7 +1671,6 @@ func gtron(ctx *cli.Context) error {
 			BufferedBlocks:        status.BufferedBlocks,
 			BufferedBytes:         status.BufferedBytes,
 			FetchBackpressured:    status.FetchBackpressured,
-			HistoryBacklog:        historyBacklogSyncInfo(status.HistoryBacklog),
 			RequestedBlocks:       status.RequestedBlocks,
 			RetryBlocks:           status.RetryBlocks,
 			RetainedDecodedBlocks: status.RetainedDecodedBlocks,
@@ -1886,9 +1800,6 @@ func gtron(ctx *cli.Context) error {
 		syncHistoryBuildAdmission := newSyncImporterMaintenanceAdmission(30 * time.Second)
 		historyMode := chainConfig.EffectiveHistoryMode()
 		coldStateSnapshotsEnabled := (historyMode == params.HistoryModeSnap || historyMode == params.HistoryModeArchive) && chainConfig.HistoryEnabled
-		if historyBacklog.enabled && !coldStateSnapshotsEnabled {
-			return fmt.Errorf("history backlog admission requires enabled cold state history")
-		}
 		var pressureProbe func(context.Context) (statesnapshots.HistoryPressure, error)
 		var pressureLimits historyPressureLimits
 		if coldStateSnapshotsEnabled {
@@ -1945,11 +1856,10 @@ func gtron(ctx *cli.Context) error {
 		// Keep it offline; the separately fenced bounded posting worker remains
 		// controlled by postingPrune below.
 		var fullIndexPrune statepruning.StateChangeIndexPruneFunc
-		statesnapshots.SetOmitV12HistoryIndex(ctx.Bool(snapshotOmitV12IndexFlag.Name))
-		statesnapshots.SetCompactRoutingV2Enabled(ctx.Bool(snapshotCompactRoutingV2Flag.Name))
+		statesnapshots.SetOmitV12HistoryIndex(true)
+		statesnapshots.SetCompactRoutingV2Enabled(true)
 		steadyMinBlocks, steadyMinTxNums := steadyColdHistoryMinBatch(prunePolicy.HistoryWindow)
 		domainLifecycle = statepruning.NewSnapshotLifecycle(newDomainPrunerChainSource(bc, syncService), statepruning.SnapshotLifecycleConfig{
-			ReadersOnly: historyReadersOnly,
 			Snapshot: statesnapshots.Config{
 				Dir:                         stateSnapshotDir,
 				Enabled:                     coldStateSnapshotsEnabled,
@@ -1978,13 +1888,13 @@ func gtron(ctx *cli.Context) error {
 				MaxCompactionPasses:         1,
 				BuildSectionBlooms:          buildDerivedSnapshots,
 				BuildBalanceTraces:          buildDerivedSnapshots,
-				BuildEventLogs:              buildEventLogSnapshots,
-				CompactEventLogs:            buildEventLogSnapshots && ctx.Bool(snapshotCompactEventLogsFlag.Name),
-				UpgradeHistoryAccessorsV12:  ctx.Bool(snapshotUpgradeHistoryAccessorsV12Flag.Name),
-				OmitV12HistoryIndex:         ctx.Bool(snapshotOmitV12IndexFlag.Name),
-				CompactRoutingV2:            ctx.Bool(snapshotCompactRoutingV2Flag.Name),
-				UpgradeHistoryV7:            ctx.Bool(snapshotUpgradeHistoryV7Flag.Name),
-				EventLogVersion:             eventLogVersion,
+				BuildEventLogs:             buildEventLogSnapshots,
+				CompactEventLogs:           buildEventLogSnapshots && ctx.Bool(snapshotCompactEventLogsFlag.Name),
+				UpgradeHistoryAccessorsV12: true,
+				OmitV12HistoryIndex:        true,
+				CompactRoutingV2:           true,
+				UpgradeHistoryV7:           true,
+				EventLogVersion:            eventLogVersion,
 				EventLogTxHashResolver:      statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()),
 				ColdChainVerificationCache:  chainFreezerVerificationCache,
 				CatalogSigningKey:           snapshotCatalogSigningKey,
@@ -2045,12 +1955,6 @@ func gtron(ctx *cli.Context) error {
 			},
 		})
 		stack.RegisterLifecycle(domainLifecycle)
-		if err := configureRuntimeHistoryBacklog(syncService, bc, prunePolicy.HistoryWindow, historyBacklog); err != nil {
-			return err
-		}
-		if historyBacklog.enabled {
-			nodeLog.Info("History backlog admission enabled", "highBlocks", historyBacklog.high, "lowBlocks", historyBacklog.low, "historyWindow", prunePolicy.HistoryWindow)
-		}
 		if postingPrune {
 			postingLimits := runtimePostingPruneLimits()
 			idlePostingLimits := runtimeIdlePostingPruneLimits()
@@ -2090,7 +1994,6 @@ func gtron(ctx *cli.Context) error {
 			"postingPrune", postingPrune,
 			"dir", stateSnapshotDir)
 		nodeLog.Debug("State lifecycle policy details",
-			"readerFirstHold", historyReadersOnly,
 			"chainLookupPrune", chainLookupPrune != nil,
 			"sectionBloomPrune", sectionBloomPrune != nil,
 			"balanceTracePrune", balanceTracePrune != nil,
@@ -2129,9 +2032,6 @@ func gtron(ctx *cli.Context) error {
 			"catalogRetain", snapshotCatalogRetain,
 			"catalogGrace", log.Duration(snapshotCatalogGrace))
 	} else {
-		if historyBacklog.enabled {
-			return fmt.Errorf("history backlog admission requires the cold state snapshot lifecycle")
-		}
 		nodeLog.Warn("State history capture disabled via --history.enabled=false; /walletsolidity/* and historical state queries below head will fail", "mode", chainConfig.EffectiveHistoryMode())
 	}
 	if !chainLookupPruneLifecycleWired && shouldEnableChainLookupPruner(chainConfig) {

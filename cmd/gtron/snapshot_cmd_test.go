@@ -2979,10 +2979,10 @@ func makeSnapshotRestoreTestContext(t *testing.T, argv []string) *cli.Context {
 	return cli.NewContext(app, set, nil)
 }
 
-func TestSnapshotEventLogBuildVersionDefaultsToV5AndAllowsRollback(t *testing.T) {
+func TestSnapshotEventLogBuildVersionDefaultsToV8AndAllowsRollback(t *testing.T) {
 	version, err := snapshotEventLogBuildVersion(makeSnapshotRestoreTestContext(t, nil))
-	if err != nil || version != statesnapshots.EventLogSegmentV6Version {
-		t.Fatalf("default event-log version = %d/%v, want V6", version, err)
+	if err != nil || version != statesnapshots.EventLogSegmentV8Version {
+		t.Fatalf("default event-log version = %d/%v, want V8", version, err)
 	}
 	version, err = snapshotEventLogBuildVersion(makeSnapshotRestoreTestContext(t, []string{"--snapshot.event-log.version", "5"}))
 	if err != nil || version != statesnapshots.EventLogSegmentV5Version {

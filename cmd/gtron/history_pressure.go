@@ -15,9 +15,9 @@ import (
 )
 
 var (
-	historyPressureHotFlag  = &cli.Uint64Flag{Name: "history.pressure-hot-mib", Usage: "Accelerate bounded cold history work above this estimated hot-history SST size (0 = 5% of smallest output volume)"}
-	historyPressureFreeFlag = &cli.Uint64Flag{Name: "history.pressure-free-mib", Usage: "Accelerate bounded cold history work below this free space (0 = 10% of smallest output volume)"}
-	historyBuildMinFreeFlag = &cli.Uint64Flag{Name: "history.build-min-free-mib", Usage: "Defer new cold builds below this free space; covered hot pruning continues (0 = 2% of smallest output volume; admission only, not peak-space guarantee)"}
+	historyPressureHotFlag  = &cli.Uint64Flag{Name: "history.pressure-hot-mib", Hidden: true, Usage: "Accelerate bounded cold history work above this estimated hot-history SST size (0 = 5% of smallest output volume)"}
+	historyPressureFreeFlag = &cli.Uint64Flag{Name: "history.pressure-free-mib", Hidden: true, Usage: "Accelerate bounded cold history work below this free space (0 = 10% of smallest output volume)"}
+	historyBuildMinFreeFlag = &cli.Uint64Flag{Name: "history.build-min-free-mib", Hidden: true, Usage: "Defer new cold builds below this free space; covered hot pruning continues (0 = 2% of smallest output volume; admission only, not peak-space guarantee)"}
 )
 
 type historyDiskEstimator interface {

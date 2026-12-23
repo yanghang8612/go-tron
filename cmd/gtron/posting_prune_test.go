@@ -106,16 +106,6 @@ func TestRuntimePostingPruneRechecksAfterCoreWait(t *testing.T) {
 	}
 }
 
-func TestPostingPruneEnabled(t *testing.T) {
-	for _, value := range []string{"", "0", "1", "true", " 1", "2"} {
-		got, err := postingPruneEnabled(value)
-		valid := value == "" || value == "0" || value == "1"
-		if (err == nil) != valid || got != (value == "1") {
-			t.Fatalf("%q: enabled=%v err=%v", value, got, err)
-		}
-	}
-}
-
 type directoryPruneUnsupportedTestChain struct{}
 
 func (directoryPruneUnsupportedTestChain) PruneStateChangeDirectoryChunkWithAdmission(_ context.Context, _, _ uint64, _, anchor common.Hash, _ []byte, _ rawdb.StateChangePostingPruneLimits, _ core.StateChangePostingPruneAdmission) (rawdb.StateChangePostingPruneChunkResult, common.Hash, core.StateChangePostingPruneTimings, error) {

@@ -123,7 +123,11 @@ func (c EventLogCompactionConfig) withDefaults() EventLogCompactionConfig {
 		c.MinV5MergeSegments = defaultEventLogCompactionMinV5MergeSegments
 	}
 	if c.TargetVersion == 0 {
-		c.TargetVersion = EventLogSegmentV6Version
+		if c.TxHashResolver != nil {
+			c.TargetVersion = EventLogSegmentV8Version
+		} else {
+			c.TargetVersion = EventLogSegmentV6Version
+		}
 	}
 	return c
 }

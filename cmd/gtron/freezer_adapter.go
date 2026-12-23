@@ -190,8 +190,8 @@ func makeFreezerConfig(ctx *cli.Context) chainfreezer.Config {
 	if ctx.IsSet("freezer.batch") {
 		cfg.BatchBlocks = ctx.Uint64("freezer.batch")
 	}
-	cfg.TransactionIndexEnabled = !ctx.Bool("freezer.tx-index.disable")
-	cfg.DirectV2 = !ctx.Bool("freezer.direct-v2.disable")
+	cfg.TransactionIndexEnabled = true
+	cfg.DirectV2 = true
 	return cfg
 }
 

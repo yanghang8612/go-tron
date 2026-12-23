@@ -59,7 +59,7 @@ const historyCompressionRecordColumnsCold = "5-cold"
 func newHistoryCompressedStreamFormat(ctx context.Context, dir string, chunkSize, workers int, format string) (historyCompressedStream, error) {
 	prefixSize := min(historyHeaderPrefixBytes, chunkSize)
 	switch format {
-	case "5":
+	case "", "5":
 		return newRecordColumnStreamWriterWorkers(dir, prefixSize, workers)
 	case historyCompressionRecordColumnsCold:
 		return newRecordColumnColdStreamWriterWorkers(dir, prefixSize, workers)
@@ -74,7 +74,7 @@ func newHistoryCompressedStreamFormat(ctx context.Context, dir string, chunkSize
 		// Legacy/unannotated callers lack the row evidence needed for CDC or
 		// record-column annotations; preserve their existing auto fallback.
 		return newCompressedBlockStreamWriterWithPrefix(dir, chunkSize, prefixSize, workers, true)
-	case "", "1":
+	case "1":
 		return newCompressedBlockStreamWriterWithPrefix(dir, chunkSize, prefixSize, workers, false)
 	default:
 		return nil, fmt.Errorf("snapshots: invalid history compression format %q", format)

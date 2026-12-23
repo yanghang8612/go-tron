@@ -96,8 +96,6 @@ func makeFreezerConfigFlagSet(t *testing.T, argv []string) *cli.Context {
 		freezerIntervalFlag,
 		freezerMarginFlag,
 		freezerBatchFlag,
-		freezerTxIndexDisableFlag,
-		freezerDirectV2DisableFlag,
 	}
 	set := flag.NewFlagSet("freezer-test", flag.ContinueOnError)
 	for _, cliFlag := range app.Flags {
@@ -111,15 +109,10 @@ func makeFreezerConfigFlagSet(t *testing.T, argv []string) *cli.Context {
 	return cli.NewContext(app, set, nil)
 }
 
-func TestMakeFreezerConfigDirectV2KillSwitch(t *testing.T) {
+func TestMakeFreezerConfigDirectV2AlwaysOn(t *testing.T) {
 	cfg := makeFreezerConfig(makeFreezerConfigFlagSet(t, nil))
 	if !cfg.Enabled || !cfg.V2Enabled || !cfg.DirectV2 || !cfg.TransactionIndexEnabled {
 		t.Fatalf("default freezer config does not use direct V2: %+v", cfg)
-	}
-
-	cfg = makeFreezerConfig(makeFreezerConfigFlagSet(t, []string{"--freezer.direct-v2.disable"}))
-	if cfg.DirectV2 {
-		t.Fatalf("direct V2 kill switch was ignored: %+v", cfg)
 	}
 }
 
@@ -188,8 +181,8 @@ func TestMakeConfigRateLimitAndJSONRPCLimits(t *testing.T) {
 
 func TestMakeConfigSyncImportBatchDefault(t *testing.T) {
 	cfg := makeConfig(makeNodeConfigFlagSet(t, nil))
-	if cfg.SyncImportBatch != tsync.MaxImportBatch {
-		t.Fatalf("SyncImportBatch default = %d, want %d", cfg.SyncImportBatch, tsync.MaxImportBatch)
+	if cfg.SyncImportBatch != 64 {
+		t.Fatalf("SyncImportBatch default = %d, want 64", cfg.SyncImportBatch)
 	}
 }
 
@@ -322,11 +315,11 @@ func TestSyncTransactionLookupETLOptionsDefaultsAndOverflow(t *testing.T) {
 }
 
 func TestShouldEnableAsyncCommit(t *testing.T) {
-	if shouldEnableAsyncCommit(makeNodeConfigFlagSet(t, nil)) {
-		t.Fatal("async commit enabled by default")
+	if !shouldEnableAsyncCommit(makeNodeConfigFlagSet(t, nil)) {
+		t.Fatal("async commit should be enabled by default in v1.0")
 	}
-	if !shouldEnableAsyncCommit(makeNodeConfigFlagSet(t, []string{"--sync.async-commit"})) {
-		t.Fatal("explicit async commit flag was ignored")
+	if shouldEnableAsyncCommit(makeNodeConfigFlagSet(t, []string{"--sync.async-commit=false"})) {
+		t.Fatal("explicit --sync.async-commit=false was ignored")
 	}
 }
 

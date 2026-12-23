@@ -38,8 +38,8 @@ func registeredHistoryCatchupFlag(t *testing.T) *cli.StringFlag {
 	if len(found.EnvVars) != 0 {
 		t.Fatalf("catch-up mode unexpectedly acquired environment defaults: %v", found.EnvVars)
 	}
-	if found.Value != string(snapshots.HistoryCatchupBalanced) {
-		t.Fatalf("production CLI default = %q, want balanced", found.Value)
+	if found.Value != string(snapshots.HistoryCatchupThroughput) {
+		t.Fatalf("production CLI default = %q, want throughput", found.Value)
 	}
 	// urfave flags retain IsSet state. Never share this mutable copy across runs.
 	copy := *found
@@ -56,7 +56,7 @@ func TestRuntimeHistoryCatchupProductionCLI(t *testing.T) {
 		want snapshots.HistoryCatchupMode
 		bad  bool
 	}{
-		{name: "default", want: snapshots.HistoryCatchupBalanced},
+		{name: "default", want: snapshots.HistoryCatchupThroughput},
 		{name: "balanced", args: []string{"--history.catchup-mode=balanced"}, want: snapshots.HistoryCatchupBalanced},
 		{name: "throughput", args: []string{"--history.catchup-mode", "throughput"}, want: snapshots.HistoryCatchupThroughput},
 		{name: "zero-value-compatible", args: []string{"--history.catchup-mode="}, want: snapshots.HistoryCatchupBalanced},

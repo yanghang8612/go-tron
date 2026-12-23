@@ -230,10 +230,8 @@ func TestGtronStartupFailureAfterNetServicesStartsCleansUpCleanly(t *testing.T) 
 	args := []string{
 		"--datadir", fixture.dir,
 		"--genesis", fixture.genesisPath,
-		"--prune.mode", "full",
-		"--history.backlog-admission",
-		"--history.backlog-high-blocks", "1000000",
-		"--history.backlog-low-blocks", "990000",
+		"--prune.mode", "snap",
+		"--history.pressure-hot-mib", "18446744073709551615",
 		"--freezer.disable",
 		"--db.cache", "32",
 		"--db.memtable", "8",
@@ -246,8 +244,8 @@ func TestGtronStartupFailureAfterNetServicesStartsCleansUpCleanly(t *testing.T) 
 		"--pprof.port", "0",
 	}
 	err := gtron(storedReplayTestContext(t, args...))
-	if err == nil || !strings.Contains(err.Error(), "history backlog admission requires enabled cold state history") {
-		t.Fatalf("gtron startup failure error = %v, want backlog admission error", err)
+	if err == nil || !strings.Contains(err.Error(), "history pressure") {
+		t.Fatalf("gtron startup failure error = %v, want history pressure error", err)
 	}
 
 	// Database must have been cleanly closed (no lingering lock or panic) and reopenable.

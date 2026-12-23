@@ -46,10 +46,11 @@ func TestHistorySharedReadCLI(t *testing.T) {
 		want snapshots.HistoryReadOptions
 		bad  bool
 	}{
-		{name: "default"}, {name: "two", args: []string{"--history.shared-read-workers=2"}, want: snapshots.HistoryReadOptions{Workers: 2}},
+		{name: "default", want: snapshots.HistoryReadOptions{ChunkCache: true}},
+		{name: "two", args: []string{"--history.shared-read-workers=2"}, want: snapshots.HistoryReadOptions{Workers: 2, ChunkCache: true}},
 		{name: "four-cache", args: []string{"--history.shared-read-workers=4", "--history.shared-chunk-cache"}, want: snapshots.HistoryReadOptions{Workers: 4, ChunkCache: true}},
-		{name: "eight", args: []string{"--history.shared-read-workers=8"}, want: snapshots.HistoryReadOptions{Workers: 8}},
-		{name: "cache-serial", args: []string{"--history.shared-chunk-cache=true"}, want: snapshots.HistoryReadOptions{ChunkCache: true}},
+		{name: "eight", args: []string{"--history.shared-read-workers=8"}, want: snapshots.HistoryReadOptions{Workers: 8, ChunkCache: true}},
+		{name: "cache-false", args: []string{"--history.shared-chunk-cache=false"}, want: snapshots.HistoryReadOptions{ChunkCache: false}},
 		{name: "one", args: []string{"--history.shared-read-workers=1"}, bad: true}, {name: "negative", args: []string{"--history.shared-read-workers=-2"}, bad: true},
 		{name: "three", args: []string{"--history.shared-read-workers=3"}, bad: true}, {name: "large", args: []string{"--history.shared-read-workers=64"}, bad: true},
 	} {

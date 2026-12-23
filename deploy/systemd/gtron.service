@@ -24,24 +24,21 @@ Environment=ZCASH_PARAMS_DIR=/data/gtron/params
 # See docs/operations/snapshot-bootstrap.md for the exact variables.
 EnvironmentFile=-/etc/gtron/snapshot.env
 
-# Go runtime
-Environment=GOMEMLIMIT=8GiB
+# Go runtime & glibc allocator arena cap (keeps Pebble C.calloc RSS bounded)
+Environment=GOMEMLIMIT=20GiB
 Environment=GOGC=100
-# Cap glibc malloc arenas so Pebble manual.New (C.calloc) does not fragment
-# across 8*vCPU 64 MiB arenas, keeping RSS bounded and preserving OS page cache.
-Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_ARENA_MAX=4
 
-# Async commit pipeline
+# Async commit pipeline depth (async commit is enabled by default in v1.0)
 Environment=GTRON_ASYNC_COMMIT_DEPTH=4
 
-# Note: --exec.parallel-transfers is intentionally omitted from the default
-# production template while boundary serial re-verification remains active,
-# keeping serial Pebble GetCursor storage-scope reuse enabled on every block.
+# Minimal v1.0 production CLI: storage formats (Ancient V2, tx-index V4,
+# Event-Log V8 + Index V3, History V7+V13, CompactRoutingV2, MuHash3072,
+# hot changeset dedup/shared-chunk cache, posting/range pruning, async commit)
+# are all locked on by default.
 ExecStart=/data/gtron/go-tron/build/bin/gtron \
     --datadir /data/gtron/main/datadir \
     --prune.mode snap \
-    --sync.async-commit \
-    --snapshot.compact-event-logs \
     --p2p.port 18890 \
     --external.ip <YOUR_EXTERNAL_IP> \
     --http.port 8090 \
@@ -55,21 +52,16 @@ ExecStart=/data/gtron/go-tron/build/bin/gtron \
     --maxpeers 30 \
     --db.cache 12288 \
     --db.handles 8192 \
-    --state.trie.cache 128 \
     --log.file /data/gtron/main/gtron.log \
     --log.file.format json \
     --log.file.verbosity 3 \
     --log.file.max-size 200 \
     --log.file.max-backups 10
 
-# 控制台输出精简 terminal INFO 交给 journald；轮转文件落盘结构化 JSON INFO（200MiB x 10，
-# 避免常态 DEBUG 放大共享盘写负载；临时排障通过本机 POST 127.0.0.1:6062/debug/log 带 TTL 开启）。
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=gtron
 
-# A clean operator/systemd stop must stay stopped for maintenance. Deployment
-# jobs explicitly start the service again; only unexpected exits auto-restart.
 Restart=on-failure
 RestartSec=15
 
@@ -78,12 +70,6 @@ TimeoutStopSec=600
 KillSignal=SIGTERM
 
 LimitNOFILE=131072
-
-# CentOS 7 / systemd 219: MemorySoftLimit is unsupported. The 40 GiB hard
-# limit is the selected mainnet cold-history budget. Keep the Go
-# runtime soft limit at 8 GiB. The 12 GiB Pebble budget splits into 11.5 GiB
-# hot / 0.5 GiB history; memtable reservations reduce actual block-cache targets.
-# These are not additive RSS bounds. See docs/archive/specs/2026-10-15-pebble-data-cache-budget.md.
 MemoryLimit=40G
 
 [Install]

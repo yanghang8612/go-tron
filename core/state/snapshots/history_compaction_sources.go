@@ -12,14 +12,17 @@ import (
 	"github.com/ethereum/go-ethereum/metrics"
 )
 
-const maxHistoryCompactionSourceWorkers = 8
+const (
+	defaultHistoryCompactionSourceWorkers = 2
+	maxHistoryCompactionSourceWorkers     = 8
+)
 
 var historySourceWorkersGauge = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"compaction/source_workers", nil)
 
 func historyCompactionSourceWorkers() (int, error) {
 	value := strings.TrimSpace(os.Getenv("GTRON_HISTORY_COMPACTION_SOURCE_WORKERS"))
 	if value == "" {
-		return 1, nil
+		return defaultHistoryCompactionSourceWorkers, nil
 	}
 	n, err := strconv.Atoi(value)
 	if err != nil || n < 1 || n > maxHistoryCompactionSourceWorkers {
@@ -33,7 +36,7 @@ func resolveHistoryCompactionSourceWorkers(configured int) (int, error) {
 		return historyCompactionSourceWorkers()
 	}
 	if configured == 0 {
-		return 1, nil
+		return defaultHistoryCompactionSourceWorkers, nil
 	}
 	if configured < 1 || configured > maxHistoryCompactionSourceWorkers {
 		return 0, fmt.Errorf("snapshots: unsupported source worker count %d", configured)

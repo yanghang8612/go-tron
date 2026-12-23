@@ -1007,7 +1007,10 @@ func New(file string, cache int, handles int, namespace string, readonly bool, t
 		return nil, fmt.Errorf("invalid max concurrent compactions %d", tune.MaxConcurrentCompactions)
 	}
 	pointMode := os.Getenv("GTRON_PEBBLE_BOUNDED_POINT_READ")
-	if pointMode != "" && pointMode != "iterator" && pointMode != "get" {
+	if pointMode == "" {
+		pointMode = "get"
+	}
+	if pointMode != "iterator" && pointMode != "get" {
 		return nil, fmt.Errorf("invalid GTRON_PEBBLE_BOUNDED_POINT_READ %q (want iterator or get)", pointMode)
 	}
 	// Ensure we have some minimal caching and file guarantees

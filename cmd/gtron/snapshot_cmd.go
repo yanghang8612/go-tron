@@ -131,16 +131,19 @@ var (
 		Name:    "snapshot.etl.tempdir",
 		Usage:   "Parent directory for temporary snapshot ETL run files",
 		EnvVars: []string{"GTRON_SNAPSHOT_ETL_TEMPDIR"},
+		Hidden:  true,
 	}
 	snapshotETLBufferMiBFlag = &cli.Uint64Flag{
 		Name:    "snapshot.etl.buffer",
 		Usage:   "Snapshot ETL memory buffer limit in MiB (0 = default)",
 		EnvVars: []string{"GTRON_SNAPSHOT_ETL_BUFFER"},
+		Hidden:  true,
 	}
 	snapshotETLBatchMiBFlag = &cli.Uint64Flag{
 		Name:    "snapshot.etl.batch",
 		Usage:   "Snapshot ETL output batch size in MiB (0 = default)",
 		EnvVars: []string{"GTRON_SNAPSHOT_ETL_BATCH"},
+		Hidden:  true,
 	}
 	snapshotHistoryMigrateYesFlag = &cli.BoolFlag{
 		Name:  "yes",
@@ -156,39 +159,10 @@ var (
 	}
 	snapshotEventLogVersionFlag = &cli.UintFlag{
 		Name:    "snapshot.event-log.version",
-		Usage:   "Main event-log snapshot writer version: 2 (legacy), 4 (topic-deduplicated dictionary + framed Zstd), 5 (compressed row/lookup + bloom sidecar), 6 (unified 32B topic dictionary + Zstd-framed/chunked postings + bloom sidecar), 7 (columnar 2048-row frames + 128 KiB compact-word Zstd-Better payloads + unified topic lookup), or 8 (txDict-free V7; resolves txHash on read from ancient/v2/bodies)",
-		Value:   statesnapshots.EventLogSegmentV6Version,
+		Usage:   "Event-log snapshot writer version (default 8: txDict-free columnar format resolving txHash from ancient/v2/bodies)",
+		Value:   statesnapshots.EventLogSegmentV8Version,
 		EnvVars: []string{"GTRON_SNAPSHOT_EVENT_LOG_VERSION"},
-	}
-	snapshotCompactEventLogsFlag = &cli.BoolFlag{
-		Name:    "snapshot.compact-event-logs",
-		Usage:   "Enable gated background compaction of legacy/small event-log segments into 65k-block V6+V3 pairs",
-		Value:   true,
-		EnvVars: []string{"GTRON_SNAPSHOT_COMPACT_EVENT_LOGS"},
-	}
-	snapshotUpgradeHistoryAccessorsV12Flag = &cli.BoolFlag{
-		Name:    "snapshot.upgrade-history-accessors-v12",
-		Usage:   "Enable lowest-priority idle background upgrades of existing V9/V10 state-domain-change accessors to V12",
-		Value:   false,
-		EnvVars: []string{"GTRON_SNAPSHOT_UPGRADE_HISTORY_ACCESSORS_V12"},
-	}
-	snapshotOmitV12IndexFlag = &cli.BoolFlag{
-		Name:    "snapshot.omit-v12-index",
-		Usage:   "Omit redundant .idx companions on newly built V11/V12 self-indexed state-domain-change segments and enable lowest-priority idle pruning of existing V12 .idx files",
-		Value:   false,
-		EnvVars: []string{"GTRON_SNAPSHOT_OMIT_V12_INDEX"},
-	}
-	snapshotCompactRoutingV2Flag = &cli.BoolFlag{
-		Name:    "snapshot.compact-routing-v2",
-		Usage:   "Emit compact Merkle columnar Zstd routing shards (GTSTRT02/GTAUXR02/GTACRT03) and enable lowest-priority idle upgrades of legacy uncompressed routing shards",
-		Value:   false,
-		EnvVars: []string{"GTRON_SNAPSHOT_COMPACT_ROUTING_V2"},
-	}
-	snapshotUpgradeHistoryV7Flag = &cli.BoolFlag{
-		Name:    "snapshot.upgrade-history-v7",
-		Usage:   "Enable lowest-priority idle background transcoding of chronological V6 state-domain-change segments into key-clustered self-indexed V7+V13 pairs",
-		Value:   false,
-		EnvVars: []string{"GTRON_SNAPSHOT_UPGRADE_HISTORY_V7"},
+		Hidden:  true,
 	}
 	snapshotRoutingV2MaxShardsFlag = &cli.Uint64Flag{
 		Name:  "max-shards",
