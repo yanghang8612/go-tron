@@ -9,6 +9,8 @@ import (
 	"github.com/ethereum/go-ethereum/metrics"
 )
 
+const stateDomainChangeHistoryWriteBufferSize = 256 << 10
+
 // History builds create several large buffered writers in sequence: the tx
 // range table, segment/index pair, and exact/group accessor files. Reusing the
 // fixed-size buffers keeps that sequencing from turning into repeated large

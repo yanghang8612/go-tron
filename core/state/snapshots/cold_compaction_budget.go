@@ -61,12 +61,6 @@ type historyCompactionBudgetState struct {
 	eventLogCompactLastBusy        bool
 	sectionBloomCompactIdleGen     uint64
 	historyCompactIdleGen          uint64
-	accessorV12UpgradeIdleGen      uint64
-	accessorV12Skipped             map[string]struct{}
-	v12IndexPruneIdleGen           uint64
-	v12IndexPruneSkipped           map[string]struct{}
-	historyV7UpgradeIdleGen        uint64
-	historyV7UpgradeSkipped        map[string]struct{}
 	pendingEventLogRetiredTrim     []string
 	pendingEventLogRetiredTrimRefs map[string]SegmentRef
 }
@@ -408,7 +402,7 @@ func (r *Runner) hasPotentialIdleCompaction(now time.Time) (bool, error) {
 	}
 	if ok && maxSteps >= 2 && (r.compactionBudget.historyCompactIdleGen == 0 || r.compactionBudget.historyCompactIdleGen != manifest.Generation) {
 		candidates := filterHistoryProofProtectedCandidates(r.cfg.Dir, historyCompactionCandidates(manifest, cfg))
-		applyIdleCaps := !r.cfg.HistoryReferenceContainer && r.cfg.HistoryDataset == SegmentDatasetStateDomainChange
+		applyIdleCaps := r.cfg.HistoryDataset == SegmentDatasetStateDomainChange
 		if hasPotentialIdleHistoryMerge(candidates, maxSteps, applyIdleCaps) {
 			return true, nil
 		}
@@ -419,16 +413,7 @@ func (r *Runner) hasPotentialIdleCompaction(now time.Time) (bool, error) {
 	if r.hasPotentialEventLogCompaction(manifest, false) {
 		return true, nil
 	}
-	if r.hasPotentialSectionBloomCompaction(manifest, false) {
-		return true, nil
-	}
-	if r.hasPotentialHistoryAccessorV12Upgrade(manifest, false) {
-		return true, nil
-	}
-	if r.hasPotentialHistoryV12IndexPrune(manifest, false) {
-		return true, nil
-	}
-	return r.hasPotentialHistoryV7Upgrade(manifest, false), nil
+	return r.hasPotentialSectionBloomCompaction(manifest, false), nil
 }
 
 func (r *Runner) syncEventLogCompactionMode(busy bool) {
@@ -712,277 +697,6 @@ func (r *Runner) tryCompactSectionBlooms(ctx context.Context, busy bool) (Sectio
 	return res, false, nil
 }
 
-func (r *Runner) hasPotentialHistoryAccessorV12Upgrade(manifest *Manifest, busy bool) bool {
-	if busy || !r.cfg.UpgradeHistoryAccessorsV12 || r.cfg.HistoryReferenceContainer ||
-		r.cfg.HistoryDataset != SegmentDatasetStateDomainChange || manifest == nil {
-		return false
-	}
-	if r.compactionBudget.accessorV12UpgradeIdleGen != 0 && r.compactionBudget.accessorV12UpgradeIdleGen == manifest.Generation {
-		return false
-	}
-	has, err := hasEligibleHistoryAccessorV12(r.cfg.Dir, manifest, r.compactionBudget.accessorV12Skipped)
-	if err != nil {
-		return false
-	}
-	if !has {
-		r.compactionBudget.accessorV12UpgradeIdleGen = manifest.Generation
-	}
-	return has
-}
-
-func (r *Runner) tryUpgradeHistoryAccessorV12(ctx context.Context, busy bool) (HistoryAccessorV12UpgradeResult, bool, error) {
-	if busy || !r.cfg.UpgradeHistoryAccessorsV12 || r.cfg.HistoryReferenceContainer ||
-		r.cfg.HistoryDataset != SegmentDatasetStateDomainChange {
-		return HistoryAccessorV12UpgradeResult{}, false, nil
-	}
-	manifest, err := loadProductionManifestReadOnly(r.cfg.Dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return HistoryAccessorV12UpgradeResult{}, false, nil
-		}
-		return HistoryAccessorV12UpgradeResult{}, false, err
-	}
-	if r.compactionBudget.accessorV12UpgradeIdleGen != 0 && r.compactionBudget.accessorV12UpgradeIdleGen == manifest.Generation {
-		return HistoryAccessorV12UpgradeResult{}, false, nil
-	}
-	res, err := UpgradeHistoryAccessorsV12Context(ctx, r.cfg.Dir, HistoryAccessorV12UpgradeOptions{
-		Workers:           1,
-		MaxSegments:       1,
-		MinSavingsPercent: 1,
-		RetainObsolete:    r.cfg.RetainObsoleteSegments,
-		SkipAccessorPaths: r.compactionBudget.accessorV12Skipped,
-	})
-	if err != nil {
-		if errors.Is(err, errPendingHistoryMigrationJournal) {
-			return HistoryAccessorV12UpgradeResult{}, false, nil
-		}
-		return HistoryAccessorV12UpgradeResult{}, false, err
-	}
-	if res == nil {
-		return HistoryAccessorV12UpgradeResult{}, false, nil
-	}
-	if len(res.SkippedPaths) > 0 {
-		if r.compactionBudget.accessorV12Skipped == nil {
-			r.compactionBudget.accessorV12Skipped = make(map[string]struct{}, len(res.SkippedPaths))
-		}
-		for _, p := range res.SkippedPaths {
-			r.compactionBudget.accessorV12Skipped[p] = struct{}{}
-		}
-	}
-	if res.Upgraded > 0 {
-		r.compactionBudget.accessorV12UpgradeIdleGen = 0
-		r.compactionBudget.historyCompactIdleGen = 0
-		r.compactionBudget.nonEventCompactionTurns++
-		coldSnapshotLog.Info("Upgraded cold history accessor to V12",
-			"fromTx", res.LastFromTxNum,
-			"toTx", res.LastToTxNum,
-			"before", gtronlog.Bytes(res.BytesBefore),
-			"after", gtronlog.Bytes(res.BytesAfter),
-			"saved", gtronlog.Bytes(res.BytesSaved),
-			"remaining", res.RemainingEligible,
-			"elapsed", time.Duration(res.ElapsedSeconds*float64(time.Second)).Round(time.Millisecond),
-		)
-		return *res, true, nil
-	}
-	if res.RemainingEligible == 0 {
-		r.compactionBudget.accessorV12UpgradeIdleGen = manifest.Generation
-	}
-	return *res, false, nil
-}
-
-func (r *Runner) hasPotentialHistoryV12IndexPrune(manifest *Manifest, busy bool) bool {
-	if busy || !r.cfg.OmitV12HistoryIndex || r.cfg.HistoryReferenceContainer ||
-		r.cfg.HistoryDataset != SegmentDatasetStateDomainChange || manifest == nil {
-		return false
-	}
-	if r.compactionBudget.v12IndexPruneIdleGen != 0 && r.compactionBudget.v12IndexPruneIdleGen == manifest.Generation {
-		return false
-	}
-	cfg, ok := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
-	if !ok {
-		return false
-	}
-	for _, c := range historyCompactionCandidates(manifest, cfg) {
-		if !isStateDomainChangeBinarySegmentPath(c.history.Path) {
-			continue
-		}
-		if _, skipped := r.compactionBudget.v12IndexPruneSkipped[c.history.Path]; skipped {
-			continue
-		}
-		if _, hasIdx := historyCompactionCompanion(c, SegmentInverted); hasIdx {
-			return true
-		}
-	}
-	r.compactionBudget.v12IndexPruneIdleGen = manifest.Generation
-	return false
-}
-
-func (r *Runner) tryPruneHistoryV12Indexes(ctx context.Context, busy bool) (HistoryV12IndexPruneResult, bool, error) {
-	if busy || !r.cfg.OmitV12HistoryIndex || r.cfg.HistoryReferenceContainer ||
-		r.cfg.HistoryDataset != SegmentDatasetStateDomainChange {
-		return HistoryV12IndexPruneResult{}, false, nil
-	}
-	manifest, err := loadProductionManifestReadOnly(r.cfg.Dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return HistoryV12IndexPruneResult{}, false, nil
-		}
-		return HistoryV12IndexPruneResult{}, false, err
-	}
-	if r.compactionBudget.v12IndexPruneIdleGen != 0 && r.compactionBudget.v12IndexPruneIdleGen == manifest.Generation {
-		return HistoryV12IndexPruneResult{}, false, nil
-	}
-	res, err := PruneV12IndexesContext(ctx, r.cfg.Dir, HistoryV12IndexPruneOptions{
-		MaxSegments:      8,
-		RetainObsolete:   r.cfg.RetainObsoleteSegments,
-		SkipHistoryPaths: r.compactionBudget.v12IndexPruneSkipped,
-	})
-	if err != nil {
-		if errors.Is(err, errPendingHistoryMigrationJournal) {
-			return HistoryV12IndexPruneResult{}, false, nil
-		}
-		return HistoryV12IndexPruneResult{}, false, err
-	}
-	if res == nil {
-		return HistoryV12IndexPruneResult{}, false, nil
-	}
-	if len(res.SkippedPaths) > 0 {
-		if r.compactionBudget.v12IndexPruneSkipped == nil {
-			r.compactionBudget.v12IndexPruneSkipped = make(map[string]struct{}, len(res.SkippedPaths))
-		}
-		for _, p := range res.SkippedPaths {
-			r.compactionBudget.v12IndexPruneSkipped[p] = struct{}{}
-		}
-	}
-	if res.Pruned > 0 {
-		r.compactionBudget.v12IndexPruneIdleGen = 0
-		r.compactionBudget.historyCompactIdleGen = 0
-		r.compactionBudget.nonEventCompactionTurns++
-		coldSnapshotLog.Info("Pruned redundant V12 history .idx companions",
-			"pruned", res.Pruned,
-			"freed", gtronlog.Bytes(res.IndexBytesFreed),
-			"reclaimable", gtronlog.Bytes(res.IndexBytesReclaimable),
-			"remaining", res.RemainingEligible,
-			"elapsed", time.Duration(res.ElapsedSeconds*float64(time.Second)).Round(time.Millisecond),
-		)
-		return *res, true, nil
-	}
-	if res.RemainingEligible == 0 && res.Deferred == 0 {
-		r.compactionBudget.v12IndexPruneIdleGen = manifest.Generation
-	}
-	return *res, false, nil
-}
-
-func (r *Runner) hasPotentialHistoryV7Upgrade(manifest *Manifest, busy bool) bool {
-	if busy || !r.cfg.UpgradeHistoryV7 || r.cfg.HistoryReferenceContainer ||
-		r.cfg.HistoryDataset != SegmentDatasetStateDomainChange || manifest == nil {
-		return false
-	}
-	if r.compactionBudget.historyV7UpgradeIdleGen != 0 && r.compactionBudget.historyV7UpgradeIdleGen == manifest.Generation {
-		return false
-	}
-	cfg, ok := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
-	if !ok {
-		return false
-	}
-	for _, c := range historyCompactionCandidates(manifest, cfg) {
-		if !isStateDomainChangeBinarySegmentPath(c.history.Path) {
-			continue
-		}
-		if _, skipped := r.compactionBudget.historyV7UpgradeSkipped[c.history.Path]; skipped {
-			continue
-		}
-		accRef, okAcc := historyCompactionCompanion(c, SegmentAccessor)
-		if !okAcc {
-			continue
-		}
-		// Quick manifest/header hint: any paired history segment not yet skipped
-		// warrants checking eligibility once per manifest generation.
-		segMagic, okMagic, err := probeHistorySegmentMagic(r.cfg.Dir, c.history)
-		if err != nil {
-			continue
-		}
-		if !okMagic || segMagic == historyKeyClusteredSegmentMagic || string(segMagic[:]) == historyReferenceMagic {
-			continue
-		}
-		accVer, isRawKV, err := probeHistoryAccessorV12Version(r.cfg.Dir, accRef)
-		if err != nil {
-			continue
-		}
-		if isRawKV && isStateDomainChangeKeyAccessor(accVer) && !isHistoryKeyClusteredAccessor(accVer) {
-			return true
-		}
-	}
-	r.compactionBudget.historyV7UpgradeIdleGen = manifest.Generation
-	return false
-}
-
-func (r *Runner) tryUpgradeHistoryV7(ctx context.Context, busy bool) (HistoryV7UpgradeResult, bool, error) {
-	if busy || !r.cfg.UpgradeHistoryV7 || r.cfg.HistoryReferenceContainer ||
-		r.cfg.HistoryDataset != SegmentDatasetStateDomainChange {
-		return HistoryV7UpgradeResult{}, false, nil
-	}
-	manifest, err := loadProductionManifestReadOnly(r.cfg.Dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return HistoryV7UpgradeResult{}, false, nil
-		}
-		return HistoryV7UpgradeResult{}, false, err
-	}
-	if r.compactionBudget.historyV7UpgradeIdleGen != 0 && r.compactionBudget.historyV7UpgradeIdleGen == manifest.Generation {
-		return HistoryV7UpgradeResult{}, false, nil
-	}
-	res, err := UpgradeHistoryV7Context(ctx, r.cfg.Dir, HistoryV7UpgradeOptions{
-		Workers:           1,
-		MaxSegments:       1,
-		MinSavingsPercent: 1,
-		ETLBufferLimit:    r.cfg.ETL.BufferLimit,
-		RetainObsolete:    r.cfg.RetainObsoleteSegments,
-		SkipHistoryPaths:  r.compactionBudget.historyV7UpgradeSkipped,
-	})
-	if err != nil {
-		if errors.Is(err, errPendingHistoryMigrationJournal) {
-			return HistoryV7UpgradeResult{}, false, nil
-		}
-		return HistoryV7UpgradeResult{}, false, err
-	}
-	if res == nil {
-		return HistoryV7UpgradeResult{}, false, nil
-	}
-	if len(res.SkippedPaths) > 0 {
-		if r.compactionBudget.historyV7UpgradeSkipped == nil {
-			r.compactionBudget.historyV7UpgradeSkipped = make(map[string]struct{}, len(res.SkippedPaths))
-		}
-		for _, p := range res.SkippedPaths {
-			r.compactionBudget.historyV7UpgradeSkipped[p] = struct{}{}
-		}
-	}
-	if res.Upgraded > 0 {
-		r.compactionBudget.historyV7UpgradeIdleGen = 0
-		r.compactionBudget.historyCompactIdleGen = 0
-		r.compactionBudget.nonEventCompactionTurns++
-		saved := uint64(0)
-		if res.BytesSaved > 0 {
-			saved = uint64(res.BytesSaved)
-		}
-		coldSnapshotLog.Info("Upgraded history segment to key-clustered V7+V13",
-			"upgraded", res.Upgraded,
-			"fromTx", res.LastFromTxNum,
-			"toTx", res.LastToTxNum,
-			"before", gtronlog.Bytes(res.BytesBefore),
-			"after", gtronlog.Bytes(res.BytesAfter),
-			"saved", gtronlog.Bytes(saved),
-			"remaining", res.RemainingEligible,
-			"elapsed", time.Duration(res.ElapsedSeconds*float64(time.Second)).Round(time.Millisecond),
-		)
-		return *res, true, nil
-	}
-	if res.RemainingEligible == 0 && res.Deferred == 0 {
-		r.compactionBudget.historyV7UpgradeIdleGen = manifest.Generation
-	}
-	return *res, false, nil
-}
-
 func historyCompactionRecovery(work time.Duration, failed bool) time.Duration {
 	recovery := time.Duration(math.MaxInt64)
 	if work <= time.Duration(math.MaxInt64)/4 {
@@ -1176,7 +890,7 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 			r.compactionBudget.notBefore = historyRecoveryDeadline(time.Now(), total.Recovery)
 			total.RetryAfter = total.Recovery
 			total.RetryDeadline = r.compactionBudget.notBefore
-		} else if !busy && err == nil && (total.Merged || total.RoutingBuilt || total.EventLogsCompacted || total.SectionBloomsCompacted || total.AccessorsUpgradedV12 || total.V12IndexesPruned || total.HistoryUpgradedV7) &&
+		} else if !busy && err == nil && (total.Merged || total.RoutingBuilt || total.EventLogsCompacted || total.SectionBloomsCompacted) &&
 			r.throughputCatchup() && r.cfg.CatchupHeavyWorkCooldown > 0 {
 			// In idle drain with MaxCompactionPasses=1 (or after one bounded
 			// event-log/routing turn), schedule the next bounded compaction
@@ -1341,11 +1055,10 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 		r.compactionBudget.outerMetrics = newHistoryCompactionOuterMetrics(r.cfg.MetricsNamespace)
 	}
 	cfg := CompactionConfig{
-		outerMetrics:       r.compactionBudget.outerMetrics,
-		ReferenceContainer: r.cfg.HistoryReferenceContainer,
-		MaxSteps:           r.cfg.CompactMaxSteps,
-		DeleteObsolete:     !r.cfg.RetainObsoleteSegments,
-		ETLBufferLimit:     r.cfg.ETL.BufferLimit,
+		outerMetrics:   r.compactionBudget.outerMetrics,
+		MaxSteps:       r.cfg.CompactMaxSteps,
+		DeleteObsolete: !r.cfg.RetainObsoleteSegments,
+		ETLBufferLimit: r.cfg.ETL.BufferLimit,
 	}
 	drain := !catchingUp
 	idleHealthy := false
@@ -1356,19 +1069,17 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 		cfg.MaxInputRecords = busyHistoryCompactionInputRecords
 		cfg.MaxSources = busyHistoryCompactionSources
 		cfg.SourceWorkers = busyHistoryCompactionSourceWorkers
-		if !cfg.ReferenceContainer {
-			if r.compactionBudget.inputCosts == nil {
-				r.compactionBudget.inputCosts = newHistoryCompactionCostCache()
-			}
-			cfg.inputCostCache = r.compactionBudget.inputCosts
+		if r.compactionBudget.inputCosts == nil {
+			r.compactionBudget.inputCosts = newHistoryCompactionCostCache()
 		}
+		cfg.inputCostCache = r.compactionBudget.inputCosts
 		drain = false
 	} else {
 		if catchingUp {
 			cfg.MinSteps = r.cfg.CompactMaxSteps
 		}
 		idleHealthy = r.historyLoadPermitsMerge()
-		if !cfg.ReferenceContainer && r.cfg.HistoryDataset == SegmentDatasetStateDomainChange {
+		if r.cfg.HistoryDataset == SegmentDatasetStateDomainChange {
 			cfg.MaxInputBytes = idleHistoryCompactionMaxInputBytes
 			cfg.MaxInputRecords = idleHistoryCompactionMaxInputRecords
 			cfg.MaxSources = idleHistoryCompactionMaxSources
@@ -1399,7 +1110,7 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 		if err := contextError(ctx); err != nil {
 			return total, err
 		}
-		result, err := CompactHistoryDomainContext(withOmitV12HistoryIndex(ctx, r.cfg.OmitV12HistoryIndex), r.cfg.Dir, r.cfg.HistoryDataset, cfg)
+		result, err := CompactHistoryDomainContext(ctx, r.cfg.Dir, r.cfg.HistoryDataset, cfg)
 		if err != nil {
 			return total, err
 		}
@@ -1441,40 +1152,9 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 					total.EventLogsCompacted = true
 					total.EventLogCompaction = evRes
 				}
-				if !total.EventLogsCompacted && !busy {
-					v12Res, upgraded, v12Err := r.tryUpgradeHistoryAccessorV12(ctx, busy)
-					if v12Err != nil {
-						return total, v12Err
-					}
-					if upgraded {
-						total.Dataset = r.cfg.HistoryDataset
-						total.AccessorsUpgradedV12 = true
-						total.AccessorUpgradeV12 = v12Res
-					} else {
-						pruneRes, pruned, pruneErr := r.tryPruneHistoryV12Indexes(ctx, busy)
-						if pruneErr != nil {
-							return total, pruneErr
-						}
-						if pruned {
-							total.Dataset = r.cfg.HistoryDataset
-							total.V12IndexesPruned = true
-							total.V12IndexPrune = pruneRes
-						} else {
-							v7Res, v7Upgraded, v7Err := r.tryUpgradeHistoryV7(ctx, busy)
-							if v7Err != nil {
-								return total, v7Err
-							}
-							if v7Upgraded {
-								total.Dataset = r.cfg.HistoryDataset
-								total.HistoryUpgradedV7 = true
-								total.HistoryUpgradeV7 = v7Res
-							}
-						}
-					}
-				}
 			}
 			if !total.Merged {
-				if total.EventLogsCompacted || total.SectionBloomsCompacted || total.AccessorsUpgradedV12 || total.V12IndexesPruned || total.HistoryUpgradedV7 {
+				if total.EventLogsCompacted || total.SectionBloomsCompacted {
 					total.DeferReason = ""
 					return total, nil
 				}

@@ -18,9 +18,8 @@ import (
 // original serial reader and automatic codec topology. Enhanced reads retain
 // one serial record/CDC consumer; cache-only reads may join an admitted event builder.
 type HistoryReadOptions struct {
-	Workers            int
-	ChunkCache         bool
-	ReferenceContainer bool
+	Workers    int
+	ChunkCache bool
 }
 
 func (o HistoryReadOptions) Validate() error {
@@ -30,10 +29,10 @@ func (o HistoryReadOptions) Validate() error {
 	return nil
 }
 func (o HistoryReadOptions) enabled() bool {
-	return o.Workers != 0 || o.ChunkCache || o.ReferenceContainer
+	return o.Workers != 0 || o.ChunkCache
 }
 func (o HistoryReadOptions) compressionWorkers() int {
-	if o.enabled() && !o.ReferenceContainer {
+	if o.enabled() {
 		return 1
 	}
 	return 0
@@ -86,8 +85,8 @@ func historyReadOptionsForSource(source ethdb.Iteratee, reads HistoryReadOptions
 }
 
 func (r *Runner) selectHistoryReadOptions(forcedBusy bool, now time.Time) (HistoryReadOptions, historyReadFallback) {
-	requested := HistoryReadOptions{Workers: r.cfg.HistorySharedReadWorkers, ChunkCache: r.cfg.HistorySharedChunkCache, ReferenceContainer: r.cfg.HistoryReferenceContainer}
-	none := HistoryReadOptions{ReferenceContainer: requested.ReferenceContainer}
+	requested := HistoryReadOptions{Workers: r.cfg.HistorySharedReadWorkers, ChunkCache: r.cfg.HistorySharedChunkCache}
+	var none HistoryReadOptions
 	if requested.Workers == 0 && !requested.ChunkCache {
 		return none, historyReadDisabled
 	}
@@ -187,10 +186,6 @@ func buildStateHistoryReadContext(ctx context.Context, db ethdb.Iteratee, dir st
 			refs = nil
 		}
 	}()
-	if reads.ReferenceContainer {
-		refs, _, err = BuildStateHistoryReferenceTrioReadContext(ctx, view, dir, ref.FromTxNum, ref.ToTxNum, blockRange.from, blockRange.to, ref.Path, opts, reads.Workers)
-		return refs, errors.Join(err, ctx.Err())
-	}
 	if cfg.IterateHotHistoryBlockTxBorrowed == nil || cfg.IterateHotHistoryTxRangeBorrowed == nil {
 		return nil, fmt.Errorf("snapshots: bounded history reader hooks missing for %s", cfg.Dataset)
 	}

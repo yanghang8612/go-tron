@@ -2,7 +2,6 @@ package snapshots
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -501,117 +500,6 @@ func TestBuildStateDomainChangeHistoryFallsBackForUnorderedHotRows(t *testing.T)
 	}
 }
 
-func TestBuildStateDomainChangeHistoryStreamHonorsCompressionGate(t *testing.T) {
-	previous := CompressHistorySegments
-	CompressHistorySegments = false
-	defer func() { CompressHistorySegments = previous }()
-
-	dir := t.TempDir()
-	db := rawdb.NewMemoryDatabase()
-	owner := common.BytesToAddress(append([]byte{common.AddressPrefixMainnet}, bytes.Repeat([]byte{0x5b}, common.AccountIDLength)...))
-	if err := rawdb.WriteStateTxRange(db, 1, common.Hash{0x01}, 10, 10); err != nil {
-		t.Fatal(err)
-	}
-	if err := rawdb.WriteStateDomainChange(db, &rawdb.StateDomainChange{
-		BlockNum: 1, BlockHash: common.Hash{0x01}, TxNum: 10, Seq: 1,
-		FlatDomain: rawdb.StateFlatDomainKVLatest, Owner: owner,
-		Domain: kvdomains.ContractStorage, Key: []byte("slot"), NextExists: true, Next: []byte("value"),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	refs, err := BuildStateDomainChangeHistorySegmentsFromDB(db, dir, 10, 10, "history/state-domain-change-10-10.seg")
-	if err != nil {
-		t.Fatalf("build uncompressed streamed history: %v", err)
-	}
-	if len(refs) != 3 {
-		t.Fatalf("refs = %+v, want history+accessor+index", refs)
-	}
-	file, err := os.Open(filepath.Join(dir, refs[0].Path))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	var magic [8]byte
-	if _, err := file.ReadAt(magic[:], 0); err != nil {
-		t.Fatal(err)
-	}
-	if string(magic[:]) == compressedBlockMagic {
-		t.Fatalf("streamed history segment was compressed with gate disabled")
-	}
-	if err := verifyStateDomainChangeBinaryCompanionsAgainstSegment(dir, refs[0], refs[2], refs[1]); err != nil {
-		t.Fatalf("verify uncompressed streamed companions: %v", err)
-	}
-}
-
-func TestValidateBuiltStateDomainChangeBinaryFilesRejectsCorruptV7Directory(t *testing.T) {
-	dir := t.TempDir()
-	db := rawdb.NewMemoryDatabase()
-	owner := common.BytesToAddress(append([]byte{common.AddressPrefixMainnet}, bytes.Repeat([]byte{0x5e}, common.AccountIDLength)...))
-	if err := rawdb.WriteStateTxRange(db, 1, common.Hash{0x01}, 10, 10); err != nil {
-		t.Fatal(err)
-	}
-	if err := rawdb.WriteStateDomainChange(db, &rawdb.StateDomainChange{
-		BlockNum: 1, BlockHash: common.Hash{0x01}, TxNum: 10, Seq: 1,
-		FlatDomain: rawdb.StateFlatDomainKVLatest, Owner: owner,
-		Domain: kvdomains.ContractStorage, Key: []byte("slot"), NextExists: true, Next: []byte("value"),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	refs, err := buildStateDomainChangeV7SegmentsForTest(t, db, dir, 10, 10, "history/state-domain-change-10-10.seg")
-	if err != nil {
-		t.Fatalf("build history: %v", err)
-	}
-	accessorPath := filepath.Join(dir, refs[1].Path)
-	accessor, header, _, err := openStateDomainChangeBinaryAccessorReader(dir, refs[1])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if header.version != stateDomainChangeBinaryVersionV7 {
-		_ = accessor.Close()
-		t.Fatalf("accessor version = %d, want V7", header.version)
-	}
-	var offsetRaw [8]byte
-	_, err = accessor.ReadAt(offsetRaw[:], int64(stateDomainChangeBinaryAccessorV7HeaderSize))
-	entryOffset := int64(binary.BigEndian.Uint64(offsetRaw[:]))
-	var keyLenRaw [2]byte
-	if err == nil {
-		_, err = accessor.ReadAt(keyLenRaw[:], entryOffset)
-	}
-	if closeErr := accessor.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	file, err := os.OpenFile(accessorPath, os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	directoryTail := entryOffset + 2 + int64(binary.BigEndian.Uint16(keyLenRaw[:]))
-	_, writeErr := file.WriteAt([]byte{0xff}, directoryTail)
-	closeErr := file.Close()
-	if writeErr != nil {
-		t.Fatal(writeErr)
-	}
-	if closeErr != nil {
-		t.Fatal(closeErr)
-	}
-	history, logicalSize, historyHeader, err := openHistorySegmentForRead(dir, refs[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	txRangeCount, _, err := stateDomainChangeBinaryTxRangeTableBoundsAt(history, logicalSize, refs[0], historyHeader)
-	if closeErr := history.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := validateBuiltStateDomainChangeBinaryFiles(dir, refs[0], refs[2], refs[1], logicalSize, 1, historyHeader.count, txRangeCount); err == nil {
-		t.Fatal("corrupt built accessor V6 directory passed layout self-check")
-	}
-}
-
 func TestManagerRestoreStateDomainHistoryLoadsThroughSortedETL(t *testing.T) {
 	dir := t.TempDir()
 	owner := common.BytesToAddress(append([]byte{common.AddressPrefixMainnet}, bytes.Repeat([]byte{0x5a}, common.AccountIDLength)...))
@@ -649,7 +537,7 @@ func TestManagerRestoreStateDomainHistoryLoadsThroughSortedETL(t *testing.T) {
 		{BlockNum: 20, BlockHash: common.Hash{0x20}, BeginTxNum: 100, EndTxNum: 100},
 		{BlockNum: 21, BlockHash: common.Hash{0x21}, BeginTxNum: 101, EndTxNum: 101},
 	}
-	segRef, idxRef, accessorRef, err := writeStateDomainChangeBinaryFilesWithAccessor(dir, SegmentRef{
+	segRef, _, accessorRef, err := writeHistorySegmentFiles(dir, SegmentRef{
 		Dataset:   SegmentDatasetStateDomainChange,
 		Kind:      SegmentHistory,
 		FromTxNum: 99,
@@ -659,7 +547,7 @@ func TestManagerRestoreStateDomainHistoryLoadsThroughSortedETL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("write binary history: %v", err)
 	}
-	if err := PublishManifest(dir, NewManifest(99, 101, []SegmentRef{segRef, accessorRef, idxRef})); err != nil {
+	if err := PublishManifest(dir, NewManifest(99, 101, []SegmentRef{segRef, accessorRef})); err != nil {
 		t.Fatalf("publish manifest: %v", err)
 	}
 	mgr, err := OpenManager(dir)
@@ -715,11 +603,28 @@ func TestManagerRestoreStateDomainHistoryLoadsThroughSortedETL(t *testing.T) {
 	}
 }
 
-func TestManagerIteratesStateDomainChangesStopsBeforeReadingRestOfBinaryRange(t *testing.T) {
+func TestManagerIteratesStateDomainChangesEarlyStopV7(t *testing.T) {
 	dir := t.TempDir()
-	segRef, idxRef, accessorRef, changes := writeStreamingStopHistorySegment(t, dir, false)
-	segRef = corruptStateDomainChangeBinaryRecordFrameLength(t, dir, segRef, idxRef, 1)
-	if err := PublishManifest(dir, NewManifest(1, 2, []SegmentRef{segRef, accessorRef, idxRef})); err != nil {
+	owner := common.BytesToAddress(append([]byte{common.AddressPrefixMainnet}, bytes.Repeat([]byte{0x5b}, common.AccountIDLength)...))
+	first := binaryStateDomainChange(1, 1, 1, "slot/a")
+	first.Owner = owner
+	first.Generation = 5
+	first.Domain = kvdomains.ContractStorage
+	second := binaryStateDomainChange(2, 2, 1, "slot/b")
+	second.Owner = owner
+	second.Generation = 5
+	second.Domain = kvdomains.ContractStorage
+	segRef, _, accessorRef, err := writeHistorySegmentFiles(dir, SegmentRef{
+		Dataset:   SegmentDatasetStateDomainChange,
+		Kind:      SegmentHistory,
+		FromTxNum: 1,
+		ToTxNum:   2,
+		Path:      "history/state-domain-change-early-stop.seg",
+	}, []*rawdb.StateDomainChange{first, second})
+	if err != nil {
+		t.Fatalf("write binary history: %v", err)
+	}
+	if err := PublishManifest(dir, NewManifest(1, 2, []SegmentRef{segRef, accessorRef})); err != nil {
 		t.Fatalf("publish manifest: %v", err)
 	}
 	mgr, err := OpenManager(dir)
@@ -731,170 +636,21 @@ func TestManagerIteratesStateDomainChangesStopsBeforeReadingRestOfBinaryRange(t 
 		got = append(got, change)
 		return false, nil
 	}); err != nil {
-		t.Fatalf("stream range stopped before corrupt record: %v", err)
+		t.Fatalf("early-stop IterateStateDomainChanges: %v", err)
 	}
-	if len(got) != 1 || got[0].TxNum != changes[0].TxNum || string(got[0].Key) != string(changes[0].Key) {
-		t.Fatalf("streamed changes = %+v", got)
+	if len(got) != 1 || got[0].TxNum != 1 {
+		t.Fatalf("early-stop changes = %+v", got)
 	}
-}
-
-func TestManagerIteratesStateDomainChangesByKeyStopsBeforeReadingRestOfBinaryAccessor(t *testing.T) {
-	dir := t.TempDir()
-	segRef, idxRef, accessorRef, changes := writeStreamingStopHistorySegment(t, dir, true)
-	segRef = corruptStateDomainChangeBinaryRecordFrameLength(t, dir, segRef, idxRef, 1)
-	if err := PublishManifest(dir, NewManifest(1, 2, []SegmentRef{segRef, accessorRef, idxRef})); err != nil {
-		t.Fatalf("publish manifest: %v", err)
-	}
-	mgr, err := OpenManager(dir)
-	if err != nil {
-		t.Fatalf("open manager: %v", err)
-	}
-	var got []*rawdb.StateDomainChange
-	if err := mgr.IterateStateDomainChangesByKey(1, 2, rawdb.StateFlatDomainKVLatest, changes[0].Owner, changes[0].Generation, changes[0].Domain, changes[0].Key, func(change *rawdb.StateDomainChange) (bool, error) {
-		got = append(got, change)
-		return false, nil
-	}); err != nil {
-		t.Fatalf("stream key stopped before corrupt record: %v", err)
-	}
-	if len(got) != 1 || got[0].TxNum != changes[0].TxNum || string(got[0].Key) != string(changes[0].Key) {
-		t.Fatalf("streamed keyed changes = %+v", got)
-	}
-}
-
-func TestManagerIteratesStateDomainChangesByPrefixStopsCallbackBeforeReadingRestOfBinaryAccessor(t *testing.T) {
-	dir := t.TempDir()
-	owner := common.BytesToAddress(append([]byte{common.AddressPrefixMainnet}, bytes.Repeat([]byte{0x5b}, common.AccountIDLength)...))
-	first := binaryStateDomainChange(1, 1, 1, "slot/a")
-	first.Owner = owner
-	first.Generation = 5
-	first.Domain = kvdomains.ContractStorage
-	second := binaryStateDomainChange(2, 2, 1, "zz/b")
-	second.Owner = owner
-	second.Generation = 5
-	second.Domain = kvdomains.ContractStorage
-	segRef, idxRef, accessorRef, err := writeStateDomainChangeBinaryFilesWithAccessor(dir, SegmentRef{
-		Dataset:   SegmentDatasetStateDomainChange,
-		Kind:      SegmentHistory,
-		FromTxNum: 1,
-		ToTxNum:   2,
-		Path:      "history/state-domain-change-prefix-stream-stop.seg",
-	}, []*rawdb.StateDomainChange{first, second})
-	if err != nil {
-		t.Fatalf("write binary history: %v", err)
-	}
-	segRef = corruptStateDomainChangeBinaryRecordFrameLength(t, dir, segRef, idxRef, 1)
-	if err := PublishManifest(dir, NewManifest(1, 2, []SegmentRef{segRef, accessorRef, idxRef})); err != nil {
-		t.Fatalf("publish manifest: %v", err)
-	}
-	mgr, err := OpenManager(dir)
-	if err != nil {
-		t.Fatalf("open manager: %v", err)
-	}
-	var got []*rawdb.StateDomainChange
+	got = nil
 	if err := mgr.IterateStateDomainChangesByPrefix(1, 2, owner, 5, kvdomains.ContractStorage, []byte("slot/"), func(change *rawdb.StateDomainChange) (bool, error) {
 		got = append(got, change)
 		return false, nil
 	}); err != nil {
-		t.Fatalf("stream prefix stopped before corrupt record: %v", err)
+		t.Fatalf("early-stop IterateStateDomainChangesByPrefix: %v", err)
 	}
-	if len(got) != 1 || got[0].TxNum != first.TxNum || string(got[0].Key) != string(first.Key) {
-		t.Fatalf("streamed prefix changes = %+v", got)
+	if len(got) != 1 || string(got[0].Key) != "slot/a" {
+		t.Fatalf("early-stop prefix changes = %+v", got)
 	}
-}
-
-func TestManagerIteratesStateDomainChangesByPrefixV5SeeksPastEarlierGroupRecords(t *testing.T) {
-	dir := t.TempDir()
-	owner := binaryAddress(0x5c)
-	changes := make([]*rawdb.StateDomainChange, 0, 128)
-	for i := 0; i < 128; i++ {
-		change := binaryStateDomainChange(uint64(i+1), uint64(i+1), 1, "")
-		change.Owner = owner
-		change.Generation = 5
-		change.Domain = kvdomains.ContractStorage
-		change.Key = []byte{byte(i), 0x01}
-		changes = append(changes, change)
-	}
-	segRef, idxRef, accessorRef, err := writeStateDomainChangeBinaryFilesWithAccessor(dir, SegmentRef{
-		Dataset:   SegmentDatasetStateDomainChange,
-		Kind:      SegmentHistory,
-		FromTxNum: 1,
-		ToTxNum:   128,
-		Path:      "history/state-domain-change-prefix-v5-seek.seg",
-	}, changes)
-	if err != nil {
-		t.Fatalf("write binary history: %v", err)
-	}
-	if data := mustReadFile(t, filepath.Join(dir, accessorRef.Path)); binary.BigEndian.Uint32(data[8:12]) != stateDomainChangeBinaryVersionV5 {
-		t.Fatalf("accessor version = %d, want %d", binary.BigEndian.Uint32(data[8:12]), stateDomainChangeBinaryVersionV5)
-	}
-	segRef = corruptStateDomainChangeBinaryRecordFrameLength(t, dir, segRef, idxRef, 0)
-	if err := PublishManifest(dir, NewManifest(1, 128, []SegmentRef{segRef, accessorRef, idxRef})); err != nil {
-		t.Fatalf("publish manifest: %v", err)
-	}
-	mgr, err := OpenManager(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got []*rawdb.StateDomainChange
-	if err := mgr.IterateStateDomainChangesByPrefix(1, 128, owner, 5, kvdomains.ContractStorage, []byte{0x7f}, func(change *rawdb.StateDomainChange) (bool, error) {
-		got = append(got, change)
-		return true, nil
-	}); err != nil {
-		t.Fatalf("v5 prefix seek read corrupt earlier record: %v", err)
-	}
-	if len(got) != 1 || !bytes.Equal(got[0].Key, []byte{0x7f, 0x01}) {
-		t.Fatalf("v5 prefix result = %+v, want key 7f01", got)
-	}
-}
-
-func writeStreamingStopHistorySegment(t *testing.T, dir string, sameKey bool) (SegmentRef, SegmentRef, SegmentRef, []*rawdb.StateDomainChange) {
-	t.Helper()
-	owner := common.BytesToAddress(append([]byte{common.AddressPrefixMainnet}, bytes.Repeat([]byte{0x59}, common.AccountIDLength)...))
-	first := binaryStateDomainChange(1, 1, 1, "slot/a")
-	first.Owner = owner
-	first.Generation = 5
-	first.Domain = kvdomains.ContractStorage
-	secondKey := "slot/b"
-	if sameKey {
-		secondKey = "slot/a"
-	}
-	second := binaryStateDomainChange(2, 2, 1, secondKey)
-	second.Owner = owner
-	second.Generation = 5
-	second.Domain = kvdomains.ContractStorage
-	segRef, idxRef, accessorRef, err := writeStateDomainChangeBinaryFilesWithAccessor(dir, SegmentRef{
-		Dataset:   SegmentDatasetStateDomainChange,
-		Kind:      SegmentHistory,
-		FromTxNum: 1,
-		ToTxNum:   2,
-		Path:      "history/state-domain-change-stream-stop.seg",
-	}, []*rawdb.StateDomainChange{first, second})
-	if err != nil {
-		t.Fatalf("write binary history: %v", err)
-	}
-	return segRef, idxRef, accessorRef, []*rawdb.StateDomainChange{first, second}
-}
-
-func corruptStateDomainChangeBinaryRecordFrameLength(t *testing.T, dir string, segRef SegmentRef, idxRef SegmentRef, recordIndex int) SegmentRef {
-	t.Helper()
-	index, err := readStateDomainChangeBinaryIndex(dir, idxRef)
-	if err != nil {
-		t.Fatalf("read index: %v", err)
-	}
-	if recordIndex < 0 || recordIndex >= len(index) {
-		t.Fatalf("record index %d outside index length %d", recordIndex, len(index))
-	}
-	data := mustReadFile(t, filepath.Join(dir, segRef.Path))
-	offset := index[recordIndex].offset
-	if offset+4 > uint64(len(data)) {
-		t.Fatalf("record offset %d outside segment size %d", offset, len(data))
-	}
-	binary.BigEndian.PutUint32(data[offset:offset+4], ^uint32(0))
-	setStateDomainChangeBinaryRefMetadata(&segRef, data)
-	if err := writeStateDomainChangeBinaryFile(filepath.Join(dir, segRef.Path), data); err != nil {
-		t.Fatalf("write corrupted segment: %v", err)
-	}
-	return segRef
 }
 
 type historyRestoreOrderWriter struct {

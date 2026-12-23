@@ -90,7 +90,7 @@ func BenchmarkHistoryCompactionBusyBudget(b *testing.B) {
 		for tx := from; tx <= to; tx++ {
 			changes = append(changes, historyBudgetBenchmarkChange(tx))
 		}
-		refs = append(refs, benchmarkWriteCompressedStateDomainHistorySegment(b, fixture, from, to, changes)...)
+		refs = append(refs, benchmarkWriteStateDomainHistorySegment(b, fixture, from, to, changes)...)
 	}
 	const totalRecords = historyBudgetBenchmarkLeaves * historyBudgetBenchmarkRecordsPerLeaf
 	if err := PublishManifest(fixture, NewManifest(1, totalRecords, refs)); err != nil {

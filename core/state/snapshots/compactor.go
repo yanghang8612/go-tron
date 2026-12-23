@@ -28,10 +28,7 @@ const coarseCompactionMaxDominanceRatio = uint64(4)
 
 // CompactionConfig controls history segment compaction.
 type CompactionConfig struct {
-	// ReferenceContainer opts into R1 output. False rewrites R1 inputs through
-	// the normal streaming codec, so disabling R1 also applies to compaction.
-	ReferenceContainer bool
-	MaxSteps           uint64
+	MaxSteps uint64
 	// MinSteps defers small merges until an aligned run reaches this logical
 	// span. Zero keeps the normal two-step minimum. Catch-up builders set it to
 	// MaxSteps so fresh sync writes each frozen range once instead of rewriting
@@ -71,18 +68,6 @@ type HistoryCompactionResult struct {
 	// small section-bloom segments into wider multi-section V1 segments.
 	SectionBloomsCompacted bool
 	SectionBloomCompaction SectionBloomCompactionResult
-	// AccessorsUpgradedV12 reports that an idle/gated pass upgraded a legacy
-	// V9/V10 state-domain-change accessor directly to V12.
-	AccessorsUpgradedV12 bool
-	AccessorUpgradeV12   HistoryAccessorV12UpgradeResult
-	// V12IndexesPruned reports that an idle/gated pass pruned redundant .idx
-	// companions from V11/V12 self-indexed state-domain-change segments.
-	V12IndexesPruned bool
-	V12IndexPrune    HistoryV12IndexPruneResult
-	// HistoryUpgradedV7 reports that an idle/gated pass transcoded a V6
-	// history segment into key-clustered V7+V13.
-	HistoryUpgradedV7 bool
-	HistoryUpgradeV7  HistoryV7UpgradeResult
 	// MergePasses is one for CompactHistoryDomain. Runner summaries may drain
 	// multiple ready ranges and aggregate every emitted output for work metrics.
 	MergePasses       int
@@ -119,21 +104,11 @@ type historyCompactionSelection struct {
 	aggregationSteps     uint64
 	inputBytes           uint64
 	inputLogicalBytes    uint64
-	inputRecords         uint64
-	referenceDeferReason string
-	outputMode           historyCompactionOutputMode
-	sourceWorkers        int
-	etlBufferLimit       int
-	compressionWorkers   int
+	inputRecords       uint64
+	sourceWorkers      int
+	etlBufferLimit     int
+	compressionWorkers int
 }
-
-type historyCompactionOutputMode uint8
-
-const (
-	historyCompactionOutputAuto historyCompactionOutputMode = iota
-	historyCompactionOutputReference
-	historyCompactionOutputStreaming
-)
 
 var testBeforeCompactionIntegrateHook func(dir string)
 
@@ -226,7 +201,7 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 	outer.setPhase(historyCompactionOuterCandidates)
 	costCache := make(map[SegmentRef]historyCompactionInputCost)
 	var sharedCosts *historyCompactionCostCache
-	if !cfg.ReferenceContainer && dataset == SegmentDatasetStateDomainChange && cfg.inputCostCache != nil {
+	if dataset == SegmentDatasetStateDomainChange && cfg.inputCostCache != nil {
 		sharedCosts = cfg.inputCostCache
 		outer.observeCosts(sharedCosts)
 		if err := sharedCosts.bind(ctx, dir, manifest.HistoryStagingResetEpoch); err != nil {
@@ -249,20 +224,6 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 		}
 		return cost, err
 	}
-	var readReference historyReferenceCompactionBudgetRead
-	if historyCfg.Dataset == SegmentDatasetStateDomainChange && cfg.ReferenceContainer {
-		cache := make(map[SegmentRef]historyReferenceCompactionInputBudget)
-		readReference = func(candidate historyCompactionCandidate) (historyReferenceCompactionInputBudget, error) {
-			if input, ok := cache[candidate.history]; ok {
-				return input, nil
-			}
-			input, err := readHistoryReferenceCompactionInputBudget(ctx, dir, candidate)
-			if err == nil {
-				cache[candidate.history] = input
-			}
-			return input, err
-		}
-	}
 	candidates := historyCompactionCandidates(manifest, historyCfg)
 	proofFiltered := false
 	if dataset == SegmentDatasetStateDomainChange {
@@ -274,9 +235,7 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 	outer.setPhase(historyCompactionOuterSelect)
 	var selection historyCompactionSelection
 	if cfg.BusyLeafOnly {
-		selection, ok, err = selectBudgetedHistoryCompactionLeaves(ctx, candidates, cfg, readCost, readReference)
-	} else if readReference != nil {
-		selection, ok, err = selectReferenceBudgetedHistoryCompactionRun(ctx, candidates, minSteps, maxSteps, readReference)
+		selection, ok, err = selectBudgetedHistoryCompactionLeaves(ctx, candidates, cfg, readCost)
 	} else if cfg.MaxInputBytes > 0 || cfg.MaxInputLogicalBytes > 0 || cfg.MaxInputRecords > 0 || cfg.MaxSources > 0 {
 		selection, ok, err = selectBudgetedCoarseHistoryCompactionRun(ctx, candidates, minSteps, maxSteps, cfg, readCost)
 	} else {
@@ -286,22 +245,13 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 		return HistoryCompactionResult{}, err
 	}
 	if !ok {
-		reason := selection.referenceDeferReason
-		if reason == "" {
-			reason = historyCompactionNoSelectionReason(cfg)
-		}
 		return HistoryCompactionResult{
 			Dataset:            historyCfg.Dataset,
-			Deferred:           cfg.BusyLeafOnly || selection.referenceDeferReason != "",
-			DeferReason:        reason,
+			Deferred:           cfg.BusyLeafOnly,
+			DeferReason:        historyCompactionNoSelectionReason(cfg),
 			manifestGeneration: manifest.Generation,
 			proofFiltered:      proofFiltered,
 		}, nil
-	}
-	if !cfg.ReferenceContainer {
-		selection.outputMode = historyCompactionOutputStreaming
-	} else if selection.outputMode == historyCompactionOutputAuto {
-		selection.outputMode = historyCompactionOutputReference
 	}
 	selection.sourceWorkers = cfg.SourceWorkers
 	selection.etlBufferLimit = cfg.ETLBufferLimit
@@ -329,22 +279,6 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 		defer release()
 	}
 	revalidateCfg := cfg
-	if !cfg.BusyLeafOnly && cfg.ReferenceContainer && selection.outputMode == historyCompactionOutputStreaming &&
-		dataset == SegmentDatasetStateDomainChange {
-		// KC-09: Idle reference-mode runs that switch to streaming output
-		// (e.g. mixed R1+V7) must still pass physical-cost revalidation against
-		// ordinary idle streaming caps (4 GiB / 128M records / 64 sources) so
-		// zero/unknown manifest Sizes can never bypass admission limits.
-		if revalidateCfg.MaxInputBytes == 0 {
-			revalidateCfg.MaxInputBytes = idleHistoryCompactionMaxInputBytes
-		}
-		if revalidateCfg.MaxInputRecords == 0 {
-			revalidateCfg.MaxInputRecords = idleHistoryCompactionMaxInputRecords
-		}
-		if revalidateCfg.MaxSources == 0 {
-			revalidateCfg.MaxSources = idleHistoryCompactionMaxSources
-		}
-	}
 	if !revalidateCfg.BusyLeafOnly && (revalidateCfg.MaxInputBytes > 0 || revalidateCfg.MaxInputLogicalBytes > 0 || revalidateCfg.MaxInputRecords > 0 || revalidateCfg.MaxSources > 0) &&
 		selection.inputBytes == 0 && selection.inputLogicalBytes == 0 && selection.inputRecords == 0 {
 		outer.setPhase(historyCompactionOuterRevalidate)

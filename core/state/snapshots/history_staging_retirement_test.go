@@ -189,17 +189,17 @@ func TestHistoryStagingResetColdTailIsolationIsDurableAndIdempotent(t *testing.T
 		if start == 0 {
 			changes = []*rawdb.StateDomainChange{change}
 		}
-		history, index, accessor, err := writeHistorySegmentFiles(dir, leaf, changes, ranges[start:end])
+		history, _, accessor, err := writeHistorySegmentFiles(dir, leaf, changes, ranges[start:end])
 		if err != nil {
 			t.Fatal(err)
 		}
-		rebuiltRefs = append(rebuiltRefs, history, index, accessor)
+		rebuiltRefs = append(rebuiltRefs, history, accessor)
 	}
 	rebuilt, err := NewAggregator(dir).Integrate(oldHistoryRef.FromTxNum, oldHistoryRef.ToTxNum, rebuiltRefs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rebuilt.HistoryStagingResetEpoch != 2 || len(rebuilt.Segments) != 6 || rebuilt.Segments[0].Path == oldHistoryRef.Path {
+	if rebuilt.HistoryStagingResetEpoch != 2 || len(rebuilt.Segments) != 4 || rebuilt.Segments[0].Path == oldHistoryRef.Path {
 		t.Fatalf("new cold history reused old path or lost epoch: %+v", rebuilt)
 	}
 	if _, err := CompactHistoryDomainContext(ctx, dir, SegmentDatasetStateDomainChange, CompactionConfig{MaxSteps: 2, MinSteps: 2, DeleteObsolete: true}); err != nil {
@@ -308,11 +308,11 @@ func TestHistoryStagingMergeSyncFailureReconcilesBeforeServing(t *testing.T) {
 		ref := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
 			FromTxNum: blocks[start].BeginTxNum, ToTxNum: blocks[end-1].EndTxNum,
 			Path: stateDomainChangeHistorySegmentPath(blocks[start].BeginTxNum, blocks[end-1].EndTxNum)}
-		history, index, accessor, err := writeHistorySegmentFiles(dir, ref, rows, ranges[start:end])
+		history, _, accessor, err := writeHistorySegmentFiles(dir, ref, rows, ranges[start:end])
 		if err != nil {
 			t.Fatal(err)
 		}
-		return []SegmentRef{history, index, accessor}
+		return []SegmentRef{history, accessor}
 	}
 	refs := append(writeLeaf(0, 512, changes[:1]), writeLeaf(512, 1024, changes[1:])...)
 	manifest := NewManifestForChain(1024, 2047, refs, ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: (common.Hash{1}).Hex()})

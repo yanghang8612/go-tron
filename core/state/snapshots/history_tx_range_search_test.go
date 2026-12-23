@@ -44,7 +44,7 @@ func buildManyBinaryTxRangeSegments(t *testing.T, dir string, startSeg, count in
 			ch.BlockHash = hash
 			changes = append(changes, ch)
 		}
-		segRef, idxRef, accRef, err := writeStateDomainChangeBinaryFilesWithAccessor(dir, SegmentRef{
+		segRef, _, accRef, err := writeHistorySegmentFiles(dir, SegmentRef{
 			Dataset:   SegmentDatasetStateDomainChange,
 			Kind:      SegmentHistory,
 			FromTxNum: fromTx,
@@ -54,7 +54,7 @@ func buildManyBinaryTxRangeSegments(t *testing.T, dir string, startSeg, count in
 		if err != nil {
 			t.Fatalf("write binary segment %d: %v", s, err)
 		}
-		refs = append(refs, segRef, idxRef, accRef)
+		refs = append(refs, segRef, accRef)
 	}
 	return refs, expected
 }
@@ -185,9 +185,9 @@ func TestManagerStateTxRangeForBlockBinarySearchLogarithmicProbes(t *testing.T) 
 		expected[k] = v
 	}
 	newTotalBlocks := totalBlocks + 16*blocksPerSeg
-	// Drop segment 0 (first 3 refs) to verify retired bounds are pruned on reload.
+	// Drop segment 0 (first 2 refs) to verify retired bounds are pruned on reload.
 	droppedKey := stateTxRangeBoundsKeyFor(refs[0])
-	updatedRefs := append(append([]SegmentRef(nil), refs[3:]...), moreRefs...)
+	updatedRefs := append(append([]SegmentRef(nil), refs[2:]...), moreRefs...)
 	updatedManifest := NewManifest(blocksPerSeg*2+1, newTotalBlocks*2, updatedRefs)
 	updatedManifest.Generation = 2
 	if err := PublishManifest(dir, updatedManifest); err != nil {
@@ -216,7 +216,7 @@ func TestManagerStateTxRangeForBlockEmptySegmentsAndGaps(t *testing.T) {
 	var refs []SegmentRef
 
 	// Segment 0: blocks 1..2 (tx 1..4)
-	s0, i0, a0, err := writeStateDomainChangeBinaryFilesWithAccessor(dir, SegmentRef{
+	s0, _, a0, err := writeHistorySegmentFiles(dir, SegmentRef{
 		Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
 		FromTxNum: 1, ToTxNum: 4, Path: "history/state-domain-change-1-4.seg",
 	}, []*rawdb.StateDomainChange{
@@ -229,30 +229,30 @@ func TestManagerStateTxRangeForBlockEmptySegmentsAndGaps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	refs = append(refs, s0, i0, a0)
+	refs = append(refs, s0, a0)
 
 	// Segment 1: empty (0 changes, 0 txRanges) covering tx 5..6
-	s1, i1, a1, err := writeStateDomainChangeBinaryFilesWithAccessor(dir, SegmentRef{
+	s1, _, a1, err := writeHistorySegmentFiles(dir, SegmentRef{
 		Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
 		FromTxNum: 5, ToTxNum: 6, Path: "history/state-domain-change-5-6.seg",
 	}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	refs = append(refs, s1, i1, a1)
+	refs = append(refs, s1, a1)
 
 	// Segment 2: empty (0 changes, 0 txRanges) covering tx 7..8
-	s2, i2, a2, err := writeStateDomainChangeBinaryFilesWithAccessor(dir, SegmentRef{
+	s2, _, a2, err := writeHistorySegmentFiles(dir, SegmentRef{
 		Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
 		FromTxNum: 7, ToTxNum: 8, Path: "history/state-domain-change-7-8.seg",
 	}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	refs = append(refs, s2, i2, a2)
+	refs = append(refs, s2, a2)
 
 	// Segment 3: blocks 10 and 12 (missing block 11 intra-segment gap), tx 9..14
-	s3, i3, a3, err := writeStateDomainChangeBinaryFilesWithAccessor(dir, SegmentRef{
+	s3, _, a3, err := writeHistorySegmentFiles(dir, SegmentRef{
 		Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
 		FromTxNum: 9, ToTxNum: 14, Path: "history/state-domain-change-9-14.seg",
 	}, []*rawdb.StateDomainChange{
@@ -265,7 +265,7 @@ func TestManagerStateTxRangeForBlockEmptySegmentsAndGaps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	refs = append(refs, s3, i3, a3)
+	refs = append(refs, s3, a3)
 
 	if err := PublishManifest(dir, NewManifest(1, 14, refs)); err != nil {
 		t.Fatal(err)

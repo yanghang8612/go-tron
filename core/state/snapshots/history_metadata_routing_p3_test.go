@@ -11,18 +11,15 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
 	"testing"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
-	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
 
-// writeFastV6TestSegment writes a canonical V6 .seg + .idx + V6 .kv triple
-// directly without per-segment directory fsync overhead so multi-hundred-source
-// routing tests run rapidly under -race while remaining 100% strict-verifiable.
+// writeFastV6TestSegment writes a canonical V7+V13 .seg + .kv pair directly
+// for multi-hundred-source routing tests while remaining 100% strict-verifiable.
 func writeFastV6TestSegment(t *testing.T, dir string, fromTx, toTx uint64, changes ...*rawdb.StateDomainChange) []SegmentRef {
 	t.Helper()
 	hashByBlock := make(map[uint64]common.Hash, len(changes))
@@ -42,48 +39,21 @@ func writeFastV6TestSegment(t *testing.T, dir string, fromTx, toTx uint64, chang
 			EndTxNum:   tx,
 		})
 	}
-	segBytes, idxOffsets, accBytes, err := encodeStateDomainChangeBinarySegmentV6(fromTx, toTx, changes, txRanges)
+	segRef, _, accRef, err := writeHistorySegmentFiles(dir, SegmentRef{
+		Dataset:          SegmentDatasetStateDomainChange,
+		Kind:             SegmentHistory,
+		FromTxNum:        fromTx,
+		ToTxNum:          toTx,
+		AggregationSteps: 1,
+		Path:             stateDomainChangeHistorySegmentPath(fromTx, toTx),
+	}, changes, txRanges)
 	if err != nil {
-		t.Fatalf("encodeStateDomainChangeBinarySegmentV6 [%d,%d]: %v", fromTx, toTx, err)
+		t.Fatalf("writeHistorySegmentFiles [%d,%d]: %v", fromTx, toTx, err)
 	}
-	idxBytes, err := encodeStateDomainChangeBinaryIndex(fromTx, toTx, idxOffsets)
-	if err != nil {
-		t.Fatalf("encodeStateDomainChangeBinaryIndex [%d,%d]: %v", fromTx, toTx, err)
-	}
-	if err := os.MkdirAll(filepath.Join(dir, "history"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	segRel := stateDomainChangeHistorySegmentPath(fromTx, toTx)
-	idxRel := stateDomainChangeBinaryIndexPath(segRel)
-	accRel := stateDomainChangeBinaryAccessorPath(segRel)
-	writeRef := func(kind SegmentKind, rel string, data []byte, rows uint64) SegmentRef {
-		if err := os.WriteFile(filepath.Join(dir, rel), data, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return SegmentRef{
-			Dataset:          SegmentDatasetStateDomainChange,
-			Kind:             kind,
-			FromTxNum:        fromTx,
-			ToTxNum:          toTx,
-			AggregationSteps: 1,
-			Rows:             rows,
-			Size:             uint64(len(data)),
-			Checksum:         fmt.Sprintf("sha256:%x", sha256.Sum256(data)),
-			Path:             rel,
-		}
-	}
-	return []SegmentRef{
-		writeRef(SegmentHistory, segRel, segBytes, uint64(len(changes))),
-		writeRef(SegmentInverted, idxRel, idxBytes, uint64(len(idxOffsets))),
-		writeRef(SegmentAccessor, accRel, accBytes, uint64(len(changes))),
-	}
+	return []SegmentRef{segRef, accRef}
 }
 
-// buildVersionedHistoryPair writes a real V6 .seg and a version-specific .kv
-// accessor (V6..V12) sharing the exact dictionary commitment so both
-// iterateHistoryRoutingSourceKeys and metadataHistorySourceFilterFast can
-// authenticate and scan the pair.
-func buildVersionedHistoryPair(t *testing.T, dir string, tag string, fromTx, toTx uint64, changes []*rawdb.StateDomainChange, version uint32) (SegmentRef, SegmentRef) {
+func buildVersionedHistoryPair(t *testing.T, dir string, tag string, fromTx, toTx uint64, changes []*rawdb.StateDomainChange) (SegmentRef, SegmentRef) {
 	t.Helper()
 	var txRanges []*rawdb.StateTxRange
 	seenTx := make(map[uint64]struct{}, len(changes))
@@ -99,108 +69,18 @@ func buildVersionedHistoryPair(t *testing.T, dir string, tag string, fromTx, toT
 			EndTxNum:   c.TxNum,
 		})
 	}
-	segBytes, _, v6AccBytes, err := encodeStateDomainChangeBinarySegmentV6(fromTx, toTx, changes, txRanges)
+	segRef, _, accRef, err := writeHistorySegmentFiles(dir, SegmentRef{
+		Dataset:          SegmentDatasetStateDomainChange,
+		Kind:             SegmentHistory,
+		FromTxNum:        fromTx,
+		ToTxNum:          toTx,
+		AggregationSteps: 1,
+		Path:             fmt.Sprintf("history/state-domain-change-%s.seg", tag),
+	}, changes, txRanges)
 	if err != nil {
-		t.Fatalf("encodeStateDomainChangeBinarySegmentV6(%s): %v", tag, err)
+		t.Fatalf("writeHistorySegmentFiles(%s): %v", tag, err)
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "history"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	segRel := fmt.Sprintf("history/state-domain-change-%s-v%d.seg", tag, version)
-	accRel := fmt.Sprintf("history/state-domain-change-%s-v%d.kv", tag, version)
-	if err := os.WriteFile(filepath.Join(dir, segRel), segBytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	hRef := SegmentRef{
-		Dataset:   SegmentDatasetStateDomainChange,
-		Kind:      SegmentHistory,
-		FromTxNum: fromTx,
-		ToTxNum:   toTx,
-		Rows:      uint64(len(changes)),
-		Size:      uint64(len(segBytes)),
-		Checksum:  fmt.Sprintf("sha256:%x", sha256.Sum256(segBytes)),
-		Path:      segRel,
-	}
-	if version == stateDomainChangeBinaryVersionV6 {
-		if err := os.WriteFile(filepath.Join(dir, accRel), v6AccBytes, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		aRef := SegmentRef{
-			Dataset:   SegmentDatasetStateDomainChange,
-			Kind:      SegmentAccessor,
-			FromTxNum: fromTx,
-			ToTxNum:   toTx,
-			Rows:      uint64(len(changes)),
-			Size:      uint64(len(v6AccBytes)),
-			Checksum:  fmt.Sprintf("sha256:%x", sha256.Sum256(v6AccBytes)),
-			Path:      accRel,
-		}
-		return hRef, aRef
-	}
-
-	// Recover exact (key, txNum, offset, recordIndex) postings from the canonical V6 pair,
-	// sorted in chronological recordIndex order as required by CollectPosting / V11 txRuns.
-	entries, err := readStateDomainChangeBinaryAccessorV6Debug(bytes.NewReader(v6AccBytes), uint64(len(v6AccBytes)))
-	if err != nil {
-		t.Fatalf("readStateDomainChangeBinaryAccessorV6Debug(%s): %v", tag, err)
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].recordIndex < entries[j].recordIndex })
-	b, err := newStateDomainChangeV6Build(etl.Options{TempDir: t.TempDir()}, dir, fmt.Sprintf("p3-%s-v%d", tag, version))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer b.Close()
-	for _, c := range changes {
-		if err := b.CollectKey(c); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := b.FinishDictionary(); err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range entries {
-		keyID, err := b.KeyID(e.key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := b.CollectPosting(keyID, e.txNum, e.offset, e.recordIndex); err != nil {
-			t.Fatal(err)
-		}
-	}
-	aRef, _, err := b.buildAccessorContextVersion(
-		context.Background(),
-		dir,
-		SegmentRef{
-			Dataset:   SegmentDatasetStateDomainChange,
-			Kind:      SegmentAccessor,
-			FromTxNum: fromTx,
-			ToTxNum:   toTx,
-			Path:      accRel,
-		},
-		uint64(len(entries)),
-		version,
-	)
-	if err != nil {
-		t.Fatalf("buildAccessorContextVersion(%s, v%d): %v", tag, version, err)
-	}
-	return hRef, aRef
-}
-
-type ownerSectionCountingReaderAt struct {
-	r          io.ReaderAt
-	ownerStart int64
-	ownerEnd   int64
-	ownerReads int
-	totalReads int
-}
-
-func (c *ownerSectionCountingReaderAt) ReadAt(p []byte, off int64) (int, error) {
-	c.totalReads++
-	end := off + int64(len(p))
-	if c.ownerStart < c.ownerEnd && off < c.ownerEnd && end > c.ownerStart {
-		c.ownerReads++
-	}
-	return c.r.ReadAt(p, off)
+	return segRef, accRef
 }
 
 func TestMetadataHistoryRoutingP3TailFirstPriorityBeforeCoalesceAndInteriorRepair(t *testing.T) {
@@ -497,122 +377,16 @@ func makeRichMetadataParityChanges(t *testing.T, extraStorageSlots int) []*rawdb
 	return changes
 }
 
-func TestMetadataHistoryRoutingP3FastExtractorBitExactParityAcrossVersions(t *testing.T) {
+func TestMetadataHistoryRoutingP3FastExtractorBitExactParityV13(t *testing.T) {
 	ctx := context.Background()
-	versions := []uint32{
-		stateDomainChangeBinaryVersionV6,
-		stateDomainChangeBinaryVersionV7,
-		stateDomainChangeBinaryAccessorVersionV8,
-		stateDomainChangeBinaryAccessorVersionV9,
-		stateDomainChangeBinaryAccessorVersionV10,
-		stateDomainChangeBinaryAccessorVersionV11,
-		stateDomainChangeBinaryAccessorVersionV12,
-	}
-
 	changes := makeRichMetadataParityChanges(t, 0)
 	fromTx := changes[0].TxNum
 	toTx := changes[len(changes)-1].TxNum
 
-	for _, ver := range versions {
-		t.Run(fmt.Sprintf("V%d", ver), func(t *testing.T) {
-			dir := t.TempDir()
-			hRef, aRef := buildVersionedHistoryPair(t, dir, "parity", fromTx, toTx, changes, ver)
-
-			// Verify accessor header version and confirm V10..V12 actually exercise compactOwners blocks.
-			accBytes, err := os.ReadFile(filepath.Join(dir, aRef.Path))
-			if err != nil {
-				t.Fatal(err)
-			}
-			ah, err := decodeStateDomainChangeBinaryAccessorKeyHeader(bytes.NewReader(accBytes), uint64(len(accBytes)))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if ah.version != ver {
-				t.Fatalf("accessor version = %d, want %d", ah.version, ver)
-			}
-			if ver >= stateDomainChangeBinaryAccessorVersionV10 {
-				if ah.owners == nil {
-					t.Fatalf("V%d accessor unexpectedly missing V10 owner dictionary", ver)
-				}
-				blocks, err := stateDomainChangeBinaryAccessorV6ReadBlockDirectory(bytes.NewReader(accBytes), ah)
-				if err != nil {
-					t.Fatal(err)
-				}
-				compactCount := 0
-				for _, b := range blocks {
-					storedLen := uint64(b.dataLen &^ stateDomainChangeBinaryAccessorV6StoredRaw)
-					stored := accBytes[b.dataOff : b.dataOff+storedLen]
-					decoded := stored
-					if b.dataLen&stateDomainChangeBinaryAccessorV6StoredRaw == 0 {
-						_, dec, err := cbCodec()
-						if err != nil {
-							t.Fatal(err)
-						}
-						decoded, err = dec.DecodeAll(stored, make([]byte, 0, b.rawLen))
-						if err != nil {
-							t.Fatal(err)
-						}
-					}
-					if len(decoded) > 0 && decoded[0] == 1 {
-						compactCount++
-					}
-				}
-				if compactCount == 0 {
-					t.Fatalf("V%d fixture produced 0 compactOwners blocks; test must exercise compactOwners path", ver)
-				}
-			}
-
-			// Collect exact matching keys via reference full walk vs fast selective walk.
-			var fullKeys, fastKeys []string
-			if err := iterateHistoryRoutingSourceKeys(ctx, dir, hRef, aRef, func(key []byte) error {
-				if metadataRoutingKey(key) {
-					fullKeys = append(fullKeys, string(key))
-				}
-				return nil
-			}); err != nil {
-				t.Fatalf("V%d full walk: %v", ver, err)
-			}
-			if err := withAuthenticatedMetadataRoutingDictionary(ctx, dir, hRef, aRef, func(r io.ReaderAt, size uint64, header stateDomainChangeBinaryAccessorV6Header) error {
-				return iterateMetadataRoutingDictionaryKeys(ctx, r, size, header, func(key []byte) error {
-					fastKeys = append(fastKeys, string(key))
-					return nil
-				})
-			}); err != nil {
-				t.Fatalf("V%d fast walk: %v", ver, err)
-			}
-			if len(fullKeys) == 0 {
-				t.Fatal("fixture produced 0 ContractMetadata keys")
-			}
-			if len(fastKeys) != len(fullKeys) {
-				t.Fatalf("V%d key count mismatch: fast=%d full=%d", ver, len(fastKeys), len(fullKeys))
-			}
-			for i := range fullKeys {
-				if fastKeys[i] != fullKeys[i] {
-					t.Fatalf("V%d key[%d] mismatch: fast=%x full=%x", ver, i, []byte(fastKeys[i]), []byte(fullKeys[i]))
-				}
-			}
-
-			// Compare Bloom filters bit-for-bit.
-			fullFilter, err := metadataHistorySourceFilter(ctx, dir, hRef, aRef)
-			if err != nil {
-				t.Fatalf("V%d metadataHistorySourceFilter: %v", ver, err)
-			}
-			fastFilter, err := metadataHistorySourceFilterFast(ctx, dir, hRef, aRef)
-			if err != nil {
-				t.Fatalf("V%d metadataHistorySourceFilterFast: %v", ver, err)
-			}
-			if fastFilter.count != fullFilter.count || !bytes.Equal(fastFilter.bits, fullFilter.bits) {
-				t.Fatalf("V%d filter mismatch: fast.count=%d full.count=%d", ver, fastFilter.count, fullFilter.count)
-			}
-		})
-	}
-
-	// Large V12 fixture (>4500 unique keys) to exercise V8+ sparse directory groups
-	// (h.sparseLen > 0, >32 blocks) and heavy same-owner ContractStorage fence skipping.
-	t.Run("V12_SparseDirectory_4500Keys", func(t *testing.T) {
+	t.Run("V13", func(t *testing.T) {
 		dir := t.TempDir()
-		largeChanges := makeRichMetadataParityChanges(t, 3200)
-		hRef, aRef := buildVersionedHistoryPair(t, dir, "sparse", largeChanges[0].TxNum, largeChanges[len(largeChanges)-1].TxNum, largeChanges, stateDomainChangeBinaryAccessorVersionV12)
+		hRef, aRef := buildVersionedHistoryPair(t, dir, "parity", fromTx, toTx, changes)
+
 		accBytes, err := os.ReadFile(filepath.Join(dir, aRef.Path))
 		if err != nil {
 			t.Fatal(err)
@@ -621,7 +395,69 @@ func TestMetadataHistoryRoutingP3FastExtractorBitExactParityAcrossVersions(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ah.sparseLen == 0 || ah.blockCount <= historyAccessorSparseStride {
+		if ah.version != stateDomainChangeBinaryAccessorVersionV13 {
+			t.Fatalf("accessor version = %d, want V13", ah.version)
+		}
+
+		// Collect exact matching keys via reference full walk vs fast selective walk.
+		var fullKeys, fastKeys []string
+		if err := iterateHistoryRoutingSourceKeys(ctx, dir, hRef, aRef, func(key []byte) error {
+			if metadataRoutingKey(key) {
+				fullKeys = append(fullKeys, string(key))
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("V13 full walk: %v", err)
+		}
+		if err := withAuthenticatedMetadataRoutingDictionary(ctx, dir, hRef, aRef, func(r io.ReaderAt, size uint64, header stateDomainChangeBinaryAccessorV6Header) error {
+			return iterateMetadataRoutingDictionaryKeys(ctx, r, size, header, func(key []byte) error {
+				fastKeys = append(fastKeys, string(key))
+				return nil
+			})
+		}); err != nil {
+			t.Fatalf("V13 fast walk: %v", err)
+		}
+		if len(fullKeys) == 0 {
+			t.Fatal("fixture produced 0 ContractMetadata keys")
+		}
+		if len(fastKeys) != len(fullKeys) {
+			t.Fatalf("V13 key count mismatch: fast=%d full=%d", len(fastKeys), len(fullKeys))
+		}
+		for i := range fullKeys {
+			if fastKeys[i] != fullKeys[i] {
+				t.Fatalf("V13 key[%d] mismatch: fast=%x full=%x", i, []byte(fastKeys[i]), []byte(fullKeys[i]))
+			}
+		}
+
+		// Compare Bloom filters bit-for-bit.
+		fullFilter, err := metadataHistorySourceFilter(ctx, dir, hRef, aRef)
+		if err != nil {
+			t.Fatalf("V13 metadataHistorySourceFilter: %v", err)
+		}
+		fastFilter, err := metadataHistorySourceFilterFast(ctx, dir, hRef, aRef)
+		if err != nil {
+			t.Fatalf("V13 metadataHistorySourceFilterFast: %v", err)
+		}
+		if fastFilter.count != fullFilter.count || !bytes.Equal(fastFilter.bits, fullFilter.bits) {
+			t.Fatalf("V13 filter mismatch: fast.count=%d full.count=%d", fastFilter.count, fullFilter.count)
+		}
+	})
+
+	// Large V13 fixture (>33,000 unique keys = >64 V13 blocks) to exercise sparse
+	// directory groups (h.sparseLen > 0) and heavy same-owner ContractStorage fence skipping.
+	t.Run("V13_SparseDirectory_33000Keys", func(t *testing.T) {
+		dir := t.TempDir()
+		largeChanges := makeRichMetadataParityChanges(t, 33000)
+		hRef, aRef := buildVersionedHistoryPair(t, dir, "sparse", largeChanges[0].TxNum, largeChanges[len(largeChanges)-1].TxNum, largeChanges)
+		accBytes, err := os.ReadFile(filepath.Join(dir, aRef.Path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ah, err := decodeStateDomainChangeBinaryAccessorKeyHeader(bytes.NewReader(accBytes), uint64(len(accBytes)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ah.sparseLen == 0 || ah.blockCount <= historyAccessorV13SparseStride {
 			t.Fatalf("expected sparse directory: blockCount=%d sparseLen=%d", ah.blockCount, ah.sparseLen)
 		}
 		fullFilter, err := metadataHistorySourceFilter(ctx, dir, hRef, aRef)
@@ -633,83 +469,7 @@ func TestMetadataHistoryRoutingP3FastExtractorBitExactParityAcrossVersions(t *te
 			t.Fatal(err)
 		}
 		if fastFilter.count != fullFilter.count || !bytes.Equal(fastFilter.bits, fullFilter.bits) {
-			t.Fatalf("V12 sparse filter mismatch: fast.count=%d full.count=%d", fastFilter.count, fullFilter.count)
-		}
-	})
-
-	// Prove V10+ compactOwners blocks with zero ContractMetadata keys perform ZERO
-	// reads into the V10 owner dictionary section (completely skipping resolveHistoryOwnerKeys).
-	t.Run("V12_CompactOwners_ZeroOwnerReadsWhenNoMetadata", func(t *testing.T) {
-		dir := t.TempDir()
-		var noMeta []*rawdb.StateDomainChange
-		tx := uint64(1)
-		for i := 0; i < 300; i++ {
-			var owner common.Address
-			owner[0] = common.AddressPrefixMainnet
-			sum := sha256.Sum256([]byte(fmt.Sprintf("nometa-owner-%d", i)))
-			copy(owner[1:], sum[:20])
-			var bhash common.Hash
-			binary.BigEndian.PutUint64(bhash[24:], tx)
-			noMeta = append(noMeta, &rawdb.StateDomainChange{
-				BlockNum: tx, BlockHash: bhash, TxNum: tx, Seq: 1,
-				FlatDomain: rawdb.StateFlatDomainAccountLatest, Owner: owner,
-				PrevExists: true, Prev: []byte{byte(i)},
-			})
-			tx++
-			var slot [32]byte
-			binary.BigEndian.PutUint64(slot[24:], uint64(i))
-			noMeta = append(noMeta, &rawdb.StateDomainChange{
-				BlockNum: tx, BlockHash: bhash, TxNum: tx, Seq: 1,
-				FlatDomain: rawdb.StateFlatDomainKVLatest, Owner: owner, Generation: 1,
-				Domain: kvdomains.ContractStorage, Key: slot[:],
-				PrevExists: true, Prev: []byte{byte(i)},
-			})
-			tx++
-			noMeta = append(noMeta, &rawdb.StateDomainChange{
-				BlockNum: tx, BlockHash: bhash, TxNum: tx, Seq: 1,
-				FlatDomain: rawdb.StateFlatDomainKVLatest, Owner: owner, Generation: 1,
-				Domain: kvdomains.AccountResourceAux, Key: nil,
-				PrevExists: true, Prev: []byte{byte(i)},
-			})
-			tx++
-			var genVal [8]byte
-			binary.BigEndian.PutUint64(genVal[:], 1)
-			noMeta = append(noMeta, &rawdb.StateDomainChange{
-				BlockNum: tx, BlockHash: bhash, TxNum: tx, Seq: 1,
-				FlatDomain: rawdb.StateFlatDomainKVGeneration, Owner: owner,
-				PrevExists: true, Prev: genVal[:],
-			})
-			tx++
-		}
-		_, aRef := buildVersionedHistoryPair(t, dir, "nometa", 1, tx-1, noMeta, stateDomainChangeBinaryAccessorVersionV12)
-		accBytes, err := os.ReadFile(filepath.Join(dir, aRef.Path))
-		if err != nil {
-			t.Fatal(err)
-		}
-		ah, err := decodeStateDomainChangeBinaryAccessorKeyHeader(bytes.NewReader(accBytes), uint64(len(accBytes)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ah.owners == nil {
-			t.Fatal("expected V10 owner dictionary")
-		}
-		counting := &ownerSectionCountingReaderAt{
-			r:          bytes.NewReader(accBytes),
-			ownerStart: int64(ah.owners.prefixSize),
-			ownerEnd:   int64(ah.owners.fileSize),
-		}
-		visited := 0
-		if err := iterateMetadataRoutingDictionaryKeys(ctx, counting, uint64(len(accBytes)), ah, func(_ []byte) error {
-			visited++
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if visited != 0 {
-			t.Fatalf("visited = %d, want 0", visited)
-		}
-		if counting.ownerReads != 0 {
-			t.Fatalf("V10 owner section reads = %d, want 0 when no ContractMetadata keys exist", counting.ownerReads)
+			t.Fatalf("V13 sparse filter mismatch: fast.count=%d full.count=%d", fastFilter.count, fullFilter.count)
 		}
 	})
 
@@ -788,7 +548,7 @@ func TestMetadataHistoryRoutingP3FastExtractorBitExactParityAcrossVersions(t *te
 			t.Run(tc.name, func(t *testing.T) {
 				dir := t.TempDir()
 				cs := tc.build()
-				hRef, aRef := buildVersionedHistoryPair(t, dir, tc.name, cs[0].TxNum, cs[len(cs)-1].TxNum, cs, stateDomainChangeBinaryAccessorVersionV12)
+				hRef, aRef := buildVersionedHistoryPair(t, dir, tc.name, cs[0].TxNum, cs[len(cs)-1].TxNum, cs)
 				fullF, err := metadataHistorySourceFilter(ctx, dir, hRef, aRef)
 				if err != nil {
 					t.Fatal(err)
@@ -807,7 +567,7 @@ func TestMetadataHistoryRoutingP3FastExtractorBitExactParityAcrossVersions(t *te
 	// Fail-closed authentication: tampered .kv checksum, bad .seg commitment, canceled ctx.
 	t.Run("FailClosedAuthenticationAndCancel", func(t *testing.T) {
 		dir := t.TempDir()
-		hRef, aRef := buildVersionedHistoryPair(t, dir, "auth", fromTx, toTx, changes, stateDomainChangeBinaryAccessorVersionV12)
+		hRef, aRef := buildVersionedHistoryPair(t, dir, "auth", fromTx, toTx, changes)
 
 		cancelCtx, cancel := context.WithCancel(ctx)
 		cancel()
@@ -833,14 +593,14 @@ func TestMetadataHistoryRoutingP3FastExtractorBitExactParityAcrossVersions(t *te
 			t.Fatal(err)
 		}
 
-		// Tamper with .seg dictionary commitment byte (right after fixed header).
+		// Tamper with .seg dictionary commitment byte inside V7 header (offset 52..84).
 		segPath := filepath.Join(dir, hRef.Path)
 		segRaw, err := os.ReadFile(segPath)
 		if err != nil {
 			t.Fatal(err)
 		}
 		segTampered := append([]byte(nil), segRaw...)
-		segTampered[stateDomainChangeBinaryHeaderSize] ^= 0x01
+		segTampered[55] ^= 0x01
 		if err := os.WriteFile(segPath, segTampered, 0o600); err != nil {
 			t.Fatal(err)
 		}

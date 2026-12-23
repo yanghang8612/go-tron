@@ -116,12 +116,8 @@ type historyStagingOpenTrio struct {
 	history      historySegmentReader
 	historySize  uint64
 	header       stateDomainChangeBinaryHeader
-	index        historySegmentReader
-	indexHeader  stateDomainChangeBinaryHeader
 	accessor     historySegmentReader
 	accessorSize uint64
-	txRuns       *historyTxTable
-	locator      *historyAccessorOffsetResolver
 }
 
 func (p *HistoryStagingColdProver) Close() error {
@@ -131,11 +127,6 @@ func (p *HistoryStagingColdProver) Close() error {
 	open := p.open
 	p.open = nil
 	var errs []error
-	if open.index != nil {
-		if err := open.index.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
 	if open.accessor != nil {
 		if err := open.accessor.Close(); err != nil {
 			errs = append(errs, err)
@@ -1015,70 +1006,34 @@ func (p *HistoryStagingColdProver) openSpanTrio(ctx context.Context, ref Segment
 		return nil, err
 	}
 	p.stats.HistoryOpens++
-	var (
-		index        historySegmentReader
-		indexHeader  stateDomainChangeBinaryHeader
-		accessor     historySegmentReader
-		accessorSize uint64
-		txRuns       *historyTxTable
-		locator      *historyAccessorOffsetResolver
-	)
 	if refs[1].Path != "" {
-		index, indexHeader, err = openStateDomainChangeBinaryIndexReaderContext(ctx, p.dir, refs[1])
-		if err != nil {
-			_ = history.Close()
-			return nil, err
-		}
-		p.stats.IndexOpens++
-		if indexHeader.fromTxNum != ref.FromTxNum || indexHeader.toTxNum != ref.ToTxNum {
-			_ = index.Close()
-			_ = history.Close()
-			return nil, errors.New("snapshots: cold proof history/index range mismatch")
-		}
-	} else {
-		if !refs[2].SelfIndexed {
-			_ = history.Close()
-			return nil, errors.New("snapshots: cold proof missing index companion")
-		}
-		var accHeader stateDomainChangeBinaryHeader
-		accessor, accHeader, accessorSize, err = openStateDomainChangeBinaryAccessorReaderContext(ctx, p.dir, refs[2])
-		if err != nil {
-			_ = history.Close()
-			return nil, err
-		}
-		if !isHistorySelfIndexedFormat(header.version, accHeader.version) {
-			_ = accessor.Close()
-			_ = history.Close()
-			return nil, fmt.Errorf("snapshots: cold proof self-indexed accessor %q has unsupported pair history v%d / accessor v%d", refs[2].Path, header.version, accHeader.version)
-		}
-		if header.version == stateDomainChangeBinaryVersionV6 {
-			v7Header, err := decodeStateDomainChangeBinaryAccessorV7Header(contextReaderAt{ctx: ctx, r: accessor}, accessorSize)
-			if err != nil || v7Header.txRuns == nil {
-				_ = accessor.Close()
-				_ = history.Close()
-				if err == nil {
-					err = errors.New("snapshots: cold proof self-indexed accessor missing GTTRUN11")
-				}
-				return nil, err
-			}
-			txRuns = v7Header.txRuns
-			locator = newHistoryAccessorOffsetResolver(contextReaderAt{ctx: ctx, r: accessor}, v7Header)
-		}
+		_ = history.Close()
+		return nil, unsupportedLegacyHistorySegmentError("standalone .idx companion")
 	}
-	if err := historyStagingCheckFileStates(p.dir, refs, states); err != nil {
-		if index != nil {
-			_ = index.Close()
-		}
-		if accessor != nil {
-			_ = accessor.Close()
-		}
+	if !refs[2].SelfIndexed {
+		_ = history.Close()
+		return nil, errors.New("snapshots: cold proof requires self-indexed V13 accessor")
+	}
+	accessor, accHeader, accessorSize, err := openStateDomainChangeBinaryAccessorReaderContext(ctx, p.dir, refs[2])
+	if err != nil {
 		_ = history.Close()
 		return nil, err
 	}
-	p.open = &historyStagingOpenTrio{id: id, refs: refs, states: states,
+	if !isHistorySelfIndexedFormat(header.version, accHeader.version) {
+		_ = accessor.Close()
+		_ = history.Close()
+		return nil, unsupportedLegacyHistorySegmentError(fmt.Sprintf("history v%d / accessor v%d", header.version, accHeader.version))
+	}
+	if err := historyStagingCheckFileStates(p.dir, refs, states); err != nil {
+		_ = accessor.Close()
+		_ = history.Close()
+		return nil, err
+	}
+	p.open = &historyStagingOpenTrio{
+		id: id, refs: refs, states: states,
 		history: history, historySize: size, header: header,
-		index: index, indexHeader: indexHeader,
-		accessor: accessor, accessorSize: accessorSize, txRuns: txRuns, locator: locator}
+		accessor: accessor, accessorSize: accessorSize,
+	}
 	return p.open, nil
 }
 
@@ -1105,160 +1060,60 @@ func (p *HistoryStagingColdProver) collectSpanRecords(ctx context.Context, ref S
 	var previousTx, ordinal uint64
 	var havePrevious bool
 	first, last := blocks[0], blocks[len(blocks)-1]
-	visitEntry := func(txNum, startOffset, startRecIdx, count uint64) error {
-		offset := startOffset
-		for j := uint64(0); j < count; j++ {
-			recordIndex := startRecIdx + j
-			change, next, err := readStateDomainChangeBinaryRecordFrame(history,
-				offset, open.historySize, open.header.version, recordIndex, false)
-			if err != nil {
-				return err
-			}
-			if change == nil {
-				return errors.New("snapshots: nil cold proof record")
-			}
-			if open.header.version == stateDomainChangeBinaryVersionV5 || open.header.version == stateDomainChangeBinaryVersionV6 {
-				for rangeIndex < len(certifiedRanges) && change.TxNum > certifiedRanges[rangeIndex].EndTxNum {
-					rangeIndex++
-				}
-				if rangeIndex == len(certifiedRanges) || change.TxNum < certifiedRanges[rangeIndex].BeginTxNum {
-					return errors.New("snapshots: cold record outside certified transaction ranges")
-				}
-				if err := hydrateStateDomainChangeBinaryRecordV5FromRange(&certifiedRanges[rangeIndex], recordIndex, change); err != nil {
-					return err
-				}
-			}
-			if change.TxNum != txNum {
-				return errors.New("snapshots: cold proof index/record tx mismatch")
-			}
-			if change.TxNum >= first.BeginTxNum {
-				if err := maintenance.WorkCheckpoint(ctx, 0); err != nil {
-					return err
-				}
-				if change == nil || change.BlockNum < first.Number || change.BlockNum > last.Number {
-					return errors.New("snapshots: cold record outside certified block span")
-				}
-				block := blocks[change.BlockNum-first.Number]
-				if change.BlockHash != block.Hash || change.TxNum < block.BeginTxNum || change.TxNum > block.EndTxNum ||
-					len(records) >= historyStagingProofMaxRecords {
-					return errors.New("snapshots: cold record mismatch or staging proof row limit exceeded")
-				}
-				if havePrevious && change.TxNum < previousTx {
-					return errors.New("snapshots: cold record transaction order regressed")
-				}
-				if !havePrevious || change.TxNum != previousTx {
-					ordinal = 0
-				} else if ordinal == ^uint64(0) {
-					return errors.New("snapshots: cold record ordinal overflow")
-				} else {
-					ordinal++
-				}
-				previousTx, havePrevious = change.TxNum, true
-				digest, err := historyStagingRecordDigestStream(change, ordinal, uint64(len(change.Prev)), func(dst io.Writer) error {
-					_, err := (contextWriter{ctx: ctx, w: dst}).Write(change.Prev)
-					return err
-				})
-				if err != nil {
-					return err
-				}
-				records = append(records, digest)
-			}
-			offset = next
-		}
-		return nil
+	if open.header.version != stateDomainChangeBinaryVersionV7 {
+		return nil, unsupportedLegacyHistorySegmentError(fmt.Sprintf("v%d segment", open.header.version))
 	}
-	if open.header.version == stateDomainChangeBinaryVersionV7 {
-		kc := unwrapHistoryKeyClusteredSegmentReader(open.history)
-		if kc == nil || open.accessor == nil {
-			return nil, errors.New("snapshots: cold proof V7 missing key-clustered reader or V13 accessor")
+	kc := unwrapHistoryKeyClusteredSegmentReader(open.history)
+	if kc == nil || open.accessor == nil {
+		return nil, errors.New("snapshots: cold proof V7 missing key-clustered reader or V13 accessor")
+	}
+	histReader, _ := open.history.(*stateDomainChangeHistoryReader)
+	if err := kc.IterateChronological(ctx, p.dir, contextReaderAt{ctx: ctx, r: open.accessor}, open.accessorSize, first.BeginTxNum, last.EndTxNum, false, histReader, func(change *rawdb.StateDomainChange, txSubSeq uint32) (bool, error) {
+		if err := maintenance.WorkCheckpoint(ctx, 0); err != nil {
+			return false, err
 		}
-		histReader, _ := open.history.(*stateDomainChangeHistoryReader)
-		if err := kc.IterateChronological(ctx, p.dir, contextReaderAt{ctx: ctx, r: open.accessor}, open.accessorSize, first.BeginTxNum, last.EndTxNum, false, histReader, func(change *rawdb.StateDomainChange, txSubSeq uint32) (bool, error) {
-			if err := maintenance.WorkCheckpoint(ctx, 0); err != nil {
-				return false, err
-			}
-			for rangeIndex < len(certifiedRanges) && change.TxNum > certifiedRanges[rangeIndex].EndTxNum {
-				rangeIndex++
-			}
-			if rangeIndex == len(certifiedRanges) || change.TxNum < certifiedRanges[rangeIndex].BeginTxNum {
-				return false, errors.New("snapshots: cold record outside certified transaction ranges")
-			}
-			if err := hydrateStateDomainChangeBinaryRecordV5FromRange(&certifiedRanges[rangeIndex], uint64(txSubSeq), change); err != nil {
-				return false, err
-			}
-			if change.BlockNum < first.Number || change.BlockNum > last.Number {
-				return false, errors.New("snapshots: cold record outside certified block span")
-			}
-			block := blocks[change.BlockNum-first.Number]
-			if change.BlockHash != block.Hash || change.TxNum < block.BeginTxNum || change.TxNum > block.EndTxNum ||
-				len(records) >= historyStagingProofMaxRecords {
-				return false, errors.New("snapshots: cold record mismatch or staging proof row limit exceeded")
-			}
-			if havePrevious && change.TxNum < previousTx {
-				return false, errors.New("snapshots: cold record transaction order regressed")
-			}
-			if !havePrevious || change.TxNum != previousTx {
-				ordinal = 0
-			} else if ordinal == ^uint64(0) {
-				return false, errors.New("snapshots: cold record ordinal overflow")
-			} else {
-				ordinal++
-			}
-			if uint64(txSubSeq) != ordinal {
-				return false, errors.New("snapshots: cold V7 record txSubSeq mismatch with chronological ordinal")
-			}
-			previousTx, havePrevious = change.TxNum, true
-			digest, err := historyStagingRecordDigestStream(change, ordinal, uint64(len(change.Prev)), func(dst io.Writer) error {
-				_, err := (contextWriter{ctx: ctx, w: dst}).Write(change.Prev)
-				return err
-			})
-			if err != nil {
-				return false, err
-			}
-			records = append(records, digest)
-			return true, nil
-		}); err != nil {
-			return nil, err
+		for rangeIndex < len(certifiedRanges) && change.TxNum > certifiedRanges[rangeIndex].EndTxNum {
+			rangeIndex++
 		}
-	} else if open.index != nil {
-		index := contextReaderAt{ctx: ctx, r: open.index}
-		start, found, err := stateDomainChangeBinaryIndexLowerBound(index, open.indexHeader.count, first.BeginTxNum)
+		if rangeIndex == len(certifiedRanges) || change.TxNum < certifiedRanges[rangeIndex].BeginTxNum {
+			return false, errors.New("snapshots: cold record outside certified transaction ranges")
+		}
+		if err := hydrateStateDomainChangeBinaryRecordV5FromRange(&certifiedRanges[rangeIndex], uint64(txSubSeq), change); err != nil {
+			return false, err
+		}
+		if change.BlockNum < first.Number || change.BlockNum > last.Number {
+			return false, errors.New("snapshots: cold record outside certified block span")
+		}
+		block := blocks[change.BlockNum-first.Number]
+		if change.BlockHash != block.Hash || change.TxNum < block.BeginTxNum || change.TxNum > block.EndTxNum ||
+			len(records) >= historyStagingProofMaxRecords {
+			return false, errors.New("snapshots: cold record mismatch or staging proof row limit exceeded")
+		}
+		if havePrevious && change.TxNum < previousTx {
+			return false, errors.New("snapshots: cold record transaction order regressed")
+		}
+		if !havePrevious || change.TxNum != previousTx {
+			ordinal = 0
+		} else if ordinal == ^uint64(0) {
+			return false, errors.New("snapshots: cold record ordinal overflow")
+		} else {
+			ordinal++
+		}
+		if uint64(txSubSeq) != ordinal {
+			return false, errors.New("snapshots: cold V7 record txSubSeq mismatch with chronological ordinal")
+		}
+		previousTx, havePrevious = change.TxNum, true
+		digest, err := historyStagingRecordDigestStream(change, ordinal, uint64(len(change.Prev)), func(dst io.Writer) error {
+			_, err := (contextWriter{ctx: ctx, w: dst}).Write(change.Prev)
+			return err
+		})
 		if err != nil {
-			return nil, err
+			return false, err
 		}
-		if found {
-			for i := start; i < open.indexHeader.count; i++ {
-				if err := maintenance.WorkCheckpoint(ctx, 0); err != nil {
-					return nil, err
-				}
-				entry, err := readStateDomainChangeBinaryIndexEntryAt(index, i)
-				if err != nil {
-					return nil, err
-				}
-				if entry.txNum > last.EndTxNum {
-					break
-				}
-				if err := visitEntry(entry.txNum, entry.offset, entry.recordIndex, entry.count); err != nil {
-					return nil, err
-				}
-			}
-		}
-	} else {
-		if err := open.txRuns.IterateRange(first.BeginTxNum, last.EndTxNum, func(run historyTxRun) (bool, error) {
-			if err := maintenance.WorkCheckpoint(ctx, 0); err != nil {
-				return false, err
-			}
-			off, err := open.locator.Offset(run.first)
-			if err != nil {
-				return false, err
-			}
-			if err := visitEntry(run.tx, off, uint64(run.first), uint64(run.count)); err != nil {
-				return false, err
-			}
-			return true, nil
-		}); err != nil {
-			return nil, err
-		}
+		records = append(records, digest)
+		return true, nil
+	}); err != nil {
+		return nil, err
 	}
 	if err := historyStagingCheckFileStates(p.dir, open.refs, open.states); err != nil {
 		_ = p.Close()

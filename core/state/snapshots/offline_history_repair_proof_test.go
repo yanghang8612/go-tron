@@ -85,7 +85,7 @@ func TestOfflineHistoryRepairPartialTargetProofExcludesUnrepairedTail(t *testing
 
 func TestOfflineHistoryRepairResumeBoundaryRejectsChangedPrev(t *testing.T) {
 	dir := t.TempDir()
-	changes := v6StreamChanges(1, 6, 1, 50)
+	changes := v7StreamChanges(1, 6, 1, 50)
 	old := writeV6StateDomainHistorySegmentForTest(t, dir, 1, 6, changes)
 	plan, err := PlanOfflineHistoryRepair(NewManifest(1, 6, old), 3, 4)
 	if err != nil {
@@ -112,13 +112,13 @@ func TestOfflineHistoryRepairResumeBoundaryRejectsChangedPrev(t *testing.T) {
 	wrong := *changes[5]
 	wrong.Prev = []byte("different valid right boundary bytes")
 	badRight := writeV6StateDomainHistorySegmentForTest(t, dir, 5, 6, []*rawdb.StateDomainChange{changes[4], &wrong})
-	badRefs := append(append([]SegmentRef(nil), refs[:6]...), badRight...)
+	badRefs := append(append([]SegmentRef(nil), refs[:4]...), badRight...)
 	if err := VerifyOfflineHistoryRepairBoundaryCopies(ctx, dir, plan, badRefs); err == nil {
 		t.Fatal("well-formed but changed boundary Prev accepted on resume")
 	}
 	// Full authentication enrolled the right boundary even without any route
 	// receipt. Replacing it is detected by the final no-SHA metadata check.
-	h := referenceBuildHistoryRef(t, refs[6:])
+	h := referenceBuildHistoryRef(t, refs[4:])
 	path := filepath.Join(dir, h.Path)
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -138,7 +138,7 @@ func TestOfflineHistoryRepairResumeBoundaryRejectsChangedPrev(t *testing.T) {
 func TestOfflineHistoryRepairNarrowRebindSkipsOtherRetiredDependencies(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	changes := v6StreamChanges(1024, 1024, 1, 40)
+	changes := v7StreamChanges(1024, 1024, 1, 40)
 	for _, change := range changes {
 		change.BlockHash = common.Hash{1, byte(change.BlockNum >> 8), byte(change.BlockNum)}
 	}
@@ -193,10 +193,15 @@ func TestOfflineHistoryRepairNarrowRebindSkipsOtherRetiredDependencies(t *testin
 	if err := manager.CertifyColdRange(ctx, oldBinding, func() error { return VerifyHistoryStagingColdBinding(ctx, dir, oldManifest, oldBinding, blocks) }); err != nil {
 		t.Fatal(err)
 	}
-	newRefs, err := CopyStateHistoryReferenceTrioRangeContext(ctx, dir, oldRefs, 1024, 2047, "history/state-domain-change-rebound.seg", etl.Options{})
+	leftRefs, err := CopyStateHistoryReferenceTrioRangeContext(ctx, dir, oldRefs, 1024, 1535, "history/state-domain-change-rebound-left.seg", etl.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	rightRefs, err := CopyStateHistoryReferenceTrioRangeContext(ctx, dir, oldRefs, 1536, 2047, "history/state-domain-change-rebound-right.seg", etl.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRefs := append(leftRefs, rightRefs...)
 	plan, err := PlanOfflineHistoryRepair(oldManifest, 1024, 2047)
 	if err != nil {
 		t.Fatal(err)
@@ -214,7 +219,7 @@ func TestOfflineHistoryRepairNarrowRebindSkipsOtherRetiredDependencies(t *testin
 		fake[i].Path = "history/state-domain-change-unrelated-retired" + filepath.Ext(fake[i].Path)
 		fake[i].Checksum = "sha256:0101010101010101010101010101010101010101010101010101010101010101"
 	}
-	fh, fi, fa, _, err := historyReferenceTranscodeIdentity(fake)
+	fh, fi, fa, _, err := historyPairIdentity(fake)
 	if err != nil {
 		t.Fatal(err)
 	}

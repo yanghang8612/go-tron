@@ -120,7 +120,7 @@ func repairBuildReplacements(ctx context.Context, e repairExecution, slices []re
 		if err != nil {
 			return nil, errors.Join(err, view.Close())
 		}
-		part, _, buildErr := snapshots.BuildStateHistoryReferenceTrioReadContext(workCtx, view, e.coldPath, task.fromTx, task.toTx, task.fromBlock, task.toBlock, path, taskOpts, 0)
+		part, buildErr := snapshots.BuildStateDomainChangeHistorySegmentsFromDBByBlockRangeContext(workCtx, view, e.coldPath, task.fromTx, task.toTx, task.fromBlock, task.toBlock, path, taskOpts)
 		if err := errors.Join(buildErr, view.Close()); err != nil {
 			return nil, fmt.Errorf("repair: build TARGET bucket %d blocks [%d,%d]: %w", task.bucket, task.fromBlock, task.toBlock, err)
 		}

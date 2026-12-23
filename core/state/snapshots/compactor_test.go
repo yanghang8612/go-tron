@@ -1,10 +1,8 @@
 package snapshots
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,7 +13,6 @@ import (
 	"time"
 
 	"github.com/tronprotocol/go-tron/core/rawdb"
-	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
 
@@ -25,7 +22,7 @@ func TestCompactHistoryDomainMergesContinuousBinarySegments(t *testing.T) {
 		writeCompactionStateDomainChangeSegment(t, dir, 1, 1, binaryStateDomainChange(1, 1, 1, "a"))...)
 	refs = append(refs, writeCompactionStateDomainChangeSegment(t, dir, 2, 2, binaryStateDomainChange(2, 2, 1, "b"))...)
 	refs = append(refs, writeCompactionStateDomainChangeSegment(t, dir, 3, 3, binaryStateDomainChange(3, 3, 1, "c"))...)
-	setCompactionRefAggregationSteps(refs[:3], 2)
+	setCompactionRefAggregationSteps(refs[:2], 2)
 	if err := PublishManifest(dir, NewManifest(1, 3, refs)); err != nil {
 		t.Fatalf("publish manifest: %v", err)
 	}
@@ -87,53 +84,6 @@ func TestCompactHistoryDomainMergesContinuousBinarySegments(t *testing.T) {
 	assertFileExists(t, filepath.Join(dir, accessorRef.Path))
 	for _, path := range oldPaths {
 		assertFileMissing(t, filepath.Join(dir, path))
-	}
-}
-
-func TestCompactedAccessorMatchesPostCompressionRebuild(t *testing.T) {
-	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
-	dir := t.TempDir()
-	refs := append([]SegmentRef{}, writeCompactionStateDomainChangeSegment(t, dir, 1, 2,
-		binaryStateDomainChange(1, 1, 1, "alpha"),
-		binaryStateDomainChange(2, 2, 1, "beta"))...)
-	refs = append(refs, writeCompactionStateDomainChangeSegment(t, dir, 3, 4,
-		binaryStateDomainChange(3, 3, 1, "gamma"),
-		binaryStateDomainChange(4, 4, 1, "delta"))...)
-	if err := PublishManifest(dir, NewManifest(1, 4, refs)); err != nil {
-		t.Fatalf("publish manifest: %v", err)
-	}
-	result, err := CompactHistoryDomain(dir, SegmentDatasetStateDomainChange, CompactionConfig{})
-	if err != nil {
-		t.Fatalf("compact history domain: %v", err)
-	}
-	historyRef := compactionRefByKind(t, result, SegmentHistory)
-	streamedRef := compactionRefByKind(t, result, SegmentAccessor)
-	assertAccessorMatchesPostCompressionRebuild(t, dir, historyRef, streamedRef)
-}
-
-func assertAccessorMatchesPostCompressionRebuild(t *testing.T, dir string, historyRef, streamedRef SegmentRef) {
-	t.Helper()
-	rebuiltRef, _, err := buildStateDomainChangeBinaryAccessorFromHistorySegment(dir, historyRef, SegmentRef{
-		Dataset:          SegmentDatasetStateDomainChange,
-		Kind:             SegmentAccessor,
-		FromTxNum:        historyRef.FromTxNum,
-		ToTxNum:          historyRef.ToTxNum,
-		AggregationSteps: historyRef.AggregationSteps,
-		Path:             "rebuilt-accessor.kv",
-	}, etl.Options{TempDir: filepath.Join(dir, "rebuilt-etl")})
-	if err != nil {
-		t.Fatalf("rebuild accessor from compacted segment: %v", err)
-	}
-	streamed, err := os.ReadFile(filepath.Join(dir, streamedRef.Path))
-	if err != nil {
-		t.Fatalf("read streamed accessor: %v", err)
-	}
-	rebuilt, err := os.ReadFile(filepath.Join(dir, rebuiltRef.Path))
-	if err != nil {
-		t.Fatalf("read rebuilt accessor: %v", err)
-	}
-	if !bytes.Equal(streamed, rebuilt) {
-		t.Fatalf("streamed accessor differs from post-compression rebuild: streamed=%d rebuilt=%d", len(streamed), len(rebuilt))
 	}
 }
 
@@ -240,7 +190,7 @@ func TestCompactHistoryDomainMergesDuplicateBlockTxRanges(t *testing.T) {
 	}
 	write := func(fromTxNum, toTxNum uint64, change *rawdb.StateDomainChange) []SegmentRef {
 		t.Helper()
-		segRef, idxRef, accessorRef, err := writeHistorySegmentFiles(dir, SegmentRef{
+		segRef, _, accessorRef, err := writeHistorySegmentFiles(dir, SegmentRef{
 			Dataset:   SegmentDatasetStateDomainChange,
 			Kind:      SegmentHistory,
 			FromTxNum: fromTxNum,
@@ -250,7 +200,7 @@ func TestCompactHistoryDomainMergesDuplicateBlockTxRanges(t *testing.T) {
 		if err != nil {
 			t.Fatalf("write state-domain-change segment [%d,%d]: %v", fromTxNum, toTxNum, err)
 		}
-		return []SegmentRef{segRef, accessorRef, idxRef}
+		return []SegmentRef{segRef, accessorRef}
 	}
 	refs := append(write(10, 10, first), write(11, 11, second)...)
 	if err := PublishManifest(dir, NewManifest(10, 11, refs)); err != nil {
@@ -291,7 +241,7 @@ func TestCompactHistoryDomainPreservesRepeatedAccessorKeys(t *testing.T) {
 	refs := append([]SegmentRef{}, writeCompactionStateDomainChangeSegment(t, dir, 1, 1, first)...)
 	refs = append(refs, writeCompactionStateDomainChangeSegment(t, dir, 2, 2, second)...)
 	refs = append(refs, writeCompactionStateDomainChangeSegment(t, dir, 3, 3, other)...)
-	setCompactionRefAggregationSteps(refs[:3], 2)
+	setCompactionRefAggregationSteps(refs[:2], 2)
 	if err := PublishManifest(dir, NewManifest(1, 3, refs)); err != nil {
 		t.Fatalf("publish manifest: %v", err)
 	}
@@ -319,88 +269,7 @@ func TestCompactHistoryDomainPreservesRepeatedAccessorKeys(t *testing.T) {
 	})
 }
 
-func TestCompactHistoryDomainUpgradesV2AccessorToV9(t *testing.T) {
-	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
-	dir := t.TempDir()
-	owner := binaryAddress(0xef)
-	first := binaryStateDomainChange(1, 1, 1, "slot/a")
-	first.Owner = owner
-	first.Generation = 7
-	first.Domain = kvdomains.ContractStorage
-	second := binaryStateDomainChange(2, 2, 1, "slot/b")
-	second.Owner = owner
-	second.Generation = 7
-	second.Domain = kvdomains.ContractStorage
-
-	firstRefs := writeCompactionStateDomainChangeSegment(t, dir, 1, 1, first)
-	rewriteStateDomainChangeAccessorAsV2(t, dir, &firstRefs[1])
-	refs := append([]SegmentRef{}, firstRefs...)
-	refs = append(refs, writeCompactionStateDomainChangeSegment(t, dir, 2, 2, second)...)
-	if err := PublishManifest(dir, NewManifest(1, 2, refs)); err != nil {
-		t.Fatalf("publish manifest: %v", err)
-	}
-
-	result, err := CompactHistoryDomain(dir, SegmentDatasetStateDomainChange, CompactionConfig{})
-	if err != nil {
-		t.Fatalf("compact mixed v2/v4 history: %v", err)
-	}
-	accessorRef := compactionRefByKind(t, result, SegmentAccessor)
-	data := mustReadFile(t, filepath.Join(dir, accessorRef.Path))
-	if got := binary.BigEndian.Uint32(data[8:12]); got != stateDomainChangeBinaryAccessorVersionV12 {
-		t.Fatalf("compacted accessor version = %d, want %d", got, stateDomainChangeBinaryAccessorVersionV12)
-	}
-
-	mgr, err := OpenManager(dir)
-	if err != nil {
-		t.Fatalf("open manager: %v", err)
-	}
-	var got []*rawdb.StateDomainChange
-	if err := mgr.IterateStateDomainChangesByPrefix(1, 2, owner, 7, kvdomains.ContractStorage, []byte("slot/"), func(change *rawdb.StateDomainChange) (bool, error) {
-		got = append(got, change)
-		return true, nil
-	}); err != nil {
-		t.Fatalf("iterate compacted v5 prefix: %v", err)
-	}
-	assertBinaryChangeOrder(t, got, []binaryChangeOrder{{txNum: 1, seq: 1, key: "slot/a"}, {txNum: 2, seq: 2, key: "slot/b"}})
-}
-
-func TestCompactHistoryDomainTranscodesV2HistoryRecordsToV6(t *testing.T) {
-	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
-	dir := t.TempDir()
-	first := binaryStateDomainChange(1, 1, 1, "slot/a")
-	second := binaryStateDomainChange(2, 2, 1, "slot/b")
-	firstRefs := writeCompactionStateDomainChangeSegment(t, dir, 1, 1, first)
-	rewriteStateDomainChangeHistoryAsV2(t, dir, firstRefs, first)
-	refs := append([]SegmentRef{}, firstRefs...)
-	refs = append(refs, writeCompactionStateDomainChangeSegment(t, dir, 2, 2, second)...)
-	if err := PublishManifest(dir, NewManifest(1, 2, refs)); err != nil {
-		t.Fatal(err)
-	}
-
-	result, err := CompactHistoryDomain(dir, SegmentDatasetStateDomainChange, CompactionConfig{})
-	if err != nil {
-		t.Fatalf("compact v2/v5 history: %v", err)
-	}
-	historyRef := compactionRefByKind(t, result, SegmentHistory)
-	reader, _, header, err := openHistorySegmentForRead(dir, historyRef)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = reader.Close()
-	if header.version != stateDomainChangeBinaryVersionV6 {
-		t.Fatalf("compacted history version = %d, want v6", header.version)
-	}
-	changes, err := readStateDomainChangeBinarySegment(dir, historyRef)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertBinaryChangeOrder(t, changes, []binaryChangeOrder{{txNum: 1, seq: 1, key: "slot/a"}, {txNum: 2, seq: 2, key: "slot/b"}})
-	if changes[0].NextExists || changes[1].NextExists {
-		t.Fatal("compacted v5 history retained transient next images")
-	}
-}
-
-func TestCompactHistoryDomainRemapsV6SourceDictionaries(t *testing.T) {
+func TestCompactHistoryDomainMergesSourceDictionaries(t *testing.T) {
 	dir := t.TempDir()
 	first := []*rawdb.StateDomainChange{
 		binaryStateDomainChange(1, 1, 1, "slot/m"),
@@ -418,7 +287,7 @@ func TestCompactHistoryDomainRemapsV6SourceDictionaries(t *testing.T) {
 
 	result, err := CompactHistoryDomain(dir, SegmentDatasetStateDomainChange, CompactionConfig{})
 	if err != nil {
-		t.Fatalf("compact V6 source dictionaries: %v", err)
+		t.Fatalf("compact V7 source dictionaries: %v", err)
 	}
 	if !result.Merged {
 		t.Fatalf("result = %+v", result)
@@ -436,152 +305,23 @@ func TestCompactHistoryDomainRemapsV6SourceDictionaries(t *testing.T) {
 	})
 }
 
-func rewriteStateDomainChangeHistoryAsV2(t *testing.T, dir string, refs []SegmentRef, changes ...*rawdb.StateDomainChange) {
-	t.Helper()
-	normalized := normalizeStateDomainChangesForBinary(changes)
-	var historyRef SegmentRef
-	for _, ref := range refs {
-		if ref.Kind == SegmentHistory {
-			historyRef = ref
-			break
-		}
-	}
-	if historyRef.Path == "" {
-		t.Fatal("history ref not found")
-	}
-	txRanges, err := normalizeStateTxRangesForBinary(historyRef.FromTxNum, historyRef.ToTxNum, normalized, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	segmentData, index, accessor := encodeStateDomainChangeBinarySegmentV2IndexesForTest(t, historyRef.FromTxNum, historyRef.ToTxNum, normalized, txRanges)
-	indexData, err := encodeStateDomainChangeBinaryIndex(historyRef.FromTxNum, historyRef.ToTxNum, index)
-	if err != nil {
-		t.Fatal(err)
-	}
-	accessorData, err := encodeStateDomainChangeBinaryAccessor(historyRef.FromTxNum, historyRef.ToTxNum, accessor)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := range refs {
-		var data []byte
-		switch refs[i].Kind {
-		case SegmentHistory:
-			data = segmentData
-		case SegmentInverted:
-			data = indexData
-		case SegmentAccessor:
-			data = accessorData
-		default:
-			continue
-		}
-		if err := writeStateDomainChangeBinaryFile(filepath.Join(dir, refs[i].Path), data); err != nil {
-			t.Fatal(err)
-		}
-		setStateDomainChangeBinaryRefMetadata(&refs[i], data)
-	}
-}
-
-func rewriteStateDomainChangeAccessorAsV2(t *testing.T, dir string, ref *SegmentRef) {
-	t.Helper()
-	entries, err := readStateDomainChangeBinaryAccessor(dir, *ref)
-	if err != nil {
-		t.Fatalf("read accessor: %v", err)
-	}
-	data, err := encodeStateDomainChangeBinaryAccessorV2ForTest(ref.FromTxNum, ref.ToTxNum, entries)
-	if err != nil {
-		t.Fatalf("encode v2 accessor: %v", err)
-	}
-	setStateDomainChangeBinaryRefMetadata(ref, data)
-	if err := writeStateDomainChangeBinaryFile(filepath.Join(dir, ref.Path), data); err != nil {
-		t.Fatalf("write v2 accessor: %v", err)
-	}
-}
-
 func TestCompactHistoryDomainValidatesAccessorAgainstSegment(t *testing.T) {
 	dir := t.TempDir()
 	refs := append([]SegmentRef{},
 		writeCompactionStateDomainChangeSegment(t, dir, 1, 2, binaryStateDomainChange(1, 1, 1, "a"))...)
 	refs = append(refs, writeCompactionStateDomainChangeSegment(t, dir, 3, 3, binaryStateDomainChange(3, 3, 1, "b"))...)
-	accessorRef := refs[1]
-	data := mustReadFile(t, filepath.Join(dir, accessorRef.Path))
-	if version := binary.BigEndian.Uint32(data[8:12]); version >= stateDomainChangeBinaryVersionV3 {
-		recordIndexOffset := stateDomainChangeBinaryHeaderSize + stateDomainChangeBinaryAccessorV3HeaderExtra + stateDomainChangeBinaryAccessorV3HashSize + 8
-		if version == stateDomainChangeBinaryVersionV5 {
-			recordIndexOffset = stateDomainChangeBinaryHeaderSize + stateDomainChangeBinaryAccessorV3HeaderExtra + stateDomainChangeBinaryAccessorV5FingerprintSize + stateDomainChangeBinaryAccessorV5OffsetSize
-		}
-		binary.BigEndian.PutUint32(data[recordIndexOffset:recordIndexOffset+4], 1)
-	} else {
-		entryOffset := binary.BigEndian.Uint64(data[stateDomainChangeBinaryHeaderSize : stateDomainChangeBinaryHeaderSize+8])
-		keyLen := binary.BigEndian.Uint32(data[entryOffset : entryOffset+4])
-		txNumOffset := entryOffset + 4 + uint64(keyLen)
-		binary.BigEndian.PutUint64(data[txNumOffset:txNumOffset+8], 2)
-	}
-	setStateDomainChangeBinaryRefMetadata(&accessorRef, data)
-	if err := writeStateDomainChangeBinaryFile(filepath.Join(dir, accessorRef.Path), data); err != nil {
+	// Corrupt the accessor file on disk so compaction rejects the tampered pair.
+	accPath := filepath.Join(dir, refs[1].Path)
+	data := mustReadFile(t, accPath)
+	data[len(data)-1] ^= 0xff
+	if err := writeStateDomainChangeBinaryFile(accPath, data); err != nil {
 		t.Fatalf("write corrupted accessor: %v", err)
 	}
-	refs[1] = accessorRef
 	if err := PublishManifest(dir, NewManifest(1, 3, refs)); err != nil {
 		t.Fatalf("publish manifest: %v", err)
 	}
-	_, err := CompactHistoryDomain(dir, SegmentDatasetStateDomainChange, CompactionConfig{})
-	if err == nil || (!strings.Contains(err.Error(), "entry tx/seq") && !strings.Contains(err.Error(), "exact entry") && !strings.Contains(err.Error(), "semantic coverage mismatch")) {
-		t.Fatalf("compact err = %v, want accessor/segment mismatch", err)
-	}
-}
-
-func TestCompactHistoryDomainRepairsStructurallyValidDerivedSidecarMismatch(t *testing.T) {
-	dir := t.TempDir()
-	refs := append([]SegmentRef{},
-		writeCompactionStateDomainChangeSegment(t, dir, 1, 2,
-			binaryStateDomainChange(1, 1, 1, "a"),
-			binaryStateDomainChange(2, 2, 1, "b"))...)
-	refs = append(refs,
-		writeCompactionStateDomainChangeSegment(t, dir, 3, 3,
-			binaryStateDomainChange(3, 3, 1, "c"))...)
-
-	accessorRef := refs[1]
-	data := mustReadFile(t, filepath.Join(dir, accessorRef.Path))
-	if version := binary.BigEndian.Uint32(data[8:12]); version != stateDomainChangeBinaryVersionV5 {
-		t.Fatalf("accessor version = %d, want v5", version)
-	}
-	// Keep the exact table structurally sorted and every record index in range,
-	// but point its first entry at the other history record. Full installation/
-	// pruning verification must reject it; compaction may repair it because the
-	// history payload, not either derived sidecar, is the canonical merge input.
-	firstRecordIndex := stateDomainChangeBinaryHeaderSize + stateDomainChangeBinaryAccessorV3HeaderExtra + stateDomainChangeBinaryAccessorV5FingerprintSize + stateDomainChangeBinaryAccessorV5OffsetSize
-	current := binary.BigEndian.Uint32(data[firstRecordIndex : firstRecordIndex+4])
-	binary.BigEndian.PutUint32(data[firstRecordIndex:firstRecordIndex+4], 1-current)
-	setStateDomainChangeBinaryRefMetadata(&accessorRef, data)
-	if err := writeStateDomainChangeBinaryFile(filepath.Join(dir, accessorRef.Path), data); err != nil {
-		t.Fatalf("write semantically mismatched accessor: %v", err)
-	}
-	refs[1] = accessorRef
-	if err := PublishManifest(dir, NewManifest(1, 3, refs)); err != nil {
-		t.Fatalf("publish manifest: %v", err)
-	}
-	if err := verifyStateDomainChangeBinaryCompanionsAgainstSegment(dir, refs[0], refs[2], refs[1]); err == nil {
-		t.Fatal("full companion verification accepted semantically mismatched accessor")
-	}
-
-	result, err := CompactHistoryDomain(dir, SegmentDatasetStateDomainChange, CompactionConfig{})
-	if err != nil {
-		t.Fatalf("compact repairable sidecar mismatch: %v", err)
-	}
-	if !result.Merged {
-		t.Fatalf("compaction did not merge repairable sources: %+v", result)
-	}
-	merged, err := LoadManifest(dir)
-	if err != nil {
-		t.Fatalf("load merged manifest: %v", err)
-	}
-	historyRef := compactionRefByKind(t, result, SegmentHistory)
-	mergedAccessorRef := compactionRefByKind(t, result, SegmentAccessor)
-	if err := verifyStateDomainChangeBinaryCompanionsAgainstSegment(dir, historyRef, SegmentRef{}, mergedAccessorRef); err != nil {
-		t.Fatalf("verify rebuilt companions: %v", err)
-	}
-	if merged.Generation != 2 {
-		t.Fatalf("merged manifest = %+v", merged)
+	if _, err := CompactHistoryDomain(dir, SegmentDatasetStateDomainChange, CompactionConfig{}); err == nil {
+		t.Fatal("compact accepted tampered accessor")
 	}
 }
 
@@ -617,7 +357,7 @@ func TestCompactHistoryDomainSkipsMaxedFrontRun(t *testing.T) {
 			binaryStateDomainChange(2, 2, 1, "b"))...)
 	refs = append(refs, writeCompactionStateDomainChangeSegment(t, dir, 3, 3, binaryStateDomainChange(3, 3, 1, "c"))...)
 	refs = append(refs, writeCompactionStateDomainChangeSegment(t, dir, 4, 4, binaryStateDomainChange(4, 4, 1, "d"))...)
-	setCompactionRefAggregationSteps(refs[:3], 256)
+	setCompactionRefAggregationSteps(refs[:2], 256)
 	if err := PublishManifest(dir, NewManifest(1, 4, refs)); err != nil {
 		t.Fatalf("publish manifest: %v", err)
 	}
@@ -859,7 +599,7 @@ func TestCatchupHistoryCompactionWritesEachLeafOnce(t *testing.T) {
 
 func writeCompactionStateDomainChangeSegment(t testing.TB, dir string, fromTxNum, toTxNum uint64, changes ...*rawdb.StateDomainChange) []SegmentRef {
 	t.Helper()
-	segRef, idxRef, accessorRef, err := writeStateDomainChangeBinaryFilesWithAccessor(dir, SegmentRef{
+	segRef, _, accessorRef, err := writeHistorySegmentFiles(dir, SegmentRef{
 		Dataset:   SegmentDatasetStateDomainChange,
 		Kind:      SegmentHistory,
 		FromTxNum: fromTxNum,
@@ -869,7 +609,7 @@ func writeCompactionStateDomainChangeSegment(t testing.TB, dir string, fromTxNum
 	if err != nil {
 		t.Fatalf("write state-domain-change segment [%d,%d]: %v", fromTxNum, toTxNum, err)
 	}
-	return []SegmentRef{segRef, accessorRef, idxRef}
+	return []SegmentRef{segRef, accessorRef}
 }
 
 func setCompactionRefAggregationSteps(refs []SegmentRef, steps uint64) {

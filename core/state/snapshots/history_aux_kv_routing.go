@@ -347,139 +347,18 @@ func scanAuxKVRoutingKeyBlock(
 	if len(decoded) != int(block.rawLen) || crc32.ChecksumIEEE(decoded) != block.checksum {
 		return errors.New("snapshots: V6 accessor key block checksum mismatch")
 	}
-	if isHistoryKeyClusteredAccessor(h.version) {
-		return decodeHistoryAccessorV13KeysOnly(decoded, block, prevKey, curKey, func(key []byte) error {
-			if auxKVRoutingKey(key) {
-				if err := contextError(ctx); err != nil {
-					return err
-				}
-				return visit(key)
-			}
-			return nil
-		})
+	if !isHistoryKeyClusteredAccessor(h.version) {
+		return unsupportedLegacyHistoryAccessorError(h.version)
 	}
-	compactOwners := false
-	if h.owners != nil {
-		if len(decoded) == 0 || decoded[0] > 1 {
-			return errors.New("snapshots: invalid V10 key page tag")
-		}
-		compactOwners = decoded[0] == 1
-		decoded = decoded[1:]
-	}
-
-	br := bytes.NewReader(decoded)
-	*prevKey = (*prevKey)[:0]
-	*matchedCompact = (*matchedCompact)[:0]
-	firstMatchedIsZero := false
-	for i := uint32(0); i < block.keyCount; i++ {
-		prefix, err := binary.ReadUvarint(br)
-		if err != nil || prefix > uint64(len(*prevKey)) {
-			return errors.New("snapshots: invalid V6 accessor key prefix")
-		}
-		suffix, err := binary.ReadUvarint(br)
-		if err != nil || suffix > uint64(br.Len()) || prefix+suffix > math.MaxUint16 {
-			return errors.New("snapshots: invalid V6 accessor key suffix")
-		}
-		at := len(decoded) - br.Len()
-		suffixBytes := decoded[at : at+int(suffix)]
-		if _, err := br.Seek(int64(suffix), io.SeekCurrent); err != nil {
-			return err
-		}
-		*curKey = append((*curKey)[:0], (*prevKey)[:prefix]...)
-		*curKey = append(*curKey, suffixBytes...)
-		key := *curKey
-
-		if i == 0 {
-			if !compactOwners {
-				if !bytes.Equal(key, block.firstKey) {
-					return errors.New("snapshots: V6 accessor first key mismatch")
-				}
-			} else if len(key) < 5 || len(block.firstKey) != len(key)+16 || key[0] != block.firstKey[0] || !bytes.Equal(key[5:], block.firstKey[21:]) {
-				return errors.New("snapshots: V10 reconstructed key mismatch/order")
-			}
-		} else if bytes.Compare(*prevKey, key) >= 0 {
-			return errors.New("snapshots: V6 accessor keys not sorted")
-		}
-
-		if isHistoryInlineAccessor(h.version) {
-			if _, err := readStateDomainChangeAccessorV8Meta(br, h); err != nil {
-				return err
-			}
-		} else {
-			postingOff, err := binary.ReadUvarint(br)
-			if err != nil {
-				return err
-			}
-			postingCount, err := binary.ReadUvarint(br)
-			if err != nil || postingCount > math.MaxUint32 {
-				return errors.New("snapshots: invalid V6 accessor posting count")
-			}
-			if postingOff > h.postingLen {
-				return errors.New("snapshots: key-oriented accessor posting offset outside section")
-			}
-			if h.version == stateDomainChangeBinaryVersionV6 {
-				postingBytes := postingCount * stateDomainChangeBinaryAccessorV6PostingSize
-				if postingBytes > h.postingLen-postingOff {
-					return errors.New("snapshots: V6 accessor postings outside section")
-				}
-			} else if postingCount != 0 && postingOff == h.postingLen {
-				return errors.New("snapshots: V7 accessor posting offset at section end")
-			}
-		}
-
-		if compactOwners {
-			if len(key) < 5 {
-				return errors.New("snapshots: truncated V10 owner reference")
-			}
-			id := uint64(binary.BigEndian.Uint32(key[1:5]))
-			if id >= h.owners.count || len(key)+16 > math.MaxUint16 {
-				return errors.New("snapshots: V10 owner reference outside dictionary")
-			}
-			if compactOwnerAuxKVRoutingCandidate(key) {
-				if i == 0 {
-					firstMatchedIsZero = true
-				}
-				*matchedCompact = append(*matchedCompact, stateDomainChangeBinaryAccessorV6Record{
-					key: append([]byte(nil), key...),
-				})
-			}
-		} else if auxKVRoutingKey(key) {
+	return decodeHistoryAccessorV13KeysOnly(decoded, block, prevKey, curKey, func(key []byte) error {
+		if auxKVRoutingKey(key) {
 			if err := contextError(ctx); err != nil {
 				return err
 			}
-			if err := visit(key); err != nil {
-				return err
-			}
+			return visit(key)
 		}
-
-		*prevKey, *curKey = *curKey, *prevKey
-	}
-	if br.Len() != 0 {
-		return errors.New("snapshots: V6 accessor key block trailing bytes")
-	}
-	if compactOwners && len(*matchedCompact) > 0 {
-		if err := resolveHistoryOwnerKeys(r, h, *matchedCompact); err != nil {
-			return err
-		}
-		for i, rec := range *matchedCompact {
-			if err := contextError(ctx); err != nil {
-				return err
-			}
-			if i == 0 && firstMatchedIsZero && !bytes.Equal(rec.key, block.firstKey) {
-				return errors.New("snapshots: V10 reconstructed key mismatch/order")
-			}
-			if i > 0 && bytes.Compare((*matchedCompact)[i-1].key, rec.key) >= 0 {
-				return errors.New("snapshots: V10 reconstructed key mismatch/order")
-			}
-			if !auxKVRoutingKey(rec.key) {
-				continue
-			}
-			if err := visit(rec.key); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func auxKVHistoryRoutingKeyHash(key []byte) [hashedRoutingKeyHashBytes]byte {

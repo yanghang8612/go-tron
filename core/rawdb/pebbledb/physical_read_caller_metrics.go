@@ -93,8 +93,6 @@ func (m *physicalReadCallerBuckets) record(role physicalReadCallerRole, n int, e
 }
 
 var physicalReadColdBuilderMarkers = [...]struct{ function, closurePrefix string }{
-	{"github.com/tronprotocol/go-tron/core/state/snapshots.BuildStateHistoryReferenceTrioContext", "github.com/tronprotocol/go-tron/core/state/snapshots.BuildStateHistoryReferenceTrioContext.func"},
-	{"github.com/tronprotocol/go-tron/core/state/snapshots.BuildStateHistoryReferenceTrioReadContext", "github.com/tronprotocol/go-tron/core/state/snapshots.BuildStateHistoryReferenceTrioReadContext.func"},
 	{"github.com/tronprotocol/go-tron/core/state/snapshots.buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution", "github.com/tronprotocol/go-tron/core/state/snapshots.buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution.func"},
 	{"github.com/tronprotocol/go-tron/core/state/snapshots.BuildStateDomainChangeHistorySegmentFromDB", "github.com/tronprotocol/go-tron/core/state/snapshots.BuildStateDomainChangeHistorySegmentFromDB.func"},
 	{"github.com/tronprotocol/go-tron/core/state/snapshots.BuildEventLogV4SegmentFromReader", "github.com/tronprotocol/go-tron/core/state/snapshots.BuildEventLogV4SegmentFromReader.func"},

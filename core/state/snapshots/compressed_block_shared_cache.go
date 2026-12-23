@@ -33,12 +33,6 @@ var (
 			return &b
 		},
 	}
-	cbColumnScratchPool = sync.Pool{
-		New: func() any {
-			b := make([]byte, 0, historyRecordColumnColdPageBytes+historyRecordColumnHeader)
-			return &b
-		},
-	}
 )
 
 type decodedBlockCacheKey struct {

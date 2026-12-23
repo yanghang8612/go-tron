@@ -16,13 +16,13 @@ import (
 
 // Retain the original collector call as an independent oracle for the exact
 // dictionary bytes, digest and key IDs, and as the benchmark baseline.
-func collectV6KeyWithoutDedup(build *stateDomainChangeV6Build, key []byte) error {
+func collectV6KeyWithoutDedup(build *historyKeyDictionary, key []byte) error {
 	return build.keys.PutEncoded(len(key), 0, func(dst, _ []byte) { copy(dst, key) })
 }
 
-func newV6KeyDedupTestBuild(t testing.TB, dir string, bufferLimit int) *stateDomainChangeV6Build {
+func newV6KeyDedupTestBuild(t testing.TB, dir string, bufferLimit int) *historyKeyDictionary {
 	t.Helper()
-	build, err := newStateDomainChangeV6Build(etl.Options{TempDir: filepath.Join(dir, "etl"), BufferLimit: bufferLimit}, dir, "history/test.seg")
+	build, err := newHistoryKeyDictionary(etl.Options{TempDir: filepath.Join(dir, "etl"), BufferLimit: bufferLimit}, dir, "history/test.seg")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,8 +45,8 @@ func TestV6KeyDedupExactDictionaryAndBorrowedInput(t *testing.T) {
 		}
 		clear(borrowed)
 	}
-	for _, build := range []*stateDomainChangeV6Build{baseline, dedup} {
-		if err := build.FinishDictionary(); err != nil {
+	for _, build := range []*historyKeyDictionary{baseline, dedup} {
+		if err := build.FinishDictionaryContext(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -56,11 +56,11 @@ func TestV6KeyDedupExactDictionaryAndBorrowedInput(t *testing.T) {
 	if dedup.keyStats.SpilledRuns >= baseline.keyStats.SpilledRuns {
 		t.Fatalf("duplicate key runs did not fall: baseline=%+v dedup=%+v", baseline.keyStats, dedup.keyStats)
 	}
-	before, err := os.ReadFile(baseline.dictName)
+	before, err := os.ReadFile(baseline.fileName)
 	if err != nil {
 		t.Fatal(err)
 	}
-	after, err := os.ReadFile(dedup.dictName)
+	after, err := os.ReadFile(dedup.fileName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,8 +87,8 @@ func TestV6KeyDedupBoundsAndETLAcrossResets(t *testing.T) {
 		name          string
 		keyLen, count int
 	}{
-		{name: "entry_limit", keyLen: 16, count: stateDomainChangeV6KeyDedupMaxEntries + 1},
-		{name: "byte_limit", keyLen: math.MaxUint16, count: stateDomainChangeV6KeyDedupMaxBytes/math.MaxUint16 + 1},
+		{name: "entry_limit", keyLen: 16, count: historyKeyDictDedupMaxEntries + 1},
+		{name: "byte_limit", keyLen: math.MaxUint16, count: historyKeyDictDedupMaxBytes/math.MaxUint16 + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			build := newV6KeyDedupTestBuild(t, t.TempDir(), 1<<20)
@@ -111,7 +111,7 @@ func TestV6KeyDedupBoundsAndETLAcrossResets(t *testing.T) {
 				if len(build.keyDedup) < previous {
 					resets++
 				}
-				if len(build.keyDedup) > stateDomainChangeV6KeyDedupMaxEntries || build.keyDedupBytes > stateDomainChangeV6KeyDedupMaxBytes {
+				if len(build.keyDedup) > historyKeyDictDedupMaxEntries || build.keyDedupBytes > historyKeyDictDedupMaxBytes {
 					t.Fatal("prefilter exceeded entry/owned-byte bounds")
 				}
 			}
@@ -121,7 +121,7 @@ func TestV6KeyDedupBoundsAndETLAcrossResets(t *testing.T) {
 			if err := build.CollectLogicalKey(first); err != nil {
 				t.Fatal(err)
 			}
-			if err := build.FinishDictionary(); err != nil {
+			if err := build.FinishDictionaryContext(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 			if build.keyCount != uint32(tc.count) || build.keyStats.Collected != uint64(tc.count+1) || build.keyStats.Applied != uint64(tc.count) {
@@ -133,7 +133,7 @@ func TestV6KeyDedupBoundsAndETLAcrossResets(t *testing.T) {
 
 func TestV6KeyDedupNoHitTrialFallsBackToETL(t *testing.T) {
 	build := newV6KeyDedupTestBuild(t, t.TempDir(), 64<<10)
-	const count = stateDomainChangeV6KeyDedupTrialKeys * 3
+	const count = historyKeyDictDedupTrialKeys * 3
 	var key [8]byte
 	for i := 0; i < count; i++ {
 		binary.BigEndian.PutUint64(key[:], uint64(i))
@@ -141,14 +141,14 @@ func TestV6KeyDedupNoHitTrialFallsBackToETL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !build.keyDedupDisabled || build.keyDedup != nil || build.keyDedupBytes != 0 || build.keyDedupTrial != stateDomainChangeV6KeyDedupTrialKeys {
+	if !build.keyDedupDisabled || build.keyDedup != nil || build.keyDedupBytes != 0 || build.keyDedupTrial != historyKeyDictDedupTrialKeys {
 		t.Fatal("all-unique input retained cache work past the bounded trial")
 	}
 	clear(key[:])
 	if err := build.CollectLogicalKey(key[:]); err != nil {
 		t.Fatal(err)
 	}
-	if err := build.FinishDictionary(); err != nil {
+	if err := build.FinishDictionaryContext(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if build.keyCount != count || build.keyStats.Collected != count+1 || build.keyStats.Applied != count {
@@ -158,7 +158,7 @@ func TestV6KeyDedupNoHitTrialFallsBackToETL(t *testing.T) {
 
 func TestV6KeyDedupLowHitTrialFallsBackToETL(t *testing.T) {
 	build := newV6KeyDedupTestBuild(t, t.TempDir(), 64<<10)
-	const count = stateDomainChangeV6KeyDedupTrialKeys * 3
+	const count = historyKeyDictDedupTrialKeys * 3
 	var key [8]byte
 	for i := 0; i < count; i++ {
 		binary.BigEndian.PutUint64(key[:], uint64(i))
@@ -171,7 +171,7 @@ func TestV6KeyDedupLowHitTrialFallsBackToETL(t *testing.T) {
 			}
 		}
 	}
-	if !build.keyDedupDisabled || build.keyDedup != nil || build.keyDedupBytes != 0 || build.keyDedupTrial != stateDomainChangeV6KeyDedupTrialKeys || build.keyDedupTrialHits == 0 {
+	if !build.keyDedupDisabled || build.keyDedup != nil || build.keyDedupBytes != 0 || build.keyDedupTrial != historyKeyDictDedupTrialKeys || build.keyDedupHits == 0 {
 		t.Fatal("rare hits retained cache work past the bounded trial")
 	}
 	before := build.keys.Stats().Collected
@@ -181,7 +181,7 @@ func TestV6KeyDedupLowHitTrialFallsBackToETL(t *testing.T) {
 	if build.keys.Stats().Collected != before+1 {
 		t.Fatal("disabled prefilter did not send duplicate to ETL")
 	}
-	if err := build.FinishDictionary(); err != nil {
+	if err := build.FinishDictionaryContext(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if build.keyCount != count || build.keyStats.Applied != count {
@@ -200,7 +200,7 @@ func TestV6KeyDedupFailureCancellationAndClose(t *testing.T) {
 	if err := build.FinishDictionaryContext(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancellation error=%v", err)
 	}
-	if err := build.FinishDictionary(); err != nil {
+	if err := build.FinishDictionaryContext(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if err := build.CollectLogicalKey(key); err == nil {
@@ -248,7 +248,7 @@ func BenchmarkV6KeyCollectionDedup(b *testing.B) {
 				b.ResetTimer()
 				var stats etl.Stats
 				for i := 0; i < b.N; i++ {
-					build, err := newStateDomainChangeV6Build(etl.Options{TempDir: root, BufferLimit: 1 << 20}, root, "history/test.seg")
+					build, err := newHistoryKeyDictionary(etl.Options{TempDir: root, BufferLimit: 1 << 20}, root, "history/test.seg")
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -264,7 +264,7 @@ func BenchmarkV6KeyCollectionDedup(b *testing.B) {
 							b.Fatal(err)
 						}
 					}
-					if err := build.FinishDictionary(); err != nil {
+					if err := build.FinishDictionaryContext(context.Background()); err != nil {
 						build.Close()
 						b.Fatal(err)
 					}

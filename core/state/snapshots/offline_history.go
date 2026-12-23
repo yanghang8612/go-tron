@@ -57,19 +57,13 @@ func InspectStateDomainHistoryVerificationContext(ctx context.Context, dir strin
 		if err := accessor.Close(); err != nil {
 			return 0, err
 		}
-		if (header.version != stateDomainChangeBinaryVersionV6 && header.version != stateDomainChangeBinaryVersionV7) ||
-			(!isStateDomainChangeKeyAccessor(accessorHeader.version)) ||
-			(header.version == stateDomainChangeBinaryVersionV7) != isHistoryKeyClusteredAccessor(accessorHeader.version) ||
+		if header.version != stateDomainChangeBinaryVersionV7 ||
+			!isHistoryKeyClusteredAccessor(accessorHeader.version) ||
 			header.count != accessorHeader.count || header.fromTxNum != accessorHeader.fromTxNum || header.toTxNum != accessorHeader.toTxNum {
-			return 0, errors.New("snapshots: offline verification requires matching V6/V7 history and key-oriented accessor headers")
+			return 0, unsupportedLegacyHistorySegmentError(fmt.Sprintf("history v%d / accessor v%d", header.version, accessorHeader.version))
 		}
 		needed := uint64(1 << 20)
-		if isStateDomainChangeFramedAccessor(accessorHeader.version) {
-			if header.count > (math.MaxUint64-needed)/51 {
-				return 0, errors.New("snapshots: offline verification scratch overflows")
-			}
-			needed += header.count * 51
-		} else if isHistoryKeyClusteredAccessor(accessorHeader.version) {
+		{
 			// NEW-02: Offline history runs VerifyLoadedManifestFiles then
 			// compareOfflineHistoryToHot sequentially on opts.ETL.TempDir.
 			// Reserve the peak of:

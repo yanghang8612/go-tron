@@ -37,6 +37,7 @@ func pinnedVerificationFixture(t *testing.T) (string, *Manager, SegmentRef, Segm
 	if err != nil {
 		t.Fatal(err)
 	}
+	manager.SetEventLogTxHashResolver(newTestEventLogTxHashResolver([]EventLog{row}))
 	if _, route, err := manager.chainVerificationCache.verifyEventLogIndex(dir, index, []SegmentRef{ref}); err != nil || route != chainFreezerVerificationFull {
 		t.Fatalf("seed complete proof: route=%v err=%v", route, err)
 	}

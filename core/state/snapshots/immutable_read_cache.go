@@ -2572,22 +2572,13 @@ func makeImmutableAccessorKey(ref SegmentRef) immutableAccessorKey {
 	}
 }
 
-func accessorReaderCharge(r historySegmentReader) int {
-	if _, ok := r.(*compressedBlockReader); ok {
-		return immutableAccessorCompressedChargeBytes
-	}
+func accessorReaderCharge(_ historySegmentReader) int {
 	return immutableAccessorUncompressedChargeBytes
 }
 
 func detachHistorySegmentReaderContext(r historySegmentReader) {
 	switch v := r.(type) {
 	case *historyAccessorPages:
-		v.detachContext()
-	case *compressedBlockReader:
-		if pages, ok := v.f.(*historyAccessorPages); ok {
-			pages.detachContext()
-		}
-	case *historyReferenceReader:
 		v.detachContext()
 	case *historyKeyClusteredSegmentReader:
 		v.detachContext()
@@ -2596,8 +2587,6 @@ func detachHistorySegmentReaderContext(r historySegmentReader) {
 
 func segmentReaderCharge(r historySegmentReader) int {
 	switch v := r.(type) {
-	case *compressedBlockReader, *historyReferenceReader:
-		return immutableSegmentCompressedChargeBytes
 	case *historyKeyClusteredSegmentReader:
 		return v.metadataChargeBytes()
 	default:
@@ -2667,9 +2656,7 @@ func (c *ImmutableReadCache) acquireHistorySegmentReader(ctx context.Context, di
 	underlying := hist.historySegmentReader
 	sharedAttached := false
 	if c.decodedBlocks != nil {
-		if cb, ok := underlying.(*compressedBlockReader); ok {
-			sharedAttached = cb.attachSharedBlockCache(c.decodedBlocks)
-		} else if kc, ok := underlying.(*historyKeyClusteredSegmentReader); ok {
+		if kc, ok := underlying.(*historyKeyClusteredSegmentReader); ok {
 			sharedAttached = kc.attachSharedBlockCache(c.decodedBlocks)
 		}
 	}
@@ -2679,10 +2666,6 @@ func (c *ImmutableReadCache) acquireHistorySegmentReader(ctx context.Context, di
 			// V7 retains a per-reader page directory proportional to page count;
 			// charge its true directory + descriptor footprint.
 			charge = kc.metadataChargeBytes()
-		} else {
-			// Decoded blocks are accounted in c.decodedBlocks; charge only
-			// descriptor + block-table metadata so all 1024 FDs stay warm.
-			charge = 128 << 10
 		}
 	}
 	if charge > c.cfg.SegmentMaxBytes {
@@ -2794,11 +2777,6 @@ func (c *ImmutableReadCache) acquireAccessorReader(ctx context.Context, dir stri
 	reader, header, logicalSize, err := openStateDomainChangeBinaryAccessorReaderWithCacheLimitContext(ctx, dir, ref, immutableAccessorCacheBlocks)
 	if err != nil {
 		return nil, stateDomainChangeBinaryHeader{}, 0, err
-	}
-	if c.decodedBlocks != nil {
-		if cb, ok := reader.(*compressedBlockReader); ok {
-			cb.attachSharedBlockCache(c.decodedBlocks)
-		}
 	}
 	charge := accessorReaderCharge(reader)
 	if charge > c.cfg.AccessorMaxBytes {

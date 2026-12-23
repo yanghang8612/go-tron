@@ -18,7 +18,7 @@ import (
 // both sides from the same raw width and missed the RPC's 0x41 normalization.
 func TestJSONRPCLogAddressFilterTVMAndNative(t *testing.T) {
 	for _, width := range []int{20, 21} {
-		for _, storage := range []string{"hot", "legacy-cold", "v4-cold"} {
+		for _, storage := range []string{"hot", "v8-cold"} {
 			t.Run(fmt.Sprintf("%d/%s", width, storage), func(t *testing.T) {
 				bc, cleanup := newTestBlockchain(t)
 				defer cleanup()
@@ -38,13 +38,7 @@ func TestJSONRPCLogAddressFilterTVMAndNative(t *testing.T) {
 				bc.currentBlock.Store(block)
 				if storage != "hot" {
 					dir := t.TempDir()
-					var ref snapshots.SegmentRef
-					var err error
-					if storage == "legacy-cold" {
-						ref, err = snapshots.BuildEventLogSegmentFromChain(bc.ChainDB(), dir, "", 1, 1)
-					} else {
-						ref, err = snapshots.BuildEventLogV4SegmentFromChain(bc.ChainDB(), dir, "", 1, 1)
-					}
+					ref, err := snapshots.BuildEventLogSegmentFromChain(bc.ChainDB(), dir, "", 1, 1)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -59,6 +53,7 @@ func TestJSONRPCLogAddressFilterTVMAndNative(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
+					mgr.SetEventLogTxHashResolver(snapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 					bc.ChainDB().SetEventLogReader(mgr)
 					if err := rawdb.DeleteTransactionInfosByBlock(bc.db, 1); err != nil {
 						t.Fatal(err)

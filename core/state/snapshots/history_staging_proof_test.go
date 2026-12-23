@@ -34,13 +34,13 @@ func historyStagingProofFixture(t *testing.T) (string, *Manifest, []rawdb.Histor
 	ref := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
 		FromTxNum: blocks[0].BeginTxNum, ToTxNum: blocks[len(blocks)-1].EndTxNum,
 		Path: stateDomainChangeHistorySegmentPath(blocks[0].BeginTxNum, blocks[len(blocks)-1].EndTxNum)}
-	history, index, accessor, err := writeHistorySegmentFiles(dir, ref,
+	history, _, accessor, err := writeHistorySegmentFiles(dir, ref,
 		[]*rawdb.StateDomainChange{change}, ranges)
 	if err != nil {
 		t.Fatal(err)
 	}
 	manifest := NewManifestForChain(ref.FromTxNum, ref.ToTxNum,
-		[]SegmentRef{history, index, accessor}, ChainIdentity{
+		[]SegmentRef{history, accessor}, ChainIdentity{
 			ChainID: 1, NetworkID: 1, GenesisHash: "0x01"})
 	if err := manifest.ValidateProduction(); err != nil {
 		t.Fatal(err)
@@ -70,12 +70,12 @@ func historyStagingTwoBucketProofFixture(t *testing.T) (string, *Manifest, []raw
 	ref := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
 		FromTxNum: blocks[0].BeginTxNum, ToTxNum: blocks[len(blocks)-1].EndTxNum,
 		Path: stateDomainChangeHistorySegmentPath(blocks[0].BeginTxNum, blocks[len(blocks)-1].EndTxNum)}
-	history, index, accessor, err := writeHistorySegmentFiles(dir, ref, changes, ranges)
+	history, _, accessor, err := writeHistorySegmentFiles(dir, ref, changes, ranges)
 	if err != nil {
 		t.Fatal(err)
 	}
 	manifest := NewManifestForChain(ref.FromTxNum, ref.ToTxNum,
-		[]SegmentRef{history, index, accessor}, ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: "0x01"})
+		[]SegmentRef{history, accessor}, ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: "0x01"})
 	return dir, manifest, blocks
 }
 
@@ -100,7 +100,7 @@ func TestHistoryStagingColdProverReusesOneAuthenticatedReaderAcrossBuckets(t *te
 		}
 	}
 	stats := p.Stats()
-	if stats.HistoryOpens != 1 || stats.IndexOpens != 1 || stats.ReaderReuses != 1 ||
+	if stats.HistoryOpens != 1 || stats.ReaderReuses != 1 ||
 		stats.FullTrioAuthenticates != 1 {
 		t.Fatalf("not one authenticated reader pair: %+v", stats)
 	}
@@ -157,13 +157,8 @@ func TestHistoryStagingColdProverReferenceReaderMatchesPublicIterator(t *testing
 		change.BlockHash = block.Hash
 		changes = append(changes, change)
 	}
-	oldRefs := writeV6StateDomainHistorySegmentForTest(t, dir,
+	newRefs := writeV6StateDomainHistorySegmentForTest(t, dir,
 		blocks[0].BeginTxNum, blocks[len(blocks)-1].EndTxNum, changes)
-	newRefs, _, err := ReencodeHistoryReferenceTrioContext(context.Background(), dir,
-		oldRefs)
-	if err != nil {
-		t.Fatal(err)
-	}
 	manifest := *NewManifestForChain(blocks[0].BeginTxNum, blocks[len(blocks)-1].EndTxNum,
 		newRefs, ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: "0x01"})
 	if err := manifest.ValidateProduction(); err != nil {
@@ -216,8 +211,8 @@ func TestHistoryStagingColdProverReferenceReaderMatchesPublicIterator(t *testing
 		}
 	}
 	stats := p.Stats()
-	if stats.HistoryOpens != 1 || stats.IndexOpens != 1 || stats.ReaderReuses != 1 {
-		t.Fatalf("reference reader did not reuse one trio: %+v", stats)
+	if stats.HistoryOpens != 1 || stats.ReaderReuses != 1 {
+		t.Fatalf("reader did not reuse one pair: %+v", stats)
 	}
 }
 
@@ -237,11 +232,11 @@ func TestHistoryStagingColdProverEvictsReaderWhenTrioChanges(t *testing.T) {
 			FromTxNum: bucket[0].BeginTxNum, ToTxNum: bucket[len(bucket)-1].EndTxNum,
 			Path: stateDomainChangeHistorySegmentPath(bucket[0].BeginTxNum,
 				bucket[len(bucket)-1].EndTxNum)}
-		history, index, accessor, err := writeHistorySegmentFiles(dir, ref, nil, ranges)
+		history, _, accessor, err := writeHistorySegmentFiles(dir, ref, nil, ranges)
 		if err != nil {
 			t.Fatal(err)
 		}
-		refs = append(refs, history, index, accessor)
+		refs = append(refs, history, accessor)
 	}
 	manifest := NewManifestForChain(blocks[0].BeginTxNum, blocks[len(blocks)-1].EndTxNum,
 		refs, ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: "0x01"})
@@ -264,7 +259,7 @@ func TestHistoryStagingColdProverEvictsReaderWhenTrioChanges(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := p.Stats(); got.HistoryOpens != 3 || got.IndexOpens != 3 ||
+	if got := p.Stats(); got.HistoryOpens != 3 ||
 		got.FullTrioAuthenticates != 2 {
 		t.Fatalf("reader eviction and auth counts = %+v", got)
 	}
@@ -447,13 +442,13 @@ func TestHistoryStagingMixedTargetColdEquivalence(t *testing.T) {
 	ref := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
 		FromTxNum: blocks[0].BeginTxNum, ToTxNum: blocks[len(blocks)-1].EndTxNum,
 		Path: stateDomainChangeHistorySegmentPath(blocks[0].BeginTxNum, blocks[len(blocks)-1].EndTxNum)}
-	history, index, accessor, err := writeHistorySegmentFiles(dir, ref,
+	history, _, accessor, err := writeHistorySegmentFiles(dir, ref,
 		[]*rawdb.StateDomainChange{oldChange, newChange}, ranges)
 	if err != nil {
 		t.Fatal(err)
 	}
 	manifest := NewManifestForChain(ref.FromTxNum, ref.ToTxNum,
-		[]SegmentRef{history, index, accessor}, ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: "0x01"})
+		[]SegmentRef{history, accessor}, ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: "0x01"})
 	oldMask := make([]bool, len(blocks))
 	for i := 0; i <= 10; i++ {
 		oldMask[i] = true
@@ -529,13 +524,13 @@ func TestHistoryStagingSemanticDigestBindsSameTxRepairOrder(t *testing.T) {
 	ref := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
 		FromTxNum: blocks[0].BeginTxNum, ToTxNum: blocks[len(blocks)-1].EndTxNum,
 		Path: stateDomainChangeHistorySegmentPath(blocks[0].BeginTxNum, blocks[len(blocks)-1].EndTxNum)}
-	history, index, accessor, err := writeHistorySegmentFiles(dir, ref,
+	history, _, accessor, err := writeHistorySegmentFiles(dir, ref,
 		[]*rawdb.StateDomainChange{a, &b, c}, ranges)
 	if err != nil {
 		t.Fatal(err)
 	}
 	manifest := NewManifestForChain(ref.FromTxNum, ref.ToTxNum,
-		[]SegmentRef{history, index, accessor}, ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: "0x01"})
+		[]SegmentRef{history, accessor}, ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: "0x01"})
 	db, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
 	if err != nil {
 		t.Fatal(err)
@@ -636,13 +631,13 @@ func TestHistoryStagingPinnedBindingCacheHitAndFileReplacement(t *testing.T) {
 	}
 	ref := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
 		FromTxNum: 2048, ToTxNum: 3071, Path: stateDomainChangeHistorySegmentPath(2048, 3071)}
-	newHistory, newIndex, newAccessor, err := writeHistorySegmentFiles(dir, ref, nil, nextRanges)
+	newHistory, _, newAccessor, err := writeHistorySegmentFiles(dir, ref, nil, nextRanges)
 	if err != nil {
 		t.Fatal(err)
 	}
 	later := *manifest
 	later.Generation++
-	later.Segments = append(append([]SegmentRef(nil), manifest.Segments...), newHistory, newIndex, newAccessor)
+	later.Segments = append(append([]SegmentRef(nil), manifest.Segments...), newHistory, newAccessor)
 	later.VisibleTxEnd = 3071
 	laterPinned, err := OpenPinnedManager(dir, &later)
 	if err != nil {
@@ -744,11 +739,11 @@ func TestHistoryStagingColdRebindTwoTriosToOne(t *testing.T) {
 		ref := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
 			FromTxNum: blocks[start].BeginTxNum, ToTxNum: blocks[end-1].EndTxNum,
 			Path: stateDomainChangeHistorySegmentPath(blocks[start].BeginTxNum, blocks[end-1].EndTxNum)}
-		history, index, accessor, err := writeHistorySegmentFiles(dir, ref, changes, ranges[start:end])
+		history, _, accessor, err := writeHistorySegmentFiles(dir, ref, changes, ranges[start:end])
 		if err != nil {
 			t.Fatal(err)
 		}
-		return []SegmentRef{history, index, accessor}
+		return []SegmentRef{history, accessor}
 	}
 	oldRefs := append(write(0, 512, changes[:1]), write(512, 1024, changes[1:])...)
 	chain := ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: "0x01"}
@@ -832,7 +827,7 @@ func TestHistoryStagingColdRebindTwoTriosToOne(t *testing.T) {
 					cancel()
 					return ctx.Err()
 				}
-				if p.open == nil || p.open.refs[0].Path != oldRefs[3].Path {
+				if p.open == nil || p.open.refs[0].Path != oldRefs[2].Path {
 					return nil
 				}
 				injected = true

@@ -104,6 +104,9 @@ func validateAndWarnDeprecatedFlags(ctx *cli.Context, logger log.Module) error {
 	if ctx.Bool(historyReferenceContainerFlag.Name) {
 		return fmt.Errorf("--%s=true is no longer supported in v1.0; omit this flag", historyReferenceContainerFlag.Name)
 	}
+	if format := ctx.String(historyCompressionFormatFlag.Name); format != "" && format != "auto" && format != "7" {
+		return fmt.Errorf("--%s=%q is no longer supported in v1.0 (only key-clustered V7+V13 is written; omit this flag)", historyCompressionFormatFlag.Name, format)
+	}
 	var passed []string
 	for _, name := range []string{
 		historyReferenceContainerFlag.Name,

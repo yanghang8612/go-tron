@@ -12,6 +12,7 @@ import (
 const (
 	cdcMaxCompressionWorkers = 8
 	cdcBulkInputBytes        = 8 << 20
+	cdcMaxEncodedChunk       = historychunk.MaxSize + 1024
 	// Independent of the 64 MiB dedup dictionary and one producer chunk/prefix.
 	// Includes retained encoded buffers, even after their jobs have drained.
 	cdcMaxInflightBytes = 8 << 20
@@ -163,111 +164,4 @@ func (p *cdcCompressionPipeline) stop() {
 	}
 	p.stopOnce.Do(func() { p.cancel(); p.wg.Wait() })
 	p.free = nil
-}
-
-type cdcPendingChunk struct {
-	entry     cdcEntry
-	anchor    *cdcDictionaryEntry // stable even when its LRU entry is evicted
-	job       *cdcCompressionJob  // nil for a reference
-	rawLength int
-}
-
-func (w *cdcStreamWriter) startPipeline() error {
-	if w.enc.MaxEncodedSize(historychunk.MaxSize) > cdcMaxEncodedChunk {
-		return errors.New("snapshots: CDC encoder maximum exceeds frame reservation")
-	}
-	encode := w.encodeChunk
-	if encode == nil {
-		enc := w.enc
-		encode = func(ctx context.Context, raw, dst []byte) ([]byte, error) {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			out := enc.EncodeAll(raw, dst)
-			return out, ctx.Err()
-		}
-	}
-	w.pipeline = newCDCCompressionPipeline(w.ctx, w.workers, encode)
-	w.pending = make([]cdcPendingChunk, 0, w.pipeline.limit)
-	return nil
-}
-
-func (w *cdcStreamWriter) drainCDCChunk(ctx context.Context) error {
-	if len(w.pending) == 0 {
-		return nil
-	}
-	item := w.pending[0]
-	e := item.entry
-	if item.job != nil {
-		if item.anchor.ordinal != uint32(w.written+1) {
-			return errors.New("snapshots: CDC anchor completion order differs from admitted ordinal")
-		}
-		encoded, err := w.pipeline.result(ctx, item.job)
-		if err != nil {
-			return err
-		}
-		if uint64(len(encoded)) > uint64(^uint64(0)>>1)-w.physical {
-			return errors.New("snapshots: CDC physical size overflows")
-		}
-		e.physical, e.stored = w.physical, uint64(len(encoded))
-		if _, err := w.bodyWriter.Write(encoded); err != nil {
-			return err
-		}
-		w.physical += e.stored
-		item.anchor.entry = e // only the ordered writer publishes a completed anchor
-	} else {
-		if err := contextError(ctx); err != nil {
-			return err
-		}
-		if item.anchor.ordinal >= uint32(w.written+1) || item.anchor.entry.stored == 0 || item.anchor.entry.anchor != cdcAnchor {
-			return errors.New("snapshots: CDC reference anchor has not completed in order")
-		}
-		e.physical, e.stored = item.anchor.entry.physical, item.anchor.entry.stored
-	}
-	var entry [cdcEntrySize]byte
-	putCDCEntry(entry[:], e)
-	if _, err := w.tableWriter.Write(entry[:]); err != nil {
-		return err
-	}
-	w.written++
-	w.pipeline.release(item.rawLength, item.job)
-	copy(w.pending, w.pending[1:])
-	w.pending[len(w.pending)-1] = cdcPendingChunk{}
-	w.pending = w.pending[:len(w.pending)-1]
-	return nil
-}
-
-func (w *cdcStreamWriter) drainCDC(ctx context.Context) error {
-	for len(w.pending) > 0 {
-		if err := w.drainCDCChunk(ctx); err != nil {
-			return err
-		}
-	}
-	if w.written != w.count {
-		return errors.New("snapshots: CDC completed directory count differs from admitted chunks")
-	}
-	return nil
-}
-
-func (w *cdcStreamWriter) stopPipeline() {
-	if w.pipeline == nil {
-		return
-	}
-	w.pipeline.stop()
-	stats := w.pipeline.stats
-	dst := &w.stats.Pipeline
-	dst.Workers = max(dst.Workers, stats.Workers)
-	dst.PeakPending = max(dst.PeakPending, stats.PeakPending)
-	dst.PeakRawBytes = max(dst.PeakRawBytes, stats.PeakRawBytes)
-	dst.PeakEncodedBufferBytes = max(dst.PeakEncodedBufferBytes, stats.PeakEncodedBufferBytes)
-	dst.PeakReservedBytes = max(dst.PeakReservedBytes, stats.PeakReservedBytes)
-	w.pipeline = nil
-	w.pending = nil
-}
-
-func (w *cdcStreamWriter) fail(err error) {
-	if w.failure == nil {
-		w.failure = err
-	}
-	w.stopPipeline()
 }

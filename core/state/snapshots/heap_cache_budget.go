@@ -24,14 +24,10 @@ var (
 	heapCacheStorageRoutingGauge     = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/shared_storage_routing_bytes", nil)
 	heapCacheAuxKVRoutingGauge       = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/shared_aux_kv_routing_bytes", nil)
 	heapCacheAccountRoutingGauge     = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/shared_account_routing_bytes", nil)
-	heapCacheTxDirectoryGauge        = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/shared_tx_directory_bytes", nil)
-	heapCacheTxRunGauge              = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/shared_tx_run_bytes", nil)
-	heapCacheTxScratchGauge          = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/shared_tx_scratch_bytes", nil)
 	heapCacheColdRangeBudgetGauge    = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/cold_range_budget_bytes", nil)
 	heapCacheEventLogBudgetGauge     = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/event_log_budget_bytes", nil)
 	heapCacheManifestDefaultGauge    = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/manifest_default_budget_bytes", nil)
 	heapCacheSharedRoutingBudget     = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/shared_routing_budget_bytes", nil)
-	heapCacheSharedTxMetadataBudget  = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/shared_tx_metadata_budget_bytes", nil)
 	activeSnapshotHeapCacheBudgetPtr atomic.Pointer[SnapshotHeapCacheBudget]
 )
 
@@ -51,12 +47,6 @@ type SnapshotHeapCacheBudget struct {
 	AccountRoutingMetadataEntries int
 	SystemRoutingBytes            int
 	MetadataRoutingPages          int
-	HistoryTxDirectoryBytes       int
-	HistoryTxDirectoryEntries     int
-	HistoryTxRunBytes             int
-	HistoryTxRunEntries           int
-	HistoryTxScratchBytes         int
-	HistoryTxScratchCount         int
 	ColdRangeCacheBytes           int
 	ColdRangeCacheEntries         int
 }
@@ -76,12 +66,6 @@ func DefaultSnapshotHeapCacheBudget() SnapshotHeapCacheBudget {
 		AccountRoutingMetadataEntries: accountRoutingSharedMetadataEntries,
 		SystemRoutingBytes:            systemHistoryRoutingMaxBytes,
 		MetadataRoutingPages:          metadataRoutingSharedCachePages,
-		HistoryTxDirectoryBytes:       historyTxDirectoryCacheBytes,
-		HistoryTxDirectoryEntries:     4096,
-		HistoryTxRunBytes:             historyTxRunCacheBytes,
-		HistoryTxRunEntries:           8192,
-		HistoryTxScratchBytes:         historyTxScratchBytes,
-		HistoryTxScratchCount:         historyTxScratchCount,
 		ColdRangeCacheBytes:           historyColdRangeCacheBytes,
 		ColdRangeCacheEntries:         historyColdRangeCacheEntries,
 	}
@@ -97,9 +81,6 @@ func (b SnapshotHeapCacheBudget) computeTotalBytes() int64 {
 		int64(b.AccountRoutingMetadataBytes) +
 		int64(b.SystemRoutingBytes)*2 + // broad + small system routing
 		int64(b.MetadataRoutingPages)*metadataRoutingNominalPageBytes +
-		int64(b.HistoryTxDirectoryBytes) +
-		int64(b.HistoryTxRunBytes) +
-		int64(b.HistoryTxScratchBytes) +
 		int64(b.ColdRangeCacheBytes)
 }
 
@@ -151,12 +132,6 @@ func SnapshotHeapCacheBudgetForHeapLimit(heapLimitBytes int64) SnapshotHeapCache
 		AccountRoutingMetadataEntries: scaleInt(def.AccountRoutingMetadataEntries, 32),
 		SystemRoutingBytes:            scaleInt(def.SystemRoutingBytes, 8<<20),
 		MetadataRoutingPages:          scaleInt(def.MetadataRoutingPages, 16),
-		HistoryTxDirectoryBytes:       scaleInt(def.HistoryTxDirectoryBytes, 8<<20),
-		HistoryTxDirectoryEntries:     scaleInt(def.HistoryTxDirectoryEntries, 512),
-		HistoryTxRunBytes:             scaleInt(def.HistoryTxRunBytes, 4<<20),
-		HistoryTxRunEntries:           scaleInt(def.HistoryTxRunEntries, 1024),
-		HistoryTxScratchBytes:         scaleInt(def.HistoryTxScratchBytes, 2<<20),
-		HistoryTxScratchCount:         scaleInt(def.HistoryTxScratchCount, 8),
 		ColdRangeCacheBytes:           scaleInt(def.ColdRangeCacheBytes, 4<<20),
 		ColdRangeCacheEntries:         scaleInt(def.ColdRangeCacheEntries, 4096),
 	}
@@ -194,9 +169,6 @@ func ApplySnapshotHeapCacheBudgetForHeapLimit(heapLimitBytes int64) SnapshotHeap
 	resizeSharedSystemHistoryRouting(budget.SystemRoutingBytes)
 	resizeSharedSmallSystemHistoryRouting(budget.SystemRoutingBytes)
 	sharedMetadataHistoryRouting.setLimit(budget.MetadataRoutingPages)
-	sharedHistoryTxDirectories.resize(budget.HistoryTxDirectoryBytes, budget.HistoryTxDirectoryEntries)
-	sharedHistoryTxRuns.resize(budget.HistoryTxRunBytes, budget.HistoryTxRunEntries)
-	sharedHistoryTxScratch.resize(budget.HistoryTxScratchBytes, budget.HistoryTxScratchCount)
 
 	// Recompute resident gauges and publish budget gauges.
 	heapCacheMemLimitGauge.Update(budget.HeapLimitBytes)
@@ -209,9 +181,6 @@ func ApplySnapshotHeapCacheBudgetForHeapLimit(heapLimitBytes int64) SnapshotHeap
 		int64(budget.AccountRoutingMetadataBytes) +
 		int64(budget.SystemRoutingBytes)*2 +
 		int64(budget.MetadataRoutingPages)*metadataRoutingNominalPageBytes)
-	heapCacheSharedTxMetadataBudget.Update(int64(budget.HistoryTxDirectoryBytes) +
-		int64(budget.HistoryTxRunBytes) +
-		int64(budget.HistoryTxScratchBytes))
 	return budget
 }
 
@@ -223,9 +192,6 @@ type SnapshotHeapCacheOccupancy struct {
 	AccountRoutingBytes int
 	SystemRoutingBytes  int
 	SmallSystemBytes    int
-	TxDirectoryBytes    int
-	TxRunBytes          int
-	TxScratchBytes      int
 	ManifestBytes       uint64
 }
 
@@ -252,18 +218,6 @@ func CurrentSnapshotHeapCacheOccupancy() SnapshotHeapCacheOccupancy {
 	sharedSmallSystemHistoryRouting.Lock()
 	occ.SmallSystemBytes = sharedSmallSystemHistoryRouting.charge
 	sharedSmallSystemHistoryRouting.Unlock()
-
-	sharedHistoryTxDirectories.mu.RLock()
-	occ.TxDirectoryBytes = sharedHistoryTxDirectories.bytes
-	sharedHistoryTxDirectories.mu.RUnlock()
-
-	sharedHistoryTxRuns.mu.RLock()
-	occ.TxRunBytes = sharedHistoryTxRuns.bytes
-	sharedHistoryTxRuns.mu.RUnlock()
-
-	sharedHistoryTxScratch.mu.Lock()
-	occ.TxScratchBytes = sharedHistoryTxScratch.bytes
-	sharedHistoryTxScratch.mu.Unlock()
 
 	loadedManifestCache.mu.Lock()
 	occ.ManifestBytes = loadedManifestCache.charge

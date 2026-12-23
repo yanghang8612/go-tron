@@ -57,7 +57,7 @@ func groupOfflineHistoryRepairRefs(refs []SegmentRef) ([][3]SegmentRef, error) {
 	})
 	groups := make([][3]SegmentRef, 0, len(ranges))
 	for _, k := range ranges {
-		h, idx, acc, _, err := historyReferenceTranscodeIdentity(byRange[k])
+		h, idx, acc, _, err := historyPairIdentity(byRange[k])
 		if err != nil {
 			return nil, err
 		}

@@ -611,7 +611,7 @@ func withAuthenticatedHistoryRoutingDictionary(ctx context.Context, dir string, 
 	if err != nil {
 		return err
 	}
-	if header.version != stateDomainChangeBinaryVersionV6 && header.version != stateDomainChangeBinaryVersionV7 {
+	if header.version != stateDomainChangeBinaryVersionV7 {
 		segment.Close()
 		return errSystemHistoryRoutingBudget
 	}

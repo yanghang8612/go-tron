@@ -146,29 +146,17 @@ func legacyStateDomainHistoryTrioBoundary(ctx context.Context, dir string, histo
 		return nil, nil, fmt.Errorf("snapshots: legacy history %q companion record counts mismatch", historyRef.Path)
 	}
 	if indexRef.Path != "" {
-		index, indexHeader, err := openStateDomainChangeBinaryIndexReader(dir, indexRef)
-		if err != nil {
-			return nil, nil, err
-		}
-		defer index.Close()
-		if indexHeader.count > header.count {
-			return nil, nil, fmt.Errorf("snapshots: legacy history %q companion record counts mismatch", historyRef.Path)
-		}
-	} else {
-		if !accessorRef.SelfIndexed || !isHistorySelfIndexedFormat(header.version, accessorHeader.version) {
-			return nil, nil, fmt.Errorf("snapshots: legacy self-indexed history %q requires V6+V11/V12 or V7+V13", historyRef.Path)
-		}
-		keyHeader, err := decodeStateDomainChangeBinaryAccessorKeyHeader(accessor, accessorSize)
-		if err != nil {
-			return nil, nil, err
-		}
-		if header.version == stateDomainChangeBinaryVersionV6 {
-			if keyHeader.offsetDirectory == 0 || keyHeader.txRuns == nil || keyHeader.txRuns.recordCount != header.count || keyHeader.txRuns.runCount > header.count {
-				return nil, nil, fmt.Errorf("snapshots: legacy self-indexed history %q GTTRUN11/GTOFFS09 metadata mismatch", historyRef.Path)
-			}
-		} else if keyHeader.recordCount != header.count {
-			return nil, nil, fmt.Errorf("snapshots: legacy self-indexed V7 history %q V13 metadata mismatch", historyRef.Path)
-		}
+		return nil, nil, unsupportedLegacyHistorySegmentError(fmt.Sprintf("standalone .idx companion %q", indexRef.Path))
+	}
+	if !accessorRef.SelfIndexed || !isHistorySelfIndexedFormat(header.version, accessorHeader.version) {
+		return nil, nil, unsupportedLegacyHistorySegmentError(fmt.Sprintf("history v%d / accessor v%d for %q", header.version, accessorHeader.version, historyRef.Path))
+	}
+	keyHeader, err := decodeStateDomainChangeBinaryAccessorKeyHeader(accessor, accessorSize)
+	if err != nil {
+		return nil, nil, err
+	}
+	if keyHeader.recordCount != header.count {
+		return nil, nil, fmt.Errorf("snapshots: legacy self-indexed V7 history %q V13 metadata mismatch", historyRef.Path)
 	}
 	return first, last, ctx.Err()
 }

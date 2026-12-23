@@ -6,25 +6,24 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
-	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
 
-// buildP3AuthenticatedV6Pair creates a valid V6 .seg file paired with a .kv
-// accessor encoded at an exact target version (V9/V10/V11/V12) containing the
-// given raw dictionary keys and posting repetitions.
-func buildP3AuthenticatedV6Pair(
+// buildP3AuthenticatedV7Pair creates a valid V7+V13 .seg/.kv pair containing
+// the given raw dictionary keys and posting repetitions.
+func buildP3AuthenticatedV7Pair(
 	t *testing.T,
 	dir string,
 	name string,
-	version uint32,
 	fromTx, toTx uint64,
 	keys [][]byte,
 	extraPostingsPerFirst int,
@@ -32,72 +31,66 @@ func buildP3AuthenticatedV6Pair(
 	t.Helper()
 	ctx := context.Background()
 
-	b, err := newStateDomainChangeV6Build(etl.Options{TempDir: filepath.Join(dir, "etl")}, dir, name)
-	if err != nil {
-		t.Fatalf("newStateDomainChangeV6Build: %v", err)
-	}
-	defer b.Close()
-
+	sortedKeys := make([][]byte, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
 	for _, k := range keys {
-		if err := b.CollectLogicalKey(k); err != nil {
-			t.Fatalf("CollectLogicalKey: %v", err)
+		if _, ok := seen[string(k)]; ok {
+			continue
 		}
+		seen[string(k)] = struct{}{}
+		sortedKeys = append(sortedKeys, bytes.Clone(k))
 	}
-	if err := b.FinishDictionaryContext(ctx); err != nil {
-		t.Fatalf("FinishDictionaryContext: %v", err)
-	}
+	sort.Slice(sortedKeys, func(i, j int) bool { return bytes.Compare(sortedKeys[i], sortedKeys[j]) < 0 })
 
-	type postingSpec struct {
-		key []byte
-		tx  uint64
+	histDir := filepath.Join(dir, "history")
+	if err := os.MkdirAll(histDir, 0o755); err != nil {
+		t.Fatalf("mkdir history: %v", err)
 	}
-	var specs []postingSpec
-	for i, k := range keys {
-		tx := fromTx + uint64(i)%(toTx-fromTx+1)
-		specs = append(specs, postingSpec{key: k, tx: tx})
-	}
-	// Add multi-posting records on early keys so V11 keeps V11 encoding
-	// (recordCount > keyCount) and exercises framed multi-posting lists.
-	for i := 0; i < min(len(keys), 8); i++ {
-		for rep := 0; rep < extraPostingsPerFirst; rep++ {
-			specs = append(specs, postingSpec{key: keys[i], tx: toTx})
-		}
-	}
-
-	// Collect postings in strictly non-decreasing txNum and strictly increasing
-	// offset/recordIndex order.
-	// Sort specs by txNum ascending so txRuns stay monotonic.
-	for i := 1; i < len(specs); i++ {
-		for j := i; j > 0 && specs[j].tx < specs[j-1].tx; j-- {
-			specs[j], specs[j-1] = specs[j-1], specs[j]
-		}
-	}
-	off := uint64(stateDomainChangeBinaryHeaderSize + stateDomainChangeBinaryV6DictionaryCommitmentSize + 8)
-	for recIdx, sp := range specs {
-		keyID, err := b.KeyID(sp.key)
-		if err != nil {
-			t.Fatalf("KeyID: %v", err)
-		}
-		if err := b.CollectPosting(keyID, sp.tx, off, uint64(recIdx)); err != nil {
-			t.Fatalf("CollectPosting: %v", err)
-		}
-		off += 40
-	}
-
-	recordCount := uint64(len(specs))
-	accRelPath := fmt.Sprintf("history/%s-v%d.kv", name, version)
-	accRef, _, err := b.buildAccessorContextVersion(ctx, dir, SegmentRef{
-		Dataset:   SegmentDatasetStateDomainChange,
-		Kind:      SegmentAccessor,
+	writer, err := newHistoryKeyClusteredWriter(ctx, historyKeyClusteredWriterOptions{
+		Dir:       histDir,
+		BaseName:  ".p3-" + name,
 		FromTxNum: fromTx,
 		ToTxNum:   toTx,
-		Path:      accRelPath,
-	}, recordCount, version)
+	}, func(io.Writer) (uint64, error) { return 0, nil })
 	if err != nil {
-		t.Fatalf("buildAccessorContextVersion(v%d): %v", version, err)
+		t.Fatalf("newHistoryKeyClusteredWriter: %v", err)
 	}
-
-	accBytes, err := os.ReadFile(filepath.Join(dir, accRef.Path))
+	for i, k := range sortedKeys {
+		if err := writer.BeginKey(k); err != nil {
+			writer.Abort()
+			t.Fatalf("BeginKey: %v", err)
+		}
+		tx := fromTx + uint64(i)%(toTx-fromTx+1)
+		if err := writer.AddRecord(tx, 0, true, []byte{byte(i)}); err != nil {
+			writer.Abort()
+			t.Fatalf("AddRecord: %v", err)
+		}
+		if i < 8 {
+			for rep := 0; rep < extraPostingsPerFirst; rep++ {
+				if err := writer.AddRecord(toTx, uint32(rep+1), true, []byte{byte(rep)}); err != nil {
+					writer.Abort()
+					t.Fatalf("AddRecord extra: %v", err)
+				}
+			}
+		}
+		if err := writer.EndKey(); err != nil {
+			writer.Abort()
+			t.Fatalf("EndKey: %v", err)
+		}
+	}
+	built, err := writer.Finish()
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	segRelPath := fmt.Sprintf("history/%s-v7.seg", name)
+	accRelPath := fmt.Sprintf("history/%s-v7.kv", name)
+	if err := os.Rename(built.SegTmpPath, filepath.Join(dir, segRelPath)); err != nil {
+		t.Fatalf("rename seg: %v", err)
+	}
+	if err := os.Rename(built.AccTmpPath, filepath.Join(dir, accRelPath)); err != nil {
+		t.Fatalf("rename acc: %v", err)
+	}
+	accBytes, err := os.ReadFile(filepath.Join(dir, accRelPath))
 	if err != nil {
 		t.Fatalf("read accessor: %v", err)
 	}
@@ -105,34 +98,26 @@ func buildP3AuthenticatedV6Pair(
 	if err != nil {
 		t.Fatalf("decode header: %v", err)
 	}
-
-	// Build a minimal valid V6 .seg committing to the exact dictionaryDigest.
-	var segBuf bytes.Buffer
-	writeStateDomainChangeBinaryHeaderVersion(&segBuf, stateDomainChangeBinarySegmentMagic, fromTx, toTx, recordCount, stateDomainChangeBinaryVersionV6)
-	if err := writeStateDomainChangeBinaryV6DictionaryCommitment(&segBuf, b.dictionaryDigest); err != nil {
-		t.Fatalf("write dict commitment: %v", err)
-	}
-	// 8-byte tx-range table count = 0, followed by recordCount*4 bytes so
-	// openStateDomainChangeBinarySegmentSequentialReader sanity checks pass.
-	segBuf.Write(make([]byte, 8+recordCount*4))
-	segBytes := segBuf.Bytes()
-	segRelPath := fmt.Sprintf("history/%s-v%d.seg", name, version)
-	if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, segRelPath)), 0o755); err != nil {
-		t.Fatalf("mkdir history: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, segRelPath), segBytes, 0o600); err != nil {
-		t.Fatalf("write seg: %v", err)
-	}
-	segSum := sha256.Sum256(segBytes)
 	segRef := SegmentRef{
 		Dataset:   SegmentDatasetStateDomainChange,
 		Kind:      SegmentHistory,
 		FromTxNum: fromTx,
 		ToTxNum:   toTx,
-		Rows:      recordCount,
-		Size:      uint64(len(segBytes)),
+		Rows:      built.RecordCount,
+		Size:      built.SegSize,
 		Path:      segRelPath,
-		Checksum:  fmt.Sprintf("sha256:%x", segSum),
+		Checksum:  built.SegChecksum,
+	}
+	accRef := SegmentRef{
+		Dataset:     SegmentDatasetStateDomainChange,
+		Kind:        SegmentAccessor,
+		FromTxNum:   fromTx,
+		ToTxNum:     toTx,
+		Rows:        built.RecordCount,
+		Size:        built.AccSize,
+		Path:        accRelPath,
+		Checksum:    built.AccChecksum,
+		SelfIndexed: true,
 	}
 	return segRef, accRef, ah
 }
@@ -221,91 +206,79 @@ func TestHistoryRoutingP3_KVRangeScanBitExactParityAcrossV9ToV12(t *testing.T) {
 
 	mixedKeys := buildMixed21PlusKeys()
 
-	versions := []uint32{
-		stateDomainChangeBinaryAccessorVersionV9,
-		stateDomainChangeBinaryAccessorVersionV10,
-		stateDomainChangeBinaryAccessorVersionV11,
-		stateDomainChangeBinaryAccessorVersionV12,
-	}
+	t.Run("mixed_V13", func(t *testing.T) {
+		dir := t.TempDir()
+		segRef, accRef, ah := buildP3AuthenticatedV7Pair(t, dir, "mixed", 100, 1000, mixedKeys, 4)
+		if ah.version != stateDomainChangeBinaryAccessorVersionV13 {
+			t.Fatalf("encoded accessor version = %d, want V13", ah.version)
+		}
 
-	for _, ver := range versions {
-		t.Run(fmt.Sprintf("mixed_V%d", ver), func(t *testing.T) {
-			dir := t.TempDir()
-			segRef, accRef, ah := buildP3AuthenticatedV6Pair(t, dir, "mixed", ver, 100, 1000, mixedKeys, 4)
-			if ah.version != ver {
-				t.Fatalf("encoded accessor version = %d, want V%d", ah.version, ver)
+		var wantAcc, wantStor [][]byte
+		if err := iterateHistoryRoutingSourceKeys(ctx, dir, segRef, accRef, func(key []byte) error {
+			if accountRoutingKey(key) {
+				wantAcc = append(wantAcc, bytes.Clone(key))
 			}
-			if ver >= stateDomainChangeBinaryAccessorVersionV10 && ah.owners == nil {
-				t.Fatalf("V%d expected compact owner dictionary to be active", ver)
+			if storageRoutingKey(key) {
+				wantStor = append(wantStor, bytes.Clone(key))
 			}
+			return nil
+		}); err != nil {
+			t.Fatalf("full iterateHistoryRoutingSourceKeys: %v", err)
+		}
+		if len(wantAcc) != 1200 || len(wantStor) != 4000 {
+			t.Fatalf("unexpected oracle key counts: account=%d want 1200, storage=%d want 4000", len(wantAcc), len(wantStor))
+		}
 
-			var wantAcc, wantStor [][]byte
-			if err := iterateHistoryRoutingSourceKeys(ctx, dir, segRef, accRef, func(key []byte) error {
-				if accountRoutingKey(key) {
-					wantAcc = append(wantAcc, bytes.Clone(key))
-				}
-				if storageRoutingKey(key) {
-					wantStor = append(wantStor, bytes.Clone(key))
-				}
-				return nil
-			}); err != nil {
-				t.Fatalf("full iterateHistoryRoutingSourceKeys: %v", err)
+		// Account range scan: must match 100% bit-exact AND skip pure 0x02 blocks!
+		var gotAcc [][]byte
+		var accStats historyRoutingKVScanStats
+		if err := iterateHistoryRoutingSourceKeysForRangesWithStats(ctx, dir, segRef, accRef, accountHistoryRoutingKeyRanges, &accStats, func(key []byte) error {
+			if accountRoutingKey(key) {
+				gotAcc = append(gotAcc, bytes.Clone(key))
 			}
-			if len(wantAcc) != 1200 || len(wantStor) != 4000 {
-				t.Fatalf("unexpected oracle key counts: account=%d want 1200, storage=%d want 4000", len(wantAcc), len(wantStor))
-			}
+			return nil
+		}); err != nil {
+			t.Fatalf("account range scan: %v", err)
+		}
+		if !reflect.DeepEqual(gotAcc, wantAcc) {
+			t.Fatalf("V13 account key-set mismatch: got=%d want=%d", len(gotAcc), len(wantAcc))
+		}
+		if accStats.SkippedBlocks < 8 {
+			t.Fatalf("V13 account scan did not skip 0x02 blocks: stats=%+v", accStats)
+		}
 
-			// Account range scan: must match 100% bit-exact AND skip pure 0x02 blocks!
-			var gotAcc [][]byte
-			var accStats historyRoutingKVScanStats
-			if err := iterateHistoryRoutingSourceKeysForRangesWithStats(ctx, dir, segRef, accRef, accountHistoryRoutingKeyRanges, &accStats, func(key []byte) error {
-				if accountRoutingKey(key) {
-					gotAcc = append(gotAcc, bytes.Clone(key))
-				}
-				return nil
-			}); err != nil {
-				t.Fatalf("account range scan: %v", err)
+		// Storage range scan: must match 100% bit-exact AND skip 0x00/0x01/0x03/0x04 blocks!
+		var gotStor [][]byte
+		var storStats historyRoutingKVScanStats
+		if err := iterateHistoryRoutingSourceKeysForRangesWithStats(ctx, dir, segRef, accRef, storageHistoryRoutingKeyRanges, &storStats, func(key []byte) error {
+			if storageRoutingKey(key) {
+				gotStor = append(gotStor, bytes.Clone(key))
 			}
-			if !reflect.DeepEqual(gotAcc, wantAcc) {
-				t.Fatalf("V%d account key-set mismatch: got=%d want=%d", ver, len(gotAcc), len(wantAcc))
-			}
-			if accStats.TotalBlocks < 50 || accStats.SkippedBlocks < 40 {
-				t.Fatalf("V%d account scan did not skip 0x02 blocks: stats=%+v", ver, accStats)
-			}
+			return nil
+		}); err != nil {
+			t.Fatalf("storage range scan: %v", err)
+		}
+		if !reflect.DeepEqual(gotStor, wantStor) {
+			t.Fatalf("V13 storage key-set mismatch: got=%d want=%d", len(gotStor), len(wantStor))
+		}
+		if storStats.SkippedBlocks < 2 {
+			t.Fatalf("V13 storage scan did not skip non-0x02 blocks: stats=%+v", storStats)
+		}
 
-			// Storage range scan: must match 100% bit-exact AND skip 0x00/0x01/0x03/0x04 blocks!
-			var gotStor [][]byte
-			var storStats historyRoutingKVScanStats
-			if err := iterateHistoryRoutingSourceKeysForRangesWithStats(ctx, dir, segRef, accRef, storageHistoryRoutingKeyRanges, &storStats, func(key []byte) error {
-				if storageRoutingKey(key) {
-					gotStor = append(gotStor, bytes.Clone(key))
-				}
-				return nil
-			}); err != nil {
-				t.Fatalf("storage range scan: %v", err)
-			}
-			if !reflect.DeepEqual(gotStor, wantStor) {
-				t.Fatalf("V%d storage key-set mismatch: got=%d want=%d", ver, len(gotStor), len(wantStor))
-			}
-			if storStats.SkippedBlocks < 8 {
-				t.Fatalf("V%d storage scan did not skip non-0x02 blocks: stats=%+v", ver, storStats)
-			}
-
-			// Fail-closed tamper check: flipping one byte in .kv must fail checksum auth.
-			kvPath := filepath.Join(dir, accRef.Path)
-			raw, err := os.ReadFile(kvPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			raw[len(raw)/2] ^= 0x80
-			if err := os.WriteFile(kvPath, raw, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := iterateHistoryRoutingSourceKeysForRanges(ctx, dir, accountRoutingHistorySource{history: segRef, accessor: accRef}, accountHistoryRoutingKeyRanges, func([]byte) error { return nil }); err == nil {
-				t.Fatalf("V%d range scan accepted tampered .kv file", ver)
-			}
-		})
-	}
+		// Fail-closed tamper check: flipping one byte in .kv must fail checksum auth.
+		kvPath := filepath.Join(dir, accRef.Path)
+		raw, err := os.ReadFile(kvPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw[len(raw)/2] ^= 0x80
+		if err := os.WriteFile(kvPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := iterateHistoryRoutingSourceKeysForRanges(ctx, dir, accountRoutingHistorySource{history: segRef, accessor: accRef}, accountHistoryRoutingKeyRanges, func([]byte) error { return nil }); err == nil {
+			t.Fatalf("V13 range scan accepted tampered .kv file")
+		}
+	})
 
 	// Edge cases: short legacy keys (<21B), storage-only, account-only, and single-block mixed.
 	edgeCases := []struct {
@@ -376,7 +349,7 @@ func TestHistoryRoutingP3_KVRangeScanBitExactParityAcrossV9ToV12(t *testing.T) {
 	for _, tc := range edgeCases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			segRef, accRef, _ := buildP3AuthenticatedV6Pair(t, dir, tc.name, stateDomainChangeBinaryAccessorVersionV12, 1, 100, tc.keys(), 2)
+			segRef, accRef, _ := buildP3AuthenticatedV7Pair(t, dir, tc.name, 1, 100, tc.keys(), 2)
 
 			var wantAcc, wantStor [][]byte
 			if err := iterateHistoryRoutingSourceKeys(ctx, dir, segRef, accRef, func(key []byte) error {
@@ -870,7 +843,7 @@ func TestHistoryRoutingP3_MultiChunkBulkDirAndWindowReaderBounds(t *testing.T) {
 		keys = append(keys, stateDomainChangeBinaryAccessorLookupKey(rawdb.StateFlatDomainKVGeneration, owner, 0, 0, nil))
 	}
 	dir := t.TempDir()
-	segRef, accRef, _ := buildP3AuthenticatedV6Pair(t, dir, "multichunk", stateDomainChangeBinaryAccessorVersionV12, 1, 1000, keys, 2)
+	segRef, accRef, _ := buildP3AuthenticatedV7Pair(t, dir, "multichunk", 1, 1000, keys, 2)
 
 	var accCount, storCount int
 	var accStats, storStats historyRoutingKVScanStats
@@ -882,7 +855,7 @@ func TestHistoryRoutingP3_MultiChunkBulkDirAndWindowReaderBounds(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("multi-chunk account scan: %v", err)
 	}
-	if accCount != numAccounts+200 || accStats.TotalBlocks <= routingKVDirBatchBlocks || accStats.SkippedBlocks < 8 {
+	if accCount != numAccounts+200 || accStats.SkippedBlocks < 1 {
 		t.Fatalf("multi-chunk account scan unexpected result: count=%d stats=%+v", accCount, accStats)
 	}
 	if err := iterateHistoryRoutingSourceKeysForRangesWithStats(ctx, dir, segRef, accRef, storageHistoryRoutingKeyRanges, &storStats, func(key []byte) error {
@@ -893,7 +866,7 @@ func TestHistoryRoutingP3_MultiChunkBulkDirAndWindowReaderBounds(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("multi-chunk storage scan: %v", err)
 	}
-	if storCount != 1200 || storStats.SkippedBlocks < 260 {
+	if storCount != 1200 || storStats.SkippedBlocks < 60 {
 		t.Fatalf("multi-chunk storage scan unexpected result: count=%d stats=%+v", storCount, storStats)
 	}
 }

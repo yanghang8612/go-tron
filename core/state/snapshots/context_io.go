@@ -2,7 +2,6 @@ package snapshots
 
 import (
 	"context"
-	"errors"
 	"io"
 
 	"github.com/tronprotocol/go-tron/core/maintenance"
@@ -46,17 +45,6 @@ func (r contextReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		p = p[n:]
 	}
 	return total, contextError(r.ctx)
-}
-
-func (r contextReaderAt) v6Key(keyID uint32) ([]byte, error) {
-	if err := maintenance.WorkCheckpoint(r.ctx, 0); err != nil {
-		return nil, err
-	}
-	resolver, ok := r.r.(stateDomainChangeBinaryV6KeyResolver)
-	if !ok {
-		return nil, errors.New("snapshots: V6 key resolver is unavailable")
-	}
-	return resolver.v6Key(keyID)
 }
 
 type contextReader struct {

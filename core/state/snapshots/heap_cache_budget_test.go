@@ -14,8 +14,6 @@ func TestSnapshotHeapCacheBudgetScaling(t *testing.T) {
 			got.StorageRoutingMetadataBytes != def.StorageRoutingMetadataBytes ||
 			got.AccountRoutingMetadataBytes != def.AccountRoutingMetadataBytes ||
 			got.SystemRoutingBytes != def.SystemRoutingBytes ||
-			got.HistoryTxDirectoryBytes != def.HistoryTxDirectoryBytes ||
-			got.HistoryTxRunBytes != def.HistoryTxRunBytes ||
 			got.ColdRangeCacheBytes != def.ColdRangeCacheBytes {
 			t.Fatalf("limit=%d scaled unexpectedly: got %+v want %+v", limit, got, def)
 		}
@@ -31,9 +29,6 @@ func TestSnapshotHeapCacheBudgetScaling(t *testing.T) {
 	}
 	if small.StorageRoutingMetadataBytes != 32<<20 {
 		t.Fatalf("2 GiB StorageRoutingMetadataBytes = %d, want 32 MiB", small.StorageRoutingMetadataBytes)
-	}
-	if small.HistoryTxDirectoryBytes != 16<<20 || small.HistoryTxRunBytes != 8<<20 {
-		t.Fatalf("2 GiB tx metadata budgets = (%d, %d), want (16 MiB, 8 MiB)", small.HistoryTxDirectoryBytes, small.HistoryTxRunBytes)
 	}
 	if small.ColdRangeCacheBytes != 8<<20 {
 		t.Fatalf("2 GiB ColdRangeCacheBytes = %d, want 8 MiB", small.ColdRangeCacheBytes)
@@ -61,14 +56,6 @@ func TestApplySnapshotHeapCacheBudgetTrimsResidentCaches(t *testing.T) {
 	}
 	if occ := CurrentSnapshotHeapCacheOccupancy(); occ.StorageRoutingBytes < 30<<20 {
 		t.Fatalf("expected >= 30 MiB storage routing resident, got %d", occ.StorageRoutingBytes)
-	}
-
-	// Seed sharedHistoryTxDirectories and test ring compaction on resize.
-	for i := uint64(1); i <= 6; i++ {
-		k := historyTxDirectoryKey{records: i}
-		raw := make([]byte, 1024)
-		raw[0] = byte(i)
-		sharedHistoryTxDirectories.put(k, raw, make([]historyTxPage, 16))
 	}
 
 	// Apply a 1 GiB budget: storage routing cap drops to 16 MiB, so at least

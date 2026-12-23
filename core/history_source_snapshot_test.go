@@ -182,7 +182,7 @@ func testHistorySourceSnapshotBuildAppendPruneAndLifecycle(t *testing.T, withMan
 			_ = cache.Close()
 		}
 	}()
-	refs, err := snapshots.BuildDiagnosticStateHistoryTrioWithETLContext(context.Background(), cached, coldDir, 1, 16, 1, 17, cfg.HistoryPath(1, 16), "3", etl.Options{TempDir: filepath.Join(dir, "etl"), BufferLimit: 1 << 20})
+	refs, err := snapshots.BuildStateDomainChangeHistorySegmentsFromDBByBlockRangeContext(context.Background(), cached, coldDir, 1, 16, 1, 17, cfg.HistoryPath(1, 16), etl.Options{TempDir: filepath.Join(dir, "etl"), BufferLimit: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,13 +192,18 @@ func testHistorySourceSnapshotBuildAppendPruneAndLifecycle(t *testing.T, withMan
 	}
 	cache = nil
 	hist.gate = nil
-	hotDigest, err := snapshots.DigestHotStateHistoryContext(context.Background(), view, filepath.Join(dir, "digest"), 1, 16, 1, 17, 1<<20)
+	seg, err := snapshots.OpenStateDomainChangeSegment(coldDir, refs[0])
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("open built cold segment:", err)
 	}
-	coldDigest, err := snapshots.DigestColdStateHistoryContext(context.Background(), coldDir, refs)
-	if err != nil || hotDigest != coldDigest {
-		t.Fatal("cold source changed during append/prune", err)
+	if len(seg.Changes) != 16 {
+		t.Fatalf("cold source changed during append/prune: got %d changes, want 16", len(seg.Changes))
+	}
+	for i, ch := range seg.Changes {
+		want := []byte{byte(i + 1), 0x41, 0x27}
+		if !bytes.Equal(ch.Prev, want) {
+			t.Fatalf("cold change %d prev=%x, want %x", i, ch.Prev, want)
+		}
 	}
 	count := 0
 	for block := uint64(1); block <= 16; block++ {

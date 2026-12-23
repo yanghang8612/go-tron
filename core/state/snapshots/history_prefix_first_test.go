@@ -41,9 +41,9 @@ func TestFindFirstStateDomainChangesByPrefixAndDomainsLazyV13(t *testing.T) {
 			AggregationSteps: 1,
 			Path:             cfg.HistoryPath(fromTx, toTx),
 		}
-		segRef, accRef, err := writeHistoryKeyClusteredFiles(dir, baseRef, changes, txRanges)
+		segRef, _, accRef, err := writeHistorySegmentFiles(dir, baseRef, changes, txRanges)
 		if err != nil {
-			t.Fatalf("writeHistoryKeyClusteredFiles(%d..%d): %v", fromTx, toTx, err)
+			t.Fatalf("writeHistorySegmentFiles(%d..%d): %v", fromTx, toTx, err)
 		}
 		return []SegmentRef{segRef, accRef}
 	}

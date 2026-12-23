@@ -357,6 +357,7 @@ func TestAggregatorBuildDerivedIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(NewChainDBEventLogTxHashResolver(db))
 	trace, ok, err := mgr.BlockBalanceTrace(12)
 	if err != nil || !ok || trace.GetTimestamp() != 1200 {
 		t.Fatalf("BlockBalanceTrace = %+v/%v/%v, want timestamp 1200", trace, ok, err)

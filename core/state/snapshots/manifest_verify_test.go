@@ -23,7 +23,7 @@ import (
 
 func TestVerifyLoadedManifestFilesDelegatesStateHistoryWithCallerContext(t *testing.T) {
 	dir := t.TempDir()
-	segRef, idxRef, accessorRef, err := writeStateDomainChangeBinaryFilesWithAccessor(dir, SegmentRef{
+	segRef, _, accessorRef, err := writeHistorySegmentFiles(dir, SegmentRef{
 		Dataset:   SegmentDatasetStateDomainChange,
 		Kind:      SegmentHistory,
 		FromTxNum: 10,
@@ -36,7 +36,7 @@ func TestVerifyLoadedManifestFilesDelegatesStateHistoryWithCallerContext(t *test
 	if err != nil {
 		t.Fatalf("write state-domain history: %v", err)
 	}
-	manifest := NewManifest(10, 11, []SegmentRef{segRef, idxRef, accessorRef})
+	manifest := NewManifest(10, 11, []SegmentRef{segRef, accessorRef})
 	type contextKey struct{}
 	ctx := context.WithValue(context.Background(), contextKey{}, "caller")
 	calls := 0
@@ -56,8 +56,8 @@ func TestVerifyLoadedManifestFilesDelegatesStateHistoryWithCallerContext(t *test
 	if err != nil {
 		t.Fatalf("VerifyLoadedManifestFiles: %v", err)
 	}
-	if calls != 1 || report.ActiveSegments != 3 {
-		t.Fatalf("delegated calls/report = %d/%+v, want one call and three active refs", calls, report)
+	if calls != 1 || report.ActiveSegments != 2 {
+		t.Fatalf("delegated calls/report = %d/%+v, want one call and two active refs", calls, report)
 	}
 }
 
@@ -167,7 +167,7 @@ func TestRestoreHistoryFromVerifiedManifestRestoresHotRowsAndIndexes(t *testing.
 
 func TestVerifyLoadedManifestFilesRejectsStaleStateDomainAccessor(t *testing.T) {
 	dir := t.TempDir()
-	segRef, idxRef, accessorRef, err := writeStateDomainChangeBinaryFilesWithAccessor(dir, SegmentRef{
+	segRef, _, accessorRef, err := writeHistorySegmentFiles(dir, SegmentRef{
 		Dataset:   SegmentDatasetStateDomainChange,
 		Kind:      SegmentHistory,
 		FromTxNum: 10,
@@ -180,166 +180,45 @@ func TestVerifyLoadedManifestFilesRejectsStaleStateDomainAccessor(t *testing.T) 
 	if err != nil {
 		t.Fatalf("write state-domain history: %v", err)
 	}
-	manifest := NewManifest(10, 11, []SegmentRef{segRef, idxRef, accessorRef})
+	manifest := NewManifest(10, 11, []SegmentRef{segRef, accessorRef})
 	if _, err := VerifyLoadedManifestFiles(dir, manifest, VerifyManifestOptions{RequireRegistered: true, RequireChecksums: true}); err != nil {
 		t.Fatalf("VerifyLoadedManifestFiles before corruption: %v", err)
 	}
 
-	data := mustReadFile(t, filepath.Join(dir, accessorRef.Path))
-	if version := binary.BigEndian.Uint32(data[8:12]); version >= stateDomainChangeBinaryVersionV3 {
-		firstRecordIndex := stateDomainChangeBinaryHeaderSize + stateDomainChangeBinaryAccessorV3HeaderExtra + stateDomainChangeBinaryAccessorV3HashSize + 8
-		exactEntrySize := stateDomainChangeBinaryAccessorV3ExactEntrySize
-		if version == stateDomainChangeBinaryVersionV5 {
-			firstRecordIndex = stateDomainChangeBinaryHeaderSize + stateDomainChangeBinaryAccessorV3HeaderExtra + stateDomainChangeBinaryAccessorV5FingerprintSize + stateDomainChangeBinaryAccessorV5OffsetSize
-			exactEntrySize = stateDomainChangeBinaryAccessorV5ExactEntrySize
-		}
-		secondRecordIndex := firstRecordIndex + exactEntrySize
-		if secondRecordIndex+4 > len(data) {
-			t.Fatalf("accessor data length = %d, want two v3 exact entries", len(data))
-		}
-		first := binary.BigEndian.Uint32(data[firstRecordIndex : firstRecordIndex+4])
-		second := binary.BigEndian.Uint32(data[secondRecordIndex : secondRecordIndex+4])
-		binary.BigEndian.PutUint32(data[firstRecordIndex:firstRecordIndex+4], second)
-		binary.BigEndian.PutUint32(data[secondRecordIndex:secondRecordIndex+4], first)
-	} else {
-		if len(data) < stateDomainChangeBinaryHeaderSize+16 {
-			t.Fatalf("accessor data length = %d, want second offset", len(data))
-		}
-		secondEntryOffset := binary.BigEndian.Uint64(data[stateDomainChangeBinaryHeaderSize+8 : stateDomainChangeBinaryHeaderSize+16])
-		if secondEntryOffset+4 > uint64(len(data)) {
-			t.Fatalf("second accessor offset %d outside data length %d", secondEntryOffset, len(data))
-		}
-		keyLen := binary.BigEndian.Uint32(data[secondEntryOffset : secondEntryOffset+4])
-		keyEnd := secondEntryOffset + 4 + uint64(keyLen)
-		if keyEnd == secondEntryOffset+4 || keyEnd > uint64(len(data)) {
-			t.Fatalf("second accessor key range [%d,%d) outside data length %d", secondEntryOffset+4, keyEnd, len(data))
-		}
-		if data[keyEnd-1] != 'b' {
-			t.Fatalf("second accessor key suffix = %q, want b", data[keyEnd-1])
-		}
-		data[keyEnd-1] = 'c'
-	}
-	setStateDomainChangeBinaryRefMetadata(&accessorRef, data)
-	if err := writeStateDomainChangeBinaryFile(filepath.Join(dir, accessorRef.Path), data); err != nil {
-		t.Fatalf("write stale accessor: %v", err)
-	}
-	if err := CheckStateDomainChangeAccessorSegment(dir, accessorRef); err != nil {
-		t.Fatalf("single-file accessor check should still pass: %v", err)
-	}
-
-	manifest = NewManifest(10, 11, []SegmentRef{segRef, idxRef, accessorRef})
-	_, err = VerifyLoadedManifestFiles(dir, manifest, VerifyManifestOptions{RequireRegistered: true, RequireChecksums: true})
-	if err == nil || (!strings.Contains(err.Error(), "key mismatch") && !strings.Contains(err.Error(), "exact entry") && !strings.Contains(err.Error(), "semantic coverage mismatch")) {
-		t.Fatalf("VerifyLoadedManifestFiles stale accessor err = %v, want companion mismatch", err)
-	}
-}
-
-func TestVerifyLoadedManifestFilesRejectsV5GroupRecordsOutOfLookupOrder(t *testing.T) {
-	dir := t.TempDir()
-	owner := binaryAddress(0xd4)
-	first := binaryStateDomainChange(1, 10, 1, "slot/shared")
-	second := binaryStateDomainChange(2, 11, 1, "slot/shared")
-	for _, change := range []*rawdb.StateDomainChange{first, second} {
-		change.Owner = owner
-		change.Generation = 3
-		change.Domain = kvdomains.ContractStorage
-	}
-	segRef, idxRef, accessorRef, err := writeStateDomainChangeBinaryFilesWithAccessor(dir, SegmentRef{
+	// Pair segRef with a valid V13 accessor built for different data so
+	// individual checksums match, while the V7/V13 dictionary commitment mismatches.
+	_, _, otherAcc, err := writeHistorySegmentFiles(dir, SegmentRef{
 		Dataset:   SegmentDatasetStateDomainChange,
 		Kind:      SegmentHistory,
 		FromTxNum: 10,
 		ToTxNum:   11,
-		Path:      "history/state-domain-change-v5-group-order-10-11.seg",
-	}, []*rawdb.StateDomainChange{first, second})
-	if err != nil {
-		t.Fatalf("write state-domain history: %v", err)
-	}
-
-	data := mustReadFile(t, filepath.Join(dir, accessorRef.Path))
-	reader := bytes.NewReader(data)
-	header, err := readStateDomainChangeBinaryHeaderAt(reader, stateDomainChangeBinaryAccessorMagic)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if header.version != stateDomainChangeBinaryVersionV5 {
-		t.Fatalf("accessor version = %d, want v5", header.version)
-	}
-	layout, err := stateDomainChangeBinaryAccessorV5LayoutAt(reader, uint64(len(data)), header)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if layout.groupCount != 1 {
-		t.Fatalf("group count = %d, want 1", layout.groupCount)
-	}
-	group, err := readStateDomainChangeBinaryAccessorV5GroupMetaAt(reader, layout, 0, uint64(len(data)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if group.count != 2 {
-		t.Fatalf("group record count = %d, want 2", group.count)
-	}
-	firstStart := int(group.recordsStart)
-	secondStart := firstStart + stateDomainChangeBinaryAccessorV5GroupEntrySize
-	firstRecord := append([]byte(nil), data[firstStart:secondStart]...)
-	copy(data[firstStart:secondStart], data[secondStart:secondStart+stateDomainChangeBinaryAccessorV5GroupEntrySize])
-	copy(data[secondStart:secondStart+stateDomainChangeBinaryAccessorV5GroupEntrySize], firstRecord)
-
-	setStateDomainChangeBinaryRefMetadata(&accessorRef, data)
-	if err := writeStateDomainChangeBinaryFile(filepath.Join(dir, accessorRef.Path), data); err != nil {
-		t.Fatalf("write reordered accessor: %v", err)
-	}
-	manifest := NewManifest(10, 11, []SegmentRef{segRef, idxRef, accessorRef})
-	_, err = VerifyLoadedManifestFiles(dir, manifest, VerifyManifestOptions{RequireRegistered: true, RequireChecksums: true})
-	if err == nil || (!strings.Contains(err.Error(), "lookup order") && !strings.Contains(err.Error(), "semantic coverage mismatch")) {
-		t.Fatalf("VerifyLoadedManifestFiles reordered accessor err = %v, want lookup-order mismatch", err)
-	}
-}
-
-func TestVerifyLoadedManifestFilesRejectsStaleStateDomainIndex(t *testing.T) {
-	dir := t.TempDir()
-	segRef, idxRef, accessorRef, err := writeStateDomainChangeBinaryFilesWithAccessor(dir, SegmentRef{
-		Dataset:   SegmentDatasetStateDomainChange,
-		Kind:      SegmentHistory,
-		FromTxNum: 20,
-		ToTxNum:   21,
-		Path:      "history/state-domain-change-20-21.seg",
+		Path:      "history/state-domain-change-other-10-11.seg",
 	}, []*rawdb.StateDomainChange{
-		binaryStateDomainChange(1, 20, 1, "slot/a"),
-		binaryStateDomainChange(2, 21, 1, "slot/b"),
+		binaryStateDomainChange(1, 10, 1, "slot/c"),
+		binaryStateDomainChange(2, 11, 1, "slot/d"),
 	})
 	if err != nil {
-		t.Fatalf("write state-domain history: %v", err)
+		t.Fatalf("write mismatched accessor: %v", err)
 	}
-	manifest := NewManifest(20, 21, []SegmentRef{segRef, idxRef, accessorRef})
-	if _, err := VerifyLoadedManifestFiles(dir, manifest, VerifyManifestOptions{RequireRegistered: true, RequireChecksums: true}); err != nil {
-		t.Fatalf("VerifyLoadedManifestFiles before corruption: %v", err)
+	otherData := mustReadFile(t, filepath.Join(dir, otherAcc.Path))
+	if err := writeStateDomainChangeBinaryFile(filepath.Join(dir, accessorRef.Path), otherData); err != nil {
+		t.Fatalf("overwrite stale accessor: %v", err)
 	}
-
-	data := mustReadFile(t, filepath.Join(dir, idxRef.Path))
-	if len(data) < stateDomainChangeBinaryHeaderSize+2*stateDomainChangeBinaryIndexEntrySize {
-		t.Fatalf("index data length = %d, want two entries", len(data))
-	}
-	firstOffset := binary.BigEndian.Uint64(data[stateDomainChangeBinaryHeaderSize+8 : stateDomainChangeBinaryHeaderSize+16])
-	secondOffsetField := stateDomainChangeBinaryHeaderSize + stateDomainChangeBinaryIndexEntrySize + 8
-	binary.BigEndian.PutUint64(data[secondOffsetField:secondOffsetField+8], firstOffset)
-	setStateDomainChangeBinaryRefMetadata(&idxRef, data)
-	if err := writeStateDomainChangeBinaryFile(filepath.Join(dir, idxRef.Path), data); err != nil {
-		t.Fatalf("write stale index: %v", err)
-	}
-	if err := CheckStateDomainChangeIndexSegment(dir, idxRef); err != nil {
-		t.Fatalf("single-file index check should still pass: %v", err)
+	accessorRef.Size = otherAcc.Size
+	accessorRef.Checksum = otherAcc.Checksum
+	if err := CheckStateDomainChangeAccessorSegment(dir, accessorRef); err != nil {
+		t.Fatalf("single-file accessor check should still pass: %v", err)
 	}
 
-	manifest = NewManifest(20, 21, []SegmentRef{segRef, idxRef, accessorRef})
-	_, err = VerifyLoadedManifestFiles(dir, manifest, VerifyManifestOptions{RequireRegistered: true, RequireChecksums: true})
-	if err == nil || !strings.Contains(err.Error(), "offset") {
-		t.Fatalf("VerifyLoadedManifestFiles stale index err = %v, want offset mismatch", err)
+	manifest = NewManifest(10, 11, []SegmentRef{segRef, accessorRef})
+	if _, err := VerifyLoadedManifestFiles(dir, manifest, VerifyManifestOptions{RequireRegistered: true, RequireChecksums: true}); err == nil {
+		t.Fatal("VerifyLoadedManifestFiles accepted stale mismatched V13 accessor")
 	}
 }
 
 func TestVerifyStateDomainChangeBinaryCompanionsRejectsChecksumMismatch(t *testing.T) {
 	dir := t.TempDir()
-	segRef, idxRef, accessorRef, err := writeStateDomainChangeBinaryFilesWithAccessor(dir, SegmentRef{
+	segRef, _, accessorRef, err := writeHistorySegmentFiles(dir, SegmentRef{
 		Dataset:   SegmentDatasetStateDomainChange,
 		Kind:      SegmentHistory,
 		FromTxNum: 30,
@@ -352,127 +231,11 @@ func TestVerifyStateDomainChangeBinaryCompanionsRejectsChecksumMismatch(t *testi
 	if err != nil {
 		t.Fatalf("write state-domain history: %v", err)
 	}
-	idxRef.Checksum = badSnapshotChecksum()
+	accessorRef.Checksum = badSnapshotChecksum()
 
-	err = verifyStateDomainChangeBinaryCompanionsAgainstSegment(dir, segRef, idxRef, accessorRef)
+	err = verifyStateDomainChangeBinaryCompanionsAgainstSegment(dir, segRef, SegmentRef{}, accessorRef)
 	if err == nil || !strings.Contains(err.Error(), "checksum") {
 		t.Fatalf("verifyStateDomainChangeBinaryCompanionsAgainstSegment err = %v, want checksum mismatch", err)
-	}
-}
-
-func TestVerifyStateDomainChangeBinaryCompanionsRejectsLegacySequenceRegression(t *testing.T) {
-	dir := t.TempDir()
-	changes := []*rawdb.StateDomainChange{
-		binaryStateDomainChange(1, 30, 2, "slot/b"),
-		binaryStateDomainChange(1, 30, 1, "slot/a"),
-	}
-	txRanges, err := normalizeStateTxRangesForBinary(30, 30, changes, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	segmentData, index, accessor := encodeStateDomainChangeBinarySegmentV2IndexesForTest(t, 30, 30, changes, txRanges)
-	indexData, err := encodeStateDomainChangeBinaryIndex(30, 30, index)
-	if err != nil {
-		t.Fatal(err)
-	}
-	accessorData, err := encodeStateDomainChangeBinaryAccessor(30, 30, accessor)
-	if err != nil {
-		t.Fatal(err)
-	}
-	refs := []SegmentRef{
-		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 30, ToTxNum: 30, Path: "history/sequence-regression.seg"},
-		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentInverted, FromTxNum: 30, ToTxNum: 30, Path: "history/sequence-regression.idx"},
-		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor, FromTxNum: 30, ToTxNum: 30, Path: "history/sequence-regression.kv"},
-	}
-	for i, data := range [][]byte{segmentData, indexData, accessorData} {
-		if err := writeStateDomainChangeBinaryFile(filepath.Join(dir, refs[i].Path), data); err != nil {
-			t.Fatal(err)
-		}
-		setStateDomainChangeBinaryRefMetadata(&refs[i], data)
-	}
-	err = verifyStateDomainChangeBinaryCompanionsAgainstSegment(dir, refs[0], refs[1], refs[2])
-	if err == nil || !strings.Contains(err.Error(), "entries are not sorted") {
-		t.Fatalf("legacy sequence regression err = %v, want ordering rejection", err)
-	}
-}
-
-func TestVerifyStateDomainChangeBinaryCompanionsRejectsLegacyTrailingBytes(t *testing.T) {
-	dir := t.TempDir()
-	changes := []*rawdb.StateDomainChange{binaryStateDomainChange(1, 30, 1, "slot/a")}
-	txRanges, err := normalizeStateTxRangesForBinary(30, 30, changes, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	segmentData, index, accessor := encodeStateDomainChangeBinarySegmentV2IndexesForTest(t, 30, 30, changes, txRanges)
-	segmentData = append(segmentData, 0xff)
-	indexData, err := encodeStateDomainChangeBinaryIndex(30, 30, index)
-	if err != nil {
-		t.Fatal(err)
-	}
-	accessorData, err := encodeStateDomainChangeBinaryAccessor(30, 30, accessor)
-	if err != nil {
-		t.Fatal(err)
-	}
-	refs := []SegmentRef{
-		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 30, ToTxNum: 30, Path: "history/trailing-bytes.seg"},
-		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentInverted, FromTxNum: 30, ToTxNum: 30, Path: "history/trailing-bytes.idx"},
-		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor, FromTxNum: 30, ToTxNum: 30, Path: "history/trailing-bytes.kv"},
-	}
-	for i, data := range [][]byte{segmentData, indexData, accessorData} {
-		if err := writeStateDomainChangeBinaryFile(filepath.Join(dir, refs[i].Path), data); err != nil {
-			t.Fatal(err)
-		}
-		setStateDomainChangeBinaryRefMetadata(&refs[i], data)
-	}
-	err = verifyStateDomainChangeBinaryCompanionsAgainstSegment(dir, refs[0], refs[1], refs[2])
-	if err == nil || !strings.Contains(err.Error(), "trailing bytes") {
-		t.Fatalf("legacy trailing bytes err = %v, want trailing-byte rejection", err)
-	}
-}
-
-func TestVerifyStateDomainChangeBinaryCompanionsRejectsSplitDuplicateTxIndex(t *testing.T) {
-	dir := t.TempDir()
-	changes := []*rawdb.StateDomainChange{
-		binaryStateDomainChange(1, 30, 1, "slot/a"),
-		binaryStateDomainChange(1, 30, 2, "slot/b"),
-	}
-	txRanges, err := normalizeStateTxRangesForBinary(30, 30, changes, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	segmentData, _, accessor := encodeStateDomainChangeBinarySegmentV2IndexesForTest(t, 30, 30, changes, txRanges)
-	duplicateIndex := []stateDomainChangeBinaryTxOffset{
-		{txNum: 30, offset: accessor[0].offset, recordIndex: 0, count: 1},
-		{txNum: 30, offset: accessor[1].offset, recordIndex: 1, count: 1},
-	}
-	var indexBuf bytes.Buffer
-	if err := writeStateDomainChangeBinaryHeaderTo(&indexBuf, stateDomainChangeBinaryIndexMagic, 30, 30, uint64(len(duplicateIndex))); err != nil {
-		t.Fatal(err)
-	}
-	for _, entry := range duplicateIndex {
-		if err := writeStateDomainChangeBinaryIndexEntryTo(&indexBuf, entry); err != nil {
-			t.Fatal(err)
-		}
-	}
-	indexData := indexBuf.Bytes()
-	accessorData, err := encodeStateDomainChangeBinaryAccessor(30, 30, accessor)
-	if err != nil {
-		t.Fatal(err)
-	}
-	refs := []SegmentRef{
-		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 30, ToTxNum: 30, Path: "history/split-duplicate-tx.seg"},
-		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentInverted, FromTxNum: 30, ToTxNum: 30, Path: "history/split-duplicate-tx.idx"},
-		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor, FromTxNum: 30, ToTxNum: 30, Path: "history/split-duplicate-tx.kv"},
-	}
-	for i, data := range [][]byte{segmentData, indexData, accessorData} {
-		if err := writeStateDomainChangeBinaryFile(filepath.Join(dir, refs[i].Path), data); err != nil {
-			t.Fatal(err)
-		}
-		setStateDomainChangeBinaryRefMetadata(&refs[i], data)
-	}
-	err = verifyStateDomainChangeBinaryCompanionsAgainstSegment(dir, refs[0], refs[1], refs[2])
-	if err == nil || !strings.Contains(err.Error(), "entries are not sorted") {
-		t.Fatalf("split duplicate tx index err = %v, want ordering rejection", err)
 	}
 }
 

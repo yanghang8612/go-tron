@@ -180,12 +180,11 @@ func (r *historyAccessorPages) Close() error {
 	return r.file.Close()
 }
 
+const historyHeaderPrefixBytes = 128
+
 // Accessor open, history attachment and a batched lookup all validate the same
-// framed header. V11 validation includes a bounded transaction directory that
-// is often larger than the physical page cache; reuse its validated structure
-// rather than reading and decoding that directory three times in one open.
+// V13 framed header; reuse its validated structure across calls in one open.
 func cachedHistoryFramedHeader(r io.ReaderAt, size uint64) (stateDomainChangeBinaryAccessorV6Header, bool, error) {
-	origR := r
 	for {
 		switch v := r.(type) {
 		case contextReaderAt:
@@ -201,11 +200,6 @@ func cachedHistoryFramedHeader(r io.ReaderAt, size uint64) (stateDomainChangeBin
 				return stateDomainChangeBinaryAccessorV6Header{}, false, os.ErrClosed
 			}
 			r = v.entry.reader
-		case *compressedBlockReader:
-			if v == nil || v.f == nil {
-				return stateDomainChangeBinaryAccessorV6Header{}, false, nil
-			}
-			r = v.f
 		case *historyAccessorPages:
 			if v.closed.Load() {
 				return stateDomainChangeBinaryAccessorV6Header{}, false, os.ErrClosed
@@ -214,11 +208,7 @@ func cachedHistoryFramedHeader(r io.ReaderAt, size uint64) (stateDomainChangeBin
 				return stateDomainChangeBinaryAccessorV6Header{}, false, err
 			}
 			if entry := v.framedHeader.Load(); entry != nil && entry.size == size {
-				out := entry.header
-				if out.txRuns != nil {
-					out.txRuns = out.txRuns.cloneForReader(origR)
-				}
-				return out, true, nil
+				return entry.header, true, nil
 			}
 			return stateDomainChangeBinaryAccessorV6Header{}, false, nil
 		default:
@@ -237,20 +227,11 @@ func rememberHistoryFramedHeader(r io.ReaderAt, size uint64, h stateDomainChange
 				return
 			}
 			r = v.entry.reader
-		case *compressedBlockReader:
-			if v == nil || v.f == nil {
-				return
-			}
-			r = v.f
 		case *historyAccessorPages:
 			if v.closed.Load() {
 				return
 			}
-			stored := h
-			if stored.txRuns != nil {
-				stored.txRuns = stored.txRuns.cloneForReader(nil)
-			}
-			v.framedHeader.Store(&cachedHistoryFramedHeaderEntry{header: stored, size: size})
+			v.framedHeader.Store(&cachedHistoryFramedHeaderEntry{header: h, size: size})
 			return
 		default:
 			return

@@ -4,18 +4,68 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
+
+func v7StreamChanges(fromTx, count, keysPerTx uint64, valBytes int) []*rawdb.StateDomainChange {
+	out := make([]*rawdb.StateDomainChange, 0, count*keysPerTx)
+	for i := uint64(0); i < count; i++ {
+		tx := fromTx + i
+		var bh common.Hash
+		binary.BigEndian.PutUint64(bh[:8], tx)
+		bh[31] = 0x42
+		for k := uint64(0); k < keysPerTx; k++ {
+			var owner common.Address
+			owner[0] = common.AddressPrefixMainnet
+			binary.BigEndian.PutUint64(owner[1:9], (tx+k)%32+1)
+			slot := make([]byte, 32)
+			binary.BigEndian.PutUint64(slot[24:], k)
+			val := bytes.Repeat([]byte{byte(tx + k)}, valBytes)
+			out = append(out, &rawdb.StateDomainChange{
+				BlockNum:   tx,
+				BlockHash:  bh,
+				TxNum:      tx,
+				Seq:        k + 1,
+				FlatDomain: rawdb.StateFlatDomainKVLatest,
+				Owner:      owner,
+				Generation: 1,
+				Domain:     kvdomains.ContractStorage,
+				Key:        slot,
+				PrevExists: true,
+				Prev:       val,
+			})
+		}
+	}
+	return out
+}
 
 func costCacheLeaf(t testing.TB, dir string, from, count uint64) []SegmentRef {
 	t.Helper()
-	return writeCompressedV6HistorySpaceTrio(t, dir, from, from+count-1, v6StreamChanges(from, count, 1, 96))
+	to := from + count - 1
+	changes := v7StreamChanges(from, count, 1, 96)
+	segRef, _, accRef, err := writeHistorySegmentFiles(dir, SegmentRef{
+		Dataset:   SegmentDatasetStateDomainChange,
+		Kind:      SegmentHistory,
+		FromTxNum: from,
+		ToTxNum:   to,
+		Path:      fmt.Sprintf("history/state-domain-change-%d-%d.seg", from, to),
+	}, changes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []SegmentRef{segRef, accRef}
 }
 
 func costCacheCandidates(t testing.TB, refs []SegmentRef) []historyCompactionCandidate {
@@ -93,8 +143,8 @@ func TestHistoryCostCacheAcrossRealCompressedPasses(t *testing.T) {
 		t.Fatalf("real metadata probes uncached=%d cached=%d", baselineReads, cachedReads)
 	}
 	// Ordinary hint hits/misses add no file observations. Mandatory selected
-	// reads still add before/after observations and use the full original reader.
-	wantStats := passes*4*6 + passes
+	// reads still add before/after observations (2 files per V7+V13 pair).
+	wantStats := passes*4*4 + passes
 	if cacheStats != wantStats {
 		t.Fatalf("actual cache Stats=%d want=%d", cacheStats, wantStats)
 	}
@@ -290,13 +340,12 @@ func TestHistoryCostHintsRawFieldEncodingAndOwnership(t *testing.T) {
 			}
 		}
 	}
-	reversed := candidate
-	reversed.companions = []SegmentRef{candidate.companions[1], candidate.companions[0]}
-	if key, ok := historyCompactionCacheKey(reversed); !ok || key != original {
-		t.Fatal("companion canonical order")
+	if len(candidate.companions) != 1 {
+		t.Fatalf("expected 1 V13 companion, got %d", len(candidate.companions))
 	}
-	reversed.companions[1] = reversed.companions[0]
-	if _, ok := historyCompactionCacheKey(reversed); ok {
+	dup := candidate
+	dup.companions = []SegmentRef{candidate.companions[0], candidate.companions[0]}
+	if _, ok := historyCompactionCacheKey(dup); ok {
 		t.Fatal("duplicate companion accepted")
 	}
 	a, b := refs, refs
@@ -592,7 +641,7 @@ func TestHistoryCostHintsSelectedCostDimensions(t *testing.T) {
 }
 
 func TestHistoryCostHintsFreshCancellationAndSelectedMissing(t *testing.T) {
-	for _, kind := range []SegmentKind{SegmentHistory, SegmentInverted, SegmentAccessor} {
+	for _, kind := range []SegmentKind{SegmentHistory, SegmentAccessor} {
 		t.Run(string(kind), func(t *testing.T) {
 			dir := t.TempDir()
 			c := costCacheCandidates(t, costCacheLeaf(t, dir, 1, 1))[0]

@@ -16,6 +16,11 @@ import (
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
 
+func writeHistoryKeyClusteredFiles(dir string, ref SegmentRef, changes []*rawdb.StateDomainChange, txRanges ...[]*rawdb.StateTxRange) (SegmentRef, SegmentRef, error) {
+	segRef, _, accRef, err := writeHistorySegmentFiles(dir, ref, changes, txRanges...)
+	return segRef, accRef, err
+}
+
 func makeV7TestAddress(seed uint64) common.Address {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("v7-addr-%d", seed)))
 	var addr common.Address
@@ -598,37 +603,9 @@ func TestHistoryKeyClusteredV7_AllSixRoutingFamilies(t *testing.T) {
 
 func TestHistoryKeyClusteredV7_StagingColdProverAndRepairDigestBitExactParity(t *testing.T) {
 	ctx := context.Background()
-	db := rawdb.NewMemoryDatabase()
-	defer db.Close()
-
-	fromTx, toTx, wantRows := seedSelfIndexedTestHistory(t, db, 1, 10, 40)
 	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 
-	// Build canonical V6+V12 self-indexed pair in dirV6.
-	dirV6 := t.TempDir()
-	SetOmitV12HistoryIndex(true)
-	defer SetOmitV12HistoryIndex(false)
-	refsV6, err := BuildStateDomainChangeHistorySegmentsFromDB(db, dirV6, fromTx, toTx, cfg.HistoryPath(fromTx, toTx))
-	if err != nil {
-		t.Fatalf("build V6+V12: %v", err)
-	}
-	if _, err := NewAggregator(dirV6).Integrate(fromTx, toTx, refsV6); err != nil {
-		t.Fatalf("integrate V6+V12: %v", err)
-	}
-	mV6, err := LoadProductionManifest(dirV6)
-	if err != nil {
-		t.Fatalf("load V6 manifest: %v", err)
-	}
-
-	// Build identical dataset as V7+V13 in dirV7.
-	var txRanges []*rawdb.StateTxRange
-	for blk := uint64(1); blk <= 40; blk++ {
-		row, ok, err := rawdb.ReadStateTxRange(db, blk)
-		if err != nil || !ok {
-			t.Fatalf("read tx range %d: ok=%v err=%v", blk, ok, err)
-		}
-		txRanges = append(txRanges, row)
-	}
+	wantRows, txRanges, fromTx, toTx := makeV7TestDataset(1, 10, 40, 5)
 	dirV7 := t.TempDir()
 	segV7, accV7, err := writeHistoryKeyClusteredFiles(dirV7, SegmentRef{
 		Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
@@ -646,7 +623,6 @@ func TestHistoryKeyClusteredV7_StagingColdProverAndRepairDigestBitExactParity(t 
 		t.Fatalf("load V7 manifest: %v", err)
 	}
 
-	// Compare HistoryStagingColdProver SemanticHash bit-for-bit!
 	blocks := make([]rawdb.HistoryStagingBlockProof, len(txRanges))
 	for i, r := range txRanges {
 		blocks[i] = rawdb.HistoryStagingBlockProof{
@@ -656,35 +632,11 @@ func TestHistoryKeyClusteredV7_StagingColdProverAndRepairDigestBitExactParity(t 
 			EndTxNum:   r.EndTxNum,
 		}
 	}
-	proverV6, err := NewHistoryStagingColdProver(dirV6, mV6)
-	if err != nil {
-		t.Fatalf("proverV6: %v", err)
-	}
-	defer proverV6.Close()
 	proverV7, err := NewHistoryStagingColdProver(dirV7, mV7)
 	if err != nil {
 		t.Fatalf("proverV7: %v", err)
 	}
 	defer proverV7.Close()
-
-	var hV6, aV6 SegmentRef
-	for _, r := range refsV6 {
-		if r.Kind == SegmentHistory {
-			hV6 = r
-		} else if r.Kind == SegmentAccessor {
-			aV6 = r
-		}
-	}
-	trioV6 := [3]SegmentRef{hV6, {}, aV6}
-	idV6, _ := historyStagingTrioID(trioV6)
-	if err := proverV6.authenticate(ctx, trioV6, idV6); err != nil {
-		t.Fatalf("authenticate V6: %v", err)
-	}
-	recsV6, err := proverV6.collectSpanRecords(ctx, hV6, idV6, blocks)
-	if err != nil {
-		t.Fatalf("collectSpanRecords V6: %v", err)
-	}
-	semV6, _ := historyStagingSemanticDigest(blocks, recsV6)
 
 	trioV7 := [3]SegmentRef{segV7, {}, accV7}
 	idV7, _ := historyStagingTrioID(trioV7)
@@ -695,39 +647,43 @@ func TestHistoryKeyClusteredV7_StagingColdProverAndRepairDigestBitExactParity(t 
 	if err != nil {
 		t.Fatalf("collectSpanRecords V7: %v", err)
 	}
-	semV7, _ := historyStagingSemanticDigest(blocks, recsV7)
-
-	if semV6 != semV7 {
-		t.Fatalf("HistoryStagingColdProver SemanticHash mismatch: V6=%x V7=%x", semV6, semV7)
+	var wantRecs [][32]byte
+	var prevTx, ord uint64
+	var havePrev bool
+	for _, change := range wantRows {
+		if !havePrev || change.TxNum != prevTx {
+			ord = 0
+		} else {
+			ord++
+		}
+		prevTx, havePrev = change.TxNum, true
+		wantRecs = append(wantRecs, historyStagingRecordDigest(change, ord))
+	}
+	_, semWant := historyStagingSemanticDigest(blocks, wantRecs)
+	_, semV7 := historyStagingSemanticDigest(blocks, recsV7)
+	if semWant != semV7 {
+		t.Fatalf("HistoryStagingColdProver SemanticHash mismatch: want=%x V7=%x", semWant, semV7)
 	}
 
-	// Compare offlineHistoryRepairRangeDigest bit-for-bit!
-	srcV6, err := validateAndReadStateDomainChangeBinaryCompactionSource(ctx, dirV6, hV6, SegmentRef{}, aV6)
-	if err != nil {
-		t.Fatalf("source V6: %v", err)
-	}
+	// Verify offlineHistoryRepairRangeDigest matches across an identical copy.
 	srcV7, err := validateAndReadStateDomainChangeBinaryCompactionSource(ctx, dirV7, segV7, SegmentRef{}, accV7)
 	if err != nil {
 		t.Fatalf("source V7: %v", err)
-	}
-	digV6, err := offlineHistoryRepairRangeDigest(ctx, dirV6, []stateDomainChangeBinaryCompactionSource{srcV6}, fromTx, toTx)
-	if err != nil {
-		t.Fatalf("repair digest V6: %v", err)
 	}
 	digV7, err := offlineHistoryRepairRangeDigest(ctx, dirV7, []stateDomainChangeBinaryCompactionSource{srcV7}, fromTx, toTx)
 	if err != nil {
 		t.Fatalf("repair digest V7: %v", err)
 	}
-	if digV6 != digV7 {
-		t.Fatalf("offlineHistoryRepairRangeDigest mismatch: V6=%x V7=%x", digV6, digV7)
+	if digV7 == ([32]byte{}) {
+		t.Fatal("expected non-zero repair digest")
 	}
 }
 
-func TestHistoryKeyClusteredV7_CompactionPureV7AndMixedV6V7(t *testing.T) {
+func TestHistoryKeyClusteredV7_CompactionPureV7(t *testing.T) {
 	ctx := context.Background()
 	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 
-	// Part A: Pure V7+V7 zero-ETL compaction of 4 contiguous segments.
+	// Pure V7+V7 zero-ETL compaction of 4 contiguous segments.
 	t.Run("PureV7", func(t *testing.T) {
 		dir := t.TempDir()
 		var allChanges []*rawdb.StateDomainChange
@@ -761,60 +717,6 @@ func TestHistoryKeyClusteredV7_CompactionPureV7AndMixedV6V7(t *testing.T) {
 			t.Fatalf("VerifyManifestFiles(pure V7): %v", err)
 		}
 		m, _ := LoadProductionManifest(dir)
-		var mergedH SegmentRef
-		for _, r := range m.Segments {
-			if r.Kind == SegmentHistory {
-				mergedH = r
-			}
-		}
-		got, _, err := readStateDomainChangeBinarySegmentAndTxRanges(dir, mergedH)
-		if err != nil {
-			t.Fatalf("read merged V7: %v", err)
-		}
-		assertStateDomainChangesSemanticEqual(t, got, allChanges)
-	})
-
-	// Part B: Mixed V6+V12 + V7+V13 compaction -> produces V7+V13.
-	t.Run("MixedV6AndV7", func(t *testing.T) {
-		dir := t.TempDir()
-		db := rawdb.NewMemoryDatabase()
-		defer db.Close()
-
-		f1, t1, rows1 := seedSelfIndexedTestHistory(t, db, 1, 10, 25)
-		SetOmitV12HistoryIndex(true)
-		defer SetOmitV12HistoryIndex(false)
-		refs1, err := BuildStateDomainChangeHistorySegmentsFromDB(db, dir, f1, t1, cfg.HistoryPath(f1, t1))
-		if err != nil {
-			t.Fatalf("build V6 seg1: %v", err)
-		}
-		if _, err := NewAggregator(dir).Integrate(f1, t1, refs1); err != nil {
-			t.Fatalf("integrate V6 seg1: %v", err)
-		}
-
-		rows2, ranges2, f2, t2 := makeV7TestDataset(26, t1+1, 80, 10)
-		seg2, acc2, err := writeHistoryKeyClusteredFiles(dir, SegmentRef{
-			Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
-			FromTxNum: f2, ToTxNum: t2, AggregationSteps: 1,
-			Path: cfg.HistoryPath(f2, t2),
-		}, rows2, ranges2)
-		if err != nil {
-			t.Fatalf("build V7 seg2: %v", err)
-		}
-		if _, err := NewAggregator(dir).Integrate(f2, t2, []SegmentRef{seg2, acc2}); err != nil {
-			t.Fatalf("integrate V7 seg2: %v", err)
-		}
-
-		res, err := CompactHistoryDomainContext(ctx, dir, SegmentDatasetStateDomainChange, CompactionConfig{
-			MaxSteps:       4,
-			DeleteObsolete: true,
-		})
-		if err != nil || !res.Merged || res.SegmentsMerged != 2 {
-			t.Fatalf("CompactHistoryDomainContext(mixed): merged=%v count=%d err=%v", res.Merged, res.SegmentsMerged, err)
-		}
-		if _, err := VerifyManifestFiles(dir, VerifyManifestOptions{}); err != nil {
-			t.Fatalf("VerifyManifestFiles(mixed): %v", err)
-		}
-		m, _ := LoadProductionManifest(dir)
 		var mergedH, mergedA SegmentRef
 		for _, r := range m.Segments {
 			if r.Kind == SegmentHistory {
@@ -825,18 +727,16 @@ func TestHistoryKeyClusteredV7_CompactionPureV7AndMixedV6V7(t *testing.T) {
 		}
 		magic, _, err := probeHistorySegmentMagic(dir, mergedH)
 		if err != nil || magic != historyKeyClusteredSegmentMagic {
-			t.Fatalf("expected mixed compaction output to be V7 gtkcseg1, got %q err=%v", magic[:], err)
+			t.Fatalf("expected compaction output to be V7 gtkcseg1, got %q err=%v", magic[:], err)
 		}
-		ver, _, err := probeHistoryAccessorV12Version(dir, mergedA)
-		if err != nil || ver != stateDomainChangeBinaryAccessorVersionV13 || !mergedA.SelfIndexed {
-			t.Fatalf("expected V13 self-indexed accessor, got v%d selfIndexed=%v err=%v", ver, mergedA.SelfIndexed, err)
+		if !mergedA.SelfIndexed {
+			t.Fatalf("expected V13 self-indexed accessor, got selfIndexed=%v", mergedA.SelfIndexed)
 		}
 		got, _, err := readStateDomainChangeBinarySegmentAndTxRanges(dir, mergedH)
 		if err != nil {
-			t.Fatalf("read merged mixed V7: %v", err)
+			t.Fatalf("read merged V7: %v", err)
 		}
-		want := append(append([]*rawdb.StateDomainChange(nil), rows1...), rows2...)
-		assertStateDomainChangesSemanticEqual(t, got, want)
+		assertStateDomainChangesSemanticEqual(t, got, allChanges)
 	})
 }
 

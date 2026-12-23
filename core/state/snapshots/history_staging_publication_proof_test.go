@@ -35,14 +35,14 @@ func publicationProofFixture(t *testing.T) (string, *Manifest, *Manifest, rawdb.
 		ranges[i] = &rawdb.StateTxRange{BlockNum: n, BlockHash: common.Hash{byte(n >> 8), byte(n)}, BeginTxNum: n, EndTxNum: n}
 	}
 	ref := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 2048, ToTxNum: 3071, Path: stateDomainChangeHistorySegmentPath(2048, 3071)}
-	history, index, accessor, err := writeHistorySegmentFiles(dir, ref, nil, ranges)
+	history, _, accessor, err := writeHistorySegmentFiles(dir, ref, nil, ranges)
 	if err != nil {
 		t.Fatal(err)
 	}
 	live := cloneManifest(proved)
 	live.Generation++
 	live.VisibleTxEnd = 3071
-	live.Segments = append(live.Segments, history, index, accessor)
+	live.Segments = append(live.Segments, history, accessor)
 	if err := live.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -78,8 +78,8 @@ func TestHistoryStagingPublicationRejectsChangedProofDependencies(t *testing.T) 
 			defer cancel()
 			switch fault {
 			case "retired-only":
-				live.Retired = append(live.Retired, live.Segments[:3]...)
-				live.Segments = live.Segments[3:]
+				live.Retired = append(live.Retired, live.Segments[:2]...)
+				live.Segments = live.Segments[2:]
 			case "changed-ref":
 				live.Segments[0].Size++
 			case "missing-companion":

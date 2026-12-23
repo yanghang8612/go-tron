@@ -122,10 +122,9 @@ type Config struct {
 	HistoryCatchupMode HistoryCatchupMode
 	// Shared read acceleration is opt-in and selected per admitted batch from
 	// fresh resources. Resource fallback retains ordinary serial progress.
-	HistorySharedReadWorkers  int
-	HistorySharedChunkCache   bool
-	HistoryReferenceContainer bool
-	HistoryReadResourceProbe  func() HistoryReadResources
+	HistorySharedReadWorkers int
+	HistorySharedChunkCache  bool
+	HistoryReadResourceProbe func() HistoryReadResources
 	// HistoryLoadProbe reports fresh engine/device pressure without scanning
 	// application rows. Throughput uses it to size online work by observed
 	// density; hard write pressure also protects all other cold build paths.
@@ -264,17 +263,6 @@ type Config struct {
 	// event-log pairs into 65k-block V6 segments + V3 compact filter indexes.
 	CompactEventLogs   bool
 	EventLogCompaction EventLogCompactionConfig
-	// UpgradeHistoryAccessorsV12 enables lowest-priority idle background
-	// upgrades of existing V9/V10 state-domain-change accessors to V12.
-	UpgradeHistoryAccessorsV12 bool
-	// OmitV12HistoryIndex omits redundant .idx companions on newly built V11/V12
-	// state-domain-change segments (setting SelfIndexed=true on the accessor) and
-	// enables lowest-priority idle background pruning of existing V12 .idx files.
-	OmitV12HistoryIndex bool
-	// UpgradeHistoryV7 enables lowest-priority idle background transcoding of
-	// existing chronological V6 state-domain-change segments into key-clustered
-	// self-indexed V7 (.seg gtkcseg1) + V13 (.kv gtsdckv1 v13) pairs.
-	UpgradeHistoryV7 bool
 	// EventLogTxHashResolver resolves canonical transaction hashes from local
 	// chain block bodies when reading txDict-free V8 event-log segments.
 	EventLogTxHashResolver EventLogTxHashResolver
@@ -364,7 +352,6 @@ type PassResult struct {
 	HistoryEventParallel      bool
 	HistorySharedReadWorkers  int
 	HistorySharedChunkCache   bool
-	HistoryReferenceContainer bool
 	HistoryReadFallbackReason uint8
 	HistoryDebtBlocks         uint64
 	HistoryDebtGrowth         int64
@@ -881,7 +868,7 @@ func (c Config) applyDefaults() Config {
 }
 
 func (c Config) validate() error {
-	if err := (HistoryReadOptions{Workers: c.HistorySharedReadWorkers, ChunkCache: c.HistorySharedChunkCache, ReferenceContainer: c.HistoryReferenceContainer}).Validate(); err != nil {
+	if err := (HistoryReadOptions{Workers: c.HistorySharedReadWorkers, ChunkCache: c.HistorySharedChunkCache}).Validate(); err != nil {
 		return err
 	}
 	if !c.Enabled {
@@ -1639,9 +1626,6 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		}
 	}
 	batchBlocks, batchTxNums = r.adaptiveHistoryBatchLimitsForPass(batchBlocks, batchTxNums, result.HistoryModerateL0)
-	if r.cfg.HistoryReferenceContainer {
-		batchBlocks = min(batchBlocks, uint64(historyReferenceBlockLimit))
-	}
 	retryCheckedAt := time.Now()
 	if retryAfter := r.historyBuildRetryAfter(retryCheckedAt, result.HistoryAccelerated, result.HistoryForcedBusy); retryAfter > 0 {
 		result.HistoryDeferred = true
@@ -1735,7 +1719,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	result.historyWasSyncing = r.historySyncBudgetActive()
 	result.HistoryBatchBlocks = cutoffBlock - startBlock + 1
 	result.HistoryBatchTxNums = toTxNum - fromTxNum + 1
-	readOptions := HistoryReadOptions{ReferenceContainer: r.cfg.HistoryReferenceContainer}
+	var readOptions HistoryReadOptions
 	readFallback := historyReadStoragePressure
 	if !result.HistoryModerateL0 {
 		readOptions, readFallback = r.selectHistoryReadOptions(result.HistoryForcedBusy, time.Now())
@@ -1759,7 +1743,6 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	readOptions, readFallback = historyReadOptionsForSource(historyDB, readOptions, readFallback)
 	result.HistorySharedReadWorkers = readOptions.Workers
 	result.HistorySharedChunkCache = readOptions.ChunkCache
-	result.HistoryReferenceContainer = readOptions.ReferenceContainer
 	result.HistoryReadFallbackReason = uint8(readFallback)
 	r.historyReadMetrics.begin(readOptions, readFallback, startBlock, cutoffBlock)
 	defer func() { r.historyReadMetrics.finish(result.Built) }()
@@ -1841,8 +1824,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 			relPath = filepath.Join(fmt.Sprintf("history-staging-epoch-%d", productionManifest.HistoryStagingResetEpoch), relPath)
 		}
 		if historyCfg.BuildHistoryBlockRangeContext != nil {
-			buildCtx := withOmitV12HistoryIndex(ctx, r.cfg.OmitV12HistoryIndex)
-			return historyCfg.BuildHistoryBlockRangeContext(buildCtx, historyDB, r.cfg.Dir, fromTxNum, toTxNum, startBlock, cutoffBlock, relPath, readOptions)
+			return historyCfg.BuildHistoryBlockRangeContext(ctx, historyDB, r.cfg.Dir, fromTxNum, toTxNum, startBlock, cutoffBlock, relPath, readOptions)
 		}
 		if readOptions.enabled() {
 			return nil, errors.New("snapshots: enhanced history reader requires a context-aware bounded builder")
@@ -1889,7 +1871,6 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 			"historyPressure", pressured,
 			"sharedReadWorkers", readOptions.Workers,
 			"sharedChunkCache", readOptions.ChunkCache,
-			"referenceContainer", readOptions.ReferenceContainer,
 			"historyCodecWorkers", readOptions.compressionWorkers(),
 			"sharedReadFallback", readFallback,
 			"hotHistoryBytes", pressure.HotHistoryBytes,
@@ -1906,7 +1887,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	// The selected cache-only reader has one consumer and one codec worker.
 	// It can share the admitted pair budget; speculative read pools and the
 	// reference-container codec topology still build separately.
-	if !result.HistoryModerateL0 && readOptions.Workers == 0 && !readOptions.ReferenceContainer && r.parallelHistoryEventReady(plannedEvents, plannedDerived, time.Now()) {
+	if !result.HistoryModerateL0 && readOptions.Workers == 0 && r.parallelHistoryEventReady(plannedEvents, plannedDerived, time.Now()) {
 		// Only an admitted pair plans derived work before history. Serial work
 		// retains its post-history sync observation and does not require a
 		// ChainDB when history fails or yields no output.
@@ -2257,8 +2238,7 @@ func logColdSnapshotPublished(r *Runner, result PassResult, started time.Time, h
 			"historyEventParallel", result.HistoryEventParallel,
 			"sharedReadWorkers", result.HistorySharedReadWorkers,
 			"sharedChunkCache", result.HistorySharedChunkCache,
-			"referenceContainer", result.HistoryReferenceContainer,
-			"historyCodecWorkers", (HistoryReadOptions{Workers: result.HistorySharedReadWorkers, ChunkCache: result.HistorySharedChunkCache, ReferenceContainer: result.HistoryReferenceContainer}).compressionWorkers(),
+			"historyCodecWorkers", (HistoryReadOptions{Workers: result.HistorySharedReadWorkers, ChunkCache: result.HistorySharedChunkCache}).compressionWorkers(),
 			"retiredMetadataScanned", result.RetiredMetadataScanned,
 			"retiredMetadataRemoved", result.RetiredMetadataRemoved,
 			"eligibleCutoffBlock", result.EligibleCutoffBlock,
@@ -3774,7 +3754,7 @@ func (r *Runner) recordPass(result PassResult, start time.Time, passErr error) {
 		r.segmentsCompacted.Add(uint64(result.Compaction.SegmentsMerged))
 		r.compactionMerges.Add(uint64(result.Compaction.MergePasses))
 	}
-	if result.HistoryNeedsCatchup() && !result.Compaction.Merged && !result.Compaction.RoutingBuilt && !result.Compaction.EventLogsCompacted && !result.Compaction.SectionBloomsCompacted && !result.Compaction.AccessorsUpgradedV12 && !result.Compaction.V12IndexesPruned {
+	if result.HistoryNeedsCatchup() && !result.Compaction.Merged && !result.Compaction.RoutingBuilt && !result.Compaction.EventLogsCompacted && !result.Compaction.SectionBloomsCompacted {
 		r.compactionCatchupDefers.Add(1)
 	}
 	if result.DerivedSidecarsDeferred {

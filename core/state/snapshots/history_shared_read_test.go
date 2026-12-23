@@ -102,9 +102,9 @@ func TestHistorySharedReadSourceCapabilityFallback(t *testing.T) {
 	}
 	defer release()
 	for _, source := range []ethdb.Iteratee{struct{ rawdb.StateHistoryReadView }{view}, historyPresenceSource{view}} {
-		requested := HistoryReadOptions{Workers: 4, ChunkCache: true, ReferenceContainer: true}
+		requested := HistoryReadOptions{Workers: 4, ChunkCache: true}
 		got, reason := historyReadOptionsForSource(source, requested, historyReadEnabled)
-		if got.Workers != 0 || !got.ChunkCache || !got.ReferenceContainer || reason != historyReadSerialSource {
+		if got.Workers != 0 || !got.ChunkCache || reason != historyReadSerialSource {
 			t.Fatal("source fallback lost safe options", got, reason)
 		}
 	}

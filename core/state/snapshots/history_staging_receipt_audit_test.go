@@ -105,12 +105,12 @@ func TestHistoryStagingReceiptAuditRechecksEarlierBucketAfterLaterAuthentication
 		ref := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
 			FromTxNum: first, ToTxNum: first + rawdb.StateHistoryChunkBucketBlocks - 1,
 			Path: stateDomainChangeHistorySegmentPath(first, first+rawdb.StateHistoryChunkBucketBlocks-1)}
-		history, index, accessor, err := writeHistorySegmentFiles(dir, ref, nil, ranges)
+		history, _, accessor, err := writeHistorySegmentFiles(dir, ref, nil, ranges)
 		if err != nil {
 			t.Fatal(err)
 		}
-		segments = append(segments, history, index, accessor)
-		id, err := historyStagingTrioID([3]SegmentRef{history, index, accessor})
+		segments = append(segments, history, accessor)
+		id, err := historyStagingTrioID([3]SegmentRef{history, {}, accessor})
 		if err != nil {
 			t.Fatal(err)
 		}

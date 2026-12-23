@@ -1511,14 +1511,11 @@ func TestTraceTransaction_AsOfTxNum_AncientExternalLogsPinnedView(t *testing.T) 
 	secondTrigHash := blk2.Transactions()[secondTrigIdx].Hash()
 	xferHash := blk2.Transactions()[xferIdx].Hash()
 
-	// Build a real V4 cold event-log segment for block 2, then freeze blocks 0..2
+	// Build a real V8 cold event-log segment for block 2, then freeze blocks 0..2
 	// into Ancient V2 with externalized receipt logs and delete hot tib-2.
 	snapDir := t.TempDir()
-	if _, err := statesnapshots.NewAggregator(snapDir).BuildEventLogsWithBuildOptions(
-		bc.ChainDB(), 2, 2,
-		statesnapshots.EventLogBuildOptions{Version: statesnapshots.EventLogSegmentV4Version},
-	); err != nil {
-		t.Fatalf("BuildEventLogsWithBuildOptions: %v", err)
+	if _, err := statesnapshots.NewAggregator(snapDir).BuildEventLogs(bc.ChainDB(), 2, 2); err != nil {
+		t.Fatalf("BuildEventLogs: %v", err)
 	}
 	if _, err := fz.ModifyAncients(func(op rawdb.AncientWriteOp) error {
 		for _, blk := range []*types.Block{bc.GetBlockByNumber(0), res1.Block, blk2} {
@@ -1560,6 +1557,7 @@ func TestTraceTransaction_AsOfTxNum_AncientExternalLogsPinnedView(t *testing.T) 
 	if err != nil {
 		t.Fatalf("OpenManagerWithChainVerificationCache: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 	bc.ChainDB().SetEventLogReader(mgr)
 
 	b := &TronBackend{chain: bc}
@@ -1619,6 +1617,7 @@ func TestTraceTransaction_AsOfTxNum_AncientExternalLogsPinnedView(t *testing.T) 
 	if err != nil {
 		t.Fatalf("OpenManagerWithChainVerificationCache(restarted): %v", err)
 	}
+	restartedMgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 	b.SetStateColdHistory(restartedMgr)
 	rBefore := restartedCache.Stats()
 	assertAsOfHit("restarted pinned snapshots.Manager")

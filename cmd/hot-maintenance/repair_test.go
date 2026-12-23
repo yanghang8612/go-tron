@@ -53,7 +53,7 @@ func TestRepairTargetColdMetadataOnlyDoesNotCreateJournalOrCatalog(t *testing.T)
 	if err := json.NewDecoder(out).Decode(&report); err != nil {
 		t.Fatal(err)
 	}
-	if !report.DryRun || report.Phase != "metadata_only" || report.Plan == nil || len(report.Plan.SourceRefs) != 3 {
+	if !report.DryRun || report.Phase != "metadata_only" || report.Plan == nil || len(report.Plan.SourceRefs) != 2 {
 		t.Fatalf("unexpected report %+v", report)
 	}
 	after, err := cleanupFileSHA256(filepath.Join(f.cold, snapshots.ManifestFile))

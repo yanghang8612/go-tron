@@ -4,9 +4,35 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/tronprotocol/go-tron/core/rawdb"
 )
+
+func buildStateDomainChangeV13AccessorBytes(t testing.TB, keyCount int) []byte {
+	t.Helper()
+	dir := t.TempDir()
+	changes := make([]*rawdb.StateDomainChange, keyCount)
+	for i := 0; i < keyCount; i++ {
+		changes[i] = binaryStateDomainChange(uint64(i+1), uint64(i+1), 1, fmt.Sprintf("k-%06d", i))
+	}
+	_, _, accRef, err := writeHistorySegmentFiles(dir, SegmentRef{
+		Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
+		FromTxNum: 1, ToTxNum: uint64(keyCount), Path: "history/state-domain-change-v13-dir-test.seg",
+	}, changes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, accRef.Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
 
 type historyPageProbe struct {
 	data  []byte
@@ -95,8 +121,8 @@ func TestHistoryDirectoryPagesFailedFillAndShortFinalPage(t *testing.T) {
 }
 
 func TestHistoryDirectoryCoalescingRetainsCRCAndBounds(t *testing.T) {
-	data := buildStateDomainChangeV7AccessorBytes(t, 2048)
-	h, e := decodeStateDomainChangeBinaryAccessorV7Header(bytes.NewReader(data), uint64(len(data)))
+	data := buildStateDomainChangeV13AccessorBytes(t, 2048)
+	h, e := decodeStateDomainChangeBinaryAccessorV13Header(bytes.NewReader(data), uint64(len(data)))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -121,8 +147,8 @@ func TestHistoryDirectoryCoalescingRetainsCRCAndBounds(t *testing.T) {
 }
 
 func TestHistoryAccessorKeySearchReusesOnlyItsOwnDecodedFences(t *testing.T) {
-	data := buildStateDomainChangeV7AccessorBytes(t, 2048)
-	h, err := decodeStateDomainChangeBinaryAccessorV7Header(bytes.NewReader(data), uint64(len(data)))
+	data := buildStateDomainChangeV13AccessorBytes(t, 2048)
+	h, err := decodeStateDomainChangeBinaryAccessorV13Header(bytes.NewReader(data), uint64(len(data)))
 	if err != nil {
 		t.Fatal(err)
 	}

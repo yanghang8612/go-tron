@@ -159,6 +159,7 @@ func TestCompactionBudgetP3IdleFairShareCycleAndLegacySystemDeprioritization(t *
 		MaxCompactionPasses: 1,
 		BuildEventLogs:      true,
 		CompactEventLogs:    true,
+		EventLogCompaction:  EventLogCompactionConfig{MinV5MergeSegments: 2},
 		HeavyWorkGate:       maintenance.NewHeavyWorkGate(),
 		MetricsNamespace:    "test/" + strings.ReplaceAll(t.Name(), "/", "_") + "/",
 	})

@@ -139,8 +139,8 @@ func TestHistoryAccessorPagesSmallReadsLargeBypassAndClose(t *testing.T) {
 }
 
 func TestHistoryAccessorPagesFreshOpenRejectsPhysicalCorruption(t *testing.T) {
-	data := buildStateDomainChangeV7AccessorBytes(t, 2048)
-	h, err := decodeStateDomainChangeBinaryAccessorV7Header(bytes.NewReader(data), uint64(len(data)))
+	data := buildStateDomainChangeV13AccessorBytes(t, 2048)
+	h, err := decodeStateDomainChangeBinaryAccessorV13Header(bytes.NewReader(data), uint64(len(data)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,66 +176,8 @@ func TestHistoryAccessorPagesFreshOpenRejectsPhysicalCorruption(t *testing.T) {
 	}
 }
 
-func TestHistoryAccessorPagesCompressedSourceLifetimeAndValidation(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "history.seg")
-	raw := bytes.Repeat([]byte("history-physical-prefix-"), 9000)
-	if err := compressBlobToFile(dir, path, raw, historyCompressChunkSize); err != nil {
-		t.Fatal(err)
-	}
-	open := func() (*compressedBlockReader, *historyAccessorPages, error) {
-		file, err := os.Open(path)
-		if err != nil {
-			return nil, nil, err
-		}
-		stat, err := file.Stat()
-		if err != nil {
-			file.Close()
-			return nil, nil, err
-		}
-		pages := newHistoryAccessorPages(context.Background(), file, uint64(stat.Size()))
-		var magic [8]byte
-		if _, err := pages.ReadAt(magic[:], 0); err != nil {
-			pages.Close()
-			return nil, pages, err
-		}
-		reader, err := openCompressedBlockFileWithCacheLimitContext(context.Background(), pages, stat, 1)
-		return reader, pages, err
-	}
-	reader, pages, err := open()
-	if err != nil {
-		t.Fatal(err)
-	}
-	buf := make([]byte, 128)
-	if _, err := reader.ReadAt(buf, 0); err != nil || !bytes.Equal(buf, raw[:128]) {
-		t.Fatal("buffered compressed prefix", err)
-	}
-	if err := reader.Close(); err != nil || pages.pages != nil {
-		t.Fatal("physical pages survived compressed close", err)
-	}
-	if _, err := pages.file.ReadAt(buf, 0); !errors.Is(err, os.ErrClosed) {
-		t.Fatal("physical descriptor leaked", err)
-	}
-	// A later open must read changed physical bytes rather than pooled pages.
-	file, err := os.OpenFile(path, os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := file.WriteAt([]byte("BROKEN!!"), 0); err != nil {
-		t.Fatal(err)
-	}
-	file.Close()
-	if reader, pages, err = open(); err == nil {
-		reader.Close()
-		t.Fatal("fresh compressed open accepted stale magic")
-	}
-	if pages != nil && pages.pages != nil {
-		t.Fatal("failed compressed open retained pages")
-	}
-}
-
 func TestHistoryFramedHeaderDescriptorLifetime(t *testing.T) {
-	data := buildStateDomainChangeV7AccessorBytes(t, 2048)
+	data := buildStateDomainChangeV13AccessorBytes(t, 2048)
 	path := filepath.Join(t.TempDir(), "accessor.kv")
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
@@ -250,7 +192,7 @@ func TestHistoryFramedHeaderDescriptorLifetime(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r := open(ctx)
-	h, err := decodeStateDomainChangeBinaryAccessorV7Header(r, uint64(len(data)))
+	h, err := decodeStateDomainChangeBinaryAccessorV13Header(r, uint64(len(data)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +210,7 @@ func TestHistoryFramedHeaderDescriptorLifetime(t *testing.T) {
 	probe := &historyPageProbe{data: data, fail: true}
 	r.pages.source = probe
 	for i := 0; i < 3; i++ {
-		got, err := decodeStateDomainChangeBinaryAccessorV7Header(contextReaderAt{ctx: ctx, r: r}, uint64(len(data)))
+		got, err := decodeStateDomainChangeBinaryAccessorV13Header(contextReaderAt{ctx: ctx, r: r}, uint64(len(data)))
 		if err != nil || got.dictionaryDigest != h.dictionaryDigest || got.recordCount != h.recordCount {
 			t.Fatal("same descriptor", got, err)
 		}
@@ -276,16 +218,16 @@ func TestHistoryFramedHeaderDescriptorLifetime(t *testing.T) {
 	if probe.calls != 0 {
 		t.Fatal("validated header was physically reread", probe.calls)
 	}
-	if _, err := decodeStateDomainChangeBinaryAccessorV7Header(r, uint64(len(data)-1)); err == nil {
+	if _, err := decodeStateDomainChangeBinaryAccessorV13Header(r, uint64(len(data)-1)); err == nil {
 		t.Fatal("cached header accepted a different file size")
 	}
 	outer, cancelOuter := context.WithCancel(context.Background())
 	cancelOuter()
-	if _, err := decodeStateDomainChangeBinaryAccessorV7Header(contextReaderAt{ctx: outer, r: r}, uint64(len(data))); !errors.Is(err, context.Canceled) {
+	if _, err := decodeStateDomainChangeBinaryAccessorV13Header(contextReaderAt{ctx: outer, r: r}, uint64(len(data))); !errors.Is(err, context.Canceled) {
 		t.Fatal("outer cancellation bypassed", err)
 	}
 	cancel()
-	if _, err := decodeStateDomainChangeBinaryAccessorV7Header(r, uint64(len(data))); !errors.Is(err, context.Canceled) {
+	if _, err := decodeStateDomainChangeBinaryAccessorV13Header(r, uint64(len(data))); !errors.Is(err, context.Canceled) {
 		t.Fatal("descriptor cancellation bypassed", err)
 	}
 	if err := r.Close(); err != nil {
@@ -294,7 +236,7 @@ func TestHistoryFramedHeaderDescriptorLifetime(t *testing.T) {
 	if r.framedHeader.Load() != nil {
 		t.Fatal("parsed metadata survived close")
 	}
-	if _, err := decodeStateDomainChangeBinaryAccessorV7Header(r, uint64(len(data))); !errors.Is(err, os.ErrClosed) {
+	if _, err := decodeStateDomainChangeBinaryAccessorV13Header(r, uint64(len(data))); !errors.Is(err, os.ErrClosed) {
 		t.Fatal("closed descriptor", err)
 	}
 	data[0] ^= 1
@@ -303,7 +245,7 @@ func TestHistoryFramedHeaderDescriptorLifetime(t *testing.T) {
 	}
 	fresh := open(context.Background())
 	defer fresh.Close()
-	if _, err := decodeStateDomainChangeBinaryAccessorV7Header(fresh, uint64(len(data))); err == nil {
+	if _, err := decodeStateDomainChangeBinaryAccessorV13Header(fresh, uint64(len(data))); err == nil {
 		t.Fatal("new descriptor accepted changed physical header")
 	}
 	if fresh.framedHeader.Load() != nil {
@@ -312,7 +254,7 @@ func TestHistoryFramedHeaderDescriptorLifetime(t *testing.T) {
 }
 
 func TestHistoryFramedHeaderConcurrentReads(t *testing.T) {
-	data := buildStateDomainChangeV7AccessorBytes(t, 512)
+	data := buildStateDomainChangeV13AccessorBytes(t, 512)
 	path := filepath.Join(t.TempDir(), "accessor.kv")
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
@@ -329,7 +271,7 @@ func TestHistoryFramedHeaderConcurrentReads(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 8; j++ {
-				h, err := decodeStateDomainChangeBinaryAccessorV7Header(r, uint64(len(data)))
+				h, err := decodeStateDomainChangeBinaryAccessorV13Header(r, uint64(len(data)))
 				if err != nil || h.keyCount != 512 {
 					t.Error(h.keyCount, err)
 					return

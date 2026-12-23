@@ -39,7 +39,7 @@ func BenchmarkStateHistoryBuildChunkCache(b *testing.B) {
 								b.Fatal(err)
 							}
 						}
-						refs, err := snapshots.BuildDiagnosticStateHistoryTrioWithReadWorkersAndCompressionContext(context.Background(), view, dir, from, to, from, to, "state-domain-change-cache-bench.seg", "auto", etl.Options{}, true, 4, 1)
+						refs, err := snapshots.BuildStateDomainChangeHistorySegmentsFromDBByBlockRangeContext(context.Background(), view, dir, from, to, from, to, "state-domain-change-cache-bench.seg", etl.Options{})
 						if cache != nil {
 							s := cache.Stats()
 							hits += s.Hits
@@ -55,7 +55,7 @@ func BenchmarkStateHistoryBuildChunkCache(b *testing.B) {
 							}
 						}
 						closeErr := release()
-						if err != nil || closeErr != nil || len(refs) != 3 {
+						if err != nil || closeErr != nil || len(refs) != 2 {
 							b.Fatalf("refs=%d err=%v close=%v", len(refs), err, closeErr)
 						}
 					}

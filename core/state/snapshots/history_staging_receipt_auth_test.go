@@ -120,7 +120,7 @@ func TestHistoryStagingReceiptChecksumSuccessCannotHideMalformedSemantics(t *tes
 	// it tests that checksum success cannot contaminate a full proof cache.
 	var ref *SegmentRef
 	for i := range manifest.Segments {
-		if manifest.Segments[i].Kind == SegmentInverted {
+		if manifest.Segments[i].Kind == SegmentAccessor {
 			ref = &manifest.Segments[i]
 		}
 	}
@@ -166,7 +166,7 @@ func TestHistoryStagingReceiptChecksumSuccessCannotHideMalformedSemantics(t *tes
 }
 
 func TestHistoryStagingReceiptRejectsChangedFiles(t *testing.T) {
-	for _, kind := range []SegmentKind{SegmentHistory, SegmentInverted, SegmentAccessor} {
+	for _, kind := range []SegmentKind{SegmentHistory, SegmentAccessor} {
 		for _, mutation := range []string{"tamper", "replace", "missing"} {
 			t.Run(string(kind)+"/"+mutation, func(t *testing.T) {
 				dir, manifest, _, binding := stagingReceiptFixture(t)
@@ -475,12 +475,12 @@ func TestHistoryStagingReceiptRechecksWholeBindingAcrossTrios(t *testing.T) {
 		}
 		ref := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
 			FromTxNum: first, ToTxNum: first + 511, Path: stateDomainChangeHistorySegmentPath(first, first+511)}
-		history, index, accessor, err := writeHistorySegmentFiles(dir, ref, nil, ranges)
+		history, _, accessor, err := writeHistorySegmentFiles(dir, ref, nil, ranges)
 		if err != nil {
 			t.Fatal(err)
 		}
-		segments = append(segments, history, index, accessor)
-		id, err := historyStagingTrioID([3]SegmentRef{history, index, accessor})
+		segments = append(segments, history, accessor)
+		id, err := historyStagingTrioID([3]SegmentRef{history, {}, accessor})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -551,7 +551,7 @@ func TestHistoryStagingReceiptRejectsInvalidMetadata(t *testing.T) {
 }
 
 func TestHistoryStagingReceiptRequiresStrongChecksumForEveryFile(t *testing.T) {
-	for _, kind := range []SegmentKind{SegmentHistory, SegmentInverted, SegmentAccessor} {
+	for _, kind := range []SegmentKind{SegmentHistory, SegmentAccessor} {
 		for _, checksum := range []string{"", "sha256:bad", "size:42"} {
 			t.Run(string(kind)+"/"+checksum, func(t *testing.T) {
 				dir, manifest, _, binding := stagingReceiptFixture(t)

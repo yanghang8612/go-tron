@@ -3,9 +3,9 @@ package snapshots
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,68 +38,28 @@ func (r *compactionMetadataReadCounter) ReadAt(p []byte, off int64) (int, error)
 	return n, err
 }
 
-func TestHistoryCompactionLogicalMetadataAcrossContainers(t *testing.T) {
-	const payloadSize = 2 << 20
-	payload := bytes.Repeat([]byte{7}, payloadSize)
-	for _, format := range []string{"1", "2", "3"} {
-		t.Run(format, func(t *testing.T) {
-			dir := t.TempDir()
-			writer, err := newHistoryCompressedStreamFormat(context.Background(), dir, historyCompressChunkSize, 1, format)
-			if err != nil {
+func TestHistoryCompactionLogicalMetadataRejectsLegacyContainers(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name  string
+		magic string
+	}{
+		{name: "raw_v1_v6", magic: string(stateDomainChangeBinarySegmentMagic[:])},
+		{name: "compressed_block", magic: "gtcblk01"},
+		{name: "reference_container", magic: "GTHREF01"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := make([]byte, 128)
+			copy(raw[:8], tc.magic)
+			rel := tc.name + ".seg"
+			if err := os.WriteFile(filepath.Join(dir, rel), raw, 0o644); err != nil {
 				t.Fatal(err)
 			}
-			defer writer.Abort()
-			if _, err := writer.Write(payload); err != nil {
-				t.Fatal(err)
-			}
-			path := filepath.Join(dir, "test.seg")
-			if _, err := writer.FinishWithMetadataContext(context.Background(), path); err != nil {
-				t.Fatal(err)
-			}
-			encoded, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			reader := &compactionMetadataReadCounter{Reader: bytes.NewReader(encoded)}
-			logical, err := readHistoryCompactionContainerLogicalBytes(reader, uint64(len(encoded)), encoded[:compressedBlockHeaderSize])
-			if err != nil || logical != payloadSize {
-				t.Fatalf("logical=%d err=%v", logical, err)
-			}
-			// The repeated 2 MiB payload requires only a footer/sparse directory
-			// here; table or body scans would substantially exceed this bound.
-			if reader.readBytes > 256 {
-				t.Fatalf("metadata lookup read %d bytes", reader.readBytes)
-			}
-			if len(encoded) >= payloadSize/4 {
-				t.Fatalf("test lacks high compression: %d bytes", len(encoded))
-			}
-			got, err := readHistoryCompactionLogicalBytes(context.Background(), dir, SegmentRef{Path: "test.seg", Size: uint64(len(encoded))})
-			if err != nil || got != logical {
-				t.Fatalf("file metadata=%d err=%v", got, err)
+			_, err := readHistoryCompactionLogicalBytes(context.Background(), dir, SegmentRef{Path: rel, Size: uint64(len(raw))})
+			if err == nil || !strings.Contains(err.Error(), "archive/pre-v1-legacy-cleanup") {
+				t.Fatalf("expected legacy container fail-closed error for %s, got %v", tc.name, err)
 			}
 		})
-	}
-	// An uncompressed body is measured physically, including its fixed header.
-	dir := t.TempDir()
-	raw := append(append([]byte{}, stateDomainChangeBinarySegmentMagic[:]...), payload...)
-	if err := os.WriteFile(filepath.Join(dir, "raw.seg"), raw, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := readHistoryCompactionLogicalBytes(context.Background(), dir, SegmentRef{Path: "raw.seg"}); err != nil || got != uint64(len(raw)) {
-		t.Fatalf("raw logical=%d err=%v", got, err)
-	}
-}
-
-func TestHistoryCompactionLogicalMetadataRejectsBrokenBounds(t *testing.T) {
-	header := make([]byte, compressedBlockHeaderSize)
-	copy(header, compressedBlockMagic)
-	binary.BigEndian.PutUint32(header[8:12], compressedBlockVersion)
-	binary.BigEndian.PutUint32(header[12:16], 128<<10)
-	binary.BigEndian.PutUint64(header[24:32], 1000)
-	binary.BigEndian.PutUint64(header[32:40], 3<<30)
-	binary.BigEndian.PutUint64(header[40:48], compressedBlockHeaderSize)
-	if _, err := readHistoryCompactionContainerLogicalBytes(bytes.NewReader(header), uint64(len(header)), header); err == nil {
-		t.Fatal("accepted table outside physical file")
 	}
 }
 
@@ -110,14 +70,14 @@ func TestBudgetedHistoryCompactionRejectsRealHighlyCompressedValues(t *testing.T
 		change := binaryStateDomainChange(i, i, 1, "delegation")
 		change.PrevExists = true
 		change.Prev = bytes.Repeat([]byte{7}, 1<<20)
-		history, index, accessor, err := writeHistorySegmentFiles(dir, SegmentRef{
+		history, _, accessor, err := writeHistorySegmentFiles(dir, SegmentRef{
 			Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: i, ToTxNum: i,
 			Path: stateDomainChangeHistorySegmentPath(i, i),
 		}, []*rawdb.StateDomainChange{change})
 		if err != nil {
 			t.Fatal(err)
 		}
-		refs = append(refs, history, accessor, index)
+		refs = append(refs, history, accessor)
 	}
 	if err := PublishManifest(dir, NewManifest(1, 2, refs)); err != nil {
 		t.Fatal(err)

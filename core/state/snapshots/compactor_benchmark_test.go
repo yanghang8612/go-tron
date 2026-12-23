@@ -13,15 +13,10 @@ func BenchmarkStateDomainHistoryCompaction(b *testing.B) {
 	benchmarkStateDomainHistoryCompaction(b, benchmarkWriteStateDomainHistorySegment)
 }
 
-func BenchmarkStateDomainCompressedHistoryCompaction(b *testing.B) {
-	benchmarkStateDomainHistoryCompaction(b, benchmarkWriteCompressedStateDomainHistorySegment)
-}
-
-// BenchmarkStateDomainCompressedHistoryCompactionScatteredV6 models mainnet
+// BenchmarkStateDomainCompressedHistoryCompactionScattered models mainnet
 // transaction order: a large source dictionary whose key IDs jump between far
-// apart blocks instead of following lexicographic order. The old V6 merge path
-// repeatedly evicted its 64-block dictionary cache for this workload.
-func BenchmarkStateDomainCompressedHistoryCompactionScatteredV6(b *testing.B) {
+// apart blocks instead of following lexicographic order.
+func BenchmarkStateDomainCompressedHistoryCompactionScattered(b *testing.B) {
 	const recordsPerSegment = 16_384
 	first := benchmarkScatteredStateDomainHistoryChanges(1, recordsPerSegment, "a")
 	second := benchmarkScatteredStateDomainHistoryChanges(recordsPerSegment+1, recordsPerSegment, "b")
@@ -45,7 +40,7 @@ func BenchmarkStateDomainCompressedHistoryCompactionScatteredV6(b *testing.B) {
 			b.Fatal(err)
 		}
 		if !result.Merged {
-			b.Fatal("compaction did not merge scattered V6 benchmark segments")
+			b.Fatal("compaction did not merge scattered V7 benchmark segments")
 		}
 		b.StopTimer()
 		if err := os.RemoveAll(dir); err != nil {
@@ -116,58 +111,21 @@ func benchmarkScatteredStateDomainHistoryChanges(fromTxNum, records uint64, pref
 
 func benchmarkWriteStateDomainHistorySegment(b *testing.B, dir string, fromTxNum, toTxNum uint64, changes []*rawdb.StateDomainChange) []SegmentRef {
 	b.Helper()
-	segRef, idxRef, accessorRef, err := writeStateDomainChangeBinaryFilesWithAccessor(dir, SegmentRef{
-		Dataset:   SegmentDatasetStateDomainChange,
-		Kind:      SegmentHistory,
-		FromTxNum: fromTxNum,
-		ToTxNum:   toTxNum,
-		Path:      filepath.ToSlash(stateDomainChangeHistorySegmentPath(fromTxNum, toTxNum)),
-	}, changes)
-	if err != nil {
-		b.Fatal(err)
-	}
-	return []SegmentRef{segRef, accessorRef, idxRef}
-}
-
-func benchmarkWriteCompressedStateDomainHistorySegment(b *testing.B, dir string, fromTxNum, toTxNum uint64, changes []*rawdb.StateDomainChange) []SegmentRef {
-	b.Helper()
-	segRef, idxRef, accessorRef, err := writeStateDomainChangeBinaryCompressedSegmentFiles(dir, SegmentRef{
-		Dataset:   SegmentDatasetStateDomainChange,
-		Kind:      SegmentHistory,
-		FromTxNum: fromTxNum,
-		ToTxNum:   toTxNum,
-		Path:      filepath.ToSlash(stateDomainChangeHistorySegmentPath(fromTxNum, toTxNum)),
-	}, changes)
-	if err != nil {
-		b.Fatal(err)
-	}
-	return []SegmentRef{segRef, accessorRef, idxRef}
+	return writeV6StateDomainHistorySegmentForTest(b, dir, fromTxNum, toTxNum, changes)
 }
 
 func writeV6StateDomainHistorySegmentForTest(t testing.TB, dir string, fromTxNum, toTxNum uint64, changes []*rawdb.StateDomainChange) []SegmentRef {
 	t.Helper()
-	segmentData, index, accessorData, err := encodeStateDomainChangeBinarySegmentV6(fromTxNum, toTxNum, normalizeStateDomainChangesForBinary(changes))
+	segRef, _, accessorRef, err := writeHistorySegmentFiles(dir, SegmentRef{
+		Dataset:          SegmentDatasetStateDomainChange,
+		Kind:             SegmentHistory,
+		FromTxNum:        fromTxNum,
+		ToTxNum:          toTxNum,
+		AggregationSteps: 1,
+		Path:             filepath.ToSlash(stateDomainChangeHistorySegmentPath(fromTxNum, toTxNum)),
+	}, changes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	indexData, err := encodeStateDomainChangeBinaryIndex(fromTxNum, toTxNum, index)
-	if err != nil {
-		t.Fatal(err)
-	}
-	historyRef := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: fromTxNum, ToTxNum: toTxNum, AggregationSteps: 1, Path: filepath.ToSlash(stateDomainChangeHistorySegmentPath(fromTxNum, toTxNum))}
-	setStateDomainChangeBinaryRefMetadata(&historyRef, segmentData)
-	historyRef.Path = contentAddressedSnapshotPath(historyRef.Path, historyRef.Checksum)
-	accessorRef := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor, FromTxNum: fromTxNum, ToTxNum: toTxNum, AggregationSteps: 1, Path: stateDomainChangeBinaryAccessorPath(historyRef.Path)}
-	setStateDomainChangeBinaryRefMetadata(&accessorRef, accessorData)
-	indexRef := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentInverted, FromTxNum: fromTxNum, ToTxNum: toTxNum, AggregationSteps: 1, Path: stateDomainChangeBinaryIndexPath(historyRef.Path)}
-	setStateDomainChangeBinaryRefMetadata(&indexRef, indexData)
-	for _, output := range []struct {
-		ref  SegmentRef
-		data []byte
-	}{{historyRef, segmentData}, {accessorRef, accessorData}, {indexRef, indexData}} {
-		if err := writeStateDomainChangeBinaryFile(filepath.Join(dir, output.ref.Path), output.data); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return []SegmentRef{historyRef, accessorRef, indexRef}
+	return []SegmentRef{segRef, accessorRef}
 }

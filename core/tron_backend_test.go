@@ -2454,13 +2454,14 @@ func TestJSONRPCReceiptHydratesExternalizedLogsFromEventLogV4(t *testing.T) {
 	bc.currentBlock.Store(block)
 
 	dir := t.TempDir()
-	if _, err := statesnapshots.NewAggregator(dir).BuildEventLogsWithBuildOptions(bc.ChainDB(), 1, 1, statesnapshots.EventLogBuildOptions{Version: statesnapshots.EventLogSegmentV4Version}); err != nil {
+	if _, err := statesnapshots.NewAggregator(dir).BuildEventLogs(bc.ChainDB(), 1, 1); err != nil {
 		t.Fatal(err)
 	}
 	mgr, err := statesnapshots.OpenManager(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 	bc.ChainDB().SetEventLogReader(mgr)
 	raw, ok, err := rawdb.ReadTransactionInfosRawStrict(bc.db, 1)
 	if err != nil || !ok {
@@ -2522,13 +2523,14 @@ func TestTronBackend_GetLogsV3PayloadMatchesCanonicalTwentyByteAddress(t *testin
 	bc.currentBlock.Store(block2)
 
 	dir := t.TempDir()
-	if _, err := statesnapshots.NewAggregator(dir).BuildEventLogsWithBuildOptions(bc.ChainDB(), 1, 1, statesnapshots.EventLogBuildOptions{Version: statesnapshots.EventLogSegmentV4Version}); err != nil {
-		t.Fatalf("BuildEventLogsWithBuildOptions V3: %v", err)
+	if _, err := statesnapshots.NewAggregator(dir).BuildEventLogs(bc.ChainDB(), 1, 1); err != nil {
+		t.Fatalf("BuildEventLogs: %v", err)
 	}
 	mgr, err := statesnapshots.OpenManager(dir)
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 	bc.ChainDB().SetEventLogReader(mgr)
 
 	from, to := uint64(1), uint64(1)

@@ -47,6 +47,7 @@ const (
 	historyKeyClusteredInlineMaxRecords            = 4096
 	historyKeyClusteredInlineMaxBytes              = 2 << 20
 	historyKeyClusteredCompanionInlineOrdinalLimit = 262144
+	stateDomainChangeV7VerificationBufferLimit     = 32 << 20
 )
 
 type historyChronoETLOptionsContextKey struct{}
@@ -84,55 +85,30 @@ func isHistoryKeyClusteredSegmentVersion(version uint32) bool {
 }
 
 func isHistorySelfIndexedFormat(segVersion, accVersion uint32) bool {
-	if segVersion == stateDomainChangeBinaryVersionV6 && isHistoryTxAccessor(accVersion) && isHistoryOffsetAccessor(accVersion) {
-		return true
-	}
 	return segVersion == stateDomainChangeBinaryVersionV7 && isHistoryKeyClusteredAccessor(accVersion)
 }
 
 func historyAccessorSupportsSparse(version uint32) bool {
-	return isHistoryInlineAccessor(version) || isHistoryKeyClusteredAccessor(version)
+	return isHistoryKeyClusteredAccessor(version)
 }
 
 func (h stateDomainChangeBinaryAccessorV6Header) effectiveBlockKeys() uint32 {
 	if h.blockKeys != 0 {
 		return h.blockKeys
 	}
-	if isHistoryKeyClusteredAccessor(h.version) {
-		return stateDomainChangeBinaryAccessorV13BlockKeys
-	}
-	return stateDomainChangeBinaryAccessorV6BlockKeys
+	return stateDomainChangeBinaryAccessorV13BlockKeys
 }
 
 func (h stateDomainChangeBinaryAccessorV6Header) sparseStride() uint64 {
-	if isHistoryKeyClusteredAccessor(h.version) {
-		return historyAccessorV13SparseStride
-	}
-	return historyAccessorSparseStride
+	return historyAccessorV13SparseStride
 }
 
 func (h stateDomainChangeBinaryAccessorV6Header) sparseReadLimit() uint64 {
-	if isHistoryKeyClusteredAccessor(h.version) {
-		return historyAccessorV13DirectoryReadLimit
-	}
-	return historyAccessorDirectoryReadLimit
+	return historyAccessorV13DirectoryReadLimit
 }
 
 func historyAccessorFileEnd(h stateDomainChangeBinaryAccessorV6Header) uint64 {
-	if isHistoryKeyClusteredAccessor(h.version) {
-		return h.headerSize + h.blockDirLen + h.keyDataLen
-	}
-	fileEnd := h.headerSize + h.blockDirLen + h.keyDataLen + h.postingLen
-	if isHistoryOffsetAccessor(h.version) {
-		fileEnd = h.offsetDirectory + ceilDiv(h.recordCount, historyOffsetPageRows)*historyOffsetEntrySize + historyOffsetFooterSize
-		if h.owners != nil {
-			fileEnd = h.owners.fileSize
-		}
-	}
-	if h.txRuns != nil {
-		fileEnd = h.txRuns.endOffset()
-	}
-	return fileEnd
+	return h.headerSize + h.blockDirLen + h.keyDataLen
 }
 
 // historyKeyClusteredPageDirEntry describes one contiguous key-clustered page
@@ -1499,6 +1475,9 @@ func decodeStateDomainChangeBinaryAccessorV13Header(r io.ReaderAt, fileSize uint
 	if binary.BigEndian.Uint32(raw[112:116]) != stateDomainChangeAccessorHeaderCRC(raw[:], version) {
 		return stateDomainChangeBinaryAccessorV6Header{}, errors.New("snapshots: invalid V13 accessor header checksum")
 	}
+	if binary.BigEndian.Uint64(raw[104:112]) != 0 {
+		return stateDomainChangeBinaryAccessorV6Header{}, errors.New("snapshots: V13 accessor must have zero postingLen")
+	}
 	h := stateDomainChangeBinaryAccessorV6Header{
 		version:     version,
 		headerSize:  stateDomainChangeBinaryAccessorV7HeaderSize,
@@ -1510,14 +1489,9 @@ func decodeStateDomainChangeBinaryAccessorV13Header(r io.ReaderAt, fileSize uint
 		blockCount:  binary.BigEndian.Uint64(raw[48:56]),
 		blockDirLen: binary.BigEndian.Uint64(raw[56:64]),
 		keyDataLen:  binary.BigEndian.Uint64(raw[64:72]),
-		postingLen:  binary.BigEndian.Uint64(raw[104:112]),
 		sparseLen:   uint64(binary.BigEndian.Uint32(raw[116:120])),
 	}
 	copy(h.dictionaryDigest[:], raw[72:104])
-
-	if h.postingLen != 0 {
-		return h, errors.New("snapshots: V13 accessor must have zero postingLen")
-	}
 	if h.fromTxNum > h.toTxNum ||
 		h.sparseLen > historyAccessorV13DirectoryReadLimit ||
 		h.sparseLen > h.blockDirLen ||

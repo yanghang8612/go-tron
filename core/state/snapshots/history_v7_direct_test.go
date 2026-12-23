@@ -51,12 +51,12 @@ func TestBuildStateDomainChangeHistoryV7DirectMatchesUpgradedV6(t *testing.T) {
 
 	// Build directly into V7+V13 with forced ETL spill.
 	directDir := t.TempDir()
-	directRes, err := buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextFormat(
+	directRes, err := buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(
 		context.Background(), db, directDir,
 		SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 10, ToTxNum: 15, Path: "history/state-domain-change-10-15.seg"},
 		cfg, etl.Options{TempDir: filepath.Join(directDir, "etl"), BufferLimit: 1},
 		&stateDomainChangeHistoryBlockRange{from: 1, to: 2},
-		"auto",
+		"auto", 0,
 	)
 	if err != nil {
 		t.Fatalf("direct V7 build failed: %v", err)
@@ -88,59 +88,35 @@ func TestBuildStateDomainChangeHistoryV7DirectMatchesUpgradedV6(t *testing.T) {
 	if err := verifyStateDomainChangeBinaryCompanionsAgainstSegment(directDir, segRef, SegmentRef{}, accRef); err != nil {
 		t.Fatalf("verify V7/V13 companion pair: %v", err)
 	}
-
-	// Build a legacy V6 reference from the exact same DB and compare all read APIs.
-	v6Dir := t.TempDir()
-	v6Res, err := buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextFormat(
-		context.Background(), db, v6Dir,
-		SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 10, ToTxNum: 15, Path: "history/state-domain-change-10-15.seg"},
-		cfg, etl.Options{TempDir: filepath.Join(v6Dir, "etl"), BufferLimit: 1},
-		&stateDomainChangeHistoryBlockRange{from: 1, to: 2},
-		"5",
-	)
-	if err != nil {
-		t.Fatalf("legacy V6 build failed: %v", err)
-	}
-
 	if err := PublishManifest(directDir, NewManifest(10, 15, directRes.refs)); err != nil {
-		t.Fatal(err)
-	}
-	if err := PublishManifest(v6Dir, NewManifest(10, 15, v6Res.refs)); err != nil {
 		t.Fatal(err)
 	}
 	directMgr, err := OpenManager(directDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	v6Mgr, err := OpenManager(v6Dir)
-	if err != nil {
-		t.Fatal(err)
-	}
 
-	// Compare chronological scan + txRanges.
+	// Verify chronological scan + txRanges against expected rows.
 	directChrono, directRanges, err := readStateDomainChangeBinarySegmentAndTxRanges(directDir, segRef)
 	if err != nil {
 		t.Fatal(err)
 	}
-	v6Chrono, v6Ranges, err := readStateDomainChangeBinarySegmentAndTxRanges(v6Dir, v6Res.refs[0])
-	if err != nil {
-		t.Fatal(err)
+	if len(directRanges) != 2 || directRanges[0].BlockNum != 1 || directRanges[1].BlockNum != 2 {
+		t.Fatalf("unexpected txRanges: %+v", directRanges)
 	}
-	if !reflect.DeepEqual(directRanges, v6Ranges) {
-		t.Fatalf("txRanges mismatch:\n direct=%+v\n v6=%+v", directRanges, v6Ranges)
-	}
-	if len(directChrono) != len(v6Chrono) {
-		t.Fatalf("chrono length mismatch: direct=%d v6=%d", len(directChrono), len(v6Chrono))
+	wantChrono := append(append([]*rawdb.StateDomainChange(nil), block1...), block2...)
+	if len(directChrono) != len(wantChrono) {
+		t.Fatalf("chrono length mismatch: direct=%d want=%d", len(directChrono), len(wantChrono))
 	}
 	for i := range directChrono {
-		a, b := directChrono[i], v6Chrono[i]
+		a, b := directChrono[i], wantChrono[i]
 		if a.TxNum != b.TxNum || a.FlatDomain != b.FlatDomain || a.Owner != b.Owner || a.Domain != b.Domain ||
 			!bytes.Equal(a.Key, b.Key) || a.PrevExists != b.PrevExists || !bytes.Equal(a.Prev, b.Prev) {
-			t.Fatalf("chrono record %d mismatch:\n direct=%+v\n v6=%+v", i, a, b)
+			t.Fatalf("chrono record %d mismatch:\n direct=%+v\n want=%+v", i, a, b)
 		}
 	}
 
-	// Compare exact key lookup (including same-tx duplicate key).
+	// Verify exact key lookup (including same-tx duplicate key).
 	collectExact := func(m *Manager, flat rawdb.StateFlatDomain, owner common.Address, dom kvdomains.KVDomain, key []byte) []string {
 		var out []string
 		if err := m.IterateStateDomainChangesByKey(10, 15, flat, owner, 0, dom, key, func(ch *rawdb.StateDomainChange) (bool, error) {
@@ -152,26 +128,20 @@ func TestBuildStateDomainChangeHistoryV7DirectMatchesUpgradedV6(t *testing.T) {
 		return out
 	}
 	gotSlot1 := collectExact(directMgr, rawdb.StateFlatDomainKVLatest, ownerA, kvdomains.ContractStorage, []byte{0x00, 0x01})
-	wantSlot1 := collectExact(v6Mgr, rawdb.StateFlatDomainKVLatest, ownerA, kvdomains.ContractStorage, []byte{0x00, 0x01})
-	if !reflect.DeepEqual(gotSlot1, wantSlot1) || len(gotSlot1) != 3 {
-		t.Fatalf("exact key lookup mismatch: got=%v want=%v", gotSlot1, wantSlot1)
+	if !reflect.DeepEqual(gotSlot1, []string{"slot1-old", "slot1-new", "slot1-final"}) {
+		t.Fatalf("exact key lookup mismatch: got=%v", gotSlot1)
 	}
 
-	// Compare prefix lookup.
-	collectPrefix := func(m *Manager) []uint64 {
-		var out []uint64
-		if err := m.IterateStateDomainChangesByPrefix(10, 15, ownerA, 0, kvdomains.ContractStorage, []byte{0x00}, func(ch *rawdb.StateDomainChange) (bool, error) {
-			out = append(out, ch.TxNum)
-			return true, nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		return out
+	// Verify prefix lookup.
+	var gotPrefix []uint64
+	if err := directMgr.IterateStateDomainChangesByPrefix(10, 15, ownerA, 0, kvdomains.ContractStorage, []byte{0x00}, func(ch *rawdb.StateDomainChange) (bool, error) {
+		gotPrefix = append(gotPrefix, ch.TxNum)
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
 	}
-	gotPrefix := collectPrefix(directMgr)
-	wantPrefix := collectPrefix(v6Mgr)
-	if !reflect.DeepEqual(gotPrefix, wantPrefix) {
-		t.Fatalf("prefix lookup mismatch: got=%v want=%v", gotPrefix, wantPrefix)
+	if len(gotPrefix) != 4 {
+		t.Fatalf("prefix lookup mismatch: got=%v", gotPrefix)
 	}
 }
 
@@ -185,12 +155,12 @@ func TestBuildStateDomainChangeHistoryV7DirectEmptySegment(t *testing.T) {
 		t.Fatal("missing state-domain-change registry")
 	}
 	dir := t.TempDir()
-	res, err := buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextFormat(
+	res, err := buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(
 		context.Background(), db, dir,
 		SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 1, ToTxNum: 5, Path: "history/state-domain-change-1-5.seg"},
 		cfg, etl.Options{TempDir: filepath.Join(dir, "etl")},
 		&stateDomainChangeHistoryBlockRange{from: 1, to: 1},
-		"auto",
+		"auto", 0,
 	)
 	if err != nil {
 		t.Fatalf("empty direct V7 build failed: %v", err)
@@ -237,24 +207,24 @@ func TestCompactionDefaultsToV7KeyClustered(t *testing.T) {
 	if !ok {
 		t.Fatal("missing registry")
 	}
-	// Build two legacy V6 segments, then compact with default format (empty/auto):
-	// compaction must emit V7+V13 directly without requiring a V7 source.
-	r1, err := buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextFormat(
+	// Build two V7+V13 segments, then compact:
+	// compaction merges them via k-way streaming merge into V7+V13.
+	r1, err := buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(
 		context.Background(), db, dir,
 		SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 1, ToTxNum: 2, Path: "history/state-domain-change-1-2.seg"},
 		cfg, etl.Options{TempDir: filepath.Join(dir, "etl")},
 		&stateDomainChangeHistoryBlockRange{from: 1, to: 1},
-		"5",
+		"auto", 0,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r2, err := buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextFormat(
+	r2, err := buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(
 		context.Background(), db, dir,
 		SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 3, ToTxNum: 4, Path: "history/state-domain-change-3-4.seg"},
 		cfg, etl.Options{TempDir: filepath.Join(dir, "etl")},
 		&stateDomainChangeHistoryBlockRange{from: 2, to: 2},
-		"5",
+		"auto", 0,
 	)
 	if err != nil {
 		t.Fatal(err)

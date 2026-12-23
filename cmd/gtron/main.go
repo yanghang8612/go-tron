@@ -1004,10 +1004,6 @@ func gtron(ctx *cli.Context) error {
 		return err
 	}
 	snapshotETL = applyRuntimeSnapshotETLDefaults(snapshotETL)
-	historyCompressionFormat, err := applyRuntimeHistoryCompression(ctx)
-	if err != nil {
-		return err
-	}
 	historyCatchupMode, err := runtimeHistoryCatchupMode(ctx)
 	if err != nil {
 		return err
@@ -1026,7 +1022,7 @@ func gtron(ctx *cli.Context) error {
 	}
 	nodeLog.Info("History pipeline configured",
 		"catchup", historyCatchupMode,
-		"compression", historyCompressionFormat,
+		"format", "v7+v13",
 		"blockDedup", ctx.Bool(historyBlockDedupFlag.Name),
 		"crossDedup", ctx.Bool(historyCrossBlockDedupFlag.Name),
 		"chunkCache", historyReads.ChunkCache)
@@ -1848,7 +1844,6 @@ func gtron(ctx *cli.Context) error {
 		// Keep it offline; the separately fenced bounded posting worker remains
 		// controlled by postingPrune below.
 		var fullIndexPrune statepruning.StateChangeIndexPruneFunc
-		statesnapshots.SetOmitV12HistoryIndex(true)
 		steadyMinBlocks, steadyMinTxNums := steadyColdHistoryMinBatch(prunePolicy.HistoryWindow)
 		domainLifecycle = statepruning.NewSnapshotLifecycle(newDomainPrunerChainSource(bc, syncService), statepruning.SnapshotLifecycleConfig{
 			Snapshot: statesnapshots.Config{
@@ -1863,7 +1858,6 @@ func gtron(ctx *cli.Context) error {
 				HistoryCatchupMode:          historyCatchupMode,
 				HistorySharedReadWorkers:    historyReads.Workers,
 				HistorySharedChunkCache:     historyReads.ChunkCache,
-				HistoryReferenceContainer:   historyReads.ReferenceContainer,
 				HistoryReadResourceProbe:    historyResources.sharedReadResources,
 				HistoryLoadProbe:            historyLoadProbe,
 				HistoryRecoveryLoadProbe:    historyResources.postingPressure,
@@ -1879,12 +1873,9 @@ func gtron(ctx *cli.Context) error {
 				MaxCompactionPasses:         1,
 				BuildSectionBlooms:          buildDerivedSnapshots,
 				BuildBalanceTraces:          buildDerivedSnapshots,
-				BuildEventLogs:             buildEventLogSnapshots,
-				CompactEventLogs:           buildEventLogSnapshots && ctx.Bool(snapshotCompactEventLogsFlag.Name),
-				UpgradeHistoryAccessorsV12: true,
-				OmitV12HistoryIndex:        true,
-				UpgradeHistoryV7:           true,
-				EventLogTxHashResolver:     statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()),
+				BuildEventLogs:              buildEventLogSnapshots,
+				CompactEventLogs:            buildEventLogSnapshots && ctx.Bool(snapshotCompactEventLogsFlag.Name),
+				EventLogTxHashResolver:      statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()),
 				ColdChainVerificationCache:  chainFreezerVerificationCache,
 				CatalogSigningKey:           snapshotCatalogSigningKey,
 				CatalogChain:                snapshotCatalogChain,
