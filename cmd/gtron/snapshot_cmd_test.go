@@ -4113,7 +4113,7 @@ func TestStageA_CLILockingRestoreAndPebbleHistoryStore(t *testing.T) {
 	}
 
 	// Hold the shared snapshot migration lock; mutating compact-event-logs,
-	// prune-v12-indexes, restore-v12-indexes, and upgrade-routing-v2 must all fail,
+	// prune-v12-indexes, and restore-v12-indexes must all fail,
 	// while dry-runs succeed.
 	migLock := flock.New(filepath.Join(snapDir, ".history-reference-migration.lock"))
 	locked, err := migLock.TryLock()

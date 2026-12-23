@@ -99,25 +99,12 @@ type hashedRoutingHeader struct {
 	rows, pages, directories, from, to uint64
 }
 
-func (h hashedRoutingHeader) metadataBytes() uint64 {
-	return hashedRoutingHeaderBytes + uint64(h.sources)*32 + h.directories*hashedRoutingDirectoryEntryBytes
-}
-
-func (h hashedRoutingHeader) fileBytes() uint64 {
-	return h.metadataBytes() + (h.directories+h.pages)*hashedRoutingPageBytes
-}
-
 type hashedRoutingMetadata struct {
 	header      hashedRoutingHeader
 	raw         []byte
 	sources     [][32]byte
 	sourceIndex map[[32]byte]uint16
 	compact     *compactRoutingMetadata
-}
-
-func (m *hashedRoutingMetadata) rootEntry(i uint64) []byte {
-	off := hashedRoutingHeaderBytes + uint64(m.header.sources)*32 + i*hashedRoutingDirectoryEntryBytes
-	return m.raw[off : off+hashedRoutingDirectoryEntryBytes]
 }
 
 type hashedRoutingMetadataCacheEntry struct {
@@ -758,56 +745,17 @@ func (f *hashedRoutingFamily) open(ctx context.Context, dir string, ref SegmentR
 	if _, err = r.ReadAt(header[:], 0); err != nil {
 		return nil, err
 	}
-	if f.compactMagic != ([8]byte{}) && bytes.Equal(header[:8], f.compactMagic[:]) {
-		ch, err := decodeCompactRoutingHeader(header[:], f.compactMagic, ref, f.corruptErr)
-		if err != nil {
-			return nil, err
-		}
-		raw := make([]byte, ch.metadataBytes())
-		if _, err = r.ReadAt(raw, 0); err != nil {
-			return nil, err
-		}
-		digest := sha256.Sum256(raw)
-		if fmt.Sprintf("sha256:%x", digest) != ref.LookupRoot {
-			return nil, f.corruptErr
-		}
-		if err = contextError(ctx); err != nil {
-			return nil, err
-		}
-		var meta *hashedRoutingMetadata
-		if f.metadataCache != nil {
-			meta = f.metadataCache.get(digest)
-		}
-		if meta == nil {
-			cm, err := decodeCompactRoutingMetadata(raw, ch, f.corruptErr)
-			if err != nil {
-				return nil, err
-			}
-			meta = &hashedRoutingMetadata{
-				header: hashedRoutingHeader{
-					sources:     ch.sources,
-					rows:        ch.rows,
-					pages:       ch.pages,
-					directories: ch.directories,
-					from:        ch.from,
-					to:          ch.to,
-				},
-				raw:         raw,
-				sources:     cm.sources,
-				sourceIndex: cm.sourceIndex,
-				compact:     cm,
-			}
-			if f.metadataCache != nil {
-				f.metadataCache.put(digest, meta, len(raw)+len(meta.sourceIndex)*128)
-			}
-		}
-		return &hashedRoutingReader{family: f, file: file, metadata: meta}, nil
+	if bytes.Equal(header[:8], f.magic[:]) {
+		return nil, errors.New("snapshots: legacy hashed routing format is unsupported in v1.0 (upgrade with tag archive/pre-v1-legacy-cleanup)")
 	}
-	h, err := f.decodeHeader(header[:], ref)
+	if f.compactMagic == ([8]byte{}) || !bytes.Equal(header[:8], f.compactMagic[:]) {
+		return nil, f.corruptErr
+	}
+	ch, err := decodeCompactRoutingHeader(header[:], f.compactMagic, ref, f.corruptErr)
 	if err != nil {
 		return nil, err
 	}
-	raw := make([]byte, h.metadataBytes())
+	raw := make([]byte, ch.metadataBytes())
 	if _, err = r.ReadAt(raw, 0); err != nil {
 		return nil, err
 	}
@@ -823,69 +771,29 @@ func (f *hashedRoutingFamily) open(ctx context.Context, dir string, ref SegmentR
 		meta = f.metadataCache.get(digest)
 	}
 	if meta == nil {
-		meta, err = f.decodeMetadata(raw, h)
+		cm, err := decodeCompactRoutingMetadata(raw, ch, f.corruptErr)
 		if err != nil {
 			return nil, err
+		}
+		meta = &hashedRoutingMetadata{
+			header: hashedRoutingHeader{
+				sources:     ch.sources,
+				rows:        ch.rows,
+				pages:       ch.pages,
+				directories: ch.directories,
+				from:        ch.from,
+				to:          ch.to,
+			},
+			raw:         raw,
+			sources:     cm.sources,
+			sourceIndex: cm.sourceIndex,
+			compact:     cm,
 		}
 		if f.metadataCache != nil {
 			f.metadataCache.put(digest, meta, len(raw)+len(meta.sourceIndex)*128)
 		}
 	}
 	return &hashedRoutingReader{family: f, file: file, metadata: meta}, nil
-}
-
-func (f *hashedRoutingFamily) decodeHeader(raw []byte, ref SegmentRef) (h hashedRoutingHeader, err error) {
-	if len(raw) != hashedRoutingHeaderBytes || !bytes.Equal(raw[:8], f.magic[:]) || binary.BigEndian.Uint32(raw[8:12]) != 1 || !bytes.Equal(raw[56:64], make([]byte, 8)) {
-		return h, f.corruptErr
-	}
-	h = hashedRoutingHeader{
-		sources:     binary.BigEndian.Uint32(raw[12:16]),
-		rows:        binary.BigEndian.Uint64(raw[16:24]),
-		pages:       binary.BigEndian.Uint64(raw[24:32]),
-		directories: binary.BigEndian.Uint64(raw[32:40]),
-		from:        binary.BigEndian.Uint64(raw[40:48]),
-		to:          binary.BigEndian.Uint64(raw[48:56]),
-	}
-	if h.sources == 0 || h.sources > hashedRoutingShardMaxSources || h.rows > hashedRoutingMaxRows ||
-		h.pages != ceilDiv(h.rows, hashedRoutingPageRecords) ||
-		h.directories != ceilDiv(h.pages, hashedRoutingDirectoryEntries) ||
-		h.metadataBytes() > hashedRoutingMaxMetadataBytes ||
-		h.fileBytes() > hashedRoutingMaxFileBytes ||
-		h.fileBytes() != ref.Size ||
-		h.rows != ref.Rows || h.from != ref.FromTxNum || h.to != ref.ToTxNum || h.to < h.from {
-		return h, f.corruptErr
-	}
-	return h, nil
-}
-
-func (f *hashedRoutingFamily) decodeMetadata(raw []byte, h hashedRoutingHeader) (*hashedRoutingMetadata, error) {
-	if uint64(len(raw)) != h.metadataBytes() {
-		return nil, f.corruptErr
-	}
-	m := &hashedRoutingMetadata{
-		header:      h,
-		raw:         raw,
-		sources:     make([][32]byte, h.sources),
-		sourceIndex: make(map[[32]byte]uint16, h.sources),
-	}
-	for i := uint32(0); i < h.sources; i++ {
-		var id [32]byte
-		copy(id[:], raw[hashedRoutingHeaderBytes+int(i)*32:])
-		if _, exists := m.sourceIndex[id]; exists {
-			return nil, f.corruptErr
-		}
-		m.sources[i] = id
-		m.sourceIndex[id] = uint16(i)
-	}
-	var previous []byte
-	for i := uint64(0); i < h.directories; i++ {
-		entry := m.rootEntry(i)
-		if previous != nil && bytes.Compare(previous, entry[:hashedRoutingKeyHashBytes]) >= 0 {
-			return nil, f.corruptErr
-		}
-		previous = entry[:hashedRoutingKeyHashBytes]
-	}
-	return m, nil
 }
 
 func (r *hashedRoutingReader) Close() error {
@@ -910,103 +818,23 @@ func hashedRoutingValidBucketMask(sources uint32) uint64 {
 	return (uint64(1) << buckets) - 1
 }
 
-func validateHashedRoutingDirectoryPage(meta *hashedRoutingMetadata, index uint64, page []byte, corruptErr error) error {
-	h := meta.header
-	if index >= h.directories || len(page) != hashedRoutingPageBytes {
-		return corruptErr
-	}
-	expected := meta.rootEntry(index)
-	sum := sha256.Sum256(page)
-	if !bytes.Equal(sum[:], expected[hashedRoutingKeyHashBytes:]) || !bytes.Equal(page[:hashedRoutingKeyHashBytes], expected[:hashedRoutingKeyHashBytes]) {
-		return corruptErr
-	}
-	n := min(uint64(hashedRoutingDirectoryEntries), h.pages-index*hashedRoutingDirectoryEntries)
-	var previous []byte
-	for i := uint64(0); i < n; i++ {
-		key := page[i*hashedRoutingDirectoryEntryBytes : i*hashedRoutingDirectoryEntryBytes+hashedRoutingKeyHashBytes]
-		if previous != nil && bytes.Compare(previous, key) >= 0 {
-			return corruptErr
-		}
-		previous = key
-	}
-	if !allZeroRoutingBytes(page[n*hashedRoutingDirectoryEntryBytes:]) || index+1 < h.directories && bytes.Compare(previous, meta.rootEntry(index + 1)[:hashedRoutingKeyHashBytes]) >= 0 {
-		return corruptErr
-	}
-	return nil
-}
-
-func validateHashedRoutingDataPage(meta *hashedRoutingMetadata, dir []byte, index uint64, page []byte, corruptErr error) error {
-	h := meta.header
-	if index >= h.pages || len(page) != hashedRoutingPageBytes {
-		return corruptErr
-	}
-	pos := (index % hashedRoutingDirectoryEntries) * hashedRoutingDirectoryEntryBytes
-	entry := dir[pos : pos+hashedRoutingDirectoryEntryBytes]
-	sum := sha256.Sum256(page)
-	if !bytes.Equal(sum[:], entry[hashedRoutingKeyHashBytes:]) || !bytes.Equal(page[:hashedRoutingKeyHashBytes], entry[:hashedRoutingKeyHashBytes]) {
-		return corruptErr
-	}
-	n := min(uint64(hashedRoutingPageRecords), h.rows-index*hashedRoutingPageRecords)
-	validMask := hashedRoutingValidBucketMask(h.sources)
-	var previous []byte
-	for i := uint64(0); i < n; i++ {
-		record := page[i*hashedRoutingRecordBytes : (i+1)*hashedRoutingRecordBytes]
-		if previous != nil && bytes.Compare(previous, record[:hashedRoutingKeyHashBytes]) >= 0 {
-			return corruptErr
-		}
-		bound := binary.BigEndian.Uint64(record[hashedRoutingKeyHashBytes : hashedRoutingKeyHashBytes+8])
-		mask := binary.BigEndian.Uint64(record[hashedRoutingKeyHashBytes+8 : hashedRoutingRecordBytes])
-		if bound > h.to || mask == 0 || (mask&^validMask) != 0 {
-			return corruptErr
-		}
-		previous = record[:hashedRoutingKeyHashBytes]
-	}
-	if !allZeroRoutingBytes(page[n*hashedRoutingRecordBytes:]) {
-		return corruptErr
-	}
-	if index+1 < h.pages {
-		var next []byte
-		if (index+1)%hashedRoutingDirectoryEntries == 0 {
-			next = meta.rootEntry((index + 1) / hashedRoutingDirectoryEntries)[:hashedRoutingKeyHashBytes]
-		} else {
-			next = dir[pos+hashedRoutingDirectoryEntryBytes : pos+hashedRoutingDirectoryEntryBytes+hashedRoutingKeyHashBytes]
-		}
-		if bytes.Compare(previous, next) >= 0 {
-			return corruptErr
-		}
-	}
-	return nil
-}
-
 func (r *hashedRoutingReader) directory(ctx context.Context, index uint64) ([]byte, error) {
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
-	h := r.metadata.header
-	if index >= h.directories {
+	cm := r.metadata.compact
+	if cm == nil || index >= cm.header.directories {
 		return nil, r.family.corruptErr
 	}
 	if page := findAccountRoutingPage(r.directories, index); page != nil {
 		return page, nil
 	}
-	if cm := r.metadata.compact; cm != nil {
-		page := make([]byte, compactRoutingDirPageBytes)
-		off := cm.header.dirOffset() + index*compactRoutingDirPageBytes
-		if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
-			return nil, err
-		}
-		if err := validateCompactRoutingDirectoryPage(cm, index, page, r.family.corruptErr); err != nil {
-			return nil, err
-		}
-		cacheAccountRoutingPage(&r.directories, index, page)
-		return page, nil
-	}
-	page := make([]byte, hashedRoutingPageBytes)
-	off := h.metadataBytes() + index*hashedRoutingPageBytes
+	page := make([]byte, compactRoutingDirPageBytes)
+	off := cm.header.dirOffset() + index*compactRoutingDirPageBytes
 	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
 		return nil, err
 	}
-	if err := validateHashedRoutingDirectoryPage(r.metadata, index, page, r.family.corruptErr); err != nil {
+	if err := validateCompactRoutingDirectoryPage(cm, index, page, r.family.corruptErr); err != nil {
 		return nil, err
 	}
 	cacheAccountRoutingPage(&r.directories, index, page)
@@ -1021,51 +849,32 @@ func (r *hashedRoutingReader) pageWithDir(ctx context.Context, index uint64, dir
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
-	h := r.metadata.header
-	if index >= h.pages {
+	cm := r.metadata.compact
+	if cm == nil || index >= cm.header.pages {
 		return nil, r.family.corruptErr
 	}
 	if page := findAccountRoutingPage(r.pages, index); page != nil {
 		return page, nil
 	}
-	if cm := r.metadata.compact; cm != nil {
-		if len(dir) != compactRoutingDirPageBytes {
-			var err error
-			dir, err = r.directory(ctx, index/compactRoutingDirEntries)
-			if err != nil {
-				return nil, err
-			}
-		}
-		entry := parseCompactRoutingDirEntry(dir, int(index%compactRoutingDirEntries))
-		stored := make([]byte, entry.compLen)
-		off := cm.header.dataOffset() + entry.dataRelOff
-		if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(stored, int64(off)); err != nil {
-			return nil, err
-		}
-		raw, err := decodeAndValidateCompactRoutingDataPage(cm, dir, index, stored, r.family.corruptErr)
-		if err != nil {
-			return nil, err
-		}
-		cacheAccountRoutingPage(&r.pages, index, raw)
-		return raw, nil
-	}
-	if len(dir) != hashedRoutingPageBytes {
+	if len(dir) != compactRoutingDirPageBytes {
 		var err error
-		dir, err = r.directory(ctx, index/hashedRoutingDirectoryEntries)
+		dir, err = r.directory(ctx, index/compactRoutingDirEntries)
 		if err != nil {
 			return nil, err
 		}
 	}
-	page := make([]byte, hashedRoutingPageBytes)
-	off := h.metadataBytes() + h.directories*hashedRoutingPageBytes + index*hashedRoutingPageBytes
-	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
+	entry := parseCompactRoutingDirEntry(dir, int(index%compactRoutingDirEntries))
+	stored := make([]byte, entry.compLen)
+	off := cm.header.dataOffset() + entry.dataRelOff
+	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(stored, int64(off)); err != nil {
 		return nil, err
 	}
-	if err := validateHashedRoutingDataPage(r.metadata, dir, index, page, r.family.corruptErr); err != nil {
+	raw, err := decodeAndValidateCompactRoutingDataPage(cm, dir, index, stored, r.family.corruptErr)
+	if err != nil {
 		return nil, err
 	}
-	cacheAccountRoutingPage(&r.pages, index, page)
-	return page, nil
+	cacheAccountRoutingPage(&r.pages, index, raw)
+	return raw, nil
 }
 
 func lookupHashedRoutingInMetaAndPagesWithDir(
@@ -1079,48 +888,10 @@ func lookupHashedRoutingInMetaAndPagesWithDir(
 	if err := contextError(ctx); err != nil {
 		return 0, 0, false, err
 	}
-	if cm := meta.compact; cm != nil {
-		return lookupCompactRoutingInMetaAndPagesWithDir(ctx, cm, getDir, getPageWithDir, hashedRoutingKeyHash64(keyHash), corruptErr)
-	}
-	h := meta.header
-	if h.rows == 0 {
-		return 0, 0, false, nil
-	}
-	key := keyHash[:]
-	pos := sort.Search(int(h.directories), func(i int) bool {
-		return bytes.Compare(meta.rootEntry(uint64(i))[:hashedRoutingKeyHashBytes], key) > 0
-	})
-	if pos == 0 {
-		return 0, 0, false, nil
-	}
-	dirIndex := uint64(pos - 1)
-	dir, err := getDir(ctx, dirIndex)
-	if err != nil {
-		return 0, 0, false, err
-	}
-	n := int(min(uint64(hashedRoutingDirectoryEntries), h.pages-dirIndex*hashedRoutingDirectoryEntries))
-	pos = sort.Search(n, func(i int) bool {
-		return bytes.Compare(dir[i*hashedRoutingDirectoryEntryBytes:i*hashedRoutingDirectoryEntryBytes+hashedRoutingKeyHashBytes], key) > 0
-	})
-	if pos == 0 {
+	if meta == nil || meta.compact == nil {
 		return 0, 0, false, corruptErr
 	}
-	pageIndex := dirIndex*hashedRoutingDirectoryEntries + uint64(pos-1)
-	page, err := getPageWithDir(ctx, pageIndex, dir)
-	if err != nil {
-		return 0, 0, false, err
-	}
-	n = int(min(uint64(hashedRoutingPageRecords), h.rows-pageIndex*hashedRoutingPageRecords))
-	pos = sort.Search(n, func(i int) bool {
-		return bytes.Compare(page[i*hashedRoutingRecordBytes:i*hashedRoutingRecordBytes+hashedRoutingKeyHashBytes], key) >= 0
-	})
-	if pos == n || !bytes.Equal(page[pos*hashedRoutingRecordBytes:pos*hashedRoutingRecordBytes+hashedRoutingKeyHashBytes], key) {
-		return 0, 0, false, nil
-	}
-	off := pos * hashedRoutingRecordBytes
-	bound := binary.BigEndian.Uint64(page[off+hashedRoutingKeyHashBytes : off+hashedRoutingKeyHashBytes+8])
-	mask := binary.BigEndian.Uint64(page[off+hashedRoutingKeyHashBytes+8 : off+hashedRoutingRecordBytes])
-	return bound, mask, true, nil
+	return lookupCompactRoutingInMetaAndPagesWithDir(ctx, meta.compact, getDir, getPageWithDir, hashedRoutingKeyHash64(keyHash), corruptErr)
 }
 
 func (r *hashedRoutingReader) lookup(ctx context.Context, keyHash [hashedRoutingKeyHashBytes]byte) (uint64, uint64, bool, error) {
@@ -1136,113 +907,32 @@ type hashedRoutingIterator struct {
 }
 
 func (i *hashedRoutingIterator) next(ctx context.Context) (key [hashedRoutingKeyHashBytes]byte, bound, mask uint64, ok bool, err error) {
-	if i.row >= i.reader.metadata.header.rows {
+	cm := i.reader.metadata.compact
+	if cm == nil {
+		return key, 0, 0, false, i.reader.family.corruptErr
+	}
+	if i.row >= cm.header.rows {
 		return key, 0, 0, false, nil
 	}
-	if cm := i.reader.metadata.compact; cm != nil {
-		pageIdx := i.row / compactRoutingPageRecords
-		within := int(i.row % compactRoutingPageRecords)
-		if !i.compactInit || pageIdx != i.compactPage {
-			raw, err := i.reader.page(ctx, pageIdx)
-			if err != nil {
-				return key, 0, 0, false, err
-			}
-			n := int(min(uint64(compactRoutingPageRecords), cm.header.rows-pageIdx*compactRoutingPageRecords))
-			if err := decodeCompactRoutingRawPageAll(cm, raw, n, &i.compactRows); err != nil {
-				return key, 0, 0, false, i.reader.family.corruptErr
-			}
-			i.compactPage = pageIdx
-			i.compactInit = true
+	pageIdx := i.row / compactRoutingPageRecords
+	within := int(i.row % compactRoutingPageRecords)
+	if !i.compactInit || pageIdx != i.compactPage {
+		raw, err := i.reader.page(ctx, pageIdx)
+		if err != nil {
+			return key, 0, 0, false, err
 		}
-		binary.BigEndian.PutUint64(key[:8], i.compactRows.hashes[within])
-		bound = cm.sourceToTx[i.compactRows.srcIdxs[within]]
-		mask = i.compactRows.masks[within]
-		i.row++
-		return key, bound, mask, true, nil
+		n := int(min(uint64(compactRoutingPageRecords), cm.header.rows-pageIdx*compactRoutingPageRecords))
+		if err := decodeCompactRoutingRawPageAll(cm, raw, n, &i.compactRows); err != nil {
+			return key, 0, 0, false, i.reader.family.corruptErr
+		}
+		i.compactPage = pageIdx
+		i.compactInit = true
 	}
-	page, err := i.reader.page(ctx, i.row/hashedRoutingPageRecords)
-	if err != nil {
-		return key, 0, 0, false, err
-	}
-	off := (i.row % hashedRoutingPageRecords) * hashedRoutingRecordBytes
-	copy(key[:], page[off:off+hashedRoutingKeyHashBytes])
-	bound = binary.BigEndian.Uint64(page[off+hashedRoutingKeyHashBytes : off+hashedRoutingKeyHashBytes+8])
-	mask = binary.BigEndian.Uint64(page[off+hashedRoutingKeyHashBytes+8 : off+hashedRoutingRecordBytes])
+	binary.BigEndian.PutUint64(key[:8], i.compactRows.hashes[within])
+	bound = cm.sourceToTx[i.compactRows.srcIdxs[within]]
+	mask = i.compactRows.masks[within]
 	i.row++
 	return key, bound, mask, true, nil
-}
-
-type hashedRoutingPageWriter struct {
-	corruptErr            error
-	data, directories     *bufio.Writer
-	page, directory       [hashedRoutingPageBytes]byte
-	rows, pages, dirPages uint64
-	dirEntries            int
-	roots                 []byte
-	previous              [hashedRoutingKeyHashBytes]byte
-	havePrevious          bool
-	maxTx                 uint64
-}
-
-func (w *hashedRoutingPageWriter) put(key [hashedRoutingKeyHashBytes]byte, bound, mask uint64) error {
-	if w.rows >= hashedRoutingMaxRows || mask == 0 || (w.havePrevious && bytes.Compare(w.previous[:], key[:]) >= 0) {
-		return w.corruptErr
-	}
-	pos := (w.rows % hashedRoutingPageRecords) * hashedRoutingRecordBytes
-	copy(w.page[pos:pos+hashedRoutingKeyHashBytes], key[:])
-	binary.BigEndian.PutUint64(w.page[pos+hashedRoutingKeyHashBytes:pos+hashedRoutingKeyHashBytes+8], min(bound, w.maxTx))
-	binary.BigEndian.PutUint64(w.page[pos+hashedRoutingKeyHashBytes+8:pos+hashedRoutingRecordBytes], mask)
-	w.previous = key
-	w.havePrevious = true
-	w.rows++
-	if w.rows%hashedRoutingPageRecords == 0 {
-		return w.flushPage()
-	}
-	return nil
-}
-
-func (w *hashedRoutingPageWriter) flushPage() error {
-	if _, err := w.data.Write(w.page[:]); err != nil {
-		return err
-	}
-	sum := sha256.Sum256(w.page[:])
-	off := w.dirEntries * hashedRoutingDirectoryEntryBytes
-	copy(w.directory[off:off+hashedRoutingKeyHashBytes], w.page[:hashedRoutingKeyHashBytes])
-	copy(w.directory[off+hashedRoutingKeyHashBytes:off+hashedRoutingDirectoryEntryBytes], sum[:])
-	w.dirEntries++
-	w.pages++
-	clear(w.page[:])
-	if w.dirEntries == hashedRoutingDirectoryEntries {
-		return w.flushDirectory()
-	}
-	return nil
-}
-
-func (w *hashedRoutingPageWriter) flushDirectory() error {
-	if _, err := w.directories.Write(w.directory[:]); err != nil {
-		return err
-	}
-	sum := sha256.Sum256(w.directory[:])
-	w.roots = append(w.roots, w.directory[:hashedRoutingKeyHashBytes]...)
-	w.roots = append(w.roots, sum[:]...)
-	w.dirPages++
-	w.dirEntries = 0
-	clear(w.directory[:])
-	return nil
-}
-
-func (w *hashedRoutingPageWriter) finish() error {
-	if w.rows%hashedRoutingPageRecords != 0 {
-		if err := w.flushPage(); err != nil {
-			return err
-		}
-	}
-	if w.dirEntries > 0 {
-		if err := w.flushDirectory(); err != nil {
-			return err
-		}
-	}
-	return errors.Join(w.data.Flush(), w.directories.Flush())
 }
 
 type hashedRoutingMerge struct {
@@ -1858,18 +1548,7 @@ func (f *hashedRoutingFamily) buildShard(
 	from, to := ^uint64(0), uint64(0)
 	if appendOnly {
 		ids = append([][32]byte(nil), old.metadata.sources...)
-		if old.metadata.compact != nil {
-			sourceToTx = append([]uint64(nil), old.metadata.compact.sourceToTx...)
-		} else {
-			toTxByID := make(map[[32]byte]uint64, len(windowSources))
-			for _, s := range windowSources {
-				toTxByID[s.pairID] = s.history.ToTxNum
-			}
-			sourceToTx = make([]uint64, len(ids))
-			for i, id := range ids {
-				sourceToTx[i] = toTxByID[id]
-			}
-		}
+		sourceToTx = append([]uint64(nil), old.metadata.compact.sourceToTx...)
 		mergeOld = old
 		from = old.metadata.header.from
 		to = old.metadata.header.to
@@ -2090,43 +1769,15 @@ func (f *hashedRoutingFamily) buildShard(
 	}
 	defer func() { directory.Close(); os.Remove(directory.Name()) }()
 
-	useCompact := f.compactMagic != ([8]byte{}) && (compactRoutingV2EnabledForContext(ctx) || (mergeOld != nil && mergeOld.metadata.compact != nil))
-	if useCompact {
-		pw := newCompactRoutingPageWriter(uint32(len(ids)), bufio.NewWriterSize(data, 1<<20), bufio.NewWriterSize(directory, 64<<10), f.corruptErr)
-		cw := &compactRoutingCollapsingWriter{pw: pw, resolver: newCompactRoutingBoundResolver(sourceToTx)}
-		merge := &hashedRoutingMerge{
-			ctx:        ctx,
-			corruptErr: f.corruptErr,
-			emit: func(key [hashedRoutingKeyHashBytes]byte, bound, mask uint64) error {
-				return cw.put(hashedRoutingKeyHash64(key), min(bound, to), mask)
-			},
-		}
-		if mergeOld != nil {
-			merge.old = &hashedRoutingIterator{reader: mergeOld}
-		}
-		if _, err = loadHistoryETLContext(ctx, collector, merge); err != nil {
-			return ref, false, err
-		}
-		if err = merge.finish(); err != nil {
-			return ref, false, err
-		}
-		if err = cw.finish(); err != nil {
-			return ref, false, err
-		}
-		ref, err = finalizeCompactRoutingFile(ctx, dir, f.kind, f.fileStem, f.compactMagic, ids, sourceToTx, from, to, pw, directory, data, f.corruptErr)
-		if err != nil {
-			return SegmentRef{}, false, err
-		}
-		return ref, true, nil
+	pw := newCompactRoutingPageWriter(uint32(len(ids)), bufio.NewWriterSize(data, 1<<20), bufio.NewWriterSize(directory, 64<<10), f.corruptErr)
+	cw := &compactRoutingCollapsingWriter{pw: pw, resolver: newCompactRoutingBoundResolver(sourceToTx)}
+	merge := &hashedRoutingMerge{
+		ctx:        ctx,
+		corruptErr: f.corruptErr,
+		emit: func(key [hashedRoutingKeyHashBytes]byte, bound, mask uint64) error {
+			return cw.put(hashedRoutingKeyHash64(key), min(bound, to), mask)
+		},
 	}
-
-	w := &hashedRoutingPageWriter{
-		corruptErr:  f.corruptErr,
-		data:        bufio.NewWriterSize(data, 1<<20),
-		directories: bufio.NewWriterSize(directory, 64<<10),
-		maxTx:       to,
-	}
-	merge := &hashedRoutingMerge{ctx: ctx, corruptErr: f.corruptErr, emit: w.put}
 	if mergeOld != nil {
 		merge.old = &hashedRoutingIterator{reader: mergeOld}
 	}
@@ -2136,86 +1787,12 @@ func (f *hashedRoutingFamily) buildShard(
 	if err = merge.finish(); err != nil {
 		return ref, false, err
 	}
-	if err = w.finish(); err != nil {
+	if err = cw.finish(); err != nil {
 		return ref, false, err
 	}
-	h := hashedRoutingHeader{
-		sources:     uint32(len(ids)),
-		rows:        w.rows,
-		pages:       w.pages,
-		directories: w.dirPages,
-		from:        from,
-		to:          to,
-	}
-	if h.metadataBytes() > hashedRoutingMaxMetadataBytes || h.fileBytes() > hashedRoutingMaxFileBytes {
-		return ref, false, nil
-	}
-	metadata := make([]byte, hashedRoutingHeaderBytes)
-	copy(metadata, f.magic[:])
-	binary.BigEndian.PutUint32(metadata[8:], 1)
-	binary.BigEndian.PutUint32(metadata[12:], h.sources)
-	binary.BigEndian.PutUint64(metadata[16:], h.rows)
-	binary.BigEndian.PutUint64(metadata[24:], h.pages)
-	binary.BigEndian.PutUint64(metadata[32:], h.directories)
-	binary.BigEndian.PutUint64(metadata[40:], h.from)
-	binary.BigEndian.PutUint64(metadata[48:], h.to)
-	for _, id := range ids {
-		metadata = append(metadata, id[:]...)
-	}
-	metadata = append(metadata, w.roots...)
-	root := sha256.Sum256(metadata)
-	ref = SegmentRef{
-		Dataset:    SegmentDatasetStateDomainChange,
-		Kind:       f.kind,
-		Rows:       h.rows,
-		FromTxNum:  from,
-		ToTxNum:    to,
-		Size:       h.fileBytes(),
-		LookupRoot: fmt.Sprintf("sha256:%x", root),
-	}
-	if _, err = f.decodeHeader(metadata[:hashedRoutingHeaderBytes], ref); err != nil {
-		return SegmentRef{}, false, err
-	}
-	if _, err = f.decodeMetadata(metadata, h); err != nil {
-		return SegmentRef{}, false, err
-	}
-
-	output, err := os.CreateTemp(filepath.Join(dir, "history"), "."+f.fileStem+"-output-*.tmp")
+	ref, err = finalizeCompactRoutingFile(ctx, dir, f.kind, f.fileStem, f.compactMagic, ids, sourceToTx, from, to, pw, directory, data, f.corruptErr)
 	if err != nil {
-		return ref, false, err
-	}
-	name := output.Name()
-	defer func() { output.Close(); os.Remove(name) }()
-	fileHash := sha256.New()
-	dst := contextWriter{ctx: ctx, w: io.MultiWriter(output, fileHash)}
-	if _, err = dst.Write(metadata); err != nil {
-		return ref, false, err
-	}
-	for _, input := range []*os.File{directory, data} {
-		if _, err = input.Seek(0, io.SeekStart); err != nil {
-			return ref, false, err
-		}
-		if _, err = copyHistoryRoutingPooled(dst, contextReader{ctx: ctx, r: input}); err != nil {
-			return ref, false, err
-		}
-	}
-	if err = output.Sync(); err != nil {
-		return ref, false, err
-	}
-	if err = output.Close(); err != nil {
-		return ref, false, err
-	}
-	if err = contextError(ctx); err != nil {
-		return ref, false, err
-	}
-	ref.Checksum = fmt.Sprintf("sha256:%x", fileHash.Sum(nil))
-	ref.Path = fmt.Sprintf("history/%s-%d-%d-%x.route", f.fileStem, from, to, fileHash.Sum(nil))
-	ownerScope := pendingOutputScopeFromContext(ctx)
-	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, name, ref.Size, ref.Checksum, ownerScope); err != nil {
-		if ownerScope == nil && outcome.Created {
-			queueOrReclaimUnreferencedBuiltOutcome(ctx, dir, nil, ref, outcome)
-		}
-		return ref, false, err
+		return SegmentRef{}, false, err
 	}
 	return ref, true, nil
 }
@@ -2298,70 +1875,45 @@ func (f *hashedRoutingFamily) checkContext(ctx context.Context, dir string, mani
 	if err := advance(); err != nil {
 		return err
 	}
-	if r.metadata.compact != nil {
-		var haveWant bool
-		var wantHash, wantBoundAcc, wantMaskAcc uint64
-		verifyWant := func() error {
-			if !haveWant {
-				return nil
-			}
-			for present && hashedRoutingKeyHash64(current) < wantHash {
-				if err := advance(); err != nil {
-					return err
-				}
-			}
-			if !present || hashedRoutingKeyHash64(current) != wantHash || bound < wantBoundAcc || (mask&wantMaskAcc) != wantMaskAcc {
-				return f.corruptErr
-			}
-			haveWant = false
+	var haveWant bool
+	var wantHash, wantBoundAcc, wantMaskAcc uint64
+	verifyWant := func() error {
+		if !haveWant {
 			return nil
 		}
-		checker := &hashedRoutingMerge{ctx: ctx, corruptErr: f.corruptErr, emit: func(key [hashedRoutingKeyHashBytes]byte, wantBound, wantMask uint64) error {
-			kh := hashedRoutingKeyHash64(key)
-			if haveWant && kh == wantHash {
-				if wantBound > wantBoundAcc {
-					wantBoundAcc = wantBound
-				}
-				wantMaskAcc |= wantMask
-				return nil
-			}
-			if err := verifyWant(); err != nil {
+		for present && hashedRoutingKeyHash64(current) < wantHash {
+			if err := advance(); err != nil {
 				return err
 			}
-			haveWant, wantHash, wantBoundAcc, wantMaskAcc = true, kh, wantBound, wantMask
-			return nil
-		}}
-		if _, err := loadHistoryETLContext(ctx, collector, checker); err != nil {
-			return err
 		}
-		if err := checker.finish(); err != nil {
-			return err
+		if !present || hashedRoutingKeyHash64(current) != wantHash || bound < wantBoundAcc || (mask&wantMaskAcc) != wantMaskAcc {
+			return f.corruptErr
+		}
+		haveWant = false
+		return nil
+	}
+	checker := &hashedRoutingMerge{ctx: ctx, corruptErr: f.corruptErr, emit: func(key [hashedRoutingKeyHashBytes]byte, wantBound, wantMask uint64) error {
+		kh := hashedRoutingKeyHash64(key)
+		if haveWant && kh == wantHash {
+			if wantBound > wantBoundAcc {
+				wantBoundAcc = wantBound
+			}
+			wantMaskAcc |= wantMask
+			return nil
 		}
 		if err := verifyWant(); err != nil {
 			return err
 		}
-		for present {
-			if err := advance(); err != nil {
-				return err
-			}
-		}
-		return contextError(ctx)
-	}
-	checker := &hashedRoutingMerge{ctx: ctx, corruptErr: f.corruptErr, emit: func(key [hashedRoutingKeyHashBytes]byte, wantBound, wantMask uint64) error {
-		for present && bytes.Compare(current[:], key[:]) < 0 {
-			if err := advance(); err != nil {
-				return err
-			}
-		}
-		if !present || current != key || bound < wantBound || (mask&wantMask) != wantMask {
-			return f.corruptErr
-		}
+		haveWant, wantHash, wantBoundAcc, wantMaskAcc = true, kh, wantBound, wantMask
 		return nil
 	}}
 	if _, err := loadHistoryETLContext(ctx, collector, checker); err != nil {
 		return err
 	}
 	if err := checker.finish(); err != nil {
+		return err
+	}
+	if err := verifyWant(); err != nil {
 		return err
 	}
 	for present {

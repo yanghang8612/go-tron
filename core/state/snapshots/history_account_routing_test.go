@@ -1,15 +1,15 @@
 package snapshots
 
 import (
-	"bytes"
+	"bufio"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -130,7 +130,7 @@ func TestAccountHistoryRoutingPartialCoverageAndCuts(t *testing.T) {
 }
 
 func TestAccountHistoryRoutingTwoLevelPagesAndCurrentCorruption(t *testing.T) {
-	const count = accountRoutingPageRecords*accountRoutingDirectoryEntries + 17
+	const count = compactRoutingPageRecords*compactRoutingDirEntries + 17
 	dir, m, queries := accountRoutingFixture(t, count)
 	m = addAccountRoutingFixture(t, dir, m, 64)
 	ref := mustAccountRoutingRef(t, m)
@@ -141,8 +141,14 @@ func TestAccountHistoryRoutingTwoLevelPagesAndCurrentCorruption(t *testing.T) {
 	if r.metadata.header.directories < 2 {
 		t.Fatal("fixture does not cross a directory boundary")
 	}
+	var maxHash uint64
+	var maxHashKey []byte
 	for i, q := range queries {
 		key := stateDomainChangeBinaryAccessorLookupKey(q.FlatDomain, q.Owner, 0, 0, nil)
+		if h := accountRoutingKeyHashV3(key); h >= maxHash {
+			maxHash = h
+			maxHashKey = key
+		}
 		bound, mask, ok, err := r.lookup(context.Background(), key)
 		want := uint64(1)
 		if i%3 == 1 {
@@ -158,7 +164,7 @@ func TestAccountHistoryRoutingTwoLevelPagesAndCurrentCorruption(t *testing.T) {
 	if len(r.pages) > 8 || len(r.directories) > 8 {
 		t.Fatal("unbounded request cache")
 	}
-	h := r.metadata.header
+	ch := r.metadata.compact.header
 	r.Close()
 	path := filepath.Join(dir, ref.Path)
 	data, err := os.ReadFile(path)
@@ -169,8 +175,7 @@ func TestAccountHistoryRoutingTwoLevelPagesAndCurrentCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := stateDomainChangeBinaryAccessorLookupKey(queries[len(queries)-1].FlatDomain, queries[len(queries)-1].Owner, 0, 0, nil)
-	positions := []uint64{accountRoutingHeaderBytes, h.metadataBytes() + accountRoutingPageBytes, h.metadataBytes() + h.directories*accountRoutingPageBytes + (h.pages-1)*accountRoutingPageBytes + 21}
+	positions := []uint64{compactRoutingHeaderBytes, ch.dirOffset() + (ch.directories-1)*compactRoutingDirPageBytes, ch.dataOffset() + ch.dataBytes - 1}
 	for _, offset := range positions {
 		bad := append([]byte(nil), data...)
 		bad[offset] ^= 1
@@ -182,7 +187,7 @@ func TestAccountHistoryRoutingTwoLevelPagesAndCurrentCorruption(t *testing.T) {
 		}
 		current, e := openAccountHistoryRouting(context.Background(), dir, ref)
 		if e == nil {
-			_, _, _, e = current.lookup(context.Background(), key)
+			_, _, _, e = current.lookup(context.Background(), maxHashKey)
 			current.Close()
 		}
 		if e == nil {
@@ -323,49 +328,68 @@ func TestAccountHistoryRoutingFDRangeBoundsAndCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, offset := range []int{12, 16, 24, 32} {
-		bad := append([]byte(nil), data[:accountRoutingHeaderBytes]...)
+		bad := append([]byte(nil), data[:compactRoutingHeaderBytes]...)
 		for i := offset; i < offset+4; i++ {
 			bad[i] = 255
 		}
-		if _, err := decodeAccountRoutingHeader(bad, ref); err == nil {
+		if _, err := decodeCompactRoutingHeader(bad, accountRoutingMagicV3, ref, errAccountRoutingCorrupt); err == nil {
 			t.Fatalf("bad count at %d accepted", offset)
 		}
 	}
 }
 
 func TestAccountHistoryRoutingStrictCheckRejectsUnderestimatedBound(t *testing.T) {
-	dir, m, _ := accountRoutingFixture(t, 3)
+	ctx := context.Background()
+	dir, m, queries := accountRoutingFixture(t, 3)
 	m = addAccountRoutingFixture(t, dir, m, 64)
-	ref := mustAccountRoutingRef(t, m)
-	data, err := os.ReadFile(filepath.Join(dir, ref.Path))
+	sources, err := collectAccountRoutingSources(ctx, manifestLookupView(m))
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := decodeAccountRoutingHeader(data[:accountRoutingHeaderBytes], ref)
+	ids := make([][32]byte, len(sources))
+	sourceToTx := make([]uint64, len(sources))
+	for i, s := range sources {
+		ids[i] = s.pairID
+		sourceToTx[i] = s.history.ToTxNum
+	}
+	// Build a physically valid compact V3 shard whose bounds are all underestimated to 1.
+	// Only the authoritative dictionary check can reject this forged absence proof.
+	dataFile, err := os.CreateTemp(filepath.Join(dir, "history"), ".acct-under-data-*.tmp")
 	if err != nil {
 		t.Fatal(err)
 	}
-	dataOffset := h.metadataBytes() + h.directories*accountRoutingPageBytes
-	// Lower the last account's bound from 3 to 1, then recompute every physical
-	// authentication layer. Only the authoritative dictionary check can reject it.
-	binary.BigEndian.PutUint64(data[dataOffset+2*h.recordBytes()+21:], 1)
-	sum := sha256.Sum256(data[dataOffset : dataOffset+accountRoutingPageBytes])
-	copy(data[h.metadataBytes()+21:h.metadataBytes()+53], sum[:])
-	dirSum := sha256.Sum256(data[h.metadataBytes() : h.metadataBytes()+accountRoutingPageBytes])
-	rootEntry := accountRoutingHeaderBytes + uint64(h.sources)*32
-	copy(data[rootEntry+21:rootEntry+53], dirSum[:])
-	root := sha256.Sum256(data[:h.metadataBytes()])
-	ref.LookupRoot = fmt.Sprintf("sha256:%x", root)
-	ref.Checksum = fmt.Sprintf("sha256:%x", sha256.Sum256(data))
-	if err := os.WriteFile(filepath.Join(dir, ref.Path), data, 0600); err != nil {
+	defer func() { _ = dataFile.Close(); _ = os.Remove(dataFile.Name()) }()
+	dirFile, err := os.CreateTemp(filepath.Join(dir, "history"), ".acct-under-dir-*.tmp")
+	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := openAccountHistoryRouting(context.Background(), dir, ref)
+	defer func() { _ = dirFile.Close(); _ = os.Remove(dirFile.Name()) }()
+
+	hashes := make([]uint64, len(queries))
+	for i, q := range queries {
+		hashes[i] = accountRoutingKeyHashV3(stateDomainChangeBinaryAccessorLookupKey(q.FlatDomain, q.Owner, 0, 0, nil))
+	}
+	sort.Slice(hashes, func(i, j int) bool { return hashes[i] < hashes[j] })
+	pw := newCompactRoutingPageWriter(uint32(len(ids)), bufio.NewWriter(dataFile), bufio.NewWriter(dirFile), errAccountRoutingCorrupt)
+	cw := &compactRoutingCollapsingWriter{pw: pw, resolver: newCompactRoutingBoundResolver(sourceToTx)}
+	for _, h := range hashes {
+		if err := cw.put(h, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cw.finish(); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := finalizeCompactRoutingFile(ctx, dir, SegmentAccountHistoryRouting, "account-routing", accountRoutingMagicV3, ids, sourceToTx, 1, 3, pw, dirFile, dataFile, errAccountRoutingCorrupt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := openAccountHistoryRouting(ctx, dir, ref)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.Close()
-	if err := checkAccountHistoryRoutingContext(context.Background(), dir, m, ref); err == nil {
+	if err := checkAccountHistoryRoutingContext(ctx, dir, m, ref); err == nil {
 		t.Fatal("physically valid false absence accepted")
 	}
 }
@@ -426,28 +450,6 @@ func TestAccountHistoryRoutingGenerationAndOwnerAliases(t *testing.T) {
 				}
 			}
 		}
-	}
-}
-
-func TestAccountHistoryRoutingMergeOrder(t *testing.T) {
-	var key [21]byte
-	key[0] = byte(rawdb.StateFlatDomainAccountLatest)
-	var out []byte
-	var bound, mask uint64
-	w := &accountRoutingMerge{ctx: context.Background(), emit: func(k []byte, v, m uint64) error { out = append([]byte(nil), k...); bound = v; mask = m; return nil }}
-	for i, v := range []uint64{2, 4, 7} {
-		raw := append([]byte(nil), key[:]...)
-		raw = binary.BigEndian.AppendUint64(raw, v)
-		raw = binary.BigEndian.AppendUint64(raw, uint64(1)<<uint(i))
-		if err := w.Put(raw, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := w.finish(); err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(out, key[:]) || bound != 7 || mask != 0b111 {
-		t.Fatalf("group max/mask %x/%d/%#x", out, bound, mask)
 	}
 }
 

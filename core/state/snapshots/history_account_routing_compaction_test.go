@@ -159,15 +159,26 @@ func sparseAccountRoutingMetadataFixture(t *testing.T, dir string, manifest *Man
 	t.Helper()
 	m := manifestLookupView(manifest)
 	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
-	h := accountRoutingHeader{sources: 1, rows: rows, pages: ceilDiv(rows, accountRoutingPageRecords), from: 1, to: 1}
-	h.directories = ceilDiv(h.pages, accountRoutingDirectoryEntries)
-	data := make([]byte, h.metadataBytes())
-	copy(data, accountRoutingMagic[:])
-	binary.BigEndian.PutUint32(data[8:], 1)
-	binary.BigEndian.PutUint32(data[12:], 1)
-	for i, field := range []uint64{h.rows, h.pages, h.directories, h.from, h.to} {
-		binary.BigEndian.PutUint64(data[16+i*8:], field)
+	h := compactRoutingHeader{
+		magic:       accountRoutingMagicV3,
+		sources:     1,
+		rows:        rows,
+		pages:       ceilDiv(rows, compactRoutingPageRecords),
+		from:        1,
+		to:          1,
+		dataBytes:   1,
 	}
+	h.directories = ceilDiv(h.pages, compactRoutingDirEntries)
+	data := make([]byte, h.metadataBytes())
+	copy(data, accountRoutingMagicV3[:])
+	binary.BigEndian.PutUint32(data[8:12], compactRoutingFormatVersion)
+	binary.BigEndian.PutUint32(data[12:16], h.sources)
+	binary.BigEndian.PutUint64(data[16:24], h.rows)
+	binary.BigEndian.PutUint64(data[24:32], h.pages)
+	binary.BigEndian.PutUint64(data[32:40], h.directories)
+	binary.BigEndian.PutUint64(data[40:48], h.from)
+	binary.BigEndian.PutUint64(data[48:56], h.to)
+	binary.BigEndian.PutUint64(data[56:64], h.dataBytes)
 	for _, ref := range m.Segments {
 		if ref.Kind == SegmentHistory && ref.FromTxNum == 1 {
 			a, ok := cfg.HistoryAccessorRef(m, ref)
@@ -175,13 +186,14 @@ func sparseAccountRoutingMetadataFixture(t *testing.T, dir string, manifest *Man
 				t.Fatal("missing first accessor")
 			}
 			id := systemHistoryRoutingPairID(ref, a)
-			copy(data[64:], id[:])
+			copy(data[compactRoutingHeaderBytes:compactRoutingHeaderBytes+32], id[:])
+			binary.BigEndian.PutUint64(data[compactRoutingHeaderBytes+32:compactRoutingHeaderBytes+40], 1)
 			break
 		}
 	}
+	rootsBase := uint64(compactRoutingHeaderBytes + compactRoutingSourceEntryBytes)
 	for i := uint64(0); i < h.directories; i++ {
-		key, _ := benchmarkRouteKey(i + 1)
-		copy(data[96+i*accountRoutingDirectoryEntryBytes:], key[:])
+		binary.BigEndian.PutUint64(data[rootsBase+i*compactRoutingRootEntryBytes:], i+1)
 	}
 	hash := sha256.Sum256(data)
 	ref := SegmentRef{

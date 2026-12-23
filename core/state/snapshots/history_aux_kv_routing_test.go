@@ -535,10 +535,10 @@ func TestAuxKVRoutingHeapBudgetAndIdleSchedulerDetection(t *testing.T) {
 	if kind, ok := parseHistoryRoutingFilename(filepath.Base(auxRef.Path)); !ok || kind != SegmentAuxiliaryKVHistoryRouting {
 		t.Fatalf("parseHistoryRoutingFilename = (%q, %v), want (%q, true)", kind, ok, SegmentAuxiliaryKVHistoryRouting)
 	}
-	if !historyRoutingMagicMatches(SegmentAuxiliaryKVHistoryRouting, auxKVRoutingMagic[:]) {
-		t.Fatal("historyRoutingMagicMatches rejected valid GTAUXR01 magic")
+	if !historyRoutingMagicMatches(SegmentAuxiliaryKVHistoryRouting, auxKVRoutingMagicV2[:]) {
+		t.Fatal("historyRoutingMagicMatches rejected valid GTAUXR02 magic")
 	}
-	if bytes.Equal(auxKVRoutingMagic[:], storageRoutingMagic[:]) {
+	if bytes.Equal(auxKVRoutingMagicV2[:], storageRoutingMagicV2[:]) {
 		t.Fatal("aux-kv magic must differ from storage routing magic")
 	}
 }

@@ -164,14 +164,6 @@ var (
 		EnvVars: []string{"GTRON_SNAPSHOT_EVENT_LOG_VERSION"},
 		Hidden:  true,
 	}
-	snapshotRoutingV2MaxShardsFlag = &cli.Uint64Flag{
-		Name:  "max-shards",
-		Usage: "Maximum eligible legacy routing shards to upgrade in this run (0 = all)",
-	}
-	snapshotRoutingV2KindsFlag = &cli.StringFlag{
-		Name:  "kinds",
-		Usage: "Optional comma-separated routing kinds to upgrade: storage, aux-kv, account (empty = all)",
-	}
 	snapshotLatestBuildBlocksFlag = &cli.Uint64Flag{
 		Name:    "snapshot.latest-build-blocks",
 		Usage:   "Minimum solidified blocks between full-keyspace latest-state snapshot builds (0 disables unless --snapshot.catalog-signing-key-file is set, which defaults to 40000)",
@@ -637,21 +629,6 @@ func snapshotCommand() *cli.Command {
 					snapshotHistoryMigrateJSONFlag,
 				},
 				Action: snapshotRestoreV12IndexesCmd,
-			},
-			{
-				Name:        "upgrade-routing-v2",
-				Usage:       "Stream existing uncompressed routing shards (GTSTRT01/GTAUXR01/GTACRT01/02) into compact Merkle columnar Zstd shards (GTSTRT02/GTAUXR02/GTACRT03)",
-				Description: "Default is a read-only dry-run inventory. --yes streams legacy routing shards directly into compact V2/V3 without rescanning .kv accessors, atomically updates manifest.json, and reclaims replaced .route files. Stop gtron before running with --yes.",
-				Flags: []cli.Flag{
-					dataDirFlag,
-					snapshotDirFlag,
-					snapshotHistoryMigrateYesFlag,
-					snapshotRoutingV2MaxShardsFlag,
-					snapshotRoutingV2KindsFlag,
-					snapshotEventLogCompactRetainFlag,
-					snapshotHistoryMigrateJSONFlag,
-				},
-				Action: snapshotUpgradeRoutingV2Cmd,
 			},
 			{
 				Name:        "upgrade-history-v7",
@@ -2803,96 +2780,6 @@ func snapshotRestoreV12IndexesCmd(ctx *cli.Context) (retErr error) {
 		fmt.Fprintf(out, "WARNING: %d key-clustered V7+V13 segments remain and require a V7-capable binary (full reverse transcoding is required before rolling back to a pre-V7 binary).\n",
 			result.ClusteredV7Segments)
 	}
-	return nil
-}
-
-func parseRoutingUpgradeKinds(raw string) ([]statesnapshots.SegmentKind, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, nil
-	}
-	var kinds []statesnapshots.SegmentKind
-	for _, part := range strings.Split(raw, ",") {
-		switch strings.ToLower(strings.TrimSpace(part)) {
-		case "":
-			continue
-		case "storage", string(statesnapshots.SegmentStorageHistoryRouting):
-			kinds = append(kinds, statesnapshots.SegmentStorageHistoryRouting)
-		case "aux-kv", "aux", string(statesnapshots.SegmentAuxiliaryKVHistoryRouting):
-			kinds = append(kinds, statesnapshots.SegmentAuxiliaryKVHistoryRouting)
-		case "account", string(statesnapshots.SegmentAccountHistoryRouting):
-			kinds = append(kinds, statesnapshots.SegmentAccountHistoryRouting)
-		default:
-			return nil, fmt.Errorf("unsupported --kinds value %q (want storage, aux-kv, account)", part)
-		}
-	}
-	return kinds, nil
-}
-
-func snapshotUpgradeRoutingV2Cmd(ctx *cli.Context) (retErr error) {
-	cfg := makeConfig(ctx)
-	dir := snapshotDir(ctx, cfg.DataDir)
-	if dir != "" {
-		dir = filepath.Clean(dir)
-	}
-	kinds, err := parseRoutingUpgradeKinds(ctx.String("kinds"))
-	if err != nil {
-		return err
-	}
-	dryRun := !ctx.Bool("yes")
-	if !dryRun {
-		resolvedDir, unlock, err := acquireOfflineSnapshotMigrationLocks(ctx, dir, "offline routing V2 upgrade")
-		if err != nil {
-			return err
-		}
-		dir = resolvedDir
-		defer func() { retErr = errors.Join(retErr, unlock()) }()
-	}
-	out := ctx.App.Writer
-	if out == nil {
-		out = os.Stdout
-	}
-	errOut := ctx.App.ErrWriter
-	if errOut == nil {
-		errOut = os.Stderr
-	}
-	result, err := statesnapshots.UpgradeRoutingV2Context(contextOrBackground(ctx), dir, statesnapshots.RoutingV2UpgradeOptions{
-		DryRun:         dryRun,
-		MaxShards:      ctx.Uint64("max-shards"),
-		Kinds:          kinds,
-		RetainObsolete: ctx.Bool("retain-obsolete"),
-		OnProgress: func(p statesnapshots.RoutingV2UpgradeProgress) {
-			if p.SkipReason != "" {
-				fmt.Fprintf(errOut, "routing V2 upgrade %d/%d skipped (%s) kind=%s range=[%d,%d] size=%s elapsed=%s\n",
-					p.Completed, p.TotalEligible, p.SkipReason, p.Kind, p.FromTxNum, p.ToTxNum, formatIEC(p.BytesBefore), p.Elapsed.Round(time.Millisecond))
-				return
-			}
-			fmt.Fprintf(errOut, "routing V2 upgrade %d/%d upgraded=%d kind=%s range=[%d,%d] size=%s->%s elapsed=%s\n",
-				p.Completed, p.TotalEligible, p.Upgraded, p.Kind, p.FromTxNum, p.ToTxNum,
-				formatIEC(p.BytesBefore), formatIEC(p.BytesAfter), p.Elapsed.Round(time.Millisecond))
-		},
-	})
-	if err != nil {
-		return err
-	}
-	if ctx.Bool("json") {
-		encoder := json.NewEncoder(out)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(result)
-	}
-	if result.DryRun {
-		fmt.Fprintf(out, "History routing V2 upgrade plan (dry-run; pass --yes with gtron stopped to apply): shards=%d alreadyCompact=%d eligible=%d eligibleBytes=%s\n",
-			result.TotalShards, result.AlreadyCompact, result.EligibleShards, formatIEC(result.BytesBefore))
-		return nil
-	}
-	saved := uint64(0)
-	if result.BytesSaved > 0 {
-		saved = uint64(result.BytesSaved)
-	}
-	fmt.Fprintf(out, "History routing V2 upgrade finished: shards=%d upgraded=%d skipped=%d remaining=%d before=%s after=%s saved=%s elapsed=%s\n",
-		result.TotalShards, result.Upgraded, result.Skipped, result.RemainingEligible,
-		formatIEC(result.BytesBefore), formatIEC(result.BytesAfter), formatIEC(saved),
-		time.Duration(result.ElapsedSeconds*float64(time.Second)).Round(time.Millisecond))
 	return nil
 }
 

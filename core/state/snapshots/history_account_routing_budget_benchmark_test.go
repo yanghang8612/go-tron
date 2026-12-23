@@ -2,14 +2,13 @@ package snapshots
 
 import (
 	"bufio"
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -186,37 +185,16 @@ func benchmarkRouteKey(n uint64) (key [21]byte, owner common.Address) {
 	return key, owner
 }
 
-// Build an authenticated old routing object with conservative extra rows.
+// Build an authenticated old compact V3 routing object with conservative extra rows.
 // Small canonical sources keep fixture preparation bounded. Every covered
 // canonical key still has its real upper bound and strict verification checks
 // the complete authenticated object, including the extra old rows.
 func benchmarkOldRoute(b *testing.B, dir string, refs []SegmentRef, count uint64) SegmentRef {
 	b.Helper()
-	var pages, directories bytes.Buffer
-	w := &accountRoutingPageWriter{
-		data: bufio.NewWriter(&pages), directories: bufio.NewWriter(&directories), maxTx: count,
-	}
-	for n := uint64(1); n <= 1_000_000; n++ {
-		key, _ := benchmarkRouteKey(n)
-		bound := min(n, count)
-		if err := w.put(key[:], bound, 1); err != nil {
-			b.Fatal(err)
-		}
-	}
-	if err := w.finish(); err != nil {
-		b.Fatal(err)
-	}
-	header := make([]byte, accountRoutingHeaderBytes)
-	copy(header, accountRoutingMagicV2[:])
-	binary.BigEndian.PutUint32(header[8:], 1)
-	binary.BigEndian.PutUint32(header[12:], uint32(count))
-	binary.BigEndian.PutUint64(header[16:], w.rows)
-	binary.BigEndian.PutUint64(header[24:], w.pages)
-	binary.BigEndian.PutUint64(header[32:], w.dirPages)
-	binary.BigEndian.PutUint64(header[40:], 1)
-	binary.BigEndian.PutUint64(header[48:], count)
 	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 	m := manifestLookupView(NewManifest(1, count, refs))
+	var ids [][32]byte
+	var sourceToTx []uint64
 	for _, history := range m.Segments {
 		if history.Kind != SegmentHistory {
 			continue
@@ -225,21 +203,41 @@ func benchmarkOldRoute(b *testing.B, dir string, refs []SegmentRef, count uint64
 		if !ok {
 			b.Fatal("missing lifecycle fixture accessor")
 		}
-		id := systemHistoryRoutingPairID(history, accessor)
-		header = append(header, id[:]...)
+		ids = append(ids, systemHistoryRoutingPairID(history, accessor))
+		sourceToTx = append(sourceToTx, history.ToTxNum)
 	}
-	header = append(header, w.roots...)
-	root := sha256.Sum256(header)
-	data := append(header, directories.Bytes()...)
-	data = append(data, pages.Bytes()...)
-	hash := sha256.Sum256(data)
-	ref := SegmentRef{
-		Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccountHistoryRouting,
-		Rows: w.rows, FromTxNum: 1, ToTxNum: count, Size: uint64(len(data)),
-		Checksum: fmt.Sprintf("sha256:%x", hash), LookupRoot: fmt.Sprintf("sha256:%x", root),
-		Path: fmt.Sprintf("history/account-routing-1-%d-%x.route", count, hash),
+	type entry struct {
+		hash  uint64
+		bound uint64
 	}
-	if err := os.WriteFile(filepath.Join(dir, ref.Path), data, 0644); err != nil {
+	entries := make([]entry, 1_000_000)
+	for n := uint64(1); n <= 1_000_000; n++ {
+		key, _ := benchmarkRouteKey(n)
+		entries[n-1] = entry{hash: accountRoutingKeyHashV3(key[:]), bound: min(n, count)}
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].hash < entries[j].hash })
+	dataFile, err := os.CreateTemp(filepath.Join(dir, "history"), ".bench-route-data-*.tmp")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = dataFile.Close(); _ = os.Remove(dataFile.Name()) }()
+	dirFile, err := os.CreateTemp(filepath.Join(dir, "history"), ".bench-route-dir-*.tmp")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = dirFile.Close(); _ = os.Remove(dirFile.Name()) }()
+	pw := newCompactRoutingPageWriter(uint32(len(ids)), bufio.NewWriter(dataFile), bufio.NewWriter(dirFile), errAccountRoutingCorrupt)
+	cw := &compactRoutingCollapsingWriter{pw: pw, resolver: newCompactRoutingBoundResolver(sourceToTx)}
+	for _, e := range entries {
+		if err := cw.put(e.hash, e.bound, 1); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := cw.finish(); err != nil {
+		b.Fatal(err)
+	}
+	ref, err := finalizeCompactRoutingFile(context.Background(), dir, SegmentAccountHistoryRouting, "account-routing", accountRoutingMagicV3, ids, sourceToTx, 1, count, pw, dirFile, dataFile, errAccountRoutingCorrupt)
+	if err != nil {
 		b.Fatal(err)
 	}
 	return ref

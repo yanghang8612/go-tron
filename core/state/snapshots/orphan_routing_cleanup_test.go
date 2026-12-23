@@ -76,13 +76,13 @@ func TestCleanupOrphanRoutingFilesProtectsActiveRetiredPublishedFreshAndBadMagic
 		return full
 	}
 
-	orphanAccount := writeRoute("account-routing", accountRoutingMagic, "orphan-acc", true)
-	orphanStorage := writeRoute("storage-routing", storageRoutingMagic, "orphan-stor", true)
+	orphanAccount := writeRoute("account-routing", accountRoutingMagicV3, "orphan-acc", true)
+	orphanStorage := writeRoute("storage-routing", storageRoutingMagicV2, "orphan-stor", true)
 	freshOrphan := writeRoute("system-routing", systemHistoryRoutingMagic, "fresh-sys", false)
 	badMagicOrphan := writeRoute("account-routing", [8]byte{'B', 'A', 'D', 'M', 'A', 'G', 'I', 'C'}, "wrong-magic", true)
 
 	// Also pin a separate orphan inside a published immutable manifest generation -> must be preserved!
-	publishedPinned := writeRoute("account-routing", accountRoutingMagic, "published-pinned", true)
+	publishedPinned := writeRoute("account-routing", accountRoutingMagicV3, "published-pinned", true)
 	publishedRel := "history/" + filepath.Base(publishedPinned)
 	pubManifest := cloneManifest(m)
 	pinnedRef := SegmentRef{
@@ -91,8 +91,8 @@ func TestCleanupOrphanRoutingFilesProtectsActiveRetiredPublishedFreshAndBadMagic
 		FromTxNum:  1,
 		ToTxNum:    3,
 		Path:       publishedRel,
-		Size:       uint64(len(accountRoutingMagic) + len("published-pinned")),
-		Checksum:   fmt.Sprintf("sha256:%x", sha256.Sum256(append(append([]byte(nil), accountRoutingMagic[:]...), []byte("published-pinned")...))),
+		Size:       uint64(len(accountRoutingMagicV3) + len("published-pinned")),
+		Checksum:   fmt.Sprintf("sha256:%x", sha256.Sum256(append(append([]byte(nil), accountRoutingMagicV3[:]...), []byte("published-pinned")...))),
 		LookupRoot: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("root"))),
 	}
 	for i, ref := range pubManifest.Segments {

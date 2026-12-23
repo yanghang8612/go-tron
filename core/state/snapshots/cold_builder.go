@@ -271,10 +271,6 @@ type Config struct {
 	// state-domain-change segments (setting SelfIndexed=true on the accessor) and
 	// enables lowest-priority idle background pruning of existing V12 .idx files.
 	OmitV12HistoryIndex bool
-	// CompactRoutingV2 emits compact Merkle columnar Zstd routing shards
-	// (GTSTRT02 / GTAUXR02 / GTACRT03) and enables lowest-priority idle upgrades
-	// of existing uncompressed routing shards without rescanning .kv files.
-	CompactRoutingV2 bool
 	// UpgradeHistoryV7 enables lowest-priority idle background transcoding of
 	// existing chronological V6 state-domain-change segments into key-clustered
 	// self-indexed V7 (.seg gtkcseg1) + V13 (.kv gtsdckv1 v13) pairs.
@@ -3799,7 +3795,7 @@ func (r *Runner) recordPass(result PassResult, start time.Time, passErr error) {
 		r.segmentsCompacted.Add(uint64(result.Compaction.SegmentsMerged))
 		r.compactionMerges.Add(uint64(result.Compaction.MergePasses))
 	}
-	if result.HistoryNeedsCatchup() && !result.Compaction.Merged && !result.Compaction.RoutingBuilt && !result.Compaction.EventLogsCompacted && !result.Compaction.SectionBloomsCompacted && !result.Compaction.AccessorsUpgradedV12 && !result.Compaction.V12IndexesPruned && !result.Compaction.RoutingUpgradedV2 {
+	if result.HistoryNeedsCatchup() && !result.Compaction.Merged && !result.Compaction.RoutingBuilt && !result.Compaction.EventLogsCompacted && !result.Compaction.SectionBloomsCompacted && !result.Compaction.AccessorsUpgradedV12 && !result.Compaction.V12IndexesPruned {
 		r.compactionCatchupDefers.Add(1)
 	}
 	if result.DerivedSidecarsDeferred {

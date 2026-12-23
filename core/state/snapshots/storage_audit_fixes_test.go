@@ -16039,8 +16039,8 @@ func TestStorage11_12_Round14_ComprehensiveVerification(t *testing.T) {
 		}
 
 		// (b) Nonempty routing batch with 200 ordinary active segments: leaf stats stay O(routing refs), NOT 200+!
-		actRouteBytes := append(append([]byte(nil), storageRoutingMagic[:]...), []byte("-act-route")...)
-		retRouteBytes := append(append([]byte(nil), storageRoutingMagic[:]...), []byte("-ret-route")...)
+		actRouteBytes := append(append([]byte(nil), storageRoutingMagicV2[:]...), []byte("-act-route")...)
+		retRouteBytes := append(append([]byte(nil), storageRoutingMagicV2[:]...), []byte("-ret-route")...)
 		actRouteCS := checksumBytes(actRouteBytes)
 		retRouteCS := checksumBytes(retRouteBytes)
 		actDigest, _ := snapshotChecksumDigest(actRouteCS)
@@ -17436,8 +17436,8 @@ func TestStorage11_12_Round15_ComprehensiveVerification(t *testing.T) {
 				if err := os.MkdirAll(filepath.Join(dir, "history"), 0o755); err != nil {
 					t.Fatal(err)
 				}
-				actBytes := append(append([]byte(nil), storageRoutingMagic[:]...), []byte("-r15-act")...)
-				candBytes := append(append([]byte(nil), storageRoutingMagic[:]...), []byte("-r15-cand")...)
+				actBytes := append(append([]byte(nil), storageRoutingMagicV2[:]...), []byte("-r15-act")...)
+				candBytes := append(append([]byte(nil), storageRoutingMagicV2[:]...), []byte("-r15-cand")...)
 				actCS := checksumBytes(actBytes)
 				candCS := checksumBytes(candBytes)
 				actDig, _ := snapshotChecksumDigest(actCS)
@@ -18351,8 +18351,8 @@ func TestStorage11_12_Round15_ComprehensiveVerification(t *testing.T) {
 					Path: fmt.Sprintf("%s/ord-%02d.json", tier, i), Size: 3, Checksum: checksumBytes([]byte("ord")),
 				})
 			}
-			actBytes := append(append([]byte(nil), storageRoutingMagic[:]...), []byte("-p208-act")...)
-			retBytes := append(append([]byte(nil), storageRoutingMagic[:]...), []byte("-p208-ret")...)
+			actBytes := append(append([]byte(nil), storageRoutingMagicV2[:]...), []byte("-p208-act")...)
+			retBytes := append(append([]byte(nil), storageRoutingMagicV2[:]...), []byte("-p208-ret")...)
 			actCS := checksumBytes(actBytes)
 			retCS := checksumBytes(retBytes)
 			actDig, _ := snapshotChecksumDigest(actCS)
@@ -19128,7 +19128,7 @@ func TestStorage11_12_Round16_ComprehensiveVerification(t *testing.T) {
 		}
 		segs := make([]SegmentRef, 0, M)
 		for i := 0; i < M; i++ {
-			b := append(append([]byte(nil), storageRoutingMagic[:]...), []byte(fmt.Sprintf("-act-%04d", i))...)
+			b := append(append([]byte(nil), storageRoutingMagicV2[:]...), []byte(fmt.Sprintf("-act-%04d", i))...)
 			cs := checksumBytes(b)
 			dig, _ := snapshotChecksumDigest(cs)
 			rel := fmt.Sprintf("history/storage-routing-%d-%d-%s.route", i+1, i+1, dig)
@@ -19145,7 +19145,7 @@ func TestStorage11_12_Round16_ComprehensiveVerification(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i := 0; i < N; i++ {
-			b := append(append([]byte(nil), storageRoutingMagic[:]...), []byte(fmt.Sprintf("-orp-%04d", i))...)
+			b := append(append([]byte(nil), storageRoutingMagicV2[:]...), []byte(fmt.Sprintf("-orp-%04d", i))...)
 			cs := checksumBytes(b)
 			dig, _ := snapshotChecksumDigest(cs)
 			rel := fmt.Sprintf("history/storage-routing-%d-%d-%s.route", M+i+1, M+i+1, dig)

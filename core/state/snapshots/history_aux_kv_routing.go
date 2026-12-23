@@ -522,14 +522,6 @@ func openAuxKVHistoryRouting(ctx context.Context, dir string, ref SegmentRef) (*
 	return auxKVHistoryRoutingFamily.open(ctx, dir, ref)
 }
 
-func validateAuxKVRoutingDirectoryPage(meta *auxKVRoutingMetadata, index uint64, page []byte) error {
-	return validateHashedRoutingDirectoryPage(meta, index, page, errAuxKVRoutingCorrupt)
-}
-
-func validateAuxKVRoutingDataPage(meta *auxKVRoutingMetadata, dir []byte, index uint64, page []byte) error {
-	return validateHashedRoutingDataPage(meta, dir, index, page, errAuxKVRoutingCorrupt)
-}
-
 func lookupAuxKVRoutingInMetaAndPagesWithDir(
 	ctx context.Context,
 	meta *auxKVRoutingMetadata,

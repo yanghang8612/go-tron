@@ -79,10 +79,6 @@ type HistoryCompactionResult struct {
 	// companions from V11/V12 self-indexed state-domain-change segments.
 	V12IndexesPruned bool
 	V12IndexPrune    HistoryV12IndexPruneResult
-	// RoutingUpgradedV2 reports that an idle/gated pass upgraded a legacy
-	// uncompressed routing shard directly to compact V2/V3.
-	RoutingUpgradedV2 bool
-	RoutingUpgradeV2  RoutingV2UpgradeResult
 	// HistoryUpgradedV7 reports that an idle/gated pass transcoded a V6
 	// history segment into key-clustered V7+V13.
 	HistoryUpgradedV7 bool

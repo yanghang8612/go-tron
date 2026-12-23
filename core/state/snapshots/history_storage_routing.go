@@ -87,7 +87,6 @@ type (
 	storageShardScanCursor      = hashedShardScanCursor
 	storageHistoryRoutingReader = hashedRoutingReader
 	storageRoutingIterator      = hashedRoutingIterator
-	storageRoutingPageWriter    = hashedRoutingPageWriter
 	storageRoutingMerge         = hashedRoutingMerge
 	storageRoutingShardPolicy   = hashedRoutingShardPolicy
 	storageRoutingDedupValue    = hashedRoutingDedupValue
@@ -143,22 +142,6 @@ func openStorageHistoryRoutingSet(ctx context.Context, dir string, manifest *Man
 
 func openStorageHistoryRouting(ctx context.Context, dir string, ref SegmentRef) (*storageHistoryRoutingReader, error) {
 	return storageHistoryRoutingFamily.open(ctx, dir, ref)
-}
-
-func decodeStorageRoutingHeader(raw []byte, ref SegmentRef) (storageRoutingHeader, error) {
-	return storageHistoryRoutingFamily.decodeHeader(raw, ref)
-}
-
-func decodeStorageRoutingMetadata(raw []byte, h storageRoutingHeader) (*storageRoutingMetadata, error) {
-	return storageHistoryRoutingFamily.decodeMetadata(raw, h)
-}
-
-func validateStorageRoutingDirectoryPage(meta *storageRoutingMetadata, index uint64, page []byte) error {
-	return validateHashedRoutingDirectoryPage(meta, index, page, errStorageRoutingCorrupt)
-}
-
-func validateStorageRoutingDataPage(meta *storageRoutingMetadata, dir []byte, index uint64, page []byte) error {
-	return validateHashedRoutingDataPage(meta, dir, index, page, errStorageRoutingCorrupt)
 }
 
 func storageRoutingValidBucketMask(sources uint32) uint64 {

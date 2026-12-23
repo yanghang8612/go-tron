@@ -1,7 +1,6 @@
 package snapshots
 
 import (
-	"bytes"
 	"container/list"
 	"context"
 	"crypto/sha256"
@@ -1946,39 +1945,17 @@ func (r *cachedAccountRouting) directory(ctx context.Context, index uint64) ([]b
 		return page, nil
 	}
 	r.parent.statsAccPageMisses.Add(1)
-	if cm := r.metadata.compact; cm != nil {
-		page := make([]byte, compactRoutingDirPageBytes)
-		off := cm.header.dirOffset() + index*compactRoutingDirPageBytes
-		if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
-			return nil, err
-		}
-		if err := validateCompactRoutingDirectoryPage(cm, index, page, errAccountRoutingCorrupt); err != nil {
-			return nil, err
-		}
-		r.parent.putRoutingPageIfLive(&r.retired, r.physPath, &r.parent.accPageMu, r.parent.accDirPages, pageKey, page)
-		return page, nil
+	cm := r.metadata.compact
+	if cm == nil {
+		return nil, errAccountRoutingCorrupt
 	}
-	page := make([]byte, accountRoutingPageBytes)
-	off := h.metadataBytes() + index*accountRoutingPageBytes
+	page := make([]byte, compactRoutingDirPageBytes)
+	off := cm.header.dirOffset() + index*compactRoutingDirPageBytes
 	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
 		return nil, err
 	}
-	expected := r.metadata.rootEntry(index)
-	sum := sha256.Sum256(page)
-	if !bytes.Equal(sum[:], expected[21:]) || !bytes.Equal(page[:21], expected[:21]) {
-		return nil, errAccountRoutingCorrupt
-	}
-	n := min(uint64(accountRoutingDirectoryEntries), h.pages-index*accountRoutingDirectoryEntries)
-	var previous []byte
-	for i := uint64(0); i < n; i++ {
-		key := page[i*accountRoutingDirectoryEntryBytes : i*accountRoutingDirectoryEntryBytes+21]
-		if !accountRoutingKey(key) || previous != nil && bytes.Compare(previous, key) >= 0 {
-			return nil, errAccountRoutingCorrupt
-		}
-		previous = key
-	}
-	if !allZeroRoutingBytes(page[n*accountRoutingDirectoryEntryBytes:]) || index+1 < h.directories && bytes.Compare(previous, r.metadata.rootEntry(index + 1)[:21]) >= 0 {
-		return nil, errAccountRoutingCorrupt
+	if err := validateCompactRoutingDirectoryPage(cm, index, page, errAccountRoutingCorrupt); err != nil {
+		return nil, err
 	}
 	r.parent.putRoutingPageIfLive(&r.retired, r.physPath, &r.parent.accPageMu, r.parent.accDirPages, pageKey, page)
 	return page, nil
@@ -1992,8 +1969,8 @@ func (r *cachedAccountRouting) pageWithDir(ctx context.Context, index uint64, di
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
-	h := r.metadata.header
-	if index >= h.pages {
+	cm := r.metadata.compact
+	if cm == nil || index >= cm.header.pages {
 		return nil, errAccountRoutingCorrupt
 	}
 	pageKey := immutableAccountPageKey{shard: r.key, index: index}
@@ -2002,44 +1979,25 @@ func (r *cachedAccountRouting) pageWithDir(ctx context.Context, index uint64, di
 		return page, nil
 	}
 	r.parent.statsAccPageMisses.Add(1)
-	if cm := r.metadata.compact; cm != nil {
-		if len(dir) != compactRoutingDirPageBytes {
-			var err error
-			dir, err = r.directory(ctx, index/compactRoutingDirEntries)
-			if err != nil {
-				return nil, err
-			}
-		}
-		entry := parseCompactRoutingDirEntry(dir, int(index%compactRoutingDirEntries))
-		stored := make([]byte, entry.compLen)
-		off := cm.header.dataOffset() + entry.dataRelOff
-		if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(stored, int64(off)); err != nil {
-			return nil, err
-		}
-		raw, err := decodeAndValidateCompactRoutingDataPage(cm, dir, index, stored, errAccountRoutingCorrupt)
-		if err != nil {
-			return nil, err
-		}
-		r.parent.putRoutingPageIfLive(&r.retired, r.physPath, &r.parent.accPageMu, r.parent.accLeafPages, pageKey, raw)
-		return raw, nil
-	}
-	if len(dir) != accountRoutingPageBytes {
+	if len(dir) != compactRoutingDirPageBytes {
 		var err error
-		dir, err = r.directory(ctx, index/accountRoutingDirectoryEntries)
+		dir, err = r.directory(ctx, index/compactRoutingDirEntries)
 		if err != nil {
 			return nil, err
 		}
 	}
-	page := make([]byte, accountRoutingPageBytes)
-	off := h.metadataBytes() + h.directories*accountRoutingPageBytes + index*accountRoutingPageBytes
-	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
+	entry := parseCompactRoutingDirEntry(dir, int(index%compactRoutingDirEntries))
+	stored := make([]byte, entry.compLen)
+	off := cm.header.dataOffset() + entry.dataRelOff
+	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(stored, int64(off)); err != nil {
 		return nil, err
 	}
-	if err := validateAccountRoutingDataPage(r.metadata, dir, index, page); err != nil {
+	raw, err := decodeAndValidateCompactRoutingDataPage(cm, dir, index, stored, errAccountRoutingCorrupt)
+	if err != nil {
 		return nil, err
 	}
-	r.parent.putRoutingPageIfLive(&r.retired, r.physPath, &r.parent.accPageMu, r.parent.accLeafPages, pageKey, page)
-	return page, nil
+	r.parent.putRoutingPageIfLive(&r.retired, r.physPath, &r.parent.accPageMu, r.parent.accLeafPages, pageKey, raw)
+	return raw, nil
 }
 
 func (r *cachedAccountRouting) lookup(ctx context.Context, key []byte) (uint64, uint64, bool, error) {
@@ -2260,24 +2218,16 @@ func (r *cachedHashedRouting) directory(ctx context.Context, index uint64) ([]by
 		return page, nil
 	}
 	r.pageMisses.Add(1)
-	if cm := r.metadata.compact; cm != nil {
-		page := make([]byte, compactRoutingDirPageBytes)
-		off := cm.header.dirOffset() + index*compactRoutingDirPageBytes
-		if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
-			return nil, err
-		}
-		if err := validateCompactRoutingDirectoryPage(cm, index, page, r.family.corruptErr); err != nil {
-			return nil, err
-		}
-		r.parent.putRoutingPageIfLive(&r.retired, r.physPath, r.pageMu, r.dirPages, pageKey, page)
-		return page, nil
+	cm := r.metadata.compact
+	if cm == nil {
+		return nil, r.family.corruptErr
 	}
-	page := make([]byte, hashedRoutingPageBytes)
-	off := h.metadataBytes() + index*hashedRoutingPageBytes
+	page := make([]byte, compactRoutingDirPageBytes)
+	off := cm.header.dirOffset() + index*compactRoutingDirPageBytes
 	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
 		return nil, err
 	}
-	if err := validateHashedRoutingDirectoryPage(r.metadata, index, page, r.family.corruptErr); err != nil {
+	if err := validateCompactRoutingDirectoryPage(cm, index, page, r.family.corruptErr); err != nil {
 		return nil, err
 	}
 	r.parent.putRoutingPageIfLive(&r.retired, r.physPath, r.pageMu, r.dirPages, pageKey, page)
@@ -2292,8 +2242,8 @@ func (r *cachedHashedRouting) pageWithDir(ctx context.Context, index uint64, dir
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
-	h := r.metadata.header
-	if index >= h.pages {
+	cm := r.metadata.compact
+	if cm == nil || index >= cm.header.pages {
 		return nil, r.family.corruptErr
 	}
 	pageKey := immutableAccountPageKey{shard: r.key, index: index}
@@ -2302,44 +2252,25 @@ func (r *cachedHashedRouting) pageWithDir(ctx context.Context, index uint64, dir
 		return page, nil
 	}
 	r.pageMisses.Add(1)
-	if cm := r.metadata.compact; cm != nil {
-		if len(dir) != compactRoutingDirPageBytes {
-			var err error
-			dir, err = r.directory(ctx, index/compactRoutingDirEntries)
-			if err != nil {
-				return nil, err
-			}
-		}
-		entry := parseCompactRoutingDirEntry(dir, int(index%compactRoutingDirEntries))
-		stored := make([]byte, entry.compLen)
-		off := cm.header.dataOffset() + entry.dataRelOff
-		if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(stored, int64(off)); err != nil {
-			return nil, err
-		}
-		raw, err := decodeAndValidateCompactRoutingDataPage(cm, dir, index, stored, r.family.corruptErr)
-		if err != nil {
-			return nil, err
-		}
-		r.parent.putRoutingPageIfLive(&r.retired, r.physPath, r.pageMu, r.leafPages, pageKey, raw)
-		return raw, nil
-	}
-	if len(dir) != hashedRoutingPageBytes {
+	if len(dir) != compactRoutingDirPageBytes {
 		var err error
-		dir, err = r.directory(ctx, index/hashedRoutingDirectoryEntries)
+		dir, err = r.directory(ctx, index/compactRoutingDirEntries)
 		if err != nil {
 			return nil, err
 		}
 	}
-	page := make([]byte, hashedRoutingPageBytes)
-	off := h.metadataBytes() + h.directories*hashedRoutingPageBytes + index*hashedRoutingPageBytes
-	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
+	entry := parseCompactRoutingDirEntry(dir, int(index%compactRoutingDirEntries))
+	stored := make([]byte, entry.compLen)
+	off := cm.header.dataOffset() + entry.dataRelOff
+	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(stored, int64(off)); err != nil {
 		return nil, err
 	}
-	if err := validateHashedRoutingDataPage(r.metadata, dir, index, page, r.family.corruptErr); err != nil {
+	raw, err := decodeAndValidateCompactRoutingDataPage(cm, dir, index, stored, r.family.corruptErr)
+	if err != nil {
 		return nil, err
 	}
-	r.parent.putRoutingPageIfLive(&r.retired, r.physPath, r.pageMu, r.leafPages, pageKey, page)
-	return page, nil
+	r.parent.putRoutingPageIfLive(&r.retired, r.physPath, r.pageMu, r.leafPages, pageKey, raw)
+	return raw, nil
 }
 
 func (r *cachedHashedRouting) lookup(ctx context.Context, keyHash [hashedRoutingKeyHashBytes]byte) (uint64, uint64, bool, error) {

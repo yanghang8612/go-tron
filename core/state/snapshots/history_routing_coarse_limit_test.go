@@ -2,7 +2,6 @@ package snapshots
 
 import (
 	"context"
-	"fmt"
 	"testing"
 	"time"
 
@@ -133,105 +132,7 @@ func TestHistoryRoutingMaxAccessorBytesUnblocksAllFourFamilies(t *testing.T) {
 	}
 }
 
-func TestAccountRoutingV1UpgradeNotStarvedBySealedV2CompactionChurn(t *testing.T) {
-	clearVerifiedAccountRoutingV2Cache()
-	dir := t.TempDir()
-	ctx := context.Background()
-
-	var refs []SegmentRef
-	for tx := uint64(1); tx <= 8; tx++ {
-		refs = append(refs, p5TestWriteHistorySegment(t, dir, tx, &rawdb.StateDomainChange{
-			FlatDomain: rawdb.StateFlatDomainAccountLatest,
-			Owner:      p5TestAccountAddr(5000 + tx),
-			PrevExists: true,
-			Prev:       []byte(fmt.Sprintf("v-%d", tx)),
-		})...)
-	}
-	m := NewManifest(1, 8, refs)
-	if err := PublishManifest(dir, m); err != nil {
-		t.Fatal(err)
-	}
-	sources, err := collectAccountRoutingSources(ctx, manifestLookupView(m))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Shard #0 [1..4]: already-v2 sealed shard (policy maxSources=4 seals it).
-	v2Shard0, built, err := buildAccountHistoryRoutingShard(
-		ctx, dir, sources, 1, 4, 4, nil,
-		accountRoutingDictionaryBudget{remaining: accountRoutingIdleDictionaryKeys}, 1,
-	)
-	if err != nil || !built {
-		t.Fatalf("build v2 shard0: built=%v err=%v", built, err)
-	}
-	// Shard #1 [5..8]: legacy v1 shard (already covers [5..8]).
-	v1Shard1 := buildTestAccountRoutingV1Shard(t, dir, sources, 5, 8)
-	m, err = NewAggregator(dir).Integrate(1, 8, []SegmentRef{v2Shard0, v1Shard1})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Simulate Stage-2 compaction churning ONLY shard #0 [1..4] by replacing
-	// [1..2] with a merged segment [1..2] so shard #0 has uncovered sources while
-	// shard #1 [5..8] has 0 uncovered sources and is still legacy v1.
-	mergedRes, err := CompactHistoryDomainContext(ctx, dir, SegmentDatasetStateDomainChange, CompactionConfig{
-		MaxSteps:       2,
-		MaxSources:     2,
-		DeleteObsolete: false,
-	})
-	if err != nil || !mergedRes.Merged {
-		t.Fatalf("compact [1..2]: merged=%v err=%v", mergedRes.Merged, err)
-	}
-
-	// Policy seals shards with >= 2 rows (both shards are sealed).
-	policy := accountRoutingShardPolicy{maxSources: 16, targetRows: 2, targetBytes: accountRoutingShardTargetBytes}
-
-	// Idle turn 1 MUST upgrade legacy v1 shard #1 [5..8] BEFORE rewriting
-	// already-v2 sealed shard #0 [1..4].
-	built, err = refreshAccountHistoryRoutingWithPolicyContext(ctx, dir, false, nil, defaultAccountRoutingRefreshLimits(), policy)
-	if err != nil || !built {
-		t.Fatalf("turn 1 refresh: built=%v err=%v", built, err)
-	}
-	m1, err := LoadProductionManifest(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	shards1 := accountRoutingShards(m1)
-	if len(shards1) != 2 {
-		t.Fatalf("turn 1 shard count = %d, want 2", len(shards1))
-	}
-	if shards1[0].Path != v2Shard0.Path {
-		t.Fatalf("turn 1 unexpectedly rewrote already-v2 shard0 before upgrading v1 shard1")
-	}
-	ver1, err := accountRoutingShardVersion(ctx, dir, shards1[1])
-	if err != nil || ver1 != accountRoutingVersionV2 {
-		t.Fatalf("turn 1 shard1 version = %d err=%v, want v2", ver1, err)
-	}
-
-	// Idle turn 2 (now all shards are v2) MUST refresh shard #0 [1..4] to pick
-	// up the compacted [1..2] source.
-	built, err = refreshAccountHistoryRoutingWithPolicyContext(ctx, dir, false, nil, defaultAccountRoutingRefreshLimits(), policy)
-	if err != nil || !built {
-		t.Fatalf("turn 2 refresh: built=%v err=%v", built, err)
-	}
-	m2, err := LoadProductionManifest(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	shards2 := accountRoutingShards(m2)
-	if shards2[0].Path == v2Shard0.Path {
-		t.Fatalf("turn 2 did not refresh compacted shard0 after v1 upgrade finished")
-	}
-
-	// Idle turn 3 MUST be a zero-work no-op.
-	built, err = refreshAccountHistoryRoutingWithPolicyContext(ctx, dir, false, nil, defaultAccountRoutingRefreshLimits(), policy)
-	if err != nil || built {
-		t.Fatalf("turn 3 refresh: built=%v err=%v, want false, nil", built, err)
-	}
-}
-
-func TestHasPotentialIdleHistoryRoutingDetectsGapsAndV1Shards(t *testing.T) {
-	clearVerifiedAccountRoutingV2Cache()
+func TestHasPotentialIdleHistoryRoutingDetectsGaps(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	sysFuture := now.Add(time.Hour)
 
@@ -265,78 +166,6 @@ func TestHasPotentialIdleHistoryRoutingDetectsGapsAndV1Shards(t *testing.T) {
 	}
 	if !hasPotentialIdleHistoryRouting(mAccGap, now, sysFuture) {
 		t.Fatal("expected hasPotentialIdleHistoryRouting to detect account interior gap")
-	}
-
-	// 3. Fully covered legacy v1 shard triggers hasPotentialIdleHistoryRoutingWithDir,
-	//    then stops triggering once upgraded to v2.
-	dir := t.TempDir()
-	ctx := context.Background()
-	var refs []SegmentRef
-	for tx := uint64(1); tx <= 4; tx++ {
-		refs = append(refs, p5TestWriteHistorySegment(t, dir, tx, &rawdb.StateDomainChange{
-			FlatDomain: rawdb.StateFlatDomainAccountLatest,
-			Owner:      p5TestAccountAddr(6000 + tx),
-			PrevExists: true,
-			Prev:       []byte("v"),
-		})...)
-	}
-	m := NewManifest(1, 4, refs)
-	if err := PublishManifest(dir, m); err != nil {
-		t.Fatal(err)
-	}
-	sources, err := collectAccountRoutingSources(ctx, manifestLookupView(m))
-	if err != nil {
-		t.Fatal(err)
-	}
-	v1Shard := buildTestAccountRoutingV1Shard(t, dir, sources, 1, 4)
-	fullWithV1 := &Manifest{
-		Segments: append(append([]SegmentRef(nil), refs...),
-			SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentSmallSystemHistoryRouting, FromTxNum: 1, ToTxNum: 4},
-			SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentMetadataHistoryRouting, FromTxNum: 1, ToTxNum: 4, Rows: metadataRoutingMaxShardSources},
-			v1Shard,
-			SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentStorageHistoryRouting, FromTxNum: 1, ToTxNum: 4},
-		),
-	}
-	if hasPotentialIdleHistoryRouting(fullWithV1, now, sysFuture) {
-		t.Fatal("manifest-only check should be false when ranges are fully covered")
-	}
-	if !hasPotentialIdleHistoryRoutingWithDir(dir, fullWithV1, now, sysFuture) {
-		t.Fatal("expected hasPotentialIdleHistoryRoutingWithDir to detect upgradeable v1 shard")
-	}
-
-	// Degenerate v1 shard with NO contained active history source must NOT trigger
-	// an idle wakeup spin loop.
-	noContained := &Manifest{
-		Segments: []SegmentRef{
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 1, ToTxNum: 10},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentSmallSystemHistoryRouting, FromTxNum: 1, ToTxNum: 10},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentMetadataHistoryRouting, FromTxNum: 1, ToTxNum: 10, Rows: metadataRoutingMaxShardSources},
-			v1Shard, // [1..4] does not contain [1..10]
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccountHistoryRouting, FromTxNum: 1, ToTxNum: 10, LookupRoot: "sha256:0000000000000000000000000000000000000000000000000000000000000001"},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentStorageHistoryRouting, FromTxNum: 1, ToTxNum: 10},
-		},
-	}
-	markVerifiedAccountRoutingV2("sha256:0000000000000000000000000000000000000000000000000000000000000001")
-	if manifestHasUpgradeableAccountRoutingV1Shard(dir, noContained) {
-		t.Fatal("v1 shard with zero contained active sources must not trigger idle wakeup")
-	}
-
-	// After upgrading [1..4] to v2, hasPotentialIdleHistoryRoutingWithDir returns false.
-	v2Shard, built, err := buildAccountHistoryRoutingShard(ctx, dir, sources, 1, 4, 4, nil,
-		accountRoutingDictionaryBudget{remaining: accountRoutingIdleDictionaryKeys}, 1)
-	if err != nil || !built {
-		t.Fatalf("build v2 shard: built=%v err=%v", built, err)
-	}
-	fullWithV2 := &Manifest{
-		Segments: append(append([]SegmentRef(nil), refs...),
-			SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentSmallSystemHistoryRouting, FromTxNum: 1, ToTxNum: 4},
-			SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentMetadataHistoryRouting, FromTxNum: 1, ToTxNum: 4, Rows: metadataRoutingMaxShardSources},
-			v2Shard,
-			SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentStorageHistoryRouting, FromTxNum: 1, ToTxNum: 4},
-		),
-	}
-	if hasPotentialIdleHistoryRoutingWithDir(dir, fullWithV2, now, sysFuture) {
-		t.Fatal("expected hasPotentialIdleHistoryRoutingWithDir to return false once all shards are v2")
 	}
 }
 

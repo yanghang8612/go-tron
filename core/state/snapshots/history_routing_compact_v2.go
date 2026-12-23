@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"sync/atomic"
 )
 
 const (
@@ -42,39 +41,7 @@ var (
 	accountRoutingMagicV3 = [8]byte{'G', 'T', 'A', 'C', 'R', 'T', '0', '3'}
 
 	accountRoutingKeyDomainSepV3Bytes = []byte(accountRoutingKeyDomainSepV3)
-	compactRoutingV2Enabled           atomic.Bool
 )
-
-type compactRoutingV2CtxKey struct{}
-
-func withCompactRoutingV2(ctx context.Context, enabled bool) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, compactRoutingV2CtxKey{}, enabled)
-}
-
-func compactRoutingV2EnabledForContext(ctx context.Context) bool {
-	if ctx != nil {
-		if v, ok := ctx.Value(compactRoutingV2CtxKey{}).(bool); ok {
-			return v
-		}
-	}
-	return CompactRoutingV2Enabled()
-}
-
-// SetCompactRoutingV2Enabled toggles whether newly built storage, auxiliary-KV,
-// and account history routing shards use the compact V2/V3 columnar Zstd format
-// (GTSTRT02 / GTAUXR02 / GTACRT03). Readers always support both legacy and
-// compact formats unconditionally regardless of this setting.
-func SetCompactRoutingV2Enabled(enabled bool) {
-	compactRoutingV2Enabled.Store(enabled)
-}
-
-// CompactRoutingV2Enabled reports whether new routing shards emit compact V2/V3.
-func CompactRoutingV2Enabled() bool {
-	return compactRoutingV2Enabled.Load()
-}
 
 func hashedRoutingKeyHash64(h [hashedRoutingKeyHashBytes]byte) uint64 {
 	return binary.BigEndian.Uint64(h[:8])

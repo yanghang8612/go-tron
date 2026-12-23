@@ -164,7 +164,7 @@ func TestRetiredHistoryRoutingCancellationMigrationAndBadLeases(t *testing.T) {
 func TestRetiredHistoryRoutingBoundsCursorAndIdentity(t *testing.T) {
 	dir, m, _ := retiredRoutingFixture(t)
 	for i := 0; i < 300; i++ {
-		data := append(append([]byte(nil), accountRoutingMagic[:]...), []byte(fmt.Sprint(i))...)
+		data := append(append([]byte(nil), accountRoutingMagicV3[:]...), []byte(fmt.Sprint(i))...)
 		sum := sha256.Sum256(data)
 		ref := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccountHistoryRouting, FromTxNum: 1, ToTxNum: 3, Size: uint64(len(data)), Checksum: fmt.Sprintf("sha256:%x", sum), LookupRoot: fmt.Sprintf("sha256:%x", sum), Path: fmt.Sprintf("history/account-routing-1-3-%x.route", sum)}
 		if !historyRoutingRetiredObject(ref) {

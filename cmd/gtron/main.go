@@ -1857,7 +1857,6 @@ func gtron(ctx *cli.Context) error {
 		// controlled by postingPrune below.
 		var fullIndexPrune statepruning.StateChangeIndexPruneFunc
 		statesnapshots.SetOmitV12HistoryIndex(true)
-		statesnapshots.SetCompactRoutingV2Enabled(true)
 		steadyMinBlocks, steadyMinTxNums := steadyColdHistoryMinBatch(prunePolicy.HistoryWindow)
 		domainLifecycle = statepruning.NewSnapshotLifecycle(newDomainPrunerChainSource(bc, syncService), statepruning.SnapshotLifecycleConfig{
 			Snapshot: statesnapshots.Config{
@@ -1892,7 +1891,6 @@ func gtron(ctx *cli.Context) error {
 				CompactEventLogs:           buildEventLogSnapshots && ctx.Bool(snapshotCompactEventLogsFlag.Name),
 				UpgradeHistoryAccessorsV12: true,
 				OmitV12HistoryIndex:        true,
-				CompactRoutingV2:           true,
 				UpgradeHistoryV7:           true,
 				EventLogVersion:            eventLogVersion,
 				EventLogTxHashResolver:      statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()),

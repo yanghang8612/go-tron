@@ -132,35 +132,57 @@ func seedCompactRoutingTestSegments(t *testing.T, dir string, numSegs, keysPerSe
 	return loaded, acctOwners, storageKeys, auxKeys
 }
 
-func TestCompactRoutingV2_AllThreeFamiliesBuildCheckCacheUpgradeAndSavings(t *testing.T) {
+func TestCompactRoutingV2_AllThreeFamiliesBuildCheckCacheAndAppend(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	// 36 segments (> 32 so bucket 0 + bucket 1 are both populated) × 40 keys/seg = 1,440+ unique rows/family (> 1,024 rows -> multi-page!).
 	manifest, acctOwners, storageKeys, auxKeys := seedCompactRoutingTestSegments(t, dir, 36, 40)
 
-	// Step 1: Build legacy V1/V2 shards first (CompactRoutingV2Enabled=false).
-	SetCompactRoutingV2Enabled(false)
-	defer SetCompactRoutingV2Enabled(false)
-
+	// Step 1: Build Compact Routing V2/V3 shards directly across all 3 families.
 	storPolicy := storageRoutingShardPolicy{maxSources: 128, targetRows: 1_000_000, targetBytes: 64 << 20}
-	storV1, ok, err := buildStorageHistoryRoutingWithPolicy(ctx, dir, manifest, 128, storageRoutingIdleDictionaryKeys, storPolicy, true)
+	storV2, ok, err := buildStorageHistoryRoutingWithPolicy(ctx, dir, manifest, 128, storageRoutingIdleDictionaryKeys, storPolicy, true)
 	if err != nil || !ok {
-		t.Fatalf("build legacy storage routing: ok=%v err=%v", ok, err)
+		t.Fatalf("build compact storage routing: ok=%v err=%v", ok, err)
 	}
-	auxV1, ok, err := buildAuxKVHistoryRoutingWithPolicy(ctx, dir, manifest, 128, hashedRoutingIdleDictionaryKeys, storPolicy, true)
+	auxV2, ok, err := buildAuxKVHistoryRoutingWithPolicy(ctx, dir, manifest, 128, hashedRoutingIdleDictionaryKeys, storPolicy, true)
 	if err != nil || !ok {
-		t.Fatalf("build legacy aux-kv routing: ok=%v err=%v", ok, err)
+		t.Fatalf("build compact aux-kv routing: ok=%v err=%v", ok, err)
 	}
 	acctPolicy := accountRoutingShardPolicy{maxSources: 128, targetRows: 1_000_000, targetBytes: 64 << 20}
-	acctV2, ok, err := buildAccountHistoryRoutingWithPolicy(ctx, dir, manifest, 128, accountRoutingDictionaryBudget{remaining: accountRoutingIdleDictionaryKeys}, acctPolicy, true)
+	acctV3, ok, err := buildAccountHistoryRoutingWithPolicy(ctx, dir, manifest, 128, accountRoutingDictionaryBudget{remaining: accountRoutingIdleDictionaryKeys}, acctPolicy, true)
 	if err != nil || !ok {
-		t.Fatalf("build legacy account routing: ok=%v err=%v", ok, err)
+		t.Fatalf("build compact account routing: ok=%v err=%v", ok, err)
 	}
-	if _, err := NewAggregator(dir).Integrate(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{storV1, auxV1, acctV2}); err != nil {
-		t.Fatalf("integrate legacy shards: %v", err)
+	if _, err := NewAggregator(dir).Integrate(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{storV2, auxV2, acctV3}); err != nil {
+		t.Fatalf("integrate compact shards: %v", err)
 	}
 
-	// Capture legacy lookup oracle across present + missing keys.
+	// Verify compact magics on disk.
+	for _, tc := range []struct {
+		ref   SegmentRef
+		magic [8]byte
+	}{
+		{storV2, storageRoutingMagicV2},
+		{auxV2, auxKVRoutingMagicV2},
+		{acctV3, accountRoutingMagicV3},
+	} {
+		raw, err := os.ReadFile(filepath.Join(dir, tc.ref.Path))
+		if err != nil || !bytes.Equal(raw[:8], tc.magic[:]) {
+			t.Fatalf("magic check for %s failed: got %q err=%v", tc.ref.Path, string(raw[:min(8, len(raw))]), err)
+		}
+	}
+
+	// Verify strict Check*HistoryRouting on all 3 compact shards.
+	if err := CheckStorageHistoryRouting(dir, storV2); err != nil {
+		t.Fatalf("CheckStorageHistoryRouting(V2): %v", err)
+	}
+	if err := CheckAuxKVHistoryRouting(dir, auxV2); err != nil {
+		t.Fatalf("CheckAuxKVHistoryRouting(V2): %v", err)
+	}
+	if err := CheckAccountHistoryRouting(dir, acctV3); err != nil {
+		t.Fatalf("CheckAccountHistoryRouting(V3): %v", err)
+	}
+
 	type lookupResult struct {
 		bound uint64
 		mask  uint64
@@ -236,86 +258,16 @@ func TestCompactRoutingV2_AllThreeFamiliesBuildCheckCacheUpgradeAndSavings(t *te
 		}
 		return storRes, auxRes, acctRes
 	}
-	wantStor, wantAux, wantAcct := queryAll(storV1, auxV1, acctV2, nil)
-	// Confirm hot multi-bucket key has bits 0 and 1 set (mask == 0x3).
+	wantStor, wantAux, wantAcct := queryAll(storV2, auxV2, acctV3, nil)
+	// Confirm hot multi-bucket key has bits 0 and 1 set (mask == 0x3) and absent key is not found.
 	if !wantStor[0].found || wantStor[0].mask != 0x3 || !wantAux[0].found || wantAux[0].mask != 0x3 || !wantAcct[0].found || wantAcct[0].mask != 0x3 {
 		t.Fatalf("expected hot multi-bucket mask 0x3, got stor=%+v aux=%+v acct=%+v", wantStor[0], wantAux[0], wantAcct[0])
 	}
-
-	// Step 2: Dry-run streaming UpgradeRoutingV2Context.
-	dry, err := UpgradeRoutingV2Context(ctx, dir, RoutingV2UpgradeOptions{DryRun: true})
-	if err != nil {
-		t.Fatalf("UpgradeRoutingV2Context(dry-run): %v", err)
-	}
-	if dry.TotalShards != 3 || dry.EligibleShards != 3 || dry.AlreadyCompact != 0 || dry.BytesBefore != storV1.Size+auxV1.Size+acctV2.Size {
-		t.Fatalf("unexpected dry-run result: %+v", dry)
+	if wantStor[len(wantStor)-1].found || wantAux[len(wantAux)-1].found || wantAcct[len(wantAcct)-1].found {
+		t.Fatalf("expected absent keys not found")
 	}
 
-	// Step 3: Real streaming upgrade (zero .kv rescans!).
-	up, err := UpgradeRoutingV2Context(ctx, dir, RoutingV2UpgradeOptions{})
-	if err != nil {
-		t.Fatalf("UpgradeRoutingV2Context: %v", err)
-	}
-	if up.Upgraded != 3 || up.RemainingEligible != 0 || up.BytesAfter >= up.BytesBefore {
-		t.Fatalf("unexpected upgrade result: %+v", up)
-	}
-	t.Logf("Compact Routing V2/V3 streaming upgrade: %d -> %d B (%.1f%% smaller)",
-		up.BytesBefore, up.BytesAfter, 100*(1-float64(up.BytesAfter)/float64(up.BytesBefore)))
-	if float64(up.BytesAfter) > float64(up.BytesBefore)*0.5 {
-		t.Fatalf("expected >50%% routing byte savings, got %d -> %d B", up.BytesBefore, up.BytesAfter)
-	}
-
-	// Idempotent second run.
-	again, err := UpgradeRoutingV2Context(ctx, dir, RoutingV2UpgradeOptions{})
-	if err != nil {
-		t.Fatalf("UpgradeRoutingV2Context(second): %v", err)
-	}
-	if again.EligibleShards != 0 || again.AlreadyCompact != 3 || again.Upgraded != 0 {
-		t.Fatalf("unexpected second upgrade run: %+v", again)
-	}
-
-	mUp, err := LoadProductionManifest(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var storV2, auxV2, acctV3 SegmentRef
-	for _, r := range mUp.Segments {
-		switch r.Kind {
-		case SegmentStorageHistoryRouting:
-			storV2 = r
-		case SegmentAuxiliaryKVHistoryRouting:
-			auxV2 = r
-		case SegmentAccountHistoryRouting:
-			acctV3 = r
-		}
-	}
-	// Verify upgraded magics on disk.
-	for _, tc := range []struct {
-		ref   SegmentRef
-		magic [8]byte
-	}{
-		{storV2, storageRoutingMagicV2},
-		{auxV2, auxKVRoutingMagicV2},
-		{acctV3, accountRoutingMagicV3},
-	} {
-		raw, err := os.ReadFile(filepath.Join(dir, tc.ref.Path))
-		if err != nil || !bytes.Equal(raw[:8], tc.magic[:]) {
-			t.Fatalf("magic check for %s failed: got %q err=%v", tc.ref.Path, string(raw[:min(8, len(raw))]), err)
-		}
-	}
-
-	// Verify strict Check*HistoryRouting on all 3 upgraded compact shards!
-	if err := CheckStorageHistoryRouting(dir, storV2); err != nil {
-		t.Fatalf("CheckStorageHistoryRouting(V2): %v", err)
-	}
-	if err := CheckAuxKVHistoryRouting(dir, auxV2); err != nil {
-		t.Fatalf("CheckAuxKVHistoryRouting(V2): %v", err)
-	}
-	if err := CheckAccountHistoryRouting(dir, acctV3); err != nil {
-		t.Fatalf("CheckAccountHistoryRouting(V3): %v", err)
-	}
-
-	// Verify exact lookup parity via BOTH direct open AND ImmutableReadCache!
+	// Verify exact lookup parity via ImmutableReadCache (cold + warm hits).
 	immCache := newImmutableReadCache(dir, ImmutableReadCacheConfig{
 		AccountRoutingPageBytes: 4 << 20,
 		StorageRoutingPageBytes: 4 << 20,
@@ -323,30 +275,28 @@ func TestCompactRoutingV2_AllThreeFamiliesBuildCheckCacheUpgradeAndSavings(t *te
 	})
 	defer immCache.Close()
 
-	for _, cache := range []*ImmutableReadCache{nil, immCache, immCache} {
-		gotStor, gotAux, gotAcct := queryAll(storV2, auxV2, acctV3, cache)
+	for pass := 0; pass < 2; pass++ {
+		gotStor, gotAux, gotAcct := queryAll(storV2, auxV2, acctV3, immCache)
 		for i := range wantStor {
 			if gotStor[i] != wantStor[i] {
-				t.Fatalf("storage lookup[%d] (cache=%v) mismatch: got %+v want %+v", i, cache != nil, gotStor[i], wantStor[i])
+				t.Fatalf("storage lookup[%d] (pass=%d) mismatch: got %+v want %+v", i, pass, gotStor[i], wantStor[i])
 			}
 		}
 		for i := range wantAux {
 			if gotAux[i] != wantAux[i] {
-				t.Fatalf("aux-kv lookup[%d] (cache=%v) mismatch: got %+v want %+v", i, cache != nil, gotAux[i], wantAux[i])
+				t.Fatalf("aux-kv lookup[%d] (pass=%d) mismatch: got %+v want %+v", i, pass, gotAux[i], wantAux[i])
 			}
 		}
 		for i := range wantAcct {
 			if gotAcct[i] != wantAcct[i] {
-				t.Fatalf("account lookup[%d] (cache=%v) mismatch: got %+v want %+v", i, cache != nil, gotAcct[i], wantAcct[i])
+				t.Fatalf("account lookup[%d] (pass=%d) mismatch: got %+v want %+v", i, pass, gotAcct[i], wantAcct[i])
 			}
 		}
 	}
 
-	// Step 4: Verify direct build with CompactRoutingV2Enabled=true + append-only extension.
-	SetCompactRoutingV2Enabled(true)
+	// Step 2: Verify direct build + append-only extension.
 	dirDirect := t.TempDir()
 	mDirect, _, _, _ := seedCompactRoutingTestSegments(t, dirDirect, 6, 30)
-	// First build covering sources [1..3], then append-only extend to [1..6].
 	sources, err := collectAccountRoutingSources(ctx, mDirect)
 	if err != nil {
 		t.Fatal(err)
@@ -539,40 +489,7 @@ func TestCompactRoutingV2_CollisionMergeTamperFailClosedAndOvershootGuard(t *tes
 		t.Fatalf("after retainShards(empty): len=%d used=%d, want 0 / 0", lru.order.Len(), lru.usedBytes)
 	}
 
-	// 5. withCompactRoutingV2 overrides global flag cleanly per context.
-	SetCompactRoutingV2Enabled(false)
-	if !compactRoutingV2EnabledForContext(withCompactRoutingV2(ctx, true)) {
-		t.Fatal("expected withCompactRoutingV2(true) to override global false")
-	}
-	SetCompactRoutingV2Enabled(true)
-	defer SetCompactRoutingV2Enabled(false)
-	if compactRoutingV2EnabledForContext(withCompactRoutingV2(ctx, false)) {
-		t.Fatal("expected withCompactRoutingV2(false) to override global true")
-	}
-
-	// 6. hasPotentialRoutingV2Upgrade is manifest-only (does not open files pre-admission).
-	probeRunner := &Runner{
-		cfg: Config{
-			Dir:              filepath.Join(t.TempDir(), "nonexistent-dir"),
-			HistoryDataset:   SegmentDatasetStateDomainChange,
-			CompactRoutingV2: true,
-		},
-	}
-	probeManifest := &Manifest{
-		Generation: 5,
-		Segments: []SegmentRef{{
-			Dataset:   SegmentDatasetStateDomainChange,
-			Kind:      SegmentStorageHistoryRouting,
-			FromTxNum: 1,
-			ToTxNum:   100,
-			Path:      "history/missing-shard.route",
-		}},
-	}
-	if !probeRunner.hasPotentialRoutingV2Upgrade(probeManifest, false) {
-		t.Fatal("expected manifest-only hasPotentialRoutingV2Upgrade=true without opening files")
-	}
-
-	// 7. Targeted retired routing cleanup deletes newly retired ref even when >2048
+	// 5. Targeted retired routing cleanup deletes newly retired ref even when >2048
 	// earlier retired entries precede it in manifest.Retired.
 	retDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(retDir, "history"), 0o755); err != nil {
