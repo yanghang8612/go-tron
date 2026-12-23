@@ -117,7 +117,7 @@ func TestHistorySourceWorkerConfig(t *testing.T) {
 		want  int
 		valid bool
 	}{
-		{value: "", want: 1, valid: true},
+		{value: "", want: 2, valid: true},
 		{value: "1", want: 1, valid: true},
 		{value: "2", want: 2, valid: true},
 		{value: "3", want: 3, valid: true},

@@ -1655,7 +1655,7 @@ func TestCheckerValidatesSnapshotSegmentsAndCodeHashes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("check snapshots: %v", err)
 	}
-	if report.SnapshotSegments != 4 || report.LatestRows != 1 || report.KVLatestRows != 1 || !report.CommitmentRootPresent {
+	if report.SnapshotSegments != 3 || report.LatestRows != 1 || report.KVLatestRows != 1 || !report.CommitmentRootPresent {
 		t.Fatalf("report = %+v", report)
 	}
 	code := []byte{0xde, 0xad}
@@ -1938,7 +1938,7 @@ func TestCheckerAcceptsHistoricalCodeHashFromColdSnapshots(t *testing.T) {
 	if err != nil {
 		t.Fatalf("check with cold historical code: %v", err)
 	}
-	if report.ReferencedCodeHashes != 2 || report.SnapshotSegments != 6 {
+	if report.ReferencedCodeHashes != 2 || report.SnapshotSegments != 5 {
 		t.Fatalf("report = %+v", report)
 	}
 }

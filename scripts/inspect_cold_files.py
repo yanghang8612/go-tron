@@ -87,24 +87,41 @@ def header_info(fd, size):
 
     magic = b[:8]
     out["magic_hex"] = magic.hex()
-    if magic == b"gtcblk01":
+    if magic == b"gtkcseg1":
+        need(80)
+        fmt_ver, logical_ver = u32(b, 8), u32(b, 12)
+        rec_count, key_count = u64(b, 32), u64(b, 40)
+        out.update(format="history-key-clustered", container_version=fmt_ver,
+                   inner_version=logical_ver, rows=rec_count, row_unit="records",
+                   keys=key_count)
+        if size < 152:
+            raise ValueError("truncated V7 key-clustered segment")
+        f = os.pread(fd, 64, size - 64)
+        out["read_bytes"] += len(f)
+        if len(f) != 64 or f[:8] != b"gtkcend1":
+            raise ValueError("invalid V7 key-clustered footer")
+        page_count, dir_off, dir_len, logical = struct.unpack_from(">4Q", f, 8)
+        if dir_off < 88 or dir_len != page_count * 48 or dir_off + dir_len + 64 != size:
+            raise ValueError("invalid V7 page directory bounds")
+        out.update(pages=page_count, logical_bytes=logical)
+    elif magic == b"gtcblk01":
         need(48)
         v = u32(b, 8)
         out.update(format="compressed-block", container_version=v)
         if v == 1:
             out.update(rows=u64(b, 16), row_unit="records",
                        chunks=u64(b, 24), logical_bytes=u64(b, 32))
-        elif v in (2, 3):
+        elif v in (2, 3, 4, 5):
             if size < 96 or any(b[16:48]):
                 raise ValueError("invalid footer container header")
             f = os.pread(fd, 48, size - 48)
             out["read_bytes"] += len(f)
-            if len(f) != 48 or f[:8] != (b"gtcend02" if v == 2 else b"gtcend03"):
+            if len(f) != 48 or f[:8] != (b"gtcend03" if v == 3 else b"gtcend02"):
                 raise ValueError("invalid container footer")
-            if v == 2:
+            if v in (2, 4, 5):
                 count, blocks, logical, off, length = struct.unpack_from(">5Q", f, 8)
                 if off < 48 or length != blocks * 28 or off + length != size - 48:
-                    raise ValueError("invalid V2 table bounds")
+                    raise ValueError("invalid footer table bounds")
                 out.update(rows=count, row_unit="records", chunks=blocks,
                            logical_bytes=logical)
             else:
@@ -131,14 +148,14 @@ def header_info(fd, size):
         need(36)
         v = u32(b, 8)
         out.update(format=magic.decode(), inner_version=v)
-        if v in range(1, 8):
+        if v in range(1, 14):
             out.update(rows=u64(b, 28), row_unit="records")
             if magic == b"gtsdcseg":
                 out["logical_bytes"] = size
-            if magic == b"gtsdckv1" and v in (6, 7):
+            if magic == b"gtsdckv1" and v >= 6:
                 need(112)
-                out.update(key_instances=u64(b, 40))
-                if v == 7:
+                out.update(key_instances=u64(b, 40), blocks=u64(b, 48))
+                if v >= 7:
                     need(120)
                     out["posting_bytes"] = u64(b, 104)
     elif magic in (b"gtlatseg", b"gtlatidx", b"gtlatbt1"):
@@ -157,13 +174,22 @@ def header_info(fd, size):
                  b"gtsblm1\n": "bloom_rows"}
         out.update(format=magic.decode().strip(), inner_version=1,
                    rows=u64(b, 24), row_unit=units.get(magic))
-    elif magic in (b"gtevlg1\n", b"gtevlg2\n", b"gtevlg3\n", b"gtevlg4\n"):
+    elif magic in (b"gtevlg1\n", b"gtevlg2\n", b"gtevlg3\n", b"gtevlg4\n",
+                   b"gtevlg5\n", b"gtevlg6\n", b"gtevlg7\n", b"gtevlg8\n"):
         out.update(format="event-log", inner_version=int(chr(magic[6])))
-        # The count prefix is identical in V1..V4; no frame directories read.
+        # The count prefix is identical in V1..V8; no frame directories read.
         need(32)
         out.update(rows=u64(b, 24), row_unit="logs")
-    elif magic == b"gtevlx2\n":
-        out.update(format="event-log-index", inner_version=2)
+    elif magic in (b"gtevlx2\n", b"gtevlx3\n"):
+        out.update(format="event-log-index", inner_version=int(chr(magic[6])))
+    elif magic in (b"GTSTRT02", b"GTAUXR02", b"GTACRT03"):
+        need(64)
+        out.update(format=magic.decode(), inner_version=u32(b, 8),
+                   sources=u32(b, 12), rows=u64(b, 16), row_unit="keys",
+                   pages=u64(b, 24))
+    elif magic in (b"GTMETR01", b"GTSMLR01", b"GTSYSR01"):
+        need(12)
+        out.update(format=magic.decode(), inner_version=u32(b, 8))
     return out
 
 

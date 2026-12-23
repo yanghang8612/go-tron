@@ -209,7 +209,7 @@ func TestHistoryStagingResetColdTailIsolationIsDurableAndIdempotent(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if merged.HistoryStagingResetEpoch != 2 || len(merged.Segments) != 3 {
+	if merged.HistoryStagingResetEpoch != 2 || len(merged.Segments) != 2 {
 		t.Fatalf("new-epoch merged manifest: %+v", merged)
 	}
 	for _, ref := range merged.Segments {

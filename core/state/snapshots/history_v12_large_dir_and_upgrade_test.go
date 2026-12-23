@@ -371,6 +371,7 @@ func buildVersionedHistoryTrioFixture(t *testing.T, dir string, fromTx, toTx uin
 	if !ok {
 		t.Fatal("missing state-domain-change dataset")
 	}
+	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 	// First build standard trio (which writes V6 .seg + V8 .idx + V12 .kv), then
 	// rebuild ONLY the accessor at the requested legacy version (V9 or V10) so we
 	// have an exact authentic V9/V10 trio on disk.

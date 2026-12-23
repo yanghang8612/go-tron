@@ -28,7 +28,7 @@ func offlineLegacyHistoryFixture(t *testing.T) (ethdb.KeyValueStore, OfflineHist
 		t.Fatal("fixture publication did not stop")
 	}
 	m := offlineHistoryManifest(t, opts.SnapshotDir)
-	if len(m.Segments) != 3 {
+	if len(m.Segments) != 2 {
 		t.Fatalf("fixture did not build history: %v", err)
 	}
 	m.Chain = nil
@@ -179,7 +179,7 @@ func TestOfflineHistoryLegacyRejectsUnprovenInputsWithoutWrites(t *testing.T) {
 				}
 			case "missing-companion":
 				for _, ref := range offlineHistoryManifest(t, opts.SnapshotDir).Segments {
-					if ref.Kind == snapshots.SegmentInverted {
+					if ref.Kind == snapshots.SegmentAccessor {
 						if err := os.Remove(filepath.Join(opts.SnapshotDir, ref.Path)); err != nil {
 							t.Fatal(err)
 						}

@@ -120,6 +120,7 @@ func TestStateDomainChangeV9MixedPostingRoundTrip(t *testing.T) {
 }
 
 func TestStateDomainChangeV9StrictCoverageRejectsForgedLocator(t *testing.T) {
+	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 	dir := t.TempDir()
 	db := rawdb.NewMemoryDatabase()
 	for tx := uint64(1); tx <= 140; tx++ {

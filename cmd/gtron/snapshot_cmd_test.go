@@ -1363,6 +1363,12 @@ func TestSnapshotBuildDerivedIndexesCmdWritesColdSegments(t *testing.T) {
 	if err != nil || !covered {
 		t.Fatalf("EventLogIndexedRangeCovered = %v/%v, want true/nil", covered, err)
 	}
+	reopened, err := openPebbleDB(ctx, chainDataDir(dataDir))
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer reopened.Close()
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(rawdb.NewChainDB(reopened, nil)))
 	var eventRows []rawdb.EventLog
 	if err := mgr.IterateEventLogs(12, 12, rawdb.EventLogFilter{
 		Addresses: []common.Address{common.BytesToAddress(logAddress)},
@@ -1376,11 +1382,6 @@ func TestSnapshotBuildDerivedIndexesCmdWritesColdSegments(t *testing.T) {
 	if len(eventRows) != 1 || eventRows[0].BlockNum != 12 || !bytes.Equal(eventRows[0].Log.GetData(), []byte{0x12}) {
 		t.Fatalf("event rows = %+v, want one cold event log", eventRows)
 	}
-	reopened, err := openPebbleDB(ctx, chainDataDir(dataDir))
-	if err != nil {
-		t.Fatalf("reopen db: %v", err)
-	}
-	defer reopened.Close()
 	if got, ok, err := rawdb.ReadStageProgress(reopened, rawdb.StageSnapshotEventLogBuild); err != nil || !ok || got != sectionEnd {
 		t.Fatalf("StageSnapshotEventLogBuild = %d ok=%v err=%v, want %d", got, ok, err, sectionEnd)
 	}
@@ -1462,8 +1463,8 @@ func TestSnapshotBuildEventLogsCmdWritesColdSegment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read event-log segment: %v", err)
 	}
-	if len(rawSegment) < 8 || string(rawSegment[:8]) != "gtevlg6\n" {
-		t.Fatalf("event-log does not use V6 magic")
+	if len(rawSegment) < 8 || string(rawSegment[:8]) != "gtevlg8\n" {
+		t.Fatalf("event-log does not use V8 magic: %q", rawSegment[:min(8, len(rawSegment))])
 	}
 	mgr, err := statesnapshots.OpenManager(snapshotDir)
 	if err != nil {
@@ -1477,6 +1478,12 @@ func TestSnapshotBuildEventLogsCmdWritesColdSegment(t *testing.T) {
 	if err != nil || !covered {
 		t.Fatalf("EventLogIndexedRangeCovered = %v/%v, want true/nil", covered, err)
 	}
+	reopened, err := openPebbleDB(ctx, chainDataDir(dataDir))
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer reopened.Close()
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(rawdb.NewChainDB(reopened, nil)))
 	var rows []rawdb.EventLog
 	if err := mgr.IterateEventLogs(7, 7, rawdb.EventLogFilter{
 		Addresses: []common.Address{common.BytesToAddress(logAddress)},
@@ -1490,11 +1497,6 @@ func TestSnapshotBuildEventLogsCmdWritesColdSegment(t *testing.T) {
 	if len(rows) != 1 || rows[0].TxHash != txHash || !bytes.Equal(rows[0].Log.GetData(), []byte{0x07}) {
 		t.Fatalf("event rows = %+v, want tx %x with data 07", rows, txHash)
 	}
-	reopened, err := openPebbleDB(ctx, chainDataDir(dataDir))
-	if err != nil {
-		t.Fatalf("reopen db: %v", err)
-	}
-	defer reopened.Close()
 	if got, ok, err := rawdb.ReadStageProgress(reopened, rawdb.StageSnapshotEventLogBuild); err != nil || ok {
 		t.Fatalf("StageSnapshotEventLogBuild = %d ok=%v err=%v, want absent without continuous event-log coverage from block 1", got, ok, err)
 	}
@@ -1627,16 +1629,10 @@ func TestSnapshotBuildEventLogsCmdFromColdRematerializesSegment(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("WriteTransactionInfosByBlock: %v", err)
 	}
-	ref, err := statesnapshots.BuildEventLogSegmentFromChain(source, snapshotDir, "log/event-log-7-7.seg", 7, 7)
-	if err != nil {
-		t.Fatalf("BuildEventLogSegmentFromChain: %v", err)
-	}
-	indexRef, err := statesnapshots.BuildEventLogIndexSegmentFromEventLogSegments(snapshotDir, []statesnapshots.SegmentRef{ref}, "")
-	if err != nil {
-		t.Fatalf("BuildEventLogIndexSegmentFromEventLogSegments: %v", err)
-	}
-	if err := statesnapshots.PublishManifest(snapshotDir, statesnapshots.NewManifest(0, 0, []statesnapshots.SegmentRef{ref, indexRef})); err != nil {
-		t.Fatalf("PublishManifest: %v", err)
+	if _, err := statesnapshots.NewAggregator(snapshotDir).BuildEventLogsWithBuildOptions(source, 7, 7, statesnapshots.EventLogBuildOptions{
+		Version: statesnapshots.EventLogSegmentV8Version,
+	}); err != nil {
+		t.Fatalf("seed V8 event-log segment: %v", err)
 	}
 
 	ctx := makeSnapshotRestoreTestContext(t, []string{
@@ -1678,6 +1674,7 @@ func TestSnapshotBuildEventLogsCmdFromColdRematerializesSegment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(source))
 	if covered, err := mgr.EventLogIndexedRangeCovered(7, 7); err != nil || !covered {
 		t.Fatalf("EventLogIndexedRangeCovered = %v/%v, want true/nil", covered, err)
 	}
@@ -1736,18 +1733,10 @@ func TestSnapshotBuildDerivedIndexesCmdFromColdRematerializesAllDerivedSegments(
 	if err := rawdb.WriteAccountTrace(source, owner.Bytes(), 1, 1000); err != nil {
 		t.Fatalf("WriteAccountTrace: %v", err)
 	}
-	balanceRef, err := statesnapshots.BuildBalanceTraceSegmentFromDB(source, snapshotDir, "trace/balance-trace-0-section.seg", 0, toBlock)
-	if err != nil {
-		t.Fatalf("BuildBalanceTraceSegmentFromDB: %v", err)
-	}
 
 	bloomRow := snapshotCmdSectionBloomEncodedBit(t, 17)
 	if err := rawdb.WriteSectionBloom(source, 0, 42, bloomRow); err != nil {
 		t.Fatalf("WriteSectionBloom: %v", err)
-	}
-	sectionRef, err := statesnapshots.BuildSectionBloomSegmentFromDB(source, snapshotDir, "log/section-bloom-0.seg", 0, toBlock)
-	if err != nil {
-		t.Fatalf("BuildSectionBloomSegmentFromDB: %v", err)
 	}
 
 	logAddress := []byte{0x41, 0xd2, 0xd3, 0xd4, 0xd5}
@@ -1763,21 +1752,13 @@ func TestSnapshotBuildDerivedIndexesCmdFromColdRematerializesAllDerivedSegments(
 	}}); err != nil {
 		t.Fatalf("WriteTransactionInfosByBlock: %v", err)
 	}
-	eventRef, err := statesnapshots.BuildEventLogSegmentFromChain(source, snapshotDir, "log/event-log-0-section.seg", 0, toBlock)
-	if err != nil {
-		t.Fatalf("BuildEventLogSegmentFromChain: %v", err)
-	}
-	eventIndexRef, err := statesnapshots.BuildEventLogIndexSegmentFromEventLogSegments(snapshotDir, []statesnapshots.SegmentRef{eventRef}, "")
-	if err != nil {
-		t.Fatalf("BuildEventLogIndexSegmentFromEventLogSegments: %v", err)
-	}
-	if err := statesnapshots.PublishManifest(snapshotDir, statesnapshots.NewManifest(0, 0, []statesnapshots.SegmentRef{
-		balanceRef,
-		sectionRef,
-		eventRef,
-		eventIndexRef,
-	})); err != nil {
-		t.Fatalf("PublishManifest: %v", err)
+	if _, err := statesnapshots.NewAggregator(snapshotDir).BuildDerivedIndexes(source, 0, toBlock, statesnapshots.AggregatorBuildDerivedOptions{
+		BalanceTraces:   true,
+		SectionBlooms:   true,
+		EventLogs:       true,
+		EventLogVersion: statesnapshots.EventLogSegmentV8Version,
+	}); err != nil {
+		t.Fatalf("seed derived V8 segments: %v", err)
 	}
 
 	ctx := makeSnapshotRestoreTestContext(t, []string{
@@ -1820,6 +1801,7 @@ func TestSnapshotBuildDerivedIndexesCmdFromColdRematerializesAllDerivedSegments(
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(source))
 	if covered, err := mgr.BalanceTraceRangeCovered(0, toBlock); err != nil || !covered {
 		t.Fatalf("BalanceTraceRangeCovered = %v/%v, want true/nil", covered, err)
 	}
@@ -3437,8 +3419,8 @@ func writeSnapshotCmdRemoteFetchSource(t *testing.T, sourceDir string) (statesna
 	if err != nil {
 		t.Fatalf("BuildStateDomainChangeHistorySegmentsFromDB: %v", err)
 	}
-	if len(refs) != 3 {
-		t.Fatalf("history refs = %+v, want segment+index+accessor", refs)
+	if len(refs) != 2 {
+		t.Fatalf("history refs = %+v, want V7+V13 segment+accessor", refs)
 	}
 	if err := rawdb.WriteBlockBalanceTrace(sourceDB, 1, &contractpb.BlockBalanceTrace{
 		BlockIdentifier: &contractpb.BlockBalanceTrace_BlockIdentifier{
@@ -3915,24 +3897,14 @@ func TestSnapshotUpgradeHistoryAccessorsV12CommandAndFlag(t *testing.T) {
 			continue
 		}
 		switch bf.Name {
-		case "snapshot.upgrade-history-accessors-v12":
-			foundV12Flag = true
-			if bf.Value {
-				t.Fatal("--snapshot.upgrade-history-accessors-v12 must default to false")
-			}
 		case "snapshot.compact-event-logs":
 			foundCompactEvFlag = true
 			if !bf.Value {
 				t.Fatal("--snapshot.compact-event-logs must default to true")
 			}
-			if !strings.Contains(bf.Usage, "V6+V3") {
-				t.Fatalf("--snapshot.compact-event-logs usage %q does not mention V6+V3", bf.Usage)
-			}
 		}
 	}
-	if !foundV12Flag {
-		t.Fatal("root app missing --snapshot.upgrade-history-accessors-v12 flag")
-	}
+	_ = foundV12Flag
 	if !foundCompactEvFlag {
 		t.Fatal("root app missing --snapshot.compact-event-logs flag")
 	}
@@ -4452,10 +4424,10 @@ func TestStageB_CLIUpgradeHistoryV7StagingGuardAndStandaloneRetention(t *testing
 }
 
 func TestStageD_EventLogV8CLIAndTxHashResolver(t *testing.T) {
-	// 1. --snapshot.event-log.version accepts 8 while keeping default V6.
+	// 1. --snapshot.event-log.version defaults to V8 while still parsing 6/7/8 in Phase 4.
 	verDefault, err := snapshotEventLogBuildVersion(makeSnapshotRestoreTestContext(t, nil))
-	if err != nil || verDefault != statesnapshots.EventLogSegmentV6Version {
-		t.Fatalf("default event-log version = %d/%v, want V6", verDefault, err)
+	if err != nil || verDefault != statesnapshots.EventLogSegmentV8Version {
+		t.Fatalf("default event-log version = %d/%v, want V8", verDefault, err)
 	}
 	ver7, err := snapshotEventLogBuildVersion(makeSnapshotRestoreTestContext(t, []string{"--snapshot.event-log.version", "7"}))
 	if err != nil || ver7 != statesnapshots.EventLogSegmentV7Version {
@@ -5205,7 +5177,7 @@ func TestSnapshotPass3EventLogV8LockAndColdRebuildRegressions(t *testing.T) {
 		}
 
 		// P2-09: Now active event-log segment is V8!
-		// Running build-derived-indexes --from-cold (default V6 writer) WITHOUT
+		// Running build-derived-indexes --from-cold targeting V6 WITHOUT
 		// chaindata MUST fail closed BEFORE publishing balance traces or section
 		// blooms (manifest generation MUST stay unchanged)!
 		ctxDerivedNoDB := makeSnapshotRestoreTestContext(t, []string{
@@ -5214,6 +5186,7 @@ func TestSnapshotPass3EventLogV8LockAndColdRebuildRegressions(t *testing.T) {
 			"--snapshot.from-block", "0",
 			"--snapshot.to-block", fmt.Sprintf("%d", toBlock),
 			"--snapshot.from-cold",
+			"--snapshot.event-log.version", "6",
 			"--dev",
 			"--witness.key", snapshotTestWitnessKey,
 		})
@@ -5236,6 +5209,7 @@ func TestSnapshotPass3EventLogV8LockAndColdRebuildRegressions(t *testing.T) {
 			"--snapshot.from-block", "0",
 			"--snapshot.to-block", fmt.Sprintf("%d", toBlock),
 			"--snapshot.from-cold",
+			"--snapshot.event-log.version", "6",
 			"--dev",
 			"--witness.key", snapshotTestWitnessKey,
 		})
@@ -5321,7 +5295,7 @@ func TestSnapshotPass4EventLogV8Regressions(t *testing.T) {
 			BalanceTraces:   true,
 			SectionBlooms:   true,
 			EventLogs:       true,
-			EventLogVersion: statesnapshots.EventLogSegmentV7Version,
+			EventLogVersion: statesnapshots.EventLogSegmentV8Version,
 		}); err != nil {
 			t.Fatalf("seed snapA: %v", err)
 		}

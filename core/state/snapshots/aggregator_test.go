@@ -92,7 +92,7 @@ func TestAggregatorBuildsManifestServesLatestAndHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build aggregate snapshot: %v", err)
 	}
-	if result.Manifest == nil || len(result.Segments) != 19 {
+	if result.Manifest == nil || len(result.Segments) != 18 {
 		t.Fatalf("aggregate result = %+v", result)
 	}
 	loaded, err := LoadManifest(dir)
@@ -113,7 +113,6 @@ func TestAggregatorBuildsManifestServesLatestAndHistory(t *testing.T) {
 	assertSegmentRef(t, loaded, SegmentDatasetCommitmentCheckpoint, 0, SegmentBTree)
 	historyRef := assertSegmentRef(t, loaded, SegmentDatasetStateDomainChange, 0, SegmentHistory)
 	assertSegmentRef(t, loaded, SegmentDatasetStateDomainChange, 0, SegmentAccessor)
-	assertSegmentRef(t, loaded, SegmentDatasetStateDomainChange, 0, SegmentInverted)
 
 	accountRef := assertSegmentRef(t, loaded, SegmentDatasetAccountLatest, 0, SegmentLatest)
 	assertNoLatestAccessorRef(t, loaded)

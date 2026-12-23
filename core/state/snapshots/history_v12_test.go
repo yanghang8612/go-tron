@@ -109,6 +109,7 @@ func TestHistoryAccessorV12RoundtripQueriesAndJointVerification(t *testing.T) {
 			fromTx, toTx := all[0].TxNum, all[len(all)-1].TxNum+10
 
 			dir := t.TempDir()
+			t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 			cfg, ok := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 			if !ok {
 				t.Fatal("missing dataset config")

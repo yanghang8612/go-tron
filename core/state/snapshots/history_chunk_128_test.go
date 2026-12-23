@@ -184,6 +184,7 @@ func TestHistoryCompressionPipelineMemoryBoundAt128KiB(t *testing.T) {
 }
 
 func TestMigrateHistoryV7Rewrites64KiBAndPublishes128KiB(t *testing.T) {
+	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 	changes := buildHistoryStructs(180, 32)
 	dir, segment, index, accessor, _ := writeHistoryChunkLayout(t, previousHistoryCompressChunkSize, changes)
 	manifest := NewManifest(segment.FromTxNum, segment.ToTxNum, []SegmentRef{segment, index, accessor})

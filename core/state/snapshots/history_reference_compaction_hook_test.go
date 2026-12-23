@@ -294,6 +294,7 @@ func referenceHookTrioFixture(t *testing.T, count int) (string, [][]SegmentRef) 
 }
 
 func TestHistoryReferenceCompactionHookRealMergeOracle(t *testing.T) {
+	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 	for _, busy := range []bool{false, true} {
 		t.Run(map[bool]string{false: "aligned", true: "busy"}[busy], func(t *testing.T) {
 			dir, trios := referenceHookTrioFixture(t, 2)
@@ -335,6 +336,7 @@ func TestHistoryReferenceCompactionHookRealMergeOracle(t *testing.T) {
 }
 
 func TestHistoryReferenceCompactionStreamingFallbackOracle(t *testing.T) {
+	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 	for _, mode := range []string{"r1", "codec3"} {
 		t.Run(mode, func(t *testing.T) {
 			dir, cfg, selection, sources := referenceMergeFixture(t, mode)

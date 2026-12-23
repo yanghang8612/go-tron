@@ -1063,7 +1063,7 @@ func publishStateDomainChangeBinaryFinalWithOutcome(ctx context.Context, dir str
 }
 
 func writeCompactedStateDomainChangeBinaryFiles(ctx context.Context, dir string, cfg DomainCfg, selection historyCompactionSelection, sources []stateDomainChangeBinaryCompactionSource, progress *historyCompactionProgress) (segRef SegmentRef, idxRef SegmentRef, accessorRef SegmentRef, err error) {
-	if hasKeyClusteredCompactionSource(sources) {
+	if hasKeyClusteredCompactionSource(sources) || historyShouldBuildV7Direct(os.Getenv("GTRON_HISTORY_COMPRESSION_FORMAT")) {
 		return writeCompactedHistoryKeyClusteredFiles(ctx, dir, cfg, selection, sources, progress)
 	}
 	ref := SegmentRef{

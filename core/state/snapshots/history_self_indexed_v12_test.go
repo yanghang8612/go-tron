@@ -19,6 +19,7 @@ import (
 
 func seedSelfIndexedTestHistory(t *testing.T, db ethdb.KeyValueStore, startBlk, startTx uint64, count int) (uint64, uint64, []*rawdb.StateDomainChange) {
 	t.Helper()
+	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 	var rows []*rawdb.StateDomainChange
 	blk := startBlk
 	tx := startTx

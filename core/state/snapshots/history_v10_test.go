@@ -229,6 +229,7 @@ func TestHistoryOwnerSparsePagesRemainPlain(t *testing.T) {
 }
 
 func TestHistoryOwnerStrictCoverageRejectsForgedDictionary(t *testing.T) {
+	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 	dir := t.TempDir()
 	db := rawdb.NewMemoryDatabase()
 	hash := common.Hash{31: 1}

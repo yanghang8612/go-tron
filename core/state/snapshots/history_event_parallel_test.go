@@ -290,7 +290,7 @@ func TestParallelHistoryEventRealSourcesJoinBeforePublication(t *testing.T) {
 				t.Fatal("real pair path was not used")
 			}
 			if mode == "success" {
-				if got.err != nil || !got.result.Built || !got.result.EventLogBuilt || len(got.result.Segments) != 5 || callbacks.Load() != 1 {
+				if got.err != nil || !got.result.Built || !got.result.EventLogBuilt || len(got.result.Segments) != 4 || callbacks.Load() != 1 {
 					t.Fatalf("publication: %+v %v", got.result, got.err)
 				}
 				if got.result.BuildDuration < got.result.HistoryDuration || got.result.BuildDuration < got.result.EventLogDuration {
@@ -459,7 +459,7 @@ func TestParallelHistoryEventPostPublicationFailureKeepsFiles(t *testing.T) {
 		t.Fatalf("post-publication result: %+v %v", result, err)
 	}
 	manifest, err := LoadProductionManifest(r.cfg.Dir)
-	if err != nil || len(manifest.Segments) != 5 {
+	if err != nil || len(manifest.Segments) != 4 {
 		t.Fatalf("durable publication lost: %+v %v", manifest, err)
 	}
 	if _, err := VerifyManifestFiles(r.cfg.Dir, VerifyManifestOptions{RequireRegistered: true, RequireChecksums: true}); err != nil {

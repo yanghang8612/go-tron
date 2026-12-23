@@ -86,7 +86,7 @@ func referenceMergeKindBytes(t *testing.T, dir string, refs []SegmentRef) map[Se
 func TestHistoryReferenceMergeFullOldTrioOracle(t *testing.T) {
 	for _, mode := range []string{"r1", "raw", "codec1", "codec2", "codec3", "legacy-v5", "legacy-v2"} {
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "auto")
+			t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 			dir, cfg, selection, sources := referenceMergeFixture(t, mode)
 			// Call the unchanged pre-R1 writer directly, so the oracle cannot be
 			// redirected by the production dispatch hook being implemented separately.

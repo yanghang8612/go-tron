@@ -157,8 +157,8 @@ func TestColdBuilderOnePassBuildsStateDomainChangeHistoryAndManagerReads(t *test
 	if result.Segment.Dataset != SegmentDatasetStateDomainChange || result.Segment.Kind != SegmentHistory {
 		t.Fatalf("segment ref = %+v", result.Segment)
 	}
-	if len(result.Segments) != 3 {
-		t.Fatalf("segment refs = %+v, want history/accessor/index refs", result.Segments)
+	if len(result.Segments) != 2 {
+		t.Fatalf("segment refs = %+v, want V7+V13 history/accessor refs", result.Segments)
 	}
 	if result.HistoryDuration <= 0 || result.PublishDuration <= 0 {
 		t.Fatalf("phase durations = history %s publish %s, want both measured", result.HistoryDuration, result.PublishDuration)
@@ -173,7 +173,7 @@ func TestColdBuilderOnePassBuildsStateDomainChangeHistoryAndManagerReads(t *test
 	if err != nil {
 		t.Fatalf("load manifest: %v", err)
 	}
-	if manifest.VisibleTxStart != 1 || manifest.VisibleTxEnd != 3 || len(manifest.Segments) != 3 {
+	if manifest.VisibleTxStart != 1 || manifest.VisibleTxEnd != 3 || len(manifest.Segments) != 2 {
 		t.Fatalf("manifest = %+v", manifest)
 	}
 	if got, ok, err := rawdb.ReadStageProgress(db, rawdb.StageSnapshotBuild); err != nil || !ok || got != 3 {
@@ -2010,7 +2010,7 @@ func TestColdBuilderSecondPassNoOpWhenManifestCoversCutoff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load manifest: %v", err)
 	}
-	if manifest.VisibleTxEnd != 2 || len(manifest.Segments) != 3 {
+	if manifest.VisibleTxEnd != 2 || len(manifest.Segments) != 2 {
 		t.Fatalf("manifest after no-op = %+v", manifest)
 	}
 }
@@ -2052,7 +2052,7 @@ func TestColdBuilderSecondPassContinuesFromManifestVisibleEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load manifest: %v", err)
 	}
-	if manifest.VisibleTxStart != 1 || manifest.VisibleTxEnd != 4 || len(manifest.Segments) != 3 {
+	if manifest.VisibleTxStart != 1 || manifest.VisibleTxEnd != 4 || len(manifest.Segments) != 2 {
 		t.Fatalf("manifest after continuation = %+v", manifest)
 	}
 	for _, ref := range manifest.Segments {
@@ -2100,7 +2100,7 @@ func TestColdBuilderCompactsSmallHistorySegments(t *testing.T) {
 	if !second.Built || !second.Compaction.Merged || second.Compaction.FromTxNum != 1 || second.Compaction.ToTxNum != 2 {
 		t.Fatalf("second result = %+v", second)
 	}
-	if second.Compaction.Dataset != SegmentDatasetStateDomainChange || len(second.Compaction.Segments) != 3 {
+	if second.Compaction.Dataset != SegmentDatasetStateDomainChange || len(second.Compaction.Segments) != 2 {
 		t.Fatalf("second compaction = %+v", second.Compaction)
 	}
 	if second.Compaction.AggregationSteps != 2 {
@@ -2134,7 +2134,7 @@ func TestColdBuilderCompactsSmallHistorySegments(t *testing.T) {
 			}
 		}
 	}
-	if historyRefs != 1 || accessorRefs != 1 || indexRefs != 1 {
+	if historyRefs != 1 || accessorRefs != 1 || indexRefs != 0 {
 		t.Fatalf("state-domain-change refs history=%d accessor=%d index=%d manifest=%+v", historyRefs, accessorRefs, indexRefs, manifest.Segments)
 	}
 	got := runner.Snapshot()

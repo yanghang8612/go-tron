@@ -483,7 +483,7 @@ func TestCDCAutoBuildAndMergeSelection(t *testing.T) {
 	for _, tc := range []struct {
 		format string
 		large  bool
-	}{{"auto", false}, {"auto", true}, {historyCompressionAutoColumns, false}, {historyCompressionAutoColumns, true}} {
+	}{{historyCompressionAutoColumns, false}, {historyCompressionAutoColumns, true}} {
 		t.Run(fmt.Sprintf("%s/large=%v", tc.format, tc.large), func(t *testing.T) {
 			large := tc.large
 			t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", tc.format)

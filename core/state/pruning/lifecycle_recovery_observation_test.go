@@ -136,8 +136,8 @@ func prepareLifecycleObservationCodec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(refs) != 3 {
-		t.Fatalf("codec initialization did not build the binary history trio: %d refs", len(refs))
+	if len(refs) != 2 {
+		t.Fatalf("codec initialization did not build the binary history V7+V13 pair: %d refs", len(refs))
 	}
 	for _, ref := range refs {
 		if ref.Kind == snapshots.SegmentHistory {

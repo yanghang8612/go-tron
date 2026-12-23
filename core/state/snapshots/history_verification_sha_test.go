@@ -21,6 +21,7 @@ import (
 
 func historyVerificationSHAFixture(t testing.TB, dir, name string, shift uint64) []SegmentRef {
 	t.Helper()
+	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 	db := rawdb.NewMemoryDatabase()
 	defer db.Close()
 	for n := uint64(1); n <= 512; n++ {

@@ -44,7 +44,7 @@ func (h historyCancelLogHandler) WithGroup(name string) slog.Handler {
 }
 
 func TestCompactHistoryCancellationPreservesManifestAndInputs(t *testing.T) {
-	for _, phase := range []string{"validate-sources", "collect-keys", "build-dictionary", "write-tx-ranges", "copy-records", "finalize-history", "verify-history", "build-accessor", "before-manifest"} {
+	for _, phase := range []string{"validate-sources", "collect-keys", "build-dictionary", "write-tx-ranges", "copy-records", "finalize-history", "verify-history", "before-manifest"} {
 		t.Run(phase, func(t *testing.T) {
 			dir := t.TempDir()
 			refs := writeCompactionStateDomainChangeSegment(t, dir, 1, 1, binaryStateDomainChange(1, 1, 1, "a"))

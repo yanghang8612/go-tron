@@ -17,6 +17,7 @@ import (
 
 func referenceMigrationCLIFixture(t *testing.T) (string, string, []snapshots.SegmentRef) {
 	t.Helper()
+	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 	source := historyMigrationSourceFixture(t)
 	db, err := rawdb.NewPebbleDBReadOnly(chainDataDir(source), 16, 16)
 	if err != nil {

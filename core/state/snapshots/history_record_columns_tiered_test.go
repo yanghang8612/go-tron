@@ -343,7 +343,7 @@ func TestHistoryMergeCompressionFormatForSteps(t *testing.T) {
 }
 
 func TestTieredColdCompactionEndToEndStep16(t *testing.T) {
-	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "auto")
+	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", historyCompressionAutoColumns)
 
 	const (
 		stepCount     = 16

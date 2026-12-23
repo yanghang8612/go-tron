@@ -58,6 +58,18 @@ func buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextFormat(ctx con
 	return buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(ctx, db, dir, ref, cfg, opts, blockRange, format, 0)
 }
 
+func historyShouldBuildV7Direct(format string) bool {
+	if !CompressHistorySegments {
+		return false
+	}
+	switch format {
+	case "", "auto", "7":
+		return true
+	default:
+		return false
+	}
+}
+
 func buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(ctx context.Context, db ethdb.Iteratee, dir string, ref SegmentRef, cfg DomainCfg, opts etl.Options, blockRange *stateDomainChangeHistoryBlockRange, format string, compressionWorkers int) (result stateDomainChangeHistoryBuildResult, err error) {
 	if compressionWorkers != 0 && compressionWorkers != 1 {
 		return result, errors.New("snapshots: history compression workers must be 0 or 1")
@@ -98,6 +110,9 @@ func buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(ctx 
 
 	if opts.TempDir == "" {
 		opts.TempDir = filepath.Join(dir, "etl")
+	}
+	if historyShouldBuildV7Direct(format) {
+		return buildStateDomainChangeHistoryV7DirectFromDBRangeContext(ctx, db, dir, ref, cfg, opts, blockRange)
 	}
 	v6Build, err := newStateDomainChangeV6Build(opts, dir, ref.Path)
 	if err != nil {
@@ -296,6 +311,400 @@ func buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(ctx 
 		published = true
 		result.refs = []SegmentRef{segmentRef, accessorRef}
 	}
+	return result, nil
+}
+
+// buildStateDomainChangeHistoryV7DirectFromDBRangeContext streams hot-history
+// changes directly into a self-indexed key-clustered V7 (.seg gtkcseg1) + V13
+// (.kv gtsdckv1 v13) pair with zero intermediate V6/.idx files.
+//
+// Caller has already acquired a pinned history read view on db and validated
+// ref, cfg, and opts.TempDir.
+func buildStateDomainChangeHistoryV7DirectFromDBRangeContext(
+	ctx context.Context,
+	db ethdb.Iteratee,
+	dir string,
+	ref SegmentRef,
+	cfg DomainCfg,
+	opts etl.Options,
+	blockRange *stateDomainChangeHistoryBlockRange,
+) (result stateDomainChangeHistoryBuildResult, err error) {
+	v6Build, err := newStateDomainChangeV6Build(opts, dir, ref.Path)
+	if err != nil {
+		return result, err
+	}
+	defer v6Build.Close()
+
+	// Pass 1: Collect unique logical keys into bounded sorted dictionary.
+	if err := iterateStateDomainChangeHistoryChanges(db, cfg, ref.FromTxNum, ref.ToTxNum, blockRange, func(change *rawdb.StateDomainChange) (bool, error) {
+		if change == nil {
+			return false, errors.New("snapshots: nil state-domain-change history key")
+		}
+		return true, v6Build.CollectKey(change)
+	}); err != nil {
+		return result, fmt.Errorf("snapshots: collect V7 state-domain history keys: %w", err)
+	}
+	if err := v6Build.FinishDictionaryContext(ctx); err != nil {
+		return result, err
+	}
+	result.keyETL = v6Build.keyStats
+
+	// Pass 2: Collect records into bounded ETL keyed by fixed 16-byte
+	// (keyID:4, txNum:8, txSubSeq:4) while assigning dense 0-based per-tx
+	// ordinals in canonical chronological order.
+	kcCollector, err := etl.NewCollector(opts)
+	if err != nil {
+		return result, fmt.Errorf("snapshots: create V7 key-clustered ETL collector: %w", err)
+	}
+	defer func() {
+		if kcCollector != nil {
+			_ = kcCollector.Close()
+		}
+	}()
+
+	var (
+		recordCount uint64
+		srcHashLo   uint64
+		srcHashHi   uint64
+		prevTx      uint64
+		havePrevTx  bool
+		txSubSeq    uint32
+		prevChange  *rawdb.StateDomainChange
+		keyScratch  []byte
+	)
+	collectOne := func(collector *etl.Collector, change *rawdb.StateDomainChange, checkOrder bool) error {
+		if change == nil {
+			return errors.New("snapshots: nil state-domain-change history record")
+		}
+		if change.TxNum < ref.FromTxNum || change.TxNum > ref.ToTxNum {
+			return fmt.Errorf("snapshots: state-domain-change tx %d outside segment range [%d,%d]", change.TxNum, ref.FromTxNum, ref.ToTxNum)
+		}
+		if !change.PrevExists && len(change.Prev) != 0 {
+			return fmt.Errorf("snapshots: state-domain-change tx %d has non-empty Prev with PrevExists=false", change.TxNum)
+		}
+		if recordCount >= math.MaxUint32 {
+			return errors.New("snapshots: V7 state-domain-change history exceeds uint32 record count")
+		}
+		if checkOrder && prevChange != nil && compareStateDomainChangeForBinary(prevChange, change) > 0 {
+			return errStateDomainChangeHistoryRecordsNotOrdered
+		}
+		if !havePrevTx || change.TxNum != prevTx {
+			if havePrevTx && change.TxNum < prevTx {
+				return errStateDomainChangeHistoryRecordsNotOrdered
+			}
+			txSubSeq = 0
+			prevTx = change.TxNum
+			havePrevTx = true
+		} else {
+			if txSubSeq == math.MaxUint32 {
+				return fmt.Errorf("snapshots: V7 state-domain-change tx %d exceeds uint32 txSubSeq", change.TxNum)
+			}
+			txSubSeq++
+		}
+		if checkOrder {
+			prevChange = change
+		}
+		keyScratch = appendStateDomainChangeBinaryAccessorLookupKey(keyScratch[:0], change.FlatDomain, change.Owner, change.Generation, change.Domain, change.Key)
+		keyID, err := v6Build.KeyID(keyScratch)
+		if err != nil {
+			return err
+		}
+		lo, hi := mixHistoryV7RecordHash(keyID, change.TxNum, txSubSeq, change.PrevExists, change.Prev)
+		srcHashLo += lo
+		srcHashHi += hi
+
+		if err := collector.PutEncoded(16, 1+len(change.Prev), func(k, v []byte) {
+			binary.BigEndian.PutUint32(k[0:4], keyID)
+			binary.BigEndian.PutUint64(k[4:12], change.TxNum)
+			binary.BigEndian.PutUint32(k[12:16], txSubSeq)
+			if change.PrevExists {
+				v[0] = 1
+			} else {
+				v[0] = 0
+			}
+			copy(v[1:], change.Prev)
+		}); err != nil {
+			return err
+		}
+		recordCount++
+		return nil
+	}
+
+	borrowedStream := blockRange != nil && cfg.IterateHotHistoryBlockTxBorrowed != nil
+	streamErr := iterateStateDomainChangeHistoryChanges(db, cfg, ref.FromTxNum, ref.ToTxNum, blockRange, func(change *rawdb.StateDomainChange) (bool, error) {
+		if err := collectOne(kcCollector, change, !borrowedStream); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+	if streamErr != nil && !errors.Is(streamErr, errStateDomainChangeHistoryRecordsNotOrdered) {
+		return result, fmt.Errorf("snapshots: stream V7 state-domain-change history records: %w", streamErr)
+	}
+	if errors.Is(streamErr, errStateDomainChangeHistoryRecordsNotOrdered) {
+		// Unordered legacy/repair rows: sort chronologically through bounded
+		// record ETL first, then feed key-clustered ETL with exact dense
+		// per-tx ordinals.
+		_ = kcCollector.Close()
+		kcCollector = nil
+
+		recordCollector, err := etl.NewCollector(opts)
+		if err != nil {
+			return result, fmt.Errorf("snapshots: create V7 history fallback record ETL collector: %w", err)
+		}
+		defer recordCollector.Close()
+		expectedRecords, err := collectStateDomainChangeHistoryRecords(db, cfg, ref.FromTxNum, ref.ToTxNum, blockRange, recordCollector)
+		if err != nil {
+			return result, err
+		}
+
+		kcCollector, err = etl.NewCollector(opts)
+		if err != nil {
+			return result, fmt.Errorf("snapshots: recreate V7 key-clustered ETL collector: %w", err)
+		}
+		recordCount = 0
+		srcHashLo = 0
+		srcHashHi = 0
+		prevTx = 0
+		havePrevTx = false
+		txSubSeq = 0
+		prevChange = nil
+
+		recordSink := &funcETLWriter{
+			put: func(_, value []byte) error {
+				change, err := decodeStateDomainChangeRecord(value)
+				if err != nil {
+					return err
+				}
+				return collectOne(kcCollector, change, true)
+			},
+		}
+		result.recordETL, err = loadHistoryETLContext(ctx, recordCollector, recordSink)
+		if err != nil {
+			return result, fmt.Errorf("snapshots: sort fallback V7 state-domain-change history records: %w", err)
+		}
+		if recordCount != expectedRecords {
+			return result, fmt.Errorf("snapshots: V7 fallback sorted %d records, want %d", recordCount, expectedRecords)
+		}
+	}
+
+	// Pass 3: Stream StateTxRange table + sorted (keyID, txNum, txSubSeq)
+	// directly into single-pass streaming V7 + V13 writer.
+	baseAbs := filepath.Join(dir, ref.Path)
+	if err := os.MkdirAll(filepath.Dir(baseAbs), 0o755); err != nil {
+		return result, err
+	}
+	writeTxRanges := func(dst io.Writer) (uint64, error) {
+		var written uint64
+		var entryRaw [stateDomainChangeBinaryTxRangeSize]byte
+		err := iterateStateDomainChangeHistoryTxRanges(db, cfg, ref.FromTxNum, ref.ToTxNum, blockRange, func(row *rawdb.StateTxRange) error {
+			if written&1023 == 0 {
+				if err := contextError(ctx); err != nil {
+					return err
+				}
+			}
+			if err := putStateDomainChangeBinaryTxRangeEntry(&entryRaw, row); err != nil {
+				return err
+			}
+			if _, err := dst.Write(entryRaw[:]); err != nil {
+				return err
+			}
+			written++
+			return nil
+		})
+		return written, err
+	}
+
+	digestCopy := v6Build.dictionaryDigest
+	writer, err := newHistoryKeyClusteredWriter(ctx, historyKeyClusteredWriterOptions{
+		Dir:                  filepath.Dir(baseAbs),
+		BaseName:             ".v7-direct-" + filepath.Base(baseAbs),
+		FromTxNum:            ref.FromTxNum,
+		ToTxNum:              ref.ToTxNum,
+		KnownRecordCount:     recordCount,
+		KnownKeyCount:        uint64(v6Build.keyCount),
+		KnownDictDigest:      &digestCopy,
+		UseBetterCompression: ref.AggregationSteps >= 16,
+	}, writeTxRanges)
+	if err != nil {
+		return result, err
+	}
+	writerFinished := false
+	defer func() {
+		if !writerFinished {
+			writer.Abort()
+		}
+	}()
+
+	var (
+		cachedDictBlock = -1
+		cachedDictKeys  [][]byte
+		activeKeyID     uint32
+		inKey           bool
+		emittedKeys     uint64
+		emittedRecs     uint64
+		etlHashLo       uint64
+		etlHashHi       uint64
+	)
+	dictKeyByID := func(keyID uint32) ([]byte, error) {
+		bi := int(keyID / stateDomainChangeBinaryAccessorV6BlockKeys)
+		if bi != cachedDictBlock {
+			ks, err := v6Build.dictionaryBlock(bi)
+			if err != nil {
+				return nil, err
+			}
+			cachedDictBlock = bi
+			cachedDictKeys = ks
+		}
+		within := int(keyID % stateDomainChangeBinaryAccessorV6BlockKeys)
+		if within >= len(cachedDictKeys) {
+			return nil, errors.New("snapshots: V7 direct build keyID outside dictionary block")
+		}
+		return cachedDictKeys[within], nil
+	}
+
+	etlSink := &funcETLWriter{
+		put: func(k, v []byte) error {
+			if emittedRecs&1023 == 0 {
+				if err := contextError(ctx); err != nil {
+					return err
+				}
+			}
+			if len(k) != 16 || len(v) < 1 {
+				return errors.New("snapshots: corrupt V7 direct build ETL entry")
+			}
+			keyID := binary.BigEndian.Uint32(k[0:4])
+			txNum := binary.BigEndian.Uint64(k[4:12])
+			subSeq := binary.BigEndian.Uint32(k[12:16])
+			prevExists := v[0] == 1
+			prev := v[1:]
+			if !inKey || keyID != activeKeyID {
+				if inKey {
+					if keyID <= activeKeyID {
+						return fmt.Errorf("snapshots: V7 direct build ETL keyID regressed (%d <= %d)", keyID, activeKeyID)
+					}
+					if err := writer.EndKey(); err != nil {
+						return err
+					}
+				}
+				if uint64(keyID) != emittedKeys || keyID >= v6Build.keyCount {
+					return fmt.Errorf("snapshots: V7 direct build ETL keyID %d != dense %d (total %d)", keyID, emittedKeys, v6Build.keyCount)
+				}
+				keyBytes, err := dictKeyByID(keyID)
+				if err != nil {
+					return err
+				}
+				if err := writer.BeginKey(keyBytes); err != nil {
+					return err
+				}
+				activeKeyID = keyID
+				emittedKeys++
+				inKey = true
+			}
+			lo, hi := mixHistoryV7RecordHash(keyID, txNum, subSeq, prevExists, prev)
+			etlHashLo += lo
+			etlHashHi += hi
+			emittedRecs++
+			return writer.AddRecord(txNum, subSeq, prevExists, prev)
+		},
+	}
+	result.accessorETL, err = loadHistoryETLContext(ctx, kcCollector, etlSink)
+	if err != nil {
+		return result, fmt.Errorf("snapshots: emit V7 key-clustered history: %w", err)
+	}
+	if inKey {
+		if err := writer.EndKey(); err != nil {
+			return result, err
+		}
+	}
+	if emittedKeys != uint64(v6Build.keyCount) || emittedRecs != recordCount || etlHashLo != srcHashLo || etlHashHi != srcHashHi {
+		return result, fmt.Errorf("snapshots: V7 direct build parity mismatch (keys=%d/%d recs=%d/%d)",
+			emittedKeys, v6Build.keyCount, emittedRecs, recordCount)
+	}
+	built, err := writer.Finish()
+	if err != nil {
+		return result, err
+	}
+	writerFinished = true
+	defer func() {
+		if built.SegTmpPath != "" {
+			_ = os.Remove(built.SegTmpPath)
+		}
+		if built.AccTmpPath != "" {
+			_ = os.Remove(built.AccTmpPath)
+		}
+	}()
+
+	segRef := ref
+	segRef.Size = built.SegSize
+	segRef.Checksum = built.SegChecksum
+	segRef.Rows = built.RecordCount
+	segRef.Path = contentAddressedSnapshotPath(ref.Path, segRef.Checksum)
+	if err := validateSegment(segRef, segRef.FromTxNum, segRef.ToTxNum); err != nil {
+		return result, err
+	}
+	accessorRef := SegmentRef{
+		Dataset:          SegmentDatasetStateDomainChange,
+		Kind:             SegmentAccessor,
+		FromTxNum:        ref.FromTxNum,
+		ToTxNum:          ref.ToTxNum,
+		AggregationSteps: ref.AggregationSteps,
+		Path:             stateDomainChangeBinaryAccessorPath(segRef.Path),
+		Size:             built.AccSize,
+		Checksum:         built.AccChecksum,
+		Rows:             built.RecordCount,
+		SelfIndexed:      true,
+	}
+	if err := validateSegment(accessorRef, accessorRef.FromTxNum, accessorRef.ToTxNum); err != nil {
+		return result, err
+	}
+
+	localPending := newPendingOutputScope(dir)
+	endBuild := beginPendingSnapshotBuild(dir)
+	published := false
+	defer func() {
+		endBuild()
+		if published {
+			localPending.Release()
+			return
+		}
+		created := localPending.ReleaseForCleanup()
+		queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, nil, created...)
+	}()
+
+	segOutcome, segErr := installImmutableSnapshotFile(dir, segRef.Path, built.SegTmpPath, segRef.Size, segRef.Checksum, localPending)
+	if segOutcome.SrcConsumed {
+		built.SegTmpPath = ""
+	}
+	if segErr != nil {
+		return result, segErr
+	}
+	localPending.PinRefs(segRef)
+	if hook := testAfterHistorySegmentFinalizeHook; hook != nil {
+		if hookErr := hook(dir, segRef); hookErr != nil {
+			return result, hookErr
+		}
+	}
+
+	accOutcome, accErr := installImmutableSnapshotFile(dir, accessorRef.Path, built.AccTmpPath, accessorRef.Size, accessorRef.Checksum, localPending)
+	if accOutcome.SrcConsumed {
+		built.AccTmpPath = ""
+	}
+	if accErr != nil {
+		return result, accErr
+	}
+	localPending.PinRefs(accessorRef)
+	endBuild()
+
+	if err := validateTrustedBuiltHistorySegment(dir, segRef, built.SegLogical, built.RecordCount, built.TxRangeCount); err != nil {
+		return result, fmt.Errorf("snapshots: V7 direct history segment self-check: %w", err)
+	}
+	if err := checkStateDomainChangeBinaryAccessorLayoutContext(ctx, dir, accessorRef); err != nil {
+		return result, fmt.Errorf("snapshots: V13 direct history accessor self-check: %w", err)
+	}
+
+	handoffPendingOutputsToContext(ctx, dir, localPending, segRef, accessorRef)
+	published = true
+	result.refs = []SegmentRef{segRef, accessorRef}
 	return result, nil
 }
 

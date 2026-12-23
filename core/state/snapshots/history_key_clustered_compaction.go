@@ -198,6 +198,12 @@ func writeCompactedHistoryKeyClusteredFiles(
 	}
 	outputs = append(outputs, segRef)
 	localPending.PinRefs(segRef)
+	if hook := testAfterHistorySegmentFinalizeHook; hook != nil {
+		if hookErr := hook(dir, segRef); hookErr != nil {
+			err = hookErr
+			return segRef, SegmentRef{}, SegmentRef{}, err
+		}
+	}
 
 	accOutcome, accInstallErr := installImmutableSnapshotFile(dir, accessorRef.Path, built.AccTmpPath, accessorRef.Size, accessorRef.Checksum, localPending)
 	if accOutcome.SrcConsumed {
@@ -404,9 +410,9 @@ func compactMixedSourcesToKeyClustered(
 		}
 		var n uint64
 		if sources[i].segmentHeader.version == stateDomainChangeBinaryVersionV7 {
-			n, err = collectV7SourceForKeyClusteredCompaction(ctx, dir, sources[i], v6Build, collector, markUsedKey, recordSourceHash)
+			n, err = collectV7SourceForKeyClusteredCompaction(ctx, dir, sources[i], v6Build, collector, markUsedKey, recordSourceHash, progress, collected)
 		} else {
-			n, err = collectNonV7SourceForKeyClusteredCompaction(ctx, dir, sources[i], v6Build, collector, markUsedKey, recordSourceHash, v1Ranges)
+			n, err = collectNonV7SourceForKeyClusteredCompaction(ctx, dir, sources[i], v6Build, collector, markUsedKey, recordSourceHash, v1Ranges, progress, collected)
 		}
 		if err != nil {
 			return historyKeyClusteredBuiltFiles{}, err
@@ -666,6 +672,8 @@ func collectV7SourceForKeyClusteredCompaction(
 	collector *etl.Collector,
 	markUsedKey func(uint32),
 	recordHash func(uint32, uint64, uint32, bool, []byte),
+	progress *historyCompactionProgress,
+	baseCollected uint64,
 ) (uint64, error) {
 	stream, err := openHistoryKeyClusteredStream(ctx, dir, source)
 	if err != nil {
@@ -717,6 +725,12 @@ func collectV7SourceForKeyClusteredCompaction(
 		}
 		recordHash(lastDestID, rec.txNum, rec.txSubSeq, rec.prevExists, rec.prev)
 		count++
+		if count&4095 == 0 {
+			progress.setRecordsProcessed(baseCollected + count)
+			if err := contextError(ctx); err != nil {
+				return 0, err
+			}
+		}
 	}
 	return count, nil
 }
@@ -730,6 +744,8 @@ func collectNonV7SourceForKeyClusteredCompaction(
 	markUsedKey func(uint32),
 	recordHash func(uint32, uint64, uint32, bool, []byte),
 	v1Ranges map[uint64]*rawdb.StateTxRange,
+	progress *historyCompactionProgress,
+	baseCollected uint64,
 ) (uint64, error) {
 	reader, header, logicalSize, err := openStateDomainChangeBinarySegmentSequentialReader(dir, source.history)
 	if err != nil {
@@ -860,6 +876,12 @@ func collectNonV7SourceForKeyClusteredCompaction(
 			}
 			recordHash(destID, txNum, txSubSeq, prevExists, prevBytes)
 			offset = nextOff
+			if (i+1)&4095 == 0 {
+				progress.setRecordsProcessed(baseCollected + i + 1)
+				if err := contextError(ctx); err != nil {
+					return 0, err
+				}
+			}
 		}
 		if offset != logicalSize {
 			return 0, fmt.Errorf("snapshots: V6 source %q has trailing bytes during mixed V7 compaction", source.history.Path)
@@ -917,6 +939,12 @@ func collectNonV7SourceForKeyClusteredCompaction(
 			return 0, err
 		}
 		recordHash(destID, change.TxNum, txSubSeq, change.PrevExists, change.Prev)
+		if (i+1)&4095 == 0 {
+			progress.setRecordsProcessed(baseCollected + i + 1)
+			if err := contextError(ctx); err != nil {
+				return 0, err
+			}
+		}
 	}
 	if offset != logicalSize {
 		return 0, fmt.Errorf("snapshots: source %q has trailing bytes during mixed V7 compaction", source.history.Path)

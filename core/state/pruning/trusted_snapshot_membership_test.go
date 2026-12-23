@@ -97,7 +97,7 @@ func TestTrustedSnapshotFullOperationMatchesLegacy(t *testing.T) {
 	for _, name := range []string{
 		"empty", "unrelated", "one", "two-reversed", "duplicates", "large-duplicates",
 		"missing-ref", "path", "size", "checksum", "from", "to", "steps", "effective-steps", "domain", "dataset", "kind",
-		"missing-first-file", "missing-second-history", "missing-second-index", "missing-second-accessor", "second-size-mismatch",
+		"missing-first-file", "missing-second-history", "missing-second-accessor", "second-size-mismatch",
 		"empty-malformed-manifest", "unrelated-malformed-manifest", "missing-manifest", "persist-failure",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -109,7 +109,7 @@ func TestTrustedSnapshotFullOperationMatchesLegacy(t *testing.T) {
 				}
 			}
 			first, second := histories[0], histories[1]
-			unrelated := segmentRefByKind(t, manifest.Segments, snapshots.SegmentInverted)
+			unrelated := segmentRefByKind(t, manifest.Segments, snapshots.SegmentAccessor)
 			refs := []snapshots.SegmentRef{first}
 			wantRecorded := uint64(1)
 			wantError := false

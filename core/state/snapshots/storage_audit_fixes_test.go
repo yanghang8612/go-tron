@@ -5343,6 +5343,7 @@ func TestStorage11_12_Round7_ComprehensiveVerification(t *testing.T) {
 	// Codex #3 (P1-3): V7->V8 migration preserves live & published V7 companion on failure,
 	// isolates paths across HistoryStagingResetEpoch, and direct companion overwrite refuses different bytes.
 	t.Run("v7_to_v8_migration_preserves_live_and_published_v7_companion_on_failure", func(t *testing.T) {
+		t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 		dir := t.TempDir()
 		owner := coldBuilderOwner(0x83)
 		change := storageRoutingTestChange(1, owner, storageRoutingTestSlot(1), "v7-v8-immut")
@@ -6188,6 +6189,7 @@ func TestStorage11_12_Round7_ComprehensiveVerification(t *testing.T) {
 		}
 		defer func() { testBeforeHistoryIndexV7RewriteHook = prevRewriteHook }()
 
+		t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 		if _, err := buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContext(ctx, db, dir, refTemplate, cfg, etl.Options{}, nil); !errors.Is(err, errInjectedRewrite) {
 			t.Fatalf("expected injected V7 rewrite error, got: %v", err)
 		}
@@ -6337,6 +6339,7 @@ func TestStorage11_12_Round8_ComprehensiveVerification(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("cannot enforce read-only directory permissions as root")
 		}
+		t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 		dir := t.TempDir()
 		owner := coldBuilderOwner(0x91)
 		refs := writeStorageRoutingTestSegment(t, dir, 1, 1, storageRoutingTestChange(1, owner, storageRoutingTestSlot(1), "mig-cleanup"))
@@ -6605,6 +6608,7 @@ func TestStorage11_12_Round8_ComprehensiveVerification(t *testing.T) {
 	// P1-3: Remote fetch refuses conflicting protected destination before
 	// modifying local generation A, AND enforces staging HistoryStagingResetEpoch.
 	t.Run("p1_3_remote_fetch_conflicting_destination_and_staging_reset_epoch", func(t *testing.T) {
+		t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 		chain := ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: (common.Hash{0x61}).Hex(), ForkConfigHash: checksumBytes([]byte("p1-3-fetch"))}
 		pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
@@ -9241,11 +9245,11 @@ func TestStorage11_12_Round10_ComprehensiveVerification(t *testing.T) {
 				realAccRef = s
 			}
 		}
-		if realSegRef.Path == "" || realIdxRef.Path == "" || realAccRef.Path == "" {
-			t.Fatalf("probe compaction did not produce merged [1,2] trio: %+v", probeCompactM.Segments)
+		if realSegRef.Path == "" || realAccRef.Path == "" {
+			t.Fatalf("probe compaction did not produce merged [1,2] pair: %+v", probeCompactM.Segments)
 		}
-		// Copy ONLY the real V6 merged .seg bytes into dir ahead of compaction so
-		// compaction REUSES realSegRef and CREATES realIdxRef + realAccRef!
+		// Copy ONLY the real merged .seg bytes into dir ahead of compaction so
+		// compaction REUSES realSegRef and CREATES realAccRef!
 		realSegBytes, err := os.ReadFile(filepath.Join(probeCompactDir, realSegRef.Path))
 		if err != nil {
 			t.Fatal(err)
@@ -9257,7 +9261,7 @@ func TestStorage11_12_Round10_ComprehensiveVerification(t *testing.T) {
 		if err := os.WriteFile(realSegDst, realSegBytes, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		for _, p := range []string{realIdxRef.Path, realAccRef.Path} {
+		for _, p := range []string{realAccRef.Path} {
 			if _, statErr := os.Stat(filepath.Join(dir, p)); !os.IsNotExist(statErr) {
 				t.Fatalf("expected companion %q to be absent before compaction, got statErr=%v", p, statErr)
 			}
@@ -9310,10 +9314,13 @@ func TestStorage11_12_Round10_ComprehensiveVerification(t *testing.T) {
 			t.Fatalf("compaction failure deleted/altered pre-existing reused real V6 .seg %q: err=%v len=%d/%d",
 				realSegRef.Path, readErr, len(gotSegBytes), len(realSegBytes))
 		}
-		// Newly created REAL V6 .idx and .kv files MUST have been reclaimed!
+		// Newly created companion files MUST have been reclaimed!
 		for _, createdPath := range []string{realIdxRef.Path, realAccRef.Path} {
+			if createdPath == "" {
+				continue
+			}
 			if _, statErr := os.Stat(filepath.Join(dir, createdPath)); !os.IsNotExist(statErr) {
-				t.Fatalf("compaction failure leaked newly created real V6 companion %q: statErr=%v", createdPath, statErr)
+				t.Fatalf("compaction failure leaked newly created companion %q: statErr=%v", createdPath, statErr)
 			}
 		}
 		assertPendingOutputsEmptyForDir(t, dir)
@@ -9323,6 +9330,7 @@ func TestStorage11_12_Round10_ComprehensiveVerification(t *testing.T) {
 		// Uses concurrent staging registration (permission-independent, runs even as root)
 		// triggered only once ALL 3 exact expected V8 filenames exist on disk!
 		{
+			t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 			migDir := t.TempDir()
 			owner := coldBuilderOwner(0xB9)
 			refs := writeStorageRoutingTestSegment(t, migDir, 1, 1, storageRoutingTestChange(1, owner, storageRoutingTestSlot(1), "v7-reuse"))
@@ -14932,12 +14940,16 @@ func TestStorage11_12_Round14_ComprehensiveVerification(t *testing.T) {
 			if _, err := VerifyLoadedManifestFiles(dir, m, VerifyManifestOptions{RequireChecksums: true}); err == nil || !strings.Contains(err.Error(), "symlink") {
 				t.Fatalf("expected VerifyLoadedManifestFiles(RequireChecksums=true) to reject binary history .seg leaf symlink, got: %v", err)
 			}
-			// Even with empty checksums on history & index and RequireChecksums=false!
+			// Even with empty checksums on history and RequireChecksums=false!
 			noCSHist := histRef
 			noCSHist.Checksum = ""
-			noCSIdx := idxRef
-			noCSIdx.Checksum = ""
-			mNoCS := NewManifest(1, 1, []SegmentRef{noCSHist, noCSIdx, accRef})
+			noCSRefs := []SegmentRef{noCSHist, accRef}
+			if idxRef.Path != "" {
+				noCSIdx := idxRef
+				noCSIdx.Checksum = ""
+				noCSRefs = append(noCSRefs, noCSIdx)
+			}
+			mNoCS := NewManifest(1, 1, noCSRefs)
 			if _, err := VerifyLoadedManifestFiles(dir, mNoCS, VerifyManifestOptions{RequireChecksums: false}); err == nil || !strings.Contains(err.Error(), "symlink") {
 				t.Fatalf("expected VerifyLoadedManifestFiles(RequireChecksums=false) to reject binary history .seg leaf symlink, got: %v", err)
 			}
@@ -15876,8 +15888,8 @@ func TestStorage11_12_Round14_ComprehensiveVerification(t *testing.T) {
 		if err != nil {
 			t.Fatalf("FetchRemoteSnapshot(12 files with abandoned cap=4) failed: %v", err)
 		}
-		if res.FilesDownloaded != 14 {
-			t.Fatalf("expected 14 downloaded files (12 segments + catalog + published manifest), got %d", res.FilesDownloaded)
+		if res.FilesDownloaded != 10 {
+			t.Fatalf("expected 10 downloaded files (8 V7+V13 segments + catalog + published manifest), got %d", res.FilesDownloaded)
 		}
 		abandonedBuiltOutputs.mu.Lock()
 		remReserved := abandonedBuiltOutputs.reservedTotal
@@ -16794,6 +16806,7 @@ func TestStorage11_12_Round15_ComprehensiveVerification(t *testing.T) {
 
 		// (b) V6 trio post-auth .kv swap: attaches authenticated accessorFile directly (zero .kv reopen) and fails closed!
 		t.Run("v6_accessor_post_auth_kv_swap", func(t *testing.T) {
+			t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 			v6Dir := t.TempDir()
 			r1 := writeCompactionStateDomainChangeSegment(t, v6Dir, 1, 1, binaryStateDomainChange(1, 1, 1, "slot/a"))
 			r2 := writeCompactionStateDomainChangeSegment(t, v6Dir, 2, 2, binaryStateDomainChange(2, 2, 1, "slot/b"))

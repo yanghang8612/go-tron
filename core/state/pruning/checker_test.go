@@ -79,7 +79,7 @@ func TestCheckerRejectsStaleStateDomainHistoryCompanion(t *testing.T) {
 	}
 
 	_, err = Check(db, ArchivePolicy(), 5, dir)
-	if err == nil || !strings.Contains(err.Error(), "accessor") {
-		t.Fatalf("Check stale accessor err = %v, want accessor mismatch", err)
+	if err == nil || (!strings.Contains(err.Error(), "accessor") && !strings.Contains(err.Error(), "V7/V13")) {
+		t.Fatalf("Check stale accessor err = %v, want accessor or V7/V13 mismatch", err)
 	}
 }

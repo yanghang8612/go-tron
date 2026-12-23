@@ -154,6 +154,7 @@ func TestHistoryTxRunsCacheAndOrderBounds(t *testing.T) {
 }
 
 func TestHistoryTxRunsStrictCoverageRejectsForgedTransactions(t *testing.T) {
+	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 	dir := t.TempDir()
 	db := rawdb.NewMemoryDatabase()
 	for block := uint64(1); block <= 140; block++ {

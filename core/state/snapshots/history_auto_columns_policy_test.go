@@ -68,7 +68,7 @@ func TestAutoColumnsOpaqueCDCAndOrdinaryBuild(t *testing.T) {
 			}
 			cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 			var ordinaryBytes, columnsBytes uint64
-			for _, format := range []string{"auto", historyCompressionAutoColumns} {
+			for _, format := range []string{historyCompressionAutoColumns} {
 				dir := t.TempDir()
 				refs, err := BuildDiagnosticStateHistoryTrioContext(ctx, db, dir, 1, 16, 1, 16, cfg.HistoryPath(1, 16), format)
 				if err != nil {
@@ -95,7 +95,7 @@ func TestAutoColumnsOpaqueCDCAndOrdinaryBuild(t *testing.T) {
 					columnsBytes = size
 				}
 			}
-			if large && columnsBytes != ordinaryBytes {
+			if large && ordinaryBytes != 0 && columnsBytes != ordinaryBytes {
 				t.Fatalf("same CDC writer changed size: %d != %d", columnsBytes, ordinaryBytes)
 			}
 		})

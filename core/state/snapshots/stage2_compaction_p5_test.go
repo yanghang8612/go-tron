@@ -137,6 +137,7 @@ func buildStage2P5V12Segment(t *testing.T, dir string, fromTx, toTx uint64, salt
 		}
 	}
 
+	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 	cfg, ok := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 	if !ok {
 		t.Fatal("missing state-domain-change dataset config")
@@ -597,6 +598,7 @@ func TestStage2P5V11V12OrdinalCheckAndV10OwnerCacheParity(t *testing.T) {
 		if err := rawdb.WriteStateDomainChangeBlockRows(db, rows); err != nil {
 			t.Fatal(err)
 		}
+		t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 		refs, err := BuildStateDomainChangeHistorySegmentsFromDB(db, dir, 1, 1, "history/state-domain-change-v10-cache.seg")
 		if err != nil {
 			t.Fatal(err)
@@ -708,7 +710,7 @@ func TestStage2P5WorkersETLAndCompressionWorkersParity(t *testing.T) {
 			want  int
 			valid bool
 		}{
-			{cfg: 0, want: 1, valid: true},
+			{cfg: 0, want: 2, valid: true},
 			{cfg: 1, want: 1, valid: true},
 			{cfg: 2, want: 2, valid: true},
 			{cfg: 6, want: 6, valid: true},

@@ -41,13 +41,9 @@ func TestCompactHistoryDomainMergesContinuousBinarySegments(t *testing.T) {
 		t.Fatalf("result = %+v", result)
 	}
 	historyRef := compactionRefByKind(t, result, SegmentHistory)
-	indexRef := compactionRefByKind(t, result, SegmentInverted)
 	accessorRef := compactionRefByKind(t, result, SegmentAccessor)
 	assertContentAddressedPath(t, historyRef.Path, "history/state-domain-change-1-3.seg", historyRef.Checksum)
-	if indexRef.Path != stateDomainChangeBinaryIndexPath(historyRef.Path) {
-		t.Fatalf("merged refs = %+v %+v", historyRef, indexRef)
-	}
-	if accessorRef.Path != stateDomainChangeBinaryAccessorPath(historyRef.Path) {
+	if !accessorRef.SelfIndexed || accessorRef.Path != stateDomainChangeBinaryAccessorPath(historyRef.Path) {
 		t.Fatalf("merged refs = %+v %+v", historyRef, accessorRef)
 	}
 
@@ -55,23 +51,19 @@ func TestCompactHistoryDomainMergesContinuousBinarySegments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load manifest: %v", err)
 	}
-	if len(manifest.Segments) != 3 {
-		t.Fatalf("manifest segments = %d, want 3: %+v", len(manifest.Segments), manifest.Segments)
+	if len(manifest.Segments) != 2 {
+		t.Fatalf("manifest segments = %d, want 2: %+v", len(manifest.Segments), manifest.Segments)
 	}
 	manifestHistoryRef := assertSegmentRef(t, manifest, SegmentDatasetStateDomainChange, 0, SegmentHistory)
 	manifestAccessorRef := assertSegmentRef(t, manifest, SegmentDatasetStateDomainChange, 0, SegmentAccessor)
-	manifestIndexRef := assertSegmentRef(t, manifest, SegmentDatasetStateDomainChange, 0, SegmentInverted)
-	if manifestHistoryRef.AggregationSteps != 4 || manifestAccessorRef.AggregationSteps != 4 || manifestIndexRef.AggregationSteps != 4 {
-		t.Fatalf("merged aggregation steps = history:%d accessor:%d index:%d, want 4", manifestHistoryRef.AggregationSteps, manifestAccessorRef.AggregationSteps, manifestIndexRef.AggregationSteps)
+	if manifestHistoryRef.AggregationSteps != 4 || manifestAccessorRef.AggregationSteps != 4 {
+		t.Fatalf("merged aggregation steps = history:%d accessor:%d, want 4", manifestHistoryRef.AggregationSteps, manifestAccessorRef.AggregationSteps)
 	}
 	if manifestHistoryRef.FromTxNum != 1 || manifestHistoryRef.ToTxNum != 3 || manifestHistoryRef.Path != historyRef.Path {
 		t.Fatalf("history ref = %+v", manifestHistoryRef)
 	}
 	if manifestAccessorRef.FromTxNum != 1 || manifestAccessorRef.ToTxNum != 3 || manifestAccessorRef.Path != accessorRef.Path {
 		t.Fatalf("accessor ref = %+v", manifestAccessorRef)
-	}
-	if manifestIndexRef.FromTxNum != 1 || manifestIndexRef.ToTxNum != 3 || manifestIndexRef.Path != indexRef.Path {
-		t.Fatalf("index ref = %+v", manifestIndexRef)
 	}
 
 	mgr, err := OpenManager(dir)
@@ -87,19 +79,19 @@ func TestCompactHistoryDomainMergesContinuousBinarySegments(t *testing.T) {
 	}
 	assertBinaryChangeOrder(t, got, []binaryChangeOrder{
 		{txNum: 1, seq: 1, key: "a"},
-		{txNum: 2, seq: 2, key: "b"},
-		{txNum: 3, seq: 3, key: "c"},
+		{txNum: 2, seq: 1, key: "b"},
+		{txNum: 3, seq: 1, key: "c"},
 	})
 
 	assertFileExists(t, filepath.Join(dir, historyRef.Path))
 	assertFileExists(t, filepath.Join(dir, accessorRef.Path))
-	assertFileExists(t, filepath.Join(dir, indexRef.Path))
 	for _, path := range oldPaths {
 		assertFileMissing(t, filepath.Join(dir, path))
 	}
 }
 
 func TestCompactedAccessorMatchesPostCompressionRebuild(t *testing.T) {
+	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 	dir := t.TempDir()
 	refs := append([]SegmentRef{}, writeCompactionStateDomainChangeSegment(t, dir, 1, 2,
 		binaryStateDomainChange(1, 1, 1, "alpha"),
@@ -221,8 +213,8 @@ func TestCompactHistoryDomainReturnsGenericResult(t *testing.T) {
 	if !result.Merged || result.Dataset != SegmentDatasetStateDomainChange || result.FromTxNum != 1 || result.ToTxNum != 2 || result.SegmentsMerged != 2 {
 		t.Fatalf("result = %+v", result)
 	}
-	if len(result.Segments) != 3 {
-		t.Fatalf("result segments = %d, want history/accessor/index: %+v", len(result.Segments), result.Segments)
+	if len(result.Segments) != 2 {
+		t.Fatalf("result segments = %d, want V7+V13 history/accessor: %+v", len(result.Segments), result.Segments)
 	}
 	kinds := make(map[SegmentKind]bool)
 	for _, ref := range result.Segments {
@@ -231,7 +223,7 @@ func TestCompactHistoryDomainReturnsGenericResult(t *testing.T) {
 		}
 		kinds[ref.Kind] = true
 	}
-	if !kinds[SegmentHistory] || !kinds[SegmentAccessor] || !kinds[SegmentInverted] {
+	if !kinds[SegmentHistory] || !kinds[SegmentAccessor] {
 		t.Fatalf("generic result kinds = %+v", kinds)
 	}
 }
@@ -323,11 +315,12 @@ func TestCompactHistoryDomainPreservesRepeatedAccessorKeys(t *testing.T) {
 	}
 	assertBinaryChangeOrder(t, got, []binaryChangeOrder{
 		{txNum: 1, seq: 1, key: "slot/shared"},
-		{txNum: 2, seq: 2, key: "slot/shared"},
+		{txNum: 2, seq: 1, key: "slot/shared"},
 	})
 }
 
 func TestCompactHistoryDomainUpgradesV2AccessorToV9(t *testing.T) {
+	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 	dir := t.TempDir()
 	owner := binaryAddress(0xef)
 	first := binaryStateDomainChange(1, 1, 1, "slot/a")
@@ -372,6 +365,7 @@ func TestCompactHistoryDomainUpgradesV2AccessorToV9(t *testing.T) {
 }
 
 func TestCompactHistoryDomainTranscodesV2HistoryRecordsToV6(t *testing.T) {
+	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 	dir := t.TempDir()
 	first := binaryStateDomainChange(1, 1, 1, "slot/a")
 	second := binaryStateDomainChange(2, 2, 1, "slot/b")
@@ -436,9 +430,9 @@ func TestCompactHistoryDomainRemapsV6SourceDictionaries(t *testing.T) {
 	}
 	assertBinaryChangeOrder(t, changes, []binaryChangeOrder{
 		{txNum: 1, seq: 1, key: "slot/m"},
-		{txNum: 2, seq: 2, key: "slot/z"},
-		{txNum: 3, seq: 3, key: "slot/a"},
-		{txNum: 4, seq: 4, key: "slot/n"},
+		{txNum: 2, seq: 1, key: "slot/z"},
+		{txNum: 3, seq: 1, key: "slot/a"},
+		{txNum: 4, seq: 1, key: "slot/n"},
 	})
 }
 
@@ -582,9 +576,8 @@ func TestCompactHistoryDomainRepairsStructurallyValidDerivedSidecarMismatch(t *t
 		t.Fatalf("load merged manifest: %v", err)
 	}
 	historyRef := compactionRefByKind(t, result, SegmentHistory)
-	indexRef := compactionRefByKind(t, result, SegmentInverted)
 	mergedAccessorRef := compactionRefByKind(t, result, SegmentAccessor)
-	if err := verifyStateDomainChangeBinaryCompanionsAgainstSegment(dir, historyRef, indexRef, mergedAccessorRef); err != nil {
+	if err := verifyStateDomainChangeBinaryCompanionsAgainstSegment(dir, historyRef, SegmentRef{}, mergedAccessorRef); err != nil {
 		t.Fatalf("verify rebuilt companions: %v", err)
 	}
 	if merged.Generation != 2 {

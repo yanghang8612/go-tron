@@ -319,8 +319,8 @@ func TestManagerIteratesStateDomainChangesByAccessorKey(t *testing.T) {
 	for _, ref := range refs {
 		published = append(published, ref)
 	}
-	if len(published) != 3 {
-		t.Fatalf("published refs = %+v, want history+accessor+index", published)
+	if len(published) != 2 {
+		t.Fatalf("published refs = %+v, want V7+V13 history+accessor", published)
 	}
 	if err := PublishManifest(dir, NewManifest(10, 11, published)); err != nil {
 		t.Fatalf("publish manifest: %v", err)
@@ -419,11 +419,10 @@ func TestBuildStateDomainChangeHistoryStreamsAccessorETL(t *testing.T) {
 	if result.keyETL.SpilledRuns == 0 || result.keyETL.Applied != 3 {
 		t.Fatalf("V6 key dictionary ETL stats = %+v, want three distinct externally sorted keys", result.keyETL)
 	}
-	if len(result.refs) != 3 {
-		t.Fatalf("streamed refs = %+v, want history+accessor+index", result.refs)
+	if len(result.refs) != 2 {
+		t.Fatalf("streamed refs = %+v, want V7+V13 history+accessor", result.refs)
 	}
-	assertAccessorMatchesPostCompressionRebuild(t, dir, result.refs[0], result.refs[1])
-	if err := verifyStateDomainChangeBinaryCompanionsAgainstSegment(dir, result.refs[0], result.refs[2], result.refs[1]); err != nil {
+	if err := verifyStateDomainChangeBinaryCompanionsAgainstSegment(dir, result.refs[0], SegmentRef{}, result.refs[1]); err != nil {
 		t.Fatalf("verify streamed companions: %v", err)
 	}
 	if err := PublishManifest(dir, NewManifest(10, 13, result.refs)); err != nil {
@@ -487,8 +486,8 @@ func TestBuildStateDomainChangeHistoryFallsBackForUnorderedHotRows(t *testing.T)
 	if result.recordETL.Collected != 2 || result.recordETL.Applied != 2 || result.recordETL.SpilledRuns == 0 {
 		t.Fatalf("record ETL fallback stats = %+v, want two externally sorted rows", result.recordETL)
 	}
-	if len(result.refs) != 3 {
-		t.Fatalf("fallback refs = %+v, want history+accessor+index", result.refs)
+	if len(result.refs) != 2 {
+		t.Fatalf("fallback refs = %+v, want V7+V13 history+accessor", result.refs)
 	}
 	changes, err := openStateDomainChangeHistoryChanges(dir, result.refs[0])
 	if err != nil {
@@ -497,7 +496,7 @@ func TestBuildStateDomainChangeHistoryFallsBackForUnorderedHotRows(t *testing.T)
 	if len(changes) != 2 || changes[0].TxNum != 10 || changes[1].TxNum != 11 {
 		t.Fatalf("fallback txNums = %+v, want [10 11]", changes)
 	}
-	if err := verifyStateDomainChangeBinaryCompanionsAgainstSegment(dir, result.refs[0], result.refs[2], result.refs[1]); err != nil {
+	if err := verifyStateDomainChangeBinaryCompanionsAgainstSegment(dir, result.refs[0], SegmentRef{}, result.refs[1]); err != nil {
 		t.Fatalf("verify fallback companions: %v", err)
 	}
 }

@@ -19,6 +19,7 @@ func buildStateDomainChangeV7SegmentsForTest(t testing.TB, db ethdb.Iteratee, di
 
 func buildStateDomainChangeAccessorSegmentsForTest(t testing.TB, db ethdb.Iteratee, dir string, from, to uint64, path string, version uint32) ([]SegmentRef, error) {
 	t.Helper()
+	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "5")
 	refs, err := BuildStateDomainChangeHistorySegmentsFromDB(db, dir, from, to, path)
 	if err != nil {
 		return nil, err

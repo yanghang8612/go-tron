@@ -23,6 +23,7 @@ func seedClusterableV6History(t *testing.T, db ethdb.KeyValueStore, startBlk, st
 	blk := startBlk
 	tx := startTx
 	// Reuse 40 hot keys across all blocks so key-clustering compresses heavily.
+	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "2")
 	const hotPool = 40
 	for b := 0; b < blocks; b++ {
 		var bhash common.Hash

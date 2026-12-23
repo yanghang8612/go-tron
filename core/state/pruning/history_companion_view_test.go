@@ -90,7 +90,7 @@ func historyCompanionWorkerFixture(t *testing.T) (Worker, *snapshots.Manifest) {
 }
 
 func TestHistoryCompanionGateMatchesScanAndFreshFileIdentity(t *testing.T) {
-	for _, kind := range []snapshots.SegmentKind{snapshots.SegmentHistory, snapshots.SegmentInverted, snapshots.SegmentAccessor} {
+	for _, kind := range []snapshots.SegmentKind{snapshots.SegmentHistory, snapshots.SegmentAccessor} {
 		t.Run(string(kind), func(t *testing.T) {
 			w, manifest := historyCompanionWorkerFixture(t)
 			history := historyRef(t, manifest.Segments)
@@ -158,7 +158,7 @@ func TestHistoryCompanionGateMatchesScanAndFreshFileIdentity(t *testing.T) {
 func TestHistoryCompanionVerificationKeyIdentityAndNilFallback(t *testing.T) {
 	w, manifest := historyCompanionWorkerFixture(t)
 	history := historyRef(t, manifest.Segments)
-	for _, mutation := range []string{"none", "index", "accessor"} {
+	for _, mutation := range []string{"none", "accessor"} {
 		t.Run(mutation, func(t *testing.T) {
 			m := *manifest
 			m.Segments = append([]snapshots.SegmentRef(nil), manifest.Segments...)

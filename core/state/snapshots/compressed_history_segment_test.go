@@ -309,7 +309,7 @@ func TestCompactionMergesCompressedSources(t *testing.T) {
 			t.Fatalf("merged %s magic %q, want %q", rel, m, want)
 		}
 	}
-	assertMagic(mergedSeg.Path, compressedBlockMagic)
+	assertMagic(mergedSeg.Path, string(historyKeyClusteredSegmentMagic[:]))
 	assertMagic(mergedAcc.Path, string(stateDomainChangeBinaryAccessorMagic[:]))
 
 	// The merged compressed seg reads back across multiple source compression

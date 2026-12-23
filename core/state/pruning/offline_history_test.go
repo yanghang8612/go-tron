@@ -96,7 +96,7 @@ func TestOfflineHistorySingleBatchDurabilityAndWindow(t *testing.T) {
 		t.Fatalf("result=%+v error=%v syncs=%d", result, err, syncs)
 	}
 	m := offlineHistoryManifest(t, opts.SnapshotDir)
-	if m.Generation != 3 || len(m.Segments) != 3 || m.Progress.HotPruneTxNum != 6 {
+	if m.Generation != 3 || len(m.Segments) != 2 || m.Progress.HotPruneTxNum != 6 {
 		t.Fatalf("manifest=%+v", m)
 	}
 	if got, _, err := rawdb.ReadStageProgress(db, rawdb.StageSnapshotPrune); err != nil || got != 800 {
@@ -115,7 +115,7 @@ func TestOfflineHistorySingleBatchDurabilityAndWindow(t *testing.T) {
 		t.Fatalf("window no-op result=%+v error=%v", r, err)
 	}
 	m = offlineHistoryManifest(t, opts.SnapshotDir)
-	if len(m.Segments) != 9 || len(m.Retired) != 0 || m.Progress.HotPruneBlockNum != 6 {
+	if len(m.Segments) != 6 || len(m.Retired) != 0 || m.Progress.HotPruneBlockNum != 6 {
 		t.Fatalf("pass merged or crossed window: %+v", m)
 	}
 	for block := uint64(1); block <= 8; block++ {
@@ -148,7 +148,7 @@ func TestOfflineHistoryPublicationUncertaintyKeepsFilesAndRetries(t *testing.T) 
 	if err != nil || retry.Built || retry.Plan.BuildNeeded || !retry.ProgressDurable || retry.ComparedRecords != 2 {
 		t.Fatalf("retry=%+v error=%v", retry, err)
 	}
-	if m := offlineHistoryManifest(t, opts.SnapshotDir); m.Generation != 3 || len(m.Segments) != 3 {
+	if m := offlineHistoryManifest(t, opts.SnapshotDir); m.Generation != 3 || len(m.Segments) != 2 {
 		t.Fatalf("retry rebuilt or lost generation: %+v", m)
 	}
 }
@@ -161,7 +161,7 @@ func TestOfflineHistoryDeleteSyncFailureRetriesCoveredMissingHot(t *testing.T) {
 	if !errors.Is(err, injected) || result.DeletesDurable || result.ProgressPublished || result.DeletedBlocks != 2 {
 		t.Fatalf("result=%+v error=%v", result, err)
 	}
-	if m := offlineHistoryManifest(t, opts.SnapshotDir); m.Progress.HotPruneBlockNum != 0 || len(m.Segments) != 3 {
+	if m := offlineHistoryManifest(t, opts.SnapshotDir); m.Progress.HotPruneBlockNum != 0 || len(m.Segments) != 2 {
 		t.Fatalf("cursor advanced on failed sync: %+v", m)
 	}
 	offlineHistoryAssertHot(t, db, 1, false)
@@ -277,8 +277,12 @@ func TestOfflineHistoryCoveredBudgetIncludesWholeTrio(t *testing.T) {
 	}
 	opts.MaxBlocks = 1
 	plan, err := PlanOfflineHistoryContext(context.Background(), db, opts)
-	if err != nil || plan.BuildNeeded || plan.Input.Records != 1 || plan.Blocks != 1 || plan.VerificationBytes != (1<<20)+51*4 {
-		t.Fatalf("plan=%+v error=%v", plan, err)
+	wantVerifyBytes, inspectErr := snapshots.InspectStateDomainHistoryVerificationContext(context.Background(), opts.SnapshotDir, plan.CoverageRefs)
+	if inspectErr != nil {
+		t.Fatalf("inspect covered verification budget: %v", inspectErr)
+	}
+	if err != nil || plan.BuildNeeded || plan.Input.Records != 1 || plan.Blocks != 1 || plan.VerificationBytes != wantVerifyBytes || wantVerifyBytes <= (1<<20) {
+		t.Fatalf("plan=%+v wantVerifyBytes=%d error=%v", plan, wantVerifyBytes, err)
 	}
 	if _, err := os.Stat(filepath.Join(opts.SnapshotDir, "etl")); err == nil {
 		entries, err := os.ReadDir(filepath.Join(opts.SnapshotDir, "etl"))
@@ -409,7 +413,7 @@ func TestOfflineHistoryEmptyBlockRequiresMatchingColdRange(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected injected stop")
 	}
-	if len(offlineHistoryManifest(t, opts.SnapshotDir).Segments) != 3 {
+	if len(offlineHistoryManifest(t, opts.SnapshotDir).Segments) != 2 {
 		t.Fatalf("failed to publish fixture: %v", err)
 	}
 	if err := rawdb.WriteStateTxRange(db, 1, common.Hash{1}, 1, 3); err != nil {
