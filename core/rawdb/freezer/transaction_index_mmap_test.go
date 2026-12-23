@@ -9,7 +9,7 @@ import (
 
 func TestTransactionIndexRunMmapParityAndFallback(t *testing.T) {
 	dir := t.TempDir()
-	entries := buildOrderedV3TestEntries(512, 0, 1000, 14, 9)
+	entries := buildOrderedV4TestEntries(512, 0, 1000, 14, 9)
 	runPath := filepath.Join(dir, "mmap_parity.gtxi")
 	if _, err := BuildTransactionIndexRun(runPath, TransactionIndexBuildOptions{
 		PrefixBits: 10,
@@ -72,7 +72,7 @@ func TestFreezerTxIndexConcurrentReadersAndPublish(t *testing.T) {
 	}
 	defer f.Close()
 
-	entries1 := buildOrderedV3TestEntries(128, 0, 50, 12, 1)
+	entries1 := buildOrderedV4TestEntries(128, 0, 50, 12, 1)
 	path1 := filepath.Join(dir, "run1.gtxi")
 	if _, err := BuildTransactionIndexRun(path1, TransactionIndexBuildOptions{
 		PrefixBits: 8,
@@ -89,7 +89,7 @@ func TestFreezerTxIndexConcurrentReadersAndPublish(t *testing.T) {
 	store1 := &TransactionIndexStore{runs: []*TransactionIndexRun{run1}, coverage: 50}
 	f.replaceTransactionIndexStore(store1)
 
-	entries2 := buildOrderedV3TestEntries(128, 0, 50, 12, 1)
+	entries2 := buildOrderedV4TestEntries(128, 0, 50, 12, 1)
 	path2 := filepath.Join(dir, "run2.gtxi")
 	if _, err := BuildTransactionIndexRun(path2, TransactionIndexBuildOptions{
 		PrefixBits: 8,
@@ -132,7 +132,7 @@ func TestFreezerTxIndexConcurrentReadersAndPublish(t *testing.T) {
 
 func BenchmarkTransactionIndexRunCandidatesV3(b *testing.B) {
 	dir := b.TempDir()
-	entries := buildOrderedV3TestEntries(32768, 72_000_000, 65_536, 16, 42)
+	entries := buildOrderedV4TestEntries(32768, 72_000_000, 65_536, 16, 42)
 	runPath := filepath.Join(dir, "bench_v3.gtxi")
 	if _, err := BuildTransactionIndexRun(runPath, TransactionIndexBuildOptions{
 		PrefixBits: 12,

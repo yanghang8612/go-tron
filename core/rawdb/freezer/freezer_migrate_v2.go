@@ -1079,10 +1079,8 @@ func verifyRecoveredTransactionIndexRunMatchesIterator(
 		curPrefix  uint32
 		curIdx     int
 		curRows    int
-		fpData     []byte
 		v4Suffixes []uint64
 		locData    []byte
-		width      int
 		blockBits  uint32
 		ordBits    uint32
 		matched    uint64
@@ -1094,22 +1092,11 @@ func verifyRecoveredTransactionIndexRunMatchesIterator(
 			}
 		}
 		var err error
-		if run.version == transactionIndexVersionV4 {
-			v4Suffixes, locData, blockBits, ordBits, err = run.readEncodedV4Bucket(prefix)
-			if err == nil {
-				curRows = len(v4Suffixes)
-			}
-		} else if run.version == transactionIndexVersionV3 {
-			fpData, locData, curRows, blockBits, ordBits, err = run.readEncodedV3Bucket(prefix)
-		} else {
-			fpData, locData, width, err = run.readEncodedBucket(prefix)
-			if err == nil {
-				curRows = len(fpData) / 8
-			}
-		}
+		v4Suffixes, locData, blockBits, ordBits, err = run.readEncodedV4Bucket(prefix)
 		if err != nil {
 			return err
 		}
+		curRows = len(v4Suffixes)
 		curPrefix = prefix
 		curIdx = 0
 		hasBucket = true
@@ -1122,17 +1109,7 @@ func verifyRecoveredTransactionIndexRunMatchesIterator(
 				return err
 			}
 		}
-		var (
-			prefix uint32
-			wantFP uint64
-		)
-		if run.version == transactionIndexVersionV4 {
-			prefix, wantFP = transactionIndexV4PrefixSuffix(entry.Hash, run.prefixBits)
-		} else if run.version == transactionIndexVersionV3 {
-			prefix, wantFP = transactionIndexV3PrefixSuffix(entry.Hash, run.prefixBits)
-		} else {
-			prefix, wantFP = transactionIndexPrefixFingerprint(entry.Hash, run.prefixBits)
-		}
+		prefix, wantFP := transactionIndexV4PrefixSuffix(entry.Hash, run.prefixBits)
 		if !hasBucket || prefix != curPrefix {
 			if err := loadBucket(prefix); err != nil {
 				return err
@@ -1141,21 +1118,8 @@ func verifyRecoveredTransactionIndexRunMatchesIterator(
 		if curIdx >= curRows {
 			return errRecoveredTransactionIndexMismatch
 		}
-		var (
-			gotFP  uint64
-			gotLoc uint64
-			locErr error
-		)
-		if run.version == transactionIndexVersionV4 {
-			gotFP = v4Suffixes[curIdx]
-			gotLoc, locErr = run.decodeV3Location(locData, curIdx, blockBits, ordBits)
-		} else if run.version == transactionIndexVersionV3 {
-			gotFP = readBitPackedUint64(fpData, uint64(curIdx)*uint64(run.fingerprintBits), run.fingerprintBits)
-			gotLoc, locErr = run.decodeV3Location(locData, curIdx, blockBits, ordBits)
-		} else {
-			gotFP = binary.BigEndian.Uint64(fpData[curIdx*8 : (curIdx+1)*8])
-			gotLoc, locErr = run.decodeLocation(locData[curIdx*width:(curIdx+1)*width], width)
-		}
+		gotFP := v4Suffixes[curIdx]
+		gotLoc, locErr := run.decodeV3Location(locData, curIdx, blockBits, ordBits)
 		if locErr != nil {
 			return errRecoveredTransactionIndexMismatch
 		}

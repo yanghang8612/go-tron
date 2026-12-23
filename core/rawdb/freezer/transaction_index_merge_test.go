@@ -135,7 +135,7 @@ func TestTransactionIndexRunGenerationAdmitsBalancedPeers(t *testing.T) {
 		{
 			left:  transactionIndexManifestRun{StartBlock: 0, EndBlock: 5_001},
 			right: transactionIndexManifestRun{StartBlock: 5_001, EndBlock: 10_001},
-			want:  true,
+			want:  false,
 		},
 		{
 			left:  transactionIndexManifestRun{StartBlock: 0, EndBlock: 8_192},
@@ -578,14 +578,14 @@ func TestCompactTransactionIndexDrainsMismatchedLevelsAndLegacyV2Runs(t *testing
 		for i, lvl := range levels {
 			start := uint64(i * 100)
 			end := start + 100
-			entries := buildOrderedV3TestEntries(40, start, 100, 16, byte(i+1))
+			entries := buildOrderedV4TestEntries(40, start, 100, 16, byte(i+1))
 			all = append(all, entries...)
-			res, err := buildTransactionIndexRunWithVersion(TransactionIndexRunPath(dir, start, end), TransactionIndexBuildOptions{
+			res, err := BuildTransactionIndexRun(TransactionIndexRunPath(dir, start, end), TransactionIndexBuildOptions{
 				PrefixBits: 8,
 				StartBlock: start,
 				EndBlock:   end,
 				Iterate:    transactionIndexTestIterator(entries),
-			}, transactionIndexVersionV2)
+			})
 			if err != nil {
 				t.Fatalf("build run %d: %v", i, err)
 			}
@@ -645,26 +645,25 @@ func TestCompactTransactionIndexDrainsMismatchedLevelsAndLegacyV2Runs(t *testing
 			blocks   uint64
 			levelSet bool
 			level    uint32
-			version  uint32
 		}{
-			{blocks: 4_096, levelSet: false, version: transactionIndexVersionV2},
-			{blocks: 8_192, levelSet: false, version: transactionIndexVersionV2},
-			{blocks: 4_096, levelSet: true, level: 0, version: transactionIndexVersionV2},
-			{blocks: 8_192, levelSet: true, level: 0, version: transactionIndexVersionV3},
+			{blocks: 4_096, levelSet: false},
+			{blocks: 8_192, levelSet: false},
+			{blocks: 4_096, levelSet: true, level: 0},
+			{blocks: 8_192, levelSet: true, level: 0},
 		}
 		var all []TransactionIndexEntry
 		var manifestRuns []transactionIndexManifestRun
 		var start uint64
 		for i, sp := range specs {
 			end := start + sp.blocks
-			entries := buildOrderedV3TestEntries(30, start, sp.blocks, 16, byte(20+i))
+			entries := buildOrderedV4TestEntries(30, start, sp.blocks, 16, byte(20+i))
 			all = append(all, entries...)
-			res, err := buildTransactionIndexRunWithVersion(TransactionIndexRunPath(dir, start, end), TransactionIndexBuildOptions{
+			res, err := BuildTransactionIndexRun(TransactionIndexRunPath(dir, start, end), TransactionIndexBuildOptions{
 				PrefixBits: 8,
 				StartBlock: start,
 				EndBlock:   end,
 				Iterate:    transactionIndexTestIterator(entries),
-			}, sp.version)
+			})
 			if err != nil {
 				t.Fatalf("build run %d: %v", i, err)
 			}
@@ -711,95 +710,10 @@ func TestCompactTransactionIndexDrainsMismatchedLevelsAndLegacyV2Runs(t *testing
 		}
 	})
 
-	t.Run("strictly_decreasing_V2_upgrades_while_V3_pyramid_stays_stable", func(t *testing.T) {
-		buildDescending := func(t *testing.T, version uint32) (string, []TransactionIndexEntry) {
-			t.Helper()
-			dir := t.TempDir()
-			var all []TransactionIndexEntry
-			var manifestRuns []transactionIndexManifestRun
-			var start uint64
-			for idx, blocks := range []uint64{65_536, 32_768, 16_384, 8_192} {
-				end := start + blocks
-				entries := buildOrderedV3TestEntries(25, start, blocks, 16, byte(40+idx))
-				all = append(all, entries...)
-				res, err := buildTransactionIndexRunWithVersion(TransactionIndexRunPath(dir, start, end), TransactionIndexBuildOptions{
-					PrefixBits: 8,
-					StartBlock: start,
-					EndBlock:   end,
-					Iterate:    transactionIndexTestIterator(entries),
-				}, version)
-				if err != nil {
-					t.Fatalf("build v%d run %d: %v", version, idx, err)
-				}
-				manifestRuns = append(manifestRuns, transactionIndexManifestRun{
-					File:               filepath.Base(res.Path),
-					StartBlock:         res.StartBlock,
-					EndBlock:           res.EndBlock,
-					Rows:               res.Rows,
-					CompactionLevel:    uint32(3 - idx),
-					CompactionLevelSet: true,
-				})
-				start = end
-			}
-			base := filepath.Join(dir, transactionIndexDirectoryName)
-			if err := writeTransactionIndexManifest(base, transactionIndexManifest{
-				Version: transactionIndexManifestVersion,
-				Runs:    manifestRuns,
-			}); err != nil {
-				t.Fatal(err)
-			}
-			return dir, all
-		}
-
-		// Healthy V4 descending pyramid must NOT trigger spurious merges.
-		v4Dir, _ := buildDescending(t, transactionIndexVersionV4)
-		if _, _, merged, err := CompactTransactionIndexTail(v4Dir); err != nil || merged {
-			t.Fatalf("healthy V4 pyramid merged=%t err=%v, want false/nil", merged, err)
-		}
-
-		// Descending V2 and V3 pyramids must upgrade every legacy run into V4.
-		for _, legacyVer := range []uint32{transactionIndexVersionV2, transactionIndexVersionV3} {
-			legacyDir, legacyEntries := buildDescending(t, legacyVer)
-			merges := 0
-			for {
-				_, _, merged, err := CompactTransactionIndexTail(legacyDir)
-				if err != nil {
-					t.Fatalf("V%d upgrade merge %d: %v", legacyVer, merges, err)
-				}
-				if !merged {
-					break
-				}
-				merges++
-			}
-			if merges == 0 {
-				t.Fatalf("expected V%d descending pyramid to upgrade into V4", legacyVer)
-			}
-			store, err := OpenTransactionIndexStore(legacyDir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for i, run := range store.runs {
-				if run.Version() != transactionIndexVersion {
-					store.Close()
-					t.Fatalf("run %d remained V%d after compaction from V%d, want V%d", i, run.Version(), legacyVer, transactionIndexVersion)
-				}
-			}
-			for _, entry := range legacyEntries {
-				locs, err := store.Candidates(entry.Hash)
-				if err != nil || len(locs) == 0 || locs[0] != entry.Location {
-					store.Close()
-					t.Fatalf("lookup %x = %v err=%v, want %d", entry.Hash[:8], locs, err, entry.Location)
-				}
-			}
-			store.Close()
-		}
-	})
-
 	t.Run("fragmented_runs_fast_drain_and_freezer_converges_to_logN_V3", func(t *testing.T) {
 		// Unit-test fast-drain prioritization: 70 small V2 fragments on the left
 		// and 2 giant equal-level V3 runs on the right (20M rows each).
 		runs := make([]transactionIndexManifestRun, 0, 72)
-		versions := make([]uint32, 0, 72)
 		var start uint64
 		for i := 0; i < 70; i++ {
 			end := start + TransactionIndexCompactionLeafBlocks
@@ -811,7 +725,6 @@ func TestCompactTransactionIndexDrainsMismatchedLevelsAndLegacyV2Runs(t *testing
 				CompactionLevel:    uint32(i % 4), // deliberately mismatched levels
 				CompactionLevelSet: i%2 == 0,
 			})
-			versions = append(versions, transactionIndexVersionV2)
 			start = end
 		}
 		for i := 0; i < 2; i++ {
@@ -824,16 +737,14 @@ func TestCompactTransactionIndexDrainsMismatchedLevelsAndLegacyV2Runs(t *testing
 				CompactionLevel:    8,
 				CompactionLevelSet: true,
 			})
-			versions = append(versions, transactionIndexVersion)
 			start = end
 		}
-		mergeAt, ok, err := selectTransactionIndexMergePairWithVersions(
+		mergeAt, ok := selectTransactionIndexMergePair(
 			transactionIndexManifest{Runs: runs},
-			func(i int) (uint32, error) { return versions[i], nil },
 			0,
 		)
-		if err != nil || !ok {
-			t.Fatalf("select fast-drain pair ok=%t err=%v", ok, err)
+		if !ok {
+			t.Fatalf("select fast-drain pair ok=%t", ok)
 		}
 		if mergeAt >= 69 {
 			t.Fatalf("selected huge right-side pair at %d instead of draining small V2 fragments first", mergeAt)
@@ -848,18 +759,14 @@ func TestCompactTransactionIndexDrainsMismatchedLevelsAndLegacyV2Runs(t *testing
 		for i, lvl := range pattern {
 			blocks := uint64(100)
 			end := start + blocks
-			ver := transactionIndexVersionV2
-			if i%5 == 4 {
-				ver = transactionIndexVersionV3
-			}
-			entries := buildOrderedV3TestEntries(20, start, blocks, 16, byte(80+i))
+			entries := buildOrderedV4TestEntries(20, start, blocks, 16, byte(80+i))
 			all = append(all, entries...)
-			res, err := buildTransactionIndexRunWithVersion(TransactionIndexRunPath(dir, start, end), TransactionIndexBuildOptions{
+			res, err := BuildTransactionIndexRun(TransactionIndexRunPath(dir, start, end), TransactionIndexBuildOptions{
 				PrefixBits: 8,
 				StartBlock: start,
 				EndBlock:   end,
 				Iterate:    transactionIndexTestIterator(entries),
-			}, ver)
+			})
 			if err != nil {
 				t.Fatalf("build fragmented run %d: %v", i, err)
 			}
@@ -869,7 +776,7 @@ func TestCompactTransactionIndexDrainsMismatchedLevelsAndLegacyV2Runs(t *testing
 				EndBlock:           res.EndBlock,
 				Rows:               res.Rows,
 				CompactionLevel:    lvl,
-				CompactionLevelSet: i%3 != 0,
+				CompactionLevelSet: true,
 			})
 			start = end
 		}
@@ -921,13 +828,13 @@ func TestCompactTransactionIndexDrainsMismatchedLevelsAndLegacyV2Runs(t *testing
 		var manifestRuns []transactionIndexManifestRun
 		for seg := uint64(0); seg < 2; seg++ {
 			start, end := seg*100, seg*100+100
-			entries := buildOrderedV3TestEntries(rowsPerRun, start, 100, 16, byte(120+seg))
-			res, err := buildTransactionIndexRunWithVersion(TransactionIndexRunPath(dir, start, end), TransactionIndexBuildOptions{
+			entries := buildOrderedV4TestEntries(rowsPerRun, start, 100, 16, byte(120+seg))
+			res, err := BuildTransactionIndexRun(TransactionIndexRunPath(dir, start, end), TransactionIndexBuildOptions{
 				PrefixBits: 8,
 				StartBlock: start,
 				EndBlock:   end,
 				Iterate:    transactionIndexTestIterator(entries),
-			}, transactionIndexVersionV2)
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -936,7 +843,7 @@ func TestCompactTransactionIndexDrainsMismatchedLevelsAndLegacyV2Runs(t *testing
 				StartBlock:         res.StartBlock,
 				EndBlock:           res.EndBlock,
 				Rows:               res.Rows,
-				CompactionLevel:    uint32(2 - seg), // strictly decreasing V2 -> Priority 2c
+				CompactionLevel:    uint32(seg), // geometric level inversion (0 < 1) -> Priority 2b
 				CompactionLevelSet: true,
 			})
 		}

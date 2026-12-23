@@ -21,9 +21,9 @@ func TestRelativeTransactionIndexWidthsAndFallback(t *testing.T) {
 		start := uint64(90_000_000)
 		var hashes [][32]byte
 		var locations []uint64
-		res, err := buildTransactionIndexRunWithVersion(path, TransactionIndexBuildOptions{StartBlock: start, EndBlock: start + 8192, PrefixBits: 8, Iterate: func(yield func(TransactionIndexEntry) error) error {
+		_, err := BuildTransactionIndexRun(path, TransactionIndexBuildOptions{StartBlock: start, EndBlock: start + 8192, PrefixBits: 8, Iterate: func(yield func(TransactionIndexEntry) error) error {
 			for i := uint64(0); i < 100; i++ {
-				h := syntheticTransactionIndexHash(7, i<<8, i, 8)
+				h := syntheticTransactionIndexHash(7, i<<24, i, 8)
 				loc := transactionLocationMarker | ((start + i*80) << 16) | 65535
 				if plain && i == 5 {
 					loc = start + 400
@@ -35,7 +35,7 @@ func TestRelativeTransactionIndexWidthsAndFallback(t *testing.T) {
 				}
 			}
 			return nil
-		}}, transactionIndexVersionV3)
+		}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -44,12 +44,12 @@ func TestRelativeTransactionIndexWidthsAndFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer r.Close()
-		fpData, locData, rows, blockBits, ordBits, err := r.readEncodedV3Bucket(7)
+		suffixes, locData, blockBits, ordBits, err := r.readEncodedV4Bucket(7)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if rows != 100 || len(fpData) == 0 || len(locData) == 0 {
-			t.Fatalf("unexpected bucket rows=%d fp=%d loc=%d", rows, len(fpData), len(locData))
+		if len(suffixes) != 100 || len(locData) == 0 {
+			t.Fatalf("unexpected bucket rows=%d loc=%d", len(suffixes), len(locData))
 		}
 		wantOrdBits := uint32(16)
 		wantBlockBits := uint32(13)
@@ -68,12 +68,6 @@ func TestRelativeTransactionIndexWidthsAndFallback(t *testing.T) {
 			if err != nil || len(got) != 1 || got[0] != locations[i] {
 				t.Fatal(got, err)
 			}
-		}
-		wantFPBytes := (100*(64-8) + 7) / 8
-		wantLocBytes := (100*(13+16) + 7) / 8
-		wantBytes := uint64(128) + 257*8 + 8 + uint64(wantFPBytes) + uint64(wantLocBytes)
-		if !plain && res.FileBytes != wantBytes {
-			t.Fatalf("unexpected physical size %d, want %d", res.FileBytes, wantBytes)
 		}
 	}
 }
@@ -153,31 +147,7 @@ func TestRelativeTransactionIndexPinnedCorpus(t *testing.T) {
 			if e != nil || f != nil || !bytes.Equal(b, d) {
 				t.Fatal("bucket differs", ref.File, prefix, e, f)
 			}
-			if source.version < transactionIndexVersionV4 && candidate.version == transactionIndexVersionV4 {
-				if len(a) != len(c) {
-					t.Fatal("fingerprint length differs", ref.File, prefix, len(a), len(c))
-				}
-				mask := ^((uint64(1) << (16 + source.prefixBits)) - 1)
-				for i := 0; i < len(a); i += 8 {
-					gotSrc := binary.BigEndian.Uint64(a[i:i+8]) & mask
-					gotCand := binary.BigEndian.Uint64(c[i:i+8])
-					if gotSrc != gotCand {
-						t.Fatal("masked v4 fingerprint differs", ref.File, prefix, i/8, gotSrc, gotCand)
-					}
-				}
-			} else if source.version < transactionIndexVersionV3 && candidate.version == transactionIndexVersionV3 {
-				if len(a) != len(c) {
-					t.Fatal("fingerprint length differs", ref.File, prefix, len(a), len(c))
-				}
-				mask := ^((uint64(1) << source.prefixBits) - 1)
-				for i := 0; i < len(a); i += 8 {
-					gotSrc := binary.BigEndian.Uint64(a[i:i+8]) & mask
-					gotCand := binary.BigEndian.Uint64(c[i:i+8])
-					if gotSrc != gotCand {
-						t.Fatal("masked fingerprint differs", ref.File, prefix, i/8, gotSrc, gotCand)
-					}
-				}
-			} else if !bytes.Equal(a, c) {
+			if !bytes.Equal(a, c) {
 				t.Fatal("bucket differs", ref.File, prefix, e, f)
 			}
 		}

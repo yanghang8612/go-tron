@@ -162,7 +162,7 @@ func TestTransactionIndexRunDetectsBucketCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prefix, _ := transactionIndexPrefixFingerprint(entry.Hash, run.prefixBits)
+	prefix, _ := transactionIndexV4PrefixSuffix(entry.Hash, run.prefixBits)
 	offset := run.bucketOffset(prefix) + run.bucketHeaderSize()
 	if err := run.Close(); err != nil {
 		t.Fatal(err)

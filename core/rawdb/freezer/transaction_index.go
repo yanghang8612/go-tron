@@ -10,10 +10,8 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
-	"math/bits"
 	"os"
 	"path/filepath"
-	"sort"
 	"sync"
 )
 
@@ -51,15 +49,11 @@ func releaseTransactionIndexBucketBuf(bufPtr *[]byte) {
 
 const (
 	transactionIndexMagic                  = "gtxi0001"
-	transactionIndexVersionV2              = uint32(2)
-	transactionIndexVersionV3              = uint32(3)
 	transactionIndexVersionV4              = uint32(4)
 	transactionIndexVersion                = transactionIndexVersionV4
 	transactionIndexHeaderSize             = uint32(128)
-	transactionIndexBucketHeaderSize       = uint64(16)
 	transactionIndexV3BucketHeaderSize     = uint64(8)
 	transactionIndexDefaultPrefixBits      = uint32(20)
-	transactionIndexFingerprintBits        = uint32(64)
 	transactionIndexV4TotalFingerprintBits = uint32(48)
 	transactionIndexMinPrefixBits          = uint32(8)
 	transactionIndexMaxPrefixBits          = uint32(24)
@@ -175,17 +169,10 @@ type TransactionIndexRun struct {
 	dataOffset      uint64
 }
 
-// BuildTransactionIndexRun writes a checksummed immutable transaction index
+// BuildTransactionIndexRun writes a checksummed immutable V4 transaction index
 // and publishes it with an atomic rename. The destination must not exist.
 func BuildTransactionIndexRun(path string, opts TransactionIndexBuildOptions) (TransactionIndexBuildResult, error) {
-	return buildTransactionIndexRunWithVersion(path, opts, transactionIndexVersion)
-}
-
-func buildTransactionIndexRunWithVersion(path string, opts TransactionIndexBuildOptions, version uint32) (TransactionIndexBuildResult, error) {
 	var result TransactionIndexBuildResult
-	if version != transactionIndexVersionV2 && version != transactionIndexVersionV3 && version != transactionIndexVersionV4 {
-		return result, fmt.Errorf("transaction index: unsupported build version %d", version)
-	}
 	if opts.Context == nil {
 		opts.Context = context.Background()
 	}
@@ -205,12 +192,7 @@ func buildTransactionIndexRunWithVersion(path string, opts TransactionIndexBuild
 	if prefixBits < transactionIndexMinPrefixBits || prefixBits > transactionIndexMaxPrefixBits {
 		return result, fmt.Errorf("transaction index: prefix bits %d outside [%d,%d]", prefixBits, transactionIndexMinPrefixBits, transactionIndexMaxPrefixBits)
 	}
-	fingerprintBits := transactionIndexFingerprintBits
-	if version == transactionIndexVersionV4 {
-		fingerprintBits = transactionIndexV4TotalFingerprintBits - prefixBits
-	} else if version == transactionIndexVersionV3 {
-		fingerprintBits = uint32(64) - prefixBits
-	}
+	fingerprintBits := transactionIndexV4TotalFingerprintBits - prefixBits
 	if _, err := os.Stat(path); err == nil {
 		return result, fmt.Errorf("transaction index: destination %q already exists", path)
 	} else if !os.IsNotExist(err) {
@@ -264,117 +246,10 @@ func buildTransactionIndexRunWithVersion(path string, opts TransactionIndexBuild
 			directory[nextDirectory] = cursor
 			nextDirectory++
 		}
-		if version == transactionIndexVersionV4 {
-			var err error
-			bucketData, err = encodeV4Bucket(bucketData, fingerprints, locations, opts.StartBlock, fingerprintBits)
-			if err != nil {
-				return err
-			}
-		} else if version == transactionIndexVersionV3 {
-			rawLoc := false
-			var maxRelBlock, maxOrdinal uint64
-			for _, loc := range locations {
-				if loc&transactionLocationMarker == 0 {
-					rawLoc = true
-					break
-				}
-				relBlock := transactionIndexLocationBlock(loc) - opts.StartBlock
-				ordinal := loc & 65535
-				if relBlock > (uint64(1)<<transactionIndexV3MaxPackedBlockBits)-1 || opts.StartBlock+relBlock >= (uint64(1)<<47) {
-					rawLoc = true
-					break
-				}
-				if relBlock > maxRelBlock {
-					maxRelBlock = relBlock
-				}
-				if ordinal > maxOrdinal {
-					maxOrdinal = ordinal
-				}
-			}
-			var blockBits, ordBits uint32
-			var locBytes uint64
-			if rawLoc {
-				ordBits = transactionIndexV3RawLocationOrdBits
-				blockBits = 0
-				var locOK bool
-				locBytes, locOK = checkedMul(uint64(len(fingerprints)), 8)
-				if !locOK {
-					return errors.New("transaction index: bucket location size overflow")
-				}
-			} else {
-				blockBits = uint32(bits.Len64(maxRelBlock))
-				ordBits = uint32(bits.Len64(maxOrdinal))
-				var locOK bool
-				locBytes, locOK = bitPackedBytes(uint64(len(fingerprints)), blockBits+ordBits)
-				if !locOK {
-					return errors.New("transaction index: bucket location size overflow")
-				}
-			}
-			fpBytes, fpOK := bitPackedBytes(uint64(len(fingerprints)), fingerprintBits)
-			if !fpOK {
-				return errors.New("transaction index: bucket fingerprint size overflow")
-			}
-			payloadBytes, ok := checkedAdd(fpBytes, locBytes)
-			if !ok || payloadBytes > uint64(math.MaxInt)-transactionIndexV3BucketHeaderSize {
-				return errors.New("transaction index: bucket size overflow")
-			}
-			bucketBytes := int(transactionIndexV3BucketHeaderSize + payloadBytes)
-			if cap(bucketData) < bucketBytes {
-				bucketData = make([]byte, bucketBytes)
-			} else {
-				bucketData = bucketData[:bucketBytes]
-				clear(bucketData)
-			}
-			fpData := bucketData[transactionIndexV3BucketHeaderSize : transactionIndexV3BucketHeaderSize+fpBytes]
-			locData := bucketData[transactionIndexV3BucketHeaderSize+fpBytes:]
-			for i, fp := range fingerprints {
-				writeBitPackedUint64(fpData, uint64(i)*uint64(fingerprintBits), fingerprintBits, fp)
-				loc := locations[i]
-				if rawLoc {
-					binary.BigEndian.PutUint64(locData[i*8:(i+1)*8], loc)
-				} else if locBits := blockBits + ordBits; locBits > 0 {
-					relBlock := transactionIndexLocationBlock(loc) - opts.StartBlock
-					ordinal := loc & 65535
-					writeBitPackedUint64(locData, uint64(i)*uint64(locBits), locBits, (relBlock<<ordBits)|ordinal)
-				}
-			}
-			meta := uint32(len(fingerprints)) | (ordBits << 21) | (blockBits << 26)
-			binary.BigEndian.PutUint32(bucketData[0:4], meta)
-			binary.BigEndian.PutUint32(bucketData[4:8], transactionIndexV3BucketCRC(bucketData[0:4], bucketData[8:]))
-		} else {
-			width := 1
-			for _, loc := range locations {
-				if loc&transactionLocationMarker == 0 {
-					width = 8
-					break
-				}
-				relative := (transactionIndexLocationBlock(loc)-opts.StartBlock)<<16 | (loc & 65535)
-				width = max(width, (bits.Len64(relative)+7)/8)
-			}
-			bucketBytes := int(transactionIndexBucketHeaderSize) + len(fingerprints)*(8+width)
-			if cap(bucketData) < bucketBytes {
-				bucketData = make([]byte, bucketBytes)
-			} else {
-				bucketData = bucketData[:bucketBytes]
-			}
-			fingerprintData := bucketData[transactionIndexBucketHeaderSize : transactionIndexBucketHeaderSize+uint64(len(fingerprints))*8]
-			locationData := bucketData[transactionIndexBucketHeaderSize+uint64(len(fingerprints))*8:]
-			for i := range fingerprints {
-				binary.BigEndian.PutUint64(fingerprintData[i*8:(i+1)*8], fingerprints[i])
-				loc := locations[i]
-				if width < 8 {
-					loc = (transactionIndexLocationBlock(loc)-opts.StartBlock)<<16 | (loc & 65535)
-				}
-				for j := width - 1; j >= 0; j-- {
-					locationData[i*width+j] = byte(loc)
-					loc >>= 8
-				}
-			}
-			header := bucketData[:transactionIndexBucketHeaderSize]
-			binary.BigEndian.PutUint32(header[0:4], uint32(len(fingerprints))|uint32(width)<<28)
-			binary.BigEndian.PutUint32(header[4:8], crc32.Checksum(fingerprintData, transactionIndexCRC))
-			binary.BigEndian.PutUint32(header[8:12], crc32.Checksum(locationData, transactionIndexCRC))
-			binary.BigEndian.PutUint32(header[12:16], crc32.Checksum(header[:12], transactionIndexCRC))
+		var err error
+		bucketData, err = encodeV4Bucket(bucketData, fingerprints, locations, opts.StartBlock, fingerprintBits)
+		if err != nil {
+			return err
 		}
 		if _, err := dataWriter.Write(bucketData); err != nil {
 			return err
@@ -392,7 +267,7 @@ func buildTransactionIndexRunWithVersion(path string, opts TransactionIndexBuild
 		locations = locations[:0]
 		return nil
 	}
-	if err := visitTransactionIndexEntriesWithVersion(opts.Iterate, prefixBits, version, func(prefix uint32, fingerprint uint64, entry TransactionIndexEntry) error {
+	if err := visitTransactionIndexEntries(opts.Iterate, prefixBits, func(prefix uint32, fingerprint uint64, entry TransactionIndexEntry) error {
 		if rows&4095 == 0 {
 			if err := opts.Context.Err(); err != nil {
 				return err
@@ -442,7 +317,7 @@ func buildTransactionIndexRunWithVersion(path string, opts TransactionIndexBuild
 
 	header := make([]byte, transactionIndexHeaderSize)
 	copy(header[:8], transactionIndexMagic)
-	binary.BigEndian.PutUint32(header[8:12], version)
+	binary.BigEndian.PutUint32(header[8:12], transactionIndexVersionV4)
 	binary.BigEndian.PutUint32(header[12:16], transactionIndexHeaderSize)
 	binary.BigEndian.PutUint32(header[16:20], prefixBits)
 	binary.BigEndian.PutUint32(header[20:24], fingerprintBits)
@@ -505,8 +380,8 @@ func OpenTransactionIndexRun(path string) (*TransactionIndexRun, error) {
 		return fail(fmt.Errorf("transaction index header: %w", err))
 	}
 	version := binary.BigEndian.Uint32(header[8:12])
-	if string(header[:8]) != transactionIndexMagic || (version != 1 && version != transactionIndexVersionV2 && version != transactionIndexVersionV3 && version != transactionIndexVersionV4) {
-		return fail(errors.New("transaction index: unsupported magic or version"))
+	if string(header[:8]) != transactionIndexMagic || version != transactionIndexVersionV4 {
+		return fail(fmt.Errorf("transaction index: unsupported magic or legacy version %d (v1.0 requires V4; upgrade with archive/pre-v1-legacy-cleanup)", version))
 	}
 	if binary.BigEndian.Uint32(header[12:16]) != transactionIndexHeaderSize {
 		return fail(errors.New("transaction index: invalid header size"))
@@ -514,27 +389,14 @@ func OpenTransactionIndexRun(path string) (*TransactionIndexRun, error) {
 	if crc32.Checksum(header[:84], transactionIndexCRC) != binary.BigEndian.Uint32(header[84:88]) {
 		return fail(errors.New("transaction index: header checksum mismatch"))
 	}
-	if version >= transactionIndexVersionV2 {
-		for _, b := range header[88:] {
-			if b != 0 {
-				return fail(errors.New("transaction index: nonzero reserved header"))
-			}
+	for _, b := range header[88:] {
+		if b != 0 {
+			return fail(errors.New("transaction index: nonzero reserved header"))
 		}
 	}
 	prefixBits := binary.BigEndian.Uint32(header[16:20])
 	fpBits := binary.BigEndian.Uint32(header[20:24])
-	if prefixBits < transactionIndexMinPrefixBits || prefixBits > transactionIndexMaxPrefixBits {
-		return fail(errors.New("transaction index: unsupported directory or fingerprint width"))
-	}
-	if version == transactionIndexVersionV4 {
-		if fpBits != transactionIndexV4TotalFingerprintBits-prefixBits {
-			return fail(errors.New("transaction index: unsupported directory or fingerprint width"))
-		}
-	} else if version == transactionIndexVersionV3 {
-		if fpBits != uint32(64)-prefixBits {
-			return fail(errors.New("transaction index: unsupported directory or fingerprint width"))
-		}
-	} else if fpBits != transactionIndexFingerprintBits {
+	if prefixBits < transactionIndexMinPrefixBits || prefixBits > transactionIndexMaxPrefixBits || fpBits != transactionIndexV4TotalFingerprintBits-prefixBits {
 		return fail(errors.New("transaction index: unsupported directory or fingerprint width"))
 	}
 	bucketCount := uint64(1) << prefixBits
@@ -682,10 +544,7 @@ func (r *TransactionIndexRun) bucketBounds(prefix uint32) (uint64, uint64, error
 }
 
 func (r *TransactionIndexRun) bucketHeaderSize() uint64 {
-	if r.version == transactionIndexVersionV3 || r.version == transactionIndexVersionV4 {
-		return transactionIndexV3BucketHeaderSize
-	}
-	return transactionIndexBucketHeaderSize
+	return transactionIndexV3BucketHeaderSize
 }
 
 func (r *TransactionIndexRun) CoversBlock(number uint64) bool {
@@ -699,66 +558,17 @@ func (r *TransactionIndexRun) Candidates(hash [32]byte) ([]uint64, error) {
 	if r == nil || r.file == nil {
 		return nil, errors.New("transaction index: closed reader")
 	}
-	if r.version == transactionIndexVersionV4 {
-		prefix, suffix := transactionIndexV4PrefixSuffix(hash, r.prefixBits)
-		bufPtr, locData, first, last, blockBits, ordBits, err := r.searchEncodedV4BucketPooled(prefix, suffix)
-		if bufPtr != nil {
-			defer releaseTransactionIndexBucketBuf(bufPtr)
-		}
-		if err != nil || first >= last {
-			return nil, err
-		}
-		result := make([]uint64, last-first)
-		for i := range result {
-			location, err := r.decodeV3Location(locData, first+i, blockBits, ordBits)
-			if err != nil {
-				return nil, err
-			}
-			result[i] = location
-		}
-		return result, nil
-	}
-	if r.version == transactionIndexVersionV3 {
-		prefix, suffix := transactionIndexV3PrefixSuffix(hash, r.prefixBits)
-		bufPtr, locData, first, last, blockBits, ordBits, err := r.searchEncodedV3BucketPooled(prefix, suffix)
-		if bufPtr != nil {
-			defer releaseTransactionIndexBucketBuf(bufPtr)
-		}
-		if err != nil || first >= last {
-			return nil, err
-		}
-		result := make([]uint64, last-first)
-		for i := range result {
-			location, err := r.decodeV3Location(locData, first+i, blockBits, ordBits)
-			if err != nil {
-				return nil, err
-			}
-			result[i] = location
-		}
-		return result, nil
-	}
-	prefix, fingerprint := transactionIndexPrefixFingerprint(hash, r.prefixBits)
-	bufPtr, fingerprints, locations, width, err := r.readEncodedBucketPooled(prefix)
+	prefix, suffix := transactionIndexV4PrefixSuffix(hash, r.prefixBits)
+	bufPtr, locData, first, last, blockBits, ordBits, err := r.searchEncodedV4BucketPooled(prefix, suffix)
 	if bufPtr != nil {
 		defer releaseTransactionIndexBucketBuf(bufPtr)
 	}
-	if err != nil || len(fingerprints) == 0 {
+	if err != nil || first >= last {
 		return nil, err
-	}
-	rows := len(fingerprints) / 8
-	first := sort.Search(rows, func(i int) bool {
-		return binary.BigEndian.Uint64(fingerprints[i*8:(i+1)*8]) >= fingerprint
-	})
-	if first == rows || binary.BigEndian.Uint64(fingerprints[first*8:(first+1)*8]) != fingerprint {
-		return nil, nil
-	}
-	last := first + 1
-	for last < rows && binary.BigEndian.Uint64(fingerprints[last*8:(last+1)*8]) == fingerprint {
-		last++
 	}
 	result := make([]uint64, last-first)
 	for i := range result {
-		location, err := r.decodeLocation(locations[(first+i)*width:(first+i+1)*width], width)
+		location, err := r.decodeV3Location(locData, first+i, blockBits, ordBits)
 		if err != nil {
 			return nil, err
 		}
@@ -832,251 +642,7 @@ func (r *TransactionIndexRun) VerifyContext(ctx context.Context) error {
 	return nil
 }
 
-func (r *TransactionIndexRun) readEncodedBucket(prefix uint32) ([]byte, []byte, int, error) {
-	start, end, err := r.bucketBounds(prefix)
-	if err != nil || start == end {
-		return nil, nil, 0, err
-	}
-	return r.readEncodedBucketBounds(start, end)
-}
-
-func (r *TransactionIndexRun) readEncodedBucketPooled(prefix uint32) (*[]byte, []byte, []byte, int, error) {
-	start, end, err := r.bucketBounds(prefix)
-	if err != nil || start == end {
-		return nil, nil, nil, 0, err
-	}
-	return r.readEncodedBucketBoundsPooled(start, end)
-}
-
-func (r *TransactionIndexRun) readEncodedBucketBounds(start, end uint64) ([]byte, []byte, int, error) {
-	_, fp, loc, width, err := r.readEncodedBucketBoundsInto(start, end, false)
-	return fp, loc, width, err
-}
-
-func (r *TransactionIndexRun) readEncodedBucketBoundsPooled(start, end uint64) (*[]byte, []byte, []byte, int, error) {
-	return r.readEncodedBucketBoundsInto(start, end, true)
-}
-
-func (r *TransactionIndexRun) readEncodedBucketBoundsInto(start, end uint64, pooled bool) (*[]byte, []byte, []byte, int, error) {
-	span := end - start
-	if span < transactionIndexBucketHeaderSize {
-		return nil, nil, nil, 0, errors.New("transaction index: invalid bucket span")
-	}
-	if span > transactionIndexBucketHeaderSize+transactionIndexMaxBucketRows*16 || span > uint64(^uint(0)>>1) {
-		return nil, nil, nil, 0, errors.New("transaction index: bucket exceeds safety limit")
-	}
-	var (
-		bufPtr *[]byte
-		data   []byte
-	)
-	if r.mmapData != nil {
-		data = r.mmapData[start:end]
-	} else {
-		if pooled {
-			bufPtr, data = acquireTransactionIndexBucketBuf(int(span))
-		} else {
-			data = make([]byte, int(span))
-		}
-		if _, err := r.file.ReadAt(data, int64(start)); err != nil {
-			releaseTransactionIndexBucketBuf(bufPtr)
-			return nil, nil, nil, 0, err
-		}
-	}
-	encodedCount := binary.BigEndian.Uint32(data[:4])
-	width := 8
-	rows := uint64(encodedCount)
-	if r.version == transactionIndexVersionV2 {
-		width = int(encodedCount >> 28)
-		rows = uint64(encodedCount & ((1 << 28) - 1))
-	}
-	if width < 1 || width > 8 || rows == 0 || rows > transactionIndexMaxBucketRows || span-transactionIndexBucketHeaderSize != rows*uint64(8+width) {
-		releaseTransactionIndexBucketBuf(bufPtr)
-		return nil, nil, nil, 0, errors.New("transaction index: invalid location width/span")
-	}
-	header := data[:transactionIndexBucketHeaderSize]
-	if crc32.Checksum(header[:12], transactionIndexCRC) != binary.BigEndian.Uint32(header[12:16]) {
-		releaseTransactionIndexBucketBuf(bufPtr)
-		return nil, nil, nil, 0, errors.New("transaction index: bucket header checksum mismatch")
-	}
-	if (r.version == 1 && uint64(binary.BigEndian.Uint32(header[:4])) != rows) || (r.version == transactionIndexVersionV2 && uint64(binary.BigEndian.Uint32(header[:4])&((1<<28)-1)) != rows) {
-		releaseTransactionIndexBucketBuf(bufPtr)
-		return nil, nil, nil, 0, errors.New("transaction index: bucket row count mismatch")
-	}
-	fingerprintData := data[transactionIndexBucketHeaderSize : transactionIndexBucketHeaderSize+rows*8]
-	locationData := data[transactionIndexBucketHeaderSize+rows*8:]
-	if crc32.Checksum(fingerprintData, transactionIndexCRC) != binary.BigEndian.Uint32(header[4:8]) {
-		releaseTransactionIndexBucketBuf(bufPtr)
-		return nil, nil, nil, 0, errors.New("transaction index: fingerprint checksum mismatch")
-	}
-	if crc32.Checksum(locationData, transactionIndexCRC) != binary.BigEndian.Uint32(header[8:12]) {
-		releaseTransactionIndexBucketBuf(bufPtr)
-		return nil, nil, nil, 0, errors.New("transaction index: location checksum mismatch")
-	}
-	for i := 1; i < int(rows); i++ {
-		previous := binary.BigEndian.Uint64(fingerprintData[(i-1)*8 : i*8])
-		current := binary.BigEndian.Uint64(fingerprintData[i*8 : (i+1)*8])
-		if current < previous {
-			releaseTransactionIndexBucketBuf(bufPtr)
-			return nil, nil, nil, 0, errors.New("transaction index: unsorted fingerprints")
-		}
-	}
-	return bufPtr, fingerprintData, locationData, width, nil
-}
-
-func (r *TransactionIndexRun) readEncodedV3Bucket(prefix uint32) ([]byte, []byte, int, uint32, uint32, error) {
-	start, end, err := r.bucketBounds(prefix)
-	if err != nil || start == end {
-		return nil, nil, 0, 0, 0, err
-	}
-	return r.readEncodedV3BucketBounds(start, end)
-}
-
-func (r *TransactionIndexRun) readEncodedV3BucketPooled(prefix uint32) (*[]byte, []byte, []byte, int, uint32, uint32, error) {
-	start, end, err := r.bucketBounds(prefix)
-	if err != nil || start == end {
-		return nil, nil, nil, 0, 0, 0, err
-	}
-	return r.readEncodedV3BucketBoundsPooled(start, end)
-}
-
-func (r *TransactionIndexRun) readEncodedV3BucketBounds(start, end uint64) ([]byte, []byte, int, uint32, uint32, error) {
-	_, fp, loc, rows, blockBits, ordBits, err := r.readEncodedV3BucketBoundsInto(start, end, false)
-	return fp, loc, rows, blockBits, ordBits, err
-}
-
-func (r *TransactionIndexRun) readEncodedV3BucketBoundsPooled(start, end uint64) (*[]byte, []byte, []byte, int, uint32, uint32, error) {
-	return r.readEncodedV3BucketBoundsInto(start, end, true)
-}
-
-func (r *TransactionIndexRun) searchEncodedV3BucketPooled(prefix uint32, suffix uint64) (*[]byte, []byte, int, int, uint32, uint32, error) {
-	start, end, err := r.bucketBounds(prefix)
-	if err != nil || start == end {
-		return nil, nil, 0, 0, 0, 0, err
-	}
-	bufPtr, fpData, locData, rows, blockBits, ordBits, err := r.readEncodedV3BucketHeaderAndValidate(start, end, true)
-	if err != nil {
-		return nil, nil, 0, 0, 0, 0, err
-	}
-	suffixBits := r.fingerprintBits
-	var (
-		previous uint64
-		bitPos   uint64
-		first    = -1
-		last     = 0
-	)
-	for i := 0; i < rows; i++ {
-		current := readBitPackedUint64(fpData, bitPos, suffixBits)
-		bitPos += uint64(suffixBits)
-		if i > 0 && current < previous {
-			releaseTransactionIndexBucketBuf(bufPtr)
-			return nil, nil, 0, 0, 0, 0, errors.New("transaction index: unsorted fingerprints")
-		}
-		if current == suffix {
-			if first < 0 {
-				first = i
-			}
-			last = i + 1
-		}
-		previous = current
-	}
-	if first < 0 {
-		releaseTransactionIndexBucketBuf(bufPtr)
-		return nil, nil, 0, 0, 0, 0, nil
-	}
-	return bufPtr, locData, first, last, blockBits, ordBits, nil
-}
-
-func (r *TransactionIndexRun) readEncodedV3BucketHeaderAndValidate(start, end uint64, pooled bool) (*[]byte, []byte, []byte, int, uint32, uint32, error) {
-	span := end - start
-	if span < transactionIndexV3BucketHeaderSize {
-		return nil, nil, nil, 0, 0, 0, errors.New("transaction index: invalid bucket span")
-	}
-	if span > transactionIndexV3BucketHeaderSize+transactionIndexMaxBucketRows*15 || span > uint64(^uint(0)>>1) {
-		return nil, nil, nil, 0, 0, 0, errors.New("transaction index: bucket exceeds safety limit")
-	}
-	var (
-		bufPtr *[]byte
-		data   []byte
-	)
-	if r.mmapData != nil {
-		data = r.mmapData[start:end]
-	} else {
-		if pooled {
-			bufPtr, data = acquireTransactionIndexBucketBuf(int(span))
-		} else {
-			data = make([]byte, int(span))
-		}
-		if _, err := r.file.ReadAt(data, int64(start)); err != nil {
-			releaseTransactionIndexBucketBuf(bufPtr)
-			return nil, nil, nil, 0, 0, 0, err
-		}
-	}
-	if transactionIndexV3BucketCRC(data[0:4], data[8:]) != binary.BigEndian.Uint32(data[4:8]) {
-		releaseTransactionIndexBucketBuf(bufPtr)
-		return nil, nil, nil, 0, 0, 0, errors.New("transaction index: bucket checksum mismatch")
-	}
-	meta := binary.BigEndian.Uint32(data[0:4])
-	rows := uint64(meta & transactionIndexV3RowsMask)
-	ordBits := (meta >> 21) & 0x1F
-	blockBits := (meta >> 26) & 0x3F
-	if rows == 0 || rows > transactionIndexMaxBucketRows {
-		releaseTransactionIndexBucketBuf(bufPtr)
-		return nil, nil, nil, 0, 0, 0, errors.New("transaction index: invalid bucket row count")
-	}
-	rawLoc := ordBits == transactionIndexV3RawLocationOrdBits && blockBits == 0
-	if !rawLoc && (ordBits > transactionIndexV3MaxPackedOrdBits || blockBits > transactionIndexV3MaxPackedBlockBits) {
-		releaseTransactionIndexBucketBuf(bufPtr)
-		return nil, nil, nil, 0, 0, 0, errors.New("transaction index: invalid location bit width")
-	}
-	fpBytes, fpOK := bitPackedBytes(rows, r.fingerprintBits)
-	var locBytes uint64
-	var locOK bool
-	if rawLoc {
-		locBytes, locOK = checkedMul(rows, 8)
-	} else {
-		locBytes, locOK = bitPackedBytes(rows, blockBits+ordBits)
-	}
-	if !fpOK || !locOK || span-transactionIndexV3BucketHeaderSize != fpBytes+locBytes {
-		releaseTransactionIndexBucketBuf(bufPtr)
-		return nil, nil, nil, 0, 0, 0, errors.New("transaction index: invalid location width/span")
-	}
-	fpData := data[transactionIndexV3BucketHeaderSize : transactionIndexV3BucketHeaderSize+fpBytes]
-	locData := data[transactionIndexV3BucketHeaderSize+fpBytes:]
-	if !checkTrailingZeroBits(fpData, rows*uint64(r.fingerprintBits)) {
-		releaseTransactionIndexBucketBuf(bufPtr)
-		return nil, nil, nil, 0, 0, 0, errors.New("transaction index: nonzero fingerprint padding")
-	}
-	if !rawLoc && !checkTrailingZeroBits(locData, rows*uint64(blockBits+ordBits)) {
-		releaseTransactionIndexBucketBuf(bufPtr)
-		return nil, nil, nil, 0, 0, 0, errors.New("transaction index: nonzero location padding")
-	}
-	return bufPtr, fpData, locData, int(rows), blockBits, ordBits, nil
-}
-
-func (r *TransactionIndexRun) readEncodedV3BucketBoundsInto(start, end uint64, pooled bool) (*[]byte, []byte, []byte, int, uint32, uint32, error) {
-	bufPtr, fpData, locData, rows, blockBits, ordBits, err := r.readEncodedV3BucketHeaderAndValidate(start, end, pooled)
-	if err != nil {
-		return nil, nil, nil, 0, 0, 0, err
-	}
-	var previous uint64
-	var bitPos uint64
-	for i := 0; i < rows; i++ {
-		current := readBitPackedUint64(fpData, bitPos, r.fingerprintBits)
-		bitPos += uint64(r.fingerprintBits)
-		if i > 0 && current < previous {
-			releaseTransactionIndexBucketBuf(bufPtr)
-			return nil, nil, nil, 0, 0, 0, errors.New("transaction index: unsorted fingerprints")
-		}
-		previous = current
-	}
-	return bufPtr, fpData, locData, rows, blockBits, ordBits, nil
-}
-
 func visitTransactionIndexEntries(iterate TransactionIndexIterator, prefixBits uint32, visit func(uint32, uint64, TransactionIndexEntry) error) error {
-	return visitTransactionIndexEntriesWithVersion(iterate, prefixBits, transactionIndexVersionV2, visit)
-}
-
-func visitTransactionIndexEntriesWithVersion(iterate TransactionIndexIterator, prefixBits, version uint32, visit func(uint32, uint64, TransactionIndexEntry) error) error {
 	var previous [32]byte
 	seen := false
 	return iterate(func(entry TransactionIndexEntry) error {
@@ -1085,29 +651,9 @@ func visitTransactionIndexEntriesWithVersion(iterate TransactionIndexIterator, p
 		}
 		previous = entry.Hash
 		seen = true
-		var prefix uint32
-		var fingerprint uint64
-		if version == transactionIndexVersionV4 {
-			prefix, fingerprint = transactionIndexV4PrefixSuffix(entry.Hash, prefixBits)
-		} else if version == transactionIndexVersionV3 {
-			prefix, fingerprint = transactionIndexV3PrefixSuffix(entry.Hash, prefixBits)
-		} else {
-			prefix, fingerprint = transactionIndexPrefixFingerprint(entry.Hash, prefixBits)
-		}
+		prefix, fingerprint := transactionIndexV4PrefixSuffix(entry.Hash, prefixBits)
 		return visit(prefix, fingerprint, entry)
 	})
-}
-
-func transactionIndexPrefixFingerprint(hash [32]byte, prefixBits uint32) (uint32, uint64) {
-	high := binary.BigEndian.Uint64(hash[:8])
-	next := binary.BigEndian.Uint64(hash[8:16])
-	return uint32(high >> (64 - prefixBits)), high<<prefixBits | next>>(64-prefixBits)
-}
-
-func transactionIndexV3PrefixSuffix(hash [32]byte, prefixBits uint32) (uint32, uint64) {
-	high := binary.BigEndian.Uint64(hash[:8])
-	suffixBits := uint32(64) - prefixBits
-	return uint32(high >> suffixBits), high & ((uint64(1) << suffixBits) - 1)
 }
 
 func transactionIndexV3BucketCRC(header4, payload []byte) uint32 {
@@ -1210,83 +756,22 @@ func (r *TransactionIndexRun) readBucket(prefix uint32) ([]byte, []byte, error) 
 }
 
 func (r *TransactionIndexRun) readBucketBounds(start, end uint64) ([]byte, []byte, error) {
-	if r.version == transactionIndexVersionV4 {
-		suffixes, locData, blockBits, ordBits, err := r.readEncodedV4BucketBounds(start, end)
-		if err != nil || len(suffixes) == 0 {
-			return nil, nil, err
-		}
-		rows := len(suffixes)
-		fps := make([]byte, rows*8)
-		locations := make([]byte, rows*8)
-		for i, suffix := range suffixes {
-			binary.BigEndian.PutUint64(fps[i*8:], (suffix<<16)<<r.prefixBits)
-			location, err := r.decodeV3Location(locData, i, blockBits, ordBits)
-			if err != nil {
-				return nil, nil, err
-			}
-			binary.BigEndian.PutUint64(locations[i*8:], location)
-		}
-		return fps, locations, nil
-	}
-	if r.version == transactionIndexVersionV3 {
-		fpData, locData, rows, blockBits, ordBits, err := r.readEncodedV3BucketBounds(start, end)
-		if err != nil || rows == 0 {
-			return nil, nil, err
-		}
-		suffixBits := r.fingerprintBits
-		fps := make([]byte, rows*8)
-		locations := make([]byte, rows*8)
-		for i := 0; i < rows; i++ {
-			suffix := readBitPackedUint64(fpData, uint64(i)*uint64(suffixBits), suffixBits)
-			binary.BigEndian.PutUint64(fps[i*8:], suffix<<r.prefixBits)
-			location, err := r.decodeV3Location(locData, i, blockBits, ordBits)
-			if err != nil {
-				return nil, nil, err
-			}
-			binary.BigEndian.PutUint64(locations[i*8:], location)
-		}
-		return fps, locations, nil
-	}
-	fps, encoded, width, err := r.readEncodedBucketBounds(start, end)
-	if err != nil {
+	suffixes, locData, blockBits, ordBits, err := r.readEncodedV4BucketBounds(start, end)
+	if err != nil || len(suffixes) == 0 {
 		return nil, nil, err
 	}
-	if width == 0 {
-		return fps, encoded, nil
-	}
-	locations := encoded
-	if width < 8 {
-		locations = make([]byte, len(fps))
-	}
-	for i := 0; i < len(fps)/8; i++ {
-		location, err := r.decodeLocation(encoded[i*width:(i+1)*width], width)
+	rows := len(suffixes)
+	fps := make([]byte, rows*8)
+	locations := make([]byte, rows*8)
+	for i, suffix := range suffixes {
+		binary.BigEndian.PutUint64(fps[i*8:], (suffix<<16)<<r.prefixBits)
+		location, err := r.decodeV3Location(locData, i, blockBits, ordBits)
 		if err != nil {
 			return nil, nil, err
 		}
-		if width < 8 {
-			binary.BigEndian.PutUint64(locations[i*8:], location)
-		}
+		binary.BigEndian.PutUint64(locations[i*8:], location)
 	}
 	return fps, locations, nil
-}
-
-func (r *TransactionIndexRun) decodeLocation(encoded []byte, width int) (uint64, error) {
-	var location uint64
-	for _, b := range encoded {
-		location = location<<8 | uint64(b)
-	}
-	if width < 8 {
-		relativeBlock := location >> 16
-		if relativeBlock >= r.endBlock-r.startBlock || r.startBlock+relativeBlock >= (uint64(1)<<47) {
-			return 0, errors.New("transaction index: invalid relative location")
-		}
-		location = transactionLocationMarker | ((r.startBlock + relativeBlock) << 16) | (location & 65535)
-	}
-	block := transactionIndexLocationBlock(location)
-	if block < r.startBlock || block >= r.endBlock {
-		return 0, errors.New("transaction index: location outside run")
-	}
-	return location, nil
 }
 
 func (r *TransactionIndexRun) decodeV3Location(locData []byte, index int, blockBits, ordBits uint32) (uint64, error) {
