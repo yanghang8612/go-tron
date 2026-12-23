@@ -25,12 +25,15 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core/blockbuffer"
+	"github.com/tronprotocol/go-tron/core/delegation"
 	"github.com/tronprotocol/go-tron/core/forks"
 	"github.com/tronprotocol/go-tron/core/pointread"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/reward"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/state/snapshots"
+	"github.com/tronprotocol/go-tron/core/state/statecodec"
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/core/zksnark"
@@ -6748,26 +6751,115 @@ func delegatedResourceInfo(from, to tcommon.Address, dr *rawdb.DelegatedResource
 	}
 }
 
+type directionalDelegationEntry struct {
+	addr      []byte
+	timestamp int64
+}
+
+func sortDirectionalDelegationEntries(entries []directionalDelegationEntry) [][]byte {
+	if len(entries) == 0 {
+		return nil
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].timestamp != entries[j].timestamp {
+			return entries[i].timestamp < entries[j].timestamp
+		}
+		return bytes.Compare(entries[i].addr, entries[j].addr) < 0
+	})
+	out := make([][]byte, len(entries))
+	for i, e := range entries {
+		out[i] = e.addr
+	}
+	return out
+}
+
+func readDirectionalDelegationIndexHead(statedb *state.StateDB, v2 bool, addr tcommon.Address) (fromAccounts, toAccounts [][]byte, err error) {
+	fromDir, toDir := rawdb.DrAccIdxV1From, rawdb.DrAccIdxV1To
+	if v2 {
+		fromDir, toDir = rawdb.DrAccIdxV2From, rawdb.DrAccIdxV2To
+	}
+	var toEntries []directionalDelegationEntry
+	if err := statedb.IterateDrAccountIndex(fromDir, addr[:], func(counterparty []byte, rec *corepb.DelegatedResourceAccountIndex) error {
+		toEntries = append(toEntries, directionalDelegationEntry{addr: counterparty, timestamp: rec.GetTimestamp()})
+		return nil
+	}); err != nil {
+		return nil, nil, err
+	}
+	var fromEntries []directionalDelegationEntry
+	if err := statedb.IterateDrAccountIndex(toDir, addr[:], func(counterparty []byte, rec *corepb.DelegatedResourceAccountIndex) error {
+		fromEntries = append(fromEntries, directionalDelegationEntry{addr: counterparty, timestamp: rec.GetTimestamp()})
+		return nil
+	}); err != nil {
+		return nil, nil, err
+	}
+	if stateErr := statedb.Error(); stateErr != nil {
+		return nil, nil, stateErr
+	}
+	return sortDirectionalDelegationEntries(fromEntries), sortDirectionalDelegationEntries(toEntries), nil
+}
+
+func readDirectionalDelegationIndexAt(reader *state.PersistentHistoryReader, v2 bool, addr tcommon.Address, blockNum uint64) (fromAccounts, toAccounts [][]byte, err error) {
+	fromDir, toDir := rawdb.DrAccIdxV1From, rawdb.DrAccIdxV1To
+	if v2 {
+		fromDir, toDir = rawdb.DrAccIdxV2From, rawdb.DrAccIdxV2To
+	}
+	scanDir := func(dir rawdb.DrAccIdxDirection) ([]directionalDelegationEntry, error) {
+		prefix := rawdb.DrAccountIndexAnchorStatePrefix(dir, addr[:])
+		var entries []directionalDelegationEntry
+		if err := reader.AccountKVPrefixAt(tcommon.SystemAccountAddress, kvdomains.SystemDelegation, prefix, blockNum, func(key, value []byte) (bool, error) {
+			if len(key) < len(prefix) {
+				return true, nil
+			}
+			rec, err := statecodec.UnmarshalDelegationIndex(value)
+			if err != nil {
+				return false, fmt.Errorf("decode dr account index entry at block %d: %w", blockNum, err)
+			}
+			entries = append(entries, directionalDelegationEntry{
+				addr:      append([]byte(nil), key[len(prefix):]...),
+				timestamp: rec.GetTimestamp(),
+			})
+			return true, nil
+		}); err != nil {
+			return nil, err
+		}
+		return entries, nil
+	}
+	toEntries, err := scanDir(fromDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	fromEntries, err := scanDir(toDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	return sortDirectionalDelegationEntries(fromEntries), sortDirectionalDelegationEntries(toEntries), nil
+}
+
+func encodeDelegationIndexHex(addrs [][]byte) []string {
+	if len(addrs) == 0 {
+		return nil
+	}
+	out := make([]string, len(addrs))
+	for i, a := range addrs {
+		out[i] = hex.EncodeToString(a)
+	}
+	return out
+}
+
 func (b *TronBackend) GetDelegatedResourceAccountIndexV2(addr tcommon.Address) (*tronapi.DelegationIndexInfo, error) {
 	session, statedb, err := b.openPinnedHeadState()
 	if err != nil {
 		return nil, fmt.Errorf("open head state: %w", err)
 	}
 	defer session.Close()
-	receivers, err := statedb.ReadDelegationIndexStrict(addr)
+	fromAccounts, toAccounts, err := readDirectionalDelegationIndexHead(statedb, true, addr)
 	if err != nil {
-		return nil, fmt.Errorf("read delegation index: %w", err)
-	}
-	if stateErr := statedb.Error(); stateErr != nil {
-		return nil, fmt.Errorf("read delegation index: %w", stateErr)
-	}
-	toAddresses := make([]string, len(receivers))
-	for i, r := range receivers {
-		toAddresses[i] = hex.EncodeToString(r[:])
+		return nil, fmt.Errorf("read delegation index v2: %w", err)
 	}
 	return &tronapi.DelegationIndexInfo{
-		Account:     hex.EncodeToString(addr[:]),
-		ToAddresses: toAddresses,
+		Account:      hex.EncodeToString(addr[:]),
+		FromAccounts: encodeDelegationIndexHex(fromAccounts),
+		ToAccounts:   encodeDelegationIndexHex(toAccounts),
 	}, nil
 }
 
@@ -6777,14 +6869,26 @@ func (b *TronBackend) GetDelegatedResourceAccountIndex(addr tcommon.Address) (*c
 		return nil, fmt.Errorf("open head state: %w", err)
 	}
 	defer session.Close()
-	idx := statedb.ReadDrAccountIndexLegacy(addr.Bytes())
+	idx, exists, err := statedb.ReadDrAccountIndexLegacyStrict(addr.Bytes())
+	if err != nil {
+		return nil, fmt.Errorf("read delegated resource account index: %w", err)
+	}
 	if stateErr := statedb.Error(); stateErr != nil {
 		return nil, fmt.Errorf("read delegated resource account index: %w", stateErr)
 	}
-	if idx == nil {
-		return &corepb.DelegatedResourceAccountIndex{Account: append([]byte(nil), addr.Bytes()...)}, nil
+	if exists && idx != nil {
+		return idx, nil
 	}
-	return idx, nil
+	// Post-Proposal-69 V1 delegation indices live in directional rows (DrAccIdxV1From/To).
+	fromAccounts, toAccounts, err := readDirectionalDelegationIndexHead(statedb, false, addr)
+	if err != nil {
+		return nil, fmt.Errorf("read delegated resource account index v1 directional: %w", err)
+	}
+	return &corepb.DelegatedResourceAccountIndex{
+		Account:      append([]byte(nil), addr.Bytes()...),
+		FromAccounts: fromAccounts,
+		ToAccounts:   toAccounts,
+	}, nil
 }
 
 func (b *TronBackend) GetDelegatedResourceAccountIndexAt(addr tcommon.Address, blockNum uint64) (*corepb.DelegatedResourceAccountIndex, error) {
@@ -6798,10 +6902,18 @@ func (b *TronBackend) GetDelegatedResourceAccountIndexAt(addr tcommon.Address, b
 	if err != nil {
 		return nil, fmt.Errorf("read delegated resource account index at block %d: %w", blockNum, err)
 	}
-	if idx == nil {
-		return &corepb.DelegatedResourceAccountIndex{Account: append([]byte(nil), addr.Bytes()...)}, nil
+	if idx != nil {
+		return idx, nil
 	}
-	return idx, nil
+	fromAccounts, toAccounts, err := readDirectionalDelegationIndexAt(session.reader, false, addr, blockNum)
+	if err != nil {
+		return nil, fmt.Errorf("read delegated resource account index v1 directional at block %d: %w", blockNum, err)
+	}
+	return &corepb.DelegatedResourceAccountIndex{
+		Account:      append([]byte(nil), addr.Bytes()...),
+		FromAccounts: fromAccounts,
+		ToAccounts:   toAccounts,
+	}, nil
 }
 
 func (b *TronBackend) GetDelegatedResourceAccountIndexV2At(addr tcommon.Address, blockNum uint64) (*tronapi.DelegationIndexInfo, error) {
@@ -6811,17 +6923,14 @@ func (b *TronBackend) GetDelegatedResourceAccountIndexV2At(addr tcommon.Address,
 	}
 	defer session.Close()
 
-	receivers, err := readDelegationIndexAt(session.reader, addr, blockNum)
+	fromAccounts, toAccounts, err := readDirectionalDelegationIndexAt(session.reader, true, addr, blockNum)
 	if err != nil {
-		return nil, fmt.Errorf("read delegation index at block %d: %w", blockNum, err)
-	}
-	toAddresses := make([]string, len(receivers))
-	for i, r := range receivers {
-		toAddresses[i] = hex.EncodeToString(r[:])
+		return nil, fmt.Errorf("read delegation index v2 at block %d: %w", blockNum, err)
 	}
 	return &tronapi.DelegationIndexInfo{
-		Account:     hex.EncodeToString(addr[:]),
-		ToAddresses: toAddresses,
+		Account:      hex.EncodeToString(addr[:]),
+		FromAccounts: encodeDelegationIndexHex(fromAccounts),
+		ToAccounts:   encodeDelegationIndexHex(toAccounts),
 	}, nil
 }
 
@@ -6832,22 +6941,15 @@ func readDelegatedResourceAccountIndexAt(reader *state.PersistentHistoryReader, 
 	return idx, err
 }
 
-func readDelegationIndexAt(reader *state.PersistentHistoryReader, addr tcommon.Address, blockNum uint64) ([]tcommon.Address, error) {
-	key := rawdb.DelegationIndexStateKey(addr)
-	data, ok, err := reader.AccountKVAt(tcommon.SystemAccountAddress, kvdomains.SystemDelegation, key, blockNum)
-	if err != nil || !ok || len(data) == 0 {
-		return nil, err
-	}
-	if len(data)%tcommon.AddressLength != 0 {
-		return nil, fmt.Errorf("delegation index at block %d has malformed length %d, want multiple of %d", blockNum, len(data), tcommon.AddressLength)
-	}
-	count := len(data) / tcommon.AddressLength
-	addrs := make([]tcommon.Address, count)
-	for i := range addrs {
-		start := i * tcommon.AddressLength
-		copy(addrs[i][:], data[start:start+tcommon.AddressLength])
-	}
-	return addrs, nil
+var delegationCapacityDynamicPropertyKeys = []string{
+	"allow_harden_resource_calculation",
+	"allow_cancel_all_unfreeze_v2",
+	"total_net_limit",
+	"total_net_weight",
+	"total_energy_current_limit",
+	"total_energy_weight",
+	"max_delegate_lock_period",
+	"unfreeze_delay_days",
 }
 
 func (b *TronBackend) CanDelegateResource(addr tcommon.Address, amount int64, resource corepb.ResourceCode) (*tronapi.CanDelegateInfo, error) {
@@ -6856,36 +6958,36 @@ func (b *TronBackend) CanDelegateResource(addr tcommon.Address, amount int64, re
 		return nil, fmt.Errorf("open head state: %w", err)
 	}
 	defer session.Close()
+	return b.canDelegateResourceAtHeadSession(addr, amount, resource, statedb, session)
+}
+
+func (b *TronBackend) canDelegateResourceAtHeadSession(addr tcommon.Address, amount int64, resource corepb.ResourceCode, statedb *state.StateDB, session *archiveStateSession) (*tronapi.CanDelegateInfo, error) {
 	acc := statedb.GetAccount(addr)
 	if stateErr := statedb.Error(); stateErr != nil {
 		return nil, fmt.Errorf("read account: %w", stateErr)
 	}
-
-	// Compute already-delegated amount from the delegation index.
-	var delegated int64
-	receivers, err := statedb.ReadDelegationIndexStrict(addr)
+	if acc == nil {
+		return &tronapi.CanDelegateInfo{Balance: amount}, nil
+	}
+	dp, err := b.loadHeadDynamicPropertiesInSession(statedb, session)
 	if err != nil {
-		return nil, fmt.Errorf("read delegation index: %w", err)
+		return nil, fmt.Errorf("load dynamic properties: %w", err)
 	}
+	var headBlock *types.Block
+	if session != nil {
+		headBlock = session.headBlock
+	}
+	nowSlot, _ := b.accountResourceNowSlot(headBlock)
+	selfFrozen := statedb.GetFrozenV2Amount(addr, resource)
+	available := delegation.CalcCanDelegatedMaxSize(statedb, dp, addr, resource, nowSlot)
 	if stateErr := statedb.Error(); stateErr != nil {
-		return nil, fmt.Errorf("read delegation index: %w", stateErr)
+		return nil, fmt.Errorf("compute delegatable balance: %w", stateErr)
 	}
-	for _, receiver := range receivers {
-		dr := statedb.ReadDelegatedResource(addr, receiver)
-		if stateErr := statedb.Error(); stateErr != nil {
-			return nil, fmt.Errorf("read delegated resource: %w", stateErr)
-		}
-		if dr == nil {
-			continue
-		}
-		switch resource {
-		case corepb.ResourceCode_BANDWIDTH:
-			delegated += dr.FrozenBalanceForBandwidth
-		case corepb.ResourceCode_ENERGY:
-			delegated += dr.FrozenBalanceForEnergy
-		}
-	}
-	return canDelegateResourceFromAccount(acc, amount, resource, delegated), nil
+	return &tronapi.CanDelegateInfo{
+		MaxSize:         selfFrozen,
+		CanDelegateSize: available,
+		Balance:         amount,
+	}, nil
 }
 
 func (b *TronBackend) CanDelegateResourceAt(addr tcommon.Address, amount int64, resource corepb.ResourceCode, blockNum uint64) (*tronapi.CanDelegateInfo, error) {
@@ -6895,50 +6997,47 @@ func (b *TronBackend) CanDelegateResourceAt(addr tcommon.Address, amount int64, 
 	}
 	defer session.Close()
 
-	acc, err := b.readHistoricalAccountAt(session, addr, blockNum)
+	if blockNum == session.headNum {
+		statedb, err := b.openStateInSession(session.headRoot, session)
+		if err != nil {
+			return nil, fmt.Errorf("open head state: %w", err)
+		}
+		return b.canDelegateResourceAtHeadSession(addr, amount, resource, statedb, session)
+	}
+
+	acc, err := session.reader.AccountAtDomains(addr, blockNum,
+		kvdomains.AccountFrozenV2Aux,
+		kvdomains.AccountFrozenBandwidthAux,
+		kvdomains.AccountResourceAux,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("reconstruct account at block %d: %w", blockNum, err)
 	}
-	receivers, err := readDelegationIndexAt(session.reader, addr, blockNum)
+	if acc == nil {
+		return &tronapi.CanDelegateInfo{Balance: amount}, nil
+	}
+	dp, err := b.dynamicPropertiesAtKeys(session.reader, blockNum, delegationCapacityDynamicPropertyKeys)
 	if err != nil {
-		return nil, fmt.Errorf("read delegation index at block %d: %w", blockNum, err)
+		return nil, fmt.Errorf("reconstruct dynamic properties at block %d: %w", blockNum, err)
 	}
-	var delegated int64
-	for _, receiver := range receivers {
-		dr, err := readDelegatedResourceAt(session.reader, addr, receiver, blockNum)
-		if err != nil {
-			return nil, fmt.Errorf("read delegated resource at block %d: %w", blockNum, err)
-		}
-		if dr == nil {
-			continue
-		}
-		switch resource {
-		case corepb.ResourceCode_BANDWIDTH:
-			delegated += dr.FrozenBalanceForBandwidth
-		case corepb.ResourceCode_ENERGY:
-			delegated += dr.FrozenBalanceForEnergy
-		}
+	block, err := session.blockHeaderByNumber(b, blockNum)
+	if err != nil {
+		return nil, fmt.Errorf("load block header %d: %w", blockNum, err)
 	}
-	return canDelegateResourceFromAccount(acc, amount, resource, delegated), nil
-}
-
-func canDelegateResourceFromAccount(acc *types.Account, amount int64, resource corepb.ResourceCode, delegated int64) *tronapi.CanDelegateInfo {
-	var maxSize int64
-	if acc != nil {
-		maxSize = acc.GetFrozenV2Amount(resource)
-	}
-	canDelegate := maxSize - delegated
-	if canDelegate < 0 {
-		canDelegate = 0
-	}
+	nowSlot, _ := b.accountResourceNowSlot(block)
+	selfFrozen := acc.GetFrozenV2Amount(resource)
+	available := delegation.CalcCanDelegatedMaxSizeFromAccount(acc, dp, resource, nowSlot)
 	return &tronapi.CanDelegateInfo{
-		MaxSize:         maxSize,
-		CanDelegateSize: canDelegate,
+		MaxSize:         selfFrozen,
+		CanDelegateSize: available,
 		Balance:         amount,
-	}
+	}, nil
 }
 
 func (b *TronBackend) GetCanWithdrawUnfreezeAmount(addr tcommon.Address, timestamp int64) (*tronapi.CanWithdrawUnfreezeInfo, error) {
+	if timestamp < 0 {
+		return &tronapi.CanWithdrawUnfreezeInfo{Amount: 0}, nil
+	}
 	session, statedb, err := b.openPinnedHeadState()
 	if err != nil {
 		return nil, fmt.Errorf("open head state: %w", err)
@@ -6951,19 +7050,42 @@ func (b *TronBackend) GetCanWithdrawUnfreezeAmount(addr tcommon.Address, timesta
 	if acc == nil {
 		return &tronapi.CanWithdrawUnfreezeInfo{Amount: 0}, nil
 	}
+	if timestamp == 0 && session.headBlock != nil {
+		timestamp = session.headBlock.Timestamp()
+	}
 	return canWithdrawUnfreezeAmountFromAccount(acc, timestamp), nil
 }
 
 func (b *TronBackend) GetCanWithdrawUnfreezeAmountAt(addr tcommon.Address, timestamp int64, blockNum uint64) (*tronapi.CanWithdrawUnfreezeInfo, error) {
-	acc, err := b.accountAtOrNil(addr, blockNum)
+	session, err := b.archiveStateAt(blockNum)
 	if err != nil {
 		return nil, err
+	}
+	defer session.Close()
+	if timestamp < 0 {
+		return &tronapi.CanWithdrawUnfreezeInfo{Amount: 0}, nil
+	}
+	acc, err := session.reader.AccountAtDomains(addr, blockNum, kvdomains.AccountUnfrozenV2Aux)
+	if err != nil {
+		return nil, fmt.Errorf("reconstruct account at block %d: %w", blockNum, err)
+	}
+	if acc == nil {
+		return &tronapi.CanWithdrawUnfreezeInfo{Amount: 0}, nil
+	}
+	if timestamp == 0 {
+		block, err := session.blockHeaderByNumber(b, blockNum)
+		if err != nil {
+			return nil, fmt.Errorf("load block header %d: %w", blockNum, err)
+		}
+		if block != nil {
+			timestamp = block.Timestamp()
+		}
 	}
 	return canWithdrawUnfreezeAmountFromAccount(acc, timestamp), nil
 }
 
 func canWithdrawUnfreezeAmountFromAccount(acc *types.Account, timestamp int64) *tronapi.CanWithdrawUnfreezeInfo {
-	if acc == nil {
+	if acc == nil || timestamp < 0 {
 		return &tronapi.CanWithdrawUnfreezeInfo{Amount: 0}
 	}
 	var total int64
@@ -6985,40 +7107,170 @@ func (b *TronBackend) GetAvailableUnfreezeCount(addr tcommon.Address) (*tronapi.
 	if stateErr := statedb.Error(); stateErr != nil {
 		return nil, fmt.Errorf("read account: %w", stateErr)
 	}
-	return availableUnfreezeCountFromAccount(acc), nil
+	var now int64
+	if session.headBlock != nil {
+		now = session.headBlock.Timestamp()
+	}
+	return availableUnfreezeCountFromAccount(acc, now), nil
 }
 
 func (b *TronBackend) GetAvailableUnfreezeCountAt(addr tcommon.Address, blockNum uint64) (*tronapi.AvailableUnfreezeCountInfo, error) {
-	acc, err := b.accountAtOrNil(addr, blockNum)
-	if err != nil {
-		return nil, err
-	}
-	return availableUnfreezeCountFromAccount(acc), nil
-}
-
-func (b *TronBackend) accountAtOrNil(addr tcommon.Address, blockNum uint64) (*types.Account, error) {
 	session, err := b.archiveStateAt(blockNum)
 	if err != nil {
 		return nil, err
 	}
 	defer session.Close()
-	acc, err := b.readHistoricalAccountAt(session, addr, blockNum)
+	acc, err := session.reader.AccountAtDomains(addr, blockNum, kvdomains.AccountUnfrozenV2Aux)
 	if err != nil {
 		return nil, fmt.Errorf("reconstruct account at block %d: %w", blockNum, err)
 	}
-	return acc, nil
+	if acc == nil {
+		return &tronapi.AvailableUnfreezeCountInfo{Count: 0}, nil
+	}
+	block, err := session.blockHeaderByNumber(b, blockNum)
+	if err != nil {
+		return nil, fmt.Errorf("load block header %d: %w", blockNum, err)
+	}
+	var now int64
+	if block != nil {
+		now = block.Timestamp()
+	}
+	return availableUnfreezeCountFromAccount(acc, now), nil
 }
 
-func availableUnfreezeCountFromAccount(acc *types.Account) *tronapi.AvailableUnfreezeCountInfo {
+func availableUnfreezeCountFromAccount(acc *types.Account, now int64) *tronapi.AvailableUnfreezeCountInfo {
 	const maxUnfreezeSlots = 32
-	count := int64(maxUnfreezeSlots)
-	if acc != nil {
-		count = int64(maxUnfreezeSlots - len(acc.UnfrozenV2()))
+	if acc == nil {
+		return &tronapi.AvailableUnfreezeCountInfo{Count: 0}
 	}
+	var active int64
+	for _, u := range acc.UnfrozenV2() {
+		if u.UnfreezeExpireTime > now {
+			active++
+		}
+	}
+	count := int64(maxUnfreezeSlots) - active
 	if count < 0 {
 		count = 0
 	}
 	return &tronapi.AvailableUnfreezeCountInfo{Count: count}
+}
+
+var rewardDynamicPropertyKeys = []string{
+	"change_delegation",
+	"current_cycle_number",
+	"new_reward_algorithm_effective_cycle",
+	"allow_old_reward_opt",
+}
+
+func rewardVoteEntriesFromPB(votes []*corepb.Vote) []reward.VoteEntry {
+	if len(votes) == 0 {
+		return nil
+	}
+	out := make([]reward.VoteEntry, len(votes))
+	for i, v := range votes {
+		out[i] = reward.VoteEntry{
+			Witness: tcommon.BytesToAddress(v.VoteAddress),
+			Count:   v.VoteCount,
+		}
+	}
+	return out
+}
+
+func rewardVoteEntriesFromNative(votes []statecodec.AccountVote) []reward.VoteEntry {
+	if len(votes) == 0 {
+		return nil
+	}
+	out := make([]reward.VoteEntry, len(votes))
+	for i, v := range votes {
+		out[i] = reward.VoteEntry{
+			Witness: tcommon.BytesToAddress(v.VoteAddress),
+			Count:   v.VoteCount,
+		}
+	}
+	return out
+}
+
+type historicalRewardReader struct {
+	reader   *state.PersistentHistoryReader
+	blockNum uint64
+	err      error
+}
+
+func (r *historicalRewardReader) recordErr(err error) {
+	if err != nil && r.err == nil {
+		r.err = err
+	}
+}
+
+func (r *historicalRewardReader) readInt64(key []byte, missing int64, label string) int64 {
+	if r.err != nil {
+		return missing
+	}
+	raw, ok, err := r.reader.AccountKVAt(tcommon.SystemAccountAddress, kvdomains.SystemReward, key, r.blockNum)
+	if err != nil {
+		r.recordErr(fmt.Errorf("read %s at block %d: %w", label, r.blockNum, err))
+		return missing
+	}
+	if !ok {
+		return missing
+	}
+	if len(raw) != 8 {
+		r.recordErr(fmt.Errorf("decode %s at block %d: length %d, want 8", label, r.blockNum, len(raw)))
+		return missing
+	}
+	return int64(binary.BigEndian.Uint64(raw))
+}
+
+func (r *historicalRewardReader) ReadCycleReward(cycle int64, addr []byte) int64 {
+	return r.readInt64(rawdb.CycleRewardStateKey(cycle, addr), 0, "cycle reward")
+}
+
+func (r *historicalRewardReader) ReadCycleVote(cycle int64, addr []byte) int64 {
+	return r.readInt64(rawdb.CycleVoteStateKey(cycle, addr), rawdb.RewardRemark, "cycle vote")
+}
+
+func (r *historicalRewardReader) ReadWitnessVI(cycle int64, addr []byte) *big.Int {
+	if r.err != nil {
+		return new(big.Int)
+	}
+	raw, ok, err := r.reader.AccountKVAt(tcommon.SystemAccountAddress, kvdomains.SystemReward, rawdb.WitnessVIStateKey(cycle, addr), r.blockNum)
+	if err != nil {
+		r.recordErr(fmt.Errorf("read witness VI at block %d: %w", r.blockNum, err))
+		return new(big.Int)
+	}
+	if !ok || len(raw) == 0 {
+		return new(big.Int)
+	}
+	return new(big.Int).SetBytes(raw)
+}
+
+func (r *historicalRewardReader) readBeginCycle(addr []byte) int64 {
+	return r.readInt64(rawdb.BeginCycleStateKey(addr), 0, "begin cycle")
+}
+
+func (r *historicalRewardReader) readEndCycle(addr []byte) int64 {
+	return r.readInt64(rawdb.EndCycleStateKey(addr), rawdb.RewardRemark, "end cycle")
+}
+
+func (r *historicalRewardReader) readCycleAccountVoteVotes(cycle int64, addr []byte) []reward.VoteEntry {
+	if r.err != nil {
+		return nil
+	}
+	raw, ok, err := r.reader.AccountKVAt(tcommon.SystemAccountAddress, kvdomains.SystemReward, rawdb.CycleAccountVoteStateKey(cycle, addr), r.blockNum)
+	if err != nil {
+		r.recordErr(fmt.Errorf("read cycle account vote at block %d: %w", r.blockNum, err))
+		return nil
+	}
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	votes, _, err := statecodec.ReadAccountVotes(raw)
+	if err != nil {
+		r.recordErr(fmt.Errorf("decode cycle account vote at block %d: %w", r.blockNum, err))
+		return nil
+	}
+	return rewardVoteEntriesFromNative(votes)
 }
 
 func (b *TronBackend) GetReward(addr tcommon.Address) (*tronapi.RewardInfo, error) {
@@ -7027,29 +7279,124 @@ func (b *TronBackend) GetReward(addr tcommon.Address) (*tronapi.RewardInfo, erro
 		return nil, fmt.Errorf("open head state: %w", err)
 	}
 	defer session.Close()
-	reward := statedb.GetAllowance(addr)
+	return b.getRewardAtHeadSession(addr, statedb, session)
+}
+
+func (b *TronBackend) getRewardAtHeadSession(addr tcommon.Address, statedb *state.StateDB, session *archiveStateSession) (*tronapi.RewardInfo, error) {
+	exists := statedb.Exist(addr)
 	if stateErr := statedb.Error(); stateErr != nil {
 		return nil, fmt.Errorf("read reward: %w", stateErr)
 	}
-	return &tronapi.RewardInfo{Reward: reward}, nil
+	if !exists {
+		return &tronapi.RewardInfo{}, nil
+	}
+	allowance := statedb.GetAllowance(addr)
+	if stateErr := statedb.Error(); stateErr != nil {
+		return nil, fmt.Errorf("read reward: %w", stateErr)
+	}
+	dp, err := b.loadHeadDynamicPropertiesInSession(statedb, session)
+	if err != nil {
+		return nil, fmt.Errorf("load reward dynamic properties: %w", err)
+	}
+	if dp == nil || !dp.ChangeDelegation() {
+		return &tronapi.RewardInfo{Reward: 0}, nil
+	}
+	currentCycle := dp.CurrentCycleNumber()
+	beginCycle, _, err := statedb.ReadBeginCycleStrict(addr[:])
+	if err != nil {
+		return nil, fmt.Errorf("read begin cycle: %w", err)
+	}
+	endCycle, _, err := statedb.ReadEndCycleStrict(addr[:])
+	if err != nil {
+		return nil, fmt.Errorf("read end cycle: %w", err)
+	}
+	if beginCycle > currentCycle {
+		return &tronapi.RewardInfo{Reward: allowance}, nil
+	}
+	var pending int64
+	if beginCycle+1 == endCycle && beginCycle < currentCycle {
+		if votes := rewardVoteEntriesFromNative(statedb.ReadCycleAccountVoteVotes(beginCycle, addr[:])); len(votes) > 0 {
+			pending += reward.ComputeVoterReward(statedb, dp, votes, beginCycle, endCycle)
+		}
+		if stateErr := statedb.Error(); stateErr != nil {
+			return nil, fmt.Errorf("compute snapshot reward: %w", stateErr)
+		}
+		beginCycle++
+	}
+	endCycle = currentCycle
+	currentVotes := rewardVoteEntriesFromPB(statedb.GetVotes(addr))
+	if stateErr := statedb.Error(); stateErr != nil {
+		return nil, fmt.Errorf("read reward votes: %w", stateErr)
+	}
+	if len(currentVotes) > 0 && beginCycle < endCycle {
+		pending += reward.ComputeVoterReward(statedb, dp, currentVotes, beginCycle, endCycle)
+		if stateErr := statedb.Error(); stateErr != nil {
+			return nil, fmt.Errorf("compute voter reward: %w", stateErr)
+		}
+	}
+	return &tronapi.RewardInfo{Reward: allowance + pending}, nil
 }
 
-// GetRewardAt returns the allowance at the bound block for the /walletsolidity/
-// and /walletpbft/ variants.
+// GetRewardAt returns the claimable reward (allowance + unsettled Reward V2
+// voter reward) at the bound block for /walletsolidity/, /walletpbft/, and
+// /walletarchive/ variants.
 func (b *TronBackend) GetRewardAt(addr tcommon.Address, blockNum uint64) (*tronapi.RewardInfo, error) {
 	session, err := b.archiveStateAt(blockNum)
 	if err != nil {
 		return nil, err
 	}
 	defer session.Close()
-	acc, err := b.readHistoricalAccountAt(session, addr, blockNum)
+	if blockNum == session.headNum {
+		statedb, err := b.openStateInSession(session.headRoot, session)
+		if err != nil {
+			return nil, fmt.Errorf("open head state: %w", err)
+		}
+		return b.getRewardAtHeadSession(addr, statedb, session)
+	}
+	acc, err := session.reader.AccountAtDomains(addr, blockNum, kvdomains.AccountVotesAux)
 	if err != nil {
 		return nil, fmt.Errorf("reconstruct reward at block %d: %w", blockNum, err)
 	}
 	if acc == nil {
 		return &tronapi.RewardInfo{}, nil
 	}
-	return &tronapi.RewardInfo{Reward: acc.Allowance()}, nil
+	allowance := acc.Allowance()
+	dp, err := b.dynamicPropertiesAtKeys(session.reader, blockNum, rewardDynamicPropertyKeys)
+	if err != nil {
+		return nil, fmt.Errorf("reconstruct reward dynamic properties at block %d: %w", blockNum, err)
+	}
+	if dp == nil || !dp.ChangeDelegation() {
+		return &tronapi.RewardInfo{Reward: 0}, nil
+	}
+	hr := &historicalRewardReader{reader: session.reader, blockNum: blockNum}
+	currentCycle := dp.CurrentCycleNumber()
+	beginCycle := hr.readBeginCycle(addr[:])
+	endCycle := hr.readEndCycle(addr[:])
+	if hr.err != nil {
+		return nil, hr.err
+	}
+	if beginCycle > currentCycle {
+		return &tronapi.RewardInfo{Reward: allowance}, nil
+	}
+	var pending int64
+	if beginCycle+1 == endCycle && beginCycle < currentCycle {
+		if votes := hr.readCycleAccountVoteVotes(beginCycle, addr[:]); len(votes) > 0 {
+			pending += reward.ComputeVoterReward(hr, dp, votes, beginCycle, endCycle)
+		}
+		if hr.err != nil {
+			return nil, hr.err
+		}
+		beginCycle++
+	}
+	endCycle = currentCycle
+	currentVotes := rewardVoteEntriesFromPB(acc.Votes())
+	if len(currentVotes) > 0 && beginCycle < endCycle {
+		pending += reward.ComputeVoterReward(hr, dp, currentVotes, beginCycle, endCycle)
+		if hr.err != nil {
+			return nil, hr.err
+		}
+	}
+	return &tronapi.RewardInfo{Reward: allowance + pending}, nil
 }
 
 func (b *TronBackend) rewardAtRoot(addr tcommon.Address, root tcommon.Hash) (*tronapi.RewardInfo, error) {

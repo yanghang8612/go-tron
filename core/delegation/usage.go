@@ -10,6 +10,8 @@ import (
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/proto"
 )
 
 // resState reads the per-account usage, last-consume-time and the stored
@@ -201,6 +203,202 @@ func AvailableFrozenV2ForDelegation(statedb *state.StateDB, dp *state.DynamicPro
 		return 0
 	}
 
+	usageAsFrozen := resourceUsageToFrozenBalance(usage, totalLimit, totalWeight)
+	v2Usage := usageAsFrozen - v1OwnFrozen - v1AcquiredFrozen - v2AcquiredFrozen
+	if v2Usage < 0 {
+		v2Usage = 0
+	}
+	available := selfFrozen - v2Usage
+	if available < 0 {
+		return 0
+	}
+	return available
+}
+
+// delegateCostBaseSize mirrors java-tron Parameter.ChainConstant.DELEGATE_COST_BASE_SIZE.
+const delegateCostBaseSize = 275
+
+// EstimateConsumeBandWidthSize mirrors java-tron TransactionUtil.estimateConsumeBandWidthSize:
+// estimates the bandwidth bytes consumed by a DelegateResourceContract transaction
+// for delegating balance, which Wallet.calcCanDelegatedBandWidthMaxSize adds to the
+// account's recovered bandwidth usage before converting to frozen balance.
+func EstimateConsumeBandWidthSize(dp *state.DynamicProperties, balance int64) int64 {
+	c1 := &contractpb.DelegateResourceContract{
+		Lock:    true,
+		Balance: balance,
+	}
+	if dp != nil && dp.SupportMaxDelegateLockPeriod() {
+		c1.LockPeriod = dp.MaxDelegateLockPeriod()
+	}
+	size1 := int64(proto.Size(c1))
+	size2 := int64(proto.Size(&contractpb.DelegateResourceContract{
+		Balance: int64(params.TRXPrecision),
+	}))
+	addSize := size1 - size2
+	if addSize < 0 {
+		addSize = 0
+	}
+	return delegateCostBaseSize + addSize
+}
+
+// CalcCanDelegatedMaxSize mirrors java-tron Wallet.getCanDelegatedMaxSize
+// (calcCanDelegatedBandWidthMaxSize / calcCanDelegatedEnergyMaxSize) on live StateDB.
+// now must be the resource slot (HeadSlot(blockTimestamp, genesisTimestamp)), not milliseconds.
+func CalcCanDelegatedMaxSize(statedb *state.StateDB, dp *state.DynamicProperties, owner tcommon.Address, resource corepb.ResourceCode, now int64) int64 {
+	acct := statedb.AccountDelegationResourceReference(owner, resource)
+	if acct == nil {
+		return 0
+	}
+	selfFrozen := statedb.GetFrozenV2Amount(owner, resource)
+	if selfFrozen <= 0 {
+		return 0
+	}
+	if dp == nil {
+		return selfFrozen
+	}
+
+	harden := dp.AllowHardenResourceCalculation()
+	cancelAllV2 := dp.AllowCancelAllUnfreezeV2()
+	usageRaw, lastTime, rawWindow, optimized := resState(statedb, acct, owner, resource)
+	usage, _, _ := computeResourceIncrease(rawWindow, optimized, usageRaw, 0, lastTime, now, harden, cancelAllV2)
+
+	var v1OwnFrozen, v1AcquiredFrozen, v2AcquiredFrozen, totalLimit, totalWeight int64
+	switch resource {
+	case corepb.ResourceCode_BANDWIDTH:
+		usage += EstimateConsumeBandWidthSize(dp, selfFrozen)
+		v1OwnFrozen = acct.TotalFrozenBandwidth()
+		v1AcquiredFrozen = acct.AcquiredDelegatedFrozenBandwidth()
+		v2AcquiredFrozen = acct.AcquiredDelegatedFrozenV2BalanceForBandwidth()
+		totalLimit = dp.TotalNetLimit()
+		totalWeight = dp.TotalNetWeight()
+	case corepb.ResourceCode_ENERGY:
+		v1OwnFrozen = acct.FrozenEnergyAmount()
+		v1AcquiredFrozen = acct.AcquiredDelegatedFrozenEnergy()
+		v2AcquiredFrozen = acct.AcquiredDelegatedFrozenV2BalanceForEnergy()
+		totalLimit = dp.TotalEnergyCurrentLimit()
+		totalWeight = dp.TotalEnergyWeight()
+	default:
+		return 0
+	}
+
+	usageAsFrozen := resourceUsageToFrozenBalance(usage, totalLimit, totalWeight)
+	v2Usage := usageAsFrozen - v1OwnFrozen - v1AcquiredFrozen - v2AcquiredFrozen
+	if v2Usage < 0 {
+		v2Usage = 0
+	}
+	available := selfFrozen - v2Usage
+	if available < 0 {
+		return 0
+	}
+	return available
+}
+
+// CalcCanDelegatedMaxSizeFromAccount mirrors java-tron Wallet.getCanDelegatedMaxSize
+// from a reconstructed historical Account snapshot. now must be the resource slot.
+func CalcCanDelegatedMaxSizeFromAccount(acct *types.Account, dp *state.DynamicProperties, resource corepb.ResourceCode, now int64) int64 {
+	if acct == nil {
+		return 0
+	}
+	selfFrozen := acct.GetFrozenV2Amount(resource)
+	if selfFrozen <= 0 {
+		return 0
+	}
+	if dp == nil {
+		return selfFrozen
+	}
+
+	harden := dp.AllowHardenResourceCalculation()
+	cancelAllV2 := dp.AllowCancelAllUnfreezeV2()
+	var usageRaw, lastTime, rawWindow int64
+	var optimized bool
+	var v1OwnFrozen, v1AcquiredFrozen, v2AcquiredFrozen, totalLimit, totalWeight int64
+	switch resource {
+	case corepb.ResourceCode_BANDWIDTH:
+		usageRaw = acct.NetUsage()
+		lastTime = acct.LatestConsumeTime()
+		rawWindow = acct.RawNetWindowSize()
+		optimized = acct.NetWindowOptimized()
+		v1OwnFrozen = acct.TotalFrozenBandwidth()
+		v1AcquiredFrozen = acct.AcquiredDelegatedFrozenBandwidth()
+		v2AcquiredFrozen = acct.AcquiredDelegatedFrozenV2BalanceForBandwidth()
+		totalLimit = dp.TotalNetLimit()
+		totalWeight = dp.TotalNetWeight()
+	case corepb.ResourceCode_ENERGY:
+		usageRaw = acct.EnergyUsage()
+		lastTime = acct.LatestConsumeTimeForEnergy()
+		rawWindow = acct.RawEnergyWindowSize()
+		optimized = acct.EnergyWindowOptimized()
+		v1OwnFrozen = acct.FrozenEnergyAmount()
+		v1AcquiredFrozen = acct.AcquiredDelegatedFrozenEnergy()
+		v2AcquiredFrozen = acct.AcquiredDelegatedFrozenV2BalanceForEnergy()
+		totalLimit = dp.TotalEnergyCurrentLimit()
+		totalWeight = dp.TotalEnergyWeight()
+	default:
+		return 0
+	}
+
+	usage, _, _ := computeResourceIncrease(rawWindow, optimized, usageRaw, 0, lastTime, now, harden, cancelAllV2)
+	if resource == corepb.ResourceCode_BANDWIDTH {
+		usage += EstimateConsumeBandWidthSize(dp, selfFrozen)
+	}
+	usageAsFrozen := resourceUsageToFrozenBalance(usage, totalLimit, totalWeight)
+	v2Usage := usageAsFrozen - v1OwnFrozen - v1AcquiredFrozen - v2AcquiredFrozen
+	if v2Usage < 0 {
+		v2Usage = 0
+	}
+	available := selfFrozen - v2Usage
+	if available < 0 {
+		return 0
+	}
+	return available
+}
+
+// AvailableFrozenV2ForDelegationFromAccount computes the same delegatable
+// self-frozen V2 balance as AvailableFrozenV2ForDelegation directly from a
+// reconstructed Account snapshot (e.g., for historical *At queries).
+func AvailableFrozenV2ForDelegationFromAccount(acct *types.Account, dp *state.DynamicProperties, resource corepb.ResourceCode, now int64) int64 {
+	if acct == nil {
+		return 0
+	}
+	selfFrozen := acct.GetFrozenV2Amount(resource)
+	if selfFrozen <= 0 {
+		return 0
+	}
+	if dp == nil {
+		return selfFrozen
+	}
+
+	harden := dp.AllowHardenResourceCalculation()
+	cancelAllV2 := dp.AllowCancelAllUnfreezeV2()
+	var usageRaw, lastTime, rawWindow int64
+	var optimized bool
+	var v1OwnFrozen, v1AcquiredFrozen, v2AcquiredFrozen, totalLimit, totalWeight int64
+	switch resource {
+	case corepb.ResourceCode_BANDWIDTH:
+		usageRaw = acct.NetUsage()
+		lastTime = acct.LatestConsumeTime()
+		rawWindow = acct.RawNetWindowSize()
+		optimized = acct.NetWindowOptimized()
+		v1OwnFrozen = acct.TotalFrozenBandwidth()
+		v1AcquiredFrozen = acct.AcquiredDelegatedFrozenBandwidth()
+		v2AcquiredFrozen = acct.AcquiredDelegatedFrozenV2BalanceForBandwidth()
+		totalLimit = dp.TotalNetLimit()
+		totalWeight = dp.TotalNetWeight()
+	case corepb.ResourceCode_ENERGY:
+		usageRaw = acct.EnergyUsage()
+		lastTime = acct.LatestConsumeTimeForEnergy()
+		rawWindow = acct.RawEnergyWindowSize()
+		optimized = acct.EnergyWindowOptimized()
+		v1OwnFrozen = acct.FrozenEnergyAmount()
+		v1AcquiredFrozen = acct.AcquiredDelegatedFrozenEnergy()
+		v2AcquiredFrozen = acct.AcquiredDelegatedFrozenV2BalanceForEnergy()
+		totalLimit = dp.TotalEnergyCurrentLimit()
+		totalWeight = dp.TotalEnergyWeight()
+	default:
+		return 0
+	}
+
+	usage, _, _ := computeResourceIncrease(rawWindow, optimized, usageRaw, 0, lastTime, now, harden, cancelAllV2)
 	usageAsFrozen := resourceUsageToFrozenBalance(usage, totalLimit, totalWeight)
 	v2Usage := usageAsFrozen - v1OwnFrozen - v1AcquiredFrozen - v2AcquiredFrozen
 	if v2Usage < 0 {

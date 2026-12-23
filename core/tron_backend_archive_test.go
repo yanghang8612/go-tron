@@ -344,12 +344,14 @@ func TestArchiveQuery_RewardAtUsesHistory(t *testing.T) {
 	if wantAcc.Allowance() == headAcc.Allowance() {
 		t.Fatalf("test setup did not change allowance: block1=%d head=%d", wantAcc.Allowance(), headAcc.Allowance())
 	}
+	// Pre-change_delegation matches java-tron MortgageService.queryReward: returns 0
+	// even when witness allowance is non-zero.
 	got, err := b.GetRewardAt(witness, 1)
 	if err != nil {
 		t.Fatalf("GetRewardAt(witness, 1): %v", err)
 	}
-	if got.Reward != wantAcc.Allowance() {
-		t.Fatalf("GetRewardAt(witness, 1) = %d, want %d", got.Reward, wantAcc.Allowance())
+	if got.Reward != 0 {
+		t.Fatalf("GetRewardAt(witness, 1) pre-change_delegation = %d, want 0", got.Reward)
 	}
 }
 
@@ -1212,8 +1214,13 @@ func TestArchiveQuery_DelegatedResourceV2AtUsesSystemDelegationHistory(t *testin
 			}
 			receivers = append(receivers, to2)
 		}
-		if err := statedb.WriteDelegationIndex(from, receivers); err != nil {
-			t.Fatalf("write delegation index block %d: %v", n, err)
+		if err := statedb.WriteDrAccountIndexDelegate(true, from.Bytes(), to1.Bytes(), 100); err != nil {
+			t.Fatalf("write delegation index v2 block %d: %v", n, err)
+		}
+		if n == 2 {
+			if err := statedb.WriteDrAccountIndexDelegate(true, from.Bytes(), to2.Bytes(), 200); err != nil {
+				t.Fatalf("write delegation index v2 second receiver block %d: %v", n, err)
+			}
 		}
 		if err := statedb.WriteDrAccountIndexLegacyDelegate(from.Bytes(), to1.Bytes()); err != nil {
 			t.Fatalf("write legacy delegation index block %d: %v", n, err)
@@ -1288,16 +1295,23 @@ func TestArchiveQuery_DelegatedResourceV2AtUsesSystemDelegationHistory(t *testin
 	if err != nil {
 		t.Fatalf("GetDelegatedResourceAccountIndexV2At(block1): %v", err)
 	}
-	if len(block1Index.ToAddresses) != 1 || block1Index.ToAddresses[0] != hex.EncodeToString(to1[:]) {
+	if len(block1Index.ToAccounts) != 1 || block1Index.ToAccounts[0] != hex.EncodeToString(to1[:]) {
 		t.Fatalf("block1 delegation index = %+v, want only %x", block1Index, to1[:])
+	}
+	block1ReceiverIndex, err := b.GetDelegatedResourceAccountIndexV2At(to1, block1.Number())
+	if err != nil {
+		t.Fatalf("GetDelegatedResourceAccountIndexV2At(to1, block1): %v", err)
+	}
+	if len(block1ReceiverIndex.FromAccounts) != 1 || block1ReceiverIndex.FromAccounts[0] != hex.EncodeToString(from[:]) {
+		t.Fatalf("block1 receiver delegation index = %+v, want fromAccounts=%x", block1ReceiverIndex, from[:])
 	}
 	block2Index, err := b.GetDelegatedResourceAccountIndexV2At(from, block2.Number())
 	if err != nil {
 		t.Fatalf("GetDelegatedResourceAccountIndexV2At(block2): %v", err)
 	}
-	if len(block2Index.ToAddresses) != 2 ||
-		block2Index.ToAddresses[0] != hex.EncodeToString(to1[:]) ||
-		block2Index.ToAddresses[1] != hex.EncodeToString(to2[:]) {
+	if len(block2Index.ToAccounts) != 2 ||
+		block2Index.ToAccounts[0] != hex.EncodeToString(to1[:]) ||
+		block2Index.ToAccounts[1] != hex.EncodeToString(to2[:]) {
 		t.Fatalf("block2 delegation index = %+v, want %x,%x", block2Index, to1[:], to2[:])
 	}
 }
@@ -1305,15 +1319,16 @@ func TestArchiveQuery_DelegatedResourceV2AtUsesSystemDelegationHistory(t *testin
 func TestArchiveQuery_DelegationIndexRejectsMalformedHistory(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	from := testInsertAddr(71)
-	key := rawdb.DelegationIndexStateKey(from)
-	if err := rawdb.WriteStateKVLatest(db, tcommon.SystemAccountAddress, 0, kvdomains.SystemDelegation, key, []byte("short")); err != nil {
+	to := testInsertAddr(72)
+	key := rawdb.DrAccountIndexStateKey(rawdb.DrAccIdxV2From, from.Bytes(), to.Bytes())
+	if err := rawdb.WriteStateKVLatest(db, tcommon.SystemAccountAddress, 0, kvdomains.SystemDelegation, key, []byte{0x80}); err != nil {
 		t.Fatalf("WriteStateKVLatest malformed delegation index: %v", err)
 	}
 	reader := state.NewPersistentHistoryReader(db, nil, 1)
 
-	_, err := readDelegationIndexAt(reader, from, 1)
-	if err == nil || !strings.Contains(err.Error(), "malformed length") {
-		t.Fatalf("readDelegationIndexAt malformed error = %v, want malformed length", err)
+	_, _, err := readDirectionalDelegationIndexAt(reader, true, from, 1)
+	if err == nil || !strings.Contains(err.Error(), "decode dr account index entry") {
+		t.Fatalf("readDirectionalDelegationIndexAt malformed error = %v, want decode dr account index entry", err)
 	}
 
 	legacyKey := rawdb.DrAccountIndexLegacyStateKey(from.Bytes())
@@ -1362,31 +1377,36 @@ func TestArchiveQuery_StakeResourceAtUsesHistory(t *testing.T) {
 		if statedb.GetAccount(owner) == nil {
 			statedb.CreateAccount(owner, corepb.AccountType_Normal)
 		}
+		dp := state.LoadDynamicProperties(bc.buffer, statedb)
+		dp.Set("total_net_limit", 1000)
+		dp.SetTotalNetWeight(1000)
+		dp.SetTotalEnergyCurrentLimit(1000)
+		dp.SetTotalEnergyWeight(1000)
+		if err := dp.FlushRooted(statedb); err != nil {
+			t.Fatalf("FlushRooted block %d: %v", n, err)
+		}
+		slot := HeadSlot(blk.Timestamp(), bc.GenesisTimestamp())
 		switch n {
 		case 1:
-			statedb.AddFreezeV2(owner, corepb.ResourceCode_BANDWIDTH, 1000)
+			statedb.AddFreezeV2(owner, corepb.ResourceCode_BANDWIDTH, 1000_000_000)
+			statedb.SetNetUsage(owner, 200)
+			statedb.SetLatestConsumeTime(owner, slot)
+			statedb.AddFreezeV2(owner, corepb.ResourceCode_ENERGY, 1000_000_000)
+			statedb.SetEnergyUsage(owner, 200)
+			statedb.SetLatestConsumeTimeForEnergy(owner, slot)
 			statedb.AddUnfreezeV2(owner, corepb.ResourceCode_BANDWIDTH, 100, 1000)
 			statedb.AddUnfreezeV2(owner, corepb.ResourceCode_BANDWIDTH, 200, 5000)
-			if err := statedb.WriteDelegatedResourceV2(owner, receiver, false, &rawdb.DelegatedResource{
-				From:                      owner,
-				To:                        receiver,
-				FrozenBalanceForBandwidth: 200,
-			}); err != nil {
-				t.Fatalf("write delegation block %d: %v", n, err)
-			}
 		case 2:
-			statedb.AddFreezeV2(owner, corepb.ResourceCode_BANDWIDTH, 2000)
+			statedb.AddFreezeV2(owner, corepb.ResourceCode_BANDWIDTH, 2000_000_000)
+			statedb.SetNetUsage(owner, 700)
+			statedb.SetLatestConsumeTime(owner, slot)
+			statedb.AddFreezeV2(owner, corepb.ResourceCode_ENERGY, 2000_000_000)
+			statedb.SetEnergyUsage(owner, 700)
+			statedb.SetLatestConsumeTimeForEnergy(owner, slot)
 			statedb.AddUnfreezeV2(owner, corepb.ResourceCode_BANDWIDTH, 300, 2500)
 			statedb.AddUnfreezeV2(owner, corepb.ResourceCode_BANDWIDTH, 400, 7000)
-			if err := statedb.WriteDelegatedResourceV2(owner, receiver, false, &rawdb.DelegatedResource{
-				From:                      owner,
-				To:                        receiver,
-				FrozenBalanceForBandwidth: 700,
-			}); err != nil {
-				t.Fatalf("write delegation block %d: %v", n, err)
-			}
 		}
-		if err := statedb.WriteDelegationIndex(owner, []tcommon.Address{receiver}); err != nil {
+		if err := statedb.WriteDrAccountIndexDelegate(true, owner.Bytes(), receiver.Bytes(), blk.Timestamp()); err != nil {
 			t.Fatalf("write delegation index block %d: %v", n, err)
 		}
 		root, err = commitArchiveFixture(t, bc, statedb)
@@ -1403,34 +1423,62 @@ func TestArchiveQuery_StakeResourceAtUsesHistory(t *testing.T) {
 	root = commitStake(block1, 1)
 	root = commitStake(block2, 2)
 
-	can1, err := b.CanDelegateResourceAt(owner, 123, corepb.ResourceCode_BANDWIDTH, block1.Number())
+	// Energy has no transaction-bandwidth charge: 1000M - 200M = 800M at block1, 3000M - 700M = 2300M at block2.
+	canE1, err := b.CanDelegateResourceAt(owner, 123, corepb.ResourceCode_ENERGY, block1.Number())
 	if err != nil {
-		t.Fatalf("CanDelegateResourceAt(block1): %v", err)
+		t.Fatalf("CanDelegateResourceAt(ENERGY, block1): %v", err)
 	}
-	if can1.MaxSize != 1000 || can1.CanDelegateSize != 800 || can1.Balance != 123 {
-		t.Fatalf("block1 can delegate = %+v, want max=1000 can=800 balance=123", can1)
+	if canE1.MaxSize != 1000_000_000 || canE1.CanDelegateSize != 800_000_000 || canE1.Balance != 123 {
+		t.Fatalf("block1 can delegate ENERGY = %+v, want max=1000000000 can=800000000 balance=123", canE1)
 	}
-	can2, err := b.CanDelegateResourceAt(owner, 456, corepb.ResourceCode_BANDWIDTH, block2.Number())
+	canE2, err := b.CanDelegateResourceAt(owner, 456, corepb.ResourceCode_ENERGY, block2.Number())
 	if err != nil {
-		t.Fatalf("CanDelegateResourceAt(block2): %v", err)
+		t.Fatalf("CanDelegateResourceAt(ENERGY, block2): %v", err)
 	}
-	if can2.MaxSize != 3000 || can2.CanDelegateSize != 2300 || can2.Balance != 456 {
-		t.Fatalf("block2 can delegate = %+v, want max=3000 can=2300 balance=456", can2)
+	if canE2.MaxSize != 3000_000_000 || canE2.CanDelegateSize != 2300_000_000 || canE2.Balance != 456 {
+		t.Fatalf("block2 can delegate ENERGY = %+v, want max=3000000000 can=2300000000 balance=456", canE2)
 	}
 
+	// Bandwidth adds EstimateConsumeBandWidthSize (275 + addSize) matching java Wallet.calcCanDelegatedBandWidthMaxSize.
+	canB1, err := b.CanDelegateResourceAt(owner, 123, corepb.ResourceCode_BANDWIDTH, block1.Number())
+	if err != nil {
+		t.Fatalf("CanDelegateResourceAt(BANDWIDTH, block1): %v", err)
+	}
+	if canB1.MaxSize != 1000_000_000 || canB1.CanDelegateSize >= canE1.CanDelegateSize || canB1.CanDelegateSize <= 0 {
+		t.Fatalf("block1 can delegate BANDWIDTH = %+v, want strictly less than ENERGY %d due to tx bandwidth cost", canB1, canE1.CanDelegateSize)
+	}
+
+	// block1 ts=3000: expires [1000 (expired), 5000 (pending)] -> 1 active -> 32-1=31 slots.
+	// block2 ts=6000: expires [1000, 5000, 2500 (all expired), 7000 (pending)] -> 1 active -> 32-1=31 slots.
 	available1, err := b.GetAvailableUnfreezeCountAt(owner, block1.Number())
 	if err != nil {
 		t.Fatalf("GetAvailableUnfreezeCountAt(block1): %v", err)
 	}
-	if available1.Count != 30 {
-		t.Fatalf("block1 available unfreeze count = %d, want 30", available1.Count)
+	if available1.Count != 31 {
+		t.Fatalf("block1 available unfreeze count = %d, want 31", available1.Count)
 	}
 	available2, err := b.GetAvailableUnfreezeCountAt(owner, block2.Number())
 	if err != nil {
 		t.Fatalf("GetAvailableUnfreezeCountAt(block2): %v", err)
 	}
-	if available2.Count != 28 {
-		t.Fatalf("block2 available unfreeze count = %d, want 28", available2.Count)
+	if available2.Count != 31 {
+		t.Fatalf("block2 available unfreeze count = %d, want 31", available2.Count)
+	}
+
+	// Omitted timestamp (0) must default to the queried block's timestamp (3000 at block1, 6000 at block2).
+	withdrawable1Default, err := b.GetCanWithdrawUnfreezeAmountAt(owner, 0, block1.Number())
+	if err != nil {
+		t.Fatalf("GetCanWithdrawUnfreezeAmountAt(ts=0, block1): %v", err)
+	}
+	if withdrawable1Default.Amount != 100 {
+		t.Fatalf("block1 default-ts withdrawable = %d, want 100", withdrawable1Default.Amount)
+	}
+	withdrawable2Default, err := b.GetCanWithdrawUnfreezeAmountAt(owner, 0, block2.Number())
+	if err != nil {
+		t.Fatalf("GetCanWithdrawUnfreezeAmountAt(ts=0, block2): %v", err)
+	}
+	if withdrawable2Default.Amount != 600 {
+		t.Fatalf("block2 default-ts withdrawable = %d, want 600 (100+200+300 <= 6000)", withdrawable2Default.Amount)
 	}
 
 	withdrawable1, err := b.GetCanWithdrawUnfreezeAmountAt(owner, 3000, block1.Number())
@@ -2401,6 +2449,27 @@ func TestArchiveQuery_UsesColdStateDomainChangeSnapshots(t *testing.T) {
 	bc := b.chain
 	bc.config.HistoryMode = params.HistoryModeArchive
 	bc.config.HistoryPruneWindow = 1
+
+	// Enable change_delegation at genesis so java-tron MortgageService.queryReward
+	// returns non-zero witness allowance at each block and exercises cold history.
+	bc.buffer.BeginBlock(bc.genesisBlock.Hash(), 0)
+	genState, err := bc.openState(bc.StateRootAtBlock(0))
+	if err != nil {
+		t.Fatalf("open genesis state: %v", err)
+	}
+	genDP := state.LoadDynamicProperties(bc.buffer, genState)
+	genDP.SetChangeDelegation(true)
+	if err := genDP.FlushRooted(genState); err != nil {
+		t.Fatalf("FlushRooted genesis change_delegation: %v", err)
+	}
+	genRoot, err := commitArchiveFixture(t, bc, genState)
+	if err != nil {
+		t.Fatalf("commit genesis change_delegation: %v", err)
+	}
+	if err := rawdb.WriteBlockStateRoot(bc.buffer, bc.genesisBlock.Hash(), genRoot); err != nil {
+		t.Fatalf("WriteBlockStateRoot genesis: %v", err)
+	}
+	bc.buffer.CommitBlock()
 
 	const numBlocks = 4
 	parent := bc.genesisBlock.Hash()

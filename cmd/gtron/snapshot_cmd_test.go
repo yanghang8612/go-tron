@@ -2355,8 +2355,17 @@ func TestSnapshotRestoreCmdRestartsWithColdChainIndexLookups(t *testing.T) {
 	if err := rawdb.WriteStateKVLatest(stateSnapshotDB, common.SystemAccountAddress, 0, kvdomains.SystemDelegation, rawdb.DelegatedResourceV2StateKey(delegationFrom, delegationTo, true), delegationLocked); err != nil {
 		t.Fatalf("WriteStateKVLatest delegation locked: %v", err)
 	}
-	if err := rawdb.WriteStateKVLatest(stateSnapshotDB, common.SystemAccountAddress, 0, kvdomains.SystemDelegation, rawdb.DelegationIndexStateKey(delegationFrom), delegationTo.Bytes()); err != nil {
-		t.Fatalf("WriteStateKVLatest delegation index: %v", err)
+	delegationIdxPayload, err := statecodec.MarshalDelegationIndex(&corepb.DelegatedResourceAccountIndex{Account: delegationTo.Bytes(), Timestamp: 1000})
+	if err != nil {
+		t.Fatalf("MarshalDelegationIndex: %v", err)
+	}
+	if err := rawdb.WriteStateKVLatest(stateSnapshotDB, common.SystemAccountAddress, 0, kvdomains.SystemDelegation, rawdb.DrAccountIndexStateKey(rawdb.DrAccIdxV2From, delegationFrom.Bytes(), delegationTo.Bytes()), delegationIdxPayload); err != nil {
+		t.Fatalf("WriteStateKVLatest delegation index v2: %v", err)
+	}
+	var changeDelegationVal [8]byte
+	binary.BigEndian.PutUint64(changeDelegationVal[:], 1)
+	if err := rawdb.WriteStateKVLatest(stateSnapshotDB, common.SystemAccountAddress, 0, kvdomains.SystemDynamicProperty, []byte("change_delegation"), changeDelegationVal[:]); err != nil {
+		t.Fatalf("WriteStateKVLatest change_delegation: %v", err)
 	}
 	if err := rawdb.WriteStateTxRange(stateSnapshotDB, block1.Number(), block1.Hash(), 1, 1); err != nil {
 		t.Fatalf("WriteStateTxRange block1: %v", err)
@@ -2758,7 +2767,7 @@ func TestSnapshotRestoreCmdRestartsWithColdChainIndexLookups(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetDelegatedResourceAccountIndexV2: %v", err)
 	}
-	if delegationIndex == nil || len(delegationIndex.ToAddresses) != 1 || delegationIndex.ToAddresses[0] != hex.EncodeToString(delegationTo.Bytes()) {
+	if delegationIndex == nil || len(delegationIndex.ToAccounts) != 1 || delegationIndex.ToAccounts[0] != hex.EncodeToString(delegationTo.Bytes()) {
 		t.Fatalf("GetDelegatedResourceAccountIndexV2 = %+v, want %x", delegationIndex, delegationTo.Bytes())
 	}
 
@@ -2799,8 +2808,8 @@ func TestSnapshotRestoreCmdRestartsWithColdChainIndexLookups(t *testing.T) {
 			t.Fatalf("%s/getdelegatedresourcev2 energy = %v, want %d: %v", prefix, delegatedEnergyJSON["frozen_balance_for_energy"], delegationEnergy, delegatedJSON)
 		}
 		delegationIndexJSON := postSnapshotTestJSON(t, tronServer.URL+prefix+"/getdelegatedresourceaccountindexv2", fmt.Sprintf(`{"value":"%s"}`, hex.EncodeToString(delegationFrom.Bytes())))
-		toAddresses, ok := delegationIndexJSON["toAddresses"].([]any)
-		if !ok || len(toAddresses) != 1 || toAddresses[0] != hex.EncodeToString(delegationTo.Bytes()) {
+		toAccounts, ok := delegationIndexJSON["toAccounts"].([]any)
+		if !ok || len(toAccounts) != 1 || toAccounts[0] != hex.EncodeToString(delegationTo.Bytes()) {
 			t.Fatalf("%s/getdelegatedresourceaccountindexv2 = %v, want %x", prefix, delegationIndexJSON, delegationTo.Bytes())
 		}
 	}

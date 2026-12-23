@@ -562,6 +562,9 @@ func (s *SolidityServer) GetDelegatedResourceAccountIndex(_ context.Context, in 
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "address required")
 	}
+	if len(in.Value) != common.AddressLength {
+		return &corepb.DelegatedResourceAccountIndex{}, nil
+	}
 	solidNum, err := s.solidNum()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
@@ -581,6 +584,9 @@ func (s *SolidityServer) GetDelegatedResourceAccountIndexV2(_ context.Context, i
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "address required")
 	}
+	if len(in.Value) != common.AddressLength {
+		return &corepb.DelegatedResourceAccountIndex{}, nil
+	}
 	solidNum, err := s.solidNum()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
@@ -593,11 +599,19 @@ func (s *SolidityServer) GetDelegatedResourceAccountIndexV2(_ context.Context, i
 	if idx == nil {
 		return &corepb.DelegatedResourceAccountIndex{Account: in.Value}, nil
 	}
-	toAccounts := make([][]byte, len(idx.ToAddresses))
-	for i, a := range idx.ToAddresses {
+	fromAccounts := make([][]byte, len(idx.FromAccounts))
+	for i, a := range idx.FromAccounts {
+		fromAccounts[i] = common.FromHex(a)
+	}
+	toAccounts := make([][]byte, len(idx.ToAccounts))
+	for i, a := range idx.ToAccounts {
 		toAccounts[i] = common.FromHex(a)
 	}
-	return &corepb.DelegatedResourceAccountIndex{Account: in.Value, ToAccounts: toAccounts}, nil
+	return &corepb.DelegatedResourceAccountIndex{
+		Account:      in.Value,
+		FromAccounts: fromAccounts,
+		ToAccounts:   toAccounts,
+	}, nil
 }
 
 func (s *SolidityServer) GetCanDelegatedMaxSize(_ context.Context, in *apipb.CanDelegatedMaxSizeRequestMessage) (*apipb.CanDelegatedMaxSizeResponseMessage, error) {

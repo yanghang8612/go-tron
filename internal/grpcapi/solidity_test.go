@@ -1510,7 +1510,7 @@ func TestSolidity_GetDelegatedResourceAccountIndexV2UsesSolidBoundArchivePath(t 
 	backend := &solidTestBackend{
 		solidNum: 77,
 		delegIndexAt: &tronapi.DelegationIndexInfo{
-			ToAddresses: []string{hex.EncodeToString(to)},
+			ToAccounts: []string{hex.EncodeToString(to)},
 		},
 	}
 	client := newSolidityClient(t, backend)

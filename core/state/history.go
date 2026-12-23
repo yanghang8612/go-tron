@@ -521,6 +521,71 @@ func (r *PersistentHistoryReader) AccountAt(addr tcommon.Address, blockNum uint6
 	return entry.account, nil
 }
 
+// AccountAtDomains returns the core account at addr at the end of blockNum,
+// materializing only the requested split aux domains (instead of all 14).
+// This avoids unrelated prefix scans for narrow queries such as reward,
+// unfreeze-slot, and delegation-capacity lookups.
+func (r *PersistentHistoryReader) AccountAtDomains(addr tcommon.Address, blockNum uint64, domains ...kvdomains.KVDomain) (*types.Account, error) {
+	if r == nil {
+		return nil, nil
+	}
+	cacheKey := reqCacheKey{kind: cacheKindAccount, addr: addr, blockNum: blockNum}
+	if v, ok := r.cache[cacheKey]; ok {
+		return v.(accountCacheEntry).account, nil
+	}
+	if blockNum >= r.headNum {
+		if r.live != nil {
+			entry, err := r.readAccountAndCodeLive(addr)
+			if err != nil {
+				return nil, err
+			}
+			return entry.account, nil
+		}
+		latest, err := r.latestAtHead()
+		if err != nil {
+			return nil, err
+		}
+		envelope, ok, err := readFlatAccountLatestEnvelopeWithReader(latest, addr)
+		if err != nil {
+			return nil, fmt.Errorf("read live account latest %s: %w", addr.Hex(), err)
+		}
+		if !ok {
+			return nil, nil
+		}
+		acc, err := types.UnmarshalAccountStorageCoreV4(envelope.AccountProto, addr)
+		if err != nil {
+			return nil, fmt.Errorf("decode live account proto %s: %w", addr.Hex(), err)
+		}
+		if err := r.materializeHistoricalAccountAuxDomains(acc.Proto(), addr, envelope.AccountKVGeneration, r.headNum, domains); err != nil {
+			return nil, err
+		}
+		return acc, nil
+	}
+	ok, err := r.stateDomainHistoryAvailable()
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrStateDomainHistoryUnavailable
+	}
+	data, exists, err := r.readStateAccountLatestAsOf(addr, blockNum, r.headNum)
+	if err != nil || !exists {
+		return nil, err
+	}
+	envelope, err := DecodeStateAccountV2(data)
+	if err != nil {
+		return nil, err
+	}
+	acc, err := types.UnmarshalAccountStorageCoreV4(envelope.AccountProto, addr)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.materializeHistoricalAccountAuxDomains(acc.Proto(), addr, envelope.AccountKVGeneration, blockNum, domains); err != nil {
+		return nil, err
+	}
+	return acc, nil
+}
+
 // BalanceAt resolves only the account core needed by eth_getBalance. A full
 // AccountAt reconstruction also materializes permissions, votes, frozen rows,
 // and resource maps; doing that work for a scalar balance query turns a point
@@ -2498,6 +2563,11 @@ func (r *PersistentHistoryReader) stateTxRangeForBlock(blockNum uint64) (*rawdb.
 func (r *PersistentHistoryReader) readAccountAndCodeLive(addr tcommon.Address) (accountCacheEntry, error) {
 	if r.live != nil {
 		acc := r.live.GetAccount(addr)
+		if errReader, ok := r.live.(interface{ Error() error }); ok {
+			if err := errReader.Error(); err != nil {
+				return accountCacheEntry{}, err
+			}
+		}
 		if acc == nil {
 			// No live account means "no code either" — contract code is
 			// selected by the account envelope and cleared together with

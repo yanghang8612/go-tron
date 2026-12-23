@@ -244,6 +244,8 @@ func (api *API) RegisterRoutes(root *http.ServeMux) {
 	// M8.1: /walletsolidity/ and /walletpbft/ confirmation-depth variants
 	api.RegisterSolidityRoutes(root)
 	api.RegisterPbftRoutes(root)
+	// Arbitrary historical height TRON native archive queries (java-tron-compatible payloads)
+	api.RegisterArchiveRoutes(root)
 }
 
 func hasRequestBody(r *http.Request) bool {
@@ -678,7 +680,7 @@ func (api *API) handleGetAccount(w http.ResponseWriter, r *http.Request, boundFn
 			writeEmptyJSON(w)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if acc == nil {
@@ -8610,9 +8612,21 @@ func (api *API) getDelegatedResourceAccountIndex(w http.ResponseWriter, r *http.
 	api.handleGetDelegatedResourceAccountIndex(w, r, nil)
 }
 
+func writeBackendError(w http.ResponseWriter, err error) {
+	if isPrunedHistoryError(err) {
+		writeJSONError(w, http.StatusGone, err)
+		return
+	}
+	http.Error(w, err.Error(), http.StatusInternalServerError)
+}
+
 func (api *API) handleGetDelegatedResourceAccountIndex(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	addr, ok := parseDelegatedResourceAccountIndexRequest(w, r)
+	addr, visible, emptyDefault, ok := parseDelegatedResourceAccountIndexRequest(w, r)
 	if !ok {
+		return
+	}
+	if emptyDefault {
+		writeTronJSONVisible(w, &corepb.DelegatedResourceAccountIndex{}, visible)
 		return
 	}
 	var (
@@ -8629,18 +8643,22 @@ func (api *API) handleGetDelegatedResourceAccountIndex(w http.ResponseWriter, r 
 		info, err = api.backend.GetDelegatedResourceAccountIndex(addr)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if info == nil {
 		info = &corepb.DelegatedResourceAccountIndex{Account: addr.Bytes()}
 	}
-	writeTronJSON(w, info)
+	writeTronJSONVisible(w, info, visible)
 }
 
 func (api *API) handleGetDelegatedResourceAccountIndexV2(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	addr, ok := parseDelegatedResourceAccountIndexRequest(w, r)
+	addr, visible, emptyDefault, ok := parseDelegatedResourceAccountIndexRequest(w, r)
 	if !ok {
+		return
+	}
+	if emptyDefault {
+		writeTronJSONVisible(w, &corepb.DelegatedResourceAccountIndex{}, visible)
 		return
 	}
 	var info *DelegationIndexInfo
@@ -8655,33 +8673,66 @@ func (api *API) handleGetDelegatedResourceAccountIndexV2(w http.ResponseWriter, 
 		info, err = api.backend.GetDelegatedResourceAccountIndexV2(addr)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
-	data, _ := json.Marshal(info)
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	pb := &corepb.DelegatedResourceAccountIndex{Account: addr.Bytes()}
+	if info != nil {
+		if info.Account != "" {
+			if raw := common.FromHex(info.Account); len(raw) > 0 {
+				pb.Account = raw
+			}
+		}
+		if len(info.FromAccounts) > 0 {
+			pb.FromAccounts = make([][]byte, len(info.FromAccounts))
+			for i, a := range info.FromAccounts {
+				pb.FromAccounts[i] = common.FromHex(a)
+			}
+		}
+		if len(info.ToAccounts) > 0 {
+			pb.ToAccounts = make([][]byte, len(info.ToAccounts))
+			for i, a := range info.ToAccounts {
+				pb.ToAccounts[i] = common.FromHex(a)
+			}
+		}
+	}
+	writeTronJSONVisible(w, pb, visible)
 }
 
-func parseDelegatedResourceAccountIndexRequest(w http.ResponseWriter, r *http.Request) (common.Address, bool) {
+func parseDelegatedResourceAccountIndexRequest(w http.ResponseWriter, r *http.Request) (common.Address, bool, bool, bool) {
 	var body struct {
 		Value   string `json:"value"`
 		Visible bool   `json:"visible"`
 	}
 	json.NewDecoder(r.Body).Decode(&body)
+	visible := body.Visible
 	if body.Value == "" {
 		body.Value = r.URL.Query().Get("value")
+		if r.URL.Query().Get("visible") == "true" {
+			visible = true
+		}
 	}
 	if body.Value == "" {
 		http.Error(w, "value required", http.StatusBadRequest)
-		return common.Address{}, false
+		return common.Address{}, false, false, false
 	}
-	addr, err := parseAddress(body.Value, body.Visible)
+	if visible {
+		addr, err := parseAddress(body.Value, true)
+		if err != nil {
+			httpFieldErr(w, "value", err)
+			return common.Address{}, false, false, false
+		}
+		return addr, true, false, true
+	}
+	raw, err := decodeJavaHexString(body.Value)
 	if err != nil {
 		httpFieldErr(w, "value", err)
-		return common.Address{}, false
+		return common.Address{}, false, false, false
 	}
-	return addr, true
+	if len(raw) != common.AddressLength {
+		return common.Address{}, false, true, true
+	}
+	return common.BytesToAddress(raw), false, false, true
 }
 
 func (api *API) canDelegateResource(w http.ResponseWriter, r *http.Request) {
@@ -8715,7 +8766,7 @@ func (api *API) handleCanDelegateResource(w http.ResponseWriter, r *http.Request
 		info, err = api.backend.CanDelegateResourceAt(addr, body.Balance, corepb.ResourceCode(body.Type), blockNum)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	data, _ := json.Marshal(info)
@@ -8728,32 +8779,48 @@ func (api *API) getCanWithdrawUnfreezeAmount(w http.ResponseWriter, r *http.Requ
 }
 
 func (api *API) handleGetCanWithdrawUnfreezeAmount(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	var body struct {
-		OwnerAddress string `json:"owner_address"`
-		Timestamp    int64  `json:"timestamp"`
-		Visible      bool   `json:"visible"`
+	ownerStr := r.URL.Query().Get("owner_address")
+	visible := r.URL.Query().Get("visible") == "true"
+	var timestamp int64
+	if tsStr := r.URL.Query().Get("timestamp"); tsStr != "" {
+		parsed, err := strconv.ParseInt(tsStr, 10, 64)
+		if err != nil {
+			http.Error(w, "invalid timestamp", http.StatusBadRequest)
+			return
+		}
+		timestamp = parsed
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.OwnerAddress == "" {
-		http.Error(w, "owner_address required", http.StatusBadRequest)
-		return
+	if ownerStr == "" {
+		var body struct {
+			OwnerAddress string `json:"owner_address"`
+			Timestamp    int64  `json:"timestamp"`
+			Visible      bool   `json:"visible"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.OwnerAddress == "" {
+			http.Error(w, "owner_address required", http.StatusBadRequest)
+			return
+		}
+		ownerStr = body.OwnerAddress
+		timestamp = body.Timestamp
+		visible = body.Visible
 	}
-	addr, err := parseAddress(body.OwnerAddress, body.Visible)
+	addr, err := parseAddress(ownerStr, visible)
 	if err != nil {
 		httpFieldErr(w, "owner_address", err)
 		return
 	}
 	var info *CanWithdrawUnfreezeInfo
 	if boundFn == nil {
-		info, err = api.backend.GetCanWithdrawUnfreezeAmount(addr, body.Timestamp)
+		info, err = api.backend.GetCanWithdrawUnfreezeAmount(addr, timestamp)
 	} else {
 		blockNum, ok := resolveBound(w, boundFn)
 		if !ok {
 			return
 		}
-		info, err = api.backend.GetCanWithdrawUnfreezeAmountAt(addr, body.Timestamp, blockNum)
+		info, err = api.backend.GetCanWithdrawUnfreezeAmountAt(addr, timestamp, blockNum)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	data, _ := json.Marshal(info)
@@ -8799,7 +8866,7 @@ func (api *API) handleGetAvailableUnfreezeCount(w http.ResponseWriter, r *http.R
 		info, err = api.backend.GetAvailableUnfreezeCountAt(addr, blockNum)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	data, _ := responseTronJSON(w).marshalInt64Fields(info)
@@ -8858,7 +8925,7 @@ func (api *API) handleGetReward(w http.ResponseWriter, r *http.Request, boundFn 
 		info, err = api.backend.GetReward(addr)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	var result any = info
@@ -8911,7 +8978,7 @@ func (api *API) handleGetBrokerage(w http.ResponseWriter, r *http.Request, bound
 		rate, err = api.backend.GetBrokerageInfoAt(addr, blockNum)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	data, _ := json.Marshal(map[string]int64{"brokerage": rate})

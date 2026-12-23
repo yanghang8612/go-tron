@@ -189,7 +189,7 @@ func resolveKnownTRONHTTPPath(cleanedPath string) (string, bool) {
 	switch lowerPrefix {
 	case "wallet":
 		return base, true
-	case "walletsolidity":
+	case "walletsolidity", "walletarchive":
 		return stem + "OnSolidityServlet", true
 	case "walletpbft":
 		return stem + "OnPBFTServlet", true

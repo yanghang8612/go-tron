@@ -1234,7 +1234,7 @@ func TestGetDelegatedResourceAccountIndex(t *testing.T) {
 	defer srv.Close()
 
 	result := postJSON(t, srv.URL+"/wallet/getdelegatedresourceaccountindex",
-		`{"value":"4101"}`)
+		`{"value":"410100000000000000000000000000000000000000"}`)
 	toAccounts, ok := result["toAccounts"].([]interface{})
 	if !ok || len(toAccounts) != 1 || toAccounts[0] != hex.EncodeToString(to.Bytes()) {
 		t.Fatalf("expected legacy toAccounts %x, got %v", to.Bytes(), result)
@@ -1248,18 +1248,23 @@ func TestGetDelegatedResourceAccountIndex(t *testing.T) {
 func TestGetDelegatedResourceAccountIndexV2(t *testing.T) {
 	stub := &stubBackend{
 		delegationIndex: &tronapi.DelegationIndexInfo{
-			Account:     "4101",
-			ToAddresses: []string{"4102", "4103"},
+			Account:      "410100000000000000000000000000000000000000",
+			FromAccounts: []string{"410400000000000000000000000000000000000000"},
+			ToAccounts:   []string{"410200000000000000000000000000000000000000", "410300000000000000000000000000000000000000"},
 		},
 	}
 	srv := newTestServer(t, stub)
 	defer srv.Close()
 
 	result := postJSON(t, srv.URL+"/wallet/getdelegatedresourceaccountindexv2",
-		`{"value":"4101"}`)
-	addrs, ok := result["toAddresses"].([]interface{})
+		`{"value":"410100000000000000000000000000000000000000"}`)
+	addrs, ok := result["toAccounts"].([]interface{})
 	if !ok || len(addrs) != 2 {
-		t.Fatalf("expected 2 toAddresses, got %v", result)
+		t.Fatalf("expected 2 toAccounts, got %v", result)
+	}
+	froms, ok := result["fromAccounts"].([]interface{})
+	if !ok || len(froms) != 1 {
+		t.Fatalf("expected 1 fromAccounts, got %v", result)
 	}
 }
 

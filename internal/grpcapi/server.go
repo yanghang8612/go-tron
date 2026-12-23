@@ -832,6 +832,9 @@ func (s *Server) GetDelegatedResourceAccountIndex(_ context.Context, in *apipb.B
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "address required")
 	}
+	if len(in.Value) != common.AddressLength {
+		return &corepb.DelegatedResourceAccountIndex{}, nil
+	}
 	addr := common.BytesToAddress(in.Value)
 	idx, err := s.backend.GetDelegatedResourceAccountIndex(addr)
 	if err != nil {
@@ -847,6 +850,9 @@ func (s *Server) GetDelegatedResourceAccountIndexV2(_ context.Context, in *apipb
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "address required")
 	}
+	if len(in.Value) != common.AddressLength {
+		return &corepb.DelegatedResourceAccountIndex{}, nil
+	}
 	addr := common.BytesToAddress(in.Value)
 	idx, err := s.backend.GetDelegatedResourceAccountIndexV2(addr)
 	if err != nil {
@@ -855,13 +861,18 @@ func (s *Server) GetDelegatedResourceAccountIndexV2(_ context.Context, in *apipb
 	if idx == nil {
 		return &corepb.DelegatedResourceAccountIndex{Account: in.Value}, nil
 	}
-	toAccounts := make([][]byte, len(idx.ToAddresses))
-	for i, a := range idx.ToAddresses {
+	fromAccounts := make([][]byte, len(idx.FromAccounts))
+	for i, a := range idx.FromAccounts {
+		fromAccounts[i] = common.FromHex(a)
+	}
+	toAccounts := make([][]byte, len(idx.ToAccounts))
+	for i, a := range idx.ToAccounts {
 		toAccounts[i] = common.FromHex(a)
 	}
 	return &corepb.DelegatedResourceAccountIndex{
-		Account:    in.Value,
-		ToAccounts: toAccounts,
+		Account:      in.Value,
+		FromAccounts: fromAccounts,
+		ToAccounts:   toAccounts,
 	}, nil
 }
 

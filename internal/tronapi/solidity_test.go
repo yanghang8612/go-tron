@@ -1636,7 +1636,7 @@ func (s *isolationStubBackend) GetDelegatedResourceAccountIndexV2(addr common.Ad
 	s.liveDelegationIndexCalls++
 	return &tronapi.DelegationIndexInfo{
 		Account:     hex.EncodeToString(addr.Bytes()),
-		ToAddresses: []string{hex.EncodeToString(common.Address{0x41, 0x7f}.Bytes())},
+		ToAccounts: []string{hex.EncodeToString(common.Address{0x41, 0x7f}.Bytes())},
 	}, nil
 }
 
@@ -1647,7 +1647,7 @@ func (s *isolationStubBackend) GetDelegatedResourceAccountIndexV2At(addr common.
 	}
 	return &tronapi.DelegationIndexInfo{
 		Account:     hex.EncodeToString(addr.Bytes()),
-		ToAddresses: []string{hex.EncodeToString(common.Address{0x41, 0x8f}.Bytes())},
+		ToAccounts: []string{hex.EncodeToString(common.Address{0x41, 0x8f}.Bytes())},
 	}, nil
 }
 
@@ -3513,7 +3513,7 @@ func TestSolidityDelegationRoutesUseSolidBoundArchivePath(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&idx); err != nil {
 		t.Fatal(err)
 	}
-	if len(idx.ToAddresses) != 1 || !strings.EqualFold(idx.ToAddresses[0], hex.EncodeToString(common.Address{0x41, 0x8f}.Bytes())) {
+	if len(idx.ToAccounts) != 1 || !strings.EqualFold(idx.ToAccounts[0], hex.EncodeToString(common.Address{0x41, 0x8f}.Bytes())) {
 		t.Fatalf("delegation index = %+v, want solid-bound sentinel", idx)
 	}
 	if stub.delegationIndexAtBlock != 42 {

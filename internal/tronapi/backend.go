@@ -319,10 +319,12 @@ type DelegatedResourceInfo struct {
 	ExpireTimeForEnergy       int64  `json:"expire_time_for_energy,omitempty"`
 }
 
-// DelegationIndexInfo lists all addresses that addr has delegated resources to.
+// DelegationIndexInfo lists all accounts that have V2 resource delegations
+// to/from addr, matching java-tron's protocol.DelegatedResourceAccountIndex.
 type DelegationIndexInfo struct {
-	Account     string   `json:"account"`
-	ToAddresses []string `json:"toAddresses"`
+	Account      string   `json:"account"`
+	FromAccounts []string `json:"fromAccounts,omitempty"`
+	ToAccounts   []string `json:"toAccounts,omitempty"`
 }
 
 // CanDelegateInfo reports how much resource an address can still delegate.

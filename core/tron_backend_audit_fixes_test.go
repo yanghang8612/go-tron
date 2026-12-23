@@ -46,10 +46,32 @@ import (
 
 type auditInterceptKV struct {
 	ethdb.Database
-	mu         sync.Mutex
-	onGet      func(key []byte, family rawdb.PhysicalKeyFamily) error
-	onGetValue func(key []byte, family rawdb.PhysicalKeyFamily) ([]byte, bool, error)
-	counts     [rawdb.PhysicalKeyFamilyCount]atomic.Int64
+	mu            sync.Mutex
+	onGet         func(key []byte, family rawdb.PhysicalKeyFamily) error
+	onGetValue    func(key []byte, family rawdb.PhysicalKeyFamily) ([]byte, bool, error)
+	onNewIterator func(prefix []byte, family rawdb.PhysicalKeyFamily) error
+	counts        [rawdb.PhysicalKeyFamilyCount]atomic.Int64
+}
+
+type auditErrIterator struct{ err error }
+
+func (e *auditErrIterator) Next() bool    { return false }
+func (e *auditErrIterator) Error() error  { return e.err }
+func (e *auditErrIterator) Key() []byte   { return nil }
+func (e *auditErrIterator) Value() []byte { return nil }
+func (e *auditErrIterator) Release()      {}
+
+func (k *auditInterceptKV) NewIterator(prefix []byte, start []byte) ethdb.Iterator {
+	fam := rawdb.ClassifyPhysicalKeyString(string(prefix))
+	k.mu.Lock()
+	hook := k.onNewIterator
+	k.mu.Unlock()
+	if hook != nil {
+		if err := hook(prefix, fam); err != nil {
+			return &auditErrIterator{err: err}
+		}
+	}
+	return k.Database.NewIterator(prefix, start)
 }
 
 func (k *auditInterceptKV) Get(key []byte) ([]byte, error) {
@@ -7271,8 +7293,8 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		st.CreateAccount(contractAddr, corepb.AccountType_Contract)
 		st.SetState(contractAddr, slot1, val1)
 		st.SetState(contractAddr, slot2, val2)
-		if err := st.WriteDelegationIndex(owner, []tcommon.Address{witness}); err != nil {
-			t.Fatalf("WriteDelegationIndex: %v", err)
+		if err := st.WriteDrAccountIndexDelegate(true, owner.Bytes(), witness.Bytes(), 1000); err != nil {
+			t.Fatalf("WriteDrAccountIndexDelegate: %v", err)
 		}
 		newRoot, err := commitGenesisFixture(t, pebbleDB, st)
 		if err != nil {
@@ -7325,6 +7347,12 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 			}
 			return nil
 		}
+		intercept.onNewIterator = func(prefix []byte, fam rawdb.PhysicalKeyFamily) error {
+			if fam == rawdb.PhysicalKeyFamilyKVLatest {
+				return storageErr
+			}
+			return nil
+		}
 		intercept.mu.Unlock()
 		if gotSlot, err := b.GetStorageAt(contractAddr, slot2); !errors.Is(err, storageErr) {
 			t.Fatalf("GetStorageAt targeted KVLatest fault = (%s, %v), kvReads=%d, want storageErr", gotSlot.Hex(), err, intercept.count(rawdb.PhysicalKeyFamilyKVLatest))
@@ -7335,11 +7363,12 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		// Clear fault and verify slot2 + delegation index actually exist and decode cleanly!
 		intercept.mu.Lock()
 		intercept.onGet = nil
+		intercept.onNewIterator = nil
 		intercept.mu.Unlock()
 		if gotSlot, err := b.GetStorageAt(contractAddr, slot2); err != nil || gotSlot != val2 {
 			t.Fatalf("healthy GetStorageAt(slot2) after fault clear = (%s, %v), want %s", gotSlot.Hex(), err, val2.Hex())
 		}
-		if gotIdx, err := b.GetDelegatedResourceAccountIndexV2(owner); err != nil || len(gotIdx.ToAddresses) != 1 {
+		if gotIdx, err := b.GetDelegatedResourceAccountIndexV2(owner); err != nil || len(gotIdx.ToAccounts) != 1 {
 			t.Fatalf("healthy GetDelegatedResourceAccountIndexV2 = (%+v, %v), want 1 receiver", gotIdx, err)
 		}
 		// Target-specific fault: inject error ONLY on owner AccountLatest (not SystemAccountAddress)!

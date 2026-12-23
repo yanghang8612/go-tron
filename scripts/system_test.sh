@@ -740,10 +740,10 @@ RESULT=$(http_post $SR_HTTP "/wallet/getdelegatedresourcev2" \
     "{\"fromAddress\": \"$WITNESS_ADDR\", \"toAddress\": \"$WITNESS_ADDR\"}")
 check "getdelegatedresourcev2 returns delegatedResource key" "$RESULT" '"delegatedResource"'
 
-# 9.2 getdelegatedresourceaccountindexv2 — no delegation → empty toAddresses
+# 9.2 getdelegatedresourceaccountindexv2 — no delegation → returns account key (java-tron parity)
 RESULT=$(http_post $SR_HTTP "/wallet/getdelegatedresourceaccountindexv2" \
     "{\"value\": \"$WITNESS_ADDR\"}")
-check "getdelegatedresourceaccountindexv2 returns toAddresses key" "$RESULT" '"toAddresses"'
+check "getdelegatedresourceaccountindexv2 returns account key" "$RESULT" '"account"'
 
 # 9.3 candelegateresource — witness has no frozen → maxSize=0
 RESULT=$(http_post $SR_HTTP "/wallet/candelegateresource" \
