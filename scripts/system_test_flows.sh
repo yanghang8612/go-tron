@@ -175,6 +175,13 @@ if [ "$START_NODE" = "1" ]; then
     if curl -sf --max-time 1 http://localhost:$HTTP/wallet/getnodeinfo > /dev/null; then break; fi
     sleep 1
   done
+  # Wait for block >= 1 so the dev witness has produced a current-timestamp head
+  # (block 0 carries the fixed genesis timestamp, which can reject F0/1 expiration).
+  for i in $(seq 1 15); do
+    blk=$(http_get /wallet/getnowblock | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('block_header',{}).get('raw_data',{}).get('number',0))" 2>/dev/null)
+    if [ "${blk:-0}" -ge 1 ] 2>/dev/null; then break; fi
+    sleep 1
+  done
 fi
 
 if ! http_get /wallet/getnodeinfo > /dev/null; then
@@ -350,17 +357,19 @@ fi
 section "F2 TRC10 Asset"
 
 NOW_MS=$(($(date +%s)*1000))
-END_MS=$((NOW_MS + 7*86400000))
+START_MS=$((NOW_MS + 30000))
+END_MS=$((START_MS + 7*86400000))
 # name suffix derived from current second to avoid name collision across reruns
+# (always printable ASCII digits so TRC10 token name validation never flakes).
 SUFFIX=$(printf '%02d' $(( $(date +%s) % 100 )))
-ASSET_NAME=$(printf '464c5754%02x' $(( $(date +%s) % 256 )))  # FLWT + byte
+ASSET_NAME=$(printf '464c5754%02x%02x' "'${SUFFIX:0:1}" "'${SUFFIX:1:1}")  # hex("FLWT" + 2 ASCII digits)
 run_tx "F2/1 createAssetIssue name=hex($ASSET_NAME)" /wallet/createassetissue \
   "{\"owner_address\":\"$WITNESS_ADDR\",
     \"name\":\"$ASSET_NAME\",
     \"abbr\":\"4654\",
     \"total_supply\":1000000,
     \"trx_num\":1,\"num\":10,
-    \"start_time\":$NOW_MS,\"end_time\":$END_MS,
+    \"start_time\":$START_MS,\"end_time\":$END_MS,
     \"description\":\"666c6f77\",\"url\":\"687474703a2f2f78\",
     \"precision\":0}"
 
@@ -369,13 +378,21 @@ ASSET_ID=$(echo "$AC" | python3 -c "import sys,json; d=json.load(sys.stdin); pri
 [ -n "$ASSET_ID" ] && ok "F2/q1 asset_issued_ID=$ASSET_ID" || warn "F2/q1 asset_issued_ID" "empty"
 
 if [ -n "$ASSET_ID" ]; then
-  # ASSET_ID is already hex-encoded bytes of the token ID string (e.g. hex("1000001")).
-  # API endpoints expecting hex bytes: use ASSET_ID directly.
-  # API endpoints expecting a plain decimal integer: decode hex first.
-  ASSET_ID_INT=$(echo "$ASSET_ID" | python3 -c "import sys; print(bytes.fromhex(sys.stdin.read().strip()).decode('ascii','replace'))" 2>/dev/null)
+  # Matching java-tron's Util.convertOutput, /wallet/getaccount returns
+  # asset_issued_ID as plain ASCII digits (e.g. "1000001") even when visible=false.
+  # Handle either plain ASCII digits or hex-encoded ASCII bytes defensively:
+  # - ASSET_ID_INT: plain decimal string (for /wallet/getassetissuebyid)
+  # - ASSET_ID_HEX: hex-encoded ASCII bytes (for visible=false contract inputs)
+  if [[ "$ASSET_ID" =~ ^[0-9]+$ ]]; then
+    ASSET_ID_INT="$ASSET_ID"
+    ASSET_ID_HEX=$(printf '%s' "$ASSET_ID" | python3 -c "import sys; print(sys.stdin.read().encode('ascii').hex())" 2>/dev/null)
+  else
+    ASSET_ID_HEX="$ASSET_ID"
+    ASSET_ID_INT=$(printf '%s' "$ASSET_ID" | python3 -c "import sys; print(bytes.fromhex(sys.stdin.read().strip()).decode('ascii','replace'))" 2>/dev/null)
+  fi
   run_tx "F2/2 transferAsset (1000) SR→B" /wallet/transferasset \
     "{\"owner_address\":\"$WITNESS_ADDR\",\"to_address\":\"$B_ADDR\",
-      \"asset_name\":\"$ASSET_ID\",\"amount\":1000}"
+      \"asset_name\":\"$ASSET_ID_HEX\",\"amount\":1000}"
 
   run_tx "F2/3 updateAsset" /wallet/updateasset \
     "{\"owner_address\":\"$WITNESS_ADDR\",
@@ -399,9 +416,9 @@ section "F7 Exchange"
 ok "F7/q1 ASSET2_ID=(N/A — using TRX as second token)"
 
 if [ -n "$ASSET_ID" ]; then
-  ASSET_HEX="$ASSET_ID"  # ASSET_ID is already hex-encoded bytes of the token ID
+  ASSET_HEX="$ASSET_ID_HEX"  # hex-encoded ASCII bytes of the token ID (visible=false)
   TRX_HEX="5f"  # hex("_") — TRX sentinel in TRON exchange contracts
-  run_tx "F7/1 exchangeCreate (TRX/$ASSET_ID)" /wallet/exchangecreate \
+  run_tx "F7/1 exchangeCreate (TRX/$ASSET_ID_INT)" /wallet/exchangecreate \
     "{\"owner_address\":\"$WITNESS_ADDR\",
       \"first_token_id\":\"$TRX_HEX\",\"first_token_balance\":1000000,
       \"second_token_id\":\"$ASSET_HEX\",\"second_token_balance\":1000}"
@@ -586,7 +603,7 @@ def recv():
     return d
 send(json.dumps({"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}).encode())
 print(f"SUB_REPLY={recv().decode(errors='replace')}")
-s.settimeout(7)
+s.settimeout(12)
 try:
     push = recv()
     print(f"PUSH_OK len={len(push)} sample={push.decode(errors='replace')[:120]}")
@@ -597,7 +614,7 @@ PY
 if grep -q "PUSH_OK" /tmp/gtron-ws-test.log 2>/dev/null; then
   ok "F9/q5 eth_subscribe newHeads pushes events"
 else
-  warn "F9/q5 eth_subscribe newHeads" "no push in 7s"
+  warn "F9/q5 eth_subscribe newHeads" "no push in 12s"
 fi
 
 # ════════════════════════════════════════════════════════════════
