@@ -4457,6 +4457,9 @@ func (bc *BlockChain) ValidateTransaction(tx *types.Transaction) error {
 	if err := ValidateTxAuths(tx); err != nil {
 		return err
 	}
+	if err := ValidateTxAccountCreateType(tx); err != nil {
+		return err
+	}
 	if tx.ContractType() == corepb.Transaction_Contract_ShieldedTransferContract && !zksnark.Available() {
 		return fmt.Errorf("shielded merkle tree backend unavailable: %w", zksnark.ErrPedersenUnimplemented)
 	}
@@ -4485,6 +4488,9 @@ func (bc *BlockChain) ValidateTransaction(tx *types.Transaction) error {
 	// signature bytes to recovered address. For pool admission we use the
 	// chain head's prev-block time + maintenance interval to evaluate it.
 	dynProps := bc.DynProps()
+	if err := ValidateTxCloseExchange(tx.ContractType(), dynProps); err != nil {
+		return err
+	}
 	multiSigByAddress := forks.PassVersionFromStore(statedb, 27,
 		dynProps.LatestBlockHeaderTimestamp(), dynProps.MaintenanceTimeInterval())
 	if err := ValidateTxEnvelope(tx, statedb, multiSigByAddress, dynProps); err != nil {

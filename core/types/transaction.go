@@ -118,6 +118,14 @@ type Transaction struct {
 	// placing its one element here removes one tiny heap object per ordinary
 	// transaction without changing the public []Address result.
 	signerInline [1]common.Address
+
+	// strictSigners memoizes RecoverSignersStrict (Proposal 100 /
+	// ALLOW_STRICT_ECDSA_VALIDATION) separately from legacy RecoverSigners so
+	// legacy verification results can never leak across the activation boundary.
+	strictSignersOnce  sync.Once
+	strictSigners      []common.Address
+	strictSignersErr   error
+	strictSignerInline [1]common.Address
 }
 
 // TransactionSerializedSizes contains the protobuf size facts shared by
@@ -641,16 +649,37 @@ func CanonicalSignatureKey(sig []byte) (string, error) {
 // then pass a geth-compatible recovery id to crypto.SigToPub.
 func (tx *Transaction) RecoverSigners() ([]common.Address, error) {
 	tx.signersOnce.Do(func() {
-		tx.signers, tx.signersErr = tx.recoverSigners()
+		tx.signers, tx.signersErr = tx.recoverSignersWithMode(false)
 	})
 	return tx.signers, tx.signersErr
 }
 
-// recoverSigners performs the actual per-signature ECDSA recovery. It is a pure
-// function of the transaction's immutable raw data and signatures, so its result
-// is safe to memoize (see RecoverSigners) and to compute concurrently across
-// transactions during pre-verification.
+// RecoverSignersStrict recovers signers under Proposal 100 strict ECDSA rules
+// (65..68-byte signature length, r,s in [1,N), Q != infinity). Memoized
+// independently of legacy RecoverSigners.
+func (tx *Transaction) RecoverSignersStrict() ([]common.Address, error) {
+	tx.strictSignersOnce.Do(func() {
+		tx.strictSigners, tx.strictSignersErr = tx.recoverSignersWithMode(true)
+	})
+	return tx.strictSigners, tx.strictSignersErr
+}
+
+// RecoverSignersWithMode selects strict (Proposal 100) or legacy signer recovery.
+func (tx *Transaction) RecoverSignersWithMode(strict bool) ([]common.Address, error) {
+	if strict {
+		return tx.RecoverSignersStrict()
+	}
+	return tx.RecoverSigners()
+}
+
 func (tx *Transaction) recoverSigners() ([]common.Address, error) {
+	return tx.recoverSignersWithMode(false)
+}
+
+// recoverSignersWithMode performs the actual per-signature ECDSA recovery. It is
+// a pure function of the transaction's immutable raw data and signatures, so its
+// result is safe to memoize and to compute concurrently during pre-verification.
+func (tx *Transaction) recoverSignersWithMode(strict bool) ([]common.Address, error) {
 	// Warm the hash once, then lend the recovery routine the Transaction-owned
 	// bytes directly. Keeping Hash's value return in a local [32]byte makes that
 	// copy escape when passed as a slice across the crypto package boundary.
@@ -661,20 +690,32 @@ func (tx *Transaction) recoverSigners() ([]common.Address, error) {
 	case 0:
 		return nil, nil
 	case 1:
-		addrs = tx.signerInline[:]
+		if strict {
+			addrs = tx.strictSignerInline[:]
+		} else {
+			addrs = tx.signerInline[:]
+		}
 	default:
 		addrs = make([]common.Address, len(sigs))
 	}
 	for i, sig := range sigs {
+		if strict && (len(sig) < 65 || len(sig) > 68) {
+			return nil, ErrBadSignatureLength
+		}
 		recoverySig, err := signatureForRecovery(sig)
 		if err != nil {
 			return nil, err
 		}
-		// SigToAddressJavaCompat mirrors java-tron's ECKey.signatureToAddress,
-		// including the point-at-infinity quirk where a recovery that lands on
-		// the infinity point resolves to keccak256("")[12:] rather than
-		// failing (Nile block 18,278,266). Genuine bad signatures still error.
-		addr, err := crypto.SigToAddressJavaCompat(tx.hash[:], recoverySig)
+		var addr common.Address
+		if strict {
+			addr, err = crypto.SigToAddressStrictJava(tx.hash[:], recoverySig)
+		} else {
+			// SigToAddressJavaCompat mirrors java-tron's ECKey.signatureToAddress,
+			// including the point-at-infinity quirk where a recovery that lands on
+			// the infinity point resolves to keccak256("")[12:] rather than
+			// failing (Nile block 18,278,266). Genuine bad signatures still error.
+			addr, err = crypto.SigToAddressJavaCompat(tx.hash[:], recoverySig)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("transaction: recover signer: %w", err)
 		}

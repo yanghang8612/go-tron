@@ -9667,6 +9667,9 @@ func (b *TronBackend) BuildContractTransaction(contractType corepb.Transaction_C
 	if b == nil || b.chain == nil {
 		return nil, errors.New("build contract transaction: nil backend")
 	}
+	if err := ValidateTxCloseExchange(contractType, b.chain.DynProps()); err != nil {
+		return nil, wrapContractValidateError(err)
+	}
 	current := b.chain.CurrentBlock()
 	if current == nil {
 		return nil, errors.New("build contract transaction: no current block")
@@ -13840,12 +13843,17 @@ func (b *TronBackend) ValidateTransaction(tx *types.Transaction) error {
 		chainView = b.chain.chaindb
 	}
 	valVMKV := newStickyErrVMKV(vmKVStore{BufferedKVStore: validationBuf, chaindb: chainView})
+	headTime := head.Timestamp()
 	ctx := &actuator.Context{
 		State:                      statedb,
 		DynProps:                   dynProps,
 		Tx:                         tx,
-		BlockTime:                  head.Timestamp(),
+		BlockTime:                  headTime,
+		PrevBlockTime:              headTime,
+		HeadSlot:                   HeadSlot(headTime, b.chain.GenesisTimestamp()),
+		HasHeadSlot:                true,
 		BlockNumber:                head.Number(),
+		GenesisHash:                b.chain.effectiveGenesisHash(),
 		EnergyLimitForkBlockNum:    b.chain.Config().EnergyLimitForkBlockNum(),
 		HasEnergyLimitForkBlockNum: true,
 		DB:                         valVMKV,

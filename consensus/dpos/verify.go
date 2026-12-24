@@ -220,10 +220,19 @@ func VerifyBlockSignature(block *types.Block, expectedSigner common.Address, dp 
 		}
 		return nil
 	}
+	strict := dp != nil && dp.AllowStrictEcdsaValidation()
+	if strict {
+		sigLen := len(block.WitnessSignature())
+		if sigLen < 65 || sigLen > 68 {
+			return ErrInvalidSignature
+		}
+	}
 	// Recover through the block's memo so a parallel pre-verification pass
 	// can move ECDSA recovery off the serial critical path. On a cache miss
-	// this computes inline via recoverWitness — identical result either way.
-	witness, err := block.CachedRecoveredWitness(recoverWitness)
+	// this computes inline via recoverWitnessWithMode — identical result either way.
+	witness, err := block.CachedRecoveredWitnessMode(strict, func(b *types.Block) (common.Address, error) {
+		return recoverWitnessWithMode(b, strict)
+	})
 	if err != nil || witness != expectedSigner {
 		return ErrInvalidSignature
 	}
@@ -242,12 +251,22 @@ func pqSchemeAllowed(scheme corepb.PQScheme, dp *state.DynamicProperties) bool {
 }
 
 func recoverWitness(block *types.Block) (common.Address, error) {
+	return recoverWitnessWithMode(block, false)
+}
+
+func recoverWitnessWithMode(block *types.Block, strict bool) (common.Address, error) {
 	if block == nil || block.Proto() == nil || block.Proto().GetBlockHeader() == nil || block.Proto().GetBlockHeader().GetRawData() == nil {
 		return common.Address{}, ErrInvalidSignature
 	}
+	if strict {
+		sigLen := len(block.WitnessSignature())
+		if sigLen < 65 || sigLen > 68 {
+			return common.Address{}, ErrInvalidSignature
+		}
+	}
 	// Normalize java-tron signatures (v=0/1, v=27/28, v=31..34, trailing bytes
-	// past 65) and recover with java-tron point-at-infinity compatibility,
-	// matching BlockCapsule.validateSignature → getBase64FromByteString.
+	// past 65) and recover under the active ECDSA mode (legacy vs Proposal 100
+	// strict), matching BlockCapsule.validateSignature.
 	recoverySig, err := types.SignatureForRecovery(block.WitnessSignature())
 	if err != nil {
 		return common.Address{}, ErrInvalidSignature
@@ -259,6 +278,13 @@ func recoverWitness(block *types.Block) (common.Address, error) {
 	}
 	hash := sha256.Sum256(data)
 
+	if strict {
+		addr, err := crypto.SigToAddressStrictJava(hash[:], recoverySig)
+		if err != nil {
+			return common.Address{}, err
+		}
+		return addr, nil
+	}
 	addr, err := crypto.SigToAddressJavaCompat(hash[:], recoverySig)
 	if err != nil {
 		return common.Address{}, err

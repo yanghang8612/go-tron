@@ -10,6 +10,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto/pq"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
 
 const (
@@ -23,9 +24,10 @@ const (
 // state-precondition failure (insufficient balance, missing token, etc.).
 var (
 	ErrNoContract                = errors.New("transaction has no contract")
-	ErrContractSizeNotEqualToOne = errors.New("transaction contract size should be exactly 1")
-	ErrTransactionHasAuths       = errors.New("transaction auths are not supported")
-	ErrInvalidTxSignatureLength  = errors.New("transaction signature length out of range")
+	ErrContractSizeNotEqualToOne  = errors.New("transaction contract size should be exactly 1")
+	ErrTransactionHasAuths        = errors.New("transaction auths are not supported")
+	ErrAccountCreateNonNormalType = errors.New("AccountCreateContract only supports the Normal account type")
+	ErrInvalidTxSignatureLength   = errors.New("transaction signature length out of range")
 	ErrTransactionRetCount       = errors.New("transaction result count exceeds contract count")
 	ErrTransactionRetMissing     = errors.New("transaction vm result missing")
 	ErrTransactionRetMismatch    = errors.New("transaction vm result mismatch")
@@ -181,7 +183,8 @@ func ValidateTxEnvelope(tx *types.Transaction, statedb *state.StateDB, multiSigB
 
 	var addrs []tcommon.Address
 	if len(sigs) != 0 {
-		addrs, err = tx.RecoverSigners()
+		strictEcdsa := dp != nil && dp.AllowStrictEcdsaValidation()
+		addrs, err = tx.RecoverSignersWithMode(strictEcdsa)
 		if err != nil {
 			return ErrInvalidTxSignature
 		}
@@ -288,7 +291,8 @@ func validateDefaultOwnerPermission(tx *types.Transaction, ownerAddr tcommon.Add
 		return ErrTooManySignatures
 	}
 	if len(sigs) == 1 {
-		addrs, err := tx.RecoverSigners()
+		strictEcdsa := dp != nil && dp.AllowStrictEcdsaValidation()
+		addrs, err := tx.RecoverSignersWithMode(strictEcdsa)
 		if err != nil {
 			return ErrInvalidTxSignature
 		}
@@ -381,6 +385,26 @@ func ValidateTxAuths(tx *types.Transaction) error {
 	return nil
 }
 
+// ValidateTxAccountCreateType rejects AccountCreateContract transactions whose
+// requested account type is not Normal on admission (java-tron #7087).
+func ValidateTxAccountCreateType(tx *types.Transaction) error {
+	if tx == nil || tx.ContractType() != corepb.Transaction_Contract_AccountCreateContract {
+		return nil
+	}
+	msg, err := tx.DecodedContract()
+	if err != nil {
+		return nil
+	}
+	ac, ok := msg.(*contractpb.AccountCreateContract)
+	if !ok {
+		return nil
+	}
+	if ac.Type != corepb.AccountType_Normal {
+		return ErrAccountCreateNonNormalType
+	}
+	return nil
+}
+
 func ValidateContractCount(tx *types.Transaction) error {
 	if tx == nil {
 		return ErrNoContract
@@ -449,4 +473,29 @@ func extractContractOwner(tx *types.Transaction) ([]byte, bool, error) {
 		return nil, false, fmt.Errorf("unmarshal contract parameter: %w", err)
 	}
 	return owner, isShielded, nil
+}
+
+// ValidateTxCloseExchange enforces Proposal 101 (TIP-937 CLOSE_EXCHANGE) at
+// TxPool admission, broadcast, and transaction creation boundaries so closed
+// Bancor transactions are rejected before entering the pool or being relayed
+// to peers (matching java-tron Wallet.createTransactionCapsule + Manager.pushTransaction).
+func ValidateTxCloseExchange(contractType corepb.Transaction_Contract_ContractType, dp *state.DynamicProperties) error {
+	if dp == nil {
+		return nil
+	}
+	closeLevel := dp.CloseExchange()
+	if closeLevel < 1 {
+		return nil
+	}
+	switch contractType {
+	case corepb.Transaction_Contract_ExchangeCreateContract,
+		corepb.Transaction_Contract_ExchangeInjectContract,
+		corepb.Transaction_Contract_ExchangeTransactionContract:
+		return fmt.Errorf("%s is rejected by exchange close level %d", contractType.String(), closeLevel)
+	case corepb.Transaction_Contract_ExchangeWithdrawContract:
+		if closeLevel >= 2 {
+			return fmt.Errorf("%s is rejected by exchange close level %d", contractType.String(), closeLevel)
+		}
+	}
+	return nil
 }

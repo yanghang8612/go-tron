@@ -87,6 +87,40 @@ func SigToAddressStrict(hash, recoverySig []byte) (common.Address, error) {
 	return addr, nil
 }
 
+// SigToAddressStrictJava recovers the TRON signer address under java-tron's
+// strict ECDSA validation rules (Proposal 100 / ALLOW_STRICT_ECDSA_VALIDATION,
+// ECKey.recoverPubBytesFromSignature(..., strictValidation=true)):
+//   - len(hash) == 32, len(recoverySig) == 65, recId in [0, 3];
+//   - r in [1, N), s in [1, N) (high-S remains accepted, matching java-tron);
+//   - recovered public key Q must not be the point at infinity.
+func SigToAddressStrictJava(hash, recoverySig []byte) (common.Address, error) {
+	if len(hash) != 32 {
+		return common.Address{}, fmt.Errorf("invalid message hash length %d, want 32", len(hash))
+	}
+	if len(recoverySig) != ethcrypto.SignatureLength {
+		return common.Address{}, fmt.Errorf("invalid signature length %d, want %d", len(recoverySig), ethcrypto.SignatureLength)
+	}
+	recID := recoverySig[ethcrypto.RecoveryIDOffset]
+	if recID > 3 {
+		return common.Address{}, fmt.Errorf("invalid recovery id %d", recID)
+	}
+	if recID <= 1 {
+		pubBytes, err := ethcrypto.Ecrecover(hash, recoverySig)
+		if err != nil {
+			return common.Address{}, err
+		}
+		digest := signerAddressHash(pubBytes[1:])
+		var addr common.Address
+		addr[0] = common.AddressPrefixMainnet
+		copy(addr[1:], digest[12:])
+		return addr, nil
+	}
+	if addr, ok := recoverJavaBouncyCastle(hash, recoverySig, true); ok {
+		return addr, nil
+	}
+	return common.Address{}, fmt.Errorf("strict ECDSA recovery failed for recId %d", recID)
+}
+
 // SigToAddressJavaCompat recovers the TRON signer address from a transaction
 // signature, reproducing java-tron's ECKey.signatureToAddress EXACTLY —
 // including the point-at-infinity quirk that go-ethereum/decred reject.
@@ -122,18 +156,18 @@ func SigToAddressJavaCompat(hash, recoverySig []byte) (common.Address, error) {
 	// Fallback matching java-tron v4.8.2.4 ECKey.recoverPubBytesFromSignature
 	// (BouncyCastle math): handles point-at-infinity (keccak256("")[12:]),
 	// s == 0, s >= N (reduced mod N), and N < r < P with recId < 2.
-	if addr, ok := recoverJavaBouncyCastleFallback(hash, recoverySig); ok {
+	if addr, ok := recoverJavaBouncyCastle(hash, recoverySig, false); ok {
 		return addr, nil
 	}
 	return common.Address{}, err
 }
 
-// recoverJavaBouncyCastleFallback reproduces java-tron v4.8.2.4
-// ECKey.recoverPubBytesFromSignature(recId, sig, messageHash) exactly for inputs
-// that strict libsecp256k1/decred Ecrecover rejects (point at infinity, s == 0,
-// s >= N, or N < r < P with recId < 2). It runs ONLY when ethcrypto.Ecrecover
-// fails, so the fast path pays zero overhead.
-func recoverJavaBouncyCastleFallback(hash, recoverySig []byte) (common.Address, bool) {
+// recoverJavaBouncyCastle reproduces java-tron ECKey.recoverPubBytesFromSignature
+// (BouncyCastle math). When strict is false (legacy pre-Proposal-100), it handles
+// inputs that strict libsecp256k1/decred Ecrecover rejects (point at infinity,
+// s == 0, s >= N, N < r < P). When strict is true (Proposal 100), it enforces
+// r,s in [1, N) and rejects point-at-infinity Q (used for valid recId in {2,3}).
+func recoverJavaBouncyCastle(hash, recoverySig []byte, strict bool) (common.Address, bool) {
 	if len(recoverySig) != ethcrypto.SignatureLength || hash == nil {
 		return common.Address{}, false
 	}
@@ -143,6 +177,14 @@ func recoverJavaBouncyCastleFallback(hash, recoverySig []byte) (common.Address, 
 	}
 	r := new(big.Int).SetBytes(recoverySig[0:32])
 	s := new(big.Int).SetBytes(recoverySig[32:64])
+	if strict {
+		if r.Sign() <= 0 || r.Cmp(secp256k1N) >= 0 {
+			return common.Address{}, false
+		}
+		if s.Sign() <= 0 || s.Cmp(secp256k1N) >= 0 {
+			return common.Address{}, false
+		}
+	}
 
 	// 1.1 x = r + (recId / 2) * N
 	x := new(big.Int).Set(r)
@@ -226,6 +268,9 @@ func recoverJavaBouncyCastleFallback(hash, recoverySig []byte) (common.Address, 
 	var addr common.Address
 	addr[0] = common.AddressPrefixMainnet
 	if isInf {
+		if strict {
+			return common.Address{}, false
+		}
 		copy(addr[1:], emptyKeccakAddr20)
 		return addr, true
 	}

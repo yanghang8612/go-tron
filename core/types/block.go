@@ -172,6 +172,7 @@ type Block struct {
 	// serial critical path. SetWitnessSignature / ResetHash clear it.
 	witnessMu       sync.Mutex
 	witnessDone     bool
+	witnessStrict   bool
 	witnessAddr     common.Address
 	witnessRecovErr error
 }
@@ -333,10 +334,18 @@ func (b *Block) ID() BlockID {
 // is identical-by-construction to an inline recompute — a performance memo only.
 // SetWitnessSignature / ResetHash clear it.
 func (b *Block) CachedRecoveredWitness(recover func(*Block) (common.Address, error)) (common.Address, error) {
+	return b.CachedRecoveredWitnessMode(false, recover)
+}
+
+// CachedRecoveredWitnessMode memoizes block witness signature recovery scoped
+// to the ECDSA validation mode (legacy vs Proposal 100 strict) so a legacy
+// recovery result is never reused after ALLOW_STRICT_ECDSA_VALIDATION activates.
+func (b *Block) CachedRecoveredWitnessMode(strict bool, recover func(*Block) (common.Address, error)) (common.Address, error) {
 	b.witnessMu.Lock()
 	defer b.witnessMu.Unlock()
-	if !b.witnessDone {
+	if !b.witnessDone || b.witnessStrict != strict {
 		b.witnessAddr, b.witnessRecovErr = recover(b)
+		b.witnessStrict = strict
 		b.witnessDone = true
 	}
 	return b.witnessAddr, b.witnessRecovErr

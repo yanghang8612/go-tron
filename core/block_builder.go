@@ -336,6 +336,15 @@ func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.A
 				failedTxIDs = append(failedTxIDs, txHash)
 				continue
 			}
+		} else if dynProps.AllowStrictEcdsaValidation() && len(tx.Proto().GetSignature()) > 0 {
+			// Match java-tron Manager.invalidateTransactionVerificationCache (#7001):
+			// transactions admitted to TxPool before Proposal 100 activated must
+			// satisfy strict ECDSA recovery before being packed into a post-100 block.
+			if _, err := tx.RecoverSignersStrict(); err != nil {
+				log.Debug("Evicting tx invalidated by strict ECDSA validation", "tx", fmt.Sprintf("%x", txHash[:8]), "err", err)
+				failedTxIDs = append(failedTxIDs, txHash)
+				continue
+			}
 		}
 		if bc.engine != nil {
 			// Match java-tron Manager.generateBlock -> processTransaction ->
