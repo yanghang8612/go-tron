@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/gofrs/flock"
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
 )
@@ -117,6 +118,9 @@ type Freezer struct {
 	v2PubGateMu              sync.Mutex // Leaf publication fence coordinating expiry leases vs migrations
 	v2ExpiryLeases           int
 	v2MigratePubActive       int
+	readMeter                *metrics.Meter
+	writeMeter               *metrics.Meter
+	sizeGauge                *metrics.Gauge
 	instanceLock             *flock.Flock
 	closeOnce                sync.Once
 	closed                   atomic.Bool
@@ -1162,7 +1166,9 @@ type TableStats struct {
 
 // NewFreezer opens a pure-V2 ancient freezer rooted at datadir.
 func NewFreezer(datadir string, namespace string, readonly bool, _ uint32, tables map[string]TableConfig) (*Freezer, error) {
-	_ = namespace
+	readMeter := metrics.NewRegisteredMeter(namespace+"ancient/read", nil)
+	writeMeter := metrics.NewRegisteredMeter(namespace+"ancient/write", nil)
+	sizeGauge := metrics.NewRegisteredGauge(namespace+"ancient/size", nil)
 	cleanDir := filepath.Clean(datadir)
 	if info, err := os.Lstat(cleanDir); !os.IsNotExist(err) {
 		if info == nil {
@@ -1275,6 +1281,9 @@ func NewFreezer(datadir string, namespace string, readonly bool, _ uint32, table
 		v2:                v2Store,
 		txIndex:           txIndex,
 		v2ExpiredSyncDirs: make(map[string]struct{}),
+		readMeter:         readMeter,
+		writeMeter:        writeMeter,
+		sizeGauge:         sizeGauge,
 		instanceLock:      lock,
 	}
 	freezer.v2OrphanTempsDirty.Store(true)
@@ -1398,6 +1407,7 @@ func NewFreezer(datadir string, namespace string, readonly bool, _ uint32, table
 		}
 	}
 
+	freezer.updateSizeGaugeLocked()
 	registerOpenWritableFreezer(freezer)
 	freezerLog.Info("Ancient database opened", "db", datadir, "readonly", readonly)
 	return freezer, nil
@@ -1866,7 +1876,11 @@ func (f *Freezer) ancientRead(kind string, number uint64, noCopy bool) ([]byte, 
 
 	defer store.unpin()
 	defer segment.unpin()
-	return store.readSegmentRecord(segment, number, noCopy)
+	data, err := store.readSegmentRecord(segment, number, noCopy)
+	if err == nil && len(data) > 0 {
+		f.markReadBytes(int64(len(data)))
+	}
+	return data, err
 }
 
 // AncientRange retrieves multiple items in sequence, starting from 'start'.
@@ -1917,7 +1931,21 @@ func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]
 			seg.unpin()
 		}
 	}()
-	return leasedStore.readPinnedRange(pinnedSegs, start, count, maxBytes, v2Coverage)
+	rows, err := leasedStore.readPinnedRange(pinnedSegs, start, count, maxBytes, v2Coverage)
+	if err == nil && len(rows) > 0 && f.readMeter != nil {
+		var total int64
+		for _, row := range rows {
+			if len(row) > 0 {
+				if int64(len(row)) > math.MaxInt64-total {
+					total = math.MaxInt64
+					break
+				}
+				total += int64(len(row))
+			}
+		}
+		f.markReadBytes(total)
+	}
+	return rows, err
 }
 
 // Ancients returns the length of the frozen items.
@@ -2119,10 +2147,53 @@ func (f *Freezer) Stats() (Stats, error) {
 			HiddenTail:   v2Tail,
 			Prunable:     cfg.Prunable,
 			NoSnappy:     cfg.NoSnappy,
+			VisibleSize:  v2Size,
 			V2Size:       v2Size,
 		})
 	}
 	return stats, nil
+}
+
+// updateSizeGaugeLocked publishes the total physical V2 bytes across all
+// configured tables to the ancient/size gauge. Must be called with f.v2Mu held
+// (or during single-threaded NewFreezer initialization). Read-only openers skip
+// gauge mutation so diagnostic/CLI readers never clobber a writable node's gauge.
+func (f *Freezer) updateSizeGaugeLocked() {
+	if f == nil || f.readonly || f.sizeGauge == nil {
+		return
+	}
+	var total uint64
+	if f.v2 != nil {
+		for name := range f.tables {
+			sz := f.v2.size(name)
+			if sz > math.MaxUint64-total {
+				total = math.MaxUint64
+				break
+			}
+			total += sz
+		}
+	}
+	if total > math.MaxInt64 {
+		total = math.MaxInt64
+	}
+	f.sizeGauge.Update(int64(total))
+}
+
+func (f *Freezer) markReadBytes(n int64) {
+	if f == nil || f.readMeter == nil || n <= 0 {
+		return
+	}
+	f.readMeter.Mark(n)
+}
+
+func (f *Freezer) markWriteBytes(n uint64) {
+	if f == nil || f.writeMeter == nil || n == 0 {
+		return
+	}
+	if n > math.MaxInt64 {
+		n = math.MaxInt64
+	}
+	f.writeMeter.Mark(int64(n))
 }
 
 type v2WriteBatch struct {
@@ -2394,6 +2465,7 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 		f.v2PendingTailAdvanceFrom = 0
 		f.v2PendingTailAdvanceTo = 0
 		f.v2PublishPending.Store(false)
+		f.updateSizeGaugeLocked()
 	}
 	f.v2Mu.Unlock()
 	if err != nil {

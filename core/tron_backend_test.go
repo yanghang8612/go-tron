@@ -301,6 +301,59 @@ func TestTronBackend_FreezerStatusReportsCountsStageAndStats(t *testing.T) {
 	}
 }
 
+func TestTronBackend_FreezerStatusReportsRealV2TableSizes(t *testing.T) {
+	db := ethrawdb.NewMemoryDatabase()
+	fz, err := rawdbfreezer.NewFreezer(t.TempDir(), "", false, rawdbfreezer.FreezerTableSize, chainfreezer.FreezerTableSet())
+	if err != nil {
+		t.Fatalf("NewFreezer: %v", err)
+	}
+	defer fz.Close()
+
+	if _, err := fz.ModifyAncients(func(op rawdbfreezer.AncientWriteOp) error {
+		for i := uint64(0); i < 4; i++ {
+			if err := op.AppendRaw(rawdb.AncientBlocksTable, i, []byte("block-payload-data")); err != nil {
+				return err
+			}
+			if err := op.AppendRaw(rawdb.AncientTxInfosTable, i, []byte("txinfo-payload-data")); err != nil {
+				return err
+			}
+			if err := op.AppendRaw(rawdb.AncientStateRootsTable, i, make([]byte, 32)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ModifyAncients: %v", err)
+	}
+
+	bc := &BlockChain{
+		db:      db,
+		chaindb: rawdb.NewChainDB(db, fz),
+		stateDB: state.NewDatabase(db),
+	}
+	got, err := (&TronBackend{chain: bc}).FreezerStatus()
+	if err != nil {
+		t.Fatalf("FreezerStatus: %v", err)
+	}
+	if !got.Available || !got.HasFrozen || got.Physical == nil {
+		t.Fatalf("FreezerStatus = %+v, want available frozen physical status", got)
+	}
+	for _, name := range []string{rawdb.AncientBlocksTable, rawdb.AncientTxInfosTable, rawdb.AncientStateRootsTable} {
+		want, err := fz.AncientSize(name)
+		if err != nil || want == 0 {
+			t.Fatalf("AncientSize(%s) = %d, %v", name, want, err)
+		}
+		if got.TableSizesBytes[name] != want {
+			t.Fatalf("TableSizesBytes[%s] = %d, want %d", name, got.TableSizesBytes[name], want)
+		}
+	}
+	for _, tbl := range got.Physical.Tables {
+		if tbl.VisibleSize == 0 || tbl.VisibleSize != got.TableSizesBytes[tbl.Name] {
+			t.Fatalf("Physical.Tables[%s].VisibleSize = %d, want %d", tbl.Name, tbl.VisibleSize, got.TableSizesBytes[tbl.Name])
+		}
+	}
+}
+
 func TestTronBackend_StageStatusReportsPipelineAndVerification(t *testing.T) {
 	db := ethrawdb.NewMemoryDatabase()
 	block := blockchainStartupBlock(11)

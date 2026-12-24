@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ethereum/go-ethereum/metrics"
 )
 
 var testTables = map[string]TableConfig{
@@ -229,7 +231,7 @@ func TestFreezerStatsExposeTailBounds(t *testing.T) {
 		t.Fatalf("table order = %+v, want cmp/raw", stats.Tables)
 	}
 	for _, table := range stats.Tables {
-		if table.Head != N || table.PhysicalTail != 0 || table.HiddenTail != 0 || table.V2Size == 0 {
+		if table.Head != N || table.PhysicalTail != 0 || table.HiddenTail != 0 || table.V2Size == 0 || table.VisibleSize != table.V2Size {
 			t.Fatalf("table before expire = %+v", table)
 		}
 	}
@@ -246,7 +248,7 @@ func TestFreezerStatsExposeTailBounds(t *testing.T) {
 		t.Fatalf("stats after expire = %+v", stats)
 	}
 	for _, table := range stats.Tables {
-		if table.PhysicalTail != split || table.HiddenTail != split || table.V2Size == 0 {
+		if table.PhysicalTail != split || table.HiddenTail != split || table.V2Size == 0 || table.VisibleSize != table.V2Size {
 			t.Fatalf("table after expire = %+v", table)
 		}
 	}
@@ -374,4 +376,105 @@ func TestNewFreezerToleratesEmptyV1StubsAndRejectsNonEmptyV1(t *testing.T) {
 			t.Fatalf("NewFreezer with V1 pending batch marker err = %v, want archive/pre-v1-legacy-cleanup guidance", err)
 		}
 	})
+}
+
+func TestFreezerStatsVisibleSizeAndMetrics(t *testing.T) {
+	if !metrics.Enabled() {
+		metrics.Enable()
+	}
+	ns := "test/freezer_stats_metrics/"
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, ns, false, FreezerTableSize, prunableTestTables)
+	if err != nil {
+		t.Fatalf("NewFreezer: %v", err)
+	}
+	defer f.Close()
+
+	sizeGauge := metrics.GetOrRegisterGauge(ns+"ancient/size", nil)
+	readMeter := metrics.GetOrRegisterMeter(ns+"ancient/read", nil)
+	writeMeter := metrics.GetOrRegisterMeter(ns+"ancient/write", nil)
+	readBefore := readMeter.Snapshot().Count()
+	writeBefore := writeMeter.Snapshot().Count()
+
+	const split = 8
+	const total = 16
+	appendRange := func(from, to uint64) {
+		t.Helper()
+		if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
+			for i := from; i < to; i++ {
+				if err := op.AppendRaw("raw", i, getChunk(64, int(i))); err != nil {
+					return err
+				}
+				if err := op.AppendRaw("cmp", i, getChunk(64, int(i+100))); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("ModifyAncients [%d,%d): %v", from, to, err)
+		}
+	}
+	appendRange(0, split)
+	appendRange(split, total)
+
+	stats, err := f.Stats()
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	var sumVisible uint64
+	for _, tbl := range stats.Tables {
+		if tbl.V2Size == 0 || tbl.VisibleSize != tbl.V2Size {
+			t.Fatalf("table %s VisibleSize=%d V2Size=%d, want equal non-zero", tbl.Name, tbl.VisibleSize, tbl.V2Size)
+		}
+		sumVisible += tbl.VisibleSize
+	}
+	if got := uint64(sizeGauge.Snapshot().Value()); got != sumVisible {
+		t.Fatalf("ancient/size gauge = %d, want %d", got, sumVisible)
+	}
+	if got := writeMeter.Snapshot().Count() - writeBefore; uint64(got) != sumVisible {
+		t.Fatalf("ancient/write meter delta = %d, want %d", got, sumVisible)
+	}
+
+	// Opening an unrelated read-only freezer in the same namespace must not clobber the writable gauge.
+	roEmpty, err := NewFreezer(t.TempDir(), ns, true, FreezerTableSize, prunableTestTables)
+	if err != nil {
+		t.Fatalf("NewFreezer readonly: %v", err)
+	}
+	_ = roEmpty.Close()
+	if got := uint64(sizeGauge.Snapshot().Value()); got != sumVisible {
+		t.Fatalf("readonly NewFreezer clobbered ancient/size gauge: got %d, want %d", got, sumVisible)
+	}
+
+	// Single read and range read both increment ancient/read.
+	if _, err := f.Ancient("raw", 0); err != nil {
+		t.Fatalf("Ancient: %v", err)
+	}
+	if _, err := f.AncientRange("cmp", 0, 4, 4096); err != nil {
+		t.Fatalf("AncientRange: %v", err)
+	}
+	if got := readMeter.Snapshot().Count() - readBefore; got < 64+4*64 {
+		t.Fatalf("ancient/read meter delta = %d, want >= %d", got, 64+4*64)
+	}
+
+	// Expiring a leading V2 segment reduces VisibleSize and ancient/size gauge together.
+	if _, _, removed, err := f.ExpireV2Tail(split); err != nil || removed != 1 {
+		t.Fatalf("ExpireV2Tail(%d) removed=%d err=%v", split, removed, err)
+	}
+	after, err := f.Stats()
+	if err != nil {
+		t.Fatalf("Stats after expire: %v", err)
+	}
+	var sumAfter uint64
+	for _, tbl := range after.Tables {
+		if tbl.V2Size == 0 || tbl.VisibleSize != tbl.V2Size {
+			t.Fatalf("after expire table %s VisibleSize=%d V2Size=%d", tbl.Name, tbl.VisibleSize, tbl.V2Size)
+		}
+		sumAfter += tbl.VisibleSize
+	}
+	if sumAfter >= sumVisible {
+		t.Fatalf("expected total size to shrink after expire: before=%d after=%d", sumVisible, sumAfter)
+	}
+	if got := uint64(sizeGauge.Snapshot().Value()); got != sumAfter {
+		t.Fatalf("ancient/size gauge after expire = %d, want %d", got, sumAfter)
+	}
 }

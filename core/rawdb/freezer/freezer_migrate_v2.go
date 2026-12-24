@@ -1354,6 +1354,7 @@ func (f *Freezer) replaceV2Store(store *v2Store) {
 	if store != nil {
 		f.v2Tail.Store(store.tail)
 	}
+	f.updateSizeGaugeLocked()
 	f.v2Mu.Unlock()
 	if oldStore != nil {
 		_ = oldStore.Close()
@@ -1423,7 +1424,10 @@ func (f *Freezer) installV2ManifestStateIncremental(
 	if err != nil {
 		return err
 	}
-	var oldIndex *TransactionIndexStore
+	var (
+		oldIndex   *TransactionIndexStore
+		addedBytes uint64
+	)
 	f.v2Mu.Lock()
 	store := f.v2
 	if store == nil {
@@ -1445,6 +1449,15 @@ func (f *Freezer) installV2ManifestStateIncremental(
 			err = store.installManifestReaders(manifest, readers)
 		}
 		if err == nil {
+			for _, r := range readers {
+				if r != nil {
+					if r.size > math.MaxUint64-addedBytes {
+						addedBytes = math.MaxUint64
+						break
+					}
+					addedBytes += r.size
+				}
+			}
 			if appendRun != nil || replaceIndex != nil {
 				f.txIndexMu.Lock()
 				if appendRun != nil {
@@ -1459,6 +1472,7 @@ func (f *Freezer) installV2ManifestStateIncremental(
 			if direct {
 				f.head.Store(logicalHead)
 			}
+			f.updateSizeGaugeLocked()
 		}
 	}
 	f.v2Mu.Unlock()
@@ -1466,6 +1480,7 @@ func (f *Freezer) installV2ManifestStateIncremental(
 		closeV2SegmentReaders(readers)
 		return err
 	}
+	f.markWriteBytes(addedBytes)
 	if oldIndex != nil {
 		_ = oldIndex.Close()
 	}

@@ -9868,7 +9868,11 @@ func (b *TronBackend) FreezerStatus() (*jsonrpc.FreezerStatus, error) {
 					Tables:           make([]jsonrpc.FreezerTableStatus, 0, len(stats.Tables)),
 				}
 				for _, table := range stats.Tables {
-					status.TableSizesBytes[table.Name] = table.VisibleSize
+					tableSize := table.VisibleSize
+					if tableSize == 0 && table.V2Size > 0 {
+						tableSize = table.V2Size
+					}
+					status.TableSizesBytes[table.Name] = tableSize
 					status.TableCounts[table.Name] = table.Head
 					status.Physical.Tables = append(status.Physical.Tables, jsonrpc.FreezerTableStatus{
 						Name:         table.Name,
@@ -9877,7 +9881,7 @@ func (b *TronBackend) FreezerStatus() (*jsonrpc.FreezerStatus, error) {
 						HiddenTail:   table.HiddenTail,
 						Prunable:     table.Prunable,
 						NoSnappy:     table.NoSnappy,
-						VisibleSize:  table.VisibleSize,
+						VisibleSize:  tableSize,
 						HiddenSize:   table.HiddenSize,
 					})
 				}
