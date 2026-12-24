@@ -40,10 +40,10 @@ writes to collector-backed loads.
 ## Current Callers
 
 - `snapshots.Manager.RestoreLatest` restores account-latest, account-KV latest,
-  generation, code, commitment root/checkpoint, and commitment branch latest
-  segments through one collector, then loads the final rawdb key stream in
-  physical key order. Use `RestoreLatestWithOptions` to control ETL scratch
-  space.
+  generation, and code latest segments through one collector, then loads the
+  final rawdb key stream in physical key order alongside the verified MuHash3072
+  HEAD, checkpoint, and execution checkpoint. Use `RestoreLatestWithOptions` to
+  control ETL scratch space.
 - `snapshots.Manager.RestoreStateDomainHistory` restores StateDomainChange hot
   rows, inverse indexes, and StateTxRange rows through one collector, then
   loads the final rawdb key stream in physical key order. Use
@@ -157,8 +157,8 @@ zero for every restore `sorted_etl` variant.
 
 Recorded samples:
 
-- [2026-06-10 smoke sample](etl-collector-benchmark-results-2026-06-10.md)
-- [2026-06-10 derived-index smoke sample](etl-derived-index-benchmark-results-2026-06-10.md)
+- [2026-06-10 smoke sample](../archive/dev-logs/etl-collector-benchmark-results-2026-06-10.md)
+- [2026-06-10 derived-index smoke sample](../archive/dev-logs/etl-derived-index-benchmark-results-2026-06-10.md)
 
 ## Usage
 
@@ -259,10 +259,12 @@ gtron snapshot restore \
   --snapshot.etl.tempdir /path/to/fast-scratch \
   --snapshot.etl.buffer 512
 
+# Note: section-bloom requires 2,048-block aligned bounds (from % 2048 == 0,
+# (to + 1) % 2048 == 0); balance-trace starts at block 1.
 gtron snapshot build-derived-indexes \
   --datadir /path/to/datadir \
-  --snapshot.from-block 1 \
-  --snapshot.to-block 1000000 \
+  --snapshot.from-block 2048 \
+  --snapshot.to-block 999423 \
   --snapshot.etl.tempdir /path/to/fast-scratch \
   --snapshot.etl.buffer 512
 ```

@@ -1,15 +1,15 @@
 # TRON 主网近 90 天 BN128 预编译合约（`0x06` / `0x07` / `0x08`）调用全量审计报告
 
 - **审计日期**：2026-12-07（本地数据拉取与文档整理于 2026-12-08）
-- **数据源**：`java-tron-statistics` 主网只读硬链接副本（`gtron` 同步库 + `java-tron` ABI/合约元信息校验，全程只读零停机）
+- **数据源**：主网同步节点只读硬链接副本（`gtron` 同步库 + `java-tron` ABI/合约元信息校验，全程只读零停机）
 - **审计窗口**：近 90 天共 **`2,592,000`** 个主网区块
   - 起始高度：`86,053,328`（`2026-09-08T01:42:54Z`）
   - 截止高度：`88,645,327`（`2026-12-07T02:28:18Z`）
-- **本地原始证据文件**：
-  - 结构化命中清单（CSV）：[`bn128_90d_hits.csv`](evidence/20261207-bn128-90d/bn128_90d_hits.csv)
-  - 结构化命中清单（JSON，含每笔 `bn128_calls` 细粒度 trace）：[`bn128_90d_hits.json`](evidence/20261207-bn128-90d/bn128_90d_hits.json)
-  - 完整 140 笔 trace 与字节码反汇编原始输出：[`resolved_fast.json`](evidence/20261207-bn128-90d/resolved_fast.json)
-  - 目标合约资产与权限快照（2026-12-08 高度 `88,679,426`）：[`target_contract_assets_20261208.json`](evidence/20261207-bn128-90d/target_contract_assets_20261208.json)
+- **本地原始证据文件**（归档于本地证据库，未纳入公开仓库）：
+  - 结构化命中清单（CSV）：`evidence/20261207-bn128-90d/bn128_90d_hits.csv`
+  - 结构化命中清单（JSON，含每笔 `bn128_calls` 细粒度 trace）：`evidence/20261207-bn128-90d/bn128_90d_hits.json`
+  - 完整 140 笔 trace 与字节码反汇编原始输出：`evidence/20261207-bn128-90d/resolved_fast.json`
+  - 目标合约资产与权限快照（2026-12-08 高度 `88,679,426`）：`evidence/20261207-bn128-90d/target_contract_assets_20261208.json`
 
 ---
 

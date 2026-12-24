@@ -9,12 +9,12 @@ gtron currently has (or doesn't have) on the same surface.
 
 | java-tron file | Purpose |
 |---|---|
-| [chainbase/.../common/zksnark/IncrementalMerkleTreeContainer.java](../../../tron/java-tron/chainbase/src/main/java/org/tron/common/zksnark/IncrementalMerkleTreeContainer.java) | The Sapling incremental tree state machine. `append`, `root`, `path`, `size`, `wfcheck`, `nextDepth`, `getMerkleTreeKey`. Fixed `DEPTH = 32`. `EmptyMerkleRoots` builds the per-depth empty cache eagerly via `PedersenHashCapsule.combine`. |
-| [chainbase/.../common/zksnark/MerkleContainer.java](../../../tron/java-tron/chainbase/src/main/java/org/tron/common/zksnark/MerkleContainer.java) | Orchestrator that holds `LAST_TREE` (best) and `CURRENT_TREE` (mutable per-block) under `IncrementalMerkleTreeStore`, plus the root-keyed entries that back `merkleRootExist(anchor)`. `resetCurrentMerkleTree`, `saveCmIntoMerkleTree`, `saveCurrentMerkleTreeAsBestMerkleTree`. |
-| [chainbase/.../capsule/PedersenHashCapsule.java](../../../tron/java-tron/chainbase/src/main/java/org/tron/core/capsule/PedersenHashCapsule.java) | Thin wrapper around `JLibrustzcash.librustzcashMerkleHash` (depth-keyed Pedersen combine) and `librustzcashTreeUncommitted` (the empty-leaf constant). Both call into Rust. |
-| [chainbase/.../capsule/IncrementalMerkleTreeCapsule.java](../../../tron/java-tron/chainbase/src/main/java/org/tron/core/capsule/IncrementalMerkleTreeCapsule.java) | Proto carrier for `ShieldContract.IncrementalMerkleTree` (left, right, parents). Cleared parents become an empty PedersenHash, not removed. |
-| [chainbase/.../core/store/IncrementalMerkleTreeStore.java](../../../tron/java-tron/chainbase/src/main/java/org/tron/core/store/IncrementalMerkleTreeStore.java) | Pebble-backed store: keyed by `LAST_TREE`, `CURRENT_TREE`, or a 32-byte merkle root. |
-| [actuator/.../actuator/ShieldedTransferActuator.java](../../../tron/java-tron/actuator/src/main/java/org/tron/core/actuator/ShieldedTransferActuator.java) | Calls `merkleContainer.merkleRootExist(spend.anchor)` in `validate`, and `merkleContainer.saveCmIntoMerkleTree(currentTree, cm)` for every receive cm in `executeShielded`. Persists the mutated `currentTree` back into the store. |
+| [chainbase/.../common/zksnark/IncrementalMerkleTreeContainer.java](https://github.com/tronprotocol/java-tron/blob/GreatVoyage-v4.8.2.4/chainbase/src/main/java/org/tron/common/zksnark/IncrementalMerkleTreeContainer.java) | The Sapling incremental tree state machine. `append`, `root`, `path`, `size`, `wfcheck`, `nextDepth`, `getMerkleTreeKey`. Fixed `DEPTH = 32`. `EmptyMerkleRoots` builds the per-depth empty cache eagerly via `PedersenHashCapsule.combine`. |
+| [chainbase/.../common/zksnark/MerkleContainer.java](https://github.com/tronprotocol/java-tron/blob/GreatVoyage-v4.8.2.4/chainbase/src/main/java/org/tron/common/zksnark/MerkleContainer.java) | Orchestrator that holds `LAST_TREE` (best) and `CURRENT_TREE` (mutable per-block) under `IncrementalMerkleTreeStore`, plus the root-keyed entries that back `merkleRootExist(anchor)`. `resetCurrentMerkleTree`, `saveCmIntoMerkleTree`, `saveCurrentMerkleTreeAsBestMerkleTree`. |
+| [chainbase/.../capsule/PedersenHashCapsule.java](https://github.com/tronprotocol/java-tron/blob/GreatVoyage-v4.8.2.4/chainbase/src/main/java/org/tron/core/capsule/PedersenHashCapsule.java) | Thin wrapper around `JLibrustzcash.librustzcashMerkleHash` (depth-keyed Pedersen combine) and `librustzcashTreeUncommitted` (the empty-leaf constant). Both call into Rust. |
+| [chainbase/.../capsule/IncrementalMerkleTreeCapsule.java](https://github.com/tronprotocol/java-tron/blob/GreatVoyage-v4.8.2.4/chainbase/src/main/java/org/tron/core/capsule/IncrementalMerkleTreeCapsule.java) | Proto carrier for `ShieldContract.IncrementalMerkleTree` (left, right, parents). Cleared parents become an empty PedersenHash, not removed. |
+| [chainbase/.../core/store/IncrementalMerkleTreeStore.java](https://github.com/tronprotocol/java-tron/blob/GreatVoyage-v4.8.2.4/chainbase/src/main/java/org/tron/core/store/IncrementalMerkleTreeStore.java) | Pebble-backed store: keyed by `LAST_TREE`, `CURRENT_TREE`, or a 32-byte merkle root. |
+| [actuator/.../actuator/ShieldedTransferActuator.java](https://github.com/tronprotocol/java-tron/blob/GreatVoyage-v4.8.2.4/actuator/src/main/java/org/tron/core/actuator/ShieldedTransferActuator.java) | Calls `merkleContainer.merkleRootExist(spend.anchor)` in `validate`, and `merkleContainer.saveCmIntoMerkleTree(currentTree, cm)` for every receive cm in `executeShielded`. Persists the mutated `currentTree` back into the store. |
 | `chainbase/.../core/db/Manager.java::processBlock` | Calls `merkleContainer.resetCurrentMerkleTree()` before tx execution and `merkleContainer.saveCurrentMerkleTreeAsBestMerkleTree(blockNum)` after. |
 
 ## Proto surface (already shared)
@@ -146,7 +146,7 @@ application with the same sentinel error.
 
 java-tron calls `JLibrustzcash.librustzcashMerkleHash`/`librustzcashTreeUncommitted` via the [zksnark-java-sdk](https://github.com/tronprotocol/zksnark-java-sdk) JAR, which bundles a JNI binary (`libzksnarkjni.so` / `.jnilib`) wrapping the Rust `librustzcash` crate. The JNI symbols are not C-ABI callable from CGO — they require a JVM `JNIEnv*`. The Rust crate behind the JNI is **the** source of truth; values must match its output byte-for-byte.
 
-gtron's Makefile defaults to `CGO_ENABLED=0` ([Makefile:11](../../Makefile:11)) so the build runs anywhere without a C toolchain. The Sapling target turns cgo on only for librustzcash and uses go-ethereum's `gofuzz` build tag to keep secp256k1/ecrecover pure Go. Historical options considered:
+gtron's Makefile defaults to `CGO_ENABLED=0` ([Makefile:11](../../Makefile#L11)) so the build runs anywhere without a C toolchain. The Sapling target turns cgo on only for librustzcash and uses go-ethereum's `gofuzz` build tag to keep secp256k1/ecrecover pure Go. Historical options considered:
 
 ### Path A — CGO + librustzcash (exact parity)
 
@@ -250,7 +250,7 @@ historical-block iterator. Not provided by default.
 
 ## Out of scope for this plan
 
-The shielded **proof verification** precompiles (`verifyMintProof` / `verifyTransferProof` / `verifyBurnProof` at addresses `0x01000003`–`0x01000005`) and `shieldedMerkleHash` at `0x01000006` are separate axes that also depend on librustzcash. They currently return java-tron's failure payload ([vm/precompile_tron.go:380–437](../../vm/precompile_tron.go:380)). Wiring them is a follow-on plan, not part of Merkle-root parity.
+The shielded **proof verification** precompiles (`verifyMintProof` / `verifyTransferProof` / `verifyBurnProof` at addresses `0x01000003`–`0x01000005`) and `shieldedMerkleHash` at `0x01000006` are separate axes that also depend on librustzcash. They currently return java-tron's failure payload ([vm/precompile_tron.go:380–437](../../vm/precompile_tron.go#L380)). Wiring them is a follow-on plan, not part of Merkle-root parity.
 
 ## Test vectors
 

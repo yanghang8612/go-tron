@@ -26,14 +26,15 @@ below earned its place in at least one of those.
   the culprit was the interaction of two of them.)
 - **NO → historical parity gap.** Date the block (genesis time + ~3s/block,
   minus maintenance skips), then ask which java-tron release and which
-  Nile proposals were live in that era. Check `docs/dev/fork-gates.md` and
+  Nile proposals were live in that era. Check `docs/compatibility/fork-gates.md` and
   the past-stall write-ups before re-deriving anything.
 
-**Know what CAN drift silently.** TRON blocks commit only per-tx result
-codes (txTrieRoot hashes tx bytes; there is no receipt root, no state root
-java validates). Energy receipts, logs, internal transactions, and all of
-state diverge *invisibly* until some contract's `require` finally flips a
-result code. Corollaries:
+**Know what CAN drift silently.** TRON blocks commit per-tx result codes
+(`txTrieRoot` hashes tx bytes; there is no receipt root, and `AccountStateRoot`
+is only verified when Proposal 25 `ALLOW_ACCOUNT_STATE_ROOT` is active and a
+non-empty root is present). Energy receipts, logs, internal transactions, and
+state can therefore diverge *invisibly* until some contract's `require` finally
+flips a result code. Corollaries:
 
 - The first divergence is almost never at the stall block. Expect the real
   bug hundreds of thousands of blocks earlier.
@@ -43,11 +44,13 @@ result code. Corollaries:
 
 ## 1. Probe kit (no java archive node required)
 
-- **tx0 trick**: if the failing tx is tx 0 of block N, the stalled node's
-  head state (N−1) is the tx's *exact* pre-state. Replaying via
-  `wallet/triggerconstantcontract` with the original (owner, contract,
-  data) is a deterministic re-execution. A revert at rest ⇒ state or
-  semantics, not an insertion race.
+- **tx0 quick triage probe**: if the failing tx is tx 0 of block N, the stalled
+  node's head state (N−1) approximates the tx's pre-state, so calling
+  `wallet/triggerconstantcontract` with the original (owner, contract, data) is
+  a fast initial check. Note that constant calls still differ from full block-N
+  execution (head block number/timestamp instead of block N's, empty witness
+  address, `IsConstantCall=true`, and no block-N TIP-2935 pre-tx write), so
+  treat it as preliminary triage and confirm with a full block-context replay.
 - **Interrogate divergent state with the contract's own view functions**
   via constant calls on the stalled node (e.g. a DEX's `getOrderList`/
   `getReserves` dumped the exact rows that differed from canonical),
@@ -57,7 +60,7 @@ result code. Corollaries:
   logs (`/v1/contracts/{b58}/events?event_name=...`), contract runtime
   code (`getcontractinfo`). It is **NOT** trustworthy for receipt fee
   fields or v1 tx lists on old blocks — for receipts, compare gtron node
-  vs java node directly (see `docs/dev/java-tron-local.md`).
+  vs java node directly (see `docs/compatibility/java-tron-local.md`).
 - hex→base58check: `0x41 || 20 bytes`, checksum `sha256(sha256(x))[:4]`.
 
 ## 2. Localize inside the VM without a tracer
@@ -133,8 +136,8 @@ the commit worker publishes later:
 
 When adding a new exec-time consumer of recently-written data, stage it
 into the buffer at apply time (fork-rewindable for free) — the durable
-copy in `writeBlockMetadataBatch` is not enough under
-`--sync.async-commit`.
+copy in `writeBlockMetadataBatch` is not enough under pipelined async commit
+(enabled by default in v1.0).
 
 ## 4. Fix + validation discipline
 

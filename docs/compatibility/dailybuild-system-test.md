@@ -156,7 +156,7 @@ of the mainnet 6-hour maintenance cycle.
 ## java-tron local patch
 
 The source-level java-tron changes needed by the local harness are captured in
-[`java-tron-dailybuild-local.patch`](./java-tron-dailybuild-local.patch). The
+[`java-tron-dailybuild-local.patch`](../archive/dev-logs/java-tron-dailybuild-local.patch). The
 patch is based on java-tron `develop` at `381d369b43` and contains only local
 harness support:
 

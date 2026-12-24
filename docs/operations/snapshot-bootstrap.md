@@ -59,33 +59,48 @@ GTRON_SNAPSHOT_CATALOG_RETAIN=3
 GTRON_SNAPSHOT_CATALOG_GRACE=24h
 ```
 
-`deploy/systemd/gtron.service` reads that optional environment file. When the
-runtime cold lifecycle changes `manifest.json`, publication first copies its
-exact bytes to a generation/checksum-qualified immutable manifest, verifies all
-active segment formats and checksums, and only then atomically switches
+`deploy/systemd/gtron.service` reads that optional environment file. Enabling
+`--snapshot.serve` requires `--snapshot.catalog-signing-key-file` on a `snap`
+or `archive` node with history enabled. When the runtime cold lifecycle changes
+`manifest.json`, publication first copies its exact bytes to a
+generation/checksum-qualified immutable manifest, verifies all active segment
+formats and checksums, and only then atomically switches
 `snapshot-catalog.json`. A downloader that already read the previous catalog
 continues using its immutable manifest and segment lease even while newer cold
 build, merge, and prune passes run.
 
+> **Important (bootstrap completeness)**: The runtime cold lifecycle does
+> **not** automatically build `chain-freezer` snapshot segments
+> (`ChainFreezerBuild` is not wired in the online loop). A runtime-signed
+> catalog therefore contains state/history segments only unless you also build
+> and publish `chain-freezer` segments offline with `gtron snapshot build-freezer`
+> (covering genesis `#0`, the latest-state cut, and the 65,536-block TAPOS
+> window) followed by `gtron snapshot publish-catalog --snapshot.signing-key-file ...`.
+> Always validate a new catalog with an independent `snapshot restore` drill
+> before advertising it for fresh-node bootstrap.
+
 History entries in the manifest carry `aggregationSteps`. Each newly built
-history/accessor/index trio starts at one logical step. A base step ends at the
-first complete block reaching 390,625 txNums or at 5,000 blocks, whichever
-comes first; a block is never split. Background compaction uses Erigon-style
-power-of-two alignment and copies the summed step count to the replacement
-trio. The default 256-step cap makes completed large files immutable while
-newer tail files continue to merge geometrically. Transaction-number ranges
-remain the read/coverage coordinates rather than an assumption that every
-block has the same transaction density.
+key-clustered V7 `.seg` (`gtkcseg1`) and self-indexed V13 `.kv` (`gtsdckv1`)
+pair starts at one logical step (no standalone `.idx` file is emitted in v1.0).
+A base step ends at the first complete block reaching 390,625 txNums or at
+5,000 blocks, whichever comes first; a block is never split. Background
+compaction uses Erigon-style power-of-two alignment and copies the summed step
+count to the replacement pair. The default **1,024-step** compaction cap makes
+completed large files immutable while newer tail files continue to merge
+geometrically (with a 256-segment step-1 backlog priority threshold).
+Transaction-number ranges remain the read/coverage coordinates rather than an
+assumption that every block has the same transaction density.
 
 The built-in listener serves only `snapshot-catalog.json`, immutable published
 manifests, and segment paths leased by those manifests. It rejects directory
 listings, mutable `manifest.json`, temporary files, and unrelated files. GET,
 HEAD, ETag, and HTTP Range are supported; Range is what lets checksum-bound
 `.part` downloads resume. `deploy/nginx/tron-gateway.conf` exposes the loopback
-listener at `/snapshots/`, so the matching bootstrap base URL is:
+listener at `/snapshots/`, so the matching bootstrap base URL for that Nginx
+template is:
 
 ```bash
-export GTRON_SNAPSHOT_URL=https://snapshots.example.org/go-tron/mainnet/latest
+export GTRON_SNAPSHOT_URL=https://snapshots.example.org/snapshots
 ```
 
 Expired immutable manifests are removed before the retired-segment pass. A
@@ -148,10 +163,9 @@ ln -s /cold/gtron/trace "$SNAPSHOT_ROOT/trace"
 ln -s /cold/gtron/log "$SNAPSHOT_ROOT/log"
 ```
 
-- Keep `manifest.json`, `snapshot-catalog.json`, `published/manifests/`,
-  `latest/`, and `commitment/`
-  on the fast snapshot root. `latest/` and `commitment/` participate in normal
-  state reads and runtime rebuilds.
+- Keep `manifest.json`, `snapshot-catalog.json`, `published/manifests/`, and
+  `latest/` on the fast snapshot root (`latest/` participates in normal state
+  reads and snapshot restores).
 - `history/` contains archive state-history segments and their accessors;
   `chain/` contains freezer and chain-index segments; `trace/` contains balance
   trace segments; `log/` contains event-log and section-bloom segments. These
@@ -164,36 +178,45 @@ ln -s /cold/gtron/log "$SNAPSHOT_ROOT/log"
 
 Do not move individual segment files after manifest publication. Move or mount
 the complete family directory, preserve the relative paths recorded in the
-manifest, and use the same `--snapshot.dir` for the node, snapshot commands,
-and DB maintenance commands. `--snapshot.reset` removes the entire configured
-snapshot root, so never point it at a shared capacity volume containing another
-node's segments.
+manifest, and pass the same `--snapshot.dir "$SNAPSHOT_ROOT"` to the node,
+snapshot commands, and DB maintenance commands. `--snapshot.reset` removes all
+entries inside the configured snapshot root except the lock file — including
+any family symlinks and resumable `.part` files (external link targets are left
+untouched, but subsequent fetches recreate plain directories on the fast root).
+**Never pass `--snapshot.reset` after setting up a symlinked tiered layout or
+when resuming an interrupted download**, and never point it at a shared capacity
+volume containing another node's segments.
 
 ## Fetch Then Restore
 
-For a fresh datadir where you want to inspect the downloaded files first:
+For a fresh datadir using a default (non-symlinked) snapshot root where you want
+to inspect downloaded files first:
 
 ```bash
+# Omit --snapshot.reset when using symlinked tiered storage or resuming partial downloads.
 gtron snapshot fetch \
   --datadir /path/to/datadir \
-  --snapshot.reset \
+  --snapshot.dir /path/to/datadir/gtron/state-snapshots \
   --snapshot.fetch.concurrency 8
 
 gtron snapshot verify \
-  --datadir /path/to/datadir
+  --datadir /path/to/datadir \
+  --snapshot.dir /path/to/datadir/gtron/state-snapshots
 
 gtron snapshot restore \
   --datadir /path/to/datadir \
+  --snapshot.dir /path/to/datadir/gtron/state-snapshots \
   --snapshot.etl.tempdir /path/to/fast/tmp
 ```
 
-`snapshot restore` refuses non-genesis datadirs and non-empty freezer tables. It
-also preflights the signed manifest's chain-freezer segments against the current
-ancient heads before restoring latest state or history, so a non-contiguous
-freezer range fails before hot state is written. After that it restores state
-domains and state-domain history, installs chain-freezer rows, verifies the
-canonical boundary block, then advances canonical Headers/Bodies/Execution/
-Commitment/Finish stages only after chain data proves the boundary hash.
+`snapshot restore` refuses non-genesis datadirs and non-empty freezer tables.
+Before writing state, it preflights chain-freezer segments against the local
+ancient head (windowed restore allows configured gaps below the restore window,
+and a catalog missing chain-freezer segments entirely fails during chain
+verification, leaving a restore-in-progress marker). After restoring state
+domains, state-domain history, and chain-freezer rows, it verifies the
+canonical boundary block and TAPOS window before advancing canonical
+Headers/Bodies/Execution/Commitment/Finish stages.
 
 ## Optional Archive Trace Sidecars
 
@@ -231,19 +254,23 @@ gtron snapshot build-balance-traces \
   --snapshot.to-block 12345678 \
   --snapshot.etl.tempdir /path/to/fast/tmp
 
+# Section-bloom segments require full 2,048-block section boundaries:
+# fromBlock % 2048 == 0 and (toBlock + 1) % 2048 == 0 (e.g. 2048..4095 or 0..12345343).
 gtron snapshot build-section-blooms \
   --datadir /path/to/datadir \
   --snapshot.dir /path/to/datadir/gtron/state-snapshots \
-  --snapshot.from-block 1 \
-  --snapshot.to-block 12345678 \
+  --snapshot.from-block 0 \
+  --snapshot.to-block 12345343 \
   --snapshot.etl.tempdir /path/to/fast/tmp
 
-# Equivalent one-pass manifest integration for both derived sidecars.
+# One-pass manifest integration for balance-trace, section-bloom, and event-log
+# sidecars (balance-trace starts at block 1, while section-bloom enforces
+# 2,048-block alignment; use single-dataset commands when bounds differ).
 gtron snapshot build-derived-indexes \
   --datadir /path/to/datadir \
   --snapshot.dir /path/to/datadir/gtron/state-snapshots \
-  --snapshot.from-block 1 \
-  --snapshot.to-block 12345678 \
+  --snapshot.from-block 2048 \
+  --snapshot.to-block 12345343 \
   --snapshot.etl.tempdir /path/to/fast/tmp
 
 gtron snapshot publish-catalog \
@@ -305,9 +332,11 @@ only one sidecar needs to be refreshed. Event-log builds advance the
 covered by a continuous block-1 prefix of `event-log` segments and matching
 `event-log-index` sidecars. Snapshot restore/bootstrap derives the same stage
 from verified manifest indexed event-log coverage, combining adjacent index
-sidecars into one continuous block-1 boundary. Minimal-mode freezer tail pruning
-verifies that stage and continuous cold chain-freezer, chain-index, and indexed
-event-log coverage before hiding or reclaiming non-genesis local freezer rows.
+sidecars into one continuous block-1 boundary. Minimal-mode `StageSnapshotChainFreezerTailPrune` checks that stage and
+continuous cold chain-freezer, chain-index, and indexed event-log coverage.
+Separately, runtime rolling block expiry (`StageChainBlockExpiry` in `full` and
+`minimal` modes) permanently deletes old blocks, receipts, and tx-indexes
+outside the configured retention window **without requiring cold copies**.
 When a `chain-freezer-accessor` sidecar is present, cold chain-freezer coverage
 also verifies its offsets against the freezer segment contents. Event-log
 coverage starts at block 1; genesis-only tail movement remains guarded by the
@@ -377,10 +406,10 @@ For a fresh node, bootstrap and continue directly into normal P2P sync in one
 process:
 
 ```bash
+# Omit --snapshot.reset when using a symlinked tiered snapshot layout.
 gtron \
   --datadir /path/to/datadir \
   --snapshot.bootstrap \
-  --snapshot.reset \
   --snapshot.fetch.concurrency 8
 ```
 
@@ -391,12 +420,9 @@ from the installed canonical boundary and normal sync imports the recent tail.
 
 The equivalent two-process operator flow remains available:
 
-For the normal operator path:
-
 ```bash
 gtron snapshot bootstrap \
   --datadir /path/to/datadir \
-  --snapshot.reset \
   --snapshot.fetch.concurrency 8
 ```
 
@@ -415,12 +441,19 @@ data.
 
 ## Safety Notes
 
-- Use `--snapshot.reset` only for the snapshot directory, not for chain data.
-  The command deletes the local snapshot directory before fetching the current
-  remote catalog, including any resumable partial files.
-- Keep `archive` mode for RPC providers that need full historical state APIs.
-  `full`, `snap`, `blocks`, and `minimal` may prune hot rows once verified cold
-  coverage exists.
+- Use `--snapshot.reset` only on a clean, non-symlinked snapshot directory (never
+  for chain data, never after configuring symlinked tiered storage, and never
+  when resuming an interrupted download). It removes all entries inside
+  `--snapshot.dir` except the lock file.
+- Understand per-mode deletion guarantees before selecting `--prune.mode`:
+  - **`full` / `minimal`**: permanently expire old blocks, receipts, tx-indexes,
+    and hot state history past the retention window **without requiring cold
+    snapshot coverage**.
+  - **`blocks`**: retains all blocks in Ancient V2, but deletes hot state
+    history past the retention window without requiring cold state snapshots.
+  - **`snap` / `archive`**: retain all blocks and **only** prune hot state
+    history after verified cold snapshot coverage exists (retaining full
+    historical query capability across cold + hot tiers).
 - If the catalog carries `forkConfigHash`, pass the matching
   `--snapshot.fork-config-hash sha256:<hex>` so a snapshot built for another
   fork configuration cannot install.

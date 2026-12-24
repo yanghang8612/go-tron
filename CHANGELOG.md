@@ -6,6 +6,57 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [Unreleased]
+
+---
+
+## [v1.0.0-rc.1] - 2026-12-24
+
+First `v1.0.0` release candidate of `go-tron` (`gtron`), locking v1.0 storage formats and CLI defaults after 260+ commits since `v0.9.0-rc.2` (full-stack dual-audit hardening, Stage A–E lossless storage compression, archive/trace API expansion, and legacy cleanup, verified on live mainnet tip `#89,138,850+`).
+
+### Breaking Changes (v1.0 Storage & CLI Contract)
+
+- **Locked Pure v1.0 Storage Formats (No Pre-v1.0 Legacy Writers/Readers)**:
+  - Locked cold state history to key-clustered **V7 (`gtkcseg1`) + self-indexed V13 (`gtsdckv1`)** (zero standalone `.idx` files), cold routing to **Compact Routing V2/V3** (`GTSTRT02` / `GTAUXR02` storage & aux V2 + `GTACRT03` account V3), cold event logs to txDict-free **V8 (`gtevlg8`, internal V5 lookup `gtevli5`)** paired 1:1 with **Index V3 (`gtevlx3`, V4 address lookup + Topic Bloom V1)**, ancient storage to **Pure Freezer V2** (removing mutable Freezer V1 flat tables and codec-1 writes), and ancient tx-index to **V4** (48-bit Elias-Fano).
+  - Removed pre-MuHash branch commitment, hot posting V3, `StateAccountV2` aliases, overlay V1 upgrades, and the unwired `history_staging` runtime mover/CLI. Existing MuHash `compact-v3` / manifest v4 datadirs with pre-v1.0 segment formats fail closed with actionable guidance referencing git tag `archive/pre-v1-legacy-cleanup` (older pre-MuHash or `compact-v2` / manifest v3 datadirs require fresh sync or compatible snapshot bootstrap).
+- **Deterministic Serial Execution Only & Simplified v1.0 Defaults**:
+  - Permanently removed the speculative/parallel execution stack (`--exec.parallel-transfers`, `--exec.parallel-vm`, `--exec.shadow-sample`), `TransactionAccessRecorder`/`TransactionWriteSet` hooks, and one-off mainnet legacy repairs.
+  - Locked v1.0 production defaults on (pipelined `--sync.async-commit` with default pipeline depth `4`, history capture, hot changeset dedup, background event-log compaction, posting/range pruning), calibrated out-of-the-box node defaults (`--db.cache` `4096` MiB and `--db.handles` `4096` auto-clamped to `RLIMIT_NOFILE/2` on mainnet/testnet while preserving lightweight `256` MiB / `500` handles / `64` MiB memtable defaults in `--dev` and offline maintenance subcommands, `--log.file.max-size` `200` MiB × `10` backups, and `MALLOC_ARENA_MAX=4` in `Dockerfile`), and moved retired flags to hidden transition shims in `cmd/gtron/deprecated_flags.go` (rejecting unsafe overrides and retired maintenance-hold environment variables before DB open).
+
+### Added
+
+- **Parity/Erigon `trace_*` API & Expanded Debug Tracing**:
+  - Added `trace_transaction`, `trace_block`, and `trace_call` alongside `flatCallTracer`, `blockOverrides`, EIP-1898 `blockHash` snapshot pinning, and intra-block `AsOf(txNum)` per-tx state tracing (with pre-tx replay fallback and pinned ChainDB cold `EventLogReader` binding for Ancient V2 receipt log hydration).
+- **TRON Historical Archive HTTP Namespace (`/walletarchive/*`)**:
+  - Added **47** `/walletarchive/*` routes (including `/walletarchive/getcontractinfo` and `/walletarchive/getmemofee`) with a dedicated rate-limit namespace (`OnArchiveServlet`) and batched deep-history KV reconstruction for assets, witnesses, proposals, exchanges, dynamic properties, and directional delegations.
+- **Fine-Grained Prune Controls & Contract Storage Slot Preimages**:
+  - Added `--prune.distance.blocks` and `--prune.distance.history` CLI overrides and opt-in contract storage slot preimage recording (`--state.storage-preimages`, `sp1-` rawdb prefix, zero overhead when disabled).
+- **HTTP/RPC/gRPC Security, Bind & Observability Knobs**:
+  - Added `--http.addr`, `--jsonrpc.addr`, `--grpc.addr`, port-0 server disable, shared CORS + WebSocket Origin validation (`--http.corsdomain`, `--rpc.corsdomain`), HTTP write timeout (`--http.write-timeout`), entry-anchored JSON-RPC request timeout budgets (`--rpc.timeout`), configurable `--rpc.logs.max-addresses`, `--rpc.max-filters`, `--rpc.max-filter-items`, and `--rpc.ws.{max-conns,max-subs-per-conn,ping-interval}`, plus bounded-cardinality per-route Prometheus latency summaries (`_count` + quantiles via go-ethereum metrics) for TRON HTTP and gRPC.
+- **Pebble Compression Inspection & Offline L6 Recompression**:
+  - Added `gtron db inspect-pebble-compression` and `gtron db compact-l6`.
+
+### Performance & Storage Compression
+
+- **Stage A–E Lossless Mainnet Storage Compression**:
+  - Pebble 16 KiB cold SSTables (`chaindata` L5 Zstd / L6 `ZstdBetterCompression`; `history` uncompressed L0–L5 / L6 `ZstdBetterCompression`), bounded shared Zstd encoder memory (256 KiB window, `lowMem`, `[2,16]` concurrency — eliminating ~614 MiB idle heap on 16-core hosts), and fixed CLOCK-Pro over-sharding.
+  - Key-clustered cold state history V7+V13 (zero `.idx`), Compact Routing V2/V3 (storage/aux V2 `GTSTRT02`/`GTAUXR02` + account V3 `GTACRT03`), 48-bit Elias-Fano `tx-index` V4, and txDict-free Event-Log V8 with on-demand `ancient/v2/bodies` hydration and background verification prewarm eliminating cold-open latency spikes.
+- **Execution, Sync, MuHash & Archive Hot Paths**:
+  - Added **AMD64 BMI2/ADX assembly MuHash3072** multiplication and `SinglePassCommit` domain change staging.
+  - Raised Pebble `GetCursor` limit to 128 tables, pooled flush/changeset/kvDirty buffers, added 2-gen `cleanAccountCache`/permission/reward-cycle caches, TAPOS ring optimization, sharded auxiliary KV routing (initially `GTAUXR01`, subsequently locked into Compact Routing V2 `GTAUXR02`), V13 cached lazy prefix + batched hot posting lookups, and shallow-copy compact `tx_infos` / zero-map streaming TRON JSON encoding.
+  - Eliminated rate-limiter `RWMutex` contention via `sync.Map` + lock-free MRU IP fast path and cached immutable head `DynamicProperties` snapshots.
+
+### Fixed
+
+- **Full-Stack 9-Subsystem Dual-Audit Hardening**:
+  - Completed comprehensive multi-round cross-audits across `vm`/`actuator`/`zksnark`, `core`/`txpool`/`producer`, `core/state`/`pruning`, `core/rawdb`/`freezer`, `snapshots`, `p2p`/`node`, `net`/`sync`/`pbft`, `internal/tronapi`/`grpcapi`/`jsonrpc`/`ratelimit`, and `cmd/gtron`/`db-compare`, closing crash-recovery `fsync` barriers, tombstone/rollback/reorg races, V2 freezer fencing & alignment bridges, verification cache v2 magic checks, destructive prune safety, and Java wire/JSON/BigDecimal/charset edge cases.
+- **Pure-V2 Freezer Observability & Alerts**:
+  - Wired `r.v2Errors` (`chain_freezer_v2_errors` gauge backing `GtronFreezerV2Errors`) on non-shutdown V2 `OnePass` failures (without double-counting specialized `txIndexErrors` or `blockExpiryErrors`), alongside pure-V2 `VisibleSize` and `ancient/{read,write,size}` metrics.
+- **CLI & CI Devnet Parity**:
+  - Updated `cmd/txsign` to preserve `raw_data` and `visible` verbatim via `json.RawMessage` (avoiding 64-bit integer precision loss and satisfying strict Java/Go `/wallet/broadcasttransaction` validation in end-to-end devnet system tests), hardened `scripts/system_test_flows.sh` (block-1 readiness wait, printable-ASCII TRC10 name, future `start_time` margin, plain-ASCII/hex `asset_issued_ID` encoding, and 12s WS receive timeout), and aligned `core/freezer` tests to pure-V2 `VisibleSize == V2Size`.
+
+---
+
 ## [v0.9.0-rc.2] - 2026-12-09
 
 Second public release candidate of `go-tron` (`gtron`), completing Erigon 3.5 storage/RPC/tracing parity waves, zero-replay windowed snapshot bootstrap, TVM/StateDB/sync hot-path performance optimizations, and concurrency/stage-boundary hardening verified on live mainnet tip (`#88,704,000+`).

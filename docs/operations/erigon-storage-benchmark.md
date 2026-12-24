@@ -8,6 +8,16 @@ can be graphed over multiple samples and machines.
 
 ## Producer Profile
 
+> **v1.0 Pure Ancient V2 & Retention Guardrail Note**: Direct V2 publishes
+> immutable segments on **65,536-block** boundaries, `section-bloom` requires
+> 2,048-block aligned ranges (`fromBlock % 2048 == 0`, `(toBlock + 1) % 2048 == 0`),
+> and `--history-window` enforces minimum retention bounds (`>= 256` for
+> `blocks`, `>= 65,536` for block-expiring `minimal` unless
+> `--prune.distance.blocks` is set independently). Treat a short 120-block run
+> as a fast hot-storage smoke profile; full cold-freezer, derived-index, and
+> signed-prune acceptance drills require a chain with frozen V2 segments and
+> valid retention windows.
+
 Run one dev witness per prune mode and measure time to a target height plus
 datadir size split by hot Pebble, ancient freezer, and state snapshots:
 
@@ -139,28 +149,32 @@ can be signed in a follow-up drill. It does not sign catalogs or mark
 lookup-prune progress by itself; it is a measurement step, not a production
 prune workflow.
 
-`--build-derived-indexes` starts the producer with `--history.enabled`, then
-runs `gtron snapshot build-derived-indexes` after stopping it. The build uses
-the same post-freezer-margin boundary as the cold freezer build and publishes
-balance-trace, section-bloom, event-log, and event-log-index sidecars into the
-snapshot manifest. Use this option to measure the ETL-backed derived-index
-builders and to generate indexed log coverage before minimal-mode prune drills.
+`--build-derived-indexes` runs `gtron snapshot build-derived-indexes` after
+stopping each producer (history capture is enabled by default in v1.0). The
+build uses the same post-freezer-margin boundary as the cold freezer build and
+publishes balance-trace, section-bloom, event-log, and event-log-index sidecars
+into the snapshot manifest. Use this option to measure the ETL-backed
+derived-index builders and to generate indexed log coverage before minimal-mode
+prune drills.
 After the build, the harness runs `gtron snapshot event-log-index-stats` and
 records address/topic key counts, postings, average postings per key in milli
 units, worst-case postings per key, and single- versus multi-segment key
-counts for the event-log-index sidecars. These counters are the first profiling
-signal for whether the sorted sidecar is selective enough or needs a
-recsplit-style accessor.
+counts for the event-log-index sidecars. Note that in v1.0 Event-Log Index V3
+(`gtevlx3`), addresses use V4 per-segment lookup and topics use split-block
+Blooms (synthesizing `AveragePostingsPerKeyMilli=1000` / `MaxPostingsPerKey=1`
+for non-empty topic sets), so measure real lookup selectivity via candidate
+segment counts and filter hit rates rather than those synthesized counters
+alone.
 The Nile sampler records the same `eventLogIndex*` counters when
 `scripts/dev/nile_sync_sample.sh` runs with `--event-log-index-stats`. It also
 sets `derivedIndexToBlock` from the event-log-index coverage end so production
 soak evidence can be checked against the same lookup-selectivity and
 minimal-mode tail-prune coverage rules as benchmark artifacts.
 
-Cold state-domain history payload segments are always block-compressed when
-the producer lifecycle emits them. The v4 history `.kv` companion remains raw:
-it is a fixed-width random-read hash table plus owner/domain prefix groups, and
-compressing it adds zstd expansion to archive point lookups.
+Cold state-domain history payload segments use key-clustered V7 (`gtkcseg1`)
+block compression paired with self-indexed V13 (`gtsdckv1`) accessors (zero
+standalone `.idx` files) and Compact Routing V2/V3 (`GTSTRT02` / `GTAUXR02` /
+`GTACRT03`).
 
 New latest-state records in cold snapshot segments use per-value Snappy
 compression when it reduces their size. Compression is part of the current
@@ -173,8 +187,10 @@ build retires the old sidecar for normal retired-file reclamation.
 
 ## Signed Cold Prune Drill
 
-Run the producer profile with `--signed-cold-prune` to exercise the minimum
-operator prune workflow in one sample:
+For a chain that has crossed at least one 65,536-block Ancient V2 segment
+boundary (with valid retention windows — `>= 256` for `blocks`, `>= 65,536`
+for block-expiring `minimal`), run the producer profile with
+`--signed-cold-prune` to exercise the signed cold lookup-prune workflow:
 
 ```bash
 scripts/dev/storage_benchmark.sh \
@@ -246,18 +262,12 @@ segment files. The JSON row reports `retiredPruneRan=true` plus the retired
 segment count, deleted/missing file count, active-file skips, and reclaimed
 bytes through the `retiredPrune*` fields.
 
-After the drill, `gtron db freezer-status --datadir <dir>` prints the local
-freezer head/tail plus per-table physical tail, hidden tail, shard IDs, and
-visible/hidden sizes. The header also includes `repairApplied`,
-`repairTargetHead`, `repairTargetTail`, and `repairRecordedAt`; if any
-`Freezer repair table` rows appear, preserve them with the benchmark artifacts
-because the freezer had to truncate table bounds on open before serving the
-status view. The same repair record is persisted in the freezer directory as
-`repair.json`, so a later readonly status sample can still surface the last
-automatic repair. When the debug server is enabled, `/debug/metrics?prefix=ancient/repair/`
-also exposes `ancient/repair/applied`, `tables`, `target/head`, `target/tail`,
-`recorded`, and `events` for alert sampling. Capture this alongside the JSONL
-row when validating minimal-mode physical shard reclamation.
+After the drill, `gtron db freezer-status --datadir <dir>` prints the pure
+Ancient V2 freezer head, tail (`V2Tail`), coverage (`V2Coverage`), and table
+sizes (`V2Size` / `VisibleSize`). Legacy Freezer V1 `repair.json`, mutable V1
+physical shards, hidden tails, and `ancient/repair/*` metrics were removed in
+v1.0; validate block-expiry reclamation via `chain_freezer_block_expiry_*`
+metrics (`tail`, `blocks_expired`, `segments_removed`) and `gtron_freezerStatus`.
 
 For long-running sync/freezer drills, also scrape
 `/debug/metrics?prefix=chain/freezer/`. The runner exports the visible frozen
@@ -368,7 +378,7 @@ archive/full/minimal sync runs can be compared by the actual interval growth
 source while keeping `snapshotBytes` as the full snapshot directory size. The
 `interval*ToHotGrowthRatio` fields compare positive cold/archive/index growth
 against positive Pebble hot-store growth for the same sample interval. Run it with
-`--sync-log-file` to fold the latest `Imported chain segment` stage planner,
+`--sync-log-file` to fold the latest `Imported blocks` / `Sync import diagnostics` stage planner,
 execution-plan, slow-phase, state-mutation, and peer fields into the JSONL row.
 Each row also includes `soakHealthStatus`, `soakHealthIssues`, and
 `soakPrimaryBottleneck*` fields so long Nile runs can be filtered directly for
@@ -425,18 +435,20 @@ transaction hash selected from that block.
 
 ## Interpreting Results
 
-- `full`: should keep recent hot state/history and use local freezer for old
-  chain data.
-- `blocks`: should preserve complete local chain-freezer history while allowing
-  state/history and hot lookup pruning once cold coverage exists.
-- `minimal`: should be evaluated with `--signed-cold-prune` after verified
-  cold chain-freezer, chain-index, and indexed event-log coverage exists; the
-  drill reports lookup-prune coverage and the restart-time tail-prune boundary.
-- `snap`: should prune hot history only after immutable state-domain snapshot
-  coverage exists, making it the evidence path for snapshot-assisted state
-  compaction.
-- `archive`: should retain all temporal state rows and is expected to consume
-  more hot storage.
+- `full`: expires hot state history and old Ancient V2 blocks/receipts/tx-indexes
+  beyond the 262,144-block window without requiring cold snapshot copies.
+- `blocks`: preserves complete local Ancient V2 block history while expiring
+  hot state history beyond the 262,144-block window without requiring cold state
+  snapshots.
+- `minimal`: expires hot state history and old blocks beyond the 65,536-block
+  TAPOS window without requiring cold copies (and when signed cold coverage
+  exists, also supports cold lookup-prune verification drills).
+- `snap`: retains all blocks and prunes hot state history only after immutable
+  cold state-domain snapshot coverage exists, making it the recommended
+  production archive and snapshot-seeding profile.
+- `archive`: retains all blocks and prunes hot state history only after verified
+  cold snapshot coverage exists (deferring cold builds during far-behind catch-up,
+  or retaining all hot history when cold snapshotting is disabled).
 
 For production acceptance, collect at least:
 
@@ -620,4 +632,4 @@ It also applies any project-specific numeric `--min`/`--max` thresholds.
 
 Recorded samples:
 
-- [2026-06-10 smoke sample](erigon-storage-benchmark-results-2026-06-10.md)
+- [2026-06-10 smoke sample](../archive/dev-logs/erigon-storage-benchmark-results-2026-06-10.md)

@@ -2,7 +2,7 @@
 
 The harness replays pre-captured java-tron mainnet blocks through go-tron's
 `core.ProcessBlock` and flags state divergences at field granularity. Design:
-[`../superpowers/specs/2026-04-17-m0-double-prime-conformance-replay-design.md`](../superpowers/specs/2026-04-17-m0-double-prime-conformance-replay-design.md).
+[`../archive/specs/2026-04-17-m0-double-prime-conformance-replay-design.md`](../archive/specs/2026-04-17-m0-double-prime-conformance-replay-design.md).
 
 ## Phases
 

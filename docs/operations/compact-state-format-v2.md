@@ -72,9 +72,16 @@ scan from genesis.
 
 ## MuHash and incompatibility boundary
 
-- Scheme: `state-flat-latest-muhash3072-compact-v2`.
-- HEAD version and element codec version: 2; element and delta domains change.
-- Snapshot manifest version: 3; latest binary segment version: 2.
+> **v1.0 Update Note**: This document preserves the original `compact-v2`
+> encoding analysis and census measurements. Current v1.0 code has advanced the
+> active schema to `state-flat-latest-muhash3072-compact-v3` (HEAD/element
+> version `3`, snapshot manifest version `4`, latest binary segment version `3`);
+> see [muhash-snapshot-restore.md](muhash-snapshot-restore.md).
+
+- Historical v2 baseline recorded below:
+  - Scheme: `state-flat-latest-muhash3072-compact-v2`.
+  - HEAD version and element codec version: 2; element and delta domains change.
+  - Snapshot manifest version: 3; latest binary segment version: 2.
 
 MuHash covers the exact new physical source rows, including inactive generations.
 A shorter namespace can overlap a raw 32-byte trie hash. Such keys cannot be
@@ -125,8 +132,9 @@ change-point rows, both at 14 allocations per query. This verifies the native
 reverse-seek path rather than an O(number-of-heights) scan; it is not an online
 end-to-end latency or sync-speed measurement.
 
-Validation evidence is retained under
-[evidence/20261019-compact-state-format](evidence/20261019-compact-state-format/validation.json).
+Validation evidence is retained locally under
+`evidence/20261019-compact-state-format/validation.json` *(excluded from the
+public repository)*.
 The full Go 1.25.5 run passed 61 packages; targeted race, vet, Sapling build and
 native Shielded lifecycle checks also passed. An initial Go 1.27 run had one
 async-retry timing assertion fail; its unchanged test passed 10 repetitions and

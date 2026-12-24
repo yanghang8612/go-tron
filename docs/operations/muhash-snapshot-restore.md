@@ -1,14 +1,18 @@
 # MuHash latest-state snapshots
 
-The local latest-state commitment scheme is `state-flat-latest-muhash3072-compact-v2`.
+The local latest-state commitment scheme is `state-flat-latest-muhash3072-compact-v3`
+(HEAD version `3`, element codec version `3`, snapshot manifest version `4`,
+latest binary segment version `3`).
 It does not replace Java/TRON's account-state trie root or any wire/consensus field.
-This release starts from genesis in a fresh database. Older state databases and
-snapshot manifests are rejected; there is no migration or compatibility mode.
-The current compact representation is documented in [compact-state-format-v2.md](compact-state-format-v2.md).
+This release starts from genesis in a fresh database (or restores from a
+compatible manifest-v4 / `compact-v3` snapshot). Older pre-MuHash or
+`compact-v2` / manifest-v3 databases and manifests are rejected with no in-place
+migration; for legacy representation background see [compact-state-format-v2.md](compact-state-format-v2.md).
 
 ## Snapshot cuts
 
-Manifest version 3 identifies the element codec and commitment scheme. Only the
+Manifest version `4` identifies the `compact-v3` element codec and commitment
+scheme (`ElementVersion: 3`, `LatestBinarySegmentVersion: 3`). Only the
 current HEAD and actual snapshot cuts retain the complete normalized 384-byte
 MuHash state; historical per-block checkpoints retain identity and digest only.
 Every physical account-latest, generation and KV-latest row is included, including
@@ -19,8 +23,11 @@ including immutable block-buffer layers. It does not force un-solid layers to
 disk. Source families, complete HEAD, root and execution checkpoint use that same
 view. The view lease stays alive through materialization, then closes. Publication
 waits for solid height >= N and verifies N's canonical hash without chasing a new
-head or rebuilding its source. The 40,000-block idle cadence remains; deep sync
-continues history freezing without full latest-state snapshots.
+head or rebuilding its source. Periodic automatic latest-state builds default to
+a 40,000-block cadence **only** when `--snapshot.catalog-signing-key-file` is
+configured (otherwise disabled by default unless `--snapshot.latest-build-blocks`
+is explicitly set); deep sync continues history freezing without full latest-state
+snapshots.
 
 `LatestStateTxNum` is the actual latest cut T. It is independent of historical
 `VisibleTxEnd`: later history-only publication and merging preserve T and its

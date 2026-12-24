@@ -1,7 +1,7 @@
 # Chain freezer accessor audit (slice 2)
 
-**Spec:** [2026-05-19-chain-freezer-design.md](../superpowers/specs/2026-05-19-chain-freezer-design.md)
-**Plan:** [2026-05-19-chain-freezer.md](../superpowers/plans/2026-05-19-chain-freezer.md)
+**Spec:** [2026-05-19-chain-freezer-design.md](../archive/specs/2026-05-19-chain-freezer-design.md)
+**Plan:** [2026-05-19-chain-freezer.md](../archive/plans/2026-05-19-chain-freezer.md)
 **Date:** 2026-05-19; revised 2026-07-26 for transaction-info deduplication
 
 ## Spec-vs-reality reconciliation

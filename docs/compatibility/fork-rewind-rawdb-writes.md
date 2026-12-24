@@ -101,7 +101,7 @@ Either should land before:
   `applyRewardMaintenance`, `WriteTotalTransactionCount`,
   `updateSolidifiedBlock` / `WriteWitnessLatestBlock`, `burnFee` via DP)
   and added a flush-at-solidified-block-boundary policy. See
-  [docs/superpowers/specs/2026-04-30-fork-rewind-fix-slice2-design.md](../superpowers/specs/2026-04-30-fork-rewind-fix-slice2-design.md).
+  [docs/archive/specs/2026-04-30-fork-rewind-fix-slice2-design.md](../archive/specs/2026-04-30-fork-rewind-fix-slice2-design.md).
 - **Slice 3**: closed the remaining slice-2 follow-ups — widened
   `actuator.Context.DB` to a `BufferedKVStore` (Reader+Writer)
   interface so every actuator-side rawdb write (WriteAssetIssue,
