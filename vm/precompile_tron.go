@@ -34,7 +34,7 @@ const (
 //
 // Returns (addr, false) on any failure so callers never match a zero address
 // word against a failed recovery.
-func recoverTronAddr(sig, hash []byte) (tcommon.Address, bool) {
+func recoverTronAddr(sig, hash []byte, strict bool) (tcommon.Address, bool) {
 	if len(sig) < 65 || len(hash) != 32 {
 		return tcommon.Address{}, false
 	}
@@ -49,7 +49,15 @@ func recoverTronAddr(sig, hash []byte) (tcommon.Address, bool) {
 	copy(s[:64], sig[:64])
 	s[64] = v - 27
 
-	addr, err := crypto.SigToAddressJavaCompat(hash, s[:])
+	var (
+		addr tcommon.Address
+		err  error
+	)
+	if strict {
+		addr, err = crypto.SigToAddressStrictJava(hash, s[:])
+	} else {
+		addr, err = crypto.SigToAddressJavaCompat(hash, s[:])
+	}
 	if err != nil {
 		return tcommon.Address{}, false
 	}
@@ -105,13 +113,13 @@ func copyOfRangeLogical(data []byte, start, size int) (logicalBytes, error) {
 // recoverTronAddrLogical recovers a TRON address from a logical signature slice,
 // preserving java's sign.length >= 65 check and zero-padding of trailing bytes
 // into a stack [65]byte without allocating logicalLen bytes.
-func recoverTronAddrLogical(sig logicalBytes, hash []byte) (tcommon.Address, bool) {
+func recoverTronAddrLogical(sig logicalBytes, hash []byte, strict bool) (tcommon.Address, bool) {
 	if sig.logicalLen < 65 || len(hash) != 32 {
 		return tcommon.Address{}, false
 	}
 	var sig65 [65]byte
 	copy(sig65[:], sig.prefix)
-	return recoverTronAddr(sig65[:], hash)
+	return recoverTronAddr(sig65[:], hash, strict)
 }
 
 func trimRightZeros(b []byte) []byte {
@@ -412,12 +420,13 @@ func (c *batchValidateSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 	// Match java-tron PrecompiledContracts.BatchValidateSign: constant calls
 	// run inline with no latch timeout, and on non-constant calls the outer
 	// `catch (Throwable)` converts a worker timeout into Pair.of(true, new byte[32]).
+	strictEcdsa := tvm != nil && tvm.cfg.StrictEcdsaValidation
 	checkDeadline := tvm != nil && !tvm.cfg.IsConstantCall && !tvm.cfg.Deadline.IsZero()
 	for i, sig := range sigs {
 		if checkDeadline && time.Now().After(tvm.cfg.Deadline) {
 			return make([]byte, 32), true, nil
 		}
-		recovered, ok := recoverTronAddrLogical(sig, hash)
+		recovered, ok := recoverTronAddrLogical(sig, hash, strictEcdsa)
 		if !ok {
 			continue
 		}
@@ -585,12 +594,13 @@ func (c *validateMultiSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 	// (PrecompiledContracts.java:1106-1108), so it propagates as a VM
 	// failure rather than a precompile-returned-false result.
 	multiSigCheckV2 := tvm != nil && tvm.cfg.MultiSigCheckV2
+	strictEcdsa := tvm != nil && tvm.cfg.StrictEcdsaValidation
 
 	var totalWeight int64
 	seenAddr := make(map[tcommon.Address]bool)
 	seenSig := make(map[sigDedupKey]bool)
 	for _, sig := range sigs {
-		recovered, ok := recoverTronAddrLogical(sig, hash[:])
+		recovered, ok := recoverTronAddrLogical(sig, hash[:], strictEcdsa)
 		if !ok {
 			return falseResult, true, nil
 		}
@@ -824,10 +834,17 @@ func (c *verifyTransferProof) Run(tvm *TVM, _ tcommon.Address, input []byte, ene
 		copy(leaves[i][:], cm)
 	}
 
+	checkDeadline := tvm != nil && !tvm.cfg.IsConstantCall && !tvm.cfg.Deadline.IsZero() && tvm.cfg.EnergyAdjustment
+	if checkDeadline && time.Now().After(tvm.cfg.Deadline) {
+		return shieldedFailurePayload(), cost, nil
+	}
 	if err := zksnark.VerifyShieldedTRC20Transfer(spends, receives, bindingSig, signHash, value); err != nil && !trustedShieldedTRC20Replay(tvm) {
 		if IsShieldedBackendUnavailableError(err) {
 			return nil, cost, err
 		}
+		return shieldedFailurePayload(), cost, nil
+	}
+	if checkDeadline && time.Now().After(tvm.cfg.Deadline) {
 		return shieldedFailurePayload(), cost, nil
 	}
 	out, err := shieldedInsertLeaves(frontier, leafCount, leaves)

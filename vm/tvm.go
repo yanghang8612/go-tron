@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -684,6 +685,9 @@ func (tvm *TVM) transferDelegatedResourceToInheritor(owner, inheritor tcommon.Ad
 	// discardable Repository (see StateDB.AddResourceWeightJournaled).
 	tvm.StateDB.AddResourceWeightJournaled(tvm.DynProps, corepb.ResourceCode_BANDWIDTH, -frozenBalanceForBandwidth/tvmTRXPrecision)
 	tvm.StateDB.AddResourceWeightJournaled(tvm.DynProps, corepb.ResourceCode_ENERGY, -frozenBalanceForEnergy/tvmTRXPrecision)
+	if optimizeVotePowerState(tvm) && (frozenBalanceForBandwidth > 0 || frozenBalanceForEnergy > 0) {
+		tvm.StateDB.InvalidateOldTronPower(owner)
+	}
 	// RepositoryImpl.addBalance creates a missing account before its value==0
 	// early return, so this call is observable even for a zero frozen sum on a
 	// pre-Solidity059 path. It also applies signed imported/malformed values and
@@ -722,9 +726,26 @@ func (tvm *TVM) transferFrozenV2BalanceToInheritor(owner, inheritor tcommon.Addr
 	// the fold no-op on a missing account, unlike AddBalance which GetOrCreates.
 	tvm.maybeCreateNormalAccountForValueTransfer(inheritor)
 
+	hasFrozenV2 := ownerAccount.GetFrozenV2Amount(corepb.ResourceCode_BANDWIDTH) > 0 ||
+		ownerAccount.GetFrozenV2Amount(corepb.ResourceCode_ENERGY) > 0 ||
+		ownerAccount.GetFrozenV2Amount(corepb.ResourceCode_TRON_POWER) > 0
+
+	var (
+		hasWeightsBefore bool
+		weightsBefore    [3]int64
+	)
+	if tvm.cfg.TvmResourceOptimization && hasFrozenV2 {
+		weightsBefore = tvm.frozenV2WeightsPair(owner, inheritor)
+		hasWeightsBefore = true
+	}
+
+	if optimizeVotePowerState(tvm) && hasFrozenV2 {
+		tvm.StateDB.InitializeOldTronPowerIfNeeded(inheritor)
+		tvm.StateDB.InvalidateOldTronPower(owner)
+	}
+
 	// 1. Move the owner's self-frozen V2 balances to the inheritor (java
-	//    getFrozenV2List().forEach addFrozenBalanceForXxxV2). The global weight is
-	//    conserved — owner loses, inheritor gains — so there is no addTotal*Weight.
+	//    getFrozenV2List().forEach addFrozenBalanceForXxxV2).
 	for _, resource := range []corepb.ResourceCode{
 		corepb.ResourceCode_BANDWIDTH,
 		corepb.ResourceCode_ENERGY,
@@ -757,7 +778,42 @@ func (tvm *TVM) transferFrozenV2BalanceToInheritor(owner, inheritor tcommon.Addr
 
 	// 4. clearOwnerFreezeV2: zero the owner's V2 freeze/usage/window/unfreeze.
 	tvm.StateDB.ClearV2Freeze(owner)
+	if hasWeightsBefore {
+		weightsAfter := tvm.frozenV2WeightsPair(owner, inheritor)
+		if d := weightsAfter[0] - weightsBefore[0]; d != 0 {
+			tvmAddResourceWeight(tvm, corepb.ResourceCode_BANDWIDTH, d)
+		}
+		if d := weightsAfter[1] - weightsBefore[1]; d != 0 {
+			tvmAddResourceWeight(tvm, corepb.ResourceCode_ENERGY, d)
+		}
+		if d := weightsAfter[2] - weightsBefore[2]; d != 0 {
+			tvmAddResourceWeight(tvm, corepb.ResourceCode_TRON_POWER, d)
+		}
+	}
 	return expireUnfrozenBalance
+}
+
+func (tvm *TVM) frozenV2WeightsPair(source, beneficiary tcommon.Address) [3]int64 {
+	weights := [3]int64{
+		tvmFrozenV2WithDelegatedWeight(tvm.StateDB, source, corepb.ResourceCode_BANDWIDTH),
+		tvmFrozenV2WithDelegatedWeight(tvm.StateDB, source, corepb.ResourceCode_ENERGY),
+		tvmFrozenV2WithDelegatedWeight(tvm.StateDB, source, corepb.ResourceCode_TRON_POWER),
+	}
+	if source != beneficiary {
+		bWeights := [3]int64{
+			tvmFrozenV2WithDelegatedWeight(tvm.StateDB, beneficiary, corepb.ResourceCode_BANDWIDTH),
+			tvmFrozenV2WithDelegatedWeight(tvm.StateDB, beneficiary, corepb.ResourceCode_ENERGY),
+			tvmFrozenV2WithDelegatedWeight(tvm.StateDB, beneficiary, corepb.ResourceCode_TRON_POWER),
+		}
+		for i := range weights {
+			if (bWeights[i] > 0 && weights[i] > math.MaxInt64-bWeights[i]) ||
+				(bWeights[i] < 0 && weights[i] < math.MinInt64-bWeights[i]) {
+				panic(&tcommon.ArithmeticOverflowError{Operation: "frozenV2Weights"})
+			}
+			weights[i] += bWeights[i]
+		}
+	}
+	return weights
 }
 
 // canSelfDestruct mirrors java-tron OperationActions.suicideAction/suicideAction2's
@@ -1006,6 +1062,13 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 
 	penaltySnap := tvm.EnergyPenaltyTotal
 	ret, err := tvm.runContract(contract)
+	if internal && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
+		opName := "create"
+		if isCreate2 {
+			opName = "create2"
+		}
+		err = cpuTimeoutError("CPU timeout for '" + opName + "' operation executing")
+	}
 	// java-tron before ALLOW_MULTI_SIGN stored even an empty constructor return
 	// through DepositImpl.saveCode. Value(byte[], type) left Value.type nil for
 	// empty input, and the subsequent commitCodeCache dereference raised a
@@ -1017,10 +1080,10 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 		err = ErrLegacyCreateEmptyCode
 	}
 	// Program.createContractImpl checks hReturn's EF prefix before handling a
-	// constructor REVERT. Its resulting InvalidCode exception skips both the
-	// refund and return-data publication. Top-level VMActuator explicitly skips
-	// this check for REVERT, so keep that separate entry behavior intact.
-	if internal && err == ErrExecutionReverted && tvm.cfg.London && len(ret) != 0 && ret[0] == 0xEF {
+	// constructor REVERT until Proposal 104 (ALLOW_TVM_RESOURCE_OPTIMIZATION /
+	// #7105), which preserves constructor REVERT data starting with 0xEF while
+	// retaining London rejection for normal code returns.
+	if internal && err == ErrExecutionReverted && tvm.cfg.London && len(ret) != 0 && ret[0] == 0xEF && !tvm.cfg.TvmResourceOptimization {
 		err = ErrInvalidCode
 	}
 
@@ -1043,6 +1106,10 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 		// sun while retaining the same TRANSFER_FAILED result.
 		if err == ErrExecutionReverted || (!internal && isTransferFailure(err)) {
 			return ret, tcommon.Address{}, contract.Energy, err
+		}
+		var prt *PostRevertTimeoutError
+		if errors.As(err, &prt) {
+			return ret, tcommon.Address{}, 0, err
 		}
 		return nil, tcommon.Address{}, 0, err
 	}
@@ -1265,6 +1332,9 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 
 	penaltySnap := tvm.EnergyPenaltyTotal
 	ret, err := tvm.runContract(contract)
+	if tvm.Depth > 0 && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
+		err = cpuTimeoutError("CPU timeout for 'CALL' operation executing")
+	}
 
 	tvm.interpreter.returnData = ret
 
@@ -1286,6 +1356,10 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 			return ret, contract.Energy, err
 		}
 		if tvm.Depth == 0 {
+			var prt *PostRevertTimeoutError
+			if errors.As(err, &prt) {
+				return ret, 0, err
+			}
 			return nil, 0, err
 		}
 		return nil, 0, childCallFailure(err)
@@ -1454,6 +1528,9 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 
 	penaltySnap := tvm.EnergyPenaltyTotal
 	ret, err := tvm.runContract(contract)
+	if tvm.Depth > 0 && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
+		err = cpuTimeoutError("CPU timeout for 'CALLTOKEN' operation executing")
+	}
 
 	tvm.interpreter.returnData = ret
 
@@ -1481,6 +1558,10 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 			return ret, contract.Energy, err
 		}
 		if tvm.Depth == 0 {
+			var prt *PostRevertTimeoutError
+			if errors.As(err, &prt) {
+				return ret, 0, err
+			}
 			return nil, 0, err
 		}
 		return nil, 0, childCallFailure(err)
@@ -1557,6 +1638,9 @@ func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy ui
 
 	penaltySnap := tvm.EnergyPenaltyTotal
 	ret, err := tvm.runContract(contract)
+	if tvm.Depth > 0 && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
+		err = cpuTimeoutError("CPU timeout for 'STATICCALL' operation executing")
+	}
 
 	tvm.interpreter.readOnly = prevReadOnly
 	tvm.interpreter.returnData = ret
@@ -1665,6 +1749,9 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 
 	penaltySnap := tvm.EnergyPenaltyTotal
 	ret, err := tvm.runContract(contract)
+	if tvm.Depth > 0 && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
+		err = cpuTimeoutError("CPU timeout for '" + opNameForError(op) + "' operation executing")
+	}
 
 	tvm.interpreter.returnData = ret
 

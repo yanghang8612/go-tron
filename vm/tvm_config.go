@@ -80,6 +80,9 @@ type TVMConfig struct {
 
 	OptimizeStorage           bool // proposal 99 or 102
 	ProtectLegacyStorageReads bool // proposal 102, defers legacy migration to writes
+	StrictEcdsaValidation     bool // proposal 100, strict ECDSA checks in precompiles
+	TvmVotePowerOptimization  bool // proposal 103 (TIP-944), TVM vote power state optimization
+	TvmResourceOptimization   bool // proposal 104 (TIP-945 + #7105), TVM resource & failure optimization
 
 	// Deadline is shared by all frames of one node-local execution. The zero
 	// time disables wall-clock checks for signed replay and debug tracing.
@@ -162,5 +165,8 @@ func NewTVMConfig(blockNum uint64, dp *state.DynamicProperties) TVMConfig {
 
 		OptimizeStorage:           dp != nil && (dp.AllowOptimizeTvmStorage() || dp.AllowOptimizeTvmStorageKey()),
 		ProtectLegacyStorageReads: dp != nil && dp.AllowOptimizeTvmStorageKey(),
+		StrictEcdsaValidation:     dp != nil && dp.AllowStrictEcdsaValidation(),
+		TvmVotePowerOptimization:  dp != nil && dp.AllowTvmVotePowerOptimization(),
+		TvmResourceOptimization:   dp != nil && dp.AllowTvmResourceOptimization(),
 	}
 }

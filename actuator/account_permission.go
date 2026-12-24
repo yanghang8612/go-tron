@@ -73,6 +73,10 @@ func (a *AccountPermissionUpdateActuator) Validate(ctx *Context) error {
 			return err
 		}
 	}
+	fee := ctx.DynProps.UpdateAccountPermissionFee()
+	if bal := ctx.State.GetBalance(ownerAddr); bal < fee {
+		return fmt.Errorf("%s insufficient balance, balance: %d, amount: %d", ownerAddr.Hex(), bal, fee)
+	}
 	return nil
 }
 

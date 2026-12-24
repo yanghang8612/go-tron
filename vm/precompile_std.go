@@ -39,7 +39,7 @@ func validJavaECDSAComponents(rBytes, sBytes []byte) bool {
 
 type ecRecover struct{}
 
-func (c *ecRecover) Run(_ *TVM, _ tcommon.Address, input []byte, energy uint64) ([]byte, uint64, error) {
+func (c *ecRecover) Run(tvm *TVM, _ tcommon.Address, input []byte, energy uint64) ([]byte, uint64, error) {
 	const cost = 3000
 	if energy < cost {
 		return nil, energy, ErrOutOfEnergy
@@ -64,15 +64,23 @@ func (c *ecRecover) Run(_ *TVM, _ tcommon.Address, input []byte, energy uint64) 
 		return nil, cost, nil
 	}
 
-	// Build 65-byte [r | s | v] signature (v normalized to {0,1}) and recover
-	// through SigToAddressJavaCompat so point-at-infinity Q produces
-	// 0x41 || keccak("")[12:] identically to java-tron PrecompiledContracts.java:620.
+	// Build 65-byte [r | s | v] signature (v normalized to {0,1}). Pre-Proposal-100
+	// uses SigToAddressJavaCompat (point-at-infinity Q -> 0x41 || keccak("")[12:]);
+	// Proposal 100 (ALLOW_STRICT_ECDSA_VALIDATION) rejects point-at-infinity Q.
 	sig := make([]byte, 65)
 	copy(sig[0:32], r)
 	copy(sig[32:64], s)
 	sig[64] = v - 27
 
-	addr, err := crypto.SigToAddressJavaCompat(hash, sig)
+	var (
+		addr tcommon.Address
+		err  error
+	)
+	if tvm != nil && tvm.cfg.StrictEcdsaValidation {
+		addr, err = crypto.SigToAddressStrictJava(hash, sig)
+	} else {
+		addr, err = crypto.SigToAddressJavaCompat(hash, sig)
+	}
 	if err != nil {
 		return nil, cost, nil
 	}

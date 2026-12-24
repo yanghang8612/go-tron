@@ -3,6 +3,7 @@ package actuator
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"math"
 	"math/big"
 
@@ -20,6 +21,11 @@ func (a *ExchangeWithdrawActuator) getContract(ctx *Context) (*contractpb.Exchan
 // Validate checks all preconditions for an ExchangeWithdraw transaction.
 // Mirrors ExchangeWithdrawActuator.validate() in java-tron.
 func (a *ExchangeWithdrawActuator) Validate(ctx *Context) error {
+	if ctx.DynProps != nil {
+		if closeLevel := ctx.DynProps.CloseExchange(); closeLevel == 2 {
+			return fmt.Errorf("ExchangeWithdrawContract is rejected by exchange close level %d", closeLevel)
+		}
+	}
 	c, err := a.getContract(ctx)
 	if err != nil {
 		return err

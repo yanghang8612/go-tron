@@ -19,6 +19,11 @@ func (a *ExchangeCreateActuator) getContract(ctx *Context) (*contractpb.Exchange
 
 // Validate checks all preconditions for an ExchangeCreate transaction.
 func (a *ExchangeCreateActuator) Validate(ctx *Context) error {
+	if ctx.DynProps != nil {
+		if closeLevel := ctx.DynProps.CloseExchange(); closeLevel >= 1 {
+			return fmt.Errorf("ExchangeCreateContract is rejected by exchange close level %d", closeLevel)
+		}
+	}
 	c, err := a.getContract(ctx)
 	if err != nil {
 		return err

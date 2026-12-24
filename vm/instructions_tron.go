@@ -453,6 +453,9 @@ func opFreeze(_ *uint64, in *Interpreter, contract *Contract, _ *Memory, stack *
 		stack.push(uint256.NewInt(0))
 		return nil, nil
 	}
+	if optimizeVotePowerState(in.tvm) {
+		in.tvm.StateDB.InitializeOldTronPowerIfNeeded(caller)
+	}
 	switch resourceType {
 	case 0:
 		if delegated {
@@ -511,10 +514,16 @@ func opUnfreeze(_ *uint64, in *Interpreter, contract *Contract, _ *Memory, stack
 		"unfreezeFor"+featuredInternalResourceName(&resourceWord), 0, 0)
 	nowMs := tvmLatestBlockHeaderTimestamp(in.tvm)
 
-	var unfrozen int64
+	var (
+		unfrozen int64
+		dr       *rawdb.DelegatedResource
+	)
 	delegated := receiver != caller
+	// Validate preconditions completely before mutating state so Proposal 103
+	// (TIP-944) withdrawReward + initializeOldTronPower run only on valid
+	// unfreeze executions and snapshot the pre-unfreeze legacy TRON power.
 	if delegated {
-		dr := in.tvm.StateDB.ReadDelegatedResourceLegacy(caller, receiver)
+		dr = in.tvm.StateDB.ReadDelegatedResourceLegacy(caller, receiver)
 		if dr == nil {
 			rejectInternalTransaction(internalTx)
 			stack.push(uint256.NewInt(0))
@@ -527,30 +536,17 @@ func opUnfreeze(_ *uint64, in *Interpreter, contract *Contract, _ *Memory, stack
 				stack.push(uint256.NewInt(0))
 				return nil, nil
 			}
-			unfrozen = dr.FrozenBalanceForBandwidth
-			dr.FrozenBalanceForBandwidth = 0
-			dr.ExpireTimeForBandwidth = 0
-			in.tvm.StateDB.UnfreezeV1DelegatedBandwidth(caller, receiver, unfrozen)
 		case 1:
 			if dr.FrozenBalanceForEnergy <= 0 || dr.ExpireTimeForEnergy > nowMs {
 				rejectInternalTransaction(internalTx)
 				stack.push(uint256.NewInt(0))
 				return nil, nil
 			}
-			unfrozen = dr.FrozenBalanceForEnergy
-			dr.FrozenBalanceForEnergy = 0
-			dr.ExpireTimeForEnergy = 0
-			in.tvm.StateDB.UnfreezeV1DelegatedEnergy(caller, receiver, unfrozen)
 		default:
 			rejectInternalTransaction(internalTx)
 			stack.push(uint256.NewInt(0))
 			return nil, nil
 		}
-		// java UnfreezeBalanceProcessor always updateDelegatedResource after
-		// zeroing the selected balance. It deliberately preserves an all-zero
-		// capsule; deleting it changes the rooted delegation state and wallet
-		// query result even though a later unfreeze still rejects.
-		_ = in.tvm.StateDB.WriteDelegatedResourceLegacy(caller, receiver, dr)
 	} else {
 		switch resourceType {
 		case 0:
@@ -573,7 +569,6 @@ func opUnfreeze(_ *uint64, in *Interpreter, contract *Contract, _ *Memory, stack
 				stack.push(uint256.NewInt(0))
 				return nil, nil
 			}
-			unfrozen = in.tvm.StateDB.UnfreezeV1Bandwidth(caller, nowMs)
 		case 1:
 			account := in.tvm.StateDB.GetAccount(caller)
 			if account == nil || account.FrozenEnergyAmount() <= 0 || account.FrozenEnergyExpireTime() > nowMs {
@@ -581,11 +576,43 @@ func opUnfreeze(_ *uint64, in *Interpreter, contract *Contract, _ *Memory, stack
 				stack.push(uint256.NewInt(0))
 				return nil, nil
 			}
-			unfrozen = in.tvm.StateDB.UnfreezeV1Energy(caller, nowMs)
 		default:
 			rejectInternalTransaction(internalTx)
 			stack.push(uint256.NewInt(0))
 			return nil, nil
+		}
+	}
+
+	optimizeVotePower := optimizeVotePowerState(in.tvm)
+	if optimizeVotePower {
+		tvmWithdrawReward(in.tvm, caller)
+		in.tvm.StateDB.InitializeOldTronPowerIfNeeded(caller)
+	}
+
+	if delegated {
+		switch resourceType {
+		case 0:
+			unfrozen = dr.FrozenBalanceForBandwidth
+			dr.FrozenBalanceForBandwidth = 0
+			dr.ExpireTimeForBandwidth = 0
+			in.tvm.StateDB.UnfreezeV1DelegatedBandwidth(caller, receiver, unfrozen)
+		case 1:
+			unfrozen = dr.FrozenBalanceForEnergy
+			dr.FrozenBalanceForEnergy = 0
+			dr.ExpireTimeForEnergy = 0
+			in.tvm.StateDB.UnfreezeV1DelegatedEnergy(caller, receiver, unfrozen)
+		}
+		// java UnfreezeBalanceProcessor always updateDelegatedResource after
+		// zeroing the selected balance. It deliberately preserves an all-zero
+		// capsule; deleting it changes the rooted delegation state and wallet
+		// query result even though a later unfreeze still rejects.
+		_ = in.tvm.StateDB.WriteDelegatedResourceLegacy(caller, receiver, dr)
+	} else {
+		switch resourceType {
+		case 0:
+			unfrozen = in.tvm.StateDB.UnfreezeV1Bandwidth(caller, nowMs)
+		case 1:
+			unfrozen = in.tvm.StateDB.UnfreezeV1Energy(caller, nowMs)
 		}
 	}
 	setInternalTransactionValue(internalTx, unfrozen)
@@ -597,7 +624,19 @@ func opUnfreeze(_ *uint64, in *Interpreter, contract *Contract, _ *Memory, stack
 	} else {
 		tvmAddResourceWeight(in.tvm, corepb.ResourceCode_ENERGY, -unfrozen/tvmTRXPrecision)
 	}
-	_ = updateTVMVotesAfterUnfreezeV1(in.tvm, caller)
+	if optimizeVotePower && in.tvm.cfg.StakingV2 {
+		if !in.tvm.StateDB.OldTronPowerIsInvalid(caller) {
+			votes := in.tvm.StateDB.GetVotes(caller)
+			_ = recordTVMPendingVotes(in.tvm, caller, votes, nil)
+			in.tvm.StateDB.ClearVotes(caller)
+			in.tvm.StateDB.InvalidateOldTronPower(caller)
+		}
+	} else {
+		_ = updateTVMVotesAfterUnfreezeV1(in.tvm, caller)
+		if optimizeVotePower && !in.tvm.StateDB.OldTronPowerIsInvalid(caller) {
+			in.tvm.StateDB.InvalidateOldTronPower(caller)
+		}
+	}
 	stack.push(uint256.NewInt(1))
 	return nil, nil
 }
@@ -696,9 +735,16 @@ func opVoteWitness(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, 
 		return nil, errVoteWitnessMemoryLength
 	}
 	if n != amountN {
-		// java returns false before entering the try/catch that rejects this
-		// record. The resulting featured internal transaction is intentionally
-		// unrejected even though the opcode pushes zero.
+		// Pre-Proposal-104: java returned false before entering the try/catch
+		// that rejects internalTx. Proposal 104 explicitly rejects it (#7069).
+		if in.tvmConfig.TvmResourceOptimization {
+			rejectInternalTransaction(internalTx)
+		}
+		stack.push(uint256.NewInt(0))
+		return nil, nil
+	}
+	if in.tvmConfig.TvmResourceOptimization && n > 30 {
+		rejectInternalTransaction(internalTx)
 		stack.push(uint256.NewInt(0))
 		return nil, nil
 	}
@@ -810,6 +856,9 @@ func opVoteWitness(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, 
 	}
 
 	tvmWithdrawReward(in.tvm, caller)
+	if optimizeVotePowerState(in.tvm) {
+		in.tvm.StateDB.InitializeOldTronPowerIfNeeded(caller)
+	}
 	oldVotes := in.tvm.StateDB.GetVotes(caller)
 	if err := recordTVMPendingVotes(in.tvm, caller, oldVotes, votes); err != nil {
 		rejectInternalTransaction(internalTx)
@@ -1214,6 +1263,11 @@ func opWithdrawReward(_ *uint64, in *Interpreter, contract *Contract, _ *Memory,
 // destroyed account's votes vanish from the account store (voter sum) but stay in
 // the witness vote tally (it was only ever added by the fold, never removed),
 // drifting tally above voter-sum and corrupting the standby-reward voteSum.
+func optimizeVotePowerState(tvm *TVM) bool {
+	return tvm != nil && tvm.cfg.TvmVotePowerOptimization &&
+		tvm.DynProps != nil && tvm.DynProps.AllowNewResourceModel()
+}
+
 func tvmWithdrawRewardAndCancelVote(tvm *TVM, owner tcommon.Address) error {
 	tvmWithdrawReward(tvm, owner)
 	if votes := tvm.StateDB.GetVotes(owner); len(votes) > 0 {
@@ -1222,7 +1276,9 @@ func tvmWithdrawRewardAndCancelVote(tvm *TVM, owner tcommon.Address) error {
 		// so the fold delta is (nil - old) = full removal.
 		_ = recordTVMPendingVotes(tvm, owner, votes, nil)
 		tvm.StateDB.ClearVotes(owner)
-		tvm.StateDB.SetOldTronPower(owner, 0)
+		if !optimizeVotePowerState(tvm) {
+			tvm.StateDB.SetOldTronPower(owner, 0)
+		}
 	}
 	allowance := tvm.StateDB.GetAllowance(owner)
 	balance := tvm.StateDB.GetBalance(owner)
@@ -1430,6 +1486,9 @@ func opFreezeBalanceV2(_ *uint64, in *Interpreter, contract *Contract, _ *Memory
 		rejectInternalTransaction(internalTx)
 		stack.push(uint256.NewInt(0))
 		return nil, nil
+	}
+	if optimizeVotePowerState(in.tvm) {
+		in.tvm.StateDB.InitializeOldTronPowerIfNeeded(caller)
 	}
 	// Java performs the complete FreezeBalanceV2Processor.validate (including
 	// balance sufficiency) before execute initializes old_tron_power. Keep that

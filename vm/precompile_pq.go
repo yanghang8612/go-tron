@@ -299,8 +299,9 @@ func (c *validateMultiPQSig) RunWithStatus(tvm *TVM, _ tcommon.Address, input []
 	}
 	var totalWeight int64
 	seen := make(map[tcommon.Address]struct{}, len(ecdsaSigs)+len(pqSigs))
+	strictEcdsa := tvm != nil && tvm.cfg.StrictEcdsaValidation
 	for _, sig := range ecdsaSigs {
-		addr, ok := recoverTronAddr(sig, hash[:])
+		addr, ok := recoverTronAddr(sig, hash[:], strictEcdsa)
 		if !ok {
 			return pqBoolWord(false), cost, true, nil
 		}

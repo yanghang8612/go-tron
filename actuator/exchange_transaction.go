@@ -75,6 +75,11 @@ func (a *ExchangeTransactionActuator) getContract(ctx *Context) (*contractpb.Exc
 // Mirrors ExchangeTransactionActuator.validate() in java-tron.
 func (a *ExchangeTransactionActuator) Validate(ctx *Context) error {
 	a.validated.reset()
+	if ctx.DynProps != nil {
+		if closeLevel := ctx.DynProps.CloseExchange(); closeLevel >= 1 {
+			return fmt.Errorf("ExchangeTransactionContract is rejected by exchange close level %d", closeLevel)
+		}
+	}
 	c, err := a.getContract(ctx)
 	if err != nil {
 		return err

@@ -60,7 +60,12 @@ func validateProposalParameter(ctx *Context, id, value int64) error {
 			return errors.New("remove_the_power_of_the_gr proposal has already been executed")
 		}
 		return validateProposalOne(id, value)
-	case 11, 12:
+	case 11:
+		return nil
+	case 12:
+		if dp.CloseExchange() >= 1 {
+			return fmt.Errorf("bad chain parameter id %d", id)
+		}
 		return nil
 	case 13:
 		if dp.AllowHigherLimitForMaxCpuTimeOfOneTx() {
@@ -242,6 +247,9 @@ func validateProposalParameter(ctx *Context, id, value int64) error {
 		}
 		return validateProposalOne(id, value)
 	case 98:
+		if dp.CloseExchange() >= 1 {
+			return fmt.Errorf("bad chain parameter id %d", id)
+		}
 		if err := validateProposalZeroOrOne(id, value); err != nil {
 			return err
 		}
@@ -254,9 +262,33 @@ func validateProposalParameter(ctx *Context, id, value int64) error {
 			return errors.New("allow_optimize_tvm_storage has already been activated")
 		}
 		return validateProposalOne(id, value)
+	case 100:
+		if dp.AllowStrictEcdsaValidation() {
+			return errors.New("allow_strict_ecdsa_validation has already been activated")
+		}
+		return validateProposalOne(id, value)
+	case 101:
+		current := dp.CloseExchange()
+		if value == current {
+			return fmt.Errorf("close_exchange has already been set to %d", value)
+		}
+		if value != current+1 || value < 1 || value > 2 {
+			return fmt.Errorf("bad chain parameter value for id %d, value must advance one level within [1,2]", id)
+		}
+		return nil
 	case 102:
 		if dp.AllowOptimizeTvmStorageKey() {
 			return errors.New("allow_optimize_tvm_storage_key has already been activated")
+		}
+		return validateProposalOne(id, value)
+	case 103:
+		if dp.AllowTvmVotePowerOptimization() {
+			return errors.New("allow_tvm_vote_power_optimization has already been activated")
+		}
+		return validateProposalOne(id, value)
+	case 104:
+		if dp.AllowTvmResourceOptimization() {
+			return errors.New("allow_tvm_resource_optimization has already been activated")
 		}
 		return validateProposalOne(id, value)
 	case 1000:
@@ -356,6 +388,8 @@ func validateProposalForkGate(ctx *Context, id, value int64) error {
 		version, ok = forks.Version4822(ctx.isNile())+1, true
 	case 102:
 		version, ok = forks.Version4822(ctx.isNile())+2, true
+	case 100, 101, 103, 104:
+		version, ok = forks.Version483(ctx.isNile()), true
 	}
 	if !ok {
 		return nil

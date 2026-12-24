@@ -21,6 +21,11 @@ func (a *ExchangeInjectActuator) getContract(ctx *Context) (*contractpb.Exchange
 // Validate checks all preconditions for an ExchangeInject transaction.
 // Mirrors ExchangeInjectActuator.validate() in java-tron.
 func (a *ExchangeInjectActuator) Validate(ctx *Context) error {
+	if ctx.DynProps != nil {
+		if closeLevel := ctx.DynProps.CloseExchange(); closeLevel >= 1 {
+			return fmt.Errorf("ExchangeInjectContract is rejected by exchange close level %d", closeLevel)
+		}
+	}
 	c, err := a.getContract(ctx)
 	if err != nil {
 		return err

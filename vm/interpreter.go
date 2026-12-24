@@ -434,7 +434,11 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 		// Terminal opcodes
 		if op == STOP || op == RETURN || op == REVERT || op == SELFDESTRUCT {
 			if checkDeadline && in.tvmConfig.EnergyAdjustment && in.tvm.Depth == 1 && time.Now().After(deadline) {
-				return nil, cpuTimeoutError("CPU timeout for '" + opNameForError(op) + "(TX_LAST_OP)' operation executing")
+				msg := "CPU timeout for '" + opNameForError(op) + "(TX_LAST_OP)' operation executing"
+				if op == REVERT && !in.tvmConfig.TvmResourceOptimization {
+					return ret, &PostRevertTimeoutError{Msg: msg}
+				}
+				return nil, cpuTimeoutError(msg)
 			}
 			if dynamicEnergy {
 				if op == SELFDESTRUCT {

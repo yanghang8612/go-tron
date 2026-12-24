@@ -267,8 +267,9 @@ func (a *VMActuator) Execute(ctx *Context) (*Result, error) {
 }
 
 func contractRetFromError(err error) int32 {
+	var postRevertTimeout *vm.PostRevertTimeoutError
 	switch {
-	case errors.Is(err, vm.ErrExecutionReverted):
+	case errors.Is(err, vm.ErrExecutionReverted), errors.As(err, &postRevertTimeout):
 		return 2 // REVERT
 	case errors.Is(err, vm.ErrOutOfMemory):
 		return 4 // OUT_OF_MEMORY

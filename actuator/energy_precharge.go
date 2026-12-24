@@ -1,11 +1,14 @@
 package actuator
 
 import (
+	"fmt"
+	"math/big"
+
 	"github.com/tronprotocol/go-tron/common"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
 
-// energyPreCharge captures the inputs java-tron's TransactionTrace.resetAccountUsage
+// energyPreCharge captures the inputs java-tron's EnergyProcessor.resetAccountUsage
 // needs to undo the pre-VM energy pre-charge after execution. The fields mirror the
 // java receipt's caller/origin energy bookkeeping:
 //
@@ -13,6 +16,7 @@ import (
 //	sizeV1/sizeV2-> receipt.{Caller,Origin}EnergyWindowSize{,V2} (recovered window views)
 //	merged       -> receipt.{Caller,Origin}EnergyMergedUsage (usage after the pre-charge increase)
 //	mergedSizeV1 -> receipt.{Caller,Origin}EnergyMergedWindowSize
+//	mergedSizeV2 -> receipt.{Caller,Origin}EnergyMergedWindowSizeV2
 //
 // old* hold the pristine state captured before the pre-charge so a reverted VM (where
 // java never commits rootRepository and skips resetAccountUsage) discards the charge.
@@ -23,6 +27,7 @@ type energyPreCharge struct {
 	sizeV2       int64
 	merged       int64
 	mergedSizeV1 int64
+	mergedSizeV2 int64
 	oldUsage     int64
 	oldRawWindow int64
 	oldOptimized bool
@@ -76,6 +81,7 @@ func preChargeEnergyUsage(ctx *Context, addr common.Address, charge int64, resul
 		sizeV2:       windowSizeV2View(rRaw, rOpt),
 		merged:       merged,
 		mergedSizeV1: windowSizeV1View(mRaw, mOpt),
+		mergedSizeV2: windowSizeV2View(mRaw, mOpt),
 		oldUsage:     oldUsage,
 		oldRawWindow: oldRaw,
 		oldOptimized: oldOpt,
@@ -107,13 +113,23 @@ func restoreEnergyPreCharges(ctx *Context, result *Result) {
 		return
 	}
 	success := result.ContractRet == int32(corepb.Transaction_Result_SUCCESS)
-	if success && result.EnergyUsageTotal <= 0 {
-		// The VM-visible merged accounts are already in StateDB. Keeping them and
-		// dropping only the rollback metadata mirrors java's zero-energy commit.
+	allowOpt := ctx.DynProps != nil && ctx.DynProps.AllowTvmResourceOptimization()
+	if !allowOpt && success && result.EnergyUsageTotal <= 0 {
+		// Pre-TIP-945: payEnergyBill returns early on zero total energy without
+		// storing the reset accounts, leaving the VM-visible merged pre-charge in
+		// StateDB. When Proposal 104 (allow_tvm_resource_optimization) is active,
+		// TransactionTrace.pay explicitly persists the reset accounts.
 		result.energyPreCharges = nil
 		return
 	}
 	cancelAllV2 := ctx.DynProps != nil && ctx.DynProps.SupportCancelAllUnfreezeV2()
+	harden := ctx.DynProps != nil && ctx.DynProps.AllowHardenResourceCalculation()
+	maxResetUsage := int64(0)
+	if ctx.DynProps != nil {
+		if limit := ctx.DynProps.TotalEnergyCurrentLimit(); limit > 0 {
+			maxResetUsage = limit
+		}
+	}
 	for _, pc := range result.energyPreCharges {
 		if !success {
 			// Discard: java's rootRepository was never committed.
@@ -129,38 +145,119 @@ func restoreEnergyPreCharges(ctx *Context, result *Result) {
 		currentUsage := ctx.State.GetEnergyUsage(pc.addr)
 		currentSizeV1 := acct.EnergyWindowSize()
 		currentOpt := acct.EnergyWindowOptimized()
-		// java resetAccountUsage: newArea = currentUsage*currentSize
-		//                                   - (mergedUsage*mergedSize - usage*size)
-		newArea := currentUsage*currentSizeV1 - (pc.merged*pc.mergedSizeV1 - pc.r*pc.sizeV1)
-		newSizeV1 := pc.sizeV1
-		if pc.mergedSizeV1 != currentSizeV1 {
-			newSizeV1 = currentSizeV1
-		}
-		newUsage := newArea / newSizeV1
-		if newUsage < 0 {
-			newUsage = 0
-		}
-		ctx.State.SetEnergyUsage(pc.addr, newUsage)
 		if cancelAllV2 {
-			// java resetAccountUsageV2: setNewWindowSizeV2(newUsage==0 ? 0 : newSize2).
-			newSizeV2 := pc.sizeV2
-			if pc.mergedSizeV1 != currentSizeV1 {
-				newSizeV2 = acct.EnergyWindowSizeV2()
+			currentSizeV2 := acct.EnergyWindowSizeV2()
+			var newSizeV2, newUsage int64
+			if allowOpt {
+				areaMerged := currentUsage > pc.merged || pc.mergedSizeV2 != currentSizeV2
+				newSizeV2 = pc.sizeV2
+				if areaMerged {
+					newSizeV2 = currentSizeV2
+				}
+				if harden {
+					newUsage = calcResetUsageHardened(
+						currentUsage, currentSizeV2, pc.merged, pc.mergedSizeV2,
+						pc.r, pc.sizeV2, newSizeV2, maxResetUsage)
+				} else {
+					if newSizeV2 == 0 {
+						panic(&common.ArithmeticOverflowError{Operation: "resetAccountUsageV2: divide by zero"})
+					}
+					newArea := currentUsage*currentSizeV2 - (pc.merged*pc.mergedSizeV2 - pc.r*pc.sizeV2)
+					newUsage = newArea / newSizeV2
+					if newUsage < 0 {
+						newUsage = 0
+					}
+					checkResetEnergyUsageInt64(newUsage, maxResetUsage)
+				}
+			} else {
+				newArea := currentUsage*currentSizeV1 - (pc.merged*pc.mergedSizeV1 - pc.r*pc.sizeV1)
+				newSizeV1 := pc.sizeV1
+				newSizeV2 = pc.sizeV2
+				if pc.mergedSizeV1 != currentSizeV1 {
+					newSizeV1 = currentSizeV1
+					newSizeV2 = currentSizeV2
+				}
+				newUsage = newArea / newSizeV1
+				if newUsage < 0 {
+					newUsage = 0
+				}
 			}
+			ctx.State.SetEnergyUsage(pc.addr, newUsage)
 			if newUsage == 0 {
 				ctx.State.SetEnergyWindow(pc.addr, 0, true)
 			} else {
 				ctx.State.SetEnergyWindow(pc.addr, newSizeV2, true)
 			}
-		} else {
-			// java resetAccountUsage: setNewWindowSize(newUsage==0 ? 0 : newSize),
-			// which writes the V1 raw field and leaves the optimized flag untouched.
-			if newUsage == 0 {
-				ctx.State.SetEnergyWindow(pc.addr, 0, currentOpt)
-			} else {
-				ctx.State.SetEnergyWindow(pc.addr, newSizeV1, currentOpt)
+			continue
+		}
+		// V1 path (before allow_cancel_all_unfreeze_v2).
+		var newSizeV1, newUsage int64
+		if allowOpt {
+			areaMerged := currentUsage > pc.merged || pc.mergedSizeV1 != currentSizeV1
+			newSizeV1 = pc.sizeV1
+			if areaMerged {
+				newSizeV1 = currentSizeV1
 			}
+			if harden {
+				newUsage = calcResetUsageHardened(
+					currentUsage, currentSizeV1, pc.merged, pc.mergedSizeV1,
+					pc.r, pc.sizeV1, newSizeV1, maxResetUsage)
+			} else {
+				if newSizeV1 == 0 {
+					panic(&common.ArithmeticOverflowError{Operation: "resetAccountUsage: divide by zero"})
+				}
+				newArea := currentUsage*currentSizeV1 - (pc.merged*pc.mergedSizeV1 - pc.r*pc.sizeV1)
+				newUsage = newArea / newSizeV1
+				if newUsage < 0 {
+					newUsage = 0
+				}
+				checkResetEnergyUsageInt64(newUsage, maxResetUsage)
+			}
+		} else {
+			newArea := currentUsage*currentSizeV1 - (pc.merged*pc.mergedSizeV1 - pc.r*pc.sizeV1)
+			newSizeV1 = pc.sizeV1
+			if pc.mergedSizeV1 != currentSizeV1 {
+				newSizeV1 = currentSizeV1
+			}
+			newUsage = newArea / newSizeV1
+			if newUsage < 0 {
+				newUsage = 0
+			}
+		}
+		ctx.State.SetEnergyUsage(pc.addr, newUsage)
+		if newUsage == 0 {
+			ctx.State.SetEnergyWindow(pc.addr, 0, currentOpt)
+		} else {
+			ctx.State.SetEnergyWindow(pc.addr, newSizeV1, currentOpt)
 		}
 	}
 	result.energyPreCharges = nil
+}
+
+// calcResetUsageHardened mirrors java-tron EnergyProcessor.calcResetUsageHardened
+// (TIP-945): exact arbitrary-precision area subtraction with a post-division cap
+// at max(0, totalEnergyCurrentLimit).
+func calcResetUsageHardened(currentUsage, currentSize, mergedUsage, mergedSize, usage, size, newSize, maxUsage int64) int64 {
+	curArea := new(big.Int).Mul(big.NewInt(currentUsage), big.NewInt(currentSize))
+	mergedArea := new(big.Int).Mul(big.NewInt(mergedUsage), big.NewInt(mergedSize))
+	origArea := new(big.Int).Mul(big.NewInt(usage), big.NewInt(size))
+	delta := mergedArea.Sub(mergedArea, origArea)
+	newArea := curArea.Sub(curArea, delta)
+	if newArea.Sign() <= 0 {
+		return 0
+	}
+	if newSize == 0 {
+		panic(&common.ArithmeticOverflowError{Operation: "calcResetUsageHardened: divide by zero"})
+	}
+	q := newArea.Quo(newArea, big.NewInt(newSize))
+	if q.Cmp(big.NewInt(maxUsage)) > 0 {
+		panic(&common.ArithmeticOverflowError{Operation: fmt.Sprintf("resetAccountUsage: energy usage exceeds limit %s > %d", q.String(), maxUsage)})
+	}
+	return common.BigInt64Exact(q, "calcResetUsageHardened")
+}
+
+func checkResetEnergyUsageInt64(newUsage, maxUsage int64) {
+	if newUsage > maxUsage {
+		panic(&common.ArithmeticOverflowError{Operation: fmt.Sprintf("resetAccountUsage: energy usage exceeds limit %d > %d", newUsage, maxUsage)})
+	}
 }

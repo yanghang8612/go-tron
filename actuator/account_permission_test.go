@@ -101,7 +101,7 @@ func TestAccountPermissionNameLengthCountsUTF16(t *testing.T) {
 	}
 }
 
-func TestAccountPermissionValidate_DoesNotRequireUpdateFee(t *testing.T) {
+func TestAccountPermissionValidate_RequiresUpdateFee(t *testing.T) {
 	owner := tcommon.Address{0x41, 0x01}
 	c := &contractpb.AccountPermissionUpdateContract{
 		OwnerAddress: owner[:],
@@ -113,11 +113,14 @@ func TestAccountPermissionValidate_DoesNotRequireUpdateFee(t *testing.T) {
 	ctx.State.CreateAccount(owner, corepb.AccountType_Normal)
 
 	act := &AccountPermissionUpdateActuator{}
-	if err := act.Validate(ctx); err != nil {
-		t.Fatalf("validate should match java-tron and not require update fee balance: %v", err)
+	// GreatVoyage-v4.8.3 (#7087): AccountPermissionUpdateActuator.validate checks
+	// account balance against calcFee() before Execute.
+	if err := act.Validate(ctx); err == nil {
+		t.Fatal("validate should reject when account balance is below update_account_permission_fee (#7087)")
 	}
-	if _, err := act.Execute(ctx); err == nil {
-		t.Fatal("execute should still fail when the update fee cannot be paid")
+	ctx.State.AddBalance(owner, ctx.DynProps.UpdateAccountPermissionFee())
+	if err := act.Validate(ctx); err != nil {
+		t.Fatalf("validate should pass once account covers update fee: %v", err)
 	}
 }
 

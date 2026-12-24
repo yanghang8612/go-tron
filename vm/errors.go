@@ -12,6 +12,17 @@ type cpuTimeoutError string
 func (e cpuTimeoutError) Error() string { return string(e) }
 func (e cpuTimeoutError) Unwrap() error { return ErrAlreadyTimeOut }
 
+// PostRevertTimeoutError records a top-level REVERT followed by a TX_LAST_OP
+// CPU timeout before Proposal 104 (ALLOW_TVM_RESOURCE_OPTIMIZATION). Java's
+// VMActuator spends all energy and sets the timeout message, while RuntimeImpl
+// still classifies ContractRet as REVERT until Proposal 104 prioritizes
+// OutOfTimeException over REVERT (#7105).
+type PostRevertTimeoutError struct {
+	Msg string
+}
+
+func (e *PostRevertTimeoutError) Error() string { return e.Msg }
+
 const (
 	errFreezeV2AfterSelfDestructTimeout = cpuTimeoutError("CPU timeout for FreezeBalanceV2 after SELFDESTRUCT")
 	errSelfDestructedBeneficiaryTimeout = cpuTimeoutError("CPU timeout for SELFDESTRUCT with selfdestructed beneficiary")
