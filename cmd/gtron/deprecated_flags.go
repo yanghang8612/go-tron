@@ -128,7 +128,7 @@ var (
 )
 
 func validateDeprecatedEventLogVersionFlag(ctx *cli.Context) error {
-	if ctx == nil {
+	if ctx == nil || !ctx.IsSet(snapshotEventLogVersionFlag.Name) {
 		return nil
 	}
 	if ver := ctx.Uint(snapshotEventLogVersionFlag.Name); ver != snapshots.EventLogSegmentV8Version {

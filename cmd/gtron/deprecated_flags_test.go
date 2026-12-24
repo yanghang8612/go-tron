@@ -192,6 +192,7 @@ func TestV1AuditF11_DeprecatedEventLogAndExecFlagBridges(t *testing.T) {
 
 	// Unsupported/removed opt-in values MUST fail closed.
 	for _, bad := range []string{
+		"--snapshot.event-log.version=0",
 		"--snapshot.event-log.version=7",
 		"--exec.parallel-transfers",
 		"--exec.parallel-transfers=true",
@@ -202,6 +203,35 @@ func TestV1AuditF11_DeprecatedEventLogAndExecFlagBridges(t *testing.T) {
 			ctx := storedReplayTestContext(t, bad)
 			if err := validateAndWarnDeprecatedFlags(ctx, nodeLog); err == nil {
 				t.Fatalf("expected %s to fail closed", bad)
+			}
+		})
+	}
+
+	// Environment variable overrides for --snapshot.event-log.version must also
+	// fail closed on retired versions (including 0) and accept 8.
+	for _, tc := range []struct {
+		val     string
+		wantErr bool
+	}{
+		{val: "8", wantErr: false},
+		{val: "7", wantErr: true},
+		{val: "0", wantErr: true},
+	} {
+		t.Run("env_GTRON_SNAPSHOT_EVENT_LOG_VERSION="+tc.val, func(t *testing.T) {
+			origVal := snapshotEventLogVersionFlag.Value
+			origSet := snapshotEventLogVersionFlag.HasBeenSet
+			t.Cleanup(func() {
+				snapshotEventLogVersionFlag.Value = origVal
+				snapshotEventLogVersionFlag.HasBeenSet = origSet
+			})
+			t.Setenv("GTRON_SNAPSHOT_EVENT_LOG_VERSION", tc.val)
+			ctx := storedReplayTestContext(t)
+			err := validateAndWarnDeprecatedFlags(ctx, nodeLog)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected GTRON_SNAPSHOT_EVENT_LOG_VERSION=%s to fail closed", tc.val)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("expected GTRON_SNAPSHOT_EVENT_LOG_VERSION=%s accepted, got %v", tc.val, err)
 			}
 		})
 	}

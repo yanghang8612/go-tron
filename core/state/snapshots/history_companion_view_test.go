@@ -6,39 +6,81 @@ import (
 )
 
 func TestHistoryCompanionViewDetachedOwnership(t *testing.T) {
-	m := cachedManifestFixture(4)
 	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
-	history := SegmentRef{}
-	for _, ref := range m.Segments {
-		if ref.Kind == SegmentHistory {
-			history = ref
-			break
+
+	t.Run("production_self_indexed", func(t *testing.T) {
+		m := cachedManifestFixture(4)
+		history := SegmentRef{}
+		for _, ref := range m.Segments {
+			if ref.Kind == SegmentHistory {
+				history = ref
+				break
+			}
 		}
-	}
-	wantIndex, _ := cfg.HistoryIndexRef(m, history)
-	wantAccessor, _ := cfg.HistoryAccessorRef(m, history)
-	view := NewHistoryCompanionView(m)
-	if m.lookup != nil || view == nil || view.manifest.lookup == nil {
-		t.Fatal("view must own its index and leave the input unindexed")
-	}
-	if view.manifest.Chain != nil || view.manifest.Progress != nil || view.manifest.Retired != nil || cap(view.manifest.Segments) != len(m.Segments) {
-		t.Fatal("view retained unrelated manifest fields or active slice slack")
-	}
-	originalSegments := m.Segments
-	for i := range originalSegments {
-		originalSegments[i].Path = "changed"
-		originalSegments[i].Size++
-	}
-	*m = Manifest{Segments: []SegmentRef{}}
-	index, foundIndex := view.HistoryIndexRef(cfg, history)
-	accessor, foundAccessor := view.HistoryAccessorRef(cfg, history)
-	if !foundIndex || !foundAccessor || index != wantIndex || accessor != wantAccessor {
-		t.Fatal("external Manifest or SegmentRef mutation changed the detached view")
-	}
-	index.Path = "returned value mutation"
-	if again, _ := view.HistoryIndexRef(cfg, history); again != wantIndex {
-		t.Fatal("returned ref aliases the view")
-	}
+		wantAccessor, ok := cfg.HistoryAccessorRef(m, history)
+		if !ok {
+			t.Fatal("production fixture missing history accessor")
+		}
+		view := NewHistoryCompanionView(m)
+		if m.lookup != nil || view == nil || view.manifest.lookup == nil {
+			t.Fatal("view must own its index and leave the input unindexed")
+		}
+		if view.manifest.Chain != nil || view.manifest.Progress != nil || view.manifest.Retired != nil || cap(view.manifest.Segments) != len(m.Segments) {
+			t.Fatal("view retained unrelated manifest fields or active slice slack")
+		}
+		originalSegments := m.Segments
+		for i := range originalSegments {
+			originalSegments[i].Path = "changed"
+			originalSegments[i].Size++
+		}
+		*m = Manifest{Segments: []SegmentRef{}}
+		if _, foundIndex := view.HistoryIndexRef(cfg, history); foundIndex {
+			t.Fatal("self-indexed production fixture unexpectedly returned inverted index")
+		}
+		accessor, foundAccessor := view.HistoryAccessorRef(cfg, history)
+		if !foundAccessor || accessor != wantAccessor {
+			t.Fatal("external Manifest or SegmentRef mutation changed the detached view")
+		}
+		accessor.Path = "returned value mutation"
+		if again, _ := view.HistoryAccessorRef(cfg, history); again != wantAccessor {
+			t.Fatal("returned ref aliases the view")
+		}
+	})
+
+	t.Run("generic_with_inverted_index", func(t *testing.T) {
+		m := legacyManifestValidationFixture(4)
+		history := SegmentRef{}
+		for _, ref := range m.Segments {
+			if ref.Kind == SegmentHistory {
+				history = ref
+				break
+			}
+		}
+		wantIndex, okIdx := cfg.HistoryIndexRef(m, history)
+		wantAccessor, okAcc := cfg.HistoryAccessorRef(m, history)
+		if !okIdx || !okAcc {
+			t.Fatal("generic fixture missing expected companions")
+		}
+		view := NewHistoryCompanionView(m)
+		if m.lookup != nil || view == nil || view.manifest.lookup == nil {
+			t.Fatal("view must own its index and leave the input unindexed")
+		}
+		originalSegments := m.Segments
+		for i := range originalSegments {
+			originalSegments[i].Path = "changed"
+			originalSegments[i].Size++
+		}
+		*m = Manifest{Segments: []SegmentRef{}}
+		index, foundIndex := view.HistoryIndexRef(cfg, history)
+		accessor, foundAccessor := view.HistoryAccessorRef(cfg, history)
+		if !foundIndex || !foundAccessor || index != wantIndex || accessor != wantAccessor {
+			t.Fatal("external Manifest or SegmentRef mutation changed the detached view")
+		}
+		index.Path = "returned value mutation"
+		if again, _ := view.HistoryIndexRef(cfg, history); again != wantIndex {
+			t.Fatal("returned ref aliases the view")
+		}
+	})
 }
 
 func TestHistoryCompanionViewMatchesScanIdentity(t *testing.T) {
@@ -46,7 +88,7 @@ func TestHistoryCompanionViewMatchesScanIdentity(t *testing.T) {
 	for _, kind := range []SegmentKind{SegmentInverted, SegmentAccessor} {
 		for _, mutation := range []string{"none", "from", "to", "steps", "dataset", "kind", "path", "duplicate"} {
 			t.Run(string(kind)+"/"+mutation, func(t *testing.T) {
-				m := manifestValidationFixture(2)
+				m := legacyManifestValidationFixture(2)
 				for i := range m.Segments {
 					ref := &m.Segments[i]
 					if ref.Kind != kind || ref.FromTxNum != 0 {
@@ -122,8 +164,20 @@ func TestHistoryCompanionViewLimitFallsBackWithoutCopy(t *testing.T) {
 		if history.Kind != SegmentHistory {
 			continue
 		}
-		if _, ok := cfg.HistoryIndexRef(m, history); !ok {
-			t.Fatal("fallback lost companion")
+		if _, ok := cfg.HistoryAccessorRef(m, history); !ok {
+			t.Fatal("fallback lost accessor companion")
+		}
+	}
+	legacy := legacyManifestValidationFixture(2)
+	if newHistoryCompanionView(legacy, len(legacy.Segments)-1) != nil {
+		t.Fatal("oversized legacy input indexed")
+	}
+	for _, history := range legacy.Segments {
+		if history.Kind != SegmentHistory {
+			continue
+		}
+		if _, ok := cfg.HistoryIndexRef(legacy, history); !ok {
+			t.Fatal("fallback lost index companion")
 		}
 	}
 }
