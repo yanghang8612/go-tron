@@ -577,7 +577,7 @@ func TestPeerTrySendReturnValues(t *testing.T) {
 		t.Fatal("third TrySend on saturated queue must return false")
 	}
 	// Priority control lane uses ctrlWriteCh independently and should still accept.
-	if !p.TrySend(MsgPing, nil) {
+	if !p.TrySend(MsgLibp2pKeepAlivePing, nil) {
 		t.Fatal("priority control TrySend should succeed even when data queue is full")
 	}
 	// Budget-exceeded rejection must return false.

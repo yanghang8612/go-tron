@@ -108,7 +108,7 @@ func (l *peerInventoryLimits) allow(kind corepb.Inventory_InventoryType, count i
 
 func decodeInventory(payload []byte) (*corepb.Inventory, error) {
 	var inventory corepb.Inventory
-	if err := proto.Unmarshal(payload, &inventory); err != nil {
+	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(payload, &inventory); err != nil {
 		return nil, err
 	}
 	if inventory.Type != corepb.Inventory_BLOCK && inventory.Type != corepb.Inventory_TRX {

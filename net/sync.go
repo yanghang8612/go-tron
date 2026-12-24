@@ -3048,7 +3048,7 @@ func (ss *SyncService) SendSyncChainProbe(peer *p2p.Peer, peerHeadID types.Block
 // matching java-tron SyncBlockChainMsgHandler.
 func (ss *SyncService) HandleSyncBlockChain(peer *p2p.Peer, payload []byte) error {
 	var inv corepb.BlockInventory
-	if err := proto.Unmarshal(payload, &inv); err != nil {
+	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(payload, &inv); err != nil {
 		return err
 	}
 	if len(inv.Ids) == 0 || len(inv.Ids) > syncdl.MaxSyncChainIDs {

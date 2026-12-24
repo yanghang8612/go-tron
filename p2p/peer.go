@@ -476,9 +476,7 @@ func isPriorityControlCode(code byte) bool {
 		MsgLibp2pKeepAlivePong,
 		MsgLibp2pDisconnect,
 		MsgDisconnect,
-		MsgHello,
-		MsgPing,
-		MsgPong:
+		MsgHello:
 		return true
 	default:
 		return false
