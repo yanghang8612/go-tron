@@ -5,6 +5,7 @@ import (
 	"flag"
 	"io"
 	"net"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -418,8 +419,8 @@ func TestMainStartupRejectsInvalidTimeoutsAndAllowsPortZeroDisable(t *testing.T)
 	}
 
 	// Port 0 for HTTP, JSON-RPC, and gRPC skips constructing all three API servers
-	// cleanly during startup (reaches the backlog admission check without starting
-	// any API server or FilterManager goroutine).
+	// cleanly during startup (reaches the post-lifecycle --witness.keys-file check
+	// without starting any API server or FilterManager goroutine).
 	fixture := seedStoredReplayTestDatadir(t, false)
 	reserveFreePort := func(t *testing.T) string {
 		t.Helper()
@@ -445,9 +446,9 @@ func TestMainStartupRejectsInvalidTimeoutsAndAllowsPortZeroDisable(t *testing.T)
 		"--datadir", fixture.dir,
 		"--genesis", fixture.genesisPath,
 		"--prune.mode", "full",
-		"--history.backlog-admission",
-		"--history.backlog-high-blocks", "1000000",
-		"--history.backlog-low-blocks", "990000",
+		"--witness",
+		"--witness.key", "0101010101010101010101010101010101010101010101010101010101010101",
+		"--witness.keys-file", filepath.Join(t.TempDir(), "missing-witness-keys.txt"),
 		"--freezer.disable",
 		"--db.cache", "32",
 		"--db.memtable", "8",
@@ -460,7 +461,7 @@ func TestMainStartupRejectsInvalidTimeoutsAndAllowsPortZeroDisable(t *testing.T)
 		"--pprof.port", "0",
 	}
 	err := gtron(storedReplayTestContext(t, args...))
-	if err == nil || !strings.Contains(err.Error(), "history backlog admission requires enabled cold state history") {
-		t.Fatalf("gtron(port=0) error = %v, want clean reach to backlog admission check", err)
+	if err == nil || !strings.Contains(err.Error(), "witness keys file:") {
+		t.Fatalf("gtron(port=0) error = %v, want clean reach to post-lifecycle witness keys file check", err)
 	}
 }
