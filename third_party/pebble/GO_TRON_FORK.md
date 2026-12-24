@@ -105,3 +105,31 @@ The predeclared untimed high-L0 proof selected the smallest sufficient bound,
 16, from 4/8/16/32. High-16 still had 3,996 all-leased fallbacks over 68,732
 requests at 16, versus 52,348 at four; 32 was not selected. This construction
 proof is not an end-to-end speed or online throughput claim.
+
+
+## December 24: bounded Zstd encoder memory and CLOCK-Pro shard sizing
+
+1. **`sstable/compression.go`, `sstable/compression_cgo.go`, `sstable/compression_nocgo.go`**:
+   Both shared Zstd block encoders (`SpeedDefault` and the fork's L6
+   `SpeedBetterCompression` path added in Stage A) now configure
+   `zstd.WithWindowSize(256<<10)`, `zstd.WithLowerEncoderMem(true)`, and
+   `zstd.WithEncoderConcurrency(zstdEncoderConcurrency(runtime.GOMAXPROCS(0)))`
+   (clamped to `[2, 16]` using `(procs+1)/2`). Upstream Pebble/klauspost
+   defaulted to an 8 MiB window and `GOMAXPROCS` slots, permanently pinning
+   ~614 MiB of live Go heap on 16-core hosts despite 16 KiB SST blocks. Wire
+   framing (standard RFC 8878 Zstd frames + Pebble block type/uvarint length
+   prefix) is unchanged and remains fully rollback-compatible with upstream
+   Pebble and older `gtron` builds.
+
+2. **`internal/cache/clockpro.go`**:
+   `cacheShardCount` for large caches (`>= 256 MiB`) replaces the earlier
+   `min(16*procs, size/16MiB)` rule with the monotonic dual-floor policy
+   `min(4*procs, max(4, size/128MiB, min(2*procs, size/32MiB)))`. Over-sharding
+   a 5.5 GiB `chaindata` cache into 256 ~20 MiB shards caused 30 shards to
+   exceed 100% capacity from monolithic 1.5–4.1 MiB L6 Bloom filters alone.
+   The updated policy yields 44 shards (~116 MiB usable/shard, zero filter
+   overflow) on 5.5 GiB, 16 shards (32 MiB/shard) on 512 MiB `history`, and
+   upstream's 64 shards (`4*procs`) on 12 GiB caches while preserving the
+   `< 256 MiB` small-cache policy verbatim.
+
+No upstream provenance hashes in `UPSTREAM_FILES.json` are changed.

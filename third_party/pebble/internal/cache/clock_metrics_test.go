@@ -213,39 +213,67 @@ func TestCacheShardCountScaling(t *testing.T) {
 		{name: "below_256mb_16cpu_small_policy", size: (256 << 20) - 1, procs: 16, want: 4},
 		{name: "below_256mb_17cpu_small_policy", size: (256 << 20) - 1, procs: 17, want: 4},
 		{name: "below_256mb_32cpu_small_policy", size: (256 << 20) - 1, procs: 32, want: 4},
-		{name: "256mb_1cpu_enforces_16mb_floor", size: 256 << 20, procs: 1, want: 16},
-		{name: "256mb_4cpu_enforces_16mb_floor", size: 256 << 20, procs: 4, want: 16},
-		{name: "256mb_8cpu_enforces_16mb_floor", size: 256 << 20, procs: 8, want: 16},
-		{name: "256mb_15cpu_enforces_16mb_floor", size: 256 << 20, procs: 15, want: 16},
-		{name: "256mb_16cpu_enforces_16mb_floor", size: 256 << 20, procs: 16, want: 16},
-		{name: "256mb_17cpu_no_discontinuity", size: 256 << 20, procs: 17, want: 16},
-		{name: "256mb_32cpu_enforces_16mb_floor", size: 256 << 20, procs: 32, want: 16},
-		{name: "256mb_plus1_1cpu_enforces_16mb_floor", size: (256 << 20) + 1, procs: 1, want: 16},
-		{name: "256mb_plus1_4cpu_enforces_16mb_floor", size: (256 << 20) + 1, procs: 4, want: 16},
-		{name: "256mb_plus1_8cpu_enforces_16mb_floor", size: (256 << 20) + 1, procs: 8, want: 16},
-		{name: "256mb_plus1_15cpu_enforces_16mb_floor", size: (256 << 20) + 1, procs: 15, want: 16},
-		{name: "256mb_plus1_16cpu_enforces_16mb_floor", size: (256 << 20) + 1, procs: 16, want: 16},
-		{name: "256mb_plus1_17cpu_enforces_16mb_floor", size: (256 << 20) + 1, procs: 17, want: 16},
-		{name: "256mb_plus1_32cpu_enforces_16mb_floor", size: (256 << 20) + 1, procs: 32, want: 16},
-		{name: "512mb_16cpu_enforces_16mb_floor", size: 512 << 20, procs: 16, want: 32},
-		{name: "512mb_32cpu_enforces_16mb_floor", size: 512 << 20, procs: 32, want: 32},
-		{name: "2gb_16cpu_scales_by_16mb_floor", size: 2 << 30, procs: 16, want: 128},
-		{name: "6gb_16cpu_hits_16x_procs", size: 6 << 30, procs: 16, want: 256},
-		{name: "12gb_16cpu_caps_at_16x_procs", size: 12 << 30, procs: 16, want: 256},
-		{name: "1gb_8cpu_scales_to_64", size: 1 << 30, procs: 8, want: 64},
-		{name: "6gb_1cpu_caps_at_16", size: 6 << 30, procs: 1, want: 16},
-		{name: "zero_procs_safe", size: 6 << 30, procs: 0, want: 16},
-		{name: "negative_procs_safe", size: 6 << 30, procs: -8, want: 16},
-		{name: "max_int_procs_overflow_safe", size: 6 << 30, procs: math.MaxInt, want: 384},
-		{name: "max_int64_size_overflow_safe", size: math.MaxInt64, procs: 16, want: 256},
+		{name: "256mb_1cpu_caps_at_4x_procs", size: 256 << 20, procs: 1, want: 4},
+		{name: "256mb_4cpu_enforces_32mb_mid_floor", size: 256 << 20, procs: 4, want: 8},
+		{name: "256mb_8cpu_enforces_32mb_mid_floor", size: 256 << 20, procs: 8, want: 8},
+		{name: "256mb_15cpu_enforces_32mb_mid_floor", size: 256 << 20, procs: 15, want: 8},
+		{name: "256mb_16cpu_enforces_32mb_mid_floor", size: 256 << 20, procs: 16, want: 8},
+		{name: "256mb_17cpu_enforces_32mb_mid_floor", size: 256 << 20, procs: 17, want: 8},
+		{name: "256mb_32cpu_enforces_32mb_mid_floor", size: 256 << 20, procs: 32, want: 8},
+		{name: "256mb_plus1_16cpu_enforces_32mb_mid_floor", size: (256 << 20) + 1, procs: 16, want: 8},
+		{name: "512mb_history_16cpu_keeps_16_shards", size: 512 << 20, procs: 16, want: 16},
+		{name: "512mb_history_4cpu_caps_mid_at_2x_procs", size: 512 << 20, procs: 4, want: 8},
+		{name: "512mb_history_32cpu_enforces_32mb_mid_floor", size: 512 << 20, procs: 32, want: 16},
+		{name: "1gb_8cpu_caps_mid_at_2x_procs", size: 1 << 30, procs: 8, want: 16},
+		{name: "1gb_16cpu_enforces_32mb_mid_floor", size: 1 << 30, procs: 16, want: 32},
+		{name: "2gb_16cpu_caps_mid_at_2x_procs", size: 2 << 30, procs: 16, want: 32},
+		{name: "5500mb_chaindev016_16cpu_enforces_128mb_floor", size: 5632 << 20, procs: 16, want: 44},
+		{name: "6gb_16cpu_enforces_128mb_floor", size: 6 << 30, procs: 16, want: 48},
+		{name: "7500mb_8192split_16cpu_enforces_128mb_floor", size: 7680 << 20, procs: 16, want: 60},
+		{name: "8gb_16cpu_hits_4x_procs", size: 8 << 30, procs: 16, want: 64},
+		{name: "11500mb_mainnet_16cpu_caps_at_4x_procs", size: 11776 << 20, procs: 16, want: 64},
+		{name: "12gb_16cpu_caps_at_4x_procs", size: 12 << 30, procs: 16, want: 64},
+		{name: "6gb_1cpu_caps_at_4x_procs", size: 6 << 30, procs: 1, want: 4},
+		{name: "zero_procs_safe", size: 6 << 30, procs: 0, want: 4},
+		{name: "negative_procs_safe", size: 6 << 30, procs: -8, want: 4},
+		{name: "max_int_procs_overflow_safe", size: 6 << 30, procs: math.MaxInt, want: 192},
+		{name: "max_int64_size_overflow_safe", size: math.MaxInt64, procs: 16, want: 64},
 	}
 	for _, tc := range tests {
 		got := cacheShardCount(tc.size, tc.procs)
 		if got != tc.want {
 			t.Errorf("%s: cacheShardCount(%d, %d) = %d, want %d", tc.name, tc.size, tc.procs, got, tc.want)
 		}
-		if tc.size >= 256<<20 && tc.size/int64(got) < 16<<20 {
-			t.Errorf("%s: shard size %d < 16 MiB (shards=%d)", tc.name, tc.size/int64(got), got)
+		if tc.size >= 256<<20 && tc.size/int64(got) < 32<<20 {
+			t.Errorf("%s: shard size %d < 32 MiB (shards=%d)", tc.name, tc.size/int64(got), got)
+		}
+		if tc.size >= 4<<30 && tc.procs > 0 && tc.procs <= 16 && tc.size/int64(got) < 128<<20 {
+			t.Errorf("%s: large cache shard size %d < 128 MiB (shards=%d)", tc.name, tc.size/int64(got), got)
+		}
+	}
+
+	// Verify monotonic non-decreasing shard counts across large cache sizes and
+	// processor counts so raising memory or CPU never drops shard count.
+	sizes := []int64{256 << 20, 512 << 20, 1 << 30, 2 << 30, 4 << 30, 5632 << 20, 7680 << 20, 8 << 30, 12 << 30}
+	procsList := []int{1, 2, 4, 8, 15, 16, 32}
+	for _, p := range procsList {
+		prev := 0
+		for _, sz := range sizes {
+			got := cacheShardCount(sz, p)
+			if got < prev {
+				t.Fatalf("non-monotonic in size at procs=%d size=%d: got=%d < prev=%d", p, sz, got, prev)
+			}
+			prev = got
+		}
+	}
+	for _, sz := range sizes {
+		prev := 0
+		for _, p := range procsList {
+			got := cacheShardCount(sz, p)
+			if got < prev {
+				t.Fatalf("non-monotonic in procs at size=%d procs=%d: got=%d < prev=%d", sz, p, got, prev)
+			}
+			prev = got
 		}
 	}
 

@@ -8,6 +8,7 @@
 package sstable
 
 import (
+	"runtime"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
@@ -24,7 +25,13 @@ var (
 func sharedZstdCodec() (*zstd.Encoder, *zstd.Decoder) {
 	zstdCodecOnce.Do(func() {
 		var err error
-		zstdEnc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+		zstdEnc, err = zstd.NewWriter(
+			nil,
+			zstd.WithEncoderLevel(zstd.SpeedDefault),
+			zstd.WithWindowSize(zstdEncoderWindowBytes),
+			zstd.WithLowerEncoderMem(true),
+			zstd.WithEncoderConcurrency(zstdEncoderConcurrency(runtime.GOMAXPROCS(0))),
+		)
 		if err != nil {
 			panic(err)
 		}
@@ -39,7 +46,13 @@ func sharedZstdCodec() (*zstd.Encoder, *zstd.Decoder) {
 func sharedZstdBetterEncoder() *zstd.Encoder {
 	zstdBetterOnce.Do(func() {
 		var err error
-		zstdBetterEnc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBetterCompression))
+		zstdBetterEnc, err = zstd.NewWriter(
+			nil,
+			zstd.WithEncoderLevel(zstd.SpeedBetterCompression),
+			zstd.WithWindowSize(zstdEncoderWindowBytes),
+			zstd.WithLowerEncoderMem(true),
+			zstd.WithEncoderConcurrency(zstdEncoderConcurrency(runtime.GOMAXPROCS(0))),
+		)
 		if err != nil {
 			panic(err)
 		}

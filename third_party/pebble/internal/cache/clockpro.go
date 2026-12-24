@@ -723,7 +723,9 @@ func New(size int64) *Cache {
 	// Experimentally, we've observed contention contributing to tail latencies
 	// at 2 shards per processor. Small caches (< 256 MiB) use 4 shards per
 	// processor (clamped to 4 when shards would fall below 4 MiB); large caches
-	// (>= 256 MiB) scale up to 16 shards per processor with a >= 16 MiB floor.
+	// (>= 256 MiB) cap at upstream's 4 shards per processor while maintaining
+	// large enough per-shard capacity to hold multi-MiB monolithic Bloom filter
+	// blocks without per-shard overflow.
 	return newShards(size, cacheShardCount(size, runtime.GOMAXPROCS(0)))
 }
 
@@ -731,30 +733,49 @@ func New(size int64) *Cache {
 //
 // Small caches (< 256 MiB) intentionally preserve upstream Pebble's exact
 // 4*GOMAXPROCS policy (clamped to 4 when shards would fall below 4 MiB) so
-// small-cache tests and defaults remain unchanged. Large caches (>= 256 MiB)
-// switch to a monotonic large-cache policy capped at 16*GOMAXPROCS with a
-// strict >= 16 MiB per-shard floor (min(16*procs, size/16MiB)), eliminating
-// processor-count discontinuities at 256 MiB and reducing per-shard RWMutex
-// contention on production sync caches.
+// small-cache tests and defaults remain unchanged.
+//
+// Large caches (>= 256 MiB) use a monotonic dual-floor policy capped at
+// upstream's 4*procs:
+//
+//	min(4*procs, max(4, size/128MiB, min(2*procs, size/32MiB)))
+//
+// This avoids over-sharding multi-GiB caches into tiny shards that cannot hold
+// multi-MiB monolithic L6 Bloom filter blocks (e.g., 5.5 GiB on 16 cores gets
+// 44 shards of 128 MiB instead of 256 shards of 22 MiB), while keeping medium
+// caches such as the 512 MiB history store at 16 shards (32 MiB/shard) instead
+// of collapsing them to 4 shards.
 func cacheShardCount(size int64, procs int) int {
 	if procs < 1 {
 		procs = 1
 	}
-	if procs > math.MaxInt/16 {
-		procs = math.MaxInt / 16
+	if procs > math.MaxInt/4 {
+		procs = math.MaxInt / 4
 	}
 
 	const (
 		largeCacheMinSize      = 256 << 20 // 256 MiB
-		largeCacheMinShardSize = 16 << 20  // 16 MiB
+		midCacheMinShardSize   = 32 << 20  // 32 MiB
+		largeCacheMinShardSize = 128 << 20 // 128 MiB
 	)
 	if size >= largeCacheMinSize {
-		target := int64(procs) * 16
-		maxBySize := size / largeCacheMinShardSize
-		if maxBySize > target {
-			maxBySize = target
+		maxShards := int64(procs) * 4
+		midCap := int64(procs) * 2
+		midShards := size / midCacheMinShardSize
+		if midShards > midCap {
+			midShards = midCap
 		}
-		return int(maxBySize)
+		shards := size / largeCacheMinShardSize
+		if midShards > shards {
+			shards = midShards
+		}
+		if shards < 4 {
+			shards = 4
+		}
+		if shards > maxShards {
+			shards = maxShards
+		}
+		return int(shards)
 	}
 
 	m := 4 * procs

@@ -13,6 +13,36 @@ import (
 	"github.com/golang/snappy"
 )
 
+const (
+	// zstdEncoderWindowBytes bounds the Zstd match window for Pebble SSTable
+	// compression. L5/L6 data and index blocks default to 16 KiB, with occasional
+	// oversized single-entry blocks; a 256 KiB window preserves full match reach
+	// across standard and moderately large blocks while preventing klauspost's
+	// default 8 MiB window from pinning 16 MiB history buffers per encoder slot.
+	zstdEncoderWindowBytes = 256 << 10
+
+	zstdMinEncoderConcurrency = 2
+	zstdMaxEncoderConcurrency = 16
+)
+
+// zstdEncoderConcurrency bounds the shared Zstd encoder pool to match Pebble's
+// compaction concurrency budget ((procs+1)/2), clamped to [2, 16]. Uses
+// explicit bounds instead of Go 1.21 min/max to preserve third_party/pebble's
+// go 1.20 module compatibility.
+func zstdEncoderConcurrency(procs int) int {
+	if procs <= 0 {
+		return zstdMinEncoderConcurrency
+	}
+	if procs >= zstdMaxEncoderConcurrency*2 {
+		return zstdMaxEncoderConcurrency
+	}
+	n := (procs + 1) / 2
+	if n < zstdMinEncoderConcurrency {
+		return zstdMinEncoderConcurrency
+	}
+	return n
+}
+
 func decompressedLen(blockType blockType, b []byte) (int, int, error) {
 	switch blockType {
 	case noCompressionBlockType:
