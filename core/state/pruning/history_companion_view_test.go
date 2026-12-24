@@ -322,12 +322,12 @@ func TestHistoryCompanionGateParallelStatErrorOrder(t *testing.T) {
 		to := from + 9
 		base := fmt.Sprintf("history/state-domain-change-%d-%d", from, to)
 		specs := []struct {
-			kind snapshots.SegmentKind
-			ext  string
+			kind        snapshots.SegmentKind
+			ext         string
+			selfIndexed bool
 		}{
-			{snapshots.SegmentHistory, ".seg"},
-			{snapshots.SegmentInverted, ".idx"},
-			{snapshots.SegmentAccessor, ".kv"},
+			{snapshots.SegmentHistory, ".seg", false},
+			{snapshots.SegmentAccessor, ".kv", true},
 		}
 		for _, spec := range specs {
 			rel := base + spec.ext
@@ -336,13 +336,14 @@ func TestHistoryCompanionGateParallelStatErrorOrder(t *testing.T) {
 				t.Fatal(err)
 			}
 			refs = append(refs, snapshots.SegmentRef{
-				Dataset:   snapshots.SegmentDatasetStateDomainChange,
-				Kind:      spec.kind,
-				FromTxNum: from,
-				ToTxNum:   to,
-				Path:      rel,
-				Size:      1,
-				Checksum:  "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+				Dataset:     snapshots.SegmentDatasetStateDomainChange,
+				Kind:        spec.kind,
+				FromTxNum:   from,
+				ToTxNum:     to,
+				Path:        rel,
+				Size:        1,
+				SelfIndexed: spec.selfIndexed,
+				Checksum:    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			})
 		}
 	}

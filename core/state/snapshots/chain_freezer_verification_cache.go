@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	chainFreezerVerificationCacheVersion    = 1
-	chainFreezerVerificationCacheFile       = ".chain-freezer-verification-v1.json"
+	chainFreezerVerificationCacheVersion    = 2
+	chainFreezerVerificationCacheFile       = ".chain-freezer-verification-v2.json"
 	maxChainFreezerVerificationCacheBytes   = 512 << 20
 	maxChainFreezerVerificationCacheEntries = 1_000_000
 	chainFreezerVerificationMetricsPrefix   = "state/snapshot/chain_freezer/verification/"

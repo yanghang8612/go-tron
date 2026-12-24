@@ -120,9 +120,11 @@ func TestChainFreezerVerificationCacheEncodingStrictLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	curVer := fmt.Sprintf(`"version":%d`, chainFreezerVerificationCacheVersion)
+	badVer := fmt.Sprintf(`"version":%d`, chainFreezerVerificationCacheVersion+1)
 	cases := map[string][]byte{
-		"unknown_field": bytes.Replace(valid, []byte(`"version":1`), []byte(`"version":1,"unexpected":true`), 1),
-		"wrong_version": bytes.Replace(valid, []byte(`"version":1`), []byte(`"version":2`), 1),
+		"unknown_field": bytes.Replace(valid, []byte(curVer), []byte(curVer+`,"unexpected":true`), 1),
+		"wrong_version": bytes.Replace(valid, []byte(curVer), []byte(badVer), 1),
 		"bad_checksum":  bytes.Replace(valid, []byte(fmt.Sprintf("%064x", 1)), []byte("invalid"), 1),
 		"bad_path":      bytes.Replace(valid, []byte(`"path":"log/`), []byte(`"path":"../`), 1),
 	}

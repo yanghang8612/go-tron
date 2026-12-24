@@ -7,6 +7,20 @@ import (
 )
 
 func manifestValidationFixture(n int) *Manifest {
+	refs := make([]SegmentRef, 0, n*4)
+	for i := 0; i < n; i++ {
+		from, to := uint64(i*10), uint64(i*10+9)
+		refs = append(refs,
+			SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: from, ToTxNum: to, Path: fmt.Sprintf("history/state-domain-change-%d-%d.seg", from, to)},
+			SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor, FromTxNum: from, ToTxNum: to, SelfIndexed: true, Path: fmt.Sprintf("history/state-domain-change-%d-%d.kv", from, to)},
+			SegmentRef{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLog, FromTxNum: from, ToTxNum: to, Path: fmt.Sprintf("log/event-%d.seg", i)},
+			SegmentRef{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLogIndex, FromTxNum: from, ToTxNum: to, Path: fmt.Sprintf("log/event-%d.idx", i)},
+		)
+	}
+	return NewManifest(0, uint64(n*10-1), refs)
+}
+
+func legacyManifestValidationFixture(n int) *Manifest {
 	refs := make([]SegmentRef, 0, n*5)
 	for i := 0; i < n; i++ {
 		from, to := uint64(i*10), uint64(i*10+9)
@@ -22,7 +36,7 @@ func manifestValidationFixture(n int) *Manifest {
 }
 
 func TestManifestIndexedCompanionIdentity(t *testing.T) {
-	base := manifestValidationFixture(128)
+	base := legacyManifestValidationFixture(128)
 	if err := base.Validate(); err != nil {
 		t.Fatal(err)
 	}

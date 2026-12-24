@@ -213,7 +213,7 @@ func TestManifestRejectsKVDomainOnNonKVDataset(t *testing.T) {
 }
 
 func TestManifestAcceptsStateDomainChangeIndexedDatasets(t *testing.T) {
-	manifest := NewManifest(100, 200, []SegmentRef{
+	legacy := NewManifest(100, 200, []SegmentRef{
 		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 100, ToTxNum: 150, Path: "history/state-domain-change-100-150.seg"},
 		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentInverted, FromTxNum: 100, ToTxNum: 150, Path: "history/state-domain-change-100-150.idx"},
 		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor, FromTxNum: 100, ToTxNum: 150, Path: "history/state-domain-change-100-150.kv"},
@@ -221,11 +221,24 @@ func TestManifestAcceptsStateDomainChangeIndexedDatasets(t *testing.T) {
 		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentInverted, FromTxNum: 151, ToTxNum: 200, Path: "history/state-domain-change-151-200.idx"},
 		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor, FromTxNum: 151, ToTxNum: 200, Path: "history/state-domain-change-151-200.kv"},
 	})
-	if err := manifest.Validate(); err != nil {
-		t.Fatalf("state domain change manifest rejected: %v", err)
+	if err := legacy.Validate(); err != nil {
+		t.Fatalf("generic state domain change manifest rejected: %v", err)
 	}
-	if err := manifest.ValidateProduction(); err != nil {
-		t.Fatalf("production state domain change manifest rejected: %v", err)
+	if err := legacy.ValidateProduction(); err == nil {
+		t.Fatal("production validation accepted legacy standalone .idx state-domain-change manifest")
+	}
+
+	prod := NewManifest(100, 200, []SegmentRef{
+		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 100, ToTxNum: 150, Path: "history/state-domain-change-100-150.seg"},
+		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor, FromTxNum: 100, ToTxNum: 150, SelfIndexed: true, Path: "history/state-domain-change-100-150.kv"},
+		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 151, ToTxNum: 200, Path: "history/state-domain-change-151-200.seg"},
+		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor, FromTxNum: 151, ToTxNum: 200, SelfIndexed: true, Path: "history/state-domain-change-151-200.kv"},
+	})
+	if err := prod.Validate(); err != nil {
+		t.Fatalf("v1.0 state domain change manifest rejected: %v", err)
+	}
+	if err := prod.ValidateProduction(); err != nil {
+		t.Fatalf("production v1.0 state domain change manifest rejected: %v", err)
 	}
 }
 

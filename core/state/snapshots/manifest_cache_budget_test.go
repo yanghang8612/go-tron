@@ -183,15 +183,7 @@ func TestManifestCacheConcurrentBudgetChanges(t *testing.T) {
 // The production-sized catalog uses the observed active/retired counts, with
 // synthetic paths and checksums. It does not open or claim to model segment I/O.
 func cachedManifestLargeCatalogFixture(longPaths bool) *Manifest {
-	m := cachedManifestFixture(5177)
-	m.VisibleTxEnd += 10
-	for i, kind := range []SegmentKind{SegmentHistory, SegmentInverted, SegmentAccessor} {
-		m.Segments = append(m.Segments, SegmentRef{
-			Dataset: SegmentDatasetStateDomainChange, Kind: kind, FromTxNum: 51770, ToTxNum: 51779,
-			Path: fmt.Sprintf("history/state-domain-change-51770-51779.%s", []string{"seg", "idx", "kv"}[i]),
-			Size: 1024, Checksum: "sha256:" + strings.Repeat("b", 64),
-		})
-	}
+	m := cachedManifestFixture(6472)
 	m.Retired = make([]SegmentRef, 35532)
 	if longPaths {
 		for i := range m.Segments {

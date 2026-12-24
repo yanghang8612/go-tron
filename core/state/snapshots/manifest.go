@@ -759,7 +759,10 @@ func (m *Manifest) ValidateProduction() error {
 	if m == nil {
 		return errors.New("snapshots: nil manifest")
 	}
-	return validateProductionHistorySegments(m)
+	if err := validateProductionHistorySegments(m); err != nil {
+		return err
+	}
+	return validateProductionEventLogIndexCompanions(m)
 }
 
 func (m *Manifest) ValidateChainIdentity(expected ChainIdentity) error {
@@ -1015,8 +1018,16 @@ func validateProductionHistorySegments(manifest *Manifest) error {
 		return nil
 	}
 	registry := DefaultDomainRegistry()
+	byPath := make(map[string]*SegmentRef, len(manifest.Segments))
 	for i := range manifest.Segments {
 		ref := &manifest.Segments[i]
+		byPath[ref.Path] = ref
+	}
+	for i := range manifest.Segments {
+		ref := &manifest.Segments[i]
+		if ref.normalizedDataset() == SegmentDatasetStateDomainChange && ref.Kind == SegmentInverted {
+			return unsupportedLegacyHistorySegmentError(fmt.Sprintf("standalone .idx companion %q", ref.Path))
+		}
 		if ref.Kind != SegmentHistory {
 			continue
 		}
@@ -1026,6 +1037,57 @@ func validateProductionHistorySegments(manifest *Manifest) error {
 		}
 		if !cfg.IsHistoryBinarySegmentPath(ref.Path) {
 			return fmt.Errorf("snapshots: production %s history segment %q must use binary .seg history with registered companions", cfg.Dataset, ref.Path)
+		}
+		if ref.normalizedDataset() == SegmentDatasetStateDomainChange {
+			accPath := cfg.HistoryAccessorPathFor(ref.Path)
+			accRef, ok := byPath[accPath]
+			if !ok || accRef.Kind != SegmentAccessor || !accRef.SelfIndexed ||
+				accRef.normalizedDataset() != SegmentDatasetStateDomainChange ||
+				accRef.Domain != ref.Domain ||
+				accRef.FromTxNum != ref.FromTxNum || accRef.ToTxNum != ref.ToTxNum ||
+				accRef.AggregationSteps != ref.AggregationSteps {
+				return fmt.Errorf("snapshots: production %s history segment %q requires matching self-indexed V13 accessor %q", cfg.Dataset, ref.Path, accPath)
+			}
+		}
+	}
+	return nil
+}
+
+func validateProductionEventLogIndexCompanions(manifest *Manifest) error {
+	if manifest == nil {
+		return nil
+	}
+	type blockRange struct {
+		from, to uint64
+	}
+	var eventRanges map[blockRange]int
+	var hasIndexes bool
+	for i := range manifest.Segments {
+		ref := &manifest.Segments[i]
+		if ref.normalizedDataset() != SegmentDatasetEventLog {
+			continue
+		}
+		if ref.Kind == SegmentEventLogIndex {
+			hasIndexes = true
+		}
+	}
+	if !hasIndexes {
+		return nil
+	}
+	eventRanges = make(map[blockRange]int)
+	for i := range manifest.Segments {
+		ref := &manifest.Segments[i]
+		if ref.normalizedDataset() == SegmentDatasetEventLog && ref.Kind == SegmentEventLog {
+			eventRanges[blockRange{from: ref.FromTxNum, to: ref.ToTxNum}]++
+		}
+	}
+	for i := range manifest.Segments {
+		ref := &manifest.Segments[i]
+		if ref.normalizedDataset() != SegmentDatasetEventLog || ref.Kind != SegmentEventLogIndex {
+			continue
+		}
+		if count := eventRanges[blockRange{from: ref.FromTxNum, to: ref.ToTxNum}]; count != 1 {
+			return fmt.Errorf("snapshots: production event-log-index %q [%d,%d] requires 1 exact matching event-log segment, got %d", ref.Path, ref.FromTxNum, ref.ToTxNum, count)
 		}
 	}
 	return nil

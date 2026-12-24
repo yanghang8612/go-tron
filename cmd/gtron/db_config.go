@@ -33,6 +33,10 @@ func openPebbleDB(ctx *cli.Context, path string) (ethdb.KeyValueStore, error) {
 			}
 			return nil, fmt.Errorf("history layout conversion is incomplete; use a pre-v1.0 binary (archive/pre-v1-legacy-cleanup) to finish migrating or resync cleanly")
 		}
+		if err := rawdb.CheckNoLegacyStateChangePostingV3(hot); err != nil {
+			hot.Close()
+			return nil, err
+		}
 		return hot, nil
 	}
 	historyPath := ctx.String(historyStoreFlag.Name)

@@ -77,7 +77,7 @@ func TestManifestValidationRangesPreserveAllChecks(t *testing.T) {
 	assertManifestValidationOracle(t, nil)
 	for _, mutation := range []string{"none", "version", "visible", "chain", "kind", "dataset", "domain", "inverted", "outside", "absolute", "parent", "unclean", "duplicate", "steps", "missing-index", "orphan", "retired-kind", "retired-path", "legacy-json"} {
 		t.Run(mutation, func(t *testing.T) {
-			m := manifestValidationFixture(3)
+			m := legacyManifestValidationFixture(3)
 			history, index := -1, -1
 			for i := range m.Segments {
 				if m.Segments[i].FromTxNum == 0 && m.Segments[i].Kind == SegmentHistory {

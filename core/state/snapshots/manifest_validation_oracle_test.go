@@ -97,19 +97,24 @@ func frozenValidateHistoryBinaryCompanionTriples(manifest *Manifest, byPath map[
 		if !ok || ref.Kind != SegmentHistory || !cfg.IsHistoryBinarySegmentPath(ref.Path) {
 			continue
 		}
-		if cfg.HasHistoryInvertedIndex {
-			idxRef, ok := companion(cfg, ref, SegmentInverted, cfg.HistoryIndexPathFor(ref.Path))
-			if !ok {
-				return fmt.Errorf("snapshots: binary %s history %q missing required index %q", cfg.Dataset, ref.Path, cfg.HistoryIndexPathFor(ref.Path))
-			}
-			historyByCompanion[idxRef.Path] = struct{}{}
-		}
+		var accessorRef *SegmentRef
+		var hasAccessor bool
 		if cfg.HasHistoryAccessor {
-			accessorRef, ok := companion(cfg, ref, SegmentAccessor, cfg.HistoryAccessorPathFor(ref.Path))
-			if !ok {
+			accessorRef, hasAccessor = companion(cfg, ref, SegmentAccessor, cfg.HistoryAccessorPathFor(ref.Path))
+			if !hasAccessor {
 				return fmt.Errorf("snapshots: binary %s history %q missing required accessor %q", cfg.Dataset, ref.Path, cfg.HistoryAccessorPathFor(ref.Path))
 			}
 			historyByCompanion[accessorRef.Path] = struct{}{}
+		}
+		if cfg.HasHistoryInvertedIndex {
+			idxRef, ok := companion(cfg, ref, SegmentInverted, cfg.HistoryIndexPathFor(ref.Path))
+			if !ok {
+				if !(hasAccessor && accessorRef.SelfIndexed) {
+					return fmt.Errorf("snapshots: binary %s history %q missing required index %q", cfg.Dataset, ref.Path, cfg.HistoryIndexPathFor(ref.Path))
+				}
+			} else {
+				historyByCompanion[idxRef.Path] = struct{}{}
+			}
 		}
 	}
 	for _, ref := range manifest.Segments {
@@ -176,13 +181,31 @@ func frozenValidateProductionHistorySegments(manifest *Manifest) error {
 		return nil
 	}
 	registry := DefaultDomainRegistry()
+	byPath := make(map[string]SegmentRef, len(manifest.Segments))
 	for _, ref := range manifest.Segments {
+		byPath[ref.Path] = ref
+	}
+	for _, ref := range manifest.Segments {
+		if ref.normalizedDataset() == SegmentDatasetStateDomainChange && ref.Kind == SegmentInverted {
+			return unsupportedLegacyHistorySegmentError(fmt.Sprintf("standalone .idx companion %q", ref.Path))
+		}
 		cfg, ok := registry.ConfigForRef(ref)
 		if !ok || !cfg.HasHistory || ref.Kind != SegmentHistory {
 			continue
 		}
 		if !cfg.IsHistoryBinarySegmentPath(ref.Path) {
 			return fmt.Errorf("snapshots: production %s history segment %q must use binary .seg history with registered companions", cfg.Dataset, ref.Path)
+		}
+		if ref.normalizedDataset() == SegmentDatasetStateDomainChange {
+			accPath := cfg.HistoryAccessorPathFor(ref.Path)
+			accRef, ok := byPath[accPath]
+			if !ok || accRef.Kind != SegmentAccessor || !accRef.SelfIndexed ||
+				accRef.normalizedDataset() != SegmentDatasetStateDomainChange ||
+				accRef.Domain != ref.Domain ||
+				accRef.FromTxNum != ref.FromTxNum || accRef.ToTxNum != ref.ToTxNum ||
+				accRef.AggregationSteps != ref.AggregationSteps {
+				return fmt.Errorf("snapshots: production %s history segment %q requires matching self-indexed V13 accessor %q", cfg.Dataset, ref.Path, accPath)
+			}
 		}
 	}
 	return nil

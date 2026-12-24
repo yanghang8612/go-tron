@@ -38,7 +38,7 @@ func clearReceiptProcessEntry(t *testing.T, dir string, refs [3]SegmentRef) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := sha256.Sum256(append(append([]byte("gtron-history-staging-receipt-checksum-v1\x00"), dir...), id[:]...))
+	key := sha256.Sum256(append(append([]byte(historyStagingReceiptChecksumCachePrefix), dir...), id[:]...))
 	historyStagingReceiptChecksumCache.Lock()
 	delete(historyStagingReceiptChecksumCache.trios, key)
 	historyStagingReceiptChecksumCache.Unlock()

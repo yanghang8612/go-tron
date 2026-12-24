@@ -20,8 +20,8 @@ import (
 )
 
 const (
-	snapshotCoverageVerificationCacheVersion = 1
-	snapshotCoverageVerificationCacheFile    = ".state-domain-history-verification-v1.json"
+	snapshotCoverageVerificationCacheVersion = 2
+	snapshotCoverageVerificationCacheFile    = ".state-domain-history-verification-v2.json"
 	maxSnapshotVerificationCacheBytes        = 512 << 20
 	maxSnapshotVerificationCacheEntries      = 1_000_000
 )

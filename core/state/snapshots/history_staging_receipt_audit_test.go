@@ -47,7 +47,7 @@ func TestHistoryStagingReceiptAuditReusesOneTrioAcrossBuckets(t *testing.T) {
 		if bucket == 1 {
 			// A long startup can evict this entry from the bounded process cache.
 			// The pinned task must keep its first successful authentication.
-			key := sha256.Sum256(append(append([]byte("gtron-history-staging-receipt-checksum-v1\x00"), dir...), id[:]...))
+			key := sha256.Sum256(append(append([]byte(historyStagingReceiptChecksumCachePrefix), dir...), id[:]...))
 			historyStagingReceiptChecksumCache.Lock()
 			_, cached := historyStagingReceiptChecksumCache.trios[key]
 			delete(historyStagingReceiptChecksumCache.trios, key)

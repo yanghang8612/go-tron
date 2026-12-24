@@ -539,6 +539,8 @@ var (
 	// Value: canonical tag 1 bytes or tag 2 compact 32-byte word. Logical keys
 	// remain exact, including both halves of Java's storage row identity.
 	stateKVLatestPrefix = []byte("kv3-")
+	// Rejection-only guard for residual pre-v1.0 legacy latest state rows.
+	legacyStateKVLatestPrefix = []byte("state-kv-latest-v2-")
 
 	// stateAccountLatestPrefix is the Erigon-style flat account latest
 	// domain. Values are opaque to rawdb; state.StateDB stores its internal
@@ -629,6 +631,8 @@ var (
 	// Key:   state-change-posting-v4- || epoch u64 BE || sha256(latest_row_key) || firstBlock u64 BE
 	// Value: version byte || count uvarint || ascending block deltas uvarint
 	stateChangePostingV4Prefix = []byte("state-change-posting-v4-")
+	// Rejection-only guard for pre-v1.0 v3 posting rows on physical history DBs.
+	legacyStateChangePostingV3Prefix = []byte("state-change-posting-v3-")
 
 	// stateChangeKeyDirectoryPrefix retains logical-prefix history queries
 	// without repeating the original latest key once per changed block.

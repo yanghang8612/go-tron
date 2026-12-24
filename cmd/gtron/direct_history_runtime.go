@@ -22,7 +22,8 @@ func directHistoryPath(ctx *cli.Context, datadir string) string {
 }
 
 // Startup reads two format bits, not a history inventory or semantic proof.
-// Existing stores are converted once by db move-history before this path runs.
+// Pre-v1.0 single-DB stores must be migrated with archive/pre-v1-legacy-cleanup
+// or resynced cleanly before this path runs.
 func openDirectHistoryRuntime(ctx *cli.Context, datadir, hotPath string, cache, handles int, tune rawdb.PebbleOptions) (*rawdb.DirectHistoryStore, string, error) {
 	path := directHistoryPath(ctx, datadir)
 	if err := rawdb.ValidateHistoryStagingPaths(hotPath, path, snapshotDir(ctx, datadir)); err != nil {
@@ -46,6 +47,10 @@ func openDirectHistoryRuntime(ctx *cli.Context, datadir, hotPath string, cache, 
 		if readErr != nil || hasHead {
 			hot.Close()
 			return nil, "", errors.Join(errors.New("existing single-DB layout requires pre-v1.0 migration (archive/pre-v1-legacy-cleanup) or clean resync before startup"), readErr)
+		}
+		if err := rawdb.CheckNoLegacyStateChangePostingV3(hot); err != nil {
+			hot.Close()
+			return nil, "", err
 		}
 	}
 	history, err := rawdb.NewDirectHistoryPebbleDB(path, historyCache, max(32, handles/8), false)

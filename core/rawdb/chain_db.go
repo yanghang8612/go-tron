@@ -471,6 +471,18 @@ func (db *ChainDB) EventLogRangeCovered(fromBlock, toBlock uint64) (bool, error)
 	return db.eventLog.EventLogRangeCovered(fromBlock, toBlock)
 }
 
+func (db *ChainDB) EventLogRangeCoveredForReceiptExternalization(fromBlock, toBlock uint64) (bool, error) {
+	if db == nil || db.eventLog == nil {
+		return false, nil
+	}
+	if strict, ok := db.eventLog.(interface {
+		EventLogRangeCoveredForReceiptExternalization(fromBlock, toBlock uint64) (bool, error)
+	}); ok {
+		return strict.EventLogRangeCoveredForReceiptExternalization(fromBlock, toBlock)
+	}
+	return db.eventLog.EventLogRangeCovered(fromBlock, toBlock)
+}
+
 func (db *ChainDB) EventLogRangeCoveredForFilter(fromBlock, toBlock uint64, filter EventLogFilter) (bool, error) {
 	covered, _, err := db.eventLogRangeCoveredForFilter(fromBlock, toBlock, filter)
 	return covered, err

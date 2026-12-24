@@ -13243,16 +13243,30 @@ func TestStorage11_12_Round14_ComprehensiveVerification(t *testing.T) {
 		if row, exists, err := rawdb.ReadStageProgressRow(db, rawdb.StageSnapshotEventLogBuild); err != nil || exists {
 			t.Fatalf("expected bad [1..20] payload with [1..5] index NOT to persist stage 5, got row=%+v exists=%v err=%v", row, exists, err)
 		}
-		// Positive control: valid terminal hash at block 20 DOES persist block 5!
+		// Positive control: v1.0 production manifests require 1:1 event-log/index
+		// range parity, so non-1:1 [1..20]+[1..5] is rejected at production load,
+		// while a valid 1:1 [1..5]+[1..5] paired with unindexed [6..20] persists stage 5.
 		mGood.Generation = 2
 		if err := PublishManifest(dir, mGood); err != nil {
 			t.Fatal(err)
 		}
-		if err := writeEventLogBuildStageUpToMonotonicForDirValidated(db, dir, mCallerGood20, 20, validateFn); err != nil {
-			t.Fatalf("writeEventLogBuildStageUpToMonotonicForDirValidated(caller=mCallerGood20, live=mGood): %v", err)
+		if err := writeEventLogBuildStageUpToMonotonicForDirValidated(db, dir, mCallerGood20, 20, validateFn); err == nil {
+			t.Fatal("expected non-1:1 production event-log-index [1,5] against [1,20] to fail production validation")
+		}
+		mGood1to1 := NewManifest(0, 0, []SegmentRef{
+			{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLog, FromTxNum: 1, ToTxNum: 5, Path: "log/ev-1-5-good.seg", SourceBlockHash: hashes[5].Hex()},
+			{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLogIndex, FromTxNum: 1, ToTxNum: 5, Path: "log/ev-1-5.idx"},
+			{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLog, FromTxNum: 6, ToTxNum: 20, Path: "log/ev-6-20-good.seg", SourceBlockHash: hashes[20].Hex()},
+		})
+		mGood1to1.Generation = 3
+		if err := PublishManifest(dir, mGood1to1); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeEventLogBuildStageUpToMonotonicForDirValidated(db, dir, mGood1to1, 20, validateFn); err != nil {
+			t.Fatalf("writeEventLogBuildStageUpToMonotonicForDirValidated(1:1 clipped): %v", err)
 		}
 		if row, exists, err := rawdb.ReadStageProgressRow(db, rawdb.StageSnapshotEventLogBuild); err != nil || !exists || row.BlockNum != 5 {
-			t.Fatalf("expected valid [1..20] payload + [1..5] index to persist stage 5, got row=%+v exists=%v err=%v", row, exists, err)
+			t.Fatalf("expected valid 1:1 [1..5] + unindexed [6..20] to persist stage 5, got row=%+v exists=%v err=%v", row, exists, err)
 		}
 	})
 
@@ -13459,7 +13473,8 @@ func TestStorage11_12_Round14_ComprehensiveVerification(t *testing.T) {
 			fs.lstat = func(p string) (os.FileInfo, error) {
 				ext := filepath.Ext(p)
 				if ext == ".json" || ext == ".seg" || ext == ".idx" || ext == ".kv" {
-					if filepath.Base(p) != ManifestFile && filepath.Base(p) != SnapshotCatalogFile {
+					base := filepath.Base(p)
+					if base != ManifestFile && base != SnapshotCatalogFile && base != eventLogV8UnverifiedRetainedFile {
 						if !syncedOnce {
 							preSyncProbes++
 						} else {
@@ -15100,7 +15115,8 @@ func TestStorage11_12_Round15_ComprehensiveVerification(t *testing.T) {
 	// (d) Actual Runner.OnePass same-generation root-sync failure MUST return error
 	//     and NOT persist StageSnapshotEventLogBuild (§5.2).
 	t.Run("r14_p1_05_and_p2_02_event_stage_auth_clipped_frontier_and_revocable_legacy", func(t *testing.T) {
-		// (a) R14-P2-02: Identical clipped caller & live manifest [1,20] payload + [1,5] index!
+		// (a) R14-P2-02: Identical clipped caller & live manifest ([1,5] 1:1 pair +
+		// unindexed [6,20] event segment -> joint frontier = 5) advances stage to 5!
 		t.Run("clipped_frontier_identical_caller_live_advances_to_5", func(t *testing.T) {
 			dir := t.TempDir()
 			db := rawdb.NewMemoryChainDB()
@@ -15113,8 +15129,9 @@ func TestStorage11_12_Round15_ComprehensiveVerification(t *testing.T) {
 				t.Fatal(err)
 			}
 			mClipped := NewManifest(0, 0, []SegmentRef{
-				{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLog, FromTxNum: 1, ToTxNum: 20, Path: "log/ev-1-20.seg", SourceBlockHash: hashes[20].Hex()},
+				{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLog, FromTxNum: 1, ToTxNum: 5, Path: "log/ev-1-5.seg", SourceBlockHash: hashes[5].Hex()},
 				{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLogIndex, FromTxNum: 1, ToTxNum: 5, Path: "log/ev-1-5.idx"},
+				{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLog, FromTxNum: 6, ToTxNum: 20, Path: "log/ev-6-20.seg", SourceBlockHash: hashes[20].Hex()},
 			})
 			if err := PublishManifest(dir, mClipped); err != nil {
 				t.Fatal(err)
@@ -15131,7 +15148,7 @@ func TestStorage11_12_Round15_ComprehensiveVerification(t *testing.T) {
 				t.Fatalf("writeEventLogBuildStageUpToMonotonicForDirValidated(clipped identical): %v", err)
 			}
 			if row, exists, err := rawdb.ReadStageProgressRow(db, rawdb.StageSnapshotEventLogBuild); err != nil || !exists || row.BlockNum != 5 {
-				t.Fatalf("expected clipped [1,20]+[1,5] identical caller/live to advance stage to 5, got row=%+v exists=%v err=%v", row, exists, err)
+				t.Fatalf("expected clipped 1:1 [1,5] + unindexed [6,20] identical caller/live to advance stage to 5, got row=%+v exists=%v err=%v", row, exists, err)
 			}
 		})
 

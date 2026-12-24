@@ -1330,6 +1330,71 @@ func (m *Manager) eventLogRangeCoveredOnManifest(manifest *Manifest, fromBlock, 
 	return false, nil
 }
 
+func (m *Manager) EventLogRangeCoveredForReceiptExternalization(fromBlock, toBlock uint64) (bool, error) {
+	if m == nil {
+		return false, nil
+	}
+	if toBlock < fromBlock {
+		return false, fmt.Errorf("snapshots: event log coverage range [%d,%d] is inverted", fromBlock, toBlock)
+	}
+	manifest, err := m.currentManifest()
+	if err != nil || manifest == nil {
+		return false, err
+	}
+	return m.eventLogRangeCoveredForReceiptExternalizationOnManifest(manifest, fromBlock, toBlock)
+}
+
+func (m *Manager) eventLogRangeCoveredForReceiptExternalizationOnManifest(manifest *Manifest, fromBlock, toBlock uint64) (bool, error) {
+	if canonical, err := m.eventSourcesCanonical(manifest, fromBlock, toBlock); err != nil {
+		return false, err
+	} else if !canonical {
+		return false, nil
+	}
+	refs := eventLogRefs(manifest)
+	if !eventLogRangeCoveredByRefs(refs, fromBlock, toBlock) {
+		return false, nil
+	}
+	// Verify every declared event-log index overlapping [fromBlock, toBlock]
+	// and propagate companion verification errors so receipts are never
+	// externalized onto a range whose index later breaks hydration.
+	verifiedMains := make(map[string]struct{})
+	for _, indexRef := range eventLogIndexRefs(manifest) {
+		if indexRef.ToTxNum < fromBlock || indexRef.FromTxNum > toBlock {
+			continue
+		}
+		companions := eventLogRefsForIndex(refs, indexRef)
+		if _, _, err := m.chainVerificationCache.verifyEventLogIndexForView(m.dir, indexRef, companions, m.pinned); err != nil {
+			return false, err
+		}
+		m.chainVerificationCache.persistPendingAdvisory()
+		for _, c := range companions {
+			verifiedMains[c.Path] = struct{}{}
+		}
+	}
+	next := fromBlock
+	for _, ref := range refs {
+		if ref.ToTxNum < next {
+			continue
+		}
+		if ref.FromTxNum > next {
+			return false, nil
+		}
+		if _, ok := verifiedMains[ref.Path]; !ok {
+			if err := CheckEventLogSegment(m.dir, ref); err != nil {
+				return false, err
+			}
+		}
+		if ref.ToTxNum >= toBlock {
+			return true, nil
+		}
+		if ref.ToTxNum == ^uint64(0) {
+			return false, nil
+		}
+		next = ref.ToTxNum + 1
+	}
+	return false, nil
+}
+
 func (m *Manager) EventLogIndexedRangeCovered(fromBlock, toBlock uint64) (bool, error) {
 	if m == nil {
 		return false, nil

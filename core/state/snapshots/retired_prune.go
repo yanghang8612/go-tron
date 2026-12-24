@@ -8,6 +8,19 @@ import (
 	"path/filepath"
 )
 
+const eventLogV8UnverifiedRetainedFile = "event-log-v8-unverified-retained.json"
+
+func eventLogUnverifiedRetainedMarkerPresent(dir string, lstat func(string) (os.FileInfo, error)) bool {
+	if dir == "" {
+		return false
+	}
+	if lstat == nil {
+		lstat = os.Lstat
+	}
+	_, err := lstat(filepath.Join(dir, eventLogV8UnverifiedRetainedFile))
+	return err == nil || !os.IsNotExist(err)
+}
+
 var testBeforeRetiredPruneRemoveHook func(canonRoot, physPath string)
 
 type PruneRetiredSegmentFilesResult struct {
@@ -136,6 +149,9 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
 		return nil, fmt.Errorf("snapshots: snapshot root %q is not a physical directory", canonRoot)
 	}
+	if eventLogUnverifiedRetainedMarkerPresent(canonRoot, os.Lstat) {
+		return &PruneRetiredSegmentFilesResult{DeferredForStaging: true}, nil
+	}
 	// Read manifest.json ONCE into a single immutable snapshot and derive
 	// the digest, inspected manifest, and staging retirement identities from
 	// that exact snapshot (eliminating multi-read A -> B -> A mismatch).
@@ -205,6 +221,10 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
 	if !staging && historyStagingColdRetentionActive(canonRoot) {
+		result.DeferredForStaging = true
+		return result, nil
+	}
+	if eventLogUnverifiedRetainedMarkerPresent(canonRoot, os.Lstat) {
 		result.DeferredForStaging = true
 		return result, nil
 	}

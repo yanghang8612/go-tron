@@ -910,6 +910,23 @@ func checkSegmentFileMetadataContextWithOpts(ctx context.Context, dir string, re
 	if !lInfo.Mode().IsRegular() || !snapshotFileIdentityMatches(postFP, lFP) {
 		return fmt.Errorf("snapshots: segment %q replaced during verification", ref.Path)
 	}
+	if ref.Kind == SegmentEventLog {
+		var magic [8]byte
+		if _, err := (contextReaderAt{ctx: ctx, r: file}).ReadAt(magic[:], 0); err != nil {
+			return fmt.Errorf("snapshots: read event-log header %q: %w", ref.Path, err)
+		}
+		if magic != eventLogMagicV8 {
+			return unsupportedEventLogMagicError(magic, ref.Path)
+		}
+	} else if ref.Kind == SegmentEventLogIndex {
+		var magic [8]byte
+		if _, err := (contextReaderAt{ctx: ctx, r: file}).ReadAt(magic[:], 0); err != nil {
+			return fmt.Errorf("snapshots: read event-log index header %q: %w", ref.Path, err)
+		}
+		if magic != eventLogIndexMagicV3 {
+			return unsupportedEventLogIndexMagicError(magic, ref.Path)
+		}
+	}
 	if preFP.hasChangeTime && postFP.hasChangeTime && lFP.hasChangeTime {
 		recordVerifiedSnapshotFileFingerprint(canonRoot, normRel, uint64(postStat.Size()), got, lFP, true)
 	}

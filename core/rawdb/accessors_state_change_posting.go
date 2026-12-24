@@ -36,6 +36,33 @@ var (
 	postingV4EpochsDroppedCounter     = metrics.NewRegisteredCounter("rawdb/state_change_posting_v4/epochs_dropped", nil)
 )
 
+// CheckNoLegacyStateChangePostingV3 fails closed if the physical database
+// contains any pre-v1.0 v3 state-change posting rows. Raw 32-byte trie keys
+// are excluded so hot/single-DB scans never misclassify unrelated hashes.
+func CheckNoLegacyStateChangePostingV3(db ethdb.Iteratee) error {
+	if db == nil {
+		return nil
+	}
+	it := db.NewIterator(legacyStateChangePostingV3Prefix, nil)
+	found := false
+	for it.Next() {
+		if len(it.Key()) != 32 {
+			found = true
+			break
+		}
+	}
+	err := it.Error()
+	it.Release()
+	err = errors.Join(err, it.Error())
+	if err != nil {
+		return fmt.Errorf("rawdb: check legacy v3 state-change postings: %w", err)
+	}
+	if found {
+		return errors.New("rawdb: legacy state-change-posting-v3 rows are unsupported in v1.0; prune or rebuild history index using tag archive/pre-v1-legacy-cleanup or resync cleanly")
+	}
+	return nil
+}
+
 // StateChangePostingEpoch returns the epoch index containing blockNum.
 func StateChangePostingEpoch(blockNum uint64) uint64 {
 	return blockNum / StateChangePostingEpochBlocks

@@ -53,7 +53,7 @@ func (a *freezerChainSource) ReadBlockStateRootRaw(hash tcommon.Hash) ([]byte, e
 }
 
 func (a *freezerChainSource) ReceiptLogRangeCovered(fromBlock, toBlock uint64) (bool, error) {
-	return a.chain.ChainDB().EventLogRangeCovered(fromBlock, toBlock)
+	return a.chain.ChainDB().EventLogRangeCoveredForReceiptExternalization(fromBlock, toBlock)
 }
 
 type freezerStore struct {

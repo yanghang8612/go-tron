@@ -138,7 +138,8 @@ func (cfg DomainCfg) PruneHotHistory(db rawdb.StateKVLatestStore, opts HotHistor
 					continue
 				}
 				if seen >= verified {
-					blocks[i].deleteTxRange = false
+					blocks = blocks[:i]
+					break
 				}
 				seen++
 			}

@@ -897,10 +897,10 @@ func readStateDomainChangeBinarySegmentAndTxRanges(dir string, ref SegmentRef) (
 	if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, segNormRel, segPhys, segStat, ref.Path); err != nil {
 		return nil, nil, err
 	}
-	if err := verifyAuthenticatedOpenFileUnchanged(accRaw, accStat, accFP, accNormRel); err != nil {
+	if err := verifyAuthenticatedOpenFileUnchanged(accRaw, accStat, accFP, accRef.Path); err != nil {
 		return nil, nil, err
 	}
-	if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, accNormRel, accPhys, accStat, accNormRel); err != nil {
+	if err := verifyAuthenticatedSnapshotPathStillBound(rootBinding.canonRoot, accNormRel, accPhys, accStat, accRef.Path); err != nil {
 		return nil, nil, err
 	}
 	return changes, txRanges, nil
@@ -1070,6 +1070,69 @@ func checkStateDomainChangeBinarySegmentChecksum(dir string, ref SegmentRef) err
 	return checkStateDomainChangeBinarySegmentChecksumContext(context.Background(), dir, ref)
 }
 
+func verifyStateDomainChangeSegmentHeaderAt(ctx context.Context, r io.ReaderAt, path string) error {
+	var magic [8]byte
+	if _, err := (contextReaderAt{ctx: ctx, r: r}).ReadAt(magic[:], 0); err != nil {
+		return fmt.Errorf("snapshots: read state-domain-change segment header %q: %w", path, err)
+	}
+	if magic != historyKeyClusteredSegmentMagic {
+		switch string(magic[:]) {
+		case string(stateDomainChangeBinarySegmentMagic[:]), "gtcblk01", "GTHREF01":
+			return unsupportedLegacyHistorySegmentError(fmt.Sprintf("container magic %q in %q", string(magic[:]), path))
+		default:
+			return fmt.Errorf("snapshots: invalid state-domain-change segment magic %q in %q", string(magic[:]), path)
+		}
+	}
+	return nil
+}
+
+func verifyStateDomainChangeAccessorHeaderAt(ctx context.Context, r io.ReaderAt, path string) error {
+	var raw [12]byte
+	if _, err := (contextReaderAt{ctx: ctx, r: r}).ReadAt(raw[:], 0); err != nil {
+		return fmt.Errorf("snapshots: read state-domain-change accessor header %q: %w", path, err)
+	}
+	var magic [8]byte
+	copy(magic[:], raw[:8])
+	version := binary.BigEndian.Uint32(raw[8:12])
+	if magic == stateDomainChangeBinaryAccessorMagic {
+		if version == stateDomainChangeBinaryAccessorVersionV13 {
+			return nil
+		}
+		if version >= 1 && version < stateDomainChangeBinaryAccessorVersionV13 {
+			return unsupportedLegacyHistoryAccessorError(version)
+		}
+	}
+	if string(magic[:]) == "GTHREF01" || string(magic[:]) == "gtcblk01" {
+		return unsupportedLegacyHistorySegmentError(fmt.Sprintf("accessor container magic %q in %q", string(magic[:]), path))
+	}
+	return fmt.Errorf("snapshots: invalid state-domain-change accessor magic %q version %d in %q", string(magic[:]), version, path)
+}
+
+func checkStateDomainChangePairPhysicalFormatContext(ctx context.Context, dir string, refs [3]SegmentRef) error {
+	if refs[1].Path != "" {
+		return unsupportedLegacyHistorySegmentError(fmt.Sprintf("standalone .idx companion %q", refs[1].Path))
+	}
+	if !refs[2].SelfIndexed {
+		return fmt.Errorf("snapshots: state-domain-change history %q missing self-indexed V13 accessor", refs[0].Path)
+	}
+	segFile, _, _, _, _, err := openSnapshotRegularFileStrict(dir, refs[0].Path)
+	if err != nil {
+		return err
+	}
+	segErr := verifyStateDomainChangeSegmentHeaderAt(ctx, segFile, refs[0].Path)
+	_ = segFile.Close()
+	if segErr != nil {
+		return segErr
+	}
+	accFile, _, _, _, _, err := openSnapshotRegularFileStrict(dir, refs[2].Path)
+	if err != nil {
+		return err
+	}
+	accErr := verifyStateDomainChangeAccessorHeaderAt(ctx, accFile, refs[2].Path)
+	_ = accFile.Close()
+	return accErr
+}
+
 func checkStateDomainChangeBinarySegmentChecksumContext(ctx context.Context, dir string, ref SegmentRef) error {
 	if ref.Dataset != SegmentDatasetStateDomainChange || ref.Kind != SegmentHistory {
 		return fmt.Errorf("snapshots: state-domain-change binary segment %q is %s/%s, want state-domain-change/history", ref.Path, ref.Dataset, ref.Kind)
@@ -1081,8 +1144,9 @@ func checkStateDomainChangeBinarySegmentChecksumContext(ctx context.Context, dir
 	if err != nil {
 		return err
 	}
+	hdrErr := verifyStateDomainChangeSegmentHeaderAt(ctx, f, ref.Path)
 	_ = f.Close()
-	return nil
+	return hdrErr
 }
 
 func checkStateDomainChangeBinaryAccessor(dir string, ref SegmentRef) error {
@@ -1100,8 +1164,9 @@ func checkStateDomainChangeBinaryAccessorChecksumContext(ctx context.Context, di
 	if err != nil {
 		return err
 	}
+	hdrErr := verifyStateDomainChangeAccessorHeaderAt(ctx, f, ref.Path)
 	_ = f.Close()
-	return nil
+	return hdrErr
 }
 
 func checkStateDomainChangeBinaryAccessorContext(ctx context.Context, dir string, ref SegmentRef) error {

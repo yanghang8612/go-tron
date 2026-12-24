@@ -129,7 +129,9 @@ func TestHistoryStagingReceiptChecksumSuccessCannotHideMalformedSemantics(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	data[0] ^= 0xff
+	// Corrupt a payload byte past the 12-byte magic/version header so the
+	// physical header + checksum receipt succeeds while full semantic decoding fails.
+	data[len(data)-1] ^= 0xff
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}

@@ -20,6 +20,8 @@ var historyStagingReceiptChecksumCache = struct {
 }{trios: make(map[[32]byte][3]historyStagingFileState),
 	flights: make(map[[32]byte]chan struct{})}
 
+const historyStagingReceiptChecksumCachePrefix = "gtron-history-staging-receipt-checksum-v2\x00"
+
 type historyStagingReceiptAuthenticator struct {
 	dir      string
 	manifest *Manifest
@@ -96,13 +98,19 @@ func (p *historyStagingReceiptAuthenticator) authenticate(ctx context.Context, r
 		return nil
 	}
 	if cert, ok := p.persistent[id]; ok && historyStagingCertificateMatches(cert, id, refs, states) {
+		if err := checkStateDomainChangePairPhysicalFormatContext(ctx, p.dir, refs); err != nil {
+			return err
+		}
+		if err := historyStagingCheckFileStates(p.dir, refs, states); err != nil {
+			return err
+		}
 		if p.taskVerified != nil {
 			p.taskVerified[id] = states
 		}
 		p.persistentHits++
 		return nil
 	}
-	key := sha256.Sum256(append(append([]byte("gtron-history-staging-receipt-checksum-v1\x00"), p.dir...), id[:]...))
+	key := sha256.Sum256(append(append([]byte(historyStagingReceiptChecksumCachePrefix), p.dir...), id[:]...))
 	// A cooperative owner may release the shared maintenance token. Never
 	// own or wait on a global flight here: a flight waiter may hold that token
 	// while the owner tries to reacquire it. Cache hits remain safe; misses run
@@ -112,6 +120,12 @@ func (p *historyStagingReceiptAuthenticator) authenticate(ctx context.Context, r
 		cached, hit := historyStagingReceiptChecksumCache.trios[key]
 		historyStagingReceiptChecksumCache.Unlock()
 		if hit && cached[0].same(states[0]) && cached[1].same(states[1]) && cached[2].same(states[2]) {
+			if err := checkStateDomainChangePairPhysicalFormatContext(ctx, p.dir, refs); err != nil {
+				return err
+			}
+			if err := historyStagingCheckFileStates(p.dir, refs, states); err != nil {
+				return err
+			}
 			if p.taskVerified != nil {
 				p.taskVerified[id] = states
 			}
@@ -156,6 +170,12 @@ func (p *historyStagingReceiptAuthenticator) authenticate(ctx context.Context, r
 		cached, hit := historyStagingReceiptChecksumCache.trios[key]
 		if hit && cached[0].same(states[0]) && cached[1].same(states[1]) && cached[2].same(states[2]) {
 			historyStagingReceiptChecksumCache.Unlock()
+			if err := checkStateDomainChangePairPhysicalFormatContext(ctx, p.dir, refs); err != nil {
+				return err
+			}
+			if err := historyStagingCheckFileStates(p.dir, refs, states); err != nil {
+				return err
+			}
 			if p.taskVerified != nil {
 				p.taskVerified[id] = states
 			}

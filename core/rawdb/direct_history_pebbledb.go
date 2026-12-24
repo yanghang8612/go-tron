@@ -42,5 +42,13 @@ func NewDirectHistoryPebbleDB(path string, cache, handles int, readOnly bool) (e
 			return nil, err
 		}
 	}
-	return pebbledb.New(path, cache, handles, "history/", readOnly, tune)
+	db, err := pebbledb.New(path, cache, handles, "history/", readOnly, tune)
+	if err != nil {
+		return nil, err
+	}
+	if err := CheckNoLegacyStateChangePostingV3(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
 }
