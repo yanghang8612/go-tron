@@ -81,6 +81,11 @@ type V2MigrationOptions struct {
 	// AncientSize, mutating, or closing methods).
 	Source     func(kind string, number uint64) ([]byte, error)
 	SourceHead uint64
+	// SourceReturnsOwned opts out of defensive bytes.Clone copies in MigrateV2
+	// when Source is non-nil and every table kind returns freshly allocated,
+	// exclusively owned byte slices that are never reused across reads.
+	// Ignored when Source is nil (V1 table migration).
+	SourceReturnsOwned bool
 	// Transform optionally rewrites a row before compression. body is the
 	// corresponding source bodies row when kind == "tx_infos", and nil for other
 	// tables. It must be deterministic because verification invokes it again.
@@ -486,6 +491,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 			if options.CooperativeYield != nil {
 				windowRecords = max(uint64(options.FrameBlocks), v2CooperativeRecords/uint64(options.FrameBlocks)*uint64(options.FrameBlocks))
 			}
+			skipSourceClone := options.Source != nil && options.SourceReturnsOwned
 			if options.PreparationWorkers > 1 && options.Transform != nil && kind != "state_roots" {
 				readPrepared = func(number uint64) ([]byte, error) {
 					if prepared == nil || number == prepared.end {
@@ -496,16 +502,20 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 								if err != nil {
 									return nil, nil, err
 								}
-								// Copy before any other source read: even bodies and receipts
-								// may share one borrowed source buffer.
-								data = bytes.Clone(data)
+								// Copy before any other source read unless the source
+								// guarantees freshly owned slices across kinds/calls.
+								if !skipSourceClone {
+									data = bytes.Clone(data)
+								}
 								var body []byte
 								if kind == "tx_infos" {
 									body, err = sourceReader("bodies", number)
 									if err != nil {
 										return nil, nil, err
 									}
-									body = bytes.Clone(body)
+									if !skipSourceClone {
+										body = bytes.Clone(body)
+									}
 								}
 								return data, body, nil
 							}, func(number uint64, data, body []byte) ([]byte, error) {
@@ -1758,8 +1768,10 @@ func (f *Freezer) transformV2MigrationRecord(options V2MigrationOptions, kind st
 	}
 	var body []byte
 	if kind == "tx_infos" {
-		// Source implementations may reuse a buffer across table kinds.
-		data = bytes.Clone(data)
+		if options.Source == nil || !options.SourceReturnsOwned {
+			// Source implementations may reuse a buffer across table kinds.
+			data = bytes.Clone(data)
+		}
 		var err error
 		body, err = readSource("bodies", number)
 		if err != nil {

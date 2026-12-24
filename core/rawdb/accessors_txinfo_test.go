@@ -1407,3 +1407,102 @@ func BenchmarkWriteTransactionIndices(b *testing.B) {
 		}
 	}
 }
+
+func TestCompactTransactionInfosByBlockAllFieldsAndUnknownFallback(t *testing.T) {
+	if !transactionInfoCompactFieldLayoutOK {
+		t.Fatal("transactionInfoCompactFieldLayoutOK is false; update shallow copy fields to match corepb.TransactionInfo")
+	}
+	full := &corepb.TransactionInfo{
+		Id:                            bytes.Repeat([]byte{0x11}, 32),
+		Fee:                           12345,
+		BlockNumber:                   77,
+		BlockTimeStamp:                77_000,
+		ContractResult:                [][]byte{{0x01, 0x02}, {0x03}},
+		ContractAddress:               bytes.Repeat([]byte{0x41}, 21),
+		Receipt:                       &corepb.ResourceReceipt{EnergyUsage: 500, NetFee: 10, Result: corepb.Transaction_Result_SUCCESS},
+		Log:                           []*corepb.TransactionInfo_Log{{Address: bytes.Repeat([]byte{0x22}, 20), Topics: [][]byte{bytes.Repeat([]byte{0x33}, 32)}, Data: []byte{4, 5}}},
+		Result:                        corepb.TransactionInfo_FAILED,
+		ResMessage:                    []byte("revert"),
+		AssetIssueID:                  "1000007",
+		WithdrawAmount:                11,
+		UnfreezeAmount:                22,
+		InternalTransactions:          []*corepb.InternalTransaction{{Hash: bytes.Repeat([]byte{0x44}, 32), Rejected: true, Extra: "x"}},
+		ExchangeReceivedAmount:        33,
+		ExchangeInjectAnotherAmount:   44,
+		ExchangeWithdrawAnotherAmount: 55,
+		ExchangeId:                    66,
+		ShieldedTransactionFee:        77,
+		OrderId:                       []byte{0x55, 0x66},
+		OrderDetails:                  []*corepb.MarketOrderDetail{{MakerOrderId: []byte{1}, TakerOrderId: []byte{2}, FillSellQuantity: 3, FillBuyQuantity: 4}},
+		PackingFee:                    88,
+		WithdrawExpireAmount:          99,
+		CancelUnfreezeV2Amount:        map[string]int64{"ENERGY": 111},
+	}
+	withUnknown := proto.Clone(full).(*corepb.TransactionInfo)
+	withUnknown.ProtoReflect().SetUnknown(receiptReuseBytesField(999, []byte{0xca, 0xfe}))
+
+	for name, src := range map[string]*corepb.TransactionInfo{
+		"standard-all-fields": full,
+		"with-unknown-fields": withUnknown,
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := proto.Clone(src).(*corepb.TransactionInfo)
+			compact, ts, err := compactTransactionInfosByBlock(77, []*corepb.TransactionInfo{src}, "test")
+			if err != nil {
+				t.Fatalf("compactTransactionInfosByBlock: %v", err)
+			}
+			if ts != 77_000 {
+				t.Fatalf("blockTimestamp = %d, want 77000", ts)
+			}
+			// Input must remain completely unmodified.
+			if !proto.Equal(before, src) {
+				t.Fatal("input TransactionInfo was mutated")
+			}
+			// Reference oracle via proto.Clone.
+			want := proto.Clone(before).(*corepb.TransactionInfo)
+			want.Id = nil
+			want.BlockNumber = 0
+			want.BlockTimeStamp = 0
+			if !proto.Equal(want, compact[0]) {
+				t.Fatalf("compacted proto mismatch:\ngot:  %v\nwant: %v", compact[0], want)
+			}
+			gotBytes, err := (proto.MarshalOptions{Deterministic: true}).Marshal(compact[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantBytes, err := (proto.MarshalOptions{Deterministic: true}).Marshal(want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(gotBytes, wantBytes) {
+				t.Fatalf("wire bytes differ: got=%x want=%x", gotBytes, wantBytes)
+			}
+		})
+	}
+}
+
+func BenchmarkWriteCompactTransactionInfosByBlock(b *testing.B) {
+	infos := make([]*corepb.TransactionInfo, 500)
+	for i := range infos {
+		infos[i] = &corepb.TransactionInfo{
+			Id:             bytes.Repeat([]byte{byte(i)}, 32),
+			Fee:            1000 + int64(i),
+			BlockNumber:    83_600_000,
+			BlockTimeStamp: 1_750_000_000_000,
+			Receipt:        &corepb.ResourceReceipt{EnergyUsage: 25_000, EnergyUsageTotal: 25_000, NetUsage: 345, Result: corepb.Transaction_Result_SUCCESS},
+			Log: []*corepb.TransactionInfo_Log{{
+				Address: bytes.Repeat([]byte{0xaa}, 20),
+				Topics:  [][]byte{bytes.Repeat([]byte{0xbb}, 32), bytes.Repeat([]byte{0xcc}, 32)},
+				Data:    bytes.Repeat([]byte{0xdd}, 64),
+			}},
+		}
+	}
+	var w noopKVWriter
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := WriteCompactTransactionInfosByBlock(w, 83_600_000, infos); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
