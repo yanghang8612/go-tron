@@ -534,13 +534,13 @@ var (
 	logFileMaxSizeFlag = &cli.IntFlag{
 		Name:    "log.file.max-size",
 		Usage:   "Rotate the log file after it reaches this size in MiB",
-		Value:   100,
+		Value:   200,
 		EnvVars: []string{"GTRON_LOG_FILE_MAX_SIZE"},
 	}
 	logFileMaxBackupsFlag = &cli.IntFlag{
 		Name:    "log.file.max-backups",
 		Usage:   "Maximum number of rotated log files to retain (0 = unlimited by count)",
-		Value:   3,
+		Value:   10,
 		EnvVars: []string{"GTRON_LOG_FILE_MAX_BACKUPS"},
 	}
 	logFileMaxAgeFlag = &cli.IntFlag{
@@ -604,13 +604,13 @@ var (
 	}
 	dbCacheFlag = &cli.IntFlag{
 		Name:  "db.cache",
-		Usage: "Pebble read cache size in MiB",
-		Value: 256,
+		Usage: "Pebble read cache size in MiB (defaults to 256 in --dev and offline maintenance commands)",
+		Value: defaultNodeDBCacheMiB,
 	}
 	dbHandlesFlag = &cli.IntFlag{
 		Name:  "db.handles",
-		Usage: "Maximum number of Pebble files to keep open",
-		Value: 500,
+		Usage: "Maximum number of Pebble files to keep open (defaults to 500 in --dev and offline maintenance commands; auto-clamped to OS fdlimit)",
+		Value: defaultNodeDBHandles,
 	}
 	dbMemtableFlag = &cli.Uint64Flag{
 		Name:   "db.memtable",
@@ -1147,7 +1147,7 @@ func gtron(ctx *cli.Context) error {
 		releaseSnapshotWriterLock()
 		return err
 	}
-	cacheMiB, handles, tune, err := makePebbleConfig(ctx)
+	cacheMiB, handles, tune, err := makeNodePebbleConfig(ctx)
 	if err != nil {
 		releaseSnapshotWriterLock()
 		return err

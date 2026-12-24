@@ -16,15 +16,15 @@ import (
 )
 
 // TestResolveCommitPipelineDepth pins the env parsing + clamp for the ops-only
-// GTRON_ASYNC_COMMIT_DEPTH knob: unset/garbage/too-small → the default (2),
-// too-large → the cap (16), valid → itself.
+// GTRON_ASYNC_COMMIT_DEPTH knob: unset/garbage → the default (4),
+// explicit too-small → floor (2), too-large → cap (16), valid → itself.
 func TestResolveCommitPipelineDepth(t *testing.T) {
 	cases := []struct {
 		env  string
 		set  bool
 		want int
 	}{
-		{"", false, 2},
+		{"", false, 4},
 		{"2", true, 2},
 		{"3", true, 3},
 		{"4", true, 4},
@@ -33,7 +33,7 @@ func TestResolveCommitPipelineDepth(t *testing.T) {
 		{"0", true, 2},
 		{"99", true, 16},
 		{"-5", true, 2},
-		{"garbage", true, 2},
+		{"garbage", true, 4},
 	}
 	for _, c := range cases {
 		if c.set {

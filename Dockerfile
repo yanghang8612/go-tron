@@ -88,7 +88,9 @@ WORKDIR /data
 
 # Mount TRON's sapling-spend.params and sapling-output.params into /data/zcash-params
 # (or override ZCASH_PARAMS_DIR / GTRON_ZKSNARK_PARAMS) for shielded transactions.
-ENV ZCASH_PARAMS_DIR=/data/zcash-params
+# Cap glibc malloc arenas so Pebble manual.New (C.calloc) does not fragment RSS.
+ENV ZCASH_PARAMS_DIR=/data/zcash-params \
+    MALLOC_ARENA_MAX=4
 
 VOLUME ["/data"]
 

@@ -12,6 +12,7 @@ func makeDBFlagSet(t *testing.T, argv []string) *cli.Context {
 	t.Helper()
 	app := cli.NewApp()
 	app.Flags = []cli.Flag{
+		devFlag,
 		dbCacheFlag,
 		dbHandlesFlag,
 		dbMemtableFlag,
@@ -57,6 +58,86 @@ func TestMakePebbleConfigDefaults(t *testing.T) {
 	}
 	if tune.L0CompactionThreshold != 8 || tune.L0StopWritesThreshold != 64 {
 		t.Fatalf("l0 compact=%d stop=%d", tune.L0CompactionThreshold, tune.L0StopWritesThreshold)
+	}
+}
+
+func TestMakeNodePebbleConfigDefaultsAndDevFallback(t *testing.T) {
+	ctx := makeDBFlagSet(t, nil)
+	cache, handles, tune, err := makeNodePebbleConfig(ctx)
+	if err != nil {
+		t.Fatalf("makeNodePebbleConfig: %v", err)
+	}
+	if cache != defaultNodeDBCacheMiB {
+		t.Fatalf("node default cache=%d, want %d", cache, defaultNodeDBCacheMiB)
+	}
+	if handles <= 0 || handles > defaultNodeDBHandles {
+		t.Fatalf("node default handles=%d, want in (0,%d]", handles, defaultNodeDBHandles)
+	}
+	if tune.MemTableSizeBytes != 256*1024*1024 {
+		t.Fatalf("node default memtable=%d, want 256MiB", tune.MemTableSizeBytes)
+	}
+
+	// --dev stays lightweight unless overridden explicitly.
+	devCtx := makeDBFlagSet(t, []string{"--dev"})
+	devCache, devHandles, devTune, err := makeNodePebbleConfig(devCtx)
+	if err != nil {
+		t.Fatalf("makeNodePebbleConfig(--dev): %v", err)
+	}
+	if devCache != defaultOfflineDBCacheMiB || devHandles != defaultOfflineDBHandles {
+		t.Fatalf("dev defaults: cache=%d handles=%d, want %d/%d", devCache, devHandles, defaultOfflineDBCacheMiB, defaultOfflineDBHandles)
+	}
+	if devTune.MemTableSizeBytes != defaultDevDBMemtableMiB*1024*1024 {
+		t.Fatalf("dev memtable=%d, want %dMiB", devTune.MemTableSizeBytes, defaultDevDBMemtableMiB)
+	}
+
+	// Explicit flags override --dev lightweight fallbacks.
+	devOverrideCtx := makeDBFlagSet(t, []string{"--dev", "--db.cache", "1024", "--db.handles", "2048", "--db.memtable", "128"})
+	ovCache, ovHandles, ovTune, err := makeNodePebbleConfig(devOverrideCtx)
+	if err != nil {
+		t.Fatalf("makeNodePebbleConfig(--dev overrides): %v", err)
+	}
+	if ovCache != 1024 || ovHandles != 2048 || ovTune.MemTableSizeBytes != 128*1024*1024 {
+		t.Fatalf("dev overrides: cache=%d handles=%d memtable=%d", ovCache, ovHandles, ovTune.MemTableSizeBytes)
+	}
+}
+
+func TestClampNodeDBHandlesForFDLimit(t *testing.T) {
+	cases := []struct {
+		target, fdLimit, want int
+	}{
+		{4096, 131072, 4096},
+		{4096, 8192, 4096},
+		{4096, 1024, 512},
+		{4096, 256, 128},
+		{4096, 20, 16},
+		{4096, 0, 4096},
+	}
+	for _, tc := range cases {
+		if got := clampNodeDBHandlesForFDLimit(tc.target, tc.fdLimit); got != tc.want {
+			t.Errorf("clampNodeDBHandlesForFDLimit(%d, %d) = %d, want %d", tc.target, tc.fdLimit, got, tc.want)
+		}
+	}
+}
+
+func TestMakeStateDatabaseConfigAutoScalesFromNodeDefault(t *testing.T) {
+	// Mainnet/testnet default db.cache=4096 -> clean trie cache auto-scales to 512 MiB.
+	ctx := makeDBFlagSet(t, nil)
+	cfg, err := makeStateDatabaseConfig(ctx)
+	if err != nil {
+		t.Fatalf("makeStateDatabaseConfig(default): %v", err)
+	}
+	if cfg.CleanTrieCacheSizeBytes != 512*1024*1024 {
+		t.Fatalf("default clean trie cache=%d, want 512MiB", cfg.CleanTrieCacheSizeBytes)
+	}
+
+	// --dev default db.cache=256 -> clean trie cache auto-scales to 32 MiB.
+	devCtx := makeDBFlagSet(t, []string{"--dev"})
+	devCfg, err := makeStateDatabaseConfig(devCtx)
+	if err != nil {
+		t.Fatalf("makeStateDatabaseConfig(--dev): %v", err)
+	}
+	if devCfg.CleanTrieCacheSizeBytes != 32*1024*1024 {
+		t.Fatalf("dev clean trie cache=%d, want 32MiB", devCfg.CleanTrieCacheSizeBytes)
 	}
 }
 

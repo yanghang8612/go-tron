@@ -87,13 +87,9 @@ func dbInspectCmd(ctx *cli.Context) error {
 	if ctx.Duration("progress") < 0 {
 		return fmt.Errorf("--progress must be >= 0")
 	}
-	cache := intFlagOrDefault(ctx, "db.cache", dbCacheFlag.Value)
-	if cache <= 0 {
-		return fmt.Errorf("--db.cache must be positive")
-	}
-	handles := intFlagOrDefault(ctx, "db.handles", dbHandlesFlag.Value)
-	if handles <= 0 {
-		return fmt.Errorf("--db.handles must be positive")
+	cache, handles, err := resolveOfflineDBCacheHandles(ctx)
+	if err != nil {
+		return err
 	}
 
 	chaindataPath := chainDataDir(ctx.String("datadir"))

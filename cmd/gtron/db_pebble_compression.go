@@ -89,10 +89,14 @@ func dbInspectPebbleCompressionCmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
+	cache, handles, err := resolveOfflineDBCacheHandles(ctx)
+	if err != nil {
+		return err
+	}
 	opts := pebbledb.DefaultOptions()
 	opts.MinZstdLevel = minZstd
 	opts.DisableAutomaticCompactions = true
-	db, err := pebbledb.New(path, ctx.Int("db.cache"), ctx.Int("db.handles"), "inspect-compression/", true, opts)
+	db, err := pebbledb.New(path, cache, handles, "inspect-compression/", true, opts)
 	if err != nil {
 		return fmt.Errorf("open %q read-only (stop gtron first): %w", path, err)
 	}
@@ -115,6 +119,10 @@ func dbCompactL6Cmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
+	cache, handles, err := resolveOfflineDBCacheHandles(ctx)
+	if err != nil {
+		return err
+	}
 	opts := pebbledb.DefaultOptions()
 	opts.MinZstdLevel = minZstd
 	opts.DisableAutomaticCompactions = true
@@ -124,7 +132,7 @@ func dbCompactL6Cmd(ctx *cli.Context) error {
 		opts.EnableL6Filter = true
 	}
 	readonly := ctx.Bool("dry-run")
-	db, err := pebbledb.New(path, ctx.Int("db.cache"), ctx.Int("db.handles"), "compact-l6/", readonly, opts)
+	db, err := pebbledb.New(path, cache, handles, "compact-l6/", readonly, opts)
 	if err != nil {
 		return fmt.Errorf("open %q (stop gtron first): %w", path, err)
 	}

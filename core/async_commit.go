@@ -29,7 +29,8 @@ import (
 // the constructor, ranges a correctly-sized channel and is never orphaned by a
 // later re-make). SetAsyncCommit only toggles the buffer's in-flight cap.
 const (
-	defaultCommitPipelineDepth = 2
+	minCommitPipelineDepth     = 2
+	defaultCommitPipelineDepth = 4
 	maxCommitPipelineDepth     = 16
 )
 
@@ -42,17 +43,21 @@ var (
 )
 
 // resolveCommitPipelineDepth reads the ops-only GTRON_ASYNC_COMMIT_DEPTH override,
-// clamped to [defaultCommitPipelineDepth, maxCommitPipelineDepth]. Unset, invalid,
-// or below the floor → the default (2 = today's behavior). It is never gated on
-// chain config / proposals — it changes only the internal commit schedule.
+// clamped to [minCommitPipelineDepth, maxCommitPipelineDepth]. Unset or
+// unparseable values use defaultCommitPipelineDepth (4, aligned with mainnet
+// production tuning); explicit values below the floor clamp to 2. It is never
+// gated on chain config / proposals — it changes only the internal commit schedule.
 func resolveCommitPipelineDepth() int {
 	v := os.Getenv("GTRON_ASYNC_COMMIT_DEPTH")
 	if v == "" {
 		return defaultCommitPipelineDepth
 	}
 	n, err := strconv.Atoi(v)
-	if err != nil || n < defaultCommitPipelineDepth {
+	if err != nil {
 		return defaultCommitPipelineDepth
+	}
+	if n < minCommitPipelineDepth {
+		return minCommitPipelineDepth
 	}
 	if n > maxCommitPipelineDepth {
 		return maxCommitPipelineDepth
