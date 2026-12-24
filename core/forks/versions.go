@@ -11,7 +11,8 @@ type VersionParam struct {
 
 // KnownVersions lists the wire versions from java-tron's mainnet and Nile
 // ForkBlockVersionEnum (common/.../Parameter.java), ordered by wire value.
-// Mainnet ends at version 39. Nile uses distinct rates for versions 33, 34, and 37.
+// Mainnet ends at version 40 (VERSION_4_8_3 at 80%). Nile uses distinct rates
+// for versions 33, 34, 37, and 40, and adds version 41 (VERSION_4_8_3_PQ1).
 var KnownVersions = []VersionParam{
 	{5, 0, 0},               // ENERGY_LIMIT
 	{6, 0, 0},               // VERSION_3_2_2
@@ -42,7 +43,8 @@ var KnownVersions = []VersionParam{
 	{37, 1596780000000, 70}, // VERSION_4_8_2_2 (Nile: VERSION_4_8_2_PQ1 at 80%)
 	{38, 1596780000000, 70}, // VERSION_4_8_2_3 (Nile: VERSION_4_8_2_2_PQ1)
 	{39, 1596780000000, 70}, // VERSION_4_8_2_4 (Nile: VERSION_4_8_2_3_PQ1)
-	{40, 1596780000000, 70}, // VERSION_4_8_2_4_PQ1 (Nile only)
+	{40, 1596780000000, 80}, // VERSION_4_8_3 (Nile: VERSION_4_8_2_4_PQ1 at 70%)
+	{41, 1596780000000, 80}, // VERSION_4_8_3_PQ1 (Nile only)
 }
 
 // Version4822 returns the wire version of the 4.8.2.2 release fork.
@@ -51,6 +53,14 @@ func Version4822(nile bool) int32 {
 		return 38
 	}
 	return 37
+}
+
+// Version483 returns the wire version of the 4.8.3 release fork.
+func Version483(nile bool) int32 {
+	if nile {
+		return 41
+	}
+	return 40
 }
 
 // VersionEnergyLimit is java-tron's ForkBlockVersionConsts.ENERGY_LIMIT (5),
@@ -83,7 +93,7 @@ func lookupNetworkVersion(v int32, nile bool) (VersionParam, bool) {
 				switch v {
 				case 33, 37:
 					vp.HardForkRate = 80
-				case 34:
+				case 34, 40:
 					vp.HardForkRate = 70
 				}
 			}

@@ -180,9 +180,12 @@ var proposalParamKey = map[int64]string{
 	96: "allow_tvm_osaka",
 	97: "allow_harden_resource_calculation",
 	98: "allow_harden_exchange_calculation",
-	99: "allow_optimize_tvm_storage",
-
+	99:   "allow_optimize_tvm_storage",
+	100:  "allow_strict_ecdsa_validation",
+	101:  "close_exchange",
 	102:  "allow_optimize_tvm_storage_key",
+	103:  "allow_tvm_vote_power_optimization",
+	104:  "allow_tvm_resource_optimization",
 	1000: "allow_fn_dsa_512",
 	1001: "allow_ml_dsa_44",
 }

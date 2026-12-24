@@ -205,8 +205,8 @@ var MainnetChainConfig = &ChainConfig{
 
 var NileChainConfig = &ChainConfig{
 	ChainID: 3448148188,
-	// Nile's PQ1 builds use a distinct SR version sequence.
-	BlockVersion:           40,
+	// Nile's PQ1 builds use a distinct SR version sequence (VERSION_4_8_3_PQ1 = 41).
+	BlockVersion:           41,
 	GenesisHash:            NileGenesisHash,
 	P2PVersion:             201910292,
 	P2PPort:                18888,

@@ -132,7 +132,11 @@ const (
 	dpSlotEnergyPriceHistoryDone
 	dpSlotBandwidthPriceHistoryDone
 	dpSlotAllowOptimizeTvmStorage
+	dpSlotAllowStrictEcdsaValidation
+	dpSlotCloseExchange
 	dpSlotAllowOptimizeTvmStorageKey
+	dpSlotAllowTvmVotePowerOptimization
+	dpSlotAllowTvmResourceOptimization
 	dpIntSlotCount
 )
 
@@ -266,7 +270,11 @@ var dpIntSlotByKey = map[string]dpIntSlot{
 	"energy_price_history_done":                    dpSlotEnergyPriceHistoryDone,
 	"bandwidth_price_history_done":                 dpSlotBandwidthPriceHistoryDone,
 	"allow_optimize_tvm_storage":                   dpSlotAllowOptimizeTvmStorage,
+	"allow_strict_ecdsa_validation":                dpSlotAllowStrictEcdsaValidation,
+	"close_exchange":                               dpSlotCloseExchange,
 	"allow_optimize_tvm_storage_key":               dpSlotAllowOptimizeTvmStorageKey,
+	"allow_tvm_vote_power_optimization":            dpSlotAllowTvmVotePowerOptimization,
+	"allow_tvm_resource_optimization":              dpSlotAllowTvmResourceOptimization,
 }
 
 func (dp *DynamicProperties) syncIntSlot(key string, value int64) {

@@ -97,7 +97,11 @@ var javaGetterToGoKeyMap = map[string]string{
 	"getAllowHardenResourceCalculation":     "allow_harden_resource_calculation",
 	"getAllowHardenExchangeCalculation":     "allow_harden_exchange_calculation",
 	"getAllowOptimizeTvmStorage":            "allow_optimize_tvm_storage",
+	"getAllowStrictEcdsaValidation":         "allow_strict_ecdsa_validation",
+	"getCloseExchange":                      "close_exchange",
 	"getAllowOptimizeTvmStorageKey":         "allow_optimize_tvm_storage_key",
+	"getAllowTvmVotePowerOptimization":      "allow_tvm_vote_power_optimization",
+	"getAllowTvmResourceOptimization":       "allow_tvm_resource_optimization",
 	"getAllowFnDsa512":                      "allow_fn_dsa_512",
 	"getAllowMlDsa44":                       "allow_ml_dsa_44",
 	"getConsensusLogicOptimization":         "consensus_logic_optimization",
@@ -215,7 +219,11 @@ var javaChainParameterOrder = []string{
 	"getAllowFnDsa512",
 	"getAllowMlDsa44",
 	"getAllowOptimizeTvmStorage",
+	"getAllowStrictEcdsaValidation",
+	"getCloseExchange",
 	"getAllowOptimizeTvmStorageKey",
+	"getAllowTvmVotePowerOptimization",
+	"getAllowTvmResourceOptimization",
 }
 
 // ChainParameterKeys returns the java-tron Wallet.getChainParameters key

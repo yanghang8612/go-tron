@@ -172,7 +172,11 @@ var defaultProps = map[string]int64{
 	"allow_harden_resource_calculation":             0,
 	"allow_harden_exchange_calculation":             0,
 	"allow_optimize_tvm_storage":                    0,
+	"allow_strict_ecdsa_validation":                 0,
+	"close_exchange":                                0,
 	"allow_optimize_tvm_storage_key":                0,
+	"allow_tvm_vote_power_optimization":             0,
+	"allow_tvm_resource_optimization":               0,
 	"allow_fn_dsa_512":                              0,
 	"allow_ml_dsa_44":                               0,
 	"consensus_logic_optimization":                  0,
@@ -468,7 +472,10 @@ var tvmExecutionDPKeys = []string{
 	"allow_ml_dsa_44",
 	"allow_optimized_return_value_of_chain_id",
 	"allow_optimize_tvm_storage",
+	"allow_strict_ecdsa_validation",
 	"allow_optimize_tvm_storage_key",
+	"allow_tvm_vote_power_optimization",
+	"allow_tvm_resource_optimization",
 	"allow_strict_math",
 	"allow_harden_resource_calculation",
 	"allow_cancel_all_unfreeze_v2",
@@ -2490,4 +2497,20 @@ func (dp *DynamicProperties) AllowOptimizeTvmStorage() bool {
 
 func (dp *DynamicProperties) AllowOptimizeTvmStorageKey() bool {
 	return dp.readIntSlot(dpSlotAllowOptimizeTvmStorageKey, "allow_optimize_tvm_storage_key") == 1
+}
+
+func (dp *DynamicProperties) AllowStrictEcdsaValidation() bool {
+	return dp.readIntSlot(dpSlotAllowStrictEcdsaValidation, "allow_strict_ecdsa_validation") == 1
+}
+
+func (dp *DynamicProperties) CloseExchange() int64 {
+	return dp.readIntSlot(dpSlotCloseExchange, "close_exchange")
+}
+
+func (dp *DynamicProperties) AllowTvmVotePowerOptimization() bool {
+	return dp.readIntSlot(dpSlotAllowTvmVotePowerOptimization, "allow_tvm_vote_power_optimization") == 1
+}
+
+func (dp *DynamicProperties) AllowTvmResourceOptimization() bool {
+	return dp.readIntSlot(dpSlotAllowTvmResourceOptimization, "allow_tvm_resource_optimization") == 1
 }

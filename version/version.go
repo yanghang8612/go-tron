@@ -29,7 +29,7 @@ const (
 	// ProtocolVersion is the aligned TRON / java-tron protocol parity version.
 	// P2P HelloMessage.codeVersion continues to advertise this protocol string
 	// for full wire interoperability with java-tron peers.
-	ProtocolVersion = "4.8.2.4"
+	ProtocolVersion = "4.8.3"
 )
 
 // Build metadata injected via -ldflags:

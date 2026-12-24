@@ -3,7 +3,7 @@ package state
 import "testing"
 
 // javaWalletChainParameterKeys pins the exact key set and emission order of
-// java-tron's Wallet.getChainParameters() at GreatVoyage-v4.8.2. The wallet
+// java-tron's Wallet.getChainParameters() at GreatVoyage-v4.8.3. The wallet
 // API must emit exactly these keys in this order —
 // no snake_case DP keys, no internal counters like latest_block_header_number.
 var javaWalletChainParameterKeys = []string{
@@ -89,7 +89,11 @@ var javaWalletChainParameterKeys = []string{
 	"getAllowFnDsa512",
 	"getAllowMlDsa44",
 	"getAllowOptimizeTvmStorage",
+	"getAllowStrictEcdsaValidation",
+	"getCloseExchange",
 	"getAllowOptimizeTvmStorageKey",
+	"getAllowTvmVotePowerOptimization",
+	"getAllowTvmResourceOptimization",
 }
 
 func TestChainParameterKeysPinJavaWalletList(t *testing.T) {
