@@ -519,9 +519,10 @@ func TestDBCopyReplayRecentChainWindowRejectsCorruptSourceStateRoot(t *testing.T
 func TestDBFreezerStatusCmd(t *testing.T) {
 	dataDir := t.TempDir()
 	f := openDBCmdFreezer(t, dataDir)
-	appendDBCmdFreezerRows(t, f, 5)
-	if _, err := f.TruncateTail(3); err != nil {
-		t.Fatalf("TruncateTail: %v", err)
+	appendDBCmdFreezerRowsRange(t, f, 0, 3)
+	appendDBCmdFreezerRowsRange(t, f, 3, 5)
+	if _, newTail, _, err := f.ExpireV2Tail(3); err != nil || newTail != 3 {
+		t.Fatalf("ExpireV2Tail: newTail=%d err=%v", newTail, err)
 	}
 	if err := f.Close(); err != nil {
 		t.Fatalf("close freezer: %v", err)
@@ -705,9 +706,10 @@ func TestDBFreezerAlertsCmdRejectsMismatchedChainFreezerStageHash(t *testing.T) 
 func TestDBFreezerAlertsCmdRejectsHiddenTailWithoutTailPruneStage(t *testing.T) {
 	dataDir := t.TempDir()
 	f := openDBCmdFreezer(t, dataDir)
-	appendDBCmdFreezerRows(t, f, 5)
-	if _, err := f.TruncateTail(3); err != nil {
-		t.Fatalf("TruncateTail: %v", err)
+	appendDBCmdFreezerRowsRange(t, f, 0, 3)
+	appendDBCmdFreezerRowsRange(t, f, 3, 5)
+	if _, newTail, _, err := f.ExpireV2Tail(3); err != nil || newTail != 3 {
+		t.Fatalf("ExpireV2Tail: newTail=%d err=%v", newTail, err)
 	}
 	if err := f.Close(); err != nil {
 		t.Fatalf("close freezer: %v", err)
@@ -727,13 +729,13 @@ func TestDBFreezerAlertsCmdRejectsHiddenTailWithoutTailPruneStage(t *testing.T) 
 	output, err := captureDBCmdStdout(t, func() error {
 		return dbFreezerAlertsCmd(ctx)
 	})
-	if err == nil || !strings.Contains(err.Error(), "tail-prune-stage-missing") {
-		t.Fatalf("dbFreezerAlertsCmd err = %v, want tail-prune-stage-missing alert", err)
+	if err == nil || !strings.Contains(err.Error(), "block-expiry-stage-missing") {
+		t.Fatalf("dbFreezerAlertsCmd err = %v, want block-expiry-stage-missing alert", err)
 	}
 	for _, want := range []string{
 		"status=critical",
 		"tail=3",
-		"severity=critical kind=tail-prune-stage-missing",
+		"severity=critical kind=block-expiry-stage-missing",
 	} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("freezer alerts output missing %q:\n%s", want, output)
@@ -744,9 +746,10 @@ func TestDBFreezerAlertsCmdRejectsHiddenTailWithoutTailPruneStage(t *testing.T) 
 func TestDBFreezerAlertsCmdRejectsUnboundTailPruneStage(t *testing.T) {
 	dataDir := t.TempDir()
 	f := openDBCmdFreezer(t, dataDir)
-	appendDBCmdFreezerRows(t, f, 5)
-	if _, err := f.TruncateTail(3); err != nil {
-		t.Fatalf("TruncateTail: %v", err)
+	appendDBCmdFreezerRowsRange(t, f, 0, 3)
+	appendDBCmdFreezerRowsRange(t, f, 3, 5)
+	if _, newTail, _, err := f.ExpireV2Tail(3); err != nil || newTail != 3 {
+		t.Fatalf("ExpireV2Tail: newTail=%d err=%v", newTail, err)
 	}
 	if err := f.Close(); err != nil {
 		t.Fatalf("close freezer: %v", err)
@@ -786,9 +789,10 @@ func TestDBFreezerAlertsCmdRejectsUnboundTailPruneStage(t *testing.T) {
 func TestDBFreezerAlertsCmdRejectsTailPruneStageWithoutColdProof(t *testing.T) {
 	dataDir := t.TempDir()
 	f := openDBCmdFreezer(t, dataDir)
-	appendDBCmdFreezerValidBlockRows(t, f, 5)
-	if _, err := f.TruncateTail(3); err != nil {
-		t.Fatalf("TruncateTail: %v", err)
+	appendDBCmdFreezerValidBlockRowsRange(t, f, 0, 3)
+	appendDBCmdFreezerValidBlockRowsRange(t, f, 3, 5)
+	if _, newTail, _, err := f.ExpireV2Tail(3); err != nil || newTail != 3 {
+		t.Fatalf("ExpireV2Tail: newTail=%d err=%v", newTail, err)
 	}
 	if err := f.Close(); err != nil {
 		t.Fatalf("close freezer: %v", err)
@@ -3111,8 +3115,13 @@ func openDBCmdFreezer(t *testing.T, dataDir string) *rawdbfreezer.Freezer {
 
 func appendDBCmdFreezerRows(t *testing.T, f *rawdbfreezer.Freezer, rows uint64) {
 	t.Helper()
+	appendDBCmdFreezerRowsRange(t, f, 0, rows)
+}
+
+func appendDBCmdFreezerRowsRange(t *testing.T, f *rawdbfreezer.Freezer, from, to uint64) {
+	t.Helper()
 	_, err := f.ModifyAncients(func(op rawdbfreezer.AncientWriteOp) error {
-		for i := uint64(0); i < rows; i++ {
+		for i := from; i < to; i++ {
 			if err := op.AppendRaw(rawdb.AncientBlocksTable, i, []byte{byte(i), byte(i + 1)}); err != nil {
 				return err
 			}
@@ -3132,8 +3141,13 @@ func appendDBCmdFreezerRows(t *testing.T, f *rawdbfreezer.Freezer, rows uint64) 
 
 func appendDBCmdFreezerValidBlockRows(t *testing.T, f *rawdbfreezer.Freezer, rows uint64) {
 	t.Helper()
+	appendDBCmdFreezerValidBlockRowsRange(t, f, 0, rows)
+}
+
+func appendDBCmdFreezerValidBlockRowsRange(t *testing.T, f *rawdbfreezer.Freezer, from, to uint64) {
+	t.Helper()
 	_, err := f.ModifyAncients(func(op rawdbfreezer.AncientWriteOp) error {
-		for i := uint64(0); i < rows; i++ {
+		for i := from; i < to; i++ {
 			block, _ := dbRebuildTxIndexBlock(t, i, 0)
 			blockRaw, err := block.Marshal()
 			if err != nil {

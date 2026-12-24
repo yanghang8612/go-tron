@@ -156,22 +156,22 @@ func TestFreezerSyncReadinessUnknownDuringV2StoreSwap(t *testing.T) {
 	}
 }
 
-func TestFreezerSyncReadinessObservesV1Suffix(t *testing.T) {
+func TestFreezerSyncReadinessObservesV2Append(t *testing.T) {
 	f, err := NewFreezer(t.TempDir(), "", false, 2049, map[string]TableConfig{"bodies": {Prunable: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = f.Close() })
 	if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
-		return op.AppendRaw("bodies", 0, []byte("visible-v1-suffix"))
+		return op.AppendRaw("bodies", 0, []byte("visible-v2-row"))
 	}); err != nil {
 		t.Fatal(err)
 	}
 	got := readFreezerSyncReadinessPromptly(t, f, func() {})
-	if !got.observed || got.canAppend || got.coverage != 0 {
-		t.Fatalf("V1 suffix must be a valid observed negative: %+v", got)
+	if !got.observed || !got.canAppend || got.coverage != 1 {
+		t.Fatalf("pure-V2 append must observe coverage=1 canAppend=true: %+v", got)
 	}
-	if data, err := f.Ancient("bodies", 0); err != nil || string(data) != "visible-v1-suffix" {
-		t.Fatalf("readiness probe changed the V1 suffix: %q err=%v", data, err)
+	if data, err := f.Ancient("bodies", 0); err != nil || string(data) != "visible-v2-row" {
+		t.Fatalf("readiness probe changed the V2 row: %q err=%v", data, err)
 	}
 }

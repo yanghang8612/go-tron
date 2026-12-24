@@ -897,6 +897,13 @@ type chainFreezerHeads struct {
 	stateRoots uint64
 }
 
+func tailAfterInclusiveBlock(blockNum uint64) uint64 {
+	if blockNum == ^uint64(0) {
+		return blockNum
+	}
+	return blockNum + 1
+}
+
 func chainFreezerAncientHeads(reader rawdb.AncientReader) (chainFreezerHeads, error) {
 	var heads chainFreezerHeads
 	tables := []struct {

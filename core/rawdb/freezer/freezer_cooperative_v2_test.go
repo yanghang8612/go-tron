@@ -54,11 +54,11 @@ func TestCooperativeDirectV2QuiescentWindowsAndAllRows(t *testing.T) {
 				if active.Load() != 0 {
 					t.Fatal("source/transform still running during yield")
 				}
-				if f.V1Tail() != 0 {
-					t.Fatal("unpublished head became visible")
+				if tail, err := f.Tail(); err != nil || tail != 0 {
+					t.Fatalf("unexpected tail=%d err=%v", tail, err)
 				}
 				before := f.mutationGeneration.Load()
-				if _, err := f.TruncateTail(0); err != nil {
+				if _, _, _, err := f.ExpireV2Tail(0); err != nil {
 					t.Fatal(err)
 				}
 				if before != f.mutationGeneration.Load() {
@@ -133,11 +133,21 @@ func TestCooperativeDirectV2MutationAndCancelNeverPublish(t *testing.T) {
 			} else if !errors.Is(err, errV2LayoutChanged) {
 				t.Fatal(err)
 			}
-			if f.V2Coverage() != 0 {
-				t.Fatal("failed build published coverage")
+			wantCov := uint64(0)
+			if mode == "mutation" {
+				// ModifyAncients publishes [0,1) directly as V2; MigrateV2 must
+				// detect the layout change and never publish [0,64).
+				wantCov = 1
+			}
+			if f.V2Coverage() != wantCov {
+				t.Fatalf("failed build published coverage %d, want %d", f.V2Coverage(), wantCov)
 			}
 			paths, _ := filepath.Glob(filepath.Join(f.datadir, "v2", "manifests", "*.json"))
-			if len(paths) > 0 {
+			if mode == "mutation" {
+				if len(paths) != 1 || filepath.Base(paths[0]) != v2ManifestName(0, 1) {
+					t.Fatalf("unexpected manifests after mutation: %v", paths)
+				}
+			} else if len(paths) > 0 {
 				t.Fatal(paths)
 			}
 			for _, kind := range o.Tables {
@@ -145,7 +155,11 @@ func TestCooperativeDirectV2MutationAndCancelNeverPublish(t *testing.T) {
 				if err != nil && !os.IsNotExist(err) {
 					t.Fatal(err)
 				}
-				if len(entries) > 0 {
+				if mode == "mutation" {
+					if len(entries) != 1 || entries[0].Name() != v2SegmentName(0, 1) {
+						t.Fatalf("unexpected %s files after mutation: %v", kind, entries)
+					}
+				} else if len(entries) > 0 {
 					t.Fatalf("unpublished %s files remain: %v", kind, entries)
 				}
 			}
@@ -286,15 +300,19 @@ func BenchmarkCooperativeDirectV2Migration(b *testing.B) {
 
 func TestCooperativeWindowPreservesExactEncodedTableBytes(t *testing.T) {
 	rows := v2PipelineRecords(512, 2048)
-	for _, codec := range []uint32{v2CodecDefault, v2CodecBodiesRawDict} {
+	for _, codec := range []uint32{v2CodecDefault, v2CodecBodiesTrainedDict} {
 		dir := t.TempDir()
 		plain, cooperative := filepath.Join(dir, "plain.seg"), filepath.Join(dir, "cooperative.seg")
 		read := func(n uint64) ([]byte, error) { return rows[n], nil }
-		if err := writeV2SegmentProfileWithWorkers(plain, 0, 512, 8, codec, zstd.SpeedDefault, read, nil, 4); err != nil {
+		var dictRead func(uint64) ([]byte, error)
+		if codec == v2CodecBodiesTrainedDict {
+			dictRead = read
+		}
+		if err := writeV2SegmentProfileWithWorkers(plain, 0, 512, 8, codec, zstd.SpeedDefault, read, dictRead, 4); err != nil {
 			t.Fatal(err)
 		}
 		checkpoints := 0
-		if err := writeV2SegmentProfileWithCheckpoint(cooperative, 0, 512, 8, codec, zstd.SpeedDefault, read, nil, 4, 64, func() error { checkpoints++; return nil }); err != nil {
+		if err := writeV2SegmentProfileWithCheckpoint(cooperative, 0, 512, 8, codec, zstd.SpeedDefault, read, dictRead, 4, 64, func() error { checkpoints++; return nil }); err != nil {
 			t.Fatal(err)
 		}
 		a, _ := os.ReadFile(plain)

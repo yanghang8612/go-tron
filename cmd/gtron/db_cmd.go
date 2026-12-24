@@ -84,8 +84,6 @@ func dbCommand() *cli.Command {
 			dbCompactL6Command(),
 			dbDirectHistoryCapabilityCommand(),
 			dbHistoryStagingCommand(),
-			dbMigrateAncientV2Command(),
-			dbCompactAncientTxInfoV2Command(),
 			dbCompactStateHistoryCommand(),
 			dbReclaimEmptyHistoryCommand(),
 			dbOfflineHistoryCommand(),

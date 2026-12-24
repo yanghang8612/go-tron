@@ -676,8 +676,8 @@ func TestManagerAncientReadsChainFreezerSegmentAfterLocalTailHidden(t *testing.T
 		t.Fatalf("manager AncientRange rows = %d, want 2", len(rows))
 	}
 
-	if _, err := src.TruncateTail(2); err != nil {
-		t.Fatalf("TruncateTail: %v", err)
+	if _, newTail, _, err := src.ExpireV2Tail(2); err != nil || newTail != 2 {
+		t.Fatalf("ExpireV2Tail: newTail=%d err=%v", newTail, err)
 	}
 	chainDB := rawdb.NewChainDB(
 		rawdb.NewMemoryDatabase(),

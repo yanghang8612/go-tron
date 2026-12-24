@@ -262,7 +262,7 @@ func TestFreezerAdvanceExpiredV2RangeThenPublishAndExpire(t *testing.T) {
 	}
 }
 
-func TestFreezerTailAfterCloseDoesNotLeakReclaimedV1Tail(t *testing.T) {
+func TestFreezerTailAfterCloseReturnsClosed(t *testing.T) {
 	dir := t.TempDir()
 	tables := map[string]TableConfig{
 		"bodies":      {Prunable: true},
@@ -274,8 +274,6 @@ func TestFreezerTailAfterCloseDoesNotLeakReclaimedV1Tail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Populate mutable V1 items [0, 8), then migrate [0, 8) to V2 (which
-	// advances reclaimed V1 f.tail to 8 while V2 logical tail stays 0).
 	if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
 		for n := uint64(0); n < 8; n++ {
 			for kind := range tables {
@@ -289,28 +287,13 @@ func TestFreezerTailAfterCloseDoesNotLeakReclaimedV1Tail(t *testing.T) {
 		_ = f.Close()
 		t.Fatal(err)
 	}
-	if _, err := f.MigrateV2(V2MigrationOptions{
-		Tables:        []string{"bodies", "tx_infos", "state_roots"},
-		SegmentBlocks: 8,
-		FrameBlocks:   4,
-		MaxSegments:   1,
-		Online:        true,
-	}); err != nil {
-		_ = f.Close()
-		t.Fatal(err)
-	}
 	if got, err := f.Tail(); err != nil || got != 0 {
 		_ = f.Close()
 		t.Fatalf("Tail() before Close = (%d, %v), want (0, nil)", got, err)
 	}
-	if f.tail.Load() != 8 {
-		_ = f.Close()
-		t.Fatalf("expected reclaimed V1 tail=8 before Close, got %d", f.tail.Load())
-	}
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// After Close(), Tail() must return errClosed rather than falling through to reclaimed V1 tail=8.
 	if tail, err := f.Tail(); !errors.Is(err, errClosed) || tail != 0 {
 		t.Fatalf("Tail() after Close = (%d, %v), want (0, errClosed)", tail, err)
 	}

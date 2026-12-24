@@ -368,29 +368,29 @@ func (s *boundedBudgetFreezerStore) CompactTransactionIndexBoundedContext(ctx co
 
 func TestTransactionIndexBudgetBoundedCompactionDuringCatchup(t *testing.T) {
 	fz := newFreezer(t)
-	for number := uint64(0); number < 8; number++ {
-		if _, err := fz.ModifyAncients(func(op rawdb.AncientWriteOp) error {
-			if err := op.AppendRaw(rawdbAncientBlocks, number, blockBytes(number)); err != nil {
-				return err
-			}
-			if err := op.AppendRaw(rawdbAncientTxInfos, number, txInfosBytes(number)); err != nil {
-				return err
-			}
-			return op.AppendRaw(rawdbAncientStateRoots, number, stateRootBytes(number))
-		}); err != nil {
-			t.Fatalf("append block %d: %v", number, err)
-		}
-	}
 	store := &boundedBudgetFreezerStore{freezerWriter: wrapFreezer(fz).(*freezerWriter)}
 	chain := newFakeChain()
 	t.Cleanup(func() { _ = chain.db.Close() })
 
-	// Promote all 8 blocks into V2 coverage before publishing 2 tx-index runs.
+	// Publish all 8 blocks directly into V2 coverage before publishing 2 tx-index runs.
+	directSrc := func(kind string, number uint64) ([]byte, error) {
+		switch kind {
+		case rawdbAncientBlocks:
+			return blockBytes(number), nil
+		case rawdbAncientTxInfos:
+			return txInfosBytes(number), nil
+		default:
+			return stateRootBytes(number), nil
+		}
+	}
 	if _, err := fz.MigrateV2(rawdbfreezer.V2MigrationOptions{
 		Tables:        []string{rawdbAncientBlocks, rawdbAncientTxInfos, rawdbAncientStateRoots},
 		FrameBlocks:   2,
 		SegmentBlocks: 4,
 		MaxSegments:   2,
+		Online:        true,
+		SourceHead:    8,
+		Source:        directSrc,
 	}); err != nil || fz.V2Coverage() != 8 {
 		t.Fatalf("MigrateV2 coverage=%d err=%v", fz.V2Coverage(), err)
 	}
@@ -515,25 +515,25 @@ func TestTransactionIndexIdleTailMergeEmitsStructuredDetails(t *testing.T) {
 	defer func() { _ = chain.db.Close() }()
 
 	fz := newFreezer(t)
-	for number := uint64(0); number < 8; number++ {
-		if _, err := fz.ModifyAncients(func(op rawdb.AncientWriteOp) error {
-			if err := op.AppendRaw(rawdbAncientBlocks, number, blockBytes(number)); err != nil {
-				return err
-			}
-			if err := op.AppendRaw(rawdbAncientTxInfos, number, txInfosBytes(number)); err != nil {
-				return err
-			}
-			return op.AppendRaw(rawdbAncientStateRoots, number, stateRootBytes(number))
-		}); err != nil {
-			t.Fatalf("append block %d: %v", number, err)
+	store := wrapFreezer(fz)
+	directSrc := func(kind string, number uint64) ([]byte, error) {
+		switch kind {
+		case rawdbAncientBlocks:
+			return blockBytes(number), nil
+		case rawdbAncientTxInfos:
+			return txInfosBytes(number), nil
+		default:
+			return stateRootBytes(number), nil
 		}
 	}
-	store := wrapFreezer(fz)
 	if _, err := fz.MigrateV2(rawdbfreezer.V2MigrationOptions{
 		Tables:        []string{rawdbAncientBlocks, rawdbAncientTxInfos, rawdbAncientStateRoots},
 		FrameBlocks:   2,
 		SegmentBlocks: 4,
 		MaxSegments:   2,
+		Online:        true,
+		SourceHead:    8,
+		Source:        directSrc,
 	}); err != nil || fz.V2Coverage() != 8 {
 		t.Fatalf("MigrateV2 coverage=%d err=%v", fz.V2Coverage(), err)
 	}

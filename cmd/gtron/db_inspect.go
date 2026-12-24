@@ -214,14 +214,15 @@ func inspectAncient(path string) (*ancientInspection, error) {
 	}
 
 	report := &ancientInspection{Path: path, PhysicalBytes: total, Head: stats.Head, Tail: stats.Tail, V2Coverage: stats.V2Coverage}
-	logicalTail := stats.Tail
-	if stats.V2Coverage > 0 {
-		logicalTail = 0
-	}
+	logicalTail := stats.V2Tail
 	for _, table := range stats.Tables {
+		rows := uint64(0)
+		if table.Head > logicalTail {
+			rows = table.Head - logicalTail
+		}
 		stat := ancientTableStat{
 			Name:          table.Name,
-			Rows:          table.Head - logicalTail,
+			Rows:          rows,
 			PhysicalBytes: tableBytes[table.Name],
 			VisibleBytes:  table.VisibleSize + table.V2Size,
 			HiddenBytes:   table.HiddenSize,

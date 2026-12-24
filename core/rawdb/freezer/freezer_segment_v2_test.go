@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
@@ -228,8 +227,8 @@ func TestV2BodiesTrainingFallsBackForDegenerateCorpus(t *testing.T) {
 	}
 	store := newTestV2Store(t, "bodies", reader)
 	defer store.Close()
-	if reader.codec != v2CodecBodiesRawDict {
-		t.Fatalf("codec = %d, want raw dictionary fallback", reader.codec)
+	if reader.codec != v2CodecDefault {
+		t.Fatalf("codec = %d, want default fallback", reader.codec)
 	}
 	for number := uint64(0); number < records; number++ {
 		got, err := store.read("bodies", number)
@@ -354,16 +353,6 @@ func TestFreezerDirectV2PersistsLogicalHeadWithoutV1(t *testing.T) {
 		_ = f.Close()
 		t.Fatalf("direct result=%+v coverage=%d", result, f.V2Coverage())
 	}
-	for kind, table := range f.tables {
-		if table.items.Load() != 0 || table.itemHidden.Load() != 0 {
-			_ = f.Close()
-			t.Fatalf("direct V2 materialized V1 %s head=%d tail=%d", kind, table.items.Load(), table.itemHidden.Load())
-		}
-	}
-	if _, err := f.ModifyAncients(func(AncientWriteOp) error { return nil }); err == nil {
-		_ = f.Close()
-		t.Fatal("V1 append remained enabled after direct V2 advanced the logical head")
-	}
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -379,8 +368,8 @@ func TestFreezerDirectV2PersistsLogicalHeadWithoutV1(t *testing.T) {
 	if !reopened.CanAppendV2Direct(64) {
 		t.Fatal("reopened freezer cannot continue direct V2")
 	}
-	if tail := reopened.V1Tail(); tail != 64 {
-		t.Fatalf("reopened direct V1 tail=%d, want logical head 64", tail)
+	if tail, err := reopened.Tail(); err != nil || tail != 0 {
+		t.Fatalf("reopened direct tail=%d err=%v, want 0", tail, err)
 	}
 	for kind := range tables {
 		for _, number := range []uint64{0, 31, 63} {
@@ -615,27 +604,19 @@ func TestFreezerMigrateV2RoundTripResumeAndAppend(t *testing.T) {
 	for kind := range tables {
 		want[kind] = make([][]byte, 300)
 	}
+	for number := uint64(0); number < 300; number++ {
+		var suffix [8]byte
+		binary.BigEndian.PutUint64(suffix[:], number)
+		for _, kind := range []string{"bodies", "tx_infos", "state_roots"} {
+			value := append(bytes.Repeat([]byte(kind+"-repeated-"), 20+int(number%7)), suffix[:]...)
+			want[kind][number] = append([]byte(nil), value...)
+		}
+	}
+	source := func(kind string, number uint64) ([]byte, error) {
+		return want[kind][number], nil
+	}
 	freezer, err := NewFreezer(dir, "", false, 2049, tables)
 	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := freezer.ModifyAncients(func(op AncientWriteOp) error {
-		for number := uint64(0); number < 300; number++ {
-			var suffix [8]byte
-			binary.BigEndian.PutUint64(suffix[:], number)
-			for _, kind := range []string{"bodies", "tx_infos", "state_roots"} {
-				value := append(bytes.Repeat([]byte(kind+"-repeated-"), 20+int(number%7)), suffix[:]...)
-				want[kind][number] = append([]byte(nil), value...)
-				if err := op.AppendRaw(kind, number, value); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := freezer.Sync(); err != nil {
 		t.Fatal(err)
 	}
 	result, err := freezer.MigrateV2(V2MigrationOptions{
@@ -643,6 +624,9 @@ func TestFreezerMigrateV2RoundTripResumeAndAppend(t *testing.T) {
 		SegmentBlocks: 64,
 		FrameBlocks:   8,
 		MaxSegments:   2,
+		Online:        true,
+		SourceHead:    300,
+		Source:        source,
 	})
 	if err != nil {
 		t.Fatalf("first migration: %v", err)
@@ -669,9 +653,6 @@ func TestFreezerMigrateV2RoundTripResumeAndAppend(t *testing.T) {
 	if cap(borrowed) != len(borrowed) || !bytes.Equal(borrowed, want["bodies"][3]) {
 		t.Fatalf("borrowed body len/cap/value = %d/%d/%x", len(borrowed), cap(borrowed), borrowed)
 	}
-	// A retained immutable view keeps its decoded frame allocation alive even
-	// after the cache evicts that frame. Stored replay relies on this while the
-	// decoded block borrows calldata-like fields across execution.
 	retainedWant := bytes.Clone(borrowed)
 	freezer.v2.cacheLimit = 1
 	if _, err := freezer.AncientNoCopy("bodies", 11); err != nil {
@@ -681,26 +662,22 @@ func TestFreezerMigrateV2RoundTripResumeAndAppend(t *testing.T) {
 		t.Fatalf("retained borrowed body changed after frame eviction: got %x want %x", borrowed, retainedWant)
 	}
 	freezer.v2.cacheLimit = v2DefaultCacheBytes
-	rangeBodies, err := freezer.AncientRange("bodies", 120, 16, 0)
+	rangeBodies, err := freezer.AncientRange("bodies", 56, 16, 0)
 	if err != nil || len(rangeBodies) != 16 {
-		t.Fatalf("cross-tier range len=%d err=%v", len(rangeBodies), err)
+		t.Fatalf("cross-segment range len=%d err=%v", len(rangeBodies), err)
 	}
 	for i, body := range rangeBodies {
-		if !bytes.Equal(body, want["bodies"][120+i]) {
-			t.Fatalf("cross-tier range item %d mismatch", i)
+		if !bytes.Equal(body, want["bodies"][56+i]) {
+			t.Fatalf("cross-segment range item %d mismatch", i)
 		}
 	}
-	maxBytes := uint64(len(want["bodies"][120]) + len(want["bodies"][121]) - 1)
-	limitedBodies, err := freezer.AncientRange("bodies", 120, 16, maxBytes)
-	if err != nil || len(limitedBodies) != 1 || !bytes.Equal(limitedBodies[0], want["bodies"][120]) {
+	maxBytes := uint64(len(want["bodies"][56]) + len(want["bodies"][57]) - 1)
+	limitedBodies, err := freezer.AncientRange("bodies", 56, 16, maxBytes)
+	if err != nil || len(limitedBodies) != 1 || !bytes.Equal(limitedBodies[0], want["bodies"][56]) {
 		t.Fatalf("limited V2 range len=%d err=%v", len(limitedBodies), err)
 	}
-	rangeRoots, err := freezer.AncientRange("state_roots", 0, 16, 0)
-	if err != nil || len(rangeRoots) != 16 {
-		t.Fatalf("V1-only range len=%d err=%v", len(rangeRoots), err)
-	}
 	for _, kind := range []string{"bodies", "tx_infos", "state_roots"} {
-		for number := uint64(0); number < 300; number++ {
+		for number := uint64(0); number < 128; number++ {
 			got, err := freezer.Ancient(kind, number)
 			if err != nil {
 				t.Fatalf("read %s[%d]: %v", kind, number, err)
@@ -716,12 +693,15 @@ func TestFreezerMigrateV2RoundTripResumeAndAppend(t *testing.T) {
 
 	freezer, err = NewFreezer(dir, "", false, 2049, tables)
 	if err != nil {
-		t.Fatalf("reopen mixed freezer: %v", err)
+		t.Fatalf("reopen V2 freezer: %v", err)
 	}
 	result, err = freezer.MigrateV2(V2MigrationOptions{
 		Tables:        []string{"bodies", "tx_infos", "state_roots"},
 		SegmentBlocks: 64,
 		FrameBlocks:   8,
+		Online:        true,
+		SourceHead:    300,
+		Source:        source,
 	})
 	if err != nil {
 		t.Fatalf("resume migration: %v", err)
@@ -731,7 +711,7 @@ func TestFreezerMigrateV2RoundTripResumeAndAppend(t *testing.T) {
 	}
 	if _, err := freezer.ModifyAncients(func(op AncientWriteOp) error {
 		for kind := range tables {
-			if err := op.AppendRaw(kind, 300, []byte("appended-"+kind)); err != nil {
+			if err := op.AppendRaw(kind, 256, []byte("appended-"+kind)); err != nil {
 				return err
 			}
 		}
@@ -740,7 +720,7 @@ func TestFreezerMigrateV2RoundTripResumeAndAppend(t *testing.T) {
 		t.Fatalf("append after migration: %v", err)
 	}
 	for _, kind := range []string{"bodies", "tx_infos"} {
-		got, err := freezer.Ancient(kind, 300)
+		got, err := freezer.Ancient(kind, 256)
 		if err != nil || string(got) != "appended-"+kind {
 			t.Fatalf("appended %s = %q, err=%v", kind, got, err)
 		}
@@ -762,24 +742,14 @@ func TestFreezerMigrateV2BuildsAndPublishesTransactionIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
-		for number := uint64(0); number < 64; number++ {
-			for _, kind := range []string{"bodies", "tx_infos", "state_roots"} {
-				if err := op.AppendRaw(kind, number, []byte{byte(number), byte(number >> 8)}); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
 	var calls int
 	result, err := f.MigrateV2(V2MigrationOptions{
 		Tables:                         []string{"bodies", "tx_infos", "state_roots"},
 		SegmentBlocks:                  64,
 		FrameBlocks:                    8,
 		Online:                         true,
+		SourceHead:                     64,
+		Source:                         func(_ string, number uint64) ([]byte, error) { return []byte{byte(number), byte(number >> 8)}, nil },
 		TransactionIndexPrefixBits:     8,
 		TransactionIndexETLBufferBytes: 1024,
 		TransactionIndexEntries: func(number uint64, _ []byte) ([]TransactionIndexEntry, error) {
@@ -813,7 +783,7 @@ func TestFreezerMigrateV2BuildsAndPublishesTransactionIndex(t *testing.T) {
 	}
 }
 
-func TestFreezerMigrateV2IndexPublishFailureKeepsV1(t *testing.T) {
+func TestFreezerMigrateV2IndexPublishFailureRecoversFusedRun(t *testing.T) {
 	dir := t.TempDir()
 	tables := map[string]TableConfig{
 		"bodies":      {Prunable: true},
@@ -824,24 +794,14 @@ func TestFreezerMigrateV2IndexPublishFailureKeepsV1(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
-		for number := uint64(0); number < 64; number++ {
-			for _, kind := range []string{"bodies", "tx_infos", "state_roots"} {
-				if err := op.AppendRaw(kind, number, []byte{byte(number)}); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
 	injected := errors.New("index publication blocked")
 	_, err = f.MigrateV2(V2MigrationOptions{
 		Tables:                     []string{"bodies", "tx_infos", "state_roots"},
 		SegmentBlocks:              64,
 		FrameBlocks:                8,
 		Online:                     true,
+		SourceHead:                 64,
+		Source:                     func(_ string, number uint64) ([]byte, error) { return []byte{byte(number)}, nil },
 		TransactionIndexPrefixBits: 8,
 		TransactionIndexEntries: func(number uint64, _ []byte) ([]TransactionIndexEntry, error) {
 			var hash [32]byte
@@ -853,12 +813,6 @@ func TestFreezerMigrateV2IndexPublishFailureKeepsV1(t *testing.T) {
 	if !errors.Is(err, injected) {
 		t.Fatalf("migration error=%v, want injected failure", err)
 	}
-	if tail := f.V1Tail(); tail != 0 {
-		t.Fatalf("V1 tail=%d after failed index publish, want 0", tail)
-	}
-	if got, err := f.tables["bodies"].Retrieve(7); err != nil || len(got) == 0 {
-		t.Fatalf("V1 body unavailable after failed publication: %x %v", got, err)
-	}
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -867,8 +821,8 @@ func TestFreezerMigrateV2IndexPublishFailureKeepsV1(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if f.V2Coverage() != 64 || f.TransactionIndexCoverage() != 0 || f.V1Tail() != 0 {
-		t.Fatalf("reopen coverage v2=%d index=%d tail=%d", f.V2Coverage(), f.TransactionIndexCoverage(), f.V1Tail())
+	if f.V2Coverage() != 64 || f.TransactionIndexCoverage() != 0 {
+		t.Fatalf("reopen coverage v2=%d index=%d", f.V2Coverage(), f.TransactionIndexCoverage())
 	}
 	if got, err := f.Ancient("bodies", 7); err != nil || len(got) == 0 {
 		t.Fatalf("published V2 body unavailable after recovery: %x %v", got, err)
@@ -947,171 +901,6 @@ func TestFusedTransactionIndexExternalSortLargeSample(t *testing.T) {
 	}
 }
 
-func TestRewriteV2TransactionInfosRoundTripAndResume(t *testing.T) {
-	dir := t.TempDir()
-	tables := map[string]TableConfig{
-		"bodies":   {Prunable: true},
-		"tx_infos": {Prunable: true},
-	}
-	freezer, err := NewFreezer(dir, "", false, 2049, tables)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const rows = uint64(32)
-	if _, err := freezer.ModifyAncients(func(op AncientWriteOp) error {
-		for number := uint64(0); number < rows; number++ {
-			if err := op.AppendRaw("bodies", number, []byte(fmt.Sprintf("body-%d", number))); err != nil {
-				return err
-			}
-			if err := op.AppendRaw("tx_infos", number, []byte(fmt.Sprintf("receipt-%d-DUPLICATE", number))); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := freezer.MigrateV2(V2MigrationOptions{
-		Tables: []string{"bodies", "tx_infos"}, SegmentBlocks: 16, FrameBlocks: 4,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	_, err = freezer.RewriteV2TransactionInfos(V2TxInfoRewriteOptions{
-		MaxSegments: 1,
-		Transform: func(_ uint64, txInfo, _ []byte) ([]byte, uint64, error) {
-			compact := bytes.TrimSuffix(txInfo, []byte("-DUPLICATE"))
-			return compact, uint64(len(txInfo) - len(compact)), nil
-		},
-		BeforePublish: func() error { return errors.New("injected prerequisite failure") },
-	})
-	if err == nil {
-		t.Fatal("rewrite published despite prerequisite failure")
-	}
-	if got, readErr := freezer.Ancient("tx_infos", 0); readErr != nil || string(got) != "receipt-0-DUPLICATE" {
-		t.Fatalf("failed rewrite changed active data: %q err=%v", got, readErr)
-	}
-	result, err := freezer.RewriteV2TransactionInfos(V2TxInfoRewriteOptions{
-		MaxSegments: 1,
-		Transform: func(_ uint64, txInfo, _ []byte) ([]byte, uint64, error) {
-			compact := bytes.TrimSuffix(txInfo, []byte("-DUPLICATE"))
-			return compact, uint64(len(txInfo) - len(compact)), nil
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Segments != 1 || result.Rows != 16 || result.RemovedBytes != 16*10 {
-		t.Fatalf("first rewrite = %+v", result)
-	}
-	for number := uint64(0); number < rows; number++ {
-		got, err := freezer.Ancient("tx_infos", number)
-		if err != nil {
-			t.Fatal(err)
-		}
-		wantSuffix := "-DUPLICATE"
-		if number < 16 {
-			wantSuffix = ""
-		}
-		want := fmt.Sprintf("receipt-%d%s", number, wantSuffix)
-		if string(got) != want {
-			t.Fatalf("tx_infos[%d]=%q, want %q", number, got, want)
-		}
-	}
-	result, err = freezer.RewriteV2TransactionInfos(V2TxInfoRewriteOptions{
-		Transform: func(_ uint64, txInfo, _ []byte) ([]byte, uint64, error) {
-			compact := bytes.TrimSuffix(txInfo, []byte("-DUPLICATE"))
-			return compact, uint64(len(txInfo) - len(compact)), nil
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Segments != 1 || result.Rows != 16 || result.RemovedBytes != 16*10 {
-		t.Fatalf("resume rewrite = %+v", result)
-	}
-	if err := freezer.Close(); err != nil {
-		t.Fatal(err)
-	}
-	freezer, err = NewFreezer(dir, "", true, 2049, tables)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer freezer.Close()
-	for number := uint64(0); number < rows; number++ {
-		got, err := freezer.Ancient("tx_infos", number)
-		if err != nil || string(got) != fmt.Sprintf("receipt-%d", number) {
-			t.Fatalf("reopen tx_infos[%d]=%q err=%v", number, got, err)
-		}
-	}
-}
-
-func TestRewriteV2TransactionInfosMarksUnchangedSegmentWithoutRewrite(t *testing.T) {
-	dir := t.TempDir()
-	tables := map[string]TableConfig{
-		"bodies":   {Prunable: true},
-		"tx_infos": {Prunable: true},
-	}
-	freezer, err := NewFreezer(dir, "", false, 2049, tables)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer freezer.Close()
-	if _, err := freezer.ModifyAncients(func(op AncientWriteOp) error {
-		for number := uint64(0); number < 16; number++ {
-			if err := op.AppendRaw("bodies", number, []byte(fmt.Sprintf("body-%d", number))); err != nil {
-				return err
-			}
-			if err := op.AppendRaw("tx_infos", number, []byte(fmt.Sprintf("receipt-%d", number))); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := freezer.MigrateV2(V2MigrationOptions{
-		Tables: []string{"bodies", "tx_infos"}, SegmentBlocks: 16, FrameBlocks: 4,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	base := filepath.Join(dir, "v2")
-	manifests, err := readV2Manifests(base)
-	if err != nil || len(manifests) != 1 {
-		t.Fatalf("manifests=%+v err=%v", manifests, err)
-	}
-	originalName := manifests[0].Tables["tx_infos"]
-	originalPath := filepath.Join(base, "tx_infos", originalName)
-	originalInfo, err := os.Stat(originalPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := freezer.RewriteV2TransactionInfos(V2TxInfoRewriteOptions{
-		Transform: func(_ uint64, txInfo, _ []byte) ([]byte, uint64, error) {
-			return txInfo, 0, nil
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Segments != 1 || result.RewrittenSegments != 0 || result.Rows != 16 || result.RemovedBytes != 0 {
-		t.Fatalf("unchanged audit = %+v", result)
-	}
-	manifests, err = readV2Manifests(base)
-	if err != nil || len(manifests) != 1 {
-		t.Fatalf("updated manifests=%+v err=%v", manifests, err)
-	}
-	if !manifests[0].TxInfoIDsCompacted || manifests[0].Tables["tx_infos"] != originalName {
-		t.Fatalf("updated manifest=%+v", manifests[0])
-	}
-	updatedInfo, err := os.Stat(originalPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !os.SameFile(originalInfo, updatedInfo) {
-		t.Fatal("unchanged tx_infos segment was replaced")
-	}
-}
-
 func TestFreezerMigrateV2OnlineKeepsConcurrentReadsAvailable(t *testing.T) {
 	dir := t.TempDir()
 	tables := map[string]TableConfig{
@@ -1127,22 +916,21 @@ func TestFreezerMigrateV2OnlineKeepsConcurrentReadsAvailable(t *testing.T) {
 	want := make(map[string][][]byte, len(tables))
 	for kind := range tables {
 		want[kind] = make([][]byte, rows)
-	}
-	if _, err := freezer.ModifyAncients(func(op AncientWriteOp) error {
 		for number := uint64(0); number < rows; number++ {
-			for kind := range tables {
-				value := []byte(fmt.Sprintf("%s-%06d-%s", kind, number, bytes.Repeat([]byte("x"), int(number%31))))
-				want[kind][number] = append([]byte(nil), value...)
-				if err := op.AppendRaw(kind, number, value); err != nil {
-					return err
-				}
-			}
+			want[kind][number] = []byte(fmt.Sprintf("%s-%06d-%s", kind, number, bytes.Repeat([]byte("x"), int(number%31))))
 		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
 	}
-	if err := freezer.Sync(); err != nil {
+	source := func(kind string, number uint64) ([]byte, error) { return want[kind][number], nil }
+	// Seed first segment [0, 64) so concurrent readers always have readable data while remaining segments publish.
+	if _, err := freezer.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos"},
+		SegmentBlocks: 64,
+		FrameBlocks:   8,
+		MaxSegments:   1,
+		Online:        true,
+		SourceHead:    rows,
+		Source:        source,
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1166,7 +954,11 @@ func TestFreezerMigrateV2OnlineKeepsConcurrentReadsAvailable(t *testing.T) {
 					return
 				default:
 				}
-				number := (iteration*37 + uint64(worker)) % rows
+				cov := freezer.V2Coverage()
+				if cov == 0 {
+					continue
+				}
+				number := (iteration*37 + uint64(worker)) % cov
 				if tail, err := freezer.Tail(); err != nil || tail != 0 {
 					reportErr(fmt.Errorf("Tail(): tail=%d err=%v", tail, err))
 					return
@@ -1187,24 +979,18 @@ func TestFreezerMigrateV2OnlineKeepsConcurrentReadsAvailable(t *testing.T) {
 						reportErr(fmt.Errorf("readNoCopy %s[%d]: match=%v err=%v", kind, number, bytes.Equal(noCopyGot, want[kind][number]), err))
 						return
 					}
-					// Exercise ranges straddling 64-block V2 migration boundaries.
-					rangeStart := number
-					if iteration%2 == 0 {
-						boundary := ((iteration/2+uint64(worker))%(rows/64-1) + 1) * 64
-						rangeStart = boundary - 4
-					}
 					rangeCount := uint64(8)
-					if rangeStart+rangeCount > rows {
-						rangeCount = rows - rangeStart
+					if number+rangeCount > cov {
+						rangeCount = cov - number
 					}
-					items, err := freezer.AncientRange(kind, rangeStart, rangeCount, 0)
+					items, err := freezer.AncientRange(kind, number, rangeCount, 0)
 					if err != nil || uint64(len(items)) != rangeCount {
-						reportErr(fmt.Errorf("AncientRange %s[%d:+%d]: len=%d err=%v", kind, rangeStart, rangeCount, len(items), err))
+						reportErr(fmt.Errorf("AncientRange %s[%d:+%d]: len=%d err=%v", kind, number, rangeCount, len(items), err))
 						return
 					}
 					for i, item := range items {
-						if !bytes.Equal(item, want[kind][rangeStart+uint64(i)]) {
-							reportErr(fmt.Errorf("AncientRange %s[%d] mismatch", kind, rangeStart+uint64(i)))
+						if !bytes.Equal(item, want[kind][number+uint64(i)]) {
+							reportErr(fmt.Errorf("AncientRange %s[%d] mismatch", kind, number+uint64(i)))
 							return
 						}
 					}
@@ -1216,8 +1002,10 @@ func TestFreezerMigrateV2OnlineKeepsConcurrentReadsAvailable(t *testing.T) {
 		Tables:        []string{"bodies", "tx_infos"},
 		SegmentBlocks: 64,
 		FrameBlocks:   8,
-		MaxSegments:   8,
+		MaxSegments:   7,
 		Online:        true,
+		SourceHead:    rows,
+		Source:        source,
 	})
 	close(stop)
 	readers.Wait()
@@ -1250,22 +1038,6 @@ func TestFreezerMigrateV2OnlineInstallsManyManifestsIncrementally(t *testing.T) 
 		segmentCount  = uint64(64)
 		rows          = segmentBlocks * segmentCount
 	)
-	if _, err := freezer.ModifyAncients(func(op AncientWriteOp) error {
-		for number := uint64(0); number < rows; number++ {
-			for kind := range tables {
-				value := []byte(fmt.Sprintf("%s-%06d", kind, number))
-				if err := op.AppendRaw(kind, number, value); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := freezer.Sync(); err != nil {
-		t.Fatal(err)
-	}
 
 	var (
 		firstStore   *v2Store
@@ -1276,6 +1048,10 @@ func TestFreezerMigrateV2OnlineInstallsManyManifestsIncrementally(t *testing.T) 
 		SegmentBlocks: segmentBlocks,
 		FrameBlocks:   4,
 		Online:        true,
+		SourceHead:    rows,
+		Source: func(kind string, number uint64) ([]byte, error) {
+			return []byte(fmt.Sprintf("%s-%06d", kind, number)), nil
+		},
 		Progress: func(progress V2MigrationProgress) {
 			if progress.Stage != "complete" || progress.Segment != 1 {
 				return
@@ -1383,72 +1159,6 @@ func BenchmarkV2StoreInstallAtHighManifestCount(b *testing.B) {
 	})
 }
 
-func TestFreezerMigrateV2SerializesExternalTailPrune(t *testing.T) {
-	dir := t.TempDir()
-	freezer, err := NewFreezer(dir, "", false, 2049, map[string]TableConfig{"bodies": {Prunable: true}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer freezer.Close()
-	if _, err := freezer.ModifyAncients(func(op AncientWriteOp) error {
-		for number := uint64(0); number < 64; number++ {
-			if err := op.AppendRaw("bodies", number, bytes.Repeat([]byte{byte(number)}, 128)); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	migrated := make(chan error, 1)
-	go func() {
-		_, err := freezer.MigrateV2(V2MigrationOptions{
-			Tables:        []string{"bodies"},
-			SegmentBlocks: 64,
-			FrameBlocks:   8,
-			Online:        true,
-			Transform: func(_ string, _ uint64, data, _ []byte) ([]byte, error) {
-				once.Do(func() {
-					close(started)
-					<-release
-				})
-				return data, nil
-			},
-		})
-		migrated <- err
-	}()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("V2 migration did not begin")
-	}
-
-	pruned := make(chan error, 1)
-	go func() {
-		_, err := freezer.TruncateTail(32)
-		pruned <- err
-	}()
-	select {
-	case err := <-pruned:
-		t.Fatalf("tail prune completed during V2 source read: %v", err)
-	case <-time.After(50 * time.Millisecond):
-	}
-	close(release)
-	if err := <-migrated; err != nil {
-		t.Fatalf("MigrateV2: %v", err)
-	}
-	if err := <-pruned; err != nil {
-		t.Fatalf("TruncateTail: %v", err)
-	}
-	if coverage, tail := freezer.V2Coverage(), freezer.V1Tail(); coverage != 64 || tail != 64 {
-		t.Fatalf("coverage/tail = %d/%d, want 64/64", coverage, tail)
-	}
-}
-
 func TestFreezerMigrateV2CancellationDoesNotPublish(t *testing.T) {
 	dir := t.TempDir()
 	tables := map[string]TableConfig{"bodies": {Prunable: true}}
@@ -1457,16 +1167,6 @@ func TestFreezerMigrateV2CancellationDoesNotPublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer freezer.Close()
-	if _, err := freezer.ModifyAncients(func(op AncientWriteOp) error {
-		for number := uint64(0); number < 64; number++ {
-			if err := op.AppendRaw("bodies", number, bytes.Repeat([]byte("cancel"), 20)); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err = freezer.MigrateV2(V2MigrationOptions{
@@ -1474,6 +1174,8 @@ func TestFreezerMigrateV2CancellationDoesNotPublish(t *testing.T) {
 		SegmentBlocks: 64,
 		FrameBlocks:   8,
 		Online:        true,
+		SourceHead:    64,
+		Source:        func(_ string, _ uint64) ([]byte, error) { return bytes.Repeat([]byte("cancel"), 20), nil },
 		Context:       ctx,
 	})
 	if !errors.Is(err, context.Canceled) {

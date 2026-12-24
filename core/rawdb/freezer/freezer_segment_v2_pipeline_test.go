@@ -33,7 +33,7 @@ func v2PipelineRecords(count, size int) [][]byte {
 
 func TestV2ParallelFramesMatchSerialLayoutAndAllRecords(t *testing.T) {
 	rows := v2PipelineRecords(512, 2048)
-	for _, codec := range []uint32{v2CodecDefault, v2CodecBodiesRawDict, v2CodecBodiesTrainedDict} {
+	for _, codec := range []uint32{v2CodecDefault, v2CodecBodiesTrainedDict} {
 		t.Run(fmt.Sprint(codec), func(t *testing.T) {
 			dir := t.TempDir()
 			serial, parallel := filepath.Join(dir, "serial.seg"), filepath.Join(dir, "parallel.seg")

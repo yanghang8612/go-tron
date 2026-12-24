@@ -158,7 +158,7 @@ func TestEventChainIdentityCachePreservesCompleteBuildAndQueries(t *testing.T) {
 }
 
 func TestEventChainIdentityCacheBuildsFromAncientWithoutHotRows(t *testing.T) {
-	for _, version := range []string{"v1", "v2_compact"} {
+	for _, version := range []string{"v2_raw", "v2_compact"} {
 		t.Run(version, func(t *testing.T) {
 			const blocks = 7 // genesis plus seven logged blocks forms one V2 segment
 			hot := eventIdentityChainFixture(t, blocks, 16, 2, 128)
@@ -189,16 +189,32 @@ func TestEventChainIdentityCacheBuildsFromAncientWithoutHotRows(t *testing.T) {
 				}
 				rows = append(rows, chainFreezerRawTestRow{block: block, txInfosRaw: infos})
 			}
-			appendChainFreezerRawRows(t, store, rows)
 			if version == "v2_compact" {
 				result, err := store.MigrateV2(rawdbfreezer.V2MigrationOptions{
 					Tables:        []string{rawdb.AncientBlocksTable, rawdb.AncientTxInfosTable, rawdb.AncientStateRootsTable},
 					SegmentBlocks: blocks + 1, FrameBlocks: 2, MaxSegments: 1, CompressionWorkers: 1,
+					Online:     true,
+					SourceHead: blocks + 1,
+					Source: func(kind string, number uint64) ([]byte, error) {
+						row := rows[number]
+						switch kind {
+						case rawdb.AncientBlocksTable:
+							return row.block.Marshal()
+						case rawdb.AncientTxInfosTable:
+							return row.txInfosRaw, nil
+						case rawdb.AncientStateRootsTable:
+							return row.stateRoot, nil
+						default:
+							return nil, fmt.Errorf("unexpected table %s", kind)
+						}
+					},
 					Transform: rawdb.CompactAncientV2Record,
 				})
-				if err != nil || result.End != blocks+1 || store.V2Coverage() != blocks+1 || store.V1Tail() != blocks+1 {
-					t.Fatalf("real V2 migration/reclamation: result=%+v coverage=%d tail=%d err=%v", result, store.V2Coverage(), store.V1Tail(), err)
+				if err != nil || result.End != blocks+1 || store.V2Coverage() != blocks+1 {
+					t.Fatalf("real V2 direct publish: result=%+v coverage=%d err=%v", result, store.V2Coverage(), err)
 				}
+			} else {
+				appendChainFreezerRawRows(t, store, rows)
 			}
 			if err := rawdb.DeleteFrozenBlockRange(hot, 1, blocks); err != nil {
 				t.Fatal(err)

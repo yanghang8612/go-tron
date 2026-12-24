@@ -24,93 +24,42 @@ var (
 	openTransactionIndexStoreForReload = OpenTransactionIndexStore
 )
 
-// V2MigrationOptions controls conversion of prunable V1 tables into immutable
-// Zstd segments. Online installs each published segment before reclaiming its
-// V1 source; the offline command keeps the lower-overhead final reload path.
+// V2MigrationOptions controls direct publication of immutable Zstd V2 segments.
 // SegmentBlocks bounds temporary disk use and FrameBlocks controls random-read
 // amplification. Mainnet measurement selected 64 records per frame and 65,536
 // records per segment.
 type V2MigrationOptions struct {
-	// CooperativeYield is supported only for a direct source; nil preserves
-	// the original uninterrupted migration path.
+	// CooperativeYield optionally yields publication locks at bounded windows.
 	CooperativeYield *V2CooperativeYield
 	Tables           []string
 	SegmentBlocks    uint64
 	FrameBlocks      uint32
 	MaxSegments      uint64
 	// CompressionWorkers bounds independent frame encoders; zero uses the CPU
-	// default (at most eight), and one preserves the serial frame encoder. Source
-	// reads and record delivery remain ordered; PreparationWorkers controls CPU
-	// transforms. Verification and durable publication follow the joined writer.
+	// default (at most eight), and one preserves the serial frame encoder.
 	CompressionWorkers int
 	// PreparationWorkers explicitly opts into parallel Transform calls over
-	// owned input records. Zero/one retain serial Source/Transform semantics;
-	// Source remains serial, on a dedicated producer when preparing in parallel.
-	// Callers opting in must make Transform safe for independent concurrent record
-	// numbers. In-flight records and input allocations are bounded; publication
-	// stays ordered and all producer/workers join before verification or return.
+	// owned input records. Zero/one retain serial Source/Transform semantics.
 	PreparationWorkers int
-	// TimeBudget is a soft wall-clock limit. It is checked only between fully
-	// published segments, so a segment that has started is either committed
-	// through its fsync/publication boundary or rolled back by the existing
-	// context cancellation path. Zero disables the limit.
+	// TimeBudget is a soft wall-clock limit checked only between published segments.
 	TimeBudget time.Duration
-	KeepV1     bool
 	Online     bool
 	Context    context.Context
-	// Progress reports migration checkpoints. "complete" callbacks run after
-	// releasing v2Migrate and writeLock while keeping v2BuildMu and
-	// tailMutation held, so callers may invoke TruncateHead without deadlocking
-	// while external TruncateTail/ExpireV2Tail/AdvanceExpiredV2Range remain
-	// serialized; "complete" callbacks must not re-enter MigrateV2, RewriteV2*,
-	// TruncateTail, ExpireV2Tail, AdvanceExpiredV2Range, or Close. Mid-segment
-	// "writing" callbacks run under the migration locks (including writeLock in
-	// direct mode when Source != nil), so they must not invoke mutating or
-	// closing Freezer methods, and in direct mode must not invoke any blocking
-	// Freezer methods that acquire writeLock (including Stats, V1Tail,
-	// CanAppendV2Direct, AncientSize, mutating, or closing methods).
+	// Progress reports migration checkpoints.
 	Progress func(V2MigrationProgress)
-	// Source and SourceHead enable fresh-sync direct V2 publication. Source
-	// reads canonical hot rows without first copying them into V1; SourceHead is
-	// the exclusive, complete-segment boundary available from that source.
-	// Direct publication is accepted only when V1 has no live suffix and V2 is
-	// already the complete logical ancient prefix. Direct-mode migration holds
-	// writeLock while invoking Source, Transform, and TransactionIndexEntries,
-	// so those callbacks must not invoke any blocking Freezer methods that
-	// acquire writeLock (including Stats, V1Tail, CanAppendV2Direct,
-	// AncientSize, mutating, or closing methods).
+	// Source and SourceHead supply canonical hot rows for direct V2 publication.
+	// Source is required; V1-to-V2 migration has been removed.
 	Source     func(kind string, number uint64) ([]byte, error)
 	SourceHead uint64
-	// Transform optionally rewrites a row before compression. body is the
-	// corresponding source bodies row when kind == "tx_infos", and nil for other
-	// tables. It must be deterministic because verification invokes it again.
-	// It runs concurrently only when PreparationWorkers is explicitly above one.
+	// Transform optionally rewrites a row before compression.
 	Transform func(kind string, number uint64, data, body []byte) ([]byte, error)
-	// TransactionIndexEntries enables fused immutable transaction-index
-	// construction. It is called while the bodies V1 row is already in memory,
-	// avoiding a second segment scan. Fusion is attempted only when the current
-	// transaction-index coverage equals the V2 segment start; older databases
-	// with an index gap keep using the independent resumable backfill path.
-	TransactionIndexEntries    func(number uint64, body []byte) ([]TransactionIndexEntry, error)
-	TransactionIndexPrefixBits uint32
-	// TransactionIndexETL* bound fused-index sorting memory and place spill
-	// files. The default 32 MiB encoded-input buffer keeps total collector
-	// working memory below roughly 128 MiB while allowing arbitrarily large
-	// segments to spill to disk.
+	// TransactionIndexEntries enables fused immutable transaction-index construction.
+	TransactionIndexEntries        func(number uint64, body []byte) ([]TransactionIndexEntry, error)
+	TransactionIndexPrefixBits     uint32
 	TransactionIndexETLTempDir     string
 	TransactionIndexETLBufferBytes int
-	// BeforeTransactionIndexPublish is an optional prerequisite hook. It runs
-	// after the V2 manifest is durable but before the transaction-index manifest
-	// is published, inside the v2BuildMu/tailMutation/v2Migrate publication
-	// critical section (and with writeLock held in direct mode when
-	// Source != nil). Returning an error leaves V1 data intact and is safe to
-	// resume; primarily useful for callers that need an external commit barrier.
-	// Callbacks must not re-enter mutating or closing Freezer methods
-	// (MigrateV2, RewriteV2TransactionInfos, TruncateHead, TruncateTail,
-	// Expire*, AdvanceExpiredV2Range, Close), and in direct mode must not invoke
-	// any blocking Freezer methods that acquire writeLock (including Stats,
-	// V1Tail, CanAppendV2Direct, CanAdvanceExpiredV2Range, CanTruncateTail,
-	// AncientSize).
+	// BeforeTransactionIndexPublish is an optional prerequisite hook running
+	// after the V2 manifest is durable and before the tx-index manifest is published.
 	BeforeTransactionIndexPublish func() error
 }
 
@@ -133,7 +82,6 @@ type V2MigrationResult struct {
 	Segments                    uint64
 	FrameBlocks                 uint32
 	SegmentBlocks               uint64
-	KeptV1                      bool
 	PhysicalBytesBefore         uint64
 	PhysicalBytesAfter          uint64
 	TransactionIndexRuns        uint64
@@ -143,8 +91,111 @@ type V2MigrationResult struct {
 	BudgetExhausted             bool
 }
 
+// publishDirectV2BatchLocked publishes [start, start+count) as one immutable V2
+// segment family from an in-memory batch (used by ModifyAncients). Caller must
+// hold tailMutation, v2Migrate, and writeLock.
+func (f *Freezer) publishDirectV2BatchLocked(start, count uint64, frameBlocks uint32, tables []string, source func(string, uint64) ([]byte, error)) (resultErr error) {
+	if _, err := v2ValidatedFrameCount(start, count, frameBlocks); err != nil {
+		return err
+	}
+	base := filepath.Join(f.datadir, "v2")
+	defer func() {
+		if resultErr != nil {
+			f.v2OrphanTempsDirty.Store(true)
+		}
+	}()
+	tableSet := f.configuredTableSet()
+	f.v2Mu.RLock()
+	v2TableErr := validateV2StoreTableSet(f.v2, tableSet)
+	f.v2Mu.RUnlock()
+	if v2TableErr != nil {
+		return v2TableErr
+	}
+	manifest := v2Manifest{
+		Version:     v2Version,
+		Start:       start,
+		Count:       count,
+		FrameBlocks: frameBlocks,
+		Tables:      make(map[string]string, len(tables)),
+	}
+	var unpublished []string
+	cleanupUnpublished := func() {
+		if len(unpublished) == 0 {
+			return
+		}
+		referenced, err := durableV2ManifestSegmentPaths(base)
+		if err != nil {
+			return
+		}
+		for _, path := range unpublished {
+			if _, ok := referenced[filepath.Clean(path)]; ok {
+				continue
+			}
+			_ = os.Remove(path)
+		}
+	}
+	ctx := context.Background()
+	for _, kind := range tables {
+		name := v2SegmentName(start, count)
+		path := filepath.Join(base, kind, name)
+		read := func(number uint64) ([]byte, error) {
+			return source(kind, number)
+		}
+		if err := writeV2TableSegmentWithCheckpoint(path, kind, start, count, frameBlocks, read, read, 1, count, nil); err != nil {
+			if _, statErr := os.Stat(path); statErr == nil {
+				unpublished = append(unpublished, path)
+			}
+			cleanupUnpublished()
+			return fmt.Errorf("write ancient V2 %s segment %d: %w", kind, start, err)
+		}
+		unpublished = append(unpublished, path)
+		if err := verifyV2SegmentWithCheckpoint(ctx, path, kind, start, count, read, nil); err != nil {
+			cleanupUnpublished()
+			return err
+		}
+		manifest.Tables[kind] = name
+	}
+	endMigratePub, pubGateErr := f.beginV2MigratePublication()
+	if pubGateErr != nil {
+		cleanupUnpublished()
+		return pubGateErr
+	}
+	defer endMigratePub()
+
+	end := start + count
+	installedTailBefore := f.V2Tail()
+	f.mutationGeneration.Add(1)
+	wasPending := f.hasUnresolvedV2Publication()
+	f.v2PublishPending.Store(true)
+	renamed, pubErr := publishV2ManifestWithRenamed(base, manifest)
+	if pubErr != nil {
+		f.v2OrphanTempsDirty.Store(true)
+		if !renamed && !wasPending && f.v2DurableCoverage.Load() <= f.V2Coverage() {
+			if active, _, _ := f.getPendingTailAdvance(); !active {
+				f.clearPendingV2Publication()
+			}
+		}
+		if !renamed {
+			cleanupUnpublished()
+		}
+		return fmt.Errorf("publish ancient V2 segment %d: %w", start, pubErr)
+	}
+	f.recordDurableV2Coverage(end)
+	if err := verifyV2PublishedManifestAndPayloads(base, manifest, installedTailBefore, start, true); err != nil {
+		return fmt.Errorf("verify published ancient V2 after segment %d: %w", start, err)
+	}
+	if err := f.installV2ManifestStateIncremental(manifest, nil, nil, nil, transactionIndexManifestRun{}, end, true); err != nil {
+		return fmt.Errorf("install ancient V2 after segment %d: %w", start, err)
+	}
+	f.clearPendingV2Publication()
+	f.mutationGeneration.Add(1)
+	return nil
+}
+
 func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResult, resultErr error) {
-	direct := options.Source != nil
+	if options.Source == nil {
+		return result, errors.New("ancient V2: direct source is required (legacy V1 migration has been removed)")
+	}
 	f.v2BuildMu.Lock()
 	defer f.v2BuildMu.Unlock()
 	f.tailMutation.Lock()
@@ -163,15 +214,14 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 	}()
 	f.v2Migrate.Lock()
 	v2MigrateLocked = true
-	if direct {
-		f.writeLock.Lock()
-		writeLocked = true
-	}
+	f.writeLock.Lock()
+	writeLocked = true
+
 	if err := f.withRecoveryCheckReadLock(writeLocked, nil); err != nil {
 		return result, err
 	}
-	if options.CooperativeYield != nil && (!direct || options.CooperativeYield.Due == nil || options.CooperativeYield.Yield == nil) {
-		return result, errors.New("ancient V2: cooperative yield requires a direct source and both hooks")
+	if options.CooperativeYield != nil && (options.CooperativeYield.Due == nil || options.CooperativeYield.Yield == nil) {
+		return result, errors.New("ancient V2: cooperative yield requires both hooks")
 	}
 	if f.readonly {
 		return result, errReadOnly
@@ -179,15 +229,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 	if len(options.Tables) == 0 {
 		return result, fmt.Errorf("ancient V2: no tables selected")
 	}
-	// Copy caller-owned table selection at entry so concurrent or callback
-	// mutations cannot alter later segments' table families after validation.
 	options.Tables = append([]string(nil), options.Tables...)
-	// The current freezer persists one virtual tail for the complete table set.
-	// Reclaiming only a subset would hide an unconverted table (notably
-	// state_roots) at the same boundary. Require a complete segment family so
-	// publication followed by TruncateTail cannot create a cross-table gap.
 	if len(options.Tables) != len(f.tables) {
-		return result, fmt.Errorf("ancient V2: all %d freezer tables must be selected before V1 reclamation", len(f.tables))
+		return result, fmt.Errorf("ancient V2: all %d freezer tables must be selected", len(f.tables))
 	}
 	if options.SegmentBlocks == 0 {
 		options.SegmentBlocks = v2DefaultSegments
@@ -198,8 +242,8 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 	if options.Context == nil {
 		options.Context = context.Background()
 	}
-	if direct && (!options.Online || options.KeepV1) {
-		return result, errors.New("ancient V2: direct source requires online publication without V1 retention")
+	if !options.Online {
+		return result, errors.New("ancient V2: direct source requires online publication")
 	}
 	if options.SegmentBlocks%uint64(options.FrameBlocks) != 0 {
 		return result, fmt.Errorf("ancient V2: segment blocks %d must be divisible by frame blocks %d", options.SegmentBlocks, options.FrameBlocks)
@@ -208,12 +252,8 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 		return result, err
 	}
 	for _, kind := range options.Tables {
-		table := f.tables[kind]
-		if table == nil {
+		if _, ok := f.tables[kind]; !ok {
 			return result, fmt.Errorf("ancient V2: unknown table %s", kind)
-		}
-		if !table.config.prunable {
-			return result, fmt.Errorf("ancient V2: table %s is not prunable", kind)
 		}
 	}
 	for kind := range f.tables {
@@ -239,86 +279,50 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 	started := time.Now()
 	start := f.V2Coverage()
 	recoveredDirectSegments := uint64(0)
-	if direct {
-		// Enforce direct-mode eligibility BEFORE recovering any disk-ahead
-		// manifest so direct recovery can never lower f.head over a live V1 suffix.
-		if !f.canAppendV2DirectLocked(start) {
-			return result, fmt.Errorf("ancient V2: direct append at %d requires a fully reclaimed V1 suffix", start)
+	if !f.canAppendV2DirectLocked(start) {
+		return result, fmt.Errorf("ancient V2: direct append at %d requires matching head and coverage", start)
+	}
+	recoveredEnd, recovered, err := f.recoverPublishedDirectV2(options, start)
+	if err != nil {
+		return result, err
+	}
+	if recovered {
+		indexRuns, indexRows := f.transactionIndexRangeStats(start, recoveredEnd)
+		if options.SourceHead == recoveredEnd || options.MaxSegments == 1 {
+			return V2MigrationResult{
+				Start:                start,
+				End:                  recoveredEnd,
+				Head:                 options.SourceHead,
+				Segments:             1,
+				FrameBlocks:          options.FrameBlocks,
+				SegmentBlocks:        options.SegmentBlocks,
+				PhysicalBytesBefore:  f.selectedPhysicalBytes(options.Tables, writeLocked),
+				PhysicalBytesAfter:   f.selectedPhysicalBytes(options.Tables, writeLocked),
+				Elapsed:              time.Since(started),
+				TransactionIndexRuns: indexRuns,
+				TransactionIndexRows: indexRows,
+			}, nil
 		}
-		recoveredEnd, recovered, err := f.recoverPublishedDirectV2(options, start)
-		if err != nil {
-			return result, err
-		}
-		if recovered {
-			indexRuns, indexRows := f.transactionIndexRangeStats(start, recoveredEnd)
-			if options.SourceHead == recoveredEnd || options.MaxSegments == 1 {
-				return V2MigrationResult{
-					Start:                start,
-					End:                  recoveredEnd,
-					Head:                 options.SourceHead,
-					Segments:             1,
-					FrameBlocks:          options.FrameBlocks,
-					SegmentBlocks:        options.SegmentBlocks,
-					PhysicalBytesBefore:  f.selectedPhysicalBytes(options.Tables, writeLocked),
-					PhysicalBytesAfter:   f.selectedPhysicalBytes(options.Tables, writeLocked),
-					Elapsed:              time.Since(started),
-					TransactionIndexRuns: indexRuns,
-					TransactionIndexRows: indexRows,
-				}, nil
-			}
-			result.Start = start
-			result.End = recoveredEnd
-			result.Segments = 1
-			result.TransactionIndexRuns = indexRuns
-			result.TransactionIndexRows = indexRows
-			start = recoveredEnd
-			recoveredDirectSegments = 1
-		}
-	} else {
-		reconciledStart, err := f.reconcilePublishedV2Locked(start, options.Tables)
-		if err != nil {
-			return result, err
-		}
-		start = reconciledStart
+		result.Start = start
+		result.End = recoveredEnd
+		result.Segments = 1
+		result.TransactionIndexRuns = indexRuns
+		result.TransactionIndexRows = indexRows
+		start = recoveredEnd
+		recoveredDirectSegments = 1
 	}
 	if recoveredDirectSegments == 0 {
 		result.Start = start
 	}
 	result.FrameBlocks = options.FrameBlocks
 	result.SegmentBlocks = options.SegmentBlocks
-	result.KeptV1 = options.KeepV1
 	result.PhysicalBytesBefore = f.selectedPhysicalBytes(options.Tables, writeLocked)
 
-	// A crash after publishing a manifest but before V1 tail reclamation leaves
-	// safe duplicate data. Reconcile it before writing the next segment.
-	if direct {
-		if !f.canAppendV2DirectLocked(start) {
-			return result, fmt.Errorf("ancient V2: direct append at %d requires a fully reclaimed V1 suffix", start)
-		}
-	} else if !options.KeepV1 && f.tail.Load() < start {
-		if err := f.syncLivePublishedV2Dirs(options.Tables); err != nil {
-			return result, fmt.Errorf("ancient V2 sync before V1 tail reclaim: %w", err)
-		}
-		if _, err := f.truncateTailLocked(start); err != nil {
-			return result, fmt.Errorf("ancient V2 reconcile V1 tail: %w", err)
-		}
-		if _, err := f.PruneTailFiles(); err != nil {
-			return result, fmt.Errorf("ancient V2 reconcile V1 files: %w", err)
-		}
+	if !f.canAppendV2DirectLocked(start) {
+		return result, fmt.Errorf("ancient V2: direct append at %d requires matching head and coverage", start)
 	}
-	if !direct && f.tail.Load() > start {
-		return result, fmt.Errorf("%w: coverage %d is behind V1 tail %d", ErrV2SourcePruned, start, f.tail.Load())
-	}
-
 	head := options.SourceHead
-	if !direct {
-		head = f.head.Load()
-		for _, kind := range options.Tables {
-			if count := f.tables[kind].items.Load(); count < head {
-				head = count
-			}
-		}
-	} else if head <= start {
+	if head <= start {
 		return result, fmt.Errorf("ancient V2: direct source head %d must exceed coverage %d", head, start)
 	}
 	result.Head = head
@@ -337,11 +341,6 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 			f.v2OrphanTempsDirty.Store(true)
 		}
 	}()
-	// Only v2BuildMu stays owned during a cooperative handoff so orphan temp
-	// files remain protected while cold readers/pruners/TruncateHead can acquire
-	// tailMutation, v2Migrate, and writeLock without deadlocking. Revalidate
-	// closed state and mutations (including ABA and unresolved V2 publications)
-	// before any further source I/O or publication.
 	generation := f.mutationGeneration.Load()
 	var checkpoint func() error
 	if options.CooperativeYield != nil {
@@ -380,12 +379,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 			return nil
 		}
 	}
-	sourceReader := readSourceForKind(options, f, direct)
+	sourceReader := options.Source
 	transactionIndexCoverage := f.TransactionIndexCoverage()
 	for start < target && (options.MaxSegments == 0 || result.Segments < options.MaxSegments) {
-		// Do not interrupt an in-flight segment merely because its estimate was
-		// imperfect. Publication and V1 reclamation form the crash-safe unit, so
-		// the budget is deliberately enforced at the next segment boundary.
 		if result.Segments > 0 && options.TimeBudget > 0 && time.Since(started) >= options.TimeBudget {
 			result.BudgetExhausted = true
 			break
@@ -409,9 +405,6 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 			manifest.TxInfoIDsCompacted = true
 		}
 		var unpublished []string
-		// Only append a fused run when it continues the currently published
-		// immutable index. A pre-existing gap is intentionally left to the
-		// independent backfill path instead of creating an unpublishable run.
 		buildTransactionIndex := options.TransactionIndexEntries != nil && transactionIndexCoverage == start
 		var transactionIndexCollector *etl.Collector
 		if buildTransactionIndex {
@@ -443,8 +436,6 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 			}
 			referenced, err := durableV2ManifestSegmentPaths(base)
 			if err != nil {
-				// Fail safe: if committed manifests cannot be inspected, do not
-				// risk unlinking a segment file referenced by a durable manifest.
 				return
 			}
 			for _, path := range unpublished {
@@ -462,13 +453,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 			path := filepath.Join(base, kind, name)
 			lastProgress := time.Now()
 			readSource := func(number uint64) ([]byte, error) {
-				var data []byte
-				var err error
-				if direct {
-					data, err = options.Source(kind, number)
-				} else {
-					data, err = f.tables[kind].Retrieve(number)
-				}
+				data, err := options.Source(kind, number)
 				if err != nil {
 					return nil, fmt.Errorf("read ancient V2 source %s[%d]: %w", kind, number, err)
 				}
@@ -496,8 +481,6 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 								if err != nil {
 									return nil, nil, err
 								}
-								// Copy before any other source read: even bodies and receipts
-								// may share one borrowed source buffer.
 								data = bytes.Clone(data)
 								var body []byte
 								if kind == "tx_infos" {
@@ -596,9 +579,8 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 		var transactionIndexResult TransactionIndexBuildResult
 		if buildTransactionIndex {
 			path := TransactionIndexRunPath(f.datadir, start, start+count)
-			var recovered bool
 			var err error
-			transactionIndexResult, recovered, err = buildOrRecoverTransactionIndexRun(options.Context, path, start, start+count, options.TransactionIndexPrefixBits, transactionIndexCollector)
+			transactionIndexResult, _, err = buildOrRecoverTransactionIndexRun(options.Context, path, start, start+count, options.TransactionIndexPrefixBits, transactionIndexCollector)
 			if err != nil {
 				cleanupUnpublished()
 				return result, fmt.Errorf("build fused transaction index [%d,%d): %w", start, start+count, err)
@@ -613,37 +595,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 				return result, fmt.Errorf("close fused transaction-index ETL collector: %w", err)
 			}
 			transactionIndexCollector = nil
-			_ = recovered // Recovery and a fresh build have identical publication semantics.
 		}
 		if options.CooperativeYield != nil && options.CooperativeYield.Phase != nil {
 			options.CooperativeYield.Phase("commit")
-		}
-		if !direct {
-			// Establish a durable V1 source flushOffset covering [0, start+count)
-			// BEFORE making the immutable V2 manifest durable so a crash before
-			// V1 reclamation cannot rewind V1 head below published V2 coverage
-			// (for both KeepV1=false and KeepV1=true).
-			// Lock order: v2BuildMu -> tailMutation -> v2Migrate -> writeLock -> table.lock.
-			f.writeLock.Lock()
-			var v1SyncErr error
-			if f.closed.Load() {
-				v1SyncErr = errClosed
-			} else if err := f.checkRecoveryErr(); err != nil {
-				v1SyncErr = err
-			} else {
-				segEnd := start + count
-				for _, kind := range options.Tables {
-					if err := f.tables[kind].prepareForTailTruncation(segEnd); err != nil {
-						v1SyncErr = fmt.Errorf("sync V1 table %s through %d before V2 publication: %w", kind, segEnd, err)
-						break
-					}
-				}
-			}
-			f.writeLock.Unlock()
-			if v1SyncErr != nil {
-				cleanupUnpublished()
-				return result, v1SyncErr
-			}
 		}
 		endMigratePub, pubGateErr := f.beginV2MigratePublication()
 		if pubGateErr != nil {
@@ -655,10 +609,10 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 			defer endMigratePub()
 			manifestRenamed := false
 			if err := f.withRecoveryCheckReadLock(writeLocked, func() error {
-				if (options.Online || result.Segments == 0) && f.hasUnresolvedV2Publication() {
+				if f.hasUnresolvedV2Publication() {
 					return errV2LayoutChanged
 				}
-				if direct && (f.mutationGeneration.Load() != generation || !f.canAppendV2DirectLocked(start)) {
+				if f.mutationGeneration.Load() != generation || !f.canAppendV2DirectLocked(start) {
 					return errV2LayoutChanged
 				}
 				f.v2Mu.RLock()
@@ -681,7 +635,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 				manifestRenamed = renamed
 				if pubErr != nil {
 					f.v2OrphanTempsDirty.Store(true)
-					if !renamed && !wasPending && !f.hasPendingManifestRewrite() && f.v2DurableCoverage.Load() <= f.V2Coverage() {
+					if !renamed && !wasPending && f.v2DurableCoverage.Load() <= f.V2Coverage() {
 						if active, _, _ := f.getPendingTailAdvance(); !active {
 							f.clearPendingV2Publication()
 						}
@@ -713,58 +667,23 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 					liveTxTail  uint64
 					liveTxCov   uint64
 				)
-				if options.Online {
-					f.v2Mu.RLock()
-					liveTxStore = f.txIndex
-					if liveTxStore != nil {
-						liveTxTail = liveTxStore.Tail()
-						liveTxCov = liveTxStore.Coverage()
-						expectedTxTail = liveTxTail
-						expectedTxRuns = append([]transactionIndexManifestRun(nil), liveTxStore.manifestRuns...)
-					}
-					f.v2Mu.RUnlock()
-				} else {
-					preManifest, preErr := readTransactionIndexManifest(txBase)
-					if preErr == nil {
-						if vErr := validateTransactionIndexManifest(preManifest); vErr != nil {
-							return fmt.Errorf("publish fused transaction index [%d,%d): invalid pre-publish manifest: %w", start, end, vErr)
-						}
-						expectedTxTail = preManifest.TailBlock
-						expectedTxRuns = append([]transactionIndexManifestRun(nil), preManifest.Runs...)
-					} else if !errors.Is(preErr, os.ErrNotExist) {
-						return fmt.Errorf("publish fused transaction index [%d,%d): read pre-publish manifest: %w", start, end, preErr)
-					}
+				f.v2Mu.RLock()
+				liveTxStore = f.txIndex
+				if liveTxStore != nil {
+					liveTxTail = liveTxStore.Tail()
+					liveTxCov = liveTxStore.Coverage()
+					expectedTxTail = liveTxTail
+					expectedTxRuns = append([]transactionIndexManifestRun(nil), liveTxStore.manifestRuns...)
 				}
+				f.v2Mu.RUnlock()
 				if options.BeforeTransactionIndexPublish != nil {
 					if err := options.BeforeTransactionIndexPublish(); err != nil {
 						return fmt.Errorf("publish fused transaction index [%d,%d): prerequisite: %w", start, end, err)
 					}
 				}
-				// Revalidate persisted tx-index prefix AFTER BeforeTransactionIndexPublish
-				// and BEFORE PublishTransactionIndexRun so an external manifest replacement
-				// (e.g. jumping TailBlock to start) cannot silently drop retained runs
-				// while fast-append extends the stale live reader (R25-P1-6).
-				if options.Online {
-					if liveTxStore != nil && (liveTxCov > 0 || liveTxTail > 0) {
-						if err := validateSelectedTransactionIndexStore(f.datadir, liveTxStore); err != nil {
-							return fmt.Errorf("publish fused transaction index [%d,%d): persisted manifest diverged from live store: %w", start, end, err)
-						}
-					} else {
-						diskManifest, mErr := readTransactionIndexManifest(txBase)
-						if mErr == nil {
-							if vErr := validateTransactionIndexManifest(diskManifest); vErr != nil {
-								return fmt.Errorf("publish fused transaction index [%d,%d): invalid persisted manifest: %w", start, end, vErr)
-							}
-							if diskManifest.TailBlock != 0 || len(diskManifest.Runs) != 0 {
-								return fmt.Errorf("publish fused transaction index [%d,%d): persisted manifest [%d, runs=%d) conflicts with empty live store", start, end, diskManifest.TailBlock, len(diskManifest.Runs))
-							}
-						} else if !errors.Is(mErr, os.ErrNotExist) {
-							return fmt.Errorf("publish fused transaction index [%d,%d): inspect persisted manifest: %w", start, end, mErr)
-						}
-					}
-					if liveTxStore != nil && liveTxCov == start {
-						canAppendTxIndex = true
-						appendTxIndexTarget = liveTxStore
+				if liveTxStore != nil && (liveTxCov > 0 || liveTxTail > 0) {
+					if err := validateSelectedTransactionIndexStore(f.datadir, liveTxStore); err != nil {
+						return fmt.Errorf("publish fused transaction index [%d,%d): persisted manifest diverged from live store: %w", start, end, err)
 					}
 				} else {
 					diskManifest, mErr := readTransactionIndexManifest(txBase)
@@ -772,26 +691,22 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 						if vErr := validateTransactionIndexManifest(diskManifest); vErr != nil {
 							return fmt.Errorf("publish fused transaction index [%d,%d): invalid persisted manifest: %w", start, end, vErr)
 						}
-						if diskManifest.TailBlock != expectedTxTail || len(diskManifest.Runs) != len(expectedTxRuns) {
-							return fmt.Errorf("publish fused transaction index [%d,%d): persisted manifest changed during prerequisite", start, end)
+						if diskManifest.TailBlock != 0 || len(diskManifest.Runs) != 0 {
+							return fmt.Errorf("publish fused transaction index [%d,%d): persisted manifest [%d, runs=%d) conflicts with empty live store", start, end, diskManifest.TailBlock, len(diskManifest.Runs))
 						}
-						for i := range expectedTxRuns {
-							if diskManifest.Runs[i] != expectedTxRuns[i] {
-								return fmt.Errorf("publish fused transaction index [%d,%d): persisted run %d changed during prerequisite", start, end, i)
-							}
-						}
-					} else if !errors.Is(mErr, os.ErrNotExist) || len(expectedTxRuns) > 0 || expectedTxTail > 0 {
-						return fmt.Errorf("publish fused transaction index [%d,%d): persisted manifest changed during prerequisite: %w", start, end, mErr)
+					} else if !errors.Is(mErr, os.ErrNotExist) {
+						return fmt.Errorf("publish fused transaction index [%d,%d): inspect persisted manifest: %w", start, end, mErr)
 					}
+				}
+				if liveTxStore != nil && liveTxCov == start {
+					canAppendTxIndex = true
+					appendTxIndexTarget = liveTxStore
 				}
 				if err := f.withRecoveryCheckReadLock(writeLocked, func() error {
 					return PublishTransactionIndexRun(f.datadir, transactionIndexResult)
 				}); err != nil {
 					return fmt.Errorf("publish fused transaction index [%d,%d): %w", start, end, err)
 				}
-				// Verify the published manifest retained the complete prefix and
-				// appended the exact published run before installing or advancing
-				// the durable coverage high-water mark (R25-P1-6).
 				postManifest, postErr := readTransactionIndexManifest(txBase)
 				if postErr != nil {
 					return fmt.Errorf("verify published fused transaction index [%d,%d): %w", start, end, postErr)
@@ -817,64 +732,49 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 				transactionIndexCoverage = end
 				f.recordDurableTxIndexCoverage(end)
 			}
-			if options.Online {
-				if err := verifyV2PublishedManifestAndPayloads(base, manifest, installedTailBefore, start, true); err != nil {
-					return fmt.Errorf("verify published ancient V2 after segment %d: %w", start, err)
-				}
-				var (
-					newIndex   *TransactionIndexStore
-					appendRun  *TransactionIndexRun
-					appendDecl transactionIndexManifestRun
-				)
-				if buildTransactionIndex {
-					if canAppendTxIndex {
-						openedRun, err := OpenTransactionIndexRun(transactionIndexResult.Path)
-						if err != nil {
-							return fmt.Errorf("prepare transaction index run after segment %d: %w", start, err)
-						}
-						appendRun = openedRun
-						appendDecl = transactionIndexManifestRunForResult(transactionIndexResult)
-					} else {
-						openedIndex, err := OpenTransactionIndexStore(f.datadir)
-						if err != nil {
-							return fmt.Errorf("prepare transaction index after segment %d: %w", start, err)
-						}
-						if err := validateReplacementTxIndex("prepare fused transaction index", openedIndex, f.TransactionIndexTail(), end, end); err != nil {
-							_ = openedIndex.Close()
-							return err
-						}
-						newIndex = openedIndex
-					}
-				}
-				if err := f.withRecoveryCheckReadLock(writeLocked, func() error {
-					return f.installV2ManifestStateIncremental(manifest, newIndex, appendTxIndexTarget, appendRun, appendDecl, end, direct)
-				}); err != nil {
-					if appendRun != nil {
-						_ = appendRun.Close()
-					}
-					if newIndex != nil {
-						_ = newIndex.Close()
-					}
-					return fmt.Errorf("install ancient V2 after segment %d: %w", start, err)
-				}
-				f.clearPendingV2Publication()
-			} else if direct {
-				if err := verifyV2PublishedManifestAndPayloads(base, manifest, installedTailBefore, start, true); err != nil {
-					return fmt.Errorf("verify published ancient V2 after direct segment %d: %w", start, err)
-				}
-				f.head.Store(end)
+			if err := verifyV2PublishedManifestAndPayloads(base, manifest, installedTailBefore, start, true); err != nil {
+				return fmt.Errorf("verify published ancient V2 after segment %d: %w", start, err)
 			}
+			var (
+				newIndex   *TransactionIndexStore
+				appendRun  *TransactionIndexRun
+				appendDecl transactionIndexManifestRun
+			)
+			if buildTransactionIndex {
+				if canAppendTxIndex {
+					openedRun, err := OpenTransactionIndexRun(transactionIndexResult.Path)
+					if err != nil {
+						return fmt.Errorf("prepare transaction index run after segment %d: %w", start, err)
+					}
+					appendRun = openedRun
+					appendDecl = transactionIndexManifestRunForResult(transactionIndexResult)
+				} else {
+					openedIndex, err := OpenTransactionIndexStore(f.datadir)
+					if err != nil {
+						return fmt.Errorf("prepare transaction index after segment %d: %w", start, err)
+					}
+					if err := validateReplacementTxIndex("prepare fused transaction index", openedIndex, f.TransactionIndexTail(), end, end); err != nil {
+						_ = openedIndex.Close()
+						return err
+					}
+					newIndex = openedIndex
+				}
+			}
+			if err := f.withRecoveryCheckReadLock(writeLocked, func() error {
+				return f.installV2ManifestStateIncremental(manifest, newIndex, appendTxIndexTarget, appendRun, appendDecl, end, true)
+			}); err != nil {
+				if appendRun != nil {
+					_ = appendRun.Close()
+				}
+				if newIndex != nil {
+					_ = newIndex.Close()
+				}
+				return fmt.Errorf("install ancient V2 after segment %d: %w", start, err)
+			}
+			f.clearPendingV2Publication()
 			return nil
 		}(); err != nil {
 			return result, err
-		}
-		if options.Online && !direct && !options.KeepV1 {
-			if _, err := f.truncateTailLocked(end); err != nil {
-				return result, fmt.Errorf("reclaim V1 through %d: %w", end, err)
-			}
-			if _, err := f.PruneTailFiles(); err != nil {
-				return result, fmt.Errorf("reclaim V1 files through %d: %w", end, err)
-			}
 		}
 		start = end
 		result.End = end
@@ -890,11 +790,6 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 				Elapsed:       time.Since(segmentStarted),
 				PhysicalBytes: f.selectedPhysicalBytes(options.Tables, writeLocked),
 			}
-			// Release writeLock/v2Migrate around the inter-segment "complete"
-			// callback while keeping v2BuildMu and tailMutation held so
-			// TruncateHead cannot self-deadlock while external TruncateTail,
-			// ExpireV2Tail, and AdvanceExpiredV2Range stay serialized against
-			// this migration. Re-acquire and revalidate layout before continuing.
 			if writeLocked {
 				f.writeLock.Unlock()
 				writeLocked = false
@@ -906,156 +801,19 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 			options.Progress(progress)
 			f.v2Migrate.Lock()
 			v2MigrateLocked = true
-			if direct {
-				f.writeLock.Lock()
-				writeLocked = true
-			}
+			f.writeLock.Lock()
+			writeLocked = true
 			if err := f.withRecoveryCheckReadLock(writeLocked, nil); err != nil {
 				return result, err
 			}
-			if options.Online && f.hasUnresolvedV2Publication() {
+			if f.hasUnresolvedV2Publication() || !f.canAppendV2DirectLocked(start) {
 				return result, errV2LayoutChanged
 			}
-			if direct {
-				if !f.canAppendV2DirectLocked(start) {
-					return result, errV2LayoutChanged
-				}
-				generation = f.mutationGeneration.Load()
-			} else {
-				if f.tail.Load() > start {
-					return result, fmt.Errorf("%w: coverage %d is behind V1 tail %d", ErrV2SourcePruned, start, f.tail.Load())
-				}
-				cov := f.V2Coverage()
-				if recorded := f.v2DurableCoverage.Load(); recorded > cov {
-					cov = recorded
-				}
-				if cov != start {
-					return result, errV2LayoutChanged
-				}
-				curHead := f.head.Load()
-				for _, kind := range options.Tables {
-					if count := f.tables[kind].items.Load(); count < curHead {
-						curHead = count
-					}
-				}
-				head = curHead
-				result.Head = head
-				if newTarget := head / options.SegmentBlocks * options.SegmentBlocks; newTarget < target {
-					target = newTarget
-				}
-			}
+			generation = f.mutationGeneration.Load()
 		}
 	}
 	if result.End == 0 {
 		result.End = result.Start
-	}
-	if !options.Online {
-		installedTail := f.V2Tail()
-		installedCov := f.V2Coverage()
-		newStore, err := openV2Store(f.datadir)
-		if err != nil {
-			return result, fmt.Errorf("reload ancient V2: %w", err)
-		}
-		if err := validateV2StoreTableSet(newStore, tableSet); err != nil {
-			_ = newStore.Close()
-			return result, err
-		}
-		v1Tail := f.tail.Load()
-		v1Head := f.head.Load()
-		if newStore.tail != installedTail {
-			gotTail := newStore.tail
-			_ = newStore.Close()
-			return result, fmt.Errorf("reload ancient V2: reloaded tail %d != installed tail %d", gotTail, installedTail)
-		}
-		if newStore.coverage < installedCov {
-			gotCov := newStore.coverage
-			_ = newStore.Close()
-			return result, fmt.Errorf("reload ancient V2: reloaded coverage %d regressed below installed coverage %d", gotCov, installedCov)
-		}
-		if newStore.coverage < result.End {
-			gotCov := newStore.coverage
-			_ = newStore.Close()
-			return result, fmt.Errorf("reload ancient V2: reloaded coverage %d is below migrated end %d", gotCov, result.End)
-		}
-		if newStore.coverage < v1Tail {
-			gotCov := newStore.coverage
-			_ = newStore.Close()
-			return result, fmt.Errorf("reload ancient V2: reloaded coverage %d leaves gap before V1 tail %d", gotCov, v1Tail)
-		}
-		if !direct && newStore.coverage > v1Head {
-			gotCov := newStore.coverage
-			_ = newStore.Close()
-			return result, fmt.Errorf("reload ancient V2: reloaded coverage %d exceeds V1 head %d", gotCov, v1Head)
-		}
-		var newIndex *TransactionIndexStore
-		if result.TransactionIndexRuns > 0 {
-			installedTxTail := f.TransactionIndexTail()
-			installedTxCov := f.TransactionIndexCoverage()
-			openedIndex, err := openTransactionIndexStoreForReload(f.datadir)
-			if err != nil {
-				_ = newStore.Close()
-				return result, fmt.Errorf("reload fused transaction index: %w", err)
-			}
-			minCov := installedTxCov
-			if transactionIndexCoverage > minCov {
-				minCov = transactionIndexCoverage
-			}
-			if durTx := f.v2DurableTxIndexCoverage.Load(); durTx > minCov {
-				minCov = durTx
-			}
-			if err := validateReplacementTxIndex("reload fused transaction index", openedIndex, installedTxTail, minCov, newStore.coverage); err != nil {
-				_ = openedIndex.Close()
-				_ = newStore.Close()
-				return result, err
-			}
-			newIndex = openedIndex
-		} else if txCov := f.TransactionIndexCoverage(); txCov > newStore.coverage {
-			gotCov := newStore.coverage
-			_ = newStore.Close()
-			return result, fmt.Errorf("reload ancient V2: reloaded coverage %d is below existing transaction index coverage %d", gotCov, txCov)
-		}
-		var oldStore *v2Store
-		var oldIndex *TransactionIndexStore
-		if err := f.withRecoveryCheckReadLock(writeLocked, func() error {
-			f.recordDurableV2Coverage(newStore.coverage)
-			f.v2Mu.Lock()
-			oldStore = f.v2
-			f.v2 = newStore
-			f.v2Tail.Store(newStore.tail)
-			if newIndex != nil {
-				f.txIndexMu.Lock()
-				oldIndex = f.txIndex
-				f.txIndex = newIndex
-				f.txIndexMu.Unlock()
-			}
-			f.v2PendingTailAdvance = false
-			f.v2PendingTailAdvanceFrom = 0
-			f.v2PendingTailAdvanceTo = 0
-			f.v2PendingManifestRewrite = false
-			f.v2PublishPending.Store(false)
-			f.v2Mu.Unlock()
-			return nil
-		}); err != nil {
-			if newIndex != nil {
-				_ = newIndex.Close()
-			}
-			_ = newStore.Close()
-			return result, err
-		}
-		if oldIndex != nil {
-			_ = oldIndex.Close()
-		}
-		if oldStore != nil {
-			_ = oldStore.Close()
-		}
-		if !direct && !options.KeepV1 && f.tail.Load() < result.End {
-			if _, err := f.truncateTailLocked(result.End); err != nil {
-				return result, fmt.Errorf("reclaim V1 through %d: %w", result.End, err)
-			}
-			if _, err := f.PruneTailFiles(); err != nil {
-				return result, fmt.Errorf("reclaim V1 files through %d: %w", result.End, err)
-			}
-		}
 	}
 	result.PhysicalBytesAfter = f.selectedPhysicalBytes(options.Tables, writeLocked)
 	result.Elapsed = time.Since(started)
@@ -1199,11 +957,7 @@ func removeUnpublishedTransactionIndexRun(path string) error {
 }
 
 // BuildOrRecoverTransactionIndexRun verifies any existing uncommitted run at
-// path against collector's entries (rebuilding and replacing an unpublished
-// run when metadata, checksums, or entries disagree) and ensures the runs
-// directory is synced before returning. When onEntry is non-nil it receives
-// every sorted entry of the recovered or built run; when onReset is non-nil it
-// is invoked before falling back from a mismatched recovery scan to a rebuild.
+// path against collector's entries and ensures the runs directory is synced.
 func BuildOrRecoverTransactionIndexRun(
 	ctx context.Context,
 	path string,
@@ -1249,16 +1003,12 @@ func BuildOrRecoverTransactionIndexRun(
 			if onReset != nil {
 				onReset()
 			}
-			// Uncommitted run at path does not match the current source (e.g.
-			// after TruncateHead and re-append); remove and rebuild cleanly.
 			needReplace = true
 		} else {
 			_ = run.Close()
 			needReplace = true
 		}
 	} else if !os.IsNotExist(err) {
-		// Uncommitted file at path is unreadable/corrupt; replace it unless
-		// the caller cancelled context.
 		if ctx != nil && ctx.Err() != nil {
 			return TransactionIndexBuildResult{}, false, ctx.Err()
 		}
@@ -1304,19 +1054,6 @@ func BuildOrRecoverTransactionIndexRun(
 
 func buildOrRecoverTransactionIndexRun(ctx context.Context, path string, start, end uint64, prefixBits uint32, collector *etl.Collector) (TransactionIndexBuildResult, bool, error) {
 	return BuildOrRecoverTransactionIndexRun(ctx, path, start, end, prefixBits, collector, nil, nil)
-}
-
-func readSourceForKind(options V2MigrationOptions, f *Freezer, direct bool) func(string, uint64) ([]byte, error) {
-	if direct {
-		return options.Source
-	}
-	return func(kind string, number uint64) ([]byte, error) {
-		table := f.tables[kind]
-		if table == nil {
-			return nil, fmt.Errorf("ancient V2: unknown source table %s", kind)
-		}
-		return table.Retrieve(number)
-	}
 }
 
 type publishedSyncDirEntry struct {
@@ -1409,13 +1146,6 @@ func syncPublishedV2Dirs(ancientDir string, tables []string, store *v2Store, ind
 	return syncPublishedDirEntries(collectPublishedV2SyncDirs(ancientDir, tables, store, index))
 }
 
-func (f *Freezer) syncLivePublishedV2Dirs(tables []string) error {
-	f.v2Mu.RLock()
-	entries := collectPublishedV2SyncDirs(f.datadir, tables, f.v2, f.txIndex)
-	f.v2Mu.RUnlock()
-	return syncPublishedDirEntries(entries)
-}
-
 func (f *Freezer) syncLiveTransactionIndexDirs() error {
 	f.v2Mu.RLock()
 	entries := collectPublishedTransactionIndexSyncDirs(f.datadir, f.txIndex)
@@ -1423,165 +1153,9 @@ func (f *Freezer) syncLiveTransactionIndexDirs() error {
 	return syncPublishedDirEntries(entries)
 }
 
-// reconcilePublishedV2Locked aligns live V2 and transaction-index state with
-// any already-durable on-disk V2 manifests or published transaction-index runs
-// ahead of live state (for example after an interrupted offline migration or a
-// failure between manifest rename/publication and live installation). Directory
-// metadata is synced before newly discovered manifests authorize live adoption
-// or V1 reclamation. The caller must hold v2BuildMu, tailMutation, and
-// v2Migrate.
-func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uint64, error) {
-	endPub, err := f.beginV2MigratePublication()
-	if err != nil {
-		return start, err
-	}
-	defer endPub()
-	var (
-		diskTail        uint64
-		durableCoverage uint64
-	)
-	installedTail := f.V2Tail()
-	if f.hasUnresolvedV2Publication() {
-		if conflict, err := f.hasPendingManifestRewriteConflict(); err != nil {
-			return start, err
-		} else if conflict {
-			return start, fmt.Errorf("ancient V2: %w tx_infos manifest replacement must be reconciled before migration", ErrUnresolvedV2Publication)
-		}
-		var err error
-		diskTail, durableCoverage, err = durableV2StateOnDisk(f.datadir)
-		if err != nil {
-			return start, fmt.Errorf("inspect durable ancient V2 coverage: %w", err)
-		}
-		if diskTail > installedTail {
-			return start, fmt.Errorf("ancient V2: %w tail %d exceeds installed tail %d", ErrUnresolvedV2Publication, diskTail, installedTail)
-		}
-	}
-	if durableCoverage <= start {
-		liveTxCoverage := f.TransactionIndexCoverage()
-		durTxCoverage := f.v2DurableTxIndexCoverage.Load()
-		if liveTxCoverage < start || durTxCoverage > liveTxCoverage {
-			liveTxTail := f.TransactionIndexTail()
-			diskIndex, err := openTransactionIndexStoreForReload(f.datadir)
-			if err != nil {
-				return start, fmt.Errorf("reconcile published transaction index: %w", err)
-			}
-			minTxCov := liveTxCoverage
-			if durTxCoverage > minTxCov {
-				minTxCov = durTxCoverage
-			}
-			if err := validateReplacementTxIndex("reconcile transaction index", diskIndex, liveTxTail, minTxCov, start); err != nil {
-				_ = diskIndex.Close()
-				return start, err
-			}
-			if diskIndex.Coverage() > liveTxCoverage {
-				if err := syncPublishedTransactionIndexDirs(f.datadir, diskIndex); err != nil {
-					_ = diskIndex.Close()
-					return start, err
-				}
-				if err := f.withRecoveryCheckReadLock(false, func() error {
-					f.replaceTransactionIndexStore(diskIndex)
-					f.recordDurableTxIndexCoverage(diskIndex.Coverage())
-					return nil
-				}); err != nil {
-					_ = diskIndex.Close()
-					return start, err
-				}
-			} else {
-				_ = diskIndex.Close()
-			}
-		}
-		if f.hasUnresolvedV2Publication() && f.v2DurableCoverage.Load() <= start && diskTail <= installedTail {
-			f.clearPendingV2Publication()
-		}
-		return start, nil
-	}
-	newStore, err := openV2Store(f.datadir)
-	if err != nil {
-		return start, fmt.Errorf("reconcile published ancient V2: %w", err)
-	}
-	if err := validateV2StoreTableSet(newStore, f.configuredTableSet()); err != nil {
-		_ = newStore.Close()
-		return start, err
-	}
-	if newStore.tail != installedTail {
-		gotTail := newStore.tail
-		_ = newStore.Close()
-		return start, fmt.Errorf("ancient V2: %w tail %d conflicts with installed tail %d", ErrUnresolvedV2Publication, gotTail, installedTail)
-	}
-	if newStore.coverage <= start {
-		_ = newStore.Close()
-		if f.v2DurableCoverage.Load() <= start && diskTail <= installedTail {
-			f.clearPendingV2Publication()
-		}
-		return start, nil
-	}
-	if head := f.head.Load(); newStore.coverage > head {
-		cov := newStore.coverage
-		_ = newStore.Close()
-		return start, fmt.Errorf("reconcile published ancient V2 coverage %d exceeds freezer head %d", cov, head)
-	}
-	if err := verifyV2StoreRangeIntegrity(newStore, f.configuredTableSet(), start, newStore.coverage); err != nil {
-		_ = newStore.Close()
-		return start, fmt.Errorf("verify reconciled ancient V2 [%d,%d): %w", start, newStore.coverage, err)
-	}
-	liveTxTail := f.TransactionIndexTail()
-	liveTxCov := f.TransactionIndexCoverage()
-	if durTx := f.v2DurableTxIndexCoverage.Load(); durTx > liveTxCov {
-		liveTxCov = durTx
-	}
-	newIndex, err := openTransactionIndexStoreForReload(f.datadir)
-	if err != nil {
-		_ = newStore.Close()
-		return start, fmt.Errorf("reconcile published transaction index: %w", err)
-	}
-	if err := validateReplacementTxIndex("reconcile transaction index", newIndex, liveTxTail, liveTxCov, newStore.coverage); err != nil {
-		_ = newIndex.Close()
-		_ = newStore.Close()
-		return start, err
-	}
-	if err := syncPublishedV2Dirs(f.datadir, tables, newStore, newIndex); err != nil {
-		_ = newIndex.Close()
-		_ = newStore.Close()
-		return start, err
-	}
-	var oldStore *v2Store
-	var oldIndex *TransactionIndexStore
-	if err := f.withRecoveryCheckReadLock(false, func() error {
-		f.recordDurableV2Coverage(newStore.coverage)
-		f.v2Mu.Lock()
-		f.txIndexMu.Lock()
-		oldStore, oldIndex = f.v2, f.txIndex
-		f.v2, f.txIndex = newStore, newIndex
-		f.txIndexMu.Unlock()
-		f.v2Tail.Store(newStore.tail)
-		f.v2PendingTailAdvance = false
-		f.v2PendingTailAdvanceFrom = 0
-		f.v2PendingTailAdvanceTo = 0
-		f.v2PendingManifestRewrite = false
-		f.v2PublishPending.Store(false)
-		f.v2Mu.Unlock()
-		return nil
-	}); err != nil {
-		_ = newIndex.Close()
-		_ = newStore.Close()
-		return start, err
-	}
-	if oldIndex != nil {
-		_ = oldIndex.Close()
-	}
-	if oldStore != nil {
-		_ = oldStore.Close()
-	}
-	return newStore.coverage, nil
-}
-
 // recoverPublishedDirectV2 handles the narrow same-process crash window where
 // the immutable manifest reached disk but the live store was not installed.
-// A manifest is the commit marker, so retrying must adopt it instead of
-// rewriting or deleting any of its referenced segment files.
 func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uint64) (uint64, bool, error) {
-	// Fast path: when no V2 publication is unresolved, live installed coverage
-	// already matches durable on-disk manifests in O(1) without scanning disk.
 	if !f.hasUnresolvedV2Publication() {
 		return start, false, nil
 	}
@@ -1591,17 +1165,9 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 	}
 	defer endPub()
 	if !f.canAppendV2DirectLocked(start) {
-		return start, false, fmt.Errorf("ancient V2: direct append at %d requires a fully reclaimed V1 suffix", start)
-	}
-	if conflict, err := f.hasPendingManifestRewriteConflict(); err != nil {
-		return start, false, err
-	} else if conflict {
-		return start, false, fmt.Errorf("ancient V2: %w tx_infos manifest replacement must be reconciled before direct migration", ErrUnresolvedV2Publication)
+		return start, false, fmt.Errorf("ancient V2: direct append at %d requires matching head and coverage", start)
 	}
 	installedTail := f.V2Tail()
-	// Discover any disk-ahead published V2 coverage AND tail independently of
-	// the caller's requested SegmentBlocks so retrying with a changed segment
-	// size cannot miss an already-durable manifest or clear an unresolved tail.
 	diskTail, durableCoverage, err := durableV2StateOnDisk(f.datadir)
 	if err != nil {
 		return start, false, fmt.Errorf("inspect durable ancient V2 coverage before direct publish: %w", err)
@@ -1644,9 +1210,6 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 		_ = newStore.Close()
 		return start, false, fmt.Errorf("recover published ancient V2 coverage %d, want %d", gotCov, expectedEnd)
 	}
-	// Verify full compressed-payload integrity across every table in the
-	// recovered direct segment(s) BEFORE installing newStore, advancing f.head,
-	// or allowing the caller to delete surviving hot rows (R23-P1-4).
 	if err := verifyV2StoreRangeIntegrity(newStore, f.configuredTableSet(), start, expectedEnd); err != nil {
 		_ = newStore.Close()
 		return start, false, fmt.Errorf("verify recovered ancient V2 segment [%d,%d): %w", start, expectedEnd, err)
@@ -1656,7 +1219,7 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 	if durTx := f.v2DurableTxIndexCoverage.Load(); durTx > liveTxCov {
 		liveTxCov = durTx
 	}
-	newIndex, err := OpenTransactionIndexStore(f.datadir)
+	newIndex, err := openTransactionIndexStoreForReload(f.datadir)
 	if err != nil {
 		_ = newStore.Close()
 		return start, false, fmt.Errorf("recover published transaction index: %w", err)
@@ -1678,14 +1241,11 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 	oldStore, oldIndex := f.v2, f.txIndex
 	f.v2, f.txIndex = newStore, newIndex
 	f.txIndexMu.Unlock()
-	// Publish head strictly before v2Tail so lock-free readers never observe
-	// V2Tail() > Ancients().
 	f.head.Store(expectedEnd)
 	f.v2Tail.Store(newStore.tail)
 	f.v2PendingTailAdvance = false
 	f.v2PendingTailAdvanceFrom = 0
 	f.v2PendingTailAdvanceTo = 0
-	f.v2PendingManifestRewrite = false
 	f.v2PublishPending.Store(false)
 	f.v2Mu.Unlock()
 	if oldIndex != nil {
@@ -1722,7 +1282,6 @@ func (f *Freezer) transformV2MigrationRecord(options V2MigrationOptions, kind st
 	}
 	var body []byte
 	if kind == "tx_infos" {
-		// Source implementations may reuse a buffer across table kinds.
 		data = bytes.Clone(data)
 		var err error
 		body, err = readSource("bodies", number)
@@ -1739,18 +1298,13 @@ func (f *Freezer) selectedPhysicalBytes(tables []string, writeLocked bool) uint6
 		defer f.writeLock.RUnlock()
 	}
 	var total uint64
-	for _, kind := range tables {
-		if table := f.tables[kind]; table != nil {
-			if size, err := table.size(); err == nil {
-				total += size
-			}
-		}
-		f.v2Mu.RLock()
-		if f.v2 != nil {
+	f.v2Mu.RLock()
+	if f.v2 != nil {
+		for _, kind := range tables {
 			total += f.v2.size(kind)
 		}
-		f.v2Mu.RUnlock()
 	}
+	f.v2Mu.RUnlock()
 	return total
 }
 
@@ -1767,20 +1321,10 @@ func (f *Freezer) replaceV2Store(store *v2Store) {
 	}
 }
 
-// installV2Manifest makes one newly published segment family visible to
-// concurrent readers without rebuilding the complete V2 store. Segment files
-// are opened and validated before taking v2Mu; under the lock the append is
-// infallible after continuity/table-set checks, so readers observe either the
-// old prefix or the complete extended prefix. V1 reclamation happens only
-// after this method returns successfully.
 func (f *Freezer) installV2Manifest(manifest v2Manifest) error {
 	return f.installV2ManifestState(manifest, nil, 0, false)
 }
 
-// verifyV2StoreRangeIntegrity verifies full compressed-payload integrity
-// (CRC32C, Zstd decompression, exact uncompressed length, and record framing)
-// for every segment in store overlapping [from, to) across all configured
-// tables, ensuring no gap or corrupted recovered segment is ever installed.
 func verifyV2StoreRangeIntegrity(store *v2Store, expectedTables map[string]struct{}, from, to uint64) error {
 	if store == nil || to <= from {
 		return nil
@@ -1822,9 +1366,6 @@ func verifyV2StoreRangeIntegrity(store *v2Store, expectedTables map[string]struc
 	return nil
 }
 
-// installV2ManifestState makes the complete published state visible under one
-// v2Mu critical section. When direct is true, readers therefore cannot observe
-// new V2 coverage with an old transaction-index store or logical head.
 func (f *Freezer) installV2ManifestState(manifest v2Manifest, index *TransactionIndexStore, logicalHead uint64, direct bool) error {
 	return f.installV2ManifestStateIncremental(manifest, index, nil, nil, transactionIndexManifestRun{}, logicalHead, direct)
 }

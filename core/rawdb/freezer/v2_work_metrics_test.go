@@ -64,7 +64,7 @@ func TestV2WorkOpenSpansAndQueueLeaseConservation(t *testing.T) {
 }
 func TestV2WorkWholeSegmentAllEncodingPaths(t *testing.T) {
 	for _, workers := range []int{1, 8} {
-		for _, codec := range []uint32{v2CodecDefault, v2CodecBodiesRawDict, v2CodecBodiesTrainedDict} {
+		for _, codec := range []uint32{v2CodecDefault, v2CodecBodiesTrainedDict} {
 			before := v2Work.snapshot()
 			path := filepath.Join(t.TempDir(), "observed.seg")
 			rows := v2PipelineRecords(32, 1024)

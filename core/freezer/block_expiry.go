@@ -278,8 +278,6 @@ type BlockExpiryStore interface {
 	ExpirableV2Tail(targetTail uint64) uint64
 	ExpireV2Tail(targetTail uint64) (oldTail, newTail uint64, removedSegments int, err error)
 	AdvanceExpiredV2Range(from, to uint64) error
-	TruncateTail(items uint64) (uint64, error)
-	PruneTailFiles() (uint64, error)
 }
 
 func (r *Runner) blockExpiryEnabled() bool {
@@ -1590,92 +1588,6 @@ func (r *Runner) checkCanExpireV2TailWithLease(targetTail uint64) (func(), error
 	return nil, fmt.Errorf("freezer: store lacks publication-safety inspection capability for tail expiry to %d", targetTail)
 }
 
-func (r *Runner) checkCanTruncateV1Tail(targetTail uint64) error {
-	release, err := r.checkCanTruncateV1TailWithLease(targetTail)
-	if err != nil {
-		return err
-	}
-	release()
-	return nil
-}
-
-func (r *Runner) checkCanTruncateV1TailWithLease(targetTail uint64) (func(), error) {
-	if checker, ok := r.freezer.(interface{ CanTruncateTail(uint64) error }); ok {
-		leaseDir, dirErr := r.resolveExpiryLeaseDir()
-		if dirErr != nil {
-			return nil, dirErr
-		}
-		release, leaseErr := r.acquireV2ExpiryLeaseForDir(leaseDir)
-		if leaseErr != nil {
-			return nil, leaseErr
-		}
-		held := release
-		defer func() {
-			if held != nil {
-				held()
-			}
-		}()
-		if err := checker.CanTruncateTail(targetTail); err != nil {
-			return nil, err
-		}
-		held = nil
-		return release, nil
-	}
-	release, err := r.checkCanExpireV2TailWithLease(targetTail)
-	if err != nil {
-		return nil, err
-	}
-	held := release
-	defer func() {
-		if held != nil {
-			held()
-		}
-	}()
-	if dirProvider, ok := r.freezer.(interface{ AncientDatadir() (string, error) }); ok {
-		dir, dErr := dirProvider.AncientDatadir()
-		if dErr != nil {
-			return nil, fmt.Errorf("freezer: resolve ancient datadir before V1 tail truncation to %d: %w", targetTail, dErr)
-		}
-		if dir != "" {
-			if err := rawdbfreezer.CanTruncateTailOnDisk(dir, targetTail); err != nil {
-				return nil, err
-			}
-			held = nil
-			return release, nil
-		}
-	}
-	statsReader, ok := r.freezer.(rawdb.AncientStatsReader)
-	if !ok {
-		return nil, fmt.Errorf("freezer: store lacks V1 tail truncation eligibility inspection capability for tail %d", targetTail)
-	}
-	stats, err := statsReader.Stats()
-	if err != nil {
-		return nil, fmt.Errorf("freezer: inspect V1 table stats before tail truncation to %d: %w", targetTail, err)
-	}
-	if stats.ReadOnly {
-		return nil, errors.New("freezer: cannot truncate V1 tail on read-only store")
-	}
-	if len(stats.Tables) == 0 {
-		return nil, fmt.Errorf("freezer: store lacks V1 table prunability inspection capability for tail truncation to %d", targetTail)
-	}
-	if targetTail > stats.Head {
-		return nil, errors.New("tail truncation above head")
-	}
-	if stats.V2Coverage > 0 && targetTail > stats.V2Coverage {
-		return nil, fmt.Errorf("tail truncation %d exceeds immutable V2 coverage %d", targetTail, stats.V2Coverage)
-	}
-	for _, table := range stats.Tables {
-		if !table.Prunable {
-			return nil, fmt.Errorf("freezer table %s is not prunable", table.Name)
-		}
-		if targetTail > table.Head {
-			return nil, errors.New("tail truncation above head")
-		}
-	}
-	held = nil
-	return release, nil
-}
-
 // canResolvePendingExpiryInThisPass reports whether a subsequent step in the
 // current OnePass() can complete an unresolved V2 publication (direct V2
 // manifest recovery, direct hot expiry retry, or retained V2 tail expiry retry)
@@ -2065,103 +1977,29 @@ func (r *Runner) expireRetainedAncientWithDefer(solid, freezeTo uint64, canDefer
 	}
 	db := r.chain.DB()
 
-	if v2Coverage > 0 {
-		currentTail := store.V2Tail()
-		alignedTarget := store.ExpirableV2Tail(expireTarget)
-		if alignedTarget > v2Coverage {
-			alignedTarget = store.ExpirableV2Tail(v2Coverage)
-		}
-		if alignedTarget <= currentTail {
-			if hasDeferredReconcile && currentTail == deferredReconcileTail {
-				return 0, nil
-			}
-			_, recErr := r.reconcilePendingV2ExpiryWithDefer(store, canDefer)
-			return 0, recErr
-		}
-		releaseExpiryLease, err := r.checkCanExpireV2TailWithLease(alignedTarget)
-		if err != nil {
-			return 0, err
-		}
-		defer releaseExpiryLease()
-		boundaryHash, hasBoundary, err := r.chain.ReadBlockHashByNumberStrict(alignedTarget)
-		if err != nil {
-			return 0, fmt.Errorf("freezer: read canonical boundary block %d before V2 expiry: %w", alignedTarget, err)
-		}
-		if !hasBoundary || boundaryHash == (tcommon.Hash{}) {
-			return 0, nil
-		}
-		if currentTail == 0 {
-			if err := r.pinGenesisHot(); err != nil {
-				return 0, err
-			}
-		}
-		lastExpiredHash, hasLast, err := r.chain.ReadBlockHashByNumberStrict(alignedTarget - 1)
-		if err != nil {
-			return 0, fmt.Errorf("freezer: read expiring block %d hash: %w", alignedTarget-1, err)
-		}
-		if !hasLast {
-			return 0, nil
-		}
-		// Clean up any hot tx-* and derived rows not yet pruned before
-		// unlinking the V2 segment that owns those block bodies.
-		if err := r.advanceExpiryStageOnly(db, alignedTarget, boundaryHash); err != nil {
-			return 0, err
-		}
-		if err := r.cleanupHotRowsBeforeAncientExpiry(currentTail, alignedTarget); err != nil {
-			return 0, err
-		}
-		if err := syncKVStore(db); err != nil {
-			return 0, fmt.Errorf("freezer: sync derived hot deletions [%d,%d) before V2 tail expiry: %w", currentTail, alignedTarget, err)
-		}
-		oldTail, newTail, removedSegs, err := store.ExpireV2Tail(alignedTarget)
-		if err != nil {
-			r.v2ExpiryReconcilePending.Store(true)
-			r.clearReconciledV2ExpiryState()
-			return 0, fmt.Errorf("freezer: expire ancient V2 tail to %d: %w", alignedTarget, err)
-		}
-		r.v2ExpiryReconcilePending.Store(false)
-		r.noteCleanV2ExpiryReconciliation(newTail)
-		if newTail <= oldTail {
-			return 0, nil
-		}
-		if err := r.writeExpiredStageBounds(db, newTail-1, lastExpiredHash, newTail, boundaryHash); err != nil {
-			return newTail - oldTail, err
-		}
-		r.blockExpiryBlocksExpired.Add(newTail - oldTail)
-		if removedSegs > 0 {
-			r.blockExpirySegmentsRemoved.Add(uint64(removedSegs))
-		}
-		r.blockExpiryTail.Store(newTail)
-		log.Info("Expired ancient V2 segments",
-			"oldTail", oldTail, "newTail", newTail,
-			"segments", removedSegs, "blocks", newTail-oldTail)
-		return newTail - oldTail, nil
-	}
-
-	// Legacy V1-only store path.
-	ancientHead, err := r.freezer.AncientCount(rawdbAncientBlocks)
-	if err != nil || ancientHead == 0 {
-		return 0, err
-	}
-	currentTail, err := store.Tail()
-	if err != nil {
-		return 0, err
-	}
-	targetTail := expireTarget
-	if targetTail > ancientHead {
-		targetTail = ancientHead
-	}
-	if targetTail <= currentTail {
+	if v2Coverage == 0 {
 		return 0, nil
 	}
-	releaseV1Lease, err := r.checkCanTruncateV1TailWithLease(targetTail)
+	currentTail := store.V2Tail()
+	alignedTarget := store.ExpirableV2Tail(expireTarget)
+	if alignedTarget > v2Coverage {
+		alignedTarget = store.ExpirableV2Tail(v2Coverage)
+	}
+	if alignedTarget <= currentTail {
+		if hasDeferredReconcile && currentTail == deferredReconcileTail {
+			return 0, nil
+		}
+		_, recErr := r.reconcilePendingV2ExpiryWithDefer(store, canDefer)
+		return 0, recErr
+	}
+	releaseExpiryLease, err := r.checkCanExpireV2TailWithLease(alignedTarget)
 	if err != nil {
 		return 0, err
 	}
-	defer releaseV1Lease()
-	boundaryHash, hasBoundary, err := r.chain.ReadBlockHashByNumberStrict(targetTail)
+	defer releaseExpiryLease()
+	boundaryHash, hasBoundary, err := r.chain.ReadBlockHashByNumberStrict(alignedTarget)
 	if err != nil {
-		return 0, fmt.Errorf("freezer: read canonical boundary block %d before V1 expiry: %w", targetTail, err)
+		return 0, fmt.Errorf("freezer: read canonical boundary block %d before V2 expiry: %w", alignedTarget, err)
 	}
 	if !hasBoundary || boundaryHash == (tcommon.Hash{}) {
 		return 0, nil
@@ -2171,48 +2009,47 @@ func (r *Runner) expireRetainedAncientWithDefer(solid, freezeTo uint64, canDefer
 			return 0, err
 		}
 	}
-	lastExpiredHash, hasLast, err := r.chain.ReadBlockHashByNumberStrict(targetTail - 1)
+	lastExpiredHash, hasLast, err := r.chain.ReadBlockHashByNumberStrict(alignedTarget - 1)
 	if err != nil {
-		return 0, fmt.Errorf("freezer: read expiring V1 block %d hash: %w", targetTail-1, err)
+		return 0, fmt.Errorf("freezer: read expiring block %d hash: %w", alignedTarget-1, err)
 	}
 	if !hasLast {
 		return 0, nil
 	}
-	if err := r.advanceExpiryStageOnly(db, targetTail, boundaryHash); err != nil {
+	// Clean up any hot tx-* and derived rows not yet pruned before
+	// unlinking the V2 segment that owns those block bodies.
+	if err := r.advanceExpiryStageOnly(db, alignedTarget, boundaryHash); err != nil {
 		return 0, err
 	}
-	if err := r.cleanupHotRowsBeforeAncientExpiry(currentTail, targetTail); err != nil {
+	if err := r.cleanupHotRowsBeforeAncientExpiry(currentTail, alignedTarget); err != nil {
 		return 0, err
 	}
 	if err := syncKVStore(db); err != nil {
-		return 0, fmt.Errorf("freezer: sync derived hot deletions [%d,%d) before V1 tail expiry: %w", currentTail, targetTail, err)
+		return 0, fmt.Errorf("freezer: sync derived hot deletions [%d,%d) before V2 tail expiry: %w", currentTail, alignedTarget, err)
 	}
-	oldTail, err := store.TruncateTail(targetTail)
+	oldTail, newTail, removedSegs, err := store.ExpireV2Tail(alignedTarget)
 	if err != nil {
-		return 0, fmt.Errorf("freezer: truncate V1 tail to %d: %w", targetTail, err)
+		r.v2ExpiryReconcilePending.Store(true)
+		r.clearReconciledV2ExpiryState()
+		return 0, fmt.Errorf("freezer: expire ancient V2 tail to %d: %w", alignedTarget, err)
 	}
-	var expiredBlocks uint64
-	if targetTail > oldTail {
-		expiredBlocks = targetTail - oldTail
+	r.v2ExpiryReconcilePending.Store(false)
+	r.noteCleanV2ExpiryReconciliation(newTail)
+	if newTail <= oldTail {
+		return 0, nil
 	}
-	removedFiles, err := store.PruneTailFiles()
-	if err != nil {
-		return expiredBlocks, fmt.Errorf("freezer: prune V1 tail files at %d: %w", targetTail, err)
+	if err := r.writeExpiredStageBounds(db, newTail-1, lastExpiredHash, newTail, boundaryHash); err != nil {
+		return newTail - oldTail, err
 	}
-	if err := r.writeExpiredStageBounds(db, targetTail-1, lastExpiredHash, targetTail, boundaryHash); err != nil {
-		return expiredBlocks, err
+	r.blockExpiryBlocksExpired.Add(newTail - oldTail)
+	if removedSegs > 0 {
+		r.blockExpirySegmentsRemoved.Add(uint64(removedSegs))
 	}
-	if expiredBlocks > 0 {
-		r.blockExpiryBlocksExpired.Add(expiredBlocks)
-	}
-	if removedFiles > 0 {
-		r.blockExpirySegmentsRemoved.Add(removedFiles)
-	}
-	r.blockExpiryTail.Store(targetTail)
-	log.Info("Expired ancient V1 tail",
-		"oldTail", oldTail, "newTail", targetTail,
-		"removedFiles", removedFiles, "blocks", expiredBlocks)
-	return expiredBlocks, nil
+	r.blockExpiryTail.Store(newTail)
+	log.Info("Expired ancient V2 segments",
+		"oldTail", oldTail, "newTail", newTail,
+		"segments", removedSegs, "blocks", newTail-oldTail)
+	return newTail - oldTail, nil
 }
 
 // cleanupHotRowsBeforeAncientExpiry removes any remaining hot tx-*, ti-*, bh-*,

@@ -372,13 +372,6 @@ type V2DirectAppender interface {
 	MigrateV2(rawdbfreezer.V2MigrationOptions) (rawdbfreezer.V2MigrationResult, error)
 }
 
-// V2SourceTailer exposes the mutable V1 tail independently of the freezer's
-// composite logical tail. Once this advances past V2 coverage, online V2
-// promotion has no local source for the gap and must stop retrying.
-type V2SourceTailer interface {
-	V1Tail() uint64
-}
-
 // TransactionIndexCompactor is optional so lightweight ancient test stores
 // and deployments without the compact index keep working unchanged.
 type TransactionIndexCompactor interface {
@@ -1176,181 +1169,6 @@ func (r *Runner) contextWithSyncActiveCancellation() (context.Context, func()) {
 
 func syncActivationDeferred(ctx context.Context, err error) bool {
 	return errors.Is(err, context.Canceled) && errors.Is(context.Cause(ctx), errHeavyMaintenanceDeferred)
-}
-
-// CompactV2Once promotes a backlog-sized but bounded batch of complete V1
-// segments. Admission, error backoff and the shared HeavyWorkGate are owned by
-// the runner; the freezer enforces the time budget between crash-safe segment
-// publication boundaries.
-func (r *Runner) CompactV2Once() (uint64, error) {
-	if !r.workMu.TryLock() {
-		return 0, nil
-	}
-	defer r.workMu.Unlock()
-	if !r.cfg.Enabled || !r.cfg.V2Enabled {
-		return 0, nil
-	}
-	if r.cfg.V2PromotionAllowed != nil && !r.cfg.V2PromotionAllowed() {
-		return 0, nil
-	}
-	if compactor, ok := r.freezer.(V2Compactor); ok {
-		if tailer, ok := r.freezer.(V2SourceTailer); ok {
-			coverage, tail := compactor.V2Coverage(), tailer.V1Tail()
-			if tail > coverage {
-				r.recordV2SourcePruned(coverage, tail)
-				return 0, nil
-			}
-		}
-	}
-	lease, ok := r.beginHeavyMaintenance(heavyMaintenanceV2, &r.lastV2CatchupMaintenance, &r.lastV2MaintenanceError)
-	if !ok {
-		return 0, nil
-	}
-	defer lease.Close()
-	compacted, err := r.compactV2OnceContext(lease.ctx)
-	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(lease.ctx), errHeavyMaintenanceDeferred) {
-		r.recordHeavyMaintenanceDeferred(heavyMaintenanceV2, heavyMaintenanceDeferredCatchup)
-		return compacted, nil
-	}
-	if errors.Is(err, context.Canceled) && r.pauseCtx.Err() != nil {
-		// Shutdown is control flow. Any earlier segments in this batch have
-		// already crossed their publication/fsync boundaries and are reflected
-		// in compacted; the canceled in-flight segment was never published.
-		return compacted, err
-	}
-	if err != nil {
-		if errors.Is(err, rawdbfreezer.ErrV2SourcePruned) {
-			coverage, tail := uint64(0), uint64(0)
-			if compactor, ok := r.freezer.(V2Compactor); ok {
-				coverage = compactor.V2Coverage()
-			}
-			if tailer, ok := r.freezer.(V2SourceTailer); ok {
-				tail = tailer.V1Tail()
-			}
-			r.lastV2MaintenanceError.Store(0)
-			r.recordV2SourcePruned(coverage, tail)
-			return 0, nil
-		}
-		r.lastV2MaintenanceError.Store(time.Now().UnixNano())
-		r.v2Errors.Add(1)
-		r.updateMetrics()
-	} else {
-		r.lastV2MaintenanceError.Store(0)
-		r.updateMetrics()
-	}
-	return compacted, err
-}
-
-func (r *Runner) recordV2SourcePruned(coverage, tail uint64) {
-	if r == nil {
-		return
-	}
-	r.v2SourcePrunedDeferred.Add(1)
-	if !r.v2SourcePrunedWarned.Swap(true) {
-		log.Info("Online V2 promotion disabled (V1 pruned)",
-			"v2Coverage", coverage,
-			"v1Tail", tail,
-			"hint", "cold snapshots remain authoritative for the pruned gap; use offline rebuild to extend V2")
-	}
-	r.updateMetrics()
-}
-
-func (r *Runner) compactV2OnceContext(ctx context.Context) (uint64, error) {
-	compactor, ok := r.freezer.(V2Compactor)
-	if !ok {
-		return 0, nil
-	}
-	segmentBlocks := r.cfg.V2SegmentBlocks
-	if segmentBlocks == 0 || r.cfg.V2FrameBlocks == 0 || segmentBlocks%uint64(r.cfg.V2FrameBlocks) != 0 {
-		return 0, errors.New("freezer: invalid V2 frame/segment configuration")
-	}
-	head, err := r.freezer.AncientCount(rawdbAncientBlocks)
-	if err != nil {
-		return 0, err
-	}
-	coverage := compactor.V2Coverage()
-	target := head / segmentBlocks * segmentBlocks
-	if target <= coverage {
-		return 0, nil
-	}
-	backlogBlocks := target - coverage
-	backlogSegments := backlogBlocks / segmentBlocks
-	maxSegments := backlogSegments
-	if configured := r.cfg.V2CatchupMaxSegments; configured > 0 && maxSegments > configured {
-		maxSegments = configured
-	}
-	batchStarted := time.Now()
-	migration := rawdbfreezer.V2MigrationOptions{
-		Tables:        []string{rawdbAncientBlocks, rawdbAncientTxInfos, rawdbAncientStateRoots},
-		SegmentBlocks: segmentBlocks,
-		FrameBlocks:   r.cfg.V2FrameBlocks,
-		MaxSegments:   maxSegments,
-		TimeBudget:    r.cfg.V2CatchupTimeBudget,
-		Online:        true,
-		Context:       ctx,
-		Transform:     rawdb.CompactAncientV2Record,
-	}
-	if r.cfg.TransactionIndexEnabled {
-		migration.TransactionIndexEntries = rawdb.AncientTransactionIndexEntries
-		migration.TransactionIndexPrefixBits = r.cfg.TransactionIndexPrefixBits
-	}
-	result, err := compactor.MigrateV2(migration)
-	resultEnd := result.End
-	if resultEnd < result.Start {
-		resultEnd = result.Start
-	}
-	compacted := resultEnd - result.Start
-	batchElapsed := result.Elapsed
-	if batchElapsed <= 0 {
-		batchElapsed = time.Since(batchStarted)
-	}
-	r.v2LastBatchSegments.Store(result.Segments)
-	r.v2LastBatchDuration.Store(int64(batchElapsed))
-	if result.BudgetExhausted {
-		r.v2BudgetExhausted.Add(1)
-	}
-	if compacted > 0 {
-		r.v2BlocksCompacted.Add(compacted)
-		if result.TransactionIndexRows > 0 {
-			r.txIndexRowsArchived.Add(result.TransactionIndexRows)
-		}
-		log.Info("Promoted V1 segments to V2",
-			"from", result.Start, "to", result.End,
-			"segments", result.Segments,
-			"backlog", (target-result.End)/segmentBlocks,
-			"before", gtronlog.Bytes(result.PhysicalBytesBefore),
-			"after", gtronlog.Bytes(result.PhysicalBytesAfter),
-			"txIndexRows", result.TransactionIndexRows,
-			"elapsed", gtronlog.Duration(batchElapsed))
-		log.Debug("Promoted V1 segments details",
-			"backlogBefore", backlogSegments,
-			"budget", gtronlog.Duration(r.cfg.V2CatchupTimeBudget),
-			"budgetExhausted", result.BudgetExhausted,
-			"frameBlocks", result.FrameBlocks,
-			"txIndexRuns", result.TransactionIndexRuns,
-			"txIndexSpilledRuns", result.TransactionIndexSpilledRuns)
-	}
-	return compacted, err
-}
-
-func (r *Runner) compactV2Scheduled() (uint64, error) {
-	// A direct layout publishes complete V2 segments in OnePass. Running the
-	// legacy V1-to-V2 promoter afterwards cannot make progress, but it would
-	// still consume active-sync admission and pollute the deferred counters.
-	if compactor, ok := r.freezer.(V2Compactor); ok && r.cfg.V2Enabled {
-		if appender, ok := r.freezer.(V2DirectAppender); ok && appender.CanAppendV2Direct(compactor.V2Coverage()) {
-			return 0, nil
-		}
-	}
-	if last := r.lastV2Promotion.Load(); last > 0 && time.Since(time.Unix(0, last)) < r.cfg.Interval {
-		return 0, nil
-	}
-	compacted, err := r.CompactV2Once()
-	if compacted > 0 {
-		r.lastV2Promotion.Store(time.Now().UnixNano())
-		r.updateMetrics()
-	}
-	return compacted, err
 }
 
 // MaintainTransactionIndexOnce performs one bounded, crash-resumable action:
@@ -2541,12 +2359,6 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 	// and publishes exactly one complete segment, avoiding any V1 copy. Legacy
 	// stores retain the bounded V1 path until their suffix is fully reclaimed.
 	capExclusive := freezeTo + 1
-	// Once an immutable-only direct layout has advanced, V1 append cannot resume
-	// at its logical head. The kill switch therefore pauses future publication;
-	// it must not turn into a noisy, permanently failing V1 fallback.
-	if directLayout && freezeFromN > 0 && (!r.cfg.V2Enabled || !r.cfg.DirectV2) {
-		return 0, nil
-	}
 	directV2 := directLayout && r.cfg.V2Enabled && r.cfg.DirectV2
 	if directV2 && r.cfg.V2PromotionAllowed != nil && !r.cfg.V2PromotionAllowed() {
 		return 0, nil
@@ -3694,11 +3506,6 @@ func (r *Runner) loop() {
 	} else if frozen > 0 {
 		r.logFrozenBlocks("initial", frozen, time.Since(passStart))
 	}
-	if compacted, err := r.compactV2Scheduled(); err != nil && !errors.Is(err, context.Canceled) {
-		log.Warn("Initial V2 compaction failed", "err", err)
-	} else if compacted > 0 {
-		log.Debug("Initial V2 compaction complete", "blocks", compacted)
-	}
 	if _, err := r.maintainTransactionIndexScheduled(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errRunnerStopping) {
 		log.Warn("Initial tx-index maintenance failed", "err", err)
 	}
@@ -3762,11 +3569,6 @@ func (r *Runner) loop() {
 			} else if frozen > 0 {
 				r.logFrozenBlocks("scheduled", frozen, time.Since(passStart))
 			}
-			if compacted, err := r.compactV2Scheduled(); err != nil && !errors.Is(err, context.Canceled) {
-				log.Warn("V2 compaction failed", "err", err)
-			} else if compacted > 0 {
-				log.Debug("V2 compaction complete", "blocks", compacted)
-			}
 			if _, err := r.maintainTransactionIndexScheduled(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errRunnerStopping) {
 				log.Warn("Tx-index maintenance failed", "err", err)
 			}
@@ -3827,11 +3629,6 @@ func (r *Runner) loop() {
 				log.Warn("Requested freeze pass failed", "err", err)
 			} else if frozen > 0 {
 				r.logFrozenBlocks("requested", frozen, time.Since(passStart))
-			}
-			if compacted, err := r.compactV2Scheduled(); err != nil && !errors.Is(err, context.Canceled) {
-				log.Warn("Requested V2 compaction failed", "err", err)
-			} else if compacted > 0 {
-				log.Debug("Requested V2 compaction complete", "blocks", compacted)
 			}
 			if _, err := r.maintainTransactionIndexScheduled(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errRunnerStopping) {
 				log.Warn("Requested tx-index maintenance failed", "err", err)

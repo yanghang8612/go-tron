@@ -718,9 +718,10 @@ func TestBuildChainFreezerSnapshotPassRejectsUncoveredLocalTail(t *testing.T) {
 	root := t.TempDir()
 	store := openChainFreezerTestStore(t, filepath.Join(root, "ancient"))
 	defer store.Close()
-	appendChainFreezerTestRows(t, store, 0, 2)
-	if _, err := store.TruncateTail(1); err != nil {
-		t.Fatalf("TruncateTail: %v", err)
+	appendChainFreezerTestRows(t, store, 0, 0)
+	appendChainFreezerTestRows(t, store, 1, 2)
+	if _, newTail, _, err := store.ExpireV2Tail(1); err != nil || newTail != 1 {
+		t.Fatalf("ExpireV2Tail: newTail=%d err=%v", newTail, err)
 	}
 
 	_, err := BuildChainFreezerSnapshotPass(store, nil, ChainFreezerSnapshotConfig{Dir: filepath.Join(root, "snapshot")})

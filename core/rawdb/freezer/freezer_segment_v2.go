@@ -1570,7 +1570,7 @@ func writeV2SegmentProfileWithCheckpoint(path string, start, count uint64, frame
 	if err != nil {
 		return err
 	}
-	if codec != v2CodecDefault && codec != v2CodecBodiesRawDict && codec != v2CodecBodiesTrainedDict {
+	if codec != v2CodecDefault && codec != v2CodecBodiesTrainedDict {
 		return fmt.Errorf("ancient V2: unsupported write codec %d", codec)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
@@ -1636,40 +1636,19 @@ func writeV2SegmentProfileWithCheckpoint(path string, start, count uint64, frame
 			}
 			// Early genesis segments and synthetic/private networks may not have
 			// enough repeated sequences to train entropy tables. Keep freezing
-			// deterministic and fail-safe by retaining the previous raw-history
-			// codec for only those segments.
+			// deterministic and fail-safe by falling back to plain Zstd (codec 0)
+			// for only those segments.
 			v2Work.add(v2DictionaryFallbacks, 1)
-			codec = v2CodecBodiesRawDict
+			codec = v2CodecDefault
 		}
 	}
 	// Training invokes the serial source/transform independently. Finish it
 	// before readFrame can start the prepared reader's background producer.
-	// The raw-dictionary fallback still uses the unchanged first frame below.
 	first, records, err := readFrame()
 	if err != nil {
 		return err
 	}
-	if codec == v2CodecBodiesRawDict {
-		dictionaryLen := len(buffer)
-		if dictionaryLen > v2BodiesDictBytes {
-			dictionaryLen = v2BodiesDictBytes
-		}
-		if dictionaryLen >= 8 {
-			dictionary = append([]byte(nil), buffer[len(buffer)-dictionaryLen:]...)
-			dictionaryChecksum = crc32.Checksum(dictionary, v2CRC)
-			dictionaryEncoder, err = zstd.NewWriter(nil,
-				zstd.WithEncoderLevel(level),
-				zstd.WithEncoderConcurrency(1),
-				zstd.WithEncoderDictRaw(v2DictionaryID(start), dictionary),
-			)
-			if err != nil {
-				return err
-			}
-			defer dictionaryEncoder.Close()
-		} else {
-			codec = v2CodecDefault
-		}
-	} else if codec == v2CodecBodiesTrainedDict {
+	if codec == v2CodecBodiesTrainedDict {
 		dictionaryChecksum = crc32.Checksum(dictionary, v2CRC)
 		dictionaryEncoder, err = zstd.NewWriter(nil,
 			zstd.WithEncoderLevel(level),
@@ -1736,9 +1715,7 @@ func writeV2SegmentProfileWithCheckpoint(path string, start, count uint64, frame
 		}
 		newEncoder := func() (*zstd.Encoder, error) {
 			opts := []zstd.EOption{zstd.WithEncoderLevel(level), zstd.WithEncoderConcurrency(1)}
-			if codec == v2CodecBodiesRawDict {
-				opts = append(opts, zstd.WithEncoderDictRaw(v2DictionaryID(start), dictionary))
-			} else if codec == v2CodecBodiesTrainedDict {
+			if codec == v2CodecBodiesTrainedDict {
 				opts = append(opts, zstd.WithEncoderDict(dictionary))
 			}
 			return zstd.NewWriter(nil, opts...)
@@ -2568,10 +2545,21 @@ func cleanupSupersededTxInfoFiles(base string, store *v2Store) (int, error) {
 	return removed, nil
 }
 
+func syncRewrittenTxInfoDirs(base string) error {
+	txInfosDir := filepath.Join(base, "tx_infos")
+	if err := v2ReconcileSyncDir(txInfosDir); err != nil {
+		return fmt.Errorf("sync ancient V2 tx_infos directory: %w", err)
+	}
+	manifestsDir := filepath.Join(base, "manifests")
+	if err := v2ReconcileSyncDir(manifestsDir); err != nil {
+		return fmt.Errorf("sync ancient V2 manifests directory: %w", err)
+	}
+	return nil
+}
+
 // AcquireV2ExpiryLeaseOnDisk acquires an expiry-transaction publication fence
-// on the live writable *Freezer owning ancientDir so concurrent rewrites or
-// migrations cannot publish between eligibility verification and raw expiry
-// (R23-P2-3).
+// on the live writable *Freezer owning ancientDir so concurrent migrations
+// cannot publish between eligibility verification and raw expiry (R23-P2-3).
 func AcquireV2ExpiryLeaseOnDisk(ancientDir string) (func(), error) {
 	if err := CheckAncientDatadirWritableLock(ancientDir); err != nil {
 		return nil, err
@@ -2581,22 +2569,6 @@ func AcquireV2ExpiryLeaseOnDisk(ancientDir string) (func(), error) {
 		return nil, fmt.Errorf("ancient datadir %q has no active writable freezer instance: %w", filepath.Clean(ancientDir), errReadOnly)
 	}
 	return live.AcquireV2ExpiryLease()
-}
-
-// CanTruncateTailOnDisk verifies exclusive writer FLOCK on ancientDir,
-// resolves the registered live writable *Freezer instance, and runs its
-// non-mutating CanTruncateTail(targetTail) eligibility check. Callers wrapping
-// *Freezer behind adapters that expose AncientDatadir (such as cmd/gtron) can
-// call this under an acquired expiry lease without widening the adapter (R25-P2-4).
-func CanTruncateTailOnDisk(ancientDir string, targetTail uint64) error {
-	if err := CheckAncientDatadirWritableLock(ancientDir); err != nil {
-		return err
-	}
-	live := lookupOpenWritableFreezer(ancientDir)
-	if live == nil {
-		return fmt.Errorf("ancient datadir %q has no active writable freezer instance: %w", filepath.Clean(ancientDir), errReadOnly)
-	}
-	return live.CanTruncateTail(targetTail)
 }
 
 // VerifyPersistentRangeOnDisk verifies uncached persistent readability for

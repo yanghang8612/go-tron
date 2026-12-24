@@ -14,7 +14,6 @@ import (
 	"github.com/ethereum/go-ethereum/metrics"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
-	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
 	coretypes "github.com/tronprotocol/go-tron/core/types"
@@ -453,8 +452,8 @@ func TestFreezerTableSetSupportsVirtualTail(t *testing.T) {
 			t.Fatalf("ModifyAncients(%d): %v", i, err)
 		}
 	}
-	if _, err := f.TruncateTail(3); err != nil {
-		t.Fatalf("TruncateTail: %v", err)
+	if _, newTail, _, err := f.ExpireV2Tail(3); err != nil || newTail != 3 {
+		t.Fatalf("ExpireV2Tail: newTail=%d err=%v", newTail, err)
 	}
 	if tail, err := f.Tail(); err != nil || tail != 3 {
 		t.Fatalf("tail = %d/%v, want 3", tail, err)
@@ -556,9 +555,6 @@ func (w *freezerWriter) CanAdvanceExpiredV2Range(from, to uint64) error {
 func (w *freezerWriter) CanExpireV2Tail(targetTail uint64) error {
 	return w.f.CanExpireV2Tail(targetTail)
 }
-func (w *freezerWriter) V1Tail() uint64 {
-	return w.f.V1Tail()
-}
 func (w *freezerWriter) MigrateV2(options rawdbfreezer.V2MigrationOptions) (rawdbfreezer.V2MigrationResult, error) {
 	return w.f.MigrateV2(options)
 }
@@ -585,436 +581,6 @@ func (w *freezerWriter) CompactTransactionIndexTailWithStatsContext(ctx context.
 
 func (w *freezerWriter) CompactTransactionIndexBoundedWithStatsContext(ctx context.Context, maxRows uint64) (rawdbfreezer.TransactionIndexCompactStats, error) {
 	return w.f.CompactTransactionIndexBoundedWithStatsContext(ctx, maxRows)
-}
-
-func TestCompactV2OncePromotesCompleteAllTableSegment(t *testing.T) {
-	f := newFreezer(t)
-	for number := uint64(0); number < 72; number++ {
-		if _, err := f.ModifyAncients(func(op rawdb.AncientWriteOp) error {
-			if err := op.AppendRaw(rawdbAncientBlocks, number, blockBytes(number)); err != nil {
-				return err
-			}
-			if err := op.AppendRaw(rawdbAncientTxInfos, number, txInfosBytes(number)); err != nil {
-				return err
-			}
-			return op.AppendRaw(rawdbAncientStateRoots, number, stateRootBytes(number))
-		}); err != nil {
-			t.Fatalf("append %d: %v", number, err)
-		}
-	}
-	r := New(nil, wrapFreezer(f), Config{
-		Enabled:         true,
-		V2Enabled:       true,
-		V2FrameBlocks:   8,
-		V2SegmentBlocks: 64,
-	})
-	compacted, err := r.CompactV2Once()
-	if err != nil {
-		t.Fatalf("CompactV2Once: %v", err)
-	}
-	if compacted != 64 || f.V2Coverage() != 64 {
-		t.Fatalf("compacted=%d coverage=%d, want 64/64", compacted, f.V2Coverage())
-	}
-	for _, kind := range []string{rawdbAncientBlocks, rawdbAncientTxInfos, rawdbAncientStateRoots} {
-		for _, number := range []uint64{0, 63, 64, 71} {
-			if _, err := f.Ancient(kind, number); err != nil {
-				t.Fatalf("read %s[%d] after promotion: %v", kind, number, err)
-			}
-		}
-	}
-	stats := r.Snapshot()
-	if stats.V2Coverage != 64 || stats.V2BlocksCompacted != 64 {
-		t.Fatalf("runner stats = %+v", stats)
-	}
-}
-
-func TestCompactV2OnceBootstrapsBoundedFreshSyncBacklog(t *testing.T) {
-	f := newFreezer(t)
-	for number := uint64(0); number < 200; number++ {
-		if _, err := f.ModifyAncients(func(op rawdb.AncientWriteOp) error {
-			if err := op.AppendRaw(rawdbAncientBlocks, number, blockBytes(number)); err != nil {
-				return err
-			}
-			if err := op.AppendRaw(rawdbAncientTxInfos, number, txInfosBytes(number)); err != nil {
-				return err
-			}
-			return op.AppendRaw(rawdbAncientStateRoots, number, stateRootBytes(number))
-		}); err != nil {
-			t.Fatalf("append %d: %v", number, err)
-		}
-	}
-	r := New(nil, wrapFreezer(f), Config{
-		Enabled:                    true,
-		V2Enabled:                  true,
-		V2FrameBlocks:              8,
-		V2SegmentBlocks:            64,
-		V2CatchupMaxSegments:       1,
-		SyncActive:                 func() bool { return true },
-		CatchupMaintenanceInterval: time.Hour,
-	})
-	compacted, err := r.CompactV2Once()
-	if err != nil {
-		t.Fatalf("CompactV2Once: %v", err)
-	}
-	if compacted != 64 || f.V2Coverage() != 64 {
-		t.Fatalf("compacted=%d coverage=%d, want one bounded bootstrap segment 64/64", compacted, f.V2Coverage())
-	}
-	if head, err := f.Ancients(); err != nil || head != 200 {
-		t.Fatalf("ancient head=%d err=%v, want 200", head, err)
-	}
-	for _, number := range []uint64{0, 63, 64, 127, 128, 199} {
-		if _, err := f.Ancient(rawdbAncientBlocks, number); err != nil {
-			t.Fatalf("read bodies[%d] after bounded bootstrap: %v", number, err)
-		}
-	}
-}
-
-func TestCompactV2OnceUsesBoundedCatchupDutyCycle(t *testing.T) {
-	f := newFreezer(t)
-	appendRange := func(from, to uint64) {
-		for number := from; number < to; number++ {
-			if _, err := f.ModifyAncients(func(op rawdb.AncientWriteOp) error {
-				if err := op.AppendRaw(rawdbAncientBlocks, number, blockBytes(number)); err != nil {
-					return err
-				}
-				if err := op.AppendRaw(rawdbAncientTxInfos, number, txInfosBytes(number)); err != nil {
-					return err
-				}
-				return op.AppendRaw(rawdbAncientStateRoots, number, stateRootBytes(number))
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	appendRange(0, 64)
-	r := New(nil, wrapFreezer(f), Config{
-		Enabled:                    true,
-		V2Enabled:                  true,
-		V2FrameBlocks:              8,
-		V2SegmentBlocks:            64,
-		SyncActive:                 func() bool { return true },
-		CatchupMaintenanceInterval: time.Hour,
-	})
-	if compacted, err := r.CompactV2Once(); err != nil || compacted != 64 {
-		t.Fatalf("first catch-up V2 = %d err=%v", compacted, err)
-	}
-	appendRange(64, 128)
-	if compacted, err := r.CompactV2Once(); err != nil || compacted != 0 {
-		t.Fatalf("rate-limited catch-up V2 = %d err=%v", compacted, err)
-	}
-	if got := r.Snapshot(); got.V2CatchupDeferred != 1 || got.V2BlocksCompacted != 64 {
-		t.Fatalf("catch-up V2 stats = %+v", got)
-	}
-}
-
-func TestCompactV2OnceAdaptsBatchToFastSyncBacklog(t *testing.T) {
-	namespace := "test/freezer/v2-adaptive-backlog/"
-	unregisterRunnerMetricNamespace(namespace)
-	t.Cleanup(func() { unregisterRunnerMetricNamespace(namespace) })
-	f := newFreezer(t)
-	for number := uint64(0); number < 256; number++ {
-		if _, err := f.ModifyAncients(func(op rawdb.AncientWriteOp) error {
-			if err := op.AppendRaw(rawdbAncientBlocks, number, blockBytes(number)); err != nil {
-				return err
-			}
-			if err := op.AppendRaw(rawdbAncientTxInfos, number, txInfosBytes(number)); err != nil {
-				return err
-			}
-			return op.AppendRaw(rawdbAncientStateRoots, number, stateRootBytes(number))
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	r := New(nil, wrapFreezer(f), Config{
-		Enabled:                    true,
-		V2Enabled:                  true,
-		V2FrameBlocks:              8,
-		V2SegmentBlocks:            64,
-		V2CatchupMaxSegments:       3,
-		V2CatchupTimeBudget:        time.Hour,
-		SyncActive:                 func() bool { return true },
-		CatchupMaintenanceInterval: time.Hour,
-		MetricsNamespace:           namespace,
-	})
-	if compacted, err := r.CompactV2Once(); err != nil || compacted != 192 {
-		t.Fatalf("adaptive catch-up V2 = %d err=%v, want 192", compacted, err)
-	}
-	stats := r.Snapshot()
-	if stats.V2Coverage != 192 || stats.V2BacklogBlocks != 64 || stats.V2BacklogSegments != 1 || stats.V2LastBatchSegments != 3 || stats.V2LastBatchDuration <= 0 {
-		t.Fatalf("adaptive catch-up stats = %+v", stats)
-	}
-	if got := runnerGaugeValue(t, namespace+"v2/backlog/segments"); got != 1 {
-		t.Fatalf("v2/backlog/segments = %d, want 1", got)
-	}
-}
-
-func TestCompactV2OnceStopsAtTimeBudgetBoundary(t *testing.T) {
-	namespace := "test/freezer/v2-time-budget/"
-	unregisterRunnerMetricNamespace(namespace)
-	t.Cleanup(func() { unregisterRunnerMetricNamespace(namespace) })
-	f := newFreezer(t)
-	for number := uint64(0); number < 192; number++ {
-		if _, err := f.ModifyAncients(func(op rawdb.AncientWriteOp) error {
-			if err := op.AppendRaw(rawdbAncientBlocks, number, blockBytes(number)); err != nil {
-				return err
-			}
-			if err := op.AppendRaw(rawdbAncientTxInfos, number, txInfosBytes(number)); err != nil {
-				return err
-			}
-			return op.AppendRaw(rawdbAncientStateRoots, number, stateRootBytes(number))
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	r := New(nil, wrapFreezer(f), Config{
-		Enabled:              true,
-		V2Enabled:            true,
-		V2FrameBlocks:        8,
-		V2SegmentBlocks:      64,
-		V2CatchupMaxSegments: 16,
-		V2CatchupTimeBudget:  time.Nanosecond,
-		MetricsNamespace:     namespace,
-	})
-	if compacted, err := r.CompactV2Once(); err != nil || compacted != 64 {
-		t.Fatalf("budgeted V2 = %d err=%v, want one segment", compacted, err)
-	}
-	stats := r.Snapshot()
-	if stats.V2LastBatchSegments != 1 || stats.V2BudgetExhausted != 1 || stats.V2BacklogSegments != 2 {
-		t.Fatalf("budgeted V2 stats = %+v", stats)
-	}
-	if got := runnerGaugeValue(t, namespace+"v2/batch/budget_exhausted"); got != 1 {
-		t.Fatalf("v2/batch/budget_exhausted = %d, want 1", got)
-	}
-}
-
-func TestCompactV2OnceCancelsWhenSyncStarts(t *testing.T) {
-	f := newFreezer(t)
-	for number := uint64(0); number < 64; number++ {
-		if _, err := f.ModifyAncients(func(op rawdb.AncientWriteOp) error {
-			if err := op.AppendRaw(rawdbAncientBlocks, number, blockBytes(number)); err != nil {
-				return err
-			}
-			if err := op.AppendRaw(rawdbAncientTxInfos, number, txInfosBytes(number)); err != nil {
-				return err
-			}
-			return op.AppendRaw(rawdbAncientStateRoots, number, stateRootBytes(number))
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var syncing atomic.Bool
-	store := &blockingV2Freezer{
-		freezerWriter: &freezerWriter{AncientReader: rawdb.NewFreezerReader(f), f: f},
-		started:       make(chan struct{}),
-	}
-	r := New(nil, store, Config{
-		Enabled:                    true,
-		V2Enabled:                  true,
-		V2FrameBlocks:              8,
-		V2SegmentBlocks:            64,
-		SyncActive:                 syncing.Load,
-		CatchupMaintenanceInterval: time.Hour,
-	})
-	result := make(chan error, 1)
-	go func() {
-		_, err := r.CompactV2Once()
-		result <- err
-	}()
-	select {
-	case <-store.started:
-	case <-time.After(time.Second):
-		t.Fatal("V2 migration did not start")
-	}
-	syncing.Store(true)
-	select {
-	case err := <-result:
-		if err != nil {
-			t.Fatalf("dynamically deferred V2: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("V2 migration did not cancel after sync started")
-	}
-	if got := r.Snapshot(); got.V2CatchupDeferred != 1 || got.V2BlocksCompacted != 0 {
-		t.Fatalf("dynamic V2 deferral stats = %+v", got)
-	}
-}
-
-func TestCompactV2OnceCancelsCleanlyWhenRunnerStops(t *testing.T) {
-	f := newFreezer(t)
-	for number := uint64(0); number < 64; number++ {
-		if _, err := f.ModifyAncients(func(op rawdb.AncientWriteOp) error {
-			if err := op.AppendRaw(rawdbAncientBlocks, number, blockBytes(number)); err != nil {
-				return err
-			}
-			if err := op.AppendRaw(rawdbAncientTxInfos, number, txInfosBytes(number)); err != nil {
-				return err
-			}
-			return op.AppendRaw(rawdbAncientStateRoots, number, stateRootBytes(number))
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	store := &blockingV2Freezer{
-		freezerWriter: &freezerWriter{AncientReader: rawdb.NewFreezerReader(f), f: f},
-		started:       make(chan struct{}),
-	}
-	r := New(nil, store, Config{
-		Enabled:         true,
-		V2Enabled:       true,
-		V2FrameBlocks:   8,
-		V2SegmentBlocks: 64,
-	})
-	result := make(chan error, 1)
-	go func() {
-		_, err := r.CompactV2Once()
-		result <- err
-	}()
-	select {
-	case <-store.started:
-	case <-time.After(time.Second):
-		t.Fatal("V2 migration did not start")
-	}
-	r.BeginStop()
-	select {
-	case err := <-result:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("stopped V2 error = %v, want context cancellation", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("V2 migration did not cancel on runner stop")
-	}
-	if got := r.Snapshot(); got.V2Errors != 0 {
-		t.Fatalf("shutdown cancellation counted as failure: %+v", got)
-	}
-}
-
-func TestCompactV2OnceDefersWhenHeavyWorkGateBusy(t *testing.T) {
-	f := newFreezer(t)
-	gate := maintenance.NewHeavyWorkGate()
-	release, ok := gate.TryAcquire()
-	if !ok {
-		t.Fatal("hold maintenance gate")
-	}
-	defer release()
-	r := New(nil, wrapFreezer(f), Config{Enabled: true, V2Enabled: true, HeavyWorkGate: gate})
-	if compacted, err := r.CompactV2Once(); err != nil || compacted != 0 {
-		t.Fatalf("resource-deferred V2 = %d err=%v", compacted, err)
-	}
-	if got := r.Snapshot(); got.V2ResourceDeferred != 1 {
-		t.Fatalf("resource-deferred V2 stats = %+v", got)
-	}
-}
-
-func TestCompactV2OnceBacksOffAfterPersistentError(t *testing.T) {
-	namespace := "test/freezer/v2-error-backoff/"
-	unregisterRunnerMetricNamespace(namespace)
-	t.Cleanup(func() { unregisterRunnerMetricNamespace(namespace) })
-	f := newFreezer(t)
-	for number := uint64(0); number < 64; number++ {
-		if _, err := f.ModifyAncients(func(op rawdb.AncientWriteOp) error {
-			if err := op.AppendRaw(rawdbAncientBlocks, number, blockBytes(number)); err != nil {
-				return err
-			}
-			if err := op.AppendRaw(rawdbAncientTxInfos, number, txInfosBytes(number)); err != nil {
-				return err
-			}
-			return op.AppendRaw(rawdbAncientStateRoots, number, stateRootBytes(number))
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	wantErr := errors.New("persistent V2 failure")
-	store := &failingV2Freezer{
-		freezerWriter: &freezerWriter{AncientReader: rawdb.NewFreezerReader(f), f: f},
-		err:           wantErr,
-	}
-	r := New(nil, store, Config{
-		Enabled:                      true,
-		V2Enabled:                    true,
-		V2FrameBlocks:                8,
-		V2SegmentBlocks:              64,
-		HeavyMaintenanceErrorBackoff: time.Hour,
-		MetricsNamespace:             namespace,
-	})
-	if compacted, err := r.CompactV2Once(); compacted != 0 || !errors.Is(err, wantErr) {
-		t.Fatalf("first V2 attempt = %d/%v, want persistent error", compacted, err)
-	}
-	if compacted, err := r.CompactV2Once(); compacted != 0 || err != nil {
-		t.Fatalf("backed-off V2 attempt = %d/%v", compacted, err)
-	}
-	stats := r.Snapshot()
-	if store.calls.Load() != 1 || stats.V2Errors != 1 || stats.V2ErrorBackoffDeferred != 1 {
-		t.Fatalf("V2 error backoff calls=%d stats=%+v", store.calls.Load(), stats)
-	}
-	if got := runnerGaugeValue(t, namespace+"v2/errors"); got != 1 {
-		t.Fatalf("v2/errors = %d, want 1", got)
-	}
-	if got := runnerGaugeValue(t, namespace+"v2/deferred/error_backoff"); got != 1 {
-		t.Fatalf("v2/deferred/error_backoff = %d, want 1", got)
-	}
-}
-
-func TestCompactV2OnceStopsWhenV1SourceWasPruned(t *testing.T) {
-	namespace := "test/freezer/v2-source-pruned/"
-	unregisterRunnerMetricNamespace(namespace)
-	t.Cleanup(func() { unregisterRunnerMetricNamespace(namespace) })
-	dir := t.TempDir()
-	f, err := rawdbfreezer.NewFreezer(dir, "", false, 2049, FreezerTableSet())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for number := uint64(0); number < 128; number++ {
-		if _, err := f.ModifyAncients(func(op rawdb.AncientWriteOp) error {
-			if err := op.AppendRaw(rawdbAncientBlocks, number, blockBytes(number)); err != nil {
-				return err
-			}
-			if err := op.AppendRaw(rawdbAncientTxInfos, number, txInfosBytes(number)); err != nil {
-				return err
-			}
-			return op.AppendRaw(rawdbAncientStateRoots, number, stateRootBytes(number))
-		}); err != nil {
-			_ = f.Close()
-			t.Fatal(err)
-		}
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		t.Fatal(err)
-	}
-	// Valid reopenable pruned-source state: V2Coverage == 0 while V1Tail == 80.
-	if _, err := f.TruncateTail(80); err != nil {
-		_ = f.Close()
-		t.Fatalf("advance V1 tail without V2 coverage: %v", err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatalf("close pruned-source freezer: %v", err)
-	}
-	f, err = rawdbfreezer.NewFreezer(dir, "", false, 2049, FreezerTableSet())
-	if err != nil {
-		t.Fatalf("reopen pruned-source freezer: %v", err)
-	}
-	t.Cleanup(func() { _ = f.Close() })
-	store := &failingV2Freezer{
-		freezerWriter: &freezerWriter{AncientReader: rawdb.NewFreezerReader(f), f: f},
-		err:           errors.New("migration must not run"),
-	}
-	r := New(nil, store, Config{
-		Enabled:          true,
-		V2Enabled:        true,
-		V2FrameBlocks:    8,
-		V2SegmentBlocks:  64,
-		MetricsNamespace: namespace,
-	})
-	if compacted, err := r.CompactV2Once(); err != nil || compacted != 0 {
-		t.Fatalf("source-pruned V2 attempt = %d/%v, want no-op", compacted, err)
-	}
-	stats := r.Snapshot()
-	if store.calls.Load() != 0 || stats.V2SourcePrunedDeferred != 1 || stats.V2Errors != 0 {
-		t.Fatalf("source-pruned calls=%d stats=%+v", store.calls.Load(), stats)
-	}
-	if got := runnerGaugeValue(t, namespace+"v2/deferred/source_pruned"); got != 1 {
-		t.Fatalf("v2/deferred/source_pruned = %d, want 1", got)
-	}
 }
 
 func TestOnePassPublishesFreshSyncDirectlyToV2(t *testing.T) {
@@ -1051,8 +617,8 @@ func TestOnePassPublishesFreshSyncDirectlyToV2(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, table := range stats.Tables {
-		if table.Head != 0 || table.HiddenTail != 0 || table.V2Size == 0 {
-			t.Fatalf("direct V2 table stats=%+v, want empty V1 and non-empty V2", table)
+		if table.Head != 8 || table.HiddenTail != 0 || table.VisibleSize != 0 || table.V2Size == 0 {
+			t.Fatalf("direct V2 table stats=%+v, want head=8 and non-empty V2", table)
 		}
 	}
 	for number := uint64(0); number < 8; number++ {
@@ -1173,36 +739,6 @@ func TestOnePassDirectV2HonorsPromotionAdmission(t *testing.T) {
 	}
 	if coverage := fz.V2Coverage(); coverage != 4 {
 		t.Fatalf("admitted direct V2 coverage=%d, want 4", coverage)
-	}
-}
-
-func TestOnePassDirectV2KillSwitchPausesExistingLayout(t *testing.T) {
-	fc := newFakeChain()
-	for number := uint64(0); number < 8; number++ {
-		fc.plantBlock(t, number)
-	}
-	fc.setSolidified(7)
-	fz := newFreezer(t)
-	r := New(fc, wrapFreezer(fz), Config{
-		Enabled:         true,
-		MarginBlocks:    0,
-		V2Enabled:       true,
-		DirectV2:        true,
-		V2FrameBlocks:   2,
-		V2SegmentBlocks: 4,
-	})
-	if frozen, err := r.OnePass(); err != nil || frozen != 4 {
-		t.Fatalf("initial direct segment frozen=%d err=%v", frozen, err)
-	}
-	r.cfg.DirectV2 = false
-	if frozen, err := r.OnePass(); err != nil || frozen != 0 {
-		t.Fatalf("disabled direct layout frozen=%d err=%v, want safe pause", frozen, err)
-	}
-	if count, err := fz.AncientCount(rawdbAncientBlocks); err != nil || count != 4 {
-		t.Fatalf("disabled direct layout count=%d err=%v, want 4", count, err)
-	}
-	if value, err := fc.db.Get(blockKVKey(7)); err != nil || len(value) == 0 {
-		t.Fatalf("kill switch removed unfrozen hot block: %x err=%v", value, err)
 	}
 }
 
@@ -1400,9 +936,6 @@ func TestOnlineTransactionIndexPublishesPrunesAndMerges(t *testing.T) {
 	if frozen, err := r.OnePass(); err != nil || frozen != 4 {
 		t.Fatalf("first freeze=%d err=%v", frozen, err)
 	}
-	if compacted, err := r.CompactV2Once(); err != nil || compacted != 0 {
-		t.Fatalf("first direct V2 left migration backlog=%d err=%v", compacted, err)
-	}
 	if got := fz.TransactionIndexCoverage(); got != 4 {
 		t.Fatalf("coverage after fused V2 publish=%d, want 4", got)
 	}
@@ -1450,9 +983,6 @@ func TestOnlineTransactionIndexPublishesPrunesAndMerges(t *testing.T) {
 	fc.setSolidified(7)
 	if frozen, err := r.OnePass(); err != nil || frozen != 4 {
 		t.Fatalf("second freeze=%d err=%v", frozen, err)
-	}
-	if compacted, err := r.CompactV2Once(); err != nil || compacted != 0 {
-		t.Fatalf("second direct V2 left migration backlog=%d err=%v", compacted, err)
 	}
 	if progress, ok, err := rawdb.ReadStageProgress(fc.db, rawdb.StageFreezerTxIndexPrune); err != nil || !ok || progress != 8 {
 		t.Fatalf("second fused direct prune progress=%d ok=%v err=%v, want 8", progress, ok, err)

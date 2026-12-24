@@ -10,7 +10,6 @@ import (
 
 	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
-	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
 )
 
 type directRetryObservedIndex struct {
@@ -106,60 +105,6 @@ func TestDirectV2RetryExternalOnePassOwnsWork(t *testing.T) {
 		<-done
 		if r.freezer.(V2Compactor).V2Coverage() != 4 {
 			t.Fatal("external public pass failed to publish after releasing its reader")
-		}
-	})
-}
-
-func TestDirectV2RetryDoesNotSchedulePrunedLegacySource(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		r, _ := newDirectRetryFixture(t, maintenance.NewHeavyWorkGate())
-		f := r.freezer.(*freezerWriter).f
-		for n := uint64(0); n < 4; n++ {
-			if _, err := f.ModifyAncients(func(op rawdb.AncientWriteOp) error {
-				for _, row := range []struct {
-					table string
-					data  []byte
-				}{{rawdbAncientBlocks, blockBytes(n)}, {rawdbAncientTxInfos, txInfosBytes(n)}, {rawdbAncientStateRoots, stateRootBytes(n)}} {
-					if err := op.AppendRaw(row.table, n, row.data); err != nil {
-						return err
-					}
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := f.Sync(); err != nil {
-			t.Fatal(err)
-		}
-		// Valid reopenable pruned-source state: V2Coverage == 0 while V1Tail == 3.
-		if _, err := f.TruncateTail(3); err != nil {
-			t.Fatal(err)
-		}
-		dir, err := f.AncientDatadir()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := f.Close(); err != nil {
-			t.Fatal(err)
-		}
-		reopened, err := rawdbfreezer.NewFreezer(dir, "", false, 2049, FreezerTableSet())
-		if err != nil {
-			t.Fatalf("reopen pruned legacy source freezer: %v", err)
-		}
-		t.Cleanup(func() { _ = reopened.Close() })
-		r.freezer = wrapFreezer(reopened)
-		r.Start()
-		defer r.Stop()
-		synctest.Wait()
-		before := r.Snapshot()
-		if before.V2SourcePrunedDeferred != 1 || !r.directV2RetryDeadline().IsZero() {
-			t.Fatal("pruned source entered active direct retry")
-		}
-		time.Sleep(time.Minute)
-		synctest.Wait()
-		if r.Snapshot().PassesCompleted != before.PassesCompleted || r.Snapshot().V2SourcePrunedDeferred != 1 {
-			t.Fatal("pruned legacy source retried before ordinary cadence")
 		}
 	})
 }

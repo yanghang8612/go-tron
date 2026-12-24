@@ -133,9 +133,6 @@ func TestRunnerWorkMuRejectsAllMaintenanceEntrypoints(t *testing.T) {
 		if n, err := r.OnePass(); n != 0 || err != nil {
 			t.Error(n, err)
 		}
-		if n, err := r.CompactV2Once(); n != 0 || err != nil {
-			t.Error(n, err)
-		}
 		if changed, err := r.MaintainTransactionIndexOnce(); changed || err != nil {
 			t.Error(changed, err)
 		}
@@ -171,25 +168,18 @@ func (s *yieldingSyncTransitionStore) MigrateV2(o rawdbfreezer.V2MigrationOption
 				defer ticker.Stop()
 				for {
 					if release, ok := s.gate.TryAcquireNamed(maintenance.HeavyWorkHistory); ok {
-						// A real cold participant can enter both reader/tail-prune locks. Public
-						// Runner methods must reject BEFORE acquiring gate or migration locks.
-						if got := s.f.V1Tail(); got != 0 {
-							checked <- fmt.Errorf("partial V1 head %d", got)
+						if got, err := s.f.Tail(); err != nil || got != 0 {
+							checked <- fmt.Errorf("unexpected tail %d %v", got, err)
 							release()
 							return
 						}
-						if _, err := s.f.TruncateTail(0); err != nil {
+						if _, _, _, err := s.f.ExpireV2Tail(0); err != nil {
 							checked <- err
 							release()
 							return
 						}
 						if n, err := s.runner.OnePass(); n != 0 || err != nil {
 							checked <- fmt.Errorf("concurrent OnePass %d %v", n, err)
-							release()
-							return
-						}
-						if n, err := s.runner.CompactV2Once(); n != 0 || err != nil {
-							checked <- fmt.Errorf("concurrent V2 %d %v", n, err)
 							release()
 							return
 						}
