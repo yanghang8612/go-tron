@@ -155,7 +155,7 @@ func TestOfflineHistoryRejectsStagedHotOnlySourceBeforePlanning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stage, err := rawdb.NewHistoryStagingPebbleDB(defaultHistoryStagingDir(dir), 16, 16, false)
+	stage, err := rawdb.NewHistoryStagingPebbleDB(filepath.Join(dir, "gtron", "history-staging"), 16, 16, false)
 	if err != nil {
 		t.Fatal(err)
 	}

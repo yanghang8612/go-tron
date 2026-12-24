@@ -157,40 +157,6 @@ func TestHistoryStagingRestartSyncPublishesNewEpochOnlyAfterReplay(t *testing.T)
 			t.Fatalf("replay receipt %d present=%t err=%v", height, present, err)
 		}
 	}
-	// Model a crash after RESETTING has been synced and the materialized head
-	// has been erased. Startup recovery must accept a target above that head.
-	digest, err := preflightRestartSyncBlocks(bc.chaindb, 2, bc.CurrentBlock().Hash())
-	if err != nil {
-		t.Fatal(err)
-	}
-	pending := rawdb.HistoryStagingResetIntent{Version: rawdb.HistoryStagingFormatVersion, OldEpoch: 2, NewEpoch: 3, TargetHeight: 2, TargetHash: bc.CurrentBlock().Hash(), BlockDigest: digest}
-	if err := manager.BeginResetIntent(context.Background(), pending); err != nil {
-		t.Fatal(err)
-	}
-	if err := rawdb.ResetMutableState(hot); err != nil {
-		t.Fatal(err)
-	}
-	if err := bc.Close(); err != nil {
-		t.Fatal(err)
-	}
-	recovered, err := PrepareHistoryStagingResetStartup(context.Background(), hot, nil, nil, manager, genesis)
-	if err != nil || recovered == nil || recovered.NewEpoch != 3 {
-		t.Fatalf("pre-BC recovery = %+v, err=%v", recovered, err)
-	}
-	bc2, err := NewBlockChain(hot, state.NewDatabase(rawdb.WrapKeyValueStore(hot)), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer bc2.Close()
-	if err := bc2.SetHistoryStagingManager(manager); err != nil {
-		t.Fatal(err)
-	}
-	if err := bc2.RestartSyncFromHeight(recovered.TargetHeight, genesis, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if epoch, err := manager.CurrentEpoch(); err != nil || epoch != 3 {
-		t.Fatalf("recovered epoch = %d, err=%v", epoch, err)
-	}
 }
 
 func TestHistoryStagingAsyncDeferredFlushFinalUnwindsOnFoldError(t *testing.T) {

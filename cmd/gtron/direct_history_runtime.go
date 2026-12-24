@@ -28,7 +28,7 @@ func openDirectHistoryRuntime(ctx *cli.Context, datadir, hotPath string, cache, 
 	if err := rawdb.ValidateHistoryStagingPaths(hotPath, path, snapshotDir(ctx, datadir)); err != nil {
 		return nil, "", err
 	}
-	hotCache, historyCache, err := historyStagingRuntimeCacheSplit(cache)
+	hotCache, historyCache, err := directHistoryRuntimeCacheSplit(cache)
 	if err != nil {
 		return nil, "", err
 	}
@@ -78,4 +78,18 @@ func openDirectHistoryRuntime(ctx *cli.Context, datadir, hotPath string, cache, 
 		return nil, "", err
 	}
 	return rawdb.NewDirectHistoryStore(hot, history), path, nil
+}
+
+func directHistoryRuntimeCacheSplit(total int) (hot, history int, err error) {
+	if total < 32 {
+		return 0, 0, errors.New("direct history requires --db.cache >= 32 MiB")
+	}
+	history = total / 8
+	if history < 16 {
+		history = 16
+	}
+	if history > 512 {
+		history = 512
+	}
+	return total - history, history, nil
 }

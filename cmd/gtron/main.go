@@ -18,7 +18,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ethereum/go-ethereum/ethdb"
 	gethmetrics "github.com/ethereum/go-ethereum/metrics"
 	"github.com/gofrs/flock"
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -2440,22 +2439,6 @@ func finalizeNodeShutdown(
 		nodeLog.Info("Shutdown complete", "head", shutdownHead, "elapsed", log.Duration(time.Since(shutdownStart)))
 	}
 	return shutdownErr
-}
-
-// An indexed prefix may legitimately lag the executed head. The constructor
-// preserves and verifies that prefix; later index passes advance it. Require
-// a present, canonical hash-bound row no higher than head before construction
-// so a missing or corrupt row cannot be silently initialized at genesis.
-func verifyHistoryStagingConstructorIndex(hot ethdb.KeyValueReader, canonical *rawdb.ChainDB, boundary offlineChainBoundary) error {
-	index, present, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(hot,
-		rawdb.StageStateHistoryIndex, canonical.BlockHashByNumberStrict)
-	if err != nil {
-		return fmt.Errorf("history staging requires canonical hash-bound StateHistoryIndex at or below head before constructor: %w", err)
-	}
-	if !present || index > boundary.HeadBlock {
-		return errors.New("history staging requires canonical hash-bound StateHistoryIndex at or below head before constructor")
-	}
-	return nil
 }
 
 func newProductionTxPool(bc *core.BlockChain) *txpool.TxPool {

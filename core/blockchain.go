@@ -229,8 +229,6 @@ type BlockChain struct {
 	// Nonzero only while RestartSyncFromHeight replays a durable RESETTING
 	// intent. Ordinary canonical writes must never bypass the route fence.
 	historyStagingReplayEpoch atomic.Uint64
-	historyStagingReady       atomic.Bool
-	historyStagingMover       atomic.Pointer[HistoryStagingMover]
 
 	currentBlock atomic.Pointer[types.Block]
 	// headStateSeq is a seqlock incremented to odd before mutating bc.buffer or

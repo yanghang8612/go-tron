@@ -83,7 +83,6 @@ func dbCommand() *cli.Command {
 			dbInspectPebbleCompressionCommand(),
 			dbCompactL6Command(),
 			dbDirectHistoryCapabilityCommand(),
-			dbHistoryStagingCommand(),
 			dbCompactStateHistoryCommand(),
 			dbReclaimEmptyHistoryCommand(),
 			dbOfflineHistoryCommand(),

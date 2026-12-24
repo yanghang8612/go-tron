@@ -236,15 +236,6 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 	if genesis == nil || genesis.Config == nil {
 		return errors.New("restart sync: genesis with chain config is required")
 	}
-	if bc.historyStagingReady.Load() {
-		return errors.New("restart sync: staging reset is offline-only after runtime readiness")
-	}
-	// This operation is an offline startup workflow. Once the mover lifecycle
-	// has started, silently stopping it here would leave a running node with no
-	// migration worker; a reset also needs to drain the cold Runner first.
-	if mover := bc.historyStagingMover.Load(); mover != nil && mover.hasStarted() {
-		return errors.New("restart sync: staging reset requires an offline node before the mover starts")
-	}
 
 	bc.chainmu.Lock()
 	defer bc.chainmu.Unlock()
