@@ -756,6 +756,7 @@ var app = &cli.App{
 		snapshotETLBufferMiBFlag,
 		snapshotETLBatchMiBFlag,
 		snapshotCompactEventLogsFlag,
+		snapshotEventLogVersionFlag,
 		snapshotLatestBuildBlocksFlag,
 		snapshotCatalogSigningKeyFileRuntimeFlag,
 		snapshotServeFlag,
@@ -789,6 +790,9 @@ var app = &cli.App{
 		syncETLBufferMiBFlag,
 		syncETLBatchMiBFlag,
 		syncAsyncCommitFlag,
+		execParallelTransfersFlag,
+		execParallelVMFlag,
+		execShadowSampleFlag,
 		vmConstantCallTimeoutFlag,
 		vmSaveInternalTxFlag,
 		vmSaveFeaturedInternalTxFlag,
@@ -997,21 +1001,9 @@ func gtron(ctx *cli.Context) error {
 		return err
 	}
 	rawdb.SetStateHistoryBlockDedup(ctx.Bool(historyBlockDedupFlag.Name))
-	rawdb.SetStateHistoryCrossBlockDedup(ctx.Bool(historyCrossBlockDedupFlag.Name))
 	if err := validateSyncImportBatch(cfg.SyncImportBatch); err != nil {
 		return err
 	}
-	nodeLog.Info("History pipeline configured",
-		"catchup", historyCatchupMode,
-		"format", "v7+v13",
-		"blockDedup", ctx.Bool(historyBlockDedupFlag.Name),
-		"crossDedup", ctx.Bool(historyCrossBlockDedupFlag.Name),
-		"chunkCache", historyReads.ChunkCache)
-	nodeLog.Debug("History pipeline details",
-		"sharedReadWorkers", historyReads.Workers,
-		"crossDedupBucketBlocks", rawdb.StateHistoryChunkBucketBlocks,
-		"compressHistory", true,
-		"compressLatest", true)
 	dbPath := chainDataDir(cfg.DataDir)
 
 	// In dev mode, parse witness key early so we can build the genesis with it
@@ -1188,6 +1180,20 @@ func gtron(ctx *cli.Context) error {
 		closeStores()
 		return err
 	}
+	crossDedup := effectiveCrossBlockDedupEnabled(ctx, chainConfig, nodeLog)
+	rawdb.SetStateHistoryCrossBlockDedup(crossDedup)
+	nodeLog.Info("History pipeline configured",
+		"mode", chainConfig.EffectiveHistoryMode(),
+		"catchup", historyCatchupMode,
+		"format", "v7+v13",
+		"blockDedup", ctx.Bool(historyBlockDedupFlag.Name),
+		"crossDedup", crossDedup,
+		"chunkCache", historyReads.ChunkCache)
+	nodeLog.Debug("History pipeline details",
+		"sharedReadWorkers", historyReads.Workers,
+		"crossDedupBucketBlocks", rawdb.StateHistoryChunkBucketBlocks,
+		"compressHistory", true,
+		"compressLatest", true)
 	domainPrunerActive := shouldEnableDomainStatePruner(chainConfig)
 	postingPrune := domainPrunerActive
 	historyRangePrune := domainPrunerActive

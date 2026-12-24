@@ -3762,23 +3762,11 @@ func (s *StateDB) collectJournalEntryTouch(scratch *domainChangeCollectScratch, 
 	switch e := entry.(type) {
 	case accountChange:
 		s.collectAccountJournalTouch(scratch, e.address, e.prevLatest, e.prevDeleted, e.prevSyntheticCandidate)
-		if e.rebasedGenHistory {
-			// R14-P1-01: A rebased incarnation boundary (CreateAccount rebased
-			// past an existing generation without a kvResetChange) discards
-			// preceding KV/storage touches from the displaced incarnation so
-			// same-key writes in the replacement generation emit absent->val.
-			discardScratchAddrGenTouches(scratch, e.address)
-			s.collectGenerationJournalTouch(scratch, e.address, e.rebasedGenPrev, e.rebasedGenPrevExists)
-		}
 	case *accountChange:
 		if e == nil {
 			return
 		}
 		s.collectAccountJournalTouch(scratch, e.address, e.prevLatest, e.prevDeleted, e.prevSyntheticCandidate)
-		if e.rebasedGenHistory {
-			discardScratchAddrGenTouches(scratch, e.address)
-			s.collectGenerationJournalTouch(scratch, e.address, e.rebasedGenPrev, e.rebasedGenPrevExists)
-		}
 	case codeChange:
 		s.collectAccountJournalTouch(scratch, e.address, e.prevLatest, false, e.prevSyntheticCandidate)
 	case kvChange:

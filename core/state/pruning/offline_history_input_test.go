@@ -170,7 +170,7 @@ func TestOfflineHistoryInputAggregationRejectsOverflowAndOrder(t *testing.T) {
 }
 
 func TestOfflineHistoryInputBoundCoversProducedHistoryFormats(t *testing.T) {
-	for _, format := range []string{"1", "2"} {
+	for _, format := range []string{"auto", "7"} {
 		t.Run(format, func(t *testing.T) {
 			t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", format)
 			db := rawdb.NewMemoryDatabase()

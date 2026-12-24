@@ -1243,11 +1243,12 @@ func historyRoutingMagicMatches(kind SegmentKind, magic []byte) bool {
 	case SegmentSmallSystemHistoryRouting:
 		return bytes.Equal(magic, smallSystemHistoryRoutingMagic[:])
 	case SegmentAccountHistoryRouting:
-		return bytes.Equal(magic, accountRoutingMagicV3[:])
+		return bytes.Equal(magic, accountRoutingMagicV3[:]) ||
+			string(magic) == "GTACRT01" || string(magic) == "GTACRT02"
 	case SegmentStorageHistoryRouting:
-		return bytes.Equal(magic, storageRoutingMagicV2[:])
+		return bytes.Equal(magic, storageRoutingMagicV2[:]) || string(magic) == "GTSTRT01"
 	case SegmentAuxiliaryKVHistoryRouting:
-		return bytes.Equal(magic, auxKVRoutingMagicV2[:])
+		return bytes.Equal(magic, auxKVRoutingMagicV2[:]) || string(magic) == "GTAUXR01"
 	case SegmentSystemHistoryRouting:
 		return bytes.Equal(magic, systemHistoryRoutingMagic[:])
 	default:

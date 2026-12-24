@@ -1898,8 +1898,7 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 	canRunPriority1 := !(count < systemHistoryRoutingMaxNewSources && len(shards) == 0) &&
 		uncovered > 0 &&
 		(!busy || uncovered >= systemHistoryRoutingMaxNewSources)
-	idleUpgradeEligible := !busy && limits.baseKeys >= accountRoutingNewDictionaryKeys && len(shards) > 0
-	if !canRunPriority1 && !idleUpgradeEligible {
+	if !canRunPriority1 {
 		return false, nil
 	}
 

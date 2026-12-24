@@ -36,9 +36,13 @@ Environment=GTRON_ASYNC_COMMIT_DEPTH=4
 # Event-Log V8 + Index V3, History V7+V13, CompactRoutingV2, MuHash3072,
 # hot changeset dedup/shared-chunk cache, posting/range pruning, async commit)
 # are all locked on by default.
+# Keep --history.cross-block-dedup explicit when history_shared_reader_guard.py
+# is installed (use =false during initial reader-only bootstrap before writing
+# the durable reader marker, then =true once active).
 ExecStart=/data/gtron/go-tron/build/bin/gtron \
     --datadir /data/gtron/main/datadir \
     --prune.mode snap \
+    --history.cross-block-dedup=true \
     --p2p.port 18890 \
     --external.ip <YOUR_EXTERNAL_IP> \
     --http.port 8090 \

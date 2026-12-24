@@ -8661,9 +8661,6 @@ func (s *StateDB) cloneJournalChangeForHistoryCopy(entry journalChange, probeDir
 			prevLatest:             bytes.Clone(e.prevLatest),
 			prevDeleted:            e.prevDeleted,
 			prevSyntheticCandidate: e.prevSyntheticCandidate,
-			rebasedGenHistory:      e.rebasedGenHistory,
-			rebasedGenPrev:         e.rebasedGenPrev,
-			rebasedGenPrevExists:   e.rebasedGenPrevExists,
 		}, true, false
 	case *accountChange:
 		if e == nil {
@@ -8674,9 +8671,6 @@ func (s *StateDB) cloneJournalChangeForHistoryCopy(entry journalChange, probeDir
 			prevLatest:             bytes.Clone(e.prevLatest),
 			prevDeleted:            e.prevDeleted,
 			prevSyntheticCandidate: e.prevSyntheticCandidate,
-			rebasedGenHistory:      e.rebasedGenHistory,
-			rebasedGenPrev:         e.rebasedGenPrev,
-			rebasedGenPrevExists:   e.rebasedGenPrevExists,
 		}, true, false
 	case *accountScalarChange:
 		return nil, false, true

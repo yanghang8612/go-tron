@@ -109,9 +109,6 @@ type accountChange struct {
 	prevGenDirty           bool
 	prevLocalAccountFields uint32
 	newLocalAccountFields  uint32
-	rebasedGenHistory      bool
-	rebasedGenPrevExists   bool
-	rebasedGenPrev         uint64
 	prevSyntheticCandidate bool
 }
 

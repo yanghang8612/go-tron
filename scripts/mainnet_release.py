@@ -670,8 +670,22 @@ def require_direct_history_capability(binary):
             'direct history layout forbids this binary, including rollback')
 
 
+def require_no_conflicting_layout_markers():
+    require(not (os.path.lexists(DIRECT_REQUIRED) and os.path.lexists(STAGING_REQUIRED)),
+            'conflicting layout markers: both DIRECT_HISTORY_REQUIRED.json and '
+            'HISTORY_STAGING_READER_REQUIRED.json exist; verify completed direct-history '
+            'conversion and remove the obsolete staging marker before retrying')
+
+
 def require_staging_capability(binary):
-    raw = command([binary, 'db', 'history-staging', 'capability'], 30)
+    try:
+        raw = command([binary, 'db', 'history-staging', 'capability'], 30)
+    except Exception as error:
+        raise RuntimeError(
+            'candidate lacks required history-staging reader capability '
+            '(v1.0 requires direct-history layout; convert offline with '
+            'archive/pre-v1-legacy-cleanup or resync cleanly): ' + str(error)
+        )
     require(json.loads(raw) == {'format_version': 1,
                                 'history_staging_reader': True,
                                 'protocol_version': 1},
@@ -886,6 +900,7 @@ def inspect():
             shared.count(source.encode()) == len(guards), 'drop-in identity is ambiguous')
     require(props.get('ExecStartPre', '').count(SPACE_GUARD) == 1,
             'mainnet space guard is missing/duplicated')
+    require_no_conflicting_layout_markers()
     staging = None
     if os.path.lexists(STAGING_REQUIRED):
         staging = root_bytes(STAGING_REQUIRED, 4096)
@@ -1008,6 +1023,7 @@ def verify(source):
 
 
 def restore(old, health_timeout=None):
+    require_no_conflicting_layout_markers()
     require(not os.path.lexists(DIRECT_MOVE), 'offline direct history move forbids rollback')
     require_direct_history_capability(old['binary'])
     require(not os.path.lexists(STAGING_REPIN_INTENT),
@@ -1027,6 +1043,7 @@ def restore(old, health_timeout=None):
 
 
 def deploy(source, candidate, digest, health_timeout=None, fresh_state_no_rollback=False):
+    require_no_conflicting_layout_markers()
     require_ordinary_deploy_allowed()
     require(re.fullmatch(r'[0-9a-f]{40}', source or ''), 'invalid source commit')
     head = command(['/usr/bin/git', '--git-dir=' + str(REPO / '.git'),
@@ -1147,6 +1164,8 @@ def activate_staging(source, candidate, digest, health_timeout=None):
             candidate.parent.name.startswith('staging-') and
             root_sha(candidate) == digest,
             'candidate must be the pinned root-owned staging release')
+    require(not os.path.lexists(DIRECT_REQUIRED) and not os.path.lexists(DIRECT_MOVE),
+            'direct history layout or move forbids history-staging activation')
     require_staging_capability(str(candidate))
     buildinfo = command(['/data/go/bin/go', 'version', '-m', str(candidate)], 30)
     for token in ('\tvcs.revision=' + source, '\t-tags=sapling',

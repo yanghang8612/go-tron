@@ -82,18 +82,15 @@ func LookupRootedStateKey(key []byte) (RootedStateKey, bool) {
 }
 
 // IsProtectedStateMutationKey reports raw keys whose bytes are owned by the
-// typed/rooted state model or its derived physical mirrors. A speculative
-// TransactionWriteSet must never publish one of these through RawKV, even when
-// no typed alias is present: doing so bypasses logical ownership and cached
-// StateDB post-images.
+// typed/rooted state model or its derived physical mirrors. Direct RawKV writes
+// must never mutate one of these keys: doing so bypasses logical ownership and
+// cached StateDB state.
 func IsProtectedStateMutationKey(key []byte) bool {
 	if _, rooted := LookupRootedStateKey(key); rooted {
 		return true
 	}
 	// Every recognized rawdb family is node/state infrastructure rather than a
-	// transaction-owned application namespace. In particular, state tx ranges,
-	// staged bodies, block/receipt indexes and the sticky safety marker must not
-	// be writable through a speculative transaction RawKV carrier.
+	// transaction-owned application namespace.
 	if ClassifyPhysicalKeyString(string(key)) != PhysicalKeyFamilyOther {
 		return true
 	}

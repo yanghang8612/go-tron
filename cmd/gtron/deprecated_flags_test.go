@@ -1,8 +1,15 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"testing"
+
+	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/state/kvdomains"
+	statesnapshots "github.com/tronprotocol/go-tron/core/state/snapshots"
+	"github.com/tronprotocol/go-tron/params"
 )
 
 // TestMainnetLiveExecStartFlagsRemainAccepted pins every CLI flag passed by
@@ -52,5 +59,150 @@ func TestDeprecatedHistoryReferenceContainerRejectsTrue(t *testing.T) {
 	err := validateAndWarnDeprecatedFlags(ctx, nodeLog)
 	if err == nil || !strings.Contains(err.Error(), "no longer supported") {
 		t.Fatalf("expected fail-closed error for --history.reference-container=true, got %v", err)
+	}
+}
+
+func TestV1AuditF03_CrossBlockDedupRestrictedToSnapMode(t *testing.T) {
+	modes := []struct {
+		mode    string
+		wantDef bool
+		wantOn  bool
+	}{
+		{params.HistoryModeSnap, true, true},
+		{params.HistoryModeArchive, false, false},
+		{params.HistoryModeFull, false, false},
+		{params.HistoryModeMinimal, false, false},
+		{params.HistoryModeBlocks, false, false},
+	}
+	for _, tc := range modes {
+		t.Run(tc.mode+"/default", func(t *testing.T) {
+			ctx := storedReplayTestContext(t, "--prune.mode", tc.mode)
+			cfg := &params.ChainConfig{}
+			if err := applyHistoryConfig(ctx, cfg); err != nil {
+				t.Fatal(err)
+			}
+			if got := effectiveCrossBlockDedupEnabled(ctx, cfg, nodeLog); got != tc.wantDef {
+				t.Fatalf("mode=%s default crossDedup = %v, want %v", tc.mode, got, tc.wantDef)
+			}
+		})
+		t.Run(tc.mode+"/explicit_true", func(t *testing.T) {
+			ctx := storedReplayTestContext(t, "--prune.mode", tc.mode, "--history.cross-block-dedup=true")
+			cfg := &params.ChainConfig{}
+			if err := applyHistoryConfig(ctx, cfg); err != nil {
+				t.Fatal(err)
+			}
+			if got := effectiveCrossBlockDedupEnabled(ctx, cfg, nodeLog); got != tc.wantOn {
+				t.Fatalf("mode=%s explicit=true crossDedup = %v, want %v", tc.mode, got, tc.wantOn)
+			}
+		})
+		t.Run(tc.mode+"/explicit_false", func(t *testing.T) {
+			ctx := storedReplayTestContext(t, "--prune.mode", tc.mode, "--history.cross-block-dedup=false")
+			cfg := &params.ChainConfig{}
+			if err := applyHistoryConfig(ctx, cfg); err != nil {
+				t.Fatal(err)
+			}
+			if got := effectiveCrossBlockDedupEnabled(ctx, cfg, nodeLog); got {
+				t.Fatalf("mode=%s explicit=false crossDedup = true, want false", tc.mode)
+			}
+		})
+	}
+}
+
+func TestV1AuditF09_RetiredMaintenanceHoldEnvRejected(t *testing.T) {
+	rejectCases := []struct {
+		env, val string
+	}{
+		{"GTRON_HISTORY_ROLLOUT_READERS_ONLY", "1"},
+		{"GTRON_HISTORY_ROLLOUT_READERS_ONLY", "true"},
+		{"GTRON_HISTORY_ROLLOUT_READERS_ONLY", "bogus"},
+		{"GTRON_POSTING_PRUNE", "0"},
+		{"GTRON_POSTING_PRUNE", "bogus"},
+		{"GTRON_HISTORY_RANGE_PRUNE", "0"},
+		{"GTRON_HISTORY_RANGE_QUEUE", "0"},
+	}
+	for _, tc := range rejectCases {
+		t.Run("reject_"+tc.env+"="+tc.val, func(t *testing.T) {
+			t.Setenv(tc.env, tc.val)
+			ctx := storedReplayTestContext(t)
+			if err := validateAndWarnDeprecatedFlags(ctx, nodeLog); err == nil {
+				t.Fatalf("expected %s=%q to fail closed", tc.env, tc.val)
+			}
+		})
+	}
+	acceptCases := []struct {
+		env, val string
+	}{
+		{"GTRON_HISTORY_ROLLOUT_READERS_ONLY", "0"},
+		{"GTRON_HISTORY_ROLLOUT_READERS_ONLY", "false"},
+		{"GTRON_POSTING_PRUNE", "1"},
+		{"GTRON_HISTORY_RANGE_PRUNE", "1"},
+		{"GTRON_HISTORY_RANGE_QUEUE", "1"},
+	}
+	for _, tc := range acceptCases {
+		t.Run("accept_"+tc.env+"="+tc.val, func(t *testing.T) {
+			t.Setenv(tc.env, tc.val)
+			ctx := storedReplayTestContext(t)
+			if err := validateAndWarnDeprecatedFlags(ctx, nodeLog); err != nil {
+				t.Fatalf("expected %s=%q accepted, got %v", tc.env, tc.val, err)
+			}
+		})
+	}
+}
+
+func TestV1AuditF10_ExplicitCompressionCLIOverridesStaleEnvInColdBuild(t *testing.T) {
+	origVal := historyCompressionFormatFlag.Value
+	t.Cleanup(func() { historyCompressionFormatFlag.Value = origVal })
+	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "3")
+	ctx := storedReplayTestContext(t, "--history.compression-format=auto")
+	if err := validateAndWarnDeprecatedFlags(ctx, nodeLog); err != nil {
+		t.Fatalf("explicit CLI auto failed validation despite overriding stale env: %v", err)
+	}
+	db := rawdb.NewMemoryDatabase()
+	defer db.Close()
+	if err := rawdb.WriteStateTxRange(db, 1, common.Hash{1}, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateDomainChangeBlockRows(db, []*rawdb.StateDomainChange{{
+		BlockNum: 1, Seq: 1, TxNum: 1, BlockHash: common.Hash{1},
+		FlatDomain: rawdb.StateFlatDomainKVLatest, Domain: kvdomains.SystemDynamicProperty,
+		Key: []byte("k"), PrevExists: true, Prev: []byte("v"),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	refs, err := statesnapshots.BuildStateDomainChangeHistorySegmentsFromDBByBlockRangeReadContext(
+		context.Background(), db, dir, 1, 1, 1, 1, "history/state-domain-change-1-1.seg", statesnapshots.HistoryReadOptions{},
+	)
+	if err != nil || len(refs) != 2 {
+		t.Fatalf("cold build failed under stale GTRON_HISTORY_COMPRESSION_FORMAT=3: refs=%d err=%v", len(refs), err)
+	}
+}
+
+func TestV1AuditF11_DeprecatedEventLogAndExecFlagBridges(t *testing.T) {
+	// Safe transition values are accepted.
+	okCtx := storedReplayTestContext(t,
+		"--snapshot.event-log.version=8",
+		"--exec.parallel-transfers=false",
+		"--exec.parallel-vm=false",
+		"--exec.shadow-sample=false",
+	)
+	if err := validateAndWarnDeprecatedFlags(okCtx, nodeLog); err != nil {
+		t.Fatalf("safe deprecated flag values rejected: %v", err)
+	}
+
+	// Unsupported/removed opt-in values MUST fail closed.
+	for _, bad := range []string{
+		"--snapshot.event-log.version=7",
+		"--exec.parallel-transfers",
+		"--exec.parallel-transfers=true",
+		"--exec.parallel-vm=true",
+		"--exec.shadow-sample=true",
+	} {
+		t.Run(bad, func(t *testing.T) {
+			ctx := storedReplayTestContext(t, bad)
+			if err := validateAndWarnDeprecatedFlags(ctx, nodeLog); err == nil {
+				t.Fatalf("expected %s to fail closed", bad)
+			}
+		})
 	}
 }

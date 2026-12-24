@@ -406,6 +406,22 @@ class MainnetReleaseTests(IsolatedReleaseTestCase):
                 release.restore(old_state())
         write.assert_not_called()
 
+    def test_conflicting_direct_and_staging_markers_block_deploy_and_restore(self):
+        with mock.patch.object(
+            release.os.path, 'lexists',
+            side_effect=lambda p: p in (release.DIRECT_REQUIRED, release.STAGING_REQUIRED),
+        ), mock.patch.object(release, 'atomic_root') as write:
+            with self.assertRaisesRegex(RuntimeError, 'conflicting layout markers'):
+                release.deploy(SOURCE, '/candidate', SHA)
+            with self.assertRaisesRegex(RuntimeError, 'conflicting layout markers'):
+                release.restore(old_state())
+        write.assert_not_called()
+
+    def test_require_staging_capability_gives_pre_v1_guidance_on_failure(self):
+        with mock.patch.object(release, 'command', side_effect=RuntimeError('unknown subcommand')):
+            with self.assertRaisesRegex(RuntimeError, 'archive/pre-v1-legacy-cleanup'):
+                release.require_staging_capability('/release/gtron')
+
 
 
 class FreshStateReleaseTests(IsolatedReleaseTestCase):

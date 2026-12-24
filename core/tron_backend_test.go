@@ -3211,6 +3211,7 @@ func TestTronBackend_GetLogsRejectsMissingColdEventLogIndex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 	if err := os.Remove(filepath.Join(dir, indexRef.Path)); err != nil {
 		t.Fatalf("remove event-log index: %v", err)
 	}
@@ -3229,6 +3230,9 @@ func TestTronBackend_GetLogsRejectsMissingColdEventLogIndex(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("GetLogs accepted a manifest with a missing cold event-log index")
+	}
+	if !strings.Contains(err.Error(), indexRef.Path) && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected missing-index error referencing %q, got: %v", indexRef.Path, err)
 	}
 }
 

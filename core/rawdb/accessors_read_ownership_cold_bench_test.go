@@ -114,7 +114,6 @@ func (v *ownershipObservedHistoryView) Get(key []byte) ([]byte, error) {
 var errOwnedColdReadFixture = errors.New("owned cold read fixture")
 
 func TestStateHistoryOwnedColdBuildEquivalent(t *testing.T) {
-	t.Setenv("GTRON_HISTORY_COMPRESSION_FORMAT", "3")
 	for _, shape := range []string{"HighReuseRaw", "HighReuseSnappy"} {
 		t.Run(shape, func(t *testing.T) {
 			db, from, to, _ := rawdb.OwnedReadBenchmarkFixtureForTest(t, shape)

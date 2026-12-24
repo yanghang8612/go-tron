@@ -130,9 +130,7 @@ type storageSlot struct {
 }
 
 // Bitmask tracking which Account protobuf fields were modified locally on a
-// stateObject since load/commit. Allows versioned-reader unbind/rebind to
-// reload unrelated durable/versioned account fields without discarding
-// surviving local field writes.
+// stateObject since load/commit.
 const (
 	localAccFieldAccountType uint32 = 1 << iota
 	localAccFieldBalance

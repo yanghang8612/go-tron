@@ -51,13 +51,20 @@ func TestDirectV2EventFrontierUnblocksWithoutStateHistory(t *testing.T) {
 	defer f.Close()
 	db := rawdb.NewChainDB(rawdb.NewMemoryDatabase(), rawdb.NewFreezerReader(f))
 	defer db.Close()
+	logPayloadFor := func(n uint64) []byte {
+		return bytes.Repeat([]byte{byte(n + 1)}, 128)
+	}
 	for n := uint64(0); n <= 8; n++ {
 		tx := &corepb.Transaction{RawData: &corepb.TransactionRaw{Timestamp: int64(n + 100), Data: []byte{byte(n)}}}
 		block := coretypes.NewBlockFromPB(&corepb.Block{BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: int64(n), Timestamp: int64(n * 3000)}}, Transactions: []*corepb.Transaction{tx}})
 		if err := rawdb.WriteBlock(db, block); err != nil {
 			t.Fatal(err)
 		}
-		info := &corepb.TransactionInfo{Id: coretypes.NewTransactionFromPB(tx).Hash().Bytes(), BlockNumber: int64(n), Log: []*corepb.TransactionInfo_Log{{Address: bytes.Repeat([]byte{0x31}, 20), Data: []byte{byte(n)}}}}
+		var logs []*corepb.TransactionInfo_Log
+		if n > 0 {
+			logs = []*corepb.TransactionInfo_Log{{Address: bytes.Repeat([]byte{0x31}, 20), Data: logPayloadFor(n)}}
+		}
+		info := &corepb.TransactionInfo{Id: coretypes.NewTransactionFromPB(tx).Hash().Bytes(), BlockNumber: int64(n), Log: logs}
 		if err := rawdb.WriteTransactionInfosByBlock(db, n, []*corepb.TransactionInfo{info}); err != nil {
 			t.Fatal(err)
 		}
@@ -103,9 +110,13 @@ func TestDirectV2EventFrontierUnblocksWithoutStateHistory(t *testing.T) {
 		if _, ok, err := rawdb.ReadStageProgress(db, rawdb.StageSnapshotBuild); err != nil || ok {
 			t.Fatal("fabricated state history", ok, err)
 		}
-		for n := pass*4 - 3; n < pass*4; n++ {
+		startBlock := pass*4 - 4
+		if startBlock == 0 {
+			startBlock = 1
+		}
+		for n := startBlock; n < pass*4; n++ {
 			infos, _, err := rawdb.ReadTransactionInfosByBlockStrict(db, n)
-			if err != nil || len(infos) != 1 || len(infos[0].Log) != 1 || !bytes.Equal(infos[0].Log[0].Data, []byte{byte(n)}) {
+			if err != nil || len(infos) != 1 || len(infos[0].Log) != 1 || !bytes.Equal(infos[0].Log[0].Data, logPayloadFor(n)) {
 				t.Fatalf("external receipt %d: %+v %v", n, infos, err)
 			}
 		}
@@ -123,9 +134,16 @@ func TestDirectV2EventFrontierUnblocksWithoutStateHistory(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		// Prove receipts are genuinely externalized (detaching cold event reader
+		// clears the receipt cache and fails hydration), then reattach and verify.
+		db.SetEventLogReader(nil)
+		if _, _, err := rawdb.ReadTransactionInfosByBlockStrict(db, 4); err == nil {
+			t.Fatalf("%s: expected detached event reader to fail externalized receipt hydration for block 4", rewrite)
+		}
+		db.SetEventLogReader(manager)
 		for n := uint64(1); n < 8; n++ {
 			infos, _, err := rawdb.ReadTransactionInfosByBlockStrict(db, n)
-			if err != nil || len(infos) != 1 || len(infos[0].Log) != 1 || !bytes.Equal(infos[0].Log[0].Data, []byte{byte(n)}) {
+			if err != nil || len(infos) != 1 || len(infos[0].Log) != 1 || !bytes.Equal(infos[0].Log[0].Data, logPayloadFor(n)) {
 				t.Fatalf("%s lost externalized/pruned receipt %d: %+v %v", rewrite, n, infos, err)
 			}
 		}

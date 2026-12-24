@@ -3600,7 +3600,7 @@ func TestSnapshotBuildLatestAndCertifiedZeroReplayBootstrapFullWindowed(t *testi
 	}
 
 	// Verify the restored datadir opens cleanly through production DirectHistoryRuntime
-	// AND passes ensurePagedDelegationLayout without requiring genesis resync or db move-history!
+	// AND passes ensurePagedDelegationLayout without requiring genesis resync or pre-v1.0 migration!
 	cacheMiB, handles, tune, err := makePebbleConfig(bootCtx)
 	if err != nil {
 		t.Fatal(err)

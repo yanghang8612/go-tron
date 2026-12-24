@@ -64,17 +64,16 @@ func ApplyTransactionWithResourceSlotAndEnergyFork(statedb *state.StateDB, dynPr
 // applyTransactionScratch owns the per-block actuator objects whose contents
 // are consumed synchronously before processBlock advances to the next tx.
 type applyTransactionScratch struct {
-	context                  actuator.Context
-	result                   actuator.Result
-	dynamicPropertiesChanged bool
-	precompileHook           func(vm.PrecompileCallEvent)
-	traceDeadline            time.Time
-	enableBlockTemplates     bool
-	skipInternalTx           bool
-	tvmConfig                vm.TVMConfig
-	tvmConfigReady           bool
-	multiSigByAddress        bool
-	multiSigByAddressReady   bool
+	context                actuator.Context
+	result                 actuator.Result
+	precompileHook         func(vm.PrecompileCallEvent)
+	traceDeadline          time.Time
+	enableBlockTemplates   bool
+	skipInternalTx         bool
+	tvmConfig              vm.TVMConfig
+	tvmConfigReady         bool
+	multiSigByAddress      bool
+	multiSigByAddressReady bool
 }
 
 func applyTransaction(statedb *state.StateDB, dynProps *state.DynamicProperties, tx *types.Transaction, prevBlockTime int64, hasHeadSlot bool, headSlot, blockTime int64, blockNum uint64, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, energyLimitForkBlockNum int64, genesisHash tcommon.Hash, coinbase tcommon.Address, validate, validateEnvelope bool, trustTransactionRet bool, forkPassCache *forks.VersionPassCache, tracer vm.Tracer) (result *actuator.Result, err error) {
@@ -82,9 +81,6 @@ func applyTransaction(statedb *state.StateDB, dynProps *state.DynamicProperties,
 }
 
 func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.DynamicProperties, tx *types.Transaction, prevBlockTime int64, hasHeadSlot bool, headSlot, blockTime int64, blockNum uint64, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, energyLimitForkBlockNum int64, genesisHash tcommon.Hash, coinbase tcommon.Address, validate, validateEnvelope bool, trustTransactionRet bool, forkPassCache *forks.VersionPassCache, tracer vm.Tracer, scratch *applyTransactionScratch, internalTxArena *vm.InternalTransactionArena, executionLogArena *vm.ExecutionLogArena) (result *actuator.Result, err error) {
-	if scratch != nil {
-		scratch.dynamicPropertiesChanged = false
-	}
 	var revertOnOverflow func()
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -340,9 +336,6 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 	result.NetFeeForBandwidth = bwResult.NetFeeForBandwidth
 	result.Fee += multiSignFee + memoFee
 
-	if scratch != nil {
-		scratch.dynamicPropertiesChanged = dynProps.SnapshotChanged(dpSnap)
-	}
 	if stateErr := stateFailure("transaction finalize"); stateErr != nil {
 		revertTx()
 		return nil, stateErr

@@ -404,6 +404,7 @@ func snapshotCommand() *cli.Command {
 					snapshotFromBlockFlag,
 					snapshotToBlockFlag,
 					snapshotFromColdFlag,
+					snapshotEventLogVersionFlag,
 					snapshotForkConfigHashFlag,
 					snapshotETLTempDirFlag,
 					snapshotETLBufferMiBFlag,
@@ -431,6 +432,7 @@ func snapshotCommand() *cli.Command {
 					snapshotFromBlockFlag,
 					snapshotToBlockFlag,
 					snapshotFromColdFlag,
+					snapshotEventLogVersionFlag,
 					snapshotForkConfigHashFlag,
 					snapshotETLTempDirFlag,
 					snapshotETLBufferMiBFlag,
@@ -818,7 +820,7 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 			}
 			genesisStateRoot = common.BytesToHash(value)
 		}
-		if ancientHead, err := ancientStore.Ancients(); err != nil {
+		if ancientHead, err := ancientReader.AncientCount(rawdb.AncientBlocksTable); err != nil {
 			return err
 		} else if ancientHead > 0 {
 			anchorBlock := ancientHead - 1
@@ -1292,6 +1294,9 @@ func snapshotBuildEventLogsCmd(ctx *cli.Context) (retErr error) {
 	if !ctx.IsSet("snapshot.to-block") {
 		return errors.New("snapshot event log build requires --snapshot.to-block")
 	}
+	if err := validateDeprecatedEventLogVersionFlag(ctx); err != nil {
+		return err
+	}
 	forkConfigHash, err := normaliseSnapshotForkConfigHash(ctx.String("snapshot.fork-config-hash"))
 	if err != nil {
 		return err
@@ -1402,6 +1407,9 @@ func snapshotBuildDerivedIndexesCmd(ctx *cli.Context) (retErr error) {
 	}
 	identity, err := snapshotExpectedChainIdentityFromContext(ctx, forkConfigHash)
 	if err != nil {
+		return err
+	}
+	if err := validateDeprecatedEventLogVersionFlag(ctx); err != nil {
 		return err
 	}
 	fromBlock := ctx.Uint64("snapshot.from-block")

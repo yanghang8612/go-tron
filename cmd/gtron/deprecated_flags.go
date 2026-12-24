@@ -2,9 +2,13 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"strconv"
+	"strings"
 
 	"github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core/state/snapshots"
+	"github.com/tronprotocol/go-tron/params"
 	"github.com/urfave/cli/v2"
 )
 
@@ -26,7 +30,7 @@ var (
 	}
 	historyCrossBlockDedupFlag = &cli.BoolFlag{
 		Name:   "history.cross-block-dedup",
-		Usage:  "Deprecated: hot history cross-block shared chunks are enabled by default in v1.0",
+		Usage:  "Deprecated: snap-mode hot history cross-block shared chunks are enabled by default in v1.0 (disabled outside snap mode)",
 		Value:  true,
 		Hidden: true,
 	}
@@ -68,6 +72,34 @@ var (
 		EnvVars: []string{"GTRON_SNAPSHOT_COMPACT_EVENT_LOGS"},
 		Hidden:  true,
 	}
+	snapshotEventLogVersionFlag = &cli.UintFlag{
+		Name:    "snapshot.event-log.version",
+		Usage:   "Deprecated: cold event-log format is locked to V8 in v1.0 (only 8 is accepted)",
+		Value:   snapshots.EventLogSegmentV8Version,
+		EnvVars: []string{"GTRON_SNAPSHOT_EVENT_LOG_VERSION"},
+		Hidden:  true,
+	}
+	execParallelTransfersFlag = &cli.BoolFlag{
+		Name:    "exec.parallel-transfers",
+		Usage:   "Removed in v1.0: speculative/parallel execution is permanently disabled (only false is accepted for transition compatibility)",
+		Value:   false,
+		EnvVars: []string{"GTRON_EXEC_PARALLEL_TRANSFERS"},
+		Hidden:  true,
+	}
+	execParallelVMFlag = &cli.BoolFlag{
+		Name:    "exec.parallel-vm",
+		Usage:   "Removed in v1.0: speculative/parallel VM execution is permanently disabled (only false is accepted for transition compatibility)",
+		Value:   false,
+		EnvVars: []string{"GTRON_EXEC_PARALLEL_VM"},
+		Hidden:  true,
+	}
+	execShadowSampleFlag = &cli.BoolFlag{
+		Name:    "exec.shadow-sample",
+		Usage:   "Removed in v1.0: shadow execution sampling is permanently disabled (only false is accepted for transition compatibility)",
+		Value:   false,
+		EnvVars: []string{"GTRON_EXEC_SHADOW_SAMPLE"},
+		Hidden:  true,
+	}
 	syncAsyncCommitFlag = &cli.BoolFlag{
 		Name:   "sync.async-commit",
 		Usage:  "Deprecated: pipelined async commit is enabled by default in v1.0",
@@ -95,11 +127,83 @@ var (
 	}
 )
 
+func validateDeprecatedEventLogVersionFlag(ctx *cli.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	if ver := ctx.Uint(snapshotEventLogVersionFlag.Name); ver != snapshots.EventLogSegmentV8Version {
+		return fmt.Errorf("--%s=%d is no longer supported in v1.0 (cold event logs are locked to V8; use archive/pre-v1-legacy-cleanup to upgrade or omit this flag)", snapshotEventLogVersionFlag.Name, ver)
+	}
+	return nil
+}
+
+// effectiveCrossBlockDedupEnabled restricts cross-block shared chunk writes to
+// snap mode, which is the only mode whose pruner runs HistorySharedChunkGC.
+// Outside snap mode, explicit =true is downgraded with a warning while v3
+// shared-chunk readers remain unconditionally enabled.
+func effectiveCrossBlockDedupEnabled(ctx *cli.Context, chainConfig *params.ChainConfig, logger log.Module) bool {
+	if ctx == nil || chainConfig == nil || !chainConfig.HistoryEnabled {
+		return false
+	}
+	want := ctx.Bool(historyCrossBlockDedupFlag.Name)
+	if !want {
+		return false
+	}
+	if chainConfig.EffectiveHistoryMode() != params.HistoryModeSnap {
+		if ctx.IsSet(historyCrossBlockDedupFlag.Name) {
+			logger.Warn("Disabling --history.cross-block-dedup writes outside snap mode (shared chunk GC requires snap mode; existing shared chunks remain readable)",
+				"mode", chainConfig.EffectiveHistoryMode())
+		}
+		return false
+	}
+	return true
+}
+
+// validateRetiredMaintenanceHoldEnv rejects retired pre-v1.0 environment holds
+// before opening databases so an upgraded unit carrying an explicit safety hold
+// never silently resumes background cold publication or pruning.
+func validateRetiredMaintenanceHoldEnv() error {
+	if raw, ok := os.LookupEnv("GTRON_HISTORY_ROLLOUT_READERS_ONLY"); ok {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed != "" {
+			enabled, err := strconv.ParseBool(trimmed)
+			if err != nil {
+				return fmt.Errorf("invalid GTRON_HISTORY_ROLLOUT_READERS_ONLY=%q (removed in v1.0; unset it to run normal maintenance): %w", raw, err)
+			}
+			if enabled {
+				return fmt.Errorf("GTRON_HISTORY_ROLLOUT_READERS_ONLY=%q is no longer supported in v1.0; remove this maintenance hold before upgrading or stay on archive/pre-v1-legacy-cleanup", raw)
+			}
+		}
+	}
+	for _, envName := range []string{
+		"GTRON_POSTING_PRUNE",
+		"GTRON_HISTORY_RANGE_PRUNE",
+		"GTRON_HISTORY_RANGE_QUEUE",
+	} {
+		raw, ok := os.LookupEnv(envName)
+		if !ok {
+			continue
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || trimmed == "1" {
+			continue
+		}
+		if trimmed == "0" {
+			return fmt.Errorf("%s=0 is no longer supported in v1.0 (history pruning/range maintenance is locked on when history is enabled); unset it before upgrading or stay on archive/pre-v1-legacy-cleanup", envName)
+		}
+		return fmt.Errorf("invalid %s=%q (removed in v1.0; unset it or set 1)", envName, raw)
+	}
+	return nil
+}
+
 // validateAndWarnDeprecatedFlags rejects removed opt-in combinations and emits
 // a single concise warning when retired flags are still supplied on ExecStart.
 func validateAndWarnDeprecatedFlags(ctx *cli.Context, logger log.Module) error {
 	if ctx == nil {
 		return nil
+	}
+	if err := validateRetiredMaintenanceHoldEnv(); err != nil {
+		return err
 	}
 	if ctx.Bool(historyReferenceContainerFlag.Name) {
 		return fmt.Errorf("--%s=true is no longer supported in v1.0; omit this flag", historyReferenceContainerFlag.Name)
@@ -107,8 +211,21 @@ func validateAndWarnDeprecatedFlags(ctx *cli.Context, logger log.Module) error {
 	if format := ctx.String(historyCompressionFormatFlag.Name); format != "" && format != "auto" && format != "7" {
 		return fmt.Errorf("--%s=%q is no longer supported in v1.0 (only key-clustered V7+V13 is written; omit this flag)", historyCompressionFormatFlag.Name, format)
 	}
+	if err := validateDeprecatedEventLogVersionFlag(ctx); err != nil {
+		return err
+	}
+	for _, flag := range []*cli.BoolFlag{
+		execParallelTransfersFlag,
+		execParallelVMFlag,
+		execShadowSampleFlag,
+	} {
+		if ctx.Bool(flag.Name) {
+			return fmt.Errorf("--%s=true is permanently removed in v1.0 (deterministic serial execution only); omit this flag or set =false", flag.Name)
+		}
+	}
 	var passed []string
 	for _, name := range []string{
+		historyEnabledFlag.Name,
 		historyReferenceContainerFlag.Name,
 		historyBlockDedupFlag.Name,
 		historyCrossBlockDedupFlag.Name,
@@ -117,13 +234,18 @@ func validateAndWarnDeprecatedFlags(ctx *cli.Context, logger log.Module) error {
 		historyCompressionFormatFlag.Name,
 		historyCatchupModeFlag.Name,
 		snapshotCompactEventLogsFlag.Name,
+		snapshotEventLogVersionFlag.Name,
+		syncAsyncCommitFlag.Name,
+		execParallelTransfersFlag.Name,
+		execParallelVMFlag.Name,
+		execShadowSampleFlag.Name,
 	} {
 		if ctx.IsSet(name) {
 			passed = append(passed, "--"+name)
 		}
 	}
 	if len(passed) > 0 {
-		logger.Warn("Deprecated storage flags passed (now built-in v1.0 defaults; safe to remove from unit files)", "flags", passed)
+		logger.Warn("Deprecated flags passed (retained for v1.0 transition compatibility; keep explicit --history.cross-block-dedup on shared-reader-guarded units)", "flags", passed)
 	}
 	return nil
 }

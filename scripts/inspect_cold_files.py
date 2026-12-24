@@ -2,7 +2,7 @@
 """Read-only cold-file census. Usage: cold_census.py SNAPSHOT_DIR OUTPUT.json
 
 No database open, decompression, payload checksum, publication, or deletion.
-Reads at most 128 header + 48 footer bytes per referenced regular file.
+Reads at most 128 header + 64 footer bytes (192 bytes max) per referenced regular file.
 The manifest is bounded to 128 MiB. Directory inventory only stats entries.
 Output must be outside the snapshot directory and must not already exist.
 Header claims are not authenticated; concurrent observations are not a snapshot.
@@ -116,7 +116,13 @@ def header_info(fd, size):
                 raise ValueError("invalid footer container header")
             f = os.pread(fd, 48, size - 48)
             out["read_bytes"] += len(f)
-            if len(f) != 48 or f[:8] != (b"gtcend03" if v == 3 else b"gtcend02"):
+            expected_footer = {
+                2: b"gtcend02",
+                3: b"gtcend03",
+                4: b"gtcend04",
+                5: b"gtcend05",
+            }[v]
+            if len(f) != 48 or f[:8] != expected_footer:
                 raise ValueError("invalid container footer")
             if v in (2, 4, 5):
                 count, blocks, logical, off, length = struct.unpack_from(">5Q", f, 8)
@@ -300,7 +306,7 @@ def census(root):
             end = {"same_bytes": False, "error": str(e)}
         return {"schema": "cold-physical-census-v1", "started_utc": started, "finished_utc": now(), "directory": root,
                 "manifest": {"sha256": hashlib.sha256(raw).hexdigest(), "generation": m.get("generation"), "identity": mi}, "manifest_end": end,
-                "limits": {"header_read_bytes_per_file_max": 176, "manifest_bytes_max": MANIFEST_LIMIT, "payload_decompression": False, "payload_authentication": False},
+                "limits": {"header_read_bytes_per_file_max": 192, "manifest_bytes_max": MANIFEST_LIMIT, "payload_decompression": False, "payload_authentication": False},
                 "notes": ["Header claims only; not a manifest/file integrity verifier or atomic snapshot.", "Path totals may double-count hardlinks; identity includes device/inode/nlink for deduplication.", "Rows across kinds are not additive; accessor/index rows can describe the same records.", "Unknown/unreferenced files are not deletion candidates. Logical unknown is not zero.", "Changed/missing files may reflect concurrent publication or retirement."],
                 "groups": list(groups.values()), "status_counts": dict(collections.Counter(f["status"] for f in files)), "files": files, "duplicate_refs": duplicates,
                 "unreferenced": unknown, "unreferenced_actual_bytes": sum(f["identity"]["size"] for f in unknown if f["type"] == "regular"),

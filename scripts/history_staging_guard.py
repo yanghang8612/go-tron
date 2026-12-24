@@ -161,7 +161,17 @@ def check_upgrade_fence(latch, prepared):
             raise ValueError('upgrade latch differs from completed executor binding')
 
 
+def check_marker_conflict():
+    if os.path.lexists(DIRECT_REQUIRED) and os.path.lexists(REQUIRED):
+        raise ValueError(
+            'conflicting layout markers: both DIRECT_HISTORY_REQUIRED.json and '
+            'HISTORY_STAGING_READER_REQUIRED.json exist; verify completed direct-history '
+            'conversion and remove the obsolete staging marker before retrying'
+        )
+
+
 def check_service():
+    check_marker_conflict()
     if direct_layout():
         if not direct_capable(service_binary()):
             raise ValueError('direct history layout requires a direct history binary')
@@ -182,6 +192,7 @@ def check_service():
 
 
 def check_deploy():
+    check_marker_conflict()
     if direct_layout():
         print(json.dumps({'ok': True, 'direct_history': True}))
         return

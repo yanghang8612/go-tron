@@ -105,6 +105,15 @@ class HistoryStagingGuardTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'move in progress'):
                     check()
 
+    def test_conflicting_direct_and_staging_markers_blocked(self):
+        with mock.patch.object(
+            guard.os.path, 'lexists',
+            side_effect=lambda p: p in (guard.DIRECT_REQUIRED, guard.REQUIRED),
+        ):
+            for check in (guard.check_service, guard.check_deploy):
+                with self.assertRaisesRegex(ValueError, 'conflicting layout markers'):
+                    check()
+
 
 if __name__ == '__main__':
     unittest.main()

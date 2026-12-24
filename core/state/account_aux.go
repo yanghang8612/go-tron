@@ -120,10 +120,9 @@ func invalidateAccountKVMaterializationForKey(obj *stateObject, domain kvdomains
 		if domain == candidate {
 			obj.accountMapsLoaded = false
 			// trc10Point caches durable pre-images checked strictly AFTER
-			// obj.kvDirty and only when transactionVersionedReader == nil; it is
-			// cleared on Commit, ResetAccountKV, and clearCleanSplitDomainCaches
-			// (preserved across local dirty writes/reverts per
-			// TestTRC10BalancePointReadCachesAcrossTransferPhases).
+			// obj.kvDirty; it is cleared on Commit, ResetAccountKV, and
+			// clearCleanSplitDomainCaches (preserved across local dirty
+			// writes/reverts per TestTRC10BalancePointReadCachesAcrossTransferPhases).
 			return
 		}
 	}
@@ -132,8 +131,8 @@ func invalidateAccountKVMaterializationForKey(obj *stateObject, domain kvdomains
 // clearCleanSplitDomainCaches resets every split-domain materialization flag,
 // point cache, raw pre-image cache, and derived sub-proto field on obj.
 // Authoritative local writes live in obj.kvDirty, so clearing derived caches
-// forces subsequent reads to re-merge obj.kvDirty -> transactionVersionedReader
-// -> durable latest state without losing any local dirty write.
+// forces subsequent reads to re-merge obj.kvDirty -> durable latest state
+// without losing any local dirty write.
 func clearCleanSplitDomainCaches(obj *stateObject) {
 	if obj == nil {
 		return

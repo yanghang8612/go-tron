@@ -84,7 +84,7 @@ func BuildStateDomainChangeHistorySegmentsFromDBByBlockRangeReadContext(ctx cont
 	}
 	return buildStateHistoryReadContext(ctx, db, dir, SegmentRef{
 		Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: fromTxNum, ToTxNum: toTxNum, Path: relPath,
-	}, &stateDomainChangeHistoryBlockRange{from: fromBlock, to: toBlock}, cfg, etl.Options{}, os.Getenv("GTRON_HISTORY_COMPRESSION_FORMAT"), reads, reads.compressionWorkers())
+	}, &stateDomainChangeHistoryBlockRange{from: fromBlock, to: toBlock}, cfg, etl.Options{}, "7", reads, reads.compressionWorkers())
 }
 
 func buildStateDomainChangeHistorySegmentsFromDB(db ethdb.Iteratee, dir string, fromTxNum, toTxNum uint64, relPath string, blockRange *stateDomainChangeHistoryBlockRange) ([]SegmentRef, error) {
