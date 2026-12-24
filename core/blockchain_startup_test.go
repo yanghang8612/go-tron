@@ -51,7 +51,7 @@ func TestLoadStoredHeadBlockSurfacesMarkerReadErrors(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "marker presence failed") {
 		t.Fatalf("loadStoredHeadBlock err = %v, want marker read error", err)
 	}
-	if !strings.Contains(err.Error(), "unwind cleanup presence") {
+	if !strings.Contains(err.Error(), "MuHash unwind cleanup") {
 		t.Fatalf("loadStoredHeadBlock err = %v, want startup marker context", err)
 	}
 }

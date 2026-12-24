@@ -2304,6 +2304,7 @@ func TestTronBackend_GetLogsUsesColdEventLogSegment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 	bc.ChainDB().SetEventLogReader(mgr)
 	if err := rawdb.DeleteTransactionInfosByBlock(bc.db, 1); err != nil {
 		t.Fatalf("DeleteTransactionInfosByBlock block1: %v", err)
@@ -2373,6 +2374,7 @@ func TestTronBackendGetLogsHybridColdPrefixAndHotTail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 	bc.ChainDB().SetEventLogReader(mgr)
 
 	// Delete hot receipts for blocks 1..2 so a pure hot fallback would miss them!
@@ -2581,6 +2583,7 @@ func TestTronBackend_GetLogsUsesColdEventLogSegmentWithIncompleteHotTransactionI
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 	bc.ChainDB().SetEventLogReader(mgr)
 	if err := rawdb.WriteTransactionInfosByBlock(bc.db, 1, nil); err != nil {
 		t.Fatalf("WriteTransactionInfosByBlock incomplete block1: %v", err)
@@ -2636,6 +2639,7 @@ func TestTronBackend_GetLogsBlockHashUsesColdEventLogSegment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 	bc.ChainDB().SetEventLogReader(mgr)
 	if err := rawdb.DeleteTransactionInfosByBlock(bc.db, 1); err != nil {
 		t.Fatalf("DeleteTransactionInfosByBlock block1: %v", err)
@@ -2751,6 +2755,7 @@ func TestTronBackend_GetLogsBlockHashUsesColdChainIndexAndEventLogSegment(t *tes
 	}
 
 	bc.ChainDB().SetChainIndexReader(mgr)
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 	bc.ChainDB().SetEventLogReader(mgr)
 	blockHash := block1.Hash()
 	backend := &TronBackend{chain: bc}
@@ -2806,17 +2811,22 @@ func TestTronBackend_GetLogsUsesColdEventLogIndexForFilteredCoverage(t *testing.
 	if err != nil {
 		t.Fatalf("BuildEventLogSegmentFromChain 2: %v", err)
 	}
-	indexRef, err := statesnapshots.BuildEventLogIndexSegmentFromEventLogSegments(dir, []statesnapshots.SegmentRef{ref1, ref2}, "")
+	indexRef1, err := statesnapshots.BuildEventLogIndexSegmentFromEventLogSegments(dir, []statesnapshots.SegmentRef{ref1}, "")
 	if err != nil {
-		t.Fatalf("BuildEventLogIndexSegmentFromEventLogSegments: %v", err)
+		t.Fatalf("BuildEventLogIndexSegmentFromEventLogSegments 1: %v", err)
 	}
-	if err := statesnapshots.PublishManifest(dir, statesnapshots.NewManifest(0, 0, []statesnapshots.SegmentRef{ref1, ref2, indexRef})); err != nil {
+	indexRef2, err := statesnapshots.BuildEventLogIndexSegmentFromEventLogSegments(dir, []statesnapshots.SegmentRef{ref2}, "")
+	if err != nil {
+		t.Fatalf("BuildEventLogIndexSegmentFromEventLogSegments 2: %v", err)
+	}
+	if err := statesnapshots.PublishManifest(dir, statesnapshots.NewManifest(0, 0, []statesnapshots.SegmentRef{ref1, ref2, indexRef1, indexRef2})); err != nil {
 		t.Fatalf("PublishManifest: %v", err)
 	}
 	mgr, err := statesnapshots.OpenManager(dir)
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 	bc.ChainDB().SetEventLogReader(mgr)
 	if err := rawdb.DeleteTransactionInfosByBlock(bc.db, 1); err != nil {
 		t.Fatalf("DeleteTransactionInfosByBlock block1: %v", err)
@@ -2911,6 +2921,7 @@ func TestTronBackend_GetLogsColdEventLogIndexMatchesTopicPositionOR(t *testing.T
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 	bc.ChainDB().SetEventLogReader(mgr)
 	if err := rawdb.DeleteTransactionInfosByBlock(bc.db, block1.Number()); err != nil {
 		t.Fatalf("DeleteTransactionInfosByBlock block1: %v", err)
@@ -3258,6 +3269,7 @@ func TestTronBackend_GetLogsRejectsCorruptColdEventLogIndex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 	bc.ChainDB().SetEventLogReader(mgr)
 	if err := rawdb.DeleteTransactionInfosByBlock(bc.db, 1); err != nil {
 		t.Fatalf("DeleteTransactionInfosByBlock block1: %v", err)
@@ -3318,17 +3330,22 @@ func TestJSONRPCGetLogsUsesColdEventLogIndex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildEventLogSegmentFromChain 2: %v", err)
 	}
-	indexRef, err := statesnapshots.BuildEventLogIndexSegmentFromEventLogSegments(dir, []statesnapshots.SegmentRef{ref1, ref2}, "")
+	indexRef1, err := statesnapshots.BuildEventLogIndexSegmentFromEventLogSegments(dir, []statesnapshots.SegmentRef{ref1}, "")
 	if err != nil {
-		t.Fatalf("BuildEventLogIndexSegmentFromEventLogSegments: %v", err)
+		t.Fatalf("BuildEventLogIndexSegmentFromEventLogSegments 1: %v", err)
 	}
-	if err := statesnapshots.PublishManifest(dir, statesnapshots.NewManifest(0, 0, []statesnapshots.SegmentRef{ref1, ref2, indexRef})); err != nil {
+	indexRef2, err := statesnapshots.BuildEventLogIndexSegmentFromEventLogSegments(dir, []statesnapshots.SegmentRef{ref2}, "")
+	if err != nil {
+		t.Fatalf("BuildEventLogIndexSegmentFromEventLogSegments 2: %v", err)
+	}
+	if err := statesnapshots.PublishManifest(dir, statesnapshots.NewManifest(0, 0, []statesnapshots.SegmentRef{ref1, ref2, indexRef1, indexRef2})); err != nil {
 		t.Fatalf("PublishManifest: %v", err)
 	}
 	mgr, err := statesnapshots.OpenManager(dir)
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 	bc.ChainDB().SetEventLogReader(mgr)
 	if err := rawdb.DeleteTransactionInfosByBlock(bc.db, 1); err != nil {
 		t.Fatalf("DeleteTransactionInfosByBlock block1: %v", err)
@@ -3488,17 +3505,22 @@ func TestJSONRPCGetLogsColdEventLogIndexParsesComplexFilter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildEventLogSegmentFromChain 2: %v", err)
 	}
-	indexRef, err := statesnapshots.BuildEventLogIndexSegmentFromEventLogSegments(dir, []statesnapshots.SegmentRef{ref1, ref2}, "")
+	indexRef1, err := statesnapshots.BuildEventLogIndexSegmentFromEventLogSegments(dir, []statesnapshots.SegmentRef{ref1}, "")
 	if err != nil {
-		t.Fatalf("BuildEventLogIndexSegmentFromEventLogSegments: %v", err)
+		t.Fatalf("BuildEventLogIndexSegmentFromEventLogSegments 1: %v", err)
 	}
-	if err := statesnapshots.PublishManifest(dir, statesnapshots.NewManifest(0, 0, []statesnapshots.SegmentRef{ref1, ref2, indexRef})); err != nil {
+	indexRef2, err := statesnapshots.BuildEventLogIndexSegmentFromEventLogSegments(dir, []statesnapshots.SegmentRef{ref2}, "")
+	if err != nil {
+		t.Fatalf("BuildEventLogIndexSegmentFromEventLogSegments 2: %v", err)
+	}
+	if err := statesnapshots.PublishManifest(dir, statesnapshots.NewManifest(0, 0, []statesnapshots.SegmentRef{ref1, ref2, indexRef1, indexRef2})); err != nil {
 		t.Fatalf("PublishManifest: %v", err)
 	}
 	mgr, err := statesnapshots.OpenManager(dir)
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 	bc.ChainDB().SetEventLogReader(mgr)
 	if err := rawdb.DeleteTransactionInfosByBlock(bc.db, block1.Number()); err != nil {
 		t.Fatalf("DeleteTransactionInfosByBlock block1: %v", err)
