@@ -58,6 +58,11 @@ type V2MigrationOptions struct {
 	TransactionIndexPrefixBits     uint32
 	TransactionIndexETLTempDir     string
 	TransactionIndexETLBufferBytes int
+	// AllowRestoreAlignmentBridge permits publishing one verified bridge segment
+	// [start, start+SegmentBlocks) from an unaligned snapshot-restored head to
+	// the next configured segment boundary (requires MaxSegments == 1 and
+	// SourceHead == start + SegmentBlocks).
+	AllowRestoreAlignmentBridge bool
 	// BeforeTransactionIndexPublish is an optional prerequisite hook running
 	// after the V2 manifest is durable and before the tx-index manifest is published.
 	BeforeTransactionIndexPublish func() error
@@ -326,9 +331,17 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 		return result, fmt.Errorf("ancient V2: direct source head %d must exceed coverage %d", head, start)
 	}
 	result.Head = head
-	target := head / options.SegmentBlocks * options.SegmentBlocks
-	if start > target || start%options.SegmentBlocks != 0 {
-		return result, fmt.Errorf("ancient V2 coverage %d is not aligned to target %d", start, target)
+	var target uint64
+	if options.AllowRestoreAlignmentBridge {
+		if options.MaxSegments != 1 || head < start || head-start != options.SegmentBlocks {
+			return result, fmt.Errorf("ancient V2: restore alignment bridge requires exact single segment [%d,%d), got head=%d maxSegments=%d", start, start+options.SegmentBlocks, head, options.MaxSegments)
+		}
+		target = head
+	} else {
+		target = head / options.SegmentBlocks * options.SegmentBlocks
+		if start > target || start%options.SegmentBlocks != 0 {
+			return result, fmt.Errorf("ancient V2 coverage %d is not aligned to target %d", start, target)
+		}
 	}
 	base := filepath.Join(f.datadir, "v2")
 	if f.v2OrphanTempsDirty.Load() {
@@ -798,15 +811,24 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 				f.v2Migrate.Unlock()
 				v2MigrateLocked = false
 			}
+			if tailLocked {
+				f.tailMutation.Unlock()
+				tailLocked = false
+			}
 			options.Progress(progress)
+			f.tailMutation.Lock()
+			tailLocked = true
 			f.v2Migrate.Lock()
 			v2MigrateLocked = true
 			f.writeLock.Lock()
 			writeLocked = true
+			if f.closed.Load() {
+				return result, errClosed
+			}
 			if err := f.withRecoveryCheckReadLock(writeLocked, nil); err != nil {
 				return result, err
 			}
-			if f.hasUnresolvedV2Publication() || !f.canAppendV2DirectLocked(start) {
+			if f.mutationGeneration.Load() != generation || f.hasUnresolvedV2Publication() || !f.canAppendV2DirectLocked(start) {
 				return result, errV2LayoutChanged
 			}
 			generation = f.mutationGeneration.Load()

@@ -2355,27 +2355,44 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 		return 0, nil
 	}
 	// The freezer pass works in half-open [freezeFromN, capExclusive). A
-	// fresh/direct V2 store leaves an incomplete segment in canonical Pebble
-	// and publishes exactly one complete segment, avoiding any V1 copy. Legacy
-	// stores retain the bounded V1 path until their suffix is fully reclaimed.
+	// direct V2 store leaves an incomplete segment in canonical Pebble and
+	// publishes exactly one complete immutable V2 segment per pass. Non-direct
+	// configurations use the bounded ModifyAncients V2 batch path.
 	capExclusive := freezeTo + 1
 	directV2 := directLayout && r.cfg.V2Enabled && r.cfg.DirectV2
 	if directV2 && r.cfg.V2PromotionAllowed != nil && !r.cfg.V2PromotionAllowed() {
 		return 0, nil
 	}
-	var directLease *directV2Lease
+	var (
+		directLease                *directV2Lease
+		restoreAlignmentBridge     bool
+		restoreAlignmentFrameBlock uint32
+	)
 	if directV2 {
 		if err := rawdbfreezer.ValidateV2DirectSegmentDimensions(freezeFromN, r.cfg.V2SegmentBlocks, r.cfg.V2FrameBlocks); err != nil {
 			return 0, fmt.Errorf("freezer: invalid direct V2 segment dimensions: %w", err)
 		}
 		if freezeFromN%r.cfg.V2SegmentBlocks != 0 {
-			return 0, fmt.Errorf("freezer: direct V2 head %d is not aligned to V2SegmentBlocks %d", freezeFromN, r.cfg.V2SegmentBlocks)
+			bridgeEnd, bridgeFrameBlocks, authorized, bridgeErr := r.authorizedRestoreAlignmentTarget(freezeFromN)
+			if bridgeErr != nil {
+				return 0, bridgeErr
+			}
+			if !authorized {
+				return 0, fmt.Errorf("freezer: direct V2 head %d is not aligned to V2SegmentBlocks %d", freezeFromN, r.cfg.V2SegmentBlocks)
+			}
+			if capExclusive < bridgeEnd {
+				return 0, nil
+			}
+			capExclusive = bridgeEnd
+			restoreAlignmentBridge = true
+			restoreAlignmentFrameBlock = bridgeFrameBlocks
+		} else {
+			if capExclusive-freezeFromN < r.cfg.V2SegmentBlocks {
+				return 0, nil
+			}
+			capExclusive = freezeFromN + r.cfg.V2SegmentBlocks
 		}
-		if capExclusive-freezeFromN < r.cfg.V2SegmentBlocks {
-			return 0, nil
-		}
-		capExclusive = freezeFromN + r.cfg.V2SegmentBlocks
-		if r.blockExpiryEnabled() {
+		if r.blockExpiryEnabled() && !restoreAlignmentBridge {
 			expireTarget, expTargetErr := r.computeBlockExpiryTarget(uint64(solid), freezeTo)
 			if expTargetErr != nil {
 				r.blockExpiryErrors.Add(1)
@@ -2468,8 +2485,8 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 	}
 	deferDirectTransactionIndexIfSyncActive()
 
-	// Phase 1: publish one complete segment directly when possible. The V1
-	// fallback remains for upgraded stores with an existing mutable suffix.
+	// Phase 1: publish one complete segment directly when DirectV2 is enabled,
+	// or use the bounded ModifyAncients V2 batch path for non-direct configs.
 	if directV2 {
 		appendCtx := r.pauseCtx
 		stopWatch := func() {}
@@ -2477,7 +2494,7 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 			appendCtx, stopWatch = r.contextWithSyncActiveCancellation()
 		}
 		var appendErr error
-		blockHashes, stateRootDeleteMask, preservedUnverifiedSR, appendErr = r.appendDirectV2SegmentWithStateRoots(appendCtx, directAppender, freezeFromN, capExclusive, r.cfg.ExternalizeV2ReceiptLogs, buildDirectTransactionIndex, directV2PreparationWorkers(), directLease.hooks())
+		blockHashes, stateRootDeleteMask, preservedUnverifiedSR, appendErr = r.appendDirectV2SegmentWithStateRootsOpts(appendCtx, directAppender, freezeFromN, capExclusive, r.cfg.ExternalizeV2ReceiptLogs, buildDirectTransactionIndex, directV2PreparationWorkers(), restoreAlignmentBridge, restoreAlignmentFrameBlock, directLease.hooks())
 		stopWatch()
 		if syncActivationDeferred(appendCtx, appendErr) {
 			buildDirectTransactionIndex = false
@@ -2491,7 +2508,7 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 			if acquireErr := directLease.ensure(r.pauseCtx); acquireErr != nil {
 				return 0, acquireErr
 			}
-			blockHashes, stateRootDeleteMask, preservedUnverifiedSR, appendErr = r.appendDirectV2SegmentWithStateRoots(r.pauseCtx, directAppender, freezeFromN, capExclusive, r.cfg.ExternalizeV2ReceiptLogs, false, directV2PreparationWorkers(), directLease.hooks())
+			blockHashes, stateRootDeleteMask, preservedUnverifiedSR, appendErr = r.appendDirectV2SegmentWithStateRootsOpts(r.pauseCtx, directAppender, freezeFromN, capExclusive, r.cfg.ExternalizeV2ReceiptLogs, false, directV2PreparationWorkers(), restoreAlignmentBridge, restoreAlignmentFrameBlock, directLease.hooks())
 		}
 		if appendErr != nil {
 			return 0, appendErr
@@ -2636,6 +2653,11 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 	}
 	stageAdvanced = stageAdvanced || advanced
 	if directV2 {
+		if restoreAlignmentBridge {
+			if err := rawdb.DeleteAncientRestoreAlignmentBoundary(r.chain.DB()); err != nil {
+				return 0, err
+			}
+		}
 		if !preservedUnverifiedSR {
 			if err := r.fastForwardDirectStateRootPruneStage(freezeFromN, frozenHi); err != nil {
 				return 0, err
@@ -2740,11 +2762,60 @@ func (r *Runner) appendDirectV2SegmentWithWorkers(ctx context.Context, appender 
 	return hashes, err
 }
 
+func gcdFrameBlocks(count uint64, preferred uint32) uint32 {
+	if preferred == 0 {
+		preferred = defaultV2FrameBlocks
+	}
+	a := count
+	b := uint64(preferred)
+	for b != 0 {
+		a, b = b, a%b
+	}
+	if a == 0 {
+		return 1
+	}
+	return uint32(a)
+}
+
+func (r *Runner) authorizedRestoreAlignmentTarget(freezeFromN uint64) (bridgeEnd uint64, frameBlocks uint32, authorized bool, err error) {
+	if r.cfg.V2SegmentBlocks == 0 || freezeFromN == 0 || freezeFromN%r.cfg.V2SegmentBlocks == 0 {
+		return 0, 0, false, nil
+	}
+	boundaryHead, anchorBlock, anchorHash, ok, err := rawdb.ReadAncientRestoreAlignmentBoundary(r.chain.DB())
+	if err != nil || !ok || boundaryHead != freezeFromN {
+		return 0, 0, false, err
+	}
+	gotHash, hasHash, err := r.chain.ReadBlockHashByNumberStrict(anchorBlock)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("freezer: verify restore alignment anchor block %d: %w", anchorBlock, err)
+	}
+	if !hasHash || gotHash != anchorHash {
+		return 0, 0, false, nil
+	}
+	rem := freezeFromN % r.cfg.V2SegmentBlocks
+	count := r.cfg.V2SegmentBlocks - rem
+	if count == 0 || count > ^uint64(0)-freezeFromN {
+		return 0, 0, false, nil
+	}
+	fb := gcdFrameBlocks(count, r.cfg.V2FrameBlocks)
+	if err := rawdbfreezer.ValidateV2DirectSegmentDimensions(freezeFromN, count, fb); err != nil {
+		return 0, 0, false, err
+	}
+	return freezeFromN + count, fb, true, nil
+}
+
 func (r *Runner) appendDirectV2SegmentWithStateRoots(ctx context.Context, appender V2DirectAppender, start, end uint64, externalizeReceiptLogs, buildTransactionIndex bool, workers int, cooperative ...*rawdbfreezer.V2CooperativeYield) ([]tcommon.Hash, []bool, bool, error) {
+	return r.appendDirectV2SegmentWithStateRootsOpts(ctx, appender, start, end, externalizeReceiptLogs, buildTransactionIndex, workers, false, r.cfg.V2FrameBlocks, cooperative...)
+}
+
+func (r *Runner) appendDirectV2SegmentWithStateRootsOpts(ctx context.Context, appender V2DirectAppender, start, end uint64, externalizeReceiptLogs, buildTransactionIndex bool, workers int, allowRestoreBridge bool, frameBlocks uint32, cooperative ...*rawdbfreezer.V2CooperativeYield) ([]tcommon.Hash, []bool, bool, error) {
 	if appender == nil || end <= start {
 		return nil, nil, false, errors.New("freezer: invalid direct V2 segment")
 	}
-	if err := rawdbfreezer.ValidateV2DirectSegmentDimensions(start, end-start, r.cfg.V2FrameBlocks); err != nil {
+	if frameBlocks == 0 {
+		frameBlocks = r.cfg.V2FrameBlocks
+	}
+	if err := rawdbfreezer.ValidateV2DirectSegmentDimensions(start, end-start, frameBlocks); err != nil {
 		return nil, nil, false, fmt.Errorf("freezer: invalid direct V2 segment dimensions: %w", err)
 	}
 	if ctx == nil {
@@ -2812,17 +2883,18 @@ func (r *Runner) appendDirectV2SegmentWithStateRoots(ctx context.Context, append
 	}
 	transform := directV2Transform(ctx, start, hashes, externalizeReceiptLogs)
 	options := rawdbfreezer.V2MigrationOptions{
-		Tables:                     []string{rawdbAncientBlocks, rawdbAncientTxInfos, rawdbAncientStateRoots},
-		SegmentBlocks:              end - start,
-		FrameBlocks:                r.cfg.V2FrameBlocks,
-		MaxSegments:                1,
-		Online:                     true,
-		Context:                    ctx,
-		Source:                     readSource,
-		SourceHead:                 end,
-		Transform:                  transform,
-		PreparationWorkers:         workers,
-		TransactionIndexPrefixBits: r.cfg.TransactionIndexPrefixBits,
+		Tables:                      []string{rawdbAncientBlocks, rawdbAncientTxInfos, rawdbAncientStateRoots},
+		SegmentBlocks:               end - start,
+		FrameBlocks:                 frameBlocks,
+		MaxSegments:                 1,
+		Online:                      true,
+		Context:                     ctx,
+		Source:                      readSource,
+		SourceHead:                  end,
+		Transform:                   transform,
+		PreparationWorkers:          workers,
+		TransactionIndexPrefixBits:  r.cfg.TransactionIndexPrefixBits,
+		AllowRestoreAlignmentBridge: allowRestoreBridge,
 	}
 	if len(cooperative) > 0 {
 		options.CooperativeYield = cooperative[0]

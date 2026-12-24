@@ -745,6 +745,8 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 	var freezerResult *statesnapshots.RestoreVerifiedChainFreezerResult
 	var canonicalBoundary *statesnapshots.RestoreCanonicalBoundaryResult
 	var genesisStateRoot common.Hash
+	var restoreAlignHead, restoreAlignAnchor uint64
+	var restoreAlignHash common.Hash
 	restoreOpts.BeforePublish = func(staged ethdb.KeyValueStore, manifest *statesnapshots.Manifest) error {
 		var cutBlock uint64
 		if head, ok, headErr := rawdb.ReadStateCommitmentHead(staged); headErr != nil {
@@ -816,6 +818,23 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 			}
 			genesisStateRoot = common.BytesToHash(value)
 		}
+		if ancientHead, err := ancientStore.Ancients(); err != nil {
+			return err
+		} else if ancientHead > 0 {
+			anchorBlock := ancientHead - 1
+			if freezerResult != nil && freezerResult.Windowed {
+				anchorBlock = ancientHead
+			}
+			anchorBlk, ok, err := rawdb.ReadBlockStrict(chain, anchorBlock)
+			if err != nil {
+				return fmt.Errorf("read restored ancient alignment anchor block %d: %w", anchorBlock, err)
+			}
+			if ok && anchorBlk != nil {
+				restoreAlignHead = ancientHead
+				restoreAlignAnchor = anchorBlock
+				restoreAlignHash = anchorBlk.Hash()
+			}
+		}
 		return nil
 	}
 	restoreOpts.FinalMetadata = func(writer ethdb.KeyValueWriter, head rawdb.StateCommitmentHead) error {
@@ -824,6 +843,11 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 			return err
 		}
 		rawdb.WriteGenesisStateRoot(guarded, genesisStateRoot)
+		if restoreAlignHead > 0 && restoreAlignHash != (common.Hash{}) {
+			if err := rawdb.WriteAncientRestoreAlignmentBoundary(guarded, restoreAlignHead, restoreAlignAnchor, restoreAlignHash); err != nil {
+				return err
+			}
+		}
 		recipe, err := json.Marshal(genesis)
 		if err != nil {
 			return err

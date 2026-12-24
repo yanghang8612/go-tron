@@ -28,6 +28,54 @@ import (
 	"github.com/tronprotocol/go-tron/core/types"
 )
 
+// WriteAncientRestoreAlignmentBoundary records a verified snapshot-restored
+// ancient head and canonical anchor block so DirectV2 freezing may bridge a
+// single partial segment up to the next configured V2SegmentBlocks boundary.
+func WriteAncientRestoreAlignmentBoundary(db ethdb.KeyValueWriter, head, anchorBlock uint64, anchorHash common.Hash) error {
+	if db == nil {
+		return errors.New("rawdb: nil database during write ancient restore alignment boundary")
+	}
+	if head == 0 || anchorHash == (common.Hash{}) {
+		return errors.New("rawdb: invalid ancient restore alignment boundary")
+	}
+	var raw [16 + common.HashLength]byte
+	binary.BigEndian.PutUint64(raw[0:8], head)
+	binary.BigEndian.PutUint64(raw[8:16], anchorBlock)
+	copy(raw[16:], anchorHash.Bytes())
+	return db.Put(ancientRestoreAlignmentBoundaryKey, raw[:])
+}
+
+// ReadAncientRestoreAlignmentBoundary returns the verified snapshot-restored
+// ancient alignment boundary if present.
+func ReadAncientRestoreAlignmentBoundary(db ethdb.KeyValueReader) (head, anchorBlock uint64, anchorHash common.Hash, ok bool, err error) {
+	if db == nil {
+		return 0, 0, common.Hash{}, false, errors.New("rawdb: nil database during read ancient restore alignment boundary")
+	}
+	data, present, err := readPresentValue(db, ancientRestoreAlignmentBoundaryKey, "ancient restore alignment boundary")
+	if err != nil || !present {
+		return 0, 0, common.Hash{}, false, err
+	}
+	if len(data) != 16+common.HashLength {
+		return 0, 0, common.Hash{}, false, fmt.Errorf("rawdb: malformed ancient restore alignment boundary length %d", len(data))
+	}
+	head = binary.BigEndian.Uint64(data[0:8])
+	anchorBlock = binary.BigEndian.Uint64(data[8:16])
+	anchorHash = common.BytesToHash(data[16:])
+	if head == 0 || anchorHash == (common.Hash{}) {
+		return 0, 0, common.Hash{}, false, errors.New("rawdb: malformed zero ancient restore alignment boundary")
+	}
+	return head, anchorBlock, anchorHash, true, nil
+}
+
+// DeleteAncientRestoreAlignmentBoundary clears the one-time snapshot restore
+// alignment authorization after the bridge segment is durably published.
+func DeleteAncientRestoreAlignmentBoundary(db ethdb.KeyValueWriter) error {
+	if db == nil {
+		return errors.New("rawdb: nil database during delete ancient restore alignment boundary")
+	}
+	return db.Delete(ancientRestoreAlignmentBoundaryKey)
+}
+
 // ReadBlockRaw returns the marshalled `corepb.Block` bytes stored under
 // `b-<num>` in Pebble, or nil if no row exists. The freezer pass calls
 // this on every block in the freeze range and forwards the bytes to

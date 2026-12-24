@@ -71,6 +71,10 @@ type StateChangePostingPruneChunkResult struct {
 	// by DeleteRange when V4RangeDeletes > 0.
 	V4DeletedStartEpoch uint64
 	V4DeletedEndEpoch   uint64
+	// Half-open epoch range [V4PointStartEpoch, V4PointEndEpoch) containing
+	// point-deleted v4 posting rows when RowsDeleted > 0.
+	V4PointStartEpoch uint64
+	V4PointEndEpoch   uint64
 	// Durations include attempted work on errors. Scan includes iterator
 	// creation/release and batch construction; Write measures batch.Write only.
 	// Neither is a latency bound or a count of device I/O.
@@ -134,6 +138,8 @@ func PruneStaleStateChangePostingChunkContext(ctx context.Context, db ethdb.KeyV
 	}()
 	nextCursor := bytes.Clone(resumeKeyExclusive)
 	var deletedRows, deletedBytes uint64
+	var pointHasEpoch bool
+	var pointMinEpoch, pointMaxEpoch uint64
 	var v4EpochsDropped, v4RangeDeletes uint64
 	var v4DeletedStartEpoch, v4DeletedEndEpoch uint64
 	var complete, stoppedByBudget bool
@@ -249,6 +255,18 @@ func PruneStaleStateChangePostingChunkContext(ctx context.Context, db ethdb.KeyV
 						}
 						deletedRows++
 						deletedBytes += rowBytes
+						if !pointHasEpoch {
+							pointHasEpoch = true
+							pointMinEpoch = epoch
+							pointMaxEpoch = epoch
+						} else {
+							if epoch < pointMinEpoch {
+								pointMinEpoch = epoch
+							}
+							if epoch > pointMaxEpoch {
+								pointMaxEpoch = epoch
+							}
+						}
 					} else if limits.LiveFilter != nil {
 						limits.LiveFilter.AddHash(hash)
 					}
@@ -294,5 +312,9 @@ func PruneStaleStateChangePostingChunkContext(ctx context.Context, db ethdb.KeyV
 	result.V4RangeDeletes = v4RangeDeletes
 	result.V4DeletedStartEpoch = v4DeletedStartEpoch
 	result.V4DeletedEndEpoch = v4DeletedEndEpoch
+	if pointHasEpoch && pointMaxEpoch < ^uint64(0) {
+		result.V4PointStartEpoch = pointMinEpoch
+		result.V4PointEndEpoch = pointMaxEpoch + 1
+	}
 	return result, nil
 }

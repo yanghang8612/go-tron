@@ -652,6 +652,13 @@ var (
 	// stateMuHashCommitmentHeadKey is the sole current complete accumulator.
 	stateMuHashCommitmentHeadKey = []byte("state-muhash3072-head-v1")
 
+	// ancientRestoreAlignmentBoundaryKey persists the verified unaligned ancient
+	// head created by a snapshot restore so the background DirectV2 freezer can
+	// publish a single bridge segment up to the next configured V2SegmentBlocks
+	// boundary without weakening ordinary alignment checks.
+	// Value: restoredHead u64 BE || anchorBlock u64 BE || anchorHash 32B
+	ancientRestoreAlignmentBoundaryKey = []byte("ancient-restore-alignment-v1")
+
 	// stateKVGenerationPrefix stores the latest physical generation observed
 	// for an account. It lets a later recreate pick generation+1 without
 	// scanning or deleting old latest rows from prior incarnations.

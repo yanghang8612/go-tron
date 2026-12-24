@@ -403,21 +403,48 @@ func postingCompactSlicesForFamiliesWithV4(families uint8, v4Slices []rawdb.Phys
 }
 
 func v4CompactSlicesForResult(res rawdb.StateChangePostingPruneChunkResult, fallbackEndEpoch uint64) (slices []rawdb.PhysicalSpaceRange, fullFallback bool) {
-	if res.V4RangeDeletes == 0 {
+	if res.V4RangeDeletes == 0 && res.RowsDeleted == 0 {
 		return nil, false
 	}
-	if res.V4DeletedEndEpoch > res.V4DeletedStartEpoch {
-		perEpoch, err := rawdb.StateHistoryPostingV4EpochCompactSlices(res.V4DeletedStartEpoch, res.V4DeletedEndEpoch)
-		if err == nil && len(perEpoch) > 0 {
-			return perEpoch, false
+	var merged []rawdb.PhysicalSpaceRange
+	if res.V4RangeDeletes > 0 {
+		if res.V4DeletedEndEpoch > res.V4DeletedStartEpoch {
+			perEpoch, err := rawdb.StateHistoryPostingV4EpochCompactSlices(res.V4DeletedStartEpoch, res.V4DeletedEndEpoch)
+			if err != nil || len(perEpoch) == 0 {
+				return nil, true
+			}
+			merged = coalesceV4CompactSlices(merged, perEpoch)
+		} else if fallbackEndEpoch > 0 {
+			bounded, err := rawdb.StateHistoryPostingV4EpochCompactSlice(0, fallbackEndEpoch)
+			if err != nil {
+				return nil, true
+			}
+			merged = coalesceV4CompactSlices(merged, []rawdb.PhysicalSpaceRange{bounded})
+		} else {
+			return nil, true
 		}
 	}
-	if fallbackEndEpoch > 0 {
-		if bounded, err := rawdb.StateHistoryPostingV4EpochCompactSlice(0, fallbackEndEpoch); err == nil {
-			return []rawdb.PhysicalSpaceRange{bounded}, false
+	if res.RowsDeleted > 0 {
+		if res.V4PointEndEpoch > res.V4PointStartEpoch {
+			perEpoch, err := rawdb.StateHistoryPostingV4EpochCompactSlices(res.V4PointStartEpoch, res.V4PointEndEpoch)
+			if err != nil || len(perEpoch) == 0 {
+				return nil, true
+			}
+			merged = coalesceV4CompactSlices(merged, perEpoch)
+		} else if fallbackEndEpoch > 0 {
+			bounded, err := rawdb.StateHistoryPostingV4EpochCompactSlice(0, fallbackEndEpoch)
+			if err != nil {
+				return nil, true
+			}
+			merged = coalesceV4CompactSlices(merged, []rawdb.PhysicalSpaceRange{bounded})
+		} else {
+			return nil, true
 		}
 	}
-	return nil, true
+	if len(merged) == 0 {
+		return nil, true
+	}
+	return merged, false
 }
 
 func compactSliceCovers(outer, inner rawdb.PhysicalSpaceRange) bool {
@@ -494,7 +521,7 @@ func coalesceV4CompactSlices(groups ...[]rawdb.PhysicalSpaceRange) []rawdb.Physi
 }
 
 func (w *PostingPruneWorker) recordSweepV4Result(res rawdb.StateChangePostingPruneChunkResult, fallbackEndEpoch uint64) {
-	if res.V4RangeDeletes == 0 {
+	if res.V4RangeDeletes == 0 && res.RowsDeleted == 0 {
 		return
 	}
 	slices, full := v4CompactSlicesForResult(res, fallbackEndEpoch)

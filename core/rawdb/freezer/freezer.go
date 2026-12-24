@@ -252,7 +252,7 @@ func validateNoNonEmptyLegacyV1Tables(cleanDir string) error {
 		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 			return fmt.Errorf("freezer file %s must be a regular file (mode %v)", name, fi.Mode())
 		}
-		if isIdx && fi.Size() > legacyV1IndexHeader {
+		if isIdx && fi.Size() != 0 && fi.Size() != legacyV1IndexHeader {
 			return fmt.Errorf("legacy ancient V1 index %s (%d bytes) is no longer supported; migrate to V2 with archive/pre-v1-legacy-cleanup first", name, fi.Size())
 		}
 		if isDat && fi.Size() > 0 {
@@ -1930,6 +1930,9 @@ func (f *Freezer) Ancients() (uint64, error) {
 
 // AncientCount returns the number of items stored in the named table.
 func (f *Freezer) AncientCount(kind string) (uint64, error) {
+	if f.closed.Load() {
+		return 0, errClosed
+	}
 	if err := f.checkRecoveryErr(); err != nil {
 		return 0, err
 	}
@@ -1937,6 +1940,10 @@ func (f *Freezer) AncientCount(kind string) (uint64, error) {
 		return 0, errUnknownTable
 	}
 	f.v2Mu.RLock()
+	if f.closed.Load() {
+		f.v2Mu.RUnlock()
+		return 0, errClosed
+	}
 	var coverage uint64
 	if f.v2 != nil && (f.v2.coverage == f.v2.tail || len(f.v2.segments[kind]) > 0) {
 		coverage = f.v2.coverage
@@ -2013,7 +2020,7 @@ func (f *Freezer) V2Coverage() uint64 {
 // CanAppendV2Direct reports whether start matches the current immutable V2
 // coverage and logical head.
 func (f *Freezer) CanAppendV2Direct(start uint64) bool {
-	if f == nil || f.readonly {
+	if f == nil || f.readonly || f.closed.Load() {
 		return false
 	}
 	f.writeLock.RLock()
@@ -2024,7 +2031,7 @@ func (f *Freezer) CanAppendV2Direct(start uint64) bool {
 // TryDirectV2AppendStatus observes the direct-append layout without waiting for
 // a running migration.
 func (f *Freezer) TryDirectV2AppendStatus() (coverage uint64, canAppend, observed bool) {
-	if f == nil || f.readonly {
+	if f == nil || f.readonly || f.closed.Load() {
 		return 0, false, true
 	}
 	if !f.writeLock.TryRLock() {
@@ -2035,6 +2042,9 @@ func (f *Freezer) TryDirectV2AppendStatus() (coverage uint64, canAppend, observe
 		return 0, false, false
 	}
 	defer f.v2Mu.RUnlock()
+	if f.closed.Load() {
+		return 0, false, true
+	}
 	if f.v2 != nil {
 		coverage = f.v2.coverage
 	}
@@ -2046,7 +2056,7 @@ func (f *Freezer) canAppendV2DirectLocked(start uint64) bool {
 }
 
 func (f *Freezer) canAppendV2DirectWithCoverageLocked(start, coverage uint64) bool {
-	if f.checkRecoveryErr() != nil {
+	if f.closed.Load() || f.checkRecoveryErr() != nil {
 		return false
 	}
 	return f.head.Load() == start && coverage == start
@@ -2193,7 +2203,10 @@ func (f *Freezer) ModifyAncients(fn func(AncientWriteOp) error) (writeSize int64
 			f.recordDurableV2Coverage(diskCov)
 		}
 		if durableCov > curHead {
-			return 0, fmt.Errorf("unresolved ancient V2 publication through %d blocks append at head %d", durableCov, curHead)
+			return 0, fmt.Errorf("unresolved ancient V2 publication (%w) through %d blocks append at head %d", ErrUnresolvedV2Publication, durableCov, curHead)
+		}
+		if installedTail := f.V2Tail(); diskTail > installedTail {
+			return 0, fmt.Errorf("unresolved ancient V2 publication (%w): tail %d exceeds installed tail %d", ErrUnresolvedV2Publication, diskTail, installedTail)
 		}
 		if durableCov <= f.V2Coverage() && diskTail <= f.V2Tail() {
 			f.clearPendingV2Publication()
