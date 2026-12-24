@@ -18,6 +18,11 @@ const (
 	filterGCInterval                = 30 * time.Second
 	defaultMaxFilters               = 1000
 	defaultMaxPendingItemsPerFilter = 10000
+
+	// DefaultMaxFilters is the default maximum number of concurrent poll filters.
+	DefaultMaxFilters = defaultMaxFilters
+	// DefaultMaxFilterItems is the default maximum buffered items per poll filter.
+	DefaultMaxFilterItems = defaultMaxPendingItemsPerFilter
 )
 
 type limitExceededRPCError struct {

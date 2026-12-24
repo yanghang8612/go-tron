@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/vm/tracers"
 )
 
@@ -26,11 +27,12 @@ func NewDebugAPI(backend Backend) *DebugAPI {
 }
 
 // TraceCall serves debug_traceCall: a read-only traced execution. 'to' is
-// required. The optional block tag (default "latest") selects head vs an
-// archive block; config selects the tracer and struct-log toggles (the geth
-// TraceConfig shape). A revert is reported through the tracer result, not as a
-// JSON-RPC error.
-func (d *DebugAPI) TraceCall(ctx context.Context, tx callArgs, block *string, config *tracers.TraceConfig) (interface{}, error) {
+// required. The optional EIP-1898 block selector (default "latest", supporting
+// string tags/hex numbers or {"blockNumber":...} / {"blockHash":...} objects)
+// selects head vs an archive block; config selects the tracer and struct-log
+// toggles (the geth TraceConfig shape). A revert is reported through the tracer
+// result, not as a JSON-RPC error.
+func (d *DebugAPI) TraceCall(ctx context.Context, tx callArgs, block *blockNumberOrHashArg, config *tracers.TraceConfig) (interface{}, error) {
 	if tx.To == "" {
 		return nil, fmt.Errorf("debug_traceCall: 'to' required")
 	}
@@ -58,7 +60,19 @@ func (d *DebugAPI) TraceCall(ctx context.Context, tx callArgs, block *string, co
 	if err != nil {
 		return nil, err
 	}
-	return d.backend.TraceCallContext(ctx, from, &to, callData, val, blockNumber, config)
+	if block != nil && block.blockHash != nil && blockNumber != nil {
+		ctx = WithExpectedBlockHash(ctx, *blockNumber, *block.blockHash)
+	}
+	res, err := d.backend.TraceCallContext(ctx, from, &to, callData, val, blockNumber, config)
+	if err != nil {
+		return nil, err
+	}
+	if blockNumber != nil {
+		if err := verifyCanonicalBlockHashSelector(d.backend, *blockNumber, block); err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
 }
 
 // TraceTransaction serves debug_traceTransaction: re-execute a historical
@@ -100,14 +114,78 @@ func (d *DebugAPI) TraceBlockByHash(ctx context.Context, hashHex string, config 
 	return d.backend.TraceBlockContext(ctx, block, config)
 }
 
-// resolveTraceBlock maps a block tag to a *uint64 block number: a nil/empty tag
-// or "latest"/"pending" selects head (nil); "finalized" resolves to the latest
-// solidified block; otherwise the parsed number.
-func (d *DebugAPI) resolveTraceBlock(block *string) (*uint64, error) {
-	if block == nil || *block == "" {
+// resolveBlockSelector resolves an optional EIP-1898 block selector (string tag,
+// {"blockNumber":...}, or {"blockHash":...}) for tracing endpoints.
+func resolveBlockSelector(backend Backend, block *blockNumberOrHashArg) (uint64, bool, error) {
+	if block == nil {
+		return backend.BlockNumber(), true, nil
+	}
+	if block.blockHash != nil {
+		targetHash := *block.blockHash
+		blk, err := backend.GetBlockByHash(targetHash)
+		if err != nil {
+			if blockLookupNotFound(err) {
+				return 0, false, fmt.Errorf("block not found")
+			}
+			return 0, false, err
+		}
+		if blk == nil || types.CanonicalJavaBlockHash(blk) != targetHash {
+			return 0, false, fmt.Errorf("block not found")
+		}
+		canon, err := backend.GetBlockByNumber(blk.Number())
+		if err != nil {
+			if blockLookupNotFound(err) {
+				return 0, false, fmt.Errorf("block not found")
+			}
+			return 0, false, err
+		}
+		if canon == nil || types.CanonicalJavaBlockHash(canon) != targetHash {
+			return 0, false, fmt.Errorf("block %s is not canonical", hexHash(targetHash))
+		}
+		return blk.Number(), false, nil
+	}
+	return resolveBlockTag(block.tag, backend.BlockNumber, backend.SolidifiedBlockNum)
+}
+
+// verifyCanonicalBlockHashSelector re-checks after a height-indexed archive
+// trace that a blockHash selector still maps to the same canonical block.
+func verifyCanonicalBlockHashSelector(backend Backend, blockNum uint64, block *blockNumberOrHashArg) error {
+	if block == nil || block.blockHash == nil {
+		return nil
+	}
+	targetHash := *block.blockHash
+	canon, err := backend.GetBlockByNumber(blockNum)
+	if err != nil {
+		if blockLookupNotFound(err) {
+			return fmt.Errorf("block %s is no longer canonical", hexHash(targetHash))
+		}
+		return err
+	}
+	if canon == nil || types.CanonicalJavaBlockHash(canon) != targetHash {
+		return fmt.Errorf("block %s is no longer canonical", hexHash(targetHash))
+	}
+	return nil
+}
+
+// resolveTraceBlock maps an EIP-1898 block selector to a *uint64 block number:
+// a nil/empty tag or "latest"/"pending" selects head (nil); "finalized"
+// resolves to the latest solidified block; canonical block hashes and explicit
+// heights resolve to their concrete block number.
+func (d *DebugAPI) resolveTraceBlock(block *blockNumberOrHashArg) (*uint64, error) {
+	if block == nil {
 		return nil, nil
 	}
-	num, kind, err := parseBlockTag(*block)
+	if block.blockHash != nil {
+		num, _, err := resolveBlockSelector(d.backend, block)
+		if err != nil {
+			return nil, err
+		}
+		return &num, nil
+	}
+	if block.tag == "" {
+		return nil, nil
+	}
+	num, kind, err := parseBlockTag(block.tag)
 	if err != nil {
 		return nil, err
 	}
@@ -120,4 +198,37 @@ func (d *DebugAPI) resolveTraceBlock(block *string) (*uint64, error) {
 	default:
 		return &num, nil
 	}
+}
+
+type expectedBlockHashContextKey struct{}
+
+type expectedBlockHashBinding struct {
+	blockNum  uint64
+	blockHash common.Hash
+}
+
+// WithExpectedBlockHash binds an EIP-1898 blockHash selector (height + canonical
+// Java BlockID) to ctx so archive backend calls verify the pinned snapshot
+// against the exact requested block before executing.
+func WithExpectedBlockHash(ctx context.Context, blockNum uint64, blockHash common.Hash) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, expectedBlockHashContextKey{}, expectedBlockHashBinding{
+		blockNum:  blockNum,
+		blockHash: blockHash,
+	})
+}
+
+// ExpectedBlockHashFromContext returns the EIP-1898 expected block binding
+// attached via WithExpectedBlockHash, if any.
+func ExpectedBlockHashFromContext(ctx context.Context) (uint64, common.Hash, bool) {
+	if ctx == nil {
+		return 0, common.Hash{}, false
+	}
+	b, ok := ctx.Value(expectedBlockHashContextKey{}).(expectedBlockHashBinding)
+	if !ok {
+		return 0, common.Hash{}, false
+	}
+	return b.blockNum, b.blockHash, true
 }

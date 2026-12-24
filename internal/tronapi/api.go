@@ -40,6 +40,7 @@ import (
 type API struct {
 	backend          Backend
 	strictSolidified strictSolidifiedBlockBackend
+	archiveOpt       archiveOptionalBackends
 	maxRequestSize   atomic.Int64
 }
 
@@ -86,7 +87,11 @@ func resolveBound(w http.ResponseWriter, boundFn blockBoundFunc) (uint64, bool) 
 
 func NewAPI(backend Backend) *API {
 	strictSolid, _ := backend.(strictSolidifiedBlockBackend)
-	return &API{backend: backend, strictSolidified: strictSolid}
+	return &API{
+		backend:          backend,
+		strictSolidified: strictSolid,
+		archiveOpt:       newArchiveOptionalBackends(backend),
+	}
 }
 
 func (api *API) RegisterRoutes(root *http.ServeMux) {
@@ -671,7 +676,11 @@ func (api *API) handleGetAccount(w http.ResponseWriter, r *http.Request, boundFn
 		if !ok {
 			return
 		}
-		acc, err = api.backend.GetAccountAt(addr, blockNum)
+		if api.archiveOpt.getAccountAt != nil {
+			acc, err = api.archiveOpt.getAccountAt.GetAccountAtContext(requestContext(r), addr, blockNum)
+		} else {
+			acc, err = api.backend.GetAccountAt(addr, blockNum)
+		}
 	} else {
 		acc, err = api.backend.GetAccount(addr)
 	}
@@ -8115,7 +8124,11 @@ func (api *API) handleGetAccountResource(w http.ResponseWriter, r *http.Request,
 		if !ok {
 			return
 		}
-		res, err = api.backend.GetAccountResourceAt(addr, blockNum)
+		if api.archiveOpt.getAccountResourceAt != nil {
+			res, err = api.archiveOpt.getAccountResourceAt.GetAccountResourceAtContext(requestContext(r), addr, blockNum)
+		} else {
+			res, err = api.backend.GetAccountResourceAt(addr, blockNum)
+		}
 	} else {
 		res, err = api.backend.GetAccountResource(addr)
 	}
@@ -8148,7 +8161,11 @@ func (api *API) handleGetChainParameters(w http.ResponseWriter, r *http.Request,
 		if !ok {
 			return
 		}
-		params, err = api.backend.GetChainParametersAt(blockNum)
+		if api.archiveOpt.getChainParametersAt != nil {
+			params, err = api.archiveOpt.getChainParametersAt.GetChainParametersAtContext(requestContext(r), blockNum)
+		} else {
+			params, err = api.backend.GetChainParametersAt(blockNum)
+		}
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -8178,7 +8195,11 @@ func (api *API) handleListWitnesses(w http.ResponseWriter, r *http.Request, boun
 		if !ok {
 			return
 		}
-		witnesses, err = api.backend.ListWitnessesAt(blockNum)
+		if api.archiveOpt.listWitnessesAt != nil {
+			witnesses, err = api.archiveOpt.listWitnessesAt.ListWitnessesAtContext(requestContext(r), blockNum)
+		} else {
+			witnesses, err = api.backend.ListWitnessesAt(blockNum)
+		}
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -8233,7 +8254,11 @@ func (api *API) handleGetPaginatedNowWitnessList(w http.ResponseWriter, r *http.
 		if !ok {
 			return
 		}
-		witnesses, err = api.backend.GetPaginatedNowWitnessListAt(blockNum, body.Offset, body.Limit)
+		if api.archiveOpt.getPaginatedNowWitnessListAt != nil {
+			witnesses, err = api.archiveOpt.getPaginatedNowWitnessListAt.GetPaginatedNowWitnessListAtContext(requestContext(r), blockNum, body.Offset, body.Limit)
+		} else {
+			witnesses, err = api.backend.GetPaginatedNowWitnessListAt(blockNum, body.Offset, body.Limit)
+		}
 	}
 	if errors.Is(err, ErrWitnessMaintenance) {
 		w.Header().Set("Content-Type", "application/json")
@@ -8504,7 +8529,11 @@ func (api *API) handleListProposals(w http.ResponseWriter, r *http.Request, boun
 		if !ok {
 			return
 		}
-		proposals, err = api.backend.ListProposalsAt(blockNum)
+		if api.archiveOpt.listProposalsAt != nil {
+			proposals, err = api.archiveOpt.listProposalsAt.ListProposalsAtContext(requestContext(r), blockNum)
+		} else {
+			proposals, err = api.backend.ListProposalsAt(blockNum)
+		}
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -8668,7 +8697,11 @@ func (api *API) handleGetDelegatedResourceAccountIndexV2(w http.ResponseWriter, 
 		if !ok {
 			return
 		}
-		info, err = api.backend.GetDelegatedResourceAccountIndexV2At(addr, blockNum)
+		if api.archiveOpt.getDelegatedResourceAccountIndexV2At != nil {
+			info, err = api.archiveOpt.getDelegatedResourceAccountIndexV2At.GetDelegatedResourceAccountIndexV2AtContext(requestContext(r), addr, blockNum)
+		} else {
+			info, err = api.backend.GetDelegatedResourceAccountIndexV2At(addr, blockNum)
+		}
 	} else {
 		info, err = api.backend.GetDelegatedResourceAccountIndexV2(addr)
 	}
@@ -8920,7 +8953,11 @@ func (api *API) handleGetReward(w http.ResponseWriter, r *http.Request, boundFn 
 		if !ok {
 			return
 		}
-		info, err = api.backend.GetRewardAt(addr, blockNum)
+		if api.archiveOpt.getRewardAt != nil {
+			info, err = api.archiveOpt.getRewardAt.GetRewardAtContext(requestContext(r), addr, blockNum)
+		} else {
+			info, err = api.backend.GetRewardAt(addr, blockNum)
+		}
 	} else {
 		info, err = api.backend.GetReward(addr)
 	}
@@ -9133,9 +9170,17 @@ func (api *API) handleGetAssetIssueByName(w http.ResponseWriter, r *http.Request
 		if !ok {
 			return
 		}
-		asset, err = api.backend.GetAssetIssueByNameAt(nameBytes, blockNum)
+		if api.archiveOpt.getAssetIssueByNameAt != nil {
+			asset, err = api.archiveOpt.getAssetIssueByNameAt.GetAssetIssueByNameAtContext(requestContext(r), nameBytes, blockNum)
+		} else {
+			asset, err = api.backend.GetAssetIssueByNameAt(nameBytes, blockNum)
+		}
 	}
 	if err != nil {
+		if errors.Is(err, ErrNonUniqueAsset) {
+			writeJSONError(w, http.StatusOK, err)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -9164,7 +9209,11 @@ func (api *API) handleGetAssetIssueList(w http.ResponseWriter, r *http.Request, 
 		if !ok {
 			return
 		}
-		assets, err = api.backend.GetAssetIssueListAt(blockNum)
+		if api.archiveOpt.getAssetIssueListAt != nil {
+			assets, err = api.archiveOpt.getAssetIssueListAt.GetAssetIssueListAtContext(requestContext(r), blockNum)
+		} else {
+			assets, err = api.backend.GetAssetIssueListAt(blockNum)
+		}
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -9195,7 +9244,11 @@ func (api *API) handleGetPaginatedAssetIssueList(w http.ResponseWriter, r *http.
 		if !ok {
 			return
 		}
-		assets, err = api.backend.GetAssetIssueListPaginatedAt(offset, limit, blockNum)
+		if api.archiveOpt.getAssetIssueListPaginatedAt != nil {
+			assets, err = api.archiveOpt.getAssetIssueListPaginatedAt.GetAssetIssueListPaginatedAtContext(requestContext(r), offset, limit, blockNum)
+		} else {
+			assets, err = api.backend.GetAssetIssueListPaginatedAt(offset, limit, blockNum)
+		}
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

@@ -793,6 +793,16 @@ func IterateBlockWireIdentity(ctx context.Context, data []byte, yield func(int, 
 	return number, blockHash, nil
 }
 
+// BlockWireTxHashes holds the canonical block header identity (number, hash,
+// and millisecond timestamp) together with canonical transaction hashes for
+// selected 0-based transaction ordinals in a raw protobuf Block wire payload.
+type BlockWireTxHashes struct {
+	BlockNum  uint64
+	BlockHash common.Hash
+	Timestamp int64
+	TxHashes  map[uint64]common.Hash
+}
+
 // ExtractSelectedTxHashes returns canonical transaction hashes for the
 // requested 0-based transaction ordinals in a raw protobuf Block wire payload.
 // It uses a fast wire-only scan that hashes only requested tx.raw_data slices
@@ -801,24 +811,27 @@ func IterateBlockWireIdentity(ctx context.Context, data []byte, yield func(int, 
 // 100% parity with java-tron is guaranteed.
 // Returns an error if any requested txIndex >= block transaction count.
 func ExtractSelectedTxHashes(ctx context.Context, data []byte, txIndices []uint64) (map[uint64]common.Hash, error) {
-	_, _, hashes, err := ExtractSelectedTxHashesWithHeader(ctx, data, txIndices)
-	return hashes, err
+	res, err := ExtractSelectedTxHashesWithHeader(ctx, data, txIndices)
+	if err != nil {
+		return nil, err
+	}
+	return res.TxHashes, nil
 }
 
 // ExtractSelectedTxHashesWithHeader returns the block's number, canonical
-// BlockID hash, and canonical transaction hashes for the requested 0-based
-// transaction ordinals in a raw protobuf Block wire payload.
+// BlockID hash, millisecond timestamp, and canonical transaction hashes for the
+// requested 0-based transaction ordinals in a raw protobuf Block wire payload.
 // It validates the complete top-level Block wire stream to EOF (including
 // BlockHeader canonical verification and trailing-byte rejection), falling back
 // to ExtractBlockWireIdentity on any non-canonical/malformed wire structure so
 // 100% parity with ExtractBlockWireIdentity and java-tron is guaranteed.
 // Returns an error if any requested txIndex >= block transaction count.
-func ExtractSelectedTxHashesWithHeader(ctx context.Context, data []byte, txIndices []uint64) (uint64, common.Hash, map[uint64]common.Hash, error) {
+func ExtractSelectedTxHashesWithHeader(ctx context.Context, data []byte, txIndices []uint64) (BlockWireTxHashes, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, common.Hash{}, nil, err
+		return BlockWireTxHashes{}, err
 	}
 
 	var wantedSet map[uint64]struct{}
@@ -869,11 +882,11 @@ func ExtractSelectedTxHashesWithHeader(ctx context.Context, data []byte, txIndic
 				return extractSelectedTxHashesWithHeaderFallback(ctx, data, singleIdx, wantedSet, wantCount)
 			}
 			if err := ctx.Err(); err != nil {
-				return 0, common.Hash{}, nil, err
+				return BlockWireTxHashes{}, err
 			}
 			txCanonical, err := txWireSchema.canonical(ctx, txBytes, 1)
 			if err != nil {
-				return 0, common.Hash{}, nil, err
+				return BlockWireTxHashes{}, err
 			}
 			if !txCanonical {
 				return extractSelectedTxHashesWithHeaderFallback(ctx, data, singleIdx, wantedSet, wantCount)
@@ -904,11 +917,11 @@ func ExtractSelectedTxHashesWithHeader(ctx context.Context, data []byte, txIndic
 				return extractSelectedTxHashesWithHeaderFallback(ctx, data, singleIdx, wantedSet, wantCount)
 			}
 			if err := ctx.Err(); err != nil {
-				return 0, common.Hash{}, nil, err
+				return BlockWireTxHashes{}, err
 			}
 			hdrCanonical, err := hdrWireSchema.canonical(ctx, hdrBytes, 1)
 			if err != nil {
-				return 0, common.Hash{}, nil, err
+				return BlockWireTxHashes{}, err
 			}
 			if !hdrCanonical {
 				return extractSelectedTxHashesWithHeaderFallback(ctx, data, singleIdx, wantedSet, wantCount)
@@ -922,7 +935,7 @@ func ExtractSelectedTxHashesWithHeader(ctx context.Context, data []byte, txIndic
 	}
 
 	if err := ctx.Err(); err != nil {
-		return 0, common.Hash{}, nil, err
+		return BlockWireTxHashes{}, err
 	}
 	if len(data) > 0 && !seenHeader {
 		return extractSelectedTxHashesWithHeaderFallback(ctx, data, singleIdx, wantedSet, wantCount)
@@ -938,21 +951,20 @@ func ExtractSelectedTxHashesWithHeader(ctx context.Context, data []byte, txIndic
 				}
 			}
 		}
-		return 0, common.Hash{}, nil, fmt.Errorf("types: requested txIndex %d out of range (block has %d transactions)", missing, txIdx)
+		return BlockWireTxHashes{}, fmt.Errorf("types: requested txIndex %d out of range (block has %d transactions)", missing, txIdx)
 	}
-	var blockNum uint64
-	var blockHash common.Hash
+	res := BlockWireTxHashes{TxHashes: out}
 	if seenHeader {
 		var err error
-		blockNum, blockHash, err = parseCanonicalBlockHeaderBytes(headerBytes)
+		res.BlockNum, res.Timestamp, res.BlockHash, err = parseCanonicalBlockHeaderBytesWithTimestamp(headerBytes)
 		if err != nil {
 			return extractSelectedTxHashesWithHeaderFallback(ctx, data, singleIdx, wantedSet, wantCount)
 		}
 	}
-	return blockNum, blockHash, out, nil
+	return res, nil
 }
 
-func extractSelectedTxHashesWithHeaderFallback(ctx context.Context, data []byte, singleIdx uint64, wantedSet map[uint64]struct{}, wantCount int) (uint64, common.Hash, map[uint64]common.Hash, error) {
+func extractSelectedTxHashesWithHeaderFallback(ctx context.Context, data []byte, singleIdx uint64, wantedSet map[uint64]struct{}, wantCount int) (BlockWireTxHashes, error) {
 	isWanted := func(idx uint64) bool {
 		if wantCount == 0 {
 			return false
@@ -980,7 +992,7 @@ func extractSelectedTxHashesWithHeaderFallback(ctx context.Context, data []byte,
 
 	ctx, canonical, err := canonicalBlockWire(ctx, data)
 	if err != nil {
-		return 0, common.Hash{}, nil, err
+		return BlockWireTxHashes{}, err
 	}
 	out := make(map[uint64]common.Hash, wantCount)
 	if canonical {
@@ -993,23 +1005,23 @@ func extractSelectedTxHashesWithHeaderFallback(ctx context.Context, data []byte,
 		for len(rest) > 0 {
 			field, wireType, n := protowire.ConsumeTag(rest)
 			if n < 0 {
-				return 0, common.Hash{}, nil, protowire.ParseError(n)
+				return BlockWireTxHashes{}, protowire.ParseError(n)
 			}
 			rest = rest[n:]
 			if wireType == protowire.BytesType && (field == 1 || field == 2) {
 				value, m := protowire.ConsumeBytes(rest)
 				if m < 0 {
-					return 0, common.Hash{}, nil, protowire.ParseError(m)
+					return BlockWireTxHashes{}, protowire.ParseError(m)
 				}
 				rest = rest[m:]
 				if field == 1 {
 					if err := ctx.Err(); err != nil {
-						return 0, common.Hash{}, nil, err
+						return BlockWireTxHashes{}, err
 					}
 					if isWanted(txIdx) {
 						hash, err := transactionHashFromCanonicalWire(value)
 						if err != nil {
-							return 0, common.Hash{}, nil, err
+							return BlockWireTxHashes{}, err
 						}
 						out[txIdx] = hash
 					}
@@ -1022,36 +1034,35 @@ func extractSelectedTxHashesWithHeaderFallback(ctx context.Context, data []byte,
 			}
 			m := protowire.ConsumeFieldValue(field, wireType, rest)
 			if m < 0 {
-				return 0, common.Hash{}, nil, protowire.ParseError(m)
+				return BlockWireTxHashes{}, protowire.ParseError(m)
 			}
 			rest = rest[m:]
 		}
 		if err := ctx.Err(); err != nil {
-			return 0, common.Hash{}, nil, err
+			return BlockWireTxHashes{}, err
 		}
 		if len(out) < wantCount {
-			return 0, common.Hash{}, nil, fmt.Errorf("types: requested txIndex %d out of range (block has %d transactions)", missingIndex(out), txIdx)
+			return BlockWireTxHashes{}, fmt.Errorf("types: requested txIndex %d out of range (block has %d transactions)", missingIndex(out), txIdx)
 		}
-		var blockNum uint64
-		var blockHash common.Hash
+		res := BlockWireTxHashes{TxHashes: out}
 		if hasHeader {
-			blockNum, blockHash, err = parseCanonicalBlockHeaderBytes(headerBytes)
+			res.BlockNum, res.Timestamp, res.BlockHash, err = parseCanonicalBlockHeaderBytesWithTimestamp(headerBytes)
 			if err != nil {
-				return 0, common.Hash{}, nil, err
+				return BlockWireTxHashes{}, err
 			}
 		}
-		return blockNum, blockHash, out, nil
+		return res, nil
 	}
 
 	block, err := UnmarshalBlockBorrowed(data)
 	if err != nil {
-		return 0, common.Hash{}, nil, err
+		return BlockWireTxHashes{}, err
 	}
 	if testAfterFallbackDecode != nil {
 		testAfterFallbackDecode()
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, common.Hash{}, nil, err
+		return BlockWireTxHashes{}, err
 	}
 	txs := block.Transactions()
 	for i, tx := range txs {
@@ -1059,7 +1070,7 @@ func extractSelectedTxHashesWithHeaderFallback(ctx context.Context, data []byte,
 			continue
 		}
 		if err := ctx.Err(); err != nil {
-			return 0, common.Hash{}, nil, err
+			return BlockWireTxHashes{}, err
 		}
 		if tx == nil {
 			out[uint64(i)] = common.Hash{}
@@ -1071,17 +1082,22 @@ func extractSelectedTxHashesWithHeaderFallback(ctx context.Context, data []byte,
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, common.Hash{}, nil, err
+		return BlockWireTxHashes{}, err
 	}
 	if len(out) < wantCount {
-		return 0, common.Hash{}, nil, fmt.Errorf("types: requested txIndex %d out of range (block has %d transactions)", missingIndex(out), len(txs))
+		return BlockWireTxHashes{}, fmt.Errorf("types: requested txIndex %d out of range (block has %d transactions)", missingIndex(out), len(txs))
 	}
 	blockHash := CanonicalJavaBlockHash(block)
 	if testAfterFinalHeaderHash != nil {
 		testAfterFinalHeaderHash()
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, common.Hash{}, nil, err
+		return BlockWireTxHashes{}, err
 	}
-	return block.Number(), blockHash, out, nil
+	return BlockWireTxHashes{
+		BlockNum:  block.Number(),
+		BlockHash: blockHash,
+		Timestamp: block.Timestamp(),
+		TxHashes:  out,
+	}, nil
 }

@@ -4,16 +4,20 @@ import (
 	"crypto/ecdsa"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	"github.com/tronprotocol/go-tron/crypto"
+	"github.com/tronprotocol/go-tron/internal/jsonrpc"
 	"github.com/tronprotocol/go-tron/internal/ratelimit"
+	"github.com/tronprotocol/go-tron/internal/tronapi"
 	tsync "github.com/tronprotocol/go-tron/net/sync"
 	"github.com/tronprotocol/go-tron/node"
 	"github.com/tronprotocol/go-tron/p2p/dns"
@@ -143,6 +147,157 @@ func validateMetricsConfig(cfg *node.Config) error {
 		return fmt.Errorf("metrics port must be between 1 and 65535")
 	}
 	return nil
+}
+
+type apiServerConfig struct {
+	HTTPAddr            string
+	HTTPPort            int
+	HTTPCORSAllowed     []string
+	HTTPWriteTimeout    time.Duration
+	JSONRPCAddr         string
+	JSONRPCPort         int
+	RPCCORSAllowed      []string
+	RPCTimeout          time.Duration
+	RPCMaxLogAddresses  int
+	RPCMaxFilters       int
+	RPCMaxFilterItems   int
+	RPCWSMaxConns       int
+	RPCWSMaxSubsPerConn int
+	RPCWSPingInterval   time.Duration
+	GRPCAddr            string
+	GRPCPort            int
+}
+
+func parseCORSDomains(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		s := strings.TrimSpace(part)
+		if s == "" {
+			continue
+		}
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func formatServerListenAddr(host string, port int) string {
+	h := strings.TrimSpace(host)
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	return net.JoinHostPort(h, strconv.Itoa(port))
+}
+
+func formatOptionalListenAddr(host string, port int) string {
+	if port <= 0 {
+		return "disabled"
+	}
+	return formatServerListenAddr(host, port)
+}
+
+func positiveDurationFlag(ctx *cli.Context, name string, fallback time.Duration) (time.Duration, error) {
+	val := ctx.Duration(name)
+	if ctx.IsSet(name) {
+		if val <= 0 {
+			return 0, fmt.Errorf("--%s must be > 0, got %s", name, val)
+		}
+		return val, nil
+	}
+	if val <= 0 {
+		return fallback, nil
+	}
+	return val, nil
+}
+
+func positiveIntFlag(ctx *cli.Context, name string, fallback int) (int, error) {
+	val := ctx.Int(name)
+	if ctx.IsSet(name) {
+		if val < 1 {
+			return 0, fmt.Errorf("--%s must be >= 1, got %d", name, val)
+		}
+		return val, nil
+	}
+	if val < 1 {
+		return fallback, nil
+	}
+	return val, nil
+}
+
+func resolveAPIServerConfig(ctx *cli.Context) (apiServerConfig, error) {
+	httpPort := ctx.Int(httpPortFlag.Name)
+	jsonrpcPort := ctx.Int(jsonrpcPortFlag.Name)
+	grpcPort := ctx.Int(grpcPortFlag.Name)
+	for _, p := range []struct {
+		name string
+		val  int
+	}{
+		{httpPortFlag.Name, httpPort},
+		{jsonrpcPortFlag.Name, jsonrpcPort},
+		{grpcPortFlag.Name, grpcPort},
+	} {
+		if p.val > 65535 {
+			return apiServerConfig{}, fmt.Errorf("--%s must be <= 65535, got %d", p.name, p.val)
+		}
+	}
+
+	httpWriteTimeout, err := positiveDurationFlag(ctx, httpWriteTimeoutFlag.Name, tronapi.DefaultHTTPWriteTimeout)
+	if err != nil {
+		return apiServerConfig{}, err
+	}
+	rpcTimeout, err := positiveDurationFlag(ctx, rpcTimeoutFlag.Name, jsonrpc.DefaultHTTPWriteTimeout)
+	if err != nil {
+		return apiServerConfig{}, err
+	}
+	rpcMaxLogAddresses, err := positiveIntFlag(ctx, rpcLogsMaxAddressesFlag.Name, jsonrpc.MaxFilterAddresses)
+	if err != nil {
+		return apiServerConfig{}, err
+	}
+	rpcMaxFilters, err := positiveIntFlag(ctx, rpcMaxFiltersFlag.Name, jsonrpc.DefaultMaxFilters)
+	if err != nil {
+		return apiServerConfig{}, err
+	}
+	rpcMaxFilterItems, err := positiveIntFlag(ctx, rpcMaxFilterItemsFlag.Name, jsonrpc.DefaultMaxFilterItems)
+	if err != nil {
+		return apiServerConfig{}, err
+	}
+	wsMaxConns, err := positiveIntFlag(ctx, rpcWSMaxConnsFlag.Name, jsonrpc.DefaultMaxWSConnections)
+	if err != nil {
+		return apiServerConfig{}, err
+	}
+	wsMaxSubsPerConn, err := positiveIntFlag(ctx, rpcWSMaxSubsPerConnFlag.Name, jsonrpc.DefaultMaxWSSubsPerConn)
+	if err != nil {
+		return apiServerConfig{}, err
+	}
+	wsPingInterval, err := positiveDurationFlag(ctx, rpcWSPingIntervalFlag.Name, jsonrpc.DefaultWSPingInterval)
+	if err != nil {
+		return apiServerConfig{}, err
+	}
+
+	return apiServerConfig{
+		HTTPAddr:            strings.TrimSpace(ctx.String(httpAddrFlag.Name)),
+		HTTPPort:            httpPort,
+		HTTPCORSAllowed:     parseCORSDomains(ctx.String(httpCORSDomainFlag.Name)),
+		HTTPWriteTimeout:    httpWriteTimeout,
+		JSONRPCAddr:         strings.TrimSpace(ctx.String(jsonrpcAddrFlag.Name)),
+		JSONRPCPort:         jsonrpcPort,
+		RPCCORSAllowed:      parseCORSDomains(ctx.String(rpcCORSDomainFlag.Name)),
+		RPCTimeout:          rpcTimeout,
+		RPCMaxLogAddresses:  rpcMaxLogAddresses,
+		RPCMaxFilters:       rpcMaxFilters,
+		RPCMaxFilterItems:   rpcMaxFilterItems,
+		RPCWSMaxConns:       wsMaxConns,
+		RPCWSMaxSubsPerConn: wsMaxSubsPerConn,
+		RPCWSPingInterval:   wsPingInterval,
+		GRPCAddr:            strings.TrimSpace(ctx.String(grpcAddrFlag.Name)),
+		GRPCPort:            grpcPort,
+	}, nil
 }
 
 func buildRateLimitManager(cfg *node.Config) (*ratelimit.Manager, error) {

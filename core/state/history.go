@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -19,6 +20,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/proto"
 )
 
 var (
@@ -609,13 +611,25 @@ func (r *PersistentHistoryReader) AccountAt(addr tcommon.Address, blockNum uint6
 // materializing only the requested split aux domains (instead of all 14).
 // This avoids unrelated prefix scans for narrow queries such as reward,
 // unfreeze-slot, and delegation-capacity lookups.
+//
+// Cache invariant: if a full AccountAt entry already exists in r.cache under
+// cacheKindAccount, return a copy of that superset; NEVER write a partial
+// AccountAtDomains result into cacheKindAccount so a subsequent full AccountAt
+// on the same reader cannot observe stripped domains.
 func (r *PersistentHistoryReader) AccountAtDomains(addr tcommon.Address, blockNum uint64, domains ...kvdomains.KVDomain) (*types.Account, error) {
 	if r == nil {
 		return nil, nil
 	}
+	if err := r.contextError(); err != nil {
+		return nil, err
+	}
 	cacheKey := reqCacheKey{kind: cacheKindAccount, addr: addr, blockNum: blockNum}
 	if v, ok := r.cache[cacheKey]; ok {
-		return v.(accountCacheEntry).account, nil
+		acc := v.(accountCacheEntry).account
+		if acc == nil {
+			return nil, nil
+		}
+		return acc.Copy(), nil
 	}
 	if blockNum >= r.headNum {
 		if r.live != nil {
@@ -799,6 +813,526 @@ func (r *PersistentHistoryReader) AccountKVAt(owner tcommon.Address, domain kvdo
 		return nil, false, err
 	}
 	return r.readStateAccountKVAsOf(owner, domain, key, blockNum, r.headNum)
+}
+
+const historyKVBatchChunkSize = 512
+
+// AccountKVBatchAt resolves many logical keys within one (owner, domain) at the
+// end of blockNum, sharing immutable cold segment/accessor opens and hot tail
+// passes across the batch. Map presence distinguishes an existing (possibly
+// empty) value from an absent key, matching AccountKVAt's (value, ok, err).
+func (r *PersistentHistoryReader) AccountKVBatchAt(owner tcommon.Address, domain kvdomains.KVDomain, keys [][]byte, blockNum uint64) (map[string][]byte, error) {
+	if r == nil || len(keys) == 0 {
+		return map[string][]byte{}, nil
+	}
+	if err := r.contextError(); err != nil {
+		return nil, err
+	}
+	if !kvdomains.IsRegistered(domain) {
+		return nil, fmt.Errorf("history account kv: unregistered domain %#04x", uint16(domain))
+	}
+	if blockNum >= r.headNum {
+		latest, err := r.latestAtHead()
+		if err != nil {
+			return nil, err
+		}
+		generation, _, err := latest.KVGeneration(owner)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string][]byte, len(keys))
+		for _, key := range keys {
+			if err := r.contextError(); err != nil {
+				return nil, err
+			}
+			val, ok, err := latest.KVLatest(owner, generation, domain, key)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				out[string(key)] = append([]byte(nil), val...)
+			}
+		}
+		return out, nil
+	}
+	ok, err := r.stateDomainHistoryAvailable()
+	if err != nil || !ok {
+		return nil, err
+	}
+	if r.coldHistory == nil && !r.hotHistoryBounded {
+		out := make(map[string][]byte, len(keys))
+		for _, key := range keys {
+			if err := r.contextError(); err != nil {
+				return nil, err
+			}
+			val, exists, err := r.readStateAccountKVAsOf(owner, domain, key, blockNum, r.headNum)
+			if err != nil {
+				return nil, err
+			}
+			if exists {
+				out[string(key)] = val
+			}
+		}
+		return out, nil
+	}
+	targetTxNum, err := r.stateTxNumAtBlockEnd(blockNum)
+	if err != nil {
+		return nil, err
+	}
+	headTxNum, err := r.stateTxNumAtBlockEnd(r.headNum)
+	if err != nil {
+		return nil, err
+	}
+	_, batched := r.coldHistory.(StateDomainChangeColdKeyBatchHistory)
+	_, mixed := r.coldHistory.(stateDomainChangeColdMixedHistory)
+	headGen, _, err := r.latestAtTxNum(headTxNum).KVGeneration(owner)
+	if err != nil {
+		return nil, err
+	}
+	if headGen == 0 || batched || mixed {
+		var gen uint64
+		if headGen > 0 {
+			gen, err = r.accountKVGenerationAsOfTxNum(owner, targetTxNum, headTxNum)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return r.readStateKVBatchAsOfTxNum(owner, gen, domain, keys, blockNum, r.headNum, targetTxNum, headTxNum)
+	}
+	out := make(map[string][]byte, len(keys))
+	for _, key := range keys {
+		if err := r.contextError(); err != nil {
+			return nil, err
+		}
+		val, exists, err := r.readStateAccountKVAsOf(owner, domain, key, blockNum, r.headNum)
+		if err != nil {
+			return nil, err
+		}
+		if exists {
+			out[string(key)] = val
+		}
+	}
+	return out, nil
+}
+
+// PrefetchAccountKVAt speculatively batch-warms first-change entries for many
+// logical keys in one (owner, domain) at blockNum in bounded chunks. It is
+// advisory: context cancellation propagates immediately, while non-cancellation
+// errors fall back to ordinary demand reads.
+func (r *PersistentHistoryReader) PrefetchAccountKVAt(owner tcommon.Address, domain kvdomains.KVDomain, keys [][]byte, blockNum uint64) error {
+	if err := r.contextError(); err != nil {
+		return err
+	}
+	if r == nil || len(keys) == 0 || !r.firstMemoPinned || !r.hotHistoryBounded || blockNum >= r.headNum {
+		return nil
+	}
+	if !kvdomains.IsRegistered(domain) {
+		return nil
+	}
+	if _, ok := r.coldHistory.(stateDomainChangeColdMixedHistory); !ok {
+		return nil
+	}
+	target, err := r.stateTxNumAtBlockEnd(blockNum)
+	if err != nil {
+		return r.contextError()
+	}
+	head, err := r.stateTxNumAtBlockEnd(r.headNum)
+	if err != nil {
+		return r.contextError()
+	}
+	if !r.coldHistoryOverlapsRange(target, head) {
+		return nil
+	}
+	gen, err := r.accountKVGenerationAsOfTxNum(owner, target, head)
+	if err != nil {
+		return r.contextError()
+	}
+	for start := 0; start < len(keys); start += historyKVBatchChunkSize {
+		if err := r.contextError(); err != nil {
+			return err
+		}
+		end := min(len(keys), start+historyKVBatchChunkSize)
+		chunk := keys[start:end]
+		queries := make([]snapshots.StateHistoryQuery, len(chunk))
+		for i, k := range chunk {
+			queries[i] = snapshots.StateHistoryQuery{
+				FlatDomain: rawdb.StateFlatDomainKVLatest,
+				Owner:      owner,
+				Generation: gen,
+				Domain:     domain,
+				Key:        k,
+			}
+		}
+		if err := r.prefetchFirstWithLimit(target, head, queries, len(queries)); err != nil {
+			return r.contextError()
+		}
+	}
+	return r.contextError()
+}
+
+func (r *PersistentHistoryReader) coldHistoryOverlapsRange(target, head uint64) bool {
+	if r == nil || r.coldHistory == nil || target >= head {
+		return false
+	}
+	view, ok := r.coldHistory.(interface{ Manifest() *snapshots.Manifest })
+	if !ok {
+		return true
+	}
+	manifest := view.Manifest()
+	if manifest == nil {
+		return false
+	}
+	for _, ref := range manifest.Segments {
+		if ref.Dataset == snapshots.SegmentDatasetStateDomainChange && ref.Kind == snapshots.SegmentHistory && ref.ToTxNum > target && ref.FromTxNum <= head {
+			return true
+		}
+	}
+	return false
+}
+
+// ProposalsBatchAt reconstructs rooted proposals for ids in chunks of 512 via
+// AccountKVBatchAt, stopping early once maxCollect (>0) live proposals have
+// been decoded. On a decode error, it returns the failing proposal ID alongside
+// the error so callers can preserve exact per-ID error formatting.
+func (r *PersistentHistoryReader) ProposalsBatchAt(ids []int64, maxCollect int, blockNum uint64) ([]*rawdb.Proposal, int64, error) {
+	if err := r.contextError(); err != nil {
+		return nil, 0, err
+	}
+	capHint := len(ids)
+	if maxCollect > 0 && maxCollect < capHint {
+		capHint = maxCollect
+	}
+	out := make([]*rawdb.Proposal, 0, capHint)
+	for start := 0; start < len(ids); start += historyKVBatchChunkSize {
+		if err := r.contextError(); err != nil {
+			return nil, 0, err
+		}
+		end := min(len(ids), start+historyKVBatchChunkSize)
+		chunk := ids[start:end]
+		keys := make([][]byte, len(chunk))
+		for i, id := range chunk {
+			keys[i] = proposalStoreKey(id)
+		}
+		vals, err := r.AccountKVBatchAt(tcommon.SystemAccountAddress, kvdomains.SystemProposal, keys, blockNum)
+		if err != nil {
+			return nil, chunk[0], err
+		}
+		for i, id := range chunk {
+			raw, ok := vals[string(keys[i])]
+			if !ok || len(raw) == 0 {
+				continue
+			}
+			p := &rawdb.Proposal{}
+			if err := json.Unmarshal(raw, p); err != nil {
+				return nil, id, fmt.Errorf("decode proposal %d: %w", id, err)
+			}
+			out = append(out, p)
+			if maxCollect > 0 && len(out) >= maxCollect {
+				return out, 0, nil
+			}
+		}
+	}
+	return out, 0, nil
+}
+
+// MarketOrdersAt reconstructs rooted MarketOrders for orderIDs in bounded
+// batches. On error, it returns the failing orderID so callers can preserve
+// exact error context.
+func (r *PersistentHistoryReader) MarketOrdersAt(orderIDs [][]byte, blockNum uint64) ([]*corepb.MarketOrder, []byte, error) {
+	if err := r.contextError(); err != nil {
+		return nil, nil, err
+	}
+	var orders []*corepb.MarketOrder
+	for start := 0; start < len(orderIDs); start += historyKVBatchChunkSize {
+		if err := r.contextError(); err != nil {
+			return nil, nil, err
+		}
+		end := min(len(orderIDs), start+historyKVBatchChunkSize)
+		chunk := orderIDs[start:end]
+		keys := make([][]byte, len(chunk))
+		for i, id := range chunk {
+			keys[i] = marketOrderKVKey(id)
+		}
+		vals, err := r.AccountKVBatchAt(tcommon.SystemAccountAddress, kvdomains.SystemMarket, keys, blockNum)
+		if err != nil {
+			return nil, chunk[0], err
+		}
+		for i, id := range chunk {
+			raw, ok := vals[string(keys[i])]
+			if !ok {
+				continue
+			}
+			if len(raw) == 0 {
+				return nil, id, fmt.Errorf("decode market order at block %d: empty value", blockNum)
+			}
+			order, err := decodeMarketOrder(raw)
+			if err != nil {
+				return nil, id, fmt.Errorf("decode market order at block %d: %w", blockNum, err)
+			}
+			if order != nil {
+				orders = append(orders, order)
+			}
+		}
+	}
+	return orders, nil, nil
+}
+
+// PrefetchMarketOrderListByPairAt batch-warms all price-level order books and
+// their head orders for (sellTokenID, buyTokenID) at blockNum so subsequent
+// authoritative linked-list traversal hits pre-populated state without altering
+// decode or missing-row error precedence.
+func (r *PersistentHistoryReader) PrefetchMarketOrderListByPairAt(sellTokenID, buyTokenID []byte, prices []*corepb.MarketPrice, blockNum uint64) error {
+	if err := r.contextError(); err != nil {
+		return err
+	}
+	if r == nil || len(prices) == 0 || blockNum >= r.headNum {
+		return nil
+	}
+	bookKeys := make([][]byte, 0, len(prices))
+	for _, price := range prices {
+		if price == nil {
+			continue
+		}
+		pk := rawdb.PriceKey(price.GetSellTokenQuantity(), price.GetBuyTokenQuantity())
+		bookKeys = append(bookKeys, marketOrderBookKVKey(sellTokenID, buyTokenID, pk))
+	}
+	if len(bookKeys) == 0 {
+		return nil
+	}
+	var headOrderKeys [][]byte
+	for start := 0; start < len(bookKeys); start += historyKVBatchChunkSize {
+		if err := r.contextError(); err != nil {
+			return err
+		}
+		end := min(len(bookKeys), start+historyKVBatchChunkSize)
+		chunk := bookKeys[start:end]
+		vals, err := r.AccountKVBatchAt(tcommon.SystemAccountAddress, kvdomains.SystemMarket, chunk, blockNum)
+		if err != nil {
+			return r.contextError()
+		}
+		for _, k := range chunk {
+			raw, ok := vals[string(k)]
+			if !ok || len(raw) == 0 {
+				continue
+			}
+			book, err := decodeMarketOrderBook(raw)
+			if err != nil || book == nil || len(book.GetHead()) == 0 {
+				continue
+			}
+			headOrderKeys = append(headOrderKeys, marketOrderKVKey(book.GetHead()))
+		}
+	}
+	if len(headOrderKeys) > 0 {
+		if err := r.PrefetchAccountKVAt(tcommon.SystemAccountAddress, kvdomains.SystemMarket, headOrderKeys, blockNum); err != nil {
+			return err
+		}
+	}
+	return r.contextError()
+}
+
+// PrefetchSingleTxAtTxNum speculatively batch-warms the deterministic account,
+// contract metadata/runtime-state, resource/permission, delegation, reward, and
+// fork-vote lookups for block's transaction at txIndex as of intra-block
+// targetTxNum. Strictly advisory: context cancellation propagates, while other
+// errors fall back to ordinary demand reads.
+func (r *PersistentHistoryReader) PrefetchSingleTxAtTxNum(parentBlock, targetTxNum uint64, block *types.Block, txIndex int, versions []int32) error {
+	if err := r.contextError(); err != nil {
+		return err
+	}
+	if r == nil || block == nil || !r.firstMemoPinned || !r.hotHistoryBounded || parentBlock >= r.headNum {
+		return nil
+	}
+	txs := block.Transactions()
+	if txIndex < 0 || txIndex >= len(txs) {
+		return nil
+	}
+	if _, ok := r.coldHistory.(stateDomainChangeColdMixedHistory); !ok {
+		return nil
+	}
+	head, err := r.stateTxNumAtBlockEnd(r.headNum)
+	if err != nil {
+		return r.contextError()
+	}
+	if targetTxNum >= head {
+		return nil
+	}
+	singleTx := txs[txIndex : txIndex+1]
+	plan := stateReadAheadTargetsForTxs(block.WitnessAddress(), singleTx)
+	targets, delegations, rewardOwners := plan.targets, plan.delegations, plan.rewardOwners
+
+	accounts := make([]tcommon.Address, 0, len(targets)+1)
+	seenAccounts := make(map[tcommon.Address]struct{}, len(targets)+1)
+	addAccount := func(addr tcommon.Address) {
+		if addr == (tcommon.Address{}) {
+			return
+		}
+		if _, dup := seenAccounts[addr]; dup {
+			return
+		}
+		seenAccounts[addr] = struct{}{}
+		accounts = append(accounts, addr)
+	}
+	addAccount(tcommon.SystemAccountAddress)
+	for _, t := range targets {
+		addAccount(t.address)
+	}
+	rawdb.PlanStateHistoryQueryTailOwners(r.db, accounts)
+	if !r.coldHistoryOverlapsRange(targetTxNum, head) {
+		return nil
+	}
+
+	acctQueries := make([]snapshots.StateHistoryQuery, 0, len(accounts))
+	for _, owner := range accounts {
+		acctQueries = append(acctQueries, snapshots.StateHistoryQuery{
+			FlatDomain: rawdb.StateFlatDomainAccountLatest,
+			Owner:      owner,
+		})
+	}
+	if err := r.prefetchFirstWithLimit(targetTxNum, head, acctQueries, maxBlockTracePrefetchQueries); err != nil {
+		return r.contextError()
+	}
+
+	kvQueries := make([]snapshots.StateHistoryQuery, 0, min(maxBlockTracePrefetchQueries, len(targets)*3+len(delegations)*6+len(versions)+4))
+	addKV := func(owner tcommon.Address, gen uint64, domain kvdomains.KVDomain, key []byte) {
+		if len(kvQueries) >= maxBlockTracePrefetchQueries {
+			return
+		}
+		kvQueries = append(kvQueries, snapshots.StateHistoryQuery{
+			FlatDomain: rawdb.StateFlatDomainKVLatest,
+			Owner:      owner,
+			Generation: gen,
+			Domain:     domain,
+			Key:        key,
+		})
+	}
+
+	if sysRaw, sysExists, err := r.readStateAccountLatestAsOfTxNum(tcommon.SystemAccountAddress, targetTxNum, head); err == nil && sysExists {
+		if sysEnv, err := DecodeStateAccountV2(sysRaw); err == nil {
+			sysGen := sysEnv.AccountKVGeneration
+			for _, version := range versions {
+				addKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemForkVote, rawdb.ForkStatsStateKey(version))
+			}
+			if len(delegations) > 0 {
+				seenPairs := make(map[[tcommon.AddressLength * 2]byte]struct{}, len(delegations))
+				seenLegacy := make(map[tcommon.Address]struct{}, len(delegations)*2)
+				for _, d := range delegations {
+					var pair [tcommon.AddressLength * 2]byte
+					copy(pair[:tcommon.AddressLength], d.owner[:])
+					copy(pair[tcommon.AddressLength:], d.receiver[:])
+					if _, dup := seenPairs[pair]; !dup {
+						seenPairs[pair] = struct{}{}
+						addKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDelegation, rawdb.DelegatedResourceV2StateKey(d.owner, d.receiver, false))
+						addKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDelegation, rawdb.DelegatedResourceV2StateKey(d.owner, d.receiver, true))
+						addKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDelegation, rawdb.DrAccountIndexStateKey(rawdb.DrAccIdxV2From, d.owner[:], d.receiver[:]))
+						addKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDelegation, rawdb.DrAccountIndexStateKey(rawdb.DrAccIdxV2To, d.receiver[:], d.owner[:]))
+					}
+					if _, dup := seenLegacy[d.owner]; !dup {
+						seenLegacy[d.owner] = struct{}{}
+						addKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDelegation, rawdb.DrAccountIndexLegacyStateKey(d.owner[:]))
+					}
+					if _, dup := seenLegacy[d.receiver]; !dup {
+						seenLegacy[d.receiver] = struct{}{}
+						addKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDelegation, rawdb.DrAccountIndexLegacyStateKey(d.receiver[:]))
+					}
+				}
+			}
+			if len(rewardOwners) > 0 {
+				seenReward := make(map[tcommon.Address]struct{}, len(rewardOwners))
+				for _, ro := range rewardOwners {
+					if _, dup := seenReward[ro.owner]; dup {
+						continue
+					}
+					seenReward[ro.owner] = struct{}{}
+					addKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemReward, rawdb.BeginCycleStateKey(ro.owner[:]))
+					addKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemReward, rawdb.EndCycleStateKey(ro.owner[:]))
+				}
+			}
+		}
+	}
+
+	var permUpdateOwners map[tcommon.Address]struct{}
+	if tx := singleTx[0]; tx != nil {
+		if raw := tx.Proto().GetRawData(); raw != nil && len(raw.GetContract()) > 0 {
+			c := raw.GetContract()[0]
+			if c.GetType() == corepb.Transaction_Contract_AccountPermissionUpdateContract {
+				var msg contractpb.AccountPermissionUpdateContract
+				if err := proto.Unmarshal(c.GetParameter().GetValue(), &msg); err == nil && len(msg.GetOwnerAddress()) == tcommon.AddressLength {
+					permUpdateOwners = map[tcommon.Address]struct{}{
+						tcommon.BytesToAddress(msg.GetOwnerAddress()): {},
+					}
+				}
+			}
+		}
+	}
+
+	latest, _ := r.latestAtHead()
+	for _, t := range targets {
+		if len(kvQueries) >= maxBlockTracePrefetchQueries {
+			break
+		}
+		if t.address == tcommon.SystemAccountAddress {
+			continue
+		}
+		raw, exists, err := r.readStateAccountLatestAsOfTxNum(t.address, targetTxNum, head)
+		if err != nil || !exists {
+			continue
+		}
+		env, err := DecodeStateAccountV2(raw)
+		if err != nil {
+			continue
+		}
+		gen := env.AccountKVGeneration
+		if t.contract {
+			skipMeta := false
+			if latest != nil {
+				if headGen, _, genErr := latest.KVGeneration(t.address); genErr == nil && headGen == gen {
+					if _, headMetaOK, metaErr := latest.KVLatest(t.address, gen, kvdomains.ContractMetadata, contractMetaKVKey); metaErr == nil && !headMetaOK {
+						skipMeta = true
+					}
+				}
+			}
+			if !skipMeta {
+				addKV(t.address, gen, kvdomains.ContractMetadata, contractMetaKVKey)
+			}
+			skipRuntimeState := false
+			if _, _, handled, fastErr := r.tryContractRuntimeStateFastPath(t.address, gen, parentBlock, r.headNum, targetTxNum, head); fastErr == nil && handled {
+				skipRuntimeState = true
+			}
+			if !skipRuntimeState {
+				addKV(t.address, gen, kvdomains.ContractRuntimeState, contractStateKVKey)
+			}
+		}
+		if t.owner || t.delegationReceiver {
+			addKV(t.address, gen, kvdomains.AccountResourceAux, accountResourceKey)
+			if t.needsBandwidthV2 {
+				addKV(t.address, gen, kvdomains.AccountFrozenV2Aux, accountFrozenV2Key(corepb.ResourceCode_BANDWIDTH))
+			}
+			if t.needsEnergyV2 {
+				addKV(t.address, gen, kvdomains.AccountFrozenV2Aux, accountFrozenV2Key(corepb.ResourceCode_ENERGY))
+			}
+		}
+		if _, needsPerm := permUpdateOwners[t.address]; needsPerm {
+			t.forEachPermission(func(perm int32) {
+				switch perm {
+				case 0:
+					addKV(t.address, gen, kvdomains.AccountPermissionAux, accountOwnerPermissionKey)
+				case 1:
+					addKV(t.address, gen, kvdomains.AccountPermissionAux, accountWitnessPermissionKey)
+				default:
+					if perm >= 2 {
+						addKV(t.address, gen, kvdomains.AccountPermissionAux, accountActivePermissionKey(perm))
+					}
+				}
+			})
+		}
+	}
+
+	if len(kvQueries) > 0 {
+		if err := r.prefetchFirstWithLimit(targetTxNum, head, kvQueries, maxBlockTracePrefetchQueries); err != nil {
+			return r.contextError()
+		}
+	}
+	return r.contextError()
 }
 
 func (r *PersistentHistoryReader) StateTxRangeForBlock(blockNum uint64) (*rawdb.StateTxRange, bool, error) {
@@ -1402,10 +1936,16 @@ func (r *PersistentHistoryReader) readStateKVBatchAsOfTxNum(owner tcommon.Addres
 	}
 	out := make(map[string][]byte, len(keys))
 	pending := make([][]byte, 0, len(keys))
+	seenPending := make(map[string]struct{}, len(keys))
 	for _, key := range keys {
+		keyStr := string(key)
+		if _, dup := seenPending[keyStr]; dup {
+			continue
+		}
 		q := snapshots.StateHistoryQuery{FlatDomain: rawdb.StateFlatDomainKVLatest, Owner: owner, Generation: generation, Domain: domain, Key: key}
 		change, cached := r.memoFirst(target, head, q)
 		if !cached {
+			seenPending[keyStr] = struct{}{}
 			pending = append(pending, key)
 			continue
 		}
@@ -1421,7 +1961,7 @@ func (r *PersistentHistoryReader) readStateKVBatchAsOfTxNum(owner tcommon.Addres
 			}
 		}
 		if exists {
-			out[string(key)] = append([]byte(nil), value...)
+			out[keyStr] = append([]byte(nil), value...)
 		}
 	}
 	if len(pending) > 0 {
@@ -1471,18 +2011,17 @@ func (r *PersistentHistoryReader) readStateKVBatchAsOfUncachedTxNum(owner tcommo
 		}
 		return out, nil
 	}
-	hotFirst, err := rawdb.ReadFirstStateKVChangesByKeysBlockRangeContext(r.ctx, r.db, r.hotHistoryFromBlock, r.hotHistoryToBlock, targetTxNum, headTxNum, owner, generation, domain, keys)
-	if err != nil {
-		return nil, err
-	}
-	first := make(map[string]*rawdb.StateDomainChange, len(hotFirst))
+	uniqueKeys := make([][]byte, 0, len(keys))
 	wanted := make(map[string]struct{}, len(keys))
 	for _, key := range keys {
-		wanted[string(key)] = struct{}{}
+		keyString := string(key)
+		if _, dup := wanted[keyString]; dup {
+			continue
+		}
+		wanted[keyString] = struct{}{}
+		uniqueKeys = append(uniqueKeys, key)
 	}
-	for key, change := range hotFirst {
-		first[key] = change
-	}
+	first := make(map[string]*rawdb.StateDomainChange, len(uniqueKeys))
 	consider := func(change *rawdb.StateDomainChange) bool {
 		if change == nil || change.TxNum <= targetTxNum || change.TxNum > headTxNum ||
 			change.FlatDomain != rawdb.StateFlatDomainKVLatest || change.Owner != owner ||
@@ -1498,10 +2037,13 @@ func (r *PersistentHistoryReader) readStateKVBatchAsOfUncachedTxNum(owner tcommo
 		}
 		return true
 	}
-	if r.coldHistory != nil && targetTxNum != ^uint64(0) {
+	// Query cold history first so keys already resolved strictly below the hot
+	// frontier skip hot scanning altogether, and full cold coverage skips hot
+	// history completely.
+	if r.coldHistory != nil && targetTxNum != ^uint64(0) && targetTxNum < headTxNum {
 		fromTxNum := targetTxNum + 1
 		if batched, ok := r.coldHistory.(StateDomainChangeColdKeyBatchHistory); ok {
-			coldFirst, err := batched.FirstStateDomainChangesByKeysContext(r.coldHistoryContext(), fromTxNum, headTxNum, rawdb.StateFlatDomainKVLatest, owner, generation, domain, keys)
+			coldFirst, err := batched.FirstStateDomainChangesByKeysContext(r.coldHistoryContext(), fromTxNum, headTxNum, rawdb.StateFlatDomainKVLatest, owner, generation, domain, uniqueKeys)
 			if err != nil {
 				return nil, err
 			}
@@ -1511,8 +2053,32 @@ func (r *PersistentHistoryReader) readStateKVBatchAsOfUncachedTxNum(owner tcommo
 				}
 				consider(change)
 			}
+		} else if mixed, ok := r.coldHistory.(stateDomainChangeColdMixedHistory); ok {
+			queries := make([]snapshots.StateHistoryQuery, len(uniqueKeys))
+			for i, key := range uniqueKeys {
+				queries[i] = snapshots.StateHistoryQuery{
+					FlatDomain: rawdb.StateFlatDomainKVLatest,
+					Owner:      owner,
+					Generation: generation,
+					Domain:     domain,
+					Key:        key,
+				}
+			}
+			coldChanges, err := mixed.FirstStateDomainChangesContext(r.coldHistoryContext(), fromTxNum, headTxNum, queries)
+			if err != nil {
+				return nil, err
+			}
+			if len(coldChanges) != len(queries) {
+				return nil, ErrStateDomainHistoryUnavailable
+			}
+			for _, change := range coldChanges {
+				if err := r.contextError(); err != nil {
+					return nil, err
+				}
+				consider(change)
+			}
 		} else if keyed, ok := r.coldHistory.(StateDomainChangeColdKeyHistory); ok {
-			for _, key := range keys {
+			for _, key := range uniqueKeys {
 				if err := keyed.IterateStateDomainChangesByKey(fromTxNum, headTxNum, rawdb.StateFlatDomainKVLatest, owner, generation, domain, key, func(change *rawdb.StateDomainChange) (bool, error) {
 					if err := r.contextError(); err != nil {
 						return false, err
@@ -1535,11 +2101,41 @@ func (r *PersistentHistoryReader) readStateKVBatchAsOfUncachedTxNum(owner tcommo
 	if err := r.contextError(); err != nil {
 		return nil, err
 	}
-	for _, key := range keys {
+	if r.db != nil && targetTxNum < headTxNum {
+		hotFrom, hotTo, hotMinTx, needHot, err := r.hotHistoryRangeAfterCold(targetTxNum, headTxNum)
+		if err != nil {
+			return nil, err
+		}
+		if needHot {
+			hotKeys := make([][]byte, 0, len(uniqueKeys))
+			for _, key := range uniqueKeys {
+				if ch := first[string(key)]; ch != nil && hotMinTx > 0 && ch.TxNum < hotMinTx {
+					continue
+				}
+				hotKeys = append(hotKeys, key)
+			}
+			if len(hotKeys) > 0 {
+				hotFirst, err := rawdb.ReadFirstStateKVChangesByKeysBlockRangeContext(r.ctx, r.db, hotFrom, hotTo, targetTxNum, headTxNum, owner, generation, domain, hotKeys)
+				if err != nil {
+					return nil, err
+				}
+				for _, change := range hotFirst {
+					if err := r.contextError(); err != nil {
+						return nil, err
+					}
+					consider(change)
+				}
+			}
+		}
+	}
+	if err := r.contextError(); err != nil {
+		return nil, err
+	}
+	for _, key := range uniqueKeys {
 		r.rememberFirst(targetTxNum, headTxNum, snapshots.StateHistoryQuery{FlatDomain: rawdb.StateFlatDomainKVLatest, Owner: owner, Generation: generation, Domain: domain, Key: key}, first[string(key)])
 	}
 	latest := r.latestAtTxNum(headTxNum)
-	for _, key := range keys {
+	for _, key := range uniqueKeys {
 		keyString := string(key)
 		if change := first[keyString]; change != nil {
 			value, exists := previousStateDomainValue(change)

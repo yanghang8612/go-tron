@@ -318,6 +318,7 @@ func (t *httpServerConn) SetWriteDeadline(time.Time) error { return nil }
 
 // ServeHTTP serves JSON-RPC requests over HTTP.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	entryTime := time.Now()
 	// Permit dumb empty requests for remote health-checks (AWS)
 	if r.Method == http.MethodGet && r.ContentLength == 0 && r.URL.RawQuery == "" {
 		w.WriteHeader(http.StatusOK)
@@ -328,13 +329,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Create request-scoped context.
+	// Create request-scoped context anchored to HTTP handler entry so slow body
+	// uploads cannot extend execution past the server's WriteTimeout.
 	connInfo := PeerInfo{Transport: "http", RemoteAddr: r.RemoteAddr}
 	connInfo.HTTP.Version = r.Proto
 	connInfo.HTTP.Host = r.Host
 	connInfo.HTTP.Origin = r.Header.Get("Origin")
 	connInfo.HTTP.UserAgent = r.Header.Get("User-Agent")
-	ctx := r.Context()
+	ctx := WithHTTPRequestDeadline(r.Context(), entryTime)
 	ctx = context.WithValue(ctx, peerInfoContextKey{}, connInfo)
 
 	// Extract trace context from incoming headers.
@@ -376,6 +378,35 @@ func (s *Server) validateRequest(r *http.Request) (int, error) {
 	return http.StatusUnsupportedMediaType, err
 }
 
+type httpRequestDeadlineKey struct{}
+
+// executionBudgetFromWriteTimeout computes a continuous, monotonic execution
+// budget from an HTTP WriteTimeout by reserving up to 100ms (capped at half
+// of WriteTimeout) to flush the JSON timeout error before net/http cuts the
+// connection.
+func executionBudgetFromWriteTimeout(wt time.Duration) time.Duration {
+	reserve := min(100*time.Millisecond, wt/2)
+	return wt - reserve
+}
+
+// WithHTTPRequestDeadline anchors an absolute request execution deadline derived
+// from the HTTP server's WriteTimeout at handler entry (before middleware wait
+// or request body decoding). Existing anchored deadlines are preserved.
+func WithHTTPRequestDeadline(ctx context.Context, now time.Time) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	if _, exists := ctx.Value(httpRequestDeadlineKey{}).(time.Time); exists {
+		return ctx
+	}
+	httpSrv, ok := ctx.Value(http.ServerContextKey).(*http.Server)
+	if !ok || httpSrv.WriteTimeout <= 0 {
+		return ctx
+	}
+	deadline := now.Add(executionBudgetFromWriteTimeout(httpSrv.WriteTimeout))
+	return context.WithValue(ctx, httpRequestDeadlineKey{}, deadline)
+}
+
 // ContextRequestTimeout returns the request timeout derived from the given context.
 func ContextRequestTimeout(ctx context.Context) (time.Duration, bool) {
 	timeout := time.Duration(math.MaxInt64)
@@ -391,18 +422,16 @@ func ContextRequestTimeout(ctx context.Context) (time.Duration, bool) {
 		setTimeout(time.Until(deadline))
 	}
 
-	// If the context is an HTTP request context, use the server's WriteTimeout.
+	if entryDeadline, ok := ctx.Value(httpRequestDeadlineKey{}).(time.Time); ok {
+		setTimeout(time.Until(entryDeadline))
+		return timeout, hasTimeout
+	}
+
+	// If the context is an HTTP request context without an anchored entry
+	// deadline, derive the budget from the server's WriteTimeout.
 	httpSrv, ok := ctx.Value(http.ServerContextKey).(*http.Server)
 	if ok && httpSrv.WriteTimeout > 0 {
-		wt := httpSrv.WriteTimeout
-		// When a write timeout is configured, we need to send the response message before
-		// the HTTP server cuts connection. So our internal timeout must be earlier than
-		// the server's true timeout.
-		//
-		// Note: Timeouts are sanitized to be a minimum of 1 second.
-		// Also see issue: https://github.com/golang/go/issues/47229
-		wt -= 100 * time.Millisecond
-		setTimeout(wt)
+		setTimeout(executionBudgetFromWriteTimeout(httpSrv.WriteTimeout))
 	}
 
 	return timeout, hasTimeout

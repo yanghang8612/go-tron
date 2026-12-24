@@ -140,15 +140,47 @@ var (
 		Name:  "external.ipv6",
 		Usage: "IPv6 address advertised in P2P discovery and hello messages",
 	}
+	httpAddrFlag = &cli.StringFlag{
+		Name:    "http.addr",
+		Usage:   "HTTP API listening host/IP (empty binds all interfaces)",
+		EnvVars: []string{"GTRON_HTTP_ADDR"},
+	}
 	httpPortFlag = &cli.IntFlag{
 		Name:  "http.port",
-		Usage: "HTTP API port",
+		Usage: "HTTP API port (0 = disabled)",
 		Value: 8090,
+	}
+	httpCORSDomainFlag = &cli.StringFlag{
+		Name:    "http.corsdomain",
+		Usage:   "Comma-separated list of allowed CORS origins for TRON HTTP API (e.g. \"*\" or \"https://a.com,https://b.com\"; empty = disabled)",
+		EnvVars: []string{"GTRON_HTTP_CORSDOMAIN"},
+	}
+	httpWriteTimeoutFlag = &cli.DurationFlag{
+		Name:    "http.write-timeout",
+		Usage:   "HTTP API server write timeout",
+		Value:   tronapi.DefaultHTTPWriteTimeout,
+		EnvVars: []string{"GTRON_HTTP_WRITE_TIMEOUT"},
+	}
+	jsonrpcAddrFlag = &cli.StringFlag{
+		Name:    "jsonrpc.addr",
+		Usage:   "JSON-RPC listening host/IP (empty binds all interfaces)",
+		EnvVars: []string{"GTRON_JSONRPC_ADDR"},
 	}
 	jsonrpcPortFlag = &cli.IntFlag{
 		Name:  "jsonrpc.port",
-		Usage: "JSON-RPC port",
+		Usage: "JSON-RPC port (0 = disabled)",
 		Value: 8545,
+	}
+	rpcCORSDomainFlag = &cli.StringFlag{
+		Name:    "rpc.corsdomain",
+		Usage:   "Comma-separated list of allowed CORS origins for JSON-RPC API (e.g. \"*\" or \"https://a.com,https://b.com\"; empty = disabled)",
+		EnvVars: []string{"GTRON_RPC_CORSDOMAIN"},
+	}
+	rpcTimeoutFlag = &cli.DurationFlag{
+		Name:    "rpc.timeout",
+		Usage:   "JSON-RPC HTTP server write/request timeout",
+		Value:   jsonrpc.DefaultHTTPWriteTimeout,
+		EnvVars: []string{"GTRON_RPC_TIMEOUT"},
 	}
 	testnetFlag = &cli.BoolFlag{
 		Name:  "testnet",
@@ -305,6 +337,11 @@ var (
 		Usage: "PBFT quorum signature count override (0 = mainnet default 19)",
 		Value: 0,
 	}
+	grpcAddrFlag = &cli.StringFlag{
+		Name:    "grpc.addr",
+		Usage:   "gRPC Wallet service listening host/IP (empty binds all interfaces)",
+		EnvVars: []string{"GTRON_GRPC_ADDR"},
+	}
 	grpcPortFlag = &cli.IntFlag{
 		Name:  "grpc.port",
 		Usage: "gRPC Wallet service port (0 = disabled)",
@@ -326,6 +363,42 @@ var (
 		Usage:   "Maximum OR-topic alternatives per topic position in eth_getLogs / eth_newFilter / eth_subscribe",
 		Value:   jsonrpc.DefaultMaxSubTopics,
 		EnvVars: []string{"GTRON_RPC_LOGS_MAX_SUBTOPICS"},
+	}
+	rpcLogsMaxAddressesFlag = &cli.IntFlag{
+		Name:    "rpc.logs.max-addresses",
+		Usage:   "Maximum addresses accepted in a single eth_getLogs / eth_newFilter / eth_subscribe query",
+		Value:   jsonrpc.MaxFilterAddresses,
+		EnvVars: []string{"GTRON_RPC_LOGS_MAX_ADDRESSES"},
+	}
+	rpcMaxFiltersFlag = &cli.IntFlag{
+		Name:    "rpc.max-filters",
+		Usage:   "Maximum concurrent active JSON-RPC poll filters (eth_newFilter / eth_newBlockFilter)",
+		Value:   jsonrpc.DefaultMaxFilters,
+		EnvVars: []string{"GTRON_RPC_MAX_FILTERS"},
+	}
+	rpcMaxFilterItemsFlag = &cli.IntFlag{
+		Name:    "rpc.max-filter-items",
+		Usage:   "Maximum buffered pending items per active JSON-RPC poll filter",
+		Value:   jsonrpc.DefaultMaxFilterItems,
+		EnvVars: []string{"GTRON_RPC_MAX_FILTER_ITEMS"},
+	}
+	rpcWSMaxConnsFlag = &cli.IntFlag{
+		Name:    "rpc.ws.max-conns",
+		Usage:   "Maximum concurrent JSON-RPC WebSocket connections",
+		Value:   jsonrpc.DefaultMaxWSConnections,
+		EnvVars: []string{"GTRON_RPC_WS_MAX_CONNS"},
+	}
+	rpcWSMaxSubsPerConnFlag = &cli.IntFlag{
+		Name:    "rpc.ws.max-subs-per-conn",
+		Usage:   "Maximum active subscriptions per JSON-RPC WebSocket connection",
+		Value:   jsonrpc.DefaultMaxWSSubsPerConn,
+		EnvVars: []string{"GTRON_RPC_WS_MAX_SUBS_PER_CONN"},
+	}
+	rpcWSPingIntervalFlag = &cli.DurationFlag{
+		Name:    "rpc.ws.ping-interval",
+		Usage:   "Keepalive ping interval for JSON-RPC WebSocket connections",
+		Value:   jsonrpc.DefaultWSPingInterval,
+		EnvVars: []string{"GTRON_RPC_WS_PING_INTERVAL"},
 	}
 	rpcMaxBatchSizeFlag = &cli.IntFlag{
 		Name:    "rpc.max-batch-size",
@@ -707,12 +780,25 @@ var app = &cli.App{
 		discoverPortFlag,
 		externalIPFlag,
 		externalIPv6Flag,
+		httpAddrFlag,
 		httpPortFlag,
+		httpCORSDomainFlag,
+		httpWriteTimeoutFlag,
+		jsonrpcAddrFlag,
 		jsonrpcPortFlag,
+		rpcCORSDomainFlag,
+		rpcTimeoutFlag,
+		grpcAddrFlag,
 		grpcPortFlag,
 		grpcMaxConcurrentStreamsFlag,
 		rpcLogsMaxBlockRangeFlag,
 		rpcLogsMaxSubTopicsFlag,
+		rpcLogsMaxAddressesFlag,
+		rpcMaxFiltersFlag,
+		rpcMaxFilterItemsFlag,
+		rpcWSMaxConnsFlag,
+		rpcWSMaxSubsPerConnFlag,
+		rpcWSPingIntervalFlag,
 		rpcMaxBatchSizeFlag,
 		rpcMaxResponseSizeFlag,
 		rpcMaxRequestSizeFlag,
@@ -1011,6 +1097,10 @@ func gtron(ctx *cli.Context) error {
 		return err
 	}
 	cfg := makeConfig(ctx)
+	apiCfg, err := resolveAPIServerConfig(ctx)
+	if err != nil {
+		return err
+	}
 	if cfg.ConstantCallTimeoutMs < 0 || cfg.ConstantCallTimeoutMs > math.MaxInt64/int64(time.Millisecond) {
 		return fmt.Errorf("--%s must be between 0 and %d", vmConstantCallTimeoutFlag.Name, math.MaxInt64/int64(time.Millisecond))
 	}
@@ -1546,25 +1636,46 @@ func gtron(ctx *cli.Context) error {
 		})
 	}()
 
-	apiServer := tronapi.NewServerWithOptions(backend, cfg.HTTPPort, tronapi.ServerOptions{
-		RateLimiter:    rateLimitMgr,
-		MaxRequestSize: cfg.RPCMaxRequestSize,
-	})
-	jrpcServer := jsonrpc.NewServerWithOptions(backend, cfg.JSONRPCPort, jsonrpc.ServerOptions{
-		LogQueryLimits: jsonrpc.LogQueryLimits{
-			MaxBlockRange: cfg.RPCMaxLogBlockRange,
-			MaxSubTopics:  cfg.RPCMaxLogSubTopics,
-		},
-		MaxBatchSize:    cfg.RPCMaxBatchSize,
-		MaxResponseSize: cfg.RPCMaxResponseSize,
-		MaxRequestSize:  cfg.RPCMaxRequestSize,
-		RateLimiter:     rateLimitMgr,
-	})
-	jrpcLifecycle = newOnceStopLifecycle(jrpcServer)
-	grpcServer := grpcapi.NewServerWithOptions(backend, fmt.Sprintf(":%d", cfg.GRPCPort), grpcapi.ServerOptions{
-		MaxConcurrentStreams: uint32(cfg.GRPCMaxConcurrentStreams),
-		RateLimiter:          rateLimitMgr,
-	})
+	var apiServer *tronapi.Server
+	if apiCfg.HTTPPort > 0 {
+		apiServer = tronapi.NewServerWithOptions(backend, apiCfg.HTTPPort, tronapi.ServerOptions{
+			Addr:               apiCfg.HTTPAddr,
+			RateLimiter:        rateLimitMgr,
+			MaxRequestSize:     cfg.RPCMaxRequestSize,
+			CORSAllowedOrigins: apiCfg.HTTPCORSAllowed,
+			WriteTimeout:       apiCfg.HTTPWriteTimeout,
+		})
+	}
+	var jrpcServer *jsonrpc.Server
+	if apiCfg.JSONRPCPort > 0 {
+		jrpcServer = jsonrpc.NewServerWithOptions(backend, apiCfg.JSONRPCPort, jsonrpc.ServerOptions{
+			Addr: apiCfg.JSONRPCAddr,
+			LogQueryLimits: jsonrpc.LogQueryLimits{
+				MaxBlockRange: cfg.RPCMaxLogBlockRange,
+				MaxSubTopics:  cfg.RPCMaxLogSubTopics,
+				MaxAddresses:  apiCfg.RPCMaxLogAddresses,
+			},
+			MaxBatchSize:       cfg.RPCMaxBatchSize,
+			MaxResponseSize:    cfg.RPCMaxResponseSize,
+			MaxRequestSize:     cfg.RPCMaxRequestSize,
+			MaxFilters:         apiCfg.RPCMaxFilters,
+			MaxFilterItems:     apiCfg.RPCMaxFilterItems,
+			RateLimiter:        rateLimitMgr,
+			CORSAllowedOrigins: apiCfg.RPCCORSAllowed,
+			WriteTimeout:       apiCfg.RPCTimeout,
+			WSMaxConns:         apiCfg.RPCWSMaxConns,
+			WSMaxSubsPerConn:   apiCfg.RPCWSMaxSubsPerConn,
+			WSPingInterval:     apiCfg.RPCWSPingInterval,
+		})
+		jrpcLifecycle = newOnceStopLifecycle(jrpcServer)
+	}
+	var grpcServer *grpcapi.Server
+	if apiCfg.GRPCPort > 0 {
+		grpcServer = grpcapi.NewServerWithOptions(backend, formatServerListenAddr(apiCfg.GRPCAddr, apiCfg.GRPCPort), grpcapi.ServerOptions{
+			MaxConcurrentStreams: uint32(cfg.GRPCMaxConcurrentStreams),
+			RateLimiter:          rateLimitMgr,
+		})
+	}
 
 	// Create P2P layer
 	broadcaster = tnet.NewBroadcastService(nil)
@@ -1809,9 +1920,13 @@ func gtron(ctx *cli.Context) error {
 			Dir:  stateSnapshotDir,
 		}))
 	}
-	stack.RegisterLifecycle(apiServer)
-	stack.RegisterLifecycle(jrpcLifecycle)
-	if cfg.GRPCPort > 0 {
+	if apiServer != nil {
+		stack.RegisterLifecycle(apiServer)
+	}
+	if jrpcLifecycle != nil {
+		stack.RegisterLifecycle(jrpcLifecycle)
+	}
+	if grpcServer != nil {
 		stack.RegisterLifecycle(grpcServer)
 	}
 	if cfg.PProfPort > 0 {
@@ -2427,9 +2542,9 @@ func gtron(ctx *cli.Context) error {
 	nodeLog.Info("gtron started",
 		"chain", chainConfig.ChainID,
 		"head", bc.CurrentBlock().Number(),
-		"http", fmt.Sprintf(":%d", cfg.HTTPPort),
-		"jsonrpc", fmt.Sprintf(":%d", cfg.JSONRPCPort),
-		"grpc", fmt.Sprintf(":%d", cfg.GRPCPort),
+		"http", formatOptionalListenAddr(apiCfg.HTTPAddr, apiCfg.HTTPPort),
+		"jsonrpc", formatOptionalListenAddr(apiCfg.JSONRPCAddr, apiCfg.JSONRPCPort),
+		"grpc", formatOptionalListenAddr(apiCfg.GRPCAddr, apiCfg.GRPCPort),
 		"p2p", fmt.Sprintf(":%d", cfg.P2PPort),
 		"datadir", cfg.DataDir)
 

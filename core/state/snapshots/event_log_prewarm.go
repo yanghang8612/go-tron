@@ -17,23 +17,38 @@ const (
 	// without competing with live sync or RPC traffic.
 	DefaultEventLogPrewarmBytesPerSec int64 = 256 << 20
 
-	maxEventLogPrewarmWarnLogs = 5
+	// DefaultEventLogBackfillWorkers caps Phase-2 background full semantic
+	// verification workers for active event-log companion sets missing from
+	// the persistent verification cache (e.g. offline-upgraded V8 segments).
+	DefaultEventLogBackfillWorkers = 2
+
+	eventLogBackfillPersistBatchSegments = 16
+	maxEventLogPrewarmWarnLogs           = 5
 )
 
-var eventLogPrewarmBytesPerSec atomic.Int64
+var (
+	eventLogPrewarmBytesPerSec            atomic.Int64
+	eventLogBackfillWorkers               atomic.Int32
+	testBeforeEventLogBackfillSegmentHook func(ref SegmentRef)
+)
 
 func init() {
 	eventLogPrewarmBytesPerSec.Store(DefaultEventLogPrewarmBytesPerSec)
+	eventLogBackfillWorkers.Store(DefaultEventLogBackfillWorkers)
 }
 
-// StartEventLogVerificationPrewarm starts a single gentle background worker
-// that pre-authenticates persistent event-log-index companion proofs from
-// newest to oldest into the manager's in-memory verification cache. This
-// preserves full post-restart SHA-256 content authentication while eliminating
-// multi-second synchronous first-touch hashing spikes on cold eth_getLogs RPCs.
+// StartEventLogVerificationPrewarm starts background verification warming for
+// active cold event-log companion sets from newest to oldest:
+//   - Phase 1: a single sequential QD=1 worker pre-authenticates persistent
+//     event-log-index companion proofs via SHA-256 into the in-memory cache.
+//   - Phase 2: bounded low-priority workers (default 2) backfill any remaining
+//     active companion sets absent from both memory and the persistent cache
+//     via full semantic verification (verifyEventLogIndexContextWithOpts),
+//     periodically persisting newly proven entries so cold eth_getLogs RPCs
+//     never stall on synchronous verification after offline upgrades.
 //
-// The returned stop function cancels and waits for the worker to exit. Calling
-// Manager.Close also stops and joins the worker cleanly.
+// The returned stop function cancels and waits for all workers to exit. Calling
+// Manager.Close also stops and joins the workers cleanly.
 func (m *Manager) StartEventLogVerificationPrewarm(ctx context.Context) func() {
 	if m == nil || m.pinned || m.chainVerificationCache == nil {
 		return func() {}
@@ -56,7 +71,10 @@ func (m *Manager) StartEventLogVerificationPrewarm(ctx context.Context) func() {
 		if indexRefs[i].ToTxNum != indexRefs[j].ToTxNum {
 			return indexRefs[i].ToTxNum > indexRefs[j].ToTxNum
 		}
-		return indexRefs[i].FromTxNum > indexRefs[j].FromTxNum
+		if indexRefs[i].FromTxNum != indexRefs[j].FromTxNum {
+			return indexRefs[i].FromTxNum > indexRefs[j].FromTxNum
+		}
+		return indexRefs[i].Path < indexRefs[j].Path
 	})
 	evRefs := eventLogRefs(manifest)
 
@@ -103,6 +121,7 @@ func (m *Manager) StartEventLogVerificationPrewarm(ctx context.Context) func() {
 			activeIndexByPath[ref.Path] = ref
 		}
 
+		// Phase 1: fast SHA-256 prewarm for entries already in eventPersistent.
 		var (
 			verifiedCount int
 			skippedCount  int
@@ -187,6 +206,10 @@ func (m *Manager) StartEventLogVerificationPrewarm(ctx context.Context) func() {
 				"bytes", totalBytes,
 				"elapsed", time.Since(started).Round(time.Millisecond))
 		}
+
+		// Phase 2: background semantic verification backfill for active
+		// event-log companion sets not yet in memory or persistent cache.
+		m.runEventLogVerificationBackfill(runCtx)
 	}()
 
 	var stopOnce sync.Once
@@ -195,6 +218,181 @@ func (m *Manager) StartEventLogVerificationPrewarm(ctx context.Context) func() {
 			cancel()
 			<-done
 		})
+	}
+}
+
+func (m *Manager) runEventLogVerificationBackfill(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	curManifest, mErr := m.currentManifest()
+	if mErr != nil || curManifest == nil {
+		return
+	}
+	curIndexes := eventLogIndexRefs(curManifest)
+	if len(curIndexes) == 0 {
+		return
+	}
+	sortedIndexes := append([]SegmentRef(nil), curIndexes...)
+	sort.Slice(sortedIndexes, func(i, j int) bool {
+		if sortedIndexes[i].ToTxNum != sortedIndexes[j].ToTxNum {
+			return sortedIndexes[i].ToTxNum > sortedIndexes[j].ToTxNum
+		}
+		if sortedIndexes[i].FromTxNum != sortedIndexes[j].FromTxNum {
+			return sortedIndexes[i].FromTxNum > sortedIndexes[j].FromTxNum
+		}
+		return sortedIndexes[i].Path < sortedIndexes[j].Path
+	})
+	curEvRefs := eventLogRefs(curManifest)
+
+	backfillRefs := make([]SegmentRef, 0, len(sortedIndexes))
+	for _, indexRef := range sortedIndexes {
+		if ctx.Err() != nil {
+			return
+		}
+		companions := eventLogRefsForIndex(curEvRefs, indexRef)
+		if !eventLogRangeCoveredByRefs(companions, indexRef.FromTxNum, indexRef.ToTxNum) {
+			continue
+		}
+		if m.chainVerificationCache.needsEventLogBackfill(m.dir, indexRef, companions) {
+			backfillRefs = append(backfillRefs, indexRef)
+		}
+	}
+	if len(backfillRefs) == 0 {
+		return
+	}
+
+	phase2Started := time.Now()
+	workers := int(eventLogBackfillWorkers.Load())
+	if workers <= 0 {
+		workers = DefaultEventLogBackfillWorkers
+	}
+	if workers > len(backfillRefs) {
+		workers = len(backfillRefs)
+	}
+
+	var (
+		manifestMu        sync.Mutex
+		cachedManifest    = curManifest
+		cachedEvRefs      = curEvRefs
+		cachedIndexByPath = make(map[string]SegmentRef, len(curIndexes))
+	)
+	for _, ref := range curIndexes {
+		cachedIndexByPath[ref.Path] = ref
+	}
+	lookupActiveCompanions := func(indexRef SegmentRef) ([]SegmentRef, bool) {
+		liveManifest, err := m.currentManifest()
+		if err != nil || liveManifest == nil {
+			return nil, false
+		}
+		manifestMu.Lock()
+		if liveManifest != cachedManifest {
+			cachedManifest = liveManifest
+			cachedEvRefs = eventLogRefs(liveManifest)
+			liveIndexes := eventLogIndexRefs(liveManifest)
+			cachedIndexByPath = make(map[string]SegmentRef, len(liveIndexes))
+			for _, ref := range liveIndexes {
+				cachedIndexByPath[ref.Path] = ref
+			}
+		}
+		curRef, stillActive := cachedIndexByPath[indexRef.Path]
+		evSnapshot := cachedEvRefs
+		manifestMu.Unlock()
+		if !stillActive || curRef != indexRef {
+			return nil, false
+		}
+		companions := eventLogRefsForIndex(evSnapshot, indexRef)
+		if !eventLogRangeCoveredByRefs(companions, indexRef.FromTxNum, indexRef.ToTxNum) {
+			return nil, false
+		}
+		return companions, true
+	}
+
+	var (
+		nextIdx          atomic.Int64
+		backfillVerified atomic.Int64
+		backfillSkipped  atomic.Int64
+		backfillErrors   atomic.Int64
+		backfillWarned   atomic.Int64
+		wg               sync.WaitGroup
+	)
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(backfillRefs) {
+					return
+				}
+				indexRef := backfillRefs[idx]
+				if hook := testBeforeEventLogBackfillSegmentHook; hook != nil {
+					hook(indexRef)
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				companions, active := lookupActiveCompanions(indexRef)
+				if !active {
+					backfillSkipped.Add(1)
+					continue
+				}
+				if !m.chainVerificationCache.needsEventLogBackfill(m.dir, indexRef, companions) {
+					backfillSkipped.Add(1)
+					continue
+				}
+				_, route, admitted, vErr := m.chainVerificationCache.verifyEventLogIndexContextInternal(
+					ctx,
+					m.dir,
+					indexRef,
+					companions,
+					true,
+					func() bool {
+						curCompanions, stillActive := lookupActiveCompanions(indexRef)
+						return stillActive && sameEventLogCompanionRefs(companions, curCompanions)
+					},
+				)
+				if ctx.Err() != nil {
+					return
+				}
+				if vErr != nil {
+					if errors.Is(vErr, os.ErrNotExist) {
+						backfillSkipped.Add(1)
+					} else {
+						backfillErrors.Add(1)
+						if backfillWarned.Add(1) <= maxEventLogPrewarmWarnLogs {
+							coldSnapshotLog.Warn("Event-log verification backfill failed for segment",
+								"path", indexRef.Path, "from", indexRef.FromTxNum, "to", indexRef.ToTxNum, "err", vErr)
+						}
+					}
+					continue
+				}
+				if admitted && route == chainFreezerVerificationFull {
+					if n := backfillVerified.Add(1); n%eventLogBackfillPersistBatchSegments == 0 {
+						m.chainVerificationCache.persistPendingAdvisory()
+					}
+				} else {
+					backfillSkipped.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		return
+	}
+	m.chainVerificationCache.flushPendingAdvisory()
+	if verified := backfillVerified.Load(); verified > 0 || backfillErrors.Load() > 0 {
+		coldSnapshotLog.Info("Event-log verification backfill complete",
+			"total", len(backfillRefs),
+			"verified", verified,
+			"skipped", backfillSkipped.Load(),
+			"errors", backfillErrors.Load(),
+			"elapsed", time.Since(phase2Started).Round(time.Millisecond))
 	}
 }
 

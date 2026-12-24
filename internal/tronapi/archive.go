@@ -1,12 +1,140 @@
 package tronapi
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/types"
+	apipb "github.com/tronprotocol/go-tron/proto/api"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
+
+// Optional historical-state archive interfaces implemented by backends that
+// support /walletarchive/getcontractinfo and /walletarchive/getmemofee.
+type contractInfoAtBackend interface {
+	GetContractInfoAt(addr common.Address, blockNum uint64) (*contractpb.SmartContractDataWrapper, error)
+}
+
+type memoFeeAtBackend interface {
+	GetMemoFeePricesAt(blockNum uint64) (string, error)
+}
+
+// Optional per-method context-aware archive interfaces. When implemented by
+// the underlying backend, HTTP archive/solidity/pbft handlers pass r.Context()
+// directly so client cancellation or timeout aborts deep historical reads
+// immediately without breaking existing mock backends.
+type getAccountAtContextBackend interface {
+	GetAccountAtContext(ctx context.Context, addr common.Address, blockNum uint64) (*types.Account, error)
+}
+type getAccountResourceAtContextBackend interface {
+	GetAccountResourceAtContext(ctx context.Context, addr common.Address, blockNum uint64) (*AccountResource, error)
+}
+type getAccountNetAtContextBackend interface {
+	GetAccountNetAtContext(ctx context.Context, addr common.Address, blockNum uint64) (*apipb.AccountNetMessage, error)
+}
+type getRewardAtContextBackend interface {
+	GetRewardAtContext(ctx context.Context, addr common.Address, blockNum uint64) (*RewardInfo, error)
+}
+type getDelegatedResourceAccountIndexV2AtContextBackend interface {
+	GetDelegatedResourceAccountIndexV2AtContext(ctx context.Context, addr common.Address, blockNum uint64) (*DelegationIndexInfo, error)
+}
+type getChainParametersAtContextBackend interface {
+	GetChainParametersAtContext(ctx context.Context, blockNum uint64) ([]ChainParameter, error)
+}
+type listWitnessesAtContextBackend interface {
+	ListWitnessesAtContext(ctx context.Context, blockNum uint64) ([]*WitnessInfo, error)
+}
+type getPaginatedNowWitnessListAtContextBackend interface {
+	GetPaginatedNowWitnessListAtContext(ctx context.Context, blockNum uint64, offset, limit int64) ([]*WitnessInfo, error)
+}
+type getAssetIssueListAtContextBackend interface {
+	GetAssetIssueListAtContext(ctx context.Context, blockNum uint64) ([]*contractpb.AssetIssueContract, error)
+}
+type getAssetIssueListPaginatedAtContextBackend interface {
+	GetAssetIssueListPaginatedAtContext(ctx context.Context, offset, limit int, blockNum uint64) ([]*contractpb.AssetIssueContract, error)
+}
+type getAssetIssueByNameAtContextBackend interface {
+	GetAssetIssueByNameAtContext(ctx context.Context, name []byte, blockNum uint64) (*contractpb.AssetIssueContract, error)
+}
+type listProposalsAtContextBackend interface {
+	ListProposalsAtContext(ctx context.Context, blockNum uint64) ([]*ProposalInfo, error)
+}
+type listProposalsPaginatedAtContextBackend interface {
+	ListProposalsPaginatedAtContext(ctx context.Context, offset, limit int, blockNum uint64) ([]*ProposalInfo, error)
+}
+type listExchangesAtContextBackend interface {
+	ListExchangesAtContext(ctx context.Context, blockNum uint64) ([]*corepb.Exchange, error)
+}
+type listExchangesPaginatedAtContextBackend interface {
+	ListExchangesPaginatedAtContext(ctx context.Context, offset, limit int, blockNum uint64) ([]*corepb.Exchange, error)
+}
+type getContractInfoAtContextBackend interface {
+	GetContractInfoAtContext(ctx context.Context, addr common.Address, blockNum uint64) (*contractpb.SmartContractDataWrapper, error)
+}
+type getMemoFeePricesAtContextBackend interface {
+	GetMemoFeePricesAtContext(ctx context.Context, blockNum uint64) (string, error)
+}
+
+type archiveOptionalBackends struct {
+	contractInfoAt contractInfoAtBackend
+	memoFeeAt      memoFeeAtBackend
+
+	getAccountAt                         getAccountAtContextBackend
+	getAccountResourceAt                 getAccountResourceAtContextBackend
+	getAccountNetAt                      getAccountNetAtContextBackend
+	getRewardAt                          getRewardAtContextBackend
+	getDelegatedResourceAccountIndexV2At getDelegatedResourceAccountIndexV2AtContextBackend
+	getChainParametersAt                 getChainParametersAtContextBackend
+	listWitnessesAt                      listWitnessesAtContextBackend
+	getPaginatedNowWitnessListAt         getPaginatedNowWitnessListAtContextBackend
+	getAssetIssueListAt                  getAssetIssueListAtContextBackend
+	getAssetIssueListPaginatedAt         getAssetIssueListPaginatedAtContextBackend
+	getAssetIssueByNameAt                getAssetIssueByNameAtContextBackend
+	listProposalsAt                      listProposalsAtContextBackend
+	listProposalsPaginatedAt             listProposalsPaginatedAtContextBackend
+	listExchangesAt                      listExchangesAtContextBackend
+	listExchangesPaginatedAt             listExchangesPaginatedAtContextBackend
+	getContractInfoAt                    getContractInfoAtContextBackend
+	getMemoFeePricesAt                   getMemoFeePricesAtContextBackend
+}
+
+func newArchiveOptionalBackends(backend Backend) archiveOptionalBackends {
+	var opt archiveOptionalBackends
+	opt.contractInfoAt, _ = backend.(contractInfoAtBackend)
+	opt.memoFeeAt, _ = backend.(memoFeeAtBackend)
+	opt.getAccountAt, _ = backend.(getAccountAtContextBackend)
+	opt.getAccountResourceAt, _ = backend.(getAccountResourceAtContextBackend)
+	opt.getAccountNetAt, _ = backend.(getAccountNetAtContextBackend)
+	opt.getRewardAt, _ = backend.(getRewardAtContextBackend)
+	opt.getDelegatedResourceAccountIndexV2At, _ = backend.(getDelegatedResourceAccountIndexV2AtContextBackend)
+	opt.getChainParametersAt, _ = backend.(getChainParametersAtContextBackend)
+	opt.listWitnessesAt, _ = backend.(listWitnessesAtContextBackend)
+	opt.getPaginatedNowWitnessListAt, _ = backend.(getPaginatedNowWitnessListAtContextBackend)
+	opt.getAssetIssueListAt, _ = backend.(getAssetIssueListAtContextBackend)
+	opt.getAssetIssueListPaginatedAt, _ = backend.(getAssetIssueListPaginatedAtContextBackend)
+	opt.getAssetIssueByNameAt, _ = backend.(getAssetIssueByNameAtContextBackend)
+	opt.listProposalsAt, _ = backend.(listProposalsAtContextBackend)
+	opt.listProposalsPaginatedAt, _ = backend.(listProposalsPaginatedAtContextBackend)
+	opt.listExchangesAt, _ = backend.(listExchangesAtContextBackend)
+	opt.listExchangesPaginatedAt, _ = backend.(listExchangesPaginatedAtContextBackend)
+	opt.getContractInfoAt, _ = backend.(getContractInfoAtContextBackend)
+	opt.getMemoFeePricesAt, _ = backend.(getMemoFeePricesAtContextBackend)
+	return opt
+}
+
+func requestContext(r *http.Request) context.Context {
+	if r != nil {
+		return r.Context()
+	}
+	return context.Background()
+}
 
 // RegisterArchiveRoutes registers /walletarchive/ prefixed read-only endpoints
 // for querying TRON native state (accounts, resources, staking/delegation,
@@ -28,6 +156,7 @@ func (api *API) RegisterArchiveRoutes(root *http.ServeMux) {
 	mux.HandleFunc("/walletarchive/getaccountresource", bind(api.handleGetAccountResource))
 	mux.HandleFunc("/walletarchive/getaccountnet", bind(api.handleGetAccountNet))
 	mux.HandleFunc("/walletarchive/getcontract", bind(api.handleGetContract))
+	mux.HandleFunc("/walletarchive/getcontractinfo", api.handleArchiveGetContractInfo)
 	mux.HandleFunc("/walletarchive/getaccountbalance", func(w http.ResponseWriter, r *http.Request) {
 		blockNum, cleanReq, ok := api.parseArchiveBlockNumber(w, r)
 		if !ok {
@@ -50,6 +179,7 @@ func (api *API) RegisterArchiveRoutes(root *http.ServeMux) {
 	mux.HandleFunc("/walletarchive/getburntrx", bind(api.handleGetBurnTrx))
 	mux.HandleFunc("/walletarchive/getbandwidthprices", bind(api.handleGetBandwidthPrices))
 	mux.HandleFunc("/walletarchive/getenergyprices", bind(api.handleGetEnergyPrices))
+	mux.HandleFunc("/walletarchive/getmemofee", api.handleArchiveGetMemoFee)
 	mux.HandleFunc("/walletarchive/listproposals", bind(api.handleListProposals))
 	mux.HandleFunc("/walletarchive/getproposalbyid", bind(api.handleGetProposalById))
 	mux.HandleFunc("/walletarchive/getpaginatedproposallist", bind(api.handleGetPaginatedProposalList))
@@ -190,4 +320,102 @@ func (api *API) parseArchiveBlockNumber(w http.ResponseWriter, r *http.Request) 
 	}
 	w.Header().Set("X-Tron-Archive-Block-Number", strconv.FormatUint(blockNum, 10))
 	return blockNum, cleanReq, true
+}
+
+func (api *API) handleArchiveGetContractInfo(w http.ResponseWriter, r *http.Request) {
+	blockNum, cleanReq, ok := api.parseArchiveBlockNumber(w, r)
+	if !ok {
+		return
+	}
+	if api.archiveOpt.getContractInfoAt == nil && api.archiveOpt.contractInfoAt == nil {
+		http.Error(w, "archive getcontractinfo not supported by backend", http.StatusNotImplemented)
+		return
+	}
+	var (
+		value   string
+		visible bool
+	)
+	if cleanReq.Method == http.MethodGet {
+		q := cleanReq.URL.Query()
+		value = q.Get("value")
+		visible = strings.EqualFold(q.Get("visible"), "true")
+	} else {
+		var body struct {
+			Value   string `json:"value"`
+			Visible bool   `json:"visible"`
+		}
+		if err := json.NewDecoder(cleanReq.Body).Decode(&body); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		value = body.Value
+		visible = body.Visible
+	}
+	if value == "" {
+		http.Error(w, "value required", http.StatusBadRequest)
+		return
+	}
+	addr, err := parseAddress(value, visible)
+	if err != nil {
+		httpFieldErr(w, "value", err)
+		return
+	}
+	var wrapper *contractpb.SmartContractDataWrapper
+	if api.archiveOpt.getContractInfoAt != nil {
+		wrapper, err = api.archiveOpt.getContractInfoAt.GetContractInfoAtContext(requestContext(cleanReq), addr, blockNum)
+	} else {
+		wrapper, err = api.archiveOpt.contractInfoAt.GetContractInfoAt(addr, blockNum)
+	}
+	if err != nil {
+		if contractLookupNotFound(err) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte("{}"))
+			return
+		}
+		writeBackendError(w, err)
+		return
+	}
+	if wrapper == nil {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("{}"))
+		return
+	}
+	data, err := responseTronJSON(w).withVisible(visible).marshal(wrapper)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(data)
+}
+
+func (api *API) handleArchiveGetMemoFee(w http.ResponseWriter, r *http.Request) {
+	blockNum, cleanReq, ok := api.parseArchiveBlockNumber(w, r)
+	if !ok {
+		return
+	}
+	if api.archiveOpt.getMemoFeePricesAt == nil && api.archiveOpt.memoFeeAt == nil {
+		http.Error(w, "archive getmemofee not supported by backend", http.StatusNotImplemented)
+		return
+	}
+	var (
+		got string
+		err error
+	)
+	if api.archiveOpt.getMemoFeePricesAt != nil {
+		got, err = api.archiveOpt.getMemoFeePricesAt.GetMemoFeePricesAtContext(requestContext(cleanReq), blockNum)
+	} else {
+		got, err = api.archiveOpt.memoFeeAt.GetMemoFeePricesAt(blockNum)
+	}
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	prices := "0:0"
+	if got != "" {
+		prices = got
+	}
+	data, _ := json.Marshal(map[string]any{"prices": prices})
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(data)
 }

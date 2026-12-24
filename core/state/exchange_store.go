@@ -169,7 +169,13 @@ func (s *StateDB) ListExchanges(latestID int64) []*corepb.Exchange {
 // ListExchangesStrict enumerates the V1 bucket over ids 1..latestID and
 // surfaces storage/corruption errors instead of silently skipping bad rows.
 func (s *StateDB) ListExchangesStrict(latestID int64) ([]*corepb.Exchange, error) {
-	return s.listExchangesStrict(exchangeKVDiscriminatorV1, latestID)
+	return s.listExchangesRangeStrict(exchangeKVDiscriminatorV1, 1, latestID)
+}
+
+// ListExchangesRangeStrict enumerates the V1 bucket over the inclusive numeric
+// ID interval [startID, endID], skipping missing IDs and surfacing decode errors.
+func (s *StateDB) ListExchangesRangeStrict(startID, endID int64) ([]*corepb.Exchange, error) {
+	return s.listExchangesRangeStrict(exchangeKVDiscriminatorV1, startID, endID)
 }
 
 // ListExchangesV2 enumerates the V2 bucket over ids 1..latestID.
@@ -180,17 +186,49 @@ func (s *StateDB) ListExchangesV2(latestID int64) []*corepb.Exchange {
 // ListExchangesV2Strict enumerates the V2 bucket over ids 1..latestID and
 // surfaces storage/corruption errors instead of silently skipping bad rows.
 func (s *StateDB) ListExchangesV2Strict(latestID int64) ([]*corepb.Exchange, error) {
-	return s.listExchangesStrict(exchangeKVDiscriminatorV2, latestID)
+	return s.listExchangesRangeStrict(exchangeKVDiscriminatorV2, 1, latestID)
+}
+
+// ListExchangesV2RangeStrict enumerates the V2 bucket over the inclusive
+// numeric ID interval [startID, endID], skipping missing IDs and surfacing
+// decode errors.
+func (s *StateDB) ListExchangesV2RangeStrict(startID, endID int64) ([]*corepb.Exchange, error) {
+	return s.listExchangesRangeStrict(exchangeKVDiscriminatorV2, startID, endID)
 }
 
 // ListExchangesAt enumerates the V1 bucket over ids 1..latestID at blockNum.
 func (r *PersistentHistoryReader) ListExchangesAt(latestID int64, blockNum uint64) ([]*corepb.Exchange, error) {
-	return r.listExchangesAt(exchangeKVDiscriminatorV1, latestID, blockNum)
+	return r.listExchangesRangeAt(exchangeKVDiscriminatorV1, 1, latestID, 0, blockNum)
 }
 
 // ListExchangesV2At enumerates the V2 bucket over ids 1..latestID at blockNum.
 func (r *PersistentHistoryReader) ListExchangesV2At(latestID int64, blockNum uint64) ([]*corepb.Exchange, error) {
-	return r.listExchangesAt(exchangeKVDiscriminatorV2, latestID, blockNum)
+	return r.listExchangesRangeAt(exchangeKVDiscriminatorV2, 1, latestID, 0, blockNum)
+}
+
+// ListExchangesRangeAt batch-reads the V1 bucket over the inclusive numeric ID
+// interval [startID, endID] at blockNum, skipping missing IDs.
+func (r *PersistentHistoryReader) ListExchangesRangeAt(startID, endID int64, blockNum uint64) ([]*corepb.Exchange, error) {
+	return r.listExchangesRangeAt(exchangeKVDiscriminatorV1, startID, endID, 0, blockNum)
+}
+
+// ListExchangesV2RangeAt batch-reads the V2 bucket over the inclusive numeric
+// ID interval [startID, endID] at blockNum, skipping missing IDs.
+func (r *PersistentHistoryReader) ListExchangesV2RangeAt(startID, endID int64, blockNum uint64) ([]*corepb.Exchange, error) {
+	return r.listExchangesRangeAt(exchangeKVDiscriminatorV2, startID, endID, 0, blockNum)
+}
+
+// ListExchangesUpToAt enumerates the V1 bucket over ids 1..latestID at blockNum
+// in bounded batches, stopping once maxCollect (>0) live exchanges are decoded.
+func (r *PersistentHistoryReader) ListExchangesUpToAt(latestID int64, maxCollect int, blockNum uint64) ([]*corepb.Exchange, error) {
+	return r.listExchangesRangeAt(exchangeKVDiscriminatorV1, 1, latestID, maxCollect, blockNum)
+}
+
+// ListExchangesV2UpToAt enumerates the V2 bucket over ids 1..latestID at
+// blockNum in bounded batches, stopping once maxCollect (>0) live exchanges are
+// decoded.
+func (r *PersistentHistoryReader) ListExchangesV2UpToAt(latestID int64, maxCollect int, blockNum uint64) ([]*corepb.Exchange, error) {
+	return r.listExchangesRangeAt(exchangeKVDiscriminatorV2, 1, latestID, maxCollect, blockNum)
 }
 
 func (s *StateDB) listExchanges(discriminator byte, latestID int64) []*corepb.Exchange {
@@ -203,30 +241,113 @@ func (s *StateDB) listExchanges(discriminator byte, latestID int64) []*corepb.Ex
 	return out
 }
 
-func (s *StateDB) listExchangesStrict(discriminator byte, latestID int64) ([]*corepb.Exchange, error) {
+func (s *StateDB) listExchangesRangeStrict(discriminator byte, startID, endID int64) ([]*corepb.Exchange, error) {
+	if startID <= 0 {
+		startID = 1
+	}
+	if endID < startID {
+		return nil, nil
+	}
 	var out []*corepb.Exchange
-	for id := int64(1); id <= latestID; id++ {
-		ex, ok, err := s.readExchangeStrict(discriminator, id)
+	for chunkStart := startID; ; {
+		var chunkEnd int64
+		if endID-chunkStart < historyKVBatchChunkSize-1 {
+			chunkEnd = endID
+		} else {
+			chunkEnd = chunkStart + historyKVBatchChunkSize - 1
+		}
+		chunkLen := int(chunkEnd - chunkStart + 1)
+		keys := make([][]byte, chunkLen)
+		for i := 0; i < chunkLen; i++ {
+			keys[i] = exchangeKVKey(discriminator, chunkStart+int64(i))
+		}
+		prevErr := s.Error()
+		values, err := s.SystemKVGetBatch(kvdomains.SystemExchange, keys)
 		if err != nil {
 			return nil, err
 		}
-		if ok {
+		if prevErr == nil {
+			if stateErr := s.Error(); stateErr != nil {
+				return nil, stateErr
+			}
+		}
+		for i, key := range keys {
+			raw, ok := values[string(key)]
+			if !ok {
+				continue
+			}
+			id := chunkStart + int64(i)
+			if len(raw) == 0 {
+				return nil, fmt.Errorf("decode exchange %d: empty value", id)
+			}
+			ex, err := decodeExchange(raw)
+			if err != nil {
+				return nil, fmt.Errorf("decode exchange %d: %w", id, err)
+			}
 			out = append(out, ex)
 		}
+		if chunkEnd == endID {
+			break
+		}
+		chunkStart = chunkEnd + 1
 	}
 	return out, nil
 }
 
-func (r *PersistentHistoryReader) listExchangesAt(discriminator byte, latestID int64, blockNum uint64) ([]*corepb.Exchange, error) {
+func (r *PersistentHistoryReader) listExchangesRangeAt(discriminator byte, startID, endID int64, maxCollect int, blockNum uint64) ([]*corepb.Exchange, error) {
+	if err := r.contextError(); err != nil {
+		return nil, err
+	}
+	if startID <= 0 {
+		startID = 1
+	}
+	if endID < startID {
+		return nil, nil
+	}
 	var out []*corepb.Exchange
-	for id := int64(1); id <= latestID; id++ {
-		ex, err := r.readExchangeAt(discriminator, id, blockNum)
+	for chunkStart := startID; chunkStart <= endID; {
+		if err := r.contextError(); err != nil {
+			return nil, err
+		}
+		var chunkEnd int64
+		if endID-chunkStart < historyKVBatchChunkSize-1 {
+			chunkEnd = endID
+		} else {
+			chunkEnd = chunkStart + historyKVBatchChunkSize - 1
+		}
+		count := int(chunkEnd - chunkStart + 1)
+		keys := make([][]byte, count)
+		for i := 0; i < count; i++ {
+			keys[i] = exchangeKVKey(discriminator, chunkStart+int64(i))
+		}
+		vals, err := r.AccountKVBatchAt(tcommon.SystemAccountAddress, kvdomains.SystemExchange, keys, blockNum)
 		if err != nil {
 			return nil, err
 		}
-		if ex != nil {
-			out = append(out, ex)
+		for i := 0; i < count; i++ {
+			id := chunkStart + int64(i)
+			raw, ok := vals[string(keys[i])]
+			if !ok {
+				continue
+			}
+			if len(raw) == 0 {
+				return nil, fmt.Errorf("decode exchange %d at block %d: empty value", id, blockNum)
+			}
+			ex, err := decodeExchange(raw)
+			if err != nil {
+				return nil, fmt.Errorf("decode exchange %d at block %d: %w", id, blockNum, err)
+			}
+			if ex != nil {
+				out = append(out, ex)
+				if maxCollect > 0 && len(out) >= maxCollect {
+					return out, nil
+				}
+			}
 		}
+		if chunkEnd == endID {
+			break
+		}
+		chunkStart = chunkEnd + 1
 	}
 	return out, nil
 }

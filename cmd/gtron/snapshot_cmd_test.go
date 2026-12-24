@@ -3209,6 +3209,24 @@ func TestSnapshotCompactEventLogsCmd(t *testing.T) {
 	if eventCount != 1 || indexCount != 1 {
 		t.Fatalf("event=%d index=%d, want 1/1", eventCount, indexCount)
 	}
+	verCache := statesnapshots.NewChainFreezerVerificationCache(dir)
+	if err := verCache.LoadError(); err != nil {
+		t.Fatalf("reload verification cache after compact-event-logs: %v", err)
+	}
+	if stats := verCache.Stats(); stats.EventEntries != 1 {
+		t.Fatalf("verification cache EventEntries = %d, want 1", stats.EventEntries)
+	}
+	mgr, err := statesnapshots.OpenManagerWithChainVerificationCache(dir, verCache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	if covered, err := mgr.IterateCoveredEventLogs(1, 2, statesnapshots.EventLogFilter{}, func(statesnapshots.EventLog) (bool, error) { return true, nil }); err != nil || !covered {
+		t.Fatalf("IterateCoveredEventLogs after CLI compaction: covered=%v err=%v", covered, err)
+	}
+	if stats := verCache.Stats(); stats.EventFullVerified != 0 || stats.EventPersistentHits == 0 {
+		t.Fatalf("CLI compaction did not produce persistent hit: stats=%+v", stats)
+	}
 }
 
 func TestSnapshotETLOptions(t *testing.T) {
@@ -4936,6 +4954,13 @@ func TestSnapshotUpgradeEventLogsV8SymlinkedChaindataUsesLogicalAncient(t *testi
 	if upRes.Upgraded != 2 || upRes.DeletedFiles != 2 || upRes.RetiredTrimmed != 2 {
 		t.Fatalf("unexpected symlinked upgrade result: %+v", upRes)
 	}
+	upCache := statesnapshots.NewChainFreezerVerificationCache(snapDir)
+	if err := upCache.LoadError(); err != nil {
+		t.Fatalf("reload verification cache after upgrade-event-logs-v8: %v", err)
+	}
+	if stats := upCache.Stats(); stats.EventEntries != 2 {
+		t.Fatalf("upgrade-event-logs-v8 verification cache EventEntries = %d, want 2", stats.EventEntries)
+	}
 
 	// P1-01 CLI + P2-04: compact-event-logs --snapshot.event-log.version 8
 	// fails closed destructively on a detached snapshot dir without chaindata,
@@ -4954,7 +4979,7 @@ func TestSnapshotUpgradeEventLogsV8SymlinkedChaindataUsesLogicalAncient(t *testi
 	if _, err := runCLI("snapshot", "compact-event-logs", "--datadir", dataDir, "--snapshot.dir", detachedSnapDir, "--snapshot.event-log.version", "8", "--target-blocks", "64"); err != nil {
 		t.Fatalf("datadir-backed compact-event-logs V8 with symlinked chaindata + logical ancient: %v", err)
 	}
-	// Verify compacted V8 segment reads back bit-exact via logical ancient!
+	// Verify compacted V8 segment reads back bit-exact via logical ancient AND hits persistent verification cache!
 	roKV, err := rawdb.NewPebbleDBReadOnly(chainDataDir(dataDir), 16, 64)
 	if err != nil {
 		t.Fatal(err)
@@ -4965,12 +4990,37 @@ func TestSnapshotUpgradeEventLogsV8SymlinkedChaindataUsesLogicalAncient(t *testi
 		t.Fatal(err)
 	}
 	defer closeAncient()
-	mgr, err := statesnapshots.OpenManager(detachedSnapDir)
+	roChainDB := rawdb.NewChainDB(roKV, roAncient)
+	upMgr, err := statesnapshots.OpenManagerWithChainVerificationCache(snapDir, upCache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upMgr.Close()
+	upMgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(roChainDB))
+	var upBlocks uint64
+	if covered, err := upMgr.IterateCoveredEventLogs(1, 20, statesnapshots.EventLogFilter{}, func(statesnapshots.EventLog) (bool, error) {
+		upBlocks++
+		return true, nil
+	}); err != nil || !covered || upBlocks != 20 {
+		t.Fatalf("read upgraded V8 via logical ancient: covered=%v count=%d err=%v", covered, upBlocks, err)
+	}
+	if stats := upCache.Stats(); stats.EventFullVerified != 0 || stats.EventPersistentHits != 2 {
+		t.Fatalf("upgraded V8 verification cache stats = %+v, want full=0 persistent_hits=2", stats)
+	}
+
+	compCache := statesnapshots.NewChainFreezerVerificationCache(detachedSnapDir)
+	if err := compCache.LoadError(); err != nil {
+		t.Fatalf("reload verification cache after V8 compaction: %v", err)
+	}
+	if stats := compCache.Stats(); stats.EventEntries != 1 {
+		t.Fatalf("compacted V8 verification cache EventEntries = %d, want 1", stats.EventEntries)
+	}
+	mgr, err := statesnapshots.OpenManagerWithChainVerificationCache(detachedSnapDir, compCache)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer mgr.Close()
-	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(rawdb.NewChainDB(roKV, roAncient)))
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(roChainDB))
 	var gotBlocks uint64
 	if covered, err := mgr.IterateCoveredEventLogs(1, 20, statesnapshots.EventLogFilter{}, func(row statesnapshots.EventLog) (bool, error) {
 		gotBlocks++
@@ -4980,6 +5030,9 @@ func TestSnapshotUpgradeEventLogsV8SymlinkedChaindataUsesLogicalAncient(t *testi
 		return true, nil
 	}); err != nil || !covered || gotBlocks != 20 {
 		t.Fatalf("read compacted V8 via logical ancient: covered=%v count=%d err=%v", covered, gotBlocks, err)
+	}
+	if stats := compCache.Stats(); stats.EventFullVerified != 0 || stats.EventPersistentHits != 1 {
+		t.Fatalf("compacted V8 verification cache stats = %+v, want full=0 persistent_hits=1", stats)
 	}
 }
 

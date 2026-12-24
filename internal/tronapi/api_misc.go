@@ -138,7 +138,11 @@ func (api *API) handleGetPaginatedProposalList(w http.ResponseWriter, r *http.Re
 		if !ok {
 			return
 		}
-		proposals, err = api.backend.ListProposalsPaginatedAt(offset, limit, blockNum)
+		if api.archiveOpt.listProposalsPaginatedAt != nil {
+			proposals, err = api.archiveOpt.listProposalsPaginatedAt.ListProposalsPaginatedAtContext(requestContext(r), offset, limit, blockNum)
+		} else {
+			proposals, err = api.backend.ListProposalsPaginatedAt(offset, limit, blockNum)
+		}
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

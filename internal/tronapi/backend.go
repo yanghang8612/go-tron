@@ -182,6 +182,10 @@ var ErrDataWordOverflow = errors.New("Data word can't exceed 32 bytes")
 // CONTRACT_EXE_ERROR on gRPC, OTHER_ERROR on HTTP).
 var ErrEmptyContractRuntime = errors.New(`Cannot invoke "org.tron.core.vm.program.Program.getResult()" because "this.program" is null`)
 
+// ErrNonUniqueAsset mirrors java-tron Wallet.getAssetIssueByName throwing
+// NonUniqueObjectException when multiple TRC10 assets match the requested name/ID.
+var ErrNonUniqueAsset = errors.New("To get more than one asset, please use getAssetIssueById syntax")
+
 // ContractCallOptions carries optional TRX value, TRC10 token transfer, and
 // fee/energy-limit overrides for smart-contract simulation and transaction
 // building.

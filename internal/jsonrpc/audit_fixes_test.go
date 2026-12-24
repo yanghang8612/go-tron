@@ -1597,7 +1597,7 @@ func BenchmarkTraceCallCombined(b *testing.B) {
 		},
 	}
 	args := jsonrpc.CallArgsForTest(freezeContractAddr20, "0xabcd")
-	latest := "latest"
+	latest := jsonrpc.BlockNumberArgForTest("latest")
 	typesBoth := []string{"trace", "stateDiff"}
 
 	b.Run("two_pass_fallback", func(b *testing.B) {
@@ -1607,7 +1607,7 @@ func BenchmarkTraceCallCombined(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			if _, err := api.Call(context.Background(), args, typesBoth, &latest); err != nil {
+			if _, err := api.Call(context.Background(), args, typesBoth, latest); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -1618,7 +1618,7 @@ func BenchmarkTraceCallCombined(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			if _, err := api.Call(context.Background(), args, typesBoth, &latest); err != nil {
+			if _, err := api.Call(context.Background(), args, typesBoth, latest); err != nil {
 				b.Fatal(err)
 			}
 		}

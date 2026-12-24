@@ -152,26 +152,27 @@ var httpSuffixToServlet = map[string]string{
 }
 
 var knownHTTPServlets = func() map[string]struct{} {
-	m := make(map[string]struct{}, len(httpSuffixToServlet)*3+1)
+	m := make(map[string]struct{}, len(httpSuffixToServlet)*4+1)
 	m[JSONRPCComponentName] = struct{}{}
 	for _, base := range httpSuffixToServlet {
 		m[base] = struct{}{}
 		stem := strings.TrimSuffix(base, "Servlet")
 		m[stem+"OnSolidityServlet"] = struct{}{}
 		m[stem+"OnPBFTServlet"] = struct{}{}
+		m[stem+"OnArchiveServlet"] = struct{}{}
 	}
 	return m
 }()
 
 // IsKnownHTTPComponent reports whether comp is a recognized java-tron servlet
-// component name (including JsonRpcServlet and Solidity/PBFT variants).
+// component name (including JsonRpcServlet and Solidity/PBFT/Archive variants).
 func IsKnownHTTPComponent(comp string) bool {
 	_, ok := knownHTTPServlets[comp]
 	return ok
 }
 
 // resolveKnownTRONHTTPPath maps a cleaned TRON HTTP path (/wallet/*,
-// /walletsolidity/*, /walletpbft/*) to its canonical servlet name.
+// /walletsolidity/*, /walletarchive/*, /walletpbft/*) to its canonical servlet name.
 func resolveKnownTRONHTTPPath(cleanedPath string) (string, bool) {
 	trimmed := strings.TrimPrefix(cleanedPath, "/")
 	prefix, suffix, ok := strings.Cut(trimmed, "/")
@@ -189,8 +190,10 @@ func resolveKnownTRONHTTPPath(cleanedPath string) (string, bool) {
 	switch lowerPrefix {
 	case "wallet":
 		return base, true
-	case "walletsolidity", "walletarchive":
+	case "walletsolidity":
 		return stem + "OnSolidityServlet", true
+	case "walletarchive":
+		return stem + "OnArchiveServlet", true
 	case "walletpbft":
 		return stem + "OnPBFTServlet", true
 	default:
@@ -219,6 +222,7 @@ func TRONHTTPComponentName(reqPath string) string {
 //
 //   - "/wallet/getaccount"          -> "GetAccountServlet"
 //   - "/walletsolidity/getaccount"  -> "GetAccountOnSolidityServlet"
+//   - "/walletarchive/getaccount"   -> "GetAccountOnArchiveServlet"
 //   - "/walletpbft/getaccount"      -> "GetAccountOnPBFTServlet"
 //   - "/jsonrpc" or "/"             -> "JsonRpcServlet"
 //   - "GetAccountServlet"           -> "GetAccountServlet" (unchanged)

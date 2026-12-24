@@ -464,6 +464,9 @@ func (s *SolidityServer) GetAssetIssueByName(_ context.Context, in *apipb.BytesM
 	}
 	ac, err := s.backend.GetAssetIssueByNameAt(in.Value, solidNum)
 	if err != nil {
+		if errors.Is(err, tronapi.ErrNonUniqueAsset) {
+			return nil, status.Error(codes.NotFound, "asset not found")
+		}
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if ac == nil {

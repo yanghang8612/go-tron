@@ -5388,3 +5388,330 @@ func TestEventLogV8Pass10AuditRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestUpgradeEventLogsV8PopulatesVerificationCachePersistentHits(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	addr := common.BytesToAddress(eventLogTestAddress(0x91))
+	topic0 := common.Hash{0xe1}
+
+	const segCount = 4
+	const segBlocks = uint64(8)
+	var allRows []EventLog
+	var manifestSegs []SegmentRef
+	var oldPairs [][2]SegmentRef
+
+	for s := 0; s < segCount; s++ {
+		from := uint64(s)*segBlocks + 1
+		to := from + segBlocks - 1
+		var rows []EventLog
+		for b := from; b <= to; b++ {
+			var txHash, blkHash common.Hash
+			binary.BigEndian.PutUint64(txHash[24:], b*100+1)
+			binary.BigEndian.PutUint64(blkHash[24:], b)
+			rows = append(rows, EventLog{
+				BlockNum: b, TxIndex: 0, LogIndex: 0, TxHash: txHash, BlockHash: blkHash, Address: addr,
+				Log: &corepb.TransactionInfo_Log{
+					Address: eventLogV3PayloadAddress(addr),
+					Topics:  [][]byte{topic0[:]},
+					Data:    []byte{byte(b)},
+				},
+			})
+		}
+		allRows = append(allRows, rows...)
+		var evRef, idxRef SegmentRef
+		var err error
+		if s%2 == 0 {
+			evRef, idxRef, err = buildEventLogV7PairFromReaderWorkers(eventLogRowsReader{rows: rows}, dir, from, to, 1)
+		} else {
+			evRef, idxRef, err = buildEventLogV6PairFromReaderWorkers(eventLogRowsReader{rows: rows}, dir, from, to, 1)
+		}
+		if err != nil {
+			t.Fatalf("build seg %d: %v", s, err)
+		}
+		oldPairs = append(oldPairs, [2]SegmentRef{evRef, idxRef})
+		manifestSegs = append(manifestSegs, evRef, idxRef)
+	}
+	if err := PublishManifest(dir, NewManifest(1, 1, manifestSegs)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed an old V7 verification proof for pair 0 so we also verify stale V7
+	// records are pruned and replaced cleanly (no duplicate/zombie entries).
+	seedCache := NewChainFreezerVerificationCache(dir)
+	if err := seedCache.recordTrustedEventLogs(dir, oldPairs[0][1], []SegmentRef{oldPairs[0][0]}); err != nil {
+		t.Fatalf("seed old V7 proof: %v", err)
+	}
+	if err := seedCache.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) DryRun MUST NOT mutate VerificationCache or .chain-freezer-verification-v1.json!
+	dryCache := NewChainFreezerVerificationCache(dir)
+	if _, err := UpgradeEventLogsV8Context(ctx, dir, EventLogV8UpgradeOptions{
+		DryRun:            true,
+		VerificationCache: dryCache,
+	}); err != nil {
+		t.Fatalf("dry-run V8 upgrade: %v", err)
+	}
+	if stats := dryCache.Stats(); stats.EventEntries != 1 || stats.EventTrustedRecorded != 0 {
+		t.Fatalf("dry-run mutated verification cache: %+v", stats)
+	}
+
+	// 2) Real destructive upgrade with VerificationCache records every verified
+	//    (indexRef, [v8Ref]) pair and flushes cleanly before returning.
+	upgradeCache := NewChainFreezerVerificationCache(dir)
+	res, err := UpgradeEventLogsV8Context(ctx, dir, EventLogV8UpgradeOptions{
+		Workers:           2,
+		RetainObsolete:    false,
+		TxHashResolver:    newTestEventLogTxHashResolver(allRows),
+		VerificationCache: upgradeCache,
+	})
+	if err != nil {
+		t.Fatalf("UpgradeEventLogsV8Context: %v", err)
+	}
+	if res.Upgraded != segCount {
+		t.Fatalf("upgraded = %d, want %d", res.Upgraded, segCount)
+	}
+	if stats := upgradeCache.Stats(); stats.EventEntries != segCount || stats.EventTrustedRecorded != segCount {
+		t.Fatalf("upgradeCache stats = %+v, want EventEntries=%d EventTrustedRecorded=%d", stats, segCount, segCount)
+	}
+
+	// 3) Freshly reloaded cache after restart MUST get persistent hits (full == 0, persistent_hits == segCount)!
+	reloaded := NewChainFreezerVerificationCache(dir)
+	if err := reloaded.LoadError(); err != nil {
+		t.Fatalf("reload verification cache: %v", err)
+	}
+	if stats := reloaded.Stats(); stats.EventEntries != segCount {
+		t.Fatalf("reloaded EventEntries = %d, want %d (stale V7 must be pruned)", stats.EventEntries, segCount)
+	}
+	mFinal, err := LoadProductionManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evFinal := eventLogRefs(mFinal)
+	idxFinal := eventLogIndexRefs(mFinal)
+	if len(evFinal) != segCount || len(idxFinal) != segCount {
+		t.Fatalf("final manifest counts ev=%d idx=%d, want %d", len(evFinal), len(idxFinal), segCount)
+	}
+	for i, idxRef := range idxFinal {
+		companions := eventLogRefsForIndex(evFinal, idxRef)
+		_, route, err := reloaded.verifyEventLogIndexForView(dir, idxRef, companions, false)
+		if err != nil {
+			t.Fatalf("reloaded verifyEventLogIndexForView(%d): %v", i, err)
+		}
+		if route != chainFreezerVerificationPersistent {
+			t.Fatalf("reloaded segment %d route = %v, want persistent hit", i, route)
+		}
+	}
+	if stats := reloaded.Stats(); stats.EventFullVerified != 0 || stats.EventPersistentHits != segCount {
+		t.Fatalf("reloaded stats = %+v, want EventFullVerified=0 EventPersistentHits=%d", stats, segCount)
+	}
+
+	// 4) Fail-closed: corrupt .idx on disk MUST NOT be recorded as trusted!
+	badDir := t.TempDir()
+	ev7, idx7, err := buildEventLogV7PairFromReaderWorkers(eventLogRowsReader{rows: allRows[:segBlocks]}, badDir, 1, segBlocks, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := PublishManifest(badDir, NewManifest(1, 1, []SegmentRef{ev7, idx7})); err != nil {
+		t.Fatal(err)
+	}
+	idxPath := filepath.Join(badDir, idx7.Path)
+	rawIdx, err := os.ReadFile(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(idxPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rawIdx[len(rawIdx)-1] ^= 0xff
+	if err := os.WriteFile(idxPath, rawIdx, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	badCache := NewChainFreezerVerificationCache(badDir)
+	if _, err := UpgradeEventLogsV8Context(ctx, badDir, EventLogV8UpgradeOptions{
+		Workers:           1,
+		RetainObsolete:    true,
+		VerificationCache: badCache,
+	}); err != nil {
+		t.Fatalf("upgrade with corrupt optional idx: %v", err)
+	}
+	if stats := badCache.Stats(); stats.EventEntries != 0 || stats.EventTrustedRecorded != 0 {
+		t.Fatalf("corrupt .idx was recorded as trusted: stats=%+v", stats)
+	}
+}
+
+func TestChainDBEventLogTxHashResolverBlockTimestampCache(t *testing.T) {
+	mem := rawdb.NewMemoryDatabase()
+	chainDB := rawdb.NewChainDB(mem, nil)
+
+	type blkInfo struct {
+		num    uint64
+		hash   common.Hash
+		tsMs   int64
+		txHash common.Hash
+	}
+	makeBlock := func(num int64, tsMs int64) blkInfo {
+		tx := types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{Timestamp: tsMs + 1},
+		})
+		pb := &corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{Number: num, Timestamp: tsMs},
+			},
+			Transactions: []*corepb.Transaction{tx.Proto()},
+		}
+		blk := types.NewBlockFromPB(pb)
+		if err := rawdb.WriteBlock(mem, blk); err != nil {
+			t.Fatalf("WriteBlock(%d): %v", num, err)
+		}
+		return blkInfo{num: uint64(num), hash: blk.Hash(), tsMs: tsMs, txHash: tx.Hash()}
+	}
+
+	b0 := makeBlock(1, 0)                  // zero timestamp edge case
+	b1 := makeBlock(5, 1735000001234)      // same frame as b0
+	b2 := makeBlock(70, 1735000070567)     // frame 1
+	b3 := makeBlock(140, 1735000140890)    // frame 2
+	bUnresolved := makeBlock(200, 1735000200000)
+
+	// Deliberately write b1's bytes under block number 2 to test mismatch fail-closed.
+	raw1, _, err := rawdb.ReadBlockRawStrict(chainDB, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.Put(append([]byte{'b', '-'}, binary.BigEndian.AppendUint64(nil, 2)...), raw1); err != nil {
+		t.Fatal(err)
+	}
+
+	resolver := NewChainDBEventLogTxHashResolver(chainDB)
+
+	// Misses before resolution and fail-closed on zero hash.
+	if ts, ok := resolver.LookupBlockTimestampMs(b1.num, b1.hash); ok || ts != 0 {
+		t.Fatalf("expected cache miss before resolve, got (%d, %t)", ts, ok)
+	}
+	if ts, ok := resolver.LookupBlockTimestampMs(b1.num, common.Hash{}); ok || ts != 0 {
+		t.Fatalf("expected fail-closed miss on zero hash, got (%d, %t)", ts, ok)
+	}
+
+	// Failed resolves (wrong blockHash or blockNum mismatch) MUST NOT populate timestamp cache.
+	wrongHash := bUnresolved.hash
+	wrongHash[31] ^= 0xff
+	if _, err := resolver.ResolveBlockTxHashes(context.Background(), []EventLogBlockTxHashRequest{
+		{BlockNum: bUnresolved.num, BlockHash: wrongHash, TxIndices: []uint64{0}},
+	}); err == nil {
+		t.Fatal("expected error for wrong blockHash")
+	}
+	if _, ok := resolver.LookupBlockTimestampMs(bUnresolved.num, bUnresolved.hash); ok {
+		t.Fatal("failed wrong-hash resolve populated timestamp cache")
+	}
+	if _, ok := resolver.LookupBlockTimestampMs(bUnresolved.num, wrongHash); ok {
+		t.Fatal("failed wrong-hash resolve populated wrong hash in timestamp cache")
+	}
+	if _, err := resolver.ResolveBlockTxHashes(context.Background(), []EventLogBlockTxHashRequest{
+		{BlockNum: 2, BlockHash: b1.hash, TxIndices: []uint64{0}},
+	}); err == nil {
+		t.Fatal("expected error for blockNum mismatch")
+	}
+	if _, ok := resolver.LookupBlockTimestampMs(2, b1.hash); ok {
+		t.Fatal("failed blockNum-mismatch resolve populated timestamp cache")
+	}
+
+	// Single-frame resolution caches exact timestamps (including timestamp 0).
+	if _, err := resolver.ResolveBlockTxHashes(context.Background(), []EventLogBlockTxHashRequest{
+		{BlockNum: b0.num, BlockHash: b0.hash, TxIndices: []uint64{0}},
+		{BlockNum: b1.num, BlockHash: b1.hash, TxIndices: []uint64{0}},
+	}); err != nil {
+		t.Fatalf("single-frame ResolveBlockTxHashes: %v", err)
+	}
+	if ts, ok := resolver.LookupBlockTimestampMs(b0.num, b0.hash); !ok || ts != 0 {
+		t.Fatalf("b0 timestamp = (%d, %t), want (0, true)", ts, ok)
+	}
+	if ts, ok := resolver.LookupBlockTimestampMs(b1.num, b1.hash); !ok || ts != b1.tsMs {
+		t.Fatalf("b1 timestamp = (%d, %t), want (%d, true)", ts, ok, b1.tsMs)
+	}
+	// Strict (blockNum, blockHash) binding: wrong hash or wrong blockNum MUST miss!
+	altHash := b1.hash
+	altHash[31] ^= 0x01
+	if _, ok := resolver.LookupBlockTimestampMs(b1.num, altHash); ok {
+		t.Fatal("LookupBlockTimestampMs hit on mismatched blockHash")
+	}
+	if _, ok := resolver.LookupBlockTimestampMs(b1.num+1, b1.hash); ok {
+		t.Fatal("LookupBlockTimestampMs hit on mismatched blockNum")
+	}
+
+	// Multi-frame parallel resolution caches every verified block's timestamp.
+	if _, err := resolver.ResolveBlockTxHashes(context.Background(), []EventLogBlockTxHashRequest{
+		{BlockNum: b1.num, BlockHash: b1.hash, TxIndices: []uint64{0}},
+		{BlockNum: b2.num, BlockHash: b2.hash, TxIndices: []uint64{0}},
+		{BlockNum: b3.num, BlockHash: b3.hash, TxIndices: []uint64{0}},
+	}); err != nil {
+		t.Fatalf("multi-frame ResolveBlockTxHashes: %v", err)
+	}
+	for _, b := range []blkInfo{b1, b2, b3} {
+		if ts, ok := resolver.LookupBlockTimestampMs(b.num, b.hash); !ok || ts != b.tsMs {
+			t.Fatalf("block %d timestamp = (%d, %t), want (%d, true)", b.num, ts, ok, b.tsMs)
+		}
+	}
+
+	// Manager.LookupEventLogBlockTimestampMs delegates cleanly.
+	mgr := &Manager{}
+	mgr.SetEventLogTxHashResolver(resolver)
+	if ts, ok := mgr.LookupEventLogBlockTimestampMs(b2.num, b2.hash); !ok || ts != b2.tsMs {
+		t.Fatalf("Manager.LookupEventLogBlockTimestampMs = (%d, %t), want (%d, true)", ts, ok, b2.tsMs)
+	}
+	if _, ok := mgr.LookupEventLogBlockTimestampMs(b2.num, common.Hash{}); ok {
+		t.Fatal("Manager.LookupEventLogBlockTimestampMs hit on zero hash")
+	}
+
+	// Concurrent reads + writes under -race.
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				if _, err := resolver.ResolveBlockTxHashes(context.Background(), []EventLogBlockTxHashRequest{
+					{BlockNum: b1.num, BlockHash: b1.hash, TxIndices: []uint64{0}},
+					{BlockNum: b2.num, BlockHash: b2.hash, TxIndices: []uint64{0}},
+					{BlockNum: b3.num, BlockHash: b3.hash, TxIndices: []uint64{0}},
+				}); err != nil {
+					t.Errorf("concurrent resolve: %v", err)
+					return
+				}
+				if ts, ok := resolver.LookupBlockTimestampMs(b3.num, b3.hash); !ok || ts != b3.tsMs {
+					t.Errorf("concurrent lookup b3 = (%d, %t), want (%d, true)", ts, ok, b3.tsMs)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	// Bounded FIFO eviction at eventLogBlockTimestampCacheMaxEntries (4096).
+	bounded := NewChainDBEventLogTxHashResolver(chainDB)
+	totalInsert := eventLogBlockTimestampCacheMaxEntries + 100
+	for i := 0; i < totalInsert; i++ {
+		var h common.Hash
+		binary.BigEndian.PutUint64(h[24:], uint64(i+1))
+		bounded.cacheBlockTimestamp(uint64(i+1), h, int64(1000+i))
+	}
+	bounded.tsMu.RLock()
+	cacheLen := len(bounded.tsCache)
+	ringLen := len(bounded.tsRing)
+	bounded.tsMu.RUnlock()
+	if cacheLen != eventLogBlockTimestampCacheMaxEntries || ringLen != eventLogBlockTimestampCacheMaxEntries {
+		t.Fatalf("bounded cache sizes = (map=%d, ring=%d), want %d", cacheLen, ringLen, eventLogBlockTimestampCacheMaxEntries)
+	}
+	// Oldest 100 entries evicted; newest entry retained with exact timestamp.
+	var oldestHash common.Hash
+	binary.BigEndian.PutUint64(oldestHash[24:], 1)
+	if _, ok := bounded.LookupBlockTimestampMs(1, oldestHash); ok {
+		t.Fatal("oldest entry was not evicted past cache bound")
+	}
+	var newestHash common.Hash
+	binary.BigEndian.PutUint64(newestHash[24:], uint64(totalInsert))
+	if ts, ok := bounded.LookupBlockTimestampMs(uint64(totalInsert), newestHash); !ok || ts != int64(1000+totalInsert-1) {
+		t.Fatalf("newest entry = (%d, %t), want (%d, true)", ts, ok, 1000+totalInsert-1)
+	}
+}

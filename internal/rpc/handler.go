@@ -153,6 +153,9 @@ func (b *batchCallBuffer) respondWithError(ctx context.Context, conn jsonWriter,
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
 
+	if b.wrote {
+		return
+	}
 	for _, msg := range b.calls {
 		if !msg.isNotification() {
 			b.resp = append(b.resp, msg.errorResponse(err))
@@ -205,9 +208,10 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 	h.startCallProc(func(cp *callProc) {
 		cp.isBatch = true
 		var (
-			timer      *time.Timer
-			cancel     context.CancelFunc
-			callBuffer = &batchCallBuffer{calls: calls, resp: make([]*jsonrpcMessage, 0, len(calls))}
+			timer       *time.Timer
+			timeoutDone chan struct{}
+			cancel      context.CancelFunc
+			callBuffer  = &batchCallBuffer{calls: calls, resp: make([]*jsonrpcMessage, 0, len(calls))}
 		)
 
 		cp.ctx, cancel = context.WithCancel(cp.ctx)
@@ -228,7 +232,15 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 		// currently-running method might not return immediately on timeout, we must wait
 		// for the timeout concurrently with processing the request.
 		if timeout, ok := ContextRequestTimeout(cp.ctx); ok {
+			if timeout <= 0 {
+				cancel()
+				err := &internalServerError{errcodeTimeout, errMsgTimeout}
+				callBuffer.respondWithError(cp.ctx, h.conn, err)
+				return
+			}
+			timeoutDone = make(chan struct{})
 			timer = time.AfterFunc(timeout, func() {
+				defer close(timeoutDone)
 				cancel()
 				err := &internalServerError{errcodeTimeout, errMsgTimeout}
 				callBuffer.respondWithError(cp.ctx, h.conn, err)
@@ -272,7 +284,9 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 			}
 		}
 		if timer != nil {
-			timer.Stop()
+			if !timer.Stop() {
+				<-timeoutDone
+			}
 		}
 		if releaseBatch != nil {
 			releaseBatch()
@@ -546,9 +560,10 @@ func (h *handler) handleMsg(msg *jsonrpcMessage) {
 
 func (h *handler) handleNonBatchCall(cp *callProc, msg *jsonrpcMessage) {
 	var (
-		responded sync.Once
-		timer     *time.Timer
-		cancel    context.CancelFunc
+		responded   sync.Once
+		timer       *time.Timer
+		timeoutDone chan struct{}
+		cancel      context.CancelFunc
 	)
 	cp.ctx, cancel = context.WithCancel(cp.ctx)
 	defer cancel()
@@ -557,18 +572,34 @@ func (h *handler) handleNonBatchCall(cp *callProc, msg *jsonrpcMessage) {
 	// running method might not return immediately on timeout, we must wait for the
 	// timeout concurrently with processing the request.
 	if timeout, ok := ContextRequestTimeout(cp.ctx); ok {
-		timer = time.AfterFunc(timeout, func() {
+		if timeout <= 0 {
 			cancel()
-			responded.Do(func() {
-				resp := msg.errorResponse(&internalServerError{errcodeTimeout, errMsgTimeout})
-				h.conn.writeJSON(cp.ctx, resp, true)
-			})
+			if !msg.isNotification() {
+				responded.Do(func() {
+					resp := msg.errorResponse(&internalServerError{errcodeTimeout, errMsgTimeout})
+					h.conn.writeJSON(cp.ctx, resp, true)
+				})
+			}
+			return
+		}
+		timeoutDone = make(chan struct{})
+		timer = time.AfterFunc(timeout, func() {
+			defer close(timeoutDone)
+			cancel()
+			if !msg.isNotification() {
+				responded.Do(func() {
+					resp := msg.errorResponse(&internalServerError{errcodeTimeout, errMsgTimeout})
+					h.conn.writeJSON(cp.ctx, resp, true)
+				})
+			}
 		})
 	}
 
 	answer := h.handleCallMsg(cp, msg)
 	if timer != nil {
-		timer.Stop()
+		if !timer.Stop() {
+			<-timeoutDone
+		}
 	}
 	if answer != nil && h.batchResponseMaxSize != 0 && len(answer.Result) > h.batchResponseMaxSize {
 		answer = msg.errorResponse(&internalServerError{errcodeResponseTooLarge, errMsgResponseTooLarge})

@@ -118,8 +118,18 @@ func parseTopicParam(input, name string) (common.Hash, error) {
 }
 
 // parseFilterAddresses handles the string-or-array address field shared by
-// eth_getLogs, eth_newFilter, and WebSocket log subscriptions.
+// eth_getLogs, eth_newFilter, and WebSocket log subscriptions using the
+// default MaxFilterAddresses cap.
 func parseFilterAddresses(raw []byte) ([]common.Address, error) {
+	return parseFilterAddressesWithLimit(raw, MaxFilterAddresses)
+}
+
+// parseFilterAddressesWithLimit parses the string-or-array address field while
+// enforcing maxAddresses (falling back to MaxFilterAddresses when <= 0).
+func parseFilterAddressesWithLimit(raw []byte, maxAddresses int) ([]common.Address, error) {
+	if maxAddresses <= 0 {
+		maxAddresses = MaxFilterAddresses
+	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
@@ -138,8 +148,8 @@ func parseFilterAddresses(raw []byte) ([]common.Address, error) {
 	if err := json.Unmarshal(trimmed, &inputs); err != nil {
 		return nil, &invalidParamsError{message: "invalid addresses in query"}
 	}
-	if len(inputs) > MaxFilterAddresses {
-		return nil, &invalidParamsError{message: fmt.Sprintf("exceed max addresses: %d", MaxFilterAddresses)}
+	if len(inputs) > maxAddresses {
+		return nil, &invalidParamsError{message: fmt.Sprintf("exceed max addresses: %d", maxAddresses)}
 	}
 	addresses := make([]common.Address, 0, len(inputs))
 	for i, input := range inputs {

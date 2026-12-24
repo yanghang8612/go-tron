@@ -88,6 +88,9 @@ func TestHTTPComponentName(t *testing.T) {
 		"/wallet/getmarketordersfromaccount":  "GetMarketOrderByAccountServlet",
 		"/wallet/getblockbalancetrace":        "GetBlockBalanceServlet",
 		"/walletsolidity/getaccount":          "GetAccountOnSolidityServlet",
+		"/walletarchive/getaccount":           "GetAccountOnArchiveServlet",
+		"/walletarchive/getcontractinfo":      "GetContractInfoOnArchiveServlet",
+		"/walletarchive/getmemofee":           "GetMemoFeePricesOnArchiveServlet",
 		"/walletpbft/getaccount":              "GetAccountOnPBFTServlet",
 		"/walletsolidity/getnowblock":         "GetNowBlockOnSolidityServlet",
 		"/walletpbft/triggerconstantcontract": "TriggerConstantContractOnPBFTServlet",
@@ -97,6 +100,9 @@ func TestHTTPComponentName(t *testing.T) {
 		"/":                                   "JsonRpcServlet",
 		"GetAccountServlet":                   "GetAccountServlet",
 		"GetAccountOnSolidityServlet":         "GetAccountOnSolidityServlet",
+		"GetAccountOnArchiveServlet":          "GetAccountOnArchiveServlet",
+		"GetContractInfoOnArchiveServlet":     "GetContractInfoOnArchiveServlet",
+		"GetMemoFeePricesOnArchiveServlet":    "GetMemoFeePricesOnArchiveServlet",
 		"/custom/unknown":                     "/custom/unknown",
 	}
 	for in, want := range cases {
@@ -743,5 +749,70 @@ func TestManager_RegisterKnownGRPCMethodsConcurrentRace(t *testing.T) {
 	wg.Wait()
 	if got := mgr.RPCLimiterCount(); got > 1 {
 		t.Fatalf("unexpected rpcLimiterCount = %d, want <= 1", got)
+	}
+}
+
+func TestArchiveNamespaceIndependentRateLimiting(t *testing.T) {
+	// Verify all archive servlet variants are recognized as known components.
+	for _, comp := range []string{
+		"GetAccountOnArchiveServlet",
+		"GetContractInfoOnArchiveServlet",
+		"GetMemoFeePricesOnArchiveServlet",
+		"TriggerConstantContractOnArchiveServlet",
+	} {
+		if !IsKnownHTTPComponent(comp) {
+			t.Fatalf("expected %q to be a known HTTP component", comp)
+		}
+	}
+	if got := TRONHTTPComponentName("/walletarchive/getcontractinfo"); got != "GetContractInfoOnArchiveServlet" {
+		t.Fatalf("TRONHTTPComponentName(/walletarchive/getcontractinfo) = %q", got)
+	}
+	if got := TRONHTTPComponentName("/walletarchive/getmemofee"); got != "GetMemoFeePricesOnArchiveServlet" {
+		t.Fatalf("TRONHTTPComponentName(/walletarchive/getmemofee) = %q", got)
+	}
+
+	clk := newFakeClock()
+	cfg := DefaultConfig()
+	cfg.GlobalQPS = 1000
+	cfg.GlobalIPQPS = 1000
+	cfg.GlobalAPIQPS = 2
+	cfg.APINonBlocking = true
+	cfg.NowFunc = clk.Now
+	cfg.HTTPRules = []Rule{
+		{Component: "GetAccountOnArchiveServlet", Strategy: AdapterQps, ParamString: "qps=1"},
+	}
+
+	mgr, err := NewManager(cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Archive rule allows 1 request, then rejects immediately on the 2nd.
+	if _, tier, ok := mgr.AcquireHTTP(context.Background(), "/walletarchive/getaccount", "10.0.0.1"); !ok || tier != RejectNone {
+		t.Fatalf("1st /walletarchive/getaccount expected allow, got ok=%v tier=%q", ok, tier)
+	}
+	clk.Advance(10 * time.Millisecond) // refill global/ip (1000 QPS = 1ms/req) while 1 QPS archive rule stays exhausted (1000ms)
+	if _, tier, ok := mgr.AcquireHTTP(context.Background(), "/walletarchive/getaccount", "10.0.0.1"); ok || tier != RejectEndpoint {
+		t.Fatalf("2nd /walletarchive/getaccount expected RejectEndpoint, got ok=%v tier=%q", ok, tier)
+	}
+
+	// /walletsolidity/getaccount must NOT be affected by GetAccountOnArchiveServlet!
+	if _, tier, ok := mgr.AcquireHTTP(context.Background(), "/walletsolidity/getaccount", "10.0.0.1"); !ok || tier != RejectNone {
+		t.Fatalf("/walletsolidity/getaccount must be independent of archive rule, got ok=%v tier=%q", ok, tier)
+	}
+
+	// Archive endpoints without an explicit rule still inherit GlobalAPIQPS automatically.
+	clk.Advance(10 * time.Millisecond)
+	if _, tier, ok := mgr.AcquireHTTP(context.Background(), "/walletarchive/getcontractinfo", "10.0.0.1"); !ok || tier != RejectNone {
+		t.Fatalf("1st /walletarchive/getcontractinfo expected allow, got ok=%v tier=%q", ok, tier)
+	}
+	// GlobalAPIQPS = 2 => 500ms per permit; advancing 10ms refills global/ip while endpoint stays exhausted.
+	clk.Advance(10 * time.Millisecond)
+	if _, tier, ok := mgr.AcquireHTTP(context.Background(), "/walletarchive/getcontractinfo", "10.0.0.1"); ok || tier != RejectEndpoint {
+		t.Fatalf("2nd /walletarchive/getcontractinfo expected RejectEndpoint from default GlobalAPIQPS, got ok=%v tier=%q", ok, tier)
+	}
+	// /walletarchive/getmemofee has its own independent default GlobalAPIQPS bucket.
+	if _, tier, ok := mgr.AcquireHTTP(context.Background(), "/walletarchive/getmemofee", "10.0.0.1"); !ok || tier != RejectNone {
+		t.Fatalf("/walletarchive/getmemofee expected allow in own bucket, got ok=%v tier=%q", ok, tier)
 	}
 }

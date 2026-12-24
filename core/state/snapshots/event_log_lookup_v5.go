@@ -2,6 +2,7 @@ package snapshots
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1344,6 +1345,16 @@ func readEventLogLookupV5RowsInRange(file io.ReaderAt, offset, length, size uint
 // reads). For unified topic lookups, it reconstructs canonical 40-byte
 // (BE64(pos) || topicHash) keys sorted by (pos, topicHash) for the V3 Bloom sidecar.
 func readEventLogLookupV5Keys(file io.ReaderAt, offset, length, size uint64, wantKeySize int, wantUnified bool) ([][]byte, error) {
+	return readEventLogLookupV5KeysContext(context.Background(), file, offset, length, size, wantKeySize, wantUnified)
+}
+
+func readEventLogLookupV5KeysContext(ctx context.Context, file io.ReaderAt, offset, length, size uint64, wantKeySize int, wantUnified bool) ([][]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	h, err := readEventLogLookupV5Header(file, offset, length, size, wantKeySize, wantUnified)
 	if err != nil {
 		return nil, err
@@ -1353,6 +1364,9 @@ func readEventLogLookupV5Keys(file io.ReaderAt, offset, length, size uint64, wan
 	if !wantUnified {
 		keys := make([][]byte, 0, h.keyCount)
 		for i := uint64(0); i < h.blockCount; i++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			block, err := readEventLogLookupV5Block(file, offset, h, i)
 			if err != nil {
 				return nil, err
@@ -1361,13 +1375,21 @@ func readEventLogLookupV5Keys(file io.ReaderAt, offset, length, size uint64, wan
 			if err != nil {
 				return nil, err
 			}
-			for _, rec := range records {
+			for rIdx, rec := range records {
+				if rIdx&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
 				if len(previous) != 0 && bytes.Compare(previous, rec.key) >= 0 {
 					return nil, errors.New("snapshots: V6 compact lookup blocks not strictly sorted")
 				}
 				keys = append(keys, append([]byte(nil), rec.key...))
 				previous = rec.key
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		if uint64(len(keys)) != h.keyCount {
 			return nil, errors.New("snapshots: V6 compact lookup key count mismatch")
@@ -1381,6 +1403,9 @@ func readEventLogLookupV5Keys(file io.ReaderAt, offset, length, size uint64, wan
 	extraBuckets := make(map[uint64][][]byte)
 	var seenKeys uint64
 	for i := uint64(0); i < h.blockCount; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		block, err := readEventLogLookupV5Block(file, offset, h, i)
 		if err != nil {
 			return nil, err
@@ -1389,7 +1414,12 @@ func readEventLogLookupV5Keys(file io.ReaderAt, offset, length, size uint64, wan
 		if err != nil {
 			return nil, err
 		}
-		for _, rec := range records {
+		for rIdx, rec := range records {
+			if rIdx&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			if len(previous) != 0 && bytes.Compare(previous, rec.key) >= 0 {
 				return nil, errors.New("snapshots: V6 compact lookup blocks not strictly sorted")
 			}
@@ -1406,6 +1436,9 @@ func readEventLogLookupV5Keys(file io.ReaderAt, offset, length, size uint64, wan
 			previous = rec.key
 			seenKeys++
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if seenKeys != h.keyCount {
 		return nil, errors.New("snapshots: V6 compact lookup key count mismatch")
@@ -1428,6 +1461,16 @@ func readEventLogLookupV5Keys(file io.ReaderAt, offset, length, size uint64, wan
 }
 
 func readAllEventLogLookupV5(file io.ReaderAt, offset, length, size uint64, wantKeySize int, wantUnified bool, maxRows uint64) (map[string][]uint64, error) {
+	return readAllEventLogLookupV5Context(context.Background(), file, offset, length, size, wantKeySize, wantUnified, maxRows)
+}
+
+func readAllEventLogLookupV5Context(ctx context.Context, file io.ReaderAt, offset, length, size uint64, wantKeySize int, wantUnified bool, maxRows uint64) (map[string][]uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	h, err := readEventLogLookupV5Header(file, offset, length, size, wantKeySize, wantUnified)
 	if err != nil {
 		return nil, err
@@ -1436,6 +1479,9 @@ func readAllEventLogLookupV5(file io.ReaderAt, offset, length, size uint64, want
 	var storedScratch, decodedScratch []byte
 	var previous []byte
 	for i := uint64(0); i < h.blockCount; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		block, err := readEventLogLookupV5Block(file, offset, h, i)
 		if err != nil {
 			return nil, err
@@ -1444,11 +1490,19 @@ func readAllEventLogLookupV5(file io.ReaderAt, offset, length, size uint64, want
 		if err != nil {
 			return nil, err
 		}
-		for _, rec := range records {
+		for rIdx, rec := range records {
+			if rIdx&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			if len(previous) != 0 && bytes.Compare(previous, rec.key) >= 0 {
 				return nil, errors.New("snapshots: V6 compact lookup blocks not strictly sorted")
 			}
 			for _, desc := range rec.postings {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				rows, err := readEventLogLookupV5DescRowsInRange(file, offset, h, desc, maxRows, 0, maxRows)
 				if err != nil {
 					return nil, err
@@ -1464,6 +1518,9 @@ func readAllEventLogLookupV5(file io.ReaderAt, offset, length, size uint64, want
 			}
 			previous = rec.key
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -1484,6 +1541,16 @@ type eventLogLookupV5PackedStream struct {
 }
 
 func (s *eventLogLookupV5PackedStream) readExact(n uint64, dst *[]byte) ([]byte, error) {
+	return s.readExactContext(context.Background(), n, dst)
+}
+
+func (s *eventLogLookupV5PackedStream) readExactContext(ctx context.Context, n uint64, dst *[]byte) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s.pos > s.h.packedPostingRawLen || n > s.h.packedPostingRawLen-s.pos {
 		return nil, errors.New("snapshots: V6 compact lookup packed posting read past EOF")
 	}
@@ -1494,6 +1561,9 @@ func (s *eventLogLookupV5PackedStream) readExact(n uint64, dst *[]byte) ([]byte,
 	written := uint64(0)
 	for written < n {
 		if s.pos >= s.curFrameOffset+uint64(len(s.curFrame)) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			entry, err := readEventLogLookupV5PackedFrameEntry(s.file, s.sectionOffset, s.h, s.nextFrameIdx)
 			if err != nil {
 				return nil, err
@@ -1526,6 +1596,8 @@ func (s *eventLogLookupV5PackedStream) finish() error {
 	return nil
 }
 
+var testOnEventLogLookupV5BigChunkHook func(chunkIdx uint64)
+
 type eventLogLookupV5BigVerifier struct {
 	file           io.ReaderAt
 	sectionOffset  uint64
@@ -1537,6 +1609,16 @@ type eventLogLookupV5BigVerifier struct {
 }
 
 func (v *eventLogLookupV5BigVerifier) verify(desc eventLogLookupV5PostingDesc, maxRows uint64, want []uint64) error {
+	return v.verifyContext(context.Background(), desc, maxRows, want)
+}
+
+func (v *eventLogLookupV5BigVerifier) verifyContext(ctx context.Context, desc eventLogLookupV5PostingDesc, maxRows uint64, want []uint64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if desc.firstChunkIdx != v.nextChunkIdx {
 		return errors.New("snapshots: V6 compact lookup big chunks are not contiguous")
 	}
@@ -1546,6 +1628,9 @@ func (v *eventLogLookupV5BigVerifier) verify(desc eventLogLookupV5PostingDesc, m
 	var cursor uint64
 	var prevLastRow uint64
 	for c := uint64(0); c < desc.chunkCount; c++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		chunkIdx := v.nextChunkIdx
 		entry, err := readEventLogLookupV5BigChunkEntry(v.file, v.sectionOffset, v.h, chunkIdx)
 		if err != nil {
@@ -1567,6 +1652,11 @@ func (v *eventLogLookupV5BigVerifier) verify(desc eventLogLookupV5PostingDesc, m
 		br := bytes.NewReader(raw)
 		var prev uint64
 		for i := uint32(0); i < entry.count; i++ {
+			if i&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
 			val, err := binary.ReadUvarint(br)
 			if err != nil {
 				return err
@@ -1592,6 +1682,12 @@ func (v *eventLogLookupV5BigVerifier) verify(desc eventLogLookupV5PostingDesc, m
 		prevLastRow = entry.lastRow
 		v.nextDataOff += uint64(entry.dataLen &^ eventLogLookupV5StoredRaw)
 		v.nextChunkIdx++
+		if hook := testOnEventLogLookupV5BigChunkHook; hook != nil {
+			hook(chunkIdx)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if cursor != uint64(len(want)) {
 		return errors.New("snapshots: V6 compact lookup big-key total rows mismatch")
@@ -1607,6 +1703,16 @@ func (v *eventLogLookupV5BigVerifier) finish() error {
 }
 
 func verifyEventLogLookupV5PostingDesc(desc eventLogLookupV5PostingDesc, maxRows uint64, want []uint64, packed *eventLogLookupV5PackedStream, big *eventLogLookupV5BigVerifier, scratch *[]byte) error {
+	return verifyEventLogLookupV5PostingDescContext(context.Background(), desc, maxRows, want, packed, big, scratch)
+}
+
+func verifyEventLogLookupV5PostingDescContext(ctx context.Context, desc eventLogLookupV5PostingDesc, maxRows uint64, want []uint64, packed *eventLogLookupV5PackedStream, big *eventLogLookupV5BigVerifier, scratch *[]byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(want) == 0 {
 		return errors.New("snapshots: V6 compact lookup dictionary entry is unused")
 	}
@@ -1623,13 +1729,18 @@ func verifyEventLogLookupV5PostingDesc(desc eventLogLookupV5PostingDesc, maxRows
 		if desc.postingOff != packed.pos {
 			return errors.New("snapshots: V6 compact lookup packed posting offset mismatch")
 		}
-		raw, err := packed.readExact(desc.postingRawLen, scratch)
+		raw, err := packed.readExactContext(ctx, desc.postingRawLen, scratch)
 		if err != nil {
 			return err
 		}
 		br := bytes.NewReader(raw)
 		var prev uint64
 		for i, wantRow := range want {
+			if i&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
 			val, err := binary.ReadUvarint(br)
 			if err != nil {
 				return err
@@ -1650,13 +1761,23 @@ func verifyEventLogLookupV5PostingDesc(desc eventLogLookupV5PostingDesc, maxRows
 		}
 		return nil
 	case eventLogLookupV5TagBig:
-		return big.verify(desc, maxRows, want)
+		return big.verifyContext(ctx, desc, maxRows, want)
 	default:
 		return errors.New("snapshots: V6 compact lookup unknown posting kind")
 	}
 }
 
 func checkEventLogLookupV5AddressPostings(file io.ReaderAt, offset, length, size uint64, maxRows uint64, expected eventLogV4ExpectedPostings) error {
+	return checkEventLogLookupV5AddressPostingsContext(context.Background(), file, offset, length, size, maxRows, expected)
+}
+
+func checkEventLogLookupV5AddressPostingsContext(ctx context.Context, file io.ReaderAt, offset, length, size uint64, maxRows uint64, expected eventLogV4ExpectedPostings) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	h, err := readEventLogLookupV5Header(file, offset, length, size, eventLogAddressLookupKeySize, false)
 	if err != nil {
 		return err
@@ -1671,6 +1792,9 @@ func checkEventLogLookupV5AddressPostings(file io.ReaderAt, offset, length, size
 	var previous []byte
 	var keyID uint64
 	for i := uint64(0); i < h.blockCount; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		block, err := readEventLogLookupV5Block(file, offset, h, i)
 		if err != nil {
 			return err
@@ -1687,16 +1811,24 @@ func checkEventLogLookupV5AddressPostings(file io.ReaderAt, offset, length, size
 		if err != nil {
 			return err
 		}
-		for _, rec := range records {
+		for rIdx, rec := range records {
+			if rIdx&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
 			if len(previous) != 0 && bytes.Compare(previous, rec.key) >= 0 {
 				return errors.New("snapshots: V6 address lookup blocks are not strictly sorted")
 			}
-			if err := verifyEventLogLookupV5PostingDesc(rec.postings[0], maxRows, expected.rowsFor(keyID), packed, big, &postingScratch); err != nil {
+			if err := verifyEventLogLookupV5PostingDescContext(ctx, rec.postings[0], maxRows, expected.rowsFor(keyID), packed, big, &postingScratch); err != nil {
 				return fmt.Errorf("snapshots: V6 address lookup id %d: %w", keyID, err)
 			}
 			previous = append(previous[:0], rec.key...)
 			keyID++
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if keyID != h.keyCount || expectedKeyOff != h.keyDataOffset(offset)+h.keyDataLen {
 		return errors.New("snapshots: V6 address lookup key coverage mismatch")
@@ -1813,6 +1945,16 @@ func (e *eventLogV6ExpectedUnifiedTopics) expectedPosCountFor(topicID uint64) in
 }
 
 func checkEventLogLookupV5UnifiedTopicPostings(file io.ReaderAt, offset, length, size uint64, maxRows uint64, expected *eventLogV6ExpectedUnifiedTopics) error {
+	return checkEventLogLookupV5UnifiedTopicPostingsContext(context.Background(), file, offset, length, size, maxRows, expected)
+}
+
+func checkEventLogLookupV5UnifiedTopicPostingsContext(ctx context.Context, file io.ReaderAt, offset, length, size uint64, maxRows uint64, expected *eventLogV6ExpectedUnifiedTopics) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	h, err := readEventLogLookupV5Header(file, offset, length, size, 32, true)
 	if err != nil {
 		return err
@@ -1827,6 +1969,9 @@ func checkEventLogLookupV5UnifiedTopicPostings(file io.ReaderAt, offset, length,
 	var previous []byte
 	var keyID, verifiedPosEntries uint64
 	for i := uint64(0); i < h.blockCount; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		block, err := readEventLogLookupV5Block(file, offset, h, i)
 		if err != nil {
 			return err
@@ -1843,7 +1988,12 @@ func checkEventLogLookupV5UnifiedTopicPostings(file io.ReaderAt, offset, length,
 		if err != nil {
 			return err
 		}
-		for _, rec := range records {
+		for rIdx, rec := range records {
+			if rIdx&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
 			if len(previous) != 0 && bytes.Compare(previous, rec.key) >= 0 {
 				return errors.New("snapshots: V6 topic lookup blocks are not strictly sorted")
 			}
@@ -1853,7 +2003,7 @@ func checkEventLogLookupV5UnifiedTopicPostings(file io.ReaderAt, offset, length,
 			}
 			for _, desc := range rec.postings {
 				want := expected.rowsFor(keyID, desc.pos)
-				if err := verifyEventLogLookupV5PostingDesc(desc, maxRows, want, packed, big, &postingScratch); err != nil {
+				if err := verifyEventLogLookupV5PostingDescContext(ctx, desc, maxRows, want, packed, big, &postingScratch); err != nil {
 					return fmt.Errorf("snapshots: V6 topic lookup id %d pos %d: %w", keyID, desc.pos, err)
 				}
 				verifiedPosEntries++
@@ -1861,6 +2011,9 @@ func checkEventLogLookupV5UnifiedTopicPostings(file io.ReaderAt, offset, length,
 			previous = append(previous[:0], rec.key...)
 			keyID++
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if keyID != h.keyCount || verifiedPosEntries != expected.posCount || expectedKeyOff != h.keyDataOffset(offset)+h.keyDataLen {
 		return errors.New("snapshots: V6 topic lookup coverage mismatch")

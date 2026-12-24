@@ -288,8 +288,9 @@ func (t *TraceAPI) Block(ctx context.Context, blockParam string) ([]tracers.Flat
 
 // Call serves trace_call: executes a read-only message call and returns
 // Parity/Erigon-style trace results for the requested traceTypes ("trace",
-// "stateDiff").
-func (t *TraceAPI) Call(ctx context.Context, tx callArgs, traceTypes []string, block *string) (*ParityTraceCallResult, error) {
+// "stateDiff"). Accepts an optional EIP-1898 block selector (string tag/hex
+// number or {"blockNumber":...} / {"blockHash":...} object).
+func (t *TraceAPI) Call(ctx context.Context, tx callArgs, traceTypes []string, block *blockNumberOrHashArg) (*ParityTraceCallResult, error) {
 	if tx.To == "" {
 		return nil, fmt.Errorf("trace_call: 'to' required")
 	}
@@ -332,6 +333,9 @@ func (t *TraceAPI) Call(ctx context.Context, tx callArgs, traceTypes []string, b
 	if err != nil {
 		return nil, err
 	}
+	if block != nil && block.blockHash != nil && blockNumber != nil {
+		ctx = WithExpectedBlockHash(ctx, *blockNumber, *block.blockHash)
+	}
 
 	res := &ParityTraceCallResult{
 		Output: "0x",
@@ -361,6 +365,9 @@ func (t *TraceAPI) Call(ctx context.Context, tx callArgs, traceTypes []string, b
 			}
 			res.StateDiff = sd
 		}
+		if err := verifyCanonicalBlockHashSelector(t.backend, *blockNumber, block); err != nil {
+			return nil, err
+		}
 		return res, nil
 	}
 
@@ -389,31 +396,21 @@ func (t *TraceAPI) Call(ctx context.Context, tx callArgs, traceTypes []string, b
 		}
 		res.StateDiff = sd
 	}
+	if err := verifyCanonicalBlockHashSelector(t.backend, *blockNumber, block); err != nil {
+		return nil, err
+	}
 	return res, nil
 }
 
-// resolvePinnedTraceBlock resolves the optional block tag to a concrete pinned
-// *uint64 block number so multi-tracer / fallback executions never observe a
-// moving head block.
-func resolvePinnedTraceBlock(backend Backend, block *string) (*uint64, error) {
-	if block == nil || *block == "" {
-		head := backend.BlockNumber()
-		return &head, nil
-	}
-	num, kind, err := parseBlockTag(*block)
+// resolvePinnedTraceBlock resolves the optional EIP-1898 block selector to a
+// concrete pinned *uint64 block number so multi-tracer / fallback executions
+// never observe a moving head block.
+func resolvePinnedTraceBlock(backend Backend, block *blockNumberOrHashArg) (*uint64, error) {
+	num, _, err := resolveBlockSelector(backend, block)
 	if err != nil {
 		return nil, err
 	}
-	switch kind {
-	case blockTagLatest:
-		head := backend.BlockNumber()
-		return &head, nil
-	case blockTagFinalized:
-		solid := backend.SolidifiedBlockNum()
-		return &solid, nil
-	default:
-		return &num, nil
-	}
+	return &num, nil
 }
 
 func nonEmptyOr(s, fallback string) string {

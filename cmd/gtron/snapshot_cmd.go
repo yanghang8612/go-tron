@@ -2363,6 +2363,17 @@ func snapshotCompactEventLogsCmd(ctx *cli.Context) (retErr error) {
 		}
 		dir = resolvedDir
 		defer func() { retErr = errors.Join(retErr, unlock()) }()
+		errOut := ctx.App.ErrWriter
+		if errOut == nil {
+			errOut = os.Stderr
+		}
+		verCache := statesnapshots.NewChainFreezerVerificationCache(resolvedDir)
+		defer func() {
+			if flushErr := verCache.Flush(); flushErr != nil {
+				fmt.Fprintf(errOut, "warning: flush event-log verification cache: %v\n", flushErr)
+			}
+		}()
+		compCfg.VerificationCache = verCache
 		if targetVersion == statesnapshots.EventLogSegmentV8Version && !compCfg.RetainObsoleteSegments && lockedKV != nil {
 			resolver, closeResolver, err := openOfflineEventLogTxHashResolver(lockedKV, lockedChainPath, resolvedDir, "offline event-log compaction")
 			if err != nil {
@@ -2435,6 +2446,7 @@ func snapshotUpgradeEventLogsV8Cmd(ctx *cli.Context) (retErr error) {
 		errOut = os.Stderr
 	}
 	var txHashResolver statesnapshots.EventLogTxHashResolver
+	var verCache *statesnapshots.ChainFreezerVerificationCache
 	if !dryRun {
 		resolvedDir, _, lockedKV, lockedChainPath, unlock, err := acquireOfflineSnapshotMigrationLocksWithChainDB(ctx, dir, "offline V8 event-log upgrade")
 		if err != nil {
@@ -2442,6 +2454,12 @@ func snapshotUpgradeEventLogsV8Cmd(ctx *cli.Context) (retErr error) {
 		}
 		dir = resolvedDir
 		defer func() { retErr = errors.Join(retErr, unlock()) }()
+		verCache = statesnapshots.NewChainFreezerVerificationCache(resolvedDir)
+		defer func() {
+			if flushErr := verCache.Flush(); flushErr != nil {
+				fmt.Fprintf(errOut, "warning: flush event-log verification cache: %v\n", flushErr)
+			}
+		}()
 		if !retainObsolete && lockedKV != nil {
 			resolver, closeResolver, err := openOfflineEventLogTxHashResolver(lockedKV, lockedChainPath, resolvedDir, "offline V8 event-log upgrade")
 			if err != nil {
@@ -2452,11 +2470,12 @@ func snapshotUpgradeEventLogsV8Cmd(ctx *cli.Context) (retErr error) {
 		}
 	}
 	result, err := statesnapshots.UpgradeEventLogsV8Context(contextOrBackground(ctx), dir, statesnapshots.EventLogV8UpgradeOptions{
-		Workers:        ctx.Int("workers"),
-		DryRun:         dryRun,
-		MaxSegments:    maxSegments,
-		RetainObsolete: retainObsolete,
-		TxHashResolver: txHashResolver,
+		Workers:           ctx.Int("workers"),
+		DryRun:            dryRun,
+		MaxSegments:       maxSegments,
+		RetainObsolete:    retainObsolete,
+		TxHashResolver:    txHashResolver,
+		VerificationCache: verCache,
 		Progress: func(p statesnapshots.EventLogV8UpgradeProgress) {
 			fmt.Fprintf(errOut, "event-log V8 upgrade %d/%d upgraded=%d range=[%d,%d] v%d->v8 size=%s->%s elapsed=%s\n",
 				p.Completed, p.TotalEligible, p.Upgraded, p.FromBlock, p.ToBlock, p.SourceVersion,

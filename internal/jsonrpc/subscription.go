@@ -11,6 +11,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/internal/ratelimit"
+	"github.com/tronprotocol/go-tron/internal/rpc"
 )
 
 const (
@@ -20,6 +21,13 @@ const (
 	defaultWSWriteTimeout   = 10 * time.Second
 	defaultWSPingInterval   = 30 * time.Second
 	defaultWSPongWait       = 75 * time.Second
+
+	// DefaultMaxWSConnections is the default maximum concurrent WebSocket clients.
+	DefaultMaxWSConnections = defaultMaxWSConnections
+	// DefaultMaxWSSubsPerConn is the default maximum subscriptions per WebSocket connection.
+	DefaultMaxWSSubsPerConn = defaultMaxWSSubsPerConn
+	// DefaultWSPingInterval is the default WebSocket keepalive ping interval.
+	DefaultWSPingInterval = defaultWSPingInterval
 )
 
 var wsUpgrader = websocket.Upgrader{
@@ -70,12 +78,24 @@ type SubscriptionManager struct {
 	connWG         sync.WaitGroup
 	logLimits      LogQueryLimits
 	rateLimiter    *ratelimit.Manager
+	corsMatcher    *rpc.CORSOriginMatcher
 	maxReadBytes   int64
 	maxSubsPerConn int
 	maxTotalSubs   int
 	maxConns       int
 	pingInterval   time.Duration
 	pongWait       time.Duration
+}
+
+type subscriptionManagerOptions struct {
+	LogLimits          LogQueryLimits
+	RateLimiter        *ratelimit.Manager
+	CORSAllowedOrigins []string
+	MaxReadBytes       int64
+	MaxConns           int
+	MaxSubsPerConn     int
+	PingInterval       time.Duration
+	PongWait           time.Duration
 }
 
 func newSubscriptionManager() *SubscriptionManager {
@@ -87,16 +107,42 @@ func newSubscriptionManagerWithLimits(limits LogQueryLimits) *SubscriptionManage
 }
 
 func newSubscriptionManagerWithOptions(limits LogQueryLimits, rl *ratelimit.Manager, maxReadBytes int64, pingInterval, pongWait time.Duration) *SubscriptionManager {
+	return newSubscriptionManagerWithConfig(subscriptionManagerOptions{
+		LogLimits:    limits,
+		RateLimiter:  rl,
+		MaxReadBytes: maxReadBytes,
+		PingInterval: pingInterval,
+		PongWait:     pongWait,
+	})
+}
+
+func newSubscriptionManagerWithConfig(opts subscriptionManagerOptions) *SubscriptionManager {
+	maxReadBytes := opts.MaxReadBytes
 	if maxReadBytes <= 0 {
 		maxReadBytes = DefaultMaxRequestSize
 	}
-	if pongWait <= 0 {
-		pongWait = defaultWSPongWait
+	maxConns := opts.MaxConns
+	if maxConns <= 0 {
+		maxConns = defaultMaxWSConnections
 	}
+	maxSubsPerConn := opts.MaxSubsPerConn
+	if maxSubsPerConn <= 0 {
+		maxSubsPerConn = defaultMaxWSSubsPerConn
+	}
+	pingInterval := opts.PingInterval
+	pongWait := opts.PongWait
+	explicitPong := pongWait > 0
 	if pingInterval <= 0 {
 		pingInterval = defaultWSPingInterval
 	}
-	if pingInterval >= pongWait {
+	if pongWait <= 0 {
+		pongWait = defaultWSPongWait
+		if pingInterval >= pongWait {
+			// Scale default pong timeout when operator sets a long ping interval.
+			pongWait = pingInterval*2 + pingInterval/2
+		}
+	}
+	if explicitPong && pingInterval >= pongWait {
 		pingInterval = pongWait / 2
 		if pingInterval <= 0 {
 			pingInterval = time.Millisecond
@@ -108,12 +154,13 @@ func newSubscriptionManagerWithOptions(limits LogQueryLimits, rl *ratelimit.Mana
 		conns:          make(map[*websocket.Conn]struct{}),
 		ctx:            ctx,
 		cancel:         cancel,
-		logLimits:      limits.normalized(),
-		rateLimiter:    rl,
+		logLimits:      opts.LogLimits.normalized(),
+		rateLimiter:    opts.RateLimiter,
+		corsMatcher:    rpc.NewCORSOriginMatcher(opts.CORSAllowedOrigins),
 		maxReadBytes:   maxReadBytes,
-		maxSubsPerConn: defaultMaxWSSubsPerConn,
+		maxSubsPerConn: maxSubsPerConn,
 		maxTotalSubs:   defaultMaxWSTotalSubs,
-		maxConns:       defaultMaxWSConnections,
+		maxConns:       maxConns,
 		pingInterval:   pingInterval,
 		pongWait:       pongWait,
 	}
@@ -302,7 +349,20 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 	sm.connWG.Add(1)
 	sm.mu.Unlock()
 
-	conn, err := wsUpgrader.Upgrade(w, r, nil)
+	upgrader := wsUpgrader
+	if sm.corsMatcher.Enabled() {
+		upgrader = websocket.Upgrader{
+			CheckOrigin: func(req *http.Request) bool {
+				origin := req.Header.Get("Origin")
+				if origin == "" {
+					return true
+				}
+				_, ok := sm.corsMatcher.Allows(origin)
+				return ok
+			},
+		}
+	}
+	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		sm.mu.Lock()
 		sm.activeConns--

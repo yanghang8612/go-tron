@@ -108,6 +108,22 @@ func (m *Manager) getEventLogTxHashResolver() EventLogTxHashResolver {
 	return r
 }
 
+// LookupEventLogBlockTimestampMs returns a cached canonical block millisecond
+// timestamp bound to (blockNum, blockHash) if the attached V8 txHash resolver
+// recently parsed and verified that block header.
+func (m *Manager) LookupEventLogBlockTimestampMs(blockNum uint64, blockHash common.Hash) (int64, bool) {
+	if m == nil || blockHash == (common.Hash{}) {
+		return 0, false
+	}
+	r := m.getEventLogTxHashResolver()
+	if lookup, ok := r.(interface {
+		LookupBlockTimestampMs(uint64, common.Hash) (int64, bool)
+	}); ok {
+		return lookup.LookupBlockTimestampMs(blockNum, blockHash)
+	}
+	return 0, false
+}
+
 func (m *Manager) setVerifiedEventLogSourceBindings(bindings map[string]verifiedActiveV8Binding) {
 	if m == nil {
 		return
@@ -2907,7 +2923,11 @@ type EventLogV8UpgradeOptions struct {
 	// txHash values for source segments before unlinking obsolete V2..V7 files.
 	// Required when !DryRun && !RetainObsolete.
 	TxHashResolver EventLogTxHashResolver
-	Progress       func(EventLogV8UpgradeProgress)
+	// VerificationCache, when non-nil on non-dry-run upgrades, records each
+	// newly published & verified active (indexRef, [v8Ref]) pair into the
+	// advisory verification cache and flushes it cleanly before returning.
+	VerificationCache *ChainFreezerVerificationCache
+	Progress          func(EventLogV8UpgradeProgress)
 }
 
 // EventLogV8UpgradeProgress reports per-segment completion progress during
@@ -3029,6 +3049,13 @@ func UpgradeEventLogsV8Context(ctx context.Context, dir string, opts EventLogV8U
 		res.BytesAfter = totalEligibleBytes
 		res.ElapsedSeconds = time.Since(started).Seconds()
 		return res, nil
+	}
+	if opts.VerificationCache != nil {
+		defer func() {
+			if flushErr := opts.VerificationCache.Flush(); flushErr != nil {
+				coldSnapshotLog.Warn("Could not flush advisory event-log verification cache after V8 upgrade", "err", flushErr)
+			}
+		}()
 	}
 
 	expectedGen := manifest.Generation
@@ -3214,6 +3241,35 @@ func UpgradeEventLogsV8Context(ctx context.Context, dir string, opts EventLogV8U
 				// newly published active V8 files and counters are preserved and
 				// obsolete sources are NOT unlinked on post-publication error.
 				return pubErr
+			}
+
+			if opts.VerificationCache != nil {
+				opts.VerificationCache.pruneEventLogSourceRecords(batchOldRefs)
+				publishedEvRefs := eventLogRefs(published)
+				publishedIdxRefs := eventLogIndexRefs(published)
+				indexByRange := make(map[[2]uint64]SegmentRef, len(publishedIdxRefs))
+				for _, idxRef := range publishedIdxRefs {
+					indexByRange[[2]uint64{idxRef.FromTxNum, idxRef.ToTxNum}] = idxRef
+				}
+				for _, v8Ref := range batchNewRefs {
+					indexRef, ok := indexByRange[[2]uint64{v8Ref.FromTxNum, v8Ref.ToTxNum}]
+					if !ok {
+						continue
+					}
+					companions := eventLogRefsForIndex(publishedEvRefs, indexRef)
+					if len(companions) != 1 || companions[0] != v8Ref {
+						continue
+					}
+					if err := verifyEventLogIndexAgainstVerifiedCompactSegment(ctx, dir, indexRef, v8Ref, publishedBindings[v8Ref.Path]); err != nil {
+						coldSnapshotLog.Warn("Skipping verification cache trust record for unverified event-log index after V8 upgrade",
+							"index", indexRef.Path, "segment", v8Ref.Path, "err", err)
+						continue
+					}
+					if err := opts.VerificationCache.recordTrustedEventLogs(dir, indexRef, []SegmentRef{v8Ref}); err != nil {
+						coldSnapshotLog.Warn("Could not record trusted V8 event-log verification proof",
+							"index", indexRef.Path, "segment", v8Ref.Path, "err", err)
+					}
+				}
 			}
 
 			if !opts.RetainObsolete {
