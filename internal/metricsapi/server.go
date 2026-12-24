@@ -20,6 +20,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/expfmt"
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
+	"github.com/tronprotocol/go-tron/internal/rpc"
 )
 
 var log = gtronlog.NewModule("api/metrics")
@@ -55,7 +56,7 @@ func newServer(addr string, registry metrics.Registry, chainRegistry ...*prometh
 	return &Server{
 		httpServer: &http.Server{
 			Addr:              addr,
-			Handler:           mux,
+			Handler:           rpc.NewTraceRejectMiddleware(mux),
 			ReadHeaderTimeout: 5 * time.Second,
 		},
 		addr: addr,

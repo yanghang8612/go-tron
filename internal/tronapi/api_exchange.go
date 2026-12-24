@@ -2,6 +2,7 @@ package tronapi
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -170,7 +171,7 @@ func (api *API) exchangeCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildContractTransaction(corepb.Transaction_Contract_ExchangeCreateContract, c, 0)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
@@ -210,7 +211,7 @@ func (api *API) exchangeInject(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildContractTransaction(corepb.Transaction_Contract_ExchangeInjectContract, c, 0)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
@@ -252,7 +253,7 @@ func (api *API) exchangeTransaction(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildContractTransaction(corepb.Transaction_Contract_ExchangeTransactionContract, c, 0)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
@@ -292,10 +293,19 @@ func (api *API) exchangeWithdraw(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildContractTransaction(corepb.Transaction_Contract_ExchangeWithdrawContract, c, 0)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
+}
+
+func writeBuildContractError(w http.ResponseWriter, err error) {
+	var cve *ContractValidateError
+	if errors.As(err, &cve) {
+		writeHTTPProcessError(w, newJavaHTTPException("org.tron.core.exception.ContractValidateException", cve.Error(), true))
+		return
+	}
+	http.Error(w, err.Error(), http.StatusInternalServerError)
 }
 
 func (api *API) marketSellAsset(w http.ResponseWriter, r *http.Request) {

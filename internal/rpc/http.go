@@ -28,8 +28,10 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
@@ -299,10 +301,35 @@ func (s *Server) newHTTPServerConn(r *http.Request, w http.ResponseWriter) Serve
 		return err
 	}
 
-	dec := json.NewDecoder(conn)
-	dec.UseNumber()
+	decode := func(v interface{}) error {
+		// Mirror java-tron #7103: read the bounded HTTP body, reject malformed
+		// UTF-8 and raw NUL bytes before JSON parsing, accept an optional UTF-8
+		// BOM, and reject any trailing non-whitespace tokens after the first
+		// JSON value with a -32700 parse error.
+		raw, err := io.ReadAll(conn)
+		if err != nil {
+			return err
+		}
+		if len(raw) == 0 {
+			return io.EOF
+		}
+		if !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 {
+			return errors.New("invalid UTF-8")
+		}
+		payload := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+		dec := json.NewDecoder(bytes.NewReader(payload))
+		dec.UseNumber()
+		if err := dec.Decode(v); err != nil {
+			return err
+		}
+		var trailing json.RawMessage
+		if err := dec.Decode(&trailing); err != io.EOF {
+			return errors.New("trailing content after JSON value")
+		}
+		return nil
+	}
 
-	return NewFuncCodec(conn, encoder, dec.Decode)
+	return NewFuncCodec(conn, encoder, decode)
 }
 
 // Close does nothing and always returns nil.
@@ -354,7 +381,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // validateRequest returns a non-zero response code and error message if the
 // request is invalid.
 func (s *Server) validateRequest(r *http.Request) (int, error) {
-	if r.Method == http.MethodPut || r.Method == http.MethodDelete {
+	if r.Method == http.MethodPut || r.Method == http.MethodDelete || r.Method == http.MethodTrace {
 		return http.StatusMethodNotAllowed, errors.New("method not allowed")
 	}
 	if r.ContentLength > int64(s.httpBodyLimit) {
@@ -367,15 +394,122 @@ func (s *Server) validateRequest(r *http.Request) (int, error) {
 	}
 	// Check content-type
 	if mt, _, err := mime.ParseMediaType(r.Header.Get("content-type")); err == nil {
-		for _, accepted := range acceptedContentTypes {
-			if accepted == mt {
-				return 0, nil
-			}
+		if isAcceptedJSONRPCMediaType(mt) {
+			return 0, nil
 		}
 	}
 	// Invalid content-type
 	err := fmt.Errorf("invalid content type, only %s is supported", contentType)
 	return http.StatusUnsupportedMediaType, err
+}
+
+// isAcceptedJSONRPCMediaType mirrors java-tron JsonRpcMediaType (#7085) while
+// preserving go-ethereum's legacy application/jsonrequest compatibility.
+func isAcceptedJSONRPCMediaType(mt string) bool {
+	mt = strings.ToLower(strings.TrimSpace(mt))
+	for _, accepted := range acceptedContentTypes {
+		if accepted == mt {
+			return true
+		}
+	}
+	// RFC 6838 structured syntax suffix: application/<subtype>+json where
+	// <subtype> starts with an ASCII alphanumeric and total subtype length <= 127.
+	if !strings.HasPrefix(mt, "application/") || !strings.HasSuffix(mt, "+json") {
+		return false
+	}
+	base := mt[len("application/") : len(mt)-len("+json")]
+	if len(base) == 0 || len(base) > 122 {
+		return false
+	}
+	c0 := base[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9')) {
+		return false
+	}
+	for i := 1; i < len(base); i++ {
+		c := base[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '&', '^', '_', '.', '+', '-':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// NewTraceRejectMiddleware mirrors java-tron HttpService.TraceRejectHandler (#7083):
+// rejects HTTP TRACE requests with 405 Method Not Allowed and Content-Length: 0
+// before downstream dispatch, and strips TRACE from the Allow response header on
+// OPTIONS responses.
+func NewTraceRejectMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodTrace {
+			w.Header().Set("Content-Length", "0")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if r.Method == http.MethodOptions {
+			next.ServeHTTP(&traceAllowFilterResponseWriter{ResponseWriter: w}, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+type traceAllowFilterResponseWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *traceAllowFilterResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *traceAllowFilterResponseWriter) stripTraceAllow() {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	if allow := w.Header().Get("Allow"); allow != "" {
+		filtered := stripTraceFromAllow(allow)
+		if filtered == "" {
+			w.Header().Del("Allow")
+		} else {
+			w.Header().Set("Allow", filtered)
+		}
+	}
+}
+
+func (w *traceAllowFilterResponseWriter) WriteHeader(code int) {
+	w.stripTraceAllow()
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *traceAllowFilterResponseWriter) Write(p []byte) (int, error) {
+	w.stripTraceAllow()
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *traceAllowFilterResponseWriter) Flush() {
+	w.stripTraceAllow()
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func stripTraceFromAllow(allow string) string {
+	parts := strings.Split(allow, ",")
+	out := make([]string, 0, len(parts))
+	for _, tok := range parts {
+		name := strings.TrimSpace(tok)
+		if name != "" && !strings.EqualFold(name, http.MethodTrace) {
+			out = append(out, name)
+		}
+	}
+	return strings.Join(out, ", ")
 }
 
 type httpRequestDeadlineKey struct{}

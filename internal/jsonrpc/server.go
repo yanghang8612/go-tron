@@ -236,7 +236,7 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 	// WebSocket connections never hold GlobalPreemptibleAdapter concurrency
 	// permits across their entire lifetime; ServeWS enforces handshake + per-message
 	// rate limits, read-size caps, and subscription bounds directly.
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if websocket.IsWebSocketUpgrade(r) {
 			sm.ServeWS(w, r)
 			return
@@ -244,6 +244,7 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 		r = r.WithContext(rpc.WithHTTPRequestDeadline(r.Context(), time.Now()))
 		httpHandler.ServeHTTP(w, r)
 	})
+	handler = rpc.NewTraceRejectMiddleware(handler)
 
 	writeTimeout := opts.WriteTimeout
 	if writeTimeout <= 0 {

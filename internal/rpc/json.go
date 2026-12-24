@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -74,7 +75,7 @@ func (msg *jsonrpcMessage) isNotification() bool {
 }
 
 func (msg *jsonrpcMessage) isCall() bool {
-	return msg.hasValidVersion() && msg.hasValidID() && msg.Method != ""
+	return msg.hasValidVersion() && msg.hasValidCallID() && msg.Method != ""
 }
 
 func (msg *jsonrpcMessage) isResponse() bool {
@@ -83,6 +84,28 @@ func (msg *jsonrpcMessage) isResponse() bool {
 
 func (msg *jsonrpcMessage) hasValidID() bool {
 	return len(msg.ID) > 0 && msg.ID[0] != '{' && msg.ID[0] != '['
+}
+
+// hasValidCallID mirrors java-tron v4.8.3 JsonRpcRequestValidator (#7032, #7084):
+// request IDs must be either a JSON string or an integer literal within the
+// signed 64-bit integer range (rejecting explicit null, booleans, objects,
+// arrays, fractional numbers, exponents, and >int64 integers).
+func (msg *jsonrpcMessage) hasValidCallID() bool {
+	id := bytes.TrimSpace(msg.ID)
+	if len(id) == 0 {
+		return false
+	}
+	if id[0] == '"' {
+		var s string
+		return json.Unmarshal(id, &s) == nil
+	}
+	// Reject non-number tokens ("null", "true", "false", "{...}", "[...]")
+	// and non-int64 numeric forms (fractions, scientific notation, overflow).
+	if (id[0] < '0' || id[0] > '9') && id[0] != '-' {
+		return false
+	}
+	_, err := strconv.ParseInt(string(id), 10, 64)
+	return err == nil
 }
 
 func (msg *jsonrpcMessage) hasValidVersion() bool {

@@ -819,7 +819,7 @@ func (h *handler) handleCallMsg(ctx *callProc, msg *jsonrpcMessage) *jsonrpcMess
 		}
 		return resp
 
-	case msg.hasValidID():
+	case msg.hasValidCallID():
 		return msg.errorResponse(&invalidRequestError{"invalid request"})
 
 	default:

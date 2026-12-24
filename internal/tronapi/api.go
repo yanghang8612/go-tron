@@ -1064,21 +1064,35 @@ func (api *API) deployContract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		OwnerAddress               string `json:"owner_address"`
-		ABI                        string `json:"abi"`
-		Bytecode                   string `json:"bytecode"`
-		FeeLimit                   int64  `json:"fee_limit"`
-		CallValue                  int64  `json:"call_value"`
-		CallTokenValue             int64  `json:"call_token_value"`
-		TokenID                    int64  `json:"token_id"`
-		Name                       string `json:"name"`
-		ConsumeUserResourcePercent int64  `json:"consume_user_resource_percent"`
-		OriginEnergyLimit          int64  `json:"origin_energy_limit"`
-		Visible                    bool   `json:"visible"`
+		OwnerAddress               string          `json:"owner_address"`
+		ABI                        string          `json:"abi"`
+		Bytecode                   string          `json:"bytecode"`
+		FeeLimit                   int64           `json:"fee_limit"`
+		CallValue                  int64           `json:"call_value"`
+		CallTokenValue             int64           `json:"call_token_value"`
+		TokenID                    int64           `json:"token_id"`
+		Name                       json.RawMessage `json:"name"`
+		ConsumeUserResourcePercent int64           `json:"consume_user_resource_percent"`
+		OriginEnergyLimit          int64           `json:"origin_energy_limit"`
+		Visible                    bool            `json:"visible"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
+	}
+	var contractName string
+	if rawName := bytes.TrimSpace(body.Name); len(rawName) > 0 && !bytes.Equal(rawName, []byte("null")) {
+		if err := json.Unmarshal(rawName, &contractName); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		if len(rawName) >= 2 && rawName[0] == '"' && rawName[len(rawName)-1] == '"' {
+			if _, uErr := unescapeJavaJsonFormatString(string(rawName[1 : len(rawName)-1])); errors.Is(uErr, errUnpairedSurrogate) {
+				writeHTTPProcessError(w, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
+					"Invalid name: contains an unpaired surrogate", true))
+				return
+			}
+		}
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
 	if err != nil {
@@ -1097,7 +1111,7 @@ func (api *API) deployContract(w http.ResponseWriter, r *http.Request) {
 		Bytecode:                   bytecode,
 		FeeLimit:                   body.FeeLimit,
 		CallValue:                  body.CallValue,
-		Name:                       body.Name,
+		Name:                       contractName,
 		ConsumeUserResourcePercent: body.ConsumeUserResourcePercent,
 		OriginEnergyLimit:          body.OriginEnergyLimit,
 		TokenID:                    body.TokenID,

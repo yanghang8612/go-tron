@@ -52,6 +52,73 @@ type BuildArguments struct {
 	PermissionID               int32   `json:"permissionId"`
 	ExtraData                  string  `json:"extraData"`
 	Visible                    bool    `json:"visible"`
+	nameHasUnpairedSurrogate   bool
+}
+
+func (a *BuildArguments) UnmarshalJSON(data []byte) error {
+	type alias BuildArguments
+	aux := struct {
+		*alias
+		RawName json.RawMessage `json:"name"`
+	}{alias: (*alias)(a)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if raw := bytes.TrimSpace(aux.RawName); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+		if err := json.Unmarshal(raw, &a.Name); err != nil {
+			return err
+		}
+		a.nameHasUnpairedSurrogate = jsonStringHasUnpairedSurrogate(raw)
+	}
+	return nil
+}
+
+// jsonStringHasUnpairedSurrogate reports whether a raw JSON string literal
+// contains an unpaired UTF-16 surrogate escape (\uD800..\uDFFF) or invalid UTF-8
+// bytes, matching java-tron v4.8.3 JsonFormat.hasUnpairedSurrogate (#7102).
+func jsonStringHasUnpairedSurrogate(raw []byte) bool {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return false
+	}
+	inner := raw[1 : len(raw)-1]
+	if !utf8.Valid(inner) {
+		return true
+	}
+	for i := 0; i < len(inner); {
+		if inner[i] != '\\' {
+			i++
+			continue
+		}
+		if i+1 >= len(inner) {
+			return false
+		}
+		if inner[i+1] != 'u' {
+			i += 2
+			continue
+		}
+		if i+6 > len(inner) {
+			return false
+		}
+		v1, err := strconv.ParseUint(string(inner[i+2:i+6]), 16, 16)
+		if err != nil {
+			i += 2
+			continue
+		}
+		if v1 >= 0xD800 && v1 <= 0xDBFF {
+			if i+12 <= len(inner) && inner[i+6] == '\\' && inner[i+7] == 'u' {
+				if v2, err2 := strconv.ParseUint(string(inner[i+8:i+12]), 16, 16); err2 == nil && v2 >= 0xDC00 && v2 <= 0xDFFF {
+					i += 12
+					continue
+				}
+			}
+			return true
+		}
+		if v1 >= 0xDC00 && v1 <= 0xDFFF {
+			return true
+		}
+		i += 6
+	}
+	return false
 }
 
 // TransactionJson mirrors java-tron's TronJsonRpc.TransactionJson response wrapper.
@@ -314,7 +381,7 @@ func (api *TronTopLevelAPI) buildCreateSmartContract(builder BuildTransactionBac
 			return nil, &invalidParamsError{message: "invalid abi"}
 		}
 	}
-	if args.Name != "" && !utf8.ValidString(args.Name) {
+	if args.nameHasUnpairedSurrogate || (args.Name != "" && !utf8.ValidString(args.Name)) {
 		return nil, &invalidParamsError{message: "invalid name"}
 	}
 

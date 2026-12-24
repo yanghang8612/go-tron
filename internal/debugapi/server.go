@@ -38,6 +38,7 @@ import (
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
+	"github.com/tronprotocol/go-tron/internal/rpc"
 )
 
 var log = gtronlog.NewModule("api/debug")
@@ -141,7 +142,7 @@ func NewServer(addr string) *Server {
 	return &Server{
 		httpServer: &http.Server{
 			Addr:              addr,
-			Handler:           mux,
+			Handler:           rpc.NewTraceRejectMiddleware(mux),
 			ReadHeaderTimeout: 10 * time.Second,
 		},
 		addr: addr,

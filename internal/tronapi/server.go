@@ -126,6 +126,7 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 		inner.ServeHTTP(w, r)
 	})
 	handler = httpMetricsMiddleware(nil, handler)
+	handler = rpc.NewTraceRejectMiddleware(handler)
 
 	writeTimeout := opts.WriteTimeout
 	if writeTimeout <= 0 {
