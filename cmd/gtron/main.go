@@ -622,21 +622,6 @@ var (
 		EnvVars: []string{"GTRON_SYNC_ETL_BATCH"},
 		Hidden:  true,
 	}
-	execParallelTransfersFlag = &cli.BoolFlag{
-		Name:    "exec.parallel-transfers",
-		Usage:   "Pre-execute plain transfers, require exact balance/read-version admission, canonical-boundary serial verification, and post-apply audit, publish in block order, and replay conflicts serially",
-		EnvVars: []string{"GTRON_EXEC_PARALLEL_TRANSFERS"},
-	}
-	execParallelVMFlag = &cli.BoolFlag{
-		Name:    "exec.parallel-vm",
-		Usage:   "Enable sparse speculative VM publication with canonical-boundary serial verification and serial fallback",
-		EnvVars: []string{"GTRON_EXEC_PARALLEL_VM"},
-	}
-	execShadowSampleFlag = &cli.BoolFlag{
-		Name:    "exec.shadow-sample",
-		Usage:   "Enable 1/64 periodic shadow-oracle sampling on serial blocks (diagnostic only; off by default)",
-		EnvVars: []string{"GTRON_EXEC_SHADOW_SAMPLE"},
-	}
 	vmConstantCallTimeoutFlag = &cli.Int64Flag{
 		Name:  "vm.constant-call-timeout-ms",
 		Usage: "TVM constant-call timeout in milliseconds (zero uses max_cpu_time_of_one_tx)",
@@ -804,9 +789,6 @@ var app = &cli.App{
 		syncETLBufferMiBFlag,
 		syncETLBatchMiBFlag,
 		syncAsyncCommitFlag,
-		execParallelTransfersFlag,
-		execParallelVMFlag,
-		execShadowSampleFlag,
 		vmConstantCallTimeoutFlag,
 		vmSaveInternalTxFlag,
 		vmSaveFeaturedInternalTxFlag,
@@ -1279,18 +1261,6 @@ func gtron(ctx *cli.Context) error {
 	if cfg.SaveCancelAllUnfreezeV2Details && (!cfg.SaveInternalTx || !cfg.SaveFeaturedInternalTx) {
 		nodeLog.Warn("Cancel-all-unfreeze details need internal+featured txs")
 	}
-	parallelTransferEnabled := false
-	if ctx.Bool(execShadowSampleFlag.Name) {
-		bc.SetShadowSampleExecution(true)
-	}
-	if ctx.Bool(execParallelTransfersFlag.Name) {
-		parallelTransferEnabled = bc.SetParallelTransferExecution(true)
-		if !parallelTransferEnabled {
-			nodeLog.Warn("Parallel transfers refused by safety qualification")
-		}
-	}
-	parallelVMRequested := ctx.Bool(execParallelVMFlag.Name)
-	parallelVMEnabled := bc.SetParallelVMExecution(parallelVMRequested)
 	bc.SetStateLatestCacheSize(latestCacheBytes)
 	asyncCommitDepth := 0
 	if shouldEnableAsyncCommit(ctx) {
@@ -1302,9 +1272,7 @@ func gtron(ctx *cli.Context) error {
 		"codeCache", log.Bytes(uint64(stateDBConfig.CodeCacheSizeBytes)),
 		"latestCache", log.Bytes(uint64(latestCacheBytes)),
 		"storagePreimages", stateDBConfig.RecordStoragePreimages,
-		"asyncCommit", asyncCommitDepth,
-		"parallelTransfer", parallelTransferEnabled,
-		"speculativeVM", parallelVMEnabled)
+		"asyncCommit", asyncCommitDepth)
 	if !stateDBConfig.RecordStoragePreimages {
 		if hasPreimages, checkErr := rawdb.HasAnyStateStoragePreimages(db); checkErr == nil && hasPreimages {
 			nodeLog.Warn("Database contains contract storage preimages (sp1-) while --state.storage-preimages is disabled; new storage writes will not be recorded")
@@ -1319,8 +1287,7 @@ func gtron(ctx *cli.Context) error {
 		"storagePreimagesCache", log.Bytes(storagePreimagesCacheBytes),
 		"saveInternalTx", cfg.SaveInternalTx,
 		"saveFeaturedInternalTx", cfg.SaveFeaturedInternalTx,
-		"saveCancelAllUnfreezeV2Details", cfg.SaveCancelAllUnfreezeV2Details,
-		"speculativeVMRequested", parallelVMRequested)
+		"saveCancelAllUnfreezeV2Details", cfg.SaveCancelAllUnfreezeV2Details)
 	// Create DPoS engine and wire it into the chain for header verification
 	// in applyBlock (signature recovery, scheduled-witness match, post-fork
 	// timestamp alignment). Without SetEngine, applyBlock skips verification —

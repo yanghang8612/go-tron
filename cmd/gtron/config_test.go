@@ -69,8 +69,6 @@ func makeNodeConfigFlagSet(t *testing.T, argv []string) *cli.Context {
 		syncETLBufferMiBFlag,
 		syncETLBatchMiBFlag,
 		syncAsyncCommitFlag,
-		execParallelTransfersFlag,
-		execParallelVMFlag,
 		vmConstantCallTimeoutFlag,
 		vmSaveInternalTxFlag,
 		vmSaveFeaturedInternalTxFlag,
@@ -320,24 +318,6 @@ func TestShouldEnableAsyncCommit(t *testing.T) {
 	}
 	if shouldEnableAsyncCommit(makeNodeConfigFlagSet(t, []string{"--sync.async-commit=false"})) {
 		t.Fatal("explicit --sync.async-commit=false was ignored")
-	}
-}
-
-func TestParallelTransferExecutionFlagDefaultsOff(t *testing.T) {
-	if makeNodeConfigFlagSet(t, nil).Bool(execParallelTransfersFlag.Name) {
-		t.Fatal("parallel Transfer execution enabled by default")
-	}
-	if !makeNodeConfigFlagSet(t, []string{"--exec.parallel-transfers"}).Bool(execParallelTransfersFlag.Name) {
-		t.Fatal("explicit parallel Transfer execution flag was ignored")
-	}
-}
-
-func TestParallelVMExecutionFlagDefaultsOff(t *testing.T) {
-	if makeNodeConfigFlagSet(t, nil).Bool(execParallelVMFlag.Name) {
-		t.Fatal("parallel VM execution enabled by default")
-	}
-	if !makeNodeConfigFlagSet(t, []string{"--exec.parallel-vm"}).Bool(execParallelVMFlag.Name) {
-		t.Fatal("explicit parallel VM execution flag was ignored")
 	}
 }
 

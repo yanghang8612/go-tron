@@ -383,44 +383,13 @@ type BlockChain struct {
 	//
 	// With asyncCommit false (the default) the guard in applyBlockWithPlan is not
 	// taken and the synchronous commit path runs unchanged — byte-identical.
-	asyncCommit       bool
-	parallelTransfers bool
-	parallelVM        bool
-	shadowSample      bool
+	asyncCommit bool
 	// Node-local TransactionInfo persistence flags. All default to false,
 	// preserving gtron's historical receipt shape and matching java-tron's
 	// vm.save* defaults; operators may opt in to richer internal records.
 	saveInternalTx                 bool
 	saveFeaturedInternalTx         bool
 	saveCancelAllUnfreezeV2Details bool
-	// speculativeSafetyDisabled is a sticky circuit breaker. Every transition
-	// is persisted outside consensus state, and NewBlockChain restores it across
-	// restarts so a tainted datadir cannot silently resume publication.
-	// A post-publication invariant failure rolls the attempted block back,
-	// opens this circuit, and retries that block through the serial path. It is
-	// intentionally not reset by the CLI setters: operator inspection/restart
-	// is required before speculative publication may resume.
-	speculativeSafetyDisabled atomic.Bool
-	// speculativeSafetyQualified proves that this mainnet datadir was opened by
-	// a safety-aware binary before the first known historical repair height.
-	// Existing datadirs already beyond that boundary without the credential are
-	// serial-safe, but must never enter a speculative rollout.
-	speculativeSafetyQualified bool
-	// speculativeSafetyPersistenceErr is an even stronger fail-closed latch:
-	// if the durable incident marker cannot be written, this process must never
-	// attempt another block insertion. Without durable evidence a serial retry
-	// or a later in-process call could otherwise hide the storage failure.
-	speculativeSafetyPersistenceErr atomic.Pointer[error]
-	// speculativeSafetyTestHook injects a pre-process failure for the
-	// block-level rollback/retry test. Production leaves it nil.
-	speculativeSafetyTestHook func(*types.Block, processBlockOptions) error
-	// Test-only hooks inject ownership corruption after oracle admission,
-	// immediately before oracle admission, immediately before apply, and at the
-	// real post-apply audit boundary. Production leaves all four nil.
-	speculativePreOracleTestHook  func(string, int, *discardShadowTaskResult)
-	speculativePostOracleTestHook func(string, int, *discardShadowTaskResult)
-	speculativePreApplyTestHook   func(string, int, state.TransactionWriteSet)
-	speculativePostApplyTestHook  func(string, int, state.TransactionWriteSet)
 	// rangeExecutorAbortTestHook injects a cleanup failure after Abort performs
 	// its real cleanup. Production leaves it nil.
 	rangeExecutorAbortTestHook func() error
@@ -465,11 +434,6 @@ type BlockChain struct {
 	applyStatsHooks  []func(*types.Block, ApplyStats) // fired after each successful applyBlock with per-block execution telemetry
 }
 
-// Historical sync sees about five plain transfers per block on the sampled
-// mainnet range. Below eight candidates, copying block-start state and running
-// sender-chain workers costs more than the serial executions it can replace.
-const syncParallelTransferMinCandidates = 8
-
 // SetEngine wires the consensus engine used for header verification in
 // applyBlock. Must be called once, after NewBlockChain and before any
 // InsertBlock — typically `bc.SetEngine(dpos.New(bc))` in cmd/gtron. Tests
@@ -479,50 +443,8 @@ func (bc *BlockChain) SetEngine(eng consensus.Engine) {
 	bc.engine = eng
 }
 
-// SetParallelTransferExecution enables Erigon-style block-start pre-execution,
-// typed read-version validation, ordered WriteSet publication, and serial
-// fallback for plain TransferContract transactions. It is an operational
-// execution strategy and never changes consensus or wire configuration. The
-// return value reports whether safety qualification made the request effective.
-func (bc *BlockChain) SetParallelTransferExecution(enabled bool) bool {
-	effective := enabled && bc.admitSpeculativeExecution("parallel transfer")
-	bc.parallelTransfers = effective
-	if effective {
-		parallelTransferEnabledGauge.Update(1)
-	} else {
-		parallelTransferEnabledGauge.Update(0)
-	}
-	return effective
-}
-
-// SetParallelVMExecution enables the sparse speculative Trigger/Create smart
-// contract publication cohorts. Every candidate is re-executed through the
-// authoritative serial path at its canonical transaction boundary before its
-// retained post-images may be published. This remains a separate operational
-// opt-in from plain TransferContract publication. The return value reports
-// whether safety qualification made the request effective.
-func (bc *BlockChain) SetParallelVMExecution(enabled bool) bool {
-	effective := enabled && bc.admitSpeculativeExecution("parallel VM")
-	bc.parallelVM = effective
-	if effective {
-		parallelVMEnabledGauge.Update(1)
-	} else {
-		parallelVMEnabledGauge.Update(0)
-	}
-	return effective
-}
-
-// SetShadowSampleExecution toggles periodic 1/64 shadow-oracle execution
-// sampling on serial blocks for diagnostic/qualification runs. Disabled by
-// default so normal serial execution pays zero shadow-oracle overhead.
-func (bc *BlockChain) SetShadowSampleExecution(enabled bool) {
-	bc.shadowSample = enabled
-}
-
 // SetInternalTransactionPersistence configures the node-local TransactionInfo
-// view. Program execution still records every internal operation so speculative
-// and serial oracles compare complete results; filtering happens only after all
-// execution audits and before metadata persistence.
+// view. Filtering happens before metadata persistence.
 func (bc *BlockChain) SetInternalTransactionPersistence(saveInternal, saveFeatured, saveCancelDetails bool) {
 	bc.saveInternalTx = saveInternal
 	bc.saveFeaturedInternalTx = saveFeatured
@@ -736,22 +658,8 @@ func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, c
 		oldRewardVICache:  state.NewOldRewardVICache(),
 		readAheadCaches:   state.NewReadAheadSharedCaches(),
 	}
-	persistedSafetyIncident, hasPersistedSafetyIncident, err := rawdb.ReadExecutionSafetyIncident(db)
-	if err != nil {
-		return nil, fmt.Errorf("load execution safety incident: %w", err)
-	}
-	if hasPersistedSafetyIncident {
-		bc.speculativeSafetyDisabled.Store(true)
-		parallelExecutionSafetyDisabledGauge.Update(1)
-		parallelExecutionSafetyPersistedGauge.Update(1)
-		log.Error("Persisted execution safety incident keeps speculative execution disabled",
-			"kind", persistedSafetyIncident.Kind.String(),
-			"block", persistedSafetyIncident.BlockNum,
-			"hash", persistedSafetyIncident.BlockHash,
-			"action", "rebuild-from-trusted-pre-divergence-state",
-		)
-	}
 	bc.stateForkStatsStore.cache = bc.forkStatsCache
+	var err error
 	bc.cycleRewards, err = newCycleRewardAccumulator(buffer)
 	if err != nil {
 		return nil, fmt.Errorf("load cycle reward pending accumulator: %w", err)
@@ -796,33 +704,6 @@ func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, c
 	bc.archiveHead.Store(head)
 	if err := bc.cleanupOrphanedMetadataAboveHead(head.Number()); err != nil {
 		return nil, fmt.Errorf("cleanup orphaned metadata above head %d: %w", head.Number(), err)
-	}
-	qualified, err := rawdb.ReadExecutionSafetyQualification(db)
-	if err != nil {
-		return nil, fmt.Errorf("load execution safety qualification: %w", err)
-	}
-	// The historical repairs are mainnet-specific. For mainnet, a datadir first
-	// seen before the earliest affected block gets a durable rollout credential;
-	// an already-advanced datadir without one remains intentionally unqualified.
-	if !isMainnetExecutionSafetyConfig(config) {
-		qualified = true
-	} else if !qualified && !hasPersistedSafetyIncident && head.Number() < mainnetCreateTransferFailureRepairBlock {
-		if err := rawdb.WriteExecutionSafetyQualification(db); err != nil {
-			return nil, fmt.Errorf("persist execution safety qualification: %w", err)
-		}
-		qualified = true
-	}
-	bc.speculativeSafetyQualified = qualified
-	if qualified {
-		parallelExecutionSafetyQualifiedGauge.Update(1)
-	} else {
-		parallelExecutionSafetyQualifiedGauge.Update(0)
-		log.Warn("Historical mainnet datadir is not qualified for speculative execution",
-			"head", head.Number(),
-			"hash", head.Hash(),
-			"serialExecution", "available",
-			"parallelEnableAction", "refuse-and-persist-incident",
-		)
 	}
 	if err := bc.ensureCanonicalStageHead(head); err != nil {
 		return nil, err
@@ -1432,9 +1313,6 @@ func (bc *BlockChain) insertBlockLockedWithExecutor(block *types.Block, executor
 	if bc.closed.Load() {
 		return ErrBlockChainClosed
 	}
-	if errPtr := bc.speculativeSafetyPersistenceErr.Load(); errPtr != nil {
-		return fmt.Errorf("execution safety incident persistence previously failed: %w", *errPtr)
-	}
 	// Fork-detection runs against the range-local tip, not bc.CurrentBlock().
 	// With async commit off they are identical (executor.tip() defaults to
 	// bc.CurrentBlock() and the foreground advances currentBlock synchronously);
@@ -1536,135 +1414,13 @@ func (bc *BlockChain) insertBlockLockedWithExecutor(block *types.Block, executor
 	}
 	if err := executor.Apply(block); err != nil {
 		bc.khaosDB.RemoveBlk(block.Hash())
-		opened, markerErr := bc.openSpeculativeSafetyCircuit(block, err)
-		abortErr := executor.Abort()
-		if markerErr != nil {
-			if abortErr != nil {
-				return fmt.Errorf("persist speculative safety incident for block %d: %w; abort range executor: %w; original execution error: %w", block.Number(), markerErr, abortErr, err)
-			}
-			return fmt.Errorf("persist speculative safety incident for block %d: %w; original execution error: %w", block.Number(), markerErr, err)
-		}
-		if abortErr != nil {
+		if abortErr := executor.Abort(); abortErr != nil {
 			return fmt.Errorf("%w; abort range executor: %w", err, abortErr)
-		}
-		if opened {
-			return bc.insertBlockLockedWithExecutor(block, executor)
 		}
 		return err
 	}
 	bc.khaosDB.SetCanonicalHead(block)
 	return nil
-}
-
-// persistExecutionSafetyIncident writes restart-stable evidence before any
-// serial recovery is allowed to continue.
-func (bc *BlockChain) persistExecutionSafetyIncident(incident rawdb.ExecutionSafetyIncident) error {
-	if bc == nil || bc.db == nil {
-		return errors.New("nil blockchain execution safety incident store")
-	}
-	if err := rawdb.WriteExecutionSafetyIncident(bc.db, incident); err != nil {
-		return err
-	}
-	parallelExecutionSafetyPersistedGauge.Update(1)
-	return nil
-}
-
-func isMainnetExecutionSafetyConfig(config *params.ChainConfig) bool {
-	return config != nil && config.ChainID == params.MainnetChainConfig.ChainID && config.P2PVersion == params.MainnetNetworkID
-}
-
-// admitSpeculativeExecution turns the CLI's operational request into an
-// effective enablement. Old mainnet datadirs cannot prove whether they crossed
-// the known repair blocks with a safe binary, so the first enable attempt
-// records a restart-stable incident and refuses publication. Serial execution
-// remains available.
-func (bc *BlockChain) admitSpeculativeExecution(mode string) bool {
-	if bc == nil || bc.speculativeSafetyDisabled.Load() {
-		return false
-	}
-	if bc.speculativeSafetyQualified {
-		return true
-	}
-	head := bc.CurrentBlock()
-	incident := rawdb.ExecutionSafetyIncident{Kind: rawdb.ExecutionSafetyIncidentHistoricalRepairUnknown}
-	if head != nil {
-		incident.BlockNum = head.Number()
-		incident.BlockHash = head.Hash()
-	}
-	if err := bc.persistExecutionSafetyIncident(incident); err != nil {
-		bc.failClosedOnSafetyPersistenceError(err)
-		return false
-	}
-	bc.speculativeSafetyDisabled.Store(true)
-	parallelExecutionSafetyDisabledGauge.Update(1)
-	log.Error("Speculative execution refused for unqualified historical datadir",
-		"mode", mode,
-		"block", incident.BlockNum,
-		"hash", incident.BlockHash,
-		"action", "continue-serially-or-rebuild-from-genesis-with-safety-aware-binary",
-	)
-	return false
-}
-
-// failClosedOnSafetyPersistenceError permanently stops block insertion in the
-// current process. A storage failure means the restart-stable circuit cannot
-// be proven durable, so continuing (even serially) is unsafe.
-func (bc *BlockChain) failClosedOnSafetyPersistenceError(err error) {
-	if bc == nil || err == nil {
-		return
-	}
-	errCopy := err
-	if !bc.speculativeSafetyPersistenceErr.CompareAndSwap(nil, &errCopy) {
-		return
-	}
-	bc.speculativeSafetyDisabled.Store(true)
-	parallelExecutionSafetyDisabledGauge.Update(1)
-	parallelExecutionSafetyPersistErrorsCounter.Inc(1)
-	log.Error("Execution safety incident persistence failed; block insertion permanently stopped",
-		"err", err,
-		"action", "repair-storage-and-rebuild-from-trusted-pre-divergence-state",
-	)
-}
-
-func (bc *BlockChain) activateLegacyStateRepairSafetyCircuit(incident rawdb.ExecutionSafetyIncident) error {
-	if err := bc.persistExecutionSafetyIncident(incident); err != nil {
-		bc.failClosedOnSafetyPersistenceError(err)
-		return err
-	}
-	bc.speculativeSafetyDisabled.Store(true)
-	parallelExecutionSafetyDisabledGauge.Update(1)
-	return nil
-}
-
-// openSpeculativeSafetyCircuit is the single transition used by both linear
-// extension and fork replay. A publication invariant may fail on either path;
-// treating reorg application as a separate error-only path would leave the
-// node rewound at the LCA instead of retrying the exact block serially.
-func (bc *BlockChain) openSpeculativeSafetyCircuit(block *types.Block, err error) (bool, error) {
-	if bc == nil || block == nil || !errors.Is(err, errSpeculativePublicationAudit) || bc.speculativeSafetyDisabled.Load() {
-		return false, nil
-	}
-	incident := rawdb.ExecutionSafetyIncident{
-		Kind:      rawdb.ExecutionSafetyIncidentSpeculativePublication,
-		BlockNum:  block.Number(),
-		BlockHash: block.Hash(),
-	}
-	if persistErr := bc.persistExecutionSafetyIncident(incident); persistErr != nil {
-		bc.failClosedOnSafetyPersistenceError(persistErr)
-		return false, persistErr
-	}
-	if !bc.speculativeSafetyDisabled.CompareAndSwap(false, true) {
-		return false, nil
-	}
-	parallelExecutionSafetyFallbackCounter.Inc(1)
-	parallelExecutionSafetyDisabledGauge.Update(1)
-	log.Error("Speculative execution safety circuit opened; retrying block serially",
-		"block", block.Number(),
-		"hash", block.Hash(),
-		"err", err,
-		"action", "serial-retry-sticky-disable",
-	)
-	return true, nil
 }
 
 // applyBlock executes, commits, and persists a single block on top of the
@@ -2039,9 +1795,6 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 			bc.clearRewardAccountCache()
 		}
 	}()
-	parallelTransfers := bc.parallelTransfers && !bc.speculativeSafetyDisabled.Load()
-	parallelVM := bc.parallelVM && !bc.speculativeSafetyDisabled.Load()
-	shadowSample := bc.shadowSample
 	var domainChangeStage *state.DomainChangeStage
 	var historyStagingHasher *rawdb.HistoryStagingBlockHasher
 	if historyEnabled {
@@ -2050,7 +1803,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 			historyStagingHasher = rawdb.NewHistoryStagingBlockHasher(block.Number())
 			stageWriter = &historyStagingRecordingWriter{Buffer: bc.buffer, hasher: historyStagingHasher}
 		}
-		plan.singlePassDomainStage = !parallelTransfers && !parallelVM && !shadowSample
+		plan.singlePassDomainStage = true
 		domainChangeStage, err = plan.BeginDomainChangeStage(stageWriter)
 		if err != nil {
 			return fmt.Errorf("begin domain change stage: %w", err)
@@ -2065,15 +1818,6 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	deferTxLookup := plan.deferTransactionLookup
 	processorOptions := processBlockOptions{
 		canonicalStorageReadScope:      true,
-		parallelTransfers:              parallelTransfers,
-		parallelVM:                     parallelVM,
-		shadowSample:                   shadowSample,
-		captureBalanceTrace:            balanceTraceEnabled,
-		speculativePostOracleTestHook:  bc.speculativePostOracleTestHook,
-		speculativePreOracleTestHook:   bc.speculativePreOracleTestHook,
-		speculativePreApplyTestHook:    bc.speculativePreApplyTestHook,
-		speculativePostApplyTestHook:   bc.speculativePostApplyTestHook,
-		legacyStateRepairHook:          bc.activateLegacyStateRepairSafetyCircuit,
 		saveInternalTx:                 bc.saveInternalTx,
 		saveFeaturedInternalTx:         bc.saveFeaturedInternalTx,
 		saveCancelAllUnfreezeV2Details: bc.saveCancelAllUnfreezeV2Details,
@@ -2091,12 +1835,6 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	}
 	processorTiming := processBlockTiming{}
 	processorOptions.timing = &processorTiming
-	if plan.deferTransactionLookup {
-		processorOptions.minParallelTransferCandidates = syncParallelTransferMinCandidates
-	}
-	if bc.speculativeSafetyTestHook != nil {
-		err = bc.speculativeSafetyTestHook(block, processorOptions)
-	}
 	blockHashMemo := plan.blockHashMemo
 	if blockHashMemo == nil {
 		blockHashMemo = &vmBlockHashMemo{}
@@ -2104,10 +1842,10 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	blockHashMemo.prepareBlock(block.Number(), block.ParentHash())
 	plan.taposRing.prepareBlock(block.Number(), block.ParentHash())
 	vmStore := bc.vmKVWithExecutionCaches(bc.buffer, blockHashMemo, plan.taposRing)
-	if err == nil && accountStateRootEnabled {
+	if accountStateRootEnabled {
 		parentRoot := current.AccountStateRoot()
 		txInfos, javaAccountStateRoot, err = processBlockWithOptions(statedb, dynProps, block, vmStore, bc.ActiveWitnesses(), bc.GenesisTimestamp(), energyLimitForkBlockNum, bc.engine != nil, bc.effectiveGenesisHash(), &parentRoot, standbyPaySet, domainChangeStage, bc.versionPassCache, plan.txInfoBatch, true, -1, nil, processorOptions)
-	} else if err == nil {
+	} else {
 		txInfos, _, err = processBlockWithOptions(statedb, dynProps, block, vmStore, bc.ActiveWitnesses(), bc.GenesisTimestamp(), energyLimitForkBlockNum, bc.engine != nil, bc.effectiveGenesisHash(), nil, standbyPaySet, domainChangeStage, bc.versionPassCache, plan.txInfoBatch, true, -1, nil, processorOptions)
 	}
 	if statedb.StandbyWitnessVersion() != standbyWitnessVersion {
@@ -3439,34 +3177,7 @@ func (bc *BlockChain) switchFork(newHead *types.Block) error {
 	appliedNew := make([]*types.Block, 0, len(reversed))
 	if len(reversed) > 0 {
 		for _, b := range reversed {
-			applyErr := forkExecutor.Apply(b)
-			openedSafetyCircuit := false
-			if applyErr != nil {
-				var markerErr error
-				openedSafetyCircuit, markerErr = bc.openSpeculativeSafetyCircuit(b, applyErr)
-				if markerErr != nil {
-					return restoreOldBranch(forkExecutor, appliedNew, fmt.Errorf("persist speculative safety incident for fork block %d: %w; original execution error: %v", b.Number(), markerErr, applyErr))
-				}
-			}
-			if openedSafetyCircuit {
-				// The failed block's StateDB/buffer snapshots have already rolled it
-				// back. Settle the successfully re-applied prefix before opening a
-				// fresh executor at its canonical root; its tx-range allocator has
-				// consumed the failed ordinal and cannot safely retry in place.
-				if bc.asyncCommit {
-					bc.WaitForCommitSettled()
-					if errPtr := bc.commitErr.Load(); errPtr != nil {
-						return restoreOldBranch(forkExecutor, appliedNew, fmt.Errorf("apply fork block %d: %w; async commit failed before serial retry: %v", b.Number(), applyErr, *errPtr))
-					}
-				}
-				if closeErr := forkExecutor.Close(); closeErr != nil {
-					return restoreOldBranch(forkExecutor, appliedNew, fmt.Errorf("apply fork block %d: %w; settle prefix before serial retry: %v", b.Number(), applyErr, closeErr))
-				}
-				forkExecutor = newCanonicalRangeExecutor(bc, true)
-				forkExecutor.isForkSwitch = true
-				applyErr = forkExecutor.Apply(b)
-			}
-			if applyErr != nil {
+			if applyErr := forkExecutor.Apply(b); applyErr != nil {
 				return restoreOldBranch(forkExecutor, appliedNew, fmt.Errorf("apply fork block %d: %w", b.Number(), applyErr))
 			}
 			appliedNew = append(appliedNew, b)

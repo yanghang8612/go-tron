@@ -408,7 +408,7 @@ func TestProcessBlockCanonicalStorageScopeWithSampledShadowCreateAccounts(t *tes
 				tx.Proto().Ret = []*corepb.Transaction_Result{{ContractRet: corepb.Transaction_Result_SUCCESS}}
 				txPBs = append(txPBs, tx.Proto())
 			}
-			blockNum := uint64(discardShadowSampleInterval)
+			blockNum := uint64(64)
 			buffer.BeginBlock(tcommon.Hash{1}, blockNum)
 			block := types.NewBlockFromPB(&corepb.Block{
 				BlockHeader: &corepb.BlockHeader{
@@ -420,7 +420,7 @@ func TestProcessBlockCanonicalStorageScopeWithSampledShadowCreateAccounts(t *tes
 				s, dp, block, buffer, nil, 0, params.DefaultBlockNumForEnergyLimit,
 				false, tcommon.Hash{}, nil, nil, nil, forks.NewVersionPassCache(),
 				new(transactionInfoBatch), true, -1, nil,
-				processBlockOptions{canonicalStorageReadScope: enabled, shadowSample: true},
+				processBlockOptions{canonicalStorageReadScope: enabled},
 			)
 			if err != nil {
 				t.Fatal(err)
@@ -472,7 +472,7 @@ func (s *countingStorageScopeSnapshot) NewPointReadCursor() (pointread.Cursor, e
 	return s.KeyValueSnapshot.(pointread.KeyValueCursorSnapshot).NewPointReadCursor()
 }
 
-func TestProcessBlockCanonicalStorageScopeSurvivesSkippedParallelTransfersAndZeroSerialShadowTax(t *testing.T) {
+func TestProcessBlockCanonicalStorageScopeOpensOnSerialBlocks(t *testing.T) {
 	disk, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
 	if err != nil {
 		t.Fatal(err)
@@ -518,9 +518,6 @@ func TestProcessBlockCanonicalStorageScopeSurvivesSkippedParallelTransfersAndZer
 	}
 	dpBase := seed.DynamicProperties().Copy()
 
-	// Block 65 (non-sampled) with only 2 plain transfers (< minParallelTransferCandidates=8)
-	// plus 1 TVM call: parallel transfer admission skips this block, so the
-	// canonical Pebble GetCursor storage scope MUST still be opened.
 	trigger := makeTestTriggerTx(1, contract, nil)
 	trigger.Proto().RawData.FeeLimit = 10_000_000
 	txPBs := []*corepb.Transaction{
@@ -531,57 +528,33 @@ func TestProcessBlockCanonicalStorageScopeSurvivesSkippedParallelTransfersAndZer
 	for _, tx := range txPBs {
 		tx.Ret = []*corepb.Transaction_Result{{ContractRet: corepb.Transaction_Result_SUCCESS}}
 	}
-	runBlock := func(blockNum uint64, opts processBlockOptions) int64 {
-		t.Helper()
-		s, err := state.New(root, database)
-		if err != nil {
-			t.Fatal(err)
-		}
-		dp := dpBase.Copy()
-		s.SetDynamicProperties(dp)
-		buf := blockbuffer.New(counting)
-		s.SetAccountKVIndexStore(buf)
-		commits := s.NewCommitScope()
-		defer commits.Discard()
-		buf.BeginBlock(tcommon.Hash{byte(blockNum)}, blockNum)
-		block := types.NewBlockFromPB(&corepb.Block{
-			BlockHeader: &corepb.BlockHeader{
-				RawData: &corepb.BlockHeaderRaw{Number: int64(blockNum), Timestamp: 33_000},
-			},
-			Transactions: txPBs,
-		})
-		before := versionedShadowWriteCaptureBlocksCounter.Snapshot().Count()
-		if _, _, err := processBlockWithOptions(
-			s, dp, block, buf, nil, 0, params.DefaultBlockNumForEnergyLimit,
-			false, tcommon.Hash{}, nil, nil, nil, forks.NewVersionPassCache(),
-			new(transactionInfoBatch), true, -1, nil, opts,
-		); err != nil {
-			t.Fatalf("processBlock(%d): %v", blockNum, err)
-		}
-		return versionedShadowWriteCaptureBlocksCounter.Snapshot().Count() - before
+	s, err := state.New(root, database)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	counting.cursorOpens = 0
-	runBlock(discardShadowSampleInterval+1, processBlockOptions{
-		canonicalStorageReadScope:     true,
-		parallelTransfers:             true,
-		minParallelTransferCandidates: syncParallelTransferMinCandidates,
+	dp := dpBase.Copy()
+	s.SetDynamicProperties(dp)
+	buf := blockbuffer.New(counting)
+	s.SetAccountKVIndexStore(buf)
+	commits := s.NewCommitScope()
+	defer commits.Discard()
+	buf.BeginBlock(tcommon.Hash{65}, 65)
+	block := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 65, Timestamp: 33_000},
+		},
+		Transactions: txPBs,
 	})
+	counting.cursorOpens = 0
+	if _, _, err := processBlockWithOptions(
+		s, dp, block, buf, nil, 0, params.DefaultBlockNumForEnergyLimit,
+		false, tcommon.Hash{}, nil, nil, nil, forks.NewVersionPassCache(),
+		new(transactionInfoBatch), true, -1, nil,
+		processBlockOptions{canonicalStorageReadScope: true},
+	); err != nil {
+		t.Fatalf("processBlock(65): %v", err)
+	}
 	if counting.cursorOpens == 0 {
-		t.Fatal("expected canonical storage cursor scope to open when parallelTransfers is skipped by candidate threshold")
-	}
-
-	// Block 64 (multiple of discardShadowSampleInterval) on pure serial node
-	// must NOT incur shadow-oracle capture overhead unless shadowSample is enabled.
-	if delta := runBlock(discardShadowSampleInterval, processBlockOptions{
-		canonicalStorageReadScope: true,
-	}); delta != 0 {
-		t.Fatalf("pure serial block %d incurred shadow write capture delta=%d, want 0", discardShadowSampleInterval, delta)
-	}
-	if delta := runBlock(discardShadowSampleInterval, processBlockOptions{
-		canonicalStorageReadScope: true,
-		shadowSample:              true,
-	}); delta != 1 {
-		t.Fatalf("explicit shadowSample block %d write capture delta=%d, want 1", discardShadowSampleInterval, delta)
+		t.Fatal("expected canonical storage cursor scope to open on serial block")
 	}
 }

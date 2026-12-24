@@ -348,10 +348,8 @@ var (
 	directHistoryLayoutKey      = []byte("direct-history-layout-v1")
 	directHistoryPairKey        = []byte("direct-history-pair-v1")
 	headSolidBlockKey           = []byte("LastSolidBlock")
-	totalTransactionCountKey    = []byte("total-tx-count")
-	historyPruneModeKey         = []byte("history-prune-mode-v1")
-	executionSafetyIncidentKey  = []byte("execution-safety-incident-v1")
-	executionSafetyQualifiedKey = []byte("execution-safety-qualified-v1")
+	totalTransactionCountKey = []byte("total-tx-count")
+	historyPruneModeKey      = []byte("history-prune-mode-v1")
 
 	// genesisStateRootKey holds the post-genesis state root. java-tron does
 	// not put account_state_root on the genesis block header (we mirror that
