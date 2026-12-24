@@ -156,8 +156,17 @@ func (s *Server) Start() error {
 		return fmt.Errorf("grpc listen %s: %w", s.addr, err)
 	}
 	s.listener = ln
-	unaryInterceptors := []grpc.UnaryServerInterceptor{unaryPanicRecoveryInterceptor()}
-	streamInterceptors := []grpc.StreamServerInterceptor{streamPanicRecoveryInterceptor()}
+	// Populated below right after service registration and strictly before
+	// s.grpc.Serve(ln) starts reading requests.
+	knownMethods := make(map[string]struct{})
+	unaryInterceptors := []grpc.UnaryServerInterceptor{
+		unaryMetricsInterceptor(nil, knownMethods),
+		unaryPanicRecoveryInterceptor(),
+	}
+	streamInterceptors := []grpc.StreamServerInterceptor{
+		streamMetricsInterceptor(nil, knownMethods),
+		streamPanicRecoveryInterceptor(),
+	}
 	if s.rateLimiter.Enabled() {
 		unaryInterceptors = append(unaryInterceptors, s.rateLimiter.GRPCUnaryInterceptor())
 		streamInterceptors = append(streamInterceptors, s.rateLimiter.GRPCStreamInterceptor())
@@ -171,8 +180,12 @@ func (s *Server) Start() error {
 	apipb.RegisterWalletServer(s.grpc, s)
 	apipb.RegisterWalletSolidityServer(s.grpc, NewSolidityServer(s.backend))
 	apipb.RegisterDatabaseServer(s.grpc, NewDatabaseServer(s.backend))
+	registered := registeredGRPCMethods(s.grpc)
+	for _, m := range registered {
+		knownMethods[m] = struct{}{}
+	}
 	if s.rateLimiter.Enabled() {
-		s.rateLimiter.RegisterKnownGRPCMethods(registeredGRPCMethods(s.grpc))
+		s.rateLimiter.RegisterKnownGRPCMethods(registered)
 	}
 	go func() {
 		if err := s.grpc.Serve(ln); err != nil {
@@ -998,6 +1011,9 @@ func (s *Server) GetAssetIssueByName(_ context.Context, in *apipb.BytesMessage) 
 	}
 	ac, err := s.backend.GetAssetIssueByName(in.Value)
 	if err != nil {
+		if errors.Is(err, tronapi.ErrNonUniqueAsset) {
+			return nil, status.Error(codes.NotFound, "asset not found")
+		}
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if ac == nil {

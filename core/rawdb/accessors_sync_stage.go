@@ -324,7 +324,29 @@ func ReadSyncStagedBlockMetadata(db ethdb.KeyValueReader, number uint64) (SyncSt
 	if db == nil {
 		return SyncStagedBlockRow{}, false, nil
 	}
-	if viewer, ok := db.(interface {
+	viewTarget := db
+	if cdb, ok := db.(*ChainDB); ok {
+		if cdb == nil || cdb.KeyValueStore == nil {
+			return SyncStagedBlockRow{}, false, nil
+		}
+		viewTarget = cdb.KeyValueStore
+	}
+	if dhs, ok := viewTarget.(*DirectHistoryStore); ok {
+		if dhs == nil {
+			return SyncStagedBlockRow{}, false, nil
+		}
+		// Sync staged block keys live in hot storage; only enter the View path
+		// when dhs.hot itself supports both View and IsKeyNotFound (e.g. Pebble)
+		// so in-memory stores keep using readPresentValue cleanly.
+		if _, hasView := dhs.hot.(interface {
+			View([]byte, func([]byte) error) error
+		}); !hasView {
+			viewTarget = nil
+		} else if _, hasNotFound := dhs.hot.(interface{ IsKeyNotFound(error) bool }); !hasNotFound {
+			viewTarget = nil
+		}
+	}
+	if viewer, ok := viewTarget.(interface {
 		View([]byte, func([]byte) error) error
 	}); ok {
 		ctx := syncStagedMetadataViewContextPool.Get().(*syncStagedMetadataViewContext)
@@ -336,7 +358,7 @@ func ReadSyncStagedBlockMetadata(db ethdb.KeyValueReader, number uint64) (SyncSt
 		if err == nil {
 			return row, true, nil
 		}
-		if classifier, ok := db.(interface{ IsKeyNotFound(error) bool }); ok && classifier.IsKeyNotFound(err) {
+		if classifier, ok := viewTarget.(interface{ IsKeyNotFound(error) bool }); ok && classifier.IsKeyNotFound(err) {
 			return SyncStagedBlockRow{}, false, nil
 		}
 		return SyncStagedBlockRow{}, false, fmt.Errorf("rawdb: read sync staged block metadata %d: %w", number, err)

@@ -30,10 +30,11 @@ const MaxLogBlockRange = 5000
 const DefaultMaxSubTopics = 1000
 
 // LogQueryLimits configures JSON-RPC eth_getLogs / filter / subscription limits.
-// Zero fields inherit MaxLogBlockRange and DefaultMaxSubTopics.
+// Zero fields inherit MaxLogBlockRange, DefaultMaxSubTopics, and MaxFilterAddresses.
 type LogQueryLimits struct {
 	MaxBlockRange uint64
 	MaxSubTopics  int
+	MaxAddresses  int
 }
 
 // DefaultLogQueryLimits returns the default log query limits.
@@ -41,6 +42,7 @@ func DefaultLogQueryLimits() LogQueryLimits {
 	return LogQueryLimits{
 		MaxBlockRange: MaxLogBlockRange,
 		MaxSubTopics:  DefaultMaxSubTopics,
+		MaxAddresses:  MaxFilterAddresses,
 	}
 }
 
@@ -50,6 +52,9 @@ func (l LogQueryLimits) normalized() LogQueryLimits {
 	}
 	if l.MaxSubTopics <= 0 {
 		l.MaxSubTopics = DefaultMaxSubTopics
+	}
+	if l.MaxAddresses <= 0 {
+		l.MaxAddresses = MaxFilterAddresses
 	}
 	return l
 }
@@ -128,7 +133,7 @@ func logFilterFromArgsWithLimits(obj logFilterArgs, resolveLatest, resolveFinali
 	}
 
 	if trimmedAddr := bytes.TrimSpace(obj.Address); len(trimmedAddr) > 0 && !bytes.Equal(trimmedAddr, []byte("null")) {
-		addresses, err := parseFilterAddresses(trimmedAddr)
+		addresses, err := parseFilterAddressesWithLimit(trimmedAddr, limits.MaxAddresses)
 		if err != nil {
 			return filter, err
 		}

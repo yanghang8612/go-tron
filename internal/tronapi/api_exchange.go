@@ -35,7 +35,11 @@ func (api *API) handleListExchanges(w http.ResponseWriter, r *http.Request, boun
 		if !ok {
 			return
 		}
-		exchanges, err = api.backend.ListExchangesAt(blockNum)
+		if api.archiveOpt.listExchangesAt != nil {
+			exchanges, err = api.archiveOpt.listExchangesAt.ListExchangesAtContext(requestContext(r), blockNum)
+		} else {
+			exchanges, err = api.backend.ListExchangesAt(blockNum)
+		}
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -110,7 +114,11 @@ func (api *API) handleGetPaginatedExchangeList(w http.ResponseWriter, r *http.Re
 		if !ok {
 			return
 		}
-		exchanges, err = api.backend.ListExchangesPaginatedAt(offset, limit, blockNum)
+		if api.archiveOpt.listExchangesPaginatedAt != nil {
+			exchanges, err = api.archiveOpt.listExchangesPaginatedAt.ListExchangesPaginatedAtContext(requestContext(r), offset, limit, blockNum)
+		} else {
+			exchanges, err = api.backend.ListExchangesPaginatedAt(offset, limit, blockNum)
+		}
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

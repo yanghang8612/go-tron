@@ -2,6 +2,7 @@ package snapshots
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1890,7 +1891,19 @@ func readEventLogV3LookupRowsInRange(file io.ReaderAt, offset, length, size uint
 	}
 }
 
+var testOnEventLogV3CheckRowHook func(pass int, row uint64)
+
 func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader, size uint64) error {
+	return checkEventLogV3SegmentContext(context.Background(), file, ref, header, size)
+}
+
+func checkEventLogV3SegmentContext(ctx context.Context, file *os.File, ref SegmentRef, header eventLogHeader, size uint64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	validationStarted := time.Now()
 	reader, err := openEventLogV3Reader(file, *header.v3, size)
 	if err != nil {
@@ -1899,6 +1912,11 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 	seg := &EventLogSegment{ref: ref, file: file, header: header, size: size, v3: reader}
 	nextRow, nextRowOffset := uint64(0), reader.header.rowDataOffset
 	for i := uint64(0); i < reader.rowFrameCount; i++ {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		frame, err := readEventLogV3FrameAt(file, reader.header.rowDirOffset, i, reader.rowFrameCount)
 		if err != nil {
 			return err
@@ -1920,6 +1938,11 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 	}
 	nextPayloadRow, nextPayloadOffset := uint64(0), reader.header.payloadDataOffset
 	for i := uint64(0); i < reader.payloadFrames; i++ {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		frame, err := readEventLogV3FrameAt(file, reader.header.payloadDirOffset, i, reader.payloadFrames)
 		if err != nil {
 			return err
@@ -1932,6 +1955,9 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 	}
 	if nextPayloadRow != header.rowCount || nextPayloadOffset != reader.header.payloadDataOffset+reader.header.payloadDataLength {
 		return errors.New("snapshots: V8 payload frames do not cover payload section")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	blockNumbers, err := readEventLogV4BlockNumbers(file, reader, ref)
 	if err != nil {
@@ -1948,9 +1974,19 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 	var previousRow eventLogV3Row
 	havePrevious := false
 	for i := uint64(0); i < header.rowCount; i++ {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		row, err := seg.readEventLogV3Row(i)
 		if err != nil {
 			return err
+		}
+		if payloads.loaded && row.payloadFrame != payloads.frameIndex {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		}
 		if row.blockID >= reader.blockCount ||
 			row.txID != 0 ||
@@ -1998,6 +2034,12 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 		if err := payloads.verify(i, row); err != nil {
 			return fmt.Errorf("snapshots: V8 event log %q row %d: %w", ref.Path, i, err)
 		}
+		if hook := testOnEventLogV3CheckRowHook; hook != nil {
+			hook(1, i)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := payloads.finish(); err != nil {
 		return fmt.Errorf("snapshots: V8 event log %q payload coverage: %w", ref.Path, err)
@@ -2011,6 +2053,9 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 	}
 	semanticDuration := time.Since(validationStarted)
 	postingFillStarted := time.Now()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	expectedAddress, err := allocateEventLogV4Postings(addressCounts)
 	if err != nil {
 		return err
@@ -2029,6 +2074,11 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 		}
 	}
 	for i := uint64(0); i < header.rowCount; i++ {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		row, err := seg.readEventLogV3Row(i)
 		if err != nil {
 			return err
@@ -2064,6 +2114,12 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 				unifiedTopicExtraCursors[k] = c + 1
 			}
 		}
+		if hook := testOnEventLogV3CheckRowHook; hook != nil {
+			hook(2, i)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if !expectedAddress.filled(addressCounts) {
 		return errors.New("snapshots: V8 posting counts changed between validation passes")
@@ -2080,10 +2136,10 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 	}
 	postingFillDuration := time.Since(postingFillStarted)
 	lookupStarted := time.Now()
-	if err := checkEventLogLookupV5AddressPostings(file, header.v3.addressIndexOffset, header.v3.addressIndexLength, size, header.rowCount, expectedAddress); err != nil {
+	if err := checkEventLogLookupV5AddressPostingsContext(ctx, file, header.v3.addressIndexOffset, header.v3.addressIndexLength, size, header.rowCount, expectedAddress); err != nil {
 		return fmt.Errorf("snapshots: V8 event log %q: %w", ref.Path, err)
 	}
-	if err := checkEventLogLookupV5UnifiedTopicPostings(file, header.v3.topicIndexOffset, header.v3.topicIndexLength, size, header.rowCount, expectedUnifiedTopics); err != nil {
+	if err := checkEventLogLookupV5UnifiedTopicPostingsContext(ctx, file, header.v3.topicIndexOffset, header.v3.topicIndexLength, size, header.rowCount, expectedUnifiedTopics); err != nil {
 		return fmt.Errorf("snapshots: V8 event log %q: %w", ref.Path, err)
 	}
 	recordEventLogV4Validation(header.rowCount, size, time.Since(validationStarted), semanticDuration, postingFillDuration, time.Since(lookupStarted))
@@ -2301,6 +2357,16 @@ func consumeEventLogV4LookupUvarint(raw []byte, cursor *int) (uint64, error) {
 }
 
 func checkEventLogV4PostingRows(reader io.Reader, postingLen uint64, checksum uint32, maxRows uint64, want []uint64, scratch *[]byte) error {
+	return checkEventLogV4PostingRowsContext(context.Background(), reader, postingLen, checksum, maxRows, want, scratch)
+}
+
+func checkEventLogV4PostingRowsContext(ctx context.Context, reader io.Reader, postingLen uint64, checksum uint32, maxRows uint64, want []uint64, scratch *[]byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if postingLen > uint64(math.MaxInt) {
 		return errors.New("posting stream exceeds platform limits")
 	}
@@ -2308,7 +2374,10 @@ func checkEventLogV4PostingRows(reader io.Reader, postingLen uint64, checksum ui
 		*scratch = make([]byte, int(postingLen))
 	}
 	raw := (*scratch)[:int(postingLen)]
-	if _, err := io.ReadFull(reader, raw); err != nil {
+	if _, err := io.ReadFull(contextReader{ctx: ctx, r: reader}, raw); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if crc32.ChecksumIEEE(raw) != checksum {
@@ -2317,6 +2386,11 @@ func checkEventLogV4PostingRows(reader io.Reader, postingLen uint64, checksum ui
 	cursor := 0
 	var previous uint64
 	for i, expectedRow := range want {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		value, err := consumeEventLogV4LookupUvarint(raw, &cursor)
 		if err != nil {
 			return err
@@ -2342,6 +2416,16 @@ func checkEventLogV4PostingRows(reader io.Reader, postingLen uint64, checksum ui
 }
 
 func readAllEventLogV3Lookup(file io.ReaderAt, offset, length, size uint64, keySize int, maxRows uint64) (map[string][]uint64, error) {
+	return readAllEventLogV3LookupContext(context.Background(), file, offset, length, size, keySize, maxRows)
+}
+
+func readAllEventLogV3LookupContext(ctx context.Context, file io.ReaderAt, offset, length, size uint64, keySize int, maxRows uint64) (map[string][]uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	format, err := detectEventLogCompactLookupFormat(file, offset, length, size)
 	if err != nil {
 		return nil, err
@@ -2349,15 +2433,25 @@ func readAllEventLogV3Lookup(file io.ReaderAt, offset, length, size uint64, keyS
 	switch format {
 	case eventLogLookupV5Format:
 		physKeySize, unified := eventLogLookupV5Spec(keySize)
-		return readAllEventLogLookupV5(file, offset, length, size, physKeySize, unified, maxRows)
+		return readAllEventLogLookupV5Context(ctx, file, offset, length, size, physKeySize, unified, maxRows)
 	case eventLogLookupV4Format:
-		return readAllEventLogLookupV4(file, offset, length, size, keySize, maxRows)
+		return readAllEventLogLookupV4Context(ctx, file, offset, length, size, keySize, maxRows)
 	default:
 		return nil, fmt.Errorf("snapshots: unsupported event-log lookup format %d", format)
 	}
 }
 
 func readEventLogV3LookupKeys(file io.ReaderAt, offset, length, size uint64, keySize int) ([][]byte, error) {
+	return readEventLogV3LookupKeysContext(context.Background(), file, offset, length, size, keySize)
+}
+
+func readEventLogV3LookupKeysContext(ctx context.Context, file io.ReaderAt, offset, length, size uint64, keySize int) ([][]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	format, err := detectEventLogCompactLookupFormat(file, offset, length, size)
 	if err != nil {
 		return nil, err
@@ -2365,9 +2459,9 @@ func readEventLogV3LookupKeys(file io.ReaderAt, offset, length, size uint64, key
 	switch format {
 	case eventLogLookupV5Format:
 		physKeySize, unified := eventLogLookupV5Spec(keySize)
-		return readEventLogLookupV5Keys(file, offset, length, size, physKeySize, unified)
+		return readEventLogLookupV5KeysContext(ctx, file, offset, length, size, physKeySize, unified)
 	case eventLogLookupV4Format:
-		return readEventLogLookupV4Keys(file, offset, length, size, keySize)
+		return readEventLogLookupV4KeysContext(ctx, file, offset, length, size, keySize)
 	default:
 		return nil, fmt.Errorf("snapshots: unsupported event-log lookup format %d", format)
 	}

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,6 +27,9 @@ const (
 	defaultHTTPReadTimeout       = 30 * time.Second
 	defaultHTTPWriteTimeout      = 60 * time.Second
 	defaultHTTPIdleTimeout       = 120 * time.Second
+
+	// DefaultHTTPWriteTimeout is the default write/request timeout for JSON-RPC HTTP.
+	DefaultHTTPWriteTimeout = defaultHTTPWriteTimeout
 
 	defaultBatchConcurrency = 8
 
@@ -110,13 +115,28 @@ type Server struct {
 
 // ServerOptions configures optional JSON-RPC server behavior.
 type ServerOptions struct {
-	LogQueryLimits  LogQueryLimits
-	MaxBatchSize    int // <= 0 means unlimited
-	MaxResponseSize int // <= 0 means unlimited
-	MaxRequestSize  int // <= 0 uses rpc package default
-	RateLimiter     *ratelimit.Manager
-	WSPingInterval  time.Duration // <= 0 uses defaultWSPingInterval (30s)
-	WSPongWait      time.Duration // <= 0 uses defaultWSPongWait (75s)
+	Addr               string // optional bind host (empty binds all interfaces, e.g. ":8545")
+	LogQueryLimits     LogQueryLimits
+	MaxBatchSize       int // <= 0 means unlimited
+	MaxResponseSize    int // <= 0 means unlimited
+	MaxRequestSize     int // <= 0 uses rpc package default
+	MaxFilters         int // <= 0 uses DefaultMaxFilters (1000)
+	MaxFilterItems     int // <= 0 uses DefaultMaxFilterItems (10000)
+	RateLimiter        *ratelimit.Manager
+	CORSAllowedOrigins []string      // empty disables CORS headers/preflight
+	WriteTimeout       time.Duration // <= 0 uses DefaultHTTPWriteTimeout (60s)
+	WSMaxConns         int           // <= 0 uses DefaultMaxWSConnections (1024)
+	WSMaxSubsPerConn   int           // <= 0 uses DefaultMaxWSSubsPerConn (128)
+	WSPingInterval     time.Duration // <= 0 uses DefaultWSPingInterval (30s)
+	WSPongWait         time.Duration // <= 0 uses defaultWSPongWait (75s)
+}
+
+func formatBindAddr(addr string, port int) string {
+	host := strings.TrimSpace(addr)
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 // NewServer creates a JSON-RPC server on the given port with default options.
@@ -133,8 +153,20 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 	if wsReadLimit <= 0 {
 		wsReadLimit = DefaultMaxRequestSize
 	}
-	sm := newSubscriptionManagerWithOptions(limits, opts.RateLimiter, wsReadLimit, opts.WSPingInterval, opts.WSPongWait)
+	sm := newSubscriptionManagerWithConfig(subscriptionManagerOptions{
+		LogLimits:          limits,
+		RateLimiter:        opts.RateLimiter,
+		CORSAllowedOrigins: opts.CORSAllowedOrigins,
+		MaxReadBytes:       wsReadLimit,
+		MaxConns:           opts.WSMaxConns,
+		MaxSubsPerConn:     opts.WSMaxSubsPerConn,
+		PingInterval:       opts.WSPingInterval,
+		PongWait:           opts.WSPongWait,
+	})
 	fm := NewFilterManagerWithLimits(backend, limits)
+	if opts.MaxFilters > 0 || opts.MaxFilterItems > 0 {
+		fm.SetLimits(opts.MaxFilters, opts.MaxFilterItems)
+	}
 	fm.subMgr = sm
 	fm.Start()
 
@@ -198,6 +230,7 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 	if opts.RateLimiter.Enabled() {
 		httpHandler = opts.RateLimiter.JSONRPCMiddleware(httpHandler)
 	}
+	httpHandler = rpc.NewCORSMiddleware(opts.CORSAllowedOrigins, httpHandler)
 
 	// Handle WebSocket upgrades outside JSONRPCMiddleware so long-lived idle
 	// WebSocket connections never hold GlobalPreemptibleAdapter concurrency
@@ -208,16 +241,22 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 			sm.ServeWS(w, r)
 			return
 		}
+		r = r.WithContext(rpc.WithHTTPRequestDeadline(r.Context(), time.Now()))
 		httpHandler.ServeHTTP(w, r)
 	})
 
+	writeTimeout := opts.WriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = defaultHTTPWriteTimeout
+	}
+
 	return &Server{
 		httpServer: &http.Server{
-			Addr:              fmt.Sprintf(":%d", port),
+			Addr:              formatBindAddr(opts.Addr, port),
 			Handler:           handler,
 			ReadHeaderTimeout: defaultHTTPReadHeaderTimeout,
 			ReadTimeout:       defaultHTTPReadTimeout,
-			WriteTimeout:      defaultHTTPWriteTimeout,
+			WriteTimeout:      writeTimeout,
 			IdleTimeout:       defaultHTTPIdleTimeout,
 		},
 		filters: fm,

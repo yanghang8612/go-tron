@@ -294,7 +294,11 @@ func (api *API) handleGetAccountNet(w http.ResponseWriter, r *http.Request, boun
 		if !ok {
 			return
 		}
-		msg, err = api.backend.GetAccountNetAt(addr, blockNum)
+		if api.archiveOpt.getAccountNetAt != nil {
+			msg, err = api.archiveOpt.getAccountNetAt.GetAccountNetAtContext(requestContext(r), addr, blockNum)
+		} else {
+			msg, err = api.backend.GetAccountNetAt(addr, blockNum)
+		}
 	} else {
 		msg, err = api.backend.GetAccountNet(addr)
 	}

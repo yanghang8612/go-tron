@@ -105,6 +105,62 @@ func (s *StateDB) ReadProposalStrict(id int64) (*rawdb.Proposal, bool, error) {
 	return p, true, nil
 }
 
+// ReadProposalsRangeStrict batch-reads rooted proposals for the inclusive ID
+// interval [startID, endID] using SystemKVGetBatch, preserving ascending ID
+// order and skipping absent rows while surfacing storage or decode corruption.
+func (s *StateDB) ReadProposalsRangeStrict(startID, endID int64) ([]*rawdb.Proposal, error) {
+	if startID <= 0 {
+		startID = 1
+	}
+	if endID < startID {
+		return nil, nil
+	}
+	var out []*rawdb.Proposal
+	for chunkStart := startID; ; {
+		var chunkEnd int64
+		if endID-chunkStart < historyKVBatchChunkSize-1 {
+			chunkEnd = endID
+		} else {
+			chunkEnd = chunkStart + historyKVBatchChunkSize - 1
+		}
+		chunkLen := int(chunkEnd - chunkStart + 1)
+		keys := make([][]byte, chunkLen)
+		for i := 0; i < chunkLen; i++ {
+			keys[i] = proposalStoreKey(chunkStart + int64(i))
+		}
+		prevErr := s.Error()
+		values, err := s.SystemKVGetBatch(kvdomains.SystemProposal, keys)
+		if err != nil {
+			return nil, err
+		}
+		if prevErr == nil {
+			if stateErr := s.Error(); stateErr != nil {
+				return nil, stateErr
+			}
+		}
+		for i, key := range keys {
+			raw, ok := values[string(key)]
+			if !ok {
+				continue
+			}
+			id := chunkStart + int64(i)
+			if len(raw) == 0 {
+				return nil, fmt.Errorf("decode proposal %d: empty value", id)
+			}
+			p := &rawdb.Proposal{}
+			if err := json.Unmarshal(raw, p); err != nil {
+				return nil, fmt.Errorf("decode proposal %d: %w", id, err)
+			}
+			out = append(out, p)
+		}
+		if chunkEnd == endID {
+			break
+		}
+		chunkStart = chunkEnd + 1
+	}
+	return out, nil
+}
+
 // ProposalAt reconstructs a rooted proposal record at the end of blockNum.
 func (r *PersistentHistoryReader) ProposalAt(id int64, blockNum uint64) (*rawdb.Proposal, error) {
 	raw, ok, err := r.AccountKVAt(tcommon.SystemAccountAddress, kvdomains.SystemProposal, proposalStoreKey(id), blockNum)

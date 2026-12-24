@@ -29,10 +29,11 @@ const (
 )
 
 var (
-	chainFreezerVerificationCacheByteLimit int64 = maxChainFreezerVerificationCacheBytes
-	chainFreezerEventPersistDeferThreshold       = 1024
-	chainFreezerEventPersistInterval             = 5 * time.Minute
-	errEventLogPrewarmSkipped                    = errors.New("snapshots: event-log prewarm skipped")
+	chainFreezerVerificationCacheByteLimit    int64 = maxChainFreezerVerificationCacheBytes
+	chainFreezerEventPersistDeferThreshold          = 1024
+	chainFreezerEventPersistInterval                = 5 * time.Minute
+	errEventLogPrewarmSkipped                       = errors.New("snapshots: event-log prewarm skipped")
+	testBeforeVerificationCachePersistWriteHook     func()
 )
 
 type chainFreezerFileIdentity struct {
@@ -74,9 +75,75 @@ type eventLogVerificationKey struct {
 }
 
 type eventLogVerificationFlight struct {
-	done chan struct{}
-	key  eventLogVerificationKey
-	err  error
+	done       chan struct{}
+	key        eventLogVerificationKey
+	err        error
+	indexPath  string
+	eventPaths []string
+	retired    bool
+}
+
+type verifiedEventLogEntry struct {
+	fingerprints []verifiedSnapshotFileFingerprint
+	indexPath    string
+	eventPaths   []string
+}
+
+type boundedPrunedStringSet struct {
+	entries map[string]uint64
+	order   []prunedEventRecordEntry
+	seq     uint64
+}
+
+func (s *boundedPrunedStringSet) add(value string) {
+	if value == "" {
+		return
+	}
+	if s.entries == nil {
+		s.entries = make(map[string]uint64)
+	}
+	if _, exists := s.entries[value]; exists {
+		return
+	}
+	s.seq++
+	seq := s.seq
+	for len(s.order) >= maxPrunedEventVerificationRecords {
+		evict := s.order[0]
+		s.order = s.order[1:]
+		if cur, ok := s.entries[evict.recordKey]; ok && cur == evict.seq {
+			delete(s.entries, evict.recordKey)
+		}
+	}
+	s.order = append(s.order, prunedEventRecordEntry{recordKey: value, seq: seq})
+	s.entries[value] = seq
+}
+
+func (s *boundedPrunedStringSet) delete(value string) {
+	if value == "" || s.entries == nil {
+		return
+	}
+	delete(s.entries, value)
+}
+
+func (s *boundedPrunedStringSet) contains(value string) bool {
+	if value == "" || s.entries == nil {
+		return false
+	}
+	_, ok := s.entries[value]
+	return ok
+}
+
+func eventLogPathsFromRefs(refs []SegmentRef) []string {
+	if len(refs) == 0 {
+		return nil
+	}
+	paths := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if ref.Path != "" {
+			paths = append(paths, ref.Path)
+		}
+	}
+	return paths
 }
 
 type chainFreezerVerificationDisk struct {
@@ -129,18 +196,25 @@ type chainFreezerVerificationMetrics struct {
 // (device, inode, size, mode, mtime, and ctime), failing closed when ctime is
 // unavailable. A restart hit re-hashes every object before it may replace the
 // complete protobuf/lookup replay.
+//
+// Lock ordering: persistMu MUST always be acquired BEFORE mu. Never acquire
+// persistMu while holding mu, and never perform disk I/O while holding mu.
 type ChainFreezerVerificationCache struct {
+	persistMu          sync.Mutex
 	mu                 sync.Mutex
 	dir                string
 	verified           map[chainFreezerVerificationKey][]verifiedSnapshotFileFingerprint
 	persistent         map[chainFreezerVerificationRecord]struct{}
-	eventVerified      map[eventLogVerificationKey][]verifiedSnapshotFileFingerprint
+	eventVerified      map[eventLogVerificationKey]verifiedEventLogEntry
 	eventPersistent    map[string]eventLogVerificationRecord
 	eventFlights       map[eventLogVerificationKey]*eventLogVerificationFlight
 	prunedEventRecords map[string]uint64
 	prunedEventOrder   []prunedEventRecordEntry
 	prunedEventSeq     uint64
+	prunedIndexPaths   boundedPrunedStringSet
+	prunedSourcePaths  boundedPrunedStringSet
 	dirty              bool
+	dirtyGen           uint64
 	dirtyFlag          atomic.Bool
 	lastPersist        time.Time
 	eventPersistWarned bool
@@ -158,6 +232,9 @@ type prunedEventRecordEntry struct {
 func (c *ChainFreezerVerificationCache) setDirtyLocked(dirty bool) {
 	c.dirty = dirty
 	c.dirtyFlag.Store(dirty)
+	if dirty {
+		c.dirtyGen++
+	}
 }
 
 func (c *ChainFreezerVerificationCache) markEventRecordPrunedLocked(recordKey string) {
@@ -183,12 +260,35 @@ func (c *ChainFreezerVerificationCache) markEventRecordPrunedLocked(recordKey st
 	c.prunedEventRecords[recordKey] = seq
 }
 
+func (c *ChainFreezerVerificationCache) isEventRecordRetiredLocked(record eventLogVerificationRecord, recordKey string) bool {
+	if _, pruned := c.prunedEventRecords[recordKey]; pruned {
+		return true
+	}
+	if c.prunedIndexPaths.contains(record.Index.Path) {
+		return true
+	}
+	for _, ev := range record.Events {
+		if c.prunedSourcePaths.contains(ev.Path) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *ChainFreezerVerificationCache) clearEventRecordRetiredLocked(record eventLogVerificationRecord, recordKey string) {
+	delete(c.prunedEventRecords, recordKey)
+	c.prunedIndexPaths.delete(record.Index.Path)
+	for _, ev := range record.Events {
+		c.prunedSourcePaths.delete(ev.Path)
+	}
+}
+
 func newEmptyChainFreezerVerificationCache(dir string, reportMetrics bool) *ChainFreezerVerificationCache {
 	c := &ChainFreezerVerificationCache{
 		dir:             strings.TrimSpace(dir),
 		verified:        make(map[chainFreezerVerificationKey][]verifiedSnapshotFileFingerprint),
 		persistent:      make(map[chainFreezerVerificationRecord]struct{}),
-		eventVerified:   make(map[eventLogVerificationKey][]verifiedSnapshotFileFingerprint),
+		eventVerified:   make(map[eventLogVerificationKey]verifiedEventLogEntry),
 		eventPersistent: make(map[string]eventLogVerificationRecord),
 		eventFlights:    make(map[eventLogVerificationKey]*eventLogVerificationFlight),
 		reportMetrics:   reportMetrics,
@@ -400,8 +500,10 @@ func (c *ChainFreezerVerificationCache) commit(active map[chainFreezerVerificati
 	for key := range active {
 		activeRecords[chainFreezerVerificationRecordFor(key)] = struct{}{}
 	}
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	for key := range c.verified {
 		if _, ok := active[key]; !ok {
 			delete(c.verified, key)
@@ -415,13 +517,18 @@ func (c *ChainFreezerVerificationCache) commit(active map[chainFreezerVerificati
 	}
 	if !c.dirty {
 		c.updateMetricsLocked()
+		c.mu.Unlock()
 		return nil
 	}
-	if err := c.persistLocked(); err != nil {
+	dir, entries, eventEntries, gen := c.snapshotForPersistLocked()
+	c.mu.Unlock()
+
+	if err := writeVerificationCacheSnapshot(dir, entries, eventEntries); err != nil {
 		return err
 	}
-	c.setDirtyLocked(false)
-	c.updateMetricsLocked()
+	c.mu.Lock()
+	c.finishPersistLocked(gen, dir != "")
+	c.mu.Unlock()
 	return nil
 }
 
@@ -438,62 +545,65 @@ func (c *ChainFreezerVerificationCache) verifyEventLogIndexContext(ctx context.C
 }
 
 func (c *ChainFreezerVerificationCache) verifyEventLogIndexContextWithOpts(ctx context.Context, dir string, indexRef SegmentRef, eventRefs []SegmentRef, skipPrunedAdmit bool) (resultKey eventLogVerificationKey, resultRoute chainFreezerVerificationRoute, resultErr error) {
+	key, route, _, err := c.verifyEventLogIndexContextInternal(ctx, dir, indexRef, eventRefs, skipPrunedAdmit, nil)
+	return key, route, err
+}
+
+func (c *ChainFreezerVerificationCache) verifyEventLogIndexContextInternal(ctx context.Context, dir string, indexRef SegmentRef, eventRefs []SegmentRef, skipPrunedAdmit bool, canAdmit func() bool) (resultKey eventLogVerificationKey, resultRoute chainFreezerVerificationRoute, admitted bool, resultErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return eventLogVerificationKey{}, 0, err
+		return eventLogVerificationKey{}, 0, false, err
 	}
 	if c == nil {
-		if err := verifyEventLogIndexSegmentAgainstEventLogs(dir, indexRef, eventRefs); err != nil {
-			return eventLogVerificationKey{}, 0, err
+		if err := verifyEventLogIndexSegmentAgainstEventLogsContext(ctx, dir, indexRef, eventRefs); err != nil {
+			return eventLogVerificationKey{}, 0, false, err
 		}
-		return eventLogVerificationKey{}, chainFreezerVerificationFull, nil
+		return eventLogVerificationKey{}, chainFreezerVerificationFull, false, nil
 	}
 	record, err := eventLogVerificationRecordFor(indexRef, eventRefs)
 	if err != nil {
-		return eventLogVerificationKey{}, 0, err
+		return eventLogVerificationKey{}, 0, false, err
 	}
 	if err := validateEventLogVerificationRecord(record); err != nil {
 		// As with chain-freezer triples, legacy refs without strong metadata
 		// remain fully verified but are intentionally not persisted.
-		if err := verifyEventLogIndexSegmentAgainstEventLogs(dir, indexRef, eventRefs); err != nil {
-			return eventLogVerificationKey{}, 0, err
+		if err := verifyEventLogIndexSegmentAgainstEventLogsContext(ctx, dir, indexRef, eventRefs); err != nil {
+			return eventLogVerificationKey{}, 0, false, err
 		}
 		c.mu.Lock()
 		c.stats.EventFullVerified++
 		c.updateMetricsLocked()
 		c.mu.Unlock()
-		return eventLogVerificationKey{}, chainFreezerVerificationFull, nil
+		return eventLogVerificationKey{}, chainFreezerVerificationFull, false, nil
 	}
 	key, curFPs, allStrong, err := eventLogVerificationKeyAndFingerprintsFor(dir, record)
 	if err != nil {
-		return eventLogVerificationKey{}, 0, err
+		return eventLogVerificationKey{}, 0, false, err
 	}
 
 	var flight *eventLogVerificationFlight
 	for {
 		if err := ctx.Err(); err != nil {
-			return eventLogVerificationKey{}, 0, err
+			return eventLogVerificationKey{}, 0, false, err
 		}
 		c.mu.Lock()
-		if skipPrunedAdmit {
-			if _, pruned := c.prunedEventRecords[key.recordKey]; pruned {
-				c.mu.Unlock()
-				if err := verifyEventLogIndexSegmentAgainstEventLogs(dir, indexRef, eventRefs); err != nil {
-					return eventLogVerificationKey{}, 0, err
-				}
-				return key, chainFreezerVerificationFull, nil
+		if skipPrunedAdmit && c.isEventRecordRetiredLocked(record, key.recordKey) {
+			c.mu.Unlock()
+			if err := verifyEventLogIndexSegmentAgainstEventLogsContext(ctx, dir, indexRef, eventRefs); err != nil {
+				return eventLogVerificationKey{}, 0, false, err
 			}
+			return key, chainFreezerVerificationFull, false, nil
 		}
-		if storedFPs, memoryHit := c.eventVerified[key]; memoryHit {
-			if allStrong && eventLogFingerprintsMatch(storedFPs, curFPs) {
+		if storedEntry, memoryHit := c.eventVerified[key]; memoryHit {
+			if allStrong && eventLogFingerprintsMatch(storedEntry.fingerprints, curFPs) {
 				c.stats.EventMemoryHits++
 				if c.reportMetrics {
 					c.metrics.eventMemoryHits.Update(coldSnapshotUintGauge(c.stats.EventMemoryHits))
 				}
 				c.mu.Unlock()
-				return key, chainFreezerVerificationMemory, nil
+				return key, chainFreezerVerificationMemory, false, nil
 			}
 			delete(c.eventVerified, key)
 		}
@@ -504,28 +614,28 @@ func (c *ChainFreezerVerificationCache) verifyEventLogIndexContextWithOpts(ctx c
 			c.mu.Unlock()
 			select {
 			case <-ctx.Done():
-				return eventLogVerificationKey{}, 0, ctx.Err()
+				return eventLogVerificationKey{}, 0, false, ctx.Err()
 			case <-existing.done:
 			}
 			if existing.err == nil {
 				latestKey, latestFPs, latestStrong, fpErr := eventLogVerificationKeyAndFingerprintsFor(dir, record)
 				if fpErr == nil && latestKey == existing.key && latestStrong {
 					c.mu.Lock()
-					storedFPs, ok := c.eventVerified[existing.key]
-					if ok && eventLogFingerprintsMatch(storedFPs, latestFPs) {
+					storedEntry, ok := c.eventVerified[existing.key]
+					if ok && eventLogFingerprintsMatch(storedEntry.fingerprints, latestFPs) {
 						c.stats.EventMemoryHits++
 						if c.reportMetrics {
 							c.metrics.eventMemoryHits.Update(coldSnapshotUintGauge(c.stats.EventMemoryHits))
 						}
 						c.mu.Unlock()
-						return existing.key, chainFreezerVerificationMemory, nil
+						return existing.key, chainFreezerVerificationMemory, false, nil
 					}
 					c.mu.Unlock()
 				}
 				// Re-verify if strong identity is unavailable or changed since flight completed.
 				key, curFPs, allStrong, err = eventLogVerificationKeyAndFingerprintsFor(dir, record)
 				if err != nil {
-					return eventLogVerificationKey{}, 0, err
+					return eventLogVerificationKey{}, 0, false, err
 				}
 				continue
 			}
@@ -535,13 +645,17 @@ func (c *ChainFreezerVerificationCache) verifyEventLogIndexContextWithOpts(ctx c
 			if ctx.Err() == nil && (errors.Is(existing.err, context.Canceled) || errors.Is(existing.err, context.DeadlineExceeded) || errors.Is(existing.err, errEventLogPrewarmSkipped)) {
 				key, curFPs, allStrong, err = eventLogVerificationKeyAndFingerprintsFor(dir, record)
 				if err != nil {
-					return eventLogVerificationKey{}, 0, err
+					return eventLogVerificationKey{}, 0, false, err
 				}
 				continue
 			}
-			return eventLogVerificationKey{}, 0, existing.err
+			return eventLogVerificationKey{}, 0, false, existing.err
 		}
-		flight = &eventLogVerificationFlight{done: make(chan struct{})}
+		flight = &eventLogVerificationFlight{
+			done:       make(chan struct{}),
+			indexPath:  record.Index.Path,
+			eventPaths: eventLogPathsFromRefs(record.Events),
+		}
 		c.eventFlights[key] = flight
 		c.mu.Unlock()
 		break
@@ -565,39 +679,51 @@ func (c *ChainFreezerVerificationCache) verifyEventLogIndexContextWithOpts(ctx c
 		// directly rather than protected by frame CRCs. Re-hash every companion
 		// before admitting the proof into this process's memory cache.
 		if err := verifyEventLogCompanionChecksumsContext(ctx, dir, record); err != nil {
-			return eventLogVerificationKey{}, 0, err
+			return eventLogVerificationKey{}, 0, false, err
 		}
-	} else if err := verifyEventLogIndexSegmentAgainstEventLogs(dir, indexRef, eventRefs); err != nil {
-		return eventLogVerificationKey{}, 0, err
+	} else if err := verifyEventLogIndexSegmentAgainstEventLogsContext(ctx, dir, indexRef, eventRefs); err != nil {
+		return eventLogVerificationKey{}, 0, false, err
 	}
 	if err := ctx.Err(); err != nil {
-		return eventLogVerificationKey{}, 0, err
+		return eventLogVerificationKey{}, 0, false, err
 	}
 	got, gotFPs, gotStrong, err := eventLogVerificationKeyAndFingerprintsFor(dir, record)
 	if err != nil {
-		return eventLogVerificationKey{}, 0, err
+		return eventLogVerificationKey{}, 0, false, err
 	}
 	if got != key || (allStrong && (!gotStrong || !eventLogFingerprintsMatch(curFPs, gotFPs))) {
-		return eventLogVerificationKey{}, 0, fmt.Errorf("snapshots: event-log companion set %q changed while being verified", indexRef.Path)
+		return eventLogVerificationKey{}, 0, false, fmt.Errorf("snapshots: event-log companion set %q changed while being verified", indexRef.Path)
+	}
+	admitAllowed := true
+	if canAdmit != nil && !canAdmit() {
+		admitAllowed = false
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return eventLogVerificationKey{}, 0, err
+		return eventLogVerificationKey{}, 0, false, err
+	}
+	if !admitAllowed || flight.retired {
+		// Companion set was retired by compaction, V8 upgrade, or
+		// reconciliation while this verification flight was in progress (or is
+		// no longer active in the live manifest): NEVER admit into memory or
+		// persistent cache and NEVER clear retirement tombstones.
+		return key, chainFreezerVerificationFull, false, nil
 	}
 	if skipPrunedAdmit {
-		if _, pruned := c.prunedEventRecords[key.recordKey]; pruned {
-			// Companion set was retired by compaction/reconciliation while this
-			// pinned read was in flight: allow the pinned read to succeed
-			// without repopulating retired entries into the live cache.
-			return key, chainFreezerVerificationFull, nil
+		if c.isEventRecordRetiredLocked(record, key.recordKey) {
+			return key, chainFreezerVerificationFull, false, nil
 		}
 	} else {
-		delete(c.prunedEventRecords, key.recordKey)
+		c.clearEventRecordRetiredLocked(record, key.recordKey)
 	}
 	if gotStrong {
-		c.eventVerified[key] = gotFPs
+		c.eventVerified[key] = verifiedEventLogEntry{
+			fingerprints: gotFPs,
+			indexPath:    record.Index.Path,
+			eventPaths:   eventLogPathsFromRefs(record.Events),
+		}
 	}
 	record.IdentityKey = key.identityKey
 	if persistentHit {
@@ -607,16 +733,16 @@ func (c *ChainFreezerVerificationCache) verifyEventLogIndexContextWithOpts(ctx c
 		}
 		c.stats.EventPersistentHits++
 		c.updateMetricsLocked()
-		return key, chainFreezerVerificationPersistent, nil
+		return key, chainFreezerVerificationPersistent, true, nil
 	}
 	if len(c.eventPersistent) >= maxChainFreezerVerificationCacheEntries {
-		return eventLogVerificationKey{}, 0, fmt.Errorf("snapshots: event-log verification cache entries exceed limit %d", maxChainFreezerVerificationCacheEntries)
+		return eventLogVerificationKey{}, 0, false, fmt.Errorf("snapshots: event-log verification cache entries exceed limit %d", maxChainFreezerVerificationCacheEntries)
 	}
 	c.eventPersistent[key.recordKey] = record
 	c.setDirtyLocked(true)
 	c.stats.EventFullVerified++
 	c.updateMetricsLocked()
-	return key, chainFreezerVerificationFull, nil
+	return key, chainFreezerVerificationFull, true, nil
 }
 
 // prewarmEventLogIndexContext performs gentle, page-cache-friendly SHA-256
@@ -652,7 +778,7 @@ func (c *ChainFreezerVerificationCache) prewarmEventLogIndexContext(ctx context.
 	}
 
 	c.mu.Lock()
-	if storedFPs, memoryHit := c.eventVerified[key]; memoryHit && eventLogFingerprintsMatch(storedFPs, curFPs) {
+	if storedEntry, memoryHit := c.eventVerified[key]; memoryHit && eventLogFingerprintsMatch(storedEntry.fingerprints, curFPs) {
 		c.mu.Unlock()
 		return 0, false, nil
 	}
@@ -667,7 +793,11 @@ func (c *ChainFreezerVerificationCache) prewarmEventLogIndexContext(ctx context.
 		c.mu.Unlock()
 		return 0, false, nil
 	}
-	flight := &eventLogVerificationFlight{done: make(chan struct{})}
+	flight := &eventLogVerificationFlight{
+		done:       make(chan struct{}),
+		indexPath:  record.Index.Path,
+		eventPaths: eventLogPathsFromRefs(record.Events),
+	}
 	c.eventFlights[key] = flight
 	c.mu.Unlock()
 
@@ -714,11 +844,15 @@ func (c *ChainFreezerVerificationCache) prewarmEventLogIndexContext(ctx context.
 		return totalBytes, false, err
 	}
 	curPersistent, stillPersistent := c.eventPersistent[key.recordKey]
-	if !stillPersistent {
+	if !stillPersistent || flight.retired {
 		flightErr = errEventLogPrewarmSkipped
 		return totalBytes, false, nil
 	}
-	c.eventVerified[key] = gotFPs
+	c.eventVerified[key] = verifiedEventLogEntry{
+		fingerprints: gotFPs,
+		indexPath:    record.Index.Path,
+		eventPaths:   eventLogPathsFromRefs(record.Events),
+	}
 	record.IdentityKey = key.identityKey
 	if curPersistent.IdentityKey != record.IdentityKey {
 		c.eventPersistent[key.recordKey] = record
@@ -730,6 +864,41 @@ func (c *ChainFreezerVerificationCache) prewarmEventLogIndexContext(ctx context.
 	return totalBytes, true, nil
 }
 
+// needsEventLogBackfill reports whether (indexRef, eventRefs) is a valid
+// strong-metadata companion set that is not yet verified in memory, not yet
+// recorded in eventPersistent, not pruned, and not already in flight.
+func (c *ChainFreezerVerificationCache) needsEventLogBackfill(dir string, indexRef SegmentRef, eventRefs []SegmentRef) bool {
+	if c == nil {
+		return false
+	}
+	record, err := eventLogVerificationRecordFor(indexRef, eventRefs)
+	if err != nil {
+		return false
+	}
+	if err := validateEventLogVerificationRecord(record); err != nil {
+		return false
+	}
+	key, curFPs, allStrong, err := eventLogVerificationKeyAndFingerprintsFor(dir, record)
+	if err != nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if storedEntry, memoryHit := c.eventVerified[key]; memoryHit && allStrong && eventLogFingerprintsMatch(storedEntry.fingerprints, curFPs) {
+		return false
+	}
+	if _, persistentHit := c.eventPersistent[key.recordKey]; persistentHit {
+		return false
+	}
+	if c.isEventRecordRetiredLocked(record, key.recordKey) {
+		return false
+	}
+	if c.eventFlights != nil && c.eventFlights[key] != nil {
+		return false
+	}
+	return true
+}
+
 func (c *ChainFreezerVerificationCache) commitEventLogs(active map[eventLogVerificationKey]struct{}) error {
 	if c == nil {
 		return nil
@@ -738,11 +907,16 @@ func (c *ChainFreezerVerificationCache) commitEventLogs(active map[eventLogVerif
 	for key := range active {
 		activeRecords[key.recordKey] = struct{}{}
 	}
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	for key := range c.eventVerified {
 		if _, ok := active[key]; !ok {
 			delete(c.eventVerified, key)
+			if _, stillActiveRecord := activeRecords[key.recordKey]; !stillActiveRecord {
+				c.markEventRecordPrunedLocked(key.recordKey)
+			}
 		}
 	}
 	for recordKey := range c.eventPersistent {
@@ -752,15 +926,26 @@ func (c *ChainFreezerVerificationCache) commitEventLogs(active map[eventLogVerif
 			c.setDirtyLocked(true)
 		}
 	}
+	for key, flight := range c.eventFlights {
+		if _, ok := activeRecords[key.recordKey]; !ok {
+			flight.retired = true
+			c.markEventRecordPrunedLocked(key.recordKey)
+		}
+	}
 	if !c.dirty {
 		c.updateMetricsLocked()
+		c.mu.Unlock()
 		return nil
 	}
-	if err := c.persistLocked(); err != nil {
+	dir, entries, eventEntries, gen := c.snapshotForPersistLocked()
+	c.mu.Unlock()
+
+	if err := writeVerificationCacheSnapshot(dir, entries, eventEntries); err != nil {
 		return err
 	}
-	c.setDirtyLocked(false)
-	c.updateMetricsLocked()
+	c.mu.Lock()
+	c.finishPersistLocked(gen, dir != "")
+	c.mu.Unlock()
 	return nil
 }
 
@@ -773,30 +958,60 @@ func (c *ChainFreezerVerificationCache) recordTrustedChain(dir string, freezerRe
 		return err
 	}
 	record := chainFreezerVerificationRecordFor(key)
+
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if allStrong {
 		c.verified[key] = fps
 	}
 	wasDirty := c.dirty
 	inserted := false
+	var insertedGen uint64
 	if _, ok := c.persistent[record]; !ok {
 		if len(c.persistent) >= maxChainFreezerVerificationCacheEntries {
+			c.mu.Unlock()
 			return fmt.Errorf("snapshots: chain-freezer verification cache entries exceed limit %d", maxChainFreezerVerificationCacheEntries)
 		}
 		c.persistent[record] = struct{}{}
 		c.setDirtyLocked(true)
 		inserted = true
+		insertedGen = c.dirtyGen
 	}
-	if err := c.persistPendingLocked(); err != nil {
-		if inserted {
-			delete(c.persistent, record)
-			c.setDirtyLocked(wasDirty)
+	needPersist := c.dirty
+	var (
+		snapDir          string
+		snapEntries      []chainFreezerVerificationRecord
+		snapEventEntries []eventLogVerificationRecord
+		snapGen          uint64
+	)
+	if needPersist {
+		snapDir, snapEntries, snapEventEntries, snapGen = c.snapshotForPersistLocked()
+	}
+	c.mu.Unlock()
+
+	if needPersist {
+		if persistErr := writeVerificationCacheSnapshot(snapDir, snapEntries, snapEventEntries); persistErr != nil {
+			c.mu.Lock()
+			if inserted {
+				delete(c.persistent, record)
+				if c.dirtyGen == insertedGen {
+					c.setDirtyLocked(wasDirty)
+				}
+			}
+			c.mu.Unlock()
+			return persistErr
 		}
-		return err
+	}
+
+	c.mu.Lock()
+	if needPersist {
+		c.finishPersistLocked(snapGen, snapDir != "")
 	}
 	c.stats.TrustedRecorded++
 	c.updateMetricsLocked()
+	c.mu.Unlock()
 	return nil
 }
 
@@ -814,43 +1029,92 @@ func (c *ChainFreezerVerificationCache) recordTrustedEventLogs(dir string, index
 	}
 	now := time.Now()
 	var warnErr error
+
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+
 	c.mu.Lock()
-	delete(c.prunedEventRecords, key.recordKey)
+	c.clearEventRecordRetiredLocked(record, key.recordKey)
 	record.IdentityKey = key.identityKey
 	if allStrong {
-		c.eventVerified[key] = fps
+		c.eventVerified[key] = verifiedEventLogEntry{
+			fingerprints: fps,
+			indexPath:    record.Index.Path,
+			eventPaths:   eventLogPathsFromRefs(record.Events),
+		}
 	}
 	c.stats.EventTrustedRecorded++
 	previous, hadPrevious := c.eventPersistent[key.recordKey]
 	wasDirty := c.dirty
+	mutated := false
+	var insertedGen uint64
+	needPersist := false
+	var (
+		snapDir          string
+		snapEntries      []chainFreezerVerificationRecord
+		snapEventEntries []eventLogVerificationRecord
+		snapGen          uint64
+	)
 	if !hadPrevious && len(c.eventPersistent) >= maxChainFreezerVerificationCacheEntries {
 		warnErr = fmt.Errorf("snapshots: event-log verification cache entries exceed limit %d", maxChainFreezerVerificationCacheEntries)
 	} else {
 		if !hadPrevious || previous.IdentityKey != record.IdentityKey {
 			c.eventPersistent[key.recordKey] = record
 			c.setDirtyLocked(true)
+			mutated = true
+			insertedGen = c.dirtyGen
 		}
-		if !c.shouldDeferEventPersistLocked(now) {
-			if persistErr := c.persistPendingLocked(); persistErr != nil {
+		if c.dirty && !c.shouldDeferEventPersistLocked(now) {
+			needPersist = true
+			snapDir, snapEntries, snapEventEntries, snapGen = c.snapshotForPersistLocked()
+		}
+	}
+	if !needPersist {
+		shouldWarn := false
+		if warnErr != nil {
+			c.stats.EventPersistErrors++
+			shouldWarn = !c.eventPersistWarned
+			c.eventPersistWarned = true
+		} else if !c.dirty {
+			c.eventPersistWarned = false
+		}
+		c.updateMetricsLocked()
+		c.mu.Unlock()
+		if shouldWarn {
+			coldSnapshotLog.Warn("Could not persist advisory event-log verification cache", "err", warnErr)
+		}
+		return nil
+	}
+	c.mu.Unlock()
+
+	persistErr := writeVerificationCacheSnapshot(snapDir, snapEntries, snapEventEntries)
+
+	shouldWarn := false
+	c.mu.Lock()
+	if persistErr != nil {
+		if mutated {
+			if cur, ok := c.eventPersistent[key.recordKey]; ok && cur.IdentityKey == record.IdentityKey {
 				if hadPrevious {
 					c.eventPersistent[key.recordKey] = previous
 				} else {
 					delete(c.eventPersistent, key.recordKey)
 				}
+			}
+			if c.dirtyGen == insertedGen {
 				c.setDirtyLocked(wasDirty)
-				warnErr = persistErr
 			}
 		}
-	}
-	shouldWarn := false
-	if warnErr != nil {
+		warnErr = persistErr
 		c.stats.EventPersistErrors++
 		shouldWarn = !c.eventPersistWarned
 		c.eventPersistWarned = true
-	} else if !c.dirty {
-		c.eventPersistWarned = false
+		c.updateMetricsLocked()
+	} else {
+		c.finishPersistLocked(snapGen, snapDir != "")
+		if !c.dirty {
+			c.eventPersistWarned = false
+		}
 	}
-	c.updateMetricsLocked()
 	c.mu.Unlock()
 	if shouldWarn {
 		coldSnapshotLog.Warn("Could not persist advisory event-log verification cache", "err", warnErr)
@@ -858,8 +1122,78 @@ func (c *ChainFreezerVerificationCache) recordTrustedEventLogs(dir string, index
 	return nil
 }
 
+// pruneEventLogSourceRecords drops in-memory and persistent event-log
+// verification entries referencing any replaced main event-log segment path
+// without performing disk I/O, and marks any in-flight verification flights
+// referencing those paths as retired so they cannot repopulate the cache.
+// Callers follow up with recordTrustedEventLogs and/or Flush to persist the
+// updated active set.
+//
+// Lock ordering: acquires persistMu before mu, matching pruneEventLogIndexRecords
+// and all other cache lifecycle mutators.
+func (c *ChainFreezerVerificationCache) pruneEventLogSourceRecords(replaced []SegmentRef) {
+	if c == nil || len(replaced) == 0 {
+		return
+	}
+	paths := make(map[string]struct{}, len(replaced))
+	for _, ref := range replaced {
+		if ref.Path != "" {
+			paths[ref.Path] = struct{}{}
+		}
+	}
+	if len(paths) == 0 {
+		return
+	}
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for p := range paths {
+		c.prunedSourcePaths.add(p)
+	}
+	prunedKeys := make(map[string]struct{})
+	for recordKey, record := range c.eventPersistent {
+		for _, evRef := range record.Events {
+			if _, ok := paths[evRef.Path]; ok {
+				prunedKeys[recordKey] = struct{}{}
+				delete(c.eventPersistent, recordKey)
+				c.markEventRecordPrunedLocked(recordKey)
+				c.setDirtyLocked(true)
+				break
+			}
+		}
+	}
+	for key, flight := range c.eventFlights {
+		for _, evPath := range flight.eventPaths {
+			if _, ok := paths[evPath]; ok {
+				flight.retired = true
+				prunedKeys[key.recordKey] = struct{}{}
+				c.markEventRecordPrunedLocked(key.recordKey)
+				break
+			}
+		}
+	}
+	for key, entry := range c.eventVerified {
+		if _, ok := prunedKeys[key.recordKey]; ok {
+			delete(c.eventVerified, key)
+			continue
+		}
+		for _, evPath := range entry.eventPaths {
+			if _, ok := paths[evPath]; ok {
+				delete(c.eventVerified, key)
+				c.markEventRecordPrunedLocked(key.recordKey)
+				break
+			}
+		}
+	}
+	c.updateMetricsLocked()
+}
+
 // pruneEventLogIndexRecords drops retired event-log-index entries replaced by
-// compaction so in-memory and persistent verification caches shrink smoothly.
+// compaction so in-memory and persistent verification caches shrink smoothly,
+// and marks any matching in-flight verification flights (including uncached
+// Phase-2 backfill flights) as retired so they cannot repopulate the cache.
 func (c *ChainFreezerVerificationCache) pruneEventLogIndexRecords(replaced []SegmentRef) {
 	if c == nil || len(replaced) == 0 {
 		return
@@ -874,8 +1208,13 @@ func (c *ChainFreezerVerificationCache) pruneEventLogIndexRecords(replaced []Seg
 		return
 	}
 	now := time.Now()
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	for p := range paths {
+		c.prunedIndexPaths.add(p)
+	}
 	prunedKeys := make(map[string]struct{})
 	for recordKey, record := range c.eventPersistent {
 		if _, ok := paths[record.Index.Path]; ok {
@@ -885,17 +1224,40 @@ func (c *ChainFreezerVerificationCache) pruneEventLogIndexRecords(replaced []Seg
 			c.setDirtyLocked(true)
 		}
 	}
-	if len(prunedKeys) > 0 {
-		for key := range c.eventVerified {
-			if _, ok := prunedKeys[key.recordKey]; ok {
-				delete(c.eventVerified, key)
-			}
+	for key, flight := range c.eventFlights {
+		if _, ok := paths[flight.indexPath]; ok {
+			flight.retired = true
+			prunedKeys[key.recordKey] = struct{}{}
+			c.markEventRecordPrunedLocked(key.recordKey)
 		}
 	}
-	if c.dirty && !c.shouldDeferEventPersistLocked(now) {
-		_ = c.persistPendingLocked()
+	for key, entry := range c.eventVerified {
+		if _, ok := prunedKeys[key.recordKey]; ok {
+			delete(c.eventVerified, key)
+			continue
+		}
+		if _, ok := paths[entry.indexPath]; ok {
+			delete(c.eventVerified, key)
+			c.markEventRecordPrunedLocked(key.recordKey)
+		}
 	}
-	c.updateMetricsLocked()
+	if !c.dirty || c.shouldDeferEventPersistLocked(now) {
+		c.updateMetricsLocked()
+		c.mu.Unlock()
+		return
+	}
+	dir, entries, eventEntries, gen := c.snapshotForPersistLocked()
+	c.mu.Unlock()
+
+	if err := writeVerificationCacheSnapshot(dir, entries, eventEntries); err == nil {
+		c.mu.Lock()
+		c.finishPersistLocked(gen, dir != "")
+		c.mu.Unlock()
+	} else {
+		c.mu.Lock()
+		c.updateMetricsLocked()
+		c.mu.Unlock()
+	}
 }
 
 func (c *ChainFreezerVerificationCache) shouldDeferEventPersistLocked(now time.Time) bool {
@@ -909,23 +1271,7 @@ func (c *ChainFreezerVerificationCache) shouldDeferEventPersistLocked(now time.T
 }
 
 func (c *ChainFreezerVerificationCache) Flush() error {
-	if c == nil {
-		return nil
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.persistPendingLocked()
-}
-
-func (c *ChainFreezerVerificationCache) persistPendingLocked() error {
-	if c.dirty {
-		if err := c.persistLocked(); err != nil {
-			return err
-		}
-		c.setDirtyLocked(false)
-	}
-	c.updateMetricsLocked()
-	return nil
+	return c.persistPending()
 }
 
 // persistPending records newly completed semantic proofs without pruning
@@ -936,43 +1282,99 @@ func (c *ChainFreezerVerificationCache) persistPending() error {
 	if c == nil {
 		return nil
 	}
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.persistPendingLocked()
+	if !c.dirty {
+		c.updateMetricsLocked()
+		c.mu.Unlock()
+		return nil
+	}
+	dir, entries, eventEntries, gen := c.snapshotForPersistLocked()
+	c.mu.Unlock()
+
+	if err := writeVerificationCacheSnapshot(dir, entries, eventEntries); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.finishPersistLocked(gen, dir != "")
+	c.mu.Unlock()
+	return nil
 }
 
 // persistPendingAdvisory keeps a completed in-memory proof usable even when
 // the optional cache file cannot be refreshed. Snapshot correctness never
 // depends on this file, so disk-full, read-only, or transient fsync failures
 // must not turn an otherwise valid JSON-RPC query into an error.
+//
+// Disk I/O runs strictly outside c.mu under persistMu, and concurrent callers
+// skip cleanly via TryLock so RPC readers never stall behind an in-flight fsync.
 func (c *ChainFreezerVerificationCache) persistPendingAdvisory() {
 	if c == nil || !c.dirtyFlag.Load() {
 		return
 	}
-	c.mu.Lock()
-	if !c.dirty {
-		c.mu.Unlock()
+	if !c.persistMu.TryLock() {
 		return
 	}
-	now := time.Now()
-	if c.shouldDeferEventPersistLocked(now) {
-		c.updateMetricsLocked()
-		c.mu.Unlock()
+	defer c.persistMu.Unlock()
+	c.persistAdvisoryLocked(true, 2)
+}
+
+// flushPendingAdvisory persists all dirty verification proofs without
+// respecting the event defer interval (used by background prewarm/backfill on
+// completion so newly proven entries survive restart even above the defer
+// threshold), while still never holding c.mu during disk I/O and never turning
+// advisory cache failures into fatal errors.
+func (c *ChainFreezerVerificationCache) flushPendingAdvisory() {
+	if c == nil || !c.dirtyFlag.Load() {
 		return
 	}
-	err := c.persistPendingLocked()
-	shouldWarn := false
-	if err != nil {
-		c.stats.EventPersistErrors++
-		shouldWarn = !c.eventPersistWarned
-		c.eventPersistWarned = true
-		c.updateMetricsLocked()
-	} else {
-		c.eventPersistWarned = false
-	}
-	c.mu.Unlock()
-	if shouldWarn {
-		coldSnapshotLog.Warn("Could not persist advisory event-log verification cache", "err", err)
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+	c.persistAdvisoryLocked(false, 2)
+}
+
+func (c *ChainFreezerVerificationCache) persistAdvisoryLocked(respectDefer bool, maxAttempts int) {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		c.mu.Lock()
+		if !c.dirty {
+			c.mu.Unlock()
+			return
+		}
+		if respectDefer && c.shouldDeferEventPersistLocked(time.Now()) {
+			c.updateMetricsLocked()
+			c.mu.Unlock()
+			return
+		}
+		dir, entries, eventEntries, gen := c.snapshotForPersistLocked()
+		c.mu.Unlock()
+
+		err := writeVerificationCacheSnapshot(dir, entries, eventEntries)
+
+		shouldWarn := false
+		keepGoing := false
+		c.mu.Lock()
+		if err != nil {
+			c.stats.EventPersistErrors++
+			shouldWarn = !c.eventPersistWarned
+			c.eventPersistWarned = true
+			c.updateMetricsLocked()
+		} else {
+			c.finishPersistLocked(gen, dir != "")
+			if !c.dirty {
+				c.eventPersistWarned = false
+			} else if !respectDefer || !c.shouldDeferEventPersistLocked(time.Now()) {
+				keepGoing = true
+			}
+		}
+		c.mu.Unlock()
+		if shouldWarn {
+			coldSnapshotLog.Warn("Could not persist advisory event-log verification cache", "err", err)
+		}
+		if err != nil || !keepGoing {
+			return
+		}
 	}
 }
 
@@ -1031,13 +1433,35 @@ func (c *ChainFreezerVerificationCache) load() error {
 	return nil
 }
 
-func (c *ChainFreezerVerificationCache) persistLocked() error {
+func (c *ChainFreezerVerificationCache) snapshotForPersistLocked() (string, []chainFreezerVerificationRecord, []eventLogVerificationRecord, uint64) {
 	if c.dir == "" {
-		return nil
+		return "", nil, nil, c.dirtyGen
 	}
 	entries := make([]chainFreezerVerificationRecord, 0, len(c.persistent))
 	for record := range c.persistent {
 		entries = append(entries, record)
+	}
+	eventEntries := make([]eventLogVerificationRecord, 0, len(c.eventPersistent))
+	for _, record := range c.eventPersistent {
+		record.Events = append([]SegmentRef(nil), record.Events...)
+		eventEntries = append(eventEntries, record)
+	}
+	return c.dir, entries, eventEntries, c.dirtyGen
+}
+
+func (c *ChainFreezerVerificationCache) finishPersistLocked(gen uint64, wrote bool) {
+	if wrote {
+		c.lastPersist = time.Now()
+	}
+	if c.dirtyGen == gen {
+		c.setDirtyLocked(false)
+	}
+	c.updateMetricsLocked()
+}
+
+func writeVerificationCacheSnapshot(dir string, entries []chainFreezerVerificationRecord, eventEntries []eventLogVerificationRecord) error {
+	if dir == "" {
+		return nil
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].Freezer.Path != entries[j].Freezer.Path {
@@ -1048,12 +1472,25 @@ func (c *ChainFreezerVerificationCache) persistLocked() error {
 		}
 		return entries[i].Accessor.Path < entries[j].Accessor.Path
 	})
-	eventEntries := make([]eventLogVerificationRecord, 0, len(c.eventPersistent))
-	for _, record := range c.eventPersistent {
-		eventEntries = append(eventEntries, record)
-	}
 	sort.Slice(eventEntries, func(i, j int) bool {
-		return eventEntries[i].Index.Path < eventEntries[j].Index.Path
+		if eventEntries[i].Index.Path != eventEntries[j].Index.Path {
+			return eventEntries[i].Index.Path < eventEntries[j].Index.Path
+		}
+		if eventEntries[i].Index.Checksum != eventEntries[j].Index.Checksum {
+			return eventEntries[i].Index.Checksum < eventEntries[j].Index.Checksum
+		}
+		if len(eventEntries[i].Events) != len(eventEntries[j].Events) {
+			return len(eventEntries[i].Events) < len(eventEntries[j].Events)
+		}
+		for k := range eventEntries[i].Events {
+			if eventEntries[i].Events[k].Path != eventEntries[j].Events[k].Path {
+				return eventEntries[i].Events[k].Path < eventEntries[j].Events[k].Path
+			}
+			if eventEntries[i].Events[k].Checksum != eventEntries[j].Events[k].Checksum {
+				return eventEntries[i].Events[k].Checksum < eventEntries[j].Events[k].Checksum
+			}
+		}
+		return eventEntries[i].IdentityKey < eventEntries[j].IdentityKey
 	})
 	data, err := json.Marshal(chainFreezerVerificationDisk{
 		Version:      chainFreezerVerificationCacheVersion,
@@ -1066,10 +1503,13 @@ func (c *ChainFreezerVerificationCache) persistLocked() error {
 	if int64(len(data)) > chainFreezerVerificationCacheByteLimit {
 		return fmt.Errorf("snapshots: encoded chain-freezer verification cache size %d exceeds limit %d", len(data), chainFreezerVerificationCacheByteLimit)
 	}
-	if err := os.MkdirAll(c.dir, 0o755); err != nil {
+	if hook := testBeforeVerificationCachePersistWriteHook; hook != nil {
+		hook()
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(c.dir, ".chain-freezer-verification-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".chain-freezer-verification-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -1086,13 +1526,12 @@ func (c *ChainFreezerVerificationCache) persistLocked() error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, filepath.Join(c.dir, chainFreezerVerificationCacheFile)); err != nil {
+	if err := os.Rename(tmpName, filepath.Join(dir, chainFreezerVerificationCacheFile)); err != nil {
 		return err
 	}
-	if err := syncSnapshotDir(c.dir); err != nil {
+	if err := syncSnapshotDir(dir); err != nil {
 		return err
 	}
-	c.lastPersist = time.Now()
 	return nil
 }
 
@@ -1459,7 +1898,7 @@ func (c *ChainFreezerVerificationCache) verifyEventLogIndexReauthenticatedContex
 		return 0, err
 	}
 	if c == nil {
-		if err := verifyEventLogIndexSegmentAgainstEventLogs(dir, indexRef, eventRefs); err != nil {
+		if err := verifyEventLogIndexSegmentAgainstEventLogsContext(ctx, dir, indexRef, eventRefs); err != nil {
 			return 0, err
 		}
 		return chainFreezerVerificationFull, nil
@@ -1469,7 +1908,7 @@ func (c *ChainFreezerVerificationCache) verifyEventLogIndexReauthenticatedContex
 		return 0, err
 	}
 	if err := validateEventLogVerificationRecord(record); err != nil {
-		if err := verifyEventLogIndexSegmentAgainstEventLogs(dir, indexRef, eventRefs); err != nil {
+		if err := verifyEventLogIndexSegmentAgainstEventLogsContext(ctx, dir, indexRef, eventRefs); err != nil {
 			return 0, err
 		}
 		c.mu.Lock()
@@ -1484,8 +1923,8 @@ func (c *ChainFreezerVerificationCache) verifyEventLogIndexReauthenticatedContex
 	}
 
 	c.mu.Lock()
-	storedFPs, ok := c.eventVerified[key]
-	memoryHit := ok && allStrong && eventLogFingerprintsMatch(storedFPs, curFPs)
+	storedEntry, ok := c.eventVerified[key]
+	memoryHit := ok && allStrong && eventLogFingerprintsMatch(storedEntry.fingerprints, curFPs)
 	_, persistentHit := c.eventPersistent[key.recordKey]
 	c.mu.Unlock()
 
@@ -1497,7 +1936,7 @@ func (c *ChainFreezerVerificationCache) verifyEventLogIndexReauthenticatedContex
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		if err := verifyEventLogIndexSegmentAgainstEventLogs(dir, indexRef, eventRefs); err != nil {
+		if err := verifyEventLogIndexSegmentAgainstEventLogsContext(ctx, dir, indexRef, eventRefs); err != nil {
 			return 0, err
 		}
 	}
@@ -1518,7 +1957,11 @@ func (c *ChainFreezerVerificationCache) verifyEventLogIndexReauthenticatedContex
 		return 0, err
 	}
 	if gotStrong {
-		c.eventVerified[key] = gotFPs
+		c.eventVerified[key] = verifiedEventLogEntry{
+			fingerprints: gotFPs,
+			indexPath:    record.Index.Path,
+			eventPaths:   eventLogPathsFromRefs(record.Events),
+		}
 	}
 	record.IdentityKey = key.identityKey
 	if memoryHit {

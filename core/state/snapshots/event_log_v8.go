@@ -81,6 +81,22 @@ type verifiedActiveV8Binding struct {
 	version  uint32
 }
 
+// LookupEventLogBlockTimestampMs returns a cached canonical block millisecond
+// timestamp bound to (blockNum, blockHash) if the attached V8 txHash resolver
+// recently parsed and verified that block header.
+func (m *Manager) LookupEventLogBlockTimestampMs(blockNum uint64, blockHash common.Hash) (int64, bool) {
+	if m == nil || blockHash == (common.Hash{}) {
+		return 0, false
+	}
+	r := m.getEventLogTxHashResolver()
+	if lookup, ok := r.(interface {
+		LookupBlockTimestampMs(uint64, common.Hash) (int64, bool)
+	}); ok {
+		return lookup.LookupBlockTimestampMs(blockNum, blockHash)
+	}
+	return 0, false
+}
+
 func (m *Manager) setVerifiedEventLogSourceBindings(bindings map[string]verifiedActiveV8Binding) {
 	if m == nil {
 		return

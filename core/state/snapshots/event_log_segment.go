@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -272,10 +273,23 @@ func BuildEventLogIndexSegmentFromEventLogSegmentsWithOptions(dir string, eventR
 }
 
 func CheckEventLogSegment(dir string, ref SegmentRef) error {
+	return CheckEventLogSegmentContext(context.Background(), dir, ref)
+}
+
+func CheckEventLogSegmentContext(ctx context.Context, dir string, ref SegmentRef) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := validateEventLogRef(ref); err != nil {
 		return err
 	}
-	if err := checkSegmentFileMetadata(dir, ref, false); err != nil {
+	if err := checkSegmentFileMetadataContext(ctx, dir, ref, false); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	file, err := os.Open(filepath.Join(dir, ref.Path))
@@ -295,7 +309,7 @@ func CheckEventLogSegment(dir string, ref SegmentRef) error {
 	if err := validateEventLogHeader(ref, header, fileSize); err != nil {
 		return err
 	}
-	return checkEventLogV3Segment(file, ref, header, fileSize)
+	return checkEventLogV3SegmentContext(ctx, file, ref, header, fileSize)
 }
 
 func checkEventLogSegmentPayload(dir string, ref SegmentRef) error {
@@ -326,10 +340,23 @@ func checkCoveredEventLogPayloads(dir string, refs []SegmentRef, fromBlock, toBl
 }
 
 func CheckEventLogIndexSegment(dir string, ref SegmentRef) error {
+	return CheckEventLogIndexSegmentContext(context.Background(), dir, ref)
+}
+
+func CheckEventLogIndexSegmentContext(ctx context.Context, dir string, ref SegmentRef) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := validateEventLogIndexRef(ref); err != nil {
 		return err
 	}
-	if err := checkSegmentFileMetadata(dir, ref, false); err != nil {
+	if err := checkSegmentFileMetadataContext(ctx, dir, ref, false); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	file, err := os.Open(filepath.Join(dir, ref.Path))
@@ -356,35 +383,30 @@ func CheckEventLogIndexSegment(dir string, ref SegmentRef) error {
 	if addrFormat != eventLogLookupV4Format {
 		return fmt.Errorf("snapshots: V3 event-log-index %q address lookup format %d, want V4", ref.Path, addrFormat)
 	}
-	if err := checkEventLogSegmentStartLookupIndex(file, ref, "address", header.addressIndexOffset, header.addressIndexLength, fileSize, eventLogAddressLookupKeySize); err != nil {
+	if err := checkEventLogSegmentStartLookupIndexContext(ctx, file, ref, "address", header.addressIndexOffset, header.addressIndexLength, fileSize, eventLogAddressLookupKeySize); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return checkEventLogTopicBloomSection(file, header.topicIndexOffset, header.topicIndexLength, fileSize, header.topicKeyCount)
 }
 
-func verifyEventLogIndexSegmentAgainstEventLogs(dir string, indexRef SegmentRef, eventRefs []SegmentRef) error {
-	if err := CheckEventLogIndexSegment(dir, indexRef); err != nil {
+var testBeforeEventLogIndexCompareHook func()
+
+func compareEventLogIndexAgainstExpectedPostings(dir string, indexRef SegmentRef, coveredCount int, expectedAddress, expectedTopic map[string][]uint64) error {
+	return compareEventLogIndexAgainstExpectedPostingsContext(context.Background(), dir, indexRef, coveredCount, expectedAddress, expectedTopic)
+}
+
+func compareEventLogIndexAgainstExpectedPostingsContext(ctx context.Context, dir string, indexRef SegmentRef, coveredCount int, expectedAddress, expectedTopic map[string][]uint64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if hook := testBeforeEventLogIndexCompareHook; hook != nil {
+		hook()
+	}
+	if err := ctx.Err(); err != nil {
 		return err
-	}
-	if !eventLogRangeCoveredByRefs(eventRefs, indexRef.FromTxNum, indexRef.ToTxNum) {
-		return fmt.Errorf("snapshots: event-log-index segment %q has no continuous event-log coverage for block range [%d,%d]",
-			indexRef.Path, indexRef.FromTxNum, indexRef.ToTxNum)
-	}
-	expectedAddress := make(map[string][]uint64)
-	expectedTopic := make(map[string][]uint64)
-	coveredCount := 0
-	for _, ref := range eventRefs {
-		if ref.ToTxNum < indexRef.FromTxNum || ref.FromTxNum > indexRef.ToTxNum {
-			continue
-		}
-		if ref.FromTxNum < indexRef.FromTxNum || ref.ToTxNum > indexRef.ToTxNum {
-			return fmt.Errorf("snapshots: event-log segment %q range [%d,%d] crosses event-log-index %q range [%d,%d]",
-				ref.Path, ref.FromTxNum, ref.ToTxNum, indexRef.Path, indexRef.FromTxNum, indexRef.ToTxNum)
-		}
-		coveredCount++
-		if err := collectVerifiedEventLogSegmentPostings(dir, ref, expectedAddress, expectedTopic); err != nil {
-			return err
-		}
 	}
 	if coveredCount != 1 {
 		return fmt.Errorf("snapshots: V3 event-log-index %q requires 1 companion segment, got %d", indexRef.Path, coveredCount)
@@ -393,26 +415,50 @@ func verifyEventLogIndexSegmentAgainstEventLogs(dir string, indexRef SegmentRef,
 	if err != nil {
 		return err
 	}
-	actualAddress, err := readEventLogIndexLookupMap(index, index.header.addressIndexOffset, index.header.addressIndexLength, eventLogAddressLookupKeySize)
+	actualAddress, err := readEventLogIndexLookupMapContext(ctx, index, index.header.addressIndexOffset, index.header.addressIndexLength, eventLogAddressLookupKeySize)
 	if err != nil {
 		_ = index.Close()
 		return err
 	}
-	if err := compareEventLogLookupIndexMaps(indexRef, "address", expectedAddress, actualAddress); err != nil {
+	if err := compareEventLogLookupIndexMapsContext(ctx, indexRef, "address", expectedAddress, actualAddress); err != nil {
+		_ = index.Close()
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		_ = index.Close()
 		return err
 	}
 	sortedTopics := make([]string, 0, len(expectedTopic))
+	seenTopics := 0
 	for key := range expectedTopic {
+		if seenTopics&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				_ = index.Close()
+				return err
+			}
+		}
 		sortedTopics = append(sortedTopics, key)
+		seenTopics++
+	}
+	if err := ctx.Err(); err != nil {
+		_ = index.Close()
+		return err
 	}
 	sort.Strings(sortedTopics)
 	if uint64(len(sortedTopics)) != index.header.topicKeyCount {
 		_ = index.Close()
 		return fmt.Errorf("snapshots: V3 event-log-index %q topic count %d, want %d", indexRef.Path, index.header.topicKeyCount, len(sortedTopics))
 	}
+	if err := ctx.Err(); err != nil {
+		_ = index.Close()
+		return err
+	}
 	wantBloom, err := encodeEventLogTopicBloomFilter(sortedTopics)
 	if err != nil {
+		_ = index.Close()
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		_ = index.Close()
 		return err
 	}
@@ -428,6 +474,129 @@ func verifyEventLogIndexSegmentAgainstEventLogs(dir string, indexRef SegmentRef,
 		return fmt.Errorf("snapshots: V3 event-log-index %q topic bloom filter mismatch", indexRef.Path)
 	}
 	return nil
+}
+
+func verifyEventLogIndexSegmentAgainstEventLogs(dir string, indexRef SegmentRef, eventRefs []SegmentRef) error {
+	return verifyEventLogIndexSegmentAgainstEventLogsContext(context.Background(), dir, indexRef, eventRefs)
+}
+
+func verifyEventLogIndexSegmentAgainstEventLogsContext(ctx context.Context, dir string, indexRef SegmentRef, eventRefs []SegmentRef) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := CheckEventLogIndexSegmentContext(ctx, dir, indexRef); err != nil {
+		return err
+	}
+	if !eventLogRangeCoveredByRefs(eventRefs, indexRef.FromTxNum, indexRef.ToTxNum) {
+		return fmt.Errorf("snapshots: event-log-index segment %q has no continuous event-log coverage for block range [%d,%d]",
+			indexRef.Path, indexRef.FromTxNum, indexRef.ToTxNum)
+	}
+	expectedAddress := make(map[string][]uint64)
+	expectedTopic := make(map[string][]uint64)
+	coveredCount := 0
+	for _, ref := range eventRefs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if ref.ToTxNum < indexRef.FromTxNum || ref.FromTxNum > indexRef.ToTxNum {
+			continue
+		}
+		if ref.FromTxNum < indexRef.FromTxNum || ref.ToTxNum > indexRef.ToTxNum {
+			return fmt.Errorf("snapshots: event-log segment %q range [%d,%d] crosses event-log-index %q range [%d,%d]",
+				ref.Path, ref.FromTxNum, ref.ToTxNum, indexRef.Path, indexRef.FromTxNum, indexRef.ToTxNum)
+		}
+		coveredCount++
+		if err := collectVerifiedEventLogSegmentPostingsContext(ctx, dir, ref, expectedAddress, expectedTopic); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return compareEventLogIndexAgainstExpectedPostingsContext(ctx, dir, indexRef, coveredCount, expectedAddress, expectedTopic)
+}
+
+// verifyEventLogIndexAgainstVerifiedCompactSegment verifies indexRef (checksum,
+// structure, and exact address/topic/bloom postings) against a single V8
+// event-log segment evRef that has already passed CheckEventLogSegment and
+// SHA-256 physical binding in the current operation. When strong inode/ctime
+// binding is unavailable, it falls back cleanly to exhaustive verification.
+func verifyEventLogIndexAgainstVerifiedCompactSegment(ctx context.Context, dir string, indexRef, evRef SegmentRef, binding verifiedActiveV8Binding) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(indexRef.Checksum) == "" {
+		return fmt.Errorf("snapshots: event-log-index %q missing required checksum", indexRef.Path)
+	}
+	if evRef.FromTxNum != indexRef.FromTxNum || evRef.ToTxNum != indexRef.ToTxNum {
+		return fmt.Errorf("snapshots: event-log segment %q [%d,%d] does not match index %q [%d,%d]",
+			evRef.Path, evRef.FromTxNum, evRef.ToTxNum, indexRef.Path, indexRef.FromTxNum, indexRef.ToTxNum)
+	}
+	if binding.physPath == "" || binding.stat == nil || !binding.fp.hasChangeTime {
+		return verifyEventLogIndexSegmentAgainstEventLogsContext(ctx, dir, indexRef, []SegmentRef{evRef})
+	}
+	if err := CheckEventLogIndexSegmentContext(ctx, dir, indexRef); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	seg, err := OpenEventLogSegment(dir, evRef)
+	if err != nil {
+		return err
+	}
+	var (
+		addressKeys [][]byte
+		topicKeys   [][]byte
+		readErr     error
+	)
+	if readErr = verifyOpenEventLogSegmentMatchesBinding(seg, binding); readErr == nil && seg.header.version != EventLogSegmentV8Version {
+		readErr = fmt.Errorf("snapshots: event-log segment %q version %d is not V8", evRef.Path, seg.header.version)
+	}
+	if readErr == nil {
+		addressKeys, readErr = readEventLogV3LookupKeysContext(ctx, seg.file, seg.v3.header.addressIndexOffset, seg.v3.header.addressIndexLength, seg.size, eventLogAddressLookupKeySize)
+	}
+	if readErr == nil {
+		topicKeys, readErr = readEventLogV3LookupKeysContext(ctx, seg.file, seg.v3.header.topicIndexOffset, seg.v3.header.topicIndexLength, seg.size, eventLogTopicLookupKeySize)
+	}
+	if readErr == nil {
+		readErr = verifyOpenEventLogSegmentMatchesBinding(seg, binding)
+	}
+	closeErr := seg.Close()
+	if readErr != nil {
+		return readErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	expectedAddress := make(map[string][]uint64, len(addressKeys))
+	for i, key := range addressKeys {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		expectedAddress[string(key)] = appendEventLogSegmentPosting(expectedAddress[string(key)], evRef.FromTxNum)
+	}
+	expectedTopic := make(map[string][]uint64, len(topicKeys))
+	for i, key := range topicKeys {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		expectedTopic[string(key)] = appendEventLogSegmentPosting(expectedTopic[string(key)], evRef.FromTxNum)
+	}
+	return compareEventLogIndexAgainstExpectedPostingsContext(ctx, dir, indexRef, 1, expectedAddress, expectedTopic)
 }
 
 var testOnOpenEventLogSegment func(relPath string)
@@ -1181,6 +1350,58 @@ type eventLogIndexQueryPlan struct {
 	starts []uint64
 }
 
+func sameEventLogCompanionRefs(a, b []SegmentRef) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Manager) eventLogIndexCompanionsActive(indexRef SegmentRef, companions []SegmentRef) bool {
+	if m == nil || m.pinned {
+		return false
+	}
+	curManifest, err := m.currentManifest()
+	if err != nil || curManifest == nil {
+		return false
+	}
+	active := false
+	for _, ref := range eventLogIndexRefs(curManifest) {
+		if ref == indexRef {
+			active = true
+			break
+		}
+	}
+	if !active {
+		return false
+	}
+	curCompanions := eventLogRefsForIndex(eventLogRefs(curManifest), indexRef)
+	return sameEventLogCompanionRefs(companions, curCompanions)
+}
+
+func (m *Manager) verifyEventLogIndexForCurrentView(indexRef SegmentRef, companions []SegmentRef) error {
+	if m.pinned {
+		_, _, err := m.chainVerificationCache.verifyEventLogIndexForView(m.dir, indexRef, companions, true)
+		return err
+	}
+	_, _, _, err := m.chainVerificationCache.verifyEventLogIndexContextInternal(
+		context.Background(),
+		m.dir,
+		indexRef,
+		companions,
+		false,
+		func() bool {
+			return m.eventLogIndexCompanionsActive(indexRef, companions)
+		},
+	)
+	return err
+}
+
 func (m *Manager) eventLogIndexQueryPlans(manifest *Manifest, refs []SegmentRef, fromBlock, toBlock uint64, filter EventLogFilter) ([]eventLogIndexQueryPlan, bool, error) {
 	if !eventLogFilterHasLookupKey(filter) {
 		return nil, false, nil
@@ -1204,7 +1425,7 @@ func (m *Manager) eventLogIndexQueryPlans(manifest *Manifest, refs []SegmentRef,
 			continue
 		}
 		companions := eventLogRefsForIndex(refs, indexRef)
-		if _, _, err := m.chainVerificationCache.verifyEventLogIndexForView(m.dir, indexRef, companions, m.pinned); err != nil {
+		if err := m.verifyEventLogIndexForCurrentView(indexRef, companions); err != nil {
 			return nil, false, err
 		}
 		m.chainVerificationCache.persistPendingAdvisory()
@@ -1249,7 +1470,7 @@ func (m *Manager) verifyEventLogCompanionsForRange(manifest *Manifest, refs []Se
 			return false, nil
 		}
 		companions := eventLogRefsForIndex(refs, indexRef)
-		if _, _, err := m.chainVerificationCache.verifyEventLogIndexForView(m.dir, indexRef, companions, m.pinned); err != nil {
+		if err := m.verifyEventLogIndexForCurrentView(indexRef, companions); err != nil {
 			return false, err
 		}
 		m.chainVerificationCache.persistPendingAdvisory()
@@ -1425,7 +1646,7 @@ func (m *Manager) EventLogIndexedRangeCovered(fromBlock, toBlock uint64) (bool, 
 			return false, nil
 		}
 		companions := eventLogRefsForIndex(refs, indexRef)
-		if _, _, err := m.chainVerificationCache.verifyEventLogIndexForView(m.dir, indexRef, companions, m.pinned); err != nil {
+		if err := m.verifyEventLogIndexForCurrentView(indexRef, companions); err != nil {
 			return false, err
 		}
 		m.chainVerificationCache.persistPendingAdvisory()
@@ -1490,25 +1711,50 @@ func validateEventLogPayload(entry eventLogIndexEntry, log *corepb.TransactionIn
 }
 
 func collectVerifiedEventLogSegmentPostings(dir string, ref SegmentRef, addressPostings, topicPostings map[string][]uint64) error {
+	return collectVerifiedEventLogSegmentPostingsContext(context.Background(), dir, ref, addressPostings, topicPostings)
+}
+
+func collectVerifiedEventLogSegmentPostingsContext(ctx context.Context, dir string, ref SegmentRef, addressPostings, topicPostings map[string][]uint64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := validateEventLogRef(ref); err != nil {
 		return err
 	}
-	if err := CheckEventLogSegment(dir, ref); err != nil {
+	if err := CheckEventLogSegmentContext(ctx, dir, ref); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	seg, err := OpenEventLogSegment(dir, ref)
 	if err != nil {
 		return err
 	}
-	addressKeys, err := readEventLogV3LookupKeys(seg.file, seg.v3.header.addressIndexOffset, seg.v3.header.addressIndexLength, seg.size, eventLogAddressLookupKeySize)
+	addressKeys, err := readEventLogV3LookupKeysContext(ctx, seg.file, seg.v3.header.addressIndexOffset, seg.v3.header.addressIndexLength, seg.size, eventLogAddressLookupKeySize)
 	if err == nil {
 		var topicKeys [][]byte
-		topicKeys, err = readEventLogV3LookupKeys(seg.file, seg.v3.header.topicIndexOffset, seg.v3.header.topicIndexLength, seg.size, eventLogTopicLookupKeySize)
+		topicKeys, err = readEventLogV3LookupKeysContext(ctx, seg.file, seg.v3.header.topicIndexOffset, seg.v3.header.topicIndexLength, seg.size, eventLogTopicLookupKeySize)
 		if err == nil {
-			for _, key := range addressKeys {
+			for i, key := range addressKeys {
+				if i&255 == 0 {
+					if err = ctx.Err(); err != nil {
+						break
+					}
+				}
 				addressPostings[string(key)] = appendEventLogSegmentPosting(addressPostings[string(key)], ref.FromTxNum)
 			}
-			for _, key := range topicKeys {
+		}
+		if err == nil {
+			for i, key := range topicKeys {
+				if i&255 == 0 {
+					if err = ctx.Err(); err != nil {
+						break
+					}
+				}
 				topicPostings[string(key)] = appendEventLogSegmentPosting(topicPostings[string(key)], ref.FromTxNum)
 			}
 		}
@@ -1815,10 +2061,26 @@ func eventLogAveragePostingsPerKeyMilli(keys, postings uint64) uint64 {
 }
 
 func compareEventLogLookupIndexMaps(ref SegmentRef, name string, expected, actual map[string][]uint64) error {
+	return compareEventLogLookupIndexMapsContext(context.Background(), ref, name, expected, actual)
+}
+
+func compareEventLogLookupIndexMapsContext(ctx context.Context, ref SegmentRef, name string, expected, actual map[string][]uint64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(expected) != len(actual) {
 		return fmt.Errorf("snapshots: event-log-index %q %s lookup keys %d, want %d", ref.Path, name, len(actual), len(expected))
 	}
+	seen := 0
 	for key, want := range expected {
+		if seen&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		got, ok := actual[key]
 		if !ok {
 			return fmt.Errorf("snapshots: event-log-index %q missing %s lookup key %x", ref.Path, name, []byte(key))
@@ -1826,8 +2088,9 @@ func compareEventLogLookupIndexMaps(ref SegmentRef, name string, expected, actua
 		if !equalUint64Slices(got, want) {
 			return fmt.Errorf("snapshots: event-log-index %q %s lookup key %x postings %v, want %v", ref.Path, name, []byte(key), got, want)
 		}
+		seen++
 	}
-	return nil
+	return ctx.Err()
 }
 
 func equalUint64Slices(a, b []uint64) bool {
@@ -2100,11 +2363,23 @@ func intersectSortedUint64(a, b []uint64) []uint64 {
 }
 
 func checkEventLogSegmentStartLookupIndex(file io.ReaderAt, ref SegmentRef, name string, offset, length, fileSize uint64, keySize int) error {
-	err := walkEventLogIndexLookup(file, offset, length, fileSize, keySize, eventLogIndexMaxPosting(ref), func(key []byte, rows []uint64) error {
+	return checkEventLogSegmentStartLookupIndexContext(context.Background(), file, ref, name, offset, length, fileSize, keySize)
+}
+
+func checkEventLogSegmentStartLookupIndexContext(ctx context.Context, file io.ReaderAt, ref SegmentRef, name string, offset, length, fileSize uint64, keySize int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	err := walkEventLogIndexLookupContext(ctx, file, offset, length, fileSize, keySize, eventLogIndexMaxPosting(ref), func(key []byte, rows []uint64) error {
 		if len(key) != keySize {
 			return fmt.Errorf("snapshots: event log index %q %s key length %d, want %d", ref.Path, name, len(key), keySize)
 		}
-		for _, segmentStart := range rows {
+		for i, segmentStart := range rows {
+			if i&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
 			if segmentStart < ref.FromTxNum || segmentStart > ref.ToTxNum {
 				return fmt.Errorf("snapshots: event log index %q %s lookup segment start %d outside [%d,%d]", ref.Path, name, segmentStart, ref.FromTxNum, ref.ToTxNum)
 			}
@@ -2112,6 +2387,9 @@ func checkEventLogSegmentStartLookupIndex(file io.ReaderAt, ref SegmentRef, name
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
 		return fmt.Errorf("snapshots: event log index %q %s lookup: %w", ref.Path, name, err)
 	}
 	return nil
@@ -2129,7 +2407,11 @@ func readEventLogIndexLookupRows(s *EventLogIndexSegment, offset, length uint64,
 }
 
 func readEventLogIndexLookupMap(s *EventLogIndexSegment, offset, length uint64, keySize int) (map[string][]uint64, error) {
-	return readAllEventLogV3Lookup(s.file, offset, length, s.size, keySize, eventLogIndexMaxPosting(s.ref))
+	return readEventLogIndexLookupMapContext(context.Background(), s, offset, length, keySize)
+}
+
+func readEventLogIndexLookupMapContext(ctx context.Context, s *EventLogIndexSegment, offset, length uint64, keySize int) (map[string][]uint64, error) {
+	return readAllEventLogV3LookupContext(ctx, s.file, offset, length, s.size, keySize, eventLogIndexMaxPosting(s.ref))
 }
 
 func readEventLogIndexLookupStats(s *EventLogIndexSegment, offset, length uint64, keySize int) (EventLogIndexLookupStats, error) {
@@ -2160,6 +2442,16 @@ func readEventLogIndexLookupStats(s *EventLogIndexSegment, offset, length uint64
 }
 
 func walkEventLogIndexLookup(file io.ReaderAt, offset, length, size uint64, keySize int, maxRows uint64, visit func([]byte, []uint64) error) error {
+	return walkEventLogIndexLookupContext(context.Background(), file, offset, length, size, keySize, maxRows, visit)
+}
+
+func walkEventLogIndexLookupContext(ctx context.Context, file io.ReaderAt, offset, length, size uint64, keySize int, maxRows uint64, visit func([]byte, []uint64) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	format, err := detectEventLogCompactLookupFormat(file, offset, length, size)
 	if err != nil {
 		return err
@@ -2167,7 +2459,7 @@ func walkEventLogIndexLookup(file io.ReaderAt, offset, length, size uint64, keyS
 	if format != eventLogLookupV4Format {
 		return fmt.Errorf("snapshots: unsupported event-log index lookup format %d (want V4)", format)
 	}
-	return walkEventLogLookupV4(file, offset, length, size, keySize, maxRows, visit)
+	return walkEventLogLookupV4Context(ctx, file, offset, length, size, keySize, maxRows, visit)
 }
 
 func compareEventLogEntries(a, b eventLogIndexEntry) int {

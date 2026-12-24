@@ -18,6 +18,11 @@ import (
 type directV2PreparedChain struct {
 	*fakeChain
 	bodyReads uint64
+	owned     bool
+}
+
+func (c *directV2PreparedChain) DirectV2RawReadsOwned() bool {
+	return c.owned
 }
 
 func (c *directV2PreparedChain) ReadBlockRawStrict(n uint64) ([]byte, bool, error) {
@@ -63,43 +68,46 @@ func newDirectV2PreparedFixture(t testing.TB, blocks, transactions int) *directV
 }
 
 func TestDirectV2PreparationPreservesValidatedRecords(t *testing.T) {
-	for _, external := range []bool{false, true} {
-		for _, workers := range []int{1, 4} {
-			t.Run(fmt.Sprintf("external_%t/workers_%d", external, workers), func(t *testing.T) {
-				chain := newDirectV2PreparedFixture(t, 256, 8)
-				store := newFreezer(t)
-				r := New(chain, wrapFreezer(store), Config{Enabled: true, V2Enabled: true, V2FrameBlocks: 8, V2SegmentBlocks: 256})
-				hashes, err := r.appendDirectV2SegmentWithWorkers(context.Background(), wrapFreezer(store).(V2DirectAppender), 0, 256, external, false, workers)
-				if err != nil {
-					t.Fatal(err)
-				}
-				for n := uint64(0); n < 256; n++ {
-					if hashes[n] != chain.blockHashByNo[n] {
-						t.Fatalf("hash %d mismatch", n)
-					}
-					compact := rawdb.CompactAncientV2Record
-					if external {
-						compact = rawdb.CompactAncientV2RecordWithExternalLogs
-					}
-					want, err := compact(rawdbAncientTxInfos, n, chain.txInfosRaw[n], chain.blockRaw[n])
+	for _, owned := range []bool{false, true} {
+		for _, external := range []bool{false, true} {
+			for _, workers := range []int{1, 4} {
+				t.Run(fmt.Sprintf("owned_%t/external_%t/workers_%d", owned, external, workers), func(t *testing.T) {
+					chain := newDirectV2PreparedFixture(t, 256, 8)
+					chain.owned = owned
+					store := newFreezer(t)
+					r := New(chain, wrapFreezer(store), Config{Enabled: true, V2Enabled: true, V2FrameBlocks: 8, V2SegmentBlocks: 256})
+					hashes, err := r.appendDirectV2SegmentWithWorkers(context.Background(), wrapFreezer(store).(V2DirectAppender), 0, 256, external, false, workers)
 					if err != nil {
 						t.Fatal(err)
 					}
-					got, err := store.Ancient(rawdbAncientTxInfos, n)
-					if err != nil || !bytes.Equal(got, want) {
-						t.Fatalf("receipt %d mismatch: %v", n, err)
+					for n := uint64(0); n < 256; n++ {
+						if hashes[n] != chain.blockHashByNo[n] {
+							t.Fatalf("hash %d mismatch", n)
+						}
+						compact := rawdb.CompactAncientV2Record
+						if external {
+							compact = rawdb.CompactAncientV2RecordWithExternalLogs
+						}
+						want, err := compact(rawdbAncientTxInfos, n, chain.txInfosRaw[n], chain.blockRaw[n])
+						if err != nil {
+							t.Fatal(err)
+						}
+						got, err := store.Ancient(rawdbAncientTxInfos, n)
+						if err != nil || !bytes.Equal(got, want) {
+							t.Fatalf("receipt %d mismatch: %v", n, err)
+						}
+						got, err = store.Ancient(rawdbAncientBlocks, n)
+						if err != nil || !bytes.Equal(got, chain.blockRaw[n]) {
+							t.Fatalf("body %d mismatch: %v", n, err)
+						}
 					}
-					got, err = store.Ancient(rawdbAncientBlocks, n)
-					if err != nil || !bytes.Equal(got, chain.blockRaw[n]) {
-						t.Fatalf("body %d mismatch: %v", n, err)
+					// Two full passes plus 256 dictionary samples and six verification
+					// samples. The former receipt Source path added another full pass.
+					if chain.bodyReads != 2*256+256+6 {
+						t.Fatalf("duplicate full body scan remains: %d reads", chain.bodyReads)
 					}
-				}
-				// Two full passes plus 256 dictionary samples and six verification
-				// samples. The former receipt Source path added another full pass.
-				if chain.bodyReads != 2*256+256+6 {
-					t.Fatalf("duplicate full body scan remains: %d reads", chain.bodyReads)
-				}
-			})
+				})
+			}
 		}
 	}
 }

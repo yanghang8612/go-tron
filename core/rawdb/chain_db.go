@@ -550,6 +550,26 @@ func (db *ChainDB) CoveredEventLogPrefixEnd(fromBlock, toBlock uint64) (uint64, 
 	return reader.CoveredEventLogPrefixEnd(fromBlock, toBlock)
 }
 
+// EventLogBlockTimestampReader is an optional capability on cold EventLogReader
+// implementations whose txHash resolver already parsed the block header and
+// cached the immutable (blockNum, blockHash) -> timestampMs mapping.
+type EventLogBlockTimestampReader interface {
+	LookupEventLogBlockTimestampMs(blockNum uint64, blockHash common.Hash) (int64, bool)
+}
+
+// LookupEventLogBlockTimestampMs returns a cached canonical block millisecond
+// timestamp previously verified during cold V8 event-log txHash resolution.
+func (db *ChainDB) LookupEventLogBlockTimestampMs(blockNum uint64, blockHash common.Hash) (int64, bool) {
+	if db == nil || db.eventLog == nil || blockHash == (common.Hash{}) {
+		return 0, false
+	}
+	reader, ok := db.eventLog.(EventLogBlockTimestampReader)
+	if !ok {
+		return 0, false
+	}
+	return reader.LookupEventLogBlockTimestampMs(blockNum, blockHash)
+}
+
 // IterateAuthenticatedEventLogs streams event logs from a cold CoveredEventLogReader
 // while verifying structural row invariants, monotonic position, filter match,
 // and canonical chain identity without re-reading full blocks or TransactionInfo

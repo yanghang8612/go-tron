@@ -2881,6 +2881,10 @@ func (r *Runner) appendDirectV2SegmentWithStateRootsOpts(ctx context.Context, ap
 			return nil, fmt.Errorf("freezer: unknown direct V2 table %s", kind)
 		}
 	}
+	sourceReturnsOwned := false
+	if ownedSource, ok := r.chain.(interface{ DirectV2RawReadsOwned() bool }); ok && ownedSource.DirectV2RawReadsOwned() {
+		sourceReturnsOwned = true
+	}
 	transform := directV2Transform(ctx, start, hashes, externalizeReceiptLogs)
 	options := rawdbfreezer.V2MigrationOptions{
 		Tables:                      []string{rawdbAncientBlocks, rawdbAncientTxInfos, rawdbAncientStateRoots},
@@ -2891,6 +2895,7 @@ func (r *Runner) appendDirectV2SegmentWithStateRootsOpts(ctx context.Context, ap
 		Context:                     ctx,
 		Source:                      readSource,
 		SourceHead:                  end,
+		SourceReturnsOwned:          sourceReturnsOwned,
 		Transform:                   transform,
 		PreparationWorkers:          workers,
 		TransactionIndexPrefixBits:  r.cfg.TransactionIndexPrefixBits,

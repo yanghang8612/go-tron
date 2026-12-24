@@ -115,21 +115,76 @@ func (r eventLogV3ChainReader) readBlock(number uint64) (eventLogChainIdentity, 
 }
 
 const (
-	eventLogTxHashFreezerFrameBlocks = 64
-	eventLogTxHashMaxWorkers         = 8
+	eventLogTxHashFreezerFrameBlocks      = 64
+	eventLogTxHashMaxWorkers              = 8
+	eventLogBlockTimestampCacheMaxEntries = 4096
 )
 
-type chainDBEventLogTxHashResolver struct {
+type eventLogBlockTimestampKey struct {
+	blockNum  uint64
+	blockHash common.Hash
+}
+
+// ChainDBEventLogTxHashResolver is a freezer-aware EventLogTxHashResolver
+// backed by *rawdb.ChainDB. In addition to resolving canonical transaction
+// hashes from raw block wire bytes, it maintains a bounded thread-safe cache of
+// verified (blockNum, blockHash) -> millisecond timestamps so downstream RPC
+// formatters can avoid a redundant second raw block read per block.
+type ChainDBEventLogTxHashResolver struct {
 	chain *rawdb.ChainDB
+
+	tsMu      sync.RWMutex
+	tsCache   map[eventLogBlockTimestampKey]int64
+	tsRing    []eventLogBlockTimestampKey
+	tsRingPos int
 }
 
 // NewChainDBEventLogTxHashResolver returns a freezer-aware EventLogTxHashResolver
 // backed by chain. It groups requested blocks by 64-block ancient freezer frames,
 // parses only requested transaction hashes plus the canonical BlockHeader via
 // types.ExtractSelectedTxHashesWithHeader, and strictly verifies both block
-// number and expected BlockHash before trusting any returned hash.
-func NewChainDBEventLogTxHashResolver(chain *rawdb.ChainDB) EventLogTxHashResolver {
-	return &chainDBEventLogTxHashResolver{chain: chain}
+// number and expected BlockHash before trusting any returned hash or caching
+// the header's millisecond timestamp.
+func NewChainDBEventLogTxHashResolver(chain *rawdb.ChainDB) *ChainDBEventLogTxHashResolver {
+	return &ChainDBEventLogTxHashResolver{chain: chain}
+}
+
+func (r *ChainDBEventLogTxHashResolver) cacheBlockTimestamp(blockNum uint64, blockHash common.Hash, tsMs int64) {
+	if r == nil || blockHash == (common.Hash{}) {
+		return
+	}
+	key := eventLogBlockTimestampKey{blockNum: blockNum, blockHash: blockHash}
+	r.tsMu.Lock()
+	if r.tsCache == nil {
+		r.tsCache = make(map[eventLogBlockTimestampKey]int64, 256)
+	}
+	if _, exists := r.tsCache[key]; exists {
+		r.tsCache[key] = tsMs
+		r.tsMu.Unlock()
+		return
+	}
+	if len(r.tsRing) < eventLogBlockTimestampCacheMaxEntries {
+		r.tsRing = append(r.tsRing, key)
+	} else {
+		delete(r.tsCache, r.tsRing[r.tsRingPos])
+		r.tsRing[r.tsRingPos] = key
+		r.tsRingPos = (r.tsRingPos + 1) % eventLogBlockTimestampCacheMaxEntries
+	}
+	r.tsCache[key] = tsMs
+	r.tsMu.Unlock()
+}
+
+// LookupBlockTimestampMs returns the cached canonical block millisecond
+// timestamp for the exact verified (blockNum, blockHash) pair, or (0, false) on
+// a cache miss or zero blockHash.
+func (r *ChainDBEventLogTxHashResolver) LookupBlockTimestampMs(blockNum uint64, blockHash common.Hash) (int64, bool) {
+	if r == nil || blockHash == (common.Hash{}) {
+		return 0, false
+	}
+	r.tsMu.RLock()
+	tsMs, ok := r.tsCache[eventLogBlockTimestampKey{blockNum: blockNum, blockHash: blockHash}]
+	r.tsMu.RUnlock()
+	return tsMs, ok
 }
 
 type chainDBTxHashFrameReq struct {
@@ -143,7 +198,7 @@ type chainDBTxHashBlockRes struct {
 	hashes   map[uint64]common.Hash
 }
 
-func (r *chainDBEventLogTxHashResolver) ResolveBlockTxHashes(ctx context.Context, requests []EventLogBlockTxHashRequest) (map[uint64]map[uint64]common.Hash, error) {
+func (r *ChainDBEventLogTxHashResolver) ResolveBlockTxHashes(ctx context.Context, requests []EventLogBlockTxHashRequest) (map[uint64]map[uint64]common.Hash, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -215,20 +270,21 @@ func (r *chainDBEventLogTxHashResolver) ResolveBlockTxHashes(ctx context.Context
 		if !ok || len(raw) == 0 {
 			return nil, fmt.Errorf("snapshots: event-log txHash resolver missing raw block %d", req.blockNum)
 		}
-		gotNum, gotHash, hashes, err := types.ExtractSelectedTxHashesWithHeader(callCtx, raw, req.txIndices)
+		extracted, err := types.ExtractSelectedTxHashesWithHeader(callCtx, raw, req.txIndices)
 		if err != nil {
 			return nil, fmt.Errorf("snapshots: event-log txHash resolver extract tx hashes for block %d: %w", req.blockNum, err)
 		}
-		if gotNum != req.blockNum {
-			return nil, fmt.Errorf("snapshots: event-log txHash resolver block number mismatch at %d: raw block header reports %d", req.blockNum, gotNum)
+		if extracted.BlockNum != req.blockNum {
+			return nil, fmt.Errorf("snapshots: event-log txHash resolver block number mismatch at %d: raw block header reports %d", req.blockNum, extracted.BlockNum)
 		}
-		if gotHash == (common.Hash{}) {
+		if extracted.BlockHash == (common.Hash{}) {
 			return nil, fmt.Errorf("snapshots: event-log txHash resolver missing block header hash at block %d", req.blockNum)
 		}
-		if gotHash != req.blockHash {
-			return nil, fmt.Errorf("snapshots: event-log txHash resolver block hash mismatch at block %d: got %x want %x", req.blockNum, gotHash, req.blockHash)
+		if extracted.BlockHash != req.blockHash {
+			return nil, fmt.Errorf("snapshots: event-log txHash resolver block hash mismatch at block %d: got %x want %x", req.blockNum, extracted.BlockHash, req.blockHash)
 		}
-		return hashes, nil
+		r.cacheBlockTimestamp(req.blockNum, extracted.BlockHash, extracted.Timestamp)
+		return extracted.TxHashes, nil
 	}
 
 	// Single-frame fast path: resolve inline with zero goroutine overhead.

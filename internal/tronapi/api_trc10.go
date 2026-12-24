@@ -189,7 +189,11 @@ func (api *API) handleGetAssetIssueListByName(w http.ResponseWriter, r *http.Req
 		if !ok {
 			return
 		}
-		all, err = api.backend.GetAssetIssueListAt(blockNum)
+		if api.archiveOpt.getAssetIssueListAt != nil {
+			all, err = api.archiveOpt.getAssetIssueListAt.GetAssetIssueListAtContext(requestContext(r), blockNum)
+		} else {
+			all, err = api.backend.GetAssetIssueListAt(blockNum)
+		}
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

@@ -9,6 +9,7 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core"
 	chainfreezer "github.com/tronprotocol/go-tron/core/freezer"
+	"github.com/tronprotocol/go-tron/core/pointread"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
 	"github.com/urfave/cli/v2"
@@ -54,6 +55,14 @@ func (a *freezerChainSource) ReadBlockStateRootRaw(hash tcommon.Hash) ([]byte, e
 
 func (a *freezerChainSource) ReceiptLogRangeCovered(fromBlock, toBlock uint64) (bool, error) {
 	return a.chain.ChainDB().EventLogRangeCoveredForReceiptExternalization(fromBlock, toBlock)
+}
+
+func (a *freezerChainSource) DirectV2RawReadsOwned() bool {
+	if a == nil || a.chain == nil {
+		return false
+	}
+	owned, ok := a.chain.DB().(pointread.OwnedKeyValueReader)
+	return ok && owned.GetReturnsOwnedBytes()
 }
 
 type freezerStore struct {

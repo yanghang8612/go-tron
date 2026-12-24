@@ -109,6 +109,61 @@ func TestReadSyncStagedBlockMetadataUsesValueView(t *testing.T) {
 	if reader.viewCalls != 2 || reader.hasCalls != 0 || reader.getCalls != 0 {
 		t.Fatalf("reader calls after miss view=%d has=%d get=%d, want 2/0/0", reader.viewCalls, reader.hasCalls, reader.getCalls)
 	}
+
+	// ChainDB wrapping a View-capable store must also hit the zero-copy View path.
+	chainReader := &syncStagedMetadataViewStore{KeyValueStore: NewMemoryDatabase(), view: &syncStagedMetadataViewReader{data: raw}}
+	chainDB := NewChainDB(chainReader, nil)
+	row, ok, err = ReadSyncStagedBlockMetadata(chainDB, block.Number())
+	if err != nil || !ok || row.Number != block.Number() || row.Hash != block.Hash() || row.Raw != nil {
+		t.Fatalf("ChainDB ReadSyncStagedBlockMetadata = %+v ok=%v err=%v", row, ok, err)
+	}
+	if chainReader.view.viewCalls != 1 || chainReader.view.hasCalls != 0 || chainReader.view.getCalls != 0 {
+		t.Fatalf("ChainDB reader calls view=%d has=%d get=%d, want 1/0/0", chainReader.view.viewCalls, chainReader.view.hasCalls, chainReader.view.getCalls)
+	}
+	chainReader.view.missing = true
+	if _, ok, err := ReadSyncStagedBlockMetadata(chainDB, block.Number()); err != nil || ok {
+		t.Fatalf("ChainDB missing metadata ok=%v err=%v, want clean miss", ok, err)
+	}
+	if chainReader.view.viewCalls != 2 || chainReader.view.hasCalls != 0 || chainReader.view.getCalls != 0 {
+		t.Fatalf("ChainDB reader calls after miss view=%d has=%d get=%d, want 2/0/0", chainReader.view.viewCalls, chainReader.view.hasCalls, chainReader.view.getCalls)
+	}
+
+	// ChainDB wrapping a DirectHistoryStore backed by an in-memory store (no
+	// View/IsKeyNotFound on dhs.hot) must fall back cleanly on both hit & miss.
+	dhsMem := NewDirectHistoryStore(NewMemoryDatabase(), NewMemoryDatabase())
+	defer dhsMem.Close()
+	chainMem := NewChainDB(dhsMem, nil)
+	if _, ok, err := ReadSyncStagedBlockMetadata(chainMem, block.Number()); err != nil || ok {
+		t.Fatalf("DirectHistoryStore(mem) missing metadata ok=%v err=%v, want clean miss", ok, err)
+	}
+	if err := WriteSyncStagedBlock(chainMem, block); err != nil {
+		t.Fatalf("WriteSyncStagedBlock(mem): %v", err)
+	}
+	row, ok, err = ReadSyncStagedBlockMetadata(chainMem, block.Number())
+	if err != nil || !ok || row.Number != block.Number() || row.Hash != block.Hash() {
+		t.Fatalf("DirectHistoryStore(mem) hit metadata = %+v ok=%v err=%v", row, ok, err)
+	}
+
+	// ChainDB wrapping a DirectHistoryStore backed by a View-capable hot store
+	// must hit View directly on both hit & miss.
+	dhsViewHot := &syncStagedMetadataViewStore{KeyValueStore: NewMemoryDatabase(), view: &syncStagedMetadataViewReader{data: raw}}
+	dhsView := NewDirectHistoryStore(dhsViewHot, NewMemoryDatabase())
+	defer dhsView.Close()
+	chainDHSView := NewChainDB(dhsView, nil)
+	row, ok, err = ReadSyncStagedBlockMetadata(chainDHSView, block.Number())
+	if err != nil || !ok || row.Number != block.Number() || row.Hash != block.Hash() {
+		t.Fatalf("DirectHistoryStore(view) hit metadata = %+v ok=%v err=%v", row, ok, err)
+	}
+	if dhsViewHot.view.viewCalls != 1 || dhsViewHot.view.hasCalls != 0 || dhsViewHot.view.getCalls != 0 {
+		t.Fatalf("DirectHistoryStore(view) calls view=%d has=%d get=%d, want 1/0/0", dhsViewHot.view.viewCalls, dhsViewHot.view.hasCalls, dhsViewHot.view.getCalls)
+	}
+	dhsViewHot.view.missing = true
+	if _, ok, err := ReadSyncStagedBlockMetadata(chainDHSView, block.Number()); err != nil || ok {
+		t.Fatalf("DirectHistoryStore(view) miss metadata ok=%v err=%v, want clean miss", ok, err)
+	}
+	if dhsViewHot.view.viewCalls != 2 || dhsViewHot.view.hasCalls != 0 || dhsViewHot.view.getCalls != 0 {
+		t.Fatalf("DirectHistoryStore(view) calls after miss view=%d has=%d get=%d, want 2/0/0", dhsViewHot.view.viewCalls, dhsViewHot.view.hasCalls, dhsViewHot.view.getCalls)
+	}
 }
 
 func TestDeleteSyncStagedBlockBatch(t *testing.T) {
@@ -1763,6 +1818,27 @@ func (r *syncStagedMetadataViewReader) Has([]byte) (bool, error) {
 func (r *syncStagedMetadataViewReader) Get([]byte) ([]byte, error) {
 	r.getCalls++
 	return r.data, nil
+}
+
+type syncStagedMetadataViewStore struct {
+	ethdb.KeyValueStore
+	view *syncStagedMetadataViewReader
+}
+
+func (s *syncStagedMetadataViewStore) View(key []byte, fn func([]byte) error) error {
+	return s.view.View(key, fn)
+}
+
+func (s *syncStagedMetadataViewStore) IsKeyNotFound(err error) bool {
+	return s.view.IsKeyNotFound(err)
+}
+
+func (s *syncStagedMetadataViewStore) Has(key []byte) (bool, error) {
+	return s.view.Has(key)
+}
+
+func (s *syncStagedMetadataViewStore) Get(key []byte) ([]byte, error) {
+	return s.view.Get(key)
 }
 
 func (db *countingBatchStore) Put(key []byte, value []byte) error {

@@ -15,6 +15,7 @@ import (
 
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/internal/ratelimit"
+	"github.com/tronprotocol/go-tron/internal/rpc"
 )
 
 const (
@@ -26,14 +27,28 @@ const (
 	defaultHTTPReadTimeout       = 30 * time.Second
 	defaultHTTPWriteTimeout      = 60 * time.Second
 	defaultHTTPIdleTimeout       = 120 * time.Second
+
+	// DefaultHTTPWriteTimeout is the default write timeout for the TRON HTTP API server.
+	DefaultHTTPWriteTimeout = defaultHTTPWriteTimeout
 )
 
 var log = gtronlog.NewModule("api/http")
 
 // ServerOptions configures optional HTTP API server behavior.
 type ServerOptions struct {
-	RateLimiter    *ratelimit.Manager
-	MaxRequestSize int // <= 0 uses DefaultMaxRequestSize
+	Addr               string        // optional bind host (empty binds all interfaces, e.g. ":8090")
+	RateLimiter        *ratelimit.Manager
+	MaxRequestSize     int           // <= 0 uses DefaultMaxRequestSize
+	CORSAllowedOrigins []string      // empty disables CORS headers/preflight
+	WriteTimeout       time.Duration // <= 0 uses DefaultHTTPWriteTimeout
+}
+
+func formatBindAddr(addr string, port int) string {
+	host := strings.TrimSpace(addr)
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 type Server struct {
@@ -63,13 +78,20 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 	if opts.RateLimiter.Enabled() {
 		inner = opts.RateLimiter.HTTPMiddleware(inner)
 	}
+	// Run CORS INSIDE request-size/chunk-boundary tracking (so chunked OPTIONS
+	// preflights still claim and retire their connection-level chunk tracking
+	// slot on persistent keep-alive connections) and BEFORE servlet rate limiting.
+	corsMatcher := rpc.NewCORSOriginMatcher(opts.CORSAllowedOrigins)
+	inner = rpc.NewCORSMiddleware(opts.CORSAllowedOrigins, inner)
+
 	// Mirror java-tron HttpService.java:113-122 + RequestSizeLimitHandler.java:29-53:
 	// enforce known Content-Length > maxReqBytes OUTSIDE servlet-level rate limiting
 	// (rejecting oversized fixed-length requests with Jetty's HTML 413 without consuming
 	// or blocking on rate-limiter permits), and install the chunked/streaming body size
-	// interceptor before dispatching through the rate limiter to the servlet.
+	// interceptor before dispatching through CORS and the rate limiter to the servlet.
 	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.ContentLength > maxReqBytes {
+			corsMatcher.ApplyHeaders(w, r)
 			w.Header().Set("Content-Type", "text/html;charset=iso-8859-1")
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
 			_, _ = io.WriteString(w, "<h1>Bad Message 413</h1><pre>reason: Payload Too Large</pre>")
@@ -96,27 +118,28 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 		// drained so keep-alive connections remain reusable, while bodies > 4 KiB force close
 		// rather than letting net/http silently drain up to 256 KiB.
 		if r.Method == http.MethodOptions && r.RequestURI == "*" {
-			const maxOptionsBodyBytes = 4096
-			if r.Body != nil {
-				if _, err := io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, maxOptionsBodyBytes)); err != nil {
-					w.Header().Set("Connection", "close")
-				}
-			}
+			rpc.DrainBoundedOptionsBody(w, r)
 			w.Header().Set("Content-Length", "0")
 			w.WriteHeader(http.StatusOK)
 			return
 		}
 		inner.ServeHTTP(w, r)
 	})
+	handler = httpMetricsMiddleware(nil, handler)
+
+	writeTimeout := opts.WriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = defaultHTTPWriteTimeout
+	}
 
 	return &Server{
 		httpServer: &http.Server{
-			Addr:                         fmt.Sprintf(":%d", port),
+			Addr:                         formatBindAddr(opts.Addr, port),
 			Handler:                      handler,
 			DisableGeneralOptionsHandler: true,
 			ReadHeaderTimeout:            defaultHTTPReadHeaderTimeout,
 			ReadTimeout:                  defaultHTTPReadTimeout,
-			WriteTimeout:                 defaultHTTPWriteTimeout,
+			WriteTimeout:                 writeTimeout,
 			IdleTimeout:                  defaultHTTPIdleTimeout,
 			ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 				if cc, ok := c.(*chunkBoundaryConn); ok {

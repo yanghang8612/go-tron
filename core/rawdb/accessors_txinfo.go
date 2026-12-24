@@ -13,6 +13,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // ancientTxInfos names the freezer table holding marshalled
@@ -470,11 +471,40 @@ func WriteCompactTransactionInfosByBlock(db ethdb.KeyValueWriter, blockNum uint6
 	return writeTransactionInfosByBlock(db, blockNum, compact, blockTimestamp)
 }
 
+var transactionInfoCompactFieldLayoutOK = verifyTransactionInfoCompactFieldLayout()
+
+func verifyTransactionInfoCompactFieldLayout() bool {
+	fields := (&corepb.TransactionInfo{}).ProtoReflect().Descriptor().Fields()
+	expected := []protoreflect.FieldNumber{
+		1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+		14, 15, 16, 17, 18, 19, 20, 21, 22,
+		25, 26, 27, 28, 29,
+	}
+	if fields.Len() != len(expected) {
+		return false
+	}
+	for _, num := range expected {
+		if fields.ByNumber(num) == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// compactTransactionInfosByBlock builds transient read-only TransactionInfo
+// views with Id, BlockNumber, and BlockTimeStamp cleared for immediate
+// protobuf marshaling. The input slice and its messages are never modified;
+// returned entries may alias nested slices/submessages of infos and must only
+// be read (never mutated).
 func compactTransactionInfosByBlock(blockNum uint64, infos []*corepb.TransactionInfo, context string) ([]*corepb.TransactionInfo, int64, error) {
 	if err := validateTransactionInfosForKey(blockNum, infos, context); err != nil {
 		return nil, 0, err
 	}
 	compact := make([]*corepb.TransactionInfo, len(infos))
+	var shallowBuf []corepb.TransactionInfo
+	if transactionInfoCompactFieldLayoutOK && len(infos) > 0 {
+		shallowBuf = make([]corepb.TransactionInfo, len(infos))
+	}
 	var blockTimestamp int64
 	for i, info := range infos {
 		if info.BlockTimeStamp != 0 {
@@ -482,6 +512,34 @@ func compactTransactionInfosByBlock(blockNum uint64, infos []*corepb.Transaction
 				return nil, 0, fmt.Errorf("rawdb: transaction info block timestamp %d at block %d index %d during %s does not match timestamp %d", info.BlockTimeStamp, blockNum, i, context, blockTimestamp)
 			}
 			blockTimestamp = info.BlockTimeStamp
+		}
+		if shallowBuf != nil && len(info.ProtoReflect().GetUnknown()) == 0 {
+			dst := &shallowBuf[i]
+			*dst = corepb.TransactionInfo{
+				Fee:                           info.Fee,
+				ContractResult:                info.ContractResult,
+				ContractAddress:               info.ContractAddress,
+				Receipt:                       info.Receipt,
+				Log:                           info.Log,
+				Result:                        info.Result,
+				ResMessage:                    info.ResMessage,
+				AssetIssueID:                  info.AssetIssueID,
+				WithdrawAmount:                info.WithdrawAmount,
+				UnfreezeAmount:                info.UnfreezeAmount,
+				InternalTransactions:          info.InternalTransactions,
+				ExchangeReceivedAmount:        info.ExchangeReceivedAmount,
+				ExchangeInjectAnotherAmount:   info.ExchangeInjectAnotherAmount,
+				ExchangeWithdrawAnotherAmount: info.ExchangeWithdrawAnotherAmount,
+				ExchangeId:                    info.ExchangeId,
+				ShieldedTransactionFee:        info.ShieldedTransactionFee,
+				OrderId:                       info.OrderId,
+				OrderDetails:                  info.OrderDetails,
+				PackingFee:                    info.PackingFee,
+				WithdrawExpireAmount:          info.WithdrawExpireAmount,
+				CancelUnfreezeV2Amount:        info.CancelUnfreezeV2Amount,
+			}
+			compact[i] = dst
+			continue
 		}
 		cloned := proto.Clone(info).(*corepb.TransactionInfo)
 		cloned.Id = nil
