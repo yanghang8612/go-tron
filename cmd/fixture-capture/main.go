@@ -8,15 +8,14 @@
 // Usage (POC):
 //
 //	fixture-capture \
-//	    --http=http://3.12.206.71:8088 \
-//	    --socks5=127.0.0.1:1088 \
+//	    --http=http://127.0.0.1:8088 \
 //	    --range=range-maintenance \
 //	    --start-auto-buffer=10 \
 //	    --count=5 \
 //	    --closure-witnesses \
 //	    --out=test/fixtures/mainnet-blocks
 //
-// See docs/dev/conformance-harness.md (Capture protocol).
+// See docs/compatibility/conformance-harness.md (Capture protocol).
 
 package main
 
@@ -31,7 +30,7 @@ import (
 func main() {
 	log.SetupCLI()
 	httpURL := flag.String("http", "", "java-tron HTTP base URL, e.g. http://1.2.3.4:8088")
-	socks5 := flag.String("socks5", "", "optional SOCKS5 proxy host:port (e.g. 127.0.0.1:1088)")
+	socks5 := flag.String("socks5", "", "optional SOCKS5 proxy host:port (e.g. 127.0.0.1:1080)")
 	rangeName := flag.String("range", "", "range name, e.g. range-maintenance")
 	startAuto := flag.Int("start-auto-buffer", 10, "when --start unset: start = head + buffer")
 	startExplicit := flag.Uint64("start", 0, "explicit start block (overrides --start-auto-buffer)")

@@ -13,8 +13,8 @@ import (
 )
 
 // TestMainnetLiveExecStartFlagsRemainAccepted pins every CLI flag passed by
-// java-tron-statistics's live zz-memory-budget-20260918.conf drop-in so
-// gtron-deploy.timer can never fail startup with "flag provided but not defined".
+// a production mainnet systemd drop-in (e.g. zz-memory-budget-20260918.conf)
+// so automated deploy timers never fail startup with "flag provided but not defined".
 func TestMainnetLiveExecStartFlagsRemainAccepted(t *testing.T) {
 	ctx := storedReplayTestContext(t,
 		"--history.reference-container=false",
@@ -31,7 +31,7 @@ func TestMainnetLiveExecStartFlagsRemainAccepted(t *testing.T) {
 		"--sync.import-batch", "64",
 		"--p2p.port", "18890",
 		"--discover.port", "18890",
-		"--external.ip", "3.12.206.71",
+		"--external.ip", "203.0.113.10",
 		"--http.port", "8090",
 		"--jsonrpc.port", "8545",
 		"--grpc.port", "50051",

@@ -617,8 +617,8 @@ func TestOnePassPublishesFreshSyncDirectlyToV2(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, table := range stats.Tables {
-		if table.Head != 8 || table.HiddenTail != 0 || table.VisibleSize != 0 || table.V2Size == 0 {
-			t.Fatalf("direct V2 table stats=%+v, want head=8 and non-empty V2", table)
+		if table.Head != 8 || table.HiddenTail != 0 || table.V2Size == 0 || table.VisibleSize != table.V2Size {
+			t.Fatalf("direct V2 table stats=%+v, want head=8 and VisibleSize==V2Size>0", table)
 		}
 	}
 	for number := uint64(0); number < 8; number++ {
@@ -2995,5 +2995,44 @@ func TestDefault_AppliesNonZero(t *testing.T) {
 	// Enabled is intentionally left at the caller's value (zero = false).
 	if z.Enabled {
 		t.Fatalf("applyDefaults set Enabled=true from zero")
+	}
+}
+
+// TestRunnerOnePass_V2ErrorsMetric verifies that real V2 OnePass failures
+// increment Snapshot().V2Errors and publish to the chain/freezer/.../v2/errors
+// gauge (backing GtronFreezerV2Errors), while shutdown cancellation does not.
+func TestRunnerOnePass_V2ErrorsMetric(t *testing.T) {
+	t.Parallel()
+	chain := newFakeChain()
+	// Set solidified (200) > MarginBlocks (128), but intentionally omit block #0
+	// from the chain so OnePass hits a real missing-block error.
+	chain.solidified = 200
+	f := wrapFreezer(newFreezer(t))
+	cfg := Default()
+	cfg.Enabled = true
+	cfg.V2Enabled = true
+	cfg.DirectV2 = false
+	cfg.MetricsNamespace = "test/freezer_v2_errors_metric/"
+	t.Cleanup(func() { unregisterRunnerMetricNamespace(cfg.MetricsNamespace) })
+
+	r := New(chain, f, cfg)
+	if _, err := r.OnePass(); err == nil {
+		t.Fatal("expected OnePass to fail when block 0 is missing")
+	}
+	if got := r.Snapshot().V2Errors; got != 1 {
+		t.Fatalf("Snapshot().V2Errors = %d, want 1", got)
+	}
+	if got := runnerGaugeValue(t, cfg.MetricsNamespace+"v2/errors"); got != 1 {
+		t.Fatalf("gauge %sv2/errors = %d, want 1", cfg.MetricsNamespace, got)
+	}
+
+	// Shutdown cancellation (errRunnerStopping) must not increment V2Errors.
+	close(r.quit)
+	r.pauseCancel()
+	if _, err := r.OnePass(); !errors.Is(err, errRunnerStopping) {
+		t.Fatalf("stopped OnePass err = %v, want errRunnerStopping", err)
+	}
+	if got := r.Snapshot().V2Errors; got != 1 {
+		t.Fatalf("Snapshot().V2Errors after stop = %d, want 1", got)
 	}
 }

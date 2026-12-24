@@ -14,8 +14,8 @@ import (
 // wallet/getaccount response captured from mainnet. Skipped when the cached
 // payload is missing — capture it once via:
 //
-//	curl -sS -x socks5h://127.0.0.1:1088 -X POST \
-//	    http://3.12.206.71:8088/wallet/getaccount \
+//	curl -sS -X POST \
+//	    http://127.0.0.1:8088/wallet/getaccount \
 //	    -d '{"address":"4170df4a99c7e3e249b290b43e11eb2368afd59899"}' > /tmp/sr_account.json
 func TestUnmarshalTronJSON_RealMainnetSR(t *testing.T) {
 	body, err := os.ReadFile("/tmp/sr_account.json")
@@ -66,8 +66,8 @@ func TestUnmarshalTronJSON_RealMainnetSR(t *testing.T) {
 // + Any path against a real wallet/getblockbynum response. Skipped when the
 // cached payload is missing — capture once via:
 //
-//	curl -sS -x socks5h://127.0.0.1:1088 -X POST \
-//	    http://3.12.206.71:8088/wallet/getblockbynum \
+//	curl -sS -X POST \
+//	    http://127.0.0.1:8088/wallet/getblockbynum \
 //	    -d '{"num":82495317}' > /tmp/sr_block.json
 func TestUnmarshalTronJSON_RealMainnetBlock(t *testing.T) {
 	body, err := os.ReadFile("/tmp/sr_block.json")

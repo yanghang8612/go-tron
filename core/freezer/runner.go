@@ -1928,9 +1928,22 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 	}
 	start := time.Now()
 	stageAdvanced := false
+	txIndexErrsBefore := r.txIndexErrors.Load()
+	blockExpiryErrsBefore := r.blockExpiryErrors.Load()
 	defer func() {
 		if errors.Is(err, errRunnerStopping) {
 			return
+		}
+		if err != nil {
+			if r.cfg.V2Enabled &&
+				!(errors.Is(err, context.Canceled) && r.pauseCtx.Err() != nil) &&
+				r.txIndexErrors.Load() == txIndexErrsBefore &&
+				r.blockExpiryErrors.Load() == blockExpiryErrsBefore {
+				r.lastV2MaintenanceError.Store(time.Now().UnixNano())
+				r.v2Errors.Add(1)
+			}
+		} else if frozen > 0 {
+			r.lastV2MaintenanceError.Store(0)
 		}
 		r.lastPassUnixNano.Store(start.UnixNano())
 		r.lastPassDuration.Store(int64(time.Since(start)))
