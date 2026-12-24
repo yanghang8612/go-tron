@@ -233,22 +233,11 @@ func TestDelegationPagesHistoryBytesBoundedAndAsOf(t *testing.T) {
 	}
 }
 
-func TestDelegationPagesGenericPageInvalidationAndDependencies(t *testing.T) {
+func TestDelegationPagesGenericPageInvalidation(t *testing.T) {
 	s, from, to := delegationCacheFixture(t)
 	key := rawdb.DrAccountIndexLegacyPageStateKey(from, false, 0)
-	recorder := new(TransactionAccessRecorder)
-	s.SetTransactionAccessRecorder(recorder)
 	if err := s.WriteDrAccountIndexLegacyDelegate(from, to); err != nil {
 		t.Fatal(err)
-	}
-	found := false
-	for _, read := range recorder.CaptureReadSet().Reads {
-		if read.Key.Kind == TransactionAccessAccountKV && read.Key.LogicalKey == string(key) && read.Mode&TransactionAccessRead != 0 {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("cache hit omitted page dependency")
 	}
 	page, err := statecodec.MarshalDelegationPage([][]byte{[]byte("replacement")})
 	if err != nil {

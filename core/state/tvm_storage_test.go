@@ -134,24 +134,6 @@ func TestLegacyStoragePhysicalOverlayWinsOverCleanLogicalCache(t *testing.T) {
 	}
 }
 
-func TestLegacyStorageRejectsMixedTransactionWriteFamilies(t *testing.T) {
-	addr := testAddr(1)
-	slot := tcommon.Hash{31: 5}
-	row := LegacyStorageRowKey(addr, slot, nil)
-	value := tcommon.Hash{31: 7}
-	writes := TransactionWriteSet{
-		{Kind: TransactionAccessStorage, Address: addr, StorageKey: slot}: {
-			Exists: true, Value: value[:],
-		},
-		{Kind: TransactionAccessAccountKV, Address: addr, KVDomain: kvdomains.ContractStorage, LogicalKey: string(row[:])}: {
-			Exists: true, Value: value[:],
-		},
-	}
-	if err := validateTransactionWritePhysicalAliases(writes); err == nil {
-		t.Fatal("mixed writes to the same storage row were accepted")
-	}
-}
-
 func TestReadLegacyTVMStorageRowBeforeImages(t *testing.T) {
 	s := newTestStateDB(t)
 	addr := testAddr(0x55)
@@ -561,45 +543,20 @@ func TestWriteLegacyTVMStorageRowOCCReadSetAndOverrideParity(t *testing.T) {
 		t.Fatalf("warm present keyA = (%x, ex=%v, err=%v)", v, ex, err)
 	}
 
-	assertNoCoarseAccountRead := func(name string, fn func() error) {
-		t.Helper()
+	// Verify write and delete paths succeed cleanly over warmed caches.
+	for name, fn := range map[string]func() error{
+		"write-absent-before-nil":  func() error { return s.WriteLegacyTVMStorageRow(addr, keyB, valB, nil) },
+		"write-present-with-before": func() error { return s.WriteLegacyTVMStorageRow(addr, keyA, valB, valA[:]) },
+		"delete-present-before-nil": func() error { return s.WriteLegacyTVMStorageRow(addr, keyA, tcommon.Hash{}, nil) },
+		"delete-absent-before-nil":  func() error { return s.WriteLegacyTVMStorageRow(addr, keyB, tcommon.Hash{}, nil) },
+	} {
 		snap := s.Snapshot()
-		var rec TransactionAccessRecorder
-		rec.Reset(8)
-		s.SetTransactionAccessRecorder(&rec)
 		err := fn()
-		s.SetTransactionAccessRecorder(nil)
 		s.RevertToSnapshot(snap)
 		if err != nil {
 			t.Fatalf("%s: unexpected err: %v", name, err)
 		}
-		reads := rec.CaptureReadSet()
-		sawExistence := false
-		for _, r := range reads.Reads {
-			if r.Key.Kind == TransactionAccessAccount && r.Key.Address == addr {
-				t.Fatalf("%s: recorded coarse TransactionAccessAccount barrier instead of narrow existence dependency", name)
-			}
-			if r.Key.Kind == TransactionAccessAccountField && r.Key.Address == addr && r.Key.AccountField == TransactionAccountFieldExistence {
-				sawExistence = true
-			}
-		}
-		if !sawExistence {
-			t.Fatalf("%s: missing narrow TransactionAccountFieldExistence read dependency", name)
-		}
 	}
-
-	assertNoCoarseAccountRead("write-absent-before-nil", func() error {
-		return s.WriteLegacyTVMStorageRow(addr, keyB, valB, nil)
-	})
-	assertNoCoarseAccountRead("write-present-with-before", func() error {
-		return s.WriteLegacyTVMStorageRow(addr, keyA, valB, valA[:])
-	})
-	assertNoCoarseAccountRead("delete-present-before-nil", func() error {
-		return s.WriteLegacyTVMStorageRow(addr, keyA, tcommon.Hash{}, nil)
-	})
-	assertNoCoarseAccountRead("delete-absent-before-nil", func() error {
-		return s.WriteLegacyTVMStorageRow(addr, keyB, tcommon.Hash{}, nil)
-	})
 
 	// ReplaceContractStorageForOverride clears durable keyA logically to 0;
 	// writing back the original durable value valA via WriteLegacyTVMStorageRow
@@ -743,17 +700,12 @@ func TestLegacyTVMStorageCommitterStickyErrorNotBypassed(t *testing.T) {
 	}
 
 	// Simulate sticky StateDB error set mid-execution: BeginLegacyTVMStorageCommit
-	// must not probe StateDB (or record OCC access), and WriteRow's fastNoOp must
-	// NEVER swallow s.Error().
+	// must not probe StateDB, and WriteRow's fastNoOp must NEVER swallow s.Error().
 	sentinel := errors.New("injected sticky state error")
 	s.setError(sentinel)
-	var rec TransactionAccessRecorder
-	rec.Reset(4)
-	s.SetTransactionAccessRecorder(&rec)
 	c := s.BeginLegacyTVMStorageCommit(addr, true)
-	s.SetTransactionAccessRecorder(nil)
-	if rec.Len() != 0 {
-		t.Fatalf("BeginLegacyTVMStorageCommit probed StateDB despite sticky error: rec.Len()=%d", rec.Len())
+	if c.obj != nil {
+		t.Fatalf("BeginLegacyTVMStorageCommit probed StateDB despite sticky error")
 	}
 	if err := c.WriteRow(phys, orig, orig, true, true, nil); !errors.Is(err, sentinel) {
 		t.Fatalf("WriteRow bypassed sticky error on fastNoOp: got %v, want %v", err, sentinel)

@@ -78,7 +78,7 @@ func (s *StateDB) ReadAccountNameIndex(accountName []byte) []byte {
 // a compatibility fallback for unit tests and legacy databases without the
 // index row.
 func (s *StateDB) BlackholeAddress() tcommon.Address {
-	if s.blackholeAddrCached && s.transactionAccess == nil && s.supportsExecutionReadCaches() {
+	if s.blackholeAddrCached && s.supportsExecutionReadCaches() {
 		return s.blackholeAddr
 	}
 	raw, ok, err := s.systemKVGetForDecoding(kvdomains.SystemAccountIndex, blackholeAccountNameIndexKey[:])
@@ -93,7 +93,7 @@ func (s *StateDB) BlackholeAddress() tcommon.Address {
 		s.recordStateError("decode blackhole account name index", fmt.Errorf("length %d, want %d", len(raw), tcommon.AddressLength))
 		cacheable = false
 	}
-	if cacheable && s.transactionAccess == nil && s.supportsExecutionReadCaches() {
+	if cacheable && s.supportsExecutionReadCaches() {
 		sysObj := s.stateObjects[tcommon.SystemAccountAddress]
 		dirtyBlackhole := false
 		if sysObj != nil && len(sysObj.kvDirty) > 0 {

@@ -266,7 +266,6 @@ func (s *StateDB) accountAuxValue(addr tcommon.Address, domain kvdomains.KVDomai
 			err = s.recordStateError(fmt.Sprintf("read account auxiliary state %s domain=%d key=%x", addr.Hex(), domain, key), err)
 		}
 	}()
-	s.recordAccountKVRead(addr, domain, key)
 	if isTRC10BalanceDomain(domain) {
 		obj := s.getStateObject(addr)
 		if obj == nil || obj.deleted {
@@ -279,16 +278,12 @@ func (s *StateDB) accountAuxValue(addr tcommon.Address, domain kvdomains.KVDomai
 			decoded, err := decodeAccountAuxInt64(entry.val)
 			return decoded, true, err
 		}
-		if s.transactionVersionedReader == nil {
-			if value, exists, cached := trc10PointValue(obj, domain, key); cached {
-				return value, exists, nil
-			}
+		if value, exists, cached := trc10PointValue(obj, domain, key); cached {
+			return value, exists, nil
 		}
 		if hasFreshAccountKVGeneration(obj) {
 			recordFreshAccountKVPointReadsAvoided(1)
-			if s.transactionVersionedReader == nil {
-				cacheTRC10PointValue(obj, domain, key, 0, false)
-			}
+			cacheTRC10PointValue(obj, domain, key, 0, false)
 			return 0, false, nil
 		}
 		value, exists, err := s.readAccountKVLatestForDecodingRecorded(addr, obj.accountKVGeneration, domain, key)
@@ -296,18 +291,14 @@ func (s *StateDB) accountAuxValue(addr tcommon.Address, domain kvdomains.KVDomai
 			return 0, false, err
 		}
 		if !exists {
-			if s.transactionVersionedReader == nil {
-				cacheTRC10PointValue(obj, domain, key, 0, false)
-			}
+			cacheTRC10PointValue(obj, domain, key, 0, false)
 			return 0, false, nil
 		}
 		decoded, err := decodeAccountAuxInt64(value)
 		if err != nil {
 			return 0, true, err
 		}
-		if s.transactionVersionedReader == nil {
-			cacheTRC10PointValue(obj, domain, key, decoded, true)
-		}
+		cacheTRC10PointValue(obj, domain, key, decoded, true)
 		return decoded, true, nil
 	}
 	raw, ok, err := s.getAccountKVForDecodingFromObjectRecorded(nil, addr, domain, key)
@@ -328,7 +319,7 @@ func (s *StateDB) setAccountAuxValue(addr tcommon.Address, domain kvdomains.KVDo
 		}
 	}()
 	encoded := encodeAccountAuxInt64(value)
-	if obj := s.stateObjects[addr]; s.transactionVersionedReader == nil && isTRC10BalanceDomain(domain) && obj != nil {
+	if obj := s.stateObjects[addr]; isTRC10BalanceDomain(domain) && obj != nil {
 		if previous, exists, cached := trc10PointValue(obj, domain, key); cached {
 			var previousEncoded []byte
 			if exists {
@@ -379,7 +370,7 @@ func (s *StateDB) setAccountAuxValueUnconditional(addr tcommon.Address, domain k
 }
 
 func (s *StateDB) materializeAccountAux(obj *stateObject) (err error) {
-	if obj == nil || obj.account == nil || (obj.accountMapsLoaded && s.transactionVersionedReader == nil) {
+	if obj == nil || obj.account == nil || obj.accountMapsLoaded {
 		return nil
 	}
 	defer func() {
@@ -403,9 +394,7 @@ func (s *StateDB) materializeAccountAux(obj *stateObject) (err error) {
 			return err
 		}
 	}
-	if s.transactionVersionedReader == nil {
-		obj.accountMapsLoaded = true
-	}
+	obj.accountMapsLoaded = true
 	return nil
 }
 

@@ -220,9 +220,7 @@ func (s *StateDB) clearLegacyDelegationCache() {
 }
 
 func (s *StateDB) legacyDelegationCacheFor(obj *stateObject) *legacyDelegationCache {
-	// A transaction-versioned reader can change the logical base independently
-	// of canonical KV writes. Its consumers use the uncached path exclusively.
-	if obj == nil || obj.deleted || s.transactionVersionedReader != nil {
+	if obj == nil || obj.deleted {
 		return nil
 	}
 	if obj.legacyDelegation == nil || obj.legacyDelegation.generation != obj.accountKVGeneration {
@@ -472,13 +470,11 @@ func legacyDelegationPagesContains(pages [][][]byte, set *legacyDelegationSet, p
 // bytes. A hit still records precisely the generic point/existence dependency.
 func (s *StateDB) loadLegacyDelegation(account []byte) (*legacyDelegationEntry, bool, error) {
 	key := rawdb.DrAccountIndexLegacyStateKey(account)
-	s.recordAccountKVRead(tcommon.SystemAccountAddress, kvdomains.SystemDelegation, key)
-	obj := s.getStateObjectForField(tcommon.SystemAccountAddress, TransactionAccountFieldExistence)
+	obj := s.getStateObject(tcommon.SystemAccountAddress)
 	cache := s.legacyDelegationCacheFor(obj)
 	if cache != nil {
 		if e := cache.get(string(key)); e != nil {
 			legacyDelegationHits.Inc(1)
-			s.recordLegacyDelegationPageReads(e)
 			return e, true, nil
 		}
 	}

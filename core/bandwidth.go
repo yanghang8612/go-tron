@@ -283,14 +283,6 @@ func consumeBandwidthWithResourceTimeAndSizes(statedb *state.StateDB, dynProps *
 			statedb.SetFreeNetUsage(sender, increaseGlobalUsageForDP(recoveredFreeUsage, txSize, dynProps))
 			statedb.SetLatestConsumeFreeTime(sender, resourceTime)
 			statedb.SetLatestOperationTime(sender, prevBlockTime)
-			dynProps.RecordPublicNetReservation(state.PublicNetReservation{
-				StartUsage:     publicUsage,
-				StartTime:      publicTime,
-				RecoveredUsage: recoveredPublicUsage,
-				ResourceTime:   resourceTime,
-				Delta:          txSize,
-				Limit:          publicLimit,
-			})
 			dynProps.SetPublicNetUsage(increaseGlobalUsageForDP(recoveredPublicUsage, txSize, dynProps))
 			dynProps.SetPublicNetTime(resourceTime)
 			return BandwidthResult{NetUsage: txSize}, nil

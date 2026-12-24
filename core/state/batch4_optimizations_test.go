@@ -462,31 +462,6 @@ func TestContractRuntimeCodeHashAndCommitClearsContractMeta(t *testing.T) {
 		t.Fatal("ContractRuntime unexpectedly populated obj.contractMeta")
 	}
 
-	// OCC parity on obj.contractRuntimeLoaded hit AND missing account.
-	var rec TransactionAccessRecorder
-	rec.Reset(8)
-	sdb.SetTransactionAccessRecorder(&rec)
-	_, _ = sdb.ContractRuntime(contract)
-	missingAddr := testAddr(0xa9)
-	_, _ = sdb.ContractRuntime(missingAddr)
-	sdb.SetTransactionAccessRecorder(nil)
-	reads := rec.CaptureReadSet()
-	sawMeta, sawKV, sawMissingMeta := false, false, false
-	for _, r := range reads.Reads {
-		if r.Key.Kind == TransactionAccessContractMetadata && r.Key.Address == contract {
-			sawMeta = true
-		}
-		if r.Key.Kind == TransactionAccessAccountKV && r.Key.Address == contract && r.Key.KVDomain == kvdomains.ContractMetadata {
-			sawKV = true
-		}
-		if r.Key.Kind == TransactionAccessContractMetadata && r.Key.Address == missingAddr {
-			sawMissingMeta = true
-		}
-	}
-	if !sawMeta || !sawKV || !sawMissingMeta {
-		t.Fatalf("OCC parity mismatch: sawMeta=%v sawKV=%v sawMissingMeta=%v", sawMeta, sawKV, sawMissingMeta)
-	}
-
 	// Simulate a one-off GetContract() call followed by a normal dirty mutation + Commit.
 	if loaded := sdb.GetContract(contract); loaded == nil {
 		t.Fatal("GetContract returned nil")

@@ -36,16 +36,7 @@ func (s *StateDB) materializeAccountVotes(obj *stateObject) (err error) {
 	if obj == nil || obj.account == nil {
 		return nil
 	}
-	if obj.accountVotesLoaded && s.transactionVersionedReader == nil {
-		// The decoded votes survive transaction boundaries and StateDB copies.
-		// Re-record every bounded slot, including absent ones, so a predecessor
-		// vote insertion, update, or namespace reset invalidates a cached read.
-		if s.transactionAccess != nil {
-			s.recordAccountFieldRead(obj.address, TransactionAccountFieldExistence)
-			for index := uint32(0); index < uint32(params.MaxVoteNumber); index++ {
-				s.recordAccountKVRead(obj.address, kvdomains.AccountVotesAux, s.accountUint32Key(index))
-			}
-		}
+	if obj.accountVotesLoaded {
 		return nil
 	}
 	defer func() {
@@ -80,9 +71,7 @@ func (s *StateDB) materializeAccountVotes(obj *stateObject) (err error) {
 	pb := obj.account.Proto()
 	clearAccountVotesProto(pb)
 	pb.Votes = append(pb.Votes, votes...)
-	if s.transactionVersionedReader == nil {
-		obj.accountVotesLoaded = true
-	}
+	obj.accountVotesLoaded = true
 	return nil
 }
 

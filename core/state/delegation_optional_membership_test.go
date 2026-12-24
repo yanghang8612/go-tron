@@ -105,24 +105,8 @@ func TestLegacyDelegationOptionalMembershipKeepsRepeatedReadsResident(t *testing
 		}
 	}
 
-	recorder := new(TransactionAccessRecorder)
-	recorder.Reset(4096)
-	s.SetTransactionAccessRecorder(recorder)
 	if _, _, err := s.loadLegacyDelegation(f.from); err != nil {
 		t.Fatal(err)
-	}
-	dependencies := 0
-	recorder.Visit(func(key TransactionAccessKey, mode TransactionAccessMode) bool {
-		if mode&TransactionAccessRead != 0 && key.Kind == TransactionAccessAccountKV && key.KVDomain == kvdomains.SystemDelegation {
-			if account, ok := rawdb.DrAccountIndexLegacyPageAccount([]byte(key.LogicalKey)); ok && bytes.Equal(account, f.from) {
-				dependencies++
-			}
-		}
-		return true
-	})
-	s.SetTransactionAccessRecorder(nil)
-	if dependencies != len(entry.pages.from)+len(entry.pages.to) {
-		t.Fatalf("map-free hit omitted page dependencies: %d", dependencies)
 	}
 	copied, err := s.Copy()
 	if err != nil {

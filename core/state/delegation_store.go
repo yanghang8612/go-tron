@@ -51,13 +51,13 @@ func (s *StateDB) writeSystemDelegation(key, value []byte) error {
 }
 
 func (s *StateDB) writeSystemDelegationWithPrev(key, value, prevValue []byte, prevExists, prevLoaded bool) error {
-	if !prevLoaded || s.transactionVersionedReader != nil {
+	if !prevLoaded {
 		return s.SetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemDelegation, key, value)
 	}
 	if err := s.Error(); err != nil {
 		return err
 	}
-	obj := s.getOrCreateAccountForField(tcommon.SystemAccountAddress, TransactionAccountFieldExistence)
+	obj := s.getOrCreateAccount(tcommon.SystemAccountAddress)
 	if obj == nil {
 		if err := s.Error(); err != nil {
 			return err
@@ -72,7 +72,7 @@ func (s *StateDB) deleteSystemDelegation(key []byte) error {
 }
 
 func (s *StateDB) deleteSystemDelegationWithPrev(key, prevValue []byte, prevExists, prevLoaded bool) error {
-	if !prevLoaded || s.transactionVersionedReader != nil {
+	if !prevLoaded {
 		return s.DeleteAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemDelegation, key)
 	}
 	if err := s.Error(); err != nil {
@@ -169,7 +169,7 @@ func (s *StateDB) ReadDelegatedResourceV2WithPrev(from, to tcommon.Address, lock
 		return nil, nil, false, false
 	}
 	if !ok {
-		return nil, nil, false, s.transactionVersionedReader == nil
+		return nil, nil, false, true
 	}
 	if len(data) == 0 {
 		s.recordStateError(fmt.Sprintf("decode delegated resource key=%x", key), fmt.Errorf("empty value"))
@@ -180,11 +180,9 @@ func (s *StateDB) ReadDelegatedResourceV2WithPrev(from, to tcommon.Address, lock
 		s.recordStateError(fmt.Sprintf("decode delegated resource key=%x", key), err)
 		return nil, nil, false, false
 	}
-	if s.transactionVersionedReader == nil {
-		prev = bytes.Clone(data)
-		prevExists = true
-		prevLoaded = true
-	}
+	prev = bytes.Clone(data)
+	prevExists = true
+	prevLoaded = true
 	return dr, prev, prevExists, prevLoaded
 }
 
@@ -284,10 +282,7 @@ func (s *StateDB) UnlockExpiredDelegatedResourceWithPreloaded(
 		lockPrevExists bool
 		lockPrevLoaded bool
 	)
-	if preLockedLoaded && s.transactionVersionedReader == nil {
-		if s.transactionAccess != nil {
-			s.recordAccountKVRead(tcommon.SystemAccountAddress, kvdomains.SystemDelegation, rawdb.AppendDelegatedResourceV2StateKey(s.delegKeyScratch[:0], from, to, true))
-		}
+	if preLockedLoaded {
 		lockResource = preLocked
 		lockPrev = preLockedPrev
 		lockPrevExists = preLockedPrevExists
@@ -296,13 +291,13 @@ func (s *StateDB) UnlockExpiredDelegatedResourceWithPreloaded(
 		lockResource, lockPrev, lockPrevExists, lockPrevLoaded = s.ReadDelegatedResourceV2WithPrev(from, to, true)
 	}
 	if lockResource == nil {
-		if preUnlockedLoaded && s.transactionVersionedReader == nil {
+		if preUnlockedLoaded {
 			return preUnlocked, preUnlockedPrev, preUnlockedPrevExists, preUnlockedPrevLoaded, nil, true, nil
 		}
 		return nil, nil, false, false, nil, false, nil
 	}
 	if lockResource.ExpireTimeForEnergy >= now && lockResource.ExpireTimeForBandwidth >= now {
-		if preUnlockedLoaded && s.transactionVersionedReader == nil {
+		if preUnlockedLoaded {
 			return preUnlocked, preUnlockedPrev, preUnlockedPrevExists, preUnlockedPrevLoaded, lockResource, true, nil
 		}
 		return nil, nil, false, false, lockResource, false, nil
@@ -314,10 +309,7 @@ func (s *StateDB) UnlockExpiredDelegatedResourceWithPreloaded(
 		unlockPrevExists bool
 		unlockPrevLoaded bool
 	)
-	if preUnlockedLoaded && s.transactionVersionedReader == nil {
-		if s.transactionAccess != nil {
-			s.recordAccountKVRead(tcommon.SystemAccountAddress, kvdomains.SystemDelegation, rawdb.AppendDelegatedResourceV2StateKey(s.delegKeyScratch[:0], from, to, false))
-		}
+	if preUnlockedLoaded {
 		unlockResource = preUnlocked
 		unlockPrev = preUnlockedPrev
 		unlockPrevExists = preUnlockedPrevExists

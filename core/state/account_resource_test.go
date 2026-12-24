@@ -290,34 +290,24 @@ func TestCanonicalBandwidthPointReadsAvoidPrefixScanAndIndex1Probe(t *testing.T)
 	}
 	store := &frozenBandwidthPointReadStore{Database: sdb.db.DiskDB()}
 	reopened.SetAccountKVIndexStore(store)
-	var rec TransactionAccessRecorder
-	rec.Reset(8)
-	reopened.SetTransactionAccessRecorder(&rec)
 
 	ref := reopened.AccountDelegationResourceReference(addr, corepb.ResourceCode_BANDWIDTH)
-	reopened.SetTransactionAccessRecorder(nil)
 	if ref == nil || ref.TotalFrozenBandwidth() != 77 || reopened.GetFrozenV2Amount(addr, corepb.ResourceCode_BANDWIDTH) != 23 {
 		t.Fatalf("delegation reference = %+v (v2=%d), want V1=77 V2=23", ref, reopened.GetFrozenV2Amount(addr, corepb.ResourceCode_BANDWIDTH))
 	}
 	if store.iteratorCalls != 0 {
 		t.Fatalf("delegation reference opened %d iterators, want 0", store.iteratorCalls)
 	}
-	if rec.Unsupported() {
-		t.Fatal("delegation reference marked access recorder unsupported")
-	}
 
-	// 2. GetAccountFrozenBandwidth must also probe only index 0 (no index-1 key).
+	// 2. GetAccountFrozenBandwidth must also open 0 iterators.
 	reopened, err = New(root, sdb.db)
 	if err != nil {
 		t.Fatal(err)
 	}
 	store = &frozenBandwidthPointReadStore{Database: sdb.db.DiskDB()}
 	reopened.SetAccountKVIndexStore(store)
-	rec.Reset(8)
-	reopened.SetTransactionAccessRecorder(&rec)
 
 	frozen, err := reopened.GetAccountFrozenBandwidth(addr)
-	reopened.SetTransactionAccessRecorder(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,17 +316,6 @@ func TestCanonicalBandwidthPointReadsAvoidPrefixScanAndIndex1Probe(t *testing.T)
 	}
 	if store.iteratorCalls != 0 {
 		t.Fatalf("GetAccountFrozenBandwidth opened %d iterators, want 0", store.iteratorCalls)
-	}
-	index1Key := TransactionAccessKey{
-		Kind:       TransactionAccessAccountKV,
-		Address:    addr,
-		KVDomain:   kvdomains.AccountFrozenBandwidthAux,
-		LogicalKey: string(accountFrozenBandwidthKey(1)),
-	}
-	for _, r := range rec.CaptureReadSet().Reads {
-		if r.Key == index1Key {
-			t.Fatalf("GetAccountFrozenBandwidth unexpectedly probed index 1: %+v", r.Key)
-		}
 	}
 }
 

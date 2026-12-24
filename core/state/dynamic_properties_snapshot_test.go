@@ -21,7 +21,6 @@ func TestDynamicPropertiesCopyFieldPolicy(t *testing.T) {
 		"hashDirty":             "copy",
 		"slotVals":              "copy",
 		"slotSynced":            "copy",
-		"transactionAccess":     "reset-recorder",
 		"journal":               "reset-history",
 		"snapshots":             "reset-history",
 		"lazyLoader":            "reset-lazy",
@@ -225,12 +224,10 @@ func TestDynamicPropertiesCopyIsIndependentAndLazilyMutable(t *testing.T) {
 	dp.Set("copy_journal_int", 7)
 	dp.SetString("copy_journal_string", "seven")
 	dp.SetLatestBlockHeaderHash(common.Hash{0x22})
-	var recorder TransactionAccessRecorder
-	dp.SetTransactionAccessRecorder(&recorder)
 	cp := dp.Copy()
-	if cp.transactionAccess != nil || len(cp.journal) != 0 || len(cp.snapshots) != 0 {
-		t.Fatalf("copy retained recorder or rollback history: recorder=%p journal=%d snapshots=%d",
-			cp.transactionAccess, len(cp.journal), len(cp.snapshots))
+	if len(cp.journal) != 0 || len(cp.snapshots) != 0 {
+		t.Fatalf("copy retained rollback history: journal=%d snapshots=%d",
+			len(cp.journal), len(cp.snapshots))
 	}
 	if cp.latestBlockHeaderHash != (common.Hash{0x22}) || !cp.hashDirty {
 		t.Fatalf("copy hash state = %x dirty=%v, want 22/true", cp.latestBlockHeaderHash, cp.hashDirty)

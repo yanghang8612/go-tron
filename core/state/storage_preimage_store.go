@@ -845,7 +845,7 @@ func (s *StateDB) RecordContractStoragePreimage(addr tcommon.Address, physicalKe
 	}
 	obj := s.stateObjects[addr]
 	if obj == nil {
-		obj = s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+		obj = s.getStateObject(addr)
 	}
 	if obj == nil {
 		return

@@ -745,17 +745,6 @@ func TestNoOpScalarSettersAndEnergySettlementPreserveStateAndOCC(t *testing.T) {
 	if got := sdb.GetEnergyUsage(addr); got != 77 {
 		t.Fatalf("reverted EnergyUsage = %d, want 77", got)
 	}
-
-	// With an OCC recorder attached, even identical writes must record field writes.
-	var rec TransactionAccessRecorder
-	rec.Reset(8)
-	sdb.SetTransactionAccessRecorder(&rec)
-	sdb.SetLatestOperationTime(addr, 22)
-	sdb.SetTransactionAccessRecorder(nil)
-	_, hasFields := rec.AccountWriteCoverage(addr)
-	if !hasFields {
-		t.Fatal("expected OCC field write recorded for SetLatestOperationTime")
-	}
 }
 
 func TestJournalSlabMultiChunkResetAndRevert(t *testing.T) {

@@ -412,7 +412,7 @@ func TestCanonicalKVScopeReaderAndPendingAccounting(t *testing.T) {
 	}
 }
 
-func TestCanonicalPermissionObjectReuseReadSet(t *testing.T) {
+func TestCanonicalPermissionObjectReuse(t *testing.T) {
 	s := newTestStateDB(t)
 	addr := testAddr(0xa9)
 	s.CreateAccount(addr, corepb.AccountType_Normal)
@@ -424,23 +424,9 @@ func TestCanonicalPermissionObjectReuseReadSet(t *testing.T) {
 	}
 	check := func(want string) {
 		t.Helper()
-		var r TransactionAccessRecorder
-		r.Reset(8)
-		s.SetTransactionAccessRecorder(&r)
 		permission, err := s.AccountPermissionByID(addr, 0)
-		s.SetTransactionAccessRecorder(nil)
 		if err != nil || permission.GetPermissionName() != want {
 			t.Fatalf("permission %v/%v", permission, err)
-		}
-		reads := r.CaptureReadSet()
-		expected := map[TransactionAccessKey]bool{{Kind: TransactionAccessAccountField, Address: addr, AccountField: TransactionAccountFieldExistence}: true, {Kind: TransactionAccessAccountKVGeneration, Address: addr}: true, {Kind: TransactionAccessAccountKV, Address: addr, KVDomain: kvdomains.AccountPermissionAux, LogicalKey: string(accountOwnerPermissionKey)}: true}
-		if reads.Unsupported || len(reads.Reads) != len(expected) {
-			t.Fatalf("read set %+v", reads)
-		}
-		for _, read := range reads.Reads {
-			if !expected[read.Key] || read.Mode != TransactionAccessRead {
-				t.Fatalf("unexpected read %+v", read)
-			}
 		}
 	}
 	check("first")

@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
-	"github.com/tronprotocol/go-tron/core/state"
 )
 
 func TestLegacyStorageCommitUsesJavaOrderForResolvedRows(t *testing.T) {
@@ -422,55 +421,10 @@ func TestLegacyStorageBatchedCommitNoOpSkipAndOCCParity(t *testing.T) {
 		t.Fatalf("root commit err: %v", rootErr)
 	}
 	if got := tvm.StateDB.JournalMark(); got != markBefore {
-		t.Fatalf("expected 0 journal entries for unchanged 1->2->1 writeback without OCC, got %d", got-markBefore)
-	}
-
-	// With an OCC recorder attached, the same 1 -> 2 -> 1 writeback MUST record
-	// the exact same access set as direct WriteLegacyTVMStorageRow (never taking
-	// fastNoOp).
-	recordAccess := func(useDirect bool) map[state.TransactionAccessKey]state.TransactionAccessMode {
-		var rec state.TransactionAccessRecorder
-		rec.Reset(8)
-		tvm.StateDB.SetTransactionAccessRecorder(&rec)
-		defer tvm.StateDB.SetTransactionAccessRecorder(nil)
-		if useDirect {
-			gotPhys, _, _, _, _, _, err := tvm.StateDB.ReadLegacyTVMStorageSlot(addr, slot)
-			if err != nil {
-				t.Fatalf("direct ReadLegacyTVMStorageSlot: %v", err)
-			}
-			prev := orig
-			if err := tvm.StateDB.WriteLegacyTVMStorageRow(addr, gotPhys, orig, prev[:]); err != nil {
-				t.Fatalf("direct WriteLegacyTVMStorageRow: %v", err)
-			}
-		} else {
-			finishOCC := tvm.enterLegacyStorageFrame(tvm.StateDB.Snapshot(), &rootErr)
-			_, _, _ = tvm.readLegacyStorage(addr, slot)
-			tvm.writeLegacyStorage(addr, slot, temp)
-			tvm.writeLegacyStorage(addr, slot, orig)
-			finishOCC()
-			if rootErr != nil {
-				t.Fatalf("OCC root commit err: %v", rootErr)
-			}
-		}
-		out := make(map[state.TransactionAccessKey]state.TransactionAccessMode)
-		rec.Visit(func(k state.TransactionAccessKey, m state.TransactionAccessMode) bool {
-			out[k] = m
-			return true
-		})
-		return out
-	}
-	gotOCC := recordAccess(false)
-	wantOCC := recordAccess(true)
-	if len(gotOCC) == 0 || len(gotOCC) != len(wantOCC) {
-		t.Fatalf("OCC access set diverged: got=%v want=%v", gotOCC, wantOCC)
-	}
-	for k, wantMode := range wantOCC {
-		if gotOCC[k] != wantMode {
-			t.Fatalf("OCC access mismatch for %+v: got=%v want=%v", k, gotOCC[k], wantMode)
-		}
+		t.Fatalf("expected 0 journal entries for unchanged 1->2->1 writeback, got %d", got-markBefore)
 	}
 	if gotVal, _, _, _, gotEx, err := tvm.StateDB.ReadLegacyTVMStorageRow(addr, slot, phys); err != nil || !gotEx || gotVal != orig {
-		t.Fatalf("post-OCC read = (%x, %v, %v), want %x", gotVal, gotEx, err, orig)
+		t.Fatalf("post-writeback read = (%x, %v, %v), want %x", gotVal, gotEx, err, orig)
 	}
 }
 

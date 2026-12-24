@@ -271,21 +271,6 @@ func TestShieldedBestCacheLifecycleAndInvalidation(t *testing.T) {
 		t.Fatal("Copy leaked shieldedBest cache")
 	}
 
-	// TransactionAccessRecorder disables fast path while attached.
-	var rec TransactionAccessRecorder
-	rec.Reset(4)
-	sdb.SetTransactionAccessRecorder(&rec)
-	if sdb.ShieldedCurrentMatchesBest() {
-		t.Fatal("fast path active while TransactionAccessRecorder attached")
-	}
-	if handled, err := sdb.ShieldedAdvanceUnchangedBest(12); err != nil || handled {
-		t.Fatalf("advance active while recorder attached: %v %v", handled, err)
-	}
-	sdb.SetTransactionAccessRecorder(nil)
-	if !sdb.ShieldedCurrentMatchesBest() {
-		t.Fatal("fast path did not resume after clearing recorder")
-	}
-
 	// Writing SystemShielded invalidates cache cleanly.
 	if err := sdb.WriteCurrentMerkleTree(&contractpb.IncrementalMerkleTree{}); err != nil {
 		t.Fatal(err)

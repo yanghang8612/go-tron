@@ -245,10 +245,6 @@ type DynamicProperties struct {
 	slotVals              [dpIntSlotCount]int64
 	slotSynced            bool
 
-	// transactionAccess is installed only while the canonical executor records
-	// one transaction's logical read/write set. Copies intentionally omit it.
-	transactionAccess *TransactionAccessRecorder
-
 	// journal stores only properties actually changed while a snapshot is
 	// active. Historical sync takes one block snapshot plus one nested snapshot
 	// per transaction; copying the entire ~130-key property map at every one of
@@ -386,7 +382,6 @@ func (dp *DynamicProperties) CopyInto(dst *DynamicProperties) *DynamicProperties
 	dst.hashDirty = dp.hashDirty
 	dst.slotVals = dp.slotVals
 	dst.slotSynced = dp.slotSynced
-	dst.transactionAccess = nil
 	dst.lazyLoader = nil
 	clear(dst.journal[:cap(dst.journal)])
 	dst.journal = dst.journal[:0]
@@ -864,9 +859,31 @@ func writeDerivedDynamicProperty(store derivedDynamicPropertyWriter, name string
 // Get returns the value for a key and whether it was found.
 func (dp *DynamicProperties) Get(key string) (int64, bool) {
 	dp.ensureLazyInt(key)
-	dp.recordDynamicAccess(TransactionAccessDynamicInt, key, TransactionAccessRead)
 	v, ok := dp.props[key]
 	return v, ok
+}
+
+func (dp *DynamicProperties) readInt(key string) int64 {
+	if dp == nil {
+		return 0
+	}
+	dp.ensureLazyInt(key)
+	return dp.props[key]
+}
+
+func (dp *DynamicProperties) readString(key string) string {
+	if dp == nil {
+		return ""
+	}
+	dp.ensureLazyString(key)
+	return dp.stringProps[key]
+}
+
+func (dp *DynamicProperties) addCommutativeInt(key string, delta int64) {
+	if dp == nil {
+		return
+	}
+	dp.Set(key, dp.readInt(key)+delta)
 }
 
 // DefaultDPInt64 returns the int64 default for a DynamicProperties key. The
@@ -891,7 +908,6 @@ func (dp *DynamicProperties) Set(key string, value int64) {
 	if dp.lazyLoader != nil {
 		dp.lazyLoader.markLoaded(key)
 	}
-	dp.recordDynamicAccess(TransactionAccessDynamicInt, key, TransactionAccessRead)
 	if current, ok := dp.props[key]; ok && current == value {
 		return
 	}
@@ -918,14 +934,12 @@ func (dp *DynamicProperties) Set(key string, value int64) {
 	dp.props[key] = value
 	dp.syncIntSlot(key, value)
 	dp.dirty[key] = struct{}{}
-	dp.recordDynamicAccess(TransactionAccessDynamicInt, key, TransactionAccessWrite)
 }
 
 // Keys returns every currently-known DP key (defaults plus anything Set()).
 // The result is unsorted; callers that need stability (e.g. the conformance
 // digest) must sort it themselves.
 func (dp *DynamicProperties) Keys() []string {
-	dp.recordAllDynamicReadsUnsupported()
 	out := make([]string, 0, len(dp.props))
 	for k := range dp.props {
 		out = append(out, k)
@@ -936,7 +950,6 @@ func (dp *DynamicProperties) Keys() []string {
 // StringKeys returns every currently-known string-typed DP key.
 // The result is unsorted; callers that need stability must sort it themselves.
 func (dp *DynamicProperties) StringKeys() []string {
-	dp.recordAllDynamicReadsUnsupported()
 	out := make([]string, 0, len(dp.stringProps))
 	for k := range dp.stringProps {
 		out = append(out, k)
@@ -1380,7 +1393,6 @@ func (dp *DynamicProperties) FreeNetLimit() int64 {
 }
 
 func (dp *DynamicProperties) LatestBlockHeaderHash() common.Hash {
-	dp.recordDynamicAccess(TransactionAccessDynamicHash, "latest_block_header_hash", TransactionAccessRead)
 	return dp.latestBlockHeaderHash
 }
 
@@ -1403,7 +1415,6 @@ func (dp *DynamicProperties) SetLatestSolidifiedBlockNum(n int64) {
 }
 
 func (dp *DynamicProperties) SetLatestBlockHeaderHash(h common.Hash) {
-	dp.recordDynamicAccess(TransactionAccessDynamicHash, "latest_block_header_hash", TransactionAccessRead)
 	if dp.latestBlockHeaderHash == h {
 		return
 	}
@@ -1419,7 +1430,6 @@ func (dp *DynamicProperties) SetLatestBlockHeaderHash(h common.Hash) {
 	}
 	dp.latestBlockHeaderHash = h
 	dp.hashDirty = true
-	dp.recordDynamicAccess(TransactionAccessDynamicHash, "latest_block_header_hash", TransactionAccessWrite)
 }
 
 // LatestProposalNum mirrors java-tron `DynamicPropertiesStore.LATEST_PROPOSAL_NUM`:
@@ -1540,7 +1550,6 @@ func (dp *DynamicProperties) ShieldedTransactionCreateAccountFee() int64 {
 
 // All returns a read-only copy of all dynamic properties.
 func (dp *DynamicProperties) All() map[string]int64 {
-	dp.recordAllDynamicReadsUnsupported()
 	result := make(map[string]int64, len(dp.props))
 	for k, v := range dp.props {
 		result[k] = v
@@ -2399,7 +2408,6 @@ func (dp *DynamicProperties) SetVersionNumber(v int64) {
 
 // GetString returns the value and existence flag for a string-typed DP key.
 func (dp *DynamicProperties) GetString(key string) (string, bool) {
-	dp.recordDynamicAccess(TransactionAccessDynamicString, key, TransactionAccessRead)
 	v, ok := dp.stringProps[key]
 	return v, ok
 }
@@ -2409,7 +2417,6 @@ func (dp *DynamicProperties) SetString(key string, value string) {
 	if dp.lazyLoader != nil {
 		dp.lazyLoader.markLoaded(key)
 	}
-	dp.recordDynamicAccess(TransactionAccessDynamicString, key, TransactionAccessRead)
 	if current, ok := dp.stringProps[key]; ok && current == value {
 		return
 	}
@@ -2435,7 +2442,6 @@ func (dp *DynamicProperties) SetString(key string, value string) {
 	}
 	dp.stringProps[key] = value
 	dp.stringDirty[key] = struct{}{}
-	dp.recordDynamicAccess(TransactionAccessDynamicString, key, TransactionAccessWrite)
 }
 
 // Price-history accessors.

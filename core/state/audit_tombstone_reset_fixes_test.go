@@ -294,53 +294,15 @@ func TestAuditFixes_DeletedAccountScalarGettersAndVersionedHydration(t *testing.
 		}
 	}
 
-	// Versioned reader supplying a live account over Copy()'s clean committed tombstone
-	// must hydrate as live (matching CopyBlockExecutionBase).
-	liveDB := ethrawdb.NewMemoryDatabase()
-	liveSDB, err := New(tcommon.Hash{}, NewDatabase(liveDB))
-	if err != nil {
-		t.Fatal(err)
-	}
-	liveSDB.CreateAccount(addr, corepb.AccountType_Normal)
-	liveSDB.AddBalance(addr, 999)
-	if _, err := liveSDB.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	envBytes, ok, err := rawdb.ReadStateAccountLatest(liveDB, addr)
-	if err != nil || !ok {
-		t.Fatalf("read live envelope: ok=%v err=%v", ok, err)
-	}
-	liveReader := testTransactionVersionedReader{
-		{Kind: TransactionAccessAccount, Address: addr}: {
-			{txIndex: 0, value: TransactionWriteValue{Exists: true, Value: envBytes}},
-		},
-	}
-	copied.SetTransactionVersionedValueReader(liveReader, 1)
-	if !copied.AccountExists(addr) {
-		t.Fatal("expected Copy() with live versioned reader to observe AccountExists=true over clean tombstone")
-	}
-	if got := copied.GetBalance(addr); got != 999 {
-		t.Fatalf("expected Copy() with live versioned reader GetBalance=999, got %d", got)
-	}
-	copied.SetTransactionVersionedValueReader(nil, 0)
-
-	// Versioned reader overriding only generation on a clean committed tombstone,
-	// followed by create+revert+unbind, must leave tombstone clean for SinglePassCommit.
-	genReader := testTransactionVersionedReader{
-		{Kind: TransactionAccessAccountKVGeneration, Address: addr}: {
-			{txIndex: 0, value: TransactionWriteValue{Exists: true, Value: rawdb.EncodeStateKVGenerationValue(2)}},
-		},
-	}
-	sdb.SetTransactionVersionedValueReader(genReader, 1)
+	// Clean committed tombstone + create + revert must leave tombstone clean for SinglePassCommit.
 	snap := sdb.Snapshot()
 	sdb.CreateAccount(addr, corepb.AccountType_Contract)
 	sdb.RevertToSnapshot(snap)
-	sdb.SetTransactionVersionedValueReader(nil, 0)
 	if _, inDirty := sdb.dirtyObjects[addr]; inDirty {
-		t.Fatal("expected clean tombstone absent from dirtyObjects after versioned generation override + revert + unbind")
+		t.Fatal("expected clean tombstone absent from dirtyObjects after create + revert")
 	}
 	if obj := sdb.stateObjects[addr]; obj != nil && obj.dirty {
-		t.Fatal("expected clean tombstone dirty=false after versioned generation override + revert + unbind")
+		t.Fatal("expected clean tombstone dirty=false after create + revert")
 	}
 	txRange := &rawdb.StateTxRange{BlockNum: 3, BlockHash: tcommon.HexToHash("0x03"), BeginTxNum: 12, EndTxNum: 13}
 	cfg := DefaultStateDomainChangePublicationConfig()
@@ -357,6 +319,6 @@ func TestAuditFixes_DeletedAccountScalarGettersAndVersionedHydration(t *testing.
 		t.Fatal(err)
 	}
 	if _, err := sdb.Commit(); err != nil {
-		t.Fatalf("SinglePassCommit after versioned generation override + revert + unbind failed: %v", err)
+		t.Fatalf("SinglePassCommit after create + revert failed: %v", err)
 	}
 }

@@ -286,7 +286,6 @@ func (s *StateDB) hasDirtySystemRewardCycleData() bool {
 // any guard fallback so callers compute directly from SnapshotReader.
 func (s *StateDB) OldRewardVISum(witness tcommon.Address, begin, end, currentCycle int64) (*big.Int, bool) {
 	if s == nil || s.oldRewardVICache == nil || s.Error() != nil ||
-		s.transactionVersionedReader != nil || s.transactionAccess != nil ||
 		begin < 0 || end <= begin || end > maxCachedOldRewardCycle ||
 		currentCycle <= end+1 ||
 		s.hasDirtySystemRewardCycleData() {
@@ -392,7 +391,6 @@ func sumCachedOldRewardDeltas(entry *oldRewardWitnessCycles, begin, end int64) *
 func (s *StateDB) OldRewardVisitPairs(witnesses []tcommon.Address, begin, end, currentCycle int64, visit func(cycle int64, witnessIdx int, totalReward, totalVote int64)) bool {
 	if s == nil || s.oldRewardVICache == nil || s.Error() != nil ||
 		len(witnesses) == 0 ||
-		s.transactionVersionedReader != nil || s.transactionAccess != nil ||
 		begin < 0 || end <= begin || end > maxCachedOldRewardCycle ||
 		currentCycle <= end ||
 		s.hasDirtySystemRewardCycleData() {
@@ -548,7 +546,6 @@ func (s *StateDB) OldRewardVisitPairs(witnesses []tcommon.Address, begin, end, c
 // writes exist. Callers must never mutate the returned *big.Int.
 func (s *StateDB) SettledWitnessVI(witness tcommon.Address, cycle, currentCycle int64) (*big.Int, bool) {
 	if s == nil || s.oldRewardVICache == nil || s.Error() != nil ||
-		s.transactionVersionedReader != nil || s.transactionAccess != nil ||
 		cycle < 0 || cycle >= maxCachedOldRewardCycle ||
 		currentCycle <= cycle+1 ||
 		s.hasDirtySystemRewardCycleData() {

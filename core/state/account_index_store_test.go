@@ -110,25 +110,6 @@ func TestBlackholeAddressCacheLifecycleAndInvalidation(t *testing.T) {
 		t.Fatalf("committed BlackholeAddress = %s cached=%v, want %s true", got.Hex(), sdb.blackholeAddrCached, custom1.Hex())
 	}
 
-	// OCC recorder must bypass cache and still record SystemAccountIndex read.
-	var rec TransactionAccessRecorder
-	rec.Reset(8)
-	sdb.SetTransactionAccessRecorder(&rec)
-	if got := sdb.BlackholeAddress(); got != custom1 {
-		t.Fatalf("OCC BlackholeAddress = %s, want %s", got.Hex(), custom1.Hex())
-	}
-	sdb.SetTransactionAccessRecorder(nil)
-	reads := rec.CaptureReadSet()
-	sawIndexRead := false
-	for _, r := range reads.Reads {
-		if r.Key.Kind == TransactionAccessAccountKV && r.Key.Address == tcommon.SystemAccountAddress && r.Key.KVDomain == kvdomains.SystemAccountIndex {
-			sawIndexRead = true
-		}
-	}
-	if !sawIndexRead {
-		t.Fatal("OCC BlackholeAddress must record SystemAccountIndex read dependency")
-	}
-
 	// Copy must NOT leak blackholeAddrCached.
 	cp, err := sdb.Copy()
 	if err != nil {

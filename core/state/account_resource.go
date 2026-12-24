@@ -35,11 +35,7 @@ func (s *StateDB) materializeAccountResource(obj *stateObject) (err error) {
 			err = s.recordStateError(fmt.Sprintf("materialize account resource %s", obj.address.Hex()), err)
 		}
 	}()
-	// State-object caches outlive one transaction. Re-emit the logical point
-	// dependency even when the protobuf row is already materialized so every
-	// transaction receives the same read set as a cold lookup.
-	s.recordAccountKVRead(obj.address, kvdomains.AccountResourceAux, accountResourceKey)
-	if obj.accountResourceLoaded && s.transactionVersionedReader == nil {
+	if obj.accountResourceLoaded {
 		return nil
 	}
 	pb := obj.account.Proto()
@@ -55,16 +51,14 @@ func (s *StateDB) materializeAccountResource(obj *stateObject) (err error) {
 		}
 		pb.AccountResource = resource
 	}
-	if !obj.accountResourceRawLoaded && s.transactionVersionedReader == nil {
+	if !obj.accountResourceRawLoaded {
 		if _, dirty := lookupKVEntry(obj.kvDirty, kvdomains.AccountResourceAux, accountResourceKey); !dirty {
 			obj.accountResourceRaw = bytes.Clone(value)
 			obj.accountResourceRawExists = exists
 			obj.accountResourceRawLoaded = true
 		}
 	}
-	if s.transactionVersionedReader == nil {
-		obj.accountResourceLoaded = true
-	}
+	obj.accountResourceLoaded = true
 	return nil
 }
 
@@ -72,15 +66,13 @@ func (s *StateDB) writeAccountResource(obj *stateObject) error {
 	if obj == nil || obj.account == nil {
 		return nil
 	}
-	prevLoaded := obj.accountResourceRawLoaded && s.transactionVersionedReader == nil
+	prevLoaded := obj.accountResourceRawLoaded
 	resource := obj.account.Proto().AccountResource
 	if resource == nil {
 		if err := s.deleteAccountKVForObjectWithPrev(obj, kvdomains.AccountResourceAux, accountResourceKey, obj.accountResourceRaw, obj.accountResourceRawExists, prevLoaded); err != nil {
 			return err
 		}
-		if s.transactionVersionedReader == nil {
-			obj.accountResourceLoaded = true
-		}
+		obj.accountResourceLoaded = true
 		return nil
 	}
 	value, err := appendAccountResource(s.accountRowMarshalScratch[:0], resource)
@@ -90,9 +82,7 @@ func (s *StateDB) writeAccountResource(obj *stateObject) error {
 	if err := s.setAccountKVForObjectWithPrev(obj, kvdomains.AccountResourceAux, accountResourceKey, value, true, obj.accountResourceRaw, obj.accountResourceRawExists, prevLoaded); err != nil {
 		return err
 	}
-	if s.transactionVersionedReader == nil {
-		obj.accountResourceLoaded = true
-	}
+	obj.accountResourceLoaded = true
 	return nil
 }
 
@@ -112,7 +102,7 @@ func (s *StateDB) mutateAccountResource(obj *stateObject, mutate func(*corepb.Ac
 // bandwidth rows, and the point-addressable V2 bandwidth row without loading
 // any other split account domain.
 func (s *StateDB) GetAccountFrozenBandwidth(addr tcommon.Address) (int64, error) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldFrozenResource)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted || obj.account == nil {
 		return 0, nil
 	}
@@ -124,7 +114,7 @@ func (s *StateDB) GetAccountFrozenBandwidth(addr tcommon.Address) (int64, error)
 // state cannot contain V2 freezes, so resource accounting can avoid probing
 // that split domain entirely.
 func (s *StateDB) GetAccountFrozenBandwidthV1(addr tcommon.Address) (int64, error) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldFrozenResource)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted || obj.account == nil {
 		return 0, nil
 	}
@@ -146,8 +136,7 @@ func (s *StateDB) accountFrozenBandwidthForLimit(obj *stateObject, includeV2 boo
 	var frozenV2, acquiredV2 int64
 	if includeV2 {
 		acquiredV2 = acct.AcquiredDelegatedFrozenV2BalanceForBandwidth()
-		if obj.accountStakeV2Loaded && s.transactionVersionedReader == nil {
-			s.recordAccountKVRead(obj.address, kvdomains.AccountFrozenV2Aux, accountFrozenV2Key(corepb.ResourceCode_BANDWIDTH))
+		if obj.accountStakeV2Loaded {
 			frozenV2 = acct.GetFrozenV2Amount(corepb.ResourceCode_BANDWIDTH)
 		} else {
 			frozenV2, _, err = s.accountFrozenV2Amount(obj, corepb.ResourceCode_BANDWIDTH)
@@ -168,7 +157,7 @@ func (s *StateDB) accountFrozenBandwidthForLimit(obj *stateObject, includeV2 boo
 // AccountResource row, and the point-addressable V2 ENERGY row. In particular
 // it avoids the full account prefix scans performed by GetAccount.
 func (s *StateDB) GetAccountFrozenEnergy(addr tcommon.Address) (int64, error) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldFrozenResource)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted || obj.account == nil {
 		return 0, nil
 	}
@@ -179,7 +168,7 @@ func (s *StateDB) GetAccountFrozenEnergy(addr tcommon.Address) (int64, error) {
 // Stake 2.0 activation while preserving the full accessor for later blocks and
 // general callers.
 func (s *StateDB) GetAccountFrozenEnergyV1(addr tcommon.Address) (int64, error) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldFrozenResource)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted || obj.account == nil {
 		return 0, nil
 	}
@@ -195,8 +184,7 @@ func (s *StateDB) accountFrozenEnergyForLimit(obj *stateObject, includeV2 bool) 
 	var frozenV2Energy, acquiredV2Energy int64
 	if includeV2 {
 		acquiredV2Energy = acct.AcquiredDelegatedFrozenV2BalanceForEnergy()
-		if obj.accountStakeV2Loaded && s.transactionVersionedReader == nil {
-			s.recordAccountKVRead(obj.address, kvdomains.AccountFrozenV2Aux, accountFrozenV2Key(corepb.ResourceCode_ENERGY))
+		if obj.accountStakeV2Loaded {
 			frozenV2Energy = acct.GetFrozenV2Amount(corepb.ResourceCode_ENERGY)
 		} else {
 			amount, _, err := s.accountFrozenV2Amount(obj, corepb.ResourceCode_ENERGY)
@@ -235,7 +223,7 @@ func (s *StateDB) GetAccountFrozenResourceTotalsV1(addr tcommon.Address) (bandwi
 }
 
 func (s *StateDB) getAccountFrozenResourceTotals(addr tcommon.Address, includeV2 bool) (bandwidth, energy int64, err error) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldFrozenResource)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted || obj.account == nil {
 		return 0, 0, nil
 	}

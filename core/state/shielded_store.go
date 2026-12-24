@@ -336,13 +336,11 @@ func (s *StateDB) WriteMerkleTreeRootByBlock(blockNum int64, root []byte) error 
 func (s *StateDB) ShieldedCurrentMatchesBest() bool {
 	return s != nil &&
 		s.shieldedBest.currentMatches &&
-		s.transactionVersionedReader == nil &&
-		s.transactionAccess == nil &&
 		s.Error() == nil
 }
 
 func (s *StateDB) MarkShieldedCurrentMatchesBest() {
-	if s == nil || s.transactionVersionedReader != nil || s.transactionAccess != nil || s.Error() != nil {
+	if s == nil || s.Error() != nil {
 		return
 	}
 	s.shieldedBest.currentMatches = true
@@ -350,8 +348,6 @@ func (s *StateDB) MarkShieldedCurrentMatchesBest() {
 
 func (s *StateDB) ShieldedAdvanceUnchangedBest(blockNum int64) (bool, error) {
 	if s == nil || blockNum <= 0 ||
-		s.transactionVersionedReader != nil ||
-		s.transactionAccess != nil ||
 		s.Error() != nil ||
 		!s.shieldedBest.valid ||
 		!s.shieldedBest.currentMatches ||
@@ -364,8 +360,6 @@ func (s *StateDB) ShieldedAdvanceUnchangedBest(blockNum int64) (bool, error) {
 
 func (s *StateDB) RecordShieldedBest(blockNum int64, root []byte) {
 	if s == nil || blockNum <= 0 || len(root) != 32 ||
-		s.transactionVersionedReader != nil ||
-		s.transactionAccess != nil ||
 		s.Error() != nil {
 		return
 	}

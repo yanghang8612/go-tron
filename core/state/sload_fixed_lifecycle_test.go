@@ -183,40 +183,6 @@ func TestSLOADFixedLifecycleEvidence(t *testing.T) {
 	}
 }
 
-// Resolving the object once must retain every dependency consumed by a cold
-// SLOAD, including the namespace generation and the physical logical row.
-func TestSLOADResolvedObjectPreservesDependencies(t *testing.T) {
-	s, reader, addr := stateWithStorageReader(t)
-	reader.value = []byte{0x77}
-	reader.found = true
-	slot := tcommon.Hash{31: 0x21}
-	row := s.storageRowKey(addr, slot)
-	var recorder TransactionAccessRecorder
-	recorder.Reset(8)
-	s.SetTransactionAccessRecorder(&recorder)
-	if got, exists := s.GetStateWithExist(addr, slot); !exists || got != (tcommon.Hash{31: 0x77}) {
-		t.Fatalf("storage %x/%v", got, exists)
-	}
-	for _, key := range []TransactionAccessKey{
-		{Kind: TransactionAccessStorage, Address: addr, StorageKey: slot},
-		{Kind: TransactionAccessContractMetadata, Address: addr},
-		{Kind: TransactionAccessAccountField, Address: addr, AccountField: TransactionAccountFieldExistence},
-		{Kind: TransactionAccessAccountKVGeneration, Address: addr},
-		{Kind: TransactionAccessAccountKV, Address: addr, KVDomain: kvdomains.ContractStorage, LogicalKey: string(row[:])},
-	} {
-		if mode := recorder.accessMode(key); mode != TransactionAccessRead {
-			t.Errorf("dependency %+v mode=%v, want read", key, mode)
-		}
-	}
-	// The pooled physical-row scratch may be overwritten on the next read.
-	if _, exists := s.GetStateWithExist(addr, tcommon.Hash{31: 0x22}); !exists {
-		t.Fatal("second storage row absent")
-	}
-	if mode := recorder.accessMode(TransactionAccessKey{Kind: TransactionAccessAccountKV, Address: addr, KVDomain: kvdomains.ContractStorage, LogicalKey: string(row[:])}); mode != TransactionAccessRead {
-		t.Fatal("first logical key changed after scratch reuse")
-	}
-}
-
 func TestSLOADColdMetadataAndLifecycle(t *testing.T) {
 	for _, version := range []int32{0, 1} {
 		t.Run(fmt.Sprintf("version_%d", version), func(t *testing.T) {
@@ -240,25 +206,12 @@ func TestSLOADColdMetadataAndLifecycle(t *testing.T) {
 			if obj.storageKeyLayoutCached || obj.contractRuntimeLoaded || obj.contractMeta != nil {
 				t.Fatal("metadata unexpectedly warm")
 			}
-			var recorder TransactionAccessRecorder
-			recorder.Reset(8)
-			s.SetTransactionAccessRecorder(&recorder)
 			if got, ok := s.GetStateWithExist(addr, a); !ok || got != (tcommon.Hash{31: 0x61}) {
 				t.Fatalf("first cold SLOAD=%x/%v", got, ok)
 			}
-			row := javaStorageRowKey(addr, a, meta)
-			for _, key := range []TransactionAccessKey{
-				{Kind: TransactionAccessAccountKV, Address: addr, KVDomain: kvdomains.ContractMetadata, LogicalKey: string(contractMetaKVKey)},
-				{Kind: TransactionAccessAccountKV, Address: addr, KVDomain: kvdomains.ContractStorage, LogicalKey: string(row[:])},
-			} {
-				if recorder.accessMode(key) != TransactionAccessRead {
-					t.Fatalf("cold metadata dependency absent: %+v", key)
-				}
-			}
-			s.SetTransactionAccessRecorder(nil)
 			rev := s.Snapshot()
 			replacement := &contractpb.SmartContract{Version: 1 - version, TrxHash: bytes.Repeat([]byte{0x92}, tcommon.HashLength)}
-			row = javaStorageRowKey(addr, a, replacement)
+			row := javaStorageRowKey(addr, a, replacement)
 			if err := rawdb.WriteStateKVLatest(s.db.DiskDB(), addr, 0, kvdomains.ContractStorage, row[:], []byte{0x71}); err != nil {
 				t.Fatal(err)
 			}
@@ -291,14 +244,6 @@ func TestSLOADColdMetadataAndLifecycle(t *testing.T) {
 			}
 			if got, ok := s.GetStateWithExist(addr, b); !ok || got != (tcommon.Hash{31: 0x62}) {
 				t.Fatalf("reverted generation SLOAD=%x/%v", got, ok)
-			}
-			for _, v := range []byte{0x81, 0x82} {
-				s.SetTransactionVersionedValueReader(testTransactionVersionedReader{
-					{Kind: TransactionAccessStorage, Address: addr, StorageKey: b}: {{txIndex: 2, value: TransactionWriteValue{Exists: true, Value: []byte{v}}}},
-				}, 3)
-				if got, ok := s.GetStateWithExist(addr, b); !ok || got != (tcommon.Hash{31: v}) {
-					t.Fatalf("versioned rebind SLOAD=%x/%v want=%x", got, ok, v)
-				}
 			}
 		})
 	}

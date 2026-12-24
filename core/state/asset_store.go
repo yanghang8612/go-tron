@@ -115,10 +115,7 @@ func (s *StateDB) storeAssetBandwidthCache(key []byte, entry cachedAssetBandwidt
 }
 
 func (s *StateDB) lookupAssetStaticMeta(key []byte) (cachedAssetStaticMeta, error) {
-	// Always record the generic KV dependency even on cache hits so optimistic
-	// / parallel execution observes the exact same read set.
-	s.recordAccountKVRead(tcommon.SystemAccountAddress, kvdomains.SystemAsset, key)
-	sysObj := s.getStateObjectForField(tcommon.SystemAccountAddress, TransactionAccountFieldExistence)
+	sysObj := s.getStateObject(tcommon.SystemAccountAddress)
 	if sysObj == nil || sysObj.deleted {
 		return cachedAssetStaticMeta{}, nil
 	}
@@ -163,8 +160,7 @@ func (s *StateDB) lookupAssetStaticMeta(key []byte) (cachedAssetStaticMeta, erro
 }
 
 func (s *StateDB) lookupAssetBandwidthHot(hotKey []byte) (usage, latest int64, exists bool, err error) {
-	s.recordAccountKVRead(tcommon.SystemAccountAddress, kvdomains.SystemAsset, hotKey)
-	sysObj := s.getStateObjectForField(tcommon.SystemAccountAddress, TransactionAccountFieldExistence)
+	sysObj := s.getStateObject(tcommon.SystemAccountAddress)
 	if sysObj == nil || sysObj.deleted {
 		return 0, 0, false, nil
 	}

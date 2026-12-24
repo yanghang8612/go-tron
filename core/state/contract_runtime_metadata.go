@@ -259,8 +259,7 @@ func decodeContractRuntimeMetadata(addr tcommon.Address, data []byte) (ContractR
 // ContractRuntime returns the lightweight metadata used by hot execution
 // paths. It never materializes SmartContract's ABI graph for clean state.
 func (s *StateDB) ContractRuntime(addr tcommon.Address) (ContractRuntimeMetadata, bool) {
-	s.recordContractMetadataRead(addr)
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return ContractRuntimeMetadata{}, false
 	}
@@ -314,7 +313,6 @@ func (s *StateDB) contractRuntimeWithErr(obj *stateObject) (ContractRuntimeMetad
 	if obj == nil || obj.deleted {
 		return ContractRuntimeMetadata{}, false, nil
 	}
-	s.recordContractMetadataRead(obj.address)
 	// A materialized or dirty protobuf may be mutated in place before
 	// SetContract is called. Derive from the live object instead of caching it.
 	if obj.contractMeta != nil || obj.contractMetaDirty {
@@ -322,11 +320,9 @@ func (s *StateDB) contractRuntimeWithErr(obj *stateObject) (ContractRuntimeMetad
 		return meta, ok, nil
 	}
 	if obj.contractRuntimeLoaded {
-		s.recordAccountKVRead(obj.address, kvdomains.ContractMetadata, contractMetaKVKey)
 		return obj.contractRuntime, obj.contractRuntimeExists, nil
 	}
 	if meta, exists, hit := s.lookupContractRuntimeCache(obj); hit {
-		s.recordAccountKVRead(obj.address, kvdomains.ContractMetadata, contractMetaKVKey)
 		obj.contractRuntime = meta
 		obj.contractRuntimeLoaded = true
 		obj.contractRuntimeExists = exists
@@ -363,24 +359,20 @@ func (s *StateDB) contractRuntimeWithErr(obj *stateObject) (ContractRuntimeMetad
 // materializing ABI or scanning cold ContractMetadata history when a historical
 // StateDB view observes matching head generation and metadata.
 func (s *StateDB) GetContractVersion(addr tcommon.Address) (int32, bool) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return 0, false
 	}
 	if obj.contractMeta != nil || obj.contractMetaDirty {
-		s.recordContractMetadataRead(obj.address)
 		if obj.contractMeta == nil {
 			return 0, false
 		}
 		return obj.contractMeta.GetVersion(), true
 	}
 	if obj.contractRuntimeLoaded {
-		s.recordContractMetadataRead(obj.address)
 		return obj.contractRuntime.Version, obj.contractRuntimeExists
 	}
 	if meta, exists, hit := s.lookupContractRuntimeCache(obj); hit {
-		s.recordContractMetadataRead(obj.address)
-		s.recordAccountKVRead(obj.address, kvdomains.ContractMetadata, contractMetaKVKey)
 		obj.contractRuntime = meta
 		obj.contractRuntimeLoaded = true
 		obj.contractRuntimeExists = exists
@@ -401,15 +393,13 @@ func (s *StateDB) GetContractVersion(addr tcommon.Address) (int32, bool) {
 // still performs an exact historical read for ConsumeUserResourcePercent and
 // OriginEnergyLimit.
 func (s *StateDB) contractStorageLayoutHistorical(obj *stateObject, view historicalLatestView) (contractStorageLayoutInfo, bool, bool, error) {
-	if obj == nil || obj.deleted || view.reader == nil || s.transactionVersionedReader != nil {
+	if obj == nil || obj.deleted || view.reader == nil {
 		return contractStorageLayoutInfo{}, false, false, nil
 	}
 	if _, dirty := lookupKVEntry(obj.kvDirty, kvdomains.ContractMetadata, contractMetaKVKey); dirty {
 		return contractStorageLayoutInfo{}, false, false, nil
 	}
 	if hasFreshAccountKVGeneration(obj) {
-		s.recordContractMetadataRead(obj.address)
-		s.recordAccountKVRead(obj.address, kvdomains.ContractMetadata, contractMetaKVKey)
 		recordFreshAccountKVPointReadsAvoided(1)
 		return contractStorageLayoutInfo{}, false, true, nil
 	}
@@ -419,8 +409,6 @@ func (s *StateDB) contractStorageLayoutHistorical(obj *stateObject, view histori
 	if obj.account == nil || obj.account.Type() != corepb.AccountType_Contract {
 		return contractStorageLayoutInfo{}, false, false, nil
 	}
-	s.recordContractMetadataRead(obj.address)
-	s.recordAccountKVRead(obj.address, kvdomains.ContractMetadata, contractMetaKVKey)
 	var (
 		info   contractStorageLayoutInfo
 		exists bool
@@ -447,12 +435,9 @@ func (s *StateDB) contractStorageLayout(obj *stateObject) (contractStorageLayout
 		return contractStorageLayoutInfo{}, false
 	}
 	if obj.contractMeta != nil || obj.contractMetaDirty {
-		s.recordContractMetadataRead(obj.address)
 		return contractStorageLayoutFromProto(obj.address, obj.contractMeta)
 	}
 	if obj.contractRuntimeLoaded {
-		s.recordContractMetadataRead(obj.address)
-		s.recordAccountKVRead(obj.address, kvdomains.ContractMetadata, contractMetaKVKey)
 		if !obj.contractRuntimeExists {
 			return contractStorageLayoutInfo{}, false
 		}
@@ -472,8 +457,6 @@ func (s *StateDB) contractStorageLayout(obj *stateObject) (contractStorageLayout
 		}
 	}
 	if meta, exists, hit := s.lookupContractRuntimeCache(obj); hit {
-		s.recordContractMetadataRead(obj.address)
-		s.recordAccountKVRead(obj.address, kvdomains.ContractMetadata, contractMetaKVKey)
 		obj.contractRuntime = meta
 		obj.contractRuntimeLoaded = true
 		obj.contractRuntimeExists = exists
@@ -487,7 +470,6 @@ func (s *StateDB) contractStorageLayout(obj *stateObject) (contractStorageLayout
 			version:  meta.Version,
 		}, true
 	}
-	s.recordContractMetadataRead(obj.address)
 	data, ok, err := s.getAccountKVForDecodingFromObject(obj, obj.address, kvdomains.ContractMetadata, contractMetaKVKey)
 	if err != nil || !ok {
 		return contractStorageLayoutInfo{}, false

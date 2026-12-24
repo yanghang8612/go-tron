@@ -2775,9 +2775,6 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 	if s == nil || !s.changeSet.enabled || s.changeSet.captureAtCommit {
 		return dst, nil
 	}
-	if s.transactionVersionedReader != nil || len(s.transactionVersionedHidden) > 0 {
-		return nil, fmt.Errorf("state domain change capture blocked by active versioned reader or %d unresolved versioned-hidden overlays", len(s.transactionVersionedHidden))
-	}
 	if !forPreview && (s.domainCaptureRevertedPastAccepted || s.changeSet.revertedPastAccepted) {
 		return nil, fmt.Errorf("state domain change capture: invalidated by snapshot revert to journal mark %d below accepted mark %d; reconstruct capture via BeginDomainChangeJournalCaptureFromMark / BeginDomainChangeStageFromMark before publishing", s.domainCaptureRevertedToMark, s.domainCaptureRevertedAcceptedMark)
 	}
@@ -2815,13 +2812,13 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 	defer func() {
 		s.changeSet.inPreview = prevInPreview
 	}()
-	if s.needContractMetaReconcile && s.transactionVersionedReader == nil {
+	if s.needContractMetaReconcile {
 		if err := s.reconcileDirtyContractMetadata(); err != nil {
 			return nil, err
 		}
 		s.needContractMetaReconcile = false
 	}
-	if s.needStorageOptReconcile && s.transactionVersionedReader == nil {
+	if s.needStorageOptReconcile {
 		if err := s.reconcileUnreconciledDirtyStorage(); err != nil {
 			return nil, err
 		}
@@ -3346,8 +3343,6 @@ func (s *StateDB) finishDomainChangeFlush() {
 		clear(s.copiedUnpublishedNoJournalKVs)
 		s.copiedUnpublishedNoJournalKVs = s.copiedUnpublishedNoJournalKVs[:0]
 	}
-	s.copiedUnpublishedFromVersioned = false
-	s.localNoJournalFromVersioned = false
 	if (s.domainCaptureReconstructPending || s.changeSet.reconstructPrefixPending) && s.changeSet.lastCollectedStartMark <= s.domainCaptureReconstructStartMark {
 		s.domainCaptureReconstructPending = false
 		s.domainCaptureReconstructStartMark = 0
@@ -3881,16 +3876,6 @@ func (s *StateDB) collectJournalEntryTouch(scratch *domainChangeCollectScratch, 
 			s.collectGenerationJournalTouch(scratch, e.address, e.historyPrevGen, e.historyPrevGenExists)
 		} else {
 			s.collectGenerationJournalTouch(scratch, e.address, e.prevGeneration, e.prevGenerationExists)
-		}
-	case hiddenObjectDisplaceChange:
-		// R10-P1-04: A surviving replacement over a displaced hidden overlay
-		// discards the hidden incarnation's uncommitted writes (including any
-		// deletions already flushed in an earlier tx of this block). Route its
-		// effective generation through the same deduplicated physical inverse
-		// and cleanup path as ResetAccountKV.
-		if e.hasPrevGen {
-			discardScratchAddrGenTouches(scratch, e.address)
-			addScratchResetPrevGen(scratch, flushedAddrGenKey{addr: e.address, gen: e.prevGen})
 		}
 	case kvGenerationHistoryChange:
 		s.collectGenerationJournalTouch(scratch, e.address, e.previous, e.prevExists)

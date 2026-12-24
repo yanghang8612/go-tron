@@ -81,8 +81,7 @@ func (c stateCodeDiagnosticContext) report(expected, actual tcommon.Hash, codeBy
 		fields = append(fields, "contract", c.address.Hex())
 	}
 	if s := c.state; s != nil {
-		fields = append(fields, "codeStore", fmt.Sprintf("%T", s.getStateCodeStore()),
-			"versionedReader", s.transactionVersionedReader != nil)
+		fields = append(fields, "codeStore", fmt.Sprintf("%T", s.getStateCodeStore()))
 		if c.addressKnown {
 			if obj := s.stateObjects[c.address]; obj != nil {
 				fields = append(fields, "accountGeneration", obj.accountKVGeneration, "codeDirty", obj.codeDirty)
@@ -94,9 +93,6 @@ func (c stateCodeDiagnosticContext) report(expected, actual tcommon.Hash, codeBy
 		}
 		if s.codeColdHistory != nil {
 			fields = append(fields, "coldTxNumCutoff", s.codeColdTxNum)
-		}
-		if s.transactionVersionedReader != nil {
-			fields = append(fields, "versionedTxIndex", s.transactionVersionedTxIndex)
 		}
 		if trace := s.balanceTrace; trace != nil && trace.currentTx != nil {
 			fields = append(fields, "traceBlock", trace.blockNum,

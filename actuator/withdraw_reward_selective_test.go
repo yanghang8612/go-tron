@@ -241,30 +241,12 @@ func TestRewardSelectiveReadDependenciesAndErrors(t *testing.T) {
 		if warm {
 			_ = s.GetVotes(voter)
 		}
-		var recorder state.TransactionAccessRecorder
-		recorder.Reset(32)
-		s.SetTransactionAccessRecorder(&recorder)
 		wrapped.prefixReads = 0
 		if got := queryReward(nil, s, dp, voter); got != 950 {
 			t.Fatalf("query = %d, want 950", got)
 		}
 		if wrapped.prefixReads != 0 {
 			t.Fatalf("query opened %d unrelated prefix iterators", wrapped.prefixReads)
-		}
-		reads := recorder.CaptureReadSet()
-		account, generation, votes := false, false, false
-		for _, read := range reads.Reads {
-			if read.Key.Address != voter {
-				continue
-			}
-			account = account || read.Key.Kind == state.TransactionAccessAccount
-			generation = generation || read.Key.Kind == state.TransactionAccessAccountKVGeneration
-			votes = votes || read.Key.Kind == state.TransactionAccessAccountKV && read.Key.KVDomain == kvdomains.AccountVotesAux
-		}
-		// Both cold and cached votes retain the account barrier, physical rows,
-		// and namespace generation across transaction boundaries.
-		if !account || !generation || !votes {
-			t.Fatalf("missing vote dependency: warm=%v reads=%+v", warm, reads)
 		}
 	}
 	for _, run := range []struct {

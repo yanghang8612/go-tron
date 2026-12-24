@@ -64,9 +64,6 @@ func (s *StateDB) materializeAccountAllSplitDomains(obj *stateObject) (err error
 	if obj == nil || obj.account == nil {
 		return nil
 	}
-	if s.transactionVersionedReader != nil {
-		return s.materializeAccountAllSplitDomainsFallback(obj)
-	}
 	needAux := !obj.accountMapsLoaded
 	needPerms := !obj.accountPermissionsLoaded
 	needVotes := !obj.accountVotesLoaded
@@ -77,15 +74,6 @@ func (s *StateDB) materializeAccountAllSplitDomains(obj *stateObject) (err error
 	needResource := !obj.accountResourceLoaded
 
 	if !needAux && !needPerms && !needVotes && !needFrozenBW && !needTronPower && !needStakeV2 && !needFrozenSupply && !needResource {
-		s.recordAccountKVPrefixRead(obj.address)
-		if s.transactionAccess != nil {
-			s.recordAccountFieldRead(obj.address, TransactionAccountFieldExistence)
-			s.recordAccountKVRead(obj.address, kvdomains.AccountResourceAux, accountResourceKey)
-			s.recordAccountKVRead(obj.address, kvdomains.AccountTronPowerAux, accountTronPowerKey)
-			for index := uint32(0); index < uint32(params.MaxVoteNumber); index++ {
-				s.recordAccountKVRead(obj.address, kvdomains.AccountVotesAux, s.accountUint32Key(index))
-			}
-		}
 		return nil
 	}
 
@@ -98,16 +86,6 @@ func (s *StateDB) materializeAccountAllSplitDomains(obj *stateObject) (err error
 	} else if s.accountKVLatestIterator != nil {
 		if _, ok := s.accountKVLatestIterator.(accountKVLatestDomainGroupIterator); !ok {
 			return s.materializeAccountAllSplitDomainsFallback(obj)
-		}
-	}
-
-	s.recordAccountKVPrefixRead(obj.address)
-	if s.transactionAccess != nil {
-		s.recordAccountFieldRead(obj.address, TransactionAccountFieldExistence)
-		s.recordAccountKVRead(obj.address, kvdomains.AccountResourceAux, accountResourceKey)
-		s.recordAccountKVRead(obj.address, kvdomains.AccountTronPowerAux, accountTronPowerKey)
-		for index := uint32(0); index < uint32(params.MaxVoteNumber); index++ {
-			s.recordAccountKVRead(obj.address, kvdomains.AccountVotesAux, s.accountUint32Key(index))
 		}
 	}
 
@@ -421,7 +399,7 @@ func (s *StateDB) materializeAccountAllSplitDomains(obj *stateObject) (err error
 	if needResource {
 		clearAccountResourceProto(pb)
 		pb.AccountResource = resource
-		if !obj.accountResourceRawLoaded && s.transactionVersionedReader == nil {
+		if !obj.accountResourceRawLoaded {
 			if _, dirty := lookupKVEntry(obj.kvDirty, kvdomains.AccountResourceAux, accountResourceKey); !dirty {
 				obj.accountResourceRaw = resourceRaw
 				obj.accountResourceRawExists = resourceExist

@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"fmt"
 
-	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
-	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/state/statecodec"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
@@ -145,23 +143,6 @@ func (s *StateDB) writeLegacyDelegationPage(e *legacyDelegationEntry, incoming b
 	}
 	account := []byte(e.key)[len(rawdb.DrAccountIndexLegacyStateKey(nil)):]
 	return s.writeSystemDelegation(rawdb.DrAccountIndexLegacyPageStateKey(account, incoming, uint64(page)), encoded)
-}
-
-// Page reads participate in optimistic transaction dependencies even on cache
-// hits; generic page mutation invalidates the complete decoded anchor.
-func (s *StateDB) recordLegacyDelegationPageReads(e *legacyDelegationEntry) {
-	if s.transactionAccess == nil {
-		return
-	}
-	account := []byte(e.key)[len(rawdb.DrAccountIndexLegacyStateKey(nil)):]
-	for _, dir := range []struct {
-		incoming bool
-		pages    [][][]byte
-	}{{true, e.pages.from}, {false, e.pages.to}} {
-		for i := range dir.pages {
-			s.recordAccountKVRead(tcommon.SystemAccountAddress, kvdomains.SystemDelegation, rawdb.DrAccountIndexLegacyPageStateKey(account, dir.incoming, uint64(i)))
-		}
-	}
 }
 
 func removeDelegationAccountSinglePass(list [][]byte, target []byte) ([][]byte, int) {

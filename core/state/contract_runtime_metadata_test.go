@@ -313,27 +313,10 @@ func TestContractRuntimeCacheSurvivesWorkingSetEvictionAndInvalidates(t *testing
 		t.Fatal("expected contractRuntimeCache to survive 4-block stateObject eviction")
 	}
 
-	// Reload with OCC recorder active and verify identical metadata + OCC read keys.
-	var rec TransactionAccessRecorder
-	rec.Reset(8)
-	sdb.SetTransactionAccessRecorder(&rec)
+	// Reload after eviction and verify identical metadata.
 	got, ok := sdb.ContractRuntime(addr)
-	sdb.SetTransactionAccessRecorder(nil)
 	if !ok || got != want {
 		t.Fatalf("ContractRuntime after eviction = (%+v, %v), want (%+v, true)", got, ok, want)
-	}
-	reads := rec.CaptureReadSet()
-	sawMeta, sawKV := false, false
-	for _, r := range reads.Reads {
-		if r.Key.Kind == TransactionAccessContractMetadata && r.Key.Address == addr {
-			sawMeta = true
-		}
-		if r.Key.Kind == TransactionAccessAccountKV && r.Key.Address == addr && r.Key.KVDomain == kvdomains.ContractMetadata {
-			sawKV = true
-		}
-	}
-	if !sawMeta || !sawKV {
-		t.Fatalf("contractRuntimeCache hit dropped OCC read deps: sawMeta=%v sawKV=%v", sawMeta, sawKV)
 	}
 
 	// SetContract (UpdateSetting) + RevertToSnapshot must invalidate cache cleanly.

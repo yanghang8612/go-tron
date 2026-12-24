@@ -150,7 +150,6 @@ func (v historicalLatestView) KVLatestBefore(owner tcommon.Address, generation u
 // AccountKVBefore returns the last logical row strictly below upper in this
 // StateDB view. It includes dirty writes, commit-scope writes and pinned layers.
 func (s *StateDB) AccountKVBefore(owner tcommon.Address, domain kvdomains.KVDomain, prefix, upper []byte) ([]byte, []byte, bool, error) {
-	s.recordAccountKVPrefixRead(owner)
 	if !kvdomains.IsRegistered(domain) {
 		return nil, nil, false, fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain))
 	}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -246,43 +245,19 @@ func TestSetContractTypedPublishPreservesDeferredABIAndMuHash(t *testing.T) {
 				}
 				return state
 			}
-			serial, publisher := copyState(), copyState()
-			var rec TransactionAccessRecorder
-			rec.Reset(16)
-			serial.SetTransactionAccessRecorder(&rec)
-			mark := serial.DomainChangeJournalMark()
+			serial := copyState()
 			serial.SetContract(addr, nil)
 			if replacement {
 				serial.SetContract(addr, &contractpb.SmartContract{ContractAddress: addr.Bytes(), Name: "replacement"})
 			}
-			serial.SetTransactionAccessRecorder(nil)
-			writes, known, err := serial.CaptureTransactionWriteSet(mark, &rec, NewDynamicProperties())
-			if err != nil || !known {
-				t.Fatal(known, err)
-			}
-			inline, known, err := serial.CaptureTransactionRecorderWriteSetFiltered(&rec, NewDynamicProperties(), nil)
-			if err != nil || !known || !reflect.DeepEqual(writes, inline) {
-				t.Fatal("inline typed writes", known, err, writes, inline)
-			}
-			if err = publisher.ApplyTransactionWriteSet(writes, NewDynamicProperties(), ethrawdb.NewMemoryDatabase()); err != nil {
+			if _, _, err := serial.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: tcommon.Hash{1}, CommitmentTxNum: 1}); err != nil {
 				t.Fatal(err)
 			}
-			var roots []tcommon.Hash
-			for _, state := range []*StateDB{serial, publisher} {
-				root, _, err := state.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: tcommon.Hash{1}, CommitmentTxNum: 1})
-				if err != nil {
-					t.Fatal(err)
-				}
-				disk := state.db.DiskDB()
-				assertCompactFullMuHash(t, disk)
-				roots = append(roots, root)
-				value, ok, err := rawdb.ReadStateKVLatest(disk, addr, 0, kvdomains.ContractABI, contractABIKVKey)
-				if err != nil || ok != replacement {
-					t.Fatal("deferred ABI", ok, err, value)
-				}
-			}
-			if roots[0] != roots[1] {
-				t.Fatal("serial/published roots differ", roots)
+			disk := serial.db.DiskDB()
+			assertCompactFullMuHash(t, disk)
+			value, ok, err := rawdb.ReadStateKVLatest(disk, addr, 0, kvdomains.ContractABI, contractABIKVKey)
+			if err != nil || ok != replacement {
+				t.Fatal("deferred ABI", ok, err, value)
 			}
 		})
 	}

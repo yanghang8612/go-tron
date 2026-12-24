@@ -184,7 +184,6 @@ func (v *TVMStorage) Read(s *StateDB, addr tcommon.Address, slot tcommon.Hash) (
 	// can never destroy a newer logical write or expose stale durable bytes.
 	if obj != nil && !obj.deleted {
 		if _, dirty := obj.dirtyStorage[slot]; dirty {
-			s.recordStorageRead(addr, slot)
 			cur := obj.storage[slot]
 			if cur.exists {
 				v.own(s, ownerKey, slot)
@@ -319,7 +318,7 @@ func (v *TVMStorage) Read(s *StateDB, addr tcommon.Address, slot tcommon.Hash) (
 	}
 	v.own(s, ownerKey, slot)
 	if !v.ProtectLegacyReads {
-		if obj := s.stateObjects[addr]; obj != nil && !obj.deleted && s.transactionVersionedReader == nil {
+		if obj := s.stateObjects[addr]; obj != nil && !obj.deleted {
 			// Clone borrowed raw bytes before writeOptimizedStorageWithPrev reuses
 			// StateDB scratch buffers. We already established optimized-key absence
 			// and loaded the exact legacy row before-image above.
@@ -488,9 +487,8 @@ func (s *StateDB) LegacyTVMStorageRowKey(addr tcommon.Address, slot tcommon.Hash
 // row in a single stateObject lookup for callers that do not need the physical
 // key beforehand (when StorageAliasCheck is inactive).
 func (s *StateDB) ReadLegacyTVMStorageSlot(addr tcommon.Address, slot tcommon.Hash) (key, value tcommon.Hash, beforeNon32 []byte, hasBefore, before32, exists bool, err error) {
-	s.recordContractMetadataRead(addr)
 	s.recordObservedStorageSlot(addr, slot)
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return javaStorageRowKey(addr, slot, nil), tcommon.Hash{}, nil, false, false, false, nil
 	}
@@ -508,7 +506,7 @@ func (s *StateDB) ReadLegacyTVMStorageSlot(addr tcommon.Address, slot tcommon.Ha
 // can reconstruct the exact pre-image from value[:] without a per-read clone.
 func (s *StateDB) ReadLegacyTVMStorageRow(addr tcommon.Address, slot, key tcommon.Hash) (value tcommon.Hash, beforeNon32 []byte, hasBefore, before32, exists bool, err error) {
 	s.recordObservedStorageSlot(addr, slot)
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return tcommon.Hash{}, nil, false, false, false, nil
 	}
@@ -517,7 +515,6 @@ func (s *StateDB) ReadLegacyTVMStorageRow(addr tcommon.Address, slot, key tcommo
 
 func (s *StateDB) readLegacyTVMStorageRowForObject(obj *stateObject, addr tcommon.Address, slot, key tcommon.Hash) (value tcommon.Hash, beforeNon32 []byte, hasBefore, before32, exists bool, err error) {
 	if _, dirty := obj.dirtyStorage[slot]; dirty {
-		s.recordStorageRead(addr, slot)
 		row := obj.storage[slot]
 		// Authoritative local logical writes (including same-tx present-zero
 		// slots prior to FinalizeTransaction) supersede earlier physical rows,
@@ -526,7 +523,6 @@ func (s *StateDB) readLegacyTVMStorageRowForObject(obj *stateObject, addr tcommo
 	}
 	s.storageRowKeyScratch = key
 	if entry, physical := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, s.storageRowKeyScratch[:]); physical {
-		s.recordAccountKVRead(addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:])
 		if entry.deleted {
 			return tcommon.Hash{}, nil, false, false, false, nil
 		}
@@ -542,57 +538,42 @@ func (s *StateDB) readLegacyTVMStorageRowForObject(obj *stateObject, addr tcommo
 	if obj.overrideClearedStorage {
 		return tcommon.Hash{}, nil, false, false, false, nil
 	}
-	if s.transactionVersionedReader == nil {
-		s.recordAccountKVRead(addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:])
-		if hasFreshAccountKVGeneration(obj) {
-			recordFreshAccountKVPointReadsAvoided(1)
-			return tcommon.Hash{}, nil, false, false, false, nil
-		}
-		if cached, ok := obj.legacyStorageRows[key]; ok {
-			if !cached.hot {
-				cached.hot = true
-				obj.legacyStorageRows[key] = cached
-			}
-			if !cached.exists {
-				return tcommon.Hash{}, nil, false, false, false, nil
-			}
-			if cached.before32 {
-				return cached.value, nil, true, true, true, nil
-			}
-			return cached.value, bytes.Clone(cached.beforeNon32), true, false, true, nil
-		}
-		raw, exists, err := s.readAccountKVLatestBorrowed(addr, obj.accountKVGeneration, kvdomains.ContractStorage, s.storageRowKeyScratch[:], true)
-		if err != nil {
-			return tcommon.Hash{}, nil, false, false, false, s.recordStateError(fmt.Sprintf("read rooted account kv %s domain=%d key=%x", addr.Hex(), kvdomains.ContractStorage, s.storageRowKeyScratch[:]), err)
-		}
-		if !exists {
-			obj.cacheLegacyStorageRow(key, legacyPhysicalRow{})
-			return tcommon.Hash{}, nil, false, false, false, nil
-		}
-		value, err = decodeStorageValueHash("read legacy TVM row", raw)
-		if err != nil {
-			return tcommon.Hash{}, nil, false, false, false, s.recordStateError("read legacy TVM row", err)
-		}
-		if len(raw) == tcommon.HashLength {
-			obj.cacheLegacyStorageRow(key, legacyPhysicalRow{value: value, exists: true, before32: true})
-			return value, nil, true, true, true, nil
-		}
-		owned := bytes.Clone(raw)
-		obj.cacheLegacyStorageRow(key, legacyPhysicalRow{value: value, beforeNon32: owned, exists: true, before32: false})
-		return value, bytes.Clone(owned), true, false, true, nil
+	if hasFreshAccountKVGeneration(obj) {
+		recordFreshAccountKVPointReadsAvoided(1)
+		return tcommon.Hash{}, nil, false, false, false, nil
 	}
-	raw, exists, err := s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:])
-	if err != nil || !exists {
-		return tcommon.Hash{}, nil, false, false, exists, err
+	if cached, ok := obj.legacyStorageRows[key]; ok {
+		if !cached.hot {
+			cached.hot = true
+			obj.legacyStorageRows[key] = cached
+		}
+		if !cached.exists {
+			return tcommon.Hash{}, nil, false, false, false, nil
+		}
+		if cached.before32 {
+			return cached.value, nil, true, true, true, nil
+		}
+		return cached.value, bytes.Clone(cached.beforeNon32), true, false, true, nil
+	}
+	raw, exists, err := s.readAccountKVLatestBorrowed(addr, obj.accountKVGeneration, kvdomains.ContractStorage, s.storageRowKeyScratch[:], true)
+	if err != nil {
+		return tcommon.Hash{}, nil, false, false, false, s.recordStateError(fmt.Sprintf("read rooted account kv %s domain=%d key=%x", addr.Hex(), kvdomains.ContractStorage, s.storageRowKeyScratch[:]), err)
+	}
+	if !exists {
+		obj.cacheLegacyStorageRow(key, legacyPhysicalRow{})
+		return tcommon.Hash{}, nil, false, false, false, nil
 	}
 	value, err = decodeStorageValueHash("read legacy TVM row", raw)
 	if err != nil {
 		return tcommon.Hash{}, nil, false, false, false, s.recordStateError("read legacy TVM row", err)
 	}
 	if len(raw) == tcommon.HashLength {
+		obj.cacheLegacyStorageRow(key, legacyPhysicalRow{value: value, exists: true, before32: true})
 		return value, nil, true, true, true, nil
 	}
-	return value, bytes.Clone(raw), true, false, true, nil
+	owned := bytes.Clone(raw)
+	obj.cacheLegacyStorageRow(key, legacyPhysicalRow{value: value, beforeNon32: owned, exists: true, before32: false})
+	return value, bytes.Clone(owned), true, false, true, nil
 }
 
 // updateCommittedLegacyStorageRows advances obj.legacyStorageRows with the
@@ -627,26 +608,24 @@ func updateCommittedLegacyStorageRows(obj *stateObject, items []kvCommitItem) {
 // LegacyTVMStorageCommitter batches root-frame legacy physical storage commits
 // for a single contract address, resolving the target stateObject once instead
 // of once per dirty slot and skipping provably unchanged 32-byte writebacks
-// (e.g. ReentrancyGuard lock 1->2->1) when no OCC access recorder is attached.
+// (e.g. ReentrancyGuard lock 1->2->1).
 type LegacyTVMStorageCommitter struct {
-	s         *StateDB
-	addr      tcommon.Address
-	obj       *stateObject
-	fastNoOp  bool
-	versioned bool
+	s        *StateDB
+	addr     tcommon.Address
+	obj      *stateObject
+	fastNoOp bool
 }
 
 // BeginLegacyTVMStorageCommit prepares a single-contract root commit handle.
 func (s *StateDB) BeginLegacyTVMStorageCommit(addr tcommon.Address, allowNoOpSkip bool) LegacyTVMStorageCommitter {
 	c := LegacyTVMStorageCommitter{
-		s:         s,
-		addr:      addr,
-		versioned: s.transactionVersionedReader != nil,
+		s:    s,
+		addr: addr,
 	}
-	if !c.versioned && s.Error() == nil {
-		c.obj = s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	if s.Error() == nil {
+		c.obj = s.getStateObject(addr)
 	}
-	c.fastNoOp = allowNoOpSkip && s.transactionAccess == nil && !c.versioned && c.obj != nil && !c.obj.deleted
+	c.fastNoOp = allowNoOpSkip && c.obj != nil && !c.obj.deleted
 	return c
 }
 
@@ -671,26 +650,6 @@ func (c *LegacyTVMStorageCommitter) writeRow(slot tcommon.Hash, recordSlot bool,
 	if c.fastNoOp && len(c.obj.dirtyStorage) == 0 && hasBefore && before32 && value != (tcommon.Hash{}) && value == initialValue {
 		if recordSlot && s.shouldCaptureStoragePreimages() && c.obj != nil {
 			s.recordStoragePreimage(c.addr, c.obj.accountKVGeneration, key[:], slot)
-		}
-		return nil
-	}
-	if c.versioned {
-		var before []byte
-		if hasBefore {
-			if before32 {
-				initial := initialValue
-				before = initial[:]
-			} else {
-				before = beforeNon32
-			}
-		}
-		if err := s.WriteLegacyTVMStorageRow(c.addr, key, value, before); err != nil {
-			return err
-		}
-		if recordSlot && s.shouldCaptureStoragePreimages() {
-			if obj := s.stateObjects[c.addr]; obj != nil {
-				s.recordStoragePreimage(c.addr, obj.accountKVGeneration, key[:], slot)
-			}
 		}
 		return nil
 	}
@@ -741,7 +700,7 @@ func (c *LegacyTVMStorageCommitter) writeRow(slot tcommon.Hash, recordSlot bool,
 	obj := c.obj
 	var err error
 	if obj == nil || obj.deleted {
-		obj = s.getOrCreateAccountForField(c.addr, TransactionAccountFieldExistence)
+		obj = s.getOrCreateAccount(c.addr)
 		if obj == nil {
 			if err := s.Error(); err != nil {
 				return err
@@ -800,14 +759,14 @@ func (s *StateDB) WriteLegacyTVMStorageRow(addr tcommon.Address, key, value tcom
 	}
 	s.storageRowKeyScratch = key
 	if value == (tcommon.Hash{}) {
-		obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+		obj := s.getStateObject(addr)
 		if obj == nil {
 			return s.Error()
 		}
 		var err error
 		if before != nil {
 			err = s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], before, true, true)
-		} else if s.transactionVersionedReader == nil && !hasFreshAccountKVGeneration(obj) {
+		} else if !hasFreshAccountKVGeneration(obj) {
 			if obj.overrideClearedStorage {
 				err = s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], nil, false, true)
 			} else if cached, ok := obj.legacyStorageRows[key]; ok {
@@ -835,49 +794,35 @@ func (s *StateDB) WriteLegacyTVMStorageRow(addr tcommon.Address, key, value tcom
 		return nil
 	}
 	s.storageRowValScratch = value
-	var obj *stateObject
-	var err error
-	if before != nil {
-		obj = s.getOrCreateAccountForField(addr, TransactionAccountFieldExistence)
-		if obj == nil {
-			if err := s.Error(); err != nil {
-				return err
-			}
-			return fmt.Errorf("write legacy storage %s: create account failed", addr.Hex())
+	obj := s.getOrCreateAccount(addr)
+	if obj == nil {
+		if err := s.Error(); err != nil {
+			return err
 		}
-		err = s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, before, true, true)
-	} else if s.transactionVersionedReader == nil {
-		obj = s.getOrCreateAccountForField(addr, TransactionAccountFieldExistence)
-		if obj == nil {
-			if err := s.Error(); err != nil {
-				return err
-			}
-			return fmt.Errorf("write legacy storage %s: create account failed", addr.Hex())
-		}
-		if !hasFreshAccountKVGeneration(obj) {
-			if obj.overrideClearedStorage {
-				err = s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, true)
-			} else if cached, ok := obj.legacyStorageRows[key]; ok {
-				if !cached.hot {
-					cached.hot = true
-					obj.legacyStorageRows[key] = cached
-				}
-				if !cached.exists {
-					err = s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, true)
-				} else if cached.before32 {
-					prev := cached.value
-					err = s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, prev[:], true, true)
-				} else {
-					err = s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, cached.beforeNon32, true, true)
-				}
-			} else {
-				err = s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, false)
-			}
-		} else {
-			err = s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, false)
-		}
-	} else {
-		err = s.SetAccountKV(addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:])
+		return fmt.Errorf("write legacy storage %s: create account failed", addr.Hex())
 	}
-	return err
+	if before != nil {
+		return s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, before, true, true)
+	}
+	if !hasFreshAccountKVGeneration(obj) {
+		if obj.overrideClearedStorage {
+			return s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, true)
+		}
+		if cached, ok := obj.legacyStorageRows[key]; ok {
+			if !cached.hot {
+				cached.hot = true
+				obj.legacyStorageRows[key] = cached
+			}
+			if !cached.exists {
+				return s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, true)
+			}
+			if cached.before32 {
+				prev := cached.value
+				return s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, prev[:], true, true)
+			}
+			return s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, cached.beforeNon32, true, true)
+		}
+		return s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, false)
+	}
+	return s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, false)
 }

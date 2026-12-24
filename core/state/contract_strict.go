@@ -152,8 +152,7 @@ func (s *StateDB) getCodeStrictLoaded(addr tcommon.Address, obj *stateObject) ([
 // per-transaction full-bytecode bytes.Equal comparisons against obj.code.
 // Callers MUST treat the returned slice as immutable.
 func (s *StateDB) GetCodeReadOnlyStrict(addr tcommon.Address) ([]byte, tcommon.Hash, error) {
-	s.recordCodeRead(addr)
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return nil, tcommon.Hash{}, nil
 	}

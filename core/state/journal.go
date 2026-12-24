@@ -2,6 +2,7 @@ package state
 
 import (
 	"bytes"
+	"fmt"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
@@ -603,26 +604,23 @@ func (e kvChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tc
 // snapshots the prior root, generation, AND the dirty overlay, because the
 // reset clears the overlay and the post-reset overlay belongs to a new generation.
 type kvResetChange struct {
-	address                    tcommon.Address
-	prevRoot                   tcommon.Hash
-	prevGeneration             uint64
-	prevGenerationExists       bool
-	prevGenerationDirty        bool
-	prevSpeculativeGenOrigin   uint8
-	prevSpeculativeFirstGen    uint64
-	prevHasSpeculativeFirstGen bool
-	historyPrevGen             uint64
-	historyPrevGenExists       bool
-	hasHistoryPrevGen          bool
-	fromAccountCreate          bool
-	prevDirty                  map[string]kvEntry
-	prevKVDirtyLiveCount       int
-	prevContractMeta           *contractpb.SmartContract
-	prevContractMetaEncoded    []byte
-	prevContractMetaDirty      bool
-	prevStorage                map[tcommon.Hash]storageSlot
-	prevStorageHighWater       int
-	prevDirtyStorage           map[tcommon.Hash]storageOrigin
+	address                 tcommon.Address
+	prevRoot                tcommon.Hash
+	prevGeneration          uint64
+	prevGenerationExists    bool
+	prevGenerationDirty     bool
+	historyPrevGen          uint64
+	historyPrevGenExists    bool
+	hasHistoryPrevGen       bool
+	fromAccountCreate       bool
+	prevDirty               map[string]kvEntry
+	prevKVDirtyLiveCount    int
+	prevContractMeta        *contractpb.SmartContract
+	prevContractMetaEncoded []byte
+	prevContractMetaDirty   bool
+	prevStorage             map[tcommon.Hash]storageSlot
+	prevStorageHighWater    int
+	prevDirtyStorage        map[tcommon.Hash]storageOrigin
 	prevDirtyStorageHighWater  int
 	resetAtFinalizeEpoch       uint64
 }
@@ -640,9 +638,6 @@ func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, _ m
 	obj.legacyDelegation = nil
 	obj.accountKVGeneration = e.prevGeneration
 	obj.accountKVGenerationDirty = e.prevGenerationDirty
-	obj.speculativeGenOrigin = e.prevSpeculativeGenOrigin
-	obj.speculativeFirstGen = e.prevSpeculativeFirstGen
-	obj.hasSpeculativeFirstGen = e.prevHasSpeculativeFirstGen
 	obj.releaseKVDirty()
 	obj.kvDirty = e.prevDirty
 	obj.kvDirtyHighWater = len(e.prevDirty)
@@ -700,29 +695,6 @@ func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, _ m
 	clearAccountResourceRawCache(obj)
 	clearAccountFrozenBandwidthCache(obj)
 	obj.accountTronPowerLoaded = false
-}
-
-// hiddenObjectDisplaceChange records a local stateObject that was hidden by a
-// versioned account tombstone and displaced by a temporary account creation.
-// Reverting restores the hidden overlay into stateObjects (where versioned
-// rehydration re-hides it if the active reader still reports absence, or leaves
-// it active after unbind). prevGen/hasPrevGen capture the discarded effective
-// generation so successful displacement emits inverse restorations for any
-// earlier flushed KV rows in that namespace (R10-P1-04), and
-// displacedAtFinalizeEpoch lets revertForState finalize present-zero storage
-// slots if FinalizeTransaction ran while the object was displaced (R11-P2-02).
-type hiddenObjectDisplaceChange struct {
-	address                  tcommon.Address
-	prevHidden               *stateObject
-	prevGen                  uint64
-	hasPrevGen               bool
-	displacedAtFinalizeEpoch uint64
-}
-
-func (e hiddenObjectDisplaceChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
-	if e.prevHidden != nil {
-		stateObjects[e.address] = e.prevHidden
-	}
 }
 
 // kvGenerationHistoryChange retains the physical before-image of the counter
@@ -786,7 +758,6 @@ func (e resourceWeightChange) revert(_ map[tcommon.Address]*stateObject, _ map[t
 // journal tracks state changes for snapshot/revert.
 type journal struct {
 	entries              []journalChange
-	transactionAccess    *TransactionAccessRecorder
 	accountChanges       journalSlab[accountChange]
 	accountScalarChanges journalSlab[accountScalarChange]
 	kvChanges            journalSlab[kvChange]
@@ -841,10 +812,54 @@ func (j *journal) allocStorageChange(address tcommon.Address, key, prev tcommon.
 }
 
 func (j *journal) append(entry journalChange) {
-	if j.transactionAccess != nil {
-		j.transactionAccess.recordJournalWrite(entry)
-	}
 	j.entries = append(j.entries, entry)
+}
+
+func hasLiveKVDirtyEntry(kv map[string]kvEntry) bool {
+	for _, entry := range kv {
+		if !entry.deleted {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLiveDirtyStorage(obj *stateObject) bool {
+	if obj == nil {
+		return false
+	}
+	for slot := range obj.dirtyStorage {
+		if obj.storage[slot].value != (tcommon.Hash{}) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *StateDB) recomputeDurableAbsentGeneration(addr tcommon.Address) (uint64, bool) {
+	if st, ok := s.effectiveCurrentSyntheticOwner(addr); ok {
+		return st.gen, true
+	}
+	if liveGen, isLive := s.effectiveLivePublishedOwner(addr); isLive {
+		if obj := s.stateObjects[addr]; obj == nil || (!obj.deleted && !obj.selfDestructed) {
+			return liveGen, true
+		}
+	}
+	durableGen, genExists, genErr := s.readDurableStateKVGeneration(addr)
+	if genErr != nil {
+		s.setError(fmt.Errorf("reload durable kv generation %s: %w", addr.Hex(), genErr))
+		return 0, false
+	}
+	if fg, okFG := s.effectiveCurrentKVGeneration(addr); okFG && fg.curExists {
+		if !genExists || fg.curGen > durableGen {
+			durableGen = fg.curGen
+			genExists = true
+		}
+	}
+	if genExists {
+		return durableGen + 1, true
+	}
+	return 0, true
 }
 
 func (j *journal) length() int {
@@ -967,8 +982,6 @@ func journalEntryAddress(entry journalChange) (tcommon.Address, bool) {
 		return e.address, true
 	case kvResetChange:
 		return e.address, true
-	case hiddenObjectDisplaceChange:
-		return e.address, true
 	}
 	return tcommon.Address{}, false
 }
@@ -976,7 +989,6 @@ func journalEntryAddress(entry journalChange) (tcommon.Address, bool) {
 func (j *journal) revertForState(s *StateDB, to int) bool {
 	revertedShielded := false
 	checkShielded := s.shieldedBest.valid || s.shieldedBest.currentMatches
-	hasVersioned := s.transactionVersionedReader != nil
 	type noJournalKVKey struct {
 		addr   tcommon.Address
 		mapKey string
@@ -991,8 +1003,6 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 		prevSyntheticCandidate bool
 	}
 	var (
-		versionedRevertedAddrs     map[tcommon.Address]struct{}
-		clearAllStorageCheckedAddr map[tcommon.Address]struct{}
 		revertedDurableAbsentAddrs map[tcommon.Address]struct{}
 		revertedMetaAddrs          map[tcommon.Address]struct{}
 		minAccUndoIdx              map[tcommon.Address]int
@@ -1006,16 +1016,6 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 			revertedShielded = true
 		}
 		addr, hasAddr := journalEntryAddress(entry)
-		// R8-P2-03: If a versioned tombstone hid an object carrying local
-		// deletions/zero-storage overlays, bring it back into stateObjects
-		// before replaying its journal undo entry.
-		if hasAddr && s.stateObjects[addr] == nil && len(s.transactionVersionedHidden) > 0 {
-			if hidden, ok := s.transactionVersionedHidden[addr]; ok {
-				s.stateObjects[addr] = hidden
-				delete(s.transactionVersionedHidden, addr)
-				delete(s.transactionVersionedMissing, addr)
-			}
-		}
 		// R7-P2-01: Schedule deferred optimized-row reconciliation whenever
 		// rollback can restore any unreconciled dirtyStorage origin (reset,
 		// overlay-clear, reconciliation-marker revert, displaced hidden overlay,
@@ -1061,54 +1061,6 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 					break
 				}
 			}
-		case hiddenObjectDisplaceChange:
-			if e.prevHidden != nil {
-				if e.displacedAtFinalizeEpoch != s.txFinalizeEpoch {
-					for slotKey := range e.prevHidden.dirtyStorage {
-						if slot, ok := e.prevHidden.storage[slotKey]; ok && slot.value == (tcommon.Hash{}) && slot.exists {
-							slot.exists = false
-							e.prevHidden.cacheStorageSlot(slotKey, slot)
-						}
-					}
-				}
-				for _, origin := range e.prevHidden.dirtyStorage {
-					if !origin.reconciledOpt {
-						s.needStorageOptReconcile = true
-						break
-					}
-				}
-			}
-		}
-		// R7-P3-01: Delete single slots in O(1); accumulate addresses needing
-		// full storage-checked invalidation for one pass after the loop.
-		if hasVersioned && len(s.transactionVersionedStorageChecked) > 0 && hasAddr {
-			switch e := entry.(type) {
-			case *storageChange:
-				if e != nil {
-					delete(s.transactionVersionedStorageChecked, transactionVersionedStorageKey{address: addr, key: e.key})
-				}
-			case storageOverlayClearChange:
-				delete(s.transactionVersionedStorageChecked, transactionVersionedStorageKey{address: addr, key: e.key})
-			case kvResetChange, contractMetaChange, contractMetadataKVChange, hiddenObjectDisplaceChange:
-				if clearAllStorageCheckedAddr == nil {
-					clearAllStorageCheckedAddr = make(map[tcommon.Address]struct{}, 2)
-				}
-				clearAllStorageCheckedAddr[addr] = struct{}{}
-			case kvChange:
-				if kvMapKeyAffectsContractStorage(e.mapKey) {
-					if clearAllStorageCheckedAddr == nil {
-						clearAllStorageCheckedAddr = make(map[tcommon.Address]struct{}, 2)
-					}
-					clearAllStorageCheckedAddr[addr] = struct{}{}
-				}
-			case *kvChange:
-				if e != nil && kvMapKeyAffectsContractStorage(e.mapKey) {
-					if clearAllStorageCheckedAddr == nil {
-						clearAllStorageCheckedAddr = make(map[tcommon.Address]struct{}, 2)
-					}
-					clearAllStorageCheckedAddr[addr] = struct{}{}
-				}
-			}
 		}
 		// R18-P2-03 / R18-P3-04: Track the earliest undone journal index per
 		// account / KV key ONLY when at least one no-journal touch lies past
@@ -1149,19 +1101,6 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 						minAccUndoIdx = make(map[tcommon.Address]int, 2)
 					}
 					minAccUndoIdx[e.address] = i
-				}
-			case hiddenObjectDisplaceChange:
-				if trackNoJournalAcc {
-					if minAccUndoIdx == nil {
-						minAccUndoIdx = make(map[tcommon.Address]int, 2)
-					}
-					minAccUndoIdx[e.address] = i
-				}
-				if trackNoJournalKV {
-					if minKVResetUndoIdx == nil {
-						minKVResetUndoIdx = make(map[tcommon.Address]int, 2)
-					}
-					minKVResetUndoIdx[e.address] = i
 				}
 			case kvChange:
 				if trackNoJournalKV {
@@ -1265,12 +1204,6 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 					revertedDurableAbsentAddrs[addr] = struct{}{}
 				}
 			}
-			if hasVersioned {
-				if versionedRevertedAddrs == nil {
-					versionedRevertedAddrs = make(map[tcommon.Address]struct{}, 4)
-				}
-				versionedRevertedAddrs[addr] = struct{}{}
-			}
 		}
 		if recyclable, ok := entry.(recyclableJournalChange); ok {
 			recyclable.release()
@@ -1364,15 +1297,6 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 		s.domainChangeNoJournalKVs = compactKV(s.domainChangeNoJournalKVs)
 		s.domainStageRetainedNoJournalKVs = compactKV(s.domainStageRetainedNoJournalKVs)
 	}
-	if len(clearAllStorageCheckedAddr) > 0 && len(s.transactionVersionedStorageChecked) > 0 {
-		s.versionedStorageCheckedFullScans++
-		for k := range s.transactionVersionedStorageChecked {
-			s.versionedStorageCheckedVisits++
-			if _, ok := clearAllStorageCheckedAddr[k.address]; ok {
-				delete(s.transactionVersionedStorageChecked, k)
-			}
-		}
-	}
 	// R8-P3-01 / R8-P2-01 / R7-P2-04 / R7-P2-05: Evaluate durable-absent
 	// eviction and implicit generation repair ONCE per unique reverted address
 	// after journal replay so rolling back N entries on one wrapper stays O(N).
@@ -1381,22 +1305,12 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 		if obj == nil || !obj.blockStartLatestLoaded || obj.blockStartLatestExists {
 			continue
 		}
-		shouldEvict := false
-		if hasVersioned {
-			shouldEvict = !stateObjectHasLocalState(obj)
-		} else {
-			shouldEvict = !stateObjectHasMaterialLocalState(obj)
-		}
-		if shouldEvict {
+		if !stateObjectHasMaterialLocalState(obj) {
 			delete(s.stateObjects, addr)
 			delete(s.dirtyObjects, addr)
 			delete(s.dirtyContractMeta, addr)
 			continue
 		}
-		// R13-P1-02: Restore effective durable-absent generation BEFORE applying
-		// versioned reader overrides so rollback under an empty active reader
-		// never leaves a reconstructed material wrapper on deleted generation 0,
-		// while explicit reader generation overrides still take precedence below.
 		if s.Error() == nil && !obj.deleted && !obj.selfDestructed && !obj.accountKVGenerationDirty && stateObjectHasMaterialLocalState(obj) {
 			if wantGen, ok := s.recomputeDurableAbsentGeneration(addr); ok {
 				if to == 0 || (!s.domainCaptureRevertedPastAccepted && !s.changeSet.revertedPastAccepted) || wantGen > obj.accountKVGeneration {
@@ -1416,44 +1330,6 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 		s.markContractMetaDirty(addr)
 		if _, dirty := obj.kvDirty[contractMetaCompositeKey]; !dirty {
 			s.needContractMetaReconcile = true
-		}
-	}
-	for addr := range versionedRevertedAddrs {
-		origObj := s.stateObjects[addr]
-		if origObj == nil {
-			delete(s.transactionVersionedHydrated, addr)
-			delete(s.transactionVersionedMissing, addr)
-			continue
-		}
-		// R13-P2-06: Apply the same pre- and post-hydration sticky-error guards
-		// during journal rollback so a poisoned StateDB or malformed versioned
-		// override never overwrites a cached wrapper or mutates hydration maps.
-		if s.Error() != nil {
-			continue
-		}
-		obj := s.hydrateTransactionVersionedAccount(addr, origObj)
-		if s.Error() != nil {
-			continue
-		}
-		delete(s.transactionVersionedMissing, addr)
-		s.transactionVersionedHydrated[addr] = struct{}{}
-		if obj == nil {
-			if stateObjectHasLocalState(origObj) {
-				if s.transactionVersionedHidden == nil {
-					s.transactionVersionedHidden = make(map[tcommon.Address]*stateObject, 4)
-				}
-				s.transactionVersionedHidden[addr] = origObj
-			} else {
-				delete(s.dirtyObjects, addr)
-				delete(s.dirtyContractMeta, addr)
-			}
-			delete(s.stateObjects, addr)
-			s.transactionVersionedMissing[addr] = struct{}{}
-		} else {
-			if obj.dirtySet == nil {
-				obj.dirtySet = s.dirtyObjects
-			}
-			s.stateObjects[addr] = obj
 		}
 	}
 	return revertedShielded

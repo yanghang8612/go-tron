@@ -725,25 +725,6 @@ func TestDefaultPermissionMissCacheSurvivesEvictionAndInvalidates(t *testing.T) 
 		t.Fatalf("expected defaultPermissionMissCache to survive eviction, len=%d", len(sdb.defaultPermissionMissCache))
 	}
 
-	// OCC recorder must still record the AccountPermissionAux read on a cache hit.
-	var rec TransactionAccessRecorder
-	rec.Reset(8)
-	sdb.SetTransactionAccessRecorder(&rec)
-	perm, exists, err := sdb.AccountPermissionOrMissing(addr, 0)
-	sdb.SetTransactionAccessRecorder(nil)
-	if err != nil || !exists || perm != nil {
-		t.Fatalf("OCC hit id=0: perm=%v exists=%v err=%v", perm, exists, err)
-	}
-	sawPermRead := false
-	for _, r := range rec.CaptureReadSet().Reads {
-		if r.Key.Kind == TransactionAccessAccountKV && r.Key.Address == addr && r.Key.KVDomain == kvdomains.AccountPermissionAux {
-			sawPermRead = true
-		}
-	}
-	if !sawPermRead {
-		t.Fatal("expected OCC AccountPermissionAux read to be recorded on miss-cache hit")
-	}
-
 	// Copy must start with a clean miss cache (never aliasing parent).
 	cp, err := sdb.Copy()
 	if err != nil {
@@ -765,7 +746,7 @@ func TestDefaultPermissionMissCacheSurvivesEvictionAndInvalidates(t *testing.T) 
 	if len(sdb.defaultPermissionMissCache) != 0 {
 		t.Fatalf("expected miss cache invalidated after permission write, got %d", len(sdb.defaultPermissionMissCache))
 	}
-	perm, exists, err = sdb.AccountPermissionOrMissing(addr, 0)
+	perm, exists, err := sdb.AccountPermissionOrMissing(addr, 0)
 	if err != nil || !exists || perm == nil || perm.PermissionName != "custom-owner" {
 		t.Fatalf("post-write id=0: perm=%v exists=%v err=%v", perm, exists, err)
 	}
@@ -1025,20 +1006,7 @@ func TestCleanAccountDemotionPreservesDefaultPermissionMissOnly(t *testing.T) {
 	}
 }
 
-type staticVersionedKVReader struct {
-	key    TransactionAccessKey
-	value  TransactionWriteValue
-	writer int
-}
-
-func (r *staticVersionedKVReader) ReadTransactionVersionedValue(key TransactionAccessKey, txIndex int) (TransactionWriteValue, int, bool) {
-	if key == r.key && r.writer < txIndex {
-		return r.value, r.writer, true
-	}
-	return TransactionWriteValue{}, 0, false
-}
-
-func TestPromotedDefaultPermissionMissInvalidatedByVersionedReader(t *testing.T) {
+func TestPromotedDefaultPermissionMissInvalidatedByStoreRebind(t *testing.T) {
 	db := NewDatabase(ethrawdb.NewMemoryDatabase())
 	sdb, err := New(tcommon.Hash{}, db)
 	if err != nil {
@@ -1058,86 +1026,16 @@ func TestPromotedDefaultPermissionMissInvalidatedByVersionedReader(t *testing.T)
 	}
 	_ = sdb.GetBalance(addr)
 
-	versionedOwner := &corepb.Permission{
+	otherOwner := &corepb.Permission{
 		Type:           corepb.Permission_Owner,
 		Id:             0,
-		PermissionName: "versioned-owner",
+		PermissionName: "rebound-owner",
 		Threshold:      1,
 		Keys:           []*corepb.Key{{Address: addr.Bytes(), Weight: 1}},
 	}
-	encodedOwner, err := appendAccountPermission(nil, versionedOwner)
-	if err != nil {
-		t.Fatal(err)
-	}
-	vReader := &staticVersionedKVReader{
-		key: TransactionAccessKey{
-			Kind:       TransactionAccessAccountKV,
-			Address:    addr,
-			KVDomain:   kvdomains.AccountPermissionAux,
-			LogicalKey: string(accountOwnerPermissionKey),
-		},
-		value:  TransactionWriteValue{Exists: true, Value: encodedOwner},
-		writer: 1,
-	}
-
-	for _, tc := range []struct {
-		name        string
-		prepare     func(*StateDB)
-		copy        func(*StateDB) (*StateDB, error)
-		expectPoint bool
-	}{
-		{
-			name:        "Copy",
-			copy:        func(s *StateDB) (*StateDB, error) { return s.Copy() },
-			expectPoint: true,
-		},
-		{
-			name: "CopyBlockExecutionBaseDirtyBalance",
-			prepare: func(s *StateDB) {
-				// Make the promoted account dirty via an unrelated balance change so
-				// CopyBlockExecutionBase retains the object and its negative point cache.
-				s.AddBalance(addr, 1)
-			},
-			copy:        func(s *StateDB) (*StateDB, error) { return s.CopyBlockExecutionBase() },
-			expectPoint: true,
-		},
-		{
-			name: "CopyFullMaterializedPermissions",
-			prepare: func(s *StateDB) {
-				// Fully materialize permissions via GetAccount before copying.
-				_ = s.GetAccount(addr)
-			},
-			copy: func(s *StateDB) (*StateDB, error) { return s.Copy() },
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			base, err := sdb.Copy()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if tc.prepare != nil {
-				tc.prepare(base)
-			}
-			cp, err := tc.copy(base)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if tc.expectPoint {
-				obj := cp.stateObjects[addr]
-				if obj == nil || !obj.accountPermissionPointLoaded || obj.accountPermissionPoint != nil {
-					t.Fatalf("%s did not retain negative permission point before versioned bind: obj=%v", tc.name, obj)
-				}
-			}
-			cp.SetTransactionVersionedValueReader(vReader, 2)
-			perm, exists, err := cp.AccountPermissionOrMissing(addr, 0)
-			if err != nil || !exists || perm == nil || perm.GetPermissionName() != "versioned-owner" {
-				t.Fatalf("%s AccountPermissionOrMissing = (%v, %v, %v), want versioned-owner", tc.name, perm, exists, err)
-			}
-		})
-	}
 
 	// Switching the underlying physical KV store via SetAccountKVIndexStore must
-	// also invalidate retained permission caches on active promoted objects.
+	// invalidate retained permission caches on active promoted objects.
 	otherKV := ethrawdb.NewMemoryDatabase()
 	otherDB := NewDatabase(otherKV)
 	otherSDB, err := New(tcommon.Hash{}, otherDB)
@@ -1145,7 +1043,7 @@ func TestPromotedDefaultPermissionMissInvalidatedByVersionedReader(t *testing.T)
 		t.Fatal(err)
 	}
 	otherSDB.CreateAccount(addr, corepb.AccountType_Normal)
-	if err := otherSDB.writeAccountPermissions(otherSDB.stateObjects[addr], versionedOwner, nil, nil); err != nil {
+	if err := otherSDB.writeAccountPermissions(otherSDB.stateObjects[addr], otherOwner, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := otherSDB.Commit(); err != nil {
@@ -1160,7 +1058,7 @@ func TestPromotedDefaultPermissionMissInvalidatedByVersionedReader(t *testing.T)
 	}
 	rebound.SetAccountKVIndexStore(otherKV)
 	perm, exists, err := rebound.AccountPermissionOrMissing(addr, 0)
-	if err != nil || !exists || perm == nil || perm.GetPermissionName() != "versioned-owner" {
-		t.Fatalf("post-SetAccountKVIndexStore AccountPermissionOrMissing = (%v, %v, %v), want versioned-owner", perm, exists, err)
+	if err != nil || !exists || perm == nil || perm.GetPermissionName() != "rebound-owner" {
+		t.Fatalf("post-SetAccountKVIndexStore AccountPermissionOrMissing = (%v, %v, %v), want rebound-owner", perm, exists, err)
 	}
 }

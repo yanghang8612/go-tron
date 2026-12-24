@@ -17,7 +17,7 @@ import (
 // while processor rollback is still possible.
 func (s *StateDB) BeginCanonicalStorageReadScope(number uint64) (func() error, error) {
 	noop := func() error { return nil }
-	if s == nil || s.transactionVersionedReader != nil {
+	if s == nil {
 		return noop, nil
 	}
 	if s.storageReadScope != nil {

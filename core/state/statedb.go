@@ -78,38 +78,8 @@ type StateDB struct {
 	stateObjects map[tcommon.Address]*stateObject
 	witnesses    map[tcommon.Address]*types.Witness
 
-	// transactionVersionedReader is installed only on block-scoped speculative
-	// views. It overlays canonical post-images published before the retry's
-	// frozen transaction boundary without replaying every prefix WriteSet into a
-	// private StateDB. Canonical execution never installs this reader.
-	transactionVersionedReader   TransactionVersionedValueReader
-	transactionVersionedTxIndex  int
-	transactionVersionedHydrated map[tcommon.Address]struct{}
-	transactionVersionedMissing  map[tcommon.Address]struct{}
-	// transactionVersionedHidden preserves local stateObjects carrying pending
-	// deletions/zero-storage overlays while a replacement versioned reader
-	// reports account absence so reads observe absence without discarding local
-	// mutations on subsequent unbind or rollback.
-	transactionVersionedHidden map[tcommon.Address]*stateObject
-	// transactionVersionedStorageChecked distinguishes task-local dirty slots
-	// from clean cache entries inherited from a reverted retry template. The
-	// latter must be checked once against the immutable canonical prefix before
-	// their cached block-start value is trusted.
-	transactionVersionedStorageChecked map[transactionVersionedStorageKey]struct{}
-	// Test-observable counters for revertForState full-map invalidation scans,
-	// physical-storage conflict lookups, and versioned unbind journal scans.
-	versionedStorageCheckedFullScans uint64
-	versionedStorageCheckedVisits    uint64
-	optConflictSlotVisits            uint64
-	versionedUnbindJournalScans      uint64
-	versionedUnbindPreimageVisits    uint64
-	// Journal and preimage lengths captured when the active
-	// transactionVersionedReader was bound, so implicit unbind preimage
-	// reconciliation never touches pre-binding records (R12-P2-02).
-	versionedBindJournalMark     int
-	versionedBindPreimageMark    int
-	versionedSessionJournalMark  int
-	versionedSessionPreimageMark int
+	// Test-observable counter for physical-storage conflict lookups.
+	optConflictSlotVisits uint64
 	// Copy-carried immutable effective published synthetic-owner, KV-generation,
 	// live-owner, and physical KV/storage-slot baselines preserved across Copy /
 	// CopyBlockExecutionBase (including nested copies and gen-0 synthetic
@@ -150,8 +120,6 @@ type StateDB struct {
 	copiedUnpublishedNoJournalAccounts           []accountFinalDomainTouch
 	copiedUnpublishedNoJournalKVs                []kvFinalDomainTouch
 	copiedUnpublishedUnreplayable                bool
-	copiedUnpublishedFromVersioned               bool
-	localNoJournalFromVersioned                  bool
 	copiedFromTemporalCapture                    bool
 	copiedHasUnpublishedStage                    bool
 	domainStageRetainedCopiedUnpublishedJournal  []journalChange
@@ -384,12 +352,6 @@ type StateDB struct {
 
 	dynProps *DynamicProperties
 
-	// transactionAccess is installed only around canonical transaction
-	// execution by the P4 versioned-shadow planner. StateDB remains confined to
-	// the execution goroutine, so recording needs no synchronization. Copies and
-	// RPC simulations intentionally start with this nil.
-	transactionAccess *TransactionAccessRecorder
-
 	// originRoot is the CommitmentDomain root at the time of the last successful
 	// Commit (or the root passed to New).
 	originRoot ethcommon.Hash
@@ -509,35 +471,6 @@ type shieldedBestCache struct {
 	blockNum       int64
 	root           [32]byte
 	currentMatches bool
-}
-
-// SetTransactionAccessRecorder installs a transaction-scoped observe-only
-// access recorder. Passing nil disables capture. The recorder never changes
-// state values, journal entries, snapshots, or commit behavior.
-func (s *StateDB) SetTransactionAccessRecorder(recorder *TransactionAccessRecorder) {
-	s.SwapTransactionAccessRecorder(recorder)
-}
-
-// HasTransactionAccessRecorder reports whether an OCC transaction access
-// recorder is currently attached to this StateDB.
-func (s *StateDB) HasTransactionAccessRecorder() bool {
-	return s != nil && s.transactionAccess != nil
-}
-
-// SwapTransactionAccessRecorder installs recorder and returns the previous
-// transaction-scoped recorder. Nested rollback-only execution uses this to
-// restore recorder ownership on every success and error exit without exposing
-// the recorder field itself.
-func (s *StateDB) SwapTransactionAccessRecorder(recorder *TransactionAccessRecorder) *TransactionAccessRecorder {
-	if s == nil {
-		return nil
-	}
-	previous := s.transactionAccess
-	s.transactionAccess = recorder
-	if s.journal != nil {
-		s.journal.transactionAccess = recorder
-	}
-	return previous
 }
 
 // BeginStorageReadObservation enables capture of ContractStorage logical slots
@@ -3235,7 +3168,7 @@ func (s *StateDB) SetShortLivedReadView() {
 // archive LatestReader view), permitting execution-confined derived caches such
 // as BlackholeAddress, contractRuntimeCache, and defaultPermissionMissCache.
 func (s *StateDB) supportsExecutionReadCaches() bool {
-	if s == nil || s.shortLivedReadView || s.transactionVersionedReader != nil {
+	if s == nil || s.shortLivedReadView {
 		return false
 	}
 	if s.accountKVLatestReader == nil {
@@ -4750,12 +4683,9 @@ func (s *StateDB) AccountReference(addr tcommon.Address) *types.Account {
 }
 
 // AccountResourceReference returns the live account with only its resource row
-// materialized. Callers must restrict themselves to resource-bearing fields;
-// unlike AccountReference this records a typed resource dependency rather than
-// consuming the whole Account envelope version.
+// materialized.
 func (s *StateDB) AccountResourceReference(addr tcommon.Address) *types.Account {
-	s.recordAccountFieldRead(addr, TransactionAccountFieldExistence)
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldFrozenResource)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return nil
 	}
@@ -4770,8 +4700,7 @@ func (s *StateDB) AccountResourceReference(addr tcommon.Address) *types.Account 
 // lives entirely in the compact account envelope, avoiding an AccountResourceAux
 // lookup on BANDWIDTH undelegations and self-destruct merges.
 func (s *StateDB) AccountResourceUsageReference(addr tcommon.Address, resource corepb.ResourceCode) *types.Account {
-	s.recordAccountFieldRead(addr, TransactionAccountFieldExistence)
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldFrozenResource)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return nil
 	}
@@ -4791,8 +4720,7 @@ func (s *StateDB) AccountResourceUsageReference(addr tcommon.Address, resource c
 // DelegateResource/UnDelegateResource transaction. V2 balances remain
 // point-addressable via GetFrozenV2Amount.
 func (s *StateDB) AccountDelegationResourceReference(addr tcommon.Address, resource corepb.ResourceCode) *types.Account {
-	s.recordAccountFieldRead(addr, TransactionAccountFieldExistence)
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldFrozenResource)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return nil
 	}
@@ -4870,10 +4798,6 @@ func (s *StateDB) getOrCreateAccount(addr tcommon.Address) *stateObject {
 	return s.getOrCreateAccountLoaded(addr, s.getStateObject(addr))
 }
 
-func (s *StateDB) getOrCreateAccountForField(addr tcommon.Address, field TransactionAccountField) *stateObject {
-	return s.getOrCreateAccountLoaded(addr, s.getStateObjectForField(addr, field))
-}
-
 func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObject) *stateObject {
 	if s.Error() != nil {
 		return nil
@@ -4889,10 +4813,9 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 		prevSynth    flushedSyntheticOwnerState
 		hasPrevSynth bool
 	)
-	if obj == nil && s.transactionVersionedReader == nil {
-		// R14-P1-03 / R15-P1-04 / R17-P1-01 / R17-P1-02: Preserve settled
-		// (overlay -> flushed -> copied) synthetic occupancy even if an
-		// unaccepted disappearance preview temporarily hid it in pending*.
+	if obj == nil {
+		// Preserve settled (overlay -> flushed -> copied) synthetic occupancy
+		// even if an unaccepted disappearance preview temporarily hid it in pending*.
 		if prevSynth, hasPrevSynth = s.effectiveCurrentSyntheticOwner(addr); !hasPrevSynth {
 			prevSynth, hasPrevSynth = s.settledSyntheticOwner(addr)
 		}
@@ -4906,21 +4829,8 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 		prevStartLatest = obj.blockStartLatest
 		prevStartLatestExists = obj.blockStartLatestExists
 		prevStartLatestAliased = obj.blockStartLatestAliased
-	} else if s.Error() == nil && s.transactionVersionedReader == nil {
+	} else if s.Error() == nil {
 		prevStartLatestLoaded = true
-	}
-	if obj == nil && len(s.transactionVersionedHidden) > 0 {
-		if hidden, ok := s.transactionVersionedHidden[addr]; ok && hidden != nil {
-			delete(s.transactionVersionedHidden, addr)
-			delete(s.transactionVersionedMissing, addr)
-			s.journal.append(hiddenObjectDisplaceChange{
-				address:                  addr,
-				prevHidden:               hidden,
-				prevGen:                  hidden.accountKVGeneration,
-				hasPrevGen:               true,
-				displacedAtFinalizeEpoch: s.txFinalizeEpoch,
-			})
-		}
 	}
 	// Journal the pre-create shape so revert can restore either a truly
 	// missing account or a pending-delete object from an earlier tx in the
@@ -4928,10 +4838,10 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 	beforeJournalLen := s.journal.length()
 	s.journalAccount(addr, obj)
 	if hasPrevSynth && s.journal.length() > beforeJournalLen {
-		// R14-P1-03 / R14-P2-06: Preserve the published synthetic owner's
-		// envelope for history while keeping e.prev == nil for rollback, and
-		// resolve dynamically against the collection boundary via
-		// prevSyntheticCandidate so discarded previews still emit absent->new.
+		// Preserve the published synthetic owner's envelope for history while
+		// keeping e.prev == nil for rollback, and resolve dynamically against
+		// the collection boundary via prevSyntheticCandidate so discarded
+		// previews still emit absent->new.
 		if ac, ok := s.journal.entries[s.journal.length()-1].(*accountChange); ok && ac != nil && ac.address == addr && ac.prev == nil {
 			ac.prevSyntheticCandidate = true
 			if len(prevSynth.envelope) > 0 {
@@ -4956,24 +4866,6 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 	s.settleOversizedStorageSample(addr)
 	obj = s.newEmptyStateObject(addr)
 	obj.accountKVGeneration = nextGeneration
-	if prevObj != nil && prevObj.speculativeGenOrigin != speculativeGenOriginNone {
-		// R11-P1-02 / R12-P1-03: Preserve inherited speculative provenance and
-		// earliest pending speculative generation across recreation so copies
-		// and originals reconcile identically and rollback still rebases every
-		// incarnation together.
-		obj.speculativeGenOrigin = prevObj.speculativeGenOrigin
-		if prevObj.hasSpeculativeFirstGen {
-			obj.speculativeFirstGen = prevObj.speculativeFirstGen
-			obj.hasSpeculativeFirstGen = true
-		} else {
-			obj.speculativeFirstGen = prevObj.accountKVGeneration
-			obj.hasSpeculativeFirstGen = true
-		}
-	} else if s.transactionVersionedReader != nil {
-		obj.speculativeGenOrigin = speculativeGenOriginCreated
-		obj.speculativeFirstGen = nextGeneration
-		obj.hasSpeculativeFirstGen = true
-	}
 	obj.blockStartLatest = prevStartLatest
 	obj.blockStartLatestExists = prevStartLatestExists
 	obj.blockStartLatestLoaded = prevStartLatestLoaded
@@ -4996,13 +4888,9 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 	// the java AccountStateRoot. A fresh account (generation 0) records nothing,
 	// matching prior behavior.
 	if nextGeneration > 0 {
-		s.recordAccountKVGenerationWrite(addr)
 		var prevDirty map[string]kvEntry
 		var prevKVDirtyLiveCount int
 		var prevGenerationDirty bool
-		var prevSpeculativeGenOrigin uint8
-		var prevSpeculativeFirstGen uint64
-		var prevHasSpeculativeFirstGen bool
 		var prevContractMeta *contractpb.SmartContract
 		var prevContractMetaEncoded []byte
 		var prevContractMetaDirty bool
@@ -5012,9 +4900,6 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 		var prevDirtyStorageHighWater int
 		if prevObj != nil {
 			prevGenerationDirty = prevObj.accountKVGenerationDirty
-			prevSpeculativeGenOrigin = prevObj.speculativeGenOrigin
-			prevSpeculativeFirstGen = prevObj.speculativeFirstGen
-			prevHasSpeculativeFirstGen = prevObj.hasSpeculativeFirstGen
 			if len(prevObj.kvDirty) > 0 {
 				prevDirty = make(map[string]kvEntry, len(prevObj.kvDirty))
 				for k, v := range prevObj.kvDirty {
@@ -5038,28 +4923,25 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 			prevRoot = prevObj.accountKVRoot
 		}
 		s.journal.append(kvResetChange{
-			address:                    addr,
-			prevRoot:                   prevRoot,
-			prevGeneration:             nextGeneration - 1,
-			prevGenerationExists:       true,
-			prevGenerationDirty:        prevGenerationDirty,
-			prevSpeculativeGenOrigin:   prevSpeculativeGenOrigin,
-			prevSpeculativeFirstGen:    prevSpeculativeFirstGen,
-			prevHasSpeculativeFirstGen: prevHasSpeculativeFirstGen,
-			historyPrevGen:             durableGen,
-			historyPrevGenExists:       durableGenExists,
-			hasHistoryPrevGen:          prevObj == nil && s.transactionVersionedReader == nil,
-			fromAccountCreate:          true,
-			prevDirty:                  prevDirty,
-			prevKVDirtyLiveCount:       prevKVDirtyLiveCount,
-			prevContractMeta:           prevContractMeta,
-			prevContractMetaEncoded:    prevContractMetaEncoded,
-			prevContractMetaDirty:      prevContractMetaDirty,
-			prevStorage:                prevStorage,
-			prevStorageHighWater:       prevStorageHighWater,
-			prevDirtyStorage:           prevDirtyStorage,
-			prevDirtyStorageHighWater:  prevDirtyStorageHighWater,
-			resetAtFinalizeEpoch:       s.txFinalizeEpoch,
+			address:                   addr,
+			prevRoot:                  prevRoot,
+			prevGeneration:            nextGeneration - 1,
+			prevGenerationExists:      true,
+			prevGenerationDirty:       prevGenerationDirty,
+			historyPrevGen:            durableGen,
+			historyPrevGenExists:      durableGenExists,
+			hasHistoryPrevGen:         prevObj == nil,
+			fromAccountCreate:         true,
+			prevDirty:                 prevDirty,
+			prevKVDirtyLiveCount:      prevKVDirtyLiveCount,
+			prevContractMeta:          prevContractMeta,
+			prevContractMetaEncoded:   prevContractMetaEncoded,
+			prevContractMetaDirty:     prevContractMetaDirty,
+			prevStorage:               prevStorage,
+			prevStorageHighWater:      prevStorageHighWater,
+			prevDirtyStorage:          prevDirtyStorage,
+			prevDirtyStorageHighWater: prevDirtyStorageHighWater,
+			resetAtFinalizeEpoch:      s.txFinalizeEpoch,
 		})
 		obj.accountKVGenerationDirty = true
 	}
@@ -5088,7 +4970,7 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 
 // GetBalance returns the TRX balance of the account.
 func (s *StateDB) GetBalance(addr tcommon.Address) int64 {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldBalance)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return 0
 	}
@@ -5097,11 +4979,10 @@ func (s *StateDB) GetBalance(addr tcommon.Address) int64 {
 
 // AddBalance adds amount to the account's balance.
 func (s *StateDB) AddBalance(addr tcommon.Address, amount int64) {
-	obj := s.getOrCreateAccountForField(addr, TransactionAccountFieldBalance)
+	obj := s.getOrCreateAccount(addr)
 	if obj == nil {
 		return
 	}
-	s.recordAccountFieldWrite(addr, TransactionAccountFieldBalance)
 	s.journalAccountScalarField(addr, obj, localAccFieldBalance)
 	obj.account.SetBalance(obj.account.Balance() + amount)
 	obj.markDirty()
@@ -5109,20 +4990,9 @@ func (s *StateDB) AddBalance(addr tcommon.Address, amount int64) {
 }
 
 // AddSettlementBalance performs the same canonical serial mutation as
-// AddBalance, but labels the destination-side read-modify-write as a
-// commutative protocol settlement. It is intentionally reserved for fees
-// credited to the blackhole account; ordinary transfers must use AddBalance so
-// their dependency remains versioned normally.
+// AddBalance for protocol fee settlements (e.g. blackhole account credits).
 func (s *StateDB) AddSettlementBalance(addr tcommon.Address, amount int64) {
 	if s == nil {
-		return
-	}
-	if recorder := s.transactionAccess; recorder != nil {
-		key := TransactionAccessKey{Kind: TransactionAccessAccountField, Address: addr, AccountField: TransactionAccountFieldBalance}
-		recorder.recordCommutativeDelta(key, amount)
-		previousKey, previousOpen := recorder.beginCommutativeScope(key)
-		s.AddBalance(addr, amount)
-		recorder.endCommutativeScope(previousKey, previousOpen)
 		return
 	}
 	s.AddBalance(addr, amount)
@@ -5130,14 +5000,13 @@ func (s *StateDB) AddSettlementBalance(addr tcommon.Address, amount int64) {
 
 // SubBalance subtracts amount from the account's balance.
 func (s *StateDB) SubBalance(addr tcommon.Address, amount int64) error {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldBalance)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return ErrInsufficientBalance
 	}
 	if obj.account.Balance() < amount {
 		return ErrInsufficientBalance
 	}
-	s.recordAccountFieldWrite(addr, TransactionAccountFieldBalance)
 	s.journalAccountScalarField(addr, obj, localAccFieldBalance)
 	obj.account.SetBalance(obj.account.Balance() - amount)
 	obj.markDirty()
@@ -5400,7 +5269,7 @@ func (s *StateDB) ClearV2Freeze(addr tcommon.Address) {
 // speculative execution depends on the same physical rows even when the value
 // was cached by an earlier transaction.
 func (s *StateDB) GetFreezeV1BandwidthCount(addr tcommon.Address) (int, error) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldFrozenResource)
+	obj := s.getStateObject(addr)
 	if obj == nil {
 		return 0, nil
 	}
@@ -5692,7 +5561,6 @@ func (s *StateDB) GetStateObject(addr tcommon.Address) *types.Account {
 
 // GetWitness returns the witness at addr.
 func (s *StateDB) GetWitness(addr tcommon.Address) *types.Witness {
-	s.recordWitnessRead(addr)
 	if w := s.witnesses[addr]; w != nil {
 		return w
 	}
@@ -5946,18 +5814,6 @@ func (s *StateDB) RevertToSnapshot(id int) {
 		s.changeSet.reconstructPrefixPending = false
 		s.changeSet.reconstructStartMark = 0
 	}
-	if s.versionedBindJournalMark > s.journal.length() {
-		s.versionedBindJournalMark = s.journal.length()
-	}
-	if s.versionedBindPreimageMark > len(s.storagePreimages) {
-		s.versionedBindPreimageMark = len(s.storagePreimages)
-	}
-	if s.versionedSessionJournalMark > s.journal.length() {
-		s.versionedSessionJournalMark = s.journal.length()
-	}
-	if s.versionedSessionPreimageMark > len(s.storagePreimages) {
-		s.versionedSessionPreimageMark = len(s.storagePreimages)
-	}
 	// accountChange/codeChange/contractMetaChange may delete or replace an
 	// object in stateObjects. Never retain a pointer across journal replay.
 	s.lastStateObject = nil
@@ -5992,9 +5848,6 @@ func (s *StateDB) finalizeTxZeroStorageSlots() {
 			}
 		}
 		finalizeZero(s.stateObjects[item.addr])
-		if len(s.transactionVersionedHidden) > 0 {
-			finalizeZero(s.transactionVersionedHidden[item.addr])
-		}
 		s.markFlushedSyntheticOwnerDirty(item.addr)
 	}
 	if len(s.txZeroStorageSlots) > 0 {
@@ -6068,7 +5921,6 @@ type transientStorageKey struct {
 // GetTransientState returns the transient storage value at (addr, key) for the
 // current transaction, or the zero hash if unset. EIP-1153 (Cancun).
 func (s *StateDB) GetTransientState(addr tcommon.Address, key tcommon.Hash) tcommon.Hash {
-	s.recordTransientStorageRead(addr, key)
 	return s.transientStorage[transientStorageKey{addr: addr, key: key}]
 }
 
@@ -6092,29 +5944,26 @@ func (s *StateDB) SetTransientState(addr tcommon.Address, key, value tcommon.Has
 
 // AccountExists returns whether an account exists (non-nil and not deleted).
 func (s *StateDB) AccountExists(addr tcommon.Address) bool {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	return obj != nil && !obj.deleted
 }
 
-// GetAccountType returns the compact account-envelope type and existence bit
-// without making callers consume every mutable Account field.
+// GetAccountType returns the compact account-envelope type and existence bit.
 func (s *StateDB) GetAccountType(addr tcommon.Address) (corepb.AccountType, bool) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldAccountType)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted || obj.account == nil {
 		return corepb.AccountType_Normal, false
 	}
 	return obj.account.Type(), true
 }
 
-// SetAccountType updates the typed account-envelope field without turning an
-// existing-account mutation into a coarse full-account write. Account creation
+// SetAccountType updates the typed account-envelope field. Account creation
 // remains the responsibility of CreateAccount/CreateAccountWithTime.
 func (s *StateDB) SetAccountType(addr tcommon.Address, accountType corepb.AccountType) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldAccountType)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted || obj.account == nil {
 		return
 	}
-	s.recordAccountFieldWrite(addr, TransactionAccountFieldAccountType)
 	s.journalAccountScalarField(addr, obj, localAccFieldAccountType)
 	obj.account.SetAccountType(accountType)
 	obj.markDirty()
@@ -6266,7 +6115,7 @@ func (s *StateDB) GetFreezeV1ExpireTime(addr tcommon.Address, resourceType int64
 // Program.freezeExpireTime: bandwidth uses only Frozen[0] (not the maximum over
 // malformed extra rows), while energy uses frozen_balance_for_energy.
 func (s *StateDB) GetFreezeV1BalanceAndExpire(addr tcommon.Address, resourceType int64) (int64, int64) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldFrozenResource)
+	obj := s.getStateObject(addr)
 	if obj == nil {
 		return 0, 0
 	}
@@ -6623,7 +6472,7 @@ func (s *StateDB) StandbyWitnessVersion() uint64 { return s.standbyWitnessVersio
 
 // GetAllowance returns the witness reward allowance.
 func (s *StateDB) GetAllowance(addr tcommon.Address) int64 {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldAllowance)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return 0
 	}
@@ -6632,11 +6481,10 @@ func (s *StateDB) GetAllowance(addr tcommon.Address) int64 {
 
 // SetAllowance sets the witness reward allowance.
 func (s *StateDB) SetAllowance(addr tcommon.Address, allowance int64) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldAllowance)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return
 	}
-	s.recordAccountFieldWrite(addr, TransactionAccountFieldAllowance)
 	s.journalAccountScalarField(addr, obj, localAccFieldAllowance)
 	obj.account.SetAllowance(allowance)
 	obj.markDirty()
@@ -6644,11 +6492,10 @@ func (s *StateDB) SetAllowance(addr tcommon.Address, allowance int64) {
 
 // AddAllowance adds amount to the witness reward allowance.
 func (s *StateDB) AddAllowance(addr tcommon.Address, amount int64) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldAllowance)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return
 	}
-	s.recordAccountFieldWrite(addr, TransactionAccountFieldAllowance)
 	s.journalAccountScalarField(addr, obj, localAccFieldAllowance)
 	obj.account.SetAllowance(obj.account.Allowance() + amount)
 	obj.markDirty()
@@ -6682,9 +6529,6 @@ func (s *StateDB) AddAllowanceFinalReward(addr tcommon.Address, amount int64) {
 			prevDeleted:            obj.deleted,
 			prevSyntheticCandidate: prevSynthCand,
 		})
-		if s.transactionVersionedReader != nil {
-			s.localNoJournalFromVersioned = true
-		}
 	} else if amount != 0 {
 		s.disabledCaptureUnreplayableNoJournal = true
 	}
@@ -6722,7 +6566,7 @@ func (s *StateDB) encodeAccountLatestIntoJournalArena(obj *stateObject) ([]byte,
 
 // GetLatestWithdrawTime returns the latest withdraw timestamp.
 func (s *StateDB) GetLatestWithdrawTime(addr tcommon.Address) int64 {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldLatestWithdrawTime)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return 0
 	}
@@ -6731,11 +6575,10 @@ func (s *StateDB) GetLatestWithdrawTime(addr tcommon.Address) int64 {
 
 // SetLatestWithdrawTime sets the latest withdraw timestamp.
 func (s *StateDB) SetLatestWithdrawTime(addr tcommon.Address, t int64) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldLatestWithdrawTime)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return
 	}
-	s.recordAccountFieldWrite(addr, TransactionAccountFieldLatestWithdrawTime)
 	s.journalAccountScalarField(addr, obj, localAccFieldLatestWithdrawTime)
 	obj.account.SetLatestWithdrawTime(t)
 	obj.markDirty()
@@ -6755,7 +6598,7 @@ func (s *StateDB) SetOldTronPower(addr tcommon.Address, v int64) {
 
 // GetNetUsage returns the net (bandwidth) usage for an account.
 func (s *StateDB) GetNetUsage(addr tcommon.Address) int64 {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldNetUsage)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return 0
 	}
@@ -6764,12 +6607,11 @@ func (s *StateDB) GetNetUsage(addr tcommon.Address) int64 {
 
 // SetNetUsage sets the net (bandwidth) usage for an account.
 func (s *StateDB) SetNetUsage(addr tcommon.Address, usage int64) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldNetUsage)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return
 	}
-	s.recordAccountFieldWrite(addr, TransactionAccountFieldNetUsage)
-	if s.transactionAccess == nil && s.transactionVersionedReader == nil && obj.account.NetUsage() == usage && s.hasJournaledAccount(addr) {
+	if obj.account.NetUsage() == usage && s.hasJournaledAccount(addr) {
 		return
 	}
 	s.journalAccountScalarField(addr, obj, localAccFieldNetUsage)
@@ -6779,7 +6621,7 @@ func (s *StateDB) SetNetUsage(addr tcommon.Address, usage int64) {
 
 // GetLatestOperationTime returns the latest account operation timestamp.
 func (s *StateDB) GetLatestOperationTime(addr tcommon.Address) int64 {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldLatestOperationTime)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return 0
 	}
@@ -6788,12 +6630,11 @@ func (s *StateDB) GetLatestOperationTime(addr tcommon.Address) int64 {
 
 // SetLatestOperationTime sets the latest account operation timestamp.
 func (s *StateDB) SetLatestOperationTime(addr tcommon.Address, t int64) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldLatestOperationTime)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return
 	}
-	s.recordAccountFieldWrite(addr, TransactionAccountFieldLatestOperationTime)
-	if s.transactionAccess == nil && s.transactionVersionedReader == nil && obj.account.LatestOperationTime() == t && s.hasJournaledAccount(addr) {
+	if obj.account.LatestOperationTime() == t && s.hasJournaledAccount(addr) {
 		return
 	}
 	s.journalAccountScalarField(addr, obj, localAccFieldLatestOperationTime)
@@ -6803,7 +6644,7 @@ func (s *StateDB) SetLatestOperationTime(addr tcommon.Address, t int64) {
 
 // GetLatestConsumeTime returns the latest consume time for an account.
 func (s *StateDB) GetLatestConsumeTime(addr tcommon.Address) int64 {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldLatestConsumeTime)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return 0
 	}
@@ -6812,12 +6653,11 @@ func (s *StateDB) GetLatestConsumeTime(addr tcommon.Address) int64 {
 
 // SetLatestConsumeTime sets the latest consume time for an account.
 func (s *StateDB) SetLatestConsumeTime(addr tcommon.Address, t int64) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldLatestConsumeTime)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return
 	}
-	s.recordAccountFieldWrite(addr, TransactionAccountFieldLatestConsumeTime)
-	if s.transactionAccess == nil && s.transactionVersionedReader == nil && obj.account.LatestConsumeTime() == t && s.hasJournaledAccount(addr) {
+	if obj.account.LatestConsumeTime() == t && s.hasJournaledAccount(addr) {
 		return
 	}
 	s.journalAccountScalarField(addr, obj, localAccFieldLatestConsumeTime)
@@ -6827,7 +6667,7 @@ func (s *StateDB) SetLatestConsumeTime(addr tcommon.Address, t int64) {
 
 // GetFreeNetUsage returns the free net (bandwidth) usage for an account.
 func (s *StateDB) GetFreeNetUsage(addr tcommon.Address) int64 {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldFreeNetUsage)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return 0
 	}
@@ -6836,12 +6676,11 @@ func (s *StateDB) GetFreeNetUsage(addr tcommon.Address) int64 {
 
 // SetFreeNetUsage sets the free net (bandwidth) usage for an account.
 func (s *StateDB) SetFreeNetUsage(addr tcommon.Address, usage int64) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldFreeNetUsage)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return
 	}
-	s.recordAccountFieldWrite(addr, TransactionAccountFieldFreeNetUsage)
-	if s.transactionAccess == nil && s.transactionVersionedReader == nil && obj.account.FreeNetUsage() == usage && s.hasJournaledAccount(addr) {
+	if obj.account.FreeNetUsage() == usage && s.hasJournaledAccount(addr) {
 		return
 	}
 	s.journalAccountScalarField(addr, obj, localAccFieldFreeNetUsage)
@@ -6851,7 +6690,7 @@ func (s *StateDB) SetFreeNetUsage(addr tcommon.Address, usage int64) {
 
 // GetLatestConsumeFreeTime returns the latest consume free time for an account.
 func (s *StateDB) GetLatestConsumeFreeTime(addr tcommon.Address) int64 {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldLatestConsumeFreeTime)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return 0
 	}
@@ -6860,12 +6699,11 @@ func (s *StateDB) GetLatestConsumeFreeTime(addr tcommon.Address) int64 {
 
 // SetLatestConsumeFreeTime sets the latest consume free time for an account.
 func (s *StateDB) SetLatestConsumeFreeTime(addr tcommon.Address, t int64) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldLatestConsumeFreeTime)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return
 	}
-	s.recordAccountFieldWrite(addr, TransactionAccountFieldLatestConsumeFreeTime)
-	if s.transactionAccess == nil && s.transactionVersionedReader == nil && obj.account.LatestConsumeFreeTime() == t && s.hasJournaledAccount(addr) {
+	if obj.account.LatestConsumeFreeTime() == t && s.hasJournaledAccount(addr) {
 		return
 	}
 	s.journalAccountScalarField(addr, obj, localAccFieldLatestConsumeFreeTime)
@@ -6935,7 +6773,7 @@ func (s *StateDB) SetLatestAssetOperationTimeV2(addr tcommon.Address, key string
 
 // GetEnergyUsage returns the energy usage for an account.
 func (s *StateDB) GetEnergyUsage(addr tcommon.Address) int64 {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return 0
 	}
@@ -6947,7 +6785,7 @@ func (s *StateDB) GetEnergyUsage(addr tcommon.Address) int64 {
 
 // SetEnergyUsage sets the energy usage for an account.
 func (s *StateDB) SetEnergyUsage(addr tcommon.Address, usage int64) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return
 	}
@@ -6958,7 +6796,7 @@ func (s *StateDB) SetEnergyUsage(addr tcommon.Address, usage int64) {
 
 // GetLatestConsumeTimeForEnergy returns the latest energy consume time for an account.
 func (s *StateDB) GetLatestConsumeTimeForEnergy(addr tcommon.Address) int64 {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return 0
 	}
@@ -6970,7 +6808,7 @@ func (s *StateDB) GetLatestConsumeTimeForEnergy(addr tcommon.Address) int64 {
 
 // SetLatestConsumeTimeForEnergy sets the latest energy consume time for an account.
 func (s *StateDB) SetLatestConsumeTimeForEnergy(addr tcommon.Address, t int64) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return
 	}
@@ -6995,21 +6833,19 @@ func (s *StateDB) SetEnergyUsageWindowAndLatestConsumeTime(addr tcommon.Address,
 }
 
 func (s *StateDB) setEnergySettlement(addr tcommon.Address, usage, t, rawWindow int64, optimized, updateWindow bool) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return
 	}
 	if err := s.materializeAccountResource(obj); err != nil {
 		return
 	}
-	if s.transactionAccess == nil {
-		if res := obj.account.Proto().AccountResource; res != nil &&
-			res.EnergyUsage == usage &&
-			res.LatestConsumeTimeForEnergy == t &&
-			(!updateWindow || (res.EnergyWindowSize == rawWindow && res.EnergyWindowOptimized == optimized)) &&
-			s.hasJournaledAccount(addr) {
-			return
-		}
+	if res := obj.account.Proto().AccountResource; res != nil &&
+		res.EnergyUsage == usage &&
+		res.LatestConsumeTimeForEnergy == t &&
+		(!updateWindow || (res.EnergyWindowSize == rawWindow && res.EnergyWindowOptimized == optimized)) &&
+		s.hasJournaledAccount(addr) {
+		return
 	}
 	obj.account.SetEnergyUsage(usage)
 	if updateWindow {
@@ -7023,7 +6859,7 @@ func (s *StateDB) setEnergySettlement(addr tcommon.Address, usage, t, rawWindow 
 // optimized flag) for an account. Mirrors java-tron's
 // setNewWindowSize / setNewWindowSizeV2 persistence.
 func (s *StateDB) SetEnergyWindow(addr tcommon.Address, raw int64, optimized bool) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return
 	}
@@ -7036,12 +6872,11 @@ func (s *StateDB) SetEnergyWindow(addr tcommon.Address, raw int64, optimized boo
 // optimized flag) for an account. Mirrors java-tron's
 // setNewWindowSize / setNewWindowSizeV2 persistence for BANDWIDTH.
 func (s *StateDB) SetNetWindow(addr tcommon.Address, raw int64, optimized bool) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldNetWindow)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return
 	}
-	s.recordAccountFieldWrite(addr, TransactionAccountFieldNetWindow)
-	if s.transactionAccess == nil && s.transactionVersionedReader == nil && obj.account.RawNetWindowSize() == raw && obj.account.NetWindowOptimized() == optimized && s.hasJournaledAccount(addr) {
+	if obj.account.RawNetWindowSize() == raw && obj.account.NetWindowOptimized() == optimized && s.hasJournaledAccount(addr) {
 		return
 	}
 	s.journalAccountScalarField(addr, obj, localAccFieldNetWindow)
@@ -7049,10 +6884,9 @@ func (s *StateDB) SetNetWindow(addr tcommon.Address, raw int64, optimized bool) 
 	obj.markDirty()
 }
 
-// GetNetWindow returns the per-account bandwidth recovery window without
-// promoting the read to a full Account dependency.
+// GetNetWindow returns the per-account bandwidth recovery window.
 func (s *StateDB) GetNetWindow(addr tcommon.Address) (raw int64, optimized bool) {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldNetWindow)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return 0, false
 	}
@@ -7122,8 +6956,7 @@ func (s *StateDB) IsGenesisWitness(db ethdb.KeyValueReader, addr tcommon.Address
 
 // GetCode returns the contract bytecode at addr.
 func (s *StateDB) GetCode(addr tcommon.Address) []byte {
-	s.recordCodeRead(addr)
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return nil
 	}
@@ -7155,7 +6988,7 @@ func (s *StateDB) GetCode(addr tcommon.Address) []byte {
 
 // SetCode sets the contract bytecode at addr. Creates the account if needed.
 func (s *StateDB) SetCode(addr tcommon.Address, code []byte) {
-	obj := s.getOrCreateAccountForField(addr, TransactionAccountFieldExistence)
+	obj := s.getOrCreateAccount(addr)
 	if obj == nil {
 		return
 	}
@@ -7193,8 +7026,7 @@ func (s *StateDB) SetCode(addr tcommon.Address, code []byte) {
 // this avoids cloning the bytecode slice and resolves code+hash in one
 // stateObject lookup. Callers MUST treat the returned slice as immutable.
 func (s *StateDB) GetCodeAndHashReadOnly(addr tcommon.Address) ([]byte, tcommon.Hash) {
-	s.recordCodeRead(addr)
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return nil, tcommon.Hash{}
 	}
@@ -7256,8 +7088,7 @@ func (s *StateDB) GetCodeSize(addr tcommon.Address) int {
 // Keccak-256(code) for contracts and Keccak-256(empty) for existing accounts
 // without contract code. Missing accounts return zero.
 func (s *StateDB) GetCodeHash(addr tcommon.Address) tcommon.Hash {
-	s.recordCodeRead(addr)
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return tcommon.Hash{}
 	}
@@ -7282,10 +7113,8 @@ func (s *StateDB) GetState(addr tcommon.Address, key tcommon.Hash) tcommon.Hash 
 // before commit; SSTORE energy accounting distinguishes that from a missing
 // row even though both read as zero.
 func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tcommon.Hash, bool) {
-	s.recordStorageRead(addr, key)
 	s.recordObservedStorageSlot(addr, key)
-	s.recordContractMetadataRead(addr)
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil {
 		s.storageObservability.accountMissingZero++
 		return tcommon.Hash{}, false
@@ -7316,51 +7145,17 @@ func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tco
 			return value, value != (tcommon.Hash{})
 		}
 	}
-	slot, cached := obj.storage[key]
-	if cached {
-		if s.transactionVersionedReader == nil {
-			if !slot.hot {
-				slot.hot = true
-				obj.storage[key] = slot
-			}
-			s.storageObservability.objectCacheHits++
-			return slot.value, slot.exists
+	if slot, cached := obj.storage[key]; cached {
+		if !slot.hot {
+			slot.hot = true
+			obj.storage[key] = slot
 		}
-		// Writes made by this task (including post-images forwarded from an
-		// earlier member of its sender chain) always win over the frozen prefix.
-		if _, dirty := obj.dirtyStorage[key]; dirty {
-			s.storageObservability.objectCacheHits++
-			return slot.value, slot.exists
-		}
-		// A prewarmed retry template was previously executed and reverted. Its
-		// clean storage cache can therefore contain a block-start value older
-		// than this retry's canonical prefix. Check such a slot once per reader
-		// binding before accepting the cache hit.
-		versionedKey := transactionVersionedStorageKey{address: addr, key: key}
-		if _, checked := s.transactionVersionedStorageChecked[versionedKey]; checked {
-			s.storageObservability.objectCacheHits++
-			return slot.value, slot.exists
-		}
+		s.storageObservability.objectCacheHits++
+		return slot.value, slot.exists
 	}
 	if obj.created || obj.overrideClearedStorage || hasFreshAccountKVGeneration(obj) {
 		s.storageObservability.createdZero++
 		return tcommon.Hash{}, false
-	}
-	// Async retry workers start from a clean block-start view and consume exact
-	// canonical post-images through the shared version floor. Storage has its
-	// own typed access key; routing it through the generic account-KV reader
-	// would miss the writer recorded by SLOAD/SSTORE dependency tracking.
-	if s.transactionVersionedReader != nil {
-		versionedKey := transactionVersionedStorageKey{address: addr, key: key}
-		s.transactionVersionedStorageChecked[versionedKey] = struct{}{}
-		if value, exists, versioned := s.readTransactionVersionedStorage(addr, key); versioned {
-			obj.cacheStorageSlot(key, storageSlot{value: value, exists: exists})
-			return value, exists
-		}
-	}
-	if cached {
-		s.storageObservability.objectCacheHits++
-		return slot.value, slot.exists
 	}
 	// Load from persistent storage on cache miss.
 	s.storageObservability.coldReads++
@@ -7420,14 +7215,13 @@ func (s *StateDB) SetBalanceForOverride(addr tcommon.Address, amount int64) {
 	if amount < 0 {
 		return
 	}
-	obj := s.getOrCreateAccountForField(addr, TransactionAccountFieldBalance)
+	obj := s.getOrCreateAccount(addr)
 	if obj == nil {
 		return
 	}
 	if obj.account.Balance() == amount {
 		return
 	}
-	s.recordAccountFieldWrite(addr, TransactionAccountFieldBalance)
 	s.journalAccountScalarField(addr, obj, localAccFieldBalance)
 	obj.account.SetBalance(amount)
 	obj.markDirty()
@@ -7455,7 +7249,7 @@ func (s *StateDB) SetStateForOverride(addr tcommon.Address, key, value tcommon.H
 // disposable RPC state copy and installs the supplied slot map for both legacy
 // and Proposal-102 optimized storage layouts.
 func (s *StateDB) ReplaceContractStorageForOverride(addr tcommon.Address, slots map[tcommon.Hash]tcommon.Hash, optimizeStorage bool) {
-	obj := s.getOrCreateAccountForField(addr, TransactionAccountFieldExistence)
+	obj := s.getOrCreateAccount(addr)
 	if obj == nil {
 		return
 	}
@@ -7499,7 +7293,6 @@ func (s *StateDB) reconcileOptimizedStorageSlotForSetState(obj *stateObject, add
 	if !needDurableProbe || obj.overrideClearedStorage || hasFreshAccountKVGeneration(obj) {
 		return nil
 	}
-	s.recordAccountKVRead(addr, kvdomains.ContractStorage, optRow)
 	optRaw, optExists, err := s.readAccountKVLatestBorrowed(addr, obj.accountKVGeneration, kvdomains.ContractStorage, optRow, false)
 	if err != nil {
 		s.recordStateError("reconcile optimized storage before SetState", err)
@@ -7604,8 +7397,7 @@ func (s *StateDB) reconcileUnreconciledDirtyStorage() error {
 
 // SetState sets a storage value on a contract.
 func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
-	s.recordContractMetadataRead(addr)
-	obj := s.getOrCreateAccountForField(addr, TransactionAccountFieldExistence)
+	obj := s.getOrCreateAccount(addr)
 	if obj == nil {
 		return
 	}
@@ -7653,11 +7445,7 @@ func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 		}
 	}
 	if !hasDirtyLegacyKV {
-		if s.transactionVersionedReader == nil || prevDirty {
-			prev, prevExists, cached = obj.getStorageWithExist(key)
-		} else if _, checked := s.transactionVersionedStorageChecked[transactionVersionedStorageKey{address: addr, key: key}]; checked {
-			prev, prevExists, cached = obj.getStorageWithExist(key)
-		}
+		prev, prevExists, cached = obj.getStorageWithExist(key)
 	}
 	if !cached {
 		prev, prevExists = s.GetStateWithExist(addr, key)
@@ -7921,8 +7709,7 @@ func (s *StateDB) reconcileConflictingDirtyStorageForPhysicalKey(obj *stateObjec
 }
 
 func (s *StateDB) storageRowKey(addr tcommon.Address, key tcommon.Hash) tcommon.Hash {
-	s.recordContractMetadataRead(addr)
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return javaStorageRowKey(addr, key, nil)
 	}
@@ -8004,8 +7791,6 @@ func (s *StateDB) resolveStorageLayoutForObject(obj *stateObject) (tcommon.Hash,
 			}
 		}
 		obj.setCachedStorageLayout(addrHash, prefix, hashSlot, fromMeta)
-	} else if s.transactionAccess != nil && obj.contractMeta == nil && !obj.contractMetaDirty {
-		s.recordAccountKVRead(obj.address, kvdomains.ContractMetadata, contractMetaKVKey)
 	}
 	return obj.storageAddrHash, obj.storageKeyPrefix, obj.storageKeyHashSlot, true
 }
@@ -8019,8 +7804,7 @@ func (s *StateDB) resolveStorageRowKeyForObject(obj *stateObject, key tcommon.Ha
 }
 
 func (s *StateDB) resolveStorageLayout(addr tcommon.Address) (tcommon.Hash, [storageKeyPrefixBytes]byte, bool) {
-	s.recordContractMetadataRead(addr)
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		addrHash := javaStorageAddressHash(addr, nil)
 		var prefix [storageKeyPrefixBytes]byte
@@ -8042,12 +7826,10 @@ func (s *StateDB) storageAddressHash(addr tcommon.Address) tcommon.Hash {
 }
 
 // GetContract returns an isolated copy of the contract metadata at addr so
-// caller mutations cannot silently diverge cached storage layout, metadata
-// byte views, or write-set extraction from the authoritative SetContract bytes
-// persisted by Commit (R11-P1-01).
+// caller mutations cannot silently diverge cached storage layout or metadata
+// byte views from the authoritative SetContract bytes persisted by Commit.
 func (s *StateDB) GetContract(addr tcommon.Address) *contractpb.SmartContract {
-	s.recordContractMetadataRead(addr)
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return nil
 	}
@@ -8087,8 +7869,7 @@ func (s *StateDB) loadContract(obj *stateObject) *contractpb.SmartContract {
 // unmarshalling committed data or populating the contract metadata cache.
 // Dirty in-memory metadata is marshalled so the result matches GetContract.
 func (s *StateDB) GetContractMetadataBytes(addr tcommon.Address) ([]byte, bool, error) {
-	s.recordContractMetadataRead(addr)
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return nil, false, nil
 	}
@@ -8124,7 +7905,7 @@ func (s *StateDB) GetContractMetadataBytes(addr tcommon.Address) ([]byte, bool, 
 
 // SetContract stores contract metadata at addr.
 func (s *StateDB) SetContract(addr tcommon.Address, contract *contractpb.SmartContract) {
-	obj := s.getOrCreateAccountForField(addr, TransactionAccountFieldExistence)
+	obj := s.getOrCreateAccount(addr)
 	if obj == nil {
 		return
 	}
@@ -8420,7 +8201,7 @@ func (s *StateDB) stageFinalContractABIHistoryFromMark(mark int, ov *domainChang
 // having a ContractRuntimeState row in the new generation, fall back to the
 // most recent prior generation.
 func (s *StateDB) ReadContractState(addr tcommon.Address) *types.ContractState {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return nil
 	}
@@ -8472,7 +8253,7 @@ func (s *StateDB) WriteContractState(addr tcommon.Address, cs *types.ContractSta
 
 // ReadContractABI loads the dedicated ABI store entry for a contract.
 func (s *StateDB) ReadContractABI(addr tcommon.Address) *contractpb.SmartContract_ABI {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return nil
 	}
@@ -8650,8 +8431,7 @@ func (s *StateDB) DeleteAccount(addr tcommon.Address) {
 
 // HasSelfDestructed returns whether the account has been self-destructed.
 func (s *StateDB) HasSelfDestructed(addr tcommon.Address) bool {
-	s.recordSelfDestructRead(addr)
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil {
 		return false
 	}
@@ -8691,7 +8471,7 @@ func (s *StateDB) isPendingOrOverlaySyntheticEvicted(addr tcommon.Address) bool 
 // and fresh-account write-set validation aligned with the post-fold source
 // without mutating the source state (R18-P2-02).
 func (s *StateDB) shouldOmitNonMaterialDisappearedWrapperForCopy(addr tcommon.Address, obj *stateObject) bool {
-	if s == nil || s.transactionVersionedReader != nil || obj == nil ||
+	if s == nil || obj == nil ||
 		obj.deleted || obj.selfDestructed ||
 		!obj.blockStartLatestLoaded || obj.blockStartLatestExists {
 		return false
@@ -8727,27 +8507,14 @@ func (s *StateDB) Copy() (*StateDB, error) {
 		}
 		s.copyStateObjectInto(cp, addr, obj, true)
 	}
-	if len(s.transactionVersionedHidden) > 0 {
-		cp.transactionVersionedHidden = make(map[tcommon.Address]*stateObject, len(s.transactionVersionedHidden))
-		for addr, obj := range s.transactionVersionedHidden {
-			if cloned := s.cloneStateObjectForCopy(cp, addr, obj, true); cloned != nil {
-				cp.transactionVersionedHidden[addr] = cloned
-			}
-		}
-	}
 	return cp, nil
 }
 
 // CopyBlockExecutionBase creates an independent execution view while omitting
 // clean objects from the source's bounded cross-block account cache. Clean
 // state is already authoritative in the shared latest-domain/blockbuffer read
-// views and is hydrated lazily if the speculative execution actually touches
-// it. Only uncommitted dirty objects need an eager private copy.
-//
-// This is the Erigon-style block-start copy path used by the OCC observers and
-// narrow parallel publisher. The caller must finish every copy-owned execution
-// before publishing the source block's latest-domain writes; ordinary Copy
-// retains its unrestricted deep-copy semantics for RPC/debug callers.
+// views and is hydrated lazily if the copy actually touches it. Only
+// uncommitted dirty objects need an eager private copy.
 func (s *StateDB) CopyBlockExecutionBase() (*StateDB, error) {
 	if s.domainCaptureSinglePassActive || s.domainPublishCheckpoint.singlePassOnly {
 		return nil, fmt.Errorf("state execution copy blocked: single-pass domain change stage does not retain copyable checkpoint state")
@@ -8777,14 +8544,6 @@ func (s *StateDB) CopyBlockExecutionBase() (*StateDB, error) {
 		// cloning an account's accumulated cross-block read cache.
 		s.copyStateObjectInto(cp, addr, obj, false)
 		copied++
-	}
-	if len(s.transactionVersionedHidden) > 0 {
-		cp.transactionVersionedHidden = make(map[tcommon.Address]*stateObject, len(s.transactionVersionedHidden))
-		for addr, obj := range s.transactionVersionedHidden {
-			if cloned := s.cloneStateObjectForCopy(cp, addr, obj, false); cloned != nil {
-				cp.transactionVersionedHidden[addr] = cloned
-			}
-		}
 	}
 	// Contract code is immutable, but it is not guaranteed to remain available
 	// from the same hot reader for the full lifetime of the cross-block account
@@ -8881,10 +8640,8 @@ func (s *StateDB) cloneKVChangeForHistoryCopy(e kvChange, probeDirtyPrev bool) k
 		historyPrevExists: e.historyPrevExists,
 		historyPrevVal:    bytes.Clone(e.historyPrevVal),
 	}
-	// R26-P2-02 / R27-P1-02: Snapshot the durable before-image recorded on
-	// obj.kvDirty when !hadEntry ONLY while unbound from any speculative
-	// transactionVersionedReader (never freezing a speculative versioned value).
-	if probeDirtyPrev && !out.hasHistoryPrev && !out.hadEntry && s != nil && s.transactionVersionedReader == nil {
+	// Snapshot the durable before-image recorded on obj.kvDirty when !hadEntry.
+	if probeDirtyPrev && !out.hasHistoryPrev && !out.hadEntry && s != nil {
 		if obj := s.stateObjects[out.address]; obj != nil {
 			if cur, ok := obj.kvDirty[out.mapKey]; ok && cur.prevLoaded {
 				out.hasHistoryPrev = true
@@ -8894,56 +8651,6 @@ func (s *StateDB) cloneKVChangeForHistoryCopy(e kvChange, probeDirtyPrev bool) k
 		}
 	}
 	return out
-}
-
-func (s *StateDB) scrubCopiedUnpublishedForVersionedUnbind() {
-	if s == nil {
-		return
-	}
-	scrubJournalSlice := func(entries []journalChange) {
-		for i, entry := range entries {
-			switch e := entry.(type) {
-			case kvChange:
-				if e.hasHistoryPrev {
-					e.hasHistoryPrev = false
-					e.historyPrevExists = false
-					e.historyPrevVal = nil
-					entries[i] = e
-				}
-			case *kvChange:
-				if e != nil && e.hasHistoryPrev {
-					e.hasHistoryPrev = false
-					e.historyPrevExists = false
-					e.historyPrevVal = nil
-				}
-			case contractMetadataKVChange:
-				if e.hasHistoryPrev {
-					e.hasHistoryPrev = false
-					e.historyPrevExists = false
-					e.historyPrevVal = nil
-					entries[i] = e
-				}
-			}
-		}
-	}
-	scrubKVSlice := func(items []kvFinalDomainTouch) {
-		for i := range items {
-			if items[i].change.hasHistoryPrev {
-				items[i].change.hasHistoryPrev = false
-				items[i].change.historyPrevExists = false
-				items[i].change.historyPrevVal = nil
-			}
-		}
-	}
-	scrubJournalSlice(s.copiedUnpublishedJournal)
-	scrubJournalSlice(s.domainStageRetainedCopiedUnpublishedJournal)
-	scrubKVSlice(s.copiedUnpublishedNoJournalKVs)
-	scrubKVSlice(s.domainStageRetainedCopiedUnpublishedKVs)
-	scrubKVSlice(s.domainChangeNoJournalKVs)
-	scrubKVSlice(s.domainStageRetainedNoJournalKVs)
-	s.copiedUnpublishedFromVersioned = false
-	s.localNoJournalFromVersioned = false
-	s.copiedUnpublishedUnreplayable = true
 }
 
 func (s *StateDB) cloneJournalChangeForHistoryCopy(entry journalChange, probeDirtyPrev bool) (cloned journalChange, keep bool, unreplayable bool) {
@@ -9036,12 +8743,6 @@ func (s *StateDB) cloneJournalChangeForHistoryCopy(entry journalChange, probeDir
 			historyPrevGenExists: e.historyPrevGenExists,
 			hasHistoryPrevGen:    e.hasHistoryPrevGen,
 		}, true, false
-	case hiddenObjectDisplaceChange:
-		return hiddenObjectDisplaceChange{
-			address:    e.address,
-			prevGen:    e.prevGen,
-			hasPrevGen: e.hasPrevGen,
-		}, true, false
 	case kvGenerationHistoryChange:
 		return kvGenerationHistoryChange{
 			address:    e.address,
@@ -9053,16 +8754,16 @@ func (s *StateDB) cloneJournalChangeForHistoryCopy(entry journalChange, probeDir
 	}
 }
 
-func (s *StateDB) snapshotCopiedUnpublishedHistory() ([]journalChange, []accountFinalDomainTouch, []kvFinalDomainTouch, bool, bool) {
+func (s *StateDB) snapshotCopiedUnpublishedHistory() ([]journalChange, []accountFinalDomainTouch, []kvFinalDomainTouch, bool) {
 	if s == nil {
-		return nil, nil, nil, false, false
+		return nil, nil, nil, false
 	}
 	unreplayable := s.copiedUnpublishedUnreplayable
 	if !s.mustRecordReplayableTemporalHistory() {
 		if s.hasDisabledCaptureUnreplayableMark {
 			unreplayable = true
 		}
-		return nil, nil, nil, unreplayable, false
+		return nil, nil, nil, unreplayable
 	}
 	pubMark := 0
 	if s.domainPublishCheckpoint.valid {
@@ -9099,7 +8800,7 @@ func (s *StateDB) snapshotCopiedUnpublishedHistory() ([]journalChange, []account
 	localAccCount := len(s.domainStageRetainedNoJournalAccounts) + len(s.domainChangeNoJournalAccounts)
 	localKVCount := len(s.domainStageRetainedNoJournalKVs) + len(s.domainChangeNoJournalKVs)
 	if parentJournalCount == 0 && priorJournalCount == 0 && priorAccCount == 0 && priorKVCount == 0 && localAccCount == 0 && localKVCount == 0 {
-		return nil, nil, nil, unreplayable, false
+		return nil, nil, nil, unreplayable
 	}
 
 	var outJournal []journalChange
@@ -9237,9 +8938,7 @@ func (s *StateDB) snapshotCopiedUnpublishedHistory() ([]journalChange, []account
 	if len(outKVs) == 0 {
 		outKVs = nil
 	}
-	hasAny := len(outJournal) > 0 || len(outAccs) > 0 || len(outKVs) > 0
-	fromVersioned := hasAny && (s.copiedUnpublishedFromVersioned || s.localNoJournalFromVersioned || s.transactionVersionedReader != nil)
-	return outJournal, outAccs, outKVs, unreplayable, fromVersioned
+	return outJournal, outAccs, outKVs, unreplayable
 }
 
 func (s *StateDB) newCopyBase(accountHint int) *StateDB {
@@ -9258,7 +8957,7 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 		txFinalizeDirty[addr] = struct{}{}
 	}
 	copiedPub, snapshotWork := s.snapshotCopiedPublishedState()
-	copiedUnpubJournal, copiedUnpubAccs, copiedUnpubKVs, copiedUnpubBad, copiedUnpubFromVer := s.snapshotCopiedUnpublishedHistory()
+	copiedUnpubJournal, copiedUnpubAccs, copiedUnpubKVs, copiedUnpubBad := s.snapshotCopiedUnpublishedHistory()
 	borrowedAtomic := s.borrowedAtomicBuffer || s.activeAtomicScope != nil
 	borrowedCommits := s.borrowedAtomicCommits
 	if !s.borrowedAtomicBuffer && s.activeAtomicScope != nil {
@@ -9267,18 +8966,12 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 	copiedUnflushedAtomic := s.hasUnflushedAtomicScopeHeritage() ||
 		(s.activeAtomicScope != nil && (s.activeAtomicScope.atomicPending || s.activeAtomicScope.atomicUnflushed))
 	cp := &StateDB{
-		db:                                 s.db,
-		dbErr:                              s.dbErr,
-		stateObjects:                       make(map[tcommon.Address]*stateObject, accountHint),
-		transactionVersionedReader:         s.transactionVersionedReader,
-		transactionVersionedTxIndex:        s.transactionVersionedTxIndex,
-		transactionVersionedHydrated:       maps.Clone(s.transactionVersionedHydrated),
-		transactionVersionedMissing:        maps.Clone(s.transactionVersionedMissing),
-		transactionVersionedStorageChecked: maps.Clone(s.transactionVersionedStorageChecked),
+		db:           s.db,
+		dbErr:        s.dbErr,
+		stateObjects: make(map[tcommon.Address]*stateObject, accountHint),
 		// Witness updates are cached outside stateObjects and are flushed only
-		// after transaction execution. Copies used by speculative workers and
-		// the canonical-boundary oracle must therefore retain the exact in-memory
-		// witness view instead of rehydrating an older durable capsule.
+		// after transaction execution. Copies must therefore retain the exact
+		// in-memory witness view instead of rehydrating an older durable capsule.
 		witnesses:             witnesses,
 		dirtyWitnesses:        dirtyWitnesses,
 		standbyWitnessVersion: s.standbyWitnessVersion,
@@ -9312,7 +9005,6 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 		copiedUnpublishedNoJournalAccounts:   copiedUnpubAccs,
 		copiedUnpublishedNoJournalKVs:        copiedUnpubKVs,
 		copiedUnpublishedUnreplayable:        copiedUnpubBad,
-		copiedUnpublishedFromVersioned:       copiedUnpubFromVer,
 		copiedFromTemporalCapture:            s.copiedFromTemporalCapture || s.mustRecordReplayableTemporalHistory(),
 		copiedHasUnpublishedStage:            s.copiedHasUnpublishedStage || s.domainCaptureHasUnpublishedStage,
 		borrowedAtomicBuffer:                 borrowedAtomic,
@@ -9367,9 +9059,6 @@ func (s *StateDB) isLocallyDeletedOrSelfDestructed(addr tcommon.Address) bool {
 		return false
 	}
 	obj := s.stateObjects[addr]
-	if obj == nil && len(s.transactionVersionedHidden) > 0 {
-		obj = s.transactionVersionedHidden[addr]
-	}
 	return obj != nil && (obj.deleted || obj.selfDestructed)
 }
 
@@ -9904,16 +9593,6 @@ func (s *StateDB) cloneStateObjectForCopy(cp *StateDB, addr tcommon.Address, obj
 	if len(obj.dirtyStorage) != 0 {
 		dirtyStorageCopy = make(map[tcommon.Hash]storageOrigin, len(obj.dirtyStorage))
 	}
-	copiedGenOrigin := obj.speculativeGenOrigin
-	copiedFirstGen := obj.speculativeFirstGen
-	copiedHasFirstGen := obj.hasSpeculativeFirstGen
-	if copiedGenOrigin != speculativeGenOriginNone {
-		copiedGenOrigin = speculativeGenOriginCopied
-		if !copiedHasFirstGen {
-			copiedFirstGen = obj.accountKVGeneration
-			copiedHasFirstGen = true
-		}
-	}
 	newObj := acquireStateObject()
 	*newObj = stateObject{
 		address:                        addr,
@@ -9975,9 +9654,6 @@ func (s *StateDB) cloneStateObjectForCopy(cp *StateDB, addr tcommon.Address, obj
 		accountKVRoot:                  obj.accountKVRoot,
 		accountKVGeneration:            obj.accountKVGeneration,
 		accountKVGenerationDirty:       obj.accountKVGenerationDirty,
-		speculativeGenOrigin:           copiedGenOrigin,
-		speculativeFirstGen:            copiedFirstGen,
-		hasSpeculativeFirstGen:         copiedHasFirstGen,
 		blockStartLatest:               bytes.Clone(obj.blockStartLatest),
 		blockStartLatestExists:         obj.blockStartLatestExists,
 		blockStartLatestLoaded:         obj.blockStartLatestLoaded,
@@ -10809,7 +10485,6 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 		obj.contractMeta = nil
 		obj.contractMetaEncoded = nil
 		obj.contractMetaDirty = false
-		obj.speculativeGenOrigin = speculativeGenOriginNone
 		obj.contractRuntime = ContractRuntimeMetadata{}
 		obj.contractRuntimeLoaded = false
 		obj.contractRuntimeExists = false
@@ -10869,7 +10544,6 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 	// the lightweight obj.contractRuntime / contractRuntimeCache fast path.
 	obj.contractMeta = nil
 	obj.contractMetaEncoded = nil
-	obj.speculativeGenOrigin = speculativeGenOriginNone
 	if plan.committedAccountLatestWritten {
 		obj.blockStartLatest = plan.committedAccountLatest
 		obj.blockStartLatestExists = plan.committedAccountLatestExists
@@ -10976,9 +10650,6 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	var stats CommitStats
 	if err := s.Error(); err != nil {
 		return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked by prior read failure: %w", err)
-	}
-	if s.transactionVersionedReader != nil || len(s.transactionVersionedHidden) > 0 {
-		return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked by active versioned reader or %d unresolved versioned-hidden overlays", len(s.transactionVersionedHidden))
 	}
 	if s.domainCaptureRevertedPastAccepted || (s.changeSet.enabled && s.changeSet.revertedPastAccepted) {
 		return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: domain change capture invalidated by snapshot revert to journal mark %d below accepted mark %d; reconstruct capture before commit", s.domainCaptureRevertedToMark, s.domainCaptureRevertedAcceptedMark)
@@ -11785,12 +11456,6 @@ func (s *StateDB) ClearUnfrozenV2(addr tcommon.Address) {
 // getStateObject returns the state object for addr, loading from the flat
 // account latest domain.
 func (s *StateDB) getStateObject(addr tcommon.Address) *stateObject {
-	s.recordAccountRead(addr)
-	return s.getStateObjectWithoutAccess(addr)
-}
-
-func (s *StateDB) getStateObjectForField(addr tcommon.Address, field TransactionAccountField) *stateObject {
-	s.recordAccountFieldRead(addr, field)
 	return s.getStateObjectWithoutAccess(addr)
 }
 
@@ -11803,33 +11468,6 @@ func (s *StateDB) getStateObjectWithoutAccess(addr tcommon.Address) *stateObject
 		return obj
 	}
 	if obj, ok := s.stateObjects[addr]; ok {
-		if s.transactionVersionedReader != nil {
-			if _, hydrated := s.transactionVersionedHydrated[addr]; !hydrated {
-				// R12-P2-06: Never hydrate or overwrite a cached wrapper after
-				// a sticky durable read/decode error has poisoned this StateDB.
-				if s.Error() != nil {
-					return nil
-				}
-				origObj := obj
-				obj = s.hydrateTransactionVersionedAccount(addr, obj)
-				if s.Error() != nil {
-					return nil
-				}
-				s.transactionVersionedHydrated[addr] = struct{}{}
-				if obj == nil {
-					if stateObjectHasLocalState(origObj) {
-						if s.transactionVersionedHidden == nil {
-							s.transactionVersionedHidden = make(map[tcommon.Address]*stateObject, 4)
-						}
-						s.transactionVersionedHidden[addr] = origObj
-					}
-					delete(s.stateObjects, addr)
-					s.transactionVersionedMissing[addr] = struct{}{}
-					return nil
-				}
-				s.stateObjects[addr] = obj
-			}
-		}
 		// Heal objects that entered the cache without a back-pointer (Load*
 		// hydration, journal-revert re-creation) so their next markDirty records.
 		if obj.dirtySet == nil {
@@ -11838,11 +11476,6 @@ func (s *StateDB) getStateObjectWithoutAccess(addr tcommon.Address) *stateObject
 		s.lastStateObject = obj
 		s.touchRetainedStateObject(obj)
 		return obj
-	}
-	if s.transactionVersionedReader != nil {
-		if _, missing := s.transactionVersionedMissing[addr]; missing {
-			return nil
-		}
 	}
 	if promoted := s.promoteCleanAccount(addr); promoted != nil {
 		promoted.dirtySet = s.dirtyObjects
@@ -11898,17 +11531,7 @@ func (s *StateDB) getStateObjectWithoutAccess(addr tcommon.Address) *stateObject
 	if s.Error() != nil {
 		return nil
 	}
-	if s.transactionVersionedReader != nil {
-		obj = s.hydrateTransactionVersionedAccount(addr, obj)
-		if s.Error() != nil {
-			return nil
-		}
-		s.transactionVersionedHydrated[addr] = struct{}{}
-	}
 	if obj == nil {
-		if s.transactionVersionedReader != nil {
-			s.transactionVersionedMissing[addr] = struct{}{}
-		}
 		return nil
 	}
 	s.stateObjects[addr] = obj
@@ -12052,12 +11675,10 @@ func (s *StateDB) releaseUnusedLoadedAccountProtos() {
 
 // journalAccount records the current state of an account for revert.
 func (s *StateDB) journalAccount(addr tcommon.Address, obj *stateObject) {
-	s.recordAccountWrite(addr)
 	s.journalAccountPreimageWithMask(addr, obj, localAccFieldFull)
 }
 
 func (s *StateDB) journalAccountWithMask(addr tcommon.Address, obj *stateObject, fieldMask uint32) {
-	s.recordAccountWrite(addr)
 	s.journalAccountPreimageWithMask(addr, obj, fieldMask)
 }
 
@@ -12380,8 +12001,6 @@ func (s *StateDB) resetJournal() {
 	s.disabledCaptureUnreplayableMark = 0
 	s.disabledCaptureUnreplayableNoJournal = false
 	s.copiedUnpublishedUnreplayable = false
-	s.copiedUnpublishedFromVersioned = false
-	s.localNoJournalFromVersioned = false
 	s.copiedFromTemporalCapture = false
 	s.copiedHasUnpublishedStage = false
 	s.copiedFromUnflushedAtomicScope = false
@@ -12397,8 +12016,6 @@ func (s *StateDB) resetJournal() {
 		clear(s.copiedUnpublishedNoJournalKVs)
 		s.copiedUnpublishedNoJournalKVs = s.copiedUnpublishedNoJournalKVs[:0]
 	}
-	s.versionedSessionJournalMark = 0
-	s.versionedSessionPreimageMark = 0
 	if len(s.domainChangeNoJournalAccounts) > 0 {
 		clear(s.domainChangeNoJournalAccounts)
 		s.domainChangeNoJournalAccounts = s.domainChangeNoJournalAccounts[:0]

@@ -382,51 +382,6 @@ func TestLegacyDelegationCachePublicReaderOwnership(t *testing.T) {
 	delegationCacheAssertRow(t, s, to, wantTo)
 }
 
-func TestLegacyDelegationCacheHitRecordsLogicalReads(t *testing.T) {
-	s, from, to := delegationCacheFixture(t)
-	recorder := new(TransactionAccessRecorder)
-	s.SetTransactionAccessRecorder(recorder)
-	if err := s.WriteDrAccountIndexLegacyDelegate(from, to); err != nil {
-		t.Fatal(err)
-	}
-	reads := recorder.CaptureReadSet()
-	want := map[TransactionAccessKey]bool{
-		{Kind: TransactionAccessAccountField, Address: tcommon.SystemAccountAddress, AccountField: TransactionAccountFieldExistence}:                                                  false,
-		{Kind: TransactionAccessAccountKVGeneration, Address: tcommon.SystemAccountAddress}:                                                                                           false,
-		{Kind: TransactionAccessAccountKV, Address: tcommon.SystemAccountAddress, KVDomain: kvdomains.SystemDelegation, LogicalKey: string(rawdb.DrAccountIndexLegacyStateKey(from))}: false,
-		{Kind: TransactionAccessAccountKV, Address: tcommon.SystemAccountAddress, KVDomain: kvdomains.SystemDelegation, LogicalKey: string(rawdb.DrAccountIndexLegacyStateKey(to))}:   false,
-	}
-	for _, read := range reads.Reads {
-		if _, ok := want[read.Key]; ok && read.Mode&TransactionAccessRead != 0 {
-			want[read.Key] = true
-		}
-	}
-	for key, seen := range want {
-		if !seen {
-			t.Errorf("resident hit omitted logical read: %+v", key)
-		}
-	}
-	if reads.Unsupported {
-		t.Fatal("exact resident point reads became unsupported")
-	}
-}
-
-func TestLegacyDelegationCacheVersionedReaderBypass(t *testing.T) {
-	s, from, to := delegationCacheFixture(t)
-	want := delegationCacheRead(t, s, from)
-	want.Timestamp = 456
-	key := TransactionAccessKey{Kind: TransactionAccessAccountKV, Address: tcommon.SystemAccountAddress,
-		KVDomain: kvdomains.SystemDelegation, LogicalKey: string(rawdb.DrAccountIndexLegacyStateKey(from))}
-	s.SetTransactionVersionedValueReader(testTransactionVersionedReader{
-		key: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: delegationCacheEncode(t, want)}}},
-	}, 2)
-	if err := s.WriteDrAccountIndexLegacyUnDelegate(from, to); err != nil {
-		t.Fatal(err)
-	}
-	want.ToAccounts = want.ToAccounts[:len(want.ToAccounts)-1]
-	delegationCacheAssertRow(t, s, from, want)
-}
-
 func TestLegacyDelegationCacheSecondReadErrorPrecedesWrites(t *testing.T) {
 	s, from, to := delegationCacheFixture(t)
 	want := delegationCacheRead(t, s, from)

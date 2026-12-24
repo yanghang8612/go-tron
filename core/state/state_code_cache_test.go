@@ -457,7 +457,7 @@ func TestCodeReadOnlySurvivesPrunedAndEvictedCopyAndRevert(t *testing.T) {
 	}
 }
 
-func TestGetCodeReadOnlyStrictOCCReadSetCacheSymmetryAndEmptyHash(t *testing.T) {
+func TestGetCodeReadOnlyStrictCacheSymmetryAndEmptyHash(t *testing.T) {
 	code, hash := cacheTestCode(0x9d, 192)
 	disk := ethrawdb.NewMemoryDatabase()
 	if err := rawdb.WriteStateCode(disk, hash, code); err != nil {
@@ -479,49 +479,22 @@ func TestGetCodeReadOnlyStrictOCCReadSetCacheSymmetryAndEmptyHash(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	collectAccess := func(sdb *StateDB) map[TransactionAccessKey]TransactionAccessMode {
-		var rec TransactionAccessRecorder
-		rec.Reset(8)
-		sdb.SetTransactionAccessRecorder(&rec)
-		got, gotHash, err := sdb.GetCodeReadOnlyStrict(addr)
-		sdb.SetTransactionAccessRecorder(nil)
-		if err != nil || gotHash != hash || !bytes.Equal(got, code) {
-			t.Fatalf("GetCodeReadOnlyStrict = (len=%d hash=%x err=%v)", len(got), gotHash, err)
-		}
-		out := make(map[TransactionAccessKey]TransactionAccessMode)
-		rec.Visit(func(k TransactionAccessKey, m TransactionAccessMode) bool {
-			out[k] = m
-			return true
-		})
-		return out
-	}
-
-	// Cache miss (fresh db with cold cache) vs cache hit must record identical
-	// narrow OCC read sets without escalating to coarse TransactionAccessAccount.
 	dbCold := NewDatabaseWithConfig(disk, DatabaseConfig{CodeCacheSizeBytes: 0})
 	t.Cleanup(func() { _ = dbCold.Close() })
 	coldDB, err := New(tcommon.Hash{}, dbCold)
 	if err != nil {
 		t.Fatal(err)
 	}
-	missAccess := collectAccess(coldDB)
+	if got, gotHash, err := coldDB.GetCodeReadOnlyStrict(addr); err != nil || gotHash != hash || !bytes.Equal(got, code) {
+		t.Fatalf("cold GetCodeReadOnlyStrict = (len=%d hash=%x err=%v)", len(got), gotHash, err)
+	}
 	warmDB, err := New(tcommon.Hash{}, db)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _, _ = warmDB.GetCodeReadOnlyStrict(addr) // warm cache
-	hitAccess := collectAccess(warmDB)
-
-	if len(missAccess) != len(hitAccess) {
-		t.Fatalf("OCC access set size diverged: miss=%v hit=%v", missAccess, hitAccess)
-	}
-	for k, m := range missAccess {
-		if k.Kind == TransactionAccessAccount {
-			t.Fatalf("unexpected coarse TransactionAccessAccount read on cache miss: %+v", k)
-		}
-		if hitAccess[k] != m {
-			t.Fatalf("OCC access mismatch for %+v: miss=%v hit=%v", k, m, hitAccess[k])
-		}
+	if got, gotHash, err := warmDB.GetCodeReadOnlyStrict(addr); err != nil || gotHash != hash || !bytes.Equal(got, code) {
+		t.Fatalf("warm GetCodeReadOnlyStrict = (len=%d hash=%x err=%v)", len(got), gotHash, err)
 	}
 
 	// Existing codeless account returns emptyCodeHash (matching GetCodeHash).

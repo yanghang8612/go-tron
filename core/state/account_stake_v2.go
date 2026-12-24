@@ -187,7 +187,7 @@ func (s *StateDB) accountUnfrozenV2Rows(obj *stateObject) (_ []accountUnfrozenV2
 }
 
 func (s *StateDB) materializeAccountStakeV2(obj *stateObject) (err error) {
-	if obj == nil || obj.account == nil || (obj.accountStakeV2Loaded && s.transactionVersionedReader == nil) {
+	if obj == nil || obj.account == nil || obj.accountStakeV2Loaded {
 		return nil
 	}
 	defer func() {
@@ -214,13 +214,11 @@ func (s *StateDB) materializeAccountStakeV2(obj *stateObject) (err error) {
 		pb.UnfrozenV2 = append(pb.UnfrozenV2, row.entry)
 	}
 	clearAccountFrozenV2PointCache(obj)
-	if s.transactionVersionedReader == nil {
-		obj.accountFrozenV2PointLoaded = accountFrozenV2PointCacheMask
-		for _, row := range frozen {
-			cacheAccountFrozenV2Point(obj, row.resource, row.amount, true)
-		}
-		obj.accountStakeV2Loaded = true
+	obj.accountFrozenV2PointLoaded = accountFrozenV2PointCacheMask
+	for _, row := range frozen {
+		cacheAccountFrozenV2Point(obj, row.resource, row.amount, true)
 	}
+	obj.accountStakeV2Loaded = true
 	return nil
 }
 
@@ -243,17 +241,12 @@ func (s *StateDB) accountFrozenV2Amount(obj *stateObject, resource corepb.Resour
 		}
 	}()
 	key := accountFrozenV2Key(resource)
-	// Point caches survive transaction boundaries. Record the physical row
-	// before consulting them so a cache hit cannot hide a predecessor write.
-	s.recordAccountKVRead(obj.address, kvdomains.AccountFrozenV2Aux, key)
-	if s.transactionVersionedReader == nil {
-		if amount, exists, loaded := cachedAccountFrozenV2Point(obj, resource); loaded {
-			return amount, exists, nil
-		}
+	if amount, exists, loaded := cachedAccountFrozenV2Point(obj, resource); loaded {
+		return amount, exists, nil
 	}
 	value, exists, err := s.getAccountKVForDecodingFromObjectRecorded(obj, obj.address, kvdomains.AccountFrozenV2Aux, key)
 	if err != nil || !exists {
-		if err == nil && s.transactionVersionedReader == nil {
+		if err == nil {
 			cacheAccountFrozenV2Point(obj, resource, 0, false)
 		}
 		return 0, exists, err
@@ -262,9 +255,7 @@ func (s *StateDB) accountFrozenV2Amount(obj *stateObject, resource corepb.Resour
 	if err != nil {
 		return 0, false, err
 	}
-	if s.transactionVersionedReader == nil {
-		cacheAccountFrozenV2Point(obj, resource, row.amount, true)
-	}
+	cacheAccountFrozenV2Point(obj, resource, row.amount, true)
 	return row.amount, true, nil
 }
 
@@ -306,13 +297,11 @@ func (s *StateDB) setAccountFrozenV2Amount(obj *stateObject, resource corepb.Res
 	nextBuf := s.accountRowMarshalScratch[:accountFrozenV2ValueLength]
 	binary.BigEndian.PutUint32(nextBuf[:4], ordinal)
 	binary.BigEndian.PutUint64(nextBuf[4:], uint64(amount))
-	if err := s.setAccountKVForObjectWithPrev(obj, kvdomains.AccountFrozenV2Aux, key, nextBuf, true, prevSlice, exists, s.transactionVersionedReader == nil); err != nil {
+	if err := s.setAccountKVForObjectWithPrev(obj, kvdomains.AccountFrozenV2Aux, key, nextBuf, true, prevSlice, exists, true); err != nil {
 		return err
 	}
 	s.invalidateAccountStakeV2(obj)
-	if s.transactionVersionedReader == nil {
-		cacheAccountFrozenV2Point(obj, resource, amount, true)
-	}
+	cacheAccountFrozenV2Point(obj, resource, amount, true)
 	return nil
 }
 
@@ -321,9 +310,8 @@ func (s *StateDB) mutateAccountFrozenV2(obj *stateObject, resource corepb.Resour
 		return nil
 	}
 	key := accountFrozenV2Key(resource)
-	if reduce && s.transactionVersionedReader == nil {
+	if reduce {
 		if _, exists, loaded := cachedAccountFrozenV2Point(obj, resource); loaded && !exists {
-			s.recordAccountKVRead(obj.address, kvdomains.AccountFrozenV2Aux, key)
 			return nil
 		}
 	}
@@ -332,9 +320,7 @@ func (s *StateDB) mutateAccountFrozenV2(obj *stateObject, resource corepb.Resour
 		return s.recordStateError(fmt.Sprintf("read account frozen-v2 %s resource=%s", obj.address.Hex(), resource), err)
 	}
 	if reduce && !exists {
-		if s.transactionVersionedReader == nil {
-			cacheAccountFrozenV2Point(obj, resource, 0, false)
-		}
+		cacheAccountFrozenV2Point(obj, resource, 0, false)
 		return nil
 	}
 	var (
@@ -376,13 +362,11 @@ func (s *StateDB) mutateAccountFrozenV2(obj *stateObject, resource corepb.Resour
 	nextBuf := s.accountRowMarshalScratch[:accountFrozenV2ValueLength]
 	binary.BigEndian.PutUint32(nextBuf[:4], ordinal)
 	binary.BigEndian.PutUint64(nextBuf[4:], uint64(amount))
-	if err := s.setAccountKVForObjectWithPrev(obj, kvdomains.AccountFrozenV2Aux, key, nextBuf, true, prevSlice, exists, s.transactionVersionedReader == nil); err != nil {
+	if err := s.setAccountKVForObjectWithPrev(obj, kvdomains.AccountFrozenV2Aux, key, nextBuf, true, prevSlice, exists, true); err != nil {
 		return err
 	}
 	s.invalidateAccountStakeV2(obj)
-	if s.transactionVersionedReader == nil {
-		cacheAccountFrozenV2Point(obj, resource, amount, true)
-	}
+	cacheAccountFrozenV2Point(obj, resource, amount, true)
 	return nil
 }
 
@@ -447,14 +431,11 @@ func (s *StateDB) clearAccountUnfrozenV2(obj *stateObject) error {
 // GetUnfrozenV2 returns the account's pending V2 unfreeze entries without
 // materializing unrelated split account domains.
 func (s *StateDB) GetUnfrozenV2(addr tcommon.Address) []*corepb.Account_UnFreezeV2 {
-	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted || obj.account == nil {
 		return nil
 	}
 	if obj.accountStakeV2Loaded {
-		if s.transactionAccess != nil {
-			s.recordAccountKVPrefixRead(addr)
-		}
 		return obj.account.UnfrozenV2()
 	}
 	rows, err := s.accountUnfrozenV2Rows(obj)

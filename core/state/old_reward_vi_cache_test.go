@@ -65,14 +65,6 @@ func TestOldRewardVICacheMatchesUncachedAndInvalidates(t *testing.T) {
 		t.Fatal("expected cache refusal when currentCycle <= end+1")
 	}
 
-	// Guard: transactionAccess != nil must refuse caching.
-	var rec TransactionAccessRecorder
-	cached.SetTransactionAccessRecorder(&rec)
-	if _, ok := cached.OldRewardVISum(witness, 1, 9, 20); ok {
-		t.Fatal("expected cache refusal with transactionAccess active")
-	}
-	cached.SetTransactionAccessRecorder(nil)
-
 	referenceSum := func(begin, end int64) *big.Int {
 		sum := new(big.Int)
 		for cycle := begin; cycle < end; cycle++ {

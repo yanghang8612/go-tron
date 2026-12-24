@@ -295,7 +295,6 @@ func (dp *DynamicProperties) readIntSlot(slot dpIntSlot, key string) int64 {
 	if !dp.slotSynced || dp.lazyLoader != nil {
 		return dp.readInt(key)
 	}
-	dp.recordDynamicAccess(TransactionAccessDynamicInt, key, TransactionAccessRead)
 	return dp.slotVals[slot]
 }
 

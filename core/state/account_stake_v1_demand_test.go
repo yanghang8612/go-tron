@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -84,44 +83,6 @@ func TestFrozenDemandPointCacheLifecycle(t *testing.T) {
 	}
 	if obj.accountFrozenBandwidthLoaded {
 		t.Fatal("point cache materialized mutable account")
-	}
-	capture := func() TransactionReadSet {
-		var recorder TransactionAccessRecorder
-		recorder.Reset(1)
-		s.SetTransactionAccessRecorder(&recorder)
-		_ = read(s, 0)
-		_ = read(s, 1)
-		s.SetTransactionAccessRecorder(nil)
-		return recorder.CaptureReadSet()
-	}
-	normalize := func(r TransactionReadSet) map[TransactionAccessKey]TransactionAccessMode {
-		out := map[TransactionAccessKey]TransactionAccessMode{}
-		for _, v := range r.Reads {
-			out[v.Key] = v.Mode
-		}
-		return out
-	}
-	obj.accountFrozenBandwidthPoints = nil
-	first := capture()
-	second := capture()
-	reads = r.reads
-	if !reflect.DeepEqual(normalize(first), normalize(second)) || first.Unsupported {
-		t.Fatalf("point dependency replay: %v %v", first, second)
-	}
-	for _, key := range []TransactionAccessKey{
-		{Kind: TransactionAccessAccountKVGeneration, Address: addr},
-		{Kind: TransactionAccessAccountKV, Address: addr, KVDomain: kvdomains.AccountFrozenBandwidthAux, LogicalKey: string(accountFrozenBandwidthKey(0))},
-		{Kind: TransactionAccessAccountKV, Address: addr, KVDomain: kvdomains.AccountFrozenBandwidthAux, LogicalKey: string(accountFrozenBandwidthKey(1))},
-	} {
-		found := false
-		for _, v := range first.Reads {
-			if v.Key == key {
-				found = true
-			}
-		}
-		if !found {
-			t.Fatalf("missing dependency %+v", key)
-		}
 	}
 	// Installing a materialized account must preserve independently owned point results.
 	if err := s.materializeAccountFrozenBandwidthFast(obj); err != nil {
@@ -212,16 +173,9 @@ func TestFrozenDemandCanonicalProvenance(t *testing.T) {
 			if obj.accountFrozenBandwidthMode != accountFrozenBandwidthComplete {
 				t.Fatal("missing complete provenance")
 			}
-			var rec TransactionAccessRecorder
-			rec.Reset(2)
-			s.SetTransactionAccessRecorder(&rec)
 			if err := s.materializeAccountFrozenBandwidthFast(obj); err != nil {
 				t.Fatal(err)
 			}
-			if !rec.Unsupported() {
-				t.Fatal("complete cache hit omitted prefix dependency")
-			}
-			s.SetTransactionAccessRecorder(nil)
 			cp, err := s.Copy()
 			if err != nil {
 				t.Fatal(err)
@@ -269,50 +223,7 @@ func TestFrozenDemandPointErrorsAreNotCached(t *testing.T) {
 	}
 }
 
-func TestFrozenDemandVersionedReaderBypassesPointCache(t *testing.T) {
-	for _, generation := range []bool{false, true} {
-		t.Run(map[bool]string{false: "same_generation", true: "new_generation"}[generation], func(t *testing.T) {
-			s := newTestStateDB(t)
-			addr := testAddr(0xe4)
-			s.CreateAccount(addr, corepb.AccountType_Normal)
-			s.FreezeV1Bandwidth(addr, 11, 100)
-			root, err := s.Commit()
-			if err != nil {
-				t.Fatal(err)
-			}
-			s, err = New(root, s.db)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := s.FrozenV1ResourceAmount(addr, corepb.ResourceCode_BANDWIDTH); got != 11 {
-				t.Fatal(got)
-			}
-			value, _ := encodeAccountFrozen(&corepb.Account_Frozen{FrozenBalance: 22, ExpireTime: 100})
-			reader := testTransactionVersionedReader{{Kind: TransactionAccessAccountKV, Address: addr, KVDomain: kvdomains.AccountFrozenBandwidthAux, LogicalKey: string(accountFrozenBandwidthKey(0))}: {{txIndex: 1, value: TransactionWriteValue{Exists: true, Value: value}}}}
-			if generation {
-				reader[TransactionAccessKey{Kind: TransactionAccessAccountKVGeneration, Address: addr}] = []testTransactionVersion{{txIndex: 1, value: testVersionedInt64(1)}}
-			}
-			s.SetTransactionVersionedValueReader(reader, 2)
-			if got := s.FrozenV1ResourceAmount(addr, corepb.ResourceCode_BANDWIDTH); got != 22 {
-				t.Fatalf("versioned row=%d", got)
-			}
-			reader[TransactionAccessKey{Kind: TransactionAccessAccountKV, Address: addr, KVDomain: kvdomains.AccountFrozenBandwidthAux, LogicalKey: string(accountFrozenBandwidthKey(0))}] = []testTransactionVersion{{txIndex: 1, value: TransactionWriteValue{Exists: false}}}
-			s.SetTransactionVersionedValueReader(reader, 2)
-			if got := s.FrozenV1BandwidthCount(addr); got != 0 {
-				t.Fatalf("versioned tombstone count=%d", got)
-			}
-			// A local write still precedes the versioned tombstone.
-			if err := s.SetAccountKV(addr, kvdomains.AccountFrozenBandwidthAux, accountFrozenBandwidthKey(0), value); err != nil {
-				t.Fatal(err)
-			}
-			if got := s.FrozenV1ResourceAmount(addr, corepb.ResourceCode_BANDWIDTH); got != 22 {
-				t.Fatalf("dirty row lost to versioned tombstone: %d", got)
-			}
-		})
-	}
-}
-
-func TestDemandResourceProjectionDependenciesAndErrors(t *testing.T) {
+func TestDemandResourceProjectionErrors(t *testing.T) {
 	for _, resource := range []corepb.ResourceCode{corepb.ResourceCode_BANDWIDTH, corepb.ResourceCode_ENERGY} {
 		t.Run(resource.String(), func(t *testing.T) {
 			s := newTestStateDB(t)
@@ -329,61 +240,8 @@ func TestDemandResourceProjectionDependenciesAndErrors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			capture := func() (map[TransactionAccessKey]TransactionAccessMode, bool) {
-				var rec TransactionAccessRecorder
-				rec.Reset(2)
-				s.SetTransactionAccessRecorder(&rec)
-				if s.AccountDelegationResourceReference(addr, resource) == nil {
-					t.Fatal(s.Error())
-				}
-				s.SetTransactionAccessRecorder(nil)
-				out := map[TransactionAccessKey]TransactionAccessMode{}
-				for _, v := range rec.CaptureReadSet().Reads {
-					out[v.Key] = v.Mode
-				}
-				return out, rec.Unsupported()
-			}
-			cold, coldUnsupported := capture()
-			hot, hotUnsupported := capture()
-			// Cold materialization additionally records a conservative full envelope
-			// read through the prefix iterator. All consumed exact cells and the range
-			// marker remain required on every warm transaction.
-			expectedKeys := []TransactionAccessKey{
-				{Kind: TransactionAccessAccountField, Address: addr, AccountField: TransactionAccountFieldExistence},
-				{Kind: TransactionAccessAccountField, Address: addr, AccountField: TransactionAccountFieldFrozenResource},
-				{Kind: TransactionAccessAccountKVGeneration, Address: addr},
-				{Kind: TransactionAccessAccountKV, Address: addr, KVDomain: kvdomains.AccountFrozenV2Aux, LogicalKey: string(accountFrozenV2Key(resource))},
-			}
-			if resource == corepb.ResourceCode_BANDWIDTH {
-				expectedKeys = append(expectedKeys, TransactionAccessKey{
-					Kind:       TransactionAccessAccountKV,
-					Address:    addr,
-					KVDomain:   kvdomains.AccountFrozenBandwidthAux,
-					LogicalKey: string(accountFrozenBandwidthKey(0)),
-				})
-			} else {
-				expectedKeys = append(expectedKeys, TransactionAccessKey{
-					Kind:       TransactionAccessAccountKV,
-					Address:    addr,
-					KVDomain:   kvdomains.AccountResourceAux,
-					LogicalKey: string(accountResourceKey),
-				})
-			}
-			for _, key := range expectedKeys {
-				if cold[key] != TransactionAccessRead || hot[key] != TransactionAccessRead {
-					t.Fatalf("missing consumed dependency %+v cold=%v hot=%v", key, cold, hot)
-				}
-			}
-			if coldUnsupported || hotUnsupported {
-				t.Fatalf("unexpected unsupported flag cold=%v hot=%v", coldUnsupported, hotUnsupported)
-			}
-			for key := range hot {
-				if key.Kind == TransactionAccessAccountKV &&
-					key.KVDomain != kvdomains.AccountFrozenV2Aux &&
-					!(resource != corepb.ResourceCode_BANDWIDTH && key.KVDomain == kvdomains.AccountResourceAux) &&
-					!(resource == corepb.ResourceCode_BANDWIDTH && key.KVDomain == kvdomains.AccountFrozenBandwidthAux) {
-					t.Fatalf("unrelated point domain %+v", key)
-				}
+			if s.AccountDelegationResourceReference(addr, resource) == nil {
+				t.Fatal(s.Error())
 			}
 			obj := s.getStateObject(addr)
 			if obj.accountMapsLoaded || obj.accountPermissionsLoaded || obj.accountVotesLoaded || obj.accountStakeV2Loaded || obj.accountFrozenSupplyLoaded || obj.accountTronPowerLoaded {
@@ -440,49 +298,6 @@ func TestDemandResourceProjectionDependenciesAndErrors(t *testing.T) {
 	}
 }
 
-func TestFrozenDemandPublicMaterializerDependencyReplay(t *testing.T) {
-	for _, api := range []string{"count", "total"} {
-		t.Run(api, func(t *testing.T) {
-			s := newTestStateDB(t)
-			addr := testAddr(0xe7)
-			s.CreateAccount(addr, corepb.AccountType_Normal)
-			s.FreezeV1Bandwidth(addr, 11, 100)
-			root, err := s.Commit()
-			if err != nil {
-				t.Fatal(err)
-			}
-			s, err = New(root, s.db)
-			if err != nil {
-				t.Fatal(err)
-			}
-			capture := func() map[TransactionAccessKey]TransactionAccessMode {
-				var rec TransactionAccessRecorder
-				rec.Reset(4)
-				s.SetTransactionAccessRecorder(&rec)
-				if api == "count" {
-					if _, err := s.GetFreezeV1BandwidthCount(addr); err != nil {
-						t.Fatal(err)
-					}
-				} else {
-					if _, err := s.GetAccountFrozenBandwidth(addr); err != nil {
-						t.Fatal(err)
-					}
-				}
-				s.SetTransactionAccessRecorder(nil)
-				out := map[TransactionAccessKey]TransactionAccessMode{}
-				for _, v := range rec.CaptureReadSet().Reads {
-					out[v.Key] = v.Mode
-				}
-				return out
-			}
-			cold, hot := capture(), capture()
-			if !reflect.DeepEqual(cold, hot) {
-				t.Fatalf("public cold/hot dependencies differ: %v / %v", cold, hot)
-			}
-		})
-	}
-}
-
 // A preloaded protobuf has existing upstream visibility after deletion. Keep
 // that case separate: only the independent point cache is changed here.
 func TestFrozenDemandDeletedVisibilityBoundaries(t *testing.T) {
@@ -520,30 +335,11 @@ func TestFrozenDemandDeletedVisibilityBoundaries(t *testing.T) {
 				before := *obj.accountFrozenBandwidthPoints
 				// Deleted direct probes must reach the normal deleted guard and must not
 				// fill absence atop the old present mask or expose the old physical row.
-				var rec TransactionAccessRecorder
-				rec.Reset(4)
-				s.SetTransactionAccessRecorder(&rec)
 				if _, exists, err := s.accountFrozenBandwidthRowAt(obj, 0); err != nil || exists {
 					t.Fatal("deleted point visible", exists, err)
 				}
-				s.SetTransactionAccessRecorder(nil)
 				if *obj.accountFrozenBandwidthPoints != before {
 					t.Fatal("deleted probe populated point cache")
-				}
-				required := map[TransactionAccessKey]bool{
-					{Kind: TransactionAccessAccountField, Address: addr, AccountField: TransactionAccountFieldExistence}:                                               false,
-					{Kind: TransactionAccessAccountKVGeneration, Address: addr}:                                                                                        false,
-					{Kind: TransactionAccessAccountKV, Address: addr, KVDomain: kvdomains.AccountFrozenBandwidthAux, LogicalKey: string(accountFrozenBandwidthKey(0))}: false,
-				}
-				for _, read := range rec.CaptureReadSet().Reads {
-					if _, ok := required[read.Key]; ok {
-						required[read.Key] = true
-					}
-				}
-				for key, found := range required {
-					if !found {
-						t.Fatalf("deleted point omitted dependency %+v", key)
-					}
 				}
 				copy, err := s.Copy()
 				if err != nil {

@@ -496,27 +496,8 @@ func TestAssetReadCacheLifecycleIsolationAndInvalidation(t *testing.T) {
 	if err != nil || !ok || vRev.PublicFreeAssetNetUsage != 123 || vRev.PublicLatestFreeNetTime != 456 {
 		t.Fatalf("post-revert ReadAssetBandwidthView mismatch: v=%+v ok=%v err=%v", vRev, ok, err)
 	}
-
-	// OCC recorder must still observe SystemAsset KV reads on cache hits.
-	rec := new(TransactionAccessRecorder)
-	rec.Reset(16)
-	sdb.SetTransactionAccessRecorder(rec)
 	if !sdb.HasAssetIssue(tokenID) {
-		t.Fatal("HasAssetIssue with recorder failed")
-	}
-	if _, ok, err := sdb.ReadAssetBandwidthView(tokenID); err != nil || !ok {
-		t.Fatalf("ReadAssetBandwidthView with recorder failed: ok=%v err=%v", ok, err)
-	}
-	sdb.SetTransactionAccessRecorder(nil)
-	assetReads := 0
-	rec.Visit(func(key TransactionAccessKey, mode TransactionAccessMode) bool {
-		if mode&TransactionAccessRead != 0 && key.Kind == TransactionAccessAccountKV && key.KVDomain == kvdomains.SystemAsset {
-			assetReads++
-		}
-		return true
-	})
-	if assetReads < 2 {
-		t.Fatalf("expected >=2 SystemAsset KV reads recorded on cache hit (static + hot), got %d", assetReads)
+		t.Fatal("HasAssetIssue failed")
 	}
 
 	// Legacy name reads also hit static cache cleanly.
