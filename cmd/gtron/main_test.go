@@ -234,7 +234,7 @@ func TestGtronStartupFailureAfterNetServicesStartsCleansUpCleanly(t *testing.T) 
 	args := []string{
 		"--datadir", fixture.dir,
 		"--genesis", fixture.genesisPath,
-		"--prune.mode", "snap",
+		"--prune.mode", "archive",
 		"--history.pressure-hot-mib", "18446744073709551615",
 		"--freezer.disable",
 		"--db.cache", "32",

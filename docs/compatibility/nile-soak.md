@@ -641,7 +641,7 @@ checks `soakEfficiencyHotBytesPerBlock`, then
 `intervalChaindataBytesPerBlock`, then `chaindataBytesPerBlock`, so long-run
 samples prefer interval efficiency while first samples can still use cumulative
 evidence. Tune the byte threshold to the selected mode and expected transaction
-mix; lower values are appropriate for `minimal`/`snap` runs after cold coverage
+mix; lower values are appropriate for `minimal`/`archive` runs after cold coverage
 is active.
 Use `--max-hot-growth-share` to require a real interval sample where hot Pebble
 growth is no more than the configured fraction of positive disk growth. It

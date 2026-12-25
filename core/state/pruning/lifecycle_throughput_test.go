@@ -27,7 +27,7 @@ func TestSnapshotLifecycleThroughputFinalizesPostBuildWorkAndFailure(t *testing.
 					CatchupBuildMinInterval: time.Minute, CatchupHeavyWorkCooldown: 3 * time.Second,
 					CatchupUnthrottledLagBlocks: 1, DeferHistoryBuildWhileSyncing: true,
 					MaxDeferredHistoryBlocks: 2, MaxBusyDeferredHistoryBlocks: 4, SyncBuildReady: func() bool { return false }},
-				Pruner: PrunerConfig{Policy: SnapPolicy(1, 1), SnapshotDir: dir},
+				Pruner: PrunerConfig{Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir},
 				ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
 					called = true
 					if failed {

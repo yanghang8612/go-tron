@@ -100,7 +100,7 @@ func TestLifecycleIndependentGCTimingReachesDensity(t *testing.T) {
 	chain := &gcDensityLifecycleChain{&fakePruneChain{db: db, solidified: 2, canonicalHashes: map[uint64]common.Hash{2: {2}}}}
 	lifecycle := NewSnapshotLifecycle(chain, SnapshotLifecycleConfig{
 		Snapshot: snapshots.Config{Dir: dir, Enabled: true, Interval: time.Hour, HistoryWindow: 1, HistoryCatchupMode: snapshots.HistoryCatchupThroughput, MetricsNamespace: "test/gc-density/lifecycle"},
-		Pruner:   PrunerConfig{Policy: SnapPolicy(1, 1), Interval: time.Hour, SnapshotDir: dir, HistorySharedChunkGC: true},
+		Pruner:   PrunerConfig{Policy: ArchiveColdPolicy(1, 1), Interval: time.Hour, SnapshotDir: dir, HistorySharedChunkGC: true},
 	})
 	got, err := lifecycle.OnePass()
 	if err != nil || !got.Snapshot.Built || got.Prune.DeletedDomainChangeBlocks != 1 {

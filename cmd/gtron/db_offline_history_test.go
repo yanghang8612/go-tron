@@ -224,7 +224,7 @@ func TestOfflineHistoryAdmissionFailureReportsPlanAndPreservesFiles(t *testing.T
 			}
 		}
 	}
-	if err := rawdb.WriteHistoryPruneMode(db, "snap"); err != nil {
+	if err := rawdb.WriteHistoryPruneMode(db, "archive"); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {

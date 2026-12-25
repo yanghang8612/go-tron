@@ -60,8 +60,8 @@ GTRON_SNAPSHOT_CATALOG_GRACE=24h
 ```
 
 `deploy/systemd/gtron.service` reads that optional environment file. Enabling
-`--snapshot.serve` requires `--snapshot.catalog-signing-key-file` on a `snap`
-or `archive` node with history enabled. When the runtime cold lifecycle changes
+`--snapshot.serve` requires `--snapshot.catalog-signing-key-file` on an
+`archive` node with history enabled. When the runtime cold lifecycle changes
 `manifest.json`, publication first copies its exact bytes to a
 generation/checksum-qualified immutable manifest, verifies all active segment
 formats and checksums, and only then atomically switches
@@ -280,11 +280,11 @@ gtron snapshot publish-catalog \
 
 # For automated publish jobs, GTRON_SNAPSHOT_SIGNING_KEY_FILE is equivalent.
 
-# A snap-mode node can sign each changed runtime manifest after its cold
+# An archive-mode node can sign each changed runtime manifest after its cold
 # build/compaction/prune lifecycle completes. This option is file-only so the
 # private key is not exposed through the command line.
 gtron --datadir /path/to/datadir \
-  --prune.mode snap \
+  --prune.mode archive \
   --snapshot.catalog-signing-key-file /secure/path/catalog-signing-key.hex
 
 # GTRON_SNAPSHOT_CATALOG_SIGNING_KEY_FILE is the equivalent environment setting.
@@ -451,7 +451,7 @@ data.
     snapshot coverage**.
   - **`blocks`**: retains all blocks in Ancient V2, but deletes hot state
     history past the retention window without requiring cold state snapshots.
-  - **`snap` / `archive`**: retain all blocks and **only** prune hot state
+  - **`archive`**: retains all blocks and **only** prunes hot state
     history after verified cold snapshot coverage exists (retaining full
     historical query capability across cold + hot tiers).
 - If the catalog carries `forkConfigHash`, pass the matching

@@ -1630,8 +1630,8 @@ func TestDBStorageAlertsCmdJSONReportsArchiveModePruneConflict(t *testing.T) {
 	if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageFinish, block4.Number(), block4.Hash()); err != nil {
 		t.Fatalf("WriteStageProgress Finish: %v", err)
 	}
-	if err := rawdb.WriteStageProgress(db, rawdb.StageSnapshotChainLookupPrune, block4.Number()); err != nil {
-		t.Fatalf("WriteStageProgress SnapshotChainLookupPrune: %v", err)
+	if err := rawdb.WriteStageProgress(db, rawdb.StageSnapshotChainFreezerTailPrune, block4.Number()); err != nil {
+		t.Fatalf("WriteStageProgress SnapshotChainFreezerTailPrune: %v", err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatalf("close pebble: %v", err)
@@ -1655,7 +1655,7 @@ func TestDBStorageAlertsCmdJSONReportsArchiveModePruneConflict(t *testing.T) {
 		t.Fatalf("mode alert details = %+v issues=%d", report.ModeAlertDetails, report.ModeIssues)
 	}
 	detail := report.ModeAlertDetails[0]
-	if detail.Severity != "critical" || detail.Kind != "archive-prune-stage" || !strings.Contains(detail.Detail, string(rawdb.StageSnapshotChainLookupPrune)) {
+	if detail.Severity != "critical" || detail.Kind != "archive-prune-stage" || !strings.Contains(detail.Detail, string(rawdb.StageSnapshotChainFreezerTailPrune)) {
 		t.Fatalf("unexpected mode alert detail: %+v", detail)
 	}
 }

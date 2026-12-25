@@ -138,7 +138,7 @@ func TestWorkerSnapPrunesLegacyColdCoveredTxRangeDebtInChunks(t *testing.T) {
 
 	worker := Worker{
 		DB:                      db,
-		Policy:                  SnapPolicy(10, 5),
+		Policy:                  ArchiveColdPolicy(10, 5),
 		SnapshotDir:             dir,
 		coldManager:             coldMgr,
 		legacyTxRangePruneChunk: 30,
@@ -256,7 +256,7 @@ func TestWorkerSnapLegacyTxRangeDebtFailClosedAndPreservesGenesisBlock0(t *testi
 		}
 	}
 
-	worker := Worker{DB: db, Policy: SnapPolicy(5, 2), SnapshotDir: dir, legacyTxRangePruneChunk: 5}
+	worker := Worker{DB: db, Policy: ArchiveColdPolicy(5, 2), SnapshotDir: dir, legacyTxRangePruneChunk: 5}
 
 	// 1. Missing StageSnapshotHotPrune must fail closed and retain legacy tx ranges.
 	stats, err := worker.PruneTo(20)
@@ -377,7 +377,7 @@ func TestWorkerSnapPrunePreservesSplitMissingAndMismatchedTxRanges(t *testing.T)
 				}
 				defer mgr.Close()
 
-				worker := Worker{DB: db, Policy: SnapPolicy(5, 2), SnapshotDir: dir}
+				worker := Worker{DB: db, Policy: ArchiveColdPolicy(5, 2), SnapshotDir: dir}
 				if pinExternalMgr {
 					worker.coldManager = mgr
 				}
@@ -450,7 +450,7 @@ func TestWorkerSnapPrunePreservesSplitMissingAndMismatchedTxRanges(t *testing.T)
 		}
 		defer mgr.Close()
 
-		worker := Worker{DB: db, Policy: SnapPolicy(5, 2), SnapshotDir: dir, coldManager: mgr}
+		worker := Worker{DB: db, Policy: ArchiveColdPolicy(5, 2), SnapshotDir: dir, coldManager: mgr}
 		stats, err := worker.PruneTo(20)
 		if err != nil {
 			t.Fatalf("pass 1 prune: %v", err)
@@ -517,7 +517,7 @@ func TestWorkerSnapPrunePreservesSplitMissingAndMismatchedTxRanges(t *testing.T)
 		}
 		defer mgr.Close()
 
-		worker := Worker{DB: db, Policy: SnapPolicy(5, 2), SnapshotDir: dir, coldManager: mgr}
+		worker := Worker{DB: db, Policy: ArchiveColdPolicy(5, 2), SnapshotDir: dir, coldManager: mgr}
 		stats, err := worker.PruneTo(20)
 		if err != nil {
 			t.Fatalf("prune: %v", err)
@@ -580,7 +580,7 @@ func TestWorkerSnapPrunePreservesSplitMissingAndMismatchedTxRanges(t *testing.T)
 		}
 		defer mgr.Close()
 
-		worker := Worker{DB: db, Policy: SnapPolicy(5, 2), SnapshotDir: dir, coldManager: mgr}
+		worker := Worker{DB: db, Policy: ArchiveColdPolicy(5, 2), SnapshotDir: dir, coldManager: mgr}
 		pass1, err := worker.PruneTo(20)
 		if err != nil {
 			t.Fatalf("pass 1: %v", err)
@@ -648,7 +648,7 @@ func TestWorkerSnapPrunePreservesSplitMissingAndMismatchedTxRanges(t *testing.T)
 		}
 		defer mgr.Close()
 
-		worker := Worker{DB: db, Policy: SnapPolicy(5, 2), SnapshotDir: dir, coldManager: mgr}
+		worker := Worker{DB: db, Policy: ArchiveColdPolicy(5, 2), SnapshotDir: dir, coldManager: mgr}
 		stats, err := worker.PruneTo(20)
 		if err != nil {
 			t.Fatalf("prune: %v", err)

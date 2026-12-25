@@ -111,8 +111,8 @@ func planOfflineHistory(ctx context.Context, db ethdb.KeyValueStore, opts Offlin
 	if db == nil || opts.SnapshotDir == "" || opts.CanonicalHash == nil {
 		return plan, nil, errors.New("pruning: offline history requires database, snapshot directory and canonical hash lookup")
 	}
-	if opts.Policy.Mode != ModeSnap && opts.Policy.Mode != ModeArchive || opts.Policy.HistoryWindow == 0 {
-		return plan, nil, errors.New("pruning: offline history requires snap/archive with a positive hot retention window")
+	if opts.Policy.Mode != ModeArchive || opts.Policy.HistoryWindow == 0 {
+		return plan, nil, errors.New("pruning: offline history requires archive mode with a positive hot retention window")
 	}
 	if err := opts.Policy.Validate(); err != nil {
 		return plan, nil, err

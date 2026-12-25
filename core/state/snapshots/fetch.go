@@ -35,7 +35,6 @@ type FetchProfile string
 
 const (
 	FetchProfileAll     FetchProfile = "all"
-	FetchProfileSnap    FetchProfile = "snap"
 	FetchProfileArchive FetchProfile = "archive"
 	FetchProfileBlocks  FetchProfile = "blocks"
 	FetchProfileFull    FetchProfile = "full"
@@ -49,8 +48,6 @@ func NormalizeFetchProfile(raw string) (FetchProfile, error) {
 	switch FetchProfile(strings.ToLower(strings.TrimSpace(raw))) {
 	case "", FetchProfileAll:
 		return FetchProfileAll, nil
-	case FetchProfileSnap:
-		return FetchProfileSnap, nil
 	case FetchProfileArchive:
 		return FetchProfileArchive, nil
 	case FetchProfileBlocks:
@@ -62,7 +59,7 @@ func NormalizeFetchProfile(raw string) (FetchProfile, error) {
 	case FetchProfileLatest:
 		return FetchProfileLatest, nil
 	default:
-		return "", fmt.Errorf("snapshots: unknown fetch profile %q (expected all|full|blocks|minimal|snap|archive|latest)", raw)
+		return "", fmt.Errorf("snapshots: unknown fetch profile %q (expected all|full|blocks|minimal|archive|latest)", raw)
 	}
 }
 
@@ -106,7 +103,7 @@ func SelectManifestSegmentsForProfile(manifest *Manifest, profile FetchProfile, 
 		return nil, nil, err
 	}
 	switch norm {
-	case FetchProfileAll, FetchProfileSnap, FetchProfileArchive:
+	case FetchProfileAll, FetchProfileArchive:
 		return append([]SegmentRef(nil), manifest.Segments...), nil, nil
 	}
 
@@ -425,7 +422,7 @@ func VerifySignedSnapshotCatalogManifestProfile(dir string, expected ChainIdenti
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if norm == FetchProfileAll || norm == FetchProfileSnap || norm == FetchProfileArchive {
+	if norm == FetchProfileAll || norm == FetchProfileArchive {
 		return VerifySignedSnapshotCatalogManifest(dir, expected, trustedKeys)
 	}
 	catalogBytes, err := os.ReadFile(filepath.Join(dir, SnapshotCatalogFile))

@@ -22,7 +22,7 @@ func TestMainnetLiveExecStartFlagsRemainAccepted(t *testing.T) {
 		"--history.shared-chunk-cache=true",
 		"--history.cross-block-dedup=true",
 		"--datadir", "/data/gtron/main/datadir",
-		"--prune.mode", "snap",
+		"--prune.mode", "archive",
 		"--history.enabled=true",
 		"--history.block-dedup=true",
 		"--history.compression-format=auto",
@@ -62,14 +62,13 @@ func TestDeprecatedHistoryReferenceContainerRejectsTrue(t *testing.T) {
 	}
 }
 
-func TestV1AuditF03_CrossBlockDedupRestrictedToSnapMode(t *testing.T) {
+func TestV1AuditF03_CrossBlockDedupRestrictedToArchiveMode(t *testing.T) {
 	modes := []struct {
 		mode    string
 		wantDef bool
 		wantOn  bool
 	}{
-		{params.HistoryModeSnap, true, true},
-		{params.HistoryModeArchive, false, false},
+		{params.HistoryModeArchive, true, true},
 		{params.HistoryModeFull, false, false},
 		{params.HistoryModeMinimal, false, false},
 		{params.HistoryModeBlocks, false, false},

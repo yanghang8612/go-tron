@@ -27,7 +27,7 @@ func scanSnapshotCoverageGate(w Worker, ctx context.Context) (*snapshotStateDoma
 		return nil, err
 	}
 	gate := &snapshotStateDomainCoverageGate{ctx: ctx, dir: w.SnapshotDir, cache: w.coverageVerificationCache}
-	if (w.Policy.Mode != ModeSnap && w.Policy.Mode != ModeArchive) || w.SnapshotDir == "" {
+	if w.Policy.Mode != ModeArchive || w.SnapshotDir == "" {
 		return gate, nil
 	}
 	manifest, err := snapshots.LoadProductionManifest(w.SnapshotDir)
@@ -86,7 +86,7 @@ func historyCompanionWorkerFixture(t *testing.T) (Worker, *snapshots.Manifest) {
 	if err := snapshots.PublishManifest(dir, manifest); err != nil {
 		t.Fatal(err)
 	}
-	return Worker{DB: db, SnapshotDir: dir, Policy: SnapPolicy(1, 1)}, manifest
+	return Worker{DB: db, SnapshotDir: dir, Policy: ArchiveColdPolicy(1, 1)}, manifest
 }
 
 func TestHistoryCompanionGateMatchesScanAndFreshFileIdentity(t *testing.T) {
@@ -352,7 +352,7 @@ func TestHistoryCompanionGateParallelStatErrorOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	w := Worker{SnapshotDir: dir, Policy: SnapPolicy(1, 1)}
+	w := Worker{SnapshotDir: dir, Policy: ArchiveColdPolicy(1, 1)}
 	gate, err := w.newSnapshotStateDomainChangeCoverageGate(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -496,7 +496,7 @@ func TestWorkerPruneToContextLazyStatGateSkipsUnqueriedAndAuthenticatesQueried(t
 
 	worker := Worker{
 		DB:                        db,
-		Policy:                    SnapPolicy(1, 1),
+		Policy:                    ArchiveColdPolicy(1, 1),
 		SnapshotDir:               dir,
 		MaxBlocks:                 1,
 		coverageVerificationCache: cache,

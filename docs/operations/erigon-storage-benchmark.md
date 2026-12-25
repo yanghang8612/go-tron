@@ -206,9 +206,9 @@ scripts/dev/storage_benchmark.sh \
 ```
 
 This builds the cold chain-freezer segment, signs `snapshot-catalog.json`, runs
-`gtron snapshot prune-chain-lookups` with the catalog signer as a trusted key
-for non-`archive` modes, and then runs `gtron snapshot prune-retired` for each
-selected mode. `full`, `snap`, and `blocks` should report lookup-prune plus
+`gtron snapshot prune-chain-lookups` with the catalog signer as a trusted key,
+and then runs `gtron snapshot prune-retired` for each selected mode. `full`,
+`archive`, and `blocks` should report lookup-prune plus
 retired snapshot-file cleanup with no freezer-tail prune. `minimal` then
 restarts once so the tail-prune lifecycle can run. Use a small
 `--history-window` for short dev samples; production and soak runs should use
@@ -443,12 +443,9 @@ transaction hash selected from that block.
 - `minimal`: expires hot state history and old blocks beyond the 65,536-block
   TAPOS window without requiring cold copies (and when signed cold coverage
   exists, also supports cold lookup-prune verification drills).
-- `snap`: retains all blocks and prunes hot state history only after immutable
+- `archive`: retains all blocks and prunes hot state history only after immutable
   cold state-domain snapshot coverage exists, making it the recommended
   production archive and snapshot-seeding profile.
-- `archive`: retains all blocks and prunes hot state history only after verified
-  cold snapshot coverage exists (deferring cold builds during far-behind catch-up,
-  or retaining all hot history when cold snapshotting is disabled).
 
 For production acceptance, collect at least:
 

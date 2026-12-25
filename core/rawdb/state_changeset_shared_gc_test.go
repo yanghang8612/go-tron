@@ -277,7 +277,7 @@ func TestResetMutableStateSharedReferenceGraphAtomic(t *testing.T) {
 			if err := base.Put(stateHistoryChunkBucketKey(2), []byte{1, 1}); err != nil {
 				t.Fatal(err)
 			}
-			if err := WriteHistoryPruneMode(base, "snap"); err != nil {
+			if err := WriteHistoryPruneMode(base, "archive"); err != nil {
 				t.Fatal(err)
 			}
 			store := &sharedGCFailStore{KeyValueStore: base, phase: phase}
@@ -291,7 +291,7 @@ func TestResetMutableStateSharedReferenceGraphAtomic(t *testing.T) {
 					t.Fatalf("reference graph split at %x: %v %v", key, present, err)
 				}
 			}
-			if mode, present, err := ReadHistoryPruneMode(base); err != nil || !present || mode != "snap" {
+			if mode, present, err := ReadHistoryPruneMode(base); err != nil || !present || mode != "archive" {
 				t.Fatalf("capability metadata changed: %s %v %v", mode, present, err)
 			}
 		})

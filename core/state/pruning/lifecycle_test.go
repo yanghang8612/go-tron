@@ -71,7 +71,7 @@ func TestSnapshotLifecycleBuildsVisibleHistoryBeforePruningHotRows(t *testing.T)
 			HistoryWindow: 1,
 		},
 		Pruner: PrunerConfig{
-			Policy:      SnapPolicy(1, 1),
+			Policy:      ArchiveColdPolicy(1, 1),
 			Interval:    time.Hour,
 			SnapshotDir: dir,
 		},
@@ -126,7 +126,7 @@ func TestSnapshotLifecycleRunsStateChangeIndexSweepOnlyAfterCatchupIsIdle(t *tes
 			Dir: dir, Enabled: true, Interval: time.Hour, HistoryWindow: 1,
 		},
 		Pruner: PrunerConfig{
-			Policy: SnapPolicy(1, 1), Interval: time.Hour, SnapshotDir: dir,
+			Policy: ArchiveColdPolicy(1, 1), Interval: time.Hour, SnapshotDir: dir,
 		},
 		StateChangeIndexPrune: func(context.Context) (*rawdb.StateChangePostingPruneResult, error) {
 			calls++
@@ -218,7 +218,7 @@ func TestSnapshotLifecycleAutomaticallyDrainsColdBuildBacklog(t *testing.T) {
 			BatchBlocks:   1,
 		},
 		Pruner: PrunerConfig{
-			Policy:      SnapPolicy(1, 1),
+			Policy:      ArchiveColdPolicy(1, 1),
 			Interval:    time.Hour,
 			SnapshotDir: dir,
 		},
@@ -276,7 +276,7 @@ func TestSnapshotLifecycleRateLimitedWakeRunsRemainingMaintenance(t *testing.T) 
 			CatchupBuildMinInterval: time.Hour,
 		},
 		Pruner: PrunerConfig{
-			Policy:      SnapPolicy(1, 1),
+			Policy:      ArchiveColdPolicy(1, 1),
 			SnapshotDir: dir,
 		},
 		ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
@@ -319,7 +319,7 @@ func TestSnapshotLifecycleAcceleratedCatchupPreservesOrderedMaintenance(t *testi
 			CatchupUnthrottledLagBlocks: 2,
 		},
 		Pruner: PrunerConfig{
-			Policy:      SnapPolicy(1, 1),
+			Policy:      ArchiveColdPolicy(1, 1),
 			SnapshotDir: dir,
 		},
 		ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
@@ -375,7 +375,7 @@ func TestSnapshotLifecycleRetriesAcceleratedCatchupAfterGateCooldown(t *testing.
 			HeavyWorkGate:               gate,
 		},
 		Pruner: PrunerConfig{
-			Policy:      SnapPolicy(1, 1),
+			Policy:      ArchiveColdPolicy(1, 1),
 			Interval:    time.Hour,
 			SnapshotDir: dir,
 		},
@@ -440,7 +440,7 @@ func TestSnapshotLifecyclePreservesAndSchedulesFailedForcedBusyRetry(t *testing.
 				SyncBuildReady:                func() bool { return false },
 			},
 			Pruner: PrunerConfig{
-				Policy:      SnapPolicy(1, 1),
+				Policy:      ArchiveColdPolicy(1, 1),
 				Interval:    time.Hour,
 				SnapshotDir: dir,
 			},
@@ -502,7 +502,7 @@ func TestSnapshotLifecycleStartPreparesLatestBuildWatermark(t *testing.T) {
 			LatestBuildBlocks: 10,
 		},
 		Pruner: PrunerConfig{
-			Policy:      SnapPolicy(100, 1),
+			Policy:      ArchiveColdPolicy(100, 1),
 			Interval:    time.Hour,
 			SnapshotDir: dir,
 		},
@@ -560,7 +560,7 @@ func TestSnapshotLifecycleForwardsActiveSyncToLatestBuilder(t *testing.T) {
 			DeferLatestBuildWhileSyncing: true,
 		},
 		Pruner: PrunerConfig{
-			Policy:      SnapPolicy(100, 1),
+			Policy:      ArchiveColdPolicy(100, 1),
 			SnapshotDir: dir,
 		},
 	})
@@ -594,7 +594,7 @@ func TestSnapshotLifecyclePublishesCatalogAfterHotPrune(t *testing.T) {
 			CatalogChain:      &identity,
 		},
 		Pruner: PrunerConfig{
-			Policy:      SnapPolicy(1, 1),
+			Policy:      ArchiveColdPolicy(1, 1),
 			Interval:    time.Hour,
 			SnapshotDir: dir,
 		},
@@ -636,7 +636,7 @@ func TestSnapshotLifecycleDoesNotPruneWhenCatalogIdentityMismatches(t *testing.T
 			CatalogChain:      &wantIdentity,
 		},
 		Pruner: PrunerConfig{
-			Policy:      SnapPolicy(1, 1),
+			Policy:      ArchiveColdPolicy(1, 1),
 			Interval:    time.Hour,
 			SnapshotDir: dir,
 		},
@@ -675,7 +675,7 @@ func TestSnapshotLifecycleBuildsEventLogsBeforePruningHotRows(t *testing.T) {
 			BuildEventLogs: true,
 		},
 		Pruner: PrunerConfig{
-			Policy:      SnapPolicy(1, 1),
+			Policy:      ArchiveColdPolicy(1, 1),
 			Interval:    time.Hour,
 			SnapshotDir: dir,
 		},
@@ -741,7 +741,7 @@ func TestSnapshotLifecycleBuildsBalanceTracesBeforePruningHotRows(t *testing.T) 
 			BuildBalanceTraces: true,
 		},
 		Pruner: PrunerConfig{
-			Policy:      SnapPolicy(1, 1),
+			Policy:      ArchiveColdPolicy(1, 1),
 			Interval:    time.Hour,
 			SnapshotDir: dir,
 		},
@@ -822,7 +822,7 @@ func TestSnapshotLifecycleDefersDerivedBuildsUntilNearTip(t *testing.T) {
 			BuildEventLogs:                true,
 		},
 		Pruner: PrunerConfig{
-			Policy:      SnapPolicy(1, 1),
+			Policy:      ArchiveColdPolicy(1, 1),
 			Interval:    time.Hour,
 			SnapshotDir: dir,
 		},
@@ -908,7 +908,7 @@ func TestSnapshotLifecyclePruneDeferralRequiresOptIn(t *testing.T) {
 					SyncBuildReady:                func() bool { return false },
 				},
 				Pruner: PrunerConfig{
-					Policy:      SnapPolicy(1, 1),
+					Policy:      ArchiveColdPolicy(1, 1),
 					Interval:    time.Hour,
 					SnapshotDir: dir,
 				},
@@ -1412,7 +1412,7 @@ func TestSnapshotLifecyclePureEventLogPassBootstrapsThenDefersPrune(t *testing.T
 			SyncEventLogTargetBlock:          func() (uint64, bool, bool) { return target, true, false },
 		},
 		Pruner: PrunerConfig{
-			Policy:      SnapPolicy(1, 1),
+			Policy:      ArchiveColdPolicy(1, 1),
 			Interval:    time.Hour,
 			SnapshotDir: dir,
 		},

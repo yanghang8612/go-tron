@@ -34,7 +34,7 @@ func TestPostingPrunePermissionRequiresSuccessfulDurableColdPrune(t *testing.T) 
 					t.Fatal(err)
 				}
 			}
-			cfg := PrunerConfig{Policy: SnapPolicy(3, 2), SnapshotDir: dir, MetricsNamespace: "test/" + t.Name()}
+			cfg := PrunerConfig{Policy: ArchiveColdPolicy(3, 2), SnapshotDir: dir, MetricsNamespace: "test/" + t.Name()}
 			chain := &fakePruneChain{db: db, solidified: 10, canonicalHashes: map[uint64]common.Hash{10: proof}}
 			p := NewPruner(chain, cfg)
 			l := &SnapshotLifecycle{pruner: p}
@@ -85,7 +85,7 @@ func TestPostingPrunePermissionRestoresAfterRestartVerifiedNoopPass(t *testing.T
 	if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageFinish, 10, proof); err != nil {
 		t.Fatal(err)
 	}
-	cfg := PrunerConfig{Policy: SnapPolicy(3, 2), SnapshotDir: dir, MetricsNamespace: "test/" + t.Name()}
+	cfg := PrunerConfig{Policy: ArchiveColdPolicy(3, 2), SnapshotDir: dir, MetricsNamespace: "test/" + t.Name()}
 	chain := &fakePruneChain{db: db, solidified: 10, canonicalHashes: map[uint64]common.Hash{10: proof}}
 	p := NewPruner(chain, cfg)
 	if _, err := p.PrunePassContext(context.Background()); err != nil {

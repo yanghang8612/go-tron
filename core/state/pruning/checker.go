@@ -174,7 +174,7 @@ func (c Checker) Check(headNum uint64) (CheckReport, error) {
 				report.Warnings = append(report.Warnings, fmt.Sprintf("state tx range for prunable block %d is still present", row.BlockNum))
 				return true, nil
 			}
-			if c.Policy.Mode == ModeSnap || c.Policy.Mode == ModeArchive {
+			if c.Policy.Mode == ModeArchive {
 				report.RetainedTxRanges++
 				blockChanges, err := countHotHistoryChangesInTxRange(historyCfg, c.DB, row.BeginTxNum, row.EndTxNum, func() {
 					report.RetainedDomainChanges++

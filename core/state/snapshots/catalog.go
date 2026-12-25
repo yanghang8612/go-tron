@@ -215,7 +215,7 @@ func RestoreSnapshotFromVerifiedCatalogWithOptions(db ethdb.KeyValueWriter, dir 
 		report   *ManifestVerificationReport
 		err      error
 	)
-	if opts.Profile != "" && opts.Profile != FetchProfileAll && opts.Profile != FetchProfileSnap && opts.Profile != FetchProfileArchive {
+	if opts.Profile != "" && opts.Profile != FetchProfileAll && opts.Profile != FetchProfileArchive {
 		_, manifest, report, err = VerifySignedSnapshotCatalogManifestProfile(dir, expected, trustedKeys, opts.Profile, opts.WindowBlocks)
 	} else {
 		_, manifest, report, err = VerifySignedSnapshotCatalogManifest(dir, expected, trustedKeys)

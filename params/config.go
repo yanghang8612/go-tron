@@ -25,13 +25,13 @@ type ChainConfig struct {
 	// consensus.
 	HistoryEnabled bool
 	// HistoryMode is the retention policy for StateDomainChange/StateTxRange
-	// and canonical block history. "full" and "minimal" follow Erigon 3.5's
+	// and canonical block history. "full" and "minimal" follow Erigon 3's
 	// bounded retention semantics for BOTH state history and historical blocks /
 	// receipts / tx-indexes (retaining genesis #0 plus the recent rolling window
 	// without building cold snapshots); "blocks" retains complete local block
-	// history while pruning state history outside the window; "snap" and
-	// "archive" retain permanent cold state history alongside complete local
-	// blocks, pruning duplicate hot rows only after verified cold coverage.
+	// history while pruning state history outside the window; "archive" retains
+	// permanent cold state history alongside complete local blocks, pruning
+	// duplicate hot rows only after verified cold coverage.
 	//
 	// State-history capture itself is gated by HistoryEnabled; block-history
 	// expiry in "full" and "minimal" modes operates independently of whether
@@ -63,11 +63,10 @@ type ChainConfig struct {
 const DefaultBlockNumForEnergyLimit int64 = 4_727_890
 
 // History retention modes for ChainConfig.HistoryMode. "full", "blocks", and
-// "minimal" prune hot history below the local window; "snap" and "archive"
-// prune duplicate hot history only after cold snapshot coverage exists.
+// "minimal" prune hot history below the local window; "archive" prunes
+// duplicate hot history only after verified cold snapshot coverage exists.
 const (
 	HistoryModeFull    = "full"
-	HistoryModeSnap    = "snap"
 	HistoryModeArchive = "archive"
 	HistoryModeBlocks  = "blocks"
 	HistoryModeMinimal = "minimal"
@@ -81,7 +80,7 @@ const (
 // period).
 const HistoryDefaultPruneWindow uint64 = 262_144
 
-// HistoryColdDefaultPruneWindow is the fresh-genesis snap/archive hot duplicate
+// HistoryColdDefaultPruneWindow is the fresh-genesis archive hot duplicate
 // window. Verified cold history remains permanent, so retaining more than one
 // 65,536-block immutable segment in Pebble only duplicates data. At TRON's
 // three-second cadence this still leaves roughly 2.3 days of local history and
@@ -114,7 +113,7 @@ func (c *ChainConfig) EffectiveBlockVersion() int32 {
 
 // EffectiveHistoryMode returns the resolved retention mode: blank /
 // unrecognised values normalise to HistoryModeFull so the pruner is always
-// conservative by default. Archive/snap operators must opt in explicitly.
+// conservative by default. Archive operators must opt in explicitly.
 func (c *ChainConfig) EffectiveHistoryMode() string {
 	if c == nil || c.HistoryMode == "" {
 		return HistoryModeFull
@@ -122,8 +121,6 @@ func (c *ChainConfig) EffectiveHistoryMode() string {
 	switch c.HistoryMode {
 	case HistoryModeArchive:
 		return HistoryModeArchive
-	case HistoryModeSnap:
-		return HistoryModeSnap
 	case HistoryModeBlocks:
 		return HistoryModeBlocks
 	case HistoryModeMinimal:
@@ -140,7 +137,7 @@ func DefaultHistoryPruneWindowForMode(mode string) uint64 {
 	if mode == HistoryModeMinimal {
 		return HistoryMinimalDefaultPruneWindow
 	}
-	if mode == HistoryModeSnap || mode == HistoryModeArchive {
+	if mode == HistoryModeArchive {
 		return HistoryColdDefaultPruneWindow
 	}
 	return HistoryDefaultPruneWindow
@@ -163,8 +160,8 @@ func (c *ChainConfig) EffectiveHistoryPruneWindow() uint64 {
 
 // PrunesBlockHistory reports whether the active prune mode permanently expires
 // historical blocks, receipts, and transaction indexes older than the rolling
-// retention window (Erigon 3.5 full and minimal modes). Blocks, snap, and
-// archive modes retain complete canonical chain history from genesis.
+// retention window (Erigon 3 full and minimal modes). Blocks and archive modes
+// retain complete canonical chain history from genesis.
 func (c *ChainConfig) PrunesBlockHistory() bool {
 	if c == nil {
 		return true
@@ -179,7 +176,7 @@ func (c *ChainConfig) PrunesBlockHistory() bool {
 
 // EffectiveBlockPruneWindow returns the rolling block-retention window for
 // block-expiring modes (full and minimal), or 0 when complete chain history
-// must be preserved (blocks, snap, archive). An explicit BlockPruneWindow
+// must be preserved (blocks, archive). An explicit BlockPruneWindow
 // overrides HistoryPruneWindow so operators can tune block expiry independently
 // of hot state history retention.
 func (c *ChainConfig) EffectiveBlockPruneWindow() uint64 {

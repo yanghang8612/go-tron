@@ -22,7 +22,7 @@ func offlineHistoryFixture(t *testing.T) (ethdb.KeyValueStore, OfflineHistoryOpt
 	for block := uint64(1); block <= 8; block++ {
 		writeSnapPruningChange(t, db, block, (block-1)*3+1, block*3)
 	}
-	if err := rawdb.WriteHistoryPruneMode(db, "snap"); err != nil {
+	if err := rawdb.WriteHistoryPruneMode(db, "archive"); err != nil {
 		t.Fatal(err)
 	}
 	if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageFinish, 8, common.Hash{8}); err != nil {
@@ -34,7 +34,7 @@ func offlineHistoryFixture(t *testing.T) (ethdb.KeyValueStore, OfflineHistoryOpt
 		t.Fatal(err)
 	}
 	return db, OfflineHistoryOptions{
-		SnapshotDir: dir, ExpectedChain: chain, Policy: SnapPolicy(2, 1), SolidifiedBlock: 8,
+		SnapshotDir: dir, ExpectedChain: chain, Policy: ArchiveColdPolicy(2, 1), SolidifiedBlock: 8,
 		MaxBlocks: 2, MaxTxNums: 20, MaxInputBytes: 1 << 20,
 		ETL:           etl.Options{TempDir: filepath.Join(dir, "etl"), BufferLimit: 64},
 		CanonicalHash: func(block uint64) (common.Hash, bool, error) { return common.Hash{byte(block)}, true, nil },

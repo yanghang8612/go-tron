@@ -95,7 +95,7 @@ func TestSnapshotLifecyclePressureProbeFailureStillPrunesVerifiedCoverage(t *tes
 	freezerCalled := false
 	l := NewSnapshotLifecycle(&fakePruneChain{db: db, solidified: 3, syncRemaining: 100, syncRemainingOK: true}, SnapshotLifecycleConfig{
 		Snapshot:                        snapshots.Config{Dir: dir, Enabled: true, HistoryWindow: 1, HistoryPressureProbe: func(context.Context) (snapshots.HistoryPressure, error) { return snapshots.HistoryPressure{}, probeErr }},
-		Pruner:                          PrunerConfig{Policy: SnapPolicy(1, 1), SnapshotDir: dir},
+		Pruner:                          PrunerConfig{Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir},
 		DeferPruneOnSyncHistoryDeferral: true,
 		ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
 			freezerCalled = true
@@ -126,7 +126,7 @@ func TestSnapshotLifecycleEarlyPruneRetainsCompanionVerificationGate(t *testing.
 	}
 	l := NewSnapshotLifecycle(&fakePruneChain{db: db, solidified: 3}, SnapshotLifecycleConfig{
 		Snapshot: snapshots.Config{Dir: dir, Enabled: true, HistoryWindow: 1},
-		Pruner:   PrunerConfig{Policy: SnapPolicy(1, 1), SnapshotDir: dir},
+		Pruner:   PrunerConfig{Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir},
 	})
 	defer l.cancel()
 	out, err := l.OnePass()
@@ -141,7 +141,7 @@ func TestSnapshotLifecycleEarlyPruneSurvivesLaterFreezerFailure(t *testing.T) {
 	freezerErr := errors.New("freezer unavailable")
 	l := NewSnapshotLifecycle(&fakePruneChain{db: db, solidified: 3}, SnapshotLifecycleConfig{
 		Snapshot: snapshots.Config{Dir: dir, Enabled: true, HistoryWindow: 1},
-		Pruner:   PrunerConfig{Policy: SnapPolicy(1, 1), SnapshotDir: dir},
+		Pruner:   PrunerConfig{Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir},
 		ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
 			return snapshots.ChainFreezerSnapshotPassResult{}, freezerErr
 		},
@@ -174,7 +174,7 @@ func BenchmarkCoveredHistoryPruneOrder(b *testing.B) {
 				db, dir, refs := coveredLifecycleFixture(b, 32, 16)
 				chain := &fakePruneChain{db: db, solidified: 33}
 				r := snapshots.NewRunner(snapshotChainSource{chain: chain}, snapshots.Config{Dir: dir, Enabled: true, HistoryWindow: 1, MaxCompactionPasses: 1, CompactMaxSteps: 2})
-				p := NewPruner(chain, PrunerConfig{Policy: SnapPolicy(1, 1), SnapshotDir: dir})
+				p := NewPruner(chain, PrunerConfig{Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir})
 				if tc.trusted {
 					// Model refs produced by this process through the real builder.
 					// A restarted process with no cache uses the other pair of cases.

@@ -317,7 +317,7 @@ func TestWorkerSnapPreservesHotChangesWithoutCompleteSnapshotCoverage(t *testing
 		t.Fatal(err)
 	}
 
-	stats, err := Worker{DB: db, Policy: SnapPolicy(3, 2), SnapshotDir: dir}.PruneTo(5)
+	stats, err := Worker{DB: db, Policy: ArchiveColdPolicy(3, 2), SnapshotDir: dir}.PruneTo(5)
 	if err != nil {
 		t.Fatalf("snap prune: %v", err)
 	}
@@ -330,7 +330,7 @@ func TestWorkerSnapPreservesHotChangesWithoutCompleteSnapshotCoverage(t *testing
 	if _, ok, err := rawdb.ReadStateDomainChange(db, 1, 1); err != nil || !ok {
 		t.Fatalf("domain change not retained ok:%v err:%v", ok, err)
 	}
-	report, err := Check(db, SnapPolicy(3, 2), 5, dir)
+	report, err := Check(db, ArchiveColdPolicy(3, 2), 5, dir)
 	if err != nil {
 		t.Fatalf("check: %v", err)
 	}
@@ -352,7 +352,7 @@ func TestWorkerSnapPrunesHotChangesWithSnapshotCoverageAndKeepsTxRange(t *testin
 		t.Fatal(err)
 	}
 
-	stats, err := Worker{DB: db, Policy: SnapPolicy(3, 2), SnapshotDir: dir}.PruneTo(5)
+	stats, err := Worker{DB: db, Policy: ArchiveColdPolicy(3, 2), SnapshotDir: dir}.PruneTo(5)
 	if err != nil {
 		t.Fatalf("snap prune: %v", err)
 	}
@@ -375,7 +375,7 @@ func TestWorkerSnapPrunesHotChangesWithSnapshotCoverageAndKeepsTxRange(t *testin
 	if _, ok, err := rawdb.ReadStateDomainChange(db, 1, 1); err != nil || ok {
 		t.Fatalf("domain change survived ok:%v err:%v", ok, err)
 	}
-	report, err := Check(db, SnapPolicy(3, 2), 5, dir)
+	report, err := Check(db, ArchiveColdPolicy(3, 2), 5, dir)
 	if err != nil {
 		t.Fatalf("check: %v", err)
 	}
@@ -399,7 +399,7 @@ func TestWorkerSnapResumesHotHistoryPruneAfterPersistedBlockCursor(t *testing.T)
 		t.Fatal(err)
 	}
 
-	worker := Worker{DB: db, Policy: SnapPolicy(1, 1), SnapshotDir: dir, MaxBlocks: 1}
+	worker := Worker{DB: db, Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir, MaxBlocks: 1}
 	first, err := worker.PruneTo(5)
 	if err != nil {
 		t.Fatalf("first snap prune: %v", err)
@@ -424,7 +424,7 @@ func TestWorkerSnapResumesHotHistoryPruneAfterPersistedBlockCursor(t *testing.T)
 		t.Fatalf("block 2 change missing before resume ok=%v err=%v", ok, err)
 	}
 
-	second, err := (Worker{DB: db, Policy: SnapPolicy(1, 1), SnapshotDir: dir, MaxBlocks: 1}).PruneTo(5)
+	second, err := (Worker{DB: db, Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir, MaxBlocks: 1}).PruneTo(5)
 	if err != nil {
 		t.Fatalf("resumed snap prune: %v", err)
 	}
@@ -509,7 +509,7 @@ func TestWorkerSnapLazyCoverageVerifiesOnlyCurrentDeleteRange(t *testing.T) {
 
 	restarted := newSnapshotCoverageVerificationCache(dir)
 	worker := Worker{
-		DB: db, Policy: SnapPolicy(1, 1), SnapshotDir: dir, MaxBlocks: 1,
+		DB: db, Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir, MaxBlocks: 1,
 		coverageVerificationCache: restarted,
 	}
 	first, err := worker.PruneTo(5)
@@ -585,7 +585,7 @@ func TestWorkerSnapLazyCoverageFailureDiscardsEarlierDeletePlan(t *testing.T) {
 	}
 
 	stats, err := (Worker{
-		DB: db, Policy: SnapPolicy(1, 1), SnapshotDir: dir, MaxBlocks: 2,
+		DB: db, Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir, MaxBlocks: 2,
 		coverageVerificationCache: newSnapshotCoverageVerificationCache(dir),
 	}).PruneTo(5)
 	if err == nil || !strings.Contains(err.Error(), "checksum") {
@@ -640,7 +640,7 @@ func TestWorkerSnapStopsAtFirstCoverageGap(t *testing.T) {
 	}
 	cache := newSnapshotCoverageVerificationCache(dir)
 	stats, err := (Worker{
-		DB: db, Policy: SnapPolicy(1, 1), SnapshotDir: dir, MaxBlocks: 10,
+		DB: db, Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir, MaxBlocks: 10,
 		coverageVerificationCache: cache,
 	}).PruneTo(5)
 	if err != nil {
@@ -702,7 +702,7 @@ func TestCoverageChecksumTelemetryPublishesWhileVerificationInFlight(t *testing.
 	done := make(chan error, 1)
 	go func() {
 		_, err := (Worker{
-			Policy: SnapPolicy(3, 2), SnapshotDir: dir,
+			Policy: ArchiveColdPolicy(3, 2), SnapshotDir: dir,
 			coverageVerificationCache: cache,
 		}).snapshotStateDomainChangeCoverageContext(context.Background())
 		done <- err
@@ -956,7 +956,7 @@ func TestWorkerSnapRequiresReadableSnapshotCoverage(t *testing.T) {
 		}
 	}
 
-	stats, err := Worker{DB: db, Policy: SnapPolicy(3, 2), SnapshotDir: dir}.PruneTo(5)
+	stats, err := Worker{DB: db, Policy: ArchiveColdPolicy(3, 2), SnapshotDir: dir}.PruneTo(5)
 	if err == nil {
 		t.Fatalf("snap prune stats = %+v, want missing snapshot segment error", stats)
 	}
@@ -994,7 +994,7 @@ func TestWorkerSnapRequiresReadableSnapshotCompanions(t *testing.T) {
 		t.Fatal("test fixture did not build a snapshot accessor companion")
 	}
 
-	stats, err := Worker{DB: db, Policy: SnapPolicy(3, 2), SnapshotDir: dir}.PruneTo(5)
+	stats, err := Worker{DB: db, Policy: ArchiveColdPolicy(3, 2), SnapshotDir: dir}.PruneTo(5)
 	if err == nil || !strings.Contains(err.Error(), "accessor") {
 		t.Fatalf("snap prune stats = %+v err = %v, want snapshot accessor error", stats, err)
 	}
@@ -1024,7 +1024,7 @@ func TestWorkerSnapshotCoverageContextCancelsVerification(t *testing.T) {
 	ctx.remaining.Store(4)
 	cache := newSnapshotCoverageVerificationCache(dir)
 	_, err = (Worker{
-		Policy: SnapPolicy(3, 2), SnapshotDir: dir,
+		Policy: ArchiveColdPolicy(3, 2), SnapshotDir: dir,
 		coverageVerificationCache: cache,
 	}).snapshotStateDomainChangeCoverageContext(ctx)
 	if !errors.Is(err, context.Canceled) {
@@ -1051,7 +1051,7 @@ func TestWorkerSnapLazyCoverageCancellationLeavesHotStateUntouched(t *testing.T)
 	verificationCtx.remaining.Store(4)
 	cache := newSnapshotCoverageVerificationCache(dir)
 	stats, err := (Worker{
-		DB: db, Policy: SnapPolicy(3, 2), SnapshotDir: dir, MaxBlocks: 1,
+		DB: db, Policy: ArchiveColdPolicy(3, 2), SnapshotDir: dir, MaxBlocks: 1,
 		coverageVerificationCache:   cache,
 		coverageVerificationContext: verificationCtx,
 	}).PruneToContext(context.Background(), 5)
@@ -1118,7 +1118,7 @@ func TestWorkerSnapshotCoverageCacheReusesAndInvalidatesFileIdentity(t *testing.
 	}
 
 	cache := newSnapshotCoverageVerificationCache(dir)
-	worker := Worker{Policy: SnapPolicy(3, 2), SnapshotDir: dir, coverageVerificationCache: cache}
+	worker := Worker{Policy: ArchiveColdPolicy(3, 2), SnapshotDir: dir, coverageVerificationCache: cache}
 	if _, err := worker.snapshotStateDomainChangeCoverageContext(context.Background()); err != nil {
 		t.Fatalf("initial coverage verification: %v", err)
 	}
@@ -1165,7 +1165,7 @@ func TestWorkerSnapshotCoveragePersistentCacheRehashesAfterRestart(t *testing.T)
 	}
 
 	first := newSnapshotCoverageVerificationCache(dir)
-	worker := Worker{Policy: SnapPolicy(3, 2), SnapshotDir: dir, coverageVerificationCache: first}
+	worker := Worker{Policy: ArchiveColdPolicy(3, 2), SnapshotDir: dir, coverageVerificationCache: first}
 	if _, err := worker.snapshotStateDomainChangeCoverageContext(context.Background()); err != nil {
 		t.Fatalf("initial full verification: %v", err)
 	}
@@ -1265,7 +1265,7 @@ func TestWorkerSnapshotCoverageMalformedPersistentCacheFallsBackToFullVerificati
 	if got := cache.Stats(); got.Entries != 0 {
 		t.Fatalf("malformed persistent verification cache retained partial entries: %+v", got)
 	}
-	worker := Worker{Policy: SnapPolicy(3, 2), SnapshotDir: dir, coverageVerificationCache: cache}
+	worker := Worker{Policy: ArchiveColdPolicy(3, 2), SnapshotDir: dir, coverageVerificationCache: cache}
 	if _, err := worker.snapshotStateDomainChangeCoverageContext(context.Background()); err != nil {
 		t.Fatalf("full verification fallback: %v", err)
 	}
@@ -1286,7 +1286,7 @@ func TestPrunerRecordsTrustedLocalSnapshotForRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	pruner := NewPruner(&fakePruneChain{db: db, solidified: 1}, PrunerConfig{
-		Policy:      SnapPolicy(3, 2),
+		Policy:      ArchiveColdPolicy(3, 2),
 		SnapshotDir: dir,
 	})
 	if err := pruner.RecordTrustedSnapshotSegments(refs); err != nil {
@@ -1297,7 +1297,7 @@ func TestPrunerRecordsTrustedLocalSnapshotForRestart(t *testing.T) {
 	}
 
 	restarted := newSnapshotCoverageVerificationCache(dir)
-	worker := Worker{Policy: SnapPolicy(3, 2), SnapshotDir: dir, coverageVerificationCache: restarted}
+	worker := Worker{Policy: ArchiveColdPolicy(3, 2), SnapshotDir: dir, coverageVerificationCache: restarted}
 	if _, err := worker.snapshotStateDomainChangeCoverageContext(context.Background()); err != nil {
 		t.Fatalf("restart trusted checksum reuse: %v", err)
 	}
@@ -1331,12 +1331,12 @@ func TestRetiredPruneUsesPersistentStateHistoryVerification(t *testing.T) {
 	if err := snapshots.PublishManifest(dir, manifest); err != nil {
 		t.Fatal(err)
 	}
-	first := NewPruner(&fakePruneChain{db: db, solidified: 10}, PrunerConfig{Policy: SnapPolicy(3, 2), SnapshotDir: dir})
+	first := NewPruner(&fakePruneChain{db: db, solidified: 10}, PrunerConfig{Policy: ArchiveColdPolicy(3, 2), SnapshotDir: dir})
 	if err := first.RecordTrustedSnapshotSegments(activeRefs); err != nil {
 		t.Fatalf("record trusted active snapshot: %v", err)
 	}
 
-	restarted := NewPruner(&fakePruneChain{db: db, solidified: 10}, PrunerConfig{Policy: SnapPolicy(3, 2), SnapshotDir: dir})
+	restarted := NewPruner(&fakePruneChain{db: db, solidified: 10}, PrunerConfig{Policy: ArchiveColdPolicy(3, 2), SnapshotDir: dir})
 	result, err := snapshots.PruneRetiredSegmentFilesContextWithVerifier(context.Background(), dir, restarted.verifyActiveSnapshotManifest)
 	if err != nil {
 		t.Fatalf("retired prune with persistent verification: %v", err)
@@ -1372,7 +1372,7 @@ func TestOfflineRetiredPruneUsesPersistentStateHistoryVerification(t *testing.T)
 	if err := snapshots.PublishManifest(dir, manifest); err != nil {
 		t.Fatal(err)
 	}
-	first := NewPruner(&fakePruneChain{db: db, solidified: 10}, PrunerConfig{Policy: SnapPolicy(3, 2), SnapshotDir: dir})
+	first := NewPruner(&fakePruneChain{db: db, solidified: 10}, PrunerConfig{Policy: ArchiveColdPolicy(3, 2), SnapshotDir: dir})
 	if err := first.RecordTrustedSnapshotSegments(activeRefs); err != nil {
 		t.Fatalf("record trusted active snapshot: %v", err)
 	}
@@ -1474,7 +1474,7 @@ func TestRetiredPruneReauthenticatesTrustedMemoryHitBeforeDelete(t *testing.T) {
 	if err := snapshots.PublishManifest(dir, manifest); err != nil {
 		t.Fatal(err)
 	}
-	pruner := NewPruner(&fakePruneChain{db: db, solidified: 10}, PrunerConfig{Policy: SnapPolicy(3, 2), SnapshotDir: dir})
+	pruner := NewPruner(&fakePruneChain{db: db, solidified: 10}, PrunerConfig{Policy: ArchiveColdPolicy(3, 2), SnapshotDir: dir})
 	if err := pruner.RecordTrustedSnapshotSegments(activeRefs); err != nil {
 		t.Fatalf("record trusted active snapshot: %v", err)
 	}
@@ -1558,7 +1558,7 @@ func TestRetiredPruneMixedCompactionScopesToOverlappingReplacements(t *testing.T
 	}
 
 	pruner := NewPruner(&fakePruneChain{db: db, solidified: 12}, PrunerConfig{
-		Policy:      SnapPolicy(3, 2),
+		Policy:      ArchiveColdPolicy(3, 2),
 		SnapshotDir: dir,
 	})
 	if err := pruner.RecordTrustedSnapshotSegments(append(append([]snapshots.SegmentRef(nil), untouchedActive...), replacementActive...)); err != nil {
@@ -1980,7 +1980,7 @@ func TestWorkerSnapPrunesHistoricalStateCodeCoveredByCodeDomain(t *testing.T) {
 		t.Fatalf("publish manifest: %v", err)
 	}
 
-	stats, err := Worker{DB: db, Policy: SnapPolicy(2, 1), SnapshotDir: dir}.PruneTo(5)
+	stats, err := Worker{DB: db, Policy: ArchiveColdPolicy(2, 1), SnapshotDir: dir}.PruneTo(5)
 	if err != nil {
 		t.Fatalf("snap prune: %v", err)
 	}
@@ -1990,7 +1990,7 @@ func TestWorkerSnapPrunesHistoricalStateCodeCoveredByCodeDomain(t *testing.T) {
 	if got := rawdb.ReadStateCode(db, hash); got != nil {
 		t.Fatalf("hot code survived: %x", got)
 	}
-	if _, err := Check(db, SnapPolicy(2, 1), 5, dir); err != nil {
+	if _, err := Check(db, ArchiveColdPolicy(2, 1), 5, dir); err != nil {
 		t.Fatalf("check after hot code prune: %v", err)
 	}
 }
@@ -2036,7 +2036,7 @@ func TestPrunerDefersStateCodePruneDuringSyncAndResumes(t *testing.T) {
 	t.Cleanup(func() { unregisterPrunerMetricNamespace(namespace) })
 	chain := &fakePruneChain{db: db, solidified: 5, syncRemaining: 1_000, syncRemainingOK: true}
 	pruner := NewPruner(chain, PrunerConfig{
-		Policy:                          SnapPolicy(2, 1),
+		Policy:                          ArchiveColdPolicy(2, 1),
 		SnapshotDir:                     dir,
 		DeferStateCodePruneWhileSyncing: true,
 		MetricsNamespace:                namespace,
@@ -2094,7 +2094,7 @@ func TestWorkerSnapKeepsCodeWhenSnapshotStartsAfterEarliestReference(t *testing.
 		t.Fatalf("publish later code snapshot: %v", err)
 	}
 
-	deleted, err := (Worker{DB: db, Policy: SnapPolicy(2, 1), SnapshotDir: dir}).pruneStateCodeRows(db, 5)
+	deleted, err := (Worker{DB: db, Policy: ArchiveColdPolicy(2, 1), SnapshotDir: dir}).pruneStateCodeRows(db, 5)
 	if err != nil {
 		t.Fatalf("prune code with late snapshot: %v", err)
 	}
@@ -2144,7 +2144,7 @@ func TestWorkerSnapRejectsCorruptColdCodeSnapshot(t *testing.T) {
 	}
 	corruptSnapshotFile(t, dir, codeRef)
 
-	stats, err := Worker{DB: db, Policy: SnapPolicy(2, 1), SnapshotDir: dir}.PruneTo(5)
+	stats, err := Worker{DB: db, Policy: ArchiveColdPolicy(2, 1), SnapshotDir: dir}.PruneTo(5)
 	if err == nil || !strings.Contains(err.Error(), "latest/code-2-2-") {
 		t.Fatalf("snap prune stats=%+v err=%v, want corrupt cold code snapshot", stats, err)
 	}
@@ -2174,7 +2174,7 @@ func TestWorkerSnapPrunesCurrentLatestStateCodeCoveredByCodeDomain(t *testing.T)
 		t.Fatalf("publish manifest: %v", err)
 	}
 
-	stats, err := Worker{DB: db, Policy: SnapPolicy(2, 1), SnapshotDir: dir}.PruneTo(5)
+	stats, err := Worker{DB: db, Policy: ArchiveColdPolicy(2, 1), SnapshotDir: dir}.PruneTo(5)
 	if err != nil {
 		t.Fatalf("snap prune: %v", err)
 	}
@@ -2184,7 +2184,7 @@ func TestWorkerSnapPrunesCurrentLatestStateCodeCoveredByCodeDomain(t *testing.T)
 	if got := rawdb.ReadStateCode(db, hash); got != nil {
 		t.Fatalf("current hot code survived: %x", got)
 	}
-	if _, err := Check(db, SnapPolicy(2, 1), 5, dir); err != nil {
+	if _, err := Check(db, ArchiveColdPolicy(2, 1), 5, dir); err != nil {
 		t.Fatalf("check after current hot code prune: %v", err)
 	}
 }
@@ -2231,7 +2231,7 @@ func TestWorkerSnapPreservesHotCodeWithoutCodeDomainCoverage(t *testing.T) {
 		t.Fatalf("publish manifest: %v", err)
 	}
 
-	stats, err := Worker{DB: db, Policy: SnapPolicy(2, 1), SnapshotDir: dir}.PruneTo(5)
+	stats, err := Worker{DB: db, Policy: ArchiveColdPolicy(2, 1), SnapshotDir: dir}.PruneTo(5)
 	if err != nil {
 		t.Fatalf("snap prune: %v", err)
 	}
@@ -2264,7 +2264,7 @@ func TestWorkerSnapSkipsHistoryScanWithoutHotCodeRows(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deleted, err := (Worker{DB: db, Policy: SnapPolicy(2, 1), SnapshotDir: dir}).pruneStateCodeRows(db, 1)
+	deleted, err := (Worker{DB: db, Policy: ArchiveColdPolicy(2, 1), SnapshotDir: dir}).pruneStateCodeRows(db, 1)
 	if err != nil {
 		t.Fatalf("empty CodeDomain prune: %v", err)
 	}
@@ -2299,7 +2299,7 @@ func TestWorkerSnapSkipsHistoryScanWithoutHeadCodeCoverage(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deleted, err := (Worker{DB: db, Policy: SnapPolicy(2, 1), SnapshotDir: dir}).pruneStateCodeRows(db, 1)
+	deleted, err := (Worker{DB: db, Policy: ArchiveColdPolicy(2, 1), SnapshotDir: dir}).pruneStateCodeRows(db, 1)
 	if err != nil {
 		t.Fatalf("uncovered CodeDomain prune: %v", err)
 	}
@@ -2337,7 +2337,7 @@ func TestWorkerSnapSkipsHotCodeIterationWithoutCodeSnapshot(t *testing.T) {
 	}
 
 	wrapped := &countingIteratorStore{KeyValueStore: base}
-	deleted, err := (Worker{DB: wrapped, Policy: SnapPolicy(2, 1), SnapshotDir: dir}).pruneStateCodeRows(wrapped, 1)
+	deleted, err := (Worker{DB: wrapped, Policy: ArchiveColdPolicy(2, 1), SnapshotDir: dir}).pruneStateCodeRows(wrapped, 1)
 	if err != nil {
 		t.Fatalf("pruneStateCodeRows without code snapshot: %v", err)
 	}
@@ -2703,7 +2703,7 @@ func TestPrunePassLogContextReportsCommittedHistoryCursor(t *testing.T) {
 }
 
 func TestColdCatchupPruneInfoIsSampledAndImportantChangesRemainVisible(t *testing.T) {
-	pruner := &Pruner{cfg: PrunerConfig{Policy: SnapPolicy(65_536, 128)}}
+	pruner := &Pruner{cfg: PrunerConfig{Policy: ArchiveColdPolicy(65_536, 128)}}
 	stats := Stats{DeletedDomainChangeBlocks: 5_000, DomainChangePrunedThrough: 5_000}
 	base := time.Date(2026, 8, 17, 0, 0, 0, 0, time.UTC)
 
@@ -2899,7 +2899,7 @@ func TestPrunerSkipsWhileSyncLagExceedsThreshold(t *testing.T) {
 func TestPrunerCatchupWatchCancelsAfterSyncBecomesActive(t *testing.T) {
 	chain := &atomicSyncPruneChain{db: rawdb.NewMemoryDatabase(), solidified: 100}
 	pruner := NewPruner(chain, PrunerConfig{
-		Policy:     SnapPolicy(262_144, 128),
+		Policy:     ArchiveColdPolicy(262_144, 128),
 		Interval:   time.Hour,
 		MaxSyncLag: 262_144,
 	})

@@ -2433,7 +2433,7 @@ func TestSnapshotRestoreCmdRestartsWithColdChainIndexLookups(t *testing.T) {
 	}
 	chainConfig := *params.MainnetChainConfig
 	chainConfig.HistoryEnabled = true
-	chainConfig.HistoryMode = params.HistoryModeSnap
+	chainConfig.HistoryMode = params.HistoryModeArchive
 	bc, err := corepkg.NewBlockChainWithAncient(db, corestate.NewDatabase(rawdb.WrapKeyValueStore(db)), &chainConfig, rawdb.NewFreezerReader(fz))
 	if err != nil {
 		t.Fatalf("NewBlockChainWithAncient: %v", err)

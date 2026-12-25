@@ -302,8 +302,8 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 	if err := w.Policy.Validate(); err != nil {
 		return Stats{}, err
 	}
-	if w.HistorySharedChunkGC && (w.Policy.Mode != ModeSnap || w.SnapshotDir == "" || w.HistoryRangeGuard == nil) {
-		return Stats{}, errors.New("pruning: shared chunk GC requires snap mode, cold snapshots and a writer guard")
+	if w.HistorySharedChunkGC && (w.Policy.Mode != ModeArchive || w.Policy.HistoryWindow == 0 || w.SnapshotDir == "" || w.HistoryRangeGuard == nil) {
+		return Stats{}, errors.New("pruning: shared chunk GC requires archive mode with cold snapshots and a writer guard")
 	}
 	if w.Policy.Mode == ModeArchive && w.Policy.HistoryWindow == 0 {
 		return Stats{}, nil
@@ -346,7 +346,7 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 		defer discardHistory()
 		var deleteHotHistoryChunk func(rawdb.StateKVLatestStore, []uint64, func(rawdb.StateKVLatestStore, []uint64) (int, error)) error
 		if w.HistoryRangePrune {
-			if (w.Policy.Mode == ModeSnap || w.Policy.Mode == ModeArchive) && w.SnapshotDir == "" {
+			if w.Policy.Mode == ModeArchive && w.SnapshotDir == "" {
 				return Stats{}, errors.New("pruning: history range pruning in cold modes requires cold snapshots")
 			}
 			if w.HistoryRangeGuard == nil {
@@ -368,7 +368,7 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 			verifyTxRangeDeletes func([]rawdb.StateTxRange) (int, error)
 		)
 		// Apply StageStateHistoryIndex as a hot-history pruning ceiling across
-		// ALL non-staged modes (finite AND cold-backed snap/archive) whenever
+		// ALL non-staged modes (finite AND cold-backed archive) whenever
 		// the stage row is present, so neither range-disabled point pruning nor
 		// busy-guard fallback nor legacy tx-range cleanup can delete hot source
 		// rows still required by an in-flight or lagging StateHistoryIndex ETL.
@@ -379,7 +379,7 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 			hasIndexedCeiling = true
 			indexedCeiling = idxRow.BlockNum
 		}
-		if w.Policy.Mode == ModeSnap || w.Policy.Mode == ModeArchive {
+		if w.Policy.Mode == ModeArchive {
 			verifyTxRangeDeletes = func(candidates []rawdb.StateTxRange) (int, error) {
 				coldMgr, release, err := w.pinColdManager(coverage)
 				if err != nil {
@@ -415,7 +415,7 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 						return snapshots.HotHistoryPruneDecision{Stop: true}, nil
 					}
 					return snapshots.HotHistoryPruneDecision{DeleteTxRange: true, DeleteHistoryBlock: true}, nil
-				case ModeSnap, ModeArchive:
+				case ModeArchive:
 					if hasIndexedCeiling && row.BlockNum > indexedCeiling {
 						return snapshots.HotHistoryPruneDecision{Stop: true}, nil
 					}
@@ -463,7 +463,7 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 		}
 		if hotStats.DeletedHistoryBlocks == 0 {
 			switch w.Policy.Mode {
-			case ModeSnap, ModeArchive:
+			case ModeArchive:
 				if w.SnapshotDir != "" && coverage.manifest != nil && coverage.manifest.Progress != nil {
 					prunedBlock := coverage.manifest.Progress.HotPruneBlockNum
 					prunedTx := coverage.manifest.Progress.HotPruneTxNum
@@ -523,7 +523,7 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 		return Stats{}, err
 	}
 	deferStateCodePrune := w.ShouldDeferStateCodePrune != nil && w.ShouldDeferStateCodePrune()
-	if deferStateCodePrune && w.Policy.Mode == ModeSnap && w.SnapshotDir != "" {
+	if deferStateCodePrune && w.Policy.Mode == ModeArchive && w.Policy.HistoryWindow > 0 && w.SnapshotDir != "" {
 		stats.StateCodePruneDeferred = true
 	} else {
 		codeStore, flushCode := newPruneBatchStore(w.DB)
@@ -537,7 +537,7 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 		stats.DeletedStateCodeRows = deletedCodeRows
 	}
 
-	if w.Policy.Mode != ModeArchive {
+	if w.Policy.Mode != ModeArchive || w.Policy.HistoryWindow > 0 {
 		checkpointCfg, err := latestDomainConfig(snapshots.SegmentDatasetCommitmentCheckpoint)
 		if err != nil {
 			return Stats{}, err
@@ -705,7 +705,7 @@ func (w Worker) historyRangeChunkDeleter(ctx context.Context, flushHistory func(
 }
 
 func (w Worker) hotHistoryPruneStartBlock() (uint64, error) {
-	if (w.Policy.Mode != ModeSnap && w.Policy.Mode != ModeArchive) || w.SnapshotDir == "" {
+	if w.Policy.Mode != ModeArchive || w.SnapshotDir == "" {
 		return 0, nil
 	}
 	manifest, err := snapshots.LoadProductionManifestReadOnly(w.SnapshotDir)
@@ -745,7 +745,7 @@ func (w Worker) pruneStateCodeRows(db Store, headNum uint64) (int, error) {
 }
 
 func (w Worker) pruneStateCodeRowsContext(ctx context.Context, db Store, headNum uint64) (int, error) {
-	if w.Policy.Mode != ModeSnap || w.SnapshotDir == "" {
+	if w.Policy.Mode != ModeArchive || w.Policy.HistoryWindow == 0 || w.SnapshotDir == "" {
 		return 0, nil
 	}
 	if ctx == nil {
@@ -1064,7 +1064,7 @@ func verifyColdStateTxRangesPrefix(ctx context.Context, coldMgr *snapshots.Manag
 // and deletes only the verified contiguous prefix. Once drained, subsequent
 // passes stop after a single Pebble seek.
 func (w Worker) pruneLegacyColdCoveredTxRanges(ctx context.Context, coverage *snapshotStateDomainCoverageGate, headNum, hotPruneStartBlock uint64, hasIndexedCeiling bool, indexedCeiling uint64) (int, error) {
-	if (w.Policy.Mode != ModeSnap && w.Policy.Mode != ModeArchive) || w.SnapshotDir == "" {
+	if w.Policy.Mode != ModeArchive || w.SnapshotDir == "" {
 		return 0, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -1222,7 +1222,7 @@ func (w Worker) newSnapshotStateDomainChangeCoverageGate(ctx context.Context) (*
 		return nil, err
 	}
 	gate := &snapshotStateDomainCoverageGate{ctx: ctx, dir: w.SnapshotDir, cache: w.coverageVerificationCache}
-	if (w.Policy.Mode != ModeSnap && w.Policy.Mode != ModeArchive) || w.SnapshotDir == "" {
+	if w.Policy.Mode != ModeArchive || w.SnapshotDir == "" {
 		return gate, nil
 	}
 	manifest, err := snapshots.LoadProductionManifest(w.SnapshotDir)
@@ -1333,7 +1333,7 @@ func (w Worker) newSnapshotStateDomainChangeCoverageGateForPrune(ctx context.Con
 		cache:    w.coverageVerificationCache,
 		lazyStat: true,
 	}
-	if (w.Policy.Mode != ModeSnap && w.Policy.Mode != ModeArchive) || w.SnapshotDir == "" {
+	if w.Policy.Mode != ModeArchive || w.SnapshotDir == "" {
 		return gate, nil
 	}
 	manifest, err := snapshots.LoadProductionManifestReadOnly(w.SnapshotDir)

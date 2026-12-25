@@ -92,7 +92,7 @@ func TestSnapshotLifecycleRecoveryObservationDoesNotRepeatMaintenance(t *testing
 				SyncBuildReady: func() bool { return false }, BusyHistoryBuildReady: func() bool { panic("over-busy should not request resource wake") },
 				HeavyWorkGate: maintenance.NewHeavyWorkGate(), HistoryLoadProbe: func() maintenance.StoragePressure { probes.Add(1); return healthy() },
 				HistoryRecoveryLoadProbe: func() maintenance.StoragePressure { recovery.Add(1); return healthy() }},
-			Pruner: PrunerConfig{Policy: SnapPolicy(1, 1), SnapshotDir: dir}, Interval: time.Minute,
+			Pruner: PrunerConfig{Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir}, Interval: time.Minute,
 			ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
 				freezers.Add(1)
 				return snapshots.ChainFreezerSnapshotPassResult{}, nil

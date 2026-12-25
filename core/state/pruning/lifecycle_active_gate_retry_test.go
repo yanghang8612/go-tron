@@ -18,7 +18,7 @@ func TestSnapshotLifecycleRetriesActiveLeaseWithoutCoarseTick(t *testing.T) {
 	defer release()
 	lifecycle := NewSnapshotLifecycle(&fakePruneChain{db: db, solidified: 2}, SnapshotLifecycleConfig{
 		Snapshot: snapshots.Config{Dir: dir, Enabled: true, HistoryWindow: 1, HeavyWorkGate: gate},
-		Pruner:   PrunerConfig{Policy: SnapPolicy(1, 1), SnapshotDir: dir, Interval: time.Hour},
+		Pruner:   PrunerConfig{Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir, Interval: time.Hour},
 		Interval: time.Hour,
 	})
 	if err := lifecycle.Start(); err != nil {

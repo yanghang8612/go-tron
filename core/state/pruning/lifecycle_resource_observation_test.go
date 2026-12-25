@@ -44,7 +44,7 @@ func TestSnapshotLifecycleResourceObservationPreflightFailureCancels(t *testing.
 					return maintenance.StoragePressure{}
 				},
 				CatalogChain: &identity, CatalogSigningKey: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x91}, ed25519.SeedSize))},
-			Pruner: PrunerConfig{Policy: SnapPolicy(1, 1), SnapshotDir: dir},
+			Pruner: PrunerConfig{Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir},
 		})
 		defer l.cancel()
 		result, err := l.OnePass()
@@ -361,7 +361,7 @@ func TestSnapshotLifecycleResourceObservationDoesNotRepeatMaintenance(t *testing
 						DeviceAvailable: true, DeviceSampledAt: time.Now(), DeviceBusyPPM: 500_000,
 						DeviceQueueMilli: 500, DeviceAwait: time.Millisecond}
 				}},
-			Pruner: PrunerConfig{Policy: SnapPolicy(1, 1), SnapshotDir: dir}, Interval: time.Minute,
+			Pruner: PrunerConfig{Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir}, Interval: time.Minute,
 			ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
 				freezers.Add(1)
 				return snapshots.ChainFreezerSnapshotPassResult{}, nil
@@ -419,7 +419,7 @@ func TestSnapshotLifecycleRecoveryObservationWakesTheOrderedPass(t *testing.T) {
 					return sample(time.Millisecond)
 				},
 			},
-			Pruner: PrunerConfig{Policy: SnapPolicy(1, 1), SnapshotDir: dir},
+			Pruner: PrunerConfig{Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir},
 			ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
 				if outerCalls.Add(1) == 1 {
 					time.Sleep(56 * time.Second)

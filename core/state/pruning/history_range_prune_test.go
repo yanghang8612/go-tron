@@ -44,7 +44,7 @@ func TestPrunerHistoryRangePruneMetrics(t *testing.T) {
 	}
 	chain := &historyRangePruneTestChain{&fakePruneChain{db: db, solidified: 66, canonicalHashes: map[uint64]common.Hash{66: {66}, 64: {64}}}}
 	ns := "test/pruner/history-range-metrics/"
-	p := NewPruner(chain, PrunerConfig{Policy: SnapPolicy(2, 1), SnapshotDir: dir, HistoryRangePrune: true, MetricsNamespace: ns})
+	p := NewPruner(chain, PrunerConfig{Policy: ArchiveColdPolicy(2, 1), SnapshotDir: dir, HistoryRangePrune: true, MetricsNamespace: ns})
 	if _, err := p.PrunePass(); err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestWorkerHistoryRangePruneCoverageAndCommit(t *testing.T) {
 			if err := snapshots.PublishManifest(dir, snapshots.NewManifest(10, tc.covered*10+2, refs)); err != nil {
 				t.Fatal(err)
 			}
-			worker := Worker{DB: db, Policy: SnapPolicy(2, 1), SnapshotDir: dir, HistoryRangePrune: tc.enabled,
+			worker := Worker{DB: db, Policy: ArchiveColdPolicy(2, 1), SnapshotDir: dir, HistoryRangePrune: tc.enabled,
 				HistoryRangeGuard: func(_ context.Context, _ uint64, work func() error) (bool, error) { return true, work() }}
 			if tc.fail {
 				db.writeErr = errors.New("commit failed")
@@ -215,7 +215,7 @@ func TestWorkerHistoryRangePruneGuardChunksAndFallback(t *testing.T) {
 			}
 			calls := 0
 			injected := errors.New("canonical proof changed")
-			worker := Worker{DB: db, Policy: SnapPolicy(2, 1), SnapshotDir: dir, HistoryRangePrune: true}
+			worker := Worker{DB: db, Policy: ArchiveColdPolicy(2, 1), SnapshotDir: dir, HistoryRangePrune: true}
 			worker.HistoryRangeGuard = func(_ context.Context, through uint64, work func() error) (bool, error) {
 				calls++
 				want := []uint64{256, 512, 600}[calls-1]

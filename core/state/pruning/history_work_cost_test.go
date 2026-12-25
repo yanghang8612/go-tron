@@ -54,7 +54,7 @@ func TestHistoryDensityLifecycleRetainsRealPruneCommitCost(t *testing.T) {
 	lifecycle := NewSnapshotLifecycle(chain, SnapshotLifecycleConfig{
 		Snapshot: snapshots.Config{Dir: dir, Enabled: true, Interval: time.Hour, HistoryWindow: 1,
 			HistoryCatchupMode: snapshots.HistoryCatchupThroughput, MetricsNamespace: namespace},
-		Pruner: PrunerConfig{Policy: SnapPolicy(1, 1), Interval: time.Hour, SnapshotDir: dir,
+		Pruner: PrunerConfig{Policy: ArchiveColdPolicy(1, 1), Interval: time.Hour, SnapshotDir: dir,
 			DeferStateCodePruneWhileSyncing: true},
 	})
 	type outcome struct {

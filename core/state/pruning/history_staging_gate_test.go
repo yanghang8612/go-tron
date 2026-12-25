@@ -12,7 +12,7 @@ func TestWorkerHistoryStagingDefersLegacyHistoryDeletion(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 	writeSnapPruningChange(t, db, 1, 10, 12)
 	w := Worker{
-		DB: db, Policy: SnapPolicy(2, 1), SnapshotDir: t.TempDir(),
+		DB: db, Policy: ArchiveColdPolicy(2, 1), SnapshotDir: t.TempDir(),
 		HistoryStaging: &rawdb.HistoryStagingManager{},
 	}
 	stats, err := w.PruneToContext(context.Background(), 4)

@@ -30,7 +30,7 @@ var (
 	}
 	historyCrossBlockDedupFlag = &cli.BoolFlag{
 		Name:   "history.cross-block-dedup",
-		Usage:  "Deprecated: snap-mode hot history cross-block shared chunks are enabled by default in v1.0 (disabled outside snap mode)",
+		Usage:  "Deprecated: archive-mode hot history cross-block shared chunks are enabled by default in v1.0 (disabled outside archive mode)",
 		Value:  true,
 		Hidden: true,
 	}
@@ -138,8 +138,8 @@ func validateDeprecatedEventLogVersionFlag(ctx *cli.Context) error {
 }
 
 // effectiveCrossBlockDedupEnabled restricts cross-block shared chunk writes to
-// snap mode, which is the only mode whose pruner runs HistorySharedChunkGC.
-// Outside snap mode, explicit =true is downgraded with a warning while v3
+// archive mode, which is the only mode whose pruner runs HistorySharedChunkGC.
+// Outside archive mode, explicit =true is downgraded with a warning while v3
 // shared-chunk readers remain unconditionally enabled.
 func effectiveCrossBlockDedupEnabled(ctx *cli.Context, chainConfig *params.ChainConfig, logger log.Module) bool {
 	if ctx == nil || chainConfig == nil || !chainConfig.HistoryEnabled {
@@ -149,9 +149,9 @@ func effectiveCrossBlockDedupEnabled(ctx *cli.Context, chainConfig *params.Chain
 	if !want {
 		return false
 	}
-	if chainConfig.EffectiveHistoryMode() != params.HistoryModeSnap {
+	if chainConfig.EffectiveHistoryMode() != params.HistoryModeArchive {
 		if ctx.IsSet(historyCrossBlockDedupFlag.Name) {
-			logger.Warn("Disabling --history.cross-block-dedup writes outside snap mode (shared chunk GC requires snap mode; existing shared chunks remain readable)",
+			logger.Warn("Disabling --history.cross-block-dedup writes outside archive mode (shared chunk GC requires archive mode; existing shared chunks remain readable)",
 				"mode", chainConfig.EffectiveHistoryMode())
 		}
 		return false

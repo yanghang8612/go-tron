@@ -18,9 +18,6 @@ func TestPolicyValidate(t *testing.T) {
 	if err := MinimalPolicy(100, 20).Validate(); err != nil {
 		t.Fatalf("minimal validate: %v", err)
 	}
-	if err := SnapPolicy(100, 20).Validate(); err != nil {
-		t.Fatalf("snap validate: %v", err)
-	}
 	if err := FullPolicy(0, 20).Validate(); err == nil {
 		t.Fatal("zero history window accepted")
 	}
@@ -45,6 +42,9 @@ func TestPolicyHistoryAndReorgRetention(t *testing.T) {
 	archiveCold := ArchiveColdPolicy(10, 3)
 	if !archiveCold.RetainHistory(0, 100) || !archiveCold.RetainHotHistory(91, 100) || archiveCold.RetainHotHistory(90, 100) {
 		t.Fatal("archive logical/hot history retention boundary wrong")
+	}
+	if !archiveCold.RetainReorgData(98, 100) || archiveCold.RetainReorgData(97, 100) {
+		t.Fatal("archive cold reorg retention boundary wrong")
 	}
 
 	full := FullPolicy(10, 3)
@@ -77,11 +77,11 @@ func TestPolicySnapshotRetention(t *testing.T) {
 	if MinimalPolicy(10, 3).RetainSnapshot(15, 10, 20) {
 		t.Fatal("minimal mode should not depend on immutable state snapshots")
 	}
-	snap := SnapPolicy(10, 3)
-	if !snap.RetainSnapshot(15, 10, 20) {
-		t.Fatal("snap mode should retain visible snapshots")
+	archiveCold := ArchiveColdPolicy(10, 3)
+	if !archiveCold.RetainSnapshot(15, 10, 20) {
+		t.Fatal("archive cold mode should retain visible snapshots")
 	}
-	if snap.RetainSnapshot(9, 10, 20) || snap.RetainSnapshot(21, 10, 20) {
-		t.Fatal("snap mode retained invisible snapshot")
+	if archiveCold.RetainSnapshot(9, 10, 20) || archiveCold.RetainSnapshot(21, 10, 20) {
+		t.Fatal("archive cold mode retained invisible snapshot")
 	}
 }

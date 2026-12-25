@@ -196,20 +196,20 @@ func TestSelectManifestSegmentsForFetchProfilesAndIncrementalSync(t *testing.T) 
 		Dir:         fullDir,
 		Expected:    identity,
 		TrustedKeys: []ed25519.PublicKey{publicKey},
-		Profile:     FetchProfileSnap,
+		Profile:     FetchProfileArchive,
 	})
 	if err != nil {
-		t.Fatalf("FetchRemoteSnapshot(snap pass 1): %v", err)
+		t.Fatalf("FetchRemoteSnapshot(archive pass 1): %v", err)
 	}
 	res2, err := FetchRemoteSnapshot(context.Background(), FetchRemoteSnapshotOptions{
 		BaseURL:     baseURL,
 		Dir:         fullDir,
 		Expected:    identity,
 		TrustedKeys: []ed25519.PublicKey{publicKey},
-		Profile:     FetchProfileSnap,
+		Profile:     FetchProfileArchive,
 	})
 	if err != nil {
-		t.Fatalf("FetchRemoteSnapshot(snap pass 2): %v", err)
+		t.Fatalf("FetchRemoteSnapshot(archive pass 2): %v", err)
 	}
 	if res2.SegmentsAlreadyPresent != res1.Verification.ActiveSegments || res2.FilesDownloaded != 2 {
 		t.Fatalf("incremental sync should reuse all %d active segments (only fetching catalog+manifest): pass2=%+v", res1.Verification.ActiveSegments, res2)

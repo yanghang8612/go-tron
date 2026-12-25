@@ -6,7 +6,7 @@ Production operator runbooks, storage lifecycle guides, and observability refere
 
 - [snapshot-bootstrap.md](operations/snapshot-bootstrap.md) — Verified Ed25519-signed snapshot publishing, HTTP Range hosting, and fresh-node bootstrap.
 - [observability.md](operations/observability.md) — Prometheus metrics, rotating logs, sync progress logs, MuHash3072 commitment & lifecycle observability, and alert guidelines.
-- [fresh-genesis-storage.md](operations/fresh-genesis-storage.md) — Fresh-genesis `--prune.mode snap` immutable archive profile (Ancient V2, Event Logs, Cold State).
+- [fresh-genesis-storage.md](operations/fresh-genesis-storage.md) — Fresh-genesis `--prune.mode archive` immutable archive profile (Ancient V2, Event Logs, Cold State).
 - [muhash-snapshot-restore.md](operations/muhash-snapshot-restore.md) — Out-of-band MuHash3072 local state commitment and latest-state snapshot restore.
 - [sync-stall-runbook.md](operations/sync-stall-runbook.md) — Diagnosing and recovering from P2P or import sync stalls.
 - [etl-collector.md](operations/etl-collector.md) — External-sort ETL collector architecture and tuning.

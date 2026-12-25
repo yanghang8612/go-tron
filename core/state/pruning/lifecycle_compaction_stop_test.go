@@ -66,7 +66,7 @@ func TestSnapshotLifecycleStopCancelsHistoryCompaction(t *testing.T) {
 	}
 	lifecycle := NewSnapshotLifecycle(&fakePruneChain{db: db, solidified: 3}, SnapshotLifecycleConfig{
 		Snapshot: snapshots.Config{Dir: dir, Enabled: true, Interval: time.Hour, HistoryWindow: 1},
-		Pruner:   PrunerConfig{Policy: SnapPolicy(1, 1), Interval: time.Hour, SnapshotDir: dir},
+		Pruner:   PrunerConfig{Policy: ArchiveColdPolicy(1, 1), Interval: time.Hour, SnapshotDir: dir},
 	})
 	entered := make(chan struct{})
 	var once sync.Once

@@ -567,7 +567,7 @@ var (
 	}
 	pruneModeFlag = &cli.StringFlag{
 		Name:  "prune.mode",
-		Usage: "Erigon 3.5-aligned retention mode: full (262,144 state+blocks) | blocks (262,144 state, all blocks) | minimal (65,536 state+blocks) | snap (cold snapshots) | archive (full cold history)",
+		Usage: "Erigon 3-aligned retention mode: full (262,144 state+blocks) | blocks (262,144 state, all blocks) | minimal (65,536 state+blocks) | archive (full cold history & snapshots)",
 	}
 	pruneDistanceBlocksFlag = &cli.Uint64Flag{
 		Name:  "prune.distance.blocks",
@@ -579,7 +579,7 @@ var (
 	}
 	snapshotCatalogSigningKeyFileRuntimeFlag = &cli.StringFlag{
 		Name:    "snapshot.catalog-signing-key-file",
-		Usage:   "File with the Ed25519 key used to sign each newly published runtime cold snapshot catalog (snap/archive modes)",
+		Usage:   "File with the Ed25519 key used to sign each newly published runtime cold snapshot catalog (archive mode)",
 		EnvVars: []string{"GTRON_SNAPSHOT_CATALOG_SIGNING_KEY_FILE"},
 	}
 	stateCodeCacheFlag = &cli.IntFlag{
@@ -1292,12 +1292,12 @@ func gtron(ctx *cli.Context) error {
 		closeStores()
 		return err
 	}
-	// Snap mode continuously publishes authenticated event-log segments ahead
+	// Archive mode continuously publishes authenticated event-log segments ahead
 	// of the direct V2 freezer. Once a complete freezer segment is covered, its
 	// receipt rows can omit duplicate logs and reconstruct them from the cold
 	// sidecar. Other modes retain self-contained receipts because they do not
 	// guarantee that lifecycle.
-	freezerCfg.ExternalizeV2ReceiptLogs = chainConfig.EffectiveHistoryMode() == params.HistoryModeSnap && chainConfig.HistoryEnabled
+	freezerCfg.ExternalizeV2ReceiptLogs = chainConfig.EffectiveHistoryMode() == params.HistoryModeArchive && chainConfig.HistoryEnabled
 	freezerCfg.BlockExpiryWindow = blockExpiryWindow(chainConfig)
 	freezerCfg.DisableStateHistoryIndexExpiryGuard = disableStateHistoryIndexExpiryGuard(chainConfig)
 	snapshotCatalogSigningKey, snapshotCatalogSigningEnabled, err := runtimeSnapshotCatalogSigningKey(ctx)
@@ -1306,10 +1306,9 @@ func gtron(ctx *cli.Context) error {
 		return err
 	}
 	snapshotCatalogHistoryMode := chainConfig.EffectiveHistoryMode()
-	if snapshotCatalogSigningEnabled && (!chainConfig.HistoryEnabled ||
-		(snapshotCatalogHistoryMode != params.HistoryModeSnap && snapshotCatalogHistoryMode != params.HistoryModeArchive)) {
+	if snapshotCatalogSigningEnabled && (!chainConfig.HistoryEnabled || snapshotCatalogHistoryMode != params.HistoryModeArchive) {
 		closeStores()
-		return errors.New("--snapshot.catalog-signing-key-file requires snap or archive history mode with history capture enabled")
+		return errors.New("--snapshot.catalog-signing-key-file requires archive history mode with history capture enabled")
 	}
 	snapshotServeEnabled := ctx.Bool("snapshot.serve")
 	if snapshotServeEnabled && !snapshotCatalogSigningEnabled {
@@ -1874,7 +1873,7 @@ func gtron(ctx *cli.Context) error {
 		maxDeferredHistoryBlocks := maxDeferredColdHistoryBlocks(prunePolicy.HistoryWindow)
 		syncHistoryBuildAdmission := newSyncImporterMaintenanceAdmission(30 * time.Second)
 		historyMode := chainConfig.EffectiveHistoryMode()
-		coldStateSnapshotsEnabled := (historyMode == params.HistoryModeSnap || historyMode == params.HistoryModeArchive) && chainConfig.HistoryEnabled
+		coldStateSnapshotsEnabled := historyMode == params.HistoryModeArchive && chainConfig.HistoryEnabled
 		var pressureProbe func(context.Context) (statesnapshots.HistoryPressure, error)
 		var pressureLimits historyPressureLimits
 		if coldStateSnapshotsEnabled {
@@ -1884,7 +1883,7 @@ func gtron(ctx *cli.Context) error {
 			}
 			pressureProbe, pressureLimits = probe.read, limits
 		}
-		buildDerivedSnapshots := historyMode == params.HistoryModeSnap
+		buildDerivedSnapshots := historyMode == params.HistoryModeArchive
 		buildEventLogSnapshots := shouldBuildEventLogSnapshots(chainConfig)
 		historyDataset := statesnapshots.SegmentDatasetStateDomainChange
 		var syncEventLogTargetBlock func() (uint64, bool, bool)
@@ -1992,12 +1991,12 @@ func gtron(ctx *cli.Context) error {
 			Pruner: statepruning.PrunerConfig{
 				HistoryRangePrune:               historyRangePrune,
 				HistoryRangeQueue:               historyRangeQueue,
-				HistorySharedChunkGC:            chainConfig.HistoryEnabled && prunePolicy.Mode == statepruning.ModeSnap,
+				HistorySharedChunkGC:            chainConfig.HistoryEnabled && prunePolicy.Mode == statepruning.ModeArchive,
 				Policy:                          prunePolicy,
 				SnapshotDir:                     stateSnapshotDir,
 				ChainFreezerVerificationCache:   chainFreezerVerificationCache,
 				MaxSyncLag:                      domainStatePrunerMaxSyncLag(chainConfig, prunePolicy),
-				DeferStateCodePruneWhileSyncing: prunePolicy.Mode == statepruning.ModeSnap,
+				DeferStateCodePruneWhileSyncing: prunePolicy.Mode == statepruning.ModeArchive,
 			},
 			ChainLookupPrune:      chainLookupPrune,
 			SectionBloomPrune:     sectionBloomPrune,
@@ -2091,7 +2090,7 @@ func gtron(ctx *cli.Context) error {
 			"syncEventLogCatchupBlocks", freezerCfg.V2SegmentBlocks,
 			"syncEventLogFreezerHandoff", syncEventLogTargetBlock != nil,
 			"maxPruneSyncLag", domainStatePrunerMaxSyncLag(chainConfig, prunePolicy),
-			"deferStateCodePruneWhileSyncing", prunePolicy.Mode == statepruning.ModeSnap,
+			"deferStateCodePruneWhileSyncing", prunePolicy.Mode == statepruning.ModeArchive,
 			"deferPruneOnSyncHistoryDeferral", true,
 			"heavyWorkRecoveryCooldown", log.Duration(heavyWorkRecoveryCooldown),
 			"heavyWorkCooldownMinDuration", log.Duration(heavyWorkCooldownMinDuration),

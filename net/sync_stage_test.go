@@ -326,8 +326,8 @@ func TestSyncServiceNearTipFiniteHistoryClassification(t *testing.T) {
 		return ss
 	}
 
-	// Cold modes (snap, archive) must NEVER enter near-tip finite-history acceleration (M2).
-	for _, mode := range []string{params.HistoryModeSnap, params.HistoryModeArchive} {
+	// Cold mode (archive) must NEVER enter near-tip finite-history acceleration (M2).
+	for _, mode := range []string{params.HistoryModeArchive} {
 		ss := makeChain(mode, 256)
 		ss.targetHeadNum.Store(100_000)
 		if ss.shouldFastForwardExpiredStateHistoryIndex() || ss.isNearTipFiniteHistorySync() {

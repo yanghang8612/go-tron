@@ -54,7 +54,7 @@ var (
 	}
 	snapshotFetchModeFlag = &cli.StringFlag{
 		Name:  "snapshot.fetch.mode",
-		Usage: "Selective OtterSync-style snapshot fetch profile: all (default) | full | blocks | minimal | snap | archive | latest",
+		Usage: "Selective OtterSync-style snapshot fetch profile: all (default) | full | blocks | minimal | archive | latest",
 		Value: string(statesnapshots.FetchProfileAll),
 	}
 	snapshotFetchWindowFlag = &cli.Uint64Flag{
@@ -653,7 +653,7 @@ func snapshotBootstrapCmd(ctx *cli.Context) error {
 		return err
 	}
 	if profile == statesnapshots.FetchProfileLatest {
-		return fmt.Errorf("--snapshot.bootstrap requires block coverage (all|snap|archive|blocks|full|minimal), got %q; use 'gtron snapshot fetch/sync --snapshot.fetch.mode=latest' for latest-only downloads", profile)
+		return fmt.Errorf("--snapshot.bootstrap requires block coverage (all|archive|blocks|full|minimal), got %q; use 'gtron snapshot fetch/sync --snapshot.fetch.mode=latest' for latest-only downloads", profile)
 	}
 	if err := snapshotBootstrapPreflightRestoreTarget(ctx); err != nil {
 		return err
@@ -699,7 +699,7 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 		return err
 	}
 	if profile == statesnapshots.FetchProfileLatest {
-		return errors.New("snapshot restore does not support --snapshot.fetch.mode=latest; use all|snap|archive|blocks|full|minimal")
+		return errors.New("snapshot restore does not support --snapshot.fetch.mode=latest; use all|archive|blocks|full|minimal")
 	}
 	fetchWindow := ctx.Uint64("snapshot.fetch.window")
 	windowed := profile == statesnapshots.FetchProfileFull || profile == statesnapshots.FetchProfileMinimal

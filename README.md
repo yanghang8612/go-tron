@@ -31,7 +31,7 @@ A ground-up Go implementation of the [TRON](https://tron.network/) blockchain fu
 
 ## Mainnet Sync & Compatibility Status
 
-> **Live Mainnet Verification Snapshot** (observed late December 2026 on a genesis-synced `--prune.mode snap` mainnet node running the locked v1.0 storage stack):
+> **Live Mainnet Verification Snapshot** (observed late December 2026 on a genesis-synced `--prune.mode archive` mainnet node running the locked v1.0 storage stack):
 
 | Metric | Observed Value |
 | :--- | :--- |
@@ -39,7 +39,7 @@ A ground-up Go implementation of the [TRON](https://tron.network/) blockchain fu
 | **Protocol Alignment** | `GreatVoyage-v4.8.2.4` (Mainnet Block Version `39` / Nile `40`) + `v4.8.3` security hardening |
 | **Chain Parameters Parity** | `81 / 81` mainnet parameters exact match vs. co-located `java-tron` |
 | **Hot Latest State (`chaindata/`)** | Pebble LSM (`L5` 16 KiB Zstd / `L6` 16 KiB `ZstdBetter`); MuHash3072 `compact-v3` commitment metadata `< 16 KiB` |
-| **Hot History Buffer (`history/`)** | 65,536-block default retention target in `snap` mode (`L6` 16 KiB `ZstdBetter`, cross-block shared chunks + V4 epoch postings) |
+| **Hot History Buffer (`history/`)** | 65,536-block default retention target in `archive` mode (`L6` 16 KiB `ZstdBetter`, cross-block shared chunks + V4 epoch postings) |
 | **Ancient Freezer & Cold History** | Pure Ancient V2 + `tx-index` V4 (combined with hot tail for full `0 .. tip` coverage), key-clustered History V7+V13, Compact Routing V2/V3, and Event-Log V8+V3; deep historical `eth_call`, `eth_getLogs`, `debug_trace*`, `trace_*`, and `/walletarchive/*` verified |
 | **Production Memory Profile** | `GOMEMLIMIT=20GiB`, `MALLOC_ARENA_MAX=4`, `--db.cache 12288` within a `40G` cgroup budget (`GOMEMLIMIT=8GiB` on 32 GiB hosts) |
 
@@ -50,7 +50,7 @@ A ground-up Go implementation of the [TRON](https://tron.network/) blockchain fu
 | Role | Status | Notes |
 | :--- | :---: | :--- |
 | **Mainnet / Nile Full Node** | **RC (`v1.0.0-rc.1`)** | Live tip sync, HTTP/gRPC/JSON-RPC/WS, P2P & PBFT verification operational. |
-| **Mainnet / Nile Archive Node (`snap` / `archive`)** | **RC (`v1.0.0-rc.1`)** | Deep historical `eth_call`, `eth_getLogs`, and `debug_trace*` operational from genesis. |
+| **Mainnet / Nile Archive Node (`archive`)** | **RC (`v1.0.0-rc.1`)** | Deep historical `eth_call`, `eth_getLogs`, and `debug_trace*` operational from genesis. |
 | **Super Representative (Block Producer / PBFT)** | **Beta** | Verified on private mixed Go+Java SR clusters; mainnet SR shadow validation in progress. |
 
 ### Client Identification vs. `java-tron`
@@ -107,7 +107,7 @@ Like Erigon and Geth, **`gtron` is sensitive to storage latency (NVMe IOPS)** ra
 | Profile | CPU | RAM | Storage (NVMe SSD, `ext4`/`xfs` `noatime`) | Network |
 | :--- | :--- | :--- | :--- | :--- |
 | **Mainnet Full (`--prune.mode full` / `minimal`)** | 8+ cores | 16–32 GiB | 2 TB+ NVMe | 100+ Mbps symmetric |
-| **Mainnet Archive (`--prune.mode snap` / `archive`)** | 8–16+ cores | 32–64 GiB | 4 TB+ NVMe | 100+ Mbps symmetric |
+| **Mainnet Archive (`--prune.mode archive`)** | 8–16+ cores | 32–64 GiB | 4 TB+ NVMe | 100+ Mbps symmetric |
 | **Nile Testnet** | 4+ cores | 16 GiB | 1 TB+ NVMe | 50+ Mbps |
 | **Local Devnet (`--dev`)** | 2+ cores | 4 GiB | 20 GiB SSD | Localhost |
 
@@ -146,7 +146,7 @@ docker build \
 # Verify version and Sapling linkage
 docker run --rm gtron:local version
 
-# Run a TRON Mainnet snap node (give Pebble generous stop-timeout for clean shutdown;
+# Run a TRON Mainnet archive node (give Pebble generous stop-timeout for clean shutdown;
 # MALLOC_ARENA_MAX=4 is built into the image; default --db.cache=4096 / --db.handles=4096)
 docker run -d --name gtron-mainnet \
   --stop-timeout 600 \
@@ -161,7 +161,7 @@ docker run -d --name gtron-mainnet \
   -p 127.0.0.1:50051:50051 \
   gtron:local \
   --datadir /data \
-  --prune.mode snap \
+  --prune.mode archive \
   --db.cache 12288 \
   --db.handles 8192
 ```
@@ -220,11 +220,11 @@ make gtron-pure
 ### 1. Run a TRON Mainnet Node
 
 ```bash
-# Recommended: snap mode (retains full immutable cold history + ancient archive, bounded hot DB)
+# Recommended: archive mode (retains full immutable cold history + ancient archive, bounded hot DB)
 # Async commit, v1.0 storage formats, and background compaction/pruning are enabled by default.
 GOMEMLIMIT=20GiB MALLOC_ARENA_MAX=4 ./build/bin/gtron \
   --datadir /var/lib/gtron/mainnet \
-  --prune.mode snap \
+  --prune.mode archive \
   --db.cache 12288 \
   --db.handles 8192 \
   --metrics --metrics.addr 127.0.0.1 --metrics.port 6071
@@ -295,8 +295,7 @@ Modeled on Erigon's retention semantics, `--prune.mode` controls how historical 
 | **`full`** *(default)* | 262,144 blocks (~9.1 days) | Pruned *(not required before deletion)* | Rolling expiry (262,144 blocks; `#0` pinned; deletes without cold copies) | General-purpose full node & recent state/block queries (EIP-4444 / Erigon 3.5 `full`). |
 | **`minimal`** | 65,536 blocks (~2.3 days) | Pruned *(not required before deletion)* | Rolling expiry (65,536 blocks; `#0` pinned; deletes without cold copies) | Disk-constrained validators and lightweight nodes aligned to TRON's TAPOS/tx-dedup window. |
 | **`blocks`** | 262,144 blocks (~9.1 days) | Pruned *(not required before deletion)* | All blocks retained | Full block/transaction indexing from genesis without full historical state. |
-| **`snap`** | 65,536-block target (~2.3 days; backlog allowed during catch-up) | **Permanent** (immutable cold files; hot history pruned only after cold coverage) | All blocks retained | **Recommended production archive & snapshot-seeding node.** |
-| **`archive`** | 65,536-block target (hot history pruned only after cold coverage; unbounded if cold disabled) | **Permanent** (cold build defers during far-behind catch-up) | All blocks retained | Full historical state archive (`eth_call`, `debug_trace*`, `trace_*` at any height). |
+| **`archive`** | 65,536-block target (~2.3 days; backlog allowed during catch-up) | **Permanent** (immutable cold files; hot history pruned only after cold coverage) | All blocks retained | **Full historical state archive (`eth_call`, `debug_trace*`, `trace_*` at any height) & snapshot-seeding node.** |
 
 Fine-grained retention overrides can be configured via `--prune.distance.blocks` (minimum `65,536` blocks in block-expiring modes to preserve TRON's TAPOS/tx-dedup floor), `--prune.distance.history`, or `[history]` sections in `--config <file.toml>`. Opt-in contract storage slot preimage recording (`sp1-` prefix) can be enabled with `--state.storage-preimages`. Queries targeting pruned blocks return structured EIP-4444 JSON-RPC error `4444`, TRON HTTP `410 Gone`, or gRPC `FailedPrecondition`.
 
@@ -313,7 +312,7 @@ Fine-grained retention overrides can be configured via `--prune.distance.blocks`
 | **TRON gRPC API** | `50051` | `--grpc.addr`, `--grpc.port`, `--grpc.max-concurrent-streams` | `Wallet`, `WalletSolidity`, and `Database` services (**162 active non-shielded RPCs**; `0` disables). |
 | **Prometheus Metrics** | `6061` *(off)* | `--metrics --metrics.addr --metrics.port` | Loopback-only by default (`127.0.0.1`), including per-route HTTP/gRPC latency summaries. |
 | **pprof & Debug** | *(off)* | `--pprof.addr`, `--pprof.port` | Defaults to loopback (`127.0.0.1`). **Never expose publicly.** |
-| **Snapshot HTTP Seed** | `6072` *(off)* | `--snapshot.serve` | Requires `--snapshot.catalog-signing-key-file` on `snap`/`archive`; serves signed immutable catalogs & segments with HTTP Range. |
+| **Snapshot HTTP Seed** | `6072` *(off)* | `--snapshot.serve` | Requires `--snapshot.catalog-signing-key-file` on `archive`; serves signed immutable catalogs & segments with HTTP Range. |
 
 ### Example Queries
 
@@ -351,8 +350,8 @@ gtron db rebuild-section-blooms --datadir <dir>
 gtron db audit-balance-traces --datadir <dir>
 
 # Snapshot lifecycle
-gtron snapshot bootstrap --datadir <dir> --snapshot.fetch.mode full   # Zero-replay windowed bootstrap (all|snap|archive|blocks|full|minimal)
-gtron snapshot sync --datadir <dir> --snapshot.fetch.mode snap        # Selective catalog segment download
+gtron snapshot bootstrap --datadir <dir> --snapshot.fetch.mode full   # Zero-replay windowed bootstrap (all|archive|blocks|full|minimal)
+gtron snapshot sync --datadir <dir> --snapshot.fetch.mode archive     # Selective catalog segment download
 gtron snapshot build-latest --datadir <dir>                           # Build certified latest-state snapshot segments offline
 gtron snapshot verify --datadir <dir>       # Cryptographically verify local snapshot integrity
 gtron snapshot publish-catalog --datadir <dir> --snapshot.signing-key-file <key>

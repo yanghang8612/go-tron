@@ -100,7 +100,7 @@ func applyHistoryConfig(ctx *cli.Context, cfg *params.ChainConfig) error {
 	switch {
 	case modeExplicit:
 		cfg.HistoryEnabled = true
-	case cfg.EffectiveHistoryMode() == params.HistoryModeArchive || cfg.EffectiveHistoryMode() == params.HistoryModeSnap:
+	case cfg.EffectiveHistoryMode() == params.HistoryModeArchive:
 		cfg.HistoryEnabled = true
 	case !enabledExplicit:
 		cfg.HistoryEnabled = true
@@ -108,7 +108,7 @@ func applyHistoryConfig(ctx *cli.Context, cfg *params.ChainConfig) error {
 
 	// Step 4: validate operator retention floors so typos cannot expire blocks
 	// inside TRON's 65,536-block TAPOS/tx-dedup window or silently enable block
-	// expiry on complete-block modes (blocks, snap, archive).
+	// expiry on complete-block modes (blocks, archive).
 	mode := cfg.EffectiveHistoryMode()
 	if blockDistanceExplicit || cfg.BlockPruneWindow > 0 {
 		if !cfg.PrunesBlockHistory() {
@@ -132,7 +132,7 @@ func applyHistoryConfig(ctx *cli.Context, cfg *params.ChainConfig) error {
 		case cfg.PrunesBlockHistory() && cfg.BlockPruneWindow > 0 && cfg.HistoryPruneWindow < minStateWindow:
 			return fmt.Errorf("invalid --prune.distance.history %d for %s mode: minimum safe state retention window is %d blocks",
 				cfg.HistoryPruneWindow, mode, minStateWindow)
-		case (mode == params.HistoryModeBlocks || mode == params.HistoryModeSnap || mode == params.HistoryModeArchive) && cfg.HistoryPruneWindow < minStateWindow:
+		case (mode == params.HistoryModeBlocks || mode == params.HistoryModeArchive) && cfg.HistoryPruneWindow < minStateWindow:
 			return fmt.Errorf("invalid --prune.distance.history %d for %s mode: minimum safe state retention window is %d blocks",
 				cfg.HistoryPruneWindow, mode, minStateWindow)
 		}
@@ -162,7 +162,7 @@ func shouldEnableDomainStatePruner(cfg *params.ChainConfig) bool {
 		return false
 	}
 	switch cfg.EffectiveHistoryMode() {
-	case params.HistoryModeFull, params.HistoryModeSnap, params.HistoryModeArchive, params.HistoryModeBlocks, params.HistoryModeMinimal:
+	case params.HistoryModeFull, params.HistoryModeArchive, params.HistoryModeBlocks, params.HistoryModeMinimal:
 	default:
 		return false
 	}
@@ -174,7 +174,7 @@ func shouldEnableChainLookupPruner(cfg *params.ChainConfig) bool {
 		return false
 	}
 	switch cfg.EffectiveHistoryMode() {
-	case params.HistoryModeFull, params.HistoryModeSnap, params.HistoryModeBlocks, params.HistoryModeMinimal:
+	case params.HistoryModeFull, params.HistoryModeArchive, params.HistoryModeBlocks, params.HistoryModeMinimal:
 		return true
 	default:
 		return false
@@ -183,14 +183,13 @@ func shouldEnableChainLookupPruner(cfg *params.ChainConfig) bool {
 
 // shouldBuildEventLogSnapshots reports whether the node should continuously
 // build cold event-log + event-log-index segments for fast indexed eth_getLogs
-// queries. Both snap and archive modes build cold event logs; archive keeps
-// self-contained receipts and never prunes hot section blooms or balance traces.
+// queries and externalized Ancient V2 receipt logs.
 func shouldBuildEventLogSnapshots(cfg *params.ChainConfig) bool {
 	if cfg == nil || !cfg.HistoryEnabled {
 		return false
 	}
 	switch cfg.EffectiveHistoryMode() {
-	case params.HistoryModeSnap, params.HistoryModeArchive:
+	case params.HistoryModeArchive:
 		return true
 	default:
 		return false
@@ -226,7 +225,7 @@ func shouldDeferColdSnapshotHistoryWhileSyncing(cfg *params.ChainConfig) bool {
 		return false
 	}
 	switch cfg.EffectiveHistoryMode() {
-	case params.HistoryModeSnap, params.HistoryModeArchive:
+	case params.HistoryModeArchive:
 		return cfg.HistoryEnabled
 	default:
 		return false
@@ -316,8 +315,6 @@ func domainStatePrunePolicy(cfg *params.ChainConfig, targetReorgWindow uint64) s
 		return statepruning.BlocksPolicy(historyWindow, reorgWindow)
 	case params.HistoryModeMinimal:
 		return statepruning.MinimalPolicy(historyWindow, reorgWindow)
-	case params.HistoryModeSnap:
-		return statepruning.SnapPolicy(historyWindow, reorgWindow)
 	default:
 		return statepruning.FullPolicy(historyWindow, reorgWindow)
 	}
@@ -327,16 +324,14 @@ func domainStatePrunePolicy(cfg *params.ChainConfig, targetReorgWindow uint64) s
 // while the node is catching up. Full, blocks, and minimal modes delete hot
 // history solely by their local retention window, so pruning old rows remains
 // safe during sync and prevents a long replay from accumulating an unbounded
-// hot history backlog. Snap mode is also safe because it only deletes history
-// already covered by verified, published cold segments. Archive keeps the
-// catch-up guard so cold construction does not compete with a far-behind
-// importer unless the operator explicitly chooses snap mode.
+// hot history backlog. Archive mode is also safe because it only deletes hot
+// duplicate history already covered by verified, published cold segments.
 func domainStatePrunerMaxSyncLag(cfg *params.ChainConfig, policy statepruning.Policy) uint64 {
 	if cfg == nil {
 		return policy.HistoryWindow
 	}
 	switch cfg.EffectiveHistoryMode() {
-	case params.HistoryModeFull, params.HistoryModeBlocks, params.HistoryModeMinimal, params.HistoryModeSnap:
+	case params.HistoryModeFull, params.HistoryModeBlocks, params.HistoryModeMinimal, params.HistoryModeArchive:
 		return 0
 	default:
 		return policy.HistoryWindow
@@ -431,9 +426,6 @@ func historyPruneModeConflictStages(mode string) []rawdb.StageID {
 
 func historyPruneModeArchiveForbiddenStages() []rawdb.StageID {
 	return []rawdb.StageID{
-		rawdb.StageSnapshotChainLookupPrune,
-		rawdb.StageSnapshotSectionBloomPrune,
-		rawdb.StageSnapshotBalanceTracePrune,
 		rawdb.StageSnapshotChainFreezerTailPrune,
 		rawdb.StageChainBlockExpiry,
 	}
@@ -478,12 +470,10 @@ func normaliseHistoryMode(s string) (string, error) {
 		return params.HistoryModeBlocks, nil
 	case params.HistoryModeMinimal:
 		return params.HistoryModeMinimal, nil
-	case params.HistoryModeSnap:
-		return params.HistoryModeSnap, nil
 	case params.HistoryModeArchive:
 		return params.HistoryModeArchive, nil
 	default:
-		return "", fmt.Errorf("unknown prune mode %q (want full|blocks|minimal|snap|archive)", s)
+		return "", fmt.Errorf("unknown prune mode %q (want full|blocks|minimal|archive)", s)
 	}
 }
 

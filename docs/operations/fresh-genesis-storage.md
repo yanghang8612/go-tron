@@ -1,7 +1,7 @@
 # Fresh-genesis archive storage profile
 
 This profile is the default for a new mainnet node running
-`--prune.mode snap`. It deliberately optimizes the immutable archive as one
+`--prune.mode archive`. It deliberately optimizes the immutable archive as one
 coherent generation instead of carrying an in-place upgrade path for older
 snapshot layouts.
 

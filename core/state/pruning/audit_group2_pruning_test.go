@@ -24,8 +24,9 @@ func (db *checkpointIteratorCountingDB) NewIterator(prefix []byte, start []byte)
 	return db.KeyValueStore.NewIterator(prefix, start)
 }
 
-// STATE-10: ModeArchive must skip iterating hot commitment checkpoints (0 iterator visits),
-// while ModeSnap and ModeFull continue pruning eligible checkpoints identically.
+// STATE-10: Legacy no-prune ArchivePolicy (HistoryWindow==0) must skip
+// iterating hot commitment checkpoints (0 iterator visits), while cold-backed
+// ArchiveColdPolicy and ModeFull prune eligible checkpoints identically.
 func TestWorkerArchiveModeSkipsCommitmentCheckpointScan(t *testing.T) {
 	runMode := func(t *testing.T, policy Policy, expectVisits bool, expectDeleted int) {
 		t.Helper()
@@ -57,10 +58,10 @@ func TestWorkerArchiveModeSkipsCommitmentCheckpointScan(t *testing.T) {
 		}
 	}
 
-	// Archive-cold mode (positive history window) must perform 0 checkpoint scans.
-	runMode(t, Policy{Mode: ModeArchive, HistoryWindow: 2, ReorgWindow: 2}, false, 0)
-	// Snap and Full modes must still scan and prune checkpoints outside reorg window.
-	runMode(t, SnapPolicy(2, 2), true, 3)
+	// Legacy no-prune ArchivePolicy (HistoryWindow == 0) must perform 0 checkpoint scans.
+	runMode(t, ArchivePolicy(), false, 0)
+	// Cold-backed Archive and Full modes must scan and prune checkpoints outside reorg window.
+	runMode(t, ArchiveColdPolicy(2, 2), true, 3)
 	runMode(t, FullPolicy(2, 2), true, 3)
 }
 
@@ -109,7 +110,7 @@ func TestWorkerPreservesHotCodeWhenCodeDomainStartsAfterVisibleTxStart(t *testin
 		t.Fatalf("publish manifest: %v", err)
 	}
 
-	stats, err := Worker{DB: db, Policy: SnapPolicy(10, 5), SnapshotDir: dir}.PruneTo(550)
+	stats, err := Worker{DB: db, Policy: ArchiveColdPolicy(10, 5), SnapshotDir: dir}.PruneTo(550)
 	if err != nil {
 		t.Fatalf("PruneTo: %v", err)
 	}
@@ -120,7 +121,7 @@ func TestWorkerPreservesHotCodeWhenCodeDomainStartsAfterVisibleTxStart(t *testin
 		t.Fatalf("hot code row missing or corrupted: got %x, want %x", got, code)
 	}
 	// With hot code preserved, Checker.Check must pass.
-	if _, err := (Checker{DB: db, Policy: SnapPolicy(10, 5), SnapshotDir: dir}).Check(550); err != nil {
+	if _, err := (Checker{DB: db, Policy: ArchiveColdPolicy(10, 5), SnapshotDir: dir}).Check(550); err != nil {
 		t.Fatalf("Checker.Check with preserved hot code failed: %v", err)
 	}
 	// STATE-16 negative test: removing the required hot code row when CodeDomain
@@ -128,7 +129,7 @@ func TestWorkerPreservesHotCodeWhenCodeDomainStartsAfterVisibleTxStart(t *testin
 	if err := rawdb.DeleteStateCode(db, hash); err != nil {
 		t.Fatalf("delete hot code: %v", err)
 	}
-	if _, err := (Checker{DB: db, Policy: SnapPolicy(10, 5), SnapshotDir: dir}).Check(550); err == nil {
+	if _, err := (Checker{DB: db, Policy: ArchiveColdPolicy(10, 5), SnapshotDir: dir}).Check(550); err == nil {
 		t.Fatal("Checker.Check unexpectedly passed after deleting required hot code row uncovered at VisibleTxStart=0")
 	}
 }

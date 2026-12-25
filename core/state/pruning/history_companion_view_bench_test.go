@@ -78,7 +78,7 @@ func BenchmarkHistoryCompanionGateMixed(b *testing.B) {
 	if err := snapshots.PublishManifest(dir, m); err != nil {
 		b.Fatal(err)
 	}
-	w := Worker{SnapshotDir: dir, Policy: SnapPolicy(1, 1), coverageVerificationCache: newSnapshotCoverageVerificationCache(dir)}
+	w := Worker{SnapshotDir: dir, Policy: ArchiveColdPolicy(1, 1), coverageVerificationCache: newSnapshotCoverageVerificationCache(dir)}
 	for _, mode := range []string{"scan", "view"} {
 		b.Run(mode, func(b *testing.B) {
 			b.ReportAllocs()

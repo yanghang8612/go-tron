@@ -33,7 +33,7 @@ func newHistoryRangeQueueWorker(t *testing.T, count uint64) (Worker, *pruneBatch
 	if err := snapshots.PublishManifest(dir, snapshots.NewManifest(10, count*10+2, refs)); err != nil {
 		t.Fatal(err)
 	}
-	return Worker{DB: db, Policy: SnapPolicy(2, 1), SnapshotDir: dir, HistoryRangePrune: true}, db
+	return Worker{DB: db, Policy: ArchiveColdPolicy(2, 1), SnapshotDir: dir, HistoryRangePrune: true}, db
 }
 
 func assertHistoryQueueBlockPresent(t *testing.T, db rawdb.StateKVLatestStore, block uint64, want bool) {
@@ -423,8 +423,6 @@ func TestWorkerColdModeCapsAtIndexedCeilingAcrossRangeDisabledAndBusyFallback(t 
 		policy     Policy
 		rangePrune bool
 	}{
-		{name: "snap_range_disabled", policy: SnapPolicy(2, 1), rangePrune: false},
-		{name: "snap_guard_busy_fallback", policy: SnapPolicy(2, 1), rangePrune: true},
 		{name: "archive_range_disabled", policy: ArchiveColdPolicy(2, 1), rangePrune: false},
 		{name: "archive_guard_busy_fallback", policy: ArchiveColdPolicy(2, 1), rangePrune: true},
 	} {

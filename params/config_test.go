@@ -39,7 +39,6 @@ func TestHistoryModeConfigDefaults(t *testing.T) {
 	}{
 		{"", HistoryModeFull},
 		{HistoryModeFull, HistoryModeFull},
-		{HistoryModeSnap, HistoryModeSnap},
 		{HistoryModeArchive, HistoryModeArchive},
 		{HistoryModeBlocks, HistoryModeBlocks},
 		{HistoryModeMinimal, HistoryModeMinimal},
@@ -61,7 +60,6 @@ func TestHistoryPruneWindowDefaultsByMode(t *testing.T) {
 		{name: "blank defaults to full", mode: "", want: HistoryDefaultPruneWindow},
 		{name: "full", mode: HistoryModeFull, want: HistoryDefaultPruneWindow},
 		{name: "blocks", mode: HistoryModeBlocks, want: HistoryDefaultPruneWindow},
-		{name: "snap", mode: HistoryModeSnap, want: HistoryColdDefaultPruneWindow},
 		{name: "archive", mode: HistoryModeArchive, want: HistoryColdDefaultPruneWindow},
 		{name: "minimal", mode: HistoryModeMinimal, want: HistoryMinimalDefaultPruneWindow},
 		{name: "unknown defaults to full", mode: "unknown", want: HistoryDefaultPruneWindow},
@@ -79,7 +77,7 @@ func TestHistoryPruneWindowDefaultsByMode(t *testing.T) {
 }
 
 func TestHistoryPruneWindowExplicitOverrideWins(t *testing.T) {
-	for _, mode := range []string{HistoryModeFull, HistoryModeBlocks, HistoryModeMinimal, HistoryModeSnap, HistoryModeArchive} {
+	for _, mode := range []string{HistoryModeFull, HistoryModeBlocks, HistoryModeMinimal, HistoryModeArchive} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := &ChainConfig{HistoryMode: mode, HistoryPruneWindow: 42}
 			if got := cfg.EffectiveHistoryPruneWindow(); got != 42 {
@@ -105,7 +103,6 @@ func TestBlockPruneWindowByMode(t *testing.T) {
 		{name: "minimal", mode: HistoryModeMinimal, wantPrunes: true, wantWindow: HistoryMinimalDefaultPruneWindow},
 		{name: "minimal override", mode: HistoryModeMinimal, override: 131_072, wantPrunes: true, wantWindow: 131_072},
 		{name: "blocks retains all blocks", mode: HistoryModeBlocks, wantPrunes: false, wantWindow: 0},
-		{name: "snap retains all blocks", mode: HistoryModeSnap, wantPrunes: false, wantWindow: 0},
 		{name: "archive retains all blocks", mode: HistoryModeArchive, wantPrunes: false, wantWindow: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

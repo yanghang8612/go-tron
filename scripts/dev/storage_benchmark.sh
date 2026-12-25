@@ -8,7 +8,7 @@ set -euo pipefail
 
 BASEDIR="$(cd "$(dirname "$0")/../.." && pwd)"
 GTRON="${GTRON:-$BASEDIR/build/bin/gtron}"
-MODES="full,blocks,minimal,snap,archive"
+MODES="full,blocks,minimal,archive"
 PROFILE="producer"
 TARGET_BLOCKS=30
 TIMEOUT=180
@@ -134,7 +134,7 @@ Profiles:
 
 Options:
   --profile producer|sync        Benchmark profile (default: producer)
-  --modes full,blocks,minimal,snap,archive
+  --modes full,blocks,minimal,archive
                                   Comma-separated prune modes
   --target-blocks N              Block height target (default: 30)
   --timeout SECONDS              Per-wait timeout (default: 180)
@@ -173,7 +173,7 @@ Options:
                                   Load archiveApi* block/address/storage-slot/expected values from archive_state_fixture_capture.py JSON output
 
 Examples:
-  scripts/dev/storage_benchmark.sh --modes full,blocks,minimal,snap,archive --target-blocks 80
+  scripts/dev/storage_benchmark.sh --modes full,blocks,minimal,archive --target-blocks 80
   scripts/dev/storage_benchmark.sh --profile sync --modes full,blocks,minimal --target-blocks 100
 EOF
 }
@@ -2863,7 +2863,7 @@ idx=0
 for mode in "${MODE_ARRAY[@]}"; do
   mode="$(echo "$mode" | tr '[:upper:]' '[:lower:]' | xargs)"
   case "$mode" in
-    full|blocks|minimal|snap|archive) ;;
+    full|blocks|minimal|archive) ;;
     *) die "unsupported mode $mode" ;;
   esac
   echo "=== $PROFILE benchmark: mode=$mode ==="

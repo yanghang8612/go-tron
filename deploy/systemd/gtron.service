@@ -1,5 +1,5 @@
 [Unit]
-Description=gtron mainnet snap node
+Description=gtron mainnet archive node
 After=network-online.target
 Wants=network-online.target
 
@@ -41,7 +41,7 @@ Environment=GTRON_ASYNC_COMMIT_DEPTH=4
 # the durable reader marker, then =true once active).
 ExecStart=/data/gtron/go-tron/build/bin/gtron \
     --datadir /data/gtron/main/datadir \
-    --prune.mode snap \
+    --prune.mode archive \
     --history.cross-block-dedup=true \
     --p2p.port 18890 \
     --external.ip <YOUR_EXTERNAL_IP> \

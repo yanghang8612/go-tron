@@ -90,7 +90,7 @@ func TestDomainPrunerLatestSnapshotAdapterForwardsAndFailsClosed(t *testing.T) {
 	defer db.Close()
 	genesis := params.DefaultMainnetGenesis()
 	genesis.Config.HistoryEnabled = true
-	genesis.Config.HistoryMode = params.HistoryModeSnap
+	genesis.Config.HistoryMode = params.HistoryModeArchive
 	if _, _, err := core.SetupGenesisBlock(db, genesis); err != nil {
 		t.Fatalf("SetupGenesisBlock: %v", err)
 	}

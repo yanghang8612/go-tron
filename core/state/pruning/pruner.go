@@ -836,7 +836,7 @@ func (p *Pruner) postingBoundaryReadyForSidecarDefer() bool {
 	if p == nil {
 		return true
 	}
-	if p.cfg.Policy.Mode != ModeSnap && !(p.cfg.Policy.Mode == ModeArchive && p.cfg.Policy.HistoryWindow > 0) {
+	if !(p.cfg.Policy.Mode == ModeArchive && p.cfg.Policy.HistoryWindow > 0) {
 		return true
 	}
 	return p.cfg.SnapshotDir == "" || p.postingPruneBoundary.Load() != nil
@@ -880,7 +880,7 @@ func (p *Pruner) PrunePassContext(ctx context.Context) (stats Stats, err error) 
 	// reclamation and range deletion require a durable, hash-bound Finish before
 	// granting work. Cold modes additionally require SnapshotDir.
 	postingProofAvailable := false
-	coldPolicy := p.cfg.Policy.Mode == ModeSnap || p.cfg.Policy.Mode == ModeArchive
+	coldPolicy := p.cfg.Policy.Mode == ModeArchive
 	if pruneHeadHasHash && (p.cfg.Policy.Mode != ModeArchive || p.cfg.Policy.HistoryWindow > 0) && (!coldPolicy || p.cfg.SnapshotDir != "") {
 		finished, exists, verifyErr := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(p.chain.DB(), rawdb.StageFinish, p.canonicalBlockHash)
 		postingProofAvailable = verifyErr == nil && exists && finished >= pruneHead
@@ -1014,7 +1014,7 @@ func (p *Pruner) prunePassLogDecision(pruneHead uint64, stats Stats, now time.Ti
 		return true, 0
 	}
 	policy := p.cfg.Policy
-	coldHistoryMode := policy.Mode == ModeSnap || (policy.Mode == ModeArchive && policy.HistoryWindow > 0)
+	coldHistoryMode := policy.Mode == ModeArchive && policy.HistoryWindow > 0
 	hasUncommonChanges := stats.DeletedCommitmentCheckpoints > 0 || stats.DeletedStateCodeRows > 0
 	if !coldHistoryMode {
 		hasUncommonChanges = hasUncommonChanges || stats.DeletedTxRanges > 0

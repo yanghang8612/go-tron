@@ -132,7 +132,7 @@ func TestCompareCodeFallsBackToColdCodeDomain(t *testing.T) {
 	if err := rawdb.WriteStateAccountLatest(gtron, addr, env); err != nil {
 		t.Fatal(err)
 	}
-	// Deliberately omit hot state-code-v1- (simulating --prune.mode snap CodeDomain pruning).
+	// Deliberately omit hot state-code-v1- (simulating --prune.mode archive CodeDomain pruning).
 	if err := javaCode.Put(addr.Bytes(), bytecode); err != nil {
 		t.Fatal(err)
 	}

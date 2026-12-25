@@ -49,17 +49,11 @@ func TestApplyHistoryConfig_PruneModeArchive(t *testing.T) {
 	}
 }
 
-func TestApplyHistoryConfig_PruneModeSnap(t *testing.T) {
+func TestApplyHistoryConfig_PruneModeSnapRejected(t *testing.T) {
 	ctx := makeHistoryFlagSet(t, []string{"--prune.mode", "snap"})
 	cfg := &params.ChainConfig{}
-	if err := applyHistoryConfig(ctx, cfg); err != nil {
-		t.Fatalf("applyHistoryConfig: %v", err)
-	}
-	if got := cfg.EffectiveHistoryMode(); got != params.HistoryModeSnap {
-		t.Errorf("--prune.mode snap: mode = %q, want %q", got, params.HistoryModeSnap)
-	}
-	if !cfg.HistoryEnabled {
-		t.Error("snap prune mode did not auto-enable HistoryEnabled")
+	if err := applyHistoryConfig(ctx, cfg); err == nil {
+		t.Fatalf("expected removed --prune.mode snap to fail, got mode=%q", cfg.EffectiveHistoryMode())
 	}
 }
 
@@ -380,11 +374,6 @@ func TestShouldEnableDomainStatePruner(t *testing.T) {
 			cfg:  params.ChainConfig{HistoryMode: params.HistoryModeArchive, HistoryEnabled: true},
 			want: true,
 		},
-		{
-			name: "snap history capture needs pruning",
-			cfg:  params.ChainConfig{HistoryMode: params.HistoryModeSnap, HistoryEnabled: true},
-			want: true,
-		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -401,9 +390,8 @@ func TestShouldDeferColdSnapshotHistoryWhileSyncing(t *testing.T) {
 		cfg  *params.ChainConfig
 		want bool
 	}{
-		{name: "snap history", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeSnap, HistoryEnabled: true}, want: true},
 		{name: "archive history", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeArchive, HistoryEnabled: true}, want: true},
-		{name: "snap without capture", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeSnap}},
+		{name: "archive without capture", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeArchive}},
 		{name: "full history", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeFull, HistoryEnabled: true}},
 		{name: "nil config"},
 	} {
@@ -503,14 +491,9 @@ func TestShouldEnableChainLookupPruner(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "snap prunes chain lookups",
-			cfg:  params.ChainConfig{HistoryMode: params.HistoryModeSnap, HistoryEnabled: true},
-			want: true,
-		},
-		{
-			name: "archive keeps chain lookups",
+			name: "archive prunes cold-covered chain lookups",
 			cfg:  params.ChainConfig{HistoryMode: params.HistoryModeArchive, HistoryEnabled: true},
-			want: false,
+			want: true,
 		},
 	}
 	for _, tt := range tests {
@@ -535,7 +518,6 @@ func TestBlockExpiryWindowByMode(t *testing.T) {
 		{name: "minimal default", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeMinimal}, want: params.HistoryMinimalDefaultPruneWindow},
 		{name: "minimal custom window", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeMinimal, HistoryPruneWindow: 32_768}, want: 32_768},
 		{name: "blocks keeps all blocks", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeBlocks}, want: 0},
-		{name: "snap keeps all blocks", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeSnap, HistoryEnabled: true}, want: 0},
 		{name: "archive keeps all blocks", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeArchive, HistoryEnabled: true}, want: 0},
 	}
 	for _, tt := range tests {
@@ -572,7 +554,6 @@ func TestShouldBuildEventLogSnapshotsAndArchiveStageCompatibility(t *testing.T) 
 		enabled bool
 		want    bool
 	}{
-		{params.HistoryModeSnap, true, true},
 		{params.HistoryModeArchive, true, true},
 		{params.HistoryModeArchive, false, false},
 		{params.HistoryModeFull, true, false},
@@ -605,7 +586,6 @@ func TestDomainStatePrunePolicyPreservesOperatorMode(t *testing.T) {
 		{mode: params.HistoryModeFull, want: statepruning.ModeFull},
 		{mode: params.HistoryModeBlocks, want: statepruning.ModeBlocks},
 		{mode: params.HistoryModeMinimal, want: statepruning.ModeMinimal},
-		{mode: params.HistoryModeSnap, want: statepruning.ModeSnap},
 		{mode: params.HistoryModeArchive, want: statepruning.ModeArchive},
 	}
 	for _, tt := range tests {
@@ -631,7 +611,7 @@ func TestDomainStatePrunePolicyUsesModeDefaultWindow(t *testing.T) {
 	}{
 		{mode: params.HistoryModeFull, want: params.HistoryDefaultPruneWindow},
 		{mode: params.HistoryModeBlocks, want: params.HistoryDefaultPruneWindow},
-		{mode: params.HistoryModeSnap, want: params.HistoryColdDefaultPruneWindow},
+		{mode: params.HistoryModeArchive, want: params.HistoryColdDefaultPruneWindow},
 		{mode: params.HistoryModeMinimal, want: params.HistoryMinimalDefaultPruneWindow},
 	}
 	for _, tt := range tests {
@@ -655,7 +635,7 @@ func TestDomainStatePrunerMaxSyncLag(t *testing.T) {
 		params.HistoryModeFull,
 		params.HistoryModeBlocks,
 		params.HistoryModeMinimal,
-		params.HistoryModeSnap,
+		params.HistoryModeArchive,
 	} {
 		t.Run(mode+" prunes while catching up", func(t *testing.T) {
 			cfg := &params.ChainConfig{HistoryMode: mode}
@@ -664,13 +644,6 @@ func TestDomainStatePrunerMaxSyncLag(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("archive retains catch-up guard", func(t *testing.T) {
-		cfg := &params.ChainConfig{HistoryMode: params.HistoryModeArchive}
-		if got := domainStatePrunerMaxSyncLag(cfg, policy); got != policy.HistoryWindow {
-			t.Fatalf("max sync lag = %d, want %d", got, policy.HistoryWindow)
-		}
-	})
 
 	t.Run("nil config is conservative", func(t *testing.T) {
 		if got := domainStatePrunerMaxSyncLag(nil, policy); got != policy.HistoryWindow {
@@ -703,11 +676,11 @@ func TestEnsureHistoryPruneModeLockedWritesInitialMode(t *testing.T) {
 
 func TestEnsureHistoryPruneModeLockedAllowsSameMode(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
-	if err := rawdb.WriteHistoryPruneMode(db, params.HistoryModeSnap); err != nil {
+	if err := rawdb.WriteHistoryPruneMode(db, params.HistoryModeArchive); err != nil {
 		t.Fatalf("write prune mode: %v", err)
 	}
 
-	if err := ensureHistoryPruneModeLocked(db, params.HistoryModeSnap); err != nil {
+	if err := ensureHistoryPruneModeLocked(db, params.HistoryModeArchive); err != nil {
 		t.Fatalf("ensureHistoryPruneModeLocked same mode: %v", err)
 	}
 }
@@ -744,7 +717,7 @@ func TestEnsureHistoryPruneModeLockedAllowsArchiveColdHistoryPruneStages(t *test
 	}
 }
 
-func TestEnsureHistoryPruneModeLockedRejectsArchiveChainLookupPruneStage(t *testing.T) {
+func TestEnsureHistoryPruneModeLockedAllowsArchiveChainLookupPruneStage(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	if err := rawdb.WriteHistoryPruneMode(db, params.HistoryModeArchive); err != nil {
 		t.Fatalf("write prune mode: %v", err)
@@ -753,16 +726,15 @@ func TestEnsureHistoryPruneModeLockedRejectsArchiveChainLookupPruneStage(t *test
 		t.Fatalf("write chain lookup prune stage: %v", err)
 	}
 
-	err := ensureHistoryPruneModeLocked(db, params.HistoryModeArchive)
-	if err == nil || !strings.Contains(err.Error(), "archive-prune-stage") || !strings.Contains(err.Error(), string(rawdb.StageSnapshotChainLookupPrune)) {
-		t.Fatalf("archive chain lookup prune conflict error = %v", err)
+	if err := ensureHistoryPruneModeLocked(db, params.HistoryModeArchive); err != nil {
+		t.Fatalf("archive chain lookup prune stage rejected: %v", err)
 	}
 }
 
 func TestEnsureHistoryPruneModeLockedRejectsLegacyArchivePruneStageBeforePersist(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
-	if err := rawdb.WriteStageProgress(db, rawdb.StageSnapshotChainLookupPrune, 7); err != nil {
-		t.Fatalf("write chain lookup prune stage: %v", err)
+	if err := rawdb.WriteStageProgress(db, rawdb.StageSnapshotChainFreezerTailPrune, 7); err != nil {
+		t.Fatalf("write chain freezer tail prune stage: %v", err)
 	}
 
 	err := ensureHistoryPruneModeLocked(db, params.HistoryModeArchive)
@@ -826,7 +798,6 @@ func TestEnsureHistoryPruneModeLockedBlockExpiryStageCompatibility(t *testing.T)
 		wantKind string
 	}{
 		{mode: params.HistoryModeBlocks, wantKind: "block-expiry-mode-mismatch"},
-		{mode: params.HistoryModeSnap, wantKind: "block-expiry-mode-mismatch"},
 		{mode: params.HistoryModeArchive, wantKind: "archive-prune-stage"},
 	} {
 		t.Run("reject_"+tc.mode, func(t *testing.T) {
@@ -887,8 +858,8 @@ func TestApplyHistoryConfig_FineGrainedPruneDistances(t *testing.T) {
 		t.Fatalf("expected TAPOS floor error for --prune.distance.blocks=65535, got %v", err)
 	}
 
-	// 3. Reject --prune.distance.blocks on complete-block modes (blocks, snap, archive).
-	for _, mode := range []string{params.HistoryModeBlocks, params.HistoryModeSnap, params.HistoryModeArchive} {
+	// 3. Reject --prune.distance.blocks on complete-block modes (blocks, archive).
+	for _, mode := range []string{params.HistoryModeBlocks, params.HistoryModeArchive} {
 		ctxMode := makeHistoryFlagSet(t, []string{
 			"--prune.mode", mode,
 			"--prune.distance.blocks", "131072",
@@ -954,7 +925,7 @@ func TestApplyHistoryConfig_ColdModesEnforceMinHistoryPruneWindow(t *testing.T) 
 		minWindow = domainStateReorgWindow
 	}
 
-	for _, mode := range []string{params.HistoryModeSnap, params.HistoryModeArchive} {
+	for _, mode := range []string{params.HistoryModeArchive} {
 		t.Run(mode+"/reject-cli-1", func(t *testing.T) {
 			ctx := makeHistoryFlagSet(t, []string{"--prune.mode", mode, "--prune.distance.history", "1"})
 			err := applyHistoryConfig(ctx, &params.ChainConfig{})

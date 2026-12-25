@@ -48,7 +48,7 @@ func TestPrunerHistoryRangeQueueWiringAndAdmission(t *testing.T) {
 				source = chain.historyRangePruneTestChain
 			}
 			ns := "test/pruner/history-range-queue/" + name + "/"
-			p := NewPruner(source, PrunerConfig{Policy: SnapPolicy(2, 1), SnapshotDir: dir,
+			p := NewPruner(source, PrunerConfig{Policy: ArchiveColdPolicy(2, 1), SnapshotDir: dir,
 				HistoryRangePrune: name != "missing-range-opt-in", HistoryRangeQueue: name != "default", MetricsNamespace: ns})
 			_, err = p.PrunePass()
 			invalid := name == "missing-queued-source" || name == "missing-range-opt-in"

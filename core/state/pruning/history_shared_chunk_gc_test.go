@@ -228,7 +228,7 @@ func newSharedGCWorkerBuckets(t *testing.T, buckets uint64) (Worker, ethdb.KeyVa
 	if err := snapshots.PublishManifest(dir, snapshots.NewManifest(first*10, last*10+2, refs)); err != nil {
 		t.Fatal(err)
 	}
-	return Worker{DB: db, Policy: SnapPolicy(2, 1), SnapshotDir: dir, HistorySharedChunkGC: true, historyChunkGC: &historyChunkGCState{}}, db
+	return Worker{DB: db, Policy: ArchiveColdPolicy(2, 1), SnapshotDir: dir, HistorySharedChunkGC: true, historyChunkGC: &historyChunkGCState{}}, db
 }
 
 func TestWorkerSharedChunkGCAfterFlushAndBusyRetry(t *testing.T) {
@@ -345,7 +345,7 @@ func TestWorkerSharedChunkGCRequiresLiveSafetyConfiguration(t *testing.T) {
 	defer db.Close()
 	for _, worker := range []Worker{
 		{DB: db, Policy: FullPolicy(2, 1), HistorySharedChunkGC: true},
-		{DB: db, Policy: SnapPolicy(2, 1), SnapshotDir: t.TempDir(), HistorySharedChunkGC: true},
+		{DB: db, Policy: ArchiveColdPolicy(2, 1), SnapshotDir: t.TempDir(), HistorySharedChunkGC: true},
 	} {
 		if _, err := worker.PruneTo(2050); err == nil {
 			t.Fatal("accepted missing live GC proof")

@@ -131,7 +131,6 @@ func TestAdvanceStateHistoryIndexStageExpiredOnlyRejectsSnapArchiveAndShortBlock
 		histWin  uint64
 		blockWin uint64
 	}{
-		{name: "snap", mode: params.HistoryModeSnap, histWin: 4},
 		{name: "archive", mode: params.HistoryModeArchive, histWin: 4},
 		{name: "block_window_shorter_than_history", mode: params.HistoryModeMinimal, histWin: 8, blockWin: 4},
 	} {
