@@ -171,7 +171,7 @@ func TestNET02_PbftCommitCacheProtectionDedupAndRateLimit(t *testing.T) {
 
 	// 5) Legitimate 27-SR PBFT burst + 100-block+1-SRL and 3x101 batch delivery
 	// through handleProtocolMessage actually populate blockCache/srlCache, while
-	// floods exceeding the 200/s (0x34) and 320/s (0x14) burst are throttled.
+	// floods exceeding the 500/s (0x34) and 1000/s (0x14) burst are throttled.
 	th := NewTronHandler(pbc, txpool.New(), nil)
 	t.Cleanup(func() { th.Stop() })
 	th.pbftHandler = ph
@@ -237,7 +237,7 @@ func TestNET02_PbftCommitCacheProtectionDedupAndRateLimit(t *testing.T) {
 	}
 
 	// 5b) 3x101 (303-msg) burst on a fresh peer (200 blocks retained in blockCache + 3 SRL epochs)
-	// must pass without a single rate-limit drop, while flooding beyond 320 throttles cleanly.
+	// must pass without a single rate-limit drop, while flooding beyond 1000 throttles cleanly.
 	// Prebuild all payloads before entering the synctest bubble.
 	burstPayloads := make([][]byte, 0, 303)
 	for batch := int64(0); batch < 3; batch++ {
@@ -253,7 +253,7 @@ func TestNET02_PbftCommitCacheProtectionDedupAndRateLimit(t *testing.T) {
 		srlP, _ := buildCommitResultWithData(t, srKeys[:1], ep, ep, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_SRL, []byte{byte(batch + 1)})
 		burstPayloads = append(burstPayloads, srlP)
 	}
-	floodPayloads := make([][]byte, 120)
+	floodPayloads := make([][]byte, 800)
 	for i := range floodPayloads {
 		payload, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{forgedKey}, int64(400+i), 100_000_000, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, make([]byte, 32))
 		floodPayloads[i] = payload
@@ -274,7 +274,7 @@ func TestNET02_PbftCommitCacheProtectionDedupAndRateLimit(t *testing.T) {
 	}
 	wantP2PMsg := actualP2POwns(p2p.MsgPbftMsg)
 	wantP2PCommit := actualP2POwns(p2p.MsgPbftCommitMsg)
-	msgFloodPayloads := make([][]byte, 280)
+	msgFloodPayloads := make([][]byte, 580)
 	for i := range msgFloodPayloads {
 		msgFloodPayloads[i] = makePbftPayloadWithData(t, forgedKey, int64(10+i), corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, blkID.Hash[:])
 	}
@@ -322,20 +322,20 @@ func TestNET02_PbftCommitCacheProtectionDedupAndRateLimit(t *testing.T) {
 			t.Fatalf("after 3x101 burst: blockCache=%d srlCache=%d, want %d and 3", gotBurstBlocks, gotBurstSRL, pbftCommitCacheMaxSize)
 		}
 
-		// Drain remaining 17 permits to reach 320, then 103 more flood packets -> exact 103 drops
+		// Drain remaining 697 permits to reach 1000, then 103 more flood packets -> exact 103 drops
 		// under the shared frozen virtual clock (or > 0 if p2p.RateLimiter owns 0x14 with a different rate).
 		for _, payload := range floodPayloads {
 			bubbleTH.handleProtocolMessage(burstPeer, p2p.MsgPbftCommitMsg, payload)
 		}
 		if !wantP2PCommit {
 			if drops := burstPS.rateLimitDrops.Load(); drops != 103 {
-				t.Fatalf("0x14 flood under synctest frozen clock dropped %d packets, want exact 103 (303+120-320)", drops)
+				t.Fatalf("0x14 flood under synctest frozen clock dropped %d packets, want exact 103 (303+800-1000)", drops)
 			}
 		} else if drops := burstPS.rateLimitDrops.Load(); drops == 0 {
 			t.Fatal("0x14 flood beyond p2p.RateLimiter burst under synctest suffered 0 drops, want > 0")
 		}
 
-		// 5c) 0x34 flood beyond 200 burst throttles deterministically under synctest frozen clock.
+		// 5c) 0x34 flood beyond 500 burst throttles deterministically under synctest frozen clock.
 		c1d, c2d := stdnet.Pipe()
 		defer c1d.Close()
 		defer c2d.Close()
@@ -350,7 +350,7 @@ func TestNET02_PbftCommitCacheProtectionDedupAndRateLimit(t *testing.T) {
 		}
 		if !wantP2PMsg {
 			if drops := msgFloodPS.rateLimitDrops.Load(); drops != 80 {
-				t.Fatalf("0x34 flood under synctest frozen clock dropped %d packets, want exact 80 (280-200)", drops)
+				t.Fatalf("0x34 flood under synctest frozen clock dropped %d packets, want exact 80 (580-500)", drops)
 			}
 		} else if drops := msgFloodPS.rateLimitDrops.Load(); drops == 0 {
 			t.Fatal("0x34 flood beyond p2p.RateLimiter burst under synctest suffered 0 drops, want > 0")
@@ -363,26 +363,26 @@ func TestNET02_PbftCommitCacheProtectionDedupAndRateLimit(t *testing.T) {
 	fixedClock := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	var exactLim peerPbftLimiter
 	var allowedCommit, droppedCommit int
-	for range 360 {
+	for range 1040 {
 		if exactLim.allow(p2p.MsgPbftCommitMsg, fixedClock) {
 			allowedCommit++
 		} else {
 			droppedCommit++
 		}
 	}
-	if allowedCommit != 320 || droppedCommit != 40 {
-		t.Fatalf("deterministic 0x14 burst: allowed=%d dropped=%d, want 320 and 40", allowedCommit, droppedCommit)
+	if allowedCommit != 1000 || droppedCommit != 40 {
+		t.Fatalf("deterministic 0x14 burst: allowed=%d dropped=%d, want 1000 and 40", allowedCommit, droppedCommit)
 	}
 	var allowedMsg, droppedMsg int
-	for range 240 {
+	for range 540 {
 		if exactLim.allow(p2p.MsgPbftMsg, fixedClock) {
 			allowedMsg++
 		} else {
 			droppedMsg++
 		}
 	}
-	if allowedMsg != 200 || droppedMsg != 40 {
-		t.Fatalf("deterministic 0x34 burst: allowed=%d dropped=%d, want 200 and 40", allowedMsg, droppedMsg)
+	if allowedMsg != 500 || droppedMsg != 40 {
+		t.Fatalf("deterministic 0x34 burst: allowed=%d dropped=%d, want 500 and 40", allowedMsg, droppedMsg)
 	}
 
 	var lim peerPbftLimiter
@@ -1233,8 +1233,8 @@ func TestNET28_PostQuorumLateVotesAndForkSwitchStaleReplay(t *testing.T) {
 	}
 
 	h.smMu.Lock()
-	pareCacheLen := len(h.pareMsgCache)
-	commitCacheLen := len(h.commitMsgCache)
+	pareCacheLen := h.pareMsgCache.len()
+	commitCacheLen := h.commitMsgCache.len()
 	h.smMu.Unlock()
 	if pareCacheLen != 0 || commitCacheLen != 0 {
 		t.Fatalf("late 20th..27th SR votes polluted caches: pareMsgCache=%d commitMsgCache=%d", pareCacheLen, commitCacheLen)
@@ -1285,7 +1285,7 @@ func TestNET28_PostQuorumLateVotesAndForkSwitchStaleReplay(t *testing.T) {
 		t.Fatalf("superseded onPrePrepare emitted %d PREPARE(s) after fork switch, want 0", got)
 	}
 	rig.h.smMu.Lock()
-	pareAfterSwitch := len(rig.h.pareMsgCache)
+	pareAfterSwitch := rig.h.pareMsgCache.len()
 	pareVotesAfterSwitch := len(rig.h.pareVoteMap)
 	rig.h.smMu.Unlock()
 	if pareAfterSwitch != 0 || pareVotesAfterSwitch != 0 {
@@ -1347,7 +1347,7 @@ func TestNET28_PostQuorumLateVotesAndForkSwitchStaleReplay(t *testing.T) {
 		t.Fatalf("superseded onPrepare emitted %d COMMIT(s) after fork switch, want 0", got)
 	}
 	rig2.h.smMu.Lock()
-	commitCacheAfterSwitch := len(rig2.h.commitMsgCache)
+	commitCacheAfterSwitch := rig2.h.commitMsgCache.len()
 	commitVotesAfterSwitch := len(rig2.h.commitVoteMap)
 	rig2.h.smMu.Unlock()
 	if commitCacheAfterSwitch != 0 || commitVotesAfterSwitch != 0 {
@@ -1469,7 +1469,7 @@ func TestNET28_PostQuorumLateVotesAndForkSwitchStaleReplay(t *testing.T) {
 		t.Fatalf("superseded self-dispatch polluted h.dedup: prep=%v commit=%v", prepDedupSet, commitDedupSet)
 	}
 	rig3.h.smMu.Lock()
-	staleVotes := len(rig3.h.pareVoteMap) + len(rig3.h.commitVoteMap) + len(rig3.h.pareMsgCache) + len(rig3.h.commitMsgCache)
+	staleVotes := len(rig3.h.pareVoteMap) + len(rig3.h.commitVoteMap) + rig3.h.pareMsgCache.len() + rig3.h.commitMsgCache.len()
 	rig3.h.smMu.Unlock()
 	if staleVotes != 0 {
 		t.Fatalf("superseded already-queued self-dispatch polluted handler state: votes+cache=%d, want 0", staleVotes)

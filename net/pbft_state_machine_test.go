@@ -267,7 +267,7 @@ func TestPbft_DropNonSrSigner(t *testing.T) {
 
 	// Non-SR PREPARE was rejected — cache must be empty.
 	rig.h.smMu.Lock()
-	cacheCount := len(rig.h.pareMsgCache)
+	cacheCount := rig.h.pareMsgCache.len()
 	rig.h.smMu.Unlock()
 	if cacheCount != 0 {
 		t.Errorf("non-SR PREPARE was cached (count=%d, should be dropped)", cacheCount)

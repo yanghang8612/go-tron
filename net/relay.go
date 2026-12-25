@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	defaultMaxFastForwardNum       = 3
+	defaultMaxFastForwardNum       = 4
 	maxFastForwardPeersPerAddress  = 5
 	fastForwardHelloWindow         = 5 * time.Minute
 	fastForwardReplayCacheMax      = 100
@@ -481,7 +481,7 @@ func (r *RelayService) CheckHelloMessage(hello *corepb.HelloMessage, peer *p2p.P
 	if r.countPeersByWitness(addr) >= maxFastForwardPeersPerAddress {
 		return tcommon.Address{}, false
 	}
-	if len(hello.Signature) != 65 {
+	if !core.ValidateTxSignatureLength(hello.Signature) {
 		return tcommon.Address{}, false
 	}
 	nowMs := time.Now().UnixMilli()
@@ -500,16 +500,11 @@ func (r *RelayService) CheckHelloMessage(hello *corepb.HelloMessage, peer *p2p.P
 	var tsBuf [8]byte
 	binary.BigEndian.PutUint64(tsBuf[:], uint64(hello.Timestamp))
 	digest := sha256.Sum256(tsBuf[:])
-	var norm [65]byte
-	copy(norm[:], hello.Signature)
-	switch norm[64] {
-	case 0, 1:
-	case 27, 28:
-		norm[64] -= 27
-	default:
+	recSig, err := types.SignatureForRecovery(hello.Signature)
+	if err != nil {
 		return tcommon.Address{}, false
 	}
-	sigAddr, err := crypto.SigToAddressStrict(digest[:], norm[:])
+	sigAddr, err := crypto.SigToAddressStrictJava(digest[:], recSig)
 	if err != nil {
 		return tcommon.Address{}, false
 	}

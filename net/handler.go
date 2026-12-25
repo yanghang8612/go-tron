@@ -71,7 +71,7 @@ func (b *pbftTokenBucket) allow(now time.Time) bool {
 }
 
 // peerPbftLimiter enforces the NET-02 PBFT per-peer token buckets
-// (MsgPbftMsg=200/s burst 200, MsgPbftCommitMsg=320/s burst 320) when the
+// (MsgPbftMsg=500/s burst 500, MsgPbftCommitMsg=1000/s burst 1000) when the
 // underlying p2p.RateLimiter does not register those message codes yet.
 type peerPbftLimiter struct {
 	mu        sync.Mutex
@@ -327,8 +327,8 @@ const (
 	syncTimeoutCooldown1           = 30 * time.Second
 	syncTimeoutCooldown2           = 2 * time.Minute
 	syncTimeoutCooldownMax         = 10 * time.Minute
-	pbftMsgRatePerSec              = 200.0
-	pbftCommitMsgRatePerSec        = 320.0
+	pbftMsgRatePerSec              = 500.0
+	pbftCommitMsgRatePerSec        = 1000.0
 	syncTimeoutDisconnectThreshold = 2
 	liveTipHelloSyncGrace          = 15 * time.Second
 	inFlightNextBlockSyncGrace     = 1500 * time.Millisecond
@@ -1600,6 +1600,9 @@ func (h *TronHandler) SetServer(srv *p2p.Server) {
 func (h *TronHandler) SetSyncService(ss *SyncService) {
 	h.syncService = ss
 	h.pbftHandler.sync = ss
+	if h.pbftDataSync != nil {
+		h.pbftDataSync.SetSyncService(ss)
+	}
 }
 
 // SetRelayService attaches the optional SR Fast-Forward relay service.
@@ -2359,22 +2362,15 @@ func (h *TronHandler) logTxQueueDrop(reason string, hash tcommon.Hash) {
 	log.Debug("Drop incoming tx: validation queue saturated", "reason", reason, "hash", hash)
 }
 
+// isTxPoisoningError identifies stateless structural transaction errors matching
+// java-tron TronNetDelegate.java:320-339 (`BAD_TRX`). Head-state-dependent
+// signature/permission/weight failures (e.g. during an AccountPermissionUpdate
+// 1-block lag between Java and Go SRs) must NOT disconnect or ban honest peers.
 func isTxPoisoningError(err error) bool {
 	return errors.Is(err, core.ErrNoContract) ||
 		errors.Is(err, core.ErrContractSizeNotEqualToOne) ||
-		errors.Is(err, core.ErrTransactionHasAuths) ||
-		errors.Is(err, core.ErrTransactionTooLarge) ||
 		errors.Is(err, core.ErrMissingOwnerAddress) ||
-		errors.Is(err, core.ErrNoSignature) ||
-		errors.Is(err, core.ErrTooManySignatures) ||
-		errors.Is(err, core.ErrInvalidTxSignature) ||
 		errors.Is(err, core.ErrInvalidTxSignatureLength) ||
-		errors.Is(err, core.ErrDuplicateSignature) ||
-		errors.Is(err, core.ErrUnauthorizedSigner) ||
-		errors.Is(err, core.ErrInsufficientWeight) ||
-		errors.Is(err, core.ErrPermissionNotFound) ||
-		errors.Is(err, core.ErrPermissionForbidsType) ||
-		errors.Is(err, core.ErrSignatureWeightOverflow) ||
 		errors.Is(err, core.ErrShieldedUnexpectedSignature)
 }
 
@@ -4312,6 +4308,7 @@ func (h *TronHandler) buildHello() *corepb.HelloMessage {
 		Timestamp:      time.Now().UnixMilli(),
 		CodeVersion:    []byte(tronCodeVersion),
 		LowestBlockNum: int64(h.chain.LowestBlockNum()),
+		NodeType:       0, // FullNode (matching java-tron HelloMessage.java:65)
 		GenesisBlockId: &corepb.HelloMessage_BlockId{
 			Hash:   genesisID.Hash[:],
 			Number: int64(genesisID.Num),
@@ -4437,12 +4434,22 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 		h.disconnectPeer(peer, corepb.ReasonCode_LIGHT_NODE_SYNC_FAIL)
 		return
 	}
-	// Match java-tron HandshakeService.java:99-112: compare peer's SolidBlockId
-	// against our LOCAL SOLIDIFIED height (not unsolidified localHead) so a
-	// transient minority fork does not falsely reject honest majority SRs as FORKED.
+	// Match java-tron HandshakeService.java:89-101: compare peer's SolidBlockId
+	// against our LOCAL SOLIDIFIED height. When our local chain cannot find
+	// peer.SolidBlockId on the main chain, disconnect FORKED if lowest <=
+	// peerSolidNum, otherwise LIGHT_NODE_SYNC_FAIL (pruned node below lowest).
 	if hello.SolidBlockId != nil && hello.SolidBlockId.Number > 0 && uint64(hello.SolidBlockId.Number) <= localSolid {
-		if solid, ok := h.chain.BlockIDByNumber(uint64(hello.SolidBlockId.Number)); ok &&
-			solid.Hash != tcommon.BytesToHash(hello.SolidBlockId.Hash) {
+		peerSolidNum := uint64(hello.SolidBlockId.Number)
+		solid, ok := h.chain.BlockIDByNumber(peerSolidNum)
+		if !ok || solid.Hash != tcommon.BytesToHash(hello.SolidBlockId.Hash) {
+			localLowest := h.chain.LowestBlockNum()
+			if !ok && localLowest > 0 && peerSolidNum < localLowest {
+				if h.server != nil {
+					h.server.ForgetApplicationPeer(peer, hello.From)
+				}
+				h.disconnectPeer(peer, corepb.ReasonCode_LIGHT_NODE_SYNC_FAIL)
+				return
+			}
 			h.markPeerBadForPeer(peer)
 			h.disconnectPeer(peer, corepb.ReasonCode_FORKED)
 			return
@@ -4712,7 +4719,7 @@ func (h *TronHandler) shouldStartHelloSync(peer *p2p.Peer, peerHead, localHead u
 	h.mu.RLock()
 	otherAdvPeers := 0
 	for id, ps := range h.peers {
-		if ps == nil || ps.connState != peerStateHandshaked || ps.needSyncFromUs {
+		if ps == nil || ps.connState != peerStateHandshaked || ps.needSyncFromUs || ps.peerSawUsBehind {
 			continue
 		}
 		if peer != nil && id == peer.ID() {
@@ -5126,7 +5133,7 @@ func (h *TronHandler) handleFetchInvData(peer *p2p.Peer, ps *peerState, payload 
 					return false
 				}
 				bid, ok := h.chain.BlockIDByNumber(blockNum)
-				if !ok || bid.Hash != hash {
+				if (!ok || bid.Hash != hash) && h.chain.GetBlockFromKhaosDB(hash) == nil {
 					h.disconnectPeer(peer, corepb.ReasonCode_SYNC_FAIL)
 					return false
 				}
@@ -5155,8 +5162,13 @@ func (h *TronHandler) handleFetchInvData(peer *p2p.Peer, ps *peerState, payload 
 				blockNum := binary.BigEndian.Uint64(id[:8])
 				block, reusable := h.readSyncBlockReusable(blockNum)
 				if block == nil || block.Hash() != hash {
-					h.disconnectPeer(peer, corepb.ReasonCode_SYNC_FAIL)
-					return false
+					if kb := h.chain.GetBlockFromKhaosDB(hash); kb != nil {
+						block = kb
+						reusable = false
+					} else {
+						h.disconnectPeer(peer, corepb.ReasonCode_SYNC_FAIL)
+						return false
+					}
 				}
 				if pbftAllowed {
 					h.sendPbftCommitMessage(peer, ps, block)
@@ -5485,6 +5497,16 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) bool {
 		}
 	}
 
+	// Verify witness signature BEFORE updating peer headNum, relaying, or
+	// inserting (matching java-tron TronNetDelegate.validAdvBlock ->
+	// BlockMsgHandler.java:150-171) so invalid-signature headers never poison
+	// peer head tracking or get relayed.
+	if err := h.chain.VerifyAdvBlockSignature(block); err != nil {
+		log.Warn("Invalid advertised block signature", "number", block.Number(), "peer", peer.ID(), "err", err)
+		h.disconnectPeer(peer, corepb.ReasonCode_BAD_BLOCK)
+		return false
+	}
+
 	now = time.Now()
 	if ps != nil {
 		ps.recordBlockActivity(now)
@@ -5534,6 +5556,20 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) bool {
 		prevHeadNum = prev.Number()
 		prevHeadHash = prev.Hash()
 	}
+	// Mirror java-tron BlockMsgHandler.java:168-171: once the advertised block
+	// is signature-verified and its parent is known (and height >= head),
+	// broadcast immediately BEFORE InsertBlockTimed triggers PBFT PREPARE hooks
+	// so maintenance blocks reach java-tron peers ahead of new-SR PBFT votes.
+	preBroadcasted := false
+	parentKnown := h.chain.GetBlockByHash(block.ParentHash()) != nil || h.chain.HasBlockInKhaosDB(block.ParentHash())
+	if parentKnown && block.Number() >= prevHeadNum {
+		preBroadcasted = true
+		if h.relay != nil && h.relay.IsFastForward() {
+			h.relay.BroadcastBlock(block)
+		} else if h.broadcaster != nil {
+			h.broadcaster.BroadcastBlockFromImmediate(block, peer)
+		}
+	}
 	insertStart := time.Now()
 	insertElapsed, err := h.chain.InsertBlockTimed(block)
 	if err != nil {
@@ -5554,6 +5590,10 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) bool {
 			return true
 		}
 		log.Warn("Block insert failed", "number", block.Number(), "peer", peer.ID(), "err", err)
+		if isPeerBlockValidationError(err) {
+			h.disconnectPeer(peer, corepb.ReasonCode_BAD_BLOCK)
+			return false
+		}
 		return true
 	}
 	insertDone := time.Now()
@@ -5578,11 +5618,13 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) bool {
 		h.cheatDetector.CheckBlock(block)
 	}
 
-	// Relay to fast-forward SR peers when fastForward is enabled, or adv-gossip otherwise.
-	if h.relay != nil && h.relay.IsFastForward() {
-		h.relay.BroadcastBlock(block)
-	} else if h.broadcaster != nil {
-		h.broadcaster.BroadcastBlockFrom(block, peer)
+	// Relay if not already pre-broadcast above (e.g. parent arrived concurrently).
+	if !preBroadcasted {
+		if h.relay != nil && h.relay.IsFastForward() {
+			h.relay.BroadcastBlock(block)
+		} else if h.broadcaster != nil {
+			h.broadcaster.BroadcastBlockFromImmediate(block, peer)
+		}
 	}
 	return true
 }
@@ -5652,12 +5694,25 @@ func (h *TronHandler) handleTrxs(peer *p2p.Peer, payload []byte) bool {
 		if pbTx.GetRawData() == nil || len(pbTx.GetRawData().GetContract()) != 1 {
 			return rejectBatch(fmt.Errorf("transaction contract size must be 1"))
 		}
+		// Match java-tron TransactionsMsgHandler.java:105-119: skip individual
+		// transactions carrying raw_data.auths or exceeding maxTransactionSize
+		// instead of rejecting the entire batch with BAD_PROTOCOL.
 		if len(pbTx.GetRawData().GetAuths()) > 0 {
-			return rejectBatch(core.ErrTransactionHasAuths)
+			skipID := types.NewTransactionFromPB(pbTx).Hash()
+			h.clearAdvFetching(skipID)
+			if ps != nil {
+				ps.clearAdvRequest(skipID)
+			}
+			continue
 		}
 		txSize := proto.Size(pbTx)
 		if txSize > maxTransactionSize {
-			return rejectBatch(fmt.Errorf("transaction size %d exceeds max %d", txSize, maxTransactionSize))
+			skipID := types.NewTransactionFromPB(pbTx).Hash()
+			h.clearAdvFetching(skipID)
+			if ps != nil {
+				ps.clearAdvRequest(skipID)
+			}
+			continue
 		}
 		for _, sig := range pbTx.GetSignature() {
 			if len(sig) == 0 {

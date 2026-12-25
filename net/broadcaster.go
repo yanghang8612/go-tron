@@ -203,6 +203,32 @@ func (bs *BroadcastService) BroadcastBlock(block *types.Block) {
 	}
 }
 
+// BroadcastBlockImmediate queues a block produced locally and flushes it
+// synchronously onto peer channels before returning. Used from Producer.OnSigned
+// (mirroring java-tron BlockHandleImpl.java:51-53) so maintenance blocks hit
+// the wire ahead of any PBFT PREPARE emitted during insertBlockLocked.
+func (bs *BroadcastService) BroadcastBlockImmediate(block *types.Block) {
+	if bs == nil || block == nil {
+		return
+	}
+	bs.cacheBlock(block)
+	if bs.enqueue(corepb.Inventory_BLOCK, block.Hash(), nil) {
+		bs.flush()
+	}
+}
+
+// BroadcastBlockFromImmediate queues a relayed block and flushes it
+// synchronously onto peer channels before returning.
+func (bs *BroadcastService) BroadcastBlockFromImmediate(block *types.Block, origin *p2p.Peer) {
+	if bs == nil || block == nil {
+		return
+	}
+	bs.cacheBlock(block)
+	if bs.enqueue(corepb.Inventory_BLOCK, block.Hash(), origin) {
+		bs.flush()
+	}
+}
+
 // BroadcastBlockFrom queues a relayed block, excluding the originating peer.
 func (bs *BroadcastService) BroadcastBlockFrom(block *types.Block, origin *p2p.Peer) {
 	if bs == nil || block == nil {
@@ -452,10 +478,6 @@ func (bs *BroadcastService) flush() {
 		bs.mu.Unlock()
 		return
 	}
-	blocks := bs.toSpreadBlocks
-	txs := bs.toSpreadTxs
-	bs.toSpreadBlocks = nil
-	bs.toSpreadTxs = nil
 	getPeers := bs.getPeers
 	onSpread := bs.onSpread
 	onSpreadRollback := bs.onSpreadRollback
@@ -468,8 +490,34 @@ func (bs *BroadcastService) flush() {
 	}
 	peers := getPeers()
 	if len(peers) == 0 {
+		// Mirror java-tron AdvService.java:378-400: when no synced peers are
+		// currently connected (e.g. startup or partition heal), keep queued
+		// items intact until a peer connects or block TTL expires.
+		now := bs.now()
+		bs.mu.Lock()
+		if len(bs.toSpreadBlocks) > 0 {
+			live := bs.toSpreadBlocks[:0]
+			for _, item := range bs.toSpreadBlocks {
+				if now.Sub(item.addedAt) <= blockProducedInterval {
+					live = append(live, item)
+				}
+			}
+			bs.toSpreadBlocks = live
+		}
+		bs.mu.Unlock()
 		return
 	}
+
+	bs.mu.Lock()
+	if len(bs.toSpreadBlocks) == 0 && len(bs.toSpreadTxs) == 0 {
+		bs.mu.Unlock()
+		return
+	}
+	blocks := bs.toSpreadBlocks
+	txs := bs.toSpreadTxs
+	bs.toSpreadBlocks = nil
+	bs.toSpreadTxs = nil
+	bs.mu.Unlock()
 
 	now := bs.now()
 	if len(blocks) > 0 {

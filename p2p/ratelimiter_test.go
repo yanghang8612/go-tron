@@ -96,59 +96,59 @@ func TestRateLimiter_PbftMsgAndCommitLimits(t *testing.T) {
 	rl.buckets[MsgPbftCommitMsg].lastTick = base
 	rl.mu.Unlock()
 
-	// MsgPbftMsg (0x34): 200/s burst accommodates a full 27-SR × 2-phase consensus burst
-	// with ample headroom for relays, then throttles floods.
-	for i := 0; i < 200; i++ {
+	// MsgPbftMsg (0x34): 500/s burst accommodates multi-SR + maintenance-boundary
+	// consensus bursts without dropping votes while throttling floods.
+	for i := 0; i < 500; i++ {
 		if !rl.allowAt(MsgPbftMsg, base) {
-			t.Fatalf("MsgPbftMsg: attempt %d should be allowed within 200/s burst", i+1)
+			t.Fatalf("MsgPbftMsg: attempt %d should be allowed within 500/s burst", i+1)
 		}
 	}
 	if rl.allowAt(MsgPbftMsg, base) {
-		t.Fatal("MsgPbftMsg: 201st attempt in immediate burst should be throttled")
+		t.Fatal("MsgPbftMsg: 501st attempt in immediate burst should be throttled")
 	}
 	// Out-of-order earlier timestamp must not refill.
 	if rl.allowAt(MsgPbftMsg, base.Add(-100*time.Millisecond)) {
 		t.Fatal("MsgPbftMsg: backward timestamp must not refill tokens")
 	}
-	// Deterministic refill: 50ms @ 200/s = 10 tokens.
+	// Deterministic refill: 50ms @ 500/s = 25 tokens.
 	t1 := base.Add(50 * time.Millisecond)
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 25; i++ {
 		if !rl.allowAt(MsgPbftMsg, t1) {
-			t.Fatalf("MsgPbftMsg: refilled token %d should be allowed after 50ms @ 200/s", i+1)
+			t.Fatalf("MsgPbftMsg: refilled token %d should be allowed after 50ms @ 500/s", i+1)
 		}
 	}
 	if rl.allowAt(MsgPbftMsg, t1) {
-		t.Fatal("MsgPbftMsg: 11th attempt after 50ms @ 200/s should be throttled")
+		t.Fatal("MsgPbftMsg: 26th attempt after 50ms @ 500/s should be throttled")
 	}
 
-	// MsgPbftCommitMsg (0x14): rate 320/s, burst 320 sustains 3× (100-block + 1-SRL)
-	// = 303 msgs/s across consecutive seconds without drops, while throttling floods.
-	for i := 0; i < 320; i++ {
+	// MsgPbftCommitMsg (0x14): rate 1000/s, burst 1000 prevents silently dropping
+	// historical 0x14 SRL/BLOCK commit proofs during rapid sync bursts.
+	for i := 0; i < 1000; i++ {
 		if !rl.allowAt(MsgPbftCommitMsg, base) {
-			t.Fatalf("MsgPbftCommitMsg: attempt %d should be allowed within 320 burst", i+1)
+			t.Fatalf("MsgPbftCommitMsg: attempt %d should be allowed within 1000 burst", i+1)
 		}
 	}
 	if rl.allowAt(MsgPbftCommitMsg, base) {
-		t.Fatal("MsgPbftCommitMsg: 321st attempt in immediate burst should be throttled")
+		t.Fatal("MsgPbftCommitMsg: 1001st attempt in immediate burst should be throttled")
 	}
-	// Deterministic refill: 100ms @ 320/s = 32 tokens; 2s clamps at burst=320.
+	// Deterministic refill: 100ms @ 1000/s = 100 tokens.
 	t2 := base.Add(100 * time.Millisecond)
-	for i := 0; i < 32; i++ {
+	for i := 0; i < 100; i++ {
 		if !rl.allowAt(MsgPbftCommitMsg, t2) {
-			t.Fatalf("MsgPbftCommitMsg: refilled token %d should be allowed after 100ms @ 320/s", i+1)
+			t.Fatalf("MsgPbftCommitMsg: refilled token %d should be allowed after 100ms @ 1000/s", i+1)
 		}
 	}
 	if rl.allowAt(MsgPbftCommitMsg, t2) {
-		t.Fatal("MsgPbftCommitMsg: 33rd attempt after 100ms @ 320/s should be throttled")
+		t.Fatal("MsgPbftCommitMsg: 101st attempt after 100ms @ 1000/s should be throttled")
 	}
 	t3 := t2.Add(2 * time.Second)
-	for i := 0; i < 320; i++ {
+	for i := 0; i < 1000; i++ {
 		if !rl.allowAt(MsgPbftCommitMsg, t3) {
 			t.Fatalf("MsgPbftCommitMsg: post-clamp token %d should be allowed", i+1)
 		}
 	}
 	if rl.allowAt(MsgPbftCommitMsg, t3) {
-		t.Fatal("MsgPbftCommitMsg: tokens must clamp at burst=320")
+		t.Fatal("MsgPbftCommitMsg: tokens must clamp at burst=1000")
 	}
 
 	// Sustained multi-second contract: 20 consecutive seconds of 3×101 = 303 msgs/s

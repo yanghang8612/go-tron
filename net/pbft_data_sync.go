@@ -25,15 +25,16 @@ const (
 	pbftCommitRawDedupTTL       = 30 * time.Second
 	pbftCommitRawDedupMaxSize   = 4096
 	pbftCommitBlockPastWindow   = 128
-	pbftCommitBlockFutureWindow = 2500
+	pbftCommitBlockFutureWindow = 20000
 	pbftCommitSRLMinSpanMs      = int64(pbftCommitBlockFutureWindow) * 3000
 )
 
 type commitCacheEntry struct {
-	result   *corepb.PBFTCommitResult
-	raw      *corepb.PBFTMessage_Raw
-	added    time.Time
-	verified bool
+	result       *corepb.PBFTCommitResult
+	raw          *corepb.PBFTMessage_Raw
+	added        time.Time
+	verified     bool
+	futureEpoch  bool // epoch > local next_maintenance_time at ingress; deferred to ProcessOnBlock
 }
 
 // PbftDataSyncHandler processes PBFT_COMMIT_MSG (0x14) messages: cache pre-
@@ -48,6 +49,7 @@ type PbftDataSyncHandler struct {
 
 	chain *core.BlockChain
 	db    ethdb.KeyValueStore
+	sync  *SyncService
 
 	// nowFunc allows deterministic time control in unit tests (defaults to time.Now).
 	nowFunc func() time.Time
@@ -196,7 +198,23 @@ func (h *PbftDataSyncHandler) inPlausibleWindow(dt corepb.PBFTMessage_DataType, 
 	}
 }
 
-// HandleCommitMsg handles an incoming PBFT_COMMIT_MSG (0x14).
+// SetSyncService wires the SyncService so HandleCommitMsg can recognize
+// active cross-maintenance sync bursts when admitting future-epoch 0x14 proofs.
+func (h *PbftDataSyncHandler) SetSyncService(ss *SyncService) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.sync = ss
+	h.mu.Unlock()
+}
+
+func (h *PbftDataSyncHandler) isSyncing() bool {
+	h.mu.Lock()
+	ss := h.sync
+	h.mu.Unlock()
+	return ss != nil && ss.IsSyncing()
+}
 func (h *PbftDataSyncHandler) HandleCommitMsg(peer *p2p.Peer, payload []byte) {
 	if !h.allowPBFT() {
 		return
@@ -263,12 +281,24 @@ func (h *PbftDataSyncHandler) HandleCommitMsg(peer *p2p.Peer, payload []byte) {
 		return
 	}
 
+	// Match java-tron PbftDataSyncHandler.java:54-93: when actively syncing
+	// across a maintenance boundary, defer signature verification of future-epoch
+	// commits to ProcessOnBlock without constraining them to the 32-slot
+	// unverified cap (while still never allowing unverified entries to evict
+	// verified entries). Outside active sync, forged future-epoch floods remain
+	// strictly bounded by pbftCommitUnverifiedMaxSize.
+	currentEpoch := int64(0)
+	if h.chain != nil {
+		currentEpoch = h.chain.BufferedDPInt64("next_maintenance_time")
+	}
+	isSyncFutureEpoch := currentEpoch > 0 && raw.GetEpoch() > currentEpoch && h.isSyncing()
+	verified := false
+	if !isSyncFutureEpoch {
+		verified = h.validPbftSign(result.GetData(), sigs, pbftWitnessSignersForEpoch(h.chain, h.db, raw.GetEpoch()))
+	}
 	h.recordRawDedup(payloadHash, now)
-	verified := h.validPbftSign(result.GetData(), sigs, pbftWitnessSignersForEpoch(h.chain, h.db, raw.GetEpoch()))
 
 	h.mu.Lock()
-	defer h.mu.Unlock()
-
 	targetMap := h.blockCache
 	if dt == corepb.PBFTMessage_SRL {
 		targetMap = h.srlCache
@@ -281,21 +311,23 @@ func (h *PbftDataSyncHandler) HandleCommitMsg(peer *p2p.Peer, payload []byte) {
 		exists = false
 	}
 	if exists && existing.verified && !verified {
+		h.mu.Unlock()
 		return
 	}
 	if !exists {
-		if !h.makeRoomNoLock(targetMap, verified, now) {
+		if !h.makeRoomNoLock(targetMap, verified, isSyncFutureEpoch, now) {
+			h.mu.Unlock()
 			return
 		}
-	} else if !existing.verified && !verified {
-		// Replacing an existing unverified key does not change unverified cardinality.
 	}
 	targetMap[key] = &commitCacheEntry{
-		result:   &result,
-		raw:      &raw,
-		added:    now,
-		verified: verified,
+		result:      &result,
+		raw:         &raw,
+		added:       now,
+		verified:    verified,
+		futureEpoch: isSyncFutureEpoch,
 	}
+	h.mu.Unlock()
 }
 
 // pbftBlockSignDataMatches checks whether commit is a valid BLOCK PBFTCommitResult
@@ -326,7 +358,7 @@ func (h *PbftDataSyncHandler) restoreCacheEntry(targetMap map[int64]*commitCache
 	if cur, exists := targetMap[key]; exists && now.Sub(cur.added) <= pbftCommitCacheTTL {
 		return
 	}
-	if !h.makeRoomNoLock(targetMap, entry.verified, now) {
+	if !h.makeRoomNoLock(targetMap, entry.verified, entry.futureEpoch, now) {
 		return
 	}
 	targetMap[key] = entry
@@ -455,38 +487,43 @@ func (h *PbftDataSyncHandler) allowPBFT() bool {
 	return allowPBFTWithSticky(h.chain, &h.pbftActive)
 }
 
-// makeRoomNoLock ensures a new entry can be inserted into m without letting
-// unverified entries evict verified entries or exceed pbftCommitUnverifiedMaxSize.
-// Returns false when an unverified entry cannot be admitted (cache full of verified entries).
-func (h *PbftDataSyncHandler) makeRoomNoLock(m map[int64]*commitCacheEntry, incomingVerified bool, now time.Time) bool {
+// makeRoomNoLock ensures a new entry can be inserted into m without ever
+// letting unverified or future-epoch entries evict verified entries. Non-sync
+// unverified entries remain capped at pbftCommitUnverifiedMaxSize (32), whereas
+// active-sync future-epoch commits may use remaining free capacity up to
+// pbftCommitCacheMaxSize (200) so cross-maintenance sync batches don't drop proofs.
+func (h *PbftDataSyncHandler) makeRoomNoLock(m map[int64]*commitCacheEntry, incomingVerified, incomingSyncFuture bool, now time.Time) bool {
 	if !incomingVerified {
-		unverifiedCount := 0
-		for _, e := range m {
-			if !e.verified {
-				unverifiedCount++
-			}
+		unverifiedCap := pbftCommitUnverifiedMaxSize
+		if incomingSyncFuture {
+			unverifiedCap = pbftCommitCacheMaxSize
 		}
-		if unverifiedCount >= pbftCommitUnverifiedMaxSize || len(m) >= pbftCommitCacheMaxSize {
+		countUnverified := func() (int, int64, bool) {
+			cnt := 0
+			var oldestKey int64
+			var oldestTime time.Time
+			hasOldest := false
+			for k, e := range m {
+				if !e.verified {
+					cnt++
+					if !hasOldest || e.added.Before(oldestTime) {
+						oldestKey = k
+						oldestTime = e.added
+						hasOldest = true
+					}
+				}
+			}
+			return cnt, oldestKey, hasOldest
+		}
+		unvCount, oldestUnvKey, hasOldestUnv := countUnverified()
+		if unvCount >= unverifiedCap || len(m) >= pbftCommitCacheMaxSize {
 			for k, e := range m {
 				if now.Sub(e.added) > pbftCommitCacheTTL {
 					delete(m, k)
 				}
 			}
-			unverifiedCount = 0
-			var oldestUnvKey int64
-			var oldestUnvTime time.Time
-			hasOldestUnv := false
-			for k, e := range m {
-				if !e.verified {
-					unverifiedCount++
-					if !hasOldestUnv || e.added.Before(oldestUnvTime) {
-						oldestUnvKey = k
-						oldestUnvTime = e.added
-						hasOldestUnv = true
-					}
-				}
-			}
-			if unverifiedCount >= pbftCommitUnverifiedMaxSize || len(m) >= pbftCommitCacheMaxSize {
+			unvCount, oldestUnvKey, hasOldestUnv = countUnverified()
+			if unvCount >= unverifiedCap || len(m) >= pbftCommitCacheMaxSize {
 				if !hasOldestUnv {
 					// Cache is full of verified entries; never evict verified for unverified.
 					return false

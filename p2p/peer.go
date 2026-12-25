@@ -864,17 +864,16 @@ func (p *Peer) writeLoop() {
 		select {
 		case msg = <-p.ctrlWriteCh:
 		default:
+			// Keep control frames highest priority, and select fairly between
+			// writeCh (block/INV gossip) and pbftWriteCh so PBFT PREPARE frames
+			// never strictly preempt freshly-queued maintenance blocks ahead of
+			// java-tron peers.
 			select {
 			case msg = <-p.ctrlWriteCh:
+			case msg = <-p.writeCh:
 			case msg = <-p.pbftWriteCh:
-			default:
-				select {
-				case msg = <-p.ctrlWriteCh:
-				case msg = <-p.pbftWriteCh:
-				case msg = <-p.writeCh:
-				case <-p.quit:
-					return
-				}
+			case <-p.quit:
+				return
 			}
 		}
 		releaseFrame := func() {

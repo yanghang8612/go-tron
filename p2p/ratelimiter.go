@@ -32,8 +32,8 @@ func NewRateLimiter() *RateLimiter {
 	rl.register(MsgSyncBlockChain, 3.0)
 	rl.register(MsgFetchInvData, 3.0)
 	rl.register(MsgDisconnect, 1.0)
-	rl.registerWithBurst(MsgPbftMsg, 200.0, 200.0)
-	rl.registerWithBurst(MsgPbftCommitMsg, 320.0, 320.0)
+	rl.registerWithBurst(MsgPbftMsg, 500.0, 500.0)
+	rl.registerWithBurst(MsgPbftCommitMsg, 1000.0, 1000.0)
 	return rl
 }
 

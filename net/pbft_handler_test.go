@@ -352,7 +352,7 @@ func TestPbftPrepareBeforePrePrepare(t *testing.T) {
 	}
 
 	h.smMu.Lock()
-	cacheLen := len(h.pareMsgCache)
+	cacheLen := h.pareMsgCache.len()
 	h.smMu.Unlock()
 	if cacheLen < 19 {
 		t.Errorf("expected >=19 cached PREPAREs before PREPREPARE, got %d", cacheLen)
@@ -833,9 +833,13 @@ func TestPbftAdversarialWireGuardsDedupForkSwitchAndDelegatedWitness(t *testing.
 		t.Fatal("expected replacement fork quorum to persist BlockSignData after fork switch reset")
 	}
 
-	// 4) pbftDataKey must isolate distinct epochs.
-	if pbftDataKey(10, 100, corepb.PBFTMessage_SRL, []byte("x")) == pbftDataKey(10, 200, corepb.PBFTMessage_SRL, []byte("x")) {
-		t.Fatal("pbftDataKey must include epoch to prevent cross-epoch quorum merging")
+	// 4) pbftDataKey matches java-tron PbftBaseMessage.getDataKey = getNo() + "_" + hex(data)
+	//    (omits epoch so cross-maintenance votes for the same block hash aggregate).
+	if pbftDataKey(10, 100, corepb.PBFTMessage_BLOCK, []byte("x")) != pbftDataKey(10, 200, corepb.PBFTMessage_BLOCK, []byte("x")) {
+		t.Fatal("pbftDataKey must match java-tron getDataKey (omit epoch)")
+	}
+	if pbftDataKey(10, 100, corepb.PBFTMessage_BLOCK, []byte("x")) == pbftDataKey(10, 100, corepb.PBFTMessage_BLOCK, []byte("y")) {
+		t.Fatal("pbftDataKey must distinguish distinct payloads")
 	}
 
 	// 5) PBFT verifies directly against raw active/previous SR witness addresses
@@ -1007,5 +1011,140 @@ func TestPbftConsensusCompat_MaintenanceEpochSwitchAndDataSync(t *testing.T) {
 	}
 	if got := rawdb.ReadLatestPbftBlockNum(bc.DB()); got != beforeLatest {
 		t.Fatalf("PbftDataSyncHandler must not advance LatestPbftBlockNum: got %d, want unchanged %d", got, beforeLatest)
+	}
+}
+
+func makePbftPayloadWithDataEpoch(t *testing.T, key *ecdsa.PrivateKey, viewN, epoch int64, msgType corepb.PBFTMessage_MsgType, dt corepb.PBFTMessage_DataType, data []byte) []byte {
+	t.Helper()
+	raw := &corepb.PBFTMessage_Raw{
+		MsgType:  msgType,
+		DataType: dt,
+		ViewN:    viewN,
+		Epoch:    epoch,
+		Data:     data,
+	}
+	rawBytes, err := proto.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashArr := sha256.Sum256(rawBytes)
+	sig, err := crypto.Sign(hashArr[:], key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := &corepb.PBFTMessage{RawData: raw, Signature: sig}
+	payload, err := proto.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return payload
+}
+
+func TestPbftHandlerAuditHardening(t *testing.T) {
+	kSR1, _ := crypto.GenerateKey()
+	kSR2, _ := crypto.GenerateKey()
+	sr1 := crypto.PubkeyToAddress(&kSR1.PublicKey)
+	sr2 := crypto.PubkeyToAddress(&kSR2.PublicKey)
+
+	bc := makeTestChain(t)
+	dp := bc.DynProps()
+	dp.Set("allow_pbft", 1)
+	dp.Set("next_maintenance_time", 100_000)
+	dp.Set("maintenance_time_interval", 6_000)
+	bc.SetDynPropsCacheForTest(dp)
+	bc.SetActiveWitnessesForTest([]tcommon.Address{sr1})
+	rawdb.WriteShuffledWitnesses(bc.DB(), []tcommon.Address{sr1})
+
+	h := NewPbftHandler(bc, bc.DB(), nil, nil)
+	h.SetAgreeNodeCount(2)
+
+	// 1) Equivocation flood from one SR across 5 distinct block hashes at the
+	// same (viewN, BLOCK) is bounded to pbftDedupVariantsPerSlot=2 in dedup
+	// and 1 slot in pareMsgCache (no amplification).
+	for i := byte(1); i <= 5; i++ {
+		hash := bytes.Repeat([]byte{i}, 32)
+		payload := makePbftPayloadWithDataEpoch(t, kSR1, 5, 100_000, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, hash)
+		h.HandlePbftMsg(nil, payload)
+	}
+	h.smMu.Lock()
+	gotCacheLen := h.pareMsgCache.len()
+	h.smMu.Unlock()
+	if gotCacheLen != 1 {
+		t.Fatalf("pareMsgCache len after 5 equivocating PREPAREs from 1 SR = %d, want 1", gotCacheLen)
+	}
+	h.mu.Lock()
+	gotDedupLen := len(h.dedup)
+	h.mu.Unlock()
+	if gotDedupLen != pbftDedupVariantsPerSlot {
+		t.Fatalf("dedup len after 5 equivocating PREPAREs from 1 SR = %d, want %d", gotDedupLen, pbftDedupVariantsPerSlot)
+	}
+
+	// 2) Early future-epoch PREPARE from newly elected SR2 before maintenance
+	// applies locally must NOT poison 30s rawDedup, so once SR2 joins active
+	// witnesses the identical payload is accepted.
+	futureHash := bytes.Repeat([]byte{0xaa}, 32)
+	earlyPayload := makePbftPayloadWithDataEpoch(t, kSR2, 6, 106_000, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, futureHash)
+	h.HandlePbftMsg(nil, earlyPayload)
+	h.smMu.Lock()
+	afterEarly := h.pareMsgCache.len()
+	h.smMu.Unlock()
+	if afterEarly != 1 {
+		t.Fatalf("expected early future-epoch PREPARE from non-active SR2 to be dropped before rotation, got cache len %d", afterEarly)
+	}
+	// Now simulate maintenance rotating SR2 into the active set for epoch 106_000.
+	dp2 := bc.DynProps()
+	dp2.Set("next_maintenance_time", 106_000)
+	bc.SetDynPropsCacheForTest(dp2)
+	bc.SetActiveWitnessesForTest([]tcommon.Address{sr1, sr2})
+	rawdb.WriteShuffledWitnesses(bc.DB(), []tcommon.Address{sr1, sr2})
+	h.HandlePbftMsg(nil, earlyPayload)
+	h.smMu.Lock()
+	afterRotation := h.pareMsgCache.len()
+	h.smMu.Unlock()
+	if afterRotation != 2 {
+		t.Fatalf("identical future-epoch PREPARE must not be poisoned by 30s rawDedup after SR2 enters active set: cache len = %d, want 2", afterRotation)
+	}
+
+	// 3) PbftDataSyncHandler: active sync admits >32 future-epoch 0x14 commits
+	// signed by newly elected (not yet locally active) future SRs without
+	// evicting verified entries, while non-syncing floods stay capped at 32.
+	kFutureSR, _ := crypto.GenerateKey()
+	ds := NewPbftDataSyncHandler(bc, bc.DB())
+	ds.SetAgreeNodeCount(1)
+	verifiedPayload, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{kSR1}, 10, 106_000, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, bytes.Repeat([]byte{0x10}, 32))
+	ds.HandleCommitMsg(nil, verifiedPayload)
+
+	// Non-syncing: future-epoch unverified commits capped at pbftCommitUnverifiedMaxSize (32).
+	for i := int64(0); i < 50; i++ {
+		hash := make([]byte, 32)
+		hash[0] = byte(i + 1)
+		p, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{kFutureSR}, 100+i, 112_000, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, hash)
+		ds.HandleCommitMsg(nil, p)
+	}
+	ds.mu.Lock()
+	nonSyncCount := len(ds.blockCache)
+	_, verifiedKept := ds.blockCache[10]
+	ds.mu.Unlock()
+	if !verifiedKept || nonSyncCount != 1+pbftCommitUnverifiedMaxSize {
+		t.Fatalf("non-sync future-epoch cache: len=%d verifiedKept=%v, want %d and true", nonSyncCount, verifiedKept, 1+pbftCommitUnverifiedMaxSize)
+	}
+
+	// Active sync: future-epoch commits admitted beyond 32 (up to pbftCommitCacheMaxSize)
+	// while still preserving verified entries.
+	ss := &SyncService{}
+	ss.syncing.Store(true)
+	ds.SetSyncService(ss)
+	for i := int64(50); i < 120; i++ {
+		hash := make([]byte, 32)
+		hash[0] = byte(i + 1)
+		p, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{kFutureSR}, 100+i, 112_000, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, hash)
+		ds.HandleCommitMsg(nil, p)
+	}
+	ds.mu.Lock()
+	syncCount := len(ds.blockCache)
+	_, verifiedKeptSync := ds.blockCache[10]
+	ds.mu.Unlock()
+	if !verifiedKeptSync || syncCount != 1+pbftCommitUnverifiedMaxSize+70 {
+		t.Fatalf("active-sync future-epoch cache: len=%d verifiedKept=%v, want %d and true", syncCount, verifiedKeptSync, 1+pbftCommitUnverifiedMaxSize+70)
 	}
 }

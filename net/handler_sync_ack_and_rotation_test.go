@@ -60,7 +60,17 @@ func TestHandleChainInventoryMarksAndClearsPeerSawUsBehind(t *testing.T) {
 		return payload
 	}
 
+	armProbe := func() {
+		ss.mu.Lock()
+		if ss.pendingChainProbes == nil {
+			ss.pendingChainProbes = make(map[*p2p.Peer]pendingChainProbe)
+		}
+		ss.pendingChainProbes[peer] = pendingChainProbe{count: 1}
+		ss.mu.Unlock()
+	}
+
 	// Multi-ID CHAIN_INVENTORY means java-tron kept/set needSyncFromUs=true.
+	armProbe()
 	ss.HandleChainInventory(peer, makeInv(0, 5, 6))
 	h.mu.RLock()
 	ps := h.peers[peer.ID()]
@@ -77,6 +87,7 @@ func TestHandleChainInventoryMarksAndClearsPeerSawUsBehind(t *testing.T) {
 	h.mu.Lock()
 	h.peers[peer.ID()].syncAckAttempts = 2
 	h.mu.Unlock()
+	armProbe()
 	ss.HandleChainInventory(peer, makeInv(3, 6))
 	h.mu.RLock()
 	sawBehind = h.peers[peer.ID()].peerSawUsBehind
@@ -88,6 +99,7 @@ func TestHandleChainInventoryMarksAndClearsPeerSawUsBehind(t *testing.T) {
 	}
 
 	// Caught-up 1-ID CHAIN_INVENTORY with remain=0 clears peerSawUsBehind and resets attempts.
+	armProbe()
 	ss.HandleChainInventory(peer, makeInv(0, 6))
 	h.mu.RLock()
 	sawBehind = h.peers[peer.ID()].peerSawUsBehind
