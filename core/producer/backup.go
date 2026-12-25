@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
 )
@@ -82,9 +83,10 @@ type BackupConfig struct {
 	Members           []string
 	ListenAddr        string       // optional UDP bind override (default ":<Port>")
 	LocalIP           string       // optional local IP override for equal-priority tie-breaker
-	AuthKey           []byte       // optional shared secret for HMAC-SHA256 authenticated keep-alives (Zellic 3.4)
-	EnableIPv6        bool         // when false, wildcard binds use udp4
-	NowFunc           func() int64 // optional millisecond clock override for tests
+	AuthKey          []byte       // optional shared secret for HMAC-SHA256 authenticated keep-alives (Zellic 3.4)
+	EnableIPv6       bool         // when false, wildcard binds use udp4
+	RequireLiveBlock bool         // mirror java-tron TronNetDelegate.java:289-293: stay SLAVER and suppress election until a live block (<3s old) arrives while synced
+	NowFunc          func() int64 // optional millisecond clock override for tests
 }
 
 type backupMember struct {
@@ -204,19 +206,21 @@ type BackupManager struct {
 	dnsRefreshPeriod  time.Duration
 	listenAddr        string
 	localIP           string
-	authKey           []byte
-	enableIPv6        bool
-	nowMsFn           func() int64
+	authKey          []byte
+	enableIPv6       bool
+	requireLiveBlock bool
+	nowMsFn          func() int64
 
 	badPacketWarnDrops atomic.Uint64
 	lastBadWarnNanos   atomic.Int64
 	nonMemberWarnDrops atomic.Uint64
 	lastNonMemberNanos atomic.Int64
 
-	mu              sync.Mutex
-	members         []backupMember
-	status          BackupStatus
-	onStatusChange  func(BackupStatus)
+	mu               sync.Mutex
+	members          []backupMember
+	status           BackupStatus
+	waitingLiveBlock bool
+	onStatusChange   func(BackupStatus)
 	lastKeepAliveMs int64
 	conn            *net.UDPConn
 	localPort       int
@@ -285,6 +289,7 @@ func NewBackupManager(cfg BackupConfig) (*BackupManager, error) {
 		localIP:           localIP,
 		authKey:           authKeyCopy,
 		enableIPv6:        cfg.EnableIPv6,
+		requireLiveBlock:  cfg.RequireLiveBlock,
 		nowMsFn:           cfg.NowFunc,
 		status:            BackupStatusMaster,
 		stopDone:          make(chan struct{}),
@@ -332,20 +337,65 @@ func (bm *BackupManager) AddMember(raw string) error {
 		return err
 	}
 	// Skip self-entries matching java-tron BackupManager.init (lines 130-132),
-	// while still permitting distinct explicit ports on loopback for local tests.
-	if member.ip == bm.localIP && (!member.explicitPort || (bm.localPort > 0 && member.port == bm.localPort)) {
+	// resolving the effective listen port even before Bind()/Start() so
+	// explicit ip:port entries matching our configured port are never retained.
+	if bm.isSelfMemberLocked(member) {
 		return nil
 	}
 	for _, existing := range bm.members {
-		if existing.ip == member.ip && existing.port == member.port && existing.explicitPort == member.explicitPort {
+		if existing.raw == member.raw || (member.ip != "" && existing.ip == member.ip && existing.port == member.port && existing.explicitPort == member.explicitPort) {
 			return nil
 		}
 	}
 	bm.members = append(bm.members, member)
 	if !bm.started && bm.isConfiguredLocked() {
-		bm.status = BackupStatusInit
+		if bm.requireLiveBlock {
+			bm.status = BackupStatusSlave
+			bm.waitingLiveBlock = true
+		} else {
+			bm.status = BackupStatusInit
+		}
 	}
 	return nil
+}
+
+func (bm *BackupManager) effectiveSelfPortLocked() int {
+	if bm.localPort > 0 {
+		return bm.localPort
+	}
+	if bm.listenAddr != "" {
+		if _, p, err := net.SplitHostPort(strings.TrimSpace(bm.listenAddr)); err == nil {
+			if parsed, perr := strconv.Atoi(p); perr == nil && parsed > 0 {
+				return parsed
+			}
+		}
+	}
+	return bm.port
+}
+
+func (bm *BackupManager) isSelfMemberLocked(member backupMember) bool {
+	if member.ip == "" || member.ip != bm.localIP {
+		return false
+	}
+	if !member.explicitPort {
+		return true
+	}
+	selfPort := bm.effectiveSelfPortLocked()
+	return selfPort > 0 && member.port == selfPort
+}
+
+func (bm *BackupManager) pruneSelfMembersLocked() {
+	if len(bm.members) == 0 {
+		return
+	}
+	kept := bm.members[:0]
+	for _, m := range bm.members {
+		if bm.isSelfMemberLocked(m) {
+			continue
+		}
+		kept = append(kept, m)
+	}
+	bm.members = kept
 }
 
 func (bm *BackupManager) isConfiguredLocked() bool {
@@ -437,6 +487,7 @@ func (bm *BackupManager) bindLocked() error {
 	if bound, ok := conn.LocalAddr().(*net.UDPAddr); ok {
 		bm.localPort = bound.Port
 	}
+	bm.pruneSelfMembersLocked()
 	return nil
 }
 
@@ -494,7 +545,13 @@ func (bm *BackupManager) Start() error {
 	}
 	bm.workersWG.Add(workers)
 	bm.dispatchWG.Add(1)
-	bm.setStatusLocked(BackupStatusInit)
+	if bm.requireLiveBlock {
+		bm.waitingLiveBlock = true
+		bm.setStatusLocked(BackupStatusSlave)
+	} else {
+		bm.waitingLiveBlock = false
+		bm.setStatusLocked(BackupStatusInit)
+	}
 	bm.mu.Unlock()
 
 	log.Info("Backup manager started",
@@ -734,17 +791,52 @@ func (bm *BackupManager) HandleKeepAlive(peerIP string, peerPort int, flag bool,
 	return true
 }
 
+// NotifyLiveBlock mirrors java-tron TronNetDelegate.java:289-293: when
+// RequireLiveBlock is set, BackupManager stays in SLAVER without emitting
+// keep-alives until the node is synced and receives a live block within one
+// block interval (3s), preventing a lagging restarted primary from demoting a
+// synced Java standby SR while still catching up.
+func (bm *BackupManager) NotifyLiveBlock(blockTimestampMs int64, syncing bool) {
+	if bm == nil || syncing {
+		return
+	}
+	now := bm.nowMs()
+	if now-blockTimestampMs >= int64(params.BlockProducedInterval) {
+		return
+	}
+	bm.mu.Lock()
+	if !bm.waitingLiveBlock || bm.stopped {
+		bm.mu.Unlock()
+		return
+	}
+	bm.waitingLiveBlock = false
+	bm.lastKeepAliveMs = now
+	bm.setStatusLocked(BackupStatusInit)
+	bm.mu.Unlock()
+	log.Info("Backup manager activated election after receiving live block",
+		"blockTimestampMs", blockTimestampMs, "nowMs", now)
+}
+
 func (bm *BackupManager) isMemberLocked(peerIP string, peerPort int) bool {
+	loopback := isLoopbackIP(peerIP)
 	for _, m := range bm.members {
-		if m.ip != peerIP {
+		if m.ip == "" || m.ip != peerIP {
 			continue
 		}
-		if m.explicitPort && peerPort > 0 && m.port != peerPort {
+		// Match java-tron BackupManager.java:186 over NAT where UDP source
+		// ports can be rewritten; enforce explicit port matching only on
+		// loopback where local multi-node tests share 127.0.0.1.
+		if loopback && m.explicitPort && peerPort > 0 && m.port != peerPort {
 			continue
 		}
 		return true
 	}
 	return false
+}
+
+func isLoopbackIP(s string) bool {
+	ip := net.ParseIP(strings.TrimSpace(s))
+	return ip != nil && ip.IsLoopback()
 }
 
 // Tick executes one keep-alive evaluation cycle (mirrors BackupManager.java:145-165).
@@ -755,6 +847,10 @@ func (bm *BackupManager) Tick() {
 	}
 	now := bm.nowMs()
 	bm.mu.Lock()
+	if bm.waitingLiveBlock {
+		bm.mu.Unlock()
+		return
+	}
 	if bm.status != BackupStatusMaster && now-bm.lastKeepAliveMs > bm.keepAliveTimeout {
 		if bm.status == BackupStatusSlave {
 			bm.setStatusLocked(BackupStatusInit)
@@ -987,7 +1083,19 @@ func parseBackupMember(raw string, defaultPort int) (backupMember, error) {
 
 	resolved, err := resolveHostIP(host)
 	if err != nil {
-		return backupMember{}, fmt.Errorf("resolve backup member %q: %w", raw, err)
+		// Mirror java-tron BackupManager.java:124-128: tolerate transient DNS
+		// failures at startup and retain the domain entry so dnsRefreshLoop can
+		// resolve it once DNS becomes available.
+		log.Warn("Backup member DNS lookup failed at startup; will retry in background",
+			"member", raw, "err", err)
+		return backupMember{
+			raw:          raw,
+			host:         host,
+			ip:           "",
+			port:         port,
+			explicitPort: explicitPort,
+			isDomain:     true,
+		}, nil
 	}
 	return backupMember{
 		raw:          raw,

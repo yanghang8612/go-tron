@@ -2164,13 +2164,19 @@ func gtron(ctx *cli.Context) error {
 	// Start block producer only when --witness is explicitly set.
 	// A node can join a dev chain with --dev --witness.key (for genesis) without
 	// producing blocks by omitting --witness.
+	var reorgRePushWG sync.WaitGroup
 	bc.AddReorgHook(func(dropped, applied []*types.Block) {
 		// Re-push dropped-fork transactions off chainmu so ECDSA validation
 		// on large reorgs never delays the next 750ms SR packing window
-		// (matching java-tron Manager.rePush async cycle thread).
+		// (matching java-tron Manager.rePush async cycle thread). Track with
+		// reorgRePushWG so shutdown joins before bc.Close().
 		droppedCopy := append([]*types.Block(nil), dropped...)
 		appliedCopy := append([]*types.Block(nil), applied...)
-		go pool.ReorgRePush(droppedCopy, appliedCopy, bc.ValidateTransaction)
+		reorgRePushWG.Add(1)
+		go func() {
+			defer reorgRePushWG.Done()
+			pool.ReorgRePush(droppedCopy, appliedCopy, bc.ValidateTransaction)
+		}()
 	})
 	bc.AddBlockHook(func(*types.Block) {
 		// Non-blocking single-flight trigger so SendPendingSyncAcks never runs
@@ -2292,6 +2298,7 @@ func gtron(ctx *cli.Context) error {
 				LocalIP:           strings.TrimSpace(ctx.String("backup.local-ip")),
 				AuthKey:           backupAuthKey,
 				EnableIPv6:        cfg.EnableIPv6,
+				RequireLiveBlock:  tuning.NeedSyncCheck,
 			})
 			if err != nil {
 				return fmt.Errorf("backup manager: %w", err)
@@ -2317,13 +2324,28 @@ func gtron(ctx *cli.Context) error {
 			return syncService != nil && (syncService.IsSyncing() || syncService.IsPaused())
 		})
 		bc.AddBlockReceivedHook(prod.ObserveBlock)
+		if backupMgr != nil {
+			bc.AddBlockReceivedHook(func(block *types.Block) {
+				if block != nil {
+					syncing := syncService != nil && (syncService.IsSyncing() || syncService.IsPaused())
+					backupMgr.NotifyLiveBlock(block.Timestamp(), syncing)
+				}
+			})
+		}
 		prod.BlockCallback = func(block *types.Block) {
 			if relayService != nil {
 				relayService.BroadcastBlock(block)
 			}
-			broadcaster.BroadcastBlock(block)
+			broadcaster.BroadcastBlockImmediate(block)
 		}
 		stack.RegisterLifecycle(prod)
+
+		for _, m := range prod.Miners() {
+			if m.WitnessAddr != (tcommon.Address{}) && m.SignerAddr != (tcommon.Address{}) && m.WitnessAddr != m.SignerAddr {
+				nodeLog.Warn("Delegated witness_permission key configured: DPoS block signing uses delegated key, but PBFT voting requires the raw witness owner key (java-tron PbftManager.verifyMsg compares recovered PBFT signer directly against raw activeWitnesses)",
+					"witness", m.WitnessAddr, "signer", m.SignerAddr)
+			}
+		}
 
 		// M6b slice 2: wire the SR-side PBFT producer. The producer:
 		//   - emits a BLOCK PREPREPARE on every successful InsertBlock
@@ -2385,6 +2407,7 @@ func gtron(ctx *cli.Context) error {
 	handler.Stop()
 	syncService.Stop()
 	stack.Stop()
+	reorgRePushWG.Wait()
 	stopEventLogPrewarm()
 	var shutdownHead uint64
 	if head := bc.CurrentBlock(); head != nil {

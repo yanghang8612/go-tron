@@ -644,4 +644,67 @@ func TestBackupManager_DeepCallbackStopAndCrossManagerIdentity(t *testing.T) {
 			t.Fatalf("AddMember after Stop err = %v, want ErrBackupManagerStopped", err)
 		}
 	})
+
+	t.Run("self_ip_port_filtered_before_start_and_nat_source_port", func(t *testing.T) {
+		bm, err := NewBackupManager(BackupConfig{
+			Port:     10001,
+			Priority: 10,
+			LocalIP:  "10.0.0.1",
+			Members:  []string{"10.0.0.1:10001", "10.0.0.2:10001"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bm.mu.Lock()
+		gotMembers := len(bm.members)
+		bm.mu.Unlock()
+		if gotMembers != 1 {
+			t.Fatalf("len(members) = %d, want 1 (self ip:port must be skipped)", gotMembers)
+		}
+		// Non-loopback peer behind NAT with rewritten UDP source port must still be accepted by IP.
+		if !bm.HandleKeepAlive("10.0.0.2", 54321, false, 8) {
+			t.Fatal("expected non-loopback peer with NAT-rewritten source port to be recognized")
+		}
+	})
+
+	t.Run("require_live_block_delays_election_until_synced_live_block", func(t *testing.T) {
+		var nowMs atomic.Int64
+		nowMs.Store(1_700_000_000_000)
+		bm, err := NewBackupManager(BackupConfig{
+			Port:             10001,
+			Priority:         10,
+			LocalIP:          "10.0.0.1",
+			Members:          []string{"10.0.0.2:10001"},
+			RequireLiveBlock: true,
+			NowFunc:          func() int64 { return nowMs.Load() },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bm.Status() != BackupStatusSlave {
+			t.Fatalf("initial status = %v, want SLAVER while waiting for live block", bm.Status())
+		}
+		// Advancing time well past 6*interval must NOT promote while waiting for a live block.
+		nowMs.Add(60_000)
+		bm.Tick()
+		if bm.Status() != BackupStatusSlave {
+			t.Fatalf("status after idle ticks = %v, want SLAVER", bm.Status())
+		}
+		// Stale block (>3s old) or syncing=true must NOT activate election.
+		bm.NotifyLiveBlock(nowMs.Load()-5_000, false)
+		bm.NotifyLiveBlock(nowMs.Load()-500, true)
+		if bm.Status() != BackupStatusSlave {
+			t.Fatalf("status after stale/syncing blocks = %v, want SLAVER", bm.Status())
+		}
+		// Fresh live block while synced transitions SLAVER -> INIT so normal election begins.
+		bm.NotifyLiveBlock(nowMs.Load()-500, false)
+		if bm.Status() != BackupStatusInit {
+			t.Fatalf("status after fresh live block = %v, want INIT", bm.Status())
+		}
+		nowMs.Add(20_000)
+		bm.Tick()
+		if bm.Status() != BackupStatusMaster {
+			t.Fatalf("status after election timeout = %v, want MASTER", bm.Status())
+		}
+	})
 }

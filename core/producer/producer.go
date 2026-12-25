@@ -3,6 +3,7 @@ package producer
 import (
 	"crypto/ecdsa"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,6 +12,7 @@ import (
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core"
+	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
@@ -393,12 +395,56 @@ func (p *Producer) tryProduceBlock() {
 	if p.isSyncingFn != nil && p.isSyncingFn() {
 		return
 	}
-	head := p.chain.CurrentBlock()
+	// Settle any in-flight async commit before reading head / dynProps /
+	// activeWitnesses so the pre-check never observes a stale StateFlag=1 or
+	// pre-maintenance witness schedule and falsely skips a valid slot.
+	p.chain.WaitForCommitSettled()
+
+	var (
+		head      *types.Block
+		dp        *state.DynamicProperties
+		headSlot  int64
+		scheduled tcommon.Address
+		schedErr  error
+	)
+	// Align to slot boundary relative to genesis with +50ms early-wake
+	// tolerance matching java-tron DposTask.java:103 (dposSlot.getSlot(now + 50)).
+	slotTimestamp := ((now+50-genesisTime)/interval)*interval + genesisTime
+
+	// Check duplicate production
+	currentSlot := dpos.AbsoluteSlot(slotTimestamp, genesisTime)
+	if currentSlot <= p.lastProducedSlot {
+		return
+	}
+
+	// Read (head, dynProps, activeWitnesses/schedule) as a seqlock-consistent
+	// snapshot so a concurrent block publication (especially at a maintenance
+	// boundary) cannot tear head vs StateFlag vs activeWitnesses.
+	for attempt := 0; attempt < 8; attempt++ {
+		seq1 := p.chain.HeadStateSeq()
+		if seq1&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
+		head = p.chain.CurrentBlock()
+		if head == nil {
+			return
+		}
+		dp = p.chain.DynProps()
+		headSlot = productionSlotForTimestamp(p.chain, slotTimestamp)
+		if headSlot > 0 {
+			scheduled, schedErr = p.engine.GetScheduledWitness(headSlot)
+		}
+		seq2 := p.chain.HeadStateSeq()
+		if seq1 == seq2 {
+			break
+		}
+		runtime.Gosched()
+	}
 	if head == nil {
 		return
 	}
 	if p.needSyncCheck.Load() {
-		dp := p.chain.DynProps()
 		wasMaintenance := dp != nil && dp.StateFlag() == 1
 		skipSlots := dp.MaintenanceSkipSlots()
 		firstSlotTime := dpos.SlotTime(1, head.Timestamp(), genesisTime, wasMaintenance, skipSlots)
@@ -423,26 +469,14 @@ func (p *Producer) tryProduceBlock() {
 		return
 	}
 
-	// Align to slot boundary relative to genesis with +50ms early-wake
-	// tolerance matching java-tron DposTask.java:103 (dposSlot.getSlot(now + 50)).
-	slotTimestamp := ((now+50-genesisTime)/interval)*interval + genesisTime
-
-	// Check duplicate production
-	currentSlot := dpos.AbsoluteSlot(slotTimestamp, genesisTime)
-	if currentSlot <= p.lastProducedSlot {
-		return
-	}
-
 	// Check if this is our slot
-	headSlot := productionSlotForTimestamp(p.chain, slotTimestamp)
 	if headSlot <= 0 {
 		return
 	}
 
-	scheduled, err := p.engine.GetScheduledWitness(headSlot)
-	if err != nil {
+	if schedErr != nil {
 		if !p.loggedWitnessErr {
-			log.Warn("Cannot get scheduled witness", "slot", currentSlot, "headSlot", headSlot, "err", err)
+			log.Warn("Cannot get scheduled witness", "slot", currentSlot, "headSlot", headSlot, "err", schedErr)
 			p.loggedWitnessErr = true
 		}
 		return
@@ -624,11 +658,22 @@ func (p *Producer) produceBlockForMiner(miner Miner, timestamp int64, deadlineMs
 	produceStart := time.Now()
 	var prevSelfID types.BlockID
 	var recordedSelf bool
+	var broadcasted bool
 
 	result, err := p.chain.ProduceBlock(p.pool, miner.WitnessAddr, timestamp, core.BuildBlockOptions{
 		DeadlineMs: deadlineMs,
 		SignerAddr: miner.SignerAddr,
 		NowFunc:    p.nowMsFn,
+		OnSigned: func(block *types.Block) {
+			// Broadcast right after signing and BEFORE insertBlockLocked fires
+			// PBFT hooks (mirroring java-tron BlockHandleImpl.java:51-53) so a
+			// maintenance block reaches java-tron peers ahead of any PREPARE
+			// signed by newly rotated SRs.
+			if p.BlockCallback != nil {
+				broadcasted = true
+				p.BlockCallback(block)
+			}
+		},
 		PreBuildCheck: func() error {
 			// Re-verify production authority, duplicate-witness pause, and
 			// slot/schedule under chainmu so a concurrent MASTER->SLAVER
@@ -705,7 +750,7 @@ func (p *Producer) produceBlockForMiner(miner Miner, timestamp int64, deadlineMs
 		"slotTimestampMs", timestamp,
 		"elapsed", gtronlog.Duration(time.Since(produceStart)))
 
-	if p.BlockCallback != nil {
+	if !broadcasted && p.BlockCallback != nil {
 		p.BlockCallback(block)
 	}
 	return nil
