@@ -1965,7 +1965,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 			dynProps.SetNextMaintenanceTime(nextMaint)
 			wasMaintenanceBlock = true
 		} else {
-			if bc.asyncCommit && (plan == nil || !plan.forceSync) {
+			if bc.asyncCommit {
 				bc.WaitForCommitSettled()
 				if errPtr := bc.commitErr.Load(); errPtr != nil {
 					return fmt.Errorf("async commit failed before maintenance at block %d: %w", block.Number(), *errPtr)
@@ -2138,18 +2138,21 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 		count := rawdb.ReadTotalTransactionCount(bc.buffer)
 		rawdb.WriteTotalTransactionCount(bc.buffer, count+int64(n))
 	}
+	// Unify the async-commit predicate ONCE before deferring any block-final
+	// work (CallTraces, state-domain history, etc.) so maintenance blocks that
+	// rotate active/previous witnesses never collect deferred work and then
+	// fall through to the synchronous commit tail without publishing it.
+	asyncCommitPath := bc.asyncCommit && plan.commit != nil && !plan.forceSync && !hasPendingActive && !hasPendingPrev
+	var deferredCallTrace *rawdb.CallTraceBlockRecord
 	if callTraceBlockCollector != nil {
-		if err := rawdb.WriteCallTraceBlock(bc.buffer, callTraceBlockCollector.BuildRecord()); err != nil {
-			return fmt.Errorf("stage call-trace block %d: %w", block.Number(), err)
-		}
-		if _, hasCov, covErr := rawdb.ReadCallTraceHotCoverage(bc.buffer); covErr != nil {
-			return fmt.Errorf("read call-trace hot coverage: %w", covErr)
-		} else if !hasCov {
-			if err := rawdb.WriteCallTraceHotCoverage(bc.buffer, rawdb.CallTraceHotCoverageMeta{
-				FromBlock: block.Number(),
-				FromHash:  block.Hash(),
-			}); err != nil {
-				return fmt.Errorf("stage call-trace hot coverage: %w", err)
+		rawCallTrace := callTraceBlockCollector.TakeRawRecord()
+		// Keep fork-switch CallTraces synchronous so any staging error aborts
+		// cleanly before commitAsync and triggers restoreOldBranch.
+		if asyncCommitPath && !plan.isForkSwitch {
+			deferredCallTrace = rawCallTrace
+		} else {
+			if err := bc.stageCallTrace(bc.buffer, rawCallTrace, block.Hash()); err != nil {
+				return err
 			}
 		}
 	}
@@ -2166,7 +2169,6 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 			deferredHist.release()
 		}
 	}()
-	asyncCommitPath := bc.asyncCommit && plan.commit != nil && !plan.forceSync
 	if domainChangeStage != nil {
 		deferrable := false
 		if asyncCommitPath {
@@ -2265,16 +2267,21 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	}
 	pbftMaintEpoch := dynProps.NextMaintenanceTime()
 
-	if asyncCommitPath && !hasPendingActive && !hasPendingPrev {
+	if asyncCommitPath {
 		// The worker owns the commitment fold and publish tail. It combines
 		// those durations with the foreground snapshot and publishes exactly
 		// once after both halves complete; the foreground defer must not expose
 		// a partial per-block sample.
 		applyStatsDeferred = true
 		historyHandedOff = true
-		return bc.commitAsync(block, blockData, plan, statedb, dynProps, &stats, commitOpts, wasMaintenanceBlock, maintOldWitnesses, maintNewWitnesses, pbftBlockEpoch, pbftMaintEpoch, rewardAcctAddrs, txInfos, balanceTraceData, deferredHist)
+		return bc.commitAsync(block, blockData, plan, statedb, dynProps, &stats, commitOpts, wasMaintenanceBlock, maintOldWitnesses, maintNewWitnesses, pbftBlockEpoch, pbftMaintEpoch, rewardAcctAddrs, txInfos, balanceTraceData, deferredHist, deferredCallTrace)
 	}
 
+	// Preserve deep-pipeline durability checks on a shared range writer even
+	// when a witness-rotating maintenance block falls back to synchronous commit.
+	if plan.commit != nil && !plan.forceSync && bc.pipelinedCommit() {
+		commitOpts.DeepAsync = true
+	}
 	commitResult, err := plan.CommitState(block, commitOpts)
 	if err != nil {
 		return err

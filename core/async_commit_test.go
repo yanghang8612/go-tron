@@ -1,7 +1,9 @@
 package core
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,7 +13,9 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/rawdb/pebbledb"
 	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/core/state/snapshots"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
 	"github.com/tronprotocol/go-tron/params"
@@ -1131,4 +1135,532 @@ func TestAsyncCommit_HooksLatencyNotDoubleCountedInPersist(t *testing.T) {
 	if gotStats[2].Hooks < 55*time.Millisecond {
 		t.Fatalf("block 3 ApplyStats.Hooks = %s, want >= 55ms", gotStats[2].Hooks)
 	}
+}
+
+// TestAsyncCommit_MaintenanceBlockPreservesArchiveHistory is the direct
+// regression test for the d6b0f0750 bug where asyncCommitPath omitted
+// !hasPendingActive && !hasPendingPrev: maintenance blocks collected
+// deferredHist via CollectFinal(), skipped FlushFinal() and
+// WriteHistoryStagingBlockComplete, and then fell through to synchronous
+// commit, silently dropping the maintenance block's entire state-domain
+// history changeset.
+func TestAsyncCommit_MaintenanceBlockPreservesArchiveHistory(t *testing.T) {
+	witness1 := testInsertAddr(1)
+	recipient := testInsertAddr(2)
+	const interval = int64(12_000) // maintenance boundaries at blocks 4, 8, 12 (ts 12k, 24k, 36k)
+	const N = 12
+
+	newArchiveMaintChain := func(t *testing.T, hot, stage ethdb.KeyValueStore, seedNextMaint int64, witnesses []params.GenesisWitness) (*BlockChain, tcommon.Hash) {
+		t.Helper()
+		cfg := cloneMainnetChainConfig()
+		cfg.HistoryEnabled = true
+		cfg.HistoryMode = params.HistoryModeArchive
+		genesis := &params.Genesis{
+			Config:    cfg,
+			Timestamp: 0,
+			Accounts: []params.GenesisAccount{
+				{Address: witness1, Balance: 99_000_000_000_000_000},
+			},
+			Witnesses: witnesses,
+			DynamicProperties: map[string]int64{
+				"maintenance_time_interval": interval,
+				"next_maintenance_time":     seedNextMaint,
+				"change_delegation":         1,
+			},
+		}
+		_, genesisHash, err := SetupGenesisBlock(hot, genesis)
+		if err != nil {
+			t.Fatalf("SetupGenesisBlock: %v", err)
+		}
+		bc, err := NewBlockChain(hot, state.NewDatabase(rawdb.WrapKeyValueStore(hot)), cfg)
+		if err != nil {
+			t.Fatalf("NewBlockChain: %v", err)
+		}
+		if stage != nil {
+			identity := rawdb.HistoryStagingIdentity{
+				Version:     rawdb.HistoryStagingFormatVersion,
+				GenesisHash: genesisHash,
+				NetworkID:   1,
+				SourceID:    [32]byte{1},
+				TargetID:    [32]byte{2},
+			}
+			mgr, err := rawdb.NewHistoryStagingManager(hot, stage, identity)
+			if err != nil {
+				_ = bc.Close()
+				t.Fatalf("NewHistoryStagingManager: %v", err)
+			}
+			if err := mgr.Initialize(context.Background()); err != nil {
+				_ = bc.Close()
+				t.Fatalf("HistoryStagingManager.Initialize: %v", err)
+			}
+			if err := bc.SetHistoryStagingManager(mgr); err != nil {
+				_ = bc.Close()
+				t.Fatalf("SetHistoryStagingManager: %v", err)
+			}
+		}
+		return bc, genesisHash
+	}
+
+	buildBlocks := func(t *testing.T, genesisHash tcommon.Hash) ([]*types.Block, []int64) {
+		t.Helper()
+		blocks := make([]*types.Block, 0, N)
+		wantBal := make([]int64, N+1)
+		parent := genesisHash
+		var running int64
+		for i := int64(1); i <= N; i++ {
+			amt := i * 1_000
+			b := buildTransferBlock(t, i, i*3000, parent, witness1, amt)
+			blocks = append(blocks, b)
+			parent = b.Hash()
+			running += amt
+			wantBal[i] = running
+		}
+		return blocks, wantBal
+	}
+
+	// Subcase A: single-SR maintenance boundaries (hasPendingPrev=true, unchanged set)
+	// at both depth=2 and depth=4, plus block #1 boundary (seedNextMaint=0).
+	for _, tc := range []struct {
+		name          string
+		depth         string
+		seedNextMaint int64
+		witnesses     []params.GenesisWitness
+	}{
+		{
+			name:          "depth2_maint_unchanged_set",
+			depth:         "2",
+			seedNextMaint: interval,
+			witnesses:     []params.GenesisWitness{{Address: witness1, VoteCount: 1, URL: "sr1"}},
+		},
+		{
+			name:          "depth4_maint_unchanged_set",
+			depth:         "4",
+			seedNextMaint: interval,
+			witnesses:     []params.GenesisWitness{{Address: witness1, VoteCount: 1, URL: "sr1"}},
+		},
+		{
+			name:          "depth4_block1_boundary_and_maint",
+			depth:         "4",
+			seedNextMaint: 0,
+			witnesses:     []params.GenesisWitness{{Address: witness1, VoteCount: 1, URL: "sr1"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GTRON_ASYNC_COMMIT_DEPTH", tc.depth)
+
+			syncHot := ethrawdb.NewMemoryDatabase()
+			syncBC, genHash := newArchiveMaintChain(t, syncHot, nil, tc.seedNextMaint, tc.witnesses)
+			blocks, wantBal := buildBlocks(t, genHash)
+			syncRoots := make([]tcommon.Hash, len(blocks))
+			for i, b := range blocks {
+				if err := syncBC.InsertBlock(b); err != nil {
+					t.Fatalf("sync InsertBlock(%d): %v", b.Number(), err)
+				}
+				syncRoots[i] = rawdb.ReadBlockStateRoot(syncBC.chaindb, b.Hash())
+			}
+			syncNextMaint := syncBC.cachedDynProps().NextMaintenanceTime()
+			_ = syncBC.Close()
+			if syncNextMaint <= tc.seedNextMaint {
+				t.Fatalf("test setup: no maintenance boundary crossed (next_maintenance_time=%d)", syncNextMaint)
+			}
+
+			asyncHot, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
+			if err != nil {
+				t.Fatalf("pebbledb hot: %v", err)
+			}
+			defer asyncHot.Close()
+			asyncStage, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
+			if err != nil {
+				t.Fatalf("pebbledb stage: %v", err)
+			}
+			defer asyncStage.Close()
+			asyncBC, _ := newArchiveMaintChain(t, asyncHot, asyncStage, tc.seedNextMaint, tc.witnesses)
+			asyncBC.SetAsyncCommit(true)
+			defer asyncBC.Close()
+
+			if err := asyncBC.InsertBlocks(blocks[:6]); err != nil {
+				t.Fatalf("async InsertBlocks(1..6): %v", err)
+			}
+			if err := asyncBC.InsertBlocks(blocks[6:]); err != nil {
+				t.Fatalf("async InsertBlocks(7..%d): %v", N, err)
+			}
+			asyncBC.WaitForCommitSettled()
+			asyncBC.WaitForFlushSettled()
+			if errPtr := asyncBC.commitErr.Load(); errPtr != nil {
+				t.Fatalf("async commit error: %v", *errPtr)
+			}
+			if err := asyncBC.buffer.Flush(asyncBC.db); err != nil {
+				t.Fatalf("flush buffer: %v", err)
+			}
+
+			snapMgr, err := snapshots.OpenManager(t.TempDir())
+			if err != nil {
+				t.Fatalf("snapshots.OpenManager: %v", err)
+			}
+			backend := &TronBackend{chain: asyncBC, stateColdHistory: snapMgr}
+			for i, b := range blocks {
+				num := b.Number()
+				if gotRoot := rawdb.ReadBlockStateRoot(asyncBC.chaindb, b.Hash()); gotRoot != syncRoots[i] {
+					t.Fatalf("block %d root mismatch: async %x != sync %x", num, gotRoot, syncRoots[i])
+				}
+				complete, present, err := rawdb.ReadHistoryStagingBlockComplete(asyncHot, 1, num)
+				if err != nil || !present || complete.BlockHash != b.Hash() || complete.PhysicalRows == 0 {
+					t.Fatalf("block %d history staging receipt missing/invalid: complete=%+v present=%t err=%v", num, complete, present, err)
+				}
+				gotBal, err := backend.GetBalanceAt(recipient, num)
+				if err != nil {
+					t.Fatalf("GetBalanceAt(recipient, %d): %v", num, err)
+				}
+				if gotBal != wantBal[num] {
+					t.Fatalf("GetBalanceAt(recipient, %d) = %d, want %d (delta lost across maintenance block?)", num, gotBal, wantBal[num])
+				}
+			}
+		})
+	}
+
+	// Subcase B: witness-set rotation (hasPendingActive=true) via VoteWitnessContract
+	// followed by a maintenance block carrying a TransferContract under depth=4.
+	t.Run("depth4_maint_witness_rotation", func(t *testing.T) {
+		t.Setenv("GTRON_ASYNC_COMMIT_DEPTH", "4")
+		witness2 := testInsertAddr(3)
+		// Give witness1 votes to witness2 via VoteWitnessContract before maintenance so active set rotates.
+		initWitnesses := []params.GenesisWitness{
+			{Address: witness1, VoteCount: 10, URL: "sr1"},
+			{Address: witness2, VoteCount: 5, URL: "sr2"},
+		}
+		hot, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
+		if err != nil {
+			t.Fatalf("pebbledb hot: %v", err)
+		}
+		defer hot.Close()
+		stage, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
+		if err != nil {
+			t.Fatalf("pebbledb stage: %v", err)
+		}
+		defer stage.Close()
+		bc, genHash := newArchiveMaintChain(t, hot, stage, interval, initWitnesses)
+		bc.SetAsyncCommit(true)
+		defer bc.Close()
+
+		// Build 6 blocks: block 4 is a maintenance boundary (ts=12_000) with a TransferContract.
+		// Block 2 votes heavily for witness2 (freezing/voting or direct balance) so hasPendingActive triggers if rank changes;
+		// even if rank order is preserved, witness2's vote change rotates active ordering (witness2 > witness1).
+		voteContract := &contractpb.VoteWitnessContract{
+			OwnerAddress: witness1.Bytes(),
+			Votes: []*contractpb.VoteWitnessContract_Vote{
+				{VoteAddress: witness2.Bytes(), VoteCount: 100},
+			},
+		}
+		freezeContract := &contractpb.FreezeBalanceContract{
+			OwnerAddress:   witness1.Bytes(),
+			FrozenBalance:  200_000_000, // 200 TRX -> 200 TP
+			FrozenDuration: 3,
+		}
+		freezeAny, err := anypb.New(freezeContract)
+		if err != nil {
+			t.Fatal(err)
+		}
+		voteAny, err := anypb.New(voteContract)
+		if err != nil {
+			t.Fatal(err)
+		}
+		makeTx := func(ct corepb.Transaction_Contract_ContractType, p *anypb.Any, exp int64) *corepb.Transaction {
+			return &corepb.Transaction{
+				RawData: &corepb.TransactionRaw{
+					Expiration: exp,
+					Contract:   []*corepb.Transaction_Contract{{Type: ct, Parameter: p}},
+				},
+				Ret: []*corepb.Transaction_Result{{ContractRet: corepb.Transaction_Result_SUCCESS}},
+			}
+		}
+
+		blocks := make([]*types.Block, 0, 6)
+		wantBal := make([]int64, 7)
+		parent := genHash
+		var running int64
+		for i := int64(1); i <= 6; i++ {
+			ts := i * 3000
+			transferAny, err := anypb.New(&contractpb.TransferContract{
+				OwnerAddress: witness1.Bytes(),
+				ToAddress:    recipient.Bytes(),
+				Amount:       i * 5_000,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			txs := []*corepb.Transaction{makeTx(corepb.Transaction_Contract_TransferContract, transferAny, ts+60_000)}
+			if i == 1 {
+				txs = append(txs, makeTx(corepb.Transaction_Contract_FreezeBalanceContract, freezeAny, ts+60_000))
+			}
+			if i == 2 {
+				txs = append(txs, makeTx(corepb.Transaction_Contract_VoteWitnessContract, voteAny, ts+60_000))
+			}
+			b := types.NewBlockFromPB(&corepb.Block{
+				BlockHeader: &corepb.BlockHeader{
+					RawData: &corepb.BlockHeaderRaw{
+						Number:         i,
+						Timestamp:      ts,
+						ParentHash:     parent.Bytes(),
+						WitnessAddress: witness1.Bytes(),
+					},
+				},
+				Transactions: txs,
+			})
+			blocks = append(blocks, b)
+			parent = b.Hash()
+			running += i * 5_000
+			wantBal[i] = running
+		}
+
+		if err := bc.InsertBlocks(blocks); err != nil {
+			t.Fatalf("InsertBlocks: %v", err)
+		}
+		bc.WaitForCommitSettled()
+		bc.WaitForFlushSettled()
+		if errPtr := bc.commitErr.Load(); errPtr != nil {
+			t.Fatalf("async commit error: %v", *errPtr)
+		}
+		if err := bc.buffer.Flush(bc.db); err != nil {
+			t.Fatalf("flush buffer: %v", err)
+		}
+		// Verify active witness order actually rotated (witness2 first) at block 4.
+		active := bc.ActiveWitnesses()
+		if len(active) < 2 || active[0] != witness2 {
+			t.Fatalf("expected active witness rotation to put witness2 first, got %v (fmt=%s)", active, fmt.Sprint(active))
+		}
+		snapMgr, err := snapshots.OpenManager(t.TempDir())
+		if err != nil {
+			t.Fatalf("snapshots.OpenManager: %v", err)
+		}
+		backend := &TronBackend{chain: bc, stateColdHistory: snapMgr}
+		for _, b := range blocks {
+			num := b.Number()
+			complete, present, err := rawdb.ReadHistoryStagingBlockComplete(hot, 1, num)
+			if err != nil || !present || complete.BlockHash != b.Hash() || complete.PhysicalRows == 0 {
+				t.Fatalf("block %d history staging receipt missing/invalid: complete=%+v present=%t err=%v", num, complete, present, err)
+			}
+			gotBal, err := backend.GetBalanceAt(recipient, num)
+			if err != nil {
+				t.Fatalf("GetBalanceAt(recipient, %d): %v", num, err)
+			}
+			if gotBal != wantBal[num] {
+				t.Fatalf("GetBalanceAt(recipient, %d) = %d, want %d", num, gotBal, wantBal[num])
+			}
+		}
+	})
+}
+
+// TestAsyncCommit_DeferredCallTracesParitySplitStoreAndFailureRollback verifies
+// that offloading CallTrace normalization/encoding/staging onto finishCommitJob:
+//  1. produces byte-identical call-trace-block-v1 rows vs synchronous commit,
+//  2. preserves CallTraceHotCoverage={1, hash1} even when block 2..N execute in
+//     the foreground while block 1 is stalled in the commit worker,
+//  3. routes both call-trace-block-v1 and call-trace-meta-v1-hot-coverage into
+//     history/ (not chaindata/) on a split DirectHistoryStore and keeps history
+//     staging block hashes untouched, and
+//  4. discards failed blocks' CallTrace + hot coverage cleanly on worker error.
+func TestAsyncCommit_DeferredCallTracesParitySplitStoreAndFailureRollback(t *testing.T) {
+	t.Setenv("GTRON_ASYNC_COMMIT_DEPTH", "4")
+	witness := testInsertAddr(1)
+	const interval = int64(12_000) // maintenance at block 4
+	const N = 6
+
+	makeChain := func(t *testing.T, store ethdb.KeyValueStore, stage ethdb.KeyValueStore) (*BlockChain, tcommon.Hash) {
+		t.Helper()
+		cfg := cloneMainnetChainConfig()
+		cfg.HistoryEnabled = true
+		cfg.HistoryMode = params.HistoryModeArchive
+		cfg.CallTracesEnabled = true
+		genesis := &params.Genesis{
+			Config:    cfg,
+			Timestamp: 0,
+			Accounts:  []params.GenesisAccount{{Address: witness, Balance: 99_000_000_000_000_000}},
+			Witnesses: []params.GenesisWitness{{Address: witness, VoteCount: 1, URL: "sr1"}},
+			DynamicProperties: map[string]int64{
+				"maintenance_time_interval": interval,
+				"next_maintenance_time":     interval,
+				"change_delegation":         1,
+			},
+		}
+		_, genHash, err := SetupGenesisBlock(store, genesis)
+		if err != nil {
+			t.Fatalf("SetupGenesisBlock: %v", err)
+		}
+		bc, err := NewBlockChain(store, state.NewDatabase(rawdb.WrapKeyValueStore(store)), cfg)
+		if err != nil {
+			t.Fatalf("NewBlockChain: %v", err)
+		}
+		if stage != nil {
+			identity := rawdb.HistoryStagingIdentity{
+				Version:     rawdb.HistoryStagingFormatVersion,
+				GenesisHash: genHash,
+				NetworkID:   1,
+				SourceID:    [32]byte{9},
+				TargetID:    [32]byte{10},
+			}
+			mgr, err := rawdb.NewHistoryStagingManager(store, stage, identity)
+			if err != nil {
+				_ = bc.Close()
+				t.Fatalf("NewHistoryStagingManager: %v", err)
+			}
+			if err := mgr.Initialize(context.Background()); err != nil {
+				_ = bc.Close()
+				t.Fatalf("HistoryStagingManager.Initialize: %v", err)
+			}
+			if err := bc.SetHistoryStagingManager(mgr); err != nil {
+				_ = bc.Close()
+				t.Fatalf("SetHistoryStagingManager: %v", err)
+			}
+		}
+		return bc, genHash
+	}
+
+	buildBlocks := func(t *testing.T, genHash tcommon.Hash) []*types.Block {
+		t.Helper()
+		blocks := make([]*types.Block, 0, N)
+		parent := genHash
+		for i := int64(1); i <= N; i++ {
+			b := buildTransferBlock(t, i, i*3000, parent, witness, i*1000)
+			blocks = append(blocks, b)
+			parent = b.Hash()
+		}
+		return blocks
+	}
+
+	t.Run("parity_split_store_and_delayed_block1_coverage", func(t *testing.T) {
+		syncHot, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer syncHot.Close()
+		syncBC, genHash := makeChain(t, syncHot, nil)
+		blocks := buildBlocks(t, genHash)
+		for _, b := range blocks {
+			if err := syncBC.InsertBlock(b); err != nil {
+				t.Fatalf("sync InsertBlock(%d): %v", b.Number(), err)
+			}
+		}
+		if err := syncBC.buffer.Flush(syncBC.db); err != nil {
+			t.Fatalf("sync flush: %v", err)
+		}
+		wantRecs := make([]*rawdb.CallTraceBlockRecord, N)
+		for i, b := range blocks {
+			rec, ok, err := rawdb.ReadCallTraceBlock(syncHot, b.Number())
+			if err != nil || !ok {
+				t.Fatalf("sync ReadCallTraceBlock(%d): ok=%v err=%v", b.Number(), ok, err)
+			}
+			wantRecs[i] = rec
+		}
+		_ = syncBC.Close()
+
+		hotPebble, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		histPebble, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
+		if err != nil {
+			_ = hotPebble.Close()
+			t.Fatal(err)
+		}
+		stagePebble, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
+		if err != nil {
+			_ = hotPebble.Close()
+			_ = histPebble.Close()
+			t.Fatal(err)
+		}
+		defer stagePebble.Close()
+		splitStore := rawdb.NewDirectHistoryStore(hotPebble, histPebble)
+		defer splitStore.Close()
+
+		asyncBC, _ := makeChain(t, splitStore, stagePebble)
+		asyncBC.SetAsyncCommit(true)
+		defer asyncBC.Close()
+
+		// Stall block 1 in the commit worker so blocks 2..3 run foreground BEFORE block 1 stages CallTraces.
+		SetCommitFoldHookForTest(func(blockNum uint64) error {
+			if blockNum == 1 {
+				time.Sleep(60 * time.Millisecond)
+			}
+			return nil
+		})
+		defer SetCommitFoldHookForTest(nil)
+
+		if err := asyncBC.InsertBlocks(blocks); err != nil {
+			t.Fatalf("async InsertBlocks: %v", err)
+		}
+		asyncBC.WaitForCommitSettled()
+		asyncBC.WaitForFlushSettled()
+		if errPtr := asyncBC.commitErr.Load(); errPtr != nil {
+			t.Fatalf("async commitErr: %v", *errPtr)
+		}
+		if err := asyncBC.buffer.Flush(asyncBC.db); err != nil {
+			t.Fatalf("async flush: %v", err)
+		}
+
+		// Hot coverage MUST anchor at block 1 (not block 2!) and physically live in histPebble (not hotPebble).
+		cov, hasCov, err := rawdb.ReadCallTraceHotCoverage(histPebble)
+		if err != nil || !hasCov || cov.FromBlock != 1 || cov.FromHash != blocks[0].Hash() {
+			t.Fatalf("histPebble CallTraceHotCoverage = %+v ok=%v err=%v, want block 1 (%x)", cov, hasCov, err, blocks[0].Hash())
+		}
+		if _, leaked, err := rawdb.ReadCallTraceHotCoverage(hotPebble); err != nil || leaked {
+			t.Fatalf("CallTraceHotCoverage leaked into hotPebble: leaked=%v err=%v", leaked, err)
+		}
+
+		for i, b := range blocks {
+			num := b.Number()
+			got, ok, err := rawdb.ReadCallTraceBlock(histPebble, num)
+			if err != nil || !ok {
+				t.Fatalf("histPebble ReadCallTraceBlock(%d): ok=%v err=%v", num, ok, err)
+			}
+			if _, leaked, err := rawdb.ReadCallTraceBlock(hotPebble, num); err != nil || leaked {
+				t.Fatalf("call-trace block %d leaked into hotPebble: leaked=%v err=%v", num, leaked, err)
+			}
+			if got.TxCount != wantRecs[i].TxCount || got.PrecompilePresenceMask != wantRecs[i].PrecompilePresenceMask || len(got.Entries) != len(wantRecs[i].Entries) {
+				t.Fatalf("block %d call-trace mismatch: got=%+v want=%+v", num, got, wantRecs[i])
+			}
+			for j := range got.Entries {
+				if got.Entries[j] != wantRecs[i].Entries[j] {
+					t.Fatalf("block %d entry %d mismatch: got=%+v want=%+v", num, j, got.Entries[j], wantRecs[i].Entries[j])
+				}
+			}
+			if complete, present, err := rawdb.ReadHistoryStagingBlockComplete(splitStore, 1, num); err != nil || !present || complete.BlockHash != b.Hash() {
+				t.Fatalf("block %d history staging receipt invalid: complete=%+v present=%v err=%v", num, complete, present, err)
+			}
+		}
+	})
+
+	t.Run("failure_before_promotion_discards_calltrace_and_coverage", func(t *testing.T) {
+		hot, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hot.Close()
+		bc, genHash := makeChain(t, hot, nil)
+		bc.SetAsyncCommit(true)
+		defer func() {
+			bc.commitErr.Store(nil)
+			_ = bc.Close()
+		}()
+
+		blocks := buildBlocks(t, genHash)[:2]
+		injected := errors.New("injected promotion failure after calltrace staging")
+		bc.commitTailTestHook = func(stage string, job *commitJob) error {
+			if stage == "promotion" && job.block.Number() == 1 {
+				return injected
+			}
+			return nil
+		}
+		defer func() { bc.commitTailTestHook = nil }()
+
+		if err := bc.InsertBlocks(blocks); err == nil {
+			t.Fatal("expected InsertBlocks to fail on injected promotion error")
+		}
+		bc.WaitForCommitSettled()
+		if _, ok, err := rawdb.ReadCallTraceBlock(bc.buffer, 1); err != nil || ok {
+			t.Fatalf("failed block 1 call-trace survived discard: ok=%v err=%v", ok, err)
+		}
+		if _, ok, err := rawdb.ReadCallTraceHotCoverage(bc.buffer); err != nil || ok {
+			t.Fatalf("failed block 1 call-trace hot coverage survived discard: ok=%v err=%v", ok, err)
+		}
+	})
 }

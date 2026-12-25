@@ -312,3 +312,44 @@ func TestTxCollectorVMFramesPrecompileAndAncestorRevert(t *testing.T) {
 		t.Fatalf("expected SELFDESTRUCT beneficiary to be indexed, got 0x%x", roles[beneficiary.AccountID()])
 	}
 }
+
+func TestBlockCollectorBuildRecordDefensiveCopyAndTakeRawRecord(t *testing.T) {
+	a1 := testAddr(0x01).AccountID()
+	a2 := testAddr(0x02).AccountID()
+
+	var bc BlockCollector
+	bc.Reset(77, 2)
+	var tc TxCollector
+	tc.Reset()
+	tc.Add(a2, rawdb.CallTraceRoleTo)
+	tc.Add(a1, rawdb.CallTraceRoleFrom)
+	bc.FlushTx(1, true, &tc)
+	tc.Reset()
+	tc.Add(a1, rawdb.CallTraceRoleTo)
+	bc.FlushTx(1, true, &tc)
+
+	// BuildRecord must return an independent normalized copy without mutating bc.Entries.
+	built := bc.BuildRecord()
+	if len(bc.Entries) != 3 {
+		t.Fatalf("BuildRecord mutated bc.Entries len = %d, want 3", len(bc.Entries))
+	}
+	if len(built.Entries) != 2 || built.Entries[0].Addr != a1 || built.Entries[0].Role != (rawdb.CallTraceRoleFrom|rawdb.CallTraceRoleTo) {
+		t.Fatalf("unexpected BuildRecord output: %+v", built.Entries)
+	}
+
+	// Mutating bc after BuildRecord (e.g. Reset) must not corrupt built.Entries.
+	builtSnap := append([]rawdb.CallTraceBlockEntry(nil), built.Entries...)
+	rawRec := bc.TakeRawRecord()
+	if bc.Entries != nil {
+		t.Fatalf("TakeRawRecord did not detach bc.Entries")
+	}
+	rawRec.Entries = rawdb.NormalizeCallTraceBlockEntries(rawRec.Entries)
+	if len(rawRec.Entries) != len(builtSnap) {
+		t.Fatalf("normalized TakeRawRecord len=%d != BuildRecord len=%d", len(rawRec.Entries), len(builtSnap))
+	}
+	for i := range builtSnap {
+		if rawRec.Entries[i] != builtSnap[i] || built.Entries[i] != builtSnap[i] {
+			t.Fatalf("entry %d mismatch: raw=%+v built=%+v snap=%+v", i, rawRec.Entries[i], built.Entries[i], builtSnap[i])
+		}
+	}
+}

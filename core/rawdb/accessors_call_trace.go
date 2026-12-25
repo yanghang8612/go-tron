@@ -83,6 +83,23 @@ func WriteCallTraceBlock(db ethdb.KeyValueWriter, rec *CallTraceBlockRecord) err
 	return WriteCallTraceBlockEncoded(db, rec.BlockNum, encoded)
 }
 
+// WriteNormalizedCallTraceBlock encodes an already-normalized CallTraceBlockRecord
+// and transfers ownership of the freshly encoded slice when db supports
+// ownedValueWriter (e.g. blockbuffer.Buffer or blockbuffer.LayerView).
+func WriteNormalizedCallTraceBlock(db ethdb.KeyValueWriter, rec *CallTraceBlockRecord) error {
+	if db == nil {
+		return errors.New("rawdb: nil writer for call-trace block")
+	}
+	encoded, err := EncodeNormalizedCallTraceBlock(rec)
+	if err != nil {
+		return err
+	}
+	if owned, ok := db.(ownedValueWriter); ok {
+		return owned.PutOwnedValue(callTraceBlockKey(rec.BlockNum), encoded)
+	}
+	return WriteCallTraceBlockEncoded(db, rec.BlockNum, encoded)
+}
+
 // WriteCallTraceBlockEncoded persists a pre-encoded call-trace block value.
 func WriteCallTraceBlockEncoded(db ethdb.KeyValueWriter, blockNum uint64, encoded []byte) error {
 	if db == nil {
@@ -259,6 +276,8 @@ func decodeCallTracePostingFrame(data []byte) ([]CallTraceHit, error) {
 // BuildHotCallTracePostings materializes epoch-prefixed call-trace-posting-v1
 // frames for canonical blocks [fromBlock, toBlock] into db and advances
 // StageCallTraceIndex. Frames never cross a 65,536-block epoch boundary.
+// Missing blocks are skipped so sparse synthetic fixtures continue to work;
+// production callers must use BuildHotCallTracePostingsStrict.
 //
 // txBeginFn returns the first global txNum of blockNum (typically from
 // StateTxRange.BeginTxNum). blockHashFn returns the canonical block hash of
@@ -269,6 +288,31 @@ func BuildHotCallTracePostings(
 	fromBlock, toBlock uint64,
 	txBeginFn func(blockNum uint64) (uint64, error),
 	blockHashFn func(blockNum uint64) (common.Hash, error),
+) (uint64, error) {
+	return buildHotCallTracePostings(ctx, db, fromBlock, toBlock, txBeginFn, blockHashFn, false)
+}
+
+// BuildHotCallTracePostingsStrict is the fail-closed variant of
+// BuildHotCallTracePostings: every block in [fromBlock, toBlock] must have a
+// durable call-trace-block-v1 row on disk, preventing unflushed hot blocks from
+// being silently skipped while StageCallTraceIndex advances past them.
+func BuildHotCallTracePostingsStrict(
+	ctx context.Context,
+	db ethdb.KeyValueStore,
+	fromBlock, toBlock uint64,
+	txBeginFn func(blockNum uint64) (uint64, error),
+	blockHashFn func(blockNum uint64) (common.Hash, error),
+) (uint64, error) {
+	return buildHotCallTracePostings(ctx, db, fromBlock, toBlock, txBeginFn, blockHashFn, true)
+}
+
+func buildHotCallTracePostings(
+	ctx context.Context,
+	db ethdb.KeyValueStore,
+	fromBlock, toBlock uint64,
+	txBeginFn func(blockNum uint64) (uint64, error),
+	blockHashFn func(blockNum uint64) (common.Hash, error),
+	strictMissing bool,
 ) (uint64, error) {
 	if db == nil {
 		return 0, errors.New("rawdb: nil db for BuildHotCallTracePostings")
@@ -305,7 +349,13 @@ func BuildHotCallTracePostings(
 			if err != nil {
 				return indexed, fmt.Errorf("rawdb: read call-trace block %d: %w", blk, err)
 			}
-			if !ok || len(rec.Entries) == 0 {
+			if !ok || rec == nil {
+				if strictMissing {
+					return indexed, fmt.Errorf("rawdb: missing hot call-trace block %d in [%d,%d]", blk, fromBlock, toBlock)
+				}
+				continue
+			}
+			if len(rec.Entries) == 0 {
 				continue
 			}
 			beginTxNum, err := txBeginFn(blk)
@@ -723,6 +773,50 @@ func DeleteCallTraceBlocksRange(db ethdb.KeyValueStore, fromBlock, toBlockExclus
 		return nil
 	}
 	return deleteKeyRange(db, callTraceBlockKey(fromBlock), callTraceBlockKey(toBlockExclusive))
+}
+
+// DeleteCallTraceBlocksRangeIfPresent deletes call-trace-block-v1 keys in
+// [fromBlock, toBlockExclusive) only when at least one key exists in that
+// range, avoiding redundant range tombstones on nodes without CallTraces.
+func DeleteCallTraceBlocksRangeIfPresent(db ethdb.KeyValueStore, fromBlock, toBlockExclusive uint64) error {
+	if db == nil || toBlockExclusive <= fromBlock {
+		return nil
+	}
+	var startSuffix [8]byte
+	binary.BigEndian.PutUint64(startSuffix[:], fromBlock)
+	end := callTraceBlockKey(toBlockExclusive)
+	it := db.NewIterator(callTraceBlockPrefix, startSuffix[:])
+	hasAny := it.Next() && bytes.Compare(it.Key(), end) < 0
+	iterErr := it.Error()
+	it.Release()
+	if iterErr != nil {
+		return iterErr
+	}
+	if !hasAny {
+		return nil
+	}
+	return deleteKeyRange(db, callTraceBlockKey(fromBlock), end)
+}
+
+// DeleteCallTracePostingsFromEpoch deletes all hot call-trace-posting-v1 keys
+// belonging to epochs >= fromEpoch when any such key is present.
+func DeleteCallTracePostingsFromEpoch(db ethdb.KeyValueStore, fromEpoch uint64) error {
+	if db == nil {
+		return errors.New("rawdb: nil db for DeleteCallTracePostingsFromEpoch")
+	}
+	var startSuffix [8]byte
+	binary.BigEndian.PutUint64(startSuffix[:], fromEpoch)
+	it := db.NewIterator(callTracePostingPrefix, startSuffix[:])
+	hasAny := it.Next()
+	iterErr := it.Error()
+	it.Release()
+	if iterErr != nil {
+		return iterErr
+	}
+	if !hasAny {
+		return nil
+	}
+	return deleteKeyRange(db, callTracePostingEpochPrefix(fromEpoch), prefixUpperBound(callTracePostingPrefix))
 }
 
 func deleteKeyRange(db ethdb.KeyValueStore, start, end []byte) error {

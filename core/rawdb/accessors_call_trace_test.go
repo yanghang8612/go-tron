@@ -155,4 +155,31 @@ func TestCallTraceHotPostingsEpochAndPrune(t *testing.T) {
 	if len(remaining) != 2 || remaining[0].BlockNum != 65536 {
 		t.Fatalf("expected only epoch 1 (block 65536) remaining, got %+v", remaining)
 	}
+
+	// Strict posting builder must fail closed on missing blocks.
+	if _, err := BuildHotCallTracePostingsStrict(
+		context.Background(),
+		db,
+		65536,
+		65538, // block 65538 was never written
+		func(blk uint64) (uint64, error) { return blk * 10, nil },
+		func(blk uint64) (common.Hash, error) { return common.Hash{byte(blk)}, nil },
+	); err == nil {
+		t.Fatal("expected BuildHotCallTracePostingsStrict to fail closed on missing block 65538")
+	}
+
+	// DeleteCallTracePostingsFromEpoch removes epochs >= 1 cleanly.
+	if err := DeleteCallTracePostingsFromEpoch(db, 1); err != nil {
+		t.Fatalf("DeleteCallTracePostingsFromEpoch(1): %v", err)
+	}
+	var afterEpochDel []CallTraceHit
+	if err := IterateHotCallTracePostings(context.Background(), db, alice, 0, 65537, 0, false, 0, false, func(h CallTraceHit) (bool, error) {
+		afterEpochDel = append(afterEpochDel, h)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("post-epoch-delete scan: %v", err)
+	}
+	if len(afterEpochDel) != 0 {
+		t.Fatalf("expected 0 postings after DeleteCallTracePostingsFromEpoch(1), got %+v", afterEpochDel)
+	}
 }

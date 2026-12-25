@@ -947,6 +947,8 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 		rawdb.StageChainFreezer,
 		rawdb.StageChainFreezerStateRootPrune,
 		rawdb.StageChainFreezerBlockHashPrune,
+		rawdb.StageSnapshotCallTraceBuild,
+		rawdb.StageCallTraceHotPrune,
 	} {
 		row, present, err := rawdb.ReadStageProgressRow(bc.db, stage)
 		if err != nil {
@@ -955,6 +957,45 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 		if present && row.BlockNum >= height {
 			if err = rawdb.WriteStageProgressWithHash(transition, stage, height, target.Hash()); err != nil {
 				return err
+			}
+		}
+	}
+	hotCallTraceMeta, hasHotCallTrace, err := rawdb.ReadCallTraceHotCoverage(bc.db)
+	if err != nil {
+		return err
+	}
+	if hasHotCallTrace && (hotCallTraceMeta.FromBlock > height || (hotCallTraceMeta.FromBlock == height && hotCallTraceMeta.FromHash != target.Hash())) {
+		if err = rawdb.DeleteCallTraceHotCoverage(transition); err != nil {
+			return err
+		}
+	}
+	var (
+		needDeleteCallTracePostings bool
+		callTraceRewindEpoch        uint64
+	)
+	if ctRow, present, err := rawdb.ReadStageProgressRow(bc.db, rawdb.StageCallTraceIndex); err != nil {
+		return err
+	} else if present && (ctRow.BlockNum > height || (ctRow.BlockNum == height && ctRow.HasBlockHash && ctRow.BlockHash != target.Hash())) {
+		needDeleteCallTracePostings = true
+		callTraceRewindEpoch = rawdb.CallTracePostingEpoch(height)
+		if callTraceRewindEpoch == 0 || (hasHotCallTrace && hotCallTraceMeta.FromBlock > callTraceRewindEpoch*rawdb.CallTracePostingEpochBlocks-1) {
+			if err = rawdb.DeleteStageProgress(transition, rawdb.StageCallTraceIndex); err != nil {
+				return err
+			}
+		} else {
+			prevEpochEnd := callTraceRewindEpoch*rawdb.CallTracePostingEpochBlocks - 1
+			prevHash, hasPrevHash, err := rawdb.ReadBlockHashByNumberStrict(bc.chaindb, prevEpochEnd)
+			if err != nil {
+				return err
+			}
+			if hasPrevHash {
+				if err = rawdb.WriteStageProgressWithHash(transition, rawdb.StageCallTraceIndex, prevEpochEnd, prevHash); err != nil {
+					return err
+				}
+			} else {
+				if err = rawdb.WriteStageProgress(transition, rawdb.StageCallTraceIndex, prevEpochEnd); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -1149,6 +1190,16 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 		}
 		if err := histCfg.DeleteHotHistoryTxRange(bc.db, b.Number()); err != nil {
 			return fmt.Errorf("delete state tx range %d: %w", b.Number(), err)
+		}
+	}
+	if currentHead > height {
+		if err := rawdb.DeleteCallTraceBlocksRangeIfPresent(bc.db, height+1, currentHead+1); err != nil {
+			return fmt.Errorf("delete orphan call-trace blocks [%d,%d]: %w", height+1, currentHead, err)
+		}
+	}
+	if needDeleteCallTracePostings {
+		if err := rawdb.DeleteCallTracePostingsFromEpoch(bc.db, callTraceRewindEpoch); err != nil {
+			return fmt.Errorf("delete orphan call-trace postings from epoch %d: %w", callTraceRewindEpoch, err)
 		}
 	}
 

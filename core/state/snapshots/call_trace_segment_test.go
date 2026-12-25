@@ -293,4 +293,17 @@ func TestCallTraceColdSegment3TierBigChunkRoutingAndMerge(t *testing.T) {
 	if etlHits != 10 {
 		t.Fatalf("ref3 bn128 hits = %d, want 10", etlHits)
 	}
+
+	// 8. Verify BuildCallTraceSegmentFromRawDB fails closed if any block in [fromBlock, toBlock] is missing.
+	if _, err := BuildCallTraceSegmentFromRawDB(
+		context.Background(),
+		memDB,
+		dir,
+		151,
+		161, // block 161 is not written to memDB
+		func(blk uint64) (uint64, error) { return 200_000 + (blk-151)*10, nil },
+		func(blk uint64) (common.Hash, error) { return common.BytesToHash([]byte{byte(blk)}), nil },
+	); err == nil {
+		t.Fatal("expected BuildCallTraceSegmentFromRawDB to fail closed on missing hot call-trace block 161")
+	}
 }

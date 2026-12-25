@@ -2,12 +2,14 @@ package rawdb
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
-	"sort"
+	"runtime"
+	"slices"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
@@ -120,11 +122,28 @@ type CallTraceColdReader interface {
 }
 
 const (
-	callTraceBlockFormatVersion   = uint8(1)
-	callTraceBlockFlagCompressed  = uint8(1 << 0)
-	callTraceBlockCompressMinSize = 256
-	callTraceBlockMaxDecodedSize  = 64 << 20
+	callTraceBlockFormatVersion    = uint8(1)
+	callTraceBlockFlagCompressed   = uint8(1 << 0)
+	callTraceBlockCompressMinSize  = 256
+	callTraceBlockMaxDecodedSize   = 64 << 20
+	callTraceZstdWindowSize        = 256 << 10
+	callTraceZstdMinEncoderWorkers = 2
+	callTraceZstdMaxEncoderWorkers = 4
 )
+
+func callTraceZstdEncoderConcurrency(procs int) int {
+	if procs <= 0 {
+		return callTraceZstdMinEncoderWorkers
+	}
+	c := (procs + 1) / 2
+	if c < callTraceZstdMinEncoderWorkers {
+		return callTraceZstdMinEncoderWorkers
+	}
+	if c > callTraceZstdMaxEncoderWorkers {
+		return callTraceZstdMaxEncoderWorkers
+	}
+	return c
+}
 
 var (
 	callTraceZstdOnce sync.Once
@@ -135,7 +154,13 @@ var (
 
 func callTraceZstdCodecs() (*zstd.Encoder, *zstd.Decoder, error) {
 	callTraceZstdOnce.Do(func() {
-		callTraceZstdEnc, callTraceZstdErr = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+		callTraceZstdEnc, callTraceZstdErr = zstd.NewWriter(
+			nil,
+			zstd.WithEncoderLevel(zstd.SpeedDefault),
+			zstd.WithWindowSize(callTraceZstdWindowSize),
+			zstd.WithLowerEncoderMem(true),
+			zstd.WithEncoderConcurrency(callTraceZstdEncoderConcurrency(runtime.GOMAXPROCS(0))),
+		)
 		if callTraceZstdErr != nil {
 			return
 		}
@@ -154,11 +179,11 @@ func NormalizeCallTraceBlockEntries(entries []CallTraceBlockEntry) []CallTraceBl
 	if len(entries) <= 1 {
 		return entries
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		if cmp := bytes.Compare(entries[i].Addr[:], entries[j].Addr[:]); cmp != 0 {
-			return cmp < 0
+	slices.SortFunc(entries, func(a, b CallTraceBlockEntry) int {
+		if c := bytes.Compare(a.Addr[:], b.Addr[:]); c != 0 {
+			return c
 		}
-		return entries[i].TxIndex < entries[j].TxIndex
+		return cmp.Compare(a.TxIndex, b.TxIndex)
 	})
 	out := entries[:1]
 	for i := 1; i < len(entries); i++ {
@@ -181,22 +206,35 @@ func NormalizeCallTraceBlockEntries(entries []CallTraceBlockEntry) []CallTraceBl
 //	  for each unique addr (strictly ascending 20B):
 //	    addr(20B) || count(uvarint) || delta-uvarint(txIndex[0..count-1]) || role[0..count-1](count bytes)
 func EncodeCallTraceBlock(rec *CallTraceBlockRecord) ([]byte, error) {
+	return encodeCallTraceBlock(rec, false)
+}
+
+// EncodeNormalizedCallTraceBlock encodes a record whose Entries have already
+// been normalized via NormalizeCallTraceBlockEntries, skipping the redundant
+// sortedness scan while producing byte-identical output.
+func EncodeNormalizedCallTraceBlock(rec *CallTraceBlockRecord) ([]byte, error) {
+	return encodeCallTraceBlock(rec, true)
+}
+
+func encodeCallTraceBlock(rec *CallTraceBlockRecord, normalized bool) ([]byte, error) {
 	if rec == nil {
 		return nil, errors.New("rawdb: nil call-trace block record")
 	}
 	entries := rec.Entries
-	// Ensure sorted & deduplicated without mutating caller slice unexpectedly.
-	needSort := false
-	for i := 1; i < len(entries); i++ {
-		cmp := bytes.Compare(entries[i-1].Addr[:], entries[i].Addr[:])
-		if cmp > 0 || (cmp == 0 && entries[i-1].TxIndex >= entries[i].TxIndex) {
-			needSort = true
-			break
+	if !normalized {
+		// Ensure sorted & deduplicated without mutating caller slice unexpectedly.
+		needSort := false
+		for i := 1; i < len(entries); i++ {
+			c := bytes.Compare(entries[i-1].Addr[:], entries[i].Addr[:])
+			if c > 0 || (c == 0 && entries[i-1].TxIndex >= entries[i].TxIndex) {
+				needSort = true
+				break
+			}
 		}
-	}
-	if needSort {
-		entries = append([]CallTraceBlockEntry(nil), entries...)
-		entries = NormalizeCallTraceBlockEntries(entries)
+		if needSort {
+			entries = append([]CallTraceBlockEntry(nil), entries...)
+			entries = NormalizeCallTraceBlockEntries(entries)
+		}
 	}
 
 	// Count unique addresses first.
@@ -238,7 +276,7 @@ func EncodeCallTraceBlock(rec *CallTraceBlockRecord) ([]byte, error) {
 
 	flags := uint8(0)
 	payload := raw
-	if len(raw) >= callTraceBlockCompressMinSize {
+	if len(raw) >= callTraceBlockCompressMinSize && len(raw) <= callTraceBlockMaxDecodedSize {
 		enc, _, err := callTraceZstdCodecs()
 		if err != nil {
 			return nil, err
@@ -332,7 +370,7 @@ func DecodeCallTraceBlock(blockNum uint64, data []byte) (*CallTraceBlockRecord, 
 		}
 		pos += cn
 
-		txIndices := make([]uint32, int(count))
+		startIdx := len(entries)
 		var prevTx uint64
 		for k := uint64(0); k < count; k++ {
 			delta, dn := binary.Uvarint(body[pos:])
@@ -352,18 +390,17 @@ func DecodeCallTraceBlock(blockNum uint64, data []byte) (*CallTraceBlockRecord, 
 			if cur > math.MaxUint32 {
 				return nil, fmt.Errorf("rawdb: call-trace block %d txIndex overflow", blockNum)
 			}
-			txIndices[k] = uint32(cur)
+			entries = append(entries, CallTraceBlockEntry{
+				Addr:    addr,
+				TxIndex: uint32(cur),
+			})
 			prevTx = cur
 		}
 		if len(body)-pos < int(count) {
 			return nil, fmt.Errorf("rawdb: call-trace block %d truncated role bytes", blockNum)
 		}
 		for k := uint64(0); k < count; k++ {
-			entries = append(entries, CallTraceBlockEntry{
-				Addr:    addr,
-				TxIndex: txIndices[k],
-				Role:    CallTraceRole(body[pos+int(k)]),
-			})
+			entries[startIdx+int(k)].Role = CallTraceRole(body[pos+int(k)])
 		}
 		pos += int(count)
 	}

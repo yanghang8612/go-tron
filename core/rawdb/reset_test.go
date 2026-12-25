@@ -34,6 +34,20 @@ func TestResetMutableStateClearsDomainsAndPostings(t *testing.T) {
 	if err := WriteSyncStagedBlock(db, staged); err != nil {
 		t.Fatal(err)
 	}
+	ctAddr := testCallTraceAddr(0x09)
+	if err := WriteCallTraceBlock(db, &CallTraceBlockRecord{
+		BlockNum: 1,
+		TxCount:  1,
+		Entries:  []CallTraceBlockEntry{{Addr: ctAddr, TxIndex: 0, Role: CallTraceRoleFrom}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteCallTraceHotCoverage(db, CallTraceHotCoverageMeta{FromBlock: 1, FromHash: common.Hash{0x01}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put(callTracePostingKey(0, ctAddr, 1), []byte{1}); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := ResetMutableState(db); err != nil {
 		t.Fatalf("reset: %v", err)
@@ -49,12 +63,18 @@ func TestResetMutableStateClearsDomainsAndPostings(t *testing.T) {
 	if _, ok, err := ReadSyncStagedBlock(db, staged.Number()); err != nil || ok {
 		t.Fatalf("sync staged block survived reset: ok=%v err=%v", ok, err)
 	}
-	for _, prefix := range [][]byte{stateChangePostingV4Prefix, stateChangeKeyDirectoryPrefix} {
+	for _, prefix := range [][]byte{
+		stateChangePostingV4Prefix,
+		stateChangeKeyDirectoryPrefix,
+		callTraceBlockPrefix,
+		callTracePostingPrefix,
+		callTraceMetaPrefix,
+	} {
 		it := db.NewIterator(prefix, nil)
 		hasRow := it.Next()
 		it.Release()
 		if hasRow {
-			t.Fatalf("state change posting prefix %q survived reset", prefix)
+			t.Fatalf("mutable prefix %q survived reset", prefix)
 		}
 	}
 }

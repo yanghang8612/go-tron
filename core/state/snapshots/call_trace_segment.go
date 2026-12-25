@@ -503,11 +503,11 @@ func BuildCallTraceSegmentFromRawDB(
 		if err != nil {
 			return SegmentRef{}, fmt.Errorf("snapshots: read call-trace block %d: %w", blk, err)
 		}
-		var txCount uint32
-		if ok && rec != nil {
-			txCount = rec.TxCount
-			precompileMask |= rec.PrecompilePresenceMask
+		if !ok || rec == nil {
+			return SegmentRef{}, fmt.Errorf("snapshots: missing hot call-trace block %d in [%d,%d]", blk, fromBlock, toBlock)
 		}
+		txCount := rec.TxCount
+		precompileMask |= rec.PrecompilePresenceMask
 		blockTable[i] = callTraceBlockTxEntry{beginTxNum: beginTx, txCount: txCount}
 		endTx := beginTx
 		if txCount > 0 {
@@ -516,7 +516,7 @@ func BuildCallTraceSegmentFromRawDB(
 		if endTx > toTxNum {
 			toTxNum = endTx
 		}
-		if !ok || rec == nil || len(rec.Entries) == 0 {
+		if len(rec.Entries) == 0 {
 			continue
 		}
 		for _, e := range rec.Entries {

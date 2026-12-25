@@ -426,3 +426,18 @@ func (b *BlockCollector) BuildRecord() *rawdb.CallTraceBlockRecord {
 		Entries:                entries,
 	}
 }
+
+// TakeRawRecord transfers ownership of the collector's accumulated unnormalized
+// Entries slice into a CallTraceBlockRecord in O(1) and detaches b.Entries.
+// Callers must normalize Entries via rawdb.NormalizeCallTraceBlockEntries before
+// encoding with rawdb.EncodeNormalizedCallTraceBlock.
+func (b *BlockCollector) TakeRawRecord() *rawdb.CallTraceBlockRecord {
+	rec := &rawdb.CallTraceBlockRecord{
+		BlockNum:               b.BlockNum,
+		TxCount:                b.TxCount,
+		PrecompilePresenceMask: b.PrecompilePresenceMask,
+		Entries:                b.Entries,
+	}
+	b.Entries = nil
+	return rec
+}

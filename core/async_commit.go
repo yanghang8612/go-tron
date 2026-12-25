@@ -96,6 +96,7 @@ type commitJob struct {
 	txInfoBatchPool   *transactionInfoBatchPool
 	balanceTrace      *blockBalanceTraceData
 	deferredHistory   *deferredHistoryFlush
+	deferredCallTrace *rawdb.CallTraceBlockRecord
 	wasMaintenance    bool
 	maintOldWitnesses []tcommon.Address
 	maintNewWitnesses []tcommon.Address
@@ -215,6 +216,7 @@ func (bc *BlockChain) commitAsync(
 	txInfos []*corepb.TransactionInfo,
 	balanceTrace *blockBalanceTraceData,
 	deferredHistory *deferredHistoryFlush,
+	deferredCallTrace *rawdb.CallTraceBlockRecord,
 ) (retErr error) {
 	historyHandedOff := false
 	defer func() {
@@ -277,6 +279,7 @@ func (bc *BlockChain) commitAsync(
 		txInfos:           txInfos,
 		balanceTrace:      balanceTrace,
 		deferredHistory:   deferredHistory,
+		deferredCallTrace: deferredCallTrace,
 		wasMaintenance:    wasMaintenanceBlock,
 		maintOldWitnesses: maintOldWitnesses,
 		maintNewWitnesses: maintNewWitnesses,
@@ -498,6 +501,21 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 				bc.failCommit(job, fmt.Errorf("async commit history staging complete block %d: %w", job.block.Number(), err))
 				return
 			}
+		}
+	}
+	if job.deferredCallTrace != nil {
+		if bc.commitTailTestHook != nil {
+			if err := bc.commitTailTestHook("calltrace", job); err != nil {
+				bc.failCommit(job, err)
+				return
+			}
+		}
+		// Write CallTraces through the bare LayerView (never stageWriter) so
+		// CallTraces never enter the history-staging block hash and always
+		// route via DirectHistoryStore into history/ on flush.
+		if err := bc.stageCallTrace(index, job.deferredCallTrace, job.block.Hash()); err != nil {
+			bc.failCommit(job, fmt.Errorf("async commit calltrace block %d: %w", job.block.Number(), err))
+			return
 		}
 	}
 	job.deferredStateCommit += time.Since(phaseStarted)

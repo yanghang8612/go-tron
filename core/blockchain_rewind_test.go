@@ -523,8 +523,10 @@ func TestRestartSyncFromHeightIncrementalUnwind(t *testing.T) {
 	if idx := rawdb.ReadTransactionIndex(bc.ChainDB(), tx4Hash[:]); idx != nil {
 		t.Fatalf("future tx index survived rewind: %d", *idx)
 	}
-	if got := rawdb.ReadLatestPbftBlockNum(diskdb); got != -1 {
-		t.Fatalf("future latest PBFT survived rewind: %d", got)
+	// Incremental rewind clamps LATEST_PBFT_BLOCK_NUM to the retained canonical
+	// head (matching rawdb.ClampLatestPbftBlockNum) rather than wiping it.
+	if got := rawdb.ReadLatestPbftBlockNum(diskdb); got != 2 {
+		t.Fatalf("latest PBFT after incremental rewind = %d, want 2", got)
 	}
 	if pending, ok := bc.cycleRewards.PendingCycleReward(7, witness); !ok || pending != 3_200 {
 		t.Fatalf("pending cycle reward after rewind = %d ok=%v, want 3200/true", pending, ok)

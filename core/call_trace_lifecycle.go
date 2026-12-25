@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -30,32 +31,111 @@ func (bc *BlockChain) CallTracesEnabled() bool {
 	return bc != nil && bc.config != nil && bc.config.CallTracesEnabled
 }
 
+type callTraceStageStore interface {
+	ethdb.KeyValueReader
+	ethdb.KeyValueWriter
+}
+
+// stageCallTrace normalizes rec in place, persists call-trace-block-v1 into
+// store, and initializes call-trace-meta-v1-hot-coverage on the first captured
+// block. Callers must invoke this strictly in canonical block order (either
+// synchronously under chainmu after settling async commits, or on the single
+// serial FIFO async-commit worker via the bare LayerView).
+func (bc *BlockChain) stageCallTrace(store callTraceStageStore, rec *rawdb.CallTraceBlockRecord, blockHash tcommon.Hash) error {
+	if rec == nil {
+		return nil
+	}
+	rec.Entries = rawdb.NormalizeCallTraceBlockEntries(rec.Entries)
+	if err := rawdb.WriteNormalizedCallTraceBlock(store, rec); err != nil {
+		return fmt.Errorf("stage call-trace block %d: %w", rec.BlockNum, err)
+	}
+	if _, hasCov, covErr := rawdb.ReadCallTraceHotCoverage(store); covErr != nil {
+		return fmt.Errorf("read call-trace hot coverage: %w", covErr)
+	} else if !hasCov {
+		if err := rawdb.WriteCallTraceHotCoverage(store, rawdb.CallTraceHotCoverageMeta{
+			FromBlock: rec.BlockNum,
+			FromHash:  blockHash,
+		}); err != nil {
+			return fmt.Errorf("stage call-trace hot coverage: %w", err)
+		}
+	}
+	return nil
+}
+
 // resolveCallTraceBlockBeginTxNum returns the first global txNum of blockNum.
 // When temporal StateTxRange is present (standard full/archive nodes), it reads
-// the exact canonical BeginTxNum; on dev/test chains without StateTxRange it
-// synthesizes a monotonic per-block slot (blockNum * (1<<20)) so tests and dev
-// nodes still work seamlessly.
+// the exact canonical BeginTxNum; when HistoryEnabled is true, missing
+// StateTxRange fails closed instead of fabricating a synthetic txNum. On
+// lightweight dev/unit-test chains with HistoryEnabled=false it synthesizes a
+// monotonic per-block slot (blockNum * (1<<20)).
 func (bc *BlockChain) resolveCallTraceBlockBeginTxNum(blockNum uint64) (uint64, error) {
+	return bc.resolveCallTraceBlockBeginTxNumWithSnapshots(blockNum, nil)
+}
+
+func (bc *BlockChain) resolveCallTraceBlockBeginTxNumWithSnapshots(blockNum uint64, extraMgr *snapshots.Manager) (uint64, error) {
 	if bc == nil || bc.chaindb == nil {
 		return 0, fmt.Errorf("calltrace: nil blockchain")
 	}
 	if bc.buffer != nil {
-		if tr, ok, err := rawdb.ReadStateTxRange(bc.buffer, blockNum); err == nil && ok {
+		tr, ok, err := rawdb.ReadStateTxRange(bc.buffer, blockNum)
+		if err != nil {
+			return 0, fmt.Errorf("calltrace: read buffered StateTxRange for block %d: %w", blockNum, err)
+		}
+		if ok {
 			return tr.BeginTxNum, nil
 		}
 	}
-	if tr, ok, err := rawdb.ReadStateTxRange(bc.chaindb, blockNum); err == nil && ok {
+	tr, ok, err := rawdb.ReadStateTxRange(bc.chaindb, blockNum)
+	if err != nil {
+		return 0, fmt.Errorf("calltrace: read StateTxRange for block %d: %w", blockNum, err)
+	}
+	if ok {
 		return tr.BeginTxNum, nil
 	}
 	if mgr := bc.stateCodeColdHistory; mgr != nil {
 		if m, ok := mgr.(*snapshots.Manager); ok {
-			if tr, found, err := m.StateTxRangeForBlock(blockNum); err == nil && found && tr != nil {
+			tr, found, err := m.StateTxRangeForBlock(blockNum)
+			if err != nil {
+				return 0, fmt.Errorf("calltrace: read cold StateTxRange for block %d: %w", blockNum, err)
+			}
+			if found && tr != nil {
 				return tr.BeginTxNum, nil
 			}
 		}
 	}
+	if extraMgr != nil {
+		tr, found, err := extraMgr.StateTxRangeForBlock(blockNum)
+		if err != nil {
+			return 0, fmt.Errorf("calltrace: read snapshot StateTxRange for block %d: %w", blockNum, err)
+		}
+		if found && tr != nil {
+			return tr.BeginTxNum, nil
+		}
+	}
+	if bc.config != nil && bc.config.HistoryEnabled {
+		return 0, fmt.Errorf("calltrace: missing StateTxRange for block %d", blockNum)
+	}
 	// Fallback for lightweight dev/unit-test chains without StateTxRange.
 	return blockNum << 20, nil
+}
+
+// callTraceDurableFrontier returns the highest canonical block whose block
+// data and CallTraces rows are durably flushed to bc.db, capped at solidified.
+func (bc *BlockChain) callTraceDurableFrontier(solidified uint64) (uint64, bool, error) {
+	if bc == nil || bc.db == nil {
+		return 0, false, nil
+	}
+	finish, exists, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.db, rawdb.StageFinish, bc.readCanonicalHashStrict)
+	if err != nil {
+		return 0, false, fmt.Errorf("calltrace: verify durable StageFinish: %w", err)
+	}
+	if !exists {
+		return 0, false, nil
+	}
+	if finish > solidified {
+		finish = solidified
+	}
+	return finish, true, nil
 }
 
 func (bc *BlockChain) resolveCallTraceBlockHash(blockNum uint64) (tcommon.Hash, error) {
@@ -116,6 +196,16 @@ func CallTraceMaintenancePassWithOptions(ctx context.Context, bc *BlockChain, sn
 	if head := bc.CurrentBlock(); head != nil && head.Number() < solidified {
 		solidified = head.Number()
 	}
+	durableFinish, hasDurable, err := bc.callTraceDurableFrontier(solidified)
+	if err != nil {
+		return stats, err
+	}
+	if !hasDurable {
+		return stats, nil
+	}
+	resolveBeginTx := func(blk uint64) (uint64, error) {
+		return bc.resolveCallTraceBlockBeginTxNumWithSnapshots(blk, snapshotMgr)
+	}
 
 	hotMeta, hasHot, err := rawdb.ReadCallTraceHotCoverage(bc.db)
 	if err != nil {
@@ -149,10 +239,15 @@ func CallTraceMaintenancePassWithOptions(ctx context.Context, bc *BlockChain, sn
 				if maxEpochs <= 0 && opts.SyncActive {
 					maxEpochs = 4
 				}
-				// Only freeze complete aligned 65,536-block epochs below solidified.
+				// Only freeze complete aligned 65,536-block epochs that are both
+				// below durable StageFinish/solidified AND completely settled out
+				// of bc.buffer so unflushed hot rows are never skipped.
 				nextEpochEnd := ((nextColdFrom / CallTraceColdStepBlocks) + 1)*CallTraceColdStepBlocks - 1
 				var builtRefs []snapshots.SegmentRef
-				for nextEpochEnd <= solidified && nextColdFrom <= nextEpochEnd {
+				for nextEpochEnd <= durableFinish && nextColdFrom <= nextEpochEnd {
+					if bc.buffer == nil || !bc.buffer.HistoryPrefixSettled(nextEpochEnd) {
+						break
+					}
 					if maxEpochs > 0 && len(builtRefs) >= maxEpochs {
 						stats.MoreColdPending = true
 						break
@@ -168,7 +263,7 @@ func CallTraceMaintenancePassWithOptions(ctx context.Context, bc *BlockChain, sn
 						snapshotDir,
 						nextColdFrom,
 						nextEpochEnd,
-						bc.resolveCallTraceBlockBeginTxNum,
+						resolveBeginTx,
 						bc.resolveCallTraceBlockHash,
 					)
 					if err != nil {
@@ -278,15 +373,19 @@ func CallTraceMaintenancePassWithOptions(ctx context.Context, bc *BlockChain, sn
 			if _, cTo, cHas, err := snapshotMgr.CallTraceColdCoverage(); err == nil && cHas {
 				hasCold = true
 				coldTo = cTo
-				if coldTo > 0 {
-					dropped, err := rawdb.PruneHotCallTraceEpochs(bc.db, coldTo)
+				pruneThrough := coldTo
+				if pruneThrough > durableFinish {
+					pruneThrough = durableFinish
+				}
+				if pruneThrough > 0 && bc.buffer != nil && bc.buffer.HistoryPrefixSettled(pruneThrough) {
+					dropped, err := rawdb.PruneHotCallTraceEpochs(bc.db, pruneThrough)
 					if err != nil {
 						return stats, err
 					}
 					if dropped > 0 {
 						stats.HotEpochsPruned = dropped
-						if h, err := bc.resolveCallTraceBlockHash(coldTo); err == nil {
-							_ = rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageCallTraceHotPrune, coldTo, h)
+						if h, err := bc.resolveCallTraceBlockHash(pruneThrough); err == nil {
+							_ = rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageCallTraceHotPrune, pruneThrough, h)
 						}
 					}
 				}
@@ -309,9 +408,10 @@ func CallTraceMaintenancePassWithOptions(ctx context.Context, bc *BlockChain, sn
 	}
 
 	// 2. Materialize hot epoch-prefixed call-trace-posting-v1 frames for the
-	// live tail above coldTo up to solidified (deferred during bulk sync to
-	// avoid transient Pebble write amplification on epochs about to freeze).
-	if !opts.SyncActive && hasHot && solidified >= hotMeta.FromBlock {
+	// live tail above coldTo up to the settled durable frontier (deferred during
+	// bulk sync to avoid transient Pebble write amplification on epochs about to
+	// freeze).
+	if !opts.SyncActive && hasHot && durableFinish >= hotMeta.FromBlock {
 		stageRow, hasStage, err := rawdb.ReadStageProgressRow(bc.db, rawdb.StageCallTraceIndex)
 		if err != nil {
 			return stats, err
@@ -323,13 +423,13 @@ func CallTraceMaintenancePassWithOptions(ctx context.Context, bc *BlockChain, sn
 		if hasStage && stageRow.BlockNum+1 > startBlk {
 			startBlk = stageRow.BlockNum + 1
 		}
-		if startBlk <= solidified {
-			n, err := rawdb.BuildHotCallTracePostings(
+		if startBlk <= durableFinish && bc.buffer != nil && bc.buffer.HistoryPrefixSettled(durableFinish) {
+			n, err := rawdb.BuildHotCallTracePostingsStrict(
 				ctx,
 				bc.db,
 				startBlk,
-				solidified,
-				bc.resolveCallTraceBlockBeginTxNum,
+				durableFinish,
+				resolveBeginTx,
 				bc.resolveCallTraceBlockHash,
 			)
 			if err != nil {

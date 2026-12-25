@@ -95,6 +95,9 @@ var resetMutablePrefixes = [][]byte{
 	rewardViPrefix,
 	taposPrefix,
 	drAccIdxPrefix,
+	callTraceBlockPrefix,
+	callTracePostingPrefix,
+	callTraceMetaPrefix,
 }
 
 func resetMutableHistoryReferences(db ethdb.KeyValueStore) error {
