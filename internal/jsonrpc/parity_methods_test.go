@@ -248,7 +248,7 @@ func TestParityJSONRPCMethods_ServerAndLegacy(t *testing.T) {
 				t.Fatalf("expected -32602 overflow error, got %#v", r["error"])
 			}
 
-			// buildTransaction: wrapped TRON {"entrys":[...]} ABI + extraData on smart contract (API-M1)
+			// buildTransaction: wrapped TRON {"entrys":[...]} ABI (CreateSmartContract ignores extraData like java-tron TronJsonRpcImpl.java:1263)
 			r = postParityRPC(t, tc.handler, "buildTransaction", []any{map[string]any{
 				"from":      "0x1111111111111111111111111111111111111111",
 				"gas":       "0X100",
@@ -260,8 +260,8 @@ func TestParityJSONRPCMethods_ServerAndLegacy(t *testing.T) {
 				t.Fatalf("wrapped ABI + extraData failed: %v", r["error"])
 			}
 			rawData = r["result"].(map[string]any)["transaction"].(map[string]any)["raw_data"].(map[string]any)
-			if rawData["data"] != "deadbeef" {
-				t.Fatalf("CreateSmartContract dropped extraData: %#v", rawData["data"])
+			if rawData["data"] != nil && rawData["data"] != "" {
+				t.Fatalf("CreateSmartContract must ignore extraData like java-tron: got %#v", rawData["data"])
 			}
 
 			// buildTransaction: rejects leading '+' quantity and out-of-range consumeUserResourcePercent

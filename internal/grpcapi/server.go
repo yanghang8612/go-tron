@@ -1512,7 +1512,7 @@ func (s *Server) DelegateResource(_ context.Context, in *contractpb.DelegateReso
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	receiver := common.BytesToAddress(in.ReceiverAddress)
-	tx, err := s.backend.BuildDelegateResourceTransaction(owner, receiver, in.Balance, in.Resource, in.Lock)
+	tx, err := s.backend.BuildDelegateResourceTransaction(owner, receiver, in.Balance, in.Resource, in.Lock, in.LockPeriod)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}

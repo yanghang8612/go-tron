@@ -40,8 +40,8 @@ func (api *API) createAssetIssue(w http.ResponseWriter, r *http.Request) {
 		ID                      string `json:"id"`
 		Visible                 bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -100,6 +100,9 @@ func (api *API) createAssetIssue(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
+		return
+	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
@@ -116,8 +119,8 @@ func (api *API) updateAsset(w http.ResponseWriter, r *http.Request) {
 		NewPublicLimit int64  `json:"new_public_limit"`
 		Visible        bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -146,6 +149,9 @@ func (api *API) updateAsset(w http.ResponseWriter, r *http.Request) {
 		corepb.Transaction_Contract_UpdateAssetContract, c, 0)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
@@ -218,8 +224,8 @@ func (api *API) clearABI(w http.ResponseWriter, r *http.Request) {
 		ContractAddress string `json:"contract_address"`
 		Visible         bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -242,6 +248,9 @@ func (api *API) clearABI(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
+		return
+	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
@@ -262,8 +271,8 @@ func (api *API) updateSetting(w http.ResponseWriter, r *http.Request) {
 		ConsumeUserResourcePercent int64  `json:"consume_user_resource_percent"`
 		Visible                    bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -287,6 +296,9 @@ func (api *API) updateSetting(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
+		return
+	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
@@ -301,8 +313,8 @@ func (api *API) updateEnergyLimit(w http.ResponseWriter, r *http.Request) {
 		OriginEnergyLimit int64  `json:"origin_energy_limit"`
 		Visible           bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -324,6 +336,9 @@ func (api *API) updateEnergyLimit(w http.ResponseWriter, r *http.Request) {
 		corepb.Transaction_Contract_UpdateEnergyLimitContract, c, 0)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)

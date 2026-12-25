@@ -108,6 +108,21 @@ func (msg *jsonrpcMessage) hasValidCallID() bool {
 	return err == nil
 }
 
+// isInvalidNumericCallID reports whether msg.ID is a JSON number literal that
+// failed the signed 64-bit integer check (e.g. 1.5, 1e2, 2^63). Java's
+// JsonRpcRequestValidator echoes that raw numeric ID with a specific message.
+func (msg *jsonrpcMessage) isInvalidNumericCallID() bool {
+	id := bytes.TrimSpace(msg.ID)
+	if len(id) == 0 {
+		return false
+	}
+	if (id[0] < '0' || id[0] > '9') && id[0] != '-' {
+		return false
+	}
+	_, err := strconv.ParseInt(string(id), 10, 64)
+	return err != nil
+}
+
 func (msg *jsonrpcMessage) hasValidVersion() bool {
 	return msg.Version == vsn
 }

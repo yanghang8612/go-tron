@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
+	"strconv"
+	"strings"
 
 	"github.com/tronprotocol/go-tron/common"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -57,6 +60,207 @@ func parseOptionalAddress(s string, visible bool) (common.Address, error) {
 	return parseAddress(s, visible)
 }
 
+// txBuildMeta preserves the raw JSON object of a transaction-builder request so
+// Permission_id (Util.setTransactionPermissionId) and optional extra_data
+// (Util.setTransactionExtraData) can be applied identically to java-tron.
+type txBuildMeta struct {
+	jsonObj *javaJSONNode
+}
+
+func decodeTxBuildBody(w http.ResponseWriter, r *http.Request, dst any) (txBuildMeta, bool) {
+	raw, err := readServletRequestBody(r)
+	if err != nil {
+		writeReadBodyError(w, err)
+		return txBuildMeta{}, false
+	}
+	const maxTxBuildBodyBytes = 4 << 20
+	if err := checkJavaBodySize(raw, maxTxBuildBodyBytes); err != nil {
+		writeReadBodyError(w, err)
+		return txBuildMeta{}, false
+	}
+	raw, err = decodeHTTPPostParams(r, raw)
+	if err != nil {
+		writeHTTPProcessError(w, err)
+		return txBuildMeta{}, false
+	}
+	// Enforce Java JSON parsing (depth / number length / token limits) BEFORE
+	// returning success so Permission_id / extra_data are never silently dropped
+	// when a payload passes Go json.Unmarshal but violates Java constraints.
+	jsonObj, jErr := parseJavaJSONObject(raw)
+	if jErr != nil {
+		writeHTTPProcessError(w, jErr)
+		return txBuildMeta{}, false
+	}
+	isForm := r != nil && r.Header.Get("Content-Type") == "application/x-www-form-urlencoded"
+	// Mirror java-tron Util.getVisiblePost (`Boolean.parseBoolean(getString("visible"))`)
+	// and Jetty form-urlencoded scalar string coercion into Go struct fields.
+	unmarshalRaw := coerceTxBuildFields(raw, jsonObj, dst, isForm)
+	if err := json.Unmarshal(unmarshalRaw, dst); err != nil {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return txBuildMeta{}, false
+	}
+	return txBuildMeta{jsonObj: jsonObj}, true
+}
+
+func coerceTxBuildFields(raw []byte, obj *javaJSONNode, dst any, isForm bool) []byte {
+	if obj == nil || obj.kind != jObject {
+		return raw
+	}
+	var m map[string]json.RawMessage
+	changed := false
+	ensureMap := func() bool {
+		if m != nil {
+			return true
+		}
+		return json.Unmarshal(raw, &m) == nil
+	}
+	if vis, ok := obj.fields["visible"]; ok && vis != nil && vis.kind == jString {
+		if ensureMap() {
+			if strings.EqualFold(vis.str, "true") {
+				m["visible"] = json.RawMessage("true")
+			} else {
+				m["visible"] = json.RawMessage("false")
+			}
+			changed = true
+		}
+	}
+	if isForm && dst != nil {
+		t := reflect.TypeOf(dst)
+		if t.Kind() == reflect.Pointer {
+			t = t.Elem()
+		}
+		if t.Kind() == reflect.Struct {
+			for i := 0; i < t.NumField(); i++ {
+				f := t.Field(i)
+				tag := f.Tag.Get("json")
+				if tag == "" || tag == "-" {
+					continue
+				}
+				name, _, _ := strings.Cut(tag, ",")
+				if name == "" || name == "visible" {
+					continue
+				}
+				node, ok := obj.fields[name]
+				if !ok || node == nil || node.kind != jString {
+					continue
+				}
+				switch f.Type.Kind() {
+				case reflect.Bool:
+					if strings.EqualFold(node.str, "true") {
+						if ensureMap() {
+							m[name] = json.RawMessage("true")
+							changed = true
+						}
+					} else if strings.EqualFold(node.str, "false") {
+						if ensureMap() {
+							m[name] = json.RawMessage("false")
+							changed = true
+						}
+					}
+				case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+					if _, err := strconv.ParseInt(node.str, 10, 64); err == nil {
+						if ensureMap() {
+							m[name] = json.RawMessage(node.str)
+							changed = true
+						}
+					}
+				case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+					if _, err := strconv.ParseUint(node.str, 10, 64); err == nil {
+						if ensureMap() {
+							m[name] = json.RawMessage(node.str)
+							changed = true
+						}
+					}
+				}
+			}
+		}
+	}
+	if !changed {
+		return raw
+	}
+	patched, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return patched
+}
+
+// rawJSONContainsUnpairedSurrogate scans a raw JSON slice for any string token
+// containing an unpaired UTF-16 surrogate escape (\uD800..\uDFFF).
+func rawJSONContainsUnpairedSurrogate(raw []byte) bool {
+	inString := false
+	for i := 0; i < len(raw); i++ {
+		if !inString {
+			if raw[i] == '"' {
+				inString = true
+			}
+			continue
+		}
+		if raw[i] == '"' {
+			inString = false
+			continue
+		}
+		if raw[i] != '\\' {
+			continue
+		}
+		if i+1 >= len(raw) {
+			return false
+		}
+		if raw[i+1] != 'u' {
+			i++
+			continue
+		}
+		if i+6 > len(raw) {
+			return false
+		}
+		code, err := strconv.ParseUint(string(raw[i+2:i+6]), 16, 16)
+		if err != nil {
+			i += 5
+			continue
+		}
+		switch {
+		case code >= 0xD800 && code <= 0xDBFF:
+			if i+12 <= len(raw) && raw[i+6] == '\\' && raw[i+7] == 'u' {
+				low, lerr := strconv.ParseUint(string(raw[i+8:i+12]), 16, 16)
+				if lerr == nil && low >= 0xDC00 && low <= 0xDFFF {
+					i += 11
+					continue
+				}
+			}
+			return true
+		case code >= 0xDC00 && code <= 0xDFFF:
+			return true
+		}
+		i += 5
+	}
+	return false
+}
+
+func applyTxBuildMeta(w http.ResponseWriter, tx *corepb.Transaction, meta txBuildMeta, visible, allowExtraData bool) bool {
+	if tx == nil || meta.jsonObj == nil {
+		return true
+	}
+	permID, permErr := parseJavaPermissionIDNode(meta.jsonObj)
+	if permErr != nil {
+		writeHTTPProcessError(w, permErr)
+		return false
+	}
+	if permID > 0 && tx.RawData != nil && len(tx.RawData.Contract) > 0 {
+		tx.RawData.Contract[0].PermissionId = permID
+	}
+	if allowExtraData {
+		extraData, edErr := parseJavaExtraDataNode(meta.jsonObj, visible)
+		if edErr != nil {
+			writeHTTPProcessError(w, edErr)
+			return false
+		}
+		if len(extraData) > 0 && tx.RawData != nil {
+			tx.RawData.Data = extraData
+		}
+	}
+	return true
+}
+
 func (api *API) transferAsset(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
@@ -69,8 +273,8 @@ func (api *API) transferAsset(w http.ResponseWriter, r *http.Request) {
 		Amount       int64  `json:"amount"`
 		Visible      bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -93,6 +297,9 @@ func (api *API) transferAsset(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, true) {
+		return
+	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
@@ -108,8 +315,8 @@ func (api *API) participateAssetIssue(w http.ResponseWriter, r *http.Request) {
 		Amount       int64  `json:"amount"`
 		Visible      bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -132,6 +339,9 @@ func (api *API) participateAssetIssue(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
+		return
+	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
@@ -145,8 +355,8 @@ func (api *API) createWitness(w http.ResponseWriter, r *http.Request) {
 		URL          string `json:"url"`
 		Visible      bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -162,6 +372,9 @@ func (api *API) createWitness(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildCreateWitnessTransaction(owner, url)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
@@ -180,8 +393,8 @@ func (api *API) voteWitnessAccount(w http.ResponseWriter, r *http.Request) {
 		} `json:"votes"`
 		Visible bool `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -203,6 +416,9 @@ func (api *API) voteWitnessAccount(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
+		return
+	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
@@ -216,8 +432,8 @@ func (api *API) updateWitness(w http.ResponseWriter, r *http.Request) {
 		UpdateURL    string `json:"update_url"`
 		Visible      bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -235,6 +451,9 @@ func (api *API) updateWitness(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
+		return
+	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
@@ -247,8 +466,8 @@ func (api *API) withdrawBalance(w http.ResponseWriter, r *http.Request) {
 		OwnerAddress string `json:"owner_address"`
 		Visible      bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -259,6 +478,9 @@ func (api *API) withdrawBalance(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildWithdrawBalanceTransaction(owner)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
@@ -274,8 +496,8 @@ func (api *API) updateBrokerage(w http.ResponseWriter, r *http.Request) {
 		Brokerage    int32  `json:"brokerage"`
 		Visible      bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -286,6 +508,9 @@ func (api *API) updateBrokerage(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildUpdateBrokerageTransaction(owner, body.Brokerage)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
@@ -304,8 +529,8 @@ func (api *API) freezeBalance(w http.ResponseWriter, r *http.Request) {
 		ReceiverAddress string        `json:"receiver_address"`
 		Visible         bool          `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -324,6 +549,9 @@ func (api *API) freezeBalance(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
+		return
+	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
@@ -338,8 +566,8 @@ func (api *API) unfreezeBalance(w http.ResponseWriter, r *http.Request) {
 		ReceiverAddress string        `json:"receiver_address"`
 		Visible         bool          `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -358,6 +586,9 @@ func (api *API) unfreezeBalance(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
+		return
+	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
@@ -372,8 +603,8 @@ func (api *API) freezeBalanceV2(w http.ResponseWriter, r *http.Request) {
 		Resource      ResourceField `json:"resource"`
 		Visible       bool          `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -385,6 +616,9 @@ func (api *API) freezeBalanceV2(w http.ResponseWriter, r *http.Request) {
 		corepb.ResourceCode(body.Resource))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
@@ -401,8 +635,8 @@ func (api *API) unfreezeBalanceV2(w http.ResponseWriter, r *http.Request) {
 		Resource        ResourceField `json:"resource"`
 		Visible         bool          `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -414,6 +648,9 @@ func (api *API) unfreezeBalanceV2(w http.ResponseWriter, r *http.Request) {
 		corepb.ResourceCode(body.Resource))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
@@ -428,8 +665,8 @@ func (api *API) cancelAllUnfreezeV2(w http.ResponseWriter, r *http.Request) {
 		OwnerAddress string `json:"owner_address"`
 		Visible      bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -440,6 +677,9 @@ func (api *API) cancelAllUnfreezeV2(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildCancelAllUnfreezeV2Transaction(owner)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
@@ -456,10 +696,11 @@ func (api *API) delegateResource(w http.ResponseWriter, r *http.Request) {
 		Balance         int64         `json:"balance"`
 		Resource        ResourceField `json:"resource"`
 		Lock            bool          `json:"lock"`
+		LockPeriod      int64         `json:"lock_period"`
 		Visible         bool          `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -473,9 +714,12 @@ func (api *API) delegateResource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tx, err := api.backend.BuildDelegateResourceTransaction(owner, receiver, body.Balance,
-		corepb.ResourceCode(body.Resource), body.Lock)
+		corepb.ResourceCode(body.Resource), body.Lock, body.LockPeriod)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
@@ -493,8 +737,8 @@ func (api *API) undelegateResource(w http.ResponseWriter, r *http.Request) {
 		Resource        ResourceField `json:"resource"`
 		Visible         bool          `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -513,6 +757,9 @@ func (api *API) undelegateResource(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
+		return
+	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
@@ -525,8 +772,8 @@ func (api *API) withdrawExpireUnfreeze(w http.ResponseWriter, r *http.Request) {
 		OwnerAddress string `json:"owner_address"`
 		Visible      bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -537,6 +784,9 @@ func (api *API) withdrawExpireUnfreeze(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildWithdrawExpireUnfreezeTransaction(owner)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)

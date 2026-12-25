@@ -529,7 +529,7 @@ func (s *stubBackend) BuildFreezeBalanceV2Transaction(owner common.Address, amou
 func (s *stubBackend) BuildUnfreezeBalanceV2Transaction(owner common.Address, amount int64, resource corepb.ResourceCode) (*corepb.Transaction, error) {
 	return &corepb.Transaction{RawData: &corepb.TransactionRaw{}}, nil
 }
-func (s *stubBackend) BuildDelegateResourceTransaction(owner, receiver common.Address, balance int64, resource corepb.ResourceCode, lock bool) (*corepb.Transaction, error) {
+func (s *stubBackend) BuildDelegateResourceTransaction(owner, receiver common.Address, balance int64, resource corepb.ResourceCode, lock bool, lockPeriod int64) (*corepb.Transaction, error) {
 	return &corepb.Transaction{RawData: &corepb.TransactionRaw{}}, nil
 }
 func (s *stubBackend) BuildUnDelegateResourceTransaction(owner, receiver common.Address, balance int64, resource corepb.ResourceCode) (*corepb.Transaction, error) {
@@ -2590,5 +2590,290 @@ func TestDeployContractForwardsOriginEnergyLimit(t *testing.T) {
 	}
 	if sb.lastDeployOriginEnergyLimit != 10000000 {
 		t.Fatalf("origin_energy_limit = %d, want 10000000", sb.lastDeployOriginEnergyLimit)
+	}
+}
+
+type txMetaStubBackend struct {
+	stubBackend
+}
+
+func (b *txMetaStubBackend) dummyTx(ct corepb.Transaction_Contract_ContractType, msg proto.Message) (*corepb.Transaction, error) {
+	return tronapi.BuildTransaction(1, make([]byte, 32), 1700000000000, ct, msg, 0)
+}
+
+func (b *txMetaStubBackend) BuildTransferTransaction(owner, to common.Address, amount int64) (*corepb.Transaction, error) {
+	return b.dummyTx(corepb.Transaction_Contract_TransferContract,
+		&contractpb.TransferContract{OwnerAddress: owner.Bytes(), ToAddress: to.Bytes(), Amount: amount})
+}
+func (b *txMetaStubBackend) BuildTransferAssetTransaction(owner, to common.Address, asset []byte, amount int64) (*corepb.Transaction, error) {
+	return b.dummyTx(corepb.Transaction_Contract_TransferAssetContract,
+		&contractpb.TransferAssetContract{OwnerAddress: owner.Bytes(), ToAddress: to.Bytes(), AssetName: asset, Amount: amount})
+}
+func (b *txMetaStubBackend) BuildFreezeBalanceV2Transaction(owner common.Address, bal int64, res corepb.ResourceCode) (*corepb.Transaction, error) {
+	return b.dummyTx(corepb.Transaction_Contract_FreezeBalanceV2Contract,
+		&contractpb.FreezeBalanceV2Contract{OwnerAddress: owner.Bytes(), FrozenBalance: bal, Resource: res})
+}
+func (b *txMetaStubBackend) BuildDelegateResourceTransaction(owner, recv common.Address, bal int64, res corepb.ResourceCode, lock bool, lockPeriod int64) (*corepb.Transaction, error) {
+	return b.dummyTx(corepb.Transaction_Contract_DelegateResourceContract,
+		&contractpb.DelegateResourceContract{OwnerAddress: owner.Bytes(), ReceiverAddress: recv.Bytes(), Balance: bal, Resource: res, Lock: lock, LockPeriod: lockPeriod})
+}
+func (b *txMetaStubBackend) BuildDeployContractTransaction(owner common.Address, abi string, bytecode []byte, feeLimit int64, callValue int64, name string, consumePercent int64, originEnergyLimit int64) (*corepb.Transaction, error) {
+	b.lastDeployOriginEnergyLimit = originEnergyLimit
+	return b.dummyTx(corepb.Transaction_Contract_CreateSmartContract,
+		&contractpb.CreateSmartContract{
+			OwnerAddress: owner.Bytes(),
+			NewContract: &contractpb.SmartContract{
+				OriginAddress: owner.Bytes(),
+				Bytecode:      bytecode,
+				Name:          name,
+			},
+		})
+}
+func (b *txMetaStubBackend) BuildDeployContractTransactionWithOptions(owner common.Address, opts tronapi.DeployContractOptions) (*corepb.Transaction, error) {
+	b.lastDeployOpts = opts
+	return b.BuildDeployContractTransaction(owner, opts.ABIJSON, opts.Bytecode, opts.FeeLimit, opts.CallValue, opts.Name, opts.ConsumeUserResourcePercent, opts.OriginEnergyLimit)
+}
+func (b *txMetaStubBackend) BuildContractTransaction(ct corepb.Transaction_Contract_ContractType, msg proto.Message, _ int64) (*corepb.Transaction, error) {
+	return b.dummyTx(ct, msg)
+}
+func (b *txMetaStubBackend) BuildProposalApproveTransaction(owner common.Address, id int64, approve bool) (*corepb.Transaction, error) {
+	return b.dummyTx(corepb.Transaction_Contract_ProposalApproveContract,
+		&contractpb.ProposalApproveContract{OwnerAddress: owner.Bytes(), ProposalId: id, IsAddApproval: approve})
+}
+func (b *txMetaStubBackend) BuildCreateAccountTransaction(owner, acct common.Address) (*corepb.Transaction, error) {
+	return b.dummyTx(corepb.Transaction_Contract_AccountCreateContract,
+		&contractpb.AccountCreateContract{OwnerAddress: owner.Bytes(), AccountAddress: acct.Bytes()})
+}
+
+func TestTxBuildersApplyPermissionIDAndExtraData(t *testing.T) {
+	stub := &txMetaStubBackend{}
+	mux := http.NewServeMux()
+	tronapi.NewAPI(stub).RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Positive Permission_id (both int and numeric string) must be written onto
+	// raw_data.contract[0].Permission_id and raw_data_hex across transaction
+	// builder endpoints, matching java-tron Util.setTransactionPermissionId.
+	cases := []struct {
+		name      string
+		url       string
+		body      string
+		wantPerm  int32
+		wantData  string
+		wantError bool
+	}{
+		{
+			name:     "createtransaction Permission_id + hex extra_data",
+			url:      "/wallet/createtransaction",
+			body:     `{"owner_address":"4101","to_address":"4102","amount":100,"Permission_id":2,"extra_data":"deadbeef"}`,
+			wantPerm: 2,
+			wantData: "deadbeef",
+		},
+		{
+			name:     "freezebalancev2 Permission_id=2",
+			url:      "/wallet/freezebalancev2",
+			body:     `{"owner_address":"4101","frozen_balance":1000000,"resource":"BANDWIDTH","Permission_id":2}`,
+			wantPerm: 2,
+		},
+		{
+			name:     "freezebalancev2 string Permission_id=3",
+			url:      "/wallet/freezebalancev2",
+			body:     `{"owner_address":"4101","frozen_balance":1000000,"resource":"BANDWIDTH","Permission_id":"3"}`,
+			wantPerm: 3,
+		},
+		{
+			name:     "freezebalancev2 negative Permission_id ignored",
+			url:      "/wallet/freezebalancev2",
+			body:     `{"owner_address":"4101","frozen_balance":1000000,"resource":"BANDWIDTH","Permission_id":-1}`,
+			wantPerm: 0,
+		},
+		{
+			name:      "freezebalancev2 invalid Permission_id rejected",
+			url:       "/wallet/freezebalancev2",
+			body:      `{"owner_address":"4101","frozen_balance":1000000,"resource":"BANDWIDTH","Permission_id":"abc"}`,
+			wantError: true,
+		},
+		{
+			name:     "transferasset Permission_id + extra_data",
+			url:      "/wallet/transferasset",
+			body:     `{"owner_address":"4101","to_address":"4102","asset_name":"31303030303031","amount":10,"Permission_id":2,"extra_data":"cafe"}`,
+			wantPerm: 2,
+			wantData: "cafe",
+		},
+		{
+			name:     "delegateresource Permission_id",
+			url:      "/wallet/delegateresource",
+			body:     `{"owner_address":"4101","receiver_address":"4102","balance":1000000,"resource":"ENERGY","Permission_id":4}`,
+			wantPerm: 4,
+		},
+		{
+			name:     "exchangetransaction Permission_id",
+			url:      "/wallet/exchangetransaction",
+			body:     `{"owner_address":"4101","exchange_id":1,"token_id":"5f","quant":100,"expected":1,"Permission_id":2}`,
+			wantPerm: 2,
+		},
+		{
+			name:     "proposalapprove Permission_id",
+			url:      "/wallet/proposalapprove",
+			body:     `{"owner_address":"4101","proposal_id":1,"is_add_approval":true,"Permission_id":2}`,
+			wantPerm: 2,
+		},
+		{
+			name:     "createaccount Permission_id",
+			url:      "/wallet/createaccount",
+			body:     `{"owner_address":"4101","account_address":"4102","Permission_id":2}`,
+			wantPerm: 2,
+		},
+		{
+			name:     "updateasset Permission_id",
+			url:      "/wallet/updateasset",
+			body:     `{"owner_address":"4101","description":"64657363","url":"75726c","Permission_id":2}`,
+			wantPerm: 2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := postJSON(t, srv.URL+tc.url, tc.body)
+			if tc.wantError {
+				if _, ok := res["Error"]; !ok {
+					t.Fatalf("expected Error envelope, got %+v", res)
+				}
+				return
+			}
+			rawData, ok := res["raw_data"].(map[string]any)
+			if !ok {
+				t.Fatalf("expected raw_data, got %+v", res)
+			}
+			contracts, ok := rawData["contract"].([]any)
+			if !ok || len(contracts) == 0 {
+				t.Fatalf("expected raw_data.contract, got %+v", rawData)
+			}
+			c0 := contracts[0].(map[string]any)
+			if tc.wantPerm > 0 {
+				if got, _ := c0["Permission_id"].(float64); int32(got) != tc.wantPerm {
+					t.Fatalf("JSON Permission_id = %v, want %v (resp=%+v)", c0["Permission_id"], tc.wantPerm, res)
+				}
+			} else {
+				if got, exists := c0["Permission_id"]; exists {
+					t.Fatalf("expected omitted Permission_id, got %v", got)
+				}
+			}
+			rawHex, _ := res["raw_data_hex"].(string)
+			rawBytes, err := hex.DecodeString(rawHex)
+			if err != nil || len(rawBytes) == 0 {
+				t.Fatalf("raw_data_hex invalid: err=%v hex=%q", err, rawHex)
+			}
+			var rawPB corepb.TransactionRaw
+			if err := proto.Unmarshal(rawBytes, &rawPB); err != nil {
+				t.Fatalf("unmarshal raw_data_hex: %v", err)
+			}
+			if got := rawPB.GetContract()[0].GetPermissionId(); got != tc.wantPerm {
+				t.Fatalf("protobuf raw_data PermissionId = %d, want %d", got, tc.wantPerm)
+			}
+			if tc.wantData != "" {
+				if got := hex.EncodeToString(rawPB.GetData()); got != tc.wantData {
+					t.Fatalf("protobuf raw_data.Data = %q, want %q", got, tc.wantData)
+				}
+			}
+		})
+	}
+
+	// Verify audit parity fixes:
+	ownerHex := "410000000000000000000000000000000000000001"
+	toHex := "410000000000000000000000000000000000000002"
+	ownerRaw, _ := hex.DecodeString(ownerHex)
+	toRaw, _ := hex.DecodeString(toHex)
+	ownerB58 := crypto.AddressToBase58(common.BytesToAddress(ownerRaw))
+	toB58 := crypto.AddressToBase58(common.BytesToAddress(toRaw))
+
+	// 1) deploycontract concatenates `parameter` hex onto `bytecode` & rejects unpaired surrogate in `abi`.
+	resDeploy := postJSON(t, srv.URL+"/wallet/deploycontract",
+		`{"owner_address":"`+ownerHex+`","bytecode":"6080","parameter":"0001","fee_limit":1000}`)
+	if _, hasErr := resDeploy["Error"]; hasErr {
+		t.Fatalf("deploycontract with parameter failed: %+v", resDeploy)
+	}
+	rawDeployHex, _ := resDeploy["raw_data_hex"].(string)
+	rawDeployBytes, _ := hex.DecodeString(rawDeployHex)
+	var rawDeployPB corepb.TransactionRaw
+	_ = proto.Unmarshal(rawDeployBytes, &rawDeployPB)
+	var csc contractpb.CreateSmartContract
+	_ = rawDeployPB.GetContract()[0].GetParameter().UnmarshalTo(&csc)
+	if got := hex.EncodeToString(csc.GetNewContract().GetBytecode()); got != "60800001" {
+		t.Fatalf("deploycontract bytecode+parameter = %q, want 60800001", got)
+	}
+
+	// Unpaired UTF-16 surrogate in abi must be rejected.
+	reqBadABI, _ := http.NewRequest(http.MethodPost, srv.URL+"/wallet/deploycontract",
+		strings.NewReader(`{"owner_address":"`+ownerHex+`","bytecode":"6080","abi":"[{\"name\":\"\uD800\"}]"}`))
+	reqBadABI.Header.Set("Content-Type", "application/json")
+	respBadABI, err := http.DefaultClient.Do(reqBadABI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var badABIBody map[string]any
+	_ = json.NewDecoder(respBadABI.Body).Decode(&badABIBody)
+	respBadABI.Body.Close()
+	if _, ok := badABIBody["Error"]; !ok {
+		t.Fatalf("expected Error for unpaired surrogate in abi, got %+v", badABIBody)
+	}
+
+	// 2) marketcancelorder with visible=true keeps order_id as hex (not UTF-8).
+	orderHex := "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+	resCancel := postJSON(t, srv.URL+"/wallet/marketcancelorder",
+		`{"owner_address":"`+ownerB58+`","order_id":"`+orderHex+`","visible":true}`)
+	rawCancelHex, _ := resCancel["raw_data_hex"].(string)
+	rawCancelBytes, _ := hex.DecodeString(rawCancelHex)
+	var rawCancelPB corepb.TransactionRaw
+	_ = proto.Unmarshal(rawCancelBytes, &rawCancelPB)
+	var mco contractpb.MarketCancelOrderContract
+	_ = rawCancelPB.GetContract()[0].GetParameter().UnmarshalTo(&mco)
+	if got := hex.EncodeToString(mco.GetOrderId()); got != orderHex {
+		t.Fatalf("marketcancelorder visible=true order_id = %q, want %q", got, orderHex)
+	}
+
+	// 3) decodeTxBuildBody must reject deep-nested JSON (>20 levels) instead of silently dropping Permission_id.
+	deep := strings.Repeat(`{"a":`, 25) + "1" + strings.Repeat("}", 25)
+	reqDeep, _ := http.NewRequest(http.MethodPost, srv.URL+"/wallet/createtransaction",
+		strings.NewReader(`{"owner_address":"`+ownerHex+`","to_address":"`+toHex+`","amount":1,"Permission_id":2,"junk":`+deep+`}`))
+	reqDeep.Header.Set("Content-Type", "application/json")
+	respDeep, err := http.DefaultClient.Do(reqDeep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var deepBody map[string]any
+	_ = json.NewDecoder(respDeep.Body).Decode(&deepBody)
+	respDeep.Body.Close()
+	if _, ok := deepBody["Error"]; !ok {
+		t.Fatalf("expected Error for >20-depth JSON instead of silently dropping Permission_id, got %+v", deepBody)
+	}
+
+	// 4) form-urlencoded + string "visible":"true" support.
+	reqForm, _ := http.NewRequest(http.MethodPost, srv.URL+"/wallet/createtransaction",
+		strings.NewReader("owner_address="+ownerB58+"&to_address="+toB58+"&amount=1&visible=true&Permission_id=2"))
+	reqForm.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	respForm, err := http.DefaultClient.Do(reqForm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var formBody map[string]any
+	_ = json.NewDecoder(respForm.Body).Decode(&formBody)
+	respForm.Body.Close()
+	if _, ok := formBody["raw_data"]; !ok {
+		t.Fatalf("expected form-urlencoded visible=true tx build to succeed, got %+v", formBody)
+	}
+
+	// 5) delegateresource forwards lock_period into DelegateResourceContract.LockPeriod.
+	resDel := postJSON(t, srv.URL+"/wallet/delegateresource",
+		`{"owner_address":"`+ownerHex+`","receiver_address":"`+toHex+`","balance":1000000,"resource":"ENERGY","lock":true,"lock_period":28800}`)
+	rawDelHex, _ := resDel["raw_data_hex"].(string)
+	rawDelBytes, _ := hex.DecodeString(rawDelHex)
+	var rawDelPB corepb.TransactionRaw
+	_ = proto.Unmarshal(rawDelBytes, &rawDelPB)
+	var drc contractpb.DelegateResourceContract
+	_ = rawDelPB.GetContract()[0].GetParameter().UnmarshalTo(&drc)
+	if drc.GetLockPeriod() != 28800 || !drc.GetLock() {
+		t.Fatalf("delegateresource lock=%v lock_period=%d, want true / 28800", drc.GetLock(), drc.GetLockPeriod())
 	}
 }

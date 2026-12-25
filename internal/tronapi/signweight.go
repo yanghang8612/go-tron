@@ -43,7 +43,10 @@ func recoverTransactionSigner(txHash []byte, sig []byte) (common.Address, error)
 	if err != nil {
 		return common.Address{}, err
 	}
-	return crypto.SigToAddressJavaCompat(txHash, recSig)
+	// Match java-tron Wallet.java:735-736 & 829-830 (`checkWeight(..., true)`):
+	// getTransactionSignWeight and getTransactionApprovedList always enforce
+	// strict ECDSA recovery (Proposal 100 / #7001).
+	return crypto.SigToAddressStrictJava(txHash, recSig)
 }
 
 func resolveTxRawHash(tx *corepb.Transaction, rawBytes []byte) ([32]byte, error) {

@@ -1036,8 +1036,8 @@ func (api *API) createTransaction(w http.ResponseWriter, r *http.Request) {
 		Amount       int64  `json:"amount"`
 		Visible      bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -1055,6 +1055,9 @@ func (api *API) createTransaction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, true) {
+		return
+	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
@@ -1065,8 +1068,9 @@ func (api *API) deployContract(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		OwnerAddress               string          `json:"owner_address"`
-		ABI                        string          `json:"abi"`
+		ABI                        json.RawMessage `json:"abi"`
 		Bytecode                   string          `json:"bytecode"`
+		Parameter                  string          `json:"parameter"`
 		FeeLimit                   int64           `json:"fee_limit"`
 		CallValue                  int64           `json:"call_value"`
 		CallTokenValue             int64           `json:"call_token_value"`
@@ -1076,9 +1080,32 @@ func (api *API) deployContract(w http.ResponseWriter, r *http.Request) {
 		OriginEnergyLimit          int64           `json:"origin_energy_limit"`
 		Visible                    bool            `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
+	}
+	var abiJSON string
+	if rawABI := bytes.TrimSpace(body.ABI); len(rawABI) > 0 && !bytes.Equal(rawABI, []byte("null")) {
+		if rawABI[0] == '"' {
+			if err := json.Unmarshal(rawABI, &abiJSON); err != nil {
+				http.Error(w, "invalid request", http.StatusBadRequest)
+				return
+			}
+			if len(rawABI) >= 2 && rawABI[len(rawABI)-1] == '"' {
+				if _, uErr := unescapeJavaJsonFormatString(string(rawABI[1 : len(rawABI)-1])); errors.Is(uErr, errUnpairedSurrogate) {
+					writeHTTPProcessError(w, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
+						"Invalid abi: contains an unpaired surrogate", true))
+					return
+				}
+			}
+		} else {
+			if rawJSONContainsUnpairedSurrogate(rawABI) {
+				writeHTTPProcessError(w, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
+					"Invalid abi: contains an unpaired surrogate", true))
+				return
+			}
+			abiJSON = string(rawABI)
+		}
 	}
 	var contractName string
 	if rawName := bytes.TrimSpace(body.Name); len(rawName) > 0 && !bytes.Equal(rawName, []byte("null")) {
@@ -1099,15 +1126,20 @@ func (api *API) deployContract(w http.ResponseWriter, r *http.Request) {
 		httpFieldErr(w, "owner_address", err)
 		return
 	}
-	// Bytecode is always hex regardless of visible — java-tron parity:
-	// the contract bytecode field is the only place that's strictly hex.
-	bytecode, err := parseBytes(body.Bytecode, false)
+	// Bytecode is always hex regardless of visible — java-tron parity
+	// (DeployContractServlet.java:72-78): concatenate optional constructor
+	// `parameter` hex onto `bytecode` before decoding.
+	fullBytecodeHex := body.Bytecode
+	if body.Parameter != "" {
+		fullBytecodeHex += body.Parameter
+	}
+	bytecode, err := parseBytes(fullBytecodeHex, false)
 	if err != nil {
 		httpFieldErr(w, "bytecode", err)
 		return
 	}
 	tx, err := api.backend.BuildDeployContractTransactionWithOptions(owner, DeployContractOptions{
-		ABIJSON:                    body.ABI,
+		ABIJSON:                    abiJSON,
 		Bytecode:                   bytecode,
 		FeeLimit:                   body.FeeLimit,
 		CallValue:                  body.CallValue,
@@ -1119,6 +1151,9 @@ func (api *API) deployContract(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
@@ -8478,8 +8513,8 @@ func (api *API) proposalApprove(w http.ResponseWriter, r *http.Request) {
 		IsAddApproval bool   `json:"is_add_approval"`
 		Visible       bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -8490,6 +8525,9 @@ func (api *API) proposalApprove(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildProposalApproveTransaction(owner, body.ProposalID, body.IsAddApproval)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
@@ -8505,8 +8543,8 @@ func (api *API) proposalDelete(w http.ResponseWriter, r *http.Request) {
 		ProposalID   int64  `json:"proposal_id"`
 		Visible      bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -8517,6 +8555,9 @@ func (api *API) proposalDelete(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildProposalDeleteTransaction(owner, body.ProposalID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)

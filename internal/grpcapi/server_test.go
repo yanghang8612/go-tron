@@ -92,6 +92,7 @@ type testBackend struct {
 	triggerErr              error
 	lastConstantContract    common.Address
 	lastEstimateContract    common.Address
+	buildContractErr        error
 }
 
 func (b *testBackend) CurrentBlock() *types.Block { return b.block }
@@ -530,7 +531,7 @@ func (b *testBackend) BuildFreezeBalanceV2Transaction(owner common.Address, amou
 func (b *testBackend) BuildUnfreezeBalanceV2Transaction(owner common.Address, amount int64, resource corepb.ResourceCode) (*corepb.Transaction, error) {
 	return nil, nil
 }
-func (b *testBackend) BuildDelegateResourceTransaction(owner, receiver common.Address, balance int64, resource corepb.ResourceCode, lock bool) (*corepb.Transaction, error) {
+func (b *testBackend) BuildDelegateResourceTransaction(owner, receiver common.Address, balance int64, resource corepb.ResourceCode, lock bool, lockPeriod int64) (*corepb.Transaction, error) {
 	return nil, nil
 }
 func (b *testBackend) BuildUnDelegateResourceTransaction(owner, receiver common.Address, balance int64, resource corepb.ResourceCode) (*corepb.Transaction, error) {
@@ -642,6 +643,9 @@ func (b *testBackend) BuildUnfreezeBalanceV1Transaction(owner common.Address, re
 	return nil, nil
 }
 func (b *testBackend) BuildContractTransaction(contractType corepb.Transaction_Contract_ContractType, contract proto.Message, feeLimit int64) (*corepb.Transaction, error) {
+	if b.buildContractErr != nil {
+		return nil, b.buildContractErr
+	}
 	return nil, nil
 }
 func (b *testBackend) GetProposalByID(id int64) (*tronapi.ProposalInfo, error) { return nil, nil }
@@ -2161,4 +2165,25 @@ func (b *testBackend) GetPaginatedNowWitnessList(offset, limit int64) ([]*tronap
 func (b *testBackend) GetPaginatedNowWitnessListAt(blockNum uint64, offset, limit int64) ([]*tronapi.WitnessInfo, error) {
 	witnesses, err := b.ListWitnessesAt(blockNum)
 	return tronapi.WitnessPage(witnesses, offset, limit), err
+}
+
+func TestExchangeCreateContractValidateErrorMapsToExtensionCode(t *testing.T) {
+	client := newTestClient(t, &testBackend{
+		buildContractErr: &tronapi.ContractValidateError{
+			Err: errors.New("exchange is closed"),
+		},
+	})
+	resp, err := client.ExchangeCreate(context.Background(), &contractpb.ExchangeCreateContract{
+		OwnerAddress:       common.Address{0x41, 0x01}.Bytes(),
+		FirstTokenId:       []byte("_"),
+		FirstTokenBalance:  100,
+		SecondTokenId:      []byte("1000001"),
+		SecondTokenBalance: 100,
+	})
+	if err != nil {
+		t.Fatalf("ExchangeCreate should map ContractValidateError to TransactionExtention, got gRPC err: %v", err)
+	}
+	if resp.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR {
+		t.Fatalf("ExchangeCreate Result.Code = %v, want CONTRACT_VALIDATE_ERROR", resp.GetResult().GetCode())
+	}
 }

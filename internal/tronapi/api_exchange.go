@@ -143,8 +143,8 @@ func (api *API) exchangeCreate(w http.ResponseWriter, r *http.Request) {
 		SecondTokenBalance int64  `json:"second_token_balance"`
 		Visible            bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -174,6 +174,9 @@ func (api *API) exchangeCreate(w http.ResponseWriter, r *http.Request) {
 		writeBuildContractError(w, err)
 		return
 	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
+		return
+	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
@@ -189,8 +192,8 @@ func (api *API) exchangeInject(w http.ResponseWriter, r *http.Request) {
 		Quant        int64  `json:"quant"`
 		Visible      bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -214,6 +217,9 @@ func (api *API) exchangeInject(w http.ResponseWriter, r *http.Request) {
 		writeBuildContractError(w, err)
 		return
 	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
+		return
+	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
@@ -230,8 +236,8 @@ func (api *API) exchangeTransaction(w http.ResponseWriter, r *http.Request) {
 		Expected     int64  `json:"expected"`
 		Visible      bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -256,6 +262,9 @@ func (api *API) exchangeTransaction(w http.ResponseWriter, r *http.Request) {
 		writeBuildContractError(w, err)
 		return
 	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
+		return
+	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
@@ -271,8 +280,8 @@ func (api *API) exchangeWithdraw(w http.ResponseWriter, r *http.Request) {
 		Quant        int64  `json:"quant"`
 		Visible      bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -294,6 +303,9 @@ func (api *API) exchangeWithdraw(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildContractTransaction(corepb.Transaction_Contract_ExchangeWithdrawContract, c, 0)
 	if err != nil {
 		writeBuildContractError(w, err)
+		return
+	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
@@ -321,8 +333,8 @@ func (api *API) marketSellAsset(w http.ResponseWriter, r *http.Request) {
 		BuyTokenQuantity  int64  `json:"buy_token_quantity"`
 		Visible           bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -352,6 +364,9 @@ func (api *API) marketSellAsset(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, true) {
+		return
+	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
@@ -365,8 +380,8 @@ func (api *API) marketCancelOrder(w http.ResponseWriter, r *http.Request) {
 		OrderID      string `json:"order_id"`
 		Visible      bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -374,7 +389,9 @@ func (api *API) marketCancelOrder(w http.ResponseWriter, r *http.Request) {
 		httpFieldErr(w, "owner_address", err)
 		return
 	}
-	orderID, err := parseBytes(body.OrderID, body.Visible)
+	// Match java-tron MarketCancelOrderServlet + HttpSelfFormatFieldName.java:254-260:
+	// order_id is always hex-encoded bytes even when visible=true.
+	orderID, err := parseBytes(body.OrderID, false)
 	if err != nil {
 		httpFieldErr(w, "order_id", err)
 		return
@@ -386,6 +403,9 @@ func (api *API) marketCancelOrder(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildContractTransaction(corepb.Transaction_Contract_MarketCancelOrderContract, c, 0)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, true) {
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)

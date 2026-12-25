@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -30,9 +31,22 @@ func (s *Server) buildContractTx(ct corepb.Transaction_Contract_ContractType, ms
 }
 
 func (s *Server) buildContractTxExt(ct corepb.Transaction_Contract_ContractType, msg proto.Message) (*apipb.TransactionExtention, error) {
-	tx, err := s.buildContractTx(ct, msg)
+	if msg == nil {
+		return nil, status.Error(codes.InvalidArgument, "request required")
+	}
+	tx, err := s.backend.BuildContractTransaction(ct, msg, 0)
 	if err != nil {
-		return nil, err
+		var cve *tronapi.ContractValidateError
+		if errors.As(err, &cve) {
+			return &apipb.TransactionExtention{
+				Result: &apipb.Return{
+					Result:  false,
+					Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
+					Message: []byte(cve.Error()),
+				},
+			}, nil
+		}
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return txToExtention(tx), nil
 }
@@ -369,10 +383,15 @@ func (s *Server) CreateCommonTransaction(_ context.Context, in *corepb.Transacti
 	}
 	tx, err := s.backend.BuildContractTransaction(c.Type, inner, in.RawData.FeeLimit)
 	if err != nil {
+		code := apipb.Return_OTHER_ERROR
+		var cve *tronapi.ContractValidateError
+		if errors.As(err, &cve) {
+			code = apipb.Return_CONTRACT_VALIDATE_ERROR
+		}
 		return &apipb.TransactionExtention{
 			Result: &apipb.Return{
 				Result:  false,
-				Code:    apipb.Return_OTHER_ERROR,
+				Code:    code,
 				Message: []byte(err.Error()),
 			},
 		}, nil

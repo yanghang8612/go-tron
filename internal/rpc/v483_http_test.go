@@ -124,15 +124,13 @@ func TestV483_HTTPUTF8NulAndTrailingTokens(t *testing.T) {
 func TestV483_HTTPRequestIDAndMediaTypeValidation(t *testing.T) {
 	srv := newV483HTTPServer(t)
 
-	// Explicit id: null, boolean, float, scientific, and >int64 numeric IDs -> -32600 with id: null.
-	badIDs := []string{
+	// Explicit id: null and boolean -> -32600 with id: null; non-int64 numeric IDs
+	// (float, scientific, >int64) -> -32600 echoing the numeric ID with Java's exact message.
+	badNullIDs := []string{
 		`{"jsonrpc":"2.0","method":"v483_echo","params":["x"],"id":null}`,
 		`{"jsonrpc":"2.0","method":"v483_echo","params":["x"],"id":true}`,
-		`{"jsonrpc":"2.0","method":"v483_echo","params":["x"],"id":1.5}`,
-		`{"jsonrpc":"2.0","method":"v483_echo","params":["x"],"id":1e2}`,
-		`{"jsonrpc":"2.0","method":"v483_echo","params":["x"],"id":9223372036854775808}`,
 	}
-	for _, raw := range badIDs {
+	for _, raw := range badNullIDs {
 		rec := postRawHTTP(t, srv, "application/json", []byte(raw))
 		var resp map[string]any
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
@@ -140,6 +138,25 @@ func TestV483_HTTPRequestIDAndMediaTypeValidation(t *testing.T) {
 		}
 		if resp["id"] != nil {
 			t.Fatalf("raw=%s: id = %#v, want nil", raw, resp["id"])
+		}
+		errObj, _ := resp["error"].(map[string]any)
+		if errObj == nil || errObj["code"] != float64(-32600) {
+			t.Fatalf("raw=%s: error = %#v, want code -32600", raw, resp["error"])
+		}
+	}
+	badNumericIDs := []string{
+		`{"jsonrpc":"2.0","method":"v483_echo","params":["x"],"id":1.5}`,
+		`{"jsonrpc":"2.0","method":"v483_echo","params":["x"],"id":1e2}`,
+		`{"jsonrpc":"2.0","method":"v483_echo","params":["x"],"id":9223372036854775808}`,
+	}
+	for _, raw := range badNumericIDs {
+		rec := postRawHTTP(t, srv, "application/json", []byte(raw))
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("raw=%s decode %q: %v", raw, rec.Body.String(), err)
+		}
+		if resp["id"] == nil {
+			t.Fatalf("raw=%s: expected numeric id echo, got nil", raw)
 		}
 		errObj, _ := resp["error"].(map[string]any)
 		if errObj == nil || errObj["code"] != float64(-32600) {

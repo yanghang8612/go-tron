@@ -510,6 +510,16 @@ func TestHTTPParityAuditHardening(t *testing.T) {
 		t.Fatalf("duplicate signer must fail with PERMISSION_ERROR, got %v (%s)", dupRes.Result.Code, dupRes.Result.Message)
 	}
 
+	// Strict Java ECDSA recovery: reject invalid r=0/s=0 signatures cleanly.
+	badSig := make([]byte, 65)
+	badSig[63] = 1
+	badSigTx := proto.Clone(signedTx).(*corepb.Transaction)
+	badSigTx.Signature = [][]byte{badSig}
+	badSigRes := tronapi.EvaluateTransactionSignWeight(be, badSigTx)
+	if badSigRes.Result.Code == 0 || badSigRes.CurrentWeight != 0 {
+		t.Fatalf("invalid r=0 signature must be rejected by strict Java recovery, got %+v", badSigRes)
+	}
+
 	// 4. Structured raw_data JSON accepted without raw_data_hex (API-M2) and preserves
 	//    omitted parameter.type_url without synthesizing it (P2-R18-05).
 	recStruct := httptest.NewRecorder()

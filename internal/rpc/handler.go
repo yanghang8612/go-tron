@@ -819,6 +819,9 @@ func (h *handler) handleCallMsg(ctx *callProc, msg *jsonrpcMessage) *jsonrpcMess
 		}
 		return resp
 
+	case msg.isInvalidNumericCallID():
+		return msg.errorResponse(&invalidRequestError{"Invalid Request: numeric id must be an integer literal within the signed 64-bit range"})
+
 	case msg.hasValidCallID():
 		return msg.errorResponse(&invalidRequestError{"invalid request"})
 

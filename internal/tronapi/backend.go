@@ -426,7 +426,7 @@ type Backend interface {
 	// Stake 2.0 transaction building
 	BuildFreezeBalanceV2Transaction(owner common.Address, amount int64, resource corepb.ResourceCode) (*corepb.Transaction, error)
 	BuildUnfreezeBalanceV2Transaction(owner common.Address, amount int64, resource corepb.ResourceCode) (*corepb.Transaction, error)
-	BuildDelegateResourceTransaction(owner, receiver common.Address, balance int64, resource corepb.ResourceCode, lock bool) (*corepb.Transaction, error)
+	BuildDelegateResourceTransaction(owner, receiver common.Address, balance int64, resource corepb.ResourceCode, lock bool, lockPeriod int64) (*corepb.Transaction, error)
 	BuildUnDelegateResourceTransaction(owner, receiver common.Address, balance int64, resource corepb.ResourceCode) (*corepb.Transaction, error)
 	BuildCancelAllUnfreezeV2Transaction(owner common.Address) (*corepb.Transaction, error)
 	BuildWithdrawExpireUnfreezeTransaction(owner common.Address) (*corepb.Transaction, error)

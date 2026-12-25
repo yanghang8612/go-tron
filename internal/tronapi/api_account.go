@@ -20,8 +20,8 @@ func (api *API) createAccount(w http.ResponseWriter, r *http.Request) {
 		AccountAddress string `json:"account_address"`
 		Visible        bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -39,6 +39,9 @@ func (api *API) createAccount(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
+		return
+	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
@@ -52,8 +55,8 @@ func (api *API) updateAccount(w http.ResponseWriter, r *http.Request) {
 		AccountName  string `json:"account_name"`
 		Visible      bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -71,6 +74,9 @@ func (api *API) updateAccount(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
+		return
+	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
 
@@ -84,8 +90,8 @@ func (api *API) setAccountId(w http.ResponseWriter, r *http.Request) {
 		AccountID    string `json:"account_id"`
 		Visible      bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	owner, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -101,6 +107,9 @@ func (api *API) setAccountId(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildSetAccountIdTransaction(owner, accountID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
@@ -169,8 +178,8 @@ func (api *API) accountPermissionUpdate(w http.ResponseWriter, r *http.Request) 
 		Actives      []permBody `json:"actives"`
 		Visible      bool       `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	meta, ok := decodeTxBuildBody(w, r, &body)
+	if !ok {
 		return
 	}
 	ownerAddr, err := parseAddress(body.OwnerAddress, body.Visible)
@@ -206,6 +215,9 @@ func (api *API) accountPermissionUpdate(w http.ResponseWriter, r *http.Request) 
 	tx, err := api.backend.BuildAccountPermissionUpdateTransaction(c)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
 		return
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)

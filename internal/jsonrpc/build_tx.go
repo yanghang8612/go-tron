@@ -49,10 +49,11 @@ type BuildArguments struct {
 	ConsumeUserResourcePercent int64   `json:"consumeUserResourcePercent"`
 	OriginEnergyLimit          int64   `json:"originEnergyLimit"`
 	Name                       string  `json:"name"`
-	PermissionID               int32   `json:"permissionId"`
-	ExtraData                  string  `json:"extraData"`
-	Visible                    bool    `json:"visible"`
-	nameHasUnpairedSurrogate   bool
+	PermissionID             int32  `json:"permissionId"`
+	ExtraData                string `json:"extraData"`
+	Visible                  bool   `json:"visible"`
+	nameHasUnpairedSurrogate bool
+	abiHasUnpairedSurrogate  bool
 }
 
 func (a *BuildArguments) UnmarshalJSON(data []byte) error {
@@ -60,6 +61,7 @@ func (a *BuildArguments) UnmarshalJSON(data []byte) error {
 	aux := struct {
 		*alias
 		RawName json.RawMessage `json:"name"`
+		RawABI  json.RawMessage `json:"abi"`
 	}{alias: (*alias)(a)}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
@@ -70,7 +72,67 @@ func (a *BuildArguments) UnmarshalJSON(data []byte) error {
 		}
 		a.nameHasUnpairedSurrogate = jsonStringHasUnpairedSurrogate(raw)
 	}
+	if raw := bytes.TrimSpace(aux.RawABI); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+		if raw[0] == '"' {
+			if err := json.Unmarshal(raw, &a.ABI); err != nil {
+				return err
+			}
+			a.abiHasUnpairedSurrogate = jsonStringHasUnpairedSurrogate(raw)
+		} else {
+			a.ABI = string(raw)
+			a.abiHasUnpairedSurrogate = jsonRawContainsUnpairedSurrogate(raw)
+		}
+	}
 	return nil
+}
+
+func jsonRawContainsUnpairedSurrogate(raw []byte) bool {
+	inString := false
+	for i := 0; i < len(raw); i++ {
+		if !inString {
+			if raw[i] == '"' {
+				inString = true
+			}
+			continue
+		}
+		if raw[i] == '"' {
+			inString = false
+			continue
+		}
+		if raw[i] != '\\' {
+			continue
+		}
+		if i+1 >= len(raw) {
+			return false
+		}
+		if raw[i+1] != 'u' {
+			i++
+			continue
+		}
+		if i+6 > len(raw) {
+			return false
+		}
+		code, err := strconv.ParseUint(string(raw[i+2:i+6]), 16, 16)
+		if err != nil {
+			i += 5
+			continue
+		}
+		switch {
+		case code >= 0xD800 && code <= 0xDBFF:
+			if i+12 <= len(raw) && raw[i+6] == '\\' && raw[i+7] == 'u' {
+				low, lerr := strconv.ParseUint(string(raw[i+8:i+12]), 16, 16)
+				if lerr == nil && low >= 0xDC00 && low <= 0xDFFF {
+					i += 11
+					continue
+				}
+			}
+			return true
+		case code >= 0xDC00 && code <= 0xDFFF:
+			return true
+		}
+		i += 5
+	}
+	return false
 }
 
 // jsonStringHasUnpairedSurrogate reports whether a raw JSON string literal
@@ -340,9 +402,8 @@ func calcBuildFeeLimit(gas, energyFee int64) (int64, error) {
 }
 
 func validateBuildCommonFields(args *BuildArguments, checkDeployParams bool) error {
-	if args.PermissionID < 0 {
-		return &invalidParamsError{message: "invalid permissionId"}
-	}
+	// Match java-tron Util.setTransactionPermissionId (Util.java:558-568):
+	// permissionId <= 0 is a no-op, not an error.
 	if args.TokenID < 0 || args.TokenValue < 0 {
 		return &invalidParamsError{message: "invalid tokenId or tokenValue"}
 	}
@@ -375,6 +436,9 @@ func (api *TronTopLevelAPI) buildCreateSmartContract(builder BuildTransactionBac
 	}
 
 	abiMsg := &contractpb.SmartContract_ABI{}
+	if args.abiHasUnpairedSurrogate {
+		return nil, &invalidParamsError{message: "invalid abi"}
+	}
 	if strings.TrimSpace(args.ABI) != "" {
 		abiMsg, err = parseContractABIJSON(args.ABI)
 		if err != nil {
@@ -405,9 +469,8 @@ func (api *TronTopLevelAPI) buildCreateSmartContract(builder BuildTransactionBac
 		return nil, &internalRPCError{message: err.Error()}
 	}
 	applyBuildTxPermissionID(tx, args.PermissionID)
-	if err := applyBuildTxExtraData(tx, args.ExtraData, args.Visible); err != nil {
-		return nil, err
-	}
+	// Match java-tron TronJsonRpcImpl.java:1263: CreateSmartContract applies
+	// permissionId only and does NOT set extraData.
 	// java-tron buildCreateSmartContractTransaction calls Util.printCreateTransaction(tx, false)
 	return &TransactionJson{Transaction: tronapi.MarshalTransactionMap(tx, false)}, nil
 }
@@ -443,9 +506,8 @@ func (api *TronTopLevelAPI) buildTriggerSmartContract(builder BuildTransactionBa
 		return nil, &internalRPCError{message: err.Error()}
 	}
 	applyBuildTxPermissionID(tx, args.PermissionID)
-	if err := applyBuildTxExtraData(tx, args.ExtraData, args.Visible); err != nil {
-		return nil, err
-	}
+	// Match java-tron TronJsonRpcImpl.java:1316: TriggerSmartContract applies
+	// permissionId only and does NOT set extraData.
 	return &TransactionJson{Transaction: tronapi.MarshalTransactionMap(tx, args.Visible)}, nil
 }
 
@@ -467,9 +529,8 @@ func (api *TronTopLevelAPI) buildTransfer(builder BuildTransactionBackend, owner
 		return nil, &internalRPCError{message: err.Error()}
 	}
 	applyBuildTxPermissionID(tx, args.PermissionID)
-	if err := applyBuildTxExtraData(tx, args.ExtraData, args.Visible); err != nil {
-		return nil, err
-	}
+	// Match java-tron TronJsonRpcImpl.java:1316: TriggerSmartContract applies
+	// permissionId only and does NOT set extraData.
 	return &TransactionJson{Transaction: tronapi.MarshalTransactionMap(tx, args.Visible)}, nil
 }
 
@@ -488,9 +549,8 @@ func (api *TronTopLevelAPI) buildTransferAsset(builder BuildTransactionBackend, 
 		return nil, &internalRPCError{message: err.Error()}
 	}
 	applyBuildTxPermissionID(tx, args.PermissionID)
-	if err := applyBuildTxExtraData(tx, args.ExtraData, args.Visible); err != nil {
-		return nil, err
-	}
+	// Match java-tron TronJsonRpcImpl.java:1316: TriggerSmartContract applies
+	// permissionId only and does NOT set extraData.
 	return &TransactionJson{Transaction: tronapi.MarshalTransactionMap(tx, args.Visible)}, nil
 }
 

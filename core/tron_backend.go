@@ -6827,7 +6827,7 @@ func (b *TronBackend) BuildUnfreezeBalanceV2Transaction(owner tcommon.Address, a
 		corepb.Transaction_Contract_UnfreezeBalanceV2Contract, c, 0)
 }
 
-func (b *TronBackend) BuildDelegateResourceTransaction(owner, receiver tcommon.Address, balance int64, resource corepb.ResourceCode, lock bool) (*corepb.Transaction, error) {
+func (b *TronBackend) BuildDelegateResourceTransaction(owner, receiver tcommon.Address, balance int64, resource corepb.ResourceCode, lock bool, lockPeriod int64) (*corepb.Transaction, error) {
 	current := b.chain.CurrentBlock()
 	c := &contractpb.DelegateResourceContract{
 		OwnerAddress:    owner[:],
@@ -6835,6 +6835,7 @@ func (b *TronBackend) BuildDelegateResourceTransaction(owner, receiver tcommon.A
 		Balance:         balance,
 		Resource:        resource,
 		Lock:            lock,
+		LockPeriod:      lockPeriod,
 	}
 	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
 		corepb.Transaction_Contract_DelegateResourceContract, c, 0)
