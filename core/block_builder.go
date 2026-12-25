@@ -47,6 +47,12 @@ type BuildBlockOptions struct {
 	// participation rate, and scheduled slot under the serialized chain lock
 	// (matching java-tron DposTask.java:89-118).
 	PreBuildCheck func() error
+	// OnSigned, when non-nil, is invoked inside ProduceBlock immediately after
+	// signFn succeeds and BEFORE insertBlockLocked executes PBFT hooks.
+	// Mirrors java-tron BlockHandleImpl.java:51-53 (`broadcast` before
+	// `pushBlock`) so a maintenance block hits the wire before any PBFT PREPARE
+	// signed by newly rotated SRs can reach java-tron peers.
+	OnSigned func(*types.Block)
 }
 
 // BuildBlock assembles a new block from pending transactions.
@@ -117,6 +123,9 @@ func (bc *BlockChain) ProduceBlock(pool *txpool.TxPool, witnessAddr tcommon.Addr
 		if err := signFn(res.Block); err != nil {
 			return nil, err
 		}
+	}
+	if opts.OnSigned != nil {
+		opts.OnSigned(res.Block)
 	}
 	if err := bc.insertBlockLocked(res.Block); err != nil {
 		return nil, err

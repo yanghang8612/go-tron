@@ -17,10 +17,28 @@ var (
 )
 
 // DeleteLatestPbftBlockNum removes the LATEST_PBFT_BLOCK_NUM singleton key.
-// Called by incremental unwind (and by ResetMutableState's singleton list) to
-// reset PBFT tracking when the chain is rewound past the last solid block.
+// Called by ResetMutableState's singleton list or when clamping down to zero.
 func DeleteLatestPbftBlockNum(db ethdb.KeyValueWriter) error {
 	return db.Delete(latestPbftBlockNumKey)
+}
+
+// ClampLatestPbftBlockNum reconciles LATEST_PBFT_BLOCK_NUM after a rewind or
+// post-crash cleanup so it never exceeds maxBlockNum. Valid cursors <=
+// maxBlockNum are preserved; cursors > maxBlockNum are clamped down to
+// maxBlockNum (or deleted when maxBlockNum <= 0).
+func ClampLatestPbftBlockNum(r ethdb.KeyValueReader, w ethdb.KeyValueWriter, maxBlockNum int64) error {
+	latestPbftNumMu.Lock()
+	defer latestPbftNumMu.Unlock()
+	cur := ReadLatestPbftBlockNum(r)
+	if cur < 0 || cur <= maxBlockNum {
+		return nil
+	}
+	if maxBlockNum <= 0 {
+		return w.Delete(latestPbftBlockNumKey)
+	}
+	val := make([]byte, 8)
+	binary.BigEndian.PutUint64(val, uint64(maxBlockNum))
+	return w.Put(latestPbftBlockNumKey, val)
 }
 
 // WriteLatestPbftBlockNum records the highest PBFT-confirmed block number.
@@ -186,4 +204,72 @@ func ReadSrSignDataStrict(db ethdb.KeyValueReader, epoch int64) (*corepb.PBFTCom
 // DeleteSrSignData removes the per-epoch SR-list entry.
 func DeleteSrSignData(db ethdb.KeyValueWriter, epoch int64) error {
 	return db.Delete(pbftSrSignKey(epoch))
+}
+
+// DeleteBlockSignDataAbove removes all persisted psd-BLOCK<num> rows whose
+// decimal block number strictly exceeds maxBlockNum.
+func DeleteBlockSignDataAbove(itdb ethdb.Iteratee, w ethdb.KeyValueWriter, maxBlockNum int64) (int, error) {
+	if itdb == nil || w == nil {
+		return 0, nil
+	}
+	prefix := make([]byte, len(pbftSignDataPrefix)+len("BLOCK"))
+	copy(prefix, pbftSignDataPrefix)
+	copy(prefix[len(pbftSignDataPrefix):], "BLOCK")
+	it := itdb.NewIterator(prefix, nil)
+	defer it.Release()
+	deleted := 0
+	for it.Next() {
+		num, ok := parseDecimalInt64Suffix(it.Key()[len(prefix):])
+		if !ok || num <= maxBlockNum {
+			continue
+		}
+		if err := w.Delete(it.Key()); err != nil {
+			return deleted, err
+		}
+		deleted++
+	}
+	return deleted, it.Error()
+}
+
+// DeleteSrSignDataAbove removes all persisted psd-SRL<epoch> rows whose
+// decimal epoch strictly exceeds maxEpoch.
+func DeleteSrSignDataAbove(itdb ethdb.Iteratee, w ethdb.KeyValueWriter, maxEpoch int64) (int, error) {
+	if itdb == nil || w == nil {
+		return 0, nil
+	}
+	prefix := make([]byte, len(pbftSignDataPrefix)+len("SRL"))
+	copy(prefix, pbftSignDataPrefix)
+	copy(prefix[len(pbftSignDataPrefix):], "SRL")
+	it := itdb.NewIterator(prefix, nil)
+	defer it.Release()
+	deleted := 0
+	for it.Next() {
+		epoch, ok := parseDecimalInt64Suffix(it.Key()[len(prefix):])
+		if !ok || epoch <= maxEpoch {
+			continue
+		}
+		if err := w.Delete(it.Key()); err != nil {
+			return deleted, err
+		}
+		deleted++
+	}
+	return deleted, it.Error()
+}
+
+func parseDecimalInt64Suffix(b []byte) (int64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	var v int64
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := int64(c - '0')
+		if v > (1<<63-1-d)/10 {
+			return 0, false
+		}
+		v = v*10 + d
+	}
+	return v, true
 }

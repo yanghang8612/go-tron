@@ -921,7 +921,7 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 		return err
 	}
 	rawdb.WriteTotalTransactionCount(transition, total-totalRemoved)
-	if err = rawdb.DeleteLatestPbftBlockNum(transition); err != nil {
+	if err = rawdb.ClampLatestPbftBlockNum(bc.db, transition, int64(height)); err != nil {
 		return err
 	}
 	rewoundState, err := state.New(expectedRoot, bc.stateDB)
@@ -930,10 +930,13 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 	}
 	rewoundState.SetAccountKVIndexStore(transition)
 	rewoundDP := state.LoadDynamicProperties(transition, rewoundState)
+	if _, err = rawdb.DeleteSrSignDataAbove(bc.db, transition, rewoundDP.NextMaintenanceTime()); err != nil {
+		return err
+	}
 	rewoundDP.SetLatestBlockHeaderNumber(int64(height))
 	rewoundDP.SetLatestBlockHeaderTimestamp(target.Timestamp())
 	rewoundDP.SetLatestBlockHeaderHash(target.Hash())
-	rewoundDP.SetLatestSolidifiedBlockNum(solidifiedBlockFromRootedWitnessState(rewoundState))
+	rewoundDP.SetLatestSolidifiedBlockNum(bc.solidifiedBlockAtRewindHeight(rewoundState, rewoundDP, height))
 	rewoundDP.Flush(transition)
 	if err = rewoundState.Error(); err != nil {
 		return err
@@ -1205,15 +1208,82 @@ func (bc *BlockChain) rewriteDerivedDynPropsAtHead(head *types.Block, root tcomm
 	dp.SetLatestBlockHeaderTimestamp(head.Timestamp())
 	dp.SetLatestBlockHeaderHash(head.Hash())
 
-	// latest_solidified_block_num is a derived runtime mirror. During normal
-	// block execution it is monotonic, but an offline rewind must be allowed to
-	// lower it. Recompute the current active-witness threshold from the rewound
-	// rooted witness cursors. This is conservative across maintenance rotations:
-	// it cannot exceed the exact historical value, and it recovers naturally as
-	// new blocks advance the witness cursors after restart.
-	dp.SetLatestSolidifiedBlockNum(solidifiedBlockFromRootedWitnessState(statedb))
+	// latest_solidified_block_num is a derived runtime mirror. Recompute from
+	// the rewound rooted witness cursors and preserve monotonic pre-maintenance
+	// solidified progress across witness-set rotations using canonical headers
+	// at or below head.Number().
+	dp.SetLatestSolidifiedBlockNum(bc.solidifiedBlockAtRewindHeight(statedb, dp, head.Number()))
 	dp.Flush(bc.db)
 	return nil
+}
+
+func (bc *BlockChain) solidifiedBlockAtRewindHeight(statedb *state.StateDB, dp *state.DynamicProperties, height uint64) int64 {
+	cur := solidifiedBlockFromRootedWitnessState(statedb)
+	if bc == nil || bc.chaindb == nil || dp == nil || height == 0 {
+		return cur
+	}
+	// If a maintenance rotation introduced new active witnesses whose rooted
+	// LatestBlockNum has not yet overtaken the previous epoch's solidified
+	// watermark, recover the monotonic lower bound from canonical headers
+	// preceding the last maintenance boundary <= height (never reading orphan
+	// blocks above height, so the result can never exceed the true historical
+	// latest_solidified_block_num at height).
+	prevActive := rawdb.ReadPreviousShuffledWitnesses(bc.db)
+	interval := dp.MaintenanceTimeInterval()
+	nextMaint := dp.NextMaintenanceTime()
+	if len(prevActive) == 0 || interval <= 0 || nextMaint <= interval {
+		return cur
+	}
+	prevBoundaryTime := nextMaint - interval
+	// Walk backward from height to locate the most recent maintenance block M <= height.
+	const maxMaintWalk = 2048
+	maintNum := uint64(0)
+	for steps := 0; steps < maxMaintWalk && height > uint64(steps); steps++ {
+		num := height - uint64(steps)
+		blk, ok, err := rawdb.ReadBlockStrict(bc.chaindb, num)
+		if err != nil || !ok || blk == nil {
+			break
+		}
+		if blk.Timestamp() < prevBoundaryTime {
+			maintNum = num + 1
+			break
+		}
+	}
+	if maintNum <= 1 || maintNum > height {
+		return cur
+	}
+	// Collect each previous-epoch active witness's latest canonical block <= maintNum-1.
+	prevSet := make(map[tcommon.Address]int64, len(prevActive))
+	for _, addr := range prevActive {
+		prevSet[addr] = 0
+	}
+	remaining := len(prevSet)
+	const maxPreMaintWalk = 1024
+	for steps := uint64(0); steps < maxPreMaintWalk && maintNum-1 >= steps+1 && remaining > 0; steps++ {
+		num := (maintNum - 1) - steps
+		blk, ok, err := rawdb.ReadBlockStrict(bc.chaindb, num)
+		if err != nil || !ok || blk == nil {
+			break
+		}
+		w := blk.WitnessAddress()
+		if prev, wanted := prevSet[w]; wanted && prev == 0 {
+			prevSet[w] = int64(num)
+			remaining--
+		}
+	}
+	nums := make([]int64, 0, len(prevActive))
+	for _, addr := range prevActive {
+		nums = append(nums, prevSet[addr])
+	}
+	sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
+	pos := int(float64(len(nums)) * 0.3)
+	if pos >= len(nums) {
+		pos = len(nums) - 1
+	}
+	if nums[pos] > cur {
+		return nums[pos]
+	}
+	return cur
 }
 
 func solidifiedBlockFromRootedWitnessState(statedb *state.StateDB) int64 {

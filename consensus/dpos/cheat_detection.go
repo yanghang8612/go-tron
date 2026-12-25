@@ -154,17 +154,18 @@ func (d *CheatDetector) CheckBlock(block *types.Block) {
 	defer d.mu.Unlock()
 
 	if elem, ok := d.history[num]; ok {
-		prev := elem.Value.(*historyEntry).block
+		entry := elem.Value.(*historyEntry)
+		prev := entry.block
 		if prev.witness == witness && prev.hash != hash {
 			d.recordCheatLocked(witness, num, prev.hash, hash)
+			d.order.MoveToBack(elem)
 			return
 		}
-		// Same num + same witness + same hash: nothing to do (it's the
-		// block we already cached). Same num + different witness: also
-		// nothing to do; that case is impossible on the same chain
-		// because a height has exactly one scheduled witness, but if
-		// two peers gossip a fork from different branches we just
-		// leave the older entry alone — java-tron does the same.
+		// Match java-tron WitnessProductBlockService.java:38-40 (Guava Cache LRU):
+		// overwrite the cached block at this height when a different witness/block
+		// arrives (e.g. fork branch gossip) and refresh LRU recency.
+		entry.block = cachedBlock{witness: witness, hash: hash}
+		d.order.MoveToBack(elem)
 		return
 	}
 

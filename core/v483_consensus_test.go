@@ -8,6 +8,7 @@ import (
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/forks"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -221,5 +222,56 @@ func TestV483_ValidateTxCloseExchange(t *testing.T) {
 		if err := ValidateTxCloseExchange(ct, dp); err == nil {
 			t.Fatalf("close_exchange=2 accepted %v", ct)
 		}
+	}
+}
+
+func TestV483_NewBlockChainWiresEnergyLimitForkBlockNum(t *testing.T) {
+	diskdb := ethrawdb.NewMemoryDatabase()
+	sdb := state.NewDatabase(diskdb)
+	forkBlock := int64(50)
+	cfg := &params.ChainConfig{
+		ChainID:                params.MainnetChainConfig.ChainID,
+		P2PVersion:             params.MainnetChainConfig.P2PVersion,
+		BlockNumForEnergyLimit: &forkBlock,
+	}
+	genesis := &params.Genesis{
+		Config:    cfg,
+		Timestamp: 1_700_000_000_000,
+		Accounts: []params.GenesisAccount{
+			{Address: testCoreAddr(1), Balance: 1_000_000},
+		},
+		Witnesses: []params.GenesisWitness{
+			{Address: testCoreAddr(10), VoteCount: 1000, URL: "http://w1"},
+		},
+	}
+	if _, _, err := SetupGenesisBlock(diskdb, genesis); err != nil {
+		t.Fatal(err)
+	}
+	bc, err := NewBlockChain(diskdb, sdb, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Close()
+
+	// Both bc.fc and bc.stateForkController must honor BlockNumForEnergyLimit=50
+	// (v5 ENERGY_LIMIT height gate, never falling back to bitmap quorum).
+	const blockTs = int64(1_700_000_003_000)
+	const maintInterval = int64(21_600_000)
+	if bc.fc.PassAtBlock(forks.VersionEnergyLimit, 49, blockTs, maintInterval) {
+		t.Fatal("bc.fc passed ENERGY_LIMIT at block 49 (< 50)")
+	}
+	if !bc.fc.PassAtBlock(forks.VersionEnergyLimit, 50, blockTs, maintInterval) {
+		t.Fatal("bc.fc did not pass ENERGY_LIMIT at block 50 (>= 50)")
+	}
+	st, err := bc.openState(bc.HeadStateRoot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sfc := bc.forkControllerForState(st)
+	if sfc.PassAtBlock(forks.VersionEnergyLimit, 49, blockTs, maintInterval) {
+		t.Fatal("stateForkController passed ENERGY_LIMIT at block 49 (< 50)")
+	}
+	if !sfc.PassAtBlock(forks.VersionEnergyLimit, 50, blockTs, maintInterval) {
+		t.Fatal("stateForkController did not pass ENERGY_LIMIT at block 50 (>= 50)")
 	}
 }

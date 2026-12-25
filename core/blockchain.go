@@ -679,7 +679,9 @@ func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, c
 	bc.genesisBlock = genesisBlock
 	nile := bc.effectiveGenesisHash() == params.NileGenesisHash
 	bc.fc = forks.NewForkController(buffer, nile)
+	bc.fc.SetEnergyLimitForkBlockNum(config.EnergyLimitForkBlockNum())
 	bc.stateForkController = forks.NewForkControllerFromStore(&bc.stateForkStatsStore, nile)
+	bc.stateForkController.SetEnergyLimitForkBlockNum(config.EnergyLimitForkBlockNum())
 
 	for _, gw := range rawdb.ReadGenesisWitnesses(db) {
 		bc.genesisWitnesses = append(bc.genesisWitnesses, consensus.GenesisWitnessInfo{
@@ -1892,7 +1894,11 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	statedb.FlushWitnesses()
 	stats.WitnessFlush = time.Since(phaseStart)
 
-	atBoundary := dynProps.NextMaintenanceTime() > 0 && block.Timestamp() >= dynProps.NextMaintenanceTime()
+	// Match java-tron Manager.java:2254-2256 (`getNextMaintenanceTime() <= block.getTimeStamp()`):
+	// do not gate on NextMaintenanceTime() > 0 so deterministic private/exported
+	// chains seeded with next_maintenance_time=0 still trigger Block #1 boundary
+	// advancement identically to java-tron.
+	atBoundary := block.Timestamp() >= dynProps.NextMaintenanceTime()
 	// Process expired proposals BEFORE ApplyBlockStatistics, matching java-tron
 	// Manager.processBlock order (proposalController.processProposals() at
 	// Manager.java:1921 before consensus.applyBlock() -> statisticManager.applyBlock()
@@ -1935,6 +1941,8 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	preMaintNextMaint := dynProps.NextMaintenanceTime()
 	wasMaintenanceBlock := false
 	var maintOldWitnesses, maintNewWitnesses []tcommon.Address
+	var pendingActiveWitnesses, pendingPrevWitnesses []tcommon.Address
+	var hasPendingActive, hasPendingPrev bool
 	if atBoundary {
 		// java-tron parity (MaintenanceManager.applyBlock lines 62-75): when
 		// the first block crosses the genesis-seeded boundary, advance
@@ -2005,11 +2013,17 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 					maintOldWitnesses = maintNewWitnesses
 				}
 				prevForDB := append([]tcommon.Address(nil), maintNewWitnesses...)
-				if err := bc.SetActiveWitnesses(statedb, newActive); err != nil {
+				if err := statedb.WriteActiveWitnesses(newActive); err != nil {
 					return err
 				}
-				if len(prevForDB) > 0 && bc.buffer != nil {
-					_ = rawdb.WritePreviousShuffledWitnesses(bc.buffer, prevForDB)
+				pendingActiveWitnesses = newActive
+				hasPendingActive = true
+				if len(prevForDB) > 0 {
+					pendingPrevWitnesses = prevForDB
+					hasPendingPrev = true
+					if bc.buffer != nil {
+						_ = rawdb.WritePreviousShuffledWitnesses(bc.buffer, prevForDB)
+					}
 				}
 				maintNewWitnesses = newActive
 			} else if len(maintNewWitnesses) > 0 {
@@ -2017,7 +2031,8 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 				// begins: rotate active -> previous so retired SRs from prior
 				// cycles cannot remain valid indefinitely.
 				prevCopy := append([]tcommon.Address(nil), maintNewWitnesses...)
-				bc.previousActiveWitnesses.Store(prevCopy)
+				pendingPrevWitnesses = prevCopy
+				hasPendingPrev = true
 				if bc.buffer != nil {
 					_ = rawdb.WritePreviousShuffledWitnesses(bc.buffer, prevCopy)
 				}
@@ -2044,6 +2059,10 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	// sets the state flag from `flag` regardless of blockNum (line 76), so
 	// a block-#1 boundary still flips the flag even though doMaintenance is
 	// skipped.
+	effectiveActive := bc.ActiveWitnesses()
+	if hasPendingActive {
+		effectiveActive = pendingActiveWitnesses
+	}
 	if wasMaintenanceBlock {
 		dynProps.SetStateFlag(1)
 		// java Manager.processBlock calls forkController.reset() BEFORE
@@ -2058,7 +2077,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 			dynProps.LatestBlockHeaderNumber(),
 			dynProps.LatestBlockHeaderTimestamp(),
 			dynProps.MaintenanceTimeInterval(),
-			len(bc.ActiveWitnesses()),
+			len(effectiveActive),
 		)
 	} else {
 		dynProps.SetStateFlag(0)
@@ -2080,8 +2099,8 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	dynProps.SetLatestBlockHeaderNumber(int64(block.Number()))
 	dynProps.SetLatestBlockHeaderTimestamp(block.Timestamp())
 	dynProps.SetLatestBlockHeaderHash(block.Hash())
-	bc.updateSolidifiedBlock(statedb, block.WitnessAddress(), int64(block.Number()), dynProps)
-	if updatedVer, prevVer, activated := bc.updateFork(statedb, block, dynProps); activated {
+	bc.updateSolidifiedBlockWithWitnesses(statedb, block.WitnessAddress(), int64(block.Number()), dynProps, effectiveActive)
+	if updatedVer, prevVer, activated := bc.updateForkWithWitnesses(statedb, block, dynProps, effectiveActive); activated {
 		forkLogPending = true
 		forkLogVersion = updatedVer
 		forkLogPrev = prevVer
@@ -2225,7 +2244,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	}
 	pbftMaintEpoch := dynProps.NextMaintenanceTime()
 
-	if asyncCommitPath {
+	if asyncCommitPath && !hasPendingActive && !hasPendingPrev {
 		// The worker owns the commitment fold and publish tail. It combines
 		// those durations with the foreground snapshot and publishes exactly
 		// once after both halves complete; the foreground defer must not expose
@@ -2311,9 +2330,16 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	}
 	bc.permUpdatedOwners.RecordBlock(block.Number(), block.Transactions())
 	bc.invalidateReadAheadForBlock(block.Number(), block.Transactions(), plan.commit != nil)
-	// Publish the new head only after all metadata needed by readers
-	// (block body, out-of-band state root, TAPOS, and per-block tx infos) has
-	// landed in one durable batch.
+	// Publish the new head, dynProps, and any rotated active/previous witness
+	// lists inside the same HeadStateSeq transition so concurrent readers
+	// (Producer.tryProduceBlock, PBFT, RPC) never observe torn (head, DP,
+	// activeWitnesses) triples across a maintenance boundary.
+	if hasPendingPrev {
+		bc.previousActiveWitnesses.Store(pendingPrevWitnesses)
+	}
+	if hasPendingActive {
+		bc.activeWitnesses.Store(pendingActiveWitnesses)
+	}
 	bc.currentBlock.Store(block)
 	bc.lastInsertNano.Store(time.Now().UnixNano())
 
@@ -3112,7 +3138,19 @@ func (bc *BlockChain) switchFork(newHead *types.Block) error {
 	// Manager.switchFork's recovery path).
 	restoreOldBranch := func(forkExecutor *canonicalRangeExecutor, appliedNew []*types.Block, cause error) error {
 		bc.clearDeferredForkHooks()
-		removeNewBranch()
+		// Mirror java-tron Manager.switchFork (Manager.java:1322,1335-1337):
+		// retain already-validated prefix blocks in KhaosDB and remove only the
+		// failing/unprocessed tail of newBranch so a competing extension off the
+		// valid prefix does not need a full re-sync.
+		appliedSet := make(map[tcommon.Hash]struct{}, len(appliedNew))
+		for _, b := range appliedNew {
+			appliedSet[b.Hash()] = struct{}{}
+		}
+		for _, kb := range newBranch {
+			if _, ok := appliedSet[kb.block.Hash()]; !ok {
+				bc.khaosDB.RemoveBlk(kb.block.Hash())
+			}
+		}
 		if bc.asyncCommit {
 			bc.WaitForCommitSettled()
 			if errPtr := bc.commitErr.Load(); errPtr != nil {
@@ -3329,6 +3367,17 @@ func (bc *BlockChain) isKnownWitnessInState(witnessAddr tcommon.Address, statedb
 // TronNetDelegate.validBlock so malformed, non-witness, or unauthenticated
 // side-chain blocks cannot occupy KhaosDB or evict canonical head (Zellic 3.1,
 // 3.12, 3.14, 3.23).
+// VerifyAdvBlockSignature verifies an advertised block's structural invariants
+// and witness signature against current head state before peer-head updates,
+// relay broadcast, or insertion (matching java-tron TronNetDelegate.validAdvBlock).
+func (bc *BlockChain) VerifyAdvBlockSignature(block *types.Block) error {
+	if bc == nil || block == nil {
+		return nil
+	}
+	_, err := bc.validateBlockPreAdmission(block, bc.CurrentBlock(), true)
+	return err
+}
+
 func (bc *BlockChain) validateBlockPreAdmission(block, current *types.Block, verifyLinearSig bool) (bool, error) {
 	if bc.engine == nil {
 		if shieldedCount := countShieldedTransfers(block); shieldedCount > params.ShieldedTransInBlockCounts {
@@ -4114,7 +4163,21 @@ func (bc *BlockChain) cleanupOrphanedMetadataAboveHead(headNum uint64) error {
 			return fmt.Errorf("iterate orphaned account traces above %d: %w", headNum, err)
 		}
 	}
-	if len(orphanNums) == 0 && deletedAccountTraces == 0 {
+	deletedPbftBlockSigns := 0
+	if headNum < math.MaxInt64 {
+		n, err := rawdb.DeleteBlockSignDataAbove(bc.db, batch, int64(headNum))
+		if err != nil {
+			return fmt.Errorf("delete orphaned pbft block sign data above %d: %w", headNum, err)
+		}
+		deletedPbftBlockSigns = n
+		if curPbft := rawdb.ReadLatestPbftBlockNum(bc.db); curPbft > int64(headNum) {
+			if err := rawdb.ClampLatestPbftBlockNum(bc.db, batch, int64(headNum)); err != nil {
+				return fmt.Errorf("clamp latest pbft block num above %d: %w", headNum, err)
+			}
+			deletedPbftBlockSigns++
+		}
+	}
+	if len(orphanNums) == 0 && deletedAccountTraces == 0 && deletedPbftBlockSigns == 0 {
 		return nil
 	}
 	deletedTxIndexes := 0
@@ -4406,7 +4469,10 @@ func (bc *BlockChain) loadWitnessesIntoState(statedb *state.StateDB) {
 }
 
 func (bc *BlockChain) updateFork(statedb *state.StateDB, block *types.Block, dynProps *state.DynamicProperties) (updatedVersion, prevVersion int32, activated bool) {
-	active := bc.ActiveWitnesses()
+	return bc.updateForkWithWitnesses(statedb, block, dynProps, bc.ActiveWitnesses())
+}
+
+func (bc *BlockChain) updateForkWithWitnesses(statedb *state.StateDB, block *types.Block, dynProps *state.DynamicProperties, active []tcommon.Address) (updatedVersion, prevVersion int32, activated bool) {
 	slot := -1
 	for i, witness := range active {
 		if witness == block.WitnessAddress() {
@@ -4454,6 +4520,9 @@ func (bc *BlockChain) HasEngine() bool {
 }
 
 func (bc *BlockChain) ValidateTransaction(tx *types.Transaction) error {
+	if bc == nil || bc.closed.Load() {
+		return ErrBlockChainClosed
+	}
 	if err := ValidateTxAuths(tx); err != nil {
 		return err
 	}
@@ -4711,12 +4780,15 @@ func (a *chainHeaderAdapter) SetRemoveThePowerOfTheGr(v int64) {
 // number always equals that SR's latest block (i.e. the current head).
 // Mirrors java-tron Manager.updateSolidifiedBlock().
 func (bc *BlockChain) updateSolidifiedBlock(statedb *state.StateDB, producerAddr tcommon.Address, blockNum int64, dynProps *state.DynamicProperties) {
+	bc.updateSolidifiedBlockWithWitnesses(statedb, producerAddr, blockNum, dynProps, bc.ActiveWitnesses())
+}
+
+func (bc *BlockChain) updateSolidifiedBlockWithWitnesses(statedb *state.StateDB, producerAddr tcommon.Address, blockNum int64, dynProps *state.DynamicProperties, active []tcommon.Address) {
 	if bc.witnessBlockCache == nil {
 		bc.witnessBlockCache = make(map[tcommon.Address]int64)
 	}
 	bc.witnessBlockCache[producerAddr] = blockNum
 
-	active := bc.ActiveWitnesses()
 	n := len(active)
 	if n == 0 {
 		return
