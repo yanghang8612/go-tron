@@ -537,13 +537,14 @@ type eventLogV3PayloadWriter struct {
 	file       *os.File
 	buf        []byte
 	target     int
-	betterZstd bool
-	frames     []eventLogV3Frame
-	rows       uint32
-	workers    int
-	pipeline   *cdcCompressionPipeline
-	pending    []eventLogPayloadPending
-	encode     cdcEncodeFunc
+	betterZstd  bool
+	frames      []eventLogV3Frame
+	rows        uint32
+	workers     int
+	pipeline    *cdcCompressionPipeline
+	pending     []eventLogPayloadPending
+	encode      cdcEncodeFunc
+	compScratch []byte
 }
 
 func (w *eventLogV3PayloadWriter) add(firstRow uint64, raw []byte) (frame, offset uint64, err error) {
@@ -563,6 +564,47 @@ func (w *eventLogV3PayloadWriter) add(firstRow uint64, raw []byte) (frame, offse
 	w.buf = append(w.buf, raw...)
 	w.rows++
 	return frame, offset, nil
+}
+
+// addEventLogV8 encodes log's V8 payload directly into w.buf without allocating
+// a transient per-log byte slice on the common 'R'+Data path, while preserving
+// the lossless 'P'+protobuf fallback when unknown fields are present.
+func (w *eventLogV3PayloadWriter) addEventLogV8(firstRow uint64, log *corepb.TransactionInfo_Log) (frame, offset, payloadLen uint64, err error) {
+	if log == nil {
+		frame, offset, err = w.add(firstRow, nil)
+		return frame, offset, 0, err
+	}
+	if !eventLogPayloadProjectionKnownSchema || len(log.ProtoReflect().GetUnknown()) > 0 {
+		raw, err := encodeEventLogV8Payload(log)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		frame, offset, err = w.add(firstRow, raw)
+		return frame, offset, uint64(len(raw)), err
+	}
+	data := log.GetData()
+	if len(data) == 0 {
+		frame, offset, err = w.add(firstRow, nil)
+		return frame, offset, 0, err
+	}
+	n := uint64(1) + uint64(len(data))
+	if n > math.MaxUint32 {
+		return 0, 0, 0, fmt.Errorf("snapshots: V8 payload length %d exceeds uint32 frame limit", n)
+	}
+	target := w.target
+	if target <= 0 {
+		target = eventLogV8PayloadTarget
+	}
+	if w.rows > 0 && uint64(len(w.buf))+n > uint64(target) {
+		if err := w.flush(firstRow - uint64(w.rows)); err != nil {
+			return 0, 0, 0, err
+		}
+	}
+	frame, offset = uint64(len(w.frames)), uint64(len(w.buf))
+	w.buf = append(w.buf, eventLogV8PayloadTagRawData)
+	w.buf = append(w.buf, data...)
+	w.rows++
+	return frame, offset, n, nil
 }
 
 func (w *eventLogV3PayloadWriter) flush(firstRow uint64) error {
@@ -585,7 +627,8 @@ func (w *eventLogV3PayloadWriter) flushSerial(firstRow uint64) error {
 	if err != nil {
 		return err
 	}
-	compressed := enc.EncodeAll(w.buf, nil)
+	compressed := enc.EncodeAll(w.buf, w.compScratch[:0])
+	w.compScratch = compressed
 	if uint64(len(w.buf)) > math.MaxUint32 || uint64(len(compressed)) > math.MaxUint32 {
 		return errors.New("snapshots: V8 payload frame exceeds uint32 length limit")
 	}
@@ -598,6 +641,10 @@ func (w *eventLogV3PayloadWriter) flushSerial(firstRow uint64) error {
 	}
 	w.frames = append(w.frames, eventLogV3Frame{firstRow: firstRow, dataOff: uint64(off), dataLen: uint32(len(compressed)), rowCount: w.rows, checksum: crc32.ChecksumIEEE(w.buf), rawLen: uint32(len(w.buf))})
 	w.buf = w.buf[:0]
+	maxRetained := max(w.target, eventLogV8PayloadTarget) * 4
+	if cap(w.compScratch) > maxRetained {
+		w.compScratch = nil
+	}
 	w.rows = 0
 	return nil
 }
@@ -606,6 +653,7 @@ func writeEventLogV8Frames(reader rawdb.EventLogReader, fromBlock, toBlock, want
 	var rowFrames []eventLogV3Frame
 	rowBuf := make([]eventLogV3Row, 0, eventLogV8RowFrameRows)
 	var topicArena []uint64
+	var rowRawScratch, rowCompScratch []byte
 	payload := newEventLogV3PayloadWriterWithOptions(payloadData, workers, eventLogV8PayloadTarget, true)
 	defer payload.close()
 	addressPostings := make(map[string][]uint64, len(addressCounts))
@@ -615,10 +663,11 @@ func writeEventLogV8Frames(reader rawdb.EventLogReader, fromBlock, toBlock, want
 		if len(rowBuf) == 0 {
 			return nil
 		}
-		raw, err := encodeEventLogV8Rows(rowBuf)
+		raw, err := appendEventLogV8Rows(rowRawScratch[:0], rowBuf)
 		if err != nil {
 			return err
 		}
+		rowRawScratch = raw
 		if len(raw) >= int(eventLogV5FrameStoredRaw) {
 			return errors.New("snapshots: V8 row frame exceeds uint32 length limit")
 		}
@@ -628,7 +677,8 @@ func writeEventLogV8Frames(reader rawdb.EventLogReader, fromBlock, toBlock, want
 		}
 		stored := raw
 		storedLen := uint32(len(raw)) | eventLogV5FrameStoredRaw
-		compressed := enc.EncodeAll(raw, nil)
+		compressed := enc.EncodeAll(raw, rowCompScratch[:0])
+		rowCompScratch = compressed
 		if len(compressed) < len(raw) && len(compressed) < int(eventLogV5FrameStoredRaw) {
 			stored = compressed
 			storedLen = uint32(len(compressed))
@@ -641,6 +691,13 @@ func writeEventLogV8Frames(reader rawdb.EventLogReader, fromBlock, toBlock, want
 			return err
 		}
 		rowFrames = append(rowFrames, eventLogV3Frame{firstRow: rowIndex - uint64(len(rowBuf)), dataOff: uint64(off), dataLen: storedLen, rowCount: uint32(len(rowBuf)), checksum: crc32.ChecksumIEEE(raw), rawLen: uint32(len(raw))})
+		const maxRetainedRowScratch = 2 << 20
+		if cap(rowRawScratch) > maxRetainedRowScratch {
+			rowRawScratch = nil
+		}
+		if cap(rowCompScratch) > maxRetainedRowScratch {
+			rowCompScratch = nil
+		}
 		rowBuf = rowBuf[:0]
 		topicArena = topicArena[:0]
 		return nil
@@ -660,11 +717,7 @@ func writeEventLogV8Frames(reader rawdb.EventLogReader, fromBlock, toBlock, want
 		if !ok {
 			return false, fmt.Errorf("snapshots: missing V8 address dictionary entry %x", row.Address)
 		}
-		raw, err := encodeEventLogV8Payload(row.Log)
-		if err != nil {
-			return false, err
-		}
-		frame, offset, err := payload.add(rowIndex, raw)
+		frame, offset, payloadLen, err := payload.addEventLogV8(rowIndex, row.Log)
 		if err != nil {
 			return false, err
 		}
@@ -703,7 +756,7 @@ func writeEventLogV8Frames(reader rawdb.EventLogReader, fromBlock, toBlock, want
 			}
 			topicPostings[key] = append(topicRows, rowIndex)
 		}
-		rowBuf = append(rowBuf, eventLogV3Row{blockID: blockID, txIndex: row.TxIndex, logIndex: row.LogIndex, addressID: addressID, payloadFrame: frame, payloadOffset: offset, payloadLength: uint64(len(raw)), topicIDs: topicArena[topicStart:len(topicArena)]})
+		rowBuf = append(rowBuf, eventLogV3Row{blockID: blockID, txIndex: row.TxIndex, logIndex: row.LogIndex, addressID: addressID, payloadFrame: frame, payloadOffset: offset, payloadLength: payloadLen, topicIDs: topicArena[topicStart:len(topicArena)]})
 		rowIndex++
 		if uint64(len(rowBuf)) == eventLogV8RowFrameRows {
 			if err := flushRows(); err != nil {

@@ -2599,6 +2599,7 @@ type historyKeyClusteredWriter struct {
 	prevLenScratch []byte
 	pageRawScratch []byte
 	pageCmpScratch []byte
+	kvCmpScratch   []byte
 }
 
 type historyKeyClusteredBuiltFiles struct {
@@ -3001,13 +3002,15 @@ func (w *historyKeyClusteredWriter) flushKVBlock() error {
 		if err != nil {
 			return err
 		}
-		comp = enc.EncodeAll(raw, nil)
+		w.kvCmpScratch = enc.EncodeAll(raw, w.kvCmpScratch[:0])
+		comp = w.kvCmpScratch
 	} else {
 		enc, _, err := cbCodec()
 		if err != nil {
 			return err
 		}
-		comp = enc.EncodeAll(raw, nil)
+		w.kvCmpScratch = enc.EncodeAll(raw, w.kvCmpScratch[:0])
+		comp = w.kvCmpScratch
 	}
 	stored := raw
 	dataLen := uint32(len(raw)) | stateDomainChangeBinaryAccessorV6StoredRaw
@@ -3017,6 +3020,9 @@ func (w *historyKeyClusteredWriter) flushKVBlock() error {
 	}
 	if _, err := w.kvKeyBuf.Write(stored); err != nil {
 		return err
+	}
+	if cap(w.kvCmpScratch) > 1<<20 {
+		w.kvCmpScratch = nil
 	}
 	w.kvBlocks = append(w.kvBlocks, stateDomainChangeBinaryAccessorV6Block{
 		firstKey: append([]byte(nil), w.kvPending[0].key...),

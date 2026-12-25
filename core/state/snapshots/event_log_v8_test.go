@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1538,5 +1539,101 @@ func TestChainDBEventLogTxHashResolverBlockTimestampCache(t *testing.T) {
 	binary.BigEndian.PutUint64(newestHash[24:], uint64(totalInsert))
 	if ts, ok := bounded.LookupBlockTimestampMs(uint64(totalInsert), newestHash); !ok || ts != int64(1000+totalInsert-1) {
 		t.Fatalf("newest entry = (%d, %t), want (%d, true)", ts, ok, 1000+totalInsert-1)
+	}
+}
+
+func TestEventLogV8DirectAppendAndScratchReuseParity(t *testing.T) {
+	unkLog := &corepb.TransactionInfo_Log{Data: []byte{0xde, 0xad, 0xbe, 0xef}}
+	unk := protowire.AppendTag(nil, 77, protowire.BytesType)
+	unk = protowire.AppendBytes(unk, []byte("extra-unk"))
+	unkLog.ProtoReflect().SetUnknown(unk)
+
+	jumboData := bytes.Repeat([]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}, (1<<20)/8)
+	// Add pseudo-random tail so compressed size also stays sizable and exercises cap bound.
+	rng := rand.New(rand.NewSource(777))
+	jumboRandom := make([]byte, 700<<10)
+	rng.Read(jumboRandom)
+
+	logs := []*corepb.TransactionInfo_Log{
+		nil,
+		{},
+		{Data: []byte("hello-tron-v8")},
+		unkLog,
+		{Data: bytes.Repeat([]byte{0x00, 0x01}, 40<<10)},
+		{Data: jumboData},
+		{Data: jumboRandom},
+		{Data: []byte("post-jumbo-row")},
+	}
+
+	dir := t.TempDir()
+	refFile, err := os.CreateTemp(dir, "ref-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer refFile.Close()
+	optFile, err := os.CreateTemp(dir, "opt-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer optFile.Close()
+
+	wRef := newEventLogV3PayloadWriterWithOptions(refFile, 1, 64<<10, true)
+	defer wRef.close()
+	wOpt := newEventLogV3PayloadWriterWithOptions(optFile, 1, 64<<10, true)
+	defer wOpt.close()
+
+	for i, l := range logs {
+		raw, err := encodeEventLogV8Payload(l)
+		if err != nil {
+			t.Fatalf("encodeEventLogV8Payload[%d]: %v", i, err)
+		}
+		rf, ro, err := wRef.add(uint64(i), raw)
+		if err != nil {
+			t.Fatalf("wRef.add[%d]: %v", i, err)
+		}
+		of, oo, ol, err := wOpt.addEventLogV8(uint64(i), l)
+		if err != nil {
+			t.Fatalf("wOpt.addEventLogV8[%d]: %v", i, err)
+		}
+		if rf != of || ro != oo || uint64(len(raw)) != ol {
+			t.Fatalf("row %d placement mismatch: got (frame=%d off=%d len=%d), want (frame=%d off=%d len=%d)", i, of, oo, ol, rf, ro, len(raw))
+		}
+	}
+	if err := wRef.flush(uint64(len(logs)) - uint64(wRef.rows)); err != nil {
+		t.Fatalf("wRef.flush: %v", err)
+	}
+	if err := wRef.drain(); err != nil {
+		t.Fatalf("wRef.drain: %v", err)
+	}
+	if err := wOpt.flush(uint64(len(logs)) - uint64(wOpt.rows)); err != nil {
+		t.Fatalf("wOpt.flush: %v", err)
+	}
+	if err := wOpt.drain(); err != nil {
+		t.Fatalf("wOpt.drain: %v", err)
+	}
+	if len(wRef.frames) != len(wOpt.frames) {
+		t.Fatalf("frame count mismatch: got %d want %d", len(wOpt.frames), len(wRef.frames))
+	}
+	for i := range wRef.frames {
+		if wRef.frames[i] != wOpt.frames[i] {
+			t.Fatalf("frame %d metadata mismatch: got %+v want %+v", i, wOpt.frames[i], wRef.frames[i])
+		}
+	}
+	refBytes, err := os.ReadFile(refFile.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	optBytes, err := os.ReadFile(optFile.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(refBytes, optBytes) {
+		t.Fatalf("serialized payload bytes differ: got %d bytes want %d bytes", len(optBytes), len(refBytes))
+	}
+	// Verify compScratch was dropped after the 700 KiB incompressible jumbo frame
+	// and reallocated cleanly for the small trailing frame.
+	maxRetained := max(wOpt.target, eventLogV8PayloadTarget) * 4
+	if cap(wOpt.compScratch) > maxRetained {
+		t.Fatalf("compScratch retained oversized cap %d > %d", cap(wOpt.compScratch), maxRetained)
 	}
 }

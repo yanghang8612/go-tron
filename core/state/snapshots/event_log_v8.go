@@ -279,7 +279,19 @@ func encodeEventLogV8Rows(rows []eventLogV3Row) ([]byte, error) {
 	if len(rows) == 0 {
 		return nil, nil
 	}
-	raw := make([]byte, 0, len(rows)*12)
+	return appendEventLogV8Rows(make([]byte, 0, len(rows)*12), rows)
+}
+
+func appendEventLogV8Rows(dst []byte, rows []eventLogV3Row) ([]byte, error) {
+	if len(rows) == 0 {
+		return dst, nil
+	}
+	if cap(dst)-len(dst) < len(rows)*12 {
+		grown := make([]byte, len(dst), len(dst)+len(rows)*12)
+		copy(grown, dst)
+		dst = grown
+	}
+	raw := dst
 
 	// Column 1: blockID deltas.
 	for i, row := range rows {

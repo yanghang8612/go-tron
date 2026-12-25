@@ -25,5 +25,16 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "round-trip shared test codec:", err)
 		os.Exit(1)
 	}
+	betterEnc, betterDec, err := cbBetterCodec()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "initialize shared better test codec:", err)
+		os.Exit(1)
+	}
+	betterEncoded := betterEnc.EncodeAll(raw, nil)
+	betterDecoded, err := betterDec.DecodeAll(betterEncoded, make([]byte, 0, len(raw)))
+	if err != nil || !bytes.Equal(betterDecoded, raw) {
+		fmt.Fprintln(os.Stderr, "round-trip shared better test codec:", err)
+		os.Exit(1)
+	}
 	os.Exit(m.Run())
 }
