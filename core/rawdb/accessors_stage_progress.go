@@ -120,6 +120,19 @@ const (
 	// state-domain snapshot stages.
 	StageSnapshotEventLogBuild StageID = "SnapshotEventLogBuild"
 
+	// StageCallTraceIndex records the highest canonical block whose hot
+	// epoch-prefixed call-trace-posting-v1 rows have been materialized in
+	// history/. Hash-bound and block-valued.
+	StageCallTraceIndex StageID = "CallTraceIndex"
+	// StageSnapshotCallTraceBuild records the highest canonical block whose
+	// cold call-trace .cti segments (and optional .ctr routing shards) have been
+	// published into manifest.json as a continuous prefix. Hash-bound.
+	StageSnapshotCallTraceBuild StageID = "SnapshotCallTraceBuild"
+	// StageCallTraceHotPrune records the highest canonical block whose hot
+	// call-trace-block-v1 and call-trace-posting-v1 epochs have been reclaimed
+	// via DeleteRange after verified cold coverage. Hash-bound.
+	StageCallTraceHotPrune StageID = "CallTraceHotPrune"
+
 	StageSnapshotLatest          StageID = "SnapshotLatest"
 	StageSnapshotHistory         StageID = "SnapshotHistory"
 	StageSnapshotAccessor        StageID = "SnapshotAccessor"
@@ -438,6 +451,21 @@ func CheckStageProgressOrder(rows map[StageID]StageProgress) []StageProgressOrde
 			Upstream:        StageTxLookup,
 			RequireUpstream: false,
 		},
+		StageProgressOrderPair{
+			Downstream:      StageCallTraceIndex,
+			Upstream:        StageFinish,
+			RequireUpstream: true,
+		},
+		StageProgressOrderPair{
+			Downstream:      StageSnapshotCallTraceBuild,
+			Upstream:        StageFinish,
+			RequireUpstream: true,
+		},
+		StageProgressOrderPair{
+			Downstream:      StageCallTraceHotPrune,
+			Upstream:        StageSnapshotCallTraceBuild,
+			RequireUpstream: true,
+		},
 	)
 	for _, pair := range pairs {
 		downstream, downstreamOK := rows[pair.Downstream]
@@ -512,6 +540,9 @@ func KnownStageProgressStages() []StageID {
 		StageSnapshotBuild,
 		StageSnapshotLatestBuild,
 		StageSnapshotEventLogBuild,
+		StageCallTraceIndex,
+		StageSnapshotCallTraceBuild,
+		StageCallTraceHotPrune,
 		StageSnapshotLatest,
 		StageSnapshotHistory,
 		StageSnapshotAccessor,

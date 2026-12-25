@@ -467,6 +467,9 @@ func matchOrder(ctx *Context, incoming *corepb.MarketOrder, takerAddr tcommon.Ad
 			}
 
 			existingOwner := tcommon.BytesToAddress(existing.OwnerAddress)
+			if ctx.MarketMakerHook != nil {
+				ctx.MarketMakerHook(existingOwner)
+			}
 			if existingOwner == takerAddr {
 				nextMakerSellBal, ok := checkedAddInt64(selfMakerSellBal, fillSell)
 				if !ok {

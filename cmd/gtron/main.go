@@ -120,6 +120,11 @@ var (
 		Usage: "Data directory for the database and keystore",
 		Value: defaultDataDir(),
 	}
+	indexCallTracesFlag = &cli.BoolFlag{
+		Name:    "index.call-traces",
+		Usage:   "Enable Erigon-style unified CallTraces inverted indexing (including precompile calls) for trace_filter, ots_*, and gtron_getPrecompileCalls",
+		EnvVars: []string{"GTRON_INDEX_CALL_TRACES"},
+	}
 	p2pPortFlag = &cli.IntFlag{
 		Name:  "p2p.port",
 		Usage: "P2P listening port",
@@ -818,6 +823,7 @@ var app = &cli.App{
 		pruneDistanceBlocksFlag,
 		pruneDistanceHistoryFlag,
 		historyEnabledFlag,
+		indexCallTracesFlag,
 		historyBlockDedupFlag,
 		historyCrossBlockDedupFlag,
 		historyCompressionFormatFlag,
@@ -1399,6 +1405,7 @@ func gtron(ctx *cli.Context) error {
 	stateSnapshotManager.SetEventLogCanonicalSource(newStateSnapshotChainSource(bc))
 	stateSnapshotManager.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 	bc.ChainDB().SetEventLogReader(stateSnapshotManager)
+	bc.ChainDB().SetCallTraceColdReader(stateSnapshotManager)
 	if manifest := stateSnapshotManager.Manifest(); manifest != nil {
 		nodeLog.Info("State snapshots loaded",
 			"segments", len(manifest.Segments),
@@ -2048,6 +2055,16 @@ func gtron(ctx *cli.Context) error {
 				"directoryChunkPrune", true)
 		}
 		syncService.AddSyncCompleteHook(domainLifecycle.RequestPass)
+		if chainConfig.CallTracesEnabled {
+			callTraceLifecycle := core.NewCallTraceLifecycleWithOptions(bc, stateSnapshotDir, stateSnapshotManager, core.CallTraceLifecycleOptions{
+				Interval:             15 * time.Second,
+				SyncActive:           syncService.IsSyncing,
+				MaxColdEpochsPerPass: 4,
+			})
+			domainLifecycle.AddPassCompleteHook(callTraceLifecycle.RequestPass)
+			syncService.AddSyncCompleteHook(callTraceLifecycle.RequestPass)
+			stack.RegisterLifecycle(callTraceLifecycle)
+		}
 		chainLookupPruneLifecycleWired = chainLookupPrune != nil
 		sectionBloomPruneLifecycleWired = sectionBloomPrune != nil
 		balanceTracePruneLifecycleWired = balanceTracePrune != nil

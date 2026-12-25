@@ -20,6 +20,7 @@ import (
 	"github.com/tronprotocol/go-tron/consensus"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core/blockbuffer"
+	"github.com/tronprotocol/go-tron/core/calltrace"
 	"github.com/tronprotocol/go-tron/core/forks"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
@@ -1835,6 +1836,11 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 			return bc.hasTransactionBeforeWithPrecheck(txHash, block.Number(), deferTxLookup, precheckGen, slot)
 		},
 	}
+	var callTraceBlockCollector *calltrace.BlockCollector
+	if bc.config != nil && bc.config.CallTracesEnabled {
+		callTraceBlockCollector = new(calltrace.BlockCollector)
+		processorOptions.callTraceCollector = callTraceBlockCollector
+	}
 	processorTiming := processBlockTiming{}
 	processorOptions.timing = &processorTiming
 	blockHashMemo := plan.blockHashMemo
@@ -2131,6 +2137,21 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	if n := len(block.Transactions()); n > 0 {
 		count := rawdb.ReadTotalTransactionCount(bc.buffer)
 		rawdb.WriteTotalTransactionCount(bc.buffer, count+int64(n))
+	}
+	if callTraceBlockCollector != nil {
+		if err := rawdb.WriteCallTraceBlock(bc.buffer, callTraceBlockCollector.BuildRecord()); err != nil {
+			return fmt.Errorf("stage call-trace block %d: %w", block.Number(), err)
+		}
+		if _, hasCov, covErr := rawdb.ReadCallTraceHotCoverage(bc.buffer); covErr != nil {
+			return fmt.Errorf("read call-trace hot coverage: %w", covErr)
+		} else if !hasCov {
+			if err := rawdb.WriteCallTraceHotCoverage(bc.buffer, rawdb.CallTraceHotCoverageMeta{
+				FromBlock: block.Number(),
+				FromHash:  block.Hash(),
+			}); err != nil {
+				return fmt.Errorf("stage call-trace hot coverage: %w", err)
+			}
+		}
 	}
 
 	// Stage non-derived dynamic properties into the system account's KV BEFORE

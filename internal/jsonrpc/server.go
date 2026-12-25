@@ -77,14 +77,32 @@ func isParallelSafeJSONRPCMethod(method string) bool {
 		"debug_traceBlockByNumber",
 		"debug_traceBlockByHash",
 		"trace_call",
+		"trace_callMany",
 		"trace_transaction",
 		"trace_block",
+		"trace_filter",
+		"trace_get",
+		"trace_replayTransaction",
+		"trace_replayBlockTransactions",
+		"ots_getApiLevel",
+		"ots_hasCode",
+		"ots_getTransactionError",
+		"ots_traceTransaction",
+		"ots_getInternalOperations",
+		"ots_getContractCreator",
+		"ots_searchTransactionsBefore",
+		"ots_searchTransactionsAfter",
+		"ots_getBlockDetails",
+		"ots_getBlockDetailsByHash",
+		"ots_getBlockTransactions",
+		"ots_getTransactionBySenderAndNonce",
 		"web3_clientVersion",
 		"web3_sha3",
 		"net_version",
 		"net_peerCount",
 		"net_listening",
-		"gtron_freezerStatus":
+		"gtron_freezerStatus",
+		"gtron_getPrecompileCalls":
 		return true
 	default:
 		return false
@@ -208,6 +226,7 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 		{"eth", NewEthAPIWithOptions(backend, fm, limits, batchResp)},
 		{"debug", NewDebugAPI(backend)},
 		{"trace", NewTraceAPI(backend)},
+		{"ots", NewOtsAPI(backend)},
 		{"gtron", NewGtronAPI(backend)},
 	} {
 		// RegisterName only fails if a service exposes no eligible methods,

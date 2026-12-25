@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -268,6 +269,35 @@ type BuildTransactionBackend interface {
 type MiningInfoBackend interface {
 	Coinbase() (common.Address, bool)
 	IsMining() bool
+}
+
+// CallTraceBackend is optionally implemented by Backend (core.TronBackend) to
+// serve Erigon-compatible trace_filter, ots_searchTransactionsBefore/After,
+// ots_getContractCreator, and gtron_getPrecompileCalls over the unified cold+hot
+// CallTraces inverted index.
+type CallTraceBackend interface {
+	CallTraceCoverage() (rawdb.CallTraceCoverage, error)
+	IterateAddressCallTraces(
+		ctx context.Context,
+		addr common.AccountID,
+		fromBlock, toBlock uint64,
+		roleFilter rawdb.CallTraceRole,
+		desc bool,
+		cursorTxNum uint64,
+		useCursor bool,
+		fn func(rawdb.CallTraceHit) (bool, error),
+	) error
+	FindContractCreation(ctx context.Context, addr common.AccountID) (rawdb.CallTraceHit, bool, bool, error)
+	FindCallTraceCandidates(
+		ctx context.Context,
+		fromAddrs, toAddrs []common.AccountID,
+		fromRole, toRole rawdb.CallTraceRole,
+		fromBlock, toBlock uint64,
+		desc bool,
+		cursorTxNum uint64,
+		useCursor bool,
+		maxHits int,
+	) ([]rawdb.CallTraceHit, bool, error)
 }
 
 // Backend is the data-access interface for the JSON-RPC API.

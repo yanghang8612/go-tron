@@ -9,7 +9,9 @@ import (
 
 	"github.com/tronprotocol/go-tron/actuator"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/calltrace"
 	"github.com/tronprotocol/go-tron/core/forks"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/params"
@@ -67,6 +69,8 @@ type applyTransactionScratch struct {
 	context                actuator.Context
 	result                 actuator.Result
 	precompileHook         func(vm.PrecompileCallEvent)
+	callTraceHook          func(vm.CallTraceEvent)
+	marketMakerHook        func(tcommon.Address)
 	traceDeadline          time.Time
 	enableBlockTemplates   bool
 	skipInternalTx         bool
@@ -212,6 +216,8 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 	}
 	if scratch != nil {
 		ctx.PrecompileHook = scratch.precompileHook
+		ctx.CallTraceHook = scratch.callTraceHook
+		ctx.MarketMakerHook = scratch.marketMakerHook
 		ctx.TraceDeadline = scratch.traceDeadline
 		ctx.SkipInternalTransactions = scratch.skipInternalTx && tracer == nil
 		if scratch.enableBlockTemplates {
@@ -770,6 +776,28 @@ func ProcessBlockWithPrecompileHook(statedb *state.StateDB, dynProps *state.Dyna
 	return err
 }
 
+// ProcessBlockWithCallTraces re-executes block against the supplied parent
+// post-state on the fast untraced TVM loop (skipping signature checks, MuHash,
+// TransactionInfo assembly, and post-block rewards) while collecting complete
+// CallTraces (all 38 native contracts, TVM internal calls/creates/selfdestructs,
+// and all 40 precompiles). Used by parallel offline backfill workers.
+func ProcessBlockWithCallTraces(ctx context.Context, statedb *state.StateDB, dynProps *state.DynamicProperties, block *types.Block, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, genesisTimestamp int64, energyLimitForkBlockNum int64, forkPassCache *forks.VersionPassCache, collector *calltrace.BlockCollector, genesisHashOpt ...tcommon.Hash) (*rawdb.CallTraceBlockRecord, error) {
+	if collector == nil {
+		collector = new(calltrace.BlockCollector)
+	}
+	collector.Reset(block.Number(), len(block.Transactions()))
+	_, _, err := processBlockWithOptions(statedb, dynProps, block, db, activeWitnesses, genesisTimestamp, energyLimitForkBlockNum, false, optionalGenesisHash(genesisHashOpt), nil, nil, nil, forkPassCache, nil, false, -1, nil, processBlockOptions{
+		ctx:                       ctx,
+		canonicalStorageReadScope: true,
+		callTraceCollector:        collector,
+		skipPostTransactions:      true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return collector.BuildRecord(), nil
+}
+
 func optionalGenesisHash(values []tcommon.Hash) tcommon.Hash {
 	if len(values) == 0 {
 		return tcommon.Hash{}
@@ -787,8 +815,9 @@ type processBlockOptions struct {
 	// txExists reports whether txHash was already committed in an earlier
 	// canonical block (java-tron Manager.validateDup). Consulted only when
 	// validateEnvelope is true. Any storage/corruption error fails closed.
-	txExists       func(tcommon.Hash) (bool, error)
-	precompileHook func(txIndex int, tx *types.Transaction, ev vm.PrecompileCallEvent)
+	txExists           func(tcommon.Hash) (bool, error)
+	precompileHook     func(txIndex int, tx *types.Transaction, ev vm.PrecompileCallEvent)
+	callTraceCollector *calltrace.BlockCollector
 	// ctx enables cooperative cancellation between transactions during trace
 	// replays (debug_traceTransaction / debug_traceBlock*).
 	ctx context.Context
@@ -959,6 +988,10 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 	if validateEnvelope && len(transactions) > 1 {
 		seenTxIDs = make(map[tcommon.Hash]struct{}, len(transactions))
 	}
+	var txCallTrace calltrace.TxCollector
+	if options.callTraceCollector != nil {
+		options.callTraceCollector.Reset(block.Number(), len(transactions))
+	}
 
 	for i := startIdx; i < len(transactions); i++ {
 		tx := transactions[i]
@@ -1047,14 +1080,32 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 				}
 			}
 		}
-		if options.precompileHook != nil {
-			txIdx := i
-			txRef := tx
-			txScratch.precompileHook = func(ev vm.PrecompileCallEvent) {
-				options.precompileHook(txIdx, txRef, ev)
+		if options.callTraceCollector != nil {
+			txCallTrace.Reset()
+			txScratch.callTraceHook = txCallTrace.HandleVMCallTrace
+			txScratch.marketMakerHook = txCallTrace.RecordMarketMaker
+			if options.precompileHook != nil {
+				txIdx := i
+				txRef := tx
+				txScratch.precompileHook = func(ev vm.PrecompileCallEvent) {
+					txCallTrace.HandlePrecompile(ev)
+					options.precompileHook(txIdx, txRef, ev)
+				}
+			} else {
+				txScratch.precompileHook = txCallTrace.HandlePrecompile
 			}
 		} else {
-			txScratch.precompileHook = nil
+			txScratch.callTraceHook = nil
+			txScratch.marketMakerHook = nil
+			if options.precompileHook != nil {
+				txIdx := i
+				txRef := tx
+				txScratch.precompileHook = func(ev vm.PrecompileCallEvent) {
+					options.precompileHook(txIdx, txRef, ev)
+				}
+			} else {
+				txScratch.precompileHook = nil
+			}
 		}
 		if txTracer != nil && options.ctx != nil {
 			if deadline, ok := options.ctx.Deadline(); ok {
@@ -1081,6 +1132,16 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 			vm.ReleaseExecutionLogs(result.Logs)
 			result.Logs = nil
 			return nil, tcommon.Hash{}, fmt.Errorf("tx %d: %w", i, err)
+		}
+		if options.callTraceCollector != nil {
+			txSuccess := result != nil && (result.ContractRet == int32(corepb.Transaction_Result_SUCCESS) || result.ContractRet == int32(corepb.Transaction_Result_DEFAULT))
+			var createdAddr *tcommon.Address
+			if result != nil && len(result.ContractAddress) == tcommon.AddressLength && tx.ContractType() == corepb.Transaction_Contract_CreateSmartContract {
+				a := tcommon.BytesToAddress(result.ContractAddress)
+				createdAddr = &a
+			}
+			txCallTrace.RecordNativeContract(tx, createdAddr, txSuccess)
+			options.callTraceCollector.FlushTx(uint32(i), txSuccess, &txCallTrace)
 		}
 		if collectTxInfos {
 			txInfos[i] = slot.build(tx, result, block.Number(), block.Timestamp(), dynProps.AllowTransactionFeePool())

@@ -34,6 +34,7 @@ type ChainDB struct {
 	balanceTrace   BalanceTraceReader
 	sectionBloom   SectionBloomReader
 	eventLog       EventLogReader
+	callTraceCold  CallTraceColdReader
 	ancientTxInfos *ancientTxInfoCache
 }
 
@@ -462,6 +463,22 @@ func (db *ChainDB) SetEventLogReader(reader EventLogReader) {
 	}
 	db.eventLog = reader
 	db.ancientTxInfos = &ancientTxInfoCache{}
+}
+
+// SetCallTraceColdReader attaches a cold CallTraces (.cti/.ctr) snapshot reader.
+func (db *ChainDB) SetCallTraceColdReader(reader CallTraceColdReader) {
+	if db == nil {
+		return
+	}
+	db.callTraceCold = reader
+}
+
+// CallTraceColdReader returns the attached cold CallTraces reader, if any.
+func (db *ChainDB) CallTraceColdReader() CallTraceColdReader {
+	if db == nil {
+		return nil
+	}
+	return db.callTraceCold
 }
 
 func (db *ChainDB) EventLogRangeCovered(fromBlock, toBlock uint64) (bool, error) {

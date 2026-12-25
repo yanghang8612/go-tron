@@ -58,6 +58,12 @@ type ChainConfig struct {
 	// Production chain configs leave this disabled; the offline balance-trace
 	// replay tool enables it explicitly when rebuilding legacy trace data.
 	BalanceTraceEnabled bool
+	// CallTracesEnabled enables Erigon-style unified CallTraces inverted
+	// indexing (all 38 TRON native contracts, TVM internal calls/creates/
+	// selfdestructs/native ops, and all 40 precompile calls) for trace_filter,
+	// ots_* (Otterscan), and gtron_getPrecompileCalls. Independent of consensus
+	// and MuHash3072.
+	CallTracesEnabled bool
 }
 
 const DefaultBlockNumForEnergyLimit int64 = 4_727_890

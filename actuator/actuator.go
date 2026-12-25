@@ -111,8 +111,15 @@ type Context struct {
 	// once the RPC trace timeout expires. Ignored on all non-traced paths.
 	TraceDeadline time.Time
 	// PrecompileHook, when non-nil, is forwarded to TVMConfig.PrecompileHook for
-	// offline precompile scanning without enabling per-opcode tracing.
+	// precompile scanning and CallTraces indexing without enabling per-opcode tracing.
 	PrecompileHook func(vm.PrecompileCallEvent)
+	// CallTraceHook, when non-nil, is forwarded to TVMConfig.CallTraceHook to
+	// capture internal call/create/selfdestruct/native-op addresses on the fast
+	// untraced interpreter loop.
+	CallTraceHook func(vm.CallTraceEvent)
+	// MarketMakerHook, when non-nil, is invoked by MarketSellAssetActuator for
+	// each matched resting maker address so CallTraces can index maker counterparties.
+	MarketMakerHook func(common.Address)
 	// BlockTVMConfig and BlockTVMConfigReady optionally memoize the block-invariant
 	// TVMConfig fields (fork gates and governance DP flags) across all VM
 	// transactions in a single block on the canonical non-shadowed replay path.

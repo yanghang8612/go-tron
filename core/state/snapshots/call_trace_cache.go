@@ -1,0 +1,727 @@
+package snapshots
+
+import (
+	"container/list"
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
+)
+
+const (
+	defaultCallTraceMaxReaders        = 64
+	defaultCallTraceRoutingMaxReaders = 16
+)
+
+type callTraceCacheKey struct {
+	path     string
+	checksum string
+}
+
+type cachedCallTraceSeg struct {
+	key     callTraceCacheKey
+	seg     *CallTraceSegment
+	refs    int
+	retired bool
+}
+
+type cachedCallTraceRouting struct {
+	key     callTraceCacheKey
+	reader  *CallTraceRoutingReader
+	refs    int
+	retired bool
+}
+
+// callTraceReaderCache bounds open read-only .cti and .ctr file descriptors
+// with reference-counted LRU eviction so concurrent queries never race with
+// manifest advancement or Close.
+type callTraceReaderCache struct {
+	dir        string
+	maxSegs    int
+	maxRouting int
+
+	mu         sync.Mutex
+	closed     bool
+	segMap     map[callTraceCacheKey]*list.Element
+	segLRU     *list.List
+	routingMap map[callTraceCacheKey]*list.Element
+	routingLRU *list.List
+}
+
+func newCallTraceReaderCache(dir string, maxSegs, maxRouting int) *callTraceReaderCache {
+	if maxSegs <= 0 {
+		maxSegs = defaultCallTraceMaxReaders
+	}
+	if maxRouting <= 0 {
+		maxRouting = defaultCallTraceRoutingMaxReaders
+	}
+	return &callTraceReaderCache{
+		dir:        dir,
+		maxSegs:    maxSegs,
+		maxRouting: maxRouting,
+		segMap:     make(map[callTraceCacheKey]*list.Element),
+		segLRU:     list.New(),
+		routingMap: make(map[callTraceCacheKey]*list.Element),
+		routingLRU: list.New(),
+	}
+}
+
+func (c *callTraceReaderCache) borrowSegment(ref SegmentRef) (*CallTraceSegment, func(), error) {
+	key := callTraceCacheKey{path: ref.Path, checksum: ref.Checksum}
+	c.mu.Lock()
+	if !c.closed {
+		if elem, ok := c.segMap[key]; ok {
+			entry := elem.Value.(*cachedCallTraceSeg)
+			entry.refs++
+			c.segLRU.MoveToFront(elem)
+			c.mu.Unlock()
+			return entry.seg, func() { c.releaseSegment(entry) }, nil
+		}
+	}
+	c.mu.Unlock()
+
+	seg, err := OpenCallTraceSegment(c.dir, ref)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var closeOld *CallTraceSegment
+	var evicted []*CallTraceSegment
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return seg, func() { _ = seg.Close() }, nil
+	}
+	if elem, ok := c.segMap[key]; ok {
+		entry := elem.Value.(*cachedCallTraceSeg)
+		entry.refs++
+		c.segLRU.MoveToFront(elem)
+		c.mu.Unlock()
+		_ = seg.Close()
+		return entry.seg, func() { c.releaseSegment(entry) }, nil
+	}
+	entry := &cachedCallTraceSeg{key: key, seg: seg, refs: 1}
+	elem := c.segLRU.PushFront(entry)
+	c.segMap[key] = elem
+	for c.segLRU.Len() > c.maxSegs {
+		back := c.segLRU.Back()
+		if back == nil {
+			break
+		}
+		old := back.Value.(*cachedCallTraceSeg)
+		c.segLRU.Remove(back)
+		delete(c.segMap, old.key)
+		old.retired = true
+		if old.refs == 0 {
+			evicted = append(evicted, old.seg)
+		}
+	}
+	c.mu.Unlock()
+
+	if closeOld != nil {
+		_ = closeOld.Close()
+	}
+	for _, s := range evicted {
+		_ = s.Close()
+	}
+	return entry.seg, func() { c.releaseSegment(entry) }, nil
+}
+
+func (c *callTraceReaderCache) releaseSegment(entry *cachedCallTraceSeg) {
+	var toClose *CallTraceSegment
+	c.mu.Lock()
+	entry.refs--
+	if entry.refs == 0 && entry.retired {
+		toClose = entry.seg
+	}
+	c.mu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
+	}
+}
+
+func (c *callTraceReaderCache) borrowRouting(ref SegmentRef) (*CallTraceRoutingReader, func(), error) {
+	key := callTraceCacheKey{path: ref.Path, checksum: ref.Checksum}
+	c.mu.Lock()
+	if !c.closed {
+		if elem, ok := c.routingMap[key]; ok {
+			entry := elem.Value.(*cachedCallTraceRouting)
+			entry.refs++
+			c.routingLRU.MoveToFront(elem)
+			c.mu.Unlock()
+			return entry.reader, func() { c.releaseRouting(entry) }, nil
+		}
+	}
+	c.mu.Unlock()
+
+	reader, err := OpenCallTraceRouting(c.dir, ref)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var evicted []*CallTraceRoutingReader
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return reader, func() { _ = reader.Close() }, nil
+	}
+	if elem, ok := c.routingMap[key]; ok {
+		entry := elem.Value.(*cachedCallTraceRouting)
+		entry.refs++
+		c.routingLRU.MoveToFront(elem)
+		c.mu.Unlock()
+		_ = reader.Close()
+		return entry.reader, func() { c.releaseRouting(entry) }, nil
+	}
+	entry := &cachedCallTraceRouting{key: key, reader: reader, refs: 1}
+	elem := c.routingLRU.PushFront(entry)
+	c.routingMap[key] = elem
+	for c.routingLRU.Len() > c.maxRouting {
+		back := c.routingLRU.Back()
+		if back == nil {
+			break
+		}
+		old := back.Value.(*cachedCallTraceRouting)
+		c.routingLRU.Remove(back)
+		delete(c.routingMap, old.key)
+		old.retired = true
+		if old.refs == 0 {
+			evicted = append(evicted, old.reader)
+		}
+	}
+	c.mu.Unlock()
+	for _, r := range evicted {
+		_ = r.Close()
+	}
+	return entry.reader, func() { c.releaseRouting(entry) }, nil
+}
+
+func (c *callTraceReaderCache) releaseRouting(entry *cachedCallTraceRouting) {
+	var toClose *CallTraceRoutingReader
+	c.mu.Lock()
+	entry.refs--
+	if entry.refs == 0 && entry.retired {
+		toClose = entry.reader
+	}
+	c.mu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
+	}
+}
+
+func (c *callTraceReaderCache) EvictPath(relPath string) {
+	if c == nil || relPath == "" {
+		return
+	}
+	norm := filepath.ToSlash(relPath)
+	var closeSegs []*CallTraceSegment
+	var closeRoutings []*CallTraceRoutingReader
+
+	c.mu.Lock()
+	for k, elem := range c.segMap {
+		if filepath.ToSlash(k.path) == norm {
+			entry := elem.Value.(*cachedCallTraceSeg)
+			c.segLRU.Remove(elem)
+			delete(c.segMap, k)
+			entry.retired = true
+			if entry.refs == 0 {
+				closeSegs = append(closeSegs, entry.seg)
+			}
+		}
+	}
+	for k, elem := range c.routingMap {
+		if filepath.ToSlash(k.path) == norm {
+			entry := elem.Value.(*cachedCallTraceRouting)
+			c.routingLRU.Remove(elem)
+			delete(c.routingMap, k)
+			entry.retired = true
+			if entry.refs == 0 {
+				closeRoutings = append(closeRoutings, entry.reader)
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	for _, s := range closeSegs {
+		_ = s.Close()
+	}
+	for _, r := range closeRoutings {
+		_ = r.Close()
+	}
+}
+
+func (c *callTraceReaderCache) PruneToManifest(manifest *Manifest) {
+	if c == nil {
+		return
+	}
+	activeSegs := make(map[callTraceCacheKey]struct{})
+	activeRoutings := make(map[callTraceCacheKey]struct{})
+	if manifest != nil {
+		for _, ref := range manifest.Segments {
+			switch ref.Kind {
+			case SegmentCallTraceIndex:
+				activeSegs[callTraceCacheKey{path: ref.Path, checksum: ref.Checksum}] = struct{}{}
+			case SegmentCallTraceRouting:
+				activeRoutings[callTraceCacheKey{path: ref.Path, checksum: ref.Checksum}] = struct{}{}
+			}
+		}
+	}
+	var closeSegs []*CallTraceSegment
+	var closeRoutings []*CallTraceRoutingReader
+
+	c.mu.Lock()
+	for k, elem := range c.segMap {
+		if _, keep := activeSegs[k]; !keep {
+			entry := elem.Value.(*cachedCallTraceSeg)
+			c.segLRU.Remove(elem)
+			delete(c.segMap, k)
+			entry.retired = true
+			if entry.refs == 0 {
+				closeSegs = append(closeSegs, entry.seg)
+			}
+		}
+	}
+	for k, elem := range c.routingMap {
+		if _, keep := activeRoutings[k]; !keep {
+			entry := elem.Value.(*cachedCallTraceRouting)
+			c.routingLRU.Remove(elem)
+			delete(c.routingMap, k)
+			entry.retired = true
+			if entry.refs == 0 {
+				closeRoutings = append(closeRoutings, entry.reader)
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	for _, s := range closeSegs {
+		_ = s.Close()
+	}
+	for _, r := range closeRoutings {
+		_ = r.Close()
+	}
+}
+
+func (c *callTraceReaderCache) Close() error {
+	if c == nil {
+		return nil
+	}
+	var closeSegs []*CallTraceSegment
+	var closeRoutings []*CallTraceRoutingReader
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	for k, elem := range c.segMap {
+		entry := elem.Value.(*cachedCallTraceSeg)
+		delete(c.segMap, k)
+		entry.retired = true
+		if entry.refs == 0 {
+			closeSegs = append(closeSegs, entry.seg)
+		}
+	}
+	c.segLRU.Init()
+	for k, elem := range c.routingMap {
+		entry := elem.Value.(*cachedCallTraceRouting)
+		delete(c.routingMap, k)
+		entry.retired = true
+		if entry.refs == 0 {
+			closeRoutings = append(closeRoutings, entry.reader)
+		}
+	}
+	c.routingLRU.Init()
+	c.mu.Unlock()
+
+	var firstErr error
+	for _, s := range closeSegs {
+		if err := s.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, r := range closeRoutings {
+		if err := r.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// ── Manager implements rawdb.CallTraceColdReader ─────────────────────────────
+
+var _ rawdb.CallTraceColdReader = (*Manager)(nil)
+
+func (m *Manager) openCallTraceSegment(ref SegmentRef) (*CallTraceSegment, func(), error) {
+	if c := m.getImmutableReadCache(); c != nil && c.callTrace != nil {
+		return c.callTrace.borrowSegment(ref)
+	}
+	seg, err := OpenCallTraceSegment(m.dir, ref)
+	if err != nil {
+		return nil, nil, err
+	}
+	return seg, func() { _ = seg.Close() }, nil
+}
+
+func (m *Manager) openCallTraceRouting(ref SegmentRef) (*CallTraceRoutingReader, func(), error) {
+	if c := m.getImmutableReadCache(); c != nil && c.callTrace != nil {
+		return c.callTrace.borrowRouting(ref)
+	}
+	r, err := OpenCallTraceRouting(m.dir, ref)
+	if err != nil {
+		return nil, nil, err
+	}
+	return r, func() { _ = r.Close() }, nil
+}
+
+// CallTraceColdCoverage returns the contiguous cold .cti block coverage from
+// the current manifest (or false when no cold .cti segments are published).
+func (m *Manager) CallTraceColdCoverage() (uint64, uint64, bool, error) {
+	if m == nil {
+		return 0, 0, false, nil
+	}
+	manifest, err := m.currentManifest()
+	if err != nil || manifest == nil {
+		return 0, 0, false, err
+	}
+	segs := manifest.CallTraceIndexSegments()
+	if len(segs) == 0 {
+		return 0, 0, false, nil
+	}
+	from := segs[0].FromTxNum
+	to := segs[0].ToTxNum
+	for i := 1; i < len(segs); i++ {
+		if segs[i].FromTxNum > to+1 {
+			// Non-contiguous gap: fail closed by reporting error so callers
+			// never treat a gapped cold manifest as continuous coverage.
+			return 0, 0, false, fmt.Errorf("snapshots: call-trace cold manifest gap between %d and %d", to, segs[i].FromTxNum)
+		}
+		if segs[i].ToTxNum > to {
+			to = segs[i].ToTxNum
+		}
+	}
+	return from, to, true, nil
+}
+
+// selectCandidateCallTraceSegments narrows segments to [fromBlock, toBlock]
+// and consults any matching GTCTRT01 routing shard to skip segments that cannot
+// contain addr (or roleFilter).
+func (m *Manager) selectCandidateCallTraceSegments(
+	manifest *Manifest,
+	segs []SegmentRef,
+	addr common.AccountID,
+	fromBlock, toBlock uint64,
+	roleFilter rawdb.CallTraceRole,
+) ([]SegmentRef, error) {
+	// Check if a single routing shard covers a slice of segs.
+	routings := manifest.CallTraceRoutingSegments()
+	routedSkip := make([]bool, len(segs))
+	if len(routings) > 0 {
+		for _, rref := range routings {
+			// Find contiguous segment slice covered by this routing shard.
+			startIdx := -1
+			endIdx := -1
+			for i, s := range segs {
+				if s.FromTxNum >= rref.FromTxNum && s.ToTxNum <= rref.ToTxNum {
+					if startIdx < 0 {
+						startIdx = i
+					}
+					endIdx = i + 1
+				}
+			}
+			if startIdx < 0 || endIdx <= startIdx {
+				continue
+			}
+			slice := segs[startIdx:endIdx]
+			rr, release, err := m.openCallTraceRouting(rref)
+			if err != nil {
+				return nil, err
+			}
+			matches := rr.MatchesSources(slice)
+			if matches {
+				entry, found, lerr := rr.Lookup(addr)
+				release()
+				if lerr != nil {
+					return nil, lerr
+				}
+				if !found || (roleFilter != 0 && entry.AggRoleMask&roleFilter == 0) {
+					for i := startIdx; i < endIdx; i++ {
+						routedSkip[i] = true
+					}
+					continue
+				}
+				for relIdx := 0; relIdx < len(slice); relIdx++ {
+					if uint16(relIdx) < entry.FirstSegIdx || uint16(relIdx) > entry.LastSegIdx {
+						routedSkip[startIdx+relIdx] = true
+						continue
+					}
+					bucketBit := uint64(1) << uint(relIdx/callTraceRoutingBucketSpan)
+					if entry.BucketMask&bucketBit == 0 {
+						routedSkip[startIdx+relIdx] = true
+					}
+				}
+			} else {
+				release()
+			}
+		}
+	}
+
+	out := make([]SegmentRef, 0, len(segs))
+	for i, s := range segs {
+		if routedSkip[i] {
+			continue
+		}
+		if s.ToTxNum < fromBlock || s.FromTxNum > toBlock {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+// IterateColdCallTraces streams cold .cti hits for addr across [fromBlock, toBlock]
+// in ascending (!desc) or descending (desc) global txNum order.
+func (m *Manager) IterateColdCallTraces(
+	ctx context.Context,
+	addr common.AccountID,
+	fromBlock, toBlock uint64,
+	roleFilter rawdb.CallTraceRole,
+	desc bool,
+	cursorTxNum uint64,
+	useCursor bool,
+	fn func(rawdb.CallTraceHit) (bool, error),
+) error {
+	if m == nil || toBlock < fromBlock {
+		return nil
+	}
+	manifest, err := m.currentManifest()
+	if err != nil || manifest == nil {
+		return err
+	}
+	segs := manifest.CallTraceIndexSegments()
+	if len(segs) == 0 {
+		return nil
+	}
+	candidates, err := m.selectCandidateCallTraceSegments(manifest, segs, addr, fromBlock, toBlock, roleFilter)
+	if err != nil {
+		return err
+	}
+	precompileBit := common.PrecompileBitMaskFromAccountID(addr)
+
+	visit := func(ref SegmentRef) (bool, error) {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+		seg, release, err := m.openCallTraceSegment(ref)
+		if err != nil {
+			return false, err
+		}
+		defer release()
+		// Fast O(1) header precompile presence filter ONLY when the caller
+		// exclusively requires precompile invocations (never skip when non-
+		// precompile roles like CallTraceRoleTo are also acceptable, e.g. a
+		// regular TRX transfer whose destination happens to be address(0x02)).
+		const nonPrecompileRoles = rawdb.CallTraceRoleFrom | rawdb.CallTraceRoleTo | rawdb.CallTraceRoleInternal | rawdb.CallTraceRoleCreate
+		if precompileBit != 0 && roleFilter&rawdb.CallTraceRolePrecompile != 0 && roleFilter&nonPrecompileRoles == 0 {
+			if seg.PrecompilePresenceMask()&precompileBit == 0 {
+				return true, nil
+			}
+		}
+		return seg.IterateAddress(ctx, addr, fromBlock, toBlock, roleFilter, desc, cursorTxNum, useCursor, fn)
+	}
+
+	if !desc {
+		for _, ref := range candidates {
+			cont, err := visit(ref)
+			if err != nil || !cont {
+				return err
+			}
+		}
+		return nil
+	}
+	for i := len(candidates) - 1; i >= 0; i-- {
+		cont, err := visit(candidates[i])
+		if err != nil || !cont {
+			return err
+		}
+	}
+	return nil
+}
+
+// FindColdContractCreation locates the first committed creation hit
+// (CallTraceRoleCreate) for addr in cold .cti/.ctr storage in O(1) routed I/O.
+func (m *Manager) FindColdContractCreation(ctx context.Context, addr common.AccountID) (rawdb.CallTraceHit, bool, error) {
+	if m == nil {
+		return rawdb.CallTraceHit{}, false, nil
+	}
+	manifest, err := m.currentManifest()
+	if err != nil || manifest == nil {
+		return rawdb.CallTraceHit{}, false, err
+	}
+	segs := manifest.CallTraceIndexSegments()
+	if len(segs) == 0 {
+		return rawdb.CallTraceHit{}, false, nil
+	}
+	fromBlock := segs[0].FromTxNum
+	toBlock := segs[len(segs)-1].ToTxNum
+	var foundHit rawdb.CallTraceHit
+	found := false
+	err = m.IterateColdCallTraces(ctx, addr, fromBlock, toBlock, rawdb.CallTraceRoleCreate, false, 0, false, func(h rawdb.CallTraceHit) (bool, error) {
+		foundHit = h
+		found = true
+		return false, nil
+	})
+	return foundHit, found, err
+}
+
+// ManifestCallTraceRoutingUpToDate reports whether manifest currently carries
+// a single active GTCTRT01 (.ctr) shard whose authenticated source list matches
+// all active cold .cti segments in manifest.
+func ManifestCallTraceRoutingUpToDate(dir string, manifest *Manifest) bool {
+	if manifest == nil {
+		return false
+	}
+	segs := manifest.CallTraceIndexSegments()
+	if len(segs) == 0 {
+		return true
+	}
+	if len(segs) > callTraceRoutingMaxSources {
+		return true
+	}
+	routings := manifest.CallTraceRoutingSegments()
+	if len(routings) != 1 {
+		return false
+	}
+	r, err := OpenCallTraceRouting(dir, routings[0])
+	if err != nil {
+		return false
+	}
+	defer r.Close()
+	return r.MatchesSources(segs)
+}
+
+// PublishCallTraceSegments atomically verifies, fsyncs, and merges new .cti
+// segments (and optional .ctr routing shards) into manifest.json, retiring any
+// replaced overlapping segments of the same kind (and any stale .ctr routing
+// shards whose covered .cti sources were retired without a replacement shard).
+func PublishCallTraceSegments(dir string, newIndexRefs, newRoutingRefs []SegmentRef) (*Manifest, error) {
+	if len(newIndexRefs) == 0 && len(newRoutingRefs) == 0 {
+		return nil, errors.New("snapshots: no call-trace segments to publish")
+	}
+	incomingAll := make([]SegmentRef, 0, len(newIndexRefs)+len(newRoutingRefs))
+	incomingAll = append(incomingAll, newIndexRefs...)
+	incomingAll = append(incomingAll, newRoutingRefs...)
+
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+
+	guard, err := verifyAndSyncPhysicalSegmentRefsWithGuard(dir, incomingAll, nil)
+	if err != nil {
+		return nil, fmt.Errorf("snapshots: verify call-trace segments before publish: %w", err)
+	}
+	canonRoot := guard.canonRoot
+
+	cur, err := loadProductionManifestReadOnly(canonRoot)
+	if err != nil {
+		return nil, fmt.Errorf("snapshots: load manifest for call-trace publish: %w", err)
+	}
+	next := *cloneManifest(cur)
+	next.Generation++
+	next.PublishedUnix = time.Now().Unix()
+
+	overlaps := func(a, b SegmentRef) bool {
+		return a.FromTxNum <= b.ToTxNum && b.FromTxNum <= a.ToTxNum
+	}
+
+	existingRetired := make(map[SegmentRef]struct{}, len(next.Retired))
+	for _, ref := range next.Retired {
+		existingRetired[ref] = struct{}{}
+	}
+	appendRetired := func(ref SegmentRef) {
+		if _, dup := existingRetired[ref]; dup {
+			return
+		}
+		existingRetired[ref] = struct{}{}
+		next.Retired = append(next.Retired, ref)
+	}
+
+	replaceKind := func(kind SegmentKind, incoming []SegmentRef) []SegmentRef {
+		if len(incoming) == 0 {
+			return nil
+		}
+		kept := next.Segments[:0]
+		var replacedRefs []SegmentRef
+		for _, existing := range next.Segments {
+			if existing.Kind == kind && existing.normalizedDataset() == SegmentDatasetCallTraces {
+				replaced := false
+				for _, inc := range incoming {
+					if overlaps(existing, inc) {
+						replaced = true
+						break
+					}
+				}
+				if replaced {
+					appendRetired(existing)
+					replacedRefs = append(replacedRefs, existing)
+					continue
+				}
+			}
+			kept = append(kept, existing)
+		}
+		next.Segments = append(kept, incoming...)
+		return replacedRefs
+	}
+
+	retiredIndexes := replaceKind(SegmentCallTraceIndex, newIndexRefs)
+	replaceKind(SegmentCallTraceRouting, newRoutingRefs)
+
+	// If active .cti segments changed (e.g. power-of-2 compaction during sync)
+	// without publishing a fresh .ctr shard in the same transaction, retire any
+	// existing .ctr routing shards overlapping the retired .cti segments so
+	// stale routing files don't linger in manifest.Segments.
+	if len(retiredIndexes) > 0 && len(newRoutingRefs) == 0 {
+		kept := next.Segments[:0]
+		for _, existing := range next.Segments {
+			if existing.Kind == SegmentCallTraceRouting && existing.normalizedDataset() == SegmentDatasetCallTraces {
+				stale := false
+				for _, rIdx := range retiredIndexes {
+					if overlaps(existing, rIdx) {
+						stale = true
+						break
+					}
+				}
+				if stale {
+					appendRetired(existing)
+					continue
+				}
+			}
+			kept = append(kept, existing)
+		}
+		next.Segments = kept
+	}
+
+	// Verify resulting call-trace segments are non-overlapping and valid.
+	ctSegs := next.CallTraceIndexSegments()
+	sort.Slice(ctSegs, func(i, j int) bool { return ctSegs[i].FromTxNum < ctSegs[j].FromTxNum })
+	for i := 1; i < len(ctSegs); i++ {
+		if ctSegs[i].FromTxNum <= ctSegs[i-1].ToTxNum {
+			return nil, fmt.Errorf("snapshots: overlapping call-trace segments [%d,%d] and [%d,%d]",
+				ctSegs[i-1].FromTxNum, ctSegs[i-1].ToTxNum, ctSegs[i].FromTxNum, ctSegs[i].ToTxNum)
+		}
+	}
+
+	if err := publishManifestLockedWithGuard(dir, &next, guard); err != nil {
+		return nil, err
+	}
+	return &next, nil
+}

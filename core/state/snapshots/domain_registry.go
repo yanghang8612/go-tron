@@ -751,6 +751,12 @@ func CheckRegisteredSegment(dir string, ref SegmentRef) (bool, error) {
 	if ref.Kind == SegmentEventLogIndex {
 		return true, CheckEventLogIndexSegment(dir, ref)
 	}
+	if ref.Kind == SegmentCallTraceIndex {
+		return true, CheckCallTraceSegment(dir, ref)
+	}
+	if ref.Kind == SegmentCallTraceRouting {
+		return true, CheckCallTraceRouting(dir, ref)
+	}
 	cfg, ok := DefaultDomainRegistry().ConfigForRef(ref)
 	if !ok {
 		return false, nil

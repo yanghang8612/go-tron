@@ -98,6 +98,9 @@ func DirectHistoryRanges() []PhysicalSpaceRange {
 		{"state_change_directory", stateChangeKeyDirectoryPrefix},
 		{"state_change_owner_spans", stateChangeOwnerSpansPrefix},
 		{"state_history_index_meta", stateHistoryIndexMetaPrefix},
+		{"call_trace_block", callTraceBlockPrefix},
+		{"call_trace_posting", callTracePostingPrefix},
+		{"call_trace_meta", callTraceMetaPrefix},
 	}
 	ranges := make([]PhysicalSpaceRange, 0, len(groups)+1)
 	for _, group := range groups {
@@ -120,6 +123,9 @@ func IsDirectHistoryKey(key []byte) bool {
 		bytes.HasPrefix(key, stateChangeKeyDirectoryPrefix) ||
 		bytes.HasPrefix(key, stateChangeOwnerSpansPrefix) ||
 		bytes.HasPrefix(key, stateHistoryIndexMetaPrefix) ||
+		bytes.HasPrefix(key, callTraceBlockPrefix) ||
+		bytes.HasPrefix(key, callTracePostingPrefix) ||
+		bytes.HasPrefix(key, callTraceMetaPrefix) ||
 		bytes.Equal(key, []byte(stageProgressPrefixString+string(StageStateHistoryIndex)))
 }
 
@@ -130,6 +136,7 @@ func directHistoryPrefixPartition(prefix []byte) (history, exclusive bool) {
 	for _, family := range [...][]byte{
 		stateChangeSetPrefix, stateTxRangePrefix, stateHistorySharedChunkPrefix,
 		stateHistorySharedBucketPrefix, stateChangePostingV4Prefix, stateChangeKeyDirectoryPrefix, stateChangeOwnerSpansPrefix, stateHistoryIndexMetaPrefix,
+		callTraceBlockPrefix, callTracePostingPrefix, callTraceMetaPrefix,
 	} {
 		if bytes.HasPrefix(prefix, family) {
 			return true, true
@@ -153,6 +160,9 @@ func isDirectHistoryKeyString(key string) bool {
 		strings.HasPrefix(key, string(stateChangeKeyDirectoryPrefix)) ||
 		strings.HasPrefix(key, string(stateChangeOwnerSpansPrefix)) ||
 		strings.HasPrefix(key, string(stateHistoryIndexMetaPrefix)) ||
+		strings.HasPrefix(key, string(callTraceBlockPrefix)) ||
+		strings.HasPrefix(key, string(callTracePostingPrefix)) ||
+		strings.HasPrefix(key, string(callTraceMetaPrefix)) ||
 		key == stageProgressPrefixString+string(StageStateHistoryIndex)
 }
 
@@ -245,6 +255,8 @@ func HotMaintenanceRanges() []PhysicalSpaceRange {
 		{"state_change_posting_v4", stateChangePostingV4Prefix},
 		{"state_change_directory", stateChangeKeyDirectoryPrefix},
 		{"state_change_owner_spans", stateChangeOwnerSpansPrefix},
+		{"call_trace_block", callTraceBlockPrefix},
+		{"call_trace_posting", callTracePostingPrefix},
 		{"state_kv_latest", stateKVLatestPrefix},
 		{"state_kv_generation", stateKVGenerationPrefix},
 		{"state_account_latest", stateAccountLatestPrefix},
@@ -317,7 +329,10 @@ func ClassifyPhysicalKeyString(key string) PhysicalKeyFamily {
 	case strings.HasPrefix(key, "state-change-posting-v4-"),
 		strings.HasPrefix(key, "state-change-keys-v3-"),
 		strings.HasPrefix(key, string(stateChangeOwnerSpansPrefix)),
-		strings.HasPrefix(key, string(stateHistoryIndexMetaPrefix)):
+		strings.HasPrefix(key, string(stateHistoryIndexMetaPrefix)),
+		strings.HasPrefix(key, string(callTraceBlockPrefix)),
+		strings.HasPrefix(key, string(callTracePostingPrefix)),
+		strings.HasPrefix(key, string(callTraceMetaPrefix)):
 		return PhysicalKeyFamilyStateChangeIndex
 	case strings.HasPrefix(key, "sync-staged-block-v1-"):
 		return PhysicalKeyFamilyStagedBody
@@ -640,6 +655,28 @@ var (
 	// Key:   state-change-keys-v3- || latest_row_key
 	// Value: empty
 	stateChangeKeyDirectoryPrefix = []byte("state-change-keys-v3-")
+
+	// callTraceBlockPrefix stores one packed, deduplicated call-trace record per
+	// canonical block in the direct history DB (buffered in blockbuffer before
+	// solidification so fork switches discard uncommitted blocks cleanly).
+	//
+	// Key:   call-trace-block-v1- || blockNum u64 BE
+	// Value: EncodeCallTraceBlock payload
+	callTraceBlockPrefix = []byte("call-trace-block-v1-")
+
+	// callTracePostingPrefix stores epoch-prefixed inverted address-to-txNum
+	// posting frames (up to 256 rows/frame, never crossing a 65,536-block epoch
+	// boundary) so cold-covered epochs are reclaimed in O(1) via DeleteRange.
+	//
+	// Key:   call-trace-posting-v1- || epoch u64 BE || addr AccountID20 || firstBlock u64 BE
+	// Value: version(1B) || count(uvarint) || delta-blocks || txIndices || delta-txNums || roleBytes
+	callTracePostingPrefix = []byte("call-trace-posting-v1-")
+
+	// callTraceMetaPrefix stores hot call-trace coverage bounds in history/.
+	// Key:   call-trace-meta-v1-hot-coverage
+	// Value: minHotBlock u64 BE || minHotBlockHash 32B
+	callTraceMetaPrefix        = []byte("call-trace-meta-v1-")
+	callTraceHotCoverageKey    = []byte("call-trace-meta-v1-hot-coverage")
 
 	// stateCommitmentDomainPrefix is the independent physical commitment
 	// domain, modelled after Erigon's CommitmentDomain. Rows are opaque to

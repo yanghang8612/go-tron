@@ -69,6 +69,9 @@ func applyHistoryConfig(ctx *cli.Context, cfg *params.ChainConfig) error {
 		if tomlCfg.enabled != nil {
 			cfg.HistoryEnabled = *tomlCfg.enabled
 		}
+		if tomlCfg.callTraces != nil {
+			cfg.CallTracesEnabled = *tomlCfg.callTraces
+		}
 	}
 
 	// Step 2: CLI flags override the TOML. cli/v2 treats flags with a
@@ -89,6 +92,9 @@ func applyHistoryConfig(ctx *cli.Context, cfg *params.ChainConfig) error {
 	}
 	if ctx != nil && ctx.IsSet("history.enabled") {
 		cfg.HistoryEnabled = ctx.Bool("history.enabled")
+	}
+	if ctx != nil && ctx.IsSet("index.call-traces") {
+		cfg.CallTracesEnabled = ctx.Bool("index.call-traces")
 	}
 
 	// Step 3: resolve HistoryEnabled. Explicit retention modes and cold modes
@@ -504,6 +510,7 @@ type historyTOMLConfig struct {
 	blockWindow    uint64
 	blockWindowSet bool
 	enabled        *bool
+	callTraces     *bool
 }
 
 func loadHistoryTOML(path string) (string, uint64, *bool, bool, error) {
@@ -590,6 +597,12 @@ func loadHistoryTOMLConfig(path string) (historyTOMLConfig, bool, error) {
 				return historyTOMLConfig{}, false, fmt.Errorf("config %s:%d: enabled: %w", path, lineNum, err)
 			}
 			out.enabled = &b
+		case "call_traces":
+			b, err := strconv.ParseBool(value)
+			if err != nil {
+				return historyTOMLConfig{}, false, fmt.Errorf("config %s:%d: call_traces: %w", path, lineNum, err)
+			}
+			out.callTraces = &b
 		default:
 			// Unknown keys in [history] are ignored rather than
 			// rejected so a forward-compatible TOML written by a

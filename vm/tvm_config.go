@@ -115,6 +115,11 @@ type TVMConfig struct {
 	// per-opcode overhead.
 	PrecompileHook func(PrecompileCallEvent)
 
+	// CallTraceHook, when non-nil, receives lightweight call-frame,
+	// self-destruct, and TRON native-opcode address events without enabling
+	// per-opcode EIP-3155 tracing or leaving the untraced fast interpreter loop.
+	CallTraceHook func(CallTraceEvent)
+
 	// SkipInternalTransactions elides InternalTransaction protobuf allocation
 	// and identity Keccak hashing when node-local persistence (saveInternalTx)
 	// and tracing/shadow audits are disabled. Consensus-affecting tvm.Nonce

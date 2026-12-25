@@ -624,7 +624,7 @@ func (p *Pruner) verifyActiveSnapshotManifest(ctx context.Context, dir string, m
 	}
 
 	candidates := presentRetiredSegmentRefs(dir, manifest)
-	retiredStateHistory, retiredEventLogs, retiredRouting, hasOther := partitionRetiredSegmentRefs(candidates)
+	retiredStateHistory, retiredEventLogs, retiredRouting, retiredCallTraces, hasOther := partitionRetiredSegmentRefs(candidates)
 	var err error
 	retainFullHistory := false
 	if len(candidates) == 0 || hasOther {
@@ -667,6 +667,9 @@ func (p *Pruner) verifyActiveSnapshotManifest(ctx context.Context, dir string, m
 		}
 		if err == nil && len(retiredRouting) > 0 {
 			err = snapshots.VerifyActiveHistoryRoutingForRetiredContext(ctx, dir, manifest, retiredRouting)
+		}
+		if err == nil && len(retiredCallTraces) > 0 {
+			err = snapshots.VerifyActiveCallTracesForRetiredContext(ctx, dir, manifest, retiredCallTraces)
 		}
 	}
 	if err == nil && retainFullHistory {
@@ -725,7 +728,7 @@ func presentRetiredSegmentRefs(dir string, manifest *snapshots.Manifest) []snaps
 	return nonActive
 }
 
-func partitionRetiredSegmentRefs(refs []snapshots.SegmentRef) (stateHistory, eventLogs, routing []snapshots.SegmentRef, hasOther bool) {
+func partitionRetiredSegmentRefs(refs []snapshots.SegmentRef) (stateHistory, eventLogs, routing, callTraces []snapshots.SegmentRef, hasOther bool) {
 	for _, ref := range refs {
 		switch ref.NormalizedDataset() {
 		case snapshots.SegmentDatasetStateDomainChange:
@@ -746,11 +749,18 @@ func partitionRetiredSegmentRefs(refs []snapshots.SegmentRef) (stateHistory, eve
 			default:
 				hasOther = true
 			}
+		case snapshots.SegmentDatasetCallTraces:
+			switch ref.Kind {
+			case snapshots.SegmentCallTraceIndex, snapshots.SegmentCallTraceRouting:
+				callTraces = append(callTraces, ref)
+			default:
+				hasOther = true
+			}
 		default:
 			hasOther = true
 		}
 	}
-	return stateHistory, eventLogs, routing, hasOther
+	return stateHistory, eventLogs, routing, callTraces, hasOther
 }
 
 func verifySnapshotHistoryRefsConcurrently(ctx context.Context, refs []snapshots.SegmentRef, workers int, verify func(context.Context, snapshots.SegmentRef) error) error {

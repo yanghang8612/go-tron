@@ -503,3 +503,85 @@ func VerifyActiveHistoryRoutingForRetiredContext(
 		"elapsed", time.Since(started).Round(time.Millisecond))
 	return nil
 }
+
+// VerifyActiveCallTracesForRetiredContext authenticates the active CallTraces
+// (.cti / .ctr) replacements before retired CallTraces files may be unlinked.
+// When retired .cti ranges are completely covered by active compacted .cti
+// replacements, verification scopes strictly to the overlapping active .cti
+// segments and active .ctr routing shards rather than re-hashing unrelated
+// multi-terabyte history or event-log archives.
+func VerifyActiveCallTracesForRetiredContext(
+	ctx context.Context,
+	dir string,
+	manifest *Manifest,
+	retiredCallTraceRefs []SegmentRef,
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if manifest == nil || len(retiredCallTraceRefs) == 0 {
+		return nil
+	}
+	started := time.Now()
+	var (
+		retiredIndexes  []SegmentRef
+		retiredRoutings []SegmentRef
+	)
+	for _, ref := range retiredCallTraceRefs {
+		if ref.normalizedDataset() != SegmentDatasetCallTraces {
+			return errors.New("snapshots: unexpected non-call-trace segment in retired call-trace verifier")
+		}
+		switch ref.Kind {
+		case SegmentCallTraceIndex:
+			retiredIndexes = append(retiredIndexes, ref)
+		case SegmentCallTraceRouting:
+			retiredRoutings = append(retiredRoutings, ref)
+		default:
+			return errors.New("snapshots: unexpected segment kind in retired call-trace verifier")
+		}
+	}
+
+	activeIndexes := manifest.CallTraceIndexSegments()
+	activeRoutings := manifest.CallTraceRoutingSegments()
+
+	verifiedIndexes := 0
+	if len(retiredIndexes) > 0 {
+		targetIndexes := activeIndexes
+		if TxRangesCoverAll(retiredIndexes, activeIndexes) {
+			targetIndexes = FilterOverlappingRefs(activeIndexes, retiredIndexes)
+		}
+		for _, ref := range targetIndexes {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := CheckCallTraceSegment(dir, ref); err != nil {
+				return err
+			}
+			verifiedIndexes++
+		}
+	}
+
+	verifiedRoutings := 0
+	if len(retiredRoutings) > 0 {
+		targetRoutings := FilterOverlappingRefs(activeRoutings, retiredRoutings)
+		for _, ref := range targetRoutings {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := CheckCallTraceRouting(dir, ref); err != nil {
+				return err
+			}
+			verifiedRoutings++
+		}
+	}
+
+	coldSnapshotLog.Info("Verified active call-trace files",
+		"indexes", verifiedIndexes,
+		"routings", verifiedRoutings,
+		"retired", len(retiredCallTraceRefs),
+		"elapsed", time.Since(started).Round(time.Millisecond))
+	return nil
+}

@@ -2006,6 +2006,9 @@ func dbStageStatusCanonicalHash(canonical ethdb.KeyValueReader, progress rawdb.S
 func dbStageStatusAllowsStateTxRangeHashFallback(stage rawdb.StageID) bool {
 	switch stage {
 	case rawdb.StageSnapshotEventLogBuild,
+		rawdb.StageCallTraceIndex,
+		rawdb.StageSnapshotCallTraceBuild,
+		rawdb.StageCallTraceHotPrune,
 		rawdb.StageSnapshotSectionBloomPrune,
 		rawdb.StageSnapshotBalanceTracePrune:
 		return true
@@ -2060,13 +2063,13 @@ func dbStageStatusGroup(stage rawdb.StageID) string {
 	switch stage {
 	case rawdb.StageHeaders, rawdb.StageBodies, rawdb.StageExecution, rawdb.StageCommitment, rawdb.StageFinish:
 		return "canonical"
-	case rawdb.StageTxLookup, rawdb.StageStateHistoryIndex:
+	case rawdb.StageTxLookup, rawdb.StageStateHistoryIndex, rawdb.StageCallTraceIndex:
 		return "derived"
 	case rawdb.StageSyncInventory, rawdb.StageSyncBodies, rawdb.StageSyncBodiesReady, rawdb.StageSyncImport, rawdb.StageSyncExecution, rawdb.StageSyncCommitment, rawdb.StageSyncFinish:
 		return "sync"
-	case rawdb.StageSnapshotInstall, rawdb.StageSnapshotBuild, rawdb.StageSnapshotLatestBuild, rawdb.StageSnapshotEventLogBuild, rawdb.StageSnapshotLatest, rawdb.StageSnapshotHistory, rawdb.StageSnapshotAccessor, rawdb.StageSnapshotCommitmentFlush:
+	case rawdb.StageSnapshotInstall, rawdb.StageSnapshotBuild, rawdb.StageSnapshotLatestBuild, rawdb.StageSnapshotEventLogBuild, rawdb.StageSnapshotCallTraceBuild, rawdb.StageSnapshotLatest, rawdb.StageSnapshotHistory, rawdb.StageSnapshotAccessor, rawdb.StageSnapshotCommitmentFlush:
 		return "snapshot"
-	case rawdb.StageSnapshotHotPrune, rawdb.StageSnapshotPrune, rawdb.StageSnapshotChainLookupPrune, rawdb.StageSnapshotSectionBloomPrune, rawdb.StageSnapshotBalanceTracePrune, rawdb.StageSnapshotChainFreezerTailPrune:
+	case rawdb.StageSnapshotHotPrune, rawdb.StageSnapshotPrune, rawdb.StageCallTraceHotPrune, rawdb.StageSnapshotChainLookupPrune, rawdb.StageSnapshotSectionBloomPrune, rawdb.StageSnapshotBalanceTracePrune, rawdb.StageSnapshotChainFreezerTailPrune:
 		return "prune"
 	case rawdb.StageChainFreezer, rawdb.StageChainFreezerStateRootPrune, rawdb.StageChainFreezerBlockHashPrune, rawdb.StageFreezerTxIndexPrune, rawdb.StageChainBlockExpiry:
 		return "freezer"

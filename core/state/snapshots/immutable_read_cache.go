@@ -429,6 +429,8 @@ type ImmutableReadCache struct {
 	evLogRetiredBytes int
 	openEventLogFn    func(dir string, ref SegmentRef) (*EventLogSegment, error)
 
+	callTrace *callTraceReaderCache
+
 	decodedBlocks *compressedBlockSharedCache
 
 	statsMetaHits       atomic.Uint64
@@ -728,6 +730,7 @@ func newImmutableReadCache(dir string, cfg ImmutableReadCacheConfig) *ImmutableR
 		kvByPath:      make(map[string]map[immutableAccessorKey]struct{}),
 		segEntries:    make(map[immutableAccessorKey]*list.Element),
 		segLRU:        list.New(),
+		callTrace:     newCallTraceReaderCache(normalizeImmutableReadCacheDir(dir), defaultCallTraceMaxReaders, defaultCallTraceRoutingMaxReaders),
 		segByPath:     make(map[string]map[immutableAccessorKey]struct{}),
 		evLogEntries:  make(map[immutableAccessorKey]*list.Element),
 		evLogLRU:      list.New(),
@@ -806,6 +809,11 @@ func (c *ImmutableReadCache) Close() (firstErr error) {
 	defer func() {
 		for _, fn := range closers {
 			if err := fn(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if c.callTrace != nil {
+			if err := c.callTrace.Close(); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
@@ -951,6 +959,9 @@ func (c *ImmutableReadCache) evictPathWithPhys(relPath, physPath string) {
 		c.evictPathLocked(relPath, physPath, &closers)
 		c.updateGaugesLocked()
 	}()
+	if c.callTrace != nil {
+		c.callTrace.EvictPath(relPath)
+	}
 }
 
 // BeginEvictPath marks relPath (and its resolved physical path) as retiring,
@@ -1149,6 +1160,9 @@ func (c *ImmutableReadCache) evictPathLocked(relPath, physPath string, closers *
 func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 	if c == nil {
 		return
+	}
+	if c.callTrace != nil {
+		c.callTrace.PruneToManifest(manifest)
 	}
 	var (
 		activeMeta  map[immutableMetadataRoutingKey]struct{}

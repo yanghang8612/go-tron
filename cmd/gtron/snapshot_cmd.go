@@ -529,6 +529,36 @@ func snapshotCommand() *cli.Command {
 				},
 				Action: snapshotPruneRetiredCmd,
 			},
+			{
+				Name:  "backfill-call-traces",
+				Usage: "Offline parallel backfill of unified CallTraces (.cti + GTCTRT01 .ctr, including precompiles) from an existing archive datadir",
+				Flags: []cli.Flag{
+					dataDirFlag,
+					testnetFlag,
+					genesisFileFlag,
+					devFlag,
+					snapshotDirFlag,
+					snapshotFromBlockFlag,
+					snapshotToBlockFlag,
+					backfillOutputFlag,
+					backfillWorkersFlag,
+					backfillSegmentBlocksFlag,
+					backfillCompactFlag,
+					backfillColdChunkFlag,
+				},
+				Action: snapshotBackfillCallTracesCmd,
+			},
+			{
+				Name:  "import-call-traces",
+				Usage: "Verify and atomically publish backfilled CallTraces (.cti/.ctr) into state-snapshots/manifest.json",
+				Flags: []cli.Flag{
+					dataDirFlag,
+					snapshotDirFlag,
+					backfillInputFlag,
+					backfillPruneHotFlag,
+				},
+				Action: snapshotImportCallTracesCmd,
+			},
 		},
 	}
 }

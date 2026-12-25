@@ -998,6 +998,32 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 		tvm.captureFrameStart(tracer, createOp, caller, contractAddr, true, code, energy, value)
 		defer func() { tvm.captureFrameEnd(tracer, data, energy-leftover, outErr) }()
 	}
+	if hook := tvm.cfg.CallTraceHook; hook != nil {
+		createOp := CREATE
+		if isCreate2 {
+			createOp = CREATE2
+		}
+		depth := tvm.Depth
+		hook(CallTraceEvent{
+			Kind:     CallTraceFrameEnter,
+			Op:       createOp,
+			Depth:    depth,
+			From:     caller,
+			To:       contractAddr,
+			IsCreate: true,
+		})
+		defer func() {
+			hook(CallTraceEvent{
+				Kind:     CallTraceFrameExit,
+				Op:       createOp,
+				Depth:    depth,
+				From:     caller,
+				To:       contractAddr,
+				IsCreate: true,
+				Failed:   outErr != nil,
+			})
+		}()
+	}
 	snap := tvm.StateDB.Snapshot()
 	if !tvm.cfg.OptimizeStorage {
 		defer tvm.enterLegacyStorageFrame(snap, &outErr)()
@@ -1275,6 +1301,28 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 		tvm.captureFrameStart(tracer, CALL, caller, addr, false, input, energy, value)
 		defer func() { tvm.captureFrameEnd(tracer, data, energy-leftover, outErr) }()
 	}
+	var callTracePrecompile bool
+	if hook := tvm.cfg.CallTraceHook; hook != nil {
+		depth := tvm.Depth
+		hook(CallTraceEvent{
+			Kind:  CallTraceFrameEnter,
+			Op:    CALL,
+			Depth: depth,
+			From:  caller,
+			To:    addr,
+		})
+		defer func() {
+			hook(CallTraceEvent{
+				Kind:         CallTraceFrameExit,
+				Op:           CALL,
+				Depth:        depth,
+				From:         caller,
+				To:           addr,
+				IsPrecompile: callTracePrecompile,
+				Failed:       outErr != nil,
+			})
+		}()
+	}
 	if tvm.Depth > maxCallDepth {
 		return nil, energy, ErrDepthExceeded
 	}
@@ -1287,6 +1335,7 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 	internalTxSnap := tvm.InternalTransactionSnapshot()
 
 	p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash)
+	callTracePrecompile = p != nil
 	if value > 0 {
 		if tvm.StateDB.GetBalance(caller) < value {
 			tvm.RevertLogs(logSnap)
@@ -1394,6 +1443,28 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 		tvm.captureFrameStart(tracer, CALLTOKEN, caller, addr, false, input, energy, value)
 		defer func() { tvm.captureFrameEnd(tracer, data, energy-leftover, outErr) }()
 	}
+	var callTracePrecompile bool
+	if hook := tvm.cfg.CallTraceHook; hook != nil {
+		depth := tvm.Depth
+		hook(CallTraceEvent{
+			Kind:  CallTraceFrameEnter,
+			Op:    CALLTOKEN,
+			Depth: depth,
+			From:  caller,
+			To:    addr,
+		})
+		defer func() {
+			hook(CallTraceEvent{
+				Kind:         CallTraceFrameExit,
+				Op:           CALLTOKEN,
+				Depth:        depth,
+				From:         caller,
+				To:           addr,
+				IsPrecompile: callTracePrecompile,
+				Failed:       outErr != nil,
+			})
+		}()
+	}
 	if tvm.Depth > maxCallDepth {
 		return nil, energy, ErrDepthExceeded
 	}
@@ -1407,6 +1478,7 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 
 	p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash)
 	isPrecompile := p != nil
+	callTracePrecompile = isPrecompile
 	if value > 0 {
 		if tvm.StateDB.GetBalance(caller) < value {
 			tvm.RevertLogs(logSnap)
@@ -1597,6 +1669,28 @@ func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy ui
 		tvm.captureFrameStart(tracer, STATICCALL, caller, addr, false, input, energy, 0)
 		defer func() { tvm.captureFrameEnd(tracer, data, energy-leftover, outErr) }()
 	}
+	var callTracePrecompile bool
+	if hook := tvm.cfg.CallTraceHook; hook != nil {
+		depth := tvm.Depth
+		hook(CallTraceEvent{
+			Kind:  CallTraceFrameEnter,
+			Op:    STATICCALL,
+			Depth: depth,
+			From:  caller,
+			To:    addr,
+		})
+		defer func() {
+			hook(CallTraceEvent{
+				Kind:         CallTraceFrameExit,
+				Op:           STATICCALL,
+				Depth:        depth,
+				From:         caller,
+				To:           addr,
+				IsPrecompile: callTracePrecompile,
+				Failed:       outErr != nil,
+			})
+		}()
+	}
 	if tvm.Depth > maxCallDepth {
 		return nil, energy, ErrDepthExceeded
 	}
@@ -1618,6 +1712,7 @@ func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy ui
 	}()
 
 	if p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash); p != nil {
+		callTracePrecompile = true
 		ret, energyUsed, success, err := runPrecompile(tvm, STATICCALL, p, caller, addr, input, energy)
 		if err != nil {
 			return nil, 0, err
@@ -1710,6 +1805,28 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 		tvm.captureFrameStart(tracer, op, context, addr, false, input, energy, internalValue)
 		defer func() { tvm.captureFrameEnd(tracer, data, energy-leftover, outErr) }()
 	}
+	var callTracePrecompile bool
+	if hook := tvm.cfg.CallTraceHook; hook != nil {
+		depth := tvm.Depth
+		hook(CallTraceEvent{
+			Kind:  CallTraceFrameEnter,
+			Op:    op,
+			Depth: depth,
+			From:  context,
+			To:    addr,
+		})
+		defer func() {
+			hook(CallTraceEvent{
+				Kind:         CallTraceFrameExit,
+				Op:           op,
+				Depth:        depth,
+				From:         context,
+				To:           addr,
+				IsPrecompile: callTracePrecompile,
+				Failed:       outErr != nil,
+			})
+		}()
+	}
 	if tvm.Depth > maxCallDepth {
 		return nil, energy, ErrDepthExceeded
 	}
@@ -1733,6 +1850,7 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 	logSnap := tvm.LogSnapshot()
 
 	if p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash); p != nil {
+		callTracePrecompile = true
 		ret, energyUsed, success, err := runPrecompile(tvm, op, p, caller, addr, input, energy)
 		if err != nil {
 			tvm.RevertLogs(logSnap)

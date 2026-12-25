@@ -489,6 +489,15 @@ func opFreeze(_ *uint64, in *Interpreter, contract *Contract, _ *Memory, stack *
 	} else {
 		tvmAddResourceWeight(in.tvm, corepb.ResourceCode_ENERGY, amount/tvmTRXPrecision)
 	}
+	if hook := in.tvm.cfg.CallTraceHook; hook != nil && delegated && receiver != caller {
+		hook(CallTraceEvent{
+			Kind:  CallTraceNativeOp,
+			Op:    FREEZE,
+			Depth: in.tvm.Depth,
+			From:  caller,
+			To:    receiver,
+		})
+	}
 	stack.push(uint256.NewInt(1))
 	return nil, nil
 }
@@ -636,6 +645,15 @@ func opUnfreeze(_ *uint64, in *Interpreter, contract *Contract, _ *Memory, stack
 		if optimizeVotePower && !in.tvm.StateDB.OldTronPowerIsInvalid(caller) {
 			in.tvm.StateDB.InvalidateOldTronPower(caller)
 		}
+	}
+	if hook := in.tvm.cfg.CallTraceHook; hook != nil && delegated && receiver != caller {
+		hook(CallTraceEvent{
+			Kind:  CallTraceNativeOp,
+			Op:    UNFREEZE,
+			Depth: in.tvm.Depth,
+			From:  caller,
+			To:    receiver,
+		})
 	}
 	stack.push(uint256.NewInt(1))
 	return nil, nil
@@ -869,6 +887,17 @@ func opVoteWitness(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, 
 		in.tvm.StateDB.ClearVotes(caller)
 	} else {
 		in.tvm.StateDB.SetVotes(caller, votes)
+	}
+	if hook := in.tvm.cfg.CallTraceHook; hook != nil {
+		for _, witnessAddr := range hashOrder {
+			hook(CallTraceEvent{
+				Kind:  CallTraceNativeOp,
+				Op:    VOTEWITNESS,
+				Depth: in.tvm.Depth,
+				From:  caller,
+				To:    witnessAddr,
+			})
+		}
 	}
 
 	stack.push(uint256.NewInt(1))
@@ -1794,6 +1823,15 @@ func opDelegateResource(_ *uint64, in *Interpreter, contract *Contract, _ *Memor
 		stack.push(uint256.NewInt(0))
 		return nil, nil
 	}
+	if hook := in.tvm.cfg.CallTraceHook; hook != nil && receiver != caller {
+		hook(CallTraceEvent{
+			Kind:  CallTraceNativeOp,
+			Op:    DELEGATERESOURCE,
+			Depth: in.tvm.Depth,
+			From:  caller,
+			To:    receiver,
+		})
+	}
 	stack.push(uint256.NewInt(1))
 	return nil, nil
 }
@@ -1906,6 +1944,15 @@ func opUnDelegateResource(_ *uint64, in *Interpreter, contract *Contract, _ *Mem
 		rejectInternalTransaction(internalTx)
 		stack.push(uint256.NewInt(0))
 		return nil, nil
+	}
+	if hook := in.tvm.cfg.CallTraceHook; hook != nil && receiver != caller {
+		hook(CallTraceEvent{
+			Kind:  CallTraceNativeOp,
+			Op:    UNDELEGATERESOURCE,
+			Depth: in.tvm.Depth,
+			From:  caller,
+			To:    receiver,
+		})
 	}
 	stack.push(uint256.NewInt(1))
 	return nil, nil

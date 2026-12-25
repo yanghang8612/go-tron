@@ -1073,6 +1073,15 @@ func opSelfDestruct(pc *uint64, interpreter *Interpreter, contract *Contract, me
 			if interpreter.tvmConfig.StakeV2TimeGuard {
 				interpreter.tvm.StateDB.MarkTVMSelfDestruct(contract.Address)
 			}
+			if hook := interpreter.tvmConfig.CallTraceHook; hook != nil {
+				hook(CallTraceEvent{
+					Kind:  CallTraceSelfDestruct,
+					Op:    SELFDESTRUCT,
+					Depth: interpreter.tvm.Depth,
+					From:  contract.Address,
+					To:    address,
+				})
+			}
 			return nil, nil
 		}
 		if interpreter.tvmConfig.Vote {
@@ -1194,6 +1203,19 @@ func opSelfDestruct(pc *uint64, interpreter *Interpreter, contract *Contract, me
 	}
 	if oldSuicide {
 		interpreter.tvm.StateDB.SelfDestruct(contract.Address)
+	}
+	if hook := interpreter.tvmConfig.CallTraceHook; hook != nil {
+		beneficiary := address
+		if oldSuicide && sameOldSuicideAddress {
+			beneficiary = interpreter.tvm.blackholeAddress()
+		}
+		hook(CallTraceEvent{
+			Kind:  CallTraceSelfDestruct,
+			Op:    SELFDESTRUCT,
+			Depth: interpreter.tvm.Depth,
+			From:  contract.Address,
+			To:    beneficiary,
+		})
 	}
 	return nil, nil
 }

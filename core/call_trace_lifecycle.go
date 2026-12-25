@@ -1,0 +1,448 @@
+package core
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+
+	tcommon "github.com/tronprotocol/go-tron/common"
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
+	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/state/snapshots"
+	"github.com/tronprotocol/go-tron/params"
+)
+
+var callTraceLog = gtronlog.NewModule("core/calltrace")
+
+const (
+	// CallTraceColdStepBlocks aligns immutable cold .cti segments with Ancient V2
+	// and hot epoch boundaries (65,536 blocks).
+	CallTraceColdStepBlocks uint64 = rawdb.CallTracePostingEpochBlocks
+
+	// callTraceMaxCompactionSteps caps power-of-2 cold .cti merges at 16 * 65,536
+	// = 1,048,576 blocks (~100 segments across 89M mainnet blocks).
+	callTraceMaxCompactionSteps uint64 = 16
+)
+
+// CallTracesEnabled reports whether online CallTraces capture is enabled on bc.
+func (bc *BlockChain) CallTracesEnabled() bool {
+	return bc != nil && bc.config != nil && bc.config.CallTracesEnabled
+}
+
+// resolveCallTraceBlockBeginTxNum returns the first global txNum of blockNum.
+// When temporal StateTxRange is present (standard full/archive nodes), it reads
+// the exact canonical BeginTxNum; on dev/test chains without StateTxRange it
+// synthesizes a monotonic per-block slot (blockNum * (1<<20)) so tests and dev
+// nodes still work seamlessly.
+func (bc *BlockChain) resolveCallTraceBlockBeginTxNum(blockNum uint64) (uint64, error) {
+	if bc == nil || bc.chaindb == nil {
+		return 0, fmt.Errorf("calltrace: nil blockchain")
+	}
+	if bc.buffer != nil {
+		if tr, ok, err := rawdb.ReadStateTxRange(bc.buffer, blockNum); err == nil && ok {
+			return tr.BeginTxNum, nil
+		}
+	}
+	if tr, ok, err := rawdb.ReadStateTxRange(bc.chaindb, blockNum); err == nil && ok {
+		return tr.BeginTxNum, nil
+	}
+	if mgr := bc.stateCodeColdHistory; mgr != nil {
+		if m, ok := mgr.(*snapshots.Manager); ok {
+			if tr, found, err := m.StateTxRangeForBlock(blockNum); err == nil && found && tr != nil {
+				return tr.BeginTxNum, nil
+			}
+		}
+	}
+	// Fallback for lightweight dev/unit-test chains without StateTxRange.
+	return blockNum << 20, nil
+}
+
+func (bc *BlockChain) resolveCallTraceBlockHash(blockNum uint64) (tcommon.Hash, error) {
+	if blk := bc.GetBlockByNumber(blockNum); blk != nil {
+		return blk.Hash(), nil
+	}
+	return tcommon.Hash{}, fmt.Errorf("calltrace: canonical block %d not found", blockNum)
+}
+
+// CallTraceMaintenanceStats summarizes one CallTraceMaintenancePass run.
+type CallTraceMaintenanceStats struct {
+	HotIndexedBlocks   uint64
+	ColdSegmentsBuilt  int
+	ColdSegmentsMerged int
+	RoutingRebuilt     bool
+	HotEpochsPruned    int
+	MoreColdPending    bool
+}
+
+// CallTraceMaintenanceOptions controls sync-time vs steady-state behavior for
+// CallTraceMaintenancePassWithOptions.
+type CallTraceMaintenanceOptions struct {
+	// SyncActive indicates bulk sync is currently in progress. When true:
+	//   - Complete 65,536-block epochs still freeze straight from
+	//     call-trace-block-v1 into cold .cti segments and get reclaimed in O(1)
+	//     via DeleteRange so history/ Pebble stays bounded during 0->HEAD sync.
+	//   - Hot call-trace-posting-v1 materialization and global GTCTRT01 (.ctr)
+	//     routing rebuilds are deferred until sync completes, avoiding tens of
+	//     GiB of transient Pebble write amplification and redundant routing
+	//     rebuilds across 1,300+ historical epochs.
+	SyncActive bool
+	// MaxColdEpochsPerPass bounds how many 65,536-block epochs one pass builds
+	// before publishing and pruning (default 4 during sync, unlimited otherwise).
+	MaxColdEpochsPerPass int
+}
+
+// CallTraceMaintenancePass runs one ordered cold-freeze → compaction →
+// routing → O(1) epoch DeleteRange prune → hot-posting pass using steady-state
+// defaults (SyncActive=false).
+func CallTraceMaintenancePass(ctx context.Context, bc *BlockChain, snapshotDir string, snapshotMgr *snapshots.Manager) (CallTraceMaintenanceStats, error) {
+	return CallTraceMaintenancePassWithOptions(ctx, bc, snapshotDir, snapshotMgr, CallTraceMaintenanceOptions{})
+}
+
+// CallTraceMaintenancePassWithOptions runs one CallTraces maintenance pass.
+func CallTraceMaintenancePassWithOptions(ctx context.Context, bc *BlockChain, snapshotDir string, snapshotMgr *snapshots.Manager, opts CallTraceMaintenanceOptions) (CallTraceMaintenanceStats, error) {
+	var stats CallTraceMaintenanceStats
+	if bc == nil || !bc.CallTracesEnabled() {
+		return stats, nil
+	}
+	dp := bc.DynProps()
+	if dp == nil || dp.LatestSolidifiedBlockNum() <= 0 {
+		return stats, nil
+	}
+	solidified := uint64(dp.LatestSolidifiedBlockNum())
+	if head := bc.CurrentBlock(); head != nil && head.Number() < solidified {
+		solidified = head.Number()
+	}
+
+	hotMeta, hasHot, err := rawdb.ReadCallTraceHotCoverage(bc.db)
+	if err != nil {
+		return stats, err
+	}
+
+	var (
+		hasCold bool
+		coldTo  uint64
+	)
+
+	// 1. Archive cold publication + power-of-2 compaction + GTCTRT01 routing + O(1) hot prune.
+	if snapshotDir != "" && snapshotMgr != nil && bc.config.EffectiveHistoryMode() == params.HistoryModeArchive {
+		manifest := snapshotMgr.Manifest()
+		if manifest != nil {
+			coldSegs := manifest.CallTraceIndexSegments()
+			var nextColdFrom uint64
+			hasStart := false
+			if len(coldSegs) > 0 {
+				nextColdFrom = coldSegs[len(coldSegs)-1].ToTxNum + 1
+				hasStart = true
+			} else if hasHot {
+				// Align first cold segment to the start of hot coverage (typically 0 or 1,
+				// or the next aligned epoch boundary after online cutover).
+				nextColdFrom = hotMeta.FromBlock
+				hasStart = true
+			}
+
+			if hasStart {
+				maxEpochs := opts.MaxColdEpochsPerPass
+				if maxEpochs <= 0 && opts.SyncActive {
+					maxEpochs = 4
+				}
+				// Only freeze complete aligned 65,536-block epochs below solidified.
+				nextEpochEnd := ((nextColdFrom / CallTraceColdStepBlocks) + 1)*CallTraceColdStepBlocks - 1
+				var builtRefs []snapshots.SegmentRef
+				for nextEpochEnd <= solidified && nextColdFrom <= nextEpochEnd {
+					if maxEpochs > 0 && len(builtRefs) >= maxEpochs {
+						stats.MoreColdPending = true
+						break
+					}
+					if ctx != nil {
+						if err := ctx.Err(); err != nil {
+							return stats, err
+						}
+					}
+					ref, err := snapshots.BuildCallTraceSegmentFromRawDB(
+						ctx,
+						bc.db,
+						snapshotDir,
+						nextColdFrom,
+						nextEpochEnd,
+						bc.resolveCallTraceBlockBeginTxNum,
+						bc.resolveCallTraceBlockHash,
+					)
+					if err != nil {
+						return stats, fmt.Errorf("calltrace: build cold segment [%d,%d]: %w", nextColdFrom, nextEpochEnd, err)
+					}
+					builtRefs = append(builtRefs, ref)
+					stats.ColdSegmentsBuilt++
+					nextColdFrom = nextEpochEnd + 1
+					nextEpochEnd = nextColdFrom + CallTraceColdStepBlocks - 1
+				}
+
+				if len(builtRefs) > 0 {
+					allSegs := append(append([]snapshots.SegmentRef(nil), coldSegs...), builtRefs...)
+					var routingRefs []snapshots.SegmentRef
+					if !opts.SyncActive && len(allSegs) > 0 && len(allSegs) <= 2048 {
+						rref, err := snapshots.BuildCallTraceRoutingShard(ctx, snapshotDir, allSegs)
+						if err != nil {
+							return stats, fmt.Errorf("calltrace: build routing shard: %w", err)
+						}
+						routingRefs = []snapshots.SegmentRef{rref}
+						stats.RoutingRebuilt = true
+					}
+					updated, err := snapshots.PublishCallTraceSegments(snapshotDir, builtRefs, routingRefs)
+					if err != nil {
+						return stats, fmt.Errorf("calltrace: publish cold segments: %w", err)
+					}
+					lastRef := builtRefs[len(builtRefs)-1]
+					if h, err := bc.resolveCallTraceBlockHash(lastRef.ToTxNum); err == nil {
+						_ = rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageSnapshotCallTraceBuild, lastRef.ToTxNum, h)
+					}
+					manifest = updated
+					coldSegs = manifest.CallTraceIndexSegments()
+				}
+
+				// Power-of-2 background compaction: merge adjacent same-step pairs up to 16 steps (1M blocks).
+				for i := 0; i+1 < len(coldSegs); i++ {
+					a, b := coldSegs[i], coldSegs[i+1]
+					stepsA := a.AggregationSteps
+					if stepsA == 0 {
+						stepsA = 1
+					}
+					stepsB := b.AggregationSteps
+					if stepsB == 0 {
+						stepsB = 1
+					}
+					if stepsA == stepsB && stepsA*2 <= callTraceMaxCompactionSteps && b.FromTxNum == a.ToTxNum+1 {
+						merged, err := snapshots.MergeCallTraceSegments(ctx, snapshotDir, []snapshots.SegmentRef{a, b})
+						if err != nil {
+							return stats, fmt.Errorf("calltrace: merge [%d,%d]+[%d,%d]: %w", a.FromTxNum, a.ToTxNum, b.FromTxNum, b.ToTxNum, err)
+						}
+						newAll := make([]snapshots.SegmentRef, 0, len(coldSegs)-1)
+						newAll = append(newAll, coldSegs[:i]...)
+						newAll = append(newAll, merged)
+						newAll = append(newAll, coldSegs[i+2:]...)
+						var routingRefs []snapshots.SegmentRef
+						if !opts.SyncActive && len(newAll) <= 2048 {
+							if rref, rerr := snapshots.BuildCallTraceRoutingShard(ctx, snapshotDir, newAll); rerr == nil {
+								routingRefs = []snapshots.SegmentRef{rref}
+								stats.RoutingRebuilt = true
+							}
+						}
+						updated, err := snapshots.PublishCallTraceSegments(snapshotDir, []snapshots.SegmentRef{merged}, routingRefs)
+						if err != nil {
+							return stats, err
+						}
+						manifest = updated
+						coldSegs = manifest.CallTraceIndexSegments()
+						stats.ColdSegmentsMerged++
+						// Check if another mergeable pair remains so caller can re-wake.
+						for j := 0; j+1 < len(coldSegs); j++ {
+							sa := coldSegs[j].AggregationSteps
+							if sa == 0 {
+								sa = 1
+							}
+							sb := coldSegs[j+1].AggregationSteps
+							if sb == 0 {
+								sb = 1
+							}
+							if sa == sb && sa*2 <= callTraceMaxCompactionSteps && coldSegs[j+1].FromTxNum == coldSegs[j].ToTxNum+1 {
+								stats.MoreColdPending = true
+								break
+							}
+						}
+						break // One compaction merge per pass keeps I/O bounded.
+					}
+				}
+
+				// Once sync completes (or if routing is missing/stale in steady state),
+				// materialize one fresh GTCTRT01 routing shard over all active .cti files.
+				if !opts.SyncActive && !stats.RoutingRebuilt && len(coldSegs) > 0 && len(coldSegs) <= 2048 {
+					if !snapshots.ManifestCallTraceRoutingUpToDate(snapshotDir, manifest) {
+						rref, err := snapshots.BuildCallTraceRoutingShard(ctx, snapshotDir, coldSegs)
+						if err != nil {
+							return stats, fmt.Errorf("calltrace: build catchup routing shard: %w", err)
+						}
+						if updated, err := snapshots.PublishCallTraceSegments(snapshotDir, nil, []snapshots.SegmentRef{rref}); err != nil {
+							return stats, fmt.Errorf("calltrace: publish catchup routing shard: %w", err)
+						} else {
+							manifest = updated
+						}
+						stats.RoutingRebuilt = true
+					}
+				}
+			}
+
+			// Reclaim verified cold-covered hot epochs in O(1) via DeleteRange.
+			if _, cTo, cHas, err := snapshotMgr.CallTraceColdCoverage(); err == nil && cHas {
+				hasCold = true
+				coldTo = cTo
+				if coldTo > 0 {
+					dropped, err := rawdb.PruneHotCallTraceEpochs(bc.db, coldTo)
+					if err != nil {
+						return stats, err
+					}
+					if dropped > 0 {
+						stats.HotEpochsPruned = dropped
+						if h, err := bc.resolveCallTraceBlockHash(coldTo); err == nil {
+							_ = rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageCallTraceHotPrune, coldTo, h)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Materialize hot epoch-prefixed call-trace-posting-v1 frames for the
+	// live tail above coldTo up to solidified (deferred during bulk sync to
+	// avoid transient Pebble write amplification on epochs about to freeze).
+	if !opts.SyncActive && hasHot && solidified >= hotMeta.FromBlock {
+		stageRow, hasStage, err := rawdb.ReadStageProgressRow(bc.db, rawdb.StageCallTraceIndex)
+		if err != nil {
+			return stats, err
+		}
+		startBlk := hotMeta.FromBlock
+		if hasCold && coldTo+1 > startBlk {
+			startBlk = coldTo + 1
+		}
+		if hasStage && stageRow.BlockNum+1 > startBlk {
+			startBlk = stageRow.BlockNum + 1
+		}
+		if startBlk <= solidified {
+			n, err := rawdb.BuildHotCallTracePostings(
+				ctx,
+				bc.db,
+				startBlk,
+				solidified,
+				bc.resolveCallTraceBlockBeginTxNum,
+				bc.resolveCallTraceBlockHash,
+			)
+			if err != nil {
+				return stats, err
+			}
+			stats.HotIndexedBlocks = n
+		}
+	}
+	return stats, nil
+}
+
+// CallTraceLifecycleOptions configures background CallTraces maintenance.
+type CallTraceLifecycleOptions struct {
+	Interval             time.Duration
+	SyncActive           func() bool
+	MaxColdEpochsPerPass int
+}
+
+// CallTraceLifecycle runs periodic and wake-driven CallTraces maintenance
+// (cold .cti/.ctr publication, compaction, O(1) epoch DeleteRange pruning,
+// and steady-state hot posting ETL) under node.Lifecycle.
+type CallTraceLifecycle struct {
+	bc          *BlockChain
+	snapshotDir string
+	snapshotMgr *snapshots.Manager
+	interval    time.Duration
+	syncActive  func() bool
+	maxEpochs   int
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wake   chan struct{}
+	done   chan struct{}
+	once   sync.Once
+}
+
+func NewCallTraceLifecycle(bc *BlockChain, snapshotDir string, snapshotMgr *snapshots.Manager, interval time.Duration) *CallTraceLifecycle {
+	return NewCallTraceLifecycleWithOptions(bc, snapshotDir, snapshotMgr, CallTraceLifecycleOptions{
+		Interval: interval,
+	})
+}
+
+func NewCallTraceLifecycleWithOptions(bc *BlockChain, snapshotDir string, snapshotMgr *snapshots.Manager, opts CallTraceLifecycleOptions) *CallTraceLifecycle {
+	if opts.Interval <= 0 {
+		opts.Interval = 15 * time.Second
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &CallTraceLifecycle{
+		bc:          bc,
+		snapshotDir: snapshotDir,
+		snapshotMgr: snapshotMgr,
+		interval:    opts.Interval,
+		syncActive:  opts.SyncActive,
+		maxEpochs:   opts.MaxColdEpochsPerPass,
+		ctx:         ctx,
+		cancel:      cancel,
+		wake:        make(chan struct{}, 1),
+		done:        make(chan struct{}),
+	}
+}
+
+func (l *CallTraceLifecycle) Start() error {
+	if l == nil || l.bc == nil || !l.bc.CallTracesEnabled() {
+		if l != nil {
+			close(l.done)
+		}
+		return nil
+	}
+	go l.loop()
+	callTraceLog.Info("CallTraces index lifecycle started", "interval", gtronlog.Duration(l.interval))
+	return nil
+}
+
+func (l *CallTraceLifecycle) Stop() error {
+	if l == nil {
+		return nil
+	}
+	l.once.Do(l.cancel)
+	<-l.done
+	return nil
+}
+
+func (l *CallTraceLifecycle) RequestPass() {
+	if l == nil {
+		return
+	}
+	select {
+	case l.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (l *CallTraceLifecycle) loop() {
+	defer close(l.done)
+	ticker := time.NewTicker(l.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-l.ctx.Done():
+			return
+		case <-ticker.C:
+		case <-l.wake:
+		}
+		syncing := l.syncActive != nil && l.syncActive()
+		stats, err := CallTraceMaintenancePassWithOptions(l.ctx, l.bc, l.snapshotDir, l.snapshotMgr, CallTraceMaintenanceOptions{
+			SyncActive:           syncing,
+			MaxColdEpochsPerPass: l.maxEpochs,
+		})
+		if err != nil && l.ctx.Err() == nil {
+			callTraceLog.Warn("CallTraces maintenance pass failed", "err", err)
+			continue
+		}
+		if stats.HotIndexedBlocks > 0 || stats.ColdSegmentsBuilt > 0 || stats.ColdSegmentsMerged > 0 || stats.RoutingRebuilt || stats.HotEpochsPruned > 0 {
+			callTraceLog.Info("CallTraces maintenance pass completed",
+				"syncing", syncing,
+				"hotIndexedBlocks", stats.HotIndexedBlocks,
+				"coldBuilt", stats.ColdSegmentsBuilt,
+				"coldMerged", stats.ColdSegmentsMerged,
+				"routingRebuilt", stats.RoutingRebuilt,
+				"hotEpochsPruned", stats.HotEpochsPruned,
+				"moreColdPending", stats.MoreColdPending)
+		}
+		if stats.MoreColdPending && l.ctx.Err() == nil {
+			// Yield briefly to avoid starving sync I/O, then continue draining completed epochs.
+			select {
+			case <-l.ctx.Done():
+				return
+			case <-time.After(time.Second):
+				l.RequestPass()
+			}
+		}
+	}
+}

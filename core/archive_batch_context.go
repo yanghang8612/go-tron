@@ -326,6 +326,9 @@ func (b *TronBackend) newPinnedChainView(snapshot *blockbuffer.ReadSnapshot, col
 	if el, ok := coldHistory.(rawdb.EventLogReader); ok && el != nil {
 		view.SetEventLogReader(el)
 	}
+	if ct, ok := coldHistory.(rawdb.CallTraceColdReader); ok && ct != nil {
+		view.SetCallTraceColdReader(ct)
+	}
 	return view
 }
 

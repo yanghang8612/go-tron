@@ -79,6 +79,7 @@ func (ctx *Context) buildTVMConfig(forCreate bool) vm.TVMConfig {
 	cfg.Tracer = ctx.Tracer
 	cfg.TraceDeadline = ctx.TraceDeadline
 	cfg.PrecompileHook = ctx.PrecompileHook
+	cfg.CallTraceHook = ctx.CallTraceHook
 	cfg.SkipInternalTransactions = ctx.SkipInternalTransactions && ctx.Tracer == nil
 	return cfg
 }

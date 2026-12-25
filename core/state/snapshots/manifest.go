@@ -63,6 +63,16 @@ const (
 	// event-log segments. It maps address/topic keys to candidate event-log
 	// segment start blocks, avoiding unrelated segment opens on filtered reads.
 	SegmentEventLogIndex SegmentKind = "event-log-index"
+	// SegmentCallTraceIndex is a block-numbered cold inverted call-trace index
+	// (.cti) mapping canonical 20-byte AccountIDs (including all 40 precompile
+	// addresses) to (txNum, roleMask) postings with an embedded blockTxTable
+	// and uint64 precompilePresenceMask header.
+	SegmentCallTraceIndex SegmentKind = "call-trace-index"
+	// SegmentCallTraceRouting is a block-numbered Merkle-page compact routing
+	// shard (.ctr / GTCTRT01) mapping AccountID hashes to candidate .cti
+	// segment spans, firstSegIdx (for O(1) ots_getContractCreator), and
+	// aggRoleMask.
+	SegmentCallTraceRouting SegmentKind = "call-trace-routing"
 )
 
 type SegmentDataset string
@@ -81,6 +91,7 @@ const (
 	SegmentDatasetBalanceTrace         SegmentDataset = "balance-trace"
 	SegmentDatasetSectionBloom         SegmentDataset = "section-bloom"
 	SegmentDatasetEventLog             SegmentDataset = "event-log"
+	SegmentDatasetCallTraces           SegmentDataset = "call-traces"
 )
 
 type Manifest struct {
@@ -1117,22 +1128,22 @@ func validateSegment(seg SegmentRef, visibleStart, visibleEnd uint64) error {
 
 func validateSegmentRef(seg SegmentRef) error {
 	if seg.SourceBlockHash != "" {
-		if seg.Kind != SegmentEventLog {
-			return errors.New("snapshots: source block hash is only valid on event-log segments")
+		if seg.Kind != SegmentEventLog && seg.Kind != SegmentCallTraceIndex {
+			return errors.New("snapshots: source block hash is only valid on event-log or call-trace-index segments")
 		}
 		if _, err := parseEventSourceBlockHash(seg.SourceBlockHash); err != nil {
 			return err
 		}
 	}
 	switch seg.Kind {
-	case SegmentLatest, SegmentAccessor, SegmentBTree, SegmentHistory, SegmentInverted, SegmentSmallSystemHistoryRouting, SegmentMetadataHistoryRouting, SegmentSystemHistoryRouting, SegmentAccountHistoryRouting, SegmentStorageHistoryRouting, SegmentAuxiliaryKVHistoryRouting, SegmentChainFreezer, SegmentChainIndex, SegmentChainFreezerAccessor, SegmentBalanceTrace, SegmentSectionBloom, SegmentEventLog, SegmentEventLogIndex:
+	case SegmentLatest, SegmentAccessor, SegmentBTree, SegmentHistory, SegmentInverted, SegmentSmallSystemHistoryRouting, SegmentMetadataHistoryRouting, SegmentSystemHistoryRouting, SegmentAccountHistoryRouting, SegmentStorageHistoryRouting, SegmentAuxiliaryKVHistoryRouting, SegmentChainFreezer, SegmentChainIndex, SegmentChainFreezerAccessor, SegmentBalanceTrace, SegmentSectionBloom, SegmentEventLog, SegmentEventLogIndex, SegmentCallTraceIndex, SegmentCallTraceRouting:
 	default:
 		return fmt.Errorf("snapshots: unknown segment kind %q", seg.Kind)
 	}
-	if seg.LookupRoot != "" && seg.Kind != SegmentAccountHistoryRouting && seg.Kind != SegmentStorageHistoryRouting && seg.Kind != SegmentAuxiliaryKVHistoryRouting {
+	if seg.LookupRoot != "" && seg.Kind != SegmentAccountHistoryRouting && seg.Kind != SegmentStorageHistoryRouting && seg.Kind != SegmentAuxiliaryKVHistoryRouting && seg.Kind != SegmentCallTraceRouting {
 		return errors.New("snapshots: unexpected lookup root on canonical segment")
 	}
-	if seg.Kind == SegmentAccountHistoryRouting || seg.Kind == SegmentStorageHistoryRouting || seg.Kind == SegmentAuxiliaryKVHistoryRouting {
+	if seg.Kind == SegmentAccountHistoryRouting || seg.Kind == SegmentStorageHistoryRouting || seg.Kind == SegmentAuxiliaryKVHistoryRouting || seg.Kind == SegmentCallTraceRouting {
 		if digest, ok := snapshotChecksumDigest(seg.LookupRoot); !ok || len(digest) != 64 || seg.LookupRoot != "sha256:"+digest {
 			return fmt.Errorf("snapshots: %s requires a SHA256 metadata root", seg.Kind)
 		}
@@ -1148,6 +1159,10 @@ func validateSegmentRef(seg SegmentRef) error {
 		}
 	} else if seg.Kind == SegmentEventLog || seg.Kind == SegmentEventLogIndex {
 		if err := validateEventLogSegmentRefDataset(seg, dataset); err != nil {
+			return err
+		}
+	} else if seg.Kind == SegmentCallTraceIndex || seg.Kind == SegmentCallTraceRouting {
+		if err := validateCallTraceSegmentRefDataset(seg, dataset); err != nil {
 			return err
 		}
 	} else if isChainBlockSegmentKind(seg.Kind) {
@@ -1201,7 +1216,7 @@ func isChainBlockSegmentKind(kind SegmentKind) bool {
 }
 
 func isBlockNumberedSegmentKind(kind SegmentKind) bool {
-	return isChainBlockSegmentKind(kind) || kind == SegmentBalanceTrace || kind == SegmentSectionBloom || kind == SegmentEventLog || kind == SegmentEventLogIndex
+	return isChainBlockSegmentKind(kind) || kind == SegmentBalanceTrace || kind == SegmentSectionBloom || kind == SegmentEventLog || kind == SegmentEventLogIndex || kind == SegmentCallTraceIndex || kind == SegmentCallTraceRouting
 }
 
 func validateChainFreezerSegmentRefDataset(seg SegmentRef, dataset SegmentDataset) error {
@@ -1242,6 +1257,58 @@ func validateEventLogSegmentRefDataset(seg SegmentRef, dataset SegmentDataset) e
 		return fmt.Errorf("snapshots: %s segment %q must not set kv domain %#04x", dataset, seg.Path, uint16(seg.Domain))
 	}
 	return nil
+}
+
+func validateCallTraceSegmentRefDataset(seg SegmentRef, dataset SegmentDataset) error {
+	if dataset != SegmentDatasetCallTraces {
+		return fmt.Errorf("snapshots: %s segment %q must use dataset %q, got %q", seg.Kind, seg.Path, SegmentDatasetCallTraces, seg.Dataset)
+	}
+	if seg.Domain != 0 {
+		return fmt.Errorf("snapshots: %s segment %q must not set kv domain %#04x", dataset, seg.Path, uint16(seg.Domain))
+	}
+	return nil
+}
+
+// CallTraceIndexSegments returns all active cold .cti segments sorted ascending
+// by FromTxNum (block number).
+func (m *Manifest) CallTraceIndexSegments() []SegmentRef {
+	if m == nil {
+		return nil
+	}
+	var out []SegmentRef
+	for _, ref := range m.Segments {
+		if ref.Kind == SegmentCallTraceIndex && ref.normalizedDataset() == SegmentDatasetCallTraces {
+			out = append(out, ref)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].FromTxNum != out[j].FromTxNum {
+			return out[i].FromTxNum < out[j].FromTxNum
+		}
+		return out[i].ToTxNum < out[j].ToTxNum
+	})
+	return out
+}
+
+// CallTraceRoutingSegments returns all active cold .ctr routing shards sorted
+// ascending by FromTxNum (block number).
+func (m *Manifest) CallTraceRoutingSegments() []SegmentRef {
+	if m == nil {
+		return nil
+	}
+	var out []SegmentRef
+	for _, ref := range m.Segments {
+		if ref.Kind == SegmentCallTraceRouting && ref.normalizedDataset() == SegmentDatasetCallTraces {
+			out = append(out, ref)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].FromTxNum != out[j].FromTxNum {
+			return out[i].FromTxNum < out[j].FromTxNum
+		}
+		return out[i].ToTxNum < out[j].ToTxNum
+	})
+	return out
 }
 
 func validateLatestSegmentRefDataset(seg SegmentRef, dataset SegmentDataset) error {
