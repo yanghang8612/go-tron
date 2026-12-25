@@ -1664,3 +1664,195 @@ func TestAsyncCommit_DeferredCallTracesParitySplitStoreAndFailureRollback(t *tes
 		}
 	})
 }
+
+// TestAsyncCommit_SyncFallbackDoesNotAliasDynPropsCache verifies that when an
+// async-commit canonicalRangeExecutor falls back to the synchronous commit tail
+// (e.g. a witness-rotating maintenance block with hasPendingActive/hasPendingPrev),
+// bc.dynPropsCache receives an independent copy instead of aliasing
+// executor.lastDynProps. Otherwise concurrent readers (such as downloader
+// proto-filter validation calling BufferedDPInt64 under RLock) race with
+// next-block mutations of executor.lastDynProps and crash with
+// "fatal error: concurrent map read and map write".
+func TestAsyncCommit_SyncFallbackDoesNotAliasDynPropsCache(t *testing.T) {
+	t.Setenv("GTRON_ASYNC_COMMIT_DEPTH", "4")
+
+	witness1 := testInsertAddr(1)
+	witness2 := testInsertAddr(3)
+	recipient := testInsertAddr(2)
+	const interval = int64(12_000)
+
+	newChain := func(t *testing.T) (*BlockChain, tcommon.Hash) {
+		t.Helper()
+		hot, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = hot.Close() })
+		cfg := cloneMainnetChainConfig()
+		cfg.HistoryEnabled = true
+		cfg.HistoryMode = params.HistoryModeArchive
+		genesis := &params.Genesis{
+			Config:    cfg,
+			Timestamp: 0,
+			Accounts: []params.GenesisAccount{
+				{Address: witness1, Balance: 99_000_000_000_000_000},
+				{Address: witness2, Balance: 1_000_000_000},
+			},
+			Witnesses: []params.GenesisWitness{
+				{Address: witness1, VoteCount: 10},
+				{Address: witness2, VoteCount: 5},
+			},
+			DynamicProperties: map[string]int64{
+				"maintenance_time_interval": interval,
+				"next_maintenance_time":     interval,
+				"change_delegation":         1,
+			},
+		}
+		_, genHash, err := SetupGenesisBlock(hot, genesis)
+		if err != nil {
+			t.Fatalf("SetupGenesisBlock: %v", err)
+		}
+		bc, err := NewBlockChain(hot, state.NewDatabase(rawdb.WrapKeyValueStore(hot)), cfg)
+		if err != nil {
+			t.Fatalf("NewBlockChain: %v", err)
+		}
+		bc.SetAsyncCommit(true)
+		t.Cleanup(func() { _ = bc.Close() })
+		return bc, genHash
+	}
+
+	makeTx := func(ct corepb.Transaction_Contract_ContractType, p *anypb.Any, exp int64) *corepb.Transaction {
+		return &corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Expiration: exp,
+				Contract:   []*corepb.Transaction_Contract{{Type: ct, Parameter: p}},
+			},
+			Ret: []*corepb.Transaction_Result{{ContractRet: corepb.Transaction_Result_SUCCESS}},
+		}
+	}
+
+	buildRotatingBlocks := func(t *testing.T, genHash tcommon.Hash) []*types.Block {
+		t.Helper()
+		freezeAny, err := anypb.New(&contractpb.FreezeBalanceContract{
+			OwnerAddress:   witness1.Bytes(),
+			FrozenBalance:  200_000_000,
+			FrozenDuration: 3,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		voteAny, err := anypb.New(&contractpb.VoteWitnessContract{
+			OwnerAddress: witness1.Bytes(),
+			Votes: []*contractpb.VoteWitnessContract_Vote{
+				{VoteAddress: witness2.Bytes(), VoteCount: 100},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		blocks := make([]*types.Block, 0, 12)
+		parent := genHash
+		for i := int64(1); i <= 12; i++ {
+			ts := i * 3000
+			transferAny, err := anypb.New(&contractpb.TransferContract{
+				OwnerAddress: witness1.Bytes(),
+				ToAddress:    recipient.Bytes(),
+				Amount:       i * 1_000,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			txs := []*corepb.Transaction{makeTx(corepb.Transaction_Contract_TransferContract, transferAny, ts+60_000)}
+			if i == 1 {
+				txs = append(txs, makeTx(corepb.Transaction_Contract_FreezeBalanceContract, freezeAny, ts+60_000))
+			}
+			if i == 2 {
+				txs = append(txs, makeTx(corepb.Transaction_Contract_VoteWitnessContract, voteAny, ts+60_000))
+			}
+			b := types.NewBlockFromPB(&corepb.Block{
+				BlockHeader: &corepb.BlockHeader{
+					RawData: &corepb.BlockHeaderRaw{
+						Number:         i,
+						Timestamp:      ts,
+						ParentHash:     parent.Bytes(),
+						WitnessAddress: witness1.Bytes(),
+					},
+				},
+				Transactions: txs,
+			})
+			blocks = append(blocks, b)
+			parent = b.Hash()
+		}
+		return blocks
+	}
+
+	t.Run("pointer_disjoint_across_sync_fallback", func(t *testing.T) {
+		for _, allowSharedCommit := range []bool{true, false} {
+			name := "shared_commit_maint_fallback"
+			if !allowSharedCommit {
+				name = "non_shared_commit_sync_fallback"
+			}
+			t.Run(name, func(t *testing.T) {
+				bc, genHash := newChain(t)
+				blocks := buildRotatingBlocks(t, genHash)
+
+				exec := newCanonicalRangeExecutor(bc, allowSharedCommit)
+				defer exec.Close()
+				for _, b := range blocks[:6] {
+					if err := exec.Apply(b); err != nil {
+						t.Fatalf("exec.Apply(%d): %v", b.Number(), err)
+					}
+					bc.dynPropsCacheMu.RLock()
+					cached := bc.dynPropsCache
+					bc.dynPropsCacheMu.RUnlock()
+					if exec.lastDynProps != nil && cached == exec.lastDynProps {
+						t.Fatalf("block %d: bc.dynPropsCache aliases executor.lastDynProps (%p)", b.Number(), cached)
+					}
+				}
+				exec.Reset()
+				bc.WaitForCommitSettled()
+				if errPtr := bc.commitErr.Load(); errPtr != nil {
+					t.Fatalf("async commitErr: %v", *errPtr)
+				}
+			})
+		}
+	})
+
+	t.Run("concurrent_buffered_dp_readers_across_maintenance_rotation", func(t *testing.T) {
+		bc, genHash := newChain(t)
+		blocks := buildRotatingBlocks(t, genHash)
+
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						_ = bc.BufferedDPInt64("allow_proto_filter_num")
+						_ = bc.BufferedDPInt64("latest_block_header_number")
+						_ = bc.DynProps()
+					}
+				}
+			}()
+		}
+		err := bc.InsertBlocks(blocks)
+		bc.WaitForCommitSettled()
+		close(stop)
+		wg.Wait()
+		if err != nil {
+			t.Fatalf("InsertBlocks: %v", err)
+		}
+		if errPtr := bc.commitErr.Load(); errPtr != nil {
+			t.Fatalf("async commitErr: %v", *errPtr)
+		}
+		active := bc.ActiveWitnesses()
+		if len(active) < 2 || active[0] != witness2 {
+			t.Fatalf("expected active witness rotation to put witness2 first, got %v", active)
+		}
+	})
+}

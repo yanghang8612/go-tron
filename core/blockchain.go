@@ -2343,6 +2343,16 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 		}
 	}
 
+	publishCopy := dynPropsTransferred || (bc.asyncCommit && !plan.forceSync)
+	publishedDynProps := dynProps
+	if publishCopy {
+		// canonicalRangeExecutor retains plan.finalDynProps (= dynProps) in
+		// e.lastDynProps under async commit (and deferred CommitSnapshot may
+		// still run on return), so publish an independent pooled copy into
+		// dynPropsCache instead of aliasing the mutable range-owned object.
+		publishedDynProps = bc.copyDynPropsForCommit(dynProps)
+	}
+
 	// Promote the buffer layer to the layered stack. Slice 1 introduced the
 	// layered stack; slice 2 adds the flush-at-solidified policy below.
 	if !plan.isForkSwitch {
@@ -2371,7 +2381,11 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	bc.currentBlock.Store(block)
 	bc.lastInsertNano.Store(time.Now().UnixNano())
 
-	bc.storeDynPropsCache(dynProps)
+	if publishCopy {
+		bc.storeReusableDynPropsCache(publishedDynProps)
+	} else {
+		bc.storeDynPropsCache(publishedDynProps)
+	}
 	if !plan.isForkSwitch {
 		bc.endHeadStateTransition()
 	}
