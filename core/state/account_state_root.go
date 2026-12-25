@@ -29,6 +29,9 @@ func (s *StateDB) JournalMark() int {
 // consensus hash input. Replacing its codec would change the account-state root
 // and is therefore intentionally outside the native-storage migration.
 func (s *StateDB) JavaAccountStateRoot(parentRoot tcommon.Hash, mark int) (tcommon.Hash, error) {
+	if err := s.Error(); err != nil {
+		return tcommon.Hash{}, err
+	}
 	originRoot := normalizeJavaAccountRoot(parentRoot)
 	touched := make(map[tcommon.Address]struct{})
 	if mark < 0 {
@@ -39,6 +42,8 @@ func (s *StateDB) JavaAccountStateRoot(parentRoot tcommon.Hash, mark int) (tcomm
 	}
 	for _, entry := range s.journal.entries[mark:] {
 		switch change := entry.(type) {
+		case javaAccountPutChange:
+			touched[change.address] = struct{}{}
 		case accountChange:
 			touched[change.address] = struct{}{}
 		case *accountChange:
@@ -81,12 +86,21 @@ func (s *StateDB) JavaAccountStateRoot(parentRoot tcommon.Hash, mark int) (tcomm
 			return tcommon.Hash{}, err
 		}
 		obj := s.getStateObject(addr)
-		if obj == nil || obj.deleted || obj.selfDestructed {
-			if err := tr.Delete(key); err != nil {
-				return tcommon.Hash{}, err
-			}
+		if err := s.Error(); err != nil {
+			return tcommon.Hash{}, err
+		}
+		if obj == nil {
+			// Match java-tron AccountStore.delete() / AccountStateCallBack:
+			// AccountStateCallBack.deleteAccount() has zero callers in java-tron,
+			// so accountTrie never deletes leaves. Skip nil objects rather than
+			// deleting a leaf that java-tron retains.
 			continue
 		}
+		// Match java-tron AccountStore.delete() / TransactionTrace.deleteContract():
+		// AccountStateCallBack.deleteAccount() has zero callers in java-tron, so
+		// AccountStore.delete() never removes entries from accountTrie. A
+		// self-destructed contract instead retains the AccountStateEntity written
+		// by its final AccountStore.put() (typically balance=0, allowance=0).
 		data, err := proto.Marshal(&corepb.Account{
 			Address:   addr.Bytes(),
 			Balance:   obj.account.Balance(),

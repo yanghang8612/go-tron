@@ -1092,10 +1092,14 @@ func opSelfDestruct(pc *uint64, interpreter *Interpreter, contract *Contract, me
 		if err := interpreter.tvm.addBalanceLikeJava(contract.Address, -balance); err != nil {
 			return nil, err
 		}
+		// RepositoryImpl.addBalance unconditionally marks owner dirty even when
+		// balance == 0, triggering AccountStore.put -> accountTrie refresh.
+		interpreter.tvm.StateDB.MarkJavaAccountStorePut(contract.Address)
 		if interpreter.tvmConfig.TransferTrc10 {
 			if err := interpreter.tvm.addBalanceLikeJava(blackhole, balance); err != nil {
 				return nil, err
 			}
+			interpreter.tvm.StateDB.MarkJavaAccountStorePut(blackhole)
 		}
 		if interpreter.tvmConfig.TransferTrc10 {
 			interpreter.tvm.StateDB.TransferAllTRC10Balance(contract.Address, blackhole)

@@ -438,6 +438,9 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 				if op == REVERT && !in.tvmConfig.TvmResourceOptimization {
 					return ret, &PostRevertTimeoutError{Msg: msg}
 				}
+				if op == REVERT || op == RETURN {
+					return ret, &postTerminalOutOfTimeError{Msg: msg}
+				}
 				return nil, cpuTimeoutError(msg)
 			}
 			if dynamicEnergy {

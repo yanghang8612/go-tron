@@ -87,6 +87,21 @@ type journalChange interface {
 	revert(stateObjects map[tcommon.Address]*stateObject, witnesses map[tcommon.Address]*types.Witness)
 }
 
+// javaAccountPutChange records that java-tron unconditionally invoked
+// AccountStore.put(address) (e.g. via MUtil.transferAllToken,
+// Program.transferDelegatedResourceToInheritor / transferFrozenV2BalanceToInheritor,
+// or TransactionTrace's zero-energy resource-optimization path) without
+// mutating any flat-state Account field. Recording it on the journal ensures
+// JavaAccountStateRoot refreshes the address's accountTrie leaf on commit while
+// automatically discarding it when a reverting sub-call or tx unwinds the
+// journal past this entry.
+type javaAccountPutChange struct {
+	address tcommon.Address
+}
+
+func (javaAccountPutChange) revert(map[tcommon.Address]*stateObject, map[tcommon.Address]*types.Witness) {
+}
+
 type recyclableJournalChange interface {
 	journalChange
 	release()

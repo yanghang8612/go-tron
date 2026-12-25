@@ -23,6 +23,18 @@ type PostRevertTimeoutError struct {
 
 func (e *PostRevertTimeoutError) Error() string { return e.Msg }
 
+// postTerminalOutOfTimeError records a top-level RETURN/REVERT followed by a
+// TX_LAST_OP CPU timeout after Proposal 104 (ALLOW_TVM_RESOURCE_OPTIMIZATION).
+// It unwraps to ErrAlreadyTimeOut (mapping ContractRet to OUT_OF_TIME) while
+// signalling Depth==0 entry frames to retain HReturn in TransactionInfo
+// (matching java-tron VMActuator.java:279-327).
+type postTerminalOutOfTimeError struct {
+	Msg string
+}
+
+func (e *postTerminalOutOfTimeError) Error() string { return e.Msg }
+func (e *postTerminalOutOfTimeError) Unwrap() error { return ErrAlreadyTimeOut }
+
 const (
 	errFreezeV2AfterSelfDestructTimeout = cpuTimeoutError("CPU timeout for FreezeBalanceV2 after SELFDESTRUCT")
 	errSelfDestructedBeneficiaryTimeout = cpuTimeoutError("CPU timeout for SELFDESTRUCT with selfdestructed beneficiary")

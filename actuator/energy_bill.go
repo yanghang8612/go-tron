@@ -44,6 +44,24 @@ func PayEnergyBill(ctx *Context, result *Result) error {
 		result.OriginEnergyUsage = 0
 	}
 	if result.EnergyUsageTotal <= 0 {
+		// Mirror java-tron TransactionTrace.java:258-288: when Stake 2.0
+		// unfreeze delay + Proposal 103 (ALLOW_TVM_RESOURCE_OPTIMIZATION) are
+		// active and a smart-contract transaction succeeded with zero energy,
+		// TransactionTrace explicitly calls accountStore.put(origin) (when
+		// origin != caller) and accountStore.put(caller), which refreshes their
+		// accountTrie leaves via AccountStateCallBack.
+		if ctx != nil && ctx.State != nil && ctx.DynProps != nil &&
+			ctx.DynProps.SupportUnfreezeDelay() &&
+			ctx.DynProps.AllowTvmResourceOptimization() &&
+			contractSucceeded(result) {
+			caller := extractOwnerAddress(ctx)
+			if caller != (common.Address{}) {
+				if origin := resolveContractOriginAddress(ctx); origin != (common.Address{}) && origin != caller {
+					ctx.State.MarkJavaAccountStorePut(origin)
+				}
+				ctx.State.MarkJavaAccountStorePut(caller)
+			}
+		}
 		return nil
 	}
 
@@ -226,6 +244,32 @@ func useEnergyForBill(ctx *Context, addr common.Address, usage int64, success bo
 
 	ctx.State.SetEnergyUsageWindowAndLatestConsumeTime(addr, finalUsage, rawWindow, now, optimized)
 	ctx.State.SetLatestOperationTime(addr, ctx.PrevBlockTime)
+}
+
+func resolveContractOriginAddress(ctx *Context) common.Address {
+	if ctx == nil || ctx.Tx == nil || ctx.State == nil {
+		return common.Address{}
+	}
+	switch ctx.Tx.ContractType() {
+	case corepb.Transaction_Contract_CreateSmartContract:
+		return extractOwnerAddress(ctx)
+	case corepb.Transaction_Contract_TriggerSmartContract:
+		msg, err := ctx.Tx.DecodedContract()
+		if err != nil {
+			return common.Address{}
+		}
+		tsc, ok := msg.(*contractpb.TriggerSmartContract)
+		if !ok {
+			return common.Address{}
+		}
+		contract, ok := ctx.State.ContractRuntime(common.BytesToAddress(tsc.ContractAddress))
+		if !ok {
+			return common.Address{}
+		}
+		return contract.OriginAddress
+	default:
+		return common.Address{}
+	}
 }
 
 // splitOriginCallerUsage decides the (origin, originUsage, callerUsage)

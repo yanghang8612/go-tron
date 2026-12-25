@@ -304,8 +304,11 @@ func TestContractMetaNilThenRevertedWritePreservesDeleteAndClearsRuntime(t *test
 	}
 }
 
-// STATE-15: JavaAccountStateRoot must delete accounts marked by SelfDestruct or DeleteAccount.
-func TestJavaAccountStateRootDeletesSelfDestructAndDeleteAccountJournal(t *testing.T) {
+// JavaAccountStateRoot parity with java-tron AccountStore.delete():
+// java-tron's AccountStateCallBack.deleteAccount() has zero callers; AccountStore.delete()
+// never deletes from accountTrie, so a self-destructed contract retains the AccountStateEntity
+// written by its final AccountStore.put() (balance=0, allowance=0 after transfer-out).
+func TestJavaAccountStateRootRetainsSelfDestructLeafLikeJavaTron(t *testing.T) {
 	for _, mode := range []string{"self_destruct", "delete_account"} {
 		t.Run(mode, func(t *testing.T) {
 			s := newTestStateDB(t)
@@ -326,8 +329,14 @@ func TestJavaAccountStateRootDeletesSelfDestructAndDeleteAccountJournal(t *testi
 			}
 
 			mark1 := s.JournalMark()
+			// Drain balance like Program.suicide() before deletion.
+			if err := s.SubBalance(gone, 50); err != nil {
+				t.Fatal(err)
+			}
+			s.AddBalance(keep, 50)
 			if mode == "self_destruct" {
 				s.SelfDestruct(gone)
+				s.FinalizeTransaction()
 			} else {
 				s.DeleteAccount(gone)
 			}
@@ -336,19 +345,85 @@ func TestJavaAccountStateRootDeletesSelfDestructAndDeleteAccountJournal(t *testi
 				t.Fatalf("JavaAccountStateRoot block 2: %v", err)
 			}
 
-			// Reference trie where gone never existed.
+			// Reference trie where gone retains its final balance=0, allowance=0 leaf
+			// (matching java-tron AccountStore.put + AccountStore.delete without trie.delete).
 			ref := newTestStateDB(t)
 			refMark := ref.JournalMark()
 			ref.CreateAccount(keep, corepb.AccountType_Normal)
-			ref.AddBalance(keep, 100)
+			ref.AddBalance(keep, 150)
+			ref.CreateAccount(gone, corepb.AccountType_Contract)
 			wantRoot, err := ref.JavaAccountStateRoot(tcommon.Hash{}, refMark)
 			if err != nil {
 				t.Fatalf("reference JavaAccountStateRoot: %v", err)
 			}
 			if root2 != wantRoot {
-				t.Fatalf("%s root=%s, want %s (deleted account not removed from trie)", mode, root2.Hex(), wantRoot.Hex())
+				t.Fatalf("%s root=%s, want %s (java-tron retains final AccountStateEntity leaf on delete)", mode, root2.Hex(), wantRoot.Hex())
 			}
 		})
+	}
+}
+
+// TestJavaAccountStateRootUnconditionalPutTouch verifies that MarkJavaAccountStorePut
+// (and TransferAllTRC10Balance on an empty asset map) refreshes accountTrie leaves
+// identically to java-tron's unconditional AccountStore.put, and discards the touch
+// when its enclosing snapshot reverts.
+func TestJavaAccountStateRootUnconditionalPutTouch(t *testing.T) {
+	s := newTestStateDB(t)
+	contract := testAddr(0xc1)
+	sr := testAddr(0xc2)
+
+	// Create contract and SR without putting SR's later allowance into accountTrie.
+	mark0 := s.JournalMark()
+	s.CreateAccount(contract, corepb.AccountType_Contract)
+	s.CreateAccount(sr, corepb.AccountType_Normal)
+	root1, err := s.JavaAccountStateRoot(tcommon.Hash{}, mark0)
+	if err != nil {
+		t.Fatalf("JavaAccountStateRoot block 1: %v", err)
+	}
+	if _, err := s.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate out-of-tx block reward updating SR allowance outside JournalMark.
+	s.AddAllowance(sr, 16_000_000)
+
+	// Reverted touch must NOT leak into JavaAccountStateRoot.
+	markRev := s.JournalMark()
+	snap := s.Snapshot()
+	s.TransferAllTRC10Balance(contract, sr) // empty TRC10 map
+	s.RevertToSnapshot(snap)
+	rootRev, err := s.JavaAccountStateRoot(root1, markRev)
+	if err != nil {
+		t.Fatalf("JavaAccountStateRoot reverted: %v", err)
+	}
+	if rootRev != root1 {
+		t.Fatalf("reverted TransferAllTRC10Balance changed accountStateRoot: got %s want %s", rootRev.Hex(), root1.Hex())
+	}
+
+	// Committed empty TransferAllTRC10Balance MUST refresh both contract and SR leaves
+	// (picking up SR's updated allowance, matching MUtil.java:39-40).
+	markCommit := s.JournalMark()
+	s.TransferAllTRC10Balance(contract, sr)
+	rootCommit, err := s.JavaAccountStateRoot(root1, markCommit)
+	if err != nil {
+		t.Fatalf("JavaAccountStateRoot committed: %v", err)
+	}
+	if rootCommit == root1 {
+		t.Fatalf("empty TransferAllTRC10Balance failed to refresh SR leaf in accountStateRoot")
+	}
+
+	// Verify exact match against reference trie containing SR's allowance=16_000_000.
+	ref := newTestStateDB(t)
+	refMark := ref.JournalMark()
+	ref.CreateAccount(contract, corepb.AccountType_Contract)
+	ref.CreateAccount(sr, corepb.AccountType_Normal)
+	ref.AddAllowance(sr, 16_000_000)
+	wantRoot, err := ref.JavaAccountStateRoot(tcommon.Hash{}, refMark)
+	if err != nil {
+		t.Fatalf("reference JavaAccountStateRoot: %v", err)
+	}
+	if rootCommit != wantRoot {
+		t.Fatalf("accountStateRoot=%s, want %s", rootCommit.Hex(), wantRoot.Hex())
 	}
 }
 

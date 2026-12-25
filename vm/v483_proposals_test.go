@@ -2,8 +2,10 @@ package vm
 
 import (
 	"bytes"
+	"errors"
 	"math/big"
 	"testing"
+	"time"
 
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
@@ -218,7 +220,63 @@ func TestV483_Proposal104SelfdestructFrozenV2WeightAndVoteWitnessAndCreateRevert
 		t.Fatalf("post-104 nested CREATE REVERT(0xEF) = (ret=%x, left=%d, err=%v), want (ef01, >0, ErrExecutionReverted)",
 			retPost, leftPost, errPost)
 	}
+
+	// 4. Post-104 TX_LAST_OP REVERT timeout preserves HReturn while mapping to ErrAlreadyTimeOut,
+	//    and empty initcode nested CREATE does not trigger spurious post-runContract timeout.
+	tvmTimeout, sdbTimeout, _ := newNonceTVM(t, TVMConfig{
+		Constantinople:          true,
+		London:                  true,
+		EnergyAdjustment:        true,
+		TvmResourceOptimization: true,
+		Deadline:                time.Now().Add(-time.Second),
+	})
+	callerTO := nonceAddr(0x66)
+	calleeTO := nonceAddr(0x67)
+	sdbTimeout.CreateAccount(callerTO, corepb.AccountType_Normal)
+	sdbTimeout.CreateAccount(calleeTO, corepb.AccountType_Contract)
+	sdbTimeout.SetCode(calleeTO, initCode) // returns REVERT(0xEF01)
+	// Empty initcode nested CREATE with expired deadline must NOT throw CPU timeout.
+	tvmTimeout.Depth = 1
+	_, _, _, errEmpty := tvmTimeout.Create(callerTO, nil, 50_000, 0)
+	if errors.Is(errEmpty, ErrAlreadyTimeOut) {
+		t.Fatalf("empty initcode nested CREATE triggered spurious timeout: %v", errEmpty)
+	}
+	// Top-level REVERT hitting TX_LAST_OP timeout preserves HReturn (via postTerminalOutOfTimeError).
+	tvmLastOp, sdbLastOp, _ := newNonceTVM(t, TVMConfig{
+		Constantinople:          true,
+		London:                  true,
+		EnergyAdjustment:        true,
+		TvmResourceOptimization: true,
+		Deadline:                time.Now().Add(5 * time.Millisecond),
+		Tracer:                  &expireOnOpTracer{target: REVERT, sleep: 10 * time.Millisecond},
+	})
+	sdbLastOp.CreateAccount(callerTO, corepb.AccountType_Normal)
+	sdbLastOp.CreateAccount(calleeTO, corepb.AccountType_Contract)
+	sdbLastOp.SetCode(calleeTO, initCode) // PUSH2 0xEF01, PUSH1 0, MSTORE, PUSH1 2, PUSH1 30, REVERT
+	retLastOp, leftLastOp, errLastOp := tvmLastOp.Call(callerTO, calleeTO, nil, 50_000, 0)
+	if !errors.Is(errLastOp, ErrAlreadyTimeOut) || leftLastOp != 0 || !bytes.Equal(retLastOp, []byte{0xef, 0x01}) {
+		t.Fatalf("post-104 TX_LAST_OP REVERT = (ret=%x, left=%d, err=%v), want (ef01, 0, ErrAlreadyTimeOut)", retLastOp, leftLastOp, errLastOp)
+	}
 }
+
+type expireOnOpTracer struct {
+	target OpCode
+	sleep  time.Duration
+}
+
+func (e *expireOnOpTracer) CaptureStart(from, to tcommon.Address, create bool, input []byte, energy uint64, value int64) {
+}
+func (e *expireOnOpTracer) CaptureEnter(typ OpCode, from, to tcommon.Address, input []byte, energy uint64, value int64) {
+}
+func (e *expireOnOpTracer) CaptureExit(output []byte, energyUsed uint64, err error) {}
+func (e *expireOnOpTracer) CaptureState(pc uint64, op OpCode, energy, cost uint64, scope *ScopeContext, rData []byte, depth int, err error) {
+	if op == e.target {
+		time.Sleep(e.sleep)
+	}
+}
+func (e *expireOnOpTracer) CaptureFault(pc uint64, op OpCode, energy, cost uint64, scope *ScopeContext, depth int, err error) {
+}
+func (e *expireOnOpTracer) CaptureEnd(output []byte, energyUsed uint64, err error) {}
 
 func callUnfreeze(t *testing.T, tvm *TVM, caller, receiver tcommon.Address, resType uint64) (uint64, error) {
 	t.Helper()

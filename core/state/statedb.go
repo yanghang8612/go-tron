@@ -5175,6 +5175,23 @@ func (s *StateDB) SubTRC10Balance(addr tcommon.Address, tokenID int64, amount in
 	return nil
 }
 
+// MarkJavaAccountStorePut records that java-tron unconditionally invoked
+// AccountStore.put(addr) without necessarily modifying any flat-state Account
+// field (e.g. MUtil.transferAllToken on an empty asset map, SELFDESTRUCT
+// freeze/freezeV2 inheritor updates, or TransactionTrace's Proposal 103
+// zero-energy origin/caller put). The journal entry ensures
+// JavaAccountStateRoot refreshes addr's accountTrie leaf on commit while
+// rolling back automatically if the enclosing VM frame or transaction reverts.
+func (s *StateDB) MarkJavaAccountStorePut(addr tcommon.Address) {
+	if addr == (tcommon.Address{}) {
+		return
+	}
+	if s.getStateObject(addr) == nil {
+		return
+	}
+	s.journal.append(javaAccountPutChange{address: addr})
+}
+
 // TransferAllTRC10Balance moves every AssetV2 token balance from one account
 // to another, leaving explicit zero entries on the source account. This
 // mirrors java-tron MUtil.transferAllToken, used by SELFDESTRUCT.
@@ -5200,6 +5217,12 @@ func (s *StateDB) TransferAllTRC10Balance(from, to tcommon.Address) {
 		s.setTRC10BalanceKey(to, kvdomains.AccountAssetV2, key, toAmount+amount)
 		s.setTRC10BalanceKey(from, kvdomains.AccountAssetV2, key, 0)
 	}
+	// MUtil.transferAllToken (MUtil.java:39-40) unconditionally calls
+	// deposit.putAccountValue(fromAddress, ...) and putAccountValue(toAddress, ...)
+	// even when fromAccountCap.getAssetMapV2() is empty, which triggers
+	// AccountStore.put -> AccountStateCallBack -> accountTrie updates for both.
+	s.MarkJavaAccountStorePut(from)
+	s.MarkJavaAccountStorePut(to)
 }
 
 // IsFrozenClaimed returns whether frozen_supply entry at index has been claimed.

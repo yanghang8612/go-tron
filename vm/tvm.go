@@ -696,9 +696,15 @@ func (tvm *TVM) transferDelegatedResourceToInheritor(owner, inheritor tcommon.Ad
 	if err := tvm.addBalanceLikeJava(inheritor, frozenBalanceForBandwidth+frozenBalanceForEnergy); err != nil {
 		return err
 	}
+	// Program.transferDelegatedResourceToInheritor (Program.java:688-693)
+	// unconditionally calls repo.addBalance(inheritorAddr, inheritedBalance)
+	// (putting inheritor even when 0) and under SelfdestructRestrict calls
+	// repo.updateAccount(ownerAddr, ownerCapsule).
+	tvm.StateDB.MarkJavaAccountStorePut(inheritor)
 
 	if tvm.cfg.SelfdestructRestrict {
 		tvm.StateDB.ClearV1Freeze(owner)
+		tvm.StateDB.MarkJavaAccountStorePut(owner)
 	}
 	return nil
 }
@@ -778,6 +784,11 @@ func (tvm *TVM) transferFrozenV2BalanceToInheritor(owner, inheritor tcommon.Addr
 
 	// 4. clearOwnerFreezeV2: zero the owner's V2 freeze/usage/window/unfreeze.
 	tvm.StateDB.ClearV2Freeze(owner)
+	// Program.transferFrozenV2BalanceToInheritor (Program.java:778-779)
+	// unconditionally invokes repo.updateAccount(owner) and
+	// repo.updateAccount(inheritor), refreshing both leaves in accountTrie.
+	tvm.StateDB.MarkJavaAccountStorePut(owner)
+	tvm.StateDB.MarkJavaAccountStorePut(inheritor)
 	if hasWeightsBefore {
 		weightsAfter := tvm.frozenV2WeightsPair(owner, inheritor)
 		if d := weightsAfter[0] - weightsBefore[0]; d != 0 {
@@ -1061,13 +1072,21 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 	contract.SetCode(contractAddr, code)
 
 	penaltySnap := tvm.EnergyPenaltyTotal
-	ret, err := tvm.runContract(contract)
-	if internal && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
-		opName := "create"
-		if isCreate2 {
-			opName = "create2"
+	var (
+		ret []byte
+		err error
+	)
+	// Match java-tron Program.java:1049-1064: only invoke VM.play and the
+	// post-call CPU deadline check when initcode is non-empty.
+	if !internal || len(code) > 0 {
+		ret, err = tvm.runContract(contract)
+		if internal && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
+			opName := "create"
+			if isCreate2 {
+				opName = "create2"
+			}
+			err = cpuTimeoutError("CPU timeout for '" + opName + "' operation executing")
 		}
-		err = cpuTimeoutError("CPU timeout for '" + opName + "' operation executing")
 	}
 	// java-tron before ALLOW_MULTI_SIGN stored even an empty constructor return
 	// through DepositImpl.saveCode. Value(byte[], type) left Value.type nil for
@@ -1108,7 +1127,8 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 			return ret, tcommon.Address{}, contract.Energy, err
 		}
 		var prt *PostRevertTimeoutError
-		if errors.As(err, &prt) {
+		var ptot *postTerminalOutOfTimeError
+		if errors.As(err, &prt) || errors.As(err, &ptot) {
 			return ret, tcommon.Address{}, 0, err
 		}
 		return nil, tcommon.Address{}, 0, err
@@ -1332,7 +1352,7 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 
 	penaltySnap := tvm.EnergyPenaltyTotal
 	ret, err := tvm.runContract(contract)
-	if tvm.Depth > 0 && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
+	if tvm.Depth > 0 && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
 		err = cpuTimeoutError("CPU timeout for 'CALL' operation executing")
 	}
 
@@ -1357,7 +1377,8 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 		}
 		if tvm.Depth == 0 {
 			var prt *PostRevertTimeoutError
-			if errors.As(err, &prt) {
+			var ptot *postTerminalOutOfTimeError
+			if errors.As(err, &prt) || errors.As(err, &ptot) {
 				return ret, 0, err
 			}
 			return nil, 0, err
@@ -1528,7 +1549,7 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 
 	penaltySnap := tvm.EnergyPenaltyTotal
 	ret, err := tvm.runContract(contract)
-	if tvm.Depth > 0 && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
+	if tvm.Depth > 0 && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
 		err = cpuTimeoutError("CPU timeout for 'CALLTOKEN' operation executing")
 	}
 
@@ -1559,7 +1580,8 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 		}
 		if tvm.Depth == 0 {
 			var prt *PostRevertTimeoutError
-			if errors.As(err, &prt) {
+			var ptot *postTerminalOutOfTimeError
+			if errors.As(err, &prt) || errors.As(err, &ptot) {
 				return ret, 0, err
 			}
 			return nil, 0, err
@@ -1638,7 +1660,7 @@ func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy ui
 
 	penaltySnap := tvm.EnergyPenaltyTotal
 	ret, err := tvm.runContract(contract)
-	if tvm.Depth > 0 && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
+	if tvm.Depth > 0 && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
 		err = cpuTimeoutError("CPU timeout for 'STATICCALL' operation executing")
 	}
 
@@ -1654,6 +1676,11 @@ func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy ui
 	if err != nil && err != ErrExecutionReverted {
 		tvm.unwindFrameFailure(err, logSnap, internalTxSnap, internalTx != nil, penaltySnap)
 		if tvm.Depth == 0 {
+			var prt *PostRevertTimeoutError
+			var ptot *postTerminalOutOfTimeError
+			if errors.As(err, &prt) || errors.As(err, &ptot) {
+				return ret, 0, err
+			}
 			return nil, 0, err
 		}
 		return nil, 0, childCallFailure(err)
@@ -1749,7 +1776,7 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 
 	penaltySnap := tvm.EnergyPenaltyTotal
 	ret, err := tvm.runContract(contract)
-	if tvm.Depth > 0 && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
+	if tvm.Depth > 0 && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
 		err = cpuTimeoutError("CPU timeout for '" + opNameForError(op) + "' operation executing")
 	}
 
@@ -1808,6 +1835,24 @@ func (tvm *TVM) unwindFrameFailure(err error, logSnap, internalTxSnap int, hadOw
 			tvm.InternalTransactions = tvm.InternalTransactions[:internalTxSnap+1]
 		}
 		if tvm.Depth > 0 {
+			tvm.RevertLogs(logSnap)
+		}
+	case errors.Is(err, ErrAlreadyTimeOut):
+		// Mirror java-tron Program.java:1049-1064, 1275-1315: an escaping
+		// OutOfTimeException skips parent result.merge(childResult), discarding
+		// unmerged child penalties, child internal transactions (preserving
+		// this frame's own internal transaction), and child logs.
+		if tvm.Depth > 0 {
+			tvm.EnergyPenaltyTotal = penaltySnap
+			keep := internalTxSnap
+			if hadOwnInternalTx {
+				keep++
+			}
+			if len(tvm.InternalTransactions) > keep {
+				tvm.InternalTransactions = tvm.InternalTransactions[:keep]
+			}
+			tvm.RevertLogs(logSnap)
+		} else {
 			tvm.RevertLogs(logSnap)
 		}
 	case errors.Is(err, ErrPrecompileJVMOOM):
