@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"sync"
@@ -724,4 +725,330 @@ func PublishCallTraceSegments(dir string, newIndexRefs, newRoutingRefs []Segment
 		return nil, err
 	}
 	return &next, nil
+}
+
+// ReclaimRetiredCallTracesResult summarizes one inline reclamation pass of
+// obsolete CallTraces (.cti / .ctr) files from manifest.Retired.
+type ReclaimRetiredCallTracesResult struct {
+	FilesDeleted   int
+	FilesMissing   int
+	BytesDeleted   uint64
+	RetiredTrimmed int
+	Deferred       bool
+}
+
+// ManifestHasRetiredCallTraces reports whether manifest.Retired contains any
+// CallTraces (.cti or .ctr) segment refs awaiting reclamation.
+func ManifestHasRetiredCallTraces(manifest *Manifest) bool {
+	if manifest == nil {
+		return false
+	}
+	for _, ref := range manifest.Retired {
+		if ref.normalizedDataset() == SegmentDatasetCallTraces &&
+			(ref.Kind == SegmentCallTraceIndex || ref.Kind == SegmentCallTraceRouting) {
+			return true
+		}
+	}
+	return false
+}
+
+// ReclaimRetiredCallTraceSegments verifies active CallTraces replacements,
+// safely evicts and unlinks obsolete retired .cti/.ctr files under reader-lease
+// and published-catalog protection, fsyncs containing directories, and trims
+// confirmed-absent CallTraces entries from manifest.Retired.
+//
+// Unlike global RetiredPrune (which is deferred during bulk sync), this scoped
+// reclaimer runs inline after CallTraces power-of-2 compaction so multi-level
+// merges (1->2->4->8->16) do not retain 5x obsolete .cti bytes on disk during
+// a 0->HEAD archive sync.
+func ReclaimRetiredCallTraceSegments(ctx context.Context, dir string) (*ReclaimRetiredCallTracesResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	res := &ReclaimRetiredCallTracesResult{}
+	if dir == "" {
+		return res, nil
+	}
+
+	probeRelease, ok := tryHistoryRetirement()
+	if !ok {
+		res.Deferred = true
+		return res, nil
+	}
+	probeRelease()
+
+	canonRoot, err := resolveSnapshotRootStrict(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return res, nil
+		}
+		return res, err
+	}
+	rootInfo, rootErr := os.Lstat(canonRoot)
+	if rootErr != nil {
+		if os.IsNotExist(rootErr) {
+			return res, nil
+		}
+		return res, rootErr
+	}
+	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
+		return res, fmt.Errorf("snapshots: snapshot root %q is not a physical directory", canonRoot)
+	}
+	if hasPendingSnapshotBuild(canonRoot) {
+		res.Deferred = true
+		return res, nil
+	}
+
+	snapshotManifest, manifestDigest, _, err := readManifestSnapshotStrict(canonRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return res, nil
+		}
+		if errors.Is(err, errManifestSnapshotChanged) {
+			res.Deferred = true
+			return res, nil
+		}
+		return res, err
+	}
+
+	activePaths := make(map[string]struct{}, len(snapshotManifest.Segments))
+	for _, ref := range snapshotManifest.Segments {
+		activePaths[ref.Path] = struct{}{}
+	}
+	seen := make(map[string]struct{})
+	var retiredCT []SegmentRef
+	var retiredIndexes []SegmentRef
+	for _, ref := range snapshotManifest.Retired {
+		if ref.normalizedDataset() != SegmentDatasetCallTraces ||
+			(ref.Kind != SegmentCallTraceIndex && ref.Kind != SegmentCallTraceRouting) {
+			continue
+		}
+		if _, isActive := activePaths[ref.Path]; isActive {
+			continue
+		}
+		if _, dup := seen[ref.Path]; dup {
+			continue
+		}
+		seen[ref.Path] = struct{}{}
+		retiredCT = append(retiredCT, ref)
+		if ref.Kind == SegmentCallTraceIndex {
+			retiredIndexes = append(retiredIndexes, ref)
+		}
+	}
+	if len(retiredCT) == 0 {
+		return res, nil
+	}
+
+	// Fail-closed coverage gate: never delete retired .cti files unless active
+	// .cti segments completely cover their block ranges.
+	if len(retiredIndexes) > 0 && !TxRangesCoverAll(retiredIndexes, snapshotManifest.CallTraceIndexSegments()) {
+		res.Deferred = true
+		return res, nil
+	}
+
+	// Destructive deletion gate: authenticate overlapping active .cti/.ctr
+	// replacements from disk before unlinking any retired file.
+	if err := VerifyActiveCallTracesForRetiredContext(ctx, canonRoot, snapshotManifest, retiredCT); err != nil {
+		return res, err
+	}
+
+	// Phase 1 (outside exclusive locks): build active & published-catalog
+	// protection index.
+	prot, stale, err := prepareRetirementProtection(canonRoot, retirementPrepareOptions{
+		wantPathsByBase: true,
+		operation:       "call-trace retired reclaim",
+	})
+	if err != nil {
+		return res, err
+	}
+	if stale || prot.batchSnap.prodRawDigest != manifestDigest {
+		res.Deferred = true
+		return res, nil
+	}
+
+	// Phase 2: acquire reader retirement gate + manifestPublicationMu, verify
+	// durability & protection bindings, evict caches, unlink obsolete files,
+	// fsync containing dirs, and trim confirmed-absent entries from manifest.Retired.
+	release, ok := tryHistoryRetirement()
+	if !ok {
+		res.Deferred = true
+		return res, nil
+	}
+	defer release()
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+
+	if curCanon, rErr := resolveSnapshotRootStrict(dir); rErr != nil || curCanon != canonRoot {
+		res.Deferred = true
+		return res, nil
+	}
+	if curRoot, rErr := os.Lstat(canonRoot); rErr != nil || !curRoot.IsDir() || curRoot.Mode()&os.ModeSymlink != 0 || !os.SameFile(rootInfo, curRoot) {
+		res.Deferred = true
+		return res, nil
+	}
+	if hasPendingSnapshotBuild(canonRoot) {
+		res.Deferred = true
+		return res, nil
+	}
+	if err := syncSnapshotDir(canonRoot); err != nil {
+		return res, err
+	}
+	if err := syncPublishedSnapshotManifestsDir(canonRoot); err != nil {
+		return res, fmt.Errorf("snapshots: sync published manifests before call-trace reclaim: %w", err)
+	}
+	if valid, needFallback := verifyRetirementProtectionValidLocked(canonRoot, prot); !valid {
+		if !needFallback {
+			res.Deferred = true
+			return res, nil
+		}
+		fallbackProt, fallbackStale, fallbackErr := prepareRetirementProtection(canonRoot, retirementPrepareOptions{
+			wantPathsByBase: true,
+			operation:       "call-trace retired reclaim",
+		})
+		if fallbackErr != nil {
+			return res, fallbackErr
+		}
+		if fallbackStale || fallbackProt.batchSnap.prodRawDigest != manifestDigest {
+			res.Deferred = true
+			return res, nil
+		}
+		prot = fallbackProt
+	}
+
+	deletedDirs := make(map[string]struct{})
+	gonePhysByRel := make(map[string]string, len(retiredCT))
+
+	for _, ref := range retiredCT {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		if _, activeNow := prot.liveActive[ref.Path]; activeNow {
+			continue
+		}
+		if _, pub := prot.publishedActive[ref.Path]; pub {
+			continue
+		}
+		normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
+		if pathErr != nil {
+			return res, fmt.Errorf("snapshots: validate retired call-trace %q: %w", ref.Path, pathErr)
+		}
+		if _, activeNow := prot.liveActivePhys[physPath]; activeNow {
+			continue
+		}
+		if _, pub := prot.publishedActivePhys[physPath]; pub {
+			continue
+		}
+		endDelete, canDelete := beginPendingOutputDelete(canonRoot, normRel)
+		if !canDelete {
+			res.Deferred = true
+			continue
+		}
+		err := func() error {
+			defer endDelete()
+			finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
+			defer finishEvict()
+
+			info, statErr := os.Lstat(physPath)
+			if os.IsNotExist(statErr) {
+				res.FilesMissing++
+				gonePhysByRel[ref.Path] = physPath
+				return nil
+			}
+			if statErr != nil {
+				return statErr
+			}
+			if !info.Mode().IsRegular() {
+				res.Deferred = true
+				return nil
+			}
+			base := protectedManifestBaseKey(normRel)
+			if fileInfoMatchesAny(info, prot.liveActiveByBase[base]) ||
+				fileInfoMatchesAny(info, prot.publishedActiveByBase[base]) {
+				return nil
+			}
+			if err := os.Remove(physPath); err != nil {
+				if os.IsNotExist(err) {
+					res.FilesMissing++
+					gonePhysByRel[ref.Path] = physPath
+					return nil
+				}
+				return fmt.Errorf("snapshots: remove retired call-trace %q: %w", ref.Path, err)
+			}
+			res.FilesDeleted++
+			res.BytesDeleted += uint64(info.Size())
+			gonePhysByRel[ref.Path] = physPath
+			deletedDirs[filepath.Clean(filepath.Dir(physPath))] = struct{}{}
+			return nil
+		}()
+		if err != nil {
+			return res, err
+		}
+	}
+
+	if len(gonePhysByRel) == 0 {
+		return res, nil
+	}
+	sortedDirs := make([]string, 0, len(deletedDirs))
+	for d := range deletedDirs {
+		sortedDirs = append(sortedDirs, d)
+	}
+	sort.Strings(sortedDirs)
+	for _, d := range sortedDirs {
+		if err := syncSnapshotDir(d); err != nil {
+			return res, fmt.Errorf("snapshots: sync call-trace dir %q after reclaim: %w", d, err)
+		}
+	}
+
+	// Confirm every candidate is durably absent before trimming manifest.Retired.
+	confirmedGone := make(map[string]struct{}, len(gonePhysByRel))
+	for rel, physPath := range gonePhysByRel {
+		if _, statErr := os.Lstat(physPath); os.IsNotExist(statErr) {
+			confirmedGone[rel] = struct{}{}
+		}
+	}
+	if len(confirmedGone) == 0 {
+		return res, nil
+	}
+
+	guard, err := captureManifestRootBindingGuard(dir)
+	if err != nil {
+		return res, err
+	}
+	current, err := loadProductionManifestReadOnly(guard.canonRoot)
+	if err != nil {
+		return res, err
+	}
+	curActive := make(map[string]struct{}, len(current.Segments))
+	for _, ref := range current.Segments {
+		curActive[ref.Path] = struct{}{}
+	}
+	keptRetired := make([]SegmentRef, 0, len(current.Retired))
+	trimmed := 0
+	for _, ref := range current.Retired {
+		if ref.normalizedDataset() == SegmentDatasetCallTraces &&
+			(ref.Kind == SegmentCallTraceIndex || ref.Kind == SegmentCallTraceRouting) {
+			if _, isActive := curActive[ref.Path]; !isActive {
+				if _, gone := confirmedGone[ref.Path]; gone {
+					trimmed++
+					continue
+				}
+			}
+		}
+		keptRetired = append(keptRetired, ref)
+	}
+	if trimmed == 0 {
+		return res, nil
+	}
+	next := cloneManifest(current)
+	next.Generation++
+	next.PublishedUnix = time.Now().Unix()
+	next.Retired = keptRetired
+	if err := publishManifestLockedWithGuard(dir, next, guard); err != nil {
+		return res, err
+	}
+	res.RetiredTrimmed = trimmed
+	return res, nil
 }

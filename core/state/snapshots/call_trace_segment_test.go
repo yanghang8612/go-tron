@@ -215,18 +215,32 @@ func TestCallTraceColdSegment3TierBigChunkRoutingAndMerge(t *testing.T) {
 		t.Fatalf("merged FindColdContractCreation = %+v found=%v err=%v", createHit2, found2, err)
 	}
 
-	// 6. Verify scoped retired CallTraces verifier + PruneRetiredSegmentFiles unlinks retired .cti/.ctr cleanly.
-	pruneRes, err := PruneRetiredSegmentFilesContextWithVerifier(context.Background(), dir, func(ctx context.Context, d string, m *Manifest) error {
-		return VerifyActiveCallTracesForRetiredContext(ctx, d, m, m.Retired)
-	})
+	// 6. Verify inline ReclaimRetiredCallTraceSegments verifies active replacements,
+	// unlinks retired .cti/.ctr files, AND trims manifest.Retired atomically.
+	mBeforeReclaim, err := LoadManifest(dir)
+	if err != nil || !ManifestHasRetiredCallTraces(mBeforeReclaim) {
+		t.Fatalf("expected retired CallTraces before reclaim: err=%v retired=%d", err, len(mBeforeReclaim.Retired))
+	}
+	reclaimRes, err := ReclaimRetiredCallTraceSegments(context.Background(), dir)
 	if err != nil {
-		t.Fatalf("PruneRetiredSegmentFilesContextWithVerifier: %v", err)
+		t.Fatalf("ReclaimRetiredCallTraceSegments: %v", err)
 	}
-	if pruneRes.FilesDeleted != 3 {
-		t.Fatalf("expected 3 retired files deleted (2 .cti + 1 .ctr), got %+v", pruneRes)
+	if reclaimRes.FilesDeleted != 3 || reclaimRes.RetiredTrimmed != 3 || reclaimRes.BytesDeleted == 0 || reclaimRes.Deferred {
+		t.Fatalf("unexpected ReclaimRetiredCallTraceSegments result: %+v", reclaimRes)
 	}
-	if !ManifestCallTraceRoutingUpToDate(dir, func() *Manifest { m, _ := LoadManifest(dir); return m }()) {
+	mAfterReclaim, err := LoadManifest(dir)
+	if err != nil {
+		t.Fatalf("LoadManifest after reclaim: %v", err)
+	}
+	if ManifestHasRetiredCallTraces(mAfterReclaim) || len(mAfterReclaim.Retired) != 0 {
+		t.Fatalf("expected manifest.Retired trimmed to 0, got %+v", mAfterReclaim.Retired)
+	}
+	if !ManifestCallTraceRoutingUpToDate(dir, mAfterReclaim) {
 		t.Fatal("expected ManifestCallTraceRoutingUpToDate=true after merge+routing publish")
+	}
+	// Active merged segment must still be readable after reclaiming obsolete files.
+	if hit, found, err := mgr.FindColdContractCreation(context.Background(), createdAddr); err != nil || !found || hit.BlockNum != 12 {
+		t.Fatalf("active lookup after reclaim failed: hit=%+v found=%v err=%v", hit, found, err)
 	}
 
 	// 7. Verify BuildCallTraceSegmentFromRawDB streaming ETL path matches exact hits.

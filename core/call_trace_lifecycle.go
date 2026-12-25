@@ -67,12 +67,15 @@ func (bc *BlockChain) resolveCallTraceBlockHash(blockNum uint64) (tcommon.Hash, 
 
 // CallTraceMaintenanceStats summarizes one CallTraceMaintenancePass run.
 type CallTraceMaintenanceStats struct {
-	HotIndexedBlocks   uint64
-	ColdSegmentsBuilt  int
-	ColdSegmentsMerged int
-	RoutingRebuilt     bool
-	HotEpochsPruned    int
-	MoreColdPending    bool
+	HotIndexedBlocks    uint64
+	ColdSegmentsBuilt   int
+	ColdSegmentsMerged  int
+	RoutingRebuilt      bool
+	HotEpochsPruned     int
+	RetiredFilesDeleted int
+	RetiredBytesDeleted uint64
+	RetiredTrimmed      int
+	MoreColdPending     bool
 }
 
 // CallTraceMaintenanceOptions controls sync-time vs steady-state behavior for
@@ -288,6 +291,20 @@ func CallTraceMaintenancePassWithOptions(ctx context.Context, bc *BlockChain, sn
 					}
 				}
 			}
+
+			// Reclaim obsolete retired CallTraces (.cti / .ctr) files inline
+			// after verifying their active compacted replacements so multi-step
+			// power-of-2 merges do not retain 5x disk space while syncing.
+			if snapshots.ManifestHasRetiredCallTraces(manifest) {
+				reclaimRes, rerr := snapshots.ReclaimRetiredCallTraceSegments(ctx, snapshotDir)
+				if rerr != nil {
+					callTraceLog.Warn("CallTraces retired segment reclaim failed", "err", rerr)
+				} else if reclaimRes != nil {
+					stats.RetiredFilesDeleted = reclaimRes.FilesDeleted
+					stats.RetiredBytesDeleted = reclaimRes.BytesDeleted
+					stats.RetiredTrimmed = reclaimRes.RetiredTrimmed
+				}
+			}
 		}
 	}
 
@@ -425,7 +442,7 @@ func (l *CallTraceLifecycle) loop() {
 			callTraceLog.Warn("CallTraces maintenance pass failed", "err", err)
 			continue
 		}
-		if stats.HotIndexedBlocks > 0 || stats.ColdSegmentsBuilt > 0 || stats.ColdSegmentsMerged > 0 || stats.RoutingRebuilt || stats.HotEpochsPruned > 0 {
+		if stats.HotIndexedBlocks > 0 || stats.ColdSegmentsBuilt > 0 || stats.ColdSegmentsMerged > 0 || stats.RoutingRebuilt || stats.HotEpochsPruned > 0 || stats.RetiredFilesDeleted > 0 || stats.RetiredTrimmed > 0 {
 			callTraceLog.Info("CallTraces maintenance pass completed",
 				"syncing", syncing,
 				"hotIndexedBlocks", stats.HotIndexedBlocks,
@@ -433,6 +450,9 @@ func (l *CallTraceLifecycle) loop() {
 				"coldMerged", stats.ColdSegmentsMerged,
 				"routingRebuilt", stats.RoutingRebuilt,
 				"hotEpochsPruned", stats.HotEpochsPruned,
+				"retiredDeleted", stats.RetiredFilesDeleted,
+				"retiredBytes", gtronlog.Bytes(stats.RetiredBytesDeleted),
+				"retiredTrimmed", stats.RetiredTrimmed,
 				"moreColdPending", stats.MoreColdPending)
 		}
 		if stats.MoreColdPending && l.ctx.Err() == nil {
