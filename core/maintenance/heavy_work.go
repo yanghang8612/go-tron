@@ -31,6 +31,8 @@ type HeavyWorkGate struct {
 	rejectedHeld        atomic.Uint64
 	rejectedCooldown    atomic.Uint64
 	rejectedAdmission   atomic.Uint64
+	rejectedForeground  atomic.Uint64
+	priorityFence       atomic.Pointer[BlockInsertPriorityFence]
 }
 
 type heavyWorkAdmission struct {
@@ -79,12 +81,14 @@ func NewHeavyWorkGateWithCooldownAfter(cooldown, cooldownAfter time.Duration) *H
 	if cooldownAfter < 0 {
 		cooldownAfter = 0
 	}
-	return &HeavyWorkGate{
+	g := &HeavyWorkGate{
 		token:         make(chan struct{}, 1),
 		cooldown:      cooldown,
 		cooldownAfter: cooldownAfter,
 		now:           time.Now,
 	}
+	g.priorityFence.Store(globalPriorityFence)
+	return g
 }
 
 // TryAcquire returns an idempotent release callback when the gate is idle.
@@ -104,6 +108,9 @@ func (g *HeavyWorkGate) TryAcquire() (release func(), ok bool) {
 func (g *HeavyWorkGate) CanTryAcquire() bool {
 	if g == nil {
 		return true
+	}
+	if g.ShouldYieldForForeground() {
+		return false
 	}
 	if !g.reservationMu.TryRLock() {
 		return false
@@ -182,12 +189,21 @@ func (g *HeavyWorkGate) tryAcquireReservedPolicy(recoveryCooldown time.Duration,
 		g.rejectedCooldown.Add(1)
 		return nil, false
 	}
+	if g.ShouldYieldForForeground() {
+		g.rejectedForeground.Add(1)
+		return nil, false
+	}
 	select {
 	case g.token <- struct{}{}:
 		// Recheck after owning the token. A release may have installed a
 		// cooldown between the optimistic timestamp check and admission.
 		if g.coolingDown(g.currentTime()) {
 			g.rejectedCooldown.Add(1)
+			<-g.token
+			return nil, false
+		}
+		if g.ShouldYieldForForeground() {
+			g.rejectedForeground.Add(1)
 			<-g.token
 			return nil, false
 		}

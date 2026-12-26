@@ -844,6 +844,7 @@ var app = &cli.App{
 		snapshotTrustedCatalogKeyFlag,
 		snapshotTrustedCatalogKeyFileFlag,
 		snapshotForkConfigHashFlag,
+		snapshotVerifyFullScanFlag,
 		snapshotETLTempDirFlag,
 		snapshotETLBufferMiBFlag,
 		snapshotETLBatchMiBFlag,
@@ -1534,6 +1535,7 @@ func gtron(ctx *cli.Context) error {
 	}
 	// Create transaction pool
 	pool := newProductionTxPool(bc)
+	bc.SetSignerCacheSource(pool)
 
 	// Create backend + API server
 	backend := core.NewTronBackend(bc, pool)
@@ -1992,6 +1994,31 @@ func gtron(ctx *cli.Context) error {
 			freezerCfg.ExternalizeV2ReceiptLogs && ancientStore != nil && freezerCfg.V2SegmentBlocks > 0 {
 			syncEventLogTargetBlock = makeSyncEventLogTargetBlock(ancientStore, freezerCfg.V2SegmentBlocks, freezerCfg.V2PromotionAllowed)
 		}
+		var chainFreezerBuild statepruning.ChainFreezerBuildFunc
+		if coldStateSnapshotsEnabled && snapshotCatalogSigningEnabled {
+			var freezerSource statesnapshots.ChainFreezerSnapshotSource
+			var tryFreezerStatus func() (uint64, bool)
+			if ancientStore != nil {
+				freezerSource = newChainFreezerSnapshotSource(ancientStore)
+				tryFreezerStatus = func() (uint64, bool) {
+					cov, _, observed := ancientStore.TryDirectV2AppendStatus()
+					return cov, observed
+				}
+			}
+			chainFreezerBuild = func() (statesnapshots.ChainFreezerSnapshotPassResult, error) {
+				return statesnapshots.BuildOnlineChainFreezerSnapshotPass(statesnapshots.OnlineChainFreezerSourceConfig{
+					Ancient:          freezerSource,
+					TryAncientStatus: tryFreezerStatus,
+					Chain:            bc.ChainDB(),
+					SolidifiedBlock:  bc.DynProps().LatestSolidifiedBlockNum,
+				}, statesnapshots.ChainFreezerSnapshotConfig{
+					Dir:               stateSnapshotDir,
+					ETL:               snapshotETL,
+					HeavyWorkGate:     heavyWorkGate,
+					VerificationCache: chainFreezerVerificationCache,
+				})
+			}
+		}
 		var chainLookupPrune statepruning.ChainLookupPruneFunc
 		var sectionBloomPrune statepruning.SectionBloomPruneFunc
 		var balanceTracePrune statepruning.BalanceTracePruneFunc
@@ -2099,6 +2126,7 @@ func gtron(ctx *cli.Context) error {
 				MaxSyncLag:                      domainStatePrunerMaxSyncLag(chainConfig, prunePolicy),
 				DeferStateCodePruneWhileSyncing: prunePolicy.Mode == statepruning.ModeArchive,
 			},
+			ChainFreezerBuild:     chainFreezerBuild,
 			ChainLookupPrune:      chainLookupPrune,
 			SectionBloomPrune:     sectionBloomPrune,
 			BalanceTracePrune:     balanceTracePrune,
@@ -2171,6 +2199,7 @@ func gtron(ctx *cli.Context) error {
 			"postingPrune", postingPrune,
 			"dir", stateSnapshotDir)
 		nodeLog.Debug("State lifecycle policy details",
+			"chainFreezerBuild", chainFreezerBuild != nil,
 			"chainLookupPrune", chainLookupPrune != nil,
 			"sectionBloomPrune", sectionBloomPrune != nil,
 			"balanceTracePrune", balanceTracePrune != nil,

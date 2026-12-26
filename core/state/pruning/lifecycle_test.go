@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1469,5 +1470,100 @@ func TestHasStateDomainHistoryRef(t *testing.T) {
 		{Dataset: snapshots.SegmentDatasetStateDomainChange, Kind: snapshots.SegmentHistory, FromTxNum: 1, ToTxNum: 2, Path: "history/1-2.seg"},
 	}) {
 		t.Fatal("missing state-domain history detection")
+	}
+}
+
+func TestSnapshotLifecycleDefersCatalogPublishUntilChainFreezerCompletes(t *testing.T) {
+	db := rawdb.NewMemoryChainDB()
+	dir := t.TempDir()
+	writeSnapPruningChange(t, db, 1, 10, 12)
+
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := snapshots.ChainIdentity{
+		ChainID:     1,
+		NetworkID:   1,
+		GenesisHash: strings.Repeat("95", common.HashLength),
+	}
+
+	var freezerCalls atomic.Int32
+	chain := &fakePruneChain{db: db, solidified: 2}
+	lifecycle := NewSnapshotLifecycle(chain, SnapshotLifecycleConfig{
+		Snapshot: snapshots.Config{
+			Dir:               dir,
+			Enabled:           true,
+			Interval:          time.Hour,
+			HistoryWindow:     1,
+			CatalogSigningKey: priv,
+			CatalogChain:      &identity,
+		},
+		Pruner: PrunerConfig{
+			Policy:      ArchiveColdPolicy(1, 1),
+			Interval:    time.Hour,
+			SnapshotDir: dir,
+		},
+		ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
+			if freezerCalls.Add(1) == 1 {
+				return snapshots.ChainFreezerSnapshotPassResult{
+					ColdHead:              0,
+					ResourceDeferred:      true,
+					CutCoverageIncomplete: true,
+					RetryAfter:            30 * time.Millisecond,
+				}, nil
+			}
+			return snapshots.ChainFreezerSnapshotPassResult{
+				Built:     true,
+				FromBlock: 0,
+				ToBlock:   1,
+				ColdHead:  2,
+			}, nil
+		},
+	})
+
+	// Pass 1: state-history manifest is published, but ChainFreezerBuild defers
+	// on HeavyWorkGate cooldown -> signed snapshot-catalog.json MUST NOT be published!
+	pass1, err := lifecycle.OnePass()
+	if err != nil {
+		t.Fatalf("pass 1: %v", err)
+	}
+	if !pass1.Snapshot.Built || pass1.Snapshot.CatalogPublished {
+		t.Fatalf("pass 1 snapshot = %+v, want Built=true CatalogPublished=false", pass1.Snapshot)
+	}
+	if _, err := os.Stat(filepath.Join(dir, snapshots.ManifestFile)); err != nil {
+		t.Fatalf("expected manifest.json after pass 1: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, snapshots.SnapshotCatalogFile)); !os.IsNotExist(err) {
+		t.Fatalf("premature snapshot-catalog.json published while chain-freezer deferred: err=%v", err)
+	}
+
+	// Start background runLoop with 1h interval: initial pass 1 would already be
+	// deferred if freezerCalls==1, so reset freezerCalls to 0 to also prove
+	// runLoop's bounded RetryAfter timer wakes and publishes snapshot-catalog.json!
+	freezerCalls.Store(0)
+	if err := lifecycle.Start(); err != nil {
+		t.Fatalf("Start lifecycle: %v", err)
+	}
+	defer func() { _ = lifecycle.Stop() }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	var catalog *snapshots.SnapshotCatalog
+	for time.Now().Before(deadline) {
+		if cat, lErr := snapshots.LoadSnapshotCatalog(dir); lErr == nil {
+			catalog = cat
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if catalog == nil {
+		t.Fatalf("timed out waiting for bounded retry pass to publish %s (freezerCalls=%d)",
+			snapshots.SnapshotCatalogFile, freezerCalls.Load())
+	}
+	if err := catalog.VerifySignature([]ed25519.PublicKey{pub}); err != nil {
+		t.Fatalf("VerifySignature on retry-published catalog: %v", err)
+	}
+	if freezerCalls.Load() < 2 {
+		t.Fatalf("expected initial deferred pass + retry pass (freezerCalls >= 2), got %d", freezerCalls.Load())
 	}
 }

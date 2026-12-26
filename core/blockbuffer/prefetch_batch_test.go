@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -451,5 +452,270 @@ func TestPrefetchBatchZeroPerRowClosureAllocs(t *testing.T) {
 	// Cache batch items + snapshot internals should remain far below 2 allocs/row (viewFn + visitErr).
 	if a64-a1 > float64(batchSize)/2 {
 		t.Fatalf("excessive per-row allocations in PrefetchBatch: 1-key=%.0f, 64-key=%.0f", a1, a64)
+	}
+}
+
+type highQDConcurrencySnapshotter struct {
+	ethdb.KeyValueStore
+	openedCursors atomic.Int64
+	activeViews   atomic.Int64
+	maxActive     atomic.Int64
+	totalViews    atomic.Int64
+	closeErr      error
+}
+
+func (s *highQDConcurrencySnapshotter) NewPointReadSnapshot() (pointread.Snapshot, error) {
+	inner, err := s.KeyValueStore.(pointread.Snapshotter).NewPointReadSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	return &highQDSnapshot{Snapshot: inner, parent: s}, nil
+}
+
+func (s *highQDConcurrencySnapshotter) NewPointReadSnapshotWithCapacity(cursors int) (pointread.Snapshot, error) {
+	var (
+		inner pointread.Snapshot
+		err   error
+	)
+	if capSnap, ok := s.KeyValueStore.(pointread.CapacitySnapshotter); ok {
+		inner, err = capSnap.NewPointReadSnapshotWithCapacity(cursors)
+	} else {
+		inner, err = s.KeyValueStore.(pointread.Snapshotter).NewPointReadSnapshot()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &highQDSnapshot{Snapshot: inner, parent: s}, nil
+}
+
+type highQDSnapshot struct {
+	pointread.Snapshot
+	parent *highQDConcurrencySnapshotter
+}
+
+func (s *highQDSnapshot) NewCursor(prefix []byte) (pointread.Cursor, error) {
+	c, err := s.Snapshot.NewCursor(prefix)
+	if err != nil {
+		return nil, err
+	}
+	s.parent.openedCursors.Add(1)
+	return &highQDCursor{Cursor: c, parent: s.parent}, nil
+}
+
+type highQDCursor struct {
+	pointread.Cursor
+	parent *highQDConcurrencySnapshotter
+}
+
+func (c *highQDCursor) View(key []byte, fn func([]byte) error) (bool, error) {
+	cur := c.parent.activeViews.Add(1)
+	for {
+		prev := c.parent.maxActive.Load()
+		if cur <= prev || c.parent.maxActive.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	c.parent.totalViews.Add(1)
+	defer c.parent.activeViews.Add(-1)
+	return c.Cursor.View(key, fn)
+}
+
+func (c *highQDCursor) Close() error {
+	return errors.Join(c.Cursor.Close(), c.parent.closeErr)
+}
+
+func TestPrefetchBatchHighQDMultiWorkerPartitioningAndSafety(t *testing.T) {
+	disk, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = disk.Close() }()
+
+	// Populate 256 state-shaped keys across distinct contract AccountID20 prefixes.
+	const total = 256
+	keys := make([][]byte, total)
+	wantPresent := make([]bool, total)
+	wantVals := make([][]byte, total)
+	for i := 0; i < total; i++ {
+		var k []byte
+		k = append(k, []byte("kv3-")...)
+		var acct common.AccountID
+		acct[0] = byte(i * 7)
+		acct[1] = byte(i >> 2)
+		acct[19] = byte(i)
+		k = append(k, acct[:]...)
+		k = append(k, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x00)
+		var slot [32]byte
+		slot[31] = byte(i)
+		k = append(k, slot[:]...)
+		keys[i] = k
+
+		if i%4 != 0 {
+			val := append([]byte{0x01}, bytes.Repeat([]byte{byte(i + 1)}, 32)...)
+			if err := disk.Put(k, val); err != nil {
+				t.Fatal(err)
+			}
+			wantPresent[i] = true
+			wantVals[i] = val
+		}
+	}
+	if err := disk.Compact(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	probe := &highQDConcurrencySnapshotter{KeyValueStore: disk}
+	b := New(probe)
+	b.SetBaseReadCacheSize(4 << 20)
+
+	// Unsynchronized caller slice mutations inside visit verify under -race that
+	// visit is always invoked synchronously on the caller goroutine!
+	visited := make([]int, total)
+	err = b.PrefetchBatch(keys, func(idx int, value []byte, present bool, err error) error {
+		if err != nil {
+			return err
+		}
+		visited[idx]++
+		if present != wantPresent[idx] {
+			return fmt.Errorf("key %d present=%t, want %t", idx, present, wantPresent[idx])
+		}
+		if present && !bytes.Equal(value, wantVals[idx]) {
+			return fmt.Errorf("key %d value mismatch: got %x, want %x", idx, value, wantVals[idx])
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("PrefetchBatch: %v", err)
+	}
+	for i, c := range visited {
+		if c != 1 {
+			t.Fatalf("key %d visited %d times, want 1", i, c)
+		}
+	}
+	if cursors := probe.openedCursors.Load(); cursors < 2 || cursors > 8 {
+		t.Fatalf("expected 2..8 parallel worker cursors for 256 multi-prefix keys, opened %d", cursors)
+	}
+	if views := probe.totalViews.Load(); views != total {
+		t.Fatalf("total cursor.View calls = %d, want %d", views, total)
+	}
+
+	// Verify all 256 entries (both positive and negative) are now warm in baseReadCache!
+	for i, k := range keys {
+		got, err := b.GetNoCopyCached(k)
+		if !wantPresent[i] {
+			if !b.IsKeyNotFound(err) {
+				t.Fatalf("absent key %d expected not-found, got %v", i, err)
+			}
+		} else if err != nil || !bytes.Equal(got, wantVals[i]) {
+			t.Fatalf("cached key %d = (%x, %v), want %x", i, got, err, wantVals[i])
+		}
+	}
+
+	// Verify early visit stop and cursor Close error propagation on >= 32 parallel batch!
+	b2 := New(probe)
+	b2.SetBaseReadCacheSize(4 << 20)
+	stopErr := errors.New("early caller stop")
+	visitCalls := 0
+	err = b2.PrefetchBatch(keys[:64], func(int, []byte, bool, error) error {
+		visitCalls++
+		return stopErr
+	})
+	if !errors.Is(err, stopErr) || visitCalls != 1 {
+		t.Fatalf("parallel early stop = (%v, calls=%d), want (stopErr, 1)", err, visitCalls)
+	}
+
+	wantCloseErr := errors.New("cursor close fault")
+	probeErr := &highQDConcurrencySnapshotter{KeyValueStore: disk, closeErr: wantCloseErr}
+	b3 := New(probeErr)
+	b3.SetBaseReadCacheSize(4 << 20)
+	if err := b3.PrefetchBatch(keys[:64], func(int, []byte, bool, error) error { return nil }); !errors.Is(err, wantCloseErr) {
+		t.Fatalf("parallel cursor close error not joined: got %v, want %v", err, wantCloseErr)
+	}
+}
+
+func BenchmarkPrefetchBatchHighQDMultiPrefixPebble(b *testing.B) {
+	// Small 1 MiB Pebble block cache over ~20 MiB of multi-SST Zstd-compressed
+	// rows so misses exercise real SST pread + Zstd decompression across cursors.
+	disk, err := rawdb.NewPebbleDB(b.TempDir(), 1, 32)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = disk.Close() }()
+
+	const rows = 16384
+	keys := make([][]byte, rows)
+	valBuf := make([]byte, 1281)
+	valBuf[0] = 0x01
+	batch := disk.NewBatch()
+	for i := 0; i < rows; i++ {
+		var k []byte
+		k = append(k, []byte("kv3-")...)
+		var acct common.AccountID
+		acct[0] = byte(i >> 6)
+		acct[1] = byte(i)
+		acct[19] = byte(i * 13)
+		k = append(k, acct[:]...)
+		k = append(k, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x00)
+		var slot [32]byte
+		slot[0] = byte(i >> 4)
+		slot[31] = byte(i)
+		k = append(k, slot[:]...)
+		keys[i] = k
+		// Semi-random pseudo-entropy so Zstd still compresses realistic payloads
+		// while forcing genuine per-block decompression work on cache miss.
+		for j := 1; j < len(valBuf); j += 8 {
+			x := uint64(i*2654435761) ^ uint64(j*2246822519)
+			valBuf[j] = byte(x)
+			valBuf[j+1] = byte(x >> 8)
+			valBuf[j+2] = byte(x >> 16)
+			valBuf[j+3] = byte(x >> 24)
+		}
+		if err := batch.Put(k, valBuf); err != nil {
+			b.Fatal(err)
+		}
+		if batch.ValueSize() >= 4<<20 {
+			if err := batch.Write(); err != nil {
+				b.Fatal(err)
+			}
+			batch.Reset()
+		}
+	}
+	if batch.ValueSize() > 0 {
+		if err := batch.Write(); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := disk.Compact(nil, nil); err != nil {
+		b.Fatal(err)
+	}
+
+	for _, batchSize := range []int{64, 256} {
+		for _, maxWorkers := range []int{1, 8} {
+			mode := "single_cursor_qd1"
+			if maxWorkers > 1 {
+				mode = "multi_worker_qd8"
+			}
+			b.Run(fmt.Sprintf("keys=%d/%s", batchSize, mode), func(b *testing.B) {
+				buf := New(disk)
+				reqs := make([][]byte, batchSize)
+				b.ReportAllocs()
+				for n := 0; n < b.N; n++ {
+					b.StopTimer()
+					buf.SetBaseReadCacheSize(4 << 20)
+					for j := range reqs {
+						reqs[j] = keys[(n*batchSize+j*1031)&(rows-1)]
+					}
+					b.StartTimer()
+					err = buf.prefetchBatchWithWorkers(reqs, maxWorkers, func(_ int, _ []byte, present bool, err error) error {
+						if !present && err == nil {
+							return errors.New("unexpected missing key")
+						}
+						return err
+					})
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
 	}
 }

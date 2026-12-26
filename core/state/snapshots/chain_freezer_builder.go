@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -58,11 +59,13 @@ type ChainFreezerSnapshotPassResult struct {
 	FromBlock uint64
 	ToBlock   uint64
 
-	EventLogBuilt     bool
-	EventLogFromBlock uint64
-	EventLogToBlock   uint64
-	Manifest          *Manifest
-	ResourceDeferred  bool
+	EventLogBuilt         bool
+	EventLogFromBlock     uint64
+	EventLogToBlock       uint64
+	Manifest              *Manifest
+	ResourceDeferred      bool
+	CutCoverageIncomplete bool
+	RetryAfter            time.Duration
 }
 
 // BuildChainFreezerSnapshotPass publishes at most one contiguous batch of
@@ -106,6 +109,9 @@ func BuildChainFreezerSnapshotPass(source ChainFreezerSnapshotSource, chain *raw
 	releaseHeavyWork, admitted := cfg.HeavyWorkGate.TryAcquire()
 	if !admitted {
 		result.ResourceDeferred = true
+		if cfg.HeavyWorkGate != nil {
+			result.RetryAfter = cfg.HeavyWorkGate.CooldownRemaining()
+		}
 		return result, nil
 	}
 	defer releaseHeavyWork()

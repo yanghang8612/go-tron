@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/common/muhash3072"
@@ -177,6 +179,11 @@ func ApplyMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id 
 // Public Deltas callers retain HEAD/root-before-coalesce error order and
 // defensive ownership validation.
 func applyMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id CommitmentIdentity, expected common.Hash, ownedCanonical, materialize, isUnwind bool) (common.Hash, error) {
+	if !isUnwind {
+		if sess := lookupMuHashBatchSession(db); sess != nil {
+			return sess.recordStep(db, deltas, id, expected, ownedCanonical, materialize)
+		}
+	}
 	head, present, err := rawdb.ReadStateCommitmentHead(db)
 	if err != nil {
 		return common.Hash{}, err
@@ -408,3 +415,394 @@ var rebuildSpyHook func()
 
 // SetRebuildSpyHook instruments explicit offline rebuilds in tests.
 func SetRebuildSpyHook(fn func()) { rebuildSpyHook = fn }
+
+var (
+	activeMuHashBatchCount    atomic.Int32
+	muhashBatchMu             sync.RWMutex
+	muhashBatchByTarget       map[CommitmentDB]*MuHashBatchSession
+	muhashBatchFinalizeCalls  atomic.Uint64
+	muhashBatchFinalizeBlocks atomic.Uint64
+)
+
+// MuHashBatchFinalizeStats returns cumulative multi-block (>=2) Montgomery
+// batch finalization invocations and blocks finalized across the process.
+func MuHashBatchFinalizeStats() (batches, blocks uint64) {
+	return muhashBatchFinalizeCalls.Load(), muhashBatchFinalizeBlocks.Load()
+}
+
+type muhashBatchEntry struct {
+	db        CommitmentDB
+	id        CommitmentIdentity
+	deltaID   common.Hash
+	retryNoOp bool
+	retryRoot common.Hash
+}
+
+// MuHashBatchSession batches consecutive canonical block commitment folds
+// against per-block CommitmentDB targets (such as async-commit LayerViews),
+// folding all block deltas into one running MuHash3072 accumulator without
+// intermediate FromState reloads or modular inversions, and finalizing all
+// captured block snapshots together in one Montgomery simultaneous inversion
+// (muhash3072.FinalizeSnapshots).
+type MuHashBatchSession struct {
+	mu           sync.Mutex
+	targets      []CommitmentDB
+	baseHead     rawdb.StateCommitmentHead
+	acc          *muhash3072.Accumulator
+	entries      []muhashBatchEntry
+	snaps        []muhash3072.Snapshot
+	finalBuf     []muhash3072.Finalized
+	unregistered bool
+	finalized    bool
+}
+
+// BeginMuHashBatch registers targets for deferred Montgomery batch commitment
+// finalization. Callers must always defer session.Close().
+func BeginMuHashBatch(targets ...CommitmentDB) *MuHashBatchSession {
+	s := &MuHashBatchSession{
+		targets: slices.Clone(targets),
+		entries: make([]muhashBatchEntry, 0, len(targets)),
+		snaps:   make([]muhash3072.Snapshot, 0, len(targets)),
+	}
+	if len(targets) > 0 {
+		muhashBatchMu.Lock()
+		if muhashBatchByTarget == nil {
+			muhashBatchByTarget = make(map[CommitmentDB]*MuHashBatchSession, len(targets))
+		}
+		registered := false
+		for _, t := range targets {
+			if t != nil {
+				muhashBatchByTarget[t] = s
+				registered = true
+			}
+		}
+		if registered {
+			activeMuHashBatchCount.Add(1)
+		} else {
+			s.unregistered = true
+		}
+		muhashBatchMu.Unlock()
+	} else {
+		s.unregistered = true
+	}
+	return s
+}
+
+func lookupMuHashBatchSession(db CommitmentDB) *MuHashBatchSession {
+	if activeMuHashBatchCount.Load() == 0 || db == nil {
+		return nil
+	}
+	muhashBatchMu.RLock()
+	s := muhashBatchByTarget[db]
+	muhashBatchMu.RUnlock()
+	return s
+}
+
+func (s *MuHashBatchSession) unregister() {
+	if s == nil {
+		return
+	}
+	muhashBatchMu.Lock()
+	if !s.unregistered {
+		s.unregistered = true
+		for _, t := range s.targets {
+			if t != nil && muhashBatchByTarget[t] == s {
+				delete(muhashBatchByTarget, t)
+			}
+		}
+		activeMuHashBatchCount.Add(-1)
+	}
+	muhashBatchMu.Unlock()
+}
+
+// Close unregisters any remaining targets and releases the running accumulator.
+func (s *MuHashBatchSession) Close() {
+	if s == nil {
+		return
+	}
+	s.unregister()
+	s.mu.Lock()
+	s.acc = nil
+	s.mu.Unlock()
+}
+
+// Len returns the number of successfully folded block steps currently buffered.
+func (s *MuHashBatchSession) Len() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.entries)
+}
+
+// Truncate drops buffered steps at or after n (used when a mid-batch block fold
+// fails after earlier blocks in the batch succeeded) and restores the running
+// accumulator to the exact step-(n-1) snapshot so subsequent folds cannot
+// observe leaked deltas from truncated steps.
+func (s *MuHashBatchSession) Truncate(n int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n < 0 {
+		n = 0
+	}
+	if n > len(s.entries) {
+		n = len(s.entries)
+	}
+	s.entries = s.entries[:n]
+	s.snaps = s.snaps[:n]
+	if n == 0 {
+		s.acc = nil
+	} else if s.acc != nil {
+		_ = s.acc.RestoreSnapshot(s.snaps[n-1])
+	}
+}
+
+func (s *MuHashBatchSession) recordStep(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id CommitmentIdentity, expected common.Hash, ownedCanonical, materialize bool) (common.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.finalized {
+		return common.Hash{}, errors.New("commitment batch session already finalized")
+	}
+	bound := id.BlockHash != (common.Hash{})
+	if len(s.entries) == 0 {
+		head, present, err := rawdb.ReadStateCommitmentHead(db)
+		if err != nil {
+			return common.Hash{}, err
+		}
+		if !present {
+			return common.Hash{}, rawdb.ErrStateCommitmentHead
+		}
+		currentRoot, hasRoot, err := rawdb.ReadLatestDomainCommitmentRoot(db)
+		if err != nil {
+			return common.Hash{}, err
+		}
+		if !hasRoot || currentRoot != head.Root {
+			return common.Hash{}, errors.New("commitment HEAD/latest root mismatch")
+		}
+		if !ownedCanonical {
+			deltas, err = rawdb.CoalesceStateCommitmentDeltas(deltas)
+			if err != nil {
+				return common.Hash{}, err
+			}
+		}
+		deltaID := rawdb.StateCommitmentDeltaID(deltas)
+		if !bound || expected != (common.Hash{}) {
+			return common.Hash{}, errors.New("unbound or inverse mutation cannot update canonical commitment batch")
+		}
+		if head.BlockHash == id.BlockHash && head.BlockNum == id.BlockNum {
+			if head.ParentHash != id.ParentHash || head.TxNum != id.TxNum || (head.DeltaID != (common.Hash{}) && head.DeltaID != deltaID) {
+				return common.Hash{}, errors.New("commitment current identity retry conflicts with parent/delta")
+			}
+			acc, err := muhash3072.FromState(head.State)
+			if err != nil {
+				return common.Hash{}, err
+			}
+			snap, err := acc.Snapshot()
+			if err != nil {
+				return common.Hash{}, err
+			}
+			s.baseHead = head
+			s.acc = acc
+			s.snaps = append(s.snaps, snap)
+			s.entries = append(s.entries, muhashBatchEntry{
+				db:        db,
+				id:        id,
+				deltaID:   deltaID,
+				retryNoOp: true,
+				retryRoot: head.Root,
+			})
+			return head.Root, nil
+		}
+		if id.ParentHash != head.BlockHash || id.BlockNum != head.BlockNum+1 {
+			return common.Hash{}, fmt.Errorf("commitment parent cut mismatch: head=%d/%x requested=%d/%x parent=%x", head.BlockNum, head.BlockHash, id.BlockNum, id.BlockHash, id.ParentHash)
+		}
+		acc, err := muhash3072.FromState(head.State)
+		if err != nil {
+			return common.Hash{}, err
+		}
+		if err := foldMuHashDeltas(acc, deltas); err != nil {
+			return common.Hash{}, err
+		}
+		snap, err := acc.Snapshot()
+		if err != nil {
+			return common.Hash{}, err
+		}
+		if materialize {
+			for _, d := range deltas {
+				if d.AfterExists {
+					err = db.Put(d.Key, d.After)
+				} else {
+					err = db.Delete(d.Key)
+				}
+				if err != nil {
+					return common.Hash{}, err
+				}
+			}
+		}
+		s.baseHead = head
+		s.acc = acc
+		s.snaps = append(s.snaps, snap)
+		s.entries = append(s.entries, muhashBatchEntry{
+			db:      db,
+			id:      id,
+			deltaID: deltaID,
+		})
+		return common.Hash{}, nil
+	}
+
+	var err error
+	if !ownedCanonical {
+		deltas, err = rawdb.CoalesceStateCommitmentDeltas(deltas)
+		if err != nil {
+			return common.Hash{}, err
+		}
+	}
+	deltaID := rawdb.StateCommitmentDeltaID(deltas)
+	if !bound || expected != (common.Hash{}) {
+		return common.Hash{}, errors.New("unbound or inverse mutation cannot update canonical commitment batch")
+	}
+	prev := s.entries[len(s.entries)-1].id
+	if id.ParentHash != prev.BlockHash || id.BlockNum != prev.BlockNum+1 {
+		return common.Hash{}, fmt.Errorf("commitment parent cut mismatch: head=%d/%x requested=%d/%x parent=%x", prev.BlockNum, prev.BlockHash, id.BlockNum, id.BlockHash, id.ParentHash)
+	}
+	prevSnap := s.snaps[len(s.snaps)-1]
+	if err := foldMuHashDeltas(s.acc, deltas); err != nil {
+		_ = s.acc.RestoreSnapshot(prevSnap)
+		return common.Hash{}, err
+	}
+	snap, err := s.acc.Snapshot()
+	if err != nil {
+		_ = s.acc.RestoreSnapshot(prevSnap)
+		return common.Hash{}, err
+	}
+	if materialize {
+		for _, d := range deltas {
+			if d.AfterExists {
+				err = db.Put(d.Key, d.After)
+			} else {
+				err = db.Delete(d.Key)
+			}
+			if err != nil {
+				_ = s.acc.RestoreSnapshot(prevSnap)
+				return common.Hash{}, err
+			}
+		}
+	}
+	s.snaps = append(s.snaps, snap)
+	s.entries = append(s.entries, muhashBatchEntry{
+		db:      db,
+		id:      id,
+		deltaID: deltaID,
+	})
+	return common.Hash{}, nil
+}
+
+// Finalize executes one Montgomery simultaneous batch inversion across all
+// captured block snapshots and writes each block's canonical StateCommitmentHead
+// and LatestDomainCommitmentRoot into its target CommitmentDB.
+func (s *MuHashBatchSession) Finalize() ([]common.Hash, error) {
+	if s == nil {
+		return nil, nil
+	}
+	s.unregister()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.finalized {
+		return nil, errors.New("commitment batch session already finalized")
+	}
+	s.finalized = true
+	s.acc = nil
+	if len(s.entries) == 0 {
+		return nil, nil
+	}
+
+	finalized, err := muhash3072.FinalizeSnapshots(s.snaps, s.finalBuf)
+	if err != nil {
+		return nil, err
+	}
+	s.finalBuf = finalized
+	if len(s.entries) >= 2 {
+		muhashBatchFinalizeCalls.Add(1)
+		muhashBatchFinalizeBlocks.Add(uint64(len(s.entries)))
+	}
+
+	roots := make([]common.Hash, len(s.entries))
+	for i, entry := range s.entries {
+		if entry.retryNoOp {
+			roots[i] = entry.retryRoot
+			continue
+		}
+		root := common.Hash(finalized[i].Digest)
+		next := s.baseHead
+		next.State = finalized[i].State
+		next.Root = root
+		next.DeltaID = entry.deltaID
+		next.BlockNum = entry.id.BlockNum
+		next.BlockHash = entry.id.BlockHash
+		next.ParentHash = entry.id.ParentHash
+		next.TxNum = entry.id.TxNum
+		if err := rawdb.WriteStateCommitmentHead(entry.db, next); err != nil {
+			return nil, err
+		}
+		if err := rawdb.WriteLatestDomainCommitmentRoot(entry.db, root); err != nil {
+			return nil, err
+		}
+		roots[i] = root
+	}
+	return roots, nil
+}
+
+// MuHashBatchStep describes one consecutive block's commitment updates for
+// ApplyMuHashCommitmentBatch.
+type MuHashBatchStep struct {
+	DB              CommitmentDB
+	Updates         []rawdb.StateCommitmentUpdate
+	Identity        CommitmentIdentity
+	PreMaterialized bool
+}
+
+// ApplyMuHashCommitmentBatch applies N consecutive block commitment steps and
+// finalizes their MuHash3072 roots together via one Montgomery batch inversion.
+func ApplyMuHashCommitmentBatch(steps []MuHashBatchStep) ([]common.Hash, error) {
+	if len(steps) == 0 {
+		return nil, nil
+	}
+	if len(steps) == 1 {
+		var (
+			root common.Hash
+			err  error
+		)
+		if steps[0].PreMaterialized {
+			root, err = ApplyMuHashCommitmentPreMaterialized(steps[0].DB, steps[0].Updates, steps[0].Identity)
+		} else {
+			root, err = ApplyMuHashCommitment(steps[0].DB, steps[0].Updates, steps[0].Identity)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return []common.Hash{root}, nil
+	}
+	targets := make([]CommitmentDB, len(steps))
+	for i := range steps {
+		targets[i] = steps[i].DB
+	}
+	sess := BeginMuHashBatch(targets...)
+	defer sess.Close()
+	for _, st := range steps {
+		var err error
+		if st.PreMaterialized {
+			_, err = ApplyMuHashCommitmentPreMaterialized(st.DB, st.Updates, st.Identity)
+		} else {
+			_, err = ApplyMuHashCommitment(st.DB, st.Updates, st.Identity)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return sess.Finalize()
+}

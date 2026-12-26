@@ -70,6 +70,14 @@ func TestNoUnexpectedProductionRawFreezerReadReferences(t *testing.T) {
 		"core/state/snapshots/event_log_chain_identity.go": {
 			"ReadBlockRawStrict": {},
 		},
+		// Online ChainFreezerBuild queries sealed ancient/v2 first and falls back to
+		// hot *ChainDB (with concurrent ancient-promotion recheck and full payload
+		// validation via validateChainFreezerRowPayload) for the solidified hot tail.
+		"core/state/snapshots/chain_freezer_segment.go": {
+			"ReadBlockRawStrict":            {},
+			"ReadTransactionInfosRawStrict": {},
+			"ReadBlockStateRootRawStrict":   {},
+		},
 		// Stored-replay preflight accepts only *ChainDB and parses raw bytes
 		// via BlockHeaderSummaryFromRaw (falling back to full block decode) to
 		// verify contiguous parent links before any replay mutation.

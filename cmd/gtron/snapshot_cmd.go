@@ -150,6 +150,11 @@ var (
 		Usage:   "Minimum solidified blocks between full-keyspace latest-state snapshot builds (0 disables unless --snapshot.catalog-signing-key-file is set, which defaults to 40000)",
 		EnvVars: []string{"GTRON_SNAPSHOT_LATEST_BUILD_BLOCKS"},
 	}
+	snapshotVerifyFullScanFlag = &cli.BoolFlag{
+		Name:    "snapshot.verify-full-scan",
+		Usage:   "Perform an additional full-database Pebble re-scan after pre-ingest in-flight MuHash3072 verification during snapshot restore/bootstrap",
+		EnvVars: []string{"GTRON_SNAPSHOT_VERIFY_FULL_SCAN"},
+	}
 )
 
 func snapshotCommand() *cli.Command {
@@ -213,6 +218,7 @@ func snapshotCommand() *cli.Command {
 					snapshotTrustedCatalogKeyFlag,
 					snapshotTrustedCatalogKeyFileFlag,
 					snapshotForkConfigHashFlag,
+					snapshotVerifyFullScanFlag,
 					snapshotETLTempDirFlag,
 					snapshotETLBufferMiBFlag,
 					snapshotETLBatchMiBFlag,
@@ -297,6 +303,7 @@ func snapshotCommand() *cli.Command {
 					snapshotTrustedCatalogKeyFlag,
 					snapshotTrustedCatalogKeyFileFlag,
 					snapshotForkConfigHashFlag,
+					snapshotVerifyFullScanFlag,
 					snapshotETLTempDirFlag,
 					snapshotETLBufferMiBFlag,
 					snapshotETLBatchMiBFlag,
@@ -775,7 +782,7 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	db, _, err := openDirectHistoryRuntime(ctx, cfg.DataDir, chainDataDir(cfg.DataDir), cacheMiB, handles, tune)
+	db, err := openSnapshotRestoreDirectHistoryRuntime(ctx, cfg.DataDir, chainDataDir(cfg.DataDir), cacheMiB, handles, tune)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}
@@ -936,7 +943,10 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 		}
 		return guarded.err
 	}
-	result, err := statesnapshots.RestoreSnapshotFromVerifiedCatalogWithOptions(db, dir, identity, trustedKeys, restoreOpts)
+	result, _, err := statesnapshots.RestoreSnapshotWithSSTIngestFromVerifiedCatalog(db, dir, identity, trustedKeys, statesnapshots.IngestRestoreOptions{
+		RestoreVerifiedSnapshotOptions: restoreOpts,
+		VerifyFullScan:                 ctx.Bool(snapshotVerifyFullScanFlag.Name),
+	})
 	if err != nil {
 		return err
 	}
@@ -1976,6 +1986,108 @@ func snapshotEventLogIndexStatsCmd(ctx *cli.Context) error {
 // implementation. Do not repeat the same primitive's full scan in a callback.
 func snapshotRestoreVerificationOptions(db ethdb.KeyValueStore) statesnapshots.RestoreVerifiedSnapshotOptions {
 	return statesnapshots.RestoreVerifiedSnapshotOptions{}
+}
+
+type runtimeChainFreezerSnapshotSource struct {
+	rawdb.AncientReader
+	f *rawdbfreezer.Freezer
+}
+
+func (s *runtimeChainFreezerSnapshotSource) Tail() (uint64, error) {
+	if s == nil || s.f == nil {
+		return 0, nil
+	}
+	return s.f.Tail()
+}
+
+func newChainFreezerSnapshotSource(f *rawdbfreezer.Freezer) statesnapshots.ChainFreezerSnapshotSource {
+	if f == nil {
+		return nil
+	}
+	return &runtimeChainFreezerSnapshotSource{
+		AncientReader: rawdb.NewFreezerReader(f),
+		f:             f,
+	}
+}
+
+// snapshotRestoreDirectHistoryDB wraps DirectHistoryStore while exposing the
+// underlying hot chaindata Pebble store to pebbledb.ResolveSSTIngestStore so
+// `gtron snapshot restore` and `gtron snapshot bootstrap` ingest latest-state
+// L6 SSTables directly into chaindata/ with WA = 1.0x.
+type snapshotRestoreDirectHistoryDB struct {
+	*rawdb.DirectHistoryStore
+	hot ethdb.KeyValueStore
+}
+
+func (d *snapshotRestoreDirectHistoryDB) SSTIngestTarget() any {
+	if d == nil {
+		return nil
+	}
+	return d.hot
+}
+
+func openSnapshotRestoreDirectHistoryRuntime(ctx *cli.Context, datadir, hotPath string, cache, handles int, tune rawdb.PebbleOptions) (*snapshotRestoreDirectHistoryDB, error) {
+	path := directHistoryPath(ctx, datadir)
+	if err := rawdb.ValidateHistoryStagingPaths(hotPath, path, snapshotDir(ctx, datadir)); err != nil {
+		return nil, err
+	}
+	hotCache, historyCache, err := directHistoryRuntimeCacheSplit(cache)
+	if err != nil {
+		return nil, err
+	}
+	hot, err := rawdb.NewPebbleDBWithOptions(hotPath, hotCache, handles, tune)
+	if err != nil {
+		return nil, err
+	}
+	marked, err := rawdb.DirectHistoryLayoutInitialized(hot)
+	if err != nil {
+		hot.Close()
+		return nil, err
+	}
+	if !marked {
+		_, hasHead, readErr := rawdb.ReadHeadBlockHashStrict(hot)
+		if readErr != nil || hasHead {
+			hot.Close()
+			return nil, errors.Join(errors.New("existing single-DB layout requires pre-v1.0 migration (archive/pre-v1-legacy-cleanup) or clean resync before startup"), readErr)
+		}
+		if err := rawdb.CheckNoLegacyStateChangePostingV3(hot); err != nil {
+			hot.Close()
+			return nil, err
+		}
+	}
+	history, err := rawdb.NewDirectHistoryPebbleDB(path, historyCache, max(32, handles/8), false)
+	if err != nil {
+		hot.Close()
+		return nil, fmt.Errorf("open history database: %w", err)
+	}
+	historyMarked, err := rawdb.DirectHistoryLayoutInitialized(history)
+	if err == nil {
+		err = rawdb.EnsureDirectHistoryPair(hot, history, !marked)
+	}
+	if err == nil && marked && !historyMarked {
+		err = errors.New("configured history database is missing its format marker")
+	}
+	if err == nil && !marked {
+		err = rawdb.MarkDirectHistoryLayout(history)
+		if err == nil {
+			err = history.SyncKeyValue()
+		}
+		if err == nil {
+			err = rawdb.MarkDirectHistoryLayout(hot)
+		}
+		if err == nil {
+			err = hot.SyncKeyValue()
+		}
+	}
+	if err != nil {
+		history.Close()
+		hot.Close()
+		return nil, err
+	}
+	return &snapshotRestoreDirectHistoryDB{
+		DirectHistoryStore: rawdb.NewDirectHistoryStore(hot, history),
+		hot:                hot,
+	}, nil
 }
 
 type snapshotMetadataWriter struct {

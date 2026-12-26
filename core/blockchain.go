@@ -22,6 +22,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	"github.com/tronprotocol/go-tron/core/calltrace"
 	"github.com/tronprotocol/go-tron/core/forks"
+	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	"github.com/tronprotocol/go-tron/core/state"
@@ -274,6 +275,7 @@ type BlockChain struct {
 	lastInsertNano       atomic.Int64
 	closed               atomic.Bool
 	closeErr             error
+	sidecars             *rawdb.PersistentSidecars
 
 	// Fast-path cache for StageChainBlockExpiry so LowestBlockNum() avoids
 	// repeated uncached negative Pebble lookups on snap/archive/blocks nodes.
@@ -396,6 +398,7 @@ type BlockChain struct {
 	rangeExecutorAbortTestHook func() error
 	commitDepth                int // resolved at NewBlockChain (GTRON_ASYNC_COMMIT_DEPTH), ≥2
 	commitQueue                chan *commitJob
+	commitSlots                chan struct{}
 	commitPending              *flushBarrier
 	commitWorkerWg             sync.WaitGroup
 	commitClosed               bool
@@ -640,6 +643,7 @@ func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, c
 	if ancient == nil {
 		ancient = rawdb.NoopAncient{}
 	}
+	db, sidecars := rawdb.EnablePersistentSidecars(db, rawdb.DefaultPersistentSidecarOptions())
 	chaindb := rawdb.NewChainDB(db, ancient)
 	buffer := blockbuffer.New(db)
 	buffer.SetBlockHashReader(chainDBBlockHashReader{db: chaindb})
@@ -653,11 +657,13 @@ func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, c
 		stateDB:           stateDB,
 		config:            config,
 		buffer:            buffer,
+		sidecars:          sidecars,
 		flushQueue:        make(chan uint64, flushQueueCap),
 		flushExpedite:     make(chan struct{}, 1),
 		flushPending:      newFlushBarrier(),
 		commitDepth:       commitDepth,
 		commitQueue:       make(chan *commitJob, max(0, commitDepth-2)),
+		commitSlots:       make(chan struct{}, max(1, commitDepth-1)),
 		commitPending:     newFlushBarrier(),
 		txInfoBatches:     newTransactionInfoBatchPool(commitDepth),
 		rewardAcctCache:   make(map[tcommon.Address]*state.AccountSnapshot),
@@ -899,6 +905,18 @@ func (bc *BlockChain) CurrentBlock() *types.Block {
 	return bc.currentBlock.Load()
 }
 
+// ArchiveReadableHead returns the newest block whose complete state overlay is
+// committed and safe to read off-lock (matching openCommittedHeadStateView).
+func (bc *BlockChain) ArchiveReadableHead() *types.Block {
+	if bc == nil {
+		return nil
+	}
+	if bc.buffer == nil {
+		return bc.CurrentBlock()
+	}
+	return bc.archiveReadableHead()
+}
+
 // archiveReadableHead returns the newest block whose complete state overlay is
 // safe to pin. The synchronous path publishes atomically under chainmu, so its
 // current head is already safe. Async commit publishes archiveHead only after
@@ -1122,6 +1140,8 @@ func (bc *BlockChain) InsertBlockTimed(block *types.Block) (time.Duration, error
 	if block == nil {
 		return 0, errors.New("block is nil")
 	}
+	exitFence := maintenance.EnterForegroundBlockInsert()
+	defer exitFence()
 
 	// Enforce lock order insertSessionGate -> chainmu so gossip/producer single-
 	// block inserts serialize cleanly against any active cross-batch InsertSession
@@ -1188,6 +1208,8 @@ func (bc *BlockChain) insertBlocksWithStageHookPrewarmed(blocks []*types.Block, 
 		prewarm.Wait()
 		return nil
 	}
+	exitFence := maintenance.EnterForegroundBlockInsert()
+	defer exitFence()
 	// Also cover early returns before the locked insertion helper takes
 	// ownership (notably a concurrently closed chain). The inner successful
 	// path joins the same WaitGroup; a second Wait is safe and immediate.
@@ -1678,6 +1700,22 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	//     state — KhaosDB's size bound caps the DoS surface, and the orphan is
 	//     pruned by the caller on the returned error.
 	// Skipped when bc.engine is nil (test path; see SetEngine).
+	// Enforce Mainnet post-Proposal-100 proto-filter unknown-field semantics for
+	// pre-PQ pq_auth_sig against the exact execution-parent dynProps, catching
+	// any ahead-of-head buffered sync block whose pre-PQ check was deferred
+	// during batch decode before intermediate blocks executed. When
+	// AllowProtoFilterNum() == 0, pre-Proposal-100 unknown-field tolerance
+	// (TestVerifyHeader_IgnoresPrePQEmptyField) remains intact.
+	if dynProps != nil && dynProps.AllowProtoFilterNum() == 1 && !dynProps.AllowPQSignatures() {
+		if block.Proto().GetBlockHeader().GetPqAuthSig() != nil {
+			return fmt.Errorf("%w: block %d: header contains pre-PQ pq_auth_sig under allow_proto_filter_num=1", dpos.ErrInvalidSignature, block.Number())
+		}
+		for i, tx := range block.Transactions() {
+			if tx != nil && tx.Proto().GetPqAuthSig() != nil {
+				return fmt.Errorf("%w: block %d tx %d: transaction contains pre-PQ pq_auth_sig under allow_proto_filter_num=1", ErrInvalidTxSignature, block.Number(), i)
+			}
+		}
+	}
 	if bc.engine != nil {
 		if err := block.ValidateTransactionMerkleRoot(); err != nil {
 			return err
@@ -3016,8 +3054,12 @@ func (bc *BlockChain) Close() error {
 	if bc.closed.Swap(true) {
 		return bc.closeErr
 	}
+	bc.SetSignerCacheSource(nil)
 	var closeErr error
 	defer func() {
+		if bc.sidecars != nil {
+			bc.sidecars.Detach()
+		}
 		bc.closeErr = closeErr
 	}()
 	// Drain the commit worker first: each completed commit posts a solidified
@@ -3107,8 +3149,13 @@ func (bc *BlockChain) Close() error {
 			closeErr = fmt.Errorf("close: sync head: %w", err)
 			return closeErr
 		}
+		if bc.sidecars != nil {
+			bc.sidecars.SaveAndClose(bc.db)
+		}
 		log.Info("Clean shutdown",
 			"head", persistedHead.Number(), "root", rawdb.ReadBlockStateRoot(bc.chaindb, persistedHead.Hash()))
+	} else if bc.sidecars != nil {
+		bc.sidecars.SaveAndClose(bc.db)
 	}
 	return nil
 }

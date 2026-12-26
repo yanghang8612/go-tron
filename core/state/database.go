@@ -2,6 +2,7 @@ package state
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/VictoriaMetrics/fastcache"
 	ethcommon "github.com/ethereum/go-ethereum/common"
@@ -45,6 +46,22 @@ type Database struct {
 	// is also shared by RPC/read-only StateDBs while canonical execution runs.
 	stateObjectPoolMu sync.Mutex
 	stateObjectPool   []*stateObject
+
+	// optStorageState caches whether Proposal 99/102 48-byte OptimizedStorageRowKey
+	// rows can exist in this database (0 = unknown, 1 = known-absent, 2 = active).
+	optStorageState atomic.Uint32
+}
+
+const (
+	optStorageStateUnknown uint32 = 0
+	optStorageStateAbsent  uint32 = 1
+	optStorageStateActive  uint32 = 2
+)
+
+func (db *Database) markOptimizedStorageActive() {
+	if db != nil {
+		db.optStorageState.Store(optStorageStateActive)
+	}
 }
 
 // NewDatabase creates a state database.

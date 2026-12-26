@@ -13,6 +13,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/core/state/domains"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
@@ -83,29 +84,30 @@ type deferredHistoryFlush struct {
 }
 
 type commitJob struct {
-	plan              *canonicalBlockExecution
-	block             *types.Block
-	blockData         []byte
-	captured          *state.CapturedCommit
-	layer             blockbuffer.InflightHandle
-	index             blockbuffer.LayerView
-	dynProps          *state.DynamicProperties
-	cycleRewards      cycleRewardAccumulatorSnapshot
-	txInfos           []*corepb.TransactionInfo
-	txInfoBatch       *transactionInfoBatch
-	txInfoBatchPool   *transactionInfoBatchPool
-	balanceTrace      *blockBalanceTraceData
-	deferredHistory   *deferredHistoryFlush
-	deferredCallTrace *rawdb.CallTraceBlockRecord
-	wasMaintenance    bool
-	maintOldWitnesses []tcommon.Address
-	maintNewWitnesses []tcommon.Address
-	hasPendingPrev    bool
-	pendingPrev       []tcommon.Address
-	pbftBlockEpoch    int64
-	pbftMaintEpoch    int64
+	plan               *canonicalBlockExecution
+	block              *types.Block
+	blockData          []byte
+	captured           *state.CapturedCommit
+	layer              blockbuffer.InflightHandle
+	index              blockbuffer.LayerView
+	dynProps           *state.DynamicProperties
+	cycleRewards       cycleRewardAccumulatorSnapshot
+	txInfos            []*corepb.TransactionInfo
+	txInfoBatch        *transactionInfoBatch
+	txInfoBatchPool    *transactionInfoBatchPool
+	balanceTrace       *blockBalanceTraceData
+	deferredHistory    *deferredHistoryFlush
+	deferredCallTrace  *rawdb.CallTraceBlockRecord
+	wasMaintenance     bool
+	maintOldWitnesses  []tcommon.Address
+	maintNewWitnesses  []tcommon.Address
+	hasPendingPrev     bool
+	pendingPrev        []tcommon.Address
+	pbftBlockEpoch     int64
+	pbftMaintEpoch     int64
 	isForkSwitch      bool
 	suppressHooks     bool
+	holdsCommitSlot   bool
 
 	// Async telemetry is joined without making either half wait: foreground
 	// commit capture/flush and worker fold/publish mark completion under this
@@ -184,8 +186,32 @@ func (bc *BlockChain) startCommitWorker() {
 	bc.commitWorkerWg.Add(1)
 	go func() {
 		defer bc.commitWorkerWg.Done()
+		maxBatch := max(1, bc.commitDepth-1)
+		batch := make([]*commitJob, 0, maxBatch)
 		for job := range bc.commitQueue {
-			bc.runCommitJob(job)
+			if maxBatch <= 1 || bc.commitTailTestHook != nil {
+				bc.runCommitJob(job)
+				continue
+			}
+			batch = append(batch[:0], job)
+		drainReady:
+			for len(batch) < maxBatch {
+				select {
+				case next, ok := <-bc.commitQueue:
+					if !ok {
+						break drainReady
+					}
+					batch = append(batch, next)
+				default:
+					break drainReady
+				}
+			}
+			if len(batch) == 1 {
+				bc.runCommitJob(batch[0])
+			} else {
+				bc.runCommitBatch(batch)
+			}
+			clear(batch)
 		}
 	}()
 }
@@ -274,24 +300,24 @@ func (bc *BlockChain) commitAsync(
 	//      - cycleRewards: a deep snapshot of the pending accumulator.
 	//    block / blockData / root / txInfos are immutable.
 	job := &commitJob{
-		plan:              plan,
-		block:             block,
-		blockData:         blockData,
-		captured:          captured,
-		layer:             hN,
-		dynProps:          bc.copyDynPropsForCommit(dynProps),
-		cycleRewards:      bc.cycleRewards.Snapshot(),
-		txInfos:           txInfos,
-		balanceTrace:      balanceTrace,
-		deferredHistory:   deferredHistory,
-		deferredCallTrace: deferredCallTrace,
-		wasMaintenance:    wasMaintenanceBlock,
-		maintOldWitnesses: maintOldWitnesses,
-		maintNewWitnesses: maintNewWitnesses,
-		hasPendingPrev:    hasPendingPrev,
-		pendingPrev:       pendingPrevWitnesses,
-		pbftBlockEpoch:    pbftBlockEpoch,
-		pbftMaintEpoch:    pbftMaintEpoch,
+		plan:               plan,
+		block:              block,
+		blockData:          blockData,
+		captured:           captured,
+		layer:              hN,
+		dynProps:           bc.copyDynPropsForCommit(dynProps),
+		cycleRewards:       bc.cycleRewards.Snapshot(),
+		txInfos:            txInfos,
+		balanceTrace:       balanceTrace,
+		deferredHistory:    deferredHistory,
+		deferredCallTrace:  deferredCallTrace,
+		wasMaintenance:     wasMaintenanceBlock,
+		maintOldWitnesses:  maintOldWitnesses,
+		maintNewWitnesses:  maintNewWitnesses,
+		hasPendingPrev:     hasPendingPrev,
+		pendingPrev:        pendingPrevWitnesses,
+		pbftBlockEpoch:     pbftBlockEpoch,
+		pbftMaintEpoch:     pbftMaintEpoch,
 		isForkSwitch:      plan.isForkSwitch,
 		suppressHooks:     bc.suppressReplayHooks,
 		telemetry:         stats,
@@ -407,16 +433,146 @@ func (bc *BlockChain) enqueueCommit(job *commitJob) {
 		bc.runCommitJob(job)
 		return
 	}
+	backpressured := false
+	var bpStart time.Time
+	if bc.commitSlots != nil {
+		select {
+		case bc.commitSlots <- struct{}{}:
+			job.holdsCommitSlot = true
+		default:
+			backpressured = true
+			asyncCommitBackpressureCounter.Inc(1)
+			bpStart = time.Now()
+			bc.commitSlots <- struct{}{}
+			job.holdsCommitSlot = true
+		}
+	}
 	asyncCommitEnqueueCounter.Inc(1)
 	select {
 	case bc.commitQueue <- job:
+		if backpressured {
+			asyncCommitBackpressureNanosCounter.Inc(time.Since(bpStart).Nanoseconds())
+		}
 		return
 	default:
 	}
-	asyncCommitBackpressureCounter.Inc(1)
-	start := time.Now()
+	if !backpressured {
+		asyncCommitBackpressureCounter.Inc(1)
+		bpStart = time.Now()
+	}
 	bc.commitQueue <- job
-	asyncCommitBackpressureNanosCounter.Inc(time.Since(start).Nanoseconds())
+	asyncCommitBackpressureNanosCounter.Inc(time.Since(bpStart).Nanoseconds())
+}
+
+func (bc *BlockChain) releaseCommitSlot(job *commitJob) {
+	if job != nil && job.holdsCommitSlot && bc.commitSlots != nil {
+		job.holdsCommitSlot = false
+		<-bc.commitSlots
+	}
+}
+
+// runCommitBatch folds and finalizes 2+ consecutive queued commit jobs together
+// using Montgomery simultaneous batch inversion (MuHashBatchSession ->
+// muhash3072.FinalizeSnapshots), paying one 3072-bit modular inverse across the
+// drained batch while preserving 100% of per-block bsr-<hash> rows, layer
+// commitment HEADs, hooks, and error-unwind semantics.
+func (bc *BlockChain) runCommitBatch(jobs []*commitJob) {
+	if len(jobs) == 0 {
+		return
+	}
+	if len(jobs) == 1 {
+		bc.runCommitJob(jobs[0])
+		return
+	}
+	if errPtr := bc.commitErr.Load(); errPtr != nil {
+		for _, j := range jobs {
+			bc.discardCommitJob(j)
+		}
+		return
+	}
+
+	contiguous := true
+	for i := 1; i < len(jobs); i++ {
+		if jobs[i] == nil || jobs[i-1] == nil || jobs[i].block == nil || jobs[i-1].block == nil ||
+			jobs[i].block.Number() != jobs[i-1].block.Number()+1 ||
+			jobs[i].block.ParentHash() != jobs[i-1].block.Hash() {
+			contiguous = false
+			break
+		}
+	}
+	if !contiguous {
+		for _, j := range jobs {
+			bc.runCommitJob(j)
+		}
+		return
+	}
+
+	targets := make([]domains.CommitmentDB, len(jobs))
+	for i, j := range jobs {
+		targets[i] = &j.index
+	}
+	sess := domains.BeginMuHashBatch(targets...)
+	defer sess.Close()
+
+	failedIdx := -1
+	var failedErr error
+	for i, j := range jobs {
+		foldStarted := time.Now()
+		if commitFoldHook != nil {
+			if err := commitFoldHook(j.block.Number()); err != nil {
+				j.deferredStateCommit += time.Since(foldStarted)
+				failedIdx = i
+				failedErr = err
+				break
+			}
+		}
+		_, err := j.captured.Fold(&j.index)
+		j.deferredStateCommit += time.Since(foldStarted)
+		if err != nil {
+			failedIdx = i
+			failedErr = err
+			break
+		}
+	}
+
+	if failedIdx == 0 {
+		sess.Close()
+		bc.finishCommitJob(jobs[0], tcommon.Hash{}, failedErr)
+		for i := 1; i < len(jobs); i++ {
+			bc.discardCommitJob(jobs[i])
+		}
+		return
+	}
+
+	validCount := len(jobs)
+	if failedIdx > 0 {
+		validCount = failedIdx
+		sess.Truncate(validCount)
+	}
+
+	finalizeStarted := time.Now()
+	roots, finErr := sess.Finalize()
+	finalizeShare := time.Since(finalizeStarted) / time.Duration(validCount)
+	for i := 0; i < validCount; i++ {
+		jobs[i].deferredStateCommit += finalizeShare
+	}
+	if finErr != nil {
+		bc.finishCommitJob(jobs[0], tcommon.Hash{}, finErr)
+		for i := 1; i < len(jobs); i++ {
+			bc.discardCommitJob(jobs[i])
+		}
+		return
+	}
+
+	for i := 0; i < validCount; i++ {
+		bc.finishCommitJob(jobs[i], roots[i], nil)
+	}
+	if failedIdx > 0 {
+		bc.finishCommitJob(jobs[failedIdx], tcommon.Hash{}, failedErr)
+		for i := failedIdx + 1; i < len(jobs); i++ {
+			bc.discardCommitJob(jobs[i])
+		}
+	}
 }
 
 // runCommitJob runs the deferred fold + ordered publish tail for one block on
@@ -454,6 +610,7 @@ func (bc *BlockChain) runCommitJob(job *commitJob) {
 
 func (bc *BlockChain) discardCommitJob(job *commitJob) {
 	defer bc.commitPending.done()
+	defer bc.releaseCommitSlot(job)
 	if job != nil && job.block != nil {
 		bc.pendingTxIndex.RemoveBlock(job.block.Number())
 	}
@@ -471,6 +628,7 @@ func (bc *BlockChain) discardCommitJob(job *commitJob) {
 
 func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr error) {
 	defer bc.commitPending.done()
+	defer bc.releaseCommitSlot(job)
 	defer job.txInfoBatchPool.release(job.txInfoBatch)
 	defer job.captured.Release()
 	if job.deferredHistory != nil && job.deferredHistory.release != nil {

@@ -6830,12 +6830,22 @@ func TestRound9_R8P301_NonQuadraticOverlayClearSyntheticAndRollback(t *testing.T
 		}
 		var sampleCleared tcommon.Hash
 		binary.BigEndian.PutUint32(sampleCleared[28:], uint32(nSurviving+1))
-		if got := s2.GetState(addr, sampleCleared); got != (tcommon.Hash{}) {
-			t.Fatalf("cleared legacy logical slot read=%x, want zero after opt override clear", got)
+		if _, stillDirty := obj.dirtyStorage[sampleCleared]; stillDirty {
+			t.Fatal("expected cleared legacy logical slot removed from obj.dirtyStorage")
+		}
+		if _, stillCached := obj.storage[sampleCleared]; stillCached {
+			t.Fatal("expected cleared legacy logical slot removed from obj.storage")
+		}
+		sampleLeg := LegacyStorageRowKey(addr, sampleCleared, meta)
+		if gotLeg, okLeg, err := s2.GetAccountKV(addr, kvdomains.ContractStorage, sampleLeg[:]); err != nil || okLeg {
+			t.Fatalf("cleared legacy physical row=(%x,%v,%v), want absent", gotLeg, okLeg, err)
 		}
 		sampleOpt := appendOptimizedStorageRowKeyWithAddrHash(nil, addrHash, sampleCleared)
 		if gotOpt, okOpt, err := s2.GetAccountKV(addr, kvdomains.ContractStorage, sampleOpt); err != nil || !okOpt || !bytes.Equal(gotOpt, tcommon.Hash{31: 0xee}.Bytes()) {
 			t.Fatalf("cleared slot opt row=(%x,%v,%v), want 0xee", gotOpt, okOpt, err)
+		}
+		if got := s2.GetState(addr, sampleCleared); got != (tcommon.Hash{31: 0xee}) {
+			t.Fatalf("logical GetState after 48B opt override=%x, want 0xee", got)
 		}
 		var sampleSurviving tcommon.Hash
 		binary.BigEndian.PutUint32(sampleSurviving[28:], 1)

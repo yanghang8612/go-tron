@@ -3,7 +3,9 @@ package state
 import (
 	"bytes"
 	"fmt"
+
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/types"
 )
@@ -255,9 +257,16 @@ func (v *TVMStorage) Read(s *StateDB, addr tcommon.Address, slot tcommon.Hash) (
 		})
 		return tcommon.Hash{}, false, false, nil
 	}
-	raw, found, err := s.getAccountKVForDecoding(addr, kvdomains.ContractStorage, newKey[:])
-	if err != nil {
-		return tcommon.Hash{}, false, false, err
+	var (
+		raw   []byte
+		found bool
+		err   error
+	)
+	if !s.definitelyAbsentSolidifiedContractStorage(obj, addr, newKey[:]) {
+		raw, found, err = s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.ContractStorage, newKey[:])
+		if err != nil {
+			return tcommon.Hash{}, false, false, err
+		}
 	}
 	if found {
 		value, err := decodeStorageValueHash("read optimized contract storage", raw)
@@ -294,9 +303,13 @@ func (v *TVMStorage) Read(s *StateDB, addr tcommon.Address, slot tcommon.Hash) (
 		}
 	}
 	s.storageRowKeyScratch = legacy
-	raw, found, err = s.getAccountKVForDecoding(addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:])
-	if err != nil {
-		return tcommon.Hash{}, false, false, err
+	found = false
+	raw = nil
+	if !s.definitelyAbsentSolidifiedContractStorage(obj, addr, s.storageRowKeyScratch[:]) {
+		raw, found, err = s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:])
+		if err != nil {
+			return tcommon.Hash{}, false, false, err
+		}
 	}
 	if taken {
 		return tcommon.Hash{}, false, found, nil
@@ -400,17 +413,25 @@ func (v *TVMStorage) Write(s *StateDB, addr tcommon.Address, slot, value tcommon
 			// storageOverlayEpoch): preserveLegacy is true whenever an
 			// optimized row already exists or no legacy row exists
 			// (Storage.java:228-249).
-			_, optFound, err := s.getAccountKVForDecoding(addr, kvdomains.ContractStorage, newKey[:])
-			if err != nil {
-				return err
+			var optFound bool
+			if !s.definitelyAbsentSolidifiedContractStorage(obj, addr, newKey[:]) {
+				var err error
+				_, optFound, err = s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.ContractStorage, newKey[:])
+				if err != nil {
+					return err
+				}
 			}
 			if optFound {
 				preserveLegacy = true
 			} else {
 				s.storageRowKeyScratch = legacy
-				_, legFound, err := s.getAccountKVForDecoding(addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:])
-				if err != nil {
-					return err
+				var legFound bool
+				if !s.definitelyAbsentSolidifiedContractStorage(obj, addr, s.storageRowKeyScratch[:]) {
+					var err error
+					_, legFound, err = s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:])
+					if err != nil {
+						return err
+					}
 				}
 				if legFound {
 					legacyFound = true
@@ -561,6 +582,11 @@ func (s *StateDB) readLegacyTVMStorageRowForObject(obj *stateObject, addr tcommo
 			return cached.value, nil, true, true, true, nil
 		}
 		return cached.value, bytes.Clone(cached.beforeNon32), true, false, true, nil
+	}
+	// Never cache a filter-derived negative answer onto stateObject: always
+	// re-evaluate overlays (or fall through to durable lookup) on future reads.
+	if s.definitelyAbsentSolidifiedContractStorage(obj, addr, s.storageRowKeyScratch[:]) {
+		return tcommon.Hash{}, nil, false, false, false, nil
 	}
 	raw, exists, err := s.readAccountKVLatestBorrowed(addr, obj.accountKVGeneration, kvdomains.ContractStorage, s.storageRowKeyScratch[:], true)
 	if err != nil {
@@ -832,4 +858,36 @@ func (s *StateDB) WriteLegacyTVMStorageRow(addr tcommon.Address, key, value tcom
 		return s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, false)
 	}
 	return s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, false)
+}
+
+// definitelyAbsentSolidifiedContractStorage consults an attached solidified
+// negative-SLOAD filter ONLY after proving that no uncommitted StateDB overlay,
+// CommitScope pending batch, or unsolidified blockbuffer layer holds a mutation
+// for (addr, obj.accountKVGeneration, logicalKey). Any uncertainty returns false
+// and falls through to normal durable lookup (0.000% false negatives).
+func (s *StateDB) definitelyAbsentSolidifiedContractStorage(obj *stateObject, addr tcommon.Address, logicalKey []byte) bool {
+	if s == nil || obj == nil || obj.deleted || obj.created || obj.overrideClearedStorage || hasFreshAccountKVGeneration(obj) {
+		return false
+	}
+	if len(obj.kvDirty) > 0 {
+		if _, ok := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, logicalKey); ok {
+			return false
+		}
+	}
+	if s.accountKVLatestReader != nil {
+		reader, ok := s.accountKVLatestReader.(*commitScopeLatestReader)
+		if !ok || reader == nil || reader.writer == nil || reader.atomicScope != nil {
+			return false
+		}
+		if reader.writer.mayHavePendingKV(addr, kvdomains.ContractStorage) {
+			if _, ok := reader.writer.pending[accountKVLatestPendingLookupKey(addr, obj.accountKVGeneration, kvdomains.ContractStorage, logicalKey)]; ok {
+				return false
+			}
+		}
+	}
+	var scopeProber any
+	if s.storageReadScope != nil {
+		scopeProber = s.storageReadScope
+	}
+	return rawdb.DefinitelyAbsentSolidifiedContractStorage(s.accountKVIndex(), scopeProber, addr, obj.accountKVGeneration, logicalKey)
 }

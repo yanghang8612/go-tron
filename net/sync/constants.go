@@ -61,3 +61,64 @@ var SyncFetchTimeout = 30 * time.Second
 // progress. Detailed per-window execution diagnostics remain available at
 // debug level. Exposed as a var so tests can shrink it.
 var StatsReportInterval = 30 * time.Second
+
+// Bulk-sync EWMA + p95-RTT remote-queue peer scheduler and straggler-hedging
+// tunables. Wire request sizes and anti-ban intervals remain strictly aligned
+// with java-tron (MaxFetchBatch = 100, MinFetchRequestInterval = 400ms).
+const (
+	// SchedulerEWMAAlpha is the EWMA smoothing factor (0.25) applied to
+	// verified delivery throughput, RTT, and RTT mean deviation.
+	SchedulerEWMAAlpha = 0.25
+
+	// DefaultPeerRTT is the cold-start RTT prior before sync RTT samples arrive.
+	DefaultPeerRTT = 250 * time.Millisecond
+
+	// DefaultPeerRTTVar is the cold-start RTT mean-deviation prior.
+	// Together with DefaultPeerRTT, cold-start p95RTT = 450ms and 1.25*p95RTT
+	// clamps cleanly to MinSyncHedgeDelay (600ms).
+	DefaultPeerRTTVar = 100 * time.Millisecond
+
+	// MinPeerRTT floors measured RTT samples so transfer/jitter floors stay positive.
+	MinPeerRTT = 5 * time.Millisecond
+
+	// MaxPeerRTTSample caps outlier RTT observations folded into EWMA state.
+	MaxPeerRTTSample = 60 * time.Second
+
+	// DefaultPeerBytesPerSec is the cold-start verified delivery throughput prior (2 MiB/s).
+	DefaultPeerBytesPerSec = 2.0 * 1024 * 1024
+
+	// MinPeerBytesPerSec floors EWMA throughput to prevent division by zero.
+	MinPeerBytesPerSec = 16.0 * 1024
+
+	// DefaultBatchTargetBytes is the nominal byte budget for a 100-block
+	// FETCH_INV_DATA batch when ranking peers before body sizes are known.
+	DefaultBatchTargetBytes = 256 * 1024
+
+	// SchedulerTimeoutPenaltyBase is the initial expected-completion penalty
+	// added for consecutive fetch timeouts (doubles per streak step).
+	SchedulerTimeoutPenaltyBase = 2 * time.Second
+
+	// SchedulerTimeoutPenaltyMax caps the exponential timeout-streak penalty.
+	SchedulerTimeoutPenaltyMax = 32 * time.Second
+
+	// SchedulerStragglerPenaltyStep penalizes peers whose head-of-line batches
+	// stall into straggler hedging until verified delivery recovers.
+	SchedulerStragglerPenaltyStep = 750 * time.Millisecond
+
+	// SyncHedgeRTTMultiplier scales peer p95RTT to derive straggler hedge delay.
+	SyncHedgeRTTMultiplier = 1.25
+
+	// MinSyncHedgeDelay is the lower clamp bound on head-of-line hedge wait.
+	MinSyncHedgeDelay = 600 * time.Millisecond
+
+	// MaxSyncHedgeDelay is the upper clamp bound on head-of-line hedge wait,
+	// and caps total unhedged head-of-line stall time under trickle attacks.
+	MaxSyncHedgeDelay = 3 * time.Second
+
+	// MaxConcurrentSyncHedges bounds simultaneous in-flight bulk-sync hedges.
+	MaxConcurrentSyncHedges = 4
+
+	// SyncHedgeCheckInterval is the fallback timer cadence while waiting for
+	// candidate peers or 400ms anti-ban request pacing windows to open.
+	SyncHedgeCheckInterval = 50 * time.Millisecond
+)

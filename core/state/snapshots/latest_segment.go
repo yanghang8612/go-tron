@@ -22,6 +22,7 @@ import (
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
+	"github.com/tronprotocol/go-tron/core/rawdb/pebbledb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
 
@@ -1609,6 +1610,27 @@ func (m *Manager) restoreLatestBoundWithOptions(db ethdb.KeyValueWriter, txNum u
 			return err
 		}
 	}
+	if _, hasSSTStore := pebbledb.ResolveSSTIngestStore(db); hasSSTStore {
+		empty, emptyErr := isLatestBulkRestoreTargetEmpty(db)
+		if emptyErr != nil {
+			return emptyErr
+		}
+		if empty {
+			_, err := restoreLatestParallelSSTAndMuHashBoundContext(
+				context.Background(),
+				m,
+				manifest,
+				db,
+				txNum,
+				binding,
+				pebbledb.SSTWriterOptions{},
+				0,
+				false,
+			)
+			return err
+		}
+	}
+
 	collector, err := etl.NewCollector(opts.collectorOptions())
 	if err != nil {
 		return fmt.Errorf("snapshots: create latest restore ETL collector: %w", err)

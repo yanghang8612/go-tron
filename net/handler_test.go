@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math/rand"
 	stdnet "net"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1930,5 +1932,175 @@ func TestFallbackSyncCandidatesRanksHighestEligiblePeerFirst(t *testing.T) {
 	}
 	if got[3].ID() != pBlocked.ID() {
 		t.Fatalf("ineligible peer should rank last, got %s", got[3].ID())
+	}
+}
+
+// TestCompareRankedSyncCandidatesStrictWeakOrder (P2-7) verifies that
+// compareRankedSyncCandidates eliminates the A<C<B<A non-transitivity cycle and
+// satisfies all strict-weak-order axioms (irreflexivity, asymmetry/antisymmetry,
+// transitivity, and transitivity of equivalence) exhaustively across a structured
+// Cartesian candidate space as well as randomized triples and sort permutations.
+func TestCompareRankedSyncCandidatesStrictWeakOrder(t *testing.T) {
+	checkAxiomsOnTriple := func(a, b, c rankedSyncCandidate) {
+		t.Helper()
+		if compareRankedSyncCandidates(a, a) {
+			t.Fatalf("irreflexivity violated for %+v", a)
+		}
+		ab := compareRankedSyncCandidates(a, b)
+		ba := compareRankedSyncCandidates(b, a)
+		if ab && ba {
+			t.Fatalf("asymmetry/antisymmetry violated for a=%+v b=%+v", a, b)
+		}
+		bc := compareRankedSyncCandidates(b, c)
+		ac := compareRankedSyncCandidates(a, c)
+		if ab && bc && !ac {
+			t.Fatalf("transitivity violated: a<b && b<c but !(a<c)\na=%+v\nb=%+v\nc=%+v", a, b, c)
+		}
+		ca := compareRankedSyncCandidates(c, a)
+		cb := compareRankedSyncCandidates(c, b)
+		eqAB := !ab && !ba
+		eqBC := !bc && !cb
+		eqAC := !ac && !ca
+		if eqAB && eqBC && !eqAC {
+			t.Fatalf("equivalence transitivity violated: a~b && b~c but !(a~c)\na=%+v\nb=%+v\nc=%+v", a, b, c)
+		}
+	}
+
+	// 1) Explicit regression for the audit cycle A<C<B<A (Codex F07 / DSH F12).
+	candA := rankedSyncCandidate{
+		coversBatch:  true,
+		penalized:    false,
+		expectedComp: 3000 * time.Millisecond,
+		headNum:      200,
+		latencyMs:    50,
+		peerID:       "peer-a",
+	}
+	candB := rankedSyncCandidate{
+		coversBatch:  true,
+		penalized:    true,
+		expectedComp: 1500 * time.Millisecond,
+		headNum:      200,
+		latencyMs:    50,
+		peerID:       "peer-b",
+	}
+	candC := rankedSyncCandidate{
+		coversBatch:  false,
+		penalized:    false,
+		expectedComp: 300 * time.Millisecond,
+		headNum:      150,
+		latencyMs:    50,
+		peerID:       "peer-c",
+	}
+	for _, x := range []rankedSyncCandidate{candA, candB, candC} {
+		for _, y := range []rankedSyncCandidate{candA, candB, candC} {
+			for _, z := range []rankedSyncCandidate{candA, candB, candC} {
+				checkAxiomsOnTriple(x, y, z)
+			}
+		}
+	}
+	perms := [][]rankedSyncCandidate{
+		{candA, candB, candC},
+		{candA, candC, candB},
+		{candB, candA, candC},
+		{candB, candC, candA},
+		{candC, candA, candB},
+		{candC, candB, candA},
+	}
+	for idx, p := range perms {
+		cp := append([]rankedSyncCandidate(nil), p...)
+		sort.Slice(cp, func(i, j int) bool {
+			return compareRankedSyncCandidates(cp[i], cp[j])
+		})
+		if cp[0].peerID != "peer-a" || cp[1].peerID != "peer-c" || cp[2].peerID != "peer-b" {
+			t.Fatalf("perm %d sorted to [%s, %s, %s], want [peer-a, peer-c, peer-b]",
+				idx, cp[0].peerID, cp[1].peerID, cp[2].peerID)
+		}
+	}
+
+	// 2) Exhaustive property check over all 96^3 = 884,736 ordered triples in a
+	// Cartesian grid covering all boolean combinations and tie boundaries.
+	var grid []rankedSyncCandidate
+	for _, covers := range []bool{false, true} {
+		for _, pen := range []bool{false, true} {
+			for _, ec := range []time.Duration{100 * time.Millisecond, 500 * time.Millisecond, 2 * time.Second} {
+				for _, head := range []uint64{120, 200} {
+					for _, lat := range []int64{10, 80} {
+						for _, pid := range []string{"p1", "p2"} {
+							grid = append(grid, rankedSyncCandidate{
+								headNum:      head,
+								peerID:       pid,
+								expectedComp: ec,
+								latencyMs:    lat,
+								coversBatch:  covers,
+								penalized:    pen,
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+	for i := range grid {
+		for j := range grid {
+			for k := range grid {
+				checkAxiomsOnTriple(grid[i], grid[j], grid[k])
+			}
+		}
+	}
+
+	// 3) Randomized property check over 100,000 triples (including real *peerState
+	// pointers) and sort permutation invariance across 50 random shuffles.
+	rng := rand.New(rand.NewSource(0x5eed2026))
+	peerPool := make([]*peerState, 8)
+	for i := range peerPool {
+		c1, c2 := stdnet.Pipe()
+		t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
+		p := p2p.NewPeer(c1, fmt.Sprintf("rand-peer-%02d", i), false, nil)
+		peerPool[i] = &peerState{
+			peer:    p,
+			headNum: uint64(100 + (i%4)*50),
+		}
+	}
+	randomCand := func() rankedSyncCandidate {
+		usePS := rng.Intn(2) == 0
+		var ps *peerState
+		if usePS {
+			ps = peerPool[rng.Intn(len(peerPool))]
+		}
+		return rankedSyncCandidate{
+			ps:           ps,
+			headNum:      uint64(100 + rng.Intn(5)*25),
+			peerID:       fmt.Sprintf("rand-peer-%02d", rng.Intn(8)),
+			expectedComp: time.Duration(rng.Intn(8)) * 125 * time.Millisecond,
+			latencyMs:    int64(rng.Intn(5)) * 20,
+			coversBatch:  rng.Intn(2) == 0,
+			penalized:    rng.Intn(2) == 0,
+		}
+	}
+	for iter := 0; iter < 100_000; iter++ {
+		checkAxiomsOnTriple(randomCand(), randomCand(), randomCand())
+	}
+
+	sample := make([]rankedSyncCandidate, 32)
+	for i := range sample {
+		sample[i] = randomCand()
+		sample[i].ps = nil
+		sample[i].peerID = fmt.Sprintf("unique-peer-%02d", i)
+	}
+	baseline := append([]rankedSyncCandidate(nil), sample...)
+	sort.Slice(baseline, func(i, j int) bool {
+		return compareRankedSyncCandidates(baseline[i], baseline[j])
+	})
+	for s := 0; s < 50; s++ {
+		perm := append([]rankedSyncCandidate(nil), sample...)
+		rng.Shuffle(len(perm), func(i, j int) { perm[i], perm[j] = perm[j], perm[i] })
+		sort.Slice(perm, func(i, j int) bool {
+			return compareRankedSyncCandidates(perm[i], perm[j])
+		})
+		for i := range perm {
+			if perm[i].peerID != baseline[i].peerID {
+				t.Fatalf("shuffle %d index %d produced %s, want %s", s, i, perm[i].peerID, baseline[i].peerID)
+			}
+		}
 	}
 }

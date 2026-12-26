@@ -179,7 +179,7 @@ func RestoreStagedBodies(start uint64, limit int, targetHead uint64, buffer map[
 		}
 		if existing, exists := buffer[row.Number]; exists {
 			result.RestoredBytes -= int64(len(existing.Raw))
-			if bufferedHashes != nil {
+			if bufferedHashes != nil && existing.Hash != bid.Hash {
 				delete(bufferedHashes, existing.Hash)
 			}
 		}

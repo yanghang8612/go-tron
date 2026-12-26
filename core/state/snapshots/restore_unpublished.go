@@ -54,6 +54,11 @@ func newUnpublishedRestore(db ethdb.KeyValueWriter) (*unpublishedRestore, error)
 	if err := rawdb.CheckEmptyStateCommitmentSources(store); err != nil {
 		return nil, fmt.Errorf("snapshots: nonempty restore target: %w", err)
 	}
+	if err := rawdb.IterateStateCode(store, func(rawdb.StateCodeRow) (bool, error) {
+		return false, errors.New("residual state code present")
+	}); err != nil {
+		return nil, fmt.Errorf("snapshots: nonempty restore target: %w", err)
+	}
 	if err := rawdb.WriteStateCommitmentRestoreMarker(store); err != nil {
 		return nil, err
 	}
@@ -209,6 +214,21 @@ type executionKeyCapture struct{ keys map[string]bool }
 
 func (c *executionKeyCapture) Put(key, value []byte) error { c.keys[string(key)] = true; return nil }
 func (c *executionKeyCapture) Delete(key []byte) error     { c.keys[string(key)] = true; return nil }
+
+func (s *unpublishedRestore) Unwrap() ethdb.KeyValueStore {
+	if s == nil {
+		return nil
+	}
+	return s.KeyValueStore
+}
+
+func (s *unpublishedRestore) SSTIngestTarget() any {
+	if s == nil {
+		return nil
+	}
+	return s.KeyValueStore
+}
+func (s *unpublishedRestore) isFreshUnpublishedRestore() bool { return true }
 
 func (s *unpublishedRestore) WriteSnapshotTxRange(row rawdb.StateTxRange) error {
 	capture := new(keyCapture)

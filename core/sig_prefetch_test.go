@@ -13,6 +13,7 @@ import (
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
+	"github.com/tronprotocol/go-tron/core/forks"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/rawdb/pebbledb"
 	"github.com/tronprotocol/go-tron/core/state"
@@ -1281,4 +1282,689 @@ func TestStartSignaturePrewarmWithPointReadCursor(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestPrewarm_StrictEcdsaProposal100_ZeroLegacyWasteAndModeMismatchReplace proves:
+// (a) When Proposal 100 (allow_strict_ecdsa_validation == 1) is active,
+// StartSignaturePrewarm warms ONLY the strict ECDSA memo (RecoverSignersWithMode(true)),
+// achieving 100% cache hit on serial envelope validation with zero legacy
+// RecoverSigners() invocations; and
+// (b) If a lookahead SignaturePrewarmRun was started under legacy mode right
+// before Proposal 100 published to dynPropsCache, signaturePrewarmForBlocks
+// joins the stale-mode run and replaces it with a strict-mode run.
+func TestPrewarm_StrictEcdsaProposal100_ZeroLegacyWasteAndModeMismatchReplace(t *testing.T) {
+	witnessKey, witnessAddr := keyAndAddr(t)
+	senderKey, sender := keyAndAddr(t)
+	_, recipient := keyAndAddr(t)
+
+	genesis := fixedVerifyGenesis(witnessAddr, sender)
+	genesis.DynamicProperties["allow_strict_ecdsa_validation"] = 1
+
+	refChain := newVerifierChain(t, genesis)
+	refBytes, refHash := genesisTaposRef(t, refChain)
+	_ = refChain.Close()
+
+	const nBlocks, txsPerBlock = 4, 6
+	raw := produceSignedBlocks(t, genesis, witnessKey, nBlocks, func(h uint64) []*types.Transaction {
+		txs := make([]*types.Transaction, txsPerBlock)
+		for i := range txs {
+			txs[i] = buildTransferTxWithRef(t, sender, recipient, int32(h*100+uint64(i)+1), 0, refBytes, refHash, senderKey)
+		}
+		return txs
+	})
+
+	withMinTxs(1, func() {
+		bc := newVerifierChain(t, genesis)
+		defer func() { _ = bc.Close() }()
+
+		blocks := unmarshalBatch(t, raw)
+		run := bc.StartSignaturePrewarm(blocks)
+		if run == nil {
+			t.Fatal("expected non-nil SignaturePrewarmRun")
+		}
+		if !run.StrictECDSA() {
+			t.Fatal("expected SignaturePrewarmRun.StrictECDSA() == true when Proposal 100 is active")
+		}
+		run.Wait()
+
+		for bIdx, blk := range blocks {
+			for tIdx, tx := range blk.Transactions() {
+				if !tx.HasVerifiedSigners(true) {
+					t.Fatalf("block %d tx %d: strict signer memo not warmed", bIdx+1, tIdx)
+				}
+				if tx.HasCachedSigners(false) {
+					t.Fatalf("block %d tx %d: legacy signer memo was unexpectedly computed under Proposal 100", bIdx+1, tIdx)
+				}
+			}
+		}
+
+		var extraJobs atomic.Int64
+		prevHook := sigPrewarmJobHook
+		sigPrewarmJobHook = func() { extraJobs.Add(1) }
+		defer func() { sigPrewarmJobHook = prevHook }()
+
+		reusedBefore := blockPreprocessReusedRunsCounter.Snapshot().Count()
+		if err := bc.InsertSyncBlocksWithStageHookPrewarmed(blocks, nil, run); err != nil {
+			t.Fatalf("InsertSyncBlocksWithStageHookPrewarmed: %v", err)
+		}
+		if blockPreprocessReusedRunsCounter.Snapshot().Count()-reusedBefore != 1 {
+			t.Fatal("expected matching strict SignaturePrewarmRun to be reused")
+		}
+		if got := extraJobs.Load(); got != 0 {
+			t.Fatalf("reused prewarm run spawned %d duplicate jobs, want 0", got)
+		}
+		if got := bc.CurrentBlock().Number(); got != nBlocks {
+			t.Fatalf("head = %d, want %d", got, nBlocks)
+		}
+		// Confirm serial execution also never triggered legacy RecoverSigners().
+		for bIdx, blk := range blocks {
+			for tIdx, tx := range blk.Transactions() {
+				if tx.HasCachedSigners(false) {
+					t.Fatalf("block %d tx %d: serial execution unexpectedly computed legacy signer memo", bIdx+1, tIdx)
+				}
+			}
+		}
+	})
+
+	// Mode-mismatch replacement: lookahead started while strict=false, then DP flips to strict=true.
+	withMinTxs(1, func() {
+		legacyGenesis := fixedVerifyGenesis(witnessAddr, sender)
+		bc := newVerifierChain(t, legacyGenesis)
+		defer func() { _ = bc.Close() }()
+
+		blocks := unmarshalBatch(t, raw)
+		staleRun := bc.StartSignaturePrewarm(blocks)
+		if staleRun == nil || staleRun.StrictECDSA() {
+			t.Fatalf("expected legacy lookahead run before Proposal 100 flip, got %+v", staleRun)
+		}
+		dpFlipped := bc.DynProps()
+		dpFlipped.Set("allow_strict_ecdsa_validation", 1)
+		bc.SetDynPropsCacheForTest(dpFlipped)
+
+		mismatchBefore := blockPreprocessMismatchedRunsCounter.Snapshot().Count()
+		replacement := bc.signaturePrewarmForBlocksWithDupPrecheck(blocks, staleRun, true)
+		if replacement == nil || replacement == staleRun || !replacement.StrictECDSA() {
+			t.Fatal("expected stale legacy lookahead run to be replaced by a strict run after Proposal 100 flip")
+		}
+		replacement.Wait()
+		if blockPreprocessMismatchedRunsCounter.Snapshot().Count()-mismatchBefore != 1 {
+			t.Fatal("expected mismatched_runs counter increment on ECDSA mode transition")
+		}
+		for _, blk := range blocks {
+			for _, tx := range blk.Transactions() {
+				if !tx.HasVerifiedSigners(true) {
+					t.Fatal("replacement strict run did not warm strict signer memo")
+				}
+			}
+		}
+	})
+}
+
+// TestPrewarm_MidBatchProposal100FlipAndMidBlockPermissionUpdate exercises an
+// end-to-end 5-block DPoS batch where:
+//   - Block #1 records SR wire version 39 (forks.Version483).
+//   - Block #2 creates Proposal #1 ({100: 1} -> allow_strict_ecdsa_validation=1)
+//     expiring at t=12_000.
+//   - Block #3 approves Proposal #1 AND executes a transfer with a 69-byte
+//     trailing-garbage signature (legal pre-Proposal-100).
+//   - Block #4 (t=12_000) runs maintenance, activating Proposal 100 MID-BATCH.
+//   - Block #5 (t=21_000, post-maintenance) executes an intra-block
+//     AccountPermissionUpdateContract rotating sender's permission to a new
+//     2-of-3 multi-sig {keyB, keyC, keyD}, immediately followed IN THE SAME
+//     BLOCK by a TransferContract signed by {keyB, keyC}.
+//   - A companion bad batch [#1..#4, #5_bad69B] places a 69-byte trailing-garbage
+//     signature in Block #5: even though pre-batch legacy prewarm succeeds on it,
+//     serial post-maintenance validation MUST reject Block #5 with
+//     ErrInvalidTxSignature identically with prewarm ON and OFF.
+func TestPrewarm_MidBatchProposal100FlipAndMidBlockPermissionUpdate(t *testing.T) {
+	witnessKey, witnessAddr := keyAndAddr(t)
+	senderKey, sender := keyAndAddr(t)
+	keyB, addrB := keyAndAddr(t)
+	keyC, addrC := keyAndAddr(t)
+	_, addrD := keyAndAddr(t)
+	_, recipient := keyAndAddr(t)
+
+	const baseTime = int64(18_000) * 100_000_000 // 1_800_000_000_000 > HardForkTime (1596780000000)
+	cfg := *params.MainnetChainConfig
+	cfg.BlockVersion = forks.Version483(false)
+	genesis := &params.Genesis{
+		Config:    &cfg,
+		Timestamp: baseTime,
+		Accounts: []params.GenesisAccount{
+			{Address: witnessAddr, Balance: 5_000_000_000_000},
+			{Address: sender, Balance: 5_000_000_000_000},
+		},
+		Witnesses: []params.GenesisWitness{{Address: witnessAddr, VoteCount: 1000, URL: "http://sr1"}},
+		DynamicProperties: map[string]int64{
+			"maintenance_time_interval": 18_000,
+			"next_maintenance_time":     baseTime + 9_000,
+			"proposal_expire_time":      0,
+			"allow_multi_sign":          1,
+		},
+	}
+
+	newChain := func() *BlockChain {
+		diskdb := ethrawdb.NewMemoryDatabase()
+		if _, _, err := SetupGenesisBlock(diskdb, genesis); err != nil {
+			t.Fatal(err)
+		}
+		bc, err := NewBlockChain(diskdb, state.NewDatabase(diskdb), &cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bc.SetEngine(dpos.New(bc))
+		return bc
+	}
+
+	signTx := func(raw *corepb.TransactionRaw, keys ...*ecdsa.PrivateKey) *types.Transaction {
+		tx := types.NewTransactionFromPB(&corepb.Transaction{RawData: raw})
+		h := tx.Hash()
+		for _, k := range keys {
+			sig, err := crypto.Sign(h[:], k)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx.Proto().Signature = append(tx.Proto().Signature, sig)
+		}
+		return tx
+	}
+
+	producer := newChain()
+	defer func() { _ = producer.Close() }()
+	refBytes, refHash := genesisTaposRef(t, producer)
+	makeTransfer := func(ts int64, amount int64, permID int32, keys ...*ecdsa.PrivateKey) *types.Transaction {
+		param, err := anypb.New(&contractpb.TransferContract{
+			OwnerAddress: sender.Bytes(),
+			ToAddress:    recipient.Bytes(),
+			Amount:       amount,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return signTx(&corepb.TransactionRaw{
+			RefBlockBytes: refBytes,
+			RefBlockHash:  refHash,
+			Expiration:    ts + 60_000,
+			Timestamp:     ts,
+			Contract: []*corepb.Transaction_Contract{{
+				Type:         corepb.Transaction_Contract_TransferContract,
+				Parameter:    param,
+				PermissionId: permID,
+			}},
+		}, keys...)
+	}
+
+	wireBlocks := make([][]byte, 0, 5)
+	buildAndApply := func(ts int64, txs ...*types.Transaction) {
+		pool := txpool.New()
+		for _, tx := range txs {
+			if err := pool.Add(tx); err != nil {
+				t.Fatalf("pool.Add at ts=%d: %v", ts, err)
+			}
+		}
+		res, err := BuildBlock(producer, pool, witnessAddr, ts)
+		if err != nil {
+			t.Fatalf("BuildBlock at ts=%d: %v", ts, err)
+		}
+		if len(res.FailedTxIDs) != 0 || len(res.Block.Transactions()) != len(txs) {
+			t.Fatalf("BuildBlock at ts=%d packed %d/%d txs (failed=%v)", ts, len(res.Block.Transactions()), len(txs), res.FailedTxIDs)
+		}
+		if err := SignBlock(res.Block, witnessKey); err != nil {
+			t.Fatalf("SignBlock at ts=%d: %v", ts, err)
+		}
+		if err := producer.InsertBlock(res.Block); err != nil {
+			t.Fatalf("producer.InsertBlock at ts=%d: %v", ts, err)
+		}
+		b, err := res.Block.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wireBlocks = append(wireBlocks, b)
+	}
+
+	// Block #1 (t=baseTime+3000): normal transfer + records SR block version 40 (Version483).
+	buildAndApply(baseTime+3_000, makeTransfer(baseTime+3_000, 100, 0, senderKey))
+
+	// Block #2 (t=baseTime+6000): create Proposal #1 activating parameter 100 (Proposal 100) at baseTime+12_000.
+	propCreateAny, err := anypb.New(&contractpb.ProposalCreateContract{
+		OwnerAddress: witnessAddr.Bytes(),
+		Parameters:   map[int64]int64{100: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	propCreateTx := signTx(&corepb.TransactionRaw{
+		RefBlockBytes: refBytes,
+		RefBlockHash:  refHash,
+		Expiration:    baseTime + 66_000,
+		Timestamp:     baseTime + 6_000,
+		Contract: []*corepb.Transaction_Contract{{
+			Type:      corepb.Transaction_Contract_ProposalCreateContract,
+			Parameter: propCreateAny,
+		}},
+	}, witnessKey)
+	buildAndApply(baseTime+6_000, propCreateTx)
+
+	// Block #3 (t=baseTime+9000): approve Proposal #1 + include a 69-byte trailing-garbage signature tx (valid pre-100!).
+	propApproveAny, err := anypb.New(&contractpb.ProposalApproveContract{
+		OwnerAddress:  witnessAddr.Bytes(),
+		ProposalId:    1,
+		IsAddApproval: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	propApproveTx := signTx(&corepb.TransactionRaw{
+		RefBlockBytes: refBytes,
+		RefBlockHash:  refHash,
+		Expiration:    baseTime + 69_000,
+		Timestamp:     baseTime + 9_000,
+		Contract: []*corepb.Transaction_Contract{{
+			Type:      corepb.Transaction_Contract_ProposalApproveContract,
+			Parameter: propApproveAny,
+		}},
+	}, witnessKey)
+	pre100Tx69 := makeTransfer(baseTime+9_000, 200, 0, senderKey)
+	pre100Tx69.Proto().Signature[0] = append(append([]byte(nil), pre100Tx69.Proto().Signature[0]...), 0xca, 0xfe, 0xba, 0xbe)
+	buildAndApply(baseTime+9_000, propApproveTx, pre100Tx69)
+
+	// Block #4 (t=baseTime+27000): maintenance boundary #2 activates Proposal 100!
+	if producer.DynProps().AllowStrictEcdsaValidation() {
+		t.Fatal("Proposal 100 unexpectedly active before maintenance block #4")
+	}
+	buildAndApply(baseTime+27_000, makeTransfer(baseTime+27_000, 300, 0, senderKey))
+	if !producer.DynProps().AllowStrictEcdsaValidation() {
+		t.Fatal("expected maintenance block #4 to activate Proposal 100 (allow_strict_ecdsa_validation=1)")
+	}
+
+	// Compute exact post-maintenance timestamp for Block #5.
+	dpAfter4 := producer.DynProps()
+	ts5 := dpos.SlotTime(1, producer.CurrentBlock().Timestamp(), producer.GenesisTimestamp(), dpAfter4.StateFlag() == 1, dpAfter4.MaintenanceSkipSlots())
+	parent4 := producer.CurrentBlock()
+
+	// Build bad Block #5_bad69B first against parent4: a 69-byte trailing-garbage sig MUST now fail!
+	post100BadTx69 := makeTransfer(ts5, 400, 0, senderKey)
+	post100BadTx69.Proto().Signature[0] = append(append([]byte(nil), post100BadTx69.Proto().Signature[0]...), 0x11, 0x22, 0x33, 0x44)
+	badBlk5PB := &corepb.Block{
+		BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{
+			Number:         5,
+			Timestamp:      ts5,
+			ParentHash:     parent4.Hash().Bytes(),
+			WitnessAddress: witnessAddr.Bytes(),
+			Version:        cfg.EffectiveBlockVersion(),
+		}},
+		Transactions: []*corepb.Transaction{post100BadTx69.Proto()},
+	}
+	setTestBlockTransactionMerkleRoot(t, badBlk5PB)
+	badBlk5 := types.NewBlockFromPB(badBlk5PB)
+	if err := SignBlock(badBlk5, witnessKey); err != nil {
+		t.Fatal(err)
+	}
+	badBlk5Bytes, err := badBlk5.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	badWireBatch := append(append([][]byte(nil), wireBlocks...), badBlk5Bytes)
+
+	// Build valid Block #5 with intra-block AccountPermissionUpdateContract (tx0)
+	// rotating sender's owner + active(2) permission to 2-of-3 {addrB, addrC, addrD},
+	// followed in the SAME block by a TransferContract (tx1, permission_id=2) signed by {keyB, keyC}.
+	ops := make([]byte, 32)
+	transferOp := int(corepb.Transaction_Contract_TransferContract)
+	ops[transferOp/8] |= 1 << uint(transferOp%8)
+	permAny, err := anypb.New(&contractpb.AccountPermissionUpdateContract{
+		OwnerAddress: sender.Bytes(),
+		Owner: &corepb.Permission{
+			Type:           corepb.Permission_Owner,
+			PermissionName: "owner",
+			Threshold:      2,
+			Keys: []*corepb.Key{
+				{Address: addrB.Bytes(), Weight: 1},
+				{Address: addrC.Bytes(), Weight: 1},
+				{Address: addrD.Bytes(), Weight: 1},
+			},
+		},
+		Actives: []*corepb.Permission{{
+			Type:           corepb.Permission_Active,
+			Id:             2,
+			PermissionName: "active0",
+			Threshold:      2,
+			Operations:     ops,
+			Keys: []*corepb.Key{
+				{Address: addrB.Bytes(), Weight: 1},
+				{Address: addrC.Bytes(), Weight: 1},
+				{Address: addrD.Bytes(), Weight: 1},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	permUpdateTx := signTx(&corepb.TransactionRaw{
+		RefBlockBytes: refBytes,
+		RefBlockHash:  refHash,
+		Expiration:    ts5 + 60_000,
+		Timestamp:     ts5,
+		Contract: []*corepb.Transaction_Contract{{
+			Type:      corepb.Transaction_Contract_AccountPermissionUpdateContract,
+			Parameter: permAny,
+		}},
+	}, senderKey)
+	postRotTransferTx := makeTransfer(ts5, 555, 2, keyB, keyC)
+
+	goodBlk5PB := &corepb.Block{
+		BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{
+			Number:         5,
+			Timestamp:      ts5,
+			ParentHash:     parent4.Hash().Bytes(),
+			WitnessAddress: witnessAddr.Bytes(),
+			Version:        cfg.EffectiveBlockVersion(),
+		}},
+		Transactions: []*corepb.Transaction{permUpdateTx.Proto(), postRotTransferTx.Proto()},
+	}
+	setTestBlockTransactionMerkleRoot(t, goodBlk5PB)
+	goodBlk5 := types.NewBlockFromPB(goodBlk5PB)
+	if err := SignBlock(goodBlk5, witnessKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := producer.InsertBlock(goodBlk5); err != nil {
+		t.Fatalf("producer.InsertBlock(goodBlk5): %v", err)
+	}
+	goodBlk5Bytes, err := goodBlk5.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodWireBatch := append(append([][]byte(nil), wireBlocks...), goodBlk5Bytes)
+
+	// 1. Valid 5-block batch [#1..#5] must commit identically with prewarm ON and OFF.
+	runGood := func(minTxs int) (uint64, tcommon.Hash, int64) {
+		var head uint64
+		var root tcommon.Hash
+		var recipBal int64
+		withMinTxs(minTxs, func() {
+			vc := newChain()
+			defer func() { _ = vc.Close() }()
+			batch := unmarshalBatch(t, goodWireBatch)
+			if err := vc.InsertBlocks(batch); err != nil {
+				t.Fatalf("InsertBlocks goodWireBatch (minTxs=%d): %v", minTxs, err)
+			}
+			if !vc.DynProps().AllowStrictEcdsaValidation() {
+				t.Fatalf("minTxs=%d: Proposal 100 not active after block #5", minTxs)
+			}
+			if minTxs > 0 {
+				// Prewarm started at genesis (strict=false), warming legacy memo, while
+				// post-maintenance block #5 ALSO populated strict memo on its txs!
+				for i, tx := range batch[4].Transactions() {
+					if !tx.HasVerifiedSigners(true) {
+						t.Fatalf("block #5 tx %d missing verified strict signer memo after mid-batch Proposal 100 flip", i)
+					}
+				}
+			}
+			head = vc.CurrentBlock().Number()
+			root = vc.HeadStateRoot()
+			sdb, err := vc.openCurrentState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			recipBal = sdb.GetBalance(recipient)
+		})
+		return head, root, recipBal
+	}
+	headOn, rootOn, balOn := runGood(1)
+	headOff, rootOff, balOff := runGood(0)
+	if headOn != 5 || headOff != 5 || rootOn != rootOff || balOn != balOff || balOn != 100+200+300+555 {
+		t.Fatalf("mid-batch Proposal 100 + mid-block permission update divergence: on=(head=%d root=%x bal=%d) off=(head=%d root=%x bal=%d)",
+			headOn, rootOn, balOn, headOff, rootOff, balOff)
+	}
+
+	// 2. Bad 5-block batch [#1..#4, #5_bad69B] must reject at index 4 (Block #5) with
+	// ErrInvalidTxSignature identically with prewarm ON and OFF, proving pre-batch
+	// legacy prewarming never leaks across a mid-batch Proposal 100 activation.
+	for _, minTxs := range []int{1, 0} {
+		withMinTxs(minTxs, func() {
+			vc := newChain()
+			defer func() { _ = vc.Close() }()
+			batch := unmarshalBatch(t, badWireBatch)
+			err := vc.InsertBlocks(batch)
+			if !errors.Is(err, ErrInvalidTxSignature) {
+				t.Fatalf("badWireBatch (minTxs=%d) err = %v, want ErrInvalidTxSignature", minTxs, err)
+			}
+			var rangeErr *InsertBlocksError
+			if !errors.As(err, &rangeErr) || rangeErr.Index != 4 {
+				t.Fatalf("badWireBatch (minTxs=%d) rangeErr = %v, want index 4", minTxs, err)
+			}
+			if got := vc.CurrentBlock().Number(); got != 4 {
+				t.Fatalf("badWireBatch (minTxs=%d) head = %d, want 4", minTxs, got)
+			}
+		})
+	}
+}
+
+// TestPrewarm_OversizedMultiSigDoSCap verifies that transactions carrying more
+// than maxPrewarmSignatures (5) signatures skip background ECDSA recovery
+// entirely so hostile 50-signature spam is rejected with ErrTooManySignatures
+// in O(1) with zero ECDSA recoveries on both worker and serial paths, while an
+// account explicitly configured in state with >5 keys still validates inline
+// with zero consensus divergence.
+func TestPrewarm_OversizedMultiSigDoSCap(t *testing.T) {
+	witnessKey, witnessAddr := keyAndAddr(t)
+	senderKey, sender := keyAndAddr(t)
+	_, recipient := keyAndAddr(t)
+
+	genesis := fixedVerifyGenesis(witnessAddr, sender)
+	genesis.DynamicProperties["allow_strict_ecdsa_validation"] = 1
+
+	bcForRef := newVerifierChain(t, genesis)
+	refBytes, refHash := genesisTaposRef(t, bcForRef)
+	_ = bcForRef.Close()
+
+	// Craft a hostile tx attaching 50 garbage 65-byte signatures (>> maxPrewarmSignatures=5).
+	spamTx := buildTransferTxWithRef(t, sender, recipient, 99, 0, refBytes, refHash)
+	garbageSigs := make([][]byte, 50)
+	for i := range garbageSigs {
+		sig := make([]byte, 65)
+		sig[0] = byte(i + 1)
+		sig[32] = byte(i + 1)
+		sig[64] = 27
+		garbageSigs[i] = sig
+	}
+	spamTx.Proto().Signature = garbageSigs
+
+	const badHeight = 3
+	pbBlocks := produceBatchWithBadTx(t, genesis, witnessKey, badHeight, refBytes, refHash, sender, recipient, senderKey, spamTx)
+
+	for _, minTxs := range []int{1, 0} {
+		withMinTxs(minTxs, func() {
+			vc := newVerifierChain(t, genesis)
+			defer func() { _ = vc.Close() }()
+			batch := unmarshalBatch(t, pbBlocks)
+			skippedBefore := blockPreprocessOversizedSigsSkippedCounter.Snapshot().Count()
+
+			err := vc.InsertBlocks(batch)
+			if !errors.Is(err, ErrTooManySignatures) {
+				t.Fatalf("minTxs=%d: err = %v, want ErrTooManySignatures", minTxs, err)
+			}
+			var rangeErr *InsertBlocksError
+			if !errors.As(err, &rangeErr) || rangeErr.Index != badHeight-1 {
+				t.Fatalf("minTxs=%d: rangeErr = %v, want index %d", minTxs, err, badHeight-1)
+			}
+			if got := vc.CurrentBlock().Number(); got != badHeight-1 {
+				t.Fatalf("minTxs=%d: head = %d, want %d", minTxs, got, badHeight-1)
+			}
+
+			badBlockTx := batch[badHeight-1].Transactions()[0]
+			if minTxs > 0 {
+				if blockPreprocessOversizedSigsSkippedCounter.Snapshot().Count()-skippedBefore != 1 {
+					t.Fatal("expected oversized_sigs_skipped counter increment during prewarm")
+				}
+			}
+			// Neither background prewarm nor serial ValidateTxEnvelopeOnNetwork may run
+			// ECDSA recovery on the 50-signature spam transaction!
+			if badBlockTx.HasCachedSigners(false) || badBlockTx.HasCachedSigners(true) {
+				t.Fatalf("minTxs=%d: 50-sig spam tx unexpectedly ran ECDSA recovery", minTxs)
+			}
+		})
+	}
+
+	// Consensus fallback check: if an account in StateDB explicitly holds a 6-key
+	// permission (> maxPrewarmSignatures=5), prewarm skips background recovery and
+	// ValidateTxEnvelopeOnNetwork recovers all 6 signers inline identically.
+	const customKeys = maxPrewarmSignatures + 1
+	keys := make([]*ecdsa.PrivateKey, customKeys)
+	permKeys := make([]*corepb.Key, customKeys)
+	for i := 0; i < customKeys; i++ {
+		k, addr := keyAndAddr(t)
+		keys[i] = k
+		permKeys[i] = &corepb.Key{Address: addr.Bytes(), Weight: 1}
+	}
+	tx6 := buildTransferTxWithRef(t, sender, recipient, 123, 0, refBytes, refHash, keys...)
+	blk6 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1}},
+		Transactions: []*corepb.Transaction{tx6.Proto()},
+	})
+	withMinTxs(1, func() {
+		prewarmBlockSignaturesWithMode([]*types.Block{blk6}, nil, true)
+	})
+	wrappedTx6 := blk6.Transactions()[0]
+	if wrappedTx6.HasCachedSigners(true) || wrappedTx6.HasCachedSigners(false) {
+		t.Fatal("expected 6-signature tx to skip background prewarm")
+	}
+
+	mem := ethrawdb.NewMemoryDatabase()
+	statedb, err := state.New(tcommon.Hash{}, state.NewDatabase(mem))
+	if err != nil {
+		t.Fatal(err)
+	}
+	statedb.CreateAccount(sender, corepb.AccountType_Normal)
+	statedb.SetPermissions(sender, &corepb.Permission{
+		Type:           corepb.Permission_Owner,
+		PermissionName: "owner",
+		Threshold:      int64(customKeys),
+		Keys:           permKeys,
+	}, nil, nil)
+	dpStrict := state.NewDynamicProperties()
+	dpStrict.Set("allow_strict_ecdsa_validation", 1)
+	if err := ValidateTxEnvelopeOnNetwork(wrappedTx6, statedb, true, false, dpStrict); err != nil {
+		t.Fatalf("inline serial fallback for 6-key permission failed: %v", err)
+	}
+	if !wrappedTx6.HasVerifiedSigners(true) {
+		t.Fatal("expected serial fallback to populate strict verified signers")
+	}
+}
+
+// TestPrewarm_TxPoolSignerCacheSourceReuse proves that wiring TxPool as a
+// SignerCacheSource on BlockChain lets StartSignaturePrewarm / InsertBlocks
+// reuse already-verified strict ECDSA signer memos from TxPool without
+// re-running cgo ECDSA recovery, while refusing any same-txHash block
+// transaction whose signature bytes were tampered with.
+func TestPrewarm_TxPoolSignerCacheSourceReuse(t *testing.T) {
+	witnessKey, witnessAddr := keyAndAddr(t)
+	senderKey, sender := keyAndAddr(t)
+	_, recipient := keyAndAddr(t)
+
+	genesis := fixedVerifyGenesis(witnessAddr, sender)
+	genesis.DynamicProperties["allow_strict_ecdsa_validation"] = 1
+
+	// Build a signed block on a producer chain while capturing the admitted pool txs.
+	producer := newVerifierChain(t, genesis)
+	defer func() { _ = producer.Close() }()
+	refBytes, refHash := genesisTaposRef(t, producer)
+
+	const txCount = 8
+	livePool := txpool.New()
+	for i := 0; i < txCount; i++ {
+		tx := buildTransferTxWithRef(t, sender, recipient, int32(50+i), 0, refBytes, refHash, senderKey)
+		if err := producer.ValidateTransaction(tx); err != nil {
+			t.Fatalf("ValidateTransaction(%d): %v", i, err)
+		}
+		if !tx.HasVerifiedSigners(true) {
+			t.Fatalf("ValidateTransaction(%d) did not populate verified strict signer memo", i)
+		}
+		if err := livePool.Add(tx); err != nil {
+			t.Fatalf("livePool.Add(%d): %v", i, err)
+		}
+	}
+
+	buildPool := txpool.New()
+	for _, tx := range livePool.Pending() {
+		_ = buildPool.Add(tx)
+	}
+	res, err := BuildBlock(producer, buildPool, witnessAddr, int64(params.BlockProducedInterval))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SignBlock(res.Block, witnessKey); err != nil {
+		t.Fatal(err)
+	}
+	wireBytes, err := res.Block.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Fresh wire block inserted on verifier chain wired to livePool hits TxPool memos for all 8 txs.
+	withMinTxs(1, func() {
+		vc := newVerifierChain(t, genesis)
+		defer func() {
+			vc.SetSignerCacheSource(nil)
+			_ = vc.Close()
+		}()
+		vc.SetSignerCacheSource(livePool)
+
+		coldBlk, err := types.UnmarshalBlock(wireBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hitsBefore := blockPreprocessPoolMemoHitsCounter.Snapshot().Count()
+		if err := vc.InsertBlocks([]*types.Block{coldBlk}); err != nil {
+			t.Fatalf("InsertBlocks with TxPool SignerCacheSource: %v", err)
+		}
+		if got := blockPreprocessPoolMemoHitsCounter.Snapshot().Count() - hitsBefore; got != txCount {
+			t.Fatalf("pool_memo_hits = %d, want %d", got, txCount)
+		}
+		if vc.CurrentBlock().Number() != 1 {
+			t.Fatalf("head = %d, want 1", vc.CurrentBlock().Number())
+		}
+	})
+
+	// 2. Peer block tampering with signature bytes of a known pool txHash gets 0 pool hits and is rejected!
+	withMinTxs(1, func() {
+		vc := newVerifierChain(t, genesis)
+		defer func() {
+			vc.SetSignerCacheSource(livePool)
+			vc.SetSignerCacheSource(nil)
+			_ = vc.Close()
+		}()
+		vc.SetSignerCacheSource(livePool)
+
+		tamperedBlk, err := types.UnmarshalBlock(wireBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Replace tx[0]'s signature with a 69-byte trailing-garbage signature while keeping RawData (txHash) identical.
+		origSig := tamperedBlk.Proto().Transactions[0].Signature[0]
+		tamperedBlk.Proto().Transactions[0].Signature[0] = append(append([]byte(nil), origSig...), 0xaa, 0xbb, 0xcc, 0xdd)
+		setTestBlockTransactionMerkleRoot(t, tamperedBlk.Proto())
+		tamperedBlk.ResetHash()
+		if err := SignBlock(tamperedBlk, witnessKey); err != nil {
+			t.Fatal(err)
+		}
+		tamperedWire, err := tamperedBlk.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		freshTampered, err := types.UnmarshalBlock(tamperedWire)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		hitsBefore := blockPreprocessPoolMemoHitsCounter.Snapshot().Count()
+		err = vc.InsertBlocks([]*types.Block{freshTampered})
+		if !errors.Is(err, ErrInvalidTxSignature) {
+			t.Fatalf("tampered-signature block err = %v, want ErrInvalidTxSignature", err)
+		}
+		// Remaining 7 untampered txs hit TxPool, tampered tx[0] did NOT!
+		if got := blockPreprocessPoolMemoHitsCounter.Snapshot().Count() - hitsBefore; got != txCount-1 {
+			t.Fatalf("pool_memo_hits on 1-of-%d tampered block = %d, want %d", txCount, got, txCount-1)
+		}
+	})
 }

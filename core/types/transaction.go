@@ -1,6 +1,8 @@
 package types
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"sync"
@@ -128,12 +130,26 @@ type Transaction struct {
 	strictSignersErr   error
 	strictSignerInline [1]common.Address
 
+	// memoFlags publishes lock-free readiness bits after hashOnce, signersOnce,
+	// or strictSignersOnce finishes writing its memoized fields, establishing a
+	// happens-before edge for concurrent HasCachedSigners / CopySignerCacheFrom
+	// readers without spinning on or copying sync.Once.
+	memoFlags             atomic.Uint32
+	signersChecksum       atomic.Uint64
+	strictSignersChecksum atomic.Uint64
+
 	// validatedPermToken stamps the 1-based permission-update sequence token
 	// captured at ValidateTransaction entry so block building detects permission
 	// updates that committed between ValidateTransaction and TxPool.Add even if
 	// PruneToPool ran in between (0 means unstamped direct TxPool insertion).
 	validatedPermToken atomic.Uint64
 }
+
+const (
+	txMemoFlagHashReady uint32 = 1 << iota
+	txMemoFlagSignersReady
+	txMemoFlagStrictSignersReady
+)
 
 // TransactionSerializedSizes contains the protobuf size facts shared by
 // common validation, result-size checks, and bandwidth charging.
@@ -175,6 +191,7 @@ func (tx *Transaction) Hash() common.Hash {
 			panic(fmt.Sprintf("transaction raw marshal failed: %v", err))
 		}
 		tx.hash = hash
+		tx.memoFlags.Or(txMemoFlagHashReady)
 	})
 	return tx.hash
 }
@@ -673,6 +690,8 @@ func CanonicalSignatureKey(sig []byte) (string, error) {
 func (tx *Transaction) RecoverSigners() ([]common.Address, error) {
 	tx.signersOnce.Do(func() {
 		tx.signers, tx.signersErr = tx.recoverSignersWithMode(false)
+		tx.signersChecksum.Store(computeSignaturesChecksum(tx.Signatures()))
+		tx.memoFlags.Or(txMemoFlagSignersReady)
 	})
 	return tx.signers, tx.signersErr
 }
@@ -683,6 +702,8 @@ func (tx *Transaction) RecoverSigners() ([]common.Address, error) {
 func (tx *Transaction) RecoverSignersStrict() ([]common.Address, error) {
 	tx.strictSignersOnce.Do(func() {
 		tx.strictSigners, tx.strictSignersErr = tx.recoverSignersWithMode(true)
+		tx.strictSignersChecksum.Store(computeSignaturesChecksum(tx.Signatures()))
+		tx.memoFlags.Or(txMemoFlagStrictSignersReady)
 	})
 	return tx.strictSigners, tx.strictSignersErr
 }
@@ -693,6 +714,259 @@ func (tx *Transaction) RecoverSignersWithMode(strict bool) ([]common.Address, er
 		return tx.RecoverSignersStrict()
 	}
 	return tx.RecoverSigners()
+}
+
+// HasCachedSigners reports whether signer recovery for the requested ECDSA mode
+// (Proposal 100 strict vs legacy) has already been memoized on tx. Safe to call
+// concurrently with RecoverSigners / RecoverSignersStrict.
+func (tx *Transaction) HasCachedSigners(strict bool) bool {
+	if tx == nil {
+		return false
+	}
+	if strict {
+		return tx.memoFlags.Load()&txMemoFlagStrictSignersReady != 0
+	}
+	return tx.memoFlags.Load()&txMemoFlagSignersReady != 0
+}
+
+// HasVerifiedSigners reports whether signer recovery for the requested ECDSA
+// mode has completed without error for at least one ECDSA signature. Safe to
+// call concurrently with RecoverSigners / RecoverSignersStrict.
+func (tx *Transaction) HasVerifiedSigners(strict bool) bool {
+	if tx == nil {
+		return false
+	}
+	if strict {
+		if tx.memoFlags.Load()&txMemoFlagStrictSignersReady == 0 {
+			return false
+		}
+		return tx.strictSignersErr == nil && len(tx.strictSigners) > 0
+	}
+	if tx.memoFlags.Load()&txMemoFlagSignersReady == 0 {
+		return false
+	}
+	return tx.signersErr == nil && len(tx.signers) > 0
+}
+
+// CopySignerCacheFrom propagates already-computed verified ECDSA signer memos
+// (legacy and/or Proposal 100 strict) and the RawData hash from src onto dst,
+// if and only if src and dst carry byte-for-byte identical canonical RawData
+// and Signature slices matching the digest and signature fingerprint captured
+// when src recovered its signers.
+//
+// No mutable slice backing storage or sync.Once state is shared between src and
+// dst, so CopySignerCacheFrom is race-free under concurrent RecoverSigners* and
+// CopySignerCacheFrom calls on either wrapper.
+func (dst *Transaction) CopySignerCacheFrom(src *Transaction) bool {
+	if dst == nil || src == nil || dst.pb == nil || src.pb == nil {
+		return false
+	}
+	if dst.pb.RawData == nil || src.pb.RawData == nil {
+		return false
+	}
+	srcFlags := src.memoFlags.Load()
+	hasLegacy := srcFlags&txMemoFlagSignersReady != 0 && src.signersErr == nil && len(src.signers) > 0
+	hasStrict := srcFlags&txMemoFlagStrictSignersReady != 0 && src.strictSignersErr == nil && len(src.strictSigners) > 0
+	if !hasLegacy && !hasStrict {
+		return false
+	}
+	if dst == src {
+		return true
+	}
+
+	dstSigs := dst.pb.Signature
+	srcSigs := src.pb.Signature
+	if len(dstSigs) == 0 || len(dstSigs) != len(srcSigs) {
+		return false
+	}
+	for i := range dstSigs {
+		if !bytes.Equal(dstSigs[i], srcSigs[i]) {
+			return false
+		}
+	}
+	sigSum := computeSignaturesChecksum(dstSigs)
+	if hasLegacy && (len(src.signers) != len(dstSigs) || sigSum != src.signersChecksum.Load()) {
+		hasLegacy = false
+	}
+	if hasStrict && (len(src.strictSigners) != len(dstSigs) || sigSum != src.strictSignersChecksum.Load()) {
+		hasStrict = false
+	}
+	if !hasLegacy && !hasStrict {
+		return false
+	}
+	if srcFlags&txMemoFlagHashReady == 0 {
+		return false
+	}
+	rawHash, rawMatch := equalCanonicalRawDataAndHash(dst.pb.RawData, src.pb.RawData, src.hash)
+	if !rawMatch {
+		return false
+	}
+
+	dst.hashOnce.Do(func() {
+		dst.hash = rawHash
+		dst.memoFlags.Or(txMemoFlagHashReady)
+	})
+	if dst.Hash() != rawHash {
+		return false
+	}
+
+	applied := false
+	if hasLegacy {
+		srcSigners := src.signers
+		dst.signersOnce.Do(func() {
+			if len(srcSigners) == 1 {
+				dst.signerInline[0] = srcSigners[0]
+				dst.signers = dst.signerInline[:]
+			} else {
+				cp := make([]common.Address, len(srcSigners))
+				copy(cp, srcSigners)
+				dst.signers = cp
+			}
+			dst.signersErr = nil
+			dst.signersChecksum.Store(sigSum)
+			dst.memoFlags.Or(txMemoFlagSignersReady)
+		})
+		if dst.signersErr == nil && equalAddresses(dst.signers, srcSigners) {
+			applied = true
+		}
+	}
+	if hasStrict {
+		srcStrict := src.strictSigners
+		dst.strictSignersOnce.Do(func() {
+			if len(srcStrict) == 1 {
+				dst.strictSignerInline[0] = srcStrict[0]
+				dst.strictSigners = dst.strictSignerInline[:]
+			} else {
+				cp := make([]common.Address, len(srcStrict))
+				copy(cp, srcStrict)
+				dst.strictSigners = cp
+			}
+			dst.strictSignersErr = nil
+			dst.strictSignersChecksum.Store(sigSum)
+			dst.memoFlags.Or(txMemoFlagStrictSignersReady)
+		})
+		if dst.strictSignersErr == nil && equalAddresses(dst.strictSigners, srcStrict) {
+			applied = true
+		}
+	}
+	return applied
+}
+
+// CloneWithoutRet returns a Transaction with field-5 Ret cleared without
+// mutating tx or value-copying protobuf v2's DoNotCopy MessageState/sizeCache
+// (java-tron #7050), while preserving verified ECDSA signer memos and
+// ValidatedPermToken when RawData and Signature are unchanged.
+func (tx *Transaction) CloneWithoutRet() *Transaction {
+	if tx == nil || tx.pb == nil || len(tx.pb.Ret) == 0 {
+		return tx
+	}
+	orig := tx.pb
+	cp := &corepb.Transaction{
+		RawData:   orig.RawData,
+		Signature: orig.Signature,
+		PqAuthSig: orig.PqAuthSig,
+	}
+	if unk := orig.ProtoReflect().GetUnknown(); len(unk) > 0 {
+		cp.ProtoReflect().SetUnknown(append([]byte(nil), unk...))
+	}
+	clean := NewTransactionFromPB(cp)
+	clean.CopySignerCacheFrom(tx)
+	if tok := tx.ValidatedPermToken(); tok != 0 {
+		clean.SetValidatedPermToken(tok)
+	}
+	return clean
+}
+
+// WrapProtoWithSignerCache wraps pb in a new Transaction and propagates any
+// verified ECDSA signer memos from src when pb carries identical canonical
+// RawData bytes and Signature slices (e.g. block assembly cloning a pool tx
+// and attaching Ret).
+func WrapProtoWithSignerCache(pb *corepb.Transaction, src *Transaction) *Transaction {
+	tx := NewTransactionFromPB(pb)
+	if src != nil {
+		tx.CopySignerCacheFrom(src)
+	}
+	return tx
+}
+
+func computeSignaturesChecksum(sigs [][]byte) uint64 {
+	const (
+		fnvOffset64 = 14695981039346656037
+		fnvPrime64  = 1099511628211
+	)
+	h := uint64(fnvOffset64)
+	h ^= uint64(len(sigs))
+	h *= fnvPrime64
+	for _, sig := range sigs {
+		h ^= uint64(len(sig))
+		h *= fnvPrime64
+		for _, b := range sig {
+			h ^= uint64(b)
+			h *= fnvPrime64
+		}
+	}
+	return h
+}
+
+func equalAddresses(a, b []common.Address) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func equalCanonicalRawDataAndHash(dstRaw, srcRaw *corepb.TransactionRaw, expectedHash common.Hash) (common.Hash, bool) {
+	if dstRaw == nil || srcRaw == nil {
+		return common.Hash{}, false
+	}
+	dstBufPtr := protoHashBufferPool.Get().(*[]byte)
+	dstScratch := (*dstBufPtr)[:0]
+	dstEncoded, err := (proto.MarshalOptions{Deterministic: true}).MarshalAppend(dstScratch, dstRaw)
+	if err != nil {
+		if cap(dstScratch) <= maxPooledProtoHashBuffer {
+			*dstBufPtr = dstScratch[:0]
+			protoHashBufferPool.Put(dstBufPtr)
+		}
+		return common.Hash{}, false
+	}
+	defer func() {
+		if cap(dstEncoded) <= maxPooledProtoHashBuffer {
+			*dstBufPtr = dstEncoded[:0]
+			protoHashBufferPool.Put(dstBufPtr)
+		}
+	}()
+
+	if dstRaw != srcRaw {
+		srcBufPtr := protoHashBufferPool.Get().(*[]byte)
+		srcScratch := (*srcBufPtr)[:0]
+		srcEncoded, srcErr := (proto.MarshalOptions{Deterministic: true}).MarshalAppend(srcScratch, srcRaw)
+		if srcErr != nil {
+			if cap(srcScratch) <= maxPooledProtoHashBuffer {
+				*srcBufPtr = srcScratch[:0]
+				protoHashBufferPool.Put(srcBufPtr)
+			}
+			return common.Hash{}, false
+		}
+		equal := bytes.Equal(dstEncoded, srcEncoded)
+		if cap(srcEncoded) <= maxPooledProtoHashBuffer {
+			*srcBufPtr = srcEncoded[:0]
+			protoHashBufferPool.Put(srcBufPtr)
+		}
+		if !equal {
+			return common.Hash{}, false
+		}
+	}
+
+	hash := common.Hash(sha256.Sum256(dstEncoded))
+	if hash != expectedHash {
+		return common.Hash{}, false
+	}
+	return hash, true
 }
 
 func (tx *Transaction) recoverSigners() ([]common.Address, error) {

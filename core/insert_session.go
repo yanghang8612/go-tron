@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/types"
 )
 
@@ -146,6 +147,8 @@ func (s *InsertSession) InsertBlocksWithStageHookPrewarmed(blocks []*types.Block
 		prewarm.Wait()
 		return nil
 	}
+	exitFence := maintenance.EnterForegroundBlockInsert()
+	defer exitFence()
 	// Start signature recovery for the whole batch, then immediately execute the
 	// first block. Workers stay ahead on later blocks while state execution runs;
 	// sync.Once makes an early serial read wait for only its own recovery. Join

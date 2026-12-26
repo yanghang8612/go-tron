@@ -12,12 +12,14 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/golang/snappy"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
+	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
@@ -179,6 +181,8 @@ func buildChainFreezerSegmentFromAncientWithScope(reader rawdb.AncientReader, di
 			var chainDB *rawdb.ChainDB
 			if cdb, ok := reader.(*rawdb.ChainDB); ok {
 				chainDB = cdb
+			} else if provider, ok := reader.(interface{ ChainDB() *rawdb.ChainDB }); ok {
+				chainDB = provider.ChainDB()
 			}
 			if chainDB != nil {
 				infos, hasInfos, hErr := rawdb.ReadTransactionInfosByBlockStrict(chainDB, n)
@@ -1330,6 +1334,53 @@ func chainFreezerRefLess(a, b SegmentRef) bool {
 	return a.Path < b.Path
 }
 
+// ContiguousChainFreezerColdHead returns the exclusive block height H of
+// contiguous [0, H) chain_freezer segment coverage in manifest.
+func ContiguousChainFreezerColdHead(manifest *Manifest) uint64 {
+	refs := chainFreezerRefs(manifest)
+	if len(refs) == 0 {
+		return 0
+	}
+	sortSegmentRefsAscending(refs)
+	var coldHead uint64
+	for _, ref := range refs {
+		if ref.FromTxNum > coldHead {
+			break
+		}
+		if end := tailAfterInclusiveBlock(ref.ToTxNum); end > coldHead {
+			coldHead = end
+		}
+	}
+	return coldHead
+}
+
+// ManifestHasRequiredCutChainFreezerCoverage reports whether manifest either has
+// no active latest-state cut (LatestStateTxNum == 0) or already carries
+// contiguous [0, cutHead.BlockNum+1) chain_freezer coverage for that cut.
+func ManifestHasRequiredCutChainFreezerCoverage(dir string, manifest *Manifest, verCache *ChainFreezerVerificationCache) (bool, error) {
+	if manifest == nil || manifest.LatestStateTxNum == 0 {
+		return true, nil
+	}
+	mgr, err := openPinnedManager(dir, manifest, verCache)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = mgr.Close() }()
+	cutHead, ok, err := mgr.GetCommitmentHead(manifest.LatestStateTxNum)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		// Legacy/synthetic manifests without a commitment-head domain entry do
+		// not anchor an online cut block height.
+		return true, nil
+	}
+	if cutHead.BlockNum == ^uint64(0) {
+		return false, errors.New("snapshots: latest cut block overflows exclusive ancient head")
+	}
+	return ContiguousChainFreezerColdHead(manifest) >= cutHead.BlockNum+1, nil
+}
+
 func writeChainFreezerHeader(w io.Writer, fromBlock, toBlock, count uint64) error {
 	var header [chainFreezerHeaderSize]byte
 	copy(header[0:8], chainFreezerMagic[:])
@@ -1419,4 +1470,458 @@ func RestoreChainFreezerFromPinnedManifestWithOptions(store ChainFreezerAncientS
 		return nil, err
 	}
 	return restoreChainFreezerSegmentsFromManifest(store, dir, manifest, ManifestVerificationReport{}, opts)
+}
+
+// OnlineChainFreezerSourceConfig configures race-free online chain-freezer
+// segment export for runtime-signed snapshot catalogs.
+type OnlineChainFreezerSourceConfig struct {
+	// Ancient is the local immutable Ancient V2 store. Optional when all
+	// solidified blocks still reside in hot ChainDB.
+	Ancient ChainFreezerSnapshotSource
+	// TryAncientStatus probes sealed V2 coverage without waiting on an active
+	// freezer migration/append lock. When provided and observed is false,
+	// non-cut-critical background passes defer cleanly.
+	TryAncientStatus func() (coverage uint64, observed bool)
+	// Chain is the live ChainDB used to read solidified canonical blocks
+	// [ancientCoverage .. latestCutBlock] (including genesis #0 and the 65,536-
+	// block TAPOS window) and to hydrate externalized V2 receipt logs.
+	Chain *rawdb.ChainDB
+	// SolidifiedBlock returns the current solidified (irreversible) height.
+	// Blocks above SolidifiedBlock are never exported from hot ChainDB.
+	SolidifiedBlock func() int64
+}
+
+// BuildOnlineChainFreezerSnapshotPass incrementally exports sealed Ancient V2
+// segments and, whenever the production manifest carries an authenticated
+// latest-state cut, catches cold chain-freezer coverage up through that
+// solidified cut block (covering genesis #0, the 65,536-block TAPOS window, and
+// the cut block itself) before runtime catalog signing publishes a new
+// snapshot-catalog.json generation.
+func BuildOnlineChainFreezerSnapshotPass(srcCfg OnlineChainFreezerSourceConfig, buildCfg ChainFreezerSnapshotConfig) (ChainFreezerSnapshotPassResult, error) {
+	if buildCfg.Dir == "" {
+		return ChainFreezerSnapshotPassResult{}, errors.New("snapshots: empty chain-freezer snapshot directory")
+	}
+	if srcCfg.Ancient == nil && srcCfg.Chain == nil {
+		return ChainFreezerSnapshotPassResult{}, errors.New("snapshots: online chain-freezer build requires ancient store or chain database")
+	}
+
+	var (
+		sealedHead uint64
+		tail       uint64
+		observed   = true
+		err        error
+	)
+	if srcCfg.Ancient != nil {
+		tail, err = srcCfg.Ancient.Tail()
+		if err != nil {
+			return ChainFreezerSnapshotPassResult{}, fmt.Errorf("snapshots: read online chain-freezer local tail: %w", err)
+		}
+		if srcCfg.TryAncientStatus != nil {
+			sealedHead, observed = srcCfg.TryAncientStatus()
+		} else {
+			sealedHead, err = chainFreezerSnapshotAncientHead(srcCfg.Ancient)
+			if err != nil {
+				return ChainFreezerSnapshotPassResult{}, err
+			}
+		}
+	}
+
+	manifest, err := loadChainFreezerSnapshotManifest(buildCfg.Dir)
+	if err != nil {
+		return ChainFreezerSnapshotPassResult{}, err
+	}
+
+	var requiredForCut uint64
+	if manifest != nil && manifest.LatestStateTxNum > 0 {
+		mgr, mErr := openPinnedManager(buildCfg.Dir, manifest, buildCfg.VerificationCache)
+		if mErr != nil {
+			return ChainFreezerSnapshotPassResult{}, mErr
+		}
+		cutHead, ok, hErr := mgr.GetCommitmentHead(manifest.LatestStateTxNum)
+		_ = mgr.Close()
+		if hErr != nil {
+			return ChainFreezerSnapshotPassResult{}, hErr
+		}
+		if ok {
+			if srcCfg.SolidifiedBlock == nil {
+				return ChainFreezerSnapshotPassResult{}, errors.New("snapshots: online chain-freezer cut export requires SolidifiedBlock callback")
+			}
+			solid := srcCfg.SolidifiedBlock()
+			if solid < 0 || uint64(solid) < cutHead.BlockNum {
+				return ChainFreezerSnapshotPassResult{}, fmt.Errorf("snapshots: latest cut block %d exceeds solidified block %d", cutHead.BlockNum, solid)
+			}
+			if cutHead.BlockNum == ^uint64(0) {
+				return ChainFreezerSnapshotPassResult{}, errors.New("snapshots: latest cut block overflows exclusive ancient head")
+			}
+			requiredForCut = cutHead.BlockNum + 1
+		}
+	}
+
+	manifestColdHead := ContiguousChainFreezerColdHead(manifest)
+	cutCritical := requiredForCut > 0 && manifestColdHead < requiredForCut
+
+	retryAfterFromGate := func() time.Duration {
+		if buildCfg.HeavyWorkGate != nil {
+			return buildCfg.HeavyWorkGate.CooldownRemaining()
+		}
+		return 0
+	}
+
+	if !observed {
+		if !cutCritical {
+			return ChainFreezerSnapshotPassResult{
+				AncientHead:      sealedHead,
+				LocalTail:        tail,
+				ColdHead:         manifestColdHead,
+				Manifest:         manifest,
+				ResourceDeferred: true,
+				RetryAfter:       retryAfterFromGate(),
+			}, nil
+		}
+		if srcCfg.Ancient != nil {
+			// AncientCount on Ancient V2 acquires only v2Mu.RLock (never held
+			// across segment build disk I/O), so reading already-sealed V2
+			// coverage does not wait on an active freezer append.
+			sealedHead, err = chainFreezerSnapshotAncientHead(srcCfg.Ancient)
+			if err != nil {
+				return ChainFreezerSnapshotPassResult{}, err
+			}
+		}
+	}
+
+	targetHead := sealedHead
+	if requiredForCut > targetHead {
+		if srcCfg.Chain == nil {
+			return ChainFreezerSnapshotPassResult{}, fmt.Errorf("snapshots: online chain-freezer cut coverage [0,%d) exceeds sealed ancient head %d without ChainDB", requiredForCut, sealedHead)
+		}
+		targetHead = requiredForCut
+	}
+	if targetHead == 0 {
+		return ChainFreezerSnapshotPassResult{
+			AncientHead:           0,
+			LocalTail:             tail,
+			ColdHead:              manifestColdHead,
+			Manifest:              manifest,
+			CutCoverageIncomplete: cutCritical && manifestColdHead < requiredForCut,
+		}, nil
+	}
+
+	source := &onlineChainFreezerSource{
+		ancient:    srcCfg.Ancient,
+		chain:      srcCfg.Chain,
+		tail:       tail,
+		targetHead: targetHead,
+	}
+
+	if !cutCritical {
+		res, buildErr := BuildChainFreezerSnapshotPass(source, srcCfg.Chain, buildCfg)
+		if buildErr == nil && res.ResourceDeferred && res.ColdHead == 0 {
+			res.ColdHead = manifestColdHead
+		}
+		return res, buildErr
+	}
+
+	// Cut-critical path: a latest-state cut is active in manifest.json and the
+	// runtime lifecycle will sign snapshot-catalog.json at the end of this pass.
+	// Advance contiguous chain-freezer coverage through requiredForCut before
+	// returning so published signed catalogs never lack genesis #0, the 65,536-
+	// block TAPOS window, or the canonical boundary block.
+	combined := ChainFreezerSnapshotPassResult{
+		AncientHead: targetHead,
+		LocalTail:   tail,
+		ColdHead:    manifestColdHead,
+		Manifest:    manifest,
+	}
+	haveBuilt := false
+	for {
+		passCfg := buildCfg
+		res, buildErr := BuildChainFreezerSnapshotPass(source, srcCfg.Chain, passCfg)
+		if buildErr != nil {
+			return res, buildErr
+		}
+		if res.ResourceDeferred {
+			// Retry once preserving the caller's HeavyWorkGate in case a transient
+			// lease or recovery window just expired, without bypassing shared
+			// admission, foreground priority, or disk-pressure checks.
+			res, buildErr = BuildChainFreezerSnapshotPass(source, srcCfg.Chain, passCfg)
+			if buildErr != nil {
+				return res, buildErr
+			}
+		}
+		if !haveBuilt {
+			prevColdHead := combined.ColdHead
+			combined = res
+			if res.ResourceDeferred && res.ColdHead == 0 {
+				combined.ColdHead = prevColdHead
+			}
+			if res.Built {
+				haveBuilt = true
+			}
+		} else {
+			combined.AncientHead = res.AncientHead
+			combined.LocalTail = res.LocalTail
+			if !res.ResourceDeferred || res.ColdHead > combined.ColdHead {
+				combined.ColdHead = res.ColdHead
+			}
+			if res.Manifest != nil {
+				combined.Manifest = res.Manifest
+			}
+			combined.ResourceDeferred = res.ResourceDeferred
+			combined.RetryAfter = res.RetryAfter
+			if res.Built {
+				combined.ToBlock = res.ToBlock
+			}
+			if res.EventLogBuilt {
+				if !combined.EventLogBuilt {
+					combined.EventLogBuilt = true
+					combined.EventLogFromBlock = res.EventLogFromBlock
+				}
+				combined.EventLogToBlock = res.EventLogToBlock
+			}
+		}
+		if res.ResourceDeferred || combined.ColdHead >= requiredForCut || !res.Built {
+			combined.CutCoverageIncomplete = cutCritical && combined.ColdHead < requiredForCut
+			return combined, nil
+		}
+	}
+}
+
+type onlineChainFreezerSource struct {
+	ancient    ChainFreezerSnapshotSource
+	chain      *rawdb.ChainDB
+	tail       uint64
+	targetHead uint64
+
+	hasCachedHash bool
+	cachedNum     uint64
+	cachedHash    common.Hash
+}
+
+func (s *onlineChainFreezerSource) ChainDB() *rawdb.ChainDB {
+	return s.chain
+}
+
+func (s *onlineChainFreezerSource) Tail() (uint64, error) {
+	return s.tail, nil
+}
+
+func (s *onlineChainFreezerSource) AncientCount(kind string) (uint64, error) {
+	if !isChainFreezerAncientKind(kind) {
+		return 0, rawdb.ErrNotInAncient
+	}
+	return s.targetHead, nil
+}
+
+func (s *onlineChainFreezerSource) HasAncient(kind string, number uint64) (bool, error) {
+	if !isChainFreezerAncientKind(kind) {
+		return false, nil
+	}
+	return number >= s.tail && number < s.targetHead, nil
+}
+
+func isAncientAbsenceError(err error) bool {
+	return errors.Is(err, rawdb.ErrNotInAncient) ||
+		errors.Is(err, rawdbfreezer.ErrOutOfBounds) ||
+		errors.Is(err, rawdbfreezer.ErrUnknownTable)
+}
+
+func (s *onlineChainFreezerSource) Ancient(kind string, number uint64) ([]byte, error) {
+	if !isChainFreezerAncientKind(kind) || number < s.tail || number >= s.targetHead {
+		return nil, rawdb.ErrNotInAncient
+	}
+	sawEmptyAncientStateRoot := false
+	if s.ancient != nil {
+		data, err := s.ancient.Ancient(kind, number)
+		if err == nil {
+			if kind != rawdb.AncientStateRootsTable {
+				return data, nil
+			}
+			if len(data) == common.HashLength {
+				return data, nil
+			}
+			if len(data) != 0 {
+				return nil, fmt.Errorf("snapshots: online chain-freezer block %d (%s) has invalid ancient state root length %d, want %d", number, kind, len(data), common.HashLength)
+			}
+			// Empty ancient state-root slot (genesis #0 or R25 empty placeholder
+			// on block > 0): fall through to hot ChainDB state-root lookup.
+			sawEmptyAncientStateRoot = true
+		} else if !isAncientAbsenceError(err) {
+			return nil, err
+		}
+	}
+	if s.chain == nil || s.chain.KeyValueStore == nil {
+		if sawEmptyAncientStateRoot {
+			return nil, fmt.Errorf("snapshots: online chain-freezer block %d (%s) has empty ancient state root without solidified chaindata fallback", number, kind)
+		}
+		return nil, rawdb.ErrNotInAncient
+	}
+
+	switch kind {
+	case rawdb.AncientBlocksTable:
+		raw, ok, err := rawdb.ReadBlockRawStrict(s.chain.KeyValueStore, number)
+		if err != nil {
+			return nil, err
+		}
+		if ok && len(raw) > 0 {
+			if blk, uErr := types.UnmarshalBlock(raw); uErr == nil && blk != nil {
+				s.hasCachedHash = true
+				s.cachedNum = number
+				s.cachedHash = blk.Hash()
+			}
+			return raw, nil
+		}
+	case rawdb.AncientTxInfosTable:
+		raw, ok, err := rawdb.ReadTransactionInfosRawStrict(s.chain.KeyValueStore, number)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return raw, nil
+		}
+		// A zero-transaction block (including genesis #0) has no hot tib- row.
+		// Check ancient once in case the freezer concurrently promoted this
+		// block right before our hot read; otherwise return nil (validated
+		// against block.Transactions() by validateChainFreezerRowPayload).
+		if s.ancient != nil {
+			data, aErr := s.ancient.Ancient(kind, number)
+			if aErr == nil {
+				return data, nil
+			}
+			if !isAncientAbsenceError(aErr) {
+				return nil, aErr
+			}
+		}
+		return nil, nil
+	case rawdb.AncientStateRootsTable:
+		hash, ok, err := s.resolveBlockHash(number)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			raw, hasRoot, rErr := rawdb.ReadHotBlockStateRootRaw(s.chain.KeyValueStore, hash)
+			if rErr != nil {
+				return nil, rErr
+			}
+			if hasRoot && len(raw) == common.HashLength {
+				return raw, nil
+			}
+		}
+		if number == 0 {
+			genRoot, gOk, gErr := rawdb.ReadGenesisStateRootStrict(s.chain)
+			if gErr != nil {
+				return nil, gErr
+			}
+			if gOk && genRoot != (common.Hash{}) {
+				return genRoot.Bytes(), nil
+			}
+		}
+	}
+
+	// Retry ancient in case chainfreezer.Runner promoted number from hot DB to
+	// Ancient V2 and pruned the hot key between our initial ancient probe and
+	// the hot read above.
+	if s.ancient != nil {
+		data, err := s.ancient.Ancient(kind, number)
+		if err == nil {
+			if kind != rawdb.AncientStateRootsTable {
+				return data, nil
+			}
+			if len(data) == common.HashLength {
+				return data, nil
+			}
+			if len(data) != 0 {
+				return nil, fmt.Errorf("snapshots: online chain-freezer block %d (%s) has invalid ancient state root length %d, want %d", number, kind, len(data), common.HashLength)
+			}
+			if number == 0 {
+				genRoot, ok, gErr := rawdb.ReadGenesisStateRootStrict(s.chain)
+				if gErr != nil {
+					return nil, gErr
+				}
+				if ok && genRoot != (common.Hash{}) {
+					return genRoot.Bytes(), nil
+				}
+			}
+		} else if !isAncientAbsenceError(err) {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("snapshots: online chain-freezer block %d (%s) missing from ancient and solidified chaindata", number, kind)
+}
+
+func (s *onlineChainFreezerSource) resolveBlockHash(number uint64) (common.Hash, bool, error) {
+	if s.hasCachedHash && s.cachedNum == number && s.cachedHash != (common.Hash{}) {
+		return s.cachedHash, true, nil
+	}
+	if s.chain != nil {
+		if hash, ok, err := rawdb.ReadBlockHashByNumberStrict(s.chain, number); err != nil {
+			return common.Hash{}, false, err
+		} else if ok && hash != (common.Hash{}) {
+			s.hasCachedHash = true
+			s.cachedNum = number
+			s.cachedHash = hash
+			return hash, true, nil
+		}
+		if blk, ok, err := rawdb.ReadBlockStrict(s.chain, number); err != nil {
+			return common.Hash{}, false, err
+		} else if ok && blk != nil {
+			h := blk.Hash()
+			s.hasCachedHash = true
+			s.cachedNum = number
+			s.cachedHash = h
+			return h, true, nil
+		}
+	}
+	if s.ancient != nil {
+		raw, err := s.ancient.Ancient(rawdb.AncientBlocksTable, number)
+		if err != nil {
+			if isAncientAbsenceError(err) {
+				return common.Hash{}, false, nil
+			}
+			return common.Hash{}, false, err
+		}
+		if len(raw) > 0 {
+			blk, uErr := types.UnmarshalBlock(raw)
+			if uErr != nil {
+				return common.Hash{}, false, uErr
+			}
+			if blk != nil {
+				h := blk.Hash()
+				s.hasCachedHash = true
+				s.cachedNum = number
+				s.cachedHash = h
+				return h, true, nil
+			}
+		}
+	}
+	return common.Hash{}, false, nil
+}
+
+func (s *onlineChainFreezerSource) AncientRange(kind string, start, count, maxBytes uint64) ([][]byte, error) {
+	if count == 0 {
+		return nil, nil
+	}
+	if !isChainFreezerAncientKind(kind) || start < s.tail || start >= s.targetHead {
+		return nil, rawdb.ErrNotInAncient
+	}
+	limit := s.targetHead - start
+	if count < limit {
+		limit = count
+	}
+	out := make([][]byte, 0, limit)
+	var totalBytes uint64
+	for i := uint64(0); i < limit; i++ {
+		data, err := s.Ancient(kind, start+i)
+		if err != nil {
+			if len(out) > 0 && errors.Is(err, rawdb.ErrNotInAncient) {
+				break
+			}
+			return nil, err
+		}
+		if maxBytes > 0 && len(out) > 0 && totalBytes+uint64(len(data)) > maxBytes {
+			break
+		}
+		out = append(out, data)
+		totalBytes += uint64(len(data))
+	}
+	return out, nil
 }

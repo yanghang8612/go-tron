@@ -2,11 +2,14 @@ package net
 
 import (
 	"bytes"
+	"errors"
 	stdnet "net"
 	"testing"
 	"time"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/consensus/dpos"
+	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
 	syncdl "github.com/tronprotocol/go-tron/net/sync/downloader"
@@ -264,5 +267,144 @@ func TestProtoFilterPrePQPQAuthSigInnerContractAndSyncValidation(t *testing.T) {
 	}
 	if got := batch.Blocks[0].Proto().GetTransactions()[0].ProtoReflect().GetUnknown(); !bytes.Equal(got, extra) {
 		t.Fatalf("expected sync decode Sanitize to preserve tx unknown fields, got %x", got)
+	}
+
+	// 5) R4-2: Buffered sync batch spanning pre-PQ (#1) -> post-PQ activation (#2)
+	// while committed head is still #0 (allow_proto_filter_num=1, AllowPQSignatures=false):
+	//   - Direct child #1 carrying PqAuthSig MUST fail syncBlockProtoValidator immediately.
+	//   - Ahead-of-head #2 carrying canonical PqAuthSig MUST pass syncBlockProtoValidator
+	//     during batch decode so sequential import can execute #1's PQ activation first.
+	dp.Set("allow_proto_filter_num", 1)
+	bc.SetDynPropsCacheForTest(dp)
+
+	genHash := bc.GetBlockByNumber(0).Hash()
+	ecdsaBlk1 := stubBlock(1, genHash)
+	ecdsaRaw1, err := proto.Marshal(ecdsaBlk1.Proto())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pqAheadPB2 := &corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         2,
+				Timestamp:      6000,
+				ParentHash:     ecdsaBlk1.Hash().Bytes(),
+				TxTrieRoot:     make([]byte, 32),
+				WitnessAddress: bytes.Repeat([]byte{0x41}, 21),
+			},
+			PqAuthSig: &corepb.PQAuthSig{
+				Scheme:    corepb.PQScheme_ML_DSA_44,
+				PublicKey: []byte{0x01},
+				Signature: []byte{0x02},
+			},
+		},
+	}
+	pqAheadRaw2, err := proto.Marshal(pqAheadPB2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pqAheadBlk2, err := types.UnmarshalBlock(pqAheadRaw2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	spanBatch := syncdl.BufferedBatch{
+		Buffered: []syncdl.BufferedBlock{
+			{Raw: ecdsaRaw1, Num: 1, Hash: ecdsaBlk1.Hash()},
+			{Raw: pqAheadRaw2, Num: 2, Hash: pqAheadBlk2.Hash()},
+		},
+	}
+	spanRes := syncdl.DecodeBufferedBatchWithValidator(&spanBatch, ss.syncBlockProtoValidator())
+	if spanRes.Err != nil || len(spanBatch.Blocks) != 2 {
+		t.Fatalf("R4-2: buffered batch spanning PQ activation failed syncBlockProtoValidator: err=%v len=%d", spanRes.Err, len(spanBatch.Blocks))
+	}
+
+	pqDirectPB1 := &corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         1,
+				Timestamp:      3000,
+				ParentHash:     genHash.Bytes(),
+				TxTrieRoot:     make([]byte, 32),
+				WitnessAddress: bytes.Repeat([]byte{0x41}, 21),
+			},
+			PqAuthSig: &corepb.PQAuthSig{
+				Scheme:    corepb.PQScheme_ML_DSA_44,
+				PublicKey: []byte{0x01},
+				Signature: []byte{0x02},
+			},
+		},
+	}
+	pqDirectRaw1, err := proto.Marshal(pqDirectPB1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pqDirectBlk1, err := types.UnmarshalBlock(pqDirectRaw1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directPQBatch := syncdl.BufferedBatch{
+		Buffered: []syncdl.BufferedBlock{
+			{Raw: pqDirectRaw1, Num: 1, Hash: pqDirectBlk1.Hash()},
+		},
+	}
+	if directRes := syncdl.DecodeBufferedBatchWithValidator(&directPQBatch, ss.syncBlockProtoValidator()); directRes.Err == nil {
+		t.Fatal("R4-2: expected direct-child #1 pre-PQ block with PqAuthSig to fail syncBlockProtoValidator")
+	}
+
+	// 6) R5-1: Ahead-of-head block #2 carrying valid legacy ECDSA + inert PqAuthSig
+	// while allow_proto_filter_num=1 and block #1 does NOT activate PQ:
+	//   - Batch decode defers #2 (since #1 might activate PQ).
+	//   - Sequential import (InsertBlock / applyBlockWithPlan) evaluates #2 against
+	//     exact execution-parent dynProps (#1, where AllowProtoFilterNum()==1 &&
+	//     !AllowPQSignatures()) and MUST reject #2!
+	inertHybridPB2 := proto.Clone(stubBlock(2, ecdsaBlk1.Hash()).Proto()).(*corepb.Block)
+	inertHybridPB2.BlockHeader.PqAuthSig = &corepb.PQAuthSig{}
+	inertHybridRaw2, err := proto.Marshal(inertHybridPB2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inertHybridBlk2, err := types.UnmarshalBlock(inertHybridRaw2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hybridBatch := syncdl.BufferedBatch{
+		Buffered: []syncdl.BufferedBlock{
+			{Raw: ecdsaRaw1, Num: 1, Hash: ecdsaBlk1.Hash()},
+			{Raw: inertHybridRaw2, Num: 2, Hash: inertHybridBlk2.Hash()},
+		},
+	}
+	if hybridRes := syncdl.DecodeBufferedBatchWithValidator(&hybridBatch, ss.syncBlockProtoValidator()); hybridRes.Err != nil || len(hybridBatch.Blocks) != 2 {
+		t.Fatalf("R5-1: expected ahead-of-head #2 pre-PQ check to defer during batch decode: err=%v len=%d", hybridRes.Err, len(hybridBatch.Blocks))
+	}
+	if err := bc.InsertBlock(hybridBatch.Blocks[0]); err != nil {
+		t.Fatalf("R5-1: InsertBlock(#1) failed: %v", err)
+	}
+	// Persist allow_proto_filter_num=1 in post-#1 dynProps cache so #2 executes with AllowProtoFilterNum()==1.
+	dpAfter1 := bc.DynProps()
+	dpAfter1.Set("allow_proto_filter_num", 1)
+	bc.SetDynPropsCacheForTest(dpAfter1)
+	err = bc.InsertBlock(hybridBatch.Blocks[1])
+	if err == nil {
+		t.Fatal("R5-1: expected applyBlockWithPlan to reject pre-PQ block #2 carrying inert PqAuthSig under allow_proto_filter_num=1")
+	}
+	if !errors.Is(err, dpos.ErrInvalidSignature) || !isPeerBlockValidationError(err) {
+		t.Fatalf("R6-1: expected deferred pre-PQ header pq_auth_sig error to wrap dpos.ErrInvalidSignature and satisfy isPeerBlockValidationError (no sticky sync pause), got %v", err)
+	}
+
+	// Also verify deferred transaction pre-PQ pq_auth_sig wraps core.ErrInvalidTxSignature
+	// and satisfies isPeerBlockValidationError.
+	txPQBlk2PB := proto.Clone(stubBlock(2, ecdsaBlk1.Hash()).Proto()).(*corepb.Block)
+	txPQ := proto.Clone(pqTxPB).(*corepb.Transaction)
+	txPQBlk2PB.Transactions = []*corepb.Transaction{txPQ}
+	txRoot, err := types.TransactionMerkleRoot(txPQBlk2PB.Transactions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txPQBlk2PB.BlockHeader.RawData.TxTrieRoot = txRoot.Bytes()
+	txPQErr := bc.InsertBlock(types.NewBlockFromPB(txPQBlk2PB))
+	if txPQErr == nil || !errors.Is(txPQErr, core.ErrInvalidTxSignature) || !isPeerBlockValidationError(txPQErr) {
+		t.Fatalf("R6-1: expected deferred pre-PQ tx pq_auth_sig error to wrap core.ErrInvalidTxSignature and satisfy isPeerBlockValidationError, got %v", txPQErr)
 	}
 }

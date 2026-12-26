@@ -1336,6 +1336,17 @@ func coldSnapshotPhaseDuration(start time.Time) time.Duration {
 // pass can prune hot data. New manifests are bound and signed after the pass,
 // once every manifest progress update is complete.
 func (r *Runner) PreflightCatalog() error {
+	return r.PreflightCatalogWithCutFreezerGate(false)
+}
+
+// PreflightCatalogWithCutFreezerGate behaves like PreflightCatalog: an
+// already-signed legacy catalog whose checksum matches root manifest.json is
+// always frozen into immutable published-manifests/... before OnePass mutates
+// manifest.json (preventing HTTPServer.Start checksum mismatches on restart if
+// a later stage defers), while an uncovered root manifest whose checksum has
+// already drifted from the legacy catalog is not newly signed until contiguous
+// [0, cutBlock+1) chain-freezer coverage is present.
+func (r *Runner) PreflightCatalogWithCutFreezerGate(requireCutChainFreezer bool) error {
 	if r == nil || len(r.cfg.CatalogSigningKey) == 0 {
 		return nil
 	}
@@ -1351,7 +1362,12 @@ func (r *Runner) PreflightCatalog() error {
 		}
 		return err
 	}
-	if _, err := EnsureProductionManifestChainIdentity(r.cfg.Dir, *r.cfg.CatalogChain); err != nil {
+	manifest, err := EnsureProductionManifestChainIdentity(r.cfg.Dir, *r.cfg.CatalogChain)
+	if err != nil {
+		return err
+	}
+	currentManifestChecksum, err := checksumFile(filepath.Join(r.cfg.Dir, ManifestFile))
+	if err != nil {
 		return err
 	}
 	// Upgrade a valid legacy catalog before build/merge can mutate its root
@@ -1365,6 +1381,15 @@ func (r *Runner) PreflightCatalog() error {
 		return err
 	}
 	if catalog.ManifestPath == ManifestFile {
+		if requireCutChainFreezer && !strings.EqualFold(catalog.ManifestChecksum, currentManifestChecksum) {
+			covered, covErr := ManifestHasRequiredCutChainFreezerCoverage(r.cfg.Dir, manifest, nil)
+			if covErr != nil {
+				return covErr
+			}
+			if !covered {
+				return nil
+			}
+		}
 		_, err = PublishSignedSnapshotCatalog(r.cfg.Dir, r.cfg.CatalogSigningKey)
 		return err
 	}
@@ -1375,6 +1400,14 @@ func (r *Runner) PreflightCatalog() error {
 // lifecycle pass. It avoids rehashing every cold segment when the existing
 // catalog already authenticates the same manifest for this signer and chain.
 func (r *Runner) PublishCatalogIfManifestChanged() (bool, error) {
+	return r.PublishCatalogIfManifestChangedWithCutFreezerGate(false)
+}
+
+// PublishCatalogIfManifestChangedWithCutFreezerGate signs the final manifest
+// view after a lifecycle pass, additionally gating catalog publication on
+// contiguous [0, cutBlock+1) chain-freezer coverage when requireCutChainFreezer
+// is true.
+func (r *Runner) PublishCatalogIfManifestChangedWithCutFreezerGate(requireCutChainFreezer bool) (bool, error) {
 	if r == nil || len(r.cfg.CatalogSigningKey) == 0 {
 		return false, nil
 	}
@@ -1390,8 +1423,18 @@ func (r *Runner) PublishCatalogIfManifestChanged() (bool, error) {
 		}
 		return false, err
 	}
-	if _, err := EnsureProductionManifestChainIdentity(r.cfg.Dir, *r.cfg.CatalogChain); err != nil {
+	manifest, err := EnsureProductionManifestChainIdentity(r.cfg.Dir, *r.cfg.CatalogChain)
+	if err != nil {
 		return false, err
+	}
+	if requireCutChainFreezer {
+		covered, covErr := ManifestHasRequiredCutChainFreezerCoverage(r.cfg.Dir, manifest, nil)
+		if covErr != nil {
+			return false, covErr
+		}
+		if !covered {
+			return false, nil
+		}
 	}
 	checksum, err := checksumFile(filepath.Join(r.cfg.Dir, ManifestFile))
 	if err != nil {

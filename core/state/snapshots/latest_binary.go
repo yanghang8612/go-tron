@@ -1,6 +1,7 @@
 package snapshots
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -559,9 +560,29 @@ func restoreLatestBinarySegmentToStoreBound(binding authenticatedSnapshotRootBin
 	if store == nil {
 		return errors.New("snapshots: nil latest hot store")
 	}
-	// Open strictly and authenticate checksum ONCE, then stream restoration
-	// directly from that exact open descriptor without reopening ref.Path.
-	file, stat, normRel, physPath, fp, err := openAuthenticatedLatestBinaryFileBoundContext(context.Background(), binding, ref)
+	return streamAuthenticatedLatestBinaryEntriesBoundContext(context.Background(), binding, ref, func(dataset SegmentDataset, domain kvdomains.KVDomain, key, value []byte) error {
+		return restoreLatestEntryToStore(dataset, domain, store, LatestEntry{
+			Key:   bytes.Clone(key),
+			Value: bytes.Clone(value),
+		})
+	})
+}
+
+// streamAuthenticatedLatestBinaryEntriesBoundContext opens and SHA-256
+// authenticates a binary latest segment once, then streams every sorted entry
+// sequentially through a 256 KiB buffered reader with reusable scratch buffers.
+// The key and value slices passed to visit are borrowed and valid only for the
+// duration of the visit call.
+func streamAuthenticatedLatestBinaryEntriesBoundContext(
+	ctx context.Context,
+	binding authenticatedSnapshotRootBinding,
+	ref SegmentRef,
+	visit func(dataset SegmentDataset, domain kvdomains.KVDomain, key, value []byte) error,
+) error {
+	if visit == nil {
+		return errors.New("snapshots: nil latest binary entry visitor")
+	}
+	file, stat, normRel, physPath, fp, err := openAuthenticatedLatestBinaryFileBoundContext(ctx, binding, ref)
 	if err != nil {
 		return err
 	}
@@ -573,23 +594,90 @@ func restoreLatestBinarySegmentToStoreBound(binding authenticatedSnapshotRootBin
 	if header.kind != SegmentLatest {
 		return fmt.Errorf("snapshots: latest binary segment %q kind %q, want %q", physPath, header.kind, SegmentLatest)
 	}
-	var prev []byte
+	if (header.dataset == SegmentDatasetCommitmentRoot || header.dataset == SegmentDatasetCommitmentHead || header.dataset == SegmentDatasetExecutionCheckpoint) && header.count != 1 {
+		return fmt.Errorf("snapshots: commitment root segment entries = %d, want 1", header.count)
+	}
+
+	br := bufio.NewReaderSize(file, latestBinaryVerifyReadWindow)
+	offset := uint64(latestBinaryHeaderSize)
+	var (
+		lens      [8]byte
+		prevKey   []byte
+		keyBuf    []byte
+		encBuf    []byte
+		decodeBuf []byte
+	)
 	for i := uint64(0); i < header.count; i++ {
-		key, valueLen, err := readLatestBinaryEntryKey(file, header.fileSize, header.compressedValues)
+		if i&255 == 0 {
+			if err := contextError(ctx); err != nil {
+				return err
+			}
+		}
+		nextOff, err := latestBinaryBoundedRange("entry header", offset, 8, header.fileSize)
 		if err != nil {
 			return fmt.Errorf("snapshots: decode latest binary key %d: %w", i, err)
 		}
-		if len(prev) > 0 && bytes.Compare(prev, key) >= 0 {
+		if _, err := io.ReadFull(br, lens[:]); err != nil {
+			return fmt.Errorf("snapshots: decode latest binary key %d: %w", i, err)
+		}
+		offset = nextOff
+		keyLen := binary.BigEndian.Uint32(lens[:4])
+		frame, err := latestBinaryValueFrameFromStoredLength(binary.BigEndian.Uint32(lens[4:]), header.compressedValues)
+		if err != nil {
+			return fmt.Errorf("snapshots: decode latest binary key %d: %w", i, err)
+		}
+		nextOff, err = latestBinaryBoundedRange("entry key", offset, uint64(keyLen), header.fileSize)
+		if err != nil {
+			return fmt.Errorf("snapshots: decode latest binary key %d: %w", i, err)
+		}
+		if cap(keyBuf) < int(keyLen) {
+			keyBuf = make([]byte, int(keyLen))
+		} else {
+			keyBuf = keyBuf[:int(keyLen)]
+		}
+		if keyLen > 0 {
+			if _, err := io.ReadFull(br, keyBuf); err != nil {
+				return fmt.Errorf("snapshots: decode latest binary key %d: %w", i, err)
+			}
+		}
+		offset = nextOff
+		if len(keyBuf) == 0 {
+			return errors.New("snapshots: latest segment contains empty key")
+		}
+		if len(prevKey) > 0 && bytes.Compare(prevKey, keyBuf) >= 0 {
 			return errors.New("snapshots: latest binary entries are not strictly sorted")
 		}
-		value, err := readLatestBinaryValueBytes(file, valueLen, header.fileSize)
+
+		nextOff, err = latestBinaryBoundedRange("entry value", offset, uint64(frame.encodedLen), header.fileSize)
 		if err != nil {
 			return fmt.Errorf("snapshots: decode latest binary value %d: %w", i, err)
 		}
-		if err := restoreLatestEntryToStore(header.dataset, header.domain, store, LatestEntry{Key: key, Value: value}); err != nil {
+		if err := validateLatestBinaryValueFrame(frame); err != nil {
+			return fmt.Errorf("snapshots: decode latest binary value %d: %w", i, err)
+		}
+		if cap(encBuf) < int(frame.encodedLen) {
+			encBuf = make([]byte, int(frame.encodedLen))
+		} else {
+			encBuf = encBuf[:int(frame.encodedLen)]
+		}
+		if frame.encodedLen > 0 {
+			if _, err := io.ReadFull(br, encBuf); err != nil {
+				return fmt.Errorf("snapshots: decode latest binary value %d: %w", i, err)
+			}
+		}
+		offset = nextOff
+		var val []byte
+		val, decodeBuf, err = decodeLatestBinaryValueScratch(decodeBuf, encBuf, frame)
+		if err != nil {
+			return fmt.Errorf("snapshots: decode latest binary value %d: %w", i, err)
+		}
+		if err := visit(header.dataset, header.domain, keyBuf, val); err != nil {
 			return err
 		}
-		prev = key
+		prevKey = append(prevKey[:0], keyBuf...)
+	}
+	if offset != header.fileSize {
+		return fmt.Errorf("snapshots: latest binary segment %q has %d trailing bytes", physPath, header.fileSize-offset)
 	}
 	if err := verifyAuthenticatedOpenFileUnchanged(file, stat, fp, ref.Path); err != nil {
 		return err
@@ -598,6 +686,55 @@ func restoreLatestBinarySegmentToStoreBound(binding authenticatedSnapshotRootBin
 		return err
 	}
 	return binding.verify(ref.Path)
+}
+
+func decodeLatestBinaryValueScratch(scratch, encoded []byte, frame latestBinaryValueFrame) (val []byte, nextScratch []byte, err error) {
+	if err := validateLatestBinaryValueFrame(frame); err != nil {
+		return nil, scratch, err
+	}
+	if uint64(len(encoded)) != uint64(frame.encodedLen) {
+		return nil, scratch, fmt.Errorf("encoded length %d, want %d", len(encoded), frame.encodedLen)
+	}
+	if frame.compactWord || frame.compactUint64 {
+		if len(encoded) > 0 && encoded[0] == 0 {
+			return nil, scratch, errors.New("noncanonical compact latest binary word")
+		}
+		width := common.HashLength
+		if frame.compactUint64 {
+			width = 8
+		}
+		if cap(scratch) < width {
+			scratch = make([]byte, width)
+		} else {
+			scratch = scratch[:width]
+			clear(scratch)
+		}
+		copy(scratch[width-len(encoded):], encoded)
+		return scratch, scratch, nil
+	}
+	if !frame.compressed {
+		if len(encoded) > latestBinaryMaxDecodedValueSize {
+			return nil, scratch, fmt.Errorf("decoded length %d exceeds limit %d", len(encoded), latestBinaryMaxDecodedValueSize)
+		}
+		return encoded, scratch, nil
+	}
+	decodedLen, err := snappy.DecodedLen(encoded)
+	if err != nil {
+		return nil, scratch, fmt.Errorf("decode compressed latest binary value length: %w", err)
+	}
+	if decodedLen > latestBinaryMaxDecodedValueSize {
+		return nil, scratch, fmt.Errorf("compressed latest binary value decoded length %d exceeds limit %d", decodedLen, latestBinaryMaxDecodedValueSize)
+	}
+	if cap(scratch) < decodedLen {
+		scratch = make([]byte, decodedLen)
+	} else {
+		scratch = scratch[:decodedLen]
+	}
+	decoded, err := snappy.Decode(scratch, encoded)
+	if err != nil {
+		return nil, scratch, fmt.Errorf("decode compressed latest binary value: %w", err)
+	}
+	return decoded, decoded, nil
 }
 
 func checkLatestBinarySegment(dir string, ref SegmentRef) error {

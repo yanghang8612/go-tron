@@ -7187,10 +7187,74 @@ func (s *StateDB) GetCodeAndHashReadOnly(addr tcommon.Address) ([]byte, tcommon.
 }
 
 // GetCodeSize returns the byte length of contract code at addr without copying
-// cached bytecode.
+// cached bytecode. When StateAccountV3 carries a clean non-empty CodeHash, it
+// resolves len(code) in ~30 ns through the store-local GC-invisible .cidx
+// CodeSizeIndex without reading or decompressing full bytecode from Pebble,
+// while leaving GetCodeHash and Proposal 102 SmartContract.CodeHash untouched.
 func (s *StateDB) GetCodeSize(addr tcommon.Address) int {
+	obj := s.getStateObject(addr)
+	if obj == nil || obj.deleted {
+		return 0
+	}
+	codeHash := obj.codeHash
+	if codeHash == emptyCodeHash && len(obj.code) == 0 {
+		return 0
+	}
+	if !obj.codeDirty && codeHash != (tcommon.Hash{}) {
+		if len(obj.codeReadOnly) > 0 && obj.codeReadOnlyHash == codeHash {
+			if idx := s.resolveCodeSizeIndex(); idx != nil {
+				idx.PutIfAbsent(codeHash, uint32(len(obj.codeReadOnly)))
+			}
+			return len(obj.codeReadOnly)
+		}
+		if obj.code != nil {
+			if idx := s.resolveCodeSizeIndex(); idx != nil && len(obj.code) > 0 {
+				idx.PutIfAbsent(codeHash, uint32(len(obj.code)))
+			}
+			return len(obj.code)
+		}
+		if idx := s.resolveCodeSizeIndex(); idx != nil {
+			if size, ok := idx.Lookup(codeHash); ok {
+				return int(size)
+			}
+			store := s.getStateCodeStore()
+			if code, ok := s.cachedStateCodeReadOnly(codeHash, store); ok {
+				obj.codeReadOnly = code
+				obj.codeReadOnlyHash = codeHash
+				if len(code) > 0 {
+					idx.Put(codeHash, uint32(len(code)))
+				}
+				return len(code)
+			}
+			code, resolvedHash := s.GetCodeAndHashReadOnly(addr)
+			if len(code) > 0 && !obj.codeDirty && resolvedHash == codeHash {
+				idx.Put(codeHash, uint32(len(code)))
+			}
+			return len(code)
+		}
+	}
 	code, _ := s.GetCodeAndHashReadOnly(addr)
 	return len(code)
+}
+
+func (s *StateDB) resolveCodeSizeIndex() *rawdb.CodeSizeIndex {
+	if s == nil {
+		return nil
+	}
+	store := s.getStateCodeStore()
+	rawStore, ok := store.(rawDBStateCodeStore)
+	if !ok {
+		return nil
+	}
+	if rawStore.writer != nil {
+		if idx := rawdb.ResolveCodeSizeIndex(rawStore.writer); idx != nil {
+			return idx
+		}
+	}
+	if s.db != nil && s.db.DiskDB() != nil {
+		return rawdb.ResolveCodeSizeIndex(s.db.DiskDB())
+	}
+	return nil
 }
 
 // GetCodeHash returns the java-tron EXTCODEHASH value for an existing account:
@@ -7220,7 +7284,10 @@ func (s *StateDB) GetState(addr tcommon.Address, key tcommon.Hash) tcommon.Hash 
 // GetStateWithExist returns a storage value and whether the java-tron
 // StorageRow exists. A present zero row can exist inside the same transaction
 // before commit; SSTORE energy accounting distinguishes that from a missing
-// row even though both read as zero.
+// row even though both read as zero. Under Proposal 99/102, 48-byte
+// OptimizedStorageRowKey rows take precedence over unmigrated 32-byte legacy
+// rows (with an explicit 48-byte zero row shadowing any older 32-byte value
+// without mutating state).
 func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tcommon.Hash, bool) {
 	s.recordObservedStorageSlot(addr, key)
 	obj := s.getStateObject(addr)
@@ -7235,18 +7302,58 @@ func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tco
 		s.storageObservability.objectCacheHits++
 		return slot.value, slot.exists
 	}
-	// The TVM publishes physical 32-byte legacy rows into kvDirty when legacy
-	// storage writes occur. Consult the legacy physical overlay before using a
-	// clean logical-slot cache; uncommitted raw 48-byte SetAccountKV rows clear
-	// conflicting dirtyStorage without masquerading as legacy logical writes.
-	addrHash, prefix, hashSlot := s.resolveStorageLayout(addr)
-	var optKey [OptimizedStorageRowKeyLength]byte
-	appendOptimizedStorageRowKeyWithAddrHash(optKey[:0], addrHash, key)
-	hasDirtyOpt := false
+	var (
+		layoutAddrHash tcommon.Hash
+		layoutPrefix   [storageKeyPrefixBytes]byte
+		layoutHashSlot bool
+		layoutResolved bool
+		optTombstoned  bool
+	)
+	// Consult physical ContractStorage overlays before using a clean logical-slot
+	// cache: Proposal 99/102 48-byte optimized rows take precedence over 32-byte
+	// legacy rows unless explicitly tombstoned in kvDirty (e.g. by SetState).
 	if len(obj.kvDirty) > 0 {
-		_, hasDirtyOpt = lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, optKey[:])
-		row := storageRowKeyWithLayout(key, prefix, hashSlot)
+		var okLayout bool
+		layoutAddrHash, layoutPrefix, layoutHashSlot, okLayout = s.resolveStorageLayoutForObject(obj)
+		if !okLayout {
+			return tcommon.Hash{}, false
+		}
+		layoutResolved = true
+		var optKeyBuf [OptimizedStorageRowKeyLength]byte
+		optRow := appendOptimizedStorageRowKeyWithAddrHash(optKeyBuf[:0], layoutAddrHash, key)
+		if optEntry, ok := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, optRow); ok {
+			if !optEntry.deleted {
+				if len(optEntry.val) == 0 {
+					return tcommon.Hash{}, false
+				}
+				value, err := decodeStorageValueHash("read dirty optimized contract storage", optEntry.val)
+				if err != nil {
+					s.recordStateError("read dirty optimized contract storage", err)
+					return tcommon.Hash{}, false
+				}
+				return value, value != (tcommon.Hash{})
+			}
+			optTombstoned = true
+		}
+		row := storageRowKeyWithLayout(key, layoutPrefix, layoutHashSlot)
 		if entry, ok := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, row[:]); ok {
+			if !optTombstoned && !obj.created && !obj.overrideClearedStorage && !hasFreshAccountKVGeneration(obj) && s.mayHaveDurableOptimizedStorage() {
+				optRaw, optOK, optErr := s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.ContractStorage, optRow)
+				if optErr != nil {
+					return tcommon.Hash{}, false
+				}
+				if optOK {
+					if len(optRaw) == 0 {
+						return tcommon.Hash{}, false
+					}
+					value, err := decodeStorageValueHash("read optimized contract storage", optRaw)
+					if err != nil {
+						s.recordStateError("read optimized contract storage", err)
+						return tcommon.Hash{}, false
+					}
+					return value, value != (tcommon.Hash{})
+				}
+			}
 			if entry.deleted || len(entry.val) == 0 {
 				return tcommon.Hash{}, false
 			}
@@ -7274,32 +7381,68 @@ func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tco
 	// 99/102 optimized row first (a present zero row stops fallback), then fall
 	// back to the 32-byte legacy row.
 	s.storageObservability.coldReads++
-	var (
-		raw []byte
-		ok  bool
-		err error
-	)
-	if !hasDirtyOpt && (obj.contractMeta != nil || obj.contractRuntimeExists) {
-		raw, ok, err = s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.ContractStorage, optKey[:])
-		if err != nil {
+	var resolvedKey tcommon.Hash
+	if !optTombstoned && s.mayHaveDurableOptimizedStorage() {
+		if !layoutResolved {
+			var okLayout bool
+			layoutAddrHash, layoutPrefix, layoutHashSlot, okLayout = s.resolveStorageLayoutForObject(obj)
+			if !okLayout {
+				s.storageObservability.coldErrors++
+				return tcommon.Hash{}, false
+			}
+			layoutResolved = true
+		}
+		var optKeyBuf [OptimizedStorageRowKeyLength]byte
+		optRow := appendOptimizedStorageRowKeyWithAddrHash(optKeyBuf[:0], layoutAddrHash, key)
+		optRaw, optOK, optErr := s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.ContractStorage, optRow)
+		if optErr != nil {
 			s.storageObservability.coldErrors++
 			return tcommon.Hash{}, false
 		}
+		if optOK {
+			// A present 48-byte row (even all-zero bytes) explicitly shadows any
+			// unmigrated 32-byte legacy row under Proposal 99/102. Do not cache
+			// 48-byte rows in obj.storage so obj.storage remains strictly the
+			// 32-byte legacy before-image cache for SetState.
+			if len(optRaw) == 0 {
+				s.storageObservability.coldMissing++
+				s.recordOversizedStorageReload(obj, key)
+				return tcommon.Hash{}, false
+			}
+			var h tcommon.Hash
+			if len(optRaw) > len(h) {
+				s.storageObservability.coldErrors++
+				s.recordStateError("read optimized contract storage", fmt.Errorf("storage value length %d exceeds %d", len(optRaw), len(h)))
+				return tcommon.Hash{}, false
+			}
+			copy(h[len(h)-len(optRaw):], optRaw)
+			if h == (tcommon.Hash{}) {
+				s.storageObservability.coldMissing++
+				s.recordOversizedStorageReload(obj, key)
+				return tcommon.Hash{}, false
+			}
+			s.storageObservability.coldFound++
+			s.recordOversizedStorageReload(obj, key)
+			return h, true
+		}
 	}
-	if !ok {
-		resolvedKey, okKey := s.resolveStorageRowKeyForObject(obj, key)
+	if layoutResolved {
+		resolvedKey = storageRowKeyWithLayout(key, layoutPrefix, layoutHashSlot)
+	} else {
+		var okKey bool
+		resolvedKey, okKey = s.resolveStorageRowKeyForObject(obj, key)
 		if !okKey {
 			s.storageObservability.coldErrors++
 			return tcommon.Hash{}, false
 		}
-		rowKey := storageReadKeyPool.Get().(*tcommon.Hash)
-		*rowKey = resolvedKey
-		raw, ok, err = s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.ContractStorage, rowKey[:])
-		storageReadKeyPool.Put(rowKey)
-		if err != nil {
-			s.storageObservability.coldErrors++
-			return tcommon.Hash{}, false
-		}
+	}
+	rowKey := storageReadKeyPool.Get().(*tcommon.Hash)
+	*rowKey = resolvedKey
+	raw, ok, err := s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.ContractStorage, rowKey[:])
+	storageReadKeyPool.Put(rowKey)
+	if err != nil {
+		s.storageObservability.coldErrors++
+		return tcommon.Hash{}, false
 	}
 	// Cache durable misses as an explicit non-existent slot. Contracts often
 	// probe the same empty mapping/array position repeatedly; without this entry
@@ -7336,6 +7479,85 @@ func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tco
 	obj.cacheStorageSlot(key, storageSlot{value: h, exists: true, physicalNonZeroLen: nonZeroLen})
 	s.recordOversizedStorageReload(obj, key)
 	return h, true
+}
+
+// mayHaveDurableOptimizedStorage reports whether Proposal 99/102 48-byte
+// OptimizedStorageRowKey rows can exist in durable/pending state for s.
+// Pre-activation chains (and legacy unit tests with zero 48-byte rows) resolve
+// to false once per Database so cold 32-byte legacy reads incur zero extra I/O.
+func (s *StateDB) mayHaveDurableOptimizedStorage() bool {
+	if s == nil {
+		return false
+	}
+	if s.dynProps != nil && (s.dynProps.AllowOptimizeTvmStorage() || s.dynProps.AllowOptimizeTvmStorageKey()) {
+		s.db.markOptimizedStorageActive()
+		return true
+	}
+	if s.db != nil {
+		switch s.db.optStorageState.Load() {
+		case optStorageStateActive:
+			return true
+		case optStorageStateAbsent:
+			if scopeReader, ok := s.accountKVLatestReader.(*commitScopeLatestReader); ok && scopeReader != nil && scopeReader.writer != nil {
+				for k := range scopeReader.writer.pending {
+					if k.domain == kvdomains.ContractStorage && len(k.logicalKey) == OptimizedStorageRowKeyLength {
+						s.db.markOptimizedStorageActive()
+						return true
+					}
+				}
+			}
+			return false
+		}
+	}
+	if _, isHist := s.accountKVLatestReader.(historicalLatestView); isHist {
+		return true
+	}
+	if scopeReader, ok := s.accountKVLatestReader.(*commitScopeLatestReader); ok && scopeReader != nil && scopeReader.writer != nil {
+		for k := range scopeReader.writer.pending {
+			if k.domain == kvdomains.ContractStorage && len(k.logicalKey) == OptimizedStorageRowKeyLength {
+				s.db.markOptimizedStorageActive()
+				return true
+			}
+		}
+	}
+	indexReader := s.accountKVIndex()
+	if indexReader == nil {
+		return false
+	}
+	latest := defaultHotLatest(indexReader)
+	sysGen, _, err := latest.KVGeneration(tcommon.SystemAccountAddress)
+	if err == nil {
+		_, hasChainDP, dpErr := latest.KVLatest(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDynamicProperty, []byte("maintenance_time_interval"))
+		if dpErr == nil && hasChainDP {
+			optStorage, _, err1 := latest.KVLatest(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDynamicProperty, []byte("allow_optimize_tvm_storage"))
+			optKey, _, err2 := latest.KVLatest(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDynamicProperty, []byte("allow_optimize_tvm_storage_key"))
+			if err1 == nil && err2 == nil {
+				if dpIntFlagEnabled(optStorage) || dpIntFlagEnabled(optKey) {
+					s.db.markOptimizedStorageActive()
+					return true
+				}
+				if s.db != nil {
+					s.db.optStorageState.CompareAndSwap(optStorageStateUnknown, optStorageStateAbsent)
+				}
+				return false
+			}
+		}
+	}
+	// Minimal fixtures without SystemDynamicProperty: check the underlying store
+	// once for any 48-byte ContractStorage key (capped at 4096 rows so large
+	// unrooted snapshots conservatively assume true).
+	if iteratee, ok := indexReader.(ethdb.Iteratee); ok {
+		has48B, capped, scanErr := rawdb.HasOptimizedContractStorageKeyBounded(iteratee, 4096)
+		if scanErr != nil || capped || has48B {
+			s.db.markOptimizedStorageActive()
+			return true
+		}
+		if s.db != nil {
+			s.db.optStorageState.CompareAndSwap(optStorageStateUnknown, optStorageStateAbsent)
+		}
+		return false
+	}
+	return false
 }
 
 // SetBalanceForOverride sets an account's TRX balance (in sun) on a disposable
@@ -10154,7 +10376,7 @@ func (s *StateDB) prepareAccountCommitPlanWithArena(addr tcommon.Address, obj *s
 	if len(obj.storage) > 0 {
 		for composite := range obj.kvDirty {
 			domain, key, ok := splitKVCompositeKeyView([]byte(composite))
-			if ok && domain == kvdomains.ContractStorage && len(key) == tcommon.HashLength {
+			if ok && domain == kvdomains.ContractStorage && (len(key) == tcommon.HashLength || len(key) == OptimizedStorageRowKeyLength) {
 				plan.physicalStorageDirty = true
 				break
 			}

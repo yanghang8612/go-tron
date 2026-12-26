@@ -1141,6 +1141,7 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 	contract.SetCode(contractAddr, code)
 
 	penaltySnap := tvm.EnergyPenaltyTotal
+	nonceSnap := tvm.Nonce
 	var (
 		ret []byte
 		err error
@@ -1193,7 +1194,7 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 			!errors.Is(err, ErrTraceTimeout) && !errors.Is(err, ErrUnreproducibleJavaHashMapOrder) {
 			err = deploymentHashTimeout
 		}
-		tvm.unwindFrameFailure(err, logSnap, internalTxSnap, internalTx != nil, penaltySnap)
+		tvm.unwindFrameFailure(err, logSnap, internalTxSnap, internalTx != nil, penaltySnap, nonceSnap)
 		tvm.restoreNewContractMark(contractAddr, wasNew)
 		tvm.StateDB.RevertToSnapshot(snap)
 		// java Program.createContractImpl refunds the constructor's remaining
@@ -1477,6 +1478,7 @@ func (tvm *TVM) call(caller, addr tcommon.Address, input []byte, energy uint64, 
 	contract.reuseReturnBuffer = tvm.Depth > 0
 
 	penaltySnap := tvm.EnergyPenaltyTotal
+	nonceSnap := tvm.Nonce
 	ret, err := tvm.runContract(contract)
 	if tvm.Depth > 0 && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
 		err = cpuTimeoutError("CPU timeout for 'CALL' operation executing")
@@ -1485,7 +1487,7 @@ func (tvm *TVM) call(caller, addr tcommon.Address, input []byte, energy uint64, 
 	tvm.interpreter.returnData = ret
 
 	if err != nil {
-		tvm.unwindFrameFailure(err, logSnap, internalTxSnap, internalTx != nil, penaltySnap)
+		tvm.unwindFrameFailure(err, logSnap, internalTxSnap, internalTx != nil, penaltySnap, nonceSnap)
 		tvm.StateDB.RevertToSnapshot(snap)
 		if err == ErrExecutionReverted {
 			return ret, contract.Energy, err
@@ -1711,6 +1713,7 @@ func (tvm *TVM) callToken(caller, addr tcommon.Address, input []byte, energy uin
 	contract.reuseReturnBuffer = tvm.Depth > 0
 
 	penaltySnap := tvm.EnergyPenaltyTotal
+	nonceSnap := tvm.Nonce
 	ret, err := tvm.runContract(contract)
 	if tvm.Depth > 0 && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
 		err = cpuTimeoutError("CPU timeout for 'CALLTOKEN' operation executing")
@@ -1719,7 +1722,7 @@ func (tvm *TVM) callToken(caller, addr tcommon.Address, input []byte, energy uin
 	tvm.interpreter.returnData = ret
 
 	if err != nil {
-		tvm.unwindFrameFailure(err, logSnap, internalTxSnap, internalTx != nil, penaltySnap)
+		tvm.unwindFrameFailure(err, logSnap, internalTxSnap, internalTx != nil, penaltySnap, nonceSnap)
 		tvm.StateDB.RevertToSnapshot(snap)
 		// Transfer failures (e.g. "Cannot transfer TRX/TRC10 to yourself")
 		// must keep the remaining energy, exactly like ErrExecutionReverted and
@@ -1857,6 +1860,7 @@ func (tvm *TVM) staticCall(caller, addr tcommon.Address, input []byte, energy ui
 	tvm.interpreter.readOnly = true
 
 	penaltySnap := tvm.EnergyPenaltyTotal
+	nonceSnap := tvm.Nonce
 	ret, err := tvm.runContract(contract)
 	if tvm.Depth > 0 && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
 		err = cpuTimeoutError("CPU timeout for 'STATICCALL' operation executing")
@@ -1872,7 +1876,7 @@ func (tvm *TVM) staticCall(caller, addr tcommon.Address, input []byte, energy ui
 	// ErrTokenTransferFailed. The transfer-failure path is unreachable here, so
 	// there is no message energy to refund.
 	if err != nil && err != ErrExecutionReverted {
-		tvm.unwindFrameFailure(err, logSnap, internalTxSnap, internalTx != nil, penaltySnap)
+		tvm.unwindFrameFailure(err, logSnap, internalTxSnap, internalTx != nil, penaltySnap, nonceSnap)
 		if tvm.Depth == 0 {
 			var prt *PostRevertTimeoutError
 			var ptot *postTerminalOutOfTimeError
@@ -2006,6 +2010,7 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 	contract.reuseReturnBuffer = tvm.Depth > 0
 
 	penaltySnap := tvm.EnergyPenaltyTotal
+	nonceSnap := tvm.Nonce
 	ret, err := tvm.runContract(contract)
 	if tvm.Depth > 0 && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
 		err = cpuTimeoutError("CPU timeout for '" + opNameForError(op) + "' operation executing")
@@ -2014,7 +2019,7 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 	tvm.interpreter.returnData = ret
 
 	if err != nil {
-		tvm.unwindFrameFailure(err, logSnap, internalTxSnap, internalTx != nil, penaltySnap)
+		tvm.unwindFrameFailure(err, logSnap, internalTxSnap, internalTx != nil, penaltySnap, nonceSnap)
 		tvm.StateDB.RevertToSnapshot(snap)
 		// A transfer failure here means the delegated code (running in the
 		// parent, non-readOnly context) issued a CALL/CALLTOKEN that moved
@@ -2052,24 +2057,27 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 	return ret, contract.Energy, err
 }
 
-// unwindFrameFailure handles internal-transaction, dynamic-energy penalty, and
-// log rollback when a frame aborts with err.
+// unwindFrameFailure handles internal-transaction, dynamic-energy penalty,
+// Program.nonce, and log rollback when a frame aborts with err.
 //
-// Java accumulates internal transactions, logs, and dynamic-energy penalties
-// per ProgramResult and merges them into the parent only after VM.play returns
-// normally (Program.java:1218-1226, ProgramResult.java:239-245). An escaping
-// java.lang.Error (ErrJVMStackOverflow / ErrPrecompileJVMOOM) unwinds past the
-// merge: nested frames discard unmerged child penalties, child internal
-// transactions (preserving this frame's own internal transaction), and child
-// logs. On the entry frame (Depth == 0), VMActuator.java:287-301,322-326 clears
-// entry-frame logs on an escaping Throwable only when Osaka is active (pre-Osaka
-// retains entry-frame logs while still reverting StateDB).
-func (tvm *TVM) unwindFrameFailure(err error, logSnap, internalTxSnap int, hadOwnInternalTx bool, penaltySnap uint64) {
+// Java accumulates internal transactions, logs, dynamic-energy penalties, and
+// child Program.nonce increments per child Program/ProgramResult and copies
+// `this.nonce = program.nonce` + `result.merge(childResult)` into the parent
+// only after VM.play returns normally (Program.java:992, 1218-1229,
+// ProgramResult.java:239-245). An escaping Throwable (ErrJVMStackOverflow /
+// ErrPrecompileJVMOOM / ErrAlreadyTimeOut) unwinds past the normal return:
+// nested frames restore parent Nonce and EnergyPenaltyTotal, discard child
+// internal transactions (preserving this frame's own internal transaction), and
+// discard child logs. On the entry frame (Depth == 0), VMActuator.java:287-301,
+// 322-326 clears entry-frame logs on an escaping Throwable only when Osaka is
+// active (pre-Osaka retains entry-frame logs while still reverting StateDB).
+func (tvm *TVM) unwindFrameFailure(err error, logSnap, internalTxSnap int, hadOwnInternalTx bool, penaltySnap, nonceSnap uint64) {
 	tvm.rejectInternalTransactionsFrom(internalTxSnap)
 	switch {
 	case err == ErrJVMStackOverflow:
 		if tvm.Depth > 0 {
 			tvm.EnergyPenaltyTotal = penaltySnap
+			tvm.Nonce = nonceSnap
 			if hadOwnInternalTx && len(tvm.InternalTransactions) > internalTxSnap+1 {
 				tvm.InternalTransactions = tvm.InternalTransactions[:internalTxSnap+1]
 			}
@@ -2078,15 +2086,17 @@ func (tvm *TVM) unwindFrameFailure(err error, logSnap, internalTxSnap int, hadOw
 			tvm.RevertLogs(logSnap)
 		}
 	case errors.Is(err, ErrAlreadyTimeOut):
-		// Mirror java-tron Program.java:1049-1064, 1275-1315: an escaping
-		// OutOfTimeException skips parent result.merge(childResult), discarding
-		// unmerged child penalties, child internal transactions (preserving
-		// this frame's own internal transaction), and child logs. At Depth == 0,
+		// Mirror java-tron Program.java:992, 1049-1064, 1229, 1275-1315: an escaping
+		// OutOfTimeException skips `this.nonce = program.nonce` and parent
+		// result.merge(childResult), restoring parent Nonce, discarding unmerged
+		// child penalties, child internal transactions (preserving this frame's own
+		// internal transaction), and child logs. At Depth == 0,
 		// VMActuator.clearExceptionResult clears logs only when Osaka is active
 		// (except deploymentHashTimeout, which runs before any code deposit on a
 		// reverted constructor snapshot).
 		if tvm.Depth > 0 {
 			tvm.EnergyPenaltyTotal = penaltySnap
+			tvm.Nonce = nonceSnap
 			keep := internalTxSnap
 			if hadOwnInternalTx {
 				keep++
@@ -2101,6 +2111,7 @@ func (tvm *TVM) unwindFrameFailure(err error, logSnap, internalTxSnap int, hadOw
 	case errors.Is(err, ErrPrecompileJVMOOM):
 		if tvm.Depth > 0 {
 			tvm.EnergyPenaltyTotal = penaltySnap
+			tvm.Nonce = nonceSnap
 			keep := internalTxSnap
 			if hadOwnInternalTx {
 				keep++

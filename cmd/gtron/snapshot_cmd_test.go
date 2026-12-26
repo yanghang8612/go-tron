@@ -2859,6 +2859,7 @@ func makeSnapshotRestoreTestContext(t *testing.T, argv []string) *cli.Context {
 		snapshotTrustedCatalogKeyFlag,
 		snapshotTrustedCatalogKeyFileFlag,
 		snapshotForkConfigHashFlag,
+		snapshotVerifyFullScanFlag,
 		snapshotCatalogSigningKeyFlag,
 		snapshotCatalogSigningKeyFileFlag,
 		snapshotCatalogSigningKeyFileRuntimeFlag,
@@ -2977,6 +2978,7 @@ func TestInitCmdUsesConfiguredSnapshotDir(t *testing.T) {
 
 func restoreSnapshotTestCLIFlagState() func() {
 	snapshotURLValue, snapshotURLHasBeenSet := snapshotURLFlag.Value, snapshotURLFlag.HasBeenSet
+	snapshotVerifyFullScanValue, snapshotVerifyFullScanHasBeenSet := snapshotVerifyFullScanFlag.Value, snapshotVerifyFullScanFlag.HasBeenSet
 	snapshotTrustedCatalogKeyHasBeenSet := snapshotTrustedCatalogKeyFlag.HasBeenSet
 	snapshotTrustedCatalogKeyFileValue, snapshotTrustedCatalogKeyFileHasBeenSet := snapshotTrustedCatalogKeyFileFlag.Value, snapshotTrustedCatalogKeyFileFlag.HasBeenSet
 	snapshotForkConfigHashValue, snapshotForkConfigHashHasBeenSet := snapshotForkConfigHashFlag.Value, snapshotForkConfigHashFlag.HasBeenSet
@@ -2985,6 +2987,7 @@ func restoreSnapshotTestCLIFlagState() func() {
 	snapshotCatalogSigningKeyFileRuntimeValue, snapshotCatalogSigningKeyFileRuntimeHasBeenSet := snapshotCatalogSigningKeyFileRuntimeFlag.Value, snapshotCatalogSigningKeyFileRuntimeFlag.HasBeenSet
 	return func() {
 		snapshotURLFlag.Value, snapshotURLFlag.HasBeenSet = snapshotURLValue, snapshotURLHasBeenSet
+		snapshotVerifyFullScanFlag.Value, snapshotVerifyFullScanFlag.HasBeenSet = snapshotVerifyFullScanValue, snapshotVerifyFullScanHasBeenSet
 		snapshotTrustedCatalogKeyFlag.HasBeenSet = snapshotTrustedCatalogKeyHasBeenSet
 		snapshotTrustedCatalogKeyFileFlag.Value, snapshotTrustedCatalogKeyFileFlag.HasBeenSet = snapshotTrustedCatalogKeyFileValue, snapshotTrustedCatalogKeyFileHasBeenSet
 		snapshotForkConfigHashFlag.Value, snapshotForkConfigHashFlag.HasBeenSet = snapshotForkConfigHashValue, snapshotForkConfigHashHasBeenSet
@@ -4145,4 +4148,163 @@ func TestSnapshotPass4EventLogV8Regressions(t *testing.T) {
 			t.Fatalf("P2-04 read rebuilt V8 via chain-freezer fallback resolver: count=%d err=%v", gotCount, err)
 		}
 	})
+}
+
+func TestRuntimeSnapshotVerifyFullScanFlagAndBootstrap(t *testing.T) {
+	restoreFlags := restoreSnapshotTestCLIFlagState()
+	defer restoreFlags()
+
+	// 1. Root app.Flags must expose --snapshot.verify-full-scan + GTRON_SNAPSHOT_VERIFY_FULL_SCAN.
+	var foundFlag *cli.BoolFlag
+	for _, fl := range app.Flags {
+		bf, ok := fl.(*cli.BoolFlag)
+		if ok && bf.Name == snapshotVerifyFullScanFlag.Name {
+			foundFlag = bf
+			break
+		}
+	}
+	if foundFlag == nil {
+		t.Fatalf("root app missing --%s flag", snapshotVerifyFullScanFlag.Name)
+	}
+	if len(foundFlag.EnvVars) != 1 || foundFlag.EnvVars[0] != "GTRON_SNAPSHOT_VERIFY_FULL_SCAN" {
+		t.Fatalf("--%s EnvVars = %v, want [GTRON_SNAPSHOT_VERIFY_FULL_SCAN]", foundFlag.Name, foundFlag.EnvVars)
+	}
+
+	// 2. Verify CLI flag and environment variable parsing on root app flags.
+	eval := func(t *testing.T, envVal *string, args ...string) bool {
+		t.Helper()
+		if envVal != nil {
+			t.Setenv("GTRON_SNAPSHOT_VERIFY_FULL_SCAN", *envVal)
+		} else {
+			t.Setenv("GTRON_SNAPSHOT_VERIFY_FULL_SCAN", "")
+		}
+		flagCopy := *foundFlag
+		var got bool
+		testApp := &cli.App{
+			Flags: []cli.Flag{&flagCopy},
+			Action: func(c *cli.Context) error {
+				got = c.Bool(snapshotVerifyFullScanFlag.Name)
+				return nil
+			},
+		}
+		if err := testApp.Run(append([]string{"gtron"}, args...)); err != nil {
+			t.Fatalf("run testApp(%v): %v", args, err)
+		}
+		return got
+	}
+	trueStr := "true"
+	if got := eval(t, nil); got {
+		t.Fatalf("default --%s = true, want false", snapshotVerifyFullScanFlag.Name)
+	}
+	if got := eval(t, nil, "--snapshot.verify-full-scan"); !got {
+		t.Fatalf("explicit --%s = false, want true", snapshotVerifyFullScanFlag.Name)
+	}
+	if got := eval(t, &trueStr); !got {
+		t.Fatalf("GTRON_SNAPSHOT_VERIFY_FULL_SCAN=true resolved false, want true")
+	}
+
+	// 3. End-to-end runtime --snapshot.bootstrap --snapshot.verify-full-scan using root app.Flags.
+	root := t.TempDir()
+	sourceDir := filepath.Join(root, "remote")
+	destDir := filepath.Join(root, "downloaded")
+	dataDir := filepath.Join(root, "datadir")
+
+	genesis := params.DefaultMainnetGenesis()
+	genesisBlock, err := corepkg.GenesisToBlock(genesis, corestate.NewDatabase(rawdb.WrapKeyValueStore(rawdb.NewMemoryDatabase())))
+	if err != nil {
+		t.Fatalf("GenesisToBlock: %v", err)
+	}
+	block1 := snapshotCmdBlock(1)
+	stateSnapshotDB := rawdb.NewMemoryDatabase()
+	owner := common.BytesToAddress(append([]byte{common.AddressPrefixMainnet}, bytes.Repeat([]byte{0x29}, common.AccountIDLength)...))
+	if err := rawdb.WriteStateTxRange(stateSnapshotDB, block1.Number(), block1.Hash(), 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateDomainChange(stateSnapshotDB, &rawdb.StateDomainChange{
+		BlockNum:   block1.Number(),
+		BlockHash:  block1.Hash(),
+		TxNum:      1,
+		Seq:        1,
+		FlatDomain: rawdb.StateFlatDomainAccountLatest,
+		Owner:      owner,
+		NextExists: true,
+		Next:       snapshotCmdAccountEnvelope(t, owner, 99, corepb.AccountType_Normal, common.Hash{}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateAccountLatest(stateSnapshotDB, owner, snapshotCmdAccountEnvelope(t, owner, 99, corepb.AccountType_Normal, common.Hash{})); err != nil {
+		t.Fatal(err)
+	}
+	head := snapshotCmdSeedMuHashHead(t, stateSnapshotDB, block1, 1)
+	latest, err := statesnapshots.NewAggregator(sourceDir).BuildLatest(stateSnapshotDB, statesnapshots.AggregatorBuildOptions{FromTxNum: 1, ToTxNum: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := openSnapshotCmdFreezer(t, filepath.Join(root, "src-freezer"))
+	defer src.Close()
+	appendSnapshotCmdFreezerRows(t, src, []snapshotCmdFreezerRow{
+		{block: genesisBlock, txInfosRaw: snapshotCmdTxInfoRawForBlock(t, genesisBlock), stateRoot: rawdb.NewStateCommitmentHead().Root.Bytes()},
+		{block: block1, stateRoot: head.Root.Bytes()},
+	})
+	freezerRef, err := statesnapshots.BuildChainFreezerSegmentFromAncient(rawdb.NewFreezerReader(src), sourceDir, "", 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexRef, err := statesnapshots.BuildChainIndexSegmentFromChainFreezerSegment(sourceDir, freezerRef, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	historyRefs, err := statesnapshots.BuildStateDomainChangeHistorySegmentsFromDB(stateSnapshotDB, sourceDir, 1, 1, "history/state-domain-change-1-1.seg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := snapshotExpectedChainIdentityFromGenesis(genesis, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	segments := append(append([]statesnapshots.SegmentRef{}, latest.Segments...), historyRefs...)
+	segments = append(segments, freezerRef, indexRef)
+	if err := statesnapshots.PublishManifest(sourceDir, statesnapshots.NewManifestForChain(1, 1, segments, identity)); err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := statesnapshots.PublishSignedSnapshotCatalog(sourceDir, priv); err != nil {
+		t.Fatal(err)
+	}
+	server := statesnapshots.NewHTTPServer(statesnapshots.HTTPServerConfig{
+		Addr: "127.0.0.1:0",
+		Dir:  sourceDir,
+	})
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Stop()
+
+	set := flag.NewFlagSet("root-runtime-bootstrap-test", flag.ContinueOnError)
+	for _, f := range app.Flags {
+		if err := f.Apply(set); err != nil {
+			t.Fatalf("apply root flag: %v", err)
+		}
+	}
+	if err := set.Parse([]string{
+		"--datadir", dataDir,
+		"--snapshot.bootstrap",
+		"--snapshot.verify-full-scan",
+		"--snapshot.dir", destDir,
+		"--snapshot.url", "http://" + server.ListenAddr(),
+		"--snapshot.reset",
+		"--snapshot.trusted-key", hex.EncodeToString(pub),
+	}); err != nil {
+		t.Fatalf("parse root runtime bootstrap flags with --snapshot.verify-full-scan: %v", err)
+	}
+	rootCtx := cli.NewContext(app, set, nil)
+	if !rootCtx.Bool(snapshotVerifyFullScanFlag.Name) {
+		t.Fatal("expected rootCtx.Bool(snapshot.verify-full-scan) == true")
+	}
+	if err := bootstrapRuntimeSnapshot(rootCtx); err != nil {
+		t.Fatalf("bootstrapRuntimeSnapshot with --snapshot.verify-full-scan: %v", err)
+	}
 }

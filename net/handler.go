@@ -22,6 +22,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
+	tsync "github.com/tronprotocol/go-tron/net/sync"
 	"github.com/tronprotocol/go-tron/p2p"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"github.com/tronprotocol/go-tron/version"
@@ -410,6 +411,7 @@ type TronHandler struct {
 	advFetchingB  map[tcommon.Hash]advFetchEntry
 
 	syncService         *SyncService
+	syncSched           atomic.Pointer[tsync.PeerScheduler]
 	broadcaster         *BroadcastService
 	relay               *RelayService
 	pbftHandler         *PbftHandler
@@ -524,6 +526,7 @@ func NewTronHandler(chain *core.BlockChain, pool *txpool.TxPool, broadcaster *Br
 		statusHeartbeat:         gtronlog.Every(periodicStatusHeartbeat),
 		txQueueDropLimiter:      gtronlog.NewIntervalLimiter(10 * time.Second),
 	}
+	h.syncSched.Store(tsync.NewPeerScheduler())
 	if chain != nil {
 		if gen := chain.GetBlockByNumber(0); gen != nil {
 			h.genesisID = gen.ID()
@@ -1598,9 +1601,44 @@ func (h *TronHandler) SetServer(srv *p2p.Server) {
 	h.pbftHandler.server = srv
 }
 
+// SyncScheduler returns the handler's EWMA + p95-RTT bulk-sync peer scheduler.
+func (h *TronHandler) SyncScheduler() *tsync.PeerScheduler {
+	if h == nil {
+		return nil
+	}
+	if s := h.syncSched.Load(); s != nil {
+		return s
+	}
+	fresh := tsync.NewPeerScheduler()
+	if h.syncSched.CompareAndSwap(nil, fresh) {
+		return fresh
+	}
+	return h.syncSched.Load()
+}
+
+func (h *TronHandler) hasPeerAdvBlockRequest(peer *p2p.Peer, hash tcommon.Hash) bool {
+	if h == nil || peer == nil {
+		return false
+	}
+	if h.hasHedgedBlockEntitlement(peer, hash, time.Now()) {
+		return true
+	}
+	ps := h.lookupPeerState(peer)
+	if ps == nil {
+		return false
+	}
+	ps.advReqMu.Lock()
+	_, ok := ps.advRequestedBlk[hash]
+	ps.advReqMu.Unlock()
+	return ok
+}
+
 // SetSyncService sets the sync service reference.
 func (h *TronHandler) SetSyncService(ss *SyncService) {
 	h.syncService = ss
+	if ss != nil {
+		ss.setPeerScheduler(h.SyncScheduler())
+	}
 	h.pbftHandler.sync = ss
 	if h.pbftDataSync != nil {
 		h.pbftDataSync.SetSyncService(ss)
@@ -1734,58 +1772,71 @@ func (h *TronHandler) PeerLastSyncBlockNumForPeer(peer *p2p.Peer) (uint64, bool)
 	return ps.lastSyncBlockNum, true
 }
 
-// BestSyncCandidate returns the handshaked peer with the highest head that is
-// ahead of our own chain head, excluding the given peer. Returns nil when no
-// suitable candidate exists.
-func (h *TronHandler) BestSyncCandidate(exclude *p2p.Peer) *p2p.Peer {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	ourHead := h.chain.CurrentBlock().Number()
-	now := time.Now()
-	var best *peerState
-	for _, ps := range h.peers {
-		if ps.connState != peerStateHandshaked {
-			continue
-		}
-		if exclude != nil && ps.peer == exclude {
-			continue
-		}
-		if ps.headNum <= ourHead {
-			continue
-		}
-		if !ps.canServeSyncFrom(ourHead) {
-			continue
-		}
-		if !ps.canSendFreshSyncChainLocked(ourHead, now) {
-			continue
-		}
-		if best == nil || ps.headNum > best.headNum ||
-			(ps.headNum == best.headNum && ps.peer.AvgLatencyMs() < best.peer.AvgLatencyMs()) {
-			best = ps
-		}
-	}
-	if best == nil {
-		return nil
-	}
-	return best.peer
+type rankedSyncCandidate struct {
+	ps           *peerState
+	headNum      uint64
+	peerID       string
+	expectedComp time.Duration
+	latencyMs    int64
+	coversBatch  bool
+	penalized    bool
 }
 
-// SyncCandidates returns handshaked peers ahead of our head, sorted by their
-// advertised head descending and excluding peers whose IDs are present in
-// exclude. It is used by SyncService to fan out java-tron-compatible 100-block
-// fetch batches across several peers.
-func (h *TronHandler) SyncCandidates(exclude map[string]struct{}, limit int) []*p2p.Peer {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	ourHead := h.chain.CurrentBlock().Number()
-	now := time.Now()
-	states := make([]*peerState, 0, len(h.peers))
+func (c rankedSyncCandidate) healthyFullBatch() bool {
+	return c.coversBatch && !c.penalized
+}
+
+func (c rankedSyncCandidate) effectiveHeadNum() uint64 {
+	if c.ps != nil {
+		return c.ps.headNum
+	}
+	return c.headNum
+}
+
+func (c rankedSyncCandidate) effectivePeerID() string {
+	if c.ps != nil && c.ps.peer != nil {
+		return c.ps.peer.ID()
+	}
+	return c.peerID
+}
+
+func compareRankedSyncCandidates(a, b rankedSyncCandidate) bool {
+	// Strict weak order via a single deterministic total key tuple:
+	//   1. healthyFullBatch = coversBatch && !penalized (true before false)
+	//   2. expectedComp ascending
+	//   3. headNum descending
+	//   4. latencyMs ascending
+	//   5. stable peerID ascending
+	aHealthy, bHealthy := a.healthyFullBatch(), b.healthyFullBatch()
+	if aHealthy != bHealthy {
+		return aHealthy
+	}
+	if a.expectedComp != b.expectedComp {
+		return a.expectedComp < b.expectedComp
+	}
+	aHead, bHead := a.effectiveHeadNum(), b.effectiveHeadNum()
+	if aHead != bHead {
+		return aHead > bHead
+	}
+	if a.latencyMs != b.latencyMs {
+		return a.latencyMs < b.latencyMs
+	}
+	return a.effectivePeerID() < b.effectivePeerID()
+}
+
+func (h *TronHandler) buildRankedSyncCandidatesLocked(ourHead uint64, excludePeer *p2p.Peer, excludeIDs map[string]struct{}, now time.Time) []rankedSyncCandidate {
+	sched := h.SyncScheduler()
+	eligible := make([]*peerState, 0, len(h.peers))
+	var maxHead uint64
 	for _, ps := range h.peers {
-		if ps.connState != peerStateHandshaked {
+		if ps == nil || ps.peer == nil || ps.connState != peerStateHandshaked {
 			continue
 		}
-		if exclude != nil {
-			if _, skip := exclude[ps.peer.ID()]; skip {
+		if excludePeer != nil && ps.peer == excludePeer {
+			continue
+		}
+		if excludeIDs != nil {
+			if _, skip := excludeIDs[ps.peer.ID()]; skip {
 				continue
 			}
 		}
@@ -1798,20 +1849,73 @@ func (h *TronHandler) SyncCandidates(exclude map[string]struct{}, limit int) []*
 		if !ps.canSendFreshSyncChainLocked(ourHead, now) {
 			continue
 		}
-		states = append(states, ps)
-	}
-	sort.Slice(states, func(i, j int) bool {
-		if states[i].headNum != states[j].headNum {
-			return states[i].headNum > states[j].headNum
+		eligible = append(eligible, ps)
+		if ps.headNum > maxHead {
+			maxHead = ps.headNum
 		}
-		return states[i].peer.AvgLatencyMs() < states[j].peer.AvgLatencyMs()
-	})
-	if limit > 0 && len(states) > limit {
-		states = states[:limit]
 	}
-	peers := make([]*p2p.Peer, 0, len(states))
-	for _, ps := range states {
-		peers = append(peers, ps.peer)
+	if len(eligible) == 0 {
+		return nil
+	}
+	batchHorizon := ourHead + uint64(tsync.MaxFetchBatch)
+	if maxHead < batchHorizon {
+		batchHorizon = maxHead
+	}
+	cands := make([]rankedSyncCandidate, 0, len(eligible))
+	for _, ps := range eligible {
+		latMs := ps.blockFetchLatencyMs(ps.peer)
+		var seedRTT time.Duration
+		if latMs > 0 {
+			seedRTT = time.Duration(latMs) * time.Millisecond
+		}
+		peerID := ps.peer.ID()
+		ec := sched.ExpectedCompletionAt(peerID, tsync.DefaultBatchTargetBytes, -1, seedRTT, now)
+		cands = append(cands, rankedSyncCandidate{
+			ps:           ps,
+			headNum:      ps.headNum,
+			peerID:       peerID,
+			expectedComp: ec,
+			latencyMs:    latMs,
+			coversBatch:  ps.headNum >= batchHorizon,
+			penalized:    sched.HasPenaltyStreak(peerID, now),
+		})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		return compareRankedSyncCandidates(cands[i], cands[j])
+	})
+	return cands
+}
+
+// BestSyncCandidate returns the highest-ranked handshaked peer ahead of our
+// chain head using the remote-queue-aware EWMA + p95-RTT scheduler, excluding
+// the given peer. Returns nil when no suitable candidate exists.
+func (h *TronHandler) BestSyncCandidate(exclude *p2p.Peer) *p2p.Peer {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	ourHead := h.chain.CurrentBlock().Number()
+	cands := h.buildRankedSyncCandidatesLocked(ourHead, exclude, nil, time.Now())
+	if len(cands) == 0 {
+		return nil
+	}
+	return cands[0].ps.peer
+}
+
+// SyncCandidates returns handshaked peers ahead of our head, ranked by their
+// remote-queue-aware EWMA + p95-RTT expected completion time ascending (while
+// preserving full-batch coverage ahead of our head) and excluding peers whose
+// IDs are present in exclude. It is used by SyncService to fan out
+// java-tron-compatible 100-block fetch batches across fast peers.
+func (h *TronHandler) SyncCandidates(exclude map[string]struct{}, limit int) []*p2p.Peer {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	ourHead := h.chain.CurrentBlock().Number()
+	cands := h.buildRankedSyncCandidatesLocked(ourHead, nil, exclude, time.Now())
+	if limit > 0 && len(cands) > limit {
+		cands = cands[:limit]
+	}
+	peers := make([]*p2p.Peer, len(cands))
+	for i, c := range cands {
+		peers[i] = c.ps.peer
 	}
 	return peers
 }
@@ -1984,6 +2088,9 @@ func (h *TronHandler) OnPeerDisconnected(peer *p2p.Peer) {
 	}
 	h.mu.Unlock()
 	if peer != nil {
+		if !hasReplacement {
+			h.SyncScheduler().SetInFlightBatches(peerID, 0)
+		}
 		h.detachDisconnectedPeerAndUpdateAdvFetching(peer, !hasReplacement)
 	}
 	if h.relay != nil {
@@ -2129,6 +2236,7 @@ func (h *TronHandler) recordSyncTimeout(peer *p2p.Peer, localHead uint64, now ti
 			ps.unansweredSyncChainTip = floor
 		}
 	}
+	h.SyncScheduler().RecordTimeout(peer.ID(), cooldown, now)
 	mustRecycle := ps.lastRemoteSyncTip != 0 && localHead < ps.lastRemoteSyncTip
 	shouldDisconnect = mustRecycle || timeouts >= syncTimeoutDisconnectThreshold
 	return shouldDisconnect, timeouts, cooldown

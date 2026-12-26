@@ -300,7 +300,7 @@ func (l *SnapshotLifecycle) OnePass() (out SnapshotLifecyclePass, passErr error)
 	prunedBeforeMerge := false
 	recordedPublished := false
 	if l.builder != nil {
-		if err := l.builder.PreflightCatalog(); err != nil {
+		if err := l.builder.PreflightCatalogWithCutFreezerGate(l.chainFreezerBuild != nil); err != nil {
 			return out, err
 		}
 		var beforeMergeMetadata, beforeMergeHistoryGC time.Duration
@@ -467,8 +467,12 @@ func (l *SnapshotLifecycle) OnePass() (out SnapshotLifecyclePass, passErr error)
 			out.RetiredPrune = result
 		}
 	}
-	if l.builder != nil {
-		published, err := l.builder.PublishCatalogIfManifestChanged()
+	skipCatalogForChainFreezer := l.chainFreezerBuild != nil &&
+		(out.Snapshot.HistorySpaceDeferred ||
+			out.ChainFreezerBuild.ResourceDeferred ||
+			out.ChainFreezerBuild.CutCoverageIncomplete)
+	if l.builder != nil && !skipCatalogForChainFreezer {
+		published, err := l.builder.PublishCatalogIfManifestChangedWithCutFreezerGate(l.chainFreezerBuild != nil)
 		if err != nil {
 			return out, err
 		}
@@ -679,6 +683,12 @@ func (l *SnapshotLifecycle) runLoop(pass func() (SnapshotLifecyclePass, error), 
 		if result.Snapshot.NeedsCatchup() {
 			l.RequestPass()
 		} else if after := result.Snapshot.MaintenanceRetryRemaining(time.Now()); after > 0 {
+			scheduleRetry(after)
+		} else if result.ChainFreezerBuild.ResourceDeferred || result.ChainFreezerBuild.CutCoverageIncomplete {
+			after := result.ChainFreezerBuild.RetryAfter
+			if after <= 0 {
+				after = snapshots.BusyHistoryObservationInterval
+			}
 			scheduleRetry(after)
 		}
 	}

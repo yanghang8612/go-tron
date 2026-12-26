@@ -117,6 +117,7 @@ type TxPool struct {
 	allowExchange       func() bool
 	canonicalHeadTimeFn func() int64
 	fullTracker         *gtronlog.DegradationTracker
+	pendingCount        atomic.Int64
 	rejectedFull        atomic.Uint64
 }
 
@@ -145,21 +146,9 @@ func NewWithExchangePolicy(allowExchange func() bool, opts ...Option) *TxPool {
 
 // stripTransactionRet returns a Transaction with field-5 Ret cleared without
 // mutating tx or value-copying protobuf v2's DoNotCopy MessageState/sizeCache
-// (java-tron #7050).
+// (java-tron #7050), while preserving verified ECDSA signer memos.
 func stripTransactionRet(tx *types.Transaction) *types.Transaction {
-	if tx == nil || tx.Proto() == nil || len(tx.Proto().Ret) == 0 {
-		return tx
-	}
-	orig := tx.Proto()
-	cp := &corepb.Transaction{
-		RawData:   orig.RawData,
-		Signature: orig.Signature,
-		PqAuthSig: orig.PqAuthSig,
-	}
-	if unk := orig.ProtoReflect().GetUnknown(); len(unk) > 0 {
-		cp.ProtoReflect().SetUnknown(append([]byte(nil), unk...))
-	}
-	return types.NewTransactionFromPB(cp)
+	return tx.CloneWithoutRet()
 }
 
 func (pool *TxPool) now() time.Time {
@@ -196,8 +185,12 @@ func (pool *TxPool) Add(tx *types.Transaction) error {
 	now := pool.now()
 
 	pool.mu.Lock()
-	if _, exists := pool.pending[hash]; exists {
+	if existing, exists := pool.pending[hash]; exists {
+		existingTx := existing.tx
 		pool.mu.Unlock()
+		if existingTx != nil {
+			existingTx.CopySignerCacheFrom(tx)
+		}
 		return ErrAlreadyKnown
 	}
 	if pool.isRecentlyMinedLocked(hash) {
@@ -248,6 +241,7 @@ func (pool *TxPool) Add(tx *types.Transaction) error {
 	}
 	pool.totalBytes += int64(txSize)
 	pendingCount := len(pool.pending)
+	pool.pendingCount.Store(int64(pendingCount))
 	capacity := pool.maxSize
 	var recovered gtronlog.DegradationDecision
 	if evicted > 0 && pool.fullTracker != nil && pool.isHealthyLocked() {
@@ -284,6 +278,7 @@ func (pool *TxPool) deletePendingLocked(hash tcommon.Hash) bool {
 		return false
 	}
 	delete(pool.pending, hash)
+	pool.pendingCount.Store(int64(len(pool.pending)))
 	pool.totalBytes -= int64(entry.sizeBytes)
 	if pool.totalBytes < 0 {
 		pool.totalBytes = 0
@@ -321,6 +316,88 @@ func (pool *TxPool) Get(hash tcommon.Hash) *types.Transaction {
 	pool.mu.RLock()
 	defer pool.mu.RUnlock()
 	return pool.pending[hash].tx
+}
+
+// PropagateSignerCache copies any already-verified ECDSA signer memo from a
+// matching pending pool transaction onto tx (verifying byte-for-byte identical
+// canonical RawData and Signature slices). Returns true when at least one
+// verified signer memo was propagated onto tx.
+func (pool *TxPool) PropagateSignerCache(tx *types.Transaction) bool {
+	if pool == nil || tx == nil || pool.pendingCount.Load() == 0 {
+		return false
+	}
+	if tx.HasVerifiedSigners(false) && tx.HasVerifiedSigners(true) {
+		return true
+	}
+	hash := tx.Hash()
+	pool.mu.RLock()
+	entry, ok := pool.pending[hash]
+	pool.mu.RUnlock()
+	if !ok || entry.tx == nil {
+		return false
+	}
+	return tx.CopySignerCacheFrom(entry.tx)
+}
+
+// PropagateBlockSignerCaches copies already-verified ECDSA signer memos from
+// matching pending pool transactions onto block's transactions in one batched
+// RLock lookup, returning the number of transactions warmed from the pool.
+func (pool *TxPool) PropagateBlockSignerCaches(block *types.Block) int {
+	if pool == nil || block == nil || pool.pendingCount.Load() == 0 {
+		return 0
+	}
+	if pb := block.Proto(); pb == nil || len(pb.GetTransactions()) == 0 {
+		return 0
+	}
+	txs := block.Transactions()
+	if len(txs) == 0 {
+		return 0
+	}
+	hashes := make([]tcommon.Hash, len(txs))
+	for i, tx := range txs {
+		if tx != nil {
+			hashes[i] = tx.Hash()
+		}
+	}
+	var matches []*types.Transaction
+	var matchIdxs []int
+	pool.mu.RLock()
+	if len(pool.pending) > 0 {
+		for i, h := range hashes {
+			if txs[i] == nil {
+				continue
+			}
+			if entry, ok := pool.pending[h]; ok && entry.tx != nil {
+				if matches == nil {
+					matches = make([]*types.Transaction, 0, len(txs))
+					matchIdxs = make([]int, 0, len(txs))
+				}
+				matches = append(matches, entry.tx)
+				matchIdxs = append(matchIdxs, i)
+			}
+		}
+	}
+	pool.mu.RUnlock()
+	warmed := 0
+	for k, src := range matches {
+		if txs[matchIdxs[k]].CopySignerCacheFrom(src) {
+			warmed++
+		}
+	}
+	return warmed
+}
+
+// PropagateBlocksSignerCaches propagates verified ECDSA signer memos from
+// matching pending pool entries across a batch of blocks.
+func (pool *TxPool) PropagateBlocksSignerCaches(blocks []*types.Block) int {
+	if pool == nil || len(blocks) == 0 || pool.pendingCount.Load() == 0 {
+		return 0
+	}
+	warmed := 0
+	for _, block := range blocks {
+		warmed += pool.PropagateBlockSignerCaches(block)
+	}
+	return warmed
 }
 
 // IsKnown reports whether hash is currently pending in the pool or was included

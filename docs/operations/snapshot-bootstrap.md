@@ -69,15 +69,21 @@ formats and checksums, and only then atomically switches
 continues using its immutable manifest and segment lease even while newer cold
 build, merge, and prune passes run.
 
-> **Important (bootstrap completeness)**: The runtime cold lifecycle does
-> **not** automatically build `chain-freezer` snapshot segments
-> (`ChainFreezerBuild` is not wired in the online loop). A runtime-signed
-> catalog therefore contains state/history segments only unless you also build
-> and publish `chain-freezer` segments offline with `gtron snapshot build-freezer`
-> (covering genesis `#0`, the latest-state cut, and the 65,536-block TAPOS
-> window) followed by `gtron snapshot publish-catalog --snapshot.signing-key-file ...`.
-> Always validate a new catalog with an independent `snapshot restore` drill
-> before advertising it for fresh-node bootstrap.
+> **Online bootstrap completeness**: When `--snapshot.catalog-signing-key-file`
+> (including `--snapshot.serve`) is enabled on an `archive` node, the runtime
+> cold lifecycle wires incremental online `ChainFreezerBuild` into each catalog
+> pass. Before signing and publishing a new `snapshot-catalog.json` generation,
+> it exports sealed `ancient/v2` cuts together with solidified canonical block
+> coverage through the active latest-state cut (covering genesis `#0`, the
+> 65,536-block TAPOS window, and the canonical boundary block, while hydrating
+> externalized V2 receipt logs without racing active freezer writes). Runtime-
+> published signed catalogs are therefore self-contained and ready for
+> zero-touch `gtron snapshot bootstrap` / `gtron snapshot restore` across all
+> profiles (`all`, `archive`, `blocks`, `full`, and `minimal`). Offline
+> `gtron snapshot build-freezer` + `gtron snapshot publish-catalog` remains
+> available for manual air-gapped or stopped-node exports. Always validate a
+> new distribution endpoint with an independent `snapshot restore` drill before
+> advertising it broadly.
 
 History entries in the manifest carry `aggregationSteps`. Each newly built
 key-clustered V7 `.seg` (`gtkcseg1`) and self-indexed V13 `.kv` (`gtsdckv1`)
@@ -213,7 +219,13 @@ gtron snapshot restore \
 Before writing state, it preflights chain-freezer segments against the local
 ancient head (windowed restore allows configured gaps below the restore window,
 and a catalog missing chain-freezer segments entirely fails during chain
-verification, leaving a restore-in-progress marker). After restoring state
+verification, leaving a restore-in-progress marker). Latest-state domains
+(`account-latest`, `kv-latest`, `kv-generation`, and `code`) stream in parallel
+directly into sorted L6 `ZstdBetter` SSTables ingested atomically via
+`pebble.DB.Ingest()` (`WA = 1.0x`), while sharded `MuHash3072` accumulators
+authenticate the 3072-bit state, 32-byte commitment digest, and source row
+census in flight **before** SST ingestion (pass `--snapshot.verify-full-scan`
+for an additional post-ingest full-DB Pebble re-scan). After restoring state
 domains, state-domain history, and chain-freezer rows, it verifies the
 canonical boundary block and TAPOS window before advancing canonical
 Headers/Bodies/Execution/Commitment/Finish stages.

@@ -250,6 +250,9 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 
 	bc.beginHeadStateTransition()
 	defer bc.endHeadStateTransition()
+	if bc.sidecars != nil {
+		bc.sidecars.Reset()
+	}
 
 	current := bc.CurrentBlock()
 	if current == nil {

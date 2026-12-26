@@ -2226,9 +2226,30 @@ func (s *StateDB) setAccountKVLatestView(reader statedomains.LatestReader, itera
 	}
 	s.clearLegacyDelegationCache()
 	s.clearLegacyStorageRowCache()
+	s.clearCleanLogicalStorageCache()
 	s.shieldedBest = shieldedBestCache{}
 	s.accountKVLatestReader = reader
 	s.accountKVLatestIterator = iterator
+}
+
+func (s *StateDB) clearCleanLogicalStorageCache() {
+	if s == nil {
+		return
+	}
+	for _, obj := range s.stateObjects {
+		if obj == nil || len(obj.storage) == 0 {
+			continue
+		}
+		if len(obj.dirtyStorage) == 0 {
+			obj.releaseStorage()
+			continue
+		}
+		for k := range obj.storage {
+			if _, dirty := obj.dirtyStorage[k]; !dirty {
+				delete(obj.storage, k)
+			}
+		}
+	}
 }
 
 func (s *StateDB) readAccountKVLatest(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, key []byte) ([]byte, bool, error) {
@@ -2817,6 +2838,11 @@ func (s *StateDB) setAccountKVForObjectWithPrev(obj *stateObject, domain kvdomai
 // its caller. Delay owning the composite map key until after no-op detection so
 // repeated writes of an identical dirty value allocate nothing.
 func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDomain, key, value, ownedWrapped []byte, journal bool, prevValue []byte, prevExists, prevLoaded bool, prevDirty kvEntry, dirty bool) error {
+	if domain == kvdomains.ContractStorage && len(key) == OptimizedStorageRowKeyLength {
+		s.db.markOptimizedStorageActive()
+	} else if domain == kvdomains.SystemDynamicProperty && (string(key) == "allow_optimize_tvm_storage" || string(key) == "allow_optimize_tvm_storage_key") && dpIntFlagEnabled(value) {
+		s.db.markOptimizedStorageActive()
+	}
 	if domain == kvdomains.ContractStorage && len(obj.dirtyStorage) > 0 {
 		if err := s.reconcileConflictingDirtyStorageForPhysicalKey(obj, domain, key); err != nil {
 			return err

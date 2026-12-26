@@ -8,7 +8,10 @@ import (
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/blockbuffer"
+	statedomains "github.com/tronprotocol/go-tron/core/state/domains"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
 
 func TestTVMStorageMigrationModes(t *testing.T) {
@@ -709,5 +712,111 @@ func TestLegacyTVMStorageCommitterStickyErrorNotBypassed(t *testing.T) {
 	}
 	if err := c.WriteRow(phys, orig, orig, true, true, nil); !errors.Is(err, sentinel) {
 		t.Fatalf("WriteRow bypassed sticky error on fastNoOp: got %v, want %v", err, sentinel)
+	}
+}
+
+func TestGetStateWithExistProposal102OptimizedAndZeroShadowing(t *testing.T) {
+	disk := ethrawdb.NewMemoryDatabase()
+	db1 := NewDatabase(disk)
+	defer func() { _ = db1.Close() }()
+
+	s1, err := New(tcommon.Hash{}, db1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := testAddr(0x88)
+	meta := &contractpb.SmartContract{ContractAddress: addr.Bytes(), Version: 1}
+	s1.CreateAccount(addr, corepb.AccountType_Contract)
+	s1.SetContract(addr, meta)
+
+	slotLegacyOnly := tcommon.Hash{31: 0x01}
+	slotOptOnly := tcommon.Hash{31: 0x02}
+	slotOptShadowZero := tcommon.Hash{31: 0x03}
+	slotOptOverridesLegacy := tcommon.Hash{31: 0x04}
+
+	valLegacy := tcommon.Hash{31: 0x11}
+	valOpt := tcommon.Hash{31: 0x22}
+	valShadowedLegacy := tcommon.Hash{31: 0x33}
+	valOldLegacy := tcommon.Hash{31: 0x44}
+	valNewOpt := tcommon.Hash{31: 0x55}
+
+	leg1 := LegacyStorageRowKey(addr, slotLegacyOnly, meta)
+	opt2 := OptimizedStorageRowKey(addr, slotOptOnly, meta)
+	leg3 := LegacyStorageRowKey(addr, slotOptShadowZero, meta)
+	opt3 := OptimizedStorageRowKey(addr, slotOptShadowZero, meta)
+	leg4 := LegacyStorageRowKey(addr, slotOptOverridesLegacy, meta)
+	opt4 := OptimizedStorageRowKey(addr, slotOptOverridesLegacy, meta)
+
+	if err := s1.SetAccountKV(addr, kvdomains.ContractStorage, leg1[:], valLegacy[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.SetAccountKV(addr, kvdomains.ContractStorage, opt2, valOpt[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.SetAccountKV(addr, kvdomains.ContractStorage, leg3[:], valShadowedLegacy[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.SetAccountKV(addr, kvdomains.ContractStorage, opt3, make([]byte, 32)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.SetAccountKV(addr, kvdomains.ContractStorage, leg4[:], valOldLegacy[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.SetAccountKV(addr, kvdomains.ContractStorage, opt4, valNewOpt[:]); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify dirty kvDirty visibility BEFORE Commit.
+	if got, exists := s1.GetStateWithExist(addr, slotLegacyOnly); !exists || got != valLegacy {
+		t.Fatalf("dirty legacy-only = (%x, %v), want (%x, true)", got, exists, valLegacy)
+	}
+	if got, exists := s1.GetStateWithExist(addr, slotOptOnly); !exists || got != valOpt {
+		t.Fatalf("dirty opt-only = (%x, %v), want (%x, true)", got, exists, valOpt)
+	}
+	if got, exists := s1.GetStateWithExist(addr, slotOptShadowZero); exists || got != (tcommon.Hash{}) {
+		t.Fatalf("dirty explicit 48B zero shadow = (%x, %v), want (0, false)", got, exists)
+	}
+	if got, exists := s1.GetStateWithExist(addr, slotOptOverridesLegacy); !exists || got != valNewOpt {
+		t.Fatalf("dirty 48B overrides 32B = (%x, %v), want (%x, true)", got, exists, valNewOpt)
+	}
+
+	root1, err := s1.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen on a BRAND-NEW Database instance over the same disk to verify cold
+	// detection works across fresh process restarts too.
+	db2 := NewDatabase(disk)
+	defer func() { _ = db2.Close() }()
+	s2, err := New(root1, db2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got, exists := s2.GetStateWithExist(addr, slotLegacyOnly); !exists || got != valLegacy {
+		t.Fatalf("reopened legacy-only = (%x, %v), want (%x, true)", got, exists, valLegacy)
+	}
+	if got, exists := s2.GetStateWithExist(addr, slotOptOnly); !exists || got != valOpt {
+		t.Fatalf("reopened opt-only = (%x, %v), want (%x, true)", got, exists, valOpt)
+	}
+	if got, exists := s2.GetStateWithExist(addr, slotOptShadowZero); exists || got != (tcommon.Hash{}) {
+		t.Fatalf("reopened explicit 48B zero shadow = (%x, %v), want (0, false)", got, exists)
+	}
+	if got, exists := s2.GetStateWithExist(addr, slotOptOverridesLegacy); !exists || got != valNewOpt {
+		t.Fatalf("reopened 48B overrides 32B = (%x, %v), want (%x, true)", got, exists, valNewOpt)
+	}
+
+	// Ensure read-only GetStateWithExist did NOT mutate state, and a subsequent
+	// SetState after GetStateWithExist preserves exact MuHash3072 commitment parity!
+	s2.SetState(addr, slotOptShadowZero, valShadowedLegacy)
+	s2.SetState(addr, slotOptOverridesLegacy, tcommon.Hash{31: 0x99})
+	root2, err := s2.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, err := statedomains.RebuildMuHashCommitment(disk)
+	if err != nil || rebuilt != root2 {
+		t.Fatalf("MuHash3072 rebuild after GetState+SetState = (%s, %v), want %s", rebuilt.Hex(), err, root2.Hex())
 	}
 }

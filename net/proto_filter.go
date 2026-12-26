@@ -405,19 +405,33 @@ func checkProtoFilterEnvelope(raw []byte, msg proto.Message, label string) error
 	return nil
 }
 
-func checkProtoFilterBlock(chain *core.BlockChain, raw []byte, pb *corepb.Block) error {
+func blockHasAnyPqAuthSig(pb *corepb.Block) bool {
+	if pb.GetBlockHeader().GetPqAuthSig() != nil {
+		return true
+	}
+	for _, tx := range pb.GetTransactions() {
+		if tx.GetPqAuthSig() != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func checkProtoFilterBlockPrePQFields(pb *corepb.Block) error {
+	if pb.GetBlockHeader().GetPqAuthSig() != nil {
+		return fmt.Errorf("adv block header contains pre-PQ pq_auth_sig")
+	}
+	for _, tx := range pb.GetTransactions() {
+		if tx.GetPqAuthSig() != nil {
+			return fmt.Errorf("adv block transaction contains pre-PQ pq_auth_sig")
+		}
+	}
+	return nil
+}
+
+func checkProtoFilterBlockEnvelopeAndContracts(chain *core.BlockChain, raw []byte, pb *corepb.Block) error {
 	if !isProtoFilterEnabled(chain) {
 		return nil
-	}
-	if !isPQSignaturesEnabled(chain) {
-		if pb.GetBlockHeader().GetPqAuthSig() != nil {
-			return fmt.Errorf("adv block header contains pre-PQ pq_auth_sig")
-		}
-		for _, tx := range pb.GetTransactions() {
-			if tx.GetPqAuthSig() != nil {
-				return fmt.Errorf("adv block transaction contains pre-PQ pq_auth_sig")
-			}
-		}
 	}
 	if err := checkProtoFilterEnvelope(raw, pb, "adv block"); err != nil {
 		return err
@@ -428,6 +442,18 @@ func checkProtoFilterBlock(chain *core.BlockChain, raw []byte, pb *corepb.Block)
 		}
 	}
 	return nil
+}
+
+func checkProtoFilterBlock(chain *core.BlockChain, raw []byte, pb *corepb.Block) error {
+	if !isProtoFilterEnabled(chain) {
+		return nil
+	}
+	if !isPQSignaturesEnabled(chain) {
+		if err := checkProtoFilterBlockPrePQFields(pb); err != nil {
+			return err
+		}
+	}
+	return checkProtoFilterBlockEnvelopeAndContracts(chain, raw, pb)
 }
 
 func checkProtoFilterTx(chain *core.BlockChain, raw []byte, pb *corepb.Transaction) error {

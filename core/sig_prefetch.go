@@ -19,10 +19,12 @@ var (
 	blockPreprocessContractErrorsCounter = metrics.NewRegisteredCounter("core/block_preprocess/contract_errors", nil)
 	blockPreprocessRunsCounter           = metrics.NewRegisteredCounter("core/block_preprocess/runs", nil)
 	blockPreprocessWallNanosCounter      = metrics.NewRegisteredCounter("core/block_preprocess/wall_nanos", nil)
-	blockPreprocessReusedRunsCounter     = metrics.NewRegisteredCounter("core/block_preprocess/reused_runs", nil)
-	blockPreprocessMismatchedRunsCounter = metrics.NewRegisteredCounter("core/block_preprocess/mismatched_runs", nil)
-	txDupPrecheckHitsCounter             = metrics.NewRegisteredCounter("core/tx_dup_precheck/hits", nil)
-	txDupPrecheckFallbacksCounter        = metrics.NewRegisteredCounter("core/tx_dup_precheck/fallbacks", nil)
+	blockPreprocessReusedRunsCounter           = metrics.NewRegisteredCounter("core/block_preprocess/reused_runs", nil)
+	blockPreprocessMismatchedRunsCounter       = metrics.NewRegisteredCounter("core/block_preprocess/mismatched_runs", nil)
+	blockPreprocessOversizedSigsSkippedCounter = metrics.NewRegisteredCounter("core/block_preprocess/oversized_sigs_skipped", nil)
+	blockPreprocessPoolMemoHitsCounter         = metrics.NewRegisteredCounter("core/block_preprocess/pool_memo_hits", nil)
+	txDupPrecheckHitsCounter                   = metrics.NewRegisteredCounter("core/tx_dup_precheck/hits", nil)
+	txDupPrecheckFallbacksCounter              = metrics.NewRegisteredCounter("core/tx_dup_precheck/fallbacks", nil)
 )
 
 const (
@@ -70,6 +72,15 @@ var ParallelSigVerifyMaxWorkers int
 
 const defaultParallelSigVerifyMinTxs = 16
 
+// maxPrewarmSignatures caps per-transaction background ECDSA recovery before
+// ordered state execution can inspect len(perm.Keys). TRON's total_sign_num
+// dynamic property defaults to 5 on Mainnet and Nile (and legitimate txs
+// almost always carry 1-3 signatures). Hostile unvalidated transactions carrying
+// >5 garbage signatures skip background cgo recovery so serial validation
+// rejects ErrTooManySignatures in O(1) without burning worker cores (while any
+// custom private chain with >5 permission keys still recovers inline cleanly).
+const maxPrewarmSignatures = 5
+
 // headerSignaturePrewarmer is the optional capability a consensus engine exposes
 // to let the pre-pass warm a block's header-signature recovery. The DPoS engine
 // implements it; engines (or test mocks) that don't are simply skipped — the
@@ -78,6 +89,58 @@ const defaultParallelSigVerifyMinTxs = 16
 // .Engine interface (and its test mocks) need no change.
 type headerSignaturePrewarmer interface {
 	PrewarmHeaderSignature(block *types.Block)
+}
+
+type headerSignaturePrewarmerWithMode interface {
+	PrewarmHeaderSignatureWithMode(block *types.Block, strict bool)
+}
+
+// SignerCacheSource is an optional verified-signer memo provider (implemented
+// by *txpool.TxPool) consulted before running background ECDSA recovery so
+// transactions already validated at mempool admission are not re-recovered.
+type SignerCacheSource interface {
+	PropagateSignerCache(tx *types.Transaction) bool
+}
+
+var (
+	chainSignerCacheSources      sync.Map // map[*BlockChain]SignerCacheSource
+	chainSignerCacheSourcesCount atomic.Int64
+)
+
+// SetSignerCacheSource attaches or clears an optional SignerCacheSource (such
+// as *txpool.TxPool) consulted by StartSignaturePrewarm / InsertBlocks before
+// falling back to ECDSA signature recovery. Passing nil removes any binding.
+func (bc *BlockChain) SetSignerCacheSource(src SignerCacheSource) {
+	if bc == nil {
+		return
+	}
+	if src == nil {
+		if _, loaded := chainSignerCacheSources.LoadAndDelete(bc); loaded {
+			chainSignerCacheSourcesCount.Add(-1)
+		}
+		return
+	}
+	if _, loaded := chainSignerCacheSources.Swap(bc, src); !loaded {
+		chainSignerCacheSourcesCount.Add(1)
+	}
+}
+
+func (bc *BlockChain) signerCacheSource() SignerCacheSource {
+	if bc == nil || chainSignerCacheSourcesCount.Load() == 0 {
+		return nil
+	}
+	if bc.closed.Load() {
+		if _, loaded := chainSignerCacheSources.LoadAndDelete(bc); loaded {
+			chainSignerCacheSourcesCount.Add(-1)
+		}
+		return nil
+	}
+	v, ok := chainSignerCacheSources.Load(bc)
+	if !ok {
+		return nil
+	}
+	src, _ := v.(SignerCacheSource)
+	return src
 }
 
 // sigPrewarmJobHook, when non-nil, is invoked once per recovery job executed by
@@ -101,6 +164,7 @@ type SignaturePrewarmRun struct {
 	started     time.Time
 	jobs        int
 	blockCount  int
+	strictEcdsa bool
 	firstBlock  *types.Block
 	lastBlock   *types.Block
 	txDupGen    uint64
@@ -135,10 +199,11 @@ func (r *SignaturePrewarmRun) txDupForBlock(block *types.Block, cursor *int) ([]
 // signaturePrewarmJob carries one immutable preprocessing item and an optional
 // lock-free durable duplicate-tx precheck output slot.
 type signaturePrewarmJob struct {
-	block    *types.Block
-	tx       *types.Transaction
-	blockNum uint64
-	dupSlot  *txDupPrecheckSlot
+	block       *types.Block
+	tx          *types.Transaction
+	blockNum    uint64
+	dupSlot     *txDupPrecheckSlot
+	strictEcdsa bool
 }
 
 func (r *SignaturePrewarmRun) Wait() {
@@ -159,6 +224,12 @@ func (r *SignaturePrewarmRun) Jobs() int {
 		return 0
 	}
 	return r.jobs
+}
+
+// StrictECDSA reports whether this preprocessing run warmed Proposal 100 strict
+// ECDSA signer memos (true) or legacy ECDSA signer memos (false).
+func (r *SignaturePrewarmRun) StrictECDSA() bool {
+	return r != nil && r.strictEcdsa
 }
 
 // WallTime returns the elapsed preprocessing wall time. For an in-flight run it
@@ -190,6 +261,10 @@ func prewarmBlockSignatures(blocks []*types.Block, engine headerSignaturePrewarm
 	startBlockSignaturePrewarm(blocks, engine).Wait()
 }
 
+func prewarmBlockSignaturesWithMode(blocks []*types.Block, engine headerSignaturePrewarmer, strictEcdsa bool) {
+	startBlockSignaturePrewarmWithMode(blocks, engine, strictEcdsa).Wait()
+}
+
 // startBlockSignaturePrewarm warms immutable preprocessing memos for a
 // contiguous batch: transaction hash/signers, contract decode/wire sizes, each
 // block's transaction Merkle root, and (when supported) recovered witness. It
@@ -200,10 +275,18 @@ func prewarmBlockSignatures(blocks []*types.Block, engine headerSignaturePrewarm
 // facts are each populated at most once from immutable protobuf fields. Blocks
 // the pass never sees simply compute the same facts inline.
 func startBlockSignaturePrewarm(blocks []*types.Block, engine headerSignaturePrewarmer) *SignaturePrewarmRun {
-	return startBlockSignaturePrewarmWithDupPrecheck(blocks, engine, nil, nil, nil)
+	return startBlockSignaturePrewarmFull(blocks, engine, false, nil, nil, nil, nil)
+}
+
+func startBlockSignaturePrewarmWithMode(blocks []*types.Block, engine headerSignaturePrewarmer, strictEcdsa bool) *SignaturePrewarmRun {
+	return startBlockSignaturePrewarmFull(blocks, engine, strictEcdsa, nil, nil, nil, nil)
 }
 
 func startBlockSignaturePrewarmWithDupPrecheck(blocks []*types.Block, engine headerSignaturePrewarmer, chaindb *rawdb.ChainDB, pendingIdx *pendingTxIndex, closed *atomic.Bool) *SignaturePrewarmRun {
+	return startBlockSignaturePrewarmFull(blocks, engine, false, nil, chaindb, pendingIdx, closed)
+}
+
+func startBlockSignaturePrewarmFull(blocks []*types.Block, engine headerSignaturePrewarmer, strictEcdsa bool, signerSrc SignerCacheSource, chaindb *rawdb.ChainDB, pendingIdx *pendingTxIndex, closed *atomic.Bool) *SignaturePrewarmRun {
 	if ParallelSigVerifyMinTxs <= 0 || len(blocks) == 0 {
 		return nil
 	}
@@ -255,7 +338,10 @@ func startBlockSignaturePrewarmWithDupPrecheck(blocks []*types.Block, engine hea
 		if block == nil || block.Proto() == nil {
 			continue
 		}
-		jobs = append(jobs, signaturePrewarmJob{block: block})
+		jobs = append(jobs, signaturePrewarmJob{
+			block:       block,
+			strictEcdsa: strictEcdsa,
+		})
 		txs := block.Transactions()
 		blockNum := block.Number()
 		var blockSlots []txDupPrecheckSlot
@@ -273,9 +359,10 @@ func startBlockSignaturePrewarmWithDupPrecheck(blocks []*types.Block, engine hea
 				dupSlot = &blockSlots[i]
 			}
 			jobs = append(jobs, signaturePrewarmJob{
-				tx:       tx,
-				blockNum: blockNum,
-				dupSlot:  dupSlot,
+				tx:          tx,
+				blockNum:    blockNum,
+				dupSlot:     dupSlot,
+				strictEcdsa: strictEcdsa,
 			})
 		}
 	}
@@ -298,6 +385,7 @@ func startBlockSignaturePrewarmWithDupPrecheck(blocks []*types.Block, engine hea
 		started:     time.Now(),
 		jobs:        len(jobs),
 		blockCount:  len(blocks),
+		strictEcdsa: strictEcdsa,
 		firstBlock:  blocks[0],
 		lastBlock:   blocks[len(blocks)-1],
 		txDupGen:    txDupGen,
@@ -332,7 +420,7 @@ func startBlockSignaturePrewarmWithDupPrecheck(blocks []*types.Block, engine hea
 				if idx >= n {
 					return
 				}
-				runSigJob(jobs[idx], engine, chaindb, txCursor, closed)
+				runSigJob(jobs[idx], engine, signerSrc, chaindb, txCursor, closed)
 				if run.remaining.Add(-1) == 0 {
 					elapsed := time.Since(run.started).Nanoseconds()
 					run.wallNanos.Store(elapsed)
@@ -342,6 +430,22 @@ func startBlockSignaturePrewarmWithDupPrecheck(blocks []*types.Block, engine hea
 		}()
 	}
 	return run
+}
+
+// strictEcdsaForPrewarm reads the published head DynamicProperties snapshot to
+// select Proposal 100 strict vs legacy ECDSA prewarming without acquiring
+// chainmu or touching mutable buffer layers. If a maintenance cycle inside the
+// batch flips Proposal 100 mid-range, ordered serial validation still queries
+// RecoverSignersWithMode(actualStrict) against the separate sync.Once memo.
+func (bc *BlockChain) strictEcdsaForPrewarm() bool {
+	if bc == nil {
+		return false
+	}
+	bc.dynPropsCacheMu.RLock()
+	dp := bc.dynPropsCache
+	strict := dp != nil && dp.AllowStrictEcdsaValidation()
+	bc.dynPropsCacheMu.RUnlock()
+	return strict
 }
 
 // StartSignaturePrewarm starts the same immutable preprocessing used by block
@@ -358,10 +462,18 @@ func (bc *BlockChain) startSignaturePrewarmWithDupPrecheck(blocks []*types.Block
 	if bc == nil {
 		return nil
 	}
-	if enableDupPrecheck && bc.nonDeferredTxLookupMaxBlock.Load() == 0 {
-		return startBlockSignaturePrewarmWithDupPrecheck(blocks, bc.headerSigPrewarmer(), bc.chaindb, &bc.pendingTxIndex, &bc.closed)
+	return bc.startSignaturePrewarmWithModeAndDupPrecheck(blocks, bc.strictEcdsaForPrewarm(), enableDupPrecheck)
+}
+
+func (bc *BlockChain) startSignaturePrewarmWithModeAndDupPrecheck(blocks []*types.Block, strictEcdsa bool, enableDupPrecheck bool) *SignaturePrewarmRun {
+	if bc == nil {
+		return nil
 	}
-	return startBlockSignaturePrewarm(blocks, bc.headerSigPrewarmer())
+	signerSrc := bc.signerCacheSource()
+	if enableDupPrecheck && bc.nonDeferredTxLookupMaxBlock.Load() == 0 {
+		return startBlockSignaturePrewarmFull(blocks, bc.headerSigPrewarmer(), strictEcdsa, signerSrc, bc.chaindb, &bc.pendingTxIndex, &bc.closed)
+	}
+	return startBlockSignaturePrewarmFull(blocks, bc.headerSigPrewarmer(), strictEcdsa, signerSrc, nil, nil, nil)
 }
 
 // signaturePrewarmForBlocks validates an optional reusable run and falls back
@@ -372,15 +484,16 @@ func (bc *BlockChain) signaturePrewarmForBlocks(blocks []*types.Block, reusable 
 }
 
 func (bc *BlockChain) signaturePrewarmForBlocksWithDupPrecheck(blocks []*types.Block, reusable *SignaturePrewarmRun, enableDupPrecheck bool) *SignaturePrewarmRun {
+	strictEcdsa := bc.strictEcdsaForPrewarm()
 	if reusable != nil {
-		if reusable.Matches(blocks) {
+		if reusable.Matches(blocks) && reusable.strictEcdsa == strictEcdsa {
 			blockPreprocessReusedRunsCounter.Inc(1)
 			return reusable
 		}
 		blockPreprocessMismatchedRunsCounter.Inc(1)
 		reusable.Wait()
 	}
-	return bc.startSignaturePrewarmWithDupPrecheck(blocks, enableDupPrecheck)
+	return bc.startSignaturePrewarmWithModeAndDupPrecheck(blocks, strictEcdsa, enableDupPrecheck)
 }
 
 func signaturePrewarmWorkerCount(jobCount int) int {
@@ -407,14 +520,18 @@ func signaturePrewarmWorkerCount(jobCount int) int {
 // runSigJob executes one immutable preprocessing job. Errors are intentionally
 // discarded here: the serial path consumes the same memo and returns them at
 // the original ordered validation boundary.
-func runSigJob(job signaturePrewarmJob, engine headerSignaturePrewarmer, chaindb *rawdb.ChainDB, txCursor pointread.Cursor, closed *atomic.Bool) {
+func runSigJob(job signaturePrewarmJob, engine headerSignaturePrewarmer, signerSrc SignerCacheSource, chaindb *rawdb.ChainDB, txCursor pointread.Cursor, closed *atomic.Bool) {
 	if sigPrewarmJobHook != nil {
 		sigPrewarmJobHook()
 	}
 	if job.block != nil {
 		job.block.PrewarmTransactionMerkleRoot()
 		if engine != nil {
-			engine.PrewarmHeaderSignature(job.block)
+			if modeEngine, ok := engine.(headerSignaturePrewarmerWithMode); ok {
+				modeEngine.PrewarmHeaderSignatureWithMode(job.block, job.strictEcdsa)
+			} else {
+				engine.PrewarmHeaderSignature(job.block)
+			}
 		}
 		blockPreprocessBlocksCounter.Inc(1)
 		return
@@ -423,7 +540,18 @@ func runSigJob(job signaturePrewarmJob, engine headerSignaturePrewarmer, chaindb
 	if _, err := job.tx.DecodedContract(); err != nil {
 		blockPreprocessContractErrorsCounter.Inc(1)
 	}
-	_, _ = job.tx.RecoverSigners()
+	if sigs := job.tx.Signatures(); len(sigs) > 0 {
+		if len(sigs) > maxPrewarmSignatures {
+			blockPreprocessOversizedSigsSkippedCounter.Inc(1)
+		} else {
+			if signerSrc != nil && !job.tx.HasCachedSigners(job.strictEcdsa) {
+				if signerSrc.PropagateSignerCache(job.tx) && job.tx.HasCachedSigners(job.strictEcdsa) {
+					blockPreprocessPoolMemoHitsCounter.Inc(1)
+				}
+			}
+			_, _ = job.tx.RecoverSignersWithMode(job.strictEcdsa)
+		}
+	}
 	if job.dupSlot != nil && chaindb != nil && (closed == nil || !closed.Load()) {
 		h := job.tx.Hash()
 		var minBlock uint64

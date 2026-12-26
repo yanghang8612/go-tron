@@ -82,7 +82,9 @@ func openDirectHistoryRuntime(ctx *cli.Context, datadir, hotPath string, cache, 
 		hot.Close()
 		return nil, "", err
 	}
-	return rawdb.NewDirectHistoryStore(hot, history), path, nil
+	dhs := rawdb.NewDirectHistoryStore(hot, history)
+	_, _ = rawdb.EnablePersistentSidecars(dhs, rawdb.ProductionPersistentSidecarOptions())
+	return dhs, path, nil
 }
 
 func directHistoryRuntimeCacheSplit(total int) (hot, history int, err error) {
