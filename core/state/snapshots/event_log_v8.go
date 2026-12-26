@@ -873,7 +873,7 @@ func (s *EventLogSegment) emitEventLogV8Batch(
 			break
 		}
 		if !eventLogTopicsMatch(filter.Topics, scratch.filterTopics) {
-			if strictLookupMatch && len(scratch.filterTopics) >= len(filter.Topics) {
+			if strictLookupMatch && !eventLogTopicsMismatchOnlyTrailingWildcards(filter.Topics, scratch.filterTopics) {
 				preErr = fmt.Errorf("snapshots: V8 lookup row %d does not match filter", rowIndices[idx])
 				break
 			}

@@ -1502,6 +1502,11 @@ type OnlineChainFreezerSourceConfig struct {
 // the cut block itself) before runtime catalog signing publishes a new
 // snapshot-catalog.json generation.
 func BuildOnlineChainFreezerSnapshotPass(srcCfg OnlineChainFreezerSourceConfig, buildCfg ChainFreezerSnapshotConfig) (ChainFreezerSnapshotPassResult, error) {
+	if srcCfg.Context != nil {
+		if err := srcCfg.Context.Err(); err != nil {
+			return ChainFreezerSnapshotPassResult{}, err
+		}
+	}
 	if buildCfg.Dir == "" {
 		return ChainFreezerSnapshotPassResult{}, errors.New("snapshots: empty chain-freezer snapshot directory")
 	}
@@ -1618,6 +1623,16 @@ func BuildOnlineChainFreezerSnapshotPass(srcCfg OnlineChainFreezerSourceConfig, 
 	}
 
 	if !cutCritical {
+		if srcCfg.Context != nil {
+			if err := srcCfg.Context.Err(); err != nil {
+				return ChainFreezerSnapshotPassResult{
+					AncientHead: targetHead,
+					LocalTail:   tail,
+					ColdHead:    manifestColdHead,
+					Manifest:    manifest,
+				}, err
+			}
+		}
 		res, buildErr := BuildChainFreezerSnapshotPass(source, srcCfg.Chain, buildCfg)
 		if buildErr == nil && res.ResourceDeferred && res.ColdHead == 0 {
 			res.ColdHead = manifestColdHead
@@ -1650,6 +1665,12 @@ func BuildOnlineChainFreezerSnapshotPass(srcCfg OnlineChainFreezerSourceConfig, 
 			return res, buildErr
 		}
 		if res.ResourceDeferred {
+			if srcCfg.Context != nil {
+				if err := srcCfg.Context.Err(); err != nil {
+					combined.CutCoverageIncomplete = cutCritical && combined.ColdHead < requiredForCut
+					return combined, err
+				}
+			}
 			// Retry once preserving the caller's HeavyWorkGate in case a transient
 			// lease or recovery window just expired, without bypassing shared
 			// admission, foreground priority, or disk-pressure checks.

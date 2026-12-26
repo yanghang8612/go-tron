@@ -258,8 +258,9 @@ type SyncService struct {
 	activeHedges               map[uint64]*syncHedgeBatch
 	retiredIndeterminateHedges map[tcommon.Hash]retiredIndeterminateHedge
 	nextHedgeID                uint64
-	hedgeTimer   *time.Timer
-	hedgeSeq     uint64
+	hedgeTimer         *time.Timer
+	hedgeTimerDeadline time.Time
+	hedgeSeq           uint64
 
 	scheduler          atomic.Pointer[tsync.PeerScheduler]
 	observedBlockBytes atomic.Int64
@@ -5543,7 +5544,7 @@ func (ss *SyncService) hasPendingForkWork() bool {
 }
 
 func (ss *SyncService) isWedgedIdleSessionLocked(finishing bool, outboundRequests int) bool {
-	if !ss.syncing.Load() || ss.pause.Paused() || finishing || outboundRequests > 0 || len(ss.peers) == 0 || len(ss.activeHedges) > 0 || len(ss.stagingNum) > 0 || ss.forkAdmitInFlight.Load() > 0 || ss.hasPendingForkWork() || ss.hasBudgetedHandoffRetryLocked() {
+	if ss.stopping.Load() || !ss.syncing.Load() || ss.pause.Paused() || finishing || outboundRequests > 0 || len(ss.peers) == 0 || len(ss.activeHedges) > 0 || len(ss.stagingNum) > 0 || len(ss.importingHash) > 0 || ss.forkAdmitInFlight.Load() > 0 || ss.hasPendingForkWork() || ss.hasBudgetedHandoffRetryLocked() {
 		return false
 	}
 	var currentHead uint64
@@ -5573,10 +5574,11 @@ func (ss *SyncService) isWedgedIdleSessionLocked(finishing bool, outboundRequest
 
 func (ss *SyncService) resetIfWedgedIdleSession() {
 	ss.mu.Lock()
-	if !ss.isWedgedIdleSessionLocked(false, 0) {
+	if ss.stopping.Load() || !ss.isWedgedIdleSessionLocked(false, 0) {
 		ss.mu.Unlock()
 		return
 	}
+	wasDraining := ss.isDraining()
 	var headNum uint64
 	if ss.chain != nil && ss.chain.CurrentBlock() != nil {
 		headNum = ss.chain.CurrentBlock().Number()
@@ -5588,9 +5590,11 @@ func (ss *SyncService) resetIfWedgedIdleSession() {
 	ss.doReset()
 	// resetIfWedgedIdleSession runs from the drain goroutine after sess.Finish()
 	// has settled (isDraining()==true), so doReset's DeleteStagedBodies step
-	// skipped DB cleanup. Clear orphaned staged bodies explicitly so a fresh
-	// session cannot re-restore the same wedged tail.
-	ss.deleteAllSyncBodies()
+	// skipped DB cleanup. Clear orphaned staged bodies explicitly only on that
+	// drain-settled path and never when stopping or preserving staged bodies.
+	if wasDraining && !ss.preserveStagedOnStop.Load() && !ss.stopping.Load() {
+		ss.deleteAllSyncBodies()
+	}
 	ss.mu.Unlock()
 	syncLog.Info("Resetting wedged sync session with no active fetches",
 		"head", headNum, "target", target, "peers", peerCount,
@@ -13480,14 +13484,9 @@ func (ss *SyncService) isExpectedLateSyncDuplicateLocked(peer *p2p.Peer, ps *syn
 	return false
 }
 
-func (ss *SyncService) isBlockAlreadyAcceptedLocked(bid types.BlockID) bool {
-	if ss.chain != nil {
-		if head := ss.chain.CurrentBlock(); head != nil && bid.Num <= head.Number() {
-			return true
-		}
-		if ss.chain.GetBlockByHash(bid.Hash) != nil {
-			return true
-		}
+func (ss *SyncService) isBlockAlreadyAcceptedAtHeadLocked(bid types.BlockID, localHead uint64) bool {
+	if bid.Num <= localHead {
+		return true
 	}
 	if existing, ok := ss.blockBuffer[bid.Num]; ok && existing.Hash == bid.Hash {
 		return true
@@ -13502,6 +13501,16 @@ func (ss *SyncService) isBlockAlreadyAcceptedLocked(bid types.BlockID) bool {
 		return true
 	}
 	return false
+}
+
+func (ss *SyncService) isBlockAlreadyAcceptedLocked(bid types.BlockID) bool {
+	var localHead uint64
+	if ss.chain != nil {
+		if head := ss.chain.CurrentBlock(); head != nil {
+			localHead = head.Number()
+		}
+	}
+	return ss.isBlockAlreadyAcceptedAtHeadLocked(bid, localHead)
 }
 
 func (ss *SyncService) findHeadOfLineInFlightBatchLocked() (*syncPeerState, []types.BlockID) {
@@ -13519,7 +13528,7 @@ func (ss *SyncService) findHeadOfLineInFlightBatchLocked() (*syncPeerState, []ty
 		}
 		missing := make([]types.BlockID, 0, len(ps.pendingIDs))
 		for _, bid := range ps.pendingIDs {
-			if bid.Num <= localHead || ss.isBlockAlreadyAcceptedLocked(bid) {
+			if ss.isBlockAlreadyAcceptedAtHeadLocked(bid, localHead) {
 				continue
 			}
 			missing = append(missing, bid)
@@ -13933,6 +13942,7 @@ func (ss *SyncService) stopHedgeTimerLocked() {
 		ss.hedgeTimer.Stop()
 		ss.hedgeTimer = nil
 	}
+	ss.hedgeTimerDeadline = time.Time{}
 }
 
 func (ss *SyncService) armHedgeTimerWithWaitLocked(wait time.Duration) {
@@ -13946,12 +13956,19 @@ func (ss *SyncService) armHedgeTimerWithWaitLocked(wait time.Duration) {
 	if wait > tsync.MaxSyncHedgeDelay {
 		wait = tsync.MaxSyncHedgeDelay
 	}
+	deadline := time.Now().Add(wait)
+	// Do not push back an already-armed earlier hedge wakeup (e.g. an
+	// already-expired active hedge waiting for retirement in 5ms).
+	if ss.hedgeTimer != nil && !ss.hedgeTimerDeadline.IsZero() && !ss.hedgeTimerDeadline.After(deadline) {
+		return
+	}
 	if ss.hedgeTimer != nil {
 		ss.hedgeTimer.Stop()
 	}
 	ss.hedgeSeq++
 	seq := ss.hedgeSeq
 	gen := ss.sessionGen
+	ss.hedgeTimerDeadline = deadline
 	ss.hedgeTimer = time.AfterFunc(wait, func() {
 		ss.runTimerCallback(func() {
 			ss.onHedgeTimerBound(gen, seq)
@@ -14059,8 +14076,9 @@ func (ss *SyncService) armHedgeTimerLocked(now time.Time) {
 			} else {
 				batchStart := holMissing[0].Num
 				batchEnd := holMissing[len(holMissing)-1].Num
+				targetBytes := ss.estimateBatchTargetBytes(len(holMissing))
+				primaryEffectiveScore := ss.peerExpectedCompletionLocked(holPS, targetBytes, now) + now.Sub(holPS.batchStartedAt)
 				var earliest time.Duration
-				readyNow := false
 				for id, candPS := range ss.peers {
 					if id == primaryID || candPS == nil || candPS.peer == nil {
 						continue
@@ -14073,6 +14091,9 @@ func (ss *SyncService) armHedgeTimerLocked(now time.Time) {
 					if !ss.canPeerHedgeRangeLocked(candPS, batchStart, batchEnd, holMissing) {
 						continue
 					}
+					if candScore := ss.peerExpectedCompletionLocked(candPS, targetBytes, now); candScore >= primaryEffectiveScore {
+						continue
+					}
 					candNext := candPS.nextFetchAt
 					if !candPS.lastFetchSentAt.IsZero() {
 						if minNext := candPS.lastFetchSentAt.Add(minFetchRequestInterval); minNext.After(candNext) {
@@ -14080,31 +14101,20 @@ func (ss *SyncService) armHedgeTimerLocked(now time.Time) {
 						}
 					}
 					if !candNext.After(now) {
-						readyNow = true
-						break
+						continue
 					}
 					rem := candNext.Sub(now)
 					if earliest == 0 || rem < earliest {
 						earliest = rem
 					}
 				}
-				switch {
-				case readyNow:
-					// An eligible peer is ready right now (e.g. score gate skipped it);
-					// re-evaluate at a calm cadence instead of 20 Hz.
-					if idleWait := 500 * time.Millisecond; idleWait < wait {
-						wait = idleWait
-					}
-				case earliest > 0:
+				if earliest > 0 {
 					if earliest < wait {
 						wait = earliest
 					}
-				default:
-					// No eligible candidate peer is currently idle; recheck calmly
-					// or wake when peer-join throttling next permits joining peers.
-					if idleWait := 500 * time.Millisecond; idleWait < wait {
-						wait = idleWait
-					}
+				} else if idleWait := 500 * time.Millisecond; idleWait < wait {
+					// No faster paced candidate is awaiting 400ms clearance; recheck calmly.
+					wait = idleWait
 				}
 			}
 		}
@@ -14119,6 +14129,7 @@ func (ss *SyncService) onHedgeTimerBound(gen, seq uint64) {
 		return
 	}
 	ss.hedgeTimer = nil
+	ss.hedgeTimerDeadline = time.Time{}
 	now := ss.nowTime()
 
 	// Retire any individual hedge batch that exceeded fetchTimeout without completing.
@@ -14146,9 +14157,6 @@ func (ss *SyncService) onHedgeTimerBound(gen, seq uint64) {
 	}
 
 	out := ss.fillFetchSlotsLocked(now)
-	if ss.hedgeTimer == nil {
-		ss.armHedgeTimerLocked(now)
-	}
 	needJoin := len(out) == 0 &&
 		len(ss.peers) < maxParallelSyncPeers &&
 		ss.hasOverdueHolBatchLocked(now) &&
@@ -14156,7 +14164,7 @@ func (ss *SyncService) onHedgeTimerBound(gen, seq uint64) {
 	if needJoin {
 		ss.lastPeerJoinAttempt = now
 	}
-	needWedgedReset := retiredAnyHedge && len(out) == 0 && ss.isWedgedIdleSessionLocked(false, 0)
+	needDrainWake := retiredAnyHedge && len(out) == 0
 	ss.mu.Unlock()
 
 	if ss.stopping.Load() {
@@ -14168,8 +14176,8 @@ func (ss *SyncService) onHedgeTimerBound(gen, seq uint64) {
 	if needJoin && ss.handler != nil {
 		ss.joinAvailablePeers()
 	}
-	if needWedgedReset {
-		ss.resetIfWedgedIdleSession()
+	if needDrainWake {
+		ss.triggerDrain()
 	}
 }
 

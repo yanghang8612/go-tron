@@ -2041,6 +2041,39 @@ func eventLogTopicsMatch(filterTopics [][]common.Hash, logTopics [][]byte) bool 
 	return true
 }
 
+// eventLogTopicsMismatchOnlyTrailingWildcards reports whether logTopics failed
+// eventLogTopicsMatch solely because trailing wildcard positions in
+// filterTopics exceed len(logTopics), while every constrained topic position
+// matched. Used under strictLookupMatch so trailing-wildcard filters skip
+// shorter-topic rows without masking corrupted index entries on constrained
+// topic positions.
+func eventLogTopicsMismatchOnlyTrailingWildcards(filterTopics [][]common.Hash, logTopics [][]byte) bool {
+	if len(logTopics) >= len(filterTopics) {
+		return false
+	}
+	for i, required := range filterTopics {
+		if len(required) == 0 {
+			continue
+		}
+		if i >= len(logTopics) {
+			return false
+		}
+		var got common.Hash
+		copy(got[:], logTopics[i])
+		matched := false
+		for _, want := range required {
+			if want == got {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
 func eventLogAddressLookupKey(address common.Address) []byte {
 	return append([]byte(nil), address[:]...)
 }

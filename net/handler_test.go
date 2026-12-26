@@ -2209,8 +2209,17 @@ func TestProcessIncomingTx_NonPoisoningNoRetryAndPoisoningBounded(t *testing.T) 
 	_ = readFetchCh(connA)
 
 	h.processIncomingTx(peerA, poisonTx)
+	// Clear per-peer advRequest state between simulated deliveries so map
+	// iteration order can never collide with an earlier peer's pending request
+	// and starve the second retry deterministically.
+	for _, p := range []*p2p.Peer{peerB, peerC, peerD} {
+		h.lookupPeerState(p).clearAdvRequest(poisonHash)
+	}
 	h.clearAdvFetching(poisonHash)
 	h.processIncomingTx(peerB, poisonTx)
+	for _, p := range []*p2p.Peer{peerC, peerD} {
+		h.lookupPeerState(p).clearAdvRequest(poisonHash)
+	}
 	h.clearAdvFetching(poisonHash)
 	h.processIncomingTx(peerC, poisonTx)
 

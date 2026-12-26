@@ -760,6 +760,24 @@ func (t *EmptySloadTracker) EnrollAccountIDBounded(db ethdb.Iteratee, accountID 
 	if t.filter.IsSaturated() {
 		return 0, ErrStorageFilterSaturated
 	}
+	// Resolve and verify boundStore BEFORE acquiring enrollSerializeMu / resetMu
+	// so scanning an external DirectHistoryStore never takes dhs.mu under tracker
+	// locks (preserving strict lock ordering with EnablePersistentSidecars).
+	scanDB := db
+	if t.writeHooked.Load() {
+		t.boundStoreMu.RLock()
+		bound := t.boundStore
+		t.boundStoreMu.RUnlock()
+		if !isTypedNil(bound) {
+			if !enrollTargetMatchesBoundStore(db, bound) {
+				return 0, errors.New("rawdb: contract storage enrollment store does not match tracker boundStore")
+			}
+			if boundIter, ok := bound.(ethdb.Iteratee); ok {
+				scanDB = boundIter
+			}
+		}
+	}
+
 	t.enrollSerializeMu.Lock()
 	defer t.enrollSerializeMu.Unlock()
 
@@ -767,8 +785,13 @@ func (t *EmptySloadTracker) EnrollAccountIDBounded(db ethdb.Iteratee, accountID 
 		t.boundStoreMu.RLock()
 		bound := t.boundStore
 		t.boundStoreMu.RUnlock()
-		if !isTypedNil(bound) && !enrollTargetMatchesBoundStore(db, bound) {
-			return 0, errors.New("rawdb: contract storage enrollment store does not match tracker boundStore")
+		if !isTypedNil(bound) && !sameInterfaceIdentity(scanDB, bound) {
+			if !enrollTargetMatchesBoundStore(scanDB, bound) {
+				return 0, errors.New("rawdb: contract storage enrollment store does not match tracker boundStore")
+			}
+			if boundIter, ok := bound.(ethdb.Iteratee); ok {
+				scanDB = boundIter
+			}
 		}
 	}
 
@@ -795,8 +818,8 @@ func (t *EmptySloadTracker) EnrollAccountIDBounded(db ethdb.Iteratee, accountID 
 	prefix = binary.BigEndian.AppendUint64(prefix, generation)
 	prefix = binary.BigEndian.AppendUint16(prefix, uint16(kvdomains.ContractStorage))
 
-	var iterSource ethdb.Iteratee = db
-	if snapFactory, ok := db.(pointread.KeyValueSnapshotter); ok {
+	var iterSource ethdb.Iteratee = scanDB
+	if snapFactory, ok := scanDB.(pointread.KeyValueSnapshotter); ok {
 		if snap, err := snapFactory.NewKeyValueSnapshot(); err == nil && snap != nil {
 			defer func() { _ = snap.Close() }()
 			iterSource = snap

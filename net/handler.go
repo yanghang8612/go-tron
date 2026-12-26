@@ -2526,14 +2526,28 @@ func (h *TronHandler) claimPoisonedTxRetrySlot(txHash tcommon.Hash) bool {
 	if h.poisonedTxRetries == nil {
 		h.poisonedTxRetries = make(map[tcommon.Hash]uint8)
 	}
-	if count := h.poisonedTxRetries[txHash]; count >= maxPoisonedTxRetries {
+	count, exists := h.poisonedTxRetries[txHash]
+	if count >= maxPoisonedTxRetries {
 		return false
 	}
-	if len(h.poisonedTxRetries) >= poisonedTxRetryCacheMax {
-		clear(h.poisonedTxRetries)
+	if !exists && len(h.poisonedTxRetries) >= poisonedTxRetryCacheMax {
+		for k := range h.poisonedTxRetries {
+			delete(h.poisonedTxRetries, k)
+			break
+		}
 	}
-	h.poisonedTxRetries[txHash]++
+	h.poisonedTxRetries[txHash] = count + 1
 	return true
+}
+
+func (h *TronHandler) releasePoisonedTxRetrySlot(txHash tcommon.Hash) {
+	h.poisonedTxRetryMu.Lock()
+	defer h.poisonedTxRetryMu.Unlock()
+	if count := h.poisonedTxRetries[txHash]; count <= 1 {
+		delete(h.poisonedTxRetries, txHash)
+	} else {
+		h.poisonedTxRetries[txHash] = count - 1
+	}
 }
 
 func (h *TronHandler) retryPoisonedTxFromAlternatePeer(badPeer *p2p.Peer, txHash tcommon.Hash) {
@@ -2562,11 +2576,13 @@ func (h *TronHandler) retryPoisonedTxFromAlternatePeer(badPeer *p2p.Peer, txHash
 		return
 	}
 	if !h.reserveAdvFetchForPeerInstance(txHash, candidate, now) {
+		h.releasePoisonedTxRetrySlot(txHash)
 		return
 	}
 	reqSeq, inserted := candidatePS.recordAdvRequestForType(corepb.Inventory_TRX, txHash, now)
 	if !inserted {
 		h.clearAdvFetchingIfOwner(txHash, candidate)
+		h.releasePoisonedTxRetrySlot(txHash)
 		return
 	}
 	data, err := proto.Marshal(&corepb.Inventory{
@@ -2576,6 +2592,7 @@ func (h *TronHandler) retryPoisonedTxFromAlternatePeer(badPeer *p2p.Peer, txHash
 	if err != nil || !peerTrySend(candidate, p2p.MsgFetchInvData, data) {
 		candidatePS.clearAdvRequestForSeqs(txHash, []uint64{reqSeq})
 		h.clearAdvFetchingIfOwner(txHash, candidate)
+		h.releasePoisonedTxRetrySlot(txHash)
 	}
 }
 

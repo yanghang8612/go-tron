@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -874,15 +875,22 @@ func (s *StateDB) definitelyAbsentSolidifiedContractStorage(obj *stateObject, ad
 			return false
 		}
 	}
+	if s.storageReadScope != nil {
+		reader, ok := s.accountKVLatestReader.(*commitScopeLatestReader)
+		if !ok || reader == nil || reader != s.storageReadScopeReader || reader.state != s {
+			return false
+		}
+	}
 	if s.accountKVLatestReader != nil {
 		reader, ok := s.accountKVLatestReader.(*commitScopeLatestReader)
 		if !ok || reader == nil || reader.writer == nil || reader.atomicScope != nil {
 			return false
 		}
-		if reader.writer.index != s.accountKVIndex() {
-			return false
-		}
-		if s.storageReadScope != nil && s.storageReadScopeReader != reader {
+		if buf, ok := reader.writer.index.(*blockbuffer.Buffer); ok {
+			if s.accountKVIndex() != buf {
+				return false
+			}
+		} else if !sameLatestStore(reader.writer.index, s.accountKVIndex()) {
 			return false
 		}
 		if reader.writer.mayHavePendingKV(addr, kvdomains.ContractStorage) {

@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"time"
@@ -92,6 +93,35 @@ func (s *stickyErrBufferedKV) record(err error) {
 	s.firstErr = err
 }
 
+func (s *stickyErrBufferedKV) IsKeyNotFound(err error) bool {
+	if classifier, ok := s.BufferedKVStore.(keyNotFoundClassifier); ok {
+		return classifier.IsKeyNotFound(err)
+	}
+	return false
+}
+
+func (s *stickyErrBufferedKV) recordReadErr(key []byte, err error) {
+	if err == nil {
+		return
+	}
+	if s.IsKeyNotFound(err) {
+		return
+	}
+	if err.Error() == "not found" {
+		// Unclassified memorydb-style absence: confirm via Has(key) so real
+		// errors on existing keys or Has failures are still latched.
+		if has, hasErr := s.BufferedKVStore.Has(key); hasErr != nil {
+			s.record(hasErr)
+		} else if has {
+			s.record(err)
+		}
+		return
+	}
+	// Any non-not-found error (including Pebble I/O errors or injected storage
+	// errors even if Has wasn't intercepted) is latched immediately.
+	s.record(err)
+}
+
 func (s *stickyErrBufferedKV) Has(key []byte) (bool, error) {
 	ok, err := s.BufferedKVStore.Has(key)
 	s.record(err)
@@ -101,11 +131,137 @@ func (s *stickyErrBufferedKV) Has(key []byte) (bool, error) {
 func (s *stickyErrBufferedKV) Get(key []byte) ([]byte, error) {
 	val, err := s.BufferedKVStore.Get(key)
 	if err != nil {
-		if _, hasErr := s.BufferedKVStore.Has(key); hasErr != nil {
-			s.record(hasErr)
-		}
+		s.recordReadErr(key, err)
 	}
 	return val, err
+}
+
+func (s *stickyErrBufferedKV) GetNoCopyCached(key []byte) ([]byte, error) {
+	var (
+		val []byte
+		err error
+	)
+	if reader, ok := s.BufferedKVStore.(cachedNoCopyKeyReader); ok {
+		val, err = reader.GetNoCopyCached(key)
+	} else {
+		val, err = s.BufferedKVStore.Get(key)
+	}
+	if err != nil {
+		s.recordReadErr(key, err)
+	}
+	return val, err
+}
+
+func (s *stickyErrBufferedKV) GetNoCopyCachedKeyParts(first, second []byte) ([]byte, error) {
+	if reader, ok := s.BufferedKVStore.(cachedNoCopyKeyPartsReader); ok {
+		val, err := reader.GetNoCopyCachedKeyParts(first, second)
+		if err != nil && !s.IsKeyNotFound(err) {
+			if err.Error() == "not found" {
+				key := make([]byte, 0, len(first)+len(second))
+				key = append(key, first...)
+				key = append(key, second...)
+				s.recordReadErr(key, err)
+			} else {
+				s.record(err)
+			}
+		}
+		return val, err
+	}
+	key := make([]byte, 0, len(first)+len(second))
+	key = append(key, first...)
+	key = append(key, second...)
+	return s.Get(key)
+}
+
+func (s *stickyErrBufferedKV) GetNoCopyCachedStateAccountLatest(prefix []byte, accountID tcommon.AccountID) ([]byte, error) {
+	if reader, ok := s.BufferedKVStore.(cachedNoCopyStateAccountLatestReader); ok {
+		val, err := reader.GetNoCopyCachedStateAccountLatest(prefix, accountID)
+		if err != nil && !s.IsKeyNotFound(err) {
+			if err.Error() == "not found" {
+				key := make([]byte, 0, len(prefix)+tcommon.AccountIDLength)
+				key = append(key, prefix...)
+				key = append(key, accountID[:]...)
+				s.recordReadErr(key, err)
+			} else {
+				s.record(err)
+			}
+		}
+		return val, err
+	}
+	key := make([]byte, 0, len(prefix)+tcommon.AccountIDLength)
+	key = append(key, prefix...)
+	key = append(key, accountID[:]...)
+	return s.Get(key)
+}
+
+func (s *stickyErrBufferedKV) GetNoCopyCachedStateKVLatest(prefix []byte, accountID tcommon.AccountID, generation uint64, domain uint16, logicalKey []byte) ([]byte, error) {
+	if reader, ok := s.BufferedKVStore.(cachedNoCopyStateKVLatestReader); ok {
+		val, err := reader.GetNoCopyCachedStateKVLatest(prefix, accountID, generation, domain, logicalKey)
+		if err != nil && !s.IsKeyNotFound(err) {
+			if err.Error() == "not found" {
+				key := make([]byte, 0, len(prefix)+tcommon.AccountIDLength+10+len(logicalKey))
+				key = append(key, prefix...)
+				key = append(key, accountID[:]...)
+				var numeric [10]byte
+				binary.BigEndian.PutUint64(numeric[:8], generation)
+				binary.BigEndian.PutUint16(numeric[8:], domain)
+				key = append(key, numeric[:]...)
+				key = append(key, logicalKey...)
+				s.recordReadErr(key, err)
+			} else {
+				s.record(err)
+			}
+		}
+		return val, err
+	}
+	key := make([]byte, 0, len(prefix)+tcommon.AccountIDLength+10+len(logicalKey))
+	key = append(key, prefix...)
+	key = append(key, accountID[:]...)
+	var numeric [10]byte
+	binary.BigEndian.PutUint64(numeric[:8], generation)
+	binary.BigEndian.PutUint16(numeric[8:], domain)
+	key = append(key, numeric[:]...)
+	key = append(key, logicalKey...)
+	return s.Get(key)
+}
+
+func (s *stickyErrBufferedKV) ReadTaposRefFast(slot uint16) ([8]byte, bool, bool) {
+	if reader, ok := s.BufferedKVStore.(interface {
+		ReadTaposRefFast(uint16) ([8]byte, bool, bool)
+	}); ok {
+		return reader.ReadTaposRefFast(slot)
+	}
+	return [8]byte{}, false, false
+}
+
+func (s *stickyErrBufferedKV) BlockHashByNumber(number uint64) (tcommon.Hash, bool) {
+	if reader, ok := s.BufferedKVStore.(rawdb.BlockHashReader); ok {
+		return reader.BlockHashByNumber(number)
+	}
+	return rawdb.ReadBlockHashKV(s.BufferedKVStore, number)
+}
+
+func (s *stickyErrBufferedKV) BlockHashByNumberStrict(number uint64) (tcommon.Hash, bool, error) {
+	if reader, ok := s.BufferedKVStore.(rawdb.BlockHashReaderStrict); ok {
+		hash, found, err := reader.BlockHashByNumberStrict(number)
+		if err != nil {
+			s.record(err)
+		}
+		return hash, found, err
+	}
+	hash, found, err := rawdb.ReadBlockHashByNumberStrict(s.BufferedKVStore, number)
+	if err != nil {
+		s.record(err)
+		return tcommon.Hash{}, false, err
+	}
+	if found {
+		return hash, true, nil
+	}
+	if reader, ok := s.BufferedKVStore.(rawdb.BlockHashReader); ok {
+		hash, found := reader.BlockHashByNumber(number)
+		return hash, found, nil
+	}
+	return tcommon.Hash{}, false, nil
 }
 
 func applyTransaction(statedb *state.StateDB, dynProps *state.DynamicProperties, tx *types.Transaction, prevBlockTime int64, hasHeadSlot bool, headSlot, blockTime int64, blockNum uint64, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, energyLimitForkBlockNum int64, genesisHash tcommon.Hash, coinbase tcommon.Address, validate, validateEnvelope bool, trustTransactionRet bool, forkPassCache *forks.VersionPassCache, tracer vm.Tracer) (result *actuator.Result, err error) {
@@ -127,6 +283,7 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 			panic(recovered)
 		}
 	}()
+	rawDB := db
 	var stickyDB *stickyErrBufferedKV
 	if db != nil {
 		stickyDB = &stickyErrBufferedKV{BufferedKVStore: db}
@@ -151,7 +308,7 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 		forkPassCache = forks.NewVersionPassCache()
 	}
 	if genesisHash == (tcommon.Hash{}) && db != nil {
-		if chainDB, ok := db.(*rawdb.ChainDB); ok {
+		if chainDB, ok := rawDB.(*rawdb.ChainDB); ok {
 			if h, found := rawdb.ReadBlockHash(chainDB, 0); found {
 				genesisHash = h
 			}

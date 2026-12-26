@@ -405,8 +405,12 @@ func buildHotCallTracePostings(
 						batch.Close()
 						return indexed, seekErr
 					}
-					if !found || (upper != nil && bytes.Compare(frameKey, upper) >= 0) {
+					if !found {
 						break
+					}
+					if upper != nil && bytes.Compare(frameKey, upper) >= 0 {
+						batch.Close()
+						return indexed, fmt.Errorf("rawdb: non-progressing call-trace posting seek for epoch %d", epoch)
 					}
 					frameHits, decErr := decodeCallTracePostingFrame(frameVal)
 					if decErr != nil {
@@ -421,18 +425,29 @@ func buildHotCallTracePostings(
 						upper = frameKey
 						continue
 					}
+					expectedKey := callTracePostingKey(epoch, addr, frameHits[0].TxNum)
+					keyMismatch := !bytes.Equal(frameKey, expectedKey)
+					if keyMismatch {
+						if delErr := batch.Delete(frameKey); delErr != nil {
+							batch.Close()
+							return indexed, delErr
+						}
+					}
 					if frameHits[len(frameHits)-1].BlockNum >= cur {
 						keep := 0
 						for keep < len(frameHits) && frameHits[keep].BlockNum < cur {
 							keep++
 						}
-						lastKey = frameKey
+						lastKey = expectedKey
 						lastHits = frameHits[:keep]
 						forceRewriteLast = true
 						break
 					}
-					lastKey = frameKey
+					lastKey = expectedKey
 					lastHits = frameHits
+					if keyMismatch {
+						forceRewriteLast = true
+					}
 					break
 				}
 				if lastKey != nil && (forceRewriteLast || len(lastHits) < CallTracePostingFrameRows) {

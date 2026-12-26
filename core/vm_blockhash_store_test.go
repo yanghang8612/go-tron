@@ -8,14 +8,19 @@ package core
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 type stubAncient struct {
@@ -290,4 +295,183 @@ func TestVMKVStoreBlockHashMemoSlidingCanonicalRingAndReorgInvalidation(t *testi
 	if counting.strictCalls != 3 {
 		t.Fatalf("height gap did not invalidate ring: strictCalls=%d, want 3", counting.strictCalls)
 	}
+}
+
+// TestApplyTransactionBlockHashThroughFrozenAncient exercises the real
+// applyTransactionWithScratch execution path (wrapped in stickyErrBufferedKV)
+// with a contract executing BLOCKHASH(head-211) where block 50 lives ONLY in
+// ancient storage, verifying exact hot-vs-frozen consensus parity.
+func TestApplyTransactionBlockHashThroughFrozenAncient(t *testing.T) {
+	frozen := testChainBlock(t, 50)
+	frozenBytes, err := frozen.Marshal()
+	if err != nil {
+		t.Fatalf("marshal frozen block: %v", err)
+	}
+	wantHash := frozen.Hash()
+	if wantHash == (tcommon.Hash{}) {
+		t.Fatal("expected non-zero canonical block hash")
+	}
+
+	caller := tcommon.Address{0x41, 0x11, 0x22}
+	contractAddr := tcommon.Address{0x41, 0xaa, 0xbb}
+	// PUSH1 0x32 (50); BLOCKHASH; PUSH1 0x00; SSTORE; STOP
+	runtimeCode := []byte{0x60, 0x32, 0x40, 0x60, 0x00, 0x55, 0x00}
+
+	triggerPB := &contractpb.TriggerSmartContract{
+		OwnerAddress:    caller.Bytes(),
+		ContractAddress: contractAddr.Bytes(),
+	}
+	paramAny, err := anypb.New(triggerPB)
+	if err != nil {
+		t.Fatalf("anypb.New: %v", err)
+	}
+	tx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			FeeLimit:   100_000_000,
+			Timestamp:  261 * 3000,
+			Expiration: 261*3000 + 60_000,
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_TriggerSmartContract,
+				Parameter: paramAny,
+			}},
+		},
+	})
+	_ = proto.Size(tx.Proto())
+
+	runCase := func(t *testing.T, hotOnly bool) tcommon.Hash {
+		t.Helper()
+		kv := ethrawdb.NewMemoryDatabase()
+		var anc rawdb.AncientReader = rawdb.NoopAncient{}
+		if hotOnly {
+			if err := rawdb.WriteBlock(kv, frozen); err != nil {
+				t.Fatalf("WriteBlock hot: %v", err)
+			}
+		} else {
+			anc = stubAncient{blocks: map[uint64][]byte{50: frozenBytes}}
+		}
+		buf := blockbuffer.New(kv)
+		buf.BeginBlock(tcommon.Hash{0x01}, 261)
+
+		sdb := state.NewDatabase(kv)
+		statedb, err := state.New(tcommon.Hash{}, sdb)
+		if err != nil {
+			t.Fatalf("state.New: %v", err)
+		}
+		statedb.CreateAccount(caller, corepb.AccountType_Normal)
+		statedb.AddBalance(caller, 1_000_000_000)
+		statedb.CreateAccount(contractAddr, corepb.AccountType_Contract)
+		statedb.SetCode(contractAddr, runtimeCode)
+		statedb.SetContract(contractAddr, &contractpb.SmartContract{
+			OriginAddress:   caller.Bytes(),
+			ContractAddress: contractAddr.Bytes(),
+			Bytecode:        runtimeCode,
+		})
+
+		dp := state.NewDynamicProperties()
+		dp.Set("allow_creation_of_contracts", 1)
+		dp.Set("energy_fee", 100)
+		dp.Set("max_fee_limit", 1_000_000_000)
+
+		store := vmKVStore{
+			BufferedKVStore: buf,
+			chaindb:         rawdb.NewChainDB(kv, anc),
+		}
+		res, err := applyTransactionWithScratch(
+			statedb, dp, tx,
+			260*3000, true, 261, 261*3000, 261,
+			store, nil, 0, tcommon.Hash{}, caller,
+			false, false, false, nil, nil, nil, nil, nil,
+		)
+		if err != nil {
+			t.Fatalf("applyTransactionWithScratch(hotOnly=%v): %v", hotOnly, err)
+		}
+		if res == nil || res.ContractRet != 1 {
+			t.Fatalf("applyTransactionWithScratch(hotOnly=%v) ret=%+v, want SUCCESS", hotOnly, res)
+		}
+		return statedb.GetState(contractAddr, tcommon.Hash{})
+	}
+
+	hotSlot := runCase(t, true)
+	frozenSlot := runCase(t, false)
+	if hotSlot != wantHash {
+		t.Fatalf("hot BLOCKHASH(50) stored %x, want %x", hotSlot, wantHash)
+	}
+	if frozenSlot != wantHash {
+		t.Fatalf("frozen BLOCKHASH(50) stored %x, want %x (stickyErrBufferedKV broke ancient fallback)", frozenSlot, wantHash)
+	}
+}
+
+type faultInjectBufferedKV struct {
+	*blockbuffer.Buffer
+	getErr map[string]error
+}
+
+func (f *faultInjectBufferedKV) Get(key []byte) ([]byte, error) {
+	if err, ok := f.getErr[string(key)]; ok {
+		return nil, err
+	}
+	return f.Buffer.Get(key)
+}
+
+func TestStickyErrBufferedKVLatchesTransientGetErrors(t *testing.T) {
+	ioErr := errors.New("injected transient Pebble I/O error")
+	notFoundErr := errors.New("not found")
+
+	t.Run("transient IO error on existing key with Has=(true,nil)", func(t *testing.T) {
+		kv := ethrawdb.NewMemoryDatabase()
+		_ = kv.Put([]byte("k-exist"), []byte("val"))
+		buf := blockbuffer.New(kv)
+		s := &stickyErrBufferedKV{BufferedKVStore: &faultInjectBufferedKV{
+			Buffer: buf,
+			getErr: map[string]error{"k-exist": ioErr},
+		}}
+		if _, err := s.Get([]byte("k-exist")); !errors.Is(err, ioErr) {
+			t.Fatalf("Get err = %v, want %v", err, ioErr)
+		}
+		if !errors.Is(s.firstErr, ioErr) {
+			t.Fatalf("stickyErrBufferedKV dropped transient IO error when Has=(true,nil): firstErr=%v", s.firstErr)
+		}
+	})
+
+	t.Run("transient IO error on absent key with Has=(false,nil)", func(t *testing.T) {
+		kv := ethrawdb.NewMemoryDatabase()
+		buf := blockbuffer.New(kv)
+		s := &stickyErrBufferedKV{BufferedKVStore: &faultInjectBufferedKV{
+			Buffer: buf,
+			getErr: map[string]error{"k-absent": ioErr},
+		}}
+		if _, err := s.Get([]byte("k-absent")); !errors.Is(err, ioErr) {
+			t.Fatalf("Get err = %v, want %v", err, ioErr)
+		}
+		if !errors.Is(s.firstErr, ioErr) {
+			t.Fatalf("stickyErrBufferedKV dropped transient IO error when Has=(false,nil): firstErr=%v", s.firstErr)
+		}
+	})
+
+	t.Run("genuine missing key is not latched", func(t *testing.T) {
+		kv := ethrawdb.NewMemoryDatabase()
+		buf := blockbuffer.New(kv)
+		s := &stickyErrBufferedKV{BufferedKVStore: &faultInjectBufferedKV{
+			Buffer: buf,
+			getErr: map[string]error{"k-missing": notFoundErr},
+		}}
+		_, _ = s.Get([]byte("k-missing"))
+		if s.firstErr != nil {
+			t.Fatalf("genuine missing key latched unexpected error: %v", s.firstErr)
+		}
+	})
+
+	t.Run("not-found string on existing key is latched via Has=true", func(t *testing.T) {
+		kv := ethrawdb.NewMemoryDatabase()
+		_ = kv.Put([]byte("k-stale"), []byte("val"))
+		buf := blockbuffer.New(kv)
+		s := &stickyErrBufferedKV{BufferedKVStore: &faultInjectBufferedKV{
+			Buffer: buf,
+			getErr: map[string]error{"k-stale": notFoundErr},
+		}}
+		_, _ = s.Get([]byte("k-stale"))
+		if !errors.Is(s.firstErr, notFoundErr) {
+			t.Fatalf("not-found error on existing key was not latched: firstErr=%v", s.firstErr)
+		}
+	})
 }
