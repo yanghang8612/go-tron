@@ -70,9 +70,50 @@ func writeCompactedHistoryKeyClusteredFiles(
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
 
+	type sourcePathFingerprint struct {
+		relPath string
+		fp      verifiedSnapshotFileFingerprint
+	}
+	sourceFingerprints := make([]sourcePathFingerprint, 0, len(sources)*2)
+	captureSourceFP := func(relPath string) error {
+		if relPath == "" {
+			return nil
+		}
+		info, statErr := os.Lstat(filepath.Join(dir, relPath))
+		if statErr != nil {
+			return fmt.Errorf("snapshots: stat V7 compaction source %q: %w", relPath, statErr)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("snapshots: V7 compaction source %q is not a regular file", relPath)
+		}
+		sourceFingerprints = append(sourceFingerprints, sourcePathFingerprint{
+			relPath: relPath,
+			fp:      snapshotFileFingerprint(info),
+		})
+		return nil
+	}
+	verifySourceFPsUnchanged := func() error {
+		for _, item := range sourceFingerprints {
+			info, statErr := os.Lstat(filepath.Join(dir, item.relPath))
+			if statErr != nil {
+				return fmt.Errorf("snapshots: restat V7 compaction source %q: %w", item.relPath, statErr)
+			}
+			if !snapshotFileIdentityMatches(item.fp, snapshotFileFingerprint(info)) {
+				return fmt.Errorf("snapshots: V7 compaction source %q changed during merge", item.relPath)
+			}
+		}
+		return nil
+	}
+
 	for _, s := range sources {
 		if s.segmentHeader.version != stateDomainChangeBinaryVersionV7 {
 			return SegmentRef{}, SegmentRef{}, SegmentRef{}, unsupportedLegacyHistorySegmentError(fmt.Sprintf("v%d segment %q", s.segmentHeader.version, s.history.Path))
+		}
+		if err := captureSourceFP(s.history.Path); err != nil {
+			return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
+		}
+		if err := captureSourceFP(s.accessor.Path); err != nil {
+			return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 		}
 	}
 
@@ -94,6 +135,15 @@ func writeCompactedHistoryKeyClusteredFiles(
 
 	built, err := compactPureV7SourcesToKeyClustered(ctx, dir, filepath.Dir(baseAbs), filepath.Base(baseAbs), ref, sources, progress, writeTxRanges)
 	if err != nil {
+		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
+	}
+	if err := verifySourceFPsUnchanged(); err != nil {
+		if built.SegTmpPath != "" {
+			_ = os.Remove(built.SegTmpPath)
+		}
+		if built.AccTmpPath != "" {
+			_ = os.Remove(built.AccTmpPath)
+		}
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
 	defer func() {
@@ -200,6 +250,9 @@ func writeCompactedHistoryKeyClusteredFiles(
 	}
 	if err = checkStateDomainChangeBinaryAccessorLayoutContext(ctx, dir, accessorRef); err != nil {
 		return segRef, SegmentRef{}, accessorRef, fmt.Errorf("snapshots: compacted V13 accessor self-check failed: %w", err)
+	}
+	if err = verifySourceFPsUnchanged(); err != nil {
+		return segRef, SegmentRef{}, accessorRef, err
 	}
 	endBuild()
 	if err = contextError(ctx); err != nil {

@@ -684,6 +684,33 @@ func PublishCallTraceSegments(dir string, newIndexRefs, newRoutingRefs []Segment
 	}
 
 	retiredIndexes := replaceKind(SegmentCallTraceIndex, newIndexRefs)
+	for _, rIdx := range retiredIndexes {
+		covered := append([]SegmentRef(nil), newIndexRefs...)
+		sort.Slice(covered, func(i, j int) bool {
+			if covered[i].FromTxNum != covered[j].FromTxNum {
+				return covered[i].FromTxNum < covered[j].FromTxNum
+			}
+			return covered[i].ToTxNum < covered[j].ToTxNum
+		})
+		cursor := rIdx.FromTxNum
+		fullyCovered := false
+		for _, inc := range covered {
+			if inc.ToTxNum < cursor {
+				continue
+			}
+			if inc.FromTxNum > cursor {
+				break
+			}
+			if inc.ToTxNum >= rIdx.ToTxNum {
+				fullyCovered = true
+				break
+			}
+			cursor = inc.ToTxNum + 1
+		}
+		if !fullyCovered {
+			return nil, fmt.Errorf("snapshots: partial call-trace index publish would retire active segment %q [%d,%d] without full replacement coverage", rIdx.Path, rIdx.FromTxNum, rIdx.ToTxNum)
+		}
+	}
 	replaceKind(SegmentCallTraceRouting, newRoutingRefs)
 
 	// If active .cti segments changed (e.g. power-of-2 compaction during sync)
@@ -711,7 +738,8 @@ func PublishCallTraceSegments(dir string, newIndexRefs, newRoutingRefs []Segment
 		next.Segments = kept
 	}
 
-	// Verify resulting call-trace segments are non-overlapping and valid.
+	// Verify resulting call-trace segments are non-overlapping and preserve full
+	// coverage over every retired .cti segment.
 	ctSegs := next.CallTraceIndexSegments()
 	sort.Slice(ctSegs, func(i, j int) bool { return ctSegs[i].FromTxNum < ctSegs[j].FromTxNum })
 	for i := 1; i < len(ctSegs); i++ {
@@ -720,11 +748,230 @@ func PublishCallTraceSegments(dir string, newIndexRefs, newRoutingRefs []Segment
 				ctSegs[i-1].FromTxNum, ctSegs[i-1].ToTxNum, ctSegs[i].FromTxNum, ctSegs[i].ToTxNum)
 		}
 	}
+	for _, rIdx := range retiredIndexes {
+		if err := verifyRefsCoverSpan(ctSegs, rIdx.FromTxNum, rIdx.ToTxNum, string(SegmentDatasetCallTraces), SegmentCallTraceIndex); err != nil {
+			return nil, err
+		}
+	}
 
 	if err := publishManifestLockedWithGuard(dir, &next, guard); err != nil {
 		return nil, err
 	}
 	return &next, nil
+}
+
+// PreflightRewindManifest checks that rewinding canonical head to maxBlock
+// will not orphan externalized Ancient V2 receipts (< v2Coverage) or retire
+// cold state-history segments covering blocks already pruned from hot history.
+func (m *Manager) PreflightRewindManifest(maxBlock, v2Coverage uint64) error {
+	return m.PreflightRewindManifestWithTxNum(maxBlock, v2Coverage, 0, false)
+}
+
+// PreflightRewindManifestWithTxNum extends PreflightRewindManifest with exact
+// txNum boundary checking so a compacted cold StateDomainChange segment that
+// straddles maxTxNum is never retired when its lower blocks were already
+// hot-pruned from history/.
+func (m *Manager) PreflightRewindManifestWithTxNum(maxBlock, v2Coverage, maxTxNum uint64, hasMaxTxNum bool) error {
+	if m == nil || m.dir == "" {
+		return nil
+	}
+	manifest := m.Manifest()
+	if manifest == nil {
+		return nil
+	}
+	if v2Coverage > 0 {
+		for _, seg := range manifest.Segments {
+			if seg.normalizedDataset() == SegmentDatasetEventLog && seg.Kind == SegmentEventLog {
+				if seg.FromTxNum < v2Coverage && seg.ToTxNum > maxBlock {
+					return fmt.Errorf("snapshots: cannot rewind to %d because cold EventLog segment [%d,%d] spans frozen V2 coverage %d",
+						maxBlock, seg.FromTxNum, seg.ToTxNum, v2Coverage)
+				}
+			}
+		}
+	}
+	if manifest.Progress != nil {
+		hotPruneBlock := manifest.Progress.HotPruneBlockNum
+		hotPruneTx := manifest.Progress.HotPruneTxNum
+		if hotPruneBlock > maxBlock {
+			return fmt.Errorf("snapshots: cannot rewind to %d below hot-pruned state-history block watermark %d",
+				maxBlock, hotPruneBlock)
+		}
+		if hotPruneTx > 0 {
+			for _, seg := range manifest.Segments {
+				if seg.Kind == SegmentHistory && seg.normalizedDataset() == SegmentDatasetStateDomainChange {
+					if !hasMaxTxNum && seg.FromTxNum <= hotPruneTx && hotPruneBlock > 0 {
+						return fmt.Errorf("snapshots: cannot rewind to %d without target txNum while hot-pruned cold StateDomainChange segment [%d,%d] is active",
+							maxBlock, seg.FromTxNum, seg.ToTxNum)
+					}
+					if hasMaxTxNum && seg.FromTxNum <= hotPruneTx && seg.ToTxNum > maxTxNum {
+						return fmt.Errorf("snapshots: cannot rewind to %d (txNum=%d) because cold StateDomainChange segment [%d,%d] spans hot-pruned history through txNum %d",
+							maxBlock, maxTxNum, seg.FromTxNum, seg.ToTxNum, hotPruneTx)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// RewindManifestAbove retires cold segments extending above maxBlock (and above
+// maxTxNum for txNum-indexed datasets) from manifest.json so post-rewind queries
+// and maintenance passes never serve or trust pre-rewind fork cold segments.
+func (m *Manager) RewindManifestAbove(maxBlock, maxTxNum uint64, hasMaxTxNum bool) error {
+	if m == nil || m.dir == "" {
+		return nil
+	}
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+
+	cur, err := loadProductionManifestReadOnly(m.dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	next := *cloneManifest(cur)
+	existingRetired := make(map[SegmentRef]struct{}, len(next.Retired))
+	for _, ref := range next.Retired {
+		existingRetired[ref] = struct{}{}
+	}
+	appendRetired := func(ref SegmentRef) {
+		if _, dup := existingRetired[ref]; dup {
+			return
+		}
+		existingRetired[ref] = struct{}{}
+		next.Retired = append(next.Retired, ref)
+	}
+
+	isBlockIndexed := func(ref SegmentRef) bool {
+		switch ref.normalizedDataset() {
+		case SegmentDatasetCallTraces,
+			SegmentDatasetBalanceTrace,
+			SegmentDatasetSectionBloom,
+			SegmentDatasetEventLog,
+			SegmentDatasetChainFreezer:
+			return true
+		default:
+			return false
+		}
+	}
+
+	changed := false
+	var kept []SegmentRef
+	retiredStateHistory := false
+	for _, seg := range next.Segments {
+		retire := false
+		if isBlockIndexed(seg) {
+			if seg.ToTxNum > maxBlock {
+				retire = true
+			}
+		} else if hasMaxTxNum {
+			if seg.ToTxNum > maxTxNum {
+				retire = true
+			}
+		} else if next.Progress != nil && next.Progress.HotPruneBlockNum > maxBlock {
+			retire = true
+		}
+		if retire {
+			appendRetired(seg)
+			changed = true
+			if !isBlockIndexed(seg) {
+				retiredStateHistory = true
+			}
+			continue
+		}
+		kept = append(kept, seg)
+	}
+	// If any txNum-indexed state history segment was retired, also retire any
+	// global/sharded routing or latest segments extending above maxTxNum (or all
+	// latest/global-system-routing segments if latest cut > maxTxNum).
+	if retiredStateHistory || (hasMaxTxNum && next.LatestStateTxNum > maxTxNum) {
+		filtered := kept[:0]
+		for _, seg := range kept {
+			if (seg.Kind == SegmentLatest || seg.Kind == SegmentBTree || IsLatestAccessorRef(seg)) &&
+				(!hasMaxTxNum || seg.ToTxNum > maxTxNum || next.LatestStateTxNum > maxTxNum) {
+				appendRetired(seg)
+				changed = true
+				continue
+			}
+			if seg.Kind == SegmentSmallSystemHistoryRouting || seg.Kind == SegmentSystemHistoryRouting {
+				appendRetired(seg)
+				changed = true
+				continue
+			}
+			filtered = append(filtered, seg)
+		}
+		kept = filtered
+		if !hasMaxTxNum || next.LatestStateTxNum > maxTxNum {
+			next.LatestStateTxNum = 0
+		}
+	}
+	next.Segments = kept
+	if hasMaxTxNum && next.VisibleTxEnd > maxTxNum {
+		var maxHistEnd uint64
+		var minHistStart uint64
+		hasHist := false
+		for _, seg := range next.Segments {
+			if seg.Kind == SegmentHistory && seg.normalizedDataset() == SegmentDatasetStateDomainChange {
+				if !hasHist || seg.FromTxNum < minHistStart {
+					minHistStart = seg.FromTxNum
+				}
+				if seg.ToTxNum > maxHistEnd {
+					maxHistEnd = seg.ToTxNum
+				}
+				hasHist = true
+			}
+		}
+		if hasHist {
+			next.VisibleTxStart = minHistStart
+			next.VisibleTxEnd = maxHistEnd
+		} else {
+			next.VisibleTxStart = 0
+			next.VisibleTxEnd = 0
+		}
+		changed = true
+	}
+	if next.Progress != nil {
+		clamped := clampProgressToManifest(next.Progress, &next)
+		if clamped != nil {
+			if clamped.HotPruneBlockNum > maxBlock {
+				clamped.HotPruneBlockNum = maxBlock
+				changed = true
+			}
+			if clamped.StateChangeIndexPruneBlockNum > maxBlock {
+				clamped.StateChangeIndexPruneBlockNum = maxBlock
+				changed = true
+			}
+			if hasMaxTxNum && clamped.HotPruneTxNum > maxTxNum {
+				clamped.HotPruneTxNum = maxTxNum
+				changed = true
+			}
+		}
+		if *clamped != *next.Progress {
+			changed = true
+		}
+		next.Progress = clamped
+	}
+	if !changed {
+		return nil
+	}
+	next.Generation++
+	next.PublishedUnix = time.Now().Unix()
+	guard, err := verifyAndSyncPhysicalSegmentRefsWithGuard(m.dir, next.Segments, nil)
+	if err != nil {
+		return err
+	}
+	if err := publishManifestLockedWithGuard(m.dir, &next, guard); err != nil {
+		return err
+	}
+	if cache := m.getColdRangeCache(); cache != nil {
+		cache.Reset()
+	}
+	if _, err := m.currentManifest(); err != nil {
+		return err
+	}
+	return nil
 }
 
 // ReclaimRetiredCallTracesResult summarizes one inline reclamation pass of

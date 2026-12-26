@@ -24,10 +24,34 @@ func resetMutableState(db ethdb.KeyValueStore, keepMarker bool) error {
 	if db == nil {
 		return errors.New("reset mutable state: nil database")
 	}
-	// Shared packs, their chunks, and both active/retired bucket metadata form
-	// one reference graph. Drop all three atomically before other state resets:
-	// a crash must not leave a live pack whose chunk or retirement fence vanished.
-	// Application format/capability markers are deliberately not downgraded.
+	syncDB := func() error {
+		if syncer, ok := db.(interface{ SyncKeyValue() error }); ok {
+			return syncer.SyncKeyValue()
+		}
+		return nil
+	}
+	if !keepMarker {
+		if err := db.Put(stateCommitmentRestoreMarkerKey, []byte{1}); err != nil {
+			return fmt.Errorf("write reset intent marker: %w", err)
+		}
+		if err := syncDB(); err != nil {
+			return fmt.Errorf("sync reset intent marker: %w", err)
+		}
+	}
+	// Delete chaindata HEAD / commitment singletons and fsync BEFORE touching
+	// history/ reference graphs so a mid-reset power loss never leaves
+	// chaindata/ HEAD pointing at a tip whose history/ changesets were wiped.
+	for _, key := range resetMutableSingletons {
+		if string(key) == string(stateCommitmentRestoreMarkerKey) {
+			continue
+		}
+		if err := db.Delete(key); err != nil {
+			return fmt.Errorf("delete key %q: %w", key, err)
+		}
+	}
+	if err := syncDB(); err != nil {
+		return fmt.Errorf("sync singleton reset: %w", err)
+	}
 	if err := resetMutableHistoryReferences(db); err != nil {
 		return err
 	}
@@ -36,12 +60,12 @@ func resetMutableState(db ethdb.KeyValueStore, keepMarker bool) error {
 			return fmt.Errorf("delete prefix %q: %w", prefix, err)
 		}
 	}
-	for _, key := range resetMutableSingletons {
-		if keepMarker && string(key) == string(stateCommitmentRestoreMarkerKey) {
-			continue
+	if !keepMarker {
+		if err := db.Delete(stateCommitmentRestoreMarkerKey); err != nil {
+			return fmt.Errorf("delete reset intent marker: %w", err)
 		}
-		if err := db.Delete(key); err != nil {
-			return fmt.Errorf("delete key %q: %w", key, err)
+		if err := syncDB(); err != nil {
+			return fmt.Errorf("sync clear reset intent marker: %w", err)
 		}
 	}
 	return nil
@@ -84,6 +108,7 @@ var resetMutablePrefixes = [][]byte{
 	syncStagedBlockPrefix,
 	stateTxRangePrefix,
 	stateChangePostingV4Prefix,
+	stateChangeOwnerSpansPrefix,
 	stateChangeKeyDirectoryPrefix,
 	stateHistoryIndexMetaPrefix,
 	stateCommitmentDomainPrefix,

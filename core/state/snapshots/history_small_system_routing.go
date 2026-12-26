@@ -82,7 +82,7 @@ func smallSystemHistoryRoutingQuery(q StateHistoryQuery) bool {
 	if q.FlatDomain == rawdb.StateFlatDomainAccountLatest || q.FlatDomain == rawdb.StateFlatDomainKVGeneration {
 		return common.IsSystemAccount(q.Owner) || q.Owner.AccountID() == (common.AccountID{})
 	}
-	return q.FlatDomain == rawdb.StateFlatDomainKVLatest && q.Owner == common.SystemAccountAddress && (q.Domain == kvdomains.SystemDynamicProperty || q.Domain == kvdomains.SystemForkVote)
+	return q.FlatDomain == rawdb.StateFlatDomainKVLatest && common.IsSystemAccount(q.Owner) && (q.Domain == kvdomains.SystemDynamicProperty || q.Domain == kvdomains.SystemForkVote)
 }
 
 func smallSystemHistorySourceKeys(ctx context.Context, dir string, h, a SegmentRef) ([]string, error) {

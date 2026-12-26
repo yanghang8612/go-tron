@@ -549,7 +549,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 					}
 				}
 				if options.Progress != nil && time.Since(lastProgress) >= 30*time.Second {
-					options.Progress(V2MigrationProgress{
+					progress := V2MigrationProgress{
 						Stage:   "writing",
 						Table:   kind,
 						Segment: result.Segments + 1,
@@ -558,8 +558,39 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 						Rows:    number - start + 1,
 						Head:    head,
 						Elapsed: time.Since(segmentStarted),
-					})
+					}
+					if writeLocked {
+						f.writeLock.Unlock()
+						writeLocked = false
+					}
+					if v2MigrateLocked {
+						f.v2Migrate.Unlock()
+						v2MigrateLocked = false
+					}
+					if tailLocked {
+						f.tailMutation.Unlock()
+						tailLocked = false
+					}
+					options.Progress(progress)
+					f.tailMutation.Lock()
+					tailLocked = true
+					f.v2Migrate.Lock()
+					v2MigrateLocked = true
+					f.writeLock.Lock()
+					writeLocked = true
 					lastProgress = time.Now()
+					if f.closed.Load() {
+						return nil, errClosed
+					}
+					if err := f.checkRecoveryErr(); err != nil {
+						return nil, err
+					}
+					if err := options.Context.Err(); err != nil {
+						return nil, err
+					}
+					if f.mutationGeneration.Load() != generation || f.hasUnresolvedV2Publication() || !f.canAppendV2DirectLocked(start) {
+						return nil, errV2LayoutChanged
+					}
 				}
 				return data, nil
 			}

@@ -68,10 +68,21 @@ var contractRuntimeSchema = []contractRuntimeField{
 // Unknown trailers remain opaque, exactly as in the native codec. Invalid rows
 // use Unmarshal to preserve its diagnostics; this fallback also preserves the
 // generic decoder's acceptance if its schema gains a field before this reader.
+func clipBorrowedBytes(b []byte) []byte {
+	if b == nil {
+		return nil
+	}
+	return b[:len(b):len(b)]
+}
+
 func ReadContractRuntime(data []byte) (ContractRuntimeFields, error) {
 	var fields [11][]byte
 	if IsNative(data) && validateContractRuntimeMessage(data[len(magic):], contractRuntimeSchema, &fields) {
-		out := ContractRuntimeFields{OriginAddress: fields[0], CodeHash: fields[8], TrxHash: fields[9]}
+		out := ContractRuntimeFields{
+			OriginAddress: clipBorrowedBytes(fields[0]),
+			CodeHash:      clipBorrowedBytes(fields[8]),
+			TrxHash:       clipBorrowedBytes(fields[9]),
+		}
 		if fields[5] != nil {
 			out.ConsumeUserResourcePercent = int64(binary.BigEndian.Uint64(fields[5]))
 		}

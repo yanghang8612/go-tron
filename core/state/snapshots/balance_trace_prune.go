@@ -80,9 +80,43 @@ func pruneHotBalanceTraces(db ethdb.KeyValueStore, dir string, manifest *Manifes
 		return nil, err
 	}
 	result := new(PruneHotBalanceTraceResult)
+	expectedNext := uint64(0)
+	if bounds.hasLastPrunedBlock {
+		expectedNext = bounds.lastPrunedBlock + 1
+	}
 	for _, ref := range balanceTraceRefsAscending(manifest) {
 		if bounds.hasLastPrunedBlock && ref.ToTxNum <= bounds.lastPrunedBlock {
 			continue
+		}
+		if bounds.requireProgressHash && ref.FromTxNum > expectedNext {
+			hasHotGap := false
+			gapEnd := int64(ref.FromTxNum - 1)
+			gapStart := int64(expectedNext)
+			if gapStart <= gapEnd {
+				if err := rawdb.IterateBlockBalanceTraceRows(db, gapStart, gapEnd, func(blockNum int64, _ []byte) (bool, error) {
+					if blockNum >= gapStart && blockNum <= gapEnd {
+						hasHotGap = true
+						return false, nil
+					}
+					return true, nil
+				}); err != nil {
+					return nil, err
+				}
+				if !hasHotGap {
+					if err := rawdb.IterateAccountTraceRows(db, gapStart, gapEnd, func(_ []byte, blockNum int64, _ int64) (bool, error) {
+						if blockNum >= gapStart && blockNum <= gapEnd {
+							hasHotGap = true
+							return false, nil
+						}
+						return true, nil
+					}); err != nil {
+						return nil, err
+					}
+				}
+			}
+			if hasHotGap {
+				break
+			}
 		}
 		if ref.ToTxNum > math.MaxInt64 {
 			return nil, fmt.Errorf("snapshots: balance trace prune range [%d,%d] exceeds int64 block number range", ref.FromTxNum, ref.ToTxNum)
@@ -133,6 +167,9 @@ func pruneHotBalanceTraces(db ethdb.KeyValueStore, dir string, manifest *Manifes
 			}
 		}
 		markBalanceTraceProcessedToBlock(result, ref.ToTxNum, processedHash, hasProcessedHash)
+		if ref.ToTxNum < ^uint64(0) {
+			expectedNext = ref.ToTxNum + 1
+		}
 	}
 	return result, nil
 }

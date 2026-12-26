@@ -137,20 +137,43 @@ func (db *ChainDBReadView) NewIterator(prefix, start []byte) ethdb.Iterator {
 	return db.iteratee.NewIterator(prefix, start)
 }
 
-func (db *ChainDBReadView) HasAncientTransactionIndex(blockNum uint64) bool {
-	if db == nil || db.AncientReader == nil {
+func hasAncientTransactionIndexForReader(anc AncientReader, blockNum uint64) bool {
+	if anc == nil {
 		return false
 	}
-	index, ok := db.AncientReader.(AncientTransactionIndexReader)
-	return ok && blockNum < index.TransactionIndexCoverage()
+	if exact, ok := anc.(interface{ HasTransactionIndexBlock(uint64) bool }); ok {
+		return exact.HasTransactionIndexBlock(blockNum)
+	}
+	index, ok := anc.(AncientTransactionIndexReader)
+	if !ok || blockNum >= index.TransactionIndexCoverage() {
+		return false
+	}
+	if tailReader, hasTail := anc.(interface{ TransactionIndexTail() uint64 }); hasTail {
+		if blockNum < tailReader.TransactionIndexTail() {
+			return false
+		}
+	}
+	if ancTail, hasAncTail := anc.(AncientTailReader); hasAncTail {
+		tail, err := ancTail.Tail()
+		if err != nil || (blockNum > 0 && blockNum < tail) {
+			return false
+		}
+	}
+	return true
+}
+
+func (db *ChainDBReadView) HasAncientTransactionIndex(blockNum uint64) bool {
+	if db == nil {
+		return false
+	}
+	return hasAncientTransactionIndexForReader(db.AncientReader, blockNum)
 }
 
 func (db *ChainDB) HasAncientTransactionIndex(blockNum uint64) bool {
-	if db == nil || db.AncientReader == nil {
+	if db == nil {
 		return false
 	}
-	index, ok := db.AncientReader.(AncientTransactionIndexReader)
-	return ok && blockNum < index.TransactionIndexCoverage()
+	return hasAncientTransactionIndexForReader(db.AncientReader, blockNum)
 }
 
 // ChainIndexReader is an optional cold lookup sidecar. It is defined in rawdb
@@ -298,6 +321,7 @@ func (db *ChainDB) CloneWithKeyValueStore(kv ethdb.KeyValueStore) *ChainDB {
 	view.balanceTrace = db.balanceTrace
 	view.sectionBloom = db.sectionBloom
 	view.eventLog = db.eventLog
+	view.callTraceCold = db.callTraceCold
 	return view
 }
 

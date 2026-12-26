@@ -8,6 +8,7 @@ import (
 	"github.com/tronprotocol/go-tron/common"
 
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 var accountStorageV4Magic = [...]byte{0x47, 0x54, 0x52, 0x43} // "GTRC"
@@ -598,9 +599,26 @@ func UnmarshalAccountStorageCoreV4(data []byte, owner ...common.Address) (*Accou
 		return nil, fmt.Errorf("account storage-v4 has %d trailing bytes", len(data)-d.off)
 	}
 	if len(unknown) != 0 {
+		if err := validateProtoUnknownWire(unknown); err != nil {
+			return nil, fmt.Errorf("account storage-v4 invalid unknown protobuf fields: %w", err)
+		}
 		pb.ProtoReflect().SetUnknown(unknown)
 	}
 	return &decoded.account, nil
+}
+
+func validateProtoUnknownWire(raw []byte) error {
+	for len(raw) > 0 {
+		num, _, n := protowire.ConsumeField(raw)
+		if n < 0 {
+			return protowire.ParseError(n)
+		}
+		if !num.IsValid() {
+			return errors.New("invalid field number")
+		}
+		raw = raw[n:]
+	}
+	return nil
 }
 
 func validateAccountStorageOwnerFlag(version byte, fields uint32) error {

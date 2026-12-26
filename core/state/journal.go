@@ -269,6 +269,20 @@ func (e witnessChange) revert(_ map[tcommon.Address]*stateObject, witnesses map[
 	}
 }
 
+type witnessDirtyClearChange struct {
+	prev []tcommon.Address
+}
+
+func (e witnessDirtyClearChange) revert(_ map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
+}
+
+type shieldedBestChange struct {
+	prev shieldedBestCache
+}
+
+func (e shieldedBestChange) revert(_ map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
+}
+
 // storageChange records a single storage slot change for revert.
 type storageChange struct {
 	address                tcommon.Address
@@ -592,10 +606,13 @@ func (e *kvChange) release() {
 	*e = kvChange{}
 }
 
-func (e kvChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
+func (e kvChange) revert(stateObjects map[tcommon.Address]*stateObject, witnesses map[tcommon.Address]*types.Witness) {
 	obj := stateObjects[e.address]
 	if obj == nil {
 		if !e.hadEntry || e.prevEntry.deleted {
+			if domain, _, ok := splitKVCompositeKeyView([]byte(e.mapKey)); ok && domain == kvdomains.WitnessCapsule {
+				delete(witnesses, e.address)
+			}
 			return
 		}
 		obj = newRestoredLocalStateObject(e.address)
@@ -608,7 +625,38 @@ func (e kvChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tc
 		obj.deleteKVDirty(e.mapKey)
 	}
 	if domain, key, ok := splitKVCompositeKeyView([]byte(e.mapKey)); ok {
+		if domain == kvdomains.WitnessCapsule {
+			delete(witnesses, e.address)
+		}
 		invalidateAccountKVMaterializationForKey(obj, domain, key)
+		clearSplitDomainProtoOnRevert(obj, domain)
+	}
+}
+
+func clearSplitDomainProtoOnRevert(obj *stateObject, domain kvdomains.KVDomain) {
+	if obj == nil || obj.account == nil {
+		return
+	}
+	pb := obj.account.Proto()
+	switch domain {
+	case kvdomains.AccountPermissionAux:
+		clearAccountPermissionProto(pb)
+	case kvdomains.AccountVotesAux:
+		clearAccountVotesProto(pb)
+	case kvdomains.AccountFrozenV2Aux, kvdomains.AccountUnfrozenV2Aux:
+		clearAccountStakeV2Proto(pb)
+	case kvdomains.AccountFrozenSupplyAux:
+		clearAccountFrozenSupplyProto(pb)
+	case kvdomains.AccountResourceAux:
+		clearAccountResourceProto(pb)
+	case kvdomains.AccountFrozenBandwidthAux:
+		pb.Frozen = nil
+	case kvdomains.AccountTronPowerAux:
+		pb.TronPower = nil
+	case kvdomains.AccountAsset, kvdomains.AccountAssetV2,
+		kvdomains.AccountFreeAssetNetUsage, kvdomains.AccountFreeAssetNetUsageV2,
+		kvdomains.AccountAssetOperationTime, kvdomains.AccountAssetOperationTimeV2:
+		clearAccountAuxProto(pb)
 	}
 }
 
@@ -616,25 +664,25 @@ func (e kvChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tc
 // snapshots the prior root, generation, AND the dirty overlay, because the
 // reset clears the overlay and the post-reset overlay belongs to a new generation.
 type kvResetChange struct {
-	address                 tcommon.Address
-	prevRoot                tcommon.Hash
-	prevGeneration          uint64
-	prevGenerationExists    bool
-	prevGenerationDirty     bool
-	historyPrevGen          uint64
-	historyPrevGenExists    bool
-	hasHistoryPrevGen       bool
-	fromAccountCreate       bool
-	prevDirty               map[string]kvEntry
-	prevKVDirtyLiveCount    int
-	prevContractMeta        *contractpb.SmartContract
-	prevContractMetaEncoded []byte
-	prevContractMetaDirty   bool
-	prevStorage             map[tcommon.Hash]storageSlot
-	prevStorageHighWater    int
-	prevDirtyStorage        map[tcommon.Hash]storageOrigin
-	prevDirtyStorageHighWater  int
-	resetAtFinalizeEpoch       uint64
+	address                   tcommon.Address
+	prevRoot                  tcommon.Hash
+	prevGeneration            uint64
+	prevGenerationExists      bool
+	prevGenerationDirty       bool
+	historyPrevGen            uint64
+	historyPrevGenExists      bool
+	hasHistoryPrevGen         bool
+	fromAccountCreate         bool
+	prevDirty                 map[string]kvEntry
+	prevKVDirtyLiveCount      int
+	prevContractMeta          *contractpb.SmartContract
+	prevContractMetaEncoded   []byte
+	prevContractMetaDirty     bool
+	prevStorage               map[tcommon.Hash]storageSlot
+	prevStorageHighWater      int
+	prevDirtyStorage          map[tcommon.Hash]storageOrigin
+	prevDirtyStorageHighWater int
+	resetAtFinalizeEpoch      uint64
 }
 
 func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
@@ -757,14 +805,49 @@ func (e transientStorageChange) revert(_ map[tcommon.Address]*stateObject, _ map
 // the *DynamicProperties target by reference (the revert signature only exposes
 // stateObjects/witnesses) and applies the inverse through the non-journaled
 // applyResourceWeight, so reverting does not itself re-journal.
+func resourceWeightDPKey(resource corepb.ResourceCode) (string, bool) {
+	switch resource {
+	case corepb.ResourceCode_BANDWIDTH:
+		return "total_net_weight", true
+	case corepb.ResourceCode_ENERGY:
+		return "total_energy_weight", true
+	case corepb.ResourceCode_TRON_POWER:
+		return "total_tron_power_weight", true
+	default:
+		return "", false
+	}
+}
+
 type resourceWeightChange struct {
-	dp       *DynamicProperties
-	resource corepb.ResourceCode
-	delta    int64
+	dp        *DynamicProperties
+	key       string
+	prevValue int64
+	existed   bool
+	dirty     bool
 }
 
 func (e resourceWeightChange) revert(_ map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
-	applyResourceWeight(e.dp, e.resource, -e.delta)
+	if e.dp == nil || e.key == "" {
+		return
+	}
+	if e.existed {
+		if e.dp.props == nil {
+			e.dp.props = make(map[string]int64)
+		}
+		e.dp.props[e.key] = e.prevValue
+		e.dp.syncIntSlot(e.key, e.prevValue)
+	} else {
+		delete(e.dp.props, e.key)
+		e.dp.syncIntSlot(e.key, 0)
+	}
+	if e.dirty {
+		if e.dp.dirty == nil {
+			e.dp.dirty = make(map[string]struct{})
+		}
+		e.dp.dirty[e.key] = struct{}{}
+	} else {
+		delete(e.dp.dirty, e.key)
+	}
 }
 
 // journal tracks state changes for snapshot/revert.
@@ -1180,6 +1263,12 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 					s.storagePreimages[idx].terminalDeleteRollbackOnly = false
 				}
 			}
+		case witnessDirtyClearChange:
+			for _, wAddr := range e.prev {
+				s.dirtyWitnesses[wAddr] = struct{}{}
+			}
+		case shieldedBestChange:
+			s.shieldedBest = e.prev
 		case selfDestructChange:
 			for _, idx := range e.promoteRollbackPreimages {
 				if idx >= 0 && idx < len(s.storagePreimages) {

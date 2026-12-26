@@ -103,6 +103,17 @@ type decodedTransactionRetStorage struct {
 	expectedLogCount uint64
 }
 
+// DecodeStoredTransactionRetPayload unwraps a canonical TransactionRet payload
+// from either raw protobuf storage or an externalized Ancient V2 ("gtrcpt01")
+// envelope after verifying its CRC32C header and payload checksums.
+func DecodeStoredTransactionRetPayload(data []byte) (payload []byte, externalLogs bool, expectedLogCount uint64, err error) {
+	dec, err := decodeTransactionRetStorage(data)
+	if err != nil {
+		return nil, false, 0, err
+	}
+	return dec.payload, dec.externalLogs, dec.expectedLogCount, nil
+}
+
 func decodeTransactionRetStorage(data []byte) (decodedTransactionRetStorage, error) {
 	if !bytes.HasPrefix(data, []byte(transactionRetEnvelopeMagic)) {
 		return decodedTransactionRetStorage{payload: data}, nil

@@ -4490,6 +4490,9 @@ func installImmutableSnapshotFileWithAuth(dir, relPath, srcTmp string, size uint
 				if fpStable {
 					recordVerifiedSnapshotFileFingerprint(canonRoot, normRel, existingSize, existingChecksum, existingFP, true)
 				}
+				if err := syncExistingSnapshotFile(physPath, normRel); err != nil {
+					return immutableInstallOutcome{}, err
+				}
 				recordReusedOutputOwnership(canonRoot, physPath, ownerScope, normRel)
 				if ownerScope != nil {
 					ownerScope.EnsurePinnedWithIdentity(normRel, existingSize, existingChecksum)
@@ -4634,6 +4637,9 @@ func installImmutableSnapshotFileWithAuth(dir, relPath, srcTmp string, size uint
 				if fpStable {
 					recordVerifiedSnapshotFileFingerprint(canonRoot, normRel, existingSize, existingChecksum, existingFP, true)
 				}
+				if err := syncExistingSnapshotFile(physPath, normRel); err != nil {
+					return immutableInstallOutcome{}, err
+				}
 				recordReusedOutputOwnership(canonRoot, physPath, ownerScope, normRel)
 				if ownerScope != nil {
 					ownerScope.EnsurePinnedWithIdentity(normRel, existingSize, existingChecksum)
@@ -4748,6 +4754,26 @@ func checkImmutableDestinationAvailable(dir, relPath string, size uint64, checks
 	return checkImmutableDestinationAvailableWithExpectedPhys(dir, relPath, size, checksum, ownerScope, "")
 }
 
+func syncExistingSnapshotFile(physPath, normRel string) error {
+	f, err := os.OpenFile(physPath, os.O_RDWR, 0)
+	if err != nil {
+		var roErr error
+		f, roErr = os.Open(physPath)
+		if roErr != nil {
+			return fmt.Errorf("snapshots: open reused snapshot file %q for sync: %w", normRel, err)
+		}
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil && !errors.Is(syncErr, os.ErrInvalid) {
+		return fmt.Errorf("snapshots: sync reused snapshot file %q: %w", normRel, syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("snapshots: close reused snapshot file %q: %w", normRel, closeErr)
+	}
+	return nil
+}
+
 func checkImmutableDestinationAvailableWithExpectedPhys(dir, relPath string, size uint64, checksum string, ownerScope *pendingOutputScope, expectedPhys string) (alreadyPresent bool, err error) {
 	if dir == "" || relPath == "" {
 		return false, errors.New("snapshots: empty snapshot destination")
@@ -4801,6 +4827,9 @@ func checkImmutableDestinationAvailableWithExpectedPhys(dir, relPath string, siz
 		if checksum != "" && sizeMatches && strings.EqualFold(existingChecksum, checksum) {
 			if fpStable {
 				recordVerifiedSnapshotFileFingerprint(canonRoot, normRel, existingSize, existingChecksum, existingFP, true)
+			}
+			if err := syncExistingSnapshotFile(physPath, normRel); err != nil {
+				return false, err
 			}
 			recordReusedOutputOwnership(canonRoot, physPath, ownerScope, normRel)
 			if ownerScope != nil {

@@ -154,6 +154,7 @@ type TransactionIndexBuildResult struct {
 // slices across compacted runs. Bucket payloads are checksummed and read on
 // demand from the file.
 type TransactionIndexRun struct {
+	mu              sync.RWMutex
 	path            string
 	version         uint32
 	file            *os.File
@@ -478,7 +479,12 @@ func OpenTransactionIndexRun(path string) (*TransactionIndexRun, error) {
 }
 
 func (r *TransactionIndexRun) Close() error {
-	if r == nil || r.file == nil {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.file == nil {
 		return nil
 	}
 	var unmapErr error
@@ -487,6 +493,7 @@ func (r *TransactionIndexRun) Close() error {
 		r.mmapData = nil
 	}
 	closeErr := r.file.Close()
+	r.file = nil
 	return errors.Join(unmapErr, closeErr)
 }
 
@@ -555,7 +562,12 @@ func (r *TransactionIndexRun) CoversBlock(number uint64) bool {
 // requested transaction hash. Callers must verify each candidate against the
 // complete hash in the canonical block body before treating it as a hit.
 func (r *TransactionIndexRun) Candidates(hash [32]byte) ([]uint64, error) {
-	if r == nil || r.file == nil {
+	if r == nil {
+		return nil, errors.New("transaction index: closed reader")
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.file == nil {
 		return nil, errors.New("transaction index: closed reader")
 	}
 	prefix, suffix := transactionIndexV4PrefixSuffix(hash, r.prefixBits)
@@ -585,7 +597,12 @@ func (r *TransactionIndexRun) Verify() error {
 // VerifyContext reads and checksums every non-empty bucket while allowing
 // online maintenance to yield promptly when historical sync starts.
 func (r *TransactionIndexRun) VerifyContext(ctx context.Context) error {
-	if r == nil || r.file == nil {
+	if r == nil {
+		return errors.New("transaction index: closed reader")
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.file == nil {
 		return errors.New("transaction index: closed reader")
 	}
 	if ctx == nil {
@@ -748,6 +765,11 @@ func checkedMul(a, b uint64) (uint64, bool) {
 
 // readBucket exposes canonical 64-bit locations to merge/verification callers.
 func (r *TransactionIndexRun) readBucket(prefix uint32) ([]byte, []byte, error) {
+	if r == nil {
+		return nil, nil, errors.New("transaction index: closed reader")
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	start, end, err := r.bucketBounds(prefix)
 	if err != nil || start == end {
 		return nil, nil, err

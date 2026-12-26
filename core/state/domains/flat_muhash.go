@@ -3,6 +3,7 @@ package domains
 import (
 	"errors"
 
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -14,6 +15,9 @@ import (
 func (s *FlatStore) mutateMuHash(owner common.Address, domain kvdomains.KVDomain, key, value []byte, kind MutationKind) error {
 	if err := validateDomain(domain); err != nil {
 		return err
+	}
+	if _, ok := s.db.(ethdb.Batcher); !ok {
+		return errors.New("standalone commitment mutation requires an atomic ethdb.Batcher store")
 	}
 	if err := rawdb.InitializeStateCommitment(s.db); err != nil {
 		return err

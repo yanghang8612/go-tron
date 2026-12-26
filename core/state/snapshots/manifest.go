@@ -626,7 +626,10 @@ func writeManifestBytesWithSyncAndGuard(dir string, data []byte, syncDir func(st
 	if err := guard.revalidate(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, filepath.Join(targetDir, ManifestFile)); err != nil {
+	renameTarget := filepath.Join(targetDir, ManifestFile)
+	syncSeq := beginManifestDirPendingSync(targetDir)
+	if err := os.Rename(tmpName, renameTarget); err != nil {
+		abortManifestDirPendingSync(targetDir, syncSeq)
 		return err
 	}
 	bumpProductionManifestWriteEpoch()
@@ -634,14 +637,92 @@ func writeManifestBytesWithSyncAndGuard(dir string, data []byte, syncDir func(st
 	// The manifest is the publication boundary for cold coverage. Persist the
 	// directory entry after the atomic rename before a caller may use that
 	// coverage to delete duplicate hot rows.
-	if hook := testWriteManifestPostRenameSyncHook; hook != nil {
-		if err := hook(targetDir); err != nil {
-			return &manifestPostRenameSyncError{err: err}
-		}
-	} else if err := syncDir(targetDir); err != nil {
+	if err := runManifestPostRenameDirSync(targetDir, syncDir); err != nil {
 		return &manifestPostRenameSyncError{err: err}
 	}
+	completeManifestDirPendingSync(targetDir, syncSeq)
 	return nil
+}
+
+var (
+	pendingManifestSyncMu     sync.Mutex
+	pendingManifestSyncLatest = make(map[string]uint64)
+	pendingManifestSyncedSeq  = make(map[string]uint64)
+)
+
+func runManifestPostRenameDirSync(targetDir string, syncDir func(string) error) error {
+	if hook := testWriteManifestPostRenameSyncHook; hook != nil {
+		return hook(targetDir)
+	}
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
+	}
+	return syncDir(targetDir)
+}
+
+func beginManifestDirPendingSync(targetDir string) uint64 {
+	key := canonicalSnapshotPath(targetDir)
+	pendingManifestSyncMu.Lock()
+	defer pendingManifestSyncMu.Unlock()
+	seq := pendingManifestSyncLatest[key] + 1
+	pendingManifestSyncLatest[key] = seq
+	return seq
+}
+
+func abortManifestDirPendingSync(targetDir string, seq uint64) {
+	key := canonicalSnapshotPath(targetDir)
+	pendingManifestSyncMu.Lock()
+	defer pendingManifestSyncMu.Unlock()
+	if pendingManifestSyncLatest[key] == seq && pendingManifestSyncedSeq[key] == seq-1 {
+		if seq == 1 {
+			delete(pendingManifestSyncLatest, key)
+			delete(pendingManifestSyncedSeq, key)
+		} else {
+			pendingManifestSyncLatest[key] = seq - 1
+		}
+	}
+}
+
+func completeManifestDirPendingSync(targetDir string, seq uint64) {
+	key := canonicalSnapshotPath(targetDir)
+	pendingManifestSyncMu.Lock()
+	defer pendingManifestSyncMu.Unlock()
+	if seq > pendingManifestSyncedSeq[key] {
+		pendingManifestSyncedSeq[key] = seq
+	}
+	if pendingManifestSyncedSeq[key] >= pendingManifestSyncLatest[key] {
+		delete(pendingManifestSyncLatest, key)
+		delete(pendingManifestSyncedSeq, key)
+	}
+}
+
+// EnsureManifestDirSynced guarantees that any prior or concurrent in-process
+// manifest.json rename in dir has durably synced its parent directory entry
+// before destructive hot-history or state-code pruning relies on it.
+func EnsureManifestDirSynced(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	targetDir := canonicalSnapshotPath(dir)
+	pendingManifestSyncMu.Lock()
+	latest := pendingManifestSyncLatest[targetDir]
+	synced := pendingManifestSyncedSeq[targetDir]
+	pendingManifestSyncMu.Unlock()
+	if latest <= synced {
+		return nil
+	}
+	if err := runManifestPostRenameDirSync(targetDir, syncSnapshotoutputDirFn()); err != nil {
+		return &manifestPostRenameSyncError{err: err}
+	}
+	completeManifestDirPendingSync(targetDir, latest)
+	return nil
+}
+
+func syncSnapshotoutputDirFn() func(string) error {
+	if hook := syncSnapshotOutputDirHook; hook != nil {
+		return hook
+	}
+	return syncSnapshotDir
 }
 
 func (m *Manifest) Validate() error {

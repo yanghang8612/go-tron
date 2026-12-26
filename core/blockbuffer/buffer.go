@@ -1057,6 +1057,65 @@ func (b *Buffer) NewReadSnapshotThroughDynamic(resolveMaxBlock func() (uint64, b
 	return &ReadSnapshot{view: bounded, base: base, cacheVersion: cacheVersion}, maxBlock, nil
 }
 
+type baseReaderIteratee interface {
+	ethdb.KeyValueReader
+	ethdb.Iteratee
+}
+
+type noopCloseBaseSnapshot struct {
+	baseReaderIteratee
+}
+
+func (noopCloseBaseSnapshot) Close() error { return nil }
+
+// NewCommittedReadViewThroughDynamic captures a consistent read view over
+// durable base + immutable committed buffer layers <= maxBlock (always
+// excluding any active in-flight write layer). On MVCC-capable stores (Pebble)
+// it pins a true base snapshot; on non-MVCC stores (e.g. in-memory test DBs)
+// it reads the thread-safe base directly without touching active inflight layers.
+func (b *Buffer) NewCommittedReadViewThroughDynamic(resolveMaxBlock func() (uint64, bool)) (*ReadSnapshot, uint64, error) {
+	if b == nil || b.base == nil {
+		return nil, 0, ErrReadSnapshotUnsupported
+	}
+	if snap, maxBlk, err := b.NewReadSnapshotThroughDynamic(resolveMaxBlock); !errors.Is(err, ErrReadSnapshotUnsupported) {
+		return snap, maxBlk, err
+	}
+	ri, ok := b.base.(baseReaderIteratee)
+	if !ok {
+		return nil, 0, ErrReadSnapshotUnsupported
+	}
+	b.flushMu.Lock()
+	b.mu.RLock()
+	maxBlock, ok := resolveMaxBlock()
+	if !ok {
+		b.mu.RUnlock()
+		b.flushMu.Unlock()
+		return nil, 0, errors.New("blockbuffer: archive head is unavailable")
+	}
+	view := b.readView.Load()
+	bounded := &bufferReadView{baseReadCache: b.baseReadCache}
+	if view == nil {
+		view = &bufferReadView{baseReadCache: b.baseReadCache}
+		view.layers = append(view.layers, b.layers...)
+	}
+	for _, l := range view.layers {
+		if l != nil && l.number <= maxBlock {
+			bounded.layers = append(bounded.layers, l)
+		}
+	}
+	var cacheVersion uint64
+	if bounded.baseReadCache != nil {
+		cacheVersion = bounded.baseReadCache.version.Load()
+	}
+	b.mu.RUnlock()
+	b.flushMu.Unlock()
+	return &ReadSnapshot{
+		view:         bounded,
+		base:         noopCloseBaseSnapshot{baseReaderIteratee: ri},
+		cacheVersion: cacheVersion,
+	}, maxBlock, nil
+}
+
 func (b *Buffer) newReadSnapshot(maxBlock *uint64) (*ReadSnapshot, error) {
 	return b.captureReadSnapshot(maxBlock, false, false)
 }
@@ -1970,8 +2029,7 @@ func (b *bufferBatch) Write() error {
 	b.parent.mu.RLock()
 	defer b.parent.mu.RUnlock()
 	for i := b.head; i < len(b.ops); i++ {
-		op := &b.ops[i]
-		target := op.target
+		target := b.ops[i].target
 		if target == nil {
 			target = b.parent.newestInflightLocked()
 		}
@@ -1980,6 +2038,13 @@ func (b *bufferBatch) Write() error {
 		}
 		if !b.parent.layerPendingLocked(target) {
 			return errors.New("blockbuffer: batch target layer is no longer pending")
+		}
+	}
+	for i := b.head; i < len(b.ops); i++ {
+		op := &b.ops[i]
+		target := op.target
+		if target == nil {
+			target = b.parent.newestInflightLocked()
 		}
 		applyBatchOpToLayer(target, op)
 	}
@@ -3337,16 +3402,33 @@ func viewBaseIntoCache(base ethdb.KeyValueReader, cache *baseReadCache, key []by
 			}
 			return true, err
 		}
-		// Preserve the commitment accessor's established missing-row contract:
-		// backends report absence as an error, while callers receive found=false.
-		if isKeyNotFound(base, err) && cache != nil {
-			cache.setMissingIfEpoch(key, epoch)
+		if isKeyNotFound(base, err) {
+			if cache != nil {
+				cache.setMissingIfEpoch(key, epoch)
+			}
+			return false, nil
+		}
+		if err != nil {
+			exists, hasErr := base.Has(key)
+			if hasErr != nil {
+				return false, fmt.Errorf("blockbuffer: verify view failure: %w", hasErr)
+			}
+			if !exists {
+				if cache != nil {
+					cache.setMissingIfEpoch(key, epoch)
+				}
+				return false, nil
+			}
+			return false, err
 		}
 		return false, nil
 	}
-	value, err := base.Get(key)
+	value, present, err := readBaseWithPresence(base, key)
 	if err != nil {
-		if isKeyNotFound(base, err) && cache != nil {
+		return false, err
+	}
+	if !present {
+		if cache != nil {
 			cache.setMissingIfEpoch(key, epoch)
 		}
 		return false, nil
@@ -3354,7 +3436,8 @@ func viewBaseIntoCache(base ethdb.KeyValueReader, cache *baseReadCache, key []by
 	if cache != nil {
 		cache.storeIfEpoch(key, value, epoch)
 	}
-	return true, fn(value, true)
+	owned, ok := base.(pointread.OwnedKeyValueReader)
+	return true, fn(value, ok && owned.GetReturnsOwnedBytes())
 }
 
 // Has reports whether key exists, honoring tombstones. Safe to call

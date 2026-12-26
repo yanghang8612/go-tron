@@ -141,10 +141,23 @@ func DeleteZKProof(db ethdb.KeyValueWriter, txID []byte) error {
 	return db.Delete(zkProofKey(txID))
 }
 
+func validIncrMerkleRoot(root []byte) error {
+	if len(root) == 0 {
+		return fmt.Errorf("rawdb: empty incremental merkle tree root")
+	}
+	if bytes.Equal(root, []byte("LAST_TREE")) || bytes.Equal(root, []byte("CURRENT_TREE")) {
+		return fmt.Errorf("rawdb: incremental merkle tree root collides with reserved sentinel %q", string(root))
+	}
+	return nil
+}
+
 // WriteIncrMerkleTree stores the IncrementalMerkleTree state keyed by the
 // 32-byte commitment-tree root (anchor). Mirrors java-tron
 // IncrementalMerkleTreeStore.put.
 func WriteIncrMerkleTree(db ethdb.KeyValueWriter, root []byte, tree *shieldpb.IncrementalMerkleTree) error {
+	if err := validIncrMerkleRoot(root); err != nil {
+		return err
+	}
 	data, err := proto.Marshal(tree)
 	if err != nil {
 		return err
@@ -156,6 +169,9 @@ func WriteIncrMerkleTree(db ethdb.KeyValueWriter, root []byte, tree *shieldpb.In
 // commitment-tree root (anchor), or nil if absent. Mirrors java-tron
 // IncrementalMerkleTreeStore.get.
 func ReadIncrMerkleTree(db ethdb.KeyValueReader, root []byte) *shieldpb.IncrementalMerkleTree {
+	if validIncrMerkleRoot(root) != nil {
+		return nil
+	}
 	data, err := db.Get(incrMerkleTreeKey(root))
 	if err != nil || len(data) == 0 {
 		return nil
@@ -172,6 +188,9 @@ func ReadIncrMerkleTree(db ethdb.KeyValueReader, root []byte) *shieldpb.Incremen
 // payload is a valid empty IncrementalMerkleTree proto and returns a non-nil
 // zero-value tree with ok=true.
 func ReadIncrMerkleTreeStrict(db ethdb.KeyValueReader, root []byte) (*shieldpb.IncrementalMerkleTree, bool, error) {
+	if err := validIncrMerkleRoot(root); err != nil {
+		return nil, false, err
+	}
 	data, ok, err := readPresentValue(db, incrMerkleTreeKey(root), fmt.Sprintf("incremental merkle tree %x", root))
 	if err != nil || !ok {
 		return nil, ok, err
@@ -185,18 +204,27 @@ func ReadIncrMerkleTreeStrict(db ethdb.KeyValueReader, root []byte) (*shieldpb.I
 
 // HasIncrMerkleTree reports whether a tree state is stored for root.
 func HasIncrMerkleTree(db ethdb.KeyValueReader, root []byte) bool {
-	ok, _ := db.Has(incrMerkleTreeKey(root))
-	return ok
+	if validIncrMerkleRoot(root) != nil {
+		return false
+	}
+	ok, err := db.Has(incrMerkleTreeKey(root))
+	return err == nil && ok
 }
 
 // HasIncrMerkleTreeStrict reports whether a tree state is stored for root and
 // surfaces storage errors.
 func HasIncrMerkleTreeStrict(db ethdb.KeyValueReader, root []byte) (bool, error) {
+	if err := validIncrMerkleRoot(root); err != nil {
+		return false, err
+	}
 	return readKeyPresence(db, incrMerkleTreeKey(root), fmt.Sprintf("incremental merkle tree %x", root))
 }
 
 // DeleteIncrMerkleTree removes the tree state for root (state rollback).
 func DeleteIncrMerkleTree(db ethdb.KeyValueWriter, root []byte) error {
+	if err := validIncrMerkleRoot(root); err != nil {
+		return err
+	}
 	return db.Delete(incrMerkleTreeKey(root))
 }
 

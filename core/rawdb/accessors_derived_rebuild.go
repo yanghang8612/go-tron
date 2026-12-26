@@ -221,13 +221,21 @@ func (c *CollectedTransactionLookup) Close() error {
 }
 
 func (c *CollectedTransactionLookup) LoadInterruptible(writer ethdb.KeyValueWriter, interrupted func() bool) error {
+	return c.LoadInterruptibleFiltered(writer, nil, interrupted)
+}
+
+func (c *CollectedTransactionLookup) LoadInterruptibleFiltered(writer ethdb.KeyValueWriter, skipBlock func(blockNum uint64) bool, interrupted func() bool) error {
 	if c == nil || c.collector == nil || c.Result == nil {
 		return errors.New("rawdb: nil collected transaction lookup")
 	}
 	if writer == nil {
 		return errors.New("rawdb: nil transaction lookup writer")
 	}
-	stats, err := c.collector.LoadInterruptible(writer, interrupted)
+	target := writer
+	if skipBlock != nil {
+		target = &filteredTxLookupWriter{base: writer, skipBlock: skipBlock}
+	}
+	stats, err := c.collector.LoadInterruptible(target, interrupted)
 	if err != nil {
 		if errors.Is(err, etl.ErrLoadInterrupted) {
 			return ErrTransactionLookupRebuildInterrupted
@@ -236,6 +244,63 @@ func (c *CollectedTransactionLookup) LoadInterruptible(writer ethdb.KeyValueWrit
 	}
 	c.Result.ETL = stats
 	return nil
+}
+
+type filteredTxLookupWriter struct {
+	base      ethdb.KeyValueWriter
+	skipBlock func(uint64) bool
+}
+
+func (w *filteredTxLookupWriter) shouldSkip(value []byte) bool {
+	if w.skipBlock == nil || len(value) != 8 {
+		return false
+	}
+	loc := binary.BigEndian.Uint64(value)
+	return w.skipBlock(transactionIndexLocationBlock(loc))
+}
+
+func (w *filteredTxLookupWriter) Put(key, value []byte) error {
+	if w.shouldSkip(value) {
+		return nil
+	}
+	return w.base.Put(key, value)
+}
+
+func (w *filteredTxLookupWriter) Delete(key []byte) error {
+	return w.base.Delete(key)
+}
+
+func (w *filteredTxLookupWriter) NewBatch() ethdb.Batch {
+	if batcher, ok := w.base.(ethdb.Batcher); ok {
+		return &filteredTxLookupBatch{Batch: batcher.NewBatch(), skipBlock: w.skipBlock}
+	}
+	return nil
+}
+
+func (w *filteredTxLookupWriter) NewBatchWithSize(size int) ethdb.Batch {
+	if batcher, ok := w.base.(ethdb.Batcher); ok {
+		return &filteredTxLookupBatch{Batch: batcher.NewBatchWithSize(size), skipBlock: w.skipBlock}
+	}
+	return nil
+}
+
+type filteredTxLookupBatch struct {
+	ethdb.Batch
+	skipBlock func(uint64) bool
+}
+
+func (b *filteredTxLookupBatch) Put(key, value []byte) error {
+	if b.skipBlock != nil && len(value) == 8 {
+		loc := binary.BigEndian.Uint64(value)
+		if b.skipBlock(transactionIndexLocationBlock(loc)) {
+			return nil
+		}
+	}
+	return b.Batch.Put(key, value)
+}
+
+func (b *filteredTxLookupBatch) Replay(w ethdb.KeyValueWriter) error {
+	return b.Batch.Replay(w)
 }
 
 // RebuildTransactionLookupFromBlocks rebuilds only tx-hash to block-number
@@ -1001,7 +1066,14 @@ func sectionBloomBitsFromTransactionInfos(infos []*corepb.TransactionInfo) ([]ui
 				continue
 			}
 			logs++
-			add(log.GetAddress())
+			rawAddr := log.GetAddress()
+			var addr20 [common.AccountIDLength]byte
+			if len(rawAddr) >= common.AccountIDLength {
+				copy(addr20[:], rawAddr[len(rawAddr)-common.AccountIDLength:])
+			} else if len(rawAddr) > 0 {
+				copy(addr20[common.AccountIDLength-len(rawAddr):], rawAddr)
+			}
+			add(addr20[:])
 			for _, topic := range log.GetTopics() {
 				add(topic)
 			}

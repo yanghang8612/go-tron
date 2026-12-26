@@ -183,8 +183,12 @@ func (s *StateDB) AddCycleRewardFinal(cycle int64, addr []byte, delta int64) err
 	}
 	if s.cycleRewardSink != nil {
 		handled, err := s.cycleRewardSink.AddCycleReward(cycle, tcommon.BytesToAddress(addr), delta)
-		if err != nil || handled {
+		if err != nil {
+			s.recordStateError("add cycle reward sink", err)
 			return err
+		}
+		if handled {
+			return nil
 		}
 	}
 	key := rawdb.CycleRewardStateKey(cycle, addr)
@@ -194,9 +198,14 @@ func (s *StateDB) AddCycleRewardFinal(cycle int64, addr []byte, delta int64) err
 	}
 	current, err := decodeCycleReward(raw, exists)
 	if err != nil {
+		s.recordStateError("decode cycle reward", err)
 		return err
 	}
-	return s.writeCycleRewardFinalWithPrev(key, raw, exists, current+delta)
+	if err := s.writeCycleRewardFinalWithPrev(key, raw, exists, current+delta); err != nil {
+		s.recordStateError("write cycle reward", err)
+		return err
+	}
+	return nil
 }
 
 func (s *StateDB) AddCycleRewards(cycle int64, deltas map[tcommon.Address]int64) error {
@@ -216,8 +225,12 @@ func (s *StateDB) addCycleRewards(cycle int64, deltas map[tcommon.Address]int64,
 	}
 	if final && s.cycleRewardSink != nil {
 		handled, err := s.cycleRewardSink.AddCycleRewards(cycle, deltas)
-		if err != nil || handled {
+		if err != nil {
+			s.recordStateError("add cycle rewards sink", err)
 			return err
+		}
+		if handled {
+			return nil
 		}
 	}
 	addrs := make([]tcommon.Address, 0, len(deltas))

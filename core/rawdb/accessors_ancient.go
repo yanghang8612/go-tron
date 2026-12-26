@@ -201,14 +201,105 @@ func (r fallbackAncientReader) TransactionIndexCandidatesSince(hash [32]byte, mi
 	return out, nil
 }
 
-func (r fallbackAncientReader) TransactionIndexCoverage() uint64 {
-	var coverage uint64
+func (r fallbackAncientReader) HasTransactionIndexBlock(blockNum uint64) bool {
 	for _, reader := range r.readers {
-		if indexed, ok := reader.(AncientTransactionIndexReader); ok && indexed.TransactionIndexCoverage() > coverage {
-			coverage = indexed.TransactionIndexCoverage()
+		indexed, ok := reader.(AncientTransactionIndexReader)
+		if !ok {
+			continue
+		}
+		if blockNum >= indexed.TransactionIndexCoverage() {
+			continue
+		}
+		if tailer, hasTail := reader.(interface{ TransactionIndexTail() uint64 }); hasTail {
+			if blockNum < tailer.TransactionIndexTail() {
+				continue
+			}
+		} else if ancTail, hasAncTail := reader.(AncientTailReader); hasAncTail {
+			if tail, err := ancTail.Tail(); err != nil || (blockNum > 0 && blockNum < tail) {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (r fallbackAncientReader) TransactionIndexCoverage() uint64 {
+	var intervals [][2]uint64
+	for _, reader := range r.readers {
+		indexed, ok := reader.(AncientTransactionIndexReader)
+		if !ok {
+			continue
+		}
+		cov := indexed.TransactionIndexCoverage()
+		var tail uint64
+		if tailer, hasTail := reader.(interface{ TransactionIndexTail() uint64 }); hasTail {
+			tail = tailer.TransactionIndexTail()
+		} else if ancTail, hasAncTail := reader.(AncientTailReader); hasAncTail {
+			if t, err := ancTail.Tail(); err == nil {
+				tail = t
+			}
+		}
+		if cov > tail {
+			intervals = append(intervals, [2]uint64{tail, cov})
 		}
 	}
-	return coverage
+	if len(intervals) == 0 {
+		return 0
+	}
+	var maxCov uint64
+	for _, iv := range intervals {
+		if iv[1] > maxCov {
+			maxCov = iv[1]
+		}
+	}
+	return maxCov
+}
+
+func (r fallbackAncientReader) TransactionIndexTail() uint64 {
+	var intervals [][2]uint64
+	for _, reader := range r.readers {
+		indexed, ok := reader.(AncientTransactionIndexReader)
+		if !ok {
+			continue
+		}
+		cov := indexed.TransactionIndexCoverage()
+		var tail uint64
+		if tailer, hasTail := reader.(interface{ TransactionIndexTail() uint64 }); hasTail {
+			tail = tailer.TransactionIndexTail()
+		} else if ancTail, hasAncTail := reader.(AncientTailReader); hasAncTail {
+			if t, err := ancTail.Tail(); err == nil {
+				tail = t
+			}
+		}
+		if cov > tail {
+			intervals = append(intervals, [2]uint64{tail, cov})
+		}
+	}
+	if len(intervals) == 0 {
+		return 0
+	}
+	// Find highest coverage interval and walk contiguous overlapping intervals downwards.
+	bestIdx := 0
+	for i := 1; i < len(intervals); i++ {
+		if intervals[i][1] > intervals[bestIdx][1] {
+			bestIdx = i
+		}
+	}
+	contiguousTail := intervals[bestIdx][0]
+	for contiguousTail > 0 {
+		extended := false
+		for _, iv := range intervals {
+			if iv[0] < contiguousTail && iv[1] >= contiguousTail {
+				contiguousTail = iv[0]
+				extended = true
+			}
+		}
+		if !extended {
+			break
+		}
+	}
+	return contiguousTail
 }
 
 func (r fallbackAncientReader) Ancient(kind string, number uint64) ([]byte, error) {
@@ -300,8 +391,9 @@ func (r fallbackAncientReader) Stats() (freezer.Stats, error) {
 
 // Tail reports the effective lowest retained non-genesis block height for the
 // composite reader. When the primary local freezer has expired blocks [1, tail)
-// and no downstream fallback reader covers those expired blocks, Tail returns
-// tail; if a cold fallback still serves them, Tail returns 0.
+// and no downstream fallback reader covers those expired blocks without gaps,
+// Tail returns the lowest contiguously covered height; if contiguous fallback
+// coverage reaches block 1, Tail returns 0.
 func (r fallbackAncientReader) Tail() (uint64, error) {
 	for idx, reader := range r.readers {
 		tailReader, ok := reader.(AncientTailReader)
@@ -312,26 +404,68 @@ func (r fallbackAncientReader) Tail() (uint64, error) {
 		if err != nil {
 			return 0, err
 		}
-		if tail == 0 {
+		if tail <= 1 {
 			return 0, nil
 		}
-		probe := tail - 1
-		if probe == 0 {
-			return 0, nil
-		}
-		for _, fallback := range r.readers[idx+1:] {
-			has, err := fallback.HasAncient(AncientBlocksTable, probe)
-			if err != nil {
-				if errors.Is(err, ErrNotInAncient) {
+		contiguousTail := tail
+		fallbacks := r.readers[idx+1:]
+		for contiguousTail > 1 {
+			extended := false
+			probe := contiguousTail - 1
+			for _, fallback := range fallbacks {
+				has, err := fallback.HasAncient(AncientBlocksTable, probe)
+				if err != nil {
+					if errors.Is(err, ErrNotInAncient) {
+						continue
+					}
+					return 0, err
+				}
+				if !has {
 					continue
 				}
-				return 0, err
+				var fbTail uint64
+				if fbTailer, hasTail := fallback.(AncientTailReader); hasTail {
+					fbTail, err = fbTailer.Tail()
+					if err != nil {
+						return 0, err
+					}
+				} else {
+					// Binary-search the lowest retained block in [1, probe] when
+					// the fallback reader does not expose AncientTailReader.
+					hasOne, err := fallback.HasAncient(AncientBlocksTable, 1)
+					if err != nil && !errors.Is(err, ErrNotInAncient) {
+						return 0, err
+					}
+					if !hasOne {
+						lo, hi := uint64(2), probe
+						for lo < hi {
+							mid := lo + (hi-lo)/2
+							okMid, errMid := fallback.HasAncient(AncientBlocksTable, mid)
+							if errMid != nil && !errors.Is(errMid, ErrNotInAncient) {
+								return 0, errMid
+							}
+							if okMid {
+								hi = mid
+							} else {
+								lo = mid + 1
+							}
+						}
+						fbTail = lo
+					}
+				}
+				if fbTail < contiguousTail {
+					contiguousTail = fbTail
+					extended = true
+				}
 			}
-			if has {
-				return 0, nil
+			if !extended {
+				break
 			}
 		}
-		return tail, nil
+		if contiguousTail <= 1 {
+			return 0, nil
+		}
+		return contiguousTail, nil
 	}
 	return 0, nil
 }

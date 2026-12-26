@@ -51,29 +51,30 @@ func manifestMonotonicNanos() int64 {
 }
 
 type Manager struct {
-	dir                    string
-	manifestPath           string
-	mu                     sync.RWMutex
-	manifest               *Manifest
-	manifestInfo           os.FileInfo
-	hasManifest            atomic.Bool
-	absentCheckNanos       atomic.Int64
-	absentCheckEpoch       atomic.Uint64
-	pinned                 bool
-	cache                  map[string]*LatestSegment
-	chainVerificationCache *ChainFreezerVerificationCache
-	coldRangeCache         *HistoryColdRangeCache
-	immutableReadCache     *ImmutableReadCache
-	txRangeBoundsCache     *stateTxRangeBoundsCache
-	onTxRangeSegmentProbe  func(SegmentRef)
-	eventCanonicalVerifier func(uint64, common.Hash) (bool, error)
+	dir                     string
+	manifestPath            string
+	mu                      sync.RWMutex
+	manifest                *Manifest
+	manifestInfo            os.FileInfo
+	hasManifest             atomic.Bool
+	absentCheckNanos        atomic.Int64
+	absentCheckEpoch        atomic.Uint64
+	pinned                  bool
+	cache                   map[string]*LatestSegment
+	chainVerificationCache  *ChainFreezerVerificationCache
+	coldRangeCache          *HistoryColdRangeCache
+	immutableReadCache      *ImmutableReadCache
+	ownsImmutableReadCache  bool
+	txRangeBoundsCache      *stateTxRangeBoundsCache
+	onTxRangeSegmentProbe   func(SegmentRef)
+	eventCanonicalVerifier  func(uint64, common.Hash) (bool, error)
 	eventCanonicalScope     func() (eventCanonicalScopePolicy, error)
 	eventLogTxHashResolver  EventLogTxHashResolver
 	eventLogVerifiedSources map[string]verifiedActiveV8Binding
 	prewarmMu               sync.Mutex
-	prewarmClosed          bool
-	prewarmCancel          context.CancelFunc
-	prewarmDone            chan struct{}
+	prewarmClosed           bool
+	prewarmCancel           context.CancelFunc
+	prewarmDone             chan struct{}
 }
 
 // EnableImmutableReadCache attaches an opt-in, bounded, manifest-identity-bound
@@ -85,10 +86,20 @@ func (m *Manager) EnableImmutableReadCache(cfg ImmutableReadCacheConfig) *Immuta
 	if m == nil {
 		return nil
 	}
-	next := newImmutableReadCache(m.dir, cfg)
 	m.mu.Lock()
-	prev := m.immutableReadCache
+	if m.pinned && m.immutableReadCache != nil && !m.ownsImmutableReadCache {
+		// Borrowed lease view from PinHistoryReadView: keep parent's shared cache intact.
+		shared := m.immutableReadCache
+		m.mu.Unlock()
+		return shared
+	}
+	next := newImmutableReadCache(m.dir, cfg)
+	var prev *ImmutableReadCache
+	if m.ownsImmutableReadCache {
+		prev = m.immutableReadCache
+	}
 	m.immutableReadCache = next
+	m.ownsImmutableReadCache = true
 	m.mu.Unlock()
 	if prev != nil {
 		_ = prev.Close()
@@ -111,16 +122,26 @@ func (m *Manager) getImmutableReadCache() *ImmutableReadCache {
 	return c
 }
 
-// Close releases manager-owned cached file descriptors. Pinned views borrow the
-// parent manager's immutable read cache and leave it open for sibling leases.
+// Close releases manager-owned cached file descriptors. Pinned views derived
+// via PinHistoryReadView borrow the parent manager's immutable read cache
+// (ownsImmutableReadCache == false) and leave it open for sibling leases,
+// whereas standalone OpenPinnedManager instances own and close their cache.
 func (m *Manager) Close() error {
-	if m == nil || m.pinned {
+	if m == nil {
 		return nil
 	}
-	m.stopEventLogVerificationPrewarm(true)
+	if !m.pinned {
+		m.stopEventLogVerificationPrewarm(true)
+	}
 	m.mu.Lock()
-	c := m.immutableReadCache
-	m.immutableReadCache = nil
+	var c *ImmutableReadCache
+	if m.ownsImmutableReadCache {
+		c = m.immutableReadCache
+		m.ownsImmutableReadCache = false
+	}
+	if !m.pinned || c != nil {
+		m.immutableReadCache = nil
+	}
 	m.mu.Unlock()
 	if c != nil {
 		return c.Close()

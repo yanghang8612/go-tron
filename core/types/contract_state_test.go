@@ -82,12 +82,24 @@ func TestCatchUpToCycle_DecreaseOverMultipleCycles(t *testing.T) {
 		t.Fatal("expected mutation")
 	}
 	got := cs.EnergyFactor()
-	// Allow ±1 for float rounding.
-	if got < 2859 || got > 2861 {
-		t.Fatalf("decayed factor: got %d, want ~2860", got)
+	if got != 2860 {
+		t.Fatalf("decayed factor: got %d, want 2860", got)
 	}
 	if cs.UpdateCycle() != 13 {
 		t.Fatalf("cycle: got %d, want 13", cs.UpdateCycle())
+	}
+}
+
+func TestCatchUpToCycle_PreStrictMathMatchesJVMMathPow(t *testing.T) {
+	for _, useStrict := range []bool{false, true} {
+		cs := NewContractState(10)
+		cs.SetEnergyFactor(5625)
+		if !cs.CatchUpToCycle(13, 100_000, 1600, 10000, useStrict) {
+			t.Fatalf("useStrict=%v: expected mutation", useStrict)
+		}
+		if got := cs.EnergyFactor(); got != 3823 {
+			t.Fatalf("useStrict=%v: EnergyFactor = %d, want 3823 (JDK 17 Math.pow/StrictMath.pow(0.96, 3))", useStrict, got)
+		}
 	}
 }
 
@@ -105,8 +117,8 @@ func TestCatchUpToCycle_IncreaseThenDecay(t *testing.T) {
 		t.Fatal("expected mutation")
 	}
 	got := cs.EnergyFactor()
-	if got < 6244 || got > 6246 {
-		t.Fatalf("hybrid factor: got %d, want ~6245", got)
+	if got != 6245 {
+		t.Fatalf("hybrid factor: got %d, want 6245", got)
 	}
 }
 

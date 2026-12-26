@@ -22,25 +22,23 @@ func nbits_fg(logn uint) int {
 	}
 }
 
-// Get the size of a signing key, in bytes, for a given degree. The
-// degree n is provided logarithmically as logn, with n = 2^logn.
-// Standard degrees are 512 (logn = 9) and 1024 (logn = 10).
-func SigningKeySize(logn uint) int {
+// fipsSigningKeySize returns the FIPS-206 signing key size in bytes for logn.
+// Unexported to avoid confusion with TRON PQ1's headerless BouncyCastle wire
+// constants (PublicKeySize=896, SignatureMinSize=617, SignatureMaxSize=667).
+func fipsSigningKeySize(logn uint) int {
 	n := 1 << logn
 	return 1 + (nbits_fg(logn) << (logn - 2)) + n
 }
 
-// Get the size of a verifying key, in bytes, for a given degree. The
-// degree n is provided logarithmically as logn, with n = 2^logn.
-// Standard degrees are 512 (logn = 9) and 1024 (logn = 10).
-func VerifyingKeySize(logn uint) int {
+// fipsVerifyingKeySize returns the FIPS-206 verifying key size (including the
+// 1-byte header omitted by TRON PQ1's PublicKeySize=896).
+func fipsVerifyingKeySize(logn uint) int {
 	return 1 + (7 << (logn - 2))
 }
 
-// Get the size of a signature, in bytes, for a given degree. The
-// degree n is provided logarithmically as logn, with n = 2^logn.
-// Standard degrees are 512 (logn = 9) and 1024 (logn = 10).
-func SignatureSize(logn uint) int {
+// fipsSignatureSize returns the fixed padded FIPS-206 signature size (distinct
+// from TRON PQ1's variable 617..667 BouncyCastle compressed signature format).
+func fipsSignatureSize(logn uint) int {
 	return 44 + 3*(256>>(10-logn)) + 2*(128>>(10-logn)) +
 		3*(64>>(10-logn)) + 2*(16>>(10-logn)) -
 		2*(2>>(10-logn)) - 8*(1>>(10-logn))

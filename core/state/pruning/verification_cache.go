@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -84,6 +85,9 @@ func activeTrustedSnapshotRefs(active, refs []snapshots.SegmentRef) trustedSnaps
 type snapshotFileIdentity struct {
 	size        int64
 	modUnixNano int64
+	dev         uint64
+	ino         uint64
+	hasSysID    bool
 }
 
 type snapshotHistoryVerificationKey struct {
@@ -837,5 +841,30 @@ func snapshotVerificationFileIdentity(dir string, ref snapshots.SegmentRef) (sna
 	if ref.Size != 0 && uint64(info.Size()) != ref.Size {
 		return snapshotFileIdentity{}, fmt.Errorf("segment %q size %d, want %d", ref.Path, info.Size(), ref.Size)
 	}
-	return snapshotFileIdentity{size: info.Size(), modUnixNano: info.ModTime().UnixNano()}, nil
+	id := snapshotFileIdentity{size: info.Size(), modUnixNano: info.ModTime().UnixNano()}
+	v := reflect.ValueOf(info.Sys())
+	if v.Kind() == reflect.Pointer && !v.IsNil() {
+		v = v.Elem()
+	}
+	if v.Kind() == reflect.Struct {
+		if f := v.FieldByName("Dev"); f.IsValid() {
+			if f.CanUint() {
+				id.dev = f.Uint()
+				id.hasSysID = true
+			} else if f.CanInt() {
+				id.dev = uint64(f.Int())
+				id.hasSysID = true
+			}
+		}
+		if f := v.FieldByName("Ino"); f.IsValid() {
+			if f.CanUint() {
+				id.ino = f.Uint()
+				id.hasSysID = true
+			} else if f.CanInt() {
+				id.ino = uint64(f.Int())
+				id.hasSysID = true
+			}
+		}
+	}
+	return id, nil
 }

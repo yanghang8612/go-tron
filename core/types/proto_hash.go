@@ -24,7 +24,7 @@ var protoHashBufferPool = sync.Pool{
 func hashProtoMessage(message proto.Message) (common.Hash, error) {
 	bufPtr := protoHashBufferPool.Get().(*[]byte)
 	scratch := (*bufPtr)[:0]
-	encoded, err := proto.MarshalOptions{}.MarshalAppend(scratch, message)
+	encoded, err := (proto.MarshalOptions{Deterministic: true}).MarshalAppend(scratch, message)
 	if err != nil {
 		if cap(scratch) <= maxPooledProtoHashBuffer {
 			*bufPtr = scratch[:0]

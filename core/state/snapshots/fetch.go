@@ -334,16 +334,19 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 		if stagingBinding == nil && historyStagingColdRetentionActive(canonRoot) {
 			return errors.New("snapshots: history staging cold binding registered concurrently during remote fetch")
 		}
+		prior, priorErr := loadProductionManifestReadOnly(canonRoot)
+		if priorErr != nil && !os.IsNotExist(priorErr) {
+			return priorErr
+		}
+		if os.IsNotExist(priorErr) {
+			prior = nil
+		}
+		if prior != nil && stagingBinding == nil && !historyStagingColdRetentionActive(canonRoot) && manifest.Generation < prior.Generation {
+			return fmt.Errorf("snapshots: refusing to regress production manifest generation from %d to %d", prior.Generation, manifest.Generation)
+		}
 		if stagingBinding != nil || historyStagingColdRetentionActive(canonRoot) {
 			if len(skippedRefs) > 0 {
 				return fmt.Errorf("snapshots: refusing to install partial fetch profile %q (%d skipped segments) into staging-bound snapshot directory", profile, len(skippedRefs))
-			}
-			prior, err := loadProductionManifestReadOnly(canonRoot)
-			if err != nil && !os.IsNotExist(err) {
-				return err
-			}
-			if os.IsNotExist(err) {
-				prior = nil
 			}
 			if err := validateRemoteManifestStagingCompatibility(ctx, canonRoot, prior, manifest, stagingBinding); err != nil {
 				return err
@@ -369,13 +372,32 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 			prevStagingReady = stagingBinding.ready
 			stagingBinding.setReadyLocked(false)
 		}
-		if err := writeManifestBytesWithSyncAndGuard(opts.Dir, manifestBytes, syncSnapshotDir, guard); err != nil {
+		rootManifest := manifest
+		rootManifestBytes := manifestBytes
+		if len(skippedRefs) > 0 && catalog.ManifestPath != ManifestFile {
+			scoped := cloneManifest(manifest)
+			scoped.Segments = append([]SegmentRef(nil), selectedRefs...)
+			sortSegments(scoped.Segments)
+			if profile == FetchProfileFull || profile == FetchProfileMinimal || profile == FetchProfileBlocks || profile == FetchProfileLatest {
+				scoped.VisibleTxStart = 0
+				scoped.VisibleTxEnd = 0
+				scoped.Retired = nil
+				scoped.Progress = progressFromRefs(scoped.Segments, 0)
+			}
+			encodedScoped, mErr := json.MarshalIndent(scoped, "", "  ")
+			if mErr != nil {
+				return mErr
+			}
+			rootManifest = scoped
+			rootManifestBytes = append(encodedScoped, '\n')
+		}
+		if err := writeManifestBytesWithSyncAndGuard(opts.Dir, rootManifestBytes, syncSnapshotDir, guard); err != nil {
 			if stagingBinding != nil && prevStagingReady && !isManifestPostRenameSyncError(err) {
 				stagingBinding.setReadyLocked(prevStagingReady)
 			}
 			return err
 		}
-		rememberPublishedManifest(manifestBytes, manifest)
+		rememberPublishedManifest(rootManifestBytes, rootManifest)
 		if stagingBinding != nil {
 			if err := reconcileHistoryStagingColdDependencies(ctx, canonRoot, manifest, stagingBinding.manager); err != nil {
 				return fmt.Errorf("snapshots: remote manifest published but staging cold rebind pending: %w", err)
@@ -759,6 +781,13 @@ func fetchSnapshotSegmentWithScope(ctx context.Context, client *http.Client, bas
 		return false, 0, err
 	}
 	if alreadyPresent {
+		if f, sErr := os.Open(lockedPhys); sErr == nil {
+			syncErr := f.Sync()
+			_ = f.Close()
+			if syncErr != nil {
+				return false, 0, syncErr
+			}
+		}
 		return false, 0, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(lockedPhys), 0o755); err != nil {

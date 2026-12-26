@@ -1,6 +1,7 @@
 package snapshots
 
 import (
+	"sort"
 	"sync"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -55,6 +56,7 @@ type HistoryColdRangeCache struct {
 	gen            uint64
 	resetEpoch     uint64
 	visibleTxStart uint64
+	contiguousEnd  uint64
 	slots          []coldRangeSlot
 	index          map[coldRangeCacheKey]int
 	free           []int
@@ -84,6 +86,7 @@ func (c *HistoryColdRangeCache) resetLocked() {
 	c.gen++
 	c.resetEpoch = 0
 	c.visibleTxStart = 0
+	c.contiguousEnd = 0
 	c.slots = nil
 	clear(c.index)
 	c.free = nil
@@ -92,8 +95,13 @@ func (c *HistoryColdRangeCache) resetLocked() {
 }
 
 func (c *HistoryColdRangeCache) ensureEpoch(resetEpoch, visibleTxStart uint64) uint64 {
+	gen, _ := c.ensureEpochBound(resetEpoch, visibleTxStart, 0)
+	return gen
+}
+
+func (c *HistoryColdRangeCache) ensureEpochBound(resetEpoch, visibleTxStart, contiguousEnd uint64) (uint64, bool) {
 	if c == nil {
-		return 0
+		return 0, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -101,15 +109,59 @@ func (c *HistoryColdRangeCache) ensureEpoch(resetEpoch, visibleTxStart uint64) u
 		c.initialized = true
 		c.resetEpoch = resetEpoch
 		c.visibleTxStart = visibleTxStart
-		return c.gen
+		c.contiguousEnd = contiguousEnd
+		return c.gen, true
 	}
 	if resetEpoch != c.resetEpoch || visibleTxStart != c.visibleTxStart {
 		c.resetLocked()
 		c.initialized = true
 		c.resetEpoch = resetEpoch
 		c.visibleTxStart = visibleTxStart
+		c.contiguousEnd = contiguousEnd
+		return c.gen, true
 	}
-	return c.gen
+	if contiguousEnd > c.contiguousEnd {
+		c.contiguousEnd = contiguousEnd
+	}
+	return c.gen, true
+}
+
+func contiguousStateDomainHistoryEndTx(manifest *Manifest) (contiguousEnd uint64, rawMaxTx uint64, hasContiguous bool) {
+	if manifest == nil {
+		return 0, 0, false
+	}
+	var segs []SegmentRef
+	for _, h := range manifest.Segments {
+		if h.Kind == SegmentHistory && h.normalizedDataset() == SegmentDatasetStateDomainChange {
+			segs = append(segs, h)
+			if h.ToTxNum > rawMaxTx {
+				rawMaxTx = h.ToTxNum
+			}
+		}
+	}
+	if len(segs) == 0 {
+		return 0, 0, false
+	}
+	sort.Slice(segs, func(i, j int) bool {
+		if segs[i].FromTxNum != segs[j].FromTxNum {
+			return segs[i].FromTxNum < segs[j].FromTxNum
+		}
+		return segs[i].ToTxNum < segs[j].ToTxNum
+	})
+	start := manifest.VisibleTxStart
+	if segs[0].FromTxNum > start {
+		return 0, rawMaxTx, false
+	}
+	curEnd := segs[0].ToTxNum
+	for _, s := range segs[1:] {
+		if curEnd < ^uint64(0) && s.FromTxNum > curEnd+1 {
+			break
+		}
+		if s.ToTxNum > curEnd {
+			curEnd = s.ToTxNum
+		}
+	}
+	return curEnd, rawMaxTx, true
 }
 
 func (c *HistoryColdRangeCache) lookup(gen uint64, k coldRangeCacheKey, fromTx, effectiveTo uint64) coldRangeLookupResult {

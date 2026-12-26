@@ -2146,7 +2146,14 @@ func (r *PersistentHistoryReader) tryContractRuntimeStateFastPath(owner tcommon.
 		return nil, false, false, err
 	}
 	if !headExists {
-		return nil, false, true, nil
+		headGen, genExists, genErr := latest.KVGeneration(owner)
+		if genErr != nil {
+			return nil, false, false, genErr
+		}
+		if !genExists || headGen <= generation {
+			return nil, false, true, nil
+		}
+		return nil, false, false, nil
 	}
 	if len(headVal) == 0 {
 		return nil, false, false, nil
@@ -2407,9 +2414,10 @@ func (r *PersistentHistoryReader) readStateAccountKVAsOf(owner tcommon.Address, 
 	if err != nil {
 		return nil, false, err
 	}
-	upperTxNum := headTxNum
-	for targetTxNum < upperTxNum {
-		changes, err := r.collectStateAccountKVChanges(targetTxNum, upperTxNum, owner, generation, domain, key)
+	kvUpperTxNum := headTxNum
+	genUpperTxNum := headTxNum
+	for targetTxNum < kvUpperTxNum {
+		changes, err := r.collectStateAccountKVChanges(targetTxNum, kvUpperTxNum, genUpperTxNum, owner, generation, domain, key)
 		if err != nil {
 			return nil, false, err
 		}
@@ -2423,15 +2431,21 @@ func (r *PersistentHistoryReader) readStateAccountKVAsOf(owner tcommon.Address, 
 			case rawdb.StateFlatDomainKVLatest:
 				value, exists = previousStateDomainValue(change)
 			case rawdb.StateFlatDomainKVGeneration:
-				generation, _, err = r.readStateKVGenerationAsOfTxNum(owner, previousTxNum(change.TxNum), headTxNum)
+				nextGenUpper := previousTxNum(change.TxNum)
+				prevGen, _, err := r.readStateKVGenerationAsOfTxNum(owner, nextGenUpper, headTxNum)
 				if err != nil {
 					return nil, false, err
 				}
-				value, exists, err = latest.KVLatest(owner, generation, domain, key)
+				genUpperTxNum = nextGenUpper
+				if prevGen == generation {
+					continue
+				}
+				generation = prevGen
+				kvUpperTxNum = change.TxNum
+				value, exists, err = r.latestAtTxNum(nextGenUpper).KVLatest(owner, generation, domain, key)
 				if err != nil {
 					return nil, false, err
 				}
-				upperTxNum = previousTxNum(change.TxNum)
 				generationChanged = true
 			}
 			if generationChanged {
@@ -2528,9 +2542,10 @@ func (r *PersistentHistoryReader) readStateAccountKVPrefixAsOfTxNum(owner tcommo
 	if err := r.readStateKVLatestPrefixInto(owner, generation, domain, prefix, headTxNum, entries); err != nil {
 		return err
 	}
-	upperTxNum := headTxNum
-	for targetTxNum < upperTxNum {
-		changes, err := r.collectStateAccountKVPrefixChanges(targetTxNum, upperTxNum, owner, generation, domain, prefix)
+	kvUpperTxNum := headTxNum
+	genUpperTxNum := headTxNum
+	for targetTxNum < kvUpperTxNum {
+		changes, err := r.collectStateAccountKVPrefixChanges(targetTxNum, kvUpperTxNum, genUpperTxNum, owner, generation, domain, prefix)
 		if err != nil {
 			return err
 		}
@@ -2548,13 +2563,19 @@ func (r *PersistentHistoryReader) readStateAccountKVPrefixAsOfTxNum(owner tcommo
 					delete(entries, string(change.Key))
 				}
 			case historyStateDomainChangeMatchesKVGeneration(change, owner):
-				generation, _, err = r.readStateKVGenerationAsOfTxNum(owner, previousTxNum(change.TxNum), headTxNum)
+				nextGenUpper := previousTxNum(change.TxNum)
+				prevGen, _, err := r.readStateKVGenerationAsOfTxNum(owner, nextGenUpper, headTxNum)
 				if err != nil {
 					return err
 				}
-				upperTxNum = previousTxNum(change.TxNum)
+				genUpperTxNum = nextGenUpper
+				if prevGen == generation {
+					continue
+				}
+				generation = prevGen
+				kvUpperTxNum = change.TxNum
 				entries = make(map[string][]byte)
-				if err := r.readStateKVLatestPrefixInto(owner, generation, domain, prefix, upperTxNum, entries); err != nil {
+				if err := r.readStateKVLatestPrefixInto(owner, generation, domain, prefix, nextGenUpper, entries); err != nil {
 					return err
 				}
 				generationChanged = true
@@ -2625,26 +2646,32 @@ func iterateHistoryStateKVEntries(entries map[string][]byte, fn func(key, value 
 	return nil
 }
 
-func (r *PersistentHistoryReader) collectStateAccountKVChanges(targetTxNum, headTxNum uint64, owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, key []byte) ([]*rawdb.StateDomainChange, error) {
-	kvChanges, err := r.collectStateDomainChangesByKey(targetTxNum, headTxNum, rawdb.StateFlatDomainKVLatest, owner, generation, domain, key)
+func (r *PersistentHistoryReader) collectStateAccountKVChanges(targetTxNum, kvHeadTxNum, genHeadTxNum uint64, owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, key []byte) ([]*rawdb.StateDomainChange, error) {
+	kvChanges, err := r.collectStateDomainChangesByKey(targetTxNum, kvHeadTxNum, rawdb.StateFlatDomainKVLatest, owner, generation, domain, key)
 	if err != nil {
 		return nil, err
 	}
-	generationChanges, err := r.collectStateDomainChangesByKey(targetTxNum, headTxNum, rawdb.StateFlatDomainKVGeneration, owner, 0, 0, nil)
-	if err != nil {
-		return nil, err
+	var generationChanges []*rawdb.StateDomainChange
+	if targetTxNum < genHeadTxNum {
+		generationChanges, err = r.collectStateDomainChangesByKey(targetTxNum, genHeadTxNum, rawdb.StateFlatDomainKVGeneration, owner, 0, 0, nil)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return mergeStateDomainChangeSets(kvChanges, generationChanges), nil
 }
 
-func (r *PersistentHistoryReader) collectStateAccountKVPrefixChanges(targetTxNum, headTxNum uint64, owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte) ([]*rawdb.StateDomainChange, error) {
-	kvChanges, err := r.collectStateDomainChangesByPrefix(targetTxNum, headTxNum, owner, generation, domain, prefix)
+func (r *PersistentHistoryReader) collectStateAccountKVPrefixChanges(targetTxNum, kvHeadTxNum, genHeadTxNum uint64, owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte) ([]*rawdb.StateDomainChange, error) {
+	kvChanges, err := r.collectStateDomainChangesByPrefix(targetTxNum, kvHeadTxNum, owner, generation, domain, prefix)
 	if err != nil {
 		return nil, err
 	}
-	generationChanges, err := r.collectStateDomainChangesByKey(targetTxNum, headTxNum, rawdb.StateFlatDomainKVGeneration, owner, 0, 0, nil)
-	if err != nil {
-		return nil, err
+	var generationChanges []*rawdb.StateDomainChange
+	if targetTxNum < genHeadTxNum {
+		generationChanges, err = r.collectStateDomainChangesByKey(targetTxNum, genHeadTxNum, rawdb.StateFlatDomainKVGeneration, owner, 0, 0, nil)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return mergeStateDomainChangeSets(kvChanges, generationChanges), nil
 }

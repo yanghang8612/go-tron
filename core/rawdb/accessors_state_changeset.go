@@ -193,6 +193,16 @@ func WriteStateTxRange(db ethdb.KeyValueWriter, blockNum uint64, blockHash commo
 	return db.Put(stateTxRangeKey(blockNum), data)
 }
 
+func validateDecodedStateTxRange(blockNum uint64, row *StateTxRange) error {
+	if row.BlockNum != blockNum {
+		return fmt.Errorf("rawdb: state tx range key block %d decodes block %d", blockNum, row.BlockNum)
+	}
+	if row.EndTxNum < row.BeginTxNum {
+		return fmt.Errorf("rawdb: state tx range block %d has endTxNum %d < beginTxNum %d", blockNum, row.EndTxNum, row.BeginTxNum)
+	}
+	return nil
+}
+
 func ReadStateTxRange(db ethdb.KeyValueReader, blockNum uint64) (*StateTxRange, bool, error) {
 	data, ok, err := readPresentValue(db, stateTxRangeKey(blockNum), fmt.Sprintf("state tx range for block %d", blockNum))
 	if err != nil || !ok {
@@ -200,6 +210,9 @@ func ReadStateTxRange(db ethdb.KeyValueReader, blockNum uint64) (*StateTxRange, 
 	}
 	var row StateTxRange
 	if err := rlp.DecodeBytes(data, &row); err != nil {
+		return nil, false, err
+	}
+	if err := validateDecodedStateTxRange(blockNum, &row); err != nil {
 		return nil, false, err
 	}
 	return &row, true, nil
@@ -273,6 +286,71 @@ func DeleteStateTxRangeBlockRange(db ethdb.KeyValueWriter, firstBlock, lastBlock
 	return nil
 }
 
+// CleanupOrphanedStateHistoryAbove removes any hot state-changeset-v2-*,
+// state-tx-range-v1-*, owner-span, and posting rows strictly above headNum left
+// in a split history/ store after an unclean crash before chaindata/ HEAD was
+// durable. Normal startup performs two EOF-hitting SeekGE probes in O(1).
+func CleanupOrphanedStateHistoryAbove(db ethdb.KeyValueStore, headNum uint64) (int, error) {
+	if db == nil || headNum == ^uint64(0) {
+		return 0, nil
+	}
+	seen := make(map[uint64]struct{})
+	var start [8]byte
+	binary.BigEndian.PutUint64(start[:], headNum+1)
+
+	itTx := db.NewIterator(stateTxRangePrefix, start[:])
+	for itTx.Next() {
+		key := itTx.Key()
+		if !bytes.HasPrefix(key, stateTxRangePrefix) || len(key) != len(stateTxRangePrefix)+8 {
+			continue
+		}
+		num := binary.BigEndian.Uint64(key[len(stateTxRangePrefix):])
+		if num > headNum {
+			seen[num] = struct{}{}
+		}
+	}
+	txErr := itTx.Error()
+	itTx.Release()
+	if txErr != nil {
+		return 0, txErr
+	}
+
+	itCS := db.NewIterator(stateChangeSetPrefix, start[:])
+	for itCS.Next() {
+		key := itCS.Key()
+		if !bytes.HasPrefix(key, stateChangeSetPrefix) || len(key) < len(stateChangeSetPrefix)+8 {
+			continue
+		}
+		num := binary.BigEndian.Uint64(key[len(stateChangeSetPrefix) : len(stateChangeSetPrefix)+8])
+		if num > headNum {
+			seen[num] = struct{}{}
+		}
+	}
+	csErr := itCS.Error()
+	itCS.Release()
+	if csErr != nil {
+		return 0, csErr
+	}
+
+	if len(seen) == 0 {
+		return 0, nil
+	}
+	nums := make([]uint64, 0, len(seen))
+	for num := range seen {
+		nums = append(nums, num)
+	}
+	sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
+	for _, num := range nums {
+		if err := deleteStateDomainChanges(db, num, false); err != nil {
+			return 0, err
+		}
+		if err := DeleteStateTxRange(db, num); err != nil {
+			return 0, err
+		}
+	}
+	return len(nums), nil
+}
+
 func IterateStateTxRanges(db ethdb.Iteratee, fn func(*StateTxRange) (bool, error)) error {
 	return iterateStateTxRanges(db, nil, 0, false, fn)
 }
@@ -304,6 +382,9 @@ func iterateStateTxRanges(db ethdb.Iteratee, start []byte, toBlock uint64, bound
 		}
 		var row StateTxRange
 		if err := rlp.DecodeBytes(it.Value(), &row); err != nil {
+			return err
+		}
+		if err := validateDecodedStateTxRange(blockNum, &row); err != nil {
 			return err
 		}
 		cont, err := fn(&row)
@@ -1679,9 +1760,10 @@ func ReadFirstStateDomainChangeByKeyBlockRangeContext(ctx context.Context, db St
 	}
 
 	if hasView && view.hotCache != nil && view.solidBlock > 0 && hasLatestKey && fromBlock <= indexedHead {
+		prunedHotTx, _, _ := ReadStageProgress(db, StageSnapshotHotPrune)
 		immutableEnd := min(indexedHead, view.solidBlock)
-		if fromBlock <= immutableEnd {
-			hit, resolved, resumeFrom, postingGen := view.hotCache.lookupSolidPosting(latestKey, fromBlock, immutableEnd, targetTxNum, headTxNum)
+		if fromBlock <= immutableEnd && targetTxNum >= prunedHotTx {
+			hit, resolved, resumeFrom, postingGen := view.hotCache.lookupSolidPostingWithPruneTx(latestKey, fromBlock, immutableEnd, targetTxNum, headTxNum, prunedHotTx)
 			if resolved {
 				if hit != nil {
 					return hit, nil
@@ -1697,7 +1779,7 @@ func ReadFirstStateDomainChangeByKeyBlockRangeContext(ctx context.Context, db St
 					return nil, err
 				}
 				if !skippedTxWindow && ctx.Err() == nil {
-					view.hotCache.recordSolidPosting(postingGen, latestKey, origFrom, resumeFrom, immutableEnd, found)
+					view.hotCache.recordSolidPostingWithPruneTx(postingGen, latestKey, origFrom, resumeFrom, immutableEnd, prunedHotTx, found)
 				}
 				if found != nil {
 					return found, nil
@@ -1996,6 +2078,7 @@ func firstStateDomainChangeInPostingRangeContext(
 		seq0Buf         []byte
 	)
 	err := iterateStateChangePostingCandidatesContext(ctx, db, latestKey, startBlock, endBlock, func(blockNum uint64) (bool, error) {
+		sawCandidateMatch := false
 		if err := iterateStateDomainChangesForOwnerInBlockContext(ctx, db, blockNum, owner, &scratch, &seq0Buf, func(change *StateDomainChange) (bool, error) {
 			var keyErr error
 			candidateBuf, keyErr = appendStateDomainChangeLatestKey(candidateBuf[:0], change)
@@ -2005,6 +2088,7 @@ func firstStateDomainChangeInPostingRangeContext(
 			if !bytes.Equal(candidateBuf, latestKey) || !stateDomainChangeMatchesKey(change, flatDomain, owner, generation, domain, key) {
 				return true, nil
 			}
+			sawCandidateMatch = true
 			if !stateDomainChangeInTxWindow(change, targetTxNum, headTxNum) {
 				skippedTxWindow = true
 				return true, nil
@@ -2013,6 +2097,12 @@ func firstStateDomainChangeInPostingRangeContext(
 			return false, nil
 		}); err != nil {
 			return false, err
+		}
+		if !sawCandidateMatch {
+			// Concurrent hot-history pruning already deleted blockNum's
+			// changeset while V4 postings still reference it; do not record a
+			// shared negative proof that would poison older MVCC snapshots.
+			skippedTxWindow = true
 		}
 		return first == nil, nil
 	})
@@ -3277,30 +3367,34 @@ func collectStateDomainChangesByPrefix(db stateKVHistoryReader, targetTxNum, hea
 	return changes, nil
 }
 
-func collectStateAccountKVChangesByTxNum(db stateKVHistoryReader, owner common.Address, generation uint64, domain kvdomains.KVDomain, key []byte, targetTxNum, headTxNum uint64) ([]*StateDomainChange, error) {
-	changes, err := collectStateDomainChangesByKey(db, targetTxNum, headTxNum, StateFlatDomainKVLatest, owner, generation, domain, key)
+func collectStateAccountKVChangesByTxNum(db stateKVHistoryReader, owner common.Address, generation uint64, domain kvdomains.KVDomain, key []byte, targetTxNum, kvHeadTxNum, genHeadTxNum uint64) ([]*StateDomainChange, error) {
+	changes, err := collectStateDomainChangesByKey(db, targetTxNum, kvHeadTxNum, StateFlatDomainKVLatest, owner, generation, domain, key)
 	if err != nil {
 		return nil, err
 	}
-	generationChanges, err := collectStateDomainChangesByKey(db, targetTxNum, headTxNum, StateFlatDomainKVGeneration, owner, 0, 0, nil)
-	if err != nil {
-		return nil, err
+	if targetTxNum < genHeadTxNum {
+		generationChanges, err := collectStateDomainChangesByKey(db, targetTxNum, genHeadTxNum, StateFlatDomainKVGeneration, owner, 0, 0, nil)
+		if err != nil {
+			return nil, err
+		}
+		changes = append(changes, generationChanges...)
 	}
-	changes = append(changes, generationChanges...)
 	sortStateDomainChangesForReplay(changes)
 	return changes, nil
 }
 
-func collectStateAccountKVPrefixChangesByTxNum(db stateKVHistoryReader, owner common.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, targetTxNum, headTxNum uint64) ([]*StateDomainChange, error) {
-	changes, err := collectStateDomainChangesByPrefix(db, targetTxNum, headTxNum, owner, generation, domain, prefix)
+func collectStateAccountKVPrefixChangesByTxNum(db stateKVHistoryReader, owner common.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, targetTxNum, kvHeadTxNum, genHeadTxNum uint64) ([]*StateDomainChange, error) {
+	changes, err := collectStateDomainChangesByPrefix(db, targetTxNum, kvHeadTxNum, owner, generation, domain, prefix)
 	if err != nil {
 		return nil, err
 	}
-	generationChanges, err := collectStateDomainChangesByKey(db, targetTxNum, headTxNum, StateFlatDomainKVGeneration, owner, 0, 0, nil)
-	if err != nil {
-		return nil, err
+	if targetTxNum < genHeadTxNum {
+		generationChanges, err := collectStateDomainChangesByKey(db, targetTxNum, genHeadTxNum, StateFlatDomainKVGeneration, owner, 0, 0, nil)
+		if err != nil {
+			return nil, err
+		}
+		changes = append(changes, generationChanges...)
 	}
-	changes = append(changes, generationChanges...)
 	sortStateDomainChangesForReplay(changes)
 	return changes, nil
 }
@@ -3341,9 +3435,10 @@ func ReadStateAccountKVAsOfTxNum(db stateKVHistoryReader, owner common.Address, 
 	if targetTxNum >= headTxNum {
 		return value, exists, nil
 	}
-	upperTxNum := headTxNum
-	for targetTxNum < upperTxNum {
-		changes, err := collectStateAccountKVChangesByTxNum(db, owner, generation, domain, key, targetTxNum, upperTxNum)
+	kvUpperTxNum := headTxNum
+	genUpperTxNum := headTxNum
+	for targetTxNum < kvUpperTxNum {
+		changes, err := collectStateAccountKVChangesByTxNum(db, owner, generation, domain, key, targetTxNum, kvUpperTxNum, genUpperTxNum)
 		if err != nil {
 			return nil, false, err
 		}
@@ -3363,18 +3458,23 @@ func ReadStateAccountKVAsOfTxNum(db stateKVHistoryReader, owner common.Address, 
 					exists = false
 				}
 			case stateDomainChangeMatchesKVGeneration(change, owner):
-				generation, err = prevStateKVGeneration(change)
-				if err != nil {
-					return nil, false, err
-				}
-				value, exists, err = ReadStateKVLatest(db, owner, generation, domain, key)
+				prevGen, err := prevStateKVGeneration(change)
 				if err != nil {
 					return nil, false, err
 				}
 				if change.TxNum == 0 {
-					upperTxNum = 0
+					genUpperTxNum = 0
 				} else {
-					upperTxNum = change.TxNum - 1
+					genUpperTxNum = change.TxNum - 1
+				}
+				if prevGen == generation {
+					continue
+				}
+				generation = prevGen
+				kvUpperTxNum = change.TxNum
+				value, exists, err = ReadStateKVLatest(db, owner, generation, domain, key)
+				if err != nil {
+					return nil, false, err
 				}
 				generationChanged = true
 			}
@@ -3472,9 +3572,10 @@ func IterateStateAccountKVAsOfPrefixTxNum(db stateKVHistoryReader, owner common.
 	if err := readStateKVLatestPrefixInto(db, owner, generation, domain, prefix, entries); err != nil {
 		return err
 	}
-	upperTxNum := headTxNum
-	for targetTxNum < upperTxNum {
-		changes, err := collectStateAccountKVPrefixChangesByTxNum(db, owner, generation, domain, prefix, targetTxNum, upperTxNum)
+	kvUpperTxNum := headTxNum
+	genUpperTxNum := headTxNum
+	for targetTxNum < kvUpperTxNum {
+		changes, err := collectStateAccountKVPrefixChangesByTxNum(db, owner, generation, domain, prefix, targetTxNum, kvUpperTxNum, genUpperTxNum)
 		if err != nil {
 			return err
 		}
@@ -3492,18 +3593,23 @@ func IterateStateAccountKVAsOfPrefixTxNum(db stateKVHistoryReader, owner common.
 					delete(entries, string(change.Key))
 				}
 			case stateDomainChangeMatchesKVGeneration(change, owner):
-				generation, err = prevStateKVGeneration(change)
+				prevGen, err := prevStateKVGeneration(change)
 				if err != nil {
 					return err
 				}
+				if change.TxNum == 0 {
+					genUpperTxNum = 0
+				} else {
+					genUpperTxNum = change.TxNum - 1
+				}
+				if prevGen == generation {
+					continue
+				}
+				generation = prevGen
+				kvUpperTxNum = change.TxNum
 				entries = make(map[string][]byte)
 				if err := readStateKVLatestPrefixInto(db, owner, generation, domain, prefix, entries); err != nil {
 					return err
-				}
-				if change.TxNum == 0 {
-					upperTxNum = 0
-				} else {
-					upperTxNum = change.TxNum - 1
 				}
 				generationChanged = true
 			}

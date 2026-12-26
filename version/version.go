@@ -30,7 +30,19 @@ const (
 	// P2P HelloMessage.codeVersion continues to advertise this protocol string
 	// for full wire interoperability with java-tron peers.
 	ProtocolVersion = "4.8.3"
+
+	// NileProtocolVersion is the aligned java-tron Nile PQ1 protocol parity version.
+	NileProtocolVersion = "4.8.3.PQ1_build1"
 )
+
+// NetworkProtocolVersion returns the java-tron protocol version string for the
+// selected network (Mainnet vs Nile Testnet).
+func NetworkProtocolVersion(isNile bool) string {
+	if isNile {
+		return NileProtocolVersion
+	}
+	return ProtocolVersion
+}
 
 // Build metadata injected via -ldflags:
 //

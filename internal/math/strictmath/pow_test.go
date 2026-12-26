@@ -119,3 +119,13 @@ func parseDouble(s string) (float64, error) {
 func formatDouble(d float64) string {
 	return fmt.Sprintf("%g (bits=%016x)", d, math.Float64bits(d))
 }
+
+func TestPow_NoFMAExactBitParity(t *testing.T) {
+	// Regression for ETH-H03: ARM64 FMADDD fusion on `ss = u * v` feeding `s_h + ss`
+	// previously drifted by 1 ULP on Pow(0.8715835, 1101.0) vs Java StrictMath.pow.
+	got := math.Float64bits(Pow(0.8715835, 1101.0))
+	const want uint64 = 0x3249b2ab1b0ff218
+	if got != want {
+		t.Fatalf("Pow(0.8715835, 1101.0) bits = %016x, want %016x", got, want)
+	}
+}

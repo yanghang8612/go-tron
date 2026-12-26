@@ -64,10 +64,10 @@ type CallTraceBlockEntry struct {
 // call-trace-block-v1-<blockNum>. Storing one sequential key per block keeps
 // blockbuffer/fork-rollback O(1) and bounds foreground write amplification.
 type CallTraceBlockRecord struct {
-	BlockNum              uint64
-	TxCount               uint32
+	BlockNum               uint64
+	TxCount                uint32
 	PrecompilePresenceMask uint64
-	Entries               []CallTraceBlockEntry
+	Entries                []CallTraceBlockEntry
 }
 
 // CallTraceHit is one indexed transaction hit yielded by CallTraceIndexReader.
@@ -387,8 +387,8 @@ func DecodeCallTraceBlock(blockNum uint64, data []byte) (*CallTraceBlockRecord, 
 				}
 				cur = prevTx + delta
 			}
-			if cur > math.MaxUint32 {
-				return nil, fmt.Errorf("rawdb: call-trace block %d txIndex overflow", blockNum)
+			if cur > math.MaxUint32 || (txCountU64 > 0 && cur >= txCountU64) || (txCountU64 == 0 && cur > 0) {
+				return nil, fmt.Errorf("rawdb: call-trace block %d txIndex %d out of bounds (txCount=%d)", blockNum, cur, txCountU64)
 			}
 			entries = append(entries, CallTraceBlockEntry{
 				Addr:    addr,

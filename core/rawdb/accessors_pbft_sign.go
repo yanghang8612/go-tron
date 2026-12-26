@@ -22,23 +22,73 @@ func DeleteLatestPbftBlockNum(db ethdb.KeyValueWriter) error {
 	return db.Delete(latestPbftBlockNumKey)
 }
 
-// ClampLatestPbftBlockNum reconciles LATEST_PBFT_BLOCK_NUM after a rewind or
-// post-crash cleanup so it never exceeds maxBlockNum. Valid cursors <=
-// maxBlockNum are preserved; cursors > maxBlockNum are clamped down to
-// maxBlockNum (or deleted when maxBlockNum <= 0).
+// ClampLatestPbftBlockNum reconciles LATEST_PBFT_BLOCK_NUM after a rewind,
+// fork switch, or post-crash cleanup so it never exceeds maxBlockNum and never
+// points to an unconfirmed block lacking a surviving psd-BLOCK<num> proof.
+// Valid cursors <= maxBlockNum are preserved when backed by surviving sign
+// data (or when r does not support prefix iteration); cursors > maxBlockNum
+// are clamped to the highest surviving psd-BLOCK<num> <= maxBlockNum, or
+// deleted when none exists.
 func ClampLatestPbftBlockNum(r ethdb.KeyValueReader, w ethdb.KeyValueWriter, maxBlockNum int64) error {
 	latestPbftNumMu.Lock()
 	defer latestPbftNumMu.Unlock()
 	cur := ReadLatestPbftBlockNum(r)
-	if cur < 0 || cur <= maxBlockNum {
+	if cur < 0 {
 		return nil
 	}
-	if maxBlockNum <= 0 {
+	if maxBlockNum < 0 {
+		return w.Delete(latestPbftBlockNumKey)
+	}
+	if cur <= maxBlockNum {
+		return nil
+	}
+	target := int64(-1)
+	if itdb, ok := r.(ethdb.Iteratee); ok {
+		best, found, err := maxSurvivingBlockSignDataAtOrBelow(itdb, maxBlockNum)
+		if err != nil {
+			return err
+		}
+		if found {
+			target = best
+		}
+	} else if ok, err := readKeyPresence(r, pbftBlockSignKey(maxBlockNum), fmt.Sprintf("pbft block sign data %d", maxBlockNum)); err != nil {
+		return err
+	} else if ok {
+		target = maxBlockNum
+	}
+	if target < 0 {
 		return w.Delete(latestPbftBlockNumKey)
 	}
 	val := make([]byte, 8)
-	binary.BigEndian.PutUint64(val, uint64(maxBlockNum))
+	binary.BigEndian.PutUint64(val, uint64(target))
 	return w.Put(latestPbftBlockNumKey, val)
+}
+
+func maxSurvivingBlockSignDataAtOrBelow(itdb ethdb.Iteratee, maxBlockNum int64) (int64, bool, error) {
+	if itdb == nil || maxBlockNum < 0 {
+		return -1, false, nil
+	}
+	prefix := make([]byte, len(pbftSignDataPrefix)+len("BLOCK"))
+	copy(prefix, pbftSignDataPrefix)
+	copy(prefix[len(pbftSignDataPrefix):], "BLOCK")
+	it := itdb.NewIterator(prefix, nil)
+	defer it.Release()
+	best := int64(-1)
+	found := false
+	for it.Next() {
+		num, ok := parseDecimalInt64Suffix(it.Key()[len(prefix):])
+		if !ok || num < 0 || num > maxBlockNum {
+			continue
+		}
+		if !found || num > best {
+			best = num
+			found = true
+		}
+	}
+	if err := it.Error(); err != nil {
+		return -1, false, err
+	}
+	return best, found, nil
 }
 
 // WriteLatestPbftBlockNum records the highest PBFT-confirmed block number.

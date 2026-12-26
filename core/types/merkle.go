@@ -65,7 +65,7 @@ func merkleRootOwned(level []common.Hash) common.Hash {
 func TransactionMerkleRoot(transactions []*corepb.Transaction) (common.Hash, error) {
 	leaves := make([]common.Hash, len(transactions))
 	for i, tx := range transactions {
-		hash, err := hashProtoMessage(tx)
+		hash, err := hashProtoMessage(NormalizeJavaTransactionProtoCopy(tx))
 		if err != nil {
 			return common.Hash{}, fmt.Errorf("marshal transaction %d: %w", i, err)
 		}

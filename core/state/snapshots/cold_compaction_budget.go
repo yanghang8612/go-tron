@@ -445,6 +445,12 @@ func (r *Runner) effectiveEventLogCompactionConfig(busy bool) EventLogCompaction
 	if evCfg.MaxToBlockHint == 0 {
 		evCfg.MaxToBlockHint = r.compactionBudget.eventLogCompactMaxToHint
 	}
+	if !evCfg.HasAuthenticatedFrontier && r.chain != nil {
+		if solid := r.chain.LatestSolidifiedBlockNum(); solid >= 0 {
+			evCfg.AuthenticatedFrontier = uint64(solid)
+			evCfg.HasAuthenticatedFrontier = true
+		}
+	}
 	if busy && evCfg.MaxSourceMainBytes > busyEventLogCompactionMaxSourceMainBytes {
 		evCfg.MaxSourceMainBytes = busyEventLogCompactionMaxSourceMainBytes
 	}

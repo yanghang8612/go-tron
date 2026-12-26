@@ -58,6 +58,7 @@
 package pebbledb
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -600,8 +601,11 @@ func (s *keyValueSnapshot) Get(key []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer closer.Close()
-	return append([]byte(nil), value...), nil
+	copied := append([]byte(nil), value...)
+	if err := closer.Close(); err != nil {
+		return nil, err
+	}
+	return copied, nil
 }
 
 func (s *keyValueSnapshot) NewIterator(prefix, start []byte) ethdb.Iterator {
@@ -628,7 +632,12 @@ func (s *keyValueSnapshot) SeekPrefix(prefix, start []byte) (key, value []byte, 
 	if !it.Next() {
 		return nil, nil, false, it.Error()
 	}
-	return append([]byte(nil), it.Key()...), append([]byte(nil), it.Value()...), true, nil
+	key = append([]byte(nil), it.Key()...)
+	value = append([]byte(nil), it.Value()...)
+	if err := it.Error(); err != nil {
+		return nil, nil, false, err
+	}
+	return key, value, true, nil
 }
 
 func (s *keyValueSnapshot) Close() error {
@@ -1400,6 +1409,30 @@ func (d *Database) Delete(key []byte) error {
 	return d.db.Delete(key, d.writeOptions)
 }
 
+// openEndedUpperBoundLocked returns an exclusive upper bound larger than all
+// existing keys in d.db and >= ethdb.MaximumKey. Callers must hold quitLock.
+func (d *Database) openEndedUpperBoundLocked(start []byte) ([]byte, error) {
+	bound := ethdb.MaximumKey
+	if len(start) >= len(bound) && bytes.Compare(start, bound) >= 0 {
+		ext := make([]byte, len(start)+1)
+		for i := range ext {
+			ext[i] = 0xff
+		}
+		bound = ext
+	}
+	iter, err := d.db.NewIter(nil)
+	if err != nil {
+		return nil, err
+	}
+	if iter.Last() && bytes.Compare(iter.Key(), bound) >= 0 {
+		bound = append(append([]byte(nil), iter.Key()...), 0x00)
+	}
+	if err := errors.Join(iter.Error(), iter.Close()); err != nil {
+		return nil, err
+	}
+	return bound, nil
+}
+
 // DeleteRange deletes all of the keys (and values) in the range [start,end)
 // (inclusive on start, exclusive on end).
 func (d *Database) DeleteRange(start, end []byte) error {
@@ -1409,11 +1442,15 @@ func (d *Database) DeleteRange(start, end []byte) error {
 	if d.closed {
 		return pebble.ErrClosed
 	}
-	// There is no special flag to represent the end of key range
-	// in pebble(nil in leveldb). Use an ugly hack to construct a
-	// large key to represent it.
 	if end == nil {
-		end = ethdb.MaximumKey
+		var err error
+		end, err = d.openEndedUpperBoundLocked(start)
+		if err != nil {
+			return err
+		}
+		if bytes.Compare(start, end) >= 0 {
+			return nil
+		}
 	}
 	return d.db.DeleteRange(start, end, d.writeOptions)
 }
@@ -1516,7 +1553,14 @@ func (d *Database) Compact(start []byte, limit []byte) error {
 	// 0xff-s, so 32 ensures than only a hash collision could touch it.
 	// https://github.com/cockroachdb/pebble/issues/2359#issuecomment-1443995833
 	if limit == nil {
-		limit = ethdb.MaximumKey
+		var err error
+		limit, err = d.openEndedUpperBoundLocked(start)
+		if err != nil {
+			return err
+		}
+		if bytes.Compare(start, limit) >= 0 {
+			return nil
+		}
 	}
 	return d.db.Compact(start, limit, true) // Parallelization is preferred
 }
@@ -1681,13 +1725,14 @@ var (
 // batch is a write-only batch that commits changes to its host database
 // when Write is called. A batch cannot be used concurrently.
 type batch struct {
-	b               *pebble.Batch
-	db              *Database
-	size            int
-	poisonErr       error
-	pooledData      []byte
-	pooledDataClass int
-	pebbleData      []byte
+	b                  *pebble.Batch
+	db                 *Database
+	size               int
+	poisonErr          error
+	pooledData         []byte
+	pooledDataClass    int
+	pebbleData         []byte
+	flushedWithoutRepr bool
 }
 
 // Put inserts the given value into the batch for later committing.
@@ -1805,11 +1850,29 @@ func (b *batch) DeleteRange(start, end []byte) error {
 	if b.poisonErr != nil {
 		return b.poisonErr
 	}
-	// There is no special flag to represent the end of key range
-	// in pebble(nil in leveldb). Use an ugly hack to construct a
-	// large key to represent it.
 	if end == nil {
-		end = ethdb.MaximumKey
+		if b.db != nil {
+			b.db.quitLock.RLock()
+			if !b.db.closed {
+				if bound, err := b.db.openEndedUpperBoundLocked(start); err == nil {
+					end = bound
+				}
+			}
+			b.db.quitLock.RUnlock()
+		}
+		if end == nil {
+			end = ethdb.MaximumKey
+			if len(start) >= len(end) && bytes.Compare(start, end) >= 0 {
+				ext := make([]byte, len(start)+1)
+				for i := range ext {
+					ext[i] = 0xff
+				}
+				end = ext
+			}
+		}
+		if bytes.Compare(start, end) >= 0 {
+			return nil
+		}
 	}
 	if err := b.b.DeleteRange(start, end, nil); err != nil {
 		return err
@@ -1855,6 +1918,9 @@ func (b *batch) Write() error {
 	if pooledAttached && !sameBatchBacking(b.b.Repr(), b.pooledData) {
 		b.pooledData = nil
 	}
+	if b.size > 0 && len(b.b.Repr()) <= pebbleBatchHeaderSize {
+		b.flushedWithoutRepr = true
+	}
 	return nil
 }
 
@@ -1870,12 +1936,16 @@ func (b *batch) Reset() {
 	}
 	b.size = 0
 	b.poisonErr = nil
+	b.flushedWithoutRepr = false
 }
 
 // Replay replays the batch contents.
 func (b *batch) Replay(w ethdb.KeyValueWriter) error {
 	if b.poisonErr != nil {
 		return b.poisonErr
+	}
+	if b.flushedWithoutRepr {
+		return errors.New("pebbledb: cannot replay flushed large batch whose buffer was transferred to Pebble")
 	}
 	reader := b.b.Reader()
 	for {

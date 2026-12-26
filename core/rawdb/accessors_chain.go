@@ -282,6 +282,11 @@ func DeleteBlockStateRoot(db ethdb.KeyValueWriter, blockHash common.Hash) {
 	db.Delete(blockStateRootKey(blockHash.Bytes()))
 }
 
+// HasHotTransactionInfos checks whether tib-<blockNum> exists directly in hot KV.
+func HasHotTransactionInfos(db ethdb.KeyValueReader, blockNum uint64) (bool, error) {
+	return db.Has(txInfoBlockKey(blockNum))
+}
+
 // ancientStateRoots names the freezer table holding the 32-byte
 // post-apply state root for each frozen block, keyed by block number.
 // The KV side of the index remains hash-keyed (`bsr-<hash>`); the

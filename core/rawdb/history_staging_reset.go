@@ -46,7 +46,7 @@ func (m *HistoryStagingManager) BeginResetIntent(ctx context.Context, intent His
 	if present {
 		if current == intent {
 			m.routeMu.Unlock()
-			return nil
+			return m.syncHot()
 		}
 		if !current.Complete || current.NewEpoch != intent.OldEpoch {
 			m.routeMu.Unlock()

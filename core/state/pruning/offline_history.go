@@ -124,6 +124,9 @@ func planOfflineHistory(ctx context.Context, db ethdb.KeyValueStore, opts Offlin
 	if err != nil || !ok || mode != string(opts.Policy.Mode) {
 		return plan, nil, fmt.Errorf("pruning: offline history persisted mode %q (present=%t) differs from %q: %w", mode, ok, opts.Policy.Mode, offlineHistoryCause(err))
 	}
+	if err := snapshots.EnsureManifestDirSynced(opts.SnapshotDir); err != nil {
+		return plan, nil, err
+	}
 	plan.ManifestSHA256, err = offlineHistoryManifestDigest(opts.SnapshotDir)
 	if err != nil {
 		return plan, nil, err
@@ -402,6 +405,9 @@ func offlineHistoryPassContext(ctx context.Context, db ethdb.KeyValueStore, opts
 			return result, err // Publication may already be visible; keep every output.
 		}
 		result.Published = true
+		if err := snapshots.EnsureManifestDirSynced(opts.SnapshotDir); err != nil {
+			return result, err
+		}
 		plan.ManifestSHA256, err = offlineHistoryManifestDigest(opts.SnapshotDir)
 		if err != nil {
 			return result, err

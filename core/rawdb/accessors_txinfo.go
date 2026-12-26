@@ -663,8 +663,25 @@ func readTransactionInfosByBlockWithIdentityStrict(db *ChainDB, blockNum uint64,
 		return infos, true, err
 	}
 	data, ok, err := readValueThenVerifyMiss(db, txInfoBlockKey(blockNum), fmt.Sprintf("transaction infos for block %d", blockNum), nil)
-	if err != nil || !ok {
-		return nil, ok, err
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		if ancientData, ancientOK, ancientErr := readAncientTransactionInfosStrict(db, blockNum); ancientErr != nil || ancientOK {
+			if ancientErr != nil {
+				return nil, ancientOK, ancientErr
+			}
+			ck := makeAncientTxInfoCacheKey(blockNum, ancientData)
+			if cached, hit := db.ancientTxInfos.get(ck); hit {
+				return cached, true, nil
+			}
+			infos, decErr := decodeTransactionRetForBlockWithIdentity(db, ancientData, blockNum, hasIdentity, blockHash, txHashes)
+			if decErr == nil {
+				db.ancientTxInfos.put(ck, infos)
+			}
+			return infos, true, decErr
+		}
+		return nil, false, nil
 	}
 	infos, err := decodeTransactionRetForBlockWithIdentity(db, data, blockNum, hasIdentity, blockHash, txHashes)
 	return infos, true, err
@@ -689,8 +706,25 @@ func readTransactionInfosByBlockStrict(db *ChainDB, blockNum uint64, block *type
 		return infos, true, err
 	}
 	data, ok, err := readValueThenVerifyMiss(db, txInfoBlockKey(blockNum), fmt.Sprintf("transaction infos for block %d", blockNum), nil)
-	if err != nil || !ok {
-		return nil, ok, err
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		if ancientData, ancientOK, ancientErr := readAncientTransactionInfosStrict(db, blockNum); ancientErr != nil || ancientOK {
+			if ancientErr != nil {
+				return nil, ancientOK, ancientErr
+			}
+			ck := makeAncientTxInfoCacheKey(blockNum, ancientData)
+			if cached, hit := db.ancientTxInfos.get(ck); hit {
+				return cached, true, nil
+			}
+			infos, decErr := decodeTransactionRetForBlockWithBlock(db, ancientData, blockNum, block)
+			if decErr == nil {
+				db.ancientTxInfos.put(ck, infos)
+			}
+			return infos, true, decErr
+		}
+		return nil, false, nil
 	}
 	infos, err := decodeTransactionRetForBlockWithBlock(db, data, blockNum, block)
 	return infos, true, err
@@ -919,8 +953,14 @@ func ReadTransactionIndexSinceStrictWithCursor(db *ChainDB, txCursor pointread.C
 	} else {
 		num, ok, err = readHotTransactionIndexStrict(db, txHash)
 	}
-	if err != nil || ok {
-		return num, ok, err
+	if err != nil {
+		return 0, false, err
+	}
+	if ok {
+		if num < minBlock {
+			return 0, false, nil
+		}
+		return num, true, nil
 	}
 	var ancientCoverage uint64
 	if db != nil && db.AncientReader != nil {
@@ -951,7 +991,11 @@ func ReadTransactionIndexSinceStrictWithCursor(db *ChainDB, txCursor pointread.C
 			return num, true, nil
 		}
 		if ancientCoverage <= minBlock {
-			return readColdChainIndexBlockNumberByHash(db, txHash)
+			num, ok, err := readColdChainIndexBlockNumberByHash(db, txHash)
+			if err != nil || !ok || num < minBlock {
+				return 0, false, err
+			}
+			return num, true, nil
 		}
 	}
 	return 0, false, nil

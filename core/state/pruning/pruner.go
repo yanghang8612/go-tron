@@ -167,9 +167,13 @@ type Pruner struct {
 	chainFreezerCache         *snapshots.ChainFreezerVerificationCache
 	historyChunkGC            historyChunkGCState
 
-	quit chan struct{}
-	done chan struct{}
-	once sync.Once
+	quit     chan struct{}
+	done     chan struct{}
+	once     sync.Once
+	startMu  sync.Mutex
+	started  bool
+	stopped  bool
+	doneOnce sync.Once
 
 	passes                            atomic.Uint64
 	errors                            atomic.Uint64
@@ -422,20 +426,36 @@ func PruneRetiredSnapshotFilesContext(ctx context.Context, dir string) (*snapsho
 	return snapshots.PruneRetiredSegmentFilesContextWithVerifier(ctx, dir, pruner.verifyActiveSnapshotManifest)
 }
 
+func (p *Pruner) closeDone() {
+	p.doneOnce.Do(func() { close(p.done) })
+}
+
 func (p *Pruner) Start() error {
 	if p == nil {
 		return nil
 	}
+	p.startMu.Lock()
+	if p.stopped {
+		p.startMu.Unlock()
+		p.closeDone()
+		return errors.New("pruner: already stopped")
+	}
+	if p.started {
+		p.startMu.Unlock()
+		return nil
+	}
+	p.started = true
+	p.startMu.Unlock()
 	if p.chain == nil || p.chain.DB() == nil {
-		close(p.done)
+		p.closeDone()
 		return nil
 	}
 	if err := p.cfg.Policy.Validate(); err != nil {
-		close(p.done)
+		p.closeDone()
 		return err
 	}
 	if p.cfg.Policy.Mode == ModeArchive && p.cfg.Policy.HistoryWindow == 0 {
-		close(p.done)
+		p.closeDone()
 		log.Info("Domain state pruner disabled", "mode", ModeArchive, "reason", "cold history policy not configured")
 		return nil
 	}
@@ -456,7 +476,14 @@ func (p *Pruner) Stop() error {
 	if p == nil {
 		return nil
 	}
+	p.startMu.Lock()
+	wasStarted := p.started
+	p.stopped = true
+	p.startMu.Unlock()
 	p.once.Do(func() { close(p.quit) })
+	if !wasStarted {
+		p.closeDone()
+	}
 	<-p.done
 	p.coldManagerMu.Lock()
 	mgr := p.coldManager
@@ -537,7 +564,7 @@ func (p *Pruner) updateMetrics() {
 }
 
 func (p *Pruner) loop() {
-	defer close(p.done)
+	defer p.closeDone()
 	ticker := time.NewTicker(p.cfg.Interval)
 	defer ticker.Stop()
 	for {

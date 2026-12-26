@@ -210,7 +210,7 @@ func Pow(x, y float64) float64 {
 		// now |1-x| is tiny <= 2**-20, sufficient to compute
 		// log(x) by x - x^2/2 + x^3/3 - x^4/4
 		t := xAbs - 1.0 // t has 20 trailing zeros
-		w := noFMA(t*t) * (0.5 - noFMA(t*noFMA(0.3333333333333333333333-noFMA(t*0.25))))
+		w := noFMA(noFMA(t*t) * (0.5 - noFMA(t*noFMA(0.3333333333333333333333-noFMA(t*0.25)))))
 		u := noFMA(INV_LN2_H * t) // INV_LN2_H has 21 sig. bits
 		v := noFMA(t*INV_LN2_L) - noFMA(w*INV_LN2)
 		t1 = u + v
@@ -262,14 +262,14 @@ func Pow(x, y float64) float64 {
 		)
 		u := xAbs - BP[k] // BP[0]=1.0, BP[1]=1.5
 		v := 1.0 / (xAbs + BP[k])
-		ss = u * v
+		ss = noFMA(u * v)
 		s_h = ss
 		s_h = withLo(s_h, 0)
 		// t_h = x_abs + BP[k] High
 		t_h = 0.0
 		t_h = withHi(t_h, ((ix>>1)|0x20000000)+0x00080000+(k<<18))
 		t_l = xAbs - (t_h - BP[k])
-		s_l = v * (noFMA(u-noFMA(s_h*t_h)) - noFMA(s_h*t_l))
+		s_l = noFMA(v * (noFMA(u-noFMA(s_h*t_h)) - noFMA(s_h*t_l)))
 		// Compute log(x_abs)
 		s2 = noFMA(ss * ss)
 		// L-polynomial via explicit intermediates so every multiply and

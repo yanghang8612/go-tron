@@ -652,6 +652,7 @@ func (w *PostingPruneWorker) runCompactSlice(ctx context.Context) error {
 		if err != nil {
 			if ctx.Err() == nil {
 				w.add("errors", 1)
+				w.nextDelay = max(w.cfg.Interval, time.Second)
 			}
 			return err
 		}

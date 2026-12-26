@@ -52,5 +52,6 @@ func Verify512(publicKey, message, signature []byte) bool {
 	mqpoly_sub_int(logn, t2, t1)
 
 	norm1 := mqpoly_sqnorm(logn, t2)
-	return norm1 < -norm2 && mqpoly_sqnorm_is_acceptable(logn, norm1+norm2)
+	sum := uint64(norm1) + uint64(norm2)
+	return sum < (1<<31) && mqpoly_sqnorm_is_acceptable(logn, uint32(sum))
 }

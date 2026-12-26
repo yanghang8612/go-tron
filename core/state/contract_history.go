@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/state/statecodec"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -52,6 +53,24 @@ func (r *PersistentHistoryReader) contractMetadataAt(addr tcommon.Address, block
 		}
 	}
 	if !accountExists {
+		if headLatest == nil {
+			headLatest, err = r.latestAtHead()
+			if err != nil {
+				return nil, false, err
+			}
+		}
+		if _, headExists, hErr := headLatest.AccountLatest(addr); hErr != nil {
+			return nil, false, hErr
+		} else if headExists {
+			return nil, false, nil
+		}
+		if headTxNum, txErr := r.stateTxNumAtBlockEnd(r.headNum); txErr == nil && headTxNum > 0 {
+			if ch, cErr := r.firstStateDomainChangeByKey(0, headTxNum, rawdb.StateFlatDomainAccountLatest, addr, 0, 0, nil); cErr != nil {
+				return nil, false, cErr
+			} else if ch != nil {
+				return nil, false, nil
+			}
+		}
 		return r.AccountKVAt(addr, kvdomains.ContractMetadata, contractMetaKVKey, blockNum)
 	}
 	envelope, err := DecodeStateAccountV3(accountData)

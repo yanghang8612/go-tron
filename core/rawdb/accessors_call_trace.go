@@ -45,14 +45,14 @@ func callTraceBlockKey(blockNum uint64) []byte {
 	return k
 }
 
-func callTracePostingKey(epoch uint64, addr common.AccountID, firstBlock uint64) []byte {
+func callTracePostingKey(epoch uint64, addr common.AccountID, firstTxNum uint64) []byte {
 	k := make([]byte, len(callTracePostingPrefix)+8+common.AccountIDLength+8)
 	off := copy(k, callTracePostingPrefix)
 	binary.BigEndian.PutUint64(k[off:off+8], epoch)
 	off += 8
 	copy(k[off:off+common.AccountIDLength], addr[:])
 	off += common.AccountIDLength
-	binary.BigEndian.PutUint64(k[off:off+8], firstBlock)
+	binary.BigEndian.PutUint64(k[off:off+8], firstTxNum)
 	return k
 }
 
@@ -383,8 +383,60 @@ func buildHotCallTracePostings(
 			})
 			for _, addr := range addrs {
 				hits := byAddr[addr]
-				// Append onto the last existing frame in this epoch if it has room
-				// and starts strictly before this chunk, else emit fresh 256-row frames.
+				// Inspect existing frames for (epoch, addr) so:
+				// 1) Any orphaned/unsynced post-cur frames or rows (from a crash
+				//    between history/ Sync and chaindata/ StageCallTraceIndex flush)
+				//    are removed idempotently without duplicating hits;
+				// 2) Live 15s ticks coalesce onto the trailing frame when it has
+				//    fewer than CallTracePostingFrameRows entries.
+				prefix := callTracePostingEpochAddrPrefix(epoch, addr)
+				it := db.NewIterator(prefix, nil)
+				var (
+					lastKey  []byte
+					lastHits []CallTraceHit
+				)
+				for it.Next() {
+					frameKey := bytes.Clone(it.Key())
+					frameHits, decErr := decodeCallTracePostingFrame(it.Value())
+					if decErr != nil {
+						it.Release()
+						batch.Close()
+						return indexed, decErr
+					}
+					if len(frameHits) == 0 || frameHits[0].BlockNum >= cur {
+						if delErr := batch.Delete(frameKey); delErr != nil {
+							it.Release()
+							batch.Close()
+							return indexed, delErr
+						}
+						continue
+					}
+					if frameHits[len(frameHits)-1].BlockNum >= cur {
+						keep := 0
+						for keep < len(frameHits) && frameHits[keep].BlockNum < cur {
+							keep++
+						}
+						frameHits = frameHits[:keep]
+						// Force rewrite of the trimmed partial frame even if full.
+						lastKey = frameKey
+						lastHits = frameHits
+						continue
+					}
+					lastKey = frameKey
+					lastHits = frameHits
+				}
+				iterErr := it.Error()
+				it.Release()
+				if iterErr != nil {
+					batch.Close()
+					return indexed, iterErr
+				}
+				if lastKey != nil && len(lastHits) < CallTracePostingFrameRows {
+					merged := make([]CallTraceHit, 0, len(lastHits)+len(hits))
+					merged = append(merged, lastHits...)
+					merged = append(merged, hits...)
+					hits = merged
+				}
 				for start := 0; start < len(hits); {
 					end := start + CallTracePostingFrameRows
 					if end > len(hits) {
@@ -700,6 +752,10 @@ func IterateUnindexedCallTraceBlocks(
 // DeleteRange (falling back to batched deletes on stores without DeleteRange).
 // Zero scattered point tombstones are left behind in Pebble.
 func PruneHotCallTraceEpochs(db ethdb.KeyValueStore, prunedThrough uint64) (int, error) {
+	return PruneHotCallTraceEpochsFrom(db, 0, prunedThrough)
+}
+
+func PruneHotCallTraceEpochsFrom(db ethdb.KeyValueStore, coldFrom, prunedThrough uint64) (int, error) {
 	if db == nil {
 		return 0, errors.New("rawdb: nil db for PruneHotCallTraceEpochs")
 	}
@@ -707,12 +763,21 @@ func PruneHotCallTraceEpochs(db ethdb.KeyValueStore, prunedThrough uint64) (int,
 	if endEpoch == 0 {
 		return 0, nil
 	}
+	var minCoveredEpoch uint64
+	if coldFrom > 1 {
+		minCoveredEpoch = (coldFrom + CallTracePostingEpochBlocks - 1) / CallTracePostingEpochBlocks
+	}
+	if minCoveredEpoch >= endEpoch {
+		return 0, nil
+	}
 
 	// Determine the earliest still-present epoch so we don't issue redundant
 	// DeleteRange calls over already-reclaimed historical epochs.
 	var firstEpoch uint64
 	hasPosting := false
-	it := db.NewIterator(callTracePostingPrefix, nil)
+	var startEpochBytes [8]byte
+	binary.BigEndian.PutUint64(startEpochBytes[:], minCoveredEpoch)
+	it := db.NewIterator(callTracePostingPrefix, startEpochBytes[:])
 	if it.Next() {
 		key := it.Key()
 		if len(key) >= len(callTracePostingPrefix)+8 {
@@ -728,6 +793,9 @@ func PruneHotCallTraceEpochs(db ethdb.KeyValueStore, prunedThrough uint64) (int,
 
 	dropped := 0
 	if hasPosting && firstEpoch < endEpoch {
+		if firstEpoch < minCoveredEpoch {
+			firstEpoch = minCoveredEpoch
+		}
 		startKey := callTracePostingEpochPrefix(firstEpoch)
 		endKey := callTracePostingEpochPrefix(endEpoch)
 		if err := deleteKeyRange(db, startKey, endKey); err != nil {
@@ -739,10 +807,13 @@ func PruneHotCallTraceEpochs(db ethdb.KeyValueStore, prunedThrough uint64) (int,
 	// Reclaim hot call-trace-block-v1 rows in [0, endEpoch*65536), checking
 	// the earliest still-present block first so repeated passes don't emit
 	// redundant range-deletion tombstones over already-reclaimed ranges.
+	minCoveredBlock := minCoveredEpoch * CallTracePostingEpochBlocks
 	blockEnd := endEpoch * CallTracePostingEpochBlocks
 	var firstBlock uint64
 	hasBlock := false
-	bit := db.NewIterator(callTraceBlockPrefix, nil)
+	var startBlkBytes [8]byte
+	binary.BigEndian.PutUint64(startBlkBytes[:], minCoveredBlock)
+	bit := db.NewIterator(callTraceBlockPrefix, startBlkBytes[:])
 	if bit.Next() {
 		key := bit.Key()
 		if len(key) == len(callTraceBlockPrefix)+8 {
@@ -756,6 +827,9 @@ func PruneHotCallTraceEpochs(db ethdb.KeyValueStore, prunedThrough uint64) (int,
 		return dropped, bIterErr
 	}
 	if hasBlock && firstBlock < blockEnd {
+		if firstBlock < minCoveredBlock {
+			firstBlock = minCoveredBlock
+		}
 		if err := DeleteCallTraceBlocksRange(db, firstBlock, blockEnd); err != nil {
 			return dropped, fmt.Errorf("rawdb: prune call-trace blocks [%d,%d): %w", firstBlock, blockEnd, err)
 		}
@@ -817,6 +891,91 @@ func DeleteCallTracePostingsFromEpoch(db ethdb.KeyValueStore, fromEpoch uint64) 
 		return nil
 	}
 	return deleteKeyRange(db, callTracePostingEpochPrefix(fromEpoch), prefixUpperBound(callTracePostingPrefix))
+}
+
+// CleanupOrphanedCallTracesAbove deletes any hot call-trace-block-v1-* rows
+// strictly above headNum and trims/deletes any call-trace-posting-v1-* frames
+// containing hits strictly above headNum after an unclean split-store crash.
+func CleanupOrphanedCallTracesAbove(db ethdb.KeyValueStore, headNum uint64) (bool, error) {
+	if db == nil || headNum == ^uint64(0) {
+		return false, nil
+	}
+	var startSuffix [8]byte
+	binary.BigEndian.PutUint64(startSuffix[:], headNum+1)
+	it := db.NewIterator(callTraceBlockPrefix, startSuffix[:])
+	hasFutureBlocks := it.Next()
+	iterErr := it.Error()
+	it.Release()
+	if iterErr != nil {
+		return false, iterErr
+	}
+	ctRow, hasStage, err := ReadStageProgressRow(db, StageCallTraceIndex)
+	if err != nil {
+		return false, err
+	}
+	if !hasFutureBlocks && (!hasStage || ctRow.BlockNum <= headNum) {
+		return false, nil
+	}
+	if hasFutureBlocks {
+		if err := deleteKeyRange(db, callTraceBlockKey(headNum+1), prefixUpperBound(callTraceBlockPrefix)); err != nil {
+			return false, err
+		}
+	}
+	headEpoch := CallTracePostingEpoch(headNum)
+	if headEpoch < ^uint64(0) {
+		if err := DeleteCallTracePostingsFromEpoch(db, headEpoch+1); err != nil {
+			return false, err
+		}
+	}
+	// Trim or delete any posting frames in headEpoch that already recorded hits > headNum.
+	epPrefix := callTracePostingEpochPrefix(headEpoch)
+	pit := db.NewIterator(epPrefix, nil)
+	pbatch := db.NewBatch()
+	defer pbatch.Close()
+	pending := 0
+	for pit.Next() {
+		k := bytes.Clone(pit.Key())
+		hits, decErr := decodeCallTracePostingFrame(pit.Value())
+		if decErr != nil {
+			pit.Release()
+			return false, decErr
+		}
+		if len(hits) == 0 || hits[0].BlockNum > headNum {
+			if err := pbatch.Delete(k); err != nil {
+				pit.Release()
+				return false, err
+			}
+			pending++
+			continue
+		}
+		if hits[len(hits)-1].BlockNum > headNum {
+			keep := 0
+			for keep < len(hits) && hits[keep].BlockNum <= headNum {
+				keep++
+			}
+			val, encErr := encodeCallTracePostingFrame(hits[:keep])
+			if encErr != nil {
+				pit.Release()
+				return false, encErr
+			}
+			if err := pbatch.Put(k, val); err != nil {
+				pit.Release()
+				return false, err
+			}
+			pending++
+		}
+	}
+	pErr := pit.Error()
+	pit.Release()
+	if pErr != nil {
+		return false, pErr
+	}
+	if pending > 0 {
+		if err := pbatch.Write(); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func deleteKeyRange(db ethdb.KeyValueStore, start, end []byte) error {

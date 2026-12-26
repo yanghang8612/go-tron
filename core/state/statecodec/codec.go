@@ -244,6 +244,9 @@ func consumeMessage(data []byte, msg protoreflect.Message) error {
 			return errors.New("statecodec: fields are not strictly ordered")
 		}
 		previous = fd.Number()
+		if od := fd.ContainingOneof(); od != nil && !od.IsSynthetic() && msg.WhichOneof(od) != nil {
+			return fmt.Errorf("statecodec: multiple fields set in oneof %s", od.FullName())
+		}
 		if typeCode&0x3f != kindCode(fd.Kind()) {
 			return fmt.Errorf("statecodec: field %s kind mismatch", fd.FullName())
 		}
@@ -396,7 +399,8 @@ func scalarIsDefault(kind protoreflect.Kind, value protoreflect.Value) bool {
 		protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
 		return value.Uint() == 0
 	case protoreflect.FloatKind, protoreflect.DoubleKind:
-		return value.Float() == 0
+		f := value.Float()
+		return f == 0 && !math.Signbit(f)
 	case protoreflect.StringKind:
 		return value.String() == ""
 	case protoreflect.BytesKind:

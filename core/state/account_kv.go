@@ -2468,10 +2468,6 @@ func (s *StateDB) GetAccountKVAsOf(owner tcommon.Address, domain kvdomains.KVDom
 	if !kvdomains.IsRegistered(domain) {
 		return nil, false, fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain))
 	}
-	obj := s.getStateObject(owner)
-	if obj == nil || obj.deleted {
-		return nil, false, nil
-	}
 	targetTxNum, err := snapshots.StateDomainHistoryTxNumAtBlockEnd(s.accountKVIndex(), targetBlock)
 	if err != nil {
 		return nil, false, err
@@ -2490,9 +2486,9 @@ func (s *StateDB) GetAccountKVAsOfTxNum(owner tcommon.Address, domain kvdomains.
 	if !kvdomains.IsRegistered(domain) {
 		return nil, false, fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain))
 	}
-	obj := s.getStateObject(owner)
-	if obj == nil || obj.deleted {
-		return nil, false, nil
+	idx := s.accountKVIndex()
+	if idx == nil {
+		return nil, false, ErrStateDomainHistoryUnavailable
 	}
 	cfg, err := stateDomainHistoryConfig()
 	if err != nil {
@@ -2501,7 +2497,12 @@ func (s *StateDB) GetAccountKVAsOfTxNum(owner tcommon.Address, domain kvdomains.
 	if cfg.ReadHotAccountKVAsOf == nil {
 		return nil, false, ErrStateDomainHistoryUnavailable
 	}
-	return cfg.ReadHotAccountKVAsOf(s.accountKVIndex(), owner, domain, key, targetTxNum, headTxNum)
+	if !tcommon.IsSystemAccount(owner) && domain != kvdomains.ContractRuntimeState && domain != kvdomains.WitnessCapsule && cfg.ReadHotAccountLatestAsOf != nil {
+		if _, exists, err := cfg.ReadHotAccountLatestAsOf(idx, owner, targetTxNum, headTxNum); err != nil || !exists {
+			return nil, false, err
+		}
+	}
+	return cfg.ReadHotAccountKVAsOf(idx, owner, domain, key, targetTxNum, headTxNum)
 }
 
 // IterateAccountKVAsOf reconstructs a domain prefix at the end of targetBlock
@@ -2509,10 +2510,6 @@ func (s *StateDB) GetAccountKVAsOfTxNum(owner tcommon.Address, domain kvdomains.
 func (s *StateDB) IterateAccountKVAsOf(owner tcommon.Address, domain kvdomains.KVDomain, prefix []byte, targetBlock, headBlock uint64, fn func(key, value []byte) (bool, error)) error {
 	if !kvdomains.IsRegistered(domain) {
 		return fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain))
-	}
-	obj := s.getStateObject(owner)
-	if obj == nil || obj.deleted {
-		return nil
 	}
 	targetTxNum, err := snapshots.StateDomainHistoryTxNumAtBlockEnd(s.accountKVIndex(), targetBlock)
 	if err != nil {
@@ -2531,9 +2528,9 @@ func (s *StateDB) IterateAccountKVAsOfTxNum(owner tcommon.Address, domain kvdoma
 	if !kvdomains.IsRegistered(domain) {
 		return fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain))
 	}
-	obj := s.getStateObject(owner)
-	if obj == nil || obj.deleted {
-		return nil
+	idx := s.accountKVIndex()
+	if idx == nil {
+		return ErrStateDomainHistoryUnavailable
 	}
 	cfg, err := stateDomainHistoryConfig()
 	if err != nil {
@@ -2542,7 +2539,12 @@ func (s *StateDB) IterateAccountKVAsOfTxNum(owner tcommon.Address, domain kvdoma
 	if cfg.IterateHotAccountKVPrefixAsOf == nil {
 		return ErrStateDomainHistoryUnavailable
 	}
-	return cfg.IterateHotAccountKVPrefixAsOf(s.accountKVIndex(), owner, domain, prefix, targetTxNum, headTxNum, fn)
+	if !tcommon.IsSystemAccount(owner) && domain != kvdomains.ContractRuntimeState && domain != kvdomains.WitnessCapsule && cfg.ReadHotAccountLatestAsOf != nil {
+		if _, exists, err := cfg.ReadHotAccountLatestAsOf(idx, owner, targetTxNum, headTxNum); err != nil || !exists {
+			return err
+		}
+	}
+	return cfg.IterateHotAccountKVPrefixAsOf(idx, owner, domain, prefix, targetTxNum, headTxNum, fn)
 }
 
 // GetAccountKVBatch resolves many keys in one owner/domain, returning
@@ -2556,7 +2558,13 @@ func (s *StateDB) GetAccountKVBatch(owner tcommon.Address, domain kvdomains.KVDo
 	if len(keys) == 0 {
 		return out, nil
 	}
+	hadErr := s.Error() != nil
 	obj := s.getStateObject(owner)
+	if !hadErr {
+		if err := s.Error(); err != nil {
+			return nil, err
+		}
+	}
 	if obj == nil || obj.deleted {
 		return out, nil
 	}
@@ -2580,7 +2588,7 @@ func (s *StateDB) GetAccountKVBatch(owner tcommon.Address, domain kvdomains.KVDo
 	if reader, ok := s.accountKVLatestReader.(accountKVLatestGenerationBatchReader); ok {
 		values, err := reader.KVLatestBatch(owner, obj.accountKVGeneration, domain, pending)
 		if err != nil {
-			return nil, err
+			return nil, s.recordStateError(fmt.Sprintf("batch read account kv %s domain=%d", owner.Hex(), domain), err)
 		}
 		for key, value := range values {
 			out[key] = value
@@ -2590,7 +2598,7 @@ func (s *StateDB) GetAccountKVBatch(owner tcommon.Address, domain kvdomains.KVDo
 	for _, key := range pending {
 		value, ok, err := s.readAccountKVLatest(owner, obj.accountKVGeneration, domain, key)
 		if err != nil {
-			return nil, err
+			return nil, s.recordStateError(fmt.Sprintf("batch read account kv %s domain=%d key=%x", owner.Hex(), domain, key), err)
 		}
 		if ok {
 			out[string(key)] = value
@@ -3168,7 +3176,7 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 	if err := s.Error(); err != nil {
 		return err
 	}
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return nil
 	}
 	var (

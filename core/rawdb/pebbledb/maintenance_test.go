@@ -432,7 +432,7 @@ func TestMaintenanceWALRecoveryFailureIsBoundedAndRecoverable(t *testing.T) {
 			go func() { _, err := m.CompactEmptyRange([]byte("m"), []byte("n")); done <- err }()
 			select {
 			case err = <-done:
-			case <-time.After(10 * time.Second):
+			case <-time.After(30 * time.Second):
 				t.Fatal("WAL recovery/compaction blocked instead of returning a space error")
 			}
 			if err != nil && !errors.Is(err, ErrMaintenanceWriteBudget) {

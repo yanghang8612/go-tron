@@ -1245,6 +1245,9 @@ func buildAccountHistoryRoutingWithPolicy(
 				if s.history.FromTxNum < shard.FromTxNum || s.history.ToTxNum > shard.ToTxNum {
 					continue
 				}
+				if s.accessor.Size > historyRoutingMaxAccessorBytes {
+					continue
+				}
 				if _, ok := old.metadata.covered[s.pairID]; !ok {
 					hasUncovered = true
 					break
@@ -1444,6 +1447,11 @@ func buildAccountHistoryRoutingShard(
 			}
 			cost, e := accountRoutingDictionaryCost(dir, s.accessor)
 			if errors.Is(e, errSystemHistoryRoutingBudget) {
+				if added > 0 {
+					budgetTruncated = true
+					stopAdding = true
+					break
+				}
 				continue
 			}
 			if e != nil {
@@ -1470,6 +1478,11 @@ func buildAccountHistoryRoutingShard(
 			bit := uint64(1) << (uint(srcIdx) / accountRoutingBucketSources)
 			e = scanOneSource(ctx, s, bit)
 			if errors.Is(e, errSystemHistoryRoutingBudget) {
+				if added > 0 {
+					budgetTruncated = true
+					stopAdding = true
+					break
+				}
 				continue
 			}
 			if e != nil {
@@ -1506,6 +1519,10 @@ func buildAccountHistoryRoutingShard(
 			}
 			cost, e := accountRoutingDictionaryCost(dir, s.accessor)
 			if errors.Is(e, errSystemHistoryRoutingBudget) {
+				if len(toScan) > 0 {
+					budgetTruncated = true
+					break
+				}
 				continue
 			}
 			if e != nil {
@@ -1837,10 +1854,15 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 	if len(shards) > 0 {
 		lastTo = shards[len(shards)-1].ToTxNum
 	}
+	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 	if t := manifestHistorySources(manifest); t != nil {
 		for _, s := range t.sources {
 			count++
 			if !s.paired {
+				continue
+			}
+			history := manifest.Segments[s.row]
+			if accessor, ok := cfg.HistoryAccessorRef(manifest, history); !ok || accessor.Size > historyRoutingMaxAccessorBytes {
 				continue
 			}
 			if len(shards) == 0 {
@@ -1848,7 +1870,6 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 				tailUncovered++
 				continue
 			}
-			history := manifest.Segments[s.row]
 			if history.FromTxNum > lastTo {
 				uncovered++
 				tailUncovered++
@@ -1864,14 +1885,13 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 			}
 		}
 	} else {
-		cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 		for _, history := range manifest.Segments {
 			if history.Kind != SegmentHistory || history.normalizedDataset() != SegmentDatasetStateDomainChange {
 				continue
 			}
 			count++
 			accessor, ok := cfg.HistoryAccessorRef(manifest, history)
-			if !ok {
+			if !ok || accessor.Size > historyRoutingMaxAccessorBytes {
 				continue
 			}
 			if len(shards) == 0 {

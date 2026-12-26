@@ -298,6 +298,9 @@ func readFirstIndexedStateKVEntriesBatch(
 					return err
 				}
 				for _, idx := range waitMap {
+					if skipped != nil {
+						skipped[idx] = true
+					}
 					if block == ^uint64(0) || block >= endBlock {
 						delete(pending, idx)
 					} else {
@@ -314,13 +317,14 @@ func readFirstIndexedStateKVEntriesBatch(
 	// to canonical TRON 0x41 addresses so aliased non-0x41 prefixes can neither
 	// read nor poison negative proofs for canonical owners.
 	if view, ok := db.(*stateHistoryQueryTailView); ok && view.hotCache != nil && view.solidBlock > 0 && owner[0] == 0x41 {
+		prunedHotTx, _, _ := ReadStageProgress(db, StageSnapshotHotPrune)
 		immutableEnd := min(to, view.solidBlock)
-		if from <= immutableEnd {
+		if from <= immutableEnd && targetTx >= prunedHotTx {
 			pending := make(map[int]uint64, len(entries))
 			queriedFrom := make(map[int]uint64, len(entries))
 			postingGens := make(map[int]uint64, len(entries))
 			for idx, entry := range entries {
-				hit, okResolved, resumeFrom, postingGen := view.hotCache.lookupSolidPosting(entry.latestKey, from, immutableEnd, targetTx, headTx)
+				hit, okResolved, resumeFrom, postingGen := view.hotCache.lookupSolidPostingWithPruneTx(entry.latestKey, from, immutableEnd, targetTx, headTx, prunedHotTx)
 				if okResolved && (hit == nil || hit.Owner == owner) {
 					if hit != nil {
 						onHit(entry, hit)
@@ -347,7 +351,7 @@ func readFirstIndexedStateKVEntriesBatch(
 						if skipped[idx] {
 							continue
 						}
-						view.hotCache.recordSolidPosting(postingGens[idx], entries[idx].latestKey, from, resumeFrom, immutableEnd, hits[idx])
+						view.hotCache.recordSolidPostingWithPruneTx(postingGens[idx], entries[idx].latestKey, from, resumeFrom, immutableEnd, prunedHotTx, hits[idx])
 					}
 				}
 			}

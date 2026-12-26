@@ -63,7 +63,7 @@ func (s *StateDB) materializeAccountResource(obj *stateObject) (err error) {
 }
 
 func (s *StateDB) writeAccountResource(obj *stateObject) error {
-	if obj == nil || obj.account == nil {
+	if obj == nil || obj.deleted || obj.account == nil {
 		return nil
 	}
 	prevLoaded := obj.accountResourceRawLoaded
@@ -87,7 +87,7 @@ func (s *StateDB) writeAccountResource(obj *stateObject) error {
 }
 
 func (s *StateDB) mutateAccountResource(obj *stateObject, mutate func(*corepb.Account_AccountResource)) error {
-	if obj == nil || obj.account == nil {
+	if obj == nil || obj.deleted || obj.account == nil {
 		return nil
 	}
 	if err := s.materializeAccountResource(obj); err != nil {

@@ -24,8 +24,23 @@ func BytesToHash(b []byte) Hash {
 }
 
 func HexToHash(s string) Hash {
-	b, _ := hex.DecodeString(s)
-	return BytesToHash(b)
+	return BytesToHash(FromHex(s))
+}
+
+// ParseHashHex strictly parses a 64-character hex string (with optional 0x/0X
+// prefix) into a 32-byte Hash, rejecting malformed or wrong-length inputs.
+func ParseHashHex(s string) (Hash, error) {
+	if len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		s = s[2:]
+	}
+	if len(s) != HashLength*2 {
+		return Hash{}, fmt.Errorf("invalid hash hex length %d (want %d)", len(s), HashLength*2)
+	}
+	var h Hash
+	if _, err := hex.Decode(h[:], []byte(s)); err != nil {
+		return Hash{}, err
+	}
+	return h, nil
 }
 
 func Sha256(data []byte) Hash {

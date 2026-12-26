@@ -1,10 +1,13 @@
 package snapshots
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -295,5 +298,109 @@ func TestV1AuditB2_PartialTxRangeVerificationTruncatesHistoryDeletion(t *testing
 		if _, ok, err := rawdb.ReadStateDomainChange(db, b, 1); err != nil || !ok {
 			t.Fatalf("block %d changeset should survive: ok=%v err=%v", b, ok, err)
 		}
+	}
+}
+
+func TestDeepReview_ColdH04EnsureManifestDirSyncedAndM08M05(t *testing.T) {
+	// 1. COLD H-04: EnsureManifestDirSynced blocks hot-pruning gates after a post-rename
+	// syncDir error until directory sync succeeds.
+	dir := t.TempDir()
+	injected := errors.New("injected post-rename dir sync failure")
+	prevHook := testWriteManifestPostRenameSyncHook
+	failSync := true
+	testWriteManifestPostRenameSyncHook = func(syncTarget string) error {
+		if failSync {
+			return injected
+		}
+		return syncSnapshotDir(syncTarget)
+	}
+	defer func() { testWriteManifestPostRenameSyncHook = prevHook }()
+
+	if err := PublishManifest(dir, NewManifest(1, 2, nil)); !errors.Is(err, injected) {
+		t.Fatalf("PublishManifest post-rename sync err = %v, want %v", err, injected)
+	}
+	if err := EnsureManifestDirSynced(dir); !errors.Is(err, injected) {
+		t.Fatalf("EnsureManifestDirSynced while dir sync failing = %v, want %v", err, injected)
+	}
+	failSync = false
+	if err := EnsureManifestDirSynced(dir); err != nil {
+		t.Fatalf("EnsureManifestDirSynced after recovery = %v, want nil", err)
+	}
+	// Subsequent calls must short-circuit without re-invoking the hook.
+	failSync = true
+	if err := EnsureManifestDirSynced(dir); err != nil {
+		t.Fatalf("EnsureManifestDirSynced after already synced = %v, want nil", err)
+	}
+	testWriteManifestPostRenameSyncHook = prevHook
+
+	// 2. COLD M-08: V13 accessor block reader rejects storedLen > rawLen before allocation.
+	h := stateDomainChangeBinaryAccessorV6Header{
+		version:    stateDomainChangeBinaryAccessorVersionV13,
+		headerSize: stateDomainChangeBinaryAccessorV7HeaderSize,
+		keyDataLen: 1024,
+	}
+	totalSize := historyAccessorFileEnd(h)
+	blk := stateDomainChangeBinaryAccessorV6Block{
+		keyCount: 1,
+		dataOff:  h.headerSize,
+		dataLen:  128, // storedLen = 128 > rawLen = 16
+		rawLen:   16,
+	}
+	if _, err := stateDomainChangeBinaryAccessorV6ReadBlock(bytes.NewReader(make([]byte, totalSize)), totalSize, h, blk, 0); err == nil || !strings.Contains(err.Error(), "stored length exceeds raw length") {
+		t.Fatalf("expected V13 storedLen > rawLen rejection, got: %v", err)
+	}
+
+	// 3. COLD M-05: EventLogCompactionConfig.AuthenticatedFrontier prevents merging
+	// an anchored <= frontier segment with an anchored > frontier segment.
+	evDir := t.TempDir()
+	evDB := rawdb.NewChainDB(rawdb.NewMemoryDatabase(), nil)
+	defer evDB.Close()
+	addr20 := make([]byte, 20)
+	addr20[19] = 0x09
+	buildAnchoredPair := func(b uint64) []SegmentRef {
+		blk, infos := eventLogTestBlock(t, b, []*corepb.TransactionInfo_Log{
+			{Address: addr20, Data: []byte("m05")},
+		})
+		if err := rawdb.WriteBlock(evDB, blk); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteTransactionInfosByBlock(evDB, blk.Number(), infos); err != nil {
+			t.Fatal(err)
+		}
+		evRef, err := BuildEventLogSegmentFromChain(evDB, evDir, fmt.Sprintf("log/ev-%d-%d.seg", b, b), b, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idxRef, err := BuildEventLogIndexSegmentFromEventLogSegments(evDir, []SegmentRef{evRef}, fmt.Sprintf("log/ev-%d-%d.idx", b, b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		evRef.SourceBlockHash = blk.Hash().Hex()
+		return []SegmentRef{evRef, idxRef}
+	}
+	refs := append(buildAnchoredPair(1), buildAnchoredPair(2)...)
+	mEv := NewManifest(0, 0, refs)
+	if err := PublishManifest(evDir, mEv); err != nil {
+		t.Fatal(err)
+	}
+	_, okCross, err := selectEventLogCompactionRun(evDir, mEv, EventLogCompactionConfig{
+		TargetBlocks:             4,
+		MaxSourceSegments:        4,
+		MinV5MergeSegments:       2,
+		HasAuthenticatedFrontier: true,
+		AuthenticatedFrontier:    1, // block 1 authenticated, block 2 ahead of frontier!
+	}.withDefaults())
+	if err != nil || okCross {
+		t.Fatalf("selectEventLogCompactionRun merged across AuthenticatedFrontier=1: ok=%v err=%v", okCross, err)
+	}
+	_, okWithin, err := selectEventLogCompactionRun(evDir, mEv, EventLogCompactionConfig{
+		TargetBlocks:             4,
+		MaxSourceSegments:        4,
+		MinV5MergeSegments:       2,
+		HasAuthenticatedFrontier: true,
+		AuthenticatedFrontier:    2,
+	}.withDefaults())
+	if err != nil || !okWithin {
+		t.Fatalf("selectEventLogCompactionRun within AuthenticatedFrontier=2: ok=%v err=%v", okWithin, err)
 	}
 }

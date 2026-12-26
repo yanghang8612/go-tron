@@ -1198,17 +1198,20 @@ func (s *v2Store) readFrame(segment *v2SegmentReader, frameIndex int) (*v2Decode
 	s.cacheMu.Lock()
 	load.frame, load.err = frame, err
 	delete(s.cacheLoads, key)
-	if err == nil && !segment.expired.Load() && s.cacheEvictGen == evictGen && uint64(len(frame.data)) <= s.cacheLimit {
-		value := v2CacheValue{key: key, frame: frame, size: uint64(len(frame.data))}
-		element := s.cacheList.PushFront(value)
-		s.cacheItems[key] = element
-		s.cacheBytes += value.size
-		for s.cacheBytes > s.cacheLimit && s.cacheList.Len() > 0 {
-			oldest := s.cacheList.Back()
-			oldValue := oldest.Value.(v2CacheValue)
-			delete(s.cacheItems, oldValue.key)
-			s.cacheList.Remove(oldest)
-			s.cacheBytes -= oldValue.size
+	if err == nil && frame != nil && !segment.expired.Load() && s.cacheEvictGen == evictGen {
+		frameCacheBytes := uint64(len(frame.data)) + uint64(cap(frame.records))*8
+		if frameCacheBytes <= s.cacheLimit {
+			value := v2CacheValue{key: key, frame: frame, size: frameCacheBytes}
+			element := s.cacheList.PushFront(value)
+			s.cacheItems[key] = element
+			s.cacheBytes += value.size
+			for s.cacheBytes > s.cacheLimit && s.cacheList.Len() > 0 {
+				oldest := s.cacheList.Back()
+				oldValue := oldest.Value.(v2CacheValue)
+				delete(s.cacheItems, oldValue.key)
+				s.cacheList.Remove(oldest)
+				s.cacheBytes -= oldValue.size
+			}
 		}
 	}
 	close(load.done)

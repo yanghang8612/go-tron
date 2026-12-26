@@ -87,11 +87,13 @@ func (s *StateDB) Domains() *DomainState {
 }
 
 func (s *StateDB) TemporalDomains(headTxNum uint64) statedomains.TemporalTx {
+	commitment := NewDomainCommitmentState(s)
+	commitment.captureBeforeOnRecord = true
 	tx := statedomains.NewSharedDomainTx(statedomains.SharedDomainTxConfig{
 		Latest:     s.Domains(),
 		Writer:     s.Domains(),
 		History:    NewDomainHistoryState(s, headTxNum),
-		Commitment: NewDomainCommitmentState(s),
+		Commitment: commitment,
 	})
 	tx.SetTxNum(headTxNum)
 	return tx
@@ -152,15 +154,16 @@ func (d *DomainHistoryState) GetAsOf(owner tcommon.Address, domain kvdomains.KVD
 }
 
 type DomainCommitmentState struct {
-	afterCompute      func()
-	legacyBefore      map[string]rawdb.StateCommitmentDelta
-	state             *StateDB
-	generation        statedomains.GenerationResolver
-	latestReader      domainCommitmentLatestReader
-	touches           map[domainCommitmentTouch]int
-	touchCapacityHint int
-	touchValues       []domainCommitmentCapturedValue
-	touchedCount      int
+	afterCompute          func()
+	legacyBefore          map[string]rawdb.StateCommitmentDelta
+	state                 *StateDB
+	generation            statedomains.GenerationResolver
+	latestReader          domainCommitmentLatestReader
+	touches               map[domainCommitmentTouch]int
+	touchCapacityHint     int
+	touchValues           []domainCommitmentCapturedValue
+	touchedCount          int
+	captureBeforeOnRecord bool
 }
 
 type domainCommitmentTouch struct {
@@ -333,6 +336,26 @@ func (d *DomainCommitmentState) reserveTouches(capacity int) {
 	}
 }
 
+func (d *DomainCommitmentState) ensureKVLatestBeforeCaptured(reader domainCommitmentLatestReader, owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, key []byte) error {
+	if d == nil || !d.captureBeforeOnRecord || d.hasKVLatestBefore(owner, generation, domain, key) {
+		return nil
+	}
+	if reader == nil || (d.latestReader == nil && (d.state == nil || (d.state.db == nil && d.state.accountKVIndexStore == nil && d.state.accountKVLatestReader == nil))) {
+		d.recordKVLatestBefore(owner, generation, domain, key, nil, false, false, true)
+		return nil
+	}
+	val, present, err := reader.KVLatest(owner, generation, domain, key)
+	if err != nil {
+		return err
+	}
+	var encoded []byte
+	if present {
+		encoded = rawdb.EncodeStateKVLatestValue(val)
+	}
+	d.recordKVLatestBefore(owner, generation, domain, key, encoded, present, false, true)
+	return nil
+}
+
 func (d *DomainCommitmentState) RecordCommitmentMutations(ctx context.Context, mutations []statedomains.Mutation) error {
 	if err := contextError(ctx); err != nil {
 		return err
@@ -340,6 +363,7 @@ func (d *DomainCommitmentState) RecordCommitmentMutations(ctx context.Context, m
 	if d == nil || d.state == nil || len(mutations) == 0 {
 		return nil
 	}
+	reader := d.latestReaderOrDefault()
 	for _, mutation := range mutations {
 		if err := contextError(ctx); err != nil {
 			return err
@@ -350,15 +374,24 @@ func (d *DomainCommitmentState) RecordCommitmentMutations(ctx context.Context, m
 		}
 		switch mutation.Kind {
 		case statedomains.MutationPut:
+			if err := d.ensureKVLatestBeforeCaptured(reader, mutation.Owner, generation, mutation.Domain, mutation.Key); err != nil {
+				return err
+			}
 			if len(mutation.EncodedValue) != 0 {
 				d.recordKVLatestEncodedValue(mutation.Owner, generation, mutation.Domain, mutation.Key, mutation.EncodedValue)
 			} else {
 				d.recordKVLatestValue(mutation.Owner, generation, mutation.Domain, mutation.Key, mutation.Value, true, true)
 			}
 		case statedomains.MutationDel:
+			if err := d.ensureKVLatestBeforeCaptured(reader, mutation.Owner, generation, mutation.Domain, mutation.Key); err != nil {
+				return err
+			}
 			d.recordKVLatestValue(mutation.Owner, generation, mutation.Domain, mutation.Key, nil, false, true)
 		case statedomains.MutationDelPrefix:
-			if err := d.iterateKVLatestPrefix(mutation.Owner, generation, mutation.Domain, mutation.Key, func(key, _ []byte) (bool, error) {
+			if err := d.iterateKVLatestPrefix(mutation.Owner, generation, mutation.Domain, mutation.Key, func(key, val []byte) (bool, error) {
+				if d.captureBeforeOnRecord && !d.hasKVLatestBefore(mutation.Owner, generation, mutation.Domain, key) {
+					d.recordKVLatestBefore(mutation.Owner, generation, mutation.Domain, key, rawdb.EncodeStateKVLatestValue(val), true, false, true)
+				}
 				d.recordKVLatestValue(mutation.Owner, generation, mutation.Domain, key, nil, false, false)
 				return true, nil
 			}); err != nil {

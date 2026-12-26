@@ -479,7 +479,28 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 							if covErr != nil {
 								return Stats{}, covErr
 							}
+							blockTxAligned := false
 							if covered {
+								if txRange, hasTxRange, txErr := rawdb.ReadStateTxRange(w.DB, prunedBlock); txErr != nil {
+									return Stats{}, fmt.Errorf("pruning: verify hot-pruned block %d tx range: %w", prunedBlock, txErr)
+								} else if hasTxRange {
+									blockTxAligned = txRange.EndTxNum <= prunedTx
+								} else if coldMgr, releaseCold, mgrErr := w.pinColdManager(coverage); mgrErr != nil {
+									return Stats{}, fmt.Errorf("pruning: open cold manager for hot-pruned block %d: %w", prunedBlock, mgrErr)
+								} else if coldMgr != nil {
+									coldRange, hasColdRange, coldErr := coldMgr.StateTxRangeForBlockContext(ctx, prunedBlock)
+									if releaseCold != nil {
+										releaseCold()
+									}
+									if coldErr != nil {
+										return Stats{}, fmt.Errorf("pruning: verify cold tx range for hot-pruned block %d: %w", prunedBlock, coldErr)
+									}
+									if hasColdRange && coldRange != nil {
+										blockTxAligned = coldRange.EndTxNum <= prunedTx
+									}
+								}
+							}
+							if covered && blockTxAligned {
 								stats.VerifiedHotPrunedThrough = prunedBlock
 								stats.VerifiedHotPrunedThroughTx = prunedTx
 							}
@@ -508,6 +529,11 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 		stats.DomainChangePrunedThrough = hotStats.MaxDeletedHistoryBlock
 		stats.DomainChangePrunedThroughTx = hotStats.MaxDeletedHistoryBlockTx
 		if hotStats.MaxDeletedHistoryBlockTx != 0 && w.SnapshotDir != "" {
+			if syncer, ok := w.DB.(interface{ SyncKeyValue() error }); ok {
+				if syncErr := syncer.SyncKeyValue(); syncErr != nil {
+					return Stats{}, fmt.Errorf("pruning: sync hot history delete batch before progress update: %w", syncErr)
+				}
+			}
 			metadataStarted = time.Now()
 			progressErr := snapshots.UpdateHotPruneProgress(w.SnapshotDir, hotStats.MaxDeletedHistoryBlock, hotStats.MaxDeletedHistoryBlockTx)
 			stats.HistoryMetadataDuration += time.Since(metadataStarted)
@@ -757,6 +783,9 @@ func (w Worker) pruneStateCodeRowsContext(ctx context.Context, db Store, headNum
 	// Fast read-only precheck before snapshots.OpenManager so passes without
 	// any CodeDomain latest snapshot skip opening a temporary Manager, loading
 	// the persistent verification cache, and cloning the manifest.
+	if err := snapshots.EnsureManifestDirSynced(w.SnapshotDir); err != nil {
+		return 0, err
+	}
 	roManifest, err := snapshots.LoadProductionManifestReadOnly(w.SnapshotDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1225,6 +1254,9 @@ func (w Worker) newSnapshotStateDomainChangeCoverageGate(ctx context.Context) (*
 	if w.Policy.Mode != ModeArchive || w.SnapshotDir == "" {
 		return gate, nil
 	}
+	if err := snapshots.EnsureManifestDirSynced(w.SnapshotDir); err != nil {
+		return nil, err
+	}
 	manifest, err := snapshots.LoadProductionManifest(w.SnapshotDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1335,6 +1367,9 @@ func (w Worker) newSnapshotStateDomainChangeCoverageGateForPrune(ctx context.Con
 	}
 	if w.Policy.Mode != ModeArchive || w.SnapshotDir == "" {
 		return gate, nil
+	}
+	if err := snapshots.EnsureManifestDirSynced(w.SnapshotDir); err != nil {
+		return nil, err
 	}
 	manifest, err := snapshots.LoadProductionManifestReadOnly(w.SnapshotDir)
 	if err != nil {

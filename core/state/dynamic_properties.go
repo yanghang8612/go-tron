@@ -602,9 +602,20 @@ func (dp *DynamicProperties) AttachTVMLazyLoader(sysKV *StateDB) {
 	if dp == nil || sysKV == nil {
 		return
 	}
+	var loaded map[string]struct{}
+	if len(dp.dirty)+len(dp.stringDirty) > 0 {
+		loaded = make(map[string]struct{}, len(dp.dirty)+len(dp.stringDirty))
+		for k := range dp.dirty {
+			loaded[k] = struct{}{}
+		}
+		for k := range dp.stringDirty {
+			loaded[k] = struct{}{}
+		}
+	}
 	dp.lazyLoader = &dpLazyLoader{
 		state:      sysKV,
 		baseLoaded: tvmExecutionDPKeySet,
+		loaded:     loaded,
 	}
 }
 
@@ -703,6 +714,28 @@ func (dp *DynamicProperties) ensureLazyString(key string) {
 	}
 }
 
+func (dp *DynamicProperties) ensureAllLazyInt() {
+	if dp == nil || dp.lazyLoader == nil {
+		return
+	}
+	for k := range defaultProps {
+		if !isDerivedDPKey(k) {
+			dp.ensureLazyInt(k)
+		}
+	}
+}
+
+func (dp *DynamicProperties) ensureAllLazyString() {
+	if dp == nil || dp.lazyLoader == nil {
+		return
+	}
+	for k := range defaultStringProps {
+		if !isDerivedDPKey(k) {
+			dp.ensureLazyString(k)
+		}
+	}
+}
+
 func (dp *DynamicProperties) loadDerivedStrict(store derivedDynamicPropertyReader) error {
 	if store == nil {
 		return nil
@@ -756,13 +789,18 @@ func loadDynamicPropertiesFromDerivedStore(store derivedDynamicPropertyReader, s
 	}
 	vals, err := sysKV.SystemKVGetBatch(kvdomains.SystemDynamicProperty, keys)
 	if err != nil {
+		sysKV.recordStateError("load dynamic properties", err)
 		return dp
 	}
 	for k := range defaultProps {
 		if isDerivedDPKey(k) {
 			continue
 		}
-		if v, ok := vals[k]; ok && len(v) == 8 {
+		if v, ok := vals[k]; ok {
+			if len(v) != 8 {
+				sysKV.recordStateError("decode dynamic property", fmt.Errorf("dynamic property %q has length %d, want 8", k, len(v)))
+				continue
+			}
 			val := int64(binary.BigEndian.Uint64(v))
 			dp.props[k] = val
 			dp.syncIntSlot(k, val)
@@ -912,9 +950,7 @@ func DefaultDPInt64(key string) (int64, bool) {
 
 // Set sets a value and marks the key dirty when the stored value changes.
 func (dp *DynamicProperties) Set(key string, value int64) {
-	if dp.lazyLoader != nil {
-		dp.lazyLoader.markLoaded(key)
-	}
+	dp.ensureLazyInt(key)
 	if current, ok := dp.props[key]; ok && current == value {
 		return
 	}
@@ -947,6 +983,7 @@ func (dp *DynamicProperties) Set(key string, value int64) {
 // The result is unsorted; callers that need stability (e.g. the conformance
 // digest) must sort it themselves.
 func (dp *DynamicProperties) Keys() []string {
+	dp.ensureAllLazyInt()
 	out := make([]string, 0, len(dp.props))
 	for k := range dp.props {
 		out = append(out, k)
@@ -957,6 +994,7 @@ func (dp *DynamicProperties) Keys() []string {
 // StringKeys returns every currently-known string-typed DP key.
 // The result is unsorted; callers that need stability must sort it themselves.
 func (dp *DynamicProperties) StringKeys() []string {
+	dp.ensureAllLazyString()
 	out := make([]string, 0, len(dp.stringProps))
 	for k := range dp.stringProps {
 		out = append(out, k)
@@ -990,6 +1028,7 @@ func (dp *DynamicProperties) SetStateFlag(v int64) {
 // Defaults to params.MaintenanceSkipSlots unless explicitly overridden in props.
 func (dp *DynamicProperties) MaintenanceSkipSlots() int64 {
 	if dp != nil {
+		dp.ensureLazyInt("maintenance_skip_slots")
 		if v, ok := dp.props["maintenance_skip_slots"]; ok && v >= 0 {
 			return v
 		}
@@ -1557,6 +1596,7 @@ func (dp *DynamicProperties) ShieldedTransactionCreateAccountFee() int64 {
 
 // All returns a read-only copy of all dynamic properties.
 func (dp *DynamicProperties) All() map[string]int64 {
+	dp.ensureAllLazyInt()
 	result := make(map[string]int64, len(dp.props))
 	for k, v := range dp.props {
 		result[k] = v
@@ -2415,15 +2455,14 @@ func (dp *DynamicProperties) SetVersionNumber(v int64) {
 
 // GetString returns the value and existence flag for a string-typed DP key.
 func (dp *DynamicProperties) GetString(key string) (string, bool) {
+	dp.ensureLazyString(key)
 	v, ok := dp.stringProps[key]
 	return v, ok
 }
 
 // SetString sets a string-typed DP key and marks it dirty when it changes.
 func (dp *DynamicProperties) SetString(key string, value string) {
-	if dp.lazyLoader != nil {
-		dp.lazyLoader.markLoaded(key)
-	}
+	dp.ensureLazyString(key)
 	if current, ok := dp.stringProps[key]; ok && current == value {
 		return
 	}

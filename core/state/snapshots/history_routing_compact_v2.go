@@ -22,7 +22,7 @@ const (
 	compactRoutingSourceEntryBytes = 40 // pairID(32) + toTxNum(8)
 	compactRoutingRootEntryBytes   = 40 // firstKeyHash(8) + dirPageSHA256(32)
 	compactRoutingDirPageBytes     = 4096
-	compactRoutingDirEntryBytes    = 56 // firstKeyHash(8) + dataRelOff(8) + compLen(4) + rawLen(4) + pageSHA256(32)
+	compactRoutingDirEntryBytes    = 56                                                       // firstKeyHash(8) + dataRelOff(8) + compLen(4) + rawLen(4) + pageSHA256(32)
 	compactRoutingDirEntries       = compactRoutingDirPageBytes / compactRoutingDirEntryBytes // 73 exact (4088B + 8B zero pad)
 	compactRoutingPageRecords      = 1024
 	compactRoutingPageStoredRaw    = uint32(1 << 31)
@@ -234,7 +234,7 @@ func validateCompactRoutingDirectoryPage(meta *compactRoutingMetadata, index uin
 		if i > 0 && e.firstKeyHash <= prevHash {
 			return corruptErr
 		}
-		if e.compLen == 0 || e.rawLen == 0 || e.rawLen > compactRoutingPageMaxRawBytes {
+		if e.compLen == 0 || e.rawLen == 0 || e.rawLen > compactRoutingPageMaxRawBytes || e.compLen > compactRoutingPageMaxRawBytes+1024 {
 			return corruptErr
 		}
 		if e.storedRaw && e.compLen != e.rawLen {
@@ -316,12 +316,13 @@ func decodeAndValidateCompactRoutingDataPage(
 }
 
 // Uncompressed columnar page layout:
-//   [0:2]                      col2Offset (uint16 BE, byte offset where Col 2 starts)
-//   [2:10]                     firstKeyHash (uint64 BE)
-//   [10:col2Offset]            (n-1) uvarints: delta_i = hash[i] - hash[i-1] - 1
-//   [col2Offset:col3Offset]    n * srcIdxBytes (1B if sources<=256, else 2B BE)
-//   [col3Offset:col4Offset]    ceil(n/8) bytes: singleBucket bitmap (bit i == 1 => mask == 1<<(maxSrcIdx[i]/32))
-//   [col4Offset:len(raw)]      excCount * maskBytes (LE uint64 truncated to maskBytes) for rows with bit i == 0
+//
+//	[0:2]                      col2Offset (uint16 BE, byte offset where Col 2 starts)
+//	[2:10]                     firstKeyHash (uint64 BE)
+//	[10:col2Offset]            (n-1) uvarints: delta_i = hash[i] - hash[i-1] - 1
+//	[col2Offset:col3Offset]    n * srcIdxBytes (1B if sources<=256, else 2B BE)
+//	[col3Offset:col4Offset]    ceil(n/8) bytes: singleBucket bitmap (bit i == 1 => mask == 1<<(maxSrcIdx[i]/32))
+//	[col4Offset:len(raw)]      excCount * maskBytes (LE uint64 truncated to maskBytes) for rows with bit i == 0
 func validateCompactRoutingRawPage(
 	meta *compactRoutingMetadata,
 	raw []byte,

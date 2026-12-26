@@ -71,14 +71,12 @@ func readHotAccountTrace(db ethdb.KeyValueReader, owner []byte, blockNum int64) 
 		return 0, false, fmt.Errorf("account trace: negative block %d", blockNum)
 	}
 	key := accountTraceKey(owner, blockNum)
-	exists, err := db.Has(key)
+	data, exists, err := readPresentValue(db, key, fmt.Sprintf("account trace for block %d", blockNum))
 	if err != nil || !exists {
 		return 0, false, err
 	}
-	data, err := db.Get(key)
-	if err != nil || len(data) == 0 {
-		return 0, false, err
-	}
+	// Proto3 marshals AccountTrace{Balance: 0} as 0 bytes; key presence with an
+	// empty payload represents an authentic zero-balance trace.
 	var at contractpb.AccountTrace
 	if err := proto.Unmarshal(data, &at); err != nil {
 		return 0, false, fmt.Errorf("account trace: unmarshal: %w", err)

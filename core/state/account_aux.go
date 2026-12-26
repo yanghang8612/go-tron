@@ -212,7 +212,7 @@ func clearTRC10PointCache(obj *stateObject) {
 }
 
 func trc10PointValue(obj *stateObject, domain kvdomains.KVDomain, key []byte) (int64, bool, bool) {
-	if obj == nil || !obj.trc10PointLoaded || obj.trc10PointDomain != domain || obj.trc10PointKey != string(key) {
+	if obj == nil || obj.deleted || !obj.trc10PointLoaded || obj.trc10PointDomain != domain || obj.trc10PointKey != string(key) {
 		return 0, false, false
 	}
 	return obj.trc10PointValue, obj.trc10PointExists, true
@@ -318,7 +318,7 @@ func (s *StateDB) setAccountAuxValue(addr tcommon.Address, domain kvdomains.KVDo
 		}
 	}()
 	encoded := encodeAccountAuxInt64(value)
-	if obj := s.stateObjects[addr]; isTRC10BalanceDomain(domain) && obj != nil {
+	if obj := s.stateObjects[addr]; isTRC10BalanceDomain(domain) && obj != nil && !obj.deleted {
 		if previous, exists, cached := trc10PointValue(obj, domain, key); cached {
 			var previousEncoded []byte
 			if exists {

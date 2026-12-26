@@ -95,6 +95,7 @@ type Collector struct {
 	stats        Stats
 	loaded       bool
 	closed       bool
+	dirCleaned   bool
 }
 
 // Stats returns a snapshot of collector accounting. In particular,
@@ -311,21 +312,30 @@ func (c *Collector) LoadInterruptible(writer ethdb.KeyValueWriter, interrupted f
 
 // Close removes any temporary run files and rejects future collector use.
 func (c *Collector) Close() error {
-	if c == nil || c.closed {
+	if c == nil {
 		return nil
 	}
-	c.closed = true
-	c.releaseRows()
-	c.runFiles = nil
-	if c.dir == "" {
+	if !c.closed {
+		c.closed = true
+		c.releaseRows()
+		c.runFiles = nil
+	}
+	if c.dir == "" || c.dirCleaned {
 		return nil
 	}
-	return os.RemoveAll(c.dir)
+	if err := os.RemoveAll(c.dir); err != nil {
+		return err
+	}
+	c.dirCleaned = true
+	return nil
 }
 
 func (c *Collector) append(e entry) error {
 	if err := c.validateAppend(); err != nil {
 		return err
+	}
+	if e.op != opPut && e.op != opDelete {
+		return fmt.Errorf("etl: unknown operation %d", e.op)
 	}
 	c.seq++
 	e.seq = c.seq
@@ -338,6 +348,17 @@ func (c *Collector) append(e entry) error {
 		capacity := min(2*cap(c.rows), collectorRowsPoolMaxCapacity)
 		rows := make([]entry, len(c.rows), capacity)
 		copy(rows, c.rows)
+		if c.rowBuffer != nil {
+			clear(*c.rowBuffer)
+			*c.rowBuffer = rows[:0]
+		}
+		c.rows = rows
+	} else if len(c.rows) == cap(c.rows) && c.rowBuffer != nil {
+		capacity := max(2*cap(c.rows), 16)
+		rows := make([]entry, len(c.rows), capacity)
+		copy(rows, c.rows)
+		clear(*c.rowBuffer)
+		*c.rowBuffer = rows[:0]
 		c.rows = rows
 	}
 	c.rows = append(c.rows, e)
@@ -350,11 +371,23 @@ func (c *Collector) append(e entry) error {
 		c.stats.InputPuts++
 	case opDelete:
 		c.stats.InputDeletes++
-	default:
-		return fmt.Errorf("etl: unknown operation %d", e.op)
 	}
 	if c.bufferBytes >= c.opts.BufferLimit {
-		return c.spillBuffer()
+		if err := c.spillBuffer(); err != nil {
+			last := len(c.rows) - 1
+			c.rows[last] = entry{}
+			c.rows = c.rows[:last]
+			c.seq--
+			c.bufferBytes -= size
+			c.stats.Collected--
+			c.stats.InputBytes -= uint64(size)
+			if e.op == opPut {
+				c.stats.InputPuts--
+			} else {
+				c.stats.InputDeletes--
+			}
+			return err
+		}
 	}
 	return nil
 }
@@ -1171,11 +1204,17 @@ func readRunEntryReuse(r *bufio.Reader, keyBuffer, valueBuffer *[]byte) (entry, 
 	*keyBuffer = resizeRunEntryBuffer(*keyBuffer, int(keyLen))
 	e.key = *keyBuffer
 	if _, err := io.ReadFull(r, e.key); err != nil {
+		if errors.Is(err, io.EOF) {
+			return entry{}, io.ErrUnexpectedEOF
+		}
 		return entry{}, err
 	}
 	*valueBuffer = resizeRunEntryBuffer(*valueBuffer, int(valueLen))
 	e.value = *valueBuffer
 	if _, err := io.ReadFull(r, e.value); err != nil {
+		if errors.Is(err, io.EOF) {
+			return entry{}, io.ErrUnexpectedEOF
+		}
 		return entry{}, err
 	}
 	return e, nil

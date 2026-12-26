@@ -2,11 +2,15 @@ package rawdb
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
 
 	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
+	"github.com/tronprotocol/go-tron/core/types"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 )
 
 // CompactAncientV2Record adapts transaction-info ID compaction to the Ancient
@@ -40,7 +44,7 @@ func CompactTransactionInfoIDsForBlock(retData, blockData []byte) (data []byte, 
 // transaction-ID parser used by receipt compaction, avoiding allocation of a
 // complete Block/Transaction protobuf graph during Ancient V2 migration.
 func AncientTransactionIndexEntries(blockNum uint64, blockData []byte) ([]rawdbfreezer.TransactionIndexEntry, error) {
-	hashes, err := transactionHashesFromBlockWire(blockData)
+	hashes, err := canonicalTransactionHashesFromBlockWire(blockData)
 	if err != nil {
 		return nil, err
 	}
@@ -76,9 +80,56 @@ func compactTransactionInfoIDsForHashes(retData []byte, hashes [][sha256.Size]by
 	return compact, infoCount, removed, err
 }
 
-// transactionHashesFromBlockWire derives transaction IDs without allocating
-// full Block and Transaction protobuf graphs. A TRON transaction ID is the
-// SHA-256 hash of Transaction.raw_data.
+// canonicalTransactionHashesFromBlockWire derives canonical Java transaction IDs
+// for Ancient V2 transaction-index lookups, falling back to per-transaction
+// protobuf decoding on synthetic header-less test blocks.
+func canonicalTransactionHashesFromBlockWire(data []byte) ([][sha256.Size]byte, error) {
+	if _, _, txHashes, err := types.ExtractBlockWireIdentity(context.Background(), data, nil); err == nil {
+		hashes := make([][sha256.Size]byte, len(txHashes))
+		for i, h := range txHashes {
+			hashes[i] = [sha256.Size]byte(h)
+		}
+		return hashes, nil
+	}
+	count, err := countRepeatedBytesField(data, 1)
+	if err != nil {
+		return nil, fmt.Errorf("count block transactions: %w", err)
+	}
+	hashes := make([][sha256.Size]byte, 0, count)
+	rest := data
+	for len(rest) > 0 {
+		number, wireType, tagLen := protowire.ConsumeTag(rest)
+		if tagLen < 0 {
+			return nil, protowire.ParseError(tagLen)
+		}
+		rest = rest[tagLen:]
+		if number == 1 && wireType == protowire.BytesType {
+			txBytes, fieldLen := protowire.ConsumeBytes(rest)
+			if fieldLen < 0 {
+				return nil, protowire.ParseError(fieldLen)
+			}
+			var txPB corepb.Transaction
+			if err := proto.Unmarshal(txBytes, &txPB); err != nil {
+				return nil, err
+			}
+			h := types.CanonicalJavaTransactionHash(types.NewTransactionFromPB(&txPB))
+			hashes = append(hashes, [sha256.Size]byte(h))
+			rest = rest[fieldLen:]
+			continue
+		}
+		fieldLen := protowire.ConsumeFieldValue(number, wireType, rest)
+		if fieldLen < 0 {
+			return nil, protowire.ParseError(fieldLen)
+		}
+		rest = rest[fieldLen:]
+	}
+	return hashes, nil
+}
+
+// transactionHashesFromBlockWire derives wire-exact transaction IDs without
+// allocating full Block and Transaction protobuf graphs. Receipt ID compaction
+// intentionally uses wire-exact hashes so exceptional non-canonical wire rows
+// retain their explicit TransactionInfo.Id bytes untouched.
 func transactionHashesFromBlockWire(data []byte) ([][sha256.Size]byte, error) {
 	count, err := countRepeatedBytesField(data, 1)
 	if err != nil {

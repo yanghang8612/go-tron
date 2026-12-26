@@ -791,7 +791,9 @@ func TestBatch4AuditRegressions(t *testing.T) {
 	}{
 		{"zero32", make([]byte, 32), true},
 		{"short4", []byte{1, 2, 3, 4}, true},
-		{"long40", bytes.Repeat([]byte{0xaa}, 40), true},
+		// >32B CodeHash must NOT truncate into the 32B runtime cache (HasCodeHash=false)
+		// so TVM EXTCODEHASH reads the full slice and raises Java DataWord's >32B error.
+		{"long40", bytes.Repeat([]byte{0xaa}, 40), false},
 	} {
 		meta := &contractpb.SmartContract{
 			OriginAddress: addr.Bytes(),

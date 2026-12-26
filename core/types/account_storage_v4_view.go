@@ -44,6 +44,10 @@ func AccountStorageCoreV4CodeHash(data []byte) ([]byte, error) {
 			value, _ := d.take(int(n))
 			if bit == 24 {
 				hash = value
+			} else if bit == 27 {
+				if err := validateProtoUnknownWire(value); err != nil {
+					return nil, err
+				}
 			}
 		default:
 			value, err := d.i64()

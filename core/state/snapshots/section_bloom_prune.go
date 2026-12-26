@@ -77,9 +77,29 @@ func pruneHotSectionBlooms(db ethdb.KeyValueStore, dir string, manifest *Manifes
 		return nil, err
 	}
 	result := new(PruneHotSectionBloomResult)
+	expectedNextSection := uint64(0)
+	if bounds.hasLastPrunedBlock {
+		expectedNextSection = (bounds.lastPrunedBlock + 1) / rawdb.SectionBloomBlockPerSection
+	}
 	for _, ref := range sectionBloomRefsAscending(manifest) {
 		if bounds.hasLastPrunedBlock && ref.ToTxNum <= bounds.lastPrunedBlock {
 			continue
+		}
+		refStartSec := ref.FromTxNum / rawdb.SectionBloomBlockPerSection
+		if bounds.requireProgressHash && refStartSec > expectedNextSection {
+			hasHotGap := false
+			if err := rawdb.IterateSectionBloomRows(db, func(section, _ uint64, _ []byte) (bool, error) {
+				if section >= expectedNextSection && section < refStartSec {
+					hasHotGap = true
+					return false, nil
+				}
+				return section < refStartSec, nil
+			}); err != nil {
+				return nil, err
+			}
+			if hasHotGap {
+				break
+			}
 		}
 		if err := CheckSectionBloomSegment(dir, ref); err != nil {
 			return nil, err
@@ -123,6 +143,7 @@ func pruneHotSectionBlooms(db ethdb.KeyValueStore, dir string, manifest *Manifes
 			}
 		}
 		markSectionBloomProcessedToBlock(result, ref.ToTxNum, processedHash, hasProcessedHash)
+		expectedNextSection = ref.ToTxNum/rawdb.SectionBloomBlockPerSection + 1
 	}
 	return result, nil
 }

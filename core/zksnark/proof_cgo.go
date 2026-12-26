@@ -1,4 +1,4 @@
-//go:build sapling
+//go:build sapling && cgo
 
 package zksnark
 
@@ -12,7 +12,11 @@ package zksnark
 import "C"
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -20,17 +24,51 @@ import (
 	"unsafe"
 
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"golang.org/x/crypto/blake2b"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
 	saplingSpendParamHash  = "25fd9a0d1c1be0526c14662947ae95b758fe9f3d7fb7f55e9b4437830dcc6215a7ce3ea465914b157715b7a4d681389ea4aa84438190e185d5e4c93574d3a19a"
 	saplingOutputParamHash = "a1cb23b93256adce5bce2cb09cefbc96a1d16572675ceb691e9a3626ec15b5b546926ff1c536cfe3a9df07d796b32fdfc3e5d99d65567257bf286cd2858d71a6"
+
+	maxProofVerifyCacheEntries = 4096
 )
 
 var (
-	initProofParamsOnce sync.Once
-	initProofParamsErr  error
+	initProofParamsMu   sync.Mutex
+	initProofParamsDone bool
+
+	proofVerifyCacheMu sync.RWMutex
+	proofVerifyCache   = make(map[[32]byte]bool, 256)
 )
+
+func computeProofVerifyCacheKey(c *contractpb.ShieldedTransferContract, valueBalance int64, sighash []byte) ([32]byte, bool) {
+	encoded, err := (proto.MarshalOptions{Deterministic: true}).Marshal(c)
+	if err != nil {
+		return [32]byte{}, false
+	}
+	h := sha256.New()
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], uint64(valueBalance))
+	_, _ = h.Write(buf[:])
+	binary.BigEndian.PutUint64(buf[:], uint64(len(sighash)))
+	_, _ = h.Write(buf[:])
+	_, _ = h.Write(sighash)
+	_, _ = h.Write(encoded)
+	var key [32]byte
+	copy(key[:], h.Sum(nil))
+	return key, true
+}
+
+func recordProofVerifyCache(key [32]byte, valid bool) {
+	proofVerifyCacheMu.Lock()
+	if len(proofVerifyCache) >= maxProofVerifyCacheEntries {
+		clear(proofVerifyCache)
+	}
+	proofVerifyCache[key] = valid
+	proofVerifyCacheMu.Unlock()
+}
 
 func verifyShieldedTransfer(c *contractpb.ShieldedTransferContract, valueBalance int64, sighash []byte) error {
 	if err := ensureProofParams(); err != nil {
@@ -38,6 +76,18 @@ func verifyShieldedTransfer(c *contractpb.ShieldedTransferContract, valueBalance
 	}
 	if err := validateShieldedTransferProofInputs(c, sighash); err != nil {
 		return err
+	}
+	cacheKey, cacheOK := computeProofVerifyCacheKey(c, valueBalance, sighash)
+	if cacheOK {
+		proofVerifyCacheMu.RLock()
+		cachedValid, exists := proofVerifyCache[cacheKey]
+		proofVerifyCacheMu.RUnlock()
+		if exists {
+			if cachedValid {
+				return nil
+			}
+			return errors.New("cached invalid shielded proof")
+		}
 	}
 
 	ctx := C.librustzcash_sapling_verification_ctx_init()
@@ -58,6 +108,9 @@ func verifyShieldedTransfer(c *contractpb.ShieldedTransferContract, valueBalance
 			cuchar(sighash),
 		)
 		if !bool(ok) {
+			if cacheOK {
+				recordProofVerifyCache(cacheKey, false)
+			}
 			return errors.New("librustzcashSaplingCheckSpend error")
 		}
 	}
@@ -71,6 +124,9 @@ func verifyShieldedTransfer(c *contractpb.ShieldedTransferContract, valueBalance
 			cuchar(recv.Zkproof),
 		)
 		if !bool(ok) {
+			if cacheOK {
+				recordProofVerifyCache(cacheKey, false)
+			}
 			return errors.New("librustzcashSaplingCheckOutput error")
 		}
 	}
@@ -82,7 +138,13 @@ func verifyShieldedTransfer(c *contractpb.ShieldedTransferContract, valueBalance
 		cuchar(sighash),
 	)
 	if !bool(ok) {
+		if cacheOK {
+			recordProofVerifyCache(cacheKey, false)
+		}
 		return errors.New("librustzcashSaplingFinalCheck error")
+	}
+	if cacheOK {
+		recordProofVerifyCache(cacheKey, true)
 	}
 	return nil
 }
@@ -256,31 +318,34 @@ func checkProofParams() error {
 }
 
 func ensureProofParams() error {
-	initProofParamsOnce.Do(func() {
-		spend, output, ok := findProofParams()
-		if !ok {
-			initProofParamsErr = ErrProofParamsUnavailable
-			return
-		}
-		spendBytes := []byte(spend)
-		outputBytes := []byte(output)
-		spendHash := C.CString(saplingSpendParamHash)
-		outputHash := C.CString(saplingOutputParamHash)
-		defer C.free(unsafe.Pointer(spendHash))
-		defer C.free(unsafe.Pointer(outputHash))
-		C.librustzcash_init_zksnark_params(
-			cuchar(spendBytes),
-			C.size_t(len(spendBytes)),
-			spendHash,
-			cuchar(outputBytes),
-			C.size_t(len(outputBytes)),
-			outputHash,
-		)
-	})
-	return initProofParamsErr
+	initProofParamsMu.Lock()
+	defer initProofParamsMu.Unlock()
+	if initProofParamsDone {
+		return nil
+	}
+	spend, output, ok := findVerifiedProofParams()
+	if !ok {
+		return ErrProofParamsUnavailable
+	}
+	spendBytes := []byte(spend)
+	outputBytes := []byte(output)
+	spendHash := C.CString(saplingSpendParamHash)
+	outputHash := C.CString(saplingOutputParamHash)
+	defer C.free(unsafe.Pointer(spendHash))
+	defer C.free(unsafe.Pointer(outputHash))
+	C.librustzcash_init_zksnark_params(
+		cuchar(spendBytes),
+		C.size_t(len(spendBytes)),
+		spendHash,
+		cuchar(outputBytes),
+		C.size_t(len(outputBytes)),
+		outputHash,
+	)
+	initProofParamsDone = true
+	return nil
 }
 
-func findProofParams() (string, string, bool) {
+func findVerifiedProofParams() (string, string, bool) {
 	dirs := []string{
 		os.Getenv("GTRON_ZKSNARK_PARAMS"),
 		os.Getenv("ZCASH_PARAMS_DIR"),
@@ -302,16 +367,31 @@ func findProofParams() (string, string, bool) {
 		}
 		spend := filepath.Join(dir, "sapling-spend.params")
 		output := filepath.Join(dir, "sapling-output.params")
-		if fileExists(spend) && fileExists(output) {
+		if verifyParamFileBlake2b(spend, saplingSpendParamHash) && verifyParamFileBlake2b(output, saplingOutputParamHash) {
 			return spend, output, true
 		}
 	}
 	return "", "", false
 }
 
-func fileExists(path string) bool {
+func verifyParamFileBlake2b(path string, expectedHex string) bool {
 	st, err := os.Stat(path)
-	return err == nil && !st.IsDir()
+	if err != nil || st.IsDir() || st.Size() <= 0 {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	h, err := blake2b.New512(nil)
+	if err != nil {
+		return false
+	}
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	return hex.EncodeToString(h.Sum(nil)) == expectedHex
 }
 
 func validateShieldedTRC20Spend(spend ShieldedTRC20Spend) error {

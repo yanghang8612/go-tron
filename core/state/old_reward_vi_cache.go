@@ -328,14 +328,14 @@ func (s *StateDB) OldRewardVISum(witness tcommon.Address, begin, end, currentCyc
 		if s.Error() != nil {
 			return nil, false
 		}
-		if totalReward == 0 {
+		if totalReward <= 0 {
 			continue
 		}
 		totalVote := s.ReadCycleVote(cycle, witness[:])
 		if s.Error() != nil {
 			return nil, false
 		}
-		if totalVote == 0 {
+		if totalVote <= 0 {
 			continue
 		}
 		numScratch.SetInt64(totalReward)
@@ -365,6 +365,11 @@ func (s *StateDB) OldRewardVISum(witness tcommon.Address, begin, end, currentCyc
 			entry.setCycle(cycle, loadedDeltas[i])
 		}
 	}
+	for cycle := begin; cycle < end; cycle++ {
+		if !entry.hasCycle(cycle) {
+			return nil, false
+		}
+	}
 	entry.hits.Add(1)
 	if end-1 > cache.maxLoadedCycle {
 		cache.maxLoadedCycle = end - 1
@@ -375,8 +380,11 @@ func (s *StateDB) OldRewardVISum(witness tcommon.Address, begin, end, currentCyc
 func sumCachedOldRewardDeltas(entry *oldRewardWitnessCycles, begin, end int64) *big.Int {
 	viSum := new(big.Int)
 	for cycle := begin; cycle < end; cycle++ {
-		if d := entry.deltas[int(cycle)]; d != nil {
-			viSum.Add(viSum, d)
+		idx := int(cycle)
+		if idx >= 0 && idx < len(entry.deltas) {
+			if d := entry.deltas[idx]; d != nil {
+				viSum.Add(viSum, d)
+			}
 		}
 	}
 	return viSum

@@ -132,6 +132,15 @@ func readBlock(db *ChainDB, number uint64, reusable bool) *types.Block {
 	}
 	data, err := db.Get(blockKey(number))
 	if err != nil {
+		// Re-probe ancient storage in case the freezer promoted number and
+		// pruned hot b-<number> between the first ancient read and db.Get.
+		if ancientData, ok := readAncient(db, ancientBlocks, number); ok {
+			block, err := unmarshalStoredBlock(ancientData, reusable)
+			if err != nil {
+				return nil
+			}
+			return block
+		}
 		return nil
 	}
 	block, err := unmarshalStoredBlock(data, reusable)
@@ -208,15 +217,11 @@ func ReadBlockNumberStrict(db *ChainDB, hash common.Hash) (uint64, bool, error) 
 		return 0, false, fmt.Errorf("rawdb: nil database during read block number")
 	}
 	key := blockHashKey(hash.Bytes())
-	exists, err := db.Has(key)
+	data, exists, err := readValueThenVerifyMiss(db, key, fmt.Sprintf("block number lookup %x", hash.Bytes()), nil)
 	if err != nil {
 		return 0, false, err
 	}
 	if exists {
-		data, err := db.Get(key)
-		if err != nil {
-			return 0, false, err
-		}
 		if len(data) != 8 {
 			return 0, true, fmt.Errorf("rawdb: block number lookup %x has length %d, want 8", hash.Bytes(), len(data))
 		}
@@ -224,10 +229,12 @@ func ReadBlockNumberStrict(db *ChainDB, hash common.Hash) (uint64, bool, error) 
 	}
 	if db.chainIndex != nil {
 		num, ok, err := db.chainIndex.BlockNumberByHash(hash)
-		if err != nil || !ok {
-			return 0, ok, err
+		if err != nil {
+			return 0, false, err
 		}
-		return num, true, nil
+		if ok {
+			return num, true, nil
+		}
 	}
 	if db.AncientReader != nil {
 		candidate := binary.BigEndian.Uint64(hash[:8])
@@ -281,7 +288,16 @@ func ReadBlockHash(db *ChainDB, number uint64) (common.Hash, bool) {
 			return hash, true
 		}
 	}
-	return readBlockHashRawKV(db, number)
+	if hash, ok := readBlockHashRawKV(db, number); ok {
+		return hash, true
+	}
+	if data, ok := readAncient(db, ancientBlocks, number); ok {
+		hash, err := types.BlockHashFromRaw(data)
+		if err == nil {
+			return hash, true
+		}
+	}
+	return common.Hash{}, false
 }
 
 // ReadBlockHashKV is the hot/layered-store variant of ReadBlockHash.

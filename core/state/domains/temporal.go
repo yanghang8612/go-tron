@@ -84,6 +84,7 @@ type SharedDomainTx struct {
 	writer     Writer
 	history    AsOfReader
 	commitment CommitmentProcessor
+	flushErr   error
 	closed     bool
 }
 
@@ -107,7 +108,7 @@ func NewSharedDomainTx(cfg SharedDomainTxConfig) *SharedDomainTx {
 }
 
 func (tx *SharedDomainTx) SetTxNum(txNum uint64) {
-	if tx == nil {
+	if tx == nil || tx.closed {
 		return
 	}
 	tx.txNum = txNum
@@ -211,6 +212,10 @@ func (tx *SharedDomainTx) Flush(ctx context.Context) error {
 	if err := tx.checkOpen(); err != nil {
 		return err
 	}
+	if tx.writer == nil {
+		return ErrNilWriter
+	}
+	recorded := false
 	if recorder, ok := tx.commitment.(CommitmentMutationRecorder); ok {
 		// The recorder consumes mutations synchronously and copies the logical
 		// keys it retains. Passing the overlay-owned view avoids cloning every
@@ -219,8 +224,15 @@ func (tx *SharedDomainTx) Flush(ctx context.Context) error {
 		if err := recorder.RecordCommitmentMutations(ctx, tx.overlay.mutationsView()); err != nil {
 			return err
 		}
+		recorded = true
 	}
-	return tx.overlay.FlushTo(tx.writer)
+	if err := tx.overlay.FlushTo(tx.writer); err != nil {
+		if recorded {
+			tx.flushErr = err
+		}
+		return err
+	}
+	return nil
 }
 
 func (tx *SharedDomainTx) Discard() {
@@ -276,6 +288,9 @@ func (tx *SharedDomainTx) Metrics() Metrics {
 func (tx *SharedDomainTx) checkOpen() error {
 	if tx == nil || tx.closed {
 		return ErrTemporalTxClosed
+	}
+	if tx.flushErr != nil {
+		return tx.flushErr
 	}
 	return nil
 }

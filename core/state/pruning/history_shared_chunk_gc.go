@@ -240,6 +240,7 @@ func (w Worker) historyChunkBucketCovered(ctx context.Context, coverage *snapsho
 		hotComplete = true
 		hotCorrupt  bool
 		previousEnd uint64
+		hotByBlock  map[uint64]rawdb.StateTxRange
 	)
 	err := rawdb.IterateStateTxRangesByBlockRangeBorrowed(w.DB, first, last, func(row *rawdb.StateTxRange) (bool, error) {
 		if err := ctx.Err(); err != nil {
@@ -249,6 +250,10 @@ func (w Worker) historyChunkBucketCovered(ctx context.Context, coverage *snapsho
 			hotCorrupt = true
 			return false, nil
 		}
+		if hotByBlock == nil {
+			hotByBlock = make(map[uint64]rawdb.StateTxRange)
+		}
+		hotByBlock[row.BlockNum] = *row
 		if hotComplete {
 			if hotCount >= rawdb.StateHistoryChunkBucketBlocks || row.BlockNum != first+hotCount || (hotCount > 0 && row.BeginTxNum <= previousEnd) {
 				hotComplete = false
@@ -292,37 +297,21 @@ func (w Worker) historyChunkBucketCovered(ctx context.Context, coverage *snapsho
 	}
 	defer release()
 
-	coldCount := uint64(0)
-	coldComplete := true
-	var coldPrevEnd uint64
+	coldByBlock := make(map[uint64]rawdb.StateTxRange, rawdb.StateHistoryChunkBucketBlocks)
+	coldCorrupt := false
 	err = coldMgr.IterateStateTxRangesByBlockRangeContext(ctx, first, last, func(row *rawdb.StateTxRange) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if coldCount >= rawdb.StateHistoryChunkBucketBlocks || row.BlockNum != first+coldCount || row.BlockHash == (common.Hash{}) || row.EndTxNum < row.BeginTxNum || (coldCount > 0 && row.BeginTxNum <= coldPrevEnd) {
-			coldComplete = false
+		if row.BlockNum < first || row.BlockNum > last || row.BlockHash == (common.Hash{}) || row.EndTxNum < row.BeginTxNum {
+			coldCorrupt = true
 			return false, nil
 		}
-		if hotCount > 0 {
-			hotRow, hotPresent, err := rawdb.ReadStateTxRange(w.DB, row.BlockNum)
-			if err != nil {
-				return false, err
-			}
-			if hotPresent && (hotRow == nil || *hotRow != *row) {
-				coldComplete = false
-				return false, nil
-			}
-		}
-		covered, err := coverage.covers(row.BeginTxNum, row.EndTxNum)
-		if err != nil {
-			return false, err
-		}
-		if !covered {
-			coldComplete = false
+		if hotRow, ok := hotByBlock[row.BlockNum]; ok && hotRow != *row {
+			coldCorrupt = true
 			return false, nil
 		}
-		coldPrevEnd = row.EndTxNum
-		coldCount++
+		coldByBlock[row.BlockNum] = *row
 		return true, nil
 	})
 	if err != nil {
@@ -331,5 +320,29 @@ func (w Worker) historyChunkBucketCovered(ctx context.Context, coverage *snapsho
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
-	return coldComplete && coldCount == rawdb.StateHistoryChunkBucketBlocks, nil
+	if coldCorrupt {
+		return false, nil
+	}
+	var unionPrevEnd uint64
+	for blk := first; blk <= last; blk++ {
+		row, ok := coldByBlock[blk]
+		if !ok {
+			row, ok = hotByBlock[blk]
+		}
+		if !ok || row.BlockNum != blk || row.BlockHash == (common.Hash{}) || row.EndTxNum < row.BeginTxNum || (blk > first && row.BeginTxNum <= unionPrevEnd) {
+			return false, nil
+		}
+		covered, covErr := coverage.covers(row.BeginTxNum, row.EndTxNum)
+		if covErr != nil {
+			return false, covErr
+		}
+		if !covered {
+			return false, nil
+		}
+		unionPrevEnd = row.EndTxNum
+		if blk == ^uint64(0) {
+			break
+		}
+	}
+	return true, nil
 }

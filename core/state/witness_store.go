@@ -46,6 +46,14 @@ func (s *StateDB) SetWitnessCapsule(w *types.Witness) error {
 	}
 	addr := w.Address()
 	existing := s.witnesses[addr]
+	if existing == w {
+		if _, dirty := s.dirtyWitnesses[addr]; !dirty {
+			if stored, err := s.readWitnessCapsule(addr); err == nil {
+				s.witnesses[addr] = stored
+				existing = stored
+			}
+		}
+	}
 	rankingChanged := existing == nil || existing.VoteCount() != w.VoteCount()
 	s.journalWitness(addr)
 	s.witnesses[addr] = w.Copy()

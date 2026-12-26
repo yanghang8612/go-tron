@@ -1362,6 +1362,9 @@ func (f *hashedRoutingFamily) buildWithPolicy(
 				if s.history.FromTxNum < shard.FromTxNum || s.history.ToTxNum > shard.ToTxNum {
 					continue
 				}
+				if s.accessor.Size > historyRoutingMaxAccessorBytes {
+					continue
+				}
 				if _, ok := old.metadata.sourceIndex[s.pairID]; !ok {
 					hasUncovered = true
 					break
@@ -1575,6 +1578,10 @@ func (f *hashedRoutingFamily) buildShard(
 			}
 			cost, e := accountRoutingDictionaryCost(dir, accessor)
 			if errors.Is(e, errSystemHistoryRoutingBudget) {
+				if added > 0 {
+					budgetTruncated = true
+					break
+				}
 				continue
 			}
 			if e != nil {
@@ -1597,6 +1604,10 @@ func (f *hashedRoutingFamily) buildShard(
 			bit := uint64(1) << uint(srcIdx/hashedRoutingBucketSources)
 			e = scanOneSource(ctx, s, bit)
 			if errors.Is(e, errSystemHistoryRoutingBudget) {
+				if added > 0 {
+					budgetTruncated = true
+					break
+				}
 				continue
 			}
 			if e != nil {
@@ -1641,6 +1652,10 @@ func (f *hashedRoutingFamily) buildShard(
 			}
 			cost, e := accountRoutingDictionaryCost(dir, accessor)
 			if errors.Is(e, errSystemHistoryRoutingBudget) {
+				if len(toScan) > 0 {
+					budgetTruncated = true
+					break
+				}
 				continue
 			}
 			if e != nil {
@@ -1960,17 +1975,21 @@ func (f *hashedRoutingFamily) refreshContext(ctx context.Context, dir string, bu
 	}
 
 	count, uncovered := 0, 0
+	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 	if t := manifestHistorySources(manifest); t != nil {
 		for _, s := range t.sources {
 			count++
 			if !s.paired {
 				continue
 			}
+			history := manifest.Segments[s.row]
+			if accessor, ok := cfg.HistoryAccessorRef(manifest, history); !ok || accessor.Size > historyRoutingMaxAccessorBytes {
+				continue
+			}
 			if len(shards) == 0 {
 				uncovered++
 				continue
 			}
-			history := manifest.Segments[s.row]
 			idx := sort.Search(len(shards), func(i int) bool { return shards[i].ToTxNum >= history.FromTxNum })
 			if idx == len(shards) || shards[idx].FromTxNum > history.FromTxNum || shards[idx].ToTxNum < history.ToTxNum {
 				uncovered++
@@ -1981,14 +2000,13 @@ func (f *hashedRoutingFamily) refreshContext(ctx context.Context, dir string, bu
 			}
 		}
 	} else {
-		cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 		for _, history := range manifest.Segments {
 			if history.Kind != SegmentHistory || history.normalizedDataset() != SegmentDatasetStateDomainChange {
 				continue
 			}
 			count++
 			accessor, ok := cfg.HistoryAccessorRef(manifest, history)
-			if !ok {
+			if !ok || accessor.Size > historyRoutingMaxAccessorBytes {
 				continue
 			}
 			if len(shards) == 0 {

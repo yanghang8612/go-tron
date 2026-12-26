@@ -137,7 +137,7 @@ func (v *TVMStorage) Read(s *StateDB, addr tcommon.Address, slot tcommon.Hash) (
 	s.recordObservedStorageSlot(addr, slot)
 	obj := s.getStateObject(addr)
 	var gen uint64
-	if obj != nil {
+	if obj != nil && !obj.deleted {
 		gen = obj.accountKVGeneration
 	}
 	if !v.Optimize {
@@ -200,7 +200,7 @@ func (v *TVMStorage) Read(s *StateDB, addr tcommon.Address, slot tcommon.Hash) (
 			return cur.value, cur.exists, false, nil
 		}
 	}
-	if obj != nil && obj.overrideClearedStorage {
+	if obj != nil && !obj.deleted && obj.overrideClearedStorage {
 		if entry, ok := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, newKey[:]); ok && !entry.deleted {
 			value, err := decodeStorageValueHash("read optimized contract storage", entry.val)
 			if err != nil {
@@ -353,7 +353,7 @@ func (v *TVMStorage) Write(s *StateDB, addr tcommon.Address, slot, value tcommon
 	v.syncOverlayEpoch(s)
 	obj := s.getStateObject(addr)
 	var gen uint64
-	if obj != nil {
+	if obj != nil && !obj.deleted {
 		gen = obj.accountKVGeneration
 	}
 	addrHash, prefix, hashSlot := s.resolveStorageLayout(addr)
@@ -382,11 +382,15 @@ func (v *TVMStorage) Write(s *StateDB, addr tcommon.Address, slot, value tcommon
 		}
 		if hasDirtyLogical {
 			preserveLegacy = false
-		} else if obj != nil && obj.overrideClearedStorage {
+			if cur := obj.storage[slot]; cur.exists {
+				legacyFound = true
+			}
+		} else if obj != nil && !obj.deleted && obj.overrideClearedStorage {
 			if optEntry, optOK := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, newKey[:]); optOK && !optEntry.deleted {
 				preserveLegacy = true
 			} else if legEntry, legOK := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, legacy[:]); legOK && !legEntry.deleted {
 				preserveLegacy = false
+				legacyFound = true
 			} else {
 				preserveLegacy = true
 			}
@@ -407,6 +411,9 @@ func (v *TVMStorage) Write(s *StateDB, addr tcommon.Address, slot, value tcommon
 				_, legFound, err := s.getAccountKVForDecoding(addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:])
 				if err != nil {
 					return err
+				}
+				if legFound {
+					legacyFound = true
 				}
 				preserveLegacy = !legFound
 			}

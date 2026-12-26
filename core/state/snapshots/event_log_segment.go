@@ -938,6 +938,10 @@ func (m *Manager) IterateEventLogs(fromBlock, toBlock uint64, filter EventLogFil
 	if toBlock < fromBlock {
 		return fmt.Errorf("snapshots: event log manager range [%d,%d] is inverted", fromBlock, toBlock)
 	}
+	if !m.pinned {
+		historyReadLeaseGate.RLock()
+		defer historyReadLeaseGate.RUnlock()
+	}
 	manifest, err := m.currentManifest()
 	if err != nil || manifest == nil {
 		return err
@@ -1003,6 +1007,10 @@ func (m *Manager) IterateAuthenticatedCoveredEventLogs(fromBlock, toBlock uint64
 	}
 	if toBlock < fromBlock {
 		return false, fmt.Errorf("snapshots: covered event log manager range [%d,%d] is inverted", fromBlock, toBlock)
+	}
+	if !m.pinned {
+		historyReadLeaseGate.RLock()
+		defer historyReadLeaseGate.RUnlock()
 	}
 	manifest, err := m.currentManifest()
 	if err != nil || manifest == nil {
@@ -2010,12 +2018,12 @@ func eventLogFilterHasLookupKey(filter EventLogFilter) bool {
 }
 
 func eventLogTopicsMatch(filterTopics [][]common.Hash, logTopics [][]byte) bool {
+	if len(logTopics) < len(filterTopics) {
+		return false
+	}
 	for i, required := range filterTopics {
 		if len(required) == 0 {
 			continue
-		}
-		if i >= len(logTopics) {
-			return false
 		}
 		var got common.Hash
 		copy(got[:], logTopics[i])

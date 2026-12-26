@@ -412,8 +412,39 @@ func (r *Runner) pinGenesisHot() error {
 	if existingHash, ok, err := rawdb.ReadHotGenesisBlockHash(db); err != nil {
 		return fmt.Errorf("freezer: inspect hot genesis block before expiry: %w", err)
 	} else if ok {
-		if err := rawdb.WriteBlockNumber(db, existingHash, 0); err != nil {
+		batch := db.NewBatch()
+		defer batch.Close()
+		if err := rawdb.WriteBlockNumber(batch, existingHash, 0); err != nil {
 			return fmt.Errorf("freezer: pin genesis block number: %w", err)
+		}
+		if hasTxInfos, hErr := rawdb.HasHotTransactionInfos(db, 0); hErr != nil {
+			return fmt.Errorf("freezer: inspect hot genesis tx infos: %w", hErr)
+		} else if !hasTxInfos && r.freezer != nil {
+			rawTxInfos, aErr := r.freezer.Ancient(rawdbAncientTxInfos, 0)
+			if aErr != nil && !errors.Is(aErr, rawdb.ErrNotInAncient) {
+				return fmt.Errorf("freezer: read ancient genesis tx infos before expiry: %w", aErr)
+			}
+			if aErr == nil && len(rawTxInfos) > 0 {
+				if err := rawdb.WriteTransactionInfosRaw(batch, 0, rawTxInfos); err != nil {
+					return fmt.Errorf("freezer: pin genesis tx infos: %w", err)
+				}
+			}
+		}
+		if hasRoot, rErr := rawdb.HasHotBlockStateRoot(db, existingHash); rErr != nil {
+			return fmt.Errorf("freezer: inspect hot genesis state root: %w", rErr)
+		} else if !hasRoot && r.freezer != nil {
+			rawRoot, aErr := r.freezer.Ancient(rawdbAncientStateRoots, 0)
+			if aErr != nil && !errors.Is(aErr, rawdb.ErrNotInAncient) {
+				return fmt.Errorf("freezer: read ancient genesis state root before expiry: %w", aErr)
+			}
+			if aErr == nil && len(rawRoot) == tcommon.HashLength {
+				if err := rawdb.WriteBlockStateRoot(batch, existingHash, tcommon.BytesToHash(rawRoot)); err != nil {
+					return fmt.Errorf("freezer: pin genesis state root: %w", err)
+				}
+			}
+		}
+		if err := batch.Write(); err != nil {
+			return fmt.Errorf("freezer: commit pinned genesis artifacts: %w", err)
 		}
 		return syncKVStore(db)
 	}
@@ -436,12 +467,16 @@ func (r *Runner) pinGenesisHot() error {
 	if err := rawdb.WriteBlockEncoded(batch, genesisBlock, rawBody); err != nil {
 		return fmt.Errorf("freezer: pin genesis block body: %w", err)
 	}
-	if rawTxInfos, err := r.freezer.Ancient(rawdbAncientTxInfos, 0); err == nil && len(rawTxInfos) > 0 {
+	if rawTxInfos, err := r.freezer.Ancient(rawdbAncientTxInfos, 0); err != nil && !errors.Is(err, rawdb.ErrNotInAncient) {
+		return fmt.Errorf("freezer: read ancient genesis tx infos before expiry: %w", err)
+	} else if err == nil && len(rawTxInfos) > 0 {
 		if err := rawdb.WriteTransactionInfosRaw(batch, 0, rawTxInfos); err != nil {
 			return fmt.Errorf("freezer: pin genesis tx infos: %w", err)
 		}
 	}
-	if rawRoot, err := r.freezer.Ancient(rawdbAncientStateRoots, 0); err == nil && len(rawRoot) == tcommon.HashLength {
+	if rawRoot, err := r.freezer.Ancient(rawdbAncientStateRoots, 0); err != nil && !errors.Is(err, rawdb.ErrNotInAncient) {
+		return fmt.Errorf("freezer: read ancient genesis state root before expiry: %w", err)
+	} else if err == nil && len(rawRoot) == tcommon.HashLength {
 		if err := rawdb.WriteBlockStateRoot(batch, genesisBlock.Hash(), tcommon.BytesToHash(rawRoot)); err != nil {
 			return fmt.Errorf("freezer: pin genesis state root: %w", err)
 		}
@@ -2012,6 +2047,13 @@ func (r *Runner) expireRetainedAncientWithDefer(solid, freezeTo uint64, canDefer
 	if alignedTarget > v2Coverage {
 		alignedTarget = store.ExpirableV2Tail(v2Coverage)
 	}
+	alignBoundaryHead, alignAnchorBlock, alignAnchorHash, hasAlign, alignErr := rawdb.ReadAncientRestoreAlignmentBoundary(db)
+	if alignErr != nil {
+		return 0, alignErr
+	}
+	if hasAlign && v2Coverage <= alignBoundaryHead && alignedTarget > alignBoundaryHead {
+		alignedTarget = store.ExpirableV2Tail(alignBoundaryHead)
+	}
 	if alignedTarget <= currentTail {
 		if hasDeferredReconcile && currentTail == deferredReconcileTail {
 			return 0, nil
@@ -2043,6 +2085,19 @@ func (r *Runner) expireRetainedAncientWithDefer(solid, freezeTo uint64, canDefer
 	if !hasLast {
 		return 0, nil
 	}
+	if hasAlign && v2Coverage <= alignBoundaryHead && alignAnchorBlock < alignedTarget {
+		// Verify the pre-expiry restore anchor before expiring [currentTail, alignedTarget),
+		// then promote the restore anchor to (alignedTarget, boundaryHash) once
+		// V2 tail advances so authorizedRestoreAlignmentTarget never fails looking
+		// up an expired anchor block.
+		gotAnchorHash, hasAnchorHash, anchorErr := r.chain.ReadBlockHashByNumberStrict(alignAnchorBlock)
+		if anchorErr != nil {
+			return 0, fmt.Errorf("freezer: verify restore alignment anchor block %d before V2 expiry: %w", alignAnchorBlock, anchorErr)
+		}
+		if !hasAnchorHash || gotAnchorHash != alignAnchorHash {
+			return 0, fmt.Errorf("freezer: restore alignment anchor block %d hash mismatch before V2 expiry", alignAnchorBlock)
+		}
+	}
 	// Clean up any hot tx-* and derived rows not yet pruned before
 	// unlinking the V2 segment that owns those block bodies.
 	if err := r.advanceExpiryStageOnly(db, alignedTarget, boundaryHash); err != nil {
@@ -2064,6 +2119,11 @@ func (r *Runner) expireRetainedAncientWithDefer(solid, freezeTo uint64, canDefer
 	r.noteCleanV2ExpiryReconciliation(newTail)
 	if newTail <= oldTail {
 		return 0, nil
+	}
+	if hasAlign && v2Coverage <= alignBoundaryHead && alignAnchorBlock < newTail {
+		if err := rawdb.WriteAncientRestoreAlignmentBoundary(db, alignBoundaryHead, newTail, boundaryHash); err != nil {
+			return newTail - oldTail, fmt.Errorf("freezer: advance restore alignment anchor to %d: %w", newTail, err)
+		}
 	}
 	if err := r.writeExpiredStageBounds(db, newTail-1, lastExpiredHash, newTail, boundaryHash); err != nil {
 		return newTail - oldTail, err

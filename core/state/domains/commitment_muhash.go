@@ -153,7 +153,7 @@ func ApplyMuHashCommitment(db CommitmentDB, updates []rawdb.StateCommitmentUpdat
 	if err != nil {
 		return common.Hash{}, err
 	}
-	return applyMuHashDeltas(db, deltas, id, common.Hash{}, true, true)
+	return applyMuHashDeltas(db, deltas, id, common.Hash{}, true, true, false)
 }
 
 // ApplyMuHashCommitmentPreMaterialized folds MuHash3072 and updates HEAD and
@@ -165,18 +165,18 @@ func ApplyMuHashCommitmentPreMaterialized(db CommitmentDB, updates []rawdb.State
 	if err != nil {
 		return common.Hash{}, err
 	}
-	return applyMuHashDeltas(db, deltas, id, common.Hash{}, true, false)
+	return applyMuHashDeltas(db, deltas, id, common.Hash{}, true, false, false)
 }
 
 func ApplyMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id CommitmentIdentity, expected common.Hash) (common.Hash, error) {
-	return applyMuHashDeltas(db, deltas, id, expected, false, true)
+	return applyMuHashDeltas(db, deltas, id, expected, false, true, false)
 }
 
 // ownedCanonical is only true for the private Updates path whose conversion
 // already validated and coalesced deltas (borrowing directly from updates).
 // Public Deltas callers retain HEAD/root-before-coalesce error order and
 // defensive ownership validation.
-func applyMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id CommitmentIdentity, expected common.Hash, ownedCanonical, materialize bool) (common.Hash, error) {
+func applyMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id CommitmentIdentity, expected common.Hash, ownedCanonical, materialize, isUnwind bool) (common.Hash, error) {
 	head, present, err := rawdb.ReadStateCommitmentHead(db)
 	if err != nil {
 		return common.Hash{}, err
@@ -200,7 +200,7 @@ func applyMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id 
 	deltaID := rawdb.StateCommitmentDeltaID(deltas)
 	bound := id.BlockHash != (common.Hash{})
 	if bound && head.BlockHash == id.BlockHash && head.BlockNum == id.BlockNum {
-		if head.ParentHash != id.ParentHash || head.TxNum != id.TxNum || head.DeltaID != deltaID || (expected != (common.Hash{}) && head.Root != expected) {
+		if head.ParentHash != id.ParentHash || head.TxNum != id.TxNum || (head.DeltaID != (common.Hash{}) && head.DeltaID != deltaID) || (expected != (common.Hash{}) && head.Root != expected) {
 			return common.Hash{}, errors.New("commitment current identity retry conflicts with parent/delta")
 		}
 		return head.Root, nil
@@ -245,7 +245,11 @@ func applyMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id 
 	next := head
 	next.State = final.State
 	next.Root = root
-	next.DeltaID = deltaID
+	if isUnwind {
+		next.DeltaID = common.Hash{}
+	} else {
+		next.DeltaID = deltaID
+	}
 	next.BlockNum = id.BlockNum
 	next.TxNum = id.TxNum
 	if bound {
@@ -276,6 +280,12 @@ func UnwindMuHashCommitment(db CommitmentDB, from CommitmentIdentity, target Com
 	if !present || head.BlockHash != from.BlockHash || head.BlockNum != from.BlockNum || head.TxNum != from.TxNum {
 		return common.Hash{}, errors.New("inverse commitment current cut mismatch")
 	}
+	if from.ParentHash != (common.Hash{}) && head.ParentHash != from.ParentHash {
+		return common.Hash{}, errors.New("inverse commitment current parent mismatch")
+	}
+	if target.BlockNum+1 == from.BlockNum && head.ParentHash != (common.Hash{}) && target.BlockHash != head.ParentHash {
+		return common.Hash{}, errors.New("inverse commitment single-block parent mismatch")
+	}
 	updates, err := rawdb.CollectStateUnwind(db, from.BlockNum, target.BlockNum)
 	if err != nil {
 		return common.Hash{}, err
@@ -284,7 +294,7 @@ func UnwindMuHashCommitment(db CommitmentDB, from CommitmentIdentity, target Com
 	if err != nil {
 		return common.Hash{}, err
 	}
-	return ApplyMuHashDeltas(db, deltas, target, expected)
+	return applyMuHashDeltas(db, deltas, target, expected, false, true, true)
 }
 
 // MuHashVerificationResult summarizes a read-only full-state MuHash3072

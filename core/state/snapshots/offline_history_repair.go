@@ -247,10 +247,15 @@ func PrepareOfflineHistoryRepairManifest(manifest *Manifest, plan *OfflineHistor
 // Full source identities and companions are authenticated first; the output
 // must have the identical ordered row/Prev and block-range digest for the
 // selected interval.
-func CopyStateHistoryReferenceTrioRangeContext(ctx context.Context, dir string, sourceRefs []SegmentRef, fromTx, toTx uint64, relPath string, _ etl.Options) ([]SegmentRef, error) {
+func CopyStateHistoryReferenceTrioRangeContext(ctx context.Context, dir string, sourceRefs []SegmentRef, fromTx, toTx uint64, relPath string, opts etl.Options) ([]SegmentRef, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx = withHistoryChronoETLOptions(ctx, RestoreETLOptions{
+		TempDir:     opts.TempDir,
+		BufferLimit: opts.BufferLimit,
+		BatchSize:   opts.BatchSize,
+	})
 	h, idx, acc, cfg, err := historyPairIdentity(sourceRefs)
 	if err != nil {
 		return nil, err

@@ -1617,6 +1617,84 @@ func validateEventLogCoveragePreserved(old *Manifest, refs []SegmentRef) error {
 	return nil
 }
 
+func validateDerivedCoveragePreserved(old *Manifest, refs []SegmentRef) error {
+	if old == nil || len(refs) == 0 {
+		return nil
+	}
+	isProtectedDerived := func(r SegmentRef) bool {
+		switch r.normalizedDataset() {
+		case SegmentDatasetBalanceTrace:
+			return r.Kind == SegmentBalanceTrace
+		case SegmentDatasetSectionBloom:
+			return r.Kind == SegmentSectionBloom
+		case SegmentDatasetCallTraces:
+			return r.Kind == SegmentCallTraceIndex
+		default:
+			return false
+		}
+	}
+	hasProtected := false
+	for _, cand := range refs {
+		if isProtectedDerived(cand) {
+			hasProtected = true
+			break
+		}
+	}
+	if !hasProtected {
+		return nil
+	}
+	for _, ref := range old.Segments {
+		if !isProtectedDerived(ref) || !segmentOverlapsAnyFamily(ref, refs) {
+			continue
+		}
+		var covering []SegmentRef
+		for _, cand := range refs {
+			if cand.normalizedDataset() == ref.normalizedDataset() && cand.Domain == ref.Domain && cand.Kind == ref.Kind &&
+				cand.FromTxNum <= ref.ToTxNum && ref.FromTxNum <= cand.ToTxNum {
+				covering = append(covering, cand)
+			}
+		}
+		if err := verifyRefsCoverSpan(covering, ref.FromTxNum, ref.ToTxNum, string(ref.normalizedDataset()), ref.Kind); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyRefsCoverSpan(covering []SegmentRef, from, to uint64, label string, kind SegmentKind) error {
+	sort.Slice(covering, func(i, j int) bool {
+		if covering[i].FromTxNum != covering[j].FromTxNum {
+			return covering[i].FromTxNum < covering[j].FromTxNum
+		}
+		if covering[i].ToTxNum != covering[j].ToTxNum {
+			return covering[i].ToTxNum < covering[j].ToTxNum
+		}
+		return covering[i].Path < covering[j].Path
+	})
+	coveredEnd := uint64(0)
+	started := false
+	for _, cand := range covering {
+		if !started {
+			if cand.FromTxNum > from {
+				return fmt.Errorf("snapshots: %s integration would retire wider active %s [%d,%d] without covering [%d,%d]", label, kind, from, to, from, cand.FromTxNum-1)
+			}
+			coveredEnd = cand.ToTxNum
+			started = true
+			continue
+		}
+		if coveredEnd < ^uint64(0) && cand.FromTxNum > coveredEnd+1 {
+			return fmt.Errorf("snapshots: %s integration would retire wider active %s [%d,%d] with uncovered gap [%d,%d]", label, kind, from, to, coveredEnd+1, cand.FromTxNum-1)
+		}
+		if cand.ToTxNum > coveredEnd {
+			coveredEnd = cand.ToTxNum
+		}
+	}
+	if !started || coveredEnd < to {
+		return fmt.Errorf("snapshots: %s integration would retire wider active %s [%d,%d] without covering suffix beyond %d", label, kind, from, to, coveredEnd)
+	}
+	return nil
+}
+
 // isHistoryCoverageFamilyRef reports whether ref belongs to a cold history
 // range family (history payload, inverted tx index, or history key accessor)
 // whose replacement must cover the full range of any intersected active ref.
@@ -1739,6 +1817,9 @@ func (a *Aggregator) integrateWithManifestModeLockedWithSyncModeAndGuard(visible
 		return nil, err
 	}
 	if err := validateHistoryCoveragePreserved(old, refs); err != nil {
+		return nil, err
+	}
+	if err := validateDerivedCoveragePreserved(old, refs); err != nil {
 		return nil, err
 	}
 	latestCut := uint64(0)
@@ -2101,7 +2182,14 @@ func contiguousCoverageBoundForManifestFrom(live *Manifest, requiredStart uint64
 		if hasHistorySegments {
 			p.HotPruneTxNum = min(p.HotPruneTxNum, p.HistoryBuildTxNum)
 		}
-		p.HotPruneBlockNum = live.Progress.HotPruneBlockNum
+		if p.HotPruneTxNum < live.Progress.HotPruneTxNum {
+			// HotPruneTxNum was clamped below the persisted cursor; reset
+			// HotPruneBlockNum so downstream pruners never trust a block watermark
+			// whose EndTxNum exceeds the clamped HotPruneTxNum.
+			p.HotPruneBlockNum = 0
+		} else {
+			p.HotPruneBlockNum = live.Progress.HotPruneBlockNum
+		}
 		p.StateChangeIndexPruneBlockNum = live.Progress.StateChangeIndexPruneBlockNum
 	} else {
 		p.LatestBuildTxNum = latestBound

@@ -22,9 +22,9 @@ const (
 	defaultEventLogCompactionMaxSourceSegments  = 128
 	defaultEventLogCompactionMaxSourceMainBytes = uint64(256 << 20)
 	defaultEventLogCompactionMinV5MergeSegments = 16
-	defaultEventLogCompactionMaxSpan         = uint64(320_000)
-	eventLogCompactionMetricsPrefix          = defaultColdSnapshotMetrics + "event_log_compaction/"
-	maxEventLogGuardActiveBindingsPerRetired = 16
+	defaultEventLogCompactionMaxSpan            = uint64(320_000)
+	eventLogCompactionMetricsPrefix             = defaultColdSnapshotMetrics + "event_log_compaction/"
+	maxEventLogGuardActiveBindingsPerRetired    = 16
 )
 
 var (
@@ -72,6 +72,12 @@ type EventLogCompactionConfig struct {
 	NewestFirst bool
 	// MaxToBlockHint bounds NewestFirst probes below already-settled high blocks.
 	MaxToBlockHint uint64
+	// AuthenticatedFrontier prevents merging anchored segments at or below the
+	// local authenticated chain frontier with anchored segments ahead of that
+	// frontier so compaction never replaces a locally verifiable SourceBlockHash
+	// anchor with an ahead-of-chain anchor.
+	HasAuthenticatedFrontier bool
+	AuthenticatedFrontier    uint64
 	// DeferRetiredTrim skips the second manifest publish after unlinking
 	// replaced event-log files and returns the unlinked paths in
 	// EventLogCompactionResult.UnlinkedPaths so the caller can piggyback their
@@ -661,6 +667,10 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 					if (refs[prev].SourceBlockHash != "") != anchored {
 						break
 					}
+					if anchored && cfg.HasAuthenticatedFrontier &&
+						(refs[prev].ToTxNum <= cfg.AuthenticatedFrontier) != (refs[end].ToTxNum <= cfg.AuthenticatedFrontier) {
+						break
+					}
 					prevSettled, err := isSettled(prev)
 					if err != nil {
 						return eventLogCompactionSelection{}, false, err
@@ -755,6 +765,10 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 				break
 			}
 			if (refs[next].SourceBlockHash != "") != anchored {
+				break
+			}
+			if anchored && cfg.HasAuthenticatedFrontier &&
+				(refs[next].ToTxNum <= cfg.AuthenticatedFrontier) != (refs[start].ToTxNum <= cfg.AuthenticatedFrontier) {
 				break
 			}
 			nextSettled, err := isSettled(next)

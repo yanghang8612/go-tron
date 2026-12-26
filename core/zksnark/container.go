@@ -1,6 +1,8 @@
 package zksnark
 
 import (
+	"bytes"
+
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	shieldpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -248,9 +250,24 @@ func (c *MerkleContainer) writeBestRootIndex(blockNum int64, root []byte, tree *
 	return c.store.WriteMerkleTreeRootByBlock(blockNum, root)
 }
 
+// emptySaplingMerkleRoot is the fixed depth-32 Sapling commitment-tree root of
+// an empty IncrementalMerkleTree (EmptyRoots()[Depth]). In java-tron an empty
+// IncrementalMerkleTree serializes to 0 protobuf bytes, so
+// IncrementalMerkleTreeStore.has(emptyRoot) (!ArrayUtils.isEmpty(value)) is
+// always false and the empty-tree root is never accepted as a spend anchor.
+var emptySaplingMerkleRoot = [32]byte{
+	0xfb, 0xc2, 0xf4, 0x30, 0x0c, 0x01, 0xf0, 0xb7,
+	0x82, 0x0d, 0x00, 0xe3, 0x34, 0x7c, 0x8d, 0xa4,
+	0xee, 0x61, 0x46, 0x74, 0x37, 0x6c, 0xbc, 0x45,
+	0x35, 0x9d, 0xaa, 0x54, 0xf9, 0xb5, 0x49, 0x3e,
+}
+
 // AnchorExists reports whether the given root is a valid spend anchor —
-// i.e. a tree root we previously committed in some prior block. Mirrors
-// `MerkleContainer.merkleRootExist`.
+// i.e. a non-empty tree root we previously committed in some prior block.
+// Mirrors `MerkleContainer.merkleRootExist`.
 func (c *MerkleContainer) AnchorExists(root []byte) bool {
+	if bytes.Equal(root, emptySaplingMerkleRoot[:]) {
+		return false
+	}
 	return c.store.HasIncrMerkleTree(root)
 }

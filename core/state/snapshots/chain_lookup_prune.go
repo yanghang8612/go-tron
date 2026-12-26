@@ -28,6 +28,7 @@ type chainLookupPruneBounds struct {
 	hasLastPrunedBlock bool
 	maxBlock           uint64
 	hasMaxBlock        bool
+	stopOnGap          bool
 }
 
 type chainLookupPruneStageBoundary struct {
@@ -78,6 +79,7 @@ func PruneHotChainLookupsWithProgress(db ethdb.KeyValueStore, dir string, manife
 		hasLastPrunedBlock: lastPruned.hasHash,
 		maxBlock:           localFreezer.block,
 		hasMaxBlock:        true,
+		stopOnGap:          true,
 	})
 	if err != nil {
 		return nil, err
@@ -205,6 +207,9 @@ func pruneHotChainLookups(db ethdb.KeyValueWriter, dir string, manifest *Manifes
 		indexRef, ok := chainIndexRefForFreezer(manifest, freezerRef)
 		if !ok {
 			result.MissingIndexSegments++
+			if bounds.stopOnGap {
+				break
+			}
 			continue
 		}
 		if err := VerifyChainIndexSegmentAgainstChainFreezer(dir, indexRef, freezerRef); err != nil {
@@ -249,8 +254,10 @@ func pruneHotChainLookupsForFreezerSegment(db ethdb.KeyValueWriter, dir string, 
 			return err
 		}
 		result.BlockIndexesDeleted++
-		rawdb.DeleteBlockStateRoot(db, blockHash)
-		result.StateRootsDeleted++
+		if len(row.stateRootRaw) == common.HashLength || row.blockNum == 0 {
+			rawdb.DeleteBlockStateRoot(db, blockHash)
+			result.StateRootsDeleted++
+		}
 		for _, tx := range block.Transactions() {
 			txHash := tx.Hash()
 			if err := rawdb.DeleteTransactionIndex(db, txHash[:]); err != nil {

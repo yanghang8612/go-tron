@@ -176,14 +176,16 @@ type LegacyL6CompactOptions struct {
 
 // LegacyL6CompactResult reports the outcome of CompactLegacyL6SSTs.
 type LegacyL6CompactResult struct {
-	TargetFiles      int    `json:"target_files"`
-	TargetBytes      uint64 `json:"target_bytes"`
-	RangesCompacted  int    `json:"ranges_compacted"`
-	BeforeTotalBytes uint64 `json:"before_total_bytes"`
-	AfterTotalBytes  uint64 `json:"after_total_bytes"`
-	BeforeL6Bytes    uint64 `json:"before_l6_bytes"`
-	AfterL6Bytes     uint64 `json:"after_l6_bytes"`
-	DryRun           bool   `json:"dry_run"`
+	TargetFiles           int    `json:"target_files"`
+	TargetBytes           uint64 `json:"target_bytes"`
+	SkippedOversizedFiles int    `json:"skipped_oversized_files,omitempty"`
+	SkippedOversizedBytes uint64 `json:"skipped_oversized_bytes,omitempty"`
+	RangesCompacted       int    `json:"ranges_compacted"`
+	BeforeTotalBytes      uint64 `json:"before_total_bytes"`
+	AfterTotalBytes       uint64 `json:"after_total_bytes"`
+	BeforeL6Bytes         uint64 `json:"before_l6_bytes"`
+	AfterL6Bytes          uint64 `json:"after_l6_bytes"`
+	DryRun                bool   `json:"dry_run"`
 }
 
 type keySpan struct {
@@ -251,6 +253,12 @@ func (d *Database) CompactLegacyL6SSTs(ctx context.Context, opts LegacyL6Compact
 			continue
 		}
 		if len(tbl.Smallest.UserKey) == 0 && len(tbl.Largest.UserKey) == 0 {
+			prevMatched = false
+			continue
+		}
+		if opts.MaxBatchBytes > 0 && tbl.Size > opts.MaxBatchBytes {
+			res.SkippedOversizedFiles++
+			res.SkippedOversizedBytes += tbl.Size
 			prevMatched = false
 			continue
 		}

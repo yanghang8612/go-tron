@@ -252,3 +252,50 @@ func referenceMerkleRoot(leaves []common.Hash) common.Hash {
 	}
 	return level[0]
 }
+
+func TestTransactionMerkleRoot_DeterministicStringMapOrder(t *testing.T) {
+	// Regression for CC-01: Transaction.Result.cancel_unfreezeV2_amount is map<string,int64>;
+	// protobuf-java serializes String map keys in ascending UTF-8 order, whereas Go map
+	// iteration is randomized unless Deterministic: true is set.
+	tx := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{Timestamp: 42},
+		Ret: []*corepb.Transaction_Result{{
+			ContractRet: corepb.Transaction_Result_SUCCESS,
+			CancelUnfreezeV2Amount: map[string]int64{
+				"ENERGY":     1000,
+				"BANDWIDTH":  2000,
+				"TRON_POWER": 3000,
+			},
+		}},
+	}
+	encoded, err := (proto.MarshalOptions{Deterministic: true}).Marshal(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := common.Hash(sha256.Sum256(encoded))
+	for i := 0; i < 64; i++ {
+		got, err := TransactionMerkleRoot([]*corepb.Transaction{tx})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("iter %d: got %x, want deterministic UTF-8 sorted map hash %x", i, got, want)
+		}
+		blk := NewBlockFromPB(&corepb.Block{
+			BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1, TxTrieRoot: want.Bytes()}},
+			Transactions: []*corepb.Transaction{tx},
+		})
+		wire1, err := blk.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		blk.AdoptMarshalScratch(make([]byte, len(wire1)))
+		wire2, err := blk.MarshalReusable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(wire1) != string(wire2) {
+			t.Fatalf("iter %d: Marshal and MarshalReusable diverged on map serialization", i)
+		}
+	}
+}

@@ -214,6 +214,9 @@ func stateDomainChangeBinaryAccessorV6ReadBlock(r io.ReaderAt, fileSize uint64, 
 	if block.rawLen == 0 || uint64(block.rawLen) > historyAccessorV13MaxRawBlockBytes {
 		return nil, errors.New("snapshots: V13 accessor key block decoded length is excessive")
 	}
+	if storedLen == 0 || storedLen > uint64(block.rawLen) || (block.dataLen&stateDomainChangeBinaryAccessorV6StoredRaw != 0 && storedLen != uint64(block.rawLen)) {
+		return nil, errors.New("snapshots: V13 accessor key block stored length exceeds raw length")
+	}
 	stored := make([]byte, storedLen)
 	if _, err := r.ReadAt(stored, int64(block.dataOff)); err != nil {
 		return nil, err

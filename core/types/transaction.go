@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/crypto"
@@ -126,6 +127,12 @@ type Transaction struct {
 	strictSigners      []common.Address
 	strictSignersErr   error
 	strictSignerInline [1]common.Address
+
+	// validatedPermToken stamps the 1-based permission-update sequence token
+	// captured at ValidateTransaction entry so block building detects permission
+	// updates that committed between ValidateTransaction and TxPool.Add even if
+	// PruneToPool ran in between (0 means unstamped direct TxPool insertion).
+	validatedPermToken atomic.Uint64
 }
 
 // TransactionSerializedSizes contains the protobuf size facts shared by
@@ -142,9 +149,25 @@ func NewTransactionFromPB(pb *corepb.Transaction) *Transaction {
 
 func (tx *Transaction) Proto() *corepb.Transaction { return tx.pb }
 
+func (tx *Transaction) SetValidatedPermToken(token uint64) {
+	if tx != nil {
+		tx.validatedPermToken.Store(token)
+	}
+}
+
+func (tx *Transaction) ValidatedPermToken() uint64 {
+	if tx == nil {
+		return 0
+	}
+	return tx.validatedPermToken.Load()
+}
+
 func (tx *Transaction) Hash() common.Hash {
+	if tx == nil {
+		return common.Hash{}
+	}
 	tx.hashOnce.Do(func() {
-		if tx.pb.RawData == nil {
+		if tx.pb == nil || tx.pb.RawData == nil {
 			return
 		}
 		hash, err := hashProtoMessage(tx.pb.RawData)

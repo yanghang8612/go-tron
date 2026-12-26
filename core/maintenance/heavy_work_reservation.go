@@ -41,8 +41,8 @@ func (r *HeavyWorkReservation) Active() bool {
 	if r == nil || r.gate == nil {
 		return false
 	}
-	r.gate.reservationMu.Lock()
-	defer r.gate.reservationMu.Unlock()
+	r.gate.reservationMu.RLock()
+	defer r.gate.reservationMu.RUnlock()
 	return r.gate.reservation == r && r.gate.currentTime().Before(r.expires)
 }
 

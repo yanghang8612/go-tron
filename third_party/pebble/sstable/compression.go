@@ -75,9 +75,9 @@ func decompressInto(blockType blockType, compressed []byte, buf []byte) ([]byte,
 	if err != nil {
 		return nil, base.MarkCorruptionError(err)
 	}
-	if len(result) != 0 && (len(result) != len(buf) || &result[0] != &buf[0]) {
-		return nil, base.CorruptionErrorf("pebble/table: decompressed into unexpected buffer: %p != %p",
-			errors.Safe(result), errors.Safe(buf))
+	if len(result) != len(buf) || (len(result) != 0 && &result[0] != &buf[0]) {
+		return nil, base.CorruptionErrorf("pebble/table: decompressed into unexpected buffer: %p != %p (len %d != %d)",
+			errors.Safe(result), errors.Safe(buf), errors.Safe(len(result)), errors.Safe(len(buf)))
 	}
 	return result, nil
 }

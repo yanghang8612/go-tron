@@ -20,6 +20,10 @@ func MarshalDelegationDescriptor(record *corepb.DelegatedResourceAccountIndex, f
 	if record == nil {
 		return nil, fmt.Errorf("nil delegation descriptor")
 	}
+	maxPages := uint64(^uint(0)>>1) / 24
+	if fromPages > maxPages || toPages > maxPages || fromPages > maxPages-toPages {
+		return nil, fmt.Errorf("delegation descriptor page count overflows addressable memory")
+	}
 	metadata := &corepb.DelegatedResourceAccountIndex{Account: record.Account, Timestamp: record.Timestamp}
 	metadata.ProtoReflect().SetUnknown(record.ProtoReflect().GetUnknown())
 	encoded, err := MarshalDelegationIndex(metadata)

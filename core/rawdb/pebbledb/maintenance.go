@@ -419,6 +419,9 @@ func (m *MaintenanceDB) compactRange(start, end []byte, requireEmpty, allowEmpty
 		m.readOnly = false
 	}
 	err = m.db.Compact(start, end, false)
+	if err == nil {
+		err = m.db.RewriteBottomLevelRange(start, end, true)
+	}
 	var inspectErr error
 	out.After, inspectErr = m.inspectPreserving(start, end, allowEmptyStart)
 	if requireEmpty && inspectErr == nil && !out.After.Empty {

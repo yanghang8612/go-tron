@@ -439,6 +439,9 @@ func scanMetadataRoutingKeyBlock(
 		if block.rawLen == 0 || uint64(block.rawLen) > historyAccessorV13MaxRawBlockBytes {
 			return errors.New("snapshots: V13 accessor key block decoded length is excessive")
 		}
+		if storedLen == 0 || storedLen > uint64(block.rawLen) || (block.dataLen&stateDomainChangeBinaryAccessorV6StoredRaw != 0 && storedLen != uint64(block.rawLen)) {
+			return errors.New("snapshots: V13 accessor key block stored length exceeds raw length")
+		}
 	} else {
 		maxRaw := uint64(block.keyCount)*(math.MaxUint16+5*binary.MaxVarintLen64+binary.MaxVarintLen32) + 1
 		if uint64(block.rawLen) > h.keyDataLen || uint64(block.rawLen) > maxRaw {

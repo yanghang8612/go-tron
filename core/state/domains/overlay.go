@@ -235,7 +235,10 @@ func (o *Overlay) FlushTo(w Writer) error {
 		return ErrNilWriter
 	}
 	if batch, ok := w.(EncodedOwnedMutationBatchWriter); ok {
-		if err := batch.DomainApplyEncodedOwnedMutations(o.ops); err != nil {
+		ops := o.ops
+		o.ops = nil
+		if err := batch.DomainApplyEncodedOwnedMutations(ops); err != nil {
+			o.ops = ops
 			return err
 		}
 		o.Discard()
@@ -375,8 +378,9 @@ func (o *Overlay) appendMutationWithOwnership(m Mutation, owned bool) error {
 
 func (o *Overlay) latestPrefixDeleteSeq(owner common.Address, domain kvdomains.KVDomain, key []byte) uint64 {
 	var seq uint64
+	ownerID := owner.AccountID()
 	for _, p := range o.prefixes {
-		if p.Owner == owner && p.Domain == domain && bytes.HasPrefix(key, p.Key) && p.Seq > seq {
+		if p.Owner.AccountID() == ownerID && p.Domain == domain && bytes.HasPrefix(key, p.Key) && p.Seq > seq {
 			seq = p.Seq
 		}
 	}

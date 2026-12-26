@@ -161,24 +161,13 @@ func (b *Buffer) PrefetchBatch(keys [][]byte, visit func(int, []byte, bool, erro
 	// Hoist per-row state and the cursor callback outside the loop so durable
 	// reads do not allocate a closure + captured error box per requested key.
 	var (
-		reqIdx   int
-		reqKey   []byte
-		reqEpoch baseReadCacheEpoch
-		visitErr error
+		slabMark    int
+		copiedValue []byte
 	)
 	viewFn := func(value []byte) error {
 		start := len(scratch.valueSlab)
 		scratch.valueSlab = append(scratch.valueSlab, value...)
-		copiedValue := scratch.valueSlab[start:len(scratch.valueSlab):len(scratch.valueSlab)]
-		scratch.batch = append(scratch.batch, baseReadCachePrefetchItem{
-			key:   reqKey,
-			value: copiedValue,
-			epoch: reqEpoch,
-		})
-		visitErr = visit(reqIdx, value, true, nil)
-		if len(scratch.batch) == cap(scratch.batch) || len(scratch.valueSlab) >= 64<<10 {
-			flushPrefetchCacheBatch(cache, scratch)
-		}
+		copiedValue = scratch.valueSlab[start:len(scratch.valueSlab):len(scratch.valueSlab)]
 		return nil
 	}
 
@@ -200,17 +189,11 @@ func (b *Buffer) PrefetchBatch(keys [][]byte, visit func(int, []byte, bool, erro
 			}
 		}
 		prefetchBatchDurableCounter.Inc(1)
-		// Run visit inside the cursor callback; neither a Pebble-backed value
-		// nor a newly recycled cache allocation may escape its ownership scope.
-		reqIdx = request.index
-		reqKey = key
-		reqEpoch = request.epoch
-		visitErr = nil
+		slabMark = len(scratch.valueSlab)
+		copiedValue = nil
 		present, readErr := cursor.View(key, viewFn)
-		if visitErr != nil {
-			return visitErr
-		}
 		if readErr != nil || !present {
+			scratch.valueSlab = scratch.valueSlab[:slabMark]
 			if readErr != nil {
 				// A subsequent cursor View can clear its previous positioning
 				// error. After a failed View, preserve the original retry path.
@@ -228,6 +211,18 @@ func (b *Buffer) PrefetchBatch(keys [][]byte, visit func(int, []byte, bool, erro
 			if err := visit(request.index, nil, false, readErr); err != nil {
 				return err
 			}
+			continue
+		}
+		scratch.batch = append(scratch.batch, baseReadCachePrefetchItem{
+			key:   key,
+			value: copiedValue,
+			epoch: request.epoch,
+		})
+		if err := visit(request.index, copiedValue, true, nil); err != nil {
+			return err
+		}
+		if len(scratch.batch) == cap(scratch.batch) || len(scratch.valueSlab) >= 64<<10 {
+			flushPrefetchCacheBatch(cache, scratch)
 		}
 	}
 	return nil

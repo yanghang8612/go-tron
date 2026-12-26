@@ -72,6 +72,8 @@ func (cfg DomainCfg) PruneHotHistory(db rawdb.StateKVLatestStore, opts HotHistor
 	if opts.Decide == nil {
 		return HotHistoryPruneStats{}, errors.New("snapshots: missing hot history prune decision callback")
 	}
+	exitPrune := rawdb.EnterHotHistoryPrune()
+	defer exitPrune()
 
 	var blocks []hotHistoryPruneBlock
 	var txRangeCandidates []rawdb.StateTxRange

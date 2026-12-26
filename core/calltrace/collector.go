@@ -25,6 +25,8 @@ type pendingCommittedAddr struct {
 type frameMark struct {
 	creates     int
 	precompiles int
+	depth       int
+	isCreate    bool
 }
 
 // TxCollector captures deduplicated 20-byte AccountID participation roles for a
@@ -144,6 +146,8 @@ func (c *TxCollector) HandleVMCallTrace(ev vm.CallTraceEvent) {
 		c.frameMarks = append(c.frameMarks, frameMark{
 			creates:     len(c.pendingCreates),
 			precompiles: len(c.pendingPrecompiles),
+			depth:       ev.Depth,
+			isCreate:    ev.IsCreate,
 		})
 		fromRole := rawdb.CallTraceRoleFrom
 		toRole := rawdb.CallTraceRoleTo
@@ -377,6 +381,21 @@ func (b *BlockCollector) Reset(blockNum uint64, txCount int) {
 // into the block collector, applying committed CREATE / precompile flags when
 // txSuccess is true.
 func (b *BlockCollector) FlushTx(txIndex uint32, txSuccess bool, tc *TxCollector) {
+	if b == nil || tc == nil || (b.TxCount > 0 && txIndex >= b.TxCount) {
+		return
+	}
+	if len(tc.frameMarks) > 0 {
+		// Unbalanced frame stack (e.g. abnormal VM abort): unwind uncommitted
+		// creates/precompiles back to the earliest unclosed frame mark.
+		first := tc.frameMarks[0]
+		if first.creates <= len(tc.pendingCreates) {
+			tc.pendingCreates = tc.pendingCreates[:first.creates]
+		}
+		if first.precompiles <= len(tc.pendingPrecompiles) {
+			tc.pendingPrecompiles = tc.pendingPrecompiles[:first.precompiles]
+		}
+		tc.frameMarks = tc.frameMarks[:0]
+	}
 	if txSuccess {
 		for _, p := range tc.pendingCreates {
 			tc.Add(p.addr, rawdb.CallTraceRoleCreate)

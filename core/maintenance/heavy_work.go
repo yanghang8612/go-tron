@@ -19,7 +19,7 @@ type HeavyWorkGate struct {
 	nextAllowed         atomic.Int64
 	admissionCheck      atomic.Pointer[heavyWorkAdmission]
 	now                 func() time.Time
-	reservationMu       sync.Mutex
+	reservationMu       sync.RWMutex
 	reservation         *HeavyWorkReservation
 	owner               atomic.Uint32
 	acquiredAt          atomic.Int64
@@ -105,10 +105,10 @@ func (g *HeavyWorkGate) CanTryAcquire() bool {
 	if g == nil {
 		return true
 	}
-	if !g.reservationMu.TryLock() {
+	if !g.reservationMu.TryRLock() {
 		return false
 	}
-	defer g.reservationMu.Unlock()
+	defer g.reservationMu.RUnlock()
 	now := g.currentTime()
 	if g.reservation != nil && now.Before(g.reservation.expires) {
 		return false
@@ -159,10 +159,7 @@ func (g *HeavyWorkGate) tryAcquireReserved(recoveryCooldown time.Duration, owner
 
 func (g *HeavyWorkGate) tryAcquireReservedPolicy(recoveryCooldown time.Duration, owner *HeavyWorkReservation, policy ReleaseCooldownPolicy, names ...HeavyWorkOwner) (release func(), ok bool) {
 	defer g.publishObservation()
-	if !g.reservationMu.TryLock() {
-		g.rejectedHeld.Add(1)
-		return nil, false
-	}
+	g.reservationMu.Lock()
 	locked := true
 	defer func() {
 		if locked {

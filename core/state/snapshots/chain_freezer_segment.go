@@ -172,6 +172,33 @@ func buildChainFreezerSegmentFromAncientWithScope(reader rawdb.AncientReader, di
 			_ = tmp.Close()
 			return SegmentRef{}, fmt.Errorf("snapshots: read ancient %s block %d: %w", rawdb.AncientTxInfosTable, n, err)
 		}
+		if _, externalLogs, _, decErr := rawdb.DecodeStoredTransactionRetPayload(txInfosRaw); decErr != nil {
+			_ = tmp.Close()
+			return SegmentRef{}, fmt.Errorf("snapshots: unwrap ancient %s block %d: %w", rawdb.AncientTxInfosTable, n, decErr)
+		} else if externalLogs {
+			var chainDB *rawdb.ChainDB
+			if cdb, ok := reader.(*rawdb.ChainDB); ok {
+				chainDB = cdb
+			}
+			if chainDB != nil {
+				infos, hasInfos, hErr := rawdb.ReadTransactionInfosByBlockStrict(chainDB, n)
+				if hErr != nil {
+					_ = tmp.Close()
+					return SegmentRef{}, fmt.Errorf("snapshots: hydrate externalized ancient tx infos block %d: %w", n, hErr)
+				}
+				if hasInfos {
+					hydrated, mErr := proto.Marshal(&corepb.TransactionRet{
+						BlockNumber:     int64(n),
+						Transactioninfo: infos,
+					})
+					if mErr != nil {
+						_ = tmp.Close()
+						return SegmentRef{}, fmt.Errorf("snapshots: marshal hydrated tx infos block %d: %w", n, mErr)
+					}
+					txInfosRaw = hydrated
+				}
+			}
+		}
 		stateRootRaw, err := reader.Ancient(rawdb.AncientStateRootsTable, n)
 		if err != nil {
 			_ = tmp.Close()
@@ -298,8 +325,12 @@ func validateChainFreezerRowPayload(row chainFreezerRow, context string) (valida
 		}
 		return out, nil
 	}
+	payload, _, _, err := rawdb.DecodeStoredTransactionRetPayload(row.txInfosRaw)
+	if err != nil {
+		return out, fmt.Errorf("snapshots: unwrap %s tx infos for block %d: %w", context, row.blockNum, err)
+	}
 	ret := new(corepb.TransactionRet)
-	if err := proto.Unmarshal(row.txInfosRaw, ret); err != nil {
+	if err := proto.Unmarshal(payload, ret); err != nil {
 		return out, fmt.Errorf("snapshots: decode %s tx infos for block %d: %w", context, row.blockNum, err)
 	}
 	if ret.BlockNumber != 0 && (ret.BlockNumber < 0 || uint64(ret.BlockNumber) != row.blockNum) {

@@ -86,8 +86,23 @@ func fromPedersenHash(h PedersenHash) *shieldpb.PedersenHash {
 // WfCheck validates the tree's well-formedness invariants. Mirrors
 // IncrementalMerkleTreeContainer.wfcheck.
 func (t *IncrementalMerkleTree) WfCheck() error {
-	if len(t.pb.GetParents()) >= Depth {
+	maxDepth := t.depth
+	if maxDepth <= 0 || maxDepth > Depth {
+		maxDepth = Depth
+	}
+	if len(t.pb.GetParents()) >= maxDepth {
 		return errors.New("zksnark: tree has too many parents")
+	}
+	if t.leftIsPresent() && len(t.pb.GetLeft().GetContent()) != Depth {
+		return errors.New("zksnark: invalid left PedersenHash length")
+	}
+	if t.rightIsPresent() && len(t.pb.GetRight().GetContent()) != Depth {
+		return errors.New("zksnark: invalid right PedersenHash length")
+	}
+	for _, p := range t.pb.GetParents() {
+		if parentIsPresent(p) && len(p.GetContent()) != Depth {
+			return errors.New("zksnark: invalid parent PedersenHash length")
+		}
 	}
 	if n := len(t.pb.GetParents()); n > 0 {
 		if !parentIsPresent(t.pb.GetParents()[n-1]) {
@@ -144,6 +159,9 @@ func (t *IncrementalMerkleTree) IsComplete() bool {
 // ErrPedersenUnimplemented once the tree fills its left+right slot and
 // triggers a parent-level combine.
 func (t *IncrementalMerkleTree) Append(leaf PedersenHash) error {
+	if err := t.WfCheck(); err != nil {
+		return err
+	}
 	if t.IsComplete() {
 		return errors.New("zksnark: tree is full")
 	}
@@ -197,6 +215,9 @@ func (t *IncrementalMerkleTree) Append(leaf PedersenHash) error {
 //
 // Propagates Combine errors.
 func (t *IncrementalMerkleTree) Root() (PedersenHash, error) {
+	if err := t.WfCheck(); err != nil {
+		return PedersenHash{}, err
+	}
 	empties, err := EmptyRoots()
 	if err != nil {
 		return PedersenHash{}, err

@@ -73,8 +73,9 @@ func (m *MemoryStore) DomainDelPrefix(owner common.Address, domain kvdomains.KVD
 	if m == nil {
 		return nil
 	}
+	ownerID := owner.AccountID()
 	for k, entry := range m.values {
-		if entry.owner == owner && entry.domain == domain && bytes.HasPrefix(entry.key, prefix) {
+		if entry.owner.AccountID() == ownerID && entry.domain == domain && bytes.HasPrefix(entry.key, prefix) {
 			delete(m.values, k)
 		}
 	}
@@ -88,9 +89,10 @@ func (m *MemoryStore) DomainIterate(owner common.Address, domain kvdomains.KVDom
 	if fn == nil || m == nil {
 		return nil
 	}
+	ownerID := owner.AccountID()
 	entries := make([]memoryEntry, 0)
 	for _, entry := range m.values {
-		if entry.owner == owner && entry.domain == domain && bytes.HasPrefix(entry.key, prefix) {
+		if entry.owner.AccountID() == ownerID && entry.domain == domain && bytes.HasPrefix(entry.key, prefix) {
 			entries = append(entries, memoryEntry{
 				owner:  entry.owner,
 				domain: entry.domain,

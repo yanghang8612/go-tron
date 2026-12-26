@@ -1,8 +1,6 @@
 package types
 
 import (
-	"math"
-
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/internal/math/strictmath"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -131,13 +129,12 @@ func (c *ContractState) CatchUpToCycle(newCycle, threshold, increaseFactor, maxF
 
 	// Decrease phase: compound decay over cycleCount quiet cycles.
 	// decreasePercent = (1 − increaseFactor / decreaseDivision / precision)^cycleCount
+	// Both post-Proposal-87 StrictMath.pow and pre-Proposal-87 JVM Math.pow
+	// (x86 MathWrapper.pow) follow fdlibm IEEE-754 power semantics (e.g.,
+	// 0.96^3 = 0.8847359999999999 -> factor 3823, unlike Go math.Pow's 3824).
+	_ = useStrictMath
 	base := 1.0 - float64(increaseFactor)/float64(dynamicEnergyDecreaseDivision)/float64(precision)
-	var decreasePercent float64
-	if useStrictMath {
-		decreasePercent = strictmath.Pow(base, float64(cycleCount))
-	} else {
-		decreasePercent = math.Pow(base, float64(cycleCount))
-	}
+	decreasePercent := strictmath.Pow(base, float64(cycleCount))
 	raw := tcommon.JavaDoubleToInt64(float64(c.pb.EnergyFactor+precision)*decreasePercent) - precision
 	if raw < 0 {
 		raw = 0

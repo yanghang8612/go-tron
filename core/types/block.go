@@ -225,6 +225,15 @@ func (b *Block) AccountStateRoot() common.Hash {
 	return common.BytesToHash(b.pb.BlockHeader.RawData.AccountStateRoot)
 }
 
+// RawAccountStateRoot returns the raw wire bytes of block_header.raw_data.account_state_root
+// without normalizing length or collapsing 32 zero bytes to common.Hash{}.
+func (b *Block) RawAccountStateRoot() []byte {
+	if b.pb == nil || b.pb.BlockHeader == nil || b.pb.BlockHeader.RawData == nil {
+		return nil
+	}
+	return b.pb.BlockHeader.RawData.AccountStateRoot
+}
+
 func (b *Block) TransactionMerkleRoot() common.Hash {
 	if b.pb.BlockHeader == nil || b.pb.BlockHeader.RawData == nil {
 		return common.Hash{}
@@ -307,8 +316,8 @@ func (b *Block) Hash() common.Hash {
 	b.hashMu.Lock()
 	defer b.hashMu.Unlock()
 	if !b.hashDone {
-		if b.pb.BlockHeader != nil && b.pb.BlockHeader.RawData != nil {
-			data, err := proto.Marshal(b.pb.BlockHeader.RawData)
+		if b.pb != nil && b.pb.BlockHeader != nil && b.pb.BlockHeader.RawData != nil {
+			data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(b.pb.BlockHeader.RawData)
 			if err != nil {
 				panic(fmt.Sprintf("block header marshal failed: %v", err))
 			}
@@ -372,6 +381,7 @@ func (b *Block) SetAccountStateRoot(root common.Hash) {
 		b.pb.BlockHeader.RawData = &corepb.BlockHeaderRaw{}
 	}
 	b.pb.BlockHeader.RawData.AccountStateRoot = root.Bytes()
+	b.ResetHash()
 }
 
 // ResetHash clears the cached hash so it will be recomputed on next Hash() call.
@@ -434,7 +444,7 @@ func (b *Block) Sanitize() bool {
 }
 
 func (b *Block) Marshal() ([]byte, error) {
-	return proto.Marshal(b.pb)
+	return (proto.MarshalOptions{Deterministic: true}).Marshal(b.pb)
 }
 
 // MarshalReusable is Marshal with a one-shot, exclusively-owned destination
@@ -445,7 +455,7 @@ func (b *Block) Marshal() ([]byte, error) {
 func (b *Block) MarshalReusable() ([]byte, error) {
 	scratch := b.marshalScratch
 	b.marshalScratch = nil
-	return proto.MarshalOptions{}.MarshalAppend(scratch[:0], b.pb)
+	return (proto.MarshalOptions{Deterministic: true}).MarshalAppend(scratch[:0], b.pb)
 }
 
 // AdoptMarshalScratch transfers an immutable wire buffer's capacity to b for
@@ -471,7 +481,7 @@ func UnmarshalBlock(data []byte) (*Block, error) {
 		// cold path preserves its exact error and partial-decode behaviour before
 		// the historical pre-PQ compatibility retry below.
 		pb := &corepb.Block{}
-		err = proto.Unmarshal(data, pb)
+		err = (proto.UnmarshalOptions{RecursionLimit: 100}).Unmarshal(data, pb)
 		if err == nil {
 			return NewBlockFromPB(pb), nil
 		}
@@ -491,7 +501,7 @@ func UnmarshalBlock(data []byte) (*Block, error) {
 	return block, nil
 }
 
-var blockMergeUnmarshal = proto.UnmarshalOptions{Merge: true}
+var blockMergeUnmarshal = proto.UnmarshalOptions{Merge: true, RecursionLimit: 100}
 
 // unmarshalBlockReserved decodes the allocation-sensitive Block, Transaction,
 // TransactionRaw, Contract and Any envelopes directly. Header, result,

@@ -134,7 +134,7 @@ func contractRuntimeMetadataFromProto(addr tcommon.Address, meta *contractpb.Sma
 	copy(prefix[:], addrHash[:storageKeyPrefixBytes])
 	var codeHash tcommon.Hash
 	hasCodeHash := false
-	if cached := meta.GetCodeHash(); len(cached) > 0 {
+	if cached := meta.GetCodeHash(); len(cached) > 0 && len(cached) <= tcommon.HashLength {
 		codeHash = tcommon.BytesToHash(cached)
 		hasCodeHash = true
 	}
@@ -167,7 +167,7 @@ func decodeContractRuntimeMetadata(addr tcommon.Address, data []byte) (ContractR
 			OriginEnergyLimit:          fields.OriginEnergyLimit,
 			Version:                    fields.Version,
 		}
-		if len(fields.CodeHash) > 0 {
+		if len(fields.CodeHash) > 0 && len(fields.CodeHash) <= tcommon.HashLength {
 			meta.CodeHash = tcommon.BytesToHash(fields.CodeHash)
 			meta.HasCodeHash = true
 		}
@@ -223,7 +223,7 @@ func decodeContractRuntimeMetadata(addr tcommon.Address, data []byte) (ContractR
 			if size < 0 {
 				return ContractRuntimeMetadata{}, protowire.ParseError(size)
 			}
-			if len(value) > 0 {
+			if len(value) > 0 && len(value) <= tcommon.HashLength {
 				meta.CodeHash = tcommon.BytesToHash(value)
 				meta.HasCodeHash = true
 			} else {

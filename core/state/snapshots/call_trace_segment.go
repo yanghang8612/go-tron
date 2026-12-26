@@ -1513,7 +1513,7 @@ func (s *CallTraceSegment) resolveTxNumInTable(tbl []callTraceBlockTxEntry, absT
 		return 0, 0, false
 	}
 	txIdx := absTxNum - b.beginTxNum
-	if txIdx > math.MaxUint32 {
+	if txIdx >= uint64(b.txCount) || txIdx > math.MaxUint32 {
 		return 0, 0, false
 	}
 	return s.header.fromBlock + uint64(idx), uint32(txIdx), true

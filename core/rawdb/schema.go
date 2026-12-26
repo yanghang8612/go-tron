@@ -359,10 +359,10 @@ const (
 )
 
 var (
-	headBlockKey                = []byte("LastBlock")
-	directHistoryLayoutKey      = []byte("direct-history-layout-v1")
-	directHistoryPairKey        = []byte("direct-history-pair-v1")
-	headSolidBlockKey           = []byte("LastSolidBlock")
+	headBlockKey             = []byte("LastBlock")
+	directHistoryLayoutKey   = []byte("direct-history-layout-v1")
+	directHistoryPairKey     = []byte("direct-history-pair-v1")
+	headSolidBlockKey        = []byte("LastSolidBlock")
 	totalTransactionCountKey = []byte("total-tx-count")
 	historyPruneModeKey      = []byte("history-prune-mode-v1")
 
@@ -668,15 +668,15 @@ var (
 	// posting frames (up to 256 rows/frame, never crossing a 65,536-block epoch
 	// boundary) so cold-covered epochs are reclaimed in O(1) via DeleteRange.
 	//
-	// Key:   call-trace-posting-v1- || epoch u64 BE || addr AccountID20 || firstBlock u64 BE
+	// Key:   call-trace-posting-v1- || epoch u64 BE || addr AccountID20 || firstTxNum u64 BE
 	// Value: version(1B) || count(uvarint) || delta-blocks || txIndices || delta-txNums || roleBytes
 	callTracePostingPrefix = []byte("call-trace-posting-v1-")
 
 	// callTraceMetaPrefix stores hot call-trace coverage bounds in history/.
 	// Key:   call-trace-meta-v1-hot-coverage
 	// Value: minHotBlock u64 BE || minHotBlockHash 32B
-	callTraceMetaPrefix        = []byte("call-trace-meta-v1-")
-	callTraceHotCoverageKey    = []byte("call-trace-meta-v1-hot-coverage")
+	callTraceMetaPrefix     = []byte("call-trace-meta-v1-")
+	callTraceHotCoverageKey = []byte("call-trace-meta-v1-hot-coverage")
 
 	// stateCommitmentDomainPrefix is the independent physical commitment
 	// domain, modelled after Erigon's CommitmentDomain. Rows are opaque to

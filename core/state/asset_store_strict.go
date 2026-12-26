@@ -108,6 +108,45 @@ func (s *StateDB) ListAssetsV2Strict(firstTokenID, latestTokenID int64) ([]*cont
 	return out, nil
 }
 
+// ListAssetsV2ByNameStrict scans V2 TRC-10 assets [firstTokenID, latestTokenID]
+// for exact Name matches, pre-filtering raw protobuf bytes via bytes.Contains
+// before unmarshaling or fetching per-asset bandwidth rows.
+func (s *StateDB) ListAssetsV2ByNameStrict(firstTokenID, latestTokenID int64, name []byte) ([]*contractpb.AssetIssueContract, error) {
+	var out []*contractpb.AssetIssueContract
+	for id := firstTokenID; id <= latestTokenID; id++ {
+		key := assetIDKey(assetV2Tag, id)
+		raw, ok, err := s.systemKVGetForDecoding(kvdomains.SystemAsset, key)
+		if err != nil {
+			return nil, err
+		}
+		if !ok || (len(name) > 0 && !bytes.Contains(raw, name)) {
+			continue
+		}
+		c, err := decodeAssetIssue(raw)
+		if err != nil {
+			return nil, fmt.Errorf("decode asset issue id %d: %w", id, err)
+		}
+		if !bytes.Equal(c.Name, name) {
+			continue
+		}
+		if hotKey := s.assetBandwidthKey(key); hotKey != nil {
+			hotRaw, hotOK, hotErr := s.systemKVGetForDecoding(kvdomains.SystemAsset, hotKey)
+			if hotErr != nil {
+				return nil, hotErr
+			}
+			if hotOK {
+				usage, latest, err := decodeAssetBandwidth(hotRaw)
+				if err != nil {
+					return nil, fmt.Errorf("decode asset issue id %d bandwidth: %w", id, err)
+				}
+				c.PublicFreeAssetNetUsage, c.PublicLatestFreeNetTime = usage, latest
+			}
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
 // FindAssetIssueV2ByNameStrict resolves a unique V2 TRC-10 asset by exact Name
 // or canonical numeric ID at head, mirroring java-tron Wallet.getAssetIssueByName
 // (returning ErrNonUniqueAsset when >1 distinct assets match).
@@ -309,6 +348,74 @@ func (r *PersistentHistoryReader) ListAssetsV2At(firstTokenID, latestTokenID int
 	out := make([]*contractpb.AssetIssueContract, len(entries))
 	for i, e := range entries {
 		out[i] = e.Asset
+	}
+	return out, nil
+}
+
+// ListAssetsV2ByNameAt scans historical V2 TRC-10 assets [firstTokenID, latestTokenID]
+// at blockNum for exact Name matches, pre-filtering raw protobuf bytes before
+// decoding and fetching SystemAsset bandwidth rows only for matched assets.
+func (r *PersistentHistoryReader) ListAssetsV2ByNameAt(firstTokenID, latestTokenID int64, name []byte, blockNum uint64) ([]*contractpb.AssetIssueContract, error) {
+	if err := r.contextError(); err != nil {
+		return nil, err
+	}
+	var out []*contractpb.AssetIssueContract
+	for chunkStart := firstTokenID; chunkStart <= latestTokenID; {
+		if err := r.contextError(); err != nil {
+			return nil, err
+		}
+		chunkEnd := assetChunkEnd(chunkStart, latestTokenID)
+		count := int(chunkEnd - chunkStart + 1)
+		metaKeys := make([][]byte, count)
+		for i := 0; i < count; i++ {
+			metaKeys[i] = assetIDKey(assetV2Tag, chunkStart+int64(i))
+		}
+		metaVals, err := r.AccountKVBatchAt(tcommon.SystemAccountAddress, kvdomains.SystemAsset, metaKeys, blockNum)
+		if err != nil {
+			return nil, err
+		}
+		var (
+			matchedAssets []*contractpb.AssetIssueContract
+			hotKeys       [][]byte
+		)
+		for i := 0; i < count; i++ {
+			raw, ok := metaVals[string(metaKeys[i])]
+			if !ok || len(raw) == 0 || (len(name) > 0 && !bytes.Contains(raw, name)) {
+				continue
+			}
+			c, err := decodeAssetIssue(raw)
+			if err != nil {
+				return nil, fmt.Errorf("decode asset metadata at block %d: %w", blockNum, err)
+			}
+			if !bytes.Equal(c.Name, name) {
+				continue
+			}
+			id := chunkStart + int64(i)
+			matchedAssets = append(matchedAssets, c)
+			hotKeys = append(hotKeys, assetIDKey(assetV2BandwidthTag, id))
+		}
+		if len(hotKeys) > 0 {
+			hotVals, err := r.AccountKVBatchAt(tcommon.SystemAccountAddress, kvdomains.SystemAsset, hotKeys, blockNum)
+			if err != nil {
+				return nil, err
+			}
+			for i, hotKey := range hotKeys {
+				hotRaw, hotOK := hotVals[string(hotKey)]
+				if !hotOK {
+					continue
+				}
+				usage, latest, err := decodeAssetBandwidth(hotRaw)
+				if err != nil {
+					return nil, fmt.Errorf("decode asset bandwidth at block %d: %w", blockNum, err)
+				}
+				matchedAssets[i].PublicFreeAssetNetUsage, matchedAssets[i].PublicLatestFreeNetTime = usage, latest
+			}
+		}
+		out = append(out, matchedAssets...)
+		if chunkEnd == latestTokenID {
+			break
+		}
+		chunkStart = chunkEnd + 1
 	}
 	return out, nil
 }

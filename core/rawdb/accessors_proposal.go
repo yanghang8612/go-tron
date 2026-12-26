@@ -19,6 +19,7 @@ type Proposal struct {
 	ID             int64            `json:"id"`
 	Proposer       common.Address   `json:"proposer"`
 	Parameters     map[int64]int64  `json:"parameters"`
+	ParameterOrder []int64          `json:"parameter_order,omitempty"`
 	CreateTime     int64            `json:"create_time"`
 	ExpirationTime int64            `json:"expiration_time"`
 	Approvals      []common.Address `json:"approvals"`

@@ -478,40 +478,40 @@ type Stats struct {
 }
 
 type runnerMetrics struct {
-	frozenMin                *metrics.Gauge
-	frozenMax                *metrics.Gauge
-	frozenHas                *metrics.Gauge
-	blocksFrozen             *metrics.Gauge
-	passesCompleted          *metrics.Gauge
-	lastPassAt               *metrics.Gauge
-	lastPassDuration         *metrics.Gauge
-	pebbleSizeAfter          *metrics.Gauge
-	pebbleSizeAfterRows      *metrics.Gauge
-	pebbleSizeAfterComplete  *metrics.Gauge
-	pebbleSizeAfterSampledAt *metrics.Gauge
-	v2Coverage               *metrics.Gauge
-	v2Blocks                 *metrics.Gauge
-	v2BacklogBlocks          *metrics.Gauge
-	v2BacklogSegments        *metrics.Gauge
-	v2LastBatchSegments      *metrics.Gauge
-	v2LastBatchDuration      *metrics.Gauge
-	v2BudgetExhausted        *metrics.Gauge
-	txIndexCoverage          *metrics.Gauge
-	txIndexPruned            *metrics.Gauge
-	txIndexArchived          *metrics.Gauge
-	txIndexRowsPruned        *metrics.Gauge
-	txIndexDebtBlocks        *metrics.Gauge
-	txIndexPruneBlocks       *metrics.Gauge
-	txIndexPruneRows         *metrics.Gauge
-	txIndexPruneDuration     *metrics.Gauge
-	txIndexAdmitted          *metrics.Gauge
-	txIndexDeferred          *metrics.Gauge
-	txIndexSyncDeferred      *metrics.Gauge
-	v2CatchupDeferred        *metrics.Gauge
-	v2ResourceDeferred       *metrics.Gauge
-	v2ErrorBackoffDeferred   *metrics.Gauge
-	v2SourcePrunedDeferred   *metrics.Gauge
-	v2Errors                 *metrics.Gauge
+	frozenMin                   *metrics.Gauge
+	frozenMax                   *metrics.Gauge
+	frozenHas                   *metrics.Gauge
+	blocksFrozen                *metrics.Gauge
+	passesCompleted             *metrics.Gauge
+	lastPassAt                  *metrics.Gauge
+	lastPassDuration            *metrics.Gauge
+	pebbleSizeAfter             *metrics.Gauge
+	pebbleSizeAfterRows         *metrics.Gauge
+	pebbleSizeAfterComplete     *metrics.Gauge
+	pebbleSizeAfterSampledAt    *metrics.Gauge
+	v2Coverage                  *metrics.Gauge
+	v2Blocks                    *metrics.Gauge
+	v2BacklogBlocks             *metrics.Gauge
+	v2BacklogSegments           *metrics.Gauge
+	v2LastBatchSegments         *metrics.Gauge
+	v2LastBatchDuration         *metrics.Gauge
+	v2BudgetExhausted           *metrics.Gauge
+	txIndexCoverage             *metrics.Gauge
+	txIndexPruned               *metrics.Gauge
+	txIndexArchived             *metrics.Gauge
+	txIndexRowsPruned           *metrics.Gauge
+	txIndexDebtBlocks           *metrics.Gauge
+	txIndexPruneBlocks          *metrics.Gauge
+	txIndexPruneRows            *metrics.Gauge
+	txIndexPruneDuration        *metrics.Gauge
+	txIndexAdmitted             *metrics.Gauge
+	txIndexDeferred             *metrics.Gauge
+	txIndexSyncDeferred         *metrics.Gauge
+	v2CatchupDeferred           *metrics.Gauge
+	v2ResourceDeferred          *metrics.Gauge
+	v2ErrorBackoffDeferred      *metrics.Gauge
+	v2SourcePrunedDeferred      *metrics.Gauge
+	v2Errors                    *metrics.Gauge
 	txIndexCatchupDeferred      *metrics.Gauge
 	txIndexResourceDeferred     *metrics.Gauge
 	txIndexErrorDeferred        *metrics.Gauge
@@ -536,33 +536,33 @@ func newRunnerMetrics(namespace string) runnerMetrics {
 			namespace+"lastpass/duration",
 			nil,
 		),
-		pebbleSizeAfter:          metrics.GetOrRegisterGauge(namespace+"pebble/size", nil),
-		pebbleSizeAfterRows:      metrics.GetOrRegisterGauge(namespace+"pebble/size/rows", nil),
-		pebbleSizeAfterComplete:  metrics.GetOrRegisterGauge(namespace+"pebble/size/complete", nil),
-		pebbleSizeAfterSampledAt: metrics.GetOrRegisterGauge(namespace+"pebble/size/sampled_at", nil),
-		v2Coverage:               metrics.GetOrRegisterGauge(namespace+"v2/coverage", nil),
-		v2Blocks:                 metrics.GetOrRegisterGauge(namespace+"v2/blocks", nil),
-		v2BacklogBlocks:          metrics.GetOrRegisterGauge(namespace+"v2/backlog/blocks", nil),
-		v2BacklogSegments:        metrics.GetOrRegisterGauge(namespace+"v2/backlog/segments", nil),
-		v2LastBatchSegments:      metrics.GetOrRegisterGauge(namespace+"v2/batch/segments", nil),
-		v2LastBatchDuration:      metrics.GetOrRegisterGauge(namespace+"v2/batch/duration", nil),
-		v2BudgetExhausted:        metrics.GetOrRegisterGauge(namespace+"v2/batch/budget_exhausted", nil),
-		txIndexCoverage:          metrics.GetOrRegisterGauge(namespace+"txindex/coverage", nil),
-		txIndexPruned:            metrics.GetOrRegisterGauge(namespace+"txindex/pruned", nil),
-		txIndexArchived:          metrics.GetOrRegisterGauge(namespace+"txindex/rows/archived", nil),
-		txIndexRowsPruned:        metrics.GetOrRegisterGauge(namespace+"txindex/rows/pruned", nil),
-		txIndexDebtBlocks:        metrics.GetOrRegisterGauge(namespace+"txindex/debt/blocks", nil),
-		txIndexPruneBlocks:       metrics.GetOrRegisterGauge(namespace+"txindex/prune/blocks", nil),
-		txIndexPruneRows:         metrics.GetOrRegisterGauge(namespace+"txindex/prune/rows", nil),
-		txIndexPruneDuration:     metrics.GetOrRegisterGauge(namespace+"txindex/prune/duration", nil),
-		txIndexAdmitted:          metrics.GetOrRegisterGauge(namespace+"txindex/maintenance/admitted", nil),
-		txIndexDeferred:          metrics.GetOrRegisterGauge(namespace+"txindex/maintenance/deferred", nil),
-		txIndexSyncDeferred:      metrics.GetOrRegisterGauge(namespace+"txindex/deferred/sync", nil),
-		v2CatchupDeferred:        metrics.GetOrRegisterGauge(namespace+"v2/deferred/catchup", nil),
-		v2ResourceDeferred:       metrics.GetOrRegisterGauge(namespace+"v2/deferred/resource", nil),
-		v2ErrorBackoffDeferred:   metrics.GetOrRegisterGauge(namespace+"v2/deferred/error_backoff", nil),
-		v2SourcePrunedDeferred:   metrics.GetOrRegisterGauge(namespace+"v2/deferred/source_pruned", nil),
-		v2Errors:                 metrics.GetOrRegisterGauge(namespace+"v2/errors", nil),
+		pebbleSizeAfter:             metrics.GetOrRegisterGauge(namespace+"pebble/size", nil),
+		pebbleSizeAfterRows:         metrics.GetOrRegisterGauge(namespace+"pebble/size/rows", nil),
+		pebbleSizeAfterComplete:     metrics.GetOrRegisterGauge(namespace+"pebble/size/complete", nil),
+		pebbleSizeAfterSampledAt:    metrics.GetOrRegisterGauge(namespace+"pebble/size/sampled_at", nil),
+		v2Coverage:                  metrics.GetOrRegisterGauge(namespace+"v2/coverage", nil),
+		v2Blocks:                    metrics.GetOrRegisterGauge(namespace+"v2/blocks", nil),
+		v2BacklogBlocks:             metrics.GetOrRegisterGauge(namespace+"v2/backlog/blocks", nil),
+		v2BacklogSegments:           metrics.GetOrRegisterGauge(namespace+"v2/backlog/segments", nil),
+		v2LastBatchSegments:         metrics.GetOrRegisterGauge(namespace+"v2/batch/segments", nil),
+		v2LastBatchDuration:         metrics.GetOrRegisterGauge(namespace+"v2/batch/duration", nil),
+		v2BudgetExhausted:           metrics.GetOrRegisterGauge(namespace+"v2/batch/budget_exhausted", nil),
+		txIndexCoverage:             metrics.GetOrRegisterGauge(namespace+"txindex/coverage", nil),
+		txIndexPruned:               metrics.GetOrRegisterGauge(namespace+"txindex/pruned", nil),
+		txIndexArchived:             metrics.GetOrRegisterGauge(namespace+"txindex/rows/archived", nil),
+		txIndexRowsPruned:           metrics.GetOrRegisterGauge(namespace+"txindex/rows/pruned", nil),
+		txIndexDebtBlocks:           metrics.GetOrRegisterGauge(namespace+"txindex/debt/blocks", nil),
+		txIndexPruneBlocks:          metrics.GetOrRegisterGauge(namespace+"txindex/prune/blocks", nil),
+		txIndexPruneRows:            metrics.GetOrRegisterGauge(namespace+"txindex/prune/rows", nil),
+		txIndexPruneDuration:        metrics.GetOrRegisterGauge(namespace+"txindex/prune/duration", nil),
+		txIndexAdmitted:             metrics.GetOrRegisterGauge(namespace+"txindex/maintenance/admitted", nil),
+		txIndexDeferred:             metrics.GetOrRegisterGauge(namespace+"txindex/maintenance/deferred", nil),
+		txIndexSyncDeferred:         metrics.GetOrRegisterGauge(namespace+"txindex/deferred/sync", nil),
+		v2CatchupDeferred:           metrics.GetOrRegisterGauge(namespace+"v2/deferred/catchup", nil),
+		v2ResourceDeferred:          metrics.GetOrRegisterGauge(namespace+"v2/deferred/resource", nil),
+		v2ErrorBackoffDeferred:      metrics.GetOrRegisterGauge(namespace+"v2/deferred/error_backoff", nil),
+		v2SourcePrunedDeferred:      metrics.GetOrRegisterGauge(namespace+"v2/deferred/source_pruned", nil),
+		v2Errors:                    metrics.GetOrRegisterGauge(namespace+"v2/errors", nil),
 		txIndexCatchupDeferred:      metrics.GetOrRegisterGauge(namespace+"txindex/deferred/catchup", nil),
 		txIndexResourceDeferred:     metrics.GetOrRegisterGauge(namespace+"txindex/deferred/resource", nil),
 		txIndexErrorDeferred:        metrics.GetOrRegisterGauge(namespace+"txindex/deferred/error_backoff", nil),
@@ -802,8 +802,13 @@ func (r *Runner) Start() error {
 // crash-safe boundary and joins the goroutine before callers close either
 // database. Idempotent: safe to call from multiple goroutines / multiple times.
 func (r *Runner) Stop() error {
+	if r == nil {
+		return nil
+	}
 	r.BeginStop()
 	<-r.done
+	r.workMu.Lock()
+	r.workMu.Unlock()
 	log.Info("Freezer runner stopped",
 		"blocksFrozen", r.blocksFrozen.Load(),
 		"passes", r.passesCompleted.Load())
@@ -962,12 +967,16 @@ func (r *Runner) snapshot() Stats {
 	// caught by AncientCount returning errors (handled lazily here).
 	count, err := r.freezer.AncientCount(rawdbAncientBlocks)
 	if err == nil && count > 0 {
-		stats.HasFrozen = true
-		stats.FrozenMax = count - 1
+		var tail uint64
 		if expiry, ok := r.freezer.(BlockExpiryStore); ok {
-			if tail, tailErr := expiry.Tail(); tailErr == nil {
-				stats.FrozenMin = tail
+			if t, tailErr := expiry.Tail(); tailErr == nil {
+				tail = t
 			}
+		}
+		if count > tail {
+			stats.HasFrozen = true
+			stats.FrozenMin = tail
+			stats.FrozenMax = count - 1
 		}
 	}
 	return stats
@@ -1742,6 +1751,11 @@ func (r *Runner) pruneHotTransactionIndexRangeReplay(ctx context.Context, start,
 		if err := r.checkStopping(); err != nil {
 			return err
 		}
+		if hotBlock, hasHot, hotErr := rawdb.ReadHotTransactionIndexStrict(r.chain.DB(), hash); hotErr != nil {
+			return hotErr
+		} else if hasHot && hotBlock >= end {
+			return nil
+		}
 		if err := rawdb.DeleteTransactionIndex(batch, hash); err != nil {
 			return err
 		}
@@ -2256,7 +2270,20 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 				hasStageAheadPrechecked = false
 			}
 			if freezerTail > 0 {
-				if !hasStage || stageTail < freezerTail {
+				needFreezerStageRepair := false
+				for _, st := range []rawdb.StageID{
+					rawdb.StageChainFreezer,
+					rawdb.StageChainFreezerStateRootPrune,
+					rawdb.StageChainFreezerBlockHashPrune,
+				} {
+					if row, ok, sErr := rawdb.ReadStageProgressRow(r.chain.DB(), st); sErr != nil {
+						return 0, sErr
+					} else if !ok || row.BlockNum < freezerTail-1 {
+						needFreezerStageRepair = true
+						break
+					}
+				}
+				if !hasStage || stageTail < freezerTail || needFreezerStageRepair {
 					boundaryHash, ok, err := r.chain.ReadBlockHashByNumberStrict(freezerTail)
 					if err != nil {
 						return 0, fmt.Errorf("freezer: read canonical boundary block %d during expiry reconciliation: %w", freezerTail, err)
@@ -2266,13 +2293,33 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 							return 0, fmt.Errorf("freezer: canonical boundary block %d missing during expiry reconciliation", freezerTail)
 						}
 					} else {
-						if err := rawdb.WriteStageProgressWithHash(r.chain.DB(), rawdb.StageChainBlockExpiry, freezerTail, boundaryHash); err != nil {
-							return 0, err
+						var (
+							lastExpiredHash tcommon.Hash
+							haveLastExpired bool
+						)
+						if needFreezerStageRepair {
+							if rawBoundary, rawOK, rawErr := r.chain.ReadBlockRawStrict(freezerTail); rawErr != nil {
+								return 0, fmt.Errorf("freezer: read boundary block %d header during expiry reconciliation: %w", freezerTail, rawErr)
+							} else if rawOK {
+								if hdr, decErr := coretypes.UnmarshalBlockHeader(rawBoundary); decErr == nil && hdr.Hash() == boundaryHash && hdr.ParentHash() != (tcommon.Hash{}) {
+									lastExpiredHash = hdr.ParentHash()
+									haveLastExpired = true
+								}
+							}
 						}
-						if err := syncKVStore(r.chain.DB()); err != nil {
-							return 0, err
+						if haveLastExpired {
+							if err := r.writeExpiredStageBounds(r.chain.DB(), freezerTail-1, lastExpiredHash, freezerTail, boundaryHash); err != nil {
+								return 0, err
+							}
+						} else if !hasStage || stageTail < freezerTail {
+							if err := rawdb.WriteStageProgressWithHash(r.chain.DB(), rawdb.StageChainBlockExpiry, freezerTail, boundaryHash); err != nil {
+								return 0, err
+							}
+							if err := syncKVStore(r.chain.DB()); err != nil {
+								return 0, err
+							}
+							r.recordSyncedExpiryStage(freezerTail, boundaryHash)
 						}
-						r.recordSyncedExpiryStage(freezerTail, boundaryHash)
 					}
 				}
 				if curTxPrune, ok, err := rawdb.ReadStageProgress(r.chain.DB(), rawdb.StageFreezerTxIndexPrune); err != nil {
@@ -2473,8 +2520,8 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 		return 0, nil
 	}
 	var (
-		blockHashes          []tcommon.Hash
-		stateRootDeleteMask  []bool
+		blockHashes           []tcommon.Hash
+		stateRootDeleteMask   []bool
 		preservedUnverifiedSR bool
 	)
 	buildDirectTransactionIndex := r.cfg.TransactionIndexEnabled && !syncActive
@@ -2801,6 +2848,22 @@ func (r *Runner) authorizedRestoreAlignmentTarget(freezeFromN uint64) (bridgeEnd
 	gotHash, hasHash, err := r.chain.ReadBlockHashByNumberStrict(anchorBlock)
 	if err != nil {
 		return 0, 0, false, fmt.Errorf("freezer: verify restore alignment anchor block %d: %w", anchorBlock, err)
+	}
+	if !hasHash && anchorBlock+1 == boundaryHead {
+		// Rolling expiry may legitimately expire the pre-restore [0, boundaryHead)
+		// prefix before the DirectV2 bridge [boundaryHead, nextAligned) promotes.
+		// Block boundaryHead is the first unfrozen hot block of that bridge, so
+		// its ParentHash cryptographically authenticates anchorBlock (boundaryHead - 1).
+		rawHead, headOK, headErr := r.chain.ReadBlockRawStrict(boundaryHead)
+		if headErr != nil {
+			return 0, 0, false, fmt.Errorf("freezer: read restore boundary block %d header: %w", boundaryHead, headErr)
+		}
+		if headOK {
+			if hdr, decErr := coretypes.UnmarshalBlockHeader(rawHead); decErr == nil && hdr.Number() == boundaryHead && hdr.ParentHash() != (tcommon.Hash{}) {
+				gotHash = hdr.ParentHash()
+				hasHash = true
+			}
+		}
 	}
 	if !hasHash || gotHash != anchorHash {
 		return 0, 0, false, nil

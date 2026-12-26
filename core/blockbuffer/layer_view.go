@@ -381,6 +381,7 @@ func (b *Buffer) deleteRangeInto(l *layer, start, end []byte) error {
 	published := append([]layerRangeDelete(nil), merged...)
 	l.clearEmpty()
 	l.rangeDeletes.Store(&published)
+	l.segment.Store(nil)
 	for i := range l.shards {
 		s := &l.shards[i]
 		s.mu.Lock()

@@ -203,6 +203,9 @@ func unmarshalAccountDirectFieldsInto(data []byte, pb *corepb.Account, inlineAdd
 		}
 		key, value, err := consumeAccountMapEntry(payload)
 		if err != nil {
+			if errors.Is(err, errAccountMapWireMismatch) {
+				return nil, false
+			}
 			return err, true
 		}
 		foundMap = true
@@ -266,6 +269,8 @@ func accountWireMayContainDirectField(data []byte) bool {
 	return false
 }
 
+var errAccountMapWireMismatch = errors.New("account map entry wire type mismatch")
+
 func consumeAccountMapEntry(entry []byte) (key string, value int64, err error) {
 	for len(entry) > 0 {
 		number, wireType, tagSize := protowire.ConsumeTag(entry)
@@ -282,7 +287,7 @@ func consumeAccountMapEntry(entry []byte) (key string, value int64, err error) {
 		switch number {
 		case 1:
 			if wireType != protowire.BytesType {
-				break
+				return "", 0, errAccountMapWireMismatch
 			}
 			bytesValue, size := protowire.ConsumeBytes(entry[tagSize:])
 			if size < 0 {
@@ -294,7 +299,7 @@ func consumeAccountMapEntry(entry []byte) (key string, value int64, err error) {
 			key = string(bytesValue)
 		case 2:
 			if wireType != protowire.VarintType {
-				break
+				return "", 0, errAccountMapWireMismatch
 			}
 			varintValue, size := protowire.ConsumeVarint(entry[tagSize:])
 			if size < 0 {

@@ -343,7 +343,12 @@ func (s *StateDB) MarkShieldedCurrentMatchesBest() {
 	if s == nil || s.Error() != nil {
 		return
 	}
-	s.shieldedBest.currentMatches = true
+	if !s.shieldedBest.currentMatches {
+		if len(s.snapshots) > 0 {
+			s.journal.append(shieldedBestChange{prev: s.shieldedBest})
+		}
+		s.shieldedBest.currentMatches = true
+	}
 }
 
 func (s *StateDB) ShieldedAdvanceUnchangedBest(blockNum int64) (bool, error) {
@@ -354,6 +359,9 @@ func (s *StateDB) ShieldedAdvanceUnchangedBest(blockNum int64) (bool, error) {
 		s.shieldedBest.blockNum != blockNum-1 {
 		return false, nil
 	}
+	if len(s.snapshots) > 0 {
+		s.journal.append(shieldedBestChange{prev: s.shieldedBest})
+	}
 	s.shieldedBest.blockNum = blockNum
 	return true, nil
 }
@@ -362,6 +370,9 @@ func (s *StateDB) RecordShieldedBest(blockNum int64, root []byte) {
 	if s == nil || blockNum <= 0 || len(root) != 32 ||
 		s.Error() != nil {
 		return
+	}
+	if len(s.snapshots) > 0 {
+		s.journal.append(shieldedBestChange{prev: s.shieldedBest})
 	}
 	s.shieldedBest.valid = true
 	s.shieldedBest.blockNum = blockNum

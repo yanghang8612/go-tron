@@ -94,6 +94,10 @@ type SnapshotLifecycle struct {
 	quit     chan struct{}
 	done     chan struct{}
 	once     sync.Once
+	startMu  sync.Mutex
+	started  bool
+	stopped  bool
+	doneOnce sync.Once
 
 	hookMu    sync.Mutex
 	passHooks []func()
@@ -143,26 +147,42 @@ func NewSnapshotLifecycle(chain ChainSource, cfg SnapshotLifecycleConfig) *Snaps
 	}
 }
 
+func (l *SnapshotLifecycle) closeDone() {
+	l.doneOnce.Do(func() { close(l.done) })
+}
+
 func (l *SnapshotLifecycle) Start() error {
 	if l == nil {
 		return nil
 	}
+	l.startMu.Lock()
+	if l.stopped {
+		l.startMu.Unlock()
+		l.closeDone()
+		return errors.New("state lifecycle: already stopped")
+	}
+	if l.started {
+		l.startMu.Unlock()
+		return nil
+	}
+	l.started = true
+	l.startMu.Unlock()
 	if l.readersOnly {
-		close(l.done)
+		l.closeDone()
 		lifecycleLog.Info("Reader-first rollout holds cold publication and pruning")
 		return nil
 	}
 	if l.pruner == nil || l.pruner.chain == nil || l.pruner.chain.DB() == nil {
-		close(l.done)
+		l.closeDone()
 		return nil
 	}
 	if err := l.pruner.cfg.Policy.Validate(); err != nil {
-		close(l.done)
+		l.closeDone()
 		return err
 	}
 	if l.builder != nil {
 		if err := l.builder.Prepare(); err != nil {
-			close(l.done)
+			l.closeDone()
 			return err
 		}
 	}
@@ -200,6 +220,10 @@ func (l *SnapshotLifecycle) Stop() error {
 	if l == nil {
 		return nil
 	}
+	l.startMu.Lock()
+	wasStarted := l.started
+	l.stopped = true
+	l.startMu.Unlock()
 	l.once.Do(func() {
 		l.cancel()
 		if l.builder != nil {
@@ -207,6 +231,9 @@ func (l *SnapshotLifecycle) Stop() error {
 		}
 		close(l.quit)
 	})
+	if !wasStarted {
+		l.closeDone()
+	}
 	<-l.done
 	lifecycleLog.Info("Domain state snapshot/prune lifecycle stopped")
 	return nil
@@ -550,7 +577,7 @@ type busyHistoryResourceObserver interface {
 }
 
 func (l *SnapshotLifecycle) runLoop(pass func() (SnapshotLifecyclePass, error), observer busyHistoryResourceObserver) {
-	defer close(l.done)
+	defer l.closeDone()
 	var ticks <-chan time.Time
 	var observationTimer *time.Timer
 	var observation <-chan time.Time

@@ -28,21 +28,21 @@ const (
 	// companion for key-clustered V7 (.seg gtkcseg1) segments. It stores only sorted
 	// keys + (versionCount, firstSegPage, segPageSpan, minTx, maxTx), with zero
 	// postings, zero GTOFFS09, zero GTOWNR10, and zero GTTRUN11.
-	stateDomainChangeBinaryAccessorVersionV13 = uint32(13)
+	stateDomainChangeBinaryAccessorVersionV13   = uint32(13)
 	stateDomainChangeBinaryAccessorV13BlockKeys = uint32(512)
 	historyAccessorV13SparseStride              = uint64(64)
 	historyAccessorV13DirectoryReadLimit        = uint64(256 << 10)
 	historyAccessorV13MaxRawBlockBytes          = uint64(40 << 20)
 
-	historyKeyClusteredFormatVersion    = uint32(1)
-	historyKeyClusteredHeaderSize       = uint64(80)
-	historyKeyClusteredFooterSize       = uint64(64)
-	historyKeyClusteredPageDirEntrySize = uint64(48)
-	historyKeyClusteredMaxPageDirBytes  = uint64(64 << 20)
-	historyKeyClusteredPageTargetBytes  = 256 << 10
-	historyKeyClusteredPageMaxRecords   = 8192
-	historyKeyClusteredPageMaxRawBytes  = uint64(64 << 20)
-	historyKeyClusteredStoredRaw        = uint32(1 << 31)
+	historyKeyClusteredFormatVersion               = uint32(1)
+	historyKeyClusteredHeaderSize                  = uint64(80)
+	historyKeyClusteredFooterSize                  = uint64(64)
+	historyKeyClusteredPageDirEntrySize            = uint64(48)
+	historyKeyClusteredMaxPageDirBytes             = uint64(64 << 20)
+	historyKeyClusteredPageTargetBytes             = 256 << 10
+	historyKeyClusteredPageMaxRecords              = 8192
+	historyKeyClusteredPageMaxRawBytes             = uint64(64 << 20)
+	historyKeyClusteredStoredRaw                   = uint32(1 << 31)
 	historyKeyClusteredChronoETLBuffer             = 16 << 20
 	historyKeyClusteredInlineMaxRecords            = 4096
 	historyKeyClusteredInlineMaxBytes              = 2 << 20
@@ -133,12 +133,12 @@ type historyKeyClusteredCacheItem struct {
 // historyKeyClusteredSegmentReader serves random key lookups, chronological
 // scans, and StateTxRange queries from a V7 key-clustered .seg file.
 type historyKeyClusteredSegmentReader struct {
-	f            historySegmentReader
-	physSize     uint64
-	header       stateDomainChangeBinaryHeader
-	keyCount     uint64
-	dictDigest   [sha256.Size]byte
-	txRangeCount uint64
+	f             historySegmentReader
+	physSize      uint64
+	header        stateDomainChangeBinaryHeader
+	keyCount      uint64
+	dictDigest    [sha256.Size]byte
+	txRangeCount  uint64
 	payloadStart  uint64
 	pageDirOff    uint64
 	logicalSize   uint64
@@ -324,10 +324,10 @@ func openHistoryKeyClusteredSegmentReaderContext(ctx context.Context, f historyS
 			if e.physOff != expectedPhys || storedBytes == 0 || storedBytes > pageDirOff-expectedPhys {
 				return nil, errors.New("snapshots: key-clustered V7 page physical bounds invalid")
 			}
-			if e.rawLen == 0 || uint64(e.rawLen) > historyKeyClusteredPageMaxRawBytes || (isRaw && storedBytes != uint64(e.rawLen)) {
+			if e.rawLen == 0 || uint64(e.rawLen) > historyKeyClusteredPageMaxRawBytes || storedBytes > historyKeyClusteredPageMaxRawBytes+1024 || (isRaw && storedBytes != uint64(e.rawLen)) {
 				return nil, errors.New("snapshots: key-clustered V7 page raw length invalid")
 			}
-			if e.recCount == 0 || e.firstKeyID > e.lastKeyID || uint64(e.lastKeyID) >= keyCount {
+			if e.recCount == 0 || uint64(e.recCount) > uint64(e.rawLen) || e.firstKeyID > e.lastKeyID || uint64(e.lastKeyID) >= keyCount {
 				return nil, errors.New("snapshots: key-clustered V7 page key/record range invalid")
 			}
 			if e.minTx < fromTx || e.minTx > e.maxTx || e.maxTx > toTx {
@@ -381,9 +381,9 @@ func openHistoryKeyClusteredSegmentReaderContext(ctx context.Context, f historyS
 			toTxNum:   toTx,
 			count:     recCount,
 		},
-		keyCount:     keyCount,
-		dictDigest:   dictDigest,
-		txRangeCount: txRangeCount,
+		keyCount:      keyCount,
+		dictDigest:    dictDigest,
+		txRangeCount:  txRangeCount,
 		payloadStart:  payloadStart,
 		pageDirOff:    pageDirOff,
 		logicalSize:   totalUncompressed,
@@ -2350,14 +2350,14 @@ func verifyHistoryKeyClusteredCompanionPairWithOptions(ctx context.Context, kc *
 	}
 
 	var (
-		haveActive     bool
-		activeKeyID    uint32
-		activeFirstPg  uint32
-		activeLastPg   uint32
-		activeCount    uint32
-		activeMinTx    uint64
-		activeMaxTx    uint64
-		activeLastTx   uint64
+		haveActive       bool
+		activeKeyID      uint32
+		activeFirstPg    uint32
+		activeLastPg     uint32
+		activeCount      uint32
+		activeMinTx      uint64
+		activeMaxTx      uint64
+		activeLastTx     uint64
 		activeLastSub    uint32
 		verifiedKeys     uint64
 		verifiedRecs     uint64
@@ -2551,14 +2551,14 @@ type historyKeyClusteredWriter struct {
 	ctx  context.Context
 	opts historyKeyClusteredWriterOptions
 
-	segFile     *os.File
-	segTmpPath  string
-	segBuf      *bufio.Writer
-	segMeta     *snapshotMetadataWriter
-	segPhysOff  uint64
+	segFile      *os.File
+	segTmpPath   string
+	segBuf       *bufio.Writer
+	segMeta      *snapshotMetadataWriter
+	segPhysOff   uint64
 	payloadStart uint64
 	txRangeCount uint64
-	needPatch   bool
+	needPatch    bool
 
 	kvKeyFile    *os.File
 	kvKeyTmpPath string
@@ -2576,16 +2576,16 @@ type historyKeyClusteredWriter struct {
 	prevKey       []byte
 
 	// Active key state
-	inKey          bool
-	curKey         []byte
-	curKeyID       uint32
-	curKeyFirstPg  uint32
-	curKeyLastPg   uint32
-	curKeyRecs     uint32
-	curKeyMinTx    uint64
-	curKeyMaxTx    uint64
-	curKeyLastTx   uint64
-	curKeyLastSub  uint32
+	inKey         bool
+	curKey        []byte
+	curKeyID      uint32
+	curKeyFirstPg uint32
+	curKeyLastPg  uint32
+	curKeyRecs    uint32
+	curKeyMinTx   uint64
+	curKeyMaxTx   uint64
+	curKeyLastTx  uint64
+	curKeyLastSub uint32
 
 	// Active page buffer (bounded O(256 KiB))
 	pendingRecs   []historyKeyClusteredPendingRecord

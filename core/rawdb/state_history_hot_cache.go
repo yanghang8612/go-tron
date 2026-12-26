@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/tronprotocol/go-tron/common"
@@ -80,10 +81,33 @@ type hotTailRequestOwnerSummary struct {
 }
 
 type solidPostingProof struct {
-	fromBlock uint64
-	checkedTo uint64
-	hit       *StateDomainChange
-	bytes     int
+	fromBlock   uint64
+	checkedTo   uint64
+	prunedHotTx uint64
+	hit         *StateDomainChange
+	bytes       int
+}
+
+var (
+	hotHistoryPruneInFlight atomic.Int64
+	hotHistoryPruneEpoch    atomic.Uint64
+)
+
+// EnterHotHistoryPrune brackets any physical hot state-history or posting
+// deletion batch through StageSnapshotHotPrune publication. While a prune
+// batch is in flight, StateHistoryHotTailCache refuses to cache new posting
+// proofs and bumps its epoch on entry and exit so older pinned MVCC archive
+// readers cannot be poisoned by negative proofs observed after hot deletion.
+func EnterHotHistoryPrune() func() {
+	hotHistoryPruneEpoch.Add(1)
+	hotHistoryPruneInFlight.Add(1)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			hotHistoryPruneInFlight.Add(-1)
+			hotHistoryPruneEpoch.Add(1)
+		})
+	}
 }
 
 type solidPostingSlot struct {
@@ -115,6 +139,7 @@ type StateHistoryHotTailCache struct {
 
 	postingMu        sync.Mutex
 	postingGen       uint64
+	pruneEpoch       uint64
 	postingSlots     []solidPostingSlot
 	postingIndex     map[string]int
 	postingFree      []int
@@ -129,6 +154,7 @@ func NewStateHistoryHotTailCache() *StateHistoryHotTailCache {
 		ownerIndex:   make(map[hotTailOwnerBlockKey]int),
 		keyIndex:     make(map[hotTailKeyBlockKey]int),
 		postingIndex: make(map[string]int),
+		pruneEpoch:   hotHistoryPruneEpoch.Load(),
 	}
 }
 
@@ -347,14 +373,33 @@ func (c *StateHistoryHotTailCache) putKeyBlockLocked(blockNum uint64, digest [32
 	}
 }
 
+func (c *StateHistoryHotTailCache) syncPruneEpochLocked() {
+	cur := hotHistoryPruneEpoch.Load()
+	if c.pruneEpoch == cur {
+		return
+	}
+	c.pruneEpoch = cur
+	c.postingGen++
+	c.postingSlots = nil
+	clear(c.postingIndex)
+	c.postingFree = nil
+	c.postingHand = 0
+	c.postingUsedBytes = 0
+}
+
 func (c *StateHistoryHotTailCache) lookupSolidPosting(latestKey []byte, fromBlock, toBlock, targetTx, headTx uint64) (hit *StateDomainChange, resolved bool, resumeFrom uint64, gen uint64) {
+	return c.lookupSolidPostingWithPruneTx(latestKey, fromBlock, toBlock, targetTx, headTx, 0)
+}
+
+func (c *StateHistoryHotTailCache) lookupSolidPostingWithPruneTx(latestKey []byte, fromBlock, toBlock, targetTx, headTx, callerPrunedHotTx uint64) (hit *StateDomainChange, resolved bool, resumeFrom uint64, gen uint64) {
 	if c == nil {
 		return nil, false, fromBlock, 0
 	}
 	c.postingMu.Lock()
 	defer c.postingMu.Unlock()
+	c.syncPruneEpochLocked()
 	gen = c.postingGen
-	if fromBlock > toBlock {
+	if fromBlock > toBlock || hotHistoryPruneInFlight.Load() > 0 {
 		return nil, false, fromBlock, gen
 	}
 	idx, ok := c.postingIndex[string(latestKey)]
@@ -364,7 +409,7 @@ func (c *StateHistoryHotTailCache) lookupSolidPosting(latestKey []byte, fromBloc
 	slot := &c.postingSlots[idx]
 	slot.used = true
 	p := slot.proof
-	if p.fromBlock > fromBlock {
+	if p.fromBlock > fromBlock || p.prunedHotTx > callerPrunedHotTx {
 		return nil, false, fromBlock, gen
 	}
 	if p.hit != nil {
@@ -389,7 +434,11 @@ func (c *StateHistoryHotTailCache) lookupSolidPosting(latestKey []byte, fromBloc
 }
 
 func (c *StateHistoryHotTailCache) recordSolidPosting(gen uint64, latestKey []byte, origFrom, queriedFrom, checkedTo uint64, hit *StateDomainChange) {
-	if c == nil || queriedFrom > checkedTo {
+	c.recordSolidPostingWithPruneTx(gen, latestKey, origFrom, queriedFrom, checkedTo, 0, hit)
+}
+
+func (c *StateHistoryHotTailCache) recordSolidPostingWithPruneTx(gen uint64, latestKey []byte, origFrom, queriedFrom, checkedTo, callerPrunedHotTx uint64, hit *StateDomainChange) {
+	if c == nil || queriedFrom > checkedTo || hotHistoryPruneInFlight.Load() > 0 {
 		return
 	}
 	if hit != nil {
@@ -408,13 +457,15 @@ func (c *StateHistoryHotTailCache) recordSolidPosting(gen uint64, latestKey []by
 	keyStr := string(latestKey)
 	c.postingMu.Lock()
 	defer c.postingMu.Unlock()
-	if c.postingGen != gen {
+	c.syncPruneEpochLocked()
+	if c.postingGen != gen || hotHistoryPruneInFlight.Load() > 0 {
 		return
 	}
 	effectiveFrom := origFrom
 	idx, ok := c.postingIndex[keyStr]
+	samePruneHorizon := ok && c.postingSlots[idx].proof.prunedHotTx == callerPrunedHotTx
 	if queriedFrom > origFrom {
-		if ok {
+		if samePruneHorizon {
 			prev := c.postingSlots[idx].proof
 			if prev.fromBlock <= origFrom && ((prev.hit == nil && prev.checkedTo < ^uint64(0) && queriedFrom <= prev.checkedTo+1) || (prev.hit != nil && queriedFrom <= prev.hit.BlockNum)) {
 				effectiveFrom = prev.fromBlock
@@ -424,13 +475,13 @@ func (c *StateHistoryHotTailCache) recordSolidPosting(gen uint64, latestKey []by
 		} else {
 			effectiveFrom = queriedFrom
 		}
-	} else if ok {
+	} else if samePruneHorizon {
 		prev := c.postingSlots[idx].proof
 		if prev.hit == nil && prev.fromBlock <= origFrom && prev.checkedTo < ^uint64(0) && origFrom <= prev.checkedTo+1 {
 			effectiveFrom = prev.fromBlock
 		}
 	}
-	if ok {
+	if samePruneHorizon {
 		prev := c.postingSlots[idx].proof
 		if prev.hit != nil && hit == nil && prev.fromBlock <= effectiveFrom && prev.hit.BlockNum > checkedTo {
 			// Retain the stricter already-known hit proof rather than overwriting with a narrower absence.
@@ -451,7 +502,7 @@ func (c *StateHistoryHotTailCache) recordSolidPosting(gen uint64, latestKey []by
 		c.postingUsedBytes -= prev.bytes
 		c.postingSlots[idx] = solidPostingSlot{
 			key:   keyStr,
-			proof: solidPostingProof{fromBlock: effectiveFrom, checkedTo: checkedTo, hit: cloneStateDomainChange(hit), bytes: size},
+			proof: solidPostingProof{fromBlock: effectiveFrom, checkedTo: checkedTo, prunedHotTx: callerPrunedHotTx, hit: cloneStateDomainChange(hit), bytes: size},
 			used:  true,
 		}
 		c.postingUsedBytes += size
@@ -459,7 +510,7 @@ func (c *StateHistoryHotTailCache) recordSolidPosting(gen uint64, latestKey []by
 		return
 	}
 	c.evictSolidPostingsForSpaceLocked(size)
-	proof := solidPostingProof{fromBlock: effectiveFrom, checkedTo: checkedTo, hit: cloneStateDomainChange(hit), bytes: size}
+	proof := solidPostingProof{fromBlock: effectiveFrom, checkedTo: checkedTo, prunedHotTx: callerPrunedHotTx, hit: cloneStateDomainChange(hit), bytes: size}
 	if n := len(c.postingFree); n > 0 {
 		idx := c.postingFree[n-1]
 		c.postingFree = c.postingFree[:n-1]

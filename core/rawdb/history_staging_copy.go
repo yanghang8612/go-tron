@@ -540,7 +540,7 @@ func (m *HistoryStagingManager) CopyClaim(ctx context.Context, claim HistoryStag
 	}
 	m.routeMu.Lock()
 	current, present, err = m.ReadClaim(claim.Bucket)
-	if err != nil || !present || current.ClaimID != claim.ClaimID || current.ProofDigest != claim.ProofDigest {
+	if err != nil || !present || current.Cancelled || current.ClaimID != claim.ClaimID || current.ProofDigest != claim.ProofDigest || current.WriteVersion != claim.WriteVersion {
 		m.routeMu.Unlock()
 		return zero, ErrHistoryStagingConflict
 	}

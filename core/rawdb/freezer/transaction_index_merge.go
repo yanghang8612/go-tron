@@ -83,11 +83,14 @@ func compactTransactionIndexWithPublishContext(ctx context.Context, ancientDir s
 	}
 	base := filepath.Join(ancientDir, transactionIndexDirectoryName)
 	manifest, err := readTransactionIndexManifest(base)
-	if errors.Is(err, os.ErrNotExist) || len(manifest.Runs) < 2 {
+	if errors.Is(err, os.ErrNotExist) {
 		return zero, false, nil
 	}
 	if err != nil {
 		return zero, false, err
+	}
+	if len(manifest.Runs) < 2 {
+		return zero, false, nil
 	}
 	if err := validateTransactionIndexManifestContext(ctx, manifest); err != nil {
 		return zero, false, err
@@ -429,7 +432,7 @@ func mergeTransactionIndexIterator(left, right *TransactionIndexRun) Transaction
 		var previousHigh, previousNext, tie uint64
 		havePrevious := false
 		for haveLeft || haveRight {
-			useLeft := !haveRight || haveLeft && (leftEntry.high < rightEntry.high || leftEntry.high == rightEntry.high && leftEntry.next <= rightEntry.next)
+			useLeft := !haveRight || haveLeft && (leftEntry.high < rightEntry.high || leftEntry.high == rightEntry.high && (leftEntry.next < rightEntry.next || (leftEntry.next == rightEntry.next && transactionIndexLocationBlock(leftEntry.location) > transactionIndexLocationBlock(rightEntry.location))))
 			entry := rightEntry
 			if useLeft {
 				entry = leftEntry

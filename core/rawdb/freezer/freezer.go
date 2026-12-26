@@ -1950,6 +1950,9 @@ func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]
 
 // Ancients returns the length of the frozen items.
 func (f *Freezer) Ancients() (uint64, error) {
+	if f.closed.Load() {
+		return 0, errClosed
+	}
 	if err := f.checkRecoveryErr(); err != nil {
 		return 0, err
 	}
@@ -2111,8 +2114,14 @@ func (f *Freezer) AncientSize(kind string) (uint64, error) {
 
 // Stats returns a point-in-time freezer status snapshot.
 func (f *Freezer) Stats() (Stats, error) {
+	if f.closed.Load() {
+		return Stats{}, errClosed
+	}
 	f.writeLock.RLock()
 	defer f.writeLock.RUnlock()
+	if f.closed.Load() {
+		return Stats{}, errClosed
+	}
 	if err := f.checkRecoveryErr(); err != nil {
 		return Stats{}, err
 	}

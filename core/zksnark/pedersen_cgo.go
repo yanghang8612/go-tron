@@ -1,4 +1,4 @@
-//go:build sapling
+//go:build sapling && cgo
 
 package zksnark
 
@@ -11,7 +11,10 @@ package zksnark
 */
 import "C"
 
-import "unsafe"
+import (
+	"fmt"
+	"unsafe"
+)
 
 // Available reports whether the Sapling Pedersen backend is linked into this
 // binary.
@@ -24,6 +27,9 @@ func Available() bool {
 // `cargo build --release` inside third_party/librustzcash/librustzcash)
 // before this can link.
 func Combine(depth int, left, right PedersenHash) (PedersenHash, error) {
+	if depth < 0 || depth >= 63 {
+		return PedersenHash{}, fmt.Errorf("zksnark: merkle depth %d out of range [0, 63)", depth)
+	}
 	var out PedersenHash
 	C.librustzcash_merkle_hash(
 		C.size_t(depth),

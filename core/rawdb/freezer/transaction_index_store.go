@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 )
 
 const (
@@ -49,6 +50,7 @@ type transactionIndexManifestRun struct {
 // currently cover disjoint contiguous block ranges. Lookup probes every run;
 // later geometric merging keeps that fan-out logarithmically bounded.
 type TransactionIndexStore struct {
+	mu           sync.RWMutex
 	base         string
 	runs         []*TransactionIndexRun
 	manifestRuns []transactionIndexManifestRun
@@ -622,6 +624,8 @@ func (s *TransactionIndexStore) Close() error {
 		return nil
 	}
 	var errs []error
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, run := range s.runs {
 		if err := run.Close(); err != nil {
 			errs = append(errs, err)
@@ -636,6 +640,8 @@ func (s *TransactionIndexStore) Tail() uint64 {
 	if s == nil {
 		return 0
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.tail
 }
 
@@ -643,11 +649,18 @@ func (s *TransactionIndexStore) Coverage() uint64 {
 	if s == nil {
 		return 0
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.coverage
 }
 
 func (s *TransactionIndexStore) CoversBlock(number uint64) bool {
-	return s != nil && number >= s.tail && number < s.coverage
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return number >= s.tail && number < s.coverage
 }
 
 // ExpireTransactionIndexTail drops leading runs whose EndBlock <= targetTail
@@ -730,6 +743,8 @@ func (s *TransactionIndexStore) CandidatesSince(hash [32]byte, minBlock uint64) 
 	if s == nil {
 		return nil, nil
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	var candidates []uint64
 	for i := len(s.runs) - 1; i >= 0; i-- {
 		if s.runs[i].EndBlock() <= minBlock {

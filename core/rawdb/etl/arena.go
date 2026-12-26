@@ -47,6 +47,18 @@ func (a *collectorByteArena) alloc(size int) []byte {
 }
 
 func (a *collectorByteArena) reset() {
+	if len(a.chunks) > 0 {
+		dst := a.chunks[:0]
+		for _, ch := range a.chunks {
+			if len(ch) > collectorArenaChunkSize {
+				a.capacity -= len(ch)
+				continue
+			}
+			dst = append(dst, ch)
+		}
+		clear(a.chunks[len(dst):])
+		a.chunks = dst
+	}
 	a.chunk = 0
 	a.offset = 0
 }

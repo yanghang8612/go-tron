@@ -571,6 +571,10 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 	if m == nil || len(queries) == 0 {
 		return out, nil
 	}
+	if !m.pinned {
+		historyReadLeaseGate.RLock()
+		defer historyReadLeaseGate.RUnlock()
+	}
 	manifest, err := m.currentManifest()
 	if err != nil || manifest == nil {
 		return out, err
@@ -605,103 +609,93 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 		entry.indices = append(entry.indices, i)
 	}
 	if cache := m.getColdRangeCache(); cache != nil {
+		coldMaxTx, rawColdMaxTx, hasContiguousCold := contiguousStateDomainHistoryEndTx(manifest)
 		var (
-			coldMaxTx uint64
-			hasCold   bool
+			cacheGen uint64
+			cacheOK  bool
 		)
-		if t := manifestHistorySources(manifest); t != nil && t.coldMaxComputed {
-			hasCold = t.hasCold
-			coldMaxTx = t.coldMaxTx
-		} else if t != nil {
-			for _, s := range t.sources {
-				hasCold = true
-				if h := manifest.Segments[s.row]; h.ToTxNum > coldMaxTx {
-					coldMaxTx = h.ToTxNum
-				}
-			}
-		} else {
-			for _, h := range manifest.Segments {
-				if h.Kind == SegmentHistory && h.normalizedDataset() == SegmentDatasetStateDomainChange {
-					hasCold = true
-					if h.ToTxNum > coldMaxTx {
-						coldMaxTx = h.ToTxNum
-					}
-				}
-			}
+		if hasContiguousCold {
+			cacheGen, cacheOK = cache.ensureEpochBound(manifest.HistoryStagingResetEpoch, manifest.VisibleTxStart, coldMaxTx)
 		}
-		cacheGen := cache.ensureEpoch(manifest.HistoryStagingResetEpoch, manifest.VisibleTxStart)
-		if !hasCold || fromTxNum > coldMaxTx {
+		hasUncoveredColdGap := rawColdMaxTx > coldMaxTx && toTxNum > coldMaxTx
+		if (!hasContiguousCold && rawColdMaxTx > 0) || (hasContiguousCold && (!cacheOK || hasUncoveredColdGap)) {
+			groupByLookup := make(map[string]*coldHistoryQueryEntry, len(entries))
+			for _, entry := range entries {
+				groupByLookup[string(entry.lookup)] = entry
+			}
+			if err := m.firstStateDomainChangesUncached(ctx, manifest, fromTxNum, toTxNum, entries, groupByLookup); err != nil {
+				return nil, err
+			}
+		} else if !hasContiguousCold || fromTxNum > coldMaxTx {
 			return out, nil
-		}
-		effectiveTo := min(toTxNum, coldMaxTx)
-		type coldRangeWindow struct {
-			from uint64
-			to   uint64
-		}
-		groups := make(map[coldRangeWindow][]*coldHistoryQueryEntry)
-		entryLookups := make(map[*coldHistoryQueryEntry]coldRangeLookupResult, len(entries))
-		for _, entry := range entries {
-			ck := coldRangeCacheKey{
-				flat:       entry.query.FlatDomain,
-				owner:      entry.query.Owner,
-				generation: entry.query.Generation,
-				domain:     entry.query.Domain,
-				key:        string(entry.query.Key),
+		} else {
+			effectiveTo := min(toTxNum, coldMaxTx)
+			type coldRangeWindow struct {
+				from uint64
+				to   uint64
 			}
-			res := cache.lookupForHydrateMinTx(cacheGen, ck, fromTxNum, effectiveTo, coldHydrateMinTxNum(ctx))
-			if res.resolved {
-				entry.first = res.hit
-				continue
+			groups := make(map[coldRangeWindow][]*coldHistoryQueryEntry)
+			entryLookups := make(map[*coldHistoryQueryEntry]coldRangeLookupResult, len(entries))
+			for _, entry := range entries {
+				ck := coldRangeCacheKey{
+					flat:       entry.query.FlatDomain,
+					owner:      entry.query.Owner,
+					generation: entry.query.Generation,
+					domain:     entry.query.Domain,
+					key:        string(entry.query.Key),
+				}
+				res := cache.lookupForHydrateMinTx(cacheGen, ck, fromTxNum, effectiveTo, coldHydrateMinTxNum(ctx))
+				if res.resolved {
+					entry.first = res.hit
+					continue
+				}
+				entryLookups[entry] = res
+				win := coldRangeWindow{from: res.searchFrom, to: res.searchTo}
+				groups[win] = append(groups[win], entry)
 			}
-			entryLookups[entry] = res
-			win := coldRangeWindow{from: res.searchFrom, to: res.searchTo}
-			groups[win] = append(groups[win], entry)
-		}
-		if len(groups) > 0 {
-			windows := make([]coldRangeWindow, 0, len(groups))
-			for w := range groups {
-				windows = append(windows, w)
-			}
-			sort.Slice(windows, func(i, j int) bool {
-				if windows[i].from != windows[j].from {
-					return windows[i].from < windows[j].from
+			if len(groups) > 0 {
+				windows := make([]coldRangeWindow, 0, len(groups))
+				for w := range groups {
+					windows = append(windows, w)
 				}
-				return windows[i].to < windows[j].to
-			})
-			for _, win := range windows {
-				group := groups[win]
-				groupByLookup := make(map[string]*coldHistoryQueryEntry, len(group))
-				for _, entry := range group {
-					groupByLookup[string(entry.lookup)] = entry
-				}
-				if err := m.firstStateDomainChangesUncached(ctx, manifest, win.from, win.to, group, groupByLookup); err != nil {
-					return nil, err
-				}
-				if ctx.Err() == nil {
+				sort.Slice(windows, func(i, j int) bool {
+					if windows[i].from != windows[j].from {
+						return windows[i].from < windows[j].from
+					}
+					return windows[i].to < windows[j].to
+				})
+				for _, win := range windows {
+					group := groups[win]
+					groupByLookup := make(map[string]*coldHistoryQueryEntry, len(group))
 					for _, entry := range group {
-						res := entryLookups[entry]
-						ck := coldRangeCacheKey{
-							flat:       entry.query.FlatDomain,
-							owner:      entry.query.Owner,
-							generation: entry.query.Generation,
-							domain:     entry.query.Domain,
-							key:        string(entry.query.Key),
-						}
-						if entry.first == nil && res.tailProof {
-							if res.tailHit != nil {
-								// Prefix [fromTxNum..win.to] had no mutation, so the proven
-								// tailHit is the first mutation from fromTxNum onward.
-								cache.record(cacheGen, ck, fromTxNum, fromTxNum, res.tailHit.TxNum, res.tailHit)
-								if res.tailHit.TxNum <= effectiveTo {
-									entry.first = res.tailHit
+						groupByLookup[string(entry.lookup)] = entry
+					}
+					if err := m.firstStateDomainChangesUncached(ctx, manifest, win.from, win.to, group, groupByLookup); err != nil {
+						return nil, err
+					}
+					if ctx.Err() == nil {
+						for _, entry := range group {
+							res := entryLookups[entry]
+							ck := coldRangeCacheKey{
+								flat:       entry.query.FlatDomain,
+								owner:      entry.query.Owner,
+								generation: entry.query.Generation,
+								domain:     entry.query.Domain,
+								key:        string(entry.query.Key),
+							}
+							if entry.first == nil && res.tailProof {
+								if res.tailHit != nil {
+									cache.record(cacheGen, ck, fromTxNum, fromTxNum, res.tailHit.TxNum, res.tailHit)
+									if res.tailHit.TxNum <= effectiveTo {
+										entry.first = res.tailHit
+									}
+								} else {
+									provedTo := max(effectiveTo, res.tailCheckedTo)
+									cache.record(cacheGen, ck, fromTxNum, fromTxNum, provedTo, nil)
 								}
 							} else {
-								// Prefix and tail are both proved absent through max(effectiveTo, tailCheckedTo).
-								provedTo := max(effectiveTo, res.tailCheckedTo)
-								cache.record(cacheGen, ck, fromTxNum, fromTxNum, provedTo, nil)
+								cache.record(cacheGen, ck, fromTxNum, win.from, win.to, entry.first)
 							}
-						} else {
-							cache.record(cacheGen, ck, fromTxNum, win.from, win.to, entry.first)
 						}
 					}
 				}

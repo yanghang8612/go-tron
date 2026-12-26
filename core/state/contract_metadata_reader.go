@@ -14,14 +14,15 @@ import (
 // flat latest state without hydrating a StateDB object. It is safe for
 // concurrent offline readers while the underlying database is read-only.
 func ReadCommittedContractMetadataBytes(db ethdb.KeyValueReader, addr tcommon.Address) ([]byte, bool, error) {
-	generation, ok, err := rawdb.ReadStateKVGeneration(db, addr)
+	accountRaw, ok, err := rawdb.ReadStateAccountLatest(db, addr)
+	if err != nil || !ok {
+		return nil, ok, err
+	}
+	envelope, err := DecodeStateAccountV3(accountRaw)
 	if err != nil {
 		return nil, false, err
 	}
-	if !ok {
-		generation = 0
-	}
-	data, ok, err := rawdb.ReadStateKVLatest(db, addr, generation, kvdomains.ContractMetadata, contractMetaKVKey)
+	data, ok, err := rawdb.ReadStateKVLatest(db, addr, envelope.AccountKVGeneration, kvdomains.ContractMetadata, contractMetaKVKey)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
