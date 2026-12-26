@@ -227,6 +227,10 @@ func encodeEventLogV8Payload(log *corepb.TransactionInfo_Log) ([]byte, error) {
 // decodeEventLogV8Payload reconstructs TransactionInfo_Log (Data + unknown
 // fields) from a V8 payload slice. Non-canonical or unknown tags fail closed.
 func decodeEventLogV8Payload(raw []byte, dst *corepb.TransactionInfo_Log) error {
+	return decodeEventLogV8PayloadWithArena(raw, dst, nil, 0, 0)
+}
+
+func decodeEventLogV8PayloadWithArena(raw []byte, dst *corepb.TransactionInfo_Log, dataArena *[]byte, chunkCap, maxArenaPayload int) error {
 	if len(raw) == 0 {
 		dst.Data = nil
 		return nil
@@ -236,10 +240,46 @@ func decodeEventLogV8Payload(raw []byte, dst *corepb.TransactionInfo_Log) error 
 		if len(raw) == 1 {
 			return errors.New("snapshots: non-canonical empty V8 raw-data payload")
 		}
-		dst.Data = append([]byte(nil), raw[1:]...)
+		payload := raw[1:]
+		if dataArena != nil && chunkCap > 0 && len(payload) <= maxArenaPayload {
+			if cap(*dataArena)-len(*dataArena) < len(payload) {
+				*dataArena = make([]byte, 0, chunkCap)
+			}
+			off := len(*dataArena)
+			*dataArena = append(*dataArena, payload...)
+			dst.Data = (*dataArena)[off : off+len(payload) : off+len(payload)]
+			return nil
+		}
+		dst.Data = append([]byte(nil), payload...)
 		return nil
 	case eventLogV8PayloadTagProtobuf:
 		if err := proto.Unmarshal(raw[1:], dst); err != nil {
+			return err
+		}
+		if len(dst.GetAddress()) != 0 || len(dst.GetTopics()) != 0 {
+			return errors.New("snapshots: V8 fallback protobuf payload contains address or topics")
+		}
+		return nil
+	default:
+		return fmt.Errorf("snapshots: unsupported V8 payload tag 0x%02x", raw[0])
+	}
+}
+
+// validateEventLogV8Payload validates canonical V8 payload framing without
+// allocating or cloning log.Data on the common 'R'+Data path.
+func validateEventLogV8Payload(raw []byte) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	switch raw[0] {
+	case eventLogV8PayloadTagRawData:
+		if len(raw) == 1 {
+			return errors.New("snapshots: non-canonical empty V8 raw-data payload")
+		}
+		return nil
+	case eventLogV8PayloadTagProtobuf:
+		var dst corepb.TransactionInfo_Log
+		if err := proto.Unmarshal(raw[1:], &dst); err != nil {
 			return err
 		}
 		if len(dst.GetAddress()) != 0 || len(dst.GetTopics()) != 0 {
@@ -561,11 +601,55 @@ func decodeEventLogV8Rows(raw []byte, count int) ([]eventLogV3Row, int, error) {
 }
 
 type eventLogV8MatchedRow struct {
-	row       eventLogV3Row
-	blockNum  uint64
-	blockHash common.Hash
-	address   common.Address
-	topics    [][]byte
+	row           eventLogV3Row
+	blockNum      uint64
+	blockHash     common.Hash
+	address       common.Address
+	topicStart    int
+	topicCount    int
+	topicBytesOff int
+	topicBytesLen int
+}
+
+type eventLogV4TopicBlockGroup struct {
+	blockIndex uint64
+	start, end int
+	hits       int
+	slab       []byte
+	count      uint32
+	keySize    uint32
+	cached     bool
+}
+
+type eventLogV4TopicCacheInsert struct {
+	blockIndex uint64
+	slab       []byte
+	count      uint32
+	keySize    uint32
+}
+
+// eventLogV8BatchScratch holds single-goroutine reusable scratch buffers across
+// batches within one iterateEventLogV8FullScan / iterateEventLogV8ByLookup call.
+// Emitted EventLog payloads always live in fresh, tightly bounded sub-chunk
+// arenas (or per-row messages on public queries) so callers may safely retain
+// or mutate returned EventLog values without cross-row aliasing or whole-batch
+// memory pinning.
+type eventLogV8BatchScratch struct {
+	matched               []eventLogV8MatchedRow
+	wantedIdx             map[uint64]int
+	filterTopics          [][]byte
+	topicLens             []int
+	topicBytesScratch     []byte
+	topicReqs             []eventLogV4TopicReq
+	topicGroups           []eventLogV4TopicBlockGroup
+	topicMissIndices      []int
+	topicKeyBuf           []byte
+	resolvedTopics        map[uint64][]byte
+	resolvedTopicsCapHint int
+	topicStoredScratch    []byte
+	topicDecodedScratch   []byte
+	topicSlabScratch      []byte
+	topicInserts          []eventLogV4TopicCacheInsert
 }
 
 func (s *EventLogSegment) iterateEventLogV8FullScan(ctx context.Context, fromBlock, toBlock uint64, filter EventLogFilter, resolver EventLogTxHashResolver, allowOmittedTxHash bool, fn func(EventLog) (bool, error)) error {
@@ -580,6 +664,7 @@ func (s *EventLogSegment) iterateEventLogV8FullScan(ctx context.Context, fromBlo
 		return nil
 	}
 	batchRows := make([]eventLogV3Row, 0, min(toRow-fromRow, uint64(eventLogV8MaterializeBatchSize)))
+	var scratch eventLogV8BatchScratch
 	for start := fromRow; start < toRow; {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -598,7 +683,7 @@ func (s *EventLogSegment) iterateEventLogV8FullScan(ctx context.Context, fromBlo
 		if len(batchRows) == 0 && readErr != nil {
 			return readErr
 		}
-		cont, err := s.emitEventLogV8Batch(ctx, batchRows, nil, fromBlock, toBlock, filter, resolver, allowOmittedTxHash, false, fn)
+		cont, err := s.emitEventLogV8Batch(ctx, batchRows, nil, fromBlock, toBlock, filter, resolver, allowOmittedTxHash, false, &scratch, fn)
 		if err != nil || !cont {
 			return err
 		}
@@ -629,6 +714,7 @@ func (s *EventLogSegment) iterateEventLogV8ByLookup(ctx context.Context, fromBlo
 		return ok, err
 	}
 	batchRows := make([]eventLogV3Row, 0, min(len(rows), eventLogV8MaterializeBatchSize))
+	var scratch eventLogV8BatchScratch
 	for start := 0; start < len(rows); {
 		if err := ctx.Err(); err != nil {
 			return true, err
@@ -647,7 +733,7 @@ func (s *EventLogSegment) iterateEventLogV8ByLookup(ctx context.Context, fromBlo
 		if len(batchRows) == 0 && readErr != nil {
 			return true, readErr
 		}
-		cont, err := s.emitEventLogV8Batch(ctx, batchRows, rows[start:start+len(batchRows)], fromBlock, toBlock, filter, resolver, allowOmittedTxHash, true, fn)
+		cont, err := s.emitEventLogV8Batch(ctx, batchRows, rows[start:start+len(batchRows)], fromBlock, toBlock, filter, resolver, allowOmittedTxHash, true, &scratch, fn)
 		if err != nil || !cont {
 			return true, err
 		}
@@ -675,13 +761,67 @@ func (s *EventLogSegment) emitEventLogV8Batch(
 	resolver EventLogTxHashResolver,
 	allowOmittedTxHash bool,
 	strictLookupMatch bool,
+	scratch *eventLogV8BatchScratch,
 	fn func(EventLog) (bool, error),
 ) (bool, error) {
-	resolvedTopics := s.prefetchEventLogV4TopicsForBatch(batchRows)
-	matched := make([]eventLogV8MatchedRow, 0, len(batchRows))
+	if scratch == nil {
+		scratch = &eventLogV8BatchScratch{}
+	}
+	resolvedTopics := s.prefetchEventLogV4TopicsForBatch(batchRows, scratch)
+	defer func() {
+		clear(scratch.matched)
+		if cap(scratch.matched) > 4096 {
+			scratch.matched = nil
+		} else {
+			scratch.matched = scratch.matched[:0]
+		}
+		clear(scratch.filterTopics)
+		if cap(scratch.filterTopics) > 4096 {
+			scratch.filterTopics = nil
+		} else {
+			scratch.filterTopics = scratch.filterTopics[:0]
+		}
+		if cap(scratch.topicLens) > 16384 {
+			scratch.topicLens = nil
+		} else {
+			scratch.topicLens = scratch.topicLens[:0]
+		}
+		if cap(scratch.topicBytesScratch) > 4<<20 {
+			scratch.topicBytesScratch = nil
+		} else {
+			scratch.topicBytesScratch = scratch.topicBytesScratch[:0]
+		}
+		if len(scratch.topicGroups) > 0 {
+			clear(scratch.topicGroups)
+			scratch.topicGroups = scratch.topicGroups[:0]
+		}
+		if len(scratch.wantedIdx) > 0 {
+			if len(scratch.wantedIdx) > 4096 {
+				scratch.wantedIdx = nil
+			} else {
+				clear(scratch.wantedIdx)
+			}
+		}
+		if scratch.resolvedTopics != nil {
+			if len(scratch.resolvedTopics) > 16384 || scratch.resolvedTopicsCapHint > 16384 {
+				scratch.resolvedTopics = nil
+				scratch.resolvedTopicsCapHint = 0
+			} else if len(scratch.resolvedTopics) > 0 {
+				clear(scratch.resolvedTopics)
+			}
+		}
+	}()
+
+	if cap(scratch.matched) < len(batchRows) {
+		scratch.matched = make([]eventLogV8MatchedRow, 0, len(batchRows))
+	} else {
+		clear(scratch.matched)
+		scratch.matched = scratch.matched[:0]
+	}
+	scratch.topicLens = scratch.topicLens[:0]
+	scratch.topicBytesScratch = scratch.topicBytesScratch[:0]
 	var (
 		wantedReqs []EventLogBlockTxHashRequest
-		wantedIdx  map[uint64]int
 		preErr     error
 	)
 
@@ -711,9 +851,10 @@ func (s *EventLogSegment) emitEventLogV8Batch(
 			}
 			continue
 		}
-		topics := make([][]byte, len(row.topicIDs))
+		clear(scratch.filterTopics)
+		scratch.filterTopics = scratch.filterTopics[:0]
 		topicErr := error(nil)
-		for pos, topicID := range row.topicIDs {
+		for _, topicID := range row.topicIDs {
 			if topicID >= s.v3.topicCount {
 				topicErr = errors.New("snapshots: V8 row topic dictionary id outside bounds")
 				break
@@ -725,13 +866,13 @@ func (s *EventLogSegment) emitEventLogV8Batch(
 					break
 				}
 			}
-			topics[pos] = append([]byte(nil), key...)
+			scratch.filterTopics = append(scratch.filterTopics, key)
 		}
 		if topicErr != nil {
 			preErr = topicErr
 			break
 		}
-		if !eventLogTopicsMatch(filter.Topics, topics) {
+		if !eventLogTopicsMatch(filter.Topics, scratch.filterTopics) {
 			if strictLookupMatch {
 				preErr = fmt.Errorf("snapshots: V8 lookup row %d does not match filter", rowIndices[idx])
 				break
@@ -743,13 +884,13 @@ func (s *EventLogSegment) emitEventLogV8Batch(
 				preErr = fmt.Errorf("snapshots: V8 block %d has zero block hash", blockNum)
 				break
 			}
-			if wantedIdx == nil {
-				wantedIdx = make(map[uint64]int)
+			if scratch.wantedIdx == nil {
+				scratch.wantedIdx = make(map[uint64]int)
 			}
-			pos, exists := wantedIdx[blockNum]
+			pos, exists := scratch.wantedIdx[blockNum]
 			if !exists {
 				pos = len(wantedReqs)
-				wantedIdx[blockNum] = pos
+				scratch.wantedIdx[blockNum] = pos
 				wantedReqs = append(wantedReqs, EventLogBlockTxHashRequest{
 					BlockNum:  blockNum,
 					BlockHash: blockHash,
@@ -766,12 +907,21 @@ func (s *EventLogSegment) emitEventLogV8Batch(
 				}
 			}
 		}
-		matched = append(matched, eventLogV8MatchedRow{
-			row:       row,
-			blockNum:  blockNum,
-			blockHash: blockHash,
-			address:   address,
-			topics:    topics,
+		topicStart := len(scratch.topicLens)
+		topicBytesOff := len(scratch.topicBytesScratch)
+		for _, key := range scratch.filterTopics {
+			scratch.topicBytesScratch = append(scratch.topicBytesScratch, key...)
+			scratch.topicLens = append(scratch.topicLens, len(key))
+		}
+		scratch.matched = append(scratch.matched, eventLogV8MatchedRow{
+			row:           row,
+			blockNum:      blockNum,
+			blockHash:     blockHash,
+			address:       address,
+			topicStart:    topicStart,
+			topicCount:    len(scratch.filterTopics),
+			topicBytesOff: topicBytesOff,
+			topicBytesLen: len(scratch.topicBytesScratch) - topicBytesOff,
 		})
 	}
 
@@ -793,60 +943,138 @@ func (s *EventLogSegment) emitEventLogV8Batch(
 		}
 	}
 
-	for _, cand := range matched {
-		if err := ctx.Err(); err != nil {
-			return false, err
+	if len(scratch.matched) > 0 {
+		// Bound arena granularity so public callers retaining sparse EventLogs
+		// never pin whole-batch payloads or message arrays, while internal
+		// V8-to-V8 streaming rewrites (allowOmittedTxHash) still amortize
+		// allocations across 64-row sub-chunks.
+		subChunkRows := 16
+		dataChunkCap := 4 << 10
+		maxArenaPayload := 512
+		if allowOmittedTxHash {
+			subChunkRows = 64
+			dataChunkCap = 64 << 10
+			maxArenaPayload = 4096
 		}
-		var txHash common.Hash
-		if !allowOmittedTxHash {
-			blockMap, ok := resolvedHashes[cand.blockNum]
-			if !ok {
-				return false, fmt.Errorf("snapshots: missing resolved txHash for block=%d txIndex=%d", cand.blockNum, cand.row.txIndex)
+
+		for subStart := 0; subStart < len(scratch.matched); subStart += subChunkRows {
+			subEnd := min(subStart+subChunkRows, len(scratch.matched))
+			sub := scratch.matched[subStart:subEnd]
+
+			subTopicCount := 0
+			subTopicBytes := 0
+			for i := range sub {
+				subTopicCount += sub[i].topicCount
+				subTopicBytes += sub[i].topicBytesLen
 			}
-			txHash, ok = blockMap[cand.row.txIndex]
-			if !ok {
-				return false, fmt.Errorf("snapshots: missing resolved txHash for block=%d txIndex=%d", cand.blockNum, cand.row.txIndex)
+			var (
+				subTopicSliceArena [][]byte
+				subTopicBytesArena []byte
+			)
+			if subTopicCount > 0 {
+				subTopicSliceArena = make([][]byte, subTopicCount)
+				if subTopicBytes > 0 {
+					subTopicBytesArena = make([]byte, subTopicBytes)
+					firstByteOff := sub[0].topicBytesOff
+					copy(subTopicBytesArena, scratch.topicBytesScratch[firstByteOff:firstByteOff+subTopicBytes])
+				}
+				firstTopicIdx := sub[0].topicStart
+				bOff := 0
+				for ti := 0; ti < subTopicCount; ti++ {
+					tLen := scratch.topicLens[firstTopicIdx+ti]
+					if tLen == 0 {
+						subTopicSliceArena[ti] = nil
+					} else {
+						subTopicSliceArena[ti] = subTopicBytesArena[bOff : bOff+tLen : bOff+tLen]
+						bOff += tLen
+					}
+				}
 			}
-		}
-		decoded, err := s.readEventLogV3PayloadFrame(cand.row.payloadFrame)
-		if err != nil {
-			return false, err
-		}
-		end, overflow := checkedAdd(cand.row.payloadOffset, cand.row.payloadLength)
-		if overflow || end > uint64(len(decoded)) {
-			return false, errors.New("snapshots: V8 payload slice outside frame")
-		}
-		var log corepb.TransactionInfo_Log
-		if err := decodeEventLogV8Payload(decoded[cand.row.payloadOffset:end], &log); err != nil {
-			return false, err
-		}
-		if len(log.Topics) != 0 {
-			return false, errors.New("snapshots: V8 payload unexpectedly contains topics")
-		}
-		log.Address = eventLogV3PayloadAddress(cand.address)
-		log.Topics = cand.topics
-		entry := eventLogIndexEntry{
-			blockNum:  cand.blockNum,
-			txIndex:   cand.row.txIndex,
-			logIndex:  cand.row.logIndex,
-			txHash:    txHash,
-			blockHash: cand.blockHash,
-			address:   cand.address,
-		}
-		if err := validateEventLogPayload(entry, &log, "V8 event log read"); err != nil {
-			return false, err
-		}
-		cont, err := fn(EventLog{
-			BlockNum:  cand.blockNum,
-			TxIndex:   cand.row.txIndex,
-			LogIndex:  cand.row.logIndex,
-			TxHash:    txHash,
-			BlockHash: cand.blockHash,
-			Address:   cand.address,
-			Log:       &log,
-		})
-		if err != nil || !cont {
-			return false, err
+
+			addrArena := make([]byte, 0, len(sub)*common.AddressLength)
+			var logsArena []corepb.TransactionInfo_Log
+			if allowOmittedTxHash {
+				logsArena = make([]corepb.TransactionInfo_Log, len(sub))
+			}
+			var dataArena []byte
+			chunkDataCap := 0
+			if allowOmittedTxHash || len(sub) >= 4 {
+				chunkDataCap = dataChunkCap
+			}
+			subTopicCursor := 0
+
+			for i, cand := range sub {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				var txHash common.Hash
+				if !allowOmittedTxHash {
+					blockMap, ok := resolvedHashes[cand.blockNum]
+					if !ok {
+						return false, fmt.Errorf("snapshots: missing resolved txHash for block=%d txIndex=%d", cand.blockNum, cand.row.txIndex)
+					}
+					txHash, ok = blockMap[cand.row.txIndex]
+					if !ok {
+						return false, fmt.Errorf("snapshots: missing resolved txHash for block=%d txIndex=%d", cand.blockNum, cand.row.txIndex)
+					}
+				}
+				decoded, err := s.readEventLogV3PayloadFrame(cand.row.payloadFrame)
+				if err != nil {
+					return false, err
+				}
+				end, overflow := checkedAdd(cand.row.payloadOffset, cand.row.payloadLength)
+				if overflow || end > uint64(len(decoded)) {
+					return false, errors.New("snapshots: V8 payload slice outside frame")
+				}
+				var log *corepb.TransactionInfo_Log
+				if allowOmittedTxHash {
+					log = &logsArena[i]
+				} else {
+					log = new(corepb.TransactionInfo_Log)
+				}
+				if err := decodeEventLogV8PayloadWithArena(decoded[cand.row.payloadOffset:end], log, &dataArena, chunkDataCap, maxArenaPayload); err != nil {
+					return false, err
+				}
+				if len(log.Topics) != 0 {
+					return false, errors.New("snapshots: V8 payload unexpectedly contains topics")
+				}
+				rawAddr := cand.address[:]
+				if cand.address[0] == 0 {
+					rawAddr = rawAddr[1:]
+				}
+				aOff := len(addrArena)
+				addrArena = append(addrArena, rawAddr...)
+				log.Address = addrArena[aOff : aOff+len(rawAddr) : aOff+len(rawAddr)]
+				if cand.topicCount == 0 {
+					log.Topics = [][]byte{}
+				} else {
+					log.Topics = subTopicSliceArena[subTopicCursor : subTopicCursor+cand.topicCount : subTopicCursor+cand.topicCount]
+					subTopicCursor += cand.topicCount
+				}
+				entry := eventLogIndexEntry{
+					blockNum:  cand.blockNum,
+					txIndex:   cand.row.txIndex,
+					logIndex:  cand.row.logIndex,
+					txHash:    txHash,
+					blockHash: cand.blockHash,
+					address:   cand.address,
+				}
+				if err := validateEventLogPayload(entry, log, "V8 event log read"); err != nil {
+					return false, err
+				}
+				cont, err := fn(EventLog{
+					BlockNum:  cand.blockNum,
+					TxIndex:   cand.row.txIndex,
+					LogIndex:  cand.row.logIndex,
+					TxHash:    txHash,
+					BlockHash: cand.blockHash,
+					Address:   cand.address,
+					Log:       log,
+				})
+				if err != nil || !cont {
+					return false, err
+				}
+			}
 		}
 	}
 	if preErr != nil {

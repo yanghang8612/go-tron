@@ -769,11 +769,12 @@ func (e resourceWeightChange) revert(_ map[tcommon.Address]*stateObject, _ map[t
 
 // journal tracks state changes for snapshot/revert.
 type journal struct {
-	entries              []journalChange
-	accountChanges       journalSlab[accountChange]
-	accountScalarChanges journalSlab[accountScalarChange]
-	kvChanges            journalSlab[kvChange]
-	storageChanges       journalSlab[storageChange]
+	entries                []journalChange
+	accountChanges         journalSlab[accountChange]
+	accountScalarChanges   journalSlab[accountScalarChange]
+	kvChanges              journalSlab[kvChange]
+	storageChanges         journalSlab[storageChange]
+	storagePreimageChanges journalSlab[storagePreimageChange]
 }
 
 func newJournal() *journal {
@@ -819,6 +820,16 @@ func (j *journal) allocStorageChange(address tcommon.Address, key, prev tcommon.
 		prev:       prev,
 		prevExists: prevExists,
 		prevDirty:  prevDirty,
+	}
+	return e
+}
+
+func (j *journal) allocStoragePreimageChange(state *StateDB, prevLen, count int) *storagePreimageChange {
+	e := j.storagePreimageChanges.alloc()
+	*e = storagePreimageChange{
+		state:   state,
+		prevLen: prevLen,
+		count:   count,
 	}
 	return e
 }
@@ -1373,4 +1384,5 @@ func (j *journal) reset() {
 	j.accountScalarChanges.reset()
 	j.kvChanges.reset()
 	j.storageChanges.reset()
+	j.storagePreimageChanges.reset()
 }

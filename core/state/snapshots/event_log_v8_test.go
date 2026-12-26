@@ -1637,3 +1637,250 @@ func TestEventLogV8DirectAppendAndScratchReuseParity(t *testing.T) {
 		t.Fatalf("compScratch retained oversized cap %d > %d", cap(wOpt.compScratch), maxRetained)
 	}
 }
+
+func TestValidateEventLogV8PayloadParity(t *testing.T) {
+	unkLog := &corepb.TransactionInfo_Log{Data: []byte{0xde, 0xad}}
+	unk := protowire.AppendTag(nil, 88, protowire.BytesType)
+	unk = protowire.AppendBytes(unk, []byte("unk"))
+	unkLog.ProtoReflect().SetUnknown(unk)
+	pbValid, err := encodeEventLogV8Payload(unkLog)
+	if err != nil {
+		t.Fatalf("encode unkLog: %v", err)
+	}
+	pbBadAddrRaw, err := proto.Marshal(&corepb.TransactionInfo_Log{Address: []byte{0x01}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pbBadAddr := append([]byte{eventLogV8PayloadTagProtobuf}, pbBadAddrRaw...)
+	pbBadTopicRaw, err := proto.Marshal(&corepb.TransactionInfo_Log{Topics: [][]byte{make([]byte, 32)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pbBadTopic := append([]byte{eventLogV8PayloadTagProtobuf}, pbBadTopicRaw...)
+
+	cases := []struct {
+		name    string
+		raw     []byte
+		wantErr bool
+	}{
+		{name: "empty", raw: nil, wantErr: false},
+		{name: "raw_valid", raw: []byte{eventLogV8PayloadTagRawData, 0x01, 0x02}, wantErr: false},
+		{name: "raw_empty_noncanonical", raw: []byte{eventLogV8PayloadTagRawData}, wantErr: true},
+		{name: "proto_valid_unknown", raw: pbValid, wantErr: false},
+		{name: "proto_corrupt", raw: []byte{eventLogV8PayloadTagProtobuf, 0xff, 0xff}, wantErr: true},
+		{name: "proto_with_address", raw: pbBadAddr, wantErr: true},
+		{name: "proto_with_topics", raw: pbBadTopic, wantErr: true},
+		{name: "unknown_tag", raw: []byte{0x99, 0x01}, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var dst corepb.TransactionInfo_Log
+			decErr := decodeEventLogV8Payload(tc.raw, &dst)
+			valErr := validateEventLogV8Payload(tc.raw)
+			if (decErr != nil) != tc.wantErr {
+				t.Fatalf("decodeEventLogV8Payload err = %v, wantErr=%v", decErr, tc.wantErr)
+			}
+			if (valErr != nil) != tc.wantErr {
+				t.Fatalf("validateEventLogV8Payload err = %v, wantErr=%v", valErr, tc.wantErr)
+			}
+		})
+	}
+
+	rawSample := append([]byte{eventLogV8PayloadTagRawData}, bytes.Repeat([]byte{0xab}, 64)...)
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := validateEventLogV8Payload(rawSample); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("validateEventLogV8Payload raw allocs = %v, want 0", allocs)
+	}
+}
+
+func TestEventLogV8EmitBatchCallerOwnershipAndMultiBatchParity(t *testing.T) {
+	dir := t.TempDir()
+	// 5,000 rows (> 2 batches of 2048) with 4,500+ unique topic hashes so topic
+	// dictionary blocks exceed parallelTopicPrefetchMinMisses (16 blocks = 4096 keys)
+	// and exercise parallel workers>1 prefetch under -race.
+	const totalRows = eventLogV8MaterializeBatchSize*2 + 904 // 5000 rows -> 3 batches
+
+	addrA := common.Address{0x41, 0x01, 0x02}
+	addrZeroPrefix := common.Address{0x00, 0x09, 0x08} // leading zero -> 19-byte payload address
+	topicBase := func(id uint32) common.Hash {
+		var h common.Hash
+		binary.BigEndian.PutUint32(h[28:32], id)
+		h[0] = 0x77
+		return h
+	}
+	sharedTopic0 := topicBase(0xdead0001)
+
+	rows := make([]EventLog, 0, totalRows)
+	for i := 0; i < totalRows; i++ {
+		blk := uint64(1 + i/4)
+		txIdx := uint64(i % 4)
+		addr := addrA
+		if i%2 == 0 {
+			addr = addrZeroPrefix // 2,500 matching lookup rows -> multi-batch lookup!
+		}
+		var bh, th common.Hash
+		binary.BigEndian.PutUint64(bh[24:32], blk)
+		bh[0] = 0xb1
+		binary.BigEndian.PutUint64(th[24:32], uint64(i+1))
+		th[0] = 0x11
+
+		var topics [][]byte
+		switch {
+		case i%17 == 1:
+			// Empty topics on select odd rows (and i==0 still has topics).
+			topics = nil
+		case i%2 == 0:
+			t0 := sharedTopic0
+			t1 := topicBase(uint32(10_000 + i)) // unique per row -> 2,500 unique hashes
+			t2 := topicBase(uint32(20_000 + i)) // another 2,500 unique hashes (> 4,096 total)
+			topics = [][]byte{append([]byte(nil), t0[:]...), append([]byte(nil), t1[:]...), append([]byte(nil), t2[:]...)}
+		default:
+			t0 := topicBase(uint32(30_000 + i))
+			topics = [][]byte{append([]byte(nil), t0[:]...)}
+		}
+		var data []byte
+		switch {
+		case i%11 == 0:
+			data = nil
+		case i%500 == 0:
+			data = bytes.Repeat([]byte{byte(i)}, 5000) // > 4096 standalone path
+		default:
+			data = []byte{byte(i), byte(i >> 8), 0xaa, 0x55}
+		}
+		logMsg := &corepb.TransactionInfo_Log{
+			Address: eventLogV3PayloadAddress(addr),
+			Topics:  topics,
+			Data:    data,
+		}
+		// Put unknown-field protobuf rows on EVEN indices so post-mutation verification checks them!
+		if i == 12 || i == eventLogV8MaterializeBatchSize+12 {
+			unk := protowire.AppendTag(nil, 91, protowire.BytesType)
+			unk = protowire.AppendBytes(unk, []byte("unk-batch-row"))
+			logMsg.ProtoReflect().SetUnknown(unk)
+		}
+		rows = append(rows, EventLog{
+			BlockNum:  blk,
+			TxIndex:   txIdx,
+			LogIndex:  0,
+			TxHash:    th,
+			BlockHash: bh,
+			Address:   addr,
+			Log:       logMsg,
+		})
+	}
+
+	reader := eventLogRowsReader{rows: rows}
+	maxBlock := rows[len(rows)-1].BlockNum
+	ref, err := BuildEventLogV8SegmentFromReader(reader, dir, "", 1, maxBlock)
+	if err != nil {
+		t.Fatalf("BuildEventLogV8SegmentFromReader: %v", err)
+	}
+	seg, err := OpenEventLogSegment(dir, ref)
+	if err != nil {
+		t.Fatalf("OpenEventLogSegment: %v", err)
+	}
+	defer seg.Close()
+	if seg.v3.topicCount < 4096 {
+		t.Fatalf("expected >= 4096 distinct topics to trigger parallel prefetch, got %d", seg.v3.topicCount)
+	}
+	resolver := newTestEventLogTxHashResolver(rows)
+
+	// 1. Cold-cache full scan across all 3 batches (exercises parallel workers>1 topic prefetch):
+	// retain all emitted rows, then mutate & append on odd rows and verify even rows untouched.
+	got := make([]EventLog, 0, totalRows)
+	if err := seg.iterateEventLogV8FullScan(context.Background(), 1, maxBlock, EventLogFilter{}, resolver, false, func(ev EventLog) (bool, error) {
+		got = append(got, ev)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("iterateEventLogV8FullScan (cold): %v", err)
+	}
+	if len(got) != len(rows) {
+		t.Fatalf("full scan count = %d, want %d", len(got), len(rows))
+	}
+	for i := 1; i < len(got); i += 2 {
+		if len(got[i].Log.Data) > 0 {
+			got[i].Log.Data[0] ^= 0xff
+		}
+		got[i].Log.Data = append(got[i].Log.Data, 0x99)
+		if len(got[i].Log.Address) > 0 {
+			got[i].Log.Address[0] ^= 0xff
+		}
+		got[i].Log.Address = append(got[i].Log.Address, 0x88)
+		for ti := range got[i].Log.Topics {
+			got[i].Log.Topics[ti][0] ^= 0xff
+			got[i].Log.Topics[ti] = append(got[i].Log.Topics[ti], 0x77)
+		}
+		got[i].Log.Topics = append(got[i].Log.Topics, []byte{0x66})
+	}
+	for i := 0; i < len(got); i += 2 {
+		want := rows[i]
+		g := got[i]
+		if g.BlockNum != want.BlockNum || g.TxIndex != want.TxIndex || g.LogIndex != want.LogIndex || g.TxHash != want.TxHash || g.BlockHash != want.BlockHash || g.Address != want.Address {
+			t.Fatalf("row %d header mismatch: got %+v want %+v", i, g, want)
+		}
+		if !proto.Equal(g.Log, want.Log) {
+			t.Fatalf("row %d protobuf corrupted or mismatched", i)
+		}
+		if !bytes.Equal(g.Log.ProtoReflect().GetUnknown(), want.Log.ProtoReflect().GetUnknown()) {
+			t.Fatalf("row %d unknown fields mismatch", i)
+		}
+	}
+
+	// 2. Warm-cache internal streaming compaction path (allowOmittedTxHash=true, 64-row sub-chunks).
+	gotOmitted := 0
+	if err := seg.iterateEventLogV8FullScan(context.Background(), 1, maxBlock, EventLogFilter{}, nil, true, func(ev EventLog) (bool, error) {
+		want := rows[gotOmitted]
+		if ev.TxHash != (common.Hash{}) || ev.BlockNum != want.BlockNum || ev.Address != want.Address || !proto.Equal(ev.Log, want.Log) {
+			t.Fatalf("omitted-txHash row %d mismatch", gotOmitted)
+		}
+		gotOmitted++
+		return true, nil
+	}); err != nil {
+		t.Fatalf("iterateEventLogV8FullScan (allowOmittedTxHash): %v", err)
+	}
+	if gotOmitted != len(rows) {
+		t.Fatalf("omitted-txHash count = %d, want %d", gotOmitted, len(rows))
+	}
+
+	// 3. Multi-batch lookup path (2,500 matching rows -> 2 batches) on fresh cold segment and warm cache.
+	filter := EventLogFilter{
+		Addresses: []common.Address{addrZeroPrefix},
+		Topics:    [][]common.Hash{{sharedTopic0}},
+	}
+	var wantFiltered []EventLog
+	for _, r := range rows {
+		if eventLogAddressMatches(filter, r.Address) && eventLogTopicsMatch(filter.Topics, r.Log.GetTopics()) {
+			wantFiltered = append(wantFiltered, r)
+		}
+	}
+	if len(wantFiltered) <= eventLogV8MaterializeBatchSize {
+		t.Fatalf("expected multi-batch lookup (> %d rows), got %d", eventLogV8MaterializeBatchSize, len(wantFiltered))
+	}
+	segLookup, err := OpenEventLogSegment(dir, ref)
+	if err != nil {
+		t.Fatalf("reopen for cold lookup: %v", err)
+	}
+	defer segLookup.Close()
+	for pass := 0; pass < 2; pass++ {
+		var gotFiltered []EventLog
+		used, err := segLookup.iterateEventLogV8ByLookup(context.Background(), 1, maxBlock, filter, resolver, false, func(ev EventLog) (bool, error) {
+			gotFiltered = append(gotFiltered, ev)
+			return true, nil
+		})
+		if err != nil || !used {
+			t.Fatalf("pass %d iterateEventLogV8ByLookup: used=%v err=%v", pass, used, err)
+		}
+		if len(gotFiltered) != len(wantFiltered) {
+			t.Fatalf("pass %d lookup count = %d, want %d", pass, len(gotFiltered), len(wantFiltered))
+		}
+		for i := range wantFiltered {
+			if !proto.Equal(gotFiltered[i].Log, wantFiltered[i].Log) || gotFiltered[i].TxHash != wantFiltered[i].TxHash {
+				t.Fatalf("pass %d lookup row %d mismatch", pass, i)
+			}
+		}
+	}
+}

@@ -217,3 +217,29 @@ func TestStorageKeysUseNonemptyZeroTransactionHash(t *testing.T) {
 		t.Fatalf("optimized key = %x, want %x", got, wantOptimized)
 	}
 }
+
+func TestStorageRowKeyWithLayoutZeroAllocs(t *testing.T) {
+	addr := testAddr(0x95)
+	slot := tcommon.BytesToHash([]byte("zero-alloc-slot"))
+	for _, tc := range []struct {
+		name string
+		meta *contractpb.SmartContract
+	}{
+		{name: "v0_legacy", meta: &contractpb.SmartContract{TrxHash: bytes.Repeat([]byte{0x51}, tcommon.HashLength)}},
+		{name: "v1_hashed", meta: &contractpb.SmartContract{Version: 1, TrxHash: bytes.Repeat([]byte{0x52}, tcommon.HashLength)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := newStateObject(addr, nil)
+			want := javaStorageRowKey(addr, slot, tc.meta)
+			if got := obj.storageRowKey(slot, tc.meta); got != want {
+				t.Fatalf("storageRowKey = %x, want %x", got, want)
+			}
+			allocs := testing.AllocsPerRun(100, func() {
+				storageRowKeyBenchmarkSink = storageRowKeyWithLayout(slot, obj.storageKeyPrefix, obj.storageKeyHashSlot)
+			})
+			if allocs != 0 {
+				t.Fatalf("storageRowKeyWithLayout allocs = %v, want 0", allocs)
+			}
+		})
+	}
+}

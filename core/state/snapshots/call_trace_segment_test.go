@@ -1,7 +1,14 @@
 package snapshots
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -305,5 +312,317 @@ func TestCallTraceColdSegment3TierBigChunkRoutingAndMerge(t *testing.T) {
 		func(blk uint64) (common.Hash, error) { return common.BytesToHash([]byte{byte(blk)}), nil },
 	); err == nil {
 		t.Fatal("expected BuildCallTraceSegmentFromRawDB to fail closed on missing hot call-trace block 161")
+	}
+}
+
+func TestCallTraceSegmentLazyBlockTxTableAndCloseRace(t *testing.T) {
+	dir := t.TempDir()
+	hitAddr := testCTAddr(0x11)
+	missAddr := testCTAddr(0x22)
+	recs := make([]*rawdb.CallTraceBlockRecord, 32)
+	begins := make([]uint64, 32)
+	for i := range recs {
+		begins[i] = uint64(100 + i*10)
+		recs[i] = &rawdb.CallTraceBlockRecord{
+			BlockNum: uint64(1 + i),
+			TxCount:  5,
+		}
+		if i == 10 {
+			recs[i].Entries = []rawdb.CallTraceBlockEntry{
+				{Addr: hitAddr, TxIndex: 2, Role: rawdb.CallTraceRoleTo},
+			}
+		}
+	}
+	ref, err := BuildCallTraceSegmentFromRecords(dir, 1, 32, common.Hash{0xaa}, recs, begins)
+	if err != nil {
+		t.Fatalf("BuildCallTraceSegmentFromRecords: %v", err)
+	}
+
+	seg, err := OpenCallTraceSegment(dir, ref)
+	if err != nil {
+		t.Fatalf("OpenCallTraceSegment: %v", err)
+	}
+	if seg.blockTxTable.Load() != nil {
+		t.Fatal("OpenCallTraceSegment eagerly retained blockTxTable in RAM")
+	}
+
+	// Non-overlapping, inverted, and missing-address queries must NOT load blockTxTable.
+	if _, err := seg.IterateAddress(context.Background(), hitAddr, 20, 10, 0, false, 0, false, func(rawdb.CallTraceHit) (bool, error) {
+		t.Fatal("unexpected hit in inverted range")
+		return true, nil
+	}); err != nil {
+		t.Fatalf("inverted IterateAddress: %v", err)
+	}
+	if _, err := seg.IterateAddress(context.Background(), hitAddr, 100, 200, 0, false, 0, false, func(rawdb.CallTraceHit) (bool, error) {
+		t.Fatal("unexpected hit in non-overlapping range")
+		return true, nil
+	}); err != nil {
+		t.Fatalf("non-overlapping IterateAddress: %v", err)
+	}
+	if _, err := seg.IterateAddress(context.Background(), missAddr, 1, 32, 0, false, 0, false, func(rawdb.CallTraceHit) (bool, error) {
+		t.Fatal("unexpected hit for missing address")
+		return true, nil
+	}); err != nil {
+		t.Fatalf("missing addr IterateAddress: %v", err)
+	}
+	if seg.blockTxTable.Load() != nil {
+		t.Fatal("blockTxTable was loaded despite non-overlapping/missing queries")
+	}
+
+	// Corrupt a byte inside blockTxTable on a copy and verify OpenCallTraceSegment still fails closed.
+	origBytes, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(ref.Path)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptBytes := append([]byte(nil), origBytes...)
+	corruptBytes[seg.header.blockTxTableOff+seg.header.blockTxTableLen-1] ^= 0xff
+	corruptRel := "traces/corrupt-blocktx.cti"
+	if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(corruptRel)), corruptBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	corruptRef := ref
+	corruptRef.Path = corruptRel
+	if _, err := OpenCallTraceSegment(dir, corruptRef); err == nil {
+		t.Fatal("expected OpenCallTraceSegment to fail closed on corrupted blockTxTable")
+	}
+
+	// Corrupt header keyDataLen out of bounds (recomputing header CRC) and verify OpenCallTraceSegment rejects it.
+	corruptBounds := append([]byte(nil), origBytes...)
+	binary.BigEndian.PutUint64(corruptBounds[112:120], uint64(len(corruptBounds))+1)
+	binary.BigEndian.PutUint32(corruptBounds[184:188], crc32.Checksum(corruptBounds[:184], castagnoliTable))
+	boundsRel := "traces/corrupt-bounds.cti"
+	if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(boundsRel)), corruptBounds, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	boundsRef := ref
+	boundsRef.Path = boundsRel
+	if _, err := OpenCallTraceSegment(dir, boundsRef); err == nil {
+		t.Fatal("expected OpenCallTraceSegment to reject out-of-bounds keyDataLen")
+	}
+
+	// 1. Synchronized concurrent first lazy load under -race: every goroutine must succeed cleanly.
+	startCh := make(chan struct{})
+	var loadWG sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		loadWG.Add(1)
+		go func() {
+			defer loadWG.Done()
+			<-startCh
+			var count int
+			cont, err := seg.IterateAddress(context.Background(), hitAddr, 1, 32, 0, false, 0, false, func(h rawdb.CallTraceHit) (bool, error) {
+				count++
+				if h.BlockNum != 11 || h.TxIndex != 2 {
+					t.Errorf("unexpected hit %+v", h)
+				}
+				return true, nil
+			})
+			if err != nil || !cont || count != 1 {
+				t.Errorf("concurrent first load: cont=%v count=%d err=%v", cont, count, err)
+			}
+			if blk, txIdx, ok := seg.ResolveTxNum(202); !ok || blk != 11 || txIdx != 2 {
+				t.Errorf("ResolveTxNum(202) = (%d,%d,%v), want (11,2,true)", blk, txIdx, ok)
+			}
+		}()
+	}
+	close(startCh)
+	loadWG.Wait()
+	if seg.blockTxTable.Load() == nil {
+		t.Fatal("expected blockTxTable populated after matching query")
+	}
+
+	// 2. Closing a previously warmed segment clears blockTxTable and fails closed on ALL query paths.
+	if err := seg.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := seg.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if seg.blockTxTable.Load() != nil {
+		t.Fatal("Close did not release cached blockTxTable")
+	}
+	if _, _, ok := seg.ResolveTxNum(202); ok {
+		t.Fatal("ResolveTxNum succeeded after Close")
+	}
+	if _, _, ok := seg.BlockRangeRelTxBounds(1, 32); ok {
+		t.Fatal("BlockRangeRelTxBounds succeeded after Close")
+	}
+	if cont, err := seg.IterateAddress(context.Background(), missAddr, 1, 32, 0, false, 0, false, func(rawdb.CallTraceHit) (bool, error) {
+		return true, nil
+	}); cont || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("IterateAddress(missAddr) after Close = (%v, %v), want (false, os.ErrClosed)", cont, err)
+	}
+	if err := seg.ForEachKey(func(common.AccountID, rawdb.CallTraceRole) error { return nil }); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("ForEachKey after Close err = %v, want os.ErrClosed", err)
+	}
+
+	// 3. Concurrent queries racing directly with Close() under -race.
+	segRace, err := OpenCallTraceSegment(dir, ref)
+	if err != nil {
+		t.Fatalf("reopen for close race: %v", err)
+	}
+	raceStart := make(chan struct{})
+	var raceWG sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		raceWG.Add(1)
+		go func() {
+			defer raceWG.Done()
+			<-raceStart
+			for i := 0; i < 20; i++ {
+				_, err := segRace.IterateAddress(context.Background(), hitAddr, 1, 32, 0, false, 0, false, func(h rawdb.CallTraceHit) (bool, error) {
+					if h.BlockNum != 11 || h.TxIndex != 2 {
+						t.Errorf("unexpected hit %+v", h)
+					}
+					return true, nil
+				})
+				if err != nil && !errors.Is(err, os.ErrClosed) {
+					t.Errorf("unexpected error during close race: %v", err)
+				}
+				_, _, _ = segRace.ResolveTxNum(202)
+				_, _, _ = segRace.BlockRangeRelTxBounds(1, 32)
+			}
+		}()
+	}
+	close(raceStart)
+	_ = segRace.Close()
+	raceWG.Wait()
+
+	// 4. Fresh segment closed before first query must fail closed on IterateAddress.
+	segClosed, err := OpenCallTraceSegment(dir, ref)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if err := segClosed.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if cont, err := segClosed.IterateAddress(context.Background(), hitAddr, 1, 32, 0, false, 0, false, func(rawdb.CallTraceHit) (bool, error) {
+		return true, nil
+	}); cont || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("IterateAddress on closed segment = (%v, %v), want (false, os.ErrClosed)", cont, err)
+	}
+}
+
+func TestCallTraceMergeMultiFramePackedAndBlockTxParity(t *testing.T) {
+	dir := t.TempDir()
+
+	// Build 3 contiguous segments with 700 addresses each having 1..40 postings so
+	// packed posting streams span multiple 16 KiB packed frames, crossing frame
+	// boundaries and exercising ctiKeyCursor's 1-frame cache + scratch buffers.
+	const (
+		numSegs       = 3
+		blocksPerSeg  = 40
+		addrCount     = 700
+	)
+	var (
+		refs          []SegmentRef
+		allBlockTable []callTraceBlockTxEntry
+		wantByAddr    = make(map[common.AccountID][]rawdb.CallTraceHit, addrCount)
+		txCursor      = uint64(500)
+	)
+	for sIdx := 0; sIdx < numSegs; sIdx++ {
+		fromBlk := uint64(sIdx*blocksPerSeg + 1)
+		toBlk := fromBlk + blocksPerSeg - 1
+		recs := make([]*rawdb.CallTraceBlockRecord, blocksPerSeg)
+		begins := make([]uint64, blocksPerSeg)
+		for b := 0; b < blocksPerSeg; b++ {
+			blk := fromBlk + uint64(b)
+			begins[b] = txCursor
+			allBlockTable = append(allBlockTable, callTraceBlockTxEntry{beginTxNum: txCursor, txCount: addrCount})
+			rec := &rawdb.CallTraceBlockRecord{BlockNum: blk, TxCount: addrCount}
+			for a := 0; a < addrCount; a++ {
+				// Mix inline (1 hit), packed (2..40 hits), and cross-segment addresses.
+				if a%10 == 0 && !(sIdx == 0 && b == 0) {
+					continue
+				}
+				if a%3 == 0 && b%2 == 1 {
+					continue
+				}
+				var id common.AccountID
+				binary.BigEndian.PutUint32(id[16:20], uint32(a+1))
+				role := rawdb.CallTraceRoleTo
+				if (a+b+sIdx)%2 == 0 {
+					role = rawdb.CallTraceRoleFrom
+				}
+				rec.Entries = append(rec.Entries, rawdb.CallTraceBlockEntry{
+					Addr:    id,
+					TxIndex: uint32(a),
+					Role:    role,
+				})
+				wantByAddr[id] = append(wantByAddr[id], rawdb.CallTraceHit{
+					BlockNum: blk,
+					TxIndex:  uint32(a),
+					TxNum:    txCursor + uint64(a),
+					Role:     role,
+				})
+			}
+			recs[b] = rec
+			txCursor += addrCount + 1
+		}
+		ref, err := BuildCallTraceSegmentFromRecords(dir, fromBlk, toBlk, common.Hash{byte(sIdx + 1)}, recs, begins)
+		if err != nil {
+			t.Fatalf("build seg %d: %v", sIdx, err)
+		}
+		refs = append(refs, ref)
+	}
+
+	// Verify streaming encodeBlockTxTableFromSegments is byte-for-byte identical to encodeBlockTxTable.
+	openSegs := make([]*CallTraceSegment, len(refs))
+	for i, ref := range refs {
+		seg, err := OpenCallTraceSegment(dir, ref)
+		if err != nil {
+			t.Fatalf("open seg %d: %v", i, err)
+		}
+		defer seg.Close()
+		openSegs[i] = seg
+		if len(seg.packedFrames) < 2 {
+			t.Fatalf("expected multi-frame packed postings in seg %d, got %d frames", i, len(seg.packedFrames))
+		}
+	}
+	wantBlockTxBytes, err := encodeBlockTxTable(openSegs[0].header.fromTxNum, allBlockTable)
+	if err != nil {
+		t.Fatalf("encodeBlockTxTable: %v", err)
+	}
+	gotBlockTxBytes, err := encodeBlockTxTableFromSegments(openSegs[0].header.fromTxNum, uint64(len(allBlockTable)), openSegs)
+	if err != nil {
+		t.Fatalf("encodeBlockTxTableFromSegments: %v", err)
+	}
+	if !bytes.Equal(gotBlockTxBytes, wantBlockTxBytes) {
+		t.Fatalf("streaming blockTxTable bytes differ from encodeBlockTxTable: got %d bytes, want %d bytes", len(gotBlockTxBytes), len(wantBlockTxBytes))
+	}
+
+	// Merge and verify exact hit-for-hit parity across every address.
+	mergedRef, err := MergeCallTraceSegments(context.Background(), dir, refs)
+	if err != nil {
+		t.Fatalf("MergeCallTraceSegments: %v", err)
+	}
+	if err := CheckCallTraceSegment(dir, mergedRef); err != nil {
+		t.Fatalf("CheckCallTraceSegment merged: %v", err)
+	}
+	mergedSeg, err := OpenCallTraceSegment(dir, mergedRef)
+	if err != nil {
+		t.Fatalf("OpenCallTraceSegment merged: %v", err)
+	}
+	defer mergedSeg.Close()
+	if mergedSeg.blockTxTable.Load() != nil {
+		t.Fatal("merged segment eagerly retained blockTxTable")
+	}
+	for a := 0; a < addrCount; a++ {
+		var id common.AccountID
+		binary.BigEndian.PutUint32(id[16:20], uint32(a+1))
+		want := wantByAddr[id]
+		var got []rawdb.CallTraceHit
+		if _, err := mergedSeg.IterateAddress(context.Background(), id, 1, numSegs*blocksPerSeg, 0, false, 0, false, func(h rawdb.CallTraceHit) (bool, error) {
+			got = append(got, h)
+			return true, nil
+		}); err != nil {
+			t.Fatalf("IterateAddress addr %d: %v", a, err)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("addr %d hit count = %d, want %d", a, len(got), len(want))
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("addr %d hit[%d] = %+v, want %+v", a, i, got[i], want[i])
+			}
+		}
 	}
 }

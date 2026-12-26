@@ -116,13 +116,31 @@ func TestKeccak256PooledMatchesReferenceAndConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Warm pool and verify 0 allocs/op on pooled Keccak256.
+	// Verify exact parity across staging buffer boundaries (rate=136B, in=544B).
+	for _, n := range []int{0, 1, 32, 64, 135, 136, 137, 543, 544, 545, 1088, 1089, 2048} {
+		buf := make([]byte, n)
+		for i := range buf {
+			buf[i] = byte(i*29 + 7)
+		}
+		if got, want := Keccak256(buf), ref(buf); got != want {
+			t.Fatalf("Keccak256(len=%d) = %x, want %x", n, got, want)
+		}
+	}
+
+	// Warm pool and verify 0 allocs/op on pooled Keccak256, including stack-allocated arrays.
 	sample := []byte("benchmark-keccak-payload")
 	_ = Keccak256(sample)
 	if allocs := testing.AllocsPerRun(100, func() {
 		_ = Keccak256(sample)
 	}); allocs != 0 {
 		t.Fatalf("Keccak256 allocs/op = %v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		var local [64]byte
+		local[0] = 0x42
+		_ = Keccak256(local[:])
+	}); allocs != 0 {
+		t.Fatalf("Keccak256(stack array) allocs/op = %v, want 0", allocs)
 	}
 }
 

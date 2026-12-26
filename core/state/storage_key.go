@@ -76,15 +76,14 @@ func javaStorageAddressHash(addr tcommon.Address, trxHash []byte) tcommon.Hash {
 }
 
 func storageRowKeyWithLayout(key tcommon.Hash, prefix [storageKeyPrefixBytes]byte, hashSlot bool) tcommon.Hash {
-	keyBytes := key.Bytes()
+	src := key
 	if hashSlot {
-		hashed := tcommon.Keccak256(keyBytes)
-		keyBytes = hashed.Bytes()
+		src = tcommon.Keccak256(key[:])
 	}
 
 	var rowKey tcommon.Hash
 	copy(rowKey[:storageKeyPrefixBytes], prefix[:])
-	copy(rowKey[storageKeyPrefixBytes:], keyBytes[storageKeyPrefixBytes:])
+	copy(rowKey[storageKeyPrefixBytes:], src[storageKeyPrefixBytes:])
 	return rowKey
 }
 

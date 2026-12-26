@@ -826,14 +826,22 @@ func readEventLogLookupV5KeyBlockBytes(file io.ReaderAt, offset, length uint64, 
 		if err != nil {
 			return nil, 0, err
 		}
-		if cap(*decodedScratch) < int(block.rawLen) {
-			*decodedScratch = make([]byte, 0, int(block.rawLen))
+		rawLen := int(block.rawLen)
+		var decDst []byte
+		if rawLen > 0 {
+			if cap(*decodedScratch) < rawLen {
+				*decodedScratch = make([]byte, 0, rawLen)
+			}
+			// Enforce exact rawLen cap while preserving *decodedScratch's full owning capacity.
+			decDst = (*decodedScratch)[:0:rawLen]
 		}
-		decoded, err = decoder.DecodeAll(stored, (*decodedScratch)[:0])
+		decoded, err = decoder.DecodeAll(stored, decDst)
 		if err != nil {
 			return nil, 0, err
 		}
-		*decodedScratch = decoded
+		if cap(decoded) > cap(*decodedScratch) {
+			*decodedScratch = decoded
+		}
 	}
 	if uint64(len(decoded)) != uint64(block.rawLen) || crc32.ChecksumIEEE(decoded) != block.checksum {
 		return nil, 0, errors.New("snapshots: V6 compact lookup key block checksum mismatch")

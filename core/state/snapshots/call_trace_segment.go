@@ -14,7 +14,10 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"sync"
+	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
@@ -125,12 +128,15 @@ type callTraceBlockTxEntry struct {
 
 // CallTraceSegment is an immutable, pread-only reader over a cold .cti file.
 // It uses zero mmap and keeps only lightweight header/directory metadata in RAM.
+// blockTxTable is validated fail-closed on open and decoded lazily on first query.
 type CallTraceSegment struct {
 	file         *os.File
 	size         uint64
 	ref          SegmentRef
 	header       callTraceSegHeaderData
-	blockTxTable []callTraceBlockTxEntry
+	blockTxMu    sync.Mutex
+	closed       atomic.Bool
+	blockTxTable atomic.Pointer[[]callTraceBlockTxEntry]
 	keyDirs      []callTraceKeyDir
 	packedFrames []callTracePackedFrame
 	bigChunks    []callTraceBigChunk
@@ -164,19 +170,50 @@ func compressCallTracePayload(raw []byte) ([]byte, uint32, error) {
 }
 
 func decompressCallTracePayload(stored []byte, storedLen uint32, maxRawLen int, wantCRC uint32) ([]byte, error) {
+	return decompressCallTracePayloadInto(stored, storedLen, maxRawLen, wantCRC, nil, false)
+}
+
+func decompressCallTracePayloadInto(stored []byte, storedLen uint32, maxRawLen int, wantCRC uint32, dstBuf *[]byte, copyRaw bool) ([]byte, error) {
+	if maxRawLen < 0 {
+		return nil, errors.New("snapshots: negative call-trace max raw length")
+	}
 	var raw []byte
 	if storedLen&callTraceStoredRawBit != 0 {
-		raw = stored
+		if len(stored) > maxRawLen {
+			return nil, fmt.Errorf("snapshots: call-trace raw payload length %d exceeds max %d", len(stored), maxRawLen)
+		}
+		if copyRaw {
+			if dstBuf != nil {
+				if cap(*dstBuf) < len(stored) {
+					*dstBuf = make([]byte, len(stored))
+				}
+				raw = (*dstBuf)[:len(stored)]
+				copy(raw, stored)
+			} else {
+				raw = append([]byte(nil), stored...)
+			}
+		} else {
+			raw = stored
+		}
 	} else {
 		_, dec, err := cbBetterCodec()
 		if err != nil {
 			return nil, err
 		}
-		if maxRawLen <= 0 {
-			maxRawLen = 1 << 20
+		var out []byte
+		if maxRawLen > 0 {
+			if dstBuf != nil {
+				if cap(*dstBuf) < maxRawLen {
+					*dstBuf = make([]byte, 0, maxRawLen)
+				}
+				// Enforce exact maxRawLen cap while keeping *dstBuf's full owning capacity.
+				out = (*dstBuf)[:0:maxRawLen]
+			} else {
+				out = make([]byte, 0, maxRawLen)
+			}
 		}
 		var errDec error
-		raw, errDec = dec.DecodeAll(stored, make([]byte, 0, maxRawLen))
+		raw, errDec = dec.DecodeAll(stored, out)
 		if errDec != nil {
 			return nil, fmt.Errorf("snapshots: decompress call-trace payload: %w", errDec)
 		}
@@ -185,6 +222,22 @@ func decompressCallTracePayload(stored []byte, storedLen uint32, maxRawLen int, 
 		return nil, errors.New("snapshots: call-trace payload CRC32C mismatch")
 	}
 	return raw, nil
+}
+
+func finalizeEncodedBlockTxTable(raw []byte) ([]byte, error) {
+	if uint64(len(raw)) > math.MaxUint32 {
+		return nil, errors.New("snapshots: call-trace blockTxTable exceeds uint32 raw limit")
+	}
+	stored, storedLen, err := compressCallTracePayload(raw)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, 12+len(stored))
+	binary.BigEndian.PutUint32(out[0:4], storedLen)
+	binary.BigEndian.PutUint32(out[4:8], uint32(len(raw)))
+	binary.BigEndian.PutUint32(out[8:12], crc32.Checksum(raw, castagnoliTable))
+	copy(out[12:], stored)
+	return out, nil
 }
 
 func encodeBlockTxTable(fromTxNum uint64, blocks []callTraceBlockTxEntry) ([]byte, error) {
@@ -199,19 +252,64 @@ func encodeBlockTxTable(fromTxNum uint64, blocks []callTraceBlockTxEntry) ([]byt
 		raw = binary.AppendUvarint(raw, uint64(b.txCount))
 		prevBegin = b.beginTxNum
 	}
-	stored, storedLen, err := compressCallTracePayload(raw)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]byte, 12+len(stored))
-	binary.BigEndian.PutUint32(out[0:4], storedLen)
-	binary.BigEndian.PutUint32(out[4:8], uint32(len(raw)))
-	binary.BigEndian.PutUint32(out[8:12], crc32.Checksum(raw, castagnoliTable))
-	copy(out[12:], stored)
-	return out, nil
+	return finalizeEncodedBlockTxTable(raw)
 }
 
-func decodeBlockTxTable(fromTxNum uint64, expectedBlocks uint64, data []byte) ([]callTraceBlockTxEntry, error) {
+func encodeBlockTxTableFromSegments(mergedFromTx, totalBlocks uint64, segs []*CallTraceSegment) ([]byte, error) {
+	capHint := 16
+	if totalBlocks <= uint64((math.MaxInt-16)/3) {
+		capHint += int(totalBlocks) * 3
+	}
+	raw := make([]byte, 0, capHint)
+	raw = binary.AppendUvarint(raw, totalBlocks)
+	mergedPrevBegin := mergedFromTx
+	var written uint64
+	for _, seg := range segs {
+		expectedBlocks := seg.header.toBlock - seg.header.fromBlock + 1
+		segRaw, err := seg.readBlockTxTableRaw()
+		if err != nil {
+			return nil, err
+		}
+		count, n := binary.Uvarint(segRaw)
+		if n <= 0 || count != expectedBlocks {
+			return nil, fmt.Errorf("snapshots: call-trace blockTxTable count %d != expected %d", count, expectedBlocks)
+		}
+		pos := n
+		segPrevBegin := seg.header.fromTxNum
+		for i := uint64(0); i < count; i++ {
+			delta, dn := binary.Uvarint(segRaw[pos:])
+			if dn <= 0 {
+				return nil, errors.New("snapshots: truncated call-trace blockTxTable begin delta")
+			}
+			pos += dn
+			txCount, tn := binary.Uvarint(segRaw[pos:])
+			if tn <= 0 || txCount > math.MaxUint32 {
+				return nil, errors.New("snapshots: invalid call-trace blockTxTable txCount")
+			}
+			pos += tn
+			if math.MaxUint64-segPrevBegin < delta {
+				return nil, errors.New("snapshots: call-trace blockTxTable beginTxNum overflow")
+			}
+			segPrevBegin += delta
+			if segPrevBegin < mergedPrevBegin {
+				return nil, fmt.Errorf("snapshots: call-trace blockTxTable non-monotonic beginTxNum at block offset %d", written)
+			}
+			raw = binary.AppendUvarint(raw, segPrevBegin-mergedPrevBegin)
+			raw = binary.AppendUvarint(raw, txCount)
+			mergedPrevBegin = segPrevBegin
+			written++
+		}
+		if pos != len(segRaw) {
+			return nil, errors.New("snapshots: trailing bytes in call-trace blockTxTable")
+		}
+	}
+	if written != totalBlocks {
+		return nil, fmt.Errorf("snapshots: call-trace blockTxTable merged count %d != expected %d", written, totalBlocks)
+	}
+	return finalizeEncodedBlockTxTable(raw)
+}
+
+func decodeBlockTxTableRaw(data []byte) ([]byte, error) {
 	if len(data) < 12 {
 		return nil, errors.New("snapshots: truncated call-trace blockTxTable")
 	}
@@ -226,9 +324,59 @@ func decodeBlockTxTable(fromTxNum uint64, expectedBlocks uint64, data []byte) ([
 	if err != nil {
 		return nil, err
 	}
+	if uint64(len(raw)) != uint64(rawLen) {
+		return nil, fmt.Errorf("snapshots: call-trace blockTxTable raw length mismatch %d != %d", len(raw), rawLen)
+	}
+	return raw, nil
+}
+
+func validateBlockTxTable(fromTxNum uint64, expectedBlocks uint64, data []byte) error {
+	raw, err := decodeBlockTxTableRaw(data)
+	if err != nil {
+		return err
+	}
+	count, n := binary.Uvarint(raw)
+	if n <= 0 || count != expectedBlocks {
+		return fmt.Errorf("snapshots: call-trace blockTxTable count %d != expected %d", count, expectedBlocks)
+	}
+	if count > math.MaxInt {
+		return errors.New("snapshots: call-trace blockTxTable count overflows int")
+	}
+	pos := n
+	prevBegin := fromTxNum
+	for i := uint64(0); i < count; i++ {
+		delta, dn := binary.Uvarint(raw[pos:])
+		if dn <= 0 {
+			return errors.New("snapshots: truncated call-trace blockTxTable begin delta")
+		}
+		pos += dn
+		txCount, tn := binary.Uvarint(raw[pos:])
+		if tn <= 0 || txCount > math.MaxUint32 {
+			return errors.New("snapshots: invalid call-trace blockTxTable txCount")
+		}
+		pos += tn
+		if math.MaxUint64-prevBegin < delta {
+			return errors.New("snapshots: call-trace blockTxTable beginTxNum overflow")
+		}
+		prevBegin += delta
+	}
+	if pos != len(raw) {
+		return errors.New("snapshots: trailing bytes in call-trace blockTxTable")
+	}
+	return nil
+}
+
+func decodeBlockTxTable(fromTxNum uint64, expectedBlocks uint64, data []byte) ([]callTraceBlockTxEntry, error) {
+	raw, err := decodeBlockTxTableRaw(data)
+	if err != nil {
+		return nil, err
+	}
 	count, n := binary.Uvarint(raw)
 	if n <= 0 || count != expectedBlocks {
 		return nil, fmt.Errorf("snapshots: call-trace blockTxTable count %d != expected %d", count, expectedBlocks)
+	}
+	if count > math.MaxInt {
+		return nil, errors.New("snapshots: call-trace blockTxTable count overflows int")
 	}
 	pos := n
 	out := make([]callTraceBlockTxEntry, int(count))
@@ -244,6 +392,9 @@ func decodeBlockTxTable(fromTxNum uint64, expectedBlocks uint64, data []byte) ([
 			return nil, errors.New("snapshots: invalid call-trace blockTxTable txCount")
 		}
 		pos += tn
+		if math.MaxUint64-prevBegin < delta {
+			return nil, errors.New("snapshots: call-trace blockTxTable beginTxNum overflow")
+		}
 		prevBegin += delta
 		out[i] = callTraceBlockTxEntry{beginTxNum: prevBegin, txCount: uint32(txCount)}
 	}
@@ -277,11 +428,17 @@ func encodePostingRun(postings []callTracePosting) ([]byte, rawdb.CallTraceRole,
 }
 
 func decodePostingRun(raw []byte, count int) ([]callTracePosting, error) {
+	return appendDecodedPostingRun(nil, raw, count, 0)
+}
+
+func appendDecodedPostingRun(dst []callTracePosting, raw []byte, count int, shift uint64) ([]callTracePosting, error) {
 	if count <= 0 || len(raw) < count {
 		return nil, errors.New("snapshots: invalid call-trace posting run")
 	}
+	start := len(dst)
+	dst = slices.Grow(dst, count)
+	dst = dst[:start+count]
 	pos := 0
-	out := make([]callTracePosting, count)
 	var prev uint64
 	for i := 0; i < count; i++ {
 		delta, n := binary.Uvarint(raw[pos:])
@@ -295,17 +452,23 @@ func decodePostingRun(raw []byte, count int) ([]callTracePosting, error) {
 			if delta == 0 {
 				return nil, errors.New("snapshots: duplicate call-trace posting relTxNum")
 			}
+			if math.MaxUint64-prev < delta {
+				return nil, errors.New("snapshots: call-trace posting relTxNum overflow")
+			}
 			prev += delta
 		}
-		out[i].relTxNum = prev
+		if math.MaxUint64-prev < shift {
+			return nil, errors.New("snapshots: call-trace shifted relTxNum overflow")
+		}
+		dst[start+i].relTxNum = prev + shift
 	}
 	if len(raw)-pos != count {
 		return nil, fmt.Errorf("snapshots: call-trace posting role bytes %d != count %d", len(raw)-pos, count)
 	}
 	for i := 0; i < count; i++ {
-		out[i].role = rawdb.CallTraceRole(raw[pos+i])
+		dst[start+i].role = rawdb.CallTraceRole(raw[pos+i])
 	}
-	return out, nil
+	return dst, nil
 }
 
 type callTracePackedWriter struct {
@@ -432,7 +595,7 @@ func BuildCallTraceSegmentFromRecords(
 	})
 
 	idx := 0
-	return buildCallTraceSegmentStream(dir, fromBlock, toBlock, fromTxNum, toTxNum, precompileMask, sourceBlockHash, 1, blockTable, func() (common.AccountID, []callTracePosting, bool, error) {
+	return buildCallTraceSegmentStream(dir, fromBlock, toBlock, fromTxNum, toTxNum, precompileMask, sourceBlockHash, 1, blockTable, nil, func() (common.AccountID, []callTracePosting, bool, error) {
 		if idx >= len(keys) {
 			return common.AccountID{}, nil, false, nil
 		}
@@ -598,9 +761,10 @@ type callTraceSegmentBuilder struct {
 	fromTxNum        uint64
 	toTxNum          uint64
 	precompileMask   uint64
-	sourceBlockHash  common.Hash
-	aggregationSteps uint64
-	blockTable       []callTraceBlockTxEntry
+	sourceBlockHash   common.Hash
+	aggregationSteps  uint64
+	blockTable        []callTraceBlockTxEntry
+	preEncodedBlockTx []byte
 
 	keyDataFile *os.File
 	keyDataName string
@@ -844,9 +1008,17 @@ func (b *callTraceSegmentBuilder) finish() (SegmentRef, error) {
 		return SegmentRef{}, err
 	}
 
-	blockTxBytes, err := encodeBlockTxTable(b.fromTxNum, b.blockTable)
-	if err != nil {
-		return SegmentRef{}, err
+	var (
+		blockTxBytes []byte
+		err          error
+	)
+	if len(b.preEncodedBlockTx) > 0 {
+		blockTxBytes = b.preEncodedBlockTx
+	} else {
+		blockTxBytes, err = encodeBlockTxTable(b.fromTxNum, b.blockTable)
+		if err != nil {
+			return SegmentRef{}, err
+		}
 	}
 
 	// Compute exact section offsets.
@@ -1025,12 +1197,14 @@ func buildCallTraceSegmentStream(
 	sourceBlockHash common.Hash,
 	aggregationSteps uint64,
 	blockTable []callTraceBlockTxEntry,
+	preEncodedBlockTx []byte,
 	nextKey func() (common.AccountID, []callTracePosting, bool, error),
 ) (SegmentRef, error) {
 	builder, err := newCallTraceSegmentBuilder(dir, fromBlock, toBlock, fromTxNum, toTxNum, precompileMask, sourceBlockHash, aggregationSteps, blockTable)
 	if err != nil {
 		return SegmentRef{}, err
 	}
+	builder.preEncodedBlockTx = preEncodedBlockTx
 	defer builder.close()
 	for {
 		addr, postings, ok, err := nextKey()
@@ -1117,26 +1291,36 @@ func OpenCallTraceSegment(dir string, ref SegmentRef) (*CallTraceSegment, error)
 		bigChunkDataOff:        binary.BigEndian.Uint64(hdrRaw[168:176]),
 		bigChunkDataLen:        binary.BigEndian.Uint64(hdrRaw[176:184]),
 	}
-	if h.toBlock < h.fromBlock || h.fromBlock != ref.FromTxNum || h.toBlock != ref.ToTxNum || h.toTxNum < h.fromTxNum {
+	if h.toBlock < h.fromBlock || h.toBlock-h.fromBlock == math.MaxUint64 || h.fromBlock != ref.FromTxNum || h.toBlock != ref.ToTxNum || h.toTxNum < h.fromTxNum {
 		_ = f.Close()
 		return nil, errors.New("snapshots: call-trace header range mismatch")
 	}
 	if h.keyBlockDirLen%callTraceKeyDirEntry != 0 ||
 		h.packedFrameDirLen%callTracePackedDirEntry != 0 ||
 		h.bigChunkDirLen%callTraceBigDirEntry != 0 ||
+		h.blockTxTableLen > math.MaxInt ||
+		h.keyBlockDirLen > math.MaxInt ||
+		h.packedFrameDirLen > math.MaxInt ||
+		h.bigChunkDirLen > math.MaxInt ||
+		h.blockTxTableOff > size || h.blockTxTableLen > size-h.blockTxTableOff ||
+		h.keyBlockDirOff > size || h.keyBlockDirLen > size-h.keyBlockDirOff ||
+		h.keyDataOff > size || h.keyDataLen > size-h.keyDataOff ||
+		h.packedFrameDirOff > size || h.packedFrameDirLen > size-h.packedFrameDirOff ||
+		h.packedDataOff > size || h.packedDataLen > size-h.packedDataOff ||
+		h.bigChunkDirOff > size || h.bigChunkDirLen > size-h.bigChunkDirOff ||
+		h.bigChunkDataOff > size || h.bigChunkDataLen > size-h.bigChunkDataOff ||
 		h.bigChunkDataOff+h.bigChunkDataLen != size {
 		_ = f.Close()
 		return nil, errors.New("snapshots: call-trace section bounds mismatch")
 	}
 
-	// Read and decode blockTxTable.
+	// Validate blockTxTable fail-closed without retaining the decoded slice in RAM.
 	btRaw := make([]byte, int(h.blockTxTableLen))
 	if _, err := f.ReadAt(btRaw, int64(h.blockTxTableOff)); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
-	blockTxTable, err := decodeBlockTxTable(h.fromTxNum, h.toBlock-h.fromBlock+1, btRaw)
-	if err != nil {
+	if err := validateBlockTxTable(h.fromTxNum, h.toBlock-h.fromBlock+1, btRaw); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
@@ -1159,6 +1343,12 @@ func OpenCallTraceSegment(dir string, ref SegmentRef) (*CallTraceSegment, error)
 			keyDirs[i].keyCount = binary.BigEndian.Uint32(raw[off+36 : off+40])
 			keyDirs[i].crc32c = binary.BigEndian.Uint32(raw[off+40 : off+44])
 			keyDirs[i].aggRole = rawdb.CallTraceRole(raw[off+44])
+			physLen := uint64(keyDirs[i].dataLen &^ callTraceStoredRawBit)
+			if keyDirs[i].dataOff > h.keyDataLen || physLen > h.keyDataLen-keyDirs[i].dataOff ||
+				(keyDirs[i].dataLen&callTraceStoredRawBit != 0 && physLen != uint64(keyDirs[i].rawLen)) {
+				_ = f.Close()
+				return nil, errors.New("snapshots: call-trace key block directory bounds mismatch")
+			}
 		}
 	}
 
@@ -1176,6 +1366,12 @@ func OpenCallTraceSegment(dir string, ref SegmentRef) (*CallTraceSegment, error)
 			packedFrames[i].dataOff = binary.BigEndian.Uint64(raw[off : off+8])
 			packedFrames[i].dataLen = binary.BigEndian.Uint32(raw[off+8 : off+12])
 			packedFrames[i].crc32c = binary.BigEndian.Uint32(raw[off+12 : off+16])
+			physLen := uint64(packedFrames[i].dataLen &^ callTraceStoredRawBit)
+			if packedFrames[i].dataOff > h.packedDataLen || physLen > h.packedDataLen-packedFrames[i].dataOff ||
+				(packedFrames[i].dataLen&callTraceStoredRawBit != 0 && physLen > callTracePackedFrameMax) {
+				_ = f.Close()
+				return nil, errors.New("snapshots: call-trace packed frame directory bounds mismatch")
+			}
 		}
 	}
 
@@ -1199,6 +1395,12 @@ func OpenCallTraceSegment(dir string, ref SegmentRef) (*CallTraceSegment, error)
 			bigChunks[i].cumCount = binary.BigEndian.Uint32(raw[off+36 : off+40])
 			bigChunks[i].aggRole = rawdb.CallTraceRole(raw[off+40])
 			bigChunks[i].crc32c = binary.BigEndian.Uint32(raw[off+44 : off+48])
+			physLen := uint64(bigChunks[i].dataLen &^ callTraceStoredRawBit)
+			if bigChunks[i].dataOff > h.bigChunkDataLen || physLen > h.bigChunkDataLen-bigChunks[i].dataOff ||
+				(bigChunks[i].dataLen&callTraceStoredRawBit != 0 && physLen != uint64(bigChunks[i].rawLen)) {
+				_ = f.Close()
+				return nil, errors.New("snapshots: call-trace big chunk directory bounds mismatch")
+			}
 		}
 	}
 
@@ -1207,7 +1409,6 @@ func OpenCallTraceSegment(dir string, ref SegmentRef) (*CallTraceSegment, error)
 		size:         size,
 		ref:          ref,
 		header:       h,
-		blockTxTable: blockTxTable,
 		keyDirs:      keyDirs,
 		packedFrames: packedFrames,
 		bigChunks:    bigChunks,
@@ -1215,12 +1416,63 @@ func OpenCallTraceSegment(dir string, ref SegmentRef) (*CallTraceSegment, error)
 }
 
 func (s *CallTraceSegment) Close() error {
-	if s == nil || s.file == nil {
+	if s == nil {
 		return nil
 	}
-	err := s.file.Close()
-	s.file = nil
-	return err
+	s.blockTxMu.Lock()
+	defer s.blockTxMu.Unlock()
+	if s.closed.Load() || s.file == nil {
+		return nil
+	}
+	s.closed.Store(true)
+	s.blockTxTable.Store(nil)
+	return s.file.Close()
+}
+
+func (s *CallTraceSegment) readBlockTxTableRaw() ([]byte, error) {
+	if s == nil {
+		return nil, errors.New("snapshots: nil call-trace segment")
+	}
+	s.blockTxMu.Lock()
+	defer s.blockTxMu.Unlock()
+	if s.closed.Load() || s.file == nil {
+		return nil, os.ErrClosed
+	}
+	btRaw := make([]byte, int(s.header.blockTxTableLen))
+	if _, err := s.file.ReadAt(btRaw, int64(s.header.blockTxTableOff)); err != nil {
+		return nil, err
+	}
+	return decodeBlockTxTableRaw(btRaw)
+}
+
+func (s *CallTraceSegment) ensureBlockTxTable() ([]callTraceBlockTxEntry, error) {
+	if s == nil {
+		return nil, errors.New("snapshots: nil call-trace segment")
+	}
+	if s.closed.Load() {
+		return nil, os.ErrClosed
+	}
+	if tbl := s.blockTxTable.Load(); tbl != nil {
+		return *tbl, nil
+	}
+	s.blockTxMu.Lock()
+	defer s.blockTxMu.Unlock()
+	if s.closed.Load() || s.file == nil {
+		return nil, os.ErrClosed
+	}
+	if tbl := s.blockTxTable.Load(); tbl != nil {
+		return *tbl, nil
+	}
+	btRaw := make([]byte, int(s.header.blockTxTableLen))
+	if _, err := s.file.ReadAt(btRaw, int64(s.header.blockTxTableOff)); err != nil {
+		return nil, err
+	}
+	decoded, err := decodeBlockTxTable(s.header.fromTxNum, s.header.toBlock-s.header.fromBlock+1, btRaw)
+	if err != nil {
+		return nil, err
+	}
+	s.blockTxTable.Store(&decoded)
+	return decoded, nil
 }
 
 func (s *CallTraceSegment) PrecompilePresenceMask() uint64 {
@@ -1238,17 +1490,25 @@ func (s *CallTraceSegment) ToTxNum() uint64   { return s.header.toTxNum }
 // ResolveTxNum maps an absolute global txNum inside this segment back to
 // (blockNum, txIndex) via binary search on blockTxTable.
 func (s *CallTraceSegment) ResolveTxNum(absTxNum uint64) (uint64, uint32, bool) {
-	n := len(s.blockTxTable)
+	tbl, err := s.ensureBlockTxTable()
+	if err != nil {
+		return 0, 0, false
+	}
+	return s.resolveTxNumInTable(tbl, absTxNum)
+}
+
+func (s *CallTraceSegment) resolveTxNumInTable(tbl []callTraceBlockTxEntry, absTxNum uint64) (uint64, uint32, bool) {
+	n := len(tbl)
 	if n == 0 || absTxNum < s.header.fromTxNum {
 		return 0, 0, false
 	}
 	idx := sort.Search(n, func(i int) bool {
-		return s.blockTxTable[i].beginTxNum > absTxNum
+		return tbl[i].beginTxNum > absTxNum
 	}) - 1
 	if idx < 0 {
 		return 0, 0, false
 	}
-	b := s.blockTxTable[idx]
+	b := tbl[idx]
 	if absTxNum < b.beginTxNum {
 		return 0, 0, false
 	}
@@ -1260,17 +1520,37 @@ func (s *CallTraceSegment) ResolveTxNum(absTxNum uint64) (uint64, uint32, bool) 
 }
 
 func (s *CallTraceSegment) BlockRangeRelTxBounds(fromBlock, toBlock uint64) (minRelTx, maxRelTx uint64, ok bool) {
+	if s == nil || s.closed.Load() {
+		return 0, 0, false
+	}
 	if fromBlock < s.header.fromBlock {
 		fromBlock = s.header.fromBlock
 	}
 	if toBlock > s.header.toBlock {
 		toBlock = s.header.toBlock
 	}
-	if toBlock < fromBlock || len(s.blockTxTable) == 0 {
+	if toBlock < fromBlock {
 		return 0, 0, false
 	}
-	first := s.blockTxTable[fromBlock-s.header.fromBlock]
-	last := s.blockTxTable[toBlock-s.header.fromBlock]
+	tbl, err := s.ensureBlockTxTable()
+	if err != nil {
+		return 0, 0, false
+	}
+	return s.blockRangeRelTxBoundsInTable(tbl, fromBlock, toBlock)
+}
+
+func (s *CallTraceSegment) blockRangeRelTxBoundsInTable(tbl []callTraceBlockTxEntry, fromBlock, toBlock uint64) (minRelTx, maxRelTx uint64, ok bool) {
+	if fromBlock < s.header.fromBlock {
+		fromBlock = s.header.fromBlock
+	}
+	if toBlock > s.header.toBlock {
+		toBlock = s.header.toBlock
+	}
+	if toBlock < fromBlock || len(tbl) == 0 {
+		return 0, 0, false
+	}
+	first := tbl[fromBlock-s.header.fromBlock]
+	last := tbl[toBlock-s.header.fromBlock]
 	minRel := first.beginTxNum - s.header.fromTxNum
 	var maxAbs uint64
 	if last.txCount > 0 {
@@ -1285,17 +1565,51 @@ func (s *CallTraceSegment) BlockRangeRelTxBounds(fromBlock, toBlock uint64) (min
 }
 
 func (s *CallTraceSegment) readKeyBlock(blockIdx int) ([]callTraceKeyEntry, error) {
+	return s.readKeyBlockInto(blockIdx, nil, nil, nil)
+}
+
+func (s *CallTraceSegment) readKeyBlockInto(blockIdx int, storedScratch, rawScratch *[]byte, entriesBuf []callTraceKeyEntry) ([]callTraceKeyEntry, error) {
+	if s.closed.Load() {
+		return nil, os.ErrClosed
+	}
 	kd := s.keyDirs[blockIdx]
 	physLen := int(kd.dataLen &^ callTraceStoredRawBit)
-	stored := make([]byte, physLen)
+	var stored []byte
+	if storedScratch != nil && cap(*storedScratch) >= physLen {
+		stored = (*storedScratch)[:physLen]
+	} else {
+		stored = make([]byte, physLen)
+	}
 	if _, err := s.file.ReadAt(stored, int64(s.header.keyDataOff+kd.dataOff)); err != nil {
 		return nil, err
 	}
-	raw, err := decompressCallTracePayload(stored, kd.dataLen, int(kd.rawLen), kd.crc32c)
+	if storedScratch != nil {
+		if cap(stored) <= 4<<20 {
+			*storedScratch = stored
+		} else {
+			*storedScratch = nil
+		}
+	}
+	raw, err := decompressCallTracePayloadInto(stored, kd.dataLen, int(kd.rawLen), kd.crc32c, rawScratch, false)
 	if err != nil {
+		if rawScratch != nil && cap(*rawScratch) > 4<<20 {
+			*rawScratch = nil
+		}
 		return nil, err
 	}
-	entries := make([]callTraceKeyEntry, int(kd.keyCount))
+	if rawScratch != nil && cap(*rawScratch) > 4<<20 {
+		*rawScratch = nil
+	}
+	if uint64(len(raw)) != uint64(kd.rawLen) {
+		return nil, fmt.Errorf("snapshots: call-trace key block raw length mismatch %d != %d", len(raw), kd.rawLen)
+	}
+	nKeys := int(kd.keyCount)
+	var entries []callTraceKeyEntry
+	if cap(entriesBuf) >= nKeys {
+		entries = entriesBuf[:nKeys]
+	} else {
+		entries = make([]callTraceKeyEntry, nKeys)
+	}
 	pos := 0
 	var prev common.AccountID
 	for i := 0; i < int(kd.keyCount); i++ {
@@ -1404,6 +1718,9 @@ func (s *CallTraceSegment) lookupKey(addr common.AccountID) (callTraceKeyEntry, 
 }
 
 func (s *CallTraceSegment) readPackedPostings(e callTraceKeyEntry) ([]callTracePosting, error) {
+	if s.closed.Load() {
+		return nil, os.ErrClosed
+	}
 	if e.packedRawLen == 0 {
 		return nil, nil
 	}
@@ -1438,6 +1755,9 @@ func (s *CallTraceSegment) readPackedPostings(e callTraceKeyEntry) ([]callTraceP
 }
 
 func (s *CallTraceSegment) readBigChunk(chunkIdx uint64) ([]callTracePosting, error) {
+	if s.closed.Load() {
+		return nil, os.ErrClosed
+	}
 	if chunkIdx >= uint64(len(s.bigChunks)) {
 		return nil, errors.New("snapshots: call-trace big chunk index out of range")
 	}
@@ -1450,6 +1770,9 @@ func (s *CallTraceSegment) readBigChunk(chunkIdx uint64) ([]callTracePosting, er
 	raw, err := decompressCallTracePayload(stored, bc.dataLen, int(bc.rawLen), bc.crc32c)
 	if err != nil {
 		return nil, err
+	}
+	if uint64(len(raw)) != uint64(bc.rawLen) {
+		return nil, fmt.Errorf("snapshots: call-trace big chunk raw length mismatch %d != %d", len(raw), bc.rawLen)
 	}
 	return decodePostingRun(raw, int(bc.count))
 }
@@ -1467,15 +1790,42 @@ func (s *CallTraceSegment) IterateAddress(
 	useCursor bool,
 	fn func(rawdb.CallTraceHit) (bool, error),
 ) (bool, error) {
-	minRel, maxRel, ok := s.BlockRangeRelTxBounds(fromBlock, toBlock)
+	if s == nil || s.closed.Load() {
+		return false, os.ErrClosed
+	}
+	if toBlock < fromBlock || toBlock < s.header.fromBlock || fromBlock > s.header.toBlock {
+		return true, nil
+	}
+	if useCursor {
+		if !desc && cursorTxNum >= s.header.toTxNum {
+			return true, nil
+		}
+		if desc && cursorTxNum <= s.header.fromTxNum {
+			return true, nil
+		}
+	}
+
+	entry, found, err := s.lookupKey(addr)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return true, nil
+	}
+	if roleFilter != 0 && entry.aggRole&roleFilter == 0 {
+		return true, nil
+	}
+
+	tbl, err := s.ensureBlockTxTable()
+	if err != nil {
+		return false, err
+	}
+	minRel, maxRel, ok := s.blockRangeRelTxBoundsInTable(tbl, fromBlock, toBlock)
 	if !ok {
 		return true, nil
 	}
 	if useCursor {
 		if !desc {
-			if cursorTxNum >= s.header.toTxNum {
-				return true, nil
-			}
 			if cursorTxNum >= s.header.fromTxNum {
 				cRel := cursorTxNum - s.header.fromTxNum + 1
 				if cRel > minRel {
@@ -1483,9 +1833,6 @@ func (s *CallTraceSegment) IterateAddress(
 				}
 			}
 		} else {
-			if cursorTxNum <= s.header.fromTxNum {
-				return true, nil
-			}
 			if cursorTxNum <= s.header.toTxNum {
 				cRel := cursorTxNum - s.header.fromTxNum - 1
 				if cRel < maxRel {
@@ -1498,14 +1845,6 @@ func (s *CallTraceSegment) IterateAddress(
 		}
 	}
 
-	entry, found, err := s.lookupKey(addr)
-	if err != nil || !found {
-		return true, err
-	}
-	if roleFilter != 0 && entry.aggRole&roleFilter == 0 {
-		return true, nil
-	}
-
 	emit := func(p callTracePosting) (bool, error) {
 		if p.relTxNum < minRel || p.relTxNum > maxRel {
 			return true, nil
@@ -1514,7 +1853,7 @@ func (s *CallTraceSegment) IterateAddress(
 			return true, nil
 		}
 		absTx := s.header.fromTxNum + p.relTxNum
-		blk, txIdx, ok := s.ResolveTxNum(absTx)
+		blk, txIdx, ok := s.resolveTxNumInTable(tbl, absTx)
 		if !ok || blk < fromBlock || blk > toBlock {
 			return true, nil
 		}
@@ -1633,12 +1972,21 @@ func (s *CallTraceSegment) IterateAddress(
 // ForEachKey streams every sorted AccountID and its aggregate roleMask in this
 // segment (used by GTCTRT01 routing builder and CheckCallTraceSegment).
 func (s *CallTraceSegment) ForEachKey(fn func(addr common.AccountID, aggRole rawdb.CallTraceRole) error) error {
+	if s == nil || s.closed.Load() {
+		return os.ErrClosed
+	}
+	var (
+		storedScratch []byte
+		rawScratch    []byte
+		entriesBuf    []callTraceKeyEntry
+	)
 	for bi := range s.keyDirs {
-		entries, err := s.readKeyBlock(bi)
+		var err error
+		entriesBuf, err = s.readKeyBlockInto(bi, &storedScratch, &rawScratch, entriesBuf[:0])
 		if err != nil {
 			return err
 		}
-		for _, e := range entries {
+		for _, e := range entriesBuf {
 			if err := fn(e.addr, e.aggRole); err != nil {
 				return err
 			}
@@ -1700,12 +2048,18 @@ func CheckCallTraceSegment(dir string, ref SegmentRef) error {
 // ── Streaming k-way compaction/merge of consecutive .cti segments ────────────
 
 type ctiKeyCursor struct {
-	seg        *CallTraceSegment
-	segIdx     int
-	blockIdx   int
-	entries    []callTraceKeyEntry
-	entryIdx   int
-	txBaseDiff uint64 // seg.fromTxNum - mergedFromTxNum
+	seg              *CallTraceSegment
+	segIdx           int
+	blockIdx         int
+	entries          []callTraceKeyEntry
+	entryIdx         int
+	txBaseDiff       uint64 // seg.fromTxNum - mergedFromTxNum
+	storedScratch    []byte
+	rawScratch       []byte
+	packedRawScratch []byte
+	cachedFrameIdx   int // -1 = none
+	cachedFrameBuf   []byte
+	cachedFrameBytes []byte
 }
 
 func (c *ctiKeyCursor) current() (callTraceKeyEntry, bool) {
@@ -1720,10 +2074,10 @@ func (c *ctiKeyCursor) advance() error {
 	for c.entryIdx >= len(c.entries) {
 		c.blockIdx++
 		if c.blockIdx >= len(c.seg.keyDirs) {
-			c.entries = nil
+			c.entries = c.entries[:0]
 			return nil
 		}
-		entries, err := c.seg.readKeyBlock(c.blockIdx)
+		entries, err := c.seg.readKeyBlockInto(c.blockIdx, &c.storedScratch, &c.rawScratch, c.entries[:0])
 		if err != nil {
 			return err
 		}
@@ -1733,28 +2087,174 @@ func (c *ctiKeyCursor) advance() error {
 	return nil
 }
 
+func (c *ctiKeyCursor) loadPackedFrame(frameIdx int) ([]byte, error) {
+	if c.seg.closed.Load() {
+		return nil, os.ErrClosed
+	}
+	if c.cachedFrameIdx == frameIdx {
+		return c.cachedFrameBytes, nil
+	}
+	if frameIdx < 0 || frameIdx >= len(c.seg.packedFrames) {
+		return nil, errors.New("snapshots: call-trace packed frame index out of range")
+	}
+	pf := c.seg.packedFrames[frameIdx]
+	physLen := int(pf.dataLen &^ callTraceStoredRawBit)
+	var stored []byte
+	if cap(c.storedScratch) >= physLen {
+		stored = c.storedScratch[:physLen]
+	} else {
+		stored = make([]byte, physLen)
+	}
+	if _, err := c.seg.file.ReadAt(stored, int64(c.seg.header.packedDataOff+pf.dataOff)); err != nil {
+		return nil, err
+	}
+	if cap(stored) <= 4<<20 {
+		c.storedScratch = stored
+	} else {
+		c.storedScratch = nil
+	}
+	// Invalidate cache before decompressing into cachedFrameBuf in case decode/CRC fails.
+	c.cachedFrameIdx = -1
+	c.cachedFrameBytes = nil
+	frameBytes, err := decompressCallTracePayloadInto(stored, pf.dataLen, callTracePackedFrameMax, pf.crc32c, &c.cachedFrameBuf, true)
+	if err != nil {
+		if cap(c.cachedFrameBuf) > 4<<20 {
+			c.cachedFrameBuf = nil
+		}
+		return nil, err
+	}
+	if len(frameBytes) > callTracePackedFrameMax {
+		c.cachedFrameBuf = nil
+		return nil, fmt.Errorf("snapshots: call-trace packed frame length %d exceeds max %d", len(frameBytes), callTracePackedFrameMax)
+	}
+	if cap(c.cachedFrameBuf) > 4<<20 {
+		// Copy into an exact-sized slice before dropping an oversized scratch backing.
+		frameBytes = append([]byte(nil), frameBytes...)
+		c.cachedFrameBuf = nil
+	}
+	c.cachedFrameIdx = frameIdx
+	c.cachedFrameBytes = frameBytes
+	return frameBytes, nil
+}
+
+func (c *ctiKeyCursor) readPackedPostingsInto(e callTraceKeyEntry, dst []callTracePosting) ([]callTracePosting, error) {
+	if e.packedRawLen == 0 {
+		return dst, nil
+	}
+	if e.packedRawLen > uint64(math.MaxInt) || e.count > uint64(math.MaxInt) {
+		return nil, errors.New("snapshots: call-trace packed posting length overflows int")
+	}
+	endOff := e.packedRawOff + e.packedRawLen - 1
+	if endOff < e.packedRawOff {
+		return nil, errors.New("snapshots: call-trace packed offset overflow")
+	}
+	firstFrameU := e.packedRawOff / callTracePackedFrameMax
+	lastFrameU := endOff / callTracePackedFrameMax
+	if firstFrameU >= uint64(len(c.seg.packedFrames)) || lastFrameU >= uint64(len(c.seg.packedFrames)) {
+		return nil, errors.New("snapshots: call-trace packed frame index out of range")
+	}
+	if firstFrameU == lastFrameU {
+		frameBytes, err := c.loadPackedFrame(int(firstFrameU))
+		if err != nil {
+			return nil, err
+		}
+		inFrameOff := int(e.packedRawOff % callTracePackedFrameMax)
+		if inFrameOff >= len(frameBytes) || len(frameBytes)-inFrameOff < int(e.packedRawLen) {
+			return nil, errors.New("snapshots: call-trace packed frame offset out of range")
+		}
+		return appendDecodedPostingRun(dst, frameBytes[inFrameOff:inFrameOff+int(e.packedRawLen)], int(e.count), c.txBaseDiff)
+	}
+
+	raw := c.packedRawScratch[:0]
+	if cap(raw) < int(e.packedRawLen) {
+		raw = make([]byte, 0, int(e.packedRawLen))
+	}
+	rem := e.packedRawLen
+	curOff := e.packedRawOff
+	for rem > 0 {
+		frameU := curOff / callTracePackedFrameMax
+		if frameU >= uint64(len(c.seg.packedFrames)) {
+			return nil, errors.New("snapshots: call-trace packed frame index out of range")
+		}
+		frameBytes, err := c.loadPackedFrame(int(frameU))
+		if err != nil {
+			return nil, err
+		}
+		inFrameOff := int(curOff % callTracePackedFrameMax)
+		if inFrameOff >= len(frameBytes) {
+			return nil, errors.New("snapshots: call-trace packed frame offset out of range")
+		}
+		take := min(len(frameBytes)-inFrameOff, int(rem))
+		raw = append(raw, frameBytes[inFrameOff:inFrameOff+take]...)
+		curOff += uint64(take)
+		rem -= uint64(take)
+	}
+	if cap(raw) <= 4<<20 {
+		c.packedRawScratch = raw
+	} else {
+		c.packedRawScratch = nil
+	}
+	return appendDecodedPostingRun(dst, raw, int(e.count), c.txBaseDiff)
+}
+
+func (c *ctiKeyCursor) readBigChunkInto(chunkIdx uint64, dst []callTracePosting) ([]callTracePosting, error) {
+	if c.seg.closed.Load() {
+		return nil, os.ErrClosed
+	}
+	if chunkIdx >= uint64(len(c.seg.bigChunks)) {
+		return nil, errors.New("snapshots: call-trace big chunk index out of range")
+	}
+	bc := c.seg.bigChunks[chunkIdx]
+	physLen := int(bc.dataLen &^ callTraceStoredRawBit)
+	var stored []byte
+	if cap(c.storedScratch) >= physLen {
+		stored = c.storedScratch[:physLen]
+	} else {
+		stored = make([]byte, physLen)
+	}
+	if _, err := c.seg.file.ReadAt(stored, int64(c.seg.header.bigChunkDataOff+bc.dataOff)); err != nil {
+		return nil, err
+	}
+	if cap(stored) <= 4<<20 {
+		c.storedScratch = stored
+	} else {
+		c.storedScratch = nil
+	}
+	raw, err := decompressCallTracePayloadInto(stored, bc.dataLen, int(bc.rawLen), bc.crc32c, &c.rawScratch, false)
+	if err != nil {
+		if cap(c.rawScratch) > 4<<20 {
+			c.rawScratch = nil
+		}
+		return nil, err
+	}
+	if cap(c.rawScratch) > 4<<20 {
+		c.rawScratch = nil
+	}
+	if uint64(len(raw)) != uint64(bc.rawLen) {
+		return nil, fmt.Errorf("snapshots: call-trace big chunk raw length mismatch %d != %d", len(raw), bc.rawLen)
+	}
+	return appendDecodedPostingRun(dst, raw, int(bc.count), c.txBaseDiff)
+}
+
 func (c *ctiKeyCursor) readPostings(e callTraceKeyEntry, dst []callTracePosting) ([]callTracePosting, error) {
 	shift := c.txBaseDiff
 	switch e.tag {
 	case callTraceTagInline:
+		if math.MaxUint64-e.inlineRelTx < shift {
+			return nil, errors.New("snapshots: call-trace shifted relTxNum overflow")
+		}
 		return append(dst, callTracePosting{relTxNum: e.inlineRelTx + shift, role: e.inlineRole}), nil
 	case callTraceTagPacked:
-		ps, err := c.seg.readPackedPostings(e)
-		if err != nil {
-			return nil, err
-		}
-		for _, p := range ps {
-			dst = append(dst, callTracePosting{relTxNum: p.relTxNum + shift, role: p.role})
-		}
-		return dst, nil
+		return c.readPackedPostingsInto(e, dst)
 	case callTraceTagBig:
+		if e.firstChunkIdx > uint64(len(c.seg.bigChunks)) || e.chunkCount > uint64(len(c.seg.bigChunks))-e.firstChunkIdx {
+			return nil, errors.New("snapshots: call-trace big chunk index out of range")
+		}
 		for ci := uint64(0); ci < e.chunkCount; ci++ {
-			ps, err := c.seg.readBigChunk(e.firstChunkIdx + ci)
+			var err error
+			dst, err = c.readBigChunkInto(e.firstChunkIdx+ci, dst)
 			if err != nil {
 				return nil, err
-			}
-			for _, p := range ps {
-				dst = append(dst, callTracePosting{relTxNum: p.relTxNum + shift, role: p.role})
 			}
 		}
 		return dst, nil
@@ -1826,7 +2326,11 @@ func MergeCallTraceSegments(ctx context.Context, dir string, sources []SegmentRe
 			mergedToTx = seg.header.toTxNum
 		}
 		precompileMask |= seg.header.precompilePresenceMask
-		totalBlocks += uint64(len(seg.blockTxTable))
+		segBlocks := seg.header.toBlock - seg.header.fromBlock + 1
+		if math.MaxUint64-totalBlocks < segBlocks {
+			return SegmentRef{}, errors.New("snapshots: call-trace merge totalBlocks overflow")
+		}
+		totalBlocks += segBlocks
 		totalSteps += ref.effectiveAggregationSteps()
 		if i == len(sources)-1 && ref.SourceBlockHash != "" {
 			h, err := parseEventSourceBlockHash(ref.SourceBlockHash)
@@ -1837,15 +2341,21 @@ func MergeCallTraceSegments(ctx context.Context, dir string, sources []SegmentRe
 		}
 	}
 
-	mergedBlockTable := make([]callTraceBlockTxEntry, 0, int(totalBlocks))
+	encodedBlockTx, err := encodeBlockTxTableFromSegments(mergedFromTx, totalBlocks, segs)
+	if err != nil {
+		return SegmentRef{}, err
+	}
 	var h ctiCursorHeap
 	for i, seg := range segs {
-		mergedBlockTable = append(mergedBlockTable, seg.blockTxTable...)
+		if seg.header.fromTxNum < mergedFromTx {
+			return SegmentRef{}, fmt.Errorf("snapshots: call-trace merge non-monotonic fromTxNum %d < %d", seg.header.fromTxNum, mergedFromTx)
+		}
 		cur := &ctiKeyCursor{
-			seg:        seg,
-			segIdx:     i,
-			blockIdx:   -1,
-			txBaseDiff: seg.header.fromTxNum - mergedFromTx,
+			seg:            seg,
+			segIdx:         i,
+			blockIdx:       -1,
+			txBaseDiff:     seg.header.fromTxNum - mergedFromTx,
+			cachedFrameIdx: -1,
 		}
 		if err := cur.advance(); err != nil {
 			return SegmentRef{}, err
@@ -1857,7 +2367,7 @@ func MergeCallTraceSegments(ctx context.Context, dir string, sources []SegmentRe
 	heap.Init(&h)
 
 	var scratch []callTracePosting
-	return buildCallTraceSegmentStream(dir, mergedFromBlk, mergedToBlk, mergedFromTx, mergedToTx, precompileMask, sourceHash, totalSteps, mergedBlockTable, func() (common.AccountID, []callTracePosting, bool, error) {
+	return buildCallTraceSegmentStream(dir, mergedFromBlk, mergedToBlk, mergedFromTx, mergedToTx, precompileMask, sourceHash, totalSteps, nil, encodedBlockTx, func() (common.AccountID, []callTracePosting, bool, error) {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return common.AccountID{}, nil, false, err

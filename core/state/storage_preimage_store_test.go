@@ -737,3 +737,69 @@ func TestStoragePreimageCapturedCommitReleaseWritesNothing(t *testing.T) {
 		t.Fatalf("CapturedCommit.Release leaked sp1- to disk: has=%v err=%v", has, err)
 	}
 }
+
+func TestStoragePreimageJournalSlabRevertAndReset(t *testing.T) {
+	s, disk, _ := newPreimageTestState(t, DatabaseConfig{RecordStoragePreimages: true})
+	addr := testAddr(74)
+	s.CreateAccount(addr, corepb.AccountType_Contract)
+
+	slotKeep := tcommon.Hash{31: 1}
+	slotNext := tcommon.Hash{31: 3}
+
+	s.SetState(addr, slotKeep, tcommon.Hash{31: 11})
+	snap := s.Snapshot()
+	// Exceed both the 128-entry slab chunk size and the 16-chunk retention cap (2048 entries).
+	const revertCount = 2100
+	for i := 0; i < revertCount; i++ {
+		var sl tcommon.Hash
+		sl[28] = 0xaa
+		sl[29] = byte(i >> 8)
+		sl[30] = byte(i)
+		sl[31] = 2
+		s.SetState(addr, sl, tcommon.Hash{31: byte(i%250 + 1)})
+	}
+	if s.StoragePreimageCount() != 1+revertCount {
+		t.Fatalf("pre-revert count = %d, want %d", s.StoragePreimageCount(), 1+revertCount)
+	}
+	s.RevertToSnapshot(snap)
+	if s.StoragePreimageCount() != 1 {
+		t.Fatalf("post-revert count = %d, want 1", s.StoragePreimageCount())
+	}
+
+	if _, err := s.Commit(); err != nil {
+		t.Fatalf("Commit block 1: %v", err)
+	}
+	physKeep := LegacyStorageRowKey(addr, slotKeep, nil)
+	if got, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, physKeep[:]); err != nil || !ok || got != slotKeep {
+		t.Fatalf("slotKeep preimage: got (%s, %v, %v), want %s", got.Hex(), ok, err, slotKeep.Hex())
+	}
+	var firstReverted tcommon.Hash
+	firstReverted[28] = 0xaa
+	firstReverted[31] = 2
+	physRev := LegacyStorageRowKey(addr, firstReverted, nil)
+	if _, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, physRev[:]); err != nil || ok {
+		t.Fatalf("reverted slot preimage leaked: ok=%v err=%v", ok, err)
+	}
+
+	// Verify slab chunk retention bound was enforced by journal.reset() during Commit,
+	// then reuse the SAME StateDB & journal across another block with nested revert.
+	if gotChunks := len(s.journal.storagePreimageChanges.chunks); gotChunks > journalSlabMaxRetained {
+		t.Fatalf("retained storagePreimageChanges chunks = %d, want <= %d", gotChunks, journalSlabMaxRetained)
+	}
+	s.SetState(addr, slotNext, tcommon.Hash{31: 22})
+	snap2 := s.Snapshot()
+	for i := 0; i < 150; i++ {
+		var sl tcommon.Hash
+		sl[28] = 0xbb
+		sl[30] = byte(i)
+		s.SetState(addr, sl, tcommon.Hash{31: byte(i%250 + 1)})
+	}
+	s.RevertToSnapshot(snap2)
+	if _, err := s.Commit(); err != nil {
+		t.Fatalf("Commit block 2 on reused journal: %v", err)
+	}
+	physNext := LegacyStorageRowKey(addr, slotNext, nil)
+	if got, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, physNext[:]); err != nil || !ok || got != slotNext {
+		t.Fatalf("slotNext preimage: got (%s, %v, %v), want %s", got.Hex(), ok, err, slotNext.Hex())
+	}
+}

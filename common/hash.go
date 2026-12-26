@@ -128,6 +128,7 @@ type keccakState interface {
 
 type pooledKeccak256 struct {
 	h   keccakState
+	in  [544]byte // 4x Keccak-256 rate (136B); staging input prevents interface Write from escaping caller buffers.
 	buf [HashLength]byte
 }
 
@@ -140,7 +141,11 @@ var legacyKeccak256Pool = sync.Pool{
 func Keccak256(data []byte) Hash {
 	p := legacyKeccak256Pool.Get().(*pooledKeccak256)
 	p.h.Reset()
-	_, _ = p.h.Write(data)
+	for len(data) > 0 {
+		n := copy(p.in[:], data)
+		_, _ = p.h.Write(p.in[:n])
+		data = data[n:]
+	}
 	_, _ = p.h.Read(p.buf[:])
 	result := Hash(p.buf)
 	legacyKeccak256Pool.Put(p)

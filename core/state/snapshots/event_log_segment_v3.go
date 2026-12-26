@@ -325,7 +325,7 @@ func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, di
 		return SegmentRef{}, nil, nil, err
 	}
 
-	blocks, addresses, topics, rowCount, err := scanEventLogV8Dictionaries(reader, fromBlock, toBlock)
+	blocks, addressCounts, topicCounts, rowCount, err := scanEventLogV8Dictionaries(reader, fromBlock, toBlock)
 	if err != nil {
 		return SegmentRef{}, nil, nil, err
 	}
@@ -333,33 +333,42 @@ func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, di
 	for i, block := range blocks {
 		blockIDs[block.number] = uint64(i)
 	}
-	addressKeys := make([]string, 0, len(addresses))
-	for key := range addresses {
-		addressKeys = append(addressKeys, key)
+	addressKeys := make([]string, 0, len(addressCounts))
+	for addr := range addressCounts {
+		addressKeys = append(addressKeys, string(addr[:]))
 	}
 	sort.Strings(addressKeys)
-	addressIDs := make(map[string]uint64, len(addressKeys))
+	addressIDByAddr := make(map[common.Address]uint64, len(addressKeys))
 	for i, key := range addressKeys {
-		addressIDs[key] = uint64(i)
+		var addr common.Address
+		copy(addr[:], key)
+		addressIDByAddr[addr] = uint64(i)
 	}
-	topicKeys := make([]string, 0, len(topics))
-	for key := range topics {
-		topicKeys = append(topicKeys, key)
+	topicKeys := make([]string, 0, len(topicCounts))
+	for tKey := range topicCounts {
+		topicKeys = append(topicKeys, string(tKey[:]))
 	}
 	sort.Strings(topicKeys)
-	seenHashes := make(map[string]struct{}, len(topicKeys))
+	topicPosIDByKey := make(map[eventLogTopicLookupKeyBytes]uint64, len(topicKeys))
+	seenHashes := make(map[common.Hash]struct{}, len(topicKeys))
 	topicValueKeys := make([]string, 0, len(topicKeys))
-	for _, key := range topicKeys {
-		hashKey := key[8:]
-		if _, ok := seenHashes[hashKey]; !ok {
-			seenHashes[hashKey] = struct{}{}
-			topicValueKeys = append(topicValueKeys, hashKey)
+	for i, key := range topicKeys {
+		var tKey eventLogTopicLookupKeyBytes
+		copy(tKey[:], key)
+		topicPosIDByKey[tKey] = uint64(i)
+		var topicHash common.Hash
+		copy(topicHash[:], tKey[8:])
+		if _, ok := seenHashes[topicHash]; !ok {
+			seenHashes[topicHash] = struct{}{}
+			topicValueKeys = append(topicValueKeys, key[8:])
 		}
 	}
 	sort.Strings(topicValueKeys)
-	topicIDs := make(map[string]uint64, len(topicValueKeys))
+	topicIDByHash := make(map[common.Hash]uint64, len(topicValueKeys))
 	for i, hashKey := range topicValueKeys {
-		topicIDs[hashKey] = uint64(i)
+		var topicHash common.Hash
+		copy(topicHash[:], hashKey)
+		topicIDByHash[topicHash] = uint64(i)
 	}
 
 	leafDir := filepath.Join(dir, filepath.Dir(ref.Path))
@@ -377,7 +386,7 @@ func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, di
 	}
 	defer func() { _ = payloadData.Close(); _ = os.Remove(payloadName) }()
 
-	rowFrames, payloadFrames, addressPostings, topicPostings, err := writeEventLogV8Frames(reader, fromBlock, toBlock, rowCount, blocks, blockIDs, addressIDs, topicIDs, addresses, topics, rowData, payloadData, workers)
+	rowFrames, payloadFrames, addressPostings, topicPostings, err := writeEventLogV8Frames(reader, fromBlock, toBlock, rowCount, blocks, blockIDs, addressKeys, topicKeys, addressIDByAddr, topicIDByHash, topicPosIDByKey, addressCounts, topicCounts, rowData, payloadData, workers)
 	if err != nil {
 		return SegmentRef{}, nil, nil, err
 	}
@@ -476,10 +485,19 @@ func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, di
 
 var testBeforeStandaloneEventLogCheckHook func(dir, relPath string) error
 
-func scanEventLogV8Dictionaries(reader rawdb.EventLogReader, fromBlock, toBlock uint64) ([]eventLogV3Block, map[string]uint64, map[string]uint64, uint64, error) {
+type eventLogTopicLookupKeyBytes [eventLogTopicLookupKeySize]byte
+
+func makeEventLogTopicLookupKeyBytes(position uint64, topic common.Hash) eventLogTopicLookupKeyBytes {
+	var key eventLogTopicLookupKeyBytes
+	binary.BigEndian.PutUint64(key[0:8], position)
+	copy(key[8:], topic[:])
+	return key
+}
+
+func scanEventLogV8Dictionaries(reader rawdb.EventLogReader, fromBlock, toBlock uint64) ([]eventLogV3Block, map[common.Address]uint64, map[eventLogTopicLookupKeyBytes]uint64, uint64, error) {
 	var blocks []eventLogV3Block
-	addresses := make(map[string]uint64)
-	topics := make(map[string]uint64)
+	addresses := make(map[common.Address]uint64)
+	topics := make(map[eventLogTopicLookupKeyBytes]uint64)
 	var count uint64
 	var prev EventLog
 	havePrev := false
@@ -502,11 +520,11 @@ func scanEventLogV8Dictionaries(reader rawdb.EventLogReader, fromBlock, toBlock 
 			blockSeen[row.BlockNum] = row.BlockHash
 			blocks = append(blocks, eventLogV3Block{number: row.BlockNum, hash: row.BlockHash})
 		}
-		addresses[string(row.Address[:])]++
+		addresses[row.Address]++
 		for position, rawTopic := range row.Log.GetTopics() {
 			var topic common.Hash
 			copy(topic[:], rawTopic)
-			topics[string(eventLogTopicLookupKey(uint64(position), topic))]++
+			topics[makeEventLogTopicLookupKeyBytes(uint64(position), topic)]++
 		}
 		prev, havePrev = row, true
 		count++
@@ -649,15 +667,28 @@ func (w *eventLogV3PayloadWriter) flushSerial(firstRow uint64) error {
 	return nil
 }
 
-func writeEventLogV8Frames(reader rawdb.EventLogReader, fromBlock, toBlock, wantRows uint64, blocks []eventLogV3Block, blockIDs map[uint64]uint64, addressIDs, topicIDs, addressCounts, topicCounts map[string]uint64, rowData, payloadData *os.File, workers int) ([]eventLogV3Frame, []eventLogV3Frame, map[string][]uint64, map[string][]uint64, error) {
+func writeEventLogV8Frames(
+	reader rawdb.EventLogReader,
+	fromBlock, toBlock, wantRows uint64,
+	blocks []eventLogV3Block,
+	blockIDs map[uint64]uint64,
+	addressKeys, topicKeys []string,
+	addressIDByAddr map[common.Address]uint64,
+	topicIDByHash map[common.Hash]uint64,
+	topicPosIDByKey map[eventLogTopicLookupKeyBytes]uint64,
+	addressCounts map[common.Address]uint64,
+	topicCounts map[eventLogTopicLookupKeyBytes]uint64,
+	rowData, payloadData *os.File,
+	workers int,
+) ([]eventLogV3Frame, []eventLogV3Frame, map[string][]uint64, map[string][]uint64, error) {
 	var rowFrames []eventLogV3Frame
 	rowBuf := make([]eventLogV3Row, 0, eventLogV8RowFrameRows)
 	var topicArena []uint64
 	var rowRawScratch, rowCompScratch []byte
 	payload := newEventLogV3PayloadWriterWithOptions(payloadData, workers, eventLogV8PayloadTarget, true)
 	defer payload.close()
-	addressPostings := make(map[string][]uint64, len(addressCounts))
-	topicPostings := make(map[string][]uint64, len(topicCounts))
+	addressPostingsSlice := make([][]uint64, len(addressKeys))
+	topicPostingsSlice := make([][]uint64, len(topicKeys))
 	var rowIndex uint64
 	flushRows := func() error {
 		if len(rowBuf) == 0 {
@@ -713,7 +744,7 @@ func writeEventLogV8Frames(reader rawdb.EventLogReader, fromBlock, toBlock, want
 		if blockID >= uint64(len(blocks)) || blocks[blockID].hash != row.BlockHash {
 			return false, fmt.Errorf("snapshots: V8 block dictionary changed at row %d (block=%d)", rowIndex, row.BlockNum)
 		}
-		addressID, ok := addressIDs[string(row.Address[:])]
+		addressID, ok := addressIDByAddr[row.Address]
 		if !ok {
 			return false, fmt.Errorf("snapshots: missing V8 address dictionary entry %x", row.Address)
 		}
@@ -727,34 +758,37 @@ func writeEventLogV8Frames(reader rawdb.EventLogReader, fromBlock, toBlock, want
 			topicArena = make([]uint64, 0, int(arenaRows)*min(len(rowTopics), 8))
 		}
 		topicStart := len(topicArena)
-		addressKey := string(eventLogAddressLookupKey(row.Address))
-		addressRows, seenAddress := addressPostings[addressKey]
-		if !seenAddress {
-			count := addressCounts[addressKey]
+		addressRows := addressPostingsSlice[addressID]
+		if addressRows == nil {
+			count := addressCounts[row.Address]
 			if count > math.MaxInt {
 				return false, errors.New("snapshots: V8 address posting count exceeds platform limits")
 			}
 			addressRows = make([]uint64, 0, int(count))
 		}
-		addressPostings[addressKey] = append(addressRows, rowIndex)
+		addressPostingsSlice[addressID] = append(addressRows, rowIndex)
 		for position, rawTopic := range rowTopics {
 			var topic common.Hash
 			copy(topic[:], rawTopic)
-			key := string(eventLogTopicLookupKey(uint64(position), topic))
-			topicID, ok := topicIDs[string(topic[:])]
+			topicID, ok := topicIDByHash[topic]
 			if !ok {
 				return false, fmt.Errorf("snapshots: missing V8 topic dictionary entry position=%d topic=%x", position, topic)
 			}
+			tKey := makeEventLogTopicLookupKeyBytes(uint64(position), topic)
+			topicPosID, ok := topicPosIDByKey[tKey]
+			if !ok {
+				return false, fmt.Errorf("snapshots: missing V8 topic lookup dictionary entry position=%d topic=%x", position, topic)
+			}
 			topicArena = append(topicArena, topicID)
-			topicRows, seenTopic := topicPostings[key]
-			if !seenTopic {
-				count := topicCounts[key]
+			topicRows := topicPostingsSlice[topicPosID]
+			if topicRows == nil {
+				count := topicCounts[tKey]
 				if count > math.MaxInt {
 					return false, errors.New("snapshots: V8 topic posting count exceeds platform limits")
 				}
 				topicRows = make([]uint64, 0, int(count))
 			}
-			topicPostings[key] = append(topicRows, rowIndex)
+			topicPostingsSlice[topicPosID] = append(topicRows, rowIndex)
 		}
 		rowBuf = append(rowBuf, eventLogV3Row{blockID: blockID, txIndex: row.TxIndex, logIndex: row.LogIndex, addressID: addressID, payloadFrame: frame, payloadOffset: offset, payloadLength: payloadLen, topicIDs: topicArena[topicStart:len(topicArena)]})
 		rowIndex++
@@ -779,6 +813,18 @@ func writeEventLogV8Frames(reader rawdb.EventLogReader, fromBlock, toBlock, want
 	}
 	if err := payload.drain(); err != nil {
 		return nil, nil, nil, nil, err
+	}
+	addressPostings := make(map[string][]uint64, len(addressKeys))
+	for i, key := range addressKeys {
+		if rows := addressPostingsSlice[i]; len(rows) > 0 {
+			addressPostings[key] = rows
+		}
+	}
+	topicPostings := make(map[string][]uint64, len(topicKeys))
+	for i, key := range topicKeys {
+		if rows := topicPostingsSlice[i]; len(rows) > 0 {
+			topicPostings[key] = rows
+		}
 	}
 	return rowFrames, payload.frames, addressPostings, topicPostings, nil
 }
@@ -1420,7 +1466,7 @@ func (s *EventLogSegment) insertEventLogV4TopicSlotLocked(blockIndex uint64, sla
 	}
 }
 
-func (s *EventLogSegment) prefetchEventLogV4TopicsForBatch(rows []eventLogV3Row) map[uint64][]byte {
+func (s *EventLogSegment) prefetchEventLogV4TopicsForBatch(rows []eventLogV3Row, scratch *eventLogV8BatchScratch) map[uint64][]byte {
 	if len(rows) <= eventLogV4TopicPrefetchMinRows || s.v3.topicCount == 0 || s.v3.topicBlockKeys == 0 {
 		return nil
 	}
@@ -1428,7 +1474,13 @@ func (s *EventLogSegment) prefetchEventLogV4TopicsForBatch(rows []eventLogV3Row)
 	if keySize <= 8 {
 		return nil
 	}
-	reqs := make([]eventLogV4TopicReq, 0, len(rows)*2)
+	if scratch == nil {
+		scratch = &eventLogV8BatchScratch{}
+	}
+	reqs := scratch.topicReqs[:0]
+	if cap(reqs) < len(rows)*2 {
+		reqs = make([]eventLogV4TopicReq, 0, len(rows)*2)
+	}
 	blockKeys := uint64(s.v3.topicBlockKeys)
 	for i := range rows {
 		for _, tid := range rows[i].topicIDs {
@@ -1436,6 +1488,11 @@ func (s *EventLogSegment) prefetchEventLogV4TopicsForBatch(rows []eventLogV3Row)
 				reqs = append(reqs, eventLogV4TopicReq{blockIndex: tid / blockKeys, topicID: tid})
 			}
 		}
+	}
+	if cap(reqs) <= 64<<10 {
+		scratch.topicReqs = reqs
+	} else {
+		scratch.topicReqs = nil
 	}
 	if len(reqs) <= eventLogV4TopicPrefetchMinRows {
 		return nil
@@ -1450,23 +1507,18 @@ func (s *EventLogSegment) prefetchEventLogV4TopicsForBatch(rows []eventLogV3Row)
 		parallelTopicPrefetchMinMisses = 16
 		parallelTopicPrefetchMaxWorker = 4
 	)
-	type topicBlockGroup struct {
-		blockIndex uint64
-		start, end int
-		hits       int
-		slab       []byte
-		count      uint32
-		keySize    uint32
-		cached     bool
+	clear(scratch.topicGroups)
+	groups := scratch.topicGroups[:0]
+	if wantCap := min(len(reqs), 512); cap(groups) < wantCap {
+		groups = make([]eventLogV4TopicBlockGroup, 0, wantCap)
 	}
-	groups := make([]topicBlockGroup, 0, min(len(reqs), 512))
 	for start := 0; start < len(reqs); {
 		blockIndex := reqs[start].blockIndex
 		end := start + 1
 		for end < len(reqs) && reqs[end].blockIndex == blockIndex {
 			end++
 		}
-		groups = append(groups, topicBlockGroup{
+		groups = append(groups, eventLogV4TopicBlockGroup{
 			blockIndex: blockIndex,
 			start:      start,
 			end:        end,
@@ -1474,8 +1526,16 @@ func (s *EventLogSegment) prefetchEventLogV4TopicsForBatch(rows []eventLogV3Row)
 		})
 		start = end
 	}
+	defer func() {
+		clear(groups)
+		if cap(groups) <= 16<<10 {
+			scratch.topicGroups = groups[:0]
+		} else {
+			scratch.topicGroups = nil
+		}
+	}()
 
-	var missIndices []int
+	missIndices := scratch.topicMissIndices[:0]
 	cacheHasRoom := false
 	s.cacheMu.Lock()
 	cacheHasRoom = len(s.v3.cacheTopicSlots) < eventLogV4TopicCacheBlocks
@@ -1492,9 +1552,24 @@ func (s *EventLogSegment) prefetchEventLogV4TopicsForBatch(rows []eventLogV3Row)
 		}
 	}
 	s.cacheMu.Unlock()
+	if cap(missIndices) <= 16<<10 {
+		scratch.topicMissIndices = missIndices
+	} else {
+		scratch.topicMissIndices = nil
+	}
 
-	keyBuf := make([]byte, 0, len(reqs)*keySize)
-	resolved := make(map[uint64][]byte, len(reqs))
+	keyBuf := scratch.topicKeyBuf[:0]
+	if cap(keyBuf) < len(reqs)*keySize {
+		keyBuf = make([]byte, 0, len(reqs)*keySize)
+	}
+	resolved := scratch.resolvedTopics
+	if resolved == nil {
+		resolved = make(map[uint64][]byte, len(reqs))
+		scratch.resolvedTopics = resolved
+		scratch.resolvedTopicsCapHint = len(reqs)
+	} else {
+		clear(resolved)
+	}
 	appendGroupKeys := func(dstBuf *[]byte, dstMap map[uint64][]byte, start, end int, slab []byte, count, gotKeySize uint32) {
 		prevID := ^uint64(0)
 		for i := start; i < end; i++ {
@@ -1520,15 +1595,14 @@ func (s *EventLogSegment) prefetchEventLogV4TopicsForBatch(rows []eventLogV3Row)
 		}
 	}
 	if len(missIndices) == 0 {
+		if cap(keyBuf) <= 4<<20 {
+			scratch.topicKeyBuf = keyBuf
+		} else {
+			scratch.topicKeyBuf = nil
+		}
 		return resolved
 	}
 
-	type topicCacheInsert struct {
-		blockIndex uint64
-		slab       []byte
-		count      uint32
-		keySize    uint32
-	}
 	workers := 1
 	if len(missIndices) >= parallelTopicPrefetchMinMisses {
 		workers = min(parallelTopicPrefetchMaxWorker, runtime.GOMAXPROCS(0))
@@ -1541,24 +1615,33 @@ func (s *EventLogSegment) prefetchEventLogV4TopicsForBatch(rows []eventLogV3Row)
 	}
 
 	if workers == 1 {
-		var storedScratch, decodedScratch, slabScratch []byte
-		var inserts []topicCacheInsert
+		clear(scratch.topicInserts)
+		inserts := scratch.topicInserts[:0]
 		for _, gi := range missIndices {
 			g := groups[gi]
-			slab, count, gotKeySize, err := s.readEventLogV4TopicBlockRaw(g.blockIndex, &storedScratch, &decodedScratch, &slabScratch)
+			slab, count, gotKeySize, err := s.readEventLogV4TopicBlockRaw(g.blockIndex, &scratch.topicStoredScratch, &scratch.topicDecodedScratch, &scratch.topicSlabScratch)
 			if err != nil {
 				continue
 			}
 			appendGroupKeys(&keyBuf, resolved, g.start, g.end, slab, count, gotKeySize)
 			if cacheHasRoom || g.hits >= 2 {
 				slabCopy := append([]byte(nil), slab[:int(count)*int(gotKeySize)]...)
-				inserts = append(inserts, topicCacheInsert{
+				inserts = append(inserts, eventLogV4TopicCacheInsert{
 					blockIndex: g.blockIndex,
 					slab:       slabCopy,
 					count:      count,
 					keySize:    gotKeySize,
 				})
 			}
+		}
+		if cap(scratch.topicStoredScratch) > 4<<20 {
+			scratch.topicStoredScratch = nil
+		}
+		if cap(scratch.topicDecodedScratch) > 4<<20 {
+			scratch.topicDecodedScratch = nil
+		}
+		if cap(scratch.topicSlabScratch) > 4<<20 {
+			scratch.topicSlabScratch = nil
 		}
 		if len(inserts) > 0 {
 			s.cacheMu.Lock()
@@ -1569,7 +1652,24 @@ func (s *EventLogSegment) prefetchEventLogV4TopicsForBatch(rows []eventLogV3Row)
 			}
 			s.cacheMu.Unlock()
 		}
+		clear(inserts)
+		if cap(inserts) <= 4096 {
+			scratch.topicInserts = inserts[:0]
+		} else {
+			scratch.topicInserts = nil
+		}
+		if cap(keyBuf) <= 4<<20 {
+			scratch.topicKeyBuf = keyBuf
+		} else {
+			scratch.topicKeyBuf = nil
+		}
 		return resolved
+	}
+
+	if cap(keyBuf) <= 4<<20 {
+		scratch.topicKeyBuf = keyBuf
+	} else {
+		scratch.topicKeyBuf = nil
 	}
 
 	type topicWorkerResult struct {
@@ -1579,7 +1679,7 @@ func (s *EventLogSegment) prefetchEventLogV4TopicsForBatch(rows []eventLogV3Row)
 			off    int
 			length int
 		}
-		inserts []topicCacheInsert
+		inserts []eventLogV4TopicCacheInsert
 	}
 	workerResults := make([]topicWorkerResult, workers)
 	var wg sync.WaitGroup
@@ -1621,7 +1721,7 @@ func (s *EventLogSegment) prefetchEventLogV4TopicsForBatch(rows []eventLogV3Row)
 				}
 				if cacheHasRoom || g.hits >= 2 {
 					slabCopy := append([]byte(nil), slab[:int(count)*ks]...)
-					res.inserts = append(res.inserts, topicCacheInsert{
+					res.inserts = append(res.inserts, eventLogV4TopicCacheInsert{
 						blockIndex: g.blockIndex,
 						slab:       slabCopy,
 						count:      count,
@@ -2245,9 +2345,35 @@ type eventLogV4PayloadVerifier struct {
 	loaded     bool
 	frameIndex uint64
 	frame      eventLogV3Frame
+	compBuf    []byte
+	decodedBuf []byte
 	decoded    []byte
 	nextOffset uint64
 	rows       uint64
+}
+
+func readEventLogPayloadInto(file io.ReaderAt, offset, length, maxEnd uint64, dst []byte) ([]byte, error) {
+	end, overflow := checkedAdd(offset, length)
+	if overflow || end > maxEnd {
+		return nil, fmt.Errorf("snapshots: event log payload [%d,%d] exceeds segment bound %d", offset, end, maxEnd)
+	}
+	if length > math.MaxInt {
+		return nil, fmt.Errorf("snapshots: event log payload length %d overflows int", length)
+	}
+	n := int(length)
+	var raw []byte
+	if cap(dst) >= n {
+		raw = dst[:n]
+	} else {
+		raw = make([]byte, n)
+	}
+	if _, err := file.ReadAt(raw, int64(offset)); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	return raw, nil
 }
 
 func (v *eventLogV4PayloadVerifier) verify(rowIndex uint64, row eventLogV3Row) error {
@@ -2255,6 +2381,10 @@ func (v *eventLogV4PayloadVerifier) verify(rowIndex uint64, row eventLogV3Row) e
 		if err := v.finishFrame(); err != nil {
 			return err
 		}
+		if cap(v.decodedBuf) > 4<<20 {
+			v.decodedBuf = nil
+		}
+		v.decoded = nil
 		expectedFrame := uint64(0)
 		if v.loaded {
 			expectedFrame = v.frameIndex + 1
@@ -2266,19 +2396,36 @@ func (v *eventLogV4PayloadVerifier) verify(rowIndex uint64, row eventLogV3Row) e
 		if err != nil {
 			return err
 		}
-		compressed, err := readEventLogPayloadAt(v.file, frame.dataOff, uint64(frame.dataLen), v.reader.header.payloadDataOffset+v.reader.header.payloadDataLength)
+		compressed, err := readEventLogPayloadInto(v.file, frame.dataOff, uint64(frame.dataLen), v.reader.header.payloadDataOffset+v.reader.header.payloadDataLength, v.compBuf)
 		if err != nil {
 			return err
+		}
+		if cap(compressed) <= 4<<20 {
+			v.compBuf = compressed
+		} else {
+			v.compBuf = nil
 		}
 		_, decoder, err := cbCodec()
 		if err != nil {
 			return err
 		}
-		decoded, err := decoder.DecodeAll(compressed, make([]byte, 0, int(frame.rawLen)))
+		rawLen := int(frame.rawLen)
+		if uint64(rawLen) != uint64(frame.rawLen) || rawLen < 0 {
+			return errors.New("snapshots: V8 payload frame raw length overflows int")
+		}
+		var decDst []byte
+		if rawLen > 0 {
+			if cap(v.decodedBuf) < rawLen {
+				v.decodedBuf = make([]byte, 0, rawLen)
+			}
+			// Enforce exact rawLen cap while preserving v.decodedBuf's full owning capacity.
+			decDst = v.decodedBuf[:0:rawLen]
+		}
+		decoded, err := decoder.DecodeAll(compressed, decDst)
 		if err != nil {
 			return err
 		}
-		if len(decoded) != int(frame.rawLen) || crc32.ChecksumIEEE(decoded) != frame.checksum {
+		if len(decoded) != rawLen || crc32.ChecksumIEEE(decoded) != frame.checksum {
 			return errors.New("snapshots: V8 payload frame content mismatch")
 		}
 		if frame.firstRow != rowIndex {
@@ -2297,12 +2444,8 @@ func (v *eventLogV4PayloadVerifier) verify(rowIndex uint64, row eventLogV3Row) e
 	if overflow || end > uint64(len(v.decoded)) {
 		return errors.New("snapshots: V8 payload slice outside frame")
 	}
-	var log corepb.TransactionInfo_Log
-	if err := decodeEventLogV8Payload(v.decoded[row.payloadOffset:end], &log); err != nil {
+	if err := validateEventLogV8Payload(v.decoded[row.payloadOffset:end]); err != nil {
 		return err
-	}
-	if len(log.GetAddress()) != 0 || len(log.GetTopics()) != 0 {
-		return errors.New("snapshots: V8 stripped payload contains address or topics")
 	}
 	v.nextOffset, v.rows = end, v.rows+1
 	return nil
