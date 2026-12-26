@@ -22,7 +22,7 @@ func dbOfflineHistoryCommand() *cli.Command {
 	return &cli.Command{
 		Name: "offline-history", Usage: "Plan or execute one bounded cold-history batch with the node stopped",
 		Description: "Default is read-only. --yes builds and verifies one cold history batch, then durably removes only covered hot changesets. Does not start a node, merge cold segments or compact SSTs. Keep automatic deployment stopped.",
-		Flags: []cli.Flag{dataDirFlag, snapshotDirFlag, testnetFlag, genesisFileFlag, snapshotForkConfigHashFlag,
+		Flags: []cli.Flag{dataDirFlag, historyStoreFlag, snapshotDirFlag, testnetFlag, genesisFileFlag, snapshotForkConfigHashFlag,
 			&cli.StringFlag{Name: "legacy-manifest-sha256", Usage: "Exact digest permitting a legacy unbound manifest only after genesis and every history segment boundary match the canonical database; does not relabel the manifest"},
 			&cli.Uint64Flag{Name: "hot-window", Value: params.HistoryColdDefaultPruneWindow, Usage: "Recent solidified blocks to retain in hot history"},
 			&cli.Uint64Flag{Name: "max-blocks", Value: 256, Usage: "Maximum blocks in this single batch (at most 5000)"},
@@ -64,6 +64,18 @@ func offlineHistoryWorkBudget(plan statepruning.OfflineHistoryPlan) (uint64, err
 	return n + plan.VerificationBytes + (1 << 30), nil
 }
 
+func isFlagSetInLineage(ctx *cli.Context, name string) bool {
+	if ctx == nil {
+		return false
+	}
+	for _, c := range ctx.Lineage() {
+		if c != nil && c.IsSet(name) {
+			return true
+		}
+	}
+	return false
+}
+
 func dbOfflineHistoryCmd(ctx *cli.Context) (retErr error) {
 	report := offlineHistoryReport{DryRun: !ctx.Bool("yes")}
 	var spacePath string
@@ -85,7 +97,7 @@ func dbOfflineHistoryCmd(ctx *cli.Context) (retErr error) {
 	if err := contextOrBackground(ctx).Err(); err != nil {
 		return err
 	}
-	if !ctx.IsSet("datadir") {
+	if !isFlagSetInLineage(ctx, "datadir") || strings.TrimSpace(ctx.String("datadir")) == "" {
 		return fmt.Errorf("--datadir is required")
 	}
 	inputMiB := ctx.Uint64("max-input-mib")
@@ -111,6 +123,10 @@ func dbOfflineHistoryCmd(ctx *cli.Context) (retErr error) {
 		tmp = dir
 	}
 	paths := []string{path, dir, tmp}
+	histPath := directHistoryPath(ctx, ctx.String("datadir"))
+	if _, statErr := os.Stat(histPath); statErr == nil {
+		paths = append(paths, histPath)
+	}
 	for _, p := range paths {
 		info, err := os.Stat(p)
 		if err != nil {
@@ -132,6 +148,14 @@ func dbOfflineHistoryCmd(ctx *cli.Context) (retErr error) {
 	db, err := rawdb.NewPebbleDBReadOnly(path, 64, 128)
 	if err != nil {
 		return err
+	}
+	if _, statErr := os.Stat(histPath); statErr == nil {
+		hdb, hErr := rawdb.NewDirectHistoryPebbleDB(histPath, 64, 128, true)
+		if hErr != nil {
+			_ = db.Close()
+			return hErr
+		}
+		db = rawdb.NewDirectHistoryStore(db, hdb)
 	}
 	defer func() {
 		if db != nil {
@@ -206,7 +230,12 @@ func dbOfflineHistoryCmd(ctx *cli.Context) (retErr error) {
 		if err := offlineHistoryCheckWAL(path); err != nil {
 			return err
 		}
-		writable, writableErr := offlineHistoryReopenWritable(contextOrBackground(ctx), db, path)
+		if _, statErr := os.Stat(histPath); statErr == nil {
+			if err := offlineHistoryCheckWAL(histPath); err != nil {
+				return err
+			}
+		}
+		writable, writableErr := offlineHistoryReopenWritableWithHistory(contextOrBackground(ctx), db, path, histPath)
 		if writableErr != nil {
 			return writableErr
 		}
@@ -244,6 +273,17 @@ func dbOfflineHistoryCmd(ctx *cli.Context) (retErr error) {
 		report.Result = &result
 		err = errors.Join(passErr, db.Close())
 		check, openErr := rawdb.NewPebbleDBReadOnly(path, 64, 128)
+		if openErr == nil {
+			if _, statErr := os.Stat(histPath); statErr == nil {
+				hcheck, hErr := rawdb.NewDirectHistoryPebbleDB(histPath, 64, 128, true)
+				if hErr != nil {
+					_ = check.Close()
+					openErr = hErr
+				} else {
+					check = rawdb.NewDirectHistoryStore(check, hcheck)
+				}
+			}
+		}
 		err = errors.Join(err, openErr)
 		if openErr == nil {
 			after, checkErr := readOfflineChainBoundary(check)
@@ -256,6 +296,22 @@ func dbOfflineHistoryCmd(ctx *cli.Context) (retErr error) {
 		}
 	}
 	return err
+}
+
+func offlineHistoryReopenWritableWithHistory(ctx context.Context, current ethdb.KeyValueStore, path, histPath string) (ethdb.KeyValueStore, error) {
+	next, err := offlineHistoryReopenWritable(ctx, current, path)
+	if err != nil {
+		return nil, err
+	}
+	if _, statErr := os.Stat(histPath); statErr == nil {
+		hdb, hErr := rawdb.NewDirectHistoryPebbleDB(histPath, 64, 128, false)
+		if hErr != nil {
+			_ = next.Close()
+			return nil, hErr
+		}
+		return rawdb.NewDirectHistoryStore(next, hdb), nil
+	}
+	return next, nil
 }
 
 // Preserve the caller's owned handle on failure. rawdb wraps Pebble's nil

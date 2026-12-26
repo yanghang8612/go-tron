@@ -72,6 +72,9 @@ type freezerStore struct {
 
 var _ interface {
 	AncientNoCopy(string, uint64) ([]byte, error)
+	TransactionIndexTail() uint64
+	HasPendingV2ExpiryCleanup() bool
+	HasUnresolvedV2Publication() bool
 	CompactTransactionIndexTailContext(context.Context) (bool, error)
 	CompactTransactionIndexTailWithStatsContext(context.Context) (rawdbfreezer.TransactionIndexCompactStats, error)
 	HasBoundedTransactionIndexCompaction(uint64) bool
@@ -145,6 +148,18 @@ func (s *freezerStore) AncientDatadir() (string, error) {
 
 func (s *freezerStore) TransactionIndexCoverage() uint64 {
 	return s.f.TransactionIndexCoverage()
+}
+
+func (s *freezerStore) TransactionIndexTail() uint64 {
+	return s.f.TransactionIndexTail()
+}
+
+func (s *freezerStore) HasPendingV2ExpiryCleanup() bool {
+	return s.f.HasPendingV2ExpiryCleanup()
+}
+
+func (s *freezerStore) HasUnresolvedV2Publication() bool {
+	return s.f.HasUnresolvedV2Publication()
 }
 
 func (s *freezerStore) PublishTransactionIndexRun(result rawdbfreezer.TransactionIndexBuildResult) error {

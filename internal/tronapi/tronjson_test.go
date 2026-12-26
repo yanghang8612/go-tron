@@ -13,6 +13,7 @@ import (
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
+	apipb "github.com/tronprotocol/go-tron/proto/api"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"google.golang.org/protobuf/proto"
@@ -831,5 +832,31 @@ func BenchmarkMergeOrderedProposalMap(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestTransactionExtentionLogAddressVisibleDoesNotPrepend0x41(t *testing.T) {
+	rawLogAddr20 := bytes.Repeat([]byte{0x22}, 20)
+	txExt := &apipb.TransactionExtention{
+		Result: &apipb.Return{Result: true},
+		Logs: []*corepb.TransactionInfo_Log{{
+			Address: rawLogAddr20,
+		}},
+	}
+	extBytes, err := (tronJSON{visible: true}).marshal(txExt)
+	if err != nil {
+		t.Fatalf("marshal TransactionExtention: %v", err)
+	}
+	var extMap map[string]any
+	if err := json.Unmarshal(extBytes, &extMap); err != nil {
+		t.Fatalf("unmarshal TransactionExtention JSON: %v", err)
+	}
+	extLogAddr := extMap["logs"].([]any)[0].(map[string]any)["address"].(string)
+	wantRaw20B58, _ := encodeJavaBase58Check(rawLogAddr20)
+	var prefixed41 common.Address
+	prefixed41[0] = common.AddressPrefixMainnet
+	copy(prefixed41[1:], rawLogAddr20)
+	if extLogAddr != wantRaw20B58 || extLogAddr == crypto.AddressToBase58(prefixed41) {
+		t.Fatalf("TransactionExtention visible=true log address = %q, want raw-20B Base58 %q", extLogAddr, wantRaw20B58)
 	}
 }

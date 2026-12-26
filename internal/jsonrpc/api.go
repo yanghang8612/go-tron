@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -178,6 +179,83 @@ func parseBlockTag(s string) (uint64, blockTagKind, error) {
 	return n, blockTagNumber, nil
 }
 
+type strictSolidifiedBackend interface {
+	SolidifiedBlockNumStrict() (uint64, error)
+}
+
+func asStrictSolidifiedBackend(backend Backend) strictSolidifiedBackend {
+	sb, _ := backend.(strictSolidifiedBackend)
+	return sb
+}
+
+type reorgEpochBackend interface {
+	ReorgEpoch() uint64
+}
+
+func asReorgEpochBackend(backend Backend) reorgEpochBackend {
+	rb, _ := backend.(reorgEpochBackend)
+	return rb
+}
+
+func solidifiedBlockNumStrict(backend Backend) (uint64, error) {
+	if backend == nil {
+		return 0, &invalidParamsError{message: "backend unavailable"}
+	}
+	if sb, ok := backend.(strictSolidifiedBackend); ok {
+		num, err := sb.SolidifiedBlockNumStrict()
+		if err != nil {
+			return 0, &internalRPCError{message: err.Error()}
+		}
+		return num, nil
+	}
+	return backend.SolidifiedBlockNum(), nil
+}
+
+func wrapBlockTagError(prefix string, err error) error {
+	var intErr *internalRPCError
+	if errors.As(err, &intErr) {
+		return intErr
+	}
+	return &invalidParamsError{message: fmt.Sprintf("%s%v", prefix, err)}
+}
+
+func resolveBlockTagStrict(tag string, latestBlockNum func() uint64, solidifiedBlockNum func() (uint64, error)) (uint64, bool, error) {
+	num, kind, err := parseBlockTag(tag)
+	if err != nil {
+		return 0, false, err
+	}
+	switch kind {
+	case blockTagLatest:
+		if latestBlockNum != nil {
+			return latestBlockNum(), true, nil
+		}
+		return 0, true, nil
+	case blockTagFinalized:
+		if solidifiedBlockNum == nil {
+			return 0, false, &invalidParamsError{message: fmt.Sprintf("invalid block number %q", tag)}
+		}
+		solid, err := solidifiedBlockNum()
+		if err != nil {
+			return 0, false, err
+		}
+		return solid, false, nil
+	default:
+		return num, false, nil
+	}
+}
+
+// resolveBlockTagForBackend resolves a block tag string using SolidifiedBlockNumStrict
+// for "finalized" when supported so DB/storage errors fail closed instead of
+// silently serving Genesis block #0.
+func resolveBlockTagForBackend(tag string, backend Backend) (uint64, bool, error) {
+	if backend == nil {
+		return resolveBlockTagStrict(tag, nil, nil)
+	}
+	return resolveBlockTagStrict(tag, backend.BlockNumber, func() (uint64, error) {
+		return solidifiedBlockNumStrict(backend)
+	})
+}
+
 // resolveBlockTag resolves a block tag string to (blockNum, isLatest, err).
 // When solidifiedBlockNum is nil, "finalized" is rejected.
 func resolveBlockTag(tag string, latestBlockNum, solidifiedBlockNum func() uint64) (uint64, bool, error) {
@@ -235,9 +313,9 @@ func blockByNumberOrHash(backend Backend, blockParam string) (*types.Block, erro
 		}
 		return block, nil
 	}
-	num, _, err := resolveBlockTag(blockParam, backend.BlockNumber, backend.SolidifiedBlockNum)
+	num, _, err := resolveBlockTagForBackend(blockParam, backend)
 	if err != nil {
-		return nil, &invalidParamsError{message: fmt.Sprintf("invalid params: %v", err)}
+		return nil, wrapBlockTagError("invalid params: ", err)
 	}
 	block, err := backend.GetBlockByNumber(num)
 	if err != nil {
@@ -450,9 +528,93 @@ func verifyBlockStillCanonical(backend Backend, block *types.Block) error {
 	return nil
 }
 
+// rpcTransactionAmount mirrors java-tron JsonRpcApiUtil.getTransactionAmount
+// (JsonRpcApiUtil.java:256-380) across non-Transfer/non-TVM TRON contract types.
+func rpcTransactionAmount(c *corepb.Transaction_Contract, info *corepb.TransactionInfo) int64 {
+	if c == nil || c.Parameter == nil {
+		return 0
+	}
+	switch c.Type {
+	case corepb.Transaction_Contract_VoteWitnessContract:
+		var msg contractpb.VoteWitnessContract
+		if c.Parameter.UnmarshalTo(&msg) == nil {
+			var total int64
+			for _, v := range msg.Votes {
+				if v != nil {
+					total += v.VoteCount
+				}
+			}
+			return total
+		}
+	case corepb.Transaction_Contract_WitnessCreateContract:
+		return 9_999_000_000
+	case corepb.Transaction_Contract_AssetIssueContract,
+		corepb.Transaction_Contract_ExchangeCreateContract:
+		return 1_024_000_000
+	case corepb.Transaction_Contract_FreezeBalanceContract:
+		var msg contractpb.FreezeBalanceContract
+		if c.Parameter.UnmarshalTo(&msg) == nil {
+			return msg.FrozenBalance
+		}
+	case corepb.Transaction_Contract_ExchangeInjectContract:
+		var msg contractpb.ExchangeInjectContract
+		if c.Parameter.UnmarshalTo(&msg) == nil {
+			return msg.Quant
+		}
+	case corepb.Transaction_Contract_ExchangeWithdrawContract:
+		var msg contractpb.ExchangeWithdrawContract
+		if c.Parameter.UnmarshalTo(&msg) == nil {
+			return msg.Quant
+		}
+	case corepb.Transaction_Contract_ExchangeTransactionContract:
+		var msg contractpb.ExchangeTransactionContract
+		if c.Parameter.UnmarshalTo(&msg) == nil {
+			return msg.Quant
+		}
+	case corepb.Transaction_Contract_AccountPermissionUpdateContract:
+		return 100_000_000
+	case corepb.Transaction_Contract_ShieldedTransferContract:
+		var msg contractpb.ShieldedTransferContract
+		if c.Parameter.UnmarshalTo(&msg) == nil {
+			if msg.FromAmount > 0 {
+				return msg.FromAmount
+			}
+			if msg.ToAmount > 0 {
+				return msg.ToAmount
+			}
+		}
+	case corepb.Transaction_Contract_UnfreezeBalanceContract,
+		corepb.Transaction_Contract_UnfreezeBalanceV2Contract:
+		if info != nil {
+			return info.GetUnfreezeAmount()
+		}
+	case corepb.Transaction_Contract_WithdrawBalanceContract:
+		if info != nil {
+			return info.GetWithdrawAmount()
+		}
+	case corepb.Transaction_Contract_WithdrawExpireUnfreezeContract:
+		if info != nil {
+			return info.GetWithdrawExpireAmount()
+		}
+	case corepb.Transaction_Contract_CancelAllUnfreezeV2Contract:
+		if info != nil {
+			var sum int64
+			for _, v := range info.GetCancelUnfreezeV2Amount() {
+				sum += v
+			}
+			return sum
+		}
+	}
+	return 0
+}
+
 // txToRPCWithPrecomputed converts a TRON transaction proto to Ethereum JSON
 // using pre-formatted block metadata and Java-compatible gas/gasPrice/v/r/s.
 func txToRPCWithPrecomputed(tx *corepb.Transaction, hash common.Hash, blockHashHex, blockNumHex string, index int, energyUsed int64, gasPriceHex string) rpcTransaction {
+	return txToRPCWithPrecomputedInfo(tx, hash, blockHashHex, blockNumHex, index, energyUsed, gasPriceHex, nil)
+}
+
+func txToRPCWithPrecomputedInfo(tx *corepb.Transaction, hash common.Hash, blockHashHex, blockNumHex string, index int, energyUsed int64, gasPriceHex string, info *corepb.TransactionInfo) rpcTransaction {
 	from := zeroAddressHex
 	toStr := zeroAddressHex
 	hasTo := true
@@ -490,6 +652,32 @@ func txToRPCWithPrecomputed(tx *corepb.Transaction, hash common.Hash, blockHashH
 					value = hexUint64(uint64(msg.Amount))
 				}
 			}
+		case corepb.Transaction_Contract_TransferAssetContract:
+			var msg contractpb.TransferAssetContract
+			if c.Parameter.UnmarshalTo(&msg) == nil {
+				from = hex20(msg.OwnerAddress)
+				toStr = hex20(msg.ToAddress)
+				if msg.Amount != 0 {
+					value = hexUint64(uint64(msg.Amount))
+				}
+			}
+		default:
+			txObj := types.NewTransactionFromPB(tx)
+			if ownerBytes, _, err := txObj.ContractOwnerAddress(); err == nil && len(ownerBytes) > 0 {
+				from = hex20(ownerBytes)
+			}
+			if toBytes := receiptRecipient(txObj); len(toBytes) > 0 {
+				toStr = hex20(toBytes)
+				hasTo = true
+			} else {
+				hasTo = false
+			}
+			if amt := rpcTransactionAmount(c, info); amt > 0 {
+				value = hexUint64(uint64(amt))
+			}
+		}
+		if blockNumHex == "0x0" {
+			from = zeroAddressHex
 		}
 	}
 
@@ -530,9 +718,13 @@ func txToRPC(tx *corepb.Transaction, hash common.Hash, block *types.Block, index
 }
 
 func txToRPCWithBackend(backend Backend, tx *corepb.Transaction, hash common.Hash, block *types.Block, index int) (*rpcTransaction, error) {
-	var energyUsed int64
+	var (
+		energyUsed int64
+		info       *corepb.TransactionInfo
+	)
 	if backend != nil && block != nil && block.Number() > 0 {
-		info, err := backend.GetTransactionInfo(hash)
+		var err error
+		info, err = backend.GetTransactionInfo(hash)
 		if err != nil {
 			return nil, err
 		}
@@ -556,7 +748,11 @@ func txToRPCWithBackend(backend Backend, tx *corepb.Transaction, hash common.Has
 		}
 	}
 	price := blockEnergyFee(backend, block)
-	return txToRPC(tx, hash, block, index, energyUsed, price), nil
+	if price < 0 {
+		price = 0
+	}
+	out := txToRPCWithPrecomputedInfo(tx, hash, hexHash(block.Hash()), hexUint64(block.Number()), index, energyUsed, hexUint64(uint64(price)), info)
+	return &out, nil
 }
 
 func transactionByBlockIndexWithBackend(backend Backend, block *types.Block, index uint64) (interface{}, error) {
@@ -605,10 +801,14 @@ func blockReceiptsToRPC(backend Backend, block *types.Block) (interface{}, error
 			return nil, fmt.Errorf("block %d transaction info %d is nil", block.Number(), i)
 		}
 		hash := tx.Hash()
-		if err := validateTransactionInfoBlockNumber(block.Number(), infos[i], fmt.Sprintf("block %d transaction %d", block.Number(), i)); err != nil {
+		ctx := fmt.Sprintf("block %d transaction %d", block.Number(), i)
+		if err := validateTransactionInfoBlockNumber(block.Number(), infos[i], ctx); err != nil {
 			return nil, err
 		}
-		if err := validateTransactionInfoID(hash, infos[i], fmt.Sprintf("block %d transaction %d", block.Number(), i)); err != nil {
+		if err := validateTransactionInfoID(hash, infos[i], ctx); err != nil {
+			return nil, err
+		}
+		if err := validateTransactionInfoTimestamp(block, infos[i], ctx); err != nil {
 			return nil, err
 		}
 		out = append(out, receiptToRPCWithPrecomputed(hash, tx, infos[i], blockHashHex, blockNumHex, blockTsHex, i, progress, priceHex))
@@ -879,12 +1079,18 @@ func blockToRPCWithInfo(b *types.Block, fullTx bool, infos []*corepb.Transaction
 		for i, tx := range txs {
 			txPB := tx.Proto()
 			gasLimitInBlock += txPB.GetRawData().GetFeeLimit()
-			var energyUsed int64
-			if i < len(infos) && infos[i] != nil && infos[i].Receipt != nil && infos[i].Receipt.EnergyUsageTotal > 0 {
-				energyUsed = infos[i].Receipt.EnergyUsageTotal
-				gasUsedInBlock += uint64(energyUsed)
+			var (
+				energyUsed int64
+				txInfo     *corepb.TransactionInfo
+			)
+			if i < len(infos) && infos[i] != nil {
+				txInfo = infos[i]
+				if txInfo.Receipt != nil && txInfo.Receipt.EnergyUsageTotal > 0 {
+					energyUsed = txInfo.Receipt.EnergyUsageTotal
+					gasUsedInBlock += uint64(energyUsed)
+				}
 			}
-			list[i] = txToRPCWithPrecomputed(txPB, tx.Hash(), blockHashHex, blockNumHex, i, energyUsed, gasPriceHex)
+			list[i] = txToRPCWithPrecomputedInfo(txPB, tx.Hash(), blockHashHex, blockNumHex, i, energyUsed, gasPriceHex, txInfo)
 		}
 		transactions = list
 	} else {

@@ -60,6 +60,7 @@ func marshalTronJSON(msg proto.Message) ([]byte, error) {
 type tronJSON struct {
 	int64AsString bool
 	visible       bool
+	inTxExtention bool
 	anyDepth      int
 	anyUnpacks    *int
 }
@@ -72,6 +73,9 @@ func (opts tronJSON) marshalMessage(msg protoreflect.Message) map[string]any {
 	if opts.anyUnpacks == nil {
 		n := 0
 		opts.anyUnpacks = &n
+	}
+	if msg.Descriptor().FullName() == "protocol.TransactionExtention" {
+		opts.inTxExtention = true
 	}
 	result := make(map[string]any)
 	fields := msg.Descriptor().Fields()
@@ -158,6 +162,11 @@ func (opts tronJSON) marshalSingular(fd protoreflect.FieldDescriptor, val protor
 				return string(b)
 			}
 			if fd.FullName() == "protocol.TransactionInfo.Log.address" && len(b) > 0 && len(b) <= 20 {
+				if opts.inTxExtention {
+					if encoded, ok := encodeJavaBase58Check(b); ok {
+						return encoded
+					}
+				}
 				var addr common.Address
 				addr[0] = common.AddressPrefixMainnet
 				copy(addr[common.AddressLength-len(b):], b)

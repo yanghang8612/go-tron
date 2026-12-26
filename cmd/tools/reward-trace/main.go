@@ -36,6 +36,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/common/log"
 	chainfreezer "github.com/tronprotocol/go-tron/core/freezer"
@@ -100,9 +101,19 @@ func main() {
 	// All storage handles are opened read-only. Operational use of the historical
 	// export mode still stops gtron first: snapshot manifests and referenced files
 	// can otherwise change between separate cold reads.
-	db, err := pebbledb.New(dbPath, 256, 500, "", true, pebbledb.DefaultOptions())
+	hotPebble, err := pebbledb.New(dbPath, 256, 500, "", true, pebbledb.DefaultOptions())
 	if err != nil {
 		log.Crit("open pebble (read-only)", "err", err)
+	}
+	var db ethdb.KeyValueStore = hotPebble
+	histPath := filepath.Join(*datadir, "gtron", "history")
+	if info, statErr := os.Stat(histPath); statErr == nil && info.IsDir() {
+		histPebble, hErr := rawdb.NewDirectHistoryPebbleDB(histPath, 128, 256, true)
+		if hErr != nil {
+			_ = hotPebble.Close()
+			log.Crit("open history pebble (read-only)", "path", histPath, "err", hErr)
+		}
+		db = rawdb.NewDirectHistoryStore(hotPebble, histPebble)
 	}
 	defer db.Close()
 	var ancient rawdb.AncientReader = rawdb.NoopAncient{}
@@ -128,6 +139,7 @@ func main() {
 	if err != nil {
 		log.Crit("open state snapshots", "path", snapshotPath, "err", err)
 	}
+	defer func() { _ = snapshotManager.Close() }()
 	ancient = rawdb.NewFallbackAncientReader(ancient, snapshotManager)
 	chaindb := rawdb.NewChainDB(db, ancient)
 	attachRewardTraceColdReaders(chaindb, snapshotManager)

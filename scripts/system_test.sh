@@ -730,9 +730,9 @@ RESULT=$(http_post $SR_HTTP "/wallet/gettransactionfrompending" \
     '{"value":"0000000000000000000000000000000000000000000000000000000000000000"}')
 check "gettransactionfrompending returns Error for unknown txid" "$RESULT" '"Error"'
 
-# 9.8 gettransactionlistfrompending — pool should be empty between blocks
+# 9.8 gettransactionlistfrompending — TransactionIdList ({} when empty, {"txId":[...]} when populated)
 RESULT=$(http_post $SR_HTTP "/wallet/gettransactionlistfrompending" '{}')
-check "gettransactionlistfrompending returns transaction key" "$RESULT" '"transaction"'
+check "gettransactionlistfrompending returns TransactionIdList JSON object" "$RESULT" '^(\{\}|\{"txId":\[)'
 
 # 9.9 listnodes — SR should see at least 0 nodes (relay node connects to SR)
 RESULT=$(http_get $SR_HTTP "/wallet/listnodes")

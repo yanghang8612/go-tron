@@ -176,6 +176,82 @@ func checkedDir(path string) (string, error) {
 	return path, nil
 }
 
+func openHotWithOptionalDirectHistoryReadOnly(hotPath string) (ethdb.KeyValueStore, error) {
+	hotDB, err := rawdb.NewPebbleDBReadOnly(hotPath, 64, 128)
+	if err != nil {
+		return nil, err
+	}
+	marked, err := rawdb.DirectHistoryLayoutInitialized(hotDB)
+	if err != nil {
+		_ = hotDB.Close()
+		return nil, err
+	}
+	if !marked {
+		return hotDB, nil
+	}
+	histPath := filepath.Join(filepath.Dir(hotPath), "history")
+	histDB, err := rawdb.NewDirectHistoryPebbleDB(histPath, 16, 64, true)
+	if err != nil {
+		_ = hotDB.Close()
+		return nil, fmt.Errorf("open split direct-history store %q: %w", histPath, err)
+	}
+	return rawdb.NewDirectHistoryStore(hotDB, histDB), nil
+}
+
+func openHotWithOptionalDirectHistoryWritable(hotPath string, cache, handles int, opts rawdb.PebbleOptions) (ethdb.KeyValueStore, error) {
+	hotDB, err := rawdb.NewPebbleDBWithOptions(hotPath, cache, handles, opts)
+	if err != nil {
+		return nil, err
+	}
+	marked, err := rawdb.DirectHistoryLayoutInitialized(hotDB)
+	if err != nil {
+		_ = hotDB.Close()
+		return nil, err
+	}
+	if !marked {
+		return hotDB, nil
+	}
+	histPath := filepath.Join(filepath.Dir(hotPath), "history")
+	histDB, err := rawdb.NewDirectHistoryPebbleDB(histPath, max(16, cache/4), max(64, handles/2), false)
+	if err != nil {
+		_ = hotDB.Close()
+		return nil, fmt.Errorf("open writable split direct-history store %q: %w", histPath, err)
+	}
+	return rawdb.NewDirectHistoryStore(hotDB, histDB), nil
+}
+
+type splitReadOnlyKVOverlay struct {
+	hot     ethdb.KeyValueReader
+	history ethdb.KeyValueReader
+}
+
+func (s splitReadOnlyKVOverlay) Has(key []byte) (bool, error) {
+	if rawdb.IsDirectHistoryKey(key) {
+		return s.history.Has(key)
+	}
+	return s.hot.Has(key)
+}
+
+func (s splitReadOnlyKVOverlay) Get(key []byte) ([]byte, error) {
+	if rawdb.IsDirectHistoryKey(key) {
+		return s.history.Get(key)
+	}
+	return s.hot.Get(key)
+}
+
+func openMaintenanceBoundaryReader(m *pebbledb.MaintenanceDB, hotPath string) (ethdb.KeyValueReader, func() error, error) {
+	marked, err := rawdb.DirectHistoryLayoutInitialized(m)
+	if err != nil || !marked {
+		return m, func() error { return nil }, err
+	}
+	histPath := filepath.Join(filepath.Dir(hotPath), "history")
+	histDB, err := rawdb.NewPebbleDBReadOnly(histPath, 16, 64)
+	if err != nil {
+		return nil, func() error { return nil }, fmt.Errorf("open split direct-history store %q: %w", histPath, err)
+	}
+	return splitReadOnlyKVOverlay{hot: m, history: histDB}, histDB.Close, nil
+}
+
 func readGuard(db ethdb.KeyValueReader) (g guard, err error) {
 	h, present, err := rawdb.ReadHeadBlockHashStrict(db)
 	if err != nil {
@@ -280,7 +356,7 @@ func readStatusRange(hotInput, stageInput string, routes, full bool, inspectRang
 		}
 		out.StagePebble = &stats
 	}
-	hotDB, err := rawdb.NewPebbleDBReadOnly(hot, 64, 128)
+	hotDB, err := openHotWithOptionalDirectHistoryReadOnly(hot)
 	if err != nil {
 		return out, err
 	}

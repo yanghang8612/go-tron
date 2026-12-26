@@ -59,13 +59,13 @@ type JavaTronVersion struct {
 // chainbase/.../AccountCapsule.java getFrozenList / getFrozenBalanceForEnergy
 // / getFrozenV2List.
 type Account struct {
-	Balance                  int64            `json:"balance"`
-	Type                     string           `json:"type,omitempty"`
-	FrozenBandwidth          []FrozenEntry    `json:"frozenBandwidth,omitempty"`
-	FrozenEnergy             *FrozenEntry     `json:"frozenEnergy,omitempty"`
-	DelegatedFrozenBandwidth int64            `json:"delegatedFrozenBandwidth,omitempty"`
-	DelegatedFrozenEnergy    int64            `json:"delegatedFrozenEnergy,omitempty"`
-	FrozenV2                 []FrozenV2Entry  `json:"frozenV2,omitempty"`
+	Balance                  int64           `json:"balance"`
+	Type                     string          `json:"type,omitempty"`
+	FrozenBandwidth          []FrozenEntry   `json:"frozenBandwidth,omitempty"`
+	FrozenEnergy             *FrozenEntry    `json:"frozenEnergy,omitempty"`
+	DelegatedFrozenBandwidth int64           `json:"delegatedFrozenBandwidth,omitempty"`
+	DelegatedFrozenEnergy    int64           `json:"delegatedFrozenEnergy,omitempty"`
+	FrozenV2                 []FrozenV2Entry `json:"frozenV2,omitempty"`
 }
 
 // FrozenEntry is one V1 frozen entry: an amount of SUN with an expire time
@@ -196,11 +196,26 @@ func defaultPath(name string) (string, error) {
 	if name == "" || filepath.Base(name) != name {
 		return "", errors.New("invalid fixture name")
 	}
-	_, thisFile, _, ok := runtime.Caller(0)
-	if !ok {
-		return "", errors.New("cannot resolve package source path")
+	if _, thisFile, _, ok := runtime.Caller(0); ok && filepath.IsAbs(thisFile) {
+		// thisFile = .../go-tron/internal/testutil/fixture/fixture.go
+		root := filepath.Join(filepath.Dir(thisFile), "..", "..", "..")
+		return filepath.Join(root, "test", "fixtures", name, "fixture.json"), nil
 	}
-	// thisFile = .../go-tron/internal/testutil/fixture/fixture.go
-	root := filepath.Join(filepath.Dir(thisFile), "..", "..", "..")
-	return filepath.Join(root, "test", "fixtures", name, "fixture.json"), nil
+	// Under `go test -trimpath`, runtime.Caller(0) returns a module-relative
+	// path; walk upward from the working directory until go.mod is found.
+	dir, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve working directory: %w", err)
+	}
+	for {
+		if _, statErr := os.Stat(filepath.Join(dir, "go.mod")); statErr == nil {
+			return filepath.Join(dir, "test", "fixtures", name, "fixture.json"), nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return "", errors.New("cannot resolve repository root for fixtures")
 }

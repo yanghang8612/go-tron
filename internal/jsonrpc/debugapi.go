@@ -144,7 +144,7 @@ func resolveBlockSelector(backend Backend, block *blockNumberOrHashArg) (uint64,
 		}
 		return blk.Number(), false, nil
 	}
-	return resolveBlockTag(block.tag, backend.BlockNumber, backend.SolidifiedBlockNum)
+	return resolveBlockTagForBackend(block.tag, backend)
 }
 
 // verifyCanonicalBlockHashSelector re-checks after a height-indexed archive
@@ -193,7 +193,10 @@ func (d *DebugAPI) resolveTraceBlock(block *blockNumberOrHashArg) (*uint64, erro
 	case blockTagLatest:
 		return nil, nil
 	case blockTagFinalized:
-		solid := d.backend.SolidifiedBlockNum()
+		solid, err := solidifiedBlockNumStrict(d.backend)
+		if err != nil {
+			return nil, err
+		}
 		return &solid, nil
 	default:
 		return &num, nil

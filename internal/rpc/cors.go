@@ -176,7 +176,15 @@ func normalizeCORSOrigin(raw string) (string, bool) {
 		if err != nil || u.Scheme == "" || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 			return "", false
 		}
-		return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host), true
+		scheme := strings.ToLower(u.Scheme)
+		host := strings.ToLower(u.Host)
+		switch {
+		case scheme == "http" && strings.HasSuffix(host, ":80"):
+			host = strings.TrimSuffix(host, ":80")
+		case scheme == "https" && strings.HasSuffix(host, ":443"):
+			host = strings.TrimSuffix(host, ":443")
+		}
+		return scheme + "://" + host, true
 	}
 	return strings.ToLower(s), true
 }

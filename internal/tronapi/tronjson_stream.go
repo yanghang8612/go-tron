@@ -642,6 +642,11 @@ func (enc *tronEncoder) appendBlockTransaction(txMsg protoreflect.Message) {
 // order, merging any sorted extraFields so output is byte-for-byte identical to
 // encoding/json.Marshal over map[string]any.
 func (enc *tronEncoder) appendMessage(msg protoreflect.Message, extraFields []tronExtraField, withBlockTxFields bool) {
+	prevInTxExt := enc.opts.inTxExtention
+	if msg.Descriptor().FullName() == "protocol.TransactionExtention" {
+		enc.opts.inTxExtention = true
+	}
+	defer func() { enc.opts.inTxExtention = prevInTxExt }()
 	plan := getTronMsgPlan(msg.Descriptor())
 	enc.buf = append(enc.buf, '{')
 	first := true
@@ -825,6 +830,14 @@ func (enc *tronEncoder) appendSingular(fp *tronFieldPlan, val protoreflect.Value
 				return
 			}
 			if fp.isLogAddr && len(b) > 0 && len(b) <= 20 {
+				if enc.opts.inTxExtention {
+					if b58, ok := encodeJavaBase58Check(b); ok {
+						enc.buf = append(enc.buf, '"')
+						enc.buf = append(enc.buf, b58...)
+						enc.buf = append(enc.buf, '"')
+						return
+					}
+				}
 				var addr common.Address
 				addr[0] = common.AddressPrefixMainnet
 				copy(addr[common.AddressLength-len(b):], b)

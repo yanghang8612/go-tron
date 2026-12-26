@@ -45,9 +45,14 @@ ExecStart=/data/gtron/go-tron/build/bin/gtron \
     --history.cross-block-dedup=true \
     --p2p.port 18890 \
     --external.ip <YOUR_EXTERNAL_IP> \
+    --http.addr 127.0.0.1 \
     --http.port 8090 \
+    --jsonrpc.addr 127.0.0.1 \
     --jsonrpc.port 8545 \
+    --grpc.addr 127.0.0.1 \
     --grpc.port 50051 \
+    --ratelimit.trust-proxy-headers \
+    --ratelimit.trusted-proxies 127.0.0.1/32 \
     --pprof.port 6062 \
     --pprof.addr 127.0.0.1 \
     --metrics \
@@ -74,7 +79,10 @@ TimeoutStopSec=600
 KillSignal=SIGTERM
 
 LimitNOFILE=131072
-MemoryLimit=40G
+# Use MemoryMax on systemd >= 231 (cgroup v2); keep MemoryLimit only on legacy CentOS 7 (systemd 219).
+MemoryMax=40G
+NoNewPrivileges=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target

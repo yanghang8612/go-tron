@@ -218,7 +218,7 @@ func runCleanupIndex(args []string) (retErr error) {
 		return err
 	}
 	defer func() { retErr = errors.Join(retErr, stageDB.Close()) }()
-	hotRO, err := rawdb.NewPebbleDBReadOnly(hot, 64, 128)
+	hotRO, err := openHotWithOptionalDirectHistoryReadOnly(hot)
 	if err != nil {
 		return err
 	}
@@ -276,11 +276,19 @@ func runCleanupIndex(args []string) (retErr error) {
 		// SST overlap is an estimate, never a reclaim estimate. Open the
 		// separate read-only maintenance inspector after releasing hot RO;
 		// the staging RO lock remains held throughout.
+		directMarked, markErr := rawdb.DirectHistoryLayoutInitialized(hotRO)
+		if markErr != nil {
+			return markErr
+		}
 		if err := hotRO.Close(); err != nil {
 			return err
 		}
 		hotRO = nil
-		m, err := pebbledb.OpenMaintenance(hot, pebbledb.MaintenanceOptions{MinFreeBytes: 1 << 30, MaxSSTWriteBytes: 1 << 30})
+		inspectDir := hot
+		if directMarked {
+			inspectDir = filepath.Join(filepath.Dir(hot), "history")
+		}
+		m, err := pebbledb.OpenMaintenance(inspectDir, pebbledb.MaintenanceOptions{MinFreeBytes: 1 << 30, MaxSSTWriteBytes: 1 << 30})
 		if err != nil {
 			return err
 		}
@@ -336,7 +344,7 @@ func runCleanupIndex(args []string) (retErr error) {
 		}
 		verifyCtx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 		defer cancel()
-		reopened, reopenErr := rawdb.NewPebbleDBReadOnly(hot, 64, 128)
+		reopened, reopenErr := openHotWithOptionalDirectHistoryReadOnly(hot)
 		if reopenErr != nil {
 			retErr = errors.Join(retErr, fmt.Errorf("cleanup reopen after writer: %w", reopenErr))
 			return
@@ -363,10 +371,11 @@ func runCleanupIndex(args []string) (retErr error) {
 	tune.MemTableSizeBytes = 64 << 20
 	tune.MaxConcurrentCompactions = 1
 	tune.DisableAutomaticCompactions = false
-	writer, err = rawdb.NewPebbleDBWithOptions(hot, 256, 128, tune)
+	openedWriter, err := openHotWithOptionalDirectHistoryWritable(hot, 256, 128, tune)
 	if err != nil {
 		return err
 	}
+	writer = openedWriter
 	afterOpen, err := cleanupValidateState(ctx, writer, stageDB, audit, cold, expected, *through, false)
 	if err != nil {
 		return err

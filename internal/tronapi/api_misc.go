@@ -162,9 +162,15 @@ func (api *API) metricsStub(w http.ResponseWriter, _ *http.Request) {
 	w.Write([]byte(`{"ok":true}`))
 }
 
-// getTransactionReceiptById is an alias for getTransactionInfoByID
+// getTransactionReceiptById mirrors java-tron GetTransactionReceiptByIdServlet /
+// Util.printTransactionFee (Util.java:152-156): returns {"Receipt": <ResourceReceipt>}
+// (or {} when absent).
 func (api *API) getTransactionReceiptById(w http.ResponseWriter, r *http.Request) {
-	api.getTransactionInfoByID(w, r)
+	hash, visible, ok := parseTransactionIDRequest(w, r)
+	if !ok {
+		return
+	}
+	api.writeTransactionReceiptByIDVisible(w, hash, visible)
 }
 
 // validateAddress handles GET/POST /wallet/validateaddress

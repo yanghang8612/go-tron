@@ -48,6 +48,13 @@ func (a *prunerChainSource) DB() ethdb.KeyValueStore {
 	return a.chain.DB()
 }
 
+func (a *prunerChainSource) HistoryStagingManager() *rawdb.HistoryStagingManager {
+	if a == nil || a.chain == nil {
+		return nil
+	}
+	return a.chain.HistoryStagingManager()
+}
+
 // The cold builder must read the same pinned SOURCE/TARGET/COLD route as the
 // canonical reader. Without this forwarding method SnapshotLifecycle falls
 // back to a hot-only snapshot and can publish an empty history segment for a

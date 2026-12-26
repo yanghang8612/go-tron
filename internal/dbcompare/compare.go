@@ -163,16 +163,16 @@ type JavaStores struct {
 	SplitBlockNum      uint64
 	WALRecoveredStores map[string]int
 	Account            ethdb.KeyValueStore
-	Witness       ethdb.KeyValueStore
-	Contract      ethdb.KeyValueStore
-	ABI           ethdb.KeyValueStore
-	Code          ethdb.KeyValueStore
-	Properties    ethdb.KeyValueStore
-	BlockIndex    ethdb.KeyValueStore
-	Block         ethdb.KeyValueStore
-	stores        map[string]ethdb.KeyValueStore
-	discovered    []string
-	all           []ethdb.KeyValueStore
+	Witness            ethdb.KeyValueStore
+	Contract           ethdb.KeyValueStore
+	ABI                ethdb.KeyValueStore
+	Code               ethdb.KeyValueStore
+	Properties         ethdb.KeyValueStore
+	BlockIndex         ethdb.KeyValueStore
+	Block              ethdb.KeyValueStore
+	stores             map[string]ethdb.KeyValueStore
+	discovered         []string
+	all                []ethdb.KeyValueStore
 }
 
 func (j *JavaStores) Store(name string) ethdb.KeyValueStore {
@@ -640,6 +640,9 @@ func Compare(gtron ethdb.KeyValueStore, java *JavaStores, opts Options) (*Report
 	}
 	dp, err := state.LoadDynamicPropertiesStrict(gtron, statedb)
 	if err != nil {
+		if statedb.Error() != nil {
+			return nil, fmt.Errorf("load gtron dynamic properties state: %w", err)
+		}
 		return nil, fmt.Errorf("load gtron dynamic properties: %w", err)
 	}
 	if err := statedb.Error(); err != nil {
@@ -1294,6 +1297,9 @@ func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.State
 			gtronKeys[string(key)] = struct{}{}
 			return true, nil
 		}); err != nil {
+		if sdb.Error() != nil {
+			return fmt.Errorf("compare gtron properties state: %w", err)
+		}
 		return err
 	}
 	if err := rawdb.IterateDynamicPropertiesStrict(gtron, func(name string, _ []byte) error {

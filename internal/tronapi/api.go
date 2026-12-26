@@ -1052,7 +1052,7 @@ func (api *API) createTransaction(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildTransferTransaction(owner, to, body.Amount)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, true) {
@@ -1150,7 +1150,7 @@ func (api *API) deployContract(w http.ResponseWriter, r *http.Request) {
 		CallTokenValue:             body.CallTokenValue,
 	})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -7778,6 +7778,33 @@ func (api *API) writeTransactionInfoByIDVisible(w http.ResponseWriter, hash comm
 	writeTronJSONVisible(w, info, visible)
 }
 
+func (api *API) writeTransactionReceiptByIDVisible(w http.ResponseWriter, hash common.Hash, visible bool) {
+	info, err := api.backend.GetTransactionInfoByID(hash)
+	if err != nil {
+		if transactionLookupNotFound(err) {
+			writeEmptyJSON(w)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if info == nil || info.Receipt == nil {
+		writeEmptyJSON(w)
+		return
+	}
+	receiptBytes, err := (tronJSON{visible: visible}).marshal(info.Receipt)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	out := make([]byte, 0, len(receiptBytes)+13)
+	out = append(out, `{"Receipt":`...)
+	out = append(out, receiptBytes...)
+	out = append(out, '}')
+	_, _ = w.Write(out)
+}
+
 func transactionLookupNotFound(err error) bool {
 	if err == nil {
 		return false
@@ -8480,7 +8507,12 @@ func (api *API) proposalCreate(w http.ResponseWriter, r *http.Request) {
 	owner := common.BytesToAddress(merged.ownerRaw)
 	tx, err := api.backend.BuildProposalCreateTransaction(owner, merged.params)
 	if err != nil {
-		writeHTTPProcessError(w, err)
+		var cve *ContractValidateError
+		if errors.As(err, &cve) {
+			writeBuildContractError(w, err)
+		} else {
+			writeHTTPProcessError(w, err)
+		}
 		return
 	}
 	// Apply Permission_id AFTER transaction construction (ProposalCreateServlet.java:43).
@@ -8524,7 +8556,7 @@ func (api *API) proposalApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildProposalApproveTransaction(owner, body.ProposalID, body.IsAddApproval)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -8554,7 +8586,7 @@ func (api *API) proposalDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildProposalDeleteTransaction(owner, body.ProposalID)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -9101,23 +9133,35 @@ func (api *API) getTransactionFromPending(w http.ResponseWriter, r *http.Request
 }
 
 func (api *API) getTransactionListFromPending(w http.ResponseWriter, r *http.Request) {
-	txs, err := api.backend.GetTransactionListFromPending()
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+	var txIDs []string
+	if fast, ok := api.backend.(interface {
+		GetPendingTransactionIDs() ([]string, error)
+	}); ok {
+		var err error
+		txIDs, err = fast.GetPendingTransactionIDs()
+		if err != nil {
+			data, _ := json.Marshal(map[string]string{"Error": "internal server error"})
+			w.Header().Set("Content-Type", "application/json")
+			w.Write(data)
+			return
+		}
+	} else {
+		txs, err := api.backend.GetTransactionListFromPending()
+		if err != nil {
+			data, _ := json.Marshal(map[string]string{"Error": "internal server error"})
+			w.Header().Set("Content-Type", "application/json")
+			w.Write(data)
+			return
+		}
+		txIDs = make([]string, 0, len(txs))
+		for _, tx := range txs {
+			if tx == nil {
+				continue
+			}
+			txIDs = append(txIDs, types.CanonicalJavaTransactionHash(types.NewTransactionFromPB(tx)).Hex())
+		}
 	}
-	var result []map[string]interface{}
-	for _, tx := range txs {
-		m := responseTronJSON(w).marshalMessage(tx.ProtoReflect())
-		addTxComputedFields(m, tx.ProtoReflect())
-		result = append(result, m)
-	}
-	if result == nil {
-		result = []map[string]interface{}{}
-	}
-	data, _ := json.Marshal(map[string]interface{}{"transaction": result})
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	writeTronJSON(w, &apipb.TransactionIdList{TxId: txIDs})
 }
 
 func (api *API) listNodes(w http.ResponseWriter, r *http.Request) {

@@ -134,13 +134,16 @@ func (l *smoothRateLimiter) Acquire(ctx context.Context, maxWait time.Duration) 
 	case <-timer.C:
 		return true
 	case <-ctx.Done():
-		// Refund unused future reservation time so cancelled callers do not
-		// starve subsequent legitimate requests.
+		// Refund unused future reservation time only when this caller still owns
+		// the tail reservation (no later waiter has already locked in a fixed
+		// timer slot past momentAvailable). Rewinding nextFreeTicket across active
+		// later waiters would double-book their future timer slots.
 		if waitAdded > 0 {
 			l.mu.Lock()
 			refundNow := l.nowFn()
-			if l.nextFreeTicket.After(refundNow) {
-				rewound := l.nextFreeTicket.Add(-waitAdded)
+			tailEnd := momentAvailable.Add(waitAdded)
+			if l.nextFreeTicket.Equal(tailEnd) && l.nextFreeTicket.After(refundNow) {
+				rewound := momentAvailable
 				if rewound.Before(refundNow) {
 					rewound = refundNow
 				}

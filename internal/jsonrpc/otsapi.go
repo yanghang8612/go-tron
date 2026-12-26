@@ -109,9 +109,9 @@ func (o *OtsAPI) HasCode(ctx context.Context, addrHex string, blockTag *string) 
 	if blockTag != nil && strings.TrimSpace(*blockTag) != "" {
 		tag = *blockTag
 	}
-	num, isLatest, err := resolveBlockTag(tag, o.backend.BlockNumber, o.backend.SolidifiedBlockNum)
+	num, isLatest, err := resolveBlockTagForBackend(tag, o.backend)
 	if err != nil {
-		return false, &invalidParamsError{message: fmt.Sprintf("ots_hasCode: invalid block tag: %v", err)}
+		return false, wrapBlockTagError("ots_hasCode: invalid block tag: ", err)
 	}
 	var code []byte
 	if isLatest {

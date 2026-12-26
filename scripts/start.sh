@@ -7,9 +7,20 @@ SERVICE_NAME="${SERVICE_NAME:-gtron.service}"
 BRANCH="${BRANCH:-master}"
 LOCK_FILE="${LOCK_FILE:-$APP_ROOT/start.lock}"
 LOG_FILE="${LOG_FILE:-$APP_ROOT/start.log}"
-STATE_FILE="${STATE_FILE:-$APP_ROOT/deployed-$BRANCH.rev}"
+SERVICE_STATE_KEY="${SERVICE_NAME%.service}"
+if [[ "$SERVICE_NAME" == "gtron.service" ]]; then
+  DEFAULT_STATE_FILE="$APP_ROOT/deployed-$BRANCH.rev"
+  DEFAULT_HEALTH_URL="http://127.0.0.1:8090/wallet/getnowblock"
+elif [[ "$SERVICE_STATE_KEY" == *nile* ]]; then
+  DEFAULT_STATE_FILE="$APP_ROOT/deployed-${SERVICE_STATE_KEY}-$BRANCH.rev"
+  DEFAULT_HEALTH_URL="http://127.0.0.1:8091/wallet/getnowblock"
+else
+  DEFAULT_STATE_FILE="$APP_ROOT/deployed-${SERVICE_STATE_KEY}-$BRANCH.rev"
+  DEFAULT_HEALTH_URL="http://127.0.0.1:8090/wallet/getnowblock"
+fi
+STATE_FILE="${STATE_FILE:-$DEFAULT_STATE_FILE}"
 RELEASE_DIR="${RELEASE_DIR:-$APP_ROOT/releases}"
-HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:8090/wallet/getnowblock}"
+HEALTH_URL="${HEALTH_URL:-$DEFAULT_HEALTH_URL}"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-180}"
 STAGING_HEALTH_TIMEOUT_SEC="${STAGING_HEALTH_TIMEOUT_SEC:-43200}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
@@ -206,6 +217,7 @@ fi
 
 log "fast-forwarding source to $remote_rev"
 git merge --ff-only "$remote_rev"
+built_rev="$(git rev-parse HEAD)"
 git submodule sync --recursive
 git submodule update --init --recursive
 
@@ -217,7 +229,7 @@ make zksnark-deps
 mkdir -p "$REPO_DIR/build/bin"
 deploy_build_dir="$(mktemp -d "$REPO_DIR/build/deploy.XXXXXX")"
 binary_path="$REPO_DIR/build/bin/gtron"
-new_release="$RELEASE_DIR/gtron.$remote_rev"
+new_release="$RELEASE_DIR/gtron.$built_rev"
 previous_release=""
 
 cleanup() {
@@ -304,10 +316,10 @@ if ((deployment_failed != 0)); then
 fi
 
 state_tmp="$STATE_FILE.tmp.$$"
-printf '%s\n' "$remote_rev" >"$state_tmp"
+printf '%s\n' "$built_rev" >"$state_tmp"
 mv -f "$state_tmp" "$STATE_FILE"
 
-log "successfully deployed $remote_rev"
+log "successfully deployed $built_rev"
 log "$SERVICE_NAME is active and Wallet API is healthy"
 sudo systemctl --no-pager --full status "$SERVICE_NAME" | sed -n '1,16p'
 

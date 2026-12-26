@@ -122,9 +122,11 @@ func main() {
 		if blk == nil {
 			continue
 		}
-		// Cheap pre-filter: marshal once, byte-search.
+		// Cheap pre-filter: marshal once, byte-search on the 20-byte EVM body so
+		// blocks where target appears only as a 20-byte ABI calldata argument
+		// (without a 0x41 TRON envelope prefix) are not dropped before inspectTx.
 		raw, err := blk.Marshal()
-		if err != nil || !bytes.Contains(raw, addrBytes) {
+		if err != nil || !bytes.Contains(raw, target.Bytes()[1:]) {
 			continue
 		}
 		// Witness-only match (block produced by the address) is interesting too.

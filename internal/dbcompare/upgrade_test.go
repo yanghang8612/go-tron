@@ -948,3 +948,59 @@ func TestCompareCodeReverseSkipsEmptyCodeHash(t *testing.T) {
 		t.Fatalf("unexpected code result: %+v (diffs=%+v)", got, c.report.Differences)
 	}
 }
+
+func TestCompareAccountAssetsDetectsSpuriousGtronRowOnOptimizedAccount(t *testing.T) {
+	gtron := rawdb.NewMemoryDatabase()
+	javaAssets := rawdb.NewMemoryDatabase()
+	javaAccounts := rawdb.NewMemoryDatabase()
+
+	sdb, err := state.New(tcommon.Hash{}, state.NewDatabase(rawdb.WrapKeyValueStore(gtron)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := tcommon.BytesToAddress(address(0x81))
+	sdb.CreateAccount(owner, corepb.AccountType_Normal)
+	sdb.SetTRC10Balance(owner, 1000001, 500)
+	sdb.SetTRC10Balance(owner, 1000002, 999) // extra gtron-only asset row on AssetOptimized java account
+
+	unoptOwner := tcommon.BytesToAddress(address(0x82))
+	sdb.CreateAccount(unoptOwner, corepb.AccountType_Normal)
+	sdb.SetTRC10Balance(unoptOwner, 1000003, 777) // unoptimized java account keeps TRC10 inline in account store
+
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	writeJavaProto(t, javaAccounts, owner.Bytes(), &corepb.Account{
+		Address:        owner.Bytes(),
+		AssetOptimized: true,
+	})
+	writeJavaProto(t, javaAccounts, unoptOwner.Bytes(), &corepb.Account{
+		Address:        unoptOwner.Bytes(),
+		AssetOptimized: false,
+		AssetV2:        map[string]int64{"1000003": 777},
+	})
+
+	var val500 [8]byte
+	binary.BigEndian.PutUint64(val500[:], 500)
+	if err := javaAssets.Put(append(owner.Bytes(), []byte("1000001")...), val500[:]); err != nil {
+		t.Fatal(err)
+	}
+
+	c := &comparer{
+		opts: Options{
+			Workers:                2,
+			ReverseStores:          true,
+			MaxDifferences:         10,
+			MaxDifferencesPerStore: 10,
+		},
+		report: new(Report),
+	}
+	if err := c.compareAccountAssets(gtron, javaAssets, javaAccounts); err != nil {
+		t.Fatal(err)
+	}
+	got := c.report.Stores[0]
+	if got.Compared != 1 || got.Equal != 1 || got.MissingJava != 1 {
+		t.Fatalf("expected MissingJava=1 for extra gtron AccountAssetV2 row, got %+v (diffs=%+v)", got, c.report.Differences)
+	}
+}

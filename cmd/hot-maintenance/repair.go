@@ -167,14 +167,16 @@ func runRepairTargetColdInternal(args []string, phaseHook func(string) error) (r
 			retErr = errors.Join(retErr, stageDB.Close())
 		}
 	}()
-	hotDB, err = rawdb.NewPebbleDBReadOnly(hot, 64, 128)
+	openedHot, err := openHotWithOptionalDirectHistoryReadOnly(hot)
 	if err != nil {
 		return err
 	}
-	stageDB, err = rawdb.NewHistoryStagingPebbleDB(stage, 64, 128, true)
+	hotDB = openedHot
+	openedStage, err := rawdb.NewHistoryStagingPebbleDB(stage, 64, 128, true)
 	if err != nil {
 		return err
 	}
+	stageDB = openedStage
 	manifest, err := loadCleanupManifest(cold, expected)
 	if err != nil {
 		return err

@@ -3,6 +3,7 @@ package dbcompare
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -40,18 +41,20 @@ var (
 // AsOfOverlayMeta records the provenance of a materialized reverse-changeset
 // overlay so repeated or resumed comparisons can reuse it without rescanning.
 type AsOfOverlayMeta struct {
-	Version         int    `json:"version"`
-	TargetHeight    uint64 `json:"target_height"`
-	TargetBlockHash string `json:"target_block_hash"`
-	TargetTxNum     uint64 `json:"target_tx_num"`
-	BaseHeadHeight  uint64 `json:"base_head_height"`
-	BaseHeadHash    string `json:"base_head_hash"`
-	BaseHeadTxNum   uint64 `json:"base_head_tx_num"`
-	ColdChanges     uint64 `json:"cold_changes"`
-	HotChanges      uint64 `json:"hot_changes"`
-	OverlayKeys     uint64 `json:"overlay_keys"`
-	BuiltUnix       int64  `json:"built_unix"`
-	Complete        bool   `json:"complete"`
+	Version              int    `json:"version"`
+	TargetHeight         uint64 `json:"target_height"`
+	TargetBlockHash      string `json:"target_block_hash"`
+	TargetTxNum          uint64 `json:"target_tx_num"`
+	BaseHeadHeight       uint64 `json:"base_head_height"`
+	BaseHeadHash         string `json:"base_head_hash"`
+	BaseHeadTxNum        uint64 `json:"base_head_tx_num"`
+	CommitmentHeadSHA256 string `json:"commitment_head_sha256,omitempty"`
+	ManifestSHA256       string `json:"manifest_sha256,omitempty"`
+	ColdChanges          uint64 `json:"cold_changes"`
+	HotChanges           uint64 `json:"hot_changes"`
+	OverlayKeys          uint64 `json:"overlay_keys"`
+	BuiltUnix            int64  `json:"built_unix"`
+	Complete             bool   `json:"complete"`
 }
 
 // OverlayKV presents a read-only ethdb.KeyValueStore view that layers a small
@@ -417,13 +420,19 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 		return nil, fmt.Errorf("as-of overlay: target block %d not found in gtron chaindata/ancient", cfg.TargetHeight)
 	}
 	targetHash := targetBlock.Hash()
+	commitHeadSHA, manifestSHA, err := computeOverlayBaseProvenance(cfg.BaseChainData, cfg.SnapshotManager)
+	if err != nil {
+		return nil, fmt.Errorf("as-of overlay: compute base provenance: %w", err)
+	}
 
 	if existing, ok, err := ReadAsOfOverlayMeta(cfg.OverlayDB); err == nil && ok && existing.Complete &&
-		existing.Version == 2 &&
+		existing.Version == 3 &&
 		existing.TargetHeight == cfg.TargetHeight &&
 		existing.TargetBlockHash == targetHash.Hex() &&
 		existing.BaseHeadHeight == baseHeadNum &&
-		existing.BaseHeadHash == baseHeadHash.Hex() {
+		existing.BaseHeadHash == baseHeadHash.Hex() &&
+		existing.CommitmentHeadSHA256 == commitHeadSHA &&
+		existing.ManifestSHA256 == manifestSHA {
 		logf("reusing completed as-of overlay v%d target=%d base_head=%d keys=%d", existing.Version, existing.TargetHeight, existing.BaseHeadHeight, existing.OverlayKeys)
 		return existing, nil
 	}
@@ -450,7 +459,7 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 	var coldEndTxNum uint64
 	if cfg.SnapshotManager != nil {
 		if manifest := cfg.SnapshotManager.Manifest(); manifest != nil && manifest.VisibleTxEnd > 0 {
-			coldEndTxNum = manifest.VisibleTxEnd
+			coldEndTxNum = snapshots.ContiguousHistoryVisibleTxEnd(manifest, snapshots.SegmentDatasetStateDomainChange, max(1, targetTxNum+1))
 		}
 	}
 	hotSource := cfg.BaseChainData
@@ -664,7 +673,7 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 	dp.SetLatestBlockHeaderNumber(int64(cfg.TargetHeight))
 	dp.SetLatestBlockHeaderTimestamp(targetBlock.Timestamp())
 	dp.SetLatestBlockHeaderHash(targetHash)
-	dp.SetLatestSolidifiedBlockNum(solidifiedBlockFromState(revertedState))
+	dp.SetLatestSolidifiedBlockNum(solidifiedBlockAtTargetHeight(revertedState, dp, cfg.BaseChainData, cfg.ChainDB, cfg.TargetHeight))
 
 	metaBatch := cfg.OverlayDB.NewBatch()
 	w := overlayDirectWriter{batch: metaBatch}
@@ -699,9 +708,7 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 			limit = 65535
 		}
 		for n := cfg.TargetHeight + 1; n <= limit; n++ {
-			var ref [2]byte
-			binary.BigEndian.PutUint16(ref[:], uint16(n))
-			if err := w.Delete(append([]byte("tps-"), ref[:]...)); err != nil {
+			if err := w.Delete(rawdb.TaposRefStorageKey(n)); err != nil {
 				metaBatch.Close()
 				return nil, err
 			}
@@ -728,18 +735,20 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 	metaBatch.Close()
 
 	meta := &AsOfOverlayMeta{
-		Version:         2,
-		TargetHeight:    cfg.TargetHeight,
-		TargetBlockHash: targetHash.Hex(),
-		TargetTxNum:     targetTxNum,
-		BaseHeadHeight:  baseHeadNum,
-		BaseHeadHash:    baseHeadHash.Hex(),
-		BaseHeadTxNum:   headTxNum,
-		ColdChanges:     coldChanges,
-		HotChanges:      hotChanges,
-		OverlayKeys:     overlayKeyCount,
-		BuiltUnix:       time.Now().Unix(),
-		Complete:        true,
+		Version:              3,
+		TargetHeight:         cfg.TargetHeight,
+		TargetBlockHash:      targetHash.Hex(),
+		TargetTxNum:          targetTxNum,
+		BaseHeadHeight:       baseHeadNum,
+		BaseHeadHash:         baseHeadHash.Hex(),
+		BaseHeadTxNum:        headTxNum,
+		CommitmentHeadSHA256: commitHeadSHA,
+		ManifestSHA256:       manifestSHA,
+		ColdChanges:          coldChanges,
+		HotChanges:           hotChanges,
+		OverlayKeys:          overlayKeyCount,
+		BuiltUnix:            time.Now().Unix(),
+		Complete:             true,
 	}
 	rawMeta, err := json.Marshal(meta)
 	if err != nil {
@@ -800,6 +809,34 @@ func findFirstHotBlockAfterTxNum(chainData, historyDB ethdb.KeyValueStore, snaps
 	return left
 }
 
+func computeOverlayBaseProvenance(base ethdb.KeyValueReader, snapMgr *snapshots.Manager) (commitSHA, manifestSHA string, err error) {
+	if base != nil {
+		head, present, readErr := rawdb.ReadStateCommitmentHead(base)
+		if readErr != nil {
+			return "", "", readErr
+		}
+		if present {
+			enc, encErr := rawdb.EncodeStateCommitmentHead(head)
+			if encErr != nil {
+				return "", "", encErr
+			}
+			sum := sha256.Sum256(enc)
+			commitSHA = hex.EncodeToString(sum[:])
+		}
+	}
+	if snapMgr != nil {
+		if manifest := snapMgr.Manifest(); manifest != nil {
+			raw, mErr := json.Marshal(manifest)
+			if mErr != nil {
+				return "", "", mErr
+			}
+			sum := sha256.Sum256(raw)
+			manifestSHA = hex.EncodeToString(sum[:])
+		}
+	}
+	return commitSHA, manifestSHA, nil
+}
+
 func solidifiedBlockFromState(sdb *state.StateDB) int64 {
 	active := sdb.ReadActiveWitnesses()
 	if len(active) == 0 {
@@ -815,6 +852,90 @@ func solidifiedBlockFromState(sdb *state.StateDB) int64 {
 		pos = len(nums) - 1
 	}
 	return nums[pos]
+}
+
+func solidifiedBlockAtTargetHeight(
+	sdb *state.StateDB,
+	dp *state.DynamicProperties,
+	baseChainData ethdb.KeyValueReader,
+	chainDB *rawdb.ChainDB,
+	height uint64,
+) int64 {
+	cur := solidifiedBlockFromState(sdb)
+	if chainDB == nil || dp == nil || height == 0 {
+		return cur
+	}
+	interval := dp.MaintenanceTimeInterval()
+	nextMaint := dp.NextMaintenanceTime()
+	if interval <= 0 || nextMaint <= interval {
+		return cur
+	}
+	prevBoundaryTime := nextMaint - interval
+	const maxMaintWalk = 2048
+	maintNum := uint64(0)
+	for steps := 0; steps < maxMaintWalk && height > uint64(steps); steps++ {
+		num := height - uint64(steps)
+		blk := rawdb.ReadBlock(chainDB, num)
+		if blk == nil {
+			break
+		}
+		if blk.Timestamp() < prevBoundaryTime {
+			maintNum = num + 1
+			break
+		}
+	}
+	if maintNum <= 1 || maintNum > height {
+		return cur
+	}
+	prevSet := make(map[tcommon.Address]int64, 27)
+	if baseChainData != nil {
+		if rawNext, ok, err := rawdb.ReadDynamicPropertyStrict(baseChainData, "next_maintenance_time"); err == nil && ok && len(rawNext) == 8 && int64(binary.BigEndian.Uint64(rawNext)) == nextMaint {
+			for _, addr := range rawdb.ReadPreviousShuffledWitnesses(baseChainData) {
+				prevSet[addr] = 0
+			}
+		}
+	}
+	haveExactSet := len(prevSet) > 0
+	remaining := len(prevSet)
+	const maxPreMaintWalk = 1024
+	for steps := uint64(0); steps < maxPreMaintWalk && maintNum-1 >= steps+1; steps++ {
+		if haveExactSet && remaining == 0 {
+			break
+		}
+		num := (maintNum - 1) - steps
+		blk := rawdb.ReadBlock(chainDB, num)
+		if blk == nil {
+			break
+		}
+		if blk.Timestamp() < prevBoundaryTime-interval {
+			break
+		}
+		w := blk.WitnessAddress()
+		if haveExactSet {
+			if prev, wanted := prevSet[w]; wanted && prev == 0 {
+				prevSet[w] = int64(num)
+				remaining--
+			}
+		} else if _, seen := prevSet[w]; !seen {
+			prevSet[w] = int64(num)
+		}
+	}
+	if len(prevSet) == 0 {
+		return cur
+	}
+	nums := make([]int64, 0, len(prevSet))
+	for _, n := range prevSet {
+		nums = append(nums, n)
+	}
+	sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
+	pos := int(float64(len(nums)) * 0.3)
+	if pos >= len(nums) {
+		pos = len(nums) - 1
+	}
+	if nums[pos] > cur {
+		return nums[pos]
+	}
+	return cur
 }
 
 // reconstructCycleRewardPendingAtHeight rebuilds the non-rooted current-cycle

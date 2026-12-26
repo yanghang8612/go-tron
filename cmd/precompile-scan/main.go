@@ -479,6 +479,11 @@ func runBackwardScan(
 		}
 	}
 
+	if hitBuf != nil {
+		if err := hitBuf.Flush(); err != nil {
+			return nil, fmt.Errorf("flush hit JSONL: %w", err)
+		}
+	}
 	finished := time.Now()
 	summary.CompletedAt = finished.UTC().Format(time.RFC3339)
 	summary.ElapsedSeconds = finished.Sub(started).Seconds()
@@ -602,6 +607,7 @@ func run() int {
 			fmt.Fprintf(os.Stderr, "open state-snapshots (%s): %v\n", snapDir, err)
 			return 1
 		}
+		defer func() { _ = snapMgr.Close() }()
 		if fz != nil {
 			ancientReader = rawdb.NewFallbackAncientReader(rawdb.NewFreezerReader(fz), snapMgr)
 		} else {
@@ -643,6 +649,13 @@ func run() int {
 
 	var deltaDB ethdb.KeyValueStore
 	if strings.TrimSpace(*overlayDir) != "" {
+		if entries, readErr := os.ReadDir(*overlayDir); readErr == nil && len(entries) > 0 {
+			fmt.Fprintf(os.Stderr, "overlay-dir %s is not empty; use a fresh disposable directory per scan so stale unwind deltas cannot shadow hot state\n", *overlayDir)
+			return 1
+		} else if readErr != nil && !os.IsNotExist(readErr) {
+			fmt.Fprintf(os.Stderr, "inspect overlay-dir (%s): %v\n", *overlayDir, readErr)
+			return 1
+		}
 		if err := os.MkdirAll(*overlayDir, 0o755); err != nil {
 			fmt.Fprintf(os.Stderr, "create overlay-dir: %v\n", err)
 			return 1
@@ -663,6 +676,7 @@ func run() int {
 
 	var hitWriter io.Writer = os.Stdout
 	var outFile *os.File
+	outClosed := false
 	if *outPath != "" && *outPath != "-" {
 		if err := os.MkdirAll(filepath.Dir(*outPath), 0o755); err != nil {
 			fmt.Fprintf(os.Stderr, "create output dir: %v\n", err)
@@ -673,7 +687,11 @@ func run() int {
 			fmt.Fprintf(os.Stderr, "create output file: %v\n", err)
 			return 1
 		}
-		defer outFile.Close()
+		defer func() {
+			if !outClosed {
+				_ = outFile.Close()
+			}
+		}()
 		hitWriter = outFile
 	}
 
@@ -737,6 +755,17 @@ func run() int {
 		statusLabel, summary.BlocksScanned, summary.LastBlockScanned, summary.VMBlocksExecuted, summary.VMTxsExecuted, summary.TotalHits, summary.UniqueHitBlocks,
 		strings.Join(breakdown, ","), summary.ExecErrors, summary.HotUnwindBlocks, summary.ColdUnwindBlocks,
 		summary.ElapsedSeconds, summary.BlocksPerSecond)
+	if outFile != nil {
+		if err := outFile.Sync(); err != nil {
+			fmt.Fprintf(os.Stderr, "sync output file: %v\n", err)
+			return 1
+		}
+		outClosed = true
+		if err := outFile.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "close output file: %v\n", err)
+			return 1
+		}
+	}
 	if summary.Interrupted {
 		return 130
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/internal/ratelimit"
+	"github.com/tronprotocol/go-tron/internal/rpc"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -758,4 +759,132 @@ func TestAPI20_WSHandshakeRateLimitCancelledOnStopDeterministic(t *testing.T) {
 			t.Fatalf("expected handshake AcquireJSONRPC cancellation to record 1 endpoint/jsonrpc rejection, got %+v", stats)
 		}
 	})
+}
+
+func TestETHH07_AllContractTxToValueAndBlockNumberOrHashReset(t *testing.T) {
+	owner := common.Address{0x41, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14}
+	receiver := common.Address{0x41, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34}
+
+	// 1. FreezeBalanceV2Contract: to MUST be nil (JSON null), value MUST be "0x0"
+	// (matching java-tron JsonRpcApiUtil.getTransactionAmount); FreezeBalanceContract (V1)
+	// returns frozen_balance.
+	freezeV2PB, _ := anypb.New(&contractpb.FreezeBalanceV2Contract{
+		OwnerAddress:  owner[:],
+		FrozenBalance: 50_000_000,
+	})
+	freezeV2Tx := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_FreezeBalanceV2Contract,
+				Parameter: freezeV2PB,
+			}},
+		},
+	}
+	rpcFreezeV2 := txToRPCWithPrecomputedInfo(freezeV2Tx, common.Hash{}, "0x01", "0x1", 0, 100, "0x1", nil)
+	if rpcFreezeV2.To != nil || rpcFreezeV2.Value != "0x0" {
+		t.Fatalf("FreezeBalanceV2Contract To=%v Value=%q, want nil / 0x0", rpcFreezeV2.To, rpcFreezeV2.Value)
+	}
+
+	freezeV1PB, _ := anypb.New(&contractpb.FreezeBalanceContract{
+		OwnerAddress:  owner[:],
+		FrozenBalance: 50_000_000,
+	})
+	freezeV1Tx := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_FreezeBalanceContract,
+				Parameter: freezeV1PB,
+			}},
+		},
+	}
+	rpcFreezeV1 := txToRPCWithPrecomputedInfo(freezeV1Tx, common.Hash{}, "0x01", "0x1", 0, 100, "0x1", nil)
+	if rpcFreezeV1.To != nil || rpcFreezeV1.Value != "0x2faf080" {
+		t.Fatalf("FreezeBalanceContract V1 To=%v Value=%q, want nil / 0x2faf080", rpcFreezeV1.To, rpcFreezeV1.Value)
+	}
+
+	// 2. DelegateResourceContract: to MUST be receiver, value MUST be "0x0" (per JsonRpcApiUtil);
+	// VoteWitnessContract: to MUST be first vote address, value MUST be sum(vote_count).
+	delPB, _ := anypb.New(&contractpb.DelegateResourceContract{
+		OwnerAddress:    owner[:],
+		ReceiverAddress: receiver[:],
+		Balance:         100_000_000,
+	})
+	delTx := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_DelegateResourceContract,
+				Parameter: delPB,
+			}},
+		},
+	}
+	rpcDel := txToRPCWithPrecomputedInfo(delTx, common.Hash{}, "0x01", "0x1", 0, 100, "0x1", nil)
+	if rpcDel.To == nil || *rpcDel.To != hex20(receiver[:]) || rpcDel.Value != "0x0" {
+		t.Fatalf("DelegateResourceContract To=%v Value=%q, want %q / 0x0", rpcDel.To, rpcDel.Value, hex20(receiver[:]))
+	}
+
+	votePB, _ := anypb.New(&contractpb.VoteWitnessContract{
+		OwnerAddress: owner[:],
+		Votes:        []*contractpb.VoteWitnessContract_Vote{{VoteAddress: receiver[:], VoteCount: 42}},
+	})
+	voteTx := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_VoteWitnessContract,
+				Parameter: votePB,
+			}},
+		},
+	}
+	rpcVote := txToRPCWithPrecomputedInfo(voteTx, common.Hash{}, "0x01", "0x1", 0, 100, "0x1", nil)
+	if rpcVote.To == nil || *rpcVote.To != hex20(receiver[:]) || rpcVote.Value != "0x2a" {
+		t.Fatalf("VoteWitnessContract To=%v Value=%q, want %q / 0x2a", rpcVote.To, rpcVote.Value, hex20(receiver[:]))
+	}
+
+	// 3. WithdrawExpireUnfreezeContract: to MUST be nil, value MUST come from TransactionInfo.WithdrawExpireAmount.
+	wdPB, _ := anypb.New(&contractpb.WithdrawExpireUnfreezeContract{OwnerAddress: owner[:]})
+	wdTx := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_WithdrawExpireUnfreezeContract,
+				Parameter: wdPB,
+			}},
+		},
+	}
+	rpcWd := txToRPCWithPrecomputedInfo(wdTx, common.Hash{}, "0x01", "0x1", 0, 100, "0x1", &corepb.TransactionInfo{WithdrawExpireAmount: 777})
+	if rpcWd.To != nil || rpcWd.Value != "0x309" {
+		t.Fatalf("WithdrawExpireUnfreezeContract To=%v Value=%q, want nil / 0x309", rpcWd.To, rpcWd.Value)
+	}
+
+	// 4. Genesis coinbase block 0 maps From to 0x0000...0000.
+	genPB, _ := anypb.New(&contractpb.TransferContract{
+		OwnerAddress: owner[:],
+		ToAddress:    receiver[:],
+		Amount:       123,
+	})
+	genTx := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_TransferContract,
+				Parameter: genPB,
+			}},
+		},
+	}
+	rpcGen := txToRPCWithPrecomputedInfo(genTx, common.Hash{}, "0x00", "0x0", 0, 100, "0x1", nil)
+	if rpcGen.From != zeroAddressHex {
+		t.Fatalf("genesis coinbase From = %q, want %q", rpcGen.From, zeroAddressHex)
+	}
+
+	// 5. EIP-1898 rpc.BlockNumberOrHash.UnmarshalJSON clears stale fields on reuse and rejects {}.
+	var bnh rpc.BlockNumberOrHash
+	if err := json.Unmarshal([]byte(`{"blockHash":"0x0000000000000000000000000000000000000000000000000000000000000001","requireCanonical":true}`), &bnh); err != nil {
+		t.Fatalf("unmarshal blockHash: %v", err)
+	}
+	if err := json.Unmarshal([]byte(`"0x10"`), &bnh); err != nil {
+		t.Fatalf("unmarshal reused blockNumber: %v", err)
+	}
+	if bnh.BlockHash != nil || bnh.RequireCanonical || bnh.BlockNumber == nil || *bnh.BlockNumber != 0x10 {
+		t.Fatalf("reused BlockNumberOrHash retained stale fields: %+v", bnh)
+	}
+	if err := json.Unmarshal([]byte(`{}`), &bnh); err == nil {
+		t.Fatal("expected empty {} BlockNumberOrHash to fail unmarshaling")
+	}
 }

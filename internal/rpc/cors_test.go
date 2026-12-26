@@ -448,3 +448,16 @@ func TestF7_OversizedCORSPreflightClosesPromptlyWithoutStalling(t *testing.T) {
 		t.Fatalf("oversized preflight took %v to close, want < 1s (must not stall for 5s ReadTimeout)", elapsed)
 	}
 }
+
+func TestCORSOriginMatcherNormalizesDefaultPorts(t *testing.T) {
+	m := NewCORSOriginMatcher([]string{"https://app.example.com", "http://local.example.com:80"})
+	if hdr, ok := m.Allows("https://app.example.com:443"); !ok || hdr != "https://app.example.com:443" {
+		t.Fatalf("https :443 should match default https origin, got (%q, %v)", hdr, ok)
+	}
+	if hdr, ok := m.Allows("http://local.example.com"); !ok || hdr != "http://local.example.com" {
+		t.Fatalf("http without port should match :80 allowlist entry, got (%q, %v)", hdr, ok)
+	}
+	if _, ok := m.Allows("https://app.example.com:8443"); ok {
+		t.Fatal("non-default port :8443 must not match default https origin")
+	}
+}

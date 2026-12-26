@@ -20,7 +20,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"strconv"
 	"strings"
@@ -271,7 +273,8 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 				}
 				itemIdx++
 				resp := h.handleCallMsg(cp, msg)
-				if resp != nil && h.batchResponseMaxSize != 0 && responseBytes+len(resp.Result) > h.batchResponseMaxSize {
+				respSize := respPayloadBytes(resp)
+				if resp != nil && h.batchResponseMaxSize != 0 && responseBytes+respSize > h.batchResponseMaxSize {
 					resp = nil
 					err := &internalServerError{errcodeResponseTooLarge, errMsgResponseTooLarge}
 					callBuffer.respondWithError(cp.ctx, h.conn, err)
@@ -279,7 +282,7 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 				}
 				callBuffer.pushResponse(resp)
 				if resp != nil && h.batchResponseMaxSize != 0 {
-					responseBytes += len(resp.Result)
+					responseBytes += respSize
 				}
 			}
 		}
@@ -465,7 +468,8 @@ func (h *handler) executeBatchParallel(cp *callProc, calls []*jsonrpcMessage, ca
 				for prefixNext < dispatchLimit && done[prefixNext] && !sizeExceeded && cp.ctx.Err() == nil {
 					r := results[prefixNext]
 					results[prefixNext] = nil
-					if r != nil && h.batchResponseMaxSize != 0 && prefixBytes+len(r.Result) > h.batchResponseMaxSize {
+					rSize := respPayloadBytes(r)
+					if r != nil && h.batchResponseMaxSize != 0 && prefixBytes+rSize > h.batchResponseMaxSize {
 						sizeExceeded = true
 						sendSizeErr = true
 						shrinkDispatchLimitLocked(prefixNext)
@@ -474,7 +478,7 @@ func (h *handler) executeBatchParallel(cp *callProc, calls []*jsonrpcMessage, ca
 					}
 					callBuffer.pushResponse(r)
 					if r != nil && h.batchResponseMaxSize != 0 {
-						prefixBytes += len(r.Result)
+						prefixBytes += rSize
 					}
 					prefixNext++
 					prefixAdvanced = true
@@ -499,7 +503,7 @@ func (h *handler) executeBatchParallel(cp *callProc, calls []*jsonrpcMessage, ca
 					}
 					for j := prefixNext; j < scanEnd; j++ {
 						if done[j] && results[j] != nil {
-							acc += len(results[j].Result)
+							acc += respPayloadBytes(results[j])
 							if prefixBytes+acc > h.batchResponseMaxSize {
 								if j < sizeCutoffLimit {
 									sizeCutoffLimit = j
@@ -601,7 +605,7 @@ func (h *handler) handleNonBatchCall(cp *callProc, msg *jsonrpcMessage) {
 			<-timeoutDone
 		}
 	}
-	if answer != nil && h.batchResponseMaxSize != 0 && len(answer.Result) > h.batchResponseMaxSize {
+	if answer != nil && h.batchResponseMaxSize != 0 && respPayloadBytes(answer) > h.batchResponseMaxSize {
 		answer = msg.errorResponse(&internalServerError{errcodeResponseTooLarge, errMsgResponseTooLarge})
 	}
 	h.addSubscriptions(cp.notifiers)
@@ -615,10 +619,42 @@ func (h *handler) handleNonBatchCall(cp *callProc, msg *jsonrpcMessage) {
 	}
 }
 
+func respPayloadBytes(msg *jsonrpcMessage) int {
+	if msg == nil {
+		return 0
+	}
+	n := len(msg.Result)
+	if len(msg.ID) > 64 {
+		n += len(msg.ID) - 64
+	}
+	if msg.Error != nil {
+		if len(msg.Error.Message) > 256 {
+			n += len(msg.Error.Message) - 256
+		}
+		switch d := msg.Error.Data.(type) {
+		case nil:
+		case string:
+			n += len(d)
+		case []byte:
+			n += len(d)
+		case json.RawMessage:
+			n += len(d)
+		default:
+			if enc, err := json.Marshal(d); err == nil {
+				n += len(enc)
+			}
+		}
+	}
+	return n
+}
+
 // close cancels all requests except for inflightReq and waits for
 // call goroutines to shut down.
 func (h *handler) close(err error, inflightReq *requestOp) {
 	h.cancelAllRequests(err, inflightReq)
+	if !errors.Is(err, io.EOF) {
+		h.cancelRoot()
+	}
 	h.callWG.Wait()
 	h.cancelRoot()
 	h.cancelServerSubscriptions(err)

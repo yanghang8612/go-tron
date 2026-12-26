@@ -97,7 +97,7 @@ func (api *API) createAssetIssue(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildContractTransaction(
 		corepb.Transaction_Contract_AssetIssueContract, c, 0)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -148,7 +148,7 @@ func (api *API) updateAsset(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildContractTransaction(
 		corepb.Transaction_Contract_UpdateAssetContract, c, 0)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -187,29 +187,47 @@ func (api *API) handleGetAssetIssueListByName(w http.ResponseWriter, r *http.Req
 		httpFieldErr(w, "value", err)
 		return
 	}
-	var all []*contractpb.AssetIssueContract
+	var items []*contractpb.AssetIssueContract
 	if boundFn == nil {
-		all, err = api.backend.GetAssetIssueList()
+		if api.archiveOpt.getAssetIssueListByName != nil {
+			items, err = api.archiveOpt.getAssetIssueListByName.GetAssetIssueListByNameContext(requestContext(r), nameBytes)
+		} else {
+			var all []*contractpb.AssetIssueContract
+			all, err = api.backend.GetAssetIssueList()
+			if err == nil {
+				for _, asset := range all {
+					if asset != nil && bytes.Equal(asset.GetName(), nameBytes) {
+						items = append(items, asset)
+					}
+				}
+			}
+		}
 	} else {
 		blockNum, ok := resolveBound(w, boundFn)
 		if !ok {
 			return
 		}
-		if api.archiveOpt.getAssetIssueListAt != nil {
-			all, err = api.archiveOpt.getAssetIssueListAt.GetAssetIssueListAtContext(requestContext(r), blockNum)
+		if api.archiveOpt.getAssetIssueListByNameAt != nil {
+			items, err = api.archiveOpt.getAssetIssueListByNameAt.GetAssetIssueListByNameAtContext(requestContext(r), nameBytes, blockNum)
 		} else {
-			all, err = api.backend.GetAssetIssueListAt(blockNum)
+			var all []*contractpb.AssetIssueContract
+			if api.archiveOpt.getAssetIssueListAt != nil {
+				all, err = api.archiveOpt.getAssetIssueListAt.GetAssetIssueListAtContext(requestContext(r), blockNum)
+			} else {
+				all, err = api.backend.GetAssetIssueListAt(blockNum)
+			}
+			if err == nil {
+				for _, asset := range all {
+					if asset != nil && bytes.Equal(asset.GetName(), nameBytes) {
+						items = append(items, asset)
+					}
+				}
+			}
 		}
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
-	}
-	var items []*contractpb.AssetIssueContract
-	for _, asset := range all {
-		if asset != nil && bytes.Equal(asset.GetName(), nameBytes) {
-			items = append(items, asset)
-		}
 	}
 	writeAssetIssueList(w, items, visible)
 }
@@ -245,7 +263,7 @@ func (api *API) clearABI(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildContractTransaction(
 		corepb.Transaction_Contract_ClearABIContract, c, 0)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -293,7 +311,7 @@ func (api *API) updateSetting(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildContractTransaction(
 		corepb.Transaction_Contract_UpdateSettingContract, c, 0)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -335,7 +353,7 @@ func (api *API) updateEnergyLimit(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildContractTransaction(
 		corepb.Transaction_Contract_UpdateEnergyLimitContract, c, 0)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {

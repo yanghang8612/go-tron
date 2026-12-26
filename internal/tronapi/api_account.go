@@ -36,7 +36,7 @@ func (api *API) createAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildCreateAccountTransaction(owner, account)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -71,7 +71,7 @@ func (api *API) updateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildUpdateAccountTransaction(owner, name)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -106,7 +106,7 @@ func (api *API) setAccountId(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildSetAccountIdTransaction(owner, accountID)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -214,7 +214,7 @@ func (api *API) accountPermissionUpdate(w http.ResponseWriter, r *http.Request) 
 	}
 	tx, err := api.backend.BuildAccountPermissionUpdateTransaction(c)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {

@@ -36,7 +36,7 @@ var log = gtronlog.NewModule("api/http")
 
 // ServerOptions configures optional HTTP API server behavior.
 type ServerOptions struct {
-	Addr               string        // optional bind host (empty binds all interfaces, e.g. ":8090")
+	Addr               string // optional bind host (empty binds all interfaces, e.g. ":8090")
 	RateLimiter        *ratelimit.Manager
 	MaxRequestSize     int           // <= 0 uses DefaultMaxRequestSize
 	CORSAllowedOrigins []string      // empty disables CORS headers/preflight
@@ -57,6 +57,8 @@ type Server struct {
 	api        *API
 	listener   net.Listener
 	started    bool
+	baseCancel context.CancelFunc
+	inFlightWG sync.WaitGroup
 }
 
 func NewServer(backend Backend, port int) *Server {
@@ -133,24 +135,35 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 		writeTimeout = defaultHTTPWriteTimeout
 	}
 
-	return &Server{
-		httpServer: &http.Server{
-			Addr:                         formatBindAddr(opts.Addr, port),
-			Handler:                      handler,
-			DisableGeneralOptionsHandler: true,
-			ReadHeaderTimeout:            defaultHTTPReadHeaderTimeout,
-			ReadTimeout:                  defaultHTTPReadTimeout,
-			WriteTimeout:                 writeTimeout,
-			IdleTimeout:                  defaultHTTPIdleTimeout,
-			ConnContext: func(ctx context.Context, c net.Conn) context.Context {
-				if cc, ok := c.(*chunkBoundaryConn); ok {
-					return context.WithValue(ctx, chunkBoundaryCtxKey{}, cc.state)
-				}
-				return ctx
-			},
-		},
-		api: api,
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	srv := &Server{
+		api:        api,
+		baseCancel: baseCancel,
 	}
+	trackedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.inFlightWG.Add(1)
+		defer srv.inFlightWG.Done()
+		reqCtx, cancel := rpc.WithHTTPRequestDeadlineCancel(r.Context(), time.Now())
+		defer cancel()
+		handler.ServeHTTP(w, r.WithContext(reqCtx))
+	})
+	srv.httpServer = &http.Server{
+		Addr:                         formatBindAddr(opts.Addr, port),
+		Handler:                      trackedHandler,
+		DisableGeneralOptionsHandler: true,
+		ReadHeaderTimeout:            defaultHTTPReadHeaderTimeout,
+		ReadTimeout:                  defaultHTTPReadTimeout,
+		WriteTimeout:                 writeTimeout,
+		IdleTimeout:                  defaultHTTPIdleTimeout,
+		BaseContext:                  func(net.Listener) context.Context { return baseCtx },
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			if cc, ok := c.(*chunkBoundaryConn); ok {
+				return context.WithValue(ctx, chunkBoundaryCtxKey{}, cc.state)
+			}
+			return ctx
+		},
+	}
+	return srv
 }
 
 // Handler returns the configured HTTP handler (including middleware) for tests.
@@ -202,7 +215,12 @@ func (s *Server) Start() error {
 func (s *Server) Stop() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return s.httpServer.Shutdown(ctx)
+	err := s.httpServer.Shutdown(ctx)
+	if s.baseCancel != nil {
+		s.baseCancel()
+	}
+	s.inFlightWG.Wait()
+	return err
 }
 
 // jettyBadMessageError mirrors org.eclipse.jetty.http.BadMessageException raised

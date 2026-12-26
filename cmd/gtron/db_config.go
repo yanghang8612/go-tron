@@ -56,7 +56,7 @@ func openPebbleDB(ctx *cli.Context, path string) (ethdb.KeyValueStore, error) {
 		}
 		return hot, nil
 	}
-	historyPath := ctx.String(historyStoreFlag.Name)
+	historyPath := cliString(ctx, historyStoreFlag.Name)
 	if historyPath == "" {
 		historyPath = filepath.Join(filepath.Dir(path), "history")
 	}
@@ -87,8 +87,8 @@ func openPebbleDB(ctx *cli.Context, path string) (ethdb.KeyValueStore, error) {
 // staying lightweight (256 MiB / 500 handles) unless explicitly overridden.
 func resolveOfflineDBCacheHandles(ctx *cli.Context) (int, int, error) {
 	cache := defaultOfflineDBCacheMiB
-	if ctx.IsSet("db.cache") {
-		cache = ctx.Int("db.cache")
+	if cliIsSet(ctx, "db.cache") {
+		cache = cliInt(ctx, "db.cache")
 	}
 	if cache <= 0 {
 		return 0, 0, fmt.Errorf("--db.cache must be positive")

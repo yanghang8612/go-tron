@@ -171,14 +171,16 @@ func runRetireTarget(args []string) (retErr error) {
 			retErr = errors.Join(retErr, stageDB.Close())
 		}
 	}()
-	hotDB, err = rawdb.NewPebbleDBReadOnly(hot, 64, 128)
+	openedHotRO, err := openHotWithOptionalDirectHistoryReadOnly(hot)
 	if err != nil {
 		return err
 	}
-	stageDB, err = rawdb.NewHistoryStagingPebbleDB(stage, 64, 128, true)
+	hotDB = openedHotRO
+	openedStageRO, err := rawdb.NewHistoryStagingPebbleDB(stage, 64, 128, true)
 	if err != nil {
 		return err
 	}
+	stageDB = openedStageRO
 	manifest, err := loadCleanupManifest(cold, expected)
 	if err != nil {
 		return err
@@ -317,7 +319,7 @@ func runRetireTarget(args []string) (retErr error) {
 		}
 		verifyCtx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 		defer cancel()
-		h, err := rawdb.NewPebbleDBReadOnly(hot, 64, 128)
+		h, err := openHotWithOptionalDirectHistoryReadOnly(hot)
 		if err != nil {
 			retErr = errors.Join(retErr, err)
 			return
@@ -348,14 +350,16 @@ func runRetireTarget(args []string) (retErr error) {
 	tune.MemTableSizeBytes = 64 << 20
 	tune.MaxConcurrentCompactions = 1
 	tune.DisableAutomaticCompactions = false
-	hotDB, err = rawdb.NewPebbleDBWithOptions(hot, 128, 128, tune)
+	openedHotRW, err := openHotWithOptionalDirectHistoryWritable(hot, 128, 128, tune)
 	if err != nil {
 		return err
 	}
-	stageDB, err = rawdb.NewHistoryStagingPebbleDB(stage, 128, 128, false)
+	hotDB = openedHotRW
+	openedStageRW, err := rawdb.NewHistoryStagingPebbleDB(stage, 128, 128, false)
 	if err != nil {
 		return err
 	}
+	stageDB = openedStageRW
 	current, manager, err := inspectRetirePlan(ctx, hotDB, stageDB, *from, *through, *window)
 	if err != nil {
 		return err

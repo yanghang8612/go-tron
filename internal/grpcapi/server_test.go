@@ -93,6 +93,7 @@ type testBackend struct {
 	lastConstantContract    common.Address
 	lastEstimateContract    common.Address
 	buildContractErr        error
+	onBuildContract         func(corepb.Transaction_Contract_ContractType, proto.Message)
 }
 
 func (b *testBackend) CurrentBlock() *types.Block { return b.block }
@@ -229,9 +230,15 @@ func (b *testBackend) GetBlocksByRange(start, end uint64) ([]*types.Block, error
 	return nil, nil
 }
 func (b *testBackend) BuildTransferTransaction(owner, to common.Address, amount int64) (*corepb.Transaction, error) {
+	if b.buildContractErr != nil {
+		return nil, b.buildContractErr
+	}
 	return nil, nil
 }
 func (b *testBackend) BuildDeployContractTransaction(owner common.Address, abi string, bytecode []byte, feeLimit, callValue int64, name string, consumePercent, originEnergyLimit int64) (*corepb.Transaction, error) {
+	if b.buildContractErr != nil {
+		return nil, b.buildContractErr
+	}
 	if b.deployTx != nil {
 		return b.deployTx, nil
 	}
@@ -643,6 +650,9 @@ func (b *testBackend) BuildUnfreezeBalanceV1Transaction(owner common.Address, re
 	return nil, nil
 }
 func (b *testBackend) BuildContractTransaction(contractType corepb.Transaction_Contract_ContractType, contract proto.Message, feeLimit int64) (*corepb.Transaction, error) {
+	if b.onBuildContract != nil {
+		b.onBuildContract(contractType, contract)
+	}
 	if b.buildContractErr != nil {
 		return nil, b.buildContractErr
 	}
@@ -2186,4 +2196,120 @@ func TestExchangeCreateContractValidateErrorMapsToExtensionCode(t *testing.T) {
 	if resp.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR {
 		t.Fatalf("ExchangeCreate Result.Code = %v, want CONTRACT_VALIDATE_ERROR", resp.GetResult().GetCode())
 	}
+}
+
+func TestVoteWitnessAccount2RejectsNilVoteAndPreservesDuplicates(t *testing.T) {
+	var captured *contractpb.VoteWitnessContract
+	be := &testBackend{
+		onBuildContract: func(ct corepb.Transaction_Contract_ContractType, msg proto.Message) {
+			if vw, ok := msg.(*contractpb.VoteWitnessContract); ok {
+				captured = vw
+			}
+		},
+	}
+	client := newTestClient(t, be)
+	owner := common.Address{0x41, 0x01}.Bytes()
+	w1 := common.Address{0x41, 0x02}.Bytes()
+
+	// 1) Nil *Vote element must return InvalidArgument instead of panicking!
+	_, err := client.VoteWitnessAccount2(context.Background(), &contractpb.VoteWitnessContract{
+		OwnerAddress: owner,
+		Votes:        []*contractpb.VoteWitnessContract_Vote{nil},
+	})
+	// Note: protobuf wire marshal serializes a nil element in repeated message slice
+	// as an empty Vote{} on the client side; calling Server directly tests in-process nil pointer safety.
+	srv := grpcapi.NewServer(be, "")
+	if _, directErr := srv.VoteWitnessAccount2(context.Background(), &contractpb.VoteWitnessContract{
+		OwnerAddress: owner,
+		Votes:        []*contractpb.VoteWitnessContract_Vote{nil},
+	}); status.Code(directErr) != codes.InvalidArgument {
+		t.Fatalf("direct VoteWitnessAccount2(nil vote) err = %v, want InvalidArgument", directErr)
+	}
+	_ = err
+
+	// 2) Duplicate witness entries MUST be preserved in order (not collapsed by a Go map)!
+	_, err = client.VoteWitnessAccount2(context.Background(), &contractpb.VoteWitnessContract{
+		OwnerAddress: owner,
+		Votes: []*contractpb.VoteWitnessContract_Vote{
+			{VoteAddress: w1, VoteCount: 10},
+			{VoteAddress: w1, VoteCount: 20},
+		},
+	})
+	if err != nil {
+		t.Fatalf("VoteWitnessAccount2: %v", err)
+	}
+	if captured == nil || len(captured.Votes) != 2 || captured.Votes[0].VoteCount != 10 || captured.Votes[1].VoteCount != 20 {
+		t.Fatalf("VoteWitnessAccount2 collapsed duplicate votes: got %+v", captured)
+	}
+}
+
+func TestGRPCProtobufAdmissionGuardAndBuilderValidateMapping(t *testing.T) {
+	be := &testBackend{
+		buildContractErr: &tronapi.ContractValidateError{Err: errors.New("amount must be greater than 0")},
+	}
+	srv := grpcapi.NewServer(be, "127.0.0.1:0")
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer func() { _ = srv.Stop() }()
+
+	conn, err := grpc.Dial(srv.ListenAddr(), grpc.WithInsecure())
+	if err != nil {
+		t.Fatalf("grpc.Dial: %v", err)
+	}
+	defer conn.Close()
+	client := apipb.NewWalletClient(conn)
+
+	// 1. CreateTransaction2 & DeployContract map ContractValidateError to Return_CONTRACT_VALIDATE_ERROR (status OK).
+	owner := common.Address{0x41, 0x01}.Bytes()
+	to := common.Address{0x41, 0x02}.Bytes()
+	ext, err := client.CreateTransaction2(context.Background(), &contractpb.TransferContract{
+		OwnerAddress: owner,
+		ToAddress:    to,
+		Amount:       -1,
+	})
+	if err != nil {
+		t.Fatalf("CreateTransaction2 should return Result error, got transport err: %v", err)
+	}
+	if ext.GetResult().GetResult() || ext.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR {
+		t.Fatalf("CreateTransaction2 Result = %+v, want CONTRACT_VALIDATE_ERROR", ext.GetResult())
+	}
+
+	depExt, err := client.DeployContract(context.Background(), &contractpb.CreateSmartContract{
+		OwnerAddress: owner,
+		NewContract:  &contractpb.SmartContract{ConsumeUserResourcePercent: 500},
+	})
+	if err != nil {
+		t.Fatalf("DeployContract should return Result error, got transport err: %v", err)
+	}
+	if depExt.GetResult().GetResult() || depExt.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR {
+		t.Fatalf("DeployContract Result = %+v, want CONTRACT_VALIDATE_ERROR", depExt.GetResult())
+	}
+
+	// 2. Guarded proto codec rejects legacy StartGroup/EndGroup wire tags and >50,000 fields BEFORE unmarshal.
+	groupPayload := []byte{0x0b, 0x0c} // field 1 StartGroup (wt=3), field 1 EndGroup (wt=4)
+	var out apipb.NumberMessage
+	err = conn.Invoke(context.Background(), "/protocol.Wallet/GetBurnTrx", groupPayload, &out, grpc.CallContentSubtype("proto"), grpc.ForceCodec(rawBytesTestCodec{}))
+	if err == nil || !strings.Contains(err.Error(), "protobuf request rejected by admission guard") {
+		t.Fatalf("StartGroup gRPC wire payload err = %v, want admission guard rejection", err)
+	}
+
+	manyFields := bytes.Repeat([]byte{0x08, 0x01}, 50001) // 50,001 varint field occurrences
+	err = conn.Invoke(context.Background(), "/protocol.Wallet/GetBurnTrx", manyFields, &out, grpc.CallContentSubtype("proto"), grpc.ForceCodec(rawBytesTestCodec{}))
+	if err == nil || !strings.Contains(err.Error(), "protobuf request rejected by admission guard") {
+		t.Fatalf(">50,000-field gRPC wire payload err = %v, want admission guard rejection", err)
+	}
+}
+
+type rawBytesTestCodec struct{}
+
+func (rawBytesTestCodec) Name() string { return "proto" }
+func (rawBytesTestCodec) Marshal(v any) ([]byte, error) {
+	if raw, ok := v.([]byte); ok {
+		return raw, nil
+	}
+	return proto.Marshal(v.(proto.Message))
+}
+func (rawBytesTestCodec) Unmarshal(data []byte, v any) error {
+	return proto.Unmarshal(data, v.(proto.Message))
 }

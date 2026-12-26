@@ -275,3 +275,78 @@ func TestRouteCensusColdIntervalsAndMissingRoute(t *testing.T) {
 		t.Fatalf("old-epoch route misread as COLD: %+v", stale)
 	}
 }
+
+func TestOpenHotWithOptionalDirectHistoryWritableAndTypedNilSafety(t *testing.T) {
+	// 1. Failing open MUST return an untyped nil ethdb.KeyValueStore so
+	// `if store != nil { store.Close() }` in deferred cleanup never panics.
+	badPath := filepath.Join(t.TempDir(), "not-a-dir-file")
+	if err := os.WriteFile(badPath, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openHotWithOptionalDirectHistoryWritable(badPath, 16, 32, rawdb.DefaultPebbleOptions())
+	if err == nil {
+		_ = store.Close()
+		t.Fatal("expected openHotWithOptionalDirectHistoryWritable on regular file to fail")
+	}
+	if store != nil {
+		t.Fatalf("expected untyped nil store on open error, got %T (%v)", store, store)
+	}
+
+	// 2. Split chaindata/ + history/ directory routes direct-history keys to history/.
+	root := t.TempDir()
+	hotDir := filepath.Join(root, "chaindata")
+	histDir := filepath.Join(root, "history")
+	hotInit, err := rawdb.NewPebbleDB(hotDir, 16, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.MarkDirectHistoryLayout(hotInit); err != nil {
+		_ = hotInit.Close()
+		t.Fatal(err)
+	}
+	if err := hotInit.Close(); err != nil {
+		t.Fatal(err)
+	}
+	histInit, err := rawdb.NewDirectHistoryPebbleDB(histDir, 16, 32, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := histInit.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rwStore, err := openHotWithOptionalDirectHistoryWritable(hotDir, 32, 64, rawdb.DefaultPebbleOptions())
+	if err != nil {
+		t.Fatalf("openHotWithOptionalDirectHistoryWritable split store: %v", err)
+	}
+	var bh [32]byte
+	bh[31] = 0x42
+	if err := rawdb.WriteStateTxRange(rwStore, 1, bh, 1, 2); err != nil {
+		_ = rwStore.Close()
+		t.Fatalf("WriteStateTxRange via split writable store: %v", err)
+	}
+	if err := rwStore.Close(); err != nil {
+		t.Fatalf("close split writable store: %v", err)
+	}
+
+	// Verify StateTxRange landed in history/, NOT chaindata/!
+	hotOnly, err := rawdb.NewPebbleDBReadOnly(hotDir, 16, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := rawdb.ReadStateTxRange(hotOnly, 1); err != nil || ok {
+		_ = hotOnly.Close()
+		t.Fatalf("StateTxRange unexpectedly written to chaindata/: ok=%v err=%v", ok, err)
+	}
+	_ = hotOnly.Close()
+
+	roSplit, err := openHotWithOptionalDirectHistoryReadOnly(hotDir)
+	if err != nil {
+		t.Fatalf("openHotWithOptionalDirectHistoryReadOnly: %v", err)
+	}
+	defer roSplit.Close()
+	got, ok, err := rawdb.ReadStateTxRange(roSplit, 1)
+	if err != nil || !ok || got.BeginTxNum != 1 || got.EndTxNum != 2 {
+		t.Fatalf("ReadStateTxRange via split RO store = %+v ok=%v err=%v", got, ok, err)
+	}
+}

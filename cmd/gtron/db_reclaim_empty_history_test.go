@@ -122,3 +122,55 @@ func TestReclaimEmptyHistoryFailedAdmissionReopensAndReportsJSON(t *testing.T) {
 		}
 	}
 }
+
+func TestReclaimEmptyHistoryInspectsAndCompactsSplitHistoryStore(t *testing.T) {
+	dir := t.TempDir()
+	chainDB, err := rawdb.NewPebbleDB(chainDataDir(dir), 16, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedOfflineBoundary(t, chainDB)
+	// Flush chaindata cleanly so WAL is empty.
+	if err := chainDB.Compact(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := chainDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	histDB, err := rawdb.NewDirectHistoryPebbleDB(historyDataDir(dir), 16, 16, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := histDB.Compact(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := histDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	manifest := statesnapshots.NewManifest(0, 0, nil)
+	manifest.Progress = &statesnapshots.Progress{HotPruneBlockNum: 8}
+	if err := statesnapshots.PublishManifest(stateSnapshotsDir(dir), manifest); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	cliApp := &cli.App{
+		Writer:    &stdout,
+		ErrWriter: &stderr,
+		Flags:     []cli.Flag{dataDirFlag},
+		Commands:  []*cli.Command{dbCommand()},
+	}
+	installInheritedFlagPropagation(cliApp.Commands)
+	// Pass --datadir BEFORE subcommand ("gtron --datadir <dir> db reclaim-empty-history ...")
+	// to verify BOTH H-03 flag inheritance AND H-02 split gtron/history/ targeting!
+	if err := cliApp.Run([]string{"gtron", "--datadir", dir, "db", "reclaim-empty-history", "--through-block", "8", "--min-free-gib", "1", "--allow-wal-replay", "--yes"}); err != nil {
+		t.Fatalf("reclaim-empty-history on split history failed: %v (stderr=%s)", err, stderr.String())
+	}
+	var report reclaimEmptyHistoryReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("unmarshal report: %v (%s)", err, stdout.String())
+	}
+	if report.Historydata != historyDataDir(dir) || !report.VerifiedAfterReopen {
+		t.Fatalf("expected split historydata=%q and VerifiedAfterReopen=true, got %+v", historyDataDir(dir), report)
+	}
+}

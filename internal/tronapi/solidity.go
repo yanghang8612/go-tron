@@ -2,6 +2,7 @@ package tronapi
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/tronprotocol/go-tron/common"
 )
@@ -184,7 +185,7 @@ func (api *API) pbftBoundNum() (uint64, error) {
 	}
 	bound := uint64(n)
 	if head := api.backend.CurrentBlock(); head != nil && bound > head.Number() {
-		bound = head.Number()
+		return api.solidBoundNum()
 	}
 	return bound, nil
 }
@@ -804,6 +805,10 @@ func (api *API) handleGetTransactionInfoByIDAtBound(w http.ResponseWriter, r *ht
 		return
 	}
 	if !api.transactionWithinBound(w, hash, boundFn) {
+		return
+	}
+	if r != nil && r.URL != nil && strings.HasSuffix(strings.ToLower(r.URL.Path), "/gettransactionreceiptbyid") {
+		api.writeTransactionReceiptByIDVisible(w, hash, visible)
 		return
 	}
 	api.writeTransactionInfoByIDVisible(w, hash, visible)

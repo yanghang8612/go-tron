@@ -566,10 +566,11 @@ func executeRepairTargetCold(ctx context.Context, report *repairReport, e repair
 	tune.MemTableSizeBytes = 64 << 20
 	tune.MaxConcurrentCompactions = 1
 	tune.DisableAutomaticCompactions = false
-	*e.hotDB, err = rawdb.NewPebbleDBWithOptions(e.hotPath, 128, 128, tune)
+	openedHot, err := openHotWithOptionalDirectHistoryWritable(e.hotPath, 128, 128, tune)
 	if err != nil {
 		return err
 	}
+	*e.hotDB = openedHot
 	current, manager, err := inspectRetirePlan(ctx, *e.hotDB, *e.stageDB, e.fromBucket, e.throughBucket, e.window)
 	if err != nil {
 		return err
@@ -705,7 +706,7 @@ func verifyRepairReopen(ctx context.Context, report *repairReport, e repairExecu
 	if err := e.fence(ctx); err != nil {
 		return err
 	}
-	hot, err := rawdb.NewPebbleDBReadOnly(e.hotPath, 64, 128)
+	hot, err := openHotWithOptionalDirectHistoryReadOnly(e.hotPath)
 	if err != nil {
 		return err
 	}

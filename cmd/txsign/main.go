@@ -16,15 +16,25 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/tronprotocol/go-tron/crypto"
 )
 
+func trimHexPrefix(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		return s[2:]
+	}
+	return s
+}
+
 func signTransactionJSON(input []byte, keyHex string) ([]byte, error) {
-	keyBytes, err := hex.DecodeString(keyHex)
+	keyBytes, err := hex.DecodeString(trimHexPrefix(keyHex))
 	if err != nil {
 		return nil, fmt.Errorf("invalid hex key: %w", err)
 	}
@@ -92,8 +102,24 @@ func signTransactionJSON(input []byte, keyHex string) ([]byte, error) {
 }
 
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: txsign <hex-private-key>")
+	keyFile := flag.String("key-file", "", "path to file containing hex private key (recommended over positional argv)")
+	flag.Parse()
+
+	var keyHex string
+	switch {
+	case *keyFile != "":
+		raw, err := os.ReadFile(*keyFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "read key file: %v\n", err)
+			os.Exit(1)
+		}
+		keyHex = strings.TrimSpace(string(raw))
+	case os.Getenv("GTRON_TXSIGN_KEY") != "":
+		keyHex = strings.TrimSpace(os.Getenv("GTRON_TXSIGN_KEY"))
+	case flag.NArg() >= 1:
+		keyHex = flag.Arg(0)
+	default:
+		fmt.Fprintln(os.Stderr, "usage: txsign [--key-file <path>] [<hex-private-key>] (or set GTRON_TXSIGN_KEY)")
 		os.Exit(1)
 	}
 
@@ -103,7 +129,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	outBytes, err := signTransactionJSON(input, os.Args[1])
+	outBytes, err := signTransactionJSON(input, keyHex)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

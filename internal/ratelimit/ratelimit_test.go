@@ -816,3 +816,76 @@ func TestArchiveNamespaceIndependentRateLimiting(t *testing.T) {
 		t.Fatalf("/walletarchive/getmemofee expected allow in own bucket, got ok=%v tier=%q", ok, tier)
 	}
 }
+
+func TestRateLimitAuditEdgeCases_MiddleCancelXFFAndExactPath(t *testing.T) {
+	// 1. Middle waiter cancellation must not rewind nextFreeTicket onto later active waiters.
+	clk := newFakeClock()
+	lim := newSmoothRateLimiter(1.0, clk.Now)
+	if !lim.TryAcquire() {
+		t.Fatal("initial TryAcquire must succeed")
+	}
+	ctxMid, cancelMid := context.WithCancel(context.Background())
+	midDone := make(chan bool, 1)
+	go func() { midDone <- lim.Acquire(ctxMid, 5*time.Second) }()
+	time.Sleep(10 * time.Millisecond)
+
+	ctxTail, cancelTail := context.WithCancel(context.Background())
+	defer cancelTail()
+	tailDone := make(chan bool, 1)
+	go func() { tailDone <- lim.Acquire(ctxTail, 5*time.Second) }()
+	time.Sleep(10 * time.Millisecond)
+
+	cancelMid()
+	if <-midDone {
+		t.Fatal("cancelled middle waiter must return false")
+	}
+	// Advancing 2s reaches the tail waiter's slot (+2s); a new TryAcquire must NOT
+	// steal that +2s slot before advancing past +3s.
+	clk.Advance(2 * time.Second)
+	if lim.TryAcquire() {
+		t.Fatal("middle waiter cancellation rewound nextFreeTicket onto tail waiter's +2s slot")
+	}
+	cancelTail()
+	<-tailDone
+
+	// 2. X-Forwarded-For stops on unparseable token ("unknown"), strips IPv6 zone IDs,
+	//    and ClientIP picks the rightmost X-Real-IP header.
+	cfg := DefaultConfig()
+	cfg.TrustProxyHeaders = true
+	cfg.TrustedProxies = []string{"127.0.0.1/32", "::1/128"}
+	mgr, err := NewManager(cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	reqXFF, _ := http.NewRequest(http.MethodGet, "http://localhost/wallet/getnowblock", nil)
+	reqXFF.RemoteAddr = "127.0.0.1:54321"
+	reqXFF.Header.Set("X-Forwarded-For", "203.0.113.9, unknown, 127.0.0.1")
+	if got := mgr.ClientIP(reqXFF); got == "203.0.113.9" {
+		t.Fatalf("ClientIP walked past unparseable XFF hop into client-spoofed IP: got %q", got)
+	}
+	reqZone, _ := http.NewRequest(http.MethodGet, "http://localhost/wallet/getnowblock", nil)
+	reqZone.RemoteAddr = "[::1%lo0]:54321"
+	reqZone.Header.Add("X-Real-IP", "198.51.100.1")
+	reqZone.Header.Add("X-Real-IP", "198.51.100.2")
+	if got := mgr.ClientIP(reqZone); got != "198.51.100.2" {
+		t.Fatalf("zoned IPv6 proxy + multi X-Real-IP = %q, want 198.51.100.2", got)
+	}
+
+	// 3. TRONHTTPComponentName matches exact ServeMux casing and rejects traversal / uppercase 404 paths.
+	for _, bad := range []string{
+		"/wallet/TRIGGERCONSTANTCONTRACT",
+		"/wallet/foo/../triggerconstantcontract",
+		"/WALLET/getnowblock",
+		"/wallet//getnowblock",
+	} {
+		if got := TRONHTTPComponentName(bad); got != UnknownHTTPComponentName {
+			t.Fatalf("TRONHTTPComponentName(%q) = %q, want %q", bad, got, UnknownHTTPComponentName)
+		}
+	}
+	if got := TRONHTTPComponentName("/wallet/getReward"); got != "GetRewardServlet" {
+		t.Fatalf("TRONHTTPComponentName(/wallet/getReward) = %q, want GetRewardServlet", got)
+	}
+	if got := TRONHTTPComponentName("/wallet/getBrokerage"); got != "GetBrokerageServlet" {
+		t.Fatalf("TRONHTTPComponentName(/wallet/getBrokerage) = %q, want GetBrokerageServlet", got)
+	}
+}

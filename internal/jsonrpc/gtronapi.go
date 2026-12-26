@@ -13,9 +13,9 @@ import (
 )
 
 const (
-	precompileCallsDefaultLimit      = 100
-	precompileCallsMaxLimit          = 1000
-	precompileCallsMaxHydratedLimit  = 100
+	precompileCallsDefaultLimit     = 100
+	precompileCallsMaxLimit         = 1000
+	precompileCallsMaxHydratedLimit = 100
 )
 
 // GtronAPI exposes go-tron-specific operational diagnostics and precompile
@@ -153,17 +153,17 @@ func (api *GtronAPI) GetPrecompileCalls(ctx context.Context, filter PrecompileCa
 	head := api.backend.BlockNumber()
 	fromBlock := uint64(0)
 	if filter.FromBlock != nil && strings.TrimSpace(*filter.FromBlock) != "" {
-		n, _, err := resolveBlockTag(*filter.FromBlock, api.backend.BlockNumber, api.backend.SolidifiedBlockNum)
+		n, _, err := resolveBlockTagForBackend(*filter.FromBlock, api.backend)
 		if err != nil {
-			return nil, &invalidParamsError{message: fmt.Sprintf("gtron_getPrecompileCalls: invalid fromBlock: %v", err)}
+			return nil, wrapBlockTagError("gtron_getPrecompileCalls: invalid fromBlock: ", err)
 		}
 		fromBlock = n
 	}
 	toBlock := head
 	if filter.ToBlock != nil && strings.TrimSpace(*filter.ToBlock) != "" {
-		n, _, err := resolveBlockTag(*filter.ToBlock, api.backend.BlockNumber, api.backend.SolidifiedBlockNum)
+		n, _, err := resolveBlockTagForBackend(*filter.ToBlock, api.backend)
 		if err != nil {
-			return nil, &invalidParamsError{message: fmt.Sprintf("gtron_getPrecompileCalls: invalid toBlock: %v", err)}
+			return nil, wrapBlockTagError("gtron_getPrecompileCalls: invalid toBlock: ", err)
 		}
 		toBlock = n
 	}

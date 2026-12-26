@@ -259,14 +259,14 @@ func (b *bfOverlayBatch) Replay(w ethdb.KeyValueWriter) error {
 func (b *bfOverlayBatch) Close() {}
 
 type bfOverlayIter struct {
-	baseIt    ethdb.Iterator
-	deltaIt   ethdb.Iterator
-	init      bool
-	baseOK    bool
-	deltaOK   bool
-	curKey    []byte
-	curVal    []byte
-	err       error
+	baseIt  ethdb.Iterator
+	deltaIt ethdb.Iterator
+	init    bool
+	baseOK  bool
+	deltaOK bool
+	curKey  []byte
+	curVal  []byte
+	err     error
 }
 
 func (it *bfOverlayIter) Next() bool {
@@ -679,8 +679,30 @@ func runCallTraceBackfill(ctx context.Context, cfg callTraceBackfillConfig) (*ca
 	if err != nil {
 		return nil, err
 	}
-	prog.FromBlock = cfg.FromBlock
-	prog.ToBlock = cfg.ToBlock
+	if prog.SegmentBlocks != 0 && prog.SegmentBlocks != cfg.SegmentBlocks {
+		prog.Completed = nil
+		prog.Compacted = nil
+		prog.Routing = nil
+		prog.FromBlock = 0
+		prog.ToBlock = 0
+	}
+	// Clear derived compacted/routing pointers whenever the requested bounds no
+	// longer match existing compacted segments so a narrower or shifted rerun
+	// never causes import-call-traces to publish stale wider artifacts.
+	if len(prog.Compacted) > 0 {
+		compFrom := prog.Compacted[0].FromTxNum
+		compTo := prog.Compacted[len(prog.Compacted)-1].ToTxNum
+		if compFrom != cfg.FromBlock || compTo != cfg.ToBlock {
+			prog.Compacted = nil
+			prog.Routing = nil
+		}
+	}
+	if prog.FromBlock == 0 || cfg.FromBlock < prog.FromBlock {
+		prog.FromBlock = cfg.FromBlock
+	}
+	if cfg.ToBlock > prog.ToBlock {
+		prog.ToBlock = cfg.ToBlock
+	}
 	prog.SegmentBlocks = cfg.SegmentBlocks
 
 	// Build list of base segments covering [FromBlock, ToBlock] aligned to SegmentBlocks.
@@ -688,17 +710,37 @@ func runCallTraceBackfill(ctx context.Context, cfg callTraceBackfillConfig) (*ca
 		from uint64
 		to   uint64
 	}
+	var validCompacted []statesnapshots.SegmentRef
+	for _, cref := range prog.Compacted {
+		if err := statesnapshots.CheckCallTraceSegment(cfg.OutputDir, cref); err == nil {
+			validCompacted = append(validCompacted, cref)
+		}
+	}
+	isCoveredByCompacted := func(j segJob) bool {
+		for _, cref := range validCompacted {
+			if cref.FromTxNum <= j.from && cref.ToTxNum >= j.to {
+				return true
+			}
+		}
+		return false
+	}
+
 	completedByRange := make(map[segJob]statesnapshots.SegmentRef, len(prog.Completed))
+	retiredCompletedByRange := make(map[segJob]statesnapshots.SegmentRef, len(prog.Completed))
 	for _, ref := range prog.Completed {
-		// Verify completed segment still exists and is intact on resume.
+		job := segJob{from: ref.FromTxNum, to: ref.ToTxNum}
+		// Verify completed segment still exists and is intact on resume, or was
+		// already compacted into a verified validCompacted segment.
 		if err := statesnapshots.CheckCallTraceSegment(cfg.OutputDir, ref); err == nil {
-			completedByRange[segJob{from: ref.FromTxNum, to: ref.ToTxNum}] = ref
+			completedByRange[job] = ref
+		} else if isCoveredByCompacted(job) {
+			retiredCompletedByRange[job] = ref
 		}
 	}
 
 	var allJobs []segJob
 	for cur := cfg.FromBlock; cur <= cfg.ToBlock; {
-		end := ((cur / cfg.SegmentBlocks) + 1)*cfg.SegmentBlocks - 1
+		end := ((cur/cfg.SegmentBlocks)+1)*cfg.SegmentBlocks - 1
 		if end > cfg.ToBlock {
 			end = cfg.ToBlock
 		}
@@ -708,7 +750,7 @@ func runCallTraceBackfill(ctx context.Context, cfg callTraceBackfillConfig) (*ca
 
 	var pending []segJob
 	for _, j := range allJobs {
-		if _, done := completedByRange[j]; !done {
+		if _, done := completedByRange[j]; !done && !isCoveredByCompacted(j) {
 			pending = append(pending, j)
 		}
 	}
@@ -730,10 +772,10 @@ func runCallTraceBackfill(ctx context.Context, cfg callTraceBackfillConfig) (*ca
 		}
 
 		var (
-			mu           sync.Mutex
-			blocksDone   atomic.Uint64
-			firstErr     error
-			wg           sync.WaitGroup
+			mu                     sync.Mutex
+			blocksDone             atomic.Uint64
+			firstErr               error
+			wg                     sync.WaitGroup
 			shardCtx, cancelShards = context.WithCancel(ctx)
 		)
 		defer cancelShards()
@@ -797,6 +839,7 @@ func runCallTraceBackfill(ctx context.Context, cfg callTraceBackfillConfig) (*ca
 							return
 						}
 						curStateBlock = job.to
+						forkCache = forks.NewVersionPassCache()
 					}
 
 					segLen := job.to - job.from + 1
@@ -956,40 +999,84 @@ func runCallTraceBackfill(ctx context.Context, cfg callTraceBackfillConfig) (*ca
 		}
 	}
 
-	// Collect all completed base segments in ascending order.
-	baseSegs := make([]statesnapshots.SegmentRef, 0, len(allJobs))
+	// Collect logical completed base segments and actual on-disk segments in ascending order.
+	logicalCompleted := make([]statesnapshots.SegmentRef, 0, len(allJobs))
+	diskSegs := make([]statesnapshots.SegmentRef, 0, len(allJobs)+len(validCompacted))
+	usedCompacted := make(map[string]struct{}, len(validCompacted))
+	usedLogicalCompacted := make(map[string]struct{}, len(validCompacted))
 	for _, j := range allJobs {
-		ref, ok := completedByRange[j]
-		if !ok {
+		if ref, ok := completedByRange[j]; ok {
+			logicalCompleted = append(logicalCompleted, ref)
+			diskSegs = append(diskSegs, ref)
+			continue
+		}
+		foundComp := false
+		for _, cref := range validCompacted {
+			if cref.FromTxNum <= j.from && cref.ToTxNum >= j.to {
+				foundComp = true
+				if rref, ok := retiredCompletedByRange[j]; ok {
+					logicalCompleted = append(logicalCompleted, rref)
+				} else if _, seen := usedLogicalCompacted[cref.Path]; !seen {
+					usedLogicalCompacted[cref.Path] = struct{}{}
+					logicalCompleted = append(logicalCompleted, cref)
+				}
+				if _, seen := usedCompacted[cref.Path]; !seen {
+					usedCompacted[cref.Path] = struct{}{}
+					diskSegs = append(diskSegs, cref)
+				}
+				break
+			}
+		}
+		if !foundComp {
 			return prog, fmt.Errorf("backfill: missing completed segment [%d,%d]", j.from, j.to)
 		}
-		baseSegs = append(baseSegs, ref)
 	}
-	prog.Completed = baseSegs
+	prog.Completed = logicalCompleted
 
 	// Optional power-of-2 compaction (up to 16x base step) + GTCTRT01 routing shard.
-	activeSegs := baseSegs
-	if cfg.Compact && len(baseSegs) > 1 {
-		const maxMergeBatch = 16
-		var merged []statesnapshots.SegmentRef
-		for i := 0; i < len(baseSegs); {
-			end := min(i+maxMergeBatch, len(baseSegs))
-			if end-i == 1 {
-				merged = append(merged, baseSegs[i])
-			} else {
-				mref, err := statesnapshots.MergeCallTraceSegments(ctx, cfg.OutputDir, baseSegs[i:end])
-				if err != nil {
-					return prog, fmt.Errorf("backfill compact [%d..%d]: %w", baseSegs[i].FromTxNum, baseSegs[end-1].ToTxNum, err)
+	activeSegs := diskSegs
+	var retiredBase []statesnapshots.SegmentRef
+	compactedChanged := false
+	if cfg.Compact {
+		if len(diskSegs) > 1 {
+			const maxMergeBatch = 16
+			var merged []statesnapshots.SegmentRef
+			for i := 0; i < len(diskSegs); {
+				end := min(i+maxMergeBatch, len(diskSegs))
+				if end-i == 1 {
+					merged = append(merged, diskSegs[i])
+				} else {
+					mref, err := statesnapshots.MergeCallTraceSegments(ctx, cfg.OutputDir, diskSegs[i:end])
+					if err != nil {
+						return prog, fmt.Errorf("backfill compact [%d..%d]: %w", diskSegs[i].FromTxNum, diskSegs[end-1].ToTxNum, err)
+					}
+					compactedChanged = true
+					merged = append(merged, mref)
+					for _, src := range diskSegs[i:end] {
+						if src.Path != mref.Path {
+							retiredBase = append(retiredBase, src)
+						}
+					}
 				}
-				merged = append(merged, mref)
+				i = end
 			}
-			i = end
+			prog.Compacted = merged
+			activeSegs = merged
+		} else if len(diskSegs) == 1 && len(validCompacted) > 0 {
+			prog.Compacted = diskSegs
 		}
-		prog.Compacted = merged
-		activeSegs = merged
 	}
 
-	if len(activeSegs) > 0 && len(activeSegs) <= 2048 {
+	needRouting := len(pending) > 0 || compactedChanged || len(prog.Routing) == 0
+	if !needRouting {
+		for _, rref := range prog.Routing {
+			if err := statesnapshots.CheckCallTraceRouting(cfg.OutputDir, rref); err != nil {
+				needRouting = true
+				break
+			}
+		}
+	}
+	if needRouting && len(activeSegs) > 0 && len(activeSegs) <= 2048 {
 		rref, err := statesnapshots.BuildCallTraceRoutingShard(ctx, cfg.OutputDir, activeSegs)
 		if err != nil {
 			return prog, fmt.Errorf("backfill build GTCTRT01 routing: %w", err)
@@ -998,6 +1085,9 @@ func runCallTraceBackfill(ctx context.Context, cfg callTraceBackfillConfig) (*ca
 	}
 	if err := saveBackfillProgress(cfg.OutputDir, prog); err != nil {
 		return prog, err
+	}
+	for _, oldRef := range retiredBase {
+		_ = os.Remove(filepath.Join(cfg.OutputDir, filepath.FromSlash(oldRef.Path)))
 	}
 	return prog, nil
 }
@@ -1102,7 +1192,8 @@ func runCallTraceImport(
 	}
 
 	// 3. Atomically publish into manifest.json.
-	if _, err := statesnapshots.PublishCallTraceSegments(snapshotDir, indexRefs, prog.Routing); err != nil {
+	publishedManifest, err := statesnapshots.PublishCallTraceSegments(snapshotDir, indexRefs, prog.Routing)
+	if err != nil {
 		return 0, 0, fmt.Errorf("import publish manifest: %w", err)
 	}
 
@@ -1112,20 +1203,56 @@ func runCallTraceImport(
 	if db != nil {
 		if chainDB != nil {
 			if h, ok := rawdb.ReadBlockHash(chainDB, lastRef.ToTxNum); ok {
-				_ = rawdb.WriteStageProgressWithHash(db, rawdb.StageSnapshotCallTraceBuild, lastRef.ToTxNum, h)
+				if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageSnapshotCallTraceBuild, lastRef.ToTxNum, h); err != nil {
+					return len(indexRefs), 0, fmt.Errorf("import write StageSnapshotCallTraceBuild: %w", err)
+				}
+			} else if err := rawdb.WriteStageProgress(db, rawdb.StageSnapshotCallTraceBuild, lastRef.ToTxNum); err != nil {
+				return len(indexRefs), 0, fmt.Errorf("import write StageSnapshotCallTraceBuild: %w", err)
 			}
-		} else {
-			_ = rawdb.WriteStageProgress(db, rawdb.StageSnapshotCallTraceBuild, lastRef.ToTxNum)
+		} else if err := rawdb.WriteStageProgress(db, rawdb.StageSnapshotCallTraceBuild, lastRef.ToTxNum); err != nil {
+			return len(indexRefs), 0, fmt.Errorf("import write StageSnapshotCallTraceBuild: %w", err)
 		}
 		if pruneHot {
-			dropped, err := rawdb.PruneHotCallTraceEpochs(db, lastRef.ToTxNum)
+			// Compute contiguous cold .cti coverage starting at block <= 1 so
+			// sharded imports never prune hot epochs unless the prefix is also
+			// covered in manifest.json (or only prune strictly within the
+			// contiguous cold range [contigFrom, contigTo]).
+			contigFrom, contigTo := indexRefs[0].FromTxNum, lastRef.ToTxNum
+			if publishedManifest != nil {
+				ctSegs := publishedManifest.CallTraceIndexSegments()
+				if len(ctSegs) > 0 && ctSegs[0].FromTxNum <= 1 {
+					contigFrom = ctSegs[0].FromTxNum
+					contigTo = ctSegs[0].ToTxNum
+					for i := 1; i < len(ctSegs); i++ {
+						if ctSegs[i].FromTxNum > contigTo+1 {
+							break
+						}
+						if ctSegs[i].ToTxNum > contigTo {
+							contigTo = ctSegs[i].ToTxNum
+						}
+					}
+				}
+			}
+			dropped, err := rawdb.PruneHotCallTraceEpochsFrom(db, contigFrom, contigTo)
 			if err != nil {
 				return len(indexRefs), 0, fmt.Errorf("import prune hot epochs: %w", err)
 			}
 			prunedEpochs = dropped
-			if dropped > 0 && chainDB != nil {
-				if h, ok := rawdb.ReadBlockHash(chainDB, lastRef.ToTxNum); ok {
-					_ = rawdb.WriteStageProgressWithHash(db, rawdb.StageCallTraceHotPrune, lastRef.ToTxNum, h)
+			if dropped > 0 && contigFrom <= 1 {
+				endEpoch := rawdb.StateChangePostingExpiredEndEpoch(contigTo)
+				if endEpoch > 0 {
+					prunedThrough := endEpoch*rawdb.CallTracePostingEpochBlocks - 1
+					if chainDB != nil {
+						if h, ok := rawdb.ReadBlockHash(chainDB, prunedThrough); ok {
+							if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageCallTraceHotPrune, prunedThrough, h); err != nil {
+								return len(indexRefs), prunedEpochs, fmt.Errorf("import write StageCallTraceHotPrune: %w", err)
+							}
+						} else if err := rawdb.WriteStageProgress(db, rawdb.StageCallTraceHotPrune, prunedThrough); err != nil {
+							return len(indexRefs), prunedEpochs, fmt.Errorf("import write StageCallTraceHotPrune: %w", err)
+						}
+					} else if err := rawdb.WriteStageProgress(db, rawdb.StageCallTraceHotPrune, prunedThrough); err != nil {
+						return len(indexRefs), prunedEpochs, fmt.Errorf("import write StageCallTraceHotPrune: %w", err)
+					}
 				}
 			}
 		}
@@ -1147,7 +1274,7 @@ func snapshotBackfillCallTracesCmd(c *cli.Context) error {
 	}
 	base := filepath.Join(cfg.DataDir, "gtron")
 	chaindataDir := filepath.Join(base, "chaindata")
-	historyDir := filepath.Join(base, "history")
+	historyDir := directHistoryPath(c, cfg.DataDir)
 	ancientDir := filepath.Join(base, "ancient")
 	snapDir := snapshotDir(c, cfg.DataDir)
 
@@ -1247,10 +1374,15 @@ func snapshotImportCallTracesCmd(c *cli.Context) error {
 		return errors.New("--input directory from backfill-call-traces is required")
 	}
 	snapDir := snapshotDir(c, cfg.DataDir)
+	snapLock, err := acquireRuntimeSnapshotWriterLock(snapDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = snapLock.Close() }()
 
 	base := filepath.Join(cfg.DataDir, "gtron")
 	chaindataDir := filepath.Join(base, "chaindata")
-	historyDir := filepath.Join(base, "history")
+	historyDir := directHistoryPath(c, cfg.DataDir)
 	ancientDir := filepath.Join(base, "ancient")
 
 	hotDB, err := rawdb.NewPebbleDB(chaindataDir, 256, 256)

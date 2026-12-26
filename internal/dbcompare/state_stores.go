@@ -297,7 +297,7 @@ func (c *comparer) compareAdditionalStateStores(gtron ethdb.KeyValueStore, sdb *
 	}{
 		{"account-index", func() error { return c.compareAccountIndex(sdb, java.Store("account-index"), false) }},
 		{"accountid-index", func() error { return c.compareAccountIndex(sdb, java.Store("accountid-index"), true) }},
-		{"account-asset", func() error { return c.compareAccountAssets(gtron, java.Store("account-asset")) }},
+		{"account-asset", func() error { return c.compareAccountAssets(gtron, java.Store("account-asset"), java.Account) }},
 		{"account-asset-issue", func() error {
 			return c.compareJavaOnlyCompatibilityStore("account-asset-issue", "state-index", java.Store("account-asset-issue"))
 		}},
@@ -374,10 +374,14 @@ func (c *comparer) compareAccountIndex(sdb *state.StateDB, java ethdb.KeyValueSt
 	})
 }
 
-func (c *comparer) compareAccountAssets(gtron ethdb.KeyValueStore, java ethdb.KeyValueStore) error {
+func (c *comparer) compareAccountAssets(gtron ethdb.KeyValueStore, java ethdb.KeyValueStore, javaAccounts ...ethdb.KeyValueStore) error {
+	var javaAccountStore ethdb.KeyValueStore
+	if len(javaAccounts) > 0 {
+		javaAccountStore = javaAccounts[0]
+	}
 	// Stateless direct KV lookup avoids hydrating full Account protobufs and all
 	// 14 split auxiliary domains for hundreds of millions of TRC10 rows on mainnet.
-	return c.compareByteStoreParallel("account-asset", "state", java, func(key []byte) ([]byte, bool, error) {
+	if err := c.compareByteStoreParallel("account-asset", "state", java, func(key []byte) ([]byte, bool, error) {
 		if len(key) <= tcommon.AddressLength {
 			return nil, false, fmt.Errorf("key is %d bytes; want address(21)+token-id", len(key))
 		}
@@ -403,6 +407,73 @@ func (c *comparer) compareAccountAssets(gtron ethdb.KeyValueStore, java ethdb.Ke
 			return nil, false, fmt.Errorf("gtron AccountAssetV2 value len=%d, want 8", len(raw))
 		}
 		return raw, true, nil
+	}); err != nil {
+		return err
+	}
+	if !c.opts.ReverseStores || java == nil || len(c.report.Stores) == 0 {
+		return nil
+	}
+	r := &c.report.Stores[len(c.report.Stores)-1]
+	if r.Name != "account-asset" {
+		return nil
+	}
+	var (
+		lastOwner         tcommon.Address
+		lastGen           uint64
+		lastOptimizedLive bool
+		haveOwner         bool
+		javaKeyBuf        []byte
+	)
+	return state.IterateKVLatestDomainRows(gtron, kvdomains.AccountAssetV2, func(row rawdb.StateKVLatestRow) (bool, error) {
+		if !haveOwner || row.Owner != lastOwner {
+			lastOwner, haveOwner = row.Owner, true
+			lastOptimizedLive = false
+			rawAcc, exists, err := rawdb.ReadStateAccountLatest(gtron, row.Owner)
+			if err != nil {
+				return false, err
+			}
+			if exists {
+				acc, gen, err := state.DecodeStateAccountCore(row.Owner, rawAcc)
+				if err != nil {
+					return false, err
+				}
+				lastGen = gen
+				if javaAccountStore != nil {
+					hasJavaAcc, err := javaAccountStore.Has(row.Owner[:])
+					if err != nil {
+						return false, err
+					}
+					if hasJavaAcc {
+						rawJavaAcc, err := javaAccountStore.Get(row.Owner[:])
+						if err != nil {
+							return false, err
+						}
+						var javaAcc corepb.Account
+						if err := proto.Unmarshal(rawJavaAcc, &javaAcc); err != nil {
+							return false, fmt.Errorf("unmarshal java account %x: %w", row.Owner[:], err)
+						}
+						lastOptimizedLive = javaAcc.GetAssetOptimized()
+					}
+				} else {
+					lastOptimizedLive = acc.GetAssetOptimized()
+				}
+			}
+		}
+		if !lastOptimizedLive || row.Generation != lastGen {
+			return true, nil
+		}
+		javaKeyBuf = append(javaKeyBuf[:0], row.Owner[:]...)
+		javaKeyBuf = append(javaKeyBuf, row.Key...)
+		has, err := java.Has(javaKeyBuf)
+		if err != nil {
+			return false, err
+		}
+		if !has {
+			r.MissingJava++
+			c.addDiff("account-asset", printableKey(javaKeyBuf), "missing_java",
+				fmt.Sprintf("gtron(%s) java(missing); AccountAssetV2 row on AssetOptimized account absent in java account-asset", byteSideDetail(row.Value)))
+		}
+		return true, nil
 	})
 }
 
@@ -1015,15 +1086,35 @@ func (c *comparer) compareMarketPairToPrice(sdb *state.StateDB, java ethdb.KeyVa
 }
 
 func (c *comparer) compareMarketPairPriceToOrder(sdb *state.StateDB, java ethdb.KeyValueStore) error {
-	return c.compareProtoStore("market_pair_price_to_order", "state", java,
+	type marketPairKey struct {
+		sell string
+		buy  string
+	}
+	var (
+		pricesMu   sync.Mutex
+		javaPrices = make(map[marketPairKey]map[[16]byte]struct{})
+	)
+	if err := c.compareProtoStore("market_pair_price_to_order", "state", java,
 		func() proto.Message { return new(corepb.MarketOrderIdList) },
 		func(key []byte, javaValue proto.Message) (proto.Message, bool, error) {
 			sell, buy, price, err := decodeJavaMarketKey(key, true)
 			if err != nil {
 				return nil, false, err
 			}
+			isSentinel := isJavaMarketHeadSentinel(price, javaValue)
+			if !isSentinel {
+				pk := marketPairKey{sell: string(sell), buy: string(buy)}
+				pricesMu.Lock()
+				m := javaPrices[pk]
+				if m == nil {
+					m = make(map[[16]byte]struct{})
+					javaPrices[pk] = m
+				}
+				m[price] = struct{}{}
+				pricesMu.Unlock()
+			}
 			got := sdb.ReadMarketOrderBook(sell, buy, price)
-			if got == nil && isJavaMarketHeadSentinel(price, javaValue) {
+			if got == nil && isSentinel {
 				// java-tron persists one empty zero-price row as the linked-list
 				// sentinel for every pair it has ever created. go-tron keeps the
 				// same logical ordering in a materialized MarketPriceList instead,
@@ -1032,7 +1123,57 @@ func (c *comparer) compareMarketPairPriceToOrder(sdb *state.StateDB, java ethdb.
 				return javaValue, true, nil
 			}
 			return got, got != nil, nil
-		})
+		}); err != nil {
+		return err
+	}
+	if len(c.report.Stores) == 0 {
+		return nil
+	}
+	r := &c.report.Stores[len(c.report.Stores)-1]
+	if r.Name != "market_pair_price_to_order" {
+		return nil
+	}
+	pairKeys := make([]marketPairKey, 0, len(javaPrices))
+	for pk := range javaPrices {
+		pairKeys = append(pairKeys, pk)
+	}
+	sort.Slice(pairKeys, func(i, j int) bool {
+		if pairKeys[i].sell != pairKeys[j].sell {
+			return pairKeys[i].sell < pairKeys[j].sell
+		}
+		return pairKeys[i].buy < pairKeys[j].buy
+	})
+	for _, pk := range pairKeys {
+		wantSet := javaPrices[pk]
+		pl, _, err := sdb.ReadMarketPriceListStrict([]byte(pk.sell), []byte(pk.buy))
+		if err != nil {
+			return err
+		}
+		gotSet := make(map[[16]byte]struct{}, len(pl.GetPrices()))
+		dupFound := false
+		for _, p := range pl.GetPrices() {
+			k := rawdb.PriceKey(p.GetSellTokenQuantity(), p.GetBuyTokenQuantity())
+			if _, dup := gotSet[k]; dup {
+				dupFound = true
+			}
+			gotSet[k] = struct{}{}
+		}
+		mismatch := dupFound || len(gotSet) != len(wantSet)
+		if !mismatch {
+			for k := range wantSet {
+				if _, ok := gotSet[k]; !ok {
+					mismatch = true
+					break
+				}
+			}
+		}
+		if mismatch {
+			r.Different++
+			c.addDiff("market_pair_price_to_order", fmt.Sprintf("price-list:%s/%s", printableKey([]byte(pk.sell)), printableKey([]byte(pk.buy))),
+				"different", fmt.Sprintf("MarketPriceList has %d unique prices (%d total, dup=%t), java active orderbooks=%d", len(gotSet), len(pl.GetPrices()), dupFound, len(wantSet)))
+		}
+	}
+	return nil
 }
 
 func isJavaMarketHeadSentinel(price [16]byte, value proto.Message) bool {
@@ -1147,10 +1288,11 @@ func (c *comparer) compareRecentBlocks(gtron ethdb.KeyValueStore, java ethdb.Key
 	if r.Name != "recent-block" {
 		return nil
 	}
-	it := gtron.NewIterator([]byte("tps-"), nil)
+	taposPrefix := rawdb.TaposPrefixBytes()
+	it := gtron.NewIterator(taposPrefix[:], nil)
 	defer it.Release()
 	for it.Next() {
-		refKey := it.Key()[len("tps-"):]
+		refKey := it.Key()[len(taposPrefix):]
 		has, err := java.Has(refKey)
 		if err != nil {
 			return err
@@ -1629,9 +1771,25 @@ func (c *comparer) compareStorageRowsFullIndex(gtron ethdb.KeyValueStore, java e
 		return fmt.Errorf("build storage-row owner index: %w", err)
 	}
 
+	ownerMap, err := buildJavaStorageRowOwnerMap(contracts, c.newProgressCounter(&r, "indexing java contract owner prefixes"))
+	if err != nil {
+		return fmt.Errorf("build contract owner map: %w", err)
+	}
+	filterOrphans := len(ownerMap) > 0
+	isLiveJavaStorageKey := func(key []byte) bool {
+		if !filterOrphans || len(key) < storageRowOwnerPrefixBytes {
+			return true
+		}
+		var pfx [storageRowOwnerPrefixBytes]byte
+		copy(pfx[:], key[:storageRowOwnerPrefixBytes])
+		_, ok := ownerMap[pfx]
+		return ok
+	}
+
 	batch := index.NewBatch()
 	var lastOwner tcommon.Address
 	var lastGeneration uint64
+	var lastAccountOK bool
 	haveOwner := false
 	indexProgress := c.newProgressCounter(&r, "building gtron storage index")
 	err = state.IterateKVLatestDomainRows(gtron, kvdomains.ContractStorage, func(row rawdb.StateKVLatestRow) (bool, error) {
@@ -1647,8 +1805,16 @@ func (c *comparer) compareStorageRowsFullIndex(gtron ethdb.KeyValueStore, java e
 			} else {
 				lastGeneration = 0
 			}
+			_, accOK, err := rawdb.ReadStateAccountLatest(gtron, row.Owner)
+			if err != nil {
+				return false, err
+			}
+			lastAccountOK = accOK
 		}
 		if row.Generation != lastGeneration {
+			return true, nil
+		}
+		if !lastAccountOK && !isLiveJavaStorageKey(row.Key) {
 			return true, nil
 		}
 		if err := batch.Put(storageRowDataIndexKey(row.Key), storageRowIndexedValue(row.Owner, row.Value)); err != nil {
@@ -1675,15 +1841,30 @@ func (c *comparer) compareStorageRowsFullIndex(gtron ethdb.KeyValueStore, java e
 	it := java.NewIterator(nil, nil)
 	for it.Next() {
 		javaProgress.Add(1)
+		if !isLiveJavaStorageKey(it.Key()) {
+			r.Skipped++
+			continue
+		}
 		key := append([]byte(nil), it.Key()...)
 		dataKey := storageRowDataIndexKey(key)
-		indexed, getErr := index.Get(dataKey)
-		if getErr != nil {
+		hasKey, hasErr := index.Has(dataKey)
+		if hasErr != nil {
+			it.Release()
+			deletes.Close()
+			return fmt.Errorf("query storage-row index: %w", hasErr)
+		}
+		if !hasKey {
 			r.MissingGtron++
 			detail := storageRowDetailPrefix(index, key, tcommon.Address{}) +
 				fmt.Sprintf("java(%s) gtron(missing); row key not found in current ContractStorage generation", byteSideDetail(it.Value()))
 			c.addDiff("storage-row", printableKey(key), "missing_gtron", detail)
 			continue
+		}
+		indexed, getErr := index.Get(dataKey)
+		if getErr != nil {
+			it.Release()
+			deletes.Close()
+			return fmt.Errorf("read storage-row index: %w", getErr)
 		}
 		owner, got, splitErr := splitStorageRowIndexedValue(indexed)
 		if splitErr != nil {

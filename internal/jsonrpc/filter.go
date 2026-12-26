@@ -195,7 +195,7 @@ func AppendFilterBlockLogs(logs []*RPCLog, block *types.Block, index int, info *
 	for _, entry := range info.GetLog() {
 		topics := make([]string, len(entry.GetTopics()))
 		for i, topic := range entry.GetTopics() {
-			topics[i] = hexBytes(topic)
+			topics[i] = hexTopic32(topic)
 		}
 		logs = append(logs, &RPCLog{
 			Address:          hex20(entry.GetAddress()),
@@ -205,7 +205,7 @@ func AppendFilterBlockLogs(logs []*RPCLog, block *types.Block, index int, info *
 			BlockTimestamp:   hexUint64(uint64(block.Timestamp() / 1000)),
 			TransactionHash:  hexHash(block.Transactions()[index].Hash()),
 			TransactionIndex: hexUint64(uint64(index)),
-			BlockHash:        hexHash(block.Hash()),
+			BlockHash:        hexHash(types.CanonicalJavaBlockHash(block)),
 			LogIndex:         hexUint64(uint64(len(logs))),
 			Removed:          removed,
 		})
@@ -216,7 +216,7 @@ func AppendFilterBlockLogs(logs []*RPCLog, block *types.Block, index int, info *
 func (fm *FilterManager) publish(event FilterBlockEvent) {
 	var hashHex string
 	if !event.Removed && event.Block != nil {
-		hashHex = hexHash(event.Block.Hash())
+		hashHex = hexHash(types.CanonicalJavaBlockHash(event.Block))
 	}
 	fm.mu.Lock()
 	maxPending := fm.maxPendingItems
@@ -619,7 +619,7 @@ func matchesLogFilterBlock(block *types.Block, lf *LogFilter) bool {
 		return true
 	}
 	if lf.BlockHash != nil {
-		return block.Hash() == *lf.BlockHash
+		return types.CanonicalJavaBlockHash(block) == *lf.BlockHash
 	}
 	num := block.Number()
 	if lf.FromBlock != nil && num < *lf.FromBlock {

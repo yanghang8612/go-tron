@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"time"
 
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/rawdb/pebbledb"
 )
@@ -47,14 +48,23 @@ type compactReport struct {
 	Note                   string                         `json:"note"`
 }
 
-func captureProtected(m *pebbledb.MaintenanceDB) (protectedState, error) {
+func captureProtected(m *pebbledb.MaintenanceDB, hotPath ...string) (protectedState, error) {
 	var out protectedState
 	var err error
-	out.Boundary, err = strictBoundary(m)
+	var reader ethdb.KeyValueReader = m
+	closeHist := func() error { return nil }
+	if len(hotPath) > 0 && hotPath[0] != "" {
+		reader, closeHist, err = openMaintenanceBoundaryReader(m, hotPath[0])
+		if err != nil {
+			return out, err
+		}
+		defer func() { _ = closeHist() }()
+	}
+	out.Boundary, err = strictBoundary(reader)
 	if err != nil {
 		return out, err
 	}
-	out.Guard, err = readGuard(m)
+	out.Guard, err = readGuard(reader)
 	if err != nil {
 		return out, err
 	}
@@ -130,7 +140,7 @@ func runCompact(args []string) (retErr error) {
 		return err
 	}
 	defer func() { retErr = errors.Join(retErr, m.Close()) }()
-	report.Before, err = captureProtected(m)
+	report.Before, err = captureProtected(m, hot)
 	if err != nil {
 		return err
 	}
@@ -173,7 +183,7 @@ func runCompact(args []string) (retErr error) {
 	if reopenErr != nil {
 		return errors.Join(compactErr, fmt.Errorf("reopen under lock: %w", reopenErr))
 	}
-	after, captureErr := captureProtected(m)
+	after, captureErr := captureProtected(m, hot)
 	report.After = &after
 	if captureErr != nil {
 		return errors.Join(compactErr, fmt.Errorf("reopen verification: %w", captureErr))

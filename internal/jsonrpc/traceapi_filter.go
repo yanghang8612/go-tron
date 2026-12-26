@@ -18,15 +18,15 @@ import (
 )
 
 const (
-	traceFilterMaxAddresses           = 64
-	traceFilterMaxAfter               = 50_000
-	traceFilterDefaultCount           = 100
-	traceFilterMaxCount               = 1_000
-	traceFilterMaxUnfilteredBlocks    = 1_000
-	traceFilterMaxReplayTxs           = 500
-	traceFilterReplayConcurrency      = 8
-	traceCallManyMaxCalls             = 64
-	codeTraceLimitExceeded            = -32003
+	traceFilterMaxAddresses        = 64
+	traceFilterMaxAfter            = 50_000
+	traceFilterDefaultCount        = 100
+	traceFilterMaxCount            = 1_000
+	traceFilterMaxUnfilteredBlocks = 1_000
+	traceFilterMaxReplayTxs        = 500
+	traceFilterReplayConcurrency   = 8
+	traceCallManyMaxCalls          = 64
+	codeTraceLimitExceeded         = -32003
 )
 
 type traceLimitError struct{ msg string }
@@ -189,17 +189,17 @@ func (t *TraceAPI) Filter(ctx context.Context, args TraceFilterArgs) ([]tracers.
 	head := t.backend.BlockNumber()
 	fromBlock := uint64(0)
 	if args.FromBlock != nil && strings.TrimSpace(*args.FromBlock) != "" {
-		n, _, err := resolveBlockTag(*args.FromBlock, t.backend.BlockNumber, t.backend.SolidifiedBlockNum)
+		n, _, err := resolveBlockTagForBackend(*args.FromBlock, t.backend)
 		if err != nil {
-			return nil, &invalidParamsError{message: fmt.Sprintf("trace_filter: invalid fromBlock: %v", err)}
+			return nil, wrapBlockTagError("trace_filter: invalid fromBlock: ", err)
 		}
 		fromBlock = n
 	}
 	toBlock := head
 	if args.ToBlock != nil && strings.TrimSpace(*args.ToBlock) != "" {
-		n, _, err := resolveBlockTag(*args.ToBlock, t.backend.BlockNumber, t.backend.SolidifiedBlockNum)
+		n, _, err := resolveBlockTagForBackend(*args.ToBlock, t.backend)
 		if err != nil {
-			return nil, &invalidParamsError{message: fmt.Sprintf("trace_filter: invalid toBlock: %v", err)}
+			return nil, wrapBlockTagError("trace_filter: invalid toBlock: ", err)
 		}
 		toBlock = n
 	}
@@ -461,7 +461,8 @@ func (t *TraceAPI) Get(ctx context.Context, hashHex string, indices []json.RawMe
 }
 
 // CallMany serves Parity/Erigon trace_callMany: executes multiple [callObj, traceTypes]
-// simulations against a single pinned block state.
+// simulations sequentially against a single pinned block state so call i+1 sees
+// state mutations from calls 0..i.
 func (t *TraceAPI) CallMany(ctx context.Context, calls []json.RawMessage, block *blockNumberOrHashArg) ([]*ParityTraceCallResult, error) {
 	if len(calls) > traceCallManyMaxCalls {
 		return nil, &invalidParamsError{message: fmt.Sprintf("trace_callMany: %d calls exceeds limit %d", len(calls), traceCallManyMaxCalls)}
@@ -476,7 +477,12 @@ func (t *TraceAPI) CallMany(ctx context.Context, calls []json.RawMessage, block 
 		ctx = WithExpectedBlockHash(ctx, *pinnedNum, *block.blockHash)
 	}
 
-	out := make([]*ParityTraceCallResult, 0, len(calls))
+	type parsedCall struct {
+		args  callArgs
+		types []string
+		item  TraceCallManyItem
+	}
+	parsed := make([]parsedCall, 0, len(calls))
 	for i, item := range calls {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -495,7 +501,78 @@ func (t *TraceAPI) CallMany(ctx context.Context, calls []json.RawMessage, block 
 		if err := json.Unmarshal(pair[1], &typesSlice); err != nil {
 			return nil, &invalidParamsError{message: fmt.Sprintf("trace_callMany: item %d traceTypes: %v", i, err)}
 		}
-		res, err := t.Call(ctx, ca, typesSlice, pinnedArg)
+		if ca.To == "" {
+			return nil, fmt.Errorf("trace_call: 'to' required")
+		}
+		wantTrace, wantStateDiff, err := parseReplayTraceTypes(typesSlice, "trace_call")
+		if err != nil {
+			return nil, err
+		}
+		var from *common.Address
+		if ca.From != "" {
+			a, err := parseCompatibleAddress(ca.From)
+			if err != nil {
+				return nil, err
+			}
+			from = &a
+		}
+		to, err := parseCompatibleAddress(ca.To)
+		if err != nil {
+			return nil, err
+		}
+		callData, err := ca.callData()
+		if err != nil {
+			return nil, err
+		}
+		val, err := parseCallValue(ca.Value)
+		if err != nil {
+			return nil, err
+		}
+		parsed = append(parsed, parsedCall{
+			args:  ca,
+			types: typesSlice,
+			item: TraceCallManyItem{
+				From:          from,
+				To:            to,
+				Data:          callData,
+				Value:         val,
+				WantTrace:     wantTrace,
+				WantStateDiff: wantStateDiff,
+			},
+		})
+	}
+
+	if manyBackend, ok := t.backend.(TraceCallManyBackend); ok {
+		items := make([]TraceCallManyItem, len(parsed))
+		for i := range parsed {
+			items[i] = parsed[i].item
+		}
+		rawResults, err := manyBackend.TraceCallManyContext(ctx, items, pinnedNum)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]*ParityTraceCallResult, 0, len(rawResults))
+		for i, r := range rawResults {
+			rendered, err := renderParityTraceCallResult(r.Output, r.TraceRes, r.PrestateDiff, items[i].WantTrace, items[i].WantStateDiff)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, rendered)
+		}
+		if err := verifyCanonicalBlockHashSelector(t.backend, *pinnedNum, block); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+
+	out := make([]*ParityTraceCallResult, 0, len(parsed))
+	for _, p := range parsed {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		res, err := t.Call(ctx, p.args, p.types, pinnedArg)
 		if err != nil {
 			return nil, err
 		}

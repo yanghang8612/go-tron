@@ -31,7 +31,10 @@ const (
 )
 
 var wsUpgrader = websocket.Upgrader{
-	CheckOrigin: func(_ *http.Request) bool { return true },
+	// Safe same-origin default (empty Origin allowed for non-browser CLI/SDK
+	// clients; browser cross-origin upgrades rejected unless explicitly allowed
+	// via --http.corsdomain / CORSAllowedOrigins).
+	CheckOrigin: nil,
 }
 
 // wsSub is a single active eth_subscribe subscription for one WebSocket connection.
@@ -311,7 +314,10 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
 		return
 	}
-	var clientIP string
+	var (
+		clientIP         string
+		handshakeRelease func()
+	)
 	if sm.rateLimiter.Enabled() {
 		clientIP = sm.rateLimiter.ClientIP(r)
 		acqCtx, acqCancel := context.WithCancel(r.Context())
@@ -327,12 +333,16 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 			ratelimit.WriteHTTPRateLimitError(w)
 			return
 		}
-		// Release immediately after handshake so idle long-lived WebSocket
-		// connections never starve GlobalPreemptibleAdapter concurrency slots.
-		if release != nil {
-			release()
+		handshakeRelease = release
+	}
+	releaseHandshake := func() {
+		if handshakeRelease != nil {
+			fn := handshakeRelease
+			handshakeRelease = nil
+			fn()
 		}
 	}
+	defer releaseHandshake()
 
 	sm.mu.Lock()
 	if sm.closed {
@@ -363,6 +373,9 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	conn, err := upgrader.Upgrade(w, r, nil)
+	// Release handshake concurrency permit right after Upgrade completes so
+	// active handshakes are bounded without starving slots during idle WS lifetime.
+	releaseHandshake()
 	if err != nil {
 		sm.mu.Lock()
 		sm.activeConns--
@@ -452,9 +465,10 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(pongWait))
+		var msgRelease func()
 		if sm.rateLimiter.Enabled() {
 			wsCtx := sm.lifecycleCtx()
-			msgRelease, _, ok := sm.rateLimiter.AcquireJSONRPC(wsCtx, clientIP)
+			rel, _, ok := sm.rateLimiter.AcquireJSONRPC(wsCtx, clientIP)
 			if !ok {
 				if wsCtx.Err() != nil {
 					return
@@ -466,43 +480,46 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 				sendWS(outCh, errResp(reqMeta.ID, codeRateLimited, ratelimit.RateLimitErrorMessage))
 				continue
 			}
+			msgRelease = rel
+		}
+		func() {
 			if msgRelease != nil {
-				msgRelease()
+				defer msgRelease()
 			}
-		}
-		var req rpcRequest
-		if err := json.Unmarshal(msg, &req); err != nil {
-			sendWS(outCh, errResp(nil, codeParseError, "parse error"))
-			continue
-		}
-		switch req.Method {
-		case "eth_subscribe":
-			if sm.maxSubsPerConn > 0 && len(connSubIDs) >= sm.maxSubsPerConn {
-				sendWS(outCh, errResp(req.ID, codeRateLimited, "too many subscriptions for connection"))
-				continue
+			var req rpcRequest
+			if err := json.Unmarshal(msg, &req); err != nil {
+				sendWS(outCh, errResp(nil, codeParseError, "parse error"))
+				return
 			}
-			id, err := sm.handleSubscribe(req, outCh)
-			if err != nil {
-				sendWS(outCh, errResp(req.ID, codeInvalidParams, err.Error()))
-				continue
+			switch req.Method {
+			case "eth_subscribe":
+				if sm.maxSubsPerConn > 0 && len(connSubIDs) >= sm.maxSubsPerConn {
+					sendWS(outCh, errResp(req.ID, codeRateLimited, "too many subscriptions for connection"))
+					return
+				}
+				id, err := sm.handleSubscribe(req, outCh)
+				if err != nil {
+					sendWS(outCh, errResp(req.ID, codeInvalidParams, err.Error()))
+					return
+				}
+				connSubIDs[id] = struct{}{}
+				sendWS(outCh, rpcResponse{JSONRPC: "2.0", Result: id, ID: req.ID})
+			case "eth_unsubscribe":
+				var p []string
+				if err := json.Unmarshal(req.Params, &p); err != nil || len(p) == 0 {
+					sendWS(outCh, errResp(req.ID, codeInvalidParams, "invalid params"))
+					return
+				}
+				removed := false
+				if _, owned := connSubIDs[p[0]]; owned {
+					delete(connSubIDs, p[0])
+					removed = sm.removeByID(p[0])
+				}
+				sendWS(outCh, rpcResponse{JSONRPC: "2.0", Result: removed, ID: req.ID})
+			default:
+				sendWS(outCh, errResp(req.ID, codeMethodNotFound, "method not found"))
 			}
-			connSubIDs[id] = struct{}{}
-			sendWS(outCh, rpcResponse{JSONRPC: "2.0", Result: id, ID: req.ID})
-		case "eth_unsubscribe":
-			var p []string
-			if err := json.Unmarshal(req.Params, &p); err != nil || len(p) == 0 {
-				sendWS(outCh, errResp(req.ID, codeInvalidParams, "invalid params"))
-				continue
-			}
-			removed := false
-			if _, owned := connSubIDs[p[0]]; owned {
-				delete(connSubIDs, p[0])
-				removed = sm.removeByID(p[0])
-			}
-			sendWS(outCh, rpcResponse{JSONRPC: "2.0", Result: removed, ID: req.ID})
-		default:
-			sendWS(outCh, errResp(req.ID, codeMethodNotFound, "method not found"))
-		}
+		}()
 	}
 }
 

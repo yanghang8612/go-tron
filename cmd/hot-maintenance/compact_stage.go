@@ -185,16 +185,17 @@ func runCompactStage(args []string) (retErr error) {
 		}
 		return errors.Join(hold.Recheck(), checkCleanupOperationLock(lock, *lockPath))
 	}
-	h, err := rawdb.NewPebbleDBReadOnly(hot, 64, 128)
+	h, err := openHotWithOptionalDirectHistoryReadOnly(hot)
 	if err != nil {
 		return err
 	}
 	defer func() { retErr = errors.Join(retErr, h.Close()) }()
 	var s ethdb.KeyValueStore
-	s, err = rawdb.NewHistoryStagingPebbleDB(stage, 64, 128, true)
+	openedStage, err := rawdb.NewHistoryStagingPebbleDB(stage, 64, 128, true)
 	if err != nil {
 		return err
 	}
+	s = openedStage
 	defer func() {
 		if s != nil {
 			retErr = errors.Join(retErr, s.Close())
@@ -233,11 +234,12 @@ func runCompactStage(args []string) (retErr error) {
 			retErr = errors.Join(retErr, s.Close())
 			s = nil
 		}
-		s, err = rawdb.NewHistoryStagingPebbleDB(stage, 64, 128, true)
+		reopenedStage, err := rawdb.NewHistoryStagingPebbleDB(stage, 64, 128, true)
 		if err != nil {
 			retErr = errors.Join(retErr, fmt.Errorf("compact-stage reopen verification: %w", err))
 			return
 		}
+		s = reopenedStage
 		after, captureErr := captureStageCompactGuard(h, s)
 		report.After = &after
 		afterLive, digestErr := digestStageLive(verifyCtx, s)

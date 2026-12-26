@@ -127,6 +127,8 @@ type Server struct {
 	filters    *FilterManager
 	subMgr     *SubscriptionManager
 	listener   net.Listener
+	baseCancel context.CancelFunc
+	inFlightWG sync.WaitGroup
 	stopOnce   sync.Once
 	stopErr    error
 }
@@ -251,6 +253,18 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 	}
 	httpHandler = rpc.NewCORSMiddleware(opts.CORSAllowedOrigins, httpHandler)
 
+	maxReqBytes := int64(opts.MaxRequestSize)
+	if maxReqBytes <= 0 {
+		maxReqBytes = int64(rpc.DefaultHTTPBodyLimit)
+	}
+	corsMatcher := rpc.NewCORSOriginMatcher(opts.CORSAllowedOrigins)
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	srv := &Server{
+		filters:    fm,
+		subMgr:     sm,
+		baseCancel: baseCancel,
+	}
+
 	// Handle WebSocket upgrades outside JSONRPCMiddleware so long-lived idle
 	// WebSocket connections never hold GlobalPreemptibleAdapter concurrency
 	// permits across their entire lifetime; ServeWS enforces handshake + per-message
@@ -260,7 +274,16 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 			sm.ServeWS(w, r)
 			return
 		}
-		r = r.WithContext(rpc.WithHTTPRequestDeadline(r.Context(), time.Now()))
+		if maxReqBytes > 0 && r.ContentLength > maxReqBytes {
+			corsMatcher.ApplyHeaders(w, r)
+			http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		srv.inFlightWG.Add(1)
+		defer srv.inFlightWG.Done()
+		reqCtx, cancel := rpc.WithHTTPRequestDeadlineCancel(r.Context(), time.Now())
+		defer cancel()
+		r = r.WithContext(reqCtx)
 		httpHandler.ServeHTTP(w, r)
 	})
 	handler = rpc.NewTraceRejectMiddleware(handler)
@@ -270,18 +293,16 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 		writeTimeout = defaultHTTPWriteTimeout
 	}
 
-	return &Server{
-		httpServer: &http.Server{
-			Addr:              formatBindAddr(opts.Addr, port),
-			Handler:           handler,
-			ReadHeaderTimeout: defaultHTTPReadHeaderTimeout,
-			ReadTimeout:       defaultHTTPReadTimeout,
-			WriteTimeout:      writeTimeout,
-			IdleTimeout:       defaultHTTPIdleTimeout,
-		},
-		filters: fm,
-		subMgr:  sm,
+	srv.httpServer = &http.Server{
+		Addr:              formatBindAddr(opts.Addr, port),
+		Handler:           handler,
+		ReadHeaderTimeout: defaultHTTPReadHeaderTimeout,
+		ReadTimeout:       defaultHTTPReadTimeout,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       defaultHTTPIdleTimeout,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
+	return srv
 }
 
 // Handler returns the HTTP handler for use in tests.
@@ -334,6 +355,10 @@ func (s *Server) Stop() error {
 			httpErr = s.httpServer.Shutdown(httpCtx)
 			httpCancel()
 		}
+		if s.baseCancel != nil {
+			s.baseCancel()
+		}
+		s.inFlightWG.Wait()
 		s.stopErr = errors.Join(wsErr, httpErr)
 	})
 	return s.stopErr

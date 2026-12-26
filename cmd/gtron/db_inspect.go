@@ -220,7 +220,7 @@ func inspectAncient(path string) (*ancientInspection, error) {
 			Name:          table.Name,
 			Rows:          rows,
 			PhysicalBytes: tableBytes[table.Name],
-			VisibleBytes:  table.VisibleSize + table.V2Size,
+			VisibleBytes:  table.VisibleSize,
 			HiddenBytes:   table.HiddenSize,
 		}
 		if total != 0 {

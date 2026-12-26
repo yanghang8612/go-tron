@@ -1237,7 +1237,11 @@ func openSnapshotPruneChainDB(db ethdb.KeyValueStore, dataDir, stateSnapshotDir 
 	chainDB.SetSectionBloomReader(snapshotManager)
 	snapshotManager.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(chainDB))
 	chainDB.SetEventLogReader(snapshotManager)
-	return chainDB, closeAncient, nil
+	closeAll := func() {
+		_ = snapshotManager.Close()
+		closeAncient()
+	}
+	return chainDB, closeAll, nil
 }
 
 func dbStageStatusCmd(ctx *cli.Context) error {
@@ -1789,6 +1793,7 @@ func dbStageStatusSnapshotCoverageIssues(rows []dbStageStatusRow, snapshotDir st
 	if err != nil {
 		return []string{fmt.Sprintf("snapshot coverage unreadable: %v", err)}
 	}
+	defer mgr.Close()
 	var issues []string
 	manifest := mgr.Manifest()
 	var progress *statesnapshots.Progress

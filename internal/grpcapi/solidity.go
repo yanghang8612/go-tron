@@ -29,18 +29,107 @@ type pqCanDelegateAtBackend interface {
 	CanDelegateResourceWithPQAt(common.Address, int64, corepb.ResourceCode, corepb.PQScheme, uint64) (*tronapi.CanDelegateInfo, error)
 }
 
+type solidityContextBackend struct {
+	accountAt interface {
+		GetAccountAtContext(context.Context, common.Address, uint64) (*types.Account, error)
+	}
+	witnessesAt interface {
+		ListWitnessesAtContext(context.Context, uint64) ([]*tronapi.WitnessInfo, error)
+	}
+	paginatedWitnessesAt interface {
+		GetPaginatedNowWitnessListAtContext(context.Context, uint64, int64, int64) ([]*tronapi.WitnessInfo, error)
+	}
+	assetListAt interface {
+		GetAssetIssueListAtContext(context.Context, uint64) ([]*contractpb.AssetIssueContract, error)
+	}
+	assetPageAt interface {
+		GetAssetIssueListPaginatedAtContext(context.Context, int, int, uint64) ([]*contractpb.AssetIssueContract, error)
+	}
+	assetNameAt interface {
+		GetAssetIssueByNameAtContext(context.Context, []byte, uint64) (*contractpb.AssetIssueContract, error)
+	}
+	assetListByNameAt interface {
+		GetAssetIssueListByNameAtContext(context.Context, []byte, uint64) ([]*contractpb.AssetIssueContract, error)
+	}
+	exchangesAt interface {
+		ListExchangesAtContext(context.Context, uint64) ([]*corepb.Exchange, error)
+	}
+	rewardAt interface {
+		GetRewardAtContext(context.Context, common.Address, uint64) (*tronapi.RewardInfo, error)
+	}
+	marketOrderByIDAt interface {
+		GetMarketOrderByIDAtContext(context.Context, []byte, uint64) (*corepb.MarketOrder, error)
+	}
+	marketOrdersByAccAt interface {
+		GetMarketOrdersByAccountAtContext(context.Context, common.Address, uint64) ([]*corepb.MarketOrder, error)
+	}
+	marketPriceByPairAt interface {
+		GetMarketPriceByPairAtContext(context.Context, []byte, []byte, uint64) (*corepb.MarketPriceList, error)
+	}
+	marketOrdersByPairAt interface {
+		GetMarketOrderListByPairAtContext(context.Context, []byte, []byte, uint64) ([]*corepb.MarketOrder, error)
+	}
+	marketPairListAt interface {
+		GetMarketPairListAtContext(context.Context, uint64) (*corepb.MarketOrderPairList, error)
+	}
+}
+
 type SolidityServer struct {
 	apipb.UnimplementedWalletSolidityServer
 	backend          tronapi.Backend
 	pqCanDelegateAt  pqCanDelegateAtBackend
 	strictSolidified strictSolidifiedBlockBackend
+	ctxOpt           solidityContextBackend
 }
 
 // NewSolidityServer creates a WalletSolidity gRPC service adapter.
 func NewSolidityServer(backend tronapi.Backend) *SolidityServer {
 	pqAt, _ := backend.(pqCanDelegateAtBackend)
 	strictSolid, _ := backend.(strictSolidifiedBlockBackend)
-	return &SolidityServer{backend: backend, pqCanDelegateAt: pqAt, strictSolidified: strictSolid}
+	var ctxOpt solidityContextBackend
+	ctxOpt.accountAt, _ = backend.(interface {
+		GetAccountAtContext(context.Context, common.Address, uint64) (*types.Account, error)
+	})
+	ctxOpt.witnessesAt, _ = backend.(interface {
+		ListWitnessesAtContext(context.Context, uint64) ([]*tronapi.WitnessInfo, error)
+	})
+	ctxOpt.paginatedWitnessesAt, _ = backend.(interface {
+		GetPaginatedNowWitnessListAtContext(context.Context, uint64, int64, int64) ([]*tronapi.WitnessInfo, error)
+	})
+	ctxOpt.assetListAt, _ = backend.(interface {
+		GetAssetIssueListAtContext(context.Context, uint64) ([]*contractpb.AssetIssueContract, error)
+	})
+	ctxOpt.assetPageAt, _ = backend.(interface {
+		GetAssetIssueListPaginatedAtContext(context.Context, int, int, uint64) ([]*contractpb.AssetIssueContract, error)
+	})
+	ctxOpt.assetNameAt, _ = backend.(interface {
+		GetAssetIssueByNameAtContext(context.Context, []byte, uint64) (*contractpb.AssetIssueContract, error)
+	})
+	ctxOpt.assetListByNameAt, _ = backend.(interface {
+		GetAssetIssueListByNameAtContext(context.Context, []byte, uint64) ([]*contractpb.AssetIssueContract, error)
+	})
+	ctxOpt.exchangesAt, _ = backend.(interface {
+		ListExchangesAtContext(context.Context, uint64) ([]*corepb.Exchange, error)
+	})
+	ctxOpt.rewardAt, _ = backend.(interface {
+		GetRewardAtContext(context.Context, common.Address, uint64) (*tronapi.RewardInfo, error)
+	})
+	ctxOpt.marketOrderByIDAt, _ = backend.(interface {
+		GetMarketOrderByIDAtContext(context.Context, []byte, uint64) (*corepb.MarketOrder, error)
+	})
+	ctxOpt.marketOrdersByAccAt, _ = backend.(interface {
+		GetMarketOrdersByAccountAtContext(context.Context, common.Address, uint64) ([]*corepb.MarketOrder, error)
+	})
+	ctxOpt.marketPriceByPairAt, _ = backend.(interface {
+		GetMarketPriceByPairAtContext(context.Context, []byte, []byte, uint64) (*corepb.MarketPriceList, error)
+	})
+	ctxOpt.marketOrdersByPairAt, _ = backend.(interface {
+		GetMarketOrderListByPairAtContext(context.Context, []byte, []byte, uint64) ([]*corepb.MarketOrder, error)
+	})
+	ctxOpt.marketPairListAt, _ = backend.(interface {
+		GetMarketPairListAtContext(context.Context, uint64) (*corepb.MarketOrderPairList, error)
+	})
+	return &SolidityServer{backend: backend, pqCanDelegateAt: pqAt, strictSolidified: strictSolid, ctxOpt: ctxOpt}
 }
 
 // solidNum returns the latest solidified block number, failing closed when the
@@ -330,7 +419,7 @@ func (s *SolidityServer) GetTransactionCountByBlockNum(_ context.Context, in *ap
 
 // ── Account queries (same as Wallet) ──────────────────────────────────────────
 
-func (s *SolidityServer) GetAccount(_ context.Context, in *corepb.Account) (*corepb.Account, error) {
+func (s *SolidityServer) GetAccount(ctx context.Context, in *corepb.Account) (*corepb.Account, error) {
 	if in == nil || len(in.Address) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "address required")
 	}
@@ -339,7 +428,12 @@ func (s *SolidityServer) GetAccount(_ context.Context, in *corepb.Account) (*cor
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	addr := common.BytesToAddress(in.Address)
-	acc, err := s.backend.GetAccountAt(addr, solidNum)
+	var acc *types.Account
+	if s.ctxOpt.accountAt != nil {
+		acc, err = s.ctxOpt.accountAt.GetAccountAtContext(ctx, addr, solidNum)
+	} else {
+		acc, err = s.backend.GetAccountAt(addr, solidNum)
+	}
 	if err != nil {
 		if accountLookupNotFound(err) {
 			return &corepb.Account{}, nil
@@ -396,19 +490,24 @@ func (s *SolidityServer) GetAccountById(_ context.Context, in *corepb.Account) (
 
 // ── Witness / asset queries ────────────────────────────────────────────────────
 
-func (s *SolidityServer) ListWitnesses(_ context.Context, _ *apipb.EmptyMessage) (*apipb.WitnessList, error) {
+func (s *SolidityServer) ListWitnesses(ctx context.Context, _ *apipb.EmptyMessage) (*apipb.WitnessList, error) {
 	solidNum, err := s.solidNum()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	witnesses, err := s.backend.ListWitnessesAt(solidNum)
+	var witnesses []*tronapi.WitnessInfo
+	if s.ctxOpt.witnessesAt != nil {
+		witnesses, err = s.ctxOpt.witnessesAt.ListWitnessesAtContext(ctx, solidNum)
+	} else {
+		witnesses, err = s.backend.ListWitnessesAt(solidNum)
+	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return witnessListFromInfos(witnesses), nil
 }
 
-func (s *SolidityServer) GetPaginatedNowWitnessList(_ context.Context, in *apipb.PaginatedMessage) (*apipb.WitnessList, error) {
+func (s *SolidityServer) GetPaginatedNowWitnessList(ctx context.Context, in *apipb.PaginatedMessage) (*apipb.WitnessList, error) {
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
@@ -419,26 +518,36 @@ func (s *SolidityServer) GetPaginatedNowWitnessList(_ context.Context, in *apipb
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	page, err := s.backend.GetPaginatedNowWitnessListAt(solidNum, in.Offset, in.Limit)
+	var page []*tronapi.WitnessInfo
+	if s.ctxOpt.paginatedWitnessesAt != nil {
+		page, err = s.ctxOpt.paginatedWitnessesAt.GetPaginatedNowWitnessListAtContext(ctx, solidNum, in.Offset, in.Limit)
+	} else {
+		page, err = s.backend.GetPaginatedNowWitnessListAt(solidNum, in.Offset, in.Limit)
+	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return witnessListFromInfos(page), nil
 }
 
-func (s *SolidityServer) GetAssetIssueList(_ context.Context, _ *apipb.EmptyMessage) (*apipb.AssetIssueList, error) {
+func (s *SolidityServer) GetAssetIssueList(ctx context.Context, _ *apipb.EmptyMessage) (*apipb.AssetIssueList, error) {
 	solidNum, err := s.solidNum()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	assets, err := s.backend.GetAssetIssueListAt(solidNum)
+	var assets []*contractpb.AssetIssueContract
+	if s.ctxOpt.assetListAt != nil {
+		assets, err = s.ctxOpt.assetListAt.GetAssetIssueListAtContext(ctx, solidNum)
+	} else {
+		assets, err = s.backend.GetAssetIssueListAt(solidNum)
+	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return &apipb.AssetIssueList{AssetIssue: assets}, nil
 }
 
-func (s *SolidityServer) GetPaginatedAssetIssueList(_ context.Context, in *apipb.PaginatedMessage) (*apipb.AssetIssueList, error) {
+func (s *SolidityServer) GetPaginatedAssetIssueList(ctx context.Context, in *apipb.PaginatedMessage) (*apipb.AssetIssueList, error) {
 	offset, limit, err := parseGRPCPagination(in)
 	if err != nil {
 		return nil, err
@@ -447,14 +556,19 @@ func (s *SolidityServer) GetPaginatedAssetIssueList(_ context.Context, in *apipb
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	assets, err := s.backend.GetAssetIssueListPaginatedAt(offset, limit, solidNum)
+	var assets []*contractpb.AssetIssueContract
+	if s.ctxOpt.assetPageAt != nil {
+		assets, err = s.ctxOpt.assetPageAt.GetAssetIssueListPaginatedAtContext(ctx, offset, limit, solidNum)
+	} else {
+		assets, err = s.backend.GetAssetIssueListPaginatedAt(offset, limit, solidNum)
+	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return &apipb.AssetIssueList{AssetIssue: assets}, nil
 }
 
-func (s *SolidityServer) GetAssetIssueByName(_ context.Context, in *apipb.BytesMessage) (*contractpb.AssetIssueContract, error) {
+func (s *SolidityServer) GetAssetIssueByName(ctx context.Context, in *apipb.BytesMessage) (*contractpb.AssetIssueContract, error) {
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "asset name required")
 	}
@@ -462,7 +576,12 @@ func (s *SolidityServer) GetAssetIssueByName(_ context.Context, in *apipb.BytesM
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	ac, err := s.backend.GetAssetIssueByNameAt(in.Value, solidNum)
+	var ac *contractpb.AssetIssueContract
+	if s.ctxOpt.assetNameAt != nil {
+		ac, err = s.ctxOpt.assetNameAt.GetAssetIssueByNameAtContext(ctx, in.Value, solidNum)
+	} else {
+		ac, err = s.backend.GetAssetIssueByNameAt(in.Value, solidNum)
+	}
 	if err != nil {
 		if errors.Is(err, tronapi.ErrNonUniqueAsset) {
 			return nil, status.Error(codes.NotFound, "asset not found")
@@ -475,7 +594,7 @@ func (s *SolidityServer) GetAssetIssueByName(_ context.Context, in *apipb.BytesM
 	return ac, nil
 }
 
-func (s *SolidityServer) GetAssetIssueListByName(_ context.Context, in *apipb.BytesMessage) (*apipb.AssetIssueList, error) {
+func (s *SolidityServer) GetAssetIssueListByName(ctx context.Context, in *apipb.BytesMessage) (*apipb.AssetIssueList, error) {
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "asset name required")
 	}
@@ -483,7 +602,19 @@ func (s *SolidityServer) GetAssetIssueListByName(_ context.Context, in *apipb.By
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	all, err := s.backend.GetAssetIssueListAt(solidNum)
+	if s.ctxOpt.assetListByNameAt != nil {
+		matches, err := s.ctxOpt.assetListByNameAt.GetAssetIssueListByNameAtContext(ctx, in.Value, solidNum)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		return &apipb.AssetIssueList{AssetIssue: matches}, nil
+	}
+	var all []*contractpb.AssetIssueContract
+	if s.ctxOpt.assetListAt != nil {
+		all, err = s.ctxOpt.assetListAt.GetAssetIssueListAtContext(ctx, solidNum)
+	} else {
+		all, err = s.backend.GetAssetIssueListAt(solidNum)
+	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -686,12 +817,17 @@ func (s *SolidityServer) GetCanWithdrawUnfreezeAmount(_ context.Context, in *api
 
 // ── Exchange queries ───────────────────────────────────────────────────────────
 
-func (s *SolidityServer) ListExchanges(_ context.Context, _ *apipb.EmptyMessage) (*apipb.ExchangeList, error) {
+func (s *SolidityServer) ListExchanges(ctx context.Context, _ *apipb.EmptyMessage) (*apipb.ExchangeList, error) {
 	solidNum, err := s.solidNum()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	exchanges, err := s.backend.ListExchangesAt(solidNum)
+	var exchanges []*corepb.Exchange
+	if s.ctxOpt.exchangesAt != nil {
+		exchanges, err = s.ctxOpt.exchangesAt.ListExchangesAtContext(ctx, solidNum)
+	} else {
+		exchanges, err = s.backend.ListExchangesAt(solidNum)
+	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -782,7 +918,7 @@ func (s *SolidityServer) transactionWithinSolid(hash common.Hash) (bool, error) 
 
 // ── Reward / brokerage ────────────────────────────────────────────────────────
 
-func (s *SolidityServer) GetRewardInfo(_ context.Context, in *apipb.BytesMessage) (*apipb.NumberMessage, error) {
+func (s *SolidityServer) GetRewardInfo(ctx context.Context, in *apipb.BytesMessage) (*apipb.NumberMessage, error) {
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "address required")
 	}
@@ -791,7 +927,12 @@ func (s *SolidityServer) GetRewardInfo(_ context.Context, in *apipb.BytesMessage
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	addr := common.BytesToAddress(in.Value)
-	info, err := s.backend.GetRewardAt(addr, solidNum)
+	var info *tronapi.RewardInfo
+	if s.ctxOpt.rewardAt != nil {
+		info, err = s.ctxOpt.rewardAt.GetRewardAtContext(ctx, addr, solidNum)
+	} else {
+		info, err = s.backend.GetRewardAt(addr, solidNum)
+	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -924,7 +1065,7 @@ func (s *SolidityServer) EstimateEnergy(ctx context.Context, in *contractpb.Trig
 
 // ── Market queries ─────────────────────────────────────────────────────────────
 
-func (s *SolidityServer) GetMarketOrderById(_ context.Context, in *apipb.BytesMessage) (*corepb.MarketOrder, error) {
+func (s *SolidityServer) GetMarketOrderById(ctx context.Context, in *apipb.BytesMessage) (*corepb.MarketOrder, error) {
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "order id required")
 	}
@@ -932,7 +1073,12 @@ func (s *SolidityServer) GetMarketOrderById(_ context.Context, in *apipb.BytesMe
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	order, err := s.backend.GetMarketOrderByIDAt(in.Value, solidNum)
+	var order *corepb.MarketOrder
+	if s.ctxOpt.marketOrderByIDAt != nil {
+		order, err = s.ctxOpt.marketOrderByIDAt.GetMarketOrderByIDAtContext(ctx, in.Value, solidNum)
+	} else {
+		order, err = s.backend.GetMarketOrderByIDAt(in.Value, solidNum)
+	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -942,7 +1088,7 @@ func (s *SolidityServer) GetMarketOrderById(_ context.Context, in *apipb.BytesMe
 	return order, nil
 }
 
-func (s *SolidityServer) GetMarketOrderByAccount(_ context.Context, in *apipb.BytesMessage) (*corepb.MarketOrderList, error) {
+func (s *SolidityServer) GetMarketOrderByAccount(ctx context.Context, in *apipb.BytesMessage) (*corepb.MarketOrderList, error) {
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "address required")
 	}
@@ -951,14 +1097,19 @@ func (s *SolidityServer) GetMarketOrderByAccount(_ context.Context, in *apipb.By
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	addr := common.BytesToAddress(in.Value)
-	orders, err := s.backend.GetMarketOrdersByAccountAt(addr, solidNum)
+	var orders []*corepb.MarketOrder
+	if s.ctxOpt.marketOrdersByAccAt != nil {
+		orders, err = s.ctxOpt.marketOrdersByAccAt.GetMarketOrdersByAccountAtContext(ctx, addr, solidNum)
+	} else {
+		orders, err = s.backend.GetMarketOrdersByAccountAt(addr, solidNum)
+	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return &corepb.MarketOrderList{Orders: orders}, nil
 }
 
-func (s *SolidityServer) GetMarketPriceByPair(_ context.Context, in *corepb.MarketOrderPair) (*corepb.MarketPriceList, error) {
+func (s *SolidityServer) GetMarketPriceByPair(ctx context.Context, in *corepb.MarketOrderPair) (*corepb.MarketPriceList, error) {
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
@@ -966,7 +1117,12 @@ func (s *SolidityServer) GetMarketPriceByPair(_ context.Context, in *corepb.Mark
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	pl, err := s.backend.GetMarketPriceByPairAt(in.SellTokenId, in.BuyTokenId, solidNum)
+	var pl *corepb.MarketPriceList
+	if s.ctxOpt.marketPriceByPairAt != nil {
+		pl, err = s.ctxOpt.marketPriceByPairAt.GetMarketPriceByPairAtContext(ctx, in.SellTokenId, in.BuyTokenId, solidNum)
+	} else {
+		pl, err = s.backend.GetMarketPriceByPairAt(in.SellTokenId, in.BuyTokenId, solidNum)
+	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -976,7 +1132,7 @@ func (s *SolidityServer) GetMarketPriceByPair(_ context.Context, in *corepb.Mark
 	return pl, nil
 }
 
-func (s *SolidityServer) GetMarketOrderListByPair(_ context.Context, in *corepb.MarketOrderPair) (*corepb.MarketOrderList, error) {
+func (s *SolidityServer) GetMarketOrderListByPair(ctx context.Context, in *corepb.MarketOrderPair) (*corepb.MarketOrderList, error) {
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
@@ -984,19 +1140,29 @@ func (s *SolidityServer) GetMarketOrderListByPair(_ context.Context, in *corepb.
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	orders, err := s.backend.GetMarketOrderListByPairAt(in.SellTokenId, in.BuyTokenId, solidNum)
+	var orders []*corepb.MarketOrder
+	if s.ctxOpt.marketOrdersByPairAt != nil {
+		orders, err = s.ctxOpt.marketOrdersByPairAt.GetMarketOrderListByPairAtContext(ctx, in.SellTokenId, in.BuyTokenId, solidNum)
+	} else {
+		orders, err = s.backend.GetMarketOrderListByPairAt(in.SellTokenId, in.BuyTokenId, solidNum)
+	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return &corepb.MarketOrderList{Orders: orders}, nil
 }
 
-func (s *SolidityServer) GetMarketPairList(_ context.Context, _ *apipb.EmptyMessage) (*corepb.MarketOrderPairList, error) {
+func (s *SolidityServer) GetMarketPairList(ctx context.Context, _ *apipb.EmptyMessage) (*corepb.MarketOrderPairList, error) {
 	solidNum, err := s.solidNum()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	pairs, err := s.backend.GetMarketPairListAt(solidNum)
+	var pairs *corepb.MarketOrderPairList
+	if s.ctxOpt.marketPairListAt != nil {
+		pairs, err = s.ctxOpt.marketPairListAt.GetMarketPairListAtContext(ctx, solidNum)
+	} else {
+		pairs, err = s.backend.GetMarketPairListAt(solidNum)
+	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}

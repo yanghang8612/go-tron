@@ -26,12 +26,47 @@ import (
 	"github.com/tronprotocol/go-tron/vm"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/encoding"
+	_ "google.golang.org/grpc/encoding/proto"
+	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/mem"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
-const DefaultMaxConcurrentStreams = 100
+const (
+	DefaultMaxConcurrentStreams = 100
+	defaultMaxGRPCHeaderBytes   = 64 << 10
+)
+
+// guardedProtoCodec wraps the standard gRPC proto CodecV2 and runs java-tron
+// v4.8.3 GuardedRequestMarshaller wire admission (depth <= 32, fields <= 50,000,
+// no legacy group wire types) on raw incoming buffers BEFORE proto.Unmarshal.
+type guardedProtoCodec struct {
+	base encoding.CodecV2
+}
+
+func newGuardedProtoCodec() encoding.CodecV2 {
+	return guardedProtoCodec{base: encoding.GetCodecV2("proto")}
+}
+
+func (c guardedProtoCodec) Name() string { return "proto" }
+
+func (c guardedProtoCodec) Marshal(v any) (mem.BufferSlice, error) {
+	return c.base.Marshal(v)
+}
+
+func (c guardedProtoCodec) Unmarshal(data mem.BufferSlice, v any) error {
+	if pm, ok := v.(proto.Message); ok {
+		raw := data.MaterializeToBuffer(mem.DefaultBufferPool())
+		defer raw.Free()
+		if err := tronapi.CheckProtobufMessageAdmission(raw.ReadOnlyData(), pm.ProtoReflect().Descriptor()); err != nil {
+			return status.Errorf(codes.InvalidArgument, "protobuf request rejected by admission guard: %v", err)
+		}
+	}
+	return c.base.Unmarshal(data, v)
+}
 
 var log = gtronlog.NewModule("api/grpc")
 
@@ -172,7 +207,14 @@ func (s *Server) Start() error {
 		streamInterceptors = append(streamInterceptors, s.rateLimiter.GRPCStreamInterceptor())
 	}
 	grpcOpts := []grpc.ServerOption{
+		grpc.ForceServerCodecV2(newGuardedProtoCodec()),
 		grpc.MaxConcurrentStreams(s.maxConcurrentStreams),
+		grpc.MaxRecvMsgSize(tronapi.DefaultMaxRequestSize),
+		grpc.MaxHeaderListSize(defaultMaxGRPCHeaderBytes),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             30 * time.Second,
+			PermitWithoutStream: true,
+		}),
 		grpc.ChainUnaryInterceptor(unaryInterceptors...),
 		grpc.ChainStreamInterceptor(streamInterceptors...),
 	}
@@ -516,7 +558,7 @@ func (s *Server) GetBlockByLimitNext2(_ context.Context, in *apipb.BlockLimit) (
 }
 
 func validateGRPCBlockLimit(in *apipb.BlockLimit) (uint64, uint64, error) {
-	if in.StartNum < 0 || in.EndNum < 0 || in.EndNum <= in.StartNum {
+	if in.StartNum < 0 || in.EndNum < 0 || in.EndNum <= in.StartNum || in.EndNum-in.StartNum > 100 {
 		return 0, 0, status.Error(codes.InvalidArgument, "invalid block range")
 	}
 	return uint64(in.StartNum), uint64(in.EndNum), nil
@@ -528,7 +570,7 @@ func (s *Server) GetBlockByLatestNum(_ context.Context, in *apipb.NumberMessage)
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
 	n := in.Num
-	if n <= 0 {
+	if n <= 0 || n >= 100 {
 		return &apipb.BlockList{}, nil
 	}
 	current := s.backend.CurrentBlock()
@@ -563,7 +605,7 @@ func (s *Server) GetBlockByLatestNum2(_ context.Context, in *apipb.NumberMessage
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
 	n := in.Num
-	if n <= 0 {
+	if n <= 0 || n >= 100 {
 		return &apipb.BlockListExtention{}, nil
 	}
 	current := s.backend.CurrentBlock()
@@ -1022,9 +1064,18 @@ func (s *Server) GetAssetIssueByName(_ context.Context, in *apipb.BytesMessage) 
 	return ac, nil
 }
 
-func (s *Server) GetAssetIssueListByName(_ context.Context, in *apipb.BytesMessage) (*apipb.AssetIssueList, error) {
+func (s *Server) GetAssetIssueListByName(ctx context.Context, in *apipb.BytesMessage) (*apipb.AssetIssueList, error) {
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "asset name required")
+	}
+	if fast, ok := s.backend.(interface {
+		GetAssetIssueListByNameContext(context.Context, []byte) ([]*contractpb.AssetIssueContract, error)
+	}); ok {
+		matches, err := fast.GetAssetIssueListByNameContext(ctx, in.Value)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		return &apipb.AssetIssueList{AssetIssue: matches}, nil
 	}
 	all, err := s.backend.GetAssetIssueList()
 	if err != nil {
@@ -1321,8 +1372,17 @@ func (s *Server) GetPendingSize(_ context.Context, _ *apipb.EmptyMessage) (*apip
 	return &apipb.NumberMessage{Num: int64(s.backend.PendingTransactionCount())}, nil
 }
 
-// GetTransactionListFromPending returns all transactions currently in the mempool.
+// GetTransactionListFromPending returns all transaction IDs currently in the mempool.
 func (s *Server) GetTransactionListFromPending(_ context.Context, _ *apipb.EmptyMessage) (*apipb.TransactionIdList, error) {
+	if fast, ok := s.backend.(interface {
+		GetPendingTransactionIDs() ([]string, error)
+	}); ok {
+		ids, err := fast.GetPendingTransactionIDs()
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		return &apipb.TransactionIdList{TxId: ids}, nil
+	}
 	txs, err := s.backend.GetTransactionListFromPending()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
@@ -1372,6 +1432,23 @@ func txToExtention(tx *corepb.Transaction) *apipb.TransactionExtention {
 	}
 }
 
+func txExtFromBuildResult(tx *corepb.Transaction, err error) (*apipb.TransactionExtention, error) {
+	if err != nil {
+		var cve *tronapi.ContractValidateError
+		if errors.As(err, &cve) {
+			return &apipb.TransactionExtention{
+				Result: &apipb.Return{
+					Result:  false,
+					Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
+					Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, cve),
+				},
+			}, nil
+		}
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return txToExtention(tx), nil
+}
+
 // CreateTransaction builds a TRX transfer transaction.
 func (s *Server) CreateTransaction(_ context.Context, in *contractpb.TransferContract) (*corepb.Transaction, error) {
 	if in == nil {
@@ -1394,10 +1471,7 @@ func (s *Server) CreateTransaction2(_ context.Context, in *contractpb.TransferCo
 	owner := common.BytesToAddress(in.OwnerAddress)
 	to := common.BytesToAddress(in.ToAddress)
 	tx, err := s.backend.BuildTransferTransaction(owner, to, in.Amount)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	return txToExtention(tx), nil
+	return txExtFromBuildResult(tx, err)
 }
 
 func broadcastErrorCode(err error) apipb.ReturnResponseCode {
@@ -1452,6 +1526,13 @@ func (s *Server) BroadcastTransaction(_ context.Context, in *corepb.Transaction)
 		return nil, status.Error(codes.InvalidArgument, "transaction required")
 	}
 	tx := types.NormalizeJavaTransaction(types.NewTransactionFromPB(in))
+	if err := s.backend.ValidateTransaction(tx); err != nil {
+		return &apipb.Return{
+			Result:  false,
+			Code:    broadcastErrorCode(err),
+			Message: []byte(err.Error()),
+		}, nil
+	}
 	if err := s.backend.BroadcastTransaction(tx); err != nil {
 		return &apipb.Return{
 			Result:  false,
@@ -1467,16 +1548,21 @@ func (s *Server) VoteWitnessAccount2(_ context.Context, in *contractpb.VoteWitne
 	if in == nil || len(in.OwnerAddress) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
-	owner := common.BytesToAddress(in.OwnerAddress)
-	votes := make(map[common.Address]int64, len(in.Votes))
+	cleanedVotes := make([]*contractpb.VoteWitnessContract_Vote, 0, len(in.Votes))
 	for _, v := range in.Votes {
-		votes[common.BytesToAddress(v.VoteAddress)] = v.VoteCount
+		if v == nil {
+			return nil, status.Error(codes.InvalidArgument, "vote entry must not be nil")
+		}
+		cleanedVotes = append(cleanedVotes, &contractpb.VoteWitnessContract_Vote{
+			VoteAddress: append([]byte(nil), v.VoteAddress...),
+			VoteCount:   v.VoteCount,
+		})
 	}
-	tx, err := s.backend.BuildVoteWitnessTransaction(owner, votes)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	return txToExtention(tx), nil
+	return s.buildContractTxExt(corepb.Transaction_Contract_VoteWitnessContract, &contractpb.VoteWitnessContract{
+		OwnerAddress: append([]byte(nil), in.OwnerAddress...),
+		Votes:        cleanedVotes,
+		Support:      in.Support,
+	})
 }
 
 // FreezeBalanceV2 builds a Stake 2.0 freeze transaction.
@@ -1486,10 +1572,7 @@ func (s *Server) FreezeBalanceV2(_ context.Context, in *contractpb.FreezeBalance
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	tx, err := s.backend.BuildFreezeBalanceV2Transaction(owner, in.FrozenBalance, in.Resource)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	return txToExtention(tx), nil
+	return txExtFromBuildResult(tx, err)
 }
 
 // UnfreezeBalanceV2 builds a Stake 2.0 unfreeze transaction.
@@ -1499,10 +1582,7 @@ func (s *Server) UnfreezeBalanceV2(_ context.Context, in *contractpb.UnfreezeBal
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	tx, err := s.backend.BuildUnfreezeBalanceV2Transaction(owner, in.UnfreezeBalance, in.Resource)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	return txToExtention(tx), nil
+	return txExtFromBuildResult(tx, err)
 }
 
 // DelegateResource builds a resource delegation transaction.
@@ -1513,10 +1593,7 @@ func (s *Server) DelegateResource(_ context.Context, in *contractpb.DelegateReso
 	owner := common.BytesToAddress(in.OwnerAddress)
 	receiver := common.BytesToAddress(in.ReceiverAddress)
 	tx, err := s.backend.BuildDelegateResourceTransaction(owner, receiver, in.Balance, in.Resource, in.Lock, in.LockPeriod)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	return txToExtention(tx), nil
+	return txExtFromBuildResult(tx, err)
 }
 
 // UnDelegateResource builds a resource undelegation transaction.
@@ -1527,10 +1604,7 @@ func (s *Server) UnDelegateResource(_ context.Context, in *contractpb.UnDelegate
 	owner := common.BytesToAddress(in.OwnerAddress)
 	receiver := common.BytesToAddress(in.ReceiverAddress)
 	tx, err := s.backend.BuildUnDelegateResourceTransaction(owner, receiver, in.Balance, in.Resource)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	return txToExtention(tx), nil
+	return txExtFromBuildResult(tx, err)
 }
 
 // CancelAllUnfreezeV2 builds a cancel-all-unfreeze transaction.
@@ -1540,10 +1614,7 @@ func (s *Server) CancelAllUnfreezeV2(_ context.Context, in *contractpb.CancelAll
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	tx, err := s.backend.BuildCancelAllUnfreezeV2Transaction(owner)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	return txToExtention(tx), nil
+	return txExtFromBuildResult(tx, err)
 }
 
 // WithdrawExpireUnfreeze builds a withdraw-expired-unfreeze transaction.
@@ -1553,10 +1624,7 @@ func (s *Server) WithdrawExpireUnfreeze(_ context.Context, in *contractpb.Withdr
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	tx, err := s.backend.BuildWithdrawExpireUnfreezeTransaction(owner)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	return txToExtention(tx), nil
+	return txExtFromBuildResult(tx, err)
 }
 
 // ProposalCreate builds a governance proposal creation transaction.
@@ -1566,10 +1634,7 @@ func (s *Server) ProposalCreate(_ context.Context, in *contractpb.ProposalCreate
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	tx, err := s.backend.BuildProposalCreateTransaction(owner, in.Parameters)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	return txToExtention(tx), nil
+	return txExtFromBuildResult(tx, err)
 }
 
 // ProposalApprove builds a proposal approval transaction.
@@ -1579,10 +1644,7 @@ func (s *Server) ProposalApprove(_ context.Context, in *contractpb.ProposalAppro
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	tx, err := s.backend.BuildProposalApproveTransaction(owner, in.ProposalId, in.IsAddApproval)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	return txToExtention(tx), nil
+	return txExtFromBuildResult(tx, err)
 }
 
 // ProposalDelete builds a proposal deletion transaction.
@@ -1592,10 +1654,7 @@ func (s *Server) ProposalDelete(_ context.Context, in *contractpb.ProposalDelete
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	tx, err := s.backend.BuildProposalDeleteTransaction(owner, in.ProposalId)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	return txToExtention(tx), nil
+	return txExtFromBuildResult(tx, err)
 }
 
 // DeployContract builds a smart-contract deployment transaction.
@@ -1622,10 +1681,7 @@ func (s *Server) DeployContract(_ context.Context, in *contractpb.CreateSmartCon
 			CallTokenValue:             in.GetCallTokenValue(),
 		},
 	)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	return txToExtention(tx), nil
+	return txExtFromBuildResult(tx, err)
 }
 
 func triggerCallOptionsFromPB(in *contractpb.TriggerSmartContract, energyLimit int64) tronapi.ContractCallOptions {

@@ -38,9 +38,100 @@ func resolveNetworkID(g *params.Genesis) int32 {
 	return g.Config.P2PVersion
 }
 
+// cliContextForFlag returns the nearest context in ctx.Lineage() where name was
+// explicitly set on the command line, preventing duplicate subcommand flag
+// definitions from shadowing global flags placed before `db` / `snapshot`.
+func cliContextForFlag(ctx *cli.Context, name string) *cli.Context {
+	if ctx == nil || ctx.IsSet(name) {
+		return ctx
+	}
+	for _, parent := range ctx.Lineage()[1:] {
+		if parent != nil && parent.IsSet(name) {
+			return parent
+		}
+	}
+	return ctx
+}
+
+func cliIsSet(ctx *cli.Context, name string) bool {
+	if ctx == nil {
+		return false
+	}
+	if ctx.IsSet(name) {
+		return true
+	}
+	for _, parent := range ctx.Lineage()[1:] {
+		if parent != nil && parent.IsSet(name) {
+			return true
+		}
+	}
+	return false
+}
+
+func cliString(ctx *cli.Context, name string) string {
+	c := cliContextForFlag(ctx, name)
+	if c == nil {
+		return ""
+	}
+	return c.String(name)
+}
+
+func cliBool(ctx *cli.Context, name string) bool {
+	c := cliContextForFlag(ctx, name)
+	return c != nil && c.Bool(name)
+}
+
+func cliInt(ctx *cli.Context, name string) int {
+	c := cliContextForFlag(ctx, name)
+	if c == nil {
+		return 0
+	}
+	return c.Int(name)
+}
+
+func cliInt64(ctx *cli.Context, name string) int64 {
+	c := cliContextForFlag(ctx, name)
+	if c == nil {
+		return 0
+	}
+	return c.Int64(name)
+}
+
+func cliUint64(ctx *cli.Context, name string) uint64 {
+	c := cliContextForFlag(ctx, name)
+	if c == nil {
+		return 0
+	}
+	return c.Uint64(name)
+}
+
+func cliFloat64(ctx *cli.Context, name string) float64 {
+	c := cliContextForFlag(ctx, name)
+	if c == nil {
+		return 0
+	}
+	return c.Float64(name)
+}
+
+func cliDuration(ctx *cli.Context, name string) time.Duration {
+	c := cliContextForFlag(ctx, name)
+	if c == nil {
+		return 0
+	}
+	return c.Duration(name)
+}
+
+func cliStringSlice(ctx *cli.Context, name string) []string {
+	c := cliContextForFlag(ctx, name)
+	if c == nil {
+		return nil
+	}
+	return c.StringSlice(name)
+}
+
 func makeConfig(ctx *cli.Context) *node.Config {
-	maxPeers := ctx.Int("maxpeers")
-	minActive := ctx.Int("p2p.min-active")
+	maxPeers := cliInt(ctx, "maxpeers")
+	minActive := cliInt(ctx, "p2p.min-active")
 	if minActive < 0 {
 		if maxPeers >= 8 {
 			minActive = 3
@@ -48,7 +139,7 @@ func makeConfig(ctx *cli.Context) *node.Config {
 			minActive = 0
 		}
 	}
-	maxOutbound := ctx.Int("p2p.max-outbound")
+	maxOutbound := cliInt(ctx, "p2p.max-outbound")
 	if maxOutbound < 0 {
 		if maxPeers >= 6 {
 			maxOutbound = maxPeers - maxPeers/3
@@ -67,9 +158,9 @@ func makeConfig(ctx *cli.Context) *node.Config {
 			}
 		}
 	}
-	inboundBan := ctx.Duration("p2p.inbound-ban")
+	inboundBan := cliDuration(ctx, "p2p.inbound-ban")
 	if inboundBan < 0 {
-		if ctx.Bool("dev") {
+		if cliBool(ctx, "dev") {
 			inboundBan = 0
 		} else {
 			inboundBan = 60 * time.Second
@@ -77,59 +168,59 @@ func makeConfig(ctx *cli.Context) *node.Config {
 	}
 
 	return &node.Config{
-		DataDir:                        ctx.String("datadir"),
-		P2PPort:                        ctx.Int("p2p.port"),
-		DiscoverPort:                   ctx.Int("discover.port"),
-		ExternalIP:                     ctx.String("external.ip"),
-		ExternalIPv6:                   ctx.String("external.ipv6"),
-		EnableIPv6:                     ctx.Bool("p2p.enable-ipv6"),
-		DNSTreeURLs:                    ctx.StringSlice("p2p.dns-tree"),
-		FastForward:                    ctx.Bool("p2p.fast-forward"),
-		FastForwardNodes:               ctx.StringSlice("p2p.fast-forward-nodes"),
-		MaxFastForwardNum:              ctx.Int("p2p.max-fast-forward-num"),
-		WitnessAddress:                 strings.TrimSpace(ctx.String("witness.address")),
-		HTTPPort:                       ctx.Int("http.port"),
-		JSONRPCPort:                    ctx.Int("jsonrpc.port"),
-		RPCMaxLogBlockRange:            ctx.Uint64(rpcLogsMaxBlockRangeFlag.Name),
-		RPCMaxLogSubTopics:             ctx.Int(rpcLogsMaxSubTopicsFlag.Name),
-		RPCMaxBatchSize:                ctx.Int(rpcMaxBatchSizeFlag.Name),
-		RPCMaxResponseSize:             ctx.Int(rpcMaxResponseSizeFlag.Name),
-		RPCMaxRequestSize:              ctx.Int(rpcMaxRequestSizeFlag.Name),
-		GRPCMaxConcurrentStreams:       ctx.Int64(grpcMaxConcurrentStreamsFlag.Name),
-		GRPCPort:                       ctx.Int("grpc.port"),
-		RateLimitDisabled:              ctx.Bool(rateLimitDisableFlag.Name),
-		RateLimitGlobalQPS:             ctx.Float64(rateLimitGlobalQPSFlag.Name),
-		RateLimitGlobalIPQPS:           ctx.Float64(rateLimitGlobalIPQPSFlag.Name),
-		RateLimitGlobalAPIQPS:          ctx.Float64(rateLimitGlobalAPIQPSFlag.Name),
-		RateLimitAPINonBlocking:        ctx.Bool(rateLimitAPINonBlockingFlag.Name),
-		RateLimitTrustProxyHeaders:     ctx.Bool(rateLimitTrustProxyHeadersFlag.Name),
-		RateLimitTrustedProxies:        ctx.StringSlice(rateLimitTrustedProxiesFlag.Name),
-		RateLimitHTTPRules:             ctx.StringSlice(rateLimitHTTPFlag.Name),
-		RateLimitRPCRules:              ctx.StringSlice(rateLimitRPCFlag.Name),
-		PProfPort:                      ctx.Int("pprof.port"),
-		PProfAddr:                      ctx.String("pprof.addr"),
-		MetricsEnabled:                 ctx.Bool("metrics"),
-		MetricsAddr:                    strings.TrimSpace(ctx.String("metrics.addr")),
-		MetricsPort:                    ctx.Int("metrics.port"),
-		SeedNodes:                      ctx.StringSlice("seednode"),
-		ActiveNodes:                    ctx.StringSlice("p2p.active"),
-		PassiveNodes:                   ctx.StringSlice("p2p.passive"),
-		TrustIPs:                       ctx.StringSlice("p2p.trust-ip"),
+		DataDir:                        cliString(ctx, "datadir"),
+		P2PPort:                        cliInt(ctx, "p2p.port"),
+		DiscoverPort:                   cliInt(ctx, "discover.port"),
+		ExternalIP:                     cliString(ctx, "external.ip"),
+		ExternalIPv6:                   cliString(ctx, "external.ipv6"),
+		EnableIPv6:                     cliBool(ctx, "p2p.enable-ipv6"),
+		DNSTreeURLs:                    cliStringSlice(ctx, "p2p.dns-tree"),
+		FastForward:                    cliBool(ctx, "p2p.fast-forward"),
+		FastForwardNodes:               cliStringSlice(ctx, "p2p.fast-forward-nodes"),
+		MaxFastForwardNum:              cliInt(ctx, "p2p.max-fast-forward-num"),
+		WitnessAddress:                 strings.TrimSpace(cliString(ctx, "witness.address")),
+		HTTPPort:                       cliInt(ctx, "http.port"),
+		JSONRPCPort:                    cliInt(ctx, "jsonrpc.port"),
+		RPCMaxLogBlockRange:            cliUint64(ctx, rpcLogsMaxBlockRangeFlag.Name),
+		RPCMaxLogSubTopics:             cliInt(ctx, rpcLogsMaxSubTopicsFlag.Name),
+		RPCMaxBatchSize:                cliInt(ctx, rpcMaxBatchSizeFlag.Name),
+		RPCMaxResponseSize:             cliInt(ctx, rpcMaxResponseSizeFlag.Name),
+		RPCMaxRequestSize:              cliInt(ctx, rpcMaxRequestSizeFlag.Name),
+		GRPCMaxConcurrentStreams:       cliInt64(ctx, grpcMaxConcurrentStreamsFlag.Name),
+		GRPCPort:                       cliInt(ctx, "grpc.port"),
+		RateLimitDisabled:              cliBool(ctx, rateLimitDisableFlag.Name),
+		RateLimitGlobalQPS:             cliFloat64(ctx, rateLimitGlobalQPSFlag.Name),
+		RateLimitGlobalIPQPS:           cliFloat64(ctx, rateLimitGlobalIPQPSFlag.Name),
+		RateLimitGlobalAPIQPS:          cliFloat64(ctx, rateLimitGlobalAPIQPSFlag.Name),
+		RateLimitAPINonBlocking:        cliBool(ctx, rateLimitAPINonBlockingFlag.Name),
+		RateLimitTrustProxyHeaders:     cliBool(ctx, rateLimitTrustProxyHeadersFlag.Name),
+		RateLimitTrustedProxies:        cliStringSlice(ctx, rateLimitTrustedProxiesFlag.Name),
+		RateLimitHTTPRules:             cliStringSlice(ctx, rateLimitHTTPFlag.Name),
+		RateLimitRPCRules:              cliStringSlice(ctx, rateLimitRPCFlag.Name),
+		PProfPort:                      cliInt(ctx, "pprof.port"),
+		PProfAddr:                      cliString(ctx, "pprof.addr"),
+		MetricsEnabled:                 cliBool(ctx, "metrics"),
+		MetricsAddr:                    strings.TrimSpace(cliString(ctx, "metrics.addr")),
+		MetricsPort:                    cliInt(ctx, "metrics.port"),
+		SeedNodes:                      cliStringSlice(ctx, "seednode"),
+		ActiveNodes:                    cliStringSlice(ctx, "p2p.active"),
+		PassiveNodes:                   cliStringSlice(ctx, "p2p.passive"),
+		TrustIPs:                       cliStringSlice(ctx, "p2p.trust-ip"),
 		MaxPeers:                       maxPeers,
 		MinActiveConnections:           minActive,
 		MaxOutboundPeers:               maxOutbound,
 		InboundBanDuration:             inboundBan,
-		DisconnectionPolicy:            ctx.Bool("p2p.random-evict"),
-		NodeDetectEnable:               ctx.Bool("p2p.node-detect"),
-		PbftAgreeNodeCount:             ctx.Int("pbft.agree-node-count"),
-		SyncImportBatch:                ctx.Int("sync.import-batch"),
-		SyncETLTempDir:                 strings.TrimSpace(ctx.String("sync.etl.tempdir")),
-		SyncETLBufferMiB:               ctx.Uint64("sync.etl.buffer"),
-		SyncETLBatchMiB:                ctx.Uint64("sync.etl.batch"),
-		ConstantCallTimeoutMs:          ctx.Int64(vmConstantCallTimeoutFlag.Name),
-		SaveInternalTx:                 ctx.Bool(vmSaveInternalTxFlag.Name),
-		SaveFeaturedInternalTx:         ctx.Bool(vmSaveFeaturedInternalTxFlag.Name),
-		SaveCancelAllUnfreezeV2Details: ctx.Bool(vmSaveCancelAllUnfreezeV2DetailsFlag.Name),
+		DisconnectionPolicy:            cliBool(ctx, "p2p.random-evict"),
+		NodeDetectEnable:               cliBool(ctx, "p2p.node-detect"),
+		PbftAgreeNodeCount:             cliInt(ctx, "pbft.agree-node-count"),
+		SyncImportBatch:                cliInt(ctx, "sync.import-batch"),
+		SyncETLTempDir:                 strings.TrimSpace(cliString(ctx, "sync.etl.tempdir")),
+		SyncETLBufferMiB:               cliUint64(ctx, "sync.etl.buffer"),
+		SyncETLBatchMiB:                cliUint64(ctx, "sync.etl.batch"),
+		ConstantCallTimeoutMs:          cliInt64(ctx, vmConstantCallTimeoutFlag.Name),
+		SaveInternalTx:                 cliBool(ctx, vmSaveInternalTxFlag.Name),
+		SaveFeaturedInternalTx:         cliBool(ctx, vmSaveFeaturedInternalTxFlag.Name),
+		SaveCancelAllUnfreezeV2Details: cliBool(ctx, vmSaveCancelAllUnfreezeV2DetailsFlag.Name),
 	}
 }
 
@@ -360,9 +451,9 @@ func validateSyncImportBatch(size int) error {
 }
 
 func makeGenesis(ctx *cli.Context) (*params.Genesis, error) {
-	gFile := ctx.String("genesis")
+	gFile := cliString(ctx, "genesis")
 	if gFile != "" {
-		if ctx.Bool("testnet") || ctx.Bool("dev") {
+		if cliBool(ctx, "testnet") || cliBool(ctx, "dev") {
 			return nil, fmt.Errorf("--genesis is mutually exclusive with --testnet and --dev")
 		}
 		g, err := loadGenesisFile(gFile)
@@ -371,7 +462,7 @@ func makeGenesis(ctx *cli.Context) (*params.Genesis, error) {
 		}
 		return g, nil
 	}
-	if ctx.Bool("testnet") {
+	if cliBool(ctx, "testnet") {
 		return params.DefaultNileGenesis(), nil
 	}
 	return params.DefaultMainnetGenesis(), nil
@@ -379,6 +470,10 @@ func makeGenesis(ctx *cli.Context) (*params.Genesis, error) {
 
 func chainDataDir(dataDir string) string {
 	return filepath.Join(dataDir, "gtron", "chaindata")
+}
+
+func historyDataDir(dataDir string) string {
+	return filepath.Join(dataDir, "gtron", "history")
 }
 
 func ancientDataDir(dataDir string) string {

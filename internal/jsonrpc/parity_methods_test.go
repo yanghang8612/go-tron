@@ -21,12 +21,20 @@ import (
 
 type parityStubBackend struct {
 	stubBackend
-	contracts       map[common.Address]*contractpb.SmartContract
-	getContractErr  error
-	mining          bool
-	coinbase        common.Address
-	hasCoinbase     bool
-	energyFee       int64
+	contracts        map[common.Address]*contractpb.SmartContract
+	getContractErr   error
+	solidifiedStrict error
+	mining           bool
+	coinbase         common.Address
+	hasCoinbase      bool
+	energyFee        int64
+}
+
+func (p *parityStubBackend) SolidifiedBlockNumStrict() (uint64, error) {
+	if p.solidifiedStrict != nil {
+		return 0, p.solidifiedStrict
+	}
+	return p.stubBackend.SolidifiedBlockNum(), nil
 }
 
 func (p *parityStubBackend) GasPrice() int64 {
@@ -172,16 +180,24 @@ func TestParityJSONRPCMethods_ServerAndLegacy(t *testing.T) {
 			if c0["Permission_id"] != float64(2) {
 				t.Fatalf("expected Permission_id=2, got %v", c0["Permission_id"])
 			}
+			if rawData["data"] != "68656c6c6f" {
+				t.Fatalf("expected TransferContract visible extraData hex='68656c6c6f', got %#v", rawData["data"])
+			}
 
-			// buildTransaction: TransferAssetContract
+			// buildTransaction: TransferAssetContract (hex extraData with visible=false)
 			r = postParityRPC(t, tc.handler, "buildTransaction", []any{map[string]any{
 				"from":       "0x1111111111111111111111111111111111111111",
 				"to":         "0x3333333333333333333333333333333333333333",
 				"tokenId":    1000001,
 				"tokenValue": 500,
+				"extraData":  "0xcafe",
 			}})
 			if r["error"] != nil {
 				t.Fatalf("buildTransaction asset error: %v", r["error"])
+			}
+			assetRawData := r["result"].(map[string]any)["transaction"].(map[string]any)["raw_data"].(map[string]any)
+			if assetRawData["data"] != "cafe" {
+				t.Fatalf("expected TransferAssetContract hex extraData='cafe', got %#v", assetRawData["data"])
 			}
 			c0 = r["result"].(map[string]any)["transaction"].(map[string]any)["raw_data"].(map[string]any)["contract"].([]any)[0].(map[string]any)
 			if c0["type"] != "TransferAssetContract" {
@@ -307,5 +323,14 @@ func TestParityJSONRPCMethods_ServerAndLegacy(t *testing.T) {
 	}
 	if r2 := postParityRPC(t, srv2.Handler(), "eth_mining", []any{}); r2["result"] != false {
 		t.Fatalf("expected eth_mining=false, got %#v", r2)
+	}
+
+	// SolidifiedBlockNumStrict DB error on "finalized" MUST fail closed with -32603
+	// instead of silently serving Genesis block #0!
+	be.solidifiedStrict = errors.New("corrupt solidified dynamic property")
+	rFin := postParityRPC(t, srv.Handler(), "eth_getBlockByNumber", []any{"finalized", false})
+	be.solidifiedStrict = nil
+	if errFin, ok := rFin["error"].(map[string]any); !ok || errFin["code"] != float64(-32603) {
+		t.Fatalf("expected -32603 internal error when SolidifiedBlockNumStrict fails on finalized, got %#v", rFin)
 	}
 }

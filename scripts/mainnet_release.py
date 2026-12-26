@@ -61,6 +61,19 @@ STAGING_HEALTH_DEFAULT = 12 * 60 * 60
 STAGING_HEALTH_MAX = 24 * 60 * 60
 STAGING_HEALTH_MIN = 10 * 60
 STAGING_DEPLOY_MARGIN = 2 * 60 * 60
+SYSTEMCTL_STOP_DEFAULT = 660
+SYSTEMCTL_STOP_MARGIN = 60
+
+
+def service_stop_timeout():
+    """Honor the unit's configured TimeoutStopUSec (+ margin, at least 660s)."""
+    try:
+        raw = show('TimeoutStopUSec').get('TimeoutStopUSec', '').strip()
+        if raw:
+            return max(SYSTEMCTL_STOP_DEFAULT, int(systemd_duration_seconds(raw)) + SYSTEMCTL_STOP_MARGIN)
+    except Exception:
+        pass
+    return SYSTEMCTL_STOP_DEFAULT
 
 
 class SourceDifferent(Exception):
@@ -1072,8 +1085,9 @@ def deploy(source, candidate, digest, health_timeout=None, fresh_state_no_rollba
     switched = False
     try:
         switched = True
+        stop_timeout = service_stop_timeout()
         if old['active']:
-            command(['/bin/systemctl', 'stop', SERVICE], 120)
+            command(['/bin/systemctl', 'stop', SERVICE], stop_timeout)
         atomic_root(MEMORY, changes['memory'], old['memory'][1])
         atomic_root(SHARED, changes['shared'], old['shared'][1])
         atomic_root(MARKER, changes['marker'], old['marker'][1])
@@ -1107,7 +1121,7 @@ def deploy(source, candidate, digest, health_timeout=None, fresh_state_no_rollba
             # A previous-scheme binary must never be started against a fresh
             # MuHash database. Retain the new config/markers for repair.
             try:
-                command(['/bin/systemctl', 'stop', SERVICE], 120)
+                command(['/bin/systemctl', 'stop', SERVICE], service_stop_timeout())
             except Exception as stop_error:
                 raise RuntimeError('fresh-state deployment failed: %s; stop failed: %s; '
                                    'old binary was not restored' % (error, stop_error))
@@ -1116,7 +1130,7 @@ def deploy(source, candidate, digest, health_timeout=None, fresh_state_no_rollba
         if switched:
             try:
                 try:
-                    command(['/bin/systemctl', 'stop', SERVICE], 120)
+                    command(['/bin/systemctl', 'stop', SERVICE], service_stop_timeout())
                 except Exception:
                     # A failed stop can still have killed the process. Always
                     # restore files and try to start/verify the old release.
@@ -1262,7 +1276,7 @@ def activate_staging(source, candidate, digest, health_timeout=None):
                                timeout=health_timeout or staging_health_timeout())
         except Exception:
             try:
-                command(['/bin/systemctl', 'stop', SERVICE], 120)
+                command(['/bin/systemctl', 'stop', SERVICE], service_stop_timeout())
             except Exception:
                 pass
             raise

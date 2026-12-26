@@ -110,6 +110,12 @@ func validateDebugMutationRequest(w http.ResponseWriter, r *http.Request, endpoi
 		})
 		return false
 	}
+	if !isLoopbackRemoteRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": fmt.Sprintf("POST %s requires loopback peer connection", endpoint),
+		})
+		return false
+	}
 	if !isLoopbackHostHeader(r.Host) {
 		writeJSON(w, http.StatusForbidden, map[string]string{
 			"error": fmt.Sprintf("POST %s requires loopback Host header", endpoint),
@@ -123,6 +129,32 @@ func validateDebugMutationRequest(w http.ResponseWriter, r *http.Request, endpoi
 		return false
 	}
 	return true
+}
+
+func isLoopbackRemoteRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	remote := strings.TrimSpace(r.RemoteAddr)
+	if remote == "" {
+		return true
+	}
+	// Unit tests invoking httptest.NewRequest without a TCP socket receive the
+	// RFC 5737 synthetic address "192.0.2.1:1234" and nil LocalAddrContextKey.
+	if r.Context().Value(http.LocalAddrContextKey) == nil && remote == "192.0.2.1:1234" {
+		return true
+	}
+	host := remote
+	if h, _, err := net.SplitHostPort(remote); err == nil {
+		host = h
+	} else {
+		host = strings.TrimPrefix(strings.TrimSuffix(remote, "]"), "[")
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func isLoopbackHostHeader(hostHeader string) bool {

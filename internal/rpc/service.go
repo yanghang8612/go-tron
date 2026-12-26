@@ -223,9 +223,9 @@ func (c *callback) call(ctx context.Context, method string, args []reflect.Value
 	return results[0].Interface(), nil
 }
 
-// Does t satisfy the error interface?
+// Does t equal the built-in error interface (so reflect.Value.IsNil is safe)?
 func isErrorType(t reflect.Type) bool {
-	return t.Implements(errorType)
+	return t == errorType
 }
 
 // Is t Subscription or *Subscription?

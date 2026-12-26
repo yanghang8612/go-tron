@@ -954,6 +954,84 @@ var app = &cli.App{
 	},
 }
 
+func init() {
+	installInheritedFlagPropagation(app.Commands)
+}
+
+// installInheritedFlagPropagation copies any flag explicitly set on an ancestor
+// cli.Context (e.g. `gtron --datadir /custom/dir db offline-history`) into
+// subcommand contexts that redeclare the same flag name so ctx.String(name) /
+// ctx.IsSet(name) never shadow global flags with the subcommand's default value.
+func installInheritedFlagPropagation(cmds []*cli.Command) {
+	for _, cmd := range cmds {
+		if cmd == nil {
+			continue
+		}
+		prevBefore := cmd.Before
+		cmd.Before = func(c *cli.Context) error {
+			if err := propagateInheritedFlags(c); err != nil {
+				return err
+			}
+			if prevBefore != nil {
+				return prevBefore(c)
+			}
+			return nil
+		}
+		if len(cmd.Subcommands) > 0 {
+			installInheritedFlagPropagation(cmd.Subcommands)
+		}
+	}
+}
+
+func propagateInheritedFlags(c *cli.Context) error {
+	if c == nil || c.Command == nil {
+		return nil
+	}
+	lineage := c.Lineage()
+	if len(lineage) <= 1 {
+		return nil
+	}
+	for _, flagDef := range c.Command.Flags {
+		if flagDef == nil {
+			continue
+		}
+		for _, name := range flagDef.Names() {
+			if c.IsSet(name) {
+				continue
+			}
+			for _, anc := range lineage[1:] {
+				if anc == nil || !anc.IsSet(name) {
+					continue
+				}
+				hasLocal := false
+				for _, ancLocal := range anc.LocalFlagNames() {
+					if ancLocal == name {
+						hasLocal = true
+						break
+					}
+				}
+				if !hasLocal {
+					continue
+				}
+				val := anc.Value(name)
+				if ss, ok := val.(cli.StringSlice); ok {
+					for _, elem := range ss.Value() {
+						if err := c.Set(name, elem); err != nil {
+							return err
+						}
+					}
+				} else if val != nil {
+					if err := c.Set(name, fmt.Sprint(val)); err != nil {
+						return err
+					}
+				}
+				break
+			}
+		}
+	}
+	return nil
+}
+
 func initCmd(ctx *cli.Context) error {
 	cfg := makeConfig(ctx)
 	genesis, err := makeGenesis(ctx)
@@ -1003,6 +1081,7 @@ func initCmd(ctx *cli.Context) error {
 	if err != nil {
 		return fmt.Errorf("open state snapshots: %w", err)
 	}
+	defer func() { _ = stateSnapshotManager.Close() }()
 	ancientReader = rawdb.NewFallbackAncientReader(ancientReader, stateSnapshotManager)
 
 	config, hash, err := core.SetupGenesisBlockWithAncient(db, ancientReader, genesis)
@@ -1098,6 +1177,10 @@ func gtron(ctx *cli.Context) error {
 	}
 	rawdb.SetStateHistoryBlockDedup(ctx.Bool(historyBlockDedupFlag.Name))
 	if err := validateSyncImportBatch(cfg.SyncImportBatch); err != nil {
+		return err
+	}
+	txLookupETL, err := syncTransactionLookupETLOptions(cfg)
+	if err != nil {
 		return err
 	}
 	dbPath := chainDataDir(cfg.DataDir)
@@ -1355,6 +1438,7 @@ func gtron(ctx *cli.Context) error {
 		closeStores()
 		return fmt.Errorf("create blockchain: %w", err)
 	}
+	bc.SetTransactionLookupETLOptions(txLookupETL)
 	bc.SetInternalTransactionPersistence(cfg.SaveInternalTx, cfg.SaveFeaturedInternalTx, cfg.SaveCancelAllUnfreezeV2Details)
 	if cfg.SaveFeaturedInternalTx && !cfg.SaveInternalTx {
 		nodeLog.Warn("Featured internal txs need --vm.save-internal-tx")
@@ -1467,6 +1551,7 @@ func gtron(ctx *cli.Context) error {
 	var (
 		startupComplete    bool
 		netServicesStarted bool
+		reorgRePushWG      sync.WaitGroup
 		jrpcLifecycle      *onceStopLifecycle
 		broadcaster        *tnet.BroadcastService
 		handler            *tnet.TronHandler
@@ -1502,6 +1587,7 @@ func gtron(ctx *cli.Context) error {
 			stopSyncService:    stopSync,
 			stopDiscovery:      stopDisc,
 			stopJSONRPC:        stopJSONRPC,
+			waitReorgRePush:    reorgRePushWG.Wait,
 			closeBlockchain:    bc.Close,
 			closeStores:        closeStores,
 		})
@@ -1553,6 +1639,9 @@ func gtron(ctx *cli.Context) error {
 	handler = tnet.NewTronHandler(bc, pool, broadcaster)
 	handler.SetPbftAgreeNodeCount(cfg.PbftAgreeNodeCount)
 	syncService = tnet.NewSyncService(bc, handler)
+	if err := syncService.SetImportBatchSize(cfg.SyncImportBatch); err != nil {
+		return err
+	}
 	if ctx.IsSet("sync.stop-at") {
 		stopHeight := ctx.Uint64("sync.stop-at")
 		if bc.CurrentBlock().Number() > stopHeight {
@@ -1583,21 +1672,13 @@ func gtron(ctx *cli.Context) error {
 		return err
 	}
 	isCustomOrDev := ctx.String("genesis") != "" || ctx.Bool("dev")
-	if externalIP == "" {
-		if !isCustomOrDev {
-			probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			if detected := p2p.DetectExternalIPv4(probeCtx); detected != "" {
-				externalIP = detected
-				nodeLog.Info("Auto-detected P2P external IPv4", "ip", externalIP)
-			}
-			cancel()
+	if externalIP == "" && !isCustomOrDev {
+		probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if detected := p2p.DetectExternalIPv4(probeCtx); detected != "" {
+			externalIP = detected
+			nodeLog.Info("Auto-detected P2P external IPv4", "ip", externalIP)
 		}
-		if externalIP == "" {
-			externalIP = "127.0.0.1"
-			nodeLog.Warn("P2P external IP unset (loopback)",
-				"advertised", externalIP,
-				"hint", "set --external.ip for inbound peers")
-		}
+		cancel()
 	}
 	if cfg.EnableIPv6 && externalIPv6 == "" && !isCustomOrDev {
 		probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1606,6 +1687,12 @@ func gtron(ctx *cli.Context) error {
 			nodeLog.Info("Auto-detected P2P external IPv6", "ip", externalIPv6)
 		}
 		cancel()
+	}
+	if externalIP == "" && externalIPv6 == "" {
+		externalIP = "127.0.0.1"
+		nodeLog.Warn("P2P external IP unset (loopback)",
+			"advertised", externalIP,
+			"hint", "set --external.ip for inbound peers")
 	}
 
 	// Construct Kademlia discovery service. The UDP port mirrors the TCP P2P
@@ -1624,9 +1711,13 @@ func gtron(ctx *cli.Context) error {
 	discSvc.SetEnableIPv6(cfg.EnableIPv6)
 	if externalIP != "" {
 		discSvc.SetExternalIP(externalIP)
-	}
-	if externalIPv6 != "" {
-		discSvc.SetExternalIPv6(externalIPv6)
+		if externalIPv6 != "" {
+			discSvc.SetExternalIPv6(externalIPv6)
+		}
+	} else if externalIPv6 != "" {
+		// IPv6-only node: clear the default 127.0.0.1 IPv4 placeholder on
+		// discSvc.localEP so Kademlia prefers IPv6 targets matching Node.java.
+		discSvc.SetExternalIP(externalIPv6)
 	}
 	discSvc.SetTablePath(filepath.Join(cfg.DataDir, "p2p-discover-nodes.json"))
 
@@ -1769,6 +1860,7 @@ func gtron(ctx *cli.Context) error {
 
 	// Wire PBFT hooks before node start so commit results are validated and
 	// local PREPREPARE transitions run when blocks/maintenance apply on any node.
+	handler.SetStatefulTxValidator(backend.ValidateTransaction)
 	pbftDataSync := handler.PbftDataSync()
 	bc.AddBlockHook(pbftDataSync.ProcessOnBlock)
 	bc.AddPBFTBlockHook(handler.PbftHandler().OnBlockAppliedWithEpoch)
@@ -1799,12 +1891,14 @@ func gtron(ctx *cli.Context) error {
 	if grpcServer != nil {
 		stack.RegisterLifecycle(grpcServer)
 	}
+	var debugServer *debugapi.Server
 	if cfg.PProfPort > 0 {
 		addr := cfg.PProfAddr
 		if addr == "" {
 			addr = "127.0.0.1"
 		}
-		stack.RegisterLifecycle(debugapi.NewServer(fmt.Sprintf("%s:%d", addr, cfg.PProfPort)))
+		debugServer = debugapi.NewServer(formatServerListenAddr(addr, cfg.PProfPort))
+		stack.RegisterLifecycle(debugServer)
 	}
 	if cfg.MetricsEnabled {
 		stack.RegisterLifecycle(metricsapi.NewNodeCollector(metricsapi.NodeSources{
@@ -1853,9 +1947,9 @@ func gtron(ctx *cli.Context) error {
 			},
 		}))
 		chainMetrics := metricsapi.NewChainMetrics()
-		bc.AddBlockHook(chainMetrics.ObserveBlock)
+		bc.AddTipBlockHook(chainMetrics.ObserveBlock)
 		bc.SetWitnessSetObserver(chainMetrics.ObserveWitnessSet)
-		stack.RegisterLifecycle(metricsapi.NewServerWithChainMetrics(fmt.Sprintf("%s:%d", cfg.MetricsAddr, cfg.MetricsPort), chainMetrics))
+		stack.RegisterLifecycle(metricsapi.NewServerWithChainMetrics(formatServerListenAddr(cfg.MetricsAddr, cfg.MetricsPort), chainMetrics))
 	}
 	stack.RegisterLifecycle(handler.PbftHandler())
 	stack.RegisterLifecycle(pbftDataSync)
@@ -2181,7 +2275,6 @@ func gtron(ctx *cli.Context) error {
 	// Start block producer only when --witness is explicitly set.
 	// A node can join a dev chain with --dev --witness.key (for genesis) without
 	// producing blocks by omitting --witness.
-	var reorgRePushWG sync.WaitGroup
 	bc.AddReorgHook(func(dropped, applied []*types.Block) {
 		// Re-push dropped-fork transactions off chainmu so ECDSA validation
 		// on large reorgs never delays the next 750ms SR packing window
@@ -2200,6 +2293,20 @@ func gtron(ctx *cli.Context) error {
 		// under chainmu or on the async-commit worker.
 		handler.TriggerPendingSyncAcks()
 	})
+	if !ctx.Bool("dev") {
+		if dp := bc.DynProps(); dp != nil {
+			if dp.AllowShieldedTransaction() {
+				if !zksnark.Available() {
+					return fmt.Errorf("shielded-transaction chain requires a sapling-enabled build (rebuild with `make gtron`, CGO_ENABLED=1 -tags=sapling): %w", zksnark.ErrPedersenUnimplemented)
+				}
+				if err := zksnark.CheckProofParams(); err != nil {
+					return fmt.Errorf("shielded-transaction chain requires sapling-{spend,output}.params: %w", err)
+				}
+			} else if dp.AllowShieldedTrc20Transaction() && !zksnark.Available() {
+				nodeLog.Warn("Pure-Go build running on chain with AllowShieldedTrc20Transaction=1; blocks invoking Sapling TRC-20 precompiles require `make gtron` (-tags=sapling)")
+			}
+		}
+	}
 	var prod *producer.Producer
 	var backupMgr *producer.BackupManager
 	if ctx.Bool("witness") {
@@ -2411,6 +2518,21 @@ func gtron(ctx *cli.Context) error {
 	if backupMgr != nil {
 		_ = backupMgr.Stop()
 	}
+	// Stop external RPC/HTTP/gRPC/debug surfaces BEFORE tearing down
+	// broadcaster and p2pServer so accepted broadcast transactions are relayed
+	// before peers disconnect and all in-flight RPC readers drain cleanly.
+	if apiServer != nil {
+		_ = apiServer.Stop()
+	}
+	if jrpcLifecycle != nil {
+		_ = jrpcLifecycle.Stop()
+	}
+	if grpcServer != nil {
+		_ = grpcServer.Stop()
+	}
+	if debugServer != nil {
+		_ = debugServer.Stop()
+	}
 	// Stop network ingress next so live peers cannot deliver frames to already-stopped
 	// handlers/broadcaster/sync or closed Pebble stores.
 	_ = p2pServer.Stop()
@@ -2423,7 +2545,7 @@ func gtron(ctx *cli.Context) error {
 	broadcaster.Stop()
 	handler.Stop()
 	syncService.Stop()
-	stack.Stop()
+	stackStopErr := stack.Stop()
 	reorgRePushWG.Wait()
 	stopEventLogPrewarm()
 	var shutdownHead uint64
@@ -2433,15 +2555,18 @@ func gtron(ctx *cli.Context) error {
 	// Flush the BlockChain's per-block buffer before closing the underlying
 	// store so LastBlock, state roots, and latest-domain rows restart from the
 	// same head.
-	return finalizeNodeShutdown(
-		shutdownStart,
-		shutdownHead,
-		chainFreezerVerificationCache.Flush,
-		bc.Close,
-		func() error {
-			closeStores()
-			return storesCloseErr
-		},
+	return errors.Join(
+		stackStopErr,
+		finalizeNodeShutdown(
+			shutdownStart,
+			shutdownHead,
+			chainFreezerVerificationCache.Flush,
+			bc.Close,
+			func() error {
+				closeStores()
+				return storesCloseErr
+			},
+		),
 	)
 }
 
@@ -2489,6 +2614,7 @@ type startupTeardownHooks struct {
 	stopSyncService    func()
 	stopDiscovery      func()
 	stopJSONRPC        func() error
+	waitReorgRePush    func()
 	closeBlockchain    func() error
 	closeStores        func()
 }
@@ -2524,6 +2650,9 @@ func runStartupFailureTeardown(h startupTeardownHooks) {
 		if err := h.stopJSONRPC(); err != nil {
 			nodeLog.Warn("JSON-RPC startup-failure stop failed", "err", err)
 		}
+	}
+	if h.waitReorgRePush != nil {
+		h.waitReorgRePush()
 	}
 	if h.closeBlockchain != nil {
 		if err := h.closeBlockchain(); err != nil {
@@ -2591,7 +2720,7 @@ func shouldEnableAsyncCommit(ctx *cli.Context) bool {
 }
 
 func versionCmd(ctx *cli.Context) error {
-	saplingStatus := "disabled (pure-Go)"
+	saplingStatus := "disabled (no-sapling build)"
 	if zksnark.Available() {
 		if err := zksnark.CheckProofParams(); err == nil {
 			saplingStatus = "enabled (params ready)"
@@ -2599,8 +2728,9 @@ func versionCmd(ctx *cli.Context) error {
 			saplingStatus = fmt.Sprintf("enabled (params unavailable: %v)", err)
 		}
 	}
+	protoVer := version.NetworkProtocolVersion(cliBool(ctx, "testnet"))
 	fmt.Printf("gtron version %s (client: %s, protocol: %s, sapling: %s, %s/%s, %s)\n",
-		ctx.App.Version, version.ClientCodeVersion(), version.ProtocolVersion, saplingStatus, runtime.GOOS, runtime.GOARCH, runtime.Version())
+		ctx.App.Version, version.ClientCodeVersion(), protoVer, saplingStatus, runtime.GOOS, runtime.GOARCH, runtime.Version())
 	return nil
 }
 

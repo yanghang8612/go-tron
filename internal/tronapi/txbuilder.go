@@ -21,8 +21,8 @@ func BuildTransaction(
 	contractMsg proto.Message,
 	feeLimit int64,
 ) (*corepb.Transaction, error) {
-	paramAny, err := anypb.New(contractMsg)
-	if err != nil {
+	paramAny := &anypb.Any{}
+	if err := anypb.MarshalFrom(paramAny, contractMsg, proto.MarshalOptions{Deterministic: true}); err != nil {
 		return nil, err
 	}
 

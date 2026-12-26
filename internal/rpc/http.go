@@ -38,8 +38,9 @@ import (
 )
 
 const (
-	defaultBodyLimit = 5 * 1024 * 1024
-	contentType      = "application/json"
+	defaultBodyLimit     = 5 * 1024 * 1024
+	DefaultHTTPBodyLimit = defaultBodyLimit
+	contentType          = "application/json"
 )
 
 // https://www.jsonrpc.org/historical/json-rpc-over-http.html#id13
@@ -363,7 +364,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	connInfo.HTTP.Host = r.Host
 	connInfo.HTTP.Origin = r.Header.Get("Origin")
 	connInfo.HTTP.UserAgent = r.Header.Get("User-Agent")
-	ctx := WithHTTPRequestDeadline(r.Context(), entryTime)
+	ctx, cancel := WithHTTPRequestDeadlineCancel(r.Context(), entryTime)
+	defer cancel()
 	ctx = context.WithValue(ctx, peerInfoContextKey{}, connInfo)
 
 	// Extract trace context from incoming headers.
@@ -521,6 +523,28 @@ type httpRequestDeadlineKey struct{}
 func executionBudgetFromWriteTimeout(wt time.Duration) time.Duration {
 	reserve := min(100*time.Millisecond, wt/2)
 	return wt - reserve
+}
+
+// WithHTTPRequestDeadlineCancel anchors an absolute request execution deadline
+// derived from the HTTP server's WriteTimeout AND binds a real context deadline
+// so ctx.Done() cancels runaway TVM/archive loops when the HTTP budget expires.
+func WithHTTPRequestDeadlineCancel(ctx context.Context, now time.Time) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return nil, func() {}
+	}
+	if entryDeadline, exists := ctx.Value(httpRequestDeadlineKey{}).(time.Time); exists {
+		if curDL, ok := ctx.Deadline(); ok && !curDL.After(entryDeadline) {
+			return ctx, func() {}
+		}
+		return context.WithDeadline(ctx, entryDeadline)
+	}
+	httpSrv, ok := ctx.Value(http.ServerContextKey).(*http.Server)
+	if !ok || httpSrv.WriteTimeout <= 0 {
+		return ctx, func() {}
+	}
+	deadline := now.Add(executionBudgetFromWriteTimeout(httpSrv.WriteTimeout))
+	ctx = context.WithValue(ctx, httpRequestDeadlineKey{}, deadline)
+	return context.WithDeadline(ctx, deadline)
 }
 
 // WithHTTPRequestDeadline anchors an absolute request execution deadline derived

@@ -24,28 +24,28 @@ import (
 
 func main() {
 	var (
-		gtronPath        = flag.String("gtron", "", "gtron --datadir, <datadir>/gtron, or chaindata path (stopped or read-only clone)")
-		javaPath         = flag.String("java", "", "java-tron output-directory or database path (node must be stopped)")
-		height           = flag.Uint64("height", 0, "exact height expected at both database heads (0 with --auto-height uses java head)")
-		autoHeight       = flag.Bool("auto-height", false, "derive target height from java properties/latest_block_header_number when --height is 0")
-		network          = flag.String("network", "auto", "network fork rules: auto, mainnet, or nile")
-		dbCache          = flag.Int("db.cache", 2048, "Pebble read-only cache size in MiB")
-		dbHandles        = flag.Int("db.handles", 2048, "Pebble open file handles limit")
-		maxDiffs         = flag.Int("max-diffs", 10000, "maximum detailed differences retained in output")
-		storeDiffs       = flag.Int("max-diffs-per-store", 100, "maximum detailed differences retained for each store (0 disables per-store cap)")
-		liveDiffs        = flag.Int("live-max-diffs", 1000, "maximum detailed differences written to each in-progress JSON snapshot")
-		jsonOut          = flag.Bool("json", false, "write the full report as JSON")
-		oneWay           = flag.Bool("java-only-accounts", false, "skip reverse detection of accounts present only in gtron")
-		reverseStores    = flag.Bool("reverse-stores", true, "enable reverse detection of gtron-only rows across supported stores")
-		workers          = flag.Int("workers", 0, "parallel comparison workers for large stores (0=auto, maximum 64)")
-		onlyStore        = flag.String("only-store", "", "compare only one store (e.g. storage-row, properties, account)")
-		storesFlag       = flag.String("stores", "", "comma-separated allowlist of stores to compare")
-		excludeStores    = flag.String("exclude-stores", "", "comma-separated denylist of stores to skip")
-		checkpointDir    = flag.String("checkpoint-dir", "", "directory for per-store atomic checkpoints to resume long runs")
-		asOfOverlayDir   = flag.String("as-of-overlay-dir", "", "Pebble directory to build/reuse a reverse-changeset overlay when gtron head > target height")
-		storageMode      = flag.String("storage-mode", "bucket", "storage-row comparison mode: bucket (zero-temp-disk 4096-way set hash) or full-index")
-		tmpDir           = flag.String("tmp-dir", "", "temporary directory for full-index mode (default OS temp dir)")
-		quiet            = flag.Bool("quiet", false, "suppress progress logs written to stderr")
+		gtronPath      = flag.String("gtron", "", "gtron --datadir, <datadir>/gtron, or chaindata path (stopped or read-only clone)")
+		javaPath       = flag.String("java", "", "java-tron output-directory or database path (node must be stopped)")
+		height         = flag.Uint64("height", 0, "exact height expected at both database heads (0 with --auto-height uses java head)")
+		autoHeight     = flag.Bool("auto-height", false, "derive target height from java properties/latest_block_header_number when --height is 0")
+		network        = flag.String("network", "auto", "network fork rules: auto, mainnet, or nile")
+		dbCache        = flag.Int("db.cache", 2048, "Pebble read-only cache size in MiB")
+		dbHandles      = flag.Int("db.handles", 2048, "Pebble open file handles limit")
+		maxDiffs       = flag.Int("max-diffs", 10000, "maximum detailed differences retained in output")
+		storeDiffs     = flag.Int("max-diffs-per-store", 100, "maximum detailed differences retained for each store (0 disables per-store cap)")
+		liveDiffs      = flag.Int("live-max-diffs", 1000, "maximum detailed differences written to each in-progress JSON snapshot")
+		jsonOut        = flag.Bool("json", false, "write the full report as JSON")
+		oneWay         = flag.Bool("java-only-accounts", false, "skip reverse detection of accounts present only in gtron")
+		reverseStores  = flag.Bool("reverse-stores", true, "enable reverse detection of gtron-only rows across supported stores")
+		workers        = flag.Int("workers", 0, "parallel comparison workers for large stores (0=auto, maximum 64)")
+		onlyStore      = flag.String("only-store", "", "compare only one store (e.g. storage-row, properties, account)")
+		storesFlag     = flag.String("stores", "", "comma-separated allowlist of stores to compare")
+		excludeStores  = flag.String("exclude-stores", "", "comma-separated denylist of stores to skip")
+		checkpointDir  = flag.String("checkpoint-dir", "", "directory for per-store atomic checkpoints to resume long runs")
+		asOfOverlayDir = flag.String("as-of-overlay-dir", "", "Pebble directory to build/reuse a reverse-changeset overlay when gtron head > target height")
+		storageMode    = flag.String("storage-mode", "bucket", "storage-row comparison mode: bucket (zero-temp-disk 4096-way set hash) or full-index")
+		tmpDir         = flag.String("tmp-dir", "", "temporary directory for full-index mode (default OS temp dir)")
+		quiet          = flag.Bool("quiet", false, "suppress progress logs written to stderr")
 	)
 	flag.Parse()
 	if *maxDiffs < 0 || *storeDiffs < 0 || *liveDiffs < 0 {
@@ -119,6 +119,7 @@ func main() {
 		if err != nil {
 			fatal("open gtron state-snapshots read-only", err)
 		}
+		defer func() { _ = snapMgr.Close() }()
 		codeCold = snapMgr
 		if fz != nil {
 			ancientReader = rawdb.NewFallbackAncientReader(rawdb.NewFreezerReader(fz), snapMgr)
@@ -212,7 +213,7 @@ func main() {
 		StorageMode: *storageMode, TmpDir: *tmpDir,
 		MaxDifferences: *maxDiffs, MaxDifferencesPerStore: *storeDiffs,
 		ReverseAccounts: !*oneWay, ReverseStores: *reverseStores, AsOfMeta: asOfMeta,
-		Workers: *workers,
+		Workers:                *workers,
 		ProgressMaxDifferences: &progressDifferenceLimit,
 		Progress: func(event dbcompare.ProgressEvent) {
 			if event.Snapshot != nil {

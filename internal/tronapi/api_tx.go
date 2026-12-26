@@ -10,6 +10,7 @@ import (
 
 	"github.com/tronprotocol/go-tron/common"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
 
 // ResourceField represents a resource type that can be unmarshaled from either
@@ -294,7 +295,7 @@ func (api *API) transferAsset(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildTransferAssetTransaction(owner, to, assetName, body.Amount)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, true) {
@@ -336,7 +337,7 @@ func (api *API) participateAssetIssue(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildParticipateAssetIssueTransaction(owner, to, assetName, body.Amount)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -371,7 +372,7 @@ func (api *API) createWitness(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildCreateWitnessTransaction(owner, url)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -402,18 +403,24 @@ func (api *API) voteWitnessAccount(w http.ResponseWriter, r *http.Request) {
 		httpFieldErr(w, "owner_address", err)
 		return
 	}
-	votes := make(map[common.Address]int64, len(body.Votes))
+	voteList := make([]*contractpb.VoteWitnessContract_Vote, 0, len(body.Votes))
 	for i, v := range body.Votes {
 		addr, err := parseAddress(v.VoteAddress, body.Visible)
 		if err != nil {
 			httpFieldErr(w, fmt.Sprintf("votes[%d].vote_address", i), err)
 			return
 		}
-		votes[addr] = v.VoteCount
+		voteList = append(voteList, &contractpb.VoteWitnessContract_Vote{
+			VoteAddress: append([]byte(nil), addr[:]...),
+			VoteCount:   v.VoteCount,
+		})
 	}
-	tx, err := api.backend.BuildVoteWitnessTransaction(owner, votes)
+	tx, err := api.backend.BuildContractTransaction(corepb.Transaction_Contract_VoteWitnessContract, &contractpb.VoteWitnessContract{
+		OwnerAddress: append([]byte(nil), owner[:]...),
+		Votes:        voteList,
+	}, 0)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -448,7 +455,7 @@ func (api *API) updateWitness(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildUpdateWitnessTransaction(owner, url)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -477,7 +484,7 @@ func (api *API) withdrawBalance(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildWithdrawBalanceTransaction(owner)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -507,7 +514,7 @@ func (api *API) updateBrokerage(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildUpdateBrokerageTransaction(owner, body.Brokerage)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -546,7 +553,7 @@ func (api *API) freezeBalance(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildFreezeBalanceV1Transaction(owner, body.FrozenBalance, body.FrozenDuration,
 		corepb.ResourceCode(body.Resource), receiver)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -583,7 +590,7 @@ func (api *API) unfreezeBalance(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildUnfreezeBalanceV1Transaction(owner,
 		corepb.ResourceCode(body.Resource), receiver)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -615,7 +622,7 @@ func (api *API) freezeBalanceV2(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildFreezeBalanceV2Transaction(owner, body.FrozenBalance,
 		corepb.ResourceCode(body.Resource))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -647,7 +654,7 @@ func (api *API) unfreezeBalanceV2(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildUnfreezeBalanceV2Transaction(owner, body.UnfreezeBalance,
 		corepb.ResourceCode(body.Resource))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -676,7 +683,7 @@ func (api *API) cancelAllUnfreezeV2(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildCancelAllUnfreezeV2Transaction(owner)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -716,7 +723,7 @@ func (api *API) delegateResource(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildDelegateResourceTransaction(owner, receiver, body.Balance,
 		corepb.ResourceCode(body.Resource), body.Lock, body.LockPeriod)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -754,7 +761,7 @@ func (api *API) undelegateResource(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildUnDelegateResourceTransaction(owner, receiver, body.Balance,
 		corepb.ResourceCode(body.Resource))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {
@@ -783,7 +790,7 @@ func (api *API) withdrawExpireUnfreeze(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildWithdrawExpireUnfreezeTransaction(owner)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, false) {

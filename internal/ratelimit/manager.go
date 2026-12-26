@@ -504,7 +504,11 @@ func (m *Manager) ClientIP(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
-	return m.extractClientIP(r.RemoteAddr, r.Header.Values("X-Forwarded-For"), r.Header.Get("X-Real-IP"))
+	var xri string
+	if vals := r.Header.Values("X-Real-IP"); len(vals) > 0 {
+		xri = vals[len(vals)-1]
+	}
+	return m.extractClientIP(r.RemoteAddr, r.Header.Values("X-Forwarded-For"), xri)
 }
 
 func (m *Manager) grpcClientIP(ctx context.Context) string {
@@ -538,14 +542,18 @@ func (m *Manager) extractClientIP(peerRaw string, xffValues []string, xRealIP st
 
 	// Walk X-Forwarded-For from right to left (most-recently appended hop first),
 	// stripping any trusted proxy hops so clients cannot spoof leftmost entries.
+	// Stop immediately on any unparseable hop (e.g. "unknown") rather than
+	// continuing leftward into untrusted client-supplied tokens.
 	var lastValid netip.Addr
 	hasValid := false
-	for i := len(xffValues) - 1; i >= 0; i-- {
+	stopWalk := false
+	for i := len(xffValues) - 1; i >= 0 && !stopWalk; i-- {
 		parts := strings.Split(xffValues[i], ",")
 		for j := len(parts) - 1; j >= 0; j-- {
 			addr, ok := parseAddrOnly(parts[j])
 			if !ok {
-				continue
+				stopWalk = true
+				break
 			}
 			lastValid = addr
 			hasValid = true
@@ -569,7 +577,7 @@ func (m *Manager) isTrustedProxy(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return false
 	}
-	addr = addr.Unmap()
+	addr = addr.Unmap().WithZone("")
 	for _, p := range m.trustedProxies {
 		if p.Contains(addr) {
 			return true
@@ -596,7 +604,7 @@ func parseAddrOnly(raw string) (netip.Addr, bool) {
 	if err != nil {
 		return netip.Addr{}, false
 	}
-	return addr.Unmap(), true
+	return addr.Unmap().WithZone(""), true
 }
 
 func canonicalIPBucket(addr netip.Addr, ok bool) string {

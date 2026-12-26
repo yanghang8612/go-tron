@@ -162,6 +162,7 @@ func snapshotCommand() *cli.Command {
 				Usage: "List active and retired cold snapshot segments grouped by family without opening chaindata",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					snapshotDirFlag,
 					dbAlertJSONFlag,
 				},
@@ -172,6 +173,7 @@ func snapshotCommand() *cli.Command {
 				Usage: "Print active cold snapshot manifest metadata, progress watermarks, and signed catalog status",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					snapshotDirFlag,
 					dbAlertJSONFlag,
 				},
@@ -182,9 +184,9 @@ func snapshotCommand() *cli.Command {
 				Usage: "Build authenticated latest-state snapshot segments from local chaindata without modifying the database",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
-					historyStoreFlag,
 					dbCacheFlag,
 					dbHandlesFlag,
 					snapshotDirFlag,
@@ -197,9 +199,9 @@ func snapshotCommand() *cli.Command {
 				Usage: "Restore latest state and state-domain history from a signed local snapshot catalog",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
-					historyStoreFlag,
 					dbCacheFlag,
 					dbHandlesFlag,
 					dbMemtableFlag,
@@ -222,6 +224,7 @@ func snapshotCommand() *cli.Command {
 				Usage: "Download a signed remote snapshot catalog, manifest, and mode-selected active segments",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					snapshotDirFlag,
@@ -241,6 +244,7 @@ func snapshotCommand() *cli.Command {
 				Usage: "Incrementally pull newly published immutable snapshot segments into an existing local snapshot dir (OtterSync-style)",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					snapshotDirFlag,
@@ -259,6 +263,7 @@ func snapshotCommand() *cli.Command {
 				Usage: "Verify a signed local snapshot catalog, manifest, and mode-selected active segments",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					snapshotDirFlag,
@@ -275,9 +280,9 @@ func snapshotCommand() *cli.Command {
 				Usage: "Fetch a signed remote snapshot and restore it into the local datadir",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
-					historyStoreFlag,
 					dbCacheFlag,
 					dbHandlesFlag,
 					dbMemtableFlag,
@@ -303,6 +308,7 @@ func snapshotCommand() *cli.Command {
 				Usage: "Sign the local production snapshot manifest as snapshot-catalog.json",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					snapshotDirFlag,
 					snapshotCatalogSigningKeyFlag,
 					snapshotCatalogSigningKeyFileFlag,
@@ -314,6 +320,7 @@ func snapshotCommand() *cli.Command {
 				Usage: "Build a chain-freezer snapshot segment from local ancient rows",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					devFlag,
@@ -335,6 +342,7 @@ func snapshotCommand() *cli.Command {
 				Usage: "Build a cold account/balance trace snapshot segment from local rawdb trace rows",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					devFlag,
@@ -362,6 +370,7 @@ func snapshotCommand() *cli.Command {
 				Usage: "Build a cold section-bloom snapshot segment from local rawdb bloom rows",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					devFlag,
@@ -389,6 +398,7 @@ func snapshotCommand() *cli.Command {
 				Usage: "Build a cold event-log snapshot segment from retained blocks and transaction infos",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					devFlag,
@@ -417,6 +427,7 @@ func snapshotCommand() *cli.Command {
 				Usage: "Build cold balance-trace, section-bloom, and event-log snapshot segments",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					devFlag,
@@ -445,6 +456,7 @@ func snapshotCommand() *cli.Command {
 				Usage: "Print event-log address/topic index key and posting statistics",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					snapshotDirFlag,
 				},
 				Action: snapshotEventLogIndexStatsCmd,
@@ -454,6 +466,7 @@ func snapshotCommand() *cli.Command {
 				Usage: "Delete hot block/transaction lookup indexes covered by verified chain-freezer sidecars",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					devFlag,
@@ -477,6 +490,7 @@ func snapshotCommand() *cli.Command {
 				Usage: "Delete hot account/balance trace rows covered by verified cold balance-trace segments",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					devFlag,
@@ -500,6 +514,7 @@ func snapshotCommand() *cli.Command {
 				Usage: "Delete hot section-bloom rows covered by verified cold section-bloom segments",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					devFlag,
@@ -523,6 +538,7 @@ func snapshotCommand() *cli.Command {
 				Usage: "Delete retired snapshot segment files that are no longer active",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					snapshotDirFlag,
 					snapshotCatalogRetainFlag,
 					snapshotCatalogGraceFlag,
@@ -534,6 +550,7 @@ func snapshotCommand() *cli.Command {
 				Usage: "Offline parallel backfill of unified CallTraces (.cti + GTCTRT01 .ctr, including precompiles) from an existing archive datadir",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					devFlag,
@@ -553,6 +570,7 @@ func snapshotCommand() *cli.Command {
 				Usage: "Verify and atomically publish backfilled CallTraces (.cti/.ctr) into state-snapshots/manifest.json",
 				Flags: []cli.Flag{
 					dataDirFlag,
+					historyStoreFlag,
 					snapshotDirFlag,
 					backfillInputFlag,
 					backfillPruneHotFlag,
@@ -564,6 +582,10 @@ func snapshotCommand() *cli.Command {
 }
 
 func snapshotFetchCmd(ctx *cli.Context) error {
+	return snapshotFetchWithLockOption(ctx, true)
+}
+
+func snapshotFetchWithLockOption(ctx *cli.Context, acquireLock bool) error {
 	cfg := makeConfig(ctx)
 	genesis, err := makeGenesis(ctx)
 	if err != nil {
@@ -596,6 +618,17 @@ func snapshotFetchCmd(ctx *cli.Context) error {
 	profile, err := statesnapshots.NormalizeFetchProfile(ctx.String("snapshot.fetch.mode"))
 	if err != nil {
 		return err
+	}
+	if acquireLock {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create snapshot directory %q: %w", dir, err)
+		}
+		resolvedDir, _, _, _, unlock, lockErr := acquireOfflineSnapshotMigrationLocksWithChainDB(ctx, dir, "snapshot fetch")
+		if lockErr != nil {
+			return lockErr
+		}
+		defer func() { _ = unlock() }()
+		dir = resolvedDir
 	}
 	if ctx.Bool("snapshot.reset") {
 		if err := resetSnapshotFetchDir(dir); err != nil {
@@ -678,6 +711,10 @@ func snapshotVerifyCmd(ctx *cli.Context) error {
 }
 
 func snapshotBootstrapCmd(ctx *cli.Context) error {
+	return snapshotBootstrapWithLockOption(ctx, true)
+}
+
+func snapshotBootstrapWithLockOption(ctx *cli.Context, acquireLock bool) error {
 	profile, err := statesnapshots.NormalizeFetchProfile(ctx.String("snapshot.fetch.mode"))
 	if err != nil {
 		return err
@@ -688,7 +725,7 @@ func snapshotBootstrapCmd(ctx *cli.Context) error {
 	if err := snapshotBootstrapPreflightRestoreTarget(ctx); err != nil {
 		return err
 	}
-	if err := snapshotFetchCmd(ctx); err != nil {
+	if err := snapshotFetchWithLockOption(ctx, acquireLock); err != nil {
 		return err
 	}
 	return snapshotRestoreCmd(ctx)
@@ -703,7 +740,7 @@ func bootstrapRuntimeSnapshot(ctx *cli.Context) error {
 	if ctx.Bool("dev") {
 		return errors.New("--snapshot.bootstrap does not support --dev")
 	}
-	if err := snapshotBootstrapCmd(ctx); err != nil {
+	if err := snapshotBootstrapWithLockOption(ctx, false); err != nil {
 		return fmt.Errorf("bootstrap remote snapshot: %w", err)
 	}
 	return nil
@@ -1015,6 +1052,11 @@ func snapshotBuildLatestCmd(ctx *cli.Context) error {
 		return fmt.Errorf("validate commitment HEAD: %w", err)
 	}
 	dir := snapshotDir(ctx, cfg.DataDir)
+	snapLock, err := acquireRuntimeSnapshotWriterLock(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = snapLock.Close() }()
 	roDB := readOnlyAggregatorDB{KeyValueReader: db, Iteratee: db}
 	result, err := statesnapshots.NewAggregator(dir).BuildLatestContext(context.Background(), roDB, statesnapshots.AggregatorBuildOptions{
 		FromTxNum: 1,
@@ -1836,6 +1878,14 @@ func snapshotPruneRetiredCmd(ctx *cli.Context) error {
 		}
 		grace = statesnapshots.DefaultPublishedSnapshotGrace
 	}
+	if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
+		resolvedDir, _, _, _, unlock, lockErr := acquireOfflineSnapshotMigrationLocksWithChainDB(ctx, dir, "snapshot prune-retired")
+		if lockErr != nil {
+			return lockErr
+		}
+		defer func() { _ = unlock() }()
+		dir = resolvedDir
+	}
 	published, err := statesnapshots.PrunePublishedSnapshotManifests(
 		dir,
 		retain,
@@ -2130,14 +2180,14 @@ func acquireOfflineSnapshotMigrationLocksWithChainDB(ctx *cli.Context, dir, opNa
 }
 
 func snapshotDir(ctx *cli.Context, dataDir string) string {
-	if dir := strings.TrimSpace(ctx.String("snapshot.dir")); dir != "" {
+	if dir := strings.TrimSpace(cliString(ctx, "snapshot.dir")); dir != "" {
 		return dir
 	}
 	return stateSnapshotsDir(dataDir)
 }
 
 func snapshotRemoteURL(ctx *cli.Context) (string, error) {
-	url := strings.TrimSpace(ctx.String("snapshot.url"))
+	url := strings.TrimSpace(cliString(ctx, "snapshot.url"))
 	if url == "" {
 		return "", errors.New("snapshot fetch requires --snapshot.url or GTRON_SNAPSHOT_URL")
 	}

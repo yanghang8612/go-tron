@@ -49,11 +49,11 @@ type BuildArguments struct {
 	ConsumeUserResourcePercent int64   `json:"consumeUserResourcePercent"`
 	OriginEnergyLimit          int64   `json:"originEnergyLimit"`
 	Name                       string  `json:"name"`
-	PermissionID             int32  `json:"permissionId"`
-	ExtraData                string `json:"extraData"`
-	Visible                  bool   `json:"visible"`
-	nameHasUnpairedSurrogate bool
-	abiHasUnpairedSurrogate  bool
+	PermissionID               int32   `json:"permissionId"`
+	ExtraData                  string  `json:"extraData"`
+	Visible                    bool    `json:"visible"`
+	nameHasUnpairedSurrogate   bool
+	abiHasUnpairedSurrogate    bool
 }
 
 func (a *BuildArguments) UnmarshalJSON(data []byte) error {
@@ -529,8 +529,11 @@ func (api *TronTopLevelAPI) buildTransfer(builder BuildTransactionBackend, owner
 		return nil, &internalRPCError{message: err.Error()}
 	}
 	applyBuildTxPermissionID(tx, args.PermissionID)
-	// Match java-tron TronJsonRpcImpl.java:1316: TriggerSmartContract applies
-	// permissionId only and does NOT set extraData.
+	// Match java-tron TronJsonRpcImpl.java:1346-1347 (createTransactionJson):
+	// TransferContract applies both permissionId and extraData.
+	if err := applyBuildTxExtraData(tx, args.ExtraData, args.Visible); err != nil {
+		return nil, err
+	}
 	return &TransactionJson{Transaction: tronapi.MarshalTransactionMap(tx, args.Visible)}, nil
 }
 
@@ -549,8 +552,11 @@ func (api *TronTopLevelAPI) buildTransferAsset(builder BuildTransactionBackend, 
 		return nil, &internalRPCError{message: err.Error()}
 	}
 	applyBuildTxPermissionID(tx, args.PermissionID)
-	// Match java-tron TronJsonRpcImpl.java:1316: TriggerSmartContract applies
-	// permissionId only and does NOT set extraData.
+	// Match java-tron TronJsonRpcImpl.java:1346-1347 (createTransactionJson):
+	// TransferAssetContract applies both permissionId and extraData.
+	if err := applyBuildTxExtraData(tx, args.ExtraData, args.Visible); err != nil {
+		return nil, err
+	}
 	return &TransactionJson{Transaction: tronapi.MarshalTransactionMap(tx, args.Visible)}, nil
 }
 
@@ -569,7 +575,7 @@ func applyBuildTxExtraData(tx *corepb.Transaction, extraData string, visible boo
 		tx.RawData.Data = []byte(extraData)
 		return nil
 	}
-	hexStr := strings.TrimPrefix(strings.TrimPrefix(extraData, "0x"), "0X")
+	hexStr := strings.TrimPrefix(extraData, "0x")
 	if len(hexStr)%2 != 0 {
 		hexStr = "0" + hexStr
 	}

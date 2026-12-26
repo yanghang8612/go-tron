@@ -20,7 +20,7 @@ RANGES="${RANGES:-smoke}"
 EXIT_GATE="${EXIT_GATE:-0}"
 VERBOSE="${VERBOSE:-0}"
 
-if [ ! -x "$GTRON_REPLAY" ]; then
+if [ "${SKIP_BUILD:-0}" != "1" ] || [ ! -x "$GTRON_REPLAY" ]; then
     echo "Building gtron-replay..."
     (cd "$BASEDIR" && go build -o build/bin/gtron-replay ./cmd/gtron-replay)
 fi
@@ -37,10 +37,21 @@ for r in $RANGES; do
     dir="$CORPUS_DIR/$r"
     if [ ! -d "$dir" ]; then
         echo "=== $r === SKIP (missing directory: $dir)"
+        if [ "$EXIT_GATE" = "1" ]; then
+            summary_gate=$((summary_gate + 1))
+        fi
         continue
     fi
     if [ ! -f "$dir/blocks.bin" ] || [ ! -s "$dir/blocks.bin" ]; then
         echo "=== $r === SKIP (missing or empty blocks.bin — did you run 'git lfs pull'?)"
+        if [ "$EXIT_GATE" = "1" ]; then
+            summary_gate=$((summary_gate + 1))
+        fi
+        continue
+    fi
+    if head -c 40 "$dir/blocks.bin" 2>/dev/null | grep -q "^version https://git-lfs.github.com/spec/"; then
+        echo "=== $r === FAIL (blocks.bin is an unpulled Git LFS pointer — run 'git lfs pull')"
+        summary_fail=$((summary_fail + 1))
         continue
     fi
     echo ""
@@ -70,7 +81,10 @@ echo "================================"
 echo "  Passed: $summary_pass  Failed: $summary_fail  Gate: $summary_gate"
 echo "================================"
 
-if [ "$summary_fail" -gt 0 ] || [ "$summary_gate" -gt 0 ]; then
+if [ "$summary_fail" -gt 0 ] || [ "$summary_gate" -gt 0 ] || [ "$summary_pass" -eq 0 ]; then
+    if [ "$summary_pass" -eq 0 ] && [ "$summary_fail" -eq 0 ] && [ "$summary_gate" -eq 0 ]; then
+        echo "ERROR: zero conformance ranges executed" >&2
+    fi
     exit 1
 fi
 exit 0

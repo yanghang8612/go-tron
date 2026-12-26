@@ -108,6 +108,7 @@ type stubBackend struct {
 	exchangeErr     error
 	assetErr        error
 	marketErr       error
+	txInfo          *corepb.TransactionInfo
 }
 
 // --- Pre-existing Backend methods (all return zero values) ---
@@ -205,6 +206,9 @@ func (s *stubBackend) GetTransactionByID(h common.Hash) (*corepb.Transaction, er
 func (s *stubBackend) GetTransactionInfoByID(h common.Hash) (*corepb.TransactionInfo, error) {
 	if s.txInfoErr != nil {
 		return nil, s.txInfoErr
+	}
+	if s.txInfo != nil {
+		return s.txInfo, nil
 	}
 	return nil, nil
 }
@@ -1413,12 +1417,20 @@ func TestGetTransactionListFromPending(t *testing.T) {
 	defer srv.Close()
 
 	result := postJSON(t, srv.URL+"/wallet/gettransactionlistfrompending", `{}`)
-	txList, ok := result["transaction"].([]interface{})
-	if !ok {
-		t.Fatalf("expected transaction array, got %v", result)
+	if len(result) != 0 {
+		t.Fatalf("expected empty JSON object {} for empty pending list, got %v", result)
 	}
-	if len(txList) != 0 {
-		t.Fatalf("expected empty transaction list, got %d entries", len(txList))
+
+	stub.pendingTxList = []*corepb.Transaction{
+		{RawData: &corepb.TransactionRaw{Timestamp: 12345}},
+	}
+	nonEmpty := postJSON(t, srv.URL+"/wallet/gettransactionlistfrompending", `{}`)
+	if _, hasFullTx := nonEmpty["transaction"]; hasFullTx {
+		t.Fatalf("unexpected legacy transaction array in TransactionIdList response: %v", nonEmpty)
+	}
+	txIDs, ok := nonEmpty["txId"].([]interface{})
+	if !ok || len(txIDs) != 1 {
+		t.Fatalf("expected single-entry txId array, got %v", nonEmpty)
 	}
 }
 
@@ -2875,5 +2887,54 @@ func TestTxBuildersApplyPermissionIDAndExtraData(t *testing.T) {
 	_ = rawDelPB.GetContract()[0].GetParameter().UnmarshalTo(&drc)
 	if drc.GetLockPeriod() != 28800 || !drc.GetLock() {
 		t.Fatalf("delegateresource lock=%v lock_period=%d, want true / 28800", drc.GetLock(), drc.GetLockPeriod())
+	}
+}
+
+func TestReceiptByIdEnvelopeParity(t *testing.T) {
+	rawLogAddr20 := make([]byte, 20)
+	for i := range rawLogAddr20 {
+		rawLogAddr20[i] = 0x22
+	}
+	txHash32 := make([]byte, 32)
+	for i := range txHash32 {
+		txHash32[i] = 0x11
+	}
+	stub := &stubBackend{
+		txInfo: &corepb.TransactionInfo{
+			Id:          txHash32,
+			BlockNumber: 42,
+			Receipt: &corepb.ResourceReceipt{
+				EnergyUsageTotal: 321,
+				NetFee:           1000,
+			},
+			Log: []*corepb.TransactionInfo_Log{{
+				Address: rawLogAddr20,
+			}},
+		},
+	}
+	srv := newTestServer(t, stub)
+	defer srv.Close()
+
+	// 1. /wallet/gettransactionreceiptbyid returns {"Receipt": {...}} without leaking top-level blockNumber/log.
+	rcptRes := postJSON(t, srv.URL+"/wallet/gettransactionreceiptbyid",
+		`{"value":"`+strings.Repeat("11", 32)+`"}`)
+	rcptMap, ok := rcptRes["Receipt"].(map[string]any)
+	if !ok || rcptMap["energy_usage_total"] != float64(321) {
+		t.Fatalf("gettransactionreceiptbyid expected {\"Receipt\":{\"energy_usage_total\":321,...}}, got %+v", rcptRes)
+	}
+	if _, leaked := rcptRes["blockNumber"]; leaked {
+		t.Fatalf("gettransactionreceiptbyid leaked top-level TransactionInfo fields: %+v", rcptRes)
+	}
+
+	// 2. TransactionInfo visible=true prepends 0x41 on 20B log address.
+	infoRes := postJSON(t, srv.URL+"/wallet/gettransactioninfobyid",
+		`{"value":"`+strings.Repeat("11", 32)+`","visible":true}`)
+	infoLogs := infoRes["log"].([]any)
+	infoLogAddr := infoLogs[0].(map[string]any)["address"].(string)
+	var want41Addr common.Address
+	want41Addr[0] = common.AddressPrefixMainnet
+	copy(want41Addr[1:], rawLogAddr20)
+	if infoLogAddr != crypto.AddressToBase58(want41Addr) {
+		t.Fatalf("TransactionInfo visible=true log address = %q, want 0x41 Base58 %q", infoLogAddr, crypto.AddressToBase58(want41Addr))
 	}
 }

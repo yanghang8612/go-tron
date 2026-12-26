@@ -32,6 +32,7 @@ import (
 	runtimepprof "runtime/pprof"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/metrics"
@@ -54,6 +55,8 @@ type Server struct {
 	httpServer *http.Server
 	addr       string
 	listener   net.Listener // populated after Start; exposes the bound port when addr used :0
+	baseCancel context.CancelFunc
+	inFlightWG sync.WaitGroup
 }
 
 // ListenAddr returns the actual bind address after Start. Returns the empty
@@ -139,14 +142,23 @@ func NewServer(addr string) *Server {
 	mux.HandleFunc("/debug/state-hotspots", stateHotspotsHandler)
 	mux.HandleFunc("/debug/log", logConfigHandler)
 
-	return &Server{
-		httpServer: &http.Server{
-			Addr:              addr,
-			Handler:           rpc.NewTraceRejectMiddleware(mux),
-			ReadHeaderTimeout: 10 * time.Second,
-		},
-		addr: addr,
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	srv := &Server{
+		addr:       addr,
+		baseCancel: baseCancel,
 	}
+	tracked := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.inFlightWG.Add(1)
+		defer srv.inFlightWG.Done()
+		mux.ServeHTTP(w, r)
+	})
+	srv.httpServer = &http.Server{
+		Addr:              addr,
+		Handler:           rpc.NewTraceRejectMiddleware(tracked),
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
+	}
+	return srv
 }
 
 // Start begins listening. Implements node.Lifecycle.
@@ -170,7 +182,12 @@ func (s *Server) Start() error {
 func (s *Server) Stop() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return s.httpServer.Shutdown(ctx)
+	err := s.httpServer.Shutdown(ctx)
+	if s.baseCancel != nil {
+		s.baseCancel()
+	}
+	s.inFlightWG.Wait()
+	return err
 }
 
 func parseIntDefault(s string, def int) int {

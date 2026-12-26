@@ -58,8 +58,12 @@ lint:
 proto:
 	@echo "Generating protobuf Go code..."
 	cd proto && protoc --go_out=. --go_opt=paths=source_relative \
+		core/common.proto \
 		core/Tron.proto \
+		core/TronInventoryItems.proto \
 		core/Discover.proto \
+		p2p/Connect.proto \
+		api/zksnark.proto \
 		$$(ls core/contract/*.proto | grep -v 'contract/common\.proto')
 	cd proto && protoc \
 		--proto_path=. \

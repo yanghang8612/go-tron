@@ -53,6 +53,7 @@ func dbCompactStateHistoryCommand() *cli.Command {
 		Description: "The node using this datadir must be stopped. This command removes only stale posting frames/directories, then compacts state-history tombstones without deleting live history.",
 		Flags: []cli.Flag{
 			dataDirFlag,
+			historyStoreFlag,
 			snapshotDirFlag,
 			dbCacheFlag,
 			dbHandlesFlag,
@@ -76,10 +77,19 @@ func dbCompactStateHistoryCmd(ctx *cli.Context) error {
 	if ctx.Duration("progress") < 0 {
 		return fmt.Errorf("--progress must be >= 0")
 	}
-	path := chainDataDir(ctx.String("datadir"))
+	dataDir := ctx.String("datadir")
+	path := chainDataDir(dataDir)
+	histPath := directHistoryPath(ctx, dataDir)
 	physicalBefore, err := directoryBytes(path)
 	if err != nil {
 		return fmt.Errorf("measure chaindata before state history compaction: %w", err)
+	}
+	if histPath != path {
+		if _, statErr := os.Stat(histPath); statErr == nil {
+			if histBefore, hErr := directoryBytes(histPath); hErr == nil {
+				physicalBefore += histBefore
+			}
+		}
 	}
 	db, err := openPebbleDB(ctx, path)
 	if err != nil {
@@ -91,6 +101,14 @@ func dbCompactStateHistoryCmd(ctx *cli.Context) error {
 			_ = db.Close()
 		}
 	}()
+	snapDirPath := snapshotDir(ctx, dataDir)
+	if snapInfo, statErr := os.Stat(snapDirPath); statErr == nil && snapInfo.IsDir() {
+		snapLock, lockErr := acquireRuntimeSnapshotWriterLock(snapDirPath)
+		if lockErr != nil {
+			return lockErr
+		}
+		defer func() { _ = snapLock.Close() }()
+	}
 
 	errWriter := ctx.App.ErrWriter
 	if errWriter == nil {
@@ -142,6 +160,13 @@ func dbCompactStateHistoryCmd(ctx *cli.Context) error {
 	physicalAfter, err := directoryBytes(path)
 	if err != nil {
 		return fmt.Errorf("measure chaindata after state history compaction: %w", err)
+	}
+	if histPath != path {
+		if _, statErr := os.Stat(histPath); statErr == nil {
+			if histAfter, hErr := directoryBytes(histPath); hErr == nil {
+				physicalAfter += histAfter
+			}
+		}
 	}
 	reclaimed := uint64(0)
 	if physicalBefore > physicalAfter {

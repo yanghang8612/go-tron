@@ -290,6 +290,49 @@ func (t *TraceAPI) Block(ctx context.Context, blockParam string) ([]tracers.Flat
 // Parity/Erigon-style trace results for the requested traceTypes ("trace",
 // "stateDiff"). Accepts an optional EIP-1898 block selector (string tag/hex
 // number or {"blockNumber":...} / {"blockHash":...} object).
+type TraceCallManyItem struct {
+	From          *common.Address
+	To            common.Address
+	Data          []byte
+	Value         int64
+	WantTrace     bool
+	WantStateDiff bool
+}
+
+type TraceCallManyResult struct {
+	Output       []byte
+	TraceRes     interface{}
+	PrestateDiff interface{}
+}
+
+type TraceCallManyBackend interface {
+	TraceCallManyContext(ctx context.Context, items []TraceCallManyItem, blockNumber *uint64) ([]TraceCallManyResult, error)
+}
+
+func renderParityTraceCallResult(output []byte, traceRaw, prestateRaw interface{}, wantTrace, wantStateDiff bool) (*ParityTraceCallResult, error) {
+	res := &ParityTraceCallResult{
+		Output: hexBytes(output),
+	}
+	if wantTrace {
+		frames, err := extractFlatCallFrames(traceRaw)
+		if err != nil {
+			return nil, err
+		}
+		res.Trace = frames
+		if len(output) == 0 && len(frames) > 0 && frames[0].Result != nil && frames[0].Result.Output != "" {
+			res.Output = frames[0].Result.Output
+		}
+	}
+	if wantStateDiff {
+		sd, err := convertPrestateDiffToParityStateDiff(prestateRaw)
+		if err != nil {
+			return nil, err
+		}
+		res.StateDiff = sd
+	}
+	return res, nil
+}
+
 func (t *TraceAPI) Call(ctx context.Context, tx callArgs, traceTypes []string, block *blockNumberOrHashArg) (*ParityTraceCallResult, error) {
 	if tx.To == "" {
 		return nil, fmt.Errorf("trace_call: 'to' required")

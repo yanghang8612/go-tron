@@ -15,9 +15,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
+	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core/conformance"
+	"github.com/tronprotocol/go-tron/params"
 )
 
 func main() {
@@ -25,6 +28,8 @@ func main() {
 	rangeDir := flag.String("range", "", "path to test/fixtures/mainnet-blocks/<name>")
 	exitGate := flag.Bool("exit-gate", false, "fail if allowlist has hits or stale entries")
 	verbose := flag.Bool("verbose", false, "print C-digest diffs on failure")
+	genesisHashHex := flag.String("genesis-hash", "", "optional genesis block hash hex (or 'nile' / 'mainnet')")
+	advanceCtx := flag.Bool("advance-block-context", false, "update LatestBlockHeader* per block across multi-block ranges")
 	flag.Parse()
 
 	if *rangeDir == "" {
@@ -43,14 +48,44 @@ func main() {
 		os.Exit(3)
 	}
 
+	var genesisHash tcommon.Hash
+	switch strings.ToLower(strings.TrimSpace(*genesisHashHex)) {
+	case "":
+		if strings.TrimSpace(meta.GenesisHash) != "" {
+			h, parseErr := tcommon.ParseHashHex(strings.TrimSpace(meta.GenesisHash))
+			if parseErr != nil {
+				fmt.Fprintf(os.Stderr, "parse fixture genesisHash: %v\n", parseErr)
+				os.Exit(3)
+			}
+			genesisHash = h
+		} else if strings.EqualFold(strings.TrimSpace(meta.Network), "nile") {
+			genesisHash = params.NileGenesisHash
+		}
+	case "nile":
+		genesisHash = params.NileGenesisHash
+	case "mainnet":
+		genesisHash = params.MainnetGenesisHash
+	default:
+		h, parseErr := tcommon.ParseHashHex(strings.TrimSpace(*genesisHashHex))
+		if parseErr != nil {
+			fmt.Fprintf(os.Stderr, "parse --genesis-hash: %v\n", parseErr)
+			os.Exit(3)
+		}
+		genesisHash = h
+	}
+
 	cfg := conformance.ReplayConfig{
-		RangeName:       filepath.Base(*rangeDir),
-		SeedPath:        filepath.Join(*rangeDir, "seed.json"),
-		BlocksPath:      filepath.Join(*rangeDir, "blocks.bin"),
-		OraclePath:      filepath.Join(*rangeDir, "oracle.ndjson"),
-		AllowlistPath:   filepath.Join(*rangeDir, "divergence-allowlist.json"),
-		GenesisTime:     meta.GenesisTime,
-		ActiveWitnesses: witnesses,
+		RangeName:           filepath.Base(*rangeDir),
+		SeedPath:            filepath.Join(*rangeDir, "seed.json"),
+		BlocksPath:          filepath.Join(*rangeDir, "blocks.bin"),
+		OraclePath:          filepath.Join(*rangeDir, "oracle.ndjson"),
+		AllowlistPath:       filepath.Join(*rangeDir, "divergence-allowlist.json"),
+		StartBlock:          meta.StartBlock,
+		EndBlock:            meta.EndBlock,
+		GenesisTime:         meta.GenesisTime,
+		GenesisHash:         genesisHash,
+		ActiveWitnesses:     witnesses,
+		AdvanceBlockContext: *advanceCtx,
 	}
 
 	rep, err := conformance.ReplayRange(context.Background(), cfg)

@@ -86,6 +86,11 @@ func run(cfg captureConfig) error {
 	if err != nil {
 		return fmt.Errorf("captureSeed: %w", err)
 	}
+	if postSeedBlk, pErr := cli.getNowBlock(ctx); pErr != nil {
+		return fmt.Errorf("verify post-seed head: %w", pErr)
+	} else if uint64(postSeedBlk.BlockHeader.RawData.Number) != start-1 {
+		return fmt.Errorf("head moved from %d to %d during captureSeed; rerun capture for consistent seed", start-1, postSeedBlk.BlockHeader.RawData.Number)
+	}
 	if err := writeJSONFile(filepath.Join(rangeDir, "seed.json"), seed); err != nil {
 		return fmt.Errorf("write seed.json: %w", err)
 	}
@@ -132,16 +137,15 @@ func run(cfg captureConfig) error {
 			return fmt.Errorf("h=%d snapshot: %w", h, err)
 		}
 
-		// Verify head is still exactly h (or h+1 — block may have rolled
-		// to next slot during snapshot). If head jumped past h+1 the
-		// snapshot is unreliable.
+		// Verify head remained at h throughout captureSnapshot so live HTTP
+		// state reads never mix post-state from h+1 into block h's oracle digest.
 		nowBlk, err := cli.getNowBlock(ctx)
-		if err == nil {
-			postHead := uint64(nowBlk.BlockHeader.RawData.Number)
-			if postHead > h+1 {
-				log.Warn("Head jumped past h+1 during snapshot; state may be inconsistent",
-					"h", h, "postHead", postHead)
-			}
+		if err != nil {
+			return fmt.Errorf("h=%d verify post-snapshot head: %w", h, err)
+		}
+		postHead := uint64(nowBlk.BlockHeader.RawData.Number)
+		if postHead != h {
+			return fmt.Errorf("h=%d head advanced to %d during snapshot capture; aborting torn capture", h, postHead)
 		}
 
 		entry, err := computeOracleEntry(snap)

@@ -75,6 +75,12 @@ type listExchangesAtContextBackend interface {
 type listExchangesPaginatedAtContextBackend interface {
 	ListExchangesPaginatedAtContext(ctx context.Context, offset, limit int, blockNum uint64) ([]*corepb.Exchange, error)
 }
+type getAssetIssueListByNameContextBackend interface {
+	GetAssetIssueListByNameContext(ctx context.Context, name []byte) ([]*contractpb.AssetIssueContract, error)
+}
+type getAssetIssueListByNameAtContextBackend interface {
+	GetAssetIssueListByNameAtContext(ctx context.Context, name []byte, blockNum uint64) ([]*contractpb.AssetIssueContract, error)
+}
 type getContractInfoAtContextBackend interface {
 	GetContractInfoAtContext(ctx context.Context, addr common.Address, blockNum uint64) (*contractpb.SmartContractDataWrapper, error)
 }
@@ -97,6 +103,8 @@ type archiveOptionalBackends struct {
 	getAssetIssueListAt                  getAssetIssueListAtContextBackend
 	getAssetIssueListPaginatedAt         getAssetIssueListPaginatedAtContextBackend
 	getAssetIssueByNameAt                getAssetIssueByNameAtContextBackend
+	getAssetIssueListByName              getAssetIssueListByNameContextBackend
+	getAssetIssueListByNameAt            getAssetIssueListByNameAtContextBackend
 	listProposalsAt                      listProposalsAtContextBackend
 	listProposalsPaginatedAt             listProposalsPaginatedAtContextBackend
 	listExchangesAt                      listExchangesAtContextBackend
@@ -120,6 +128,8 @@ func newArchiveOptionalBackends(backend Backend) archiveOptionalBackends {
 	opt.getAssetIssueListAt, _ = backend.(getAssetIssueListAtContextBackend)
 	opt.getAssetIssueListPaginatedAt, _ = backend.(getAssetIssueListPaginatedAtContextBackend)
 	opt.getAssetIssueByNameAt, _ = backend.(getAssetIssueByNameAtContextBackend)
+	opt.getAssetIssueListByName, _ = backend.(getAssetIssueListByNameContextBackend)
+	opt.getAssetIssueListByNameAt, _ = backend.(getAssetIssueListByNameAtContextBackend)
 	opt.listProposalsAt, _ = backend.(listProposalsAtContextBackend)
 	opt.listProposalsPaginatedAt, _ = backend.(listProposalsPaginatedAtContextBackend)
 	opt.listExchangesAt, _ = backend.(listExchangesAtContextBackend)

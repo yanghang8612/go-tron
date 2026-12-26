@@ -22,6 +22,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 const httpBlockLimitNum = 100
@@ -461,22 +462,140 @@ func decodeJavaHexString(data string) ([]byte, error) {
 	return out, nil
 }
 
-// checkJavaProtobufAdmission mirrors java-tron ProtobufAdmissionGuard.checkTransaction
-// (ProtobufAdmissionGuard.java:34-137): rejects malformed protobuf wire bytes (incl.
-// zero tag "00"), legacy group wire types, depth > 32, and > 50,000 field occurrences.
-func checkJavaProtobufAdmission(raw []byte) error {
+type effectiveContractAny struct {
+	payloadDesc protoreflect.MessageDescriptor
+	valueTagEnd int
+}
+
+var (
+	admissionContractDesc = (&corepb.Transaction_Contract{}).ProtoReflect().Descriptor()
+	admissionAnyDesc      = (&anypb.Any{}).ProtoReflect().Descriptor()
+)
+
+func anyTypeURLMatchesFullName(typeURL []byte, fullName protoreflect.FullName) bool {
+	slash := bytes.LastIndexByte(typeURL, '/')
+	if slash < 0 {
+		return false
+	}
+	return string(typeURL[slash+1:]) == string(fullName)
+}
+
+func resolveAdmissionContractAny(b []byte, baseOffset int, budgetLeft int) (*effectiveContractAny, error) {
+	left := budgetLeft
+	var (
+		contractType int32
+		lastTypeURL  []byte
+		hasTypeURL   bool
+		valueTagEnd  = -1
+	)
+	off := 0
+	for off < len(b) {
+		num, wt, n := protowire.ConsumeTag(b[off:])
+		if n < 0 {
+			return nil, errors.New("malformed tag")
+		}
+		if left <= 0 {
+			return nil, errors.New("over budget")
+		}
+		left--
+		if wt == protowire.StartGroupType || wt == protowire.EndGroupType {
+			return nil, errors.New("group wire type")
+		}
+		off += n
+		switch {
+		case num == 1 && wt == protowire.VarintType:
+			v, m := protowire.ConsumeVarint(b[off:])
+			if m < 0 {
+				return nil, errors.New("malformed contract type")
+			}
+			contractType = int32(v)
+			off += m
+		case num == 2 && wt == protowire.BytesType:
+			paramBytes, m := protowire.ConsumeBytes(b[off:])
+			if m < 0 {
+				return nil, errors.New("malformed contract parameter")
+			}
+			paramStart := off + (m - len(paramBytes))
+			off += m
+			pOff := 0
+			for pOff < len(paramBytes) {
+				pNum, pWt, pn := protowire.ConsumeTag(paramBytes[pOff:])
+				if pn < 0 {
+					return nil, errors.New("malformed tag")
+				}
+				if left <= 0 {
+					return nil, errors.New("over budget")
+				}
+				left--
+				if pWt == protowire.StartGroupType || pWt == protowire.EndGroupType {
+					return nil, errors.New("group wire type")
+				}
+				pOff += pn
+				switch {
+				case pNum == 1 && pWt == protowire.BytesType:
+					urlBytes, pm := protowire.ConsumeBytes(paramBytes[pOff:])
+					if pm < 0 {
+						return nil, errors.New("malformed type_url")
+					}
+					lastTypeURL = urlBytes
+					hasTypeURL = true
+					pOff += pm
+				case pNum == 2 && pWt == protowire.BytesType:
+					valueTagEnd = baseOffset + paramStart + pOff
+					_, pm := protowire.ConsumeBytes(paramBytes[pOff:])
+					if pm < 0 {
+						return nil, errors.New("malformed any value")
+					}
+					pOff += pm
+				default:
+					pm := protowire.ConsumeFieldValue(pNum, pWt, paramBytes[pOff:])
+					if pm < 0 {
+						return nil, errors.New("malformed field value")
+					}
+					pOff += pm
+				}
+			}
+		default:
+			m := protowire.ConsumeFieldValue(num, wt, b[off:])
+			if m < 0 {
+				return nil, errors.New("malformed field value")
+			}
+			off += m
+		}
+	}
+	msg, err := NewContractMessage(corepb.Transaction_Contract_ContractType(contractType))
+	if err != nil || msg == nil || !hasTypeURL {
+		return &effectiveContractAny{valueTagEnd: valueTagEnd}, nil
+	}
+	payloadDesc := msg.ProtoReflect().Descriptor()
+	if !anyTypeURLMatchesFullName(lastTypeURL, payloadDesc.FullName()) {
+		return &effectiveContractAny{valueTagEnd: valueTagEnd}, nil
+	}
+	return &effectiveContractAny{
+		payloadDesc: payloadDesc,
+		valueTagEnd: valueTagEnd,
+	}, nil
+}
+
+// CheckProtobufMessageAdmission mirrors java-tron ProtobufAdmissionGuard /
+// GuardedRequestMarshaller (ProtobufAdmissionGuard.java:34-250, GuardedRequestMarshaller.java:33-179):
+// rejects malformed protobuf wire bytes (incl. zero tag "00"), legacy group
+// wire types, depth > 32, and > 50,000 field occurrences (including the
+// concrete unpacked Transaction.Contract.parameter Any payload) before proto.Unmarshal.
+func CheckProtobufMessageAdmission(raw []byte, rootDesc protoreflect.MessageDescriptor) error {
 	const (
 		maxOccurrences = 50000
 		maxDepth       = 32
 	)
 	used := 0
-	var scan func(b []byte, desc protoreflect.MessageDescriptor, depth int) error
-	scan = func(b []byte, desc protoreflect.MessageDescriptor, depth int) error {
+	var scan func(b []byte, baseOffset int, desc protoreflect.MessageDescriptor, effective *effectiveContractAny, depth int) error
+	scan = func(b []byte, baseOffset int, desc protoreflect.MessageDescriptor, effective *effectiveContractAny, depth int) error {
 		if depth > maxDepth {
 			return errors.New("too deep")
 		}
-		for len(b) > 0 {
-			num, wt, n := protowire.ConsumeTag(b)
+		off := 0
+		for off < len(b) {
+			num, wt, n := protowire.ConsumeTag(b[off:])
 			if n < 0 {
 				return errors.New("malformed tag")
 			}
@@ -487,33 +606,52 @@ func checkJavaProtobufAdmission(raw []byte) error {
 			if wt == protowire.StartGroupType || wt == protowire.EndGroupType {
 				return errors.New("group wire type")
 			}
-			b = b[n:]
+			off += n
 			var childDesc protoreflect.MessageDescriptor
 			if wt == protowire.BytesType && desc != nil {
-				if fd := desc.Fields().ByNumber(num); fd != nil && fd.Kind() == protoreflect.MessageKind {
+				if desc == admissionAnyDesc && num == 2 {
+					if effective != nil && baseOffset+off == effective.valueTagEnd {
+						childDesc = effective.payloadDesc
+					}
+				} else if fd := desc.Fields().ByNumber(num); fd != nil && fd.Kind() == protoreflect.MessageKind {
 					childDesc = fd.Message()
 				}
 			}
 			if childDesc != nil {
-				sub, m := protowire.ConsumeBytes(b)
+				sub, m := protowire.ConsumeBytes(b[off:])
 				if m < 0 {
 					return errors.New("malformed length-delimited field")
 				}
-				b = b[m:]
-				if err := scan(sub, childDesc, depth+1); err != nil {
+				subOffset := baseOffset + off + (m - len(sub))
+				off += m
+				var nextEffective *effectiveContractAny
+				if childDesc == admissionContractDesc {
+					var err error
+					nextEffective, err = resolveAdmissionContractAny(sub, subOffset, maxOccurrences-used)
+					if err != nil {
+						return err
+					}
+				} else if desc == admissionContractDesc {
+					nextEffective = effective
+				}
+				if err := scan(sub, subOffset, childDesc, nextEffective, depth+1); err != nil {
 					return err
 				}
 				continue
 			}
-			m := protowire.ConsumeFieldValue(num, wt, b)
+			m := protowire.ConsumeFieldValue(num, wt, b[off:])
 			if m < 0 {
 				return errors.New("malformed field value")
 			}
-			b = b[m:]
+			off += m
 		}
 		return nil
 	}
-	return scan(raw, (&corepb.Transaction{}).ProtoReflect().Descriptor(), 1)
+	return scan(raw, 0, rootDesc, nil, 1)
+}
+
+func checkJavaProtobufAdmission(raw []byte) error {
+	return CheckProtobufMessageAdmission(raw, (&corepb.Transaction{}).ProtoReflect().Descriptor())
 }
 
 // ── /wallet/broadcasthex ─────────────────────────────────────────────────────
@@ -743,7 +881,12 @@ func (api *API) unfreezeAsset(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildContractTransaction(corepb.Transaction_Contract_UnfreezeAssetContract, contract, 0)
 	if err != nil {
-		writeHTTPProcessError(w, err)
+		var cve *ContractValidateError
+		if errors.As(err, &cve) {
+			writeBuildContractError(w, err)
+		} else {
+			writeHTTPProcessError(w, err)
+		}
 		return
 	}
 	// Apply Permission_id AFTER transaction construction (UnFreezeAssetServlet.java:39).
@@ -1235,6 +1378,11 @@ func (api *API) createCommonTransaction(w http.ResponseWriter, r *http.Request) 
 
 	tx, err := api.backend.BuildContractTransaction(ct, msg, 0)
 	if err != nil {
+		var cve *ContractValidateError
+		if errors.As(err, &cve) {
+			writeBuildContractError(w, err)
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
