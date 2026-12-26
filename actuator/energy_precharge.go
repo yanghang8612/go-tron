@@ -88,6 +88,10 @@ func preChargeEnergyUsage(ctx *Context, addr common.Address, charge int64, resul
 		oldTime:      oldTime,
 	})
 
+	if !result.hasEnergyPreChargeSnap {
+		result.energyPreChargeSnap = ctx.State.Snapshot()
+		result.hasEnergyPreChargeSnap = true
+	}
 	ctx.State.SetEnergyUsage(addr, merged)
 	ctx.State.SetEnergyWindow(addr, mRaw, mOpt)
 	ctx.State.SetLatestConsumeTimeForEnergy(addr, now)
@@ -113,6 +117,17 @@ func restoreEnergyPreCharges(ctx *Context, result *Result) {
 		return
 	}
 	success := result.ContractRet == int32(corepb.Transaction_Result_SUCCESS)
+	if !success {
+		// Discard: java's rootRepository was never committed. RevertToSnapshot
+		// removes the pre-charge journal entries so failed 0-energy triggers do
+		// not refresh origin/caller leaves in JavaAccountStateRoot.
+		if result.hasEnergyPreChargeSnap {
+			ctx.State.RevertToSnapshot(result.energyPreChargeSnap)
+			result.hasEnergyPreChargeSnap = false
+			result.energyPreCharges = nil
+			return
+		}
+	}
 	allowOpt := ctx.DynProps != nil && ctx.DynProps.AllowTvmResourceOptimization()
 	if !allowOpt && success && result.EnergyUsageTotal <= 0 {
 		// Pre-TIP-945: payEnergyBill returns early on zero total energy without

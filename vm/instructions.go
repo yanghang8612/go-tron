@@ -97,6 +97,9 @@ func opExp(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Mem
 	if !interpreter.useEnergy(contract, cost) {
 		return nil, ErrOutOfEnergy
 	}
+	if err := interpreter.checkPostCostDeadline(EXP); err != nil {
+		return nil, err
+	}
 	exponent.Exp(&base, exponent)
 	return nil, nil
 }
@@ -282,6 +285,9 @@ func opSHA3(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Me
 	if !interpreter.useEnergy(contract, totalCost) {
 		return nil, ErrOutOfEnergy
 	}
+	if err := interpreter.checkPostCostDeadline(SHA3); err != nil {
+		return nil, err
+	}
 	resizeMemory(memory, off, sz)
 	// SHA3 is read-only: hash the expanded memory directly instead of copying
 	// the whole range into a temporary allocation first.
@@ -366,6 +372,9 @@ func opCallDataCopy(pc *uint64, interpreter *Interpreter, contract *Contract, me
 	if !interpreter.useEnergy(contract, cost) {
 		return nil, ErrOutOfEnergy
 	}
+	if err := interpreter.checkPostCostDeadline(CALLDATACOPY); err != nil {
+		return nil, err
+	}
 	resizeMemory(memory, off, size)
 	memory.setPadded(off, size, contract.Input, javaCopySourceOffset(&dataOffset))
 	return nil, nil
@@ -389,6 +398,9 @@ func opCodeCopy(pc *uint64, interpreter *Interpreter, contract *Contract, memory
 	cost := EnergyCopy*words + memCost
 	if !interpreter.useEnergy(contract, cost) {
 		return nil, ErrOutOfEnergy
+	}
+	if err := interpreter.checkPostCostDeadline(CODECOPY); err != nil {
+		return nil, err
 	}
 	resizeMemory(memory, off, size)
 	memory.setPadded(off, size, contract.Code, javaCopySourceOffset(&codeOffset))
@@ -414,6 +426,9 @@ func opExtCodeCopy(pc *uint64, interpreter *Interpreter, contract *Contract, mem
 	cost := EnergyExtCodeCopy + EnergyCopy*words + memCost
 	if !interpreter.useEnergy(contract, cost) {
 		return nil, ErrOutOfEnergy
+	}
+	if err := interpreter.checkPostCostDeadline(EXTCODECOPY); err != nil {
+		return nil, err
 	}
 	resizeMemory(memory, off, size)
 	code, _ := interpreter.tvm.StateDB.GetCodeAndHashReadOnly(address)
@@ -442,6 +457,9 @@ func opReturnDataCopy(pc *uint64, interpreter *Interpreter, contract *Contract, 
 	if !interpreter.useEnergy(contract, cost) {
 		return nil, ErrOutOfEnergy
 	}
+	if err := interpreter.checkPostCostDeadline(RETURNDATACOPY); err != nil {
+		return nil, err
+	}
 	if !dataOffset.IsUint64() {
 		return nil, ErrReturnDataOutOfBounds
 	}
@@ -462,7 +480,10 @@ func opExtCodeHash(pc *uint64, interpreter *Interpreter, contract *Contract, mem
 	if !interpreter.tvm.StateDB.Exist(address) {
 		addr.Clear()
 	} else {
-		hash := interpreter.tvm.extCodeHash(address)
+		hash, err := interpreter.tvm.extCodeHashChecked(address)
+		if err != nil {
+			return nil, err
+		}
 		addr.SetBytes(hash.Bytes())
 	}
 	return nil, nil
@@ -695,6 +716,9 @@ func opMload(pc *uint64, interpreter *Interpreter, contract *Contract, memory *M
 	if !interpreter.useEnergy(contract, cost) {
 		return nil, ErrOutOfEnergy
 	}
+	if err := interpreter.checkPostCostDeadline(MLOAD); err != nil {
+		return nil, err
+	}
 	memory.resize(off + 32)
 	var v uint256.Int
 	v.SetBytes(memory.getPtr(int64(off), 32))
@@ -717,6 +741,9 @@ func opMstore(pc *uint64, interpreter *Interpreter, contract *Contract, memory *
 	if !interpreter.useEnergy(contract, cost) {
 		return nil, ErrOutOfEnergy
 	}
+	if err := interpreter.checkPostCostDeadline(MSTORE); err != nil {
+		return nil, err
+	}
 	memory.resize(off + 32)
 	memory.set32(off, &val)
 	return nil, nil
@@ -737,6 +764,9 @@ func opMstore8(pc *uint64, interpreter *Interpreter, contract *Contract, memory 
 	if !interpreter.useEnergy(contract, cost) {
 		return nil, ErrOutOfEnergy
 	}
+	if err := interpreter.checkPostCostDeadline(MSTORE8); err != nil {
+		return nil, err
+	}
 	memory.resize(off + 1)
 	memory.store[off] = byte(val.Uint64())
 	return nil, nil
@@ -748,7 +778,7 @@ func opMCopy(pc *uint64, interpreter *Interpreter, contract *Contract, memory *M
 		if !interpreter.useEnergy(contract, EnergyVeryLow) {
 			return nil, ErrOutOfEnergy
 		}
-		return nil, nil
+		return nil, interpreter.checkPostCostDeadline(MCOPY)
 	}
 	if !dst.IsUint64() || !src.IsUint64() || !length.IsUint64() {
 		return nil, newOutOfMemoryError(MCOPY)
@@ -769,6 +799,9 @@ func opMCopy(pc *uint64, interpreter *Interpreter, contract *Contract, memory *M
 	cost += memCost
 	if !interpreter.useEnergy(contract, cost) {
 		return nil, ErrOutOfEnergy
+	}
+	if err := interpreter.checkPostCostDeadline(MCOPY); err != nil {
+		return nil, err
 	}
 	end := maxOff + size
 	memory.resize(end)
@@ -809,6 +842,12 @@ func opSstore(pc *uint64, interpreter *Interpreter, contract *Contract, memory *
 	}
 	if !interpreter.useEnergy(contract, cost) {
 		return nil, ErrOutOfEnergy
+	}
+	if err := interpreter.checkPostCostDeadline(SSTORE); err != nil {
+		return nil, err
+	}
+	if interpreter.readOnly {
+		return nil, ErrWriteProtection
 	}
 
 	return nil, interpreter.tvm.writeStorage(contract.Address, k, v)
@@ -884,12 +923,12 @@ func makeLog(topicCount int) executionFunc {
 	return func(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Memory, stack *Stack) ([]byte, error) {
 		offset, size := stack.pop(), stack.pop()
 
-		// java getLogCost charges the data-energy (size*8) against remaining
-		// energy and throws OUT_OF_ENERGY BEFORE the 3MB memory-overflow check.
-		// Mirror that order so a huge size operand yields OUT_OF_ENERGY (contractRet
-		// 10), not OUT_OF_MEMORY (4). Operate in uint256 so size*8 cannot wrap.
-		if !size.IsUint64() {
-			return nil, ErrOutOfEnergy
+		// java EnergyCost.getLogCost computes BigInteger dataCost = size * 8 and
+		// invokes dataCost.longValueExact() inside the energyLimitLeft < dataCost
+		// OutOfEnergyException constructor argument, throwing ArithmeticException
+		// (-> UNKNOWN + spendAllEnergy) whenever size * 8 > Long.MAX_VALUE.
+		if !size.IsUint64() || size.Uint64() > uint64(math.MaxInt64)/EnergyLogData {
+			return nil, errBigIntOutOfLongRange
 		}
 		// Compare before multiplying so a uint64-sized operand cannot wrap and
 		// no temporary uint256 value is needed on every emitted log.
@@ -897,7 +936,8 @@ func makeLog(topicCount int) executionFunc {
 			return nil, ErrOutOfEnergy
 		}
 
-		off, sz, memCost, err := checkedMemoryExpansionCostWords(memory, &offset, &size, LOG0+OpCode(topicCount))
+		opCode := LOG0 + OpCode(topicCount)
+		off, sz, memCost, err := checkedMemoryExpansionCostWords(memory, &offset, &size, opCode)
 		if err != nil {
 			return nil, err
 		}
@@ -906,6 +946,12 @@ func makeLog(topicCount int) executionFunc {
 		cost += memCost
 		if !interpreter.useEnergy(contract, cost) {
 			return nil, ErrOutOfEnergy
+		}
+		if err := interpreter.checkPostCostDeadline(opCode); err != nil {
+			return nil, err
+		}
+		if interpreter.readOnly {
+			return nil, ErrWriteProtection
 		}
 		resizeMemory(memory, off, sz)
 
@@ -963,7 +1009,7 @@ func makeLog(topicCount int) executionFunc {
 // --- System ---
 
 func opStop(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Memory, stack *Stack) ([]byte, error) {
-	return nil, nil
+	return nil, interpreter.checkPostCostDeadline(STOP)
 }
 
 func opReturn(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Memory, stack *Stack) ([]byte, error) {
@@ -976,6 +1022,9 @@ func opReturn(pc *uint64, interpreter *Interpreter, contract *Contract, memory *
 		if !interpreter.useEnergy(contract, memCost) {
 			return nil, ErrOutOfEnergy
 		}
+	}
+	if err := interpreter.checkPostCostDeadline(RETURN); err != nil {
+		return nil, err
 	}
 	resizeMemory(memory, off, sz)
 	return interpreter.copyFrameReturn(contract, memory, int64(off), int64(sz)), nil
@@ -991,6 +1040,9 @@ func opRevert(pc *uint64, interpreter *Interpreter, contract *Contract, memory *
 		if !interpreter.useEnergy(contract, memCost) {
 			return nil, ErrOutOfEnergy
 		}
+	}
+	if err := interpreter.checkPostCostDeadline(REVERT); err != nil {
+		return nil, err
 	}
 	resizeMemory(memory, off, sz)
 	return interpreter.copyFrameReturn(contract, memory, int64(off), int64(sz)), nil
@@ -1010,6 +1062,12 @@ func opSelfDestruct(pc *uint64, interpreter *Interpreter, contract *Contract, me
 	if !interpreter.useEnergy(contract, cost) {
 		return nil, ErrOutOfEnergy
 	}
+	if err := interpreter.checkPostCostDeadline(SELFDESTRUCT); err != nil {
+		return nil, err
+	}
+	if interpreter.readOnly {
+		return nil, ErrWriteProtection
+	}
 
 	oldSuicide := !interpreter.tvmConfig.SelfdestructRestrict || interpreter.tvm.isNewContract(contract.Address)
 	sameOldSuicideAddress := sameSelfDestructAddress(contract.Address, address, interpreter.tvmConfig.EnergyAdjustment)
@@ -1017,9 +1075,9 @@ func opSelfDestruct(pc *uint64, interpreter *Interpreter, contract *Contract, me
 	// java-tron OperationActions.suicideAction/suicideAction2 revert the SELFDESTRUCT
 	// (program.canSuicide()/canSuicide2()) when the contract still holds frozen
 	// resources: delegated V1 (both paths), the owner's own unexpired V1 frozen (new
-	// restriction path only), or any delegated-V2 / unexpired pending-V2-unfreeze.
-	// Without this go-tron destroys a contract java reverts.
-	if !interpreter.tvm.canSelfDestruct(contract.Address, oldSuicide) {
+	// restriction path only — gated solely on SelfdestructRestrict, even for same-tx
+	// newly created contracts), or any delegated-V2 / unexpired pending-V2-unfreeze.
+	if !interpreter.tvm.canSelfDestruct(contract.Address, !interpreter.tvmConfig.SelfdestructRestrict) {
 		return nil, ErrExecutionReverted
 	}
 
@@ -1240,6 +1298,14 @@ func uint256ToAddress(v *uint256.Int) tcommon.Address {
 	copy(addr[1:], b[32-20:])
 	addr[0] = 0x41
 	return addr
+}
+
+// isCanonicalPrecompileWord mirrors java-tron PrecompiledContracts.getContractForAddress(DataWord),
+// which compares the full 32-byte stack word against 20-byte zero-extended precompile constants.
+// Any word with non-zero bits in the high 96 bits (bytes 0..11, including a 0x41 TRON prefix)
+// misses getContractForAddress and executes as an ordinary account call.
+func isCanonicalPrecompileWord(v *uint256.Int) bool {
+	return v[3] == 0 && (v[2]>>32) == 0
 }
 
 func uint256ToInt64Exact(v *uint256.Int) (int64, bool) {

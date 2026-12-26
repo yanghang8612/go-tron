@@ -1,6 +1,9 @@
 package vm
 
 import (
+	"encoding/hex"
+	"fmt"
+
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -48,27 +51,35 @@ var emptyCodeHash = tcommon.Keccak256(nil)
 // protobuf (and pinning obj.contractMeta != nil across blocks) on the steady-
 // state path where CodeHash is already persisted.
 func (tvm *TVM) extCodeHash(addr tcommon.Address) tcommon.Hash {
+	h, _ := tvm.extCodeHashChecked(addr)
+	return h
+}
+
+func (tvm *TVM) extCodeHashChecked(addr tcommon.Address) (tcommon.Hash, error) {
 	runtimeMeta, exists := tvm.StateDB.ContractRuntime(addr)
 	if !exists {
-		return emptyCodeHash
+		return emptyCodeHash, nil
 	}
 	if runtimeMeta.HasCodeHash {
-		return runtimeMeta.CodeHash
+		return runtimeMeta.CodeHash, nil
 	}
 	meta := tvm.StateDB.GetContract(addr)
 	if meta == nil {
-		return emptyCodeHash
+		return emptyCodeHash, nil
 	}
 	if cached := meta.GetCodeHash(); len(cached) > 0 {
-		return tcommon.BytesToHash(cached)
+		if len(cached) > tcommon.HashLength {
+			return tcommon.Hash{}, fmt.Errorf("Data word can't exceed 32 bytes: 0x%s", hex.EncodeToString(cached))
+		}
+		return tcommon.BytesToHash(cached), nil
 	}
 	code := tvm.StateDB.GetCode(addr)
 	hash := tcommon.Keccak256(code)
 	if tvm.cfg.ProtectLegacyStorageReads && len(code) == 0 {
-		return hash
+		return hash, nil
 	}
 	tvm.cacheContractCodeHash(addr, meta, hash)
-	return hash
+	return hash, nil
 }
 
 func (tvm *TVM) cacheContractCodeHash(addr tcommon.Address, meta *contractpb.SmartContract, hash tcommon.Hash) {

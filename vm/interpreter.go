@@ -151,8 +151,10 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 	deadline := in.tvmConfig.Deadline
 	checkDeadline := !deadline.IsZero()
 	traceDeadline := in.tvmConfig.TraceDeadline
-	checkTraceDeadline := tracer != nil && !traceDeadline.IsZero()
-	if tracer == nil && !checkDeadline {
+	checkTraceDeadline := (tracer != nil || in.tvmConfig.IsConstantCall) && !traceDeadline.IsZero()
+	cancelCh := in.tvmConfig.CancelCh
+	checkCancel := cancelCh != nil
+	if tracer == nil && !checkDeadline && !checkTraceDeadline && !checkCancel {
 		if !dynamicEnergy || in.factor <= types.DynamicEnergyFactorDecimal {
 			return in.runBaseEnergy(contract, mem, stack, code, codeLen, table, dynamicEnergy, cachedCS, entrySeq)
 		}
@@ -204,6 +206,13 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 	// bytecode (e.g. empty constructor initcode): VM.play runs STOP's
 	// checkCPUTimeLimit even when EnergyAdjustment is disabled.
 	if codeLen == 0 {
+		if checkCancel {
+			select {
+			case <-cancelCh:
+				return nil, ErrTraceTimeout
+			default:
+			}
+		}
 		if checkTraceDeadline && time.Now().After(traceDeadline) {
 			return nil, ErrTraceTimeout
 		}
@@ -218,9 +227,18 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 		if *pc >= codeLen {
 			break
 		}
-		if checkTraceDeadline {
-			if traceSteps&0xff == 0 && time.Now().After(traceDeadline) {
-				return nil, ErrTraceTimeout
+		if checkTraceDeadline || checkCancel {
+			if traceSteps&0xff == 0 {
+				if checkCancel {
+					select {
+					case <-cancelCh:
+						return nil, ErrTraceTimeout
+					default:
+					}
+				}
+				if checkTraceDeadline && time.Now().After(traceDeadline) {
+					return nil, ErrTraceTimeout
+				}
 			}
 			traceSteps++
 		}
@@ -273,15 +291,12 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 			return nil, txLastOpTimeout(op, opErr)
 		}
 
-		// Static mode check
-		if in.readOnly && operation.writes {
-			in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, 0, mem, stack, contract, ErrWriteProtection)
-			return nil, txLastOpTimeout(op, ErrWriteProtection)
-		}
-
-		// Charge static energy cost via useEnergy so that the factor and
-		// rawEnergyUsed accumulation are applied uniformly here and in all
-		// instruction-function callsites.
+		// Charge static energy cost via useEnergy BEFORE CPU deadline and static
+		// write-protection checks, matching java-tron VM.play (VM.java:53-92):
+		// getEnergyCost -> spendEnergyWithPenalty -> checkCPUTimeLimit -> op.execute.
+		// Opcodes with dynamic energy (operation.energyCost == 0, plus FREEZE's
+		// dead-receiver surcharge) perform their dynamic pricing, deadline check,
+		// and readOnly check inside operation.execute.
 		if operation.energyCost > 0 {
 			if !dynamicEnergy {
 				if !contract.UseEnergy(operation.energyCost) {
@@ -294,12 +309,17 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 				in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, opErr)
 				return nil, txLastOpTimeout(op, opErr)
 			}
-		}
-
-		if checkDeadline && time.Now().After(deadline) {
-			opErr := cpuTimeoutError("CPU timeout for '" + opNameForError(op) + "' operation executing")
-			in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, opErr)
-			return nil, opErr
+			if op != FREEZE {
+				if checkDeadline && time.Now().After(deadline) {
+					opErr := cpuTimeoutError("CPU timeout for '" + opNameForError(op) + "' operation executing")
+					in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, opErr)
+					return nil, opErr
+				}
+				if in.readOnly && operation.writes {
+					in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, ErrWriteProtection)
+					return nil, txLastOpTimeout(op, ErrWriteProtection)
+				}
+			}
 		}
 
 		// Snapshot the PRE-execute operand stack (or emit phase-1 of a two-phase
@@ -311,11 +331,11 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 			stepSlot   = -1
 		)
 		if tracer != nil {
-			if preSStore != nil && op == SSTORE && stack.len() >= 2 {
+			if preSStore != nil && !in.readOnly && op == SSTORE && stack.len() >= 2 {
 				slot := tcommon.Hash(stack.back(0).Bytes32())
 				prev := tvmTraceStateReader{tvm: in.tvm}.GetStorageAt(contract.Address, slot)
 				preSStore.CapturePreSStore(contract.Address, slot, prev)
-			} else if preSelfDestruct != nil && op == SELFDESTRUCT && stack.len() >= 1 {
+			} else if preSelfDestruct != nil && !in.readOnly && op == SELFDESTRUCT && stack.len() >= 1 {
 				beneficiary := uint256ToAddress(stack.back(0))
 				preSelfDestruct.CapturePreSelfDestruct(contract.Address, beneficiary)
 				oldSuicide := !in.tvmConfig.SelfdestructRestrict || in.tvm.isNewContract(contract.Address)
@@ -559,7 +579,7 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			if pcVal+2 < codeLen {
 				backing[sp] = uint256.Int{uint64(code[pcVal+1])<<8 | uint64(code[pcVal+2])}
 			} else {
-				backing[sp].SetBytes(code[pcVal+1 : codeLen])
+				setRightPaddedPush(&backing[sp], code, pcVal+1, 2)
 			}
 			sp++
 			lastOp = op
@@ -579,7 +599,7 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			if pcVal+4 < codeLen {
 				backing[sp] = uint256.Int{uint64(binary.BigEndian.Uint32(code[pcVal+1 : pcVal+5]))}
 			} else {
-				backing[sp].SetBytes(code[pcVal+1 : codeLen])
+				setRightPaddedPush(&backing[sp], code, pcVal+1, 4)
 			}
 			sp++
 			lastOp = op
@@ -597,15 +617,16 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			}
 			energy -= EnergyVeryLow
 			size := uint64(op - PUSH0)
-			end := pcVal + 1 + size
-			if end > codeLen {
-				end = codeLen
+			if pcVal+size < codeLen {
+				end := pcVal + 1 + size
+				var v uint64
+				for i := pcVal + 1; i < end; i++ {
+					v = (v << 8) | uint64(code[i])
+				}
+				backing[sp] = uint256.Int{v}
+			} else {
+				setRightPaddedPush(&backing[sp], code, pcVal+1, size)
 			}
-			var v uint64
-			for i := pcVal + 1; i < end; i++ {
-				v = (v << 8) | uint64(code[i])
-			}
-			backing[sp] = uint256.Int{v}
 			sp++
 			lastOp = op
 			hasLastOp = true
@@ -624,11 +645,11 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			}
 			energy -= EnergyVeryLow
 			size := uint64(op - PUSH0)
-			end := pcVal + 1 + size
-			if end > codeLen {
-				end = codeLen
+			if pcVal+size < codeLen {
+				backing[sp].SetBytes(code[pcVal+1 : pcVal+1+size])
+			} else {
+				setRightPaddedPush(&backing[sp], code, pcVal+1, size)
 			}
-			backing[sp].SetBytes(code[pcVal+1 : end])
 			sp++
 			lastOp = op
 			hasLastOp = true
@@ -1407,9 +1428,6 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 		if sp > operation.maxInputStack {
 			return nil, newStackOverflowError()
 		}
-		if in.readOnly && operation.writes {
-			return nil, ErrWriteProtection
-		}
 		if operation.energyCost > 0 {
 			if dynamicEnergy {
 				if !in.useEnergy(contract, operation.energyCost) {
@@ -1417,6 +1435,12 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				}
 			} else if !contract.UseEnergy(operation.energyCost) {
 				return nil, newOutOfEnergyError(op, contract, operation.energyCost, 0, false)
+			}
+			if op != FREEZE && in.readOnly && operation.writes {
+				if dynamicEnergy {
+					recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
+				}
+				return nil, ErrWriteProtection
 			}
 		}
 
@@ -1663,7 +1687,7 @@ func (in *Interpreter) runDynamicEnergy(contract *Contract, mem *Memory, stack *
 			if pcVal+2 < codeLen {
 				backing[sp] = uint256.Int{uint64(code[pcVal+1])<<8 | uint64(code[pcVal+2])}
 			} else {
-				backing[sp].SetBytes(code[pcVal+1 : codeLen])
+				setRightPaddedPush(&backing[sp], code, pcVal+1, 2)
 			}
 			sp++
 			lastOp = op
@@ -1685,7 +1709,7 @@ func (in *Interpreter) runDynamicEnergy(contract *Contract, mem *Memory, stack *
 			if pcVal+4 < codeLen {
 				backing[sp] = uint256.Int{uint64(binary.BigEndian.Uint32(code[pcVal+1 : pcVal+5]))}
 			} else {
-				backing[sp].SetBytes(code[pcVal+1 : codeLen])
+				setRightPaddedPush(&backing[sp], code, pcVal+1, 4)
 			}
 			sp++
 			lastOp = op
@@ -1705,15 +1729,16 @@ func (in *Interpreter) runDynamicEnergy(contract *Contract, mem *Memory, stack *
 			energy -= scaled3
 			inlineRaw += EnergyVeryLow
 			size := uint64(op - PUSH0)
-			end := pcVal + 1 + size
-			if end > codeLen {
-				end = codeLen
+			if pcVal+size < codeLen {
+				end := pcVal + 1 + size
+				var v uint64
+				for i := pcVal + 1; i < end; i++ {
+					v = (v << 8) | uint64(code[i])
+				}
+				backing[sp] = uint256.Int{v}
+			} else {
+				setRightPaddedPush(&backing[sp], code, pcVal+1, size)
 			}
-			var v uint64
-			for i := pcVal + 1; i < end; i++ {
-				v = (v << 8) | uint64(code[i])
-			}
-			backing[sp] = uint256.Int{v}
 			sp++
 			lastOp = op
 			hasLastOp = true
@@ -1734,11 +1759,11 @@ func (in *Interpreter) runDynamicEnergy(contract *Contract, mem *Memory, stack *
 			energy -= scaled3
 			inlineRaw += EnergyVeryLow
 			size := uint64(op - PUSH0)
-			end := pcVal + 1 + size
-			if end > codeLen {
-				end = codeLen
+			if pcVal+size < codeLen {
+				backing[sp].SetBytes(code[pcVal+1 : pcVal+1+size])
+			} else {
+				setRightPaddedPush(&backing[sp], code, pcVal+1, size)
 			}
-			backing[sp].SetBytes(code[pcVal+1 : end])
 			sp++
 			lastOp = op
 			hasLastOp = true
@@ -2615,12 +2640,13 @@ func (in *Interpreter) runDynamicEnergy(contract *Contract, mem *Memory, stack *
 		if sp > operation.maxInputStack {
 			return nil, newStackOverflowError()
 		}
-		if in.readOnly && operation.writes {
-			return nil, ErrWriteProtection
-		}
 		if operation.energyCost > 0 {
 			if !in.useEnergy(contract, operation.energyCost) {
 				return nil, in.outOfEnergyError()
+			}
+			if op != FREEZE && in.readOnly && operation.writes {
+				recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
+				return nil, ErrWriteProtection
 			}
 		}
 
@@ -2831,6 +2857,13 @@ func (in *Interpreter) useEnergy(contract *Contract, baseCost uint64) bool {
 	return false
 }
 
+func (in *Interpreter) checkPostCostDeadline(op OpCode) error {
+	if !in.tvmConfig.Deadline.IsZero() && time.Now().After(in.tvmConfig.Deadline) {
+		return cpuTimeoutError("CPU timeout for '" + opNameForError(op) + "' operation executing")
+	}
+	return nil
+}
+
 func (in *Interpreter) outOfEnergyError() error {
 	if in.energyErr != nil {
 		return in.energyErr
@@ -2841,18 +2874,33 @@ func (in *Interpreter) outOfEnergyError() error {
 // opPush handles PUSH1..PUSH32. The current opcode already encodes the operand
 // width, so every jump-table entry can share one immutable handler instead of
 // loading a closure-captured size on TVM's most frequent opcode family.
+func setRightPaddedPush(dst *uint256.Int, code []byte, start, size uint64) {
+	if start >= uint64(len(code)) {
+		*dst = uint256.Int{}
+		return
+	}
+	var padded [32]byte
+	avail := uint64(len(code)) - start
+	if avail > size {
+		avail = size
+	}
+	copy(padded[:avail], code[start:start+avail])
+	dst.SetBytes(padded[:size])
+}
+
 func opPush(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Memory, stack *Stack) ([]byte, error) {
 	size := uint64(interpreter.currentOp - PUSH0)
 	startMin := *pc + 1
-	endMin := startMin + size
-	if endMin > uint64(len(contract.Code)) {
-		endMin = uint64(len(contract.Code))
-	}
+	codeLen := uint64(len(contract.Code))
 
-	if size == 1 && startMin < uint64(len(contract.Code)) {
+	if size == 1 && startMin < codeLen {
 		stack.pushByte(contract.Code[startMin])
+	} else if startMin+size <= codeLen {
+		stack.pushBytes(contract.Code[startMin : startMin+size])
 	} else {
-		stack.pushBytes(contract.Code[startMin:endMin])
+		var word uint256.Int
+		setRightPaddedPush(&word, contract.Code, startMin, size)
+		stack.push(&word)
 	}
 	*pc += size
 	return nil, nil

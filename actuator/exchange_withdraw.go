@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"math"
 	"math/big"
+	"strconv"
 
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
@@ -172,14 +172,19 @@ func (a *ExchangeWithdrawActuator) Execute(ctx *Context) (*Result, error) {
 }
 
 func exchangeWithdrawPreciseEnough(otherBalance, quant, thisBalance, anotherTokenQuant int64, harden bool) bool {
+	numerator := new(big.Int).Mul(big.NewInt(otherBalance), big.NewInt(quant))
+	precise := roundRatScaleHalfUp(new(big.Rat).SetFrac(numerator, big.NewInt(thisBalance)), 4)
 	if !harden {
-		precise := math.Round(float64(otherBalance)*float64(quant)/float64(thisBalance)*10000) / 10000
-		remainder := precise - float64(anotherTokenQuant)
+		// Mirror java-tron ExchangeWithdrawActuator pre-Proposal-98 math:
+		// BigDecimal.valueOf(otherBalance).multiply(quant).divide(thisBalance, 4, ROUND_HALF_UP).doubleValue()
+		preciseDouble, err := strconv.ParseFloat(precise.FloatString(4), 64)
+		if err != nil {
+			return false
+		}
+		remainder := preciseDouble - float64(anotherTokenQuant)
 		return remainder/float64(anotherTokenQuant) <= 0.0001
 	}
 
-	numerator := new(big.Int).Mul(big.NewInt(otherBalance), big.NewInt(quant))
-	precise := roundRatScaleHalfUp(new(big.Rat).SetFrac(numerator, big.NewInt(thisBalance)), 4)
 	remainder := new(big.Rat).Sub(precise, big.NewRat(anotherTokenQuant, 1))
 	threshold := new(big.Rat).Mul(big.NewRat(anotherTokenQuant, 1), big.NewRat(1, 10_000))
 	return remainder.Cmp(threshold) <= 0

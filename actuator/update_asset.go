@@ -114,6 +114,23 @@ type issuedAssetInfo struct {
 
 func issuedAssetRef(ctx *Context, acct *types.Account) (*issuedAssetInfo, error) {
 	pb := acct.Proto()
+	if !ctx.DynProps.AllowSameTokenName() {
+		name := pb.GetAssetIssuedName()
+		if len(name) == 0 {
+			return nil, errors.New("owner account has not issued any asset")
+		}
+		var tokenID int64
+		if tokenIDBytes := pb.GetAssetIssued_ID(); len(tokenIDBytes) > 0 {
+			parsed, err := strconv.ParseInt(string(tokenIDBytes), 10, 64)
+			if err != nil {
+				return nil, errors.New("invalid issued asset ID")
+			}
+			tokenID = parsed
+		} else if resolvedID, err := resolveAssetNameOrID(ctx, name); err == nil {
+			tokenID = resolvedID
+		}
+		return &issuedAssetInfo{Name: name, TokenID: tokenID}, nil
+	}
 	tokenIDBytes := pb.GetAssetIssued_ID()
 	if len(tokenIDBytes) == 0 {
 		return nil, errors.New("owner account has not issued any asset")
@@ -121,13 +138,6 @@ func issuedAssetRef(ctx *Context, acct *types.Account) (*issuedAssetInfo, error)
 	tokenID, err := strconv.ParseInt(string(tokenIDBytes), 10, 64)
 	if err != nil {
 		return nil, errors.New("invalid issued asset ID")
-	}
-	if !ctx.DynProps.AllowSameTokenName() {
-		name := pb.GetAssetIssuedName()
-		if len(name) == 0 {
-			return nil, errors.New("owner account has not issued any asset")
-		}
-		return &issuedAssetInfo{Name: name, TokenID: tokenID}, nil
 	}
 	return &issuedAssetInfo{TokenID: tokenID}, nil
 }

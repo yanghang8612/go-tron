@@ -1,9 +1,11 @@
 package actuator
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -136,7 +138,7 @@ func (a *VMActuator) Validate(ctx *Context) error {
 			if csc.NewContract.CallValue < 0 {
 				return errors.New("callValue must be >= 0")
 			}
-			if csc.CallTokenValue < 0 {
+			if ctx.DynProps.AllowTvmTransferTrc10() && csc.CallTokenValue < 0 {
 				return errors.New("tokenValue must be >= 0")
 			}
 			if csc.NewContract.OriginEnergyLimit <= 0 {
@@ -198,7 +200,7 @@ func (a *VMActuator) Validate(ctx *Context) error {
 			if tsc.CallValue < 0 {
 				return errors.New("callValue must be >= 0")
 			}
-			if tsc.CallTokenValue < 0 {
+			if ctx.DynProps.AllowTvmTransferTrc10() && tsc.CallTokenValue < 0 {
 				return errors.New("tokenValue must be >= 0")
 			}
 		}
@@ -207,6 +209,16 @@ func (a *VMActuator) Validate(ctx *Context) error {
 		}
 		if err := requireTriggerRuntimeCode(ctx.State, contractAddr); err != nil {
 			return err
+		}
+		// Mirror java-tron TransactionTrace.checkIsConstant() (TransactionTrace.java:131-151):
+		// before ALLOW_TVM_CONSTANTINOPLE, on-chain TriggerSmartContract calls to ABI
+		// methods marked constant/view/pure are rejected with VMIllegalException.
+		if ctx.DynProps != nil && !ctx.DynProps.AllowTvmConstantinople() && len(tsc.Data) >= 4 {
+			if fullContract := ctx.State.GetContract(contractAddr); fullContract != nil {
+				if isContractABIMethodConstant(fullContract.GetAbi(), tsc.Data) {
+					return errors.New("cannot call constant method")
+				}
+			}
 		}
 		if err := validateVMFeeLimit(ctx); err != nil {
 			return err
@@ -416,12 +428,18 @@ func (a *VMActuator) executeCreate(ctx *Context) (*Result, error) {
 	result.InternalTransactions = evm.InternalTransactions
 
 	if vmErr != nil {
-		if vm.IsShieldedBackendUnavailableError(vmErr) || errors.Is(vmErr, vm.ErrTraceTimeout) {
+		if vm.IsFatalStorageError(vmErr) || vm.IsShieldedBackendUnavailableError(vmErr) || errors.Is(vmErr, vm.ErrTraceTimeout) || errors.Is(vmErr, vm.ErrUnreproducibleJavaHashMapOrder) {
 			return nil, vmErr
+		}
+		if stErr := ctx.State.Error(); stErr != nil {
+			return nil, stErr
 		}
 		result.ContractRet = contractRetFromError(vmErr)
 		result.ResMessage = runtimeMessageFromError(vmErr)
 		return result, nil
+	}
+	if stErr := ctx.State.Error(); stErr != nil {
+		return nil, stErr
 	}
 
 	result.ContractRet = 1 // SUCCESS
@@ -535,16 +553,53 @@ func (a *VMActuator) executeTrigger(ctx *Context) (*Result, error) {
 	result.InternalTransactions = evm.InternalTransactions
 
 	if vmErr != nil {
-		if vm.IsShieldedBackendUnavailableError(vmErr) || errors.Is(vmErr, vm.ErrTraceTimeout) {
+		if vm.IsFatalStorageError(vmErr) || vm.IsShieldedBackendUnavailableError(vmErr) || errors.Is(vmErr, vm.ErrTraceTimeout) || errors.Is(vmErr, vm.ErrUnreproducibleJavaHashMapOrder) {
 			return nil, vmErr
+		}
+		if stErr := ctx.State.Error(); stErr != nil {
+			return nil, stErr
 		}
 		result.ContractRet = contractRetFromError(vmErr)
 		result.ResMessage = runtimeMessageFromError(vmErr)
 		return result, nil
 	}
+	if stErr := ctx.State.Error(); stErr != nil {
+		return nil, stErr
+	}
 
 	result.ContractRet = 1 // SUCCESS
 	return result, nil
+}
+
+func isContractABIMethodConstant(abi *contractpb.SmartContract_ABI, data []byte) bool {
+	if abi == nil || len(abi.Entrys) == 0 || len(data) < 4 {
+		return false
+	}
+	selector := data[:4]
+	for _, entry := range abi.Entrys {
+		if entry == nil || entry.Type != contractpb.SmartContract_ABI_Entry_Function {
+			continue
+		}
+		var sig strings.Builder
+		sig.WriteString(entry.Name)
+		sig.WriteByte('(')
+		for i, p := range entry.Inputs {
+			if i > 0 {
+				sig.WriteByte(',')
+			}
+			if p != nil {
+				sig.WriteString(p.Type)
+			}
+		}
+		sig.WriteByte(')')
+		sum := common.Keccak256([]byte(sig.String()))
+		if bytes.Equal(sum[:4], selector) {
+			return entry.Constant ||
+				entry.StateMutability == contractpb.SmartContract_ABI_Entry_View ||
+				entry.StateMutability == contractpb.SmartContract_ABI_Entry_Pure
+		}
+	}
+	return false
 }
 
 func requireTriggerRuntimeCode(st *state.StateDB, contractAddr common.Address) error {
@@ -622,7 +677,10 @@ func accountEnergyLimitWithFixRatio(ctx *Context, account common.Address, feeLim
 		callValue = 0
 	}
 	energyFromBalance := maxInt64(ctx.State.GetBalance(account)-callValue, 0) / sunPerEnergy
-	availableEnergy := leftFrozenEnergy + energyFromBalance
+	availableEnergy, ok := checkedAddInt64(leftFrozenEnergy, energyFromBalance)
+	if !ok {
+		panic(&common.ArithmeticOverflowError{Operation: "availableEnergy addExact"})
+	}
 	energyFromFeeLimit := feeLimit / sunPerEnergy
 	// java getAccountEnergyLimitWithFixRatio pre-charges the caller's energy_usage
 	// (by min(leftFrozenEnergy, energyFromFeeLimit)) into the VM-visible state
@@ -673,8 +731,11 @@ func triggerEnergyLimitWithContract(ctx *Context, caller common.Address, contrac
 	if origin == (common.Address{}) || origin == caller {
 		return accountEnergyLimit(ctx, caller, feeLimit, callValue, result), nil
 	}
-	if !ctx.State.AccountExists(origin) && ctx.DynProps.AllowTvmConstantinople() {
-		return accountEnergyLimit(ctx, caller, feeLimit, callValue, result), nil
+	if !ctx.State.AccountExists(origin) {
+		if ctx.DynProps.AllowTvmConstantinople() {
+			return accountEnergyLimitWithFixRatio(ctx, caller, feeLimit, callValue, result), nil
+		}
+		return 0, errors.New("origin account does not exist")
 	}
 	if energyLimitHardForkActive(ctx) {
 		return totalEnergyLimitWithFixRatioContract(ctx, origin, caller, contract, feeLimit, callValue, result)
@@ -754,7 +815,11 @@ func totalEnergyLimitWithFixRatioLoaded(ctx *Context, origin, caller common.Addr
 	// creatorEnergyLimit before VM.play (the caller was already pre-charged inside
 	// accountEnergyLimitWithFixRatio above). Undone after the VM.
 	preChargeEnergyUsage(ctx, origin, originEnergyLimit, result)
-	return callerEnergyLimit + originEnergyLimit, nil
+	sum, ok := checkedAddInt64(callerEnergyLimit, originEnergyLimit)
+	if !ok {
+		return 0, &common.ArithmeticOverflowError{Operation: "totalEnergyLimitWithFixRatio addExact"}
+	}
+	return sum, nil
 }
 
 func totalEnergyLimitWithFloatRatioContract(ctx *Context, origin, caller common.Address, contract state.ContractRuntimeMetadata, feeLimit, callValue int64) int64 {
@@ -768,7 +833,11 @@ func totalEnergyLimitWithFloatRatioContract(ctx *Context, origin, caller common.
 	if userPercent > 0 && creatorEnergyLimit*userPercent > originPercent*callerEnergyLimit {
 		return bigMulDivInt64(callerEnergyLimit, 100, userPercent)
 	}
-	return callerEnergyLimit + creatorEnergyLimit
+	sum, ok := checkedAddInt64(callerEnergyLimit, creatorEnergyLimit)
+	if !ok {
+		panic(&common.ArithmeticOverflowError{Operation: "totalEnergyLimitWithFloatRatio addExact"})
+	}
+	return sum
 }
 
 func allFrozenBalanceForEnergy(acct *types.Account) int64 {

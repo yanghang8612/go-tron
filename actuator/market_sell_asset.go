@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
 	"math/big"
 	"sort"
 
@@ -153,7 +152,7 @@ func (a *MarketSellAssetActuator) Execute(ctx *Context) (*Result, error) {
 	}
 
 	// Step 5: Credit incoming owner with what was received during matching
-	if totalBuyReceived > 0 {
+	if totalBuyReceived != 0 {
 		if err := transferToken(ctx, ownerAddr, c.BuyTokenId, totalBuyReceived); err != nil {
 			return nil, fmt.Errorf("credit buy tokens: %w", err)
 		}
@@ -247,10 +246,10 @@ func checkMarketTokenExists(ctx *Context, tokenID []byte, msg string) error {
 	return nil
 }
 
-// transferToken credits amount of tokenID to addr.
+// transferToken credits amount of tokenID to addr (mirrors java-tron addExact).
 func transferToken(ctx *Context, addr tcommon.Address, tokenID []byte, amount int64) error {
 	if bytes.Equal(tokenID, []byte("_")) {
-		if ctx.State.GetBalance(addr) > math.MaxInt64-amount {
+		if _, ok := checkedAddInt64(ctx.State.GetBalance(addr), amount); !ok {
 			return errors.New("TRX balance overflows int64")
 		}
 		ctx.State.AddBalance(addr, amount)
@@ -260,11 +259,24 @@ func transferToken(ctx *Context, addr tcommon.Address, tokenID []byte, amount in
 	if err != nil {
 		return errors.New("invalid TRC10 token ID")
 	}
-	if ctx.State.GetTRC10BalanceFinal(addr, tokenID, tid, ctx.DynProps.AllowSameTokenName()) > math.MaxInt64-amount {
+	curBal := ctx.State.GetTRC10BalanceFinal(addr, tokenID, tid, ctx.DynProps.AllowSameTokenName())
+	if _, ok := checkedAddInt64(curBal, amount); !ok {
 		return errors.New("TRC10 balance overflows int64")
 	}
 	ctx.State.AddTRC10BalanceFinal(addr, tokenID, tid, amount, ctx.DynProps.AllowSameTokenName())
 	return nil
+}
+
+// javaMarketMultiplyAndDivide mirrors java-tron MarketUtils.multiplyAndDivide(long, long, long):
+// BigInteger.valueOf(a).multiply(b).divide(c).longValue() (low 64-bit two's-complement truncation).
+func javaMarketMultiplyAndDivide(a, b, c int64) int64 {
+	q := new(big.Int).Mul(big.NewInt(a), big.NewInt(b))
+	q.Quo(q, big.NewInt(c))
+	if q.Sign() < 0 {
+		q.Abs(q)
+		return int64(-q.Uint64())
+	}
+	return int64(q.Uint64())
 }
 
 // deductToken deducts amount of tokenID from addr.
@@ -388,17 +400,16 @@ func matchOrder(ctx *Context, incoming *corepb.MarketOrder, takerAddr tcommon.Ad
 			// i.e., fillSell (we give) = fillBuy * cp.price.BuyTokenQuantity / cp.price.SellTokenQuantity
 
 			var fillBuy, fillSell int64 // fillBuy: how much of existing's sell token we get; fillSell: how much we give
+			var nextMakerRemain, nextTakerRemain int64
 
-			// Use big.Int for all fill calculations to avoid int64 overflow
-			pSell := big.NewInt(cp.price.SellTokenQuantity)
-			pBuy := big.NewInt(cp.price.BuyTokenQuantity)
-			bRemain := big.NewInt(incoming.SellTokenQuantityRemain)
-			bExist := big.NewInt(existing.SellTokenQuantityRemain)
-
-			// Java first calculates how much the taker can buy at the maker price.
-			takerBuyRemain := new(big.Int).Mul(bRemain, pSell)
-			takerBuyRemain.Div(takerBuyRemain, pBuy)
-			if takerBuyRemain.Sign() == 0 {
+			// Mirror java-tron MarketSellAssetActuator.java:410-480 + MarketUtils.multiplyAndDivide
+			// (BigInteger.multiply.divide.longValue() 64-bit two's-complement truncation).
+			takerBuyRemain := javaMarketMultiplyAndDivide(
+				incoming.SellTokenQuantityRemain,
+				existing.SellTokenQuantity,
+				existing.BuyTokenQuantity,
+			)
+			if takerBuyRemain == 0 {
 				if err := returnOrderSellRemain(ctx, incoming); err != nil {
 					return 0, nil, err
 				}
@@ -406,21 +417,35 @@ func matchOrder(ctx *Context, incoming *corepb.MarketOrder, takerAddr tcommon.Ad
 				break
 			}
 
-			switch takerBuyRemain.Cmp(bExist) {
-			case 0:
-				// taker == maker
+			switch {
+			case takerBuyRemain == existing.SellTokenQuantityRemain:
+				// taker == maker (MarketSellAssetActuator.java:425-441)
 				fillBuy = existing.SellTokenQuantityRemain
-				fillSell = new(big.Int).Mul(big.NewInt(fillBuy), pBuy).Div(
-					new(big.Int).Mul(big.NewInt(fillBuy), pBuy), pSell).Int64()
-			case -1:
-				// taker < maker: taker is fully consumed.
+				fillSell = javaMarketMultiplyAndDivide(
+					existing.SellTokenQuantityRemain,
+					existing.BuyTokenQuantity,
+					existing.SellTokenQuantity,
+				)
+				nextTakerRemain = incoming.SellTokenQuantityRemain - fillSell
+				nextMakerRemain = 0
+			case takerBuyRemain < existing.SellTokenQuantityRemain:
+				// taker < maker: taker is fully consumed (MarketSellAssetActuator.java:442-453)
+				fillBuy = takerBuyRemain
 				fillSell = incoming.SellTokenQuantityRemain
-				fillBuy = takerBuyRemain.Int64()
+				nextTakerRemain = 0
+				var subOK bool
+				nextMakerRemain, subOK = checkedSubInt64(existing.SellTokenQuantityRemain, takerBuyRemain)
+				if !subOK {
+					return 0, nil, errors.New("market maker remaining quantity overflows int64")
+				}
 			default:
-				// taker > maker: maker is fully consumed.
+				// taker > maker: maker is fully consumed (MarketSellAssetActuator.java:454-480)
 				fillBuy = existing.SellTokenQuantityRemain
-				fillSell = new(big.Int).Mul(big.NewInt(fillBuy), pBuy).Div(
-					new(big.Int).Mul(big.NewInt(fillBuy), pBuy), pSell).Int64()
+				fillSell = javaMarketMultiplyAndDivide(
+					existing.SellTokenQuantityRemain,
+					existing.BuyTokenQuantity,
+					existing.SellTokenQuantity,
+				)
 				if fillSell == 0 {
 					existingOwner := tcommon.BytesToAddress(existing.OwnerAddress)
 					if existingOwner == takerAddr {
@@ -446,6 +471,12 @@ func matchOrder(ctx *Context, incoming *corepb.MarketOrder, takerAddr tcommon.Ad
 					}
 					currentID = nextID
 					continue
+				}
+				nextMakerRemain = 0
+				var subOK bool
+				nextTakerRemain, subOK = checkedSubInt64(incoming.SellTokenQuantityRemain, fillSell)
+				if !subOK {
+					return 0, nil, errors.New("market taker remaining quantity overflows int64")
 				}
 			}
 
@@ -481,8 +512,8 @@ func matchOrder(ctx *Context, incoming *corepb.MarketOrder, takerAddr tcommon.Ad
 			}
 
 			// Update existing order's remaining
-			existing.SellTokenQuantityRemain -= fillBuy
-			incoming.SellTokenQuantityRemain -= fillSell
+			existing.SellTokenQuantityRemain = nextMakerRemain
+			incoming.SellTokenQuantityRemain = nextTakerRemain
 			totalBuyReceived = nextTotalBuy
 			details = append(details, &corepb.MarketOrderDetail{
 				MakerOrderId:     existing.OrderId,

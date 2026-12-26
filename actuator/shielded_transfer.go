@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"sync"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/zksnark"
@@ -39,7 +40,44 @@ const (
 	// ShieldedTransactionCreateAccountFee logic. Even transparent-out transfers
 	// that created an account charged the single shielded_transaction_fee.
 	historicalNileShieldedSingleFeeEndBlock = 1_685_975
+
+	maxLocalZKProofCacheEntries = 8192
 )
+
+var (
+	localZKProofCacheMu   sync.RWMutex
+	localZKProofCache     = make(map[common.Hash]bool, 256)
+	localZKProofCacheRing [maxLocalZKProofCacheEntries]common.Hash
+	localZKProofCacheHead int
+	localZKProofCacheFull bool
+)
+
+func readLocalZKProofResult(txHash common.Hash) (bool, bool) {
+	localZKProofCacheMu.RLock()
+	val, ok := localZKProofCache[txHash]
+	localZKProofCacheMu.RUnlock()
+	return val, ok
+}
+
+func writeLocalZKProofResult(txHash common.Hash, val bool) {
+	if txHash == (common.Hash{}) {
+		return
+	}
+	localZKProofCacheMu.Lock()
+	if _, exists := localZKProofCache[txHash]; !exists {
+		if localZKProofCacheFull {
+			delete(localZKProofCache, localZKProofCacheRing[localZKProofCacheHead])
+		}
+		localZKProofCacheRing[localZKProofCacheHead] = txHash
+		localZKProofCacheHead++
+		if localZKProofCacheHead >= maxLocalZKProofCacheEntries {
+			localZKProofCacheHead = 0
+			localZKProofCacheFull = true
+		}
+	}
+	localZKProofCache[txHash] = val
+	localZKProofCacheMu.Unlock()
+}
 
 type historicalShieldedProofCompat struct {
 	genesisHash common.Hash
@@ -94,9 +132,6 @@ func (a *ShieldedTransferActuator) Validate(ctx *Context) error {
 	}
 	if !ctx.DynProps.AllowShieldedTransaction() {
 		return errors.New("shielded transactions are not enabled")
-	}
-	if ctx.DB == nil {
-		return errors.New("DB not available")
 	}
 	c, err := a.getContract(ctx)
 	if err != nil {
@@ -174,7 +209,7 @@ func (a *ShieldedTransferActuator) Validate(ctx *Context) error {
 		}
 		seenNullifiers[key] = struct{}{}
 		if !proofCompatReplay {
-			if !ctx.State.HasIncrMerkleTree(spend.Anchor) {
+			if !zksnark.NewMerkleContainer(ctx.State).AnchorExists(spend.Anchor) {
 				return errors.New("Rt is invalid.")
 			}
 			if ctx.State.HasNullifier(spend.Nullifier) {
@@ -224,9 +259,13 @@ func (a *ShieldedTransferActuator) Validate(ctx *Context) error {
 	// does not overwrite the cache with false on a transient pool-underflow
 	// rejection (Execute still enforces TotalShieldedPoolValue >= 0).
 	skipProofVerification := proofCompatReplay
-	if cached, ok := ctx.State.ReadZKProofResult(txID); ok {
+	cached, ok := ctx.State.ReadZKProofResult(txID)
+	if !ok {
+		cached, ok = readLocalZKProofResult(txHash)
+	}
+	if ok {
 		if cached {
-			return nil
+			return ctx.State.WriteZKProofResult(txID, true)
 		}
 		if proofCompatReplay || isHistoricalShieldedProofCompatAllowed(ctx, txHash) {
 			skipProofVerification = true
@@ -235,46 +274,68 @@ func (a *ShieldedTransferActuator) Validate(ctx *Context) error {
 		}
 	}
 
+	recordProofFail := func(cacheLocally bool) {
+		if cacheLocally {
+			writeLocalZKProofResult(txHash, false)
+		}
+		_ = ctx.State.WriteZKProofResult(txID, false)
+	}
+	recordProofPass := func(cacheLocally bool) error {
+		if cacheLocally {
+			writeLocalZKProofResult(txHash, true)
+		}
+		return ctx.State.WriteZKProofResult(txID, true)
+	}
+
 	valueBalance, ok := checkedAddInt64(c.ToAmount, -c.FromAmount)
 	if !ok {
-		_ = ctx.State.WriteZKProofResult(txID, false)
+		recordProofFail(false)
 		return errors.New("shielded pool value overflow")
 	}
 	valueBalance, ok = checkedAddInt64(valueBalance, fee)
 	if !ok {
-		_ = ctx.State.WriteZKProofResult(txID, false)
+		recordProofFail(false)
 		return errors.New("shielded pool value overflow")
 	}
 	newPool, ok := checkedAddInt64(ctx.DynProps.TotalShieldedPoolValue(), -valueBalance)
 	if !ok || newPool < 0 {
-		_ = ctx.State.WriteZKProofResult(txID, false)
+		// Note: TotalShieldedPoolValue is dynamic state, so pool underflow is NOT
+		// cached into the immutable txHash->bool local proof cache (only rooted
+		// per-attempt StateDB cache, matching java-tron).
+		recordProofFail(false)
 		return errors.New("total shielded pool value can not below 0")
 	}
 	if !skipProofVerification {
 		if err := validateShieldedProofShape(c); err != nil {
-			_ = ctx.State.WriteZKProofResult(txID, false)
+			recordProofFail(true)
 			return err
 		}
 	}
 
 	if skipProofVerification {
-		return ctx.State.WriteZKProofResult(txID, true)
+		// Do not cache historical ContractRet-gated bypasses in the txHash-only
+		// local cache so mismatched-Ret validations still run real proof checks.
+		return recordProofPass(false)
 	}
 
 	signHash, err := shieldedTransactionSignHash(ctx, c)
 	if err != nil {
-		_ = ctx.State.WriteZKProofResult(txID, false)
+		recordProofFail(true)
 		return err
 	}
 	if err := zksnark.VerifyShieldedTransfer(c, valueBalance, signHash); err != nil {
 		if isHistoricalShieldedProofCompatAllowed(ctx, txHash) {
-			return ctx.State.WriteZKProofResult(txID, true)
+			return recordProofPass(false)
 		}
-		_ = ctx.State.WriteZKProofResult(txID, false)
+		// Only cache deterministic proof failures when the Sapling backend is
+		// actually available (not transient missing-params errors).
+		cacheNegative := !errors.Is(err, zksnark.ErrProofVerificationUnavailable) &&
+			!errors.Is(err, zksnark.ErrProofParamsUnavailable)
+		recordProofFail(cacheNegative)
 		return err
 	}
 
-	return ctx.State.WriteZKProofResult(txID, true)
+	return recordProofPass(true)
 }
 
 func isHistoricalNileShieldedProofCompatReplay(ctx *Context) bool {

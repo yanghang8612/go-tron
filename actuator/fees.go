@@ -25,7 +25,11 @@ func burnFee(ctx *Context, owner common.Address, fee int64) error {
 	if forks.IsActive(forks.AllowBlackholeOptimization, ctx.BlockNumber, ctx.DynProps) {
 		ctx.DynProps.AddBurnTrx(fee)
 	} else {
-		ctx.State.AddSettlementBalance(ctx.State.BlackholeAddress(), fee)
+		blackhole := ctx.State.BlackholeAddress()
+		if _, ok := checkedAddInt64(ctx.State.GetBalance(blackhole), fee); !ok {
+			return &common.ArithmeticOverflowError{Operation: "blackhole balance overflow"}
+		}
+		ctx.State.AddSettlementBalance(blackhole, fee)
 	}
 	return nil
 }

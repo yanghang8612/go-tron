@@ -77,7 +77,12 @@ func (a *DelegateResourceActuator) Validate(ctx *Context) error {
 	if receiverExists && receiverType == corepb.AccountType_Contract {
 		return errors.New("Do not allow delegate resources to contract addresses")
 	}
-	available := delegation.AvailableFrozenV2ForDelegation(ctx.State, ctx.DynProps, ownerAddr, c.Resource, ctx.ResourceTime())
+	var available int64
+	if ctx.IsTransactionCreate {
+		available = delegation.CalcCanDelegatedMaxSize(ctx.State, ctx.DynProps, ownerAddr, c.Resource, ctx.ResourceTime())
+	} else {
+		available = delegation.AvailableFrozenV2ForDelegation(ctx.State, ctx.DynProps, ownerAddr, c.Resource, ctx.ResourceTime())
+	}
 	if available < c.Balance {
 		switch c.Resource {
 		case corepb.ResourceCode_BANDWIDTH:

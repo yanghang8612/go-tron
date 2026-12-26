@@ -76,11 +76,12 @@ func opCallToken(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, st
 	retSizeWord := stack.pop()
 
 	addr := uint256ToAddress(&addrWord)
-	toPrecompile := getPrecompile(addr, in.tvm.cfg, in.tvm.GenesisHash) != nil
+	allowPrecompile := isCanonicalPrecompileWord(&addrWord)
+	toPrecompile := allowPrecompile && getPrecompile(addr, in.tvm.cfg, in.tvm.GenesisHash) != nil
 	tokenValueNonZero := !tokenValueWord.IsZero()
 	tokenValue, tokenValueOK := uint256ToInt64Exact(&tokenValueWord)
 	tokenID := int64(tokenIdWord.Uint64())
-	isTokenTransfer := tokenID != 0
+	isTokenTransfer := !tokenIdWord.IsZero()
 	if in.tvm.cfg.MultiSign {
 		var tokenIDOK bool
 		tokenID, tokenIDOK = uint256ToJavaLongExact(&tokenIdWord)
@@ -88,10 +89,6 @@ func opCallToken(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, st
 			tokenID = 0
 		}
 		isTokenTransfer = true
-	}
-
-	if in.readOnly && tokenValueNonZero {
-		return nil, ErrWriteProtection
 	}
 
 	cost := uint64(EnergyCall)
@@ -122,6 +119,12 @@ func opCallToken(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, st
 			return nil, ErrOutOfEnergy
 		}
 	}
+	if err := in.checkPostCostDeadline(CALLTOKEN); err != nil {
+		return nil, err
+	}
+	if in.readOnly && tokenValueNonZero {
+		return nil, ErrWriteProtection
+	}
 	// Expand only the output region up front; input region expands only after
 	// depth, endowment/tokenId, and precompile balance checks (Program.java:1678-1713).
 	resizeMemory(mem, retOff, retSz)
@@ -136,7 +139,7 @@ func opCallToken(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, st
 	// 1. MAX_DEPTH check (pushes 0, refunds callEnergy, resets returnData)
 	// 2. endowment longValueExact check
 	// 3. checkTokenId
-	if in.tvm.Depth > maxCallDepth {
+	if in.tvm.atMaxCallDepth() {
 		contract.Energy += callEnergy
 		in.returnData = nil
 		stack.push(uint256.NewInt(0))
@@ -176,12 +179,12 @@ func opCallToken(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, st
 	var ret []byte
 	var remaining uint64
 	if isTokenTransfer {
-		ret, remaining, err = in.tvm.CallToken(
+		ret, remaining, err = in.tvm.callToken(
 			contract.Address, addr, inputData, callEnergy,
-			0 /*TRX value*/, tokenID, tokenValue,
+			0 /*TRX value*/, tokenID, tokenValue, allowPrecompile,
 		)
 	} else {
-		ret, remaining, err = in.tvm.Call(contract.Address, addr, inputData, callEnergy, tokenValue)
+		ret, remaining, err = in.tvm.call(contract.Address, addr, inputData, callEnergy, tokenValue, allowPrecompile)
 	}
 	contract.Energy += remaining
 	if shouldPropagateCallError(err) {
@@ -350,9 +353,6 @@ func featuredCancelAllUnfreezeV2Extra(cancelled map[corepb.ResourceCode]int64) s
 // resourceType: 0=BANDWIDTH, 1=ENERGY
 
 func opFreeze(_ *uint64, in *Interpreter, contract *Contract, _ *Memory, stack *Stack) ([]byte, error) {
-	if in.tvm.cfg.Vote && in.readOnly {
-		return nil, ErrWriteProtection
-	}
 	resourceWord := stack.pop()
 	amountWord := stack.pop()
 	receiverWord := stack.pop()
@@ -383,6 +383,12 @@ func opFreeze(_ *uint64, in *Interpreter, contract *Contract, _ *Memory, stack *
 		if !in.useEnergy(contract, EnergyCallNewAcct) {
 			return nil, ErrOutOfEnergy
 		}
+	}
+	if err := in.checkPostCostDeadline(FREEZE); err != nil {
+		return nil, err
+	}
+	if in.tvm.cfg.Vote && in.readOnly {
+		return nil, ErrWriteProtection
 	}
 
 	// java charges the complete opcode energy before OperationActions invokes
@@ -704,7 +710,7 @@ func opVoteWitness(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, 
 	witnessCountWord := stack.pop()
 	witnessOffsetWord := stack.pop()
 
-	cost, needed, err := voteWitnessMemoryEnergyCost(in, mem, &witnessOffsetWord, &witnessCountWord, &amountOffsetWord, &amountCountWord)
+	cost, _, err := voteWitnessMemoryEnergyCost(in, mem, &witnessOffsetWord, &witnessCountWord, &amountOffsetWord, &amountCountWord)
 	if err != nil {
 		return nil, err
 	}
@@ -714,16 +720,14 @@ func opVoteWitness(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, 
 	// check, instead of as a static jump-table energyCost the interpreter loop
 	// would spend ahead of the memory check — which flips OUT_OF_MEMORY to
 	// OUT_OF_ENERGY when <30000 energy remains and the array exceeds 3 MB.
-	if !in.useEnergy(contract, EnergyVoteWitness) {
+	if !in.useEnergy(contract, EnergyVoteWitness+cost) {
 		return nil, ErrOutOfEnergy
 	}
-	if cost > 0 {
-		if !in.useEnergy(contract, cost) {
-			return nil, ErrOutOfEnergy
-		}
+	if err := in.checkPostCostDeadline(VOTEWITNESS); err != nil {
+		return nil, err
 	}
-	if needed > 0 && mem != nil && uint64(mem.len()) < needed {
-		mem.resize(needed)
+	if in.readOnly {
+		return nil, ErrWriteProtection
 	}
 
 	// SV-3: java voteWitness() increaseNonce() once up front (Program.java:2272),
@@ -748,8 +752,11 @@ func opVoteWitness(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, 
 	// mismatch), BEFORE the witnessArrayLength == amountArrayLength equality
 	// (Program.java:2283 — a plain `return false` / push 0). Both the stored
 	// length word and the count argument are compared through intValueSafe, so a
-	// >4-byte length word also clamps to MAX_VALUE.
-	if memoryArrayLengthSafe(mem, wBase) != n || memoryArrayLengthSafe(mem, aBase) != amountN {
+	// >4-byte length word also clamps to MAX_VALUE. Do NOT pre-expand memory to
+	// the full array body before these early-return checks: Java only expands
+	// the two header words via memoryLoad before returning false on n != amountN
+	// or Proposal-104 n > 30.
+	if !voteWitnessHeaderLengthMatches(mem, wBase, n) || !voteWitnessHeaderLengthMatches(mem, aBase, amountN) {
 		return nil, errVoteWitnessMemoryLength
 	}
 	if n != amountN {
@@ -767,11 +774,26 @@ func opVoteWitness(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, 
 		return nil, nil
 	}
 
+	// Mirror Java Program.voteWitness try { memoryChunk(addExact(offset, 32), multiplyExact(n, 32)) }:
+	// 32-bit signed int overflow throws ArithmeticException inside the try/catch
+	// (Program.java:2413 -> reject internalTx and return false / push 0) without
+	// allocating multi-GiB slices or panicking on pre-#81 unexpanded array ranges.
+	wDataOff, aDataOff, arrayBytes, boundsOK := checkedVoteWitnessSliceBounds(wBase, aBase, n)
+	if !boundsOK {
+		rejectInternalTransaction(internalTx)
+		stack.push(uint256.NewInt(0))
+		return nil, nil
+	}
+	if arrayBytes > 0 {
+		resizeMemory(mem, uint64(wDataOff), uint64(arrayBytes))
+		resizeMemory(mem, uint64(aDataOff), uint64(arrayBytes))
+	}
+
 	caller := contract.Address
 	parsedVotes := make([]*corepb.Vote, 0, n)
 	for i := int64(0); i < n; i++ {
-		wBytes := mem.getPtr(wBase+32+i*32, 32)
-		aBytes := mem.getPtr(aBase+32+i*32, 32)
+		wBytes := mem.getPtr(wDataOff+i*32, 32)
+		aBytes := mem.getPtr(aDataOff+i*32, 32)
 
 		var witnessAddr tcommon.Address
 		if len(wBytes) == 32 {
@@ -1020,8 +1042,42 @@ func wordToIntValueSafe(v *uint256.Int) int32 {
 // contractResult.UNKNOWN(13) with spendAllEnergy. We mirror that (and avoid a
 // ~2 GiB allocation) by returning the -1 sentinel for that range, which makes the
 // caller raise errVoteWitnessMemoryLength (also UNKNOWN + spendAll).
+const maxJavaWordAlignedMemoryBytes = int64(math.MaxInt32 &^ 31) // 0x7fffffe0: largest 32B-aligned softSize fitting signed int32
+
+func checkedVoteWitnessSliceBounds(wBase, aBase, n int64) (wDataOff, aDataOff, byteLen int64, ok bool) {
+	if wBase < 0 || aBase < 0 || n < 0 {
+		return 0, 0, 0, false
+	}
+	if wBase > math.MaxInt32-32 || aBase > math.MaxInt32-32 || n > math.MaxInt32/32 {
+		return 0, 0, 0, false
+	}
+	wDataOff = wBase + 32
+	aDataOff = aBase + 32
+	byteLen = n * 32
+	if byteLen > 0 && (wDataOff > maxJavaWordAlignedMemoryBytes-byteLen || aDataOff > maxJavaWordAlignedMemoryBytes-byteLen) {
+		return 0, 0, 0, false
+	}
+	return wDataOff, aDataOff, byteLen, true
+}
+
+func voteWitnessHeaderLengthMatches(mem *Memory, offset, expected int64) bool {
+	if mem == nil || offset < 0 || offset > maxJavaWordAlignedMemoryBytes-32 {
+		return false
+	}
+	// When [offset, offset+32) lies strictly beyond currently allocated memory,
+	// Java's zero-extending memoryLoad(offset) is guaranteed to read 0. If
+	// expected != 0 (e.g. pre-Osaka wrapped count = 2^251 - 1 -> expected = MaxInt32
+	// with 0 memory energy charged), Java immediately throws BytecodeExecutionException
+	// and discards the frame's Memory, so avoid a multi-GiB physical resize before
+	// raising the identical errVoteWitnessMemoryLength fault.
+	if uint64(offset) >= uint64(mem.len()) && expected != 0 {
+		return false
+	}
+	return memoryArrayLengthSafe(mem, offset) == expected
+}
+
 func memoryArrayLengthSafe(mem *Memory, offset int64) int64 {
-	if mem == nil || offset < 0 || offset > math.MaxInt32-32 {
+	if mem == nil || offset < 0 || offset > maxJavaWordAlignedMemoryBytes-32 {
 		return -1
 	}
 	resizeMemory(mem, uint64(offset), 32) // java Memory.read()'s zero-extend side effect
@@ -1243,7 +1299,11 @@ func opWithdrawReward(_ *uint64, in *Interpreter, contract *Contract, _ *Memory,
 	// genesis-witness / no-reward push-0 paths.
 	in.tvm.Nonce++
 	internalTx := in.tvm.addInternalTransaction(caller, caller, 0, nil, "withdrawReward", 0, 0)
-	if isTVMGenesisWitness(in.tvm, caller) {
+	isGenesisWitness, gwErr := isTVMGenesisWitness(in.tvm, caller)
+	if gwErr != nil {
+		return nil, WrapFatalStorageError(gwErr)
+	}
+	if isGenesisWitness {
 		rejectInternalTransaction(internalTx)
 		stack.push(uint256.NewInt(0))
 		return nil, nil
@@ -1323,16 +1383,30 @@ func tvmWithdrawRewardAndCancelVote(tvm *TVM, owner tcommon.Address) error {
 	return nil
 }
 
-func isTVMGenesisWitness(tvm *TVM, addr tcommon.Address) bool {
+func isTVMGenesisWitness(tvm *TVM, addr tcommon.Address) (bool, error) {
 	if tvm == nil || tvm.DB == nil {
-		return false
+		return false, nil
 	}
-	for _, witness := range rawdb.ReadGenesisWitnesses(tvm.DB) {
+	if tvm.StateDB != nil {
+		isGW := tvm.StateDB.IsGenesisWitness(tvm.DB, addr)
+		if err := tvm.StateDB.Error(); err != nil {
+			return false, err
+		}
+		return isGW, nil
+	}
+	witnesses, present, err := rawdb.ReadGenesisWitnessesStrict(tvm.DB)
+	if err != nil {
+		return false, err
+	}
+	if !present {
+		return false, nil
+	}
+	for _, witness := range witnesses {
 		if witness.Address == addr {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func tvmWithdrawReward(tvm *TVM, addr tcommon.Address) {

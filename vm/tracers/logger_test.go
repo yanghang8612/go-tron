@@ -641,3 +641,79 @@ func BenchmarkStructLoggerStorageCoW(b *testing.B) {
 		sdb.RevertToSnapshot(snap)
 	}
 }
+
+func TestStructLoggerMemoryCapAndRevertedSubframeStorageRollback(t *testing.T) {
+	// ETH-H01 + EXEC-MED-09 + EXEC-CRIT-01:
+	// 1) Reverted child SSTORE must NOT leak into subsequent parent StructLog.Storage.
+	// 2) MaxMemoryBytes bounds cumulative cloned memory without failing execution.
+	sdb, err := state.New(tcommon.Hash{}, state.NewDatabase(ethrawdb.NewMemoryDatabase()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := tcommon.Address{0x41, 0x01}
+	target := tcommon.Address{0x41, 0x02}
+	sdb.CreateAccount(owner, corepb.AccountType_Normal)
+	sdb.CreateAccount(target, corepb.AccountType_Contract)
+	sdb.SetContract(target, &contractpb.SmartContract{ContractAddress: target[:]})
+
+	// Target:
+	// - When CALLDATASIZE == 0 (outer frame):
+	//   MSTORE8(0, 1) (expands MSIZE to 32);
+	//   CALL(target, in=[0:1]) (child writes SSTORE(0, 0x99) then REVERTs);
+	//   STOP.
+	var code []byte
+	code = append(code,
+		byte(vm.CALLDATASIZE), byte(vm.PUSH1), 0x22, byte(vm.JUMPI),
+		byte(vm.PUSH1), 0x01, byte(vm.PUSH1), 0x00, byte(vm.MSTORE8),
+		byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH1), 0x01, byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH20),
+	)
+	code = append(code, target[1:]...)
+	code = append(code,
+		byte(vm.PUSH3), 0x01, 0x86, 0xa0,
+		byte(vm.CALL), byte(vm.POP),
+		byte(vm.STOP),
+		// pc=34 (0x22): child branch
+		byte(vm.JUMPDEST),
+		byte(vm.PUSH1), 0x99, byte(vm.PUSH1), 0x00, byte(vm.SSTORE),
+		byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.REVERT),
+	)
+	sdb.SetCode(target, code)
+
+	logger := tracers.NewStructLogger(tracers.LogConfig{MaxMemoryBytes: 64})
+	evm := vm.NewTVM(sdb, nil, owner, 1, 1000, tcommon.Address{}, 1, vm.TVMConfig{Tracer: logger})
+	if _, _, err := evm.Call(owner, target, nil, 1_000_000, 0); err != nil {
+		t.Fatalf("Call err: %v", err)
+	}
+	resAny, err := logger.GetResult()
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := resAny.(*tracers.ExecutionResult)
+	if len(res.StructLogs) == 0 {
+		t.Fatal("expected non-empty structLogs")
+	}
+	// Final outer STOP step must NOT retain child's reverted SSTORE(0, 0x99).
+	last := res.StructLogs[len(res.StructLogs)-1]
+	if last.Op != "STOP" {
+		t.Fatalf("last op = %s, want STOP", last.Op)
+	}
+	if last.Storage != nil && len(*last.Storage) != 0 {
+		t.Fatalf("reverted child SSTORE leaked into parent STOP storage: %+v", *last.Storage)
+	}
+	// Memory cap of 64 bytes means at most two 32-byte memory snapshots were cloned.
+	memCaptured := 0
+	for _, sl := range res.StructLogs {
+		if sl.Memory != nil && len(*sl.Memory) > 0 {
+			if len(*sl.Memory) != 1 {
+				t.Fatalf("expected 1 32B memory word after MSTORE8(0,1), got %d", len(*sl.Memory))
+			}
+			memCaptured++
+		}
+	}
+	if memCaptured == 0 || memCaptured > 2 {
+		t.Fatalf("memCaptured = %d, want in [1..2] under MaxMemoryBytes=64", memCaptured)
+	}
+}

@@ -2,6 +2,7 @@ package vm
 
 import (
 	"crypto/sha256"
+	"time"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/crypto/pq"
@@ -159,10 +160,14 @@ func (c *batchValidatePQ) Run(tvm *TVM, caller tcommon.Address, input []byte, en
 	return ret, used, err
 }
 
-func (c *batchValidatePQ) RunWithStatus(_ *TVM, _ tcommon.Address, input []byte, energy uint64) ([]byte, uint64, bool, error) {
+func (c *batchValidatePQ) RunWithStatus(tvm *TVM, _ tcommon.Address, input []byte, energy uint64) ([]byte, uint64, bool, error) {
 	cost := c.energy(input)
 	if energy < cost {
 		return nil, energy, false, ErrOutOfEnergy
+	}
+	checkDeadline := tvm != nil && !tvm.cfg.IsConstantCall && !tvm.cfg.Deadline.IsZero()
+	if checkDeadline && time.Now().After(tvm.cfg.Deadline) {
+		return nil, energy, false, ErrAlreadyTimeOut
 	}
 	if !pqValidABIHead(input, 4) {
 		return nil, cost, false, nil
@@ -194,6 +199,9 @@ func (c *batchValidatePQ) RunWithStatus(_ *TVM, _ tcommon.Address, input []byte,
 	hash := input[:pqMessageSize]
 	result := make([]byte, tronPrecompileWordSize)
 	for i := range sigs {
+		if checkDeadline && time.Now().After(tvm.cfg.Deadline) {
+			return nil, energy, false, ErrAlreadyTimeOut
+		}
 		sig := sigs[i]
 		if c.scheme == corepb.PQScheme_FN_DSA_512 {
 			var valid bool
@@ -208,6 +216,9 @@ func (c *batchValidatePQ) RunWithStatus(_ *TVM, _ tcommon.Address, input []byte,
 		if err == nil && equalAddressLast20(addrs[i], addr.Bytes()) && pq.Verify(c.scheme, pks[i], hash, sig) {
 			result[i] = 1
 		}
+	}
+	if checkDeadline && time.Now().After(tvm.cfg.Deadline) {
+		return nil, energy, false, ErrAlreadyTimeOut
 	}
 	return result, cost, true, nil
 }

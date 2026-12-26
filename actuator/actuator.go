@@ -133,6 +133,7 @@ type Context struct {
 	validatedTriggerOK          bool
 	validatedTriggerState       *state.StateDB
 	validatedTriggerAddr        common.Address
+	IsTransactionCreate         bool
 	validatedTriggerJournalMark int
 	validatedTriggerContract    state.ContractRuntimeMetadata
 
@@ -301,7 +302,9 @@ type Result struct {
 	// after the VM (restoreEnergyPreCharges) — java resetAccountUsage on success,
 	// discard on revert — leaving the post-VM energy settle (PayEnergyBill) byte-
 	// identical. Non-consensus carrier; never serialised.
-	energyPreCharges []energyPreCharge
+	energyPreCharges       []energyPreCharge
+	energyPreChargeSnap    int
+	hasEnergyPreChargeSnap bool
 
 	NetUsage                      int64
 	NetFee                        int64

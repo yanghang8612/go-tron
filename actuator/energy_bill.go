@@ -51,15 +51,20 @@ func PayEnergyBill(ctx *Context, result *Result) error {
 		// origin != caller) and accountStore.put(caller), which refreshes their
 		// accountTrie leaves via AccountStateCallBack.
 		if ctx != nil && ctx.State != nil && ctx.DynProps != nil &&
+			ctx.Tx != nil &&
+			(ctx.Tx.ContractType() == corepb.Transaction_Contract_CreateSmartContract ||
+				ctx.Tx.ContractType() == corepb.Transaction_Contract_TriggerSmartContract) &&
 			ctx.DynProps.SupportUnfreezeDelay() &&
 			ctx.DynProps.AllowTvmResourceOptimization() &&
 			contractSucceeded(result) {
 			caller := extractOwnerAddress(ctx)
 			if caller != (common.Address{}) {
-				if origin := resolveContractOriginAddress(ctx); origin != (common.Address{}) && origin != caller {
+				if origin := resolveContractOriginAddress(ctx); origin != (common.Address{}) && origin != caller && ctx.State.AccountExists(origin) {
 					ctx.State.MarkJavaAccountStorePut(origin)
 				}
-				ctx.State.MarkJavaAccountStorePut(caller)
+				if ctx.State.AccountExists(caller) {
+					ctx.State.MarkJavaAccountStorePut(caller)
+				}
 			}
 		}
 		return nil
@@ -164,7 +169,11 @@ func billCallerSide(ctx *Context, result *Result, caller common.Address, usage i
 		ctx.DynProps.AddBurnTrx(bill)
 		return nil
 	}
-	ctx.State.AddSettlementBalance(ctx.State.BlackholeAddress(), bill)
+	blackhole := ctx.State.BlackholeAddress()
+	if _, ok := checkedAddInt64(ctx.State.GetBalance(blackhole), bill); !ok {
+		return &common.ArithmeticOverflowError{Operation: "blackhole energy fee overflow"}
+	}
+	ctx.State.AddSettlementBalance(blackhole, bill)
 	return nil
 }
 
@@ -215,7 +224,7 @@ func useEnergyForBill(ctx *Context, addr common.Address, usage int64, success bo
 		// 10M-TRX energy stake collapsed the limit far below stored usage).
 		if dp != nil && !dp.AllowTvmFreeze() {
 			if acct, frozen := accountEnergyResourceView(ctx.State, dp, addr); acct != nil &&
-				usage > calcAccountEnergyLimitFromFrozen(frozen, dp)-recovered {
+				usage > calcAccountEnergyLimitForProcessor(frozen, dp)-recovered {
 				return
 			}
 		}
@@ -336,7 +345,14 @@ func splitOriginCallerUsage(ctx *Context, result *Result, caller common.Address,
 	// Returning (originAddr, 0, totalEnergy) lets PayEnergyBill call
 	// useEnergyForBill(origin, 0, now), mirroring java exactly.
 
-	want := totalEnergy * originPercent / 100
+	var want int64
+	if totalEnergy != 0 && originPercent != 0 {
+		prod := totalEnergy * originPercent
+		if prod/totalEnergy != originPercent {
+			panic(&common.ArithmeticOverflowError{Operation: "originUsage multiplyExact"})
+		}
+		want = prod / 100
+	}
 
 	var originStakeLeft int64
 	if vmReceiptEnergyLeftMode(ctx) && result != nil && result.HasOriginEnergyLeft {
@@ -413,7 +429,7 @@ func availableAccountEnergyFromView(s *state.StateDB, dp *state.DynamicPropertie
 	if acct == nil {
 		return 0
 	}
-	limit := calcAccountEnergyLimitFromFrozen(frozen, dp)
+	limit := calcAccountEnergyLimitForProcessor(frozen, dp)
 	if limit <= 0 {
 		return 0
 	}
@@ -475,6 +491,16 @@ func calcAccountEnergyLimit(acct *types.Account, dp *state.DynamicProperties) in
 	return calcAccountEnergyLimitFromFrozen(allFrozenBalanceForEnergy(acct), dp)
 }
 
+func calcAccountEnergyLimitForProcessor(frozen int64, dp *state.DynamicProperties) int64 {
+	if frozen < params.TRXPrecision {
+		return 0
+	}
+	if dp != nil && dp.AllowNewReward() && dp.TotalEnergyWeight() <= 0 {
+		return 0
+	}
+	return calcAccountEnergyLimitFromFrozen(frozen, dp)
+}
+
 func calcAccountEnergyLimitFromFrozen(frozen int64, dp *state.DynamicProperties) int64 {
 
 	// The IN-VM energy-limit duplicate in java-tron is
@@ -504,15 +530,12 @@ func calcAccountEnergyLimitFromFrozen(frozen int64, dp *state.DynamicProperties)
 		return 0
 	}
 	totalWeight := dp.TotalEnergyWeight()
-	if totalWeight <= 0 {
-		return 0
-	}
 	totalLimit := dp.TotalEnergyCurrentLimit()
 	weight := frozen / params.TRXPrecision
 	if dp.AllowHardenResourceCalculation() {
 		// java BigInteger ...divide(...).longValueExact(): truncating a*b/c
 		// with an exact int64 conversion. The helper raises the same typed
-		// arithmetic failure when the result is out of range.
+		// arithmetic failure when the result is out of range or divided by 0.
 		return bigMulDivInt64(weight, totalLimit, totalWeight)
 	}
 	return common.JavaDoubleToInt64(float64(weight) * (float64(totalLimit) / float64(totalWeight)))

@@ -326,31 +326,6 @@ func isHistoricalNileShieldedTrc20Activation(ctx *Context) bool {
 	return ctx.isNile()
 }
 
-var proposalRequiredVersion = map[int64]int32{
-	19: 6,
-	20: 7, 21: 7, 22: 7, 23: 7,
-	24: 8, 25: 8, 26: 8,
-	29: 9, 30: 9, 31: 9, 32: 9, 33: 9,
-	35: 10,
-	39: 17,
-	40: 19, 41: 19, 45: 19, 46: 19,
-	47: 20, 48: 20, 49: 20,
-	51: 21, 52: 21,
-	53: 22, 59: 22, 61: 22, 62: 22,
-	60: 23, 63: 23,
-	65: 24, 66: 24,
-	67: 25, 68: 25, 69: 25,
-	70: 26, 71: 26, 72: 26, 73: 26, 74: 26, 75: 26,
-	76: 28, 77: 28, 78: 28,
-	79: 29,
-	81: 30, 82: 30,
-	87: 31,
-	83: 32, 88: 32, 89: 32,
-	92: 34, 94: 34,
-	95: 36, 96: 36, 97: 36, 98: 36,
-	1000: 37, 1001: 37,
-}
-
 func validateProposalForkGate(ctx *Context, id, value int64) error {
 	switch id {
 	case 17:
@@ -382,19 +357,11 @@ func validateProposalForkGate(ctx *Context, id, value int64) error {
 			return nil
 		}
 	}
-	version, ok := proposalRequiredVersion[id]
-	switch id {
-	case 99:
-		version, ok = forks.Version4822(ctx.isNile())+1, true
-	case 102:
-		version, ok = forks.Version4822(ctx.isNile())+2, true
-	case 100, 101, 103, 104:
-		version, ok = forks.Version483(ctx.isNile()), true
-	}
+	wireVersion, ok := forks.ProposalCreationVersion(id, ctx.isNile())
 	if !ok {
 		return nil
 	}
-	if !proposalPassVersion(ctx, version) {
+	if ctx == nil || ctx.State == nil || ctx.DynProps == nil || !ctx.passVersion(wireVersion) {
 		return fmt.Errorf("bad chain parameter id %d", id)
 	}
 	return nil

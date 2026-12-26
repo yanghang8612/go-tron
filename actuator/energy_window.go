@@ -104,8 +104,26 @@ func computeEnergyIncrease(rawWindow int64, optimized bool, lastUsage, usage, la
 // The recomputed window is discarded — the global window is never persisted
 // per-account before Stake 2.0.
 func computeEnergyIncreaseGlobal(lastUsage, usage, lastTime, now int64, harden bool) int64 {
-	newUsage, _, _ := computeEnergyIncrease(0, false, lastUsage, usage, lastTime, now, harden, false)
-	return newUsage
+	const precision = resourcePrecisionForEnergy
+	windowSize := int64(params.WindowSizeSlots)
+	var averageLastUsage, averageUsage int64
+	if harden {
+		averageLastUsage = mulDivCeilInt64Exact(lastUsage, precision, windowSize)
+		averageUsage = mulDivCeilInt64Exact(usage, precision, windowSize)
+	} else {
+		averageLastUsage = divideCeilInt(lastUsage*precision, windowSize)
+		averageUsage = divideCeilInt(usage*precision, windowSize)
+	}
+	if lastTime != now {
+		if lastTime+windowSize > now {
+			delta := now - lastTime
+			decay := float64(windowSize-delta) / float64(windowSize)
+			averageLastUsage = common.JavaMathRoundToInt64(float64(averageLastUsage) * decay)
+		} else {
+			averageLastUsage = 0
+		}
+	}
+	return energyGetUsage1(averageLastUsage+averageUsage, windowSize, harden)
 }
 
 // windowSizeV1View mirrors AccountCapsule.getWindowSize(ENERGY) on a raw field.

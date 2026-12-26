@@ -141,3 +141,10 @@ func checkedAddInt64(a, b int64) (int64, bool) {
 	}
 	return a + b, true
 }
+
+func checkedSubInt64(a, b int64) (int64, bool) {
+	if (b > 0 && a < math.MinInt64+b) || (b < 0 && a > math.MaxInt64+b) {
+		return 0, false
+	}
+	return a - b, true
+}

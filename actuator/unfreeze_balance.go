@@ -239,10 +239,9 @@ func (a *UnfreezeBalanceActuator) Execute(ctx *Context) (*Result, error) {
 		}
 	}
 	if needToClearVote {
-		if oldVotes := ctx.State.GetVotes(ownerAddr); len(oldVotes) > 0 {
-			if err := recordPendingVotes(ctx, ownerAddr, oldVotes, nil); err != nil {
-				return nil, err
-			}
+		oldVotes := ctx.State.GetVotes(ownerAddr)
+		if err := recordPendingVotes(ctx, ownerAddr, oldVotes, nil); err != nil {
+			return nil, err
 		}
 		ctx.State.ClearVotes(ownerAddr)
 	}

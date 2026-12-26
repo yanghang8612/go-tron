@@ -29,6 +29,14 @@ import (
 // Run); java's getCallDeep() is 0-based. java refuses a spawn when
 // `getCallDeep() == MAX_DEPTH`, which maps to `tvm.Depth > maxCallDepth`.
 const maxCallDepth = 64
+const maxLegacyBypassCallDepth = 512
+
+func (tvm *TVM) atMaxCallDepth() bool {
+	if tvm.cfg.Osaka || tvm.cfg.CpuTimeGuard || tvm.cfg.Compatibility {
+		return tvm.Depth > maxCallDepth
+	}
+	return tvm.Depth == maxCallDepth+1 || tvm.Depth > maxLegacyBypassCallDepth
+}
 
 // KVReadWriter is the narrow ethdb capability the TVM still needs for
 // immutable chain data lookups such as BLOCKHASH. Mutable contract runtime
@@ -878,7 +886,7 @@ func (tvm *TVM) canSelfDestruct(owner tcommon.Address, oldSuicide bool) bool {
 
 // Create deploys a new contract.
 func (tvm *TVM) Create(caller tcommon.Address, code []byte, energy uint64, value int64) ([]byte, tcommon.Address, uint64, error) {
-	if tvm.Depth > maxCallDepth {
+	if tvm.atMaxCallDepth() {
 		return nil, tcommon.Address{}, energy, ErrDepthExceeded
 	}
 	// Match java-tron Program.createContractImpl: check senderBalance < endowment
@@ -894,7 +902,7 @@ func (tvm *TVM) Create(caller tcommon.Address, code []byte, energy uint64, value
 }
 
 func (tvm *TVM) createWithVersion(caller tcommon.Address, code []byte, energy uint64, value int64, version int32) ([]byte, tcommon.Address, uint64, error) {
-	if tvm.Depth > maxCallDepth {
+	if tvm.atMaxCallDepth() {
 		return nil, tcommon.Address{}, energy, ErrDepthExceeded
 	}
 	if value > 0 && tvm.StateDB.GetBalance(caller) < value {
@@ -1024,9 +1032,10 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 			})
 		}()
 	}
+	var legacyCompleted bool
 	snap := tvm.StateDB.Snapshot()
 	if !tvm.cfg.OptimizeStorage {
-		defer tvm.enterLegacyStorageFrame(snap, &outErr)()
+		defer tvm.enterLegacyStorageFrame(snap, &outErr, &legacyCompleted)()
 	}
 	logSnap := tvm.LogSnapshot()
 	internalTxSnap := tvm.InternalTransactionSnapshot()
@@ -1041,7 +1050,41 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 		tvm.StateDB.RevertToSnapshot(snap)
 		return nil, tcommon.Address{}, energy, ErrInsufficientBalance
 	}
-	if tvm.StateDB.AccountExists(contractAddr) && tvm.StateDB.IsContract(contractAddr) {
+	var contractAlreadyExists bool
+	if internal {
+		// Mirror java-tron Program.createContractImpl (Program.java:894-900, 1961-1963):
+		// pre-Constantinople collides on ANY existing account (existingAccount != null);
+		// post-Constantinople checks contract metadata (deposit.getContract != null).
+		contractAlreadyExists = tvm.StateDB.AccountExists(contractAddr)
+		if tvm.cfg.Constantinople {
+			contractAlreadyExists = contractAlreadyExists && tvm.StateDB.IsContract(contractAddr)
+		}
+		// Program.createContractImpl runs VMUtils.validateForSmartContract on endowment > 0
+		// BEFORE checking contractAlreadyExists (Program.java:935-945), throwing an uncaught
+		// BytecodeExecutionException on self-transfer or int64 recipient balance overflow.
+		if value > 0 {
+			priorTargetBal := int64(0)
+			if tvm.cfg.Constantinople {
+				priorTargetBal = tvm.StateDB.GetBalance(contractAddr)
+			}
+			if caller == contractAddr || priorTargetBal > math.MaxInt64-value {
+				tvm.RevertLogs(logSnap)
+				tvm.StateDB.RevertToSnapshot(snap)
+				return nil, tcommon.Address{}, 0, ErrValidateForSmartContract
+			}
+		}
+	} else {
+		contractAlreadyExists = tvm.StateDB.AccountExists(contractAddr) && tvm.StateDB.IsContract(contractAddr)
+		if value > 0 && (caller == contractAddr || tvm.StateDB.GetBalance(contractAddr) > math.MaxInt64-value) {
+			tvm.RevertLogs(logSnap)
+			tvm.StateDB.RevertToSnapshot(snap)
+			if !tvm.cfg.Constantinople {
+				return nil, tcommon.Address{}, 0, ErrValidateForSmartContract
+			}
+			return nil, tcommon.Address{}, energy, ErrTransferFailed
+		}
+	}
+	if contractAlreadyExists {
 		if internal {
 			tvm.addInternalTransaction(caller, contractAddr, value, code, "create", 0, 0)
 			tvm.rejectInternalTransactionsFrom(internalTxSnap)
@@ -1106,6 +1149,12 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 	// post-call CPU deadline check when initcode is non-empty.
 	if !internal || len(code) > 0 {
 		ret, err = tvm.runContract(contract)
+		if internal && (errors.Is(err, ErrValidateForSmartContract) || errors.Is(err, ErrLegacyCreateEmptyCode)) {
+			// VM.play inside this child constructor caught the exception and set
+			// createResult.exception; normalize it so only this constructor aborts
+			// and any enclosing parent CREATE/CREATE2 pushes 0 and continues.
+			err = errExecutionFailed
+		}
 		if internal && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
 			opName := "create"
 			if isCreate2 {
@@ -1132,7 +1181,18 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 		err = ErrInvalidCode
 	}
 
+	invalidDeploymentHashes := !internal && tvm.cfg.Constantinople && tvm.cfg.ValidateDeploymentHashes &&
+		(len(contractMeta.GetCodeHash()) > 0 || len(contractMeta.GetTrxHash()) > 0)
+
 	if err != nil {
+		// Mirror VMActuator.java:207-231, 279-286: on non-REVERT, non-fatal top-level
+		// constructor exceptions, HReturn is empty (saveCodeEnergy == 0 <= energyLeft),
+		// so Java still enters checkContractHashFields and overrides the exception with
+		// OutOfTimeException (burning 100% energy and burning EnergyFee).
+		if invalidDeploymentHashes && err != ErrExecutionReverted && !isFatalVMError(err) &&
+			!errors.Is(err, ErrTraceTimeout) && !errors.Is(err, ErrUnreproducibleJavaHashMapOrder) {
+			err = deploymentHashTimeout
+		}
 		tvm.unwindFrameFailure(err, logSnap, internalTxSnap, internalTx != nil, penaltySnap)
 		tvm.restoreNewContractMark(contractAddr, wasNew)
 		tvm.StateDB.RevertToSnapshot(snap)
@@ -1161,8 +1221,6 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 	}
 
 	depositCost := uint64(len(ret)) * EnergyCodeDeposit
-	invalidDeploymentHashes := !internal && tvm.cfg.Constantinople && tvm.cfg.ValidateDeploymentHashes &&
-		(len(contractMeta.GetCodeHash()) > 0 || len(contractMeta.GetTrxHash()) > 0)
 	// Java records invalid code first, then still checks the hash fields when
 	// the constructor can pay the code-deposit energy.
 	if len(ret) != 0 && tvm.cfg.London && ret[0] == 0xEF &&
@@ -1174,11 +1232,19 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 		return ret, tcommon.Address{}, 0, ErrInvalidCode
 	}
 
+	preDepositLeft := contract.Energy
 	if !contract.UseEnergy(depositCost) {
 		tvm.rejectInternalTransactionsFrom(internalTxSnap)
 		tvm.restoreNewContractMark(contractAddr, wasNew)
 		tvm.RevertLogs(logSnap)
 		tvm.StateDB.RevertToSnapshot(snap)
+		if !internal {
+			return ret, tcommon.Address{}, 0, codeDepositOutOfEnergyError{
+				invokeLimit: energy,
+				opEnergy:    depositCost,
+				usedEnergy:  energy - preDepositLeft,
+			}
+		}
 		return nil, tcommon.Address{}, 0, ErrOutOfEnergy
 	}
 	tvm.addRawEnergyUsage(depositCost)
@@ -1200,6 +1266,7 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 			}
 		}
 	}
+	legacyCompleted = true
 	return ret, contractAddr, contract.Energy, nil
 }
 
@@ -1297,6 +1364,10 @@ func (tvm *TVM) readCodeForCall(addr tcommon.Address) ([]byte, tcommon.Hash) {
 
 // Call executes a contract call.
 func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, value int64) (data []byte, leftover uint64, outErr error) {
+	return tvm.call(caller, addr, input, energy, value, true)
+}
+
+func (tvm *TVM) call(caller, addr tcommon.Address, input []byte, energy uint64, value int64, allowPrecompile bool) (data []byte, leftover uint64, outErr error) {
 	if tracer := tvm.cfg.Tracer; tracer != nil {
 		tvm.captureFrameStart(tracer, CALL, caller, addr, false, input, energy, value)
 		defer func() { tvm.captureFrameEnd(tracer, data, energy-leftover, outErr) }()
@@ -1323,18 +1394,22 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 			})
 		}()
 	}
-	if tvm.Depth > maxCallDepth {
+	if tvm.atMaxCallDepth() {
 		return nil, energy, ErrDepthExceeded
 	}
 
+	var legacyCompleted bool
 	snap := tvm.StateDB.Snapshot()
 	if !tvm.cfg.OptimizeStorage {
-		defer tvm.enterLegacyStorageFrame(snap, &outErr)()
+		defer tvm.enterLegacyStorageFrame(snap, &outErr, &legacyCompleted)()
 	}
 	logSnap := tvm.LogSnapshot()
 	internalTxSnap := tvm.InternalTransactionSnapshot()
 
-	p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash)
+	var p PrecompiledContract
+	if allowPrecompile {
+		p = getPrecompile(addr, tvm.cfg, tvm.GenesisHash)
+	}
 	callTracePrecompile = p != nil
 	if value > 0 {
 		if tvm.StateDB.GetBalance(caller) < value {
@@ -1371,6 +1446,7 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 			return ret, 0, errPrecompileFailure
 		}
 		remaining := energy - energyUsed
+		legacyCompleted = true
 		return ret, remaining, nil
 	}
 
@@ -1383,6 +1459,7 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 	}
 	code, codeHash := tvm.readCodeForCall(addr)
 	if len(code) == 0 {
+		legacyCompleted = true
 		return nil, energy, nil
 	}
 
@@ -1434,11 +1511,16 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 		}
 		return nil, 0, childCallFailure(err)
 	}
+	legacyCompleted = true
 	return ret, contract.Energy, nil
 }
 
 // CallToken executes a contract call with a TRC-10 token transfer.
 func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uint64, value int64, tokenID int64, tokenValue int64) (data []byte, leftover uint64, outErr error) {
+	return tvm.callToken(caller, addr, input, energy, value, tokenID, tokenValue, true)
+}
+
+func (tvm *TVM) callToken(caller, addr tcommon.Address, input []byte, energy uint64, value int64, tokenID int64, tokenValue int64, allowPrecompile bool) (data []byte, leftover uint64, outErr error) {
 	if tracer := tvm.cfg.Tracer; tracer != nil {
 		tvm.captureFrameStart(tracer, CALLTOKEN, caller, addr, false, input, energy, value)
 		defer func() { tvm.captureFrameEnd(tracer, data, energy-leftover, outErr) }()
@@ -1465,18 +1547,22 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 			})
 		}()
 	}
-	if tvm.Depth > maxCallDepth {
+	if tvm.atMaxCallDepth() {
 		return nil, energy, ErrDepthExceeded
 	}
 
+	var legacyCompleted bool
 	snap := tvm.StateDB.Snapshot()
 	if !tvm.cfg.OptimizeStorage {
-		defer tvm.enterLegacyStorageFrame(snap, &outErr)()
+		defer tvm.enterLegacyStorageFrame(snap, &outErr, &legacyCompleted)()
 	}
 	logSnap := tvm.LogSnapshot()
 	internalTxSnap := tvm.InternalTransactionSnapshot()
 
-	p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash)
+	var p PrecompiledContract
+	if allowPrecompile {
+		p = getPrecompile(addr, tvm.cfg, tvm.GenesisHash)
+	}
 	isPrecompile := p != nil
 	callTracePrecompile = isPrecompile
 	if value > 0 {
@@ -1552,9 +1638,12 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 				reason: "Validate InternalTransfer error, no ToAccount. And not allowed to create account in smart contract.",
 			}
 		}
-		if !isPrecompile && tvm.StateDB.GetTRC10Balance(addr, tokenID) > math.MaxInt64-tokenValue {
+		if tvm.StateDB.GetTRC10Balance(addr, tokenID) > math.MaxInt64-tokenValue {
 			tvm.RevertLogs(logSnap)
 			tvm.StateDB.RevertToSnapshot(snap)
+			if isPrecompile {
+				return nil, 0, ErrPrecompileTransferFailure
+			}
 			if !tvm.cfg.Constantinople {
 				return nil, 0, ErrValidateForSmartContract
 			}
@@ -1581,6 +1670,7 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 			return ret, 0, errPrecompileFailure
 		}
 		remaining := energy - energyUsed
+		legacyCompleted = true
 		return ret, remaining, nil
 	}
 
@@ -1601,6 +1691,7 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 	}
 	code, codeHash := tvm.readCodeForCall(addr)
 	if len(code) == 0 {
+		legacyCompleted = true
 		return nil, energy, nil
 	}
 
@@ -1660,11 +1751,16 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 		}
 		return nil, 0, childCallFailure(err)
 	}
+	legacyCompleted = true
 	return ret, contract.Energy, nil
 }
 
 // StaticCall executes a call without state modifications.
 func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy uint64) (data []byte, leftover uint64, outErr error) {
+	return tvm.staticCall(caller, addr, input, energy, true)
+}
+
+func (tvm *TVM) staticCall(caller, addr tcommon.Address, input []byte, energy uint64, allowPrecompile bool) (data []byte, leftover uint64, outErr error) {
 	if tracer := tvm.cfg.Tracer; tracer != nil {
 		tvm.captureFrameStart(tracer, STATICCALL, caller, addr, false, input, energy, 0)
 		defer func() { tvm.captureFrameEnd(tracer, data, energy-leftover, outErr) }()
@@ -1691,15 +1787,16 @@ func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy ui
 			})
 		}()
 	}
-	if tvm.Depth > maxCallDepth {
+	if tvm.atMaxCallDepth() {
 		return nil, energy, ErrDepthExceeded
 	}
 	// readOnly blocks mutating opcodes, but interpreter bookkeeping still
 	// updates ContractState for dynamic energy. Like Java's child Repository,
 	// discard those writes (including successful descendants) on frame failure.
+	var legacyCompleted bool
 	snap := tvm.StateDB.Snapshot()
 	if !tvm.cfg.OptimizeStorage {
-		defer tvm.enterLegacyStorageFrame(snap, &outErr)()
+		defer tvm.enterLegacyStorageFrame(snap, &outErr, &legacyCompleted)()
 	}
 	logSnap := tvm.LogSnapshot()
 	defer func() {
@@ -1711,7 +1808,11 @@ func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy ui
 		}
 	}()
 
-	if p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash); p != nil {
+	var p PrecompiledContract
+	if allowPrecompile {
+		p = getPrecompile(addr, tvm.cfg, tvm.GenesisHash)
+	}
+	if p != nil {
 		callTracePrecompile = true
 		ret, energyUsed, success, err := runPrecompile(tvm, STATICCALL, p, caller, addr, input, energy)
 		if err != nil {
@@ -1721,6 +1822,7 @@ func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy ui
 			return ret, 0, errPrecompileFailure
 		}
 		remaining := energy - energyUsed
+		legacyCompleted = true
 		return ret, remaining, nil
 	}
 
@@ -1734,6 +1836,7 @@ func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy ui
 	}
 	code, codeHash := tvm.readCodeForCall(addr)
 	if len(code) == 0 {
+		legacyCompleted = true
 		return nil, energy, nil
 	}
 
@@ -1783,6 +1886,9 @@ func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy ui
 	if err == ErrExecutionReverted {
 		tvm.rejectInternalTransactionsFrom(internalTxSnap)
 	}
+	if err == nil {
+		legacyCompleted = true
+	}
 	return ret, contract.Energy, err
 }
 
@@ -1791,16 +1897,16 @@ func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy ui
 // DELEGATECALL uses the parent caller plus the current contract context,
 // while CALLCODE uses the current contract for both.
 func (tvm *TVM) DelegateCall(caller, context, addr tcommon.Address, input []byte, energy uint64, value int64, internalValue int64) (data []byte, leftover uint64, outErr error) {
-	return tvm.delegateCall(DELEGATECALL, caller, context, addr, input, energy, value, internalValue)
+	return tvm.delegateCall(DELEGATECALL, caller, context, addr, input, energy, value, internalValue, true)
 }
 
 // CallCode executes code at addr in caller's storage/address context (CALLCODE
 // opcode semantics), forwarding CALLCODE as the observed precompile opcode.
 func (tvm *TVM) CallCode(caller, context, addr tcommon.Address, input []byte, energy uint64, value int64, internalValue int64) (data []byte, leftover uint64, outErr error) {
-	return tvm.delegateCall(CALLCODE, caller, context, addr, input, energy, value, internalValue)
+	return tvm.delegateCall(CALLCODE, caller, context, addr, input, energy, value, internalValue, true)
 }
 
-func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, input []byte, energy uint64, value int64, internalValue int64) (data []byte, leftover uint64, outErr error) {
+func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, input []byte, energy uint64, value int64, internalValue int64, allowPrecompile bool) (data []byte, leftover uint64, outErr error) {
 	if tracer := tvm.cfg.Tracer; tracer != nil {
 		tvm.captureFrameStart(tracer, op, context, addr, false, input, energy, internalValue)
 		defer func() { tvm.captureFrameEnd(tracer, data, energy-leftover, outErr) }()
@@ -1827,7 +1933,7 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 			})
 		}()
 	}
-	if tvm.Depth > maxCallDepth {
+	if tvm.atMaxCallDepth() {
 		return nil, energy, ErrDepthExceeded
 	}
 	// internalValue is the message endowment: CALLCODE supplies its value,
@@ -1843,13 +1949,18 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 	// DELEGATECALL and CALLCODE and commits it only on success. In particular,
 	// a caller may catch the failure and finish SUCCESS after the delegate has
 	// already made successful nested calls and emitted logs.
+	var legacyCompleted bool
 	snap := tvm.StateDB.Snapshot()
 	if !tvm.cfg.OptimizeStorage {
-		defer tvm.enterLegacyStorageFrame(snap, &outErr)()
+		defer tvm.enterLegacyStorageFrame(snap, &outErr, &legacyCompleted)()
 	}
 	logSnap := tvm.LogSnapshot()
 
-	if p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash); p != nil {
+	var p PrecompiledContract
+	if allowPrecompile {
+		p = getPrecompile(addr, tvm.cfg, tvm.GenesisHash)
+	}
+	if p != nil {
 		callTracePrecompile = true
 		ret, energyUsed, success, err := runPrecompile(tvm, op, p, caller, addr, input, energy)
 		if err != nil {
@@ -1863,6 +1974,7 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 			return ret, 0, errPrecompileFailure
 		}
 		remaining := energy - energyUsed
+		legacyCompleted = true
 		return ret, remaining, nil
 	}
 
@@ -1876,6 +1988,7 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 	}
 	code, codeHash := tvm.readCodeForCall(addr)
 	if len(code) == 0 {
+		legacyCompleted = true
 		return nil, energy, nil
 	}
 
@@ -1926,10 +2039,16 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 			return ret, contract.Energy, err
 		}
 		if tvm.Depth == 0 {
+			var prt *PostRevertTimeoutError
+			var ptot *postTerminalOutOfTimeError
+			if errors.As(err, &prt) || errors.As(err, &ptot) {
+				return ret, 0, err
+			}
 			return nil, 0, err
 		}
 		return nil, 0, childCallFailure(err)
 	}
+	legacyCompleted = true
 	return ret, contract.Energy, err
 }
 
@@ -1949,17 +2068,23 @@ func (tvm *TVM) unwindFrameFailure(err error, logSnap, internalTxSnap int, hadOw
 	tvm.rejectInternalTransactionsFrom(internalTxSnap)
 	switch {
 	case err == ErrJVMStackOverflow:
-		if tvm.Depth > 0 && hadOwnInternalTx && len(tvm.InternalTransactions) > internalTxSnap+1 {
-			tvm.InternalTransactions = tvm.InternalTransactions[:internalTxSnap+1]
-		}
 		if tvm.Depth > 0 {
+			tvm.EnergyPenaltyTotal = penaltySnap
+			if hadOwnInternalTx && len(tvm.InternalTransactions) > internalTxSnap+1 {
+				tvm.InternalTransactions = tvm.InternalTransactions[:internalTxSnap+1]
+			}
+			tvm.RevertLogs(logSnap)
+		} else if tvm.cfg.Osaka {
 			tvm.RevertLogs(logSnap)
 		}
 	case errors.Is(err, ErrAlreadyTimeOut):
 		// Mirror java-tron Program.java:1049-1064, 1275-1315: an escaping
 		// OutOfTimeException skips parent result.merge(childResult), discarding
 		// unmerged child penalties, child internal transactions (preserving
-		// this frame's own internal transaction), and child logs.
+		// this frame's own internal transaction), and child logs. At Depth == 0,
+		// VMActuator.clearExceptionResult clears logs only when Osaka is active
+		// (except deploymentHashTimeout, which runs before any code deposit on a
+		// reverted constructor snapshot).
 		if tvm.Depth > 0 {
 			tvm.EnergyPenaltyTotal = penaltySnap
 			keep := internalTxSnap
@@ -1970,7 +2095,7 @@ func (tvm *TVM) unwindFrameFailure(err error, logSnap, internalTxSnap int, hadOw
 				tvm.InternalTransactions = tvm.InternalTransactions[:keep]
 			}
 			tvm.RevertLogs(logSnap)
-		} else {
+		} else if tvm.cfg.Osaka || err == deploymentHashTimeout {
 			tvm.RevertLogs(logSnap)
 		}
 	case errors.Is(err, ErrPrecompileJVMOOM):

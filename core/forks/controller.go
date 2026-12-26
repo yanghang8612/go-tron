@@ -16,10 +16,10 @@ import (
 // rooted SystemForkVote domain; the rawdb-backed constructor remains for tests
 // and compatibility readers that do not have a StateDB handle.
 //
-// The block pipeline feeds it via UpdateJava; Update remains a low-level
-// bitmap helper used by focused tests. Reader paths query via Pass. IsActive
-// composes Pass with a DP soft-flag check —
-// see IsActive below.
+// The block pipeline feeds it via UpdateJavaAtBlock; Update remains a low-level
+// bitmap helper used by focused tests. Reader paths query via Pass / PassAtBlock.
+// Runtime governance switches are read directly from DynamicProperties via
+// forks.IsActive rather than through ForkController.
 //
 // Not thread-safe for concurrent Update — the block-processing pipeline is
 // serial. Reads (Pass) are protected by a mutex because audit-loop callers
@@ -258,32 +258,6 @@ func (fc *ForkController) PassAtBlock(version int32, blockNum int64, latestBlock
 	return fc.passLocked(version, blockNum, true, latestBlockTime, maintenanceIntervalMs)
 }
 
-// IsActive answers the "feature is on" question for a governance AllowFlag.
-// Two checks: the DP soft flag (allow_X) must be nonzero AND — if the
-// flag has a required version — that version must have passed the
-// hardForkTime + rate quorum gate.
-//
-// This is the call the actuator / VM path should make going forward.
-// During Task 5 migration, existing forks.IsActive(flag, blockNum, dp)
-// sites are moved to fc.IsActive(flag, dp, latestBlockTime).
-func (fc *ForkController) IsActive(flag AllowFlag, dp *state.DynamicProperties, latestBlockTime int64) bool {
-	if dp == nil {
-		return false
-	}
-	key, ok := dynKey[flag]
-	if !ok {
-		return false
-	}
-	if v, _ := dp.Get(key); v == 0 {
-		return false
-	}
-	req, hasVersionGate := RequiredVersion(flag)
-	if !hasVersionGate {
-		return true
-	}
-	return fc.Pass(req, latestBlockTime, dp.MaintenanceTimeInterval())
-}
-
 // Stats returns the raw bitmap for a version, primarily for tests and
 // diagnostic endpoints. Nil means no update has touched this version yet.
 func (fc *ForkController) Stats(version int32) []byte {
@@ -344,9 +318,10 @@ func passFromStats(stats []byte, vp VersionParam, latestBlockTime, maintenanceIn
 		return false
 	}
 	if vp.Value <= Version4_0 {
-		// Legacy: every slot must have voted upgrade. Matches java-tron's
-		// ForkController.check(). ENERGY_LIMIT (version 5) uses a block-number
-		// gate in java-tron; go-tron doesn't implement that legacy branch.
+		// Legacy: every slot must have voted upgrade, matching java-tron's
+		// ForkController.check(). VersionEnergyLimit (5) is handled via its
+		// block-height threshold in ForkController.PassAtBlock / passLocked
+		// when SetEnergyLimitForkBlockNum is configured.
 		for _, b := range stats {
 			if b != VoteUpgrade {
 				return false

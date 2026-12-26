@@ -159,8 +159,13 @@ func (m *Memory) Data() []byte {
 	return m.store
 }
 
-// resize grows memory to at least size bytes (never shrinks).
+// resize grows memory to at least size bytes, rounded up to a 32-byte word
+// boundary matching java-tron Memory.extend(softSize = ceil(newSize/32)*32).
 func (m *Memory) resize(size uint64) {
+	if size == 0 {
+		return
+	}
+	size = toWordSize(size) * 32
 	if uint64(len(m.store)) >= size {
 		return
 	}

@@ -152,6 +152,12 @@ func viDifferenceRewardWithCurrentCycle(store SnapshotReader, votes []VoteEntry,
 // skipped). The whole-segment delta is floored ONCE per witness, matching java's
 // single divide and signum guard.
 func oldRewardSumOpt(store SnapshotReader, votes []VoteEntry, begin, end, currentCycle int64) int64 {
+	if begin < 1 {
+		begin = 1
+	}
+	if begin >= end {
+		return 0
+	}
 	var reward int64
 	provider, hasCache := store.(oldRewardVISumProvider)
 	numScratch := new(big.Int)
@@ -169,11 +175,11 @@ func oldRewardSumOpt(store SnapshotReader, votes []VoteEntry, begin, end, curren
 			witnessBytes := v.Witness.Bytes()
 			for cycle := begin; cycle < end; cycle++ {
 				totalReward := store.ReadCycleReward(cycle, witnessBytes)
-				if totalReward == 0 {
+				if totalReward <= 0 {
 					continue
 				}
 				totalVote := store.ReadCycleVote(cycle, witnessBytes)
-				if totalVote == 0 {
+				if totalVote == 0 || totalVote == rawdb.RewardRemark || totalVote < 0 {
 					continue
 				}
 				numScratch.SetInt64(totalReward)

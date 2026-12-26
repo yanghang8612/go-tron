@@ -8,6 +8,7 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/types"
+	"github.com/tronprotocol/go-tron/crypto/pq"
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -222,7 +223,9 @@ const delegateCostBaseSize = 275
 // estimates the bandwidth bytes consumed by a DelegateResourceContract transaction
 // for delegating balance, which Wallet.calcCanDelegatedBandWidthMaxSize adds to the
 // account's recovered bandwidth usage before converting to frozen balance.
-func EstimateConsumeBandWidthSize(dp *state.DynamicProperties, balance int64) int64 {
+// On Nile PQ1, when a supported post-quantum signature scheme is specified, replaces
+// the 67B ECDSA signature wire overhead with the PQ scheme's wire upper bound.
+func EstimateConsumeBandWidthSize(dp *state.DynamicProperties, balance int64, pqScheme ...corepb.PQScheme) int64 {
 	c1 := &contractpb.DelegateResourceContract{
 		Lock:    true,
 		Balance: balance,
@@ -238,13 +241,20 @@ func EstimateConsumeBandWidthSize(dp *state.DynamicProperties, balance int64) in
 	if addSize < 0 {
 		addSize = 0
 	}
-	return delegateCostBaseSize + addSize
+	baseSize := int64(delegateCostBaseSize)
+	if len(pqScheme) > 0 && pqScheme[0] != 0 && dp != nil && dp.AllowPQSignatures() {
+		if wireSize, ok := pq.AuthSigWireSizeUpperBound(pqScheme[0]); ok {
+			// Replace the 67-byte ECDSA signature field (tag + len(65) + 65B) with PQ wire size.
+			baseSize = baseSize - 67 + int64(wireSize)
+		}
+	}
+	return baseSize + addSize
 }
 
 // CalcCanDelegatedMaxSize mirrors java-tron Wallet.getCanDelegatedMaxSize
 // (calcCanDelegatedBandWidthMaxSize / calcCanDelegatedEnergyMaxSize) on live StateDB.
 // now must be the resource slot (HeadSlot(blockTimestamp, genesisTimestamp)), not milliseconds.
-func CalcCanDelegatedMaxSize(statedb *state.StateDB, dp *state.DynamicProperties, owner tcommon.Address, resource corepb.ResourceCode, now int64) int64 {
+func CalcCanDelegatedMaxSize(statedb *state.StateDB, dp *state.DynamicProperties, owner tcommon.Address, resource corepb.ResourceCode, now int64, pqScheme ...corepb.PQScheme) int64 {
 	acct := statedb.AccountDelegationResourceReference(owner, resource)
 	if acct == nil {
 		return 0
@@ -265,7 +275,7 @@ func CalcCanDelegatedMaxSize(statedb *state.StateDB, dp *state.DynamicProperties
 	var v1OwnFrozen, v1AcquiredFrozen, v2AcquiredFrozen, totalLimit, totalWeight int64
 	switch resource {
 	case corepb.ResourceCode_BANDWIDTH:
-		usage += EstimateConsumeBandWidthSize(dp, selfFrozen)
+		usage += EstimateConsumeBandWidthSize(dp, selfFrozen, pqScheme...)
 		v1OwnFrozen = acct.TotalFrozenBandwidth()
 		v1AcquiredFrozen = acct.AcquiredDelegatedFrozenBandwidth()
 		v2AcquiredFrozen = acct.AcquiredDelegatedFrozenV2BalanceForBandwidth()
@@ -295,7 +305,7 @@ func CalcCanDelegatedMaxSize(statedb *state.StateDB, dp *state.DynamicProperties
 
 // CalcCanDelegatedMaxSizeFromAccount mirrors java-tron Wallet.getCanDelegatedMaxSize
 // from a reconstructed historical Account snapshot. now must be the resource slot.
-func CalcCanDelegatedMaxSizeFromAccount(acct *types.Account, dp *state.DynamicProperties, resource corepb.ResourceCode, now int64) int64 {
+func CalcCanDelegatedMaxSizeFromAccount(acct *types.Account, dp *state.DynamicProperties, resource corepb.ResourceCode, now int64, pqScheme ...corepb.PQScheme) int64 {
 	if acct == nil {
 		return 0
 	}
@@ -339,7 +349,7 @@ func CalcCanDelegatedMaxSizeFromAccount(acct *types.Account, dp *state.DynamicPr
 
 	usage, _, _ := computeResourceIncrease(rawWindow, optimized, usageRaw, 0, lastTime, now, harden, cancelAllV2)
 	if resource == corepb.ResourceCode_BANDWIDTH {
-		usage += EstimateConsumeBandWidthSize(dp, selfFrozen)
+		usage += EstimateConsumeBandWidthSize(dp, selfFrozen, pqScheme...)
 	}
 	usageAsFrozen := resourceUsageToFrozenBalance(usage, totalLimit, totalWeight)
 	v2Usage := usageAsFrozen - v1OwnFrozen - v1AcquiredFrozen - v2AcquiredFrozen

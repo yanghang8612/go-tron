@@ -138,6 +138,7 @@ var (
 	// Nile block 18,112,819. The message must stay byte-identical to java's
 	// resMessage.
 	ErrPrecompileTransferFailure = errors.New("transfer failure")
+	errBigIntOutOfLongRange      = errors.New("BigInteger out of long range")
 )
 
 // ErrValidateForSmartContract models the pre-Constantinople exception thrown
@@ -248,6 +249,21 @@ func (e outOfEnergyError) Is(target error) bool {
 	return target == ErrOutOfEnergy
 }
 
+type codeDepositOutOfEnergyError struct {
+	invokeLimit uint64
+	opEnergy    uint64
+	usedEnergy  uint64
+}
+
+func (e codeDepositOutOfEnergyError) Error() string {
+	return fmt.Sprintf("Not enough energy for 'save just created contract code' operation executing: curInvokeEnergyLimit[%d], curOpEnergy[%d], usedEnergy[%d]",
+		e.invokeLimit, e.opEnergy, e.usedEnergy)
+}
+
+func (e codeDepositOutOfEnergyError) Is(target error) bool {
+	return target == ErrOutOfEnergy
+}
+
 func (e invalidJumpError) Error() string {
 	return fmt.Sprintf("Operation with pc isn't 'JUMPDEST': PC[%d];", e.pc)
 }
@@ -309,6 +325,36 @@ func newStackOverflowError() error {
 	return stackOverflowError{}
 }
 
+// FatalStorageError wraps an unrecoverable host DB/decode error encountered
+// during TVM execution so nested CALL/CREATE frames and VMActuator fail closed
+// rather than converting storage corruption into a billable on-chain receipt.
+type FatalStorageError struct {
+	Err error
+}
+
+func (e FatalStorageError) Error() string {
+	if e.Err == nil {
+		return "fatal storage error"
+	}
+	return "fatal storage error: " + e.Err.Error()
+}
+
+func (e FatalStorageError) Unwrap() error {
+	return e.Err
+}
+
+func WrapFatalStorageError(err error) error {
+	if err == nil || IsFatalStorageError(err) {
+		return err
+	}
+	return FatalStorageError{Err: err}
+}
+
+func IsFatalStorageError(err error) bool {
+	var target FatalStorageError
+	return errors.As(err, &target)
+}
+
 // IsShieldedBackendUnavailableError reports whether err indicates that this
 // node lacks the Sapling librustzcash backend or its parameter files, so a
 // shielded precompile invocation must fail closed rather than returning a false
@@ -323,7 +369,8 @@ func isFatalVMError(err error) bool {
 	return errors.Is(err, ErrAlreadyTimeOut) ||
 		errors.Is(err, ErrJVMStackOverflow) ||
 		errors.Is(err, ErrPrecompileJVMOOM) ||
-		IsShieldedBackendUnavailableError(err)
+		IsShieldedBackendUnavailableError(err) ||
+		IsFatalStorageError(err)
 }
 
 // shouldPropagateCreateError identifies exceptions raised by java's CREATE
@@ -334,6 +381,7 @@ func shouldPropagateCreateError(err error) bool {
 	return isFatalVMError(err) ||
 		errors.Is(err, ErrTraceTimeout) ||
 		errors.Is(err, ErrLegacyCreateEmptyCode) ||
+		errors.Is(err, ErrValidateForSmartContract) ||
 		errors.Is(err, ErrUnreproducibleJavaHashMapOrder)
 }
 
@@ -356,7 +404,7 @@ func shouldPropagateCallError(err error) bool {
 }
 
 func childCallFailure(err error) error {
-	if isFatalVMError(err) || errors.Is(err, ErrTraceTimeout) {
+	if isFatalVMError(err) || errors.Is(err, ErrTraceTimeout) || errors.Is(err, ErrUnreproducibleJavaHashMapOrder) {
 		return err
 	}
 	return errExecutionFailed

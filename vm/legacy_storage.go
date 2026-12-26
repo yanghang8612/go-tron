@@ -379,7 +379,7 @@ func (s *legacyStorageState) rollbackTo(journalMark, touchedMark int) {
 	s.touchedStack = s.touchedStack[:touchedMark]
 }
 
-func (tvm *TVM) enterLegacyStorageFrame(snapshot int, outErr *error) func() {
+func (tvm *TVM) enterLegacyStorageFrame(snapshot int, outErr *error, completed ...*bool) func() {
 	s := tvm.legacyStorage
 	if s == nil {
 		s = tvm.legacyStoragePool
@@ -395,8 +395,9 @@ func (tvm *TVM) enterLegacyStorageFrame(snapshot int, outErr *error) func() {
 	touchedMark := len(s.touchedStack)
 
 	return func() {
+		frameOK := (len(completed) == 0 || (completed[0] != nil && *completed[0])) && *outErr == nil
 		if frameDepth > 1 {
-			if *outErr != nil {
+			if !frameOK {
 				s.rollbackTo(journalMark, touchedMark)
 			} else {
 				// Promote caches touched or created in this frame to parent depth.
@@ -423,7 +424,7 @@ func (tvm *TVM) enterLegacyStorageFrame(snapshot int, outErr *error) func() {
 		}
 
 		// Root frame exit: publish dirty rows on success, then recycle state.
-		if *outErr == nil && len(s.active) > 0 {
+		if frameOK && len(s.active) > 0 {
 			for _, cache := range s.active {
 				if len(cache.dirtySlots) == 0 {
 					continue

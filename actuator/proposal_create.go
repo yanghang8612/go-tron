@@ -5,9 +5,88 @@ import (
 
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 type ProposalCreateActuator struct{}
+
+func extractProposalWireParameterOrder(ctx *Context, params map[int64]int64) []int64 {
+	if len(params) <= 1 || ctx == nil || ctx.Tx == nil || ctx.Tx.Contract() == nil || ctx.Tx.Contract().Parameter == nil {
+		return nil
+	}
+	raw := ctx.Tx.Contract().Parameter.GetValue()
+	if len(raw) == 0 {
+		return nil
+	}
+	order := make([]int64, 0, len(params))
+	indexByKey := make(map[int64]int, len(params))
+	for len(raw) > 0 {
+		num, typ, n := protowire.ConsumeTag(raw)
+		if n < 0 {
+			return nil
+		}
+		raw = raw[n:]
+		if num == 2 && typ == protowire.BytesType {
+			entry, m := protowire.ConsumeBytes(raw)
+			if m < 0 {
+				return nil
+			}
+			raw = raw[m:]
+			var key int64
+			var hasKey bool
+			for len(entry) > 0 {
+				enum, etyp, en := protowire.ConsumeTag(entry)
+				if en < 0 {
+					break
+				}
+				entry = entry[en:]
+				if enum == 1 && etyp == protowire.VarintType {
+					v, vn := protowire.ConsumeVarint(entry)
+					if vn < 0 {
+						break
+					}
+					entry = entry[vn:]
+					key = int64(v)
+					hasKey = true
+					continue
+				}
+				vn := protowire.ConsumeFieldValue(enum, etyp, entry)
+				if vn < 0 {
+					break
+				}
+				entry = entry[vn:]
+			}
+			if hasKey {
+				if _, valid := params[key]; valid {
+					if _, seen := indexByKey[key]; !seen {
+						indexByKey[key] = len(order)
+						order = append(order, key)
+					}
+				}
+			}
+			continue
+		}
+		vn := protowire.ConsumeFieldValue(num, typ, raw)
+		if vn < 0 {
+			return nil
+		}
+		raw = raw[vn:]
+	}
+	if len(order) != len(params) {
+		return nil
+	}
+	strictlyAscending := true
+	for i := 1; i < len(order); i++ {
+		if order[i] <= order[i-1] {
+			strictlyAscending = false
+			break
+		}
+	}
+	if strictlyAscending {
+		return nil
+	}
+	return order
+}
 
 func (a *ProposalCreateActuator) getContract(ctx *Context) (*contractpb.ProposalCreateContract, error) {
 	return decodedContract[*contractpb.ProposalCreateContract](ctx, "ProposalCreateContract")
@@ -73,6 +152,7 @@ func (a *ProposalCreateActuator) Execute(ctx *Context) (*Result, error) {
 		ID:             proposalID,
 		Proposer:       ownerAddr,
 		Parameters:     c.Parameters,
+		ParameterOrder: extractProposalWireParameterOrder(ctx, c.Parameters),
 		CreateTime:     ctx.PrevBlockTime,
 		ExpirationTime: expirationTime,
 		State:          rawdb.ProposalStatePending,

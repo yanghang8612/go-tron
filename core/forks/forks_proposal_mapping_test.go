@@ -23,12 +23,21 @@ var activeProposalTypes = []int64{
 	70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
 	81, 82, 83, 87, 88, 89,
 	92, 94, 95, 96, 97, 98,
+	99, 100, 101, 102, 103, 104,
 	1000, 1001,
 }
 
 func TestProposalParamKey_AllActiveTypesMapped(t *testing.T) {
+	if len(activeProposalTypes) != 85 {
+		t.Fatalf("len(activeProposalTypes) = %d, want 85 (83 Mainnet v4.8.3 + 2 Nile PQ1)", len(activeProposalTypes))
+	}
 	dp := state.NewDynamicProperties()
+	seen := make(map[int64]bool, len(activeProposalTypes)+1)
 	for _, id := range activeProposalTypes {
+		if seen[id] {
+			t.Fatalf("duplicate ProposalType id=%d in activeProposalTypes", id)
+		}
+		seen[id] = true
 		key := forks.ProposalParamKey(id)
 		if key == "" {
 			t.Errorf("ProposalType id=%d: no go-tron key mapped", id)
@@ -37,6 +46,24 @@ func TestProposalParamKey_AllActiveTypesMapped(t *testing.T) {
 		if _, ok := dp.Get(key); !ok {
 			t.Errorf("ProposalType id=%d → %q: key missing from DynamicProperties defaults",
 				id, key)
+		}
+		// Verify ProposalCreationVersion consistency: Nile-only PQ IDs (1000/1001)
+		// must have no Mainnet creation version and a valid Nile creation version;
+		// all other version-gated proposals must resolve to a positive version on both networks.
+		mv, mok := forks.ProposalCreationVersion(id, false)
+		nv, nok := forks.ProposalCreationVersion(id, true)
+		if id == 1000 || id == 1001 {
+			if mok || !nok || nv != 37 {
+				t.Errorf("ProposalCreationVersion(%d) = mainnet(%d,%v) nile(%d,%v), want mainnet(0,false) nile(37,true)", id, mv, mok, nv, nok)
+			}
+		} else if mok != nok || (mok && (mv <= 0 || nv <= 0)) {
+			t.Errorf("ProposalCreationVersion(%d) inconsistent: mainnet(%d,%v) nile(%d,%v)", id, mv, mok, nv, nok)
+		}
+	}
+	seen[27] = true // historical Nile shielded activation exception
+	for id := int64(0); id <= 1005; id++ {
+		if !seen[id] && forks.ProposalParamKey(id) != "" {
+			t.Errorf("unexpected orphan ProposalParamKey(%d) = %q", id, forks.ProposalParamKey(id))
 		}
 	}
 }
@@ -68,14 +95,19 @@ func TestProposalParamKey_HistoricalNileShieldedActivationMapped(t *testing.T) {
 }
 
 // TestProposalParamKey_NewerProposalsMapped guards the recently-added
-// java-tron ProposalType entries (v4.8.x and Nile PQ1).
+// java-tron ProposalType entries (v4.8.2.x, v4.8.3, and Nile PQ1).
 func TestProposalParamKey_NewerProposalsMapped(t *testing.T) {
 	want := map[int64]string{
 		95:   "allow_tvm_prague",
+		96:   "allow_tvm_osaka",
 		97:   "allow_harden_resource_calculation",
 		98:   "allow_harden_exchange_calculation",
 		99:   "allow_optimize_tvm_storage",
+		100:  "allow_strict_ecdsa_validation",
+		101:  "close_exchange",
 		102:  "allow_optimize_tvm_storage_key",
+		103:  "allow_tvm_vote_power_optimization",
+		104:  "allow_tvm_resource_optimization",
 		1000: "allow_fn_dsa_512",
 		1001: "allow_ml_dsa_44",
 	}

@@ -2,7 +2,6 @@ package actuator
 
 import (
 	"errors"
-	"math"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -29,7 +28,11 @@ func (a *WithdrawBalanceActuator) Validate(ctx *Context) error {
 	if !ctx.State.AccountExists(ownerAddr) {
 		return errors.New("owner account does not exist")
 	}
-	if ctx.DB != nil && isGenesisWitness(ctx, ownerAddr) {
+	isGuard, err := isGenesisWitnessStrict(ctx, ownerAddr)
+	if err != nil {
+		return err
+	}
+	if isGuard {
 		return errors.New("guard representative is not allowed to withdraw balance")
 	}
 	lastWithdraw := ctx.State.GetLatestWithdrawTime(ownerAddr)
@@ -47,22 +50,29 @@ func (a *WithdrawBalanceActuator) Validate(ctx *Context) error {
 		queryReward(ctx.DB, ctx.State, ctx.DynProps, ownerAddr) <= 0 {
 		return errors.New("no allowance to withdraw")
 	}
-	if ctx.State.GetBalance(ownerAddr) > math.MaxInt64-ctx.State.GetAllowance(ownerAddr) {
+	if _, ok := checkedAddInt64(ctx.State.GetBalance(ownerAddr), ctx.State.GetAllowance(ownerAddr)); !ok {
 		return errors.New("integer overflow")
 	}
 	return nil
 }
 
-func isGenesisWitness(ctx *Context, owner common.Address) bool {
-	if ctx.State != nil {
-		return ctx.State.IsGenesisWitness(ctx.DB, owner)
+func isGenesisWitnessStrict(ctx *Context, owner common.Address) (bool, error) {
+	if ctx == nil || ctx.DB == nil {
+		return false, nil
 	}
-	for _, w := range rawdb.ReadGenesisWitnesses(ctx.DB) {
+	ws, ok, err := rawdb.ReadGenesisWitnessesStrict(ctx.DB)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
+	for _, w := range ws {
 		if w.Address == owner {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func (a *WithdrawBalanceActuator) Execute(ctx *Context) (*Result, error) {

@@ -2,7 +2,6 @@ package actuator
 
 import (
 	"errors"
-	"math"
 
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -30,17 +29,14 @@ func (a *WithdrawExpireUnfreezeActuator) Validate(ctx *Context) error {
 		return errors.New("owner account does not exist")
 	}
 	acc := ctx.State.GetAccount(ownerAddr)
-	hasExpired := false
-	for _, u := range acc.UnfrozenV2() {
-		if u.UnfreezeExpireTime <= ctx.PrevBlockTime {
-			hasExpired = true
-			break
-		}
+	expired, ok := checkedExpiredUnfreezeV2Amount(acc, ctx.PrevBlockTime)
+	if !ok {
+		return errors.New("integer overflow")
 	}
-	if !hasExpired {
-		return errors.New("no expired unfreeze entries")
+	if expired <= 0 {
+		return errors.New("no unFreeze balance to withdraw ")
 	}
-	if ctx.State.GetBalance(ownerAddr) > math.MaxInt64-expiredUnfreezeV2Amount(acc, ctx.PrevBlockTime) {
+	if _, ok := checkedAddInt64(ctx.State.GetBalance(ownerAddr), expired); !ok {
 		return errors.New("integer overflow")
 	}
 	return nil
@@ -60,14 +56,25 @@ func (a *WithdrawExpireUnfreezeActuator) Execute(ctx *Context) (*Result, error) 
 	return &Result{Fee: 0, WithdrawExpireAmount: withdrawn, ContractRet: 1}, nil
 }
 
-func expiredUnfreezeV2Amount(acc interface {
+func checkedExpiredUnfreezeV2Amount(acc interface {
 	UnfrozenV2() []*corepb.Account_UnFreezeV2
-}, now int64) int64 {
+}, now int64) (int64, bool) {
 	var total int64
 	for _, u := range acc.UnfrozenV2() {
 		if u.UnfreezeExpireTime <= now {
-			total += u.UnfreezeAmount
+			sum, ok := checkedAddInt64(total, u.UnfreezeAmount)
+			if !ok {
+				return 0, false
+			}
+			total = sum
 		}
 	}
+	return total, true
+}
+
+func expiredUnfreezeV2Amount(acc interface {
+	UnfrozenV2() []*corepb.Account_UnFreezeV2
+}, now int64) int64 {
+	total, _ := checkedExpiredUnfreezeV2Amount(acc, now)
 	return total
 }

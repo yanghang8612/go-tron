@@ -99,10 +99,15 @@ type TVMConfig struct {
 	// pays a single nil check per opcode.
 	Tracer Tracer
 
-	// TraceDeadline, when non-zero alongside a non-nil Tracer, aborts traced
-	// execution with ErrTraceTimeout once wall-clock time passes this instant.
-	// Ignored completely when Tracer is nil so consensus execution is unaffected.
+	// TraceDeadline, when non-zero alongside a non-nil Tracer or IsConstantCall,
+	// aborts read-only RPC/traced execution with ErrTraceTimeout once wall-clock
+	// time passes this instant. Never set on canonical block execution.
 	TraceDeadline time.Time
+
+	// CancelCh, when non-nil on read-only RPC/traced simulations, is polled
+	// periodically by the interpreter to abort promptly with ErrTraceTimeout on
+	// client disconnect, HTTP/gRPC deadline expiry, or node shutdown.
+	CancelCh <-chan struct{}
 
 	// TraceBlockOverrides, when non-nil alongside a non-nil Tracer, overrides
 	// DIFFICULTY/PREVRANDAO, GASLIMIT, and BLOCKHASH during read-only

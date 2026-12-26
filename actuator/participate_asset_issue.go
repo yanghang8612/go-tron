@@ -18,9 +18,6 @@ func (a *ParticipateAssetIssueActuator) getContract(ctx *Context) (*contractpb.P
 }
 
 func (a *ParticipateAssetIssueActuator) Validate(ctx *Context) error {
-	if ctx.DB == nil {
-		return errors.New("DB not available")
-	}
 	c, err := a.getContract(ctx)
 	if err != nil {
 		return err

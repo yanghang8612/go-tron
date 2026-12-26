@@ -9,16 +9,22 @@ import (
 	"github.com/tronprotocol/go-tron/vm"
 )
 
+// DefaultMaxStructLogMemoryBytes bounds cumulative per-step EVM memory cloning
+// in a single StructLogger trace when MaxMemoryBytes is left unset (0),
+// preventing unauthenticated 40+ GiB OOM amplification under 500M trace caps.
+const DefaultMaxStructLogMemoryBytes = 64 << 20
+
 // LogConfig are the struct-logger toggles, mirroring the struct-log fields of
 // geth's debug TraceConfig (logger.Config). The zero value captures stack,
-// memory and storage with return data off and no limit, matching geth's
-// defaults for the disable* flags.
+// memory and storage with return data off and no step limit, matching geth's
+// defaults for the disable* flags while bounding cumulative cloned memory.
 type LogConfig struct {
 	DisableStack     bool
 	DisableMemory    bool
 	DisableStorage   bool
 	EnableReturnData bool
 	Limit            int
+	MaxMemoryBytes   int
 }
 
 // StructLog is a single captured opcode step (pre-rendering form).
@@ -52,12 +58,15 @@ func newEmptyStorageSnapshot() *storageSnapshot {
 // EIP-3155 opcode stream and renders the geth debug_trace* default result
 // {gas, failed, returnValue, structLogs}. Energy fills the gas/gasCost slots.
 type StructLogger struct {
-	cfg     LogConfig
-	logs    []StructLog
-	storage map[tcommon.Address]*storageSnapshot
-	output  []byte
-	err     error
-	usedGas uint64
+	cfg              LogConfig
+	logs             []StructLog
+	storage          map[tcommon.Address]*storageSnapshot
+	storageStack     []map[tcommon.Address]*storageSnapshot
+	memoryBytesSaved int
+	output           []byte
+	err              error
+	usedGas          uint64
+	captured         bool
 }
 
 var (
@@ -92,10 +101,17 @@ func (l *StructLogger) PreStackWords(op vm.OpCode) int {
 // CaptureStart records the outermost frame entry. The struct logger needs no
 // per-frame state; it derives the result from the opcode stream and CaptureEnd.
 func (l *StructLogger) CaptureStart(from, to tcommon.Address, create bool, input []byte, energy uint64, value int64) {
+	l.captured = true
+}
+
+// Captured reports whether TVM execution ever entered CaptureStart/CaptureEnd.
+func (l *StructLogger) Captured() bool {
+	return l != nil && l.captured
 }
 
 // CaptureEnd records the outermost frame's output, energy used and error.
 func (l *StructLogger) CaptureEnd(output []byte, energyUsed uint64, err error) {
+	l.captured = true
 	l.output = output
 	l.usedGas = energyUsed
 	if err != nil {
@@ -104,9 +120,28 @@ func (l *StructLogger) CaptureEnd(output []byte, energyUsed uint64, err error) {
 }
 
 func (l *StructLogger) CaptureEnter(typ vm.OpCode, from, to tcommon.Address, input []byte, energy uint64, value int64) {
+	if l.cfg.DisableStorage {
+		return
+	}
+	saved := make(map[tcommon.Address]*storageSnapshot, len(l.storage))
+	for k, v := range l.storage {
+		saved[k] = v
+	}
+	l.storageStack = append(l.storageStack, saved)
 }
 
-func (l *StructLogger) CaptureExit(output []byte, energyUsed uint64, err error) {}
+func (l *StructLogger) CaptureExit(output []byte, energyUsed uint64, err error) {
+	if l.cfg.DisableStorage || len(l.storageStack) == 0 {
+		return
+	}
+	top := len(l.storageStack) - 1
+	saved := l.storageStack[top]
+	l.storageStack[top] = nil
+	l.storageStack = l.storageStack[:top]
+	if err != nil {
+		l.storage = saved
+	}
+}
 
 func (l *StructLogger) snapshotStorage(contractAddr tcommon.Address, op vm.OpCode, stack *vm.Stack, scope *vm.ScopeContext, err error) *storageSnapshot {
 	snap := l.storage[contractAddr]
@@ -123,7 +158,7 @@ func (l *StructLogger) snapshotStorage(contractAddr tcommon.Address, op vm.OpCod
 	hasUpdate := false
 	switch op {
 	case vm.SLOAD:
-		if n >= 1 {
+		if err == nil && n >= 1 {
 			key = tcommon.Hash(data[n-1].Bytes32())
 			val = scope.StorageAt(key)
 			hasUpdate = true
@@ -170,7 +205,15 @@ func (l *StructLogger) recordStep(pc uint64, op vm.OpCode, energy, cost uint64, 
 		log.Stack = append([]uint256.Int(nil), stack.Data()...)
 	}
 	if !l.cfg.DisableMemory && mem != nil {
-		log.Memory = append([]byte(nil), mem.Data()...)
+		data := mem.Data()
+		maxBytes := l.cfg.MaxMemoryBytes
+		if maxBytes == 0 {
+			maxBytes = DefaultMaxStructLogMemoryBytes
+		}
+		if maxBytes < 0 || l.memoryBytesSaved+len(data) <= maxBytes {
+			log.Memory = append([]byte(nil), data...)
+			l.memoryBytesSaved += len(data)
+		}
 	}
 	if l.cfg.EnableReturnData {
 		log.ReturnData = append([]byte(nil), rData...)

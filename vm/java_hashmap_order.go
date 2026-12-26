@@ -145,6 +145,9 @@ func (m *javaHashMap[K]) put(key K) {
 			return // key already present (not expected: caller pre-dedups)
 		}
 	} else {
+		if p.key == key {
+			return // already present at bucket head
+		}
 		binCount := 0
 		cur := p
 		for {

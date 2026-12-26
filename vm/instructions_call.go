@@ -74,18 +74,19 @@ func opCreate(pc *uint64, interpreter *Interpreter, contract *Contract, memory *
 	// static jump-table energyCost that the interpreter loop would spend ahead of
 	// the memory check (which would wrongly surface OUT_OF_ENERGY for a >3 MB
 	// init-code region when <32000 energy remains).
-	if !interpreter.useEnergy(contract, EnergyCreate) {
+	if !interpreter.useEnergy(contract, EnergyCreate+memCost) {
 		return nil, ErrOutOfEnergy
 	}
-	if memCost > 0 {
-		if !interpreter.useEnergy(contract, memCost) {
-			return nil, ErrOutOfEnergy
-		}
+	if err := interpreter.checkPostCostDeadline(CREATE); err != nil {
+		return nil, err
+	}
+	if interpreter.readOnly {
+		return nil, ErrWriteProtection
 	}
 
 	// Match java-tron Program.createContract (Program.java:805-813):
 	// MAX_DEPTH check precedes memoryChunk expansion and endowment conversion.
-	if interpreter.tvm.Depth > maxCallDepth {
+	if interpreter.tvm.atMaxCallDepth() {
 		interpreter.returnData = nil
 		stack.push(uint256.NewInt(0))
 		return nil, nil
@@ -151,22 +152,19 @@ func opCreate2(pc *uint64, interpreter *Interpreter, contract *Contract, memory 
 	}
 
 	// java getCreate2Cost = CREATE + calcMemEnergy(...) + sizeInWords*SHA3_WORD;
-	// the 3 MB OOM guard inside calcMemEnergy precedes spending. Charge the CREATE
-	// base here (after the OOM check) rather than via the static jump-table cost —
-	// see opCreate.
-	if !interpreter.useEnergy(contract, EnergyCreate) {
-		return nil, ErrOutOfEnergy
-	}
-	if memCost > 0 {
-		if !interpreter.useEnergy(contract, memCost) {
-			return nil, ErrOutOfEnergy
-		}
-	}
-
+	// the 3 MB OOM guard inside calcMemEnergy precedes spending. Charge the full
+	// CREATE2 cost here (after the OOM check) rather than via the static jump-table
+	// cost — see opCreate.
 	words := toWordSize(sz)
 	hashCost := EnergySHA3Word * words
-	if !interpreter.useEnergy(contract, hashCost) {
+	if !interpreter.useEnergy(contract, EnergyCreate+memCost+hashCost) {
 		return nil, ErrOutOfEnergy
+	}
+	if err := interpreter.checkPostCostDeadline(CREATE2); err != nil {
+		return nil, err
+	}
+	if interpreter.readOnly {
+		return nil, ErrWriteProtection
 	}
 
 	// Match java-tron Program.createContract2 (Program.java:1639-1653):
@@ -260,14 +258,11 @@ func opCall(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Me
 	energyVal, addrVal, value, inOffset, inSize, retOffset, retSize := stack.pop(), stack.pop(), stack.pop(), stack.pop(), stack.pop(), stack.pop(), stack.pop()
 
 	addr := uint256ToAddress(&addrVal)
-	toPrecompile := getPrecompile(addr, interpreter.tvm.cfg, interpreter.tvm.GenesisHash) != nil
+	allowPrecompile := isCanonicalPrecompileWord(&addrVal)
+	toPrecompile := allowPrecompile && getPrecompile(addr, interpreter.tvm.cfg, interpreter.tvm.GenesisHash) != nil
 	valueNonZero := !value.IsZero()
 	val, valueOK := uint256ToInt64Exact(&value)
 	gas := javaCallEnergyRequest(&energyVal)
-
-	if interpreter.readOnly && valueNonZero {
-		return nil, ErrWriteProtection
-	}
 
 	cost := uint64(EnergyCall)
 	if valueNonZero {
@@ -302,6 +297,12 @@ func opCall(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Me
 			return nil, ErrOutOfEnergy
 		}
 	}
+	if err := interpreter.checkPostCostDeadline(CALL); err != nil {
+		return nil, err
+	}
+	if interpreter.readOnly && valueNonZero {
+		return nil, ErrWriteProtection
+	}
 	// Match java-tron OperationActions.java:1040 + Program.java:1013-1019,1678-1713:
 	// expand ONLY the output region up front; input memory is expanded only
 	// after MAX_DEPTH (and for precompiles, after senderBalance >= endowment)
@@ -316,7 +317,7 @@ func opCall(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Me
 	}
 	// Match java-tron Program.callToAddress / callToPrecompiledAddress:
 	// MAX_DEPTH check precedes endowment longValueExact validation.
-	if interpreter.tvm.Depth > maxCallDepth {
+	if interpreter.tvm.atMaxCallDepth() {
 		contract.Energy += gas
 		interpreter.returnData = nil
 		stack.push(uint256.NewInt(0))
@@ -338,7 +339,7 @@ func opCall(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Me
 
 	resizeMemory(memory, inOff, inSz)
 	input := callFrameInput(interpreter, memory, int64(inOff), int64(inSz))
-	ret, remainingEnergy, err := interpreter.tvm.Call(contract.Address, addr, input, gas, val)
+	ret, remainingEnergy, err := interpreter.tvm.call(contract.Address, addr, input, gas, val, allowPrecompile)
 	contract.Energy += remainingEnergy
 	if shouldPropagateCallError(err) {
 		return nil, err
@@ -364,7 +365,8 @@ func opCallCode(pc *uint64, interpreter *Interpreter, contract *Contract, memory
 	energyVal, addrVal, value, inOffset, inSize, retOffset, retSize := stack.pop(), stack.pop(), stack.pop(), stack.pop(), stack.pop(), stack.pop(), stack.pop()
 
 	addr := uint256ToAddress(&addrVal)
-	toPrecompile := getPrecompile(addr, interpreter.tvm.cfg, interpreter.tvm.GenesisHash) != nil
+	allowPrecompile := isCanonicalPrecompileWord(&addrVal)
+	toPrecompile := allowPrecompile && getPrecompile(addr, interpreter.tvm.cfg, interpreter.tvm.GenesisHash) != nil
 	valueNonZero := !value.IsZero()
 	val, valueOK := uint256ToInt64Exact(&value)
 	gas := javaCallEnergyRequest(&energyVal)
@@ -391,6 +393,9 @@ func opCallCode(pc *uint64, interpreter *Interpreter, contract *Contract, memory
 			return nil, ErrOutOfEnergy
 		}
 	}
+	if err := interpreter.checkPostCostDeadline(CALLCODE); err != nil {
+		return nil, err
+	}
 	resizeMemory(memory, retOff, retSz)
 
 	gas = interpreter.tvm.adjustedCallEnergy(contract, gas)
@@ -400,7 +405,7 @@ func opCallCode(pc *uint64, interpreter *Interpreter, contract *Contract, memory
 	}
 	// Match java-tron Program.callToAddress / callToPrecompiledAddress:
 	// MAX_DEPTH check precedes endowment longValueExact validation.
-	if interpreter.tvm.Depth > maxCallDepth {
+	if interpreter.tvm.atMaxCallDepth() {
 		contract.Energy += gas
 		interpreter.returnData = nil
 		stack.push(uint256.NewInt(0))
@@ -422,7 +427,7 @@ func opCallCode(pc *uint64, interpreter *Interpreter, contract *Contract, memory
 
 	resizeMemory(memory, inOff, inSz)
 	input := callFrameInput(interpreter, memory, int64(inOff), int64(inSz))
-	ret, remainingEnergy, err := interpreter.tvm.CallCode(contract.Address, contract.Address, addr, input, gas, val, val)
+	ret, remainingEnergy, err := interpreter.tvm.delegateCall(CALLCODE, contract.Address, contract.Address, addr, input, gas, val, val, allowPrecompile)
 	contract.Energy += remainingEnergy
 	if shouldPropagateCallError(err) {
 		return nil, err
@@ -448,6 +453,7 @@ func opDelegateCall(pc *uint64, interpreter *Interpreter, contract *Contract, me
 	energyVal, addrVal, inOffset, inSize, retOffset, retSize := stack.pop(), stack.pop(), stack.pop(), stack.pop(), stack.pop(), stack.pop()
 
 	addr := uint256ToAddress(&addrVal)
+	allowPrecompile := isCanonicalPrecompileWord(&addrVal)
 	gas := javaCallEnergyRequest(&energyVal)
 
 	// OUT_OF_MEMORY (3 MB guard) precedes OUT_OF_ENERGY — see opCall.
@@ -467,22 +473,25 @@ func opDelegateCall(pc *uint64, interpreter *Interpreter, contract *Contract, me
 			return nil, ErrOutOfEnergy
 		}
 	}
+	if err := interpreter.checkPostCostDeadline(DELEGATECALL); err != nil {
+		return nil, err
+	}
 	resizeMemory(memory, retOff, retSz)
 
 	gas = interpreter.tvm.adjustedCallEnergy(contract, gas)
 	contract.UseEnergy(gas)
 
-	if interpreter.tvm.Depth > maxCallDepth {
+	if interpreter.tvm.atMaxCallDepth() {
 		contract.Energy += gas
 		interpreter.returnData = nil
 		stack.push(uint256.NewInt(0))
 		return nil, nil
 	}
 
-	toPrecompile := getPrecompile(addr, interpreter.tvm.cfg, interpreter.tvm.GenesisHash) != nil
+	toPrecompile := allowPrecompile && getPrecompile(addr, interpreter.tvm.cfg, interpreter.tvm.GenesisHash) != nil
 	resizeMemory(memory, inOff, inSz)
 	input := callFrameInput(interpreter, memory, int64(inOff), int64(inSz))
-	ret, remainingEnergy, err := interpreter.tvm.DelegateCall(contract.Caller, contract.Address, addr, input, gas, contract.Value, 0)
+	ret, remainingEnergy, err := interpreter.tvm.delegateCall(DELEGATECALL, contract.Caller, contract.Address, addr, input, gas, contract.Value, 0, allowPrecompile)
 	contract.Energy += remainingEnergy
 	if shouldPropagateCallError(err) {
 		return nil, err
@@ -508,6 +517,7 @@ func opStaticCall(pc *uint64, interpreter *Interpreter, contract *Contract, memo
 	energyVal, addrVal, inOffset, inSize, retOffset, retSize := stack.pop(), stack.pop(), stack.pop(), stack.pop(), stack.pop(), stack.pop()
 
 	addr := uint256ToAddress(&addrVal)
+	allowPrecompile := isCanonicalPrecompileWord(&addrVal)
 	gas := javaCallEnergyRequest(&energyVal)
 
 	// OUT_OF_MEMORY (3 MB guard) precedes OUT_OF_ENERGY — see opCall.
@@ -527,22 +537,25 @@ func opStaticCall(pc *uint64, interpreter *Interpreter, contract *Contract, memo
 			return nil, ErrOutOfEnergy
 		}
 	}
+	if err := interpreter.checkPostCostDeadline(STATICCALL); err != nil {
+		return nil, err
+	}
 	resizeMemory(memory, retOff, retSz)
 
 	gas = interpreter.tvm.adjustedCallEnergy(contract, gas)
 	contract.UseEnergy(gas)
 
-	if interpreter.tvm.Depth > maxCallDepth {
+	if interpreter.tvm.atMaxCallDepth() {
 		contract.Energy += gas
 		interpreter.returnData = nil
 		stack.push(uint256.NewInt(0))
 		return nil, nil
 	}
 
-	toPrecompile := getPrecompile(addr, interpreter.tvm.cfg, interpreter.tvm.GenesisHash) != nil
+	toPrecompile := allowPrecompile && getPrecompile(addr, interpreter.tvm.cfg, interpreter.tvm.GenesisHash) != nil
 	resizeMemory(memory, inOff, inSz)
 	input := callFrameInput(interpreter, memory, int64(inOff), int64(inSz))
-	ret, remainingEnergy, err := interpreter.tvm.StaticCall(contract.Address, addr, input, gas)
+	ret, remainingEnergy, err := interpreter.tvm.staticCall(contract.Address, addr, input, gas, allowPrecompile)
 	contract.Energy += remainingEnergy
 	if shouldPropagateCallError(err) {
 		return nil, err
